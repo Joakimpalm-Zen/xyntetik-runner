@@ -2350,6 +2350,19 @@ int main(int argc, char **argv) {
                       "of %ld values differ from the per-column launches' (want 0); %ld batched dispatches (want %ld)",
                       dq[u].name, Tq[k], d, nv, g_obs.nb, want);
             }
+        // R4.48.39 stage 2, the Q8_0 twins' load pipeline: a guard, green on the twin before it (a speed change has
+        // no red). The shapes every staging and trip path takes: the loop gates' 64-wide rows (2 blocks, the per-lane
+        // tail only), 11 blocks (two trips and a 3-block tail inside a partial chunk), 33 blocks (a 1-block tail after
+        // full chunks at every width's stage), ctrl_down's 4608 -> 64 (18 to 9 full chunks, 4 row blocks)
+        static const struct { int n_in, n_out; } q8s[] = { { 64, 2304 }, { 352, 384 }, { 1056, 1024 }, { 4608, 64 } };
+        for (size_t u = 0; u < sizeof q8s / sizeof *q8s; u++)
+            for (size_t k = 0; k < sizeof Tq / sizeof *Tq; k++) {
+                long nv = 0;
+                const long d = lin_identity(T_Q8_0, q8s[u].n_in, q8s[u].n_out, Tq[k], &nv);
+                CHECK(d == 0 && nv > 0 && g_obs.nb == (Tq[k] >= 2), "(ae) a Q8_0 dense product (%d -> %d) at %d "
+                      "columns: %ld of %ld values differ from the per-column launches' (want 0)", q8s[u].n_in,
+                      q8s[u].n_out, Tq[k], d, nv);
+            }
         static const struct { int type, n_in, n_out, T; const char *what; } wc[] = {
             { T_BF16, 2304, 3072, 17, "BF16 at q_proj's widths (2304 -> 3072), 17 columns (a tile of 16 and one of 1)" },
             { T_NVFP4, 2304, 2304, 33, "NVFP4 at gate_up's widths (2304 -> 2304), 33 columns (two tiles and one of 1)" },
