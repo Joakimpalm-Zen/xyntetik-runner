@@ -12917,6 +12917,7 @@ struct gpu_ink2 {
     // P1b: the batched NVFP4 product and its segmented expert twin (each column in k_mv_nvfp4's order)
     CUfunction mvb_nvfp4, mvsegb_nvfp4;
     CUfunction mvsegt_nvfp4;   // R4.48.47 stage B: the re-blocked NVFP4 expert tile, the decode body's rows
+    CUfunction mvsegt_iq3_xxs;   // R4.48.47 stage C (X2): the IQ3_XXS expert tile, the decode body's rows
     // D1a: the loop's message gates (the norms, the combination with the host's tanh; TEST-ONLY the bare tanh), and
     // their buffers: x, msg, gh, d, fa, ga, out
     CUfunction f_msgnorm, f_msgcomb, f_ptanh;
@@ -12996,6 +12997,7 @@ gpu_ink2 *gpu_ink2_bind(void) {
     if (cu.ModuleGetFunction(&h->mvb_nvfp4, h->mod, "k_ink2_mv_nvfp4_b") != 0) h->mvb_nvfp4 = NULL;
     if (cu.ModuleGetFunction(&h->mvsegb_nvfp4, h->mod, "k_mvsegb_nvfp4") != 0) h->mvsegb_nvfp4 = NULL;
     if (cu.ModuleGetFunction(&h->mvsegt_nvfp4, h->mod, "k_mvsegt_nvfp4") != 0) h->mvsegt_nvfp4 = NULL;
+    if (cu.ModuleGetFunction(&h->mvsegt_iq3_xxs, h->mod, "k_mvsegt_iq3_xxs") != 0) h->mvsegt_iq3_xxs = NULL;
     if (cu.ModuleGetFunction(&h->f_msgnorm, h->mod, "k_ink2_msg_norm") != 0) h->f_msgnorm = NULL;
     if (cu.ModuleGetFunction(&h->f_msgcomb, h->mod, "k_ink2_msg_comb") != 0) h->f_msgcomb = NULL;
     if (cu.ModuleGetFunction(&h->f_ptanh, h->mod, "k_ink2_test_ptanh") != 0) h->f_ptanh = NULL;
@@ -13198,14 +13200,14 @@ static bool ink2_mvseg_n(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_o
 static CUfunction ink2_segb_fn(const gpu_ink2 *h, int type) {
     return type == T_NVFP4 ? h->mvsegb_nvfp4 : NULL;
 }
-static bool ink2_mvsegt(gpu_ink2 *h, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
+static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
                         CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc);
 static bool ink2_mvsegb(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
                         CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc) {
     // R4.48.47 stage B: an NVFP4 stack's tiles run the re-blocked tile, whose rows are the decode body's as these are
     // (the sized body only: the bounded launches, ink2_mvsegb_n, keep k_mvsegb_nvfp4_n)
     if (type == T_NVFP4 && h->mvsegt_nvfp4)
-        return ink2_mvsegt(h, w, n_in, n_out, ntile, x, xcs, y, ycs, d_tiles, w_es, esc);
+        return ink2_mvsegt(h, type, w, n_in, n_out, ntile, x, xcs, y, ycs, d_tiles, w_es, esc);
     const unsigned rpb = 8, block = 256;
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
     bool ok = true;
@@ -13217,10 +13219,12 @@ static bool ink2_mvsegb(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
     }
     return ok;
 }
-// R4.48.47 stage B: the NVFP4 expert tile re-blocked (k_mvsegt_nvfp4: 64 rows a 128-thread block, a thread one row and
-// 8 of the tile's columns) over ntile tiles of ink2_mvsegb's table ({first column, count <= 16, expert}); each row it
-// writes is the decode body's (k_mvseg_nvfp4) bit for bit (kernels.cu, src/nvfp4_segt.h)
+// R4.48.47 stages B and C: the re-blocked expert tiles over ntile tiles of ink2_mvsegb's table ({first column, count
+// <= 16, expert}), each row they write the decode body's bit for bit (kernels.cu):
+// - k_mvsegt_nvfp4: 64 rows a 128-thread block, a thread one row and 8 of the tile's columns (src/nvfp4_segt.h).
+// - k_mvsegt_iq3_xxs: 32 rows a 512-thread block (16 warps of IQ_TWR rows), the house's IQ twins' body.
 #define INK2_SEGT_ROWS 64
+#define INK2_SEGT_IQ_ROWS 32
 // R4.48.47 stage B: the column count from which the SIZED expert body tiles an NVFP4 expert. It is 2 with the
 // re-blocked tile, which computes only a tile's live columns and writes the decode body's rows at any count. It is
 // INK2_MVB_MIN (16) without it, because k_mvsegb_nvfp4 computes all 16 of a tile's columns. One column stays on the
@@ -13228,17 +13232,18 @@ static bool ink2_mvsegb(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
 // keeps INK2_MVB_MIN
 #define INK2_SEGT_MIN 2
 static int ink2_tile_min(const gpu_ink2 *h) { return h->mvsegt_nvfp4 ? INK2_SEGT_MIN : INK2_MVB_MIN; }
-static bool ink2_mvsegt(gpu_ink2 *h, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
+static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
                         CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc) {
-    if (!h->mvsegt_nvfp4) return false;
+    const CUfunction f = type == T_NVFP4 ? h->mvsegt_nvfp4 : type == T_IQ3_XXS ? h->mvsegt_iq3_xxs : NULL;
+    if (!f) return false;
+    const unsigned rpb = type == T_NVFP4 ? INK2_SEGT_ROWS : INK2_SEGT_IQ_ROWS, block = type == T_NVFP4 ? 128 : 512;
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
     bool ok = true;
     h->n_mvb++;
     for (int k0 = 0; ok && k0 < ntile; k0 += 65535) {
         const unsigned g = (unsigned)(ntile - k0 < 65535 ? ntile - k0 : 65535);
-        void *p[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &esc };
-        ok = cu.LaunchKernel(h->mvsegt_nvfp4, ((unsigned)n_out + INK2_SEGT_ROWS - 1) / INK2_SEGT_ROWS, g, 1, 128, 1, 1, 0,
-                             NULL, p, NULL) == 0;
+        void *p[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &esc };   // IQ3_XXS: no esc (ignored)
+        ok = cu.LaunchKernel(f, ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, NULL, p, NULL) == 0;
     }
     return ok;
 }
@@ -13719,15 +13724,18 @@ bool gpu_ink2_test_rms_rows(gpu_ink2 *h, const float *x, const float *wt, float 
     pthread_mutex_unlock(&h->mu);
     return ok;
 }
-// TEST-ONLY (R4.48.47 stage B): one NVFP4 segmented product two ways on the same inputs. w: E experts of n_out rows
-// (n_in / 64 * 36 bytes a row), expert-major; cnt[e] expert e's columns, the columns expert-major in x [ncol][n_in]
-// (ncol their sum); esc the experts' factors or NULL. y_tile: each expert's columns in tiles of 16 through the expert
-// tile (k_mvsegt_nvfp4, ink2_mvsegt); y_ref: one launch a column through the decode body (k_mvseg_nvfp4, ink2_mvseg).
-// Both [ncol][n_out]. false when the tile kernel is not in the module, or a call fails.
-bool gpu_ink2_test_segt(gpu_ink2 *h, const void *w, int n_in, int n_out, int E, const float *esc, const int *cnt,
-                        const float *x, float *y_tile, float *y_ref) {
-    if (!h || !h->mvsegt_nvfp4 || !h->mvseg[T_NVFP4] || n_in <= 0 || n_in % 64 || n_out <= 0 || E <= 0 || !w || !cnt ||
-        !x || !y_tile || !y_ref)
+// TEST-ONLY (R4.48.47 stages B and C): one segmented product of an NVFP4 or IQ3_XXS stack two ways on the same inputs.
+// w: E experts of n_out rows (n_in / 64 * 36 bytes a row for NVFP4, n_in / 256 * 98 for IQ3_XXS), expert-major; cnt[e]
+// expert e's columns, the columns expert-major in x [ncol][n_in] (ncol their sum); esc the experts' factors (NVFP4
+// only) or NULL. y_tile: each expert's columns in tiles of 16 through the expert tile (ink2_mvsegt); y_ref: one launch
+// a column through the decode body (k_mvseg_nvfp4 / k_mvseg_iq3_xxs, ink2_mvseg). Both [ncol][n_out]. false when the
+// tile kernel is not in the module, or a call fails.
+bool gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_out, int E, const float *esc,
+                        const int *cnt, const float *x, float *y_tile, float *y_ref) {
+    const int bk = type == T_NVFP4 ? 64 : 256;
+    const CUfunction tf = !h ? NULL : type == T_NVFP4 ? h->mvsegt_nvfp4 : type == T_IQ3_XXS ? h->mvsegt_iq3_xxs : NULL;
+    if (!tf || !h->mvseg[type] || (esc && type != T_NVFP4) || n_in <= 0 || n_in % bk || n_out <= 0 || E <= 0 || !w ||
+        !cnt || !x || !y_tile || !y_ref)
         return false;
     int ncol = 0, ntile = 0;
     for (int e = 0; e < E; e++) {
@@ -13736,7 +13744,8 @@ bool gpu_ink2_test_segt(gpu_ink2 *h, const void *w, int n_in, int n_out, int E, 
         ntile += (cnt[e] + 15) / 16;
     }
     if (ncol <= 0) return false;
-    const size_t rb = (size_t)n_in / 64 * 36, wn = (size_t)E * n_out * rb, fb = sizeof(float), fi = sizeof(int);
+    const size_t rb = (size_t)n_in / (size_t)bk * (type == T_NVFP4 ? 36 : 98), wn = (size_t)E * n_out * rb;
+    const size_t fb = sizeof(float), fi = sizeof(int);
     int *ex = malloc(fi * (size_t)ncol), *tl = malloc(fi * 3 * (size_t)ntile);
     if (!ex || !tl) { free(ex); free(tl); return false; }
     for (int e = 0, j = 0, k = 0; e < E; e++) {
@@ -13757,8 +13766,8 @@ bool gpu_ink2_test_segt(gpu_ink2 *h, const void *w, int n_in, int n_out, int E, 
               cu.MemcpyHtoD(dex, ex, fi * (size_t)ncol) == 0 && cu.MemAlloc(&dtl, fi * 3 * (size_t)ntile) == 0 &&
               cu.MemcpyHtoD(dtl, tl, fi * 3 * (size_t)ntile) == 0 &&
               (!esc || (cu.MemAlloc(&desc, fb * (size_t)E) == 0 && cu.MemcpyHtoD(desc, esc, fb * (size_t)E) == 0));
-    ok = ok && ink2_mvsegt(h, dw, n_in, n_out, ntile, dx, n_in, dyt, n_out, dtl, w_es, desc) &&
-         ink2_mvseg(h, T_NVFP4, dw, n_in, n_out, 0, ncol, dx, n_in, dyr, n_out, dex, w_es, desc) &&
+    ok = ok && ink2_mvsegt(h, type, dw, n_in, n_out, ntile, dx, n_in, dyt, n_out, dtl, w_es, desc) &&
+         ink2_mvseg(h, type, dw, n_in, n_out, 0, ncol, dx, n_in, dyr, n_out, dex, w_es, desc) &&
          cu.MemcpyDtoH(y_tile, dyt, fb * yn) == 0 && cu.MemcpyDtoH(y_ref, dyr, fb * yn) == 0;
     const CUdeviceptr all[] = { dw, dx, dyt, dyr, dex, dtl, desc };
     for (size_t i = 0; i < sizeof all / sizeof *all; i++)
