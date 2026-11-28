@@ -6160,14 +6160,42 @@ extern "C" __global__ void k_ink2_test_ptanh(const float *x, float *y, int n) {
 // same and each element's product is its own. (That form left a decode step's one row to one thread, whose serial H
 // loads cost about 43 ns an element on an sm_120 GPU.) Every thread of the block must reach it (the syncs): a caller
 // exits whole blocks only.
-#define INK2_NORM_TILE 1024
+// R4.48.46 G1: the same chain, read faster (9.5 us a 2,304-wide row on an sm_120 card: thread 0's one-float shared
+// reads, unrolled about 4 wide, left each add waiting on its load). The tile holds 4096 floats, so an Inkling row is
+// one load phase and two syncs, not three of each; thread 0 reads it four floats at a time, the next 16 values loaded
+// into registers before the current 16 are added, then the rest one by one. The values added and their order
+// (ascending, __fmul_rn then __fadd_rn, no contraction) are the former loop's exactly: not one bit moves, only where
+// each operand is read from. A row that fits one tile is still in it afterwards, so the callers read it back from
+// there (the same floats as src) instead of from global memory again.
+#define INK2_NORM_TILE 4096
+static __device__ __forceinline__ float ink2_sq_add4(float ss, float4 v) {
+    ss = __fadd_rn(ss, __fmul_rn(v.x, v.x));
+    ss = __fadd_rn(ss, __fmul_rn(v.y, v.y));
+    ss = __fadd_rn(ss, __fmul_rn(v.z, v.z));
+    return __fadd_rn(ss, __fmul_rn(v.w, v.w));
+}
 static __device__ float ink2_block_norm_factor(const float *src, int H, float eps, float *tile, float *fac) {
     float ss = 0.0f;   // thread 0's
     for (int b0 = 0; b0 < H; b0 += INK2_NORM_TILE) {
         const int n = H - b0 < INK2_NORM_TILE ? H - b0 : INK2_NORM_TILE;
         for (int i = threadIdx.x; i < n; i += blockDim.x) tile[i] = src[b0 + i];
         __syncthreads();
-        if (threadIdx.x == 0) for (int i = 0; i < n; i++) ss = __fadd_rn(ss, __fmul_rn(tile[i], tile[i]));
+        if (threadIdx.x == 0) {
+            const float4 *t4 = (const float4 *)tile;   // the tile is 16-byte aligned (its two declarations)
+            const int ng = n >> 4;                       // whole groups of 16
+            float4 a0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), a1 = a0, a2 = a0, a3 = a0;
+            if (ng > 0) { a0 = t4[0]; a1 = t4[1]; a2 = t4[2]; a3 = t4[3]; }
+            for (int g = 0; g < ng; g++) {
+                const int nx = 4 * (g + 1 < ng ? g + 1 : g);   // the next group (the last re-reads its own: unused)
+                const float4 c0 = t4[nx], c1 = t4[nx + 1], c2 = t4[nx + 2], c3 = t4[nx + 3];
+                ss = ink2_sq_add4(ss, a0);
+                ss = ink2_sq_add4(ss, a1);
+                ss = ink2_sq_add4(ss, a2);
+                ss = ink2_sq_add4(ss, a3);
+                a0 = c0; a1 = c1; a2 = c2; a3 = c3;
+            }
+            for (int i = ng << 4; i < n; i++) ss = __fadd_rn(ss, __fmul_rn(tile[i], tile[i]));
+        }
         __syncthreads();
     }
     if (threadIdx.x == 0) *fac = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(ss, (float)H), eps)));
@@ -6179,7 +6207,7 @@ static __device__ float ink2_block_norm_factor(const float *src, int H, float ep
 // block a norm (norm k = blockIdx.x): n_rows rows, each two norms (x and msg), x rows and msg rows H wide (contiguous),
 // gh rows 2H.
 extern "C" __global__ void k_ink2_msg_norm(const float *x, const float *msg, float *gh, int n_rows, int H, float eps) {
-    __shared__ float tile[INK2_NORM_TILE];
+    __shared__ __align__(16) float tile[INK2_NORM_TILE];
     __shared__ float fac;
     const int k = blockIdx.x;
     if (k >= 2 * n_rows) return;   // the whole block
@@ -6187,7 +6215,8 @@ extern "C" __global__ void k_ink2_msg_norm(const float *x, const float *msg, flo
     const float *src = (which ? msg : x) + (ulong64)row * H;
     float *dst = gh + (ulong64)row * 2 * H + (which ? H : 0);
     const float r = ink2_block_norm_factor(src, H, eps, tile, &fac);
-    for (int i = threadIdx.x; i < H; i += blockDim.x) dst[i] = __fmul_rn(src[i], r);
+    const float *xr = H <= INK2_NORM_TILE ? tile : src;   // R4.48.46 G1: a row that fits the tile is still in it
+    for (int i = threadIdx.x; i < H; i += blockDim.x) dst[i] = __fmul_rn(xr[i], r);
 }
 // R4.48.9 D1b: the router on the device, ink2_route_one operation for operation. Its sigmoid is 1 / (1 + p_expf(-l))
 // with pmath.h's p_expf, ported line for line as D1a's p_tanhf (the clamps, the double Horner chain with explicit
@@ -6379,15 +6408,16 @@ extern "C" __global__ void k_ink2_route_tables(const uchar *chosen, const float 
 // ink2_rms_norm / ink2_unweighted_norm over n_rows rows of H, one block a row (blockIdx.x; ink2_block_norm_factor):
 // y = x * (1 / sqrt(ss / H + eps)), then (wt given) wt[i] * that, as the host's two loops
 extern "C" __global__ void k_ink2_rms_rows(const float *x, const float *wt, float *y, int n_rows, int H, float eps) {
-    __shared__ float tile[INK2_NORM_TILE];
+    __shared__ __align__(16) float tile[INK2_NORM_TILE];
     __shared__ float fac;
     const int row = blockIdx.x;
     if (row >= n_rows) return;   // the whole block
     const float *src = x + (ulong64)row * H;
     float *dst = y + (ulong64)row * H;
     const float r = ink2_block_norm_factor(src, H, eps, tile, &fac);
+    const float *xr = H <= INK2_NORM_TILE ? tile : src;   // R4.48.46 G1: a row that fits the tile is still in it
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
-        const float v = __fmul_rn(src[i], r);
+        const float v = __fmul_rn(xr[i], r);
         dst[i] = wt ? __fmul_rn(wt[i], v) : v;
     }
 }
