@@ -1047,7 +1047,18 @@ bool tray_platform_autostart_set(bool on) {
     // Linux, which names whatever process reads it, never this binary
     char *self = calloc(1, 4096);
     ssize_t sl = self ? readlink("/proc/self/exe", self, 4095) : -1;
-    if (sl <= 0 || self[0] != '/') { free(self); return false; }
+    // Refused rather than written wrong (review N1): a path that filled the buffer may be cut short, and after a
+    // package upgrade replaced the binary the link reads "<path> (deleted)". Either would be an Exec line that
+    // starts nothing at the next login. What is written must name an existing regular file.
+    static const char deleted[] = " (deleted)";
+    const size_t dl = sizeof deleted - 1;
+    plat_stat_t sst;
+    if (sl <= 0 || sl >= 4095 || self[0] != '/' ||
+        ((size_t)sl >= dl && !strcmp(self + sl - dl, deleted)) ||
+        plat_stat(self, &sst) != 0 || !S_ISREG(sst.st_mode)) {
+        free(self);
+        return false;
+    }
     char quoted[2400];
     bool q = exec_quote(self, quoted, sizeof quoted);
     free(self);
