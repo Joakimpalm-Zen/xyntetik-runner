@@ -153,6 +153,9 @@ static size_t dev_alloc_bytes(size_t b) {
     const size_t g = b >= ((size_t)1 << 20) ? (size_t)2 << 20 : 512;
     return (b + g - 1) / g * g;
 }
+// R4.48.45: what the fit counts for the handle's reserved buffers ('dev buffers'): one function, so a test reads the
+// fit's own term
+static size_t fit_reserved_bytes(gpu_ink2 *h) { return gpu_ink2_reserved_bytes(h); }
 static int dev_count(void *c_, const ink2_tensor *t) {
     dev_walk *c = c_;
     const size_t vb = view_row_bytes(t) * (size_t)view_rows(t);
@@ -573,7 +576,7 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
         if (dry) {   // field by field: a later placement's terms must not wipe the whole placement's
             dry->placed = 'C'; dry->weights = c.need; dry->small = small; dry->slots = inst; dry->kept = RES;
             dry->step_b = step_b;
-            dry->reserved = gpu_ink2_reserved_bytes(h); dry->free_b = fr; dry->total_b = tot;
+            dry->reserved = fit_reserved_bytes(h); dry->free_b = fr; dry->total_b = tot;
             dry->dev_raw = c.dev_raw; dry->host_b = c.host_b; dry->host_n = c.host_n; dry->host_exp = c.host_exp;
             dry->host_types = c.host_types; dry->host_exp_types = c.host_exp_types;
             if (!cm) { dry->whole = true; dry->w_weights = c.need; dry->w_small = small; dry->w_slots = inst; dry->w_reserved = dry->reserved;
@@ -1707,6 +1710,18 @@ bool model_inkling2_cuda_step_bytes(const model_t *m, size_t out[5]) {
     out[3] = dev_alloc_bytes(gpu_ink2_kv_post_bytes(r->kv));
     out[4] = same;
     return true;
+}
+// TEST-ONLY (R4.48.45): the fit's buffers term for the loaded handle's reservations (out[0], the fit's own
+// function) and what the driver takes for them (out[1]: each buffer through dev_alloc_bytes, as the weights)
+bool model_inkling2_cuda_buffer_bytes(const model_t *m, size_t out[2]) {
+    const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
+    if (!r || !r->gpu || !out) return false;
+    size_t c[64];
+    const int n = gpu_ink2_reserved_caps(r->gpu, c, 64);
+    out[0] = fit_reserved_bytes(r->gpu);
+    out[1] = 0;
+    for (int k = 0; k < n; k++) out[1] += dev_alloc_bytes(c[k]);
+    return n > 0;
 }
 long model_inkling2_cuda_attn_calls(const model_t *m, size_t *kv_bytes) {
     const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;

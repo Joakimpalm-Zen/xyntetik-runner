@@ -14697,6 +14697,22 @@ size_t gpu_ink2_reserved_bytes(gpu_ink2 *h) {
     for (size_t k = 0; k < sizeof c / sizeof *c; k++) b += c[k];
     return b;
 }
+// R4.48.45: the same buffers one by one, each as asked (caps[k], at most max of them); the count. The fit passes each
+// through the driver's rounding (inkling2_model.c dev_alloc_bytes), as it does the weights
+int gpu_ink2_reserved_caps(gpu_ink2 *h, size_t *caps, int max) {
+    if (!h || !caps) return 0;
+    pthread_mutex_lock(&h->mu);
+    const size_t c[] = { h->dx_cap, h->dy_cap, h->ex_cap, h->eo_cap, h->exe_cap, h->eact_cap, h->edn_cap, h->eidx_cap,
+                         h->ew_cap, h->eint_cap, h->esc_cap, h->mx_cap, h->mm_cap, h->mgh_cap, h->md_cap, h->mfa_cap,
+                         h->mga_cap, h->mout_cap, h->rsc_cap, h->rwt_cap, h->rch_cap, h->rpc_cap, h->rmg_cap, h->rsm_cap,
+                         h->rbr_cap, h->rcol_cap, h->aq_cap, h->arl_cap, h->ask_cap, h->apos_cap, h->aatt_cap, h->alg_cap,
+                         h->bxq_cap, h->bxk_cap, h->bxv_cap, h->blin_cap, h->bdyn_cap, h->bk_cap, h->bv_cap, h->brs_cap,
+                         h->bga_cap, h->bout_cap };
+    pthread_mutex_unlock(&h->mu);
+    int n = 0;
+    for (size_t k = 0; k < sizeof c / sizeof *c && n < max; k++) caps[n++] = c[k];
+    return n;
+}
 size_t gpu_ink2_lin_out_bytes(gpu_ink2 *h) {
     if (!h) return 0;
     pthread_mutex_lock(&h->mu);
