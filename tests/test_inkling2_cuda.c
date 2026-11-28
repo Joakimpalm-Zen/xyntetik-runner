@@ -1242,7 +1242,7 @@ int main(int argc, char **argv) {
             { T_F32, "F32", 1.0f }, { T_BF16, "BF16", 1.0f }, { T_Q8_0, "Q8_0", 1.0f }, { T_NVFP4, "NVFP4", 1.0f },
             { T_NVFP4, "NVFP4 factor 0.75", 0.75f }, { T_IQ3_XXS, "IQ3_XXS", 1.0f },
             // R4.48.39 stage 2: the K rungs as dense products (qs_fill's rows: sane scales and its boundary blocks)
-            { T_Q4_K, "Q4_K", 1.0f }, { T_Q5_K, "Q5_K", 1.0f },
+            { T_Q4_K, "Q4_K", 1.0f }, { T_Q5_K, "Q5_K", 1.0f }, { T_Q6_K, "Q6_K", 1.0f },
         };
         uint32_t seed = 12345u;
 #define RND() (seed = seed * 1664525u + 1013904223u, seed >> 8)
@@ -1259,6 +1259,9 @@ int main(int argc, char **argv) {
         CHECK(h && gpu_ink2_runs(h, T_Q5_K) && !gpu_ink2_seg_runs(h, T_Q5_K),
               "(i) Q5_K runs as a dense product (%d) and not as an expert stack (%d)", h ? gpu_ink2_runs(h, T_Q5_K) : -1,
               h ? gpu_ink2_seg_runs(h, T_Q5_K) : -1);
+        CHECK(h && gpu_ink2_runs(h, T_Q6_K) && !gpu_ink2_seg_runs(h, T_Q6_K),
+              "(i) Q6_K runs as a dense product (%d) and not as an expert stack (%d)", h ? gpu_ink2_runs(h, T_Q6_K) : -1,
+              h ? gpu_ink2_seg_runs(h, T_Q6_K) : -1);
         for (size_t k = 0; h && k < sizeof ty / sizeof *ty; k++) {
             const int type = ty[k].type;
             const size_t rb = (size_t)NI / (size_t)ggml_block_size(type) * ggml_type_size(type);
@@ -2337,7 +2340,7 @@ int main(int argc, char **argv) {
         // dispatch a call, every column the decode GEMV k_gemv_q8_0's bits), and one column (a decode step) as that GEMV
         static const int Tq[] = { 1, 2, 5, 9, 16, 17, 48 };
         static const struct { int type; const char *name; } dq[] = { { T_Q8_0, "Q8_0" }, { T_Q4_K, "Q4_K" },
-                                                                    { T_Q5_K, "Q5_K" } };
+                                                                    { T_Q5_K, "Q5_K" }, { T_Q6_K, "Q6_K" } };
         for (size_t u = 0; u < sizeof dq / sizeof *dq; u++)
             for (size_t k = 0; k < sizeof Tq / sizeof *Tq; k++) {
                 long nv = 0;
