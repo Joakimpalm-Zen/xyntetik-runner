@@ -2111,6 +2111,62 @@ int main(int argc, char **argv) {
                   "per-expert launches' (want 0)", xc[k].what, d, nv);
         }
     }
+    // R4.48.47 stage B (x1), red first: the re-blocked NVFP4 expert tile (k_mvsegt_nvfp4) against the decode body
+    // (k_mvseg_nvfp4, one launch a column) on the same inputs, every output bit for bit. Both of Inkling's NVFP4 stack
+    // shapes (down 1152 -> 2304, gate_up 2304 -> 2304), a partial tile of rows (100) and a width of three rounds of
+    // the decode's 32 lanes with a tail (4160: 65 blocks); seven experts of 1, 2, 7, 15, 16, 17 and 32 columns (full
+    // and partial tiles); R4.48.33's hard inputs: rows of nibble 8 (this codebook's +0.0), all-zero blocks, the scale
+    // codes 0x00 and 0x7F (both 0), subnormal scales; columns of zeros, of -0.0, of huge and subnormal values mixed;
+    // the experts' factors given and not.
+    {
+        static const struct { int n_in, n_out; } sh[] = { { 1152, 2304 }, { 2304, 2304 }, { 1152, 100 }, { 4160, 72 } };
+        static const int cnt[7] = { 1, 2, 7, 15, 16, 17, 32 };
+        const int E = 7, ncol = 90;
+        uint32_t seed = 4747u;
+#define RNDU() (seed = seed * 1664525u + 1013904223u, seed >> 8)
+        for (size_t k = 0; k < sizeof sh / sizeof *sh; k++) {
+            const int n_in = sh[k].n_in, n_out = sh[k].n_out, nb = n_in / 64;
+            const size_t rb = (size_t)nb * 36, wn = (size_t)E * n_out * rb, yn = (size_t)ncol * n_out;
+            unsigned char *w = malloc(wn);
+            float *x = malloc(sizeof(float) * (size_t)ncol * n_in), *yt = malloc(sizeof(float) * yn);
+            float *yr = malloc(sizeof(float) * yn), esc[7];
+            if (!w || !x || !yt || !yr) { CHECK(0, "(x1) out of memory"); free(w); free(x); free(yt); free(yr); break; }
+            for (size_t i = 0; i < wn; i++) w[i] = (unsigned char)RNDU();
+            for (int e = 0; e < E; e++)
+                for (int r = 0; r < n_out; r++)
+                    for (int b = 0; b < nb; b++) {
+                        unsigned char *blk = w + ((size_t)e * n_out + r) * rb + (size_t)b * 36;
+                        const int rk = (r + 3 * e) % 6;   // 0 random, 1 nibble 8, 2 zero blocks, 3 subnormal scales
+                        if (rk == 1) memset(blk + 4, 0x88, 32);
+                        if (rk == 2 && (b & 1)) memset(blk, 0, 36);
+                        if (rk == 3) for (int q = 0; q < 4; q++) blk[q] = (unsigned char)(RNDU() % 8);
+                        if (rk >= 4) for (int q = 0; q < 4; q++) blk[q] = (unsigned char)(0x30 + RNDU() % 16);
+                        if (rk == 0 && b == 0) { blk[0] = 0x00; blk[1] = 0x7F; }
+                    }
+            for (int c = 0; c < ncol; c++)
+                for (int i = 0; i < n_in; i++) {
+                    float v = (float)((int)(RNDU() % 2001u) - 1000) / 250.0f;
+                    if (c % 11 == 1) v = 0.0f;
+                    if (c % 11 == 2) v = -0.0f;
+                    if (c % 11 == 3) v = (i % 3 == 0) ? 3.0e37f * v : (i % 3 == 1 ? 1.0e-39f * v : v);
+                    x[(size_t)c * n_in + i] = v;
+                }
+            for (int e = 0; e < E; e++) esc[e] = 0.5f + 0.125f * (float)e;
+            for (int wf = 0; wf < 2; wf++) {
+                gpu_ink2 *h = gpu_ink2_bind();
+                const bool ran = h && gpu_ink2_test_segt(h, w, n_in, n_out, E, wf ? esc : NULL, cnt, x, yt, yr);
+                long nd = 0;
+                for (size_t i = 0; ran && i < yn; i++) nd += memcmp(yt + i, yr + i, 4) != 0;
+                CHECK(ran && nd == 0, "(x1) the NVFP4 expert tile at %d -> %d (%d blocks a row), 90 columns in 7 experts "
+                      "(1 ... 32), factors %s: %s; %ld of %zu outputs differ in their bits from the decode body's "
+                      "(want 0)", n_in, n_out, nb, wf ? "given" : "none", ran ? "ran" : "did NOT run (no tile kernel?)",
+                      nd, yn);
+                gpu_ink2_free(h);
+            }
+            free(w); free(x); free(yt); free(yr);
+        }
+#undef RNDU
+    }
     // D1d.3a (ai), ruling (i)'s red-first bar: the device-routed body's BOUNDED launches byte-identical to its SIZED
     // ones at T = 1, 17 and 64 (rows, choices, margins), NVFP4 and BF16, at the real widths and at Inkling's 128
     // experts; the bounded call reads no count back to the host (0 readbacks), the sized one reads one; at T 64 the

@@ -12916,6 +12916,7 @@ struct gpu_ink2 {
     long n_mvb;   // TEST-ONLY observation: the products (and the expert body's tiled products) run batched so far
     // P1b: the batched NVFP4 product and its segmented expert twin (each column in k_mv_nvfp4's order)
     CUfunction mvb_nvfp4, mvsegb_nvfp4;
+    CUfunction mvsegt_nvfp4;   // R4.48.47 stage B: the re-blocked NVFP4 expert tile, the decode body's rows
     // D1a: the loop's message gates (the norms, the combination with the host's tanh; TEST-ONLY the bare tanh), and
     // their buffers: x, msg, gh, d, fa, ga, out
     CUfunction f_msgnorm, f_msgcomb, f_ptanh;
@@ -12994,6 +12995,7 @@ gpu_ink2 *gpu_ink2_bind(void) {
     if (cu.ModuleGetFunction(&h->mvb_bf16, h->mod, "k_mv_bf16_b") != 0) h->mvb_bf16 = NULL;
     if (cu.ModuleGetFunction(&h->mvb_nvfp4, h->mod, "k_ink2_mv_nvfp4_b") != 0) h->mvb_nvfp4 = NULL;
     if (cu.ModuleGetFunction(&h->mvsegb_nvfp4, h->mod, "k_mvsegb_nvfp4") != 0) h->mvsegb_nvfp4 = NULL;
+    if (cu.ModuleGetFunction(&h->mvsegt_nvfp4, h->mod, "k_mvsegt_nvfp4") != 0) h->mvsegt_nvfp4 = NULL;
     if (cu.ModuleGetFunction(&h->f_msgnorm, h->mod, "k_ink2_msg_norm") != 0) h->f_msgnorm = NULL;
     if (cu.ModuleGetFunction(&h->f_msgcomb, h->mod, "k_ink2_msg_comb") != 0) h->f_msgcomb = NULL;
     if (cu.ModuleGetFunction(&h->f_ptanh, h->mod, "k_ink2_test_ptanh") != 0) h->f_ptanh = NULL;
@@ -13206,6 +13208,24 @@ static bool ink2_mvsegb(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
         const unsigned g = (unsigned)(ntile - k0 < 65535 ? ntile - k0 : 65535);
         void *p[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &esc };
         ok = cu.LaunchKernel(ink2_segb_fn(h, type), ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, NULL, p, NULL) == 0;
+    }
+    return ok;
+}
+// R4.48.47 stage B: the NVFP4 expert tile re-blocked (k_mvsegt_nvfp4: 64 rows a 128-thread block, a thread one row and
+// 8 of the tile's columns) over ntile tiles of ink2_mvsegb's table ({first column, count <= 16, expert}); each row it
+// writes is the decode body's (k_mvseg_nvfp4) bit for bit (kernels.cu, src/nvfp4_segt.h)
+#define INK2_SEGT_ROWS 64
+static bool ink2_mvsegt(gpu_ink2 *h, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
+                        CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc) {
+    if (!h->mvsegt_nvfp4) return false;
+    mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
+    bool ok = true;
+    h->n_mvb++;
+    for (int k0 = 0; ok && k0 < ntile; k0 += 65535) {
+        const unsigned g = (unsigned)(ntile - k0 < 65535 ? ntile - k0 : 65535);
+        void *p[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &esc };
+        ok = cu.LaunchKernel(h->mvsegt_nvfp4, ((unsigned)n_out + INK2_SEGT_ROWS - 1) / INK2_SEGT_ROWS, g, 1, 128, 1, 1, 0,
+                             NULL, p, NULL) == 0;
     }
     return ok;
 }
@@ -13680,6 +13700,55 @@ bool gpu_ink2_test_rms_rows(gpu_ink2 *h, const float *x, const float *wt, float 
     if (dw) cu.MemFree(dw);
     if (dy) cu.MemFree(dy);
     pthread_mutex_unlock(&h->mu);
+    return ok;
+}
+// TEST-ONLY (R4.48.47 stage B): one NVFP4 segmented product two ways on the same inputs. w: E experts of n_out rows
+// (n_in / 64 * 36 bytes a row), expert-major; cnt[e] expert e's columns, the columns expert-major in x [ncol][n_in]
+// (ncol their sum); esc the experts' factors or NULL. y_tile: each expert's columns in tiles of 16 through the expert
+// tile (k_mvsegt_nvfp4, ink2_mvsegt); y_ref: one launch a column through the decode body (k_mvseg_nvfp4, ink2_mvseg).
+// Both [ncol][n_out]. false when the tile kernel is not in the module, or a call fails.
+bool gpu_ink2_test_segt(gpu_ink2 *h, const void *w, int n_in, int n_out, int E, const float *esc, const int *cnt,
+                        const float *x, float *y_tile, float *y_ref) {
+    if (!h || !h->mvsegt_nvfp4 || !h->mvseg[T_NVFP4] || n_in <= 0 || n_in % 64 || n_out <= 0 || E <= 0 || !w || !cnt ||
+        !x || !y_tile || !y_ref)
+        return false;
+    int ncol = 0, ntile = 0;
+    for (int e = 0; e < E; e++) {
+        if (cnt[e] < 0) return false;
+        ncol += cnt[e];
+        ntile += (cnt[e] + 15) / 16;
+    }
+    if (ncol <= 0) return false;
+    const size_t rb = (size_t)n_in / 64 * 36, wn = (size_t)E * n_out * rb, fb = sizeof(float), fi = sizeof(int);
+    int *ex = malloc(fi * (size_t)ncol), *tl = malloc(fi * 3 * (size_t)ntile);
+    if (!ex || !tl) { free(ex); free(tl); return false; }
+    for (int e = 0, j = 0, k = 0; e < E; e++) {
+        for (int c = 0; c < cnt[e]; c += 16, k++) {
+            tl[3 * k] = j + c; tl[3 * k + 1] = cnt[e] - c < 16 ? cnt[e] - c : 16; tl[3 * k + 2] = e;
+        }
+        for (int c = 0; c < cnt[e]; c++) ex[j + c] = e;
+        j += cnt[e];
+    }
+    const size_t xn = ((size_t)ncol + INK2_XPAD) * n_in, yn = (size_t)ncol * n_out;
+    const uint64_t w_es = (uint64_t)n_out * rb;
+    CUdeviceptr dw = 0, dx = 0, dyt = 0, dyr = 0, dex = 0, dtl = 0, desc = 0;
+    pthread_mutex_lock(&h->mu);
+    bool ok = cu.CtxSetCurrent(h->ctx) == 0 && cu.MemAlloc(&dw, wn) == 0 && cu.MemcpyHtoD(dw, w, wn) == 0 &&
+              cu.MemAlloc(&dx, fb * xn) == 0 && cu.MemsetD8(dx, 0, fb * xn) == 0 &&
+              cu.MemcpyHtoD(dx, x, fb * (size_t)ncol * n_in) == 0 && cu.MemAlloc(&dyt, fb * yn) == 0 &&
+              cu.MemAlloc(&dyr, fb * yn) == 0 && cu.MemAlloc(&dex, fi * (size_t)ncol) == 0 &&
+              cu.MemcpyHtoD(dex, ex, fi * (size_t)ncol) == 0 && cu.MemAlloc(&dtl, fi * 3 * (size_t)ntile) == 0 &&
+              cu.MemcpyHtoD(dtl, tl, fi * 3 * (size_t)ntile) == 0 &&
+              (!esc || (cu.MemAlloc(&desc, fb * (size_t)E) == 0 && cu.MemcpyHtoD(desc, esc, fb * (size_t)E) == 0));
+    ok = ok && ink2_mvsegt(h, dw, n_in, n_out, ntile, dx, n_in, dyt, n_out, dtl, w_es, desc) &&
+         ink2_mvseg(h, T_NVFP4, dw, n_in, n_out, 0, ncol, dx, n_in, dyr, n_out, dex, w_es, desc) &&
+         cu.MemcpyDtoH(y_tile, dyt, fb * yn) == 0 && cu.MemcpyDtoH(y_ref, dyr, fb * yn) == 0;
+    const CUdeviceptr all[] = { dw, dx, dyt, dyr, dex, dtl, desc };
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++)
+        if (all[i]) cu.MemFree(all[i]);
+    pthread_mutex_unlock(&h->mu);
+    free(ex);
+    free(tl);
     return ok;
 }
 // the depth attention as the host's block read / message input does it: the T positions' states [T][n_kv][H] normed
