@@ -279,6 +279,23 @@ Around the matvec:
   `make test-cuda-moe-limb MOE_LIMB_MODEL=<file>` on a real file
   (tests/test_cuda_moe_limb.c), and tests/test_moe_limb_default.py (the
   selection, the records, the scope guards, the stored rows and the plan).
+- **Inkling 2 Mini's expert products in a prompt (R4.48.47).** On the Inkling
+  CUDA route, a prompt (more than one position) takes an NVFP4 or IQ3_XXS
+  expert stack's experts of two or more columns as tiles of up to 16 columns,
+  in one launch over the experts: `k_mvsegt_nvfp4` and `k_mvsegt_iq3_xxs`. A
+  one-column expert, and every decode step, stays on the decode kernel
+  (`k_mvseg_nvfp4`, `k_mvseg_iq3_xxs`), and so does the resident step's bounded
+  body.
+  - Every row a tile writes is the decode kernel's bit for bit: the same
+    multiply-adds in the same order and the same tree for the lanes' sums. So
+    a prompt's expert rows equal a lone decode's.
+  - `k_mvsegt_nvfp4` computes the decode kernel's 32 lane partials on one
+    thread and adds them in its warp sum's order (`src/nvfp4_segt.h`).
+  - `k_mvsegt_iq3_xxs` keeps the decode kernel's lanes and its warp sum, over
+    the tile's live columns only.
+  - Gates: `test-nvfp4-segt` (the order, on the host) and `test-inkling2-cuda`
+    (x1), (x2), (ae), (k) and (ai) (each tile against the decode kernel, and
+    the expert body, on a CUDA host).
 - **MoE families on the tensor cores (moe-tc) and grouped (moe-grouped).**
   qwen3moe and gpt-oss run their dense projections through the tensor-core
   GEMM (and TC2 on 8.0+), and qwen3moe's prefill groups a tile's columns by
