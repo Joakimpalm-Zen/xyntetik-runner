@@ -1488,6 +1488,8 @@ int main(int argc, char **argv) {
             { "q/k/v, 20 positions (the products batched)", 256, 64, 20, 3, false },
             { "mlp, 20 positions", 256, 64, 20, 1, false },
             { "q/k/v at the real widths (H 2304, rank 64), 1 position", 2304, 64, 1, 3, false },
+            // R4.48.46 G1: the norms' faster read at a group's tail and past the 4096-float tile
+            { "mlp at H 4113 (past one norm tile, a 1-value group tail), 2 positions", 4113, 64, 2, 1, false },
         };
         for (size_t k = 0; k < sizeof mc / sizeof *mc; k++) {
             long nv = 0;
@@ -1886,9 +1888,13 @@ int main(int argc, char **argv) {
 #define FTZ_OFF() ((void)0)
 #define FTZ_BACK() ((void)0)
 #endif
-        // the norm rows (R4.48.9.3: one block a row, the row staged in tiles of INK2_NORM_TILE = 1024 by a block of
-        // 256 threads: the lengths around one block's width and around the tile, beside the real width 2304)
-        static const int nh[] = { 64, 255, 256, 257, 1023, 1024, 1025, 2304 };
+        // the norm rows (R4.48.9.3: one block a row, the row staged in tiles of INK2_NORM_TILE by a block of 256
+        // threads: the lengths around one block's width and around the tile, beside the real width 2304). R4.48.46 G1
+        // adds the lengths its faster read must keep: thread 0 adds the squares 16 at a time from four float4 reads,
+        // then the rest one by one, so the lengths under one group (1, 3, 15), at a group's edge (16, 17, 31, 33),
+        // around the real width (2303, 2305), around the 4096-float tile (4095, 4096, 4097) and past two tiles (8209)
+        static const int nh[] = { 1, 3, 15, 16, 17, 31, 33, 64, 255, 256, 257, 1023, 1024, 1025, 2303, 2304, 2305,
+                                  4095, 4096, 4097, 8209 };
         for (size_t hk = 0; hk < sizeof nh / sizeof *nh; hk++) {
             const int H = nh[hk], R = 6;
             float *x = malloc(sizeof(float) * (size_t)R * H), *wt = malloc(sizeof(float) * (size_t)H);
