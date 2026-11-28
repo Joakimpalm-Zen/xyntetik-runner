@@ -153,9 +153,15 @@ static size_t dev_alloc_bytes(size_t b) {
     const size_t g = b >= ((size_t)1 << 20) ? (size_t)2 << 20 : 512;
     return (b + g - 1) / g * g;
 }
-// R4.48.45: what the fit counts for the handle's reserved buffers ('dev buffers'): one function, so a test reads the
-// fit's own term
-static size_t fit_reserved_bytes(gpu_ink2 *h) { return gpu_ink2_reserved_bytes(h); }
+// R4.48.45: what the fit counts for the handle's reserved buffers ('dev buffers'): each buffer as the driver takes it
+// (dev_alloc_bytes), as the weights are counted; one function, so a test reads the fit's own term. It was their sum
+// as asked, 21.3 MB under what the 16 GB file's buffers take at 64K
+static size_t fit_reserved_bytes(gpu_ink2 *h) {
+    size_t c[64], b = 0;
+    const int n = gpu_ink2_reserved_caps(h, c, 64);
+    for (int k = 0; k < n; k++) b += dev_alloc_bytes(c[k]);
+    return b;
+}
 static int dev_count(void *c_, const ink2_tensor *t) {
     dev_walk *c = c_;
     const size_t vb = view_row_bytes(t) * (size_t)view_rows(t);

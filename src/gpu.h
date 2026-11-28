@@ -856,7 +856,6 @@ gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int 
                              const unsigned char *pack);
 bool       gpu_ink2_kvq8_ok(const gpu_ink2 *h);
 // R4.48.8.5: the bytes the handle's grown buffers hold (a placement's reservations), for --info fit's dry run
-size_t     gpu_ink2_reserved_bytes(gpu_ink2 *h);
 // R4.48.45: the reserved buffers one by one, each as asked; the count (at most max)
 int        gpu_ink2_reserved_caps(gpu_ink2 *h, size_t *caps, int max);
 // TEST-ONLY (R4.48.8.5): k_ink2_kv_store_q8 over [T][C] floats into a zeroed q8 ring of R rows from row s0; the ring back
