@@ -755,8 +755,8 @@ $(TEST_SAMPLER): tests/test_sampler.c $(OBJDIR)/sample.o $(HDR)
 # R4.48.50: the sampler's ranked order and its cost (tests/test_sample_order.c): no full-vocabulary comparison sort on
 # the unfiltered overflow, and every pick equal to the sampler's before the change (a recorded golden table)
 TEST_SAMPLE_ORDER = $(TEST_SAMPLER:test-sampler%=test-sample-order%)
-$(TEST_SAMPLE_ORDER): tests/test_sample_order.c tests/test_sample_order_goldens.h $(OBJDIR)/sample.o $(HDR)
-	$(CC) $(CFLAGS) -I src -I tests tests/test_sample_order.c $(OBJDIR)/sample.o -o $@ -lm
+$(TEST_SAMPLE_ORDER): tests/test_sample_order.c $(OBJDIR)/sample.o $(HDR)
+	$(CC) $(CFLAGS) -I src tests/test_sample_order.c $(OBJDIR)/sample.o -o $@ -lm
 
 # compiles src/json.c directly into the test with instrumented allocators
 $(TEST_JSON_OOM): tests/test_json_oom.c src/json.c src/json.h

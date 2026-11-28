@@ -53,6 +53,9 @@ typedef struct { float p; int id; } cand_t;
 // unfiltered sampler's overflow fell back to one, ~18 ms a token on a 200K vocabulary; it now ranks the vocabulary
 // with cand_rank_all instead, and none is run.
 unsigned long sample_test_full_sorts;
+// TEST-ONLY (tests/test_sample_order.c): rank the full vocabulary with qsort, as the sampler did before R4.48.50, so a
+// test compares the two rankings' picks inside one build (any compiler, any ISA) rather than against recorded picks
+int sample_test_force_qsort;
 
 // cand_cmp's order as one unsigned key, ascending: a scaled logit descending, NaN after every real value, and -0.0
 // equal to +0.0 (cand_cmp compares them equal). Ids break ties, which the stable sort below keeps.
@@ -85,6 +88,7 @@ static bool cand_rank_all(cand_t *c, int n) {
     free(tmp);
     return true;
 }
+
 static int cand_cmp(const void *a, const void *b) {
     const cand_t *x = a, *y = b;
     // A NaN logit (a poisoned upstream activation) must not reach qsort as
@@ -557,7 +561,7 @@ int sample_pick(sampler *s, float *logits, int n_vocab, sample_ok_fn ok, void *u
         // R4.48.50: ranked by cand_rank_all, qsort's exact order at linear cost (the unfiltered sampler reaches here
         // whenever its head overflows, so the old full qsort cost ~18 ms on a 200K vocabulary every few dozen tokens);
         // the comparison sort only if the radix sort's buffer cannot be had
-        if (!cand_rank_all(c, n_vocab)) {
+        if (sample_test_force_qsort || !cand_rank_all(c, n_vocab)) {
             sample_test_full_sorts++;
             qsort(c, n_vocab, sizeof(cand_t), cand_cmp);
         }
@@ -1069,4 +1073,21 @@ void sampler_describe(const sampler *s, const sampler_preset *p,
              "%s (temp %.2f, top_p %.2f, top_k %d, min_p %.2f, repeat_penalty %.2f)",
              p ? p->name : "custom", (double)s->temp, (double)s->top_p,
              s->top_k, (double)s->min_p, (double)s->repeat_penalty);
+}
+
+// TEST-ONLY (tests/test_sample_order.c): rank x[0..n) both ways, cand_rank_all and qsort with cand_cmp, from the
+// same ascending-id input; the first index where the two orders differ, -1 when they are the same, -2 out of memory
+int sample_test_rank_check(const float *x, int n) {
+    cand_t *a = malloc(sizeof(cand_t) * (size_t)n), *b = malloc(sizeof(cand_t) * (size_t)n);
+    int r = -2;
+    if (a && b) {
+        for (int i = 0; i < n; i++) a[i] = b[i] = (cand_t){ x[i], i };
+        if (cand_rank_all(a, n)) {
+            qsort(b, (size_t)n, sizeof(cand_t), cand_cmp);
+            r = -1;
+            for (int i = 0; i < n; i++) if (a[i].id != b[i].id) { r = i; break; }
+        }
+    }
+    free(a); free(b);
+    return r;
 }
