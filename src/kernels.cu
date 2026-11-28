@@ -5805,6 +5805,25 @@ extern "C" __global__ void __launch_bounds__(128) k_mvsegt_nvfp4(const uchar *wb
             }
     }
 }
+// R4.48.47 stage C (X2): the IQ3_XXS expert tile, its rows the decode body's (k_mvseg_iq3_xxs) bit for bit. IQ3_XXS's
+// decode lanes each take 8 values of every 256-value superblock (iq3xxs_lane_n), so every lane works at any width and
+// the in-warp form is exact by construction: IQ_LANE_BODY, the house's IQ twins' body (k_gemvb_iq3_xxs_x16's), runs
+// iq3xxs_lane_n for every row and column and warp_sum for every output, as the decode body does for one column (the
+// PTX: 9 fma.rn.f32 a row, column and superblock in both). What differs: one decode serves the tile's 16 columns, x is
+// staged in shared memory two superblocks at a time, and 512 threads (16 warps of IQ_TWR rows) share each staged copy.
+// Tiles: ink2_mvsegb's table, tile k0 + blockIdx.y = {first column, count <= 16, expert}; 32 rows a block.
+extern "C" __global__ void __launch_bounds__(512) k_mvsegt_iq3_xxs(const uchar *wb, const float *x, float *y, mv_args a,
+                                                                  const float *bias, const int *tiles, ka_u64 w_es,
+                                                                  int xcs, int ycs, int k0) {
+    const int *tl = tiles + 3 * (k0 + (int)blockIdx.y);
+    a.w_off += (ka_u64)tl[2] * w_es;
+    x += (ulong64)tl[0] * xcs;
+    y += (ulong64)tl[0] * ycs;
+    a.batch = tl[1];
+    a.xs = xcs;
+    a.ys = ycs;
+    IQ_LANE_BODY(iq3xxs_lane_n, 98, 16, 2)
+}
 // D1d.3a: the same, BOUNDED: launched over the tile bound, tile k0 + blockIdx.y live while below knd[0] (ntile)
 extern "C" __global__ void k_mvsegb_nvfp4_n(const uchar *wb, const float *x, float *y, mv_args a, const float *bias,
                                             const int *tiles, ka_u64 w_es, int xcs, int ycs, int k0, const float *esc,

@@ -13200,13 +13200,19 @@ static bool ink2_mvseg_n(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_o
 static CUfunction ink2_segb_fn(const gpu_ink2 *h, int type) {
     return type == T_NVFP4 ? h->mvsegb_nvfp4 : NULL;
 }
+// R4.48.47 stage C: the SIZED body's tile kernel for a stack type (the bounded body keeps ink2_segb_fn): NVFP4 the
+// re-blocked tile (P1b's without it), IQ3_XXS the in-warp IQ tile (X2); NULL: the type's columns run one at a time
+static CUfunction ink2_segt_fn(const gpu_ink2 *h, int type) {
+    if (type == T_NVFP4) return h->mvsegt_nvfp4 ? h->mvsegt_nvfp4 : h->mvsegb_nvfp4;
+    return type == T_IQ3_XXS ? h->mvsegt_iq3_xxs : NULL;
+}
 static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
                         CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc);
 static bool ink2_mvsegb(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
                         CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc) {
     // R4.48.47 stage B: an NVFP4 stack's tiles run the re-blocked tile, whose rows are the decode body's as these are
     // (the sized body only: the bounded launches, ink2_mvsegb_n, keep k_mvsegb_nvfp4_n)
-    if (type == T_NVFP4 && h->mvsegt_nvfp4)
+    if ((type == T_NVFP4 && h->mvsegt_nvfp4) || (type == T_IQ3_XXS && h->mvsegt_iq3_xxs))
         return ink2_mvsegt(h, type, w, n_in, n_out, ntile, x, xcs, y, ycs, d_tiles, w_es, esc);
     const unsigned rpb = 8, block = 256;
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
@@ -13231,7 +13237,9 @@ static bool ink2_mvsegb(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
 // decode body's per-column launch, so a decode step (T = 1) is unchanged; the bounded body (the resident step's)
 // keeps INK2_MVB_MIN
 #define INK2_SEGT_MIN 2
-static int ink2_tile_min(const gpu_ink2 *h) { return h->mvsegt_nvfp4 ? INK2_SEGT_MIN : INK2_MVB_MIN; }
+static int ink2_tile_min(const gpu_ink2 *h) {
+    return h->mvsegt_nvfp4 || h->mvsegt_iq3_xxs ? INK2_SEGT_MIN : INK2_MVB_MIN;   // stage C: the IQ3_XXS tile's as well
+}
 static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
                         CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc) {
     const CUfunction f = type == T_NVFP4 ? h->mvsegt_nvfp4 : type == T_IQ3_XXS ? h->mvsegt_iq3_xxs : NULL;
@@ -13275,7 +13283,7 @@ static bool ink2_experts_launch(gpu_ink2 *h, int i13, int i2, int type13, int ty
 static bool ink2_experts_fused(gpu_ink2 *h, int i13, int i2, int type13, int type2, size_t rb13, size_t rb2, int H,
                                int F, int E, int T, const float *x, const int *idx, const int *off, const float *wv,
                                int nall, const float *s13, const float *s2, float gate_cap, float up_cap, float *out) {
-    const bool tiled = !h->mv_ref && (ink2_segb_fn(h, type13) || ink2_segb_fn(h, type2));
+    const bool tiled = !h->mv_ref && (ink2_segt_fn(h, type13) || ink2_segt_fn(h, type2));
     const int tmin = ink2_tile_min(h);
     int nbig = 0, ntile = 0;
     for (int e = 0; tiled && e < E; e++)
@@ -13384,7 +13392,7 @@ static bool ink2_experts_launch(gpu_ink2 *h, int i13, int i2, int type13, int ty
         }
         return ok;
     }
-    const int jb13 = nbig && ink2_segb_fn(h, type13) ? nbig : 0, jb2 = nbig && ink2_segb_fn(h, type2) ? nbig : 0;
+    const int jb13 = nbig && ink2_segt_fn(h, type13) ? nbig : 0, jb2 = nbig && ink2_segt_fn(h, type2) ? nbig : 0;
     int nh = H, ss = H, ds = H, f2 = 2 * F, nf = F;
     for (int j0 = 0; ok && j0 < nall; j0 += 65535) {   // the gather: column j = x[idx[j]]
         const unsigned g = (unsigned)(nall - j0 < 65535 ? nall - j0 : 65535);
@@ -13605,7 +13613,7 @@ static bool ink2_route_experts_core(gpu_ink2 *h, int ir, float scale, int K, int
     bool ok = cu.MemsetD8(dout, 0, fb * (size_t)T * H) == 0 &&
               ink2_route_launch(h, ir, E, H, K, T, scale, want_mg, dx, dbr);
     // the expert body's tables from the choices (k_ink2_route_tables, ink2_experts_fused's host loops' order)
-    const int tiled = !h->mv_ref && (ink2_segb_fn(h, type13) || ink2_segb_fn(h, type2));
+    const int tiled = !h->mv_ref && (ink2_segt_fn(h, type13) || ink2_segt_fn(h, type2));   // the tables (both bodies)
     // R4.48.47 stage B: the sized body's threshold (ink2_tile_min); the bounded body's stays INK2_MVB_MIN, as its
     // tile bound below assumes
     int e_ = E, t_ = T, k_ = K, tl_ = tiled, mvb = bounded ? INK2_MVB_MIN : ink2_tile_min(h);
