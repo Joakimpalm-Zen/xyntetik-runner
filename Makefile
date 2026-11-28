@@ -4835,6 +4835,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_muse_auto_toolchoice.py \
     tests/test_muse_glimmer.py \
     tests/test_mv_fuse.py \
+    tests/test_mvseg_prefetch.py \
     tests/test_named_contexts.py \
     tests/test_native_xml_routing.py \
     tests/test_nemotron_hetero_moe.py \
