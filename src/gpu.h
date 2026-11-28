@@ -744,6 +744,8 @@ size_t     gpu_ink2_bytes(const gpu_ink2 *h);   // the device bytes held
 int        gpu_ink2_count(const gpu_ink2 *h);   // the tensors put
 // whether the handle's products (gpu_ink2_lin) take tensors of this ggml type: its module has the type's kernel
 bool       gpu_ink2_runs(const gpu_ink2 *h, int type);
+// R4.48.39 stage 2: whether the handle runs an expert stack of this type (its segmented kernel too)
+bool       gpu_ink2_seg_runs(const gpu_ink2 *h, int type);
 // the products' activation and output buffers allocated now at these sizes, so a fit check made after it counts them;
 // gpu_ink2_lin then runs a wider product's columns in groups these buffers hold (at least one column, the one case
 // that grows them). False: no device memory.
