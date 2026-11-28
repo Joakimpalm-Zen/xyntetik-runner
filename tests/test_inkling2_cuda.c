@@ -380,6 +380,10 @@ static double core_case(int hd, int global, int window, int R, const int *chunks
 // `used` experts starting at (t * 5 + 1) % E stepping 3 (so experts repeat across positions), plus expert `all` at
 // every position (-1: none) and expert `none` never. *nval the values compared; returns the values whose bits differ,
 // -1 if a call did not run.
+// R4.48.47 stage B: the sized expert body tiles an NVFP4 expert of at least 2 columns (k_mvsegt_nvfp4, the decode
+// body's rows). One column stays on the decode body's per-column launch, so a decode step (T = 1) is unchanged; the
+// bounded body (the resident step's) keeps 16.
+#define INK2_TEST_SEGT_MIN 2
 static long exp_identity(int type, int H, int F, int E, int T, int used, int all, int none, long *nval) {
     const size_t rb13 = type == T_NVFP4 ? (size_t)H / 64 * 36 : (size_t)H * 2, rb2 = type == T_NVFP4 ? (size_t)F / 64 * 36 : (size_t)F * 2;
     unsigned char *w13 = malloc((size_t)E * 2 * F * rb13), *w2 = malloc((size_t)E * H * rb2);
@@ -431,7 +435,7 @@ static long exp_identity(int type, int H, int F, int E, int T, int used, int all
             int n = 0;
             for (int t = 0; t < T; t++) n += ch[(size_t)t * E + e];
             g_obs.nall += n;
-            g_obs.nbig += n >= 16;
+            g_obs.nbig += n >= INK2_TEST_SEGT_MIN;   // the sized body's NVFP4 tile threshold (R4.48.47 stage B)
         }
         gpu_ink2_test_experts_ref(h, 1);   // the reference: the former per-expert launches, each product per column
         gpu_ink2_test_mv_ref(h, 1);
@@ -2331,11 +2335,12 @@ int main(int argc, char **argv) {
         kv_q8_on = false;
     }
     // (ae) the second read's P2 3 (and 2): the 16-column threshold observed, not only its bits: a dense product runs
-    // batched from 16 columns and per column below (one batched dispatch a product), an NVFP4 expert body tiles only
-    // an expert of 16+ columns (one tiled dispatch each for gate_up and down); the padded buffers hold INK2_XPAD
-    // columns past their last (x of a product, the gathered x and the activations, the attention output); the wide
-    // products at partial tiles (17, 33 columns) bit for bit; and P2 2: an attention call without a reservation keeps
-    // its stored logits within INK2_LOGITS_CAP (16 MiB) and still equals the reference kernel bit for bit
+    // batched from 16 columns and per column below (one batched dispatch a product), an NVFP4 expert body tiles an
+    // expert of 2+ columns since R4.48.47, 16+ before (one tiled dispatch each for gate_up and down); the padded
+    // buffers hold INK2_XPAD columns past their last (x of a product, the gathered x and the activations, the
+    // attention output); the wide products at partial tiles (17, 33 columns) bit for bit; and P2 2: an attention call
+    // without a reservation keeps its stored logits within INK2_LOGITS_CAP (16 MiB) and still equals the reference
+    // kernel bit for bit
     {
         static const int Ts[] = { 1, 15, 16, 17, 48 };
         static const struct { int type; const char *name; } ty[] = { { T_BF16, "BF16" }, { T_NVFP4, "NVFP4" } };
@@ -2359,16 +2364,19 @@ int main(int argc, char **argv) {
             CHECK(d == 0 && nv > 0 && g_obs.nb == 1, "(ae) %s: %ld of %ld values differ from the per-column launches' "
                   "(want 0); %ld batched dispatches (want 1)", wc[k].what, d, nv, g_obs.nb);
         }
-        static const struct { int T, all; const char *what; } ec[] = {
-            { 17, 3, "17 positions, expert 3 at every position (17 columns: tiled)" },
-            { 15, 3, "15 positions, expert 3 at every position (15 columns: no expert tiles)" },
+        // R4.48.47 stage B: an NVFP4 expert tiles from 2 columns on the sized body (it was 16): 15 columns tile now,
+        // and a one-position body (every expert 1 column) still has no tile
+        static const struct { int T, all, tiles; const char *what; } ec[] = {
+            { 17, 3, 1, "17 positions, expert 3 at every position (17 columns: tiled)" },
+            { 15, 3, 1, "15 positions, expert 3 at every position (15 columns: tiled since R4.48.47)" },
+            { 1, 3, 0, "1 position, 3 experts (1 column each: no expert tiles, the decode step's shape)" },
         };
         for (size_t k = 0; k < sizeof ec / sizeof *ec; k++) {
             long nv = 0;
             const long d = exp_identity(T_NVFP4, 256, 128, 16, ec[k].T, 2, ec[k].all, -1, &nv);
             const long want = g_obs.nbig > 0 ? 2 : 0;
             const size_t we = sizeof(float) * ((size_t)g_obs.nall + 16) * 256, wa = sizeof(float) * ((size_t)g_obs.nall + 16) * (2 * 128);
-            CHECK(d == 0 && nv > 0 && g_obs.nb == want && (ec[k].T >= 16) == (g_obs.nbig > 0) && g_obs.caps[2] >= we &&
+            CHECK(d == 0 && nv > 0 && g_obs.nb == want && ec[k].tiles == (g_obs.nbig > 0) && g_obs.caps[2] >= we &&
                   g_obs.caps[3] >= wa, "(ae) the NVFP4 expert body, %s: %ld tiled dispatches (want %ld; %ld experts of 16+ "
                   "columns); the gathered x %zu bytes (want >= %zu) and the activations %zu (want >= %zu: %ld columns + "
                   "16)", ec[k].what, g_obs.nb, want, g_obs.nbig, g_obs.caps[2], we, g_obs.caps[3], wa, g_obs.nall);
