@@ -1260,6 +1260,8 @@ int main(int argc, char **argv) {
         const struct { int type; const char *name; float scale; } ty[] = {
             { T_F32, "F32", 1.0f }, { T_BF16, "BF16", 1.0f }, { T_Q8_0, "Q8_0", 1.0f }, { T_NVFP4, "NVFP4", 1.0f },
             { T_NVFP4, "NVFP4 factor 0.75", 0.75f }, { T_IQ3_XXS, "IQ3_XXS", 1.0f },
+            // R4.48.39 stage 2: the K rungs as dense products (qs_fill's rows: sane scales and its boundary blocks)
+            { T_Q4_K, "Q4_K", 1.0f },
         };
         uint32_t seed = 12345u;
 #define RND() (seed = seed * 1664525u + 1013904223u, seed >> 8)
@@ -1267,6 +1269,12 @@ int main(int argc, char **argv) {
         for (int i = 0; i < NT * NI; i++) x[i] = (float)((int)(RND() % 2001u) - 1000) / 1000.0f;
         gpu_ink2 *h = gpu_ink2_bind();
         CHECK(h && !gpu_ink2_runs(h, T_F16), "(i) a handle binds, and its products take no F16 (the F16 file's premise)");
+        // R4.48.39 stage 2: a K rung runs as a dense product, never as an expert stack (no segmented kernel), so
+        // dev_wanted keeps a stack of it on the host
+        CHECK(h && gpu_ink2_runs(h, T_Q4_K) && !gpu_ink2_seg_runs(h, T_Q4_K) && gpu_ink2_seg_runs(h, T_Q8_0),
+              "(i) Q4_K runs as a dense product (%d) and not as an expert stack (%d); a Q8_0 stack does (%d)",
+              h ? gpu_ink2_runs(h, T_Q4_K) : -1, h ? gpu_ink2_seg_runs(h, T_Q4_K) : -1,
+              h ? gpu_ink2_seg_runs(h, T_Q8_0) : -1);
         for (size_t k = 0; h && k < sizeof ty / sizeof *ty; k++) {
             const int type = ty[k].type;
             const size_t rb = (size_t)NI / (size_t)ggml_block_size(type) * ggml_type_size(type);
@@ -1286,9 +1294,10 @@ int main(int argc, char **argv) {
                     for (size_t b = 0; b < rb; b += 34) { row[b] = 0x1f; row[b + 1] = 0x21; }   // d = f16 0x211f (0.01)
                 else if (type == T_NVFP4)
                     for (size_t b = 0; b < rb; b += 36) memset(row + b, 0x30, 4);   // each sub-block's UE4M3 scale 0.5
-                else
+                else if (type == T_IQ3_XXS)
                     for (size_t b = 0; b < rb; b += 98) { row[b] = 0x1f; row[b + 1] = 0x21; }   // d = 0.01
             }
+            if (w && (type == T_Q4_K || type == T_Q5_K || type == T_Q6_K)) qs_fill(type, w, NR, rb, &seed);
             double ref[NT * NO], top = 0;
             float dq[NI], y[NT * NO];
             for (int o = 0; w && o < NO; o++) {
@@ -2465,14 +2474,16 @@ int main(int argc, char **argv) {
         // R4.48.39 stage 2, red first: a Q8_0 dense product runs as mainstream's GEMVB tiles from 2 columns (one batched
         // dispatch a call, every column the decode GEMV k_gemv_q8_0's bits), and one column (a decode step) as that GEMV
         static const int Tq[] = { 1, 2, 5, 9, 16, 17, 48 };
-        for (size_t k = 0; k < sizeof Tq / sizeof *Tq; k++) {
-            long nv = 0;
-            const long d = lin_identity(T_Q8_0, 2304, 3072, Tq[k], &nv);
-            const long want = Tq[k] >= 2;
-            CHECK(d == 0 && nv > 0 && g_obs.nb == want, "(ae) a Q8_0 dense product (2304 -> 3072) at %d columns: %ld of "
-                  "%ld values differ from the per-column launches' (want 0); %ld batched dispatches (want %ld)", Tq[k], d,
-                  nv, g_obs.nb, want);
-        }
+        static const struct { int type; const char *name; } dq[] = { { T_Q8_0, "Q8_0" }, { T_Q4_K, "Q4_K" } };
+        for (size_t u = 0; u < sizeof dq / sizeof *dq; u++)
+            for (size_t k = 0; k < sizeof Tq / sizeof *Tq; k++) {
+                long nv = 0;
+                const long d = lin_identity(dq[u].type, 2304, 3072, Tq[k], &nv);
+                const long want = Tq[k] >= 2;
+                CHECK(d == 0 && nv > 0 && g_obs.nb == want, "(ae) a %s dense product (2304 -> 3072) at %d columns: %ld "
+                      "of %ld values differ from the per-column launches' (want 0); %ld batched dispatches (want %ld)",
+                      dq[u].name, Tq[k], d, nv, g_obs.nb, want);
+            }
         static const struct { int type, n_in, n_out, T; const char *what; } wc[] = {
             { T_BF16, 2304, 3072, 17, "BF16 at q_proj's widths (2304 -> 3072), 17 columns (a tile of 16 and one of 1)" },
             { T_NVFP4, 2304, 2304, 33, "NVFP4 at gate_up's widths (2304 -> 2304), 33 columns (two tiles and one of 1)" },

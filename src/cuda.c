@@ -14843,6 +14843,10 @@ bool gpu_ink2_get(gpu_ink2 *h, int i, void *rows, size_t bytes, float *scale, in
 }
 size_t gpu_ink2_bytes(const gpu_ink2 *h) { return h ? h->bytes : 0; }
 int gpu_ink2_count(const gpu_ink2 *h) { return h ? h->n : 0; }
+// R4.48.39 stage 2 (gpu.h): an expert stack of this type runs on the device only with its segmented kernel too
+bool gpu_ink2_seg_runs(const gpu_ink2 *h, int type) {
+    return h && type >= 0 && type < KT_N && h->mv[type] && h->mvseg[type];
+}
 bool gpu_ink2_runs(const gpu_ink2 *h, int type) {
     return h && type >= 0 && type < KT_N && (h->mv[type] || h->mvd[type]);   // R4.48.39 stage 2: or a dense GEMV
 }
