@@ -2,8 +2,8 @@
 
 The tray puts a small icon in the macOS menu bar, the Windows notification
 area, or a Linux desktop's tray (a StatusNotifierItem on the session bus).
-Clicking it shows **every runner instance live on the machine** — however it
-was started — with its loaded models, and lets you stop any of them or launch
+Clicking it shows **every runner instance live on the machine**, however it
+was started, with its loaded models, and lets you stop any of them or launch
 one pre-configured "desktop-managed" server. On Linux it needs a desktop
 session with a tray host (Ubuntu's GNOME ships its AppIndicator extension);
 without one, `--tray` says which part is missing and exits 1
