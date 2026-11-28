@@ -5716,6 +5716,95 @@ extern "C" __global__ void k_mvsegb_nvfp4(const uchar *wb, const float *x, float
     const float scale = esc ? esc[tl[2]] : 1.0f;
     NVFP4_B_BODY(xt, xcs, cnt, yt, ycs, scale)
 }
+// R4.48.47 stage B (X1): the NVFP4 expert tile re-blocked, its rows the decode body's (k_mvseg_nvfp4) bit for bit. The
+// tile above keeps the decode body's lane map, a warp a row and a lane a 64-value block, so at Inkling's down width
+// (1152: 18 blocks) 14 of 32 lanes idle; it re-stages x for every 8 rows and does one shared load per FMA (0.69 TFLOPS
+// on the 16 GB card). Here a THREAD computes all 32 lane partials of its outputs (nvfp4_segt.h): each partial as that
+// lane's chain (nvt_sub over its blocks l, l + 32, ... in order, from the same decoded weights and activations), the
+// partials walked in warp_sum's post-order (nvt_leaf) and added as its shuffles add them (nvt_fold), a lane with no
+// block the literal +0.0; then the factor's one multiply. No lane idles at any width. Each 64-value block's x (the
+// tile's 16 columns) and weights (64 rows' 36 bytes) are staged once for the block's 64 rows and 16 columns; the x a
+// warp reads is one address for all its threads (a broadcast). 128 threads: warp w the rows 32 (w & 1) .. + 31, a
+// thread one row, and the tile's columns 8 (w >> 1) .. + 7. Tiles: ink2_mvsegb's table, {first column, count <= 16,
+// expert} at tile k0 + blockIdx.y; 64 rows a block (blockIdx.x).
+#include "nvfp4_segt.h"
+#define NVT_ROWS 64
+#define NVT_COLS 16
+extern "C" __global__ void __launch_bounds__(128) k_mvsegt_nvfp4(const uchar *wb, const float *x, float *y, mv_args a,
+                                                                 const float *bias, const int *tiles, ka_u64 w_es,
+                                                                 int xcs, int ycs, int k0, const float *esc) {
+    __shared__ float kv[16];
+    __shared__ __align__(16) float xs[NVT_COLS][64];
+    __shared__ uint ws[NVT_ROWS][9];
+    const int *tl = tiles + 3 * (k0 + (int)blockIdx.y);
+    const int c0 = tl[0], cnt = tl[1], ex = tl[2];
+    const float scale = esc ? esc[ex] : 1.0f;
+    const uchar *we = wb + a.w_off + (ka_u64)ex * w_es;
+    const int nb = a.n_in / 64, tid = (int)threadIdx.x, warp = tid >> 5;
+    const int row0 = (int)blockIdx.x * NVT_ROWS, rl = (warp & 1) * 32 + (tid & 31), row = row0 + rl;
+    const int cb = (warp >> 1) * 8, nc = cnt - cb <= 0 ? 0 : (cnt - cb < 8 ? cnt - cb : 8);   // warp-uniform
+    const bool live = row < a.n_out && nc > 0;
+    if (tid < 16) kv[tid] = kv_mxfp4[tid];
+    nvt_tree tr[8];
+    _Pragma("unroll")
+    for (int c = 0; c < 8; c++) tr[c].n0 = tr[c].n1 = tr[c].n2 = tr[c].n3 = tr[c].n4 = tr[c].root = 0.0f;
+    for (int j = 0; j < 32; j++) {
+        const int l = nvt_leaf(j);
+        float s[8];
+        _Pragma("unroll")
+        for (int c = 0; c < 8; c++) s[c] = 0.0f;
+        for (int b = l; b < nb; b += 32) {
+            __syncthreads();   // the last block's staging is read (and kv written, before the first)
+            for (int i = tid; i < NVT_COLS * 16; i += 128) {
+                const int c = i >> 4, q = i & 15;
+                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (c < cnt) v = *(const float4 *)(x + (ulong64)(c0 + c) * xcs + (ulong64)b * 64 + 4 * q);
+                *(float4 *)&xs[c][4 * q] = v;
+            }
+            for (int i = tid; i < NVT_ROWS * 9; i += 128) {
+                const int r = i / 9, m = i - 9 * r;
+                ws[r][m] = row0 + r < a.n_out ? *(const uint *)(we + ((ulong64)(row0 + r) * nb + b) * 36 + 4 * m) : 0u;
+            }
+            __syncthreads();
+            if (live) {
+                const uint *wr = ws[rl];
+                const uint sc4 = wr[0];   // the block's four scale bytes, sub-block 0 lowest
+                _Pragma("unroll")
+                for (int sub = 0; sub < 4; sub++) {
+                    const float d = ue4m3f((uchar)(sc4 >> (8 * sub)));
+                    const uint q0 = wr[1 + 2 * sub], q1 = wr[2 + 2 * sub];   // bytes 4 + 8 sub .. + 7
+                    float w[16];
+                    _Pragma("unroll")
+                    for (int k2 = 0; k2 < 8; k2++) {
+                        const uint by = ((k2 < 4 ? q0 : q1) >> (8 * (k2 & 3))) & 0xFFu;
+                        w[k2] = kv[by & 0xFu];
+                        w[8 + k2] = kv[by >> 4];
+                    }
+                    _Pragma("unroll")
+                    for (int c = 0; c < 8; c++) {
+                        if (c < nc) {
+                            const float4 *xp = (const float4 *)&xs[cb + c][16 * sub];
+                            const float4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+                            const float xv[16] = { x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w,
+                                                   x2.x, x2.y, x2.z, x2.w, x3.x, x3.y, x3.z, x3.w };
+                            s[c] = nvt_sub(s[c], d, w, xv);
+                        }
+                    }
+                }
+            }
+        }
+        _Pragma("unroll")
+        for (int c = 0; c < 8; c++) nvt_fold(&tr[c], j, s[c]);
+    }
+    if (row < a.n_out) {
+        _Pragma("unroll")
+        for (int c = 0; c < 8; c++)
+            if (c < nc) {
+                const float v = __fmul_rn(tr[c].root, scale);
+                y[(ulong64)(c0 + cb + c) * ycs + row] = a.has_bias ? __fadd_rn(v, bias[row]) : v;
+            }
+    }
+}
 // D1d.3a: the same, BOUNDED: launched over the tile bound, tile k0 + blockIdx.y live while below knd[0] (ntile)
 extern "C" __global__ void k_mvsegb_nvfp4_n(const uchar *wb, const float *x, float *y, mv_args a, const float *bias,
                                             const int *tiles, ka_u64 w_es, int xcs, int ycs, int k0, const float *esc,

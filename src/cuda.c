@@ -13198,8 +13198,14 @@ static bool ink2_mvseg_n(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_o
 static CUfunction ink2_segb_fn(const gpu_ink2 *h, int type) {
     return type == T_NVFP4 ? h->mvsegb_nvfp4 : NULL;
 }
+static bool ink2_mvsegt(gpu_ink2 *h, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
+                        CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc);
 static bool ink2_mvsegb(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
                         CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc) {
+    // R4.48.47 stage B: an NVFP4 stack's tiles run the re-blocked tile, whose rows are the decode body's as these are
+    // (the sized body only: the bounded launches, ink2_mvsegb_n, keep k_mvsegb_nvfp4_n)
+    if (type == T_NVFP4 && h->mvsegt_nvfp4)
+        return ink2_mvsegt(h, w, n_in, n_out, ntile, x, xcs, y, ycs, d_tiles, w_es, esc);
     const unsigned rpb = 8, block = 256;
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
     bool ok = true;
