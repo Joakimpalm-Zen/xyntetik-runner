@@ -79,6 +79,8 @@ test-atem-oom.exe
 test-template-families
 test-template-families.exe
 test-sampler
+test-sample-order
+test-sample-order.exe
 test-upload-report
 test-upload-report.exe
 test-sampler.exe
