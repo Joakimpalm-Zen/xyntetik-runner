@@ -14,12 +14,13 @@
 #include "sample.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-extern unsigned long sample_test_full_sorts;   // TEST-ONLY (sample.c)
+extern _Atomic unsigned long sample_test_full_sorts;   // TEST-ONLY (sample.c)
 extern int sample_test_force_qsort;            // TEST-ONLY (sample.c)
 int sample_test_rank_check(const float *x, int n);   // TEST-ONLY (sample.c): -1 when the radix rank is qsort's
 
@@ -87,15 +88,15 @@ int main(void) {
     if (!base || !x) return 2;
     // 1. the overflow case must not sort the whole vocabulary
     make_logits(base, 200058, 0);
-    unsigned long before = sample_test_full_sorts;
+    unsigned long before = atomic_load(&sample_test_full_sorts);
     for (uint64_t seed = 1; seed <= 4; seed++) {
         sampler s = setting(0, seed);
         memcpy(x, base, sizeof(float) * 200058);
         sample_pick(&s, x, 200058, NULL, NULL);
     }
-    CHECK(sample_test_full_sorts == before,
-          "1. the unfiltered sampler on a 200,058 vocabulary whose head overflows sorts the whole vocabulary %lu "
-          "times in 4 picks (want 0)", sample_test_full_sorts - before);
+    unsigned long sorts = atomic_load(&sample_test_full_sorts) - before;
+    CHECK(sorts == 0, "1. the unfiltered sampler on a 200,058 vocabulary whose head overflows sorts the whole "
+          "vocabulary %lu times in 4 picks (want 0)", sorts);
     // 3. the radix rank against qsort with cand_cmp, on the float classes a compiler or the FPU may treat specially:
     // interleaved -0.0 and +0.0 (cand_cmp ties them, so ids order them; under -ffast-math's no-signed-zeros a
     // `p == 0.0f` branch can be deleted, ranking -0.0 apart: Apple Clang does, and GCC does in some contexts),

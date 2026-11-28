@@ -12,6 +12,7 @@
 #include "pm_order.h"   // PM_IN_ORDER: sums a portable build keeps in order (R6.86)
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 
 static uint64_t rng_next(uint64_t *s) {
@@ -52,18 +53,22 @@ typedef struct { float p; int id; } cand_t;
 // TEST-ONLY (tests/test_sample_order.c): comparison sorts of the whole vocabulary the sampler has run. R4.48.50: the
 // unfiltered sampler's overflow fell back to one, ~18 ms a token on a 200K vocabulary; it now ranks the vocabulary
 // with cand_rank_all instead, and none is run.
-unsigned long sample_test_full_sorts;
+_Atomic unsigned long sample_test_full_sorts;   // concurrent slots sample at once: relaxed atomic adds
 // TEST-ONLY (tests/test_sample_order.c): rank the full vocabulary with qsort, as the sampler did before R4.48.50, so a
 // test compares the two rankings' picks inside one build (any compiler, any ISA) rather than against recorded picks
 int sample_test_force_qsort;
 
 // cand_cmp's order as one unsigned key, ascending: a scaled logit descending, NaN after every real value, and -0.0
 // equal to +0.0 (cand_cmp compares them equal). Ids break ties, which the stable sort below keeps.
+// The bits are read once through fp_bits_f32's barrier and changed only as integers. A float rewrite such as
+// `if (p == 0.0f) p = 0.0f;` is a no-op under -ffast-math's no-signed-zeros and is deleted (Apple Clang always, GCC
+// once inlined into the radix loop), which ranked -0.0 after +0.0. The zero test itself stays a float compare: it is
+// what cand_cmp does, so where the FPU flushes subnormals (a -ffast-math binary on x86 Linux) they tie with zero here
+// exactly as there.
 static inline uint32_t cand_key(float p) {
-    if (fp_isnan(p)) return 0xFFFFFFFFu;   // no real value reaches it: that bit pattern is a NaN's
-    if (p == 0.0f) p = 0.0f;              // -0.0 ranks with +0.0
-    uint32_t b;
-    memcpy(&b, &p, sizeof b);
+    uint32_t b = fp_bits_f32(p);
+    if ((b & 0x7FFFFFFFu) > 0x7F800000u) return 0xFFFFFFFFu;   // a NaN: after every real value (none has this key)
+    if (p == 0.0f) b = 0;                                      // +-0 (and flushed subnormals) rank as +0.0
     const uint32_t asc = (b & 0x80000000u) ? ~b : (b | 0x80000000u);   // ascending in the value
     return ~asc;                                                        // descending
 }
@@ -562,7 +567,7 @@ int sample_pick(sampler *s, float *logits, int n_vocab, sample_ok_fn ok, void *u
         // whenever its head overflows, so the old full qsort cost ~18 ms on a 200K vocabulary every few dozen tokens);
         // the comparison sort only if the radix sort's buffer cannot be had
         if (sample_test_force_qsort || !cand_rank_all(c, n_vocab)) {
-            sample_test_full_sorts++;
+            atomic_fetch_add_explicit(&sample_test_full_sorts, 1, memory_order_relaxed);
             qsort(c, n_vocab, sizeof(cand_t), cand_cmp);
         }
         int pick = pick_scaled(s, c, want_k, 0, r_pre, NULL);
