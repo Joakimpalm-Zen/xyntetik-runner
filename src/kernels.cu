@@ -3546,97 +3546,136 @@ extern "C" __global__ void k_attn_dec_seq(const float *q, const ulong64 *kcp,
 // Blocks are staged SMPAD floats apart, not 32: with a 32-float stride the
 // four block-groups of a warp land on the same eight banks (4-way conflict);
 // the odd stride spreads them across all 32.
-#define GEMVB_Q8_0_C(NAME, NC, CH)                                             \
-extern "C" __global__ void NAME(MV_PARAMS) {                                   \
-    __shared__ float xsm[NC][(CH) * SMPAD];                                    \
-    enum { R = DQ_TWR(NC) };                                                   \
-    unsigned warp = threadIdx.x >> 5;                                          \
-    unsigned lane = threadIdx.x & 31;                                          \
-    unsigned row0 = (blockIdx.x * GEMM_WARPS + warp) * R;                      \
-    int nb = a.n_in / 32;                                                      \
-    int nc = a.batch < (NC) ? a.batch : (NC);                                  \
-    const uchar *rw[R];                                                        \
-    _Pragma("unroll") for (int r = 0; r < R; r++)                              \
-        rw[r] = wb + a.w_off +                                                 \
+#define GEMVB_Q8_0_C(NAME, NC, CH)                                            \
+extern "C" __global__ void __launch_bounds__(GEMM_WARPS * 32) NAME(MV_PARAMS) { \
+    /* R4.48.39 stage 2: the K twins' load pipeline, the values and their   \
+       order unchanged. x is staged into two buffers of CH blocks (the       \
+       same shared bytes as one buffer of 2 * CH): the next chunk's x is     \
+       loaded into registers while this one computes, then stored into the   \
+       other buffer, one barrier a chunk. Each four-block trip's weights are \
+       loaded one trip ahead. Every lane still takes the same elements, and  \
+       each (row, column) adds the same expressions in the same order. */     \
+    __shared__ float xsm[2][NC][(CH) * SMPAD];                                \
+    enum { R = DQ_TWR(NC), NT = GEMM_WARPS * 32, CE = (CH) * 32,              \
+           PF = (NC) * CE / NT };                                             \
+    unsigned warp = threadIdx.x >> 5;                                         \
+    unsigned lane = threadIdx.x & 31;                                         \
+    unsigned row0 = (blockIdx.x * GEMM_WARPS + warp) * R;                     \
+    int nb = a.n_in / 32;                                                     \
+    int nc = a.batch < (NC) ? a.batch : (NC);                                 \
+    const uchar *rw[R];                                                       \
+    _Pragma("unroll") for (int r = 0; r < R; r++)                             \
+        rw[r] = wb + a.w_off +                                                \
                 (ulong64)(row0 + r < (unsigned)a.n_out ? row0 + r : 0) * nb * 34; \
-    int bsub = (int)(lane >> 3);                                               \
-    int boff = ((int)lane & 7) * 4;                                            \
-    float s[R][NC];                                                            \
-    _Pragma("unroll") for (int r = 0; r < R; r++)                              \
-        _Pragma("unroll") for (int t = 0; t < NC; t++) s[r][t] = 0.0f;         \
-    for (int cs = 0; cs < nb; cs += (CH)) {                                    \
-        int cblocks = nb - cs < (CH) ? nb - cs : (CH);                         \
-        int celems  = cblocks * 32;                                            \
-        int base_e  = cs * 32;                                                 \
-        _Pragma("unroll")                                                      \
-        for (int t = 0; t < NC; t++) {                                         \
-            if (t >= nc) continue;                                             \
-            const float *xg = x + (ulong64)t * a.xs + base_e;                  \
-            for (int e = threadIdx.x; e < celems; e += blockDim.x)             \
-                xsm[t][(e >> 5) * SMPAD + (e & 31)] = xg[e];                   \
-        }                                                                      \
-        __syncthreads();                                                       \
-        /* chunks are CH-aligned and CH is a multiple of 4, so the batch-1     \
-           kernel's b4 = nb & ~3 boundary falls inside the LAST chunk at       \
-           exactly cblocks & ~3: every lane sees the same four-block trips,    \
-           then the same tail, in that order */                                \
-        int c4 = cblocks & ~3;                                                 \
-        for (int bi = 0; bi < c4; bi += 4) {                                   \
-            float d[R], q[R][4];                                               \
-            _Pragma("unroll")                                                  \
-            for (int r = 0; r < R; r++) {                                      \
-                const uchar *blk = rw[r] + (ulong64)(cs + bi + bsub) * 34;     \
-                d[r] = f16f(blk);                                              \
-                const uchar *qp = blk + 2 + boff;                              \
-                ushort16 u0 = *(const ushort16 *)qp,                           \
-                         u1 = *(const ushort16 *)(qp + 2);                     \
-                q[r][0] = (float)(int)(signed char)(u0 & 0xFF);                \
-                q[r][1] = (float)(int)(signed char)(u0 >> 8);                  \
-                q[r][2] = (float)(int)(signed char)(u1 & 0xFF);                \
-                q[r][3] = (float)(int)(signed char)(u1 >> 8);                  \
-            }                                                                  \
-            int xo = (bi + bsub) * SMPAD + boff;                               \
-            _Pragma("unroll")                                                  \
-            for (int t = 0; t < NC; t++) {                                     \
-                if (t >= nc) continue;                                         \
-                const float *xp = xsm[t] + xo;                                 \
-                float x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];          \
-                _Pragma("unroll")                                              \
-                for (int r = 0; r < R; r++)                                    \
-                    s[r][t] += d[r] * (q[r][0] * x0 + q[r][1] * x1 +           \
-                                       q[r][2] * x2 + q[r][3] * x3);           \
-            }                                                                  \
-        }                                                                      \
-        for (int bi = c4; bi < cblocks; bi++) {                                \
-            float d[R], qv[R];                                                 \
-            _Pragma("unroll")                                                  \
-            for (int r = 0; r < R; r++) {                                      \
-                const uchar *blk = rw[r] + (ulong64)(cs + bi) * 34;            \
-                d[r] = f16f(blk);                                              \
-                qv[r] = (float)((const signed char *)(blk + 2))[lane];         \
-            }                                                                  \
-            _Pragma("unroll")                                                  \
-            for (int t = 0; t < NC; t++) {                                     \
-                if (t >= nc) continue;                                         \
-                float xv = xsm[t][bi * SMPAD + lane];                          \
-                _Pragma("unroll")                                              \
-                for (int r = 0; r < R; r++) s[r][t] += d[r] * (qv[r] * xv);    \
-            }                                                                  \
-        }                                                                      \
-        __syncthreads();                                                       \
-    }                                                                          \
-    _Pragma("unroll")                                                          \
-    for (int r = 0; r < R; r++) {                                              \
-        unsigned row = row0 + r;                                               \
-        if (row >= (unsigned)a.n_out) continue;                                \
-        _Pragma("unroll")                                                      \
-        for (int t = 0; t < NC; t++) {                                         \
-            if (t >= nc) continue;                                             \
-            float v = warp_sum(s[r][t]);                                       \
-            if (lane == 0) y[(ulong64)t * a.ys + row] =                        \
-                a.has_bias ? v + bias[row] : v;                                \
-        }                                                                      \
-    }                                                                          \
+    int bsub = (int)(lane >> 3);                                              \
+    int boff = ((int)lane & 7) * 4;                                           \
+    float s[R][NC];                                                           \
+    _Pragma("unroll") for (int r = 0; r < R; r++)                             \
+        _Pragma("unroll") for (int t = 0; t < NC; t++) s[r][t] = 0.0f;        \
+    /* the batch-1 kernel's four-block trips cover blocks [0, b4); chunks   \
+       are CH-aligned and CH is a multiple of 4, so that boundary falls      \
+       inside the LAST chunk at exactly cblocks & ~3, and every lane sees    \
+       the same trips, then the same tail, in that order */                   \
+    int b4 = nb & ~3;                                                         \
+    float dn[R];                                                              \
+    ushort16 un0[R], un1[R];                                                  \
+    if (b4 > 0) {                                                             \
+        _Pragma("unroll")                                                     \
+        for (int r = 0; r < R; r++) {                                         \
+            const uchar *blk = rw[r] + (ulong64)bsub * 34;                    \
+            dn[r] = f16f(blk);                                                \
+            un0[r] = *(const ushort16 *)(blk + 2 + boff);                     \
+            un1[r] = *(const ushort16 *)(blk + 4 + boff);                     \
+        }                                                                     \
+    }                                                                         \
+    {                                                                         \
+        int fe = (nb < (CH) ? nb : (CH)) * 32;                                \
+        _Pragma("unroll")                                                     \
+        for (int j = 0; j < PF; j++) {                                        \
+            int q = (int)threadIdx.x + NT * j, t = q / CE, e = q % CE;        \
+            if (t < nc && e < fe)                                             \
+                xsm[0][t][(e >> 5) * SMPAD + (e & 31)] = x[(ulong64)t * a.xs + e]; \
+        }                                                                     \
+    }                                                                         \
+    __syncthreads();                                                          \
+    for (int cs = 0, buf = 0; cs < nb; cs += (CH), buf ^= 1) {                \
+        int cblocks = nb - cs < (CH) ? nb - cs : (CH);                        \
+        int ns = cs + (CH);                                                   \
+        int ne = (nb - ns < (CH) ? nb - ns : (CH)) * 32;                      \
+        float pf[PF];                                                         \
+        _Pragma("unroll")                                                     \
+        for (int j = 0; j < PF; j++) {                                        \
+            int q = (int)threadIdx.x + NT * j, t = q / CE, e = q % CE;        \
+            pf[j] = t < nc && e < ne ? x[(ulong64)t * a.xs + (ulong64)ns * 32 + e] : 0.0f; \
+        }                                                                     \
+        int c4 = cblocks & ~3;                                                \
+        for (int bi = 0; bi < c4; bi += 4) {                                  \
+            float d[R], q[R][4];                                              \
+            _Pragma("unroll")                                                 \
+            for (int r = 0; r < R; r++) {                                     \
+                d[r] = dn[r];                                                 \
+                ushort16 u0 = un0[r], u1 = un1[r];                            \
+                q[r][0] = (float)(int)(signed char)(u0 & 0xFF);               \
+                q[r][1] = (float)(int)(signed char)(u0 >> 8);                 \
+                q[r][2] = (float)(int)(signed char)(u1 & 0xFF);               \
+                q[r][3] = (float)(int)(signed char)(u1 >> 8);                 \
+            }                                                                 \
+            if (cs + bi + 4 < b4) {                                           \
+                _Pragma("unroll")                                             \
+                for (int r = 0; r < R; r++) {                                 \
+                    const uchar *blk = rw[r] + (ulong64)(cs + bi + 4 + bsub) * 34; \
+                    dn[r] = f16f(blk);                                        \
+                    un0[r] = *(const ushort16 *)(blk + 2 + boff);             \
+                    un1[r] = *(const ushort16 *)(blk + 4 + boff);             \
+                }                                                             \
+            }                                                                 \
+            int xo = (bi + bsub) * SMPAD + boff;                              \
+            _Pragma("unroll")                                                 \
+            for (int t = 0; t < NC; t++) {                                    \
+                if (t >= nc) continue;                                        \
+                const float *xp = xsm[buf][t] + xo;                           \
+                float x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];         \
+                _Pragma("unroll")                                             \
+                for (int r = 0; r < R; r++)                                   \
+                    s[r][t] += d[r] * (q[r][0] * x0 + q[r][1] * x1 +          \
+                                       q[r][2] * x2 + q[r][3] * x3);          \
+            }                                                                 \
+        }                                                                     \
+        for (int bi = c4; bi < cblocks; bi++) {                               \
+            float d[R], qv[R];                                                \
+            _Pragma("unroll")                                                 \
+            for (int r = 0; r < R; r++) {                                     \
+                const uchar *blk = rw[r] + (ulong64)(cs + bi) * 34;           \
+                d[r] = f16f(blk);                                             \
+                qv[r] = (float)((const signed char *)(blk + 2))[lane];        \
+            }                                                                 \
+            _Pragma("unroll")                                                 \
+            for (int t = 0; t < NC; t++) {                                    \
+                if (t >= nc) continue;                                        \
+                float xv = xsm[buf][t][bi * SMPAD + lane];                    \
+                _Pragma("unroll")                                             \
+                for (int r = 0; r < R; r++) s[r][t] += d[r] * (qv[r] * xv);   \
+            }                                                                 \
+        }                                                                     \
+        _Pragma("unroll")                                                     \
+        for (int j = 0; j < PF; j++) {                                        \
+            int q = (int)threadIdx.x + NT * j, t = q / CE, e = q % CE;        \
+            if (t < nc && e < ne) xsm[buf ^ 1][t][(e >> 5) * SMPAD + (e & 31)] = pf[j]; \
+        }                                                                     \
+        __syncthreads();                                                      \
+    }                                                                         \
+    _Pragma("unroll")                                                         \
+    for (int r = 0; r < R; r++) {                                             \
+        unsigned row = row0 + r;                                              \
+        if (row >= (unsigned)a.n_out) continue;                               \
+        _Pragma("unroll")                                                     \
+        for (int t = 0; t < NC; t++) {                                        \
+            if (t >= nc) continue;                                            \
+            float v = warp_sum(s[r][t]);                                      \
+            if (lane == 0) y[(ulong64)t * a.ys + row] =                       \
+                a.has_bias ? v + bias[row] : v;                               \
+        }                                                                     \
+    }                                                                         \
 }
 
 // ---- Q4_0: k_gemv_q4_0's twin (2026-08-19). Q4_0 had no width-classed twin
@@ -4305,7 +4344,7 @@ extern "C" __global__ void NAME(MV_PARAMS) {                                   \
     }                                                                          \
 }
 
-#define GEMVB_Q8_0(NAME, NC) GEMVB_Q8_0_C(NAME, NC, Q8_CHUNK)
+#define GEMVB_Q8_0(NAME, NC) GEMVB_Q8_0_C(NAME, NC, Q8_CHUNK / 2)   // two buffers: the shared bytes of one at Q8_CHUNK
 #define GEMVB_Q4_0(NAME, NC) GEMVB_Q4_0_C(NAME, NC, Q8_CHUNK)
 #define GEMVB_BF16(NAME, NC) GEMVB_BF16_C(NAME, NC, BF16_CHUNK)
 
@@ -4340,7 +4379,7 @@ GEMVB_Q6_K(k_gemvb_q6_K_x8, 8)
 GEMVB_Q3K(k_gemvb_q3_K_x4, 4)
 GEMVB_Q3K(k_gemvb_q3_K_x8, 8)
 GEMVB_BF16_C(k_gemvb_bf16_x16, 16, 512)
-GEMVB_Q8_0_C(k_gemvb_q8_0_x16, 16, 16)
+GEMVB_Q8_0_C(k_gemvb_q8_0_x16, 16, 8)   // two buffers of 8: the shared bytes of one at 16
 GEMVB_Q4_0_C(k_gemvb_q4_0_x16, 16, 16)
 GEMVB_Q4_K(k_gemvb_q4_K_x16, 16)
 GEMVB_Q5_K(k_gemvb_q5_K_x16, 16)
