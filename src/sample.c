@@ -48,6 +48,10 @@ static int tok_cmp(const void *a, const void *b) {
 }
 
 typedef struct { float p; int id; } cand_t;
+
+// TEST-ONLY (tests/test_sample_order.c): comparison sorts of the whole vocabulary the sampler has run. R4.48.50: the
+// unfiltered sampler's overflow fell back to one, ~18 ms a token on a 200K vocabulary.
+unsigned long sample_test_full_sorts;
 static int cand_cmp(const void *a, const void *b) {
     const cand_t *x = a, *y = b;
     // A NaN logit (a poisoned upstream activation) must not reach qsort as
@@ -517,6 +521,7 @@ int sample_pick(sampler *s, float *logits, int n_vocab, sample_ok_fn ok, void *u
         cand_t *c = malloc(sizeof(cand_t) * n_vocab);
         if (!c) return -2;  // allocation failure — an error, not a stop
         for (int i = 0; i < n_vocab; i++) c[i] = (cand_t){ logits[i] / temp, i };
+        sample_test_full_sorts++;
         qsort(c, n_vocab, sizeof(cand_t), cand_cmp);
         int pick = pick_scaled(s, c, want_k, 0, r_pre, NULL);
         free(c);

@@ -752,6 +752,12 @@ $(TEST_TOOLS): $(TEST_TOOLS_SRC) $(HDR)
 $(TEST_SAMPLER): tests/test_sampler.c $(OBJDIR)/sample.o $(HDR)
 	$(CC) $(CFLAGS) -I src tests/test_sampler.c $(OBJDIR)/sample.o -o $@ -lm
 
+# R4.48.50: the sampler's ranked order and its cost (tests/test_sample_order.c): no full-vocabulary comparison sort on
+# the unfiltered overflow, and every pick equal to the sampler's before the change (a recorded golden table)
+TEST_SAMPLE_ORDER = $(TEST_SAMPLER:test-sampler%=test-sample-order%)
+$(TEST_SAMPLE_ORDER): tests/test_sample_order.c tests/test_sample_order_goldens.h $(OBJDIR)/sample.o $(HDR)
+	$(CC) $(CFLAGS) -I src -I tests tests/test_sample_order.c $(OBJDIR)/sample.o -o $@ -lm
+
 # compiles src/json.c directly into the test with instrumented allocators
 $(TEST_JSON_OOM): tests/test_json_oom.c src/json.c src/json.h
 	$(CC) $(CFLAGS) -I src tests/test_json_oom.c -o $@ -lm
@@ -4147,7 +4153,7 @@ test-sample-nan: tests/test_sample_nan.c src/sample.c scripts/check-sample-nan.s
 	$(CC) $(SN_STRICT) -I src tests/test_sample_nan.c src/sample.c -o test-sample-nan-strict$(SN_EXT) $(LDFLAGS)
 	sh scripts/check-sample-nan.sh "$(SN_EXT)" $(SN_BASE) $(CC) $(CFLAGS) -- $(LDFLAGS)
 
-test-gates-core: test-python-deps test-sample-nan test-pe-buildid $(TEST_JSON_SCHEMA) $(TEST_SVAL_WALK) $(TEST_JSRE) $(TEST_JSON_OOM) $(TEST_MICRO_SCHED) $(TEST_SCHEMA_OOM) $(TEST_SAMPLER) $(TEST_LORA_GRAD) $(TEST_INKLING2_GRAD) $(TEST_FULL_GRAD) $(TEST_DPO_GRAD) $(TEST_KD_GRAD) $(TEST_MVT) $(TEST_TRAIN_GPU) $(TEST_MVCANON) \
+test-gates-core: test-python-deps test-sample-nan test-pe-buildid $(TEST_SAMPLE_ORDER) $(TEST_JSON_SCHEMA) $(TEST_SVAL_WALK) $(TEST_JSRE) $(TEST_JSON_OOM) $(TEST_MICRO_SCHED) $(TEST_SCHEMA_OOM) $(TEST_SAMPLER) $(TEST_LORA_GRAD) $(TEST_INKLING2_GRAD) $(TEST_FULL_GRAD) $(TEST_DPO_GRAD) $(TEST_KD_GRAD) $(TEST_MVT) $(TEST_TRAIN_GPU) $(TEST_MVCANON) \
       $(TEST_TOKENIZER) $(TEST_TOK_MERGE) $(TEST_TOKENIZER_OOM) $(TEST_TOK_CLASSES) $(TEST_TEMPLATE) $(TEST_PROMPT_MARKS) \
       $(TEST_TEMPLATE_OOM) $(TEST_ATEM_OOM) $(TEST_TEMPLATE_FAMILIES) \
       $(TEST_TOOLS) $(TEST_SHARED) $(TEST_MLOCK) test-es-mlock.gguf $(TEST_WILLNEED) $(TEST_POPULATE) $(TEST_SPAWN_EINTR) $(TEST_FILE_ID) $(TEST_SPEC_ID) $(TEST_BIND) $(TEST_HOST_HEADER) \
@@ -4331,6 +4337,7 @@ test-gates-core: test-python-deps test-sample-nan test-pe-buildid $(TEST_JSON_SC
 	./$(TEST_MICRO_SCHED)
 	./$(TEST_SCHEMA_OOM)
 	./$(TEST_SAMPLER)
+	./$(TEST_SAMPLE_ORDER)
 	./$(TEST_TOKENIZER)
 	./$(TEST_TOK_MERGE)
 	./$(TEST_TOKENIZER_OOM)
