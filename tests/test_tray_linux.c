@@ -26,6 +26,9 @@
 //   9. ids are the rows' own: a click sent against a layout the tray has
 //      since changed (a server's record gone, the rows below it shifted up)
 //      acts on nothing, never on the row that moved into its place;
+//  11. the binary the tray runs from is deleted (a package upgrade replaced it):
+//      the autostart toggle writes no entry, since an Exec line naming
+//      "<path> (deleted)" would start nothing at the next login;
 //  10. the tray host goes away (the watcher's name released), with a short
 //      TEST-ONLY grace window (RUNNER_TRAY_TEST_HOST_GRACE_MS):
 //      a. it comes back inside the window: the item registers again and
@@ -887,6 +890,7 @@ int main(int argc, char **argv) {
             instances_list_free(r, ni);
             if (!child) pump(0.1);
         }
+        own((pid_t)child);   // a deadline ends it too
         disconnect_bus();                          // the host goes, and stays gone
         int rcb = wait_exit(tray, 20, &ex);
         bool child_gone = false;
@@ -937,6 +941,41 @@ int main(int argc, char **argv) {
     }
     unsetenv("RUNNER_TRAY_TEST_HOST_GRACE_MS");
 
+    // ---- 11. the tray's binary deleted under it: the autostart toggle writes nothing
+    {
+        char copy[800], cmd_from[PATH_MAX];
+        snprintf(copy, sizeof copy, "%s/runner-copy", g_tmp);
+        snprintf(cmd_from, sizeof cmd_from, "%s", runner);
+        int in = open(cmd_from, O_RDONLY), out = open(copy, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        char buf[1 << 16];
+        ssize_t r;
+        bool copied = in >= 0 && out >= 0;
+        while (copied && (r = read(in, buf, sizeof buf)) > 0) copied = write(out, buf, (size_t)r) == r;
+        if (in >= 0) close(in);
+        if (out >= 0) close(out);
+        g_registered[0] = 0;
+        pid_t t11 = start_tray(copy, log_fd);
+        t0 = now_s();
+        while (!g_registered[0] && now_s() - t0 < 15) D->conn_read_write_dispatch(g_c, 50);
+        bool reg = g_registered[0] != 0;
+        unlink(copy);                               // replaced on disk: /proc/<pid>/exe now reads "<copy> (deleted)"
+        int aid = layout_id("Launch at login");
+        click(aid);
+        pump(0.5);
+        struct stat sb11;
+        bool written = stat(desk, &sb11) == 0;
+        char *dt = written ? slurp(desk) : NULL;
+        CHECK(copied && reg && aid > 0 && !written,
+              "11. with its binary deleted, the autostart toggle writes no entry (written %d: %.*s)", written,
+              dt ? (int)strcspn(strstr(dt, "Exec=") ? strstr(dt, "Exec=") : dt, "\n") : 0,
+              dt ? (strstr(dt, "Exec=") ? strstr(dt, "Exec=") : dt) : "");
+        free(dt);
+        unlink(desk);
+        click(layout_id("Quit controller"));
+        wait_exit(t11, 15, &ex);
+        if (!ex) { kill(t11, SIGKILL); waitpid(t11, NULL, 0); }
+    }
+
     // ---- 8. the bus goes away under a tray with a managed --serve child
     if (model) {
         char cfgjson[800];
@@ -964,6 +1003,7 @@ int main(int argc, char **argv) {
             instances_list_free(r, ni);
             if (!child) pump(0.1);
         }
+        own((pid_t)child);   // a deadline ends it too: never a loaded --serve left behind
         CHECK(g_registered[0] && start_id > 0 && child > 0 && pid_alive(child),
               "8. a tray started a managed --serve (pid %ld) from its menu (row %d)", child, start_id);
         disconnect_bus();
