@@ -12991,6 +12991,7 @@ gpu_ink2 *gpu_ink2_bind(void) {
     static const struct { int type; const char *gemv, *x4, *x8, *x16; } dg[] = {
         { T_Q8_0, "k_gemv_q8_0", "k_gemvb_q8_0_x4", "k_gemvb_q8_0_x8", "k_gemvb_q8_0_x16" },
         { T_Q4_K, "k_gemv_q4_K", "k_gemvb_q4_K_x4", "k_gemvb_q4_K_x8", "k_gemvb_q4_K_x16" },   // dense only
+        { T_Q5_K, "k_gemv_q5_K", "k_gemvb_q5_K_x4", "k_gemvb_q5_K_x8", "k_gemvb_q5_K_x16" },   // dense only
     };
     for (size_t k = 0; k < sizeof dg / sizeof *dg; k++) {
         const int ty = dg[k].type;
