@@ -5513,8 +5513,23 @@ extern "C" __global__ void k_mvseg_q8_0(MVSEG_PARAMS) {
     }
     MV_TAIL;
 }
+// R4.48.48: L2 prefetch of a warp's span of weight bytes, one 128-byte line a lane (prefetch.global.L2: PTX ISA 2.0,
+// any sm_20+ target, inside this compute_75 module's pinned .version). A hint: it reads into L2 and moves no value.
+__device__ __forceinline__ void pf_l2_span(const uchar *p, ulong64 n, unsigned lane) {
+    const ulong64 a1 = (ulong64)p + n;
+    for (ulong64 a = ((ulong64)p & ~(ulong64)127) + (ulong64)lane * 128; a < a1; a += 32 * 128)
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(a));
+}
 extern "C" __global__ void k_mvseg_iq3_xxs(MVSEG_PARAMS) {
     MVSEG_HEAD;
+    {   // R4.48.48: the warp's IQ_ROWS rows (as IQ_LANE_MV1 picks them) asked of L2 before their blocks are walked
+        const unsigned r0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * IQ_ROWS;
+        if (r0 < (unsigned)a.n_out) {
+            const ulong64 rb = (ulong64)(a.n_in / 256) * 98;
+            const unsigned nr = (unsigned)a.n_out - r0 < IQ_ROWS ? (unsigned)a.n_out - r0 : IQ_ROWS;
+            pf_l2_span(wb + a.w_off + (ulong64)r0 * rb, (ulong64)nr * rb, threadIdx.x & 31);
+        }
+    }
     IQ_LANE_MV1(iq3xxs_lane_n, 98)
 }
 extern "C" __global__ void k_mvseg_nvfp4(MVSEG_PARAMS, const float *esc) {
@@ -5525,6 +5540,7 @@ extern "C" __global__ void k_mvseg_nvfp4(MVSEG_PARAMS, const float *esc) {
     LANE_DENSE_HEAD(64)
     int nb = a.n_in / 64;
     const uchar *rw = wb + a.w_off + (ulong64)(live ? row : 0) * nb * 36;
+    if (live) pf_l2_span(rw, (ulong64)nb * 36, lane);   // R4.48.48: the row asked of L2 before x is staged
     float s = 0;
     for (int b0 = 0; b0 < nb; b0 += 32) {
         int nblk = nb - b0 < 32 ? nb - b0 : 32;
