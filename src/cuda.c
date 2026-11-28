@@ -13221,6 +13221,13 @@ static bool ink2_mvsegb(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
 // 8 of the tile's columns) over ntile tiles of ink2_mvsegb's table ({first column, count <= 16, expert}); each row it
 // writes is the decode body's (k_mvseg_nvfp4) bit for bit (kernels.cu, src/nvfp4_segt.h)
 #define INK2_SEGT_ROWS 64
+// R4.48.47 stage B: the column count from which the SIZED expert body tiles an NVFP4 expert. It is 2 with the
+// re-blocked tile, which computes only a tile's live columns and writes the decode body's rows at any count. It is
+// INK2_MVB_MIN (16) without it, because k_mvsegb_nvfp4 computes all 16 of a tile's columns. One column stays on the
+// decode body's per-column launch, so a decode step (T = 1) is unchanged; the bounded body (the resident step's)
+// keeps INK2_MVB_MIN
+#define INK2_SEGT_MIN 2
+static int ink2_tile_min(const gpu_ink2 *h) { return h->mvsegt_nvfp4 ? INK2_SEGT_MIN : INK2_MVB_MIN; }
 static bool ink2_mvsegt(gpu_ink2 *h, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
                         CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc) {
     if (!h->mvsegt_nvfp4) return false;
@@ -13252,8 +13259,9 @@ static bool ink2_mvsegb_n(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_
 // D2, the fused expert body: the columns are the (expert, position) pairs expert-major (idx, off, wv as the caller
 // built them); five launches whatever the experts: gather, segmented gate_up, SwiGLU, segmented down, and the weighted
 // sum per position over its columns in ascending expert order (k_moe_scatter_pos). P1b: with an NVFP4 stack the
-// columns are renumbered, the experts with at least INK2_MVB_MIN columns first (their NVFP4 products as tiles of 16
-// columns, k_mvsegb_nvfp4), then the rest (one segmented launch a column); within each group expert-major as before.
+// columns are renumbered, the experts with at least ink2_tile_min columns first (their NVFP4 products as tiles of 16
+// columns: k_mvsegt_nvfp4 from 2 columns since R4.48.47, k_mvsegb_nvfp4 from 16 before), then the rest (one
+// segmented launch a column); within each group expert-major as before.
 // Each position still adds its experts in ascending expert order (its list below), so the renumbering changes no sum.
 static bool ink2_experts_launch(gpu_ink2 *h, int i13, int i2, int type13, int type2, size_t rb13, size_t rb2, int H,
                                 int F, int E, int T, int nall, int ntile, int nbig, CUdeviceptr d_idx, CUdeviceptr d_ex,
@@ -13263,9 +13271,10 @@ static bool ink2_experts_fused(gpu_ink2 *h, int i13, int i2, int type13, int typ
                                int F, int E, int T, const float *x, const int *idx, const int *off, const float *wv,
                                int nall, const float *s13, const float *s2, float gate_cap, float up_cap, float *out) {
     const bool tiled = !h->mv_ref && (ink2_segb_fn(h, type13) || ink2_segb_fn(h, type2));
+    const int tmin = ink2_tile_min(h);
     int nbig = 0, ntile = 0;
     for (int e = 0; tiled && e < E; e++)
-        if (off[e + 1] - off[e] >= INK2_MVB_MIN) { nbig += off[e + 1] - off[e]; ntile += (off[e + 1] - off[e] + 15) / 16; }
+        if (off[e + 1] - off[e] >= tmin) { nbig += off[e + 1] - off[e]; ntile += (off[e + 1] - off[e] + 15) / 16; }
     // the call's int table: [positions nall][experts nall][per-position offsets T + 1][per-position columns nall]
     // [tiles 3 ntile]; nj: the new column of the caller's column j
     const size_t ni = 3 * (size_t)nall + (size_t)T + 1 + 3 * (size_t)ntile;
@@ -13275,7 +13284,7 @@ static bool ink2_experts_fused(gpu_ink2 *h, int i13, int i2, int type13, int typ
     if (!tab || !cur || !nj || !wn) { free(tab); free(cur); free(nj); free(wn); return false; }
     int *t_ex = tab + nall, *t_po = tab + 2 * (size_t)nall, *t_pl = t_po + T + 1, *t_tl = t_pl + nall;
     for (int e = 0, jb = 0, js = nbig; e < E; e++) {
-        const int n = off[e + 1] - off[e], big = tiled && n >= INK2_MVB_MIN;
+        const int n = off[e + 1] - off[e], big = tiled && n >= tmin;
         int *base = big ? &jb : &js;
         for (int k = 0; k < n; k++) nj[off[e] + k] = *base + k;
         *base += n;
@@ -13288,7 +13297,7 @@ static bool ink2_experts_fused(gpu_ink2 *h, int i13, int i2, int type13, int typ
         for (int j = off[e]; j < off[e + 1]; j++) t_pl[cur[idx[j]]++] = nj[j];
     for (int e = 0, k = 0; tiled && e < E; e++) {   // the tiled experts' columns, 16 a tile
         const int n = off[e + 1] - off[e];
-        if (n < INK2_MVB_MIN) continue;
+        if (n < tmin) continue;
         for (int c = 0; c < n; c += 16, k++) {
             t_tl[3 * k] = nj[off[e]] + c; t_tl[3 * k + 1] = n - c < 16 ? n - c : 16; t_tl[3 * k + 2] = e;
         }
@@ -13592,7 +13601,9 @@ static bool ink2_route_experts_core(gpu_ink2 *h, int ir, float scale, int K, int
               ink2_route_launch(h, ir, E, H, K, T, scale, want_mg, dx, dbr);
     // the expert body's tables from the choices (k_ink2_route_tables, ink2_experts_fused's host loops' order)
     const int tiled = !h->mv_ref && (ink2_segb_fn(h, type13) || ink2_segb_fn(h, type2));
-    int e_ = E, t_ = T, k_ = K, tl_ = tiled, mvb = INK2_MVB_MIN;
+    // R4.48.47 stage B: the sized body's threshold (ink2_tile_min); the bounded body's stays INK2_MVB_MIN, as its
+    // tile bound below assumes
+    int e_ = E, t_ = T, k_ = K, tl_ = tiled, mvb = bounded ? INK2_MVB_MIN : ink2_tile_min(h);
     CUdeviceptr cnt = h->rsm, offp = h->rsm + fi * (size_t)E, toff = h->rsm + fi * 2 * (size_t)E, hdr = h->rsm + fi * 3 * (size_t)E;
     void *pb[] = { &h->rch, &h->rwt, &h->rpc, &h->eint, &h->ew, &cnt, &offp, &toff, &hdr, &h->rcol, &e_, &t_, &k_, &tl_, &mvb };
     ok = ok && cu.LaunchKernel(h->f_rtables, 1, 1, 1, 256, 1, 1, 0, NULL, pb, NULL) == 0;
