@@ -12916,6 +12916,9 @@ struct gpu_ink2 {
     long n_mvb;   // TEST-ONLY observation: the products (and the expert body's tiled products) run batched so far
     // P1b: the batched NVFP4 product and its segmented expert twin (each column in k_mv_nvfp4's order)
     CUfunction mvb_nvfp4, mvsegb_nvfp4;
+    CUfunction mvsegt_nvfp4;   // R4.48.47 stage B: the re-blocked NVFP4 expert tile, the decode body's rows
+    CUfunction mvsegt_iq3_xxs;   // R4.48.47 stage C (X2): the IQ3_XXS expert tile, the decode body's rows
+    CUdeviceptr test_segt_work;   // TEST-ONLY (X2): a device int the IQ3_XXS tile adds its computed columns to
     // D1a: the loop's message gates (the norms, the combination with the host's tanh; TEST-ONLY the bare tanh), and
     // their buffers: x, msg, gh, d, fa, ga, out
     CUfunction f_msgnorm, f_msgcomb, f_ptanh;
@@ -12994,6 +12997,8 @@ gpu_ink2 *gpu_ink2_bind(void) {
     if (cu.ModuleGetFunction(&h->mvb_bf16, h->mod, "k_mv_bf16_b") != 0) h->mvb_bf16 = NULL;
     if (cu.ModuleGetFunction(&h->mvb_nvfp4, h->mod, "k_ink2_mv_nvfp4_b") != 0) h->mvb_nvfp4 = NULL;
     if (cu.ModuleGetFunction(&h->mvsegb_nvfp4, h->mod, "k_mvsegb_nvfp4") != 0) h->mvsegb_nvfp4 = NULL;
+    if (cu.ModuleGetFunction(&h->mvsegt_nvfp4, h->mod, "k_mvsegt_nvfp4") != 0) h->mvsegt_nvfp4 = NULL;
+    if (cu.ModuleGetFunction(&h->mvsegt_iq3_xxs, h->mod, "k_mvsegt_iq3_xxs") != 0) h->mvsegt_iq3_xxs = NULL;
     if (cu.ModuleGetFunction(&h->f_msgnorm, h->mod, "k_ink2_msg_norm") != 0) h->f_msgnorm = NULL;
     if (cu.ModuleGetFunction(&h->f_msgcomb, h->mod, "k_ink2_msg_comb") != 0) h->f_msgcomb = NULL;
     if (cu.ModuleGetFunction(&h->f_ptanh, h->mod, "k_ink2_test_ptanh") != 0) h->f_ptanh = NULL;
@@ -13196,8 +13201,20 @@ static bool ink2_mvseg_n(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_o
 static CUfunction ink2_segb_fn(const gpu_ink2 *h, int type) {
     return type == T_NVFP4 ? h->mvsegb_nvfp4 : NULL;
 }
+// R4.48.47 stage C: the SIZED body's tile kernel for a stack type (the bounded body keeps ink2_segb_fn): NVFP4 the
+// re-blocked tile (P1b's without it), IQ3_XXS the in-warp IQ tile (X2); NULL: the type's columns run one at a time
+static CUfunction ink2_segt_fn(const gpu_ink2 *h, int type) {
+    if (type == T_NVFP4) return h->mvsegt_nvfp4 ? h->mvsegt_nvfp4 : h->mvsegb_nvfp4;
+    return type == T_IQ3_XXS ? h->mvsegt_iq3_xxs : NULL;
+}
+static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
+                        CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc);
 static bool ink2_mvsegb(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
                         CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc) {
+    // R4.48.47 stage B: an NVFP4 stack's tiles run the re-blocked tile, whose rows are the decode body's as these are
+    // (the sized body only: the bounded launches, ink2_mvsegb_n, keep k_mvsegb_nvfp4_n)
+    if ((type == T_NVFP4 && h->mvsegt_nvfp4) || (type == T_IQ3_XXS && h->mvsegt_iq3_xxs))
+        return ink2_mvsegt(h, type, w, n_in, n_out, ntile, x, xcs, y, ycs, d_tiles, w_es, esc);
     const unsigned rpb = 8, block = 256;
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
     bool ok = true;
@@ -13206,6 +13223,38 @@ static bool ink2_mvsegb(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
         const unsigned g = (unsigned)(ntile - k0 < 65535 ? ntile - k0 : 65535);
         void *p[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &esc };
         ok = cu.LaunchKernel(ink2_segb_fn(h, type), ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, NULL, p, NULL) == 0;
+    }
+    return ok;
+}
+// R4.48.47 stages B and C: the re-blocked expert tiles over ntile tiles of ink2_mvsegb's table ({first column, count
+// <= 16, expert}), each row they write the decode body's bit for bit (kernels.cu):
+// - k_mvsegt_nvfp4: 64 rows a 128-thread block, a thread one row and 8 of the tile's columns (src/nvfp4_segt.h).
+// - k_mvsegt_iq3_xxs: 32 rows a 512-thread block (16 warps of IQ_TWR rows), the house's IQ twins' body.
+#define INK2_SEGT_ROWS 64
+#define INK2_SEGT_IQ_ROWS 32
+// R4.48.47 stage B: the column count from which the SIZED expert body tiles an NVFP4 expert. It is 2 with the
+// re-blocked tile, which computes only a tile's live columns and writes the decode body's rows at any count. It is
+// INK2_MVB_MIN (16) without it, because k_mvsegb_nvfp4 computes all 16 of a tile's columns. One column stays on the
+// decode body's per-column launch, so a decode step (T = 1) is unchanged; the bounded body (the resident step's)
+// keeps INK2_MVB_MIN
+#define INK2_SEGT_MIN 2
+static int ink2_tile_min(const gpu_ink2 *h) {
+    return h->mvsegt_nvfp4 || h->mvsegt_iq3_xxs ? INK2_SEGT_MIN : INK2_MVB_MIN;   // stage C: the IQ3_XXS tile's as well
+}
+static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
+                        CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc) {
+    const CUfunction f = type == T_NVFP4 ? h->mvsegt_nvfp4 : type == T_IQ3_XXS ? h->mvsegt_iq3_xxs : NULL;
+    if (!f) return false;
+    const unsigned rpb = type == T_NVFP4 ? INK2_SEGT_ROWS : INK2_SEGT_IQ_ROWS, block = type == T_NVFP4 ? 128 : 512;
+    mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
+    bool ok = true;
+    h->n_mvb++;
+    for (int k0 = 0; ok && k0 < ntile; k0 += 65535) {
+        const unsigned g = (unsigned)(ntile - k0 < 65535 ? ntile - k0 : 65535);
+        void *pn[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &esc };
+        void *pi[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &h->test_segt_work };   // 0 but in a test
+        ok = cu.LaunchKernel(f, ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, NULL,
+                             type == T_NVFP4 ? pn : pi, NULL) == 0;
     }
     return ok;
 }
@@ -13226,8 +13275,9 @@ static bool ink2_mvsegb_n(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_
 // D2, the fused expert body: the columns are the (expert, position) pairs expert-major (idx, off, wv as the caller
 // built them); five launches whatever the experts: gather, segmented gate_up, SwiGLU, segmented down, and the weighted
 // sum per position over its columns in ascending expert order (k_moe_scatter_pos). P1b: with an NVFP4 stack the
-// columns are renumbered, the experts with at least INK2_MVB_MIN columns first (their NVFP4 products as tiles of 16
-// columns, k_mvsegb_nvfp4), then the rest (one segmented launch a column); within each group expert-major as before.
+// columns are renumbered, the experts with at least ink2_tile_min columns first (their NVFP4 products as tiles of 16
+// columns: k_mvsegt_nvfp4 from 2 columns since R4.48.47, k_mvsegb_nvfp4 from 16 before), then the rest (one
+// segmented launch a column); within each group expert-major as before.
 // Each position still adds its experts in ascending expert order (its list below), so the renumbering changes no sum.
 static bool ink2_experts_launch(gpu_ink2 *h, int i13, int i2, int type13, int type2, size_t rb13, size_t rb2, int H,
                                 int F, int E, int T, int nall, int ntile, int nbig, CUdeviceptr d_idx, CUdeviceptr d_ex,
@@ -13236,10 +13286,11 @@ static bool ink2_experts_launch(gpu_ink2 *h, int i13, int i2, int type13, int ty
 static bool ink2_experts_fused(gpu_ink2 *h, int i13, int i2, int type13, int type2, size_t rb13, size_t rb2, int H,
                                int F, int E, int T, const float *x, const int *idx, const int *off, const float *wv,
                                int nall, const float *s13, const float *s2, float gate_cap, float up_cap, float *out) {
-    const bool tiled = !h->mv_ref && (ink2_segb_fn(h, type13) || ink2_segb_fn(h, type2));
+    const bool tiled = !h->mv_ref && (ink2_segt_fn(h, type13) || ink2_segt_fn(h, type2));
+    const int tmin = ink2_tile_min(h);
     int nbig = 0, ntile = 0;
     for (int e = 0; tiled && e < E; e++)
-        if (off[e + 1] - off[e] >= INK2_MVB_MIN) { nbig += off[e + 1] - off[e]; ntile += (off[e + 1] - off[e] + 15) / 16; }
+        if (off[e + 1] - off[e] >= tmin) { nbig += off[e + 1] - off[e]; ntile += (off[e + 1] - off[e] + 15) / 16; }
     // the call's int table: [positions nall][experts nall][per-position offsets T + 1][per-position columns nall]
     // [tiles 3 ntile]; nj: the new column of the caller's column j
     const size_t ni = 3 * (size_t)nall + (size_t)T + 1 + 3 * (size_t)ntile;
@@ -13249,7 +13300,7 @@ static bool ink2_experts_fused(gpu_ink2 *h, int i13, int i2, int type13, int typ
     if (!tab || !cur || !nj || !wn) { free(tab); free(cur); free(nj); free(wn); return false; }
     int *t_ex = tab + nall, *t_po = tab + 2 * (size_t)nall, *t_pl = t_po + T + 1, *t_tl = t_pl + nall;
     for (int e = 0, jb = 0, js = nbig; e < E; e++) {
-        const int n = off[e + 1] - off[e], big = tiled && n >= INK2_MVB_MIN;
+        const int n = off[e + 1] - off[e], big = tiled && n >= tmin;
         int *base = big ? &jb : &js;
         for (int k = 0; k < n; k++) nj[off[e] + k] = *base + k;
         *base += n;
@@ -13262,7 +13313,7 @@ static bool ink2_experts_fused(gpu_ink2 *h, int i13, int i2, int type13, int typ
         for (int j = off[e]; j < off[e + 1]; j++) t_pl[cur[idx[j]]++] = nj[j];
     for (int e = 0, k = 0; tiled && e < E; e++) {   // the tiled experts' columns, 16 a tile
         const int n = off[e + 1] - off[e];
-        if (n < INK2_MVB_MIN) continue;
+        if (n < tmin) continue;
         for (int c = 0; c < n; c += 16, k++) {
             t_tl[3 * k] = nj[off[e]] + c; t_tl[3 * k + 1] = n - c < 16 ? n - c : 16; t_tl[3 * k + 2] = e;
         }
@@ -13344,7 +13395,7 @@ static bool ink2_experts_launch(gpu_ink2 *h, int i13, int i2, int type13, int ty
         }
         return ok;
     }
-    const int jb13 = nbig && ink2_segb_fn(h, type13) ? nbig : 0, jb2 = nbig && ink2_segb_fn(h, type2) ? nbig : 0;
+    const int jb13 = nbig && ink2_segt_fn(h, type13) ? nbig : 0, jb2 = nbig && ink2_segt_fn(h, type2) ? nbig : 0;
     int nh = H, ss = H, ds = H, f2 = 2 * F, nf = F;
     for (int j0 = 0; ok && j0 < nall; j0 += 65535) {   // the gather: column j = x[idx[j]]
         const unsigned g = (unsigned)(nall - j0 < 65535 ? nall - j0 : 65535);
@@ -13565,8 +13616,10 @@ static bool ink2_route_experts_core(gpu_ink2 *h, int ir, float scale, int K, int
     bool ok = cu.MemsetD8(dout, 0, fb * (size_t)T * H) == 0 &&
               ink2_route_launch(h, ir, E, H, K, T, scale, want_mg, dx, dbr);
     // the expert body's tables from the choices (k_ink2_route_tables, ink2_experts_fused's host loops' order)
-    const int tiled = !h->mv_ref && (ink2_segb_fn(h, type13) || ink2_segb_fn(h, type2));
-    int e_ = E, t_ = T, k_ = K, tl_ = tiled, mvb = INK2_MVB_MIN;
+    const int tiled = !h->mv_ref && (ink2_segt_fn(h, type13) || ink2_segt_fn(h, type2));   // the tables (both bodies)
+    // R4.48.47 stage B: the sized body's threshold (ink2_tile_min); the bounded body's stays INK2_MVB_MIN, as its
+    // tile bound below assumes
+    int e_ = E, t_ = T, k_ = K, tl_ = tiled, mvb = bounded ? INK2_MVB_MIN : ink2_tile_min(h);
     CUdeviceptr cnt = h->rsm, offp = h->rsm + fi * (size_t)E, toff = h->rsm + fi * 2 * (size_t)E, hdr = h->rsm + fi * 3 * (size_t)E;
     void *pb[] = { &h->rch, &h->rwt, &h->rpc, &h->eint, &h->ew, &cnt, &offp, &toff, &hdr, &h->rcol, &e_, &t_, &k_, &tl_, &mvb };
     ok = ok && cu.LaunchKernel(h->f_rtables, 1, 1, 1, 256, 1, 1, 0, NULL, pb, NULL) == 0;
@@ -13680,6 +13733,68 @@ bool gpu_ink2_test_rms_rows(gpu_ink2 *h, const float *x, const float *wt, float 
     if (dw) cu.MemFree(dw);
     if (dy) cu.MemFree(dy);
     pthread_mutex_unlock(&h->mu);
+    return ok;
+}
+// TEST-ONLY (R4.48.47 stages B and C): one segmented product of an NVFP4 or IQ3_XXS stack two ways on the same inputs.
+// w: E experts of n_out rows (n_in / 64 * 36 bytes a row for NVFP4, n_in / 256 * 98 for IQ3_XXS), expert-major; cnt[e]
+// expert e's columns, the columns expert-major in x [ncol][n_in] (ncol their sum); esc the experts' factors (NVFP4
+// only) or NULL. y_tile: each expert's columns in tiles of 16 through the expert tile (ink2_mvsegt); y_ref: one launch
+// a column through the decode body (k_mvseg_nvfp4 / k_mvseg_iq3_xxs, ink2_mvseg). Both [ncol][n_out]. *tile_cols
+// (given): the columns the IQ3_XXS tile reports it computed, over all its tiles (X2: only the live ones; -1 for
+// NVFP4). false when the tile kernel is not in the module, or a call fails.
+bool gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_out, int E, const float *esc,
+                        const int *cnt, const float *x, float *y_tile, float *y_ref, long *tile_cols) {
+    const int bk = type == T_NVFP4 ? 64 : 256;
+    const CUfunction tf = !h ? NULL : type == T_NVFP4 ? h->mvsegt_nvfp4 : type == T_IQ3_XXS ? h->mvsegt_iq3_xxs : NULL;
+    if (!tf || !h->mvseg[type] || (esc && type != T_NVFP4) || n_in <= 0 || n_in % bk || n_out <= 0 || E <= 0 || !w ||
+        !cnt || !x || !y_tile || !y_ref)
+        return false;
+    int ncol = 0, ntile = 0;
+    for (int e = 0; e < E; e++) {
+        if (cnt[e] < 0) return false;
+        ncol += cnt[e];
+        ntile += (cnt[e] + 15) / 16;
+    }
+    if (ncol <= 0) return false;
+    const size_t rb = (size_t)n_in / (size_t)bk * (type == T_NVFP4 ? 36 : 98), wn = (size_t)E * n_out * rb;
+    const size_t fb = sizeof(float), fi = sizeof(int);
+    int *ex = malloc(fi * (size_t)ncol), *tl = malloc(fi * 3 * (size_t)ntile);
+    if (!ex || !tl) { free(ex); free(tl); return false; }
+    for (int e = 0, j = 0, k = 0; e < E; e++) {
+        for (int c = 0; c < cnt[e]; c += 16, k++) {
+            tl[3 * k] = j + c; tl[3 * k + 1] = cnt[e] - c < 16 ? cnt[e] - c : 16; tl[3 * k + 2] = e;
+        }
+        for (int c = 0; c < cnt[e]; c++) ex[j + c] = e;
+        j += cnt[e];
+    }
+    const size_t xn = ((size_t)ncol + INK2_XPAD) * n_in, yn = (size_t)ncol * n_out;
+    const uint64_t w_es = (uint64_t)n_out * rb;
+    CUdeviceptr dw = 0, dx = 0, dyt = 0, dyr = 0, dex = 0, dtl = 0, desc = 0, dwk = 0;
+    int wk = 0;
+    if (tile_cols) *tile_cols = -1;
+    pthread_mutex_lock(&h->mu);
+    bool ok = cu.CtxSetCurrent(h->ctx) == 0 && cu.MemAlloc(&dw, wn) == 0 && cu.MemcpyHtoD(dw, w, wn) == 0 &&
+              cu.MemAlloc(&dx, fb * xn) == 0 && cu.MemsetD8(dx, 0, fb * xn) == 0 &&
+              cu.MemcpyHtoD(dx, x, fb * (size_t)ncol * n_in) == 0 && cu.MemAlloc(&dyt, fb * yn) == 0 &&
+              cu.MemAlloc(&dyr, fb * yn) == 0 && cu.MemAlloc(&dex, fi * (size_t)ncol) == 0 &&
+              cu.MemcpyHtoD(dex, ex, fi * (size_t)ncol) == 0 && cu.MemAlloc(&dtl, fi * 3 * (size_t)ntile) == 0 &&
+              cu.MemcpyHtoD(dtl, tl, fi * 3 * (size_t)ntile) == 0 &&
+              (!esc || (cu.MemAlloc(&desc, fb * (size_t)E) == 0 && cu.MemcpyHtoD(desc, esc, fb * (size_t)E) == 0));
+    const bool counted = ok && type == T_IQ3_XXS && tile_cols && cu.MemAlloc(&dwk, fi) == 0 &&
+                         cu.MemsetD8(dwk, 0, fi) == 0;
+    if (counted) h->test_segt_work = dwk;
+    ok = ok && ink2_mvsegt(h, type, dw, n_in, n_out, ntile, dx, n_in, dyt, n_out, dtl, w_es, desc);
+    h->test_segt_work = 0;
+    ok = ok && ink2_mvseg(h, type, dw, n_in, n_out, 0, ncol, dx, n_in, dyr, n_out, dex, w_es, desc) &&
+         cu.MemcpyDtoH(y_tile, dyt, fb * yn) == 0 && cu.MemcpyDtoH(y_ref, dyr, fb * yn) == 0 &&
+         (!counted || cu.MemcpyDtoH(&wk, dwk, fi) == 0);
+    if (ok && counted) *tile_cols = wk;
+    const CUdeviceptr all[] = { dw, dx, dyt, dyr, dex, dtl, desc, dwk };
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++)
+        if (all[i]) cu.MemFree(all[i]);
+    pthread_mutex_unlock(&h->mu);
+    free(ex);
+    free(tl);
     return ok;
 }
 // the depth attention as the host's block read / message input does it: the T positions' states [T][n_kv][H] normed

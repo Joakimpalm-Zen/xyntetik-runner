@@ -380,8 +380,22 @@ static double core_case(int hd, int global, int window, int R, const int *chunks
 // `used` experts starting at (t * 5 + 1) % E stepping 3 (so experts repeat across positions), plus expert `all` at
 // every position (-1: none) and expert `none` never. *nval the values compared; returns the values whose bits differ,
 // -1 if a call did not run.
+// R4.48.47 stage B: the sized expert body tiles an NVFP4 expert of at least 2 columns (k_mvsegt_nvfp4, the decode
+// body's rows). One column stays on the decode body's per-column launch, so a decode step (T = 1) is unchanged; the
+// bounded body (the resident step's) keeps 16.
+#define INK2_TEST_SEGT_MIN 2
+// a stack row's bytes: NVFP4 36 a 64-value block, IQ3_XXS 98 a 256, BF16 2 a value
+static size_t ei_rb(int type, int n) {
+    return type == T_NVFP4 ? (size_t)n / 64 * 36 : type == T_IQ3_XXS ? (size_t)n / 256 * 98 : (size_t)n * 2;
+}
+// R4.48.47 stage C: the two stacks' types apart (A0's mix: IQ3_XXS gate_up, NVFP4 down); type13 == type2 as before
+static long exp_identity2(int type13, int type2, int H, int F, int E, int T, int used, int all, int none, long *nval);
 static long exp_identity(int type, int H, int F, int E, int T, int used, int all, int none, long *nval) {
-    const size_t rb13 = type == T_NVFP4 ? (size_t)H / 64 * 36 : (size_t)H * 2, rb2 = type == T_NVFP4 ? (size_t)F / 64 * 36 : (size_t)F * 2;
+    return exp_identity2(type, type, H, F, E, T, used, all, none, nval);
+}
+static long exp_identity2(int type13, int type2, int H, int F, int E, int T, int used, int all, int none, long *nval) {
+    const int type = type13;   // the seed's
+    const size_t rb13 = ei_rb(type13, H), rb2 = ei_rb(type2, F);
     unsigned char *w13 = malloc((size_t)E * 2 * F * rb13), *w2 = malloc((size_t)E * H * rb2);
     float *x = malloc(sizeof(float) * (size_t)T * H), *o1 = malloc(sizeof(float) * (size_t)T * H);
     float *o2 = malloc(sizeof(float) * (size_t)T * H), *wt = calloc((size_t)T * E, sizeof(float));
@@ -393,16 +407,21 @@ static long exp_identity(int type, int H, int F, int E, int T, int used, int all
     uint32_t seed = 991u + (uint32_t)type * 7u + (uint32_t)T;
 #define RNDU() (seed = seed * 1664525u + 1013904223u, seed >> 8)
 #define RNDF() ((float)((int)(RNDU() % 2001u) - 1000) / 1000.0f)
-    if (type == T_NVFP4) {
-        for (size_t i = 0; i < (size_t)E * 2 * F * rb13; i++) w13[i] = (unsigned char)RNDU();
-        for (size_t i = 0; i < (size_t)E * H * rb2; i++) w2[i] = (unsigned char)RNDU();
-        for (size_t r = 0; r < (size_t)E * 2 * F; r++)   // scale bytes in a sane range (no NaN code 0x7F)
-            for (size_t b = 0; b < rb13; b += 36) for (int k = 0; k < 4; k++) w13[r * rb13 + b + k] = (unsigned char)(0x30 + RNDU() % 16);
-        for (size_t r = 0; r < (size_t)E * H; r++)
-            for (size_t b = 0; b < rb2; b += 36) for (int k = 0; k < 4; k++) w2[r * rb2 + b + k] = (unsigned char)(0x30 + RNDU() % 16);
-    } else {   // BF16: a float's top half
-        for (size_t i = 0; i < (size_t)E * 2 * F * (size_t)H; i++) { const float f = 0.05f * RNDF(); uint32_t u; memcpy(&u, &f, 4); ((uint16_t *)w13)[i] = (uint16_t)(u >> 16); }
-        for (size_t i = 0; i < (size_t)E * H * (size_t)F; i++) { const float f = 0.05f * RNDF(); uint32_t u; memcpy(&u, &f, 4); ((uint16_t *)w2)[i] = (uint16_t)(u >> 16); }
+    for (int st = 0; st < 2; st++) {   // the two stacks, each by its type
+        const int ty = st ? type2 : type13;
+        unsigned char *w = st ? w2 : w13;
+        const size_t rows = st ? (size_t)E * H : (size_t)E * 2 * F, rb = st ? rb2 : rb13, nv = st ? (size_t)F : (size_t)H;
+        if (ty == T_NVFP4) {
+            for (size_t i = 0; i < rows * rb; i++) w[i] = (unsigned char)RNDU();
+            for (size_t r = 0; r < rows; r++)   // scale bytes in a sane range (no NaN code 0x7F)
+                for (size_t b = 0; b < rb; b += 36) for (int k = 0; k < 4; k++) w[r * rb + b + k] = (unsigned char)(0x30 + RNDU() % 16);
+        } else if (ty == T_IQ3_XXS) {   // random codes, signs and scales; d a normal f16 near 0.01
+            for (size_t i = 0; i < rows * rb; i++) w[i] = (unsigned char)RNDU();
+            for (size_t r = 0; r < rows; r++)
+                for (size_t b = 0; b < rb; b += 98) { w[r * rb + b] = (unsigned char)RNDU(); w[r * rb + b + 1] = (unsigned char)(0x1c + RNDU() % 8); }
+        } else {   // BF16: a float's top half
+            for (size_t i = 0; i < rows * nv; i++) { const float f = 0.05f * RNDF(); uint32_t u; memcpy(&u, &f, 4); ((uint16_t *)w)[i] = (uint16_t)(u >> 16); }
+        }
     }
     for (size_t i = 0; i < (size_t)T * H; i++) x[i] = RNDF();
     for (int e = 0; e < E; e++) { s13[e] = 0.5f + 0.25f * (float)(e % 5); s2[e] = 1.5f - 0.125f * (float)(e % 7); }
@@ -418,12 +437,12 @@ static long exp_identity(int type, int H, int F, int E, int T, int used, int all
 #undef RNDF
     {
         gpu_ink2 *h = gpu_ink2_bind();
-        const float *f13 = type == T_NVFP4 ? s13 : NULL, *f2 = type == T_NVFP4 ? s2 : NULL;
+        const float *f13 = type13 == T_NVFP4 ? s13 : NULL, *f2 = type2 == T_NVFP4 ? s2 : NULL;
         const int i13 = h ? gpu_ink2_put(h, w13, (size_t)E * 2 * F * rb13, f13, f13 ? E : 0) : -1;
         const int i2 = h ? gpu_ink2_put(h, w2, (size_t)E * H * rb2, f2, f2 ? E : 0) : -1;
         const long nb0 = gpu_ink2_test_stats(h, NULL);
         bool ran = i13 >= 0 && i2 >= 0 &&
-                   gpu_ink2_experts(h, i13, i2, type, type, rb13, rb2, H, F, E, T, x, ch, wt, f13, f2, 4.0f, 8.0f, o1);
+                   gpu_ink2_experts(h, i13, i2, type13, type2, rb13, rb2, H, F, E, T, x, ch, wt, f13, f2, 4.0f, 8.0f, o1);
         g_obs.nb = gpu_ink2_test_stats(h, g_obs.caps) - nb0;   // (ae): the tiled products, the gathered buffers
         g_obs.nall = 0;
         g_obs.nbig = 0;
@@ -431,11 +450,11 @@ static long exp_identity(int type, int H, int F, int E, int T, int used, int all
             int n = 0;
             for (int t = 0; t < T; t++) n += ch[(size_t)t * E + e];
             g_obs.nall += n;
-            g_obs.nbig += n >= 16;
+            g_obs.nbig += n >= INK2_TEST_SEGT_MIN;   // the sized body's NVFP4 tile threshold (R4.48.47 stage B)
         }
         gpu_ink2_test_experts_ref(h, 1);   // the reference: the former per-expert launches, each product per column
         gpu_ink2_test_mv_ref(h, 1);
-        ran = ran && gpu_ink2_experts(h, i13, i2, type, type, rb13, rb2, H, F, E, T, x, ch, wt, f13, f2, 4.0f, 8.0f, o2);
+        ran = ran && gpu_ink2_experts(h, i13, i2, type13, type2, rb13, rb2, H, F, E, T, x, ch, wt, f13, f2, 4.0f, 8.0f, o2);
         gpu_ink2_test_experts_ref(h, 0);
         gpu_ink2_test_mv_ref(h, 0);
         if (ran) {
@@ -2111,6 +2130,127 @@ int main(int argc, char **argv) {
                   "per-expert launches' (want 0)", xc[k].what, d, nv);
         }
     }
+    // R4.48.47 stage B (x1), red first: the re-blocked NVFP4 expert tile (k_mvsegt_nvfp4) against the decode body
+    // (k_mvseg_nvfp4, one launch a column) on the same inputs, every output bit for bit. Both of Inkling's NVFP4 stack
+    // shapes (down 1152 -> 2304, gate_up 2304 -> 2304), a partial tile of rows (100) and a width of three rounds of
+    // the decode's 32 lanes with a tail (4160: 65 blocks); seven experts of 1, 2, 7, 15, 16, 17 and 32 columns (full
+    // and partial tiles); R4.48.33's hard inputs: rows of nibble 8 (this codebook's +0.0), all-zero blocks, the scale
+    // codes 0x00 and 0x7F (both 0), subnormal scales; columns of zeros, of -0.0, of huge and subnormal values mixed;
+    // the experts' factors given and not.
+    {
+        static const struct { int n_in, n_out; } sh[] = { { 1152, 2304 }, { 2304, 2304 }, { 1152, 100 }, { 4160, 72 } };
+        static const int cnt[7] = { 1, 2, 7, 15, 16, 17, 32 };
+        const int E = 7, ncol = 90;
+        uint32_t seed = 4747u;
+#define RNDU() (seed = seed * 1664525u + 1013904223u, seed >> 8)
+        for (size_t k = 0; k < sizeof sh / sizeof *sh; k++) {
+            const int n_in = sh[k].n_in, n_out = sh[k].n_out, nb = n_in / 64;
+            const size_t rb = (size_t)nb * 36, wn = (size_t)E * n_out * rb, yn = (size_t)ncol * n_out;
+            unsigned char *w = malloc(wn);
+            float *x = malloc(sizeof(float) * (size_t)ncol * n_in), *yt = malloc(sizeof(float) * yn);
+            float *yr = malloc(sizeof(float) * yn), esc[7];
+            if (!w || !x || !yt || !yr) { CHECK(0, "(x1) out of memory"); free(w); free(x); free(yt); free(yr); break; }
+            for (size_t i = 0; i < wn; i++) w[i] = (unsigned char)RNDU();
+            for (int e = 0; e < E; e++)
+                for (int r = 0; r < n_out; r++)
+                    for (int b = 0; b < nb; b++) {
+                        unsigned char *blk = w + ((size_t)e * n_out + r) * rb + (size_t)b * 36;
+                        const int rk = (r + 3 * e) % 6;   // 0 random, 1 nibble 8, 2 zero blocks, 3 subnormal scales
+                        if (rk == 1) memset(blk + 4, 0x88, 32);
+                        if (rk == 2 && (b & 1)) memset(blk, 0, 36);
+                        if (rk == 3) for (int q = 0; q < 4; q++) blk[q] = (unsigned char)(RNDU() % 8);
+                        if (rk >= 4) for (int q = 0; q < 4; q++) blk[q] = (unsigned char)(0x30 + RNDU() % 16);
+                        if (rk == 0 && b == 0) { blk[0] = 0x00; blk[1] = 0x7F; }
+                    }
+            for (int c = 0; c < ncol; c++)
+                for (int i = 0; i < n_in; i++) {
+                    float v = (float)((int)(RNDU() % 2001u) - 1000) / 250.0f;
+                    if (c % 11 == 1) v = 0.0f;
+                    if (c % 11 == 2) v = -0.0f;
+                    if (c % 11 == 3) v = (i % 3 == 0) ? 3.0e37f * v : (i % 3 == 1 ? 1.0e-39f * v : v);
+                    x[(size_t)c * n_in + i] = v;
+                }
+            for (int e = 0; e < E; e++) esc[e] = 0.5f + 0.125f * (float)e;
+            for (int wf = 0; wf < 2; wf++) {
+                gpu_ink2 *h = gpu_ink2_bind();
+                const bool ran = h && gpu_ink2_test_segt(h, T_NVFP4, w, n_in, n_out, E, wf ? esc : NULL, cnt, x, yt, yr,
+                                                         NULL);
+                long nd = 0;
+                for (size_t i = 0; ran && i < yn; i++) nd += memcmp(yt + i, yr + i, 4) != 0;
+                CHECK(ran && nd == 0, "(x1) the NVFP4 expert tile at %d -> %d (%d blocks a row), 90 columns in 7 experts "
+                      "(1 ... 32), factors %s: %s; %ld of %zu outputs differ in their bits from the decode body's "
+                      "(want 0)", n_in, n_out, nb, wf ? "given" : "none", ran ? "ran" : "did NOT run (no tile kernel?)",
+                      nd, yn);
+                gpu_ink2_free(h);
+            }
+            free(w); free(x); free(yt); free(yr);
+        }
+#undef RNDU
+    }
+    // R4.48.47 stage C (x2), red first: the IQ3_XXS expert tile (k_mvsegt_iq3_xxs) against the decode body
+    // (k_mvseg_iq3_xxs, one launch a column), every output bit for bit. Inkling's gate_up shape (2304 -> 2304), a
+    // partial tile of rows (100), the staged chunks' tails (768: 3 superblocks; 2560: 10; 4096: 16); seven experts of
+    // 1, 2, 9, 15, 16, 17 and 32 columns; IQ3_XXS's hard inputs: the grid's edges (indices 0 and 255), all-zero
+    // superblocks, the sign patterns 0 and 127, the scale nibbles 0 and 15, d at its extremes (the smallest
+    // subnormal, 65504, -1, -0) and zero, -0.0, huge and subnormal activations. And (X2's live columns, red first)
+    // the tile computes only its tiles' LIVE columns: its TEST-ONLY count equals the 92 live columns, not the 9
+    // tiles' 144 slots (a 9-column expert's tile is 7 slots of padding).
+    {
+        static const struct { int n_in, n_out; } sh[] = { { 2304, 2304 }, { 2304, 100 }, { 768, 72 }, { 2560, 64 },
+                                                          { 4096, 40 } };
+        static const int cnt[7] = { 1, 2, 9, 15, 16, 17, 32 };
+        static const uint16_t dx[4] = { 0x0001, 0x7BFF, 0xBC00, 0x8000 };
+        const int E = 7, ncol = 92;
+        uint32_t seed = 4848u;
+#define RNDU() (seed = seed * 1664525u + 1013904223u, seed >> 8)
+        for (size_t k = 0; k < sizeof sh / sizeof *sh; k++) {
+            const int n_in = sh[k].n_in, n_out = sh[k].n_out, nb = n_in / 256;
+            const size_t rb = (size_t)nb * 98, wn = (size_t)E * n_out * rb, yn = (size_t)ncol * n_out;
+            unsigned char *w = malloc(wn);
+            float *x = malloc(sizeof(float) * (size_t)ncol * n_in), *yt = malloc(sizeof(float) * yn);
+            float *yr = malloc(sizeof(float) * yn);
+            if (!w || !x || !yt || !yr) { CHECK(0, "(x2) out of memory"); free(w); free(x); free(yt); free(yr); break; }
+            for (size_t i = 0; i < wn; i++) w[i] = (unsigned char)RNDU();
+            for (int e = 0; e < E; e++)
+                for (int r = 0; r < n_out; r++)
+                    for (int b = 0; b < nb; b++) {
+                        unsigned char *blk = w + ((size_t)e * n_out + r) * rb + (size_t)b * 98;
+                        const int rk = (r + 3 * e) % 6;
+                        blk[1] = (unsigned char)(0x1c + RNDU() % 8);   // d a normal f16 near 0.01 unless below
+                        if (rk == 1)   // the grid's edges
+                            for (int q = 0; q < 64; q++) blk[2 + q] = (q & 1) ? 0xFF : 0x00;
+                        if (rk == 2 && (b & 1)) memset(blk, 0, 98);   // an all-zero superblock
+                        if (rk == 3)   // sign patterns 0 and 127, the scale nibbles 0 and 15
+                            for (int g = 0; g < 8; g++) {
+                                const uint32_t sg = (g & 1) ? 127u : 0u, aux = sg | sg << 7 | sg << 14 | sg << 21 |
+                                                                         (uint32_t)((g & 2) ? 15 : 0) << 28;
+                                memcpy(blk + 66 + 4 * g, &aux, 4);
+                            }
+                        if (rk == 4) memcpy(blk, &dx[b % 4], 2);   // d at its extremes
+                    }
+            for (int c = 0; c < ncol; c++)
+                for (int i = 0; i < n_in; i++) {
+                    float v = (float)((int)(RNDU() % 2001u) - 1000) / 250.0f;
+                    if (c % 11 == 1) v = 0.0f;
+                    if (c % 11 == 2) v = -0.0f;
+                    if (c % 11 == 3) v = (i % 3 == 0) ? 3.0e37f * v : (i % 3 == 1 ? 1.0e-39f * v : v);
+                    x[(size_t)c * n_in + i] = v;
+                }
+            gpu_ink2 *h = gpu_ink2_bind();
+            long tc = -1;
+            const bool ran = h && gpu_ink2_test_segt(h, T_IQ3_XXS, w, n_in, n_out, E, NULL, cnt, x, yt, yr, &tc);
+            long nd = 0;
+            for (size_t i = 0; ran && i < yn; i++) nd += memcmp(yt + i, yr + i, 4) != 0;
+            CHECK(ran && nd == 0, "(x2) the IQ3_XXS expert tile at %d -> %d (%d superblocks a row), 92 columns in "
+                  "7 experts (1 ... 32): %s; %ld of %zu outputs differ in their bits from the decode body's (want 0)",
+                  n_in, n_out, nb, ran ? "ran" : "did NOT run (no tile kernel?)", nd, yn);
+            CHECK(ran && tc == ncol, "(x2) the IQ3_XXS expert tile at %d -> %d computes only its tiles' live columns: "
+                  "%ld (want %d; 9 tiles of 16 would be 144)", n_in, n_out, tc, ncol);
+            gpu_ink2_free(h);
+            free(w); free(x); free(yt); free(yr);
+        }
+#undef RNDU
+    }
     // D1d.3a (ai), ruling (i)'s red-first bar: the device-routed body's BOUNDED launches byte-identical to its SIZED
     // ones at T = 1, 17 and 64 (rows, choices, margins), NVFP4 and BF16, at the real widths and at Inkling's 128
     // experts; the bounded call reads no count back to the host (0 readbacks), the sized one reads one; at T 64 the
@@ -2275,11 +2415,12 @@ int main(int argc, char **argv) {
         kv_q8_on = false;
     }
     // (ae) the second read's P2 3 (and 2): the 16-column threshold observed, not only its bits: a dense product runs
-    // batched from 16 columns and per column below (one batched dispatch a product), an NVFP4 expert body tiles only
-    // an expert of 16+ columns (one tiled dispatch each for gate_up and down); the padded buffers hold INK2_XPAD
-    // columns past their last (x of a product, the gathered x and the activations, the attention output); the wide
-    // products at partial tiles (17, 33 columns) bit for bit; and P2 2: an attention call without a reservation keeps
-    // its stored logits within INK2_LOGITS_CAP (16 MiB) and still equals the reference kernel bit for bit
+    // batched from 16 columns and per column below (one batched dispatch a product), an NVFP4 expert body tiles an
+    // expert of 2+ columns since R4.48.47, 16+ before (one tiled dispatch each for gate_up and down); the padded
+    // buffers hold INK2_XPAD columns past their last (x of a product, the gathered x and the activations, the
+    // attention output); the wide products at partial tiles (17, 33 columns) bit for bit; and P2 2: an attention call
+    // without a reservation keeps its stored logits within INK2_LOGITS_CAP (16 MiB) and still equals the reference
+    // kernel bit for bit
     {
         static const int Ts[] = { 1, 15, 16, 17, 48 };
         static const struct { int type; const char *name; } ty[] = { { T_BF16, "BF16" }, { T_NVFP4, "NVFP4" } };
@@ -2303,19 +2444,36 @@ int main(int argc, char **argv) {
             CHECK(d == 0 && nv > 0 && g_obs.nb == 1, "(ae) %s: %ld of %ld values differ from the per-column launches' "
                   "(want 0); %ld batched dispatches (want 1)", wc[k].what, d, nv, g_obs.nb);
         }
-        static const struct { int T, all; const char *what; } ec[] = {
-            { 17, 3, "17 positions, expert 3 at every position (17 columns: tiled)" },
-            { 15, 3, "15 positions, expert 3 at every position (15 columns: no expert tiles)" },
+        // R4.48.47 stage B: an NVFP4 expert tiles from 2 columns on the sized body (it was 16): 15 columns tile now,
+        // and a one-position body (every expert 1 column) still has no tile
+        static const struct { int T, all, tiles; const char *what; } ec[] = {
+            { 17, 3, 1, "17 positions, expert 3 at every position (17 columns: tiled)" },
+            { 15, 3, 1, "15 positions, expert 3 at every position (15 columns: tiled since R4.48.47)" },
+            { 1, 3, 0, "1 position, 3 experts (1 column each: no expert tiles, the decode step's shape)" },
         };
         for (size_t k = 0; k < sizeof ec / sizeof *ec; k++) {
             long nv = 0;
             const long d = exp_identity(T_NVFP4, 256, 128, 16, ec[k].T, 2, ec[k].all, -1, &nv);
             const long want = g_obs.nbig > 0 ? 2 : 0;
             const size_t we = sizeof(float) * ((size_t)g_obs.nall + 16) * 256, wa = sizeof(float) * ((size_t)g_obs.nall + 16) * (2 * 128);
-            CHECK(d == 0 && nv > 0 && g_obs.nb == want && (ec[k].T >= 16) == (g_obs.nbig > 0) && g_obs.caps[2] >= we &&
+            CHECK(d == 0 && nv > 0 && g_obs.nb == want && ec[k].tiles == (g_obs.nbig > 0) && g_obs.caps[2] >= we &&
                   g_obs.caps[3] >= wa, "(ae) the NVFP4 expert body, %s: %ld tiled dispatches (want %ld; %ld experts of 16+ "
                   "columns); the gathered x %zu bytes (want >= %zu) and the activations %zu (want >= %zu: %ld columns + "
                   "16)", ec[k].what, g_obs.nb, want, g_obs.nbig, g_obs.caps[2], we, g_obs.caps[3], wa, g_obs.nall);
+        }
+        // R4.48.47 stage C (X2), red first: A0's mix (IQ3_XXS gate_up, NVFP4 down) tiles BOTH products of an expert of
+        // 2+ columns (2 tiled dispatches; before X2 only the down: 1), bit for bit against the per-expert launches; a
+        // one-position body has none
+        static const struct { int T, tiled; const char *what; } mc2[] = {
+            { 17, 2, "17 positions, expert 3 at every position" },
+            { 1, 0, "1 position (1 column an expert, the decode step's shape)" },
+        };
+        for (size_t k = 0; k < sizeof mc2 / sizeof *mc2; k++) {
+            long nv = 0;
+            const long d = exp_identity2(T_IQ3_XXS, T_NVFP4, 256, 128, 16, mc2[k].T, 2, 3, -1, &nv);
+            CHECK(d == 0 && nv > 0 && g_obs.nb == mc2[k].tiled, "(ae) A0's mix (IQ3_XXS gate_up, NVFP4 down), %s: "
+                  "%ld of %ld values differ from the per-expert launches' (want 0); %ld tiled dispatches (want %d)",
+                  mc2[k].what, d, nv, g_obs.nb, mc2[k].tiled);
         }
         static const int c_one[1] = { 1040 };
         for (int un = 0; un < 2; un++) {

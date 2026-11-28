@@ -809,6 +809,9 @@ bool       gpu_ink2_test_pexpf(gpu_ink2 *h, const float *x, float *y, int n);
 // out[i * ois + t * ots + h]), the short convolution with its history (hist [(K - 1)][C] in and out, NULL none) and its
 // store, the residual add and the softcap
 bool       gpu_ink2_test_rms_rows(gpu_ink2 *h, const float *x, const float *wt, float *y, int n_rows, int H, float eps);
+// TEST-ONLY (R4.48.47 stages B, C): an NVFP4 / IQ3_XXS segmented product through the expert tile and the decode body
+bool       gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_out, int E, const float *esc,
+                              const int *cnt, const float *x, float *y_tile, float *y_ref, long *tile_cols);
 // R4.48.9.3 TEST-ONLY: the resident step's indexed depth read (its tiled scores) over host arrays: the n_pool states
 // normed on the device, then the nq queries over the n_kv rows the list ix names; out [nq][H]
 bool       gpu_ink2_test_depth_attn_ix(gpu_ink2 *h, const float *q, int nq, const float *states, int n_pool,
