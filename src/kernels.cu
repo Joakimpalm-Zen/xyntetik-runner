@@ -6378,14 +6378,32 @@ extern "C" __global__ void k_ink2_route_tables(const uchar *chosen, const float 
 // operation (serial sums in ascending order, explicit round-to-nearest, no contraction) ----
 // ink2_rms_norm / ink2_unweighted_norm over n_rows rows of H, one block a row (blockIdx.x; ink2_block_norm_factor):
 // y = x * (1 / sqrt(ss / H + eps)), then (wt given) wt[i] * that, as the host's two loops
+// The lane-order calibration (a branch only, NOT the host's bits): the sum of squares in a fixed lane-parallel order.
+// Thread t sums src[t], src[t + 256], ... in order; each warp's 32 by warp_sum; warp 0 the 8 warp sums by warp_sum
+// with its lanes 8 .. 31 at +0 (inkling2.c ink2_test_rms_norm_lane is the same order on the host)
+static __device__ float ink2_block_norm_factor_lane(const float *src, int H, float eps, float *red, float *fac) {
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < H; i += blockDim.x) s = __fadd_rn(s, __fmul_rn(src[i], src[i]));
+    s = warp_sum(s);
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    if (lane == 0) red[wp] = s;
+    __syncthreads();
+    if (wp == 0) {
+        float v = lane < (int)(blockDim.x >> 5) ? red[lane] : 0.0f;
+        v = warp_sum(v);
+        if (lane == 0) *fac = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(v, (float)H), eps)));
+    }
+    __syncthreads();
+    return *fac;
+}
 extern "C" __global__ void k_ink2_rms_rows(const float *x, const float *wt, float *y, int n_rows, int H, float eps) {
-    __shared__ float tile[INK2_NORM_TILE];
+    __shared__ float red[32];
     __shared__ float fac;
     const int row = blockIdx.x;
     if (row >= n_rows) return;   // the whole block
     const float *src = x + (ulong64)row * H;
     float *dst = y + (ulong64)row * H;
-    const float r = ink2_block_norm_factor(src, H, eps, tile, &fac);
+    const float r = ink2_block_norm_factor_lane(src, H, eps, red, &fac);
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
         const float v = __fmul_rn(src[i], r);
         dst[i] = wt ? __fmul_rn(wt[i], v) : v;

@@ -2101,6 +2101,30 @@ static ink2_status ink2_norm_rows(const ink2_shape *s, const ink2_weights *w, co
 void ink2_test_rms_norm(const float *x, int n, float eps, const float *wt, float *y) {
     if (wt) ink2_rms_norm(x, n, eps, wt, y); else ink2_unweighted_norm(x, n, eps, y);
 }
+// TEST-ONLY (the lane-order calibration, a branch only): the same norm with its sum of squares in the lane order
+// k_ink2_rms_rows takes there. 256 partials: partial t sums x[t], x[t + 256], ... in order. Each warp of 32 is added
+// by warp_sum's shfl_down tree (lane l < off adds lane l + off), then the 8 warp sums by the same tree with 24 zeros.
+// Then the mean, eps, 1 / sqrt, as the serial form.
+void ink2_test_rms_norm_lane(const float *x, int n, float eps, const float *wt, float *y) {
+    float p[256], w8[32];
+    for (int t = 0; t < 256; t++) {
+        float s = 0.0f;
+        for (int i = t; i < n; i += 256) s = s + x[i] * x[i];
+        p[t] = s;
+    }
+    for (int w = 0; w < 8; w++) {
+        float *v = p + 32 * w;
+        for (int off = 16; off > 0; off >>= 1)
+            for (int l = 0; l < off; l++) v[l] = v[l] + v[l + off];
+        w8[w] = v[0];
+    }
+    for (int l = 8; l < 32; l++) w8[l] = 0.0f;
+    for (int off = 16; off > 0; off >>= 1)
+        for (int l = 0; l < off; l++) w8[l] = w8[l] + w8[l + off];
+    const float r = 1.0f / sqrtf(w8[0] / (float)n + eps);
+    for (int i = 0; i < n; i++) y[i] = x[i] * r;
+    if (wt) for (int i = 0; i < n; i++) y[i] = wt[i] * y[i];
+}
 int ink2_test_depth_attn(const float *q, int nq, const float *states, int n_kv, int H, float *out) {
     float *nrm = malloc(sizeof(float) * (size_t)n_kv * H), *sc = malloc(sizeof(float) * (size_t)n_kv);
     if (!nrm || !sc) { free(nrm); free(sc); return -1; }

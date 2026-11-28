@@ -1900,7 +1900,7 @@ int main(int argc, char **argv) {
                 const float eps = wk ? 1e-5f : 1e-6f;
                 const bool ran = h && gpu_ink2_test_rms_rows(h, x, wp, yd, R, H, eps);
                 FTZ_OFF();
-                for (int r = 0; r < R; r++) ink2_test_rms_norm(x + (size_t)r * H, H, eps, wp, yh + (size_t)r * H);
+                for (int r = 0; r < R; r++) ink2_test_rms_norm_lane(x + (size_t)r * H, H, eps, wp, yh + (size_t)r * H);
                 FTZ_BACK();
                 long nd = 0;
                 for (int i = 0; ran && i < R * H; i++) nd += !same_f(yd[i], yh[i]);

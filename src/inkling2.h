@@ -189,6 +189,7 @@ float ink2_test_p_expf(float x);
 // norm of one row (wt NULL: unweighted); the depth attention of one position (states [n_kv][H] -> out [nq][H], 0 or
 // -1); the short convolution over T positions with its history and the history store (hist NULL: none); the softcap
 void ink2_test_rms_norm(const float *x, int n, float eps, const float *wt, float *y);
+void ink2_test_rms_norm_lane(const float *x, int n, float eps, const float *wt, float *y);   // TEST-ONLY, lane order
 int ink2_test_depth_attn(const float *q, int nq, const float *states, int n_kv, int H, float *out);
 void ink2_test_short_conv(const float *cw, int C, int K, int T, const float *lin, float *out, int p0, float *hist);
 float ink2_test_softcap(float v, float cap);
