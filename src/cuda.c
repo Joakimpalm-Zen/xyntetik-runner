@@ -12916,6 +12916,9 @@ struct gpu_ink2 {
     long n_mvb;   // TEST-ONLY observation: the products (and the expert body's tiled products) run batched so far
     // P1b: the batched NVFP4 product and its segmented expert twin (each column in k_mv_nvfp4's order)
     CUfunction mvb_nvfp4, mvsegb_nvfp4;
+    // R4.48.39 stage 2: a dense product's decode GEMV (k_gemv_*) and its width-classed twins (k_gemvb_*_x4 / x8 / x16,
+    // every column the GEMV's bits), for the types that have them; the expert stacks keep mv / mvseg
+    CUfunction mvd[KT_N], mvdb[3][KT_N];
     // D1a: the loop's message gates (the norms, the combination with the host's tanh; TEST-ONLY the bare tanh), and
     // their buffers: x, msg, gh, d, fa, ga, out
     CUfunction f_msgnorm, f_msgcomb, f_ptanh;
@@ -12983,6 +12986,19 @@ gpu_ink2 *gpu_ink2_bind(void) {
     };
     for (size_t k = 0; k < sizeof mv / sizeof *mv; k++)
         if (cu.ModuleGetFunction(&h->mv[mv[k].type], h->mod, mv[k].name) != 0) h->mv[mv[k].type] = NULL;
+    // R4.48.39 stage 2: the dense products' decode GEMV and its twins, the house's (enc_mv's batch-1 and microbatch
+    // kernels); a type takes them only with all four, else its dense products keep mv
+    static const struct { int type; const char *gemv, *x4, *x8, *x16; } dg[] = {
+        { T_Q8_0, "k_gemv_q8_0", "k_gemvb_q8_0_x4", "k_gemvb_q8_0_x8", "k_gemvb_q8_0_x16" },
+    };
+    for (size_t k = 0; k < sizeof dg / sizeof *dg; k++) {
+        const int ty = dg[k].type;
+        const bool all = cu.ModuleGetFunction(&h->mvd[ty], h->mod, dg[k].gemv) == 0 &&
+                         cu.ModuleGetFunction(&h->mvdb[0][ty], h->mod, dg[k].x4) == 0 &&
+                         cu.ModuleGetFunction(&h->mvdb[1][ty], h->mod, dg[k].x8) == 0 &&
+                         cu.ModuleGetFunction(&h->mvdb[2][ty], h->mod, dg[k].x16) == 0;
+        if (!all) h->mvd[ty] = h->mvdb[0][ty] = h->mvdb[1][ty] = h->mvdb[2][ty] = NULL;
+    }
     // D2: the segmented twins of the same five, for the expert body's fused launches
     static const struct { int type; const char *name; } ms[] = {
         { T_F32, "k_mvseg_f32" }, { T_BF16, "k_mvseg_bf16" }, { T_Q8_0, "k_mvseg_q8_0" }, { T_NVFP4, "k_mvseg_nvfp4" },
@@ -13078,8 +13094,43 @@ static void ink2_scratch_free(CUdeviceptr *d, int n) {
 #define INK2_XPAD 16
 // R4.48.9.3: the threads of k_ink2_rms_rows' and k_ink2_msg_norm's blocks, one block a norm (a launch is n norms wide)
 #define INK2_NORM_THREADS 256
-static bool ink2_mv_cols_xs(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_off, int n_in, int n_out, int n,
-                            CUdeviceptr x, int xs, CUdeviceptr y, float scale) {
+// R4.48.39 stage 2: a dense product of a type with the house's decode GEMV (h->mvd): the GEMV a column at a time at
+// one column (a decode step) or under the per-column reference (mv_ref), else its width-classed twins in chunks of 16
+// columns (k_gemvb_*_x4 / x8 / x16 by the chunk's width, enc_mv_batch's launch shapes: Q8_0 DQ_TWR rows a warp and
+// GEMM_WARPS warps, the K rungs KQ_DBR / KQ_DBW), every column the GEMV's bits. One batched dispatch a call.
+static bool ink2_mv_dense(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_off, int n_in, int n_out, int n,
+                          CUdeviceptr x, int xs, CUdeviceptr y) {
+    bool ok = true;
+    if (n >= 2 && !h->mv_ref) {
+        h->n_mvb++;
+        const bool kq = type == T_Q4_K || type == T_Q5_K || type == T_Q6_K;
+        for (int c0 = 0; ok && c0 < n; c0 += 16) {
+            const int cn = n - c0 < 16 ? n - c0 : 16, cls = cn <= 4 ? 0 : cn <= 8 ? 1 : 2, cls_nc = 4 << cls;
+            const CUfunction f = h->mvdb[cls][type];
+            const unsigned rpw = kq ? KQ_DBR(cls_nc) : DQ_TWR(cls_nc), wpb = kq ? KQ_DBW(cls_nc) : GEMM_WARPS;
+            const unsigned rpb = rpw * wpb;
+            CUdeviceptr xc = x + sizeof(float) * (size_t)c0 * (size_t)xs;
+            CUdeviceptr yc = y + sizeof(float) * (size_t)c0 * (size_t)n_out;
+            mv_args a = { n_in, n_out, w_off, 0, cn, xs, n_out };
+            void *p[] = { &w, &xc, &yc, &a, &x };
+            ok = f && cu.LaunchKernel(f, ((unsigned)n_out + rpb - 1) / rpb, 1, 1, wpb * 32, 1, 1, 0, NULL, p,
+                                      NULL) == 0;
+        }
+        return ok;
+    }
+    for (int t = 0; ok && t < n; t++) {   // k_gemv_*: a warp a row, 4 rows a 128-thread block, as enc_mv
+        CUdeviceptr xc = x + sizeof(float) * (size_t)t * (size_t)xs, yc = y + sizeof(float) * (size_t)t * (size_t)n_out;
+        mv_args a = { n_in, n_out, w_off, 0, 1, n_in, n_out };
+        void *p[] = { &w, &xc, &yc, &a, &x };
+        ok = cu.LaunchKernel(h->mvd[type], ((unsigned)n_out + 3) / 4, 1, 1, 128, 1, 1, 0, NULL, p, NULL) == 0;
+    }
+    return ok;
+}
+// dense: a dense product (ink2_mv_dense for a type that has it); false for the expert body's per-expert reference,
+// which keeps the batch-1 body its segmented kernels twin
+static bool ink2_mv_cols_xs2(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_off, int n_in, int n_out, int n,
+                             CUdeviceptr x, int xs, CUdeviceptr y, float scale, bool dense) {
+    if (dense && h->mvd[type]) return ink2_mv_dense(h, type, w, w_off, n_in, n_out, n, x, xs, y);   // no factor
     if (type == T_BF16 && n >= INK2_MVB_MIN && h->mvb_bf16 && !h->mv_ref) {
         mv_args a = { n_in, n_out, w_off, 0, n, xs, n_out };
         void *p[] = { &w, &x, &y, &a, &x };
@@ -13124,13 +13175,17 @@ static bool ink2_mv_cols_xs(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_off
     }
     return ok;
 }
+static bool ink2_mv_cols_xs(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_off, int n_in, int n_out, int n,
+                            CUdeviceptr x, int xs, CUdeviceptr y, float scale) {
+    return ink2_mv_cols_xs2(h, type, w, w_off, n_in, n_out, n, x, xs, y, scale, true);
+}
 static bool ink2_mv_cols(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_off, int n_in, int n_out, int n,
                          CUdeviceptr x, CUdeviceptr y, float scale) {
     return ink2_mv_cols_xs(h, type, w, w_off, n_in, n_out, n, x, n_in, y, scale);
 }
 bool gpu_ink2_lin(gpu_ink2 *h, int i, int type, size_t row_bytes, int64_t row0, int n_out, int n_in, int T,
                   const float *x, float *y, float scale) {
-    if (!h || i < 0 || i >= h->n || type < 0 || type >= KT_N || !h->mv[type] || T <= 0 || n_out <= 0 ||
+    if (!h || i < 0 || i >= h->n || type < 0 || type >= KT_N || !gpu_ink2_runs(h, type) || T <= 0 || n_out <= 0 ||
         (scale != 1.0f && type != T_NVFP4))
         return false;
     pthread_mutex_lock(&h->mu);
@@ -13484,7 +13539,7 @@ bool gpu_ink2_msg_steps(gpu_ink2 *h, int n_roles, int T, int H, int r, float eps
     for (int k = 0; k < n_roles; k++) {
         const int iv[3] = { roles[k].i_d, roles[k].i_f, roles[k].i_g }, tv[3] = { roles[k].t_d, roles[k].t_f, roles[k].t_g };
         for (int u = 0; u < 3; u++)
-            if (iv[u] < 0 || iv[u] >= h->n || tv[u] < 0 || tv[u] >= KT_N || !h->mv[tv[u]]) return false;
+            if (iv[u] < 0 || iv[u] >= h->n || tv[u] < 0 || tv[u] >= KT_N || !gpu_ink2_runs(h, tv[u])) return false;
         if (!xs[k] || !ms[k] || !outs[k]) return false;
     }
     const size_t fb = sizeof(float), rows = (size_t)n_roles * T, TH = (size_t)T * H;
@@ -13842,13 +13897,13 @@ bool gpu_ink2_experts(gpu_ink2 *h, int i13, int i2, int type13, int type2, size_
         int nh = H, ss = H, ds = H, f2 = 2 * F, nf = F;
         void *pg[] = { &h->exe, &h->ex, &di, &nh, &ss, &ds };
         ok = cu.LaunchKernel(h->f_gather, ((unsigned)H + 255) / 256, (unsigned)n, 1, 256, 1, 1, 0, NULL, pg, NULL) == 0;
-        ok = ok && ink2_mv_cols(h, type13, h->t[i13].rows, (uint64_t)e * 2 * F * rb13, H, 2 * F, n, h->exe, h->eact,
-                                s13 ? s13[e] : 1.0f);
+        ok = ok && ink2_mv_cols_xs2(h, type13, h->t[i13].rows, (uint64_t)e * 2 * F * rb13, H, 2 * F, n, h->exe, H,
+                                    h->eact, s13 ? s13[e] : 1.0f, false);
         void *ps[] = { &h->eact, &nf, &f2, &gate_cap, &up_cap };
         ok = ok && cu.LaunchKernel(h->f_swiglu, ((unsigned)F + 255) / 256, (unsigned)n, 1, 256, 1, 1, 0, NULL, ps, NULL) == 0;
         // down reads each column's first F values of its 2F-wide row (its x stride is 2F)
-        ok = ok && ink2_mv_cols_xs(h, type2, h->t[i2].rows, (uint64_t)e * H * rb2, F, H, n, h->eact, 2 * F, h->edn,
-                                   s2 ? s2[e] : 1.0f);
+        ok = ok && ink2_mv_cols_xs2(h, type2, h->t[i2].rows, (uint64_t)e * H * rb2, F, H, n, h->eact, 2 * F, h->edn,
+                                    s2 ? s2[e] : 1.0f, false);
         void *pa[] = { &h->eo, &h->edn, &di, &dw, &nh, &ss, &ds };
         ok = ok && cu.LaunchKernel(h->f_scatter, ((unsigned)H + 255) / 256, (unsigned)n, 1, 256, 1, 1, 0, NULL, pa, NULL) == 0;
     }
@@ -14126,7 +14181,7 @@ bool gpu_ink2_block_ok(const gpu_ink2 *h) {
 static bool ink2_block_mv(gpu_ink2 *h, const gpu_ink2_block *b, int role, int n_in, int n_out, int T, CUdeviceptr x,
                           CUdeviceptr y) {
     const int i = b->vi[role], type = b->vtype[role];
-    if (i < 0 || i >= h->n || type < 0 || type >= KT_N || !h->mv[type]) return false;
+    if (i < 0 || i >= h->n || type < 0 || type >= KT_N || !gpu_ink2_runs(h, type)) return false;
     return ink2_mv_cols(h, type, h->t[i].rows, 0, n_in, n_out, T, x, y, 1.0f);
 }
 static bool ink2_launch1(CUfunction f, unsigned gx, unsigned gy, void **p) {
@@ -14673,7 +14728,9 @@ bool gpu_ink2_get(gpu_ink2 *h, int i, void *rows, size_t bytes, float *scale, in
 }
 size_t gpu_ink2_bytes(const gpu_ink2 *h) { return h ? h->bytes : 0; }
 int gpu_ink2_count(const gpu_ink2 *h) { return h ? h->n : 0; }
-bool gpu_ink2_runs(const gpu_ink2 *h, int type) { return h && type >= 0 && type < KT_N && h->mv[type]; }
+bool gpu_ink2_runs(const gpu_ink2 *h, int type) {
+    return h && type >= 0 && type < KT_N && (h->mv[type] || h->mvd[type]);   // R4.48.39 stage 2: or a dense GEMV
+}
 bool gpu_ink2_reserve(gpu_ink2 *h, size_t x_bytes, size_t y_bytes) {
     if (!h || cu.CtxSetCurrent(h->ctx) != 0) return false;
     pthread_mutex_lock(&h->mu);
