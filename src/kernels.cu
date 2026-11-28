@@ -2146,6 +2146,38 @@ static __device__ __forceinline__ void iq3xxs_lane_n(const uchar *blk, const flo
     }
 }
 
+// R4.48.47 X2: iq3xxs_lane_n for a tile's LIVE columns (nl of the nc its loop holds): the same decode, and for each
+// live column the same products and fold, from the same source expressions; a dead column is skipped instead of
+// computed on staged zeros (k_mvsegt_iq3_xxs at the real mix: about a quarter of its columns were padding)
+static __device__ __forceinline__ void iq3xxs_lane_live(const uchar *blk, const float *xb, ulong64 xs, int lane, int nc,
+                                                       int nl, float *acc) {
+    int ib = lane >> 2, l = lane & 3;
+    float d = f16f(blk);
+    const uchar *qs = blk + 2 + ib * 8, *ss = blk + 66;
+    unsigned aux = iq_ld32a2(ss + 4 * ib);
+    float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+    unsigned g1 = kiq3xxs_grid[qs[2 * l + 0]];
+    unsigned g2 = kiq3xxs_grid[qs[2 * l + 1]];
+    unsigned signs = iq_signs7((aux >> (7 * l)) & 127);
+    const float *xp0 = xb + ib * 32 + l * 8;
+    float w1[4], w2[4];
+    _Pragma("unroll")
+    for (int j = 0; j < 4; j++) { w1[j] = iq_w4(g1, j, signs); w2[j] = iq_w4(g2, j, signs >> 4); }
+    _Pragma("unroll")
+    for (int c = 0; c < nc; c++) {
+        if (c < nl) {
+            const float *xp = xp0 + (ulong64)c * xs;
+            float t = 0;
+            _Pragma("unroll")
+            for (int j = 0; j < 4; j++) {
+                t += w1[j] * xp[j];
+                t += w2[j] * xp[j + 4];
+            }
+            acc[c] += db * t;
+        }
+    }
+}
+
 static __device__ __forceinline__ void iq3s_lane_n(const uchar *blk, const float *xb, ulong64 xs, int lane, int nc, float *acc) {
     int ib = lane >> 2, l = lane & 3, pair = ib >> 1, h = ib & 1;
     float d = f16f(blk);
@@ -5807,22 +5839,58 @@ extern "C" __global__ void __launch_bounds__(128) k_mvsegt_nvfp4(const uchar *wb
 }
 // R4.48.47 stage C (X2): the IQ3_XXS expert tile, its rows the decode body's (k_mvseg_iq3_xxs) bit for bit. IQ3_XXS's
 // decode lanes each take 8 values of every 256-value superblock (iq3xxs_lane_n), so every lane works at any width and
-// the in-warp form is exact by construction: IQ_LANE_BODY, the house's IQ twins' body (k_gemvb_iq3_xxs_x16's), runs
-// iq3xxs_lane_n for every row and column and warp_sum for every output, as the decode body does for one column (the
-// PTX: 9 fma.rn.f32 a row, column and superblock in both). What differs: one decode serves the tile's 16 columns, x is
-// staged in shared memory two superblocks at a time, and 512 threads (16 warps of IQ_TWR rows) share each staged copy.
-// Tiles: ink2_mvsegb's table, tile k0 + blockIdx.y = {first column, count <= 16, expert}; 32 rows a block.
+// the in-warp form is exact by construction: the house's IQ twins' body (IQ_LANE_BODY, k_gemvb_iq3_xxs_x16's), here
+// written out with the lane function for the tile's LIVE columns (iq3xxs_lane_live; the twins' body computes all NC
+// and at the real mix about a quarter were padding). Every live (row, column) runs the decode body's lane arithmetic
+// superblock by superblock and its warp_sum (the PTX: 9 fma.rn.f32 a row, column and superblock). One decode serves
+// the tile's columns, x is staged two superblocks at a time, and 512 threads (16 warps of IQ_TWR rows) share each
+// staged copy. Tiles: ink2_mvsegb's table, tile k0 + blockIdx.y = {first column, count <= 16, expert}; 32 rows a
+// block. work (TEST-ONLY, else NULL): each tile adds the columns it computes.
+#define NVT_IQ_NC 16
+#define NVT_IQ_CH 2
 extern "C" __global__ void __launch_bounds__(512) k_mvsegt_iq3_xxs(const uchar *wb, const float *x, float *y, mv_args a,
                                                                   const float *bias, const int *tiles, ka_u64 w_es,
-                                                                  int xcs, int ycs, int k0) {
+                                                                  int xcs, int ycs, int k0, int *work) {
     const int *tl = tiles + 3 * (k0 + (int)blockIdx.y);
     a.w_off += (ka_u64)tl[2] * w_es;
     x += (ulong64)tl[0] * xcs;
     y += (ulong64)tl[0] * ycs;
-    a.batch = tl[1];
-    a.xs = xcs;
-    a.ys = ycs;
-    IQ_LANE_BODY(iq3xxs_lane_n, 98, 16, 2)
+    const int nl = tl[1] < NVT_IQ_NC ? tl[1] : NVT_IQ_NC;   // the tile's live columns
+    if (work && blockIdx.x == 0 && threadIdx.x == 0) atomicAdd(work, nl);
+    __shared__ float xsm[NVT_IQ_NC * NVT_IQ_CH * 256];
+    const unsigned row0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * IQ_TWR, lane = threadIdx.x & 31;
+    const int nb = a.n_in / 256;
+    float acc[IQ_TWR][NVT_IQ_NC];
+    _Pragma("unroll")
+    for (int r = 0; r < IQ_TWR; r++) _Pragma("unroll") for (int c = 0; c < NVT_IQ_NC; c++) acc[r][c] = 0.0f;
+    for (int cs = 0; cs < nb; cs += NVT_IQ_CH) {
+        const int cb = nb - cs < NVT_IQ_CH ? nb - cs : NVT_IQ_CH, ce = cb * 256;
+        for (int t = 0; t < nl; t++) {   // the live columns only: the lane function reads no other
+            const float *xg = x + (ulong64)t * xcs + (ulong64)cs * 256;
+            for (int e = threadIdx.x; e < ce; e += blockDim.x) xsm[t * NVT_IQ_CH * 256 + e] = xg[e];
+        }
+        __syncthreads();
+        for (int bi = 0; bi < cb; bi++) {
+            _Pragma("unroll")
+            for (int r = 0; r < IQ_TWR; r++)
+                if (row0 + r < (unsigned)a.n_out)
+                    iq3xxs_lane_live(wb + a.w_off + ((ulong64)(row0 + r) * nb + cs + bi) * 98, xsm + bi * 256,
+                                     (ulong64)NVT_IQ_CH * 256, lane, NVT_IQ_NC, nl, acc[r]);
+        }
+        __syncthreads();
+    }
+    _Pragma("unroll")
+    for (int r = 0; r < IQ_TWR; r++) {
+        const unsigned row = row0 + r;
+        if (row < (unsigned)a.n_out) {
+            _Pragma("unroll")
+            for (int t = 0; t < NVT_IQ_NC; t++)   // a constant bound and a guard: acc stays in registers
+                if (t < nl) {
+                    const float s_ = warp_sum(acc[r][t]);
+                    if (lane == 0) y[(ulong64)t * ycs + row] = a.has_bias ? s_ + bias[row] : s_;
+                }
+        }
+    }
 }
 // D1d.3a: the same, BOUNDED: launched over the tile bound, tile k0 + blockIdx.y live while below knd[0] (ntile)
 extern "C" __global__ void k_mvsegb_nvfp4_n(const uchar *wb, const float *x, float *y, mv_args a, const float *bias,
