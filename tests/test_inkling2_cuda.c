@@ -380,8 +380,36 @@ static double core_case(int hd, int global, int window, int R, const int *chunks
 // `used` experts starting at (t * 5 + 1) % E stepping 3 (so experts repeat across positions), plus expert `all` at
 // every position (-1: none) and expert `none` never. *nval the values compared; returns the values whose bits differ,
 // -1 if a call did not run.
+// R4.48.48: the gate_up and down stacks may differ in type (A0: IQ3_XXS gate_up, NVFP4 down); exp_identity is the
+// one-type case. IQ3_XXS blocks are random bytes under a sane f16 scale (98 bytes a 256-value block).
+static size_t exp_rb(int type, int n) {
+    return type == T_NVFP4 ? (size_t)n / 64 * 36 : type == T_IQ3_XXS ? (size_t)n / 256 * 98 : (size_t)n * 2;
+}
+static void exp_fill(int type, unsigned char *w, size_t rows, size_t rb, size_t n_in, uint32_t *sd) {
+#define RNDU_() (*sd = *sd * 1664525u + 1013904223u, *sd >> 8)
+    if (type == T_BF16) {
+        for (size_t i = 0; i < rows * n_in; i++) {
+            const float f = 0.05f * ((float)((int)(RNDU_() % 2001u) - 1000) / 1000.0f); uint32_t u; memcpy(&u, &f, 4);
+            ((uint16_t *)w)[i] = (uint16_t)(u >> 16);
+        }
+        return;
+    }
+    for (size_t i = 0; i < rows * rb; i++) w[i] = (unsigned char)RNDU_();
+    const size_t bs = type == T_NVFP4 ? 36 : 98;
+    for (size_t r = 0; r < rows; r++)
+        for (size_t b = 0; b < rb; b += bs) {
+            if (type == T_NVFP4) { for (int k = 0; k < 4; k++) w[r * rb + b + k] = (unsigned char)(0x30 + RNDU_() % 16); }
+            else { const uint16_t d = (uint16_t)(0x2000 + RNDU_() % 0x0c00); memcpy(w + r * rb + b, &d, 2); }   // f16 in [2^-7, 2^-4)
+        }
+#undef RNDU_
+}
+static long exp_identity2(int t13, int t2, int H, int F, int E, int T, int used, int all, int none, long *nval);
 static long exp_identity(int type, int H, int F, int E, int T, int used, int all, int none, long *nval) {
-    const size_t rb13 = type == T_NVFP4 ? (size_t)H / 64 * 36 : (size_t)H * 2, rb2 = type == T_NVFP4 ? (size_t)F / 64 * 36 : (size_t)F * 2;
+    return exp_identity2(type, type, H, F, E, T, used, all, none, nval);
+}
+static long exp_identity2(int t13, int t2, int H, int F, int E, int T, int used, int all, int none, long *nval) {
+    const int type = t13;   // the seed's type, as the one-type case had it
+    const size_t rb13 = exp_rb(t13, H), rb2 = exp_rb(t2, F);
     unsigned char *w13 = malloc((size_t)E * 2 * F * rb13), *w2 = malloc((size_t)E * H * rb2);
     float *x = malloc(sizeof(float) * (size_t)T * H), *o1 = malloc(sizeof(float) * (size_t)T * H);
     float *o2 = malloc(sizeof(float) * (size_t)T * H), *wt = calloc((size_t)T * E, sizeof(float));
@@ -393,16 +421,19 @@ static long exp_identity(int type, int H, int F, int E, int T, int used, int all
     uint32_t seed = 991u + (uint32_t)type * 7u + (uint32_t)T;
 #define RNDU() (seed = seed * 1664525u + 1013904223u, seed >> 8)
 #define RNDF() ((float)((int)(RNDU() % 2001u) - 1000) / 1000.0f)
-    if (type == T_NVFP4) {
+    if (t13 == T_NVFP4 && t2 == T_NVFP4) {   // the one-type NVFP4 case's bytes, unchanged
         for (size_t i = 0; i < (size_t)E * 2 * F * rb13; i++) w13[i] = (unsigned char)RNDU();
         for (size_t i = 0; i < (size_t)E * H * rb2; i++) w2[i] = (unsigned char)RNDU();
         for (size_t r = 0; r < (size_t)E * 2 * F; r++)   // scale bytes in a sane range (no NaN code 0x7F)
             for (size_t b = 0; b < rb13; b += 36) for (int k = 0; k < 4; k++) w13[r * rb13 + b + k] = (unsigned char)(0x30 + RNDU() % 16);
         for (size_t r = 0; r < (size_t)E * H; r++)
             for (size_t b = 0; b < rb2; b += 36) for (int k = 0; k < 4; k++) w2[r * rb2 + b + k] = (unsigned char)(0x30 + RNDU() % 16);
-    } else {   // BF16: a float's top half
+    } else if (t13 == T_BF16 && t2 == T_BF16) {   // BF16: a float's top half (the one-type case's bytes, unchanged)
         for (size_t i = 0; i < (size_t)E * 2 * F * (size_t)H; i++) { const float f = 0.05f * RNDF(); uint32_t u; memcpy(&u, &f, 4); ((uint16_t *)w13)[i] = (uint16_t)(u >> 16); }
         for (size_t i = 0; i < (size_t)E * H * (size_t)F; i++) { const float f = 0.05f * RNDF(); uint32_t u; memcpy(&u, &f, 4); ((uint16_t *)w2)[i] = (uint16_t)(u >> 16); }
+    } else {
+        exp_fill(t13, w13, (size_t)E * 2 * F, rb13, (size_t)H, &seed);
+        exp_fill(t2, w2, (size_t)E * H, rb2, (size_t)F, &seed);
     }
     for (size_t i = 0; i < (size_t)T * H; i++) x[i] = RNDF();
     for (int e = 0; e < E; e++) { s13[e] = 0.5f + 0.25f * (float)(e % 5); s2[e] = 1.5f - 0.125f * (float)(e % 7); }
@@ -418,12 +449,12 @@ static long exp_identity(int type, int H, int F, int E, int T, int used, int all
 #undef RNDF
     {
         gpu_ink2 *h = gpu_ink2_bind();
-        const float *f13 = type == T_NVFP4 ? s13 : NULL, *f2 = type == T_NVFP4 ? s2 : NULL;
+        const float *f13 = t13 == T_NVFP4 ? s13 : NULL, *f2 = t2 == T_NVFP4 ? s2 : NULL;
         const int i13 = h ? gpu_ink2_put(h, w13, (size_t)E * 2 * F * rb13, f13, f13 ? E : 0) : -1;
         const int i2 = h ? gpu_ink2_put(h, w2, (size_t)E * H * rb2, f2, f2 ? E : 0) : -1;
         const long nb0 = gpu_ink2_test_stats(h, NULL);
         bool ran = i13 >= 0 && i2 >= 0 &&
-                   gpu_ink2_experts(h, i13, i2, type, type, rb13, rb2, H, F, E, T, x, ch, wt, f13, f2, 4.0f, 8.0f, o1);
+                   gpu_ink2_experts(h, i13, i2, t13, t2, rb13, rb2, H, F, E, T, x, ch, wt, f13, f2, 4.0f, 8.0f, o1);
         g_obs.nb = gpu_ink2_test_stats(h, g_obs.caps) - nb0;   // (ae): the tiled products, the gathered buffers
         g_obs.nall = 0;
         g_obs.nbig = 0;
@@ -435,7 +466,7 @@ static long exp_identity(int type, int H, int F, int E, int T, int used, int all
         }
         gpu_ink2_test_experts_ref(h, 1);   // the reference: the former per-expert launches, each product per column
         gpu_ink2_test_mv_ref(h, 1);
-        ran = ran && gpu_ink2_experts(h, i13, i2, type, type, rb13, rb2, H, F, E, T, x, ch, wt, f13, f2, 4.0f, 8.0f, o2);
+        ran = ran && gpu_ink2_experts(h, i13, i2, t13, t2, rb13, rb2, H, F, E, T, x, ch, wt, f13, f2, 4.0f, 8.0f, o2);
         gpu_ink2_test_experts_ref(h, 0);
         gpu_ink2_test_mv_ref(h, 0);
         if (ran) {
@@ -2109,6 +2140,18 @@ int main(int argc, char **argv) {
             const long d = exp_identity(xc[k].type, xc[k].H, xc[k].F, xc[k].E, xc[k].T, xc[k].used, xc[k].all, xc[k].none, &nv);
             CHECK(d == 0 && nv > 0, "(k) the fused expert body, %s: %ld of %ld values differ in their bits from the former "
                   "per-expert launches' (want 0)", xc[k].what, d, nv);
+        }
+        // R4.48.48: A0's stacks (IQ3_XXS gate_up, NVFP4 down) at the real widths, the segment kernels against the
+        // per-expert launches: the guard on k_mvseg_iq3_xxs and k_mvseg_nvfp4 (a prefetch moves no value)
+        static const struct { const char *what; int T, used; } xa[] = {
+            { "IQ3_XXS gate_up with NVFP4 down at the real widths (A0's stacks), one position, 8 of 16 (a decode step)", 1, 8 },
+            { "IQ3_XXS gate_up with NVFP4 down at the real widths (A0's stacks), 64 positions, 8 of 16 each", 64, 8 },
+        };
+        for (size_t k = 0; k < sizeof xa / sizeof *xa; k++) {
+            long nv = 0;
+            const long d = exp_identity2(T_IQ3_XXS, T_NVFP4, 2304, 1152, 16, xa[k].T, xa[k].used, -1, -1, &nv);
+            CHECK(d == 0 && nv > 0, "(k) the fused expert body, %s: %ld of %ld values differ in their bits from the former "
+                  "per-expert launches' (want 0)", xa[k].what, d, nv);
         }
     }
     // D1d.3a (ai), ruling (i)'s red-first bar: the device-routed body's BOUNDED launches byte-identical to its SIZED
