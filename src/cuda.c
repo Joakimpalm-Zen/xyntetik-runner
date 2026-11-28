@@ -12918,6 +12918,7 @@ struct gpu_ink2 {
     CUfunction mvb_nvfp4, mvsegb_nvfp4;
     CUfunction mvsegt_nvfp4;   // R4.48.47 stage B: the re-blocked NVFP4 expert tile, the decode body's rows
     CUfunction mvsegt_iq3_xxs;   // R4.48.47 stage C (X2): the IQ3_XXS expert tile, the decode body's rows
+    CUdeviceptr test_segt_work;   // TEST-ONLY (X2): a device int the IQ3_XXS tile adds its computed columns to
     // D1a: the loop's message gates (the norms, the combination with the host's tanh; TEST-ONLY the bare tanh), and
     // their buffers: x, msg, gh, d, fa, ga, out
     CUfunction f_msgnorm, f_msgcomb, f_ptanh;
@@ -13250,8 +13251,10 @@ static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
     h->n_mvb++;
     for (int k0 = 0; ok && k0 < ntile; k0 += 65535) {
         const unsigned g = (unsigned)(ntile - k0 < 65535 ? ntile - k0 : 65535);
-        void *p[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &esc };   // IQ3_XXS: no esc (ignored)
-        ok = cu.LaunchKernel(f, ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, NULL, p, NULL) == 0;
+        void *pn[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &esc };
+        void *pi[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &h->test_segt_work };   // 0 but in a test
+        ok = cu.LaunchKernel(f, ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, NULL,
+                             type == T_NVFP4 ? pn : pi, NULL) == 0;
     }
     return ok;
 }
@@ -13736,10 +13739,11 @@ bool gpu_ink2_test_rms_rows(gpu_ink2 *h, const float *x, const float *wt, float 
 // w: E experts of n_out rows (n_in / 64 * 36 bytes a row for NVFP4, n_in / 256 * 98 for IQ3_XXS), expert-major; cnt[e]
 // expert e's columns, the columns expert-major in x [ncol][n_in] (ncol their sum); esc the experts' factors (NVFP4
 // only) or NULL. y_tile: each expert's columns in tiles of 16 through the expert tile (ink2_mvsegt); y_ref: one launch
-// a column through the decode body (k_mvseg_nvfp4 / k_mvseg_iq3_xxs, ink2_mvseg). Both [ncol][n_out]. false when the
-// tile kernel is not in the module, or a call fails.
+// a column through the decode body (k_mvseg_nvfp4 / k_mvseg_iq3_xxs, ink2_mvseg). Both [ncol][n_out]. *tile_cols
+// (given): the columns the IQ3_XXS tile reports it computed, over all its tiles (X2: only the live ones; -1 for
+// NVFP4). false when the tile kernel is not in the module, or a call fails.
 bool gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_out, int E, const float *esc,
-                        const int *cnt, const float *x, float *y_tile, float *y_ref) {
+                        const int *cnt, const float *x, float *y_tile, float *y_ref, long *tile_cols) {
     const int bk = type == T_NVFP4 ? 64 : 256;
     const CUfunction tf = !h ? NULL : type == T_NVFP4 ? h->mvsegt_nvfp4 : type == T_IQ3_XXS ? h->mvsegt_iq3_xxs : NULL;
     if (!tf || !h->mvseg[type] || (esc && type != T_NVFP4) || n_in <= 0 || n_in % bk || n_out <= 0 || E <= 0 || !w ||
@@ -13765,7 +13769,9 @@ bool gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_ou
     }
     const size_t xn = ((size_t)ncol + INK2_XPAD) * n_in, yn = (size_t)ncol * n_out;
     const uint64_t w_es = (uint64_t)n_out * rb;
-    CUdeviceptr dw = 0, dx = 0, dyt = 0, dyr = 0, dex = 0, dtl = 0, desc = 0;
+    CUdeviceptr dw = 0, dx = 0, dyt = 0, dyr = 0, dex = 0, dtl = 0, desc = 0, dwk = 0;
+    int wk = 0;
+    if (tile_cols) *tile_cols = -1;
     pthread_mutex_lock(&h->mu);
     bool ok = cu.CtxSetCurrent(h->ctx) == 0 && cu.MemAlloc(&dw, wn) == 0 && cu.MemcpyHtoD(dw, w, wn) == 0 &&
               cu.MemAlloc(&dx, fb * xn) == 0 && cu.MemsetD8(dx, 0, fb * xn) == 0 &&
@@ -13774,10 +13780,16 @@ bool gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_ou
               cu.MemcpyHtoD(dex, ex, fi * (size_t)ncol) == 0 && cu.MemAlloc(&dtl, fi * 3 * (size_t)ntile) == 0 &&
               cu.MemcpyHtoD(dtl, tl, fi * 3 * (size_t)ntile) == 0 &&
               (!esc || (cu.MemAlloc(&desc, fb * (size_t)E) == 0 && cu.MemcpyHtoD(desc, esc, fb * (size_t)E) == 0));
-    ok = ok && ink2_mvsegt(h, type, dw, n_in, n_out, ntile, dx, n_in, dyt, n_out, dtl, w_es, desc) &&
-         ink2_mvseg(h, type, dw, n_in, n_out, 0, ncol, dx, n_in, dyr, n_out, dex, w_es, desc) &&
-         cu.MemcpyDtoH(y_tile, dyt, fb * yn) == 0 && cu.MemcpyDtoH(y_ref, dyr, fb * yn) == 0;
-    const CUdeviceptr all[] = { dw, dx, dyt, dyr, dex, dtl, desc };
+    const bool counted = ok && type == T_IQ3_XXS && tile_cols && cu.MemAlloc(&dwk, fi) == 0 &&
+                         cu.MemsetD8(dwk, 0, fi) == 0;
+    if (counted) h->test_segt_work = dwk;
+    ok = ok && ink2_mvsegt(h, type, dw, n_in, n_out, ntile, dx, n_in, dyt, n_out, dtl, w_es, desc);
+    h->test_segt_work = 0;
+    ok = ok && ink2_mvseg(h, type, dw, n_in, n_out, 0, ncol, dx, n_in, dyr, n_out, dex, w_es, desc) &&
+         cu.MemcpyDtoH(y_tile, dyt, fb * yn) == 0 && cu.MemcpyDtoH(y_ref, dyr, fb * yn) == 0 &&
+         (!counted || cu.MemcpyDtoH(&wk, dwk, fi) == 0);
+    if (ok && counted) *tile_cols = wk;
+    const CUdeviceptr all[] = { dw, dx, dyt, dyr, dex, dtl, desc, dwk };
     for (size_t i = 0; i < sizeof all / sizeof *all; i++)
         if (all[i]) cu.MemFree(all[i]);
     pthread_mutex_unlock(&h->mu);

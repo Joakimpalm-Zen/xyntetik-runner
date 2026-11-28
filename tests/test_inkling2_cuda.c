@@ -2173,7 +2173,8 @@ int main(int argc, char **argv) {
             for (int e = 0; e < E; e++) esc[e] = 0.5f + 0.125f * (float)e;
             for (int wf = 0; wf < 2; wf++) {
                 gpu_ink2 *h = gpu_ink2_bind();
-                const bool ran = h && gpu_ink2_test_segt(h, T_NVFP4, w, n_in, n_out, E, wf ? esc : NULL, cnt, x, yt, yr);
+                const bool ran = h && gpu_ink2_test_segt(h, T_NVFP4, w, n_in, n_out, E, wf ? esc : NULL, cnt, x, yt, yr,
+                                                         NULL);
                 long nd = 0;
                 for (size_t i = 0; ran && i < yn; i++) nd += memcmp(yt + i, yr + i, 4) != 0;
                 CHECK(ran && nd == 0, "(x1) the NVFP4 expert tile at %d -> %d (%d blocks a row), 90 columns in 7 experts "
@@ -2188,16 +2189,18 @@ int main(int argc, char **argv) {
     }
     // R4.48.47 stage C (x2), red first: the IQ3_XXS expert tile (k_mvsegt_iq3_xxs) against the decode body
     // (k_mvseg_iq3_xxs, one launch a column), every output bit for bit. Inkling's gate_up shape (2304 -> 2304), a
-    // partial tile of rows (100), the staged chunks' tails (768: 3 superblocks; 2560: 10; 4096: 16); the same seven
-    // experts of 1 ... 32 columns; IQ3_XXS's hard inputs: the grid's edges (indices 0 and 255), all-zero superblocks,
-    // the sign patterns 0 and 127, the scale nibbles 0 and 15, d at its extremes (the smallest subnormal, 65504, -1,
-    // -0) and zero, -0.0, huge and subnormal activations.
+    // partial tile of rows (100), the staged chunks' tails (768: 3 superblocks; 2560: 10; 4096: 16); seven experts of
+    // 1, 2, 9, 15, 16, 17 and 32 columns; IQ3_XXS's hard inputs: the grid's edges (indices 0 and 255), all-zero
+    // superblocks, the sign patterns 0 and 127, the scale nibbles 0 and 15, d at its extremes (the smallest
+    // subnormal, 65504, -1, -0) and zero, -0.0, huge and subnormal activations. And (X2's live columns, red first)
+    // the tile computes only its tiles' LIVE columns: its TEST-ONLY count equals the 92 live columns, not the 9
+    // tiles' 144 slots (a 9-column expert's tile is 7 slots of padding).
     {
         static const struct { int n_in, n_out; } sh[] = { { 2304, 2304 }, { 2304, 100 }, { 768, 72 }, { 2560, 64 },
                                                           { 4096, 40 } };
-        static const int cnt[7] = { 1, 2, 7, 15, 16, 17, 32 };
+        static const int cnt[7] = { 1, 2, 9, 15, 16, 17, 32 };
         static const uint16_t dx[4] = { 0x0001, 0x7BFF, 0xBC00, 0x8000 };
-        const int E = 7, ncol = 90;
+        const int E = 7, ncol = 92;
         uint32_t seed = 4848u;
 #define RNDU() (seed = seed * 1664525u + 1013904223u, seed >> 8)
         for (size_t k = 0; k < sizeof sh / sizeof *sh; k++) {
@@ -2234,12 +2237,15 @@ int main(int argc, char **argv) {
                     x[(size_t)c * n_in + i] = v;
                 }
             gpu_ink2 *h = gpu_ink2_bind();
-            const bool ran = h && gpu_ink2_test_segt(h, T_IQ3_XXS, w, n_in, n_out, E, NULL, cnt, x, yt, yr);
+            long tc = -1;
+            const bool ran = h && gpu_ink2_test_segt(h, T_IQ3_XXS, w, n_in, n_out, E, NULL, cnt, x, yt, yr, &tc);
             long nd = 0;
             for (size_t i = 0; ran && i < yn; i++) nd += memcmp(yt + i, yr + i, 4) != 0;
-            CHECK(ran && nd == 0, "(x2) the IQ3_XXS expert tile at %d -> %d (%d superblocks a row), 90 columns in "
+            CHECK(ran && nd == 0, "(x2) the IQ3_XXS expert tile at %d -> %d (%d superblocks a row), 92 columns in "
                   "7 experts (1 ... 32): %s; %ld of %zu outputs differ in their bits from the decode body's (want 0)",
                   n_in, n_out, nb, ran ? "ran" : "did NOT run (no tile kernel?)", nd, yn);
+            CHECK(ran && tc == ncol, "(x2) the IQ3_XXS expert tile at %d -> %d computes only its tiles' live columns: "
+                  "%ld (want %d; 9 tiles of 16 would be 144)", n_in, n_out, tc, ncol);
             gpu_ink2_free(h);
             free(w); free(x); free(yt); free(yr);
         }
