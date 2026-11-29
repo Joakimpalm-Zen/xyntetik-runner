@@ -13076,8 +13076,10 @@ gpu_ink2 *gpu_ink2_bind(void) {
     pthread_mutex_init(&h->mu, NULL);
     return h;
 }
+static unsigned long ink2_grow_n;   // TEST-ONLY: the buffers ink2_grow has allocated (gpu_ink2_test_grow_count)
 static bool ink2_grow(CUdeviceptr *p, size_t *cap, size_t need) {
     if (need <= *cap) return true;
+    __atomic_add_fetch(&ink2_grow_n, 1, __ATOMIC_RELAXED);
     if (*p) cu.MemFree(*p);
     *p = 0;
     *cap = 0;
@@ -14892,6 +14894,8 @@ bool gpu_ink2_reserve(gpu_ink2 *h, size_t x_bytes, size_t y_bytes) {
 // message's) one by one, each as asked (caps[k], at most max of them); the count. What a placement's reservations
 // took before it read the free memory: the fit passes each through the driver's rounding (inkling2_model.c
 // dev_alloc_bytes), as it does the weights
+// R4.48.54 (gpu.h): TEST-ONLY, the Inkling handles' buffer allocations by ink2_grow so far, process-wide
+unsigned long gpu_ink2_test_grow_count(void) { return __atomic_load_n(&ink2_grow_n, __ATOMIC_RELAXED); }
 int gpu_ink2_reserved_caps(gpu_ink2 *h, size_t *caps, int max) {
     if (!h || !caps) return 0;
     pthread_mutex_lock(&h->mu);

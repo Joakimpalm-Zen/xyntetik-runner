@@ -448,6 +448,7 @@ typedef struct ink2_share {
     int host_n; uint64_t host_types;   // R4.48.37: the product views left on the host for their type (dev_walk)
     int host_exp, exp_all;   // R4.48.41: the expert stacks among them, and every expert stack of the file
     int host_exp_layers;     // R4.48.52: the layers whose expert body runs on the host (a stack of theirs is there)
+    size_t fit_buffers;      // R4.48.54: the 'dev buffers' term the placement counted (fit_reserved_bytes at its fit)
     int refs;
     // 'C': the sentence each instance says. Sized for the longest: share_place's do-not-fit sentence, 182 fixed bytes
     // with a device name of up to 159 (cuda_bind's dev[160]) and its numbers, at most 363 bytes with the NUL
@@ -671,6 +672,7 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
             break;
         }
         sh->gpu = h; sh->placed = cm ? 'M' : 'W'; sh->need = c.need + small; sh->exp_dev = exp_dev; sh->attn_dev = attn_dev;
+        sh->fit_buffers = fit_reserved_bytes(h);
         sh->block_dev = block_dev; sh->n_views = c.n; sh->host_n = c.host_n; sh->host_types = c.host_types;
         sh->host_exp = c.host_exp; sh->exp_all = c.exp_all; sh->host_exp_layers = mask_count(c.host_exp_layers);
         if (cm && !cpu_moe_req)
@@ -1737,6 +1739,14 @@ const char *model_inkling2_route_detail(const model_t *m) {
              r->route_on ? "on" : "off",
              r->step_on ? "on" : "off");
     return buf;
+}
+// R4.48.54: TEST-ONLY, the 'dev buffers' term the placement counted, and the same term over the handle's buffers now
+bool model_inkling2_cuda_test_buffers(const model_t *m, size_t *counted, size_t *now) {
+    const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
+    if (!r || !r->gpu || !r->share) return false;
+    *counted = r->share->fit_buffers;
+    *now = fit_reserved_bytes(r->gpu);
+    return true;
 }
 size_t model_inkling2_cuda_fit_free(const model_t *m) {
     const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;

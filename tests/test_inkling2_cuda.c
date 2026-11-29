@@ -2792,6 +2792,48 @@ int main(int argc, char **argv) {
             drop(gs); drop(gf); drop(cf);
         }
     }
+    // R4.48.54: everything the route allocates on the device is reserved at load and counted by the fit. The loop's
+    // message step (D1a: mx, mm, mout, mgh, md, mfa, mga, for n_roles x T rows) had no reserve: its seven buffers grew
+    // at the first prompt forward, outside the fit (54.19 MiB on the 16 GB file at -b 256). At -b 8, 256 and 2048:
+    // (a) no buffer is allocated across a full-chunk prompt forward and one decode (gpu_ink2_test_grow_count);
+    // (b) the 'dev buffers' term the placement counted equals the term over the handle's buffers after both, and it
+    //     holds the message step's seven buffers at 3 roles x the chunk (the tiny file: H 64, rank 4), each as the
+    //     driver takes it.
+    {
+        static int32_t toks[2048];
+        for (int t = 0; t < 2048; t++) toks[t] = PROMPT[t % N_TOK];
+        static const int Bk[] = { 8, 256, 2048 };
+        const int cl = ctx_len;
+        for (size_t k = 0; k < sizeof Bk / sizeof *Bk; k++) {
+            const int B = Bk[k], H = 64, R = 4;
+            ctx_len = B + 64;   // the chunk and one decode
+            model_t *g = load(argv[2], true, false, B);
+            size_t c0 = 0, n0 = 0, c1 = 0, n1 = 0;
+            const bool on = g && model_inkling2_cuda_msg_calls(g) >= 0 && model_inkling2_cuda_test_buffers(g, &c0, &n0);
+            const unsigned long g0 = gpu_ink2_test_grow_count();
+            const float *f1 = on ? model_inkling2_forward(g, toks, B, 0, true, false) : NULL;
+            const float *f2 = f1 ? model_inkling2_forward(g, toks, 1, B, true, false) : NULL;
+            const unsigned long g1 = gpu_ink2_test_grow_count();
+            const long nm = g ? model_inkling2_cuda_msg_calls(g) : -1;
+            const bool got = f2 && model_inkling2_cuda_test_buffers(g, &c1, &n1);
+            // the message step's buffers at rows = 3 x B, each rounded as dev_alloc_bytes rounds it
+            const size_t rows = 3 * (size_t)B, fb = sizeof(float), xp = 16;
+            const size_t need[7] = { fb * rows * H, fb * rows * H, fb * rows * H, fb * (rows + xp) * 2 * H,
+                                     fb * (rows + xp) * R, fb * rows * H, fb * rows * H };
+            size_t msg = 0;
+            for (int i = 0; i < 7; i++) {
+                const size_t gr = need[i] >= ((size_t)1 << 20) ? (size_t)2 << 20 : 512;
+                msg += (need[i] + gr - 1) / gr * gr;
+            }
+            CHECK(got && nm > 0 && g1 == g0, "(a) R4.48.54 -b %d: a full-chunk prompt forward and one decode allocated %lu "
+                  "device buffers (want 0; the message step ran %ld times, want > 0)", B, g1 - g0, nm);
+            CHECK(got && c0 == n1 && c0 >= msg, "(b) R4.48.54 -b %d: the fit's 'dev buffers' term %zu, the same term over the "
+                  "buffers after the forwards %zu (want equal), the message step's seven buffers at 3 x %d rows %zu (want "
+                  "<= the term)", B, c0, n1, B, msg);
+            drop(g);
+        }
+        ctx_len = cl;
+    }
     // (x2) the stage-3 read's F1: the fit's resident-step terms with the step ON, against the bytes actually allocated,
     // each by the driver's rounding: the copy's part (the step's small tensors + its program's 16 allocations, each
     // equal to the fit's term in order, the index list at most its bound) and one slot's post-convolution copies

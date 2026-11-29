@@ -865,6 +865,9 @@ bool       gpu_ink2_kvq8_ok(const gpu_ink2 *h);
 // R4.48.8.5: the bytes the handle's grown buffers hold (a placement's reservations), for --info fit's dry run
 // R4.48.45: the reserved buffers one by one, each as asked; the count (at most max)
 int        gpu_ink2_reserved_caps(gpu_ink2 *h, size_t *caps, int max);
+// R4.48.54: TEST-ONLY, how many buffers the Inkling handles have allocated or grown so far (every handle, the process's
+// count): a route whose buffers are all reserved at load allocates none in a forward
+unsigned long gpu_ink2_test_grow_count(void);
 // TEST-ONLY (R4.48.8.5): k_ink2_kv_store_q8 over [T][C] floats into a zeroed q8 ring of R rows from row s0; the ring back
 bool       gpu_ink2_test_kv_store_q8(gpu_ink2 *h, const float *x, int T, int C, int R, int s0, unsigned char *ring_out);
 size_t     gpu_ink2_kv_bytes(const gpu_ink2_kv *kv);
