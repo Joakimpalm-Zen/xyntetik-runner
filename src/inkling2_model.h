@@ -94,6 +94,8 @@ long   model_inkling2_cuda_step_calls(const model_t *m);
 // tensors + the program's allocations), out[2] one slot's post copies as counted, out[3] as allocated; out[4] 1 when
 // every program allocation equals the fit's term in order (the index list: at most its bound). False: no step
 bool   model_inkling2_cuda_step_bytes(const model_t *m, size_t out[5]);
+// TEST-ONLY (R4.48.45): the fit's buffers term and the driver's bytes for the loaded handle's reservations
+bool   model_inkling2_cuda_buffer_bytes(const model_t *m, size_t out[2]);
 // R4.48.9, TEST-ONLY: the device products' output buffer's bytes now (the fit's reservation unless a product grew it),
 // 0 off the device
 size_t model_inkling2_cuda_lin_out_bytes(const model_t *m);

@@ -2541,6 +2541,17 @@ int main(int argc, char **argv) {
               sb[0], sb[1], sb[4] ? "yes" : "NO", sb[2], sb[3]);
         drop(g);
     }
+    // (x5) R4.48.45, red first: the fit's buffers term ('dev buffers') is what the driver takes for the handle's
+    // reserved buffers, each through dev_alloc_bytes (2 MiB pages from 1 MiB up, 512 bytes below) as the weights are.
+    // It was their bytes as asked: on the 16 GB file the allocation trace found 21,346,268 bytes taken and not counted.
+    {
+        model_t *g = load(argv[2], true, false, 64);
+        size_t bb[2] = { 0, 0 };
+        const bool on = g && model_inkling2_cuda_buffer_bytes(g, bb);
+        CHECK(on && bb[1] > 0 && bb[0] == bb[1], "(x5) the fit's buffers term: counted %zu, the driver takes %zu (want "
+              "equal, > 0)", bb[0], bb[1]);
+        drop(g);
+    }
     // (x) the second read of 2b's P2: the fit counts what a slot and the block allocate; the block refuses an adapter
     // in the middle of a sequence it began and leaves the slot where it was
     {
