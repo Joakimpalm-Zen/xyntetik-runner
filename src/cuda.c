@@ -12990,6 +12990,7 @@ gpu_ink2 *gpu_ink2_bind(void) {
         { T_F32, "k_mv_f32" }, { T_BF16, "k_mv_bf16" }, { T_Q8_0, "k_mv_q8_0" }, { T_NVFP4, "k_mv_nvfp4" },
         { T_IQ3_XXS, "k_mv_iq3_xxs" }, { T_IQ3_S, "k_mv_iq3_s" },   // R4.48.39 stage 2: IQ3_S
         { T_IQ4_NL, "k_mv_iq4_nl" },   // R4.48.39 stage 2: IQ4_NL
+        { T_IQ4_XS, "k_gemv_iq4_xs" },   // R4.48.39 stage 2: IQ4_XS, its decode GEMV (the stacks' per-expert reference)
     };
     for (size_t k = 0; k < sizeof mv / sizeof *mv; k++)
         if (cu.ModuleGetFunction(&h->mv[mv[k].type], h->mod, mv[k].name) != 0) h->mv[mv[k].type] = NULL;
@@ -13000,6 +13001,7 @@ gpu_ink2 *gpu_ink2_bind(void) {
         { T_Q4_K, "k_gemv_q4_K", "k_gemvb_q4_K_x4", "k_gemvb_q4_K_x8", "k_gemvb_q4_K_x16" },   // dense only
         { T_Q5_K, "k_gemv_q5_K", "k_gemvb_q5_K_x4", "k_gemvb_q5_K_x8", "k_gemvb_q5_K_x16" },   // dense only
         { T_Q6_K, "k_gemv_q6_K", "k_gemvb_q6_K_x4", "k_gemvb_q6_K_x8", "k_gemvb_q6_K_x16" },   // dense only
+        { T_IQ4_XS, "k_gemv_iq4_xs", "k_gemvb_iq4_xs_x4", "k_gemvb_iq4_xs_x8", "k_gemvb_iq4_xs_x16" },   // R4.48.39 (3)
     };
     for (size_t k = 0; k < sizeof dg / sizeof *dg; k++) {
         const int ty = dg[k].type;
@@ -13013,12 +13015,14 @@ gpu_ink2 *gpu_ink2_bind(void) {
     static const struct { int type; const char *name; } ms[] = {
         { T_F32, "k_mvseg_f32" }, { T_BF16, "k_mvseg_bf16" }, { T_Q8_0, "k_mvseg_q8_0" }, { T_NVFP4, "k_mvseg_nvfp4" },
         { T_IQ3_XXS, "k_mvseg_iq3_xxs" }, { T_IQ3_S, "k_mvseg_iq3_s" }, { T_IQ4_NL, "k_mvseg_iq4_nl" },
+        { T_IQ4_XS, "k_mvseg_iq4_xs" },
     };
     for (size_t k = 0; k < sizeof ms / sizeof *ms; k++)
         if (cu.ModuleGetFunction(&h->mvseg[ms[k].type], h->mod, ms[k].name) != 0) h->mvseg[ms[k].type] = NULL;
     if (cu.ModuleGetFunction(&h->mvseg_s[T_IQ3_XXS], h->mod, "k_mvseg_iq3_xxs_s") != 0) h->mvseg_s[T_IQ3_XXS] = NULL;
     if (cu.ModuleGetFunction(&h->mvseg_s[T_IQ3_S], h->mod, "k_mvseg_iq3_s_s") != 0) h->mvseg_s[T_IQ3_S] = NULL;
     if (cu.ModuleGetFunction(&h->mvseg_s[T_IQ4_NL], h->mod, "k_mvseg_iq4_nl_s") != 0) h->mvseg_s[T_IQ4_NL] = NULL;
+    if (cu.ModuleGetFunction(&h->mvseg_s[T_IQ4_XS], h->mod, "k_mvseg_iq4_xs_s") != 0) h->mvseg_s[T_IQ4_XS] = NULL;
     if (cu.ModuleGetFunction(&h->f_scatter_pos, h->mod, "k_moe_scatter_pos") != 0) h->f_scatter_pos = NULL;
     if (cu.ModuleGetFunction(&h->mvb_bf16, h->mod, "k_mv_bf16_b") != 0) h->mvb_bf16 = NULL;
     if (cu.ModuleGetFunction(&h->mvb_nvfp4, h->mod, "k_ink2_mv_nvfp4_b") != 0) h->mvb_nvfp4 = NULL;
@@ -13122,7 +13126,8 @@ static bool ink2_mv_dense(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_off, 
         for (int c0 = 0; ok && c0 < n; c0 += 16) {
             const int cn = n - c0 < 16 ? n - c0 : 16, cls = cn <= 4 ? 0 : cn <= 8 ? 1 : 2, cls_nc = 4 << cls;
             const CUfunction f = h->mvdb[cls][type];
-            const unsigned rpw = kq ? KQ_DBR(cls_nc) : DQ_TWR(cls_nc), wpb = kq ? KQ_DBW(cls_nc) : GEMM_WARPS;
+            const unsigned rpw = kq ? KQ_DBR(cls_nc) : type == T_IQ4_XS ? KQ_TWR(cls_nc) : DQ_TWR(cls_nc),
+                           wpb = kq ? KQ_DBW(cls_nc) : GEMM_WARPS;   // enc_mv_batch's shapes
             const unsigned rpb = rpw * wpb;
             CUdeviceptr xc = x + sizeof(float) * (size_t)c0 * (size_t)xs;
             CUdeviceptr yc = y + sizeof(float) * (size_t)c0 * (size_t)n_out;

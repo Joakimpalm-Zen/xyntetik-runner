@@ -335,6 +335,9 @@ Around the matvec:
   - IQ4_NL the same way: `k_mvseg_iq4_nl` (the segmented twin of
     `k_mv_iq4_nl`, a lane a 32-value block), `k_mvseg_iq4_nl_s` scaled, and
     `k_mv_iq4_nl` for a dense product. IQ4_NL holds the 1,152-wide down rows.
+  - IQ4_XS: `k_mvseg_iq4_xs` (the segmented twin of the house's GEMV
+    `k_gemv_iq4_xs`) and `k_mvseg_iq4_xs_s` scaled. A dense IQ4_XS product
+    runs that GEMV and its twins `k_gemvb_iq4_xs_x4` / `x8` / `x16`.
   - Gate: `test-inkling2-cuda` (k), a scaled IQ3_XXS stack against float64
     sums at T = 1 and T = 6.
 - **Inkling 2 Mini's resident decode step.** On the Inkling CUDA route a decode

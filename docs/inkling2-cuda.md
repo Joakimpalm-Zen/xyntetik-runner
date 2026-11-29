@@ -38,11 +38,12 @@ real-file marks apply to Linux only.
 
 On the non-resident path, CUDA runs the supported products, attention blocks
 and their K/V rings, expert bodies and loop message gates. A dense product runs
-on the device in F32, BF16, Q8_0, NVFP4, IQ3_XXS, IQ3_S, IQ4_NL, Q4_K, Q5_K and Q6_K. Q8_0
-and the K rungs take the house's decode GEMV (`k_gemv_*`) at one column and
+on the device in F32, BF16, Q8_0, NVFP4, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q4_K, Q5_K and Q6_K. Q8_0,
+IQ4_XS and the K rungs take the house's decode GEMV (`k_gemv_*`) at one column and
 its width-classed twins in a prompt (every column the GEMV's bits). An expert
-stack runs on the device in F32, BF16, Q8_0, NVFP4, IQ3_XXS, IQ3_S and
-IQ4_NL, with per-expert factors in NVFP4, IQ3_XXS, IQ3_S and IQ4_NL. A tensor of
+stack runs on the device in F32, BF16, Q8_0, NVFP4, IQ3_XXS, IQ3_S, IQ4_NL
+and IQ4_XS, with per-expert factors in all of them but F32, BF16 and Q8_0. A
+tensor of
 any other type, and an expert stack of a dense-only type, stays on the host,
 and its products run on the CPU; `--info fit` then gives the device's share of
 the product weight bytes and names the tensors left on the host and their

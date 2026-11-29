@@ -5636,6 +5636,75 @@ extern "C" __global__ void k_mvseg_iq4_nl_s(MVSEG_PARAMS, const float *esc) {
         if (lane == 0) y[row] = a.has_bias ? s + bias[row] : s;
     }
 }
+// R4.48.39 stage 2, experts (3): IQ4_XS stacks. The segmented twin of k_gemv_iq4_xs (the house's IQ4_XS decode GEMV:
+// a warp a row, lane L elements 8L..8L+7 of each block), VERBATIM after MVSEG_HEAD; and its scaled twin, each row's
+// warp sum times its expert's factor
+extern "C" __global__ void k_mvseg_iq4_xs(MVSEG_PARAMS) {
+    MVSEG_HEAD;
+    MV_HEAD;
+    int nb = a.n_in / 256;
+    const uchar *rw = wb + a.w_off + (ulong64)row * nb * 136;
+    int ib = (int)(lane >> 2), qd = (int)(lane & 3);
+    int boff = 16 * ib + 8 * (qd & 1);
+    int hi = qd >= 2;
+    float s = 0;
+    for (int b = 0; b < nb; b++) {
+        const uchar *blk = rw + (ulong64)b * 136;
+        float d = f16f(blk);
+        unsigned sh = (unsigned)blk[2] | ((unsigned)blk[3] << 8);
+        int ls = ((blk[4 + ib / 2] >> 4 * (ib % 2)) & 0xF) | (((sh >> 2 * ib) & 3) << 4);
+        float dl = d * (float)(ls - 32);
+        uint2 qv = *(const uint2 *)(blk + 8 + boff);
+        uint v0 = hi ? (qv.x >> 4) & 0x0F0F0F0Fu : qv.x & 0x0F0F0F0Fu;
+        uint v1 = hi ? (qv.y >> 4) & 0x0F0F0F0Fu : qv.y & 0x0F0F0F0Fu;
+        const float *xp = x + (ulong64)b * 256 + (int)lane * 8;
+        float4 x0 = *(const float4 *)xp, x1 = *(const float4 *)(xp + 4);
+        float t = (float)kv_iq4[v0 & 0xFF]         * x0.x
+                + (float)kv_iq4[(v0 >>  8) & 0xFF] * x0.y
+                + (float)kv_iq4[(v0 >> 16) & 0xFF] * x0.z
+                + (float)kv_iq4[(v0 >> 24)       ] * x0.w
+                + (float)kv_iq4[v1 & 0xFF]         * x1.x
+                + (float)kv_iq4[(v1 >>  8) & 0xFF] * x1.y
+                + (float)kv_iq4[(v1 >> 16) & 0xFF] * x1.z
+                + (float)kv_iq4[(v1 >> 24)       ] * x1.w;
+        s += dl * t;
+    }
+    MV_TAIL;
+}
+extern "C" __global__ void k_mvseg_iq4_xs_s(MVSEG_PARAMS, const float *esc) {
+    const float sc_ = esc[ex[j0 + (int)blockIdx.y]];
+    MVSEG_HEAD;
+    MV_HEAD;
+    int nb = a.n_in / 256;
+    const uchar *rw = wb + a.w_off + (ulong64)row * nb * 136;
+    int ib = (int)(lane >> 2), qd = (int)(lane & 3);
+    int boff = 16 * ib + 8 * (qd & 1);
+    int hi = qd >= 2;
+    float s = 0;
+    for (int b = 0; b < nb; b++) {
+        const uchar *blk = rw + (ulong64)b * 136;
+        float d = f16f(blk);
+        unsigned sh = (unsigned)blk[2] | ((unsigned)blk[3] << 8);
+        int ls = ((blk[4 + ib / 2] >> 4 * (ib % 2)) & 0xF) | (((sh >> 2 * ib) & 3) << 4);
+        float dl = d * (float)(ls - 32);
+        uint2 qv = *(const uint2 *)(blk + 8 + boff);
+        uint v0 = hi ? (qv.x >> 4) & 0x0F0F0F0Fu : qv.x & 0x0F0F0F0Fu;
+        uint v1 = hi ? (qv.y >> 4) & 0x0F0F0F0Fu : qv.y & 0x0F0F0F0Fu;
+        const float *xp = x + (ulong64)b * 256 + (int)lane * 8;
+        float4 x0 = *(const float4 *)xp, x1 = *(const float4 *)(xp + 4);
+        float t = (float)kv_iq4[v0 & 0xFF]         * x0.x
+                + (float)kv_iq4[(v0 >>  8) & 0xFF] * x0.y
+                + (float)kv_iq4[(v0 >> 16) & 0xFF] * x0.z
+                + (float)kv_iq4[(v0 >> 24)       ] * x0.w
+                + (float)kv_iq4[v1 & 0xFF]         * x1.x
+                + (float)kv_iq4[(v1 >>  8) & 0xFF] * x1.y
+                + (float)kv_iq4[(v1 >> 16) & 0xFF] * x1.z
+                + (float)kv_iq4[(v1 >> 24)       ] * x1.w;
+        s += dl * t;
+    }
+    s = warp_sum(s) * sc_;
+    if (lane == 0) y[row] = a.has_bias ? s + bias[row] : s;
+}
 extern "C" __global__ void k_mvseg_nvfp4(MVSEG_PARAMS, const float *esc) {
     MVSEG_HEAD;
     const float scale = esc ? esc[ex[j0 + (int)blockIdx.y]] : 1.0f;
