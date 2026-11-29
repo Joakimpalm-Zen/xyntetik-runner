@@ -12988,7 +12988,7 @@ gpu_ink2 *gpu_ink2_bind(void) {
     }
     static const struct { int type; const char *name; } mv[] = {
         { T_F32, "k_mv_f32" }, { T_BF16, "k_mv_bf16" }, { T_Q8_0, "k_mv_q8_0" }, { T_NVFP4, "k_mv_nvfp4" },
-        { T_IQ3_XXS, "k_mv_iq3_xxs" },
+        { T_IQ3_XXS, "k_mv_iq3_xxs" }, { T_IQ3_S, "k_mv_iq3_s" },   // R4.48.39 stage 2: IQ3_S
     };
     for (size_t k = 0; k < sizeof mv / sizeof *mv; k++)
         if (cu.ModuleGetFunction(&h->mv[mv[k].type], h->mod, mv[k].name) != 0) h->mv[mv[k].type] = NULL;
@@ -13011,11 +13011,12 @@ gpu_ink2 *gpu_ink2_bind(void) {
     // D2: the segmented twins of the same five, for the expert body's fused launches
     static const struct { int type; const char *name; } ms[] = {
         { T_F32, "k_mvseg_f32" }, { T_BF16, "k_mvseg_bf16" }, { T_Q8_0, "k_mvseg_q8_0" }, { T_NVFP4, "k_mvseg_nvfp4" },
-        { T_IQ3_XXS, "k_mvseg_iq3_xxs" },
+        { T_IQ3_XXS, "k_mvseg_iq3_xxs" }, { T_IQ3_S, "k_mvseg_iq3_s" },
     };
     for (size_t k = 0; k < sizeof ms / sizeof *ms; k++)
         if (cu.ModuleGetFunction(&h->mvseg[ms[k].type], h->mod, ms[k].name) != 0) h->mvseg[ms[k].type] = NULL;
     if (cu.ModuleGetFunction(&h->mvseg_s[T_IQ3_XXS], h->mod, "k_mvseg_iq3_xxs_s") != 0) h->mvseg_s[T_IQ3_XXS] = NULL;
+    if (cu.ModuleGetFunction(&h->mvseg_s[T_IQ3_S], h->mod, "k_mvseg_iq3_s_s") != 0) h->mvseg_s[T_IQ3_S] = NULL;
     if (cu.ModuleGetFunction(&h->f_scatter_pos, h->mod, "k_moe_scatter_pos") != 0) h->f_scatter_pos = NULL;
     if (cu.ModuleGetFunction(&h->mvb_bf16, h->mod, "k_mv_bf16_b") != 0) h->mvb_bf16 = NULL;
     if (cu.ModuleGetFunction(&h->mvb_nvfp4, h->mod, "k_ink2_mv_nvfp4_b") != 0) h->mvb_nvfp4 = NULL;
@@ -13177,7 +13178,7 @@ static bool ink2_mv_cols_xs2(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_of
     }
     unsigned rpb = 4, block = 128;
     if (type == T_NVFP4) { rpb = 8; block = 256; }
-    else if (type == T_IQ3_XXS) rpb = 8;
+    else if (type == T_IQ3_XXS || type == T_IQ3_S) rpb = 8;   // IQ_LANE_MV1: 4 warps of IQ_ROWS rows
     bool ok = true;
     for (int t = 0; ok && t < n; t++) {
         CUdeviceptr xc = x + sizeof(float) * (size_t)t * (size_t)xs, yc = y + sizeof(float) * (size_t)t * (size_t)n_out;
@@ -13229,7 +13230,7 @@ static bool ink2_mvseg(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out
                        int xcs, CUdeviceptr y, int ycs, CUdeviceptr d_ex, uint64_t w_es, CUdeviceptr esc) {
     unsigned rpb = 4, block = 128;
     if (type == T_NVFP4) { rpb = 8; block = 256; }
-    else if (type == T_IQ3_XXS) rpb = 8;
+    else if (type == T_IQ3_XXS || type == T_IQ3_S) rpb = 8;   // IQ_LANE_MV1: 4 warps of IQ_ROWS rows
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
     // R4.48.39 stage 2, experts (1): a scaled stack of a type whose mvseg takes no factor runs its _s twin (the same
     // launch shape; its factor its trailing parameter). No twin: refused (placement keeps such a stack on the host)

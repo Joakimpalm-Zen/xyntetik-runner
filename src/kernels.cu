@@ -5559,6 +5559,17 @@ extern "C" __global__ void k_mvseg_iq3_xxs_s(MVSEG_PARAMS, const float *esc) {
     MVSEG_HEAD;
     IQ_LANE_MV1_X(iq3xxs_lane_n, 98, * sc_)
 }
+// R4.48.39 stage 2, experts (1): IQ3_S stacks. The segmented twin of k_mv_iq3_s (the house's IQ3_S decode body,
+// IQ_LANE_MV1 over iq3s_lane_n), and its scaled twin with each row's warp sum times its expert's factor, as IQ3_XXS's
+extern "C" __global__ void k_mvseg_iq3_s(MVSEG_PARAMS) {
+    MVSEG_HEAD;
+    IQ_LANE_MV1(iq3s_lane_n, 110)
+}
+extern "C" __global__ void k_mvseg_iq3_s_s(MVSEG_PARAMS, const float *esc) {
+    const float sc_ = esc[ex[j0 + (int)blockIdx.y]];
+    MVSEG_HEAD;
+    IQ_LANE_MV1_X(iq3s_lane_n, 110, * sc_)
+}
 extern "C" __global__ void k_mvseg_nvfp4(MVSEG_PARAMS, const float *esc) {
     MVSEG_HEAD;
     const float scale = esc ? esc[ex[j0 + (int)blockIdx.y]] : 1.0f;

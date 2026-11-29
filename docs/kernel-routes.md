@@ -328,6 +328,10 @@ Around the matvec:
   - IQ3_XXS runs `k_mvseg_iq3_xxs_s`, the decode body with the factor after
     its warp sum, a column at a time: the IQ3_XXS tile takes no factors.
   - An unscaled IQ3_XXS stack keeps `k_mvseg_iq3_xxs` and its tile.
+  - IQ3_S stacks run `k_mvseg_iq3_s` (the segmented twin of `k_mv_iq3_s`,
+    the house's IQ3_S decode body) or, scaled, `k_mvseg_iq3_s_s`, a column at
+    a time. IQ3_S has no Inkling tile. A dense IQ3_S product runs
+    `k_mv_iq3_s` a column at a time.
   - Gate: `test-inkling2-cuda` (k), a scaled IQ3_XXS stack against float64
     sums at T = 1 and T = 6.
 - **Inkling 2 Mini's resident decode step.** On the Inkling CUDA route a decode
