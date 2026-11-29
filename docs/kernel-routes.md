@@ -350,6 +350,15 @@ Around the matvec:
     with 0 tiled launches, on the expert body and on the device-routed body.
   - Gate: `test-inkling2-cuda` (k), a scaled IQ3_XXS stack against float64
     sums at T = 1 and T = 6.
+- **Inkling 2 Mini's device buffers are all reserved at load (R4.48.54).** The
+  route reserves every buffer it uses at the chunk `-b`: the products', the
+  expert body's, the router's, the attention core's, the block's and the loop
+  message step's (`gpu_ink2_reserve_msg`: `mx`, `mm`, `mout`, `mgh`, `md`,
+  `mfa`, `mga` for 3 roles x the chunk). No forward allocates a buffer, and
+  `--info fit`'s `dev buffers` counts them through the same reservation the
+  load makes. The message step's buffers used to grow in the first prompt
+  forward, outside the fit: 54.19 MiB on a 16 GB community file at `-b 256`.
+  - Gate: `test-inkling2-cuda` (a) and (b) at `-b` 8, 256 and 2048.
 - **Inkling 2 Mini's resident decode step.** On the Inkling CUDA route a decode
   step runs as one resident program when the file can run it. That needs
   every weight on the device, the head included. The expert stacks must be

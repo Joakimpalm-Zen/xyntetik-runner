@@ -17,7 +17,10 @@ setting the switch does not guarantee a file fits.
 
 `--info fit` with `RUNNER_INKLING2_CUDA=1` places the file as its load would.
 It binds the device, reserves the buffers and reads the free memory, and
-uploads nothing. It prints the weights, buffers, small tensors, every slot's
+uploads nothing. Every buffer the route uses is reserved at load, at the chunk
+`-b` (the products', experts', router's, attention's, block's and the loop
+message step's), so a forward allocates nothing and the fit counts all of it.
+It prints the weights, buffers, small tensors, every slot's
 K/V rings and histories, the 512 MiB kept, and a `non-weight` line in exact
 bytes. The verdict is `FITS`, `FITS WITH --kv q8` or `DOES NOT FIT`.
 

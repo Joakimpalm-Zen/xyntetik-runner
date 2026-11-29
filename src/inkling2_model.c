@@ -620,6 +620,9 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
                                                                      // 16 columns of padding the batched BF16 product reads
             (exp_dev && !gpu_ink2_reserve_experts(h, (int)T, r->s.hidden, r->s.ff, r->s.n_expert, r->s.n_used)) ||
             (attn_dev && !gpu_ink2_reserve_attn(h, (int)T, q_max, nh_max, ext_max, n_ctx)) ||
+            // R4.48.54: the loop's message step at the same chunk (its seven buffers for 3 roles x T rows), so it never
+            // grows them in a forward and the fit counts them ('dev buffers', fit_reserved_bytes)
+            (gpu_ink2_msg_ok(h) && sp->loop_gate_rank > 0 && !gpu_ink2_reserve_msg(h, (int)T, sp->hidden, sp->loop_gate_rank)) ||
             (block_dev && !gpu_ink2_reserve_block(h, (int)T, sp->hidden, c_max, nkv_max * sp->conv_k,
                                                   nh_max * sp->d_rel, q_max)) ||
             !gpu_mem_info(&fr, &tot)) {
@@ -676,9 +679,9 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
         sh->block_dev = block_dev; sh->n_views = c.n; sh->host_n = c.host_n; sh->host_types = c.host_types;
         sh->host_exp = c.host_exp; sh->exp_all = c.exp_all; sh->host_exp_layers = mask_count(c.host_exp_layers);
         if (cm && !cpu_moe_req)
-            fprintf(stderr, "note: inkling2_loop's %.2f GB of weights do not fit the %.2f GB free on %s for %d slot%s; "
-                            "its expert stacks stay on the host (as --cpu-moe)\n", need_w / 1e9, fr / 1e9, dev, n_slots,
-                    n_slots > 1 ? "s" : "");
+            fprintf(stderr, "note: inkling2_loop's %.2f GB of weights do not fit the %.2f GB free on %s for %d slot%s "
+                            "at a chunk of %zu (-b); its expert stacks stay on the host (as --cpu-moe)\n", need_w / 1e9,
+                    fr / 1e9, dev, n_slots, n_slots > 1 ? "s" : "", T);
         r->gpu = NULL;
         return;
     }
@@ -1643,8 +1646,9 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     else if (t.placed != 'C' && t.host_n > 0)
         printf("  host weights  %.2f GiB (%zu bytes: %d tensors whose types the CUDA products do not run (%s); their "
                "products run on the CPU)\n", t.host_b / 1073741824.0, t.host_b, t.host_n, tl);
-    printf("  dev buffers   %.2f GiB (%zu bytes: the products', experts', attention's and block's reservations)\n",
-           t.reserved / 1073741824.0, t.reserved);
+    printf("  dev buffers   %.2f GiB (%zu bytes: the products', experts', attention's, block's and message step's "
+           "reservations at a chunk of %zu)\n",
+           t.reserved / 1073741824.0, t.reserved, (size_t)n_batch);
     printf("  dev small     %.2f GiB (%zu bytes: the attention's small tensors%s)\n", t.small / 1073741824.0, t.small,
            t.step_b > 0 ? " and the resident step's" : "");
     printf("  dev slots     %.2f GiB (%zu bytes: %d %s K/V rings in %s and histories)\n", t.slots / 1073741824.0,
