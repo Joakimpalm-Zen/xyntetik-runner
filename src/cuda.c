@@ -12922,6 +12922,9 @@ struct gpu_ink2 {
     // R4.48.39 stage 2: a dense product's decode GEMV (k_gemv_*) and its width-classed twins (k_gemvb_*_x4 / x8 / x16,
     // every column the GEMV's bits), for the types that have them; the expert stacks keep mv / mvseg
     CUfunction mvd[KT_N], mvdb[3][KT_N];
+    // R4.48.39 stage 2, experts (1): a SCALED stack's segmented kernel (the factors esc) where its type has one apart
+    // from mvseg (IQ3_XXS); NVFP4's mvseg takes the factors itself
+    CUfunction mvseg_s[KT_N];
     // D1a: the loop's message gates (the norms, the combination with the host's tanh; TEST-ONLY the bare tanh), and
     // their buffers: x, msg, gh, d, fa, ga, out
     CUfunction f_msgnorm, f_msgcomb, f_ptanh;
@@ -12985,7 +12988,9 @@ gpu_ink2 *gpu_ink2_bind(void) {
     }
     static const struct { int type; const char *name; } mv[] = {
         { T_F32, "k_mv_f32" }, { T_BF16, "k_mv_bf16" }, { T_Q8_0, "k_mv_q8_0" }, { T_NVFP4, "k_mv_nvfp4" },
-        { T_IQ3_XXS, "k_mv_iq3_xxs" },
+        { T_IQ3_XXS, "k_mv_iq3_xxs" }, { T_IQ3_S, "k_mv_iq3_s" },   // R4.48.39 stage 2: IQ3_S
+        { T_IQ4_NL, "k_mv_iq4_nl" },   // R4.48.39 stage 2: IQ4_NL
+        { T_IQ4_XS, "k_gemv_iq4_xs" },   // R4.48.39 stage 2: IQ4_XS, its decode GEMV (the stacks' per-expert reference)
     };
     for (size_t k = 0; k < sizeof mv / sizeof *mv; k++)
         if (cu.ModuleGetFunction(&h->mv[mv[k].type], h->mod, mv[k].name) != 0) h->mv[mv[k].type] = NULL;
@@ -12996,6 +13001,7 @@ gpu_ink2 *gpu_ink2_bind(void) {
         { T_Q4_K, "k_gemv_q4_K", "k_gemvb_q4_K_x4", "k_gemvb_q4_K_x8", "k_gemvb_q4_K_x16" },   // dense only
         { T_Q5_K, "k_gemv_q5_K", "k_gemvb_q5_K_x4", "k_gemvb_q5_K_x8", "k_gemvb_q5_K_x16" },   // dense only
         { T_Q6_K, "k_gemv_q6_K", "k_gemvb_q6_K_x4", "k_gemvb_q6_K_x8", "k_gemvb_q6_K_x16" },   // dense only
+        { T_IQ4_XS, "k_gemv_iq4_xs", "k_gemvb_iq4_xs_x4", "k_gemvb_iq4_xs_x8", "k_gemvb_iq4_xs_x16" },   // R4.48.39 (3)
     };
     for (size_t k = 0; k < sizeof dg / sizeof *dg; k++) {
         const int ty = dg[k].type;
@@ -13008,10 +13014,15 @@ gpu_ink2 *gpu_ink2_bind(void) {
     // D2: the segmented twins of the same five, for the expert body's fused launches
     static const struct { int type; const char *name; } ms[] = {
         { T_F32, "k_mvseg_f32" }, { T_BF16, "k_mvseg_bf16" }, { T_Q8_0, "k_mvseg_q8_0" }, { T_NVFP4, "k_mvseg_nvfp4" },
-        { T_IQ3_XXS, "k_mvseg_iq3_xxs" },
+        { T_IQ3_XXS, "k_mvseg_iq3_xxs" }, { T_IQ3_S, "k_mvseg_iq3_s" }, { T_IQ4_NL, "k_mvseg_iq4_nl" },
+        { T_IQ4_XS, "k_mvseg_iq4_xs" },
     };
     for (size_t k = 0; k < sizeof ms / sizeof *ms; k++)
         if (cu.ModuleGetFunction(&h->mvseg[ms[k].type], h->mod, ms[k].name) != 0) h->mvseg[ms[k].type] = NULL;
+    if (cu.ModuleGetFunction(&h->mvseg_s[T_IQ3_XXS], h->mod, "k_mvseg_iq3_xxs_s") != 0) h->mvseg_s[T_IQ3_XXS] = NULL;
+    if (cu.ModuleGetFunction(&h->mvseg_s[T_IQ3_S], h->mod, "k_mvseg_iq3_s_s") != 0) h->mvseg_s[T_IQ3_S] = NULL;
+    if (cu.ModuleGetFunction(&h->mvseg_s[T_IQ4_NL], h->mod, "k_mvseg_iq4_nl_s") != 0) h->mvseg_s[T_IQ4_NL] = NULL;
+    if (cu.ModuleGetFunction(&h->mvseg_s[T_IQ4_XS], h->mod, "k_mvseg_iq4_xs_s") != 0) h->mvseg_s[T_IQ4_XS] = NULL;
     if (cu.ModuleGetFunction(&h->f_scatter_pos, h->mod, "k_moe_scatter_pos") != 0) h->f_scatter_pos = NULL;
     if (cu.ModuleGetFunction(&h->mvb_bf16, h->mod, "k_mv_bf16_b") != 0) h->mvb_bf16 = NULL;
     if (cu.ModuleGetFunction(&h->mvb_nvfp4, h->mod, "k_ink2_mv_nvfp4_b") != 0) h->mvb_nvfp4 = NULL;
@@ -13115,7 +13126,8 @@ static bool ink2_mv_dense(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_off, 
         for (int c0 = 0; ok && c0 < n; c0 += 16) {
             const int cn = n - c0 < 16 ? n - c0 : 16, cls = cn <= 4 ? 0 : cn <= 8 ? 1 : 2, cls_nc = 4 << cls;
             const CUfunction f = h->mvdb[cls][type];
-            const unsigned rpw = kq ? KQ_DBR(cls_nc) : DQ_TWR(cls_nc), wpb = kq ? KQ_DBW(cls_nc) : GEMM_WARPS;
+            const unsigned rpw = kq ? KQ_DBR(cls_nc) : type == T_IQ4_XS ? KQ_TWR(cls_nc) : DQ_TWR(cls_nc),
+                           wpb = kq ? KQ_DBW(cls_nc) : GEMM_WARPS;   // enc_mv_batch's shapes
             const unsigned rpb = rpw * wpb;
             CUdeviceptr xc = x + sizeof(float) * (size_t)c0 * (size_t)xs;
             CUdeviceptr yc = y + sizeof(float) * (size_t)c0 * (size_t)n_out;
@@ -13172,8 +13184,8 @@ static bool ink2_mv_cols_xs2(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_of
         return ok;
     }
     unsigned rpb = 4, block = 128;
-    if (type == T_NVFP4) { rpb = 8; block = 256; }
-    else if (type == T_IQ3_XXS) rpb = 8;
+    if (type == T_NVFP4 || type == T_IQ4_NL) { rpb = 8; block = 256; }   // a lane a block, the column staged
+    else if (type == T_IQ3_XXS || type == T_IQ3_S) rpb = 8;   // IQ_LANE_MV1: 4 warps of IQ_ROWS rows
     bool ok = true;
     for (int t = 0; ok && t < n; t++) {
         CUdeviceptr xc = x + sizeof(float) * (size_t)t * (size_t)xs, yc = y + sizeof(float) * (size_t)t * (size_t)n_out;
@@ -13224,14 +13236,18 @@ bool gpu_ink2_lin(gpu_ink2 *h, int i, int type, size_t row_bytes, int64_t row0, 
 static bool ink2_mvseg(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int jb, int nc, CUdeviceptr x,
                        int xcs, CUdeviceptr y, int ycs, CUdeviceptr d_ex, uint64_t w_es, CUdeviceptr esc) {
     unsigned rpb = 4, block = 128;
-    if (type == T_NVFP4) { rpb = 8; block = 256; }
-    else if (type == T_IQ3_XXS) rpb = 8;
+    if (type == T_NVFP4 || type == T_IQ4_NL) { rpb = 8; block = 256; }   // a lane a block, the column staged
+    else if (type == T_IQ3_XXS || type == T_IQ3_S) rpb = 8;   // IQ_LANE_MV1: 4 warps of IQ_ROWS rows
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
+    // R4.48.39 stage 2, experts (1): a scaled stack of a type whose mvseg takes no factor runs its _s twin (the same
+    // launch shape; its factor its trailing parameter). No twin: refused (placement keeps such a stack on the host)
+    const CUfunction f = esc && type != T_NVFP4 ? h->mvseg_s[type] : h->mvseg[type];
+    if (!f) return false;
     bool ok = true;
     for (int j0 = jb; ok && j0 < nc; j0 += 65535) {
         const unsigned g = (unsigned)(nc - j0 < 65535 ? nc - j0 : 65535);
         void *p[] = { &w, &x, &y, &a, &x, &d_ex, &w_es, &xcs, &ycs, &j0, &esc };
-        ok = cu.LaunchKernel(h->mvseg[type], ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, NULL, p, NULL) == 0;
+        ok = cu.LaunchKernel(f, ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, NULL, p, NULL) == 0;
     }
     return ok;
 }
@@ -13264,6 +13280,11 @@ static CUfunction ink2_segb_fn(const gpu_ink2 *h, int type) {
 static CUfunction ink2_segt_fn(const gpu_ink2 *h, int type) {
     if (type == T_NVFP4) return h->mvsegt_nvfp4 ? h->mvsegt_nvfp4 : h->mvsegb_nvfp4;
     return type == T_IQ3_XXS ? h->mvsegt_iq3_xxs : NULL;
+}
+// R4.48.39 stage 2, experts (1): the tile for a stack with or without factors. Only NVFP4's tiles take them (the
+// IQ3_XXS tile's trailing parameter is a test counter), so a scaled stack of another type runs a column at a time
+static CUfunction ink2_segt_fn_f(const gpu_ink2 *h, int type, bool scaled) {
+    return scaled && type != T_NVFP4 ? NULL : ink2_segt_fn(h, type);
 }
 static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
                         CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc);
@@ -13344,7 +13365,7 @@ static bool ink2_experts_launch(gpu_ink2 *h, int i13, int i2, int type13, int ty
 static bool ink2_experts_fused(gpu_ink2 *h, int i13, int i2, int type13, int type2, size_t rb13, size_t rb2, int H,
                                int F, int E, int T, const float *x, const int *idx, const int *off, const float *wv,
                                int nall, const float *s13, const float *s2, float gate_cap, float up_cap, float *out) {
-    const bool tiled = !h->mv_ref && (ink2_segt_fn(h, type13) || ink2_segt_fn(h, type2));
+    const bool tiled = !h->mv_ref && (ink2_segt_fn_f(h, type13, s13) || ink2_segt_fn_f(h, type2, s2));
     const int tmin = ink2_tile_min(h);
     int nbig = 0, ntile = 0;
     for (int e = 0; tiled && e < E; e++)
@@ -13453,7 +13474,8 @@ static bool ink2_experts_launch(gpu_ink2 *h, int i13, int i2, int type13, int ty
         }
         return ok;
     }
-    const int jb13 = nbig && ink2_segt_fn(h, type13) ? nbig : 0, jb2 = nbig && ink2_segt_fn(h, type2) ? nbig : 0;
+    const int jb13 = nbig && ink2_segt_fn_f(h, type13, esc13) ? nbig : 0,
+              jb2 = nbig && ink2_segt_fn_f(h, type2, esc2) ? nbig : 0;
     int nh = H, ss = H, ds = H, f2 = 2 * F, nf = F;
     for (int j0 = 0; ok && j0 < nall; j0 += 65535) {   // the gather: column j = x[idx[j]]
         const unsigned g = (unsigned)(nall - j0 < 65535 ? nall - j0 : 65535);
@@ -13674,7 +13696,7 @@ static bool ink2_route_experts_core(gpu_ink2 *h, int ir, float scale, int K, int
     bool ok = cu.MemsetD8(dout, 0, fb * (size_t)T * H) == 0 &&
               ink2_route_launch(h, ir, E, H, K, T, scale, want_mg, dx, dbr);
     // the expert body's tables from the choices (k_ink2_route_tables, ink2_experts_fused's host loops' order)
-    const int tiled = !h->mv_ref && (ink2_segt_fn(h, type13) || ink2_segt_fn(h, type2));   // the tables (both bodies)
+    const int tiled = !h->mv_ref && (ink2_segt_fn_f(h, type13, d13) || ink2_segt_fn_f(h, type2, d2));   // the tables
     // R4.48.47 stage B: the sized body's threshold (ink2_tile_min); the bounded body's stays INK2_MVB_MIN, as its
     // tile bound below assumes
     int e_ = E, t_ = T, k_ = K, tl_ = tiled, mvb = bounded ? INK2_MVB_MIN : ink2_tile_min(h);
@@ -13706,7 +13728,8 @@ bool gpu_ink2_route_experts(gpu_ink2 *h, int ir, const float *br, float scale, i
     if (!h || !gpu_ink2_route_ok(h) || !gpu_ink2_experts_ok(h) || !h->f_scatter_pos || ir < 0 || ir >= h->n ||
         i13 < 0 || i13 >= h->n || i2 < 0 || i2 >= h->n || type13 < 0 || type13 >= KT_N || type2 < 0 || type2 >= KT_N ||
         !h->mv[type13] || !h->mv[type2] || !h->mvseg[type13] || !h->mvseg[type2] || T <= 0 || H <= 0 || F <= 0 ||
-        E <= 0 || K < 1 || K > E || !br || !x || !out || (s13 && type13 != T_NVFP4) || (s2 && type2 != T_NVFP4))
+        E <= 0 || K < 1 || K > E || !br || !x || !out || (s13 && !gpu_ink2_seg_scaled(h, type13)) ||
+        (s2 && !gpu_ink2_seg_scaled(h, type2)))   // R4.48.39 stage 2: a scaled stack where its kernel takes factors
         return false;
     const size_t fb = sizeof(float), fi = sizeof(int), NC = (size_t)T * K, TH = (size_t)T * H;
     const size_t ni = 3 * NC + (size_t)T + 1 + 3 * (NC / 16 + (size_t)E);
@@ -13965,7 +13988,7 @@ bool gpu_ink2_experts(gpu_ink2 *h, int i13, int i2, int type13, int type2, size_
     if (!h || !h->f_gather || !h->f_scatter || !h->f_swiglu || i13 < 0 || i13 >= h->n || i2 < 0 || i2 >= h->n ||
         type13 < 0 || type13 >= KT_N || type2 < 0 || type2 >= KT_N || !h->mv[type13] || !h->mv[type2] || T <= 0 ||
         H <= 0 || F <= 0 || E <= 0 || !x || !chosen || !wt || !out ||
-        ((s13 && type13 != T_NVFP4) || (s2 && type2 != T_NVFP4)))
+        ((s13 && !gpu_ink2_seg_scaled(h, type13)) || (s2 && !gpu_ink2_seg_scaled(h, type2))))   // R4.48.39 stage 2
         return false;
     // the experts' position lists and weights, concatenated in ascending expert order: one upload for the call
     int *idx = malloc(sizeof(int) * (size_t)T * (size_t)E), *off = malloc(sizeof(int) * ((size_t)E + 1));
@@ -14846,6 +14869,11 @@ bool gpu_ink2_get(gpu_ink2 *h, int i, void *rows, size_t bytes, float *scale, in
 }
 size_t gpu_ink2_bytes(const gpu_ink2 *h) { return h ? h->bytes : 0; }
 int gpu_ink2_count(const gpu_ink2 *h) { return h ? h->n : 0; }
+// R4.48.39 stage 2, experts (1) (gpu.h): whether a stack of this type with per-expert factors runs on the device: NVFP4's
+// segmented kernel takes them, IQ3_XXS has its _s twin
+bool gpu_ink2_seg_scaled(const gpu_ink2 *h, int type) {
+    return h && type >= 0 && type < KT_N && h->mvseg[type] && (type == T_NVFP4 || h->mvseg_s[type]);
+}
 // R4.48.39 stage 2 (gpu.h): an expert stack of this type runs on the device only with its segmented kernel too
 bool gpu_ink2_seg_runs(const gpu_ink2 *h, int type) {
     return h && type >= 0 && type < KT_N && h->mv[type] && h->mvseg[type];

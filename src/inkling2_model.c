@@ -115,12 +115,18 @@ static int mask_count(const uint64_t m[4]) {
     return n;
 }
 // what goes up is what the device computes (the second read's P1): a view the handle's products take (its type's
-// kernel; a factor only on NVFP4, the one kernel that applies it), not the token embedding (read row by row on the
-// host, never a product), and no expert stack under --cpu-moe. A view left on the host runs its products on the CPU.
+// kernel; a factor where its kernel applies it: NVFP4, and an IQ3_XXS expert stack), not the token embedding (read row
+// by row on the host, never a product), and no expert stack under --cpu-moe. A view left on the host runs its products
+// on the CPU.
 static bool view_wanted(gpu_ink2 *h, bool cpu_moe, const ink2_tensor *t) {
     if (!strcmp(t->name, "model.embed_tokens.weight")) return false;
     if (cpu_moe && strstr(t->name, ".mlp.experts.")) return false;
-    if (t->q_scale && t->qtype != T_NVFP4) return false;
+    // a view with per-expert factors goes up where its kernel applies them: NVFP4 as before; R4.48.39 stage 2, an
+    // expert stack of a type whose segmented kernel has a scaled twin (IQ3_XXS). A scaled dense view stays on the
+    // host: the dense products take no factor
+    if (t->q_scale && t->qtype != T_NVFP4 &&
+        !(strstr(t->name, ".mlp.experts.") && gpu_ink2_seg_scaled(h, view_qtype(t))))
+        return false;
     // D1b: a router goes up whenever the handle has the device router, whatever this instance's TEST-ONLY NO_ROUTER
     // says (that switch is no part of the share key: every instance on one copy walks the same views)
     if (!t->q && !gpu_ink2_route_ok(h)) return false;

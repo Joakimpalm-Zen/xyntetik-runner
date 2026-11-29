@@ -746,6 +746,8 @@ int        gpu_ink2_count(const gpu_ink2 *h);   // the tensors put
 bool       gpu_ink2_runs(const gpu_ink2 *h, int type);
 // R4.48.39 stage 2: whether the handle runs an expert stack of this type (its segmented kernel too)
 bool       gpu_ink2_seg_runs(const gpu_ink2 *h, int type);
+// R4.48.39 stage 2, experts (1): whether a stack of this type with per-expert factors (.scale) runs on the device
+bool       gpu_ink2_seg_scaled(const gpu_ink2 *h, int type);
 // the products' activation and output buffers allocated now at these sizes, so a fit check made after it counts them;
 // gpu_ink2_lin then runs a wider product's columns in groups these buffers hold (at least one column, the one case
 // that grows them). False: no device memory.
