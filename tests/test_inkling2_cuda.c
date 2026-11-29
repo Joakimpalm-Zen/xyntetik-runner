@@ -1769,6 +1769,18 @@ int main(int argc, char **argv) {
               hm1 - hm0);
         free(rm); free(rm1); free(rh);
         drop(gm); drop(gm1); drop(gh);
+        // R4.48.47 stage A (an), red first: the prompt at -b 16 (24 positions: two chunks of 16 and 8, both T > 1) on the
+        // device instance runs NO host stage at T > 1 (ink2_prompt_host_stages: block reads, the loop messages' read,
+        // RMS norm rows, post convolutions, residual adds, block-state packs). Today's route runs them on the host.
+        {
+            model_t *gp = load(argv[1], true, false, 16);
+            const long hp0 = ink2_prompt_host_stages();
+            float *rp = gp ? rows(gp) : NULL;
+            const long hp1 = ink2_prompt_host_stages();
+            CHECK(rp && hp1 - hp0 == 0, "(an) the prompt at -b 16 (two chunks, 16 and 8 positions) on the device: %ld host "
+                  "stages at T > 1 (want 0: every one on the device, the activations kept there)", hp1 - hp0);
+            free(rp); drop(gp);
+        }
         // a failed device message step (TEST-ONLY RUNNER_INKLING2_CUDA_TEST_MSG_FAIL=0: the first) refuses that forward
         // and the next, as a failed product does
         plat_setenv("RUNNER_INKLING2_CUDA_TEST_MSG_FAIL", "0");
