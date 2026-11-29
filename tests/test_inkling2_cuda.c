@@ -1454,6 +1454,86 @@ int main(int argc, char **argv) {
         gpu_ink2_free(h);
         free(w13); free(w2);
     }
+    // R4.48.39 stage 2, experts (1): a SCALED IQ3_XXS stack (a per-expert .scale on both stacks, as a re-rounded
+    // community file's) on the device's expert body against float64 sums over dequant_row's decode, each product's
+    // factor after its dot as the host route applies it. Dense random x. T = 1 (a decode step: one column an expert)
+    // and T = 6 (a prompt: experts of up to 6 columns, which must not take the unscaled IQ3_XXS tile)
+    {
+        enum { SH = 512, SF = 256, SE = 5, STM = 6 };
+        const size_t rb13 = (size_t)SH / 256 * 98, rb2 = (size_t)SF / 256 * 98;
+        unsigned char *w13 = malloc((size_t)SE * 2 * SF * rb13), *w2 = malloc((size_t)SE * SH * rb2);
+        const float gcap = 4.0f, ucap = 8.0f;
+        float s13[SE], s2[SE];
+        for (int e = 0; e < SE; e++) { s13[e] = 0.5f + 0.25f * (float)e; s2[e] = 1.5f - 0.2f * (float)e; }
+        uint32_t seed = 3913u;
+#define RND() (seed = seed * 1664525u + 1013904223u, seed >> 8)
+        for (int st = 0; w13 && w2 && st < 2; st++) {   // random codes, signs and scales; d a normal f16 near 0.01
+            unsigned char *w = st ? w2 : w13;
+            const size_t rows = st ? (size_t)SE * SH : (size_t)SE * 2 * SF, rb = st ? rb2 : rb13;
+            for (size_t i = 0; i < rows * rb; i++) w[i] = (unsigned char)RND();
+            for (size_t r = 0; r < rows; r++)
+                for (size_t b = 0; b < rb; b += 98) { w[r * rb + b] = (unsigned char)RND(); w[r * rb + b + 1] = (unsigned char)(0x1c + RND() % 8); }
+        }
+        static float x[STM * SH], out[STM * SH], row[SH], gu[2 * SF];
+        static double ref[STM * SH], act[SF];
+        for (int i = 0; i < STM * SH; i++) x[i] = (float)((int)(RND() % 2001u) - 1000) / 1000.0f;
+#undef RND
+        gpu_ink2 *h = gpu_ink2_bind();
+        const int i13 = h && w13 ? gpu_ink2_put(h, w13, (size_t)SE * 2 * SF * rb13, s13, SE) : -1;
+        const int i2 = h && w2 ? gpu_ink2_put(h, w2, (size_t)SE * SH * rb2, s2, SE) : -1;
+        static const int Tk[] = { 1, STM };
+        for (size_t k = 0; k < sizeof Tk / sizeof *Tk; k++) {
+            const int T = Tk[k];
+            float wt[STM * SE];
+            unsigned char ch[STM * SE];
+            memset(wt, 0, sizeof wt); memset(ch, 0, sizeof ch);
+            for (int t = 0; t < T; t++)   // experts 0 and 1 at every position (6 columns each at T = 6), one more rotating
+                for (int j = 0; j < 3; j++) {
+                    const int e = j < 2 ? j : 2 + t % 3;
+                    ch[t * SE + e] = 1;
+                    wt[t * SE + e] = 0.2f + 0.1f * (float)j;
+                }
+            memset(ref, 0, sizeof ref);
+            for (int t = 0; w13 && w2 && t < T; t++)
+                for (int e = 0; e < SE; e++) {
+                    if (!ch[t * SE + e]) continue;
+                    for (int r = 0; r < 2 * SF; r++) {
+                        dequant_row(T_IQ3_XXS, w13 + ((size_t)e * 2 * SF + r) * rb13, row, SH);
+                        double s = 0;
+                        for (int i = 0; i < SH; i++) s += (double)row[i] * x[t * SH + i];
+                        gu[r] = (float)(s * s13[e]);
+                    }
+                    for (int j = 0; j < SF; j++) {
+                        const double g = gu[j], u = gu[SF + j];
+                        act[j] = tanh(g / gcap) * gcap * (1.0 / (1.0 + exp(-g))) * tanh(u / ucap) * ucap;
+                    }
+                    for (int o = 0; o < SH; o++) {
+                        dequant_row(T_IQ3_XXS, w2 + ((size_t)e * SH + o) * rb2, row, SF);
+                        double s = 0;
+                        for (int j = 0; j < SF; j++) s += (double)row[j] * act[j];
+                        ref[t * SH + o] += wt[t * SE + e] * s * s2[e];
+                    }
+                }
+            const bool ran = i13 >= 0 && i2 >= 0 && gpu_ink2_experts_ok(h) &&
+                             gpu_ink2_experts(h, i13, i2, T_IQ3_XXS, T_IQ3_XXS, rb13, rb2, SH, SF, SE, T, x, ch, wt, s13,
+                                              s2, gcap, ucap, out);
+            double worst = 0;
+            for (int t = 0; ran && t < T; t++) {
+                double top = 0, d = 0;
+                for (int o = 0; o < SH; o++) {
+                    if (fabs(ref[t * SH + o]) > top) top = fabs(ref[t * SH + o]);
+                    if (fabs(out[t * SH + o] - ref[t * SH + o]) > d) d = fabs(out[t * SH + o] - ref[t * SH + o]);
+                }
+                const double rel = top > 0 ? d / top : 1e30;
+                if (rel > worst) worst = rel;
+            }
+            CHECK(ran && n_nonfinite(out, T * SH) == 0 && worst <= 1e-4, "(k) a scaled IQ3_XXS expert stack on the "
+                  "device at T = %d: %s, within %.2e of the float64 sums (each factor after its dot) at its worst "
+                  "position, want <= 1e-4", T, ran ? "ran" : "did not run", worst);
+        }
+        gpu_ink2_free(h);
+        free(w13); free(w2);
+    }
     // P1a/P1b (i): a BF16 or NVFP4 product batched from 16 columns equals its per-column launches bit for bit
     {
         static const int Ts[] = { 1, 15, 16, 17, 31, 33, 64, 100 };
