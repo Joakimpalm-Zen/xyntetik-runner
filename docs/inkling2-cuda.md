@@ -151,6 +151,7 @@ prove that a missing factor, declined path or device failure is detected.
 |---|---|
 | `RUNNER_INKLING2_CUDA_TEST_NO_FACTOR=1` | Omit the expert factors, the fidelity control. |
 | `RUNNER_INKLING2_CUDA_TEST_FREE` | Cap the fit's reported free device memory in bytes. |
+| `RUNNER_INKLING2_CUDA_TEST_HOST_VIEWS` | A comma list of tensor-name fragments (`.mlp.experts.` for every expert stack): the placement holds each view whose name contains one on the host, as a view with no device product. The tests' host-only cases use it, so they do not depend on which types the device runs. |
 | `RUNNER_INKLING2_TEST_KV_RT=1` | CPU routes: float32 rows holding each row's q8 round trip, the q8 cache's bit-for-bit reference. |
 | `RUNNER_INKLING2_CUDA_TEST_PUT_FAIL` | Fail the indexed upload; check rollback and CPU fallback. |
 | `RUNNER_INKLING2_CUDA_TEST_LIN_FAIL` | Fail the indexed device product; check forward refusal. |

@@ -118,8 +118,28 @@ static int mask_count(const uint64_t m[4]) {
 // kernel; a factor where its kernel applies it: NVFP4, and an IQ3_XXS expert stack), not the token embedding (read row
 // by row on the host, never a product), and no expert stack under --cpu-moe. A view left on the host runs its products
 // on the CPU.
+// R4.48.56: TEST-ONLY RUNNER_INKLING2_CUDA_TEST_HOST_VIEWS, a comma list of name fragments (".mlp.experts." holds
+// every expert stack, "model.layers.0.mlp.experts." one layer's): a view whose name contains one stays on the host, as
+// a view with no device product does. The tests' host-only cases name what they hold, so they do not depend on which
+// types the device happens not to run today
+static bool test_host_view(const char *name) {
+    const char *e = getenv("RUNNER_INKLING2_CUDA_TEST_HOST_VIEWS");
+    while (e && *e) {
+        const char *c = strchr(e, ',');
+        const size_t n = c ? (size_t)(c - e) : strlen(e);
+        char frag[128];
+        if (n > 0 && n < sizeof frag) {
+            memcpy(frag, e, n);
+            frag[n] = 0;
+            if (strstr(name, frag)) return true;
+        }
+        e = c ? c + 1 : NULL;
+    }
+    return false;
+}
 static bool view_wanted(gpu_ink2 *h, bool cpu_moe, const ink2_tensor *t) {
     if (!strcmp(t->name, "model.embed_tokens.weight")) return false;
+    if (test_host_view(t->name)) return false;
     if (cpu_moe && strstr(t->name, ".mlp.experts.")) return false;
     // a view with per-expert factors goes up where its kernel applies them: NVFP4 as before; R4.48.39 stage 2, an
     // expert stack of a type whose segmented kernel has a scaled twin (IQ3_XXS). A scaled dense view stays on the
