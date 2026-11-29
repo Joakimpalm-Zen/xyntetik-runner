@@ -13728,7 +13728,8 @@ bool gpu_ink2_route_experts(gpu_ink2 *h, int ir, const float *br, float scale, i
     if (!h || !gpu_ink2_route_ok(h) || !gpu_ink2_experts_ok(h) || !h->f_scatter_pos || ir < 0 || ir >= h->n ||
         i13 < 0 || i13 >= h->n || i2 < 0 || i2 >= h->n || type13 < 0 || type13 >= KT_N || type2 < 0 || type2 >= KT_N ||
         !h->mv[type13] || !h->mv[type2] || !h->mvseg[type13] || !h->mvseg[type2] || T <= 0 || H <= 0 || F <= 0 ||
-        E <= 0 || K < 1 || K > E || !br || !x || !out || (s13 && type13 != T_NVFP4) || (s2 && type2 != T_NVFP4))
+        E <= 0 || K < 1 || K > E || !br || !x || !out || (s13 && !gpu_ink2_seg_scaled(h, type13)) ||
+        (s2 && !gpu_ink2_seg_scaled(h, type2)))   // R4.48.39 stage 2: a scaled stack where its kernel takes factors
         return false;
     const size_t fb = sizeof(float), fi = sizeof(int), NC = (size_t)T * K, TH = (size_t)T * H;
     const size_t ni = 3 * NC + (size_t)T + 1 + 3 * (NC / 16 + (size_t)E);
@@ -13987,7 +13988,7 @@ bool gpu_ink2_experts(gpu_ink2 *h, int i13, int i2, int type13, int type2, size_
     if (!h || !h->f_gather || !h->f_scatter || !h->f_swiglu || i13 < 0 || i13 >= h->n || i2 < 0 || i2 >= h->n ||
         type13 < 0 || type13 >= KT_N || type2 < 0 || type2 >= KT_N || !h->mv[type13] || !h->mv[type2] || T <= 0 ||
         H <= 0 || F <= 0 || E <= 0 || !x || !chosen || !wt || !out ||
-        ((s13 && type13 != T_NVFP4) || (s2 && type2 != T_NVFP4)))
+        ((s13 && !gpu_ink2_seg_scaled(h, type13)) || (s2 && !gpu_ink2_seg_scaled(h, type2))))   // R4.48.39 stage 2
         return false;
     // the experts' position lists and weights, concatenated in ascending expert order: one upload for the call
     int *idx = malloc(sizeof(int) * (size_t)T * (size_t)E), *off = malloc(sizeof(int) * ((size_t)E + 1));
