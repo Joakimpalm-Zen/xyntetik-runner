@@ -1531,6 +1531,40 @@ int main(int argc, char **argv) {
                   "device at T = %d: %s, within %.2e of the float64 sums (each factor after its dot) at its worst "
                   "position, want <= 1e-4", T, ran ? "ran" : "did not run", worst);
         }
+        // The advisor's condition: the stack's PROMPT rows equal its DECODE rows bit for bit, and a prompt takes no
+        // tile. A prompt of STM positions (experts 0 and 1 at every one: STM columns each, past the tile threshold)
+        // against the same positions one call each. The IQ3_XXS tile takes no factors: a scaled stack sent through it
+        // drops them in a prompt, its rows differ from the decode rows and its tiled launches count above 0
+        {
+            static float outp[STM * SH], outd[STM * SH];
+            float wt[STM * SE];
+            unsigned char ch[STM * SE];
+            memset(wt, 0, sizeof wt); memset(ch, 0, sizeof ch);
+            for (int t = 0; t < STM; t++)
+                for (int j = 0; j < 3; j++) {
+                    const int e = j < 2 ? j : 2 + t % 3;
+                    ch[t * SE + e] = 1;
+                    wt[t * SE + e] = 0.2f + 0.1f * (float)j;
+                }
+            const long nb0 = gpu_ink2_test_stats(h, NULL);
+            bool ran = i13 >= 0 && i2 >= 0 &&
+                       gpu_ink2_experts(h, i13, i2, T_IQ3_XXS, T_IQ3_XXS, rb13, rb2, SH, SF, SE, STM, x, ch, wt, s13, s2,
+                                        gcap, ucap, outp);
+            const long ntiled = gpu_ink2_test_stats(h, NULL) - nb0;
+            for (int t = 0; ran && t < STM; t++)
+                ran = gpu_ink2_experts(h, i13, i2, T_IQ3_XXS, T_IQ3_XXS, rb13, rb2, SH, SF, SE, 1, x + (size_t)t * SH,
+                                       ch + (size_t)t * SE, wt + (size_t)t * SE, s13, s2, gcap, ucap,
+                                       outd + (size_t)t * SH);
+            long nd = 0;
+            for (int i = 0; ran && i < STM * SH; i++) {
+                uint32_t p, q;
+                memcpy(&p, outp + i, 4); memcpy(&q, outd + i, 4);
+                nd += p != q;
+            }
+            CHECK(ran && nd == 0 && ntiled == 0, "(k) a scaled IQ3_XXS stack's prompt rows (T = %d) against its decode "
+                  "rows (T = 1 a position): %s, %ld of %d values differ in their bits (want 0); %ld tiled launches "
+                  "(want 0: the IQ3_XXS tile takes no factors)", STM, ran ? "ran" : "did not run", nd, STM * SH, ntiled);
+        }
         gpu_ink2_free(h);
         free(w13); free(w2);
     }
