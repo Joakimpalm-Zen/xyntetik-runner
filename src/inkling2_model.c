@@ -125,7 +125,11 @@ static bool step_stack_type(int type) { return type == T_NVFP4 || type == T_BF16
 static bool step_view_up(const ink2_rt *r, gpu_ink2 *h, const ink2_tensor *t, bool placed) {
     return t && (placed ? t->dev == r : view_wanted(h, false, t));
 }
-static bool step_plan_ok(const ink2_rt *r, gpu_ink2 *h, const ink2_step_plan *P, bool placed) {
+// R4.48.47 stage A (condition 1): ONE predicate, with a mode. STEP_DECODE is the resident decode step's; STEP_PROMPT
+// (the resident prompt, T > 1) skips the stack test and nothing else: its expert stage is the T > 1 moe body (the
+// segment tiles every stack type the device holds has), not the step's bounded T = 1 kernels
+typedef enum { STEP_DECODE = 0, STEP_PROMPT = 1 } ink2_step_mode;
+static bool step_plan_ok(const ink2_rt *r, gpu_ink2 *h, const ink2_step_plan *P, bool placed, ink2_step_mode mode) {
     if (!step_view_up(r, h, P->head, placed) || r->no_factor) return false;
     for (int a = 0; a < r->s.n_app; a++) {
         const ink2_step_app *A = &P->app[a];
@@ -135,17 +139,18 @@ static bool step_plan_ok(const ink2_rt *r, gpu_ink2 *h, const ink2_step_plan *P,
                 if (!t || !t->q || t->q_act8 || !step_view_up(r, h, t, placed)) return false;
             }
         if (!step_view_up(r, h, A->router, placed) || A->router->qtype != T_F32 || !step_view_up(r, h, A->t13, placed) ||
-            !step_view_up(r, h, A->t2, placed) || !step_stack_type(A->t13->qtype) || !step_stack_type(A->t2->qtype))
+            !step_view_up(r, h, A->t2, placed))
             return false;
+        if (mode == STEP_DECODE && (!step_stack_type(A->t13->qtype) || !step_stack_type(A->t2->qtype))) return false;
     }
     return true;
 }
 // the predicate before placement, from the file's own plan
-static bool step_can_run(ink2_rt *r, gpu_ink2 *h) {
+static bool step_can_run(ink2_rt *r, gpu_ink2 *h, ink2_step_mode mode) {
     ink2_step_app *apps = calloc((size_t)r->s.n_app, sizeof *apps);
     ink2_step_plan P = { 0 };
     P.app = apps;
-    const bool ok = apps && ink2_step_plan_build(&r->s, &r->w, &P) == INK2_OK && step_plan_ok(r, h, &P, false);
+    const bool ok = apps && ink2_step_plan_build(&r->s, &r->w, &P) == INK2_OK && step_plan_ok(r, h, &P, false, mode);
     free(apps);
     return ok;
 }
@@ -540,7 +545,7 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
         }
     if (!block_dev) small = 0;
     // D1d.3b: the resident step's small tensors and program on the copy, and per slot its post convolutions' copies
-    const size_t step_b = step_req && block_dev && step_can_run(r, h) ? step_dev_bytes(r) : 0;
+    const size_t step_b = step_req && block_dev && step_can_run(r, h, STEP_DECODE) ? step_dev_bytes(r) : 0;
     const bool step_fit = step_b > 0;
     small += step_b;
     // every slot's own rings (and on the block path its convolution histories), counted N times
@@ -717,7 +722,7 @@ static bool step_plan_make(ink2_rt *r, int base, gpu_ink2_step_plan *G, gpu_ink2
     ink2_step_plan P = { 0 };
     P.app = apps;
     bool ok = apps && blk_at && ink2_step_plan_build(s, &r->w, &P) == INK2_OK && step_smalls(r, &P, NULL, blk_at) > 0;
-    ok = ok && step_plan_ok(r, r->gpu, &P, true);
+    ok = ok && step_plan_ok(r, r->gpu, &P, true, STEP_DECODE);
     const int nglob = P.msg_q ? 4 : 3;
     for (int a = 0; ok && a < s->n_app; a++) {
         const ink2_step_app *A = &P.app[a];
@@ -862,7 +867,7 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
         share_place(sh, r, p->cpu_moe, m->n_batch, m->n_ctx, n_slots, dev, step_req, NULL);
         // D1d.3b: the step's small tensors after the block's, while the copy is new (no instance reads it yet)
         sh->step_base = -1;
-        if (step_req && sh->placed == 'W' && sh->block_dev && sh->gpu && step_can_run(r, sh->gpu)) {
+        if (step_req && sh->placed == 'W' && sh->block_dev && sh->gpu && step_can_run(r, sh->gpu, STEP_DECODE)) {
             const int base = sh->n_views + r->s.n_block * GI2_NF;
             if (step_put(r, sh->gpu, base)) sh->step_base = base;
         }
