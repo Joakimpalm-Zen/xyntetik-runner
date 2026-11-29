@@ -484,14 +484,20 @@ def test_the_cuda_fit_places_the_file_as_its_load_does(runner_bin, tiny):
     assert m.group(1).startswith("every weight on the device") == on_device, (fit.stdout, load.stderr[-2000:])
 
 
+# R4.48.56: the host-only cases hold every expert stack on the host by NAME, through the TEST-ONLY switch
+# RUNNER_INKLING2_CUDA_TEST_HOST_VIEWS (view_wanted), not by which types the device happens not to run today: #1073
+# gave IQ4_NL device kernels and turned these tests red. The fixtures' stacks stay IQ4_NL, so the reports still name a
+# type; what they test is the placement holding the named stacks on the host
+HOST_STACKS = ".mlp.experts."
+
 def _slots_possessive(n):
     """The fit line's rule, src/inkling2_model.h inkling2_slots_possessive: "slot's" for one slot, "slots'" for more."""
     return "slot's" if n == 1 else "slots'"
 
 
 def test_the_cuda_fit_names_the_weights_left_on_the_host(runner_bin, tiny, tmp_path):
-    """R4.48.37, on a CUDA host: a view goes to the device only when its type has a CUDA product kernel (dev_wanted), so
-    a file whose expert stacks are IQ4_NL keeps them on the host and runs their products on the CPU. --info fit used to
+    """R4.48.37, on a CUDA host: the stacks the placement holds on the host (here every stack, named by the TEST-ONLY
+    switch HOST_STACKS; R4.48.56) run their products on the CPU. --info fit used to
     call that placement "every weight on the device". Now its device line, a host-weights line, its verdict and the
     load's banner say how many tensors of which types stay on the host, and how many bytes. Live control: the tiny file
     (NVFP4 stacks, every product view on the device) keeps "every weight on the device", with no host line."""
@@ -502,12 +508,13 @@ def test_the_cuda_fit_names_the_weights_left_on_the_host(runner_bin, tiny, tmp_p
     assert host_n == 2 * N_BLOCK
     hostfile = _write(tmp_path / "iq4nl.gguf", _kvs(), ts)
     env = dict(os.environ, RUNNER_INKLING2_CUDA="1")
+    envh = dict(env, RUNNER_INKLING2_CUDA_TEST_HOST_VIEWS=HOST_STACKS)   # R4.48.56: the host-only runs
     env.pop("RUNNER_INKLING2_ROUTE", None)
 
-    def fit(model):
+    def fit(model, hold=True):
         return subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "auto", "-c", str(CTX), "-b", "8", "--kv", "q8",
-                               "--info", "fit"], capture_output=True, encoding="utf-8", errors="replace", env=env,
-                              timeout=600).stdout
+                               "--info", "fit"], capture_output=True, encoding="utf-8", errors="replace",
+                              env=envh if hold else env, timeout=600).stdout
 
     out = fit(hostfile)
     if "CUDA route:" not in out:
@@ -522,7 +529,7 @@ def test_the_cuda_fit_names_the_weights_left_on_the_host(runner_bin, tiny, tmp_p
     assert "every weight on the device" not in out, out
     load = subprocess.run([str(runner_bin), "-m", str(hostfile), "--gpu", "auto", "-c", str(CTX), "-b", "8", "--kv", "q8",
                            "-t", "2", "-p", "hi", "-n", "1", "--temp", "0"], capture_output=True, encoding="utf-8",
-                          errors="replace", env=env, timeout=600)
+                          errors="replace", env=envh, timeout=600)
     assert load.returncode == 0, load.stderr[-2000:]
     assert re.search(rf"inkling2_loop: the weights on CUDA .*; {host_n} tensors \(IQ4_NL\) stay on the host",
                      load.stderr), load.stderr[-2000:]
@@ -536,7 +543,7 @@ def test_the_cuda_fit_names_the_weights_left_on_the_host(runner_bin, tiny, tmp_p
     assert re.search(rf"host weights\s+[0-9.]+ GiB \(\d+ bytes: {mm.group(1)} tensors", mo), mo
     assert re.search(rf"dev verdict\s+FITS; {host_n} expert stack tensors run on the host \(IQ4_NL\)$", mo, re.M), mo
     # the live control: every product view of the tiny file is on the device, and its lines say so as before
-    ctl = fit(tiny)
+    ctl = fit(tiny, hold=False)
     assert re.search(r"device\s+CUDA route: every weight on the device", ctl), ctl
     assert "host weights" not in ctl and "run on the host" not in ctl, ctl
 
@@ -554,6 +561,7 @@ def test_the_cuda_reports_agree_on_host_staged_stacks(runner_bin, tiny, tmp_path
     Live control: the tiny file (NVFP4 stacks, all on the device) keeps placed=W, exp=on and experts_on_host 0."""
     import os
     env = dict(os.environ, RUNNER_INKLING2_CUDA="1")
+    envh = dict(env, RUNNER_INKLING2_CUDA_TEST_HOST_VIEWS=HOST_STACKS)   # R4.48.56: the host-only runs
     env.pop("RUNNER_INKLING2_ROUTE", None)
 
     def fit(model):
@@ -561,10 +569,10 @@ def test_the_cuda_reports_agree_on_host_staged_stacks(runner_bin, tiny, tmp_path
                                "--info", "fit"], capture_output=True, encoding="utf-8", errors="replace", env=env,
                               timeout=600).stdout
 
-    def route(model):
+    def route(model, hold=False):
         r = subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "auto", "-c", str(CTX), "-b", "8", "--kv", "q8",
                             "-t", "2", "--bench-json", "-p", "hello world test", "-n", "2"], capture_output=True,
-                           encoding="utf-8", errors="replace", env=env, timeout=600)
+                           encoding="utf-8", errors="replace", env=envh if hold else env, timeout=600)
         assert r.returncode == 0, r.stderr[-2000:]
         return json.loads(r.stdout)["route"], r.stderr
 
@@ -594,7 +602,7 @@ def test_the_cuda_reports_agree_on_host_staged_stacks(runner_bin, tiny, tmp_path
 
     # every stack on the host for its type (IQ4_NL): no layer's expert body on the device
     hfile = _write(tmp_path / "iq4nl-route.gguf", _kvs(), _tensors(iq4nl_experts=True))
-    rh, _ = route(hfile)
+    rh, _ = route(hfile, hold=True)
     assert rh["experts_on_host"] == N_BLOCK, rh
     assert "placed=P" in rh["backend_detail"] and "exp=off" in rh["backend_detail"], rh
 
@@ -629,6 +637,7 @@ def test_the_moe_note_on_cuda_counts_the_stacks_on_the_host(runner_bin, tiny, tm
     - the note with a count when stacks stay on the host (IQ4_NL stacks, a type the CUDA products do not run)."""
     import os
     env = dict(os.environ, RUNNER_INKLING2_CUDA="1")
+    envh = dict(env, RUNNER_INKLING2_CUDA_TEST_HOST_VIEWS=HOST_STACKS)   # R4.48.56: the host-only runs
     env.pop("RUNNER_INKLING2_ROUTE", None)
     on = _serve_banner(runner_bin, tiny, tmp_path, env, "--gpu", "auto")
     if "inkling2_loop: the weights on CUDA" not in on:
@@ -637,7 +646,7 @@ def test_the_moe_note_on_cuda_counts_the_stacks_on_the_host(runner_bin, tiny, tm
     ts = _tensors(iq4nl_experts=True)
     n_host = sum(1 for _, _, ty, _ in ts if ty == T_IQ4_NL)   # the fixture's IQ4_NL stacks: every one of them
     hostfile = _write(tmp_path / "iq4nl-note.gguf", _kvs(), ts)
-    off = _serve_banner(runner_bin, hostfile, tmp_path, env, "--gpu", "auto")
+    off = _serve_banner(runner_bin, hostfile, tmp_path, envh, "--gpu", "auto")
     assert f"this is a sparse-MoE model and {n_host} of its {n_host} expert stacks run on the CPU" in off, off[-3000:]
     assert GENERIC_NOTE not in off, off[-3000:]
 def test_the_fit_charges_the_step_only_where_it_runs(runner_bin, tiny, tmp_path):
@@ -651,10 +660,12 @@ def test_the_fit_charges_the_step_only_where_it_runs(runner_bin, tiny, tmp_path)
     - Live control: the tiny NVFP4 file takes the step, and its fit is charged in both lines."""
     import os
     env = dict(os.environ, RUNNER_INKLING2_CUDA="1")
+    envh = dict(env, RUNNER_INKLING2_CUDA_TEST_HOST_VIEWS=HOST_STACKS)   # R4.48.56: the host-only runs
     env.pop("RUNNER_INKLING2_ROUTE", None)
 
-    def terms(model, no_step):
-        e = dict(env, RUNNER_INKLING2_CUDA_TEST_NO_STEP="1") if no_step else env
+    def terms(model, no_step, hold=False):
+        e0 = envh if hold else env
+        e = dict(e0, RUNNER_INKLING2_CUDA_TEST_NO_STEP="1") if no_step else e0
         out = subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "auto", "-c", str(CTX), "-b", "8", "--kv", "q8",
                               "--info", "fit"], capture_output=True, encoding="utf-8", errors="replace", env=e,
                              timeout=600).stdout
@@ -670,8 +681,8 @@ def test_the_fit_charges_the_step_only_where_it_runs(runner_bin, tiny, tmp_path)
     # and the small line names the step only when its bytes are in it (R4.48.39's lab finding on a published file)
     assert "resident step" in out, out
     hostfile = _write(tmp_path / "iq4nl-step.gguf", _kvs(), _tensors(iq4nl_experts=True))
-    h_on, h_out = terms(hostfile, False)
-    h_off, _ = terms(hostfile, True)
+    h_on, h_out = terms(hostfile, False, hold=True)
+    h_off, _ = terms(hostfile, True, hold=True)
     assert h_on is not None and h_on == h_off, (h_on, h_off, h_out)
     assert "resident step" not in h_out, h_out
 
