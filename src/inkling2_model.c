@@ -61,6 +61,10 @@ typedef struct {
     // D1d.3b: the resident decode step (on by default; TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_STEP=1 off), its post convolutions'
     // device copies (post_dev_newer: they are newer than the host's, a step ran last; the sync's staging)
     bool step_on;
+    // R4.48.47 stage A (condition 2): the resident prompt is requested unless TEST-ONLY
+    // RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1 keeps today's prompt route. Its own switch: NO_STEP never turns it off,
+    // and the decode step's default is a separate pick the prompt path does not read
+    bool prompt_req;
     bool post_dev_newer;
     bool last_was_step;
     float *post_stage;
@@ -195,6 +199,11 @@ static bool step_can_run(ink2_rt *r, gpu_ink2 *h, ink2_step_mode mode) {
     const bool ok = apps && ink2_step_plan_build(&r->s, &r->w, &P) == INK2_OK && step_plan_ok(r, h, &P, false, mode);
     free(apps);
     return ok;
+}
+// R4.48.47 stage A (condition 2): TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1, today's prompt route
+static bool prompt_dev_requested(void) {
+    const char *v = getenv("RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV");
+    return !(v && !strcmp(v, "1"));
 }
 // a device allocation's bytes as the driver takes them: large ones in 2 MiB pages, small ones 512-byte aligned
 static size_t dev_alloc_bytes(size_t b) {
@@ -440,7 +449,7 @@ static int app_c(const ink2_shape *s, int a) {
 // 'M' the expert stacks on the host, 'C' the CPU): never a mixed server. Attach and release under g_share_mu; the
 // last release (model_inkling2_free) frees the copy.
 typedef struct ink2_share {
-    char key[1200];
+    char key[1216];
     gpu_ink2 *gpu;
     char placed;
     size_t need;
@@ -566,8 +575,9 @@ typedef struct {
     size_t step_b;   // R4.48.45: the resident step's bytes in 'small' (0 when the step cannot run: step_can_run)
 } ink2_dev_terms;
 static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batch, int n_ctx, int n_slots,
-                        const char *dev, bool step_req, ink2_dev_terms *dry) {
+                        const char *dev, bool step_req, bool prompt_req, ink2_dev_terms *dry) {
     sh->placed = 'C';
+    (void)prompt_req;   // R4.48.47 stage A: the prompt's term (condition 1 part 2) asks step_can_run(.., STEP_PROMPT) here
     gpu_ink2 *h = gpu_ink2_bind();
     if (!h) { snprintf(sh->why, sizeof sh->why, "no CUDA device for inkling2_loop"); return; }
     r->gpu = h;   // dev_wanted asks the handle which types its products take
@@ -899,11 +909,13 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     // position on the non-resident route, the baseline); its small tensors go up with the copy: part of the key
     const char *stv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP");
     const bool step_req = !(stv && !strcmp(stv, "1"));
-    char key[1200];
-    snprintf(key, sizeof key, "%s|%llu|%llu|%lld|moe %d|%s|c %d|b %d|slots %d|pf %s|ne %s|cap %s|na %s|nb %s|st %d", m->path,
-             (unsigned long long)fsize, (unsigned long long)fino, (long long)fmt, p->cpu_moe ? 1 : 0, dev, m->n_ctx,
-             m->n_batch, n_slots, pf ? pf : "", ne ? ne : "", capv ? capv : "", nav ? nav : "", nbv ? nbv : "",
-             step_req ? 1 : 0);
+    // R4.48.47 stage A (condition 2): the resident prompt's request, in the key beside the step's, read on its own
+    const bool prompt_req = prompt_dev_requested();
+    char key[1216];
+    snprintf(key, sizeof key, "%s|%llu|%llu|%lld|moe %d|%s|c %d|b %d|slots %d|pf %s|ne %s|cap %s|na %s|nb %s|st %d|pd %d",
+             m->path, (unsigned long long)fsize, (unsigned long long)fino, (long long)fmt, p->cpu_moe ? 1 : 0, dev,
+             m->n_ctx, m->n_batch, n_slots, pf ? pf : "", ne ? ne : "", capv ? capv : "", nav ? nav : "", nbv ? nbv : "",
+             step_req ? 1 : 0, prompt_req ? 1 : 0);
     pthread_mutex_lock(&g_share_mu);
     ink2_share *sh = NULL;
     for (ink2_share *q = g_shares; q; q = q->next)
@@ -918,7 +930,7 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
             return 0;
         }
         snprintf(sh->key, sizeof sh->key, "%s", key);
-        share_place(sh, r, p->cpu_moe, m->n_batch, m->n_ctx, n_slots, dev, step_req, NULL);
+        share_place(sh, r, p->cpu_moe, m->n_batch, m->n_ctx, n_slots, dev, step_req, prompt_req, NULL);
         // D1d.3b: the step's small tensors after the block's, while the copy is new (no instance reads it yet)
         sh->step_base = -1;
         if (step_req && sh->placed == 'W' && sh->block_dev && sh->gpu && step_can_run(r, sh->gpu, STEP_DECODE)) {
@@ -1030,6 +1042,7 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     const char *xf = getenv("RUNNER_INKLING2_CUDA_TEST_EXP_FAIL");
     r->exp_fail_at = xf && *xf ? atol(xf) : -1;
     r->exp_on = sh->exp_dev;
+    r->prompt_req = prompt_req;   // R4.48.47 stage A (condition 2)
     // D1d.3b (on by default; TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_STEP=1 off): the resident decode step, when every op of the
     // chain is this instance's on the device and the copy holds the step's small tensors
     if (step_req && sh->step_base >= 0 && r->kv && r->block_on && r->msg_on && r->route_on && r->exp_on) {
@@ -1536,7 +1549,7 @@ static bool fit_device(const char *path, int n_ctx, int n_batch, int slots, cons
         const char *stv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP");
         ink2_share sh;
         memset(&sh, 0, sizeof sh);
-        share_place(&sh, r, mp->cpu_moe, n_batch, n_ctx, slots, dev, !(stv && !strcmp(stv, "1")), t);
+        share_place(&sh, r, mp->cpu_moe, n_batch, n_ctx, slots, dev, !(stv && !strcmp(stv, "1")), prompt_dev_requested(), t);
         if (t->placed == 'C') snprintf(why, wn, "%s", sh.why[0] ? sh.why : "no placement fits");
     }
     if (r && r->g) ink2g_close(r->g);
