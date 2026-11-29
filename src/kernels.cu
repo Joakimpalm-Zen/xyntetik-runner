@@ -2295,7 +2295,9 @@ static __device__ __forceinline__ void iq4xs_lane_n(const uchar *blk, const floa
 // pressure), two rows at eight warps per block 13.72 (2026-10-08).
 // enc_mv launches these kernels with 4 * IQ_ROWS rows per 128-thread block.
 #define IQ_ROWS 2
-#define IQ_LANE_MV1(fnn, BS) \
+// SC: empty, or a factor after the row's warp sum ("* f"; R4.48.39 stage 2's scaled IQ3_XXS stack)
+#define IQ_LANE_MV1(fnn, BS) IQ_LANE_MV1_X(fnn, BS, )
+#define IQ_LANE_MV1_X(fnn, BS, SC) \
     unsigned row0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * IQ_ROWS; \
     unsigned lane = threadIdx.x & 31; \
     if (row0 >= (unsigned)a.n_out) return; \
@@ -2310,7 +2312,7 @@ static __device__ __forceinline__ void iq4xs_lane_n(const uchar *blk, const floa
     } \
     _Pragma("unroll") \
     for (int r = 0; r < IQ_ROWS; r++) { \
-        float s = warp_sum(acc[r]); \
+        float s = warp_sum(acc[r]) SC; \
         unsigned row = row0 + r; \
         if (lane == 0 && row < (unsigned)a.n_out) y[row] = a.has_bias ? s + bias[row] : s; \
     }
@@ -5548,6 +5550,14 @@ extern "C" __global__ void k_mvseg_q8_0(MVSEG_PARAMS) {
 extern "C" __global__ void k_mvseg_iq3_xxs(MVSEG_PARAMS) {
     MVSEG_HEAD;
     IQ_LANE_MV1(iq3xxs_lane_n, 98)
+}
+// R4.48.39 stage 2, experts (1): k_mvseg_iq3_xxs for a SCALED stack (a per-expert .scale): each row's warp sum times
+// its expert's factor esc[ex[j]], after the dot as the host route applies it and as k_mvseg_nvfp4 does. The unscaled
+// stacks keep k_mvseg_iq3_xxs, whose PTX does not move
+extern "C" __global__ void k_mvseg_iq3_xxs_s(MVSEG_PARAMS, const float *esc) {
+    const float sc_ = esc[ex[j0 + (int)blockIdx.y]];
+    MVSEG_HEAD;
+    IQ_LANE_MV1_X(iq3xxs_lane_n, 98, * sc_)
 }
 extern "C" __global__ void k_mvseg_nvfp4(MVSEG_PARAMS, const float *esc) {
     MVSEG_HEAD;

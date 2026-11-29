@@ -321,6 +321,15 @@ Around the matvec:
   - Gates, on a CUDA host: `test-inkling2-cuda` (i) (each type against
     float64 sums) and (ae) (the twins against per-column launches, with Q8_0
     over every staging path).
+- **Inkling 2 Mini's scaled expert stacks (R4.48.39 stage 2).** A stack with
+  per-expert factors (a `.scale` beside it, as a re-rounded community file
+  carries) runs its factor after each row's dot, as the host route does.
+  - NVFP4's segmented kernel and tiles take the factors.
+  - IQ3_XXS runs `k_mvseg_iq3_xxs_s`, the decode body with the factor after
+    its warp sum, a column at a time: the IQ3_XXS tile takes no factors.
+  - An unscaled IQ3_XXS stack keeps `k_mvseg_iq3_xxs` and its tile.
+  - Gate: `test-inkling2-cuda` (k), a scaled IQ3_XXS stack against float64
+    sums at T = 1 and T = 6.
 - **Inkling 2 Mini's resident decode step.** On the Inkling CUDA route a decode
   step runs as one resident program when the file can run it. That needs
   every weight on the device, the head included. The expert stacks must be
