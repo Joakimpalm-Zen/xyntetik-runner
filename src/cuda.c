@@ -13076,8 +13076,10 @@ gpu_ink2 *gpu_ink2_bind(void) {
     pthread_mutex_init(&h->mu, NULL);
     return h;
 }
+static unsigned long ink2_grow_n;   // TEST-ONLY: the buffers ink2_grow has allocated (gpu_ink2_test_grow_count)
 static bool ink2_grow(CUdeviceptr *p, size_t *cap, size_t need) {
     if (need <= *cap) return true;
+    __atomic_add_fetch(&ink2_grow_n, 1, __ATOMIC_RELAXED);
     if (*p) cu.MemFree(*p);
     *p = 0;
     *cap = 0;
@@ -13577,6 +13579,7 @@ long gpu_ink2_test_stats(gpu_ink2 *h, size_t caps[5]) {
 // resident step's form; gpu_ink2_msg_steps uploads into h->mx / h->mm and downloads h->mout around it). Under h->mu,
 // the context current; its scratch (mgh, md, mfa, mga) must hold n_roles x T rows already (ink2_msg_grow): a short
 // one is REFUSED, never grown here (D1d.2b).
+#define INK2_MSG_ROLES 3   // the message step's most roles (q, k, v; ink2_msg_call's n_roles <= 3)
 static size_t ink2_msg_need(int which, size_t rows, int H, int r) {   // 0 mgh, 1 md, 2 mfa / mga
     const size_t fb = sizeof(float);
     // gh and d feed products: INK2_XPAD columns of padding past their last (the batched kernels read them)
@@ -13585,6 +13588,17 @@ static size_t ink2_msg_need(int which, size_t rows, int H, int r) {   // 0 mgh, 
 static bool ink2_msg_grow(gpu_ink2 *h, size_t rows, int H, int r) {
     return ink2_grow(&h->mgh, &h->mgh_cap, ink2_msg_need(0, rows, H, r)) && ink2_grow(&h->md, &h->md_cap, ink2_msg_need(1, rows, H, r)) &&
            ink2_grow(&h->mfa, &h->mfa_cap, ink2_msg_need(2, rows, H, r)) && ink2_grow(&h->mga, &h->mga_cap, ink2_msg_need(2, rows, H, r));
+}
+// R4.48.54 (gpu.h): the message step's seven buffers at a chunk of T, for its most roles (3): mx, mm, mout and the
+// scratch ink2_msg_grow sizes, so a forward of at most T columns allocates none of them
+bool gpu_ink2_reserve_msg(gpu_ink2 *h, int T, int H, int r) {
+    if (!h || T <= 0 || H <= 0 || r <= 0 || cu.CtxSetCurrent(h->ctx) != 0) return false;
+    const size_t fb = sizeof(float), rows = (size_t)INK2_MSG_ROLES * (size_t)T, n = rows * (size_t)H;
+    pthread_mutex_lock(&h->mu);
+    const bool ok = ink2_grow(&h->mx, &h->mx_cap, fb * n) && ink2_grow(&h->mm, &h->mm_cap, fb * n) &&
+                    ink2_grow(&h->mout, &h->mout_cap, fb * n) && ink2_msg_grow(h, rows, H, r);
+    pthread_mutex_unlock(&h->mu);
+    return ok;
 }
 static bool ink2_msg_core(gpu_ink2 *h, int n_roles, int T, int H, int r, float eps, const gpu_ink2_msg_role *roles,
                           CUdeviceptr dx, CUdeviceptr dm, CUdeviceptr dout) {
@@ -14892,6 +14906,8 @@ bool gpu_ink2_reserve(gpu_ink2 *h, size_t x_bytes, size_t y_bytes) {
 // message's) one by one, each as asked (caps[k], at most max of them); the count. What a placement's reservations
 // took before it read the free memory: the fit passes each through the driver's rounding (inkling2_model.c
 // dev_alloc_bytes), as it does the weights
+// R4.48.54 (gpu.h): TEST-ONLY, the Inkling handles' buffer allocations by ink2_grow so far, process-wide
+unsigned long gpu_ink2_test_grow_count(void) { return __atomic_load_n(&ink2_grow_n, __ATOMIC_RELAXED); }
 int gpu_ink2_reserved_caps(gpu_ink2 *h, size_t *caps, int max) {
     if (!h || !caps) return 0;
     pthread_mutex_lock(&h->mu);

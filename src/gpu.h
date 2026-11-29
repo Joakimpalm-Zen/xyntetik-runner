@@ -865,6 +865,9 @@ bool       gpu_ink2_kvq8_ok(const gpu_ink2 *h);
 // R4.48.8.5: the bytes the handle's grown buffers hold (a placement's reservations), for --info fit's dry run
 // R4.48.45: the reserved buffers one by one, each as asked; the count (at most max)
 int        gpu_ink2_reserved_caps(gpu_ink2 *h, size_t *caps, int max);
+// R4.48.54: TEST-ONLY, how many buffers the Inkling handles have allocated or grown so far (every handle, the process's
+// count): a route whose buffers are all reserved at load allocates none in a forward
+unsigned long gpu_ink2_test_grow_count(void);
 // TEST-ONLY (R4.48.8.5): k_ink2_kv_store_q8 over [T][C] floats into a zeroed q8 ring of R rows from row s0; the ring back
 bool       gpu_ink2_test_kv_store_q8(gpu_ink2 *h, const float *x, int T, int C, int R, int s0, unsigned char *ring_out);
 size_t     gpu_ink2_kv_bytes(const gpu_ink2_kv *kv);
@@ -885,6 +888,9 @@ void       gpu_ink2_test_attn_ref(gpu_ink2 *h, int on);
 // width, R its dynamic taps nkv x K, nhdr its relative states nh x dr, Q its query width: each the largest layer's),
 // so the fit made after it counts them. False: no device memory. TEST-ONLY gpu_ink2_block_bytes: their bytes now.
 bool       gpu_ink2_reserve_block(gpu_ink2 *h, int T, int H, int C, int R, int nhdr, int Q);
+// R4.48.54: the loop's message step's buffers allocated now for a chunk of T (3 roles x T rows, hidden H, gate rank r),
+// so the fit made after it counts them and a forward of at most T columns allocates none. False: no device memory.
+bool       gpu_ink2_reserve_msg(gpu_ink2 *h, int T, int H, int r);
 size_t     gpu_ink2_block_bytes(gpu_ink2 *h);
 bool       gpu_ink2_attn(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, const int *pos, const float *q, const float *k,
                          const float *v, const float *rl, const float *sk, float *att, int nh, int nkv, int hd,

@@ -210,10 +210,10 @@ def _tensors(no_scale_layer=None, scale_len=E, dense_nvfp4=False, dense="f32", f
     return t
 
 
-def _kvs(drop=None, used=USED):
+def _kvs(drop=None, used=USED, ctx=512):
     a = "inkling2_loop."
     kv = [("general.architecture", STR, "inkling2_loop"), ("general.alignment", U32, 32),
-          (a + "block_count", U32, N_BLOCK), (a + "context_length", U32, 512), (a + "embedding_length", U32, H),
+          (a + "block_count", U32, N_BLOCK), (a + "context_length", U32, ctx), (a + "embedding_length", U32, H),
           (a + "feed_forward_length", U32, FF), (a + "attention.head_count", ARR, (I32, [NH] * N_BLOCK)),
           (a + "attention.head_count_kv", ARR, (I32, [NKV] * N_BLOCK)),
           (a + "attention.layer_norm_rms_epsilon", F32, 1e-6), (a + "expert_count", U32, E),
@@ -278,6 +278,8 @@ if __name__ == "__main__":
     ap.add_argument("out")
     ap.add_argument("--dense", choices=("f32", "bf16", "q8_0", "f16"), default="f32")
     ap.add_argument("--lora", action="store_true", help="write the tiny model's LoRA adapter instead of the model")
+    ap.add_argument("--ctx", type=int, default=512,
+                    help="the training context (R4.48.54: a chunk of 2048 needs a context past it)")
     ap.add_argument("--varied", action="store_true",
                     help="the expert stacks' NVFP4 scales varied and per-expert factors that are not powers of two")
     a = ap.parse_args()
@@ -287,4 +289,4 @@ if __name__ == "__main__":
     elif a.varied:
         _write(pathlib.Path(a.out), _kvs(), _tensors(dense=a.dense, varied=True, factors=[0.3, 1.7, 0.9, 0.55]))
     else:
-        _write(pathlib.Path(a.out), _kvs(), _tensors(dense=a.dense))
+        _write(pathlib.Path(a.out), _kvs(ctx=a.ctx), _tensors(dense=a.dense))

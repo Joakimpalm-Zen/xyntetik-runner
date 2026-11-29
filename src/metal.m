@@ -6039,6 +6039,8 @@ void gpu_ink2_test_step_stats(gpu_ink2 *h, long out[3]) { (void)h; if (out) out[
 bool gpu_ink2_attn_ok(const gpu_ink2 *h) { (void)h; return false; }
 bool gpu_ink2_kvq8_ok(const gpu_ink2 *h) { (void)h; return false; }
 int gpu_ink2_reserved_caps(gpu_ink2 *h, size_t *caps, int max) { (void)h; (void)caps; (void)max; return 0; }
+unsigned long gpu_ink2_test_grow_count(void) { return 0; }
+bool gpu_ink2_reserve_msg(gpu_ink2 *h, int T, int H, int r) { (void)h; (void)T; (void)H; (void)r; return false; }
 bool gpu_ink2_test_kv_store_q8(gpu_ink2 *h, const float *x, int T, int C, int R, int s0, unsigned char *ring_out) {
     (void)h; (void)x; (void)T; (void)C; (void)R; (void)s0; (void)ring_out; return false;
 }
