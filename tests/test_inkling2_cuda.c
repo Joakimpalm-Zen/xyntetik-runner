@@ -1581,6 +1581,60 @@ int main(int argc, char **argv) {
         gpu_ink2_free(h);
         free(w13); free(w2);
     }
+    // R4.48.39 stage 2, experts (1): the DEVICE-ROUTED expert body (gpu_ink2_route_experts, the route a real file takes
+    // with the device router) on a scaled IQ3_XXS stack. It runs. At T = 6 its rows equal the same positions routed one
+    // at a time (T = 1) bit for bit, with 0 tiled launches. Factors of 1.0 give the unscaled stack's rows bit for bit,
+    // and the real factors do not (the factor is applied on this path too). Two experts biased into every position: 6
+    // columns each, past the tile threshold
+    {
+        enum { RH = 512, RF = 256, RE = 8, RK = 2, RT = 6 };
+        const size_t rb13 = (size_t)RH / 256 * 98, rb2 = (size_t)RF / 256 * 98;
+        unsigned char *w13 = malloc((size_t)RE * 2 * RF * rb13), *w2 = malloc((size_t)RE * RH * rb2);
+        static float wr[RE * RH], x[RT * RH], op[RT * RH], od[RT * RH], o1[RT * RH], o0[RT * RH], mg[RT];
+        static unsigned char ch[RT * RE];
+        float br[RE], s13[RE], s2[RE], one[RE];
+        uint32_t seed = 7717u;
+#define RND() (seed = seed * 1664525u + 1013904223u, seed >> 8)
+        for (int st = 0; w13 && w2 && st < 2; st++) {
+            unsigned char *w = st ? w2 : w13;
+            const size_t rows = st ? (size_t)RE * RH : (size_t)RE * 2 * RF, rb = st ? rb2 : rb13;
+            for (size_t i = 0; i < rows * rb; i++) w[i] = (unsigned char)RND();
+            for (size_t r = 0; r < rows; r++)
+                for (size_t b = 0; b < rb; b += 98) { w[r * rb + b] = (unsigned char)RND(); w[r * rb + b + 1] = (unsigned char)(0x1c + RND() % 8); }
+        }
+        for (int i = 0; i < RE * RH; i++) wr[i] = 0.05f * ((float)((int)(RND() % 2001u) - 1000) / 1000.0f);
+        for (int i = 0; i < RT * RH; i++) x[i] = (float)((int)(RND() % 2001u) - 1000) / 1000.0f;
+#undef RND
+        for (int e = 0; e < RE; e++) { br[e] = e < 2 ? 5.0f : 0.0f; s13[e] = 0.5f + 0.25f * (float)(e % 5); s2[e] = 1.5f - 0.125f * (float)(e % 7); one[e] = 1.0f; }
+        gpu_ink2 *h = gpu_ink2_bind();
+        const int ir = h ? gpu_ink2_put(h, wr, sizeof wr, NULL, 0) : -1;
+        const int i13 = h && w13 ? gpu_ink2_put(h, w13, (size_t)RE * 2 * RF * rb13, s13, RE) : -1;
+        const int i2 = h && w2 ? gpu_ink2_put(h, w2, (size_t)RE * RH * rb2, s2, RE) : -1;
+        const long nb0 = gpu_ink2_test_stats(h, NULL);
+        bool ran = ir >= 0 && i13 >= 0 && i2 >= 0 &&
+                   gpu_ink2_route_experts(h, ir, br, 2.5f, RK, i13, i2, T_IQ3_XXS, T_IQ3_XXS, rb13, rb2, RH, RF, RE, RT,
+                                          x, s13, s2, 4.0f, 8.0f, op, ch, mg);
+        const long ntiled = gpu_ink2_test_stats(h, NULL) - nb0;
+        for (int t = 0; ran && t < RT; t++)
+            ran = gpu_ink2_route_experts(h, ir, br, 2.5f, RK, i13, i2, T_IQ3_XXS, T_IQ3_XXS, rb13, rb2, RH, RF, RE, 1,
+                                         x + (size_t)t * RH, s13, s2, 4.0f, 8.0f, od + (size_t)t * RH, ch, mg);
+        ran = ran && gpu_ink2_route_experts(h, ir, br, 2.5f, RK, i13, i2, T_IQ3_XXS, T_IQ3_XXS, rb13, rb2, RH, RF, RE,
+                                            RT, x, one, one, 4.0f, 8.0f, o1, ch, mg) &&
+              gpu_ink2_route_experts(h, ir, br, 2.5f, RK, i13, i2, T_IQ3_XXS, T_IQ3_XXS, rb13, rb2, RH, RF, RE, RT, x,
+                                     NULL, NULL, 4.0f, 8.0f, o0, ch, mg);
+        long nd = 0, n1 = 0, ns = 0;
+        for (int i = 0; ran && i < RT * RH; i++) {
+            uint32_t a, b, c, d;
+            memcpy(&a, op + i, 4); memcpy(&b, od + i, 4); memcpy(&c, o1 + i, 4); memcpy(&d, o0 + i, 4);
+            nd += a != b; n1 += c != d; ns += a != d;
+        }
+        CHECK(ran && nd == 0 && ntiled == 0 && n1 == 0 && ns > 0, "(k) the device-routed body on a scaled IQ3_XXS "
+              "stack: %s; prompt (T = %d) against decode rows: %ld differ (want 0), %ld tiled launches (want 0); "
+              "factors 1.0 against the unscaled stack: %ld differ (want 0); the real factors against it: %ld differ "
+              "(want > 0)", ran ? "ran" : "did not run", RT, nd, ntiled, n1, ns);
+        gpu_ink2_free(h);
+        free(w13); free(w2);
+    }
     // P1a/P1b (i): a BF16 or NVFP4 product batched from 16 columns equals its per-column launches bit for bit
     {
         static const int Ts[] = { 1, 15, 16, 17, 31, 33, 64, 100 };
