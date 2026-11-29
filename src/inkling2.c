@@ -1836,6 +1836,11 @@ ink2_status ink2_head(const ink2_shape *s, const ink2_weights *w, int T, const f
     return INK2_OK;
 }
 
+// R4.48.47 stage A (TEST-ONLY): the prompt's HOST stages at T > 1 (a block read, the loop messages' read, an RMS norm's
+// rows, a post convolution, a residual add, a block-state pack), each counted once a call (ink2_prompt_host_stages)
+static long ink2_prompt_host_n;
+long ink2_prompt_host_stages(void) { return __atomic_load_n(&ink2_prompt_host_n, __ATOMIC_RELAXED); }
+static inline void ink2_prompt_host(int T) { if (T > 1) __atomic_add_fetch(&ink2_prompt_host_n, 1, __ATOMIC_RELAXED); }
 static ink2_status ink2_block_read_c(const ink2_shape *s, const ink2_weights *w, const char *which, int T, int n_blocks,
                                      const float *block_states, const float *partial, float *out, int *n_out,
                                      ink2_cache *c) {
@@ -1847,6 +1852,7 @@ static ink2_status ink2_block_read_c(const ink2_shape *s, const ink2_weights *w,
     float *st = ink2_op_alloc(c, (size_t)nkv * H * 2 + (size_t)nkv + (size_t)nq * H, &owned);
     if (!st) return INK2_BAD_INPUT;
     float *normed = st + (size_t)nkv * H, *scores = normed + (size_t)nkv * H, *o = scores + nkv;
+    ink2_prompt_host(T);
     for (int t = 0; t < T; t++) {
         memcpy(st, block_states + (size_t)t * n_blocks * H, sizeof(float) * (size_t)n_blocks * H);
         memcpy(st + (size_t)n_blocks * H, partial + (size_t)t * H, sizeof(float) * (size_t)H);
@@ -1872,6 +1878,7 @@ static ink2_status ink2_message_input_c(const ink2_shape *s, const ink2_weights 
     float *st = ink2_op_alloc(c, (size_t)nkv * H * 2 + (size_t)nkv, &owned);
     if (!st) return INK2_BAD_INPUT;
     float *normed = st + (size_t)nkv * H, *scores = normed + (size_t)nkv * H;
+    ink2_prompt_host(T);
     for (int t = 0; t < T; t++) {
         memcpy(st, prev_block_states + (size_t)t * n_prev * H, sizeof(float) * (size_t)n_prev * H);
         memcpy(st + (size_t)n_prev * H, x + (size_t)t * H, sizeof(float) * (size_t)H);
@@ -2094,6 +2101,7 @@ static ink2_status ink2_norm_rows(const ink2_shape *s, const ink2_weights *w, co
                                   float *y) {
     const ink2_tensor *t = w->get(w->ctx, name);
     if (!t || t->ne[0] != s->hidden || t->n_dims != 1) return INK2_NO_TENSOR;
+    ink2_prompt_host(T);
     for (int i = 0; i < T; i++) ink2_rms_norm(x + (size_t)i * s->hidden, s->hidden, s->eps, t->data, y + (size_t)i * s->hidden);
     return INK2_OK;
 }
@@ -2122,6 +2130,7 @@ static ink2_status ink2_post_conv(const ink2_shape *s, const ink2_weights *w, in
     const ink2_tensor *t = w->get(w->ctx, name);
     int H = s->hidden, K = s->conv_k;
     if (!t || t->ne[0] != K || t->ne[0] * t->ne[1] * t->ne[2] * t->ne[3] != (int64_t)H * K) return INK2_NO_TENSOR;
+    ink2_prompt_host(T);
     float *hist = ink2_conv_hist(s, c, app, idx);
     ink2_short_conv(t->data, H, K, T, x, y, p0, hist);
     ink2_conv_hist_store(hist, K, H, p0, T, x);
@@ -2203,6 +2212,7 @@ static ink2_status ink2_decoder_layer_lora(const ink2_shape *s, const ink2_weigh
         }
         nb2 = n_blocks + 1;
     } else {
+        ink2_prompt_host(T);
         for (size_t i = 0; i < TH; i++) res[i] = x[i] + res[i];
         if (n_blocks) memcpy(bs2, block_states, sizeof(float) * (size_t)T * n_blocks * H);
     }
@@ -2226,6 +2236,7 @@ static ink2_status ink2_decoder_layer_lora(const ink2_shape *s, const ink2_weigh
     INK2_TRY(ink2_expert_layer_c(s, w, b, T, gt, mo, c));
     if (sel) INK2_TRY(ink2_expert_selection(s, w, b, T, gt, sel));
     INK2_TRY(ink2_post_conv(s, w, c, app, 3, T, pos[0], mo, gt));
+    ink2_prompt_host(T);
     for (size_t i = 0; i < TH; i++) out[i] = res[i] + gt[i];
 #undef INK2_TRY
 done:
@@ -2328,6 +2339,7 @@ ink2_status ink2_decoder_layer_sel(const ink2_shape *s, const ink2_weights *w, i
 
 // [T][H] slabs -> [T][n][H], the layout the block reads take
 static void ink2_pack_states(float *const *slab, int n, int T, int H, float *dst) {
+    ink2_prompt_host(T);
     for (int t = 0; t < T; t++) for (int j = 0; j < n; j++)
         memcpy(dst + ((size_t)t * n + j) * H, slab[j] + (size_t)t * H, sizeof(float) * (size_t)H);
 }

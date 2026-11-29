@@ -183,6 +183,9 @@ long ink2_route_host_calls(void);
 // TEST-ONLY: how many times the host ran a message step's fast path in this process (D1a's check that it did not);
 // and the engine's p_tanhf as compiled in inkling2.c (the reference of the device port)
 long ink2_msg_host_calls(void);
+// R4.48.47 stage A (TEST-ONLY): the prompt's host stages run at T > 1 (block reads, the loop messages' read, RMS norm
+// rows, post convolutions, residual adds, block-state packs), counted once a call; decode (T = 1) is not counted
+long ink2_prompt_host_stages(void);
 float ink2_test_p_tanhf(float x);
 float ink2_test_p_expf(float x);
 // TEST-ONLY (D1d.1): the decode step's remaining ops as the forward runs them (the device ports' reference): the RMS
