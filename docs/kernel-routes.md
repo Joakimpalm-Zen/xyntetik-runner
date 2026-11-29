@@ -296,6 +296,42 @@ Around the matvec:
   - Gates: `test-nvfp4-segt` (the order, on the host) and `test-inkling2-cuda`
     (x1), (x2), (ae), (k) and (ai) (each tile against the decode kernel, and
     the expert body, on a CUDA host).
+- **Inkling 2 Mini's dense products (R4.48.39).** On the Inkling CUDA route, a
+  dense product in Q8_0, Q4_K, Q5_K or Q6_K (attention's projections, the loop
+  gates, the head) runs the house's decode GEMV (`k_gemv_q8_0`, `k_gemv_q4_K`,
+  `k_gemv_q5_K`, `k_gemv_q6_K`) at one column. In a prompt it runs the GEMV's
+  width-classed twins (`k_gemvb_*_x4` / `x8` / `x16`), up to 16 columns a
+  launch. An expert stack in Q4_K, Q5_K or Q6_K stays on the host: the expert
+  body has no kernel for those types.
+  - Every column a twin writes is the GEMV's bits, so a prompt's rows equal a
+    lone decode's.
+  - **Decode,** measured on a 16 GB sm_120 GPU at the large shapes
+    (2304 → 3072, 3072 → 2304, 2304 → 1024, the head): Q8_0 335 to
+    387 GB/s, Q4_K 317 to 355, Q5_K 298 to 368, and Q6_K's head 386. The
+    card's GEMV-class rate is 342 GB/s.
+  - **The small shapes:** 384 rows or fewer take at least about 4 µs a
+    launch, so they are bound by the launch, at 9 to 203 GB/s.
+  - **A prompt tile, at the large shapes:** Q4_K 3.93 to 4.60 TFLOPS, Q5_K
+    3.69 to 3.84, Q6_K 2.37 and Q8_0 1.43 to 2.24.
+  - **Q8_0's prompt tile is the slowest.** Its block body is `k_gemv_q8_0`'s
+    lane mapping (4 elements a lane a step, one shared float at a time,
+    2-byte weight loads), which every twin column must reproduce bit for bit.
+    Loading a step ahead did not shorten it. A faster tile needs a new mapping
+    for the GEMV and its twins together, which moves Q8_0's bits.
+  - Gates, on a CUDA host: `test-inkling2-cuda` (i) (each type against
+    float64 sums) and (ae) (the twins against per-column launches, with Q8_0
+    over every staging path).
+- **Inkling 2 Mini's resident decode step.** On the Inkling CUDA route a decode
+  step runs as one resident program when the file can run it. That needs
+  every weight on the device, the head included. The expert stacks must be
+  NVFP4 or BF16 (the bounded expert kernels' types, `k_mvseg_nvfp4_n` and
+  `k_mvseg_bf16_n`), the router F32 and the loop gates quantized. Otherwise
+  the per-op route runs. The step is on by default.
+  - **Paired against the per-op route** on an all-NVFP4-expert file (NVFP4
+    expert stacks, Q8_0 dense tensors, an IQ3_XXS head): decode is 11.5%
+    faster on a 24 GB sm_120 slice and 1.3% slower on a 16 GB sm_120 card.
+  - **The default stays on.** No file we ship takes the step on a 16 GB card.
+  - `RUNNER_INKLING2_CUDA_TEST_NO_STEP=1` (test-only) keeps the per-op route.
 - **MoE families on the tensor cores (moe-tc) and grouped (moe-grouped).**
   qwen3moe and gpt-oss run their dense projections through the tensor-core
   GEMM (and TC2 on 8.0+), and qwen3moe's prefill groups a tile's columns by
