@@ -384,10 +384,12 @@ static double core_case(int hd, int global, int window, int R, const int *chunks
 // body's rows). One column stays on the decode body's per-column launch, so a decode step (T = 1) is unchanged; the
 // bounded body (the resident step's) keeps 16.
 #define INK2_TEST_SEGT_MIN 2
-// a stack row's bytes: NVFP4 36 a 64-value block, IQ3_XXS 98 a 256, IQ3_S 110 a 256, IQ4_NL 18 a 32, BF16 2 a value
+// a stack row's bytes: NVFP4 36 a 64-value block, BF16 2 a value, the IQ types by their block (IQ3_XXS 98 a 256,
+// IQ3_S 110 a 256, IQ4_NL 18 a 32, IQ4_XS 136 a 256)
 static size_t ei_rb(int type, int n) {
-    return type == T_NVFP4 ? (size_t)n / 64 * 36 : type == T_IQ3_XXS ? (size_t)n / 256 * 98
-         : type == T_IQ3_S ? (size_t)n / 256 * 110 : type == T_IQ4_NL ? (size_t)n / 32 * 18 : (size_t)n * 2;
+    if (type == T_IQ3_XXS || type == T_IQ3_S || type == T_IQ4_NL || type == T_IQ4_XS)
+        return (size_t)n / (size_t)ggml_block_size(type) * (size_t)ggml_type_size(type);
+    return type == T_NVFP4 ? (size_t)n / 64 * 36 : (size_t)n * 2;
 }
 // R4.48.47 stage C: the two stacks' types apart (A0's mix: IQ3_XXS gate_up, NVFP4 down); type13 == type2 as before
 static long exp_identity2(int type13, int type2, int H, int F, int E, int T, int used, int all, int none, long *nval);
@@ -416,7 +418,7 @@ static long exp_identity2(int type13, int type2, int H, int F, int E, int T, int
             for (size_t i = 0; i < rows * rb; i++) w[i] = (unsigned char)RNDU();
             for (size_t r = 0; r < rows; r++)   // scale bytes in a sane range (no NaN code 0x7F)
                 for (size_t b = 0; b < rb; b += 36) for (int k = 0; k < 4; k++) w[r * rb + b + k] = (unsigned char)(0x30 + RNDU() % 16);
-        } else if (ty == T_IQ3_XXS || ty == T_IQ3_S || ty == T_IQ4_NL) {   // random codes (and signs, scales); d near 0.01
+        } else if (ty == T_IQ3_XXS || ty == T_IQ3_S || ty == T_IQ4_NL || ty == T_IQ4_XS) {   // random codes and scales; d near 0.01
             const size_t bs = (size_t)ggml_type_size(ty);
             for (size_t i = 0; i < rows * rb; i++) w[i] = (unsigned char)RNDU();
             for (size_t r = 0; r < rows; r++)
@@ -1268,6 +1270,8 @@ int main(int argc, char **argv) {
             { T_IQ3_S, "IQ3_S", 1.0f },
             // R4.48.39 stage 2, experts (2): IQ4_NL, its decode body k_mv_iq4_nl
             { T_IQ4_NL, "IQ4_NL", 1.0f },
+            // R4.48.39 stage 2, experts (3): IQ4_XS, the house's GEMV k_gemv_iq4_xs (qs_fill's rows)
+            { T_IQ4_XS, "IQ4_XS", 1.0f },
         };
         uint32_t seed = 12345u;
 #define RND() (seed = seed * 1664525u + 1013904223u, seed >> 8)
@@ -1309,7 +1313,7 @@ int main(int argc, char **argv) {
                 else if (type == T_IQ3_XXS || type == T_IQ3_S || type == T_IQ4_NL)   // d = 0.01 at each block's start
                     for (size_t b = 0; b < rb; b += ggml_type_size(type)) { row[b] = 0x1f; row[b + 1] = 0x21; }
             }
-            if (w && (type == T_Q4_K || type == T_Q5_K || type == T_Q6_K)) qs_fill(type, w, NR, rb, &seed);
+            if (w && (type == T_Q4_K || type == T_Q5_K || type == T_Q6_K || type == T_IQ4_XS)) qs_fill(type, w, NR, rb, &seed);
             double ref[NT * NO], top = 0;
             float dq[NI], y[NT * NO];
             for (int o = 0; w && o < NO; o++) {
@@ -1464,7 +1468,7 @@ int main(int argc, char **argv) {
     // community file's) on the device's expert body against float64 sums over dequant_row's decode, each product's
     // factor after its dot as the host route applies it. Dense random x. T = 1 (a decode step: one column an expert)
     // and T = 6 (a prompt: experts of up to 6 columns, which must not take the unscaled IQ3_XXS tile). IQ3_S the same
-    static const int sq_types[] = { T_IQ3_XXS, T_IQ3_S, T_IQ4_NL };
+    static const int sq_types[] = { T_IQ3_XXS, T_IQ3_S, T_IQ4_NL, T_IQ4_XS };
     for (size_t sq = 0; sq < sizeof sq_types / sizeof *sq_types; sq++) {
         const int sty = sq_types[sq];
         const size_t sbs = (size_t)ggml_type_size(sty);
@@ -1538,7 +1542,7 @@ int main(int argc, char **argv) {
             }
             CHECK(ran && n_nonfinite(out, T * SH) == 0 && worst <= 1e-4, "(k) a scaled %s expert stack on the "
                   "device at T = %d: %s, within %.2e of the float64 sums (each factor after its dot) at its worst "
-                  "position, want <= 1e-4", sty == T_IQ4_NL ? "IQ4_NL" : sty == T_IQ3_S ? "IQ3_S" : "IQ3_XXS", T, ran ? "ran" : "did not run", worst);
+                  "position, want <= 1e-4", ggml_type_name(sty), T, ran ? "ran" : "did not run", worst);
         }
         // The advisor's condition: the stack's PROMPT rows equal its DECODE rows bit for bit, and a prompt takes no
         // tile. A prompt of STM positions (experts 0 and 1 at every one: STM columns each, past the tile threshold)
@@ -1572,7 +1576,7 @@ int main(int argc, char **argv) {
             }
             CHECK(ran && nd == 0 && ntiled == 0, "(k) a scaled %s stack's prompt rows (T = %d) against its decode "
                   "rows (T = 1 a position): %s, %ld of %d values differ in their bits (want 0); %ld tiled launches "
-                  "(want 0: no tile of this type takes factors)", sty == T_IQ4_NL ? "IQ4_NL" : sty == T_IQ3_S ? "IQ3_S" : "IQ3_XXS", STM, ran ? "ran" : "did not run", nd, STM * SH, ntiled);
+                  "(want 0: no tile of this type takes factors)", ggml_type_name(sty), STM, ran ? "ran" : "did not run", nd, STM * SH, ntiled);
         }
         gpu_ink2_free(h);
         free(w13); free(w2);
@@ -2298,6 +2302,11 @@ int main(int argc, char **argv) {
             { "IQ4_NL, 20 positions, 4 of 8 each plus expert 1 at every position", T_IQ4_NL, 512, 256, 8, 20, 4, 1, -1 },
             { "IQ4_NL at the real widths (2304 -> 1152), one position, 8 of 16 experts", T_IQ4_NL, 2304, 1152, 16, 1, 8,
               -1, -1 },
+            // R4.48.39 stage 2, experts (3): IQ4_XS stacks (k_mvseg_iq4_xs, k_gemv_iq4_xs's twin), per column
+            { "IQ4_XS, 6 positions, 2 of 8 each", T_IQ4_XS, 512, 256, 8, 6, 2, -1, -1 },
+            { "IQ4_XS, 20 positions, 4 of 8 each plus expert 1 at every position", T_IQ4_XS, 512, 256, 8, 20, 4, 1, -1 },
+            { "IQ4_XS at gate_up's real width (H 2304; F 1280, as 1,152 is no IQ4_XS row), one position, 8 of 16",
+              T_IQ4_XS, 2304, 1280, 16, 1, 8, -1, -1 },
         };
         for (size_t k = 0; k < sizeof xc / sizeof *xc; k++) {
             long nv = 0;
@@ -2614,7 +2623,8 @@ int main(int argc, char **argv) {
         // dispatch a call, every column the decode GEMV k_gemv_q8_0's bits), and one column (a decode step) as that GEMV
         static const int Tq[] = { 1, 2, 5, 9, 16, 17, 48 };
         static const struct { int type; const char *name; } dq[] = { { T_Q8_0, "Q8_0" }, { T_Q4_K, "Q4_K" },
-                                                                    { T_Q5_K, "Q5_K" }, { T_Q6_K, "Q6_K" } };
+                                                                    { T_Q5_K, "Q5_K" }, { T_Q6_K, "Q6_K" },
+                                                                    { T_IQ4_XS, "IQ4_XS" } };
         for (size_t u = 0; u < sizeof dq / sizeof *dq; u++)
             for (size_t k = 0; k < sizeof Tq / sizeof *Tq; k++) {
                 long nv = 0;
