@@ -1194,11 +1194,12 @@ static void quantize_row_iq3_xxs(const float *x, uint8_t *dst, int n, const floa
 // ---------------------------------- importance-weighted rows (R4.7.2, R4.34.3)
 // ggml's make_qx_quants with explicit weights (rmse_type 1 and a quant_weights
 // array): the scale that minimises the WEIGHTED squared error over the
-// nearest-integer levels, searched at nineteen candidate scales. For Q3_K
-// and Q4_0 the weight of column i is qw[i] * sqrt(sigma2 + x[i]^2),
+// nearest-integer levels, searched at nineteen candidate scales. For Q3_K,
+// Q4_0 and Q5_0 the weight of column i is qw[i] * sqrt(sigma2 + x[i]^2),
 // so a column the calibration text drives hard keeps its precision at the
-// expense of one it barely uses. Ported from ggml's quantize_row_q3_K_impl
-// and quantize_row_q4_0_impl (MIT, The ggml authors; see NOTICE); without an
+// expense of one it barely uses. Ported from ggml's quantize_row_q3_K_impl,
+// quantize_row_q4_0_impl and quantize_row_q5_0_impl (MIT, The ggml authors;
+// see NOTICE); without an
 // imatrix nothing here runs and the reference writers above emit their usual
 // bytes.
 static float make_qx_quants_w(int n, int nmax, const float *x, int8_t *L,
@@ -1313,6 +1314,32 @@ static void quantize_row_q4_0_w(const float *x, uint8_t *dst, int n, const float
         for (int j = 0; j < 32; j++) weight[j] = wb[j] * sqrtf(sigma2 + xb[j] * xb[j]);
         b->d = f32_to_f16(make_qx_quants_w(32, 8, xb, L, weight));
         for (int j = 0; j < 16; j++) b->qs[j] = (uint8_t)(L[j] | (L[j + 16] << 4));
+    }
+}
+
+// R4.48.51: ggml's quantize_row_q5_0_impl. Q4_0's weighted search at 5-bit
+// levels (nmax 16, L in [0, 31]), packed as quantize_row_q5_0 packs: the low
+// nibbles in qs, the fifth bits in qh. This is the writer of the Q4_K
+// target's fallback on a row 256 does not divide.
+static void quantize_row_q5_0_w(const float *x, uint8_t *dst, int n, const float *qw) {
+    wblock_q5_0 *b = (wblock_q5_0 *)dst;
+    float sumx2 = 0.0f;
+    for (int j = 0; j < n; j++) sumx2 += x[j] * x[j];
+    float sigma2 = sumx2 / (float)n;
+    for (int ib = 0; ib < n / 32; ib++, b++) {
+        const float *xb = x + 32 * ib, *wb = qw + 32 * ib;
+        float weight[32];
+        int8_t L[32];
+        for (int j = 0; j < 32; j++) weight[j] = wb[j] * sqrtf(sigma2 + xb[j] * xb[j]);
+        b->d = f32_to_f16(make_qx_quants_w(32, 16, xb, L, weight));
+        uint32_t qh = 0;
+        for (int j = 0; j < 16; j++) {
+            const uint8_t q0 = (uint8_t)L[j], q1 = (uint8_t)L[j + 16];
+            b->qs[j] = (uint8_t)((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+            qh |= (uint32_t)((q0 & 0x10) >> 4) << j;
+            qh |= (uint32_t)((q1 & 0x10) >> 4) << (j + 16);
+        }
+        memcpy(b->qh, &qh, sizeof qh);
     }
 }
 
@@ -1537,7 +1564,7 @@ static bool quantize_row_writable(int type) {
 // The types an importance matrix shapes; every other type is written as
 // without one.
 static bool imatrix_weighted_type(int type) {
-    return type == T_Q3_K || type == T_Q4_0 || type == T_Q5_1 ||
+    return type == T_Q3_K || type == T_Q4_0 || type == T_Q5_0 || type == T_Q5_1 ||
            type == T_Q4_K || type == T_Q5_K || type == T_Q6_K ||
            type == T_IQ3_XXS || type == T_IQ4_NL;
 }
@@ -1547,6 +1574,7 @@ static void quantize_row_any_w(int type, const float *rowf, uint8_t *rowq, int n
                                const float *qw) {
     if (qw && type == T_Q3_K) quantize_row_q3_K_w(rowf, rowq, n, qw);
     else if (qw && type == T_Q4_0) quantize_row_q4_0_w(rowf, rowq, n, qw);
+    else if (qw && type == T_Q5_0) quantize_row_q5_0_w(rowf, rowq, n, qw);
     else if (qw && type == T_Q5_1) quantize_row_q5_1_w(rowf, rowq, n, qw);
     else if (qw && type == T_Q4_K) quantize_row_q4_K_w(rowf, rowq, n, qw);
     else if (qw && type == T_Q5_K) quantize_row_q5_K_w(rowf, rowq, n, qw);
@@ -2817,6 +2845,12 @@ const char *quantize_imatrix_type_names(void) {
             }
             if (!bar) break;
             p = bar + 1;
+        }
+        // R4.48.51: a weighted type that is no --quant target, only a fallback (width_fallback): Q5_0, the Q4_K
+        // target's on a row 256 does not divide
+        if (imatrix_weighted_type(T_Q5_0)) {
+            int w = snprintf(buf + n, sizeof buf - n, ", and q5_0 (q4_k's fallback)");
+            if (w > 0 && (size_t)w < sizeof buf - n) n += (size_t)w;
         }
     }
     return buf;

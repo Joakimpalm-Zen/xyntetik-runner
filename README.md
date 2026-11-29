@@ -230,7 +230,8 @@ how far it drifted from the publisher's model, and writes the numbers into the f
 
 **How.** One command, from a parent file and a target size:
 
-`--imatrix` calibrates rounding for `q3_k`, `q4_0`, `q4_k`, `q5_k`, `q6_k`, `q5_1` and `iq4_nl`
+`--imatrix` calibrates rounding for `q3_k`, `q4_0`, `q4_k`, `q5_k`, `q6_k`, `q5_1`, `iq3_xxs` and `iq4_nl`, and for the
+`q5_0` a `q4_k` target falls back to on a row 256 does not divide,
 using ggml's type-specific weighted writers. The five added formats match pinned ggml bytes on a real tensor
 slice and deterministic boundary rows; [the fixture records the inputs and reference build](tests/fixtures/quant-golden/README.md).
 
