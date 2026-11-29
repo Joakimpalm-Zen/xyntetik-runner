@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from inkling2_tiny import (FULL, H, HD, K, LOOP_END, LOOP_START, N_BLOCK, NKV, PASSES, T_IQ4_NL, WIN,  # noqa: E402
+from inkling2_tiny import (FULL, H, HD, K, LOOP_END, LOOP_START, N_BLOCK, NKV, PASSES, T_BF16, T_IQ4_NL, WIN,  # noqa: E402
                           _kvs, _tensors, _write)
 
 # 48 byte tokens: six windows of 8, so the sliding buffers slide
@@ -539,6 +539,64 @@ def test_the_cuda_fit_names_the_weights_left_on_the_host(runner_bin, tiny, tmp_p
     ctl = fit(tiny)
     assert re.search(r"device\s+CUDA route: every weight on the device", ctl), ctl
     assert "host weights" not in ctl and "run on the host" not in ctl, ctl
+
+
+
+def test_the_cuda_reports_agree_on_host_staged_stacks(runner_bin, tiny, tmp_path):
+    """R4.48.52, on a CUDA host: a stack the device does not take stays on the host (view_wanted): a scaled stack in a
+    type other than NVFP4 (drofn's 16 GB file: IQ3_XXS and IQ3_S stacks with their .scale), or a type the CUDA route has
+    no product for (IQ4_NL). The load line counted them, but the route said placed=W, exp=on and experts_on_host 0, and
+    the fit gave every one of them the type reason. Now every report agrees with the load line:
+    - backend_detail: placed=P (part of the product weights on the host) and exp=part (some layers' expert bodies on
+      the device) or exp=off (none);
+    - experts_on_host: the layers whose expert body runs on the host (a stack of the pair on the host);
+    - --info fit: the counts and types as before, never "every weight on the device", the factor named as the reason.
+    Live control: the tiny file (NVFP4 stacks, all on the device) keeps placed=W, exp=on and experts_on_host 0."""
+    import os
+    env = dict(os.environ, RUNNER_INKLING2_CUDA="1")
+    env.pop("RUNNER_INKLING2_ROUTE", None)
+
+    def fit(model):
+        return subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "auto", "-c", str(CTX), "-b", "8", "--kv", "q8",
+                               "--info", "fit"], capture_output=True, encoding="utf-8", errors="replace", env=env,
+                              timeout=600).stdout
+
+    def route(model):
+        r = subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "auto", "-c", str(CTX), "-b", "8", "--kv", "q8",
+                            "-t", "2", "--bench-json", "-p", "hello world test", "-n", "2"], capture_output=True,
+                           encoding="utf-8", errors="replace", env=env, timeout=600)
+        assert r.returncode == 0, r.stderr[-2000:]
+        return json.loads(r.stdout)["route"], r.stderr
+
+    ctl = fit(tiny)
+    if "CUDA route:" not in ctl:
+        pytest.skip("no CUDA device here: the device placement is a CUDA host's")
+    rc, _ = route(tiny)
+    assert rc["experts_on_host"] == 0 and "placed=W" in rc["backend_detail"], rc
+    assert "exp=on" in rc["backend_detail"], rc
+
+    # one layer's pair BF16 with its .scale: a type the expert body runs, but a factor only NVFP4's kernel applies
+    ts = _tensors(scaled_bf16_layer=0)
+    scaled = [d for n, _, ty, d in ts if ty == T_BF16 and "_exps." in n]
+    assert len(scaled) == 2
+    sfile = _write(tmp_path / "scaled-bf16.gguf", _kvs(), ts)
+    out = fit(sfile)
+    m = re.search(r"device\s+CUDA route: (\d+) of (\d+) product weight bytes on the device; 2 tensors "
+                  r"\(types BF16\) run on the host", out)
+    assert m and int(m.group(2)) - int(m.group(1)) == sum(len(d) for d in scaled), out
+    assert "every weight on the device" not in out, out
+    assert re.search(r"host weights\s+[0-9.]+ GiB \(\d+ bytes: 2 tensors [^\n]*per-expert factor", out), out
+    assert re.search(r"dev verdict\s+FITS; 2 expert stack tensors run on the host \(BF16\)", out), out
+    rs, err = route(sfile)
+    assert re.search(r"inkling2_loop: the weights on CUDA .*; 2 tensors \(BF16\) stay on the host", err), err[-2000:]
+    assert rs["experts_on_host"] == 1, rs
+    assert "placed=P" in rs["backend_detail"] and "exp=part" in rs["backend_detail"], rs
+
+    # every stack on the host for its type (IQ4_NL): no layer's expert body on the device
+    hfile = _write(tmp_path / "iq4nl-route.gguf", _kvs(), _tensors(iq4nl_experts=True))
+    rh, _ = route(hfile)
+    assert rh["experts_on_host"] == N_BLOCK, rh
+    assert "placed=P" in rh["backend_detail"] and "exp=off" in rh["backend_detail"], rh
 
 
 def _serve_banner(runner_bin, model, tmp_path, env, *extra):

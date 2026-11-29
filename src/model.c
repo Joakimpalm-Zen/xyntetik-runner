@@ -8739,7 +8739,8 @@ static void route_collect(const model_t *m, route_facts *r) {
         r->moe_layers = m->n_expert > 0 ? r->n_layer : 0;
         char placed = 0;
         const bool ink_cuda = model_inkling2_cuda_placement(m, &placed, NULL, NULL);
-        r->moe_host = (ink_cuda && placed == 'M') ? r->moe_layers : 0;
+        // R4.48.52: the layers whose expert body runs on the host, also those a stack left on the host makes so
+        r->moe_host = ink_cuda && r->moe_layers ? model_inkling2_cuda_host_layers(m) : 0;
         r->moe_hot = 0;
         r->detail = ink_cuda ? model_inkling2_route_detail(m) : "";
         snprintf(r->act, sizeof r->act, "%s", model_inkling2_act8(m) ? "int8" : "f32");
