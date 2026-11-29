@@ -552,8 +552,34 @@ done:
 // columns) against every column its own batch-1 launch (TEST-ONLY gpu_ink2_test_mv_ref), bit for bit; random weights
 // (BF16: exponents kept sane; NVFP4: random codes, scale bytes in a sane range, the factor 0.75) and dense random x.
 // *nval the values compared; returns the values whose bits differ, -1 if a call did not run.
+// R4.48.39 stage 2: a product's row bytes in any type the route takes (a block type's blocks; BF16 2 bytes a value)
+static size_t qs_row_bytes(int type, int n) {
+    return type == T_BF16 ? (size_t)n * 2 : (size_t)n / (size_t)ggml_block_size(type) * (size_t)ggml_type_size(type);
+}
+// R4.48.39 stage 2: a block-quantized tensor of `rows` rows of rb bytes. Random code bytes; each f16 scale (d, and Q4_K /
+// Q5_K's dmin) positive and finite, from 2^-7 to 2^-5. Every 7th block from the k-th is a boundary: (0) its scales 0,
+// the zero block; (1) every other byte 0x00; (2) every other byte 0xFF (the K-quants' 6-bit scales at their top code).
+static void qs_fill(int type, unsigned char *w, size_t rows, size_t rb, uint32_t *seed) {
+    int at[2] = { 0, -1 };   // the f16 scales' byte offsets in a block: d first for Q8_0
+    if (type == T_Q4_K || type == T_Q5_K) at[1] = 2;
+    if (type == T_Q6_K) at[0] = 208;   // Q6_K's d is its last two bytes
+    const size_t bs = (size_t)ggml_type_size(type);
+    for (size_t i = 0; i < rows * rb; i++) { *seed = *seed * 1664525u + 1013904223u; w[i] = (unsigned char)(*seed >> 8); }
+    size_t kb = 0;
+    for (size_t r = 0; r < rows; r++)
+        for (size_t b = 0; b + bs <= rb; b += bs, kb++) {
+            unsigned char *blk = w + r * rb + b;
+            const int kind = (int)(kb % 7);
+            if (kind == 1 || kind == 2) memset(blk, kind == 1 ? 0x00 : 0xFF, bs);
+            for (int k = 0; k < 2; k++) {
+                if (at[k] < 0) continue;
+                if (kind == 0) blk[at[k]] = blk[at[k] + 1] = 0;
+                else blk[at[k] + 1] = (unsigned char)(0x20 + blk[at[k] + 1] % 8);
+            }
+        }
+}
 static long lin_identity(int type, int n_in, int n_out, int T, long *nval) {
-    const size_t rb = type == T_NVFP4 ? (size_t)n_in / 64 * 36 : (size_t)n_in * 2;
+    const size_t rb = type == T_NVFP4 ? (size_t)n_in / 64 * 36 : qs_row_bytes(type, n_in);
     unsigned char *w = malloc(rb * (size_t)n_out);
     float *x = malloc(sizeof(float) * (size_t)T * n_in), *y1 = malloc(sizeof(float) * (size_t)T * n_out);
     float *y2 = malloc(sizeof(float) * (size_t)T * n_out);
@@ -567,6 +593,8 @@ static long lin_identity(int type, int n_in, int n_out, int T, long *nval) {
             for (size_t r = 0; r < (size_t)n_out; r++)
                 for (size_t b = 0; b < rb; b += 36)
                     for (int k = 0; k < 4; k++) { seed = seed * 1664525u + 1013904223u; w[r * rb + b + k] = (unsigned char)(0x30 + (seed >> 28)); }
+        } else if (type != T_BF16) {   // R4.48.39 stage 2: Q8_0 and the K rungs, sane scales and boundary blocks
+            qs_fill(type, w, (size_t)n_out, rb, &seed);
         } else {
             for (size_t i = 0; i < (size_t)n_in * n_out; i++) {
                 seed = seed * 1664525u + 1013904223u;
@@ -1232,6 +1260,8 @@ int main(int argc, char **argv) {
         const struct { int type; const char *name; float scale; } ty[] = {
             { T_F32, "F32", 1.0f }, { T_BF16, "BF16", 1.0f }, { T_Q8_0, "Q8_0", 1.0f }, { T_NVFP4, "NVFP4", 1.0f },
             { T_NVFP4, "NVFP4 factor 0.75", 0.75f }, { T_IQ3_XXS, "IQ3_XXS", 1.0f },
+            // R4.48.39 stage 2: the K rungs as dense products (qs_fill's rows: sane scales and its boundary blocks)
+            { T_Q4_K, "Q4_K", 1.0f }, { T_Q5_K, "Q5_K", 1.0f }, { T_Q6_K, "Q6_K", 1.0f },
         };
         uint32_t seed = 12345u;
 #define RND() (seed = seed * 1664525u + 1013904223u, seed >> 8)
@@ -1239,6 +1269,18 @@ int main(int argc, char **argv) {
         for (int i = 0; i < NT * NI; i++) x[i] = (float)((int)(RND() % 2001u) - 1000) / 1000.0f;
         gpu_ink2 *h = gpu_ink2_bind();
         CHECK(h && !gpu_ink2_runs(h, T_F16), "(i) a handle binds, and its products take no F16 (the F16 file's premise)");
+        // R4.48.39 stage 2: a K rung runs as a dense product, never as an expert stack (no segmented kernel), so
+        // dev_wanted keeps a stack of it on the host
+        CHECK(h && gpu_ink2_runs(h, T_Q4_K) && !gpu_ink2_seg_runs(h, T_Q4_K) && gpu_ink2_seg_runs(h, T_Q8_0),
+              "(i) Q4_K runs as a dense product (%d) and not as an expert stack (%d); a Q8_0 stack does (%d)",
+              h ? gpu_ink2_runs(h, T_Q4_K) : -1, h ? gpu_ink2_seg_runs(h, T_Q4_K) : -1,
+              h ? gpu_ink2_seg_runs(h, T_Q8_0) : -1);
+        CHECK(h && gpu_ink2_runs(h, T_Q5_K) && !gpu_ink2_seg_runs(h, T_Q5_K),
+              "(i) Q5_K runs as a dense product (%d) and not as an expert stack (%d)", h ? gpu_ink2_runs(h, T_Q5_K) : -1,
+              h ? gpu_ink2_seg_runs(h, T_Q5_K) : -1);
+        CHECK(h && gpu_ink2_runs(h, T_Q6_K) && !gpu_ink2_seg_runs(h, T_Q6_K),
+              "(i) Q6_K runs as a dense product (%d) and not as an expert stack (%d)", h ? gpu_ink2_runs(h, T_Q6_K) : -1,
+              h ? gpu_ink2_seg_runs(h, T_Q6_K) : -1);
         for (size_t k = 0; h && k < sizeof ty / sizeof *ty; k++) {
             const int type = ty[k].type;
             const size_t rb = (size_t)NI / (size_t)ggml_block_size(type) * ggml_type_size(type);
@@ -1258,9 +1300,10 @@ int main(int argc, char **argv) {
                     for (size_t b = 0; b < rb; b += 34) { row[b] = 0x1f; row[b + 1] = 0x21; }   // d = f16 0x211f (0.01)
                 else if (type == T_NVFP4)
                     for (size_t b = 0; b < rb; b += 36) memset(row + b, 0x30, 4);   // each sub-block's UE4M3 scale 0.5
-                else
+                else if (type == T_IQ3_XXS)
                     for (size_t b = 0; b < rb; b += 98) { row[b] = 0x1f; row[b + 1] = 0x21; }   // d = 0.01
             }
+            if (w && (type == T_Q4_K || type == T_Q5_K || type == T_Q6_K)) qs_fill(type, w, NR, rb, &seed);
             double ref[NT * NO], top = 0;
             float dq[NI], y[NT * NO];
             for (int o = 0; w && o < NO; o++) {
@@ -2433,6 +2476,33 @@ int main(int argc, char **argv) {
                 CHECK(d == 0 && nv > 0 && g_obs.nb == want && g_obs.caps[0] >= xw, "(ae) a %s product at %d columns: %ld "
                       "batched dispatches (want %ld), its x buffer %zu bytes (want >= %zu, %d columns + 16)", ty[u].name,
                       Ts[k], g_obs.nb, want, g_obs.caps[0], xw, Ts[k]);
+            }
+        // R4.48.39 stage 2, red first: a Q8_0 dense product runs as mainstream's GEMVB tiles from 2 columns (one batched
+        // dispatch a call, every column the decode GEMV k_gemv_q8_0's bits), and one column (a decode step) as that GEMV
+        static const int Tq[] = { 1, 2, 5, 9, 16, 17, 48 };
+        static const struct { int type; const char *name; } dq[] = { { T_Q8_0, "Q8_0" }, { T_Q4_K, "Q4_K" },
+                                                                    { T_Q5_K, "Q5_K" }, { T_Q6_K, "Q6_K" } };
+        for (size_t u = 0; u < sizeof dq / sizeof *dq; u++)
+            for (size_t k = 0; k < sizeof Tq / sizeof *Tq; k++) {
+                long nv = 0;
+                const long d = lin_identity(dq[u].type, 2304, 3072, Tq[k], &nv);
+                const long want = Tq[k] >= 2;
+                CHECK(d == 0 && nv > 0 && g_obs.nb == want, "(ae) a %s dense product (2304 -> 3072) at %d columns: %ld "
+                      "of %ld values differ from the per-column launches' (want 0); %ld batched dispatches (want %ld)",
+                      dq[u].name, Tq[k], d, nv, g_obs.nb, want);
+            }
+        // R4.48.39 stage 2, the Q8_0 twins' load pipeline: a guard, green on the twin before it (a speed change has
+        // no red). The shapes every staging and trip path takes: the loop gates' 64-wide rows (2 blocks, the per-lane
+        // tail only), 11 blocks (two trips and a 3-block tail inside a partial chunk), 33 blocks (a 1-block tail after
+        // full chunks at every width's stage), ctrl_down's 4608 -> 64 (18 to 9 full chunks, 4 row blocks)
+        static const struct { int n_in, n_out; } q8s[] = { { 64, 2304 }, { 352, 384 }, { 1056, 1024 }, { 4608, 64 } };
+        for (size_t u = 0; u < sizeof q8s / sizeof *q8s; u++)
+            for (size_t k = 0; k < sizeof Tq / sizeof *Tq; k++) {
+                long nv = 0;
+                const long d = lin_identity(T_Q8_0, q8s[u].n_in, q8s[u].n_out, Tq[k], &nv);
+                CHECK(d == 0 && nv > 0 && g_obs.nb == (Tq[k] >= 2), "(ae) a Q8_0 dense product (%d -> %d) at %d "
+                      "columns: %ld of %ld values differ from the per-column launches' (want 0)", q8s[u].n_in,
+                      q8s[u].n_out, Tq[k], d, nv);
             }
         static const struct { int type, n_in, n_out, T; const char *what; } wc[] = {
             { T_BF16, 2304, 3072, 17, "BF16 at q_proj's widths (2304 -> 3072), 17 columns (a tile of 16 and one of 1)" },
