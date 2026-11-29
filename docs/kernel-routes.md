@@ -332,6 +332,9 @@ Around the matvec:
     the house's IQ3_S decode body) or, scaled, `k_mvseg_iq3_s_s`, a column at
     a time. IQ3_S has no Inkling tile. A dense IQ3_S product runs
     `k_mv_iq3_s` a column at a time.
+  - IQ4_NL the same way: `k_mvseg_iq4_nl` (the segmented twin of
+    `k_mv_iq4_nl`, a lane a 32-value block), `k_mvseg_iq4_nl_s` scaled, and
+    `k_mv_iq4_nl` for a dense product. IQ4_NL holds the 1,152-wide down rows.
   - Gate: `test-inkling2-cuda` (k), a scaled IQ3_XXS stack against float64
     sums at T = 1 and T = 6.
 - **Inkling 2 Mini's resident decode step.** On the Inkling CUDA route a decode

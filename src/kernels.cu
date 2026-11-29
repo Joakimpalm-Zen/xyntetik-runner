@@ -5570,6 +5570,72 @@ extern "C" __global__ void k_mvseg_iq3_s_s(MVSEG_PARAMS, const float *esc) {
     MVSEG_HEAD;
     IQ_LANE_MV1_X(iq3s_lane_n, 110, * sc_)
 }
+// R4.48.39 stage 2, experts (2): IQ4_NL stacks. The segmented twin of k_mv_iq4_nl (the house's IQ4_NL decode body, a
+// lane a 32-value block with the column staged), VERBATIM after MVSEG_HEAD; and its scaled twin, each row's warp sum
+// times its expert's factor, as k_mvseg_nvfp4
+extern "C" __global__ void k_mvseg_iq4_nl(MVSEG_PARAMS) {
+    MVSEG_HEAD;
+    LANE_DENSE_HEAD(32)
+    int nb = a.n_in / 32;
+    const uchar *rw = wb + a.w_off + (ulong64)(live ? row : 0) * nb * 18;
+    float s = 0;
+    for (int b0 = 0; b0 < nb; b0 += 32) {
+        int nblk = nb - b0 < 32 ? nb - b0 : 32;
+        LANE_STAGE_XN(xsm, x, b0, nblk, 32)
+        __syncthreads();
+        if (live && (int)lane < nblk) {
+            int b = b0 + (int)lane;
+            const float *xs_ = xsm + lane * (32 + 1);
+            const uchar *blk = rw + (ulong64)b * 18;
+            float d = f16f(blk);
+            const uchar *q = blk + 2;
+            const float *xp = xs_;
+            float t = 0;
+            for (int j = 0; j < 16; j++) {
+                t += (float)kv_iq4[q[j] & 0xF] * xp[j];
+                t += (float)kv_iq4[q[j] >> 4]  * xp[j + 16];
+            }
+            s += d * t;
+        }
+        __syncthreads();
+    }
+    if (live) {
+        s = warp_sum(s);
+        if (lane == 0) y[row] = a.has_bias ? s + bias[row] : s;
+    }
+}
+extern "C" __global__ void k_mvseg_iq4_nl_s(MVSEG_PARAMS, const float *esc) {
+    const float sc_ = esc[ex[j0 + (int)blockIdx.y]];
+    MVSEG_HEAD;
+    LANE_DENSE_HEAD(32)
+    int nb = a.n_in / 32;
+    const uchar *rw = wb + a.w_off + (ulong64)(live ? row : 0) * nb * 18;
+    float s = 0;
+    for (int b0 = 0; b0 < nb; b0 += 32) {
+        int nblk = nb - b0 < 32 ? nb - b0 : 32;
+        LANE_STAGE_XN(xsm, x, b0, nblk, 32)
+        __syncthreads();
+        if (live && (int)lane < nblk) {
+            int b = b0 + (int)lane;
+            const float *xs_ = xsm + lane * (32 + 1);
+            const uchar *blk = rw + (ulong64)b * 18;
+            float d = f16f(blk);
+            const uchar *q = blk + 2;
+            const float *xp = xs_;
+            float t = 0;
+            for (int j = 0; j < 16; j++) {
+                t += (float)kv_iq4[q[j] & 0xF] * xp[j];
+                t += (float)kv_iq4[q[j] >> 4]  * xp[j + 16];
+            }
+            s += d * t;
+        }
+        __syncthreads();
+    }
+    if (live) {
+        s = warp_sum(s) * sc_;
+        if (lane == 0) y[row] = a.has_bias ? s + bias[row] : s;
+    }
+}
 extern "C" __global__ void k_mvseg_nvfp4(MVSEG_PARAMS, const float *esc) {
     MVSEG_HEAD;
     const float scale = esc ? esc[ex[j0 + (int)blockIdx.y]] : 1.0f;
