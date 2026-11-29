@@ -338,6 +338,16 @@ Around the matvec:
   - IQ4_XS: `k_mvseg_iq4_xs` (the segmented twin of the house's GEMV
     `k_gemv_iq4_xs`) and `k_mvseg_iq4_xs_s` scaled. A dense IQ4_XS product
     runs that GEMV and its twins `k_gemvb_iq4_xs_x4` / `x8` / `x16`.
+  - **Measured** on a 16 GB sm_120 desktop card, decoding a re-rounded
+    community file at 64K (5 paired runs): `k_mvseg_iq3_xxs_s` 195 GB/s,
+    `k_mvseg_iq3_s_s` 201, `k_mvseg_iq4_xs` 331 and `k_mvseg_iq4_nl` 152,
+    beside `k_mvseg_nvfp4` at 155. With every weight of that file on the
+    device, decode is 1.30x main's (29.84 against 22.87 tok/s) and 0.511x
+    llama.cpp's at the same context.
+  - **A prompt reads these stacks a column at a time.** No Inkling tile takes
+    factors, so a scaled stack never goes through a tile. A test pins it: a
+    scaled stack's prompt rows (T = 6) must equal its decode rows bit for bit,
+    with 0 tiled launches, on the expert body and on the device-routed body.
   - Gate: `test-inkling2-cuda` (k), a scaled IQ3_XXS stack against float64
     sums at T = 1 and T = 6.
 - **Inkling 2 Mini's resident decode step.** On the Inkling CUDA route a decode
@@ -348,7 +358,8 @@ Around the matvec:
   the per-op route runs. The step is on by default.
   - **Paired against the per-op route** on an all-NVFP4-expert file (NVFP4
     expert stacks, Q8_0 dense tensors, an IQ3_XXS head): decode is 11.5%
-    faster on a 24 GB sm_120 slice and 1.3% slower on a 16 GB sm_120 card.
+    faster on a 24 GB sm_120 slice and 1.6% slower on a 16 GB sm_120 card
+    (0.984x, ten paired runs an arm).
   - **The default stays on.** No file we ship takes the step on a 16 GB card.
   - `RUNNER_INKLING2_CUDA_TEST_NO_STEP=1` (test-only) keeps the per-op route.
 - **MoE families on the tensor cores (moe-tc) and grouped (moe-grouped).**
