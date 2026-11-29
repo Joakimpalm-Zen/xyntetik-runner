@@ -117,11 +117,13 @@ def _q8_0(data):
 
 
 def _tensors(no_scale_layer=None, scale_len=E, dense_nvfp4=False, dense="f32", factors=None, varied=False,
-             iq4nl_experts=False):
+             iq4nl_experts=False, scaled_bf16_layer=None):
     """(name, ggml dims, type, bytes) for every tensor of the tiny model. dense: the type of the 2-D projections whose
     rows hold a whole number of 32-value blocks ("f32", "bf16", "q8_0" or "f16"); norms, vectors and short rows stay F32, as
     a converter leaves them. factors: the E per-expert factors every ffn_*_exps.scale holds (0.25 each by default);
-    varied: the expert stacks' NVFP4 sub-block scales drawn per sub-block instead of all 0.5."""
+    varied: the expert stacks' NVFP4 sub-block scales drawn per sub-block instead of all 0.5. scaled_bf16_layer: that
+    layer's two stacks BF16 with their per-expert .scale (R4.48.52: a scaled stack in a type other than NVFP4, which
+    the CUDA route stages on the host, as drofn's 16 GB file's IQ3_XXS and IQ3_S stacks)."""
     t = []
     seed = [0]
 
@@ -191,9 +193,14 @@ def _tensors(no_scale_layer=None, scale_len=E, dense_nvfp4=False, dense="f32", f
             seed[0] += 1
             t.append((p + "ffn_down_exps.weight", [FF, H, E], T_IQ4_NL, _iq4_nl(FF * H * E, seed[0])))
             continue
-        t.append((p + "ffn_gate_up_exps.weight", [H, 2 * FF, E], T_NVFP4, _nvfp4(H * 2 * FF * E, seed[0], varied)))
-        seed[0] += 1
-        t.append((p + "ffn_down_exps.weight", [FF, H, E], T_NVFP4, _nvfp4(FF * H * E, seed[0], varied)))
+        if scaled_bf16_layer == b:
+            t.append((p + "ffn_gate_up_exps.weight", [H, 2 * FF, E], T_BF16, _bf16(_f32(H * 2 * FF * E, 0.05, seed[0]))))
+            seed[0] += 1
+            t.append((p + "ffn_down_exps.weight", [FF, H, E], T_BF16, _bf16(_f32(FF * H * E, 0.05, seed[0]))))
+        else:
+            t.append((p + "ffn_gate_up_exps.weight", [H, 2 * FF, E], T_NVFP4, _nvfp4(H * 2 * FF * E, seed[0], varied)))
+            seed[0] += 1
+            t.append((p + "ffn_down_exps.weight", [FF, H, E], T_NVFP4, _nvfp4(FF * H * E, seed[0], varied)))
         for which in ("gate_up", "down"):
             if no_scale_layer == b and which == "down":
                 continue
