@@ -2806,8 +2806,12 @@ int main(int argc, char **argv) {
         const int cl = ctx_len;
         for (size_t k = 0; k < sizeof Bk / sizeof *Bk; k++) {
             const int B = Bk[k], H = 64, R = 4;
-            ctx_len = B + 64;   // the chunk and one decode
-            model_t *g = load(argv[2], true, false, B);
+            ctx_len = B + 64;   // the chunk and one decode: past the tiny file's 512 at 2048, so that one is the
+                                // same file at a 4096 training context (argv[6], test-inkling2-ctx4k.gguf)
+            const char *tf = B + 64 > 512 ? (argc > 6 ? argv[6] : NULL) : argv[2];
+            CHECK(tf, "(a) R4.48.54 -b %d: the file for it is given (argv[6], the 4096-context tiny file)", B);
+            if (!tf) continue;
+            model_t *g = load(tf, true, false, B);
             size_t c0 = 0, n0 = 0, c1 = 0, n1 = 0;
             const bool on = g && model_inkling2_cuda_msg_calls(g) >= 0 && model_inkling2_cuda_test_buffers(g, &c0, &n0);
             const unsigned long g0 = gpu_ink2_test_grow_count();
