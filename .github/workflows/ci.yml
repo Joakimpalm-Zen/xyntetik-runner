@@ -179,9 +179,13 @@ jobs:
         run: make test-tray-linux-run PYTHON=.venv/bin/python
       # R18.15 bar 1: a machine without libdbus. Every non-tray command is
       # unchanged, and --tray ends with its one line, exit 1, no process left.
+      # The image is the host's own Ubuntu release: the runner is built here
+      # against the host's glibc, and an older image refuses it before main.
       - name: Linux tray without libdbus
         run: |
-          docker run --rm -v "$PWD":/w -w /w ubuntu:24.04 sh -ec '
+          image="ubuntu:$(. /etc/os-release && echo "$VERSION_ID")"
+          echo "image: $image"
+          docker run --rm -v "$PWD":/w -w /w "$image" sh -ec '
             if ldconfig -p | grep -q libdbus-1; then echo "FAIL: the image has libdbus"; exit 1; fi
             ./runner --version
             ./runner --info caps > /dev/null
