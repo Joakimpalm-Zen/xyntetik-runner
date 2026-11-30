@@ -12,6 +12,7 @@
 #include "pm_order.h"   // PM_IN_ORDER: sums a portable build keeps in order (R6.86)
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 
 static uint64_t rng_next(uint64_t *s) {
@@ -48,6 +49,51 @@ static int tok_cmp(const void *a, const void *b) {
 }
 
 typedef struct { float p; int id; } cand_t;
+
+// TEST-ONLY (tests/test_sample_order.c): comparison sorts of the whole vocabulary the sampler has run. R4.48.50: the
+// unfiltered sampler's overflow fell back to one, ~18 ms a token on a 200K vocabulary; it now ranks the vocabulary
+// with cand_rank_all instead, and none is run.
+_Atomic unsigned long sample_test_full_sorts;   // concurrent slots sample at once: relaxed atomic adds
+// TEST-ONLY (tests/test_sample_order.c): rank the full vocabulary with qsort, as the sampler did before R4.48.50, so a
+// test compares the two rankings' picks inside one build (any compiler, any ISA) rather than against recorded picks
+int sample_test_force_qsort;
+
+// cand_cmp's order as one unsigned key, ascending: a scaled logit descending, NaN after every real value, and -0.0
+// equal to +0.0 (cand_cmp compares them equal). Ids break ties, which the stable sort below keeps.
+// The bits are read once through fp_bits_f32's barrier and changed only as integers. A float rewrite such as
+// `if (p == 0.0f) p = 0.0f;` is a no-op under -ffast-math's no-signed-zeros and is deleted (Apple Clang always, GCC
+// once inlined into the radix loop), which ranked -0.0 after +0.0. The zero test itself stays a float compare: it is
+// what cand_cmp does, so where the FPU flushes subnormals (a -ffast-math binary on x86 Linux) they tie with zero here
+// exactly as there.
+static inline uint32_t cand_key(float p) {
+    uint32_t b = fp_bits_f32(p);
+    if ((b & 0x7FFFFFFFu) > 0x7F800000u) return 0xFFFFFFFFu;   // a NaN: after every real value (none has this key)
+    if (p == 0.0f) b = 0;                                      // +-0 (and flushed subnormals) rank as +0.0
+    const uint32_t asc = (b & 0x80000000u) ? ~b : (b | 0x80000000u);   // ascending in the value
+    return ~asc;                                                        // descending
+}
+
+// R4.48.50: the whole vocabulary in cand_cmp's order, element for element, without a comparison sort. c[] must come
+// in ascending id order (as every caller builds it). An LSD radix sort, four stable 8-bit passes over cand_key, keeps
+// that order among equal keys, which is cand_cmp's tie-break, so the result equals qsort(c, n, ..., cand_cmp)'s exactly
+// (cand_cmp is a total order: the sorted array is unique) at O(n) cost: about 1 ms where the qsort took ~18 ms on a
+// 200,058-entry vocabulary. false: out of memory, c[] untouched.
+static bool cand_rank_all(cand_t *c, int n) {
+    cand_t *tmp = malloc(sizeof(cand_t) * (size_t)n);
+    if (!tmp) return false;
+    cand_t *src = c, *dst = tmp;
+    for (int shift = 0; shift < 32; shift += 8) {
+        size_t cnt[257] = { 0 };
+        for (int i = 0; i < n; i++) cnt[((cand_key(src[i].p) >> shift) & 0xFF) + 1]++;
+        for (int b = 0; b < 256; b++) cnt[b + 1] += cnt[b];
+        for (int i = 0; i < n; i++) dst[cnt[(cand_key(src[i].p) >> shift) & 0xFF]++] = src[i];
+        cand_t *t = src; src = dst; dst = t;
+    }
+    // four passes: the sorted array is back in c[]
+    free(tmp);
+    return true;
+}
+
 static int cand_cmp(const void *a, const void *b) {
     const cand_t *x = a, *y = b;
     // A NaN logit (a poisoned upstream activation) must not reach qsort as
@@ -517,7 +563,13 @@ int sample_pick(sampler *s, float *logits, int n_vocab, sample_ok_fn ok, void *u
         cand_t *c = malloc(sizeof(cand_t) * n_vocab);
         if (!c) return -2;  // allocation failure — an error, not a stop
         for (int i = 0; i < n_vocab; i++) c[i] = (cand_t){ logits[i] / temp, i };
-        qsort(c, n_vocab, sizeof(cand_t), cand_cmp);
+        // R4.48.50: ranked by cand_rank_all, qsort's exact order at linear cost (the unfiltered sampler reaches here
+        // whenever its head overflows, so the old full qsort cost ~18 ms on a 200K vocabulary every few dozen tokens);
+        // the comparison sort only if the radix sort's buffer cannot be had
+        if (sample_test_force_qsort || !cand_rank_all(c, n_vocab)) {
+            atomic_fetch_add_explicit(&sample_test_full_sorts, 1, memory_order_relaxed);
+            qsort(c, n_vocab, sizeof(cand_t), cand_cmp);
+        }
         int pick = pick_scaled(s, c, want_k, 0, r_pre, NULL);
         free(c);
         return pick;
@@ -1026,4 +1078,21 @@ void sampler_describe(const sampler *s, const sampler_preset *p,
              "%s (temp %.2f, top_p %.2f, top_k %d, min_p %.2f, repeat_penalty %.2f)",
              p ? p->name : "custom", (double)s->temp, (double)s->top_p,
              s->top_k, (double)s->min_p, (double)s->repeat_penalty);
+}
+
+// TEST-ONLY (tests/test_sample_order.c): rank x[0..n) both ways, cand_rank_all and qsort with cand_cmp, from the
+// same ascending-id input; the first index where the two orders differ, -1 when they are the same, -2 out of memory
+int sample_test_rank_check(const float *x, int n) {
+    cand_t *a = malloc(sizeof(cand_t) * (size_t)n), *b = malloc(sizeof(cand_t) * (size_t)n);
+    int r = -2;
+    if (a && b) {
+        for (int i = 0; i < n; i++) a[i] = b[i] = (cand_t){ x[i], i };
+        if (cand_rank_all(a, n)) {
+            qsort(b, (size_t)n, sizeof(cand_t), cand_cmp);
+            r = -1;
+            for (int i = 0; i < n; i++) if (a[i].id != b[i].id) { r = i; break; }
+        }
+    }
+    free(a); free(b);
+    return r;
 }

@@ -117,11 +117,13 @@ def _q8_0(data):
 
 
 def _tensors(no_scale_layer=None, scale_len=E, dense_nvfp4=False, dense="f32", factors=None, varied=False,
-             iq4nl_experts=False):
+             iq4nl_experts=False, scaled_bf16_layer=None):
     """(name, ggml dims, type, bytes) for every tensor of the tiny model. dense: the type of the 2-D projections whose
     rows hold a whole number of 32-value blocks ("f32", "bf16", "q8_0" or "f16"); norms, vectors and short rows stay F32, as
     a converter leaves them. factors: the E per-expert factors every ffn_*_exps.scale holds (0.25 each by default);
-    varied: the expert stacks' NVFP4 sub-block scales drawn per sub-block instead of all 0.5."""
+    varied: the expert stacks' NVFP4 sub-block scales drawn per sub-block instead of all 0.5. scaled_bf16_layer: that
+    layer's two stacks BF16 with their per-expert .scale (R4.48.52: a scaled stack in a type other than NVFP4, which
+    the CUDA route stages on the host, as drofn's 16 GB file's IQ3_XXS and IQ3_S stacks)."""
     t = []
     seed = [0]
 
@@ -191,9 +193,14 @@ def _tensors(no_scale_layer=None, scale_len=E, dense_nvfp4=False, dense="f32", f
             seed[0] += 1
             t.append((p + "ffn_down_exps.weight", [FF, H, E], T_IQ4_NL, _iq4_nl(FF * H * E, seed[0])))
             continue
-        t.append((p + "ffn_gate_up_exps.weight", [H, 2 * FF, E], T_NVFP4, _nvfp4(H * 2 * FF * E, seed[0], varied)))
-        seed[0] += 1
-        t.append((p + "ffn_down_exps.weight", [FF, H, E], T_NVFP4, _nvfp4(FF * H * E, seed[0], varied)))
+        if scaled_bf16_layer == b:
+            t.append((p + "ffn_gate_up_exps.weight", [H, 2 * FF, E], T_BF16, _bf16(_f32(H * 2 * FF * E, 0.05, seed[0]))))
+            seed[0] += 1
+            t.append((p + "ffn_down_exps.weight", [FF, H, E], T_BF16, _bf16(_f32(FF * H * E, 0.05, seed[0]))))
+        else:
+            t.append((p + "ffn_gate_up_exps.weight", [H, 2 * FF, E], T_NVFP4, _nvfp4(H * 2 * FF * E, seed[0], varied)))
+            seed[0] += 1
+            t.append((p + "ffn_down_exps.weight", [FF, H, E], T_NVFP4, _nvfp4(FF * H * E, seed[0], varied)))
         for which in ("gate_up", "down"):
             if no_scale_layer == b and which == "down":
                 continue
@@ -203,10 +210,10 @@ def _tensors(no_scale_layer=None, scale_len=E, dense_nvfp4=False, dense="f32", f
     return t
 
 
-def _kvs(drop=None, used=USED):
+def _kvs(drop=None, used=USED, ctx=512):
     a = "inkling2_loop."
     kv = [("general.architecture", STR, "inkling2_loop"), ("general.alignment", U32, 32),
-          (a + "block_count", U32, N_BLOCK), (a + "context_length", U32, 512), (a + "embedding_length", U32, H),
+          (a + "block_count", U32, N_BLOCK), (a + "context_length", U32, ctx), (a + "embedding_length", U32, H),
           (a + "feed_forward_length", U32, FF), (a + "attention.head_count", ARR, (I32, [NH] * N_BLOCK)),
           (a + "attention.head_count_kv", ARR, (I32, [NKV] * N_BLOCK)),
           (a + "attention.layer_norm_rms_epsilon", F32, 1e-6), (a + "expert_count", U32, E),
@@ -271,6 +278,8 @@ if __name__ == "__main__":
     ap.add_argument("out")
     ap.add_argument("--dense", choices=("f32", "bf16", "q8_0", "f16"), default="f32")
     ap.add_argument("--lora", action="store_true", help="write the tiny model's LoRA adapter instead of the model")
+    ap.add_argument("--ctx", type=int, default=512,
+                    help="the training context (R4.48.54: a chunk of 2048 needs a context past it)")
     ap.add_argument("--varied", action="store_true",
                     help="the expert stacks' NVFP4 scales varied and per-expert factors that are not powers of two")
     a = ap.parse_args()
@@ -280,4 +289,4 @@ if __name__ == "__main__":
     elif a.varied:
         _write(pathlib.Path(a.out), _kvs(), _tensors(dense=a.dense, varied=True, factors=[0.3, 1.7, 0.9, 0.55]))
     else:
-        _write(pathlib.Path(a.out), _kvs(), _tensors(dense=a.dense))
+        _write(pathlib.Path(a.out), _kvs(ctx=a.ctx), _tensors(dense=a.dense))

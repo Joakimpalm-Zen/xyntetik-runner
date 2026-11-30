@@ -53,6 +53,7 @@ uint64_t model_inkling2_dev_slot_alloc_bytes(const ink2_shape *s, int n_ctx, int
 // R4.48.9: whether this instance's forward runs on CUDA (false: the CPU engine).
 bool   model_inkling2_cuda(const model_t *m);
 // R4.48.41: the expert stacks on the host on the CUDA route, and in *total the file's stacks; -1 when not on CUDA
+int    model_inkling2_cuda_host_layers(const model_t *m);   // R4.48.52: the layers whose expert body runs on the host
 int    model_inkling2_cuda_host_stacks(const model_t *m, int *total);
 // R4.48.32: Inkling 2's own route facts for route_collect / model_route_json /
 // receipts: whether CPU 8-bit activations are active (RUNNER_INKLING2_ACT8 on
@@ -80,6 +81,9 @@ long   model_inkling2_cuda_attn_calls(const model_t *m, size_t *kv_bytes);
 // R4.48.9, TEST-ONLY: the free device memory the fit that decided this instance's placement read (the last
 // placement it tried), 0 when none ran
 size_t model_inkling2_cuda_fit_free(const model_t *m);
+// R4.48.54: TEST-ONLY, the 'dev buffers' term the placement counted (*counted) and the same term over the handle's
+// buffers now (*now): equal when nothing the route allocates grew after the fit
+bool   model_inkling2_cuda_test_buffers(const model_t *m, size_t *counted, size_t *now);
 // R4.48.9, TEST-ONLY (G2b step 2b): the device attention-block calls this instance ran since its load, -1 when its
 // blocks run 2a's path
 long   model_inkling2_cuda_block_calls(const model_t *m);
@@ -94,6 +98,8 @@ long   model_inkling2_cuda_step_calls(const model_t *m);
 // tensors + the program's allocations), out[2] one slot's post copies as counted, out[3] as allocated; out[4] 1 when
 // every program allocation equals the fit's term in order (the index list: at most its bound). False: no step
 bool   model_inkling2_cuda_step_bytes(const model_t *m, size_t out[5]);
+// TEST-ONLY (R4.48.45): the fit's buffers term and the driver's bytes for the loaded handle's reservations
+bool   model_inkling2_cuda_buffer_bytes(const model_t *m, size_t out[2]);
 // R4.48.9, TEST-ONLY: the device products' output buffer's bytes now (the fit's reservation unless a product grew it),
 // 0 off the device
 size_t model_inkling2_cuda_lin_out_bytes(const model_t *m);

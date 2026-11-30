@@ -479,6 +479,8 @@ bool gpu_ink2_get(gpu_ink2 *h, int i, void *rows, size_t bytes, float *scale, in
 size_t gpu_ink2_bytes(const gpu_ink2 *h) { (void)h; return 0; }
 int gpu_ink2_count(const gpu_ink2 *h) { (void)h; return 0; }
 bool gpu_ink2_runs(const gpu_ink2 *h, int type) { (void)h; (void)type; return false; }
+bool gpu_ink2_seg_runs(const gpu_ink2 *h, int type) { (void)h; (void)type; return false; }
+bool gpu_ink2_seg_scaled(const gpu_ink2 *h, int type) { (void)h; (void)type; return false; }
 bool gpu_ink2_reserve(gpu_ink2 *h, size_t x_bytes, size_t y_bytes) { (void)h; (void)x_bytes; (void)y_bytes; return false; }
 size_t gpu_ink2_lin_out_bytes(gpu_ink2 *h) { (void)h; return 0; }
 void gpu_ink2_free(gpu_ink2 *h) { (void)h; }
@@ -533,6 +535,12 @@ bool gpu_ink2_test_route(gpu_ink2 *h, int ir, const float *br, float scale, int 
     return false;
 }
 bool gpu_ink2_test_pexpf(gpu_ink2 *h, const float *x, float *y, int n) { (void)h; (void)x; (void)y; (void)n; return false; }
+bool gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_out, int E, const float *esc,
+                        const int *cnt, const float *x, float *y_tile, float *y_ref, long *tile_cols) {
+    (void)h; (void)type; (void)w; (void)n_in; (void)n_out; (void)E; (void)esc; (void)cnt; (void)x; (void)y_tile;
+    (void)y_ref; (void)tile_cols;
+    return false;
+}
 bool gpu_ink2_test_rms_rows(gpu_ink2 *h, const float *x, const float *wt, float *y, int n_rows, int H, float eps) {
     (void)h; (void)x; (void)wt; (void)y; (void)n_rows; (void)H; (void)eps; return false;
 }
@@ -581,7 +589,9 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
 void gpu_ink2_test_step_stats(gpu_ink2 *h, long out[3]) { (void)h; if (out) out[0] = out[1] = out[2] = -1; }
 bool gpu_ink2_attn_ok(const gpu_ink2 *h) { (void)h; return false; }
 bool gpu_ink2_kvq8_ok(const gpu_ink2 *h) { (void)h; return false; }
-size_t gpu_ink2_reserved_bytes(gpu_ink2 *h) { (void)h; return 0; }
+int gpu_ink2_reserved_caps(gpu_ink2 *h, size_t *caps, int max) { (void)h; (void)caps; (void)max; return 0; }
+unsigned long gpu_ink2_test_grow_count(void) { return 0; }
+bool gpu_ink2_reserve_msg(gpu_ink2 *h, int T, int H, int r) { (void)h; (void)T; (void)H; (void)r; return false; }
 bool gpu_ink2_test_kv_store_q8(gpu_ink2 *h, const float *x, int T, int C, int R, int s0, unsigned char *ring_out) {
     (void)h; (void)x; (void)T; (void)C; (void)R; (void)s0; (void)ring_out; return false;
 }

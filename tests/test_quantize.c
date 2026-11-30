@@ -875,6 +875,60 @@ static const char *report_written_as(const char *path, const char *tensor, const
     return got;
 }
 
+// R4.48.51: the Q5_0 fallback takes the imatrix. A Q4_K target on a row 256
+// does not divide (Inkling's 1,152-wide expert down rows, its 64-wide loop
+// gates) is written as Q5_0, and Q5_0 took no imatrix: with and without one
+// the bytes were the same. With one, the rows now carry ggml's weighted Q5_0
+// scale search (quantize_row_q5_0_impl), so the imatrix-weighted squared error
+// falls. Without one the bytes stay the reference writer's (the golden test).
+static void check_q5_0_imatrix(void) {
+    enum { NR = 8 };
+    static const int widths[2] = { 1152, 64 };
+    for (int k = 0; k < 2; k++) {
+        const int NC = widths[k];
+        float *x = malloc(sizeof(float) * (size_t)NC * NR), *imx = malloc(sizeof(float) * (size_t)NC),
+              *back = malloc(sizeof(float) * (size_t)NC);
+        assert(x && imx && back);
+        uint32_t st = 4851u + (uint32_t)k;
+        for (int i = 0; i < NC * NR; i++) {
+            st = st * 1664525u + 1013904223u;
+            x[i] = (float)(st >> 8) / 16777216.0f - 0.5f;
+        }
+        for (int c = 0; c < NC; c++) imx[c] = c % 16 < 3 ? 50.0f : 1.0f;
+        const char *in = "q50_imx_in.gguf", *o0 = "q50_imx_0.gguf", *o1 = "q50_imx_1.gguf", *dat = "q50_imx.dat",
+                   *name = "blk.0.ffn_down.weight";
+        tdesc ts[1] = { { name, {NC, NR}, 2, x, (size_t)NC * NR, T_F32 } };
+        write_gguf(in, ts, 1, 0);
+        write_imatrix_dat(dat, name, imx, NC, 1.0f);
+        assert(quantize_set_imatrix(NULL));
+        assert(quantize_gguf(in, o0, T_Q4_K, NULL) == 0);
+        assert(quantize_set_imatrix(dat));
+        assert(quantize_gguf(in, o1, T_Q4_K, NULL) == 0);
+        assert(quantize_set_imatrix(NULL));
+        size_t n0, n1;
+        unsigned char *b0 = slurp_tensor(o0, name, &n0), *b1 = slurp_tensor(o1, name, &n1);
+        const size_t rs = ggml_row_size(T_Q5_0, NC);
+        assert(n0 == rs * NR && n1 == rs * NR);   // written as the Q5_0 fallback
+        double e[2] = { 0, 0 };
+        for (int v = 0; v < 2; v++)
+            for (int r = 0; r < NR; r++) {
+                dequant_row(T_Q5_0, (v ? b1 : b0) + (size_t)r * rs, back, NC);
+                for (int c = 0; c < NC; c++) {
+                    double d = (double)x[r * NC + c] - back[c];
+                    e[v] += imx[c] * d * d;
+                }
+            }
+        const bool differ = memcmp(b0, b1, n0) != 0;
+        printf("  q5_0 fallback, %d wide: imatrix-weighted error without / with the imatrix %.4fx, bytes %s\n", NC,
+               e[0] / e[1], differ ? "differ" : "identical");
+        assert(differ && e[1] < 0.99 * e[0]);
+        free(b0); free(b1); free(x); free(imx); free(back);
+        const char *rm[] = { in, o0, o1, dat };
+        for (size_t i = 0; i < sizeof rm / sizeof rm[0]; i++) remove(rm[i]);
+    }
+    printf("ok: the q5_0 fallback (1152- and 64-wide rows) takes the imatrix\n");
+}
+
 static void check_error_report(void) {
     enum { NC = 256, NR = 8, NN = 96 };
     static float x[NC * NR], y[NN * NR], imx[NC];
@@ -2013,6 +2067,7 @@ int main(void) {
     check_mxfp4_dequant();
     check_device_writers();
     check_error_report();
+    check_q5_0_imatrix();
     check_ggml_golden();
     check_ggml_weighted_golden();
     check_q4k_near_ties();

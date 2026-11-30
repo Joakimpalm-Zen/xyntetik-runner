@@ -100,23 +100,110 @@ typedef struct {
     size_t dev_raw, host_b; int host_n, host_exp; uint64_t host_types;
     uint64_t host_exp_types;   // the types of the expert stacks among them alone
     int exp_all;   // R4.48.41: every expert stack view the walk saw, on the device or not
+    // R4.48.52: the layers with a stack on the host (bit b: layer b; such a layer's expert body runs on the CPU), and
+    // the stacks among host_exp left there for their factor alone (a scaled stack in a type the body runs, not NVFP4)
+    uint64_t host_exp_layers[4]; int host_scaled;
 } dev_walk;
+// R4.48.52: a stack view's layer, from its name (model.layers.<b>.mlp.experts.*); -1 for any other view
+static int exp_layer(const char *name) {
+    int b = -1;
+    return sscanf(name, "model.layers.%d.mlp.experts.", &b) == 1 && b >= 0 && b < 256 ? b : -1;
+}
+static int mask_count(const uint64_t m[4]) {
+    int n = 0;
+    for (int k = 0; k < 4; k++) n += __builtin_popcountll(m[k]);
+    return n;
+}
 // what goes up is what the device computes (the second read's P1): a view the handle's products take (its type's
-// kernel; a factor only on NVFP4, the one kernel that applies it), not the token embedding (read row by row on the
-// host, never a product), and no expert stack under --cpu-moe. A view left on the host runs its products on the CPU.
-static bool dev_wanted(const dev_walk *c, const ink2_tensor *t) {
+// kernel; a factor where its kernel applies it: NVFP4, and an IQ3_XXS expert stack), not the token embedding (read row
+// by row on the host, never a product), and no expert stack under --cpu-moe. A view left on the host runs its products
+// on the CPU.
+// R4.48.56: TEST-ONLY RUNNER_INKLING2_CUDA_TEST_HOST_VIEWS, a comma list of name fragments (".mlp.experts." holds
+// every expert stack, "model.layers.0.mlp.experts." one layer's): a view whose name contains one stays on the host, as
+// a view with no device product does. The tests' host-only cases name what they hold, so they do not depend on which
+// types the device happens not to run today
+static bool test_host_view(const char *name) {
+    const char *e = getenv("RUNNER_INKLING2_CUDA_TEST_HOST_VIEWS");
+    while (e && *e) {
+        const char *c = strchr(e, ',');
+        const size_t n = c ? (size_t)(c - e) : strlen(e);
+        char frag[128];
+        if (n > 0 && n < sizeof frag) {
+            memcpy(frag, e, n);
+            frag[n] = 0;
+            if (strstr(name, frag)) return true;
+        }
+        e = c ? c + 1 : NULL;
+    }
+    return false;
+}
+static bool view_wanted(gpu_ink2 *h, bool cpu_moe, const ink2_tensor *t) {
     if (!strcmp(t->name, "model.embed_tokens.weight")) return false;
-    if (c->cpu_moe && strstr(t->name, ".mlp.experts.")) return false;
-    if (t->q_scale && t->qtype != T_NVFP4) return false;
+    if (test_host_view(t->name)) return false;
+    if (cpu_moe && strstr(t->name, ".mlp.experts.")) return false;
+    // a view with per-expert factors goes up where its kernel applies them: NVFP4 as before; R4.48.39 stage 2, an
+    // expert stack of a type whose segmented kernel has a scaled twin (IQ3_XXS). A scaled dense view stays on the
+    // host: the dense products take no factor
+    if (t->q_scale && t->qtype != T_NVFP4 &&
+        !(strstr(t->name, ".mlp.experts.") && gpu_ink2_seg_scaled(h, view_qtype(t))))
+        return false;
     // D1b: a router goes up whenever the handle has the device router, whatever this instance's TEST-ONLY NO_ROUTER
     // says (that switch is no part of the share key: every instance on one copy walks the same views)
-    if (!t->q && !gpu_ink2_route_ok(c->r->gpu)) return false;
-    return gpu_ink2_runs(c->r->gpu, view_qtype(t));
+    if (!t->q && !gpu_ink2_route_ok(h)) return false;
+    // R4.48.39 stage 2: an expert stack goes up only when the expert body runs its type (its segmented kernel too). The
+    // K rungs are dense products only (k_gemv_*), so a K-rung stack stays on the host instead of being refused there
+    if (strstr(t->name, ".mlp.experts.")) return gpu_ink2_seg_runs(h, view_qtype(t));
+    return gpu_ink2_runs(h, view_qtype(t));
+}
+static bool dev_wanted(const dev_walk *c, const ink2_tensor *t) { return view_wanted(c->r->gpu, c->cpu_moe, t); }
+// R4.48.45 (R4.48.39's (b)): whether the resident step can run, ONE predicate for its setup (step_plan_make:
+// placed, so from where the views are) and for what the fit and the bind charge for it (share_place, cuda_bind: not
+// placed, so from view_wanted, the placement's own rule). The step needs the head on the device and no factor left
+// out, and for every application its loop gates quantized (not act8) and on the device, its router F32 on the
+// device, and both stacks on the device in a type with a bounded kernel (step_stack_type). The block's views are
+// block_desc's, checked where the descriptor is built.
+// the stack types the step's bounded expert kernels take (k_mvseg_bf16_n, k_mvseg_nvfp4_n): the one place the list is
+static bool step_stack_type(int type) { return type == T_NVFP4 || type == T_BF16; }
+static bool step_view_up(const ink2_rt *r, gpu_ink2 *h, const ink2_tensor *t, bool placed) {
+    return t && (placed ? t->dev == r : view_wanted(h, false, t));
+}
+static bool step_plan_ok(const ink2_rt *r, gpu_ink2 *h, const ink2_step_plan *P, bool placed) {
+    if (!step_view_up(r, h, P->head, placed) || r->no_factor) return false;
+    for (int a = 0; a < r->s.n_app; a++) {
+        const ink2_step_app *A = &P->app[a];
+        for (int rr = 0; A->loop && rr < 4; rr++)
+            for (int u = 0; u < 3; u++) {
+                const ink2_tensor *t = A->gate[rr][u];
+                if (!t || !t->q || t->q_act8 || !step_view_up(r, h, t, placed)) return false;
+            }
+        if (!step_view_up(r, h, A->router, placed) || A->router->qtype != T_F32 || !step_view_up(r, h, A->t13, placed) ||
+            !step_view_up(r, h, A->t2, placed) || !step_stack_type(A->t13->qtype) || !step_stack_type(A->t2->qtype))
+            return false;
+    }
+    return true;
+}
+// the predicate before placement, from the file's own plan
+static bool step_can_run(ink2_rt *r, gpu_ink2 *h) {
+    ink2_step_app *apps = calloc((size_t)r->s.n_app, sizeof *apps);
+    ink2_step_plan P = { 0 };
+    P.app = apps;
+    const bool ok = apps && ink2_step_plan_build(&r->s, &r->w, &P) == INK2_OK && step_plan_ok(r, h, &P, false);
+    free(apps);
+    return ok;
 }
 // a device allocation's bytes as the driver takes them: large ones in 2 MiB pages, small ones 512-byte aligned
 static size_t dev_alloc_bytes(size_t b) {
     const size_t g = b >= ((size_t)1 << 20) ? (size_t)2 << 20 : 512;
     return (b + g - 1) / g * g;
+}
+// R4.48.45: what the fit counts for the handle's reserved buffers ('dev buffers'): each buffer as the driver takes it
+// (dev_alloc_bytes), as the weights are counted; one function, so a test reads the fit's own term. It was their sum
+// as asked, 21.3 MB under what the 16 GB file's buffers take at 64K
+static size_t fit_reserved_bytes(gpu_ink2 *h) {
+    size_t c[64], b = 0;
+    const int n = gpu_ink2_reserved_caps(h, c, 64);
+    for (int k = 0; k < n; k++) b += dev_alloc_bytes(c[k]);
+    return b;
 }
 static int dev_count(void *c_, const ink2_tensor *t) {
     dev_walk *c = c_;
@@ -128,7 +215,12 @@ static int dev_count(void *c_, const ink2_tensor *t) {
             const int ty = view_qtype(t);
             c->host_b += vb; c->host_n++; c->host_exp += expert;
             c->host_types |= 1ull << (ty >= 0 && ty < 64 ? ty : 63);
-            if (expert) c->host_exp_types |= 1ull << (ty >= 0 && ty < 64 ? ty : 63);
+            if (expert) {
+                c->host_exp_types |= 1ull << (ty >= 0 && ty < 64 ? ty : 63);
+                const int b = exp_layer(t->name);
+                if (b >= 0) c->host_exp_layers[b >> 6] |= 1ull << (b & 63);
+                c->host_scaled += t->q_scale && ty != T_NVFP4 && gpu_ink2_seg_runs(c->r->gpu, ty);
+            }
         }
         return 0;
     }
@@ -355,6 +447,8 @@ typedef struct ink2_share {
     int step_base;   // D1d.3b: the resident step's small tensors are device tensors step_base.. (-1: none up)
     int host_n; uint64_t host_types;   // R4.48.37: the product views left on the host for their type (dev_walk)
     int host_exp, exp_all;   // R4.48.41: the expert stacks among them, and every expert stack of the file
+    int host_exp_layers;     // R4.48.52: the layers whose expert body runs on the host (a stack of theirs is there)
+    size_t fit_buffers;      // R4.48.54: the 'dev buffers' term the placement counted (fit_reserved_bytes at its fit)
     int refs;
     // 'C': the sentence each instance says. Sized for the longest: share_place's do-not-fit sentence, 182 fixed bytes
     // with a device name of up to 159 (cuda_bind's dev[160]) and its numbers, at most 363 bytes with the NUL
@@ -462,7 +556,9 @@ typedef struct {
     bool whole; size_t w_weights, w_small, w_slots, w_reserved;
     // R4.48.37: the last placement tried, its product views' raw bytes on the device and on the host (dev_walk)
     size_t dev_raw, host_b; int host_n, host_exp; uint64_t host_types, host_exp_types;
+    int host_scaled;   // R4.48.52: the stacks among host_exp left on the host for their factor alone (dev_walk)
     int w_host_n;   // the whole placement's own count of them
+    size_t step_b;   // R4.48.45: the resident step's bytes in 'small' (0 when the step cannot run: step_can_run)
 } ink2_dev_terms;
 static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batch, int n_ctx, int n_slots,
                         const char *dev, bool step_req, ink2_dev_terms *dry) {
@@ -494,7 +590,7 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
         }
     if (!block_dev) small = 0;
     // D1d.3b: the resident step's small tensors and program on the copy, and per slot its post convolutions' copies
-    const size_t step_b = step_req && block_dev ? step_dev_bytes(r) : 0;
+    const size_t step_b = step_req && block_dev && step_can_run(r, h) ? step_dev_bytes(r) : 0;
     const bool step_fit = step_b > 0;
     small += step_b;
     // every slot's own rings (and on the block path its convolution histories), counted N times
@@ -510,7 +606,7 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
     for (int k = cpu_moe_req ? 1 : 0; k < 2; k++) {
         const bool cm = k == 1;
         const bool exp_dev = !cm && gpu_ink2_experts_ok(h) && !(ne && !strcmp(ne, "1"));
-        dev_walk c = { r, cm, 0, 0, -1, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0 };
+        dev_walk c = { r, cm, 0, 0, -1, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, { 0 }, 0 };
         size_t tot = 0;
         // the output buffer holds T rows of every product but the head, and at least one head row: a forward asks for
         // its last row only (INK2_LOGITS_LAST); a keep-all forward's head runs its columns in groups (gpu_ink2_lin)
@@ -524,6 +620,9 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
                                                                      // 16 columns of padding the batched BF16 product reads
             (exp_dev && !gpu_ink2_reserve_experts(h, (int)T, r->s.hidden, r->s.ff, r->s.n_expert, r->s.n_used)) ||
             (attn_dev && !gpu_ink2_reserve_attn(h, (int)T, q_max, nh_max, ext_max, n_ctx)) ||
+            // R4.48.54: the loop's message step at the same chunk (its seven buffers for 3 roles x T rows), so it never
+            // grows them in a forward and the fit counts them ('dev buffers', fit_reserved_bytes)
+            (gpu_ink2_msg_ok(h) && sp->loop_gate_rank > 0 && !gpu_ink2_reserve_msg(h, (int)T, sp->hidden, sp->loop_gate_rank)) ||
             (block_dev && !gpu_ink2_reserve_block(h, (int)T, sp->hidden, c_max, nkv_max * sp->conv_k,
                                                   nh_max * sp->d_rel, q_max)) ||
             !gpu_mem_info(&fr, &tot)) {
@@ -536,9 +635,10 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
         sh->fit_free = fr;
         if (dry) {   // field by field: a later placement's terms must not wipe the whole placement's
             dry->placed = 'C'; dry->weights = c.need; dry->small = small; dry->slots = inst; dry->kept = RES;
-            dry->reserved = gpu_ink2_reserved_bytes(h); dry->free_b = fr; dry->total_b = tot;
+            dry->step_b = step_b;
+            dry->reserved = fit_reserved_bytes(h); dry->free_b = fr; dry->total_b = tot;
             dry->dev_raw = c.dev_raw; dry->host_b = c.host_b; dry->host_n = c.host_n; dry->host_exp = c.host_exp;
-            dry->host_types = c.host_types; dry->host_exp_types = c.host_exp_types;
+            dry->host_types = c.host_types; dry->host_exp_types = c.host_exp_types; dry->host_scaled = c.host_scaled;
             if (!cm) { dry->whole = true; dry->w_weights = c.need; dry->w_small = small; dry->w_slots = inst; dry->w_reserved = dry->reserved;
                        dry->w_host_n = c.host_n; }
         }
@@ -557,7 +657,7 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
         // fits: up it goes (the views in the file's walk order; a failed put leaves the CPU, P0)
         r->dev_of = calloc((size_t)c.n, sizeof *r->dev_of);
         r->n_dev = 0;
-        dev_walk u = { r, cm, 0, c.n, pf && *pf ? atoi(pf) : -1, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0 };
+        dev_walk u = { r, cm, 0, c.n, pf && *pf ? atoi(pf) : -1, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, { 0 }, 0 };
         if (!r->dev_of || ink2g_each_view(r->g, dev_put, &u) || r->n_dev != c.n) {
             snprintf(sh->why, sizeof sh->why, "inkling2_loop's weights could not be put on %s", dev);
             free(r->dev_of); r->dev_of = NULL; r->n_dev = 0;
@@ -575,12 +675,13 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
             break;
         }
         sh->gpu = h; sh->placed = cm ? 'M' : 'W'; sh->need = c.need + small; sh->exp_dev = exp_dev; sh->attn_dev = attn_dev;
+        sh->fit_buffers = fit_reserved_bytes(h);
         sh->block_dev = block_dev; sh->n_views = c.n; sh->host_n = c.host_n; sh->host_types = c.host_types;
-        sh->host_exp = c.host_exp; sh->exp_all = c.exp_all;
+        sh->host_exp = c.host_exp; sh->exp_all = c.exp_all; sh->host_exp_layers = mask_count(c.host_exp_layers);
         if (cm && !cpu_moe_req)
-            fprintf(stderr, "note: inkling2_loop's %.2f GB of weights do not fit the %.2f GB free on %s for %d slot%s; "
-                            "its expert stacks stay on the host (as --cpu-moe)\n", need_w / 1e9, fr / 1e9, dev, n_slots,
-                    n_slots > 1 ? "s" : "");
+            fprintf(stderr, "note: inkling2_loop's %.2f GB of weights do not fit the %.2f GB free on %s for %d slot%s "
+                            "at a chunk of %zu (-b); its expert stacks stay on the host (as --cpu-moe)\n", need_w / 1e9,
+                    fr / 1e9, dev, n_slots, n_slots > 1 ? "s" : "", T);
         r->gpu = NULL;
         return;
     }
@@ -670,7 +771,7 @@ static bool step_plan_make(ink2_rt *r, int base, gpu_ink2_step_plan *G, gpu_ink2
     ink2_step_plan P = { 0 };
     P.app = apps;
     bool ok = apps && blk_at && ink2_step_plan_build(s, &r->w, &P) == INK2_OK && step_smalls(r, &P, NULL, blk_at) > 0;
-    ok = ok && P.head->dev == r && !r->no_factor;
+    ok = ok && step_plan_ok(r, r->gpu, &P, true);
     const int nglob = P.msg_q ? 4 : 3;
     for (int a = 0; ok && a < s->n_app; a++) {
         const ink2_step_app *A = &P.app[a];
@@ -684,14 +785,12 @@ static bool step_plan_make(ink2_rt *r, int base, gpu_ink2_step_plan *G, gpu_ink2
         g->i_read_q = A->read_q ? i++ : -1;
         g->i_mlp_q = i++; g->i_post_norm = i++; g->i_conv[0] = i++; g->i_conv[1] = i++; g->i_br = i++;
         for (int rr = 0; A->loop && rr < 4; rr++) {
-            const ink2_tensor *t[3] = { A->gate[rr][0], A->gate[rr][1], A->gate[rr][2] };
-            for (int u = 0; u < 3; u++) if (!t[u] || t[u]->dev != r || !t[u]->q || t[u]->q_act8) ok = false;
+            const ink2_tensor *t[3] = { A->gate[rr][0], A->gate[rr][1], A->gate[rr][2] };   // step_plan_ok checked them
             if (ok) g->gate[rr] = (gpu_ink2_msg_role){ t[0]->dev_i, t[1]->dev_i, t[2]->dev_i, t[0]->qtype, t[1]->qtype,
                                                        t[2]->qtype, 1.0f, 1.0f, 1.0f };
         }
         ok = ok && block_desc(r, &A->blk, &g->blk);
-        ok = ok && A->router->dev == r && A->router->qtype == T_F32 && A->t13->dev == r && A->t2->dev == r &&
-             (A->t13->qtype == T_NVFP4 || A->t13->qtype == T_BF16) && (A->t2->qtype == T_NVFP4 || A->t2->qtype == T_BF16);
+        // the router and the stacks (BF16 or NVFP4, the types the step's bounded kernels take) passed step_plan_ok above
         if (ok) {
             g->ir = A->router->dev_i; g->i13 = A->t13->dev_i; g->i2 = A->t2->dev_i;
             g->t13 = A->t13->qtype; g->t2 = A->t2->qtype; g->rb13 = A->t13->q_row_bytes; g->rb2 = A->t2->q_row_bytes;
@@ -817,7 +916,7 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
         share_place(sh, r, p->cpu_moe, m->n_batch, m->n_ctx, n_slots, dev, step_req, NULL);
         // D1d.3b: the step's small tensors after the block's, while the copy is new (no instance reads it yet)
         sh->step_base = -1;
-        if (step_req && sh->placed == 'W' && sh->block_dev && sh->gpu) {
+        if (step_req && sh->placed == 'W' && sh->block_dev && sh->gpu && step_can_run(r, sh->gpu)) {
             const int base = sh->n_views + r->s.n_block * GI2_NF;
             if (step_put(r, sh->gpu, base)) sh->step_base = base;
         }
@@ -840,7 +939,7 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
         const int n = sh->n_views;
         r->dev_of = calloc((size_t)n, sizeof *r->dev_of);
         r->n_dev = 0;
-        dev_walk a = { r, sh->placed == 'M', 0, n, -1, 0, 0, 0, true, 0, 0, 0, 0, 0, 0, 0 };
+        dev_walk a = { r, sh->placed == 'M', 0, n, -1, 0, 0, 0, true, 0, 0, 0, 0, 0, 0, 0, { 0 }, 0 };
         if (!r->dev_of || ink2g_each_view(r->g, dev_put, &a) || r->n_dev != n) {
             free(r->dev_of); r->dev_of = NULL; r->n_dev = 0;
             pthread_mutex_unlock(&g_share_mu);
@@ -1527,6 +1626,8 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     const size_t rest = t.reserved + t.small + t.slots + t.kept;
     char tl[200] = "";
     type_list(t.host_types, tl, sizeof tl);
+    // R4.48.52: a scaled stack in a type the expert body runs stays on the host for its per-expert factor, not its
+    // type: the host-weights line counts the two reasons apart
     if (t.placed != 'C' && t.host_n > 0) {
         // R4.48.37: some product views stay on the host (their type has no CUDA product kernel), so the placement is
         // stated in bytes, not as "every weight on the device"
@@ -1538,13 +1639,18 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
         printf("  device        CUDA route: %s%s%s\n", placed_words(t.placed), t.placed == 'C' ? ": " : "", t.placed == 'C' ? dwhy : "");
     }
     printf("  dev weights   %.2f GiB (%zu bytes, as the driver allocates them)\n", t.weights / 1073741824.0, t.weights);
-    if (t.placed != 'C' && t.host_n > 0)
+    if (t.placed != 'C' && t.host_n > 0 && t.host_scaled > 0)
+        printf("  host weights  %.2f GiB (%zu bytes: %d tensors the CUDA products do not run (%s): %d for their type, %d "
+               "for a per-expert factor, which the device applies on NVFP4 stacks only; their products run on the "
+               "CPU)\n", t.host_b / 1073741824.0, t.host_b, t.host_n, tl, t.host_n - t.host_scaled, t.host_scaled);
+    else if (t.placed != 'C' && t.host_n > 0)
         printf("  host weights  %.2f GiB (%zu bytes: %d tensors whose types the CUDA products do not run (%s); their "
                "products run on the CPU)\n", t.host_b / 1073741824.0, t.host_b, t.host_n, tl);
-    printf("  dev buffers   %.2f GiB (%zu bytes: the products', experts', attention's and block's reservations)\n",
-           t.reserved / 1073741824.0, t.reserved);
-    printf("  dev small     %.2f GiB (%zu bytes: the attention's small tensors and the resident step's)\n",
-           t.small / 1073741824.0, t.small);
+    printf("  dev buffers   %.2f GiB (%zu bytes: the products', experts', attention's, block's and message step's "
+           "reservations at a chunk of %zu)\n",
+           t.reserved / 1073741824.0, t.reserved, (size_t)n_batch);
+    printf("  dev small     %.2f GiB (%zu bytes: the attention's small tensors%s)\n", t.small / 1073741824.0, t.small,
+           t.step_b > 0 ? " and the resident step's" : "");
     printf("  dev slots     %.2f GiB (%zu bytes: %d %s K/V rings in %s and histories)\n", t.slots / 1073741824.0,
            t.slots, slots, inkling2_slots_possessive(slots), kv_kind_name(kind));
     printf("  dev kept      %.2f GiB (%zu bytes)\n", t.kept / 1073741824.0, t.kept);
@@ -1553,7 +1659,7 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
         const size_t wrest = t.w_reserved + t.w_small + t.w_slots + t.kept;
         printf("  whole         %.2f GiB of weights (%zu bytes) and %.2f GiB besides them (non-weight %zu bytes): %s, %s\n",
                t.w_weights / 1073741824.0, t.w_weights, wrest / 1073741824.0, wrest,
-               t.w_host_n > 0 ? "every weight of a type the CUDA products run on the device" : "every weight on the device",
+               t.w_host_n > 0 ? "every weight the CUDA products run on the device" : "every weight on the device",
                t.placed == 'W' ? "the placement above" : "what a device holding it would need");
     }
     printf("  dev free      %.2f GiB of %.2f GiB (after the context, the module and the buffers)\n",
@@ -1596,6 +1702,12 @@ bool model_inkling2_cuda(const model_t *m) {
 }
 // R4.48.41: on the CUDA route, how many expert stacks run on the host (their products on the CPU) and, in *total, how
 // many the file has: every one under --cpu-moe ('M'), else those whose type the device does not run. -1 off CUDA.
+// R4.48.52: the layers whose expert body runs on the host: every layer under 'M', else those with a stack left there
+int model_inkling2_cuda_host_layers(const model_t *m) {
+    const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
+    if (!r || !r->gpu || !r->share) return 0;
+    return r->placed == 'M' ? r->s.n_block : r->share->host_exp_layers;
+}
 int model_inkling2_cuda_host_stacks(const model_t *m, int *total) {
     const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
     if (!r || !r->gpu || !r->share) return -1;
@@ -1619,14 +1731,26 @@ const char *model_inkling2_route_detail(const model_t *m) {
     const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
     if (!r || !r->gpu) return "";
     static _Thread_local char buf[128];
+    // R4.48.52: placed=P when the whole placement left product weights on the host (the load line's count), and exp
+    // by the layers whose expert body the device runs: on (every layer), part (some), off (none)
+    const char p = r->placed ? r->placed : 'W';
+    const int hl = r->share ? r->share->host_exp_layers : 0;
     snprintf(buf, sizeof buf, "placed=%c attn=%s exp=%s msg=%s router=%s step=%s",
-             r->placed ? r->placed : 'W',
+             p == 'W' && r->share && r->share->host_n > 0 ? 'P' : p,
              r->block_on ? "block" : r->attn_on ? "core" : "host",
-             r->exp_on ? "on" : "off",
+             !r->exp_on || hl >= r->s.n_block ? "off" : hl > 0 ? "part" : "on",
              r->msg_on ? "on" : "off",
              r->route_on ? "on" : "off",
              r->step_on ? "on" : "off");
     return buf;
+}
+// R4.48.54: TEST-ONLY, the 'dev buffers' term the placement counted, and the same term over the handle's buffers now
+bool model_inkling2_cuda_test_buffers(const model_t *m, size_t *counted, size_t *now) {
+    const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
+    if (!r || !r->gpu || !r->share) return false;
+    *counted = r->share->fit_buffers;
+    *now = fit_reserved_bytes(r->gpu);
+    return true;
 }
 size_t model_inkling2_cuda_fit_free(const model_t *m) {
     const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
@@ -1687,6 +1811,18 @@ bool model_inkling2_cuda_step_bytes(const model_t *m, size_t out[5]) {
     out[3] = dev_alloc_bytes(gpu_ink2_kv_post_bytes(r->kv));
     out[4] = same;
     return true;
+}
+// TEST-ONLY (R4.48.45): the fit's buffers term for the loaded handle's reservations (out[0], the fit's own
+// function) and what the driver takes for them (out[1]: each buffer through dev_alloc_bytes, as the weights)
+bool model_inkling2_cuda_buffer_bytes(const model_t *m, size_t out[2]) {
+    const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
+    if (!r || !r->gpu || !out) return false;
+    size_t c[64];
+    const int n = gpu_ink2_reserved_caps(r->gpu, c, 64);
+    out[0] = fit_reserved_bytes(r->gpu);
+    out[1] = 0;
+    for (int k = 0; k < n; k++) out[1] += dev_alloc_bytes(c[k]);
+    return n > 0;
 }
 long model_inkling2_cuda_attn_calls(const model_t *m, size_t *kv_bytes) {
     const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;

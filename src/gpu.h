@@ -744,6 +744,10 @@ size_t     gpu_ink2_bytes(const gpu_ink2 *h);   // the device bytes held
 int        gpu_ink2_count(const gpu_ink2 *h);   // the tensors put
 // whether the handle's products (gpu_ink2_lin) take tensors of this ggml type: its module has the type's kernel
 bool       gpu_ink2_runs(const gpu_ink2 *h, int type);
+// R4.48.39 stage 2: whether the handle runs an expert stack of this type (its segmented kernel too)
+bool       gpu_ink2_seg_runs(const gpu_ink2 *h, int type);
+// R4.48.39 stage 2, experts (1): whether a stack of this type with per-expert factors (.scale) runs on the device
+bool       gpu_ink2_seg_scaled(const gpu_ink2 *h, int type);
 // the products' activation and output buffers allocated now at these sizes, so a fit check made after it counts them;
 // gpu_ink2_lin then runs a wider product's columns in groups these buffers hold (at least one column, the one case
 // that grows them). False: no device memory.
@@ -809,6 +813,9 @@ bool       gpu_ink2_test_pexpf(gpu_ink2 *h, const float *x, float *y, int n);
 // out[i * ois + t * ots + h]), the short convolution with its history (hist [(K - 1)][C] in and out, NULL none) and its
 // store, the residual add and the softcap
 bool       gpu_ink2_test_rms_rows(gpu_ink2 *h, const float *x, const float *wt, float *y, int n_rows, int H, float eps);
+// TEST-ONLY (R4.48.47 stages B, C): an NVFP4 / IQ3_XXS segmented product through the expert tile and the decode body
+bool       gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_out, int E, const float *esc,
+                              const int *cnt, const float *x, float *y_tile, float *y_ref, long *tile_cols);
 // R4.48.9.3 TEST-ONLY: the resident step's indexed depth read (its tiled scores) over host arrays: the n_pool states
 // normed on the device, then the nq queries over the n_kv rows the list ix names; out [nq][H]
 bool       gpu_ink2_test_depth_attn_ix(gpu_ink2 *h, const float *q, int nq, const float *states, int n_pool,
@@ -856,7 +863,11 @@ gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int 
                              const unsigned char *pack);
 bool       gpu_ink2_kvq8_ok(const gpu_ink2 *h);
 // R4.48.8.5: the bytes the handle's grown buffers hold (a placement's reservations), for --info fit's dry run
-size_t     gpu_ink2_reserved_bytes(gpu_ink2 *h);
+// R4.48.45: the reserved buffers one by one, each as asked; the count (at most max)
+int        gpu_ink2_reserved_caps(gpu_ink2 *h, size_t *caps, int max);
+// R4.48.54: TEST-ONLY, how many buffers the Inkling handles have allocated or grown so far (every handle, the process's
+// count): a route whose buffers are all reserved at load allocates none in a forward
+unsigned long gpu_ink2_test_grow_count(void);
 // TEST-ONLY (R4.48.8.5): k_ink2_kv_store_q8 over [T][C] floats into a zeroed q8 ring of R rows from row s0; the ring back
 bool       gpu_ink2_test_kv_store_q8(gpu_ink2 *h, const float *x, int T, int C, int R, int s0, unsigned char *ring_out);
 size_t     gpu_ink2_kv_bytes(const gpu_ink2_kv *kv);
@@ -877,6 +888,9 @@ void       gpu_ink2_test_attn_ref(gpu_ink2 *h, int on);
 // width, R its dynamic taps nkv x K, nhdr its relative states nh x dr, Q its query width: each the largest layer's),
 // so the fit made after it counts them. False: no device memory. TEST-ONLY gpu_ink2_block_bytes: their bytes now.
 bool       gpu_ink2_reserve_block(gpu_ink2 *h, int T, int H, int C, int R, int nhdr, int Q);
+// R4.48.54: the loop's message step's buffers allocated now for a chunk of T (3 roles x T rows, hidden H, gate rank r),
+// so the fit made after it counts them and a forward of at most T columns allocates none. False: no device memory.
+bool       gpu_ink2_reserve_msg(gpu_ink2 *h, int T, int H, int r);
 size_t     gpu_ink2_block_bytes(gpu_ink2 *h);
 bool       gpu_ink2_attn(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, const int *pos, const float *q, const float *k,
                          const float *v, const float *rl, const float *sk, float *att, int nh, int nkv, int hd,

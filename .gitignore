@@ -35,6 +35,8 @@ test-iq-decode
 test-iq-decode.exe
 test-kq-stage
 test-kq-stage.exe
+test-nvfp4-segt
+test-nvfp4-segt.exe
 test-cuda-tc-kq.out
 test-cuda-moe-legacy.out
 tc-overflow.out
@@ -79,6 +81,8 @@ test-atem-oom.exe
 test-template-families
 test-template-families.exe
 test-sampler
+test-sample-order
+test-sample-order.exe
 test-upload-report
 test-upload-report.exe
 test-sampler.exe
