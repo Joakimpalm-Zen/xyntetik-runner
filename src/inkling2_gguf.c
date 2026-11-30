@@ -4,6 +4,7 @@
 #include "fpclass.h"
 #include "gguf.h"
 #include "quants.h"
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -52,12 +53,21 @@ static int refuse(char *why, size_t wn, const char *fmt, ...) {
 // ---------------------------------------------------------------- metadata
 #define KEY(k) "inkling2_loop." k
 
+// an integer key as an int: a value outside 0..INT_MAX (a negative I32, a U32 or U64 past INT_MAX) is refused here,
+// never narrowed (R4.48.58)
 static int get_u32(gguf_file *f, const char *k, int *out, char *why, size_t wn) {
     gguf_kv *kv = gguf_get(f, k);
     if (!kv || (kv->type != GGUF_T_U32 && kv->type != GGUF_T_I32 && kv->type != GGUF_T_U64))
         return refuse(why, wn, "this inkling2_loop file has no integer key %s, which the loop needs", k);
+    if (kv->type == GGUF_T_I32 && kv->v.i64 < 0) return refuse(why, wn, "%s is %lld, outside 0..%d", k, (long long)kv->v.i64, INT_MAX);
+    if (kv->type != GGUF_T_I32 && kv->v.u64 > (uint64_t)INT_MAX)
+        return refuse(why, wn, "%s is %llu, outside 0..%d", k, (unsigned long long)kv->v.u64, INT_MAX);
     *out = (int)kv->v.u64;
     return 0;
+}
+// a size outside lo..hi is refused by name (R4.48.58: hi is one of inkling2.h's INK2_MAX_* caps)
+static int in_range(const char *what, int v, int lo, int hi, char *why, size_t wn) {
+    return v >= lo && v <= hi ? 0 : refuse(why, wn, "%s %d is outside %d..%d", what, v, lo, hi);
 }
 static int get_f32(gguf_file *f, const char *k, float *out, char *why, size_t wn) {
     gguf_kv *kv = gguf_get(f, k);
@@ -114,8 +124,21 @@ static int read_shape(gguf_file *f, ink2_shape *s, char *why, size_t wn) {
         return refuse(why, wn, "swa_head_dim %d exceeds supported limit %d", s->swa_head_dim, INK2_MAX_HEAD_DIM);
     if (s->d_rel < 1 || s->d_rel > INK2_MAX_HEAD_DIM)
         return refuse(why, wn, "relative_length %d exceeds supported limit %d", s->d_rel, INK2_MAX_HEAD_DIM);
+    // R4.48.58: every other size, before anything is computed from it
+    if (in_range("embedding_length", s->hidden, 1, INK2_MAX_HIDDEN, why, wn) ||
+        in_range("expert_feed_forward_length", s->ff, 1, INK2_MAX_FF, why, wn) ||
+        in_range("expert_count", s->n_expert, 1, INK2_MAX_EXPERT, why, wn) ||
+        in_range("vocab_size", s->vocab, 1, INK2_MAX_VOCAB, why, wn) ||
+        in_range("attention.sliding_window", s->window, 1, INK2_MAX_EXTENT, why, wn) ||
+        in_range("attention.relative_extent", s->rel_extent, 1, INK2_MAX_EXTENT, why, wn) ||
+        in_range("shortconv.l_cache", s->conv_k, 1, INK2_MAX_CONV_K, why, wn) ||
+        in_range("loop.gate_rank", s->loop_gate_rank, 1, INK2_MAX_HIDDEN, why, wn) ||
+        in_range("attention.log_scale_floor", s->log_floor, 1, INT_MAX, why, wn))   // a divisor; any positive int
+        return -1;
+    if (s->vocab_used < 1 || s->vocab_used > s->vocab)
+        return refuse(why, wn, "vocab_size_unpadded %d is outside 1..%d (vocab_size)", s->vocab_used, s->vocab);
     gguf_kv *pat = gguf_get(f, KEY("attention.sliding_window_pattern"));
-    if (!pat || pat->type != GGUF_T_ARR || pat->arr_type != GGUF_T_BOOL || (int)pat->arr_n != s->n_block || !pat->arr_raw)
+    if (!pat || pat->type != GGUF_T_ARR || pat->arr_type != GGUF_T_BOOL || pat->arr_n != (uint64_t)s->n_block || !pat->arr_raw)
         return refuse(why, wn, "attention.sliding_window_pattern is not a bool array of %d layers", s->n_block);
     int nh[INK2_MAX_BLOCK], nkv[INK2_MAX_BLOCK];
     if (arr_i32(f, KEY("attention.head_count"), s->n_block, nh, why, wn) ||
@@ -123,6 +146,10 @@ static int read_shape(gguf_file *f, ink2_shape *s, char *why, size_t wn) {
         return -1;
     int have_full = 0, have_swa = 0;
     for (int b = 0; b < s->n_block; b++) {
+        if (nh[b] < 1 || nh[b] > INK2_MAX_HEADS)
+            return refuse(why, wn, "layer %d's attention.head_count %d is outside 1..%d", b, nh[b], INK2_MAX_HEADS);
+        if (nkv[b] < 1 || nkv[b] > INK2_MAX_HEADS)
+            return refuse(why, wn, "layer %d's attention.head_count_kv %d is outside 1..%d", b, nkv[b], INK2_MAX_HEADS);
         const int swa = ((const unsigned char *)pat->arr_raw)[b] != 0;
         s->block_global[b] = (unsigned char)!swa;
         int *h = swa ? &s->swa_n_head : &s->n_head, *k = swa ? &s->swa_n_kv : &s->n_kv, *seen = swa ? &have_swa : &have_full;
@@ -327,7 +354,7 @@ static int check_stacks(ink2g *g, char *why, size_t wn) {
             snprintf(sn, sizeof sn, "blk.%d.ffn_%s_exps.scale", b, which ? "down" : "gate_up");
             st->w = gguf_find_tensor(g->fp, n);
             st->scale = gguf_find_tensor(g->fp, sn);
-            st->rows = which ? s->hidden : 2 * s->ff;
+            st->rows = which ? s->hidden : 2 * (int64_t)s->ff;
             st->cols = which ? s->ff : s->hidden;
             if (!st->w) return refuse(why, wn, "the file has no %s", n);
             if (st->w->ne[0] != (uint64_t)st->cols || st->w->ne[1] != (uint64_t)st->rows || st->w->ne[2] != (uint64_t)s->n_expert || st->w->ne[3] != 1)
