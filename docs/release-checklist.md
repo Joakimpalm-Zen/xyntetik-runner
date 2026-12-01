@@ -275,6 +275,31 @@ python scripts/release-cuda-gate.py --binary ./runner \
   - Exit 0 only when both pass. 1.13.0: smoke pass, 13 checks, 0 warnings; probe 16/16
     finite and within float rounding.
 
+**Inkling CUDA memory squeeze (required when the release carries that route).**
+On the Linux CUDA host, reserve the card exclusively and run the squeeze on
+the same release recipe binary from the pin commit. Use the 96K community
+file and the admitted UD-Q8_K_XL file, one at a time. Record each file's fit
+at 64K with two slots and check that the fit reports 256 MiB kept. The
+squeeze script starts its own server with two slots for each run.
+
+```sh
+# MODEL is the path to the file for this run.
+RUNNER_INKLING2_CUDA=1 ./runner -m "$MODEL" -c 65536 \
+  --kv q8 --kv-ring on -b 256 --parallel 2 --info fit
+
+python3 scripts/inkling2-squeeze.py ./runner "<96K community model>" \
+  --ctx 65536 --extra "--kv q8 --kv-ring on -b 256" --out "<community result dir>" --hold 300
+python3 scripts/inkling2-squeeze.py ./runner "<UD-Q8_K_XL model>" \
+  --ctx 65536 --extra "--kv q8 --kv-ring on -b 256" --out "<admitted result dir>" --hold 300
+```
+
+Both runs must exit 0. The squeezed server must return the same answer bytes
+as the plain run, complete the rewind, stay healthy, and serve without new
+allocation failures or fallback. Runner's device memory must stay unchanged
+after load, and the second process must be refused memory while Runner
+serves. Record the two results, the fit and the pin binary's SHA256 in the
+gate record.
+
 **Between releases (recommended):** the full gate on main's head once a day, at a quiet
 hour. A session is not a daemon, so something on the box has to start it:
 - **A cron entry on the CUDA host,** for example
