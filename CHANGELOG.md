@@ -13,6 +13,7 @@ file each, until the release folds them in below. Add a new entry there, not her
 
 ## v1.23.0 - 2026-12-01
 
+- Fix an exit-time leak on the refusal of `--session-out` (and `--suspend-after`) for a model whose session image `--resume` would refuse: the refusal now releases the loaded model and tokenizer before it exits, as every other exit after the load does. Found by the sanitized suite; the message and the exit code are unchanged, and there is no other behaviour change.
 - **Determinism scope for Linux same-binary replay** (#1096, #1097, #1098).
   - On Linux the vector math routines (`expf`, `tanhf` and others) come from the system's C library, so the same executable can compute different floating-point values under a different glibc version. Measured in December 2026: one binary gave different logit bytes on glibc 2.39 and 2.43 for one of two models, with the same tokens on both. Byte-identical replay is therefore claimed for the same executable on the same system libraries; anything else is the token tier. On Linux, same-binary replay also requires the same C library version as the recording run.
 
