@@ -2746,6 +2746,60 @@ int main(int argc, char **argv) {
         }
 #undef RNDU
     }
+    // R4.48.33 (ws): NVFP4's decode body (the route's k_mvseg_nvfp4_w, its block read as words) against the SHIPPED
+    // k_mvseg_nvfp4 on the same inputs, every output bit for bit: Inkling's two NVFP4 stack shapes (gate_up 2304 ->
+    // 2304, down 1152 -> 2304), a partial block of rows (100) and a width of three rounds of the decode's 32 lanes
+    // with a tail (4160); three experts of 1, 2 and 5 columns; (x1)'s hard inputs (nibble 8, all-zero blocks, scale
+    // codes 0x00 and 0x7F, subnormal scales; columns of zeros, of -0.0, of huge and subnormal values); factors given
+    // and not. Both are device kernels, so even a NaN must match bit for bit.
+    {
+        static const struct { int n_in, n_out; } sh[] = { { 2304, 2304 }, { 1152, 2304 }, { 1152, 100 }, { 4160, 72 } };
+        static const int cnt[3] = { 1, 2, 5 };
+        const int E = 3, ncol = 8;
+        uint32_t seed = 5151u;
+#define RNDU() (seed = seed * 1664525u + 1013904223u, seed >> 8)
+        for (size_t k = 0; k < sizeof sh / sizeof *sh; k++) {
+            const int n_in = sh[k].n_in, n_out = sh[k].n_out, nb = n_in / 64;
+            const size_t rb = (size_t)nb * 36, wn = (size_t)E * n_out * rb, yn = (size_t)ncol * n_out;
+            unsigned char *w = malloc(wn);
+            float *x = malloc(sizeof(float) * (size_t)ncol * n_in), *yr = malloc(sizeof(float) * yn);
+            float *ys = malloc(sizeof(float) * yn), esc[3];
+            if (!w || !x || !yr || !ys) { CHECK(0, "(ws) out of memory"); free(w); free(x); free(yr); free(ys); break; }
+            for (size_t i = 0; i < wn; i++) w[i] = (unsigned char)RNDU();
+            for (int e = 0; e < E; e++)
+                for (int r = 0; r < n_out; r++)
+                    for (int b = 0; b < nb; b++) {
+                        unsigned char *blk = w + ((size_t)e * n_out + r) * rb + (size_t)b * 36;
+                        const int rk = (r + 3 * e) % 6;   // 0 random, 1 nibble 8, 2 zero blocks, 3 subnormal scales
+                        if (rk == 1) memset(blk + 4, 0x88, 32);
+                        if (rk == 2 && (b & 1)) memset(blk, 0, 36);
+                        if (rk == 3) for (int q = 0; q < 4; q++) blk[q] = (unsigned char)(RNDU() % 8);
+                        if (rk >= 4) for (int q = 0; q < 4; q++) blk[q] = (unsigned char)(0x30 + RNDU() % 16);
+                        if (rk == 0 && b == 0) { blk[0] = 0x00; blk[1] = 0x7F; }
+                    }
+            for (int c = 0; c < ncol; c++)
+                for (int i = 0; i < n_in; i++) {
+                    float v = (float)((int)(RNDU() % 2001u) - 1000) / 250.0f;
+                    if (c % 4 == 1) v = 0.0f;
+                    if (c == 2) v = -0.0f;
+                    if (c == 3) v = (i % 3 == 0) ? 3.0e37f * v : (i % 3 == 1 ? 1.0e-39f * v : v);
+                    x[(size_t)c * n_in + i] = v;
+                }
+            for (int e = 0; e < E; e++) esc[e] = 0.5f + 0.125f * (float)e;
+            for (int wf = 0; wf < 2; wf++) {
+                gpu_ink2 *h = gpu_ink2_bind();
+                const bool ran = h && gpu_ink2_test_seg_vs_shipped(h, w, n_in, n_out, E, wf ? esc : NULL, cnt, x, yr, ys);
+                long nd = 0;
+                for (size_t i = 0; ran && i < yn; i++) nd += memcmp(yr + i, ys + i, 4) != 0;
+                CHECK(ran && nd == 0, "(ws) NVFP4's decode body at %d -> %d (%d blocks a row), 8 columns in 3 experts, "
+                      "factors %s: %s; %ld of %zu outputs differ in their bits from the shipped k_mvseg_nvfp4's (want 0)",
+                      n_in, n_out, nb, wf ? "given" : "none", ran ? "ran" : "did NOT run", nd, yn);
+                gpu_ink2_free(h);
+            }
+            free(w); free(x); free(yr); free(ys);
+        }
+#undef RNDU
+    }
     // R4.48.47 stage C (x2), red first: the IQ3_XXS expert tile (k_mvsegt_iq3_xxs) against the decode body
     // (k_mvseg_iq3_xxs, one launch a column), every output bit for bit. Inkling's gate_up shape (2304 -> 2304), a
     // partial tile of rows (100), the staged chunks' tails (768: 3 superblocks; 2560: 10; 4096: 16); seven experts of

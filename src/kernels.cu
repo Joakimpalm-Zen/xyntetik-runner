@@ -5813,6 +5813,50 @@ extern "C" __global__ void k_mvseg_nvfp4(MVSEG_PARAMS, const float *esc) {
         if (lane == 0) y[row] = a.has_bias ? s + bias[row] : s;
     }
 }
+// R4.48.33 (the k_qknorm pattern: the shipped order, read differently): k_mvseg_nvfp4 with each lane's block loaded
+// as 9 words instead of 36 bytes. Every product and sum is the shipped body's, in the same sequence and the same warp
+// tree, so its outputs are k_mvseg_nvfp4's bit for bit (test-inkling2-cuda (ws)); only the loads change.
+extern "C" __global__ void k_mvseg_nvfp4_w(MVSEG_PARAMS, const float *esc) {
+    MVSEG_HEAD;
+    const float scale = esc ? esc[ex[j0 + (int)blockIdx.y]] : 1.0f;
+    __shared__ float kv[16];
+    if (threadIdx.x < 16) kv[threadIdx.x] = kv_mxfp4[threadIdx.x];
+    LANE_DENSE_HEAD(64)
+    int nb = a.n_in / 64;
+    const uchar *rw = wb + a.w_off + (ulong64)(live ? row : 0) * nb * 36;
+    float s = 0;
+    for (int b0 = 0; b0 < nb; b0 += 32) {
+        int nblk = nb - b0 < 32 ? nb - b0 : 32;
+        LANE_STAGE_XN(xsm, x, b0, nblk, 64)
+        __syncthreads();
+        if (live && (int)lane < nblk) {
+            int b = b0 + (int)lane;
+            const float *xs_ = xsm + lane * (64 + 1);
+            // the block's 36 bytes as 9 words (4-aligned: a row is nb * 36 bytes, an expert n_out rows of them)
+            const unsigned *bw = (const unsigned *)(rw + (ulong64)b * 36);
+            unsigned wq[9];
+#pragma unroll
+            for (int k = 0; k < 9; k++) wq[k] = bw[k];
+            for (int sub = 0; sub < 4; sub++) {
+                float d = ue4m3f((uchar)(wq[0] >> (8 * sub)));
+                const unsigned q0 = wq[1 + 2 * sub], q1 = wq[2 + 2 * sub];
+                const float *xp = xs_ + sub * 16;
+                float t = 0;
+                for (int j = 0; j < 8; j++) {
+                    const unsigned qj = ((j < 4 ? q0 : q1) >> (8 * (j & 3))) & 0xFFu;
+                    t += kv[qj & 0xF] * xp[j];
+                    t += kv[qj >> 4]  * xp[j + 8];
+                }
+                s += d * t;
+            }
+        }
+        __syncthreads();
+    }
+    if (live) {
+        s = warp_sum(s) * scale;
+        if (lane == 0) y[row] = a.has_bias ? s + bias[row] : s;
+    }
+}
 // R4.48.9 D1d.3a, the expert body's BOUNDED launches (the resident step's: no count read back to the host). Each
 // kernel below is its sized twin above, VERBATIM after its first lines, which read the launch's live range from device
 // memory and exit past it: a launch is sized by the bound (NC = T x K columns, the tile bound), the router's tables

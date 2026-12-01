@@ -816,6 +816,9 @@ bool       gpu_ink2_test_rms_rows(gpu_ink2 *h, const float *x, const float *wt, 
 // TEST-ONLY (R4.48.47 stages B, C): an NVFP4 / IQ3_XXS segmented product through the expert tile and the decode body
 bool       gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_out, int E, const float *esc,
                               const int *cnt, const float *x, float *y_tile, float *y_ref, long *tile_cols);
+// TEST-ONLY (R4.48.33): an NVFP4 segmented product through the route's decode body and the shipped k_mvseg_nvfp4
+bool       gpu_ink2_test_seg_vs_shipped(gpu_ink2 *h, const void *w, int n_in, int n_out, int E, const float *esc,
+                                        const int *cnt, const float *x, float *y_route, float *y_shipped);
 // R4.48.9.3 TEST-ONLY: the resident step's indexed depth read (its tiled scores) over host arrays: the n_pool states
 // normed on the device, then the nq queries over the n_kv rows the list ix names; out [nq][H]
 bool       gpu_ink2_test_depth_attn_ix(gpu_ink2 *h, const float *q, int nq, const float *states, int n_pool,
