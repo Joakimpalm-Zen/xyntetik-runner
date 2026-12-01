@@ -72,6 +72,7 @@ typedef struct {
     long n_prompt;
     int min_piece;   // TEST-ONLY: the fewest positions a program call took
     long n_post_up;  // TEST-ONLY: the post histories' host-to-device syncs (post_sync up)
+    bool post_host_newer;   // the host's histories are newer than the device's copies (a chunk ran on the host since)
     bool post_dev_newer;
     bool last_was_step;
     float *post_stage;
@@ -966,6 +967,10 @@ static int dev_prompt(void *dev, int p0, int T, const float *emb_rows, float *lo
     if (r->gpu_err) return -1;
     if (p0 > 0 && !r->seq_block) return 1;   // a sequence begun on 2a's path continues there
     r->seq_block = true;
+    if (r->post_host_newer) {   // the host ran a chunk since the last program: its histories go up first, once
+        if (!post_sync(r, 1)) { r->gpu_err = true; return -1; }
+        r->post_host_newer = false;
+    }
     const int H = r->s.hidden, V = r->s.vocab_used, np = (T + r->prompt_T - 1) / r->prompt_T;
     for (int k = 0, done = 0; k < np; k++) {
         const int n = (T - done) / (np - k);
@@ -1198,6 +1203,7 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     r->n_prompt = 0;
     r->min_piece = INT_MAX;
     r->n_post_up = 0;
+    r->post_host_newer = false;
     if (prompt_req && sh->prompt_T > 0 && sh->step_base >= 0 && r->kv && r->block_on && r->msg_on && r->route_on &&
         r->exp_on) {
         gpu_ink2_step_app *ga = malloc(sizeof *ga * (size_t)r->s.n_app);
@@ -1592,8 +1598,12 @@ float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos,
                                                  (const int *)(tokens + done), chunk_out, chunk_flags,
                                                  NULL, NULL);   // int32_t is int on every target Runner builds for
         // D1d.3b: a chunk the step did not take ran on the host's post-convolution histories: the device copies follow
-        if (st == INK2_OK && (r->step_on || r->prompt_on) && !r->gpu_err && !r->last_was_step && !post_sync(r, 1))
-            r->gpu_err = true;
+        // R4.48.47 stage A: with only the resident prompt on, the copies go up when a program is about to read them
+        // (dev_prompt), not after every chunk: a per-op decode token would pay a transfer no device op reads
+        if (st == INK2_OK && !r->gpu_err && !r->last_was_step) {
+            if (r->step_on) { if (!post_sync(r, 1)) r->gpu_err = true; }
+            else if (r->prompt_on) r->post_host_newer = true;
+        }
         if (st == INK2_OK && r->gpu_err) {   // on the flag alone: it does not depend on r->gpu
             ink2_set_tpool(prev_tp);
             fprintf(stderr, "error: inkling2_loop: the forward at position %d failed on the device\n", pos + done);
