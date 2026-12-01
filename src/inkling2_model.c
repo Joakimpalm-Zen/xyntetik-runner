@@ -1245,7 +1245,7 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     // the copy's order (a placement compared by tensor list: the resident prompt never moves a weight)
     {
         const char *pf_ = getenv("RUNNER_INKLING2_CUDA_TEST_PLACEMENT");
-        FILE *f = pf_ && *pf_ ? fopen(pf_, "w") : NULL;
+        FILE *f = pf_ && *pf_ ? plat_fopen(pf_, "w") : NULL;
         for (int i = 0; f && i < r->n_dev; i++) fprintf(f, "%s\n", r->dev_of[i]->name);
         if (f) fclose(f);
     }
