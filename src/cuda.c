@@ -12934,7 +12934,8 @@ bool gpu_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
 // ================================================================ R4.48.9: Inkling 2 Mini's weights on the device
 // (gpu.h). The stored rows go up byte for byte; the primary context is retained for the handle's life.
 // scale_src (R4.48.47.3 (a1)): the host array the device factors were copied from, so a call can tell its own array
-typedef struct { CUdeviceptr rows, scale; size_t bytes; int n_scale; const float *scale_src; } ink2_dev_tensor;
+// alloc (R4.48.47.4, TEST-ONLY): the allocation when rows sits past its start (gpu_ink2_test_put_offset); 0: rows is it
+typedef struct { CUdeviceptr rows, scale; size_t bytes; int n_scale; const float *scale_src; CUdeviceptr alloc; } ink2_dev_tensor;
 struct gpu_ink2 {
     CUdevice dev; CUcontext ctx; ink2_dev_tensor *t; int n, cap; size_t bytes;
     CUmodule mod; CUfunction mv[KT_N];   // G2a: the batch-1 matvecs of the types Inkling's views take
@@ -12962,6 +12963,7 @@ struct gpu_ink2 {
     CUfunction mvseg_nvfp4_shipped;   // R4.48.33 TEST-ONLY: k_mvseg_nvfp4, the shipped decode body, for (ws)
     CUfunction mvsegt_iq3_xxs;   // R4.48.47 stage C (X2): the IQ3_XXS expert tile, the decode body's rows
     CUfunction mvsegt_iq4_nl;    // R4.48.47.4: the IQ4_NL expert tile, the decode body's rows
+    int test_put_off;            // R4.48.47.4 TEST-ONLY: the next puts' rows this many bytes past their allocation
     CUdeviceptr test_segt_work;   // TEST-ONLY (X2): a device int the IQ3_XXS tile adds its computed columns to
     // R4.48.39 stage 2: a dense product's decode GEMV (k_gemv_*) and its width-classed twins (k_gemvb_*_x4 / x8 / x16,
     // every column the GEMV's bits), for the types that have them; the expert stacks keep mv / mvseg
@@ -13992,6 +13994,13 @@ bool gpu_ink2_test_seg_misaligned(gpu_ink2 *h, const void *w, int n_in, int n_ou
     return ok;
 }
 // TEST-ONLY (R4.48.47.4): whether the sized expert body tiles a stack of this type, with or without per-expert factors
+// R4.48.47.4 (gpu.h): whether device tensor i's rows start at an even address. Every device read of an IQ4_NL block
+// (the decode body's, the tile's, the dense product's) takes the block's f16 scale as one 2-byte load, so an IQ4_NL
+// tensor is only read on the device from an even address (cuMemAlloc's are; its rows and expert stride are multiples
+// of the 18-byte block, so even too)
+bool gpu_ink2_even(const gpu_ink2 *h, int i) { return h && i >= 0 && i < h->n && h->t[i].rows % 2 == 0; }
+// TEST-ONLY (R4.48.47.4): the next puts' rows off bytes past their allocation's start (0: at it)
+void gpu_ink2_test_put_offset(gpu_ink2 *h, int off) { if (h) h->test_put_off = off; }
 bool gpu_ink2_test_tiles(const gpu_ink2 *h, int type, bool scaled) {
     return h && type >= 0 && type < KT_N && ink2_segt_fn_f(h, type, scaled) != NULL;
 }
@@ -15364,13 +15373,16 @@ int gpu_ink2_put(gpu_ink2 *h, const void *rows, size_t bytes, const float *scale
         h->t = nt;
         h->cap = cap;
     }
-    ink2_dev_tensor d = { 0, 0, bytes, n_scale, n_scale ? scale : NULL };
-    if (cu.MemAlloc(&d.rows, bytes) != 0) return -1;
-    if (cu.MemcpyHtoD(d.rows, rows, bytes) != 0) { cu.MemFree(d.rows); return -1; }
+    ink2_dev_tensor d = { 0, 0, bytes, n_scale, n_scale ? scale : NULL, 0 };
+    if (h->test_put_off) {   // TEST-ONLY: the rows test_put_off bytes past the allocation's start
+        if (cu.MemAlloc(&d.alloc, bytes + 4) != 0) return -1;
+        d.rows = d.alloc + (CUdeviceptr)h->test_put_off;
+    } else if (cu.MemAlloc(&d.rows, bytes) != 0) return -1;
+    if (cu.MemcpyHtoD(d.rows, rows, bytes) != 0) { cu.MemFree(d.alloc ? d.alloc : d.rows); return -1; }
     if (n_scale) {
         const size_t sb = sizeof(float) * (size_t)n_scale;
-        if (cu.MemAlloc(&d.scale, sb) != 0) { cu.MemFree(d.rows); return -1; }
-        if (cu.MemcpyHtoD(d.scale, scale, sb) != 0) { cu.MemFree(d.scale); cu.MemFree(d.rows); return -1; }
+        if (cu.MemAlloc(&d.scale, sb) != 0) { cu.MemFree(d.alloc ? d.alloc : d.rows); return -1; }
+        if (cu.MemcpyHtoD(d.scale, scale, sb) != 0) { cu.MemFree(d.scale); cu.MemFree(d.alloc ? d.alloc : d.rows); return -1; }
     }
     h->t[h->n] = d;
     h->bytes += bytes + sizeof(float) * (size_t)n_scale;
@@ -15436,7 +15448,7 @@ void gpu_ink2_free(gpu_ink2 *h) {
         ink2_step_free(h);   // D1d.3b: the resident step's program
         ink2_prompt_free(h);   // R4.48.47 stage A: the resident prompt's
         for (int i = 0; i < h->n; i++) {
-            cu.MemFree(h->t[i].rows);
+            cu.MemFree(h->t[i].alloc ? h->t[i].alloc : h->t[i].rows);
             if (h->t[i].scale) cu.MemFree(h->t[i].scale);
         }
         if (h->dx) cu.MemFree(h->dx);

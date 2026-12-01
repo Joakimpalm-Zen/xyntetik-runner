@@ -189,6 +189,7 @@ prove that a missing factor, declined path or device failure is detected.
 | `RUNNER_INKLING2_CUDA_TEST_ATTN_FAIL` | Fail the indexed attention-core call. |
 | `RUNNER_INKLING2_CUDA_TEST_MSG_FAIL` | Fail the indexed message-step call. |
 | `RUNNER_INKLING2_CUDA_TEST_STEP_FAIL` | Fail the indexed resident-step attempt. |
+| `RUNNER_INKLING2_CUDA_TEST_ODD_IQ4NL=1` | Put each IQ4_NL tensor's device rows one byte off an even address: the load leaves those views on the host, says so once, and runs them there (`tests/test_inkling2_iq4nl_align.py`). |
 | `RUNNER_INKLING2_TEST_FWD_FAIL` | Refuse an instance's indexed forward (from 0) on any route, CPU too, as an allocation failure would: not a device failure, so no surface may report one (`tests/test_inkling2_device_fail.py`, `tests/test_inkling2_fast.c` (o)). |
 | `RUNNER_INKLING2_CUDA_TEST_NO_EXP=1` | Keep the per-product expert-body path. |
 | `RUNNER_INKLING2_CUDA_TEST_NO_ATTN=1` | Keep the attention core and rings on the host. |

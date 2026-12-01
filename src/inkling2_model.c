@@ -292,9 +292,14 @@ static int dev_put(void *c_, const ink2_tensor *t) {
     // made the copy (the file's order), so view k is device tensor k; nothing goes up
     if (c->attach) { if (c->r->n_dev >= c->n) return -1; c->r->dev_of[c->r->n_dev++] = t; return 0; }
     if (c->r->n_dev == c->fail_at) return -1;   // TEST-ONLY (RUNNER_INKLING2_CUDA_TEST_PUT_FAIL=k): the k-th put fails
-    if (gpu_ink2_put(c->r->gpu, view_src(t), view_row_bytes(t) * (size_t)view_rows(t), t->q_scale, view_scales(t)) !=
-        c->r->n_dev)
-        return -1;
+    // TEST-ONLY (R4.48.47.4, RUNNER_INKLING2_CUDA_TEST_ODD_IQ4NL=1): an IQ4_NL view's rows one byte off an even address
+    const char *odd = getenv("RUNNER_INKLING2_CUDA_TEST_ODD_IQ4NL");
+    const bool off1 = odd && !strcmp(odd, "1") && view_qtype(t) == T_IQ4_NL;
+    if (off1) gpu_ink2_test_put_offset(c->r->gpu, 1);
+    const int got = gpu_ink2_put(c->r->gpu, view_src(t), view_row_bytes(t) * (size_t)view_rows(t), t->q_scale,
+                                 view_scales(t));
+    if (off1) gpu_ink2_test_put_offset(c->r->gpu, 0);
+    if (got != c->r->n_dev) return -1;
     c->r->dev_of[c->r->n_dev++] = t;   // not marked on the device yet: dev_mark, once every put succeeded
     return 0;
 }
@@ -303,9 +308,23 @@ static int dev_put(void *c_, const ink2_tensor *t) {
 static void dev_unmark(ink2_rt *r) {
     for (int i = 0; i < r->n_dev; i++) ink2g_set_dev(r->g, r->dev_of[i], NULL, 0);
 }
+// R4.48.47.4: an IQ4_NL view whose device rows start at an odd address is not marked: every device read of an IQ4_NL
+// block (the decode body's, the tile's, the dense product's) takes its f16 scale as one 2-byte load, which an odd
+// address faults. So the view stays the host's, and its products, its expert body and its routing run there before
+// any kernel would read it. cuMemAlloc's addresses are even, so only a TEST-ONLY placement reaches this
+// (RUNNER_INKLING2_CUDA_TEST_ODD_IQ4NL=1).
 static bool dev_mark(ink2_rt *r) {
-    for (int i = 0; i < r->n_dev; i++)
+    int odd = 0;
+    for (int i = 0; i < r->n_dev; i++) {
+        if (view_qtype(r->dev_of[i]) == T_IQ4_NL && (!gpu_ink2_even(r->gpu, i) || r->dev_of[i]->q_row_bytes % 2)) {
+            odd++;
+            continue;
+        }
         if (ink2g_set_dev(r->g, r->dev_of[i], r, i)) { dev_unmark(r); return false; }
+    }
+    if (odd)
+        fprintf(stderr, "note: inkling2_loop: %d IQ4_NL tensor%s at an odd device address stay on the host (the device "
+                        "reads their blocks' scales as 2-byte loads)\n", odd, odd > 1 ? "s" : "");
     return true;
 }
 // G2a: the engine's product of a device-held view, on the device (gpu_ink2_lin); x gathered and y scattered here
