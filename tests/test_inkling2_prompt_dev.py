@@ -1,0 +1,84 @@
+"""R4.48.47 stage A: the resident prompt (the decode step's program at T positions) on a CUDA host.
+
+The fit charges the resident prompt's program, at the widest width that fits beside every weight on the device: the
+chunk's (-b), then halved while it stays at least 64. A prompt buffer never takes a weight off the device: the
+placement is decided without it, and when no width fits the prompt keeps today's route. --info fit names the width
+and its bytes ('dev prompt'). TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1 keeps today's route.
+"""
+
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from inkling2_tiny import _kvs, _tensors, _write  # noqa: E402
+
+CTX = 512
+
+
+@pytest.fixture(scope="module")
+def tiny(tmp_path_factory):
+    d = tmp_path_factory.mktemp("ink2prompt")
+    return _write(d / "tiny.gguf", _kvs(), _tensors())
+
+
+def _env(**extra):
+    e = dict(os.environ, RUNNER_INKLING2_CUDA="1")
+    e.pop("RUNNER_INKLING2_ROUTE", None)
+    for k in ("RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV", "RUNNER_INKLING2_CUDA_TEST_FREE",
+              "RUNNER_INKLING2_CUDA_TEST_PROMPT_T"):
+        e.pop(k, None)
+    e.update(extra)
+    return e
+
+
+def _fit(runner_bin, model, batch, **extra):
+    out = subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "auto", "-c", str(CTX), "-b", str(batch),
+                          "--kv", "q8", "--info", "fit"], capture_output=True, encoding="utf-8", errors="replace",
+                         env=_env(**extra), timeout=600).stdout
+    if "CUDA route:" not in out:
+        pytest.skip("no CUDA device here: the device fit is a CUDA host's")
+    terms = {}
+    for k in ("dev weights", "dev small", "dev slots", "dev kept", "non-weight"):
+        m = re.search(re.escape(k) + r"\s+[0-9.]+ GiB \((\d+) bytes", out)
+        assert m, (k, out)
+        terms[k] = int(m.group(1))
+    m = re.search(r"dev prompt\s+[0-9.]+ GiB \((\d+) bytes: the resident prompt's program at T (\d+);", out)
+    terms["prompt"] = (int(m.group(1)), int(m.group(2))) if m else None
+    n = re.search(r"dev prompt\s+none \(([^)]*)\)", out)
+    terms["prompt none"] = n.group(1) if n else None
+    terms["whole"] = "CUDA route: every weight on the device" in out
+    return terms, out
+
+
+def test_the_fit_charges_the_resident_prompt_at_the_chunk(runner_bin, tiny):
+    """Condition 1: --info fit names the program's width (the chunk's, -b 8) and its bytes, counted in non-weight;
+    the TEST-ONLY switch takes the term away and says so, and nothing else in the fit moves."""
+    on, out = _fit(runner_bin, tiny, 8)
+    assert on["prompt"] and on["prompt"][1] == 8 and on["prompt"][0] > 0, out
+    off, out_off = _fit(runner_bin, tiny, 8, RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV="1")
+    assert off["prompt"] is None and off["prompt none"] == "RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1", out_off
+    assert on["non-weight"] - off["non-weight"] == on["prompt"][0], (on, off)
+    for k in ("dev weights", "dev small", "dev slots", "dev kept"):
+        assert on[k] == off[k], (k, on, off)
+    capped, out_c = _fit(runner_bin, tiny, 8, RUNNER_INKLING2_CUDA_TEST_PROMPT_T="4")   # the TEST-ONLY width cap
+    assert capped["prompt"] and capped["prompt"][1] == 4 and capped["prompt"][0] < on["prompt"][0], out_c
+
+
+def test_a_prompt_buffer_never_takes_a_weight_off_the_device(runner_bin, tiny):
+    """The weights-first rule: with the room between the program's bytes at 256 and at 128 positions, the fit picks
+    128; with room for none (even 64), the prompt keeps today's route. In both, every weight stays on the device and
+    the weights' bytes do not move."""
+    full, out = _fit(runner_bin, tiny, 256)
+    assert full["prompt"] and full["prompt"][1] == 256 and full["whole"], out
+    base = full["dev weights"] + full["dev small"] + full["dev slots"] + full["dev kept"]
+    between, out_b = _fit(runner_bin, tiny, 256, RUNNER_INKLING2_CUDA_TEST_FREE=str(base + full["prompt"][0] - 1))
+    assert between["prompt"] and between["prompt"][1] == 128 and between["prompt"][0] < full["prompt"][0], out_b
+    assert between["whole"] and between["dev weights"] == full["dev weights"], out_b
+    none, out_n = _fit(runner_bin, tiny, 256, RUNNER_INKLING2_CUDA_TEST_FREE=str(base + 1))
+    assert none["prompt"] is None and none["prompt none"] and "fits beside every weight" in none["prompt none"], out_n
+    assert none["whole"] and none["dev weights"] == full["dev weights"], out_n
