@@ -13050,7 +13050,7 @@ gpu_ink2 *gpu_ink2_bind(void) {
     }
     // D2: the segmented twins of the same five, for the expert body's fused launches
     static const struct { int type; const char *name; } ms[] = {
-        { T_F32, "k_mvseg_f32" }, { T_BF16, "k_mvseg_bf16" }, { T_Q8_0, "k_mvseg_q8_0" }, { T_NVFP4, "k_mvseg_nvfp4_w" },
+        { T_F32, "k_mvseg_f32" }, { T_BF16, "k_mvseg_bf16" }, { T_Q8_0, "k_mvseg_q8_0" }, { T_NVFP4, "k_mvseg_nvfp4_w2" },
         { T_IQ3_XXS, "k_mvseg_iq3_xxs" }, { T_IQ3_S, "k_mvseg_iq3_s" }, { T_IQ4_NL, "k_mvseg_iq4_nl" },
         { T_IQ4_XS, "k_mvseg_iq4_xs" },
         { T_Q4_K, "k_mvseg_q4_K" }, { T_Q5_0, "k_mvseg_q5_0" },   // R4.48.39 stage 2, experts (4) and (5): unscaled only
@@ -13289,7 +13289,8 @@ bool gpu_ink2_lin(gpu_ink2 *h, int i, int type, size_t row_bytes, int64_t row0, 
 static bool ink2_mvseg(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int jb, int nc, CUdeviceptr x,
                        int xcs, CUdeviceptr y, int ycs, CUdeviceptr d_ex, uint64_t w_es, CUdeviceptr esc) {
     unsigned rpb = 4, block = 128;
-    if (type == T_NVFP4 || type == T_IQ4_NL || type == T_Q5_0) { rpb = 8; block = 256; }   // a lane a block, the column staged
+    if (type == T_NVFP4) { rpb = 16; block = 512; }   // R4.48.33: k_mvseg_nvfp4_w2, 16 rows a block (the shipped took 8)
+    else if (type == T_IQ4_NL || type == T_Q5_0) { rpb = 8; block = 256; }   // a lane a block, the column staged
     else if (type == T_IQ3_XXS || type == T_IQ3_S) rpb = 8;   // IQ_LANE_MV1: 4 warps of IQ_ROWS rows
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
     // R4.48.39 stage 2, experts (1): a scaled stack of a type whose mvseg takes no factor runs its _s twin (the same

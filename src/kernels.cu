@@ -5813,27 +5813,36 @@ extern "C" __global__ void k_mvseg_nvfp4(MVSEG_PARAMS, const float *esc) {
         if (lane == 0) y[row] = a.has_bias ? s + bias[row] : s;
     }
 }
-// R4.48.33 (the k_qknorm pattern: the shipped order, read differently): k_mvseg_nvfp4 with each lane's block loaded
-// as 9 words instead of 36 bytes. Every product and sum is the shipped body's, in the same sequence and the same warp
-// tree, so its outputs are k_mvseg_nvfp4's bit for bit (test-inkling2-cuda (ws)); only the loads change.
-extern "C" __global__ void k_mvseg_nvfp4_w(MVSEG_PARAMS, const float *esc) {
+// R4.48.33 (the k_qknorm pattern: the shipped order, read differently): k_mvseg_nvfp4 with its weights read as words.
+// Each warp's 32 blocks are staged into shared memory by coalesced word loads, and each lane reads its own block's 9
+// words from there (the bytes taken out by shifts) instead of 36 byte loads; 16 rows a 512-thread block, so a block's
+// x staging serves twice the rows. Each lane still owns the same block and computes the shipped body's products and
+// sums in the same sequence and the same warp tree, so its outputs are k_mvseg_nvfp4's bit for bit (test-inkling2-cuda
+// (ws)); only the loads change.
+extern "C" __global__ void k_mvseg_nvfp4_w2(MVSEG_PARAMS, const float *esc) {
     MVSEG_HEAD;
     const float scale = esc ? esc[ex[j0 + (int)blockIdx.y]] : 1.0f;
     __shared__ float kv[16];
+    __shared__ unsigned wsm[16 * 32 * 9];   // a warp's 32 blocks, 9 words each; 16 warps a block
     if (threadIdx.x < 16) kv[threadIdx.x] = kv_mxfp4[threadIdx.x];
     LANE_DENSE_HEAD(64)
+    unsigned *wq_ = wsm + (threadIdx.x >> 5) * (32 * 9);
     int nb = a.n_in / 64;
     const uchar *rw = wb + a.w_off + (ulong64)(live ? row : 0) * nb * 36;
     float s = 0;
     for (int b0 = 0; b0 < nb; b0 += 32) {
         int nblk = nb - b0 < 32 ? nb - b0 : 32;
         LANE_STAGE_XN(xsm, x, b0, nblk, 64)
+        {   // the warp's blocks b0 .. b0 + nblk - 1 of its row, staged with coalesced word loads (4-aligned)
+            const unsigned *src = (const unsigned *)(rw + (ulong64)b0 * 36);
+            for (int i = (int)lane; i < nblk * 9; i += 32) wq_[i] = src[i];
+        }
         __syncthreads();
         if (live && (int)lane < nblk) {
             int b = b0 + (int)lane;
             const float *xs_ = xsm + lane * (64 + 1);
-            // the block's 36 bytes as 9 words (4-aligned: a row is nb * 36 bytes, an expert n_out rows of them)
-            const unsigned *bw = (const unsigned *)(rw + (ulong64)b * 36);
+            // the block's 9 words from the warp's staged run (a 9-word stride: no bank conflict)
+            const unsigned *bw = wq_ + lane * 9;
             unsigned wq[9];
 #pragma unroll
             for (int k = 0; k < 9; k++) wq[k] = bw[k];
