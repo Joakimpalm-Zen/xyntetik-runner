@@ -11,6 +11,16 @@ file each, until the release folds them in below. Add a new entry there, not her
 
 ## Unreleased
 
+## v1.22.1 - 2026-12-01
+
+- **Security: an Inkling 2 Mini file with out-of-range header values is refused by name; one such file could crash
+  Runner at load** (R4.48.58).
+  - In 1.22.0, an `inkling2_loop` GGUF whose header declared a size far out of range could make the load write past
+    the end of a fixed-size array and crash, and other out-of-range values were narrowed silently, so such a file
+    could load with a nonsensical setting. Every integer the header declares is now range-checked where it is read,
+    against a named ceiling far above the published model's, and a value out of range is refused with a sentence
+    that names the key. A file whose header is in range loads and runs as before.
+
 ## v1.22.0 - 2026-11-26
 ### Features
 
