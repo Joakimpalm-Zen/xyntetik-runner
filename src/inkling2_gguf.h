@@ -51,6 +51,8 @@ int ink2g_fill_expert(void *ctx, const char *stack, int e, float *dst, int64_t *
 #define INK2G_CTRL_NO_FLIP      2   // static_weight transposed back without reversing the taps
 #define INK2G_CTRL_SWAP_NIBBLE  4   // NVFP4 element j in the high nibble
 void ink2g_set_control(ink2g *g, int flags);
+// TEST-ONLY (R4.48.47.3 (d1)): the name index, dropped after slot drop_at and filled on past it; the mismatches
+int ink2g_test_index(int n_names, int drop_at, int *cap);
 // The expert storage of physical layer b's gate_up stack: 'N' NVFP4 + .scale, 'B' BF16, 'F' F32, 'Q' another ggml type
 // (Runner's dequantizer; with a .scale beside it, the decoded value times the expert's factor).
 char ink2g_expert_kind(const ink2g *g, int b);

@@ -547,11 +547,13 @@ static void hidx_put(ink2g *g, int i) {
     while (g->hidx[k]) k = (k + 1) & (uint32_t)(g->hcap - 1);
     g->hidx[k] = i + 1;
 }
-// the index after slot n_slots - 1 joined: grown (and every slot put again) when it would pass half full. When the grown
-// table cannot be had the index is dropped and lookups scan, as before (the index only makes them faster)
+// the index after slot n_slots - 1 joined: when it would pass half full, rebuilt at the smallest power of two at least
+// twice the slots (and every slot put again). When that table cannot be had the index is dropped and lookups scan, as
+// before (the index only makes them faster); the next slot tries again
 static void hidx_add(ink2g *g) {
     if (2 * g->n_slots > g->hcap) {
-        const int cap = g->hcap ? 2 * g->hcap : 2048;
+        int cap = 16;
+        while (cap < 2 * g->n_slots) cap *= 2;
         int *nt = calloc((size_t)cap, sizeof *nt);
         if (!nt) { free(g->hidx); g->hidx = NULL; g->hcap = 0; return; }
         free(g->hidx);
@@ -561,6 +563,16 @@ static void hidx_add(ink2g *g) {
         return;
     }
     if (g->hidx) hidx_put(g, g->n_slots - 1);
+}
+// the slot holding name, or -1: by the index (R4.48.47.3 (d1); a name it lacks is in no slot), else by the scan
+static int slot_find(const ink2g *g, const char *name) {
+    if (g->hidx) {
+        for (uint32_t k = name_hash(name) & (uint32_t)(g->hcap - 1); g->hidx[k]; k = (k + 1) & (uint32_t)(g->hcap - 1))
+            if (!strcmp(g->slots[g->hidx[k] - 1]->name, name)) return g->hidx[k] - 1;
+        return -1;
+    }
+    for (int i = 0; i < g->n_slots; i++) if (!strcmp(g->slots[i]->name, name)) return i;
+    return -1;
 }
 static slot_t *slot_new(ink2g *g, const char *name) {
     if (g->n_slots == g->cap_slots) {
@@ -583,12 +595,8 @@ static const ink2_stack_t *stack_of(const ink2g *g, const char *name);
 const ink2_tensor *ink2g_get(void *ctx, const char *name) {
     ink2g *g = ctx;
     const ink2_shape *s = &g->s;
-    if (g->hidx) {   // R4.48.47.3 (d1): by the index; a name it lacks is in no slot
-        for (uint32_t k = name_hash(name) & (uint32_t)(g->hcap - 1); g->hidx[k]; k = (k + 1) & (uint32_t)(g->hcap - 1))
-            if (!strcmp(g->slots[g->hidx[k] - 1]->name, name)) return &g->slots[g->hidx[k] - 1]->t;
-    } else {
-        for (int i = 0; i < g->n_slots; i++) if (!strcmp(g->slots[i]->name, name)) return &g->slots[i]->t;
-    }
+    const int found = slot_find(g, name);
+    if (found >= 0) return &g->slots[found]->t;
     int64_t d[4] = { 1, 1, 1, 1 };
     const int nd = ref_dims(s, name, d);
     if (!nd) return NULL;
@@ -740,6 +748,31 @@ int ink2g_decode_all(ink2g *g, size_t *bytes) {
     return 0;
 }
 
+// TEST-ONLY (R4.48.47.3 (d1)): a store of n_names slots ("index.test.<i>"), its index dropped after slot drop_at as a
+// refused growth drops it, then filled on past it; every name must find its own slot. The mismatches (-1 when the
+// store could not be made), and in *cap the index's final capacity (0: none)
+int ink2g_test_index(int n_names, int drop_at, int *cap) {
+    ink2g *g = calloc(1, sizeof *g);
+    if (!g) return -1;
+    int bad = 0;
+    char name[64];
+    for (int i = 0; i < n_names && bad >= 0; i++) {
+        snprintf(name, sizeof name, "index.test.%d", i);
+        if (!slot_new(g, name)) bad = -1;
+        if (i == drop_at) { free(g->hidx); g->hidx = NULL; g->hcap = 0; }
+    }
+    for (int i = 0; i < n_names && bad >= 0; i++) {
+        snprintf(name, sizeof name, "index.test.%d", i);
+        bad += slot_find(g, name) != i;
+    }
+    if (bad >= 0 && slot_find(g, "index.test.none") != -1) bad++;
+    if (cap) *cap = g->hidx ? g->hcap : 0;
+    for (int i = 0; i < g->n_slots; i++) free(g->slots[i]);
+    free(g->slots);
+    free(g->hidx);
+    free(g);
+    return bad;
+}
 void ink2g_set_control(ink2g *g, int flags) {
     for (int i = 0; i < g->n_slots; i++) { free(g->slots[i]->data); free(g->slots[i]); }
     g->n_slots = 0;
