@@ -9640,15 +9640,23 @@ static void suppress_logits(const model_t *m, float *logits) {
 
 typedef struct { float *logits; float scale, cap; } head_transform_job;
 
+// A vector libm tanhf can round differently from the scalar tail. Keep the
+// softcap scalar so a worker boundary cannot change a logit's bits.
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("no-tree-vectorize")))
+#endif
 static void head_transform_range(void *ctx, int lo, int hi) {
     const head_transform_job *job = ctx;
-    // Muse Glimmer scales before softcapping. Each logit keeps its own
-    // tanhf (p_tanhf under portable math), independent of the range split.
+    // Muse Glimmer scales before softcapping.
     if (job->scale != 1.0f && job->scale != 0.0f)
         for (int i = lo; i < hi; i++) job->logits[i] *= job->scale;
-    if (job->cap > 0)
+    if (job->cap > 0) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
         for (int i = lo; i < hi; i++)
             job->logits[i] = job->cap * tanhf(job->logits[i] / job->cap);
+    }
 }
 
 // The shared host head, also used on the logits returned by the device.

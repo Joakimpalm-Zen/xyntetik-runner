@@ -312,6 +312,9 @@ jobs:
         run: |
           make test-quants-simd ARCH_FLAGS=-march=x86-64-v3
           ./test-quants-simd
+      - name: Final logit head with the Linux release flags
+        run: |
+          make -j2 STRICT=1 CFLAGS="-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3" test-head-pool-release
       - name: SIMD gates at -march=x86-64-v4
         run: |
           if [ "$(grep -c avx512f /proc/cpuinfo || true)" = "0" ]; then

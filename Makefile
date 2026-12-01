@@ -521,9 +521,17 @@ endif
 CC_IS_CLANG := $(if $(findstring clang,$(shell $(CC) --version 2>/dev/null)),1,)
 MODEL_CFLAGS = $(CFLAGS) $(if $(and $(CC_IS_CLANG),$(filter -ffast-math,$(CFLAGS)),$(if $(filter -ffp-contract=off,$(CFLAGS)),,1)),-ffp-contract=fast-honor-pragmas -Wno-overriding-option)
 
-$(OBJDIR)/model.o: src/model.c $(HDR) Makefile
+HEAD_SOFTCAP_CHECK = $(PYTHON) scripts/check-head-softcap.py $(OBJDIR)/model.o \
+                     $(if $(filter -DRUNNER_PORTABLE_MATH%,$(MODEL_CFLAGS)),portable,libm) $(CC)
+
+$(OBJDIR)/model.o: src/model.c $(HDR) Makefile scripts/check-head-softcap.py
 	@mkdir -p $(dir $@)
 	$(CC) $(MODEL_CFLAGS) -I src -c $< -o $@
+ifeq ($(BUILD_OS),Linux)
+ifneq ($(CI),)
+	$(HEAD_SOFTCAP_CHECK)
+endif
+endif
 
 $(OBJDIR)/%.o: src/%.c $(HDR)
 	@mkdir -p $(dir $@)
@@ -1504,6 +1512,13 @@ $(OBJDIR)/head-pool.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 .PHONY: test-head-pool
 test-head-pool: $(TEST_HEAD_POOL) $(OBJDIR)/head-pool.gguf
 	./$(TEST_HEAD_POOL) $(OBJDIR)/head-pool.gguf
+
+# Exercise the release flags and inspect the resulting Linux head worker.
+.PHONY: test-head-pool-release
+test-head-pool-release: test-head-pool
+ifeq ($(BUILD_OS),Linux)
+	$(HEAD_SOFTCAP_CHECK)
+endif
 
 test-lora-q8.full.gguf: test-q8.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-lora.py test-q8.gguf test-lora-q8
