@@ -1841,6 +1841,26 @@ int main(int argc, char **argv) {
             CHECK(lon && loff && !memcmp(lon, loff, sizeof(float) * V),
                   "(ao) the last row alone (INK2_LOGITS_LAST) equals today's route's byte for byte (%s)",
                   lon && loff && !memcmp(lon, loff, sizeof(float) * V) ? "yes" : "NO");
+            // the hand-over costs a prompt, not a token (oracle's stop check (iii)): the 4 per-op decodes after the prompt
+            // send no history up (the host's copies are newer only until a program reads them); a prompt that continues
+            // the sequence (2 positions at 24) sends them up once, and its rows are today's route's
+            {
+                model_t *q1 = load_pd(argv[1], 16, true, NULL, NULL, NULL), *q0 = load_pd(argv[1], 16, false, NULL, NULL, NULL);
+                float *a1 = q1 ? prompt_then_steps(q1, 20) : NULL, *a0 = q0 ? prompt_then_steps(q0, 20) : NULL;
+                const long up_dec = q1 ? model_inkling2_cuda_post_ups(q1) : -2;
+                const size_t V1 = q1 ? (size_t)q1->n_vocab : 0;
+                const bool f1 = a1 && model_inkling2_forward(q1, PROMPT_L, 2, N_TOK, true, true),
+                           f0 = a0 && model_inkling2_forward(q0, PROMPT_L, 2, N_TOK, true, true);
+                const bool same = f1 && f0 && !memcmp(model_inkling2_row(q1, 0), model_inkling2_row(q0, 0), sizeof(float) * V1) &&
+                                  !memcmp(model_inkling2_row(q1, 1), model_inkling2_row(q0, 1), sizeof(float) * V1);
+                const long up_all = q1 ? model_inkling2_cuda_post_ups(q1) : -2, qpc = q1 ? model_inkling2_cuda_prompt_calls(q1) : -2;
+                CHECK(up_dec == 0 && up_all == 1 && qpc == 3 && same,
+                      "(ao) the post histories go up %ld times over 4 per-op decodes (want 0) and %ld times after a prompt "
+                      "continuing at 24 (want 1); prompt calls %ld (want 3); the continuation's rows equal today's: %s",
+                      up_dec, up_all, qpc, same ? "yes" : "NO");
+                free(a1); free(a0);
+                drop(q1); drop(q0);
+            }
             // the program's bytes as allocated against the fit's charge (within 16 MiB; the same function sizes both)
             size_t pb[2] = { 0, 0 };
             const bool hb = on && model_inkling2_cuda_prompt_bytes(on, pb);

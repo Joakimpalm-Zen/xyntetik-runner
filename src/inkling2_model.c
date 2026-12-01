@@ -71,6 +71,7 @@ typedef struct {
     int prompt_T;
     long n_prompt;
     int min_piece;   // TEST-ONLY: the fewest positions a program call took
+    long n_post_up;  // TEST-ONLY: the post histories' host-to-device syncs (post_sync up)
     bool post_dev_newer;
     bool last_was_step;
     float *post_stage;
@@ -925,6 +926,7 @@ static bool post_sync(ink2_rt *r, int up) {
             if (!hs) return false;
             if (up) memcpy(st, hs, sizeof(float) * one); else memcpy(hs, st, sizeof(float) * one);
         }
+    if (up) r->n_post_up++;
     return !up || gpu_ink2_kv_post_sync(r->kv, r->post_stage, 1);
 }
 // the engine's step op: declines (1) unless this instance's step is on and its sequence's blocks are the device's; a
@@ -1195,6 +1197,7 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     r->prompt_on = false;
     r->n_prompt = 0;
     r->min_piece = INT_MAX;
+    r->n_post_up = 0;
     if (prompt_req && sh->prompt_T > 0 && sh->step_base >= 0 && r->kv && r->block_on && r->msg_on && r->route_on &&
         r->exp_on) {
         gpu_ink2_step_app *ga = malloc(sizeof *ga * (size_t)r->s.n_app);
@@ -2004,6 +2007,10 @@ bool model_inkling2_cuda_step_bytes(const model_t *m, size_t out[5]) {
     out[3] = dev_alloc_bytes(gpu_ink2_kv_post_bytes(r->kv));
     out[4] = same;
     return true;
+}
+long model_inkling2_cuda_post_ups(const model_t *m) {
+    const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
+    return r ? r->n_post_up : -1;
 }
 long model_inkling2_cuda_prompt_calls(const model_t *m) {
     const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;

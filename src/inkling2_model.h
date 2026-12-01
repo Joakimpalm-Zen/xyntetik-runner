@@ -103,6 +103,7 @@ bool   model_inkling2_cuda_step_bytes(const model_t *m, size_t out[5]);
 // out[1] as allocated (the program's allocations, and when no decode step carries them the step's small tensors and
 // this slot's post convolutions' copies, each through dev_alloc_bytes)
 long   model_inkling2_cuda_prompt_calls(const model_t *m);
+long   model_inkling2_cuda_post_ups(const model_t *m);   // TEST-ONLY: the post histories' host-to-device syncs
 int    model_inkling2_cuda_prompt_width(const model_t *m);
 int    model_inkling2_cuda_prompt_min_piece(const model_t *m);
 bool   model_inkling2_cuda_prompt_bytes(const model_t *m, size_t out[2]);
