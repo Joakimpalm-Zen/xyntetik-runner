@@ -173,10 +173,10 @@ project venv, not the system python3).
    Every 15 s, read `sysctl -n vm.swapusage` and
    `sysctl -n kern.memorystatus_vm_pressure_level`. Stop the run if swap used rises
    more than 1.5 GB over its value at the start of the run, or if the pressure
-   level is 2 (warning) or 4 (critical). Log the start value and the peak rise in
-   the PR's gate record. Do not use an absolute swap figure: macOS keeps the swap
-   file allocated after a spike, so an absolute stop trips on memory that is not
-   under pressure. In 1.13.0 the first run was stopped at an absolute 1,900 MB
+   reaches level 4 (critical). Log level 2 (warning), the starting swap use and
+   the peak swap rise in the PR's gate record. Do not use an absolute swap
+   figure: macOS keeps the swap file allocated after a spike, so an absolute
+   stop trips on memory that is not under pressure. In 1.13.0 the first run was stopped at an absolute 1,900 MB
    (2,245 MB, with 73% of memory free). The rerun under the rise rule started at
    2,141 MB and rose 55 MB: 2,227 passed, 115 skipped, exit 0.
 2. **conformance**, with the optional client SDKs installed for the run so nothing
