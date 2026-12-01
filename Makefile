@@ -1294,6 +1294,22 @@ $(OBJDIR)/test-kv-lazy-h32.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 test-cuda-kv-lazy: $(TEST_CUDA_KV_LAZY) $(OBJDIR)/test-kv-lazy-h32.gguf
 	./$(TEST_CUDA_KV_LAZY) $(OBJDIR)/test-kv-lazy-h32.gguf
 
+# S2 (R18.12.2) poisoned host-KV gate under ASan+UBSan (every TU instrumented;
+# MinGW ships no libasan, so Windows runs the same gate without sanitizers).
+TEST_KV_LAZY_SAN_SRC = tests/test_cuda_kv_lazy.c src/gguf.c src/compat.c src/quants.c \
+                       src/tokenizer.c src/model.c $(INKLING2_SRC) src/sample.c \
+                       src/jsonmode.c $(SCHEMA_SRC) src/json.c src/engine.c \
+                       src/vramreg.c $(GPU_SRC)
+TEST_KV_LAZY_SAN = $(if $(filter Windows,$(BUILD_OS)),,-fsanitize=address,undefined -fno-sanitize-recover=undefined -DTEST_ASAN)
+TEST_KV_LAZY_SAN_ENV = $(if $(filter Windows,$(BUILD_OS)),,ASAN_OPTIONS=protect_shadow_gap=0:detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1)
+$(OBJDIR)/test-cuda-kv-lazy-asan$(if $(filter Windows,$(BUILD_OS)),.exe): $(TEST_KV_LAZY_SAN_SRC) $(HDR) src/kernels_ptx.h
+	@mkdir -p $(dir $@)
+	$(CC) -O1 -g $(TEST_KV_LAZY_SAN) -fno-omit-frame-pointer -fno-fast-math -std=gnu11 \
+	    -Wall -Wextra -Wno-unused-parameter $(GPU_BACKEND_DEF) -I src \
+	    $(TEST_KV_LAZY_SAN_SRC) -o $@ $(LDFLAGS)
+test-cuda-kv-lazy-asan: $(OBJDIR)/test-cuda-kv-lazy-asan$(if $(filter Windows,$(BUILD_OS)),.exe) $(OBJDIR)/test-kv-lazy-h32.gguf
+	$(TEST_KV_LAZY_SAN_ENV) ./$(OBJDIR)/test-cuda-kv-lazy-asan$(if $(filter Windows,$(BUILD_OS)),.exe) $(OBJDIR)/test-kv-lazy-h32.gguf
+
 # --kv f32 on CUDA (R6.33): the device stores the source bytes (test-cuda-kv-fp4's
 # f32 layout), its f32 cache answers to f16's contracts against the CPU's f32 on
 # every route a row width sizes (KV_TOL_F32_ROUTES names the routes each
@@ -5548,7 +5564,7 @@ test-anchors: runner test.gguf $(TEST_LORA_GRAD) $(DIFFTOK)
 	    --allow-skip 'this OS refuses a deliberate self-connect' .build/ci/anchors.xml
 
 .PHONY: test-anchors
-.PHONY: test-gpu-stub test-cuda-nvfp4 test-cuda-hybrids test-cuda-olmo2 test-cuda-qknorm-full test-cuda-kv-lazy test-cuda-qwen4exp test-cuda-qwen35moe test-ts-client test-cuda-gated test-cuda-batch-identity test-cuda-spec-identity test-cuda-longrope test-cuda-batch-columns test-cuda-batch-q35
+.PHONY: test-gpu-stub test-cuda-nvfp4 test-cuda-hybrids test-cuda-olmo2 test-cuda-qknorm-full test-cuda-kv-lazy test-cuda-kv-lazy-asan test-cuda-qwen4exp test-cuda-qwen35moe test-ts-client test-cuda-gated test-cuda-batch-identity test-cuda-spec-identity test-cuda-longrope test-cuda-batch-columns test-cuda-batch-q35
 .PHONY: test-gates test-gates-core test-gates-batch test-python
 .PHONY: test-deepseek2 test-metal-kv-fp4 test-metal-olmo2 FORCE makefile-noop test-python-deps test-makefile-sane test-cuda-iquants test-tc-overflow fixture-scale-note clean debug ptx test test-bare-invocation test-help-interface test-shader-embed test-metal-shader-gate test-apertus test-moe test-prune-experts test-metal-fallback test-metal-prefill test-metal-kquant test-metal-decode-only test-metal-split test-metal-bind-failure test-metal-kv-q8 test-metal-moe test-metal-gptoss-moe test-metal-gemma4-moe test-metal-gemma4-hetero test-metal-bigmodel test-metal-bigmodel-multibuf test-metal-moe-mm test-metal-fuse test-metal-gelu-overflow test-metal-eseries test-metal-swa smoke release-check test-truncation fuzz fuzz-build fuzz-run test-shared-asan test-shared-noid test-split-guard test-swap-race
 

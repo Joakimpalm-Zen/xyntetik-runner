@@ -1819,12 +1819,16 @@ static void kv_dump_row(int pos, int l, const char *kind, const uint8_t *b, size
     for (size_t i = 0; i < n; i++) fprintf(stderr, "%02x", b[i]);
     fputc('\n', stderr);
 }
-static void kv_dump(const engine *e, int lo, int hi) {
-    const model_t *m = e->m;
+static void kv_dump(engine *e, int lo, int hi) {
+    model_t *m = e->m;
     int p = atomic_load(&kv_dump_pos), named = atomic_load(&kv_dump_layer);
     if (p < lo || p >= hi) return;
     if (m->gpu && m->kv_owner != KV_OWNER_GPU_BACKEND) {
         fprintf(stderr, "kvdump: pos %d not read: the host rows are a lazy copy of the device's here\n", p);
+        return;
+    }
+    if (!model_kv_sync_host(m, p + 1)) {
+        fprintf(stderr, "kvdump: pos %d not read: failed to sync device KV rows to host\n", p);
         return;
     }
     if (!m->kcache || !m->vcache) return;

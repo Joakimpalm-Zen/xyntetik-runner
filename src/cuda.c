@@ -6162,7 +6162,7 @@ void gpu_disable(model_t *m) {
         if (!gpu_kv_sync_host(m, g->kv_dirty_hi)) {
             kv_dirty_set(g, m, 0, 0);
             m->kv_sync_failed = true;
-            fprintf(stderr, "gpu: failed to sync device KV rows to host — failing current forward\n");
+            fprintf(stderr, "gpu: failed to sync device KV rows to host: failing current forward\n");
         }
     }
     // KV is now mirrored (or kv_sync_failed is set). The recurrent fold is much larger, so
