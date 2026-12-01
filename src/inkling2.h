@@ -20,6 +20,16 @@
 #define INK2_MAX_THREADS 64
 #define INK2_MAX_HEAD_DIM 128
 #define INK2_MAX_LORA_RANK 256
+// R4.48.58: the largest sizes an inkling2_loop header may declare (the published Inkling 2 Mini's in brackets); a value
+// past one, or below 1, is refused at load by name. Each sits far above any published file and keeps the int products
+// built on these sizes in range: 2 x ff x hidden <= 2^29, heads x extent <= 2^30.
+#define INK2_MAX_HIDDEN  16384       // embedding_length [2304]; also loop.gate_rank's [64]
+#define INK2_MAX_FF      16384       // expert_feed_forward_length [1152]
+#define INK2_MAX_VOCAB   (1 << 21)   // vocab_size [201024]; vocab_size_unpadded [200058] is at most vocab_size
+#define INK2_MAX_EXTENT  (1 << 20)   // a relative bank's span: attention.relative_extent [1024], sliding_window [1024]
+#define INK2_MAX_CONV_K  64          // shortconv.l_cache [4]
+#define INK2_MAX_EXPERT  4096        // expert_count [128]
+#define INK2_MAX_HEADS   1024        // attention.head_count [24], head_count_kv [8], per layer
 
 // INK2_REWIND: a call at 0 < p0 != the cache's n_past (a rewind into, or a gap past, what the cache holds): refused,
 // see ink2_cache.
