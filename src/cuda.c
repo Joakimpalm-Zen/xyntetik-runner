@@ -12999,6 +12999,7 @@ struct gpu_ink2 {
     CUdeviceptr aq, arl, ask, apos, aatt, alg;
     size_t aq_cap, arl_cap, ask_cap, apos_cap, aatt_cap, alg_cap;
     int apos_n, apos_v; CUdeviceptr apos_at;   // R4.48.47.3 (a2): what ink2_apos_put last wrote into apos (n 0: unknown)
+    void *pin; size_t pin_cap;   // R4.48.47.3 (a4): the pinned staging, made at load (gpu_ink2_reserve_pinned)
     int attn_ref;
     // G2b step 2b, the block's glue: its kernels and the chunk's inputs, K/V linear and dynamic rows, K, V, the
     // relative states, the gate rows and the output
@@ -13121,6 +13122,22 @@ gpu_ink2 *gpu_ink2_bind(void) {
     }
     pthread_mutex_init(&h->mu, NULL);
     return h;
+}
+// R4.48.47.3 (a4): the copies of the serving path through the handle's pinned staging (under h->mu), when it holds
+// them: every download, and every upload of INK2_PIN_UP_MIN bytes or more. On this card a smaller upload is quicker
+// from pageable memory (the driver sends it with the command), so those stay as they were. No staging (refused at
+// load, or a copy past it): the pageable copy, as before. The bytes copied are the same either way.
+#define INK2_PIN_UP_MIN ((size_t)16 << 10)
+static CUresult ink2_dtoh(gpu_ink2 *h, void *dst, CUdeviceptr src, size_t n) {
+    if (!h->pin || n > h->pin_cap) return cu.MemcpyDtoH(dst, src, n);
+    const CUresult r = cu.MemcpyDtoH(h->pin, src, n);
+    if (r == 0) memcpy(dst, h->pin, n);
+    return r;
+}
+static CUresult ink2_htod(gpu_ink2 *h, CUdeviceptr dst, const void *src, size_t n) {
+    if (!h->pin || n < INK2_PIN_UP_MIN || n > h->pin_cap) return cu.MemcpyHtoD(dst, src, n);
+    memcpy(h->pin, src, n);
+    return cu.MemcpyHtoD(dst, h->pin, n);
 }
 static unsigned long ink2_grow_n;   // TEST-ONLY: the buffers ink2_grow has allocated (gpu_ink2_test_grow_count)
 static bool ink2_grow(CUdeviceptr *p, size_t *cap, size_t need) {
@@ -13273,9 +13290,9 @@ bool gpu_ink2_lin(gpu_ink2 *h, int i, int type, size_t row_bytes, int64_t row0, 
               ink2_grow(&h->dy, &h->dy_cap, cy * (size_t)G);
     for (int t0 = 0; ok && t0 < T; t0 += G) {
         const int g = T - t0 < G ? T - t0 : G;
-        ok = cu.MemcpyHtoD(h->dx, x + (size_t)t0 * n_in, cx * (size_t)g) == 0 &&
+        ok = ink2_htod(h, h->dx, x + (size_t)t0 * n_in, cx * (size_t)g) == 0 &&
              ink2_mv_cols(h, type, h->t[i].rows, (uint64_t)row0 * row_bytes, n_in, n_out, g, h->dx, h->dy, scale) &&
-             cu.MemcpyDtoH(y + (size_t)t0 * n_out, h->dy, cy * (size_t)g) == 0;   // the null stream: after its launches
+             ink2_dtoh(h, y + (size_t)t0 * n_out, h->dy, cy * (size_t)g) == 0;   // the null stream: after its launches
     }
     pthread_mutex_unlock(&h->mu);
     return ok;
@@ -13483,14 +13500,14 @@ static bool ink2_experts_fused(gpu_ink2 *h, int i13, int i2, int type13, int typ
     CUdeviceptr sc[2] = { 0, 0 };
     const bool dv = h->test_devform != 0;
     ok = ok && (dv ? ink2_scratch(&sc[0], x, TH, TH) && ink2_scratch(&sc[1], NULL, 0, TH)
-                   : cu.MemcpyHtoD(h->ex, x, fb * TH) == 0 && cu.MemsetD8(h->eo, 0, fb * TH) == 0);
+                   : ink2_htod(h, h->ex, x, fb * TH) == 0 && cu.MemsetD8(h->eo, 0, fb * TH) == 0);
     const CUdeviceptr dx = dv ? sc[0] : h->ex, dout = dv ? sc[1] : h->eo;
     if (dv) h->n_devform[1]++;
     const CUdeviceptr d_po = h->eint + fi * 2 * (size_t)nall, d_pl = d_po + fi * ((size_t)T + 1);
     ok = ok && ink2_experts_launch(h, i13, i2, type13, type2, rb13, rb2, H, F, E, T, nall, ntile, tiled ? nbig : 0,
                                    h->eint, h->eint + fi * (size_t)nall, d_po, d_pl, d_pl + fi * (size_t)nall,
                                    esc13, esc2, gate_cap, up_cap, dx, dout, 0, d_ew) &&
-         cu.MemcpyDtoH(out, dout, fb * TH) == 0;   // the null stream: after every launch above
+         ink2_dtoh(h, out, dout, fb * TH) == 0;   // the null stream: after every launch above
     ink2_scratch_free(sc, 2);
     pthread_mutex_unlock(&h->mu);
     return ok;
@@ -13718,14 +13735,14 @@ bool gpu_ink2_msg_steps(gpu_ink2 *h, int n_roles, int T, int H, int r, float eps
     CUdeviceptr sc[3] = { 0, 0, 0 };
     const bool dv = h->test_devform != 0;
     ok = ok && (dv ? ink2_scratch(&sc[0], stage, n, n) && ink2_scratch(&sc[1], stage + n, n, n) && ink2_scratch(&sc[2], NULL, 0, n)
-                   : cu.MemcpyHtoD(h->mx, stage, fb * n) == 0 && cu.MemcpyHtoD(h->mm, stage + n, fb * n) == 0);
+                   : ink2_htod(h, h->mx, stage, fb * n) == 0 && ink2_htod(h, h->mm, stage + n, fb * n) == 0);
     const CUdeviceptr dx = dv ? sc[0] : h->mx, dm = dv ? sc[1] : h->mm, dout = dv ? sc[2] : h->mout;
     if (dv) h->n_devform[2]++;
     const size_t keep = h->mgh_cap;
     if (h->test_devform == 4) h->mgh_cap = 0;   // TEST-ONLY: the core sees a short scratch
     ok = ok && ink2_msg_core(h, n_roles, T, H, r, eps, roles, dx, dm, dout);
     h->mgh_cap = keep;
-    ok = ok && cu.MemcpyDtoH(stage, dout, fb * n) == 0;   // the null stream: after every launch above
+    ok = ok && ink2_dtoh(h, stage, dout, fb * n) == 0;   // the null stream: after every launch above
     ink2_scratch_free(sc, 3);
     pthread_mutex_unlock(&h->mu);
     for (int k = 0; ok && k < n_roles; k++) memcpy(outs[k], stage + (size_t)k * TH, fb * TH);
@@ -13838,7 +13855,7 @@ bool gpu_ink2_route_experts(gpu_ink2 *h, int ir, const float *br, float scale, i
                                        s13 ? h->esc : 0, s2 ? h->esc + fb * (size_t)E : 0, gate_cap, up_cap,
                                        margin_out != NULL, dout, h->test_bounded != 0);
     h->exe_cap = keep;
-    ok = ok && cu.MemcpyDtoH(out, dout, fb * TH) == 0 &&   // the null stream: after every launch above
+    ok = ok && ink2_dtoh(h, out, dout, fb * TH) == 0 &&   // the null stream: after every launch above
          (!chosen_out || cu.MemcpyDtoH(chosen_out, h->rch, (size_t)T * E) == 0) &&
          (!margin_out || cu.MemcpyDtoH(margin_out, h->rmg, fb * (size_t)T) == 0);
     ink2_scratch_free(sc, 2);
@@ -14131,7 +14148,7 @@ bool gpu_ink2_experts(gpu_ink2 *h, int i13, int i2, int type13, int type2, size_
         void *pa[] = { &h->eo, &h->edn, &di, &dw, &nh, &ss, &ds };
         ok = ok && cu.LaunchKernel(h->f_scatter, ((unsigned)H + 255) / 256, (unsigned)n, 1, 256, 1, 1, 0, NULL, pa, NULL) == 0;
     }
-    ok = ok && cu.MemcpyDtoH(out, h->eo, fb * (size_t)T * H) == 0;   // the null stream: after every launch above
+    ok = ok && ink2_dtoh(h, out, h->eo, fb * (size_t)T * H) == 0;   // the null stream: after every launch above
     pthread_mutex_unlock(&h->mu);
     free(idx); free(off); free(wv);
     return ok;
@@ -14404,7 +14421,7 @@ bool gpu_ink2_attn(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, const int *pos,
              (n1 == T || cu.MemcpyHtoD(ring, src + row * (size_t)n1, row * (size_t)(T - n1)) == 0);
     }
     ok = ok && ink2_core_launch(h, kv, app, T, pos[0], nh, nkv, hd, window, global, ext, scale);
-    ok = ok && cu.MemcpyDtoH(att, h->aatt, fb * (size_t)T * Q) == 0;   // the null stream: after the launch
+    ok = ok && ink2_dtoh(h, att, h->aatt, fb * (size_t)T * Q) == 0;   // the null stream: after the launch
     pthread_mutex_unlock(&h->mu);
     return ok;
 }
@@ -14557,7 +14574,7 @@ bool gpu_ink2_attn_block(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink2_b
     if (h->test_devform == 2) h->aq_cap = 0;   // TEST-ONLY: the core sees a short buffer
     ok = ok && ink2_block_core(h, kv, app, b, T, pos[0], q, k, v, dout);
     h->aq_cap = keep;
-    ok = ok && cu.MemcpyDtoH(out, dout, TH) == 0;   // the null stream: after every launch above
+    ok = ok && ink2_dtoh(h, out, dout, TH) == 0;   // the null stream: after every launch above
     ink2_scratch_free(sc, 4);
     pthread_mutex_unlock(&h->mu);
     return ok;
@@ -15238,7 +15255,7 @@ bool gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *e
             void *pc[] = { &lgc, &nv, &cap };
             ok = ink2_mv_cols(h, P->t_head, PTEN(P->i_head), 0, H, V, nc, hn + fb * (size_t)c0 * H, lg, 1.0f) &&
                  cu.LaunchKernel(h->f_softcap, (unsigned)((nv + 255) / 256), 1, 1, 256, 1, 1, 0, NULL, pc, NULL) == 0 &&
-                 cu.MemcpyDtoH(logits + (size_t)c0 * V, lg, fb * (size_t)nv) == 0;   // the null stream: after its launches
+                 ink2_dtoh(h, logits + (size_t)c0 * V, lg, fb * (size_t)nv) == 0;   // the null stream: after its launches
         }
     }
     if (ok) h->n_prompts++;
@@ -15307,6 +15324,19 @@ bool gpu_ink2_seg_runs(const gpu_ink2 *h, int type) {
 bool gpu_ink2_runs(const gpu_ink2 *h, int type) {
     return h && type >= 0 && type < KT_N && (h->mv[type] || h->mvd[type]);   // R4.48.39 stage 2: or a dense GEMV
 }
+// R4.48.47.3 (a4) (gpu.h): the pinned staging at load, bytes long (the largest download the serving path makes: one
+// row of the head's vocabulary); false when the driver refuses it (or TEST-ONLY RUNNER_INKLING2_CUDA_TEST_PIN_FAIL=1
+// says it did): the copies then stay pageable, as before. Freed with the handle (gpu_ink2_free), never while serving.
+bool gpu_ink2_reserve_pinned(gpu_ink2 *h, size_t bytes) {
+    if (!h || h->pin) return h && h->pin;
+    const char *pf = getenv("RUNNER_INKLING2_CUDA_TEST_PIN_FAIL");
+    if ((pf && !strcmp(pf, "1")) || !cu.MemAllocHost || !cu.MemFreeHost || cu.CtxSetCurrent(h->ctx) != 0) return false;
+    void *p = NULL;
+    if (cu.MemAllocHost(&p, bytes ? bytes : 1) != 0 || !p) return false;
+    h->pin = p;
+    h->pin_cap = bytes;
+    return true;
+}
 bool gpu_ink2_reserve(gpu_ink2 *h, size_t x_bytes, size_t y_bytes) {
     if (!h || cu.CtxSetCurrent(h->ctx) != 0) return false;
     pthread_mutex_lock(&h->mu);
@@ -15346,6 +15376,7 @@ void gpu_ink2_free(gpu_ink2 *h) {
     if (cu.CtxSetCurrent(h->ctx) == 0) {
         ink2_step_free(h);   // D1d.3b: the resident step's program
         ink2_prompt_free(h);   // R4.48.47 stage A: the resident prompt's
+        if (h->pin) { cu.MemFreeHost(h->pin); h->pin = NULL; h->pin_cap = 0; }   // R4.48.47.3 (a4)
         for (int i = 0; i < h->n; i++) {
             cu.MemFree(h->t[i].rows);
             if (h->t[i].scale) cu.MemFree(h->t[i].scale);

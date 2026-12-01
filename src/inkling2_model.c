@@ -826,6 +826,13 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
         sh->gpu = h; sh->placed = cm ? 'M' : 'W'; sh->need = c.need + small; sh->exp_dev = exp_dev; sh->attn_dev = attn_dev;
         sh->prompt_T = ptT; sh->prompt_b = pb; sh->prompt_why = pwhy ? pwhy : (cm ? "its expert stacks are on the host" : NULL);
         sh->fit_buffers = fit_reserved_bytes(h);
+        // R4.48.47.3 (a4): the pinned staging for the serving path's copies, at load and once per copy: the largest
+        // download a decode makes, one row of the widest product (the head's vocabulary), or three hidden rows if wider.
+        // Host memory, page-locked: no device memory, so the fit is unchanged. Refused: the copies stay pageable
+        const size_t pin_b = sizeof(float) * (size_t)(c.max_out > 3 * (int64_t)sp->hidden ? c.max_out : 3 * (int64_t)sp->hidden);
+        if (!gpu_ink2_reserve_pinned(h, pin_b))
+            fprintf(stderr, "note: inkling2_loop: no pinned staging on %s (%zu bytes refused); its copies stay in pageable "
+                            "memory\n", dev, pin_b);
         sh->block_dev = block_dev; sh->n_views = c.n; sh->host_n = c.host_n; sh->host_types = c.host_types;
         sh->host_exp = c.host_exp; sh->exp_all = c.exp_all; sh->host_exp_layers = mask_count(c.host_exp_layers);
         memcpy(sh->lad, r->lad, sizeof sh->lad);

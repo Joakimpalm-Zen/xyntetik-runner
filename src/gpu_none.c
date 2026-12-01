@@ -535,6 +535,7 @@ bool gpu_ink2_test_route(gpu_ink2 *h, int ir, const float *br, float scale, int 
     return false;
 }
 bool gpu_ink2_test_pexpf(gpu_ink2 *h, const float *x, float *y, int n) { (void)h; (void)x; (void)y; (void)n; return false; }
+bool gpu_ink2_reserve_pinned(gpu_ink2 *h, size_t bytes) { (void)h; (void)bytes; return false; }
 bool gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_out, int E, const float *esc,
                         const int *cnt, const float *x, float *y_tile, float *y_ref, long *tile_cols) {
     (void)h; (void)type; (void)w; (void)n_in; (void)n_out; (void)E; (void)esc; (void)cnt; (void)x; (void)y_tile;

@@ -814,6 +814,8 @@ bool       gpu_ink2_test_pexpf(gpu_ink2 *h, const float *x, float *y, int n);
 // store, the residual add and the softcap
 bool       gpu_ink2_test_rms_rows(gpu_ink2 *h, const float *x, const float *wt, float *y, int n_rows, int H, float eps);
 // TEST-ONLY (R4.48.47 stages B, C): an NVFP4 / IQ3_XXS segmented product through the expert tile and the decode body
+// R4.48.47.3 (a4): the pinned staging for the serving path's copies, made at load; false: refused (they stay pageable)
+bool       gpu_ink2_reserve_pinned(gpu_ink2 *h, size_t bytes);
 bool       gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_out, int E, const float *esc,
                               const int *cnt, const float *x, float *y_tile, float *y_ref, long *tile_cols);
 // R4.48.9.3 TEST-ONLY: the resident step's indexed depth read (its tiled scores) over host arrays: the n_pool states
