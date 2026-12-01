@@ -3392,7 +3392,7 @@ int main(int argc, char **argv) {
         model_inkling2_cuda_attn_calls(one, &ring);
         drop(one);
         char v[32];
-        snprintf(v, sizeof v, "%zu", (size_t)(512ull << 20) + n1 + 2 * ring);
+        snprintf(v, sizeof v, "%zu", model_inkling2_cuda_kept() + n1 + 2 * ring);   // R4.48.53.1: the build's figure
         plat_setenv("RUNNER_INKLING2_CUDA_TEST_FREE", v);
         n_seq = 1;
         model_t *s1 = load(argv[2], true, false, 64);
@@ -3413,7 +3413,7 @@ int main(int argc, char **argv) {
     // outcome (W whole, M expert stacks on the host, C the CPU) the same for every instance, never mixed. Bars fixed
     // before the run: the free memory back within 2 MiB once both are freed; the M rows within 1e-4 of the reference.
     {
-        const size_t RES = 512ull << 20;   // the fit's reserve (src/inkling2_model.c)
+        const size_t RES = model_inkling2_cuda_kept();   // the fit's kept memory (R4.48.53.1: the build's figure)
         size_t f0 = 0, tt = 0;
         gpu_mem_info(&f0, &tt);
         model_t *a = load(argv[2], true, false, 64), *b = load(argv[2], true, false, 64);

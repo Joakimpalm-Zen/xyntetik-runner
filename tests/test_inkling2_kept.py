@@ -137,8 +137,13 @@ def _answer(code, body):
     return (code, c["text"], c["finish_reason"], body["usage"]["completion_tokens"])
 
 
-def _cached(body):
-    return body.get("usage", {}).get("prompt_tokens_details", {}).get("cached_tokens", 0)
+def _reuse(body):   # how the slot arrived at the prompt (MANUAL: runner_telemetry.prompt_reuse)
+    return body.get("runner_telemetry", {}).get("prompt_reuse")
+
+
+# the slot held a history and the prompt left it after its first token: the slot's rewind ran (whichever way its cache
+# takes it: rows kept, or a ring or fold reset)
+NOT_A_REWIND = (None, "none", "extended", "mismatch")
 
 
 def _scenario(runner_bin, model, extra_env, log):
@@ -157,7 +162,7 @@ def _scenario(runner_bin, model, extra_env, log):
         out["long generation"] = _answer(*long_res["r"])
         code, r = _post(srv, {"prompt": BASE + " four", "max_tokens": 8, "temperature": 0})
         out["rewind"] = _answer(code, r)
-        out["rewind cached"] = _cached(r) > 0 if code == 200 else None
+        out["rewind reuse"] = _reuse(r) if code == 200 else None
         with urllib.request.urlopen(srv.base_url + "/health", timeout=30) as h:
             out["health"] = h.status
         out["alive"] = srv.proc.poll() is None
@@ -173,7 +178,7 @@ def test_after_the_load_the_route_asks_for_no_device_memory(runner_bin, tiny, tm
                                tmp_path / "refused.log")
     assert "inkling2_loop: the weights on CUDA" in log_p and "inkling2_loop: the weights on CUDA" in log_r, log_r[-2000:]
     assert all(v[0] == 200 for k, v in plain.items() if isinstance(v, tuple)), plain
-    assert plain["long generation"][3] == 200 and plain["rewind cached"], plain
+    assert plain["long generation"][3] == 200 and plain["rewind reuse"] not in NOT_A_REWIND, plain
     assert REFUSED not in log_r, log_r[-3000:]
     assert refused == plain, (refused, plain)
 

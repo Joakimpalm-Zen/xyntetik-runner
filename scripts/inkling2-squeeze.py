@@ -109,7 +109,8 @@ def answer(code, body):
     u = body.get("usage", {})
     return {"code": code, "text": c["text"], "finish": c["finish_reason"], "prompt_tokens": u.get("prompt_tokens"),
             "completion_tokens": u.get("completion_tokens"),
-            "cached": u.get("prompt_tokens_details", {}).get("cached_tokens", 0)}
+            "cached": u.get("prompt_tokens_details", {}).get("cached_tokens", 0),
+            "reuse": body.get("runner_telemetry", {}).get("prompt_reuse")}
 
 
 def proc_mib(pid):
@@ -234,7 +235,8 @@ def main():
     checks = {
         "answers byte-identical to the plain run": sq["answers"] == plain["answers"],
         "every answer 200": all(v["code"] == 200 for v in sq["answers"].values()),
-        "the rewind reused the shared start": sq["answers"]["rewind"].get("cached", 0) > 0,
+        "the rewind ran (the slot's history left after its first token)":
+            sq["answers"]["rewind"].get("reuse") not in (None, "none", "extended", "mismatch"),
         "no failure or fallback line in the squeezed log beyond the plain run's":
             not (set(sq["bad_lines"]) - set(plain["bad_lines"])),
         "the server up at the end": sq["alive"] and sq["health"] == 200,
