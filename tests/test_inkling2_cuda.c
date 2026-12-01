@@ -636,6 +636,11 @@ static long lin_identity(int type, int n_in, int n_out, int T, long *nval) {
             for (size_t r = 0; r < (size_t)n_out; r++)
                 for (size_t b = 0; b < rb; b += 36)
                     for (int k = 0; k < 4; k++) { seed = seed * 1664525u + 1013904223u; w[r * rb + b + k] = (unsigned char)(0x30 + (seed >> 28)); }
+        } else if (type == T_F32) {   // R4.48.39.1: float32 weights in a sane range
+            for (size_t i = 0; i < (size_t)n_in * n_out; i++) {
+                seed = seed * 1664525u + 1013904223u;
+                ((float *)w)[i] = 0.05f * (float)((int)(seed >> 9) % 2001 - 1000) / 1000.0f;
+            }
         } else if (type != T_BF16) {   // R4.48.39 stage 2: Q8_0 and the K rungs, sane scales and boundary blocks
             qs_fill(type, w, (size_t)n_out, rb, &seed);
         } else {
@@ -1675,6 +1680,22 @@ int main(int argc, char **argv) {
               "(want > 0)", ran ? "ran" : "did not run", RT, nd, ntiled, n1, ns);
         gpu_ink2_free(h);
         free(w13); free(w2);
+    }
+    // R4.48.39.1 (i), red first: an F32 product (the loop-control matrices of a file that stores them in F32) runs as one
+    // batched launch from 16 columns (k_mv_f32_b) and equals its per-column launches (k_mv_f32) bit for bit, at the
+    // loop-control widths (ctrl down 4608 -> 64, forget / gain 64 -> 2304) and at 15 columns (per column: no batch)
+    {
+        static const struct { int n_in, n_out, T; long nb; } fc[] = {
+            { 4608, 64, 16, 1 }, { 4608, 64, 256, 1 }, { 64, 2304, 48, 1 }, { 64, 2304, 256, 1 }, { 512, 384, 15, 0 },
+            { 512, 384, 17, 1 }, { 512, 384, 33, 1 },
+        };
+        for (size_t k = 0; k < sizeof fc / sizeof *fc; k++) {
+            long nv = 0;
+            const long d = lin_identity(T_F32, fc[k].n_in, fc[k].n_out, fc[k].T, &nv);
+            CHECK(d == 0 && nv > 0 && g_obs.nb == fc[k].nb, "(i) an F32 product (%d -> %d) at %d columns: %ld batched "
+                  "dispatches (want %ld), %ld of %ld values differ in their bits from the per-column launches' (want 0)",
+                  fc[k].n_in, fc[k].n_out, fc[k].T, g_obs.nb, fc[k].nb, d, nv);
+        }
     }
     // P1a/P1b (i): a BF16 or NVFP4 product batched from 16 columns equals its per-column launches bit for bit
     {
