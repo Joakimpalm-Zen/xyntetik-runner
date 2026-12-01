@@ -13,6 +13,12 @@ file each, until the release folds them in below. Add a new entry there, not her
 
 ## v1.23.0 - 2026-12-01
 
+- **Determinism scope for Linux same-binary replay** (#1096, #1097, #1098).
+  - On Linux the vector math routines (`expf`, `tanhf` and others) come from the system's C library, so the same executable can compute different floating-point values under a different glibc version. Measured in December 2026: one binary gave different logit bytes on glibc 2.39 and 2.43 for one of two models, with the same tokens on both. Byte-identical replay is therefore claimed for the same executable on the same system libraries; anything else is the token tier. On Linux, same-binary replay also requires the same C library version as the recording run.
+
+- **Inkling 2 Mini admission record addendum** (#1085).
+  - The Inkling 2 Mini admission record carries a dated addendum. Its published fidelity figures were measured on the serial float32 engine (`RUNNER_INKLING2_ROUTE=reference`). The default CPU route since 1.22.0 is the vectorized one; the addendum lists its figures on the released 1.22.1 binary beside the published ones, and on UD-Q8_K_XL they depend on the build. The published figures are unchanged.
+
 - Run the Gemma 4 and Muse Glimmer output softcap and the Muse Glimmer and Granite logit scales on the existing CPU thread pool on GCC builds (the Linux and Windows releases), keeping the per-logit operation order for both CPU and device forwards; macOS builds and any clang build keep the serial path and its existing bits.
 
 - **A session image Inkling 2 Mini can't resume is no longer written** (R4.48.57).
