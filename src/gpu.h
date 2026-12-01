@@ -693,6 +693,14 @@ bool       gpu_spec_keep_ok(const model_t *m);
 // mirrors the cache on the device takes them from the host before it reads
 // them again. A unified-memory backend's buffer is the host cache.
 void       gpu_kv_host_wrote(model_t *m, int lo);
+// S2 (R18.12.2): pull any dirty device KV rows in [0, upto) back into the host
+// kcache/vcache (upto < 0 syncs the whole dirty span). Returns true when host
+// rows [0, upto) are valid, false on device copy error (leaving rows dirty).
+bool       gpu_kv_sync_host(model_t *m, int upto);
+// Query [lo, hi) of host KV rows currently lagging on the device (0, 0 if clean).
+void       gpu_kv_dirty_range(const model_t *m, int *lo, int *hi);
+// In-process test seam: inject a failure inside gpu_kv_sync_host().
+void       gpu_test_set_kv_sync_fail(bool on);
 // Whether a full offload copies every row's final residual into m->x
 // when m->want_hidden is set (model_hidden_states). A backend that
 // says no is run on the CPU for that forward instead.

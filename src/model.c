@@ -17862,6 +17862,7 @@ static float *forward_head(model_t *m, int n, int dbg) {
 static float *forward_batch_run(model_t *m, const int32_t *tokens, int n, int pos,
                                 bool want_logits) {
     int dbg = forward_begin(m, n, pos);
+    if (m->kv_sync_failed) return NULL;
     // R3.60: every host product of a prompt's feed takes the batch route, the per-layer embeddings' projection
     // (forward_inputs, forward_ple_before_split) as well as the layers' (R4.48.34). The head clears it below.
     t_mv_prefill = m->prefill_pass;
@@ -17872,6 +17873,7 @@ static float *forward_batch_run(model_t *m, const int32_t *tokens, int n, int po
     bool fold_shared = m->gpu && m->ssm_state_backend;
     float *lg = forward_gpu_leading(m, tokens, n, pos, want_logits, &start, &done);
     if (done) { t_mv_prefill = false; return lg; }
+    if (m->kv_sync_failed) { t_mv_prefill = false; return NULL; }
     if (fold_shared && !m->gpu) {
         // the device failed with the fold in the host's memory: rebuild it,
         // then this batch again from the top, on the host
@@ -17965,7 +17967,13 @@ bool model_spec_verify_ok(const model_t *m) {
 }
 
 void model_kv_host_wrote(model_t *m, int lo) {
+    if (!m) return;
+    if (lo <= 0) m->kv_sync_failed = false;
     if (m->gpu) gpu_kv_host_wrote(m, lo);
+}
+
+bool model_kv_sync_host(model_t *m, int upto) {
+    return (m && m->gpu) ? gpu_kv_sync_host(m, upto) : true;
 }
 
 bool model_forward_batch_keep(model_t *m, const int32_t *tokens, int n, int pos) {
@@ -17987,7 +17995,7 @@ bool model_forward_batch_keep(model_t *m, const int32_t *tokens, int n, int pos)
     m->spec_want_all = n;   // a full-offload backend emits every column's head
     model_forward_batch(m, tokens, n, pos, false); // leaves hidden states in x
     m->spec_want_all = 0;
-    return true;
+    return !m->kv_sync_failed;
 }
 
 bool model_forward_verify(model_t *m, const int32_t *tokens, int n, int pos) {
@@ -18549,11 +18557,11 @@ float *model_forward(model_t *m, int token, int pos) {
 }
 
 bool model_forward_failed(const model_t *m) {
-    return m && m->ink2 && model_inkling2_device_failed(m);
+    return m && (m->kv_sync_failed || (m->ink2 && model_inkling2_device_failed(m)));
 }
 
 bool model_forward_errored(const model_t *m) {
-    return m && m->ink2 && !model_inkling2_last_ok(m);
+    return m && (m->kv_sync_failed || (m->ink2 && !model_inkling2_last_ok(m)));
 }
 
 // ------------------------------------------------ continuous batching (Phase 6)

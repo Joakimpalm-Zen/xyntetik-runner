@@ -5488,6 +5488,9 @@ bool gpu_spec_keep_ok(const model_t *m) {
 
 // The KV buffer is the host cache: a host write is already the device's.
 void gpu_kv_host_wrote(model_t *m, int lo) { (void)m; (void)lo; }
+bool gpu_kv_sync_host(model_t *m, int upto) { (void)m; (void)upto; return true; }
+void gpu_kv_dirty_range(const model_t *m, int *lo, int *hi) { (void)m; if (lo) *lo = 0; if (hi) *hi = 0; }
+void gpu_test_set_kv_sync_fail(bool on) { (void)on; }
 
 // g->x holds every column's residual after the last layer (the head norms
 // into xb), and the buffer is host-visible: the same copy a partial split

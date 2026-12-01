@@ -144,6 +144,7 @@ void engine_reset(engine *e) {
     e->rewind_how = REWIND_NONE;
     model_rope_for_len(e->m, 0);       // R4.40: a fresh sequence starts on the short set
     model_recurrent_mark_drop(e->m);   // a fresh sequence: the mark was over the old one
+    model_kv_host_wrote(e->m, 0);      // S2: discard/unpoison any lagging device KV rows and clear sync fault
     sampler_reset(e->smp);
     jsonv_init(&e->jv);
     if (e->schema) sval_init(&e->sv, e->schema);
@@ -596,7 +597,8 @@ size_t prefix_cache_entry_bytes(const model_t *m, int n) {
 // flat layer is a contiguous [0, n) run; a ring layer's positions are read
 // from their slots (model_kv_row_at), oldest first, so the block is in
 // position order whatever the ring's phase.
-static void pfx_save(const model_t *m, uint8_t *dst, int n) {
+static bool pfx_save(model_t *m, uint8_t *dst, int n) {
+    if (!model_kv_sync_host(m, n)) return false;
     size_t off = 0;
     for (int l = 0; l < m->n_layer; l++) {
         if (model_kv_owner(m, l) != l) continue;
@@ -620,6 +622,7 @@ static void pfx_save(const model_t *m, uint8_t *dst, int n) {
     // the live fold is at position n here (the slot fed exactly n tokens), so it
     // is the fold to restore on an exact hit; no-op for a non-recurrent model.
     model_recurrent_blob_save(m, dst + off);
+    return true;
 }
 
 // Install the first `n` positions of a snapshot taken over `stride`. A ring
@@ -628,6 +631,8 @@ static void pfx_save(const model_t *m, uint8_t *dst, int n) {
 // checked that position n reads nothing older, model_kv_ring_resumes's rule),
 // and becomes the instance's watermark.
 static void pfx_load(model_t *m, const uint8_t *src, int stride, int n, int ring_lo) {
+    // S2: unpoison and clear any lagging device KV rows BEFORE writing kcache/vcache.
+    model_kv_host_wrote(m, 0);
     size_t off = 0;
     int first = pfx_ring_first(m, stride);
     int from = ring_lo > first ? ring_lo : first;
@@ -652,7 +657,6 @@ static void pfx_load(model_t *m, const uint8_t *src, int stride, int n, int ring
         off += blk_k + blk_v;
     }
     if (model_kv_ring_active(m)) m->kv_ring_lo = from;
-    model_kv_host_wrote(m, 0);
 }
 
 // A prefix shorter than this is not worth a snapshot: the copy costs more than
@@ -1069,7 +1073,11 @@ void engine_prefix_publish(engine *e, const int32_t *toks, int n,
         return;
     }
     memcpy(nt, toks, sizeof(int32_t) * (size_t)store_n);
-    pfx_save(e->m, kv, store_n);
+    if (!pfx_save(e->m, kv, store_n)) {
+        free(ne); free(nt); free(kv);
+        pthread_mutex_unlock(&PFX.mu);
+        return;
+    }
     pfx_ring_mark(e->m, ne, store_n, false);
     ne->key = e->model_key; ne->toks = nt; ne->n = store_n;
     ne->cls = route;
@@ -1131,7 +1139,7 @@ int prefix_context_pin(engine *e, const char *name, const int32_t *toks, int n) 
     uint8_t *kv = malloc(need);
     if (!ne || !nt || !kv) { free(ne); free(nt); free(kv); return PFX_CTX_NOSPACE; }
     memcpy(nt, toks, sizeof(int32_t) * (size_t)n);
-    pfx_save(e->m, kv, n);
+    if (!pfx_save(e->m, kv, n)) { free(ne); free(nt); free(kv); return PFX_CTX_IO; }
     pfx_ring_mark(e->m, ne, n, false);
 
     pthread_mutex_lock(&PFX.mu);
@@ -1490,7 +1498,7 @@ static int prefix_slot_export_impl(const engine *e, int n, const char *path,
     size_t need = prefix_cache_entry_bytes(e->m, n);
     uint8_t *kv = malloc(need);
     if (!kv) return PFX_CTX_NOSPACE;
-    pfx_save(e->m, kv, n);
+    if (!pfx_save(e->m, kv, n)) { free(kv); return PFX_CTX_IO; }
     int wrote = tmp_out ? pfx_stage_one(path, e->model_key, e->hist, n, kv, need,
                                         tmp_out, tmp_cap)
                         : pfx_write_one(path, e->model_key, e->hist, n, kv, need);
@@ -3560,8 +3568,7 @@ bool engine_state_save(const engine *e, uint8_t *dst) {
     // left short of its prompt under the long set (a stopped prefill) is
     // the one state where the two differ, and it is not imaged.
     if (model_rope_wants_long(e->m, e->pos) != e->m->rope_long) return false;
-    pfx_save(e->m, dst, e->pos);
-    return true;
+    return pfx_save(e->m, dst, e->pos);
 }
 
 bool engine_state_load(engine *e, const int32_t *hist, int n, const uint8_t *src) {

@@ -140,7 +140,8 @@ static const uint8_t *v_row(const model_t *m, int l, int p) {
 // The rows of positions [0, n) that BOTH caches still hold (a ring layer
 // keeps its last kv_ring positions), compared byte for byte. Returns the
 // number of (layer, position) pairs whose K or V row differs.
-static int kv_diff(const model_t *a, const model_t *b, int n) {
+static int kv_diff(model_t *a, model_t *b, int n) {
+    if (!model_kv_sync_host(a, n) || !model_kv_sync_host(b, n)) return n;
     int diffs = 0;
     for (int l = 0; l < a->n_layer; l++) {
         int lo = 0;
