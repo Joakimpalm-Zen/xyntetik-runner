@@ -58,6 +58,21 @@ def test_an_image_resume_would_refuse_is_never_written(runner_bin, tiny, tmp_pat
     assert not img.exists(), "an image --resume refuses was written"
 
 
+def test_the_test_only_writer_changes_only_the_save(runner_bin, tiny, tmp_path, monkeypatch):
+    """TEST-ONLY RUNNER_TEST_SESSION_WRITE_UNRESUMABLE=1 changes only whether the save writes: the image it writes (as
+    1.22.0 and 1.22.1 did) is one --resume refuses, with the switch set and without it."""
+    img = tmp_path / "legacy.session"
+    monkeypatch.setenv("RUNNER_TEST_SESSION_WRITE_UNRESUMABLE", "1")
+    r = _run(runner_bin, "-m", tiny, "--gpu", "off", "-c", "256", "-p", "hello there", "-n", "6", "--temp", "0",
+             "--ignore-eos", "--session-out", img, "--suspend-after", "2")
+    assert r.returncode == 0 and img.exists(), r.stderr[-1500:]
+    for switch in ("1", None):
+        if switch is None:
+            monkeypatch.delenv("RUNNER_TEST_SESSION_WRITE_UNRESUMABLE")
+        res = _run(runner_bin, "-m", tiny, "--gpu", "off", "--resume", img)
+        assert res.returncode == 1 and SENTENCE in res.stderr, (switch, res.returncode, res.stderr[-1500:])
+
+
 def test_an_image_that_resumes_is_still_written(runner_bin, plain, tmp_path):
     img = tmp_path / "ok.session"
     r = _run(runner_bin, "-m", plain, "--gpu", "off", "-c", "256", "-p", "hello there", "-n", "6", "--temp", "0",
