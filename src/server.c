@@ -1251,9 +1251,11 @@ static void session_path(char *out, size_t cap, const char *id) {
 
 // Why this slot's model cannot hold a session, or NULL.
 static const char *session_unsupported(const model_t *m) {
-    if (m->tied_v)
-        return "this model's KV layout (a tied-V cache) has no "
-               "contiguous state to image";
+    // R4.48.57: the one predicate --resume and the image writers ask; a session would hand out an image its own
+    // resume refuses
+    if (!model_state_resumable(m))
+        return m->tied_v ? "this model's KV layout (a tied-V cache) has no contiguous state to image"
+                         : ENGINE_STATE_UNRESUMABLE;
     if (model_has_recurrent(m) && m->gpu)
         return "a recurrent model on a device keeps state the host cannot "
                "restore; serve it with --gpu off to use sessions";

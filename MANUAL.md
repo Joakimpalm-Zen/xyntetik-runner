@@ -3840,7 +3840,8 @@ its image point has nothing to resume: no image is written and the run exits 1.
 Images are CPU-only and use the solo step loop, so no `--draft`, `--draft mtp` or
 `--draft lookup`. They cannot be combined with `--serve`, `-i`, `--verify`,
 `--record` or `--watermark` (an image does not carry the watermark key a marked
-continuation would need). A model whose KV cache is a ring or tied-V cannot be imaged.
+continuation would need). A model whose KV cache is a ring or tied-V (Inkling 2 Mini) cannot be saved as a
+session image: `--session-out`, `--suspend-after` and `--resume` refuse it.
 A session image or a KV snapshot of a hybrid model (the Gated DeltaNet and Mamba-2
 families) written by 1.15.0 or earlier does not resume: 1.16.0 stopped storing KV rows
 and recurrent state for the layers that have none, so the layout is smaller. Such a file
@@ -4487,6 +4488,7 @@ switches:
 | `RUNNER_ALLOW_UNKNOWN_ARCH` | unset | Admit a GGUF whose `general.architecture` this binary does not implement, running it through llama-style math. Unset, such a file is refused at load. Set, the load is attempted and a warning says the output may be silently wrong. Experimental, not a supported configuration. |
 | `RUNNER_ATTN_BATCH` | on | CPU prefill attention runs a batch's rows in one thread-pool pass over (query row, head) items, instead of one pass per row. Bit-identical either way (each row and head computes in the same order); `0` restores the per-row passes, for an A/B. Measured on a 64-core Threadripper with Qwen3-0.6B Q8_0 on a shared, loaded host: the attention stage of a 588-token prefill at 16 threads took 1.3 s against 3.7 s, where the per-row passes had stopped gaining past 4 threads; end to end, interleaved 512-token rounds read 1.0x to 1.4x. |
 | `RUNNER_VRAM_PRIORITY` | `0` | Baseline for `--vram-priority`; the flag overrides it. |
+| `RUNNER_TEST_SESSION_WRITE_UNRESUMABLE` | unset | Test-only. `1` lets `--session-out` write an image the model's `--resume` refuses, as 1.22.0 and 1.22.1 did, so the tests can hold `--resume`'s refusal of those images. |
 | `RUNNER_TEST_CGROUP_ROOT` | unset | Test-only. Read cgroup limits from this directory as if it were the process's own cgroup, on any platform, instead of `/sys/fs/cgroup` on Linux and none elsewhere. `tests/test_caps.py` points it at fixture trees; nothing else should set it. |
 | `RUNNER_VRAM_REGISTRY_DIR` | the platform runtime dir | Where the cross-process VRAM ledger files live, one per GPU. Point every cooperating runner at the same directory when the default runtime directory is not shared between them (containers, service accounts); the tests use it to isolate a ledger. |
 | `RUNNER_KV_RING` | unset | Override [`--kv-ring`](#cli-kv-ring): `1` or `on` gives sliding-window layers only the KV rows they can read, `0` or `off` keeps the flat cache, `auto` is the flag's default rule (on when the weights and the flat cache do not fit). On gemma-3-4b at `-c 32768` the ring takes the cache from 4563 MB to 800 MB, within 1% of the theoretical floor. Output is unchanged, gated as bit-identical `--score` logprobs and server continuations against the flat cache across many ring wraps on the CPU, CUDA (`kv_slot()`; an RTX 3070 at a partial split and a full offload, 2121 scored positions each, max \|Δlogprob\| exactly 0) and Metal (`kv_row_off`) paths (`tests/test_kv_ring.py`, mutation-proven). Rewind and the prefix cache resume from what the ring still holds ([the rule](docs/kv-ring.md)). Dense and full-attention-only models ignore it. |

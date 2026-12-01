@@ -11157,6 +11157,14 @@ bool model_has_recurrent(const model_t *m) {
 // blob save divided by them and a context pin on a served inkling2_loop file died of SIGFPE). One predicate, so a
 // fold function cannot forget the exclusion.
 static bool rec_fold(const model_t *m) { return model_has_recurrent(m) && !m->ink2; }
+// R4.48.57: whether a session image of this model can be resumed at all, the ONE predicate the image's reader
+// (engine_state_load) and every writer (engine_state_save, --session-out / --suspend-after at the start, the server's
+// POST /v1/runner/sessions) ask, so they cannot drift apart: not a tied-V cache, and no recurrent state the image
+// does not carry (inkling2_loop's short-convolution histories live in its own cache: rec_fold). A ring with a gap
+// below its span depends on the run (a rewind), and engine_state_save refuses that one when it arises
+bool model_state_resumable(const model_t *m) {
+    return m && !m->tied_v && (!model_has_recurrent(m) || rec_fold(m));
+}
 
 void model_recurrent_reset(model_t *m) {
     if (!rec_fold(m)) return;   // inkling2: the next forward at 0 starts over

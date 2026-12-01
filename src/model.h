@@ -1665,6 +1665,8 @@ bool   model_forward_errored(const model_t *m);
 //
 // True for qwen35 / granitehybrid / nemotron_h once their state is allocated.
 bool model_has_recurrent(const model_t *m);
+// R4.48.57: whether --resume could load this model's session image (model.c); ENGINE_STATE_UNRESUMABLE says why not
+bool model_state_resumable(const model_t *m);
 // R4.48.41: how many of a model's expert stacks run on the host, and in *total how many it has, as its backend counts
 // them. -1 when the backend does not count them; the caller's generic rule (m->gpu) then applies.
 int model_experts_on_host(const model_t *m, int *total);

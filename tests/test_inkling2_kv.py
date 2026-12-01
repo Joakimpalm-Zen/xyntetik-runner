@@ -233,12 +233,16 @@ def test_verify_legacy_f16_receipt_version_bound(runner_bin, tiny, tmp_path):
     assert v_f32.returncode == 0, v_f32.stdout + v_f32.stderr[-2000:]
 
 
-def test_resume_legacy_f16_session_refuses_without_f16_advice(runner_bin, tiny, tmp_path):
+def test_resume_legacy_f16_session_refuses_without_f16_advice(runner_bin, tiny, tmp_path, monkeypatch):
     """R4.48.32: resuming a legacy Inkling 2 session image whose header recorded
     kv_type="f16" refuses loudly and does not give the impossible advice
-    'resume with --kv f16'."""
+    'resume with --kv f16'. R4.48.57: --session-out no longer writes an Inkling
+    2 image (--resume would refuse it); TEST-ONLY RUNNER_TEST_SESSION_WRITE_UNRESUMABLE=1
+    writes one as 1.22.0 and 1.22.1 did, the images this refusal meets."""
     import hashlib
     import struct
+
+    monkeypatch.setenv("RUNNER_TEST_SESSION_WRITE_UNRESUMABLE", "1")
 
     sess = tmp_path / "cur.sess"
     r = _run(runner_bin, tiny, "-t", 2, "-b", 8, "-p", "hi", "-n", 2, "--temp", 0,
