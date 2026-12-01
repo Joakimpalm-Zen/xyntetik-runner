@@ -12942,6 +12942,7 @@ struct gpu_ink2 {
     // P1b: the batched NVFP4 product and its segmented expert twin (each column in k_mv_nvfp4's order)
     CUfunction mvb_nvfp4, mvsegb_nvfp4;
     CUfunction mvsegt_nvfp4;   // R4.48.47 stage B: the re-blocked NVFP4 expert tile, the decode body's rows
+    CUfunction mvseg_nvfp4_shipped;   // R4.48.33 TEST-ONLY: k_mvseg_nvfp4, the shipped decode body, for (ws)
     CUfunction mvsegt_iq3_xxs;   // R4.48.47 stage C (X2): the IQ3_XXS expert tile, the decode body's rows
     CUdeviceptr test_segt_work;   // TEST-ONLY (X2): a device int the IQ3_XXS tile adds its computed columns to
     // R4.48.39 stage 2: a dense product's decode GEMV (k_gemv_*) and its width-classed twins (k_gemvb_*_x4 / x8 / x16,
@@ -13049,7 +13050,7 @@ gpu_ink2 *gpu_ink2_bind(void) {
     }
     // D2: the segmented twins of the same five, for the expert body's fused launches
     static const struct { int type; const char *name; } ms[] = {
-        { T_F32, "k_mvseg_f32" }, { T_BF16, "k_mvseg_bf16" }, { T_Q8_0, "k_mvseg_q8_0" }, { T_NVFP4, "k_mvseg_nvfp4" },
+        { T_F32, "k_mvseg_f32" }, { T_BF16, "k_mvseg_bf16" }, { T_Q8_0, "k_mvseg_q8_0" }, { T_NVFP4, "k_mvseg_nvfp4_w" },
         { T_IQ3_XXS, "k_mvseg_iq3_xxs" }, { T_IQ3_S, "k_mvseg_iq3_s" }, { T_IQ4_NL, "k_mvseg_iq4_nl" },
         { T_IQ4_XS, "k_mvseg_iq4_xs" },
         { T_Q4_K, "k_mvseg_q4_K" }, { T_Q5_0, "k_mvseg_q5_0" },   // R4.48.39 stage 2, experts (4) and (5): unscaled only
@@ -13066,6 +13067,9 @@ gpu_ink2 *gpu_ink2_bind(void) {
     if (cu.ModuleGetFunction(&h->mvb_nvfp4, h->mod, "k_ink2_mv_nvfp4_b") != 0) h->mvb_nvfp4 = NULL;
     if (cu.ModuleGetFunction(&h->mvsegb_nvfp4, h->mod, "k_mvsegb_nvfp4") != 0) h->mvsegb_nvfp4 = NULL;
     if (cu.ModuleGetFunction(&h->mvsegt_nvfp4, h->mod, "k_mvsegt_nvfp4") != 0) h->mvsegt_nvfp4 = NULL;
+    // R4.48.33: NVFP4's decode body is k_mvseg_nvfp4_w (the shipped body's arithmetic, its block read as words); the
+    // shipped kernel stays in reach of the test that holds the two equal
+    if (cu.ModuleGetFunction(&h->mvseg_nvfp4_shipped, h->mod, "k_mvseg_nvfp4") != 0) h->mvseg_nvfp4_shipped = NULL;
     if (cu.ModuleGetFunction(&h->mvsegt_iq3_xxs, h->mod, "k_mvsegt_iq3_xxs") != 0) h->mvsegt_iq3_xxs = NULL;
     if (cu.ModuleGetFunction(&h->f_msgnorm, h->mod, "k_ink2_msg_norm") != 0) h->f_msgnorm = NULL;
     if (cu.ModuleGetFunction(&h->f_msgcomb, h->mod, "k_ink2_msg_comb") != 0) h->f_msgcomb = NULL;
@@ -13884,6 +13888,24 @@ bool gpu_ink2_test_rms_rows(gpu_ink2 *h, const float *x, const float *wt, float 
 // a column through the decode body (k_mvseg_nvfp4 / k_mvseg_iq3_xxs, ink2_mvseg). Both [ncol][n_out]. *tile_cols
 // (given): the columns the IQ3_XXS tile reports it computed, over all its tiles (X2: only the live ones; -1 for
 // NVFP4). false when the tile kernel is not in the module, or a call fails.
+// TEST-ONLY (R4.48.33): one NVFP4 segmented product through the route's decode body (y_route) and through the shipped
+// k_mvseg_nvfp4 (y_shipped), on the same inputs, both one launch a column (gpu_ink2_test_segt's reference side). false
+// when the shipped kernel is not in the module or a call fails.
+bool gpu_ink2_test_seg_vs_shipped(gpu_ink2 *h, const void *w, int n_in, int n_out, int E, const float *esc,
+                                  const int *cnt, const float *x, float *y_route, float *y_shipped) {
+    if (!h || !h->mvseg_nvfp4_shipped || !h->mvseg[T_NVFP4] || !cnt || E <= 0 || n_out <= 0) return false;
+    long ncol = 0;
+    for (int e = 0; e < E; e++) ncol += cnt[e];
+    float *yt = malloc(sizeof(float) * (size_t)(ncol > 0 ? ncol : 1) * (size_t)n_out);
+    if (!yt) return false;
+    bool ok = gpu_ink2_test_segt(h, T_NVFP4, w, n_in, n_out, E, esc, cnt, x, yt, y_route, NULL);
+    const CUfunction route = h->mvseg[T_NVFP4];
+    h->mvseg[T_NVFP4] = h->mvseg_nvfp4_shipped;
+    ok = ok && gpu_ink2_test_segt(h, T_NVFP4, w, n_in, n_out, E, esc, cnt, x, yt, y_shipped, NULL);
+    h->mvseg[T_NVFP4] = route;
+    free(yt);
+    return ok;
+}
 bool gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_out, int E, const float *esc,
                         const int *cnt, const float *x, float *y_tile, float *y_ref, long *tile_cols) {
     const int bk = type == T_NVFP4 ? 64 : 256;
