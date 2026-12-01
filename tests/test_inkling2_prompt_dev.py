@@ -85,9 +85,10 @@ def test_a_prompt_buffer_never_takes_a_weight_off_the_device(runner_bin, tiny):
 
 
 def test_the_session_image_after_a_resident_prompt_is_todays(runner_bin, tiny, tmp_path):
-    """(aq): the image --session-out writes after a resident prompt (chunks of 8, then the decode) equals the image
-    today's prompt route writes, byte for byte: the post convolutions' histories come down from the device before the
-    save, as after a resident step."""
+    """(aq): --session-out keeps an inkling2_loop run on the CPU route (the image is written from the host's cache), so
+    no resident prompt precedes a save: with the resident prompt requested, the run takes the CPU and the image equals
+    the one TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1 writes, byte for byte. If a save ever runs on the
+    device, the first assertion says so and the hand-over before it needs its own check."""
     imgs = {}
     for name, extra in (("on", {}), ("off", {"RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV": "1"})):
         sess = tmp_path / f"{name}.sess"
@@ -96,7 +97,18 @@ def test_the_session_image_after_a_resident_prompt_is_todays(runner_bin, tiny, t
                             str(sess)], capture_output=True, encoding="utf-8", errors="replace", env=_env(**extra),
                            timeout=600)
         assert r.returncode == 0, (name, r.stderr[-2000:])
-        if "CUDA" not in r.stderr:
-            pytest.skip("no CUDA device here: the resident prompt is a CUDA host's")
+        assert "inkling2_loop: the weights on CUDA" not in r.stderr, (name, r.stderr[-2000:])
         imgs[name] = sess.read_bytes()
-    assert imgs["on"] == imgs["off"], (len(imgs["on"]), len(imgs["off"]))
+    # the image: 16 bytes, the header's length, the JSON header, the state, the sha256 of what precedes it. The header's
+    # route record hashes every RUNNER_* switch of the process, the TEST-ONLY one among them, so it is the one field
+    # that differs by design; the rest of the header and the state byte for byte
+    import json
+    import struct
+    parts = {}
+    for name, raw in imgs.items():
+        hl = struct.unpack_from("<I", raw, 16)[0]
+        hdr = json.loads(raw[20:20 + hl].decode("utf-8"))
+        hdr.pop("route", None)
+        parts[name] = (raw[:16], hdr, raw[20 + hl:-32])
+    assert parts["on"][0] == parts["off"][0] and parts["on"][1] == parts["off"][1], (parts["on"][1], parts["off"][1])
+    assert parts["on"][2] == parts["off"][2], (len(parts["on"][2]), len(parts["off"][2]))
