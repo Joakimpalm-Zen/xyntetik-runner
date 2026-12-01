@@ -10,7 +10,26 @@ speculative decoding or shared prefix cache for `inkling2_loop`.
 The loader uploads supported stored matrices and expert stacks, with their
 per-expert factors. Server slots share one device weight copy and keep their
 own caches and histories. The fit counts every slot before placement: it
-tries the device, then expert stacks on the host, then CPU with a reason.
+tries every weight on the device, then the ladder, then every expert stack on
+the host (as `--cpu-moe`), then CPU with a reason.
+
+**The ladder (R4.48.59): it gives up the least.** When every weight on the
+device does not fit, the expert stacks go to the host one at a time, in a
+fixed order, until the rest fits:
+- the stacks outside the loop (read once a token) before those in it (read
+  once a pass); the loop's layers come from the file's header;
+- then the larger first, then the later layer, gate_up before down.
+
+It leaves at least one stack and never brings one back after an overshoot.
+Every stack on the host (`--cpu-moe`'s placement) comes only when every stack
+would have to go. A placement with a stack on the host runs no resident step
+or prompt, and its fit counts neither. `--info fit`'s `ladder` line and the
+load line say how many stacks went, how many bytes short every weight on the
+device was, and that a smaller `-c` or `-b` freeing as much puts every weight
+on the device. On a 16 GB card at its named 96K context, a 96K community file
+keeps 46 of its 48 stacks on the device this way, where it used to keep 1 GB
+of weights.
+
 `--cpu-moe` keeps the expert stacks on the host. Unsupported device weight
 types also keep their products on the host. Check the load's placement note;
 setting the switch does not guarantee a file fits.
