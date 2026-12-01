@@ -521,9 +521,19 @@ endif
 CC_IS_CLANG := $(if $(findstring clang,$(shell $(CC) --version 2>/dev/null)),1,)
 MODEL_CFLAGS = $(CFLAGS) $(if $(and $(CC_IS_CLANG),$(filter -ffast-math,$(CFLAGS)),$(if $(filter -ffp-contract=off,$(CFLAGS)),,1)),-ffp-contract=fast-honor-pragmas -Wno-overriding-option)
 
-$(OBJDIR)/model.o: src/model.c $(HDR) Makefile
+HEAD_SOFTCAP_CHECK = $(PYTHON) scripts/check-head-softcap.py $(OBJDIR)/model.o \
+                     $(if $(filter -DRUNNER_PORTABLE_MATH%,$(MODEL_CFLAGS)),portable,libm) $(CC)
+
+$(OBJDIR)/model.o: src/model.c $(HDR) Makefile scripts/check-head-softcap.py
 	@mkdir -p $(dir $@)
 	$(CC) $(MODEL_CFLAGS) -I src -c $< -o $@
+ifeq ($(BUILD_OS),Linux)
+ifeq ($(CC_IS_CLANG),)
+ifneq ($(CI),)
+	$(HEAD_SOFTCAP_CHECK)
+endif
+endif
+endif
 
 $(OBJDIR)/%.o: src/%.c $(HDR)
 	@mkdir -p $(dir $@)
@@ -1490,6 +1500,38 @@ TEST_KD_GRAD_SRC = tests/test_kd_grad.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
                   $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_KD_GRAD): $(TEST_KD_GRAD_SRC) $(HDR) test.gguf test-lora.full.gguf test-granite.gguf test-lora-granite.full.gguf test-gemma4.gguf test-lora-gemma4.full.gguf
 	$(CC) $(CFLAGS) -I src $(TEST_KD_GRAD_SRC) -o $@ $(LDFLAGS)
+
+TEST_HEAD_POOL = $(OBJDIR)/test-head-pool$(if $(filter Windows,$(BUILD_OS)),.exe)
+ifeq ($(BUILD_OS),Linux)
+TEST_HEAD_POOL_QUANTS = $(QUANTS_OBJ)
+TEST_HEAD_POOL_FLAGS = -DTEST_WRAP_TPOOL -Xlinker --wrap=tpool_run
+else
+TEST_HEAD_POOL_QUANTS = $(OBJDIR)/quants-wrap.o
+TEST_HEAD_POOL_FLAGS = -DTEST_WRAP_TPOOL -DTEST_WRAP_TPOOL_DIRECT
+$(OBJDIR)/quants-wrap.o: src/quants.c $(HDR)
+	@mkdir -p $(dir $@)
+	$(CC) $(QUANTS_CFLAGS) -Dtpool_run=__real_tpool_run -I src -c src/quants.c -o $@
+endif
+$(TEST_HEAD_POOL): tests/test_head_pool.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(TEST_HEAD_POOL_QUANTS) \
+                   $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(OBJDIR)/vramreg.o $(GPU_OBJ) $(HDR)
+	$(CC) $(CFLAGS) $(TEST_HEAD_POOL_FLAGS) -I src $(filter-out $(HDR),$^) -o $@ $(LDFLAGS)
+
+$(OBJDIR)/head-pool.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	mkdir -p $(OBJDIR)
+	$(PYTHON) scripts/make-test-model.py --eseries 3,16 --specials 4096 $@
+
+.PHONY: test-head-pool
+test-head-pool: $(TEST_HEAD_POOL) $(OBJDIR)/head-pool.gguf
+	./$(TEST_HEAD_POOL) $(OBJDIR)/head-pool.gguf
+
+# Exercise the release flags and inspect the resulting Linux GCC head worker.
+.PHONY: test-head-pool-release
+test-head-pool-release: test-head-pool
+ifeq ($(BUILD_OS),Linux)
+ifeq ($(CC_IS_CLANG),)
+	$(HEAD_SOFTCAP_CHECK)
+endif
+endif
 
 test-lora-q8.full.gguf: test-q8.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-lora.py test-q8.gguf test-lora-q8
@@ -4196,7 +4238,7 @@ test-sample-nan: tests/test_sample_nan.c src/sample.c scripts/check-sample-nan.s
 	$(CC) $(SN_STRICT) -I src tests/test_sample_nan.c src/sample.c -o test-sample-nan-strict$(SN_EXT) $(LDFLAGS)
 	sh scripts/check-sample-nan.sh "$(SN_EXT)" $(SN_BASE) $(CC) $(CFLAGS) -- $(LDFLAGS)
 
-test-gates-core: test-python-deps test-sample-nan test-pe-buildid $(TEST_SAMPLE_ORDER) $(TEST_JSON_SCHEMA) $(TEST_SVAL_WALK) $(TEST_JSRE) $(TEST_JSON_OOM) $(TEST_MICRO_SCHED) $(TEST_SCHEMA_OOM) $(TEST_SAMPLER) $(TEST_LORA_GRAD) $(TEST_INKLING2_GRAD) $(TEST_FULL_GRAD) $(TEST_DPO_GRAD) $(TEST_KD_GRAD) $(TEST_MVT) $(TEST_TRAIN_GPU) $(TEST_MVCANON) \
+test-gates-core: test-head-pool test-python-deps test-sample-nan test-pe-buildid $(TEST_SAMPLE_ORDER) $(TEST_JSON_SCHEMA) $(TEST_SVAL_WALK) $(TEST_JSRE) $(TEST_JSON_OOM) $(TEST_MICRO_SCHED) $(TEST_SCHEMA_OOM) $(TEST_SAMPLER) $(TEST_LORA_GRAD) $(TEST_INKLING2_GRAD) $(TEST_FULL_GRAD) $(TEST_DPO_GRAD) $(TEST_KD_GRAD) $(TEST_MVT) $(TEST_TRAIN_GPU) $(TEST_MVCANON) \
       $(TEST_TOKENIZER) $(TEST_TOK_MERGE) $(TEST_TOKENIZER_OOM) $(TEST_TOK_CLASSES) $(TEST_TEMPLATE) $(TEST_PROMPT_MARKS) \
       $(TEST_TEMPLATE_OOM) $(TEST_ATEM_OOM) $(TEST_TEMPLATE_FAMILIES) \
       $(TEST_TOOLS) $(TEST_SHARED) $(TEST_MLOCK) test-es-mlock.gguf $(TEST_WILLNEED) $(TEST_POPULATE) $(TEST_SPAWN_EINTR) $(TEST_FILE_ID) $(TEST_SPEC_ID) $(TEST_BIND) $(TEST_HOST_HEADER) \
