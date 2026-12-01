@@ -230,7 +230,7 @@ file each, until the release folds them in below. Add a new entry there, not her
     read the empty row as a context overflow, so the CLI said `error: prompt exceeds context`, and the server
     answered 400 `context_length_exceeded`. It also kept feeding the prompt's later chunks into the failed
     instance. During generation it handed the empty row to the sampler, a segmentation fault (exit 139 on the
-    16 GB file, RTX 5060 Ti, at main `0548c847`).
+    16 GB file, on a 16 GB sm_120 GPU, at main `0548c847`).
   - The engine now records a failed forward (`model_forward_failed`). It stops feeding at the failed chunk, and
     generation ends on it.
   - The CLI names the failure and exits 1. One-shot, chat, `--bench-json` and `--verify` (UNVERIFIABLE, exit 3)
