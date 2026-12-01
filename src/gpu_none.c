@@ -581,6 +581,20 @@ size_t gpu_ink2_kv_post_bytes(const gpu_ink2_kv *kv) { (void)kv; return 0; }
 bool gpu_ink2_step_set(gpu_ink2 *h, const gpu_ink2_step_plan *plan) { (void)h; (void)plan; return false; }
 bool gpu_ink2_step_ready(const gpu_ink2 *h) { (void)h; return false; }
 int gpu_ink2_step_sizes(int n_app, int H, int V, size_t out[16]) { (void)n_app; (void)H; (void)V; (void)out; return 0; }
+bool gpu_ink2_prompt_ok(const gpu_ink2 *h) { (void)h; return false; }
+bool gpu_ink2_prompt_set(gpu_ink2 *h, const gpu_ink2_step_plan *plan, int Tp) { (void)h; (void)plan; (void)Tp; return false; }
+bool gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *emb_rows, float *logits, int last_only) {
+    (void)h; (void)kv; (void)p0; (void)T; (void)emb_rows; (void)logits; (void)last_only;
+    return false;
+}
+int gpu_ink2_test_prompt_allocs(gpu_ink2 *h, size_t out[4]) { (void)h; (void)out; return -1; }
+void gpu_ink2_test_prompt_stats(gpu_ink2 *h, long out[3]) { (void)h; (void)out; }
+long gpu_ink2_test_attn_tiles(gpu_ink2 *h) { (void)h; return -1; }
+int gpu_ink2_prompt_sizes(const gpu_ink2 *h, const gpu_ink2_step_app *app, int n_app, int loop_start, int H, int V,
+                          int Tp, size_t out[4]) {
+    (void)h; (void)app; (void)n_app; (void)loop_start; (void)H; (void)V; (void)Tp; (void)out;
+    return 0;
+}
 int gpu_ink2_test_step_allocs(gpu_ink2 *h, size_t out[16]) { (void)h; (void)out; return -1; }
 size_t gpu_ink2_test_tensor_bytes(gpu_ink2 *h, int i) { (void)h; (void)i; return 0; }
 bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, float *logits) {
