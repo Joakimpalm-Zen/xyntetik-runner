@@ -3326,12 +3326,21 @@ int main(int argc, char **argv) {
         model_inkling2_cuda_placement(c2, &p2, NULL, &h2);
         float *r1 = c1 ? rows(c1) : NULL, *rr = ref ? rows(ref) : NULL;
         const double d1 = r1 && rr ? rel_diff(r1, rr, n) : 1;
-        CHECK(p1 == 'M' && p2 == 'M' && h1 && h1 == h2 && !model_inkling2_cuda_holds(c1, "model.layers.0.mlp.experts.gate_up_proj") &&
-              d1 <= 1e-4, "(p) free between the two needs: placements %c %c (want M M), %s copy, the stacks on the host, rows "
-              "within %.2e of the reference; the deciding fit read %zu bytes free (the cap %s)", p1 ? p1 : '-',
-              p2 ? p2 : '-', h1 && h1 == h2 ? "one shared" : "not one", d1, model_inkling2_cuda_fit_free(c1), v);
+        // R4.48.59: between the two needs the ladder gives up the least: some stacks on the host, the first of its order
+        // (layer 3's gate_up: outside the loop, the larger) among them, the rest on the device; a second instance joins
+        // the same copy with the same ladder
+        int tot1 = 0;
+        const int hs1 = c1 ? model_inkling2_cuda_host_stacks(c1, &tot1) : -1, hs2 = c2 ? model_inkling2_cuda_host_stacks(c2, NULL) : -1;
+        CHECK(p1 == 'W' && p2 == 'W' && h1 && h1 == h2 && hs1 > 0 && hs1 < tot1 && hs2 == hs1 &&
+              !model_inkling2_cuda_holds(c1, "model.layers.3.mlp.experts.gate_up_proj") &&
+              model_inkling2_cuda_holds(c1, "model.layers.1.mlp.experts.down_proj") && d1 <= 1e-4,
+              "(p) free between the two needs: placements %c %c (want W W, the ladder), %s copy, %d and %d of %d stacks on the "
+              "host (want the same, some, not all; layer 3's gate_up among them, layer 1's down not), rows within %.2e of "
+              "the reference; the deciding fit read %zu bytes free (the cap %s)", p1 ? p1 : '-', p2 ? p2 : '-',
+              h1 && h1 == h2 ? "one shared" : "not one", hs1, hs2, tot1, d1, model_inkling2_cuda_fit_free(c1), v);
         free(r1); free(rr);
         drop(c1); drop(c2); drop(ref);
+        // (the ladder exhausted, --cpu-moe's placement: tests/test_inkling2_ladder.py)
         // a cap below the --cpu-moe need: the CPU for every instance
         snprintf(v, sizeof v, "%zu", RES + nm / 2);
         plat_setenv("RUNNER_INKLING2_CUDA_TEST_FREE", v);

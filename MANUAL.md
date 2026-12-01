@@ -2880,7 +2880,7 @@ the tiles were slower, so the identity route keeps those widths. The gain depend
 |---|---|
 | `-n N` | Maximum generated tokens, default `256`; `-1` runs until EOS. |
 | `-c N` | Context length; default is the smaller of model maximum and 4096. Under `--reserve` the default is the auto-fit instead: the context the reservation leaves after the weights. `-c 0` says the same thing explicitly. |
-| `-b N` | Prompt batch size, by route and total RAM (inside a container, its memory limit): `64` below 6 GB, `256` below 12 GB, else `512`; the CPU route (`--gpu off`, `-ngl 0`, a session image's run) is capped at `256`. Explicit `-b` overrides. [Details](#cli-b). |
+| `-b N` | Prompt batch size, by route and total RAM (inside a container, its memory limit): `64` below 6 GB, `256` below 12 GB, else `512`; the CPU route (`--gpu off`, `-ngl 0`, a session image's run) and every `inkling2_loop` file on any route are capped at `256`. Explicit `-b` overrides. [Details](#cli-b). |
 | `-t N` | Worker threads; defaults to physical cores and is capped at `32`. Inside a container the default starts from the cgroup's CPU quota (`cpu.max`, rounded up) when that is below the CPUs the process may run on, so a container held to 26 CPUs on a 128-CPU host sizes for 26. The cap is measured, not assumed: decode PEAKS at 32 threads and regresses above it on many-core hardware (a 64-core Zen 5 box in 2026-08, and a 128-core sweep in 2026-08 where both models peaked at 32 while the previous default of 64 cost up to -41% decode and -55% prefill). Only machines with more than 64 logical CPUs are affected; below that the default is unchanged. An explicit `-t` is honoured up to 64. The default leaves the logical CPUs past the physical cores to the rest of the machine, and it is not the fastest setting everywhere (2026-10-20, one model file at a time, CPU only): on an Apple M1, 8 threads (performance and efficiency cores) read prompts 11-18% faster than the default 4 and decoded 2-11% faster; on a 4-core, 8-thread desktop CPU, 8 threads decoded 5-22% faster than 4; on 16 cores of a shared server, 32 threads read prompts 18-23% faster than 16 and decoded between 17% slower and 9% faster. A machine that runs nothing else can set `-t` to its logical CPU count; measure on the workload first. |
 | `-s N` | RNG seed; default is time-based. The seed is mixed through splitmix64 into the state the sampler starts from, as a request's `seed` is, so seeds 1, 2, 3 start unrelated streams from their first token. Every value, `0` included, is a seed. With `--serve`, each request that samples takes the next place in one server-wide order, and an unseeded one draws from the seed and that place, so the same requests in the same order sample the same output at any `--parallel`. A request's own `seed` wins; a greedy or refused request takes no place. |
 | `--think [on\|off\|auto]` | In interactive chat only: request the family's thinking prompt shape (`on`; bare `--think` is `on`), its non-thinking shape (`off`), or what the family's own reference template renders (`auto`, the default). Family support varies. [Details](#cli-think). |
@@ -2909,9 +2909,13 @@ Prompt batch size. The default is sized from **total** RAM, by route:
 |---|---|---|---|---|
 | `--gpu auto` (the default mode, also on a host with no GPU) | `64` | `256` | `512` | `512` |
 | the CPU route: `--gpu off`, `-ngl 0`, a session image's run | `64` | `256` | `256` | `256` |
+| an `inkling2_loop` file (Inkling 2), on every route, `--gpu auto` and its CUDA route included | `64` | `256` | `256` | `256` |
 
 **Limits first:**
-- The CPU route stops at `256` because `512` is not measured there. `--gpu auto` on a CPU-only host of 12 GB
+- The CPU route stops at `256` because `512` is not measured there.
+- An `inkling2_loop` file takes the CPU route's rule on every route (R4.48.20): its runtime and `--info fit` share
+  one default, so the fit and the load cannot disagree. On its CUDA route `--info fit` reads `batch 256` on a host
+  of 12 GB or more. `--gpu auto` on a CPU-only host of 12 GB
   or more already runs `512` unmeasured (R3.75).
 - Windows is not measured yet.
 
