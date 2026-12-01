@@ -174,3 +174,54 @@ python scripts/gold-logits.py --hf CKPT_DIR --corpus CORPUS --gold-rows ref-C.lo
 
 The per-position records (`gold-*.json`, `score-*.json`) stay outside the repository; their sha256 are in
 `uncommitted-records.sha256`.
+
+## Addendum, 2026-12-01: the two CPU routes in the released 1.22.1
+
+**The figures above were measured on the serial float32 engine,** which was the only CPU route when the record was
+made. Since 1.22.0 the default CPU route for `inkling2_loop` is a vectorized route (the weights in their file
+formats, decoded at use, float32 activations, vectorized sums). The serial engine is still in the release, behind
+`RUNNER_INKLING2_ROUTE=reference`.
+
+The admitted rows' claim text in the model list already says "measured on Runner's float32 reference CPU route".
+
+**How this was measured.**
+- The released 1.22.1 binary for x86_64 Linux (sha256
+  `6dd596123d29cf1bf584c79a4b6088f9084f32a0f3816b46eb911b1d301acab4`), on an x86_64 host, 12 threads, `--gpu off`.
+- The record's method: `RUNNER_SCORE_CHUNKED=1 runner --score --score-top 20 --score-tokens 2000 -c 4096 -b 64`.
+- The same gold rows and corpora as above:
+  - top-20 by `scripts/gold-logits.py` over 1,991 positions;
+  - full rows as KL over all 200,058 ids. `--score` writes 1,999 rows for 2,000 ids, so the full-row reads below have
+    1,999 positions where the record has 2,000.
+
+**On the serial engine (`RUNNER_INKLING2_ROUTE=reference`), 1.22.1 gives the published figures to their printed
+digits.**
+
+| file | corpus | method | 1.22.1, `RUNNER_INKLING2_ROUTE=reference` | 1.22.1, default route | published above |
+|---|---|---|---|---|---|
+| UD-Q8_K_XL | chat | top-20 | 1.283582e-06 (top-1 100.00%) | 5.895787e-07 (100.00%) | 1.28e-06 (100.00%) |
+| UD-Q8_K_XL | raw | top-20 | 1.258738e-03 (99.40%) | 1.094404e-03 (99.45%) | 0.001259 (99.40%) |
+| UD-Q8_K_XL | chat | full rows | 5.442434e-07 | 2.428953e-07 | 5.44e-07 |
+| UD-Q8_K_XL | raw | full rows | 5.707924e-04 | 5.328643e-04 | 5.71e-04 |
+| UD-Q4_K_XL | chat | top-20 | 4.034498e-03 (98.44%) | 4.034509e-03 (98.44%) | not published |
+| UD-Q4_K_XL | raw | top-20 | 8.754224e-03 (96.79%) | 8.754223e-03 (96.79%) | not published |
+| UD-Q4_K_XL | chat | full rows | 4.190936e-03 (1968/1999) | 4.190922e-03 (1968/1999) | 4.19e-03 (1969/2000) |
+| UD-Q4_K_XL | raw | full rows | 5.489534e-03 (1935/1999) | 5.489533e-03 (1935/1999) | 5.49e-03 (1936/2000) |
+
+- **On UD-Q4_K_XL the two routes agree to five significant digits.**
+- **On UD-Q8_K_XL the default route's figure depends on the build.** Two builds of the same 1.22.1 tag ran on the same
+  host with the same flags:
+  - the release binary: code generation AVX2, FMA, F16C; GCC 13.3.0;
+  - a source build: AVX-512 code generation; GCC 15.2.0.
+
+  | corpus | method | release binary | source build |
+  |---|---|---|---|
+  | chat | top-20 | 5.895787e-07 | 1.611952e-05 |
+  | chat | full rows | 2.428953e-07 | 1.239303e-05 |
+  | raw | top-20 | 1.094404e-03 | 4.276257e-12 |
+  | raw | full rows | 5.328643e-04 | 5.714819e-12 |
+
+  For scale, the record's own figure for the publisher's float32 reference against itself across one instruction-set
+  step (AVX2 against AVX512, raw) is 5.31e-04. On raw text, the serial engine gives the same figures, 1.258738e-03
+  top-20 and 5.707924e-04 full rows, from both builds.
+
+The published figures above are unchanged. They describe the serial engine, as measured on 2026-11-22.
