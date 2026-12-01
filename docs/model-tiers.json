@@ -10770,7 +10770,7 @@
         {
           "name": "Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf",
           "repo": "Joakimpalm-Zen/Inkling-2-Mini-selective-Q6_K-expNVFP4-mix-GGUF",
-          "revision": null,
+          "revision": "e20865264e87ee9cab77b0b6fe4897ca59954e33",
           "sha256": "440c53de85df306dd379e896ea3c43702124fa0d7f60cd66db382b4ab40e50ae",
           "bytes": 14299713856
         }
