@@ -2810,7 +2810,7 @@ int main(int argc, char **argv) {
                 }
                 CHECK(ran && nd == 0 && nv == (long)yn, "(tw) the NVFP4 decode body at %d -> %d (%d blocks a row, %d "
                       "passes of 4), 8 columns in 3 experts, factors %s: %s; %ld of %ld outputs differ in their bits "
-                      "from lane map A's emulation (want 0)", n_in, n_out, nb, (nb + 3) / 4, wf ? "given" : "none",
+                      "from the emulation in lane map A' (NV_MAP_A2) (want 0)", n_in, n_out, nb, (nb + 3) / 4, wf ? "given" : "none",
                       ran ? "ran" : "did NOT run", nd, nv);
                 gpu_ink2_free(h);
             }

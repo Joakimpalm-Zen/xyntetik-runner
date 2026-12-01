@@ -5845,6 +5845,131 @@ extern "C" __global__ void k_mvseg_nvfp4_a2(MVSEG_PARAMS, const float *esc) {
     s = warp_sum(s);
     if (lane == 0) y[row] = nv_tail(s, scale, a.has_bias, a.has_bias ? bias[row] : 0.0f);
 }
+// R4.48.33 stage 2: every device NVFP4 product of Inkling's route in lane map A' (NV_MAP_A2), each column summed as
+// k_gemv_nvfp4_a2 sums it (src/nvfp4_lane.h: nv_emul_row, and for several columns nv_emul_rows_cols).
+// The per-expert and per-column product (the route's mv), the coalesced GEMV in A', the factor its trailing parameter:
+extern "C" __global__ void k_gemv_nvfp4_a2(MV_PARAMS, float scale) {
+    MV_HEAD;
+    const int nb = a.n_in / 64;
+    const uchar *rw = wb + a.w_off + (ulong64)row * nb * 36;
+    nv_lane_t m;
+    nv_lane_map(NV_MAP_A2, (int)lane, &m);
+    float s = 0.0f;
+    for (int b0 = 0; b0 < nb; b0 += 4) {
+        const int b = b0 + m.blk;
+        if (b < nb) {
+            const uchar *bp = rw + (ulong64)b * 36;
+            const float *xb = x + (ulong64)b * 64;
+            float w[8], xv[8];
+            nv_lane_w(NV_MAP_A2, (int)lane, bp, w);
+            const float4 xa = *(const float4 *)(xb + m.x0), xc = *(const float4 *)(xb + m.x1);
+            xv[0] = xa.x; xv[1] = xa.y; xv[2] = xa.z; xv[3] = xa.w;
+            xv[4] = xc.x; xv[5] = xc.y; xv[6] = xc.z; xv[7] = xc.w;
+            s = fmaf(nv_ue4m3(bp[m.sub]), nv_dot8(w, xv), s);
+        }
+    }
+    s = warp_sum(s);
+    if (lane == 0) y[row] = nv_tail(s, scale, a.has_bias, a.has_bias ? bias[row] : 0.0f);
+}
+// the bounded body's per-column launch (the resident step's): k_mvseg_nvfp4_a2 after the live range's first lines
+extern "C" __global__ void k_mvseg_nvfp4_a2_n(MVSEG_PARAMS, const float *esc, const int *jsd, const int *jed) {
+    j0 += jsd ? jsd[0] : 0;
+    if (j0 + (int)blockIdx.y >= jed[0]) return;
+    MVSEG_HEAD;
+    const float scale = esc ? esc[ex[j0 + (int)blockIdx.y]] : 1.0f;
+    MV_HEAD;
+    const int nb = a.n_in / 64;
+    const uchar *rw = wb + a.w_off + (ulong64)row * nb * 36;
+    nv_lane_t m;
+    nv_lane_map(NV_MAP_A2, (int)lane, &m);
+    float s = 0.0f;
+    for (int b0 = 0; b0 < nb; b0 += 4) {
+        const int b = b0 + m.blk;
+        if (b < nb) {
+            const uchar *bp = rw + (ulong64)b * 36;
+            const float *xb = x + (ulong64)b * 64;
+            float w[8], xv[8];
+            nv_lane_w(NV_MAP_A2, (int)lane, bp, w);
+            const float4 xa = *(const float4 *)(xb + m.x0), xc = *(const float4 *)(xb + m.x1);
+            xv[0] = xa.x; xv[1] = xa.y; xv[2] = xa.z; xv[3] = xa.w;
+            xv[4] = xc.x; xv[5] = xc.y; xv[6] = xc.z; xv[7] = xc.w;
+            s = fmaf(nv_ue4m3(bp[m.sub]), nv_dot8(w, xv), s);
+        }
+    }
+    s = warp_sum(s);
+    if (lane == 0) y[row] = nv_tail(s, scale, a.has_bias, a.has_bias ? bias[row] : 0.0f);
+}
+// Up to 16 columns a launch (a tile, or a batch of a dense product's columns): a warp a row, a lane decodes its 8
+// weights once a pass of 4 blocks and applies them to each live column (cnt_), every column summed exactly as the
+// GEMV sums it; then a warp sum and the tail a column. No shared memory and no __syncthreads (MV_HEAD may return).
+#define NVA2_COLS_BODY(x_, xs_, cnt_, y_, ys_, scale_)                                                              \
+    MV_HEAD;                                                                                                        \
+    const int nb_ = a.n_in / 64;                                                                                    \
+    const uchar *rw_ = wb + a.w_off + (ulong64)row * nb_ * 36;                                                      \
+    nv_lane_t m_;                                                                                                   \
+    nv_lane_map(NV_MAP_A2, (int)lane, &m_);                                                                         \
+    float s_[16];                                                                                                   \
+    _Pragma("unroll")                                                                                               \
+    for (int c = 0; c < 16; c++) s_[c] = 0.0f;                                                                      \
+    for (int b0 = 0; b0 < nb_; b0 += 4) {                                                                           \
+        const int b = b0 + m_.blk;                                                                                  \
+        if (b < nb_) {                                                                                              \
+            const uchar *bp = rw_ + (ulong64)b * 36;                                                                \
+            float w[8];                                                                                             \
+            nv_lane_w(NV_MAP_A2, (int)lane, bp, w);                                                                 \
+            const float d = nv_ue4m3(bp[m_.sub]);                                                                   \
+            _Pragma("unroll")                                                                                       \
+            for (int c = 0; c < 16; c++) {                                                                          \
+                if (c < (cnt_)) {                                                                                   \
+                    const float *xb = (x_) + (ulong64)c * (xs_) + (ulong64)b * 64;                                  \
+                    const float4 xa = *(const float4 *)(xb + m_.x0), xc = *(const float4 *)(xb + m_.x1);            \
+                    float xv[8];                                                                                    \
+                    xv[0] = xa.x; xv[1] = xa.y; xv[2] = xa.z; xv[3] = xa.w;                                         \
+                    xv[4] = xc.x; xv[5] = xc.y; xv[6] = xc.z; xv[7] = xc.w;                                         \
+                    s_[c] = fmaf(d, nv_dot8(w, xv), s_[c]);                                                         \
+                }                                                                                                   \
+            }                                                                                                       \
+        }                                                                                                           \
+    }                                                                                                               \
+    _Pragma("unroll")                                                                                               \
+    for (int c = 0; c < 16; c++) {                                                                                  \
+        if (c < (cnt_)) {                                                                                           \
+            const float v_ = warp_sum(s_[c]);                                                                       \
+            if (lane == 0) (y_)[(ulong64)c * (ys_) + row] = nv_tail(v_, (scale_), a.has_bias, a.has_bias ? bias[row] : 0.0f); \
+        }                                                                                                           \
+    }
+// a dense product's columns in tiles of 16 (blockIdx.y the tile; a.xs / a.ys the column strides): the route's mvb
+extern "C" __global__ void k_ink2_mv_nvfp4_b_a2(MV_PARAMS, float scale) {
+    const int c0 = (int)blockIdx.y * 16, cnt = a.batch - c0 < 16 ? a.batch - c0 : 16;
+    const float *xt = x + (ulong64)c0 * a.xs;
+    float *yt = y + (ulong64)c0 * a.ys;
+    NVA2_COLS_BODY(xt, a.xs, cnt, yt, a.ys, scale)
+}
+// the expert body's tile: tile k0 + blockIdx.y of tiles[3 k..] = {first column, count <= 16, expert}; only the live
+// columns are computed, so a tile of 2 to 15 columns costs no more than its columns
+extern "C" __global__ void k_mvsegb_nvfp4_a2(const uchar *wb, const float *x, float *y, mv_args a, const float *bias,
+                                             const int *tiles, ka_u64 w_es, int xcs, int ycs, int k0, const float *esc) {
+    const int *tl = tiles + 3 * (k0 + (int)blockIdx.y);
+    a.w_off += (ka_u64)tl[2] * w_es;
+    const float *xt = x + (ulong64)tl[0] * xcs;
+    float *yt = y + (ulong64)tl[0] * ycs;
+    const int cnt = tl[1];
+    const float scale = esc ? esc[tl[2]] : 1.0f;
+    NVA2_COLS_BODY(xt, xcs, cnt, yt, ycs, scale)
+}
+// the bounded body's tile (the resident step's): the live tiles below *knd
+extern "C" __global__ void k_mvsegb_nvfp4_a2_n(const uchar *wb, const float *x, float *y, mv_args a, const float *bias,
+                                               const int *tiles, ka_u64 w_es, int xcs, int ycs, int k0, const float *esc,
+                                               const int *knd) {
+    if (k0 + (int)blockIdx.y >= knd[0]) return;
+    const int *tl = tiles + 3 * (k0 + (int)blockIdx.y);
+    a.w_off += (ka_u64)tl[2] * w_es;
+    const float *xt = x + (ulong64)tl[0] * xcs;
+    float *yt = y + (ulong64)tl[0] * ycs;
+    const int cnt = tl[1];
+    const float scale = esc ? esc[tl[2]] : 1.0f;
+    NVA2_COLS_BODY(xt, xcs, cnt, yt, ycs, scale)
+}
 // R4.48.9 D1d.3a, the expert body's BOUNDED launches (the resident step's: no count read back to the host). Each
 // kernel below is its sized twin above, VERBATIM after its first lines, which read the launch's live range from device
 // memory and exit past it: a launch is sized by the bound (NC = T x K columns, the tile bound), the router's tables

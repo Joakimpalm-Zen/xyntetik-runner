@@ -13020,7 +13020,7 @@ gpu_ink2 *gpu_ink2_bind(void) {
         return NULL;
     }
     static const struct { int type; const char *name; } mv[] = {
-        { T_F32, "k_mv_f32" }, { T_BF16, "k_mv_bf16" }, { T_Q8_0, "k_mv_q8_0" }, { T_NVFP4, "k_mv_nvfp4" },
+        { T_F32, "k_mv_f32" }, { T_BF16, "k_mv_bf16" }, { T_Q8_0, "k_mv_q8_0" }, { T_NVFP4, "k_gemv_nvfp4_a2" },   /* R4.48.33 stage 2: lane map A' */
         { T_IQ3_XXS, "k_mv_iq3_xxs" }, { T_IQ3_S, "k_mv_iq3_s" },   // R4.48.39 stage 2: IQ3_S
         { T_IQ4_NL, "k_mv_iq4_nl" },   // R4.48.39 stage 2: IQ4_NL
         { T_IQ4_XS, "k_gemv_iq4_xs" },   // R4.48.39 stage 2: IQ4_XS, its decode GEMV (the stacks' per-expert reference)
@@ -13064,9 +13064,11 @@ gpu_ink2 *gpu_ink2_bind(void) {
     if (cu.ModuleGetFunction(&h->f_scatter_pos, h->mod, "k_moe_scatter_pos") != 0) h->f_scatter_pos = NULL;
     if (cu.ModuleGetFunction(&h->mvb_bf16, h->mod, "k_mv_bf16_b") != 0) h->mvb_bf16 = NULL;
     if (cu.ModuleGetFunction(&h->mvb_f32, h->mod, "k_mv_f32_b") != 0) h->mvb_f32 = NULL;
-    if (cu.ModuleGetFunction(&h->mvb_nvfp4, h->mod, "k_ink2_mv_nvfp4_b") != 0) h->mvb_nvfp4 = NULL;
-    if (cu.ModuleGetFunction(&h->mvsegb_nvfp4, h->mod, "k_mvsegb_nvfp4") != 0) h->mvsegb_nvfp4 = NULL;
-    if (cu.ModuleGetFunction(&h->mvsegt_nvfp4, h->mod, "k_mvsegt_nvfp4") != 0) h->mvsegt_nvfp4 = NULL;
+    // R4.48.33 stage 2: NVFP4's batched product and its expert tiles in lane map A' (the sized tile and the tile the
+    // body falls back to are one kernel, k_mvsegb_nvfp4_a2: a warp a row, only a tile's live columns computed)
+    if (cu.ModuleGetFunction(&h->mvb_nvfp4, h->mod, "k_ink2_mv_nvfp4_b_a2") != 0) h->mvb_nvfp4 = NULL;
+    if (cu.ModuleGetFunction(&h->mvsegb_nvfp4, h->mod, "k_mvsegb_nvfp4_a2") != 0) h->mvsegb_nvfp4 = NULL;
+    if (cu.ModuleGetFunction(&h->mvsegt_nvfp4, h->mod, "k_mvsegb_nvfp4_a2") != 0) h->mvsegt_nvfp4 = NULL;
     if (cu.ModuleGetFunction(&h->mvsegt_iq3_xxs, h->mod, "k_mvsegt_iq3_xxs") != 0) h->mvsegt_iq3_xxs = NULL;
     if (cu.ModuleGetFunction(&h->f_msgnorm, h->mod, "k_ink2_msg_norm") != 0) h->f_msgnorm = NULL;
     if (cu.ModuleGetFunction(&h->f_msgcomb, h->mod, "k_ink2_msg_comb") != 0) h->f_msgcomb = NULL;
@@ -13082,8 +13084,8 @@ gpu_ink2 *gpu_ink2_bind(void) {
     }
     {   // D1d.3a: the bounded twins (absent: the bounded body refuses)
         const struct { CUfunction *f; const char *name; } bn[] = {
-            { &h->mvseg_n[T_BF16], "k_mvseg_bf16_n" }, { &h->mvseg_n[T_NVFP4], "k_mvseg_nvfp4_n" },
-            { &h->mvsegb_nvfp4_n, "k_mvsegb_nvfp4_n" }, { &h->f_gather_n, "k_ink2_gather_n" },
+            { &h->mvseg_n[T_BF16], "k_mvseg_bf16_n" }, { &h->mvseg_n[T_NVFP4], "k_mvseg_nvfp4_a2_n" },
+            { &h->mvsegb_nvfp4_n, "k_mvsegb_nvfp4_a2_n" }, { &h->f_gather_n, "k_ink2_gather_n" },
             { &h->f_swiglu_n, "k_ink2_swiglu_n" }, { &h->f_dattn_ix, "k_ink2_depth_attn_ix" } };
         for (size_t k = 0; k < sizeof bn / sizeof *bn; k++)
             if (cu.ModuleGetFunction(bn[k].f, h->mod, bn[k].name) != 0) *bn[k].f = NULL;
@@ -13357,7 +13359,9 @@ static bool ink2_mvsegb(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
 }
 // R4.48.47 stages B and C: the re-blocked expert tiles over ntile tiles of ink2_mvsegb's table ({first column, count
 // <= 16, expert}), each row they write the decode body's bit for bit (kernels.cu):
-// - k_mvsegt_nvfp4: 64 rows a 128-thread block, a thread one row and 8 of the tile's columns (src/nvfp4_segt.h).
+// - NVFP4 (R4.48.33 stage 2): k_mvsegb_nvfp4_a2, the A' tile: 8 rows a 256-thread block, a warp a row, every column
+//   summed as the GEMV k_gemv_nvfp4_a2 sums it. (k_mvsegt_nvfp4, stage B's re-blocked tile in the former order, is no
+//   longer on the route.)
 // - k_mvsegt_iq3_xxs: 32 rows a 512-thread block (16 warps of IQ_TWR rows), the house's IQ twins' body.
 #define INK2_SEGT_ROWS 64
 #define INK2_SEGT_IQ_ROWS 32
@@ -13374,7 +13378,8 @@ static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
                         CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc) {
     const CUfunction f = type == T_NVFP4 ? h->mvsegt_nvfp4 : type == T_IQ3_XXS ? h->mvsegt_iq3_xxs : NULL;
     if (!f) return false;
-    const unsigned rpb = type == T_NVFP4 ? INK2_SEGT_ROWS : INK2_SEGT_IQ_ROWS, block = type == T_NVFP4 ? 128 : 512;
+    // R4.48.33 stage 2: NVFP4's sized tile is the A' tile, a warp a row (8 rows a 256-thread block)
+    const unsigned rpb = type == T_NVFP4 ? 8 : INK2_SEGT_IQ_ROWS, block = type == T_NVFP4 ? 256 : 512;
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
     bool ok = true;
     h->n_mvb++;
