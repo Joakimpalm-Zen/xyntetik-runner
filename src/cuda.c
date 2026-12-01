@@ -12961,6 +12961,7 @@ struct gpu_ink2 {
     CUfunction mvsegt_nvfp4;   // R4.48.47 stage B: the re-blocked NVFP4 expert tile, the decode body's rows
     CUfunction mvseg_nvfp4_shipped;   // R4.48.33 TEST-ONLY: k_mvseg_nvfp4, the shipped decode body, for (ws)
     CUfunction mvsegt_iq3_xxs;   // R4.48.47 stage C (X2): the IQ3_XXS expert tile, the decode body's rows
+    CUfunction mvsegt_iq4_nl;    // R4.48.47.4: the IQ4_NL expert tile, the decode body's rows
     CUdeviceptr test_segt_work;   // TEST-ONLY (X2): a device int the IQ3_XXS tile adds its computed columns to
     // R4.48.39 stage 2: a dense product's decode GEMV (k_gemv_*) and its width-classed twins (k_gemvb_*_x4 / x8 / x16,
     // every column the GEMV's bits), for the types that have them; the expert stacks keep mv / mvseg
@@ -13089,6 +13090,7 @@ gpu_ink2 *gpu_ink2_bind(void) {
     // shipped kernel stays in reach of the test that holds the two equal
     if (cu.ModuleGetFunction(&h->mvseg_nvfp4_shipped, h->mod, "k_mvseg_nvfp4") != 0) h->mvseg_nvfp4_shipped = NULL;
     if (cu.ModuleGetFunction(&h->mvsegt_iq3_xxs, h->mod, "k_mvsegt_iq3_xxs") != 0) h->mvsegt_iq3_xxs = NULL;
+    if (cu.ModuleGetFunction(&h->mvsegt_iq4_nl, h->mod, "k_mvsegt_iq4_nl") != 0) h->mvsegt_iq4_nl = NULL;
     if (cu.ModuleGetFunction(&h->f_msgnorm, h->mod, "k_ink2_msg_norm") != 0) h->f_msgnorm = NULL;
     if (cu.ModuleGetFunction(&h->f_msgcomb, h->mod, "k_ink2_msg_comb") != 0) h->f_msgcomb = NULL;
     if (cu.ModuleGetFunction(&h->f_ptanh, h->mod, "k_ink2_test_ptanh") != 0) h->f_ptanh = NULL;
@@ -13354,6 +13356,7 @@ static CUfunction ink2_segb_fn(const gpu_ink2 *h, int type) {
 // re-blocked tile (P1b's without it), IQ3_XXS the in-warp IQ tile (X2); NULL: the type's columns run one at a time
 static CUfunction ink2_segt_fn(const gpu_ink2 *h, int type) {
     if (type == T_NVFP4) return h->mvsegt_nvfp4 ? h->mvsegt_nvfp4 : h->mvsegb_nvfp4;
+    if (type == T_IQ4_NL) return h->mvsegt_iq4_nl;   // R4.48.47.4
     return type == T_IQ3_XXS ? h->mvsegt_iq3_xxs : NULL;
 }
 // R4.48.39 stage 2, experts (1): the tile for a stack with or without factors. Only NVFP4's tiles take them (the
@@ -13367,7 +13370,8 @@ static bool ink2_mvsegb(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
                         CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc) {
     // R4.48.47 stage B: an NVFP4 stack's tiles run the re-blocked tile, whose rows are the decode body's as these are
     // (the sized body only: the bounded launches, ink2_mvsegb_n, keep k_mvsegb_nvfp4_n)
-    if ((type == T_NVFP4 && h->mvsegt_nvfp4) || (type == T_IQ3_XXS && h->mvsegt_iq3_xxs))
+    if ((type == T_NVFP4 && h->mvsegt_nvfp4) || (type == T_IQ3_XXS && h->mvsegt_iq3_xxs) ||
+        (type == T_IQ4_NL && h->mvsegt_iq4_nl))
         return ink2_mvsegt(h, type, w, n_in, n_out, ntile, x, xcs, y, ycs, d_tiles, w_es, esc);
     const unsigned rpb = 8, block = 256;
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
@@ -13393,13 +13397,15 @@ static bool ink2_mvsegb(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
 // keeps INK2_MVB_MIN
 #define INK2_SEGT_MIN 2
 static int ink2_tile_min(const gpu_ink2 *h) {
-    return h->mvsegt_nvfp4 || h->mvsegt_iq3_xxs ? INK2_SEGT_MIN : INK2_MVB_MIN;   // stage C: the IQ3_XXS tile's as well
+    return h->mvsegt_nvfp4 || h->mvsegt_iq3_xxs || h->mvsegt_iq4_nl ? INK2_SEGT_MIN : INK2_MVB_MIN;   // stage C, R4.48.47.4
 }
 static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
                         CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc) {
-    const CUfunction f = type == T_NVFP4 ? h->mvsegt_nvfp4 : type == T_IQ3_XXS ? h->mvsegt_iq3_xxs : NULL;
+    const CUfunction f = type == T_NVFP4 ? h->mvsegt_nvfp4 : type == T_IQ3_XXS ? h->mvsegt_iq3_xxs
+                       : type == T_IQ4_NL ? h->mvsegt_iq4_nl : NULL;
     if (!f) return false;
-    const unsigned rpb = type == T_NVFP4 ? INK2_SEGT_ROWS : INK2_SEGT_IQ_ROWS, block = type == T_NVFP4 ? 128 : 512;
+    const bool nvt = type == T_NVFP4 || type == T_IQ4_NL;   // R4.48.47.4: the IQ4_NL tile takes NVFP4's frame
+    const unsigned rpb = nvt ? INK2_SEGT_ROWS : INK2_SEGT_IQ_ROWS, block = nvt ? 128 : 512;
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
     bool ok = true;
     h->n_mvb++;
@@ -13408,7 +13414,7 @@ static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
         void *pn[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &esc };
         void *pi[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &h->test_segt_work };   // 0 but in a test
         ok = cu.LaunchKernel(f, ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, NULL,
-                             type == T_NVFP4 ? pn : pi, NULL) == 0;
+                             nvt ? pn : pi, NULL) == 0;
     }
     return ok;
 }

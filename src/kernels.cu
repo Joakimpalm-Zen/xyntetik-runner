@@ -6109,6 +6109,87 @@ extern "C" __global__ void __launch_bounds__(128) k_mvsegt_nvfp4(const uchar *wb
             }
     }
 }
+// R4.48.47.4: the IQ4_NL expert tile, its rows the decode body's (k_mvseg_iq4_nl) bit for bit. The decode body gives
+// lane l of a warp the 32-value blocks l, l + 32, ... of a row: per block t = fma over j = 0 .. 15 of the low nibble's
+// value times x[j], then the high nibble's times x[j + 16], then s = fma(d, t, s) with the block's f16 scale; then
+// warp_sum, and the bias's one add. Here a THREAD computes all 32 lane partials of its outputs in that order and adds
+// them as the shuffles do (nvt_leaf / nvt_fold, nvfp4_segt.h), a lane with no block the literal +0.0. At Inkling's
+// down width (1152: 36 blocks) the decode body's second pass leaves 28 lanes idle; here no thread idles. Each block's
+// x (the tile's 16 columns) and weights (64 rows' 18 bytes) are staged once for its 64 rows and 16 columns. 128
+// threads: warp w the rows 32 (w & 1) .. + 31, a thread one row, and the tile's columns 8 (w >> 1) .. + 7. No factor:
+// a scaled IQ4_NL stack keeps the per-column body (k_mvseg_iq4_nl_s). Tiles: ink2_mvsegb's table, {first column,
+// count <= 16, expert} at tile k0 + blockIdx.y; 64 rows a block (blockIdx.x).
+extern "C" __global__ void __launch_bounds__(128) k_mvsegt_iq4_nl(const uchar *wb, const float *x, float *y, mv_args a,
+                                                                  const float *bias, const int *tiles, ka_u64 w_es,
+                                                                  int xcs, int ycs, int k0, const float *esc) {
+    __shared__ float kv[16];
+    __shared__ __align__(16) float xs[NVT_COLS][32];
+    __shared__ unsigned short ws[NVT_ROWS][9];
+    (void)esc;
+    const int *tl = tiles + 3 * (k0 + (int)blockIdx.y);
+    const int c0 = tl[0], cnt = tl[1], ex = tl[2];
+    const uchar *we = wb + a.w_off + (ka_u64)ex * w_es;
+    const int nb = a.n_in / 32, tid = (int)threadIdx.x, warp = tid >> 5;
+    const int row0 = (int)blockIdx.x * NVT_ROWS, rl = (warp & 1) * 32 + (tid & 31), row = row0 + rl;
+    const int cb = (warp >> 1) * 8, nc = cnt - cb <= 0 ? 0 : (cnt - cb < 8 ? cnt - cb : 8);   // warp-uniform
+    const bool live = row < a.n_out && nc > 0;
+    if (tid < 16) kv[tid] = (float)kv_iq4[tid];
+    nvt_tree tr[8];
+    _Pragma("unroll")
+    for (int c = 0; c < 8; c++) tr[c].n0 = tr[c].n1 = tr[c].n2 = tr[c].n3 = tr[c].n4 = tr[c].root = 0.0f;
+    for (int j = 0; j < 32; j++) {
+        const int l = nvt_leaf(j);
+        float s[8];
+        _Pragma("unroll")
+        for (int c = 0; c < 8; c++) s[c] = 0.0f;
+        for (int b = l; b < nb; b += 32) {
+            __syncthreads();   // the last block's staging is read (and kv written, before the first)
+            {   // the block's x: 16 columns of 32 values, one float4 a thread
+                const int c = tid >> 3, q = tid & 7;
+                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (c < cnt) v = *(const float4 *)(x + (ulong64)(c0 + c) * xcs + (ulong64)b * 32 + 4 * q);
+                *(float4 *)&xs[c][4 * q] = v;
+            }
+            for (int i = tid; i < NVT_ROWS * 9; i += 128) {
+                const int r = i / 9, m = i - 9 * r;
+                ws[r][m] = row0 + r < a.n_out
+                    ? *(const unsigned short *)(we + ((ulong64)(row0 + r) * nb + b) * 18 + 2 * m) : (unsigned short)0;
+            }
+            __syncthreads();
+            if (live) {
+                const uchar *blk = (const uchar *)ws[rl];   // the block's 18 bytes: the f16 scale, then 16 of nibbles
+                const float d = f16f(blk);
+                float w[32];
+                _Pragma("unroll")
+                for (int k2 = 0; k2 < 16; k2++) {
+                    const uchar by = blk[2 + k2];
+                    w[k2] = kv[by & 0xF];
+                    w[16 + k2] = kv[by >> 4];
+                }
+                _Pragma("unroll")
+                for (int c = 0; c < 8; c++) {
+                    if (c < nc) {
+                        const float *xp = xs[cb + c];
+                        float t = 0.0f;
+                        _Pragma("unroll")
+                        for (int k2 = 0; k2 < 16; k2++) {
+                            t = __fmaf_rn(w[k2], xp[k2], t);
+                            t = __fmaf_rn(w[16 + k2], xp[16 + k2], t);
+                        }
+                        s[c] = __fmaf_rn(d, t, s[c]);
+                    }
+                }
+            }
+        }
+        _Pragma("unroll")
+        for (int c = 0; c < 8; c++) nvt_fold(&tr[c], j, s[c]);
+    }
+    if (row < a.n_out) {
+        _Pragma("unroll")
+        for (int c = 0; c < 8; c++)
+            if (c < nc) y[(ulong64)(c0 + cb + c) * ycs + row] = a.has_bias ? __fadd_rn(tr[c].root, bias[row]) : tr[c].root;
+    }
+}
 // R4.48.47 stage C (X2): the IQ3_XXS expert tile, its rows the decode body's (k_mvseg_iq3_xxs) bit for bit. IQ3_XXS's
 // decode lanes each take 8 values of every 256-value superblock (iq3xxs_lane_n), so every lane works at any width and
 // the in-warp form is exact by construction: the house's IQ twins' body (IQ_LANE_BODY, k_gemvb_iq3_xxs_x16's), here
