@@ -967,7 +967,11 @@ static int dev_prompt(void *dev, int p0, int T, const float *emb_rows, float *lo
     for (int k = 0, done = 0; k < np; k++) {
         const int n = (T - done) / (np - k);
         float *lg = !logits ? NULL : last_only ? (k == np - 1 ? logits : NULL) : logits + (size_t)done * (size_t)V;
-        if (!gpu_ink2_prompt(r->gpu, r->kv, p0 + done, n, emb_rows + (size_t)done * (size_t)H, lg, last_only)) {
+        // a program call runs one expert body an application: they count as the per-op route's do, and the TEST-ONLY
+        // RUNNER_INKLING2_CUDA_TEST_EXP_FAIL=k fails the call that holds the k-th (a device failure, as dev_moe's)
+        const bool inj = r->exp_fail_at >= r->n_exp && r->exp_fail_at < r->n_exp + r->s.n_app;
+        r->n_exp += r->s.n_app;
+        if (inj || !gpu_ink2_prompt(r->gpu, r->kv, p0 + done, n, emb_rows + (size_t)done * (size_t)H, lg, last_only)) {
             if (!r->gpu_err) fprintf(stderr, "error: inkling2_loop: the prompt at positions %d..%d failed on the device\n",
                                      p0 + done, p0 + done + n - 1);
             r->gpu_err = true;
