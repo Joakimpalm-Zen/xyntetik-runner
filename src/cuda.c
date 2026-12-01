@@ -13044,9 +13044,10 @@ gpu_ink2 *gpu_ink2_bind(void) {
                          cu.ModuleGetFunction(&h->mvdb[2][ty], h->mod, dg[k].x16) == 0;
         if (!all) h->mvd[ty] = h->mvdb[0][ty] = h->mvdb[1][ty] = h->mvdb[2][ty] = NULL;
     }
-    // D2: the segmented twins of the same five, for the expert body's fused launches
+    // D2: the segmented twins of the same five, for the expert body's fused launches. R4.48.33 twin stage 1: NVFP4's
+    // runs in the coalesced GEMV's order, lane map A' (k_mvseg_nvfp4_a2); its tile and bounded twin keep k_mvseg_nvfp4's
     static const struct { int type; const char *name; } ms[] = {
-        { T_F32, "k_mvseg_f32" }, { T_BF16, "k_mvseg_bf16" }, { T_Q8_0, "k_mvseg_q8_0" }, { T_NVFP4, "k_mvseg_nvfp4" },
+        { T_F32, "k_mvseg_f32" }, { T_BF16, "k_mvseg_bf16" }, { T_Q8_0, "k_mvseg_q8_0" }, { T_NVFP4, "k_mvseg_nvfp4_a2" },
         { T_IQ3_XXS, "k_mvseg_iq3_xxs" }, { T_IQ3_S, "k_mvseg_iq3_s" }, { T_IQ4_NL, "k_mvseg_iq4_nl" },
         { T_IQ4_XS, "k_mvseg_iq4_xs" },
     };

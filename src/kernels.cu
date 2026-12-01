@@ -5741,6 +5741,38 @@ extern "C" __global__ void k_mvseg_nvfp4(MVSEG_PARAMS, const float *esc) {
         if (lane == 0) y[row] = a.has_bias ? s + bias[row] : s;
     }
 }
+// R4.48.33 twin stage 1: the NVFP4 expert segment in the coalesced GEMV's order, lane map A' (NV_MAP_A2, frozen
+// 2026-12-01; src/nvfp4_lane.h, held on the host by test-nvfp4-lane and test-inkling2-cuda (tw)). A warp a row: a pass
+// covers 4 blocks, a lane 4 bytes of one sub-block and both their nibbles, one 4-byte load; x as two float4 loads
+// (a column starts 16-byte aligned: the body's columns are H or 2F floats apart); no shared memory and no
+// __syncthreads. The expert's factor in the tail (nv_tail: the product, then the bias, each rounded once).
+// k_mvseg_nvfp4 above is left as it is: the prompt's tile, the bounded twin and the resident step keep its order.
+#include "nvfp4_lane.h"
+extern "C" __global__ void k_mvseg_nvfp4_a2(MVSEG_PARAMS, const float *esc) {
+    MVSEG_HEAD;
+    const float scale = esc ? esc[ex[j0 + (int)blockIdx.y]] : 1.0f;
+    MV_HEAD;
+    const int nb = a.n_in / 64;
+    const uchar *rw = wb + a.w_off + (ulong64)row * nb * 36;
+    nv_lane_t m;
+    nv_lane_map(NV_MAP_A2, (int)lane, &m);
+    float s = 0.0f;
+    for (int b0 = 0; b0 < nb; b0 += 4) {
+        const int b = b0 + m.blk;
+        if (b < nb) {
+            const uchar *bp = rw + (ulong64)b * 36;
+            const float *xb = x + (ulong64)b * 64;
+            float w[8], xv[8];
+            nv_lane_w(NV_MAP_A2, (int)lane, bp, w);
+            const float4 xa = *(const float4 *)(xb + m.x0), xc = *(const float4 *)(xb + m.x1);
+            xv[0] = xa.x; xv[1] = xa.y; xv[2] = xa.z; xv[3] = xa.w;
+            xv[4] = xc.x; xv[5] = xc.y; xv[6] = xc.z; xv[7] = xc.w;
+            s = fmaf(nv_ue4m3(bp[m.sub]), nv_dot8(w, xv), s);
+        }
+    }
+    s = warp_sum(s);
+    if (lane == 0) y[row] = nv_tail(s, scale, a.has_bias, a.has_bias ? bias[row] : 0.0f);
+}
 // R4.48.9 D1d.3a, the expert body's BOUNDED launches (the resident step's: no count read back to the host). Each
 // kernel below is its sized twin above, VERBATIM after its first lines, which read the launch's live range from device
 // memory and exit past it: a launch is sized by the bound (NC = T x K columns, the tile bound), the router's tables
