@@ -2256,6 +2256,31 @@ bool model_inkling2_cuda_readback(model_t *m, int *n_tensors, int *n_differ, cha
     return true;
 }
 
+// R4.48.47.3 (a1) TEST-ONLY: the device tensors that carry per-expert factors (the expert body reads them on the
+// device since (a1)), and how many of those copies differ from the host's array byte for byte
+bool model_inkling2_cuda_test_factors(model_t *m, int *n_stacks, int *n_differ) {
+    ink2_rt *r = m ? rt_of(m) : NULL;
+    if (n_stacks) *n_stacks = 0;
+    if (n_differ) *n_differ = 0;
+    if (!r || !r->gpu) return false;
+    int n = 0, bad = 0;
+    for (int i = 0; i < r->n_dev; i++) {
+        const ink2_tensor *t = r->dev_of[i];
+        const int ns = view_scales(t);
+        if (!ns) continue;
+        const size_t bytes = view_row_bytes(t) * (size_t)view_rows(t);
+        unsigned char *q = malloc(bytes);
+        float *sc = malloc(sizeof(float) * (size_t)ns);
+        const bool ok = q && sc && gpu_ink2_get(r->gpu, i, q, bytes, sc, ns);
+        if (ok) { n++; bad += memcmp(sc, t->q_scale, sizeof(float) * (size_t)ns) != 0; }
+        free(q); free(sc);
+        if (!ok) return false;
+    }
+    if (n_stacks) *n_stacks = n;
+    if (n_differ) *n_differ = bad;
+    return true;
+}
+
 typedef struct {
     void (*fn)(const void *addr, size_t len, void *ctx);
     void  *ctx;
