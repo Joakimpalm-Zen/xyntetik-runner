@@ -38,7 +38,7 @@ prompt and output token ids, and the exact streamed output bytes.
 `VERIFIED` (0), `DIVERGED` at a token or output byte (2), or
 `UNVERIFIABLE` for an invalid record or an artifact mismatch (3).
 
-- **T1, same binary.** Bit-exact replay of the recorded run.
+- **T1, same binary on the same system libraries.** Bit-exact replay of the recorded run.
 - **T2, cross-ISA.** Token-level replay on another machine or architecture;
   floating-point internals may differ, and the boundary is libm.
 
