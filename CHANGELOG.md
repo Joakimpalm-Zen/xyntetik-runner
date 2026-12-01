@@ -13,8 +13,7 @@ file each, until the release folds them in below. Add a new entry there, not her
 
 ## v1.23.0 - 2026-12-01
 
-- **Run the Gemma 4 and Muse Glimmer output softcap and the Muse Glimmer and Granite logit scales on the existing CPU thread pool on GCC builds** (R18.12.14).
-  - Applies to GCC builds (the Linux and Windows releases), keeping the per-logit operation order for both CPU and device forwards; macOS builds and any clang build keep the serial path and its existing bits.
+- Run the Gemma 4 and Muse Glimmer output softcap and the Muse Glimmer and Granite logit scales on the existing CPU thread pool on GCC builds (the Linux and Windows releases), keeping the per-logit operation order for both CPU and device forwards; macOS builds and any clang build keep the serial path and its existing bits.
 
 - **A session image Inkling 2 Mini can't resume is no longer written** (R4.48.57).
   - 1.22.0 and 1.22.1 wrote a session image for such a model (`--session-out`, exit 0) that `--resume` then refused
@@ -231,7 +230,7 @@ file each, until the release folds them in below. Add a new entry there, not her
     read the empty row as a context overflow, so the CLI said `error: prompt exceeds context`, and the server
     answered 400 `context_length_exceeded`. It also kept feeding the prompt's later chunks into the failed
     instance. During generation it handed the empty row to the sampler, a segmentation fault (exit 139 on the
-    16 GB file, on a 16 GB CUDA GPU, at main `0548c847`).
+    16 GB file, RTX 5060 Ti, at main `0548c847`).
   - The engine now records a failed forward (`model_forward_failed`). It stops feeding at the failed chunk, and
     generation ends on it.
   - The CLI names the failure and exits 1. One-shot, chat, `--bench-json` and `--verify` (UNVERIFIABLE, exit 3)
