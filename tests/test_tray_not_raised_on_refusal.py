@@ -165,12 +165,21 @@ def _needs_a_tray_and_a_pty():
         pytest.skip("no pty module; the raise is gated on a terminal")
 
 
-def _wait_for_a_tray(instances, icons):
+EXPECTED_ICONS = ["tray-idle.png", "tray-loaded.png", "tray-running.png"]
+
+
+def _wait_for_a_tray(instances, icons, *, expect_all=False, wait=3):
     # a spawn is detached and registers itself (or, on Linux here, dumps its
-    # glyphs) asynchronously; give it room to appear rather than racing it
-    deadline = time.time() + 3
-    while time.time() < deadline and not _trays(instances) and not _dumped(icons):
-        time.sleep(0.2)
+    # glyphs) asynchronously; give it room to appear rather than racing it.
+    # The icon dump writes the three PNGs one after another, so the positive
+    # control waits for the full set rather than returning mid-dump.
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        trays = _trays(instances)
+        dumped = _dumped(icons)
+        if trays or (dumped == EXPECTED_ICONS if expect_all else bool(dumped)):
+            return trays, dumped
+        time.sleep(0.05)
     return _trays(instances), _dumped(icons)
 
 
@@ -187,8 +196,8 @@ def test_the_session_raises_a_tray_for_a_run_that_is_not_refused(runner_bin, reg
     model.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 0) + bytes(64))
     status, output = _on_a_terminal([str(runner_bin), "-m", str(model), "-i", "--gpu", "off"], env)
     assert status != 0, "a model that is not one was supposed to fail its load"
-    _, dumped = _wait_for_a_tray(instances, icons)
-    assert dumped == ["tray-idle.png", "tray-loaded.png", "tray-running.png"], (
+    _, dumped = _wait_for_a_tray(instances, icons, expect_all=True, wait=5)
+    assert dumped == EXPECTED_ICONS, (
         "an accepted interactive run in a desktop session raised no tray: the "
         "cases below would pass blind (%r; output %r)" % (dumped, output[-300:]))
 
