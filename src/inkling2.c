@@ -112,19 +112,28 @@ int ink2_shape_derive(ink2_shape *s, char *why, size_t why_n) {
     if (s->n_block <= 0 || s->n_block > INK2_MAX_BLOCK) INK2_REFUSE("%d physical layers (1..%d)", s->n_block, INK2_MAX_BLOCK);
     if (s->attn_res_block <= 0) INK2_REFUSE("attention-residual block size %d", s->attn_res_block);
     if (s->loop_passes < 1) INK2_REFUSE("loop passes %d must be at least 1", s->loop_passes);
+    if (s->loop_passes > INK2_MAX_APP) INK2_REFUSE("%d loop passes (at most %d)", s->loop_passes, INK2_MAX_APP);
     if (s->loop_start <= 0) INK2_REFUSE("loop start %d must be greater than 0", s->loop_start);
     if (s->loop_start % s->attn_res_block || s->loop_end % s->attn_res_block)
         INK2_REFUSE("loop range [%d, %d) must be multiples of the block size %d", s->loop_start, s->loop_end,
                     s->attn_res_block);
     if (s->loop_end <= s->loop_start || s->loop_end > s->n_block)
         INK2_REFUSE("loop range [%d, %d) outside the %d layers", s->loop_start, s->loop_end, s->n_block);
-    int n_app = s->n_block + (s->loop_passes - 1) * (s->loop_end - s->loop_start);
-    if (n_app > INK2_MAX_APP) INK2_REFUSE("%d applications (at most %d)", n_app, INK2_MAX_APP);
+    // R4.48.58: in 64 bits and checked both ways. In an int, passes near INT_MAX wrapped the count under the cap and
+    // the schedule below was written past its arrays.
+    const int64_t n_app = s->n_block + (int64_t)(s->loop_passes - 1) * (s->loop_end - s->loop_start);
+    if (n_app < 1) INK2_REFUSE("%lld applications (at least 1)", (long long)n_app);
+    if (n_app > INK2_MAX_APP) INK2_REFUSE("%lld applications (at most %d)", (long long)n_app, INK2_MAX_APP);
+    // and each write is checked against the arrays themselves, so a slip in the count above is a refusal, not a write
+    // past them
     int a = 0;
-    for (int b = 0; b < s->loop_start; b++) { s->app_block[a] = b; s->app_pass[a] = 0; a++; }
+#define INK2_APP(b_, p_) do { if (a >= INK2_MAX_APP) INK2_REFUSE("the schedule runs past %d applications", INK2_MAX_APP); \
+                              s->app_block[a] = (b_); s->app_pass[a] = (p_); a++; } while (0)
+    for (int b = 0; b < s->loop_start; b++) INK2_APP(b, 0);
     for (int p = 0; p < s->loop_passes; p++)
-        for (int b = s->loop_start; b < s->loop_end; b++) { s->app_block[a] = b; s->app_pass[a] = p; a++; }
-    for (int b = s->loop_end; b < s->n_block; b++) { s->app_block[a] = b; s->app_pass[a] = 0; a++; }
+        for (int b = s->loop_start; b < s->loop_end; b++) INK2_APP(b, p);
+    for (int b = s->loop_end; b < s->n_block; b++) INK2_APP(b, 0);
+#undef INK2_APP
     s->n_app = a;
     return 0;
 #undef INK2_REFUSE
