@@ -56,6 +56,8 @@ jobs:
       tested: ${{ steps.classify.outputs.tested }}
       gates_core: ${{ steps.classify.outputs.gates_core }}
       reverse_proxy: ${{ steps.classify.outputs.reverse_proxy }}
+      src_changed: ${{ steps.classify.outputs.src_changed }}
+      base: ${{ steps.classify.outputs.base }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -68,7 +70,7 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          engine=true; tested=false; gates_core=false; reverse_proxy=false
+          engine=true; tested=false; gates_core=false; reverse_proxy=false; src_changed=false; base=
           case "$EVENT" in
             pull_request|push)
               base=
@@ -78,6 +80,9 @@ jobs:
               fi
               [ -n "$base" ] || base=$(git rev-parse HEAD^1)
               changed=$(git diff --no-renames --name-only "$base" HEAD)
+              if ! git diff --no-renames --quiet "$base" HEAD -- src/; then
+                src_changed=true
+              fi
               gates_core=$(git diff --no-renames --name-only -z "$base" HEAD | python3 scripts/ci-gates-core.py --nul-stdin)
               reverse_proxy=$(git diff --no-renames --name-only -z "$base" HEAD | python3 scripts/ci-gates-core.py --scope reverse-proxy --nul-stdin)
               printf '%s\n' "$changed" | sed 's/^/  changed: /'
@@ -100,7 +105,10 @@ jobs:
             done
           fi
           echo "engine=$engine gates_core=$gates_core reverse_proxy=$reverse_proxy tested=$tested tree=$tree"
-          { echo "engine=$engine"; echo "gates_core=$gates_core"; echo "reverse_proxy=$reverse_proxy"; echo "tested=$tested"; echo "tree=$tree"; } >> "$GITHUB_OUTPUT"
+          {
+            echo "engine=$engine"; echo "gates_core=$gates_core"; echo "reverse_proxy=$reverse_proxy"
+            echo "tested=$tested"; echo "tree=$tree"; echo "src_changed=$src_changed"; echo "base=$base"
+          } >> "$GITHUB_OUTPUT"
       - name: record the tree this pull-request run tests
         if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v7
@@ -776,6 +784,14 @@ jobs:
             .venv/bin/python -m pytest -q -rs --junitxml=.build/ci/sanitized-geometry.xml \
             tests/test_hostile_geometry.py
           .venv/bin/python scripts/check-junit.py --no-skips .build/ci/sanitized-geometry.xml
+      - name: Measure sanitized pytest coverage for source changes
+        if: github.event_name == 'pull_request' && needs.changes.outputs.src_changed == 'true'
+        # Advisory during the timing trial. Any failing or incomplete result is
+        # named in the log and retained with per-file timing and ASan reports.
+        continue-on-error: true
+        env:
+          DIFF_BASE: ${{ needs.changes.outputs.base }}
+        run: .venv/bin/python scripts/ci-pr-sanitized.py --base "$DIFF_BASE"
       - name: conformance report
         if: always()
         run: |
