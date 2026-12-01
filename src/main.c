@@ -9644,6 +9644,7 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
     if (o->session_out && !model_state_resumable(&rt->m) && !(wu_ && !strcmp(wu_, "1"))) {
         fprintf(stderr, "error: %s %s: %s\n", o->suspend_after ? "--suspend-after with --session-out" : "--session-out",
                 o->session_out, ENGINE_STATE_UNRESUMABLE);
+        cli_cleanup(NULL, NULL, &rt->tok, &rt->m);
         return 1;
     }
 
