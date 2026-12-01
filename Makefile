@@ -528,8 +528,10 @@ $(OBJDIR)/model.o: src/model.c $(HDR) Makefile scripts/check-head-softcap.py
 	@mkdir -p $(dir $@)
 	$(CC) $(MODEL_CFLAGS) -I src -c $< -o $@
 ifeq ($(BUILD_OS),Linux)
+ifeq ($(CC_IS_CLANG),)
 ifneq ($(CI),)
 	$(HEAD_SOFTCAP_CHECK)
+endif
 endif
 endif
 
@@ -1500,8 +1502,17 @@ $(TEST_KD_GRAD): $(TEST_KD_GRAD_SRC) $(HDR) test.gguf test-lora.full.gguf test-g
 	$(CC) $(CFLAGS) -I src $(TEST_KD_GRAD_SRC) -o $@ $(LDFLAGS)
 
 TEST_HEAD_POOL = $(OBJDIR)/test-head-pool$(if $(filter Windows,$(BUILD_OS)),.exe)
-TEST_HEAD_POOL_FLAGS = $(if $(filter Linux,$(BUILD_OS)),-DTEST_WRAP_TPOOL -Xlinker --wrap=tpool_run)
-$(TEST_HEAD_POOL): tests/test_head_pool.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
+ifeq ($(BUILD_OS),Linux)
+TEST_HEAD_POOL_QUANTS = $(QUANTS_OBJ)
+TEST_HEAD_POOL_FLAGS = -DTEST_WRAP_TPOOL -Xlinker --wrap=tpool_run
+else
+TEST_HEAD_POOL_QUANTS = $(OBJDIR)/quants-wrap.o
+TEST_HEAD_POOL_FLAGS = -DTEST_WRAP_TPOOL -DTEST_WRAP_TPOOL_DIRECT
+$(OBJDIR)/quants-wrap.o: src/quants.c $(HDR)
+	@mkdir -p $(dir $@)
+	$(CC) $(QUANTS_CFLAGS) -Dtpool_run=__real_tpool_run -I src -c src/quants.c -o $@
+endif
+$(TEST_HEAD_POOL): tests/test_head_pool.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(TEST_HEAD_POOL_QUANTS) \
                    $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(OBJDIR)/vramreg.o $(GPU_OBJ) $(HDR)
 	$(CC) $(CFLAGS) $(TEST_HEAD_POOL_FLAGS) -I src $(filter-out $(HDR),$^) -o $@ $(LDFLAGS)
 
@@ -1513,11 +1524,13 @@ $(OBJDIR)/head-pool.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 test-head-pool: $(TEST_HEAD_POOL) $(OBJDIR)/head-pool.gguf
 	./$(TEST_HEAD_POOL) $(OBJDIR)/head-pool.gguf
 
-# Exercise the release flags and inspect the resulting Linux head worker.
+# Exercise the release flags and inspect the resulting Linux GCC head worker.
 .PHONY: test-head-pool-release
 test-head-pool-release: test-head-pool
 ifeq ($(BUILD_OS),Linux)
+ifeq ($(CC_IS_CLANG),)
 	$(HEAD_SOFTCAP_CHECK)
+endif
 endif
 
 test-lora-q8.full.gguf: test-q8.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)

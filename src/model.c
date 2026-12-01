@@ -9651,6 +9651,15 @@ static void apply_head_transforms_serial(const model_t *m, float *logits) {
     if (m->n_suppress) suppress_logits(m, logits);
 }
 
+// Clang vectorizes the serial loop with a reciprocal in its body and a
+// division in its tail, so a range split would move that boundary.
+#if defined(__clang__)
+#define HEAD_TRANSFORM_SERIAL_ONLY 1
+#else
+#define HEAD_TRANSFORM_SERIAL_ONLY 0
+#endif
+
+#if !HEAD_TRANSFORM_SERIAL_ONLY
 // Keep tanhf scalar across pool partitions without changing the compiler's
 // arithmetic flags for the scale, division, and multiply in the caller.
 #if defined(__GNUC__) && !defined(__clang__)
@@ -9673,10 +9682,14 @@ static void head_transform_range(void *ctx, int lo, int hi) {
         for (int i = lo; i < hi; i++)
             logits[i] = m->logit_softcap * head_scalar_tanh(logits[i] / m->logit_softcap);
 }
+#endif
 
 // The shared host head, also used on the logits returned by the device.
 static void apply_head_transforms(const model_t *m, float *logits) {
     if (!logits) return;
+#if HEAD_TRANSFORM_SERIAL_ONLY
+    apply_head_transforms_serial(m, logits);
+#else
     if (!m->tp) {
         apply_head_transforms_serial(m, logits);
         return;
@@ -9686,6 +9699,7 @@ static void apply_head_transforms(const model_t *m, float *logits) {
         tpool_run(m->tp, head_transform_range, &job, m->n_vocab);
     }
     if (m->n_suppress) suppress_logits(m, logits);
+#endif
 }
 
 // See model.h: the one definition of what happens to a dequantized embedding
