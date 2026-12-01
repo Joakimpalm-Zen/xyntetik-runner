@@ -6,6 +6,7 @@
 #include "gpu.h"
 #include "quants.h"
 #include "compat.h"
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -204,6 +205,13 @@ static bool step_can_run(ink2_rt *r, gpu_ink2 *h, ink2_step_mode mode) {
 static bool prompt_dev_requested(void) {
     const char *v = getenv("RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV");
     return !(v && !strcmp(v, "1"));
+}
+// R4.48.47 stage A: TEST-ONLY RUNNER_INKLING2_CUDA_TEST_PROMPT_T=N caps the resident prompt's program width at N (at
+// least 4), so a chunk runs in pieces; 0 when unset. In the share key beside the other switches; not a user knob.
+static int prompt_t_cap(void) {
+    const char *v = getenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_T");
+    const int n = v && *v ? atoi(v) : 0;
+    return n <= 0 ? 0 : n < 4 ? 4 : n;
 }
 // a device allocation's bytes as the driver takes them: large ones in 2 MiB pages, small ones 512-byte aligned
 static size_t dev_alloc_bytes(size_t b) {
@@ -449,7 +457,7 @@ static int app_c(const ink2_shape *s, int a) {
 // 'M' the expert stacks on the host, 'C' the CPU): never a mixed server. Attach and release under g_share_mu; the
 // last release (model_inkling2_free) frees the copy.
 typedef struct ink2_share {
-    char key[1216];
+    char key[1232];
     gpu_ink2 *gpu;
     char placed;
     size_t need;
@@ -459,6 +467,8 @@ typedef struct ink2_share {
     bool block_dev;  // step 2b: the whole attention block; its small tensors follow the views in the copy
     int n_views;     // the views in the copy (the small tensors are device tensors n_views..)
     int step_base;   // D1d.3b: the resident step's small tensors are device tensors step_base.. (-1: none up)
+    int prompt_T;    // R4.48.47 stage A: the resident prompt's program width the fit chose (0: today's prompt route)
+    size_t prompt_b; // and its bytes (prompt_dev_bytes at prompt_T)
     int host_n; uint64_t host_types;   // R4.48.37: the product views left on the host for their type (dev_walk)
     int host_exp, exp_all;   // R4.48.41: the expert stacks among them, and every expert stack of the file
     int host_exp_layers;     // R4.48.52: the layers whose expert body runs on the host (a stack of theirs is there)
@@ -481,6 +491,10 @@ static size_t dev_instance_bytes(const ink2_rt *r, bool attn_dev, int hist_rows,
 // (gpu_ink2_step_set's allocations: the raw rows, the normed rows, the block's inputs, the reads' rows, the logits, the
 // lists), each as the driver allocates it; 0 when the plan cannot be built (the step then stays off)
 static size_t step_dev_bytes(const ink2_rt *r);
+// R4.48.47 stage A: the resident prompt's bytes at a program width, and the fit's pick of that width (below)
+static size_t prompt_dev_bytes(const ink2_rt *r, const gpu_ink2 *h, int Tp, bool step_charged, int n_slots);
+static int prompt_pick(const ink2_rt *r, const gpu_ink2 *h, size_t T, size_t base, size_t fr, bool step_charged,
+                       int n_slots, size_t *pb);
 // R4.48.8.5: one slot's device layout, from the shape alone, as gpu_ink2_kv_new and gpu_ink2_kv_post_init allocate
 // it: the K/V rings in the cache's kind, the full applications' each its own allocation, the sliding ones packed into
 // one allocation per side at GPU_INK2_RING_ALIGN-byte offsets; on the block path each application's two convolution
@@ -573,11 +587,12 @@ typedef struct {
     int host_scaled;   // R4.48.52: the stacks among host_exp left on the host for their factor alone (dev_walk)
     int w_host_n;   // the whole placement's own count of them
     size_t step_b;   // R4.48.45: the resident step's bytes in 'small' (0 when the step cannot run: step_can_run)
+    // R4.48.47 stage A: the resident prompt: its program width (0: today's route), its bytes, and why it is off
+    int prompt_T; size_t prompt_b; const char *prompt_why;
 } ink2_dev_terms;
 static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batch, int n_ctx, int n_slots,
                         const char *dev, bool step_req, bool prompt_req, ink2_dev_terms *dry) {
     sh->placed = 'C';
-    (void)prompt_req;   // R4.48.47 stage A: the prompt's term (condition 1 part 2) asks step_can_run(.., STEP_PROMPT) here
     gpu_ink2 *h = gpu_ink2_bind();
     if (!h) { snprintf(sh->why, sizeof sh->why, "no CUDA device for inkling2_loop"); return; }
     r->gpu = h;   // dev_wanted asks the handle which types its products take
@@ -651,12 +666,27 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
         if (dry) {   // field by field: a later placement's terms must not wipe the whole placement's
             dry->placed = 'C'; dry->weights = c.need; dry->small = small; dry->slots = inst; dry->kept = RES;
             dry->step_b = step_b;
+            dry->prompt_T = 0; dry->prompt_b = 0;
+            dry->prompt_why = cm ? "its expert stacks are on the host" : "the whole placement does not fit";
             dry->reserved = fit_reserved_bytes(h); dry->free_b = fr; dry->total_b = tot;
             dry->dev_raw = c.dev_raw; dry->host_b = c.host_b; dry->host_n = c.host_n; dry->host_exp = c.host_exp;
             dry->host_types = c.host_types; dry->host_exp_types = c.host_exp_types; dry->host_scaled = c.host_scaled;
             if (!cm) { dry->whole = true; dry->w_weights = c.need; dry->w_small = small; dry->w_slots = inst; dry->w_reserved = dry->reserved;
                        dry->w_host_n = c.host_n; }
         }
+        // R4.48.47 stage A (condition 1): the resident prompt's term, once the whole placement fits without it
+        int ptT = 0;
+        size_t pb = 0;
+        const char *pwhy = NULL;
+        if (!cm && c.need + small + inst + RES <= fr) {
+            if (!prompt_req) pwhy = "RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1";
+            else if (!block_dev || !exp_dev || !gpu_ink2_prompt_ok(h) || !step_can_run(r, h, STEP_PROMPT))
+                pwhy = "its plan does not run whole on the device";
+            else if (!(ptT = prompt_pick(r, h, T, c.need + small + inst + RES, fr, step_fit, n_slots, &pb)))
+                pwhy = "no program fits beside every weight on the device (the chunk's width, then halved down to 64)";
+        }
+        if (dry && pwhy) dry->prompt_why = pwhy;
+        if (dry) { dry->prompt_T = ptT; dry->prompt_b = pb; }
         if (dry && c.need + small + inst + RES <= fr) {   // the dry run: this placement fits; nothing goes up
             dry->placed = cm ? 'M' : 'W';
             sh->placed = dry->placed;
@@ -690,6 +720,7 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
             break;
         }
         sh->gpu = h; sh->placed = cm ? 'M' : 'W'; sh->need = c.need + small; sh->exp_dev = exp_dev; sh->attn_dev = attn_dev;
+        sh->prompt_T = ptT; sh->prompt_b = pb;
         sh->fit_buffers = fit_reserved_bytes(h);
         sh->block_dev = block_dev; sh->n_views = c.n; sh->host_n = c.host_n; sh->host_types = c.host_types;
         sh->host_exp = c.host_exp; sh->exp_all = c.exp_all; sh->host_exp_layers = mask_count(c.host_exp_layers);
@@ -763,6 +794,58 @@ static size_t step_dev_bytes(const ink2_rt *r) {
     }
     free(apps);
     return b;
+}
+// R4.48.47 stage A (condition 1): the resident prompt's NEW device bytes at program width Tp, each as the driver allocates
+// it: its program's own allocations (gpu_ink2_prompt_sizes, against this handle's scratch: what an alias cannot hold),
+// and, when the decode step is not charged, the step's small tensors (the prompt reads them too) and every slot's post
+// convolutions' copies. 0 when the walk does not build.
+static size_t prompt_dev_bytes(const ink2_rt *r, const gpu_ink2 *h, int Tp, bool step_charged, int n_slots) {
+    const ink2_shape *s = &r->s;
+    ink2_step_app *apps = calloc((size_t)s->n_app, sizeof *apps);
+    gpu_ink2_step_app *ga = calloc((size_t)s->n_app, sizeof *ga);
+    ink2_step_plan P = { 0 };
+    P.app = apps;
+    size_t b = 0;
+    if (apps && ga && ink2_step_plan_build(s, &r->w, &P) == INK2_OK) {
+        for (int a = 0; a < s->n_app; a++) {
+            ga[a].block = apps[a].block; ga[a].loop = apps[a].loop; ga[a].pass = s->app_pass[a];
+            ga[a].boundary = apps[a].boundary;
+        }
+        size_t sz[4];
+        const int n = gpu_ink2_prompt_sizes(h, ga, s->n_app, s->loop_start, s->hidden, s->vocab_used, Tp, sz);
+        for (int k = 0; k < n; k++) b += dev_alloc_bytes(sz[k]);
+        if (n > 0 && !step_charged) {
+            const int ns = step_smalls(r, &P, NULL, NULL);
+            step_small *ss = ns > 0 ? malloc(sizeof *ss * (size_t)ns) : NULL;
+            if (ss && step_smalls(r, &P, ss, NULL) == ns) {
+                for (int k = 0; k < ns; k++) b += dev_alloc_bytes(sizeof(float) * ss[k].n);
+                b += (size_t)n_slots * dev_alloc_bytes(sizeof(float) * (size_t)s->n_app * 2 * (size_t)(s->conv_k - 1) *
+                                                       (size_t)s->hidden);
+            } else {
+                b = 0;
+            }
+            free(ss);
+        }
+        if (n <= 0) b = 0;
+    }
+    free(apps); free(ga);
+    return b;
+}
+// R4.48.47 stage A (condition 1, the weights-first rule): after a whole placement fits (base bytes against fr), the
+// resident prompt's program at the widest width whose bytes also fit: the chunk's (or the TEST-ONLY cap), then halved
+// while it stays at least 64. 0: none fits, and the prompt keeps today's route. The placement is decided without it,
+// so a prompt buffer never takes a weight off the device.
+static int prompt_pick(const ink2_rt *r, const gpu_ink2 *h, size_t T, size_t base, size_t fr, bool step_charged,
+                       int n_slots, size_t *pb) {
+    *pb = 0;
+    const int cap = prompt_t_cap();
+    int t = T > (size_t)INT_MAX ? INT_MAX : (int)T;
+    if (cap > 0 && cap < t) t = cap;
+    for (; t >= 2; t = t / 2 >= 64 ? t / 2 : 0) {
+        const size_t b = prompt_dev_bytes(r, h, t, step_charged, n_slots);
+        if (b > 0 && base + b <= fr) { *pb = b; return t; }
+    }
+    return 0;
 }
 // the step's small tensors up, as device tensors base.. (the copy new, under g_share_mu: no instance reads h->t yet)
 static bool step_put(ink2_rt *r, gpu_ink2 *h, int base) {
@@ -911,11 +994,11 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     const bool step_req = !(stv && !strcmp(stv, "1"));
     // R4.48.47 stage A (condition 2): the resident prompt's request, in the key beside the step's, read on its own
     const bool prompt_req = prompt_dev_requested();
-    char key[1216];
-    snprintf(key, sizeof key, "%s|%llu|%llu|%lld|moe %d|%s|c %d|b %d|slots %d|pf %s|ne %s|cap %s|na %s|nb %s|st %d|pd %d",
+    char key[1232];
+    snprintf(key, sizeof key, "%s|%llu|%llu|%lld|moe %d|%s|c %d|b %d|slots %d|pf %s|ne %s|cap %s|na %s|nb %s|st %d|pd %d|pt %d",
              m->path, (unsigned long long)fsize, (unsigned long long)fino, (long long)fmt, p->cpu_moe ? 1 : 0, dev,
              m->n_ctx, m->n_batch, n_slots, pf ? pf : "", ne ? ne : "", capv ? capv : "", nav ? nav : "", nbv ? nbv : "",
-             step_req ? 1 : 0, prompt_req ? 1 : 0);
+             step_req ? 1 : 0, prompt_req ? 1 : 0, prompt_t_cap());
     pthread_mutex_lock(&g_share_mu);
     ink2_share *sh = NULL;
     for (ink2_share *q = g_shares; q; q = q->next)
@@ -933,7 +1016,9 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
         share_place(sh, r, p->cpu_moe, m->n_batch, m->n_ctx, n_slots, dev, step_req, prompt_req, NULL);
         // D1d.3b: the step's small tensors after the block's, while the copy is new (no instance reads it yet)
         sh->step_base = -1;
-        if (step_req && sh->placed == 'W' && sh->block_dev && sh->gpu && step_can_run(r, sh->gpu, STEP_DECODE)) {
+        // R4.48.47 stage A: and when the resident prompt's program was fitted (it reads the same small tensors)
+        if (sh->placed == 'W' && sh->block_dev && sh->gpu &&
+            ((step_req && step_can_run(r, sh->gpu, STEP_DECODE)) || sh->prompt_T > 0)) {
             const int base = sh->n_views + r->s.n_block * GI2_NF;
             if (step_put(r, sh->gpu, base)) sh->step_base = base;
         }
@@ -1641,7 +1726,7 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
         return 1;
     }
     if (t.placed == 'C' && !t.total_b) { printf("  device        the CPU: %s\n", dwhy); return 0; }
-    const size_t rest = t.reserved + t.small + t.slots + t.kept;
+    const size_t rest = t.reserved + t.small + t.slots + t.kept + t.prompt_b;
     char tl[200] = "";
     type_list(t.host_types, tl, sizeof tl);
     // R4.48.52: a scaled stack in a type the expert body runs stays on the host for its per-expert factor, not its
@@ -1669,6 +1754,12 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
            t.reserved / 1073741824.0, t.reserved, (size_t)n_batch);
     printf("  dev small     %.2f GiB (%zu bytes: the attention's small tensors%s)\n", t.small / 1073741824.0, t.small,
            t.step_b > 0 ? " and the resident step's" : "");
+    // R4.48.47 stage A (condition 1): the resident prompt's program, at the width the fit chose, or why it is off
+    if (t.prompt_T > 0)
+        printf("  dev prompt    %.2f GiB (%zu bytes: the resident prompt's program at T %d; its other rows in the "
+               "buffers above)\n", t.prompt_b / 1073741824.0, t.prompt_b, t.prompt_T);
+    else
+        printf("  dev prompt    none (%s): the prompt keeps today's route\n", t.prompt_why ? t.prompt_why : "no placement");
     printf("  dev slots     %.2f GiB (%zu bytes: %d %s K/V rings in %s and histories)\n", t.slots / 1073741824.0,
            t.slots, slots, inkling2_slots_possessive(slots), kv_kind_name(kind));
     printf("  dev kept      %.2f GiB (%zu bytes)\n", t.kept / 1073741824.0, t.kept);

@@ -951,6 +951,13 @@ size_t     gpu_ink2_test_tensor_bytes(gpu_ink2 *h, int i);
 bool       gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, float *logits);
 // TEST-ONLY: out[0] the steps run, out[1] their host transfers, out[2] those inside the applications' loop (the bar: 0)
 void       gpu_ink2_test_step_stats(gpu_ink2 *h, long out[3]);
+// R4.48.47 stage A: the resident prompt, the step's program at T positions: its NEW device allocations at program width
+// Tp (the raw rows, the normed block states, and any region the handle's scratch cannot hold; its other rows alias
+// buffers the fit charges), each as asked of the driver; h NULL: as if no scratch could hold one. app[] needs block,
+// loop, pass and boundary only. Returns their count (at most 4); 0 when the walk does not build.
+bool       gpu_ink2_prompt_ok(const gpu_ink2 *h);   // the kernels and the driver's 2-D copy the program takes
+int        gpu_ink2_prompt_sizes(const gpu_ink2 *h, const gpu_ink2_step_app *app, int n_app, int loop_start, int H, int V,
+                                 int Tp, size_t out[4]);
 void       gpu_ink2_free(gpu_ink2 *h);
 
 #endif // RUNNER_GPU_H

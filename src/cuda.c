@@ -52,6 +52,23 @@ typedef uint64_t  CUdeviceptr;
 typedef void     *CUstream;
 typedef void     *CUgraph;
 typedef void     *CUgraphExec;
+// R4.48.47 stage A: cuMemcpy2D's descriptor (the driver's CUDA_MEMCPY2D, the _v2 ABI); the resident prompt packs its
+// depth reads' states with it, device to device (memory type 2)
+typedef struct {
+    size_t srcXInBytes, srcY;
+    int srcMemoryType;
+    const void *srcHost;
+    CUdeviceptr srcDevice;
+    void *srcArray;
+    size_t srcPitch;
+    size_t dstXInBytes, dstY;
+    int dstMemoryType;
+    void *dstHost;
+    CUdeviceptr dstDevice;
+    void *dstArray;
+    size_t dstPitch;
+    size_t WidthInBytes, Height;
+} cu_memcpy2d;
 
 static struct {
     dl_t lib;
@@ -78,6 +95,7 @@ static struct {
     CUresult (*MemcpyDtoH)(void *, CUdeviceptr, size_t);
     CUresult (*MemcpyDtoD)(CUdeviceptr, CUdeviceptr, size_t);
     CUresult (*MemcpyDtoDAsync)(CUdeviceptr, CUdeviceptr, size_t, CUstream);
+    CUresult (*Memcpy2D)(const cu_memcpy2d *);   // optional: the resident prompt's read packs (R4.48.47)
     CUresult (*MemsetD8)(CUdeviceptr, unsigned char, size_t);
     CUresult (*MemsetD8Async)(CUdeviceptr, unsigned char, size_t, CUstream);  // optional
     CUresult (*ModuleLoadData)(CUmodule *, const void *);
@@ -198,6 +216,7 @@ static bool cu_load_now(void) {
     cu.MemcpyDtoH        = sym2("cuMemcpyDtoH");
     cu.MemcpyDtoD        = sym2("cuMemcpyDtoD");
     cu.MemcpyDtoDAsync   = sym2("cuMemcpyDtoDAsync");
+    cu.Memcpy2D          = sym2("cuMemcpy2D");
     cu.MemsetD8          = sym2("cuMemsetD8");
     cu.MemsetD8Async     = sym2("cuMemsetD8Async");
     cu.ModuleLoadData    = dl_sym(cu.lib, "cuModuleLoadData");
@@ -250,6 +269,7 @@ static struct {
     CUresult (*MemcpyHtoD)(CUdeviceptr, const void *, size_t);
     CUresult (*MemcpyDtoH)(void *, CUdeviceptr, size_t);
     CUresult (*MemcpyDtoD)(CUdeviceptr, CUdeviceptr, size_t);
+    CUresult (*Memcpy2D)(const cu_memcpy2d *);
     CUresult (*MemsetD8)(CUdeviceptr, unsigned char, size_t);
     CUresult (*ModuleLoadData)(CUmodule *, const void *);
     CUresult (*ModuleLoadDataEx)(CUmodule *, const void *, unsigned, int *, void **);
@@ -301,6 +321,10 @@ static CUresult guarded_MemcpyDtoD(CUdeviceptr a, CUdeviceptr b, size_t n) {
     CAPTURE_NOTE("cuMemcpyDtoD");
     CUresult r_; SYNC_GUARDED(cu_raw.MemcpyDtoD(a, b, n)); return r_;
 }
+static CUresult guarded_Memcpy2D(const cu_memcpy2d *c) {
+    CAPTURE_NOTE("cuMemcpy2D");
+    CUresult r_; SYNC_GUARDED(cu_raw.Memcpy2D(c)); return r_;
+}
 static CUresult guarded_MemsetD8(CUdeviceptr d, unsigned char v, size_t n) {
     CAPTURE_NOTE("cuMemsetD8");
     CUresult r_; SYNC_GUARDED(cu_raw.MemsetD8(d, v, n)); return r_;
@@ -342,7 +366,7 @@ static CUresult guarded_LaunchKernel(CUfunction f, unsigned gx, unsigned gy, uns
 #define GUARD(fn) do { cu_raw.fn = cu.fn; if (cu.fn) cu.fn = guarded_##fn; } while (0)
 static void cu_guard_syncing(void) {
     GUARD(MemAlloc); GUARD(MemFree); GUARD(MemcpyHtoD); GUARD(MemcpyDtoH);
-    GUARD(MemcpyDtoD); GUARD(MemsetD8); GUARD(ModuleLoadData); GUARD(ModuleLoadDataEx);
+    GUARD(MemcpyDtoD); GUARD(Memcpy2D); GUARD(MemsetD8); GUARD(ModuleLoadData); GUARD(ModuleLoadDataEx);
     GUARD(ModuleUnload);
     GUARD(LaunchKernel); GUARD(CtxSynchronize);
 }
@@ -14523,6 +14547,57 @@ static void ink2_step_free(gpu_ink2 *h) {
     free(S->app); free(S->ap); free(S);
     h->step = NULL;
 }
+// the engine's walk (ink2_forward_chunk_lora), with row numbers for its slabs: cur[] the appended block states' normed
+// rows, prev[] the previous pass's; the partial (the state read with them) is row `part` (the step's n + 1, after at
+// most n + 1 appended rows, the engine's maxb; R4.48.47 stage A, the resident prompt's: the appended count, its slabs
+// packed). ix: the reads' lists, at most (n + 2) x (3 (n + 2) + 1) ints; ap[n]: each application's program; fin: the
+// final read's list (offset, length) and raw slot; *n_rows: the appended rows. Returns the lists' length, -1 on a walk
+// past its lists. The step and the prompt both walk through it, so they walk the engine one way.
+static int ink2_walk(const gpu_ink2_step_app *app, int n, int loop_start, int part, int *ix, ink2_step_app_prog *ap,
+                     int fin[3], int *n_rows) {
+    int cur[INK2_MAX_APP_STEP], prev[INK2_MAX_APP_STEP], nb = 0, n_prev = 0, pre_nb = 0, n_app_rows = 0, nix = 0;
+    int hs = ST_H1, hns = ST_H0;   // after the embedding's norm the engine's h is the second slab
+    if (n + 1 > INK2_MAX_APP_STEP) return -1;
+    for (int a = 0; a < n; a++) {
+        const gpu_ink2_step_app *A = &app[a];
+        ink2_step_app_prog *Q = &ap[a];
+        Q->append = -1; Q->msg_n = 0; Q->restart = 0;
+        if (A->loop && A->block == loop_start) {
+            if (A->pass == 0) { Q->restart = 1; pre_nb = nb; }
+            else {
+                n_prev = nb - pre_nb - 1;
+                if (n_prev < 0) return -1;
+                for (int j = 0; j < n_prev; j++) prev[j] = cur[pre_nb + 1 + j];
+                Q->restart = 2;   // last_h = h; h = pre_h (copied into h's slot)
+                nb = pre_nb;
+            }
+        }
+        if (A->loop && A->pass > 0) {
+            Q->msg_off = nix; Q->msg_n = n_prev + 1;
+            for (int j = 0; j < n_prev; j++) ix[nix++] = prev[j];
+            ix[nix++] = part;
+        }
+        Q->x = hs; Q->y = hns;
+        Q->attn_off = nix; Q->attn_n = A->block > 0 ? nb + 1 : 0;
+        if (A->block > 0) { for (int j = 0; j < nb; j++) ix[nix++] = cur[j]; ix[nix++] = part; }
+        Q->mlp_off = nix;
+        for (int j = 0; j < nb; j++) ix[nix++] = cur[j];
+        if (A->boundary) { Q->append = n_app_rows; ix[nix++] = n_app_rows; }
+        ix[nix++] = part;
+        Q->mlp_n = nix - Q->mlp_off;
+        if (A->boundary) {
+            if (nb >= INK2_MAX_APP_STEP) return -1;
+            cur[nb++] = n_app_rows++;
+        }
+        Q->pre2_after = a + 2 == loop_start;
+        const int t = hs; hs = hns; hns = t;
+    }
+    fin[0] = nix; fin[1] = nb + 1; fin[2] = hs;
+    for (int j = 0; j < nb; j++) ix[nix++] = cur[j];
+    ix[nix++] = part;
+    *n_rows = n_app_rows;
+    return nix;
+}
 bool gpu_ink2_step_set(gpu_ink2 *h, const gpu_ink2_step_plan *P) {
     if (!h || !P || !P->app || P->n_app <= 0 || P->H <= 0 || P->V <= 0 || P->conv_k < 2 || !h->f_dattn_ix || !h->f_rms ||
         !h->f_sconv || !h->f_cstore || !h->f_add || !h->f_softcap || !gpu_ink2_block_ok(h) || !gpu_ink2_route_ok(h) ||
@@ -14547,52 +14622,11 @@ bool gpu_ink2_step_set(gpu_ink2 *h, const gpu_ink2_step_plan *P) {
     if (ok) {
         memcpy(S->app, P->app, sizeof *S->app * (size_t)n);
         S->P.app = S->app;
-        // the engine's walk (ink2_forward_chunk_lora), with row numbers for its slabs: cur[] the appended block
-        // states' normed rows, prev[] the previous pass's; the partial (the state read with them) is row PART
-        int cur[INK2_MAX_APP_STEP], prev[INK2_MAX_APP_STEP], nb = 0, n_prev = 0, pre_nb = 0, n_app_rows = 0;
-        const int PART = n + 1;   // after at most n + 1 appended rows (the engine's maxb)
-        int hs = ST_H1, hns = ST_H0;   // after the embedding's norm the engine's h is the second slab
-        ok = n + 1 <= INK2_MAX_APP_STEP;
-        for (int a = 0; ok && a < n; a++) {
-            const gpu_ink2_step_app *A = &S->app[a];
-            ink2_step_app_prog *Q = &S->ap[a];
-            Q->append = -1; Q->msg_n = 0;
-            if (A->loop && A->block == P->loop_start) {
-                if (A->pass == 0) { Q->restart = 1; pre_nb = nb; }
-                else {
-                    n_prev = nb - pre_nb - 1;
-                    if (n_prev < 0) { ok = false; break; }
-                    for (int j = 0; j < n_prev; j++) prev[j] = cur[pre_nb + 1 + j];
-                    Q->restart = 2;   // last_h = h; h = pre_h (copied into h's slot)
-                    nb = pre_nb;
-                }
-            }
-            if (A->loop && A->pass > 0) {
-                Q->msg_off = nix; Q->msg_n = n_prev + 1;
-                for (int j = 0; j < n_prev; j++) ix[nix++] = prev[j];
-                ix[nix++] = PART;
-            }
-            Q->x = hs; Q->y = hns;
-            Q->attn_off = nix; Q->attn_n = A->block > 0 ? nb + 1 : 0;
-            if (A->block > 0) { for (int j = 0; j < nb; j++) ix[nix++] = cur[j]; ix[nix++] = PART; }
-            Q->mlp_off = nix;
-            for (int j = 0; j < nb; j++) ix[nix++] = cur[j];
-            if (A->boundary) { Q->append = n_app_rows; ix[nix++] = n_app_rows; }
-            ix[nix++] = PART;
-            Q->mlp_n = nix - Q->mlp_off;
-            if (A->boundary) {
-                if (nb >= INK2_MAX_APP_STEP) { ok = false; break; }
-                cur[nb++] = n_app_rows++;
-            }
-            Q->pre2_after = a + 2 == P->loop_start;
-            const int t = hs; hs = hns; hns = t;
-        }
-        if (ok) {
-            S->final_off = nix; S->final_n = nb + 1; S->final_x = hs;
-            for (int j = 0; j < nb; j++) ix[nix++] = cur[j];
-            ix[nix++] = PART;
-            S->n_norm = PART + 1;
-        }
+        // the engine's walk, its partial at row n + 1 (after at most n + 1 appended rows, the engine's maxb)
+        int fin[3], n_rows = 0;
+        nix = ink2_walk(S->app, n, P->loop_start, n + 1, ix, S->ap, fin, &n_rows);
+        ok = nix >= 0;
+        if (ok) { S->final_off = fin[0]; S->final_n = fin[1]; S->final_x = fin[2]; S->n_norm = n + 2; }
     }
     const size_t fb = sizeof(float);
     if (!S || !ix) {
@@ -14655,6 +14689,79 @@ int gpu_ink2_step_sizes(int n_app, int H, int V, size_t out[16]) {
                            fb * SR, fb * (size_t)V };
     memcpy(out, s, sizeof s);
     return 16;
+}
+// ================================================================ R4.48.47 stage A: the resident prompt's layout
+// The prompt program is the step's at T positions (gpu_ink2_prompt below). Its regions, in floats, at program width Tp:
+//   raw     4 slabs of [Tp][H]: the hidden state ping-pong, the pre-loop state, the previous pass's final state (the
+//           step's ST_PRE2 is written by the step and read by none of the prompt's ops: the prompt keeps no copy)
+//   normed  n_rows + 1 slabs of [Tp][H]: every appended block state normed once, then the partial's (the walk's `part`)
+//   act     the rows of one application (res, mi, mo, g3 [Tp][H]; g2 [Tp + XPAD][H], a product's input), then after the
+//           last the head's (fin [Tp][H], hn [Tp + XPAD][H], the logits of head_cols columns): in the attention core's
+//           relative-bank scratch (arl), which is dead outside the block core, when it is large enough
+//   rdp     a read's pack [Tp][max_list][H] (the listed states for k_ink2_depth_attn), then the loop's fourth message
+//           role [Tp][H]: in the expert body's scratch (exe), dead outside the moe core, when it is large enough
+// The rest live in buffers the fit already charges: the block's inputs and output (bxq / bxk / bxv / bout), the reads'
+// rows and the message step's (mx, mm, mout). A region its scratch cannot hold is allocated, and counted.
+// TEST-ONLY RUNNER_INKLING2_CUDA_TEST_PROMPT_HEAD_COLS: the head's columns a piece of a keep-all prompt (default 16), so
+// the rows are shown not to depend on the piece.
+static int ink2_prompt_head_cols(int Tp) {
+    const char *v = getenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_HEAD_COLS");
+    int c = v && *v ? atoi(v) : 16;
+    if (c < 1) c = 1;
+    return c < Tp ? c : Tp;
+}
+#define INK2_PROMPT_RAW 4   // the raw slabs: ST_H0, ST_H1, ST_PRE, and ST_LAST in ST_PRE2's place
+typedef struct {
+    size_t raw, normed, act, rdp;   // floats
+    int nix, n_rows, max_list, head_cols;
+    bool act_own, rdp_own;          // allocated (true) or in arl / exe
+} ink2_prompt_layout;
+// the walk with its partial at row n_rows (the appended slabs packed), and the regions at width Tp; h NULL: no scratch
+// to alias. ix ((n + 2) x (3 (n + 2) + 1) ints) and ap[n] receive the walk. False: a walk past its lists.
+static bool ink2_prompt_layout_of(const gpu_ink2 *h, const gpu_ink2_step_app *app, int n, int loop_start, int H, int V,
+                                  int Tp, int *ix, ink2_step_app_prog *ap, int fin[3], ink2_prompt_layout *L) {
+    int n_rows = 0;
+    if (n <= 0 || H <= 0 || V <= 0 || Tp <= 0 || ink2_walk(app, n, loop_start, n + 1, ix, ap, fin, &n_rows) < 0) return false;
+    const int nix = ink2_walk(app, n, loop_start, n_rows, ix, ap, fin, &n_rows);
+    if (nix < 0) return false;
+    int ml = fin[1];
+    for (int a = 0; a < n; a++) {
+        if (ap[a].attn_n > ml) ml = ap[a].attn_n;
+        if (ap[a].mlp_n > ml) ml = ap[a].mlp_n;
+        if (ap[a].msg_n > ml) ml = ap[a].msg_n;
+    }
+    const size_t tp = (size_t)Tp, hh = (size_t)H, xp = (size_t)INK2_XPAD;
+    L->nix = nix; L->n_rows = n_rows; L->max_list = ml; L->head_cols = ink2_prompt_head_cols(Tp);
+    L->raw = (size_t)INK2_PROMPT_RAW * tp * hh;
+    L->normed = ((size_t)n_rows + 1) * tp * hh;
+    const size_t act_app = (5 * tp + xp) * hh, act_head = (2 * tp + xp) * hh + (size_t)L->head_cols * (size_t)V;
+    L->act = act_app > act_head ? act_app : act_head;
+    L->rdp = ((size_t)ml + 1) * tp * hh;
+    L->act_own = !h || h->arl_cap < sizeof(float) * L->act;
+    L->rdp_own = !h || h->exe_cap < sizeof(float) * L->rdp;
+    return true;
+}
+// the kernels and the driver entry the resident prompt's program takes (the step's, at T, and the 2-D copy)
+bool gpu_ink2_prompt_ok(const gpu_ink2 *h) {
+    return h && cu.Memcpy2D && h->f_rms && h->f_dattn && h->f_sconv && h->f_cstore && h->f_add && h->f_softcap &&
+           gpu_ink2_block_ok(h) && gpu_ink2_route_ok(h) && h->f_msgnorm && h->f_msgcomb && gpu_ink2_experts_ok(h);
+}
+int gpu_ink2_prompt_sizes(const gpu_ink2 *h, const gpu_ink2_step_app *app, int n_app, int loop_start, int H, int V, int Tp,
+                          size_t out[4]) {
+    if (!app || !out || n_app <= 0 || n_app + 1 > INK2_MAX_APP_STEP) return 0;
+    int *ix = malloc(sizeof(int) * (size_t)(n_app + 2) * (size_t)(3 * (n_app + 2) + 1)), fin[3];
+    ink2_step_app_prog *ap = calloc((size_t)n_app, sizeof *ap);
+    ink2_prompt_layout L;
+    const bool ok = ix && ap && ink2_prompt_layout_of(h, app, n_app, loop_start, H, V, Tp, ix, ap, fin, &L);
+    free(ix); free(ap);
+    if (!ok) return 0;
+    const size_t fb = sizeof(float);
+    int k = 0;
+    out[k++] = fb * L.raw;
+    out[k++] = fb * L.normed;
+    if (L.act_own) out[k++] = fb * L.act;
+    if (L.rdp_own) out[k++] = fb * L.rdp;
+    return k;
 }
 // TEST-ONLY (gpu.h): the program's allocations as gpu_ink2_step_set made them (the index list at its real length),
 // and a device tensor's bytes
