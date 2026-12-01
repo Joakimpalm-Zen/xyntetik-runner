@@ -24,7 +24,7 @@ does not make it, and the absence is deliberate.
   pre-flight fields and input hashes, replays on CPU, and checks the
   output sha256 byte for byte.
 - **Transcript replay tiers** (`--record` / `--verify`):
-  - **T1, same binary**: bit-exact replay of a recorded run; verified
+  - **T1, same binary on the same system libraries**: bit-exact replay of a recorded run; verified
     token ids and raw streamed output bytes equal the record exactly. Raw
     bytes are authoritative because an individual byte-token piece need not
     be valid UTF-8; the transcript also keeps a human-readable JSON string.
