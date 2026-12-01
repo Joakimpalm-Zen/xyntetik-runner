@@ -9638,33 +9638,51 @@ static void suppress_logits(const model_t *m, float *logits) {
         logits[m->suppress[i]] = -1e30f;
 }
 
-typedef struct { float *logits; float scale, cap; } head_transform_job;
+static void apply_head_transforms_serial(const model_t *m, float *logits) {
+    if (!logits) return;
+    // muse-glimmer scales BEFORE the softcap (llama.cpp: ggml_scale, then
+    // the tanh squashing); the order is observable through the cap
+    if (m->logit_scale != 1.0f && m->logit_scale != 0.0f)
+        for (int i = 0; i < m->n_vocab; i++)
+            logits[i] *= m->logit_scale;
+    if (m->logit_softcap > 0)
+        for (int i = 0; i < m->n_vocab; i++)
+            logits[i] = m->logit_softcap * tanhf(logits[i] / m->logit_softcap);
+    if (m->n_suppress) suppress_logits(m, logits);
+}
 
-// A vector libm tanhf can round differently from the scalar tail. Keep the
-// softcap scalar so a worker boundary cannot change a logit's bits.
+// Keep tanhf scalar across pool partitions without changing the compiler's
+// arithmetic flags for the scale, division, and multiply in the caller.
 #if defined(__GNUC__) && !defined(__clang__)
-__attribute__((optimize("no-tree-vectorize")))
+__attribute__((noinline, noclone))
+#else
+__attribute__((noinline))
 #endif
+static float head_scalar_tanh(float x) { return tanhf(x); }
+
+typedef struct { const model_t *model; float *logits; } head_transform_job;
+
 static void head_transform_range(void *ctx, int lo, int hi) {
     const head_transform_job *job = ctx;
-    // Muse Glimmer scales before softcapping.
-    if (job->scale != 1.0f && job->scale != 0.0f)
-        for (int i = lo; i < hi; i++) job->logits[i] *= job->scale;
-    if (job->cap > 0) {
-#if defined(__clang__)
-#pragma clang loop vectorize(disable) interleave(disable)
-#endif
+    const model_t *m = job->model;
+    float *logits = job->logits;
+    if (m->logit_scale != 1.0f && m->logit_scale != 0.0f)
         for (int i = lo; i < hi; i++)
-            job->logits[i] = job->cap * tanhf(job->logits[i] / job->cap);
-    }
+            logits[i] *= m->logit_scale;
+    if (m->logit_softcap > 0)
+        for (int i = lo; i < hi; i++)
+            logits[i] = m->logit_softcap * head_scalar_tanh(logits[i] / m->logit_softcap);
 }
 
 // The shared host head, also used on the logits returned by the device.
-// Suppress never-emit tokens after the elementwise work has joined.
 static void apply_head_transforms(const model_t *m, float *logits) {
     if (!logits) return;
+    if (!m->tp) {
+        apply_head_transforms_serial(m, logits);
+        return;
+    }
     if ((m->logit_scale != 1.0f && m->logit_scale != 0.0f) || m->logit_softcap > 0) {
-        head_transform_job job = { logits, m->logit_scale, m->logit_softcap };
+        head_transform_job job = { m, logits };
         tpool_run(m->tp, head_transform_range, &job, m->n_vocab);
     }
     if (m->n_suppress) suppress_logits(m, logits);

@@ -239,6 +239,8 @@ jobs:
           .venv/bin/python -m pip install --quiet -r tests/ci/requirements.txt
       - name: build
         run: make
+      - name: Final logit head with default flags
+        run: make test-head-pool
       # R6.86: Apple clang's own report that the attention softmax's and
       # SwiGLU's loops vectorize in a portable build of the default flags
       # (scripts/check-pmath-vec.py); make test runs it with Linux gcc, the
@@ -274,6 +276,7 @@ jobs:
           cmd=$(.venv/bin/python scripts/check-build-stamp.py --extract-release-build macos-latest)
           echo "release build: $cmd"
           eval "$cmd"
+          eval "$cmd test-head-pool-release"
           .venv/bin/python scripts/check-build-stamp.py --binary ./runner --model test.gguf --commit "$GITHUB_SHA"
 
       - name: CI timing and test reports
@@ -312,9 +315,6 @@ jobs:
         run: |
           make test-quants-simd ARCH_FLAGS=-march=x86-64-v3
           ./test-quants-simd
-      - name: Final logit head with the Linux release flags
-        run: |
-          make -j2 STRICT=1 CFLAGS="-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3" test-head-pool-release
       - name: SIMD gates at -march=x86-64-v4
         run: |
           if [ "$(grep -c avx512f /proc/cpuinfo || true)" = "0" ]; then
@@ -418,6 +418,8 @@ jobs:
             mingw-w64-ucrt-x86_64-python-numpy
       - name: build
         run: make
+      - name: Final logit head with default flags
+        run: make test-head-pool
       # R6.86: MinGW gcc's own report that the attention softmax's and
       # SwiGLU's loops vectorize in a portable build of the default flags, the
       # build a Windows default with the runner's own math would be
@@ -1253,6 +1255,7 @@ jobs:
           cmd=$(python3 scripts/check-build-stamp.py --extract-release-build "${{ matrix.os }}")
           echo "release build: $cmd"
           eval "$cmd"
+          eval "$cmd test-head-pool-release"
       - name: verify release build stamp
         run: python3 scripts/check-build-stamp.py --binary "./${{ matrix.binary }}" --commit "$GITHUB_SHA"
 
