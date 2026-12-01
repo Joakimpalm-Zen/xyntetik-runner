@@ -315,11 +315,17 @@ static void dev_unmark(ink2_rt *r) {
 // index stays; an instance joining the copy finds it holding nothing and keeps the view on the host too).
 // cuMemAlloc's addresses are even, so only a TEST-ONLY placement reaches this (RUNNER_INKLING2_CUDA_TEST_ODD_IQ4NL=1).
 static bool dev_mark(ink2_rt *r) {
-    int odd = 0;
+    int odd = 0, nv = 0;
     for (int i = 0; i < r->n_dev; i++) {
-        if (view_qtype(r->dev_of[i]) == T_IQ4_NL && (!gpu_ink2_even(r->gpu, i) || r->dev_of[i]->q_row_bytes % 2)) {
+        const int qt = view_qtype(r->dev_of[i]);
+        const bool iq_odd = qt == T_IQ4_NL && (!gpu_ink2_even(r->gpu, i) || r->dev_of[i]->q_row_bytes % 2);
+        // R4.48.33 (oracle's corner): an NVFP4 stack its decode body cannot read (rows off a 4-byte boundary and no
+        // shipped byte kernel in the module) stays the host's the same way
+        const bool nv_off = qt == T_NVFP4 && !gpu_ink2_nvfp4_words_ok(r->gpu, i);
+        if (iq_odd || nv_off) {
             gpu_ink2_release_view(r->gpu, i);
-            odd++;
+            odd += iq_odd;
+            nv += nv_off;
             continue;
         }
         if (ink2g_set_dev(r->g, r->dev_of[i], r, i)) { dev_unmark(r); return false; }
@@ -327,6 +333,9 @@ static bool dev_mark(ink2_rt *r) {
     if (odd)
         fprintf(stderr, "note: inkling2_loop: %d IQ4_NL tensor%s at an odd device address stay on the host (the device "
                         "reads their blocks' scales as 2-byte loads)\n", odd, odd > 1 ? "s" : "");
+    if (nv)
+        fprintf(stderr, "note: inkling2_loop: %d NVFP4 tensor%s off a 4-byte boundary stay on the host (no shipped byte "
+                        "kernel in the module to read them)\n", nv, nv > 1 ? "s" : "");
     return true;
 }
 // G2a: the engine's product of a device-held view, on the device (gpu_ink2_lin); x gathered and y scattered here

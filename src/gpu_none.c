@@ -548,6 +548,7 @@ bool gpu_ink2_test_seg_vs_shipped(gpu_ink2 *h, const void *w, int n_in, int n_ou
 }
 void gpu_ink2_release_view(gpu_ink2 *h, int i) { (void)h; (void)i; }
 bool gpu_ink2_even(const gpu_ink2 *h, int i) { (void)h; (void)i; return false; }
+bool gpu_ink2_nvfp4_words_ok(const gpu_ink2 *h, int i) { (void)h; (void)i; return false; }
 void gpu_ink2_test_put_offset(gpu_ink2 *h, int off) { (void)h; (void)off; }
 bool gpu_ink2_test_tiles(const gpu_ink2 *h, int type, bool scaled) { (void)h; (void)type; (void)scaled; return false; }
 bool gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_out, int E, const float *esc,

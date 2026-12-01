@@ -13334,8 +13334,10 @@ static bool ink2_mvseg(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out
     // launch shape; its factor its trailing parameter). No twin: refused (placement keeps such a stack on the host)
     // R4.48.33: NVFP4's decode body (k_mvseg_nvfp4_w) reads each lane's block as 4-byte words, so it assumes the
     // stack's device address plus its offset, and the expert stride, are 4-aligned (cuMemAlloc's addresses are, and a
-    // row is nb * 36 bytes); otherwise the launch takes the shipped byte kernel, whose bits it equals
-    const bool w4 = type != T_NVFP4 || ((w + a.w_off) % 4 == 0 && w_es % 4 == 0) || !h->mvseg_nvfp4_shipped;
+    // row is nb * 36 bytes); otherwise the launch takes the shipped byte kernel, whose bits it equals. With no shipped
+    // kernel in the module it DECLINES (false, no launch), and the load never marks such a stack for the device
+    // (gpu_ink2_nvfp4_words_ok, inkling2_model.c dev_mark), so it stays the host's
+    const bool w4 = type != T_NVFP4 || ((w + a.w_off) % 4 == 0 && w_es % 4 == 0);
     const CUfunction f = esc && type != T_NVFP4 ? h->mvseg_s[type] : w4 ? h->mvseg[type] : h->mvseg_nvfp4_shipped;
     if (!f) return false;
     bool ok = true;
@@ -14014,6 +14016,11 @@ bool gpu_ink2_test_seg_misaligned(gpu_ink2 *h, const void *w, int n_in, int n_ou
 // (the decode body's, the tile's, the dense product's) takes the block's f16 scale as one 2-byte load, so an IQ4_NL
 // tensor is only read on the device from an even address (cuMemAlloc's are; its rows and expert stride are multiples
 // of the 18-byte block, so even too)
+// R4.48.33 (gpu.h): whether NVFP4 device tensor i's decode body can read it: its rows 4-aligned for the word body, or
+// the shipped byte kernel in the module for any address
+bool gpu_ink2_nvfp4_words_ok(const gpu_ink2 *h, int i) {
+    return h && i >= 0 && i < h->n && h->t[i].rows && (h->mvseg_nvfp4_shipped || h->t[i].rows % 4 == 0);
+}
 bool gpu_ink2_even(const gpu_ink2 *h, int i) {
     return h && i >= 0 && i < h->n && h->t[i].rows && h->t[i].rows % 2 == 0;   // a released tensor (0) is not
 }
