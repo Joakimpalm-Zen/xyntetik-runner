@@ -448,6 +448,8 @@ test-kv-fp4
 test-metal-kvfp4
 test-cuda-kvfp4
 test-cuda-kvfp4.exe
+test-cuda-qknorm-full-bin
+test-cuda-qknorm-full-bin.exe
 family-sweep-out/
 
 # tooluse-shifted eval records go to the Hugging Face dataset (evals/tooluse-shifted/results/README.md)

@@ -506,7 +506,7 @@ typedef struct gpu_weights {
     CUcontext   ctx;
     CUdevice    dev;
     CUmodule    mod;
-    CUfunction  f_rmsnorm, f_qknorm, f_rope, f_store, f_attn, f_silu, f_gelu,
+    CUfunction  f_rmsnorm, f_qknorm, f_qknorm_full, f_rope, f_store, f_attn, f_silu, f_gelu,
                 f_swiglu, f_xielu, f_add, f_scale;
     CUfunction  f_gelu_erf, f_head_gate;   // spark2_5: exact GELU, per-head gate
     CUfunction  f_mla_q, f_mla_kv, f_mla_pack_v;   // deepseek2's naive MLA layout
@@ -2837,6 +2837,7 @@ static bool shared_load_module(gpu_weights *w) {
     vram_probe("after module load");
     struct { CUfunction *f; const char *name; } fns[] = {
         { &w->f_rmsnorm,    "k_rmsnorm" },   { &w->f_qknorm, "k_qknorm" },
+        { &w->f_qknorm_full, "k_qknorm_full" },
         { &w->f_rmsnorm_grouped, "k_rmsnorm_grouped" }, { &w->f_mtp_cat, "k_mtp_cat" },
         { &w->f_hc_gate_mean, "k_hc_gate_mean" }, { &w->f_hc_combine, "k_hc_combine" },
         { &w->f_silu_scale, "k_silu_scale" },
@@ -5479,12 +5480,27 @@ static bool enc_qknorm(gpu_t *g, model_t *m, CUdeviceptr v, CUdeviceptr w,
     return launch(g, g->sw->f_qknorm, n_heads, batch, 1, 64, p);
 }
 
-// A layer's Q or K norm: one per head of hd (qwen3), or, for olmo2
-// (qk_norm_full, R4.50.5), one over the whole projection, width wide (q_dim
-// or kv_dim): k_qknorm's loop takes any width, here as a single head.
+// Exact staged form for full-width QK norms (OLMo 2/3, R18.12.8): stages x into
+// shared memory across 512 threads, runs the same 64 FMA chains and tree as
+// k_qknorm, and spreads write-back across 512 threads. Falls back to k_qknorm
+// if width's shared memory (width*4 + red[64]) exceeds the 48 KB default limit.
+static bool enc_qknorm_full(gpu_t *g, model_t *m, CUdeviceptr v, CUdeviceptr w,
+                            int width, int batch, int vs) {
+    size_t smem = (size_t)width * sizeof(float);
+    if (width <= 0 || smem + 64 * sizeof(float) > 49152 || !g->sw->f_qknorm_full)
+        return enc_qknorm(g, m, v, w, 1, width, batch, vs);
+    float eps = m->rms_eps;
+    void *p[] = { &v, &w, &width, &eps, &vs };
+    return launch_smem(g, g->sw->f_qknorm_full, 1, (unsigned)batch, 1, 512,
+                       (unsigned)smem, p);
+}
+
+// A layer's Q or K norm: one per head of hd (qwen3), or, for olmo2/olmo3
+// (qk_norm_full, R4.50.5 / R18.12.8), one over the whole projection, width wide
+// (q_dim or kv_dim), via the bit-identical staged entry k_qknorm_full.
 static bool enc_qk_norm(gpu_t *g, model_t *m, CUdeviceptr v, CUdeviceptr w, int n_heads,
                         int hd, int width, int batch, int vs) {
-    return m->qk_norm_full ? enc_qknorm(g, m, v, w, 1, width, batch, vs)
+    return m->qk_norm_full ? enc_qknorm_full(g, m, v, w, width, batch, vs)
                            : enc_qknorm(g, m, v, w, n_heads, hd, batch, vs);
 }
 

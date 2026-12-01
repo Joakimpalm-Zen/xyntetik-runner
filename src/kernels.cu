@@ -9307,3 +9307,33 @@ extern "C" __global__ void k_moe_limb_fix_q4_0(const uchar *wb, const float *x, 
         }
     }
 }
+
+// Exact staged form of k_qknorm for full-width QK norms (OLMo 2/3, R18.12.8).
+// LAUNCH INVARIANT: blockDim.x >= 64, dynamic shared memory >= hd * sizeof(float)
+// bytes (caller ensures hd * 4 + 256 <= 49152 so total smem stays within 48 KB).
+// All threads cooperatively stage x[0..hd) into dynamic shared memory (reusing
+// sc so the PTX module header stays byte-identical), then the same 64 chain
+// threads (tid < 64) accumulate the same stride-64 FMA chains in the same order
+// and run the same 64-way binary tree over red[64] and the same rsqrtf, before
+// all threads spread the x*r*w write-back. Bit-identical to 64-thread k_qknorm.
+extern "C" __global__ void k_qknorm_full(float *v, const float *w, int hd, float eps,
+                                         int vs) {
+    extern __shared__ float sc[];
+    __shared__ float red[64];
+    int tid = threadIdx.x, tpg = blockDim.x;
+    float *x = v + (ulong64)blockIdx.y * vs + blockIdx.x * hd;
+    for (int i = tid; i < hd; i += tpg) sc[i] = x[i];
+    __syncthreads();
+    if (tid < 64) {
+        float s = 0;
+        for (int i = tid; i < hd; i += 64) s += sc[i] * sc[i];
+        red[tid] = s;
+    }
+    __syncthreads();
+    for (int off = 32; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        __syncthreads();
+    }
+    float r = rsqrtf(red[0] / hd + eps);
+    for (int i = tid; i < hd; i += tpg) x[i] = sc[i] * r * w[i];
+}
