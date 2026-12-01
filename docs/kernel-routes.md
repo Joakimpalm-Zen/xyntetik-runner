@@ -296,6 +296,29 @@ Around the matvec:
   - Gates: `test-nvfp4-segt` (the order, on the host) and `test-inkling2-cuda`
     (x1), (x2), (ae), (k) and (ai) (each tile against the decode kernel, and
     the expert body, on a CUDA host).
+- **Inkling 2 Mini's attention logits in a prompt (R4.48.47).** On the Inkling
+  CUDA route a call of two or more queries (head_dim up to 128) computes its
+  attention logits with `k_ink2_attn_logits_t` (a float32 ring) or
+  `k_ink2_attn_logits_q8_t` (a q8 ring): a block takes 16 queries and 64 keys
+  of one head, stages the key rows (a q8 row through the exact dequant) and
+  the query rows in shared memory once, and each thread computes 4 logits.
+  - Each logit is `k_ink2_attn_logits`'s own expression: the serial fmaf dot
+    over the head's dimensions ascending, times the scale, plus the bias of its
+    distance, written where the per-key kernel writes it. Every row is the
+    per-key kernels' bit for bit; a decode step (one query) keeps them, and so
+    does TEST-ONLY `RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE=1`.
+  - The output kernel (`k_ink2_attn_q8`, the softmax and the value sums) and
+    the relative bank are unchanged.
+  - Measured on the 16 GB file (A0) on a 16 GB sm_120 GPU with the resident
+    prompt: a 512-token prompt reads 217 against 201 tokens a second (4.61
+    against 4.97 ms a prompt token). The attention kernels take 0.288 against
+    0.649 ms a prompt token (the logits 0.079 against 0.441), over this
+    stage's gate of 0.15; at 4,141 tokens 0.989 against 2.615. Rows also
+    checked equal on a 96K community file, past the 1,024-position window.
+  - Gates, on a CUDA host: `test-inkling2-cuda` (n) (the core cases against the
+    reference kernel, the tiled launches counted, and the tiny files' model
+    rows against the per-key kernels at 24 and 40 positions) and (n8).
+
 - **Inkling 2 Mini's resident prompt (R4.48.47 stage A).** On the Inkling CUDA
   route a prompt chunk of two or more positions runs as one program on the
   device: the resident decode step's program at T positions, each core at its

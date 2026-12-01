@@ -6301,6 +6301,70 @@ extern "C" __global__ void k_ink2_attn_logits_q8(const float *q, const unsigned 
     const float *bias = rl + ((ulong64)i * a.nh + h) * a.ext;
     lg[((ulong64)i * a.nh + h) * nks + jr] = s * a.scale + (d < a.ext ? bias[d] : 0.0f);
 }
+// R4.48.47 attention: the logits at T > 1 by tiles (k_ink2_attn_logits_t over a float32 ring, _q8_t over a q8 ring). A
+// block takes INK2_LT_Q queries and INK2_LT_K keys of one head (the keys from the tile's first query's lowest admitted
+// key), stages the keys' rows (a q8 ring's through ink2_kvq8_at: exact) and the queries' rows in shared memory once,
+// and each thread computes 4 logits. Each logit is k_ink2_attn_logits's own expression: the serial fmaf dot over e
+// ascending from 0, times the scale, plus the bias of distance d < ext, written where that kernel writes it, so not
+// one bit moves; a key a query does not admit is not written. Grid ((nks + INK2_LT_Q - 1 + 63) / 64, nh, query
+// tiles over g), block 256; hd <= INK2_LT_HD.
+#define INK2_LT_Q 16
+#define INK2_LT_K 64
+#define INK2_LT_HD 128
+__device__ __forceinline__ void ink2_attn_logits_tile(const float *q, const float *kf, const unsigned char *k8,
+                                                      const float *rl, const int *pos, float *lg, int nks, int g,
+                                                      const ink2_attn_args &a) {
+    __shared__ float ks[INK2_LT_K][INK2_LT_HD + 1];
+    __shared__ float qs[INK2_LT_Q][INK2_LT_HD];
+    const int h = blockIdx.y, i0 = blockIdx.z * INK2_LT_Q, kh = h / (a.nh / a.nkv), tid = threadIdx.x;
+    const int nq = g - i0 < INK2_LT_Q ? g - i0 : INK2_LT_Q;
+    const int p_first = pos[i0], p_last = pos[i0 + nq - 1];
+    const int lo0 = a.global ? 0 : (p_first - a.window + 1 > 0 ? p_first - a.window + 1 : 0);
+    const int j0 = lo0 + (int)blockIdx.x * INK2_LT_K;
+    if (j0 > p_last) return;   // the whole block: no query of the tile admits these keys
+    for (int x = tid; x < nq * a.hd; x += blockDim.x) {
+        const int r = x / a.hd, e = x % a.hd;
+        qs[r][e] = q[(ulong64)(i0 + r) * a.Q + (ulong64)h * a.hd + e];
+    }
+    for (int x = tid; x < INK2_LT_K * a.hd; x += blockDim.x) {
+        const int r = x / a.hd, e = x % a.hd, j = j0 + r;
+        float kv = 0.0f;
+        if (j <= p_last)
+            kv = k8 ? ink2_kvq8_at(k8 + (ulong64)(j % a.R) * INK2_Q8_RB(a.C), kh * a.hd + e)
+                    : kf[(ulong64)(j % a.R) * a.C + (ulong64)kh * a.hd + e];
+        ks[r][e] = kv;
+    }
+    __syncthreads();
+    const int qi = tid >> 4, k0 = tid & 15;   // query qi of the tile, keys k0 + 16 m
+    if (qi >= nq) return;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int e = 0; e < a.hd; e++) {
+        const float qv = qs[qi][e];
+        s0 = fmaf(qv, ks[k0][e], s0);
+        s1 = fmaf(qv, ks[k0 + 16][e], s1);
+        s2 = fmaf(qv, ks[k0 + 32][e], s2);
+        s3 = fmaf(qv, ks[k0 + 48][e], s3);
+    }
+    const int i = i0 + qi, pi = pos[i];
+    const int lo = a.global ? 0 : (pi - a.window + 1 > 0 ? pi - a.window + 1 : 0);
+    const float *bias = rl + ((ulong64)i * a.nh + h) * a.ext;
+    const float sv[4] = { s0, s1, s2, s3 };
+    for (int m = 0; m < 4; m++) {
+        const int j = j0 + k0 + 16 * m, jr = j - lo;
+        if (j > pi || jr < 0 || jr >= nks) continue;
+        const float s = sv[m];
+        const int d = pi - j;
+        lg[((ulong64)i * a.nh + h) * nks + jr] = s * a.scale + (d < a.ext ? bias[d] : 0.0f);
+    }
+}
+extern "C" __global__ void k_ink2_attn_logits_t(const float *q, const float *kr, const float *rl, const int *pos,
+                                                float *lg, int nks, int g, ink2_attn_args a) {
+    ink2_attn_logits_tile(q, kr, NULL, rl, pos, lg, nks, g, a);
+}
+extern "C" __global__ void k_ink2_attn_logits_q8_t(const float *q, const unsigned char *kr, const float *rl,
+                                                   const int *pos, float *lg, int nks, int g, ink2_attn_args a) {
+    ink2_attn_logits_tile(q, NULL, kr, rl, pos, lg, nks, g, a);
+}
 // Then the core per (query i = blockIdx.x, head h = blockIdx.y) over the stored logits, hd threads (rounded up to a
 // warp; hd <= 256): the max over the keys and the sink (exact in any order); e = expf(logit - max) per key, in place;
 // warp 0 sums the keys in chunks of 32 by the reference's tree (__shfl_down from 16) and adds the chunks' sums in

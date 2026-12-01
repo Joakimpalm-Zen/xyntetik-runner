@@ -972,6 +972,8 @@ bool       gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const fl
 // the host transfers inside the applications' loop (the bar: 0)
 int        gpu_ink2_test_prompt_allocs(gpu_ink2 *h, size_t out[4]);
 void       gpu_ink2_test_prompt_stats(gpu_ink2 *h, long out[3]);
+// R4.48.47 attention (TEST-ONLY): the attention logits launched by query tiles so far in this process (h unused)
+long       gpu_ink2_test_attn_tiles(gpu_ink2 *h);
 void       gpu_ink2_free(gpu_ink2 *h);
 
 #endif // RUNNER_GPU_H

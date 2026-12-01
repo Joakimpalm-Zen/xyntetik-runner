@@ -2018,6 +2018,29 @@ int main(int argc, char **argv) {
             free(ra); free(rb); free(ro);
             drop(a); drop(b); drop(off);
         }
+        // R4.48.47 attention: the model's rows with the logits by query tiles equal the per-key kernels' (TEST-ONLY
+        // RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE=1), byte for byte, at -b 16 on both dense files: 24 and 40 positions (the
+        // tiny file's window of 8 wraps), the resident prompt on
+        {
+            int same = 0;
+            const long t0 = gpu_ink2_test_attn_tiles(NULL);
+            for (int f = 1; f <= 2; f++) {
+                model_t *tl = load_pd(argv[f], 16, true, NULL, NULL, NULL);
+                plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE", "1");
+                model_t *pk = load_pd(argv[f], 16, true, NULL, NULL, NULL);
+                plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE", "");
+                for (int len = 24; len <= 40; len += 16) {
+                    float *a = tl ? rows_n(tl, PROMPT_L, len) : NULL, *b = pk ? rows_n(pk, PROMPT_L, len) : NULL;
+                    same += a && b && !memcmp(a, b, sizeof(float) * (size_t)len * (size_t)tl->n_vocab);
+                    free(a); free(b);
+                }
+                drop(tl); drop(pk);
+            }
+            const long t1 = gpu_ink2_test_attn_tiles(NULL);
+            CHECK(same == 4 && t1 - t0 > 0, "(n) the attention logits by query tiles in the model: %d of 4 row sets (F32 and "
+                  "BF16 dense, 24 and 40 positions at -b 16) equal the per-key kernels' byte for byte (want 4); %ld tiled "
+                  "launches (want > 0)", same, t1 - t0);
+        }
         // a failed device message step (TEST-ONLY RUNNER_INKLING2_CUDA_TEST_MSG_FAIL=0: the first) refuses that forward
         // and the next, as a failed product does
         plat_setenv("RUNNER_INKLING2_CUDA_TEST_MSG_FAIL", "0");
@@ -2784,6 +2807,7 @@ int main(int argc, char **argv) {
             { "a sliding layer (window 16, ring 47), head_dim 64", 64, 0, 16, 47, c_mid, 6 },
             { "a full layer, head_dim 256", 256, 1, 40, 100, c_wide, 3 },
         };
+        const long tl0 = gpu_ink2_test_attn_tiles(NULL);
         for (size_t k = 0; k < sizeof cs / sizeof *cs; k++) {
             size_t nf = 0;
             long cmp = 0, nd = 0;
@@ -2793,6 +2817,11 @@ int main(int argc, char **argv) {
             CHECK(cmp > 0 && nd == 0, "(n) the device core, %s: %ld of %ld values differ in their bits from the reference "
                   "kernel's (the core before the decode fix; want 0)", cs[k].what, nd, cmp);
         }
+        // R4.48.47 attention, red first: at T > 1 (head_dim <= 128) the logits run by query tiles, and the cases above
+        // hold their bits to the reference kernel's
+        const long tl1 = gpu_ink2_test_attn_tiles(NULL);
+        CHECK(tl1 - tl0 > 0, "(n) the logits at T > 1 by query tiles: %ld tiled launches over the cases above (want > 0)",
+              tl1 - tl0);
     }
     // R4.48.8.5 (n8): the q8 rings' cores against the float32 ones over the round-tripped rows, bit for bit, on the
     // full and sliding cases above (the ring's wraps included), the production pair and the reference kernels both
