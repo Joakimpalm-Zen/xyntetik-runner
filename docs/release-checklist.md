@@ -102,7 +102,7 @@ git fetch origin
 git switch -c release/X.Y.Z <cut SHA>
 ```
 
-Seven pins move to the new version. `scripts/check-release.py` checks all of them.
+Eight pins move to the new version. `scripts/check-release.py` checks all of them.
 
 | File | Line pattern |
 |---|---|

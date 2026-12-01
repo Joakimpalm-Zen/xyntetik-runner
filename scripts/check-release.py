@@ -304,6 +304,10 @@ def check(args):
         ok &= fail(f"README does not identify the {version} banner")
     if f"./runner --version   # -> runner {version}" not in readme + manual:
         ok &= fail("README version-output example is not in sync")
+    # R4.48.61: the eighth pin, the README's "Published release" line, names this release. The stale scan's forms
+    # never matched that line, so an old version there passed
+    if f"> **Published release: {version}.**" not in readme:
+        ok &= fail(f"README's Published release line does not name {version}")
     for stale in stale_release_strings(readme, version, args.tag):
         ok &= fail(f"README contains stale release string {stale!r}")
     for stale in stale_release_strings(manual, version, args.tag):

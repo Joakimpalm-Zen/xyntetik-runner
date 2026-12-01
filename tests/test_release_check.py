@@ -571,6 +571,7 @@ def test_release_check_requires_readme_and_site_to_link_the_same_hf_repos(
     )
     args.readme = write(
         tmp_path / "README.md",
+        "> **Published release: 1.2.0.**\n"
         "Version `1.2.0`\n"
         "./runner --version   # -> runner 1.2.0\n"
         "https://huggingface.co/Joakimpalm-Zen/Only-In-README\n"
@@ -602,6 +603,7 @@ def test_release_check_parity_sees_dataset_links_too(monkeypatch, tmp_path, caps
     )
     args.readme = write(
         tmp_path / "README.md",
+        "> **Published release: 1.2.0.**\n"
         "Version `1.2.0`\n"
         "./runner --version   # -> runner 1.2.0\n"
         "https://huggingface.co/datasets/Joakimpalm-Zen/Only-In-README-report\n"
