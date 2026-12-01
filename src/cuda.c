@@ -12989,6 +12989,10 @@ struct gpu_ink2 {
     // former single kernel f_attn_ref is the TEST-ONLY reference (gpu_ink2_test_attn_ref)
     CUfunction f_attn, f_attn_lg, f_attn_ref;
     CUfunction f_attn_q8, f_attn_lg_q8, f_attn_ref_q8, f_kvst_q8;   // R4.48.8.5: the q8 rings' cores and store
+    // R4.48.47 attention: the logits at T > 1 by query tiles (absent: the per-key kernels); TEST-ONLY
+    // RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE=1 keeps the per-key kernels; the tiled launches counted
+    CUfunction f_attn_lg_t, f_attn_lg_q8_t;
+    bool attn_tile_off;
     unsigned char *hq; size_t hq_cap;   // R4.48.8.5: a chunk's K or V as q8 rows on the host (gpu_ink2_attn)
     CUdeviceptr aq, arl, ask, apos, aatt, alg;
     size_t aq_cap, arl_cap, ask_cap, apos_cap, aatt_cap, alg_cap;
@@ -13089,6 +13093,12 @@ gpu_ink2 *gpu_ink2_bind(void) {
     if (cu.ModuleGetFunction(&h->f_attn_lg, h->mod, "k_ink2_attn_logits") != 0) h->f_attn_lg = NULL;
     if (cu.ModuleGetFunction(&h->f_attn_q8, h->mod, "k_ink2_attn_q8") != 0) h->f_attn_q8 = NULL;
     if (cu.ModuleGetFunction(&h->f_attn_lg_q8, h->mod, "k_ink2_attn_logits_q8") != 0) h->f_attn_lg_q8 = NULL;
+    if (cu.ModuleGetFunction(&h->f_attn_lg_t, h->mod, "k_ink2_attn_logits_t") != 0) h->f_attn_lg_t = NULL;
+    if (cu.ModuleGetFunction(&h->f_attn_lg_q8_t, h->mod, "k_ink2_attn_logits_q8_t") != 0) h->f_attn_lg_q8_t = NULL;
+    {
+        const char *nt_ = getenv("RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE");
+        h->attn_tile_off = nt_ && !strcmp(nt_, "1");
+    }
     if (cu.ModuleGetFunction(&h->f_attn_ref_q8, h->mod, "k_ink2_attn_ref_q8") != 0) h->f_attn_ref_q8 = NULL;
     if (cu.ModuleGetFunction(&h->f_kvst_q8, h->mod, "k_ink2_kv_store_q8") != 0) h->f_kvst_q8 = NULL;
     if (cu.ModuleGetFunction(&h->f_attn_ref, h->mod, "k_ink2_attn_ref") != 0) h->f_attn_ref = NULL;
@@ -14271,6 +14281,7 @@ typedef struct { int nh, nkv, hd, C, Q, R, window, global, ext; float scale; } i
 // from p0), into h->aatt (under h->mu, the context current): per group of queries the logits kernel, then the core
 // (each query reads only its own keys and logits, so the grouping changes no bit); the reference kernel instead when
 // the test asks for it
+static long g_ink2_attn_tiles;   // R4.48.47 attention (TEST-ONLY): the tiled logits launches in this process
 static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p0, int nh, int nkv, int hd,
                              int window, int global, int ext, float scale) {
     ink2_attn_args_host a = { nh, nkv, hd, kv->C[app], nh * hd, kv->rows[app], window, global, ext, scale };
@@ -14297,9 +14308,19 @@ static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p
         CUdeviceptr at = h->aatt + fb * (size_t)g0 * (size_t)a.Q;
         void *pl[] = { &q, &kv->k[app], &rl, &ps, &h->alg, &nks, &a };
         void *pc[] = { &kv->v[app], &sk, &ps, &h->alg, &at, &nks, &a };
-        ok = cu.LaunchKernel(q8 ? h->f_attn_lg_q8 : h->f_attn_lg, ((unsigned)nks + 127) / 128, (unsigned)nh, (unsigned)g,
-                             128, 1, 1, 0, NULL, pl, NULL) == 0 &&
-             cu.LaunchKernel(q8 ? h->f_attn_q8 : h->f_attn, (unsigned)g, (unsigned)nh, 1, nt, 1, 1, 0, NULL, pc, NULL) == 0;
+        // R4.48.47 attention: at T > 1 the logits by query tiles, each the per-key kernel's own bits
+        const CUfunction ft = q8 ? h->f_attn_lg_q8_t : h->f_attn_lg_t;
+        if (g >= 2 && hd <= 128 && ft && !h->attn_tile_off) {
+            int gg = g;
+            void *plt[] = { &q, &kv->k[app], &rl, &ps, &h->alg, &nks, &gg, &a };
+            ok = cu.LaunchKernel(ft, ((unsigned)nks + 15 + 63) / 64, (unsigned)nh, ((unsigned)g + 15) / 16, 256, 1, 1, 0, NULL,
+                                 plt, NULL) == 0;
+            __atomic_add_fetch(&g_ink2_attn_tiles, 1, __ATOMIC_RELAXED);
+        } else {
+            ok = cu.LaunchKernel(q8 ? h->f_attn_lg_q8 : h->f_attn_lg, ((unsigned)nks + 127) / 128, (unsigned)nh, (unsigned)g,
+                                 128, 1, 1, 0, NULL, pl, NULL) == 0;
+        }
+        ok = ok && cu.LaunchKernel(q8 ? h->f_attn_q8 : h->f_attn, (unsigned)g, (unsigned)nh, 1, nt, 1, 1, 0, NULL, pc, NULL) == 0;
     }
     return ok;
 }
@@ -15033,6 +15054,7 @@ int gpu_ink2_test_prompt_allocs(gpu_ink2 *h, size_t out[4]) {
     pthread_mutex_unlock(&h->mu);
     return n;
 }
+long gpu_ink2_test_attn_tiles(gpu_ink2 *h) { (void)h; return __atomic_load_n(&g_ink2_attn_tiles, __ATOMIC_RELAXED); }
 void gpu_ink2_test_prompt_stats(gpu_ink2 *h, long out[3]) {
     if (!h || !out) return;
     pthread_mutex_lock(&h->mu);

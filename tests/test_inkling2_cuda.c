@@ -2763,6 +2763,7 @@ int main(int argc, char **argv) {
             { "a sliding layer (window 16, ring 47), head_dim 64", 64, 0, 16, 47, c_mid, 6 },
             { "a full layer, head_dim 256", 256, 1, 40, 100, c_wide, 3 },
         };
+        const long tl0 = gpu_ink2_test_attn_tiles(NULL);
         for (size_t k = 0; k < sizeof cs / sizeof *cs; k++) {
             size_t nf = 0;
             long cmp = 0, nd = 0;
@@ -2772,6 +2773,11 @@ int main(int argc, char **argv) {
             CHECK(cmp > 0 && nd == 0, "(n) the device core, %s: %ld of %ld values differ in their bits from the reference "
                   "kernel's (the core before the decode fix; want 0)", cs[k].what, nd, cmp);
         }
+        // R4.48.47 attention, red first: at T > 1 (head_dim <= 128) the logits run by query tiles, and the cases above
+        // hold their bits to the reference kernel's
+        const long tl1 = gpu_ink2_test_attn_tiles(NULL);
+        CHECK(tl1 - tl0 > 0, "(n) the logits at T > 1 by query tiles: %ld tiled launches over the cases above (want > 0)",
+              tl1 - tl0);
     }
     // R4.48.8.5 (n8): the q8 rings' cores against the float32 ones over the round-tripped rows, bit for bit, on the
     // full and sliding cases above (the ring's wraps included), the production pair and the reference kernels both
