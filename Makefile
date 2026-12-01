@@ -4960,6 +4960,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_server_penalty_exemptions.py \
     tests/test_server_sessions.py \
     tests/test_server_shared_pool.py \
+    tests/test_session_image_refusal.py \
     tests/test_session_images.py \
     tests/test_shadow_mode_flag.py \
     tests/test_sign_model.py \
