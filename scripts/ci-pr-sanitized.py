@@ -28,12 +28,12 @@ def select_tests(root, base, head):
         name = PurePosixPath(path).name
         if name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py")):
             tests.append(path)
-    if tests:
-        return tests
     floor = [path for path in FLOOR if (root / path).is_file()]
     if not floor:
-        raise ValueError("the fallback sanitizer panel is absent from the tested tree")
-    return floor
+        raise ValueError("the fixed sanitizer panel is absent from the tested tree")
+    selection = [(path, "changed + panel" if path in floor else "changed") for path in tests]
+    selection.extend((path, "panel") for path in floor if path not in tests)
+    return selection
 
 
 def run_file(root, path, artifacts, timeout):
@@ -88,7 +88,9 @@ def main():
 
     root = args.worktree.resolve()
     files = select_tests(root, args.base, args.head)
-    print("Selected pytest files:", *files, sep="\n  ", flush=True)
+    print("Selected pytest files:", flush=True)
+    for path, group in files:
+        print(f"  [{group}] {path}", flush=True)
     if args.list:
         return 0
 
@@ -96,29 +98,31 @@ def main():
     artifacts.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     results = []
-    for index, path in enumerate(files):
+    for index, (path, group) in enumerate(files):
         file_started = time.monotonic()
         remaining = args.seconds - (file_started - started)
         if remaining <= 0:
             break
-        print(f"Sanitized pytest: {path} ({remaining:.1f} seconds left)", flush=True)
+        print(f"Sanitized pytest [{group}]: {path} ({remaining:.1f} seconds left)", flush=True)
         file_artifacts = artifacts / str(index + 1)
         status = run_file(root, path, file_artifacts, remaining)
         counts = junit_counts(file_artifacts / "pytest.xml") if status is not None else {}
-        results.append({"path": path, "exit": status, "seconds": time.monotonic() - file_started,
+        results.append({"path": path, "group": group, "exit": status, "seconds": time.monotonic() - file_started,
                         **counts})
         if counts and counts["tests"] == counts["skipped"]:
             print(f"::warning::No selected tests executed in {path}. See its skip reasons.", flush=True)
         if status is None:
             break
-    incomplete = [r["path"] for r in results if r["exit"] is None] + files[len(results):]
+    incomplete = [(r["path"], r["group"]) for r in results if r["exit"] is None] + files[len(results):]
     elapsed = time.monotonic() - started
-    summary = {"seconds": elapsed, "cap_seconds": args.seconds, "results": results, "incomplete": incomplete}
+    summary = {"seconds": elapsed, "cap_seconds": args.seconds, "results": results, "incomplete": [{"path": p, "group": g} for p, g in incomplete]}
     (artifacts / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(f"Sanitized PR selection took {elapsed:.2f} seconds", flush=True)
     if incomplete:
         print("::warning::Sanitized PR time cap reached. Dispatch the full CI suite for this revision.", flush=True)
-        print("Files without a complete result:", *incomplete, sep="\n  ", flush=True)
+        print("Files without a complete result:", flush=True)
+        for path, group in incomplete:
+            print(f"  [{group}] {path}", flush=True)
     failures = [r["path"] for r in results if r["exit"] not in (0, None)]
     if failures:
         print("::warning::Sanitized PR pytest or child sanitizer reports failed.", flush=True)
