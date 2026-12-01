@@ -279,13 +279,18 @@ python scripts/release-cuda-gate.py --binary ./runner \
 On the Linux CUDA host, reserve the card exclusively and run the squeeze on
 the same release recipe binary from the pin commit. Use the 96K community
 file and the admitted UD-Q8_K_XL file, one at a time. Record each file's fit
-at 64K with two slots and check that the load leaves 256 MiB free by policy.
+at 64K with two slots and check that the fit reports 256 MiB kept. The
+squeeze script starts its own server with two slots for each run.
 
 ```sh
+# MODEL is the path to the file for this run.
+RUNNER_INKLING2_CUDA=1 ./runner -m "$MODEL" -c 65536 \
+  --kv q8 --kv-ring on -b 256 --parallel 2 --info fit
+
 python3 scripts/inkling2-squeeze.py ./runner "<96K community model>" \
-  --ctx 65536 --extra "--kv q8 --kv-ring on -b 256" --out "<community result dir>"
+  --ctx 65536 --extra "--kv q8 --kv-ring on -b 256" --out "<community result dir>" --hold 300
 python3 scripts/inkling2-squeeze.py ./runner "<UD-Q8_K_XL model>" \
-  --ctx 65536 --extra "--kv q8 --kv-ring on -b 256" --out "<admitted result dir>"
+  --ctx 65536 --extra "--kv q8 --kv-ring on -b 256" --out "<admitted result dir>" --hold 300
 ```
 
 Both runs must exit 0. The squeezed server must return the same answer bytes
