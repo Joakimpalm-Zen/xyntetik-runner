@@ -438,8 +438,51 @@ static void test_scope_guards_stay_eager(const char *path) {
     }
 }
 
+static void test_kv_dump_sync(const char *path) {
+    // Runs in a fresh process with RUNNER_TEST_KV_DUMP=20,0 so kv_dump_config()
+    // activates kv_dump at pos 20, layer 0 inside engine_feed().
+    model_params p = dense_gpu_params(128, 32);
+    slot_box s;
+    if (!slot_open(&s, path, &p)) { ck(0, "open slot for kv_dump test"); return; }
+
+    int32_t toks[32];
+    fill_tokens(&s.m, toks, 32, 0xD00DF00Du);
+
+    // 1. Healthy lazy prefill of 32 tokens triggers kv_dump(e, 0, 32) at pos 20.
+    //    kv_dump must sync [0, 21) before reading kcache/vcache (ASan-poisoned
+    //    without the sync), leaving [21, 32) dirty/poisoned.
+    float *lg = engine_feed(&s.e, toks, 32);
+    ck(lg != NULL, "kv_dump: lazy prefill 32 tokens succeeded");
+    int lo = -1, hi = -1;
+    gpu_kv_dirty_range(&s.m, &lo, &hi);
+    ck(lo == 21 && hi == 32, "kv_dump: synced [0, 21) and left [21, 32) dirty");
+#ifdef TEST_ASAN
+    ck(kv_row_is_unpoisoned(&s.m, 0, 0) && kv_row_is_unpoisoned(&s.m, 0, 20),
+       "kv_dump: rows [0, 21) unpoisoned after kv_dump sync");
+    ck(kv_row_is_poisoned(&s.m, 0, 21) && kv_row_is_poisoned(&s.m, 0, 31),
+       "kv_dump: rows [21, 32) remain ASan-poisoned");
+#endif
+
+    // 2. Sync failure during kv_dump must abort the dump without touching
+    //    poisoned host rows and leave [0, 32) dirty/poisoned.
+    engine_reset(&s.e);
+    gpu_test_set_kv_sync_fail(true);
+    float *lg2 = engine_feed(&s.e, toks, 32);
+    gpu_test_set_kv_sync_fail(false);
+    ck(lg2 != NULL, "kv_dump: prefill succeeds when diagnostic kv_dump sync fails");
+    gpu_kv_dirty_range(&s.m, &lo, &hi);
+    ck(lo == 0 && hi == 32, "kv_dump: failed diagnostic sync leaves [0, 32) dirty");
+#ifdef TEST_ASAN
+    ck(kv_row_is_poisoned(&s.m, 0, 20),
+       "kv_dump: row 20 stays ASan-poisoned after failed diagnostic sync");
+#endif
+
+    slot_close(&s);
+}
+
 int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1] : "test.gguf";
+    bool kv_dump_mode = argc > 2 && strcmp(argv[2], "--kv-dump") == 0;
     // Probe whether a usable CUDA device is available.
     model_params p = dense_gpu_params(128, 32);
     slot_box probe;
@@ -454,6 +497,16 @@ int main(int argc, char **argv) {
 #endif
     if (!has_cuda) {
         printf("cuda kv lazy: skipped (no full-offload CUDA device)\n");
+        return 0;
+    }
+
+    if (kv_dump_mode) {
+        test_kv_dump_sync(path);
+        if (g_fail) {
+            fprintf(stderr, "FAIL: cuda kv lazy (--kv-dump) gate failed\n");
+            return 1;
+        }
+        printf("cuda kv lazy (--kv-dump): PASS\n");
         return 0;
     }
 

@@ -1293,6 +1293,7 @@ $(OBJDIR)/test-kv-lazy-h32.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-model.py --head-dim 32 $@ > /dev/null
 test-cuda-kv-lazy: $(TEST_CUDA_KV_LAZY) $(OBJDIR)/test-kv-lazy-h32.gguf
 	./$(TEST_CUDA_KV_LAZY) $(OBJDIR)/test-kv-lazy-h32.gguf
+	RUNNER_TEST_KV_DUMP=20,0 ./$(TEST_CUDA_KV_LAZY) $(OBJDIR)/test-kv-lazy-h32.gguf --kv-dump
 
 # S2 (R18.12.2) poisoned host-KV gate under ASan+UBSan (every TU instrumented;
 # MinGW ships no libasan, so Windows runs the same gate without sanitizers).
@@ -1309,6 +1310,7 @@ $(OBJDIR)/test-cuda-kv-lazy-asan$(if $(filter Windows,$(BUILD_OS)),.exe): $(TEST
 	    $(TEST_KV_LAZY_SAN_SRC) -o $@ $(LDFLAGS)
 test-cuda-kv-lazy-asan: $(OBJDIR)/test-cuda-kv-lazy-asan$(if $(filter Windows,$(BUILD_OS)),.exe) $(OBJDIR)/test-kv-lazy-h32.gguf
 	$(TEST_KV_LAZY_SAN_ENV) ./$(OBJDIR)/test-cuda-kv-lazy-asan$(if $(filter Windows,$(BUILD_OS)),.exe) $(OBJDIR)/test-kv-lazy-h32.gguf
+	RUNNER_TEST_KV_DUMP=20,0 $(TEST_KV_LAZY_SAN_ENV) ./$(OBJDIR)/test-cuda-kv-lazy-asan$(if $(filter Windows,$(BUILD_OS)),.exe) $(OBJDIR)/test-kv-lazy-h32.gguf --kv-dump
 
 # --kv f32 on CUDA (R6.33): the device stores the source bytes (test-cuda-kv-fp4's
 # f32 layout), its f32 cache answers to f16's contracts against the CPU's f32 on
