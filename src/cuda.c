@@ -12936,6 +12936,7 @@ struct gpu_ink2 {
     // P1a: the house's batched BF16 product and its segmented expert twin; mv_ref (TEST-ONLY) keeps every product on
     // the per-column launches, the reference
     CUfunction mvb_bf16;
+    CUfunction mvb_f32;   // R4.48.39.1: mainstream's k_mv_f32_b, the F32 products batched (absent: per column)
     int mv_ref;
     long n_mvb;   // TEST-ONLY observation: the products (and the expert body's tiled products) run batched so far
     // P1b: the batched NVFP4 product and its segmented expert twin (each column in k_mv_nvfp4's order)
@@ -13053,6 +13054,7 @@ gpu_ink2 *gpu_ink2_bind(void) {
     if (cu.ModuleGetFunction(&h->mvseg_s[T_IQ4_XS], h->mod, "k_mvseg_iq4_xs_s") != 0) h->mvseg_s[T_IQ4_XS] = NULL;
     if (cu.ModuleGetFunction(&h->f_scatter_pos, h->mod, "k_moe_scatter_pos") != 0) h->f_scatter_pos = NULL;
     if (cu.ModuleGetFunction(&h->mvb_bf16, h->mod, "k_mv_bf16_b") != 0) h->mvb_bf16 = NULL;
+    if (cu.ModuleGetFunction(&h->mvb_f32, h->mod, "k_mv_f32_b") != 0) h->mvb_f32 = NULL;
     if (cu.ModuleGetFunction(&h->mvb_nvfp4, h->mod, "k_ink2_mv_nvfp4_b") != 0) h->mvb_nvfp4 = NULL;
     if (cu.ModuleGetFunction(&h->mvsegb_nvfp4, h->mod, "k_mvsegb_nvfp4") != 0) h->mvsegb_nvfp4 = NULL;
     if (cu.ModuleGetFunction(&h->mvsegt_nvfp4, h->mod, "k_mvsegt_nvfp4") != 0) h->mvsegt_nvfp4 = NULL;
@@ -13181,7 +13183,10 @@ static bool ink2_mv_dense(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_off, 
 static bool ink2_mv_cols_xs2(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_off, int n_in, int n_out, int n,
                              CUdeviceptr x, int xs, CUdeviceptr y, float scale, bool dense) {
     if (dense && h->mvd[type]) return ink2_mv_dense(h, type, w, w_off, n_in, n_out, n, x, xs, y);   // no factor
-    if (type == T_BF16 && n >= INK2_MVB_MIN && h->mvb_bf16 && !h->mv_ref) {
+    // R4.48.39.1: and F32 (mainstream's k_mv_f32_b, the same 16-column tiles and launch shape): each column is
+    // k_mv_f32's own sums, lane by lane over the row and the same warp tree, so its bits are the per-column launch's
+    const CUfunction fb_ = type == T_BF16 ? h->mvb_bf16 : type == T_F32 ? h->mvb_f32 : NULL;
+    if (fb_ && n >= INK2_MVB_MIN && !h->mv_ref) {
         mv_args a = { n_in, n_out, w_off, 0, n, xs, n_out };
         void *p[] = { &w, &x, &y, &a, &x };
         bool ok = true;
@@ -13191,10 +13196,10 @@ static bool ink2_mv_cols_xs2(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_of
             CUdeviceptr xc = x + sizeof(float) * (size_t)t0 * (size_t)xs, yc = y + sizeof(float) * (size_t)t0 * (size_t)n_out;
             a.batch = nt;
             p[1] = &xc; p[2] = &yc;
-            ok = cu.LaunchKernel(h->mvb_bf16, ((unsigned)n_out + 3) / 4, (unsigned)((nt + 15) / 16), 1, 128, 1, 1, 0, NULL, p,
+            ok = cu.LaunchKernel(fb_, ((unsigned)n_out + 3) / 4, (unsigned)((nt + 15) / 16), 1, 128, 1, 1, 0, NULL, p,
                                  NULL) == 0;
         }
-        (void)scale;   // BF16 takes no factor (gpu_ink2_lin refuses one)
+        (void)scale;   // BF16 and F32 take no factor (gpu_ink2_lin refuses one)
         return ok;
     }
     // P1b: the same for NVFP4 (k_ink2_mv_nvfp4_b, 8 rows a 256-thread block, the factor its trailing parameter)
