@@ -227,6 +227,7 @@ static int prefill_rows0(const char *path, const int32_t *toks, int nb, rows0 *o
             return -1;
         }
     }
+    if (!model_kv_sync_host(&m, PREFILL)) { model_free(&m); return -1; }
     size_t row = model_k_bytes_of(&m, (size_t)model_kv_dim(&m, 0));
     out->bytes = row * PREFILL;
     out->k = malloc(out->bytes);

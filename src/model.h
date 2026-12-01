@@ -501,6 +501,10 @@ typedef struct {
     // the device failed mid-run and the CPU finished it (gpu_runtime_failure):
     // the run's closing speeds are then the CPU's, and say so
     bool     gpu_lost;
+    // S2 (R18.12.2): device failed while host KV lagged it and the sync to
+    // rescue dirty rows failed; forward must fail cleanly rather than continue
+    // on stale host rows until the slot is reset (model_kv_host_wrote(m, 0)).
+    bool     kv_sync_failed;
     // the forward paths this instance ran (plan P1): solo, batch, keep, mtp,
     // micro; how many forwards and the widest row count of each
     uint32_t route_runs[MODEL_ROUTE_PATHS];
@@ -1999,6 +2003,9 @@ float *model_spec_row_logits(model_t *m, int b);
 // snapshot or a session image installed): a device mirror of the cache takes
 // them from the host before it reads them (gpu_kv_host_wrote).
 void   model_kv_host_wrote(model_t *m, int lo);
+// Pull any device-only KV rows in [0, upto) back into the host kcache/vcache
+// before a host-side reader touches them (no-op when clean or non-CUDA).
+bool   model_kv_sync_host(model_t *m, int upto);
 // Backbone final residual of verify/prefill row b (valid until the next
 // forward on the CPU path; NULL when the rows live on a GPU).
 const float *model_hidden_row(const model_t *m, int b);

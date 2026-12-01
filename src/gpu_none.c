@@ -441,6 +441,9 @@ void gpu_train_placement(model_t *m, int *on_dev, size_t *dev_bytes,
 
 bool gpu_spec_keep_ok(const model_t *m) { (void)m; return false; }
 void gpu_kv_host_wrote(model_t *m, int lo) { (void)m; (void)lo; }
+bool gpu_kv_sync_host(model_t *m, int upto) { (void)m; (void)upto; return true; }
+void gpu_kv_dirty_range(const model_t *m, int *lo, int *hi) { (void)m; if (lo) *lo = 0; if (hi) *hi = 0; }
+void gpu_test_set_kv_sync_fail(bool on) { (void)on; }
 bool gpu_hidden_rows_ok(const model_t *m) { (void)m; return false; }
 const char *gpu_route_detail(const model_t *m) { (void)m; return ""; }
 float *gpu_spec_logits(model_t *m, int row) { (void)m; (void)row; return NULL; }

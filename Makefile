@@ -1278,6 +1278,40 @@ $(TEST_CUDA_QKNORM_FULL): tests/test_cuda_qknorm_full.c src/kernels_ptx.h
 test-cuda-qknorm-full: $(TEST_CUDA_QKNORM_FULL)
 	./$(TEST_CUDA_QKNORM_FULL)
 
+# S2 (R18.12.2): lazy host KV copy-back on CUDA prefill (dirty span tracking,
+# ASan poisoning net, per-slot isolation/eviction/prefix-restore, sync failure
+# handling, and named scope guards); skips cleanly when no CUDA device is present
+TEST_CUDA_KV_LAZY = $(TEST_BATCH:test-batch%=test-cuda-kv-lazy-bin%)
+TEST_CUDA_KV_LAZY_SRC = tests/test_cuda_kv_lazy.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
+                        $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(OBJDIR)/sample.o \
+                        $(OBJDIR)/jsonmode.o $(SCHEMA_OBJ) $(OBJDIR)/json.o $(OBJDIR)/engine.o \
+                        $(OBJDIR)/vramreg.o $(GPU_OBJ)
+$(TEST_CUDA_KV_LAZY): $(TEST_CUDA_KV_LAZY_SRC) $(HDR)
+	$(CC) $(CFLAGS) -I src $(TEST_CUDA_KV_LAZY_SRC) -o $@ $(LDFLAGS)
+$(OBJDIR)/test-kv-lazy-h32.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	@mkdir -p $(dir $@)
+	$(PYTHON) scripts/make-test-model.py --head-dim 32 $@ > /dev/null
+test-cuda-kv-lazy: $(TEST_CUDA_KV_LAZY) $(OBJDIR)/test-kv-lazy-h32.gguf
+	./$(TEST_CUDA_KV_LAZY) $(OBJDIR)/test-kv-lazy-h32.gguf
+	RUNNER_TEST_KV_DUMP=20,0 ./$(TEST_CUDA_KV_LAZY) $(OBJDIR)/test-kv-lazy-h32.gguf --kv-dump
+
+# S2 (R18.12.2) poisoned host-KV gate under ASan+UBSan (every TU instrumented;
+# MinGW ships no libasan, so Windows runs the same gate without sanitizers).
+TEST_KV_LAZY_SAN_SRC = tests/test_cuda_kv_lazy.c src/gguf.c src/compat.c src/quants.c \
+                       src/tokenizer.c src/model.c $(INKLING2_SRC) src/sample.c \
+                       src/jsonmode.c $(SCHEMA_SRC) src/json.c src/engine.c \
+                       src/vramreg.c $(GPU_SRC)
+TEST_KV_LAZY_SAN = $(if $(filter Windows,$(BUILD_OS)),,-fsanitize=address,undefined -fno-sanitize-recover=undefined -DTEST_ASAN)
+TEST_KV_LAZY_SAN_ENV = $(if $(filter Windows,$(BUILD_OS)),,ASAN_OPTIONS=protect_shadow_gap=0:detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1)
+$(OBJDIR)/test-cuda-kv-lazy-asan$(if $(filter Windows,$(BUILD_OS)),.exe): $(TEST_KV_LAZY_SAN_SRC) $(HDR) src/kernels_ptx.h
+	@mkdir -p $(dir $@)
+	$(CC) -O1 -g $(TEST_KV_LAZY_SAN) -fno-omit-frame-pointer -fno-fast-math -std=gnu11 \
+	    -Wall -Wextra -Wno-unused-parameter $(GPU_BACKEND_DEF) -I src \
+	    $(TEST_KV_LAZY_SAN_SRC) -o $@ $(LDFLAGS)
+test-cuda-kv-lazy-asan: $(OBJDIR)/test-cuda-kv-lazy-asan$(if $(filter Windows,$(BUILD_OS)),.exe) $(OBJDIR)/test-kv-lazy-h32.gguf
+	$(TEST_KV_LAZY_SAN_ENV) ./$(OBJDIR)/test-cuda-kv-lazy-asan$(if $(filter Windows,$(BUILD_OS)),.exe) $(OBJDIR)/test-kv-lazy-h32.gguf
+	RUNNER_TEST_KV_DUMP=20,0 $(TEST_KV_LAZY_SAN_ENV) ./$(OBJDIR)/test-cuda-kv-lazy-asan$(if $(filter Windows,$(BUILD_OS)),.exe) $(OBJDIR)/test-kv-lazy-h32.gguf --kv-dump
+
 # --kv f32 on CUDA (R6.33): the device stores the source bytes (test-cuda-kv-fp4's
 # f32 layout), its f32 cache answers to f16's contracts against the CPU's f32 on
 # every route a row width sizes (KV_TOL_F32_ROUTES names the routes each
@@ -4242,7 +4276,7 @@ test-gates-core: test-head-pool test-python-deps test-sample-nan test-pe-buildid
       $(TEST_TOKENIZER) $(TEST_TOK_MERGE) $(TEST_TOKENIZER_OOM) $(TEST_TOK_CLASSES) $(TEST_TEMPLATE) $(TEST_PROMPT_MARKS) \
       $(TEST_TEMPLATE_OOM) $(TEST_ATEM_OOM) $(TEST_TEMPLATE_FAMILIES) \
       $(TEST_TOOLS) $(TEST_SHARED) $(TEST_MLOCK) test-es-mlock.gguf $(TEST_WILLNEED) $(TEST_POPULATE) $(TEST_SPAWN_EINTR) $(TEST_FILE_ID) $(TEST_SPEC_ID) $(TEST_BIND) $(TEST_HOST_HEADER) \
-      $(TEST_PREFIX) $(TEST_GRAMMAR_FF) $(TEST_CHOICE_MASS) $(TEST_LOOKUP_DRAFT) $(TEST_VRAMREG) $(TEST_UPLOAD_REPORT) $(TEST_KV_TOL) $(TEST_PREFILL_BITS) $(TEST_KV_FP4) $(TEST_CUDA_KVFP4) $(TEST_CUDA_QKNORM_FULL) $(TEST_TC_TOL) $(TEST_MV_TOL) $(TEST_ATTN_TOL) $(TEST_GPU_ID) $(TEST_MOE_TOL) $(TEST_MOE_ROUTER) $(TEST_PAGING_WARN) $(TEST_AUTOFIT) $(TEST_RESP_SM_DEP) \
+      $(TEST_PREFIX) $(TEST_GRAMMAR_FF) $(TEST_CHOICE_MASS) $(TEST_LOOKUP_DRAFT) $(TEST_VRAMREG) $(TEST_UPLOAD_REPORT) $(TEST_KV_TOL) $(TEST_PREFILL_BITS) $(TEST_KV_FP4) $(TEST_CUDA_KVFP4) $(TEST_CUDA_QKNORM_FULL) $(TEST_CUDA_KV_LAZY) $(TEST_TC_TOL) $(TEST_MV_TOL) $(TEST_ATTN_TOL) $(TEST_GPU_ID) $(TEST_MOE_TOL) $(TEST_MOE_ROUTER) $(TEST_PAGING_WARN) $(TEST_AUTOFIT) $(TEST_RESP_SM_DEP) \
       $(TEST_QUANTS_SIMD) $(TEST_IQ_DECODE) $(TEST_KQ_STAGE) $(TEST_NVFP4_SEGT) $(TEST_INSTANCES) $(TEST_INSTANCES_OOM) $(TEST_METAL_ADMISSION) $(TEST_TRAY_CORE) $(TEST_TRAY_WIN_DEP) $(TEST_TRAY_MAC_DEP) $(TEST_UTF8_CONSOLE_DEP) $(RUNNER_NO_MANIFEST) \
       $(TEST_QUANTIZE) $(TEST_QUANTIZE_OOM) $(TEST_LINEAGE_OOM) $(TEST_DERIVE_OOM) test-lora.full.gguf \
       $(TEST_VRAM_ROLLBACK) $(TEST_GGUF_GETTERS) $(TEST_HFHUB) $(TEST_GGUF_SPLIT) $(TEST_PARSE) $(TEST_ENVELOPE) $(TEST_SHA256) $(TEST_ED25519) $(TEST_MLDSA) $(TEST_PMATH) $(TEST_PMATH_EXPF) $(TEST_PMATH_EXPF_DEFAULT) $(TEST_PMATH_SOFTMAX) $(TEST_FPCLASS) $(TEST_ACT) $(TEST_ECDSA) $(TEST_WATERMARK) $(TEST_CANON_KERNELS) \
@@ -4493,6 +4527,7 @@ test-gates-core: test-head-pool test-python-deps test-sample-nan test-pe-buildid
 	./$(TEST_KV_FP4)
 	./$(TEST_CUDA_KVFP4)
 	./$(TEST_CUDA_QKNORM_FULL)
+	./$(TEST_CUDA_KV_LAZY) test.gguf
 	./$(TEST_TC_TOL)
 	./$(TEST_TC_TOL) test-q4k.gguf
 	$(MAKE) --no-print-directory test-tc-overflow
@@ -5338,7 +5373,7 @@ clean:
 	      $(TEST_SCHEMA_OOM) $(TEST_SAMPLER) $(TEST_TOKENIZER) \
 	      $(TEST_TOKENIZER_OOM) $(TEST_TOK_CLASSES) $(TEST_TEMPLATE) $(TEST_PROMPT_MARKS) $(TEST_SHARED) $(TEST_MLOCK) $(TEST_WILLNEED) $(TEST_POPULATE) $(TEST_SPAWN_EINTR) \
 	      $(TEST_BATCH) $(TEST_BIND) $(TEST_HOST_HEADER) $(TEST_VRAMREG) $(TEST_UPLOAD_REPORT) $(TEST_TRAIN_GPU) test-shared-asan-bin \
-	      $(TEST_KV_TOL) $(TEST_PREFILL_BITS) $(TEST_KV_FP4) $(TEST_CUDA_KVFP4) $(TEST_CUDA_QKNORM_FULL) $(TEST_TC_TOL) $(TEST_MV_TOL) $(TEST_ATTN_TOL) $(TEST_GPU_ID) $(TEST_MOE_TOL) $(TEST_MOE_ROUTER) $(TEST_PAGING_WARN) $(TEST_AUTOFIT) $(TEST_RESP_SM) $(TEST_PREFIX) $(TEST_GRAMMAR_FF) $(TEST_CHOICE_MASS) $(TEST_TOOLS) $(DIFFTOK) \
+	      $(TEST_KV_TOL) $(TEST_PREFILL_BITS) $(TEST_KV_FP4) $(TEST_CUDA_KVFP4) $(TEST_CUDA_QKNORM_FULL) $(TEST_CUDA_KV_LAZY) $(TEST_TC_TOL) $(TEST_MV_TOL) $(TEST_ATTN_TOL) $(TEST_GPU_ID) $(TEST_MOE_TOL) $(TEST_MOE_ROUTER) $(TEST_PAGING_WARN) $(TEST_AUTOFIT) $(TEST_RESP_SM) $(TEST_PREFIX) $(TEST_GRAMMAR_FF) $(TEST_CHOICE_MASS) $(TEST_TOOLS) $(DIFFTOK) \
 	      $(TEST_QUANTS_SIMD) $(TEST_INSTANCES) $(TEST_INSTANCES_OOM) $(TEST_METAL_ADMISSION) $(TEST_TRAY_CORE) \
 	      $(TEST_QUANTIZE) $(TEST_KVSNAP_REPLACE) $(TEST_PARTIAL_FDOPEN) $(TEST_VRAM_ROLLBACK) $(TEST_GGUF_GETTERS) $(TEST_HFHUB) \
 	      $(TEST_PARSE) $(TEST_THREAD_DEFAULT) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) test-inkling2-threads.out $(TEST_INKLING2_FAST) test-inkling2-fast.out $(TEST_INKLING2_REQUANT) test-inkling2-requant.out $(TEST_INKLING2_KVQ8) test-inkling2-kvq8.out $(TEST_INKLING2_VMATH) test-inkling2-vmath.out $(INKLING2_TINY_DENSE) $(INKLING2_TINY_CTX4K) $(TEST_INK2_POOL_BENCH_BIN) test-inkling2-tiny-f16.gguf test-inkling2-tiny-lora.gguf $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_NVFP4_DOT) test-nvfp4-dot.out $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_CAPACITY) $(TEST_METAL_OWNERSHIP) $(TEST_METAL_SHADERS) $(TEST_METAL_KQUANTS) $(TEST_MODEL_LOAD_FAILURE) $(TEST_MODEL_LOAD_OOM) test-load-oom-* test-model-load-oom.err $(TEST_QUANTIZE_OOM) test-quantize-oom* $(TEST_MOE_HOST_BRIDGE) test-bridge-nemo* test-moe-host-bridge.err $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) \
@@ -5531,7 +5566,7 @@ test-anchors: runner test.gguf $(TEST_LORA_GRAD) $(DIFFTOK)
 	    --allow-skip 'this OS refuses a deliberate self-connect' .build/ci/anchors.xml
 
 .PHONY: test-anchors
-.PHONY: test-gpu-stub test-cuda-nvfp4 test-cuda-hybrids test-cuda-olmo2 test-cuda-qknorm-full test-cuda-qwen4exp test-cuda-qwen35moe test-ts-client test-cuda-gated test-cuda-batch-identity test-cuda-spec-identity test-cuda-longrope test-cuda-batch-columns test-cuda-batch-q35
+.PHONY: test-gpu-stub test-cuda-nvfp4 test-cuda-hybrids test-cuda-olmo2 test-cuda-qknorm-full test-cuda-kv-lazy test-cuda-kv-lazy-asan test-cuda-qwen4exp test-cuda-qwen35moe test-ts-client test-cuda-gated test-cuda-batch-identity test-cuda-spec-identity test-cuda-longrope test-cuda-batch-columns test-cuda-batch-q35
 .PHONY: test-gates test-gates-core test-gates-batch test-python
 .PHONY: test-deepseek2 test-metal-kv-fp4 test-metal-olmo2 FORCE makefile-noop test-python-deps test-makefile-sane test-cuda-iquants test-tc-overflow fixture-scale-note clean debug ptx test test-bare-invocation test-help-interface test-shader-embed test-metal-shader-gate test-apertus test-moe test-prune-experts test-metal-fallback test-metal-prefill test-metal-kquant test-metal-decode-only test-metal-split test-metal-bind-failure test-metal-kv-q8 test-metal-moe test-metal-gptoss-moe test-metal-gemma4-moe test-metal-gemma4-hetero test-metal-bigmodel test-metal-bigmodel-multibuf test-metal-moe-mm test-metal-fuse test-metal-gelu-overflow test-metal-eseries test-metal-swa smoke release-check test-truncation fuzz fuzz-build fuzz-run test-shared-asan test-shared-noid test-split-guard test-swap-race
 

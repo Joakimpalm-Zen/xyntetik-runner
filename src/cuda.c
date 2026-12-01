@@ -22,6 +22,17 @@
 #include <pthread.h>
 #include <sys/stat.h>
 
+#if defined(__SANITIZE_ADDRESS__)
+#define RUNNER_CUDA_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define RUNNER_CUDA_ASAN 1
+#endif
+#endif
+#ifdef RUNNER_CUDA_ASAN
+#include <sanitizer/asan_interface.h>
+#endif
+
 #ifdef _WIN32
 #include <windows.h>
 typedef HMODULE dl_t;
@@ -767,6 +778,9 @@ typedef struct {
     // forward leaves [0, pos + n) so, a host write lowers it (gpu_kv_host_wrote),
     // and a forward uploads only [kv_rows, pos): a rewind uploads nothing.
     int          kv_rows;
+    // S2 (R18.12.2): per-slot host-lag span [kv_dirty_lo, kv_dirty_hi) whose
+    // live KV rows exist only on this slot's device buffers (empty when lo >= hi).
+    int          kv_dirty_lo, kv_dirty_hi;
     // CUDA graphs for the single-token decode path (Experiment A); a
     // double-buffered recurrent state (mamba_db) needs one per buffer parity,
     // the captured scan kernels baking in which half they read and write
@@ -5744,9 +5758,94 @@ static void prof_report(void) {
     prof.inited = 0;
 }
 
+// S2 (R18.12.2): in-process test seam to inject a failure inside gpu_kv_sync_host().
+static _Atomic bool g_test_fail_kv_sync;
+
+// In ASan builds, poison/unpoison host kcache/vcache rows [lo, hi) across all
+// offloaded layers owned by themselves so any host reader touching an unsynced
+// row trips ASan immediately.
+static void kv_asan_mark(const model_t *m, int lo, int hi, bool poison) {
+#ifdef RUNNER_CUDA_ASAN
+    if (!m || !m->kcache || !m->vcache || lo >= hi) return;
+    if (lo < 0) lo = 0;
+    if (hi > m->n_ctx) hi = m->n_ctx;
+    if (lo >= hi) return;
+    for (int l = 0; l < m->gpu_layers && l < m->n_layer; l++) {
+        if (model_kv_owner(m, l) != l || model_kv_is_ring(m, l)) continue;
+        size_t krow = model_k_row_bytes(m, l), vrow = model_v_row_bytes_own(m, l);
+        if (krow >= 8 && (krow & 7) == 0) {
+            uint8_t *kp = (uint8_t *)m->kcache + model_k_byte_off(m, l) + (size_t)lo * krow;
+            size_t kb = (size_t)(hi - lo) * krow;
+            if (poison) ASAN_POISON_MEMORY_REGION(kp, kb);
+            else        ASAN_UNPOISON_MEMORY_REGION(kp, kb);
+        }
+        if (vrow >= 8 && (vrow & 7) == 0) {
+            uint8_t *vp = (uint8_t *)m->vcache + model_v_byte_off(m, l) + (size_t)lo * vrow;
+            size_t vb = (size_t)(hi - lo) * vrow;
+            if (poison) ASAN_POISON_MEMORY_REGION(vp, vb);
+            else        ASAN_UNPOISON_MEMORY_REGION(vp, vb);
+        }
+    }
+#else
+    (void)m; (void)lo; (void)hi; (void)poison;
+#endif
+}
+
+// Maintain exact 1-to-1 correspondence between [g->kv_dirty_lo, g->kv_dirty_hi)
+// and the ASan-poisoned host KV rows.
+static void kv_dirty_set(gpu_t *g, const model_t *m, int nlo, int nhi) {
+    if (!g) return;
+    if (nlo >= nhi) { nlo = 0; nhi = 0; }
+    int olo = g->kv_dirty_lo, ohi = g->kv_dirty_hi;
+    if (olo >= ohi) {
+        if (nlo < nhi) kv_asan_mark(m, nlo, nhi, true);
+    } else if (nlo >= nhi) {
+        kv_asan_mark(m, olo, ohi, false);
+    } else if (ohi <= nlo || nhi <= olo) {
+        kv_asan_mark(m, olo, ohi, false);
+        kv_asan_mark(m, nlo, nhi, true);
+    } else {
+        if (olo < nlo) kv_asan_mark(m, olo, nlo, false);
+        if (nhi < ohi) kv_asan_mark(m, nhi, ohi, false);
+        if (nlo < olo) kv_asan_mark(m, nlo, olo, true);
+        if (ohi < nhi) kv_asan_mark(m, ohi, nhi, true);
+    }
+    g->kv_dirty_lo = nlo;
+    g->kv_dirty_hi = nhi;
+}
+
+static void kv_dirty_clamp_below(gpu_t *g, const model_t *m, int bound) {
+    if (!g || g->kv_dirty_lo >= g->kv_dirty_hi) return;
+    if (bound < 0) bound = 0;
+    if (g->kv_dirty_hi > bound) {
+        int nlo = g->kv_dirty_lo < bound ? g->kv_dirty_lo : 0;
+        int nhi = g->kv_dirty_lo < bound ? bound : 0;
+        kv_dirty_set(g, m, nlo, nhi);
+    }
+}
+
+// S2 (R18.12.2) named scope guard: defer host KV copy-back only on prefill
+// (n > 1) of f32/f16 K/V on a fully device-resident dense model. Quantized K/V,
+// rings, tied-V, recurrent state, MoE, partial splits sharing the cache,
+// speculative verify/keep snapshots, and training all stay eager.
+static bool kv_lazy_prefill_ok(const gpu_t *g, const model_t *m, int n, bool partial) {
+    if (!g || !m || n <= 1) return false;
+    if (partial || m->gpu_layers < m->n_layer) return false;       // partial split stays eager
+    if (m->kv_q8 || m->kv_fp4 || m->kv_split) return false;        // quantized K/V stays eager
+    if (model_kv_ring_active(m)) return false;                     // KV rings stay eager
+    if (m->tied_v) return false;                                   // tied-V stays eager
+    if (model_has_recurrent(m)) return false;                      // recurrent state stays eager
+    if (m->n_expert > 0) return false;                             // dense models only
+    if (model_has_training_state(m)) return false;                 // training stays eager
+    if (m->want_hidden || m->spec_exact || m->spec_want_all > 0) return false;
+    if (g->snap_on) return false;
+    return true;
+}
+
 void gpu_free(model_t *m) {
     prof_report();
     gpu_t *g = m->gpu;
+    if (g) kv_dirty_set(g, m, 0, 0);
     m->gpu = NULL;
     gpu_ctx_free(m, g);
 }
@@ -6055,7 +6154,18 @@ const char *gpu_last_error(const model_t *m) {
 
 void gpu_disable(model_t *m) {
     gpu_t *g = m ? m->gpu : NULL;
-    // KV is mirrored after every step. The recurrent fold is much larger, so
+    // S2 (R18.12.2): rescue any device-only KV rows back to the host before
+    // releasing the backend. If the device does not answer, unpoison the host
+    // cache and mark kv_sync_failed so the current forward fails cleanly
+    // instead of continuing on stale host rows.
+    if (g && g->kv_dirty_lo < g->kv_dirty_hi) {
+        if (!gpu_kv_sync_host(m, g->kv_dirty_hi)) {
+            kv_dirty_set(g, m, 0, 0);
+            m->kv_sync_failed = true;
+            fprintf(stderr, "gpu: failed to sync device KV rows to host: failing current forward\n");
+        }
+    }
+    // KV is now mirrored (or kv_sync_failed is set). The recurrent fold is much larger, so
     // rescue it only on this rare fallback path instead of copying tens of
     // megabytes over PCIe after every generated token: the pre-forward
     // rollback copy is the state the failed forward started from.
@@ -11781,7 +11891,44 @@ const char *gpu_route_detail(const model_t *m) {
 }
 void gpu_kv_host_wrote(model_t *m, int lo) {
     gpu_t *g = m ? m->gpu : NULL;
-    if (g && lo < g->kv_rows) g->kv_rows = lo < 0 ? 0 : lo;
+    if (!g) return;
+    if (lo < 0) lo = 0;
+    kv_dirty_clamp_below(g, m, lo);
+    if (lo < g->kv_rows) g->kv_rows = lo;
+}
+
+bool gpu_kv_sync_host(model_t *m, int upto) {
+    gpu_t *g = m ? m->gpu : NULL;
+    if (!g || g->kv_dirty_lo >= g->kv_dirty_hi) return true;
+    int hi = (upto < 0 || upto > g->kv_dirty_hi) ? g->kv_dirty_hi : upto;
+    if (hi <= g->kv_dirty_lo) return true;
+    if (atomic_load(&g_test_fail_kv_sync)) return false;
+    if (!g->sw || !g->sw->ctx || cu.CtxSetCurrent(g->sw->ctx) != 0) return false;
+    if (g->stream && cu.StreamSynchronize(g->stream) != 0) return false;
+    int lo = g->kv_dirty_lo;
+    // Unpoison [lo, hi) before cuMemcpyDtoH writes host kcache/vcache; re-poison
+    // on error so an unsynced row can never be read in sanitized builds.
+    kv_asan_mark(m, lo, hi, false);
+    bool ok = kv_copyback(g, m, lo, hi);
+    if (!ok) {
+        kv_asan_mark(m, lo, hi, true);
+        return false;
+    }
+    g->kv_dirty_lo = hi;
+    if (g->kv_dirty_lo >= g->kv_dirty_hi) { g->kv_dirty_lo = 0; g->kv_dirty_hi = 0; }
+    return true;
+}
+
+void gpu_kv_dirty_range(const model_t *m, int *lo, int *hi) {
+    const gpu_t *g = m ? m->gpu : NULL;
+    int dlo = (g && g->kv_dirty_lo < g->kv_dirty_hi) ? g->kv_dirty_lo : 0;
+    int dhi = (g && g->kv_dirty_lo < g->kv_dirty_hi) ? g->kv_dirty_hi : 0;
+    if (lo) *lo = dlo;
+    if (hi) *hi = dhi;
+}
+
+void gpu_test_set_kv_sync_fail(bool on) {
+    atomic_store(&g_test_fail_kv_sync, on);
 }
 
 float *gpu_spec_logits(model_t *m, int row) {
@@ -12498,6 +12645,7 @@ static bool batch_decode_cols_run(gpu_batch *b, const int *idx, const int32_t *t
     for (int i = 0; i < n; i++) {
         model_t *m = b->seqs[idx[i]];
         gpu_t   *gi = m->gpu;
+        kv_dirty_clamp_below(gi, m, pos[i]);
         if (kv_gather_rows_ok(gi, 1, false) ? !kv_gather_finish(gi, m, pos[i], 1)
                                             : !kv_copyback(gi, m, pos[i], pos[i] + 1))
             return false;
@@ -12718,6 +12866,7 @@ static int cuda_fwd_graph_decode(gpu_t *g, model_t *m, const int32_t *tokens,
         if (gl) {
             if (!mtp_save_rows(g, m, 0, 1)) return -1;
             double tc0 = prof.on ? prof_now() : 0;
+            kv_dirty_clamp_below(g, m, pos);
             if (g->kvg_dev ? !kv_gather_finish(g, m, pos, 1) : !kv_copyback(g, m, pos, pos + 1))
                 return -1;
             if (prof.on) prof.t_copyback[m_] += prof_now() - tc0;
@@ -12806,8 +12955,9 @@ static bool cuda_fwd_tiles_run(gpu_t *g, model_t *m, const int32_t *tokens, int 
         }
         g->rec_tile0 = false;
         if (!mtp_save_rows(g, m, i, tn)) return false;
-        // one tile when the gather takes the rows (n <= KVG_ROWS <= win)
-        if (kv_gather_rows_ok(g, n, partial) &&
+        // one tile when the gather takes the rows (n <= KVG_ROWS <= win);
+        // skipped when S2 defers host copy-back for this prefill.
+        if (!kv_lazy_prefill_ok(g, m, n, partial) && kv_gather_rows_ok(g, n, partial) &&
             !(n == 1 ? kv_gather_launch(g, m) : kv_gather_rows_launch(g, m, p, n)))
             return false;
         int inj = inject_fail_ordinal();
@@ -12857,14 +13007,23 @@ static bool cuda_fwd_finish(gpu_t *g, model_t *m, int n, int pos, bool want_logi
     if (prof.on) { prof.t_sync[m_] += prof_now() - tsy0; prof_flush(); }
     route_replay_flush(g);
 
+    bool lazy = kv_lazy_prefill_ok(g, m, n, partial);
     if (g->snap_on) { g->snap_valid = n; g->snap_on = 0; }
-    // keep the host KV cache authoritative: copy the offloaded layers' rows
-    // back so the CPU path can take over at any point
-    double tc0 = prof.on ? prof_now() : 0;
-    if (kv_gather_rows_ok(g, n, partial) ? !kv_gather_finish(g, m, pos, n)
-                                         : !kv_copyback(g, m, pos, pos + n))
-        return false;
-    if (prof.on) prof.t_copyback[m_] += prof_now() - tc0;
+    // S2 (R18.12.2): on prefill of f32/f16 K/V on a fully device-resident dense
+    // model, leave the KV rows on the device and record [pos, pos + n) as dirty
+    // (ASan-poisoned in sanitized builds) until a save or fallback syncs them.
+    // Decode and all other cache kinds/models keep eager host copy-back.
+    if (lazy) {
+        int nlo = (g->kv_dirty_lo < g->kv_dirty_hi && g->kv_dirty_lo < pos) ? g->kv_dirty_lo : pos;
+        kv_dirty_set(g, m, nlo, pos + n);
+    } else {
+        double tc0 = prof.on ? prof_now() : 0;
+        kv_dirty_clamp_below(g, m, pos);
+        if (kv_gather_rows_ok(g, n, partial) ? !kv_gather_finish(g, m, pos, n)
+                                             : !kv_copyback(g, m, pos, pos + n))
+            return false;
+        if (prof.on) prof.t_copyback[m_] += prof_now() - tc0;
+    }
     g->kv_rows = pos + n;
 
     if (want_logits && !partial) {
