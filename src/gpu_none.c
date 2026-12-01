@@ -548,6 +548,7 @@ bool gpu_ink2_test_seg_vs_shipped(gpu_ink2 *h, const void *w, int n_in, int n_ou
 }
 void gpu_ink2_release_view(gpu_ink2 *h, int i) { (void)h; (void)i; }
 bool gpu_ink2_even(const gpu_ink2 *h, int i) { (void)h; (void)i; return false; }
+bool gpu_ink2_nvfp4_words_ok(const gpu_ink2 *h, int i) { (void)h; (void)i; return false; }
 void gpu_ink2_test_put_offset(gpu_ink2 *h, int off) { (void)h; (void)off; }
 bool gpu_ink2_test_tiles(const gpu_ink2 *h, int type, bool scaled) { (void)h; (void)type; (void)scaled; return false; }
 bool gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_out, int E, const float *esc,
@@ -620,6 +621,7 @@ bool gpu_ink2_attn_ok(const gpu_ink2 *h) { (void)h; return false; }
 bool gpu_ink2_kvq8_ok(const gpu_ink2 *h) { (void)h; return false; }
 int gpu_ink2_reserved_caps(gpu_ink2 *h, size_t *caps, int max) { (void)h; (void)caps; (void)max; return 0; }
 unsigned long gpu_ink2_test_grow_count(void) { return 0; }
+void gpu_ink2_test_refuse_alloc(int mode) { (void)mode; }
 bool gpu_ink2_reserve_msg(gpu_ink2 *h, int T, int H, int r) { (void)h; (void)T; (void)H; (void)r; return false; }
 bool gpu_ink2_test_kv_store_q8(gpu_ink2 *h, const float *x, int T, int C, int R, int s0, unsigned char *ring_out) {
     (void)h; (void)x; (void)T; (void)C; (void)R; (void)s0; (void)ring_out; return false;

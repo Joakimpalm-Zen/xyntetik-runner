@@ -520,6 +520,18 @@ int main(int argc, char **argv) {
         CHECK(bad == 0 && cap == 16384, "(q) R4.48.47.3: the name index over 5000 slots, dropped after 1500 and rebuilt: "
               "%d lookups wrong (want 0), capacity %d (want 16384)", bad, cap);
     }
+    // R4.48.53.1: the CUDA route's kept device memory, both figures pinned against their hand-computed bytes, and this
+    // build's against its platform's (Linux 256 MiB; Windows, and any other platform, 512 MiB)
+    CHECK(INKLING2_CUDA_KEPT_LINUX == 268435456u && INKLING2_CUDA_KEPT_WINDOWS == 536870912u,
+          "(p) R4.48.53.1: the CUDA route keeps %zu bytes on Linux (want 268435456, 256 MiB) and %zu on Windows (want "
+          "536870912, 512 MiB)", (size_t)INKLING2_CUDA_KEPT_LINUX, (size_t)INKLING2_CUDA_KEPT_WINDOWS);
+#if defined(__linux__)
+    const size_t kept_want = 268435456u;
+#else
+    const size_t kept_want = 536870912u;
+#endif
+    CHECK(model_inkling2_cuda_kept() == kept_want, "(p) R4.48.53.1: this build keeps %zu bytes (want %zu, its platform's)",
+          model_inkling2_cuda_kept(), kept_want);
     ink2_set_threads(1);
     printf(fails ? "FAIL %d\n" : "PASS\n", fails);
     return fails ? 1 : 0;

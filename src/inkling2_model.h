@@ -50,6 +50,12 @@ uint64_t model_inkling2_dev_slot_bytes(const ink2_shape *s, int n_ctx, int max_c
 // The same layout's bytes as asked of the driver, before its rounding: what the slot's own count holds (gpu_ink2_kv_bytes)
 uint64_t model_inkling2_dev_slot_alloc_bytes(const ink2_shape *s, int n_ctx, int max_chunk, int kind, bool attn_dev,
                                              int hist_rows, bool step);
+// R4.48.53.1: the device memory the CUDA route's fit leaves free beyond every term it counts, by platform: on Linux the
+// driver never moves a process's plain device allocations, so the route keeps less; on Windows its driver can move a
+// process's device memory to shared memory, so the route keeps more. model_inkling2_cuda_kept: this build's figure
+#define INKLING2_CUDA_KEPT_LINUX   ((size_t)256 << 20)
+#define INKLING2_CUDA_KEPT_WINDOWS ((size_t)512 << 20)
+size_t model_inkling2_cuda_kept(void);
 // R4.48.9: whether this instance's forward runs on CUDA (false: the CPU engine).
 bool   model_inkling2_cuda(const model_t *m);
 // R4.48.41: the expert stacks on the host on the CUDA route, and in *total the file's stacks; -1 when not on CUDA

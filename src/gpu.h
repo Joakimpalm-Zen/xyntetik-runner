@@ -816,6 +816,8 @@ bool       gpu_ink2_test_rms_rows(gpu_ink2 *h, const float *x, const float *wt, 
 // TEST-ONLY (R4.48.47 stages B, C): an NVFP4 / IQ3_XXS segmented product through the expert tile and the decode body
 // R4.48.47.4: whether device tensor i's rows start at an even address (an IQ4_NL block's scale is a 2-byte load)
 bool       gpu_ink2_even(const gpu_ink2 *h, int i);
+// R4.48.33: whether NVFP4 device tensor i's decode body can read it (4-aligned, or the shipped byte kernel present)
+bool       gpu_ink2_nvfp4_words_ok(const gpu_ink2 *h, int i);
 // R4.48.47.4: device tensor i's memory released at load (its index stays, holding nothing)
 void       gpu_ink2_release_view(gpu_ink2 *h, int i);
 // TEST-ONLY (R4.48.47.4): the next puts' rows off bytes past their allocation's start
@@ -882,6 +884,8 @@ int        gpu_ink2_reserved_caps(gpu_ink2 *h, size_t *caps, int max);
 // R4.48.54: TEST-ONLY, how many buffers the Inkling handles have allocated or grown so far (every handle, the process's
 // count): a route whose buffers are all reserved at load allocates none in a forward
 unsigned long gpu_ink2_test_grow_count(void);
+// R4.48.53.1 TEST-ONLY: from now on refuse the route's device allocations (1), or every buffer check as one (2); 0 off
+void gpu_ink2_test_refuse_alloc(int mode);
 // TEST-ONLY (R4.48.8.5): k_ink2_kv_store_q8 over [T][C] floats into a zeroed q8 ring of R rows from row s0; the ring back
 bool       gpu_ink2_test_kv_store_q8(gpu_ink2 *h, const float *x, int T, int C, int R, int s0, unsigned char *ring_out);
 size_t     gpu_ink2_kv_bytes(const gpu_ink2_kv *kv);

@@ -40,7 +40,8 @@ uploads nothing. Every buffer the route uses is reserved at load, at the chunk
 `-b` (the products', experts', router's, attention's, block's and the loop
 message step's), so a forward allocates nothing and the fit counts all of it.
 It prints the weights, buffers, small tensors, every slot's
-K/V rings and histories, the 512 MiB kept, and a `non-weight` line in exact
+K/V rings and histories, the memory kept free (256 MiB on Linux, 512 MiB on
+Windows), and a `non-weight` line in exact
 bytes. The verdict is `FITS`, `FITS WITH --kv q8` or `DOES NOT FIT`.
 
 `--kv q8` stores q8 rings on the device too (`k_ink2_attn_q8`,
@@ -190,6 +191,7 @@ prove that a missing factor, declined path or device failure is detected.
 | `RUNNER_INKLING2_CUDA_TEST_MSG_FAIL` | Fail the indexed message-step call. |
 | `RUNNER_INKLING2_CUDA_TEST_STEP_FAIL` | Fail the indexed resident-step attempt. |
 | `RUNNER_INKLING2_CUDA_TEST_ODD_IQ4NL=1` | Put each IQ4_NL tensor's device rows one byte off an even address: the load leaves those views on the host, says so once, and runs them there (`tests/test_inkling2_iq4nl_align.py`). |
+| `RUNNER_INKLING2_CUDA_TEST_ALLOC_FAIL` | From the process's first forward on (every instance has loaded by then), `1` refuses every device allocation the route asks for, as a driver with no memory left would; `2` refuses every buffer check as such an allocation too. Each refusal is said on stderr (`tests/test_inkling2_kept.py`). |
 | `RUNNER_INKLING2_TEST_FWD_FAIL` | Refuse an instance's indexed forward (from 0) on any route, CPU too, as an allocation failure would: not a device failure, so no surface may report one (`tests/test_inkling2_device_fail.py`, `tests/test_inkling2_fast.c` (o)). |
 | `RUNNER_INKLING2_CUDA_TEST_NO_EXP=1` | Keep the per-product expert-body path. |
 | `RUNNER_INKLING2_CUDA_TEST_NO_ATTN=1` | Keep the attention core and rings on the host. |

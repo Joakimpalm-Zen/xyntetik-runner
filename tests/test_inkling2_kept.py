@@ -1,0 +1,201 @@
+"""R4.48.53.1: the device memory the Inkling CUDA route keeps free beyond every term its fit counts, on a CUDA host.
+
+Linux keeps 256 MiB: its driver never moves a process's plain device allocations, so what the route holds once loaded
+stays its own. Windows keeps 512 MiB: its driver can move a process's device memory to shared memory.
+tests/test_inkling2_fast.c (p) pins both figures on every platform make test runs on. Here the three places a user
+reads the figure print the one the build used, read from the build and never written into a string: --info fit's
+`dev kept` line, the load line, and the sentence when nothing fits. The fit's own threshold moves with it: the whole
+placement fits at exactly its terms with the kept figure, and one byte under it does not.
+"""
+
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from inkling2_tiny import _kvs, _tensors, _write  # noqa: E402
+
+CTX = 512
+# the figure by hand: 256 MiB and 512 MiB in bytes
+KEPT = 268435456 if sys.platform.startswith("linux") else 536870912
+
+
+@pytest.fixture(scope="module")
+def tiny(tmp_path_factory):
+    d = tmp_path_factory.mktemp("ink2kept")
+    return _write(d / "tiny.gguf", _kvs(), _tensors())
+
+
+def _env(**extra):
+    e = dict(os.environ, RUNNER_INKLING2_CUDA="1")
+    e.pop("RUNNER_INKLING2_ROUTE", None)
+    for k in ("RUNNER_INKLING2_CUDA_TEST_FREE", "RUNNER_INKLING2_CUDA_TEST_PLACEMENT",
+              "RUNNER_INKLING2_CUDA_TEST_HOST_VIEWS", "RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV"):
+        e.pop(k, None)
+    e.update({k: v for k, v in extra.items() if v is not None})
+    return e
+
+
+def _fit(runner_bin, model, free=None):
+    out = subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "auto", "-c", str(CTX), "-b", "16", "--kv", "q8",
+                          "--info", "fit"], capture_output=True, encoding="utf-8", errors="replace",
+                         env=_env(RUNNER_INKLING2_CUDA_TEST_FREE=None if free is None else str(free)), timeout=600).stdout
+    if "CUDA route:" not in out:
+        pytest.skip("no CUDA device here: the device fit is a CUDA host's")
+    f = {}
+    for k in ("dev weights", "dev small", "dev slots", "dev kept"):
+        m = re.search(re.escape(k) + r"\s+[0-9.]+ GiB \((\d+) bytes", out)
+        assert m, (k, out)
+        f[k] = int(m.group(1))
+    f["whole"] = "CUDA route: every weight on the device" in out
+    m = re.search(r"; (\d+) expert stacks on the host by the ladder", out)
+    f["ladder"] = int(m.group(1)) if m else 0
+    return f, out
+
+
+def _load(runner_bin, model, free=None):
+    return subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "auto", "-c", str(CTX), "-b", "16", "--kv", "q8",
+                           "-p", "hello", "-n", "1", "--temp", "0"], capture_output=True, encoding="utf-8",
+                          errors="replace", env=_env(RUNNER_INKLING2_CUDA_TEST_FREE=None if free is None else str(free)),
+                          timeout=600)
+
+
+def test_info_fit_keeps_the_platforms_figure_and_its_threshold_moves_with_it(runner_bin, tiny):
+    f, out = _fit(runner_bin, tiny)
+    assert f["dev kept"] == KEPT, out
+    assert re.search(r"dev kept\s+0\.25 GiB \(268435456 bytes" if KEPT == 268435456 else
+                     r"dev kept\s+0\.50 GiB \(536870912 bytes", out), out
+    assert f["whole"], out
+    base = f["dev weights"] + f["dev small"] + f["dev slots"] + KEPT
+    at, out_at = _fit(runner_bin, tiny, free=base)
+    assert at["whole"] and at["ladder"] == 0, out_at
+    under, out_under = _fit(runner_bin, tiny, free=base - 1)
+    assert under["ladder"] == 1, out_under
+
+
+def test_the_load_line_says_what_it_kept(runner_bin, tiny):
+    r = _load(runner_bin, tiny)
+    if "inkling2_loop: the weights on CUDA" not in r.stderr:
+        pytest.skip("no CUDA device here")
+    assert r.returncode == 0, r.stderr[-2000:]
+    m = re.search(r"inkling2_loop: the weights on CUDA .*; (\d+) MiB of the device kept free", r.stderr)
+    assert m and int(m.group(1)) * 1048576 == KEPT, r.stderr[-2000:]
+
+
+def test_the_sentence_when_nothing_fits_reads_the_figure(runner_bin, tiny):
+    f, _ = _fit(runner_bin, tiny)   # skips on a host with no CUDA device
+    r = _load(runner_bin, tiny, free=1)
+    assert r.returncode == 0, r.stderr[-2000:]
+    m = re.search(r"do not fit the [0-9.]+ GB free on .* with ([0-9.]+) GB kept\), not with its expert stacks", r.stderr)
+    assert m and m.group(1) == f"{KEPT / 1e9:.2f}", r.stderr[-2000:]
+    assert "running on the CPU" in r.stderr, r.stderr[-2000:]
+
+
+# ---- the owner's condition, on the tiny file: once loaded, the route asks the driver for nothing more ----
+#
+# L1: every device allocation the route asks for after the load is refused (TEST-ONLY
+# RUNNER_INKLING2_CUDA_TEST_ALLOC_FAIL=1, armed at the first forward). A server of two slots then serves a prompt and
+# its decode, a long generation on one slot with a request on the other beside it, and a rewind (a prompt sharing the
+# first one's start): every answer equals the same run's without the refusal, byte for byte, and no allocation was
+# asked for. On the default route (the resident prompt and decode step) and on the per-product route (TEST-ONLY
+# NO_STEP and NO_PROMPT_DEV), whose products check their buffers at every call.
+# L3: every buffer check refused as an allocation (=2) on the per-product route: the request fails as a device
+# failure, the server stays up and answers the next request (that slot then refuses as a device failure: the existing
+# rule, tests/test_inkling2_device_fail.py), and the process never exits.
+
+import json  # noqa: E402
+import threading  # noqa: E402
+import urllib.error  # noqa: E402
+import urllib.request  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "conformance"))
+from harness import RunnerServer  # noqa: E402
+
+BASE = " ".join(["the quick brown fox jumps over the lazy dog"] * 4)   # byte tokens: 179 of them
+PER_PRODUCT = {"RUNNER_INKLING2_CUDA_TEST_NO_STEP": "1", "RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV": "1"}
+REFUSED = "TEST-ONLY: inkling2_loop: a device allocation of"
+
+
+def _post(srv, body):
+    req = urllib.request.Request(srv.base_url + "/v1/completions", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+def _answer(code, body):
+    if code != 200:
+        return (code, body.get("error", {}).get("code"))
+    c = body["choices"][0]
+    return (code, c["text"], c["finish_reason"], body["usage"]["completion_tokens"])
+
+
+def _reuse(body):   # how the slot arrived at the prompt (MANUAL: runner_telemetry.prompt_reuse)
+    return body.get("runner_telemetry", {}).get("prompt_reuse")
+
+
+# the slot held a history and the prompt left it after its first token: the slot's rewind ran (whichever way its cache
+# takes it: rows kept, or a ring or fold reset)
+NOT_A_REWIND = (None, "none", "extended", "mismatch")
+
+
+def _scenario(runner_bin, model, extra_env, log):
+    out = {}
+    with RunnerServer(str(runner_bin), str(model), ctx=CTX, parallel=2, env=_env(**extra_env), log_path=str(log),
+                      extra_args=["--gpu", "auto", "-t", "2", "-b", "16", "--kv", "q8"]) as srv:
+        code, a = _post(srv, {"prompt": BASE + " one", "max_tokens": 8, "temperature": 0})
+        out["prompt and decode"] = _answer(code, a)
+        long_res = {}
+        th = threading.Thread(target=lambda: long_res.update(r=_post(srv, {"prompt": BASE + " two", "max_tokens": 200,
+                                                                          "temperature": 0, "ignore_eos": True})))
+        th.start()
+        code, b = _post(srv, {"prompt": BASE + " three", "max_tokens": 8, "temperature": 0})
+        th.join()
+        out["the other slot"] = _answer(code, b)
+        out["long generation"] = _answer(*long_res["r"])
+        code, r = _post(srv, {"prompt": BASE + " four", "max_tokens": 8, "temperature": 0})
+        out["rewind"] = _answer(code, r)
+        out["rewind reuse"] = _reuse(r) if code == 200 else None
+        with urllib.request.urlopen(srv.base_url + "/health", timeout=30) as h:
+            out["health"] = h.status
+        out["alive"] = srv.proc.poll() is None
+    return out, Path(log).read_text(errors="replace")
+
+
+@pytest.mark.parametrize("route", ["default", "per-product"])
+def test_after_the_load_the_route_asks_for_no_device_memory(runner_bin, tiny, tmp_path, route):
+    _fit(runner_bin, tiny)   # skips on a host with no CUDA device
+    extra = PER_PRODUCT if route == "per-product" else {}
+    plain, log_p = _scenario(runner_bin, tiny, extra, tmp_path / "plain.log")
+    refused, log_r = _scenario(runner_bin, tiny, {**extra, "RUNNER_INKLING2_CUDA_TEST_ALLOC_FAIL": "1"},
+                               tmp_path / "refused.log")
+    assert "inkling2_loop: the weights on CUDA" in log_p and "inkling2_loop: the weights on CUDA" in log_r, log_r[-2000:]
+    assert all(v[0] == 200 for k, v in plain.items() if isinstance(v, tuple)), plain
+    assert plain["long generation"][3] == 200 and plain["rewind reuse"] not in NOT_A_REWIND, plain
+    assert REFUSED not in log_r, log_r[-3000:]
+    assert refused == plain, (refused, plain)
+
+
+def test_a_refused_allocation_after_the_load_fails_the_request_and_the_server_stays_up(runner_bin, tiny, tmp_path):
+    _fit(runner_bin, tiny)
+    log = tmp_path / "refuse-every.log"
+    with RunnerServer(str(runner_bin), str(tiny), ctx=CTX, parallel=1, log_path=str(log),
+                      env=_env(**PER_PRODUCT, RUNNER_INKLING2_CUDA_TEST_ALLOC_FAIL="2"),
+                      extra_args=["--gpu", "auto", "-t", "2", "-b", "16", "--kv", "q8"]) as srv:
+        code, first = _post(srv, {"prompt": BASE + " one", "max_tokens": 8, "temperature": 0})
+        code2, second = _post(srv, {"prompt": BASE + " two", "max_tokens": 8, "temperature": 0})
+        with urllib.request.urlopen(srv.base_url + "/health", timeout=30) as h:
+            health = h.status
+        alive = srv.proc.poll() is None
+    text = log.read_text(errors="replace")
+    assert REFUSED in text, text[-3000:]
+    assert code == 500 and first["error"]["code"] == "device_failed", (code, first)
+    assert code2 == 500 and second["error"]["code"] == "device_failed", (code2, second)
+    assert health == 200 and alive, text[-3000:]
