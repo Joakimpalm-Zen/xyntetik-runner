@@ -1,4 +1,9 @@
 // Tray controller core — see tray.h. Portable C; no GUI includes here.
+// glibc declares POSIX_SPAWN_SETSID (tray_ensure_running) only under _GNU_SOURCE, which -std=gnu11 alone does not
+// define: without it the spawned tray stayed in the terminal's session and died of SIGHUP with the run that raised it
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "tray.h"
 #include "compat.h"
 #include "instances.h"
@@ -32,6 +37,10 @@ typedef SOCKET sock_t;
 #include <sys/wait.h>
 #include <unistd.h>
 extern char **environ;
+#if defined(__linux__) && !defined(POSIX_SPAWN_SETSID)
+// loud, not compiled out: without the flag a tray raised from a terminal shares its session and dies with it
+#error "POSIX_SPAWN_SETSID is not declared (glibc needs _GNU_SOURCE, defined above): the tray would die with its terminal"
+#endif
 typedef int sock_t;
 #define INVALID_SOCKET (-1)
 #define sock_close close
