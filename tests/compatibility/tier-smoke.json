@@ -5671,6 +5671,20 @@
         }
       },
       "request": {}
+    },
+    "inkling-2-mini-selective-q6_k-expnvfp4-mix": {
+      "n_predict": 600,
+      "ctx": 1024,
+      "request": {
+        "enable_thinking": false,
+        "reasoning_effort": "none"
+      },
+      "pins": {},
+      "backend_env": {
+        "cuda": {
+          "RUNNER_INKLING2_CUDA": "1"
+        }
+      }
     }
   }
 }
