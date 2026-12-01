@@ -13985,10 +13985,14 @@ bool gpu_ink2_test_seg_misaligned(gpu_ink2 *h, const void *w, int n_in, int n_ou
     free(ex);
     return ok;
 }
+// TEST-ONLY (R4.48.47.4): whether the sized expert body tiles a stack of this type, with or without per-expert factors
+bool gpu_ink2_test_tiles(const gpu_ink2 *h, int type, bool scaled) {
+    return h && type >= 0 && type < KT_N && ink2_segt_fn_f(h, type, scaled) != NULL;
+}
 bool gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_out, int E, const float *esc,
                         const int *cnt, const float *x, float *y_tile, float *y_ref, long *tile_cols) {
-    const int bk = type == T_NVFP4 ? 64 : 256;
-    const CUfunction tf = !h ? NULL : type == T_NVFP4 ? h->mvsegt_nvfp4 : type == T_IQ3_XXS ? h->mvsegt_iq3_xxs : NULL;
+    const int bk = type == T_NVFP4 ? 64 : type == T_IQ4_NL ? 32 : 256;
+    const CUfunction tf = !h ? NULL : ink2_segt_fn_f(h, type, esc != NULL);   // R4.48.47.4: the sized body's tile
     if (!tf || !h->mvseg[type] || (esc && type != T_NVFP4) || n_in <= 0 || n_in % bk || n_out <= 0 || E <= 0 || !w ||
         !cnt || !x || !y_tile || !y_ref)
         return false;
@@ -13999,7 +14003,7 @@ bool gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_ou
         ntile += (cnt[e] + 15) / 16;
     }
     if (ncol <= 0) return false;
-    const size_t rb = (size_t)n_in / (size_t)bk * (type == T_NVFP4 ? 36 : 98), wn = (size_t)E * n_out * rb;
+    const size_t rb = (size_t)n_in / (size_t)bk * (type == T_NVFP4 ? 36 : type == T_IQ4_NL ? 18 : 98), wn = (size_t)E * n_out * rb;
     const size_t fb = sizeof(float), fi = sizeof(int);
     int *ex = malloc(fi * (size_t)ncol), *tl = malloc(fi * 3 * (size_t)ntile);
     if (!ex || !tl) { free(ex); free(tl); return false; }

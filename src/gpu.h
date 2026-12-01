@@ -814,6 +814,8 @@ bool       gpu_ink2_test_pexpf(gpu_ink2 *h, const float *x, float *y, int n);
 // store, the residual add and the softcap
 bool       gpu_ink2_test_rms_rows(gpu_ink2 *h, const float *x, const float *wt, float *y, int n_rows, int H, float eps);
 // TEST-ONLY (R4.48.47 stages B, C): an NVFP4 / IQ3_XXS segmented product through the expert tile and the decode body
+// TEST-ONLY (R4.48.47.4): whether the sized expert body tiles a stack of this type, scaled or not
+bool       gpu_ink2_test_tiles(const gpu_ink2 *h, int type, bool scaled);
 bool       gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_out, int E, const float *esc,
                               const int *cnt, const float *x, float *y_tile, float *y_ref, long *tile_cols);
 // TEST-ONLY (R4.48.33): an NVFP4 segmented product with the stack's address off a 4-byte boundary by off (1..3)
