@@ -296,6 +296,34 @@ Around the matvec:
   - Gates: `test-nvfp4-segt` (the order, on the host) and `test-inkling2-cuda`
     (x1), (x2), (ae), (k) and (ai) (each tile against the decode kernel, and
     the expert body, on a CUDA host).
+- **Inkling 2 Mini's resident prompt (R4.48.47 stage A).** On the Inkling CUDA
+  route a prompt chunk of two or more positions runs as one program on the
+  device: the resident decode step's program at T positions, each core at its
+  own T (the block core, the message core, the router and the T > 1 expert
+  body with the tiles above), the norms, the post convolutions and the adds
+  over T rows. The depth reads run `k_ink2_depth_attn` over a pack of the
+  listed normed states (2-D device copies); no kernel is added.
+  - Every row is today's prompt route's bit for bit, the head's included (a
+    keep-all prompt's head runs in pieces of 16 columns, each column its own
+    product), and so is a decode after it.
+  - Its program is fitted after the weights: the widest that fits beside every
+    weight (the chunk's width, then halved down to 64), else today's route; a
+    wider chunk runs in pieces as equal as they come. `--info fit`'s
+    `dev prompt` line and the load line name the width.
+  - It keeps today's route for a chunk of one position (the resident step's or
+    the per-op route's), an adapter or a test observer, a file whose expert
+    stacks stay on the host, a head or loop gate not on the device, act8
+    gates, a router not in F32, the expert factor left out (TEST-ONLY), a
+    convolution of one tap, and TEST-ONLY
+    `RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1`.
+  - Measured on the 16 GB file (A0) on a 16 GB sm_120 GPU, a 512-token prompt:
+    201 against 136 tokens a second, 4.95 against 7.34 ms a prompt token, the
+    GPU idle 0.03 ms a prompt token against 2.28. It does not reach the line
+    this work aims at (2.5x, 4.48 ms a prompt token): the prompt is now bound
+    by the GPU's own work. Rows also checked equal on a 96K community file.
+  - Gates, on a CUDA host: `test-inkling2-cuda` (an) to (as) and
+    tests/test_inkling2_prompt_dev.py (the fit, the weights-first rule, the
+    session image).
 - **Inkling 2 Mini's dense products (R4.48.39).** On the Inkling CUDA route, a
   dense product in Q8_0, Q4_K, Q5_K or Q6_K (attention's projections, the loop
   gates, the head) runs the house's decode GEMV (`k_gemv_q8_0`, `k_gemv_q4_K`,
