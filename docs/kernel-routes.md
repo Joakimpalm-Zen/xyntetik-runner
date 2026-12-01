@@ -405,6 +405,12 @@ Around the matvec:
   - IQ4_XS: `k_mvseg_iq4_xs` (the segmented twin of the house's GEMV
     `k_gemv_iq4_xs`) and `k_mvseg_iq4_xs_s` scaled. A dense IQ4_XS product
     runs that GEMV and its twins `k_gemvb_iq4_xs_x4` / `x8` / `x16`.
+  - Q4_K and Q5_0 stacks, unscaled only: `k_mvseg_q4_K` (the segmented twin
+    of the house's GEMV `k_gemv_q4_K`) and `k_mvseg_q5_0` (the segmented twin
+    of `k_mv_q5_0`, a lane a 32-value block). No kernel of either type takes
+    factors, so a scaled Q4_K or Q5_0 stack stays on the host. A dense Q5_0
+    product runs `k_mv_q5_0` a column at a time; a dense Q4_K product keeps
+    its GEMV and twins.
   - **Measured** on a 16 GB sm_120 desktop card, decoding a re-rounded
     community file at 64K (5 paired runs): `k_mvseg_iq3_xxs_s` 195 GB/s,
     `k_mvseg_iq3_s_s` 201, `k_mvseg_iq4_xs` 331 and `k_mvseg_iq4_nl` 152,

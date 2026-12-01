@@ -13024,6 +13024,9 @@ gpu_ink2 *gpu_ink2_bind(void) {
         { T_IQ3_XXS, "k_mv_iq3_xxs" }, { T_IQ3_S, "k_mv_iq3_s" },   // R4.48.39 stage 2: IQ3_S
         { T_IQ4_NL, "k_mv_iq4_nl" },   // R4.48.39 stage 2: IQ4_NL
         { T_IQ4_XS, "k_gemv_iq4_xs" },   // R4.48.39 stage 2: IQ4_XS, its decode GEMV (the stacks' per-expert reference)
+        // R4.48.39 stage 2, experts (4) and (5): Q4_K its decode GEMV (dense Q4_K keeps mvd, the same kernel), Q5_0 its
+        // lane-dense batch-1 kernel (a dense Q5_0 product runs on the device too)
+        { T_Q4_K, "k_gemv_q4_K" }, { T_Q5_0, "k_mv_q5_0" },
     };
     for (size_t k = 0; k < sizeof mv / sizeof *mv; k++)
         if (cu.ModuleGetFunction(&h->mv[mv[k].type], h->mod, mv[k].name) != 0) h->mv[mv[k].type] = NULL;
@@ -13049,6 +13052,7 @@ gpu_ink2 *gpu_ink2_bind(void) {
         { T_F32, "k_mvseg_f32" }, { T_BF16, "k_mvseg_bf16" }, { T_Q8_0, "k_mvseg_q8_0" }, { T_NVFP4, "k_mvseg_nvfp4" },
         { T_IQ3_XXS, "k_mvseg_iq3_xxs" }, { T_IQ3_S, "k_mvseg_iq3_s" }, { T_IQ4_NL, "k_mvseg_iq4_nl" },
         { T_IQ4_XS, "k_mvseg_iq4_xs" },
+        { T_Q4_K, "k_mvseg_q4_K" }, { T_Q5_0, "k_mvseg_q5_0" },   // R4.48.39 stage 2, experts (4) and (5): unscaled only
     };
     for (size_t k = 0; k < sizeof ms / sizeof *ms; k++)
         if (cu.ModuleGetFunction(&h->mvseg[ms[k].type], h->mod, ms[k].name) != 0) h->mvseg[ms[k].type] = NULL;
@@ -13229,7 +13233,7 @@ static bool ink2_mv_cols_xs2(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_of
         return ok;
     }
     unsigned rpb = 4, block = 128;
-    if (type == T_NVFP4 || type == T_IQ4_NL) { rpb = 8; block = 256; }   // a lane a block, the column staged
+    if (type == T_NVFP4 || type == T_IQ4_NL || type == T_Q5_0) { rpb = 8; block = 256; }   // a lane a block, the column staged
     else if (type == T_IQ3_XXS || type == T_IQ3_S) rpb = 8;   // IQ_LANE_MV1: 4 warps of IQ_ROWS rows
     bool ok = true;
     for (int t = 0; ok && t < n; t++) {
@@ -13281,7 +13285,7 @@ bool gpu_ink2_lin(gpu_ink2 *h, int i, int type, size_t row_bytes, int64_t row0, 
 static bool ink2_mvseg(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int jb, int nc, CUdeviceptr x,
                        int xcs, CUdeviceptr y, int ycs, CUdeviceptr d_ex, uint64_t w_es, CUdeviceptr esc) {
     unsigned rpb = 4, block = 128;
-    if (type == T_NVFP4 || type == T_IQ4_NL) { rpb = 8; block = 256; }   // a lane a block, the column staged
+    if (type == T_NVFP4 || type == T_IQ4_NL || type == T_Q5_0) { rpb = 8; block = 256; }   // a lane a block, the column staged
     else if (type == T_IQ3_XXS || type == T_IQ3_S) rpb = 8;   // IQ_LANE_MV1: 4 warps of IQ_ROWS rows
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
     // R4.48.39 stage 2, experts (1): a scaled stack of a type whose mvseg takes no factor runs its _s twin (the same
