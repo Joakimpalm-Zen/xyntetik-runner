@@ -10800,7 +10800,31 @@
         "backend": "cpu"
       },
       "backends": {
-        "cpu": null,
+        "cpu": {
+          "kind": "gate",
+          "runner_version": "1.23.0",
+          "date": "2026-12-01",
+          "device_class": "linux-x86_64-cuda",
+          "result": "pass",
+          "commit": "13df766032f9f1f51cbea877d89eefb8874ef737",
+          "caps": {
+            "version": "1.23.0",
+            "os": "linux",
+            "arch": "x86_64",
+            "cpu_cores": 24,
+            "gpu_backend": "cuda",
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
+          },
+          "output_sha256": "fe50eaa7d85e32c5d3c1243f0e14e5b1a577f6b55bb246aaade90ac2294b0b26",
+          "ran": "runner -m Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf --serve -c 1024 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
+          "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cpu.txt",
+          "build": {
+            "binary_sha256": "6c6c090bc16e3a2e31ee2bc92f7edea9de0354de3e6643c6632ffddab353311a",
+            "compiler": "13.3.0",
+            "commit": "13df766032f9f1f51cbea877d89eefb8874ef737",
+            "dirty": false
+          }
+        },
         "cuda": null,
         "metal": {
           "kind": "limit",
