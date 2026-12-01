@@ -5820,6 +5820,7 @@ extern "C" __global__ void k_mvseg_nvfp4(MVSEG_PARAMS, const float *esc) {
 // __syncthreads. The expert's factor in the tail (nv_tail: the product, then the bias, each rounded once).
 // k_mvseg_nvfp4 above is left as it is: the prompt's tile, the bounded twin and the resident step keep its order.
 #include "nvfp4_lane.h"
+#include "nvfp4_segt.h"   // nvt_leaf / nvt_fold: the warp sum's tree folded by one thread
 extern "C" __global__ void k_mvseg_nvfp4_a2(MVSEG_PARAMS, const float *esc) {
     MVSEG_HEAD;
     const float scale = esc ? esc[ex[j0 + (int)blockIdx.y]] : 1.0f;
@@ -5938,65 +5939,66 @@ extern "C" __global__ void k_mvseg_nvfp4_a2_n(MVSEG_PARAMS, const float *esc, co
             if (lane == 0) (y_)[(ulong64)c * (ys_) + row] = nv_tail(v_, (scale_), a.has_bias, a.has_bias ? bias[row] : 0.0f); \
         }                                                                                                           \
     }
-// The expert tile's body: NVA2_TR rows a warp. A lane decodes its 8 weights of each of the warp's rows once a pass, then
-// loads each live column's 8 activations once and applies them to every row, so x is read once per NVA2_TR rows
-// (NVA2_COLS_BODY reads it once a row). Every (row, column) is still summed exactly as the GEMV sums it: per pass
-// s = fmaf(d, nv_dot8(w, x), s), then one warp sum and the tail. A row past n_out is computed on zeros and not
-// written; the warp sums stay uniform across the warp. 8 warps a 256-thread block: 8 * NVA2_TR rows a block.
-#define NVA2_TR 4
-#define NVA2_TILE_BODY(x_, xs_, cnt_, y_, ys_, scale_)                                                              \
-    const unsigned lane = threadIdx.x & 31;                                                                         \
-    const unsigned row0 = (blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5)) * NVA2_TR;                          \
-    if (row0 >= (unsigned)a.n_out) return;                                                                          \
-    const int nb_ = a.n_in / 64;                                                                                    \
-    nv_lane_t m_;                                                                                                   \
-    nv_lane_map(NV_MAP_A2, (int)lane, &m_);                                                                         \
-    float s_[NVA2_TR][16];                                                                                          \
+// The expert tile's body, ONE THREAD A ROW (R4.48.33 stage 2, redesign 2; the shape of R4.48.47's re-blocked tile).
+// A thread holds its row's 32 lane partials of the GEMV's order for NVA2_TC columns. Pass by pass it adds each lane's
+// slice (s = fmaf(d, nv_dot8(w, x), s), w and x as nv_lane_w and the lane map give them; a lane past the row's end
+// skips the pass, as an idle lane does), then folds the 32 partials in the warp sum's tree (nvt_fold in nvt_leaf's
+// post-order), so every (row, column) is the GEMV's bit for bit. The block's NVA2_TC columns of x are staged in
+// shared memory once; the 32 threads of a warp (32 rows) read the same element, a broadcast. 128 rows a 128-thread
+// block; blockIdx.z the column group (columns NVA2_TC z ..); NVA2_TC * n_in floats of dynamic shared memory.
+#define NVA2_TC 2
+#define NVA2_ROW_TILE_BODY(x_, xs_, cnt_, y_, ys_, scale_)                                                          \
+    extern __shared__ float xsh_[];                                                                                 \
+    const int cg_ = (int)blockIdx.z * NVA2_TC;                                                                      \
+    const int nc_ = (cnt_) - cg_ < NVA2_TC ? (cnt_) - cg_ : NVA2_TC;                                                \
+    if (nc_ <= 0) return;                                                                                           \
+    const int nin_ = a.n_in, nb_ = nin_ / 64;                                                                       \
+    for (int i_ = (int)threadIdx.x; i_ < nc_ * nin_; i_ += (int)blockDim.x) {                                       \
+        const int c_ = i_ / nin_;                                                                                   \
+        xsh_[i_] = (x_)[(ulong64)(cg_ + c_) * (xs_) + (i_ - c_ * nin_)];                                            \
+    }                                                                                                               \
+    __syncthreads();                                                                                                \
+    const unsigned row = blockIdx.x * blockDim.x + threadIdx.x;                                                     \
+    if (row >= (unsigned)a.n_out) return;                                                                           \
+    const uchar *rw_ = wb + a.w_off + (ulong64)row * nb_ * 36;                                                      \
+    float s_[32][NVA2_TC];                                                                                          \
     _Pragma("unroll")                                                                                               \
-    for (int r = 0; r < NVA2_TR; r++) {                                                                             \
+    for (int l = 0; l < 32; l++) {                                                                                  \
         _Pragma("unroll")                                                                                           \
-        for (int c = 0; c < 16; c++) s_[r][c] = 0.0f;                                                               \
+        for (int c = 0; c < NVA2_TC; c++) s_[l][c] = 0.0f;                                                          \
     }                                                                                                               \
     for (int b0 = 0; b0 < nb_; b0 += 4) {                                                                           \
-        const int b = b0 + m_.blk;                                                                                  \
-        if (b < nb_) {                                                                                              \
-            float w[NVA2_TR][8], d[NVA2_TR];                                                                        \
-            _Pragma("unroll")                                                                                       \
-            for (int r = 0; r < NVA2_TR; r++) {                                                                     \
-                if (row0 + r < (unsigned)a.n_out) {                                                                 \
-                    const uchar *bp = wb + a.w_off + ((ulong64)(row0 + r) * nb_ + b) * 36;                          \
-                    nv_lane_w(NV_MAP_A2, (int)lane, bp, w[r]);                                                      \
-                    d[r] = nv_ue4m3(bp[m_.sub]);                                                                    \
-                } else {                                                                                            \
-                    _Pragma("unroll")                                                                               \
-                    for (int j = 0; j < 8; j++) w[r][j] = 0.0f;                                                     \
-                    d[r] = 0.0f;                                                                                    \
-                }                                                                                                   \
-            }                                                                                                       \
-            _Pragma("unroll")                                                                                       \
-            for (int c = 0; c < 16; c++) {                                                                          \
-                if (c < (cnt_)) {                                                                                   \
-                    const float *xb = (x_) + (ulong64)c * (xs_) + (ulong64)b * 64;                                  \
-                    const float4 xa = *(const float4 *)(xb + m_.x0), xc = *(const float4 *)(xb + m_.x1);            \
-                    float xv[8];                                                                                    \
-                    xv[0] = xa.x; xv[1] = xa.y; xv[2] = xa.z; xv[3] = xa.w;                                         \
-                    xv[4] = xc.x; xv[5] = xc.y; xv[6] = xc.z; xv[7] = xc.w;                                         \
-                    _Pragma("unroll")                                                                               \
-                    for (int r = 0; r < NVA2_TR; r++) s_[r][c] = fmaf(d[r], nv_dot8(w[r], xv), s_[r][c]);          \
+        _Pragma("unroll")                                                                                           \
+        for (int l = 0; l < 32; l++) {                                                                              \
+            const int b = b0 + (l >> 3);                                                                            \
+            if (b < nb_) {                                                                                          \
+                nv_lane_t m_;                                                                                       \
+                nv_lane_map(NV_MAP_A2, l, &m_);                                                                     \
+                const uchar *bp = rw_ + (ulong64)b * 36;                                                            \
+                float w[8];                                                                                         \
+                nv_lane_w(NV_MAP_A2, l, bp, w);                                                                     \
+                const float d = nv_ue4m3(bp[m_.sub]);                                                               \
+                _Pragma("unroll")                                                                                   \
+                for (int c = 0; c < NVA2_TC; c++) {                                                                 \
+                    if (c < nc_) {                                                                                  \
+                        const float *xb = xsh_ + c * nin_ + b * 64;                                                 \
+                        const float4 xa = *(const float4 *)(xb + m_.x0), xc = *(const float4 *)(xb + m_.x1);        \
+                        float xv[8];                                                                                \
+                        xv[0] = xa.x; xv[1] = xa.y; xv[2] = xa.z; xv[3] = xa.w;                                     \
+                        xv[4] = xc.x; xv[5] = xc.y; xv[6] = xc.z; xv[7] = xc.w;                                     \
+                        s_[l][c] = fmaf(d, nv_dot8(w, xv), s_[l][c]);                                               \
+                    }                                                                                               \
                 }                                                                                                   \
             }                                                                                                       \
         }                                                                                                           \
     }                                                                                                               \
     _Pragma("unroll")                                                                                               \
-    for (int r = 0; r < NVA2_TR; r++) {                                                                             \
-        const unsigned row = row0 + r;                                                                              \
-        _Pragma("unroll")                                                                                           \
-        for (int c = 0; c < 16; c++) {                                                                              \
-            if (c < (cnt_)) {                                                                                       \
-                const float v_ = warp_sum(s_[r][c]);                                                                \
-                if (lane == 0 && row < (unsigned)a.n_out)                                                           \
-                    (y_)[(ulong64)c * (ys_) + row] = nv_tail(v_, (scale_), a.has_bias, a.has_bias ? bias[row] : 0.0f); \
-            }                                                                                                       \
+    for (int c = 0; c < NVA2_TC; c++) {                                                                             \
+        if (c < nc_) {                                                                                              \
+            nvt_tree t_;                                                                                            \
+            _Pragma("unroll")                                                                                       \
+            for (int j = 0; j < 32; j++) nvt_fold(&t_, j, s_[nvt_leaf(j)][c]);                                      \
+            (y_)[(ulong64)(cg_ + c) * (ys_) + row] = nv_tail(t_.root, (scale_), a.has_bias, a.has_bias ? bias[row] : 0.0f); \
         }                                                                                                           \
     }
 // a dense product's columns in tiles of 16 (blockIdx.y the tile; a.xs / a.ys the column strides): the route's mvb
@@ -6016,7 +6018,7 @@ extern "C" __global__ void k_mvsegb_nvfp4_a2(const uchar *wb, const float *x, fl
     float *yt = y + (ulong64)tl[0] * ycs;
     const int cnt = tl[1];
     const float scale = esc ? esc[tl[2]] : 1.0f;
-    NVA2_TILE_BODY(xt, xcs, cnt, yt, ycs, scale)
+    NVA2_ROW_TILE_BODY(xt, xcs, cnt, yt, ycs, scale)
 }
 // the bounded body's tile (the resident step's): the live tiles below *knd
 extern "C" __global__ void k_mvsegb_nvfp4_a2_n(const uchar *wb, const float *x, float *y, mv_args a, const float *bias,
@@ -6029,7 +6031,7 @@ extern "C" __global__ void k_mvsegb_nvfp4_a2_n(const uchar *wb, const float *x, 
     float *yt = y + (ulong64)tl[0] * ycs;
     const int cnt = tl[1];
     const float scale = esc ? esc[tl[2]] : 1.0f;
-    NVA2_TILE_BODY(xt, xcs, cnt, yt, ycs, scale)
+    NVA2_ROW_TILE_BODY(xt, xcs, cnt, yt, ycs, scale)
 }
 // R4.48.9 D1d.3a, the expert body's BOUNDED launches (the resident step's: no count read back to the host). Each
 // kernel below is its sized twin above, VERBATIM after its first lines, which read the launch's live range from device

@@ -13338,8 +13338,13 @@ static CUfunction ink2_segt_fn(const gpu_ink2 *h, int type) {
 static CUfunction ink2_segt_fn_f(const gpu_ink2 *h, int type, bool scaled) {
     return scaled && type != T_NVFP4 ? NULL : ink2_segt_fn(h, type);
 }
-// R4.48.33 stage 2: the A' expert tile's rows a 256-thread block: 8 warps of NVA2_TR (4) rows (kernels.cu)
-#define INK2_A2_TILE_ROWS 32
+// R4.48.33 stage 2: the A' expert tile (kernels.cu NVA2_ROW_TILE_BODY): one thread a row, 128 rows a 128-thread
+// block; INK2_A2_TILE_TC (kernels.cu NVA2_TC) columns a thread, so grid.z holds a tile's 16 columns in column groups;
+// that many columns of x in dynamic shared memory
+#define INK2_A2_TILE_ROWS 128
+#define INK2_A2_TILE_TC 2
+#define INK2_A2_TILE_GZ (16 / INK2_A2_TILE_TC)
+#define INK2_A2_TILE_SHMEM(n_in) ((unsigned)(INK2_A2_TILE_TC * (n_in) * sizeof(float)))
 static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
                         CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc);
 static bool ink2_mvsegb(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
@@ -13348,14 +13353,15 @@ static bool ink2_mvsegb(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
     // (the sized body only: the bounded launches, ink2_mvsegb_n, keep k_mvsegb_nvfp4_n)
     if ((type == T_NVFP4 && h->mvsegt_nvfp4) || (type == T_IQ3_XXS && h->mvsegt_iq3_xxs))
         return ink2_mvsegt(h, type, w, n_in, n_out, ntile, x, xcs, y, ycs, d_tiles, w_es, esc);
-    const unsigned rpb = INK2_A2_TILE_ROWS, block = 256;   // R4.48.33 stage 2: the A' tile (only NVFP4 reaches here)
+    const unsigned rpb = INK2_A2_TILE_ROWS, block = 128;   // R4.48.33 stage 2: the A' tile (only NVFP4 reaches here)
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
     bool ok = true;
     h->n_mvb++;
     for (int k0 = 0; ok && k0 < ntile; k0 += 65535) {
         const unsigned g = (unsigned)(ntile - k0 < 65535 ? ntile - k0 : 65535);
         void *p[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &esc };
-        ok = cu.LaunchKernel(ink2_segb_fn(h, type), ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, NULL, p, NULL) == 0;
+        ok = cu.LaunchKernel(ink2_segb_fn(h, type), ((unsigned)n_out + rpb - 1) / rpb, g, INK2_A2_TILE_GZ, block, 1, 1,
+                             INK2_A2_TILE_SHMEM(n_in), NULL, p, NULL) == 0;
     }
     return ok;
 }
@@ -13380,8 +13386,9 @@ static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
                         CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc) {
     const CUfunction f = type == T_NVFP4 ? h->mvsegt_nvfp4 : type == T_IQ3_XXS ? h->mvsegt_iq3_xxs : NULL;
     if (!f) return false;
-    // R4.48.33 stage 2: NVFP4's sized tile is the A' tile, 4 rows a warp (INK2_A2_TILE_ROWS a 256-thread block)
-    const unsigned rpb = type == T_NVFP4 ? INK2_A2_TILE_ROWS : INK2_SEGT_IQ_ROWS, block = type == T_NVFP4 ? 256 : 512;
+    // R4.48.33 stage 2: NVFP4's sized tile is the A' tile, one thread a row (INK2_A2_TILE_ROWS a block, column groups)
+    const unsigned rpb = type == T_NVFP4 ? INK2_A2_TILE_ROWS : INK2_SEGT_IQ_ROWS, block = type == T_NVFP4 ? 128 : 512;
+    const unsigned gz = type == T_NVFP4 ? INK2_A2_TILE_GZ : 1, shm = type == T_NVFP4 ? INK2_A2_TILE_SHMEM(n_in) : 0;
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
     bool ok = true;
     h->n_mvb++;
@@ -13389,7 +13396,7 @@ static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
         const unsigned g = (unsigned)(ntile - k0 < 65535 ? ntile - k0 : 65535);
         void *pn[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &esc };
         void *pi[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &h->test_segt_work };   // 0 but in a test
-        ok = cu.LaunchKernel(f, ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, NULL,
+        ok = cu.LaunchKernel(f, ((unsigned)n_out + rpb - 1) / rpb, g, gz, block, 1, 1, shm, NULL,
                              type == T_NVFP4 ? pn : pi, NULL) == 0;
     }
     return ok;
@@ -13398,13 +13405,14 @@ static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
 static bool ink2_mvsegb_n(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int ntb, CUdeviceptr x, int xcs,
                           CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc, CUdeviceptr knd) {
     if (type != T_NVFP4 || !h->mvsegb_nvfp4_n) return false;
-    const unsigned rpb = INK2_A2_TILE_ROWS, block = 256;   // R4.48.33 stage 2: the A' bounded tile
+    const unsigned rpb = INK2_A2_TILE_ROWS, block = 128;   // R4.48.33 stage 2: the A' bounded tile
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
     bool ok = true;
     for (int k0 = 0; ok && k0 < ntb; k0 += 65535) {
         const unsigned g = (unsigned)(ntb - k0 < 65535 ? ntb - k0 : 65535);
         void *p[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &esc, &knd };
-        ok = cu.LaunchKernel(h->mvsegb_nvfp4_n, ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, NULL, p, NULL) == 0;
+        ok = cu.LaunchKernel(h->mvsegb_nvfp4_n, ((unsigned)n_out + rpb - 1) / rpb, g, INK2_A2_TILE_GZ, block, 1, 1,
+                             INK2_A2_TILE_SHMEM(n_in), NULL, p, NULL) == 0;
     }
     return ok;
 }
