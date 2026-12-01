@@ -43,6 +43,10 @@ It prints the weights, buffers, small tensors, every slot's
 K/V rings and histories, the memory kept free (256 MiB on Linux, 512 MiB on
 Windows), and a `non-weight` line in exact
 bytes. The verdict is `FITS`, `FITS WITH --kv q8` or `DOES NOT FIT`.
+`--reserve vram=P` caps the fit at `P` percent of the device's total: the free
+figure it reads is at most that share less the buffers it reserved, so everything
+it counts stays within it. The fit prints a `dev reserve` line, and the load line
+ends with `within --reserve vram=P`.
 
 `--kv q8` stores q8 rings on the device too (`k_ink2_attn_q8`,
 `k_ink2_attn_logits_q8`, `k_ink2_kv_store_q8`), written with the host's own

@@ -3057,6 +3057,13 @@ fewer, which fitted, ran three times slower on a MoE file because that layer's e
 then ran on the CPU. If decoding is slower than expected, compare with a smaller share
 of the card (this flag) or fewer GPU layers.
 
+Inkling 2 Mini on CUDA (`RUNNER_INKLING2_CUDA=1`) places its weights by its own fit,
+and this flag caps that fit too: everything it counts (the weights, the small tensors,
+every slot's K/V, the buffers it reserves and the memory it keeps free) stays within
+`P` percent of the device's total. `--info fit` prints the reservation (`dev reserve`),
+and the load line names it. `--reserve ram=P` and the context auto-fit do not apply to
+`inkling2_loop`; the load says so.
+
 <a id="cli-kv"></a>
 #### `--kv f16|f32|q8|k8v4|fp4`
 
