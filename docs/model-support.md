@@ -400,12 +400,12 @@ instead of carrying a copy, so none can drift and nothing watches them:
 </details>
 
 <details>
-<summary><b>Inkling 2</b>, 1 model: CPU ✅ · CUDA 🟨 2 of 3 · Metal n/a · Train ✅</summary>
+<summary><b>Inkling 2</b>, 1 model: CPU ✅ · CUDA ✅ · Metal n/a · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Inkling 2 Mini (Thinking Machines Lab)</b>, text path only</td></tr>
-<tr><td><a href="#inkling-2-mini-selective-q6_k-expnvfp4-mix"><code>Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf</code></a></td><td nowrap>✅ 1.23.0<sup>b</sup><br>2026-12-01</td><td></td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.23.0<br>2026-12-01</td></tr>
+<tr><td><a href="#inkling-2-mini-selective-q6_k-expnvfp4-mix"><code>Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf</code></a></td><td nowrap>✅ 1.23.0<sup>b</sup><br>2026-12-01</td><td nowrap>✅ 1.23.0<sup>b</sup><br>2026-12-01</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.23.0<br>2026-12-01</td></tr>
 <tr><td><a href="#inkling-2-mini-ud-q4_k_xl"><code>Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf_file</code></a></td><td nowrap>✅ 1.22.0<sup>b</sup><br>2026-11-26</td><td nowrap>✅ 1.22.0<sup>b</sup><br>2026-11-26</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td></tr>
 <tr><td><a href="#inkling-2-mini-ud-q8_k_xl"><code>Mainline_Support/Inkling-2-Mini-UD-Q8_K_XL.gguf_file</code></a></td><td nowrap>✅ 1.22.0<sup>b</sup><br>2026-11-26</td><td nowrap>✅ 1.22.0<sup>b</sup><br>2026-11-26</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td></tr>
 </tbody>
@@ -1518,7 +1518,7 @@ Text path only. Selective-precision rewrite of the publisher's Inkling 2 Mini ch
 - **Evidence:** [docs/compat-reports/inkling2-mini-selective-q6_k-expnvfp4-mix-2026-12-01/README.md](compat-reports/inkling2-mini-selective-q6_k-expnvfp4-mix-2026-12-01/README.md), [docs/cross-family-remedy-evidence/tool-protocol-inkling2-mini-selective-q6_k-expnvfp4-mix-cpu.json](cross-family-remedy-evidence/tool-protocol-inkling2-mini-selective-q6_k-expnvfp4-mix-cpu.json), [docs/cross-family-remedy-evidence/tool-protocol-inkling2-mini-selective-q6_k-expnvfp4-mix-cuda.json](cross-family-remedy-evidence/tool-protocol-inkling2-mini-selective-q6_k-expnvfp4-mix-cuda.json).
 - **Validation run:** on linux-x86_64-cuda (borrowed hardware: dated evidence, its absence does not hold a release), cpu backend; last run 1.23.0 on 2026-12-01.
 - **CPU:** ✅ v1.23.0 2026-12-01 on linux-x86_64-cuda (borrowed hardware) at commit `13df766032f9`, output sha256 `fe50eaa7d85e32c5`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cpu.txt)
-- **CUDA:** ☐ not run
+- **CUDA:** ✅ v1.23.0 2026-12-01 on linux-x86_64-cuda (borrowed hardware) at commit `13df766032f9`, output sha256 `fe50eaa7d85e32c5`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cuda.txt)
 - **Metal:** [n/a](../MANUAL.md#support-matrix): inkling2_loop has no Metal implementation; Metal builds run its CPU route.
 - **LoRA training:** supported (runner 1.23.0, 2026-12-01).
 - **LoRA adapter serving:** supported (runner 1.23.0, 2026-12-01).

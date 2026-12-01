@@ -5710,6 +5710,40 @@
               "dirty": false
             }
           }
+        },
+        "linux-x86_64-cuda/cuda": {
+          "path": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cuda.txt",
+          "sha256": "fe50eaa7d85e32c5d3c1243f0e14e5b1a577f6b55bb246aaade90ac2294b0b26",
+          "bytes": 795,
+          "finish_reason": "stop",
+          "completion_tokens": 357,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 600,
+            "ctx": 1024,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false,
+              "reasoning_effort": "none"
+            },
+            "backend_env": {
+              "RUNNER_INKLING2_CUDA": "1"
+            }
+          },
+          "pinned": {
+            "date": "2026-12-01",
+            "runner_version": "1.23.0",
+            "commit": "13df766032f9f1f51cbea877d89eefb8874ef737",
+            "build": {
+              "binary_sha256": "6c6c090bc16e3a2e31ee2bc92f7edea9de0354de3e6643c6632ffddab353311a",
+              "compiler": "13.3.0",
+              "commit": "13df766032f9f1f51cbea877d89eefb8874ef737",
+              "dirty": false
+            }
+          }
         }
       },
       "backend_env": {
