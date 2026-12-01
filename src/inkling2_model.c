@@ -534,11 +534,13 @@ typedef struct ink2_share {
     int host_exp, exp_all;   // R4.48.41: the expert stacks among them, and every expert stack of the file
     int host_exp_layers;     // R4.48.52: the layers whose expert body runs on the host (a stack of theirs is there)
     size_t fit_buffers;      // R4.48.54: the 'dev buffers' term the placement counted (fit_reserved_bytes at its fit)
+    int reserve_pct; size_t reserve_b;   // R6.139: --reserve vram=P and the bytes it caps the placement at (0: none)
     uint64_t lad[2][4]; int lad_n;   // R4.48.59: the ladder's stacks on the host (ink2_rt.lad) and their count,
     size_t lad_b, lad_short;         // their raw bytes, and how many bytes short the whole placement was
     int refs;
     // 'C': the sentence each instance says. Sized for the longest: share_place's do-not-fit sentence, 182 fixed bytes
-    // with a device name of up to 159 (cuda_bind's dev[160]) and its numbers, at most 363 bytes with the NUL
+    // with a device name of up to 159 (cuda_bind's dev[160]) and its numbers, at most 363 bytes with the NUL, and 26 more
+    // when it names a --reserve vram=P (R6.139)
     char why[512];
     struct ink2_share *next;
 } ink2_share;
@@ -653,6 +655,7 @@ typedef struct {
     // R4.48.47 stage A: the resident prompt: its program width (0: today's route), its bytes, and why it is off
     int prompt_T; size_t prompt_b; const char *prompt_why;
     int lad_n; size_t lad_b, lad_short;   // R4.48.59: the ladder's stacks on the host, their raw bytes, the shortfall
+    int reserve_pct; size_t reserve_b;   // R6.139: --reserve vram=P and P% of the device's total (0: none)
 } ink2_dev_terms;
 // R4.48.59: give up the least. When the whole placement does not fit, the expert stacks go to the host one at a time
 // in a fixed order (oracle's O1) until the rest fits, and --cpu-moe's placement only when every stack would have to
@@ -711,7 +714,7 @@ size_t model_inkling2_cuda_kept(void) {
 #endif
 }
 static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batch, int n_ctx, int n_slots,
-                        const char *dev, bool step_req, bool prompt_req, ink2_dev_terms *dry) {
+                        const char *dev, bool step_req, bool prompt_req, int reserve_pct, ink2_dev_terms *dry) {
     sh->placed = 'C';
     gpu_ink2 *h = gpu_ink2_bind();
     if (!h) { snprintf(sh->why, sizeof sh->why, "no CUDA device for inkling2_loop"); return; }
@@ -758,6 +761,8 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
     const char *capv = getenv("RUNNER_INKLING2_CUDA_TEST_FREE");   // TEST-ONLY: the free figure the fit reads, capped
     const char *pf = getenv("RUNNER_INKLING2_CUDA_TEST_PUT_FAIL");
     size_t need_w = 0, fr = 0, lad_short = 0;
+    char rw[40] = "";   // R6.139: the sentences below name the reservation their free figure stayed within
+    if (reserve_pct > 0) snprintf(rw, sizeof rw, " within --reserve vram=%d", reserve_pct);
     memset(r->lad, 0, sizeof r->lad);
     r->lad_n = 0;
     bool lad_ok = false;
@@ -795,6 +800,12 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
             break;
         }
         if (capv && *capv) { const size_t cv = (size_t)strtoull(capv, NULL, 10); if (cv < fr) fr = cv; }
+        // R6.139: --reserve vram=P caps this route's placement as it caps the generic route's budget
+        // (model_gpu_budget): everything the fit counts stays within P% of the device's total, so the free figure is
+        // at most that less the buffers reserved above (this process's too)
+        const size_t rsv = reserve_pct > 0 ? tot / 100 * (size_t)reserve_pct : 0;
+        if (rsv) { const size_t held = fit_reserved_bytes(h), left = rsv > held ? rsv - held : 0; if (left < fr) fr = left; }
+        sh->reserve_pct = reserve_pct; sh->reserve_b = rsv;
         if (k == 0) need_w = c.need;
         sh->fit_free = fr;
         if (dry) {   // field by field: a later placement's terms must not wipe the whole placement's
@@ -806,6 +817,7 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
             dry->dev_raw = c.dev_raw; dry->host_b = c.host_b; dry->host_n = c.host_n; dry->host_exp = c.host_exp;
             dry->host_types = c.host_types; dry->host_exp_types = c.host_exp_types; dry->host_scaled = c.host_scaled;
             dry->lad_n = c.lad_n; dry->lad_b = c.lad_b; dry->lad_short = lad_short;
+            dry->reserve_pct = reserve_pct; dry->reserve_b = rsv;
             if (k == 0) { dry->whole = true; dry->w_weights = c.need; dry->w_small = small; dry->w_slots = inst; dry->w_reserved = dry->reserved;
                        dry->w_host_n = c.host_n; }
         }
@@ -868,24 +880,24 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
         memcpy(sh->lad, r->lad, sizeof sh->lad);
         sh->lad_n = r->lad_n; sh->lad_b = c.lad_b; sh->lad_short = lad_short;
         if (k == 1)
-            fprintf(stderr, "note: inkling2_loop's %.2f GB of weights do not fit the %.2f GB free on %s for %d slot%s at "
+            fprintf(stderr, "note: inkling2_loop's %.2f GB of weights do not fit the %.2f GB free%s on %s for %d slot%s at "
                             "a chunk of %zu (-b), %.0f MiB short; %d of its %d expert stacks stay on the host, the ones "
                             "outside the loop first and the larger first (a smaller -c or -b that frees as much puts "
-                            "every weight on the device)\n", need_w / 1e9, fr / 1e9, dev, n_slots, n_slots > 1 ? "s" : "",
+                            "every weight on the device)\n", need_w / 1e9, fr / 1e9, rw, dev, n_slots, n_slots > 1 ? "s" : "",
                     T, lad_short / 1048576.0, r->lad_n, c.exp_all);
         if (cm && !cpu_moe_req)
-            fprintf(stderr, "note: inkling2_loop's %.2f GB of weights do not fit the %.2f GB free on %s for %d slot%s "
+            fprintf(stderr, "note: inkling2_loop's %.2f GB of weights do not fit the %.2f GB free%s on %s for %d slot%s "
                             "at a chunk of %zu (-b); its expert stacks stay on the host (as --cpu-moe)\n", need_w / 1e9,
-                    fr / 1e9, dev, n_slots, n_slots > 1 ? "s" : "", T);
+                    fr / 1e9, rw, dev, n_slots, n_slots > 1 ? "s" : "", T);
         r->gpu = NULL;
         return;
     }
     memset(r->lad, 0, sizeof r->lad);
     r->lad_n = 0;
     if (!sh->why[0])
-        snprintf(sh->why, sizeof sh->why, "inkling2_loop's weights for the device do not fit the %.2f GB free on %s "
+        snprintf(sh->why, sizeof sh->why, "inkling2_loop's weights for the device do not fit the %.2f GB free%s on %s "
                  "for %d slot%s (after its context, module and buffers, with %.2f GB kept), not with its expert stacks "
-                 "on the host either", fr / 1e9, dev, n_slots, n_slots > 1 ? "s" : "", RES / 1e9);
+                 "on the host either", fr / 1e9, rw, dev, n_slots, n_slots > 1 ? "s" : "", RES / 1e9);
     gpu_ink2_free(h);
     r->gpu = NULL;
 }
@@ -1208,7 +1220,7 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
             return 0;
         }
         snprintf(sh->key, sizeof sh->key, "%s", key);
-        share_place(sh, r, p->cpu_moe, m->n_batch, m->n_ctx, n_slots, dev, step_req, prompt_req, NULL);
+        share_place(sh, r, p->cpu_moe, m->n_batch, m->n_ctx, n_slots, dev, step_req, prompt_req, p->reserve_vram_pct, NULL);
         // D1d.3b: the step's small tensors after the block's, while the copy is new (no instance reads it yet)
         sh->step_base = -1;
         // R4.48.47 stage A: and when the resident prompt's program was fitted (it reads the same small tensors)
@@ -1378,13 +1390,16 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
                  "first, the larger first: every weight on the device is %.0f MiB short; a smaller -c or -b that frees as "
                  "much puts them on the device)", sh->lad_n, sh->lad_short / 1048576.0);
     }
+    char rsv_note[96] = "";   // R6.139: the reservation the placement stayed within, beside what it keeps free
+    if (sh->reserve_pct > 0)
+        snprintf(rsv_note, sizeof rsv_note, "; within --reserve vram=%d (%.2f GB)", sh->reserve_pct, sh->reserve_b / 1e9);
     fprintf(stderr, "inkling2_loop: the weights on CUDA (%s): %d tensors, %.3f GB, their stored rows%s; their products "
                     "on the device%s; attention blocks and resident decode when enabled%s%s%s; %zu MiB of the device "
-                    "kept free\n", dev, r->n_dev,
+                    "kept free%s\n", dev, r->n_dev,
             gpu_ink2_bytes(r->gpu) / 1e9, made ? "" : ", shared with this file's other instances",
             sh->exp_dev ? " and each layer's expert body whole" : "",
             sh->placed == 'M' ? "; the expert stacks on the host" : "", hosted,
-            r->no_factor ? "; TEST-ONLY: the expert factor left out" : "", model_inkling2_cuda_kept() >> 20);
+            r->no_factor ? "; TEST-ONLY: the expert factor left out" : "", model_inkling2_cuda_kept() >> 20, rsv_note);
     // R4.48.47 stage A: the load line says which program width the loader chose for the resident prompt, or why the
     // prompt keeps today's route
     if (r->prompt_on)
@@ -1568,6 +1583,14 @@ bool model_inkling2_runtime(model_t *m, const model_params *p) {
     const char *rt = getenv("RUNNER_INKLING2_TEST_KV_RT");
     if (rt && !strcmp(rt, "1") && ink2_kv_kind_ok(&r->s, INK2_KV_RT)) kind = INK2_KV_RT;
     if (p->kv_ring == KV_RING_OFF) fprintf(stderr, "note: %s\n", RING_NOTE);
+    // R6.139: --reserve's RAM budget and its context auto-fit belong to the generic loader (model.c), which this
+    // architecture binds before; it says so rather than ignore them (its CUDA fit honours vram=P: share_place)
+    if (p->reserve_ram_pct > 0)
+        fprintf(stderr, "note: inkling2_loop: --reserve ram=%d does not apply to this architecture; its weights are "
+                        "read from the mapped file and its fit reads the available RAM\n", p->reserve_ram_pct);
+    if (p->n_ctx <= 0 && (p->reserve_ram_pct > 0 || p->reserve_vram_pct > 0))
+        fprintf(stderr, "note: inkling2_loop: the context is not auto-fit to --reserve; it is %d (-c sets another)\n",
+                n_ctx);
     if (ink2_cache_init_kind(&r->c, &r->s, n_ctx, m->n_batch, kind)) {
         fprintf(stderr, "error: the inkling2_loop cache for -c %d does not fit in memory\n", n_ctx);
         return false;
@@ -1893,7 +1916,8 @@ static bool fit_device(const char *path, int n_ctx, int n_batch, int slots, cons
         const char *stv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP");
         ink2_share sh;
         memset(&sh, 0, sizeof sh);
-        share_place(&sh, r, mp->cpu_moe, n_batch, n_ctx, slots, dev, !(stv && !strcmp(stv, "1")), prompt_dev_requested(), t);
+        share_place(&sh, r, mp->cpu_moe, n_batch, n_ctx, slots, dev, !(stv && !strcmp(stv, "1")), prompt_dev_requested(),
+                    mp->reserve_vram_pct, t);
         if (t->placed == 'C') snprintf(why, wn, "%s", sh.why[0] ? sh.why : "no placement fits");
     }
     if (r && r->g) ink2g_close(r->g);
@@ -2032,6 +2056,10 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     printf("  dev slots     %.2f GiB (%zu bytes: %d %s K/V rings in %s and histories)\n", t.slots / 1073741824.0,
            t.slots, slots, inkling2_slots_possessive(slots), kv_kind_name(kind));
     printf("  dev kept      %.2f GiB (%zu bytes)\n", t.kept / 1073741824.0, t.kept);
+    if (t.reserve_pct > 0)
+        printf("  dev reserve   %.2f GiB (%zu bytes: --reserve vram=%d, %d%% of the device's %zu bytes; the placement, its "
+               "buffers included, stays within it)\n", t.reserve_b / 1073741824.0, t.reserve_b, t.reserve_pct, t.reserve_pct,
+               t.total_b);
     printf("  non-weight    %.2f GiB (%zu bytes: everything above but the weights)\n", rest / 1073741824.0, rest);
     if (t.whole) {
         const size_t wrest = t.w_reserved + t.w_small + t.w_slots + t.kept;
@@ -2040,8 +2068,8 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
                t.w_host_n > 0 ? "every weight the CUDA products run on the device" : "every weight on the device",
                t.placed == 'W' && !t.lad_n ? "the placement above" : "what a device holding it would need");
     }
-    printf("  dev free      %.2f GiB of %.2f GiB (after the context, the module and the buffers)\n",
-           t.free_b / 1073741824.0, t.total_b / 1073741824.0);
+    printf("  dev free      %.2f GiB of %.2f GiB (after the context, the module and the buffers%s)\n",
+           t.free_b / 1073741824.0, t.total_b / 1073741824.0, t.reserve_pct > 0 ? "; at most the reserve less the buffers" : "");
     const char *dv = t.placed == 'W' ? "FITS" : "DOES NOT FIT";
     // the generic vocabulary: FITS WITH --kv q8 when the f32 cache leaves the weights off the device and q8 does not
     model_params alt = *mp;

@@ -199,3 +199,59 @@ def test_a_refused_allocation_after_the_load_fails_the_request_and_the_server_st
     assert code == 500 and first["error"]["code"] == "device_failed", (code, first)
     assert code2 == 500 and second["error"]["code"] == "device_failed", (code2, second)
     assert health == 200 and alive, text[-3000:]
+
+
+# ---- R6.139: --reserve vram=P caps this route's fit, as it caps the generic CUDA route's budget ----
+#
+# The generic loader caps its CUDA budget at P% of the device's total (model_gpu_budget). inkling2_loop binds before
+# that code, and its own fit read the driver's free memory alone, so the flag was accepted and silently ignored. Now
+# everything the fit counts (the weights, small tensors, slots, the kept figure and the buffers it reserved) stays
+# within P% of the total: --info fit prints the reservation, and its threshold is exact. The anchor is the device's
+# total as the driver reports it, P% of it by the flag's own definition (MANUAL: --reserve vram=P).
+# --reserve's RAM budget and the context auto-fit stay the generic loader's: the run says so instead.
+
+def _run(runner_bin, model, args):
+    return subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "auto", *args], capture_output=True,
+                          encoding="utf-8", errors="replace", env=_env(), timeout=600)
+
+
+def _fit_reserve(runner_bin, model, pct):
+    out = _run(runner_bin, model, ["-c", str(CTX), "-b", "16", "--kv", "q8", "--reserve", f"vram={pct}",
+                                   "--info", "fit"]).stdout
+    m = re.search(r"dev reserve\s+[0-9.]+ GiB \((\d+) bytes: --reserve vram=(\d+), \d+% of the device's (\d+) bytes", out)
+    assert m and int(m.group(2)) == pct, out
+    b = re.search(r"dev buffers\s+[0-9.]+ GiB \((\d+) bytes", out)
+    assert b, out
+    return int(m.group(1)), int(m.group(3)), int(b.group(1)), "CUDA route: every weight on the device" in out, out
+
+
+def test_reserve_vram_caps_the_fit_and_its_threshold_is_exact(runner_bin, tiny):
+    f, _ = _fit(runner_bin, tiny)   # skips on a host with no CUDA device
+    cap, total, buffers, whole, out = _fit_reserve(runner_bin, tiny, 100)
+    assert cap == total // 100 * 100 and whole, out
+    need = f["dev weights"] + f["dev small"] + f["dev slots"] + KEPT + buffers
+    p = -(-need // (total // 100))   # the smallest P whose share of the device holds every term the fit counts
+    assert 1 <= p <= 100, (need, total)
+    cap, _, _, whole, out = _fit_reserve(runner_bin, tiny, p)
+    assert cap == total // 100 * p and whole, out
+    if p > 1:
+        _, _, _, whole, out = _fit_reserve(runner_bin, tiny, p - 1)
+        assert not whole, out
+
+
+def test_the_load_line_names_the_reservation(runner_bin, tiny):
+    f, _ = _fit(runner_bin, tiny)
+    r = _run(runner_bin, tiny, ["-c", str(CTX), "-b", "16", "--kv", "q8", "--reserve", "vram=100", "-p", "hello",
+                                "-n", "1", "--temp", "0"])
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert re.search(r"inkling2_loop: the weights on CUDA .* MiB of the device kept free; within --reserve vram=100 "
+                     r"\([0-9.]+ GB\)", r.stderr), r.stderr[-2000:]
+
+
+def test_reserve_ram_and_the_context_auto_fit_say_they_do_not_apply(runner_bin, tiny):
+    f, _ = _fit(runner_bin, tiny)
+    r = _run(runner_bin, tiny, ["-b", "16", "--reserve", "ram=50", "-p", "hello", "-n", "1", "--temp", "0"])
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert "note: inkling2_loop: --reserve ram=50 does not apply to this architecture" in r.stderr, r.stderr[-2000:]
+    assert re.search(r"note: inkling2_loop: the context is not auto-fit to --reserve; it is \d+ \(-c sets another\)",
+                     r.stderr), r.stderr[-2000:]
