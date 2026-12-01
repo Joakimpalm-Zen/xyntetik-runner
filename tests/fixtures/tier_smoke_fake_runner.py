@@ -16,12 +16,15 @@ FAKE_RUNNER_REQUEST_LOG names a file each chat request body is appended to.
 FAKE_RUNNER_CAPS names a JSON file answered for --caps instead of the
 default Metal host's document. GET /v1/runner/provenance answers BUILD, or
 404 with FAKE_RUNNER_NO_PROVENANCE=1, as a runner older than the route does.
+FAKE_RUNNER_START_DELAY delays the loopback bind by that many seconds.
+The fake also answers POST /v1/completions for the microbatch readiness test.
 """
 
 import json
 import os
 import signal
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import socketserver
 
@@ -120,6 +123,9 @@ if "--serve" in argv:
             if log:
                 with open(log, "ab") as f:
                     f.write(raw + b"\n")
+            if self.path == "/v1/completions":
+                self._send(200, {"choices": [{"text": os.environ.get("FAKE_RUNNER_TEXT", DEFAULT)}]})
+                return
             if self.path != "/v1/chat/completions":
                 self._send(404, {"error": "not found"})
                 return
@@ -139,6 +145,8 @@ if "--serve" in argv:
         def log_message(self, *a):
             pass
 
+    if delay := os.environ.get("FAKE_RUNNER_START_DELAY"):
+        time.sleep(float(delay))
     server = LoopbackServer(("127.0.0.1", port), Handler)
     print(listening_banner(port), file=sys.stderr, flush=True)
 

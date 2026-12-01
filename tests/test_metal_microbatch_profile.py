@@ -11,20 +11,20 @@ sequential decode: the profiled server's replies must equal an unprofiled
 server's byte for byte, for one slot (which the profile routes through the
 microbatch, where the unprofiled server decodes it solo) and for two.
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
-import os
 import pathlib
 import re
-import socket
 import subprocess
 import sys
-import threading
-import time
 import urllib.request
 
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests" / "conformance"))
+from harness import RunnerServer  # noqa: E402
+
 STAGES = ("qkv", "attn", "o", "gate_up", "down", "head")
 
 
@@ -48,46 +48,33 @@ def model(tmp_path_factory):
     return f
 
 
-def _port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def _serve(runner_bin, model, tmp_path, timing, n_req, extra_env=None):
-    port = _port()
     log = tmp_path / f"server-{timing}-{n_req}-{len(extra_env or {})}.log"
     env = {"RUNNER_METAL_TIMING": timing} if timing else {}
     env.update(extra_env or {})
-    srv = subprocess.Popen([str(runner_bin), "-m", str(model), "--serve", "--port", str(port),
-                            "--parallel", "2", "-c", "512", "--tray", "off"],
-                           stdout=subprocess.DEVNULL, stderr=open(log, "w"),
-                           env={**os.environ, **env})
-    try:
-        for _ in range(100):
-            try:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1)
-                break
-            except OSError:
-                time.sleep(0.1)
-        out = [None] * n_req
 
+    with RunnerServer(runner_bin, model, ctx=512, parallel=2,
+                      log_path=str(log), env=env) as srv:
         def ask(i):
             body = json.dumps({"prompt": f"the quick brown fox {i}", "max_tokens": 12,
                                "temperature": 0, "ignore_eos": True}).encode()
-            req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/completions", body,
+            req = urllib.request.Request(srv.base_url + "/v1/completions", body,
                                          {"Content-Type": "application/json"})
-            out[i] = json.loads(urllib.request.urlopen(req, timeout=120).read())["choices"][0]["text"]
+            with urllib.request.urlopen(req, timeout=120) as reply:
+                return json.load(reply)["choices"][0]["text"]
 
-        th = [threading.Thread(target=ask, args=(i,)) for i in range(n_req)]
-        for t in th:
-            t.start()
-        for t in th:
-            t.join()
-    finally:
-        srv.terminate()
-        srv.wait(timeout=30)
+        with ThreadPoolExecutor(max_workers=n_req) as pool:
+            out = list(pool.map(ask, range(n_req)))
     return out, log.read_text(errors="replace")
+
+
+def test_waits_for_the_listener_before_requesting_completions(tmp_path):
+    runner = [sys.executable, str(ROOT / "tests" / "fixtures" / "tier_smoke_fake_runner.py")]
+    out, _ = _serve(runner, tmp_path / "fake.gguf", tmp_path, None, 2, {
+        "FAKE_RUNNER_START_DELAY": "12",
+        "FAKE_RUNNER_TEXT": "ready",
+    })
+    assert out == ["ready", "ready"]
 
 
 @pytest.mark.parametrize("n_req", [1, 2])
