@@ -5705,6 +5705,78 @@ extern "C" __global__ void k_mvseg_iq4_xs_s(MVSEG_PARAMS, const float *esc) {
     s = warp_sum(s) * sc_;
     if (lane == 0) y[row] = a.has_bias ? s + bias[row] : s;
 }
+// R4.48.39 stage 2, experts (4): Q4_K stacks. The segmented twin of k_gemv_q4_K (the house's Q4_K decode GEMV: a warp
+// a row), VERBATIM after MVSEG_HEAD. No scaled twin: no file in scope has a scaled Q4_K stack, so one stays on the host
+extern "C" __global__ void k_mvseg_q4_K(MVSEG_PARAMS) {
+    MVSEG_HEAD;
+    MV_HEAD;
+    int nb = a.n_in / 256;
+    const uchar *rw = wb + a.w_off + (ulong64)row * nb * 144;
+    int g     = (int)(lane >> 2);         // scale/min group 0..7
+    int ji    = (int)(lane >> 3);         // 32-byte quant segment 0..3
+    int sh    = ((((int)lane >> 2) & 1) == 0) ? 0 : 4;   // low or high nibble
+    int bbase = ((int)lane & 3) * 8;      // byte offset within the segment
+    float s = 0;
+    for (int b = 0; b < nb; b++) {
+        const uchar *blk = rw + (ulong64)b * 144;
+        float dd   = f16f(blk);
+        float dmin = f16f(blk + 2);
+        uchar sg, mg;
+        get_scale_min_k4(g, blk + 4, &sg, &mg);
+        float dg = dd * (float)sg, mmg = dmin * (float)mg;
+        uint2 qv = *(const uint2 *)(blk + 16 + ji * 32 + bbase);
+        const float *xp = x + (ulong64)b * 256 + (int)lane * 8;
+        float4 x0 = *(const float4 *)xp, x1 = *(const float4 *)(xp + 4);
+        uint v0 = (qv.x >> sh) & 0x0F0F0F0Fu, v1 = (qv.y >> sh) & 0x0F0F0F0Fu;
+        float t  = (float)(v0 & 0xFF)         * x0.x
+                 + (float)((v0 >>  8) & 0xFF) * x0.y
+                 + (float)((v0 >> 16) & 0xFF) * x0.z
+                 + (float)((v0 >> 24)       ) * x0.w
+                 + (float)(v1 & 0xFF)         * x1.x
+                 + (float)((v1 >>  8) & 0xFF) * x1.y
+                 + (float)((v1 >> 16) & 0xFF) * x1.z
+                 + (float)((v1 >> 24)       ) * x1.w;
+        float sx = x0.x + x0.y + x0.z + x0.w + x1.x + x1.y + x1.z + x1.w;
+        s += dg * t - mmg * sx;
+    }
+    MV_TAIL;
+}
+// R4.48.39 stage 2, experts (5): Q5_0 stacks. The segmented twin of k_mv_q5_0 (the lane-dense batch-1 kernel: a lane
+// a block, the column staged; 8 rows a 256-thread block), VERBATIM after MVSEG_HEAD. No scaled twin, as Q4_K
+extern "C" __global__ void k_mvseg_q5_0(MVSEG_PARAMS) {
+    MVSEG_HEAD;
+    LANE_DENSE_HEAD(32)
+    int nb = a.n_in / 32;
+    const uchar *rw = wb + a.w_off + (ulong64)(live ? row : 0) * nb * 22;
+    float s = 0;
+    for (int b0 = 0; b0 < nb; b0 += 32) {
+        int nblk = nb - b0 < 32 ? nb - b0 : 32;
+        LANE_STAGE_XN(xsm, x, b0, nblk, 32)
+        __syncthreads();
+        if (live && (int)lane < nblk) {
+            int b = b0 + (int)lane;
+            const float *xs_ = xsm + lane * (32 + 1);
+            const uchar *blk = rw + (ulong64)b * 22;
+            float d = f16f(blk);
+            uint qh = (uint)blk[2] | ((uint)blk[3] << 8) |
+                      ((uint)blk[4] << 16) | ((uint)blk[5] << 24);
+            const uchar *q = blk + 6;
+            const float *xp = xs_;
+            float t = 0;
+            for (int j = 0; j < 16; j++) {
+                int x0 = (int)((q[j] & 0xF) | (((qh >> j) & 1u) << 4)) - 16;
+                int x1 = (int)((q[j] >> 4)  | (((qh >> (j + 16)) & 1u) << 4)) - 16;
+                t += x0 * xp[j] + x1 * xp[j + 16];
+            }
+            s += d * t;
+        }
+        __syncthreads();
+    }
+    if (live) {
+        s = warp_sum(s);
+        if (lane == 0) y[row] = a.has_bias ? s + bias[row] : s;
+    }
+}
 extern "C" __global__ void k_mvseg_nvfp4(MVSEG_PARAMS, const float *esc) {
     MVSEG_HEAD;
     const float scale = esc ? esc[ex[j0 + (int)blockIdx.y]] : 1.0f;
