@@ -12959,6 +12959,7 @@ struct gpu_ink2 {
     // P1b: the batched NVFP4 product and its segmented expert twin (each column in k_mv_nvfp4's order)
     CUfunction mvb_nvfp4, mvsegb_nvfp4;
     CUfunction mvsegt_nvfp4;   // R4.48.47 stage B: the re-blocked NVFP4 expert tile, the decode body's rows
+    CUfunction mvseg_nvfp4_shipped;   // R4.48.33 TEST-ONLY: k_mvseg_nvfp4, the shipped decode body, for (ws)
     CUfunction mvsegt_iq3_xxs;   // R4.48.47 stage C (X2): the IQ3_XXS expert tile, the decode body's rows
     CUdeviceptr test_segt_work;   // TEST-ONLY (X2): a device int the IQ3_XXS tile adds its computed columns to
     // R4.48.39 stage 2: a dense product's decode GEMV (k_gemv_*) and its width-classed twins (k_gemvb_*_x4 / x8 / x16,
@@ -13067,7 +13068,7 @@ gpu_ink2 *gpu_ink2_bind(void) {
     }
     // D2: the segmented twins of the same five, for the expert body's fused launches
     static const struct { int type; const char *name; } ms[] = {
-        { T_F32, "k_mvseg_f32" }, { T_BF16, "k_mvseg_bf16" }, { T_Q8_0, "k_mvseg_q8_0" }, { T_NVFP4, "k_mvseg_nvfp4" },
+        { T_F32, "k_mvseg_f32" }, { T_BF16, "k_mvseg_bf16" }, { T_Q8_0, "k_mvseg_q8_0" }, { T_NVFP4, "k_mvseg_nvfp4_w" },
         { T_IQ3_XXS, "k_mvseg_iq3_xxs" }, { T_IQ3_S, "k_mvseg_iq3_s" }, { T_IQ4_NL, "k_mvseg_iq4_nl" },
         { T_IQ4_XS, "k_mvseg_iq4_xs" },
         { T_Q4_K, "k_mvseg_q4_K" }, { T_Q5_0, "k_mvseg_q5_0" },   // R4.48.39 stage 2, experts (4) and (5): unscaled only
@@ -13084,6 +13085,9 @@ gpu_ink2 *gpu_ink2_bind(void) {
     if (cu.ModuleGetFunction(&h->mvb_nvfp4, h->mod, "k_ink2_mv_nvfp4_b") != 0) h->mvb_nvfp4 = NULL;
     if (cu.ModuleGetFunction(&h->mvsegb_nvfp4, h->mod, "k_mvsegb_nvfp4") != 0) h->mvsegb_nvfp4 = NULL;
     if (cu.ModuleGetFunction(&h->mvsegt_nvfp4, h->mod, "k_mvsegt_nvfp4") != 0) h->mvsegt_nvfp4 = NULL;
+    // R4.48.33: NVFP4's decode body is k_mvseg_nvfp4_w (the shipped body's arithmetic, its block read as words); the
+    // shipped kernel stays in reach of the test that holds the two equal
+    if (cu.ModuleGetFunction(&h->mvseg_nvfp4_shipped, h->mod, "k_mvseg_nvfp4") != 0) h->mvseg_nvfp4_shipped = NULL;
     if (cu.ModuleGetFunction(&h->mvsegt_iq3_xxs, h->mod, "k_mvsegt_iq3_xxs") != 0) h->mvsegt_iq3_xxs = NULL;
     if (cu.ModuleGetFunction(&h->f_msgnorm, h->mod, "k_ink2_msg_norm") != 0) h->f_msgnorm = NULL;
     if (cu.ModuleGetFunction(&h->f_msgcomb, h->mod, "k_ink2_msg_comb") != 0) h->f_msgcomb = NULL;
@@ -13308,7 +13312,11 @@ static bool ink2_mvseg(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
     // R4.48.39 stage 2, experts (1): a scaled stack of a type whose mvseg takes no factor runs its _s twin (the same
     // launch shape; its factor its trailing parameter). No twin: refused (placement keeps such a stack on the host)
-    const CUfunction f = esc && type != T_NVFP4 ? h->mvseg_s[type] : h->mvseg[type];
+    // R4.48.33: NVFP4's decode body (k_mvseg_nvfp4_w) reads each lane's block as 4-byte words, so it assumes the
+    // stack's device address plus its offset, and the expert stride, are 4-aligned (cuMemAlloc's addresses are, and a
+    // row is nb * 36 bytes); otherwise the launch takes the shipped byte kernel, whose bits it equals
+    const bool w4 = type != T_NVFP4 || ((w + a.w_off) % 4 == 0 && w_es % 4 == 0) || !h->mvseg_nvfp4_shipped;
+    const CUfunction f = esc && type != T_NVFP4 ? h->mvseg_s[type] : w4 ? h->mvseg[type] : h->mvseg_nvfp4_shipped;
     if (!f) return false;
     bool ok = true;
     for (int j0 = jb; ok && j0 < nc; j0 += 65535) {
@@ -13922,6 +13930,61 @@ bool gpu_ink2_test_rms_rows(gpu_ink2 *h, const float *x, const float *wt, float 
 // a column through the decode body (k_mvseg_nvfp4 / k_mvseg_iq3_xxs, ink2_mvseg). Both [ncol][n_out]. *tile_cols
 // (given): the columns the IQ3_XXS tile reports it computed, over all its tiles (X2: only the live ones; -1 for
 // NVFP4). false when the tile kernel is not in the module, or a call fails.
+// TEST-ONLY (R4.48.33): one NVFP4 segmented product through the route's decode body (y_route) and through the shipped
+// k_mvseg_nvfp4 (y_shipped), on the same inputs, both one launch a column (gpu_ink2_test_segt's reference side). false
+// when the shipped kernel is not in the module or a call fails.
+bool gpu_ink2_test_seg_vs_shipped(gpu_ink2 *h, const void *w, int n_in, int n_out, int E, const float *esc,
+                                  const int *cnt, const float *x, float *y_route, float *y_shipped) {
+    if (!h || !h->mvseg_nvfp4_shipped || !h->mvseg[T_NVFP4] || !cnt || E <= 0 || n_out <= 0) return false;
+    long ncol = 0;
+    for (int e = 0; e < E; e++) ncol += cnt[e];
+    float *yt = malloc(sizeof(float) * (size_t)(ncol > 0 ? ncol : 1) * (size_t)n_out);
+    if (!yt) return false;
+    bool ok = gpu_ink2_test_segt(h, T_NVFP4, w, n_in, n_out, E, esc, cnt, x, yt, y_route, NULL);
+    const CUfunction route = h->mvseg[T_NVFP4];
+    h->mvseg[T_NVFP4] = h->mvseg_nvfp4_shipped;
+    ok = ok && gpu_ink2_test_segt(h, T_NVFP4, w, n_in, n_out, E, esc, cnt, x, yt, y_shipped, NULL);
+    h->mvseg[T_NVFP4] = route;
+    free(yt);
+    return ok;
+}
+// TEST-ONLY (R4.48.33): one NVFP4 segmented product with the stack's device address off a 4-byte boundary by off
+// bytes (1 to 3), through the route's launch (y_route) and through the shipped k_mvseg_nvfp4 at the same address
+// (y_shipped). false when the shipped kernel is not in the module or a call fails (a word read off its boundary fails).
+bool gpu_ink2_test_seg_misaligned(gpu_ink2 *h, const void *w, int n_in, int n_out, int E, const float *esc,
+                                  const int *cnt, const float *x, int off, float *y_route, float *y_shipped) {
+    if (!h || !h->mvseg_nvfp4_shipped || !h->mvseg[T_NVFP4] || !w || !cnt || !x || !y_route || !y_shipped || off < 1 ||
+        off > 3 || n_in <= 0 || n_in % 64 || n_out <= 0 || E <= 0)
+        return false;
+    int ncol = 0;
+    for (int e = 0; e < E; e++) { if (cnt[e] < 0) return false; ncol += cnt[e]; }
+    if (ncol <= 0) return false;
+    const size_t rb = (size_t)n_in / 64 * 36, wn = (size_t)E * n_out * rb, fb = sizeof(float), fi = sizeof(int);
+    const size_t xn = ((size_t)ncol + INK2_XPAD) * n_in, yn = (size_t)ncol * n_out;
+    int *ex = malloc(fi * (size_t)ncol);
+    if (!ex) return false;
+    for (int e = 0, j = 0; e < E; e++) for (int c = 0; c < cnt[e]; c++) ex[j++] = e;
+    CUdeviceptr dw = 0, dx = 0, dy = 0, dex = 0, desc = 0;
+    pthread_mutex_lock(&h->mu);
+    bool ok = cu.CtxSetCurrent(h->ctx) == 0 && cu.MemAlloc(&dw, wn + 4) == 0 && cu.MemcpyHtoD(dw + (CUdeviceptr)off, w, wn) == 0 &&
+              cu.MemAlloc(&dx, fb * xn) == 0 && cu.MemsetD8(dx, 0, fb * xn) == 0 &&
+              cu.MemcpyHtoD(dx, x, fb * (size_t)ncol * n_in) == 0 && cu.MemAlloc(&dy, fb * yn) == 0 &&
+              cu.MemAlloc(&dex, fi * (size_t)ncol) == 0 && cu.MemcpyHtoD(dex, ex, fi * (size_t)ncol) == 0 &&
+              (!esc || (cu.MemAlloc(&desc, fb * (size_t)E) == 0 && cu.MemcpyHtoD(desc, esc, fb * (size_t)E) == 0));
+    const uint64_t w_es = (uint64_t)n_out * rb;
+    ok = ok && ink2_mvseg(h, T_NVFP4, dw + (CUdeviceptr)off, n_in, n_out, 0, ncol, dx, n_in, dy, n_out, dex, w_es, desc) &&
+         cu.MemcpyDtoH(y_route, dy, fb * yn) == 0;
+    const CUfunction route = h->mvseg[T_NVFP4];
+    h->mvseg[T_NVFP4] = h->mvseg_nvfp4_shipped;
+    ok = ok && ink2_mvseg(h, T_NVFP4, dw + (CUdeviceptr)off, n_in, n_out, 0, ncol, dx, n_in, dy, n_out, dex, w_es, desc) &&
+         cu.MemcpyDtoH(y_shipped, dy, fb * yn) == 0;
+    h->mvseg[T_NVFP4] = route;
+    CUdeviceptr all[] = { dw, dx, dy, dex, desc };
+    for (size_t k = 0; k < sizeof all / sizeof *all; k++) if (all[k]) cu.MemFree(all[k]);
+    pthread_mutex_unlock(&h->mu);
+    free(ex);
+    return ok;
+}
 bool gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_out, int E, const float *esc,
                         const int *cnt, const float *x, float *y_tile, float *y_ref, long *tile_cols) {
     const int bk = type == T_NVFP4 ? 64 : 256;
