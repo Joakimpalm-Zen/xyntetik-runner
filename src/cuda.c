@@ -12917,7 +12917,8 @@ bool gpu_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
 
 // ================================================================ R4.48.9: Inkling 2 Mini's weights on the device
 // (gpu.h). The stored rows go up byte for byte; the primary context is retained for the handle's life.
-typedef struct { CUdeviceptr rows, scale; size_t bytes; int n_scale; } ink2_dev_tensor;
+// scale_src (R4.48.47.3 (a1)): the host array the device factors were copied from, so a call can tell its own array
+typedef struct { CUdeviceptr rows, scale; size_t bytes; int n_scale; const float *scale_src; } ink2_dev_tensor;
 struct gpu_ink2 {
     CUdevice dev; CUcontext ctx; ink2_dev_tensor *t; int n, cap; size_t bytes;
     CUmodule mod; CUfunction mv[KT_N];   // G2a: the batch-1 matvecs of the types Inkling's views take
@@ -13457,9 +13458,12 @@ static bool ink2_experts_fused(gpu_ink2 *h, int i13, int i2, int type13, int typ
               ink2_grow(&h->edn, &h->edn_cap, fb * (size_t)nall * H) && ink2_grow(&h->ew, &h->ew_cap, fb * ((size_t)nall + 1)) &&
               ink2_grow(&h->esc, &h->esc_cap, fb * 2 * (size_t)E);
     // R4.48.47.3 (a3): the int table and the columns' weights in one upload, the weights right after the table in the
-    // table's buffer (reserved far past both: gpu_ink2_reserve_experts counts T * E + 1 of each list); (a1): a stack's
-    // per-expert factors are on the device since its load (gpu_ink2_put took the same host array the caller passes:
-    // test-inkling2-cuda (sc) holds the copies to it byte for byte), so they are read there, not uploaded every call
+    // table's buffer (gpu_ink2_reserve_experts reserves 4 * (3 * (T * E + 1) + T + 1 + 3 * (T * U / 16 + E)) bytes
+    // there; the largest call needs 4 * (3 * T * U + T + 1 + 3 * (T * U / 16 + E)) for the table and 4 * T * U for
+    // the weights, so the reserve is 4 * (T * (3 * E - 4 * U) + 3) bytes ahead whenever 3 * E > 4 * U: Inkling's
+    // E 128, U 8; the grow below is a guard, never taken); (a1): a stack's per-expert factors are on the device since
+    // its load, read there only when the caller passes the very host array they were copied from (scale_src), else
+    // uploaded as before (test-inkling2-cuda (sc): the copies byte for byte; (fa): another array's own values)
     const size_t tb = fi * ni, wbytes = fb * (size_t)nall;
     if (ok && tb + wbytes > h->eint_cap) ok = ink2_grow(&h->eint, &h->eint_cap, tb + wbytes);
     unsigned char *up = ok ? malloc(tb + wbytes + 1) : NULL;
@@ -13467,7 +13471,8 @@ static bool ink2_experts_fused(gpu_ink2 *h, int i13, int i2, int type13, int typ
     ok = ok && up && cu.MemcpyHtoD(h->eint, up, tb + wbytes) == 0;
     free(up);
     const CUdeviceptr d_ew = h->eint + tb;
-    const bool own13 = s13 && h->t[i13].scale && h->t[i13].n_scale == E, own2 = s2 && h->t[i2].scale && h->t[i2].n_scale == E;
+    const bool own13 = s13 && h->t[i13].scale && h->t[i13].n_scale == E && h->t[i13].scale_src == s13,
+               own2 = s2 && h->t[i2].scale && h->t[i2].n_scale == E && h->t[i2].scale_src == s2;
     ok = ok && (!s13 || own13 || cu.MemcpyHtoD(h->esc, s13, fb * (size_t)E) == 0) &&
          (!s2 || own2 || cu.MemcpyHtoD(h->esc + fb * (size_t)E, s2, fb * (size_t)E) == 0);
     const CUdeviceptr esc13 = !s13 ? 0 : own13 ? h->t[i13].scale : h->esc;
@@ -15270,7 +15275,7 @@ int gpu_ink2_put(gpu_ink2 *h, const void *rows, size_t bytes, const float *scale
         h->t = nt;
         h->cap = cap;
     }
-    ink2_dev_tensor d = { 0, 0, bytes, n_scale };
+    ink2_dev_tensor d = { 0, 0, bytes, n_scale, n_scale ? scale : NULL };
     if (cu.MemAlloc(&d.rows, bytes) != 0) return -1;
     if (cu.MemcpyHtoD(d.rows, rows, bytes) != 0) { cu.MemFree(d.rows); return -1; }
     if (n_scale) {

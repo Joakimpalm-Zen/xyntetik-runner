@@ -3454,6 +3454,45 @@ int main(int argc, char **argv) {
               "arrays byte for byte (want > 0 and 0)", argv[2 + f], ns, nd);
         drop(g);
     }
+    // R4.48.47.3 (a1) (fa): the expert body reads a stack's per-expert factors from its device copy only when the call
+    // passes the very host array the copy was made from. A call with a DIFFERENT array gets that array's values: its
+    // answer equals, byte for byte, a handle whose copies were made from that array, and differs from the one the
+    // handle's own factors give. A call with another array holding the same values as the copy's equals the copy's.
+    {
+        enum { AH = 64, AF = 64, AE = 4, AT = 1 };
+        const size_t rb13 = (AH / 64) * 36, rb2 = (AF / 64) * 36;
+        static unsigned char w13[AE * 2 * AF * (AH / 64) * 36], w2[AE * AH * (AF / 64) * 36];
+        uint32_t seed = 9191u;
+#define RNDU() (seed = seed * 1664525u + 1013904223u, seed >> 8)
+        for (size_t i = 0; i < sizeof w13; i++) w13[i] = (unsigned char)RNDU();
+        for (size_t i = 0; i < sizeof w2; i++) w2[i] = (unsigned char)RNDU();
+        for (size_t i = 0; i < sizeof w13; i += 36) memset(w13 + i, 0x38, 4);   // block scales 1.0
+        for (size_t i = 0; i < sizeof w2; i += 36) memset(w2 + i, 0x38, 4);
+#undef RNDU
+        static const float a13[AE] = { 0.5f, 0.75f, 1.25f, 1.5f }, a2[AE] = { 1.0f, 0.5f, 2.0f, 0.25f };
+        static const float b13[AE] = { 2.0f, 0.25f, 3.0f, 0.125f }, b2[AE] = { 0.75f, 1.5f, 0.5f, 3.0f };
+        float c13[AE], c2[AE];   // another array, the same values as a13 / a2
+        memcpy(c13, a13, sizeof c13); memcpy(c2, a2, sizeof c2);
+        float x[AT * AH], wt[AT * AE], yab[AT * AH], ybb[AT * AH], yaa[AT * AH], yac[AT * AH];
+        unsigned char ch[AT * AE] = { 1, 0, 1, 0 };
+        for (int i = 0; i < AH; i++) x[i] = (float)((i * 37) % 17 - 8) / 8.0f;
+        wt[0] = 0.6f; wt[1] = 0.0f; wt[2] = 0.4f; wt[3] = 0.0f;
+        gpu_ink2 *ha = gpu_ink2_bind(), *hb = gpu_ink2_bind();
+        const int a_13 = ha ? gpu_ink2_put(ha, w13, sizeof w13, a13, AE) : -1, a_2 = ha ? gpu_ink2_put(ha, w2, sizeof w2, a2, AE) : -1;
+        const int b_13 = hb ? gpu_ink2_put(hb, w13, sizeof w13, b13, AE) : -1, b_2 = hb ? gpu_ink2_put(hb, w2, sizeof w2, b2, AE) : -1;
+        const bool ran = a_13 >= 0 && a_2 >= 0 && b_13 >= 0 && b_2 >= 0 && gpu_ink2_experts_ok(ha) &&
+            gpu_ink2_experts(ha, a_13, a_2, T_NVFP4, T_NVFP4, rb13, rb2, AH, AF, AE, AT, x, ch, wt, b13, b2, 4.0f, 8.0f, yab) &&
+            gpu_ink2_experts(hb, b_13, b_2, T_NVFP4, T_NVFP4, rb13, rb2, AH, AF, AE, AT, x, ch, wt, b13, b2, 4.0f, 8.0f, ybb) &&
+            gpu_ink2_experts(ha, a_13, a_2, T_NVFP4, T_NVFP4, rb13, rb2, AH, AF, AE, AT, x, ch, wt, a13, a2, 4.0f, 8.0f, yaa) &&
+            gpu_ink2_experts(ha, a_13, a_2, T_NVFP4, T_NVFP4, rb13, rb2, AH, AF, AE, AT, x, ch, wt, c13, c2, 4.0f, 8.0f, yac);
+        CHECK(ran && !memcmp(yab, ybb, sizeof yab) && memcmp(yab, yaa, sizeof yab) && !memcmp(yac, yaa, sizeof yac),
+              "(fa) the expert body with another factor array than its stacks' copies: %s; its answer equals a handle's "
+              "whose copies are that array's (%s), differs from the handle's own factors' (%s); another array with the "
+              "same values equals the copies' (%s)", ran ? "ran" : "did NOT run",
+              ran && !memcmp(yab, ybb, sizeof yab) ? "yes" : "NO", ran && memcmp(yab, yaa, sizeof yab) ? "yes" : "NO",
+              ran && !memcmp(yac, yaa, sizeof yac) ? "yes" : "NO");
+        gpu_ink2_free(ha); gpu_ink2_free(hb);
+    }
     printf(fails ? "FAIL %d\n" : "PASS\n", fails);
     return fails ? 1 : 0;
 }
