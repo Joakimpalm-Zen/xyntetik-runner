@@ -46,6 +46,10 @@ typedef struct {
     char placed;          // the bind's decision: 'W' every view the device computes, 'M' the expert stacks on the
                           // host (--cpu-moe), 'C' the CPU; 0 when no bind was asked for
     size_t need;          // the weights' device bytes the fit counted for that placement
+    // R4.48.59: the expert stacks the ladder left on the host (layer b's gate_up stack: bit b of lad[0][b >> 6], its
+    // down stack: lad[1]) and their count; view_wanted keeps them there. Set by the fit that chose them, or copied
+    // from the shared copy an instance joins
+    uint64_t lad[2][4]; int lad_n;
     struct ink2_share *share;   // the file's shared device copy this instance holds a reference to
     gpu_ink2_kv *kv;      // G2b step 2a: this instance's K/V rings on the device (the host rings then freed), or NULL
     bool attn_on;         // this instance runs the attention core on the device
@@ -115,6 +119,7 @@ typedef struct {
     // R4.48.52: the layers with a stack on the host (bit b: layer b; such a layer's expert body runs on the CPU), and
     // the stacks among host_exp left there for their factor alone (a scaled stack in a type the body runs, not NVFP4)
     uint64_t host_exp_layers[4]; int host_scaled;
+    int lad_n; size_t lad_b;   // R4.48.59: the stacks the ladder left on the host, and their raw bytes
 } dev_walk;
 // R4.48.52: a stack view's layer, from its name (model.layers.<b>.mlp.experts.*); -1 for any other view
 static int exp_layer(const char *name) {
@@ -149,10 +154,22 @@ static bool test_host_view(const char *name) {
     }
     return false;
 }
-static bool view_wanted(gpu_ink2 *h, bool cpu_moe, const ink2_tensor *t) {
+// R4.48.59: an expert stack view's layer and kind (0 gate_up_proj, 1 down_proj) from its name; -1 for any other view
+static int stack_kind(const char *name, int *b) {
+    int n = 0;
+    if (sscanf(name, "model.layers.%d.mlp.experts.%n", b, &n) != 1 || !n || *b < 0 || *b >= 256) return -1;
+    return !strncmp(name + n, "gate_up_proj", 12) ? 0 : !strncmp(name + n, "down_proj", 9) ? 1 : -1;
+}
+static bool lad_has(const ink2_rt *r, const char *name) {
+    int b = -1;
+    const int k = r && r->lad_n > 0 ? stack_kind(name, &b) : -1;
+    return k >= 0 && ((r->lad[k][b >> 6] >> (b & 63)) & 1u);
+}
+static bool view_wanted(const ink2_rt *r, gpu_ink2 *h, bool cpu_moe, const ink2_tensor *t) {
     if (!strcmp(t->name, "model.embed_tokens.weight")) return false;
     if (test_host_view(t->name)) return false;
     if (cpu_moe && strstr(t->name, ".mlp.experts.")) return false;
+    if (lad_has(r, t->name)) return false;   // R4.48.59: a stack the ladder left on the host
     // a view with per-expert factors goes up where its kernel applies them: NVFP4 as before; R4.48.39 stage 2, an
     // expert stack of a type whose segmented kernel has a scaled twin (IQ3_XXS). A scaled dense view stays on the
     // host: the dense products take no factor
@@ -167,7 +184,7 @@ static bool view_wanted(gpu_ink2 *h, bool cpu_moe, const ink2_tensor *t) {
     if (strstr(t->name, ".mlp.experts.")) return gpu_ink2_seg_runs(h, view_qtype(t));
     return gpu_ink2_runs(h, view_qtype(t));
 }
-static bool dev_wanted(const dev_walk *c, const ink2_tensor *t) { return view_wanted(c->r->gpu, c->cpu_moe, t); }
+static bool dev_wanted(const dev_walk *c, const ink2_tensor *t) { return view_wanted(c->r, c->r->gpu, c->cpu_moe, t); }
 // R4.48.45 (R4.48.39's (b)): whether the resident step can run, ONE predicate for its setup (step_plan_make:
 // placed, so from where the views are) and for what the fit and the bind charge for it (share_place, cuda_bind: not
 // placed, so from view_wanted, the placement's own rule). The step needs the head on the device and no factor left
@@ -177,7 +194,7 @@ static bool dev_wanted(const dev_walk *c, const ink2_tensor *t) { return view_wa
 // the stack types the step's bounded expert kernels take (k_mvseg_bf16_n, k_mvseg_nvfp4_n): the one place the list is
 static bool step_stack_type(int type) { return type == T_NVFP4 || type == T_BF16; }
 static bool step_view_up(const ink2_rt *r, gpu_ink2 *h, const ink2_tensor *t, bool placed) {
-    return t && (placed ? t->dev == r : view_wanted(h, false, t));
+    return t && (placed ? t->dev == r : view_wanted(r, h, false, t));
 }
 // R4.48.47 stage A (condition 1): ONE predicate, with a mode. STEP_DECODE is the resident decode step's; STEP_PROMPT
 // (the resident prompt, T > 1) skips the stack test and nothing else: its expert stage is the T > 1 moe body (the
@@ -240,6 +257,12 @@ static int dev_count(void *c_, const ink2_tensor *t) {
     c->exp_all += strstr(t->name, ".mlp.experts.") != NULL;
     if (!dev_wanted(c, t)) {
         const bool expert = strstr(t->name, ".mlp.experts.") != NULL;
+        if (expert && !c->cpu_moe && lad_has(c->r, t->name)) {   // R4.48.59: counted apart from the type's host views
+            const int b = exp_layer(t->name);
+            c->lad_n++; c->lad_b += vb;
+            if (b >= 0) c->host_exp_layers[b >> 6] |= 1ull << (b & 63);
+            return 0;
+        }
         if (strcmp(t->name, "model.embed_tokens.weight") && !(c->cpu_moe && expert)) {
             const int ty = view_qtype(t);
             c->host_b += vb; c->host_n++; c->host_exp += expert;
@@ -481,6 +504,8 @@ typedef struct ink2_share {
     int host_exp, exp_all;   // R4.48.41: the expert stacks among them, and every expert stack of the file
     int host_exp_layers;     // R4.48.52: the layers whose expert body runs on the host (a stack of theirs is there)
     size_t fit_buffers;      // R4.48.54: the 'dev buffers' term the placement counted (fit_reserved_bytes at its fit)
+    uint64_t lad[2][4]; int lad_n;   // R4.48.59: the ladder's stacks on the host (ink2_rt.lad) and their count,
+    size_t lad_b, lad_short;         // their raw bytes, and how many bytes short the whole placement was
     int refs;
     // 'C': the sentence each instance says. Sized for the longest: share_place's do-not-fit sentence, 182 fixed bytes
     // with a device name of up to 159 (cuda_bind's dev[160]) and its numbers, at most 363 bytes with the NUL
@@ -597,7 +622,57 @@ typedef struct {
     size_t step_b;   // R4.48.45: the resident step's bytes in 'small' (0 when the step cannot run: step_can_run)
     // R4.48.47 stage A: the resident prompt: its program width (0: today's route), its bytes, and why it is off
     int prompt_T; size_t prompt_b; const char *prompt_why;
+    int lad_n; size_t lad_b, lad_short;   // R4.48.59: the ladder's stacks on the host, their raw bytes, the shortfall
 } ink2_dev_terms;
+// R4.48.59: give up the least. When the whole placement does not fit, the expert stacks go to the host one at a time
+// in a fixed order (oracle's O1) until the rest fits, and --cpu-moe's placement only when every stack would have to
+// go. The order: the stacks outside the loop (read once a token) before those in it (the loop's layers, [loop_start,
+// loop_end) from the file's header, are read once a pass); then the larger first (its bytes on the device); then the
+// later layer; gate_up before down
+typedef struct { int b, k; size_t dev_b; } lad_stack;
+typedef struct { ink2_rt *r; lad_stack s[512]; int n; } lad_walk;
+static int lad_collect(void *c_, const ink2_tensor *t) {
+    lad_walk *c = c_;
+    int b = -1;
+    const int k = stack_kind(t->name, &b);
+    if (k < 0 || c->n >= 512 || !view_wanted(c->r, c->r->gpu, false, t)) return 0;
+    size_t db = dev_alloc_bytes(view_row_bytes(t) * (size_t)view_rows(t));   // as dev_count counts it
+    if (view_scales(t)) db += dev_alloc_bytes(sizeof(float) * (size_t)view_scales(t));
+    c->s[c->n++] = (lad_stack){ b, k, db };
+    return 0;
+}
+static bool lad_before(const ink2_shape *s, const lad_stack *a, const lad_stack *b) {
+    const bool la = a->b >= s->loop_start && a->b < s->loop_end, lb = b->b >= s->loop_start && b->b < s->loop_end;
+    if (la != lb) return !la;
+    if (a->dev_b != b->dev_b) return a->dev_b > b->dev_b;
+    if (a->b != b->b) return a->b > b->b;
+    return a->k < b->k;
+}
+// the fewest stacks, in the ladder's order, whose leaving lets need (the whole placement's terms as share_place counts
+// them) fit fr; they are marked in r->lad. False, with r->lad empty, when there is no stack to leave or every one would
+// have to go (that is --cpu-moe's placement)
+static bool lad_pick(ink2_rt *r, size_t need, size_t fr) {
+    memset(r->lad, 0, sizeof r->lad);
+    r->lad_n = 0;
+    lad_walk *c = calloc(1, sizeof *c);
+    if (!c) return false;
+    c->r = r;
+    if (ink2g_each_view(r->g, lad_collect, c)) { free(c); return false; }
+    for (int i = 1; i < c->n; i++) {   // insertion sort, stable: at most 512 stacks
+        const lad_stack x = c->s[i];
+        int j = i - 1;
+        while (j >= 0 && lad_before(&r->s, &x, &c->s[j])) { c->s[j + 1] = c->s[j]; j--; }
+        c->s[j + 1] = x;
+    }
+    size_t m = 0;
+    int n = 0;
+    while (n < c->n && (n == 0 || need - m > fr)) m += c->s[n++].dev_b;   // the whole did not fit: one at least
+    const bool ok = n > 0 && n < c->n && need - m <= fr;
+    for (int i = 0; ok && i < n; i++) r->lad[c->s[i].k][c->s[i].b >> 6] |= 1ull << (c->s[i].b & 63);
+    r->lad_n = ok ? n : 0;
+    free(c);
+    return ok;
+}
 static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batch, int n_ctx, int n_slots,
                         const char *dev, bool step_req, bool prompt_req, ink2_dev_terms *dry) {
     sh->placed = 'C';
@@ -632,7 +707,12 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
     const bool step_fit = step_b > 0;
     small += step_b;
     // every slot's own rings (and on the block path its convolution histories), counted N times
-    const size_t inst = (size_t)n_slots * dev_instance_bytes(r, attn_dev, block_dev ? sp->conv_k - 1 : 0, step_fit);
+    size_t inst = (size_t)n_slots * dev_instance_bytes(r, attn_dev, block_dev ? sp->conv_k - 1 : 0, step_fit);
+    // R4.48.59: a placement with an expert stack on the host (the ladder's, or --cpu-moe's) runs no resident step (it
+    // needs every stack on the device), so it counts the small tensors and the slots without the step's bytes
+    const size_t small_all = small, inst_all = inst;
+    const size_t small_lad = small - step_b,
+                 inst_lad = (size_t)n_slots * dev_instance_bytes(r, attn_dev, block_dev ? sp->conv_k - 1 : 0, false);
     // the block's buffers at a chunk of T, by the largest layer's widths
     const int c_max = sp->n_kv * sp->head_dim > sp->swa_n_kv * sp->swa_head_dim ? sp->n_kv * sp->head_dim
                                                                                    : sp->swa_n_kv * sp->swa_head_dim;
@@ -640,11 +720,20 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
     const char *ne = getenv("RUNNER_INKLING2_CUDA_TEST_NO_EXP");
     const char *capv = getenv("RUNNER_INKLING2_CUDA_TEST_FREE");   // TEST-ONLY: the free figure the fit reads, capped
     const char *pf = getenv("RUNNER_INKLING2_CUDA_TEST_PUT_FAIL");
-    size_t need_w = 0, fr = 0;
-    for (int k = cpu_moe_req ? 1 : 0; k < 2; k++) {
-        const bool cm = k == 1;
+    size_t need_w = 0, fr = 0, lad_short = 0;
+    memset(r->lad, 0, sizeof r->lad);
+    r->lad_n = 0;
+    bool lad_ok = false;
+    // R4.48.59: every weight on the device (k 0); else the ladder's fewest expert stacks on the host (k 1, when it found
+    // a count); else every stack on the host, as --cpu-moe (k 2)
+    for (int k = cpu_moe_req ? 2 : 0; k < 3; k++) {
+        if (k == 1 && !lad_ok) continue;
+        const bool cm = k == 2;
+        small = k >= 1 ? small_lad : small_all;
+        inst = k >= 1 ? inst_lad : inst_all;
+        if (cm) { memset(r->lad, 0, sizeof r->lad); r->lad_n = 0; }
         const bool exp_dev = !cm && gpu_ink2_experts_ok(h) && !(ne && !strcmp(ne, "1"));
-        dev_walk c = { r, cm, 0, 0, -1, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, { 0 }, 0 };
+        dev_walk c = { r, cm, 0, 0, -1, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, { 0 }, 0, 0, 0 };
         size_t tot = 0;
         // the output buffer holds T rows of every product but the head, and at least one head row: a forward asks for
         // its last row only (INK2_LOGITS_LAST); a keep-all forward's head runs its columns in groups (gpu_ink2_lin)
@@ -669,17 +758,18 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
             break;
         }
         if (capv && *capv) { const size_t cv = (size_t)strtoull(capv, NULL, 10); if (cv < fr) fr = cv; }
-        if (!cm) need_w = c.need;
+        if (k == 0) need_w = c.need;
         sh->fit_free = fr;
         if (dry) {   // field by field: a later placement's terms must not wipe the whole placement's
             dry->placed = 'C'; dry->weights = c.need; dry->small = small; dry->slots = inst; dry->kept = RES;
-            dry->step_b = step_b;
+            dry->step_b = k >= 1 ? 0 : step_b;
             dry->prompt_T = 0; dry->prompt_b = 0;
             dry->prompt_why = cm ? "its expert stacks are on the host" : "the whole placement does not fit";
             dry->reserved = fit_reserved_bytes(h); dry->free_b = fr; dry->total_b = tot;
             dry->dev_raw = c.dev_raw; dry->host_b = c.host_b; dry->host_n = c.host_n; dry->host_exp = c.host_exp;
             dry->host_types = c.host_types; dry->host_exp_types = c.host_exp_types; dry->host_scaled = c.host_scaled;
-            if (!cm) { dry->whole = true; dry->w_weights = c.need; dry->w_small = small; dry->w_slots = inst; dry->w_reserved = dry->reserved;
+            dry->lad_n = c.lad_n; dry->lad_b = c.lad_b; dry->lad_short = lad_short;
+            if (k == 0) { dry->whole = true; dry->w_weights = c.need; dry->w_small = small; dry->w_slots = inst; dry->w_reserved = dry->reserved;
                        dry->w_host_n = c.host_n; }
         }
         // R4.48.47 stage A (condition 1): the resident prompt's term, once the whole placement fits without it
@@ -688,6 +778,7 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
         const char *pwhy = NULL;
         if (!cm && c.need + small + inst + RES <= fr) {
             if (!prompt_req) pwhy = "RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1";
+            else if (r->lad_n > 0) pwhy = "the ladder left some of its expert stacks on the host";
             else if (!block_dev || !exp_dev || !gpu_ink2_prompt_ok(h) || !step_can_run(r, h, STEP_PROMPT))
                 pwhy = "its plan does not run whole on the device";
             else if (!(ptT = prompt_pick(r, h, T, c.need + small + inst + RES, fr, step_fit, n_slots, &pb)))
@@ -703,6 +794,11 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
             return;
         }
         if (c.need + small + inst + RES > fr) {   // this placement does not fit: the next, or the CPU
+            // R4.48.59: the whole placement's shortfall, and the ladder's count of stacks to leave on the host
+            if (k == 0 && exp_dev) {
+                lad_short = c.need + small + inst + RES - fr;
+                lad_ok = lad_pick(r, c.need + small_lad + inst_lad + RES, fr);
+            }
             // the whole-device attempt's expert-body buffers go before the retry, so it reads the memory it has
             if (exp_dev) gpu_ink2_release_experts(h);
             continue;
@@ -710,7 +806,7 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
         // fits: up it goes (the views in the file's walk order; a failed put leaves the CPU, P0)
         r->dev_of = calloc((size_t)c.n, sizeof *r->dev_of);
         r->n_dev = 0;
-        dev_walk u = { r, cm, 0, c.n, pf && *pf ? atoi(pf) : -1, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, { 0 }, 0 };
+        dev_walk u = { r, cm, 0, c.n, pf && *pf ? atoi(pf) : -1, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, { 0 }, 0, 0, 0 };
         if (!r->dev_of || ink2g_each_view(r->g, dev_put, &u) || r->n_dev != c.n) {
             snprintf(sh->why, sizeof sh->why, "inkling2_loop's weights could not be put on %s", dev);
             free(r->dev_of); r->dev_of = NULL; r->n_dev = 0;
@@ -732,6 +828,14 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
         sh->fit_buffers = fit_reserved_bytes(h);
         sh->block_dev = block_dev; sh->n_views = c.n; sh->host_n = c.host_n; sh->host_types = c.host_types;
         sh->host_exp = c.host_exp; sh->exp_all = c.exp_all; sh->host_exp_layers = mask_count(c.host_exp_layers);
+        memcpy(sh->lad, r->lad, sizeof sh->lad);
+        sh->lad_n = r->lad_n; sh->lad_b = c.lad_b; sh->lad_short = lad_short;
+        if (k == 1)
+            fprintf(stderr, "note: inkling2_loop's %.2f GB of weights do not fit the %.2f GB free on %s for %d slot%s at "
+                            "a chunk of %zu (-b), %.0f MiB short; %d of its %d expert stacks stay on the host, the ones "
+                            "outside the loop first and the larger first (a smaller -c or -b that frees as much puts "
+                            "every weight on the device)\n", need_w / 1e9, fr / 1e9, dev, n_slots, n_slots > 1 ? "s" : "",
+                    T, lad_short / 1048576.0, r->lad_n, c.exp_all);
         if (cm && !cpu_moe_req)
             fprintf(stderr, "note: inkling2_loop's %.2f GB of weights do not fit the %.2f GB free on %s for %d slot%s "
                             "at a chunk of %zu (-b); its expert stacks stay on the host (as --cpu-moe)\n", need_w / 1e9,
@@ -739,6 +843,8 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
         r->gpu = NULL;
         return;
     }
+    memset(r->lad, 0, sizeof r->lad);
+    r->lad_n = 0;
     if (!sh->why[0])
         snprintf(sh->why, sizeof sh->why, "inkling2_loop's weights for the device do not fit the %.2f GB free on %s "
                  "for %d slot%s (after its context, module and buffers, with 0.54 GB kept), not with its expert stacks "
@@ -1092,7 +1198,9 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
         const int n = sh->n_views;
         r->dev_of = calloc((size_t)n, sizeof *r->dev_of);
         r->n_dev = 0;
-        dev_walk a = { r, sh->placed == 'M', 0, n, -1, 0, 0, 0, true, 0, 0, 0, 0, 0, 0, 0, { 0 }, 0 };
+        memcpy(r->lad, sh->lad, sizeof r->lad);   // R4.48.59: the copy's ladder, so the walk sees its views
+        r->lad_n = sh->lad_n;
+        dev_walk a = { r, sh->placed == 'M', 0, n, -1, 0, 0, 0, true, 0, 0, 0, 0, 0, 0, 0, { 0 }, 0, 0, 0 };
         if (!r->dev_of || ink2g_each_view(r->g, dev_put, &a) || r->n_dev != n) {
             free(r->dev_of); r->dev_of = NULL; r->n_dev = 0;
             pthread_mutex_unlock(&g_share_mu);
@@ -1220,11 +1328,17 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
         r->prompt_on = ok;
         r->prompt_T = ok ? sh->prompt_T : 0;
     }
-    char hosted[320] = "";
+    char hosted[640] = "";
     if (sh->host_n > 0) {   // R4.48.37: say which weights the device does not hold
         char tl[200];
         type_list(sh->host_types, tl, sizeof tl);
         snprintf(hosted, sizeof hosted, "; %d tensors (%s) stay on the host, their products on the CPU", sh->host_n, tl);
+    }
+    if (sh->lad_n > 0) {   // R4.48.59: how many, the rule, and what would bring them back
+        const size_t o = strlen(hosted);
+        snprintf(hosted + o, sizeof hosted - o, "; %d expert stacks stay on the host by the ladder (outside the loop "
+                 "first, the larger first: every weight on the device is %.0f MiB short; a smaller -c or -b that frees as "
+                 "much puts them on the device)", sh->lad_n, sh->lad_short / 1048576.0);
     }
     fprintf(stderr, "inkling2_loop: the weights on CUDA (%s): %d tensors, %.3f GB, their stored rows%s; their products "
                     "on the device%s; attention blocks and resident decode when enabled%s%s%s\n", dev, r->n_dev,
@@ -1828,13 +1942,17 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     type_list(t.host_types, tl, sizeof tl);
     // R4.48.52: a scaled stack in a type the expert body runs stays on the host for its per-expert factor, not its
     // type: the host-weights line counts the two reasons apart
-    if (t.placed != 'C' && t.host_n > 0) {
+    if (t.placed != 'C' && (t.host_n > 0 || t.lad_n > 0)) {
         // R4.48.37: some product views stay on the host (their type has no CUDA product kernel), so the placement is
         // stated in bytes, not as "every weight on the device"
         // under --cpu-moe the stacks are on the host by the placement, and the bytes are the other product weights'
-        printf("  device        CUDA route: %s%zu of %zu %s bytes on the device; %d tensors (types %s) run on the host\n",
+        // R4.48.59: and the stacks the ladder left there, counted apart
+        char hn[96] = "", ln[160] = "";
+        if (t.host_n > 0) snprintf(hn, sizeof hn, "; %d tensors (types %s) run on the host", t.host_n, tl);
+        if (t.lad_n > 0) snprintf(ln, sizeof ln, "; %d expert stacks on the host by the ladder", t.lad_n);
+        printf("  device        CUDA route: %s%zu of %zu %s bytes on the device%s%s\n",
                t.placed == 'M' ? "the expert stacks on the host (--cpu-moe); of the other product weights, " : "",
-               t.dev_raw, t.dev_raw + t.host_b, t.placed == 'M' ? "weight" : "product weight", t.host_n, tl);
+               t.dev_raw, t.dev_raw + t.host_b + t.lad_b, t.placed == 'M' ? "weight" : "product weight", hn, ln);
     } else {
         printf("  device        CUDA route: %s%s%s\n", placed_words(t.placed), t.placed == 'C' ? ": " : "", t.placed == 'C' ? dwhy : "");
     }
@@ -1846,6 +1964,12 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     else if (t.placed != 'C' && t.host_n > 0)
         printf("  host weights  %.2f GiB (%zu bytes: %d tensors whose types the CUDA products do not run (%s); their "
                "products run on the CPU)\n", t.host_b / 1073741824.0, t.host_b, t.host_n, tl);
+    if (t.placed != 'C' && t.lad_n > 0)   // R4.48.59: why, which rule, and what would bring them back
+        printf("  ladder        %.2f GiB (%zu bytes: %d expert stacks left on the host because every weight on the "
+               "device is %zu bytes (%.0f MiB) short; the ladder leaves the stacks outside the loop first, the larger "
+               "first, one at a time until the rest fits; a smaller context (-c) or chunk (-b) that frees as much puts "
+               "every weight on the device)\n", t.lad_b / 1073741824.0, t.lad_b, t.lad_n, t.lad_short,
+               t.lad_short / 1048576.0);
     printf("  dev buffers   %.2f GiB (%zu bytes: the products', experts', attention's, block's and message step's "
            "reservations at a chunk of %zu)\n",
            t.reserved / 1073741824.0, t.reserved, (size_t)n_batch);
@@ -1866,7 +1990,7 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
         printf("  whole         %.2f GiB of weights (%zu bytes) and %.2f GiB besides them (non-weight %zu bytes): %s, %s\n",
                t.w_weights / 1073741824.0, t.w_weights, wrest / 1073741824.0, wrest,
                t.w_host_n > 0 ? "every weight the CUDA products run on the device" : "every weight on the device",
-               t.placed == 'W' ? "the placement above" : "what a device holding it would need");
+               t.placed == 'W' && !t.lad_n ? "the placement above" : "what a device holding it would need");
     }
     printf("  dev free      %.2f GiB of %.2f GiB (after the context, the module and the buffers)\n",
            t.free_b / 1073741824.0, t.total_b / 1073741824.0);
@@ -1881,8 +2005,10 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
         ink2_dev_terms ta;
         char awhy[512] = "";
         if (fit_device(path, n_ctx, n_batch, slots, mp, akind, &ta, awhy, sizeof awhy)) {
-            if (kind == INK2_KV_Q8 && t.placed == 'W') dv = ta.placed == 'W' ? "FITS" : "FITS WITH --kv q8";
-            if (kind == INK2_KV_F32 && t.placed != 'W' && ta.placed == 'W') dv = "FITS WITH --kv q8";
+            // R4.48.59: the other cache's fit counts only when every weight goes up (a ladder's partial placement is 'W')
+            const bool tw = t.placed == 'W' && !t.lad_n, aw = ta.placed == 'W' && !ta.lad_n;
+            if (kind == INK2_KV_Q8 && tw) dv = aw ? "FITS" : "FITS WITH --kv q8";
+            if (kind == INK2_KV_F32 && !tw && aw) dv = "FITS WITH --kv q8";
         }
     }
     // R4.48.37: a fit with weights left on the host says so; the verdict's first word is the generic vocabulary's
@@ -1892,6 +2018,10 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
         snprintf(dvx, sizeof dvx, "; %d expert stack tensors run on the host (%s)", t.host_exp, tle);
     else if (t.placed != 'C' && t.host_n > 0)
         snprintf(dvx, sizeof dvx, "; %d tensors run on the host (%s)", t.host_n, tl);
+    if (t.placed != 'C' && t.lad_n > 0) {   // R4.48.59
+        const size_t o = strlen(dvx);
+        snprintf(dvx + o, sizeof dvx - o, "; %d expert stacks on the host by the ladder", t.lad_n);
+    }
     printf("  dev verdict   %s%s\n", dv, dvx);
     return (avail && total > avail) || t.placed == 'C' || (t.placed == 'M' && !mp->cpu_moe) ? 1 : 0;
 }
@@ -1918,7 +2048,7 @@ int model_inkling2_cuda_host_stacks(const model_t *m, int *total) {
     const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
     if (!r || !r->gpu || !r->share) return -1;
     if (total) *total = r->share->exp_all;
-    return r->placed == 'M' ? r->share->exp_all : r->share->host_exp;
+    return r->placed == 'M' ? r->share->exp_all : r->share->host_exp + r->share->lad_n;
 }
 bool model_inkling2_act8(const model_t *m) {
     const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
