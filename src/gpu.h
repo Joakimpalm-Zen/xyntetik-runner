@@ -816,6 +816,9 @@ bool       gpu_ink2_test_rms_rows(gpu_ink2 *h, const float *x, const float *wt, 
 // TEST-ONLY (R4.48.47 stages B, C): an NVFP4 / IQ3_XXS segmented product through the expert tile and the decode body
 bool       gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_out, int E, const float *esc,
                               const int *cnt, const float *x, float *y_tile, float *y_ref, long *tile_cols);
+// TEST-ONLY (R4.48.33): an NVFP4 segmented product with the stack's address off a 4-byte boundary by off (1..3)
+bool       gpu_ink2_test_seg_misaligned(gpu_ink2 *h, const void *w, int n_in, int n_out, int E, const float *esc,
+                                        const int *cnt, const float *x, int off, float *y_route, float *y_shipped);
 // TEST-ONLY (R4.48.33): an NVFP4 segmented product through the route's decode body and the shipped k_mvseg_nvfp4
 bool       gpu_ink2_test_seg_vs_shipped(gpu_ink2 *h, const void *w, int n_in, int n_out, int E, const float *esc,
                                         const int *cnt, const float *x, float *y_route, float *y_shipped);

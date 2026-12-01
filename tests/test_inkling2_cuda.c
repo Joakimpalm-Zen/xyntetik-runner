@@ -3547,6 +3547,43 @@ int main(int argc, char **argv) {
               ran && !memcmp(yac, yaa, sizeof yac) ? "yes" : "NO");
         gpu_ink2_free(ha); gpu_ink2_free(hb);
     }
+    // R4.48.33 (wa): the decode body's word reads assume a 4-aligned stack (cuMemAlloc's addresses are). With the
+    // stack's device address 1, 2 or 3 bytes off that boundary, the route's launch takes the shipped byte kernel:
+    // its answer equals the shipped k_mvseg_nvfp4's at the same address, every output bit for bit, at both expert
+    // shapes, factors given and not. (Last in this file: without the guard a word read off its boundary fails the
+    // context, so nothing after it would run.)
+    {
+        static const struct { int n_in, n_out; } sh[] = { { 2304, 2304 }, { 1152, 2304 } };
+        static const int cnt[3] = { 1, 2, 5 };
+        const int E = 3, ncol = 8;
+        uint32_t seed = 7171u;
+#define RNDU() (seed = seed * 1664525u + 1013904223u, seed >> 8)
+        for (size_t k = 0; k < sizeof sh / sizeof *sh; k++) {
+            const int n_in = sh[k].n_in, n_out = sh[k].n_out;
+            const size_t wn = (size_t)E * n_out * (n_in / 64) * 36, yn = (size_t)ncol * n_out;
+            unsigned char *w = malloc(wn);
+            float *x = malloc(sizeof(float) * (size_t)ncol * n_in), *yr = malloc(sizeof(float) * yn);
+            float *ys = malloc(sizeof(float) * yn), esc[3] = { 0.5f, 0.625f, 0.75f };
+            if (!w || !x || !yr || !ys) { CHECK(0, "(wa) out of memory"); free(w); free(x); free(yr); free(ys); break; }
+            for (size_t i = 0; i < wn; i++) w[i] = (unsigned char)RNDU();
+            for (size_t i = 0; i < wn; i += 36) w[i] = (unsigned char)(0x30 + RNDU() % 16);   // finite block scales
+            for (size_t i = 0; i < (size_t)ncol * n_in; i++) x[i] = (float)((int)(RNDU() % 2001u) - 1000) / 250.0f;
+            for (int off = 1; off <= 3; off++)
+                for (int wf = 0; wf < 2; wf++) {
+                    gpu_ink2 *h = gpu_ink2_bind();
+                    const bool ran = h && gpu_ink2_test_seg_misaligned(h, w, n_in, n_out, E, wf ? esc : NULL, cnt, x,
+                                                                       off, yr, ys);
+                    long nd = 0;
+                    for (size_t i = 0; ran && i < yn; i++) nd += memcmp(yr + i, ys + i, 4) != 0;
+                    CHECK(ran && nd == 0, "(wa) the stack %d byte%s off a 4-byte boundary, %d -> %d, factors %s: %s; %ld "
+                          "of %zu outputs differ from the shipped k_mvseg_nvfp4's at the same address (want 0)", off,
+                          off > 1 ? "s" : "", n_in, n_out, wf ? "given" : "none", ran ? "ran" : "did NOT run", nd, yn);
+                    gpu_ink2_free(h);
+                }
+            free(w); free(x); free(yr); free(ys);
+        }
+#undef RNDU
+    }
     printf(fails ? "FAIL %d\n" : "PASS\n", fails);
     return fails ? 1 : 0;
 }
