@@ -66,6 +66,7 @@ above as "another machine, same bytes".
   floating-point sequence can differ legitimately. Cross-build
   verification is what the T2 token tier is for; bit-identity across
   rebuilds is not promised and will not be.
+- **The same binary on a different C library version is not promised the same floating-point values.**
 - **Cross-engine identity is not promised.** The same GGUF in another
   runtime samples its own tokens. Adapter files interoperate (measured:
   a Runner-trained adapter scores identically served by llama.cpp);
@@ -79,10 +80,16 @@ above as "another machine, same bytes".
 
 ## Why the edges are where they are
 
-The determinism boundary follows what a single binary controls. Inside
-one executable, the instruction sequence is fixed, so accumulation
-order and math-library behavior are fixed, and byte-identity is
-enforceable. Across builds, libm and codegen legitimately differ, so
+The determinism boundary follows what a single binary controls.
+Inside one executable the instruction sequence is fixed, so accumulation
+order is fixed. On Linux the vector math routines (`expf`, `tanhf` and
+others) come from the system's C library, so the same executable can
+compute different floating-point values under a different glibc version.
+Measured in December 2026: one binary gave different logit bytes on glibc
+2.39 and 2.43 for one of two models, with the same tokens on both.
+Byte-identical replay is therefore claimed for the same executable on the
+same system libraries; anything else is the token tier.
+Across builds, libm and codegen legitimately differ, so
 the honest cross-build claim is token identity under replay, which is
 what `--verify` implements. Claims stronger than the mechanism can
 enforce would eventually be false somewhere; this project would rather
