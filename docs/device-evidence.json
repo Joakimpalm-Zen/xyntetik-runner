@@ -48,19 +48,19 @@
         "gpu_backend": "cuda"
       },
       "last_verified": {
-        "date": "2026-11-30",
-        "commit": "f99e1e4cbf2f3c42c2fad9e8e1187f306d8db009",
-        "ran": "scripts/cuda-gate.sh on the release-recipe build of f99e1e4c, the release/1.22.1 pin (gcc 15.2.0, -O3 -ffast-math -std=gnu11 -march=x86-64-v3, 0 warnings; every make through tools/release-make, the runner byte-identical before and after), 29 of 29 steps pass (caps, 27 device steps, binary-unchanged): test-tc-overflow, test-cuda-iquants, test-cuda-gated, test-cuda-kv-fp4, test-cuda-kv-f32, test-cuda-nvfp4, test-cuda-qwen4exp, test-cuda-qwen35moe, test-cuda-q3k, test-cuda-tc-kq, test-cuda-i8, test-cuda-moe-legacy, test-cuda-varff, test-cuda-tc2-bytes, test-cuda-moe-twin, test-cuda-keepn, test-cuda-moe-replay, test-cuda-batch-identity, test-cuda-hybrids, test-cuda-olmo2, test-cuda-attn-wide, test-cuda-spec-identity, test-cuda-longrope, test-cuda-batch-columns, test-cuda-batch-q35, test-cuda-moe-limb-fixture, cpu_cuda_check (Qwen3-0.6B-Q8_0.gguf, 64 tokens); test-cuda-gated 543 tests, 19 skipped, 0 failed",
+        "date": "2026-12-01",
+        "commit": "53d050a5c71a091179e959ef4ec1efc67d240a1d",
+        "ran": "scripts/cuda-gate.sh: test-tc-overflow, test-cuda-iquants, test-cuda-gated, test-cuda-kv-fp4, test-cuda-kv-f32, test-cuda-nvfp4, test-cuda-qwen4exp, test-cuda-qwen35moe, test-cuda-q3k, test-cuda-tc-kq, test-cuda-i8, test-cuda-moe-legacy, test-cuda-varff, test-cuda-tc2-bytes, test-cuda-moe-twin, test-cuda-keepn, test-cuda-moe-replay, test-cuda-batch-identity, test-cuda-hybrids, test-cuda-olmo2, test-cuda-qknorm-full, test-cuda-attn-wide, test-cuda-spec-identity, test-cuda-longrope, test-cuda-batch-columns, test-cuda-batch-q35, test-cuda-moe-limb-fixture, cpu_cuda_check (Qwen3-0.6B-Q8_0.gguf, 64 tokens)",
         "result": "pass",
         "caps": {
-          "version": "1.22.1",
+          "version": "1.23.0",
           "os": "linux",
           "arch": "x86_64",
           "cpu_cores": 24,
           "gpu_backend": "cuda",
           "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
         },
-        "evidence": "docs/device-runs-2026-11-30/linux-x86_64-cuda/cuda-gate-20261130T232216Z.json"
+        "evidence": "docs/device-runs-2026-12-01/linux-x86_64-cuda/cuda-gate-20261201T181654Z.json"
       }
     },
     {

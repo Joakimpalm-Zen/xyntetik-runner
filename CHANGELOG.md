@@ -11,6 +11,673 @@ file each, until the release folds them in below. Add a new entry there, not her
 
 ## Unreleased
 
+## v1.23.0 - 2026-12-01
+
+- Fix an exit-time leak on the refusal of `--session-out` (and `--suspend-after`) for a model whose session image `--resume` would refuse: the refusal now releases the loaded model and tokenizer before it exits, as every other exit after the load does. Found by the sanitized suite; the message and the exit code are unchanged, and there is no other behaviour change.
+- **Determinism scope for Linux same-binary replay** (#1096, #1097, #1098).
+  - On Linux the vector math routines (`expf`, `tanhf` and others) come from the system's C library, so the same executable can compute different floating-point values under a different glibc version. Measured in December 2026: one binary gave different logit bytes on glibc 2.39 and 2.43 for one of two models, with the same tokens on both. Byte-identical replay is therefore claimed for the same executable on the same system libraries; anything else is the token tier. On Linux, same-binary replay also requires the same C library version as the recording run.
+
+- **Inkling 2 Mini admission record addendum** (#1085).
+  - The Inkling 2 Mini admission record carries a dated addendum. Its published fidelity figures were measured on the serial float32 engine (`RUNNER_INKLING2_ROUTE=reference`). The default CPU route since 1.22.0 is the vectorized one; the addendum lists its figures on the released 1.22.1 binary beside the published ones, and on UD-Q8_K_XL they depend on the build. The published figures are unchanged.
+
+- Run the Gemma 4 and Muse Glimmer output softcap and the Muse Glimmer and Granite logit scales on the existing CPU thread pool on GCC builds (the Linux and Windows releases), keeping the per-logit operation order for both CPU and device forwards; macOS builds and any clang build keep the serial path and its existing bits.
+
+- **A session image Inkling 2 Mini can't resume is no longer written** (R4.48.57).
+  - 1.22.0 and 1.22.1 wrote a session image for such a model (`--session-out`, exit 0) that `--resume` then refused
+    ("this model's KV layout ... cannot be resumed"). The manual already said such a model cannot be imaged.
+  - Now `--session-out` and `--suspend-after` refuse at the start, with the sentence `--resume` prints. The server's
+    `POST /v1/runner/sessions` refuses with 409 (`session_unsupported`), where it handed out an image its own resume
+    then refused. One check decides it for the save, the resume and the server.
+  - No model's output changes: where an image is written today, it still is.
+
+- **Inkling 2's opt-in CUDA route keeps 256 MiB of the card free on Linux, down from 512 MiB** (R4.48.53.1). Windows keeps 512 MiB.
+  - On a card where the file doesn't fit whole, more of it now stays on the device: one expert stack or more in most settings, and some settings now fit whole.
+  - On Linux, once a file is loaded the route asks for no more device memory; a program that fills the card afterwards is the one the driver refuses.
+  - The load line says how much it kept, and the sentence when nothing fits reads the figure.
+
+- **Inkling 2's opt-in CUDA route runs IQ4_NL expert stacks' prompt columns in tiles, with the same results** (R4.48.47.4).
+  - The expert body used to run each prompt column of an IQ4_NL stack on its own. It now runs up to 16 columns at a time, and each column's sum is the decode body's, bit for bit.
+  - On a 16 GB card a 96K community file's prompt runs 1.05x faster; decode is unchanged.
+
+- **The same results, about 4-5% faster decode on files with NVFP4 expert stacks on the CUDA route** (R4.48.33).
+
+- **Inkling 2's opt-in CUDA route decodes faster where the resident decode step doesn't run, with the same results** (R4.48.47.3).
+  - On a 16 GB card, a 96K community file decodes at 31.9 tokens a second instead of 29.8 (1.07x). The head's softcap runs on the thread pool, and constant data is no longer uploaded again at every layer.
+  - Every logit row is unchanged, byte for byte, on the CUDA route and on the CPU route.
+
+- **CUDA full-width QK-norm (`k_qknorm_full`) speeds up OLMo 2/3 decode with bit-identical output** (R18.12.8).
+  - Adds a shared-memory staged kernel (`k_qknorm_full`) for full-width QK norms (`qk_norm_full`), keeping `k_qknorm` and all per-head QK-norm families untouched.
+  - All threads in a 512-thread block stage `x` into shared memory, the same 64 chains accumulate in the same FMA order with the same 64-way tree reduction and `rsqrtf`, and write-back is spread across all threads; falls back to `k_qknorm` if shared memory exceeds 48 KB.
+  - Covers decode, prompt prefill, and batched decode through `enc_qk_norm`.
+  - Verified bit-identical to `k_qknorm` across 8 widths/shapes x 5 block sizes (`test-cuda-qknorm-full`), `test-cuda-olmo2`, and unchanged CUDA `tier-smoke` pins for OLMo 2 1B F16 and OLMo 3 7B Think Q8_0.
+
+- **Inkling 2 Mini's Q4_K and Q5_0 expert stacks run on CUDA** (R4.48.39 stage 2).
+  - On the opt-in CUDA route, a community file whose gate_up stacks are Q4_K and whose down stacks are partly Q5_0
+    kept those stacks on the host. They now run on the device through `k_mvseg_q4_K` and `k_mvseg_q5_0`, the
+    segmented twins of the house's `k_gemv_q4_K` and `k_mv_q5_0`.
+  - Unscaled stacks only: a stack of either type with per-expert factors stays on the host.
+  - A dense Q5_0 product runs on the device too.
+  - Files without these types keep their kernels and bits.
+  - On a 16 GB card, an IQ3_M community file with every weight on the device at a 48K context decodes 1.54x what it
+    did (34.25 against 22.26 tok/s), and its prompt runs 2.1x.
+
+- **The desktop tray on Linux** (R18.15). `runner --tray`, and a `--serve` or `-i` run at a terminal in a desktop
+  session, put Runner's icon and menu in the desktop's tray: the instances live on the machine, stop, start the
+  managed model, pick a model, launch at login and quit, as on macOS and Windows.
+  - It is a StatusNotifierItem with a `com.canonical.dbusmenu` menu on the session bus. It was run live on Ubuntu's
+    GNOME desktop with its AppIndicator extension. KDE Plasma, and XFCE or Cinnamon with their tray plugins, host the
+    same protocol and were not run live.
+  - libdbus-1 is loaded with `dlopen` when a tray starts, through Runner's own declarations, so the build needs no
+    `-dev` package and the binary names no new library.
+    - Without the library, a session bus, a display or a tray host, `--tray` ends with one line saying which is
+      missing, and exit code 1. Every other command is unchanged.
+    - A serve or chat run raises a tray only when a session bus, a display and a tray host are all there.
+  - Launch at login writes `~/.config/autostart/xyntetik-runner-tray.desktop` (or under `$XDG_CONFIG_HOME`), with
+    the binary's absolute path quoted. Turning it off removes the file.
+  - Pick model uses the desktop's file chooser portal, then zenity or kdialog run without a shell. With none of the
+    three, the row is disabled.
+  - When the session bus goes away (a logout), the tray ends the way Quit ends it, stopping its managed server.
+  - When the tray host goes away and stays gone for 30 s, the tray ends the same way, saying so on stderr. A shell
+    restart inside the window only re-registers the item. Quit stops the server the tray started and only that one,
+    so a `--serve` someone else started keeps running.
+  - Menu ids are the rows' own and never reused, so a late click acts on the row it meant or on nothing.
+  - `tests/test_tray_linux.c` runs the tray on a private session bus against a fake tray host. It checks:
+    - registration;
+    - the icon's ARGB32 bytes at five sizes;
+    - the menu tree against the core's items;
+    - a live click on the autostart row;
+    - Quit;
+    - no host and no bus;
+    - the bus killed under a tray with a managed server.
+  - The same test static-asserts Runner's libdbus declarations against the real `<dbus/dbus.h>`. CI checks that
+    `runner` has no `DT_NEEDED` entry for libdbus, and runs the non-tray commands and `--tray` in a container
+    without libdbus.
+  - Known limit: the icon is drawn light for GNOME's dark top bar; it cannot follow the theme.
+
+- **Inkling 2 Mini on CUDA gives up the least when a file doesn't fit whole** (R4.48.59).
+  - Before, a file whose every weight didn't fit the card fell straight to every expert stack on the host (as
+    `--cpu-moe`), about 1 GB of weights on the device. Since the IQ3/IQ4 stacks run on the device (R4.48.39), that hit
+    community files at their named contexts on a 16 GB card: a 96K file at 96K, a 64K file at 64K.
+  - Now the expert stacks go to the host one at a time, the ones outside the loop first and the larger first, until
+    the rest fits. Every stack on the host comes only when every one would have to go.
+  - **Output changes with the CUDA route on** (`RUNNER_INKLING2_CUDA=1`). A file that doesn't fit whole now keeps most
+    of its expert stacks on the device. Its logits differ in the last bits from an all-host placement, as CUDA and CPU
+    products always have. On a 16 GB card this includes the released UD-Q8_K_XL and UD-Q4_K_XL files at every context.
+    The default route (the CPU) is unchanged.
+  - `--info fit` and the load line say how many stacks went to the host, how many bytes short every weight on the
+    device was, and that a smaller `-c` or `-b` freeing as much puts every weight on the device.
+  - A placement with a stack on the host runs no resident decode step or prompt, and its fit no longer counts their
+    bytes.
+  - `-b`'s documented default now says what an `inkling2_loop` file gets: the CPU route's cap of `256` on every
+    route (R4.48.20). `runner --help` and the manual's batch table said `512`.
+
+- **Inkling 2 Mini's attention logits in a prompt run by query tiles on CUDA, with the same bits** (R4.48.47).
+  - A block takes 16 queries and 64 keys of one head and reads each key row once for all 16. Each logit is the
+    per-key kernel's own expression in the same order, so every row is unchanged bit for bit. A decode step keeps the
+    per-key kernel.
+  - On the 16 GB file on a 16 GB sm_120 GPU, a 512-token prompt reads 217 tokens a second against 201 (4.61 against
+    4.97 ms a prompt token). The attention kernels take 0.288 ms a prompt token against 0.649; at a 4,141-token
+    prompt, 0.989 against 2.615, and the prompt's GPU time 5.33 against 6.94 ms a prompt token.
+  - It does not reach its own gate, 0.15 ms a prompt token for the attention kernels: the output kernel and the
+    relative bank are unchanged. Nor does the prompt reach the line this work aims at, 2.5 times the speed before it
+    (4.48 ms a prompt token on that file): it takes 4.61, 2.41 times.
+
+- **Inkling 2 Mini files whose loop-control matrices are F32 read prompts faster on CUDA, with the same bits**
+  (R4.48.39.1).
+  - On the CUDA route those products ran a launch a column, 288 launches a prompt token. They now run as batched
+    tiles of 16 columns, each column's bits the per-column product's.
+  - A 96K community file reads a 512-token prompt at 193 tokens a second against 172 on a 16 GB sm_120 GPU. Decode is
+    unchanged.
+  - Every row is today's byte for byte, the released UD-Q4_K_XL's included. Files that store those matrices in BF16
+    (the released UD-Q8_K_XL) are untouched.
+
+- **Inkling 2 Mini runs a prompt's whole forward on the device on CUDA, with the same bits** (R4.48.47 stage A).
+  - A prompt chunk of two or more positions runs as one program on the device: the resident decode step's program at
+    T positions, with no host stage between its operations.
+  - A 512-token prompt on the 16 GB file reads 1.48 times as fast on a 16 GB sm_120 GPU (201 against 136 tokens a
+    second). The GPU now waits on the host 0.03 ms a prompt token instead of 2.28.
+  - It does not reach the line this work aims at, 2.5 times the speed before it (4.48 ms a prompt token on that file):
+    it takes 4.95 ms. The prompt is now bound by the GPU's own work.
+  - Every row is today's route's bit for bit: the prompt's rows, a keep-all prompt's head and a decode after it.
+  - Its program's device memory is fitted after the weights: the widest program that fits beside every weight (the
+    chunk's width, then halved down to 64), else the prompt keeps today's route. `--info fit` (`dev prompt`) and the
+    load line name the width: 256 positions and 41 MB on the 16 GB file.
+  - A file whose expert stacks stay on the host, an adapter, or a chunk of one position keeps today's route.
+
+- **Inkling 2 on CUDA: the loop message step's device buffers are reserved at load and counted by `--info fit`** (R4.48.54).
+  - The route reserved its products', experts', attention's and block's buffers at load. The loop message step's seven buffers (`mx`, `mm`, `mout`, `mgh`, `md`, `mfa`, `mga`) were left out, so they grew from nothing in the first prompt forward, outside the fit. On drofn's 16 GB file at `-b 256` that was 54.19 MiB the placement never counted, and the amount grows with `-b` (about 430 MiB at `-b 2048`). Until now the 512 MiB `dev kept` covered it.
+  - `share_place` now reserves them at the chunk the block's buffers use (`gpu_ink2_reserve_msg`: 3 roles x `-b` rows). The fit and the load count them through that one reservation, and no forward allocates a device buffer.
+  - `--info fit`'s `dev buffers` line now names the message step and the chunk it counted. At a large `-b`, a file that fit only by leaning on the reserve may now be placed with its expert stacks on the host.
+  - `tests/test_inkling2_cuda.c` (a) and (b) at `-b` 8, 256 and 2048: no buffer is allocated across a full-chunk prompt forward and one decode, and the counted buffers term equals the buffers after both.
+
+- **Inkling 2 tests: the CUDA host-only cases hold their stacks on the host by name, and main's `tests/test_inkling2_kv.py` is green again** (R4.48.56).
+  - Three tests built their host-only cases from IQ4_NL expert stacks, which stayed on the host only because the Inkling CUDA route had no IQ4_NL product. #1073 added one, so the stacks went to the device and the three tests failed on main.
+  - A list of types the device does not run shrinks with every new kernel, so the tests now name the stacks they hold. `RUNNER_INKLING2_CUDA_TEST_HOST_VIEWS` (TEST-ONLY, a comma list of tensor-name fragments) keeps each matching view on the host, as a view with no device product is kept. The four tests that build such cases set it to `.mlp.experts.`.
+  - Placement is unchanged when the switch is unset. `docs/inkling2-cuda.md` lists the switch.
+
+- **Inkling 2 Mini's scaled IQ3_XXS expert stacks run on CUDA** (R4.48.39 stage 2).
+  - A re-rounded community file carries a per-expert `.scale` on its IQ3_XXS stacks. On CUDA those stacks stayed on the
+    host, because only NVFP4's expert kernel applied the factors. They now run on the device through
+    `k_mvseg_iq3_xxs_s`, which applies each expert's factor after its row's dot, as the host route does.
+  - In a prompt a scaled IQ3_XXS stack runs a column at a time: the IQ3_XXS tile takes no factors.
+  - IQ3_S expert stacks, scaled or not, and dense IQ3_S products now run on the device too (`k_mvseg_iq3_s`,
+    `k_mvseg_iq3_s_s`, `k_mv_iq3_s`). Before, every IQ3_S tensor stayed on the host.
+  - IQ4_NL the same way (`k_mvseg_iq4_nl`, `k_mvseg_iq4_nl_s`, `k_mv_iq4_nl`), the type a 1,152-wide down stack
+    takes in a community file.
+  - IQ4_XS the same way (`k_mvseg_iq4_xs`, `k_mvseg_iq4_xs_s`), its dense products on the house's GEMV
+    `k_gemv_iq4_xs` and its batched twins.
+  - Unscaled stacks, and every file without factors, keep their kernels and bits.
+  - With every weight of such a file on the device, decode on a 16 GB card is 1.30x what it was (29.84 against
+    22.87 tok/s at 64K).
+
+- **Inkling 2 on CUDA: the route report, `experts_on_host` and `--info fit` agree with the load line when expert stacks stay on the host** (R4.48.52).
+  - The CUDA route keeps a stack on the host when its type has no device kernel (IQ4_NL, IQ4_XS), or when it carries a per-expert `.scale` in a type other than NVFP4 (a scaled IQ3_XXS, IQ3_S or BF16 stack). The load line counted those stacks. But `backend_detail` still said `placed=W` and `exp=on`, and `experts_on_host` said 0. On drofn's `Inkling-2-Mini-16GB-96K.gguf` that was 18 stacks across 14 of 24 layers running on the CPU.
+  - `backend_detail` now reads `placed=P` when the placement leaves product weights on the host. It reads `exp=part` when some layers' expert bodies run on the device and `exp=off` when none do. `placed=W` and `exp=on` now mean every weight and every layer's expert body is on the device.
+  - `experts_on_host` (route JSON, `--bench-json`, `--score`) counts the layers whose expert body runs on the host: every layer under `--cpu-moe`, and otherwise each layer with a stack left there.
+  - `--info fit`'s host-weights line names both reasons with their counts (for the 96K file: 10 for their type, 8 for a per-expert factor, which the device applies on NVFP4 stacks only). Its `whole` line no longer says the types alone decide.
+  - `tests/test_inkling2_kv.py` adds a tiny file whose layer 0 has scaled BF16 stacks and checks every report against the load line, with the IQ4_NL file and the all-NVFP4 file as controls. The fixture writer `tests/inkling2_tiny.py` gains `scaled_bf16_layer`.
+
+- **The Q5_0 fallback takes the imatrix** (R4.48.51).
+  - A Q4_K target on a row 256 does not divide is written as Q5_0: Inkling 2 Mini's 1,152-wide expert down rows and
+    64-wide loop gates. Q5_0 took no imatrix, so there `--imatrix` changed nothing. It now runs ggml's weighted Q5_0
+    writer, as Q4_0, Q5_1 and the K types already do.
+  - Without an imatrix the bytes are unchanged. Every other type's bytes are unchanged.
+  - A matrix whose values are all zero (an expert the calibration never reached) is still written as without an imatrix.
+    That is Runner's rule, and differs from llama.cpp's.
+
+- **Inkling 2 Mini's dense products on CUDA run the house's decode GEMV and its batched twins** (R4.48.39).
+  - On a 16 GB sm_120 GPU, a file with Q8_0 dense tensors decodes 34% faster, and reads a 512-token prompt 2.03 times as
+    fast (69.8 against 34.4 tokens a second). A community file with Q4_K / Q5_K / Q6_K dense tensors decodes about 27%
+    faster and reads a prompt about 36% faster.
+  - A Q8_0 dense product used the generic one-column body, and in a prompt it ran one launch a column. It now runs
+    `k_gemv_q8_0` at decode and its width-classed twins (up to 16 columns a launch) in a prompt. Each column of a twin
+    is the GEMV's bits, so a prompt's rows still equal a lone decode's.
+  - The CUDA output bits of a file with Q8_0 dense tensors change once: the GEMV adds in another order than the
+    generic body. The class against the CPU route is unchanged.
+  - Q4_K, Q5_K and Q6_K dense tensors (community files' attention rows and head) used to stay on the host with
+    their products on the CPU. They now run on the device through `k_gemv_q4_K` / `q5_K` / `q6_K` and their twins.
+    An expert stack of these types still stays on the host: the expert body has no kernel for them.
+
+- **The Inkling 2 Mini CUDA fit charges the resident decode step only where the step runs** (R4.48.45).
+  - The fit charged the step whenever it was asked for and the attention ran on the device. A file whose expert stacks
+    the step cannot take (it takes NVFP4 or BF16 stacks on the device) was charged about 10 MB of a step it never set up.
+  - The fit, the upload and the step's setup now ask one test. The 16 GB file's IQ3_XXS stacks cannot take the step,
+    so its fit drops those bytes and equals its fit without the step. A file the step runs on fits as before.
+  - The fit's "dev small" line names the resident step only when its bytes are in it.
+  - The fit's "dev buffers" line counts each reserved buffer as the device allocates it (2 MiB pages from 1 MiB up),
+    as the weights already were. It counted the bytes asked, about 21 MB under what the 16 GB file's buffers take at
+    a 64K context. The line grows for every file alike; where the weights go is unchanged.
+
+- **Inkling 2 Mini reads a prompt's NVFP4 and IQ3_XXS expert products on CUDA as tiles, with the same bits** (R4.48.47).
+  - A 512-token prompt on the 16 GB file reads about 1.5 times as fast on a 16 GB sm_120 GPU (136.0 against 89.8
+    tokens a second).
+  - The tiled NVFP4 expert product left 14 of 32 lanes idle at Inkling's down width and re-read the activations for
+    every 8 rows. The new tile keeps every thread busy and reads each block once for 64 rows and 16 columns.
+  - It takes every NVFP4 expert of two or more columns. Before, an expert under 16 columns ran one column at a time,
+    and in a 512-token prompt that was 15% of the columns.
+  - Each row it writes is the decode kernel's bit for bit: the same multiply-adds in the same order, and the same tree
+    for the lanes' sums. A prompt's expert rows still equal a lone decode's.
+  - IQ3_XXS expert stacks (the 16 GB file's gate_up) ran one column at a time in a prompt. They now run as tiles of
+    up to 16 columns, each decoded weight serving all of them, with each row the decode kernel's.
+
+- **No more ~18 ms sampling stalls on large vocabularies** (R4.48.50).
+  - The sampler's fast path ranks only a head of the vocabulary. When a sampled draw landed past it with nothing
+    filtering (temperature on, top-p 1, top-k 0, min-p 0: Inkling 2 Mini's own file defaults), the head overflowed
+    and the sampler fell back to a `qsort` of the whole vocabulary.
+  - On a 200,058-entry vocabulary that took about 18 ms, on 2.4 to 5% of decode tokens, on every route.
+  - It now ranks the vocabulary with a stable radix sort keyed exactly as the comparison sort was. The order is the
+    same element for element, so every sampled token is the same for every seed, at linear cost (about 1 ms).
+  - `tests/test_sample_order.c` holds the picks to a golden table recorded from the sampler before the change:
+    1,260 picks over 32K, 150K and 200K vocabularies, six logit shapes and seven settings, and no full sort on the
+    overflow.
+
+- **A forward that fails on the device is reported as a device failure, not a full context, and no longer
+  crashes** (Inkling 2 Mini on CUDA).
+  - An Inkling 2 forward on CUDA that fails returns no logits, and its instance computes no more rows. The engine
+    read the empty row as a context overflow, so the CLI said `error: prompt exceeds context`, and the server
+    answered 400 `context_length_exceeded`. It also kept feeding the prompt's later chunks into the failed
+    instance. During generation it handed the empty row to the sampler, a segmentation fault (exit 139 on the
+    16 GB file, on a 16 GB sm_120 GPU, at main `0548c847`).
+  - The engine now records a failed forward (`model_forward_failed`). It stops feeding at the failed chunk, and
+    generation ends on it.
+  - The CLI names the failure and exits 1. One-shot, chat, `--bench-json` and `--verify` (UNVERIFIABLE, exit 3)
+    all do, and no receipt is written for a cut-short run.
+  - The server answers HTTP 500 `device_failed` when the device fails under the prompt. A turn already generating
+    ends with `finish_reason: "error"`. The decision scorer names the device too.
+  - `tests/test_inkling2_device_fail.py` injects the failures on a CUDA host (it skips elsewhere).
+  - Each surface names it (PR #1065's second read):
+    - `/v1/decide` and `/v1/rerank` answer 500 `device_failed`.
+    - Responses reports the incomplete reason `device_failed`; Messages no longer says out of memory or asks for a
+      retry; completions and chat carry `finish_detail: "device_failed"`.
+    - A session answers 500 `device_failed`, not 200 `"length"`.
+    - No `--receipts` receipt is written for a device-cut turn.
+  - A forward that fails off the device (an allocation) reads as out of memory, never as the device or as a full
+    context. The flag is each request's own.
+  - With `--parallel`, one slot's failed forward ends only its own request: the microbatch gives the other members
+    their rows.
+  - `/v1/embeddings` on Inkling 2 is refused with 400 `embeddings_unsupported`. It segfaulted the server before, on
+    any route and with no failure at all: the dense readout read rows the Inkling engine never writes.
+
+- **The server's sparse-MoE note tells the truth for Inkling 2 Mini on CUDA** (R4.48.41).
+  - The banner said "its experts are running on the CPU" for every Inkling file, because Inkling's engine runs its own
+    CUDA handle. It said so even when every expert stack ran on the device.
+  - On Inkling's CUDA route the note now prints only when expert stacks really run on the host, and says how many:
+    "8 of its 8 expert stacks run on the CPU" for a file whose stack type the device does not run, or under
+    `--cpu-moe`.
+  - Every other model, and Inkling on the CPU route, keeps the note as before.
+
+- **Report the real NVFP4 policy reason instead of a row-width mismatch when `nvfp4_allowed_for_tensor` declines a tensor** (R4.48.40).
+  - Previously, asking `--type-plan` for `nvfp4` on an `inkling2_loop` 2-D dense tensor (whose row width divides by 16) returned `DEC_KEPT_WIDTH` and printed `kept: no type on offer divides the row` in `--type-plan-show` and `--type-plan-strict`.
+  - Split `nvfp4_allowed_for_tensor()` refusals into `DEC_KEPT_NVFP4_EXPS` (`kept: NVFP4 is offered only on this architecture's expert stacks`) and `DEC_KEPT_NVFP4_SCALE` (`kept: NVFP4 would overwrite a tensor's existing .scale companion`) in `src/quantize.c`, keeping `DEC_KEPT_WIDTH` for genuine row-width refusals and changing nothing about what types are written.
+  - Added `test_inkling2_dense_nvfp4_reports_expert_stacks_reason_not_width` in `tests/test_type_plan_exact.py`.
+
+- **Inkling 2 Mini's `--info fit` says which weights stay on the host** (R4.48.37).
+  - A tensor whose type has no CUDA product kernel (anything but F32, BF16, Q8_0, NVFP4 and IQ3_XXS) stays on the host,
+    and its products run on the CPU. The fit still said "every weight on the device". On a published IQ3_M file, only
+    0.2 GB of about 14 GB was on the device.
+  - The fit now gives the device's share of the product weight bytes, and a host-weights line with the tensors left
+    on the host and their types. The verdict says how many expert stacks run on the host, and the load's banner names
+    the tensors that stay there.
+  - A file whose product weights are all on the device keeps its lines as before.
+
+- **A Gemma-4 E-series prompt's bits no longer depend on `-b` or on a cache on the CPU** (R4.48.34).
+  - The per-layer embeddings' projection runs before the layers. It now takes the prompt's batch route at every
+    width, as the layers have since R3.60. Before, a feed pass of 1 to 7 rows took the native dot: a prompt's short
+    tail, a cached prefix continued by a few tokens, or a repeated prompt's last token, fed again alone. So `-b 64`
+    and `-b 512` stored different K/V rows and gave different logits, as did a cached prefix's continuation against
+    the same prompt on a fresh slot.
+  - So on CPU-only runs at `-b` 2 or more, an E-series prompt with a pass of 1 to 7 rows changes its bits once. That
+    covers a prompt under 8 tokens, a 1-7 token tail past a `-b` boundary, and a continued or repeated prompt. They
+    change to the bits the same prompt gives at any width, read fresh. A prompt fed only in passes of 8 or more rows
+    keeps its bits, and so does decode.
+  - R3.60's identity gate now runs on an E-series fixture with per-layer embeddings.
+  - A new test seam, `RUNNER_TEST_REC_DUMP=1`, prints a recurrent model's state after every prompt feed. The qwen4exp
+    fork test uses it to check the state word for word on the CPU, beside its logprobs.
+  - On CUDA, R3.60's identity is not declared. The fork test's CUDA arm now asks for the same tokens, logprobs
+    within 1e-5 and the state within a relative 5.4e-4, and `docs/kernel-routes.md` says a continued prompt may
+    round differently on a GPU run.
+
+- **`--info fit` names one slot's K/V rings correctly** (R4.48.8.5.2).
+  - Inkling 2 Mini's device fit line read "1 slot' K/V rings" for one slot. It now reads "1 slot's K/V rings", and
+    "2 slots' K/V rings" for more.
+  - The words come from one rule, `inkling2_slots_possessive` in `src/inkling2_model.h`. A host test holds it at 1,
+    2 and 16 slots, and the device test checks the printed form at 1 and 2 slots.
+  - No other fit or info line builds a plural possessive.
+
+- **Account for backing-device kernel read-ahead in `test-populate`'s cached-cold Rss bar** (R18.13.1).
+  - On Linux hosts whose backing device has a large `read_ahead_kb` (such as 2048 KiB on a dm/LVM volume), reading the GGUF header from an evicted file pulls one 2 MiB kernel read-ahead window (2.10 MB = 32.9% of the 6.39 MB fixture), which tripped the previous hardcoded `< 25%` Rss bar even though `cached` mode read zero cold pages beyond that window.
+  - `tests/test_populate.c` now reads the fixture's backing-device `read_ahead_kb` without root via `/sys/dev/block/<maj>:<min>/queue/read_ahead_kb` (dm/LVM and whole disks), `/sys/dev/block/<maj>:<min>/../queue/read_ahead_kb` (partitions), and `/sys/class/bdi/<maj>:<min>/read_ahead_kb` (fallback for virtual filesystems), allows one read-ahead window on top of 25% (`Rss < data_sz / 4 + read_ahead_bytes`), and scales fixture `N_FF` if `read_ahead_kb > 2048` so one window stays at most one third of the fixture.
+  - Added cross-platform unit checks (`test_cold_rss_bar`) verifying that 2.10 MB / 6.39 MB passes with a 2048 KB window while 60% and 90% still fail, and that 2.10 MB still fails on a 128 KB window.
+
+- **Narrow `RUNNER_CUDA_Q8X` to `IQ3_S` only and retire its `Q4_K`, `Q8_0`, `IQ3_XXS`, and `IQ4_XS` kernels** (R3.84).
+  - Removed the 32 retired Q8X GEMV kernels (`k_q8x_q4_K_x1..x8`, `k_q8x_q8_0_x1..x8`, `k_q8x_iq3_xxs_x1..x8`, `k_q8x_iq4_xs_x1..x8`) and their 4 device helpers (`q4k_q8`, `q80_q8`, `iq3xxs_q8`, `iq4xs_q8`) from `src/kernels.cu` and `src/cuda.c` (with `src/kernels_ptx.h` regenerated by the pinned CUDA toolchain). `Q4_K` and `Q8_0` measured slower than the default decode (0.933x to 0.982x on three files, 2026-11-14; -1.8% to -6.6% in 2026-10), and `IQ3_XXS` and `IQ4_XS` had no single-type file for per-type measurement.
+  - Kept `RUNNER_CUDA_Q8X`, `k_quant_q8x`, and `k_q8x_iq3_s_x1..x8` for `IQ3_S` (+22% decode, 1.6x with an MTP draft on Qwen3.8-27B IQ3_S). Setting `RUNNER_CUDA_Q8X=1` on a CUDA model containing any of the retired types (`Q4_K`, `Q8_0`, `IQ3_XXS`, `IQ4_XS`) prints one notice on stderr and runs those types on the default route.
+  - Narrowed `MANUAL.md`, `docs/speed-defaults.md`, and `docs/kernel-routes.md` to `IQ3_S` only while preserving the October loss record in `docs/negative-results-2026-10.md`, and expanded `tests/test_retired_switches.py`.
+  - `scripts/ptx-entry-compare.py` compares the PTX two headers carry, entry by entry. It reports entries added,
+    removed and changed after replacing nvcc's function index in `$L__BB<f>_<b>` and `__local_depot<f>`, whether
+    the survivors keep their order, and whether the module text changed; a mixed index inside one entry fails it.
+    It reads this PR's PTX against main as 32 removed (the retired Q8X kernels), 0 added and 0 changed, with the
+    order identical. `tests/test_ptx_entry_compare.py` holds it to a live control on the real `src/kernels_ptx.h`.
+
+- **Retire `RUNNER_CPU_I8` (decode route only) and `RUNNER_PREFETCH` across all platforms** (R3.84).
+  - Removed the `RUNNER_CPU_I8` decode int8 dot route (`vec_dot_i8`, `i8_dot_enabled`, `i8_dot_ok`, `i8_dot_force`, its AVX2/VNNI/NEON decode dot kernels, and `tests/test_i8_tol.c` / `test-i8-tol`), where no format cleared the 0/64 bar with a gain worth taking (2026-08-13, re-gated at `I8A_QK=16`: Llama-3.2-3B Q4_K_M 1/64 FAIL at +7.8% decode, granite-4.1-8b Q4_0 2/64 FAIL at +1.0%, SmolLM2-135M Q8_0 0/64 PASS at +1.0%). The shared 16-element activation quantizer (`i8_quant_act`, `i8_act_size`, `i8_dot_dispatches`) stays for `RUNNER_CPU_I8_PREFILL`.
+  - Removed `RUNNER_PREFETCH` (load-time `MADV_WILLNEED` / `PrefetchVirtualMemory` weight sweep, which measured slower or flat on macOS, Linux, and Windows), `model_load_prefetch_wanted()`, and `tests/test_load_prefetch.py`. `plat_willneed()` stays for `--moe-prefetch`.
+  - Setting `RUNNER_CPU_I8` or `RUNNER_PREFETCH` now prints one notice on stderr and has no effect (`warn_retired_switches()` in `src/main.c`), gated in `tests/test_retired_switches.py`.
+  - Re-pointed record, replay, transcript, and matvec-fusion tests (`test_train.py`, `test_train_replay.py`, `test_hostile_records.py`, `test_transcript.py`, `test_mv_fuse.py`, `test_canon_kernels.c`) to the surviving platform switches (`RUNNER_CPU_I8_PREFILL` on arm64, `RUNNER_CPU_I8K` on x86-64), and switched `test_server_log_kept.py` to `RUNNER_CPU_I8K`.
+  - Removed both switches from `MANUAL.md`, `docs/speed-defaults.md`, `docs/kernel-routes.md`, and `docs/capability-inventory.md` while keeping historical loss records in `docs/negative-results-2026-10.md`.
+
+- **Retire `RUNNER_METAL_MOE_EM` and `RUNNER_METAL_TENSOR` with their kernels and document the keep-list opt-in routes** (R3.84, closing R18.8.8).
+  - Removed `RUNNER_METAL_MOE_EM` (measured 3 to 4% slower than slot-major) and its 12 expert-major MoE kernels (`k_moe_mv_em_*`, `k_moe_mv_em8_*`) from `src/metal.m`, `src/kernels.metal`, `src/kernels_metal.h`, and the `test-metal-moe-em` Makefile target.
+  - Removed `RUNNER_METAL_TENSOR` (measured parity only on M5, short of the 1.2x bar) and its Metal 4 tensor GEMM admission, self-test, kernel source (`src/kernels_tensor.metal`, `src/kernels_tensor_metal.h`), embed script (`scripts/embed-metal-tensor.py`), `tests/test_metal_tensor.m`, and `RUNNER_METAL_TENSOR` cases in `tests/test_documented_controls.py`. `gpu_route_detail()` keeps literal `tensor=off` so existing Metal receipts continue to verify under `--verify`.
+  - Setting either retired switch now prints one notice on stderr and has no effect (`warn_retired_switches()` in `src/main.c`), gated in `tests/test_retired_switches.py`.
+  - Removed both switches from `MANUAL.md`, `docs/speed-defaults.md`, `docs/kernel-routes.md`, and `docs/capability-inventory.md` while keeping their loss records in `docs/negative-results`.
+  - Added keep-list rows to `docs/kernel-routes.md` stating measured gain and cost with file and date for `RUNNER_MOE_HOT` (1.52x warm decode on Mellum2.1-12B Q8_0), `RUNNER_CPU_I8K` (Q4_K_M decode 1.23-1.39x on AVX2 at mean KL 1.09x / 1.17x), and `RUNNER_TIEDV` (gemma-4-31B K cache 14.76 to 13.42 GB at 32k), added R3.14.1 KL ratios (1.506x, 1.0079x) and the 2026-11-27 OLMo 3 7B read (1.07x prefill, +1.8% / 1.785x mean KL) to `RUNNER_CUDA_I8`, and preserved `RUNNER_METAL_BATCH_TILES`'s recorded SmolLM2-1.7B Q4_K_M loss.
+
+- **Promote `olmo2` `Q4_K`, `Q6_K`, and `Q5_K` to CUDA tensor-core prefill by default** (R18.12.1).
+  - Expands `tc_promoted()` in `src/cuda.c` for `olmo2` from `Q8_0` alone (R4.50.9) to `Q8_0`, `Q4_K`, `Q6_K`, and `Q5_K` so both published `Q4_K_M` files (`Q4_K`/`Q6_K`) and planner files (`Q5_K`/`Q4_K`/`Q6_K`/`Q8_0`) take the CUDA tensor-core prefill by default. Unmeasured `olmo2` types stay scalar and `RUNNER_CUDA_I8` stays opt-in.
+  - Real-file float32-reference and prefill evidence (`R4.50.12.3`, `sm_120`): on `Olmo-3-7B-Think` `Q4_K_M` (`C1`), `RUNNER_CUDA_TC=1` moved prefill `384 -> 1,728 tok/s` (`4.50x`) with paired KLD `2.815525e-02` vs the scalar default's `2.817867e-02` (block 95% CI `[-1.9e-5, +6.8e-5]`, not distinguishable); `Q8_0` under `TC=1` is likewise not distinguishable. Per-type `test-tc-tol` rows (`Q4_K`, `Q6_K`, `Q5_K`) and the interleaved `C1` speed gate row are recorded in `docs/tc-promotion-evidence.md` and run on `sm_120` before merge; any type whose tolerance row fails stays scalar.
+  - Extended `scripts/make-test-olmo2.py` with `--wide` (256-wide rows so K-quants quantize without width fallback) and updated `tests/test_tc_olmo2_promotion.py` (host policy arm and CUDA dispatch/label/`i8=off` arms across `Q8_0`, `Q4_K`, `Q6_K`, `Q5_K`, and unmeasured `Q4_0`).
+  - Updated the stale `RUNNER_CUDA_Q8X` dispatch comment in `src/cuda.c` to list `Q4_K` and `Q8_0` alongside `IQ3_S`, `IQ3_XXS`, and `IQ4_XS` (R4.50.14).
+
+- **The OLMo 3 7B Think Q8_0 row now carries llama.cpp's read with its YaRN misread corrected** (R4.50.15).
+  - The row keeps its admission pair: llama.cpp 9.1434e-02 mean KL against Runner's 1.3671e-03, one run. It adds
+    the corrected read as its own pair: llama.cpp 2.397744e-03 against Runner's 1.290873e-03, a second run.
+  - The cause: llama.cpp reads the file's `rope.scaling.attn_factor` (1.2079), which its converter wrote from its
+    #16015 to #18013, as a multiplier on top of YaRN's own magnitude. Its full-attention logits come out 1.4591x
+    the publisher's. Reported upstream as ggml-org/llama.cpp#33191.
+  - The corrected read used `--override-kv olmo2.rope.scaling.attn_factor=float:1.0`, with llama.cpp b12640 on
+    CUDA (windows-x86_64-cuda) and Runner v1.22.0 on the CPU.
+    - It covers 4,000 positions of gold-corpus-2k against the same checkpoint in float32, on 2026-11-27.
+  - `docs/model-support.md` and `src/model_roster.h` are regenerated from `docs/model-tiers.json`.
+  - Known limits: the two pairs come from different runs and reference versions (transformers-main 046bdb8 and
+    5.16.1), so they are not compared with each other.
+
+- **Route line, receipts, `--verify`, `--doctor`, `--bench-json`, provenance, `RUNNER_DEBUG_ROUTE`, `--train-kv-f32`, and `--help` type lists now read the runtime's own state and tables (R4.48.32).**
+  - **Root cause:** `inkling2_loop` is the only architecture in `src/arch.h` that bypasses generic layer binding, `bind_kv_layout()`, generic `gpu_init()`, and generic forward dispatch, keeping `m->gpu == NULL`, `m->n_layer == 0`, `m->gpu_layers == 0`, and `m->kv_* == false` so generic layer loops skip `m->layers`. Every route/reporting surface reading those generic `model_t` fields therefore lied for `inkling2_loop`: `"kv":"f16"` instead of `f32`/`q8`, `"backend":"cpu"` / `"device":""` / `"gpu_layers":0` / `"experts_on_host":0` on Inkling CUDA runs, `"layers":0` / `"moe_layers":0` everywhere, `"paths":{}` (and silent `RUNNER_DEBUG_ROUTE=1`) because `model_forward_batch()` and `model_forward_batch_keep()` returned before `route_ran()`, and `cpu_act` reading generic `RUNNER_CPU_I8*` instead of Inkling's own `RUNNER_INKLING2_ACT8`.
+  - **Fix (`src/inkling2_model.c`, `src/inkling2_model.h`, `src/model.c`, `src/model.h`, `src/engine.c`, `src/main.c`, `src/completion.c`, `src/server.c`):**
+    - `model_inkling2_runtime()` mirrors the initialized cache format `r->c.kv` onto `model_t` (`m->kv_q8 = (r->c.kv == INK2_KV_Q8)`, `m->kv_f32 = (r->c.kv != INK2_KV_Q8)`, `m->kv_fp4 = m->kv_split = false`).
+    - Added `model_uses_gpu()`, `model_layer_count()`, and `model_gpu_layer_count()` alongside `model_backend_name()`, plus Inkling route accessors (`model_inkling2_act8()`, `model_inkling2_last_ok()`, `model_inkling2_route_detail()`), keeping `m->gpu == NULL` and `m->n_layer == 0` untouched so generic layer loops stay safe.
+    - `route_backend()` and `route_collect()` now emit Inkling 2's real `backend` (`"cuda"` or `"cpu"`), `device`, `gpu_layers` (`n_block` on CUDA, `0` on CPU), `layers` (`n_block`), `moe_layers` (`n_block`), `experts_on_host` (`n_block` under CUDA `--cpu-moe` / `placed == 'M'`, else `0`), `cpu_act` (`"int8"` only when `RUNNER_INKLING2_ACT8` is active on the fast CPU route, else `"f32"`, ignoring generic `RUNNER_CPU_I8*`), `backend_detail` (`""` on CPU; `"placed=... attn=... exp=... msg=... router=... step=..."` on CUDA), and `fallback` when `RUNNER_INKLING2_CUDA=1` falls back to CPU. Widened `model_t.route_fallback` (`256` -> `512` bytes, matching `ink2_share.why`), `model_route_json()`'s escape buffer (`why[2 * sizeof m->route_fallback + 8]`), `model_route_note()`'s line buffer (`2560`), and CLI route buffers (`6144`) so placement-failure sentences with up to 159-byte device names never truncate.
+    - `model_forward_batch()` and `model_forward_batch_keep()` now call `route_ran()` on successful `m->ink2` forwards so `paths` (`solo`, `batch`, `keep`) and `RUNNER_DEBUG_ROUTE=1` work in `--score` (`score_route` and `score: route`) and `--bench-json`.
+    - `model_route_receipt_json()` guards `gpu_tc_takes()` on `m->gpu != NULL` so Inkling 2 CUDA receipts emit `"tc_types":""` without being polluted by `RUNNER_CUDA_TC=1` and verify cleanly as `"matched"`.
+    - `engine_cuda_full()` (`src/engine.c`) excludes `m->ink2` so `m->gpu_layers >= m->n_layer` (`0 >= 0`) does not trigger generic CUDA speculative-decoding defaults when `model_backend_name(m)` returns `"cuda"`.
+    - `--record`, server receipts (`src/completion.c`), `--verify` (`src/main.c`), `--doctor`, `--bench-json`, `GET /v1/runner/provenance`, `RUNNER_DEBUG_VRAM`, and the load banner now use `model_uses_gpu()`, `model_layer_count()`, `model_gpu_layer_count()`, and `model_backend_name()` so receipts and placement surfaces agree with `route_collect()`.
+  - **Legacy `--verify` compatibility rule (`src/main.c`):** every released Inkling 2 build through `1.22.0` ran on CPU with `f32` K/V only and stamped `"kv":"f16"` and `"backend":"cpu","cpu_act":"f32","backend_detail":""` on its receipts (including all 421 published receipts in `inkling2-claims-records-1.22.0.tar.gz`). `run_verify_replay()` accepts legacy `"f16"` as matching Inkling 2's `f32` cache ONLY when the receipt's `"runner"` version parses strictly as `<= 1.22.0` (`runner_ver_le_1_22_0()`). Keeping CPU `backend_detail == ""` preserves 100% route-check compatibility on all 421 published CPU receipts; post-`1.22.0` receipts stay strictly verified against `"f32"` or `"q8"`, and Inkling 2 CUDA receipts now record `"gpu":true`, `"gpu_layers":n_block`, `"backend":"cuda"`, and `"backend_detail":"placed=..."` and verify strictly under `RUNNER_INKLING2_CUDA=1`.
+  - **Session `--resume` advice (`src/session.c`):** resuming a legacy `<= 1.22.0` Inkling 2 session image (`kv_type="f16"`) stays loudly refused (`model_key` now separates Inkling `f32` vs `q8`), and `session_key_mismatch()` reports that `inkling2_loop` only supports `f32` and `q8` instead of the impossible `"resume with --kv f16"` advice.
+  - **`--train-kv-f32` behavior (`src/main.c:5555`):** `--train-kv-f32` now admits Inkling 2's default `f32` cache (previously falsely refused by `!rt->m.kv_f32`) and records `"kv_cache":"f32"` in `.train.json`, while still refusing `--train-kv-f32 --kv q8`.
+  - **Tests:** added red-first regression tests in `tests/test_inkling2_kv.py`, `tests/test_inkling2_kvq8.c`, and `tests/test_inkling2_cuda.c` covering `kv`, `backend`, `device`, `layers`, `gpu_layers`, `moe_layers`, `experts_on_host`, `paths` (`solo`/`batch`/`keep`), `RUNNER_DEBUG_ROUTE=1`, `cpu_act` (`RUNNER_CPU_I8*` isolation and `RUNNER_INKLING2_ACT8=1` receipt/verify), `backend_detail`, `tc_types`, `model_route_hash()`, full untruncated `fallback` (159-byte device name and 340-quote escape stress), `--record`/`--verify`/`--doctor`/`--bench-json`, the `<= 1.22.0` legacy `"f16"` `--verify` version bound, legacy session `--resume` refusal wording, and `--train-kv-f32` admission (`f32`) vs refusal (`q8`).
+  - **`runner --help` type lists (`src/main.c`, `src/quants.h`, `src/quantize.c`):** replaced hardcoded type lists in `usage_to()` and `src/quantize.c` (which had omitted `iq3_xxs` and `nvfp4` from `--quant`/`--type-plan` and `iq3_xxs` from `--imatrix`) with `QUANT_TYPE_NAMES` and a new `quantize_imatrix_type_names()` helper computed live from `QUANT_TYPE_NAMES` + `imatrix_weighted_type()`, with a red-first test in `tests/test_type_plan.py` (`test_help_lists_every_quant_type_and_imatrix_weighted_type`).
+
+- **The quantizer's docs say what is true: Runner ports ggml's algorithms, checks them on fixed inputs, and keeps
+  its own evaluation order** (R4.56, R4.57).
+  - Runner's Q4_K/Q5_K scale search sums each error term as `(w * diff) * diff`, where ggml writes
+    `w * (diff * diff)`. At a float32 near tie between two candidate scales, the two can keep different ones.
+    - On OLMo 3 7B Think that is 157 of 12.46 million Q4_K super-blocks against llama.cpp's file. The two files'
+      KL divergence from the reference cannot be told apart.
+    - Runner keeps its order, and its bytes do not change.
+    - `src/quantize.c`, `MANUAL.md` (the `--quant` and `--imatrix` rows), the Makefile and the test output no
+      longer promise byte identity with ggml. They say the golden fixtures check the ports on fixed inputs.
+  - `tests/test_quantize.c` pins Runner's own bytes at two of those OLMo 3 near-tie blocks, one written without an
+    importance matrix and one with. A change of order fails it.
+  - The IQ3_XXS comparison with `llama-quantize` (`scripts/verify-device-writers-llama.py`) stays a correctness
+    check of the port on its fixture, worded as a check.
+  - Weighted Q5_1 no longer writes a far-off code for an input with no importance weight far outside its block's
+    range (R4.57).
+    - The scale search rounded such inputs with a trick that only rounds within about +-4 million. Beyond that it
+      returns a wrapped value, so an input below its block's range could take code 31 where its nearest is 0.
+    - Each level is now clamped to the code range before rounding. Within that range the result is the same as
+      before.
+    - Measured over 12 million searches in four shapes, including ggml's own #29804 groups:
+      - the weighted error never changed;
+      - every changed code lowered the plain error;
+      - no other byte changed.
+    - ggml made the same change (2923cf2862, for its #29804, an assertion). Runner takes it for the defect it
+      removes in Runner.
+  - Known limits: the golden fixtures stay pinned at ggml b10353 and c1d0e7a as checks of the ports. Weighted
+    Q4_K and Q5_K recompute their codes from the packed scales, so R4.57 changes none of their bytes.
+
+- **The validated list notes three publisher files whose GGUFs type ordinary tokens as control tokens** (R4.50.13.1).
+  - `docs/model-support.md` now carries the defect under Known limitations for each of the three rows.
+    `docs/model-tiers.json` holds the text and `scripts/model-tiers.py --write-docs` renders it.
+  - unsloth's Olmo-3-7B-Think Q8_0 types id 5809, U+FFFD (the replacement character), as a control token, where
+    the publisher's `tokenizer.json` has it as a normal token. Runner never shows the character in output, JSON
+    mode and JSON schemas cannot produce it, and text that holds it is tokenized differently from the publisher's
+    tokenizer.
+    - Runner does not repair it, because the file also rewrote the token's string. The load-time repair added in
+      R4.50.13 covers only tokens whose string is a merge output.
+    - unsloth's BF16 and UD-Q4_K_XL carry the same defect. bartowski's GGUFs of the model type the token as a
+      normal token.
+  - LiquidAI's LFM2.5-350M Q4_K_M and Q8_0 type "python" (id 64014) and "Mathias" (id 64011) as control tokens,
+    where the publisher's `tokenizer.json` has them as ordinary tokens. On 1.22.0 both words drop from output, and
+    JSON mode cannot produce them.
+    - Releases after 1.22.0 repair both at load (R4.50.13) and name them in a load line. `RUNNER_TOK_REPAIR=0`
+      keeps the file's types.
+  - Known limits: the Olmo-3-7B-Think row keeps the defect until a correct conversion replaces the file, and the
+    notes describe the files as pinned, not later uploads.
+
+- **Inkling 2 Mini's 8-bit K/V cache now runs on the CUDA route too** (R4.48.8.5.1).
+  - `--kv q8` under `RUNNER_INKLING2_CUDA=1` stores q8 rings on the device. Before this it kept f32 with a note.
+    The TEST-ONLY `RUNNER_INKLING2_CUDA_TEST_KVQ8` that let the device gates through is removed from the code,
+    the tests and the docs.
+  - The gates that cleared it, all before this change:
+    - (n8): the device's q8 cores give the float32 kernels' bits over the round-tripped rows (0 and 0 differing
+      values);
+    - (n9): the device store writes the host's `q8_quant_row` bytes (0 of 12 rows differ);
+    - (c): teacher-forced against the CPU's q8 cache, in `test_kv_tol.c`'s tolerance class.
+      - The tiny file: 8.383e-07 against 3 x 1.059e-06.
+      - The real file: 3.673e-02 against its bar of 1.161e-01, with 0 decisive top-1 flips.
+    - (d): the fidelity cost of q8 against f32 on the real file is flat with depth. The worst band means are
+      2.651e-03, 2.270e-03 and 1.927e-03 on the three books, and margin-qualified top-1 is at least 0.9996 in every
+      band.
+  - `tests/test_inkling2_kv.py::test_q8_engages_on_the_device`, on a CUDA host, requires the load to say `K/V q8`
+    with no note keeping f32. It fails without this change.
+  - Known limits:
+    - Gate (c) holds the device to the CPU within a tolerance; token identity is never claimed.
+    - The device tests run on a CUDA host only, so CI's runners skip them.
+
+- **Demote BPE merge-output `CONTROL` tokens to `USER_DEFINED` and add a headers-only vocab-type admission gate** (R4.50.13).
+  - Full-roster header audit (94 model GGUFs against publisher `tokenizer.json`) confirmed that unsloth's `Olmo-3-7B-Think` GGUFs (`1dcda0d5`) rewrite plain-vocab id `5809` from `'ï¿½'` (`NORMAL`) to `U+FFFD` (`CONTROL`), and uncovered that `LiquidAI/LFM2.5-350M-GGUF` (`657e078c`, `Q4_K_M` and `Q8_0`) types ids `64011` (`"Mathias"`) and `64014` (`"python"`) as `CONTROL` where the publisher's `tokenizer.json` marks them non-special added tokens (`special=false, normalized=true`, BPE merge outputs) and `LFM2.5-1.2B-Instruct-GGUF` types them `USER_DEFINED`.
+  - In `tokenizer_init()` for BPE vocabularies, any `TT_CONTROL` token (excluding `bos_id`, `eos_id`, `unk_id`, and `eog_ids`) whose string is a merge output in `tokenizer.ggml.merges` is demoted to `TT_USER_DEFINED` in a zero-allocation `O(n_merges)` pass. `USER_DEFINED` keeps `special_ids` match-first encode parity with the publisher (`" python"` -> `[730, 64014]`, `"pythonic"` -> `[64014, 793]`, `"cpython"` -> `[576, 64014]`) while restoring `tok_decode()` rendering and un-masking the token under JSON and schema constraints.
+  - Prints a load line naming each repaired id and string in CLI and serve modes; set `RUNNER_TOK_REPAIR=0` to opt out and keep raw GGUF types.
+  - Receipts record `profile.route.tok_repair` (sorted repaired ids) whenever any token is repaired. `--verify` pins replay to the record's `profile.route.tok_repair` so pre-fix v1.22.0 receipts (without `tok_repair`) replay without repair and verify bit-identically, while new receipts replay with repair even under ambient `RUNNER_TOK_REPAIR=0` and refuse mismatched `tok_repair` as `UNVERIFIABLE`.
+  - Real-file check on `LFM2.5-350M-Q4_K_M.gguf` and `Q8_0.gguf`: plain fenced-code output recovers `'python\n```'` (previously `'\n```'`); `--json` recovers `'{"language": "python","author": "Mathias"}'` (previously masked out to `'{"language": "javascript","author": "Jonathan"}'`); `--verify` passes on both pre-fix and new receipts.
+  - Added `scripts/check-vocab-types.py` (headers-only local or Hugging Face Range check classifying tokens as `special`, `added non-special`, and `plain vocab`, catching unsloth OLMo-3 id `5809` and `LFM2.5-350M` `"Mathias"`/`"python"` while reporting `LFM2.5-350M` `<think>`/`</think>` typed `CONTROL`), and closed `difftok`'s four blind spots (`--no-special`, `--decode-all`, `U+FFFD` probes and decode parity on live `--ref` runs, and keeping genuine `0xEF 0xBF 0xBD` tokens in `vocab_corpus()`).
+
+- **Linux loads now prefault cached host-used weight ranges into process page tables (`MADV_POPULATE_READ`), protecting mapped weights under multi-gen LRU with no change under the classic two-list LRU** (R18.13).
+  - Measured on `LFM2.5-8B-A1B-Q4_K_M.gguf` (5.16 GB public MoE, cgroup `MemoryHigh` reclaim between load and Prompt 1): under multi-gen LRU (`mglru`), `main` dropped to 0.613 resident / 4,987 first-prompt major faults / 4.56 s in run `45907096696` and 0.613 / 5,153 in run `45908741348`, while default `cached` and `full` held 1.000 resident / 0 major faults across all three runs (0.77 s first prompt; generating during pressure 1.000 / 0). Under classic two-list LRU (`classic`), mapped pages are still reclaimed under sustained pressure: run `45907096696` read `cached` 0.621 / 4,971 (`smaps` Rss 4,917 to 3,054 MB) and `full` 0.618 / 5,829 (slightly worse than ~4,900 on `main`); run `45908741348` confirmed no harm (`cached` 0.619 / 5,252 vs `main` 0.613 / 5,220), parity with `llama.cpp` `56eea9e4b` (0.000 / 8,143), and eviction even while actively generating (0.616 resident, `smaps` 4,917 to 3,010 MB, 2,692 during-pressure major faults). In the same `Q4_K_M` cgroup harness under MGLRU, `llama.cpp` (`56eea9e4b`) also lost pages (0.628 resident, 42,678 first-prompt major faults, `smaps` 3,060 MB), likely confounded by x86 `Q4_K` CPU repacking into anonymous buffers and host swap rather than testing a repack-free file with swap off.
+  - Default mode (`RUNNER_POPULATE=cached`, unset, `1`, `on`): runs `mincore(2)` first and calls `madvise(MADV_POPULATE_READ)` (with `EINTR` retry and an `EINVAL` page-stride read fallback on kernels before 5.14, and without `MADV_SEQUENTIAL`) only over contiguous runs already in the page cache, adding zero disk I/O on cold loads. Per Linux kernel commit `134fca9063ad` (`can_do_mincore`), when the caller neither owns the file nor has write permission (such as a root-owned read-only model), `cached` skips the pass, stays lazy, reports why on the load line, and never falls back to `full`. `RUNNER_POPULATE=full` opts into a blocking full populate (`MADV_SEQUENTIAL` + `MADV_POPULATE_READ` + `MADV_NORMAL`; slightly worse under classic LRU on one run: 5,829 vs ~4,900 major faults); `RUNNER_POPULATE=0` or `off` disables it (`MANUAL.md`). Each Linux load with host-used ranges prints a `populate:` line naming the mode, the kernel's LRU mode from `/sys/kernel/mm/lru_gen/enabled` (`[mglru]` or `[classic]`), bytes mapped, bytes left lazy, and elapsed seconds.
+  - Populates only host-used weight ranges with zero heap allocations during load: skips the GGUF header prefix (`gguf_map_data_offset`), header-only (`--info`) paths, device-resident loads (full CUDA, Metal, and whole-CUDA Inkling 2 `'W'`, which `model_weights_on_device()` now also recognizes), `--mlock`, oversubscribed `--moe-prefetch`, and repeat `--parallel N` slots (populated once per loaded file for both shared `m->W` and unshared Inkling 2 instances, keeping `VmPTE` at 1x). Under `--cpu-moe` (generic CUDA and Inkling 2 CUDA `'M'`), populates only host-computed expert stacks (excluding `RUNNER_MOE_HOT` VRAM experts) and any CPU-side layers.
+  - **Cgroup v2 `memory.high` is now folded into `plat_ram_available_bytes()`** (`src/compat.c`, `tests/test_capacity.c`): `cg_fold()` reads both `memory.max` and `memory.high` across every ancestor cgroup level (alongside cgroup v1 `memory.limit_in_bytes`) and bounds available RAM headroom by the tighter of host `MemAvailable` and the cgroup's effective limit while leaving `memory_max_bytes` as the hard ceiling.
+  - Guarded by `tests/test_populate.c` (mode parsing, kernel LRU mode parsing, `mincore` trap, load-line formatting, host range selection, header/device skip, and Linux `/proc/self/smaps` Rss checks), `tests/test_capacity.c`, `tests/test_model_load_oom.c`, `tests/test_doc_counts.py` (`POPULATE` owned by `substrate` in `scripts/capability-inventory.py`), and the real-file cgroup `memory.high` parity check `scripts/r1813-reclaim-check.sh`.
+
+- **`--type-plan` gains an exact `"name"` rule and `--type-plan-show`, and warns about the substring trap** (R4.55,
+  with R6.129).
+  - A plan rule is now `{"match": S}`, which applies to every tensor whose name holds S, as before, or
+    `{"name": N}`, which applies to the one tensor named N. The first rule that applies wins, whichever kind it is.
+    A rule with both keys or neither is refused, and a key no rule reads is named once in a warning.
+    - Existing plans mean what they did. An older runner refuses a `"name"` rule rather than reading it as a
+      substring.
+  - `-m FILE --type-plan PLAN --type-plan-show` writes nothing. It prints a JSON line per tensor (the rule that
+    applied, the type asked, the type the rewrite would write, and why), then one per rule (the tensors it took,
+    its warning) and one for the default.
+    - The listing comes from the rewrite's own decision. On the tiny files, its "written" types equal those of the
+      file a real run writes, for every tensor, with a declined rule and width fallbacks.
+  - Every run now warns, and `--type-plan-strict` refuses:
+    - when a `"match"` is the whole role of a tensor yet also takes tensors of another role. `"output.weight"`
+      takes every `blk.N.attn_output.weight`; the message names the fix.
+    - when a `"name"` names no tensor in the file.
+  - A `"match"` that takes nothing is warned about only, so a generic plan still works under strict on a smaller
+    file.
+  - The case that found it: the method scout's hand-written stock map took 32 `attn_output` tensors with its
+    `output.weight` rule. `tests/test_type_plan_exact.py` holds that map against OLMo 3's 355 tensor names: rule 0
+    takes 33 tensors and warns, and the same rule as `"name"` takes 1. Its 7 tests failed on main.
+  - R6.129: `.gitignore` lists the nine outputs `make test` left untracked on macOS. Those are `test-full-grad`,
+    `test-gpu-id-bounds.out`, `test-inkling2-kvq8` (and `.out`), `test-inkling2-requant` (and `.out`),
+    `test-metal-lfm2.out`, `test-mv-tol-missing.out` and `test-slow-note`, with each binary's `.exe` for Windows.
+  - Known limits:
+    - `derive` still writes `"match"` guard rules, so its plans stay loadable by older runners.
+    - A `.gitignore` entry is still added by hand when a test target is; nothing checks it.
+
+- **Gemma 4 per-expert `ffn_down_exps.scale` costing in `--quant-error` and `derive` (R4.48.8.7), and imatrix float-invariance correction (R4.53).**
+  - **R4.48.8.7 (Gemma 4 `ffn_down_exps.scale` costing):**
+    - Changes no engine output: only `--quant-error` costs and `derive` plans for Gemma 4 MoE files.
+    - In Gemma 4 MoE (`general.architecture == "gemma4"`), `blk.N.ffn_down_exps.scale` (`[n_expert]`) is a learned
+      per-expert output multiplier applied after the down-projection matvec (`src/model.c:10717`) and kept
+      untouched across rewrites (unlike Inkling 2 Mini's folded two-level NVFP4 `.scale`). Previously
+      `--quant-error` weighted every Gemma 4 expert by `1.0` instead of `f[e]^2`, mis-ranking
+      `blk.N.ffn_down_exps.weight` in `runner derive --target-size`.
+    - `src/quantize.c` now decodes `blk.N.ffn_down_exps.scale` (F32, BF16, F16, or any supported type, matching
+      `model.c`'s `tensor_to_f32`) in `gemma4_down_exps_scales()`, quantizes the unscaled stored row (matching
+      what `--quantize` writes), and weights expert `e`'s row error by `f[e]^2` in `double` (with a guard against
+      double-counting `t->scale` if `n_expert == 1`).
+    - `nvfp4_allowed_for_tensor()` now declines `T_NVFP4` on any non-`inkling2_loop` tensor that already owns a
+      non-scalar `.scale` companion (and on Gemma 4 `ffn_down_exps.weight` with `.scale`), so `--quant nvfp4`
+      never overwrites Gemma 4's learned `[n_expert]` `.scale` with a `[1]` tensor.
+    - Audit of committed Gemma 4 records and cards: no committed Gemma 4 MoE `derive` record or card exists in
+      the repository that would plan differently now. All committed `derive` records (`docs/compat-reports/qwen3-*`,
+      `r4.7.3-*`, `r4.32-*`, `mellum2.1-*`, `hemmingway-*`) target other families; the committed Gemma 4 reports
+      (`docs/compat-reports/gemma-4-e2b-ple-quant-2026-10-31/`, `docs/gemma4-26b-reference-2026-11-10.md`,
+      `docs/compat-reports/cpu-cuda-128/gemma-4-26b-a4b-it-*`) are dense E2B hand-written PLE isolation plans or
+      engine reference checks, all unaffected.
+    - Tests: `tests/test_gemma4_quant_error.py` (6 red-first tests, all 6 red on base, green here):
+      uniform `f^2` scaling, per-expert asymmetric decomposition + negative and BF16/F16 `.scale` decoding, exact
+      match to independently decoded rewritten `q4_0` bytes on `[0.85, 1.15]` with `.scale` kept bit-for-bit,
+      `--imatrix` + `-t 1 == -t 4` determinism, `derive --target-size` layer-ranking reversal + certified-family
+      CPU `--score` fidelity check showing the scale-aware plan beats the inverted blind plan on logprob drift
+      against F32 (`0.00289` vs `0.05427` MAE across 63 scored positions, `18.8x` lower drift), and the NVFP4
+      non-clobber guard.
+  - **R4.53 (imatrix float-invariance comment and test):**
+    - Corrected the `src/quantize.c` imatrix comment and `tests/test_quantize.c`: in float32, identical quantized
+      bytes hold only for power-of-two imatrix rescalings (exponent-only shift); non-power-of-two rescalings
+      (such as `x7` or a non-power-of-two `in_sum2 / counts` ratio) can flip near-ties in the weighted
+      candidate-scale float searches (shared with `ggml`).
+    - Added `quantize_imatrix_entry()` (`src/quants.h`, `src/quantize.c`) so `tests/test_quantize.c` verifies
+      value-level agreement between the `.dat` and GGUF readers up to the factor, asserts byte equality for
+      power-of-two factors (`x4` and GGUF `4*imx / 4`) and equal output length (`l1 == l7`), and reports `x7`
+      differing byte counts without asserting them (since whether a near-tie flips depends on float summation
+      order and FMA contraction). Measured on this `256 x 256` fixture at this commit: `x4` gives `0` differing
+      bytes; `x7` flips `q4_0=3`, `q4_k=74`, `iq4_nl=7`, `iq3_xxs=3` bytes.
+    - Repo audit: no other doc, test, or committed record relies on arbitrary-factor imatrix byte-identity.
+
+- **Device-format writers (`IQ3_XXS` and two-level `NVFP4`) and `keep` top ladder rung for `derive`** (R4.48.8.6).
+  - `src/quantize.c` now writes `iq3_xxs` (`T_IQ3_XXS`, 98 bytes per 256 weights, `MOSTLY_IQ3_XXS = 23`) with a
+    faithful port of `llama.cpp`'s `quantize_row_iq3_xxs_impl(256, ...)` (unweighted and `--imatrix`-weighted).
+    Its lookup tables are derived directly from `quants_iq3xxs_grid()` (`src/quants_iq_grids.h`) into static
+    storage (~61.6 KiB, zero heap allocations). Verified byte-identical (`0` differing bytes across `3,136` bytes,
+    both unweighted and imatrix-weighted) against pinned `ggml-quants.c`.
+  - `src/quantize.c` now writes two-level `nvfp4` (`T_NVFP4`, 36 bytes per 64 weights, `MOSTLY_NVFP4 = 39`):
+    per-expert F32 `.scale` (`amax / (6 * 448)`, `1.0` fallback for zero experts) for `inkling2_loop` expert
+    stacks and per-tensor `[1]` F32 `.scale` otherwise, paired with 16-element UE4M3 block scales and E2M1 nibbles
+    matching the loader's `(code * block_scale) * scale` association. Ours encodes all 127 finite UE4M3 codes
+    (`0x00..0x7E`, including `[256..448]` and subnormal carry into `0x08`, never emitting `0x7F`) with IEEE
+    round-to-nearest-even, and selects each 16-weight block's UE4M3 scale by an 8-candidate local scan
+    (`ue_6 + [-1..+6]`, R4.48.8.12, which contains Four Over Six's `ue_4` across every interval) minimizing
+    plain unweighted block MSE with ties broken nearest `ue_6` (static-6 first; `imatrix_weighted_type(T_NVFP4)`
+    stays `false`). Existing publisher `NVFP4` tensors kept at `NVFP4` remain bit-for-bit untouched. Synthesized
+    `.scale` companions are computed by a streaming O(row)-RAM pre-pass and written cleanly through header,
+    layout, and data stages (including under uniform `--prune-experts`). `inkling2_loop` dense tensors decline
+    `nvfp4` cleanly (matching `inkling2_gguf.c`'s loader contract).
+  - `--quant-error` costs `iq3_xxs` (with `--imatrix` and `loop.count`) and two-level `nvfp4` (with the same
+    streaming scale pre-pass, `(code * block_scale) * f` decode, synthesized `.scale` bytes, `0.0` error on
+    already-`NVFP4` stacks, and `null` on `inkling2_loop` dense tensors), and emits `source_bytes` per tensor.
+  - `runner derive --target-size --ladder` (and `scripts/type-plan-by-sensitivity.py`) now accept `keep` as the
+    top rung (rung `0` only), clamping non-shrinking lower rungs to `(source_bytes, 0.0)` during planning so
+    mixed-precision parents (`NVFP4` + `BF16`, such as Inkling 2 Mini `UD-Q8_K_XL`) plan exact byte budgets with
+    `--ladder keep,nvfp4,iq3_xxs` and `--ladder keep,q8_0,nvfp4,iq3_xxs`.
+  - Tests and harness:
+    - `tests/test_device_writers.py` (10 red-first tests covering `IQ3_XXS`, all 127 UE4M3 codes, `llama.cpp`
+      decode interop, Inkling mixed `NVFP4`+`BF16` synthesis and RMSE, dense decline, uniform pruning,
+      `--quant-error`, `derive --ladder keep,...` parity with `scripts/type-plan-by-sensitivity.py`, CPU
+      `--score 20` fidelity smoke, the `verify-device-writers-llama.py` CLI/metadata contract, and the R4.48.8.12
+      8-scale scan invariants);
+    - `tests/test_quantize.c` (`check_device_writers`: 127 UE4M3 codes, 8-scale scan invariants, and `IQ3_XXS`
+      through Runner's own decoders);
+    - `tests/test_quantize_oom.c` (`nvfp4-syn` sweep across every allocation in `.scale` synthesis);
+    - `scripts/verify-device-writers-llama.py` (standalone `llama-quantize --pure --imatrix` + `gguf-py`
+      cross-check harness asserting all 9 `IQ3_XXS` tensors (7 imatrix-weighted `blk.0.*` plus 2 unweighted
+      `token_embd.weight` and `output.weight`, since `llama-quantize` requires `--imatrix` for `IQ3_XXS`) match
+      byte-for-byte with 0 differing bytes, `gguf_py_decode_max_diff = 0.0`, all 127 UE4M3 codes exact, and
+      two-level 8-scale scan relative RMSE `0.0812` vs single-level `0.0982` on Inkling-shaped `N(0, 0.03^2)`
+      BF16 weights).
+
+- **Inkling 2 Mini gets an 8-bit K/V cache on its CPU routes, and a fit that counts what its load allocates**
+  (R4.48.8.5).
+  - `--kv q8` stores each K and V row as the house's q8_0 row (quants.c `q8_quant_row`), on the full applications
+    and the sliding buffers alike. The attention cores read value e as `(float)q * d`, which is exact in float32, so
+    each route's arithmetic is unchanged.
+    - The reference route dequantizes a head row for K and reads V element by element.
+    - The fast route uses the same head row for K through its dot, and accumulates V in the float32 path's own
+      lanes and fmas (NEON and AVX2).
+  - Gate (a), `tests/test_inkling2_kvq8.c`: the q8 cache's logits equal, bit for bit, a float32 cache holding each
+    row's q8 round trip. It holds on both CPU routes, at `-b 5` and on the `-b 1` decode path, over 40 positions
+    and an 8-position window, so the buffers slide. A mutant that reads the wrong half of each block fails it.
+  - Gate (b), `tests/test_inkling2_kv.py`: q8 engages, and keeps every bit invariance the float32 cache holds
+    (thread counts, prompt chunk sizes), pair by pair.
+  - `--kv f16`, `k8v4` and `fp4` keep f32 with a note, and so does a head_dim that is not a multiple of 32.
+    `--kv-ring off` notes that the sliding applications always keep a window ring.
+  - One set of sizes serves the cache, the load line and `--info fit`, so they cannot disagree.
+    - The fit now reads `--kv` and `--parallel`, and prints exact bytes.
+    - It counts the sliding applications from the file's own pattern; it printed 0 for the tiny file's 4, from a
+      hard-coded 8 full applications.
+    - It no longer says "CPU only (no GPU path)".
+  - On the CUDA route (`RUNNER_INKLING2_CUDA=1`), `--info fit` places the file as its load would: a dry run of
+    the load's placement that binds the device, reserves the buffers, reads the free memory and uploads nothing.
+    - It prints the weights, the buffers, the small tensors and the step's, every slot's K/V rings and histories,
+      the 512 MiB kept, a `non-weight` line in exact bytes, and FITS, FITS WITH --kv q8 or DOES NOT FIT.
+  - The device half is written:
+    - the q8 twins of the attention kernels, with only their K and V loads changed, so the float32 kernels' source
+      and PTX are as they were;
+    - a store kernel with the KV store's q8 arithmetic, used by the block path and the resident step;
+    - the host's own `q8_quant_row` on the host-computed path;
+    - each slot's sliding rings packed into one allocation per side.
+  - Bytes at 64K on Inkling 2 Mini, one slot, `-b 256`:
+    - Host cache: f32 4,719,378,432 (4.40 GiB), q8 1,257,483,264 (1.17 GiB).
+    - Device rings, histories and post copies: f32 4,719,771,648, q8 1,259,470,848 (1.17 GiB), pinned by
+      `tests/test_inkling2_kvq8.c`.
+    - Packing alone saves 52 MiB of the q8 figure (160 MiB of sliding rings become 108).
+  - Known limits:
+    - The device half is not yet proven, so `--kv q8` under `RUNNER_INKLING2_CUDA=1` keeps f32 with a note.
+      - Its PTX is regenerated on a CUDA host, in its own commit.
+      - Its device gates are (n8), (n9) and gate (c) in `tests/test_inkling2_cuda.c`, run on the tiny file there and
+        then on the real file.
+      - Gate (c) is teacher-forced, in `test_kv_tol.c`'s tolerance class, never token identity.
+    - The fidelity cost of q8 against f32 on the real file is measured there, by the KLD scorer, not assumed here.
+    - The fast route dequantizes a K head once per query head (three times for each K/V head on the real file).
+      Its speed at long context is unmeasured.
+
+- **CUDA's slow kernel-load notice now states only the measured wait instead of claiming an undetected JIT compile** (R6.130).
+  - `module_load_noted()` in `src/cuda.c` used a 2-second timer (`plat_slow_note_begin`) to print `"gpu: compiling the GPU kernels for this card and driver; ... later loads take them from the driver's cache"` without checking whether a compile occurred, which fired falsely on a slow cached load under heavy host contention. It now prints `"gpu: loading the GPU kernels is taking longer than 2 s; still waiting on the CUDA driver"` and renames `g_jit_noted` to `g_mod_slow_noted`.
+  - POSIX `plat_slow_note_begin()` in `src/compat.c` now waits on `CLOCK_MONOTONIC` (`pthread_condattr_setclock` on Linux/POSIX, `pthread_cond_timedwait_relative_np` on macOS) instead of `CLOCK_REALTIME`, so wall-clock/NTP jumps cannot fire or delay the note.
+  - `tests/test_slow_note.c` guards the CUDA slow-note wording against unverified compile or cache claims.
+
+- **`runner derive` and `runner --score` now support RAM-bounded pre-computed reference logits (`--reference logits:MANIFEST.json` and `--score-ref MANIFEST.json`)** (R4.48.8.3).
+  - Adds a pure-C streaming reference logits reader and exact full-vocabulary float64 KL scorer (`src/ref_logits.h`, `src/ref_logits.c`) reusing `src/npy.h` and `src/envelope.h`. Scoring streams one float32 logit row at a time (`O(V)` RAM, under 2 MB extra for Inkling 2 Mini) with no Python or torch dependency during `derive`, and computes the exact float64 `log_softmax` KL formula of `compare_full.py`.
+  - Accepts pinned `xyntetik.runner.ref-logits.v1` manifests referencing either NumPy `.npy` or headerless `raw-f32` (`*.logits.f32`) float32 `[N, V]` files (dense or sparse via `row_indices`), enforcing path containment, non-symlink regular-file checks, live SHA-256 verification before `--rewrite`, optional corpus SHA-256 verification, window coverage, vocabulary/token/`n_special` parity, and fail-closed non-finite logit rejection.
+  - Writes `OUT.gold.json` in `xyntetik.runner.gold-logits.v4` schema so bootstrap CIs, bar verdicts, `--compare`, and `--card-from` work identically, and records manifest/logits SHA-256 digests and `producer_mode` in `OUT.derive.json`. Also adds `--ram-cap` preflight checking in `derive`.
+  - Adds `scripts/make-ref-logits.py` with `wrap` (O(1) RAM wrapping of existing pinned `*.logits.f32` / `.npy` dumps), `plan` (explicit `--ram-cap-gib` budgeting without silently falling back to an unvalidated mode), `produce` (`--mode patched` default, `--mode patched-stream` explicit opt-in), and `control` (bit-for-bit parity verification of `patched` vs `patched-stream` on a short read).
+
+- **The 1.22.0 validation round: every validated file re-run with the shipped 1.22.0 binaries** (R4.48.31).
+  - The owner's call of 2026-11-26: the roster's marks were each file's last run, back to 1.5.1, and features that first shipped in 1.22.0 showed 1.21.0 because their cells were recorded before the version bump. Every recorded cell runs again with the release assets, checked against the release's SHA256SUMS; the no-schedule policy stands after the round.
+  - `windows-x86_64-cuda`: 47 of 47 cells match their pins (CPU and CUDA). `macos-arm64-metal`: 24 of 24 match (23 Metal, 1 CPU). Each file was checked against its row's sha256, and the Train column took each file's own `--info adapter` answer from the same runs.
+  - `linux-x86_64-cuda`: the four Inkling 2 Mini cells (UD-Q8_K_XL and UD-Q4_K_XL, CPU and CUDA) match their pins. The CUDA Q8 cell passed on a re-run with a longer server wait: the host's disk read the 22.9 GB file at 8 to 16 MB/s, and the first wait of 1,800 s ran out. The other 89 Linux cells follow in a second pull request, and until then those marks keep their earlier dates.
+
+- **Rewriting an Inkling 2 Mini file keeps its two-level NVFP4 exact, costs a looped block per application, and
+  prunes only to one expert count** (R4.48.8.1).
+  - Inkling 2 Mini's expert stacks are NVFP4 codes times a UE4M3 scale per 16 values, times a per-expert factor
+    (`blk.N.ffn_*_exps.scale`) that the loader applies after the decode. A rewrite that keeps a stack's type copies
+    the stack and its factors bit for bit.
+  - A rewrite that re-quantizes a stack now folds each expert's factor into the rows in the loader's order,
+    `(code * block_scale) * factor`, and does not write that `.scale` tensor. Before, it re-quantized the rows
+    without the factor and kept the `.scale`. That file was also correct, since the loader applies a `.scale` to
+    any stack type, but `--quant-error` costed rows the file did not hold.
+  - `--quant-error` decodes through the same function. Before, it ignored the per-expert factors, so each stack's
+    error was off by its factors squared (16 times on a factor of 0.25), and `runner derive` ranked tensors on
+    those costs. The report now costs exactly what the rewrite writes.
+  - A block inside the loop runs `loop.count` times per token, so `--quant-error` now multiplies its error by
+    `loop.count`, read from the file's own keys. Its bytes stay those of the one stored copy. An imatrix already
+    held the right weights: its entries are keyed by the stored tensor, so a looped block's means are over all
+    its passes.
+  - `--prune-experts` now slices `ffn_gate_up_exps.scale` with its stack (`ffn_down_exps.scale` already was) and
+    rewrites `inkling2_loop.expert_count` on a uniform plan. Before, the unsliced factor made the file one the
+    loader refused.
+  - A plan that leaves the layers at different expert counts is refused before writing, naming two layers that
+    differ. The Inkling loader reads one `expert_count` and holds every stack to it, so such a file could not load.
+  - Tests:
+    - `tests/test_inkling2_rewrite.py`, on the generated tiny file. Eight of its tests were red on main; the keep
+      test is a guard, green on main too. With factors that are powers of two, a fold shows exactly in the written
+      Q8_0 blocks: the codes are the same as the unit-factor file's, and each block's scale is that expert's
+      factor times the unit-factor scale, after a prune too.
+    - `tests/test_inkling2_requant.c` holds the rewrite's decode to the loader's reference route. 196,608 values
+      match, on a file with varied scales and factors that are not powers of two. The other association,
+      `code * (block_scale * factor)`, differs on 6,970 of them, so the check can tell the two orders apart.
+    - `tests/test_quantize_oom.c` adds an `inkling2_loop` fold, with every allocation failed in turn, and the
+      non-uniform refusal.
+  - Known limits:
+    - Pruning an Inkling file to a different count per layer needs per-layer expert counts in its engine, fit and
+      CUDA route. That is a separate item.
+    - The CUDA route's expert products take F32, BF16, Q8_0, NVFP4 and IQ3_XXS. A stack re-quantized to another
+      type runs its products on the host.
+    - An NVFP4 stack (4.5 bits) declines every 4.5-bit target (`q4_0`, `q4_k`, `iq4_nl`) as not smaller; `q3_k`
+      and `mxfp4` are smaller.
+    - Gemma 4's per-expert `ffn_down_exps.scale` is not folded here, and `--quant-error` does not weight by it. Its
+      files are unchanged by this entry.
+
+- **The evidence behind 1.22.0's three Inkling 2 Mini claims is public** (R4.48.12).
+  - [`docs/inkling2-claims-evidence/`](docs/inkling2-claims-evidence/README.md) holds the pre-registration with its errata, addenda and interpretation files, the prompts, every statistics output the release notes quote, and the scripts.
+  - Every per-prompt record (each engine's answers, the teacher-forced verdicts, the Claim 2 cells, the Claim 3 arms) is the release attachment `inkling2-claims-records-1.22.0.tar.gz`, sha256 `8aa2cfb600fb63cd...`. Only the measurement host's paths and name are redacted, and a manifest maps each original file's sha256 to its published one.
+
+- **The README's Homebrew install trusts the formula first, and the scoop and winget manifests name 1.22.0** (R4.48.30).
+  - Homebrew 7.0.16 refuses a formula from a tap outside its own until the user trusts it, so the README's
+    `brew install` failed on a current Homebrew. The README now runs `brew trust --formula
+    joakimpalm-zen/xyntetik/xyntetik-runner` first. Checked on 1.22.0 as a user would: `runner --version` prints
+    `runner 1.22.0`, and the installed binary's sha256 is the release asset's.
+  - `scripts/package-manifests.py --write 1.22.0` rewrote the scoop bucket and the winget manifests from the
+    release's SHA256SUMS (`runner-windows-x86_64.exe` sha256 `5596516495b652cf...`); `--check` passes.
+  - The release checklist's Homebrew step names the trust command and keeps the trust out of the host's own file.
+  - The README's "Actively validated models" section and the site's model list point to the validated roster and
+    its cadence again. The model-specific OLMo and Inkling paragraphs added there in this release cycle are removed;
+    each file's backends, dates and limits live in the roster and the manual.
+
 ## v1.22.1 - 2026-12-01
 
 - **Security: an Inkling 2 Mini file with out-of-range header values is refused by name; one such file could crash
