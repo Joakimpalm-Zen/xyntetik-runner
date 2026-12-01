@@ -3606,6 +3606,88 @@ int main(int argc, char **argv) {
               ran && !memcmp(yac, yaa, sizeof yac) ? "yes" : "NO");
         gpu_ink2_free(ha); gpu_ink2_free(hb);
     }
+    // R4.48.64.14 (sc): k_ink2_scaled_clip warp-per-head exactness across Inkling's head dims (d=128 Q, d=16 rel)
+    // and general/boundary dims (d=1, 17, 31, 32, 33, 129, 160), T=1 and T=7, sliding (full=0) and full (full=1,
+    // pos < floor so tau == 1.0f exactly without host/CUDA logf rounding differences), clipped and unclipped heads,
+    // with adversarial magnitude ordering so non-ascending reduction order differs in the last bit.
+    {
+        static const struct { int T, n, d, rs, full; } cases[] = {
+            { 1, 24, 128, 3072, 0 }, { 7, 24, 128, 3072, 0 }, { 3, 24, 128, 3072, 1 },
+            { 1, 24,  16,  384, 0 }, { 7, 24,  16,  384, 1 },
+            { 2,  5,   1,    5, 0 }, { 2,  5,  17,   85, 0 }, { 2,  5,  31,  155, 0 },
+            { 2,  5,  32,  160, 0 }, { 2,  5,  33,  165, 1 }, { 2,  5, 129,  645, 0 },
+            { 2,  4, 160,  640, 1 },
+        };
+        gpu_ink2 *h = gpu_ink2_bind();
+        uint32_t seed = 486414u;
+#define RNDSC() (seed = seed * 1664525u + 1013904223u, seed >> 8)
+        long total_diff = 0, total_vals = 0, order_sensitive = 0;
+        bool all_ran = h != NULL;
+        for (size_t ci = 0; ci < sizeof cases / sizeof *cases && all_ran; ci++) {
+            const int T = cases[ci].T, n = cases[ci].n, d = cases[ci].d, rs = cases[ci].rs, full = cases[ci].full;
+            const size_t ny = (size_t)T * (size_t)rs, ns = (size_t)n * (size_t)d;
+            float *yg = malloc(sizeof(float) * ny), *yr = malloc(sizeof(float) * ny), *sc = malloc(sizeof(float) * ns);
+            int *pos = malloc(sizeof(int) * (size_t)T);
+            if (!yg || !yr || !sc || !pos) { all_ran = false; free(yg); free(yr); free(sc); free(pos); break; }
+            for (int t = 0; t < T; t++) pos[t] = t * 13;   // < floor_ (8192) so tau == 1.0f bit-exact on host & CUDA
+            for (size_t i = 0; i < ns; i++) sc[i] = (float)((int)(RNDSC() % 2001u) - 1000) / 137.0f;
+            for (int t = 0; t < T; t++)
+                for (int hd = 0; hd < n; hd++) {
+                    const float mag = (hd & 1) ? 0.05f : 5.0f;   // odd heads unclipped (f == 1), even heads clipped
+                    for (int i = 0; i < d; i++) {
+                        // Mix small and large terms so ascending vs reverse sum differs in ULP for d >= 16
+                        const float v = (i == 0 && d >= 16) ? (mag * 3.1415927f)
+                                                            : (mag * ((float)((int)(RNDSC() % 2001u) - 1000) / 1000.0f) * (i < 4 ? 1.0f : 0.017f));
+                        yg[(size_t)t * rs + (size_t)hd * d + i] = v;
+                        yr[(size_t)t * rs + (size_t)hd * d + i] = v;
+                    }
+                }
+            const float thr = 22.6274166f, alpha = 0.1f, floor_ = 8192.0f;
+            if (!gpu_ink2_test_scaled_clip(h, yg, sc, T, n, d, rs, thr, full, alpha, floor_, pos)) {
+                all_ran = false;
+            } else {
+                for (int t = 0; t < T; t++)
+                    for (int hd = 0; hd < n; hd++) {
+                        float *yh = yr + (size_t)t * rs + (size_t)hd * d;
+                        const float *sh = sc + (size_t)hd * d;
+                        volatile float ss = 0.0f, ss_rev = 0.0f;
+                        for (int i = 0; i < d; i++) {
+                            volatile float v = yh[i] * sh[i];
+                            yh[i] = v;
+                            volatile float sq = v * v;
+                            ss = ss + sq;
+                        }
+                        for (int i = d - 1; i >= 0; i--) {
+                            volatile float v = yh[i];
+                            volatile float sq = v * v;
+                            ss_rev = ss_rev + sq;
+                        }
+                        if (d == 128 && memcmp((const void *)&ss, (const void *)&ss_rev, 4) != 0) order_sensitive++;
+                        volatile float denom = sqrtf(ss) + 1e-6f;
+                        volatile float inv = 1.0f / denom;
+                        volatile float f = inv * thr;
+                        if (f > 1.0f) f = 1.0f;
+                        volatile float tau = 1.0f;
+                        for (int i = 0; i < d; i++) {
+                            volatile float r = yh[i] * f;
+                            if (full) r = r * tau;
+                            yh[i] = r;
+                        }
+                    }
+                for (size_t i = 0; i < ny; i++) {
+                    total_vals++;
+                    if (memcmp(yg + i, yr + i, 4) != 0) total_diff++;
+                }
+            }
+            free(yg); free(yr); free(sc); free(pos);
+        }
+#undef RNDSC
+        gpu_ink2_free(h);
+        CHECK(all_ran && total_diff == 0 && order_sensitive > 0,
+              "(sc) k_ink2_scaled_clip direct bit-identity across 12 shapes (d=1..160, T=1..7, full=0/1): %s; "
+              "%ld of %ld floats differ (want 0); %ld order-sensitive d=128 heads tested",
+              all_ran ? "ran" : "did NOT run", total_diff, total_vals, order_sensitive);
+    }
     // R4.48.33 (wa): the decode body's word reads assume a 4-aligned stack (cuMemAlloc's addresses are). With the
     // stack's device address 1, 2 or 3 bytes off that boundary, the route's launch takes the shipped byte kernel:
     // its answer equals the shipped k_mvseg_nvfp4's at the same address, every output bit for bit, at both expert

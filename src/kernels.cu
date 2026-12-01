@@ -6624,24 +6624,102 @@ extern "C" __global__ void k_ink2_kv_store_q8(const float *src, unsigned char *r
 // -ffp-contract=off), so given the same inputs they give the host's bits; CUDA's sqrtf and division are IEEE-rounded
 // (no fast math). Only tau's logf and the gate's expf differ from the host's p_logf / p_expf, to rounding.
 // ink2_scaled_clip on [T][n][d] rows (stride rs): times scale[n][d], the L2 clip at thr, on a full layer times
-// tau(pos) = 1 + alpha log(max((pos + 1) / floor, 1)). One thread per (position = blockIdx.y, head).
+// tau(pos) = 1 + alpha log(max((pos + 1) / floor, 1)).
+// R4.48.64.14: one warp (32 lanes) per (head = blockIdx.x, position = blockIdx.y) for coalesced loads/stores and
+// SM-wide parallelism across heads while preserving the exact ascending serial __fadd_rn order of ss = sum(v[i]^2).
 extern "C" __global__ void k_ink2_scaled_clip(float *y, const float *scale, int n, int d, int rs, float thr,
                                               int full, float alpha, float floor_, const int *pos) {
-    const int h = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
-    if (h >= n) return;
+    const int h = blockIdx.x, t = blockIdx.y, lane = threadIdx.x;
+    if (h >= n || d <= 0) return;
     float *yh = y + (ulong64)t * rs + (ulong64)h * d;
     const float *sc = scale + (ulong64)h * d;
     float ss = 0.0f;
-    for (int i = 0; i < d; i++) { yh[i] = __fmul_rn(yh[i], sc[i]); ss = __fadd_rn(ss, __fmul_rn(yh[i], yh[i])); }
-    float f = __fmul_rn(__fdiv_rn(1.0f, __fadd_rn(sqrtf(ss), 1e-6f)), thr);
-    if (f > 1.0f) f = 1.0f;
-    float tau = 1.0f;
-    if (full) {
-        float a = __fdiv_rn((float)(pos[t] + 1), floor_);
-        if (a < 1.0f) a = 1.0f;
-        tau = __fadd_rn(1.0f, __fmul_rn(alpha, logf(a)));
+    if (d == 128) {
+        float v0 = __fmul_rn(yh[lane], sc[lane]);
+        float v1 = __fmul_rn(yh[32 + lane], sc[32 + lane]);
+        float v2 = __fmul_rn(yh[64 + lane], sc[64 + lane]);
+        float v3 = __fmul_rn(yh[96 + lane], sc[96 + lane]);
+        float sq0 = __fmul_rn(v0, v0), sq1 = __fmul_rn(v1, v1), sq2 = __fmul_rn(v2, v2), sq3 = __fmul_rn(v3, v3);
+        #pragma unroll
+        for (int j = 0; j < 32; j++) ss = __fadd_rn(ss, __shfl_sync(0xffffffffu, sq0, j));
+        #pragma unroll
+        for (int j = 0; j < 32; j++) ss = __fadd_rn(ss, __shfl_sync(0xffffffffu, sq1, j));
+        #pragma unroll
+        for (int j = 0; j < 32; j++) ss = __fadd_rn(ss, __shfl_sync(0xffffffffu, sq2, j));
+        #pragma unroll
+        for (int j = 0; j < 32; j++) ss = __fadd_rn(ss, __shfl_sync(0xffffffffu, sq3, j));
+        float f = 0.0f, tau = 1.0f;
+        if (lane == 0) {
+            f = __fmul_rn(__fdiv_rn(1.0f, __fadd_rn(sqrtf(ss), 1e-6f)), thr);
+            if (f > 1.0f) f = 1.0f;
+            if (full) {
+                float a = __fdiv_rn((float)(pos[t] + 1), floor_);
+                if (a < 1.0f) a = 1.0f;
+                tau = __fadd_rn(1.0f, __fmul_rn(alpha, logf(a)));
+            }
+        }
+        f = __shfl_sync(0xffffffffu, f, 0);
+        if (full) tau = __shfl_sync(0xffffffffu, tau, 0);
+        v0 = __fmul_rn(v0, f); v1 = __fmul_rn(v1, f); v2 = __fmul_rn(v2, f); v3 = __fmul_rn(v3, f);
+        if (full) { v0 = __fmul_rn(v0, tau); v1 = __fmul_rn(v1, tau); v2 = __fmul_rn(v2, tau); v3 = __fmul_rn(v3, tau); }
+        yh[lane] = v0; yh[32 + lane] = v1; yh[64 + lane] = v2; yh[96 + lane] = v3;
+        return;
     }
-    for (int i = 0; i < d; i++) { yh[i] = __fmul_rn(yh[i], f); if (full) yh[i] = __fmul_rn(yh[i], tau); }
+    if (d == 16) {
+        float v0 = 0.0f, sq0 = 0.0f;
+        if (lane < 16) { v0 = __fmul_rn(yh[lane], sc[lane]); sq0 = __fmul_rn(v0, v0); }
+        #pragma unroll
+        for (int j = 0; j < 16; j++) ss = __fadd_rn(ss, __shfl_sync(0xffffffffu, sq0, j));
+        float f = 0.0f, tau = 1.0f;
+        if (lane == 0) {
+            f = __fmul_rn(__fdiv_rn(1.0f, __fadd_rn(sqrtf(ss), 1e-6f)), thr);
+            if (f > 1.0f) f = 1.0f;
+            if (full) {
+                float a = __fdiv_rn((float)(pos[t] + 1), floor_);
+                if (a < 1.0f) a = 1.0f;
+                tau = __fadd_rn(1.0f, __fmul_rn(alpha, logf(a)));
+            }
+        }
+        f = __shfl_sync(0xffffffffu, f, 0);
+        if (full) tau = __shfl_sync(0xffffffffu, tau, 0);
+        if (lane < 16) {
+            v0 = __fmul_rn(v0, f);
+            if (full) v0 = __fmul_rn(v0, tau);
+            yh[lane] = v0;
+        }
+        return;
+    }
+    for (int base = 0; base < d; base += 32) {
+        int i = base + lane;
+        float sq = 0.0f;
+        if (i < d) {
+            float v = __fmul_rn(yh[i], sc[i]);
+            yh[i] = v;
+            sq = __fmul_rn(v, v);
+        }
+        int lim = d - base < 32 ? d - base : 32;
+        for (int j = 0; j < lim; j++) ss = __fadd_rn(ss, __shfl_sync(0xffffffffu, sq, j));
+    }
+    float f = 0.0f, tau = 1.0f;
+    if (lane == 0) {
+        f = __fmul_rn(__fdiv_rn(1.0f, __fadd_rn(sqrtf(ss), 1e-6f)), thr);
+        if (f > 1.0f) f = 1.0f;
+        if (full) {
+            float a = __fdiv_rn((float)(pos[t] + 1), floor_);
+            if (a < 1.0f) a = 1.0f;
+            tau = __fadd_rn(1.0f, __fmul_rn(alpha, logf(a)));
+        }
+    }
+    f = __shfl_sync(0xffffffffu, f, 0);
+    if (full) tau = __shfl_sync(0xffffffffu, tau, 0);
+    for (int base = 0; base < d; base += 32) {
+        int i = base + lane;
+        if (i < d) {
+            float r = __fmul_rn(yh[i], f);
+            if (full) r = __fmul_rn(r, tau);
+            yh[i] = r;
+        }
+    }
 }
 // ink2_kv_conv over T positions from p0 (lin [T][C], out [T][C]): sliding taps w[c][j] (conv1d [C][K]) or full
 // dynamic taps static[lag][c] + dyn[t][c / hd][lag] (dyn [T][nkv K]); the inputs before the chunk from the history
