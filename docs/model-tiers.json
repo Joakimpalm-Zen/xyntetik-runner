@@ -10793,7 +10793,7 @@
           "docs/cross-family-remedy-evidence/tool-protocol-inkling2-mini-selective-q6_k-expnvfp4-mix-cpu.json",
           "docs/cross-family-remedy-evidence/tool-protocol-inkling2-mini-selective-q6_k-expnvfp4-mix-cuda.json"
         ],
-        "missing": "Downstream task benchmarks; Windows CUDA and macOS cells."
+        "missing": "Downstream task benchmarks; Windows CUDA and macOS cells; a LoRA training run on this file (the lora block is the binary's --adapt-info answer)."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
