@@ -70,6 +70,7 @@
 #include "quants.h"
 #include "fp16.h"
 #include "pmath.h"   // (sw): pm_exp_d, the SwiGLU's double reference
+#include "fpclass.h" // (tw): fp_isnan, which -ffast-math cannot fold away
 #include <float.h>
 #include <math.h>
 #if defined(__x86_64__) || defined(__i386__)
@@ -2756,7 +2757,8 @@ int main(int argc, char **argv) {
     // lanes 16 to 31 idle); a partial block of rows (100); a width whose last pass has one block (4160: 65 blocks).
     // Three experts of 1, 2 and 5 columns; the hard inputs of (x1) (nibble 8, all-zero blocks, scale codes 0x00 and
     // 0x7F, subnormal scales; columns of zeros, of -0.0, of huge and subnormal values); the factors given and not.
-    // NaN is NaN: an overflow column can make one, and its payload is the platform's, not the order's.
+    // NaN is NaN: an overflow column can make one, and its payload is the platform's, not the order's (fp_isnan: the
+    // test takes -ffast-math, under which isnan() may be folded to false).
     {
         static const struct { int n_in, n_out; } sh[] = { { 2304, 2304 }, { 1152, 2304 }, { 1152, 100 }, { 4160, 72 } };
         static const int cnt[3] = { 1, 2, 5 };
@@ -2803,7 +2805,7 @@ int main(int argc, char **argv) {
                                                               n_in, wf ? esc[e] : 1.0f);
                         const float got = yr[(size_t)c * n_out + r];
                         nv++;
-                        nd += memcmp(&want, &got, 4) != 0 && !(isnan(want) && isnan(got));
+                        nd += memcmp(&want, &got, 4) != 0 && !(fp_isnan(want) && fp_isnan(got));
                     }
                 }
                 CHECK(ran && nd == 0 && nv == (long)yn, "(tw) the NVFP4 decode body at %d -> %d (%d blocks a row, %d "
