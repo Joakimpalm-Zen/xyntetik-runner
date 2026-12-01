@@ -9638,20 +9638,27 @@ static void suppress_logits(const model_t *m, float *logits) {
         logits[m->suppress[i]] = -1e30f;
 }
 
-// The output-head transforms every forward path applies to its logits, in one
-// place so a batched step and a solo step cannot drift apart (RNC-2): the
-// final-logit softcap (Gemma-style tanh squashing) then suppression of the
-// never-emit tokens. No-op on a NULL buffer (a want_logits==false step).
+typedef struct { float *logits; float scale, cap; } head_transform_job;
+
+static void head_transform_range(void *ctx, int lo, int hi) {
+    const head_transform_job *job = ctx;
+    // Muse Glimmer scales before softcapping. Each logit keeps its own
+    // tanhf (p_tanhf under portable math), independent of the range split.
+    if (job->scale != 1.0f && job->scale != 0.0f)
+        for (int i = lo; i < hi; i++) job->logits[i] *= job->scale;
+    if (job->cap > 0)
+        for (int i = lo; i < hi; i++)
+            job->logits[i] = job->cap * tanhf(job->logits[i] / job->cap);
+}
+
+// The shared host head, also used on the logits returned by the device.
+// Suppress never-emit tokens after the elementwise work has joined.
 static void apply_head_transforms(const model_t *m, float *logits) {
     if (!logits) return;
-    // muse-glimmer scales BEFORE the softcap (llama.cpp: ggml_scale, then
-    // the tanh squashing); the order is observable through the cap
-    if (m->logit_scale != 1.0f && m->logit_scale != 0.0f)
-        for (int i = 0; i < m->n_vocab; i++)
-            logits[i] *= m->logit_scale;
-    if (m->logit_softcap > 0)
-        for (int i = 0; i < m->n_vocab; i++)
-            logits[i] = m->logit_softcap * tanhf(logits[i] / m->logit_softcap);
+    if ((m->logit_scale != 1.0f && m->logit_scale != 0.0f) || m->logit_softcap > 0) {
+        head_transform_job job = { logits, m->logit_scale, m->logit_softcap };
+        tpool_run(m->tp, head_transform_range, &job, m->n_vocab);
+    }
     if (m->n_suppress) suppress_logits(m, logits);
 }
 
