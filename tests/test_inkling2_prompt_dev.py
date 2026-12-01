@@ -82,3 +82,21 @@ def test_a_prompt_buffer_never_takes_a_weight_off_the_device(runner_bin, tiny):
     none, out_n = _fit(runner_bin, tiny, 256, RUNNER_INKLING2_CUDA_TEST_FREE=str(base + 1))
     assert none["prompt"] is None and none["prompt none"] and "fits beside every weight" in none["prompt none"], out_n
     assert none["whole"] and none["dev weights"] == full["dev weights"], out_n
+
+
+def test_the_session_image_after_a_resident_prompt_is_todays(runner_bin, tiny, tmp_path):
+    """(aq): the image --session-out writes after a resident prompt (chunks of 8, then the decode) equals the image
+    today's prompt route writes, byte for byte: the post convolutions' histories come down from the device before the
+    save, as after a resident step."""
+    imgs = {}
+    for name, extra in (("on", {}), ("off", {"RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV": "1"})):
+        sess = tmp_path / f"{name}.sess"
+        r = subprocess.run([str(runner_bin), "-m", str(tiny), "--gpu", "auto", "-c", str(CTX), "-b", "8", "-t", "2",
+                            "-p", "hello world, the resident prompt", "-n", "3", "--temp", "0", "--session-out",
+                            str(sess)], capture_output=True, encoding="utf-8", errors="replace", env=_env(**extra),
+                           timeout=600)
+        assert r.returncode == 0, (name, r.stderr[-2000:])
+        if "CUDA" not in r.stderr:
+            pytest.skip("no CUDA device here: the resident prompt is a CUDA host's")
+        imgs[name] = sess.read_bytes()
+    assert imgs["on"] == imgs["off"], (len(imgs["on"]), len(imgs["off"]))
