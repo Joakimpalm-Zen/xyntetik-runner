@@ -1927,6 +1927,29 @@ int main(int argc, char **argv) {
             drop(sp); drop(un); drop(off);
         }
         {
+            // the ruling's (2): the program's bytes as allocated against the fit's charge at each width the loader can
+            // take at -b 256 (256, then 128 and 64 halved; 4 the TEST-ONLY floor), every one within 16 MiB
+            static const char *const caps[4] = { NULL, "128", "64", "4" };
+            static const int want[4] = { 256, 128, 64, 4 };
+            int ok_n = 0;
+            char seen[160] = "";
+            const int keep_ctx = ctx_len;
+            ctx_len = 512;   // the tiny files' context: a chunk of 256 fits
+            for (int k = 0; k < 4; k++) {
+                model_t *w = load_pd(argv[1], 256, true, caps[k], NULL, NULL);
+                size_t pbw[2] = { 0, 0 };
+                const bool hw = w && model_inkling2_cuda_prompt_bytes(w, pbw);
+                const int ww = w ? model_inkling2_cuda_prompt_width(w) : -1;
+                ok_n += hw && ww == want[k] && pbw[1] <= pbw[0] && pbw[0] - pbw[1] <= ((size_t)16 << 20);
+                const size_t ls = strlen(seen);
+                snprintf(seen + ls, sizeof seen - ls, "%s%d: %zu/%zu", k ? ", " : "", ww, pbw[1], pbw[0]);
+                drop(w);
+            }
+            ctx_len = keep_ctx;
+            CHECK(ok_n == 4, "(ar) the program's bytes as allocated against the fit's at each width (width: allocated / "
+                  "fit) %s: %d of 4 within 16 MiB at the width wanted", seen, ok_n);
+        }
+        {
             // the ruling's (4): a keep-all prompt's head in pieces of 3 columns (TEST-ONLY), not the column count today's
             // route takes; and the ruling's (3) on these files: the scratch poisoned when its core returns (TEST-ONLY;
             // the tiny files' regions are the program's own, so the aliases themselves are proved on a real file)

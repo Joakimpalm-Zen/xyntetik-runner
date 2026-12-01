@@ -82,6 +82,21 @@ def test_a_prompt_buffer_never_takes_a_weight_off_the_device(runner_bin, tiny):
     none, out_n = _fit(runner_bin, tiny, 256, RUNNER_INKLING2_CUDA_TEST_FREE=str(base + 1))
     assert none["prompt"] is None and none["prompt none"] and "fits beside every weight" in none["prompt none"], out_n
     assert none["whole"] and none["dev weights"] == full["dev weights"], out_n
+    # and LIVE, by tensor list (TEST-ONLY RUNNER_INKLING2_CUDA_TEST_PLACEMENT): the loads at 128 and at none hold the
+    # very views today's route holds, and the load line says which width or why none
+    lists = {}
+    for name, extra in (("off", {"RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV": "1"}),
+                        ("between", {"RUNNER_INKLING2_CUDA_TEST_FREE": str(base + full["prompt"][0] - 1)}),
+                        ("none", {"RUNNER_INKLING2_CUDA_TEST_FREE": str(base + 1)})):
+        pl = tiny.parent / f"place-{name}.txt"
+        r = subprocess.run([str(runner_bin), "-m", str(tiny), "--gpu", "auto", "-c", str(CTX), "-b", "256", "--kv", "q8",
+                            "-p", "hello", "-n", "1", "--temp", "0"], capture_output=True, encoding="utf-8",
+                           errors="replace", env=_env(RUNNER_INKLING2_CUDA_TEST_PLACEMENT=str(pl), **extra), timeout=600)
+        assert r.returncode == 0, (name, r.stderr[-2000:])
+        lists[name] = (pl.read_text(), r.stderr)
+    assert lists["off"][0] and lists["between"][0] == lists["off"][0] and lists["none"][0] == lists["off"][0], lists
+    assert "a program of 128 positions a call" in lists["between"][1], lists["between"][1][-2000:]
+    assert "the prompt keeps today's route (no program fits beside every weight" in lists["none"][1], lists["none"][1][-2000:]
 
 
 def test_the_session_image_after_a_resident_prompt_is_todays(runner_bin, tiny, tmp_path):
