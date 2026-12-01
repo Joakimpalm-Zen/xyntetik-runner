@@ -10752,6 +10752,132 @@
       ]
     },
     {
+      "id": "inkling-2-mini-selective-q6_k-expnvfp4-mix",
+      "model": "Inkling 2 Mini (Thinking Machines Lab)",
+      "family": "Inkling 2",
+      "tier": "tier2",
+      "claim": "Text path only. Selective-precision rewrite of the publisher's Inkling 2 Mini checkpoint (via unsloth's bit-exact UD-Q8_K_XL GGUF) sized to fit a 16 GB CUDA card whole at 64K context with q8 KV rings on Linux (Runner 1.23.0+): keeps 33 of 40 NVFP4 expert stacks verbatim, re-quantizes 7 early gate_up stacks to IQ3_XXS (folded .scale), 8 tail stacks to IQ4_NL, and 146 dense/head matrices to Q6_K using an unpublished importance matrix (sha256 780f78dd...). Against the publisher's float32 reference (1,991 positions each, top-20, pre-release build ddf3f793, binary aecb5929...): opt-in CUDA route (-c 4096 -b 64, whole on device, resident prompt program; decode runs per-op device route because the resident decode step accepts NVFP4/BF16 stacks only) reads 0.00920 mean KL / 97.44% top-1 / 99.83% margin-qualified on chat and 0.01968 / 94.27% / 99.47% on raw; default fast vectorized CPU route (12 threads) reads 0.00919 / 97.44% / 99.83% on chat and 0.01968 / 94.27% / 99.47% on raw. About 2.3 times UD-Q4_K_XL's mean KL (2.28x chat, 2.25x raw) at 14.30 GB vs 17.63 GB.",
+      "architecture": "inkling2_loop",
+      "upstream": {
+        "checkpoint": "thinkingmachines/Inkling-2-Mini",
+        "revision": "b85c3cfa615fc413cc9af3379f491b963f3b586a"
+      },
+      "licence": {
+        "id": "apache-2.0",
+        "from": "thinkingmachines/Inkling-2-Mini"
+      },
+      "files": [
+        {
+          "name": "Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf",
+          "repo": "Joakimpalm-Zen/Inkling-2-Mini-selective-Q6_K-expNVFP4-mix-GGUF",
+          "revision": null,
+          "sha256": "440c53de85df306dd379e896ea3c43702124fa0d7f60cd66db382b4ab40e50ae",
+          "bytes": 14299713856
+        }
+      ],
+      "quantization": "Runner's selective rewrite (--rewrite --type-plan --type-plan-strict --imatrix, commit 5bb81dec, binary 9295c1d5...): 33/40 publisher NVFP4 expert stacks kept byte for byte (20 down blk 0-19, 13 gate_up blk 5 and 8-19), 7 gate_up stacks (blk 0-4, 6-7) IQ3_XXS with per-expert .scale folded and omitted, 8 tail stacks (blk 20-23) IQ4_NL, 144 dense attention + token_embd + output Q6_K, 144 loop gates BF16 (kept); importance matrix sha256 780f78dd... (not published)",
+      "published": true,
+      "published_exception": "Policy decision 2026-10-27: Tier 1 follows pull; a new repository (published 2026-12-01) has no downloads yet.",
+      "vision_upstream": true,
+      "envelope": {
+        "features": [
+          "text",
+          "tools"
+        ],
+        "fp32_reference": "measured",
+        "anchor": "Against the publisher's float32 implementation (transformers PR 51050 at 6173a2f6, eager attention, through the dequantizing store on CPU), scripts/gold-logits.py over 1,991 positions per corpus (stride 1, top 20, token-id keyed, scored positions starting at corpus token position 8) plus full-row 200,058-vocab KL over 1,999 positions, measured on a release-recipe build of commit ddf3f793 (sha256 aecb5929...); the 1.23.0 release pin 53d050a5 (the commit whose sources the release is built from; build sha256 cf7b531e..., release-recipe builds made on the measuring host, not the release assets) differs from it by one cleanup call on an error exit (same 64-object link line, 62 objects byte-identical, main.o differing only in CLI main's three inlined cleanup calls on session-image refusal exit, provenance.o only in the commit string; confirmation runs: chat-corpus CUDA score on release pin build cf7b531e identical to pre-release build aecb5929 for this file and both validated files, three of three). Default fast vectorized CPU route (--gpu off, 12 threads on a 12-core/24-thread host): chat mean KL 9.192e-03 (median 6.61e-04, max 1.390, plain top-1 97.44%, margin-qualified 99.83%, weakest 64-pos sliding window 4.84e-02 at corpus pos 1252..1315; full-row 9.665e-03, 1947/1999); raw mean KL 1.968e-02 (median 6.95e-03, max 0.525, plain top-1 94.27%, margin-qualified 99.47%, weakest 64-pos sliding window 6.68e-02 at corpus pos 1901..1964; full-row 1.542e-02, 1884/1999). Opt-in CUDA route (RUNNER_INKLING2_CUDA=1, -c 4096 -b 64, whole on device, resident prompt program; decode runs per-op device route): chat mean KL 9.198e-03 (median 6.61e-04, max 1.389, plain top-1 97.44%, margin-qualified 99.83%, weakest 64-pos window 4.84e-02 at corpus pos 1252..1315; full-row 9.672e-03, 1947/1999); raw mean KL 1.968e-02 (median 6.95e-03, max 0.525, plain top-1 94.27%, margin-qualified 99.47%, weakest 64-pos window 6.68e-02 at corpus pos 1901..1964; full-row 1.542e-02, 1884/1999); batched (-b 64) vs solo (-b 1) rows byte-identical (SAME, 220,864,032 B). Protocol on this file: difftok 0/721 (tokenizer-corpus) and 0/1 (gold-corpus-2k, 8,543 IDs) against publisher b85c3cfa; check-vocab-types 0 failures; GGUF tokenizer.* (12/12, chat_template sha256 53a9035f32559457) and general.* (11/11) byte-identical to parent; template-conformance --family inkling2 --require-tokens 37/37 clean and token-identical; tool-protocol-check cases A, B, C buffered and streamed PASS on both CPU default route (12 threads) and opt-in CUDA route (whole). Record: docs/compat-reports/inkling2-mini-selective-q6_k-expnvfp4-mix-2026-12-01/README.md.",
+        "context": 65536,
+        "limitations": "Text only. CPU is the default; RUNNER_INKLING2_CUDA=1 opts the fast route into CUDA and requires Runner 1.23.0 or later for IQ3_XXS/IQ4_NL expert kernels and the 64K residency ladder (the released 1.22.1 Linux binary, sha256 6dd59612..., loads and generates on CPU with --gpu off; on CUDA, 1.22.1 has no IQ3_XXS or IQ4_NL expert kernels and no per-stack ladder; not measured on a released 1.22.1 CUDA binary). The resident CUDA decode step accepts NVFP4 and BF16 expert stacks only, so decode on this file runs on the per-op device route while prompt prefill runs on the resident prompt program. Raw plain top-1 is 94.27% and the weakest 64-position sliding windows read 6.68e-02 (raw) and 4.84e-02 (chat); mean KL is about 2.3 times UD-Q4_K_XL (17.63 GB; on that card it does not fit whole and was placed by the ladder with 4 expert stacks on the host). At -c 65536 --kv q8 --kv-ring on -b 256 on a 16 GB Linux card (256 MiB reserve), dev free is 14.77 GiB of 15.48 GiB (after Runner's own context and its 0.20 GiB of buffers); out of that come weights 13.09 GiB, K/V rings and histories 1.17 GiB, prompt program 0.04 GiB, and 0.25 GiB kept free, 14.55 GiB in all: about 0.2 GiB to spare idle. With 256 MiB held by another process (dev free 14.52 GiB), weights, rings, and the kept 0.25 GiB are 14.51 GiB, so the file is still whole by about 10 MiB and the 0.04 GiB prompt program no longer fits (-37% prompt speed, decode unchanged); a little more pressure than that (including a 512 MiB reserve on non-Linux hosts) moves an expert stack to the host, and that state was not measured. Runner is slower than llama.cpp on this file (prompt about 0.212x vs llama-bench default context; decode 0.570x at 64K like-for-like). With --kv q8 --kv-ring on, --session-out and --suspend-after are refused: the ring cache's image could not be resumed. The importance matrix (sha256 780f78dd...) is not published, so a reader cannot rebuild the file byte for byte. Not measured on Windows; Windows CUDA 12 GB device cannot hold this file. Metal, speculative decoding, and shared prefix cache are not supported; vision tower is not loaded. See MANUAL.md#inkling-2-mini and docs/inkling2-cuda.md.",
+        "evidence": [
+          "docs/compat-reports/inkling2-mini-selective-q6_k-expnvfp4-mix-2026-12-01/README.md",
+          "docs/cross-family-remedy-evidence/tool-protocol-inkling2-mini-selective-q6_k-expnvfp4-mix-cpu.json",
+          "docs/cross-family-remedy-evidence/tool-protocol-inkling2-mini-selective-q6_k-expnvfp4-mix-cuda.json"
+        ],
+        "missing": "Downstream task benchmarks; Windows CUDA and macOS cells; a LoRA training run on this file (the lora block is the binary's --adapt-info answer)."
+      },
+      "smoke": {
+        "device_class": "linux-x86_64-cuda",
+        "backend": "cpu"
+      },
+      "backends": {
+        "cpu": {
+          "kind": "gate",
+          "runner_version": "1.23.0",
+          "date": "2026-12-01",
+          "device_class": "linux-x86_64-cuda",
+          "result": "pass",
+          "commit": "13df766032f9f1f51cbea877d89eefb8874ef737",
+          "caps": {
+            "version": "1.23.0",
+            "os": "linux",
+            "arch": "x86_64",
+            "cpu_cores": 24,
+            "gpu_backend": "cuda",
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
+          },
+          "output_sha256": "fe50eaa7d85e32c5d3c1243f0e14e5b1a577f6b55bb246aaade90ac2294b0b26",
+          "ran": "runner -m Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf --serve -c 1024 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
+          "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cpu.txt",
+          "build": {
+            "binary_sha256": "6c6c090bc16e3a2e31ee2bc92f7edea9de0354de3e6643c6632ffddab353311a",
+            "compiler": "13.3.0",
+            "commit": "13df766032f9f1f51cbea877d89eefb8874ef737",
+            "dirty": false
+          }
+        },
+        "cuda": {
+          "kind": "gate",
+          "runner_version": "1.23.0",
+          "date": "2026-12-01",
+          "device_class": "linux-x86_64-cuda",
+          "result": "pass",
+          "commit": "13df766032f9f1f51cbea877d89eefb8874ef737",
+          "caps": {
+            "version": "1.23.0",
+            "os": "linux",
+            "arch": "x86_64",
+            "cpu_cores": 24,
+            "gpu_backend": "cuda",
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
+          },
+          "output_sha256": "fe50eaa7d85e32c5d3c1243f0e14e5b1a577f6b55bb246aaade90ac2294b0b26",
+          "ran": "env RUNNER_INKLING2_CUDA=1 runner -m Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
+          "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cuda.txt",
+          "build": {
+            "binary_sha256": "6c6c090bc16e3a2e31ee2bc92f7edea9de0354de3e6643c6632ffddab353311a",
+            "compiler": "13.3.0",
+            "commit": "13df766032f9f1f51cbea877d89eefb8874ef737",
+            "dirty": false
+          }
+        },
+        "metal": {
+          "kind": "limit",
+          "reason": "inkling2_loop has no Metal implementation; Metal builds run its CPU route.",
+          "matrix": "MANUAL.md#support-matrix"
+        }
+      },
+      "lora": {
+        "training": {
+          "supported": true,
+          "reason": null
+        },
+        "adapter_serving": {
+          "supported": true,
+          "reason": null
+        },
+        "runner_version": "1.23.0",
+        "date": "2026-12-01"
+      },
+      "transitions": [
+        {
+          "tier": "tier2",
+          "effective": "2026-12-01",
+          "reason": "Admitted at Tier 2 with Runner 1.23.0 on the float32 anchor (both CPU default and opt-in CUDA routes), protocol gates (difftok, check-vocab-types, template-conformance, tool-protocol CPU and CUDA), and linux-x86_64-cuda CPU + CUDA tier-smoke cells; Tier 1 follows pull (policy decision 2026-10-27).",
+          "last_validated_release": null
+        }
+      ]
+    },
+    {
       "id": "olmo-2-0425-1b-instruct-f16",
       "model": "OLMo 2 0425 1B Instruct",
       "family": "OLMo 2 / OLMo 3",

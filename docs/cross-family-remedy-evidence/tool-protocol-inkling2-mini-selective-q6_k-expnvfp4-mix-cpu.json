@@ -1,0 +1,492 @@
+{
+ "gate": "tool-protocol-check",
+ "label": "the Linux CUDA host, CPU default route (12 threads), inkling2_loop selective-q6_k-expnvfp4-mix, shipped defaults",
+ "started": "2026-12-01T18:28:55+0100",
+ "host": "the Linux CUDA host (linux-x86_64-cuda), CPU default route (12 threads)",
+ "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+ "base_url": "http://127.0.0.1:18474",
+ "model": "Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf",
+ "model_file": "Joakimpalm-Zen/Inkling-2-Mini-selective-Q6_K-expNVFP4-mix-GGUF Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf",
+ "model_sha256": "440c53de85df306dd379e896ea3c43702124fa0d7f60cd66db382b4ab40e50ae",
+ "runner": "./runner",
+ "runner_sha256": "aecb5929d00d6ac7da143dc095f808d9fe99dc781884cc0d636e8c67d654dc04",
+ "capabilities_route": true,
+ "sampling_served": {
+  "preset": "generic",
+  "temperature": 1.0,
+  "top_p": 1.0,
+  "top_k": 0,
+  "min_p": 0.0,
+  "repeat_penalty": 1.0
+ },
+ "context": 4096,
+ "overrides": {},
+ "tool_choice": "auto (absent)",
+ "max_tokens": 400,
+ "cases": {
+  "A": {
+   "title": "single call",
+   "prompt": "List the files in the current directory.",
+   "tools": [
+    "bash"
+   ],
+   "modes": {
+    "buffered": {
+     "wall_s": 10.121,
+     "finish_reason": "tool_calls",
+     "content": "",
+     "reasoning": "The user wants me to list the files in the current directory. I can use bash to run `ls` or similar. Let me do that.\n\nI'll run a command to list files. I should probably include hidden files too? The user just said \"files\", so a simple `ls -la` would show both. Let me run it.",
+     "calls": [
+      {
+       "name": "bash",
+       "arguments": "{\"command\":\"ls -la\"}",
+       "id": "call_0"
+      }
+     ],
+     "usage": {
+      "prompt_tokens": 103,
+      "prompt_tokens_details": {
+       "cached_tokens": 0
+      },
+      "completion_tokens": 106,
+      "total_tokens": 209
+     },
+     "telemetry": {
+      "prompt_cached_tokens": 0,
+      "prompt_forked_tokens": 0,
+      "prompt_eval_tokens": 103,
+      "prefix_cache_saved_seconds": 0.0,
+      "generation_seconds": 7.151972,
+      "generation_tok_s": 14.821,
+      "major_page_faults": 0,
+      "page_fault_counter": "major",
+      "json_mode": false,
+      "schema": true,
+      "speculative": false,
+      "sampling": {
+       "preset": "generic",
+       "temperature": 1.0,
+       "top_p": 1.0,
+       "top_k": 0,
+       "min_p": 0.0,
+       "repeat_penalty": 1.0,
+       "seed": 0,
+       "source": {
+        "temperature": "file",
+        "top_p": "file",
+        "top_k": "file",
+        "min_p": "file",
+        "repeat_penalty": "preset"
+       }
+      },
+      "tool_protocol": {
+       "template": "inkling2",
+       "family": "inkling2",
+       "tools": true,
+       "constrained": true,
+       "parse_only": false
+      },
+      "timing": {
+       "queue_seconds": 2e-05,
+       "tokenize_seconds": 3.4e-05,
+       "device_wait_seconds": 0.0,
+       "prefill_seconds": 2.968161,
+       "prefill_tokens": 103,
+       "prefill_tok_s": 34.702,
+       "first_visible_seconds": 2.969208
+      },
+      "prompt_reuse": "none",
+      "closure": {
+       "closed": true,
+       "model_bytes": 435,
+       "closer_bytes": 30,
+       "fields": {
+        "synthesized": [],
+        "completed": []
+       }
+      }
+     },
+     "result": "PASS",
+     "reasons": []
+    },
+    "stream": {
+     "wall_s": 8.529,
+     "finish_reason": "tool_calls",
+     "content": "",
+     "reasoning": "The user wants me to list the files in the current directory. I can use bash. Let me run a command like pwd and ls -la perhaps. Need not overthink. Ensure single command. Use bash tool.",
+     "calls": [
+      {
+       "name": "bash",
+       "arguments": "{\"command\":\"pwd && ls -la\"}",
+       "id": "call_0"
+      }
+     ],
+     "telemetry": {
+      "prompt_cached_tokens": 0,
+      "sampling": {
+       "preset": "generic",
+       "temperature": 1.0,
+       "top_p": 1.0,
+       "top_k": 0,
+       "min_p": 0.0,
+       "repeat_penalty": 1.0,
+       "seed": 0,
+       "source": {
+        "temperature": "file",
+        "top_p": "file",
+        "top_k": "file",
+        "min_p": "file",
+        "repeat_penalty": "preset"
+       }
+      },
+      "tool_protocol": {
+       "template": "inkling2",
+       "family": "inkling2",
+       "tools": true,
+       "constrained": true,
+       "parse_only": false
+      },
+      "timing": {
+       "queue_seconds": 6e-06,
+       "tokenize_seconds": 2.6e-05,
+       "device_wait_seconds": 0.0,
+       "prefill_seconds": 3.156075,
+       "prefill_tokens": 103,
+       "prefill_tok_s": 32.635,
+       "first_visible_seconds": 3.156958
+      },
+      "prompt_reuse": "recurrent_reset",
+      "closure": {
+       "closed": true,
+       "model_bytes": 351,
+       "closer_bytes": 30,
+       "fields": {
+        "synthesized": [],
+        "completed": []
+       }
+      }
+     },
+     "result": "PASS",
+     "reasons": []
+    }
+   }
+  },
+  "B": {
+   "title": "prose and parallel calls",
+   "prompt": "Check whether boss.json, boss.toml and boss.yaml exist anywhere in this project. Use the glob tool for each pattern.",
+   "tools": [
+    "glob",
+    "bash"
+   ],
+   "modes": {
+    "buffered": {
+     "wall_s": 19.114,
+     "finish_reason": "tool_calls",
+     "content": "",
+     "reasoning": "The user wants me to check whether boss.json, boss.toml and boss.yaml exist anywhere in this project. Use the glob tool for each pattern.\n\nLet me use the glob tool with patterns like \"**/boss.json\", \"**/boss.toml\", \"**/boss.yaml\". These are independent calls, so I can make them in parallel.",
+     "calls": [
+      {
+       "name": "glob",
+       "arguments": "{\"pattern\":\"**/boss.json\"}",
+       "id": "call_0"
+      },
+      {
+       "name": "glob",
+       "arguments": "{\"pattern\":\"**/boss.toml\"}",
+       "id": "call_1"
+      },
+      {
+       "name": "glob",
+       "arguments": "{\"pattern\":\"**/boss.yaml\"}",
+       "id": "call_2"
+      }
+     ],
+     "usage": {
+      "prompt_tokens": 197,
+      "prompt_tokens_details": {
+       "cached_tokens": 0
+      },
+      "completion_tokens": 175,
+      "total_tokens": 372
+     },
+     "telemetry": {
+      "prompt_cached_tokens": 0,
+      "prompt_forked_tokens": 0,
+      "prompt_eval_tokens": 197,
+      "prefix_cache_saved_seconds": 0.0,
+      "generation_seconds": 12.417621,
+      "generation_tok_s": 14.093,
+      "major_page_faults": 0,
+      "page_fault_counter": "major",
+      "json_mode": false,
+      "schema": true,
+      "speculative": false,
+      "sampling": {
+       "preset": "generic",
+       "temperature": 1.0,
+       "top_p": 1.0,
+       "top_k": 0,
+       "min_p": 0.0,
+       "repeat_penalty": 1.0,
+       "seed": 0,
+       "source": {
+        "temperature": "file",
+        "top_p": "file",
+        "top_k": "file",
+        "min_p": "file",
+        "repeat_penalty": "preset"
+       }
+      },
+      "tool_protocol": {
+       "template": "inkling2",
+       "family": "inkling2",
+       "tools": true,
+       "constrained": true,
+       "parse_only": false
+      },
+      "timing": {
+       "queue_seconds": 2e-06,
+       "tokenize_seconds": 4.1e-05,
+       "device_wait_seconds": 0.0,
+       "prefill_seconds": 6.695731,
+       "prefill_tokens": 197,
+       "prefill_tok_s": 29.422,
+       "first_visible_seconds": 6.696633
+      },
+      "prompt_reuse": "recurrent_reset",
+      "closure": {
+       "closed": true,
+       "model_bytes": 682,
+       "closer_bytes": 30,
+       "fields": {
+        "synthesized": [],
+        "completed": []
+       }
+      }
+     },
+     "result": "PASS",
+     "reasons": []
+    },
+    "stream": {
+     "wall_s": 15.727,
+     "finish_reason": "tool_calls",
+     "content": "",
+     "reasoning": "The user wants me to check whether boss.json, boss.toml and boss.yaml exist anywhere in this project. Use the glob tool for each pattern.\n\nLet me use the glob tool for the three patterns.",
+     "calls": [
+      {
+       "name": "glob",
+       "arguments": "{\"pattern\":\"**/boss.json\"}",
+       "id": "call_0"
+      },
+      {
+       "name": "glob",
+       "arguments": "{\"pattern\":\"**/boss.toml\"}",
+       "id": "call_1"
+      },
+      {
+       "name": "glob",
+       "arguments": "{\"pattern\":\"**/boss.yaml\"}",
+       "id": "call_2"
+      }
+     ],
+     "telemetry": {
+      "prompt_cached_tokens": 0,
+      "sampling": {
+       "preset": "generic",
+       "temperature": 1.0,
+       "top_p": 1.0,
+       "top_k": 0,
+       "min_p": 0.0,
+       "repeat_penalty": 1.0,
+       "seed": 0,
+       "source": {
+        "temperature": "file",
+        "top_p": "file",
+        "top_k": "file",
+        "min_p": "file",
+        "repeat_penalty": "preset"
+       }
+      },
+      "tool_protocol": {
+       "template": "inkling2",
+       "family": "inkling2",
+       "tools": true,
+       "constrained": true,
+       "parse_only": false
+      },
+      "timing": {
+       "queue_seconds": 3e-06,
+       "tokenize_seconds": 3.8e-05,
+       "device_wait_seconds": 0.0,
+       "prefill_seconds": 6.072719,
+       "prefill_tokens": 197,
+       "prefill_tok_s": 32.44,
+       "first_visible_seconds": 6.07366
+      },
+      "prompt_reuse": "recurrent_reset",
+      "closure": {
+       "closed": true,
+       "model_bytes": 578,
+       "closer_bytes": 30,
+       "fields": {
+        "synthesized": [],
+        "completed": []
+       }
+      }
+     },
+     "result": "PASS",
+     "reasons": []
+    }
+   }
+  },
+  "C": {
+   "title": "prose then call",
+   "prompt": "Briefly say what you are about to do, then list the files in the current directory.",
+   "tools": [
+    "bash"
+   ],
+   "modes": {
+    "buffered": {
+     "wall_s": 11.303,
+     "finish_reason": "tool_calls",
+     "content": "I'll briefly state what I'm doing, then list the files in the current directory.",
+     "reasoning": "The user wants me to briefly say what I'm about to do, then list the files in the current directory. I need to output a brief statement and then run a command to list files. Let me check the current directory and list files. I can use bash. Let me first say what I'm doing, then call bash.",
+     "calls": [
+      {
+       "name": "bash",
+       "arguments": "{\"command\":\"ls -la\"}",
+       "id": "call_0"
+      }
+     ],
+     "usage": {
+      "prompt_tokens": 114,
+      "prompt_tokens_details": {
+       "cached_tokens": 0
+      },
+      "completion_tokens": 124,
+      "total_tokens": 238
+     },
+     "telemetry": {
+      "prompt_cached_tokens": 0,
+      "prompt_forked_tokens": 0,
+      "prompt_eval_tokens": 114,
+      "prefix_cache_saved_seconds": 0.0,
+      "generation_seconds": 8.107871,
+      "generation_tok_s": 15.294,
+      "major_page_faults": 0,
+      "page_fault_counter": "major",
+      "json_mode": false,
+      "schema": true,
+      "speculative": false,
+      "sampling": {
+       "preset": "generic",
+       "temperature": 1.0,
+       "top_p": 1.0,
+       "top_k": 0,
+       "min_p": 0.0,
+       "repeat_penalty": 1.0,
+       "seed": 0,
+       "source": {
+        "temperature": "file",
+        "top_p": "file",
+        "top_k": "file",
+        "min_p": "file",
+        "repeat_penalty": "preset"
+       }
+      },
+      "tool_protocol": {
+       "template": "inkling2",
+       "family": "inkling2",
+       "tools": true,
+       "constrained": true,
+       "parse_only": false
+      },
+      "timing": {
+       "queue_seconds": 1e-06,
+       "tokenize_seconds": 3.4e-05,
+       "device_wait_seconds": 0.0,
+       "prefill_seconds": 3.194724,
+       "prefill_tokens": 114,
+       "prefill_tok_s": 35.684,
+       "first_visible_seconds": 3.195564
+      },
+      "prompt_reuse": "recurrent_reset",
+      "closure": {
+       "closed": true,
+       "model_bytes": 576,
+       "closer_bytes": 30,
+       "fields": {
+        "synthesized": [],
+        "completed": []
+       }
+      }
+     },
+     "result": "PASS",
+     "reasons": []
+    },
+    "stream": {
+     "wall_s": 10.293,
+     "finish_reason": "tool_calls",
+     "content": "I’ll list the files in the current directory.",
+     "reasoning": "The user asks to briefly say what I'm about to do, then list files in current directory. Need use tool. Need be concise. We can say \"I'll list the files in the current directory.\" Then run bash ls. Need not read files. Let's call bash.",
+     "calls": [
+      {
+       "name": "bash",
+       "arguments": "{\"command\":\"ls -la\"}",
+       "id": "call_0"
+      }
+     ],
+     "telemetry": {
+      "prompt_cached_tokens": 0,
+      "sampling": {
+       "preset": "generic",
+       "temperature": 1.0,
+       "top_p": 1.0,
+       "top_k": 0,
+       "min_p": 0.0,
+       "repeat_penalty": 1.0,
+       "seed": 0,
+       "source": {
+        "temperature": "file",
+        "top_p": "file",
+        "top_k": "file",
+        "min_p": "file",
+        "repeat_penalty": "preset"
+       }
+      },
+      "tool_protocol": {
+       "template": "inkling2",
+       "family": "inkling2",
+       "tools": true,
+       "constrained": true,
+       "parse_only": false
+      },
+      "timing": {
+       "queue_seconds": 3e-06,
+       "tokenize_seconds": 3.3e-05,
+       "device_wait_seconds": 0.0,
+       "prefill_seconds": 3.188578,
+       "prefill_tokens": 114,
+       "prefill_tok_s": 35.753,
+       "first_visible_seconds": 3.189492
+      },
+      "prompt_reuse": "recurrent_reset",
+      "closure": {
+       "closed": true,
+       "model_bytes": 489,
+       "closer_bytes": 30,
+       "fields": {
+        "synthesized": [],
+        "completed": []
+       }
+      }
+     },
+     "result": "PASS",
+     "reasons": []
+    }
+   }
+  }
+ },
+ "verdict": "PASS",
+ "finished": "2026-12-01T18:30:16+0100"
+}
