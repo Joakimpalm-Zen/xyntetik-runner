@@ -1947,7 +1947,7 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
         // stated in bytes, not as "every weight on the device"
         // under --cpu-moe the stacks are on the host by the placement, and the bytes are the other product weights'
         // R4.48.59: and the stacks the ladder left there, counted apart
-        char hn[96] = "", ln[160] = "";
+        char hn[256] = "", ln[160] = "";   // hn holds tl (up to 199 bytes) and its 46 bytes of words
         if (t.host_n > 0) snprintf(hn, sizeof hn, "; %d tensors (types %s) run on the host", t.host_n, tl);
         if (t.lad_n > 0) snprintf(ln, sizeof ln, "; %d expert stacks on the host by the ladder", t.lad_n);
         printf("  device        CUDA route: %s%zu of %zu %s bytes on the device%s%s\n",
