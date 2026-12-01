@@ -541,6 +541,12 @@ bool gpu_ink2_test_seg_misaligned(gpu_ink2 *h, const void *w, int n_in, int n_ou
     (void)y_shipped;
     return false;
 }
+bool gpu_ink2_test_scaled_clip(gpu_ink2 *h, float *y, const float *scale, int T, int n, int d, int rs,
+                               float thr, int full, float alpha, float floor_, const int *pos) {
+    (void)h; (void)y; (void)scale; (void)T; (void)n; (void)d; (void)rs; (void)thr; (void)full; (void)alpha;
+    (void)floor_; (void)pos;
+    return false;
+}
 bool gpu_ink2_test_seg_vs_shipped(gpu_ink2 *h, const void *w, int n_in, int n_out, int E, const float *esc,
                                   const int *cnt, const float *x, float *y_route, float *y_shipped) {
     (void)h; (void)w; (void)n_in; (void)n_out; (void)E; (void)esc; (void)cnt; (void)x; (void)y_route; (void)y_shipped;

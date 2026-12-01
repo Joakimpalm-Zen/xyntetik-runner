@@ -14598,7 +14598,7 @@ static bool ink2_block_core(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink
     {
         int n = nh, d = hd, rs = Q;
         void *p[] = { &h->aq, &h->t[b->fi[GI2_QS]].rows, &n, &d, &rs, &thr, &full, &alpha, &floor_, &h->apos };
-        ok = ok && ink2_launch1(h->f_sclip, ((unsigned)nh + 127) / 128, (unsigned)T, p);
+        ok = ok && cu.LaunchKernel(h->f_sclip, (unsigned)nh, (unsigned)T, 1, 32, 1, 1, 0, NULL, p, NULL) == 0;
     }
     // K and V: linear, (full) the dynamic taps, the convolution over the history, the norm, the history stored
     const float div = (float)sqrt((double)(full ? 2 * K + 1 : K + 1));
@@ -14624,7 +14624,7 @@ static bool ink2_block_core(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink
     {
         int n = nh, d = dr, rs = nh * dr;
         void *p[] = { &h->brs, &h->t[b->fi[GI2_RS]].rows, &n, &d, &rs, &rthr, &full, &alpha, &floor_, &h->apos };
-        ok = ok && ink2_launch1(h->f_sclip, ((unsigned)nh + 127) / 128, (unsigned)T, p);
+        ok = ok && cu.LaunchKernel(h->f_sclip, (unsigned)nh, (unsigned)T, 1, 32, 1, 1, 0, NULL, p, NULL) == 0;
         int e = ext;
         void *pb[] = { &h->brs, &h->t[b->fi[GI2_RP]].rows, &h->arl, &n, &d, &e };
         ok = ok && ink2_launch1(h->f_bank, ((unsigned)(nh * ext) + 127) / 128, (unsigned)T, pb);
@@ -14691,6 +14691,28 @@ bool gpu_ink2_attn_block(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink2_b
     h->aq_cap = keep;
     ok = ok && cu.MemcpyDtoH(out, dout, TH) == 0;   // the null stream: after every launch above
     ink2_scratch_free(sc, 4);
+    pthread_mutex_unlock(&h->mu);
+    return ok;
+}
+bool gpu_ink2_test_scaled_clip(gpu_ink2 *h, float *y, const float *scale, int T, int n, int d, int rs,
+                               float thr, int full, float alpha, float floor_, const int *pos) {
+    if (!h || !h->f_sclip || !y || !scale || !pos || T <= 0 || n <= 0 || d <= 0 || rs < n * d) return false;
+    pthread_mutex_lock(&h->mu);
+    CUdeviceptr dy = 0, ds = 0, dp = 0;
+    const size_t yb = sizeof(float) * (size_t)T * (size_t)rs;
+    const size_t sb = sizeof(float) * (size_t)n * (size_t)d;
+    const size_t pb = sizeof(int) * (size_t)T;
+    bool ok = cu.CtxSetCurrent(h->ctx) == 0 && ink2_mem_alloc(&dy, yb) == 0 && ink2_mem_alloc(&ds, sb) == 0 &&
+              ink2_mem_alloc(&dp, pb) == 0 && cu.MemcpyHtoD(dy, y, yb) == 0 && cu.MemcpyHtoD(ds, scale, sb) == 0 &&
+              cu.MemcpyHtoD(dp, pos, pb) == 0;
+    if (ok) {
+        void *p[] = { &dy, &ds, &n, &d, &rs, &thr, &full, &alpha, &floor_, &dp };
+        ok = cu.LaunchKernel(h->f_sclip, (unsigned)n, (unsigned)T, 1, 32, 1, 1, 0, NULL, p, NULL) == 0 &&
+             cu.MemcpyDtoH(y, dy, yb) == 0;
+    }
+    if (dp) cu.MemFree(dp);
+    if (ds) cu.MemFree(ds);
+    if (dy) cu.MemFree(dy);
     pthread_mutex_unlock(&h->mu);
     return ok;
 }

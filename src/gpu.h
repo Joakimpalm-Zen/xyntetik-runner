@@ -932,6 +932,9 @@ typedef struct {
 bool       gpu_ink2_block_ok(const gpu_ink2 *h);
 bool       gpu_ink2_attn_block(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink2_block *b, int T, const int *pos,
                                const float *xq, const float *xk, const float *xv, float *out);
+// TEST-ONLY (R4.48.64.14): runs k_ink2_scaled_clip directly on host arrays y [T][rs] (in-place) and scale [n][d]
+bool       gpu_ink2_test_scaled_clip(gpu_ink2 *h, float *y, const float *scale, int T, int n, int d, int rs,
+                                     float thr, int full, float alpha, float floor_, const int *pos);
 // R4.48.9 D1d.3b: the resident decode step's plan, by device tensor index (gpu_ink2_put's; the small F32 tensors the
 // step reads follow the copy's views), built once by inkling2_model.c from the engine's ink2_step_plan.
 typedef struct {
