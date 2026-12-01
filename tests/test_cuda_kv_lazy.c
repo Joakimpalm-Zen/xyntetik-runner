@@ -438,9 +438,12 @@ static void test_scope_guards_stay_eager(const char *path) {
     }
 }
 
-static void test_kv_dump_sync(const char *path) {
+static void test_kv_dump_refuses_cuda(const char *path) {
     // Runs in a fresh process with RUNNER_TEST_KV_DUMP=20,0 so kv_dump_config()
-    // activates kv_dump at pos 20, layer 0 inside engine_feed().
+    // activates kv_dump at pos 20, layer 0 inside engine_feed(). On CUDA,
+    // kv_owner is KV_OWNER_MALLOC (host rows are a copy, not the owner), so
+    // kv_dump must refuse cleanly without syncing or touching ASan-poisoned
+    // host rows.
     model_params p = dense_gpu_params(128, 32);
     slot_box s;
     if (!slot_open(&s, path, &p)) { ck(0, "open slot for kv_dump test"); return; }
@@ -448,33 +451,19 @@ static void test_kv_dump_sync(const char *path) {
     int32_t toks[32];
     fill_tokens(&s.m, toks, 32, 0xD00DF00Du);
 
-    // 1. Healthy lazy prefill of 32 tokens triggers kv_dump(e, 0, 32) at pos 20.
-    //    kv_dump must sync [0, 21) before reading kcache/vcache (ASan-poisoned
-    //    without the sync), leaving [21, 32) dirty/poisoned.
     float *lg = engine_feed(&s.e, toks, 32);
-    ck(lg != NULL, "kv_dump: lazy prefill 32 tokens succeeded");
+    ck(lg != NULL, "kv_dump: lazy prefill 32 tokens succeeded with RUNNER_TEST_KV_DUMP=20,0");
+    ck(s.m.kv_owner != KV_OWNER_GPU_BACKEND,
+       "kv_dump: CUDA host cache is a copy (kv_owner != KV_OWNER_GPU_BACKEND)");
     int lo = -1, hi = -1;
     gpu_kv_dirty_range(&s.m, &lo, &hi);
-    ck(lo == 21 && hi == 32, "kv_dump: synced [0, 21) and left [21, 32) dirty");
+    ck(lo == 0 && hi == 32,
+       "kv_dump: refused cleanly on CUDA leaving [0, 32) dirty without syncing");
 #ifdef TEST_ASAN
-    ck(kv_row_is_unpoisoned(&s.m, 0, 0) && kv_row_is_unpoisoned(&s.m, 0, 20),
-       "kv_dump: rows [0, 21) unpoisoned after kv_dump sync");
-    ck(kv_row_is_poisoned(&s.m, 0, 21) && kv_row_is_poisoned(&s.m, 0, 31),
-       "kv_dump: rows [21, 32) remain ASan-poisoned");
-#endif
-
-    // 2. Sync failure during kv_dump must abort the dump without touching
-    //    poisoned host rows and leave [0, 32) dirty/poisoned.
-    engine_reset(&s.e);
-    gpu_test_set_kv_sync_fail(true);
-    float *lg2 = engine_feed(&s.e, toks, 32);
-    gpu_test_set_kv_sync_fail(false);
-    ck(lg2 != NULL, "kv_dump: prefill succeeds when diagnostic kv_dump sync fails");
-    gpu_kv_dirty_range(&s.m, &lo, &hi);
-    ck(lo == 0 && hi == 32, "kv_dump: failed diagnostic sync leaves [0, 32) dirty");
-#ifdef TEST_ASAN
-    ck(kv_row_is_poisoned(&s.m, 0, 20),
-       "kv_dump: row 20 stays ASan-poisoned after failed diagnostic sync");
+    ck(kv_row_is_poisoned(&s.m, 0, 0) &&
+       kv_row_is_poisoned(&s.m, 0, 20) &&
+       kv_row_is_poisoned(&s.m, 0, 31),
+       "kv_dump: rows [0, 32) remain ASan-poisoned with 0 sanitizer errors");
 #endif
 
     slot_close(&s);
@@ -501,7 +490,7 @@ int main(int argc, char **argv) {
     }
 
     if (kv_dump_mode) {
-        test_kv_dump_sync(path);
+        test_kv_dump_refuses_cuda(path);
         if (g_fail) {
             fprintf(stderr, "FAIL: cuda kv lazy (--kv-dump) gate failed\n");
             return 1;
