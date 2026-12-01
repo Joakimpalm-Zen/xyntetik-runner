@@ -32,6 +32,10 @@ struct ink2g {
     ink2_shape s;
     slot_t **slots;   // each slot its own allocation: a served ink2_tensor never moves
     int n_slots, cap_slots;
+    // R4.48.47.3 (d1): the slots by name, open addressing (slot index + 1; 0 empty; hcap a power of two at least
+    // twice n_slots). Names are unique (a slot is made only after its name missed), so the slot it finds is the one
+    // the linear scan finds
+    int *hidx, hcap;
     ink2_stack_t gu[INK2_MAX_BLOCK], dn[INK2_MAX_BLOCK];
     float *ring[2];   // get_expert's results: the pieces hold at most two
     size_t ring_floats;
@@ -501,6 +505,7 @@ void ink2g_close(ink2g *g) {
     if (!g) return;
     for (int i = 0; i < g->n_slots; i++) { free(g->slots[i]->data); free(g->slots[i]); }
     free(g->slots);
+    free(g->hidx);
     free(g->ring[0]);
     free(g->ring[1]);
     if (g->open) gguf_close(&g->own);
@@ -532,6 +537,43 @@ static int is_matrix(const char *name) {
 static size_t row_bytes(const gguf_tensor *t, int64_t cols) {
     return ggml_type_size((int)t->type) * (size_t)(cols / ggml_block_size((int)t->type));
 }
+static uint32_t name_hash(const char *s) {   // FNV-1a
+    uint32_t h = 2166136261u;
+    for (; *s; s++) h = (h ^ (unsigned char)*s) * 16777619u;
+    return h;
+}
+static void hidx_put(ink2g *g, int i) {
+    uint32_t k = name_hash(g->slots[i]->name) & (uint32_t)(g->hcap - 1);
+    while (g->hidx[k]) k = (k + 1) & (uint32_t)(g->hcap - 1);
+    g->hidx[k] = i + 1;
+}
+// the index after slot n_slots - 1 joined: when it would pass half full, rebuilt at the smallest power of two at least
+// twice the slots (and every slot put again). When that table cannot be had the index is dropped and lookups scan, as
+// before (the index only makes them faster); the next slot tries again
+static void hidx_add(ink2g *g) {
+    if (2 * g->n_slots > g->hcap) {
+        int cap = 16;
+        while (cap < 2 * g->n_slots) cap *= 2;
+        int *nt = calloc((size_t)cap, sizeof *nt);
+        if (!nt) { free(g->hidx); g->hidx = NULL; g->hcap = 0; return; }
+        free(g->hidx);
+        g->hidx = nt;
+        g->hcap = cap;
+        for (int i = 0; i < g->n_slots; i++) hidx_put(g, i);
+        return;
+    }
+    if (g->hidx) hidx_put(g, g->n_slots - 1);
+}
+// the slot holding name, or -1: by the index (R4.48.47.3 (d1); a name it lacks is in no slot), else by the scan
+static int slot_find(const ink2g *g, const char *name) {
+    if (g->hidx) {
+        for (uint32_t k = name_hash(name) & (uint32_t)(g->hcap - 1); g->hidx[k]; k = (k + 1) & (uint32_t)(g->hcap - 1))
+            if (!strcmp(g->slots[g->hidx[k] - 1]->name, name)) return g->hidx[k] - 1;
+        return -1;
+    }
+    for (int i = 0; i < g->n_slots; i++) if (!strcmp(g->slots[i]->name, name)) return i;
+    return -1;
+}
 static slot_t *slot_new(ink2g *g, const char *name) {
     if (g->n_slots == g->cap_slots) {
         int cap = g->cap_slots ? 2 * g->cap_slots : 1024;
@@ -545,6 +587,7 @@ static slot_t *slot_new(ink2g *g, const char *name) {
     g->slots[g->n_slots++] = sl;
     snprintf(sl->name, sizeof sl->name, "%s", name);
     sl->t.name = sl->name;
+    hidx_add(g);
     return sl;
 }
 
@@ -552,7 +595,8 @@ static const ink2_stack_t *stack_of(const ink2g *g, const char *name);
 const ink2_tensor *ink2g_get(void *ctx, const char *name) {
     ink2g *g = ctx;
     const ink2_shape *s = &g->s;
-    for (int i = 0; i < g->n_slots; i++) if (!strcmp(g->slots[i]->name, name)) return &g->slots[i]->t;
+    const int found = slot_find(g, name);
+    if (found >= 0) return &g->slots[found]->t;
     int64_t d[4] = { 1, 1, 1, 1 };
     const int nd = ref_dims(s, name, d);
     if (!nd) return NULL;
@@ -704,9 +748,35 @@ int ink2g_decode_all(ink2g *g, size_t *bytes) {
     return 0;
 }
 
+// TEST-ONLY (R4.48.47.3 (d1)): a store of n_names slots ("index.test.<i>"), its index dropped after slot drop_at as a
+// refused growth drops it, then filled on past it; every name must find its own slot. The mismatches (-1 when the
+// store could not be made), and in *cap the index's final capacity (0: none)
+int ink2g_test_index(int n_names, int drop_at, int *cap) {
+    ink2g *g = calloc(1, sizeof *g);
+    if (!g) return -1;
+    int bad = 0;
+    char name[64];
+    for (int i = 0; i < n_names && bad >= 0; i++) {
+        snprintf(name, sizeof name, "index.test.%d", i);
+        if (!slot_new(g, name)) bad = -1;
+        if (i == drop_at) { free(g->hidx); g->hidx = NULL; g->hcap = 0; }
+    }
+    for (int i = 0; i < n_names && bad >= 0; i++) {
+        snprintf(name, sizeof name, "index.test.%d", i);
+        bad += slot_find(g, name) != i;
+    }
+    if (bad >= 0 && slot_find(g, "index.test.none") != -1) bad++;
+    if (cap) *cap = g->hidx ? g->hcap : 0;
+    for (int i = 0; i < g->n_slots; i++) free(g->slots[i]);
+    free(g->slots);
+    free(g->hidx);
+    free(g);
+    return bad;
+}
 void ink2g_set_control(ink2g *g, int flags) {
     for (int i = 0; i < g->n_slots; i++) { free(g->slots[i]->data); free(g->slots[i]); }
     g->n_slots = 0;
+    if (g->hidx) memset(g->hidx, 0, sizeof *g->hidx * (size_t)g->hcap);
     g->ctrl = flags;
 }
 

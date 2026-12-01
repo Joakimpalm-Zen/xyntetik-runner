@@ -511,6 +511,15 @@ int main(int argc, char **argv) {
         if (ma) { model_free(ma); free(ma); }
         if (mb) { model_free(mb); free(mb); }
     }
+    // R4.48.47.3 (d1) (q): the store's name index. 5,000 names, the index dropped after the 1,500th as a refused growth
+    // drops it, then filled on past 2,048 names: every name finds its own slot and a missing name none, and the index
+    // is back at the smallest power of two at least twice the slots (16,384, by hand)
+    {
+        int cap = -1;
+        const int bad = ink2g_test_index(5000, 1500, &cap);
+        CHECK(bad == 0 && cap == 16384, "(q) R4.48.47.3: the name index over 5000 slots, dropped after 1500 and rebuilt: "
+              "%d lookups wrong (want 0), capacity %d (want 16384)", bad, cap);
+    }
     ink2_set_threads(1);
     printf(fails ? "FAIL %d\n" : "PASS\n", fails);
     return fails ? 1 : 0;
