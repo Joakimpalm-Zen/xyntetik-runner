@@ -66,6 +66,8 @@ const char *model_inkling2_route_detail(const model_t *m);
 // R4.48.9, TEST-ONLY (G1): read every device-resident matrix and expert stack back and compare it with the host
 // decode bit for bit; *n_tensors read, *n_differ differing, the first one's name in first. false: no device copy.
 bool   model_inkling2_cuda_readback(model_t *m, int *n_tensors, int *n_differ, char *first, size_t first_cap);
+// R4.48.47.3 (a1) TEST-ONLY: the device copies of the stacks' per-expert factors against the host's, byte for byte
+bool   model_inkling2_cuda_test_factors(model_t *m, int *n_stacks, int *n_differ);
 // R4.48.9, TEST-ONLY: whether this instance holds the tensor named (its view's name) on the device.
 bool   model_inkling2_cuda_holds(const model_t *m, const char *name);
 // R4.48.9, TEST-ONLY: the device calls this instance ran since its load: single products (gpu_ink2_lin) and G2b

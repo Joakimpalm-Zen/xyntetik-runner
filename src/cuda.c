@@ -12997,6 +12997,7 @@ struct gpu_ink2 {
     unsigned char *hq; size_t hq_cap;   // R4.48.8.5: a chunk's K or V as q8 rows on the host (gpu_ink2_attn)
     CUdeviceptr aq, arl, ask, apos, aatt, alg;
     size_t aq_cap, arl_cap, ask_cap, apos_cap, aatt_cap, alg_cap;
+    int apos_n, apos_v; CUdeviceptr apos_at;   // R4.48.47.3 (a2): what ink2_apos_put last wrote into apos (n 0: unknown)
     int attn_ref;
     // G2b step 2b, the block's glue: its kernels and the chunk's inputs, K/V linear and dynamic rows, K, V, the
     // relative states, the gate rows and the output
@@ -13410,7 +13411,8 @@ static bool ink2_mvsegb_n(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_
 static bool ink2_experts_launch(gpu_ink2 *h, int i13, int i2, int type13, int type2, size_t rb13, size_t rb2, int H,
                                 int F, int E, int T, int nall, int ntile, int nbig, CUdeviceptr d_idx, CUdeviceptr d_ex,
                                 CUdeviceptr d_po, CUdeviceptr d_pl, CUdeviceptr d_tl, CUdeviceptr esc13, CUdeviceptr esc2,
-                                float gate_cap, float up_cap, CUdeviceptr dx, CUdeviceptr dout, CUdeviceptr dcnt);
+                                float gate_cap, float up_cap, CUdeviceptr dx, CUdeviceptr dout, CUdeviceptr dcnt,
+                                CUdeviceptr d_ew);
 static bool ink2_experts_fused(gpu_ink2 *h, int i13, int i2, int type13, int type2, size_t rb13, size_t rb2, int H,
                                int F, int E, int T, const float *x, const int *idx, const int *off, const float *wv,
                                int nall, const float *s13, const float *s2, float gate_cap, float up_cap, float *out) {
@@ -13453,10 +13455,23 @@ static bool ink2_experts_fused(gpu_ink2 *h, int i13, int i2, int type13, int typ
               ink2_grow(&h->eo, &h->eo_cap, fb * (size_t)T * H) && ink2_grow(&h->exe, &h->exe_cap, fb * ((size_t)nall + INK2_XPAD) * H) &&
               ink2_grow(&h->eact, &h->eact_cap, fb * ((size_t)nall + INK2_XPAD) * 2 * F) &&
               ink2_grow(&h->edn, &h->edn_cap, fb * (size_t)nall * H) && ink2_grow(&h->ew, &h->ew_cap, fb * ((size_t)nall + 1)) &&
-              ink2_grow(&h->eint, &h->eint_cap, fi * ni) && ink2_grow(&h->esc, &h->esc_cap, fb * 2 * (size_t)E) &&
-              cu.MemcpyHtoD(h->eint, tab, fi * ni) == 0 && (!nall || cu.MemcpyHtoD(h->ew, wn, fb * (size_t)nall) == 0) &&
-              (!s13 || cu.MemcpyHtoD(h->esc, s13, fb * (size_t)E) == 0) &&
-              (!s2 || cu.MemcpyHtoD(h->esc + fb * (size_t)E, s2, fb * (size_t)E) == 0);
+              ink2_grow(&h->esc, &h->esc_cap, fb * 2 * (size_t)E);
+    // R4.48.47.3 (a3): the int table and the columns' weights in one upload, the weights right after the table in the
+    // table's buffer (reserved far past both: gpu_ink2_reserve_experts counts T * E + 1 of each list); (a1): a stack's
+    // per-expert factors are on the device since its load (gpu_ink2_put took the same host array the caller passes:
+    // test-inkling2-cuda (sc) holds the copies to it byte for byte), so they are read there, not uploaded every call
+    const size_t tb = fi * ni, wbytes = fb * (size_t)nall;
+    if (ok && tb + wbytes > h->eint_cap) ok = ink2_grow(&h->eint, &h->eint_cap, tb + wbytes);
+    unsigned char *up = ok ? malloc(tb + wbytes + 1) : NULL;
+    if (up) { memcpy(up, tab, tb); if (nall) memcpy(up + tb, wn, wbytes); }
+    ok = ok && up && cu.MemcpyHtoD(h->eint, up, tb + wbytes) == 0;
+    free(up);
+    const CUdeviceptr d_ew = h->eint + tb;
+    const bool own13 = s13 && h->t[i13].scale && h->t[i13].n_scale == E, own2 = s2 && h->t[i2].scale && h->t[i2].n_scale == E;
+    ok = ok && (!s13 || own13 || cu.MemcpyHtoD(h->esc, s13, fb * (size_t)E) == 0) &&
+         (!s2 || own2 || cu.MemcpyHtoD(h->esc + fb * (size_t)E, s2, fb * (size_t)E) == 0);
+    const CUdeviceptr esc13 = !s13 ? 0 : own13 ? h->t[i13].scale : h->esc;
+    const CUdeviceptr esc2 = !s2 ? 0 : own2 ? h->t[i2].scale : h->esc + fb * (size_t)E;
     free(tab); free(wn);
     // x in and the accumulator zeroed: the handle's ex / eo, or (TEST-ONLY seam) private scratch
     const size_t TH = (size_t)T * H;
@@ -13469,7 +13484,7 @@ static bool ink2_experts_fused(gpu_ink2 *h, int i13, int i2, int type13, int typ
     const CUdeviceptr d_po = h->eint + fi * 2 * (size_t)nall, d_pl = d_po + fi * ((size_t)T + 1);
     ok = ok && ink2_experts_launch(h, i13, i2, type13, type2, rb13, rb2, H, F, E, T, nall, ntile, tiled ? nbig : 0,
                                    h->eint, h->eint + fi * (size_t)nall, d_po, d_pl, d_pl + fi * (size_t)nall,
-                                   s13 ? h->esc : 0, s2 ? h->esc + fb * (size_t)E : 0, gate_cap, up_cap, dx, dout, 0) &&
+                                   esc13, esc2, gate_cap, up_cap, dx, dout, 0, d_ew) &&
          cu.MemcpyDtoH(out, dout, fb * TH) == 0;   // the null stream: after every launch above
     ink2_scratch_free(sc, 2);
     pthread_mutex_unlock(&h->mu);
@@ -13483,7 +13498,8 @@ static bool ink2_experts_fused(gpu_ink2 *h, int i13, int i2, int type13, int typ
 static bool ink2_experts_launch(gpu_ink2 *h, int i13, int i2, int type13, int type2, size_t rb13, size_t rb2, int H,
                                 int F, int E, int T, int nall, int ntile, int nbig, CUdeviceptr d_idx, CUdeviceptr d_ex,
                                 CUdeviceptr d_po, CUdeviceptr d_pl, CUdeviceptr d_tl, CUdeviceptr esc13, CUdeviceptr esc2,
-                                float gate_cap, float up_cap, CUdeviceptr dx, CUdeviceptr dout, CUdeviceptr dcnt) {
+                                float gate_cap, float up_cap, CUdeviceptr dx, CUdeviceptr dout, CUdeviceptr dcnt,
+                                CUdeviceptr d_ew) {
     (void)E;
     const size_t fb = sizeof(float), fi = sizeof(int);
     bool ok = true;
@@ -13518,7 +13534,7 @@ static bool ink2_experts_launch(gpu_ink2 *h, int i13, int i2, int type13, int ty
         for (int p0 = 0; ok && p0 < T; p0 += 65535) {   // the weighted sum: per position, its lists on the device already
             const unsigned g = (unsigned)(T - p0 < 65535 ? T - p0 : 65535);
             CUdeviceptr o = dout + fb * (size_t)p0 * H, po = d_po + fi * (size_t)p0;
-            void *pa[] = { &o, &h->edn, &po, &d_pl, &h->ew, &nh, &ss, &ds };
+            void *pa[] = { &o, &h->edn, &po, &d_pl, &d_ew, &nh, &ss, &ds };
             ok = cu.LaunchKernel(h->f_scatter_pos, ((unsigned)H + 255) / 256, g, 1, 256, 1, 1, 0, NULL, pa, NULL) == 0;
         }
         return ok;
@@ -13550,7 +13566,7 @@ static bool ink2_experts_launch(gpu_ink2 *h, int i13, int i2, int type13, int ty
     for (int p0 = 0; ok && nall && p0 < T; p0 += 65535) {   // positions p0.., their offsets from d_po + p0
         const unsigned g = (unsigned)(T - p0 < 65535 ? T - p0 : 65535);
         CUdeviceptr o = dout + fb * (size_t)p0 * H, po = d_po + fi * (size_t)p0;
-        void *pa[] = { &o, &h->edn, &po, &d_pl, &h->ew, &nh, &ss, &ds };
+        void *pa[] = { &o, &h->edn, &po, &d_pl, &d_ew, &nh, &ss, &ds };
         ok = cu.LaunchKernel(h->f_scatter_pos, ((unsigned)H + 255) / 256, g, 1, 256, 1, 1, 0, NULL, pa, NULL) == 0;
     }
     return ok;
@@ -13772,14 +13788,15 @@ static bool ink2_route_experts_core(gpu_ink2 *h, int ir, float scale, int K, int
         const int tb = tiled && T >= INK2_MVB_MIN ? (int)(NC / 16 + (size_t)E) : 0;
         return ok && ink2_experts_launch(h, i13, i2, type13, type2, rb13, rb2, H, F, E, T, (int)NC, tb, tiled,
                                          h->eint, h->eint + fi * NC, d_po, d_pl, d_pl + fi * NC, d13, d2, gate_cap,
-                                         up_cap, dx, dout, hdr);
+                                         up_cap, dx, dout, hdr, h->ew);
     }
     int hd[3] = { 0, 0, 0 };
     ok = ok && cu.MemcpyDtoH(hd, hdr, sizeof hd) == 0;   // the counts that size the launches (the one sync before them)
     h->n_body_readback++;
     return ok && hd[0] >= 0 && (size_t)hd[0] <= NC &&
            ink2_experts_launch(h, i13, i2, type13, type2, rb13, rb2, H, F, E, T, hd[0], hd[1], hd[2], h->eint,
-                               h->eint + fi * NC, d_po, d_pl, d_pl + fi * NC, d13, d2, gate_cap, up_cap, dx, dout, 0);
+                               h->eint + fi * NC, d_po, d_pl, d_pl + fi * NC, d13, d2, gate_cap, up_cap, dx, dout, 0,
+                               h->ew);
 }
 // D1b (gpu.h): the router on the device, then the expert body from its choices, one call
 bool gpu_ink2_route_experts(gpu_ink2 *h, int ir, const float *br, float scale, int K, int i13, int i2, int type13,
@@ -14247,6 +14264,16 @@ static size_t ink2_logits_bytes(int T, int nh, int nk_max) {
     const size_t one = sizeof(float) * (size_t)nh * (size_t)nk_max, all = one * (size_t)T;
     return all <= INK2_LOGITS_CAP ? all : one > INK2_LOGITS_CAP ? one : INK2_LOGITS_CAP / one * one;
 }
+// R4.48.47.3 (a2): the attention's T positions into h->apos (under h->mu). One decode token's applications all ask for
+// the same position, so the upload is skipped when the buffer already holds exactly it: one position, the same buffer,
+// written last by this helper. Every other writer of h->apos (the resident step and prompt) clears the record first.
+static bool ink2_apos_put(gpu_ink2 *h, const int *pos, int T) {
+    if (T == 1 && h->apos_n == 1 && h->apos_at == h->apos && h->apos_v == pos[0]) return true;
+    h->apos_n = 0;
+    if (cu.MemcpyHtoD(h->apos, pos, sizeof(int) * (size_t)T) != 0) return false;
+    h->apos_n = T; h->apos_v = pos[0]; h->apos_at = h->apos;
+    return true;
+}
 bool gpu_ink2_reserve_attn(gpu_ink2 *h, int T, int Q, int nh, int ext, int nk_max) {
     if (!h || T <= 0 || Q <= 0 || nh <= 0 || ext <= 0 || nk_max <= 0 || cu.CtxSetCurrent(h->ctx) != 0) return false;
     const size_t fb = sizeof(float);
@@ -14350,7 +14377,7 @@ bool gpu_ink2_attn(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, const int *pos,
               ink2_grow(&h->aatt, &h->aatt_cap, fb * ((size_t)T + INK2_XPAD) * Q) && ink2_grow(&h->arl, &h->arl_cap, fb * (size_t)T * nh * ext) &&
               ink2_grow(&h->ask, &h->ask_cap, fb * (size_t)T * nh) && ink2_grow(&h->apos, &h->apos_cap, sizeof(int) * (size_t)T) &&
               cu.MemcpyHtoD(h->aq, q, fb * (size_t)T * Q) == 0 && cu.MemcpyHtoD(h->arl, rl, fb * (size_t)T * nh * ext) == 0 &&
-              cu.MemcpyHtoD(h->ask, sk, fb * (size_t)T * nh) == 0 && cu.MemcpyHtoD(h->apos, pos, sizeof(int) * (size_t)T) == 0;
+              cu.MemcpyHtoD(h->ask, sk, fb * (size_t)T * nh) == 0 && ink2_apos_put(h, pos, T);
     // this chunk's K and V into the ring: consecutive positions, so at most two runs (the second from row 0). A q8
     // ring takes the rows quantized here by the host's own q8_quant_row (R4.48.8.5), each side in turn through hq
     const int s0 = pos[0] % R, n1 = T < R - s0 ? T : R - s0;
@@ -14517,7 +14544,7 @@ bool gpu_ink2_attn_block(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink2_b
                          (vq || vk || ink2_scratch(&sc[2], xv, n, nx)) && ink2_scratch(&sc[3], NULL, 0, n)
                    : cu.MemcpyHtoD(h->bxq, xq, TH) == 0 && (kq || cu.MemcpyHtoD(h->bxk, xk, TH) == 0) &&
                          (vq || vk || cu.MemcpyHtoD(h->bxv, xv, TH) == 0)) &&
-         cu.MemcpyHtoD(h->apos, pos, sizeof(int) * (size_t)T) == 0;
+         ink2_apos_put(h, pos, T);
     const CUdeviceptr q = dv ? sc[0] : h->bxq, k = kq ? q : dv ? sc[1] : h->bxk, v = vq ? q : vk ? k : dv ? sc[2] : h->bxv;
     const CUdeviceptr dout = dv ? sc[3] : h->bout;
     if (dv) h->n_devform[0]++;
@@ -14905,6 +14932,7 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
     pthread_mutex_lock(&h->mu);
     bool ok = cu.CtxSetCurrent(h->ctx) == 0;
     // the step's inputs: the embedding row (host-dequantized, as the engine) and the position (the cores' apos)
+    h->apos_n = 0;   // (a2): the step writes h->apos itself
     ok = ok && st_htod(h, RAW(ST_H0), emb_row, fb * (size_t)H, false) && st_htod(h, h->apos, &p0, sizeof(int), false);
     ok = ok && st_rms(h, RAW(ST_H0), TEN(P->i_embed_norm), RAW(ST_H1), H, P->eps) && st_copy(RAW(ST_PRE2), RAW(ST_H1), (size_t)H);
     for (int a = 0; ok && a < n; a++) {
@@ -15136,6 +15164,7 @@ bool gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *e
     // ONE lock for the whole prompt (the cores use the handle's scratch, which every slot shares)
     pthread_mutex_lock(&h->mu);
     bool ok = cu.CtxSetCurrent(h->ctx) == 0;
+    h->apos_n = 0;   // (a2): the resident prompt writes h->apos itself
     ok = ok && cu.MemcpyHtoD(PRAW(ST_H0), emb_rows, fb * TH) == 0 &&
          cu.MemcpyHtoD(h->apos, pos, sizeof(int) * (size_t)T) == 0;
     ok = ok && pr_rms(h, PRAW(ST_H0), PTEN(P->i_embed_norm), PRAW(ST_H1), T, H, P->eps);

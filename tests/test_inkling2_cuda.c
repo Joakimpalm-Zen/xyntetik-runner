@@ -3443,6 +3443,17 @@ int main(int argc, char **argv) {
         }
         drop(rw); drop(rm); drop(rc);
     }
+    // R4.48.47.3 (a1) (sc): the expert body reads each stack's per-expert factors from the device copy made at load
+    // instead of uploading the host's array every call; those copies equal the host's arrays byte for byte (the tiny
+    // files' NVFP4 stacks carry factors)
+    for (int f = 0; f < 2; f++) {
+        model_t *g = load(argv[2 + f], true, false, 64);
+        int ns = 0, nd = 0;
+        const bool ran = g && model_inkling2_cuda_test_factors(g, &ns, &nd);
+        CHECK(ran && ns > 0 && nd == 0, "(sc) %s: %d stacks' per-expert factors on the device, %d differ from the host's "
+              "arrays byte for byte (want > 0 and 0)", argv[2 + f], ns, nd);
+        drop(g);
+    }
     printf(fails ? "FAIL %d\n" : "PASS\n", fails);
     return fails ? 1 : 0;
 }
