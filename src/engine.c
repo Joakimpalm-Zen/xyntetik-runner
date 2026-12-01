@@ -3565,8 +3565,8 @@ bool engine_state_save(const engine *e, uint8_t *dst) {
 }
 
 bool engine_state_load(engine *e, const int32_t *hist, int n, const uint8_t *src) {
-    if (!e || !e->m || !e->hist || !src || n < 1 || n > e->m->n_ctx || e->m->tied_v)
-        return false;
+    if (!e || !e->m || !e->hist || !src || n < 1 || n > e->m->n_ctx || !model_state_resumable(e->m))
+        return false;   // R4.48.57: before anything changes
     engine_reset(e);
     model_rope_for_len(e->m, n);   // the set an image of n tokens was made with
     pfx_load(e->m, src, n, n, pfx_ring_first(e->m, n));

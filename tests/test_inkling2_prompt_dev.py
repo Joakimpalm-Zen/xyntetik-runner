@@ -104,13 +104,24 @@ def test_the_session_image_after_a_resident_prompt_is_todays(runner_bin, tiny, t
     no resident prompt precedes a save: with the resident prompt requested, the run takes the CPU and the image equals
     the one TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1 writes, byte for byte. If a save ever runs on the
     device, the first assertion says so and the hand-over before it needs its own check."""
+    # R4.48.57: --session-out writes no inkling2_loop image (--resume would refuse it): with the resident prompt
+    # requested or not, the save refuses at the start, so no image after a resident prompt can arise
+    for name, extra in (("on", {}), ("off", {"RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV": "1"})):
+        sess = tmp_path / f"refused-{name}.sess"
+        r = subprocess.run([str(runner_bin), "-m", str(tiny), "--gpu", "auto", "-c", str(CTX), "-b", "8", "-t", "2",
+                            "-p", "hello world, the resident prompt", "-n", "3", "--temp", "0", "--session-out",
+                            str(sess)], capture_output=True, encoding="utf-8", errors="replace", env=_env(**extra),
+                           timeout=600)
+        assert r.returncode == 1 and "cannot be resumed" in r.stderr and not sess.exists(), (name, r.stderr[-2000:])
+    # and the image TEST-ONLY RUNNER_TEST_SESSION_WRITE_UNRESUMABLE=1 writes (as 1.22.0 and 1.22.1 did) still equals
+    # NO_PROMPT_DEV's, byte for byte
     imgs = {}
     for name, extra in (("on", {}), ("off", {"RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV": "1"})):
         sess = tmp_path / f"{name}.sess"
         r = subprocess.run([str(runner_bin), "-m", str(tiny), "--gpu", "auto", "-c", str(CTX), "-b", "8", "-t", "2",
                             "-p", "hello world, the resident prompt", "-n", "3", "--temp", "0", "--session-out",
-                            str(sess)], capture_output=True, encoding="utf-8", errors="replace", env=_env(**extra),
-                           timeout=600)
+                            str(sess)], capture_output=True, encoding="utf-8", errors="replace",
+                           env=_env(RUNNER_TEST_SESSION_WRITE_UNRESUMABLE="1", **extra), timeout=600)
         assert r.returncode == 0, (name, r.stderr[-2000:])
         assert "inkling2_loop: the weights on CUDA" not in r.stderr, (name, r.stderr[-2000:])
         imgs[name] = sess.read_bytes()

@@ -656,6 +656,9 @@ void   engine_gen_begin(engine *e, int max_new);
 size_t engine_state_bytes(const engine *e);
 bool   engine_state_save(const engine *e, uint8_t *dst);
 bool   engine_state_load(engine *e, const int32_t *hist, int n, const uint8_t *src);
+// R4.48.57: the sentence --resume prints when a model's image cannot be resumed, and --session-out, --suspend-after
+// and the server's sessions print when they refuse to write one (model_state_resumable)
+#define ENGINE_STATE_UNRESUMABLE "this model's KV layout (a tied-V cache, or a ring with a gap below its span) cannot be resumed"
 // Resume a suspended generation: with the state of n_prompt + n_generated
 // tokens loaded, begin a generation of max_new tokens exactly as
 // engine_gen_begin would have at the prompt's end, then replay the

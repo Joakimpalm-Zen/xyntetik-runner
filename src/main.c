@@ -8856,8 +8856,7 @@ static int run_resume(cli_opts *o, cli_run *rt, session_image *simg, const char 
                  simg->state_n != prefix_cache_entry_bytes(&rt->m, sm->n_tokens)))
         why = "the image's state does not fit this model";
     if (!why && !engine_state_load(&rt->e, simg->tokens, sm->n_tokens, simg->state))
-        why = "this model's KV layout (a tied-V cache, or a ring with a gap below its "
-              "span) cannot be resumed";
+        why = ENGINE_STATE_UNRESUMABLE;
     if (!why) session_restore_mark(&rt->e, sm);   // R3.60
     if (why) {
         fprintf(stderr, "error: --resume %s: %s\n", o->resume_path, why);
@@ -9637,6 +9636,16 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
     oms_policy signing = { o->model_sig, o->model_pubkey, o->require_signed_model };
     if (cli_load_model(o, rt, load_path, registry, tmpl_override, &signing, &rc))
         return rc;
+    // R4.48.57: an image this model's --resume would refuse is never written: --session-out (and --suspend-after,
+    // which needs it) refuse at the start, with the sentence --resume prints (model_state_resumable)
+    // TEST-ONLY RUNNER_TEST_SESSION_WRITE_UNRESUMABLE=1 writes it anyway, as 1.22.0 and 1.22.1 did, so the tests hold
+    // --resume's refusal of the images those releases wrote
+    const char *wu_ = getenv("RUNNER_TEST_SESSION_WRITE_UNRESUMABLE");
+    if (o->session_out && !model_state_resumable(&rt->m) && !(wu_ && !strcmp(wu_, "1"))) {
+        fprintf(stderr, "error: %s %s: %s\n", o->suspend_after ? "--suspend-after with --session-out" : "--session-out",
+                o->session_out, ENGINE_STATE_UNRESUMABLE);
+        return 1;
+    }
 
     if (o->serve) {
         return run_serve(o, rt, &wmk, wm_on, registry, tmpl_override, &signing);
