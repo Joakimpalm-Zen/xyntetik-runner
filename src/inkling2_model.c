@@ -474,6 +474,7 @@ typedef struct ink2_share {
     int step_base;   // D1d.3b: the resident step's small tensors are device tensors step_base.. (-1: none up)
     int prompt_T;    // R4.48.47 stage A: the resident prompt's program width the fit chose (0: today's prompt route)
     size_t prompt_b; // and its bytes (prompt_dev_bytes at prompt_T)
+    const char *prompt_why;   // why prompt_T is 0 (a fixed sentence), for the load line
     int host_n; uint64_t host_types;   // R4.48.37: the product views left on the host for their type (dev_walk)
     int host_exp, exp_all;   // R4.48.41: the expert stacks among them, and every expert stack of the file
     int host_exp_layers;     // R4.48.52: the layers whose expert body runs on the host (a stack of theirs is there)
@@ -725,7 +726,7 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
             break;
         }
         sh->gpu = h; sh->placed = cm ? 'M' : 'W'; sh->need = c.need + small; sh->exp_dev = exp_dev; sh->attn_dev = attn_dev;
-        sh->prompt_T = ptT; sh->prompt_b = pb;
+        sh->prompt_T = ptT; sh->prompt_b = pb; sh->prompt_why = pwhy ? pwhy : (cm ? "its expert stacks are on the host" : NULL);
         sh->fit_buffers = fit_reserved_bytes(h);
         sh->block_dev = block_dev; sh->n_views = c.n; sh->host_n = c.host_n; sh->host_types = c.host_types;
         sh->host_exp = c.host_exp; sh->exp_all = c.exp_all; sh->host_exp_layers = mask_count(c.host_exp_layers);
@@ -1222,6 +1223,23 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
             sh->exp_dev ? " and each layer's expert body whole" : "",
             sh->placed == 'M' ? "; the expert stacks on the host" : "", hosted,
             r->no_factor ? "; TEST-ONLY: the expert factor left out" : "");
+    // R4.48.47 stage A: the load line says which program width the loader chose for the resident prompt, or why the
+    // prompt keeps today's route
+    if (r->prompt_on)
+        fprintf(stderr, "inkling2_loop: the resident prompt on the device, a program of %d positions a call (%.3f GB)\n",
+                r->prompt_T, sh->prompt_b / 1e9);
+    else
+        fprintf(stderr, "inkling2_loop: the prompt keeps today's route (%s)\n",
+                !prompt_req ? "RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1" : sh->prompt_T > 0 ? "its chain is not all on the device"
+                : sh->prompt_why ? sh->prompt_why : "no program was fitted");
+    // TEST-ONLY RUNNER_INKLING2_CUDA_TEST_PLACEMENT=FILE: the views this instance holds on the device, one name a line in
+    // the copy's order (a placement compared by tensor list: the resident prompt never moves a weight)
+    {
+        const char *pf_ = getenv("RUNNER_INKLING2_CUDA_TEST_PLACEMENT");
+        FILE *f = pf_ && *pf_ ? fopen(pf_, "w") : NULL;
+        for (int i = 0; f && i < r->n_dev; i++) fprintf(f, "%s\n", r->dev_of[i]->name);
+        if (f) fclose(f);
+    }
     return 1;
 }
 
