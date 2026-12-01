@@ -53,7 +53,7 @@ uint64_t model_inkling2_dev_slot_alloc_bytes(const ink2_shape *s, int n_ctx, int
 // R4.48.53.1: the device memory the CUDA route's fit leaves free beyond every term it counts, by platform: on Linux the
 // driver never moves a process's plain device allocations, so the route keeps less; on Windows its driver can move a
 // process's device memory to shared memory, so the route keeps more. model_inkling2_cuda_kept: this build's figure
-#define INKLING2_CUDA_KEPT_LINUX   ((size_t)512 << 20)
+#define INKLING2_CUDA_KEPT_LINUX   ((size_t)256 << 20)
 #define INKLING2_CUDA_KEPT_WINDOWS ((size_t)512 << 20)
 size_t model_inkling2_cuda_kept(void);
 // R4.48.9: whether this instance's forward runs on CUDA (false: the CPU engine).

@@ -882,6 +882,8 @@ int        gpu_ink2_reserved_caps(gpu_ink2 *h, size_t *caps, int max);
 // R4.48.54: TEST-ONLY, how many buffers the Inkling handles have allocated or grown so far (every handle, the process's
 // count): a route whose buffers are all reserved at load allocates none in a forward
 unsigned long gpu_ink2_test_grow_count(void);
+// R4.48.53.1 TEST-ONLY: from now on refuse the route's device allocations (1), or every buffer check as one (2); 0 off
+void gpu_ink2_test_refuse_alloc(int mode);
 // TEST-ONLY (R4.48.8.5): k_ink2_kv_store_q8 over [T][C] floats into a zeroed q8 ring of R rows from row s0; the ring back
 bool       gpu_ink2_test_kv_store_q8(gpu_ink2 *h, const float *x, int T, int C, int R, int s0, unsigned char *ring_out);
 size_t     gpu_ink2_kv_bytes(const gpu_ink2_kv *kv);

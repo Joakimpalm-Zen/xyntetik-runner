@@ -13147,8 +13147,24 @@ gpu_ink2 *gpu_ink2_bind(void) {
     return h;
 }
 static unsigned long ink2_grow_n;   // TEST-ONLY: the buffers ink2_grow has allocated (gpu_ink2_test_grow_count)
+// R4.48.53.1 TEST-ONLY (gpu_ink2_test_refuse_alloc; the model arms it at its first forward from
+// RUNNER_INKLING2_CUDA_TEST_ALLOC_FAIL): 1, every device allocation the route asks for from then on is refused, as a
+// driver with no memory left refuses it (a buffer already big enough asks for none); 2, every buffer check is refused
+// as such an allocation too, whether or not its buffer would have grown. Each refusal is said on stderr.
+static int ink2_refuse;
+void gpu_ink2_test_refuse_alloc(int mode) { __atomic_store_n(&ink2_refuse, mode, __ATOMIC_RELAXED); }
+static bool ink2_refused(size_t bytes) {
+    if (!__atomic_load_n(&ink2_refuse, __ATOMIC_RELAXED)) return false;
+    fprintf(stderr, "TEST-ONLY: inkling2_loop: a device allocation of %zu bytes after the load, refused\n", bytes);
+    return true;
+}
+static CUresult ink2_mem_alloc(CUdeviceptr *p, size_t bytes) {   // the route's device allocations but its buffers'
+    if (ink2_refused(bytes)) { *p = 0; return 2; }   // CUDA_ERROR_OUT_OF_MEMORY
+    return cu.MemAlloc(p, bytes);
+}
 static bool ink2_grow(CUdeviceptr *p, size_t *cap, size_t need) {
-    if (need <= *cap) return true;
+    if (need <= *cap && __atomic_load_n(&ink2_refuse, __ATOMIC_RELAXED) < 2) return true;
+    if (ink2_refused(need)) return false;   // the buffer as it was
     __atomic_add_fetch(&ink2_grow_n, 1, __ATOMIC_RELAXED);
     if (*p) cu.MemFree(*p);
     *p = 0;
@@ -14264,7 +14280,7 @@ bool gpu_ink2_kv_post_init(gpu_ink2_kv *kv, int H, int hist_rows) {
     if (!kv || !kv->h || H <= 0 || hist_rows <= 0 || cu.CtxSetCurrent(kv->h->ctx) != 0) return false;
     if (kv->post) return kv->post_H == H && kv->post_rows == hist_rows;
     const size_t b = sizeof(float) * (size_t)kv->n_app * 2 * (size_t)hist_rows * (size_t)H;
-    if (cu.MemAlloc(&kv->post, b) != 0) { kv->post = 0; return false; }
+    if (ink2_mem_alloc(&kv->post, b) != 0) { kv->post = 0; return false; }
     if (cu.MemsetD8(kv->post, 0, b) != 0) { cu.MemFree(kv->post); kv->post = 0; return false; }
     kv->post_H = H; kv->post_rows = hist_rows; kv->post_bytes = b;
     kv->bytes += b;   // the slot's own bytes (the fit counts them with its rings: dev_instance_bytes' step part)
@@ -14327,7 +14343,7 @@ gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int 
         }
     }
     if (ok && packed_b) {
-        ok = cu.MemAlloc(&kv->kpack, packed_b) == 0 && cu.MemAlloc(&kv->vpack, packed_b) == 0;
+        ok = ink2_mem_alloc(&kv->kpack, packed_b) == 0 && ink2_mem_alloc(&kv->vpack, packed_b) == 0;
         if (ok) kv->bytes += 2 * packed_b;
     }
     size_t off = 0;
@@ -14340,12 +14356,12 @@ gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int 
             kv->packed[a] = 1;
             off += b;
         } else {
-            ok = cu.MemAlloc(&kv->k[a], b) == 0 && cu.MemAlloc(&kv->v[a], b) == 0;
+            ok = ink2_mem_alloc(&kv->k[a], b) == 0 && ink2_mem_alloc(&kv->v[a], b) == 0;
             if (ok) kv->bytes += 2 * b;
         }
         if (ok && hist_rows > 0) {
             const size_t hb = sizeof(float) * (size_t)hist_rows * (size_t)C[a];
-            ok = cu.MemAlloc(&kv->hk[a], hb) == 0 && cu.MemAlloc(&kv->hv[a], hb) == 0;
+            ok = ink2_mem_alloc(&kv->hk[a], hb) == 0 && ink2_mem_alloc(&kv->hv[a], hb) == 0;
             if (ok) kv->bytes += 2 * hb;
         }
     }
@@ -14709,7 +14725,7 @@ struct ink2_step_prog {
 };
 // one of the program's allocations, recorded
 static bool st_alloc(struct ink2_step_prog *S, CUdeviceptr *p, size_t bytes) {
-    if (cu.MemAlloc(p, bytes) != 0) { *p = 0; return false; }
+    if (ink2_mem_alloc(p, bytes) != 0) { *p = 0; return false; }
     if (S->n_alloc < 16) S->alloc[S->n_alloc++] = bytes;
     return true;
 }
@@ -15148,7 +15164,7 @@ static void ink2_prompt_free(gpu_ink2 *h) {
     h->prompt = NULL;
 }
 static bool pr_alloc(struct ink2_prompt_prog *S, CUdeviceptr *p, size_t bytes) {
-    if (cu.MemAlloc(p, bytes) != 0) { *p = 0; return false; }
+    if (ink2_mem_alloc(p, bytes) != 0) { *p = 0; return false; }
     if (S->n_alloc < 4) S->alloc[S->n_alloc++] = bytes;
     return true;
 }
@@ -15386,13 +15402,13 @@ int gpu_ink2_put(gpu_ink2 *h, const void *rows, size_t bytes, const float *scale
     }
     ink2_dev_tensor d = { 0, 0, bytes, n_scale, n_scale ? scale : NULL, 0 };
     if (h->test_put_off) {   // TEST-ONLY: the rows test_put_off bytes past the allocation's start
-        if (cu.MemAlloc(&d.alloc, bytes + 4) != 0) return -1;
+        if (ink2_mem_alloc(&d.alloc, bytes + 4) != 0) return -1;
         d.rows = d.alloc + (CUdeviceptr)h->test_put_off;
-    } else if (cu.MemAlloc(&d.rows, bytes) != 0) return -1;
+    } else if (ink2_mem_alloc(&d.rows, bytes) != 0) return -1;
     if (cu.MemcpyHtoD(d.rows, rows, bytes) != 0) { cu.MemFree(d.alloc ? d.alloc : d.rows); return -1; }
     if (n_scale) {
         const size_t sb = sizeof(float) * (size_t)n_scale;
-        if (cu.MemAlloc(&d.scale, sb) != 0) { cu.MemFree(d.alloc ? d.alloc : d.rows); return -1; }
+        if (ink2_mem_alloc(&d.scale, sb) != 0) { cu.MemFree(d.alloc ? d.alloc : d.rows); return -1; }
         if (cu.MemcpyHtoD(d.scale, scale, sb) != 0) { cu.MemFree(d.scale); cu.MemFree(d.alloc ? d.alloc : d.rows); return -1; }
     }
     h->t[h->n] = d;

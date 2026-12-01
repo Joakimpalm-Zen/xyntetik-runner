@@ -93,3 +93,104 @@ def test_the_sentence_when_nothing_fits_reads_the_figure(runner_bin, tiny):
     m = re.search(r"do not fit the [0-9.]+ GB free on .* with ([0-9.]+) GB kept\), not with its expert stacks", r.stderr)
     assert m and m.group(1) == f"{KEPT / 1e9:.2f}", r.stderr[-2000:]
     assert "running on the CPU" in r.stderr, r.stderr[-2000:]
+
+
+# ---- the owner's condition, on the tiny file: once loaded, the route asks the driver for nothing more ----
+#
+# L1: every device allocation the route asks for after the load is refused (TEST-ONLY
+# RUNNER_INKLING2_CUDA_TEST_ALLOC_FAIL=1, armed at the first forward). A server of two slots then serves a prompt and
+# its decode, a long generation on one slot with a request on the other beside it, and a rewind (a prompt sharing the
+# first one's start): every answer equals the same run's without the refusal, byte for byte, and no allocation was
+# asked for. On the default route (the resident prompt and decode step) and on the per-product route (TEST-ONLY
+# NO_STEP and NO_PROMPT_DEV), whose products check their buffers at every call.
+# L3: every buffer check refused as an allocation (=2) on the per-product route: the request fails as a device
+# failure, the server stays up and answers the next request (that slot then refuses as a device failure: the existing
+# rule, tests/test_inkling2_device_fail.py), and the process never exits.
+
+import json  # noqa: E402
+import threading  # noqa: E402
+import urllib.error  # noqa: E402
+import urllib.request  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "conformance"))
+from harness import RunnerServer  # noqa: E402
+
+BASE = " ".join(["the quick brown fox jumps over the lazy dog"] * 4)   # byte tokens: 179 of them
+PER_PRODUCT = {"RUNNER_INKLING2_CUDA_TEST_NO_STEP": "1", "RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV": "1"}
+REFUSED = "TEST-ONLY: inkling2_loop: a device allocation of"
+
+
+def _post(srv, body):
+    req = urllib.request.Request(srv.base_url + "/v1/completions", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+def _answer(code, body):
+    if code != 200:
+        return (code, body.get("error", {}).get("code"))
+    c = body["choices"][0]
+    return (code, c["text"], c["finish_reason"], body["usage"]["completion_tokens"])
+
+
+def _cached(body):
+    return body.get("usage", {}).get("prompt_tokens_details", {}).get("cached_tokens", 0)
+
+
+def _scenario(runner_bin, model, extra_env, log):
+    out = {}
+    with RunnerServer(str(runner_bin), str(model), ctx=CTX, parallel=2, env=_env(**extra_env), log_path=str(log),
+                      extra_args=["--gpu", "auto", "-t", "2", "-b", "16", "--kv", "q8"]) as srv:
+        code, a = _post(srv, {"prompt": BASE + " one", "max_tokens": 8, "temperature": 0})
+        out["prompt and decode"] = _answer(code, a)
+        long_res = {}
+        th = threading.Thread(target=lambda: long_res.update(r=_post(srv, {"prompt": BASE + " two", "max_tokens": 200,
+                                                                          "temperature": 0, "ignore_eos": True})))
+        th.start()
+        code, b = _post(srv, {"prompt": BASE + " three", "max_tokens": 8, "temperature": 0})
+        th.join()
+        out["the other slot"] = _answer(code, b)
+        out["long generation"] = _answer(*long_res["r"])
+        code, r = _post(srv, {"prompt": BASE + " four", "max_tokens": 8, "temperature": 0})
+        out["rewind"] = _answer(code, r)
+        out["rewind cached"] = _cached(r) > 0 if code == 200 else None
+        with urllib.request.urlopen(srv.base_url + "/health", timeout=30) as h:
+            out["health"] = h.status
+        out["alive"] = srv.proc.poll() is None
+    return out, Path(log).read_text(errors="replace")
+
+
+@pytest.mark.parametrize("route", ["default", "per-product"])
+def test_after_the_load_the_route_asks_for_no_device_memory(runner_bin, tiny, tmp_path, route):
+    _fit(runner_bin, tiny)   # skips on a host with no CUDA device
+    extra = PER_PRODUCT if route == "per-product" else {}
+    plain, log_p = _scenario(runner_bin, tiny, extra, tmp_path / "plain.log")
+    refused, log_r = _scenario(runner_bin, tiny, {**extra, "RUNNER_INKLING2_CUDA_TEST_ALLOC_FAIL": "1"},
+                               tmp_path / "refused.log")
+    assert "inkling2_loop: the weights on CUDA" in log_p and "inkling2_loop: the weights on CUDA" in log_r, log_r[-2000:]
+    assert all(v[0] == 200 for k, v in plain.items() if isinstance(v, tuple)), plain
+    assert plain["long generation"][3] == 200 and plain["rewind cached"], plain
+    assert REFUSED not in log_r, log_r[-3000:]
+    assert refused == plain, (refused, plain)
+
+
+def test_a_refused_allocation_after_the_load_fails_the_request_and_the_server_stays_up(runner_bin, tiny, tmp_path):
+    _fit(runner_bin, tiny)
+    log = tmp_path / "refuse-every.log"
+    with RunnerServer(str(runner_bin), str(tiny), ctx=CTX, parallel=1, log_path=str(log),
+                      env=_env(**PER_PRODUCT, RUNNER_INKLING2_CUDA_TEST_ALLOC_FAIL="2"),
+                      extra_args=["--gpu", "auto", "-t", "2", "-b", "16", "--kv", "q8"]) as srv:
+        code, first = _post(srv, {"prompt": BASE + " one", "max_tokens": 8, "temperature": 0})
+        code2, second = _post(srv, {"prompt": BASE + " two", "max_tokens": 8, "temperature": 0})
+        with urllib.request.urlopen(srv.base_url + "/health", timeout=30) as h:
+            health = h.status
+        alive = srv.proc.poll() is None
+    text = log.read_text(errors="replace")
+    assert REFUSED in text, text[-3000:]
+    assert code == 500 and first["error"]["code"] == "device_failed", (code, first)
+    assert code2 == 500 and second["error"]["code"] == "device_failed", (code2, second)
+    assert health == 200 and alive, text[-3000:]

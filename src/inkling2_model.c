@@ -624,11 +624,11 @@ static const ink2_tensor *block_view(ink2_rt *r, int b, int role) {
 }
 // the fit and the upload for a new entry (under g_share_mu): the context, the module and the products' buffers first,
 // so the free memory read counts them; then the weights the placement puts up, counted as the driver allocates them,
-// plus N slots' own bytes, against the free memory with 512 MiB kept. Whole first (unless --cpu-moe was asked), then
+// plus N slots' own bytes, against the free memory with the kept memory left (model_inkling2_cuda_kept). Whole first (unless --cpu-moe was asked), then
 // the expert stacks on the host, then the CPU.
 // R4.48.8.5: a placement's terms, as share_place checks them against the free memory it reads after its context,
 // module and reservations: the weights it would put up, the small tensors and the step's, every slot's own bytes, the
-// 512 MiB kept, the reservations, and the device's free and total memory; placed 'W' whole, 'M' experts on the host,
+// kept memory, the reservations, and the device's free and total memory; placed 'W' whole, 'M' experts on the host,
 // 'C' the CPU. A dry run (--info fit) records them and uploads nothing.
 typedef struct {
     char placed;
@@ -875,8 +875,8 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
     r->lad_n = 0;
     if (!sh->why[0])
         snprintf(sh->why, sizeof sh->why, "inkling2_loop's weights for the device do not fit the %.2f GB free on %s "
-                 "for %d slot%s (after its context, module and buffers, with 0.54 GB kept), not with its expert stacks "
-                 "on the host either", fr / 1e9, dev, n_slots, n_slots > 1 ? "s" : "");
+                 "for %d slot%s (after its context, module and buffers, with %.2f GB kept), not with its expert stacks "
+                 "on the host either", fr / 1e9, dev, n_slots, n_slots > 1 ? "s" : "", RES / 1e9);
     gpu_ink2_free(h);
     r->gpu = NULL;
 }
@@ -1370,11 +1370,12 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
                  "much puts them on the device)", sh->lad_n, sh->lad_short / 1048576.0);
     }
     fprintf(stderr, "inkling2_loop: the weights on CUDA (%s): %d tensors, %.3f GB, their stored rows%s; their products "
-                    "on the device%s; attention blocks and resident decode when enabled%s%s%s\n", dev, r->n_dev,
+                    "on the device%s; attention blocks and resident decode when enabled%s%s%s; %zu MiB of the device "
+                    "kept free\n", dev, r->n_dev,
             gpu_ink2_bytes(r->gpu) / 1e9, made ? "" : ", shared with this file's other instances",
             sh->exp_dev ? " and each layer's expert body whole" : "",
             sh->placed == 'M' ? "; the expert stacks on the host" : "", hosted,
-            r->no_factor ? "; TEST-ONLY: the expert factor left out" : "");
+            r->no_factor ? "; TEST-ONLY: the expert factor left out" : "", model_inkling2_cuda_kept() >> 20);
     // R4.48.47 stage A: the load line says which program width the loader chose for the resident prompt, or why the
     // prompt keeps today's route
     if (r->prompt_on)
@@ -1685,9 +1686,18 @@ bool model_inkling2_last_sel(const model_t *m, const int **sel_out, int *n_out) 
     return true;
 }
 
+// R4.48.53.1 TEST-ONLY: RUNNER_INKLING2_CUDA_TEST_ALLOC_FAIL=1 refuses every device allocation the CUDA route asks
+// for after the load, =2 every buffer check as one too (gpu_ink2_test_refuse_alloc); armed at the process's first
+// forward, when every instance has loaded (a server loads all its slots at startup)
+static pthread_once_t alloc_fail_once = PTHREAD_ONCE_INIT;
+static void alloc_fail_arm(void) {
+    const char *v = getenv("RUNNER_INKLING2_CUDA_TEST_ALLOC_FAIL");
+    if (v && (!strcmp(v, "1") || !strcmp(v, "2"))) gpu_ink2_test_refuse_alloc(v[0] - '0');
+}
 float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos, bool want_logits, bool keep_all) {
     ink2_rt *r = rt_of(m);
     if (r) r->last_ok = false;
+    pthread_once(&alloc_fail_once, alloc_fail_arm);
     // TEST-ONLY: RUNNER_INKLING2_TEST_FWD_FAIL=k refuses this instance's k-th forward (from 0) on ANY route, as an
     // allocation failure would: not a device failure (gpu_err stays clear), so a caller must not report one
     if (r) {
