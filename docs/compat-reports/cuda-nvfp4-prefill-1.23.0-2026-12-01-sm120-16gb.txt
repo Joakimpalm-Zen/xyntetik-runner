@@ -1,0 +1,26 @@
+# NVFP4 prefill, runner 1.23.0 (release/1.23.0, the pin ddf3f793), a 16 GB sm_120 GPU, driver 595.99.02
+# binary: the CUDA gate's own build of the pin ddf3f793 with the pinned PTX by the release recipe (through
+#   tools/release-make), gcc 15.2.0 with -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter
+#   -march=x86-64-v3, 0 warnings, sha256 aecb5929d00d6ac7..., ./runner --version = runner 1.23.0. The shipped binary is
+#   the hosted release workflow's, not this one.
+# The card alone: no other job of this lane or another was on it (the CUDA gate had ended at 16:48:12Z); the desktop's
+#   own processes held 383 MiB of its memory and 0% of its compute at the start. The same card as 1.22.1's read, so the
+#   tok/s figures compare with that read.
+# qwen3.5-4b-nvfp4.gguf, FreedomAISVR/Qwen3.5-4B-NVFP4-GGUF at fb9f8b9ec432e38872ec9d9707183642cf885ad6,
+#   sha256 317ef79785a9380ac72d23ab33af9376afd926b4c0781fae246f033daf91a05f; -f tests/fixtures/nvfp4-prefill-prompt.txt,
+#   -n 32 --temp 0 -c 4096, every layer on the device
+# The prompt's sha256, as release-cuda-gate printed it:
+#   a25ab76dfd7ba46f22a8e2c94a7ee0ad91dcf997336bc77786ae23a825136f3d (1,971 tokens), the same prompt as 1.15.0's to 1.22.1's reads.
+# Pass line, fixed before the run: the default prompt rate at least 10x the rate with RUNNER_CUDA_TC_NVFP4=0.
+#   Read: 1615.61 / 90.99 = 17.76x, a pass.
+== RUNNER_CUDA_TC_NVFP4=default
+exit 0
+gpu-split: budget=16.07GB fixed=0.68GB G=32/32 full=1 used=2.82GB
+prompt: 1971 tok, 1615.61 tok/s | gen: 32 tok, 68.65 tok/s
+== RUNNER_CUDA_TC_NVFP4=0
+exit 0
+gpu-split: budget=16.07GB fixed=0.68GB G=32/32 full=1 used=2.82GB
+prompt: 1971 tok, 90.99 tok/s | gen: 32 tok, 68.49 tok/s
+start 2026-12-01T16:48:14Z, load 2.61 1.43 0.87; end 2026-12-01T16:48:18Z, load 2.61 1.43 0.87
+start 2026-12-01T16:48:18Z, load 2.61 1.43 0.87; end 2026-12-01T16:48:41Z, load 2.14 1.41 0.88
+output sha256: default b9b8c69d2349fac84ee54e0d09967532b2e0a2c07d459b88afdd20a9c9461c79, =0 b9b8c69d2349fac84ee54e0d09967532b2e0a2c07d459b88afdd20a9c9461c79 (the same 32 tokens as 1.22.1's)
