@@ -324,6 +324,22 @@ Around the matvec:
   - Gates, on a CUDA host: `test-inkling2-cuda` (an) to (as) and
     tests/test_inkling2_prompt_dev.py (the fit, the weights-first rule, the
     session image).
+- **Inkling 2 Mini's F32 products in a prompt (R4.48.39.1).** On the Inkling
+  CUDA route an F32 product of 16 columns or more (the loop-control matrices of
+  a file that stores them in F32) runs mainstream's `k_mv_f32_b`: 16-column
+  tiles a launch, as a BF16 product runs `k_mv_bf16_b`. Each column is
+  `k_mv_f32`'s own sums (lane by lane over the row, the same warp tree), so its
+  bits are the per-column launch's; fewer columns run `k_mv_f32` a column at a
+  time.
+  - Measured on a 96K community file on a 16 GB sm_120 GPU, a 512-token
+    prompt: the F32 products take 0.123 ms a prompt token against 0.736
+    (576 batched launches against 147,744 a column at a time); the prompt reads
+    193 against 172 tokens a second. Decode is unchanged.
+  - Files whose loop-control matrices are BF16 (the 16 GB file, the released
+    UD-Q8_K_XL) run no F32 product here; their kernels do not change.
+  - Gates: `test-inkling2-cuda` (i), F32 at the loop-control widths, batched
+    from 16 columns and bit for bit the per-column launches'.
+
 - **Inkling 2 Mini's dense products (R4.48.39).** On the Inkling CUDA route, a
   dense product in Q8_0, Q4_K, Q5_K or Q6_K (attention's projections, the loop
   gates, the head) runs the house's decode GEMV (`k_gemv_q8_0`, `k_gemv_q4_K`,
