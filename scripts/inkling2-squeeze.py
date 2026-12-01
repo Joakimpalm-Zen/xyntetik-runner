@@ -226,11 +226,20 @@ def main():
     ap.add_argument("--out", type=Path, default=Path("squeeze-out"))
     ap.add_argument("--hold", type=int, default=900, help="the squeezer's failsafe: release after this many seconds")
     ap.add_argument("--squeezer", action="store_true")
+    ap.add_argument("--plain-only", action="store_true", help="the plain run alone: no second process")
     a = ap.parse_args()
     if a.squeezer:
         return squeeze(a.hold)
     a.out.mkdir(parents=True, exist_ok=True)
     plain = run(a, False)
+    if a.plain_only:
+        (a.out / "result.json").write_text(json.dumps({"model": a.model, "ctx": a.ctx, "extra": a.extra, "plain": plain},
+                                                      indent=1))
+        grew = plain["runner_mib_after_scenario"] != plain["runner_mib_after_load"]
+        print(f"plain run: Runner {plain['runner_mib_after_load']} MiB after the load, "
+              f"{plain['runner_mib_after_scenario']} after the scenario ({'GREW' if grew else 'unchanged'}); "
+              f"card free after the load {plain['card_free_after_load_mib']} MiB")
+        return 1 if grew else 0
     sq = run(a, True)
     checks = {
         "answers byte-identical to the plain run": sq["answers"] == plain["answers"],
