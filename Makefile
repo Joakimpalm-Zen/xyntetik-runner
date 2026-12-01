@@ -4803,6 +4803,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_inkling2_fast.py \
     tests/test_inkling2_hardening.py \
     tests/test_inkling2_kv.py \
+    tests/test_inkling2_prompt_dev.py \
     tests/test_inkling2_protocol.py \
     tests/test_inkling2_rewrite.py \
     tests/test_inkling2_train.py \

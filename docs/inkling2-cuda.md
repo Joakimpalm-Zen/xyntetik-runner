@@ -63,6 +63,14 @@ softcap. Only the embedding row and position go up and the logits row comes
 back: three transfers a step, none inside the layer loop. Diagnostic
 per-application outputs and expert-selection observers use the
 non-resident path. Histories are synchronized when execution switches paths.
+A prompt chunk of two or more positions runs the same program at T
+positions (the resident prompt, R4.48.47 stage A): the embedding rows and the
+positions go up, the wanted logits rows come back, and nothing moves to or
+from the host inside the layer loop. Its program is fitted after the weights
+(the widest that fits beside every weight: the chunk's width, then halved down
+to 64), else the prompt keeps the non-resident path; `--info fit`'s
+`dev prompt` line and the load line name the width. Its rows are the
+non-resident path's bit for bit ([kernel routes](kernel-routes.md)).
 A failed device operation refuses that forward and later forwards on the
 instance; it does not silently produce CPU rows. The run says so: the CLI
 names the failed forward and exits 1, and the server answers HTTP 500 with
@@ -158,7 +166,7 @@ prove that a missing factor, declined path or device failure is detected.
 | `RUNNER_INKLING2_TEST_KV_RT=1` | CPU routes: float32 rows holding each row's q8 round trip, the q8 cache's bit-for-bit reference. |
 | `RUNNER_INKLING2_CUDA_TEST_PUT_FAIL` | Fail the indexed upload; check rollback and CPU fallback. |
 | `RUNNER_INKLING2_CUDA_TEST_LIN_FAIL` | Fail the indexed device product; check forward refusal. |
-| `RUNNER_INKLING2_CUDA_TEST_EXP_FAIL` | Fail the indexed expert-body call. |
+| `RUNNER_INKLING2_CUDA_TEST_EXP_FAIL` | Fail the indexed expert-body call (a resident prompt call runs one an application and fails when it holds the index). |
 | `RUNNER_INKLING2_CUDA_TEST_ATTN_FAIL` | Fail the indexed attention-core call. |
 | `RUNNER_INKLING2_CUDA_TEST_MSG_FAIL` | Fail the indexed message-step call. |
 | `RUNNER_INKLING2_CUDA_TEST_STEP_FAIL` | Fail the indexed resident-step attempt. |
@@ -169,5 +177,10 @@ prove that a missing factor, declined path or device failure is detected.
 | `RUNNER_INKLING2_CUDA_TEST_NO_MSG=1` | Keep the message-step host path. |
 | `RUNNER_INKLING2_CUDA_TEST_NO_ROUTER=1` | Keep the non-resident router on the host. |
 | `RUNNER_INKLING2_CUDA_TEST_NO_STEP=1` | Keep the non-resident forward rather than the resident decode step. |
+| `RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1` | Keep the non-resident prompt rather than the resident prompt (independent of `NO_STEP`). |
+| `RUNNER_INKLING2_CUDA_TEST_PROMPT_T` | Cap the resident prompt's program width (at least 4), so a chunk runs in pieces. |
+| `RUNNER_INKLING2_CUDA_TEST_PROMPT_HEAD_COLS` | The columns a piece of a keep-all prompt's head (default 16), to show the rows do not depend on it. |
+| `RUNNER_INKLING2_CUDA_TEST_PROMPT_POISON=1` | Overwrite the scratch the resident prompt's rows alias when its core returns, to show no row is live across that core. |
+| `RUNNER_INKLING2_CUDA_TEST_PLACEMENT` | A file: the views the instance holds on the device, one a line, so placements compare by tensor list. |
 | `RUNNER_INKLING2_CUDA_TEST_DEVFORM` | `1` passes private device buffers to the cores; `2`, `3` and `4` additionally make a required attention, expert or message buffer appear short, to check refusal. |
 | `RUNNER_INKLING2_CUDA_TEST_DUP_IDX=1` | Repeat a scatter-list position, to check that the call refuses it. |

@@ -177,6 +177,45 @@ static void *par_run_steps(void *a) {
 }
 static float *rows(model_t *m) { return rows_p(m, PROMPT); }
 static void drop(model_t *m) { if (m) { model_free(m); free(m); } }
+// R4.48.47 stage A: an instance with the resident prompt on (pd) or off, the TEST-ONLY width cap, head pieces and poison
+// set for its load only (each in the share key, so no two variants share a program)
+static model_t *load_pd(const char *path, int n_batch, bool pd, const char *cap, const char *hc, const char *poison) {
+    plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV", pd ? "" : "1");
+    plat_setenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_T", cap ? cap : "");
+    plat_setenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_HEAD_COLS", hc ? hc : "");
+    plat_setenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_POISON", poison ? poison : "");
+    model_t *m = load(path, true, false, n_batch);
+    plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV", "1");
+    plat_setenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_T", "");
+    plat_setenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_HEAD_COLS", "");
+    plat_setenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_POISON", "");
+    return m;
+}
+// a longer prompt for the chunk boundaries (ar): 40 byte-level ids
+static const int32_t PROMPT_L[40] = { 1, 5, 9, 2, 7, 3, 8, 4, 6, 0, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43,
+                                      47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137, 139 };
+// the first n_prompt ids as a prompt (chunks of the instance's -b, every row kept), then the rest of PROMPT one
+// position a call (each a decode: the resident step when it is on, else the per-op route); every row of the N_TOK
+static float *prompt_then_steps(model_t *m, int n_prompt) {
+    const size_t V = (size_t)m->n_vocab;
+    float *r = malloc(sizeof(float) * (size_t)N_TOK * V);
+    for (int pos = 0; r && pos < N_TOK;) {
+        const int n = pos >= n_prompt ? 1 : n_prompt - pos < m->n_batch ? n_prompt - pos : m->n_batch;
+        if (!model_inkling2_forward(m, PROMPT + pos, n, pos, true, true)) { free(r); return NULL; }
+        for (int b = 0; b < n; b++) memcpy(r + (size_t)(pos + b) * V, model_inkling2_row(m, b), sizeof(float) * V);
+        pos += n;
+    }
+    return r;
+}
+// a prompt of n ids with only its last row wanted (INK2_LOGITS_LAST on its last chunk): that row
+static float *last_row(model_t *m, const int32_t *prompt, int n) {
+    const size_t V = (size_t)m->n_vocab;
+    float *r = malloc(sizeof(float) * V);
+    const float *lg = r ? model_inkling2_forward(m, prompt, n, 0, true, false) : NULL;
+    if (!lg) { free(r); return NULL; }
+    memcpy(r, lg, sizeof(float) * V);
+    return r;
+}
 // a value that is not finite on either side scores as a failure (1e30), whatever the compiler makes of a NaN compare
 // (an IEEE compare with NaN is false, so a plain maximum would skip it; the second read's P1)
 static double rel_diff(const float *a, const float *ref, size_t n) {
@@ -649,7 +688,7 @@ static int t_lin(const ink2_tensor *W, int64_t row0, int n_out, int n_in, int T,
     if (yc != y) free(yc);
     return ok ? 0 : -1;
 }
-static const ink2_dev_ops g_mops = { t_lin, NULL, NULL, NULL, NULL, NULL, NULL };
+static const ink2_dev_ops g_mops = { t_lin, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
 static ink2_dev_hdr g_minst = { &g_mops };
 static ink2_tensor g_mt[9];
 static char g_mname[9][128];
@@ -953,6 +992,8 @@ int main(int argc, char **argv) {
     // parts (its per-call counters, its byte accounting, its host forms), so the file runs with the step off and (aj)
     // / (ak) turn it on for their own instances
     plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", "1");
+    // R4.48.47 stage A: the resident prompt likewise: off for the file, on for (an) to (as)'s own instances
+    plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV", "1");
 #ifndef RUNNER_GPU_CUDA
     printf("SKIP: this build's GPU backend is not CUDA (not a pass)\n");
     return 77;
@@ -1769,6 +1810,193 @@ int main(int argc, char **argv) {
               hm1 - hm0);
         free(rm); free(rm1); free(rh);
         drop(gm); drop(gm1); drop(gh);
+        // R4.48.47 stage A (an), red first: the prompt at -b 16 (24 positions: two chunks of 16 and 8, both T > 1) on the
+        // device instance runs NO host stage at T > 1 (ink2_prompt_host_stages: block reads, the loop messages' read,
+        // RMS norm rows, post convolutions, residual adds, block-state packs). Today's route runs them on the host.
+        {
+            model_t *gp = load_pd(argv[1], 16, true, NULL, NULL, NULL);
+            const long hp0 = ink2_prompt_host_stages();
+            float *rp = gp ? rows(gp) : NULL;
+            const long hp1 = ink2_prompt_host_stages();
+            CHECK(rp && hp1 - hp0 == 0, "(an) the prompt at -b 16 (two chunks, 16 and 8 positions) on the device: %ld host "
+                  "stages at T > 1 (want 0: every one on the device, the activations kept there)", hp1 - hp0);
+            free(rp); drop(gp);
+        }
+        // R4.48.47 stage A (ao)-(as) and the rulings' proofs: the resident prompt's rows against today's prompt route
+        // (TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1), byte for byte; no tolerance stands in for a memcmp
+        {
+            // (ao) the prompt (20 positions at -b 16: chunks of 16 and 4) then the per-op decode (the step off, the
+            // file's setting), every row of the 24
+            model_t *on = load_pd(argv[1], 16, true, NULL, NULL, NULL), *off = load_pd(argv[1], 16, false, NULL, NULL, NULL);
+            float *ron = on ? prompt_then_steps(on, 20) : NULL, *roff = off ? prompt_then_steps(off, 20) : NULL;
+            const size_t nf = on ? (size_t)N_TOK * (size_t)on->n_vocab : 0;
+            const long pc = on ? model_inkling2_cuda_prompt_calls(on) : -2, po = off ? model_inkling2_cuda_prompt_calls(off) : -2;
+            CHECK(ron && roff && !memcmp(ron, roff, sizeof(float) * nf) && pc == 2 && po == -1,
+                  "(ao) the resident prompt (chunks of 16 and 4) then 4 per-op decodes: every row equal to today's prompt "
+                  "route byte for byte (%s); prompt calls %ld / %ld (want 2 / -1)",
+                  ron && roff && !memcmp(ron, roff, sizeof(float) * nf) ? "yes" : "NO", pc, po);
+            // the same prompt with only its last row wanted (INK2_LOGITS_LAST: the head on one row)
+            float *lon = on ? last_row(on, PROMPT, N_TOK) : NULL, *loff = off ? last_row(off, PROMPT, N_TOK) : NULL;
+            const size_t V = on ? (size_t)on->n_vocab : 0;
+            CHECK(lon && loff && !memcmp(lon, loff, sizeof(float) * V),
+                  "(ao) the last row alone (INK2_LOGITS_LAST) equals today's route's byte for byte (%s)",
+                  lon && loff && !memcmp(lon, loff, sizeof(float) * V) ? "yes" : "NO");
+            // the hand-over costs a prompt, not a token (oracle's stop check (iii)): the 4 per-op decodes after the prompt
+            // send no history up (the host's copies are newer only until a program reads them); a prompt that continues
+            // the sequence (2 positions at 24) sends them up once, and its rows are today's route's
+            {
+                model_t *q1 = load_pd(argv[1], 16, true, NULL, NULL, NULL), *q0 = load_pd(argv[1], 16, false, NULL, NULL, NULL);
+                float *a1 = q1 ? prompt_then_steps(q1, 20) : NULL, *a0 = q0 ? prompt_then_steps(q0, 20) : NULL;
+                const long up_dec = q1 ? model_inkling2_cuda_post_ups(q1) : -2;
+                const size_t V1 = q1 ? (size_t)q1->n_vocab : 0;
+                const bool f1 = a1 && model_inkling2_forward(q1, PROMPT_L, 2, N_TOK, true, true),
+                           f0 = a0 && model_inkling2_forward(q0, PROMPT_L, 2, N_TOK, true, true);
+                const bool same = f1 && f0 && !memcmp(model_inkling2_row(q1, 0), model_inkling2_row(q0, 0), sizeof(float) * V1) &&
+                                  !memcmp(model_inkling2_row(q1, 1), model_inkling2_row(q0, 1), sizeof(float) * V1);
+                const long up_all = q1 ? model_inkling2_cuda_post_ups(q1) : -2, qpc = q1 ? model_inkling2_cuda_prompt_calls(q1) : -2;
+                CHECK(up_dec == 0 && up_all == 1 && qpc == 3 && same,
+                      "(ao) the post histories go up %ld times over 4 per-op decodes (want 0) and %ld times after a prompt "
+                      "continuing at 24 (want 1); prompt calls %ld (want 3); the continuation's rows equal today's: %s",
+                      up_dec, up_all, qpc, same ? "yes" : "NO");
+                free(a1); free(a0);
+                drop(q1); drop(q0);
+            }
+            // the program's bytes as allocated against the fit's charge (within 16 MiB; the same function sizes both)
+            size_t pb[2] = { 0, 0 };
+            const bool hb = on && model_inkling2_cuda_prompt_bytes(on, pb);
+            CHECK(hb && pb[1] <= pb[0] && pb[0] - pb[1] <= ((size_t)16 << 20) && model_inkling2_cuda_prompt_width(on) == 16,
+                  "(ao) the resident prompt's device bytes as allocated %zu against the fit's %zu (within 16 MiB); width "
+                  "%d (want 16)", pb[1], pb[0], on ? model_inkling2_cuda_prompt_width(on) : -1);
+            free(ron); free(roff); free(lon); free(loff);
+            drop(on); drop(off);
+        }
+        {
+            // (ap) the prompt then the resident decode STEP (on, as by default; BF16 dense): every row of the 24
+            plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", "");
+            model_t *on = load_pd(argv[2], 16, true, NULL, NULL, NULL), *off = load_pd(argv[2], 16, false, NULL, NULL, NULL);
+            plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", "1");
+            float *ron = on ? prompt_then_steps(on, 20) : NULL, *roff = off ? prompt_then_steps(off, 20) : NULL;
+            const size_t nf = on ? (size_t)N_TOK * (size_t)on->n_vocab : 0;
+            const long sc = on ? model_inkling2_cuda_step_calls(on) : -2, pc = on ? model_inkling2_cuda_prompt_calls(on) : -2;
+            CHECK(ron && roff && !memcmp(ron, roff, sizeof(float) * nf) && sc == N_TOK - 20 && pc == 2,
+                  "(ap) the resident prompt then the resident decode step: every row equal to today's prompt route's "
+                  "byte for byte (%s); steps %ld (want %d), prompt calls %ld (want 2)",
+                  ron && roff && !memcmp(ron, roff, sizeof(float) * nf) ? "yes" : "NO", sc, N_TOK - 20, pc);
+            free(ron); free(roff);
+            drop(on); drop(off);
+        }
+        {
+            // (ar) the chunk boundaries at -b 16: prompts of 16, 17 (a T = 1 tail, today's route) and 31 positions,
+            // every row; prompt calls 1 + 1 + 2
+            model_t *on = load_pd(argv[1], 16, true, NULL, NULL, NULL), *off = load_pd(argv[1], 16, false, NULL, NULL, NULL);
+            static const int lens[3] = { 16, 17, 31 };
+            int same = 0;
+            for (int k = 0; k < 3; k++) {
+                float *a = on ? rows_n(on, PROMPT_L, lens[k]) : NULL, *b = off ? rows_n(off, PROMPT_L, lens[k]) : NULL;
+                same += a && b && !memcmp(a, b, sizeof(float) * (size_t)lens[k] * (size_t)on->n_vocab);
+                free(a); free(b);
+            }
+            const long pc = on ? model_inkling2_cuda_prompt_calls(on) : -2;
+            CHECK(same == 3 && pc == 4, "(ar) prompts of 16, 17 and 31 positions at -b 16: %d of 3 row sets equal to "
+                  "today's route byte for byte (want 3); prompt calls %ld (want 4: the 17th position's T = 1 chunk declined)",
+                  same, pc);
+            drop(on); drop(off);
+        }
+        {
+            // the ruling's (1): a chunk wider than the program runs in pieces as equal as they come, never one row (a
+            // TEST-ONLY width of 8 at -b 16: 9 -> 4 + 5, 15 -> 7 + 8, 24 -> 8 + 8 and 8), every row equal to the
+            // unsplit program's and to today's route's
+            model_t *sp = load_pd(argv[1], 16, true, "8", NULL, NULL), *un = load_pd(argv[1], 16, true, NULL, NULL, NULL),
+                    *off = load_pd(argv[1], 16, false, NULL, NULL, NULL);
+            static const int lens[3] = { 9, 15, 24 };
+            int same = 0;
+            for (int k = 0; k < 3; k++) {
+                float *a = sp ? rows_n(sp, PROMPT_L, lens[k]) : NULL, *b = un ? rows_n(un, PROMPT_L, lens[k]) : NULL,
+                      *c = off ? rows_n(off, PROMPT_L, lens[k]) : NULL;
+                const size_t bytes = sp ? sizeof(float) * (size_t)lens[k] * (size_t)sp->n_vocab : 0;
+                same += a && b && c && !memcmp(a, b, bytes) && !memcmp(a, c, bytes);
+                free(a); free(b); free(c);
+            }
+            size_t pb[2] = { 0, 0 };
+            const bool hb = sp && model_inkling2_cuda_prompt_bytes(sp, pb);
+            const int w = sp ? model_inkling2_cuda_prompt_width(sp) : -1, mp = sp ? model_inkling2_cuda_prompt_min_piece(sp) : -1;
+            CHECK(same == 3 && w == 8 && mp == 4 && hb && pb[1] <= pb[0] && pb[0] - pb[1] <= ((size_t)16 << 20),
+                  "(ar) a program of width 8 (TEST-ONLY) at -b 16, prompts of 9, 15 and 24: %d of 3 row sets equal to the "
+                  "unsplit program's and today's route's (want 3); width %d (want 8); the fewest positions a piece %d "
+                  "(want 4: 9 = 4 + 5); bytes as allocated %zu against the fit's %zu", same, w, mp, pb[1], pb[0]);
+            drop(sp); drop(un); drop(off);
+        }
+        {
+            // the ruling's (2): the program's bytes as allocated against the fit's charge at each width the loader can
+            // take at -b 256 (256, then 128 and 64 halved; 4 the TEST-ONLY floor), every one within 16 MiB
+            static const char *const caps[4] = { NULL, "128", "64", "4" };
+            static const int want[4] = { 256, 128, 64, 4 };
+            int ok_n = 0;
+            char seen[160] = "";
+            const int keep_ctx = ctx_len;
+            ctx_len = 512;   // the tiny files' context: a chunk of 256 fits
+            for (int k = 0; k < 4; k++) {
+                model_t *w = load_pd(argv[1], 256, true, caps[k], NULL, NULL);
+                size_t pbw[2] = { 0, 0 };
+                const bool hw = w && model_inkling2_cuda_prompt_bytes(w, pbw);
+                const int ww = w ? model_inkling2_cuda_prompt_width(w) : -1;
+                ok_n += hw && ww == want[k] && pbw[1] <= pbw[0] && pbw[0] - pbw[1] <= ((size_t)16 << 20);
+                const size_t ls = strlen(seen);
+                snprintf(seen + ls, sizeof seen - ls, "%s%d: %zu/%zu", k ? ", " : "", ww, pbw[1], pbw[0]);
+                drop(w);
+            }
+            ctx_len = keep_ctx;
+            CHECK(ok_n == 4, "(ar) the program's bytes as allocated against the fit's at each width (width: allocated / "
+                  "fit) %s: %d of 4 within 16 MiB at the width wanted", seen, ok_n);
+        }
+        {
+            // the ruling's (4): a keep-all prompt's head in pieces of 3 columns (TEST-ONLY), not the column count today's
+            // route takes; and the ruling's (3) on these files: the scratch poisoned when its core returns (TEST-ONLY;
+            // the tiny files' regions are the program's own, so the aliases themselves are proved on a real file)
+            model_t *hc = load_pd(argv[1], 16, true, NULL, "3", NULL), *ps1 = load_pd(argv[1], 16, true, NULL, NULL, "1"),
+                    *ps2 = load_pd(argv[2], 16, true, NULL, NULL, "1"), *off1 = load_pd(argv[1], 16, false, NULL, NULL, NULL),
+                    *off2 = load_pd(argv[2], 16, false, NULL, NULL, NULL);
+            float *rhc = hc ? rows(hc) : NULL, *r1 = ps1 ? rows(ps1) : NULL, *r2 = ps2 ? rows(ps2) : NULL,
+                  *o1 = off1 ? rows(off1) : NULL, *o2 = off2 ? rows(off2) : NULL;
+            const size_t nf = hc ? (size_t)N_TOK * (size_t)hc->n_vocab : 0;
+            const bool eh = rhc && o1 && !memcmp(rhc, o1, sizeof(float) * nf), e1 = r1 && o1 && !memcmp(r1, o1, sizeof(float) * nf),
+                       e2 = r2 && o2 && !memcmp(r2, o2, sizeof(float) * nf);
+            CHECK(eh && e1 && e2 && model_inkling2_cuda_prompt_calls(hc) == 2 && model_inkling2_cuda_prompt_calls(ps1) == 2,
+                  "(ar) the head in pieces of 3 columns: rows equal to today's route's byte for byte (%s); with the "
+                  "scratch poisoned at its cores' return: F32 %s, BF16 %s", eh ? "yes" : "NO", e1 ? "yes" : "NO",
+                  e2 ? "yes" : "NO");
+            free(rhc); free(r1); free(r2); free(o1); free(o2);
+            drop(hc); drop(ps1); drop(ps2); drop(off1); drop(off2);
+        }
+        {
+            // (as) two slots on one copy: each alone first, then both at once from two threads, 4 sequences each; every
+            // row set equal to its alone run (the handle's lock held for a whole program call) and to today's route
+            model_t *a = load_pd(argv[1], 16, true, NULL, NULL, NULL), *b = load_pd(argv[1], 16, true, NULL, NULL, NULL),
+                    *off = load_pd(argv[1], 16, false, NULL, NULL, NULL);
+            float *ra = a ? rows(a) : NULL, *rb = b ? rows(b) : NULL, *ro = off ? rows(off) : NULL;
+            par_job ja = { a, { 0 } }, jb = { b, { 0 } };
+            pthread_t ta, tb;
+            const bool st = ra && rb && ro && !pthread_create(&ta, NULL, par_run, &ja) && !pthread_create(&tb, NULL, par_run, &jb);
+            if (st) { pthread_join(ta, NULL); pthread_join(tb, NULL); }
+            const size_t nf = a ? (size_t)N_TOK * (size_t)a->n_vocab : 0;
+            int same = 0;
+            for (int k = 0; st && k < 4; k++) {
+                same += ja.out[k] && !memcmp(ja.out[k], ra, sizeof(float) * nf);
+                same += jb.out[k] && !memcmp(jb.out[k], rb, sizeof(float) * nf);
+            }
+            const void *ha = NULL, *hbh = NULL;
+            char pl = 0;
+            size_t need = 0;
+            if (a) model_inkling2_cuda_placement(a, &pl, &need, &ha);
+            if (b) model_inkling2_cuda_placement(b, &pl, &need, &hbh);
+            CHECK(st && same == 8 && !memcmp(ra, ro, sizeof(float) * nf) && ha && ha == hbh,
+                  "(as) two slots' resident prompts on one copy, alone then at once: %d of 8 row sets equal to their "
+                  "alone runs (want 8); the alone runs equal today's route's: %s; one handle: %s", same,
+                  st && !memcmp(ra, ro, sizeof(float) * nf) ? "yes" : "NO", ha && ha == hbh ? "yes" : "NO");
+            for (int k = 0; k < 4; k++) { free(ja.out[k]); free(jb.out[k]); }
+            free(ra); free(rb); free(ro);
+            drop(a); drop(b); drop(off);
+        }
         // a failed device message step (TEST-ONLY RUNNER_INKLING2_CUDA_TEST_MSG_FAIL=0: the first) refuses that forward
         // and the next, as a failed product does
         plat_setenv("RUNNER_INKLING2_CUDA_TEST_MSG_FAIL", "0");

@@ -193,6 +193,9 @@ long ink2_route_host_calls(void);
 // TEST-ONLY: how many times the host ran a message step's fast path in this process (D1a's check that it did not);
 // and the engine's p_tanhf as compiled in inkling2.c (the reference of the device port)
 long ink2_msg_host_calls(void);
+// R4.48.47 stage A (TEST-ONLY): the prompt's host stages run at T > 1 (block reads, the loop messages' read, RMS norm
+// rows, post convolutions, residual adds, block-state packs), counted once a call; decode (T = 1) is not counted
+long ink2_prompt_host_stages(void);
 float ink2_test_p_tanhf(float x);
 float ink2_test_p_expf(float x);
 // TEST-ONLY (D1d.1): the decode step's remaining ops as the forward runs them (the device ports' reference): the RMS
@@ -208,9 +211,14 @@ float ink2_test_softcap(float v, float cap);
 // NULL rows): no step, the forward is about to run on the host's state; the binder brings what it keeps on the device
 // there first (1, or -1 on a failure).
 typedef int (*ink2_dev_step_fn)(void *dev, int p0, const float *emb_row, float *logits);
+// R4.48.47 stage A: a prompt chunk of T > 1 positions whole on the device (the resident prompt): emb_rows [T][hidden]
+// the tokens' embedding rows as the forward dequantizes them; logits NULL (none wanted), the last row's
+// [vocab_used] (last_only) or every row's [T][vocab_used], softcapped. 0 done (every application's slot then holds
+// p0 + T), 1 not taken (the forward runs as before), -1 a device failure.
+typedef int (*ink2_dev_prompt_fn)(void *dev, int p0, int T, const float *emb_rows, float *logits, int last_only);
 typedef struct ink2_dev_ops { ink2_dev_lin_fn lin; ink2_dev_experts_fn experts; ink2_dev_attn_fn attn;
                               ink2_dev_block_fn block; ink2_dev_msg_fn msg; ink2_dev_moe_fn moe;
-                              ink2_dev_step_fn step; } ink2_dev_ops;
+                              ink2_dev_step_fn step; ink2_dev_prompt_fn prompt; } ink2_dev_ops;
 typedef struct { const ink2_dev_ops *ops; } ink2_dev_hdr;   // the first member of every binder's instance
 // TEST-ONLY: how many times the host attention core ran in this process (G2b step 2a's check that it did not)
 long ink2_attn_host_core_calls(void);
