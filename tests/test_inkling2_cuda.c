@@ -81,6 +81,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+// R4.48.33 twin stage 1: tests/nvfp4_lane_emul.c, the A' row emulation built uncontracted and without fast-math
+float nvfp4_lane_emul_a2(const unsigned char *row, const float *x, int n_in, float factor);
+
 enum { N_TOK = 24 };
 static const int32_t PROMPT[N_TOK] = { 1, 5, 9, 2, 7, 3, 8, 4, 6, 0, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61 };
 static int fails;
@@ -2692,6 +2695,73 @@ int main(int argc, char **argv) {
                       "(1 ... 32), factors %s: %s; %ld of %zu outputs differ in their bits from the decode body's "
                       "(want 0)", n_in, n_out, nb, wf ? "given" : "none", ran ? "ran" : "did NOT run (no tile kernel?)",
                       nd, yn);
+                gpu_ink2_free(h);
+            }
+            free(w); free(x); free(yt); free(yr);
+        }
+#undef RNDU
+    }
+    // R4.48.33 twin stage 1 (tw), red first: the NVFP4 decode body (one launch a column) in the coalesced GEMV's
+    // order, lane map A' (NV_MAP_A2, frozen 2026-12-01), against its host emulation (src/nvfp4_lane.h's nv_emul_row,
+    // then nv_tail with the expert's factor), every output bit for bit. Inkling's two NVFP4 stack shapes: gate_up
+    // 2304 -> 2304 (9 passes of 4 blocks) and down 1152 -> 2304 (18 blocks: 4 passes and a fifth with only 2 blocks,
+    // lanes 16 to 31 idle); a partial block of rows (100); a width whose last pass has one block (4160: 65 blocks).
+    // Three experts of 1, 2 and 5 columns; the hard inputs of (x1) (nibble 8, all-zero blocks, scale codes 0x00 and
+    // 0x7F, subnormal scales; columns of zeros, of -0.0, of huge and subnormal values); the factors given and not.
+    // NaN is NaN: an overflow column can make one, and its payload is the platform's, not the order's.
+    {
+        static const struct { int n_in, n_out; } sh[] = { { 2304, 2304 }, { 1152, 2304 }, { 1152, 100 }, { 4160, 72 } };
+        static const int cnt[3] = { 1, 2, 5 };
+        const int E = 3, ncol = 8;
+        uint32_t seed = 3333u;
+#define RNDU() (seed = seed * 1664525u + 1013904223u, seed >> 8)
+        for (size_t k = 0; k < sizeof sh / sizeof *sh; k++) {
+            const int n_in = sh[k].n_in, n_out = sh[k].n_out, nb = n_in / 64;
+            const size_t rb = (size_t)nb * 36, wn = (size_t)E * n_out * rb, yn = (size_t)ncol * n_out;
+            unsigned char *w = malloc(wn);
+            float *x = malloc(sizeof(float) * (size_t)ncol * n_in), *yt = malloc(sizeof(float) * yn);
+            float *yr = malloc(sizeof(float) * yn), esc[3];
+            if (!w || !x || !yt || !yr) { CHECK(0, "(tw) out of memory"); free(w); free(x); free(yt); free(yr); break; }
+            for (size_t i = 0; i < wn; i++) w[i] = (unsigned char)RNDU();
+            for (int e = 0; e < E; e++)
+                for (int r = 0; r < n_out; r++)
+                    for (int b = 0; b < nb; b++) {
+                        unsigned char *blk = w + ((size_t)e * n_out + r) * rb + (size_t)b * 36;
+                        const int rk = (r + 3 * e) % 6;   // 0 random, 1 nibble 8, 2 zero blocks, 3 subnormal scales
+                        if (rk == 1) memset(blk + 4, 0x88, 32);
+                        if (rk == 2 && (b & 1)) memset(blk, 0, 36);
+                        if (rk == 3) for (int q = 0; q < 4; q++) blk[q] = (unsigned char)(RNDU() % 8);
+                        if (rk >= 4) for (int q = 0; q < 4; q++) blk[q] = (unsigned char)(0x30 + RNDU() % 16);
+                        if (rk == 0 && b == 0) { blk[0] = 0x00; blk[1] = 0x7F; }
+                    }
+            for (int c = 0; c < ncol; c++)
+                for (int i = 0; i < n_in; i++) {
+                    float v = (float)((int)(RNDU() % 2001u) - 1000) / 250.0f;
+                    if (c % 4 == 1) v = 0.0f;
+                    if (c == 2) v = -0.0f;
+                    if (c == 3) v = (i % 3 == 0) ? 3.0e37f * v : (i % 3 == 1 ? 1.0e-39f * v : v);
+                    x[(size_t)c * n_in + i] = v;
+                }
+            for (int e = 0; e < E; e++) esc[e] = 0.5f + 0.125f * (float)e;
+            for (int wf = 0; wf < 2; wf++) {
+                gpu_ink2 *h = gpu_ink2_bind();
+                const bool ran = h && gpu_ink2_test_segt(h, T_NVFP4, w, n_in, n_out, E, wf ? esc : NULL, cnt, x, yt, yr,
+                                                         NULL);
+                long nd = 0, nv = 0;
+                for (int c = 0, e = 0, ce = 0; ran && c < ncol; c++, ce++) {
+                    while (ce >= cnt[e]) { e++; ce = 0; }
+                    for (int r = 0; r < n_out; r++) {
+                        const float want = nvfp4_lane_emul_a2(w + ((size_t)e * n_out + r) * rb, x + (size_t)c * n_in,
+                                                              n_in, wf ? esc[e] : 1.0f);
+                        const float got = yr[(size_t)c * n_out + r];
+                        nv++;
+                        nd += memcmp(&want, &got, 4) != 0 && !(isnan(want) && isnan(got));
+                    }
+                }
+                CHECK(ran && nd == 0 && nv == (long)yn, "(tw) the NVFP4 decode body at %d -> %d (%d blocks a row, %d "
+                      "passes of 4), 8 columns in 3 experts, factors %s: %s; %ld of %ld outputs differ in their bits "
+                      "from lane map A's emulation (want 0)", n_in, n_out, nb, (nb + 3) / 4, wf ? "given" : "none",
+                      ran ? "ran" : "did NOT run", nd, nv);
                 gpu_ink2_free(h);
             }
             free(w); free(x); free(yt); free(yr);

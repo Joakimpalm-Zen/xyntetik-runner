@@ -2243,7 +2243,12 @@ test-ink2-pool-bench: $(TEST_INK2_POOL_BENCH_BIN)
 # logged first; another backend's build says SKIP (CUDA-only backend) and exits 0 without running the binary or
 # flock (stock macOS has none), as the house's other backend-only targets do.
 TEST_INKLING2_CUDA_SRC = tests/test_inkling2_cuda.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                         $(OBJDIR)/model.o $(INKLING2_OBJS) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                         $(OBJDIR)/model.o $(INKLING2_OBJS) $(OBJDIR)/vramreg.o $(GPU_OBJ) $(OBJDIR)/nvfp4_lane_emul.o
+# R4.48.33 twin stage 1: (tw)'s host emulation of the A' NVFP4 segment row, uncontracted and without fast-math,
+# so it computes exactly what the kernel's explicit operations do (the test itself takes CFLAGS)
+$(OBJDIR)/nvfp4_lane_emul.o: tests/nvfp4_lane_emul.c src/nvfp4_lane.h
+	@mkdir -p $(dir $@)
+	$(CC) $(QUANTS_CFLAGS) -ffp-contract=off -I src -c tests/nvfp4_lane_emul.c -o $@
 # R4.48.54: the f32 tiny file at a 4096 training context, for the route's reservations at a chunk of 2048
 INKLING2_TINY_CTX4K = test-inkling2-ctx4k.gguf
 $(INKLING2_TINY_CTX4K): tests/inkling2_tiny.py
