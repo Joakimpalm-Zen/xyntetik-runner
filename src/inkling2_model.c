@@ -694,13 +694,20 @@ static bool lad_pick(ink2_rt *r, size_t need, size_t fr) {
     free(c);
     return ok;
 }
+size_t model_inkling2_cuda_kept(void) {
+#if defined(__linux__)
+    return INKLING2_CUDA_KEPT_LINUX;
+#else
+    return INKLING2_CUDA_KEPT_WINDOWS;
+#endif
+}
 static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batch, int n_ctx, int n_slots,
                         const char *dev, bool step_req, bool prompt_req, ink2_dev_terms *dry) {
     sh->placed = 'C';
     gpu_ink2 *h = gpu_ink2_bind();
     if (!h) { snprintf(sh->why, sizeof sh->why, "no CUDA device for inkling2_loop"); return; }
     r->gpu = h;   // dev_wanted asks the handle which types its products take
-    const size_t T = n_batch > 0 ? (size_t)n_batch : 1, RES = 512ull << 20;
+    const size_t T = n_batch > 0 ? (size_t)n_batch : 1, RES = model_inkling2_cuda_kept();
     // step 2a: the attention core on the device when the module has it (TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_ATTN=1
     // keeps it on the host, a baseline); then every slot holds its own K/V rings, counted N times
     const char *na = getenv("RUNNER_INKLING2_CUDA_TEST_NO_ATTN");
