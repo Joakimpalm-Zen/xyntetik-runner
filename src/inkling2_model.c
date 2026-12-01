@@ -311,12 +311,14 @@ static void dev_unmark(ink2_rt *r) {
 // R4.48.47.4: an IQ4_NL view whose device rows start at an odd address is not marked: every device read of an IQ4_NL
 // block (the decode body's, the tile's, the dense product's) takes its f16 scale as one 2-byte load, which an odd
 // address faults. So the view stays the host's, and its products, its expert body and its routing run there before
-// any kernel would read it. cuMemAlloc's addresses are even, so only a TEST-ONLY placement reaches this
-// (RUNNER_INKLING2_CUDA_TEST_ODD_IQ4NL=1).
+// any kernel would read it. Its device memory is freed here, at load, so the route holds nothing it does not use (the
+// index stays; an instance joining the copy finds it holding nothing and keeps the view on the host too).
+// cuMemAlloc's addresses are even, so only a TEST-ONLY placement reaches this (RUNNER_INKLING2_CUDA_TEST_ODD_IQ4NL=1).
 static bool dev_mark(ink2_rt *r) {
     int odd = 0;
     for (int i = 0; i < r->n_dev; i++) {
         if (view_qtype(r->dev_of[i]) == T_IQ4_NL && (!gpu_ink2_even(r->gpu, i) || r->dev_of[i]->q_row_bytes % 2)) {
+            gpu_ink2_release_view(r->gpu, i);
             odd++;
             continue;
         }

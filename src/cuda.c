@@ -13998,7 +13998,18 @@ bool gpu_ink2_test_seg_misaligned(gpu_ink2 *h, const void *w, int n_in, int n_ou
 // (the decode body's, the tile's, the dense product's) takes the block's f16 scale as one 2-byte load, so an IQ4_NL
 // tensor is only read on the device from an even address (cuMemAlloc's are; its rows and expert stride are multiples
 // of the 18-byte block, so even too)
-bool gpu_ink2_even(const gpu_ink2 *h, int i) { return h && i >= 0 && i < h->n && h->t[i].rows % 2 == 0; }
+bool gpu_ink2_even(const gpu_ink2 *h, int i) {
+    return h && i >= 0 && i < h->n && h->t[i].rows && h->t[i].rows % 2 == 0;   // a released tensor (0) is not
+}
+// R4.48.47.4 (gpu.h): device tensor i's memory released at load (an IQ4_NL tensor at an odd address, which no kernel
+// may read): its index stays, holding nothing
+void gpu_ink2_release_view(gpu_ink2 *h, int i) {
+    if (!h || i < 0 || i >= h->n || !h->t[i].rows || cu.CtxSetCurrent(h->ctx) != 0) return;
+    cu.MemFree(h->t[i].alloc ? h->t[i].alloc : h->t[i].rows);
+    if (h->t[i].scale) cu.MemFree(h->t[i].scale);
+    h->t[i].rows = h->t[i].alloc = h->t[i].scale = 0;
+    h->t[i].bytes = 0;
+}
 // TEST-ONLY (R4.48.47.4): the next puts' rows off bytes past their allocation's start (0: at it)
 void gpu_ink2_test_put_offset(gpu_ink2 *h, int off) { if (h) h->test_put_off = off; }
 bool gpu_ink2_test_tiles(const gpu_ink2 *h, int type, bool scaled) {
@@ -15448,7 +15459,7 @@ void gpu_ink2_free(gpu_ink2 *h) {
         ink2_step_free(h);   // D1d.3b: the resident step's program
         ink2_prompt_free(h);   // R4.48.47 stage A: the resident prompt's
         for (int i = 0; i < h->n; i++) {
-            cu.MemFree(h->t[i].alloc ? h->t[i].alloc : h->t[i].rows);
+            if (h->t[i].rows) cu.MemFree(h->t[i].alloc ? h->t[i].alloc : h->t[i].rows);
             if (h->t[i].scale) cu.MemFree(h->t[i].scale);
         }
         if (h->dx) cu.MemFree(h->dx);

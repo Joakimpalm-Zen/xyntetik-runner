@@ -816,6 +816,8 @@ bool       gpu_ink2_test_rms_rows(gpu_ink2 *h, const float *x, const float *wt, 
 // TEST-ONLY (R4.48.47 stages B, C): an NVFP4 / IQ3_XXS segmented product through the expert tile and the decode body
 // R4.48.47.4: whether device tensor i's rows start at an even address (an IQ4_NL block's scale is a 2-byte load)
 bool       gpu_ink2_even(const gpu_ink2 *h, int i);
+// R4.48.47.4: device tensor i's memory released at load (its index stays, holding nothing)
+void       gpu_ink2_release_view(gpu_ink2 *h, int i);
 // TEST-ONLY (R4.48.47.4): the next puts' rows off bytes past their allocation's start
 void       gpu_ink2_test_put_offset(gpu_ink2 *h, int off);
 // TEST-ONLY (R4.48.47.4): whether the sized expert body tiles a stack of this type, scaled or not
