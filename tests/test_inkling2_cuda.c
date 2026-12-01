@@ -177,6 +177,20 @@ static void *par_run_steps(void *a) {
 }
 static float *rows(model_t *m) { return rows_p(m, PROMPT); }
 static void drop(model_t *m) { if (m) { model_free(m); free(m); } }
+// R4.48.47 stage A: an instance with the resident prompt on (pd) or off, the TEST-ONLY width cap, head pieces and poison
+// set for its load only (each in the share key, so no two variants share a program)
+static model_t *load_pd(const char *path, int n_batch, bool pd, const char *cap, const char *hc, const char *poison) {
+    plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV", pd ? "" : "1");
+    plat_setenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_T", cap ? cap : "");
+    plat_setenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_HEAD_COLS", hc ? hc : "");
+    plat_setenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_POISON", poison ? poison : "");
+    model_t *m = load(path, true, false, n_batch);
+    plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV", "1");
+    plat_setenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_T", "");
+    plat_setenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_HEAD_COLS", "");
+    plat_setenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_POISON", "");
+    return m;
+}
 // a value that is not finite on either side scores as a failure (1e30), whatever the compiler makes of a NaN compare
 // (an IEEE compare with NaN is false, so a plain maximum would skip it; the second read's P1)
 static double rel_diff(const float *a, const float *ref, size_t n) {
@@ -649,7 +663,7 @@ static int t_lin(const ink2_tensor *W, int64_t row0, int n_out, int n_in, int T,
     if (yc != y) free(yc);
     return ok ? 0 : -1;
 }
-static const ink2_dev_ops g_mops = { t_lin, NULL, NULL, NULL, NULL, NULL, NULL };
+static const ink2_dev_ops g_mops = { t_lin, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
 static ink2_dev_hdr g_minst = { &g_mops };
 static ink2_tensor g_mt[9];
 static char g_mname[9][128];
@@ -953,6 +967,8 @@ int main(int argc, char **argv) {
     // parts (its per-call counters, its byte accounting, its host forms), so the file runs with the step off and (aj)
     // / (ak) turn it on for their own instances
     plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", "1");
+    // R4.48.47 stage A: the resident prompt likewise: off for the file, on for (an) to (as)'s own instances
+    plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV", "1");
 #ifndef RUNNER_GPU_CUDA
     printf("SKIP: this build's GPU backend is not CUDA (not a pass)\n");
     return 77;
@@ -1773,7 +1789,7 @@ int main(int argc, char **argv) {
         // device instance runs NO host stage at T > 1 (ink2_prompt_host_stages: block reads, the loop messages' read,
         // RMS norm rows, post convolutions, residual adds, block-state packs). Today's route runs them on the host.
         {
-            model_t *gp = load(argv[1], true, false, 16);
+            model_t *gp = load_pd(argv[1], 16, true, NULL, NULL, NULL);
             const long hp0 = ink2_prompt_host_stages();
             float *rp = gp ? rows(gp) : NULL;
             const long hp1 = ink2_prompt_host_stages();

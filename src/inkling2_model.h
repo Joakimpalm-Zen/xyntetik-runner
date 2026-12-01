@@ -98,6 +98,14 @@ long   model_inkling2_cuda_step_calls(const model_t *m);
 // tensors + the program's allocations), out[2] one slot's post copies as counted, out[3] as allocated; out[4] 1 when
 // every program allocation equals the fit's term in order (the index list: at most its bound). False: no step
 bool   model_inkling2_cuda_step_bytes(const model_t *m, size_t out[5]);
+// R4.48.47 stage A (TEST-ONLY): the resident prompt's calls (-1 when it is off for this instance), its program width,
+// the fewest positions a program call took (INT_MAX: none yet), and its bytes: out[0] the fit's charge (the share's),
+// out[1] as allocated (the program's allocations, and when no decode step carries them the step's small tensors and
+// this slot's post convolutions' copies, each through dev_alloc_bytes)
+long   model_inkling2_cuda_prompt_calls(const model_t *m);
+int    model_inkling2_cuda_prompt_width(const model_t *m);
+int    model_inkling2_cuda_prompt_min_piece(const model_t *m);
+bool   model_inkling2_cuda_prompt_bytes(const model_t *m, size_t out[2]);
 // TEST-ONLY (R4.48.45): the fit's buffers term and the driver's bytes for the loaded handle's reservations
 bool   model_inkling2_cuda_buffer_bytes(const model_t *m, size_t out[2]);
 // R4.48.9, TEST-ONLY: the device products' output buffer's bytes now (the fit's reservation unless a product grew it),

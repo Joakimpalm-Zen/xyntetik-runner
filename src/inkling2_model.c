@@ -66,6 +66,11 @@ typedef struct {
     // RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1 keeps today's prompt route. Its own switch: NO_STEP never turns it off,
     // and the decode step's default is a separate pick the prompt path does not read
     bool prompt_req;
+    // R4.48.47 stage A: the resident prompt on for this instance (its program at the fit's width prompt_T), its calls
+    bool prompt_on;
+    int prompt_T;
+    long n_prompt;
+    int min_piece;   // TEST-ONLY: the fewest positions a program call took
     bool post_dev_newer;
     bool last_was_step;
     float *post_stage;
@@ -457,7 +462,7 @@ static int app_c(const ink2_shape *s, int a) {
 // 'M' the expert stacks on the host, 'C' the CPU): never a mixed server. Attach and release under g_share_mu; the
 // last release (model_inkling2_free) frees the copy.
 typedef struct ink2_share {
-    char key[1232];
+    char key[1280];
     gpu_ink2 *gpu;
     char placed;
     size_t need;
@@ -862,14 +867,14 @@ static bool step_put(ink2_rt *r, gpu_ink2 *h, int base) {
 }
 // this instance's device plan: the engine's plan by device index; false (the step declined) when any tensor it needs
 // is not this instance's on the device, or a stack's type has no bounded kernel
-static bool step_plan_make(ink2_rt *r, int base, gpu_ink2_step_plan *G, gpu_ink2_step_app *GA) {
+static bool step_plan_make(ink2_rt *r, int base, gpu_ink2_step_plan *G, gpu_ink2_step_app *GA, ink2_step_mode mode) {
     const ink2_shape *s = &r->s;
     ink2_step_app *apps = calloc((size_t)s->n_app, sizeof *apps);
     int *blk_at = malloc(sizeof(int) * (size_t)s->n_block);
     ink2_step_plan P = { 0 };
     P.app = apps;
     bool ok = apps && blk_at && ink2_step_plan_build(s, &r->w, &P) == INK2_OK && step_smalls(r, &P, NULL, blk_at) > 0;
-    ok = ok && step_plan_ok(r, r->gpu, &P, true, STEP_DECODE);
+    ok = ok && step_plan_ok(r, r->gpu, &P, true, mode);
     const int nglob = P.msg_q ? 4 : 3;
     for (int a = 0; ok && a < s->n_app; a++) {
         const ink2_step_app *A = &P.app[a];
@@ -888,7 +893,8 @@ static bool step_plan_make(ink2_rt *r, int base, gpu_ink2_step_plan *G, gpu_ink2
                                                        t[2]->qtype, 1.0f, 1.0f, 1.0f };
         }
         ok = ok && block_desc(r, &A->blk, &g->blk);
-        // the router and the stacks (BF16 or NVFP4, the types the step's bounded kernels take) passed step_plan_ok above
+        // the router and the stacks passed step_plan_ok above (the step's: BF16 or NVFP4, the types its bounded kernels
+        // take; the prompt's: any the device's T > 1 expert body runs)
         if (ok) {
             g->ir = A->router->dev_i; g->i13 = A->t13->dev_i; g->i2 = A->t2->dev_i;
             g->t13 = A->t13->qtype; g->t2 = A->t2->qtype; g->rb13 = A->t13->q_row_bytes; g->rb2 = A->t2->q_row_bytes;
@@ -924,9 +930,11 @@ static bool post_sync(ink2_rt *r, int up) {
 // decline with the device's histories newer brings them down first (the forward that runs instead reads the host's)
 static int dev_step(void *dev, int p0, const float *emb_row, float *logits) {
     ink2_rt *r = dev;
-    if (!r->step_on) return 1;
+    if (!r->step_on && !r->prompt_on) return 1;
     if (r->gpu_err) return -1;
-    if (p0 < 0 || (p0 > 0 && !r->seq_block)) {   // the prepare call, or a sequence begun on 2a's path: the host's turn
+    // R4.48.47 stage A: the prepare call brings the device's histories down after a resident prompt too, when the
+    // instance runs no decode step (the forward that runs instead reads the host's)
+    if (p0 < 0 || (p0 > 0 && !r->seq_block) || !r->step_on) {   // the prepare call, or a sequence begun on 2a's path: the host's turn
         if (r->post_dev_newer) {
             if (!post_sync(r, 0)) { r->gpu_err = true; return -1; }
             r->post_dev_newer = false;
@@ -943,6 +951,34 @@ static int dev_step(void *dev, int p0, const float *emb_row, float *logits) {
     r->post_dev_newer = true;
     r->last_was_step = true;
     r->n_step++;
+    return 0;
+}
+// R4.48.47 stage A: the engine's prompt op: a chunk of T > 1 positions through the resident prompt, in pieces of at
+// most the program's width, as equal as they come (ceil(T / width) of them: never a piece of one row while the width
+// is at least 4, which the fit and the TEST-ONLY cap keep). Declines (1) unless this instance's program is on and its
+// sequence's blocks are the device's.
+static int dev_prompt(void *dev, int p0, int T, const float *emb_rows, float *logits, int last_only) {
+    ink2_rt *r = dev;
+    if (!r->prompt_on || T < 2) return 1;
+    if (r->gpu_err) return -1;
+    if (p0 > 0 && !r->seq_block) return 1;   // a sequence begun on 2a's path continues there
+    r->seq_block = true;
+    const int H = r->s.hidden, V = r->s.vocab_used, np = (T + r->prompt_T - 1) / r->prompt_T;
+    for (int k = 0, done = 0; k < np; k++) {
+        const int n = (T - done) / (np - k);
+        float *lg = !logits ? NULL : last_only ? (k == np - 1 ? logits : NULL) : logits + (size_t)done * (size_t)V;
+        if (!gpu_ink2_prompt(r->gpu, r->kv, p0 + done, n, emb_rows + (size_t)done * (size_t)H, lg, last_only)) {
+            if (!r->gpu_err) fprintf(stderr, "error: inkling2_loop: the prompt at positions %d..%d failed on the device\n",
+                                     p0 + done, p0 + done + n - 1);
+            r->gpu_err = true;
+            return -1;
+        }
+        if (n < r->min_piece) r->min_piece = n;
+        done += n;
+    }
+    r->post_dev_newer = true;
+    r->last_was_step = true;   // a chunk the device took: its histories are the newer
+    r->n_prompt++;
     return 0;
 }
 static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
@@ -994,11 +1030,14 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     const bool step_req = !(stv && !strcmp(stv, "1"));
     // R4.48.47 stage A (condition 2): the resident prompt's request, in the key beside the step's, read on its own
     const bool prompt_req = prompt_dev_requested();
-    char key[1232];
-    snprintf(key, sizeof key, "%s|%llu|%llu|%lld|moe %d|%s|c %d|b %d|slots %d|pf %s|ne %s|cap %s|na %s|nb %s|st %d|pd %d|pt %d",
+    // its TEST-ONLY head pieces and poison, read when the program is set: in the key too, so a test's variants never
+    // share a program
+    const char *phv = getenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_HEAD_COLS"), *ppv = getenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_POISON");
+    char key[1280];
+    snprintf(key, sizeof key, "%s|%llu|%llu|%lld|moe %d|%s|c %d|b %d|slots %d|pf %s|ne %s|cap %s|na %s|nb %s|st %d|pd %d|pt %d|ph %s|pp %s",
              m->path, (unsigned long long)fsize, (unsigned long long)fino, (long long)fmt, p->cpu_moe ? 1 : 0, dev,
              m->n_ctx, m->n_batch, n_slots, pf ? pf : "", ne ? ne : "", capv ? capv : "", nav ? nav : "", nbv ? nbv : "",
-             step_req ? 1 : 0, prompt_req ? 1 : 0, prompt_t_cap());
+             step_req ? 1 : 0, prompt_req ? 1 : 0, prompt_t_cap(), phv ? phv : "", ppv ? ppv : "");
     pthread_mutex_lock(&g_share_mu);
     ink2_share *sh = NULL;
     for (ink2_share *q = g_shares; q; q = q->next)
@@ -1052,7 +1091,8 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     }
     // the instance's own device functions, read-only, in place before any of its views is marked: a forward reads
     // them through its own views and cache only, so no other instance's bind writes what it reads
-    static const ink2_dev_ops ops = { dev_lin_scaled, dev_experts, dev_attn, dev_block, dev_msg, dev_moe, dev_step };
+    static const ink2_dev_ops ops = { dev_lin_scaled, dev_experts, dev_attn, dev_block, dev_msg, dev_moe, dev_step,
+                                      dev_prompt };
     r->hdr.ops = &ops;
     if (!dev_mark(r)) {
         pthread_mutex_unlock(&g_share_mu);
@@ -1135,7 +1175,7 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
         gpu_ink2_step_plan gp;
         const size_t one = (size_t)(r->s.conv_k - 1) * (size_t)r->s.hidden;
         r->post_stage = malloc(sizeof(float) * one * 2 * (size_t)r->s.n_app);
-        r->step_on = ga && r->post_stage && step_plan_make(r, sh->step_base, &gp, ga) && gpu_ink2_step_set(r->gpu, &gp) &&
+        r->step_on = ga && r->post_stage && step_plan_make(r, sh->step_base, &gp, ga, STEP_DECODE) && gpu_ink2_step_set(r->gpu, &gp) &&
                      gpu_ink2_kv_post_init(r->kv, r->s.hidden, r->s.conv_k - 1);
         free(ga);
         if (!r->step_on) { free(r->post_stage); r->post_stage = NULL; }
@@ -1144,6 +1184,27 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
         r->n_step_try = 0;
         const char *sf = getenv("RUNNER_INKLING2_CUDA_TEST_STEP_FAIL");
         r->step_fail_at = sf && *sf ? atol(sf) : -1;
+    }
+    // R4.48.47 stage A: the resident prompt, when the fit chose a width for it and every op of the chain is this
+    // instance's on the device; the post convolutions' copies are set up here when no decode step did it
+    r->prompt_on = false;
+    r->n_prompt = 0;
+    r->min_piece = INT_MAX;
+    if (prompt_req && sh->prompt_T > 0 && sh->step_base >= 0 && r->kv && r->block_on && r->msg_on && r->route_on &&
+        r->exp_on) {
+        gpu_ink2_step_app *ga = malloc(sizeof *ga * (size_t)r->s.n_app);
+        gpu_ink2_step_plan gp;
+        bool ok = ga && step_plan_make(r, sh->step_base, &gp, ga, STEP_PROMPT) && gpu_ink2_prompt_set(r->gpu, &gp, sh->prompt_T);
+        if (ok && !r->step_on) {
+            const size_t one = (size_t)(r->s.conv_k - 1) * (size_t)r->s.hidden;
+            r->post_stage = malloc(sizeof(float) * one * 2 * (size_t)r->s.n_app);
+            ok = r->post_stage && gpu_ink2_kv_post_init(r->kv, r->s.hidden, r->s.conv_k - 1);
+            if (!ok) { free(r->post_stage); r->post_stage = NULL; }
+            r->post_dev_newer = false;
+        }
+        free(ga);
+        r->prompt_on = ok;
+        r->prompt_T = ok ? sh->prompt_T : 0;
     }
     char hosted[320] = "";
     if (sh->host_n > 0) {   // R4.48.37: say which weights the device does not hold
@@ -1506,7 +1567,8 @@ float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos,
                                                  (const int *)(tokens + done), chunk_out, chunk_flags,
                                                  NULL, NULL);   // int32_t is int on every target Runner builds for
         // D1d.3b: a chunk the step did not take ran on the host's post-convolution histories: the device copies follow
-        if (st == INK2_OK && r->step_on && !r->gpu_err && !r->last_was_step && !post_sync(r, 1)) r->gpu_err = true;
+        if (st == INK2_OK && (r->step_on || r->prompt_on) && !r->gpu_err && !r->last_was_step && !post_sync(r, 1))
+            r->gpu_err = true;
         if (st == INK2_OK && r->gpu_err) {   // on the flag alone: it does not depend on r->gpu
             ink2_set_tpool(prev_tp);
             fprintf(stderr, "error: inkling2_loop: the forward at position %d failed on the device\n", pos + done);
@@ -1920,6 +1982,38 @@ bool model_inkling2_cuda_step_bytes(const model_t *m, size_t out[5]) {
     out[3] = dev_alloc_bytes(gpu_ink2_kv_post_bytes(r->kv));
     out[4] = same;
     return true;
+}
+long model_inkling2_cuda_prompt_calls(const model_t *m) {
+    const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
+    return r && r->prompt_on ? r->n_prompt : -1;
+}
+int model_inkling2_cuda_prompt_width(const model_t *m) {
+    const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
+    return r && r->prompt_on ? r->prompt_T : 0;
+}
+int model_inkling2_cuda_prompt_min_piece(const model_t *m) {
+    const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
+    return r ? r->min_piece : 0;
+}
+bool model_inkling2_cuda_prompt_bytes(const model_t *m, size_t out[2]) {
+    const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
+    if (!r || !r->prompt_on || !r->share || r->share->step_base < 0 || !out) return false;
+    out[0] = r->share->prompt_b;
+    size_t got[4], real = 0;
+    const int na = gpu_ink2_test_prompt_allocs(r->gpu, got);
+    for (int k = 0; k < na; k++) real += dev_alloc_bytes(got[k]);
+    if (!r->step_on) {   // the step's small tensors and this slot's post convolutions' copies, which the prompt set up
+        ink2_step_app *apps = calloc((size_t)r->s.n_app, sizeof *apps);
+        ink2_step_plan P = { 0 };
+        P.app = apps;
+        const int ns = apps && ink2_step_plan_build(&r->s, &r->w, &P) == INK2_OK ? step_smalls(r, &P, NULL, NULL) : -1;
+        free(apps);
+        if (ns <= 0) return false;
+        for (int k = 0; k < ns; k++) real += dev_alloc_bytes(gpu_ink2_test_tensor_bytes(r->share->gpu, r->share->step_base + k));
+        real += dev_alloc_bytes(gpu_ink2_kv_post_bytes(r->kv));
+    }
+    out[1] = real;
+    return na > 0;
 }
 // TEST-ONLY (R4.48.45): the fit's buffers term for the loaded handle's reservations (out[0], the fit's own
 // function) and what the driver takes for them (out[1]: each buffer through dev_alloc_bytes, as the weights)

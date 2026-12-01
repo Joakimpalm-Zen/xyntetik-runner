@@ -958,6 +958,20 @@ void       gpu_ink2_test_step_stats(gpu_ink2 *h, long out[3]);
 bool       gpu_ink2_prompt_ok(const gpu_ink2 *h);   // the kernels and the driver's 2-D copy the program takes
 int        gpu_ink2_prompt_sizes(const gpu_ink2 *h, const gpu_ink2_step_app *app, int n_app, int loop_start, int H, int V,
                                  int Tp, size_t out[4]);
+// the handle's resident prompt program at width Tp (once a handle; a second call with the same shape and width is a
+// yes): the walk's lists, the regions ink2_prompt_layout_of names. False: a kernel or a driver entry the module
+// lacks, a buffer the fit charges too short for Tp, or a device failure (the prompt then keeps today's route).
+bool       gpu_ink2_prompt_set(gpu_ink2 *h, const gpu_ink2_step_plan *plan, int Tp);
+// T positions (2 <= T <= Tp) from p0 on the device, the handle's lock held throughout: emb_rows [T][H] (the tokens'
+// embedding rows, dequantized on the host as the engine does) up, the positions up; logits NULL (no head), or the
+// last row's [V] (last_only), or every row's [T][V], down. kv: the instance's rings and its post convolutions' copies
+// (gpu_ink2_kv_post_init), current on entry and newer than the host's after.
+bool       gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *emb_rows, float *logits,
+                           int last_only);
+// TEST-ONLY: the program's allocations as made (count, sizes); out[0] the calls, out[1] the reads' 2-D copies, out[2]
+// the host transfers inside the applications' loop (the bar: 0)
+int        gpu_ink2_test_prompt_allocs(gpu_ink2 *h, size_t out[4]);
+void       gpu_ink2_test_prompt_stats(gpu_ink2 *h, long out[3]);
 void       gpu_ink2_free(gpu_ink2 *h);
 
 #endif // RUNNER_GPU_H

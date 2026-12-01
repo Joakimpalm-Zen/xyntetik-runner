@@ -2392,6 +2392,26 @@ ink2_status ink2_forward_chunk_lora(const ink2_shape *s, const ink2_weights *w, 
                 return INK2_OK;
             }
         }
+        // R4.48.47 stage A: a chunk of T > 1 positions whole on the device when the binder offers the resident prompt,
+        // on the step's conditions (the plain forward: no adapter, no test flag but INK2_LOGITS_LAST, no per-application
+        // outputs, no selection observer, no test bump); logits as the forward writes them (none, the last row, every row)
+        if (so && so->prompt && T > 1 && !lora && (flags & ~INK2_LOGITS_LAST) == 0 && !app_states && !app_sel &&
+            !ink2_sel_obs && !atomic_load_explicit(&ink2_test_chunk_bump_bits, memory_order_relaxed)) {
+            float *er = malloc(sizeof(float) * TH);
+            if (!er) return INK2_BAD_INPUT;
+            for (int t = 0; t < T; t++) {
+                if (emb->q) dequant_row(emb->qtype, (const unsigned char *)emb->q + (size_t)ids[t] * emb->q_row_bytes, er + (size_t)t * H, H);
+                else memcpy(er + (size_t)t * H, emb->data + (size_t)ids[t] * H, sizeof(float) * H);
+            }
+            const int last = (flags & INK2_LOGITS_LAST) != 0;
+            const int rc = so->prompt(c->dev, p0, T, er, logits, last);
+            free(er);
+            if (rc <= 0) {
+                if (rc < 0 && logits) for (size_t i = 0; i < (size_t)(last ? 1 : T) * s->vocab_used; i++) logits[i] = NAN;
+                else if (rc == 0) for (int a = 0; a < s->n_app; a++) c->n_past[a] = p0 + T;
+                return INK2_OK;
+            }
+        }
         // the forward below runs on the host's state: the binder brings its copies there first (p0 -1: prepare only)
         if (so && so->step && so->step(c->dev, -1, NULL, NULL) < 0) {
             if (logits) for (size_t i = 0; i < (size_t)((flags & INK2_LOGITS_LAST) ? 1 : T) * s->vocab_used; i++) logits[i] = NAN;
