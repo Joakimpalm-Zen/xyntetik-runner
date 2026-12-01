@@ -251,6 +251,8 @@ def main():
         "the server up at the end": sq["alive"] and sq["health"] == 200,
         "the second process was refused (out of memory)": sq["squeezer"]["refused_with"] == 2,
         "the second process got no memory back while Runner served": sq["squeezer_end"].get("given_later") == 0,
+        "the second process held the card through the whole scenario (its failsafe did not fire)":
+            sq["squeezer_end"].get("failsafe") is False,
         "Runner's device memory unchanged by serving": sq["runner_mib_after_scenario"] == sq["runner_mib_after_load"],
         "the same in the plain run": plain["runner_mib_after_scenario"] == plain["runner_mib_after_load"],
     }
