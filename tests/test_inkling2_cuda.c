@@ -1997,6 +1997,29 @@ int main(int argc, char **argv) {
             free(ra); free(rb); free(ro);
             drop(a); drop(b); drop(off);
         }
+        // R4.48.47 attention: the model's rows with the logits by query tiles equal the per-key kernels' (TEST-ONLY
+        // RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE=1), byte for byte, at -b 16 on both dense files: 24 and 40 positions (the
+        // tiny file's window of 8 wraps), the resident prompt on
+        {
+            int same = 0;
+            const long t0 = gpu_ink2_test_attn_tiles(NULL);
+            for (int f = 1; f <= 2; f++) {
+                model_t *tl = load_pd(argv[f], 16, true, NULL, NULL, NULL);
+                plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE", "1");
+                model_t *pk = load_pd(argv[f], 16, true, NULL, NULL, NULL);
+                plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE", "");
+                for (int len = 24; len <= 40; len += 16) {
+                    float *a = tl ? rows_n(tl, PROMPT_L, len) : NULL, *b = pk ? rows_n(pk, PROMPT_L, len) : NULL;
+                    same += a && b && !memcmp(a, b, sizeof(float) * (size_t)len * (size_t)tl->n_vocab);
+                    free(a); free(b);
+                }
+                drop(tl); drop(pk);
+            }
+            const long t1 = gpu_ink2_test_attn_tiles(NULL);
+            CHECK(same == 4 && t1 - t0 > 0, "(n) the attention logits by query tiles in the model: %d of 4 row sets (F32 and "
+                  "BF16 dense, 24 and 40 positions at -b 16) equal the per-key kernels' byte for byte (want 4); %ld tiled "
+                  "launches (want > 0)", same, t1 - t0);
+        }
         // a failed device message step (TEST-ONLY RUNNER_INKLING2_CUDA_TEST_MSG_FAIL=0: the first) refuses that forward
         // and the next, as a failed product does
         plat_setenv("RUNNER_INKLING2_CUDA_TEST_MSG_FAIL", "0");
