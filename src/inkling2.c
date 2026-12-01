@@ -593,6 +593,11 @@ static void ink2_lin_rows(const ink2_tensor *W, int n_out, int n_in, int T, cons
 }
 // The softcap, tanh(v / cap) * cap: a true division by the float cap (torch's tensor / scalar), then the product
 static inline float ink2_softcap(float v, float cap) { return p_tanhf(v / cap) * cap; }
+typedef struct { float *x; float cap; } ink2_softcap_ctx;
+static void ink2_softcap_range(void *c_, int64_t i0, int64_t i1) {
+    const ink2_softcap_ctx *c = c_;
+    for (int64_t i = i0; i < i1; i++) c->x[i] = ink2_softcap(c->x[i], c->cap);
+}
 // torch.sigmoid as 1 / (1 + exp(-x)), with the portable exp
 static inline float ink2_sigmoid(float x) { return 1.0f / (1.0f + p_expf(-x)); }
 
@@ -1833,7 +1838,10 @@ ink2_status ink2_head(const ink2_shape *s, const ink2_weights *w, int T, const f
     if (wo->q) {   // the fast route: the head's rows as a view, then the softcap
         atomic_fetch_add_explicit(&ink2_head_rows_count, (long)T, memory_order_relaxed);
         ink2_lin(wo, 0, V, H, T, x, (size_t)H, logits, (size_t)V, 1.0f);
-        for (size_t i = 0; i < (size_t)T * V; i++) logits[i] = ink2_softcap(logits[i], s->final_cap);
+        // R4.48.47.3 (c): the softcap elementwise on the pool. Each logit is its own p_tanhf, so any split gives the
+        // same bits; on one thread it held the token boundary (200,058 a decode token)
+        ink2_softcap_ctx sc = { logits, s->final_cap };
+        ink2_par((int64_t)T * V, 16, ink2_softcap_range, &sc);
         return INK2_OK;
     }
     if (!wo->data) return INK2_NO_TENSOR;
