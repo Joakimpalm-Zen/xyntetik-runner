@@ -2800,6 +2800,65 @@ int main(int argc, char **argv) {
         }
 #undef RNDU
     }
+    // R4.48.47.4 (n4), red first: the IQ4_NL expert tile (k_mvsegt_iq4_nl) against the decode body (k_mvseg_iq4_nl),
+    // every output bit for bit (gpu_ink2_test_segt: the tile over the tables' tiles, the body one launch a column). At
+    // Inkling's two stack shapes, gate_up 2304 -> 2304 (72 blocks of 32 a row) and down 1152 -> 2304 (36 blocks: a
+    // second pass of 4 blocks over 32 lanes); seven experts of 1, 2, 15, 16, 17, 31 and 32 columns (1 to 32, the tiles'
+    // tails at 15, 17 and 31); hard inputs: nibbles 0 and 15 everywhere, all-zero blocks, f16 scales +-65504, the
+    // smallest and largest subnormals, +-0; columns of zeros, of -0.0, of huge (1e18) and subnormal values. And a
+    // scaled IQ4_NL stack never tiles: it keeps the per-column body (k_mvseg_iq4_nl_s), as today.
+    {
+        static const struct { int n_in, n_out; } sh[] = { { 2304, 2304 }, { 1152, 2304 } };
+        static const int cnt[7] = { 1, 2, 15, 16, 17, 31, 32 };
+        static const unsigned short dsc[] = { 0x7BFF, 0xFBFF, 0x0001, 0x03FF, 0x0000, 0x8000, 0x3C00, 0x2E66 };
+        const int E = 7, ncol = 114;
+        uint32_t seed = 4747u;
+#define RNDU() (seed = seed * 1664525u + 1013904223u, seed >> 8)
+        for (size_t k = 0; k < sizeof sh / sizeof *sh; k++) {
+            const int n_in = sh[k].n_in, n_out = sh[k].n_out, nb = n_in / 32;
+            const size_t rb = (size_t)nb * 18, wn = (size_t)E * n_out * rb, yn = (size_t)ncol * n_out;
+            unsigned char *w = malloc(wn);
+            float *x = malloc(sizeof(float) * (size_t)ncol * n_in), *yt = malloc(sizeof(float) * yn);
+            float *yr = malloc(sizeof(float) * yn);
+            if (!w || !x || !yt || !yr) { CHECK(0, "(n4) out of memory"); free(w); free(x); free(yt); free(yr); break; }
+            for (size_t i = 0; i < wn; i++) w[i] = (unsigned char)RNDU();
+            for (int e = 0; e < E; e++)
+                for (int r = 0; r < n_out; r++)
+                    for (int b = 0; b < nb; b++) {
+                        unsigned char *blk = w + ((size_t)e * n_out + r) * rb + (size_t)b * 18;
+                        const int rk = (r + 5 * e + b) % 9;
+                        if (rk == 0) memset(blk + 2, 0x00, 16);   // nibble 0
+                        if (rk == 1) memset(blk + 2, 0xFF, 16);   // nibble 15
+                        if (rk == 2) memset(blk, 0, 18);          // an all-zero block
+                        if (rk >= 3) {                            // a scale from the hard list, or an ordinary one
+                            const unsigned short d = rk < 3 + (int)(sizeof dsc / sizeof *dsc) - 2 ? dsc[(rk - 3 + e) % 8]
+                                                                                              : (unsigned short)(0x2000 + RNDU() % 0x1800);
+                            blk[0] = (unsigned char)(d & 0xFF); blk[1] = (unsigned char)(d >> 8);
+                        }
+                    }
+            for (int c = 0; c < ncol; c++)
+                for (int i = 0; i < n_in; i++) {
+                    float v = (float)((int)(RNDU() % 2001u) - 1000) / 250.0f;
+                    if (c % 9 == 1) v = 0.0f;
+                    if (c % 9 == 2) v = -0.0f;
+                    if (c % 9 == 3) v = (i % 3 == 0) ? 1e18f * v : (i % 3 == 1 ? 1.0e-39f * v : v);
+                    x[(size_t)c * n_in + i] = v;
+                }
+            gpu_ink2 *h = gpu_ink2_bind();
+            const bool ran = h && gpu_ink2_test_segt(h, T_IQ4_NL, w, n_in, n_out, E, NULL, cnt, x, yt, yr, NULL);
+            long nd = 0;
+            for (size_t i = 0; ran && i < yn; i++) nd += memcmp(yt + i, yr + i, 4) != 0;
+            CHECK(ran && nd == 0, "(n4) the IQ4_NL tile at %d -> %d (%d blocks of 32 a row), 114 columns in 7 experts of 1 "
+                  "to 32: %s; %ld of %zu outputs differ in their bits from the decode body's (want 0)", n_in, n_out, nb,
+                  ran ? "ran" : "did NOT run", nd, yn);
+            CHECK(h && gpu_ink2_test_tiles(h, T_IQ4_NL, false) && !gpu_ink2_test_tiles(h, T_IQ4_NL, true),
+                  "(n4) an unscaled IQ4_NL stack tiles (%d, want 1); a scaled one keeps the per-column body (%d, want 0)",
+                  h ? gpu_ink2_test_tiles(h, T_IQ4_NL, false) : -1, h ? gpu_ink2_test_tiles(h, T_IQ4_NL, true) : -1);
+            gpu_ink2_free(h);
+            free(w); free(x); free(yt); free(yr);
+        }
+#undef RNDU
+    }
     // R4.48.47 stage C (x2), red first: the IQ3_XXS expert tile (k_mvsegt_iq3_xxs) against the decode body
     // (k_mvseg_iq3_xxs, one launch a column), every output bit for bit. Inkling's gate_up shape (2304 -> 2304), a
     // partial tile of rows (100), the staged chunks' tails (768: 3 superblocks; 2560: 10; 4096: 16); seven experts of

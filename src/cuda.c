@@ -12934,7 +12934,8 @@ bool gpu_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
 // ================================================================ R4.48.9: Inkling 2 Mini's weights on the device
 // (gpu.h). The stored rows go up byte for byte; the primary context is retained for the handle's life.
 // scale_src (R4.48.47.3 (a1)): the host array the device factors were copied from, so a call can tell its own array
-typedef struct { CUdeviceptr rows, scale; size_t bytes; int n_scale; const float *scale_src; } ink2_dev_tensor;
+// alloc (R4.48.47.4, TEST-ONLY): the allocation when rows sits past its start (gpu_ink2_test_put_offset); 0: rows is it
+typedef struct { CUdeviceptr rows, scale; size_t bytes; int n_scale; const float *scale_src; CUdeviceptr alloc; } ink2_dev_tensor;
 struct gpu_ink2 {
     CUdevice dev; CUcontext ctx; ink2_dev_tensor *t; int n, cap; size_t bytes;
     CUmodule mod; CUfunction mv[KT_N];   // G2a: the batch-1 matvecs of the types Inkling's views take
@@ -12961,6 +12962,8 @@ struct gpu_ink2 {
     CUfunction mvsegt_nvfp4;   // R4.48.47 stage B: the re-blocked NVFP4 expert tile, the decode body's rows
     CUfunction mvseg_nvfp4_shipped;   // R4.48.33 TEST-ONLY: k_mvseg_nvfp4, the shipped decode body, for (ws)
     CUfunction mvsegt_iq3_xxs;   // R4.48.47 stage C (X2): the IQ3_XXS expert tile, the decode body's rows
+    CUfunction mvsegt_iq4_nl;    // R4.48.47.4: the IQ4_NL expert tile, the decode body's rows
+    int test_put_off;            // R4.48.47.4 TEST-ONLY: the next puts' rows this many bytes past their allocation
     CUdeviceptr test_segt_work;   // TEST-ONLY (X2): a device int the IQ3_XXS tile adds its computed columns to
     // R4.48.39 stage 2: a dense product's decode GEMV (k_gemv_*) and its width-classed twins (k_gemvb_*_x4 / x8 / x16,
     // every column the GEMV's bits), for the types that have them; the expert stacks keep mv / mvseg
@@ -13089,6 +13092,7 @@ gpu_ink2 *gpu_ink2_bind(void) {
     // shipped kernel stays in reach of the test that holds the two equal
     if (cu.ModuleGetFunction(&h->mvseg_nvfp4_shipped, h->mod, "k_mvseg_nvfp4") != 0) h->mvseg_nvfp4_shipped = NULL;
     if (cu.ModuleGetFunction(&h->mvsegt_iq3_xxs, h->mod, "k_mvsegt_iq3_xxs") != 0) h->mvsegt_iq3_xxs = NULL;
+    if (cu.ModuleGetFunction(&h->mvsegt_iq4_nl, h->mod, "k_mvsegt_iq4_nl") != 0) h->mvsegt_iq4_nl = NULL;
     if (cu.ModuleGetFunction(&h->f_msgnorm, h->mod, "k_ink2_msg_norm") != 0) h->f_msgnorm = NULL;
     if (cu.ModuleGetFunction(&h->f_msgcomb, h->mod, "k_ink2_msg_comb") != 0) h->f_msgcomb = NULL;
     if (cu.ModuleGetFunction(&h->f_ptanh, h->mod, "k_ink2_test_ptanh") != 0) h->f_ptanh = NULL;
@@ -13354,6 +13358,7 @@ static CUfunction ink2_segb_fn(const gpu_ink2 *h, int type) {
 // re-blocked tile (P1b's without it), IQ3_XXS the in-warp IQ tile (X2); NULL: the type's columns run one at a time
 static CUfunction ink2_segt_fn(const gpu_ink2 *h, int type) {
     if (type == T_NVFP4) return h->mvsegt_nvfp4 ? h->mvsegt_nvfp4 : h->mvsegb_nvfp4;
+    if (type == T_IQ4_NL) return h->mvsegt_iq4_nl;   // R4.48.47.4
     return type == T_IQ3_XXS ? h->mvsegt_iq3_xxs : NULL;
 }
 // R4.48.39 stage 2, experts (1): the tile for a stack with or without factors. Only NVFP4's tiles take them (the
@@ -13367,7 +13372,8 @@ static bool ink2_mvsegb(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
                         CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc) {
     // R4.48.47 stage B: an NVFP4 stack's tiles run the re-blocked tile, whose rows are the decode body's as these are
     // (the sized body only: the bounded launches, ink2_mvsegb_n, keep k_mvsegb_nvfp4_n)
-    if ((type == T_NVFP4 && h->mvsegt_nvfp4) || (type == T_IQ3_XXS && h->mvsegt_iq3_xxs))
+    if ((type == T_NVFP4 && h->mvsegt_nvfp4) || (type == T_IQ3_XXS && h->mvsegt_iq3_xxs) ||
+        (type == T_IQ4_NL && h->mvsegt_iq4_nl))
         return ink2_mvsegt(h, type, w, n_in, n_out, ntile, x, xcs, y, ycs, d_tiles, w_es, esc);
     const unsigned rpb = 8, block = 256;
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
@@ -13393,13 +13399,15 @@ static bool ink2_mvsegb(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
 // keeps INK2_MVB_MIN
 #define INK2_SEGT_MIN 2
 static int ink2_tile_min(const gpu_ink2 *h) {
-    return h->mvsegt_nvfp4 || h->mvsegt_iq3_xxs ? INK2_SEGT_MIN : INK2_MVB_MIN;   // stage C: the IQ3_XXS tile's as well
+    return h->mvsegt_nvfp4 || h->mvsegt_iq3_xxs || h->mvsegt_iq4_nl ? INK2_SEGT_MIN : INK2_MVB_MIN;   // stage C, R4.48.47.4
 }
 static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
                         CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc) {
-    const CUfunction f = type == T_NVFP4 ? h->mvsegt_nvfp4 : type == T_IQ3_XXS ? h->mvsegt_iq3_xxs : NULL;
+    const CUfunction f = type == T_NVFP4 ? h->mvsegt_nvfp4 : type == T_IQ3_XXS ? h->mvsegt_iq3_xxs
+                       : type == T_IQ4_NL ? h->mvsegt_iq4_nl : NULL;
     if (!f) return false;
-    const unsigned rpb = type == T_NVFP4 ? INK2_SEGT_ROWS : INK2_SEGT_IQ_ROWS, block = type == T_NVFP4 ? 128 : 512;
+    const bool nvt = type == T_NVFP4 || type == T_IQ4_NL;   // R4.48.47.4: the IQ4_NL tile takes NVFP4's frame
+    const unsigned rpb = nvt ? INK2_SEGT_ROWS : INK2_SEGT_IQ_ROWS, block = nvt ? 128 : 512;
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
     bool ok = true;
     h->n_mvb++;
@@ -13408,7 +13416,7 @@ static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
         void *pn[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &esc };
         void *pi[] = { &w, &x, &y, &a, &x, &d_tiles, &w_es, &xcs, &ycs, &k0, &h->test_segt_work };   // 0 but in a test
         ok = cu.LaunchKernel(f, ((unsigned)n_out + rpb - 1) / rpb, g, 1, block, 1, 1, 0, NULL,
-                             type == T_NVFP4 ? pn : pi, NULL) == 0;
+                             nvt ? pn : pi, NULL) == 0;
     }
     return ok;
 }
@@ -13985,10 +13993,32 @@ bool gpu_ink2_test_seg_misaligned(gpu_ink2 *h, const void *w, int n_in, int n_ou
     free(ex);
     return ok;
 }
+// TEST-ONLY (R4.48.47.4): whether the sized expert body tiles a stack of this type, with or without per-expert factors
+// R4.48.47.4 (gpu.h): whether device tensor i's rows start at an even address. Every device read of an IQ4_NL block
+// (the decode body's, the tile's, the dense product's) takes the block's f16 scale as one 2-byte load, so an IQ4_NL
+// tensor is only read on the device from an even address (cuMemAlloc's are; its rows and expert stride are multiples
+// of the 18-byte block, so even too)
+bool gpu_ink2_even(const gpu_ink2 *h, int i) {
+    return h && i >= 0 && i < h->n && h->t[i].rows && h->t[i].rows % 2 == 0;   // a released tensor (0) is not
+}
+// R4.48.47.4 (gpu.h): device tensor i's memory released at load (an IQ4_NL tensor at an odd address, which no kernel
+// may read): its index stays, holding nothing
+void gpu_ink2_release_view(gpu_ink2 *h, int i) {
+    if (!h || i < 0 || i >= h->n || !h->t[i].rows || cu.CtxSetCurrent(h->ctx) != 0) return;
+    cu.MemFree(h->t[i].alloc ? h->t[i].alloc : h->t[i].rows);
+    if (h->t[i].scale) cu.MemFree(h->t[i].scale);
+    h->t[i].rows = h->t[i].alloc = h->t[i].scale = 0;
+    h->t[i].bytes = 0;
+}
+// TEST-ONLY (R4.48.47.4): the next puts' rows off bytes past their allocation's start (0: at it)
+void gpu_ink2_test_put_offset(gpu_ink2 *h, int off) { if (h) h->test_put_off = off; }
+bool gpu_ink2_test_tiles(const gpu_ink2 *h, int type, bool scaled) {
+    return h && type >= 0 && type < KT_N && ink2_segt_fn_f(h, type, scaled) != NULL;
+}
 bool gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_out, int E, const float *esc,
                         const int *cnt, const float *x, float *y_tile, float *y_ref, long *tile_cols) {
-    const int bk = type == T_NVFP4 ? 64 : 256;
-    const CUfunction tf = !h ? NULL : type == T_NVFP4 ? h->mvsegt_nvfp4 : type == T_IQ3_XXS ? h->mvsegt_iq3_xxs : NULL;
+    const int bk = type == T_NVFP4 ? 64 : type == T_IQ4_NL ? 32 : 256;
+    const CUfunction tf = !h ? NULL : ink2_segt_fn_f(h, type, esc != NULL);   // R4.48.47.4: the sized body's tile
     if (!tf || !h->mvseg[type] || (esc && type != T_NVFP4) || n_in <= 0 || n_in % bk || n_out <= 0 || E <= 0 || !w ||
         !cnt || !x || !y_tile || !y_ref)
         return false;
@@ -13999,7 +14029,7 @@ bool gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_ou
         ntile += (cnt[e] + 15) / 16;
     }
     if (ncol <= 0) return false;
-    const size_t rb = (size_t)n_in / (size_t)bk * (type == T_NVFP4 ? 36 : 98), wn = (size_t)E * n_out * rb;
+    const size_t rb = (size_t)n_in / (size_t)bk * (type == T_NVFP4 ? 36 : type == T_IQ4_NL ? 18 : 98), wn = (size_t)E * n_out * rb;
     const size_t fb = sizeof(float), fi = sizeof(int);
     int *ex = malloc(fi * (size_t)ncol), *tl = malloc(fi * 3 * (size_t)ntile);
     if (!ex || !tl) { free(ex); free(tl); return false; }
@@ -15354,13 +15384,16 @@ int gpu_ink2_put(gpu_ink2 *h, const void *rows, size_t bytes, const float *scale
         h->t = nt;
         h->cap = cap;
     }
-    ink2_dev_tensor d = { 0, 0, bytes, n_scale, n_scale ? scale : NULL };
-    if (cu.MemAlloc(&d.rows, bytes) != 0) return -1;
-    if (cu.MemcpyHtoD(d.rows, rows, bytes) != 0) { cu.MemFree(d.rows); return -1; }
+    ink2_dev_tensor d = { 0, 0, bytes, n_scale, n_scale ? scale : NULL, 0 };
+    if (h->test_put_off) {   // TEST-ONLY: the rows test_put_off bytes past the allocation's start
+        if (cu.MemAlloc(&d.alloc, bytes + 4) != 0) return -1;
+        d.rows = d.alloc + (CUdeviceptr)h->test_put_off;
+    } else if (cu.MemAlloc(&d.rows, bytes) != 0) return -1;
+    if (cu.MemcpyHtoD(d.rows, rows, bytes) != 0) { cu.MemFree(d.alloc ? d.alloc : d.rows); return -1; }
     if (n_scale) {
         const size_t sb = sizeof(float) * (size_t)n_scale;
-        if (cu.MemAlloc(&d.scale, sb) != 0) { cu.MemFree(d.rows); return -1; }
-        if (cu.MemcpyHtoD(d.scale, scale, sb) != 0) { cu.MemFree(d.scale); cu.MemFree(d.rows); return -1; }
+        if (cu.MemAlloc(&d.scale, sb) != 0) { cu.MemFree(d.alloc ? d.alloc : d.rows); return -1; }
+        if (cu.MemcpyHtoD(d.scale, scale, sb) != 0) { cu.MemFree(d.scale); cu.MemFree(d.alloc ? d.alloc : d.rows); return -1; }
     }
     h->t[h->n] = d;
     h->bytes += bytes + sizeof(float) * (size_t)n_scale;
@@ -15426,7 +15459,7 @@ void gpu_ink2_free(gpu_ink2 *h) {
         ink2_step_free(h);   // D1d.3b: the resident step's program
         ink2_prompt_free(h);   // R4.48.47 stage A: the resident prompt's
         for (int i = 0; i < h->n; i++) {
-            cu.MemFree(h->t[i].rows);
+            if (h->t[i].rows) cu.MemFree(h->t[i].alloc ? h->t[i].alloc : h->t[i].rows);
             if (h->t[i].scale) cu.MemFree(h->t[i].scale);
         }
         if (h->dx) cu.MemFree(h->dx);
