@@ -410,7 +410,10 @@ Around the matvec:
     of `k_mv_q5_0`, a lane a 32-value block). No kernel of either type takes
     factors, so a scaled Q4_K or Q5_0 stack stays on the host. A dense Q5_0
     product runs `k_mv_q5_0` a column at a time; a dense Q4_K product keeps
-    its GEMV and twins.
+    its GEMV and twins. Measured on the same 16 GB card, decoding a community
+    IQ3_M file: `k_mvseg_q4_K` 384 GB/s and `k_mvseg_q5_0` 253 GB/s. With
+    every weight of that file on the device at 49152, decode is 1.54x main's
+    (34.25 against 22.26 tok/s).
   - **Measured** on a 16 GB sm_120 desktop card, decoding a re-rounded
     community file at 64K (5 paired runs): `k_mvseg_iq3_xxs_s` 195 GB/s,
     `k_mvseg_iq3_s_s` 201, `k_mvseg_iq4_xs` 331 and `k_mvseg_iq4_nl` 152,
