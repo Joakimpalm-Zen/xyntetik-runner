@@ -13338,6 +13338,8 @@ static CUfunction ink2_segt_fn(const gpu_ink2 *h, int type) {
 static CUfunction ink2_segt_fn_f(const gpu_ink2 *h, int type, bool scaled) {
     return scaled && type != T_NVFP4 ? NULL : ink2_segt_fn(h, type);
 }
+// R4.48.33 stage 2: the A' expert tile's rows a 256-thread block: 8 warps of NVA2_TR (4) rows (kernels.cu)
+#define INK2_A2_TILE_ROWS 32
 static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
                         CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc);
 static bool ink2_mvsegb(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int ntile, CUdeviceptr x, int xcs,
@@ -13346,7 +13348,7 @@ static bool ink2_mvsegb(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
     // (the sized body only: the bounded launches, ink2_mvsegb_n, keep k_mvsegb_nvfp4_n)
     if ((type == T_NVFP4 && h->mvsegt_nvfp4) || (type == T_IQ3_XXS && h->mvsegt_iq3_xxs))
         return ink2_mvsegt(h, type, w, n_in, n_out, ntile, x, xcs, y, ycs, d_tiles, w_es, esc);
-    const unsigned rpb = 8, block = 256;
+    const unsigned rpb = INK2_A2_TILE_ROWS, block = 256;   // R4.48.33 stage 2: the A' tile (only NVFP4 reaches here)
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
     bool ok = true;
     h->n_mvb++;
@@ -13378,8 +13380,8 @@ static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
                         CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc) {
     const CUfunction f = type == T_NVFP4 ? h->mvsegt_nvfp4 : type == T_IQ3_XXS ? h->mvsegt_iq3_xxs : NULL;
     if (!f) return false;
-    // R4.48.33 stage 2: NVFP4's sized tile is the A' tile, a warp a row (8 rows a 256-thread block)
-    const unsigned rpb = type == T_NVFP4 ? 8 : INK2_SEGT_IQ_ROWS, block = type == T_NVFP4 ? 256 : 512;
+    // R4.48.33 stage 2: NVFP4's sized tile is the A' tile, 4 rows a warp (INK2_A2_TILE_ROWS a 256-thread block)
+    const unsigned rpb = type == T_NVFP4 ? INK2_A2_TILE_ROWS : INK2_SEGT_IQ_ROWS, block = type == T_NVFP4 ? 256 : 512;
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
     bool ok = true;
     h->n_mvb++;
@@ -13396,7 +13398,7 @@ static bool ink2_mvsegt(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_ou
 static bool ink2_mvsegb_n(gpu_ink2 *h, int type, CUdeviceptr w, int n_in, int n_out, int ntb, CUdeviceptr x, int xcs,
                           CUdeviceptr y, int ycs, CUdeviceptr d_tiles, uint64_t w_es, CUdeviceptr esc, CUdeviceptr knd) {
     if (type != T_NVFP4 || !h->mvsegb_nvfp4_n) return false;
-    const unsigned rpb = 8, block = 256;
+    const unsigned rpb = INK2_A2_TILE_ROWS, block = 256;   // R4.48.33 stage 2: the A' bounded tile
     mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out };
     bool ok = true;
     for (int k0 = 0; ok && k0 < ntb; k0 += 65535) {
