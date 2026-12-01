@@ -64,6 +64,7 @@ def good_args(tmp_path):
         binary=tmp_path / "runner",
         readme=write(
             tmp_path / "README.md",
+            "> **Published release: 1.2.0.**\n"
             "Version `1.2.0`\n"
             "./runner --version   # -> runner 1.2.0\n",
         ),
@@ -218,7 +219,8 @@ def test_release_check_accepts_consistent_artifacts(monkeypatch, tmp_path):
 def test_release_check_accepts_legacy_alpha_package_spelling(monkeypatch, tmp_path):
     args = good_args(tmp_path)
     args.tag = "v0.1.3-alpha"
-    write(args.readme, "Public alpha (`0.1.3-alpha`)\n"
+    write(args.readme, "> **Published release: 0.1.3-alpha.**\n"
+          "Public alpha (`0.1.3-alpha`)\n"
           "./runner --version   # -> runner 0.1.3-alpha\n")
     write(args.changelog, "## v0.1.3-alpha\n")
     write(args.build_info, "runner 0.1.3-alpha\ntag:        v0.1.3-alpha\n"
@@ -229,6 +231,23 @@ def test_release_check_accepts_legacy_alpha_package_spelling(monkeypatch, tmp_pa
     args.device_evidence = device_ledger(tmp_path, cuda_version="0.1.3-alpha")
     monkeypatch.setattr(check_release, "binary_version", lambda _: "runner 0.1.3-alpha")
     assert check_release.check(args)
+
+
+def test_release_check_requires_the_published_release_line(monkeypatch, tmp_path, capsys):
+    """R4.48.61: the README's "> **Published release: X.Y.Z.**" line is the eighth pin. It names the release being
+    tagged: the previous version there fails the check (the stale scan's forms never matched that line), and so
+    does a README without the line."""
+    monkeypatch.setattr(check_release, "binary_version", lambda _: "runner 1.2.0")
+    args = good_args(tmp_path)
+    write(args.readme, args.readme.read_text(encoding="utf-8").replace("Published release: 1.2.0.",
+                                                                        "Published release: 1.1.0."))
+    assert not check_release.check(args)
+    assert "Published release line does not name 1.2.0" in capsys.readouterr().err
+    args = good_args(tmp_path)
+    write(args.readme, "".join(line for line in args.readme.read_text(encoding="utf-8").splitlines(True)
+                               if "Published release" not in line))
+    assert not check_release.check(args)
+    assert "Published release line does not name 1.2.0" in capsys.readouterr().err
 
 
 def test_release_check_rejects_stale_readme(monkeypatch, tmp_path, capsys):
@@ -376,6 +395,7 @@ def test_release_check_accepts_the_1x_banner(monkeypatch, tmp_path, capsys):
     args = good_args(tmp_path)
     args.tag = "v1.0.0"
     write(args.readme,
+          "> **Published release: 1.0.0.**\n"
           "> **Version `1.0.0`.** See docs/versioning.md.\n"
           "./runner --version   # -> runner 1.0.0\n")
     write(args.changelog, "## v1.0.0\n")
@@ -551,6 +571,7 @@ def test_release_check_requires_readme_and_site_to_link_the_same_hf_repos(
     )
     args.readme = write(
         tmp_path / "README.md",
+        "> **Published release: 1.2.0.**\n"
         "Version `1.2.0`\n"
         "./runner --version   # -> runner 1.2.0\n"
         "https://huggingface.co/Joakimpalm-Zen/Only-In-README\n"
@@ -582,6 +603,7 @@ def test_release_check_parity_sees_dataset_links_too(monkeypatch, tmp_path, caps
     )
     args.readme = write(
         tmp_path / "README.md",
+        "> **Published release: 1.2.0.**\n"
         "Version `1.2.0`\n"
         "./runner --version   # -> runner 1.2.0\n"
         "https://huggingface.co/datasets/Joakimpalm-Zen/Only-In-README-report\n"
