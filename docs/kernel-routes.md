@@ -452,7 +452,7 @@ Around the matvec:
   router, quantized loop gates and NVFP4 or BF16 expert stacks. The fit
   includes its buffers only when the program can run and the test requests it.
   - Among the validated files, only whole UD-Q8_K_XL on a 24 GB or larger
-    card changes route. On a 24 GB slice with release-pin build `a8434611`,
+    card changes route. On a 24 GB slice with the 1.23.0 release pin `53d050a5` (binary sha256 `a8434611...`, the build named in the 1.23.0 release notes),
     the step added 5.469 ms/token at 4K and 5.290 at 64K. Per-op lowered
     median decode time by 12.5% and 11.8% respectively. With this change's
     build, the step added a paired median 5.912 ms/token at 64K and
