@@ -9913,9 +9913,11 @@ extern "C" __global__ void __launch_bounds__(INK2_DC_T, 1) k_ink2_attn_dcore(con
 //   the ring: at most a window plus 15 keys, or the call's keys): the same logits again, e = expf(logit - max) (the
 //   pair's value), zero outside the row's range; each row's 32-key chunks counted from ITS OWN lo (the pair's
 //   r = key - lo), so a chunk may span two tiles: e is kept for three tiles (es4[t % 3]), and tile t - 1's chunks
-//   are summed while tile t's logits are computed. A chunk is summed by the pair's own shuffle tree (__shfl_down
-//   from 16 across a warp, lane x holding the chunk's key x, zero past the row's last key), a warp's 6 rows'
-//   trees interleaved, and added to the row's sum in ascending order; each
+//   are summed while tile t's logits are computed. A chunk is summed by the pair's own tree: by the shuffles
+//   (__shfl_down from 16 across a warp, lane x holding the chunk's key x, zero past the row's last key), a warp's 6
+//   rows' trees interleaved; or, when every chunk a warp takes is a whole tile (a full layer's rows), by one lane a
+//   row in registers in the same tree (lane 0's value: t16[x] = e[x] + e[x + 16], then t8, t4, t2). The chunk's
+//   sum is added to the row's sum in ascending order; each
 //   (row, dimension)'s fmaf chain runs over the row's keys ascending, a key outside the row's range skipped (not
 //   added as a zero); one division by (sum + expf(sink - max)).
 // Bits: tests/test_inkling2_cuda.c (pc): the reference kernel against these, float32 and q8, full and sliding calls,
@@ -10143,13 +10145,45 @@ __device__ __forceinline__ void ink2_pc_trees(const float *ec, const float *ep, 
                                               const int prw[6], float &sum) {
     const int tend = jt + INK2_PK - 1;
     for (;;) {
-        bool take[6], any = false;
+        bool take[6], any = false, whole = true;
 #pragma unroll
         for (int rr = 0; rr < 6; rr++) {
             take[rr] = ncs[rr] <= prw[rr] && (ncs[rr] + 31 <= tend || prw[rr] <= tend);
             any |= take[rr];
+            whole &= !take[rr] || (ncs[rr] == jt && prw[rr] >= tend);
         }
         if (!any) break;
+        if (whole) {
+            // every chunk taken is this tile's 32 keys whole (a full layer's rows): lane rr < 6 forms row 6 w + rr's
+            // tree in registers from 8 float4, the same tree the shuffles form (lane 0's value of __shfl_down from 16)
+            if (lane < 6) {
+                bool tk = false;
+#pragma unroll
+                for (int rr = 0; rr < 6; rr++) tk |= rr == lane && take[rr];
+                if (tk) {
+                    const int row = 6 * w + lane;
+                    float e[32];
+#pragma unroll
+                    for (int u = 0; u < 8; u++) {
+                        const float4 v = ((const float4 *)ec)[u * INK2_PR + row];
+                        e[4 * u] = v.x; e[4 * u + 1] = v.y; e[4 * u + 2] = v.z; e[4 * u + 3] = v.w;
+                    }
+                    float t16[16], t8[8], t4[4], t2[2];
+#pragma unroll
+                    for (int x = 0; x < 16; x++) t16[x] = e[x] + e[x + 16];
+#pragma unroll
+                    for (int x = 0; x < 8; x++) t8[x] = t16[x] + t16[x + 8];
+#pragma unroll
+                    for (int x = 0; x < 4; x++) t4[x] = t8[x] + t8[x + 4];
+#pragma unroll
+                    for (int x = 0; x < 2; x++) t2[x] = t4[x] + t4[x + 2];
+                    sum += t2[0] + t2[1];
+                }
+            }
+#pragma unroll
+            for (int rr = 0; rr < 6; rr++) if (take[rr]) ncs[rr] += 32;
+            continue;
+        }
         float cs[6];
 #pragma unroll
         for (int rr = 0; rr < 6; rr++) {
