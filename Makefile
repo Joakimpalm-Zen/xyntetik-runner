@@ -5110,6 +5110,7 @@ ROOT_PYTEST_TESTS = \
 #   tests/test_deepseek2.py      test-deepseek2
 #   tests/test_inkling2_decode_core.py test-cuda-ink2-decode-core (a CUDA host's, scripts/cuda-gate.sh)
 #   tests/test_inkling2_logits_rung.py test-cuda-ink2-logits-rung (a CUDA host's, scripts/cuda-gate.sh)
+#   tests/test_inkling2_prompt_core.py test-cuda-ink2-prompt-core (a CUDA host's, scripts/cuda-gate.sh)
 #   tests/test_moe.py            test-moe / test-cuda-gated
 #   tests/test_prune_experts.py  test-prune-experts
 #   tests/test_weight_io_bench.py test-weight-io-bench
@@ -5118,6 +5119,7 @@ ROOT_PYTEST_EXCLUDE = \
     tests/test_deepseek2.py \
     tests/test_inkling2_decode_core.py \
     tests/test_inkling2_logits_rung.py \
+    tests/test_inkling2_prompt_core.py \
     tests/test_moe.py \
     tests/test_prune_experts.py \
     tests/test_weight_io_bench.py
@@ -5565,6 +5567,15 @@ test-cuda-ink2-logits-rung: runner
 	@mkdir -p .build/ci
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/ink2-logits-rung.xml tests/test_inkling2_logits_rung.py
 	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' .build/ci/ink2-logits-rung.xml
+
+# R4.48.64.21: Inkling 2 Mini's prompt attention in two passes against the pair it replaced (TEST-ONLY
+# RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE=1): the CLI's rows byte for byte on the tiny inkling2_loop file written at
+# that attention shape (head_dim 128, 3 heads a K/V head), float32 and q8 rings, chunks of 8 and 64. No skip for want
+# of the device (scripts/cuda-gate.sh's ink2-prompt-core step).
+test-cuda-ink2-prompt-core: runner
+	@mkdir -p .build/ci
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/ink2-prompt-core.xml tests/test_inkling2_prompt_core.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' .build/ci/ink2-prompt-core.xml
 
 # The tests anchored outside this repository (R6.68.11): torch's float32
 # forward and autograd, transformers' activations, Hugging Face tokenizers,

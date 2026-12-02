@@ -1007,6 +1007,8 @@ void       gpu_ink2_test_prompt_stats(gpu_ink2 *h, long out[3]);
 long       gpu_ink2_test_attn_tiles(gpu_ink2 *h);
 // R4.48.64.20 (TEST-ONLY): the one-query cores by K/V head launched so far in this process (h unused)
 long       gpu_ink2_test_attn_dcores(gpu_ink2 *h);
+// R4.48.64.21 (TEST-ONLY): the two-pass prompt cores (T > 1) launched so far in this process (h unused)
+long       gpu_ink2_test_attn_pcores(gpu_ink2 *h);
 void       gpu_ink2_free(gpu_ink2 *h);
 
 #endif // RUNNER_GPU_H
