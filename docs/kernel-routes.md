@@ -454,20 +454,21 @@ Around the matvec:
   - Among the validated files, only whole UD-Q8_K_XL on a 24 GB or larger
     card changes route. On a 24 GB slice with release-pin build `a8434611`,
     the step added 5.469 ms/token at 4K and 5.290 at 64K. Per-op lowered
-    median decode time by 12.5% and 11.8% respectively. On b98 on a 16 GB
-    card, the step added a paired median 5.912 ms/token at 64K and 5.898
-    at 100K with `bd994d94`. Per-op won all 20 pairs across those reads.
+    median decode time by 12.5% and 11.8% respectively. With this change's
+    build, the step added a paired median 5.912 ms/token at 64K and
+    5.898 at 100K on an unpublished 12 GB test file with every expert
+    stack NVFP4, placed whole on a 16 GB card. Per-op won all 20 pairs
+    across those reads.
   - The earlier 11.5% throughput advantage for the resident step on a
-    24 GB slice preceded R4.48.47.3's per-op improvements. On the same
-    `diag-r48843-nvfp4.gguf` (fresh SHA256 prefix `2fd3a2c7`), an ABBA reread
-    at `1ed25b91` with `-c 4096 --kv q8` measured 38.945 ms/token with the
+    24 GB slice preceded R4.48.47.3's per-op improvements. The ABBA
+    reread used the same file with NVFP4 expert stacks and Q8_0 dense
+    tensors. The run at `1ed25b91` with `-c 4096 --kv q8` measured 38.945 ms/token with the
     step and 36.516 per-op on a 24 GB slice. The earlier medians were
     52.04 and 58.05 respectively, so the step gained 13.1 ms/token and
     per-op gained 21.5. The +2.43 ms/token step penalty has within-side
     spreads of 0.15 ms with the step and 2.11 ms per-op. The five paired
     penalties of +1.70, +3.62, +2.53, +3.19 and +1.56 ms/token carry more
-    weight than the median gap. Records are in `work/r486418-step/ROWS.tsv`
-    (SHA256 prefix `12239fb5`).
+    weight than the median gap. The paired read is recorded in R4.48.64.18.
 - **MoE families on the tensor cores (moe-tc) and grouped (moe-grouped).**
   qwen3moe and gpt-oss run their dense projections through the tensor-core
   GEMM (and TC2 on 8.0+), and qwen3moe's prefill groups a tile's columns by
