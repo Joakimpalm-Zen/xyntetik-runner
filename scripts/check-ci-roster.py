@@ -95,9 +95,75 @@ def main():
     if set(selected) != targets or len(selected) != len(targets):
         raise SystemExit("CI fuzz groups omit or duplicate a registered target")
     devices = device_roster(make, flat)
+    cuda_only = cuda_pytest_roster(make, flat)
     print(f"CI roster: {len(actual)} root test files, {len(targets)} fuzz targets, "
-          f"{devices} device targets accounted for")
+          f"{devices} device targets accounted for, {cuda_only} CUDA-only Inkling 2 pytest files in a CUDA gate step")
     return 0
+
+
+# R6.144: a CUDA-only pytest file skips itself on every host without the device, CPU CI included, so only a CUDA
+# gate step runs it; one in no step is run by nothing, and its failures go unseen (a stale session test lived for two
+# releases that way). The rule read from the source: a pytest.skip / pytest.mark.skipif / pytest.mark.skip call in
+# the file whose reason (any string in the call, a concatenation's parts included) names CUDA. Such a
+# tests/test_inkling2*.py file must be named in the recipe of a target scripts/cuda-gate.sh's DEVICE_STEPS runs,
+# with the Makefile's variables expanded. A skip made only through a helper defined in another module is not seen.
+CUDA_SKIP = re.compile(r"(?i)\bcuda\b")
+
+
+def skips_for_cuda(path):
+    """Whether the file's own pytest skip calls give a reason that names CUDA."""
+    import ast
+    try:
+        tree = ast.parse(path.read_text(), str(path))
+    except SyntaxError as e:
+        raise SystemExit(f"{path}: cannot be parsed for its skips: {e}")
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        name = []
+        while isinstance(f, ast.Attribute):
+            name.append(f.attr)
+            f = f.value
+        if isinstance(f, ast.Name):
+            name.append(f.id)
+        dotted = ".".join(reversed(name))
+        if dotted not in ("pytest.skip", "pytest.mark.skipif", "pytest.mark.skip"):
+            continue
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and CUDA_SKIP.search(sub.value):
+                return True
+    return False
+
+
+def make_expand(text, flat, depth=0):
+    """$(VAR) references expanded from the Makefile's plain assignments, recursively."""
+    if depth > 8:
+        return text
+    def value(m):
+        d = re.search(rf"^{re.escape(m[1])}\s*[:?+]?=\s*(.*)$", flat, re.M)
+        return make_expand(d[1], flat, depth + 1) if d else m[0]
+    return re.sub(r"\$\(([A-Za-z_][\w]*)\)", value, text)
+
+
+def cuda_pytest_roster(make, flat):
+    files = sorted(p for p in (ROOT / "tests").glob("test_inkling2*.py") if skips_for_cuda(p))
+    if not files:
+        return 0
+    gate = ROOT / "scripts/cuda-gate.sh"
+    steps = re.search(r'^DEVICE_STEPS="([^"]*)"', gate.read_text(), re.M) if gate.exists() else None
+    named = set()
+    for pair in (steps[1].split() if steps else []):
+        target = pair.split(":", 1)[1]
+        recipe = re.search(rf"^{re.escape(target)}:.*\n((?:\t.*\n)*)", make, re.M)
+        if recipe:
+            named |= set(re.findall(r"tests/test_[\w]+\.py", make_expand(recipe[1], flat)))
+    missing = [p.relative_to(ROOT).as_posix() for p in files if p.relative_to(ROOT).as_posix() not in named]
+    if missing:
+        raise SystemExit("CUDA-only pytest files (they skip without a CUDA device) that no step of "
+                         "scripts/cuda-gate.sh runs: " + ", ".join(missing) + " (name each in the recipe of a "
+                         "target in DEVICE_STEPS, such as test-cuda-ink2-pytest's INK2_CUDA_PYTEST)")
+    return len(files)
 
 
 def device_roster(make, flat):

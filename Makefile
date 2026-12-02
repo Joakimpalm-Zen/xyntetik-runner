@@ -5567,6 +5567,17 @@ test-cuda-gated: runner test.gguf
 	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' \
 	    --allow-skip 'CUDA runtime is available' .build/ci/cuda-gated.xml
 
+# R6.144 (b): the Inkling 2 pytest files that run only on a CUDA host (each skips itself without a device, so CPU CI
+# never runs them), as one gate step: device failures and their answers, the kept KV and its rings, the ladder, the
+# resident prompt, the IQ4_NL alignment. A skip for want of the device fails the step (scripts/cuda-gate.sh's
+# ink2-pytest step); about 50 s on a 16 GB card.
+INK2_CUDA_PYTEST = tests/test_inkling2_device_fail.py tests/test_inkling2_iq4nl_align.py tests/test_inkling2_kept.py \
+                   tests/test_inkling2_kv.py tests/test_inkling2_ladder.py tests/test_inkling2_prompt_dev.py
+test-cuda-ink2-pytest: runner
+	@mkdir -p .build/ci
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/ink2-pytest.xml $(INK2_CUDA_PYTEST)
+	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' .build/ci/ink2-pytest.xml
+
 # R4.48.64.20: Inkling 2 Mini's decode attention by K/V head against the pair it replaced (TEST-ONLY
 # RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE=1): the CLI's rows byte for byte on the tiny inkling2_loop file, float32 and
 # q8 rings, the resident step and the per-op route. No skip for want of the device (scripts/cuda-gate.sh's

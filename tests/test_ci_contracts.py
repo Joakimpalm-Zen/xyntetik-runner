@@ -207,6 +207,37 @@ class CommandGate(unittest.TestCase):
             self.assertEqual(run(base + "DEVICE_OPT_IN = test-metal-b\n", "a:test-cuda-a"), 0)
             self.assertNotEqual(run(base + metal, "a:test-cuda-a z:test-cuda-typo"), 0)
 
+    def test_roster_catches_a_cuda_only_pytest_file_no_gate_step_runs(self):
+        """R6.144: a tests/test_inkling2*.py file that skips for want of a CUDA
+        device runs only in a CUDA gate step; outside every step's recipe (its
+        variables expanded) nothing runs it, so the roster names it. A file
+        whose skips name no device is not held to this."""
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            for d in ("scripts", "tests/fuzz", ".github/workflows"):
+                (root / d).mkdir(parents=True)
+            script = root / "scripts/check-ci-roster.py"
+            script.write_bytes((ROOT / "scripts/check-ci-roster.py").read_bytes())
+            (root / "tests/fuzz/fuzz_probe.c").write_text("")
+            (root / ".github/workflows/ci.yml").write_text("  targets: probe\n")
+            (root / "tests/test_inkling2_dev.py").write_text(
+                'import pytest\n\n\ndef test_x():\n    pytest.skip("no CUDA device " + "here")\n')
+            (root / "tests/test_inkling2_host.py").write_text(
+                'import pytest\n\n\ndef test_y():\n    pytest.skip("runner not built")\n')
+            (root / "scripts/cuda-gate.sh").write_text('DEVICE_STEPS="p:test-cuda-p"\n')
+            make = root / "Makefile"
+            base = ("FUZZ_TARGETS = probe\ntest:\n\tpython -m pytest tests/test_inkling2_dev.py "
+                    "tests/test_inkling2_host.py\n")
+            def run(rest):
+                make.write_text(base + rest)
+                return subprocess.run([sys.executable, str(script)], capture_output=True, text=True)
+            ok = run("CUDA_FILES = tests/test_inkling2_dev.py\ntest-cuda-p:\n\tpython -m pytest $(CUDA_FILES)\n")
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            bad = run("test-cuda-p:\n\ttrue\n")
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("tests/test_inkling2_dev.py", bad.stderr)
+            self.assertNotIn("tests/test_inkling2_host.py", bad.stderr)
+
     def test_roster_catches_a_forgotten_root_test_not_in_list_or_exclusions(self):
         """Every tests/test_*.py at tests/ root must be in ROOT_PYTEST_TESTS or
         ROOT_PYTEST_EXCLUDE, one per line and sorted, not merely mentioned elsewhere."""
