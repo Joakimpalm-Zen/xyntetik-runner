@@ -170,10 +170,14 @@ def _scenario(runner_bin, model, extra_env, log):
     return out, Path(log).read_text(errors="replace")
 
 
-@pytest.mark.parametrize("route", ["resident", "per-product"])
+@pytest.mark.parametrize("route", ["default", "resident", "per-product"])
 def test_after_the_load_the_route_asks_for_no_device_memory(runner_bin, tiny, tmp_path, route):
     _fit(runner_bin, tiny)   # skips on a host with no CUDA device
-    extra = PER_PRODUCT if route == "per-product" else {"RUNNER_INKLING2_CUDA_TEST_STEP": "1"}
+    extra = {
+        "default": {},
+        "resident": {"RUNNER_INKLING2_CUDA_TEST_STEP": "1"},
+        "per-product": PER_PRODUCT,
+    }[route]
     plain, log_p = _scenario(runner_bin, tiny, extra, tmp_path / "plain.log")
     refused, log_r = _scenario(runner_bin, tiny, {**extra, "RUNNER_INKLING2_CUDA_TEST_ALLOC_FAIL": "1"},
                                tmp_path / "refused.log")

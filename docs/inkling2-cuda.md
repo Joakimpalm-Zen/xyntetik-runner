@@ -89,9 +89,8 @@ softcap. Only the embedding row and position go up and the logits row comes
 back: three transfers a step, none inside the layer loop. Diagnostic
 per-application outputs and expert-selection observers use the
 non-resident path. Histories are synchronized when execution switches paths.
-The resident decode step requires all expert stacks to be NVFP4 or BF16,
-while UD-Q4_K_XL (Q8_0 expert stacks in layers 20 to 23) and files with IQ3
-or IQ4 expert stacks decode on the per-op device route.
+The test-enabled resident decode step requires all expert stacks to be NVFP4
+or BF16. CUDA decode uses the per-op device route by default for all files.
 A prompt chunk of two or more positions runs the same program at T
 positions (the resident prompt, R4.48.47 stage A): the embedding rows and the
 positions go up, the wanted logits rows come back, and nothing moves to or
