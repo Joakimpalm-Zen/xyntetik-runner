@@ -247,6 +247,7 @@ static struct {
     long nall, nbig;
     int Q;
     bool core_unreserved;
+    int core_logits_g;
     size_t alg_max, aatt_min;
 } g_obs;
 
@@ -415,7 +416,14 @@ static double core_case(int hd, int global, int window, int R, const int *chunks
     // groups of queries, so the grouping is under the byte identity too
     // (ae) g_obs.core_unreserved: no reservation (a direct caller); the stored logits must still stay within 16 MiB
     bool ran = kv != NULL && kvr != NULL && att_ref != NULL &&
-               (g_obs.core_unreserved || gpu_ink2_reserve_attn(h, Tmax, Q, NH, EXT, NP));
+               (g_obs.core_unreserved || g_obs.core_logits_g > 0 || gpu_ink2_reserve_attn(h, Tmax, Q, NH, EXT, NP));
+    if (ran && g_obs.core_logits_g > 0) {
+        const size_t one = sizeof(float) * NH * (size_t)NP;
+        // Start at one query and ask the same reservation API as the model's fit to grow it.
+        const size_t bytes = one * (size_t)g_obs.core_logits_g;
+        ran = gpu_ink2_reserve_attn(h, 1, Q, NH, EXT, NP) &&
+              gpu_ink2_reserve_attn_logits(h, bytes) && gpu_ink2_attn_logits_bytes(h) == bytes;
+    }
     g_obs.Q = Q;
     g_obs.alg_max = 0;
     g_obs.aatt_min = (size_t)-1;
@@ -3091,6 +3099,18 @@ int main(int argc, char **argv) {
                   "%zu not finite (%ld values)", cs[k].what, w, nf, cmp);
             CHECK(cmp > 0 && nd == 0, "(n) the device core, %s: %ld of %ld values differ in their bits from the reference "
                   "kernel's (the core before the decode fix; want 0)", cs[k].what, nd, cmp);
+        }
+        static const int rung_chunks[] = { 257 };
+        static const int rungs[] = { 1, 16, 256 };
+        for (size_t i = 0; i < sizeof rungs / sizeof *rungs; i++) {
+            size_t nf = 0;
+            long cmp = 0, nd = 0;
+            g_obs.core_logits_g = rungs[i];
+            const double w = core_case(128, 1, 40, 260, rung_chunks, 1, &nf, &cmp, &nd);
+            g_obs.core_logits_g = 0;
+            CHECK(w <= 1e-4 && nf == 0 && cmp > 0 && nd == 0,
+                  "(n) logits rung %d: %ld of %ld values differ from the reference, %zu not finite (%.2e)",
+                  rungs[i], nd, cmp, nf, w);
         }
         // R4.48.47 attention, red first: at T > 1 (head_dim <= 128) the logits run by query tiles, and the cases above
         // hold their bits to the reference kernel's

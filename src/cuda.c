@@ -14595,6 +14595,30 @@ bool gpu_ink2_reserve_attn(gpu_ink2 *h, int T, int Q, int nh, int ext, int nk_ma
     pthread_mutex_unlock(&h->mu);
     return ok;
 }
+size_t gpu_ink2_attn_logits_bytes(gpu_ink2 *h) {
+    if (!h) return 0;
+    pthread_mutex_lock(&h->mu);
+    const size_t bytes = h->alg_cap;
+    pthread_mutex_unlock(&h->mu);
+    return bytes;
+}
+bool gpu_ink2_reserve_attn_logits(gpu_ink2 *h, size_t bytes) {
+    if (!h || cu.CtxSetCurrent(h->ctx) != 0) return false;
+    pthread_mutex_lock(&h->mu);
+    bool ok = true;
+    if (bytes > h->alg_cap) {
+        CUdeviceptr next = 0;
+        ok = !ink2_refused(bytes) && cu.MemAlloc(&next, bytes) == 0;
+        if (ok) {
+            __atomic_add_fetch(&ink2_grow_n, 1, __ATOMIC_RELAXED);
+            if (h->alg) cu.MemFree(h->alg);
+            h->alg = next;
+            h->alg_cap = bytes;
+        }
+    }
+    pthread_mutex_unlock(&h->mu);
+    return ok;
+}
 void gpu_ink2_test_attn_ref(gpu_ink2 *h, int on) {
     if (!h) return;
     pthread_mutex_lock(&h->mu);

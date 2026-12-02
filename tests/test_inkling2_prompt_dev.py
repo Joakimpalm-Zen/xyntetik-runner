@@ -30,20 +30,20 @@ def _env(**extra):
     e = dict(os.environ, RUNNER_INKLING2_CUDA="1")
     e.pop("RUNNER_INKLING2_ROUTE", None)
     for k in ("RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV", "RUNNER_INKLING2_CUDA_TEST_FREE",
-              "RUNNER_INKLING2_CUDA_TEST_PROMPT_T"):
+              "RUNNER_INKLING2_CUDA_TEST_PROMPT_T", "RUNNER_INKLING2_CUDA_TEST_LOGITS_G"):
         e.pop(k, None)
     e.update(extra)
     return e
 
 
-def _fit(runner_bin, model, batch, **extra):
-    out = subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "auto", "-c", str(CTX), "-b", str(batch),
+def _fit(runner_bin, model, batch, *, ctx=CTX, **extra):
+    out = subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "auto", "-c", str(ctx), "-b", str(batch),
                           "--kv", "q8", "--info", "fit"], capture_output=True, encoding="utf-8", errors="replace",
                          env=_env(**extra), timeout=600).stdout
     if "CUDA route:" not in out:
         pytest.skip("no CUDA device here: the device fit is a CUDA host's")
     terms = {}
-    for k in ("dev weights", "dev small", "dev slots", "dev kept", "non-weight"):
+    for k in ("dev weights", "dev buffers", "dev logits", "dev small", "dev slots", "dev kept", "non-weight"):
         m = re.search(re.escape(k) + r"\s+[0-9.]+ GiB \((\d+) bytes", out)
         assert m, (k, out)
         terms[k] = int(m.group(1))
@@ -138,3 +138,18 @@ def test_the_session_image_after_a_resident_prompt_is_todays(runner_bin, tiny, t
         parts[name] = (raw[:16], hdr, raw[20 + hl:-32])
     assert parts["on"][0] == parts["off"][0] and parts["on"][1] == parts["off"][1], (parts["on"][1], parts["off"][1])
     assert parts["on"][2] == parts["off"][2], (len(parts["on"][2]), len(parts["off"][2]))
+
+
+def test_logits_rung_uses_only_spare_after_prompt(runner_bin, tmp_path):
+    ctx = 65536
+    tiny = _write(tmp_path / "long-context.gguf", _kvs(ctx=ctx), _tensors())
+    floor, out = _fit(runner_bin, tiny, 256, ctx=ctx, RUNNER_INKLING2_CUDA_TEST_LOGITS_G="0")
+    assert floor["whole"] and floor["prompt"], out
+    grown, out = _fit(runner_bin, tiny, 256, ctx=ctx)
+    assert grown["whole"] and grown["dev logits"] > floor["dev logits"], out
+    assert grown["non-weight"] - floor["non-weight"] == grown["dev logits"] - floor["dev logits"], out
+    for term in ("dev weights", "dev buffers", "dev small", "dev slots", "dev kept", "prompt"):
+        assert grown[term] == floor[term], (term, grown, floor)
+    cap = floor["dev weights"] + floor["dev small"] + floor["dev slots"] + floor["dev kept"] + floor["prompt"][0]
+    limited, out = _fit(runner_bin, tiny, 256, ctx=ctx, RUNNER_INKLING2_CUDA_TEST_FREE=str(cap))
+    assert limited == floor, out
