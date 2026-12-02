@@ -3194,6 +3194,10 @@ int main(int argc, char **argv) {
     {
         static const int c_slide8[] = { 64, 8, 8, 8, 8, 8, 8, 8, 8, 64, 1, 1, 1, 1 }, c_full8[] = { 70, 8, 8, 1, 1 };
         static const int c_long8[] = { 300, 1, 1, 1, 1, 1, 1, 1, 1 };
+        // R4.48.64.24 (the review's edges): single steps at 1,001, 1,002 and 1,003 keys (a partial last chunk,
+        // neither a multiple of 32 nor of 128), then at 1,024 (the last tile of 128 whole) and 1,025 (one key in a
+        // new tile)
+        static const int c_edge8[] = { 1000, 1, 1, 1, 20, 1, 1 }, c_hw8[] = { 100, 1, 1, 1 };
         static const struct { const char *what; int hd, global, window, R; const int *ch; int nch, nh, nkv; } c8[] = {
             { "a sliding layer (window 40, ring 103) across the ring's wraps (head_dim 128)", 128, 0, 40, 103, c_slide8,
               (int)(sizeof c_slide8 / sizeof *c_slide8), 0, 0 },
@@ -3204,7 +3208,17 @@ int main(int argc, char **argv) {
               c_long8, (int)(sizeof c_long8 / sizeof *c_long8), 6, 2 },
             { "a sliding layer (window 40, ring 103), 6 heads on 2 K/V heads, across the ring's wraps (head_dim 128)", 128,
               0, 40, 103, c_slide8, (int)(sizeof c_slide8 / sizeof *c_slide8), 6, 2 },
+            // R4.48.64.24 (the review's edges): Inkling 2 Mini's shape (3 heads a K/V head: the logits' second
+            // head absent for half the threads) at key counts with a partial last chunk; and the logits' halfword
+            // path (head_dim other than 128) on a q8 ring with 3 heads a K/V head, 96 an odd number of blocks a head
+            { "a full layer, 24 heads on 8 K/V heads, single steps at 1,001, 1,002, 1,003, 1,024 and 1,025 keys "
+              "(head_dim 128)", 128, 1, 40, 1100, c_edge8, (int)(sizeof c_edge8 / sizeof *c_edge8), 24, 8 },
+            { "a full layer, 6 heads on 2 K/V heads, single steps at 101 to 103 keys (head_dim 64, the halfword path)", 64,
+              1, 40, 200, c_hw8, (int)(sizeof c_hw8 / sizeof *c_hw8), 6, 2 },
+            { "a full layer, 6 heads on 2 K/V heads, single steps at 101 to 103 keys (head_dim 96, the halfword path)", 96,
+              1, 40, 200, c_hw8, (int)(sizeof c_hw8 / sizeof *c_hw8), 6, 2 },
         };
+        const long e0 = gpu_ink2_test_attn_dcores(NULL);
         for (size_t k = 0; k < sizeof c8 / sizeof *c8; k++) {
             long np = 0, nr = 0, cmp = 0, npr = 0;
             core_nh = c8[k].nh ? c8[k].nh : 4;
@@ -3220,6 +3234,9 @@ int main(int argc, char **argv) {
             CHECK(ran && cmp > 0 && npr == 0, "(n8) the q8 ring's production core, %s: %ld of %ld values differ in their "
                   "bits from the reference q8 kernel's (want 0)", c8[k].what, npr, cmp);
         }
+        // R4.48.64.24: the single steps above (head_dim up to 128) ran the one-query core by K/V head
+        const long e1 = gpu_ink2_test_attn_dcores(NULL);
+        CHECK(e1 - e0 > 0, "(n8) the one-query core by K/V head: %ld launches over the cases above (want > 0)", e1 - e0);
     }
     // R4.48.64.20 (n10), the review's deep case: one query over 32,768 and 98,304 keys at Inkling 2 Mini's shape, float32 and
     // q8 rings, the one-query core by K/V head against the reference kernel, byte for byte

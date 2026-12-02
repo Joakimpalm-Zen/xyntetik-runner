@@ -14653,9 +14653,12 @@ typedef struct { int nh, nkv, hd, C, Q, R, window, global, ext; float scale; } i
 // the test asks for it
 static long g_ink2_attn_tiles;   // R4.48.47 attention (TEST-ONLY): the tiled logits launches in this process
 static long g_ink2_attn_dcores;  // R4.48.64.20 (TEST-ONLY): the one-query cores by K/V head launched in this process
-// R4.48.64.20: the kernels' bounds (src/kernels.cu INK2_DL_HD, INK2_DC_G)
+// R4.48.64.20: the kernels' bounds (src/kernels.cu INK2_DL_HD, INK2_DC_G); R4.48.64.24: the logits' keys a block
+// (INK2_DL_K) and the core's threads (INK2_DC_T); the rings 16-byte aligned (GPU_INK2_RING_ALIGN gives 256)
 #define INK2_DL_HD_HOST 128
 #define INK2_DC_G_HOST 4
+#define INK2_DL_K_HOST 64
+#define INK2_DC_T_HOST 256
 static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p0, int nh, int nkv, int hd,
                              int window, int global, int ext, float scale) {
     ink2_attn_args_host a = { nh, nkv, hd, kv->C[app], nh * hd, kv->rows[app], window, global, ext, scale };
@@ -14677,12 +14680,13 @@ static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p
     // dimensions, K/V head), today's values in today's order (src/kernels.cu); the keys within one turn of the ring
     const CUfunction fdl = q8 ? h->f_attn_dlg_q8 : h->f_attn_dlg, fdc = q8 ? h->f_attn_dcore_q8 : h->f_attn_dcore;
     if (T == 1 && fdl && fdc && !h->attn_dcore_off && hd % 32 == 0 && hd <= INK2_DL_HD_HOST && nh % nkv == 0 &&
-        nh / nkv <= INK2_DC_G_HOST && nks <= a.R) {
+        nh / nkv <= INK2_DC_G_HOST && nks <= a.R && (kv->k[app] & 15) == 0 && (kv->v[app] & 15) == 0) {
         void *pl[] = { &h->aq, &kv->k[app], &h->arl, &h->apos, &h->alg, &nks, &a };
         void *pc[] = { &kv->v[app], &h->ask, &h->apos, &h->alg, &h->aatt, &nks, &a };
         __atomic_add_fetch(&g_ink2_attn_dcores, 1, __ATOMIC_RELAXED);
-        return cu.LaunchKernel(fdl, ((unsigned)nks + 31) / 32, (unsigned)nkv, 1, 128, 1, 1, 0, NULL, pl, NULL) == 0 &&
-               cu.LaunchKernel(fdc, (unsigned)hd / 32, (unsigned)nkv, 1, 128, 1, 1, 0, NULL, pc, NULL) == 0;
+        return cu.LaunchKernel(fdl, ((unsigned)nks + INK2_DL_K_HOST - 1) / INK2_DL_K_HOST, (unsigned)nkv, 1, 128, 1, 1, 0,
+                               NULL, pl, NULL) == 0 &&
+               cu.LaunchKernel(fdc, (unsigned)hd / 32, (unsigned)nkv, 1, INK2_DC_T_HOST, 1, 1, 0, NULL, pc, NULL) == 0;
     }
     const unsigned nt = (unsigned)((hd + 31) / 32 * 32);
     bool ok = true;

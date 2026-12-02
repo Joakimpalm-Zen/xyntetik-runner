@@ -9544,214 +9544,351 @@ extern "C" __global__ void k_qknorm_full(float *v, const float *w, int hd, float
     for (int i = tid; i < hd; i += tpg) x[i] = sc[i] * r * w[i];
 }
 
-// R4.48.64.20: the core at ONE query (decode: T = 1, and every sliding call there), by K/V head, over a float32 or q8
-// ring. The pair above runs one block per (query, head) whose 128 threads each wait a memory latency at every key (the
-// fmaf chain reads its V and its logit from global memory, through a ring modulo, one key at a time): 165 ns a key at
-// 98K. These two kernels keep every value and every order and only move where the operands come from:
-// - k_ink2_attn_dlg[_q8]: the logits. One block per (K/V head kh, INK2_DL_K keys of the query's range), 128 threads;
-//   the keys' head slices (a q8 ring's through ink2_kvq8_at: exact) and the group's query rows staged in shared memory
-//   once, coalesced, for the nh / nkv heads that read them; each logit k_ink2_attn_logits's own expression (the serial
-//   fmaf over e ascending from 0, times the scale, plus the bias of distance d < ext), written where it writes it.
-// - k_ink2_attn_dcore[_q8]: the core. One block per (32 of the head's dimensions db, K/V head kh), 128 threads: warp w
-//   < nh / nkv is head kh * (nh / nkv) + w, lane its dimension db * 32 + lane. The maximum over the keys and the sink
-//   (exact in any order); then the keys by tiles of INK2_DC_K (q8) or INK2_DC_KF (float32), the next tile's V and
-//   logits loaded while the current one runs: e = expf(logit - max) for the warp's head, each chunk of 32 summed by
-//   k_ink2_attn's tree (__shfl_down from 16) and the chunks' sums added in ascending order (the chunks are the same:
-//   a tile is a whole number of them); V's values, (float)q * d for a q8 ring as ink2_kvq8_at computes them, staged
-//   once for every head of the group; each lane's fmaf chain over the keys ascending; one division by (sum + exp(sink
-//   - max)). The logits are not written back as e (no later kernel reads them). Key lo + r sits in ring row lo % R + r
-//   (less R past the end), the row (lo + r) % R names.
-// Bits: tests/test_inkling2_cuda.c (n) and (n8), the reference kernel against these at every single-step chunk, and
-// (dc) the model's rows with and without TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE=1. hd a multiple of 32 up
-// to INK2_DL_HD, nh / nkv at most INK2_DC_G; otherwise the pair above.
-#define INK2_DL_K 32
+// R4.48.64.20, R4.48.64.24: the core at ONE query (decode: T = 1, and every sliding call there), by K/V head, over a
+// float32 or q8 ring. The pair above runs one block per (query, head) whose 128 threads each wait a memory latency at
+// every key. These two kernels keep every value and every order and only move where the operands come from:
+// - k_ink2_attn_dlg[_q8]: the logits. One block per (K/V head kh, INK2_DL_K keys of the query's range), 128 threads,
+//   the group's nh / nkv query rows in shared memory; each logit k_ink2_attn_logits's own expression (the serial fmaf
+//   over e ascending from 0, times the scale, plus the bias of distance d < ext), written where it writes it.
+//   * q8 ring (R4.48.64.24): the keys' head slices loaded COALESCED into shared memory (head_dim 128: 17 8-byte words
+//     a key, word x of key x / 17, a division by a constant; otherwise halfwords); thread t takes key t % INK2_DL_K
+//     for heads t / INK2_DL_K and t / INK2_DL_K + 2 of the group, each value (float)q * d as ink2_kvq8_at computes
+//     it, decoded once in registers for both heads' chains.
+//   * float32 ring: each thread stages whole 32-value blocks (8 float4) of the keys' head slices into shared memory
+//     once for the group; each logit by one thread.
+// - k_ink2_attn_dcore[_q8]: the core. One block per (32 of the head's dimensions db, K/V head kh), INK2_DC_T threads.
+//   The maximum over each head's keys and its sink by every warp (exact in any order). Then the keys by tiles of
+//   INK2_DC_K (a whole number of 32-key chunks), two buffers in shared memory:
+//   * warps INK2_DC_G .. 7 stage: tile t + 2's values and logits loaded COALESCED into registers (a q8 key's 17
+//     halfwords at words k * 17 .. + 16; a float32 key's 8 float4), while tile t + 1 is written to the other buffer:
+//     a q8 key's block decoded once by one thread, (float)q exactly by the 2^23 offset, times d (ink2_kvq8_at's
+//     product), its 32 values stored dimension-major for every head of the group; e = expf(logit - max) for each
+//     (head, key), zero past the range in the last chunk;
+//   * warp w < nh / nkv runs head kh * (nh / nkv) + w, lane its dimension db * 32 + lane, on tile t: for each chunk
+//     ascending, its 32 e summed in k_ink2_attn's tree (__shfl_down from 16: lane i adds lane i + o, o = 16, 8, 4,
+//     2, 1, lane 0's value the chunk's sum), formed in every lane from the e it holds, and added to the head's sum;
+//     then the fmaf over the chunk's keys ascending. One division by (sum + exp(sink - max)).
+//   The logits are not written back as e (no later kernel reads them). Key lo + r sits in ring row lo % R + r (less R
+//   past the end), the row (lo + r) % R names.
+// Bits: tests/test_inkling2_cuda.c (n), (n8), (n10) and (dc), the reference kernel against these, and the CUDA gate's
+// ink2-decode-core step, the rows with and without TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE=1 (the pair).
+// hd a multiple of 32 up to INK2_DL_HD, nh / nkv at most INK2_DC_G, the rings 16-byte aligned; otherwise the pair above.
+#define INK2_DL_K 64
 #define INK2_DL_HD 128
 #define INK2_DC_G 4
-#define INK2_DC_K 256
-#define INK2_DC_KF 128
-__device__ __forceinline__ void ink2_attn_dlg(const float *q, const float *kf, const unsigned char *k8, const float *rl,
-                                              const int *pos, float *lg, int nks, const ink2_attn_args &a) {
-    __shared__ float ks[INK2_DL_K * (INK2_DL_HD + 1)];
-    __shared__ float qs[INK2_DC_G * INK2_DL_HD];
-    const int kh = blockIdx.y, i = blockIdx.z, tid = threadIdx.x, ng = a.nh / a.nkv, hd = a.hd, hs = hd + 1;
+#define INK2_DC_K 128
+#define INK2_DC_T 256
+// the logits of key jr0 + r (r < INK2_DL_K) for heads g0 and g0 + 2 of the group: s * scale + bias as ONE fmaf, the
+// value k_ink2_attn_logits's contracted s * a.scale + bias gives (written out, so no path's mul and add are left apart)
+__device__ __forceinline__ void ink2_dl_store(float sa, float sb, int g0, int jr, int j, int pi, int ng, int kh, int i,
+                                              const float *rl, float *lg, int nks, const ink2_attn_args &a) {
+    const int d = pi - j;
+#pragma unroll
+    for (int u = 0; u < 2; u++) {
+        const int g = g0 + 2 * u;
+        if (g < ng) {
+            const int h = kh * ng + g;
+            const float *bias = rl + ((ulong64)i * a.nh + h) * a.ext;
+            lg[((ulong64)i * a.nh + h) * nks + jr] = fmaf(u ? sb : sa, a.scale, d < a.ext ? bias[d] : 0.0f);
+        }
+    }
+}
+template <bool Q8>
+__device__ __forceinline__ void ink2_dl_body(const float *q, const float *kf, const unsigned char *k8, const float *rl,
+                                             const int *pos, float *lg, int nks, const ink2_attn_args &a) {
+    __shared__ __align__(16) float qs[INK2_DC_G * INK2_DL_HD];
+    const int kh = blockIdx.y, i = blockIdx.z, tid = threadIdx.x, ng = a.nh / a.nkv, hd = a.hd, nqb = hd >> 5;
     const int pi = pos[i];
     const int lo = a.global ? 0 : (pi - a.window + 1 > 0 ? pi - a.window + 1 : 0);
     const int jr0 = blockIdx.x * INK2_DL_K, s0 = lo % a.R;
     for (int x = tid; x < ng * hd; x += blockDim.x)
         qs[x] = q[(ulong64)i * a.Q + (ulong64)kh * ng * hd + x];   // head kh * ng + x / hd, dimension x % hd
-    for (int x = tid; x < INK2_DL_K * hd; x += blockDim.x) {
-        const int r = x / hd, e = x % hd, jr = jr0 + r;
-        float kv = 0.0f;
-        if (jr < nks && lo + jr <= pi) {
-            int row = s0 + jr;
-            if (row >= a.R) row -= a.R;
-            kv = k8 ? ink2_kvq8_at(k8 + (ulong64)row * INK2_Q8_RB(a.C), kh * hd + e)
-                    : kf[(ulong64)row * a.C + (ulong64)kh * hd + e];
+    const int r = tid & (INK2_DL_K - 1), g0 = tid / INK2_DL_K, gb = g0 + 2 < ng ? g0 + 2 : g0, jr = jr0 + r, j = lo + jr;
+    if (Q8) {
+        // a q8 ring: the block's keys' head slices (nqb blocks of 34 bytes a key) loaded COALESCED into shared memory;
+        // then thread t takes key t % INK2_DL_K for heads t / INK2_DL_K and t / INK2_DL_K + 2 of the group, each value
+        // (float)q * d as ink2_kvq8_at computes it, decoded once for both heads' chains
+        __shared__ __align__(16) uint2 kraw[INK2_DL_K * 17];
+        unsigned short *raw16 = (unsigned short *)kraw;
+        float sa = 0.0f, sb = 0.0f;
+        if (hd == 128 && (INK2_Q8_RB(a.C) & 7) == 0 && ((size_t)k8 & 7) == 0) {
+            // head_dim 128: a key's slice is 136 bytes at an 8-byte boundary, 17 8-byte words (word x: key x / 17,
+            // part x % 17, a division by a constant); the key's 34 32-bit words read from shared a block at a time
+            enum { NW = INK2_DL_K * 17, NJ = (NW + 127) / 128 };
+            uint2 wv[NJ];
+#pragma unroll
+            for (int jj = 0; jj < NJ; jj++) {
+                const int x = tid + 128 * jj, rr = x / 17, jrr = jr0 + rr;
+                wv[jj] = make_uint2(0u, 0u);
+                if (x < NW && jrr < nks && lo + jrr <= pi) {
+                    int row = s0 + jrr;
+                    if (row >= a.R) row -= a.R;
+                    wv[jj] = ((const uint2 *)(k8 + (ulong64)row * INK2_Q8_RB(a.C) + (ulong64)kh * 136))[x - rr * 17];
+                }
+            }
+#pragma unroll
+            for (int jj = 0; jj < NJ; jj++)
+                if (tid + 128 * jj < NW) kraw[tid + 128 * jj] = wv[jj];
+            __syncthreads();
+            const unsigned int *kw32 = (const unsigned int *)kraw + r * 34;
+#pragma unroll
+            for (int qb = 0; qb < 4; qb++) {
+                const int B0 = qb * 34;   // the block's first byte in the slice: d at B0, B0 + 1; value l at B0 + 2 + l
+                unsigned int kw[10];
+#pragma unroll
+                for (int c = 0; c < 10; c++) kw[c] = (B0 >> 2) + c < 34 ? kw32[(B0 >> 2) + c] : 0u;
+                const float dd = __half2float(__ushort_as_half((unsigned short)(kw[0] >> ((B0 & 3) * 8))));
+#pragma unroll
+                for (int l4 = 0; l4 < 32; l4 += 4) {
+                    const float4 qa = *(const float4 *)(qs + g0 * 128 + qb * 32 + l4);
+                    const float4 qc = *(const float4 *)(qs + gb * 128 + qb * 32 + l4);
+                    const float qa_[4] = {qa.x, qa.y, qa.z, qa.w}, qc_[4] = {qc.x, qc.y, qc.z, qc.w};
+#pragma unroll
+                    for (int u = 0; u < 4; u++) {
+                        const int B = B0 + 2 + l4 + u - (B0 & ~3);
+                        const float kv = (float)(signed char)(kw[B >> 2] >> ((B & 3) * 8)) * dd;
+                        sa = fmaf(qa_[u], kv, sa);
+                        sb = fmaf(qc_[u], kv, sb);
+                    }
+                }
+            }
+        } else {
+            // any other head_dim: halfwords, key x / (nqb * 17)
+            const int hw = nqb * 17;
+            for (int x = tid; x < INK2_DL_K * hw; x += blockDim.x) {
+                const int rr = x / hw, jrr = jr0 + rr;
+                unsigned short v = 0;
+                if (jrr < nks && lo + jrr <= pi) {
+                    int row = s0 + jrr;
+                    if (row >= a.R) row -= a.R;
+                    v = ((const unsigned short *)(k8 + (ulong64)row * INK2_Q8_RB(a.C) + (ulong64)kh * nqb * 34))[x - rr * hw];
+                }
+                raw16[x] = v;
+            }
+            __syncthreads();
+            for (int qb = 0; qb < nqb; qb++) {
+                const unsigned short *w16 = raw16 + r * hw + qb * 17;
+                const float dd = __half2float(__ushort_as_half(w16[0]));
+                for (int l = 0; l < 32; l++) {
+                    const float kv = (float)(signed char)(w16[1 + (l >> 1)] >> ((l & 1) * 8)) * dd;
+                    sa = fmaf(qs[g0 * hd + qb * 32 + l], kv, sa);
+                    sb = fmaf(qs[gb * hd + qb * 32 + l], kv, sb);
+                }
+            }
         }
-        ks[r * hs + e] = kv;
+        if (jr < nks && j <= pi) ink2_dl_store(sa, sb, g0, jr, j, pi, ng, kh, i, rl, lg, nks, a);
+        return;
+    }
+    // a float32 ring: each thread stages whole 32-value blocks of the keys' head slices (8 float4), key
+    // p % INK2_DL_K, block p / INK2_DL_K, into shared memory once for the group's heads; each logit by one thread
+    __shared__ float ks[INK2_DL_K * (INK2_DL_HD + 1)];
+    const int hs = hd + 1;
+    for (int p = tid; p < INK2_DL_K * nqb; p += blockDim.x) {
+        const int rr = p & (INK2_DL_K - 1), qb = p / INK2_DL_K, jrr = jr0 + rr;
+        float *dst = ks + rr * hs + qb * 32;
+        if (jrr < nks && lo + jrr <= pi) {
+            int row = s0 + jrr;
+            if (row >= a.R) row -= a.R;
+            const float4 *src = (const float4 *)(kf + (ulong64)row * a.C + (ulong64)kh * hd + qb * 32);
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                const float4 v = src[k];
+                dst[4 * k] = v.x; dst[4 * k + 1] = v.y; dst[4 * k + 2] = v.z; dst[4 * k + 3] = v.w;
+            }
+        } else {
+#pragma unroll
+            for (int l = 0; l < 32; l++) dst[l] = 0.0f;
+        }
     }
     __syncthreads();
-    const int r = tid & (INK2_DL_K - 1), jr = jr0 + r, j = lo + jr;
-    if (jr >= nks || j > pi) return;
-    const int d = pi - j;
-    for (int g = tid / INK2_DL_K; g < ng; g += blockDim.x / INK2_DL_K) {
-        const int h = kh * ng + g;
-        float s = 0.0f;
-        for (int e = 0; e < hd; e++) s = fmaf(qs[g * hd + e], ks[r * hs + e], s);
+    for (int x = tid; x < INK2_DL_K * ng; x += blockDim.x) {
+        const int rr = x & (INK2_DL_K - 1), g = x / INK2_DL_K, jrr = jr0 + rr, jj = lo + jrr;
+        if (jrr >= nks || jj > pi) continue;
+        const int d = pi - jj, h = kh * ng + g;
+        float sc = 0.0f;
+        for (int e = 0; e < hd; e++) sc = fmaf(qs[g * hd + e], ks[rr * hs + e], sc);
         const float *bias = rl + ((ulong64)i * a.nh + h) * a.ext;
-        lg[((ulong64)i * a.nh + h) * nks + jr] = s * a.scale + (d < a.ext ? bias[d] : 0.0f);
+        lg[((ulong64)i * a.nh + h) * nks + jrr] = fmaf(sc, a.scale, d < a.ext ? bias[d] : 0.0f);
     }
 }
 extern "C" __global__ void __launch_bounds__(128) k_ink2_attn_dlg(const float *q, const float *kr, const float *rl,
                                                                   const int *pos, float *lg, int nks, ink2_attn_args a) {
-    ink2_attn_dlg(q, kr, NULL, rl, pos, lg, nks, a);
+    ink2_dl_body<false>(q, kr, NULL, rl, pos, lg, nks, a);
 }
 extern "C" __global__ void __launch_bounds__(128) k_ink2_attn_dlg_q8(const float *q, const unsigned char *kr, const float *rl,
                                                                      const int *pos, float *lg, int nks, ink2_attn_args a) {
-    ink2_attn_dlg(q, NULL, kr, rl, pos, lg, nks, a);
+    ink2_dl_body<true>(q, NULL, kr, rl, pos, lg, nks, a);
 }
-// the core's first pass: the maximum over each head's keys and its sink (exact in any order), into mx[g]
-__device__ __forceinline__ void ink2_dcore_max(const float *sk, const float *lg, int i, int kh, int ng, int nk, int nks,
-                                               const ink2_attn_args &a, float *mx) {
-    __shared__ float red[INK2_DC_G][4];
-    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+template <bool Q8>
+__device__ __forceinline__ void ink2_dc_body(const float *vf, const unsigned char *v8, const float *sk, const int *pos,
+                                             const float *lg, float *att, int nks, const ink2_attn_args &a) {
+    __shared__ __align__(16) float vt[2][32][INK2_DC_K + 4];   // a tile's values, dimension-major: vt[b][lane][key]
+    __shared__ __align__(16) float se[2][INK2_DC_G][INK2_DC_K];
+    __shared__ unsigned short vraw[INK2_DC_K * 17];
+    __shared__ float red[INK2_DC_G][INK2_DC_T / 32];
+    __shared__ float mx[INK2_DC_G];
+    const int db = blockIdx.x, kh = blockIdx.y, i = blockIdx.z, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int ng = a.nh / a.nkv, pi = pos[i];
+    const int lo = a.global ? 0 : (pi - a.window + 1 > 0 ? pi - a.window + 1 : 0);
+    const int nk = pi - lo + 1, s0 = lo % a.R, nt = (nk + INK2_DC_K - 1) / INK2_DC_K;
+    // the maximum over each head's keys and its sink, by every warp (exact in any order)
     for (int g = 0; g < ng; g++) {
-        const int h = kh * ng + g;
-        const float *li = lg + ((ulong64)i * a.nh + h) * nks;
-        float m = sk[(ulong64)i * a.nh + h];
+        const float *li = lg + ((ulong64)i * a.nh + kh * ng + g) * nks;
+        float m = sk[(ulong64)i * a.nh + kh * ng + g];
 #pragma unroll 8
-        for (int r = tid; r < nk; r += blockDim.x) m = fmaxf(m, li[r]);
+        for (int r = tid; r < nk; r += INK2_DC_T) m = fmaxf(m, li[r]);
         for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
         if (lane == 0) red[g][w] = m;
     }
     __syncthreads();
     if (tid < ng) {
         float m = red[tid][0];
-        for (int x = 1; x < (int)(blockDim.x >> 5); x++) m = fmaxf(m, red[tid][x]);
+        for (int x = 1; x < INK2_DC_T / 32; x++) m = fmaxf(m, red[tid][x]);
         mx[tid] = m;
     }
     __syncthreads();
-}
-// a tile's probabilities for warp w's head: e = expf(logit - max) at keys r0 + c + lane (0 past nk), each chunk of 32
-// summed by k_ink2_attn's tree and added to *sum in ascending order (every lane holds the sum, as there)
-template <int TK>
-__device__ __forceinline__ void ink2_dcore_e(const float *lv, int n, int lane, float mx, float *se, float *sum) {
+    float mxr[INK2_DC_G];
 #pragma unroll
-    for (int c = 0; c < TK / 32; c++) {
-        if (c * 32 >= n) break;
-        const float e = c * 32 + lane < n ? expf(lv[c] - mx) : 0.0f;
-        se[c * 32 + lane] = e;
-        float cs = e;
-        for (int o = 16; o > 0; o >>= 1) cs += __shfl_down_sync(0xffffffffu, cs, o);
-        *sum += __shfl_sync(0xffffffffu, cs, 0);
-    }
-}
-extern "C" __global__ void __launch_bounds__(128) k_ink2_attn_dcore_q8(const unsigned char *vr, const float *sk, const int *pos,
-                                                                       const float *lg, float *att, int nks, ink2_attn_args a) {
-    // a tile's V: each key's q8 block for the block's 32 dimensions (34 bytes: the f16 scale, 32 values) as 17 halfwords
-    enum { NW = INK2_DC_K * 17 / 128 };
-    __shared__ unsigned short sraw[INK2_DC_K * 17];
-    __shared__ float vs[INK2_DC_K][32];
-    __shared__ float se[INK2_DC_G][INK2_DC_K];
-    __shared__ float mx[INK2_DC_G];
-    const int db = blockIdx.x, kh = blockIdx.y, i = blockIdx.z, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    const int ng = a.nh / a.nkv, pi = pos[i];
-    const int lo = a.global ? 0 : (pi - a.window + 1 > 0 ? pi - a.window + 1 : 0);
-    const int nk = pi - lo + 1, s0 = lo % a.R;
-    ink2_dcore_max(sk, lg, i, kh, ng, nk, nks, a, mx);
-    const int h = kh * ng + (w < ng ? w : 0);
-    const float *li = lg + ((ulong64)i * a.nh + h) * nks;
-    const ulong64 boff = (ulong64)((kh * a.hd) / 32 + db) * 34;   // the q8 block of these dimensions in a row
-    unsigned short wv[NW];
-    float lv[INK2_DC_K / 32];
-    // the tile at key r0 into registers: its V halfwords (word x: key x / 17, halfword x % 17) and warp w's logits
-    auto load = [&](int r0) {
+    for (int g = 0; g < INK2_DC_G; g++) mxr[g] = g < ng ? mx[g] : 0.0f;
+    // warps 0 .. INK2_DC_G - 1 run the chains (w < ng); warps INK2_DC_G .. 7, the staging warps, stage tile t + 1 into
+    // the other buffer while the chains run tile t, with tile t + 2's words already loading into their registers
+    const bool stg = w >= INK2_DC_G;
+    const int st = tid - INK2_DC_G * 32, sw = w - INK2_DC_G;   // staging thread 0 .. 127, staging warp 0 .. 3
+    const ulong64 boff = (ulong64)((kh * a.hd) / 32 + db) * 34, coff = (ulong64)kh * a.hd + (ulong64)db * 32;
+    struct words { unsigned short w[17]; float4 f[8]; float lp[INK2_DC_G]; } X0, X1;   // two tiles' words in flight
+    // the words of the tile at key r0: a q8 key's 17 halfwords at words k * 17 .. + 16 (staging thread st's j-th word
+    // x = st + 128 j, coalesced); a float32 key's 8 float4 at parts k * 8 .. + 7; and the logits of chunk sw of each head
+    auto load = [&](int r0, words &X) {
+        if (Q8) {
 #pragma unroll
-        for (int j = 0; j < NW; j++) {
-            const int x = tid + 128 * j, k = x / 17;
-            if (r0 + k < nk) {
-                int row = s0 + r0 + k;
-                if (row >= a.R) row -= a.R;
-                wv[j] = ((const unsigned short *)(vr + (ulong64)row * INK2_Q8_RB(a.C) + boff))[x % 17];
+            for (int j = 0; j < 17; j++) {
+                const int x = st + 128 * j, k = x / 17;
+                if (r0 + k < nk) {
+                    int row = s0 + r0 + k;
+                    if (row >= a.R) row -= a.R;
+                    X.w[j] = ((const unsigned short *)(v8 + (ulong64)row * INK2_Q8_RB(a.C) + boff))[x - k * 17];
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                const int x = st + 128 * j, k = x >> 3;
+                if (r0 + k < nk) {
+                    int row = s0 + r0 + k;
+                    if (row >= a.R) row -= a.R;
+                    X.f[j] = ((const float4 *)(vf + (ulong64)row * a.C + coff))[x & 7];
+                }
             }
         }
-        if (w < ng)
 #pragma unroll
-            for (int c = 0; c < INK2_DC_K / 32; c++)
-                if (r0 + c * 32 + lane < nk) lv[c] = li[r0 + c * 32 + lane];
+        for (int g = 0; g < INK2_DC_G; g++)
+            if (g < ng && r0 + sw * 32 + lane < nk)
+                X.lp[g] = lg[((ulong64)i * a.nh + kh * ng + g) * nks + r0 + sw * 32 + lane];
     };
-    load(0);
-    float acc = 0.0f, sum = 0.0f;
-    const float m = mx[w < ng ? w : 0];
-    for (int r0 = 0; r0 < nk; r0 += INK2_DC_K) {
+    // tile r0 into buffer b: each key's 32 values ((float)q * d for a q8 ring as ink2_kvq8_at computes them, decoded
+    // once by one thread), then e = expf(logit - max) of chunk sw of each head and its sum by k_ink2_attn's tree
+    auto stage = [&](int r0, int b, const words &X) {
         const int n = nk - r0 < INK2_DC_K ? nk - r0 : INK2_DC_K;
-        __syncthreads();   // the previous tile's chains are done with sraw, vs and se
+        if (Q8) {
 #pragma unroll
-        for (int j = 0; j < NW; j++) if ((tid + 128 * j) / 17 < n) sraw[tid + 128 * j] = wv[j];
-        if (w < ng) ink2_dcore_e<INK2_DC_K>(lv, n, lane, m, se[w], &sum);
-        if (r0 + INK2_DC_K < nk) load(r0 + INK2_DC_K);
-        __syncthreads();
-        for (int x = tid; x < n * 32; x += 128) {   // (float)q * d, ink2_kvq8_at's expression
-            const int k = x >> 5, l = x & 31;
-            const signed char qv = ((const signed char *)&sraw[k * 17 + 1])[l];
-            vs[k][l] = (float)qv * __half2float(__ushort_as_half(sraw[k * 17]));
-        }
-        __syncthreads();
-        if (w < ng)
-            for (int k = 0; k < n; k++) acc = fmaf(se[w][k], vs[k][lane], acc);
-    }
-    if (w < ng) {
-        const float total = sum + expf(sk[(ulong64)i * a.nh + h] - m);
-        att[(ulong64)i * a.Q + (ulong64)h * a.hd + db * 32 + lane] = acc / total;
-    }
-}
-extern "C" __global__ void __launch_bounds__(128) k_ink2_attn_dcore(const float *vr, const float *sk, const int *pos,
-                                                                    const float *lg, float *att, int nks, ink2_attn_args a) {
-    enum { NW = INK2_DC_KF * 32 / 128 };
-    __shared__ float vs[INK2_DC_KF][32];
-    __shared__ float se[INK2_DC_G][INK2_DC_KF];
-    __shared__ float mx[INK2_DC_G];
-    const int db = blockIdx.x, kh = blockIdx.y, i = blockIdx.z, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    const int ng = a.nh / a.nkv, pi = pos[i];
-    const int lo = a.global ? 0 : (pi - a.window + 1 > 0 ? pi - a.window + 1 : 0);
-    const int nk = pi - lo + 1, s0 = lo % a.R;
-    ink2_dcore_max(sk, lg, i, kh, ng, nk, nks, a, mx);
-    const int h = kh * ng + (w < ng ? w : 0);
-    const float *li = lg + ((ulong64)i * a.nh + h) * nks;
-    const ulong64 coff = (ulong64)kh * a.hd + (ulong64)db * 32;
-    float wv[NW];
-    float lv[INK2_DC_K / 32];
-    auto load = [&](int r0) {   // value x: key x / 32, dimension x % 32
+            for (int j = 0; j < 17; j++) { const int x = st + 128 * j; if (x / 17 < n) vraw[x] = X.w[j]; }
+            asm volatile("bar.sync 1, 128;" ::: "memory");
+            if (st < n) {
+                const unsigned short *wv = vraw + st * 17;
+                const float dd = __half2float(__ushort_as_half(wv[0]));
 #pragma unroll
-        for (int j = 0; j < NW; j++) {
-            const int x = tid + 128 * j, k = x >> 5;
-            if (r0 + k < nk) {
-                int row = s0 + r0 + k;
-                if (row >= a.R) row -= a.R;
-                wv[j] = vr[(ulong64)row * a.C + coff + (x & 31)];
+                for (int l2 = 0; l2 < 16; l2++) {   // two values a halfword: (float)q exactly, by the 2^23 offset
+                    const unsigned int u = (unsigned int)wv[1 + l2] ^ 0x8080u;
+                    vt[b][2 * l2][st] = (__int_as_float(__byte_perm(u, 0x4B000000u, 0x7540)) - 8388736.0f) * dd;
+                    vt[b][2 * l2 + 1][st] = (__int_as_float(__byte_perm(u, 0x4B000000u, 0x7541)) - 8388736.0f) * dd;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                const int x = st + 128 * j, k = x >> 3, part = x & 7;
+                if (k < n) {
+                    vt[b][part * 4][k] = X.f[j].x; vt[b][part * 4 + 1][k] = X.f[j].y;
+                    vt[b][part * 4 + 2][k] = X.f[j].z; vt[b][part * 4 + 3][k] = X.f[j].w;
+                }
             }
         }
-        if (w < ng)
 #pragma unroll
-            for (int c = 0; c < INK2_DC_KF / 32; c++)
-                if (r0 + c * 32 + lane < nk) lv[c] = li[r0 + c * 32 + lane];
+        for (int g = 0; g < INK2_DC_G; g++)
+            if (g < ng && sw * 32 < n) se[b][g][sw * 32 + lane] = sw * 32 + lane < n ? expf(X.lp[g] - mxr[g]) : 0.0f;
     };
-    load(0);
+    // tile k's words in X(k % 2), loaded at the start of the iteration before the one that stages it (the barrier that
+    // ends an iteration waits for the loads in flight, so a load gets the whole iteration)
+    if (stg) {
+        load(0, X0);
+        if (nt > 1) load(INK2_DC_K, X1);
+        stage(0, 0, X0);
+    }
+    __syncthreads();
     float acc = 0.0f, sum = 0.0f;
-    const float m = mx[w < ng ? w : 0];
-    for (int r0 = 0; r0 < nk; r0 += INK2_DC_KF) {
-        const int n = nk - r0 < INK2_DC_KF ? nk - r0 : INK2_DC_KF;
-        __syncthreads();
+    // iteration t: the chains run tile t from buffer t % 2; the staging warps load tile t + 2 into X(t % 2), then
+    // stage tile t + 1 from X((t + 1) % 2) into the other buffer
+    auto step = [&](int t, words &XL, const words &XS) {
+        const int b = t & 1, r0 = t * INK2_DC_K, n = nk - r0 < INK2_DC_K ? nk - r0 : INK2_DC_K;
+        if (stg) {
+            if (t + 2 < nt) load(r0 + 2 * INK2_DC_K, XL);
+            if (t + 1 < nt) stage(r0 + INK2_DC_K, b ^ 1, XS);
+        } else if (w < ng) {
+            const float *ev = se[b][w], *vv = vt[b][lane];
+            for (int k = 0; k < n; k += 32) {   // a chunk of 32 keys, chunks ascending
+                // its 32 e (zeros past the range, as the stage stores them) and values; the e summed in k_ink2_attn's
+                // tree (__shfl_down from 16: lane i adds lane i + o, o = 16, 8, 4, 2, 1; lane 0's value is the chunk's
+                // sum), by every lane from its registers, then added to the head's sum; then the chain over the keys
+                float e[32], v[32];
 #pragma unroll
-        for (int j = 0; j < NW; j++) if ((tid + 128 * j) >> 5 < n) vs[(tid + 128 * j) >> 5][lane] = wv[j];
-        if (w < ng) ink2_dcore_e<INK2_DC_KF>(lv, n, lane, m, se[w], &sum);
-        if (r0 + INK2_DC_KF < nk) load(r0 + INK2_DC_KF);
+                for (int u = 0; u < 8; u++) {
+                    const float4 e4 = *(const float4 *)(ev + k + 4 * u);
+                    e[4 * u] = e4.x; e[4 * u + 1] = e4.y; e[4 * u + 2] = e4.z; e[4 * u + 3] = e4.w;
+                }
+                if (k + 32 <= n) {
+#pragma unroll
+                    for (int u = 0; u < 8; u++) {
+                        const float4 v4 = *(const float4 *)(vv + k + 4 * u);
+                        v[4 * u] = v4.x; v[4 * u + 1] = v4.y; v[4 * u + 2] = v4.z; v[4 * u + 3] = v4.w;
+                    }
+                }
+                float t16[16], t8[8], t4[4], t2[2];
+#pragma unroll
+                for (int x = 0; x < 16; x++) t16[x] = e[x] + e[x + 16];
+#pragma unroll
+                for (int x = 0; x < 8; x++) t8[x] = t16[x] + t16[x + 8];
+#pragma unroll
+                for (int x = 0; x < 4; x++) t4[x] = t8[x] + t8[x + 4];
+#pragma unroll
+                for (int x = 0; x < 2; x++) t2[x] = t4[x] + t4[x + 2];
+                sum += t2[0] + t2[1];
+                if (k + 32 <= n) {
+#pragma unroll
+                    for (int u = 0; u < 32; u++) acc = fmaf(e[u], v[u], acc);
+                } else {
+                    for (int u = 0; k + u < n; u++) acc = fmaf(ev[k + u], vv[k + u], acc);
+                }
+            }
+        }
         __syncthreads();
-        if (w < ng)
-            for (int k = 0; k < n; k++) acc = fmaf(se[w][k], vs[k][lane], acc);
+    };
+    for (int t = 0; t < nt; t += 2) {
+        step(t, X0, X1);
+        if (t + 1 < nt) step(t + 1, X1, X0);
     }
     if (w < ng) {
-        const float total = sum + expf(sk[(ulong64)i * a.nh + h] - m);
-        att[(ulong64)i * a.Q + (ulong64)h * a.hd + db * 32 + lane] = acc / total;
+        const int hw = kh * ng + w;
+        const float total = sum + expf(sk[(ulong64)i * a.nh + hw] - mx[w]);
+        att[(ulong64)i * a.Q + (ulong64)hw * a.hd + db * 32 + lane] = acc / total;
     }
+}
+extern "C" __global__ void __launch_bounds__(INK2_DC_T, 1) k_ink2_attn_dcore_q8(const unsigned char *vr, const float *sk,
+                                                                            const int *pos, const float *lg, float *att,
+                                                                            int nks, ink2_attn_args a) {
+    ink2_dc_body<true>(NULL, vr, sk, pos, lg, att, nks, a);
+}
+extern "C" __global__ void __launch_bounds__(INK2_DC_T, 1) k_ink2_attn_dcore(const float *vr, const float *sk, const int *pos,
+                                                                         const float *lg, float *att, int nks,
+                                                                         ink2_attn_args a) {
+    ink2_dc_body<false>(vr, NULL, sk, pos, lg, att, nks, a);
 }

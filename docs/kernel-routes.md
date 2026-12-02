@@ -319,6 +319,14 @@ Around the matvec:
     pair's own expression in the pair's order, so every row is the pair's bit
     for bit; TEST-ONLY `RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE=1` keeps the
     pair.
+  - R4.48.64.24: the logits on a q8 ring load the keys' head slices
+    coalesced into shared memory and give each thread one key for two
+    heads, every value decoded once in registers. The core runs 256
+    threads a block: four staging warps load tile t + 2 and write tile
+    t + 1 (values decoded once, stored dimension-major; e for every head)
+    while the chain warps run tile t, each forming its chunks' sums in the
+    pair's tree from the e it holds. The same bits; at 32K keys a global
+    call's logits and core take about 380 us together, against 1,280.
   - Measured on the 16 GB file (A0) on a 16 GB sm_120 GPU with the resident
     prompt: a 512-token prompt reads 217 against 201 tokens a second (4.61
     against 4.97 ms a prompt token). The attention kernels take 0.288 against
