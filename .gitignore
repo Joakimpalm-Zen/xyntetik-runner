@@ -370,6 +370,8 @@ test-instances-oom
 test-instances-oom.exe
 test-prompt-oom
 test-prompt-oom.exe
+test-session-device-fail
+test-session-device-fail.exe
 test-envelope
 test-envelope.exe
 test-sha256

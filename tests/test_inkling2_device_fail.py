@@ -196,12 +196,17 @@ def test_completions_carry_the_device_detail(runner_bin, tiny):
     assert out["runner_telemetry"]["finish_detail"] == "device_failed", out
 
 
-# (3) sessions: a device-cut generation is not a "length" answer
-def test_a_session_answers_a_device_failure_as_500(runner_bin, tiny, tmp_path):
+# (3) sessions. On this route a session is refused before it can generate (409 session_unsupported since #1083: a
+# recurrent model on a device keeps state the host cannot restore), so no device failure can reach a session here and
+# this file pins the refusal. The decode failure stays armed: were the refusal ever lifted, this test would meet the
+# device's 500 instead and say so. The other half, a generation the device cuts on a model whose sessions still save
+# answering 500 device_failed (not a "length" answer), is tests/test_session_device_fail.c (R6.144), which replaced
+# the test that asserted it here.
+def test_a_session_on_the_device_route_is_refused_with_409(runner_bin, tiny, tmp_path):
     with _server_args(runner_bin, tiny, SERVER_DECODE_FAIL, "--sessions", str(tmp_path / "s")) as srv:
         code, out = _post_h(srv, "/v1/runner/sessions", {"prompt": PROMPT, "max_tokens": 4, "temperature": 0})
-    assert code == 500, (code, out)
-    assert out["error"]["code"] == "device_failed", out
+    assert code == 409, (code, out)
+    assert out["error"]["code"] == "session_unsupported", out
 
 
 # (4) no receipt for a turn the device cut short (the CLI writes none either); a healthy turn writes one
