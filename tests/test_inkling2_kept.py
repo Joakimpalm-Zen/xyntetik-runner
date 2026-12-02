@@ -34,7 +34,8 @@ def _env(**extra):
     e = dict(os.environ, RUNNER_INKLING2_CUDA="1")
     e.pop("RUNNER_INKLING2_ROUTE", None)
     for k in ("RUNNER_INKLING2_CUDA_TEST_FREE", "RUNNER_INKLING2_CUDA_TEST_PLACEMENT",
-              "RUNNER_INKLING2_CUDA_TEST_HOST_VIEWS", "RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV"):
+              "RUNNER_INKLING2_CUDA_TEST_HOST_VIEWS", "RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV",
+              "RUNNER_INKLING2_CUDA_TEST_STEP", "RUNNER_INKLING2_CUDA_TEST_NO_STEP"):
         e.pop(k, None)
     e.update({k: v for k, v in extra.items() if v is not None})
     return e
@@ -101,8 +102,8 @@ def test_the_sentence_when_nothing_fits_reads_the_figure(runner_bin, tiny):
 # RUNNER_INKLING2_CUDA_TEST_ALLOC_FAIL=1, armed at the first forward). A server of two slots then serves a prompt and
 # its decode, a long generation on one slot with a request on the other beside it, and a rewind (a prompt sharing the
 # first one's start): every answer equals the same run's without the refusal, byte for byte, and no allocation was
-# asked for. On the default route (the resident prompt and decode step) and on the per-product route (TEST-ONLY
-# NO_STEP and NO_PROMPT_DEV), whose products check their buffers at every call.
+# asked for. Exercise both the test-enabled resident decode step with resident prompt and the per-product
+# route, whose products check their buffers at every call.
 # L3: every buffer check refused as an allocation (=2) on the per-product route: the request fails as a device
 # failure, the server stays up and answers the next request (that slot then refuses as a device failure: the existing
 # rule, tests/test_inkling2_device_fail.py), and the process never exits.
@@ -116,7 +117,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "conformance"))
 from harness import RunnerServer  # noqa: E402
 
 BASE = " ".join(["the quick brown fox jumps over the lazy dog"] * 4)   # byte tokens: 179 of them
-PER_PRODUCT = {"RUNNER_INKLING2_CUDA_TEST_NO_STEP": "1", "RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV": "1"}
+PER_PRODUCT = {"RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV": "1"}
 REFUSED = "TEST-ONLY: inkling2_loop: a device allocation of"
 
 
@@ -169,10 +170,29 @@ def _scenario(runner_bin, model, extra_env, log):
     return out, Path(log).read_text(errors="replace")
 
 
-@pytest.mark.parametrize("route", ["default", "per-product"])
+def test_retired_no_step_switch_warns_once_across_slots(runner_bin, tiny, tmp_path):
+    _fit(runner_bin, tiny)
+    log = tmp_path / "retired-switch.log"
+    with RunnerServer(str(runner_bin), str(tiny), ctx=CTX, parallel=2,
+                      env=_env(RUNNER_INKLING2_CUDA_TEST_NO_STEP="1"), log_path=str(log),
+                      extra_args=["--gpu", "auto", "-t", "2", "-b", "16", "--kv", "q8"]) as srv:
+        code, body = _post(srv, {"prompt": BASE, "max_tokens": 4, "temperature": 0})
+    assert code == 200, body
+    output = log.read_text(errors="replace")
+    assert "inkling2_loop: the weights on CUDA" in output, output
+    warning = ("RUNNER_INKLING2_CUDA_TEST_NO_STEP retired: per-op decode is the default; "
+               "RUNNER_INKLING2_CUDA_TEST_STEP=1 requests the step")
+    assert output.count(warning) == 1, output
+
+
+@pytest.mark.parametrize("route", ["default", "resident", "per-product"])
 def test_after_the_load_the_route_asks_for_no_device_memory(runner_bin, tiny, tmp_path, route):
     _fit(runner_bin, tiny)   # skips on a host with no CUDA device
-    extra = PER_PRODUCT if route == "per-product" else {}
+    extra = {
+        "default": {},
+        "resident": {"RUNNER_INKLING2_CUDA_TEST_STEP": "1"},
+        "per-product": PER_PRODUCT,
+    }[route]
     plain, log_p = _scenario(runner_bin, tiny, extra, tmp_path / "plain.log")
     refused, log_r = _scenario(runner_bin, tiny, {**extra, "RUNNER_INKLING2_CUDA_TEST_ALLOC_FAIL": "1"},
                                tmp_path / "refused.log")

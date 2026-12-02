@@ -28,10 +28,10 @@ CTX = 64
 # the first expert body fails: the prompt's first chunk, whose forward is batched
 PREFILL_FAIL = {"RUNNER_INKLING2_CUDA_TEST_EXP_FAIL": "0"}
 # the first resident decode step fails: the CLI's first generated token's forward
-DECODE_FAIL = {"RUNNER_INKLING2_CUDA_TEST_STEP_FAIL": "0"}
+DECODE_FAIL = {"RUNNER_INKLING2_CUDA_TEST_STEP": "1", "RUNNER_INKLING2_CUDA_TEST_STEP_FAIL": "0"}
 # the server feeds a prompt's last token alone, its step 0 (a recurrent fold's prefill shape, engine_feed_prompt):
 # step 2 is the second generated token's forward
-SERVER_DECODE_FAIL = {"RUNNER_INKLING2_CUDA_TEST_STEP_FAIL": "2"}
+SERVER_DECODE_FAIL = {"RUNNER_INKLING2_CUDA_TEST_STEP": "1", "RUNNER_INKLING2_CUDA_TEST_STEP_FAIL": "2"}
 
 
 def _env(extra=None):
@@ -69,6 +69,19 @@ def test_a_prefill_failure_is_named_and_stops_the_prompt(runner_bin, tiny):
 def test_a_decode_failure_ends_the_run_with_an_error_not_a_crash(runner_bin, tiny):
     r = _run(runner_bin, tiny, DECODE_FAIL, "-p", PROMPT, "-n", "4")
     assert r.returncode == 1, (r.returncode, r.stderr[-2000:])
+    assert "error: generation stopped: a forward failed on the device" in r.stderr, r.stderr[-2000:]
+
+
+# The fixture runs eight expert bodies per forward, including each resident prompt chunk.
+# Use the same decode forwards as the forward-failure controls below: CLI 7, server 8.
+PER_OP_DECODE_FAIL = {"RUNNER_INKLING2_CUDA_TEST_EXP_FAIL": str(7 * 8)}
+SERVER_PER_OP_DECODE_FAIL = {"RUNNER_INKLING2_CUDA_TEST_EXP_FAIL": str(8 * 8)}
+
+
+def test_default_per_op_decode_failure_ends_the_cli_with_an_error(runner_bin, tiny):
+    r = _run(runner_bin, tiny, PER_OP_DECODE_FAIL, "-p", PROMPT, "-n", "6")
+    assert r.returncode == 1, (r.returncode, r.stderr[-2000:])
+    assert "the expert body of " in r.stderr, r.stderr[-2000:]
     assert "error: generation stopped: a forward failed on the device" in r.stderr, r.stderr[-2000:]
 
 
@@ -112,6 +125,16 @@ def test_the_server_ends_a_decode_failure_as_an_error_finish(runner_bin, tiny):
     assert body["usage"]["completion_tokens"] < 4, body
     # the failed instance refuses the next request as a device failure, not a full context
     assert code2 == 500 and body2["error"]["code"] == "device_failed", (code2, body2)
+
+
+def test_default_per_op_decode_failure_leaves_the_server_up(runner_bin, tiny):
+    with _server(runner_bin, tiny, SERVER_PER_OP_DECODE_FAIL) as srv:
+        code, body = _post(srv, "/v1/completions", {"prompt": PROMPT, "max_tokens": 6, "temperature": 0})
+        assert code == 200 and body["choices"][0]["finish_reason"] == "error", (code, body)
+        assert 0 < body["usage"]["completion_tokens"] < 6, body
+        assert body["runner_telemetry"]["finish_detail"] == "device_failed", body
+        code, body = _post(srv, "/v1/completions", {"prompt": PROMPT, "max_tokens": 1, "temperature": 0})
+        assert code == 500 and body["error"]["code"] == "device_failed", (code, body)
 
 
 # ---- PR #1065 second read: every surface, the flag's scope, and co-batched slots
