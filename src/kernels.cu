@@ -9578,7 +9578,8 @@ extern "C" __global__ void k_qknorm_full(float *v, const float *w, int hd, float
 #define INK2_DC_G 4
 #define INK2_DC_K 128
 #define INK2_DC_T 256
-// the logits of key jr0 + r (r < INK2_DL_K) for heads g0 and g0 + 2 of the group, from the query rows qs
+// the logits of key jr0 + r (r < INK2_DL_K) for heads g0 and g0 + 2 of the group: s * scale + bias as ONE fmaf, the
+// value k_ink2_attn_logits's contracted s * a.scale + bias gives (written out, so no path's mul and add are left apart)
 __device__ __forceinline__ void ink2_dl_store(float sa, float sb, int g0, int jr, int j, int pi, int ng, int kh, int i,
                                               const float *rl, float *lg, int nks, const ink2_attn_args &a) {
     const int d = pi - j;
@@ -9588,7 +9589,7 @@ __device__ __forceinline__ void ink2_dl_store(float sa, float sb, int g0, int jr
         if (g < ng) {
             const int h = kh * ng + g;
             const float *bias = rl + ((ulong64)i * a.nh + h) * a.ext;
-            lg[((ulong64)i * a.nh + h) * nks + jr] = (u ? sb : sa) * a.scale + (d < a.ext ? bias[d] : 0.0f);
+            lg[((ulong64)i * a.nh + h) * nks + jr] = fmaf(u ? sb : sa, a.scale, d < a.ext ? bias[d] : 0.0f);
         }
     }
 }
@@ -9707,7 +9708,7 @@ __device__ __forceinline__ void ink2_dl_body(const float *q, const float *kf, co
         float sc = 0.0f;
         for (int e = 0; e < hd; e++) sc = fmaf(qs[g * hd + e], ks[rr * hs + e], sc);
         const float *bias = rl + ((ulong64)i * a.nh + h) * a.ext;
-        lg[((ulong64)i * a.nh + h) * nks + jrr] = sc * a.scale + (d < a.ext ? bias[d] : 0.0f);
+        lg[((ulong64)i * a.nh + h) * nks + jrr] = fmaf(sc, a.scale, d < a.ext ? bias[d] : 0.0f);
     }
 }
 extern "C" __global__ void __launch_bounds__(128) k_ink2_attn_dlg(const float *q, const float *kr, const float *rl,
