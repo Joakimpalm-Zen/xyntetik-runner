@@ -35,7 +35,7 @@ def _env(**extra):
     e.pop("RUNNER_INKLING2_ROUTE", None)
     for k in ("RUNNER_INKLING2_CUDA_TEST_FREE", "RUNNER_INKLING2_CUDA_TEST_PLACEMENT",
               "RUNNER_INKLING2_CUDA_TEST_HOST_VIEWS", "RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV",
-              "RUNNER_INKLING2_CUDA_TEST_STEP"):
+              "RUNNER_INKLING2_CUDA_TEST_STEP", "RUNNER_INKLING2_CUDA_TEST_NO_STEP"):
         e.pop(k, None)
     e.update({k: v for k, v in extra.items() if v is not None})
     return e
@@ -168,6 +168,21 @@ def _scenario(runner_bin, model, extra_env, log):
             out["health"] = h.status
         out["alive"] = srv.proc.poll() is None
     return out, Path(log).read_text(errors="replace")
+
+
+def test_retired_no_step_switch_warns_once_across_slots(runner_bin, tiny, tmp_path):
+    _fit(runner_bin, tiny)
+    log = tmp_path / "retired-switch.log"
+    with RunnerServer(str(runner_bin), str(tiny), ctx=CTX, parallel=2,
+                      env=_env(RUNNER_INKLING2_CUDA_TEST_NO_STEP="1"), log_path=str(log),
+                      extra_args=["--gpu", "auto", "-t", "2", "-b", "16", "--kv", "q8"]) as srv:
+        code, body = _post(srv, {"prompt": BASE, "max_tokens": 4, "temperature": 0})
+    assert code == 200, body
+    output = log.read_text(errors="replace")
+    assert "inkling2_loop: the weights on CUDA" in output, output
+    warning = ("RUNNER_INKLING2_CUDA_TEST_NO_STEP retired: per-op decode is the default; "
+               "RUNNER_INKLING2_CUDA_TEST_STEP=1 requests the step")
+    assert output.count(warning) == 1, output
 
 
 @pytest.mark.parametrize("route", ["default", "resident", "per-product"])

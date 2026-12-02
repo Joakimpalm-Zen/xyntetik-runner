@@ -225,8 +225,15 @@ static bool step_can_run(ink2_rt *r, gpu_ink2 *h, ink2_step_mode mode) {
     free(apps);
     return ok;
 }
-// The per-op decode is faster on the release anchors. Tests can still request the resident step.
+static pthread_once_t retired_step_warning_once = PTHREAD_ONCE_INIT;
+static void warn_retired_step_switch(void) {
+    fprintf(stderr, "note: RUNNER_INKLING2_CUDA_TEST_NO_STEP retired: per-op decode is the default; "
+                    "RUNNER_INKLING2_CUDA_TEST_STEP=1 requests the step\n");
+}
+// R4.48.64.18: paired reads on b98 and UD-Q8_K_XL found lower per-token decode time on the per-op route.
 static bool step_requested(void) {
+    const char *retired = getenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP");
+    if (retired && !strcmp(retired, "1")) pthread_once(&retired_step_warning_once, warn_retired_step_switch);
     const char *v = getenv("RUNNER_INKLING2_CUDA_TEST_STEP");
     return v && !strcmp(v, "1");
 }

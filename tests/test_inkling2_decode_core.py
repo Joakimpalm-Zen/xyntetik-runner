@@ -14,6 +14,7 @@ test: it skips without a CUDA device, and scripts/cuda-gate.sh's ink2-decode-cor
 test-cuda-ink2-decode-core) allows no such skip.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -39,12 +40,14 @@ def _env(extra):
 
 def _rows(runner_bin, model, tmp_path, tag, kv, batch, extra):
     out = tmp_path / f"rows-{tag}.f32"
+    receipt = tmp_path / f"route-{tag}.json"
     r = subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "auto", "-c", "512", "-b", str(batch), "--kv", kv,
-                        "-t", "2", "-p", PROMPT, "-n", "16", "--temp", "0", "--no-tray"],
+                        "-t", "2", "-p", PROMPT, "-n", "16", "--temp", "0", "--no-tray", "--record", str(receipt)],
                        capture_output=True, encoding="utf-8", errors="replace", timeout=600,
                        env=_env({"RUNNER_INKLING2_ROWS": str(out), **extra}))
     assert r.returncode == 0, (tag, r.stderr[-2000:])
-    return r, out.read_bytes()
+    route = json.loads(receipt.read_text())["profile"]["route"]
+    return r, out.read_bytes(), route
 
 
 @pytest.fixture(scope="module")
@@ -56,13 +59,15 @@ def tiny(tmp_path_factory):
 @pytest.mark.parametrize("step", ["on", "off"])
 @pytest.mark.parametrize("batch", [1, 8])
 def test_the_decode_core_keeps_the_pairs_rows(runner_bin, tiny, tmp_path, kv, step, batch):
-    base = {} if step == "on" else {"RUNNER_INKLING2_CUDA_TEST_NO_STEP": "1"}
-    new, rows_new = _rows(runner_bin, tiny, tmp_path, "new", kv, batch, base)
+    base = {"RUNNER_INKLING2_CUDA_TEST_STEP": "1"} if step == "on" else {}   # R4.48.64.18: the step is opt-in
+    new, rows_new, new_route = _rows(runner_bin, tiny, tmp_path, "new", kv, batch, base)
     if "inkling2_loop: the weights on CUDA" not in new.stderr:
         pytest.skip("no CUDA device here: the decode's attention by K/V head is a CUDA host's")
-    old, rows_old = _rows(runner_bin, tiny, tmp_path, "old", kv, batch,
+    old, rows_old, old_route = _rows(runner_bin, tiny, tmp_path, "old", kv, batch,
                           {**base, "RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE": "1"})
     assert "inkling2_loop: the weights on CUDA" in old.stderr, old.stderr[-2000:]
+    for route in (new_route, old_route):
+        assert f"step={step}" in route["backend_detail"].split(), route
     # the prompt's rows and the decode's were dumped, past the q8 core's tile of 256 keys (a short dump would compare
     # nothing)
     assert len(rows_new) >= 300 * 264 * 4, len(rows_new)

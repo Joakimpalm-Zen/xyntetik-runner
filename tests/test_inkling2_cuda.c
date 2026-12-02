@@ -2148,21 +2148,26 @@ int main(int argc, char **argv) {
         {
             int same = 0, sets = 0;
             const long d0 = gpu_ink2_test_attn_dcores(NULL);
-            const char *nst = getenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP");
+            const char *nst = getenv("RUNNER_INKLING2_CUDA_TEST_STEP");
             char keep[8];
             snprintf(keep, sizeof keep, "%s", nst ? nst : "");
             for (int f = 1; f <= 2; f++)
                 for (int q8 = 0; q8 < 2; q8++)
                     for (int st = 0; st < 2; st++) {
-                        plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", st ? "" : "1");
+                        plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP", st ? "1" : "");
                         kv_q8_on = q8;
                         model_t *dc = load(argv[f], true, false, 1);
                         plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE", "1");
                         model_t *pr = load(argv[f], true, false, 1);
                         plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE", "");
                         kv_q8_on = false;
-                        plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", keep);
+                        plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP", keep);
                         float *a = dc ? rows_n(dc, PROMPT_L, 40) : NULL, *b = pr ? rows_n(pr, PROMPT_L, 40) : NULL;
+                        const long dc_steps = dc ? model_inkling2_cuda_step_calls(dc) : -1;
+                        const long ref_steps = pr ? model_inkling2_cuda_step_calls(pr) : -1;
+                        CHECK(dc && pr && (st ? dc_steps > 0 && ref_steps > 0 : dc_steps < 0 && ref_steps < 0),
+                              "(dc) %s dense, %s ring, step %s: %ld production and %ld reference resident steps",
+                              f == 1 ? "f32" : "bf16", q8 ? "q8" : "f32", st ? "on" : "off", dc_steps, ref_steps);
                         same += a && b && !memcmp(a, b, sizeof(float) * 40 * (size_t)dc->n_vocab);
                         sets++;
                         free(a); free(b);
