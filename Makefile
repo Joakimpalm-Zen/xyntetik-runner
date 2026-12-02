@@ -5558,6 +5558,12 @@ test-cuda-ink2-decode-core: runner
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/ink2-decode-core.xml tests/test_inkling2_decode_core.py
 	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' .build/ci/ink2-decode-core.xml
 
+# R4.48.64.19: every row is identical with the legacy scratch floor and the fitted logits buffer.
+test-cuda-ink2-logits-rung: runner
+	@mkdir -p .build/ci
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/ink2-logits-rung.xml tests/test_inkling2_logits_rung.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' .build/ci/ink2-logits-rung.xml
+
 # The tests anchored outside this repository (R6.68.11): torch's float32
 # forward and autograd, transformers' activations, Hugging Face tokenizers,
 # an independent Ed25519, sigstore's model signing, and one real model file.
