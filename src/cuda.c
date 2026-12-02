@@ -14566,7 +14566,9 @@ void gpu_ink2_kv_free(gpu_ink2_kv *kv) {
 }
 bool gpu_ink2_attn_ok(const gpu_ink2 *h) { return h && h->f_attn && h->f_attn_lg; }
 // the stored logits' buffer: a chunk's queries x nh x the most keys a query admits, at most this many bytes (the core
-// then runs its queries in groups the buffer holds; at least one query, the one case that grows it)
+// then runs its queries in groups the buffer holds; at least one query, the one case that grows it). After the pair
+// (k_ink2_attn[_q8]) a row holds e = expf(logit - max), written in place; after the one-query core by K/V head
+// (k_ink2_attn_dcore[_q8], R4.48.64.20) it still holds the logits. Nothing reads it after the core either way: scratch.
 #define INK2_LOGITS_CAP ((size_t)16 << 20)
 static size_t ink2_logits_bytes(int T, int nh, int nk_max) {
     const size_t one = sizeof(float) * (size_t)nh * (size_t)nk_max, all = one * (size_t)T;
