@@ -5109,6 +5109,7 @@ ROOT_PYTEST_TESTS = \
 #   tests/test_attn_knobs.py     test (after generating test-attn/*.gguf)
 #   tests/test_deepseek2.py      test-deepseek2
 #   tests/test_inkling2_decode_core.py test-cuda-ink2-decode-core (a CUDA host's, scripts/cuda-gate.sh)
+#   tests/test_inkling2_logits_rung.py test-cuda-ink2-logits-rung (a CUDA host's, scripts/cuda-gate.sh)
 #   tests/test_moe.py            test-moe / test-cuda-gated
 #   tests/test_prune_experts.py  test-prune-experts
 #   tests/test_weight_io_bench.py test-weight-io-bench
@@ -5116,6 +5117,7 @@ ROOT_PYTEST_EXCLUDE = \
     tests/test_attn_knobs.py \
     tests/test_deepseek2.py \
     tests/test_inkling2_decode_core.py \
+    tests/test_inkling2_logits_rung.py \
     tests/test_moe.py \
     tests/test_prune_experts.py \
     tests/test_weight_io_bench.py
