@@ -218,6 +218,7 @@ prove that a missing factor, declined path or device failure is detected.
 | `RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1` | Keep the non-resident prompt rather than the resident prompt (independent of `TEST_STEP`). |
 | `RUNNER_INKLING2_CUDA_TEST_NO_DENSE_GROUP=1` | Use separate launches for the five independent dense products in per-op decode. |
 | `RUNNER_INKLING2_CUDA_TEST_LOGITS_G` | Retired. The prompt's attention stores no logits at two or more queries, and the stored logits are the one-query floor. Setting it prints a note once. |
+| `RUNNER_INKLING2_CUDA_TEST_DENSE_COUNTS=1` | Print per-op singleton application and dense launch counts at teardown. |
 | `RUNNER_INKLING2_CUDA_TEST_PROMPT_T` | Cap the resident prompt's program width (at least 4), so a chunk runs in pieces. |
 | `RUNNER_INKLING2_CUDA_TEST_PROMPT_HEAD_COLS` | The columns a piece of a keep-all prompt's head (default 16), to show the rows do not depend on it. |
 | `RUNNER_INKLING2_CUDA_TEST_PROMPT_POISON=1` | Overwrite the scratch the resident prompt's rows alias when its core returns, to show no row is live across that core. |

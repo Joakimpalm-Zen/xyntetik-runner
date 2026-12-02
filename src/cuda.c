@@ -13205,6 +13205,7 @@ struct gpu_ink2 {
     CUdeviceptr apm; size_t apm_cap;
     CUfunction f_dense_group;
     bool dense_group_off;
+    long n_dense_apps, n_grouped_apps;
     unsigned char *hq; size_t hq_cap;   // R4.48.8.5: a chunk's K or V as q8 rows on the host (gpu_ink2_attn)
     CUdeviceptr aq, arl, ask, apos, aatt, alg;
     size_t aq_cap, arl_cap, ask_cap, apos_cap, aatt_cap, alg_cap;
@@ -14930,7 +14931,8 @@ static bool ink2_block_dense_group(gpu_ink2 *h, const gpu_ink2_block *b, int H, 
     ink2_dense_group group = {0};
     for (int j = 0; j < INK2_DENSE_PRODUCTS; j++) {
         const int i = b->vi[roles[j]], type = b->vtype[roles[j]];
-        if (i < 0 || i >= h->n || (type != T_Q4_K && type != T_Q5_K && type != T_Q6_K && type != T_Q8_0 && type != T_BF16))
+        if (i < 0 || i >= h->n || !gpu_ink2_runs(h, type) ||
+            (type != T_Q4_K && type != T_Q5_K && type != T_Q6_K && type != T_Q8_0 && type != T_BF16))
             return true;
         group.products[j] = (ink2_dense_product){ h->t[i].rows, inputs[j], outputs[j], H, widths[j], type };
     }
@@ -15033,7 +15035,12 @@ static bool ink2_block_core(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink
         void *p[] = { &h->aatt, &h->bga, &n };
         ok = ok && ink2_launch1(h->f_gate, ((unsigned)n + 127) / 128, 1, p);
     }
-    return ok && ink2_block_mv(h, b, GI2_O, Q, H, T, h->aatt, dout);
+    ok = ok && ink2_block_mv(h, b, GI2_O, Q, H, T, h->aatt, dout);
+    if (ok && per_op && T == 1) {
+        h->n_dense_apps++;
+        h->n_grouped_apps += grouped;
+    }
+    return ok;
 }
 bool gpu_ink2_attn_block(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink2_block *b, int T, const int *pos,
                          const float *xq, const float *xk, const float *xv, float *out) {
@@ -15881,6 +15888,10 @@ size_t gpu_ink2_lin_out_bytes(gpu_ink2 *h) {
 }
 void gpu_ink2_free(gpu_ink2 *h) {
     if (!h) return;
+    const char *report = getenv("RUNNER_INKLING2_CUDA_TEST_DENSE_COUNTS");
+    if (report && !strcmp(report, "1") && h->n_dense_apps)
+        fprintf(stderr, "inkling2_loop: attention dense applications %ld, grouped %ld, launches %ld\n",
+                h->n_dense_apps, h->n_grouped_apps, 6 * h->n_dense_apps - 4 * h->n_grouped_apps);
     if (cu.CtxSetCurrent(h->ctx) == 0) {
         ink2_step_free(h);   // D1d.3b: the resident step's program
         ink2_prompt_free(h);   // R4.48.47 stage A: the resident prompt's

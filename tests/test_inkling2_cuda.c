@@ -1143,13 +1143,11 @@ static double sw_worst(gpu_ink2 *h, float gc, float uc, int F, int bounded, int 
 }
 
 #ifdef RUNNER_GPU_CUDA
-static void test_dense_group(void) {
-    static const int types[5] = { T_Q4_K, T_Q5_K, T_Q6_K, T_Q8_0, T_BF16 };
-    static const int ni[5] = { 256, 512, 768, 416, 257 }, no[5] = { 13, 37, 9, 28, 17 };
+static void test_dense_group_case(const int *types, const int *ni, const int *no, const char *label) {
     gpu_ink2 *h = gpu_ink2_bind();
     int ids[5] = { -1, -1, -1, -1, -1 };
     const float *inputs[5];
-    float x[5][768];
+    float x[5][2304];
     uint32_t seed = 93759;
     bool ok = h != NULL;
     for (int j = 0; ok && j < 5; j++) {
@@ -1176,8 +1174,20 @@ static void test_dense_group(void) {
     long diffs[5] = { -1, -1, -1, -1, -1 };
     ok = ok && gpu_ink2_test_dense_group(h, ids, types, ni, no, inputs, diffs);
     for (int j = 0; j < 5; j++)
-        CHECK(ok && diffs[j] == 0, "(dense group) %s: %ld of %d rows differ", ggml_type_name(types[j]), diffs[j], no[j]);
+        CHECK(ok && diffs[j] == 0, "(dense group) %s product %d, %s: %ld of %d rows differ", label, j, ggml_type_name(types[j]), diffs[j], no[j]);
     gpu_ink2_free(h);
+}
+
+static void test_dense_group(void) {
+    static const int types[5] = { T_Q4_K, T_Q5_K, T_Q6_K, T_Q8_0, T_BF16 };
+    static const int short_in[5] = { 256, 512, 768, 416, 257 }, short_out[5] = { 13, 37, 9, 28, 17 };
+    static const int real_in[5] = { 2304, 2304, 2304, 2304, 2304 };
+    static const int real_out[5] = { 3072, 1024, 1024, 384, 3072 };
+    static const int q4[5] = { T_Q4_K, T_Q4_K, T_Q4_K, T_Q4_K, T_Q4_K };
+    static const int q6[5] = { T_Q6_K, T_Q6_K, T_Q6_K, T_Q6_K, T_Q6_K };
+    test_dense_group_case(types, short_in, short_out, "mixed");
+    test_dense_group_case(q4, real_in, real_out, "real Q4_K");
+    test_dense_group_case(q6, real_in, real_out, "real Q6_K");
 }
 #endif
 

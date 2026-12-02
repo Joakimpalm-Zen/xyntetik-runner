@@ -72,6 +72,7 @@
 #                on a CUDA host: device failures and their answers, the kept KV, the
 #                ladder, the resident prompt, the IQ4_NL alignment; no device skip
 #                allowed, R6.144)
+#   ink2-dense-group  make test-cuda-ink2-dense-group (counted grouped and solo row bytes)
 #   cpu-cuda     scripts/cpu_cuda_check.py on one small model (byte identity)
 #   binary-unchanged  the runner's sha256 after every step equals the one before
 # Every make target the steps name is in DEVICE_STEPS below, and every
@@ -334,7 +335,7 @@ FAIL=0
 # Run the gate on a release build with tools/release-make first on PATH.
 exe_sha() { "$PY" -c "import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$EXE"; }
 SHA0=$(exe_sha)
-DEVICE_STEPS="tc-overflow:test-tc-overflow iquants:test-cuda-iquants cuda-gated:test-cuda-gated kv-fp4:test-cuda-kv-fp4 kv-f32:test-cuda-kv-f32 nvfp4:test-cuda-nvfp4 qwen4exp:test-cuda-qwen4exp qwen35moe:test-cuda-qwen35moe q3k:test-cuda-q3k tc-kq:test-cuda-tc-kq i8:test-cuda-i8 moe-legacy:test-cuda-moe-legacy varff:test-cuda-varff tc2-bytes:test-cuda-tc2-bytes moe-twin:test-cuda-moe-twin keepn:test-cuda-keepn moe-replay:test-cuda-moe-replay batch-id:test-cuda-batch-identity hybrids:test-cuda-hybrids olmo2:test-cuda-olmo2 qknorm-full:test-cuda-qknorm-full kv-lazy:test-cuda-kv-lazy kv-lazy-asan:test-cuda-kv-lazy-asan attn-wide:test-cuda-attn-wide spec-id:test-cuda-spec-identity longrope:test-cuda-longrope batch-cols:test-cuda-batch-columns batch-q35:test-cuda-batch-q35 moe-limb:test-cuda-moe-limb-fixture ink2-decode-core:test-cuda-ink2-decode-core ink2-prompt-core:test-cuda-ink2-prompt-core ink2-pytest:test-cuda-ink2-pytest"
+DEVICE_STEPS="tc-overflow:test-tc-overflow iquants:test-cuda-iquants cuda-gated:test-cuda-gated kv-fp4:test-cuda-kv-fp4 kv-f32:test-cuda-kv-f32 nvfp4:test-cuda-nvfp4 qwen4exp:test-cuda-qwen4exp qwen35moe:test-cuda-qwen35moe q3k:test-cuda-q3k tc-kq:test-cuda-tc-kq i8:test-cuda-i8 moe-legacy:test-cuda-moe-legacy varff:test-cuda-varff tc2-bytes:test-cuda-tc2-bytes moe-twin:test-cuda-moe-twin keepn:test-cuda-keepn moe-replay:test-cuda-moe-replay batch-id:test-cuda-batch-identity hybrids:test-cuda-hybrids olmo2:test-cuda-olmo2 qknorm-full:test-cuda-qknorm-full kv-lazy:test-cuda-kv-lazy kv-lazy-asan:test-cuda-kv-lazy-asan attn-wide:test-cuda-attn-wide spec-id:test-cuda-spec-identity longrope:test-cuda-longrope batch-cols:test-cuda-batch-columns batch-q35:test-cuda-batch-q35 moe-limb:test-cuda-moe-limb-fixture ink2-decode-core:test-cuda-ink2-decode-core ink2-prompt-core:test-cuda-ink2-prompt-core ink2-pytest:test-cuda-ink2-pytest ink2-dense-group:test-cuda-ink2-dense-group"
 for pair in $DEVICE_STEPS; do
   name=${pair%%:*}; target=${pair#*:}
   # shellcheck disable=SC2086
