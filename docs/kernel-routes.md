@@ -331,10 +331,10 @@ Around the matvec:
     queries in each group and keeps the existing floor on split placements.
     Each query still uses the same reduction order.
     The default ceiling is 64 queries, the smallest measured rung within
-    3% of the best at both fills. A used a q8 ring, context 102,400 and
-    chunk 256 on a 16 GB sm_120 GPU. Preliminary prompt rates below use
-    combined build `3e4af15b` (rung `d27fc603`, decode core `05c9f5ed`)
-    with the new decode core disabled.
+    3% of the best at both fills. An unpublished 12 GB test file used a q8
+    ring, context 102,400 and chunk 256 on a 16 GB CUDA card. The
+    preliminary prompt rates below use a build combining this change with
+    the decode core, with the new decode core switched off.
 
     | Queries at context limit | 32,768 prompt tok/s | 98,304 prompt tok/s |
     | ---: | ---: | ---: |
