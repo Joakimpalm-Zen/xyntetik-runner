@@ -63,11 +63,11 @@ typedef struct {
     long msg_fail_at;     // TEST-ONLY (RUNNER_INKLING2_CUDA_TEST_MSG_FAIL=k): the k-th device message step fails; -1 none
     bool route_on;        // D1b: this instance runs the router on the device with the expert body
     long n_route;         // device router calls run so far
-    // D1d.3b: the resident decode step (on by default; TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_STEP=1 off), its post convolutions'
+    // D1d.3b: the resident decode step (TEST-ONLY RUNNER_INKLING2_CUDA_TEST_STEP=1), its post convolutions'
     // device copies (post_dev_newer: they are newer than the host's, a step ran last; the sync's staging)
     bool step_on;
     // R4.48.47 stage A (condition 2): the resident prompt is requested unless TEST-ONLY
-    // RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1 keeps today's prompt route. Its own switch: NO_STEP never turns it off,
+    // RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1 keeps today's prompt route. Its own switch: the decode-step switch does not control it,
     // and the decode step's default is a separate pick the prompt path does not read
     bool prompt_req;
     // R4.48.47 stage A: the resident prompt on for this instance (its program at the fit's width prompt_T), its calls
@@ -224,6 +224,11 @@ static bool step_can_run(ink2_rt *r, gpu_ink2 *h, ink2_step_mode mode) {
     const bool ok = apps && ink2_step_plan_build(&r->s, &r->w, &P) == INK2_OK && step_plan_ok(r, h, &P, false, mode);
     free(apps);
     return ok;
+}
+// The per-op decode is faster on the release anchors. Tests can still request the resident step.
+static bool step_requested(void) {
+    const char *v = getenv("RUNNER_INKLING2_CUDA_TEST_STEP");
+    return v && !strcmp(v, "1");
 }
 // R4.48.47 stage A (condition 2): TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1, today's prompt route
 static bool prompt_dev_requested(void) {
@@ -1153,12 +1158,12 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
         fprintf(stderr, "note: RUNNER_INKLING2_TEST_KV_RT is the CPU routes' alone; running on the CPU\n");
         return 0;
     }
-    // The fast CUDA route remains opt-in, including a resident decode step when placement permits;
+    // The fast CUDA route remains opt-in;
     // a default GPU-allowed load still uses the CPU.
     const char *on = getenv("RUNNER_INKLING2_CUDA");
     if (!on || strcmp(on, "1")) {
         fprintf(stderr, "note: inkling2_loop runs on the CPU by default; RUNNER_INKLING2_CUDA=1 opts the fast route "
-                        "into CUDA, including a resident decode step when placement permits\n");
+                        "into CUDA\n");
         return 0;
     }
     if (r->route != 'F') {
@@ -1191,10 +1196,8 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     const char *pf = getenv("RUNNER_INKLING2_CUDA_TEST_PUT_FAIL"), *ne = getenv("RUNNER_INKLING2_CUDA_TEST_NO_EXP");
     const char *capv = getenv("RUNNER_INKLING2_CUDA_TEST_FREE"), *nav = getenv("RUNNER_INKLING2_CUDA_TEST_NO_ATTN");
     const char *nbv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_BLOCK");
-    // D1d.3b: the resident decode step, ON by default (TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_STEP=1 keeps every
-    // position on the non-resident route, the baseline); its small tensors go up with the copy: part of the key
-    const char *stv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP");
-    const bool step_req = !(stv && !strcmp(stv, "1"));
+    // The test request changes the device allocations, so it is part of the share key.
+    const bool step_req = step_requested();
     // R4.48.47 stage A (condition 2): the resident prompt's request, in the key beside the step's, read on its own
     const bool prompt_req = prompt_dev_requested();
     // its TEST-ONLY head pieces and poison, read when the program is set: in the key too, so a test's variants never
@@ -1340,7 +1343,7 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     r->exp_fail_at = xf && *xf ? atol(xf) : -1;
     r->exp_on = sh->exp_dev;
     r->prompt_req = prompt_req;   // R4.48.47 stage A (condition 2)
-    // D1d.3b (on by default; TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_STEP=1 off): the resident decode step, when every op of the
+    // D1d.3b (TEST-ONLY RUNNER_INKLING2_CUDA_TEST_STEP=1): the resident decode step, when every op of the
     // chain is this instance's on the device and the copy holds the step's small tensors
     if (step_req && sh->step_base >= 0 && r->kv && r->block_on && r->msg_on && r->route_on && r->exp_on) {
         gpu_ink2_step_app *ga = malloc(sizeof *ga * (size_t)r->s.n_app);
@@ -1915,10 +1918,9 @@ static bool fit_device(const char *path, int n_ctx, int n_batch, int slots, cons
         ink2g_weights(r->g, &r->inner);
         r->w = r->inner;
         r->c.n_ctx = n_ctx; r->c.max_chunk = n_batch; r->c.kv = kind;   // the slot bytes' inputs (dev_instance_bytes)
-        const char *stv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP");
         ink2_share sh;
         memset(&sh, 0, sizeof sh);
-        share_place(&sh, r, mp->cpu_moe, n_batch, n_ctx, slots, dev, !(stv && !strcmp(stv, "1")), prompt_dev_requested(),
+        share_place(&sh, r, mp->cpu_moe, n_batch, n_ctx, slots, dev, step_requested(), prompt_dev_requested(),
                     mp->reserve_vram_pct, t);
         if (t->placed == 'C') snprintf(why, wn, "%s", sh.why[0] ? sh.why : "no placement fits");
     }

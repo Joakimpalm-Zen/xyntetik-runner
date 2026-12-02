@@ -445,18 +445,12 @@ Around the matvec:
   load makes. The message step's buffers used to grow in the first prompt
   forward, outside the fit: 54.19 MiB on a 16 GB community file at `-b 256`.
   - Gate: `test-inkling2-cuda` (a) and (b) at `-b` 8, 256 and 2048.
-- **Inkling 2 Mini's resident decode step.** On the Inkling CUDA route a decode
-  step runs as one resident program when the file can run it. That needs
-  every weight on the device, the head included. The expert stacks must be
-  NVFP4 or BF16 (the bounded expert kernels' types, `k_mvseg_nvfp4_n` and
-  `k_mvseg_bf16_n`), the router F32 and the loop gates quantized. Otherwise
-  the per-op route runs. The step is on by default.
-  - **Paired against the per-op route** on an all-NVFP4-expert file (NVFP4
-    expert stacks, Q8_0 dense tensors, an IQ3_XXS head): decode is 11.5%
-    faster on a 24 GB sm_120 slice and 1.6% slower on a 16 GB sm_120 card
-    (0.984x, ten paired runs an arm).
-  - **The default stays on.** No file we ship takes the step on a 16 GB card.
-  - `RUNNER_INKLING2_CUDA_TEST_NO_STEP=1` (test-only) keeps the per-op route.
+- **Inkling 2 Mini's CUDA decode.** The per-op route is the default
+  (`step=off`). Current paired reads found it faster on the full NVFP4 route
+  and on UD-Q8_K_XL. The test-only switch `RUNNER_INKLING2_CUDA_TEST_STEP=1`
+  requests the resident program. It needs all weights on the device, an F32
+  router, quantized loop gates and NVFP4 or BF16 expert stacks. The fit
+  includes its buffers only when the program can run and the test requests it.
 - **MoE families on the tensor cores (moe-tc) and grouped (moe-grouped).**
   qwen3moe and gpt-oss run their dense projections through the tensor-core
   GEMM (and TC2 on 8.0+), and qwen3moe's prefill groups a tile's columns by

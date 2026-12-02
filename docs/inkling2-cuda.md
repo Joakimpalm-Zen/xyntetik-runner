@@ -80,8 +80,10 @@ embeddings, orchestrates the loop and block states, and runs input norms,
 post convolutions and residual work. LoRA attention terms are added on the
 host, and an adapter declines the resident step.
 
-An eligible plain single-position forward runs the whole decode step on
-the device: all 48 layer applications, block-state reads, message gates,
+CUDA decode uses the per-op route by default. The route report shows `step=off`,
+and `--info fit` omits resident decode buffers. For equivalence tests,
+`RUNNER_INKLING2_CUDA_TEST_STEP=1` lets an eligible single-position forward run
+the whole decode step on the device: all 48 layer applications, block-state reads, message gates,
 norms, attention, post convolutions, routing, experts, final read, head and
 softcap. Only the embedding row and position go up and the logits row comes
 back: three transfers a step, none inside the layer loop. Diagnostic
@@ -205,10 +207,10 @@ prove that a missing factor, declined path or device failure is detected.
 | `RUNNER_INKLING2_CUDA_TEST_NO_BLOCK=1` | Keep host attention glue with the device core. |
 | `RUNNER_INKLING2_CUDA_TEST_NO_MSG=1` | Keep the message-step host path. |
 | `RUNNER_INKLING2_CUDA_TEST_NO_ROUTER=1` | Keep the non-resident router on the host. |
-| `RUNNER_INKLING2_CUDA_TEST_NO_STEP=1` | Keep the non-resident forward rather than the resident decode step. |
+| `RUNNER_INKLING2_CUDA_TEST_STEP=1` | Enable the resident decode step when placement and stack types permit it. |
 | `RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE=1` | Keep the attention logits' per-key kernels at T > 1 instead of the query tiles (the tiles' bits are the per-key kernels'). |
 | `RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE=1` | Keep the per-(query, head) attention pair at one query (decode) instead of the core by K/V head (the latter's bits are the pair's). |
-| `RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1` | Keep the non-resident prompt rather than the resident prompt (independent of `NO_STEP`). |
+| `RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1` | Keep the non-resident prompt rather than the resident prompt (independent of `TEST_STEP`). |
 | `RUNNER_INKLING2_CUDA_TEST_PROMPT_T` | Cap the resident prompt's program width (at least 4), so a chunk runs in pieces. |
 | `RUNNER_INKLING2_CUDA_TEST_PROMPT_HEAD_COLS` | The columns a piece of a keep-all prompt's head (default 16), to show the rows do not depend on it. |
 | `RUNNER_INKLING2_CUDA_TEST_PROMPT_POISON=1` | Overwrite the scratch the resident prompt's rows alias when its core returns, to show no row is live across that core. |

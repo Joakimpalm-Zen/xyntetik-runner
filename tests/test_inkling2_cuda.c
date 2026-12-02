@@ -1060,10 +1060,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s TINY_F32.gguf TINY_BF16.gguf TINY_Q8_0.gguf TINY_F16.gguf TINY_LORA.gguf\n", argv[0]);
         return 2;
     }
-    // D1d.3b: the resident decode step is on by default; every test before (aj) holds the NON-resident route's own
-    // parts (its per-call counters, its byte accounting, its host forms), so the file runs with the step off and (aj)
-    // / (ak) turn it on for their own instances
-    plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", "1");
+    // The default per-op decode is the baseline. Step-specific cases opt in for their instances.
+    plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP", "0");
     // R4.48.47 stage A: the resident prompt likewise: off for the file, on for (an) to (as)'s own instances
     plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV", "1");
 #ifndef RUNNER_GPU_CUDA
@@ -1994,10 +1992,10 @@ int main(int argc, char **argv) {
             drop(on); drop(off);
         }
         {
-            // (ap) the prompt then the resident decode STEP (on, as by default; BF16 dense): every row of the 24
-            plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", "");
+            // (ap) the prompt then the resident decode STEP (explicitly enabled; BF16 dense): every row of the 24
+            plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP", "1");
             model_t *on = load_pd(argv[2], 16, true, NULL, NULL, NULL), *off = load_pd(argv[2], 16, false, NULL, NULL, NULL);
-            plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", "1");
+            plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP", "0");
             float *ron = on ? prompt_then_steps(on, 20) : NULL, *roff = off ? prompt_then_steps(off, 20) : NULL;
             const size_t nf = on ? (size_t)N_TOK * (size_t)on->n_vocab : 0;
             const long sc = on ? model_inkling2_cuda_step_calls(on) : -2, pc = on ? model_inkling2_cuda_prompt_calls(on) : -2;
@@ -2356,7 +2354,7 @@ int main(int argc, char **argv) {
             drop(d);
         }
     }
-    // R4.48.9 D1d.3b (aj): the RESIDENT decode step (on by default) against the same
+    // R4.48.9 D1d.3b (aj): the test-enabled RESIDENT decode step against the same
     // file's instance without it, over one sequence that crosses between the two forms: a prefill of 10, 8 decode
     // steps, a chunk of 4 (the post convolutions' histories down to the host first, up after), a step (they went up
     // right), then a step the step must decline (the selection observer is on: the device's histories down first). Every
@@ -2371,9 +2369,9 @@ int main(int argc, char **argv) {
         static const char *const fname[5] = { "", "F32", "BF16", "Q8_0", "F16" };
         for (int f = 1; f <= 4; f++) {
             model_t *c0 = load(argv[f], true, false, 64);   // the control: no resident step (the file's setting)
-            plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", "");
-            model_t *rs = load(argv[f], true, false, 64);   // the step on, the default
-            plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", "1");
+            plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP", "1");
+            model_t *rs = load(argv[f], true, false, 64);   // the test-enabled step
+            plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP", "0");
             const size_t V = c0 ? (size_t)c0->n_vocab : 0;
             long nd = 0, bad = 0;
             int first = -1;
@@ -2425,9 +2423,9 @@ int main(int argc, char **argv) {
     // three on one handle, and each concurrent instance's step counter 4 x 24.
     {
         model_t *nr = load(argv[2], true, false, 1);   // -b 1 WITHOUT the step (the file's setting): the bytes to match
-        plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", "");
+        plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP", "1");
         model_t *c = load(argv[2], true, false, 1), *a = load(argv[2], true, false, 1), *b = load(argv[2], true, false, 1);
-        plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", "1");
+        plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP", "0");
         float *ref = c ? rows(c) : NULL, *nref = nr ? rows(nr) : NULL;
         CHECK(ref && nref && !memcmp(ref, nref, sizeof(float) * (size_t)N_TOK * (size_t)c->n_vocab) &&
               model_inkling2_cuda_step_calls(c) == N_TOK && model_inkling2_cuda_step_calls(nr) == -1,
@@ -2467,9 +2465,9 @@ int main(int argc, char **argv) {
     // call (every position a step); each alone first, then both at once from two threads, 4 sequences each. Every row
     // set byte-identical to its slot's alone run; one handle; B's steps 5 x 24, A's 0.
     {
-        plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", "");
+        plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP", "1");
         model_t *a = load(argv[2], true, false, 64), *b = load(argv[2], true, false, 64);
-        plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", "1");
+        plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP", "0");
         float *ra = a ? rows(a) : NULL, *rb = b ? rows_steps(b) : NULL;
         par_job ja = { a, { 0 } }, jb = { b, { 0 } };
         pthread_t ta, tb;
@@ -2500,11 +2498,11 @@ int main(int argc, char **argv) {
     // the third step attempt. Single steps from 0: positions 0 and 1 give rows, position 2's forward is refused, and the
     // instance refuses every forward after (its device failed: never a CPU row in its place)
     {
-        plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", "");
+        plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP", "1");
         plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP_FAIL", "2");
         model_t *g = load(argv[2], true, false, 64);
         plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP_FAIL", "");
-        plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", "1");
+        plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP", "0");
         const bool on = g && model_inkling2_cuda_step_calls(g) >= 0;
         const float *s0 = on ? model_inkling2_forward(g, PROMPT, 1, 0, true, false) : NULL;
         const float *s1 = s0 ? model_inkling2_forward(g, PROMPT + 1, 1, 1, true, false) : NULL;
@@ -3195,7 +3193,7 @@ int main(int argc, char **argv) {
                "fast route is batch-invariant)\n", floor_, batch_floor);
         for (int bi = 0; bi < 2; bi++) {
             const int b = bi ? 1 : 8;
-            if (b == 1) plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", "");   // the resident step for single positions
+            if (b == 1) plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP", "1");   // the resident step for single positions
             kv_q8_on = true;
             model_t *g = load_route(argv[1], true, false, b, "");
             kv_q8_on = false;
@@ -3229,7 +3227,7 @@ int main(int argc, char **argv) {
                   decisive, N_TOK);
             CHECK(rg && rf && memcmp(rg, rf, sizeof(float) * n) != 0, "(c) the device's q8 rings engaged at -b %d (its rows "
                   "are not its float32 cache's)", b);
-            plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", "1");
+            plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP", "0");
             free(rg); free(rf); drop(g); drop(gf);
         }
         free(r1); free(r8); free(rr); free(rf1); free(rf8); drop(c1); drop(c8); drop(cr); drop(f1); drop(f8);
@@ -3424,9 +3422,9 @@ int main(int argc, char **argv) {
     // each by the driver's rounding: the copy's part (the step's small tensors + its program's 16 allocations, each
     // equal to the fit's term in order, the index list at most its bound) and one slot's post-convolution copies
     {
-        plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", "");
+        plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP", "1");
         model_t *g = load(argv[2], true, false, 64);
-        plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_STEP", "1");
+        plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP", "0");
         const float *f = g ? model_inkling2_forward(g, PROMPT, 1, 0, true, false) : NULL;   // one step: the program is up
         size_t sb[5] = { 0 };
         const bool on = f && model_inkling2_cuda_step_calls(g) == 1 && model_inkling2_cuda_step_bytes(g, sb);
