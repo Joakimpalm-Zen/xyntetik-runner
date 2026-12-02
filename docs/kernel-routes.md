@@ -309,6 +309,16 @@ Around the matvec:
     does TEST-ONLY `RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE=1`.
   - The output kernel (`k_ink2_attn_q8`, the softmax and the value sums) and
     the relative bank are unchanged.
+  - R4.48.64.20: at one query (a decode step and its sliding calls, head_dim
+    a multiple of 32 up to 128, at most 4 heads a K/V head) the logits run as
+    `k_ink2_attn_dlg[_q8]` (a block a K/V head and 32 keys, the keys' rows
+    staged once for the heads that read them) and the core as
+    `k_ink2_attn_dcore[_q8]` (a block a K/V head and 32 dimensions, a warp a
+    head, the keys by tiles with the next tile's V loaded while the current one
+    runs). Every logit, probability, chunk sum, value chain and division is the
+    pair's own expression in the pair's order, so every row is the pair's bit
+    for bit; TEST-ONLY `RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE=1` keeps the
+    pair.
   - Measured on the 16 GB file (A0) on a 16 GB sm_120 GPU with the resident
     prompt: a 512-token prompt reads 217 against 201 tokens a second (4.61
     against 4.97 ms a prompt token). The attention kernels take 0.288 against

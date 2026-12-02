@@ -13174,6 +13174,10 @@ struct gpu_ink2 {
     // RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE=1 keeps the per-key kernels; the tiled launches counted
     CUfunction f_attn_lg_t, f_attn_lg_q8_t;
     bool attn_tile_off;
+    // R4.48.64.20: the core at one query by K/V head (k_ink2_attn_dlg[_q8], then k_ink2_attn_dcore[_q8]); absent, or
+    // TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE=1: the pair above at T = 1 too. The launches counted
+    CUfunction f_attn_dlg, f_attn_dlg_q8, f_attn_dcore, f_attn_dcore_q8;
+    bool attn_dcore_off;
     unsigned char *hq; size_t hq_cap;   // R4.48.8.5: a chunk's K or V as q8 rows on the host (gpu_ink2_attn)
     CUdeviceptr aq, arl, ask, apos, aatt, alg;
     size_t aq_cap, arl_cap, ask_cap, apos_cap, aatt_cap, alg_cap;
@@ -13289,6 +13293,14 @@ gpu_ink2 *gpu_ink2_bind(void) {
     {
         const char *nt_ = getenv("RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE");
         h->attn_tile_off = nt_ && !strcmp(nt_, "1");
+    }
+    if (cu.ModuleGetFunction(&h->f_attn_dlg, h->mod, "k_ink2_attn_dlg") != 0) h->f_attn_dlg = NULL;
+    if (cu.ModuleGetFunction(&h->f_attn_dlg_q8, h->mod, "k_ink2_attn_dlg_q8") != 0) h->f_attn_dlg_q8 = NULL;
+    if (cu.ModuleGetFunction(&h->f_attn_dcore, h->mod, "k_ink2_attn_dcore") != 0) h->f_attn_dcore = NULL;
+    if (cu.ModuleGetFunction(&h->f_attn_dcore_q8, h->mod, "k_ink2_attn_dcore_q8") != 0) h->f_attn_dcore_q8 = NULL;
+    {
+        const char *nd_ = getenv("RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE");
+        h->attn_dcore_off = nd_ && !strcmp(nd_, "1");
     }
     if (cu.ModuleGetFunction(&h->f_attn_ref_q8, h->mod, "k_ink2_attn_ref_q8") != 0) h->f_attn_ref_q8 = NULL;
     if (cu.ModuleGetFunction(&h->f_kvst_q8, h->mod, "k_ink2_kv_store_q8") != 0) h->f_kvst_q8 = NULL;
@@ -14614,6 +14626,10 @@ typedef struct { int nh, nkv, hd, C, Q, R, window, global, ext; float scale; } i
 // (each query reads only its own keys and logits, so the grouping changes no bit); the reference kernel instead when
 // the test asks for it
 static long g_ink2_attn_tiles;   // R4.48.47 attention (TEST-ONLY): the tiled logits launches in this process
+static long g_ink2_attn_dcores;  // R4.48.64.20 (TEST-ONLY): the one-query cores by K/V head launched in this process
+// R4.48.64.20: the kernels' bounds (src/kernels.cu INK2_DL_HD, INK2_DC_G)
+#define INK2_DL_HD_HOST 128
+#define INK2_DC_G_HOST 4
 static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p0, int nh, int nkv, int hd,
                              int window, int global, int ext, float scale) {
     ink2_attn_args_host a = { nh, nkv, hd, kv->C[app], nh * hd, kv->rows[app], window, global, ext, scale };
@@ -14631,6 +14647,17 @@ static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p
     int G = T;
     if (lcap / per_q < (size_t)G) G = (int)(lcap / per_q);
     if (!ink2_grow(&h->alg, &h->alg_cap, per_q * (size_t)G)) return false;
+    // R4.48.64.20: one query (decode, and its sliding calls): the logits by K/V head tiles, then the core by (32
+    // dimensions, K/V head), today's values in today's order (src/kernels.cu); the keys within one turn of the ring
+    const CUfunction fdl = q8 ? h->f_attn_dlg_q8 : h->f_attn_dlg, fdc = q8 ? h->f_attn_dcore_q8 : h->f_attn_dcore;
+    if (T == 1 && fdl && fdc && !h->attn_dcore_off && hd % 32 == 0 && hd <= INK2_DL_HD_HOST && nh % nkv == 0 &&
+        nh / nkv <= INK2_DC_G_HOST && nks <= a.R) {
+        void *pl[] = { &h->aq, &kv->k[app], &h->arl, &h->apos, &h->alg, &nks, &a };
+        void *pc[] = { &kv->v[app], &h->ask, &h->apos, &h->alg, &h->aatt, &nks, &a };
+        __atomic_add_fetch(&g_ink2_attn_dcores, 1, __ATOMIC_RELAXED);
+        return cu.LaunchKernel(fdl, ((unsigned)nks + 31) / 32, (unsigned)nkv, 1, 128, 1, 1, 0, NULL, pl, NULL) == 0 &&
+               cu.LaunchKernel(fdc, (unsigned)hd / 32, (unsigned)nkv, 1, 128, 1, 1, 0, NULL, pc, NULL) == 0;
+    }
     const unsigned nt = (unsigned)((hd + 31) / 32 * 32);
     bool ok = true;
     for (int g0 = 0; ok && g0 < T; g0 += G) {
@@ -15410,6 +15437,7 @@ int gpu_ink2_test_prompt_allocs(gpu_ink2 *h, size_t out[4]) {
     return n;
 }
 long gpu_ink2_test_attn_tiles(gpu_ink2 *h) { (void)h; return __atomic_load_n(&g_ink2_attn_tiles, __ATOMIC_RELAXED); }
+long gpu_ink2_test_attn_dcores(gpu_ink2 *h) { (void)h; return __atomic_load_n(&g_ink2_attn_dcores, __ATOMIC_RELAXED); }
 void gpu_ink2_test_prompt_stats(gpu_ink2 *h, long out[3]) {
     if (!h || !out) return;
     pthread_mutex_lock(&h->mu);
