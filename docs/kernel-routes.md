@@ -370,7 +370,10 @@ Around the matvec:
     `RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE=1` keeps the pair, and so does a
     card that cannot give a block 87 KB of shared memory. The stored-logits
     buffer is then not used at two or more queries; its fitted rung stays
-    reserved until a later change retires it.
+    reserved until a later change retires it. On a 16 GB card with an
+    unpublished 12 GB test file at context 102,400 (q8 ring, chunks of 256)
+    the prompt reads 225.9 tokens a second at a 32K fill (145.2 with the
+    switch) and 194.9 at a 98K fill (85.1 before).
   - Gates, on a CUDA host: `test-inkling2-cuda` (n) (the core cases against the
     reference kernel, the tiled launches counted, and the tiny files' model
     rows against the per-key kernels at 24 and 40 positions), (n8) and (pc)
