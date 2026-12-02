@@ -5108,12 +5108,14 @@ ROOT_PYTEST_TESTS = \
 # its own Makefile target or fixture block instead of the root batch):
 #   tests/test_attn_knobs.py     test (after generating test-attn/*.gguf)
 #   tests/test_deepseek2.py      test-deepseek2
+#   tests/test_inkling2_decode_core.py test-cuda-ink2-decode-core (a CUDA host's, scripts/cuda-gate.sh)
 #   tests/test_moe.py            test-moe / test-cuda-gated
 #   tests/test_prune_experts.py  test-prune-experts
 #   tests/test_weight_io_bench.py test-weight-io-bench
 ROOT_PYTEST_EXCLUDE = \
     tests/test_attn_knobs.py \
     tests/test_deepseek2.py \
+    tests/test_inkling2_decode_core.py \
     tests/test_moe.py \
     tests/test_prune_experts.py \
     tests/test_weight_io_bench.py
@@ -5546,6 +5548,15 @@ test-cuda-gated: runner test.gguf
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/cuda-gated.xml $(CUDA_GATED_TESTS)
 	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' \
 	    --allow-skip 'CUDA runtime is available' .build/ci/cuda-gated.xml
+
+# R4.48.64.20: Inkling 2 Mini's decode attention by K/V head against the pair it replaced (TEST-ONLY
+# RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE=1): the CLI's rows byte for byte on the tiny inkling2_loop file, float32 and
+# q8 rings, the resident step and the per-op route. No skip for want of the device (scripts/cuda-gate.sh's
+# ink2-decode-core step).
+test-cuda-ink2-decode-core: runner
+	@mkdir -p .build/ci
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/ink2-decode-core.xml tests/test_inkling2_decode_core.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' .build/ci/ink2-decode-core.xml
 
 # The tests anchored outside this repository (R6.68.11): torch's float32
 # forward and autograd, transformers' activations, Hugging Face tokenizers,

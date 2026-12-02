@@ -6611,6 +6611,9 @@ extern "C" __global__ void k_ink2_attn_q8(const unsigned char *vr, const float *
     if (tid < a.hd) att[(ulong64)i * a.Q + (ulong64)h * a.hd + tid] = acc / total;
 }
 
+// R4.48.64.20: the core at one query (decode) by K/V head, k_ink2_attn_dlg[_q8] and k_ink2_attn_dcore[_q8], is at
+// the end of this file (so the PTX of every kernel above keeps its labels)
+
 // src [T][C] into ring rows (s0 + t) % R, each row's C/32 blocks quantized by kv_store_row. Grid ((C/32 + 127) / 128,
 // T), block 128: one thread a block of 32 values.
 extern "C" __global__ void k_ink2_kv_store_q8(const float *src, unsigned char *ring, int T, int C, int R, int s0) {
@@ -9539,4 +9542,216 @@ extern "C" __global__ void k_qknorm_full(float *v, const float *w, int hd, float
     }
     float r = rsqrtf(red[0] / hd + eps);
     for (int i = tid; i < hd; i += tpg) x[i] = sc[i] * r * w[i];
+}
+
+// R4.48.64.20: the core at ONE query (decode: T = 1, and every sliding call there), by K/V head, over a float32 or q8
+// ring. The pair above runs one block per (query, head) whose 128 threads each wait a memory latency at every key (the
+// fmaf chain reads its V and its logit from global memory, through a ring modulo, one key at a time): 165 ns a key at
+// 98K. These two kernels keep every value and every order and only move where the operands come from:
+// - k_ink2_attn_dlg[_q8]: the logits. One block per (K/V head kh, INK2_DL_K keys of the query's range), 128 threads;
+//   the keys' head slices (a q8 ring's through ink2_kvq8_at: exact) and the group's query rows staged in shared memory
+//   once, coalesced, for the nh / nkv heads that read them; each logit k_ink2_attn_logits's own expression (the serial
+//   fmaf over e ascending from 0, times the scale, plus the bias of distance d < ext), written where it writes it.
+// - k_ink2_attn_dcore[_q8]: the core. One block per (32 of the head's dimensions db, K/V head kh), 128 threads: warp w
+//   < nh / nkv is head kh * (nh / nkv) + w, lane its dimension db * 32 + lane. The maximum over the keys and the sink
+//   (exact in any order); then the keys by tiles of INK2_DC_K (q8) or INK2_DC_KF (float32), the next tile's V and
+//   logits loaded while the current one runs: e = expf(logit - max) for the warp's head, each chunk of 32 summed by
+//   k_ink2_attn's tree (__shfl_down from 16) and the chunks' sums added in ascending order (the chunks are the same:
+//   a tile is a whole number of them); V's values, (float)q * d for a q8 ring as ink2_kvq8_at computes them, staged
+//   once for every head of the group; each lane's fmaf chain over the keys ascending; one division by (sum + exp(sink
+//   - max)). The logits are not written back as e (no later kernel reads them). Key lo + r sits in ring row lo % R + r
+//   (less R past the end), the row (lo + r) % R names.
+// Bits: tests/test_inkling2_cuda.c (n) and (n8), the reference kernel against these at every single-step chunk, and
+// (dc) the model's rows with and without TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE=1. hd a multiple of 32 up
+// to INK2_DL_HD, nh / nkv at most INK2_DC_G; otherwise the pair above.
+#define INK2_DL_K 32
+#define INK2_DL_HD 128
+#define INK2_DC_G 4
+#define INK2_DC_K 256
+#define INK2_DC_KF 128
+__device__ __forceinline__ void ink2_attn_dlg(const float *q, const float *kf, const unsigned char *k8, const float *rl,
+                                              const int *pos, float *lg, int nks, const ink2_attn_args &a) {
+    __shared__ float ks[INK2_DL_K * (INK2_DL_HD + 1)];
+    __shared__ float qs[INK2_DC_G * INK2_DL_HD];
+    const int kh = blockIdx.y, i = blockIdx.z, tid = threadIdx.x, ng = a.nh / a.nkv, hd = a.hd, hs = hd + 1;
+    const int pi = pos[i];
+    const int lo = a.global ? 0 : (pi - a.window + 1 > 0 ? pi - a.window + 1 : 0);
+    const int jr0 = blockIdx.x * INK2_DL_K, s0 = lo % a.R;
+    for (int x = tid; x < ng * hd; x += blockDim.x)
+        qs[x] = q[(ulong64)i * a.Q + (ulong64)kh * ng * hd + x];   // head kh * ng + x / hd, dimension x % hd
+    for (int x = tid; x < INK2_DL_K * hd; x += blockDim.x) {
+        const int r = x / hd, e = x % hd, jr = jr0 + r;
+        float kv = 0.0f;
+        if (jr < nks && lo + jr <= pi) {
+            int row = s0 + jr;
+            if (row >= a.R) row -= a.R;
+            kv = k8 ? ink2_kvq8_at(k8 + (ulong64)row * INK2_Q8_RB(a.C), kh * hd + e)
+                    : kf[(ulong64)row * a.C + (ulong64)kh * hd + e];
+        }
+        ks[r * hs + e] = kv;
+    }
+    __syncthreads();
+    const int r = tid & (INK2_DL_K - 1), jr = jr0 + r, j = lo + jr;
+    if (jr >= nks || j > pi) return;
+    const int d = pi - j;
+    for (int g = tid / INK2_DL_K; g < ng; g += blockDim.x / INK2_DL_K) {
+        const int h = kh * ng + g;
+        float s = 0.0f;
+        for (int e = 0; e < hd; e++) s = fmaf(qs[g * hd + e], ks[r * hs + e], s);
+        const float *bias = rl + ((ulong64)i * a.nh + h) * a.ext;
+        lg[((ulong64)i * a.nh + h) * nks + jr] = s * a.scale + (d < a.ext ? bias[d] : 0.0f);
+    }
+}
+extern "C" __global__ void __launch_bounds__(128) k_ink2_attn_dlg(const float *q, const float *kr, const float *rl,
+                                                                  const int *pos, float *lg, int nks, ink2_attn_args a) {
+    ink2_attn_dlg(q, kr, NULL, rl, pos, lg, nks, a);
+}
+extern "C" __global__ void __launch_bounds__(128) k_ink2_attn_dlg_q8(const float *q, const unsigned char *kr, const float *rl,
+                                                                     const int *pos, float *lg, int nks, ink2_attn_args a) {
+    ink2_attn_dlg(q, NULL, kr, rl, pos, lg, nks, a);
+}
+// the core's first pass: the maximum over each head's keys and its sink (exact in any order), into mx[g]
+__device__ __forceinline__ void ink2_dcore_max(const float *sk, const float *lg, int i, int kh, int ng, int nk, int nks,
+                                               const ink2_attn_args &a, float *mx) {
+    __shared__ float red[INK2_DC_G][4];
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    for (int g = 0; g < ng; g++) {
+        const int h = kh * ng + g;
+        const float *li = lg + ((ulong64)i * a.nh + h) * nks;
+        float m = sk[(ulong64)i * a.nh + h];
+#pragma unroll 8
+        for (int r = tid; r < nk; r += blockDim.x) m = fmaxf(m, li[r]);
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        if (lane == 0) red[g][w] = m;
+    }
+    __syncthreads();
+    if (tid < ng) {
+        float m = red[tid][0];
+        for (int x = 1; x < (int)(blockDim.x >> 5); x++) m = fmaxf(m, red[tid][x]);
+        mx[tid] = m;
+    }
+    __syncthreads();
+}
+// a tile's probabilities for warp w's head: e = expf(logit - max) at keys r0 + c + lane (0 past nk), each chunk of 32
+// summed by k_ink2_attn's tree and added to *sum in ascending order (every lane holds the sum, as there)
+template <int TK>
+__device__ __forceinline__ void ink2_dcore_e(const float *lv, int n, int lane, float mx, float *se, float *sum) {
+#pragma unroll
+    for (int c = 0; c < TK / 32; c++) {
+        if (c * 32 >= n) break;
+        const float e = c * 32 + lane < n ? expf(lv[c] - mx) : 0.0f;
+        se[c * 32 + lane] = e;
+        float cs = e;
+        for (int o = 16; o > 0; o >>= 1) cs += __shfl_down_sync(0xffffffffu, cs, o);
+        *sum += __shfl_sync(0xffffffffu, cs, 0);
+    }
+}
+extern "C" __global__ void __launch_bounds__(128) k_ink2_attn_dcore_q8(const unsigned char *vr, const float *sk, const int *pos,
+                                                                       const float *lg, float *att, int nks, ink2_attn_args a) {
+    // a tile's V: each key's q8 block for the block's 32 dimensions (34 bytes: the f16 scale, 32 values) as 17 halfwords
+    enum { NW = INK2_DC_K * 17 / 128 };
+    __shared__ unsigned short sraw[INK2_DC_K * 17];
+    __shared__ float vs[INK2_DC_K][32];
+    __shared__ float se[INK2_DC_G][INK2_DC_K];
+    __shared__ float mx[INK2_DC_G];
+    const int db = blockIdx.x, kh = blockIdx.y, i = blockIdx.z, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int ng = a.nh / a.nkv, pi = pos[i];
+    const int lo = a.global ? 0 : (pi - a.window + 1 > 0 ? pi - a.window + 1 : 0);
+    const int nk = pi - lo + 1, s0 = lo % a.R;
+    ink2_dcore_max(sk, lg, i, kh, ng, nk, nks, a, mx);
+    const int h = kh * ng + (w < ng ? w : 0);
+    const float *li = lg + ((ulong64)i * a.nh + h) * nks;
+    const ulong64 boff = (ulong64)((kh * a.hd) / 32 + db) * 34;   // the q8 block of these dimensions in a row
+    unsigned short wv[NW];
+    float lv[INK2_DC_K / 32];
+    // the tile at key r0 into registers: its V halfwords (word x: key x / 17, halfword x % 17) and warp w's logits
+    auto load = [&](int r0) {
+#pragma unroll
+        for (int j = 0; j < NW; j++) {
+            const int x = tid + 128 * j, k = x / 17;
+            if (r0 + k < nk) {
+                int row = s0 + r0 + k;
+                if (row >= a.R) row -= a.R;
+                wv[j] = ((const unsigned short *)(vr + (ulong64)row * INK2_Q8_RB(a.C) + boff))[x % 17];
+            }
+        }
+        if (w < ng)
+#pragma unroll
+            for (int c = 0; c < INK2_DC_K / 32; c++)
+                if (r0 + c * 32 + lane < nk) lv[c] = li[r0 + c * 32 + lane];
+    };
+    load(0);
+    float acc = 0.0f, sum = 0.0f;
+    const float m = mx[w < ng ? w : 0];
+    for (int r0 = 0; r0 < nk; r0 += INK2_DC_K) {
+        const int n = nk - r0 < INK2_DC_K ? nk - r0 : INK2_DC_K;
+        __syncthreads();   // the previous tile's chains are done with sraw, vs and se
+#pragma unroll
+        for (int j = 0; j < NW; j++) if ((tid + 128 * j) / 17 < n) sraw[tid + 128 * j] = wv[j];
+        if (w < ng) ink2_dcore_e<INK2_DC_K>(lv, n, lane, m, se[w], &sum);
+        if (r0 + INK2_DC_K < nk) load(r0 + INK2_DC_K);
+        __syncthreads();
+        for (int x = tid; x < n * 32; x += 128) {   // (float)q * d, ink2_kvq8_at's expression
+            const int k = x >> 5, l = x & 31;
+            const signed char qv = ((const signed char *)&sraw[k * 17 + 1])[l];
+            vs[k][l] = (float)qv * __half2float(__ushort_as_half(sraw[k * 17]));
+        }
+        __syncthreads();
+        if (w < ng)
+            for (int k = 0; k < n; k++) acc = fmaf(se[w][k], vs[k][lane], acc);
+    }
+    if (w < ng) {
+        const float total = sum + expf(sk[(ulong64)i * a.nh + h] - m);
+        att[(ulong64)i * a.Q + (ulong64)h * a.hd + db * 32 + lane] = acc / total;
+    }
+}
+extern "C" __global__ void __launch_bounds__(128) k_ink2_attn_dcore(const float *vr, const float *sk, const int *pos,
+                                                                    const float *lg, float *att, int nks, ink2_attn_args a) {
+    enum { NW = INK2_DC_KF * 32 / 128 };
+    __shared__ float vs[INK2_DC_KF][32];
+    __shared__ float se[INK2_DC_G][INK2_DC_KF];
+    __shared__ float mx[INK2_DC_G];
+    const int db = blockIdx.x, kh = blockIdx.y, i = blockIdx.z, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const int ng = a.nh / a.nkv, pi = pos[i];
+    const int lo = a.global ? 0 : (pi - a.window + 1 > 0 ? pi - a.window + 1 : 0);
+    const int nk = pi - lo + 1, s0 = lo % a.R;
+    ink2_dcore_max(sk, lg, i, kh, ng, nk, nks, a, mx);
+    const int h = kh * ng + (w < ng ? w : 0);
+    const float *li = lg + ((ulong64)i * a.nh + h) * nks;
+    const ulong64 coff = (ulong64)kh * a.hd + (ulong64)db * 32;
+    float wv[NW];
+    float lv[INK2_DC_K / 32];
+    auto load = [&](int r0) {   // value x: key x / 32, dimension x % 32
+#pragma unroll
+        for (int j = 0; j < NW; j++) {
+            const int x = tid + 128 * j, k = x >> 5;
+            if (r0 + k < nk) {
+                int row = s0 + r0 + k;
+                if (row >= a.R) row -= a.R;
+                wv[j] = vr[(ulong64)row * a.C + coff + (x & 31)];
+            }
+        }
+        if (w < ng)
+#pragma unroll
+            for (int c = 0; c < INK2_DC_KF / 32; c++)
+                if (r0 + c * 32 + lane < nk) lv[c] = li[r0 + c * 32 + lane];
+    };
+    load(0);
+    float acc = 0.0f, sum = 0.0f;
+    const float m = mx[w < ng ? w : 0];
+    for (int r0 = 0; r0 < nk; r0 += INK2_DC_KF) {
+        const int n = nk - r0 < INK2_DC_KF ? nk - r0 : INK2_DC_KF;
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < NW; j++) if ((tid + 128 * j) >> 5 < n) vs[(tid + 128 * j) >> 5][lane] = wv[j];
+        if (w < ng) ink2_dcore_e<INK2_DC_KF>(lv, n, lane, m, se[w], &sum);
+        if (r0 + INK2_DC_KF < nk) load(r0 + INK2_DC_KF);
+        __syncthreads();
+        if (w < ng)
+            for (int k = 0; k < n; k++) acc = fmaf(se[w][k], vs[k][lane], acc);
+    }
+    if (w < ng) {
+        const float total = sum + expf(sk[(ulong64)i * a.nh + h] - m);
+        att[(ulong64)i * a.Q + (ulong64)h * a.hd + db * 32 + lane] = acc / total;
+    }
 }

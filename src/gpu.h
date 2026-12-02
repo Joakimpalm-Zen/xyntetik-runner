@@ -1003,6 +1003,8 @@ int        gpu_ink2_test_prompt_allocs(gpu_ink2 *h, size_t out[4]);
 void       gpu_ink2_test_prompt_stats(gpu_ink2 *h, long out[3]);
 // R4.48.47 attention (TEST-ONLY): the attention logits launched by query tiles so far in this process (h unused)
 long       gpu_ink2_test_attn_tiles(gpu_ink2 *h);
+// R4.48.64.20 (TEST-ONLY): the one-query cores by K/V head launched so far in this process (h unused)
+long       gpu_ink2_test_attn_dcores(gpu_ink2 *h);
 void       gpu_ink2_free(gpu_ink2 *h);
 
 #endif // RUNNER_GPU_H
