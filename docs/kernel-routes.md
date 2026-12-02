@@ -325,6 +325,29 @@ Around the matvec:
     0.649 ms a prompt token (the logits 0.079 against 0.441), over this
     stage's gate of 0.15; at 4,141 tokens 0.989 against 2.615. Rows also
     checked equal on a 96K community file, past the 1,024-position window.
+  - R4.48.64.19 fits the stored attention logits after the weights and resident
+    prompt program. At 100K keys the former 16 MiB ceiling held only one query
+    across the 24 attention heads. The rung uses spare VRAM to hold more
+    queries in each group and keeps the existing floor on split placements.
+    Each query still uses the same reduction order.
+    The default ceiling is 64 queries, the smallest measured rung within
+    3% of the best at both fills. An unpublished 12 GB test file used a q8
+    ring, context 102,400 and chunk 256 on a 16 GB CUDA card. The
+    preliminary prompt rates below use a build combining this change with
+    the decode core, with the new decode core switched off.
+
+    | Queries at context limit | 32,768 prompt tok/s | 98,304 prompt tok/s |
+    | ---: | ---: | ---: |
+    | 8 | 139.907 | 72.581 |
+    | 16 | 142.804 | 76.777 |
+    | 32 | 144.433 | 82.327 |
+    | 64 | 144.819 | 84.462 |
+    | 128 | 145.720 | 86.197 |
+    | 256 | Fitted at 128 | Fitted at 128 |
+
+    At 98K, G=16, 32 and 128 were read alongside CPU load around 9 to 14.
+    G=8 and 64 were read on a quiet host. R4.48.64.23 will confirm 32, 64
+    and 128 on a quiet host after both changes merge.
   - Gates, on a CUDA host: `test-inkling2-cuda` (n) (the core cases against the
     reference kernel, the tiled launches counted, and the tiny files' model
     rows against the per-key kernels at 24 and 40 positions) and (n8).

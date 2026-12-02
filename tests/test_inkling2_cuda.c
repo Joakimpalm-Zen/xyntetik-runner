@@ -247,6 +247,7 @@ static struct {
     long nall, nbig;
     int Q;
     bool core_unreserved;
+    int core_logits_g;
     size_t alg_max, aatt_min;
 } g_obs;
 
@@ -415,7 +416,14 @@ static double core_case(int hd, int global, int window, int R, const int *chunks
     // groups of queries, so the grouping is under the byte identity too
     // (ae) g_obs.core_unreserved: no reservation (a direct caller); the stored logits must still stay within 16 MiB
     bool ran = kv != NULL && kvr != NULL && att_ref != NULL &&
-               (g_obs.core_unreserved || gpu_ink2_reserve_attn(h, Tmax, Q, NH, EXT, NP));
+               (g_obs.core_unreserved || g_obs.core_logits_g > 0 || gpu_ink2_reserve_attn(h, Tmax, Q, NH, EXT, NP));
+    if (ran && g_obs.core_logits_g > 0) {
+        const size_t one = sizeof(float) * NH * (size_t)NP;
+        // Start at one query and ask the same reservation API as the model's fit to grow it.
+        const size_t bytes = one * (size_t)g_obs.core_logits_g;
+        ran = gpu_ink2_reserve_attn(h, 1, Q, NH, EXT, NP) &&
+              gpu_ink2_reserve_attn_logits(h, bytes) && gpu_ink2_attn_logits_bytes(h) == bytes;
+    }
     g_obs.Q = Q;
     g_obs.alg_max = 0;
     g_obs.aatt_min = (size_t)-1;
@@ -1055,7 +1063,75 @@ static double sw_worst(gpu_ink2 *h, float gc, float uc, int F, int bounded, int 
     return worst;
 }
 
+// Seed the 98K ring with one-key sliding calls, then compare the same full
+// attention chunk across the production grouping and the reference kernel.
+static bool deep_logits_case(bool q8, int g, long *nd, long *cmp) {
+    enum { NH = 24, NKV = 8, HD = 128, EXT = 16, TC = 4096 };
+    const int C = NKV * HD, Q = NH * HD, nk = 98304;
+    const int queries = g < 64 ? 129 : 2 * g + 1;
+    const float scale = 1.0f / sqrtf((float)HD);
+    float *q = calloc((size_t)TC * Q, sizeof(float)), *k = malloc(sizeof(float) * (size_t)TC * C);
+    float *v = malloc(sizeof(float) * (size_t)TC * C), *rl = malloc(sizeof(float) * (size_t)TC * NH * EXT);
+    float *sk = malloc(sizeof(float) * (size_t)TC * NH), *ap = malloc(sizeof(float) * (size_t)queries * Q);
+    float *ar = malloc(sizeof(float) * (size_t)TC * Q);   // the fill's outputs too (not compared)
+    int *pos = malloc(sizeof(int) * (size_t)TC);
+    bool ran = q && k && v && rl && sk && ap && ar && pos;
+    uint32_t seed = 31337u + (uint32_t)nk + (q8 ? 7u : 0u);
+#define RND() ((float)((int)((seed = seed * 1664525u + 1013904223u) >> 9) % 2001 - 1000) / 1000.0f)
+    gpu_ink2 *h = ran ? gpu_ink2_bind() : NULL;
+    const int rows[1] = { nk }, cw[1] = { C };
+    gpu_ink2_kv *kv = h ? gpu_ink2_kv_new(h, 1, rows, cw, 0, q8 ? 1 : 0, NULL) : NULL;
+    ran = ran && kv && gpu_ink2_reserve_attn(h, TC, Q, NH, EXT, nk);
+    const size_t bytes = sizeof(float) * (size_t)NH * nk * g;
+    ran = ran && gpu_ink2_reserve_attn_logits(h, bytes) && gpu_ink2_attn_logits_bytes(h) == bytes;
+    for (int p0 = 0; ran && p0 < nk;) {
+        const bool last = p0 == nk - queries;
+        const int T = last ? queries : (nk - queries - p0 < TC ? nk - queries - p0 : TC);
+        if (last)
+            for (int i = 0; i < T * Q; i++) q[i] = RND();
+        for (int i = 0; i < T * C; i++) { k[i] = RND(); v[i] = RND(); }
+        for (int i = 0; i < T * NH * EXT; i++) rl[i] = 2.0f * RND();
+        for (int i = 0; i < T * NH; i++) sk[i] = i % 7 == 0 ? -20.0f : i % 11 == 0 ? 5.0f : RND();
+        for (int t = 0; t < T; t++) pos[t] = p0 + t;
+        if (!last) {
+            ran = gpu_ink2_attn(h, kv, 0, T, pos, q, k, v, rl, sk, ar, NH, NKV, HD, 1, 0, EXT, scale);
+        } else {
+            ran = gpu_ink2_attn(h, kv, 0, T, pos, q, k, v, rl, sk, ap, NH, NKV, HD, nk, 1, EXT, scale);
+            gpu_ink2_test_attn_ref(h, 1);
+            ran = ran && gpu_ink2_attn(h, kv, 0, T, pos, q, k, v, rl, sk, ar, NH, NKV, HD, nk, 1, EXT, scale);
+            gpu_ink2_test_attn_ref(h, 0);
+            for (int x = 0; ran && x < T * Q; x++) {
+                uint32_t ua, ub;
+                memcpy(&ua, ap + x, sizeof ua);
+                memcpy(&ub, ar + x, sizeof ub);
+                *nd += ua != ub;
+                (*cmp)++;
+            }
+        }
+        p0 += T;
+    }
+#undef RND
+    gpu_ink2_kv_free(kv);
+    if (h) gpu_ink2_free(h);
+    free(q); free(k); free(v); free(rl); free(sk); free(ap); free(ar); free(pos);
+    return ran;
+}
 int main(int argc, char **argv) {
+    if (argc > 2 && !strcmp(argv[1], "--logits-deep")) {
+        for (int i = 2; i < argc; i++) {
+            const int g = atoi(argv[i]);
+            if (g < 8 || g > 256 || (g & (g - 1))) return 2;
+            for (int q8 = 0; q8 < 2; q8++) {
+                long n = 0, diff = 0;
+                const bool ran = deep_logits_case(q8, g, &diff, &n);
+                const int queries = g < 64 ? 129 : 2 * g + 1;
+                CHECK(ran && n == (long)queries * 24 * 128 && diff == 0,
+                      "98K reference, G=%d, %s: %ld of %ld values differ",
+                      g, q8 ? "q8" : "f32", diff, n);
+            }
+        }
+        return fails ? 1 : 0;
+    }
     if (argc < 6) {
         fprintf(stderr, "usage: %s TINY_F32.gguf TINY_BF16.gguf TINY_Q8_0.gguf TINY_F16.gguf TINY_LORA.gguf\n", argv[0]);
         return 2;
@@ -3091,6 +3167,18 @@ int main(int argc, char **argv) {
                   "%zu not finite (%ld values)", cs[k].what, w, nf, cmp);
             CHECK(cmp > 0 && nd == 0, "(n) the device core, %s: %ld of %ld values differ in their bits from the reference "
                   "kernel's (the core before the decode fix; want 0)", cs[k].what, nd, cmp);
+        }
+        static const int rung_chunks[] = { 257 };
+        static const int rungs[] = { 1, 16, 256 };
+        for (size_t i = 0; i < sizeof rungs / sizeof *rungs; i++) {
+            size_t nf = 0;
+            long cmp = 0, nd = 0;
+            g_obs.core_logits_g = rungs[i];
+            const double w = core_case(128, 1, 40, 260, rung_chunks, 1, &nf, &cmp, &nd);
+            g_obs.core_logits_g = 0;
+            CHECK(w <= 1e-4 && nf == 0 && cmp > 0 && nd == 0,
+                  "(n) logits rung %d: %ld of %ld values differ from the reference, %zu not finite (%.2e)",
+                  rungs[i], nd, cmp, nf, w);
         }
         // R4.48.47 attention, red first: at T > 1 (head_dim <= 128) the logits run by query tiles, and the cases above
         // hold their bits to the reference kernel's

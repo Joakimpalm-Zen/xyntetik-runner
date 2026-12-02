@@ -42,7 +42,12 @@ message step's), so a forward allocates nothing and the fit counts all of it.
 It prints the weights, buffers, small tensors, every slot's
 K/V rings and histories, the memory kept free (256 MiB on Linux, 512 MiB on
 Windows), and a `non-weight` line in exact
-bytes. The verdict is `FITS`, `FITS WITH --kv q8` or `DOES NOT FIT`.
+bytes. The `dev logits` line reports the stored attention-logit reservation
+separately from `dev buffers`. It gives the number of queries held at the
+configured context length. The load log gives the same query count and bytes.
+The fit chooses this buffer after fitting the weights and resident prompt
+program. Split placements keep the legacy floor.
+The verdict is `FITS`, `FITS WITH --kv q8` or `DOES NOT FIT`.
 `--reserve vram=P` caps the fit at `P` percent of the device's total: the free
 figure it reads is at most that share less the buffers it reserved, so everything
 it counts stays within it. The fit prints a `dev reserve` line, and the load line
@@ -211,6 +216,7 @@ prove that a missing factor, declined path or device failure is detected.
 | `RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE=1` | Keep the attention logits' per-key kernels at T > 1 instead of the query tiles (the tiles' bits are the per-key kernels'). |
 | `RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE=1` | Keep the per-(query, head) attention pair at one query (decode) instead of the core by K/V head (the latter's bits are the pair's). |
 | `RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1` | Keep the non-resident prompt rather than the resident prompt (independent of `TEST_STEP`). |
+| `RUNNER_INKLING2_CUDA_TEST_LOGITS_G` | Set the query ceiling for the stored attention logits. Set `0` to keep the legacy floor. |
 | `RUNNER_INKLING2_CUDA_TEST_PROMPT_T` | Cap the resident prompt's program width (at least 4), so a chunk runs in pieces. |
 | `RUNNER_INKLING2_CUDA_TEST_PROMPT_HEAD_COLS` | The columns a piece of a keep-all prompt's head (default 16), to show the rows do not depend on it. |
 | `RUNNER_INKLING2_CUDA_TEST_PROMPT_POISON=1` | Overwrite the scratch the resident prompt's rows alias when its core returns, to show no row is live across that core. |
