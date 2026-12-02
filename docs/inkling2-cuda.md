@@ -207,6 +207,7 @@ prove that a missing factor, declined path or device failure is detected.
 | `RUNNER_INKLING2_CUDA_TEST_NO_MSG=1` | Keep the message-step host path. |
 | `RUNNER_INKLING2_CUDA_TEST_NO_ROUTER=1` | Keep the non-resident router on the host. |
 | `RUNNER_INKLING2_CUDA_TEST_STEP=1` | Enable the resident decode step when placement and stack types permit it. |
+| `RUNNER_INKLING2_CUDA_TEST_NO_STEP` | Retired. Per-op decode is the default. Setting it to `1` prints a note once. Use `RUNNER_INKLING2_CUDA_TEST_STEP=1` for the resident step. |
 | `RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE=1` | Keep the attention logits' per-key kernels at T > 1 instead of the query tiles (the tiles' bits are the per-key kernels'). |
 | `RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE=1` | Keep the per-(query, head) attention pair at one query (decode) instead of the core by K/V head (the latter's bits are the pair's). |
 | `RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1` | Keep the non-resident prompt rather than the resident prompt (independent of `TEST_STEP`). |
