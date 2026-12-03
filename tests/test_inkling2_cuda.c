@@ -3380,9 +3380,9 @@ int main(int argc, char **argv) {
                       dq[u].name, Tq[k], d, nv, g_obs.nb, want);
             }
         // (drb) R4.48.64.22.5: a dense Q6_K product of 2+ columns is ONE launch of the row-blocked twin (k_gemvb_q6_K_rb4:
-        // 4 rows a warp, 16 columns a block over grid.y; the default) and every column is the per-column launches'
-        // bits; one column stays the decode GEMV. With the switch off (RUNNER_INKLING2_CUDA_DENSE_RB=0) the 16-column
-        // twin, kept in the tree, holds the same bits. The q_proj / o_proj shapes, a row tail (100 rows: 4 blocks of
+        // 4 rows a warp, 16 columns a block over grid.y; RUNNER_INKLING2_CUDA_DENSE_RB=1) and every column is the
+        // per-column launches' bits; one column stays the decode GEMV. With the switch off (the default) the 16-column
+        // twin holds the same bits. The q_proj / o_proj shapes, a row tail (100 rows: 4 blocks of
         // 32 rows, the last one 4 rows) and the column tails (17, 31, 33, 257 columns)
         static const int Tr[] = { 1, 2, 5, 16, 17, 31, 33, 256, 257 };
         static const struct { int n_in, n_out; } rs[] = { { 2304, 3072 }, { 3072, 2304 }, { 512, 100 } };

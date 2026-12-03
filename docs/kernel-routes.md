@@ -359,22 +359,24 @@ Around the matvec:
     unpublished 12 GB test file at context 102,400 (q8 ring, chunks of 256)
     the prompt reads 225.9 tokens a second at a 32K fill (145.2 with the
     switch) and 194.9 at a 98K fill (85.1 before).
-  - R4.48.64.22.5: the prompt's dense Q6_K products (the attention's q, k, v,
-    gate, rel and output) run as one launch of `k_gemvb_q6_K_rb4` over every
-    column of the chunk: the 16-column twin with 4 rows a warp instead of 2, so
-    each column's x loads serve 4 rows. Every column is the batch-1 GEMV's
-    bits (the same lanes, products, order and warp tree); a decode step's one
-    column keeps the GEMV, and `RUNNER_INKLING2_CUDA_DENSE_RB=0` keeps the
-    16-column twin, the same bits. Of the admitted Inkling 2 Mini rows (three:
-    UD-Q8_K_XL, UD-Q4_K_XL and the selective-q6_k-expnvfp4-mix file) only the
-    selective mix has Q6_K attention and takes it; UD-Q8_K_XL's attention is
-    BF16 and UD-Q4_K_XL's is Q8_0. On a 16 GB card with the selective mix at
+  - R4.48.64.22.5: under `RUNNER_INKLING2_CUDA_DENSE_RB=1` (default off until
+    the Windows CUDA run of the Inkling suite) the prompt's dense Q6_K
+    products (the attention's q, k, v, gate, rel and output) run as one launch
+    of `k_gemvb_q6_K_rb4` over every column of the chunk: the 16-column twin
+    with 4 rows a warp instead of 2, so each column's x loads serve 4 rows.
+    Every column is the batch-1 GEMV's bits (the same lanes, products, order
+    and warp tree); a decode step's one column keeps the GEMV, and with the
+    switch off the 16-column twin runs, the same bits. Of the admitted Inkling
+    2 Mini rows (three: UD-Q8_K_XL, UD-Q4_K_XL and the
+    selective-q6_k-expnvfp4-mix file) only the selective mix has Q6_K
+    attention and takes it with the switch on; UD-Q8_K_XL's attention is BF16
+    and UD-Q4_K_XL's is Q8_0. On a 16 GB card with the selective mix at
     context 80,896 (the largest it holds whole there; q8 ring, chunks of 256),
     the dense products take 184 against 272 ms a chunk, the prompt reads 175.1
     against 165.0 tokens a second at a 512 fill and 162.1 against 157.2 at a
-    32K fill, and decode is unchanged. Gate: `test-inkling2-cuda` (drb),
-    every value against the per-column launches at 1 to 257 columns, with the
-    kernel on and off.
+    32K fill, and decode is unchanged. Gate: `test-inkling2-cuda` (drb), every
+    value against the per-column launches at 1 to 257 columns, with the kernel
+    on and off.
   - Gates, on a CUDA host: `test-inkling2-cuda` (n) (the core cases against the
     reference kernel, the tiled launches counted, and the tiny files' model
     rows against the per-key kernels at 24 and 40 positions), (n8) and (pc)

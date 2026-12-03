@@ -4390,7 +4390,7 @@ GEMVB_Q6_K(k_gemvb_q6_K_x16, 16)
 // product in ONE launch (grid.y = ceil(columns / 16)). Each output is the x16 twin's arithmetic, lane for lane and in
 // the same order (the four products of a half, d times their sum, s0 / s1 by block parity, one warp_sum), so its bits
 // are the batch-1 GEMV's; the four rows share each column's x loads. The Inkling 2 CUDA route's dense Q6_K products
-// take it (RUNNER_INKLING2_CUDA_DENSE_RB=0 keeps the 16-column twin).
+// take it under RUNNER_INKLING2_CUDA_DENSE_RB=1 (default off; off keeps the 16-column twin).
 GEMVB_Q6_DB(k_gemvb_q6_K_rb4, 16, 4, 8, 1)
 GEMVB_Q3K(k_gemvb_q3_K_x16, 16)
 
