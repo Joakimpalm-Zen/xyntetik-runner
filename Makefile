@@ -5125,6 +5125,7 @@ ROOT_PYTEST_TESTS = \
 #   tests/test_attn_knobs.py     test (after generating test-attn/*.gguf)
 #   tests/test_deepseek2.py      test-deepseek2
 #   tests/test_inkling2_decode_core.py test-cuda-ink2-decode-core (a CUDA host's, scripts/cuda-gate.sh)
+#   tests/test_inkling2_dense_group.py test-cuda-ink2-dense-group (a CUDA host's, scripts/cuda-gate.sh)
 #   tests/test_inkling2_prompt_core.py test-cuda-ink2-prompt-core (a CUDA host's, scripts/cuda-gate.sh)
 #   tests/test_moe.py            test-moe / test-cuda-gated
 #   tests/test_prune_experts.py  test-prune-experts
@@ -5133,6 +5134,7 @@ ROOT_PYTEST_EXCLUDE = \
     tests/test_attn_knobs.py \
     tests/test_deepseek2.py \
     tests/test_inkling2_decode_core.py \
+    tests/test_inkling2_dense_group.py \
     tests/test_inkling2_prompt_core.py \
     tests/test_moe.py \
     tests/test_prune_experts.py \
@@ -5595,6 +5597,12 @@ test-cuda-ink2-prompt-core: runner
 	@mkdir -p .build/ci
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/ink2-prompt-core.xml tests/test_inkling2_prompt_core.py
 	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' .build/ci/ink2-prompt-core.xml
+
+# The grouped attention products preserve the solo launches' rows and reduce their count.
+test-cuda-ink2-dense-group: runner
+	@mkdir -p .build/ci
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/ink2-dense-group.xml tests/test_inkling2_dense_group.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' .build/ci/ink2-dense-group.xml
 
 # The tests anchored outside this repository (R6.68.11): torch's float32
 # forward and autograd, transformers' activations, Hugging Face tokenizers,

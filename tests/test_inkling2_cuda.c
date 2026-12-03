@@ -1142,6 +1142,56 @@ static double sw_worst(gpu_ink2 *h, float gc, float uc, int F, int bounded, int 
     return worst;
 }
 
+#ifdef RUNNER_GPU_CUDA
+static void test_dense_group_case(const int *types, const int *ni, const int *no, const char *label) {
+    gpu_ink2 *h = gpu_ink2_bind();
+    int ids[5] = { -1, -1, -1, -1, -1 };
+    const float *inputs[5];
+    float x[5][2304];
+    uint32_t seed = 93759;
+    bool ok = h != NULL;
+    for (int j = 0; ok && j < 5; j++) {
+        const size_t rb = ggml_row_size(types[j], ni[j]);
+        unsigned char *w = malloc(rb * (size_t)no[j]);
+        if (!w) { ok = false; break; }
+        if (types[j] == T_BF16) {
+            for (int i = 0; i < ni[j] * no[j]; i++) {
+                seed = seed * 1664525u + 1013904223u;
+                ((uint16_t *)w)[i] = (uint16_t)(0x3e00 + (seed >> 24));
+            }
+        } else {
+            qs_fill(types[j], w, (size_t)no[j], rb, &seed);
+        }
+        for (int i = 0; i < ni[j]; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            x[j][i] = (float)((int)((seed >> 9) % 2001) - 1000) / 1000.0f;
+        }
+        inputs[j] = x[j];
+        ids[j] = gpu_ink2_put(h, w, rb * (size_t)no[j], NULL, 0);
+        free(w);
+        ok = ids[j] >= 0;
+    }
+    long diffs[5] = { -1, -1, -1, -1, -1 };
+    ok = ok && gpu_ink2_test_dense_group(h, ids, types, ni, no, inputs, diffs);
+    for (int j = 0; j < 5; j++)
+        CHECK(ok && diffs[j] == 0, "(dense group) %s product %d, %s: %ld of %d rows differ", label, j, ggml_type_name(types[j]), diffs[j], no[j]);
+    gpu_ink2_free(h);
+}
+
+static void test_dense_group(void) {
+    static const int types[5] = { T_Q4_K, T_Q5_K, T_Q6_K, T_Q8_0, T_BF16 };
+    static const int short_in[5] = { 256, 512, 768, 416, 257 }, short_out[5] = { 13, 37, 9, 28, 17 };
+    static const int real_in[5] = { 2304, 2304, 2304, 2304, 2304 };
+    static const int real_out[5] = { 3072, 1024, 1024, 384, 3072 };
+    static const int q4[5] = { T_Q4_K, T_Q4_K, T_Q4_K, T_Q4_K, T_Q4_K };
+    static const int q6[5] = { T_Q6_K, T_Q6_K, T_Q6_K, T_Q6_K, T_Q6_K };
+    test_dense_group_case(types, short_in, short_out, "mixed");
+    test_dense_group_case(types, real_in, real_out, "real mixed");
+    test_dense_group_case(q4, real_in, real_out, "real Q4_K");
+    test_dense_group_case(q6, real_in, real_out, "real Q6_K");
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc < 6) {
         fprintf(stderr, "usage: %s TINY_F32.gguf TINY_BF16.gguf TINY_Q8_0.gguf TINY_F16.gguf TINY_LORA.gguf\n", argv[0]);
@@ -1154,6 +1204,9 @@ int main(int argc, char **argv) {
 #ifndef RUNNER_GPU_CUDA
     printf("SKIP: this build's GPU backend is not CUDA (not a pass)\n");
     return 77;
+#endif
+#ifdef RUNNER_GPU_CUDA
+    test_dense_group();
 #endif
     // the checker's own check (the second read's P1): a row of NaN must score as a failure, never 0
     {

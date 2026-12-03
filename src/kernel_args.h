@@ -50,6 +50,14 @@ typedef struct {
     int    xs, ys;   // element stride between x / y columns
 } mv_args;
 
+// One grid row per independent decode product, weight type in GGML numbering.
+#define INK2_DENSE_PRODUCTS 5
+typedef struct {
+    ka_u64 w, x, y;
+    int n_in, n_out, type;
+} ink2_dense_product;
+typedef struct { ink2_dense_product products[INK2_DENSE_PRODUCTS]; } ink2_dense_group;
+
 typedef struct {
     int    n_in;
     int    n_out;

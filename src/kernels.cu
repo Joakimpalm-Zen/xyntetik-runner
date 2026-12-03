@@ -263,7 +263,7 @@ extern "C" __global__ void k_mv_q8_0(MV_PARAMS) {
 // per-lane partial is reduced by the same warp_sum. Reduction order differs
 // from v1 (per-lane running s over its byte-quarter vs per-element), so
 // identity vs CPU is established empirically by kernel-verify, like v1 was.
-extern "C" __global__ void k_gemv_q8_0(MV_PARAMS) {
+static __device__ __forceinline__ void k_gemv_q8_0_row(MV_PARAMS) {
     MV_HEAD;
     int nb = a.n_in / 32;
     const uchar *rw = wb + a.w_off + (ulong64)row * nb * 34;
@@ -292,6 +292,10 @@ extern "C" __global__ void k_gemv_q8_0(MV_PARAMS) {
         s += d * ((float)q[lane] * x[(ulong64)b * 32 + lane]);
     }
     MV_TAIL;
+}
+
+extern "C" __global__ void k_gemv_q8_0(MV_PARAMS) {
+    k_gemv_q8_0_row(wb, x, y, a, bias);
 }
 
 // Q4_0 decode GEMV — the twin k_gemv_q8_0 never got (2026-08-13). Without it
@@ -547,13 +551,17 @@ static __device__ __forceinline__ float bf16f(unsigned short h) {
     return __uint_as_float((unsigned int)h << 16);
 }
 
-extern "C" __global__ void k_mv_bf16(MV_PARAMS) {
+static __device__ __forceinline__ void k_mv_bf16_row(MV_PARAMS) {
     MV_HEAD;
     const unsigned short *rw =
         (const unsigned short *)(wb + a.w_off) + (ulong64)row * a.n_in;
     float s = 0;
     for (int i = lane; i < a.n_in; i += 32) s += bf16f(rw[i]) * x[i];
     MV_TAIL;
+}
+
+extern "C" __global__ void k_mv_bf16(MV_PARAMS) {
+    k_mv_bf16_row(wb, x, y, a, bias);
 }
 
 // Split-K GEMV for the few-long-rows shape (qwen4exp's hyper-connection
@@ -1131,7 +1139,7 @@ TC_GEMM_32B(k_gemm_q4_0_tc, tc_stage_q4_0, 18)
 // inner 8 elements are pure FMAs on unpacked nibbles. Per-element weights are
 // unchanged from v1; only load shape and summation order differ, so identity
 // vs CPU stays empirically gated by kernel-verify.
-extern "C" __global__ void k_gemv_q4_K(MV_PARAMS) {
+static __device__ __forceinline__ void k_gemv_q4_K_row(MV_PARAMS) {
     MV_HEAD;
     int nb = a.n_in / 256;
     const uchar *rw = wb + a.w_off + (ulong64)row * nb * 144;
@@ -1163,6 +1171,10 @@ extern "C" __global__ void k_gemv_q4_K(MV_PARAMS) {
         s += dg * t - mmg * sx;
     }
     MV_TAIL;
+}
+
+extern "C" __global__ void k_gemv_q4_K(MV_PARAMS) {
+    k_gemv_q4_K_row(wb, x, y, a, bias);
 }
 
 extern "C" __global__ void k_mv_q5_K(MV_PARAMS) {
@@ -1256,7 +1268,7 @@ extern "C" __global__ void k_gemv_q3_K(MV_PARAMS) {
     MV_TAIL;
 }
 
-extern "C" __global__ void k_gemv_q5_K(MV_PARAMS) {
+static __device__ __forceinline__ void k_gemv_q5_K_row(MV_PARAMS) {
     MV_HEAD;
     int nb = a.n_in / 256;
     const uchar *rw = wb + a.w_off + (ulong64)row * nb * 176;
@@ -1294,6 +1306,10 @@ extern "C" __global__ void k_gemv_q5_K(MV_PARAMS) {
         s += dg * t - mmg * sx;
     }
     MV_TAIL;
+}
+
+extern "C" __global__ void k_gemv_q5_K(MV_PARAMS) {
+    k_gemv_q5_K_row(wb, x, y, a, bias);
 }
 
 extern "C" __global__ void k_mv_q6_K(MV_PARAMS) {
@@ -1366,7 +1382,7 @@ static __device__ __forceinline__ float q6k_block_dot(const uchar *blk,
     return acc;
 }
 
-extern "C" __global__ void k_gemv_q6_K(MV_PARAMS) {
+static __device__ __forceinline__ void k_gemv_q6_K_row(MV_PARAMS) {
     MV_HEAD;
     int nb = a.n_in / 256;
     const uchar *rw = wb + a.w_off + (ulong64)row * nb * 210;
@@ -1384,6 +1400,10 @@ extern "C" __global__ void k_gemv_q6_K(MV_PARAMS) {
                             (int)lane, is);
     float s = s0 + s1;
     MV_TAIL;
+}
+
+extern "C" __global__ void k_gemv_q6_K(MV_PARAMS) {
+    k_gemv_q6_K_row(wb, x, y, a, bias);
 }
 
 
@@ -10551,5 +10571,22 @@ extern "C" __global__ void __launch_bounds__(INK2_DW_T, 1) k_ink2_attn_dcore_w_q
         const int hw = kh * ng + w;
         const float total = sum + expf(sk[(ulong64)i * a.nh + hw] - mx[w]);
         att[(ulong64)i * a.Q + (ulong64)hw * a.hd + db * 32 + lane] = acc / total;
+    }
+}
+
+// A grid row names one independent product. Its four warps execute the
+// same output rows and the same reduction tree as the single-product entry.
+extern "C" __global__ void k_ink2_dense_group(ink2_dense_group group) {
+    const ink2_dense_product p = group.products[blockIdx.y];
+    const mv_args a = { p.n_in, p.n_out, 0, 0, 1, p.n_in, p.n_out };
+    const uchar *w = reinterpret_cast<const uchar *>(p.w);
+    const float *x = reinterpret_cast<const float *>(p.x);
+    float *y = reinterpret_cast<float *>(p.y);
+    switch (p.type) {
+        case 8: k_gemv_q8_0_row(w, x, y, a, nullptr); break;
+        case 30: k_mv_bf16_row(w, x, y, a, nullptr); break;
+        case 12: k_gemv_q4_K_row(w, x, y, a, nullptr); break;
+        case 13: k_gemv_q5_K_row(w, x, y, a, nullptr); break;
+        case 14: k_gemv_q6_K_row(w, x, y, a, nullptr); break;
     }
 }

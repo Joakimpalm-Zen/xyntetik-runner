@@ -1013,6 +1013,11 @@ void       gpu_ink2_test_prompt_stats(gpu_ink2 *h, long out[3]);
 // R4.48.47 attention (TEST-ONLY): the attention logits launched by query tiles so far in this process (h unused)
 long       gpu_ink2_test_attn_tiles(gpu_ink2 *h);
 // R4.48.64.20 (TEST-ONLY): the one-query cores by K/V head launched so far in this process (h unused)
+#ifdef RUNNER_GPU_CUDA
+// TEST-ONLY: compare a five-product launch with five applications of the solo kernel.
+bool gpu_ink2_test_dense_group(gpu_ink2 *h, const int *views, const int *types, const int *n_in,
+                               const int *n_out, const float *const *inputs, long *diffs);
+#endif
 long       gpu_ink2_test_attn_dcores(gpu_ink2 *h);
 // R4.48.64.22.7 (TEST-ONLY): of those, the wide q8 cores (k_ink2_attn_dcore_w_q8) launched so far (h unused)
 long       gpu_ink2_test_attn_dcws(gpu_ink2 *h);

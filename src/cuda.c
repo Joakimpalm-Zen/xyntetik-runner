@@ -13203,6 +13203,9 @@ struct gpu_ink2 {
     CUfunction f_attn_pmax, f_attn_pmax_q8, f_attn_pcore, f_attn_pcore_q8;
     bool attn_pcore_off;
     CUdeviceptr apm; size_t apm_cap;
+    CUfunction f_dense_group;
+    bool dense_group;
+    long n_dense_apps, n_grouped_apps;
     unsigned char *hq; size_t hq_cap;   // R4.48.8.5: a chunk's K or V as q8 rows on the host (gpu_ink2_attn)
     CUdeviceptr aq, arl, ask, apos, aatt, alg;
     size_t aq_cap, arl_cap, ask_cap, apos_cap, aatt_cap, alg_cap;
@@ -13356,6 +13359,11 @@ gpu_ink2 *gpu_ink2_bind(void) {
         h->attn_pcore_off = np_ && !strcmp(np_, "1");
     }
     if (cu.ModuleGetFunction(&h->f_attn_ref_q8, h->mod, "k_ink2_attn_ref_q8") != 0) h->f_attn_ref_q8 = NULL;
+    if (cu.ModuleGetFunction(&h->f_dense_group, h->mod, "k_ink2_dense_group") != 0) h->f_dense_group = NULL;
+    const char *dense_group = getenv("RUNNER_INKLING2_CUDA_DENSE_GROUP");
+    h->dense_group = h->f_dense_group && dense_group && !strcmp(dense_group, "1");
+    if (h->dense_group)
+        fprintf(stderr, "inkling2 cuda: RUNNER_INKLING2_CUDA_DENSE_GROUP=1: grouping independent decode projections\n");
     if (cu.ModuleGetFunction(&h->f_kvst_q8, h->mod, "k_ink2_kv_store_q8") != 0) h->f_kvst_q8 = NULL;
     if (cu.ModuleGetFunction(&h->f_attn_ref, h->mod, "k_ink2_attn_ref") != 0) h->f_attn_ref = NULL;
     static const struct { size_t off; const char *name; } gl[] = {
@@ -14874,6 +14882,65 @@ static bool ink2_block_mv(gpu_ink2 *h, const gpu_ink2_block *b, int role, int n_
     if (i < 0 || i >= h->n || type < 0 || type >= KT_N || !gpu_ink2_runs(h, type)) return false;
     return ink2_mv_cols(h, type, h->t[i].rows, 0, n_in, n_out, T, x, y, 1.0f);
 }
+static bool ink2_launch_dense_group(gpu_ink2 *h, ink2_dense_group *group) {
+    unsigned blocks = 0;
+    for (int j = 0; j < INK2_DENSE_PRODUCTS; j++) {
+        const unsigned needed = ((unsigned)group->products[j].n_out + 3) / 4;
+        if (needed > blocks) blocks = needed;
+    }
+    void *args[] = { group };
+    return cu.LaunchKernel(h->f_dense_group, blocks, INK2_DENSE_PRODUCTS, 1, 128, 1, 1, 0, NULL, args, NULL) == 0;
+}
+bool gpu_ink2_test_dense_group(gpu_ink2 *h, const int *views, const int *types, const int *n_in,
+                               const int *n_out, const float *const *inputs, long *diffs) {
+    if (!h || !h->f_dense_group || cu.CtxSetCurrent(h->ctx) != 0) return false;
+    CUdeviceptr sc[3 * INK2_DENSE_PRODUCTS] = {0};
+    ink2_dense_group group = {0};
+    bool ok = true;
+    for (int j = 0; ok && j < INK2_DENSE_PRODUCTS; j++) {
+        if (views[j] < 0 || views[j] >= h->n) { ok = false; break; }
+        ok = ink2_scratch(&sc[3*j], inputs[j], (size_t)n_in[j], (size_t)n_in[j]) &&
+             ink2_scratch(&sc[3*j+1], NULL, 0, (size_t)n_out[j]) &&
+             ink2_scratch(&sc[3*j+2], NULL, 0, (size_t)n_out[j]);
+        if (ok) group.products[j] = (ink2_dense_product){ h->t[views[j]].rows, sc[3*j], sc[3*j+1], n_in[j], n_out[j], types[j] };
+    }
+    ok = ok && ink2_launch_dense_group(h, &group);
+    for (int j = 0; ok && j < INK2_DENSE_PRODUCTS; j++) {
+        const size_t bytes = sizeof(float) * (size_t)n_out[j];
+        float *a = malloc(bytes), *b = malloc(bytes);
+        ok = a && b && ink2_mv_cols(h, types[j], h->t[views[j]].rows, 0, n_in[j], n_out[j], 1, sc[3*j], sc[3*j+2], 1.0f) &&
+             cu.MemcpyDtoH(a, sc[3*j+1], bytes) == 0 && cu.MemcpyDtoH(b, sc[3*j+2], bytes) == 0;
+        if (ok) {
+            diffs[j] = 0;
+            for (int r = 0; r < n_out[j]; r++) diffs[j] += memcmp(a+r, b+r, sizeof(float)) != 0;
+        }
+        free(a); free(b);
+    }
+    ink2_scratch_free(sc, 3 * INK2_DENSE_PRODUCTS);
+    return ok;
+}
+// The five inputs have independent outputs. The second linear scratch row
+// keeps V live while the existing K convolution and history store run.
+static bool ink2_block_dense_group(gpu_ink2 *h, const gpu_ink2_block *b, int H, int Q, int C, int rel,
+                                  CUdeviceptr xq, CUdeviceptr xk, CUdeviceptr xv, bool *grouped) {
+    *grouped = false;
+    if (!h->dense_group || h->mv_ref || h->blin_cap < 2 * sizeof(float) * (size_t)C)
+        return true;
+    const int roles[] = { GI2_Q, GI2_K, GI2_V, GI2_R, GI2_G };
+    const int widths[] = { Q, C, C, rel, Q };
+    const CUdeviceptr inputs[] = { xq, xk, xv, xq, xq };
+    const CUdeviceptr outputs[] = { h->aq, h->blin, h->blin + sizeof(float) * (size_t)C, h->brs, h->bga };
+    ink2_dense_group group = {0};
+    for (int j = 0; j < INK2_DENSE_PRODUCTS; j++) {
+        const int i = b->vi[roles[j]], type = b->vtype[roles[j]];
+        if (i < 0 || i >= h->n || !gpu_ink2_runs(h, type) ||
+            (type != T_Q4_K && type != T_Q5_K && type != T_Q6_K && type != T_Q8_0 && type != T_BF16))
+            return true;
+        group.products[j] = (ink2_dense_product){ h->t[i].rows, inputs[j], outputs[j], H, widths[j], type };
+    }
+    *grouped = true;
+    return ink2_launch_dense_group(h, &group);
+}
 static bool ink2_launch1(CUfunction f, unsigned gx, unsigned gy, void **p) {
     return cu.LaunchKernel(f, gx, gy, 1, 128, 1, 1, 0, NULL, p, NULL) == 0;
 }
@@ -14893,7 +14960,7 @@ static bool ink2_block_args_ok(const gpu_ink2 *h, const gpu_ink2_kv *kv, int app
 // never grown here (a grow frees what a buffer holds; only the logits scratch, which holds no caller rows, grows in
 // ink2_core_launch). The resident step's form; the host form gpu_ink2_attn_block wraps it.
 static bool ink2_block_core(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink2_block *b, int T, int p0,
-                            CUdeviceptr dxq, CUdeviceptr dxk, CUdeviceptr dxv, CUdeviceptr dout) {
+                            CUdeviceptr dxq, CUdeviceptr dxk, CUdeviceptr dxv, CUdeviceptr dout, bool per_op) {
     if (!ink2_block_args_ok(h, kv, app, b, T) || p0 < 0 || !dxq || !dxk || !dxv || !dout) return false;
     const int H = b->H, nh = b->nh, nkv = b->nkv, hd = b->hd, K = b->K, C = nkv * hd, Q = nh * hd, dr = b->dr,
               ext = b->ext, R = nkv * K;
@@ -14903,11 +14970,12 @@ static bool ink2_block_core(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink
         h->aatt_cap < fb * (t + INK2_XPAD) * Q || h->arl_cap < fb * t * nh * ext || h->ask_cap < fb * t * nh ||
         h->apos_cap < sizeof(int) * t)
         return false;
-    bool ok = true;
+    bool grouped = false;
+    bool ok = !per_op || T != 1 || ink2_block_dense_group(h, b, H, Q, C, nh * dr, dxq, dxk, dxv, &grouped);
     int full = b->global ? 1 : 0;
     float alpha = b->log_alpha, floor_ = b->log_floor, thr = b->qk_clip, rthr = b->rel_clip, eps = b->eps;
     // Q: the product, then per head the scale, the clip, tau
-    ok = ok && ink2_block_mv(h, b, GI2_Q, H, Q, T, dxq, h->aq);
+    ok = ok && (grouped || ink2_block_mv(h, b, GI2_Q, H, Q, T, dxq, h->aq));
     {
         int n = nh, d = hd, rs = Q;
         void *p[] = { &h->aq, &h->t[b->fi[GI2_QS]].rows, &n, &d, &rs, &thr, &full, &alpha, &floor_, &h->apos };
@@ -14918,22 +14986,23 @@ static bool ink2_block_core(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink
     for (int kvi = 0; ok && kvi < 2; kvi++) {
         CUdeviceptr x = kvi ? dxv : dxk, z = kvi ? h->bv : h->bk, hist = kvi ? kv->hv[app] : kv->hk[app];
         CUdeviceptr taps = h->t[b->fi[kvi ? GI2_VC : GI2_KC]].rows;
-        ok = ink2_block_mv(h, b, kvi ? GI2_V : GI2_K, H, C, T, x, h->blin);
+        CUdeviceptr linear = h->blin + (grouped && kvi ? fb * (size_t)C : 0);
+        ok = grouped || ink2_block_mv(h, b, kvi ? GI2_V : GI2_K, H, C, T, x, linear);
         if (ok && full) ok = ink2_block_mv(h, b, kvi ? GI2_VD : GI2_KD, H, R, T, x, h->bdyn);
         int c = C, k = K, hdd = hd, nk = nkv, pp = p0, fu = full;
         float dv = div;
-        void *pc[] = { &h->blin, &hist, &h->bdyn, &taps, &z, &c, &k, &hdd, &nk, &pp, &fu, &dv };
+        void *pc[] = { &linear, &hist, &h->bdyn, &taps, &z, &c, &k, &hdd, &nk, &pp, &fu, &dv };
         ok = ok && ink2_launch1(h->f_kvconv, ((unsigned)C + 127) / 128, (unsigned)T, pc);
         int kind = kvi;
         void *pn[] = { &z, &nk, &hdd, &c, &thr, &eps, &kind };
         ok = ok && ink2_launch1(h->f_kvnorm, ((unsigned)nkv + 127) / 128, (unsigned)T, pn);
         // ink2_conv_hist_store: the chunk's last K - 1 linear rows into the ring (after the conv read it)
         for (int u = T - (K - 1) < 0 ? 0 : T - (K - 1); ok && u < T; u++)
-            ok = cu.MemcpyDtoD(hist + fb * (size_t)C * (size_t)((p0 + u) % (K - 1)), h->blin + fb * (size_t)C * (size_t)u,
+            ok = cu.MemcpyDtoD(hist + fb * (size_t)C * (size_t)((p0 + u) % (K - 1)), linear + fb * (size_t)C * (size_t)u,
                                fb * (size_t)C) == 0;
     }
     // the bank: the relative states' product, their scaled clip, rl = rs . proj
-    ok = ok && ink2_block_mv(h, b, GI2_R, H, nh * dr, T, dxq, h->brs);
+    ok = ok && (grouped || ink2_block_mv(h, b, GI2_R, H, nh * dr, T, dxq, h->brs));
     {
         int n = nh, d = dr, rs = nh * dr;
         void *p[] = { &h->brs, &h->t[b->fi[GI2_RS]].rows, &n, &d, &rs, &rthr, &full, &alpha, &floor_, &h->apos };
@@ -14962,13 +15031,18 @@ static bool ink2_block_core(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink
     }
     ok = ok && ink2_core_launch(h, kv, app, T, p0, nh, nkv, hd, b->window, full, ext, b->scale);
     // o_proj: att times sigmoid(gate_proj(xq)), then the product
-    ok = ok && ink2_block_mv(h, b, GI2_G, H, Q, T, dxq, h->bga);
+    ok = ok && (grouped || ink2_block_mv(h, b, GI2_G, H, Q, T, dxq, h->bga));
     {
         int n = T * Q;
         void *p[] = { &h->aatt, &h->bga, &n };
         ok = ok && ink2_launch1(h->f_gate, ((unsigned)n + 127) / 128, 1, p);
     }
-    return ok && ink2_block_mv(h, b, GI2_O, Q, H, T, h->aatt, dout);
+    ok = ok && ink2_block_mv(h, b, GI2_O, Q, H, T, h->aatt, dout);
+    if (ok && per_op && T == 1) {
+        h->n_dense_apps++;
+        h->n_grouped_apps += grouped;
+    }
+    return ok;
 }
 bool gpu_ink2_attn_block(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink2_block *b, int T, const int *pos,
                          const float *xq, const float *xk, const float *xv, float *out) {
@@ -15000,7 +15074,7 @@ bool gpu_ink2_attn_block(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink2_b
     if (dv) h->n_devform[0]++;
     const size_t keep = h->aq_cap;
     if (h->test_devform == 2) h->aq_cap = 0;   // TEST-ONLY: the core sees a short buffer
-    ok = ok && ink2_block_core(h, kv, app, b, T, pos[0], q, k, v, dout);
+    ok = ok && ink2_block_core(h, kv, app, b, T, pos[0], q, k, v, dout, true);
     h->aq_cap = keep;
     ok = ok && cu.MemcpyDtoH(out, dout, TH) == 0;   // the null stream: after every launch above
     ink2_scratch_free(sc, 4);
@@ -15436,7 +15510,7 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
         // 3. the attention block (a sliding layer without messages: one input for q, k and v), post_attention_conv
         const bool three = A->global || msg;
         ok = ok && ink2_block_core(h, kv, a, &A->blk, 1, p0, S->qkv, three ? S->qkv + fb * S->SR : S->qkv,
-                                   three ? S->qkv + fb * 2 * S->SR : S->qkv, S->att) &&
+                                   three ? S->qkv + fb * 2 * S->SR : S->qkv, S->att, false) &&
              st_conv(h, kv, S, a, 0, p0, S->att, S->res);
         // 4. the residual, or at a block boundary x appended to the block states (its normed row)
         if (ok && Q->append >= 0) ok = st_rms(h, x, 0, S->normed + fb * (size_t)Q->append * H, H, 1e-6f);
@@ -15674,7 +15748,7 @@ bool gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *e
         // 3. the attention block (a sliding layer without messages: one input for q, k and v), post_attention_conv
         const bool three = A->global || msg;
         ok = ok && ink2_block_core(h, kv, a, &A->blk, T, p0, qkv[0], three ? qkv[1] : qkv[0], three ? qkv[2] : qkv[0],
-                                   h->bout) &&
+                                   h->bout, false) &&
              pr_poison(S, h->arl, h->arl_cap) && pr_conv(h, kv, S, a, 0, p0, T, h->bout, res);
         // 4. the residual, or at a block boundary x appended to the block states (its normed slab)
         if (ok && Q->append >= 0) ok = pr_rms(h, x, 0, S->normed + fb * slab * (size_t)Q->append, T, H, 1e-6f);
@@ -15816,6 +15890,10 @@ size_t gpu_ink2_lin_out_bytes(gpu_ink2 *h) {
 }
 void gpu_ink2_free(gpu_ink2 *h) {
     if (!h) return;
+    const char *report = getenv("RUNNER_INKLING2_CUDA_TEST_DENSE_COUNTS");
+    if (report && !strcmp(report, "1") && h->n_dense_apps)
+        fprintf(stderr, "inkling2_loop: attention dense applications %ld, grouped %ld, launches %ld\n",
+                h->n_dense_apps, h->n_grouped_apps, 6 * h->n_dense_apps - 4 * h->n_grouped_apps);
     if (cu.CtxSetCurrent(h->ctx) == 0) {
         ink2_step_free(h);   // D1d.3b: the resident step's program
         ink2_prompt_free(h);   // R4.48.47 stage A: the resident prompt's

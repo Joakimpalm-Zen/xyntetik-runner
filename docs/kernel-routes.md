@@ -381,6 +381,12 @@ Around the matvec:
     unpublished 12 GB test file at context 102,400 (q8 ring, chunks of 256)
     the prompt reads 225.9 tokens a second at a 32K fill (145.2 with the
     switch) and 194.9 at a 98K fill (85.1 before).
+  - R4.48.64.22.3: `RUNNER_INKLING2_CUDA_DENSE_GROUP=1` groups the five
+    independent attention projections (Q, K, V, relative states and gate)
+    into one launch during per-op decode. The output projection still runs
+    after gated attention. Each product uses the same row arithmetic, so
+    outputs are byte-identical with the switch on or off. The switch
+    defaults to off pending the Windows CUDA run.
   - R4.48.64.22.5: under `RUNNER_INKLING2_CUDA_DENSE_RB=1` (default off until
     the Windows CUDA run of the Inkling suite) the prompt's dense Q6_K
     products (the attention's q, k, v, gate, rel and output) run as one launch
