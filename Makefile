@@ -310,6 +310,8 @@ TEST_AUTOFIT = $(TEST_BATCH:test-batch%=test-autofit%)
 TEST_RESP_SM = $(TEST_BATCH:test-batch%=test-responses-sm%)
 TEST_BUDGET = $(TEST_BATCH:test-batch%=test-prompt-budget%)
 TEST_ATTRIB = $(TEST_BATCH:test-batch%=test-tool-attribution%)
+# R6.144: a session the device cuts answers 500 device_failed (handle_session_start over a socketpair)
+TEST_SESSION_DF = $(TEST_BATCH:test-batch%=test-session-device-fail%)
 TEST_STOP_CONSTRAINT = $(TEST_BATCH:test-batch%=test-stop-constraint%)
 # not a test: the runner-side driver scripts/template-conformance.py renders
 # through. Built here rather than by the script so it links the SAME object
@@ -330,6 +332,8 @@ TEST_ATTRIB_DEP =
 TEST_ATTRIB_RUN = @echo "skip: test-tool-attribution (POSIX socketpair; covered by Linux CI)"
 TEST_MSG_OOM_DEP =
 TEST_MSG_OOM_RUN = @echo "skip: test-prompt-oom (POSIX socketpair; covered by Linux CI)"
+TEST_SESSION_DF_DEP =
+TEST_SESSION_DF_RUN = @echo "skip: test-session-device-fail (POSIX socketpair; covered by Linux CI)"
 TEST_TRAY_WIN_DEP = $(TEST_TRAY_WIN)
 TEST_TRAY_WIN_RUN = ./$(TEST_TRAY_WIN)
 TEST_INSTANCES_UBSAN_RUN = @echo "skip: test-instances-ubsan (no sanitizer runtime on MinGW; covered by Linux and macOS)"
@@ -342,6 +346,8 @@ TEST_ATTRIB_DEP = $(TEST_ATTRIB)
 TEST_ATTRIB_RUN = ./$(TEST_ATTRIB)
 TEST_MSG_OOM_DEP = $(TEST_MSG_OOM)
 TEST_MSG_OOM_RUN = ./$(TEST_MSG_OOM)
+TEST_SESSION_DF_DEP = $(TEST_SESSION_DF)
+TEST_SESSION_DF_RUN = ./$(TEST_SESSION_DF)
 TEST_TRAY_WIN_DEP =
 TEST_TRAY_WIN_RUN = @echo "skip: test-tray-win-menu (Win32 menu readback; covered by the Windows job)"
 TEST_INSTANCES_UBSAN_RUN = $(MAKE) --no-print-directory test-instances-ubsan
@@ -1947,6 +1953,15 @@ TEST_MSG_OOM_SRC = tests/test_prompt_oom.c \
 $(TEST_MSG_OOM): $(TEST_MSG_OOM_SRC) src/server.c src/api_anthropic.c \
                  src/api_responses.c src/json.c $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_MSG_OOM_SRC) -o $@ $(LDFLAGS)
+
+# R6.144: a session whose generation the device cuts answers 500 device_failed, on a model whose sessions still save
+# (test.gguf). The same recipe as the attribution test (handle_session_start is static in server.c, so that TU is
+# #included and left out of the link), minus session.o: session.c is compiled INTO the test with model_forward
+# substituted, the way the OOM test substitutes the allocators, so no switch is added to the shipped binary.
+TEST_SESSION_DF_SRC = tests/test_session_device_fail.c \
+                      $(filter-out $(OBJDIR)/session.o,$(TEST_ATTRIB_SRC:tests/test_tool_attribution.c=))
+$(TEST_SESSION_DF): $(TEST_SESSION_DF_SRC) src/server.c src/session.c $(HDR)
+	$(CC) $(CFLAGS) -I src $(TEST_SESSION_DF_SRC) -o $@ $(LDFLAGS)
 
 # The runner side of the template-conformance gate. Same recipe as the two
 # tests above, and for the same reason: the flattening from an OpenAI request
@@ -4284,7 +4299,7 @@ test-gates-core: test-head-pool test-python-deps test-sample-nan test-pe-buildid
       $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) \
       $(TEST_MODEL_LOAD_FAILURE) $(TEST_MODEL_LOAD_OOM) $(TEST_MOE_HOST_BRIDGE) $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_RESTART) $(TEST_PFX_PERSIST) $(TEST_KVSNAP_REPLACE) $(TEST_PARTIAL_FDOPEN) \
       $(TEST_SCHED_TURN) $(TEST_STREAM_OUT) $(TEST_RESIDENCY) $(TEST_CAPACITY) $(TEST_BUDGET) $(TEST_ATTRIB_DEP) \
-      $(TEST_STOP_CONSTRAINT) $(TEST_MSG_OOM_DEP) $(TEST_RECURRENT) $(TEST_LONGROPE) $(TEST_PREFILL_BATCH) test-phi3-longrope.gguf $(TEST_PENALTY_WINDOW) $(TEST_ROPE_YARN) $(TEST_ATTN_SCALE) $(TEST_DOT_ROUTE) $(TEST_REQUEST_STOP) \
+      $(TEST_STOP_CONSTRAINT) $(TEST_MSG_OOM_DEP) $(TEST_SESSION_DF_DEP) $(TEST_RECURRENT) $(TEST_LONGROPE) $(TEST_PREFILL_BATCH) test-phi3-longrope.gguf $(TEST_PENALTY_WINDOW) $(TEST_ROPE_YARN) $(TEST_ATTN_SCALE) $(TEST_DOT_ROUTE) $(TEST_REQUEST_STOP) \
       runner test.gguf test-q8.gguf test-bf16.gguf test-q4k.gguf test-q5k.gguf test-q6k.gguf test-q40.gguf test-q3k-prefill.gguf $(PREFILL_IQ_FIXTURES) $(PREFILL_SPLITK_FIXTURES) test-mxfp4-prefill.gguf $(PREFILL_PERCOL_FIXTURES) test-oddff.gguf test-oddff-f16.gguf test-ornith.gguf test-clef.gguf test-ornith-draft.gguf test-yarn.gguf test-rope-local.gguf \
       test-qk.gguf test-gemma3.gguf test-gemma4.gguf test-es.gguf test-muse.gguf test-granite.gguf \
       test-gemma3-62.gguf test-gemma3-26.gguf test-qwen4exp.gguf test-lfm2.gguf test-lfm2-moe.gguf
@@ -4470,6 +4485,7 @@ test-gates-core: test-head-pool test-python-deps test-sample-nan test-pe-buildid
 	./$(TEST_BUDGET)
 	$(TEST_ATTRIB_RUN)
 	$(TEST_MSG_OOM_RUN)
+	$(TEST_SESSION_DF_RUN)
 	./$(TEST_SHARED)
 	./$(TEST_MLOCK) test-es-mlock.gguf
 	@# R6.73: the OS refusing to wire (EAGAIN under memory pressure) is retried, and named as the
@@ -5382,7 +5398,7 @@ clean:
 	      $(TEST_QUANTIZE) $(TEST_KVSNAP_REPLACE) $(TEST_PARTIAL_FDOPEN) $(TEST_VRAM_ROLLBACK) $(TEST_GGUF_GETTERS) $(TEST_HFHUB) \
 	      $(TEST_PARSE) $(TEST_THREAD_DEFAULT) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) test-inkling2-threads.out $(TEST_INKLING2_FAST) test-inkling2-fast.out $(TEST_INKLING2_REQUANT) test-inkling2-requant.out $(TEST_INKLING2_KVQ8) test-inkling2-kvq8.out $(TEST_INKLING2_VMATH) test-inkling2-vmath.out $(INKLING2_TINY_DENSE) $(INKLING2_TINY_CTX4K) $(TEST_INK2_POOL_BENCH_BIN) test-inkling2-tiny-f16.gguf test-inkling2-tiny-lora.gguf $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_NVFP4_DOT) test-nvfp4-dot.out $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_CAPACITY) $(TEST_METAL_OWNERSHIP) $(TEST_METAL_SHADERS) $(TEST_METAL_KQUANTS) $(TEST_MODEL_LOAD_FAILURE) $(TEST_MODEL_LOAD_OOM) test-load-oom-* test-model-load-oom.err $(TEST_QUANTIZE_OOM) test-quantize-oom* $(TEST_MOE_HOST_BRIDGE) test-bridge-nemo* test-moe-host-bridge.err $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) \
 	      $(TEST_FILE_ID) test-file-identity.tmp \
-	      $(TEST_BUDGET) $(TEST_ATTRIB) $(TEST_MSG_OOM) $(TEST_STOP_CONSTRAINT) $(TEST_ROPE_YARN) $(TEST_LONGROPE) $(TEST_PREFILL_BATCH) $(TEST_CUDA_LONGROPE) $(TEST_CUDA_BATCH_COLS) $(TEST_CUDA_BATCH_Q35) $(TEST_ATTN_SCALE) $(TEST_DOT_ROUTE) \
+	      $(TEST_BUDGET) $(TEST_ATTRIB) $(TEST_MSG_OOM) $(TEST_SESSION_DF) $(TEST_STOP_CONSTRAINT) $(TEST_ROPE_YARN) $(TEST_LONGROPE) $(TEST_PREFILL_BATCH) $(TEST_CUDA_LONGROPE) $(TEST_CUDA_BATCH_COLS) $(TEST_CUDA_BATCH_Q35) $(TEST_ATTN_SCALE) $(TEST_DOT_ROUTE) \
 	      $(TMPL_CONF_RENDER) \
 	      $(TEST_SPLIT_GUARD) split-guard.out test-swap-race-bin test-tokenizer-race-bin test-inkling2-threads-tsan-bin test-decide-race-bin test-decide-race-gpu-bin \
 	      runner-gpu-stub
@@ -5550,6 +5566,17 @@ test-cuda-gated: runner test.gguf
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/cuda-gated.xml $(CUDA_GATED_TESTS)
 	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' \
 	    --allow-skip 'CUDA runtime is available' .build/ci/cuda-gated.xml
+
+# R6.144 (b): the Inkling 2 pytest files that run only on a CUDA host (each skips itself without a device, so CPU CI
+# never runs them), as one gate step: device failures and their answers, the kept KV and its rings, the ladder, the
+# resident prompt, the IQ4_NL alignment. A skip for want of the device fails the step (scripts/cuda-gate.sh's
+# ink2-pytest step); about 50 s on a 16 GB card.
+INK2_CUDA_PYTEST = tests/test_inkling2_device_fail.py tests/test_inkling2_iq4nl_align.py tests/test_inkling2_kept.py \
+                   tests/test_inkling2_kv.py tests/test_inkling2_ladder.py tests/test_inkling2_prompt_dev.py
+test-cuda-ink2-pytest: runner
+	@mkdir -p .build/ci
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/ink2-pytest.xml $(INK2_CUDA_PYTEST)
+	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' .build/ci/ink2-pytest.xml
 
 # R4.48.64.20: Inkling 2 Mini's decode attention by K/V head against the pair it replaced (TEST-ONLY
 # RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE=1): the CLI's rows byte for byte on the tiny inkling2_loop file, float32 and
