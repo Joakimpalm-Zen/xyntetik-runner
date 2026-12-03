@@ -14630,29 +14630,12 @@ bool gpu_ink2_reserve_attn(gpu_ink2 *h, int T, int Q, int nh, int ext, int nk_ma
     pthread_mutex_unlock(&h->mu);
     return ok;
 }
-size_t gpu_ink2_attn_logits_bytes(gpu_ink2 *h) {
-    if (!h) return 0;
-    pthread_mutex_lock(&h->mu);
-    const size_t bytes = h->alg_cap;
-    pthread_mutex_unlock(&h->mu);
-    return bytes;
-}
-bool gpu_ink2_reserve_attn_logits(gpu_ink2 *h, size_t bytes) {
-    if (!h || cu.CtxSetCurrent(h->ctx) != 0) return false;
-    pthread_mutex_lock(&h->mu);
-    bool ok = true;
-    if (bytes > h->alg_cap) {
-        CUdeviceptr next = 0;
-        ok = !ink2_refused(bytes) && cu.MemAlloc(&next, bytes) == 0;
-        if (ok) {
-            __atomic_add_fetch(&ink2_grow_n, 1, __ATOMIC_RELAXED);
-            if (h->alg) cu.MemFree(h->alg);
-            h->alg = next;
-            h->alg_cap = bytes;
-        }
-    }
-    pthread_mutex_unlock(&h->mu);
-    return ok;
+const char *gpu_ink2_prompt_core_why(gpu_ink2 *h) {
+    if (!h) return "no device handle";
+    if (h->attn_pcore_off) return "TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE=1";
+    if (!h->f_attn_pmax || !h->f_attn_pmax_q8 || !h->f_attn_pcore || !h->f_attn_pcore_q8)
+        return "this card does not give its kernels the shared memory they need";
+    return NULL;
 }
 void gpu_ink2_test_attn_ref(gpu_ink2 *h, int on) {
     if (!h) return;

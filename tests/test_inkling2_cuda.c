@@ -247,7 +247,6 @@ static struct {
     long nall, nbig;
     int Q;
     bool core_unreserved;
-    int core_logits_g;
     size_t alg_max, aatt_min;
 } g_obs;
 
@@ -332,8 +331,10 @@ static bool core_case_q8(int hd, int global, int window, int R, const int *chunk
 // its own key), which stores every K/V row as a full layer's call does; the query then runs global over every key, the
 // production core first, then the reference kernel (the call stores the query's own row again, the same bytes).
 // R4.48.64.21 (pc10): the last call a chunk of tq queries (the two-pass core at tq > 1) at positions nk - tq .. nk - 1.
+// pair: the handle bound with TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE=1 (the pair over the stored logits, the
+// path where the two-pass core cannot run); *alg (if given) the stored-logits buffer's bytes after the last call.
 // *nd the output values whose bits differ, *cmp the values compared; false if the device did not run.
-static bool deep_case(bool q8, int nk, int tq, long *nd, long *cmp) {
+static bool deep_case_x(bool q8, int nk, int tq, bool pair, long *nd, long *cmp, size_t *alg) {
     enum { NH = 24, NKV = 8, HD = 128, EXT = 16, TC = 4096 };
     const int C = NKV * HD, Q = NH * HD;
     const float scale = 1.0f / sqrtf((float)HD);
@@ -345,7 +346,14 @@ static bool deep_case(bool q8, int nk, int tq, long *nd, long *cmp) {
     bool ran = q && k && v && rl && sk && ap && ar && pos;
     uint32_t seed = 31337u + (uint32_t)nk + (q8 ? 7u : 0u) + 101u * (uint32_t)(tq - 1);
 #define RND() ((float)((int)((seed = seed * 1664525u + 1013904223u) >> 9) % 2001 - 1000) / 1000.0f)
+    char keep[8] = "";
+    if (pair) {
+        const char *v = getenv("RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE");
+        snprintf(keep, sizeof keep, "%s", v ? v : "");
+        plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE", "1");   // read when the handle binds
+    }
     gpu_ink2 *h = ran ? gpu_ink2_bind() : NULL;
+    if (pair) plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE", keep);
     const int rows[1] = { nk }, cw[1] = { C };
     gpu_ink2_kv *kv = h ? gpu_ink2_kv_new(h, 1, rows, cw, 0, q8 ? 1 : 0, NULL) : NULL;
     ran = ran && kv && gpu_ink2_reserve_attn(h, TC, Q, NH, EXT, nk);
@@ -376,11 +384,13 @@ static bool deep_case(bool q8, int nk, int tq, long *nd, long *cmp) {
         p0 += T;
     }
 #undef RND
+    if (alg && h) { size_t cp[5]; *alg = gpu_ink2_test_stats(h, cp) >= 0 ? cp[4] : 0; }
     gpu_ink2_kv_free(kv);
     if (h) gpu_ink2_free(h);
     free(q); free(k); free(v); free(rl); free(sk); free(ap); free(ar); free(pos);
     return ran;
 }
+static bool deep_case(bool q8, int nk, int tq, long *nd, long *cmp) { return deep_case_x(q8, nk, tq, false, nd, cmp, NULL); }
 // mean |a - b| over n values (gate (c)'s distance, test_kv_tol.c's)
 static double mean_abs(const float *a, const float *b, size_t n) {
     double s = 0;
@@ -417,14 +427,7 @@ static double core_case(int hd, int global, int window, int R, const int *chunks
     // groups of queries, so the grouping is under the byte identity too
     // (ae) g_obs.core_unreserved: no reservation (a direct caller); the stored logits must still stay within 16 MiB
     bool ran = kv != NULL && kvr != NULL && att_ref != NULL &&
-               (g_obs.core_unreserved || g_obs.core_logits_g > 0 || gpu_ink2_reserve_attn(h, Tmax, Q, NH, EXT, NP));
-    if (ran && g_obs.core_logits_g > 0) {
-        const size_t one = sizeof(float) * NH * (size_t)NP;
-        // Start at one query and ask the same reservation API as the model's fit to grow it.
-        const size_t bytes = one * (size_t)g_obs.core_logits_g;
-        ran = gpu_ink2_reserve_attn(h, 1, Q, NH, EXT, NP) &&
-              gpu_ink2_reserve_attn_logits(h, bytes) && gpu_ink2_attn_logits_bytes(h) == bytes;
-    }
+               (g_obs.core_unreserved || gpu_ink2_reserve_attn(h, Tmax, Q, NH, EXT, NP));
     g_obs.Q = Q;
     g_obs.alg_max = 0;
     g_obs.aatt_min = (size_t)-1;
@@ -1064,75 +1067,7 @@ static double sw_worst(gpu_ink2 *h, float gc, float uc, int F, int bounded, int 
     return worst;
 }
 
-// Seed the 98K ring with one-key sliding calls, then compare the same full
-// attention chunk across the production grouping and the reference kernel.
-static bool deep_logits_case(bool q8, int g, long *nd, long *cmp) {
-    enum { NH = 24, NKV = 8, HD = 128, EXT = 16, TC = 4096 };
-    const int C = NKV * HD, Q = NH * HD, nk = 98304;
-    const int queries = g < 64 ? 129 : 2 * g + 1;
-    const float scale = 1.0f / sqrtf((float)HD);
-    float *q = calloc((size_t)TC * Q, sizeof(float)), *k = malloc(sizeof(float) * (size_t)TC * C);
-    float *v = malloc(sizeof(float) * (size_t)TC * C), *rl = malloc(sizeof(float) * (size_t)TC * NH * EXT);
-    float *sk = malloc(sizeof(float) * (size_t)TC * NH), *ap = malloc(sizeof(float) * (size_t)queries * Q);
-    float *ar = malloc(sizeof(float) * (size_t)TC * Q);   // the fill's outputs too (not compared)
-    int *pos = malloc(sizeof(int) * (size_t)TC);
-    bool ran = q && k && v && rl && sk && ap && ar && pos;
-    uint32_t seed = 31337u + (uint32_t)nk + (q8 ? 7u : 0u);
-#define RND() ((float)((int)((seed = seed * 1664525u + 1013904223u) >> 9) % 2001 - 1000) / 1000.0f)
-    gpu_ink2 *h = ran ? gpu_ink2_bind() : NULL;
-    const int rows[1] = { nk }, cw[1] = { C };
-    gpu_ink2_kv *kv = h ? gpu_ink2_kv_new(h, 1, rows, cw, 0, q8 ? 1 : 0, NULL) : NULL;
-    ran = ran && kv && gpu_ink2_reserve_attn(h, TC, Q, NH, EXT, nk);
-    const size_t bytes = sizeof(float) * (size_t)NH * nk * g;
-    ran = ran && gpu_ink2_reserve_attn_logits(h, bytes) && gpu_ink2_attn_logits_bytes(h) == bytes;
-    for (int p0 = 0; ran && p0 < nk;) {
-        const bool last = p0 == nk - queries;
-        const int T = last ? queries : (nk - queries - p0 < TC ? nk - queries - p0 : TC);
-        if (last)
-            for (int i = 0; i < T * Q; i++) q[i] = RND();
-        for (int i = 0; i < T * C; i++) { k[i] = RND(); v[i] = RND(); }
-        for (int i = 0; i < T * NH * EXT; i++) rl[i] = 2.0f * RND();
-        for (int i = 0; i < T * NH; i++) sk[i] = i % 7 == 0 ? -20.0f : i % 11 == 0 ? 5.0f : RND();
-        for (int t = 0; t < T; t++) pos[t] = p0 + t;
-        if (!last) {
-            ran = gpu_ink2_attn(h, kv, 0, T, pos, q, k, v, rl, sk, ar, NH, NKV, HD, 1, 0, EXT, scale);
-        } else {
-            ran = gpu_ink2_attn(h, kv, 0, T, pos, q, k, v, rl, sk, ap, NH, NKV, HD, nk, 1, EXT, scale);
-            gpu_ink2_test_attn_ref(h, 1);
-            ran = ran && gpu_ink2_attn(h, kv, 0, T, pos, q, k, v, rl, sk, ar, NH, NKV, HD, nk, 1, EXT, scale);
-            gpu_ink2_test_attn_ref(h, 0);
-            for (int x = 0; ran && x < T * Q; x++) {
-                uint32_t ua, ub;
-                memcpy(&ua, ap + x, sizeof ua);
-                memcpy(&ub, ar + x, sizeof ub);
-                *nd += ua != ub;
-                (*cmp)++;
-            }
-        }
-        p0 += T;
-    }
-#undef RND
-    gpu_ink2_kv_free(kv);
-    if (h) gpu_ink2_free(h);
-    free(q); free(k); free(v); free(rl); free(sk); free(ap); free(ar); free(pos);
-    return ran;
-}
 int main(int argc, char **argv) {
-    if (argc > 2 && !strcmp(argv[1], "--logits-deep")) {
-        for (int i = 2; i < argc; i++) {
-            const int g = atoi(argv[i]);
-            if (g < 8 || g > 256 || (g & (g - 1))) return 2;
-            for (int q8 = 0; q8 < 2; q8++) {
-                long n = 0, diff = 0;
-                const bool ran = deep_logits_case(q8, g, &diff, &n);
-                const int queries = g < 64 ? 129 : 2 * g + 1;
-                CHECK(ran && n == (long)queries * 24 * 128 && diff == 0,
-                      "98K reference, G=%d, %s: %ld of %ld values differ",
-                      g, q8 ? "q8" : "f32", diff, n);
-            }
-        }
-        return fails ? 1 : 0;
-    }
     if (argc < 6) {
         fprintf(stderr, "usage: %s TINY_F32.gguf TINY_BF16.gguf TINY_Q8_0.gguf TINY_F16.gguf TINY_LORA.gguf\n", argv[0]);
         return 2;
@@ -3169,18 +3104,6 @@ int main(int argc, char **argv) {
             CHECK(cmp > 0 && nd == 0, "(n) the device core, %s: %ld of %ld values differ in their bits from the reference "
                   "kernel's (the core before the decode fix; want 0)", cs[k].what, nd, cmp);
         }
-        static const int rung_chunks[] = { 257 };
-        static const int rungs[] = { 1, 16, 256 };
-        for (size_t i = 0; i < sizeof rungs / sizeof *rungs; i++) {
-            size_t nf = 0;
-            long cmp = 0, nd = 0;
-            g_obs.core_logits_g = rungs[i];
-            const double w = core_case(128, 1, 40, 260, rung_chunks, 1, &nf, &cmp, &nd);
-            g_obs.core_logits_g = 0;
-            CHECK(w <= 1e-4 && nf == 0 && cmp > 0 && nd == 0,
-                  "(n) logits rung %d: %ld of %ld values differ from the reference, %zu not finite (%.2e)",
-                  rungs[i], nd, cmp, nf, w);
-        }
         // R4.48.47 attention, red first: at T > 1 (head_dim <= 128) the logits run by query tiles, and the cases above
         // hold their bits to the reference kernel's
         const long tl1 = gpu_ink2_test_attn_tiles(NULL), dc1 = gpu_ink2_test_attn_dcores(NULL);
@@ -3294,12 +3217,14 @@ int main(int argc, char **argv) {
         CHECK(p1c - p0c > 0, "(pc) the two-pass core at T > 1: %ld launches over the cases above (want > 0)", p1c - p0c);
     }
     // R4.48.64.21 (pc10): the deep case for the two-pass core: a chunk of 256 and one of 129 queries at the end of a
-    // full layer of 32,768 and 98,304 keys, float32 and q8 rings, against the reference kernel, byte for byte
+    // full layer of 32,768, 98,304 and (R4.48.64.46, the anchor of correctness above 100K) 196,608 keys, float32 and
+    // q8 rings, against the reference kernel, byte for byte
     {
+        static const int deep_nk[] = { 32768, 98304, 196608 };
         const long c0 = gpu_ink2_test_attn_pcores(NULL);
         for (int q8 = 0; q8 < 2; q8++)
-            for (int nk = 32768; nk <= 98304; nk += 65536)
-                for (int tq = 256; tq >= 129; tq -= 127) {
+            for (size_t z = 0; z < sizeof deep_nk / sizeof *deep_nk; z++)
+                for (int tq = 256, nk = deep_nk[z]; tq >= 129; tq -= 127) {
                     long nd = 0, cmp = 0;
                     const bool ran = deep_case(q8, nk, tq, &nd, &cmp);
                     CHECK(ran && cmp == (long)tq * 24 * 128 && nd == 0, "(pc10) %d queries at the end of a full layer of %d "
@@ -3307,7 +3232,23 @@ int main(int argc, char **argv) {
                           "reference kernel's (want 0)", tq, nk, q8 ? "q8" : "float32", nd, cmp);
                 }
         const long c1 = gpu_ink2_test_attn_pcores(NULL);
-        CHECK(c1 - c0 >= 8, "(pc10) the deep chunks ran the two-pass core: %ld launches (want >= 8)", c1 - c0);
+        CHECK(c1 - c0 >= 12, "(pc10) the deep chunks ran the two-pass core: %ld launches (want >= 12)", c1 - c0);
+    }
+    // R4.48.64.21 (pc11), with the logits rung retired: the pair over the stored logits stays the path wherever the
+    // two-pass core cannot run (another attention shape, a card refusing its shared memory). At depth its buffer, the
+    // floor, holds fewer queries than a chunk: 129 queries at the end of a full layer of 98,304 keys run in groups (one
+    // query a group at this depth). One case, under the switch, against the reference kernel, byte for byte
+    {
+        long nd = 0, cmp = 0;
+        size_t alg = 0;
+        const long c0 = gpu_ink2_test_attn_pcores(NULL);
+        const bool ran = deep_case_x(true, 98304, 129, true, &nd, &cmp, &alg);
+        const long c1 = gpu_ink2_test_attn_pcores(NULL);
+        const size_t per_q = sizeof(float) * 24 * (size_t)98304;
+        CHECK(ran && cmp == 129L * 24 * 128 && nd == 0 && c1 == c0 && alg / per_q < 129,
+              "(pc11) the pair under the switch, 129 queries at the end of a full layer of 98,304 keys, a q8 ring: %ld of "
+              "%ld values differ from the reference kernel's (want 0); the stored logits held %zu queries a group (want "
+              "fewer than 129); %ld two-pass launches (want 0)", nd, cmp, alg / per_q, c1 - c0);
     }
     // R4.48.8.5 (n9): the device store (k_ink2_kv_store_q8, the block path's and the resident step's) writes the host's
     // q8_quant_row bytes, row t at ring row (s0 + t) % R, across the ring's wrap; the rows it does not reach stay zero

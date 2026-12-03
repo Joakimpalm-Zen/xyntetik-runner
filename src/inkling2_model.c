@@ -546,7 +546,6 @@ typedef struct ink2_share {
     int host_exp, exp_all;   // R4.48.41: the expert stacks among them, and every expert stack of the file
     int host_exp_layers;     // R4.48.52: the layers whose expert body runs on the host (a stack of theirs is there)
     size_t fit_buffers;      // R4.48.54: the 'dev buffers' term the placement counted (fit_reserved_bytes at its fit)
-    size_t logits_b; int logits_g;
     int reserve_pct; size_t reserve_b;   // R6.139: --reserve vram=P and the bytes it caps the placement at (0: none)
     uint64_t lad[2][4]; int lad_n;   // R4.48.59: the ladder's stacks on the host (ink2_rt.lad) and their count,
     size_t lad_b, lad_short;         // their raw bytes, and how many bytes short the whole placement was
@@ -668,7 +667,6 @@ typedef struct {
     // R4.48.47 stage A: the resident prompt: its program width (0: today's route), its bytes, and why it is off
     int prompt_T; size_t prompt_b; const char *prompt_why;
     int lad_n; size_t lad_b, lad_short;   // R4.48.59: the ladder's stacks on the host, their raw bytes, the shortfall
-    size_t logits_b; int logits_g;
     int reserve_pct; size_t reserve_b;   // R6.139: --reserve vram=P and P% of the device's total (0: none)
 } ink2_dev_terms;
 // R4.48.59: give up the least. When the whole placement does not fit, the expert stacks go to the host one at a time
@@ -727,28 +725,12 @@ size_t model_inkling2_cuda_kept(void) {
     return INKLING2_CUDA_KEPT_WINDOWS;
 #endif
 }
-// R4.48.64.19: cap the optional growth at the prompt throughput knee. Tests can pin the legacy floor
-// with zero or override the ceiling to measure the next rung.
-static int logits_rung_cap(void) {
-    const char *v = getenv("RUNNER_INKLING2_CUDA_TEST_LOGITS_G");
-    if (v && *v) {
-        char *end;
-        const long g = strtol(v, &end, 10);
-        if (!*end && g >= 0 && g <= 256) return (int)g;
-    }
-    return 64;
-}
-static size_t logits_rung_bytes(size_t floor, size_t one, int width, size_t spare, gpu_ink2 *live) {
-    int g = logits_rung_cap();
-    if (g > width) g = width;
-    for (; g > 0 && (size_t)g <= SIZE_MAX / one; g /= 2) {
-        const size_t bytes = one * (size_t)g;
-        if (bytes <= floor) break;
-        if (dev_alloc_bytes(bytes) - dev_alloc_bytes(floor) <= spare &&
-            (!live || gpu_ink2_reserve_attn_logits(live, bytes)))
-            return bytes;
-    }
-    return floor;
+// R4.48.64.19's logits rung is retired: at two or more queries the two-pass prompt core (R4.48.64.21) stores no logits,
+// and the buffer is the floor (one query's row up to 16 MiB). Its test switch only says so, once.
+static pthread_once_t retired_logits_warning_once = PTHREAD_ONCE_INIT;
+static void warn_retired_logits_switch(void) {
+    fprintf(stderr, "note: RUNNER_INKLING2_CUDA_TEST_LOGITS_G retired: the prompt's attention stores no logits at two or "
+                    "more queries, and the stored-logits buffer is the one-query floor\n");
 }
 static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batch, int n_ctx, int n_slots,
                         const char *dev, bool step_req, bool prompt_req, int reserve_pct, ink2_dev_terms *dry) {
@@ -849,7 +831,6 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
             dry->placed = 'C'; dry->weights = c.need; dry->small = small; dry->slots = inst; dry->kept = RES;
             dry->step_b = k >= 1 ? 0 : step_b;
             dry->prompt_T = 0; dry->prompt_b = 0;
-            dry->logits_b = 0; dry->logits_g = 0;
             dry->prompt_why = cm ? "its expert stacks are on the host" : "the whole placement does not fit";
             dry->reserved = fit_reserved_bytes(h); dry->free_b = fr; dry->total_b = tot;
             dry->dev_raw = c.dev_raw; dry->host_b = c.host_b; dry->host_n = c.host_n; dry->host_exp = c.host_exp;
@@ -870,27 +851,6 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
                 pwhy = "its plan does not run whole on the device";
             else if (!(ptT = prompt_pick(r, h, T, c.need + small + inst + RES, fr, step_fit, n_slots, &pb)))
                 pwhy = "no program fits beside every weight on the device (the chunk's width, then halved down to 64)";
-        }
-        // The floor is already reserved. Grow only out of the whole placement's spare after the prompt program.
-        if (attn_dev) {
-            const size_t one = sizeof(float) * (size_t)nh_max * (size_t)n_ctx;
-            const size_t floor = gpu_ink2_attn_logits_bytes(h);
-            const size_t bytes = ptT > 0
-                ? logits_rung_bytes(floor, one, ptT, fr - c.need - small - inst - RES - pb, dry ? NULL : h)
-                : floor;
-            const size_t logits_b = dev_alloc_bytes(bytes);
-            const size_t extra = logits_b - dev_alloc_bytes(floor);
-            sh->logits_b = logits_b;
-            sh->logits_g = (int)(bytes / one);
-            fr -= extra;
-            sh->fit_free = fr;
-            if (dry) {
-                dry->logits_b = logits_b;
-                dry->logits_g = sh->logits_g;
-                dry->reserved += extra;
-                dry->free_b = fr;
-                if (k == 0) dry->w_reserved += extra;
-            }
         }
         if (dry && pwhy) dry->prompt_why = pwhy;
         if (dry) { dry->prompt_T = ptT; dry->prompt_b = pb; }
@@ -1260,10 +1220,10 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
                *atv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE"),   // read when the handle binds
                *dcv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE");   // R4.48.64.20: the same
     char key[1280];
-    snprintf(key, sizeof key, "%s|%llu|%llu|%lld|moe %d|%s|c %d|b %d|slots %d|pf %s|ne %s|cap %s|na %s|nb %s|st %d|pd %d|pt %d|ph %s|pp %s|at %s|lg %d|dc %s",
+    snprintf(key, sizeof key, "%s|%llu|%llu|%lld|moe %d|%s|c %d|b %d|slots %d|pf %s|ne %s|cap %s|na %s|nb %s|st %d|pd %d|pt %d|ph %s|pp %s|at %s|dc %s",
              m->path, (unsigned long long)fsize, (unsigned long long)fino, (long long)fmt, p->cpu_moe ? 1 : 0, dev,
              m->n_ctx, m->n_batch, n_slots, pf ? pf : "", ne ? ne : "", capv ? capv : "", nav ? nav : "", nbv ? nbv : "",
-             step_req ? 1 : 0, prompt_req ? 1 : 0, prompt_t_cap(), phv ? phv : "", ppv ? ppv : "", atv ? atv : "", logits_rung_cap(),
+             step_req ? 1 : 0, prompt_req ? 1 : 0, prompt_t_cap(), phv ? phv : "", ppv ? ppv : "", atv ? atv : "",
              dcv ? dcv : "");
     pthread_mutex_lock(&g_share_mu);
     ink2_share *sh = NULL;
@@ -1459,9 +1419,24 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
             sh->exp_dev ? " and each layer's expert body whole" : "",
             sh->placed == 'M' ? "; the expert stacks on the host" : "", hosted,
             r->no_factor ? "; TEST-ONLY: the expert factor left out" : "", model_inkling2_cuda_kept() >> 20, rsv_note);
-    if (made && sh->logits_b)
-        fprintf(stderr, "inkling2_loop: stored attention logits for %d queries at %d keys (%zu bytes)\n",
-                sh->logits_g, m->n_ctx, sh->logits_b);
+    {
+        const char *lg_ = getenv("RUNNER_INKLING2_CUDA_TEST_LOGITS_G");
+        if (lg_ && *lg_) pthread_once(&retired_logits_warning_once, warn_retired_logits_switch);
+    }
+    // R4.48.64.21: a prompt chunk's attention takes the two-pass core only at head_dim 128 with 3 heads a K/V head, and
+    // only where the card gives its kernels their shared memory; otherwise the pair over the stored logits, whose floor
+    // holds one query's row at this context (a deep prompt runs in groups of few queries), and the load says why
+    if (made && sh->attn_dev) {
+        const ink2_shape *sp_ = &r->s;
+        const bool shape_ok = sp_->head_dim == 128 && sp_->n_head == 3 * sp_->n_kv && sp_->swa_head_dim == 128 &&
+                              sp_->swa_n_head == 3 * sp_->swa_n_kv;
+        const char *why = shape_ok ? gpu_ink2_prompt_core_why(r->gpu)
+                                   : "this file's attention is not head_dim 128 with 3 heads a K/V head";
+        if (why)
+            fprintf(stderr, "inkling2_loop: the prompt's attention runs the pair over stored logits, not the two-pass core "
+                            "(%s): the logits hold one query's row at %d keys, so a deep prompt runs a few queries at a "
+                            "time\n", why, m->n_ctx);
+    }
     // R4.48.47 stage A: the load line says which program width the loader chose for the resident prompt, or why the
     // prompt keeps today's route
     if (r->prompt_on)
@@ -2105,10 +2080,7 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
                t.lad_short / 1048576.0);
     printf("  dev buffers   %.2f GiB (%zu bytes: the products', experts', attention's, block's and message step's "
            "reservations at a chunk of %zu)\n",
-           (t.reserved - t.logits_b) / 1073741824.0, t.reserved - t.logits_b, (size_t)n_batch);
-    if (t.logits_b)
-        printf("  dev logits    %.2f GiB (%zu bytes: stored attention logits for %d queries at %d keys)\n",
-               t.logits_b / 1073741824.0, t.logits_b, t.logits_g, n_ctx);
+           t.reserved / 1073741824.0, t.reserved, (size_t)n_batch);
     printf("  dev small     %.2f GiB (%zu bytes: the attention's small tensors%s)\n", t.small / 1073741824.0, t.small,
            t.step_b > 0 ? " and the resident step's" : "");
     // R4.48.47 stage A (condition 1): the resident prompt's program, at the width the fit chose, or why it is off

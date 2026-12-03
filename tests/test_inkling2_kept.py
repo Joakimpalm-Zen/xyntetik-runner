@@ -241,10 +241,8 @@ def _fit_reserve(runner_bin, model, pct):
     m = re.search(r"dev reserve\s+[0-9.]+ GiB \((\d+) bytes: --reserve vram=(\d+), \d+% of the device's (\d+) bytes", out)
     assert m and int(m.group(2)) == pct, out
     b = re.search(r"dev buffers\s+[0-9.]+ GiB \((\d+) bytes", out)
-    logits = re.search(r"dev logits\s+[0-9.]+ GiB \((\d+) bytes", out)
-    assert b and logits, out
-    buffers = int(b.group(1)) + int(logits.group(1))
-    return int(m.group(1)), int(m.group(3)), buffers, "CUDA route: every weight on the device" in out, out
+    assert b, out
+    return int(m.group(1)), int(m.group(3)), int(b.group(1)), "CUDA route: every weight on the device" in out, out
 
 
 def test_reserve_vram_caps_the_fit_and_its_threshold_is_exact(runner_bin, tiny):

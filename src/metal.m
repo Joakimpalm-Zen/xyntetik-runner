@@ -6079,8 +6079,7 @@ bool gpu_ink2_reserve_attn(gpu_ink2 *h, int T, int Q, int nh, int ext, int nk_ma
     (void)h; (void)T; (void)Q; (void)nh; (void)ext; (void)nk_max;
     return false;
 }
-size_t gpu_ink2_attn_logits_bytes(gpu_ink2 *h) { (void)h; return 0; }
-bool gpu_ink2_reserve_attn_logits(gpu_ink2 *h, size_t bytes) { (void)h; (void)bytes; return false; }
+const char *gpu_ink2_prompt_core_why(gpu_ink2 *h) { (void)h; return "no CUDA device"; }
 void gpu_ink2_test_attn_ref(gpu_ink2 *h, int on) { (void)h; (void)on; }
 bool gpu_ink2_attn(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, const int *pos, const float *q, const float *k,
                    const float *v, const float *rl, const float *sk, float *att, int nh, int nkv, int hd, int window,
