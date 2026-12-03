@@ -248,6 +248,8 @@ static struct {
     int Q;
     bool core_unreserved;
     size_t alg_max, aatt_min;
+    int dense_rb;      // (drb): lin_identity sets the row-blocked dense Q6_K twin for its batched call: 1 on, 2 off
+    long nrb;          // (drb): that call's row-blocked dispatches (-1: the kernel did not load)
 } g_obs;
 
 // R4.48.8.5 (n8): the device core over a q8 ring against the same core over a float32 ring holding the q8 round trip
@@ -738,8 +740,10 @@ static long lin_identity(int type, int n_in, int n_out, int T, long *nval) {
         gpu_ink2 *h = gpu_ink2_bind();
         const int i0 = h ? gpu_ink2_put(h, w, rb * (size_t)n_out, NULL, 0) : -1;
         const long nb0 = gpu_ink2_test_stats(h, NULL);
+        const long rb0 = g_obs.dense_rb && h ? gpu_ink2_test_dense_rb(h, g_obs.dense_rb == 1) : 0;   // (drb)
         bool ran = i0 >= 0 && gpu_ink2_lin(h, i0, type, rb, 0, n_out, n_in, T, x, y1, fac);
         g_obs.nb = gpu_ink2_test_stats(h, g_obs.caps) - nb0;   // (ae): the batched dispatches of the call, its x buffer
+        g_obs.nrb = g_obs.dense_rb && h ? (rb0 < 0 ? -1 : gpu_ink2_test_dense_rb(h, -1) - rb0) : 0;
         gpu_ink2_test_mv_ref(h, 1);
         ran = ran && gpu_ink2_lin(h, i0, type, rb, 0, n_out, n_in, T, x, y2, fac);
         gpu_ink2_test_mv_ref(h, 0);
@@ -3375,6 +3379,27 @@ int main(int argc, char **argv) {
                       "of %ld values differ from the per-column launches' (want 0); %ld batched dispatches (want %ld)",
                       dq[u].name, Tq[k], d, nv, g_obs.nb, want);
             }
+        // (drb) R4.48.64.22.5: a dense Q6_K product of 2+ columns is ONE launch of the row-blocked twin (k_gemvb_q6_K_rb4:
+        // 4 rows a warp, 16 columns a block over grid.y; RUNNER_INKLING2_CUDA_DENSE_RB=1) and every column is the
+        // per-column launches' bits; one column stays the decode GEMV. With the switch off (the default) the 16-column
+        // twin holds the same bits. The q_proj / o_proj shapes, a row tail (100 rows: 4 blocks of
+        // 32 rows, the last one 4 rows) and the column tails (17, 31, 33, 257 columns)
+        static const int Tr[] = { 1, 2, 5, 16, 17, 31, 33, 256, 257 };
+        static const struct { int n_in, n_out; } rs[] = { { 2304, 3072 }, { 3072, 2304 }, { 512, 100 } };
+        for (int mode = 1; mode <= 2; mode++) {
+            g_obs.dense_rb = mode;
+            for (size_t u = 0; u < sizeof rs / sizeof *rs; u++)
+                for (size_t k = 0; k < sizeof Tr / sizeof *Tr; k++) {
+                    long nv = 0;
+                    const long d = lin_identity(T_Q6_K, rs[u].n_in, rs[u].n_out, Tr[k], &nv);
+                    const long want = Tr[k] >= 2, wrb = mode == 1 ? want : 0;
+                    CHECK(d == 0 && nv > 0 && g_obs.nb == want && g_obs.nrb == wrb, "(drb) a Q6_K dense product (%d -> %d) "
+                          "at %d columns, the row-blocked twin %s: %ld of %ld values differ from the per-column launches' "
+                          "(want 0); %ld batched, %ld row-blocked dispatches (want %ld, %ld)", rs[u].n_in, rs[u].n_out,
+                          Tr[k], mode == 1 ? "on" : "off", d, nv, g_obs.nb, g_obs.nrb, want, wrb);
+                }
+        }
+        g_obs.dense_rb = 0;
         // R4.48.39 stage 2, the Q8_0 twins' load pipeline: a guard, green on the twin before it (a speed change has
         // no red). The shapes every staging and trip path takes: the loop gates' 64-wide rows (2 blocks, the per-lane
         // tail only), 11 blocks (two trips and a 3-block tail inside a partial chunk), 33 blocks (a 1-block tail after

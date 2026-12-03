@@ -4158,7 +4158,9 @@ extern "C" __global__ void NAME(MV_PARAMS) {                                   \
                            ((unsigned)sc[6 + is] << 24);                       \
         }                                                                      \
     }
-#define GEMVB_Q6_DB(NAME, NC, RR, WPB)                                         \
+// YT 1 (R4.48.64.22.5): the columns over grid.y, NC a block (block y: columns y * NC on, at most NC of them), so one
+// launch covers any width; YT 0 is the batched twin's one block of columns, as before.
+#define GEMVB_Q6_DB(NAME, NC, RR, WPB, YT)                                     \
 extern "C" __global__ void __launch_bounds__((WPB) * 32) NAME(MV_PARAMS) {     \
     __shared__ float xs[2][NC][256];                                           \
     enum { R = (RR), NT = (WPB) * 32,                                          \
@@ -4166,8 +4168,13 @@ extern "C" __global__ void __launch_bounds__((WPB) * 32) NAME(MV_PARAMS) {     \
     unsigned warp = threadIdx.x >> 5;                                          \
     unsigned lane = threadIdx.x & 31;                                          \
     unsigned row0 = (blockIdx.x * (WPB) + warp) * R;                           \
+    if (YT) {                                                                  \
+        x += (ulong64)blockIdx.y * (NC) * a.xs;                                \
+        y += (ulong64)blockIdx.y * (NC) * a.ys;                                \
+    }                                                                          \
     int nb = a.n_in / 256;                                                     \
-    int nc = a.batch < (NC) ? a.batch : (NC);                                  \
+    int nc0 = a.batch - ((YT) ? (int)blockIdx.y * (NC) : 0);                   \
+    int nc = nc0 < (NC) ? nc0 : (NC);                                          \
     float s0[R][NC], s1[R][NC];                                                \
     _Pragma("unroll") for (int r = 0; r < R; r++)                              \
         _Pragma("unroll") for (int t = 0; t < NC; t++) s0[r][t] = s1[r][t] = 0.0f; \
@@ -4275,7 +4282,7 @@ extern "C" __global__ void __launch_bounds__((WPB) * 32) NAME(MV_PARAMS) {     \
         }                                                                      \
     }                                                                          \
 }
-#define GEMVB_Q6_K(NAME, NC) GEMVB_Q6_DB(NAME, NC, KQ_DBR(NC), KQ_DBW(NC))
+#define GEMVB_Q6_K(NAME, NC) GEMVB_Q6_DB(NAME, NC, KQ_DBR(NC), KQ_DBW(NC), 0)
 
 // ---- BF16: k_mv_bf16's twin (2026-08-20). bf16 decodes at batch 1 through
 // k_mv_bf16 (there is no k_gemv_bf16), whose lane l accumulates elements
@@ -4379,6 +4386,12 @@ GEMVB_Q4_0_C(k_gemvb_q4_0_x16, 16, 16)
 GEMVB_Q4_K(k_gemvb_q4_K_x16, 16)
 GEMVB_Q5_K(k_gemvb_q5_K_x16, 16)
 GEMVB_Q6_K(k_gemvb_q6_K_x16, 16)
+// R4.48.64.22.5: the 16-column twin ROW-BLOCKED, 4 rows a warp (KQ_DBR(16) is 2) and 8 warps a block, every column of a
+// product in ONE launch (grid.y = ceil(columns / 16)). Each output is the x16 twin's arithmetic, lane for lane and in
+// the same order (the four products of a half, d times their sum, s0 / s1 by block parity, one warp_sum), so its bits
+// are the batch-1 GEMV's; the four rows share each column's x loads. The Inkling 2 CUDA route's dense Q6_K products
+// take it under RUNNER_INKLING2_CUDA_DENSE_RB=1 (default off; off keeps the 16-column twin).
+GEMVB_Q6_DB(k_gemvb_q6_K_rb4, 16, 4, 8, 1)
 GEMVB_Q3K(k_gemvb_q3_K_x16, 16)
 
 // ---- MXFP4: k_mv_mxfp4's twin (gpt-oss experts; the by-expert MoE prefill
