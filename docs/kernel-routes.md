@@ -364,10 +364,12 @@ Around the matvec:
     the fit is unchanged. With the switch off, at more positions, or where a
     buffer is short, the copies are separate. Measured in place, switch on
     against off, on the admitted Inkling 2 Mini selective mix (q8 ring,
-    context 80,896) on a 16 GB GPU: a decode token makes 153 host-to-device
-    copies against 304, and decode takes 33.49 against 34.08 ms a token at
-    an 80,640-token fill and 23.38 against 23.69 at a 512-token fill; the
-    prompt moves by under 1% at both lengths.
+    context 80,896) on a 16 GB GPU: decode takes 33.49 against 34.08 ms a
+    token at an 80,640-token fill and 23.38 against 23.69 at a 512-token
+    fill; the prompt moves by under 1% at both lengths. With every weight
+    on the device a decode token makes 146 host-to-device copies against
+    298 (counted in a profiled run at context 73,216: at 80,896 the
+    profiler's own memory moves one expert stack to the host).
   - Measured on the 16 GB file (A0) on a 16 GB sm_120 GPU with the resident
     prompt: a 512-token prompt reads 217 against 201 tokens a second (4.61
     against 4.97 ms a prompt token). The attention kernels take 0.288 against
