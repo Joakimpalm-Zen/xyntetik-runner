@@ -327,6 +327,28 @@ Around the matvec:
     while the chain warps run tile t, each forming its chunks' sums in the
     pair's tree from the e it holds. The same bits; at 32K keys a global
     call's logits and core take about 380 us together, against 1,280.
+  - R4.48.64.22.7: under `RUNNER_INKLING2_CUDA_DECODE_WIDE=1` (default off
+    until its Windows CUDA run), on a q8 ring whose rows are a multiple of
+    4 bytes (C a multiple of 64, as Inkling 2 Mini's 1,024), the core is
+    `k_ink2_attn_dcore_w_q8`. At depth `k_ink2_attn_dcore_q8` waited on its
+    V reads: each block reads a 34-byte slice of every row. The wide core
+    keeps the grid, the tiles, the chains and every sum, and changes how
+    the operands arrive:
+    - each key's slice is read as nine 4-byte words, so each block issues
+      half as many reads;
+    - eight staging warps instead of four (384 threads a block instead of
+      256), two decoding each key, 16 values each;
+    - four tiles of reads in flight instead of one;
+    - the maximum over the group's heads in one pass.
+    Every value is the old core's, so every row is the pair's bit for bit.
+    With the switch off, on a float32 ring, or on a q8 ring with other row
+    widths (the tiny test file's), the core is `k_ink2_attn_dcore[_q8]`.
+    Measured in place, switch on against off, on the admitted Inkling 2
+    Mini selective mix (q8 ring, context 80,896) on a 16 GB GPU: at an
+    80,640-token fill the core takes 4.94 against 8.76 ms a token and
+    decode 30.3 against 34.1 ms a token; at a 512-token fill decode takes
+    23.54 against 23.60 ms a token; the prompt moves by under 1% at both
+    lengths.
   - Measured on the 16 GB file (A0) on a 16 GB sm_120 GPU with the resident
     prompt: a 512-token prompt reads 217 against 201 tokens a second (4.61
     against 4.97 ms a prompt token). The attention kernels take 0.288 against
