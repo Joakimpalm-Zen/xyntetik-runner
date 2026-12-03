@@ -617,6 +617,7 @@ void gpu_ink2_test_prompt_stats(gpu_ink2 *h, long out[3]) { (void)h; (void)out; 
 long gpu_ink2_test_attn_tiles(gpu_ink2 *h) { (void)h; return -1; }
 long gpu_ink2_test_attn_dcores(gpu_ink2 *h) { (void)h; return -1; }
 long gpu_ink2_test_attn_dcws(gpu_ink2 *h) { (void)h; return -1; }
+void gpu_ink2_test_upload_merges(gpu_ink2 *h, long out[3]) { (void)h; for (int k = 0; out && k < 3; k++) out[k] = -1; }
 long gpu_ink2_test_attn_pcores(gpu_ink2 *h) { (void)h; return -1; }
 int gpu_ink2_prompt_sizes(const gpu_ink2 *h, const gpu_ink2_step_app *app, int n_app, int loop_start, int H, int V,
                           int Tp, size_t out[4]) {
@@ -650,6 +651,7 @@ bool gpu_ink2_reserve_attn(gpu_ink2 *h, int T, int Q, int nh, int ext, int nk_ma
 const char *gpu_ink2_prompt_core_why(gpu_ink2 *h) { (void)h; return "no CUDA device"; }
 void gpu_ink2_test_attn_ref(gpu_ink2 *h, int on) { (void)h; (void)on; }
 void gpu_ink2_test_attn_wide_dcore(gpu_ink2 *h, int on) { (void)h; (void)on; }
+void gpu_ink2_test_upload_merge(gpu_ink2 *h, int on) { (void)h; (void)on; }
 bool gpu_ink2_attn(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, const int *pos, const float *q, const float *k,
                    const float *v, const float *rl, const float *sk, float *att, int nh, int nkv, int hd, int window,
                    int global, int ext, float scale) {

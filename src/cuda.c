@@ -13197,6 +13197,13 @@ struct gpu_ink2 {
     // launches counted
     CUfunction f_attn_dcore_w_q8;
     bool attn_dcw_on;
+    // R4.48.64.22.10.1: under RUNNER_INKLING2_CUDA_UPLOAD_MERGE=1 (default off until its Windows CUDA run), a decode
+    // step's uploads that land in one reserved buffer go up as ONE copy each: an attention block's three input rows (q,
+    // k and v contiguous in bxq), a message step's x rows and message rows (contiguous in mx), the expert body's tables
+    // with its row (the row after the tables in eint). The same bytes reach the same kernels; no buffer grows for it
+    // (each merge only where the reserved capacity holds it, at T = 1), so the fit is unchanged. Off or absent: today's
+    // separate copies (gpu_ink2_test_upload_merge sets it in tests). The merged uploads counted
+    bool up_merge_on;
     // R4.48.64.21: the core at T > 1 in two passes with no stored logits (k_ink2_attn_pmax[_q8], each row's maximum
     // over a split of its keys into apm; then k_ink2_attn_pcore[_q8]), at Inkling 2 Mini's shape; absent, or TEST-ONLY
     // RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE=1: the pair above at T > 1. The launches counted
@@ -13339,6 +13346,10 @@ gpu_ink2 *gpu_ink2_bind(void) {
         const char *dw_ = getenv("RUNNER_INKLING2_CUDA_DECODE_WIDE");
         h->attn_dcw_on = dw_ && !strcmp(dw_, "1") && h->f_attn_dcore_w_q8;
         if (h->attn_dcw_on) fprintf(stderr, "inkling2 cuda: RUNNER_INKLING2_CUDA_DECODE_WIDE=1: the decode core over a q8 ring wide\n");
+        const char *um_ = getenv("RUNNER_INKLING2_CUDA_UPLOAD_MERGE");
+        h->up_merge_on = um_ && !strcmp(um_, "1");
+        if (h->up_merge_on)
+            fprintf(stderr, "inkling2 cuda: RUNNER_INKLING2_CUDA_UPLOAD_MERGE=1: a decode step's uploads merged where they share a buffer\n");
     }
     {
         // R4.48.64.21: each pass takes more shared memory than a launch gets by default (INK2_PM_SMEM_HOST,
@@ -13707,6 +13718,9 @@ static bool ink2_experts_launch(gpu_ink2 *h, int i13, int i2, int type13, int ty
                                 CUdeviceptr d_po, CUdeviceptr d_pl, CUdeviceptr d_tl, CUdeviceptr esc13, CUdeviceptr esc2,
                                 float gate_cap, float up_cap, CUdeviceptr dx, CUdeviceptr dout, CUdeviceptr dcnt,
                                 CUdeviceptr d_ew);
+// R4.48.64.22.10.1 (TEST-ONLY): the merged uploads made (h->up_merge_on): [0] attention inputs, [1] message rows, [2] the
+// expert body's tables with its row
+static long g_ink2_up_merges[3];
 static bool ink2_experts_fused(gpu_ink2 *h, int i13, int i2, int type13, int type2, size_t rb13, size_t rb2, int H,
                                int F, int E, int T, const float *x, const int *idx, const int *off, const float *wv,
                                int nall, const float *s13, const float *s2, float gate_cap, float up_cap, float *out) {
@@ -13759,10 +13773,16 @@ static bool ink2_experts_fused(gpu_ink2 *h, int i13, int i2, int type13, int typ
     // uploaded as before (test-inkling2-cuda (sc): the copies byte for byte; (fa): another array's own values)
     const size_t tb = fi * ni, wbytes = fb * (size_t)nall;
     if (ok && tb + wbytes > h->eint_cap) ok = ink2_grow(&h->eint, &h->eint_cap, tb + wbytes);
-    unsigned char *up = ok ? malloc(tb + wbytes + 1) : NULL;
-    if (up) { memcpy(up, tab, tb); if (nall) memcpy(up + tb, wn, wbytes); }
-    ok = ok && up && cu.MemcpyHtoD(h->eint, up, tb + wbytes) == 0;
+    // R4.48.64.22.10.1: merged (the switch, T = 1, not the TEST-ONLY seam), the row x goes up in the same copy, at the
+    // first 16-byte boundary after the weights, when the table's buffer holds it as reserved (never grown for it)
+    const size_t TH = (size_t)T * H, xo = (tb + wbytes + 15) & ~(size_t)15;
+    const bool dv = h->test_devform != 0, mrg = ok && h->up_merge_on && T == 1 && !dv && xo + fb * TH <= h->eint_cap;
+    const size_t ub = mrg ? xo + fb * TH : tb + wbytes;
+    unsigned char *up = ok ? calloc(ub + 1, 1) : NULL;
+    if (up) { memcpy(up, tab, tb); if (nall) memcpy(up + tb, wn, wbytes); if (mrg) memcpy(up + xo, x, fb * TH); }
+    ok = ok && up && cu.MemcpyHtoD(h->eint, up, ub) == 0;
     free(up);
+    if (ok && mrg) __atomic_add_fetch(&g_ink2_up_merges[2], 1, __ATOMIC_RELAXED);
     const CUdeviceptr d_ew = h->eint + tb;
     const bool own13 = s13 && h->t[i13].scale && h->t[i13].n_scale == E && h->t[i13].scale_src == s13,
                own2 = s2 && h->t[i2].scale && h->t[i2].n_scale == E && h->t[i2].scale_src == s2;
@@ -13771,13 +13791,12 @@ static bool ink2_experts_fused(gpu_ink2 *h, int i13, int i2, int type13, int typ
     const CUdeviceptr esc13 = !s13 ? 0 : own13 ? h->t[i13].scale : h->esc;
     const CUdeviceptr esc2 = !s2 ? 0 : own2 ? h->t[i2].scale : h->esc + fb * (size_t)E;
     free(tab); free(wn);
-    // x in and the accumulator zeroed: the handle's ex / eo, or (TEST-ONLY seam) private scratch
-    const size_t TH = (size_t)T * H;
+    // x in and the accumulator zeroed: the handle's ex / eo (merged: x already in eint at xo), or (TEST-ONLY seam)
+    // private scratch
     CUdeviceptr sc[2] = { 0, 0 };
-    const bool dv = h->test_devform != 0;
     ok = ok && (dv ? ink2_scratch(&sc[0], x, TH, TH) && ink2_scratch(&sc[1], NULL, 0, TH)
-                   : cu.MemcpyHtoD(h->ex, x, fb * TH) == 0 && cu.MemsetD8(h->eo, 0, fb * TH) == 0);
-    const CUdeviceptr dx = dv ? sc[0] : h->ex, dout = dv ? sc[1] : h->eo;
+                   : (mrg || cu.MemcpyHtoD(h->ex, x, fb * TH) == 0) && cu.MemsetD8(h->eo, 0, fb * TH) == 0);
+    const CUdeviceptr dx = dv ? sc[0] : mrg ? h->eint + xo : h->ex, dout = dv ? sc[1] : h->eo;
     if (dv) h->n_devform[1]++;
     const CUdeviceptr d_po = h->eint + fi * 2 * (size_t)nall, d_pl = d_po + fi * ((size_t)T + 1);
     ok = ok && ink2_experts_launch(h, i13, i2, type13, type2, rb13, rb2, H, F, E, T, nall, ntile, tiled ? nbig : 0,
@@ -14018,9 +14037,14 @@ bool gpu_ink2_msg_steps(gpu_ink2 *h, int n_roles, int T, int H, int r, float eps
     // the rows in: the handle's mx / mm, or (TEST-ONLY seam) private scratch, with private rows out
     CUdeviceptr sc[3] = { 0, 0, 0 };
     const bool dv = h->test_devform != 0;
+    // R4.48.64.22.10.1: merged (the switch, T = 1, not the seam), the stage's two halves in ONE upload into mx, the
+    // messages at mx + n, when mx holds both as reserved (never grown for it)
+    const bool mrg = ok && h->up_merge_on && T == 1 && !dv && fb * 2 * n <= h->mx_cap;
     ok = ok && (dv ? ink2_scratch(&sc[0], stage, n, n) && ink2_scratch(&sc[1], stage + n, n, n) && ink2_scratch(&sc[2], NULL, 0, n)
-                   : cu.MemcpyHtoD(h->mx, stage, fb * n) == 0 && cu.MemcpyHtoD(h->mm, stage + n, fb * n) == 0);
-    const CUdeviceptr dx = dv ? sc[0] : h->mx, dm = dv ? sc[1] : h->mm, dout = dv ? sc[2] : h->mout;
+                   : mrg ? cu.MemcpyHtoD(h->mx, stage, fb * 2 * n) == 0
+                         : cu.MemcpyHtoD(h->mx, stage, fb * n) == 0 && cu.MemcpyHtoD(h->mm, stage + n, fb * n) == 0);
+    if (ok && mrg) __atomic_add_fetch(&g_ink2_up_merges[1], 1, __ATOMIC_RELAXED);
+    const CUdeviceptr dx = dv ? sc[0] : h->mx, dm = dv ? sc[1] : mrg ? h->mx + fb * n : h->mm, dout = dv ? sc[2] : h->mout;
     if (dv) h->n_devform[2]++;
     const size_t keep = h->mgh_cap;
     if (h->test_devform == 4) h->mgh_cap = 0;   // TEST-ONLY: the core sees a short scratch
@@ -14698,6 +14722,13 @@ void gpu_ink2_test_attn_wide_dcore(gpu_ink2 *h, int on) {
     h->attn_dcw_on = on && h->f_attn_dcore_w_q8;
     pthread_mutex_unlock(&h->mu);
 }
+// R4.48.64.22.10.1 TEST-ONLY (gpu.h): the merged uploads on (1) or off (0), as RUNNER_INKLING2_CUDA_UPLOAD_MERGE=1 sets
+void gpu_ink2_test_upload_merge(gpu_ink2 *h, int on) {
+    if (!h) return;
+    pthread_mutex_lock(&h->mu);
+    h->up_merge_on = on != 0;
+    pthread_mutex_unlock(&h->mu);
+}
 bool gpu_ink2_reserve_block(gpu_ink2 *h, int T, int H, int C, int R, int nhdr, int Q) {
     if (!h || T <= 0 || H <= 0 || C <= 0 || R <= 0 || nhdr <= 0 || Q <= 0 || cu.CtxSetCurrent(h->ctx) != 0) return false;
     const size_t fb = sizeof(float), t = (size_t)T;
@@ -15063,13 +15094,26 @@ bool gpu_ink2_attn_block(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink2_b
     // the inputs: one upload of a sliding layer's shared input (k and / or v the same rows as q, or v as k): into the
     // handle's bxq / bxk / bxv, or (TEST-ONLY seam) private scratch, with private rows out
     const bool kq = xk == xq, vq = xv == xq, vk = !vq && xv == xk, dv = h->test_devform != 0;
+    // R4.48.64.22.10.1: merged (the switch, T = 1, not the seam), three different rows that are contiguous on the host
+    // go up in ONE copy into bxq: k at bxq + TH, v at bxq + 2 TH, each with its padding rows after it inside bxq as
+    // reserved (never grown for it; the block's kernels only read their inputs). The padding: after q now sit k's rows
+    // where q's padding rows were, and after k sit v's. Today those padding rows hold whatever the last call left, so no
+    // output can depend on them; and at T = 1 none is even read (every product is its batch-1 kernel, one column: the
+    // batched kernels that read padding run at 2 or more columns, ink2_mv_dense and ink2_mv_cols_xs2). A dependence
+    // would show in test-inkling2-cuda (ah): the seam's private scratch, whose padding is zeroed and never written,
+    // gives rows byte-identical to the handle's
+    const bool mrg = ok && h->up_merge_on && T == 1 && !dv && !kq && !vq && !vk && xk == xq + n && xv == xq + 2 * n &&
+                     fb * (3 * n + (size_t)INK2_XPAD * H) <= h->bxq_cap;
     CUdeviceptr sc[4] = { 0, 0, 0, 0 };
     ok = ok && (dv ? ink2_scratch(&sc[0], xq, n, nx) && (kq || ink2_scratch(&sc[1], xk, n, nx)) &&
                          (vq || vk || ink2_scratch(&sc[2], xv, n, nx)) && ink2_scratch(&sc[3], NULL, 0, n)
-                   : cu.MemcpyHtoD(h->bxq, xq, TH) == 0 && (kq || cu.MemcpyHtoD(h->bxk, xk, TH) == 0) &&
-                         (vq || vk || cu.MemcpyHtoD(h->bxv, xv, TH) == 0)) &&
+                   : mrg ? cu.MemcpyHtoD(h->bxq, xq, 3 * TH) == 0
+                         : cu.MemcpyHtoD(h->bxq, xq, TH) == 0 && (kq || cu.MemcpyHtoD(h->bxk, xk, TH) == 0) &&
+                               (vq || vk || cu.MemcpyHtoD(h->bxv, xv, TH) == 0)) &&
          ink2_apos_put(h, pos, T);
-    const CUdeviceptr q = dv ? sc[0] : h->bxq, k = kq ? q : dv ? sc[1] : h->bxk, v = vq ? q : vk ? k : dv ? sc[2] : h->bxv;
+    if (ok && mrg) __atomic_add_fetch(&g_ink2_up_merges[0], 1, __ATOMIC_RELAXED);
+    const CUdeviceptr q = dv ? sc[0] : h->bxq, k = kq ? q : dv ? sc[1] : mrg ? h->bxq + TH : h->bxk,
+                      v = vq ? q : vk ? k : dv ? sc[2] : mrg ? h->bxq + 2 * TH : h->bxv;
     const CUdeviceptr dout = dv ? sc[3] : h->bout;
     if (dv) h->n_devform[0]++;
     const size_t keep = h->aq_cap;
@@ -15640,6 +15684,10 @@ int gpu_ink2_test_prompt_allocs(gpu_ink2 *h, size_t out[4]) {
 long gpu_ink2_test_attn_tiles(gpu_ink2 *h) { (void)h; return __atomic_load_n(&g_ink2_attn_tiles, __ATOMIC_RELAXED); }
 long gpu_ink2_test_attn_dcores(gpu_ink2 *h) { (void)h; return __atomic_load_n(&g_ink2_attn_dcores, __ATOMIC_RELAXED); }
 long gpu_ink2_test_attn_dcws(gpu_ink2 *h) { (void)h; return __atomic_load_n(&g_ink2_attn_dcws, __ATOMIC_RELAXED); }
+void gpu_ink2_test_upload_merges(gpu_ink2 *h, long out[3]) {
+    (void)h;
+    for (int k = 0; out && k < 3; k++) out[k] = __atomic_load_n(&g_ink2_up_merges[k], __ATOMIC_RELAXED);
+}
 long gpu_ink2_test_attn_pcores(gpu_ink2 *h) { (void)h; return __atomic_load_n(&g_ink2_attn_pcores, __ATOMIC_RELAXED); }
 void gpu_ink2_test_prompt_stats(gpu_ink2 *h, long out[3]) {
     if (!h || !out) return;
