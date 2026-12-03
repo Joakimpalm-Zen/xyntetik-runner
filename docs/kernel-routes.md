@@ -359,6 +359,14 @@ Around the matvec:
     unpublished 12 GB test file at context 102,400 (q8 ring, chunks of 256)
     the prompt reads 225.9 tokens a second at a 32K fill (145.2 with the
     switch) and 194.9 at a 98K fill (85.1 before).
+  - R4.48.64.22.5: under `RUNNER_INKLING2_CUDA_DENSE_RB=1` (default off) the
+    prompt's dense Q6_K products (the attention's q, k, v, gate, rel and output)
+    run as one launch of `k_gemvb_q6_K_rb4` over every column of the chunk: the
+    16-column twin with 4 rows a warp instead of 2, so each column's x loads
+    serve 4 rows. Every column is the batch-1 GEMV's bits (the same lanes,
+    products, order and warp tree); a decode step's one column keeps the GEMV.
+    Gate: `test-inkling2-cuda` (drb), every value against the per-column
+    launches at 1 to 257 columns.
   - Gates, on a CUDA host: `test-inkling2-cuda` (n) (the core cases against the
     reference kernel, the tiled launches counted, and the tiny files' model
     rows against the per-key kernels at 24 and 40 positions), (n8) and (pc)
