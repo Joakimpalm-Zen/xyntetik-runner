@@ -1186,6 +1186,7 @@ static void test_dense_group(void) {
     static const int q4[5] = { T_Q4_K, T_Q4_K, T_Q4_K, T_Q4_K, T_Q4_K };
     static const int q6[5] = { T_Q6_K, T_Q6_K, T_Q6_K, T_Q6_K, T_Q6_K };
     test_dense_group_case(types, short_in, short_out, "mixed");
+    test_dense_group_case(types, real_in, real_out, "real mixed");
     test_dense_group_case(q4, real_in, real_out, "real Q4_K");
     test_dense_group_case(q6, real_in, real_out, "real Q6_K");
 }
