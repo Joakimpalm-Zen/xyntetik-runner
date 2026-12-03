@@ -13191,6 +13191,12 @@ struct gpu_ink2 {
     // TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE=1: the pair above at T = 1 too. The launches counted
     CUfunction f_attn_dlg, f_attn_dlg_q8, f_attn_dcore, f_attn_dcore_q8;
     bool attn_dcore_off;
+    // R4.48.64.22.7 (D2): under RUNNER_INKLING2_CUDA_DECODE_WIDE=1 (default off until its Windows CUDA run), over a q8
+    // ring whose rows are a multiple of 4 bytes, the core by k_ink2_attn_dcore_w_q8 (the same values, the V reads wide,
+    // eight staging warps); off or absent: k_ink2_attn_dcore_q8 (gpu_ink2_test_attn_wide_dcore sets it in tests). The
+    // launches counted
+    CUfunction f_attn_dcore_w_q8;
+    bool attn_dcw_on;
     // R4.48.64.21: the core at T > 1 in two passes with no stored logits (k_ink2_attn_pmax[_q8], each row's maximum
     // over a split of its keys into apm; then k_ink2_attn_pcore[_q8]), at Inkling 2 Mini's shape; absent, or TEST-ONLY
     // RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE=1: the pair above at T > 1. The launches counted
@@ -13323,9 +13329,13 @@ gpu_ink2 *gpu_ink2_bind(void) {
     if (cu.ModuleGetFunction(&h->f_attn_dlg_q8, h->mod, "k_ink2_attn_dlg_q8") != 0) h->f_attn_dlg_q8 = NULL;
     if (cu.ModuleGetFunction(&h->f_attn_dcore, h->mod, "k_ink2_attn_dcore") != 0) h->f_attn_dcore = NULL;
     if (cu.ModuleGetFunction(&h->f_attn_dcore_q8, h->mod, "k_ink2_attn_dcore_q8") != 0) h->f_attn_dcore_q8 = NULL;
+    if (cu.ModuleGetFunction(&h->f_attn_dcore_w_q8, h->mod, "k_ink2_attn_dcore_w_q8") != 0) h->f_attn_dcore_w_q8 = NULL;
     {
         const char *nd_ = getenv("RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE");
         h->attn_dcore_off = nd_ && !strcmp(nd_, "1");
+        const char *dw_ = getenv("RUNNER_INKLING2_CUDA_DECODE_WIDE");
+        h->attn_dcw_on = dw_ && !strcmp(dw_, "1") && h->f_attn_dcore_w_q8;
+        if (h->attn_dcw_on) fprintf(stderr, "inkling2 cuda: RUNNER_INKLING2_CUDA_DECODE_WIDE=1: the decode core over a q8 ring wide\n");
     }
     {
         // R4.48.64.21: each pass takes more shared memory than a launch gets by default (INK2_PM_SMEM_HOST,
@@ -14674,6 +14684,12 @@ void gpu_ink2_test_attn_ref(gpu_ink2 *h, int on) {
     h->attn_ref = on && h->f_attn_ref;
     pthread_mutex_unlock(&h->mu);
 }
+void gpu_ink2_test_attn_wide_dcore(gpu_ink2 *h, int on) {
+    if (!h) return;
+    pthread_mutex_lock(&h->mu);
+    h->attn_dcw_on = on && h->f_attn_dcore_w_q8;
+    pthread_mutex_unlock(&h->mu);
+}
 bool gpu_ink2_reserve_block(gpu_ink2 *h, int T, int H, int C, int R, int nhdr, int Q) {
     if (!h || T <= 0 || H <= 0 || C <= 0 || R <= 0 || nhdr <= 0 || Q <= 0 || cu.CtxSetCurrent(h->ctx) != 0) return false;
     const size_t fb = sizeof(float), t = (size_t)T;
@@ -14702,6 +14718,7 @@ typedef struct { int nh, nkv, hd, C, Q, R, window, global, ext; float scale; } i
 // the test asks for it
 static long g_ink2_attn_tiles;   // R4.48.47 attention (TEST-ONLY): the tiled logits launches in this process
 static long g_ink2_attn_dcores;  // R4.48.64.20 (TEST-ONLY): the one-query cores by K/V head launched in this process
+static long g_ink2_attn_dcws;    // R4.48.64.22.7 (TEST-ONLY): of those, the wide q8 cores (k_ink2_attn_dcore_w_q8)
 static long g_ink2_attn_pcores;  // R4.48.64.21 (TEST-ONLY): the two-pass prompt cores launched in this process
 // R4.48.64.20: the kernels' bounds (src/kernels.cu INK2_DL_HD, INK2_DC_G); R4.48.64.24: the logits' keys a block
 // (INK2_DL_K) and the core's threads (INK2_DC_T); the rings 16-byte aligned (GPU_INK2_RING_ALIGN gives 256)
@@ -14709,6 +14726,7 @@ static long g_ink2_attn_pcores;  // R4.48.64.21 (TEST-ONLY): the two-pass prompt
 #define INK2_DC_G_HOST 4
 #define INK2_DL_K_HOST 64
 #define INK2_DC_T_HOST 256
+#define INK2_DW_T_HOST 384   // R4.48.64.22.7: k_ink2_attn_dcore_w_q8's threads (src/kernels.cu INK2_DW_T)
 static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p0, int nh, int nkv, int hd,
                              int window, int global, int ext, float scale) {
     ink2_attn_args_host a = { nh, nkv, hd, kv->C[app], nh * hd, kv->rows[app], window, global, ext, scale };
@@ -14757,10 +14775,15 @@ static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p
         nh / nkv <= INK2_DC_G_HOST && nks <= a.R && (kv->k[app] & 15) == 0 && (kv->v[app] & 15) == 0) {
         void *pl[] = { &h->aq, &kv->k[app], &h->arl, &h->apos, &h->alg, &nks, &a };
         void *pc[] = { &kv->v[app], &h->ask, &h->apos, &h->alg, &h->aatt, &nks, &a };
+        // R4.48.64.22.7: under the switch, a q8 ring whose rows are a multiple of 4 bytes (C a multiple of 64): the wide
+        // core, the same values
+        const bool wide = q8 && h->f_attn_dcore_w_q8 && h->attn_dcw_on && a.C % 64 == 0;
         __atomic_add_fetch(&g_ink2_attn_dcores, 1, __ATOMIC_RELAXED);
+        if (wide) __atomic_add_fetch(&g_ink2_attn_dcws, 1, __ATOMIC_RELAXED);
         return cu.LaunchKernel(fdl, ((unsigned)nks + INK2_DL_K_HOST - 1) / INK2_DL_K_HOST, (unsigned)nkv, 1, 128, 1, 1, 0,
                                NULL, pl, NULL) == 0 &&
-               cu.LaunchKernel(fdc, (unsigned)hd / 32, (unsigned)nkv, 1, INK2_DC_T_HOST, 1, 1, 0, NULL, pc, NULL) == 0;
+               cu.LaunchKernel(wide ? h->f_attn_dcore_w_q8 : fdc, (unsigned)hd / 32, (unsigned)nkv, 1,
+                               wide ? INK2_DW_T_HOST : INK2_DC_T_HOST, 1, 1, 0, NULL, pc, NULL) == 0;
     }
     const unsigned nt = (unsigned)((hd + 31) / 32 * 32);
     bool ok = true;
@@ -15542,6 +15565,7 @@ int gpu_ink2_test_prompt_allocs(gpu_ink2 *h, size_t out[4]) {
 }
 long gpu_ink2_test_attn_tiles(gpu_ink2 *h) { (void)h; return __atomic_load_n(&g_ink2_attn_tiles, __ATOMIC_RELAXED); }
 long gpu_ink2_test_attn_dcores(gpu_ink2 *h) { (void)h; return __atomic_load_n(&g_ink2_attn_dcores, __ATOMIC_RELAXED); }
+long gpu_ink2_test_attn_dcws(gpu_ink2 *h) { (void)h; return __atomic_load_n(&g_ink2_attn_dcws, __ATOMIC_RELAXED); }
 long gpu_ink2_test_attn_pcores(gpu_ink2 *h) { (void)h; return __atomic_load_n(&g_ink2_attn_pcores, __ATOMIC_RELAXED); }
 void gpu_ink2_test_prompt_stats(gpu_ink2 *h, long out[3]) {
     if (!h || !out) return;

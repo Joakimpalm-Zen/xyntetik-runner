@@ -916,6 +916,9 @@ const char *gpu_ink2_prompt_core_why(gpu_ink2 *h);
 // TEST-ONLY: on (1), the core runs the former single kernel k_ink2_attn_ref, the reference the production pair must
 // equal byte for byte; off (0) the production pair
 void       gpu_ink2_test_attn_ref(gpu_ink2 *h, int on);
+// R4.48.64.22.7 TEST-ONLY: on (1), a q8 ring's one-query core is the wide k_ink2_attn_dcore_w_q8 where it applies (as
+// RUNNER_INKLING2_CUDA_DECODE_WIDE=1 sets it); off (0) k_ink2_attn_dcore_q8, the reference it must equal byte for byte
+void       gpu_ink2_test_attn_wide_dcore(gpu_ink2 *h, int on);
 // step 2b: gpu_ink2_attn_block's ten buffers allocated now for a chunk of T (H the hidden width, C a layer's K/V row
 // width, R its dynamic taps nkv x K, nhdr its relative states nh x dr, Q its query width: each the largest layer's),
 // so the fit made after it counts them. False: no device memory. TEST-ONLY gpu_ink2_block_bytes: their bytes now.
@@ -1011,6 +1014,8 @@ void       gpu_ink2_test_prompt_stats(gpu_ink2 *h, long out[3]);
 long       gpu_ink2_test_attn_tiles(gpu_ink2 *h);
 // R4.48.64.20 (TEST-ONLY): the one-query cores by K/V head launched so far in this process (h unused)
 long       gpu_ink2_test_attn_dcores(gpu_ink2 *h);
+// R4.48.64.22.7 (TEST-ONLY): of those, the wide q8 cores (k_ink2_attn_dcore_w_q8) launched so far (h unused)
+long       gpu_ink2_test_attn_dcws(gpu_ink2 *h);
 // R4.48.64.21 (TEST-ONLY): the two-pass prompt cores (T > 1) launched so far in this process (h unused)
 long       gpu_ink2_test_attn_pcores(gpu_ink2 *h);
 void       gpu_ink2_free(gpu_ink2 *h);

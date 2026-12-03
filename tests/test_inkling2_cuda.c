@@ -350,8 +350,8 @@ static bool deep_case_x(bool q8, int nk, int tq, bool pair, long *nd, long *cmp,
 #define RND() ((float)((int)((seed = seed * 1664525u + 1013904223u) >> 9) % 2001 - 1000) / 1000.0f)
     char keep[8] = "";
     if (pair) {
-        const char *v = getenv("RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE");
-        snprintf(keep, sizeof keep, "%s", v ? v : "");
+        const char *ev = getenv("RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE");
+        snprintf(keep, sizeof keep, "%s", ev ? ev : "");
         plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE", "1");   // read when the handle binds
     }
     gpu_ink2 *h = ran ? gpu_ink2_bind() : NULL;
@@ -393,6 +393,77 @@ static bool deep_case_x(bool q8, int nk, int tq, bool pair, long *nd, long *cmp,
     return ran;
 }
 static bool deep_case(bool q8, int nk, int tq, long *nd, long *cmp) { return deep_case_x(q8, nk, tq, false, nd, cmp, NULL); }
+// R4.48.64.22.7 (dc8): the wide q8 core (k_ink2_attn_dcore_w_q8) on BOUNDARY rows at Inkling 2 Mini's shape (24 heads on
+// 8 K/V heads, head_dim 128): every V block one of five scales (zero, the largest half 65504, the smallest subnormal
+// 2^-24, the smallest normal 2^-14, 1; the block's largest magnitude 127 times it, so the q8 store keeps it exactly) and
+// four code patterns (all -127, all 127, +-127 between zeros, a ramp -127 .. 119), cycling by position and block; the
+// keys random. A ring of R rows filled as deep_case_x fills it (window 1 calls), then ONE query at position nk - 1, a
+// full layer (global) or a sliding one of the given window (its keys across the ring's wrap when nk > R): the wide core
+// (gpu_ink2_test_attn_wide_dcore on) against the old core (off, k_ink2_attn_dcore_q8) and against the reference kernel,
+// byte for byte. *nd_old, *nd_ref the values whose bits differ, *cmp the values compared; false if the device did not run.
+// (The q8 store rounds v / d, so -128 never reaches a ring: the codes here are the store's extremes.)
+static bool dcw_case(int nk, int R, int window, int global, long *nd_old, long *nd_ref, long *cmp) {
+    enum { NH = 24, NKV = 8, HD = 128, EXT = 16, TCMAX = 4096 };
+    const int C = NKV * HD, Q = NH * HD, TC = R < TCMAX ? R : TCMAX;
+    const float scale = 1.0f / sqrtf((float)HD), sc[5] = { 0.0f, 65504.0f, 5.9604645e-8f, 6.1035156e-5f, 1.0f };
+    float *q = calloc((size_t)TC * Q, sizeof(float)), *k = malloc(sizeof(float) * (size_t)TC * C);
+    float *v = malloc(sizeof(float) * (size_t)TC * C), *rl = malloc(sizeof(float) * (size_t)TC * NH * EXT);
+    float *sk = malloc(sizeof(float) * (size_t)TC * NH), *aw = malloc(sizeof(float) * (size_t)Q);
+    float *ao = malloc(sizeof(float) * (size_t)Q), *ar = malloc(sizeof(float) * (size_t)TC * Q);
+    int *pos = malloc(sizeof(int) * (size_t)TC);
+    bool ran = q && k && v && rl && sk && aw && ao && ar && pos;
+    uint32_t seed = 4242u + (uint32_t)nk + 13u * (uint32_t)R;
+#define RND() ((float)((int)((seed = seed * 1664525u + 1013904223u) >> 9) % 2001 - 1000) / 1000.0f)
+    gpu_ink2 *h = ran ? gpu_ink2_bind() : NULL;
+    const int rows[1] = { R }, cw[1] = { C };
+    gpu_ink2_kv *kv = h ? gpu_ink2_kv_new(h, 1, rows, cw, 0, 1, NULL) : NULL;
+    ran = ran && kv && gpu_ink2_reserve_attn(h, TC, Q, NH, EXT, global ? nk : window);
+    for (int p0 = 0; ran && p0 < nk;) {
+        const bool last = p0 == nk - 1;
+        const int T = last ? 1 : (nk - 1 - p0 < TC ? nk - 1 - p0 : TC);
+        if (last)
+            for (int x = 0; x < Q; x++) q[x] = RND();
+        for (int t = 0; t < T; t++)
+            for (int b = 0; b < C / 32; b++) {
+                const int z = ((p0 + t) * 7 + b) % 20, cd = z % 4;
+                const float am = 127.0f * sc[z / 4];
+                for (int j = 0; j < 32; j++) {
+                    const float x = cd == 0 ? -am : cd == 1 ? am : cd == 2 ? (j % 2 ? 0.0f : (j % 4 ? -am : am))
+                                                                            : am * (float)(j - 16) / 16.0f;
+                    v[(size_t)t * C + b * 32 + j] = x;
+                    k[(size_t)t * C + b * 32 + j] = RND();
+                }
+            }
+        for (int x = 0; x < T * NH * EXT; x++) rl[x] = 2.0f * RND();
+        for (int x = 0; x < T * NH; x++) sk[x] = x % 7 == 0 ? -20.0f : x % 11 == 0 ? 5.0f : RND();
+        for (int t = 0; t < T; t++) pos[t] = p0 + t;
+        if (!last) {
+            ran = gpu_ink2_attn(h, kv, 0, T, pos, q, k, v, rl, sk, ar, NH, NKV, HD, 1, 0, EXT, scale);
+        } else {
+            const int W = global ? nk : window;
+            gpu_ink2_test_attn_wide_dcore(h, 1);
+            ran = gpu_ink2_attn(h, kv, 0, 1, pos, q, k, v, rl, sk, aw, NH, NKV, HD, W, global, EXT, scale);
+            gpu_ink2_test_attn_wide_dcore(h, 0);
+            ran = ran && gpu_ink2_attn(h, kv, 0, 1, pos, q, k, v, rl, sk, ao, NH, NKV, HD, W, global, EXT, scale);
+            gpu_ink2_test_attn_ref(h, 1);
+            ran = ran && gpu_ink2_attn(h, kv, 0, 1, pos, q, k, v, rl, sk, ar, NH, NKV, HD, W, global, EXT, scale);
+            gpu_ink2_test_attn_ref(h, 0);
+            for (int x = 0; ran && x < Q; x++) {
+                uint32_t uw, uo, ur;
+                memcpy(&uw, aw + x, sizeof uw); memcpy(&uo, ao + x, sizeof uo); memcpy(&ur, ar + x, sizeof ur);
+                *nd_old += uw != uo;
+                *nd_ref += uw != ur;
+                (*cmp)++;
+            }
+        }
+        p0 += T;
+    }
+#undef RND
+    gpu_ink2_kv_free(kv);
+    if (h) gpu_ink2_free(h);
+    free(q); free(k); free(v); free(rl); free(sk); free(aw); free(ao); free(ar); free(pos);
+    return ran;
+}
 // mean |a - b| over n values (gate (c)'s distance, test_kv_tol.c's)
 static double mean_abs(const float *a, const float *b, size_t n) {
     double s = 0;
@@ -3146,7 +3217,13 @@ int main(int argc, char **argv) {
             { "a full layer, 6 heads on 2 K/V heads, single steps at 101 to 103 keys (head_dim 96, the halfword path)", 96,
               1, 40, 200, c_hw8, (int)(sizeof c_hw8 / sizeof *c_hw8), 6, 2 },
         };
+        // R4.48.64.22.7: the cases twice, the wide q8 core off (the default) and on (RUNNER_INKLING2_CUDA_DECODE_WIDE=1,
+        // read when each case's handle binds)
         const long e0 = gpu_ink2_test_attn_dcores(NULL);
+        long wl[2] = { 0, 0 };
+        for (int wide = 0; wide < 2; wide++) {
+        const long w0 = gpu_ink2_test_attn_dcws(NULL);
+        plat_setenv("RUNNER_INKLING2_CUDA_DECODE_WIDE", wide ? "1" : "");
         for (size_t k = 0; k < sizeof c8 / sizeof *c8; k++) {
             long np = 0, nr = 0, cmp = 0, npr = 0;
             core_nh = c8[k].nh ? c8[k].nh : 4;
@@ -3159,12 +3236,19 @@ int main(int argc, char **argv) {
                   "of %ld values differ in their bits from the float32 kernels' over the round-tripped rows (want 0)",
                   c8[k].what, np, nr, cmp);
             // R4.48.64.20: and the production q8 core's from the reference q8 kernel's on the same ring
-            CHECK(ran && cmp > 0 && npr == 0, "(n8) the q8 ring's production core, %s: %ld of %ld values differ in their "
-                  "bits from the reference q8 kernel's (want 0)", c8[k].what, npr, cmp);
+            CHECK(ran && cmp > 0 && npr == 0, "(n8) the q8 ring's production core%s, %s: %ld of %ld values differ in their "
+                  "bits from the reference q8 kernel's (want 0)", wide ? " (the wide core on)" : "", c8[k].what, npr, cmp);
         }
+        wl[wide] = gpu_ink2_test_attn_dcws(NULL) - w0;
+        }
+        plat_setenv("RUNNER_INKLING2_CUDA_DECODE_WIDE", "");
         // R4.48.64.24: the single steps above (head_dim up to 128) ran the one-query core by K/V head
         const long e1 = gpu_ink2_test_attn_dcores(NULL);
         CHECK(e1 - e0 > 0, "(n8) the one-query core by K/V head: %ld launches over the cases above (want > 0)", e1 - e0);
+        // R4.48.64.22.7: the wide q8 core only with the switch on, where the ring's rows are a multiple of 4 bytes (C a
+        // multiple of 64)
+        CHECK(wl[0] == 0 && wl[1] > 0, "(n8) the wide q8 core: %ld launches with the switch off (want 0), %ld on (want > 0)",
+              wl[0], wl[1]);
     }
     // R4.48.64.20 (n10), the review's deep case: one query over 32,768 and 98,304 keys at Inkling 2 Mini's shape, float32 and
     // q8 rings, the one-query core by K/V head against the reference kernel, byte for byte
@@ -3180,6 +3264,29 @@ int main(int argc, char **argv) {
             }
         const long d1 = gpu_ink2_test_attn_dcores(NULL);
         CHECK(d1 - d0 >= 4, "(n10) the deep queries ran the one-query core by K/V head: %ld launches (want >= 4)", d1 - d0);
+    }
+    // R4.48.64.22.7 (dc8): the wide q8 core on boundary rows (dcw_case): full layers at 37 keys (one partial tile),
+    // 1,003 keys (a partial last chunk) and 98,304 keys (the depth it was made for); a sliding layer (window 1,024 over
+    // a ring of 1,279 rows, the model's) at position 2,999, its keys across the ring's wrap. Against the old core and the
+    // reference kernel, byte for byte; and the wide core ran each time
+    {
+        static const struct { const char *what; int nk, R, window, global; } cw[] = {
+            { "a full layer, 37 keys", 37, 64, 37, 1 },
+            { "a full layer, 1,003 keys", 1003, 1100, 1003, 1 },
+            { "a full layer, 98,304 keys", 98304, 98304, 98304, 1 },
+            { "a sliding layer (window 1,024, ring 1,279) at position 2,999, across the ring's wrap", 3000, 1279, 1024, 0 },
+        };
+        const long w0 = gpu_ink2_test_attn_dcws(NULL);
+        for (size_t c = 0; c < sizeof cw / sizeof *cw; c++) {
+            long nd_old = 0, nd_ref = 0, cmp = 0;
+            const bool ran = dcw_case(cw[c].nk, cw[c].R, cw[c].window, cw[c].global, &nd_old, &nd_ref, &cmp);
+            CHECK(ran && cmp == 24 * 128 && nd_old == 0 && nd_ref == 0, "(dc8) the wide q8 core on boundary rows, %s: %ld "
+                  "(the old core) and %ld (the reference kernel) of %ld values differ in their bits (want 0)", cw[c].what,
+                  nd_old, nd_ref, cmp);
+        }
+        const long w1 = gpu_ink2_test_attn_dcws(NULL);
+        CHECK(w1 - w0 == (long)(sizeof cw / sizeof *cw), "(dc8) the boundary queries ran the wide q8 core: %ld launches "
+              "(want %d: each query once, set on; the old core and the reference runs not)", w1 - w0, (int)(sizeof cw / sizeof *cw));
     }
     // R4.48.64.21 (pc): the core at T > 1 in two passes (head_dim 128, 3 heads a K/V head: Inkling 2 Mini's shape)
     // against the reference kernel, byte for byte, over float32 and q8 rings. A full layer in chunks of 256, 129, 17
