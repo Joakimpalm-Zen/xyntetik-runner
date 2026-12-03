@@ -853,8 +853,8 @@ bool       gpu_ink2_test_add_softcap(gpu_ink2 *h, const float *a, const float *b
 // or NVFP4 product of at least 16 columns runs batched (k_mv_bf16_b, k_ink2_mv_nvfp4_b; the expert body's NVFP4 tiles,
 // k_mvsegb_nvfp4; BF16 experts stay per column), the same bits
 void       gpu_ink2_test_mv_ref(gpu_ink2 *h, int on);
-// TEST-ONLY (R4.48.64.22.5): the dense Q6_K row-blocked twin (RUNNER_INKLING2_CUDA_DENSE_RB) on (1) or off (0) for this
-// handle, -1 leaving it; returns the row-blocked dispatches so far, or -1 where the kernel did not load
+// TEST-ONLY (R4.48.64.22.5): the dense Q6_K row-blocked twin (on by default; RUNNER_INKLING2_CUDA_DENSE_RB=0 off) on (1)
+// or off (0) for this handle, -1 leaving it; returns the row-blocked dispatches so far, or -1 where the kernel did not load
 long       gpu_ink2_test_dense_rb(gpu_ink2 *h, int on);
 // TEST-ONLY: the products run batched so far (each batched dense product and each tiled expert product counts once),
 // and caps[0..4] = byte capacities: the padded inputs (the products' x, the attention output, the expert body's

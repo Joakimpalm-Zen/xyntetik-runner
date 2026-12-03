@@ -13135,8 +13135,8 @@ struct gpu_ink2 {
     // every column the GEMV's bits), for the types that have them; the expert stacks keep mv / mvseg
     CUfunction mvd[KT_N], mvdb[3][KT_N];
     // R4.48.64.22.5: Q6_K's 16-column twin ROW-BLOCKED (k_gemvb_q6_K_rb4: 4 rows a warp, every column of a product in one
-    // launch, each column the GEMV's bits), which a dense Q6_K product takes under RUNNER_INKLING2_CUDA_DENSE_RB=1
-    // (default off until its checks pass)
+    // launch, each column the GEMV's bits), which a dense Q6_K product of two or more columns takes by default;
+    // RUNNER_INKLING2_CUDA_DENSE_RB=0 keeps the 16-column twin (mvdb), the same bits
     CUfunction mvdb_rb_q6k;
     bool dense_rb;
     long n_dense_rb;   // TEST-ONLY count of its dispatches (gpu_ink2_test_dense_rb)
@@ -13254,8 +13254,9 @@ gpu_ink2 *gpu_ink2_bind(void) {
     if (!h->mvdb[2][T_Q6_K] || cu.ModuleGetFunction(&h->mvdb_rb_q6k, h->mod, "k_gemvb_q6_K_rb4") != 0) h->mvdb_rb_q6k = NULL;
     {
         const char *rb_ = getenv("RUNNER_INKLING2_CUDA_DENSE_RB");
-        h->dense_rb = rb_ && !strcmp(rb_, "1") && h->mvdb_rb_q6k;
-        if (h->dense_rb) fprintf(stderr, "inkling2 cuda: dense Q6_K products row-blocked (RUNNER_INKLING2_CUDA_DENSE_RB=1)\n");
+        const bool rb_off = rb_ && !strcmp(rb_, "0");
+        h->dense_rb = !rb_off && h->mvdb_rb_q6k;
+        if (rb_off) fprintf(stderr, "inkling2 cuda: RUNNER_INKLING2_CUDA_DENSE_RB=0: dense Q6_K products on the 16-column twin\n");
     }
     // D2: the segmented twins of the same five, for the expert body's fused launches
     static const struct { int type; const char *name; } ms[] = {
@@ -13422,8 +13423,9 @@ static void ink2_scratch_free(CUdeviceptr *d, int n) {
 static bool ink2_mv_dense(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_off, int n_in, int n_out, int n,
                           CUdeviceptr x, int xs, CUdeviceptr y) {
     bool ok = true;
-    // R4.48.64.22.5: under the switch a dense Q6_K product of two or more columns is ONE launch of the row-blocked twin
-    // (16 columns a block over grid.y, 4 rows a warp, 8 warps a block); each column is the GEMV's bits as below
+    // R4.48.64.22.5: a dense Q6_K product of two or more columns is ONE launch of the row-blocked twin (16 columns a block
+    // over grid.y, 4 rows a warp, 8 warps a block); each column is the GEMV's bits as below. RUNNER_INKLING2_CUDA_DENSE_RB=0:
+    // the 16-column twins below
     if (n >= 2 && !h->mv_ref && type == T_Q6_K && h->dense_rb && (n + 15) / 16 <= 65535) {
         h->n_mvb++;
         h->n_dense_rb++;
