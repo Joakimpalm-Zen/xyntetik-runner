@@ -919,6 +919,9 @@ void       gpu_ink2_test_attn_ref(gpu_ink2 *h, int on);
 // R4.48.64.22.7 TEST-ONLY: on (1), a q8 ring's one-query core is the wide k_ink2_attn_dcore_w_q8 where it applies (as
 // RUNNER_INKLING2_CUDA_DECODE_WIDE=1 sets it); off (0) k_ink2_attn_dcore_q8, the reference it must equal byte for byte
 void       gpu_ink2_test_attn_wide_dcore(gpu_ink2 *h, int on);
+// R4.48.64.22.10.1 TEST-ONLY: on (1), a decode step's uploads that share a reserved buffer go up as one copy each (as
+// RUNNER_INKLING2_CUDA_UPLOAD_MERGE=1 sets it); off (0) the separate copies, the reference whose rows it must equal
+void       gpu_ink2_test_upload_merge(gpu_ink2 *h, int on);
 // step 2b: gpu_ink2_attn_block's ten buffers allocated now for a chunk of T (H the hidden width, C a layer's K/V row
 // width, R its dynamic taps nkv x K, nhdr its relative states nh x dr, Q its query width: each the largest layer's),
 // so the fit made after it counts them. False: no device memory. TEST-ONLY gpu_ink2_block_bytes: their bytes now.
@@ -1021,6 +1024,9 @@ bool gpu_ink2_test_dense_group(gpu_ink2 *h, const int *views, const int *types, 
 long       gpu_ink2_test_attn_dcores(gpu_ink2 *h);
 // R4.48.64.22.7 (TEST-ONLY): of those, the wide q8 cores (k_ink2_attn_dcore_w_q8) launched so far (h unused)
 long       gpu_ink2_test_attn_dcws(gpu_ink2 *h);
+// R4.48.64.22.10.1 (TEST-ONLY): the merged uploads made so far in this process (h unused): out[0] attention inputs,
+// out[1] message rows, out[2] the expert body's tables with its row; -1 each without CUDA
+void       gpu_ink2_test_upload_merges(gpu_ink2 *h, long out[3]);
 // R4.48.64.21 (TEST-ONLY): the two-pass prompt cores (T > 1) launched so far in this process (h unused)
 long       gpu_ink2_test_attn_pcores(gpu_ink2 *h);
 void       gpu_ink2_free(gpu_ink2 *h);

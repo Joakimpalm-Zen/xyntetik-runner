@@ -1220,13 +1220,14 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
                *atv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE"),   // read when the handle binds
                *dcv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE"),   // R4.48.64.20: the same
                *dwv = getenv("RUNNER_INKLING2_CUDA_DECODE_WIDE"),  // R4.48.64.22.7: the same
-               *dgv = getenv("RUNNER_INKLING2_CUDA_DENSE_GROUP");
+               *dgv = getenv("RUNNER_INKLING2_CUDA_DENSE_GROUP"),
+               *umv = getenv("RUNNER_INKLING2_CUDA_UPLOAD_MERGE");  // R4.48.64.22.10.1: the same
     char key[1280];
-    snprintf(key, sizeof key, "%s|%llu|%llu|%lld|moe %d|%s|c %d|b %d|slots %d|pf %s|ne %s|cap %s|na %s|nb %s|st %d|pd %d|pt %d|ph %s|pp %s|at %s|dc %s|dw %s|dg %s",
+    snprintf(key, sizeof key, "%s|%llu|%llu|%lld|moe %d|%s|c %d|b %d|slots %d|pf %s|ne %s|cap %s|na %s|nb %s|st %d|pd %d|pt %d|ph %s|pp %s|at %s|dc %s|dw %s|dg %s|um %s",
              m->path, (unsigned long long)fsize, (unsigned long long)fino, (long long)fmt, p->cpu_moe ? 1 : 0, dev,
              m->n_ctx, m->n_batch, n_slots, pf ? pf : "", ne ? ne : "", capv ? capv : "", nav ? nav : "", nbv ? nbv : "",
              step_req ? 1 : 0, prompt_req ? 1 : 0, prompt_t_cap(), phv ? phv : "", ppv ? ppv : "", atv ? atv : "",
-             dcv ? dcv : "", dwv ? dwv : "", dgv ? dgv : "");
+             dcv ? dcv : "", dwv ? dwv : "", dgv ? dgv : "", umv ? umv : "");
     pthread_mutex_lock(&g_share_mu);
     ink2_share *sh = NULL;
     for (ink2_share *q = g_shares; q; q = q->next)

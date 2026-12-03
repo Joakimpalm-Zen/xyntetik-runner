@@ -2318,6 +2318,48 @@ int main(int argc, char **argv) {
                   "BF16 dense, f32 and q8 rings, the per-op route and the resident step, 40 positions at -b 1) equal the "
                   "pair's byte for byte (want all); %ld one-query cores launched (want > 0)", same, sets, d1 - d0);
         }
+        // R4.48.64.22.10.1 (um): the model's rows with a decode step's uploads merged (RUNNER_INKLING2_CUDA_UPLOAD_MERGE=1)
+        // equal the separate copies' byte for byte on both dense files, the K/V rings in float32 and in q8, the per-op
+        // route: the prompt one position a call (every call at T = 1, where the merges apply) at -b 64, whose reserved
+        // buffers hold each merge as a real run's do (at -b 1 the three input rows and the expert row do not fit, and the
+        // copies stay separate). N_TOK positions: the tiny file's window of 8 wraps its rings, its loop's later passes
+        // carry messages. Each of the three merges is seen to happen with the switch on and not off, and the switch moves
+        // no buffer: the fit's 'dev buffers' term and the handle's buffers after the run are the same on and off, and
+        // equal to each other
+        {
+            int same = 0, sets = 0, fit_same = 0;
+            long mon[3] = { 0, 0, 0 }, moff[3] = { 0, 0, 0 };
+            for (int f = 1; f <= 2; f++)
+                for (int q8 = 0; q8 < 2; q8++) {
+                    long u0[3], u1[3], u2[3];
+                    kv_q8_on = q8;
+                    gpu_ink2_test_upload_merges(NULL, u0);
+                    model_t *sep = load(argv[f], true, false, 64);
+                    float *a = sep ? rows_steps(sep) : NULL;
+                    gpu_ink2_test_upload_merges(NULL, u1);
+                    plat_setenv("RUNNER_INKLING2_CUDA_UPLOAD_MERGE", "1");
+                    model_t *mg = load(argv[f], true, false, 64);
+                    plat_setenv("RUNNER_INKLING2_CUDA_UPLOAD_MERGE", "");
+                    float *b = mg ? rows_steps(mg) : NULL;
+                    gpu_ink2_test_upload_merges(NULL, u2);
+                    kv_q8_on = false;
+                    for (int k = 0; k < 3; k++) { moff[k] += u1[k] - u0[k]; mon[k] += u2[k] - u1[k]; }
+                    same += a && b && !memcmp(a, b, sizeof(float) * N_TOK * (size_t)sep->n_vocab);
+                    size_t fc0 = 0, fn0 = 1, fc1 = 0, fn1 = 1;
+                    fit_same += sep && mg && model_inkling2_cuda_test_buffers(sep, &fc0, &fn0) &&
+                                model_inkling2_cuda_test_buffers(mg, &fc1, &fn1) && fc0 == fc1 && fn0 == fn1 && fc0 == fn0;
+                    sets++;
+                    free(a); free(b);
+                    drop(sep); drop(mg);
+                }
+            CHECK(same == sets && fit_same == sets && moff[0] == 0 && moff[1] == 0 && moff[2] == 0 && mon[0] > 0 &&
+                  mon[1] > 0 && mon[2] > 0,
+                  "(um) the merged uploads in the model: %d of %d row sets (F32 and BF16 dense, f32 and q8 rings, the "
+                  "prompt one position a call at -b 64) equal the separate copies' byte for byte (want all); the fit's buffers and the "
+                  "handle's the same on and off in %d of %d; merged uploads off %ld / %ld / %ld (want 0), on %ld attention "
+                  "inputs, %ld message rows, %ld expert rows (want > 0 each)",
+                  same, sets, fit_same, sets, moff[0], moff[1], moff[2], mon[0], mon[1], mon[2]);
+        }
         // a failed device message step (TEST-ONLY RUNNER_INKLING2_CUDA_TEST_MSG_FAIL=0: the first) refuses that forward
         // and the next, as a failed product does
         plat_setenv("RUNNER_INKLING2_CUDA_TEST_MSG_FAIL", "0");

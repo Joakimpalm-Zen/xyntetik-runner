@@ -349,6 +349,27 @@ Around the matvec:
     decode 30.3 against 34.1 ms a token; at a 512-token fill decode takes
     23.54 against 23.60 ms a token; the prompt moves by under 1% at both
     lengths.
+  - R4.48.64.22.10.1: under `RUNNER_INKLING2_CUDA_UPLOAD_MERGE=1` (default
+    off until its Windows CUDA run), a decode step's uploads on the per-op
+    route that land in one reserved buffer go up as one copy each:
+    - an attention block's three different input rows (q, k and v, contiguous
+      on the host), into `bxq` with k and v after q;
+    - a message step's input rows and message rows, into `mx` with the
+      messages after the inputs;
+    - the expert body's tables and weights with its input row, the row at the
+      first 16-byte boundary after the weights in `eint`.
+    The same bytes reach the same kernels, which only read them, so every row
+    is the separate copies' bit for bit. A merge applies at one position and
+    only where the reserved buffer already holds it; nothing grows for it, so
+    the fit is unchanged. With the switch off, at more positions, or where a
+    buffer is short, the copies are separate. Measured in place, switch on
+    against off, on the admitted Inkling 2 Mini selective mix (q8 ring,
+    context 80,896) on a 16 GB GPU: decode takes 33.49 against 34.08 ms a
+    token at an 80,640-token fill and 23.38 against 23.69 at a 512-token
+    fill; the prompt moves by under 1% at both lengths. With every weight
+    on the device a decode token makes 146 host-to-device copies against
+    298 (counted in a profiled run at context 73,216: at 80,896 the
+    profiler's own memory moves one expert stack to the host).
   - Measured on the 16 GB file (A0) on a 16 GB sm_120 GPU with the resident
     prompt: a 512-token prompt reads 217 against 201 tokens a second (4.61
     against 4.97 ms a prompt token). The attention kernels take 0.288 against
