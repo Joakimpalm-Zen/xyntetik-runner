@@ -365,13 +365,14 @@ Around the matvec:
     each column's x loads serve 4 rows. Every column is the batch-1 GEMV's
     bits (the same lanes, products, order and warp tree); a decode step's one
     column keeps the GEMV, and `RUNNER_INKLING2_CUDA_DENSE_RB=0` keeps the
-    16-column twin, the same bits. Of the admitted rows the
-    selective-q6_k-expnvfp4-mix file has Q6_K attention and takes it; the
-    others' attention is BF16 or Q8_0. On a 16 GB card with a 12 GB Inkling 2
-    Mini file whose attention is Q6_K, at context 102,400 (q8 ring, chunks of
-    256), the dense products take 183 against 270 ms a chunk, the prompt reads
-    249.9 against 230.4 tokens a second at a 512 fill and 223.2 against 207.7
-    at a 32K fill, and decode is unchanged. Gate: `test-inkling2-cuda` (drb),
+    16-column twin, the same bits. Of the admitted Inkling 2 Mini rows (three:
+    UD-Q8_K_XL, UD-Q4_K_XL and the selective-q6_k-expnvfp4-mix file) only the
+    selective mix has Q6_K attention and takes it; UD-Q8_K_XL's attention is
+    BF16 and UD-Q4_K_XL's is Q8_0. On a 16 GB card with the selective mix at
+    context 80,896 (the largest it holds whole there; q8 ring, chunks of 256),
+    the dense products take 184 against 272 ms a chunk, the prompt reads 175.1
+    against 165.0 tokens a second at a 512 fill and 162.1 against 157.2 at a
+    32K fill, and decode is unchanged. Gate: `test-inkling2-cuda` (drb),
     every value against the per-column launches at 1 to 257 columns, with the
     kernel on and off.
   - Gates, on a CUDA host: `test-inkling2-cuda` (n) (the core cases against the
