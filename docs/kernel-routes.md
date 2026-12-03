@@ -356,9 +356,31 @@ Around the matvec:
     At 98K, G=16, 32 and 128 were read alongside CPU load around 9 to 14.
     G=8 and 64 were read on a quiet host. R4.48.64.23 will confirm 32, 64
     and 128 on a quiet host after both changes merge.
+  - R4.48.64.21: at two or more queries, at Inkling 2 Mini's attention shape
+    (head_dim 128, 3 heads a K/V head), the core runs in two passes with no
+    stored logits, the whole chunk one launch each. `k_ink2_attn_pmax[_q8]`
+    computes every logit (the pair's expression, its fused multiply-add
+    written out) and keeps only each row's maximum, over splits of 2,048
+    keys; `k_ink2_attn_pcore[_q8]` computes them again, takes each
+    probability against the maximum, sums each row's 32-key chunks in the
+    pair's shuffle tree from that row's own first key, and runs each value
+    chain over the keys ascending. A block holds 16 queries of one K/V head
+    (48 rows of 3 heads), and each key and value tile is staged once for all
+    of them. Every row is the pair's bit for bit; TEST-ONLY
+    `RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE=1` keeps the pair, and so does a
+    card that cannot give a block 87 KB of shared memory. The stored-logits
+    buffer is then not used at two or more queries; its fitted rung stays
+    reserved until a later change retires it. On a 16 GB card with an
+    unpublished 12 GB test file at context 102,400 (q8 ring, chunks of 256)
+    the prompt reads 225.9 tokens a second at a 32K fill (145.2 with the
+    switch) and 194.9 at a 98K fill (85.1 before).
   - Gates, on a CUDA host: `test-inkling2-cuda` (n) (the core cases against the
     reference kernel, the tiled launches counted, and the tiny files' model
-    rows against the per-key kernels at 24 and 40 positions) and (n8).
+    rows against the per-key kernels at 24 and 40 positions), (n8) and (pc)
+    (the two-pass core against the reference kernel, float32 and q8 rings,
+    full and sliding layers, chunks of 256, 129, 17 and 2, every offset of a
+    row's first key in its tile); `test-cuda-ink2-prompt-core` (the CLI's rows
+    with and without the switch).
 
 - **Inkling 2 Mini's resident prompt (R4.48.47 stage A).** On the Inkling CUDA
   route a prompt chunk of two or more positions runs as one program on the

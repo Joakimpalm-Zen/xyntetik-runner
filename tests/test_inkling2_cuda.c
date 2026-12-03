@@ -331,28 +331,29 @@ static bool core_case_q8(int hd, int global, int window, int R, const int *chunk
 // filled cheaply: the positions before the query run in chunks as a sliding call of window 1 (each query reads only
 // its own key), which stores every K/V row as a full layer's call does; the query then runs global over every key, the
 // production core first, then the reference kernel (the call stores the query's own row again, the same bytes).
+// R4.48.64.21 (pc10): the last call a chunk of tq queries (the two-pass core at tq > 1) at positions nk - tq .. nk - 1.
 // *nd the output values whose bits differ, *cmp the values compared; false if the device did not run.
-static bool deep_case(bool q8, int nk, long *nd, long *cmp) {
+static bool deep_case(bool q8, int nk, int tq, long *nd, long *cmp) {
     enum { NH = 24, NKV = 8, HD = 128, EXT = 16, TC = 4096 };
     const int C = NKV * HD, Q = NH * HD;
     const float scale = 1.0f / sqrtf((float)HD);
     float *q = calloc((size_t)TC * Q, sizeof(float)), *k = malloc(sizeof(float) * (size_t)TC * C);
     float *v = malloc(sizeof(float) * (size_t)TC * C), *rl = malloc(sizeof(float) * (size_t)TC * NH * EXT);
-    float *sk = malloc(sizeof(float) * (size_t)TC * NH), *ap = malloc(sizeof(float) * (size_t)Q);
+    float *sk = malloc(sizeof(float) * (size_t)TC * NH), *ap = malloc(sizeof(float) * (size_t)TC * Q);
     float *ar = malloc(sizeof(float) * (size_t)TC * Q);   // the fill's outputs too (not compared)
     int *pos = malloc(sizeof(int) * (size_t)TC);
     bool ran = q && k && v && rl && sk && ap && ar && pos;
-    uint32_t seed = 31337u + (uint32_t)nk + (q8 ? 7u : 0u);
+    uint32_t seed = 31337u + (uint32_t)nk + (q8 ? 7u : 0u) + 101u * (uint32_t)(tq - 1);
 #define RND() ((float)((int)((seed = seed * 1664525u + 1013904223u) >> 9) % 2001 - 1000) / 1000.0f)
     gpu_ink2 *h = ran ? gpu_ink2_bind() : NULL;
     const int rows[1] = { nk }, cw[1] = { C };
     gpu_ink2_kv *kv = h ? gpu_ink2_kv_new(h, 1, rows, cw, 0, q8 ? 1 : 0, NULL) : NULL;
     ran = ran && kv && gpu_ink2_reserve_attn(h, TC, Q, NH, EXT, nk);
     for (int p0 = 0; ran && p0 < nk;) {
-        const bool last = p0 == nk - 1;
-        const int T = last ? 1 : (nk - 1 - p0 < TC ? nk - 1 - p0 : TC);
+        const bool last = p0 == nk - tq;
+        const int T = last ? tq : (nk - tq - p0 < TC ? nk - tq - p0 : TC);
         if (last)
-            for (int i = 0; i < Q; i++) q[i] = RND();
+            for (int i = 0; i < T * Q; i++) q[i] = RND();
         for (int i = 0; i < T * C; i++) { k[i] = RND(); v[i] = RND(); }
         for (int i = 0; i < T * NH * EXT; i++) rl[i] = 2.0f * RND();
         for (int i = 0; i < T * NH; i++) sk[i] = i % 7 == 0 ? -20.0f : i % 11 == 0 ? 5.0f : RND();
@@ -360,11 +361,11 @@ static bool deep_case(bool q8, int nk, long *nd, long *cmp) {
         if (!last) {
             ran = gpu_ink2_attn(h, kv, 0, T, pos, q, k, v, rl, sk, ar, NH, NKV, HD, 1, 0, EXT, scale);
         } else {
-            ran = gpu_ink2_attn(h, kv, 0, 1, pos, q, k, v, rl, sk, ap, NH, NKV, HD, nk, 1, EXT, scale);
+            ran = gpu_ink2_attn(h, kv, 0, T, pos, q, k, v, rl, sk, ap, NH, NKV, HD, nk, 1, EXT, scale);
             gpu_ink2_test_attn_ref(h, 1);
-            ran = ran && gpu_ink2_attn(h, kv, 0, 1, pos, q, k, v, rl, sk, ar, NH, NKV, HD, nk, 1, EXT, scale);
+            ran = ran && gpu_ink2_attn(h, kv, 0, T, pos, q, k, v, rl, sk, ar, NH, NKV, HD, nk, 1, EXT, scale);
             gpu_ink2_test_attn_ref(h, 0);
-            for (int x = 0; ran && x < Q; x++) {
+            for (int x = 0; ran && x < T * Q; x++) {
                 uint32_t ua, ub;
                 memcpy(&ua, ap + x, sizeof ua);
                 memcpy(&ub, ar + x, sizeof ub);
@@ -3245,13 +3246,68 @@ int main(int argc, char **argv) {
         for (int q8 = 0; q8 < 2; q8++)
             for (int nk = 32768; nk <= 98304; nk += 65536) {
                 long nd = 0, cmp = 0;
-                const bool ran = deep_case(q8, nk, &nd, &cmp);
+                const bool ran = deep_case(q8, nk, 1, &nd, &cmp);
                 CHECK(ran && cmp == 24 * 128 && nd == 0, "(n10) one query of a full layer over %d keys, a %s ring, 24 heads on 8 "
                       "K/V heads: %ld of %ld values differ in their bits from the reference kernel's (want 0)", nk,
                       q8 ? "q8" : "float32", nd, cmp);
             }
         const long d1 = gpu_ink2_test_attn_dcores(NULL);
         CHECK(d1 - d0 >= 4, "(n10) the deep queries ran the one-query core by K/V head: %ld launches (want >= 4)", d1 - d0);
+    }
+    // R4.48.64.21 (pc): the core at T > 1 in two passes (head_dim 128, 3 heads a K/V head: Inkling 2 Mini's shape)
+    // against the reference kernel, byte for byte, over float32 and q8 rings. A full layer in chunks of 256, 129, 17
+    // and 2 (blocks of 16 queries cut short); sliding layers whose rows' own lo, where each row's 32-key chunks start,
+    // sit 0 to 15 keys into their block's first tile (a block's tiles start at its first query's lo) and at every
+    // residue of 32 over the chunks, so a chunk spans two tiles: window 40 over a ring of 103 (across both wraps) and
+    // the model's window 1,024 over its ring of 1,279 (window - 1 + 256), in chunks across the window's start
+    {
+        static const int c_full[] = { 256, 129, 17, 2 }, c_s40[] = { 64, 8, 64, 17, 2, 64, 33 };
+        static const int c_win[] = { 256, 256, 256, 256, 256, 129, 17 };
+        static const struct { const char *what; int global, window, R; const int *ch; int nch, nh, nkv; } pc[] = {
+            { "a full layer, 24 heads on 8 K/V heads, chunks of 256, 129, 17 and 2", 1, 40, 500, c_full,
+              (int)(sizeof c_full / sizeof *c_full), 24, 8 },
+            { "a sliding layer (window 40, ring 103), 6 heads on 2 K/V heads, chunks of 64, 8, 64, 17, 2, 64 and 33", 0, 40,
+              103, c_s40, (int)(sizeof c_s40 / sizeof *c_s40), 6, 2 },
+            { "a sliding layer (window 1,024, ring 1,279), 6 heads on 2 K/V heads, chunks of 256 across the window's "
+              "start, then 129 and 17", 0, 1024, 1279, c_win, (int)(sizeof c_win / sizeof *c_win), 6, 2 },
+        };
+        const long p0c = gpu_ink2_test_attn_pcores(NULL);
+        for (size_t k = 0; k < sizeof pc / sizeof *pc; k++) {
+            size_t nf = 0;
+            long cmp = 0, nd = 0, np = 0, nr = 0, cmp8 = 0, npr = 0;
+            core_nh = pc[k].nh;
+            core_nkv = pc[k].nkv;
+            const double w = core_case(128, pc[k].global, pc[k].window, pc[k].R, pc[k].ch, pc[k].nch, &nf, &cmp, &nd);
+            const bool ran8 = core_case_q8(128, pc[k].global, pc[k].window, pc[k].R, pc[k].ch, pc[k].nch, &np, &nr, &cmp8,
+                                           &npr);
+            core_nh = 4;
+            core_nkv = 2;
+            CHECK(w <= 1e-4 && nf == 0 && cmp > 0 && nd == 0, "(pc) the two-pass core, %s, a float32 ring: %ld of %ld values "
+                  "differ in their bits from the reference kernel's (want 0); within %.2e of the float64 sums, %zu not "
+                  "finite", pc[k].what, nd, cmp, w, nf);
+            CHECK(ran8 && cmp8 > 0 && np == 0 && nr == 0 && npr == 0, "(pc) the two-pass core, %s, a q8 ring: %ld "
+                  "(production) and %ld (reference) of %ld values differ from the float32 kernels' over the round-tripped "
+                  "rows, %ld from the reference q8 kernel's (want 0)", pc[k].what, np, nr, cmp8, npr);
+        }
+        // red first: the chunks above ran the two-pass core
+        const long p1c = gpu_ink2_test_attn_pcores(NULL);
+        CHECK(p1c - p0c > 0, "(pc) the two-pass core at T > 1: %ld launches over the cases above (want > 0)", p1c - p0c);
+    }
+    // R4.48.64.21 (pc10): the deep case for the two-pass core: a chunk of 256 and one of 129 queries at the end of a
+    // full layer of 32,768 and 98,304 keys, float32 and q8 rings, against the reference kernel, byte for byte
+    {
+        const long c0 = gpu_ink2_test_attn_pcores(NULL);
+        for (int q8 = 0; q8 < 2; q8++)
+            for (int nk = 32768; nk <= 98304; nk += 65536)
+                for (int tq = 256; tq >= 129; tq -= 127) {
+                    long nd = 0, cmp = 0;
+                    const bool ran = deep_case(q8, nk, tq, &nd, &cmp);
+                    CHECK(ran && cmp == (long)tq * 24 * 128 && nd == 0, "(pc10) %d queries at the end of a full layer of %d "
+                          "keys, a %s ring, 24 heads on 8 K/V heads: %ld of %ld values differ in their bits from the "
+                          "reference kernel's (want 0)", tq, nk, q8 ? "q8" : "float32", nd, cmp);
+                }
+        const long c1 = gpu_ink2_test_attn_pcores(NULL);
+        CHECK(c1 - c0 >= 8, "(pc10) the deep chunks ran the two-pass core: %ld launches (want >= 8)", c1 - c0);
     }
     // R4.48.8.5 (n9): the device store (k_ink2_kv_store_q8, the block path's and the resident step's) writes the host's
     // q8_quant_row bytes, row t at ring row (s0 + t) % R, across the ring's wrap; the rows it does not reach stay zero

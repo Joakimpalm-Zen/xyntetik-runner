@@ -13095,6 +13095,13 @@ bool gpu_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
 // scale_src (R4.48.47.3 (a1)): the host array the device factors were copied from, so a call can tell its own array
 // alloc (R4.48.47.4, TEST-ONLY): the allocation when rows sits past its start (gpu_ink2_test_put_offset); 0: rows is it
 typedef struct { CUdeviceptr rows, scale; size_t bytes; int n_scale; const float *scale_src; CUdeviceptr alloc; } ink2_dev_tensor;
+// R4.48.64.21: the two-pass prompt core's geometry (src/kernels.cu INK2_PQ, INK2_PS, INK2_PT) and the shared memory
+// each pass declares (INK2_PM_SMEM, INK2_PC_SMEM: kernels.cu asserts its own layout to these numbers)
+#define INK2_PQ_HOST 16
+#define INK2_PS_HOST 2048
+#define INK2_PT_HOST 256
+#define INK2_PM_SMEM_HOST 46720
+#define INK2_PC_SMEM_HOST 86784
 struct gpu_ink2 {
     CUdevice dev; CUcontext ctx; ink2_dev_tensor *t; int n, cap; size_t bytes;
     CUmodule mod; CUfunction mv[KT_N];   // G2a: the batch-1 matvecs of the types Inkling's views take
@@ -13178,6 +13185,12 @@ struct gpu_ink2 {
     // TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE=1: the pair above at T = 1 too. The launches counted
     CUfunction f_attn_dlg, f_attn_dlg_q8, f_attn_dcore, f_attn_dcore_q8;
     bool attn_dcore_off;
+    // R4.48.64.21: the core at T > 1 in two passes with no stored logits (k_ink2_attn_pmax[_q8], each row's maximum
+    // over a split of its keys into apm; then k_ink2_attn_pcore[_q8]), at Inkling 2 Mini's shape; absent, or TEST-ONLY
+    // RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE=1: the pair above at T > 1. The launches counted
+    CUfunction f_attn_pmax, f_attn_pmax_q8, f_attn_pcore, f_attn_pcore_q8;
+    bool attn_pcore_off;
+    CUdeviceptr apm; size_t apm_cap;
     unsigned char *hq; size_t hq_cap;   // R4.48.8.5: a chunk's K or V as q8 rows on the host (gpu_ink2_attn)
     CUdeviceptr aq, arl, ask, apos, aatt, alg;
     size_t aq_cap, arl_cap, ask_cap, apos_cap, aatt_cap, alg_cap;
@@ -13301,6 +13314,24 @@ gpu_ink2 *gpu_ink2_bind(void) {
     {
         const char *nd_ = getenv("RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE");
         h->attn_dcore_off = nd_ && !strcmp(nd_, "1");
+    }
+    {
+        // R4.48.64.21: each pass takes more shared memory than a launch gets by default (INK2_PM_SMEM_HOST,
+        // INK2_PC_SMEM_HOST); a kernel the driver will not give it to is treated as absent (the pair runs)
+        static const struct { size_t off; const char *name; int smem; } pc[] = {
+            { offsetof(gpu_ink2, f_attn_pmax), "k_ink2_attn_pmax", INK2_PM_SMEM_HOST },
+            { offsetof(gpu_ink2, f_attn_pmax_q8), "k_ink2_attn_pmax_q8", INK2_PM_SMEM_HOST },
+            { offsetof(gpu_ink2, f_attn_pcore), "k_ink2_attn_pcore", INK2_PC_SMEM_HOST },
+            { offsetof(gpu_ink2, f_attn_pcore_q8), "k_ink2_attn_pcore_q8", INK2_PC_SMEM_HOST },
+        };
+        for (size_t k = 0; k < sizeof pc / sizeof *pc; k++) {
+            CUfunction *f = (CUfunction *)((char *)h + pc[k].off);
+            if (cu.ModuleGetFunction(f, h->mod, pc[k].name) != 0 || !cu.FuncSetAttribute ||
+                cu.FuncSetAttribute(*f, CU_FUNC_ATTR_MAX_DYN_SMEM, pc[k].smem) != 0)
+                *f = NULL;
+        }
+        const char *np_ = getenv("RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE");
+        h->attn_pcore_off = np_ && !strcmp(np_, "1");
     }
     if (cu.ModuleGetFunction(&h->f_attn_ref_q8, h->mod, "k_ink2_attn_ref_q8") != 0) h->f_attn_ref_q8 = NULL;
     if (cu.ModuleGetFunction(&h->f_kvst_q8, h->mod, "k_ink2_kv_store_q8") != 0) h->f_kvst_q8 = NULL;
@@ -14584,6 +14615,9 @@ static bool ink2_apos_put(gpu_ink2 *h, const int *pos, int T) {
     h->apos_n = T; h->apos_v = pos[0]; h->apos_at = h->apos;
     return true;
 }
+// R4.48.64.21: the key splits of the prompt core's first pass for a block whose keys span `span` (at most nk_max: a
+// query admits at most that many, and a block's 16 queries lie within one chunk of it)
+static int ink2_pc_splits(int span) { return (span + INK2_PS_HOST - 1) / INK2_PS_HOST; }
 bool gpu_ink2_reserve_attn(gpu_ink2 *h, int T, int Q, int nh, int ext, int nk_max) {
     if (!h || T <= 0 || Q <= 0 || nh <= 0 || ext <= 0 || nk_max <= 0 || cu.CtxSetCurrent(h->ctx) != 0) return false;
     const size_t fb = sizeof(float);
@@ -14591,7 +14625,8 @@ bool gpu_ink2_reserve_attn(gpu_ink2 *h, int T, int Q, int nh, int ext, int nk_ma
     const bool ok = ink2_grow(&h->aq, &h->aq_cap, fb * (size_t)T * Q) && ink2_grow(&h->aatt, &h->aatt_cap, fb * ((size_t)T + INK2_XPAD) * Q) &&
                     ink2_grow(&h->arl, &h->arl_cap, fb * (size_t)T * nh * ext) && ink2_grow(&h->ask, &h->ask_cap, fb * (size_t)T * nh) &&
                     ink2_grow(&h->apos, &h->apos_cap, sizeof(int) * (size_t)T) &&
-                    ink2_grow(&h->alg, &h->alg_cap, ink2_logits_bytes(T, nh, nk_max));
+                    ink2_grow(&h->alg, &h->alg_cap, ink2_logits_bytes(T, nh, nk_max)) &&
+                    ink2_grow(&h->apm, &h->apm_cap, fb * (size_t)T * nh * ink2_pc_splits(nk_max));
     pthread_mutex_unlock(&h->mu);
     return ok;
 }
@@ -14653,6 +14688,7 @@ typedef struct { int nh, nkv, hd, C, Q, R, window, global, ext; float scale; } i
 // the test asks for it
 static long g_ink2_attn_tiles;   // R4.48.47 attention (TEST-ONLY): the tiled logits launches in this process
 static long g_ink2_attn_dcores;  // R4.48.64.20 (TEST-ONLY): the one-query cores by K/V head launched in this process
+static long g_ink2_attn_pcores;  // R4.48.64.21 (TEST-ONLY): the two-pass prompt cores launched in this process
 // R4.48.64.20: the kernels' bounds (src/kernels.cu INK2_DL_HD, INK2_DC_G); R4.48.64.24: the logits' keys a block
 // (INK2_DL_K) and the core's threads (INK2_DC_T); the rings 16-byte aligned (GPU_INK2_RING_ALIGN gives 256)
 #define INK2_DL_HD_HOST 128
@@ -14667,6 +14703,30 @@ static bool ink2_core_launch(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, int p
         void *p[] = { &h->aq, &kv->k[app], &kv->v[app], &h->arl, &h->ask, &h->apos, &h->aatt, &a };
         return cu.LaunchKernel(q8 ? h->f_attn_ref_q8 : h->f_attn_ref, (unsigned)T, (unsigned)nh, 1, 32, 1, 1, 0, NULL, p,
                                NULL) == 0;
+    }
+    // R4.48.64.21: T > 1 at Inkling 2 Mini's shape (head_dim 128, 3 heads a K/V head): the core in two passes and no
+    // stored logits, the whole chunk one launch each (src/kernels.cu). A block of INK2_PQ_HOST queries reads its keys
+    // from its first query's lo to its last query, one span of the ring: at most a window plus 15 keys (a sliding
+    // ring holds a window less one plus the chunk) or the call's keys (a full layer's ring holds the context)
+    const CUfunction fpm = q8 ? h->f_attn_pmax_q8 : h->f_attn_pmax, fpc = q8 ? h->f_attn_pcore_q8 : h->f_attn_pcore;
+    if (T > 1 && fpm && fpc && !h->attn_pcore_off && hd == 128 && nh == 3 * nkv && (kv->k[app] & 15) == 0 &&
+        (kv->v[app] & 15) == 0) {
+        int span = 0;
+        for (int i0 = 0; i0 < T; i0 += INK2_PQ_HOST) {
+            const int pf = p0 + i0, pl = p0 + (i0 + INK2_PQ_HOST - 1 < T - 1 ? i0 + INK2_PQ_HOST - 1 : T - 1);
+            const int lof = global ? 0 : (pf - window + 1 > 0 ? pf - window + 1 : 0);
+            if (pl - lof + 1 > span) span = pl - lof + 1;
+        }
+        int ns = ink2_pc_splits(span), tt = T;
+        if (span <= a.R && ink2_grow(&h->apm, &h->apm_cap, sizeof(float) * (size_t)T * (size_t)nh * (size_t)ns)) {
+            void *p1[] = { &h->aq, &kv->k[app], &h->arl, &h->apos, &h->apm, &tt, &ns, &a };
+            void *p2[] = { &h->aq, &kv->k[app], &kv->v[app], &h->arl, &h->ask, &h->apos, &h->apm, &h->aatt, &tt, &ns, &a };
+            const unsigned nqt = (unsigned)((T + INK2_PQ_HOST - 1) / INK2_PQ_HOST);
+            __atomic_add_fetch(&g_ink2_attn_pcores, 1, __ATOMIC_RELAXED);
+            return cu.LaunchKernel(fpm, nqt, (unsigned)nkv, (unsigned)ns, INK2_PT_HOST, 1, 1, INK2_PM_SMEM_HOST, NULL, p1,
+                                   NULL) == 0 &&
+                   cu.LaunchKernel(fpc, nqt, (unsigned)nkv, 1, INK2_PT_HOST, 1, 1, INK2_PC_SMEM_HOST, NULL, p2, NULL) == 0;
+        }
     }
     int nks = global ? p0 + T : (window < p0 + T ? window : p0 + T);   // the most keys a query of the call admits
     const size_t fb = sizeof(float), per_q = fb * (size_t)nh * (size_t)nks;
@@ -15468,6 +15528,7 @@ int gpu_ink2_test_prompt_allocs(gpu_ink2 *h, size_t out[4]) {
 }
 long gpu_ink2_test_attn_tiles(gpu_ink2 *h) { (void)h; return __atomic_load_n(&g_ink2_attn_tiles, __ATOMIC_RELAXED); }
 long gpu_ink2_test_attn_dcores(gpu_ink2 *h) { (void)h; return __atomic_load_n(&g_ink2_attn_dcores, __ATOMIC_RELAXED); }
+long gpu_ink2_test_attn_pcores(gpu_ink2 *h) { (void)h; return __atomic_load_n(&g_ink2_attn_pcores, __ATOMIC_RELAXED); }
 void gpu_ink2_test_prompt_stats(gpu_ink2 *h, long out[3]) {
     if (!h || !out) return;
     pthread_mutex_lock(&h->mu);
@@ -15701,7 +15762,7 @@ int gpu_ink2_reserved_caps(gpu_ink2 *h, size_t *caps, int max) {
                          h->ew_cap, h->eint_cap, h->esc_cap, h->mx_cap, h->mm_cap, h->mgh_cap, h->md_cap, h->mfa_cap,
                          h->mga_cap, h->mout_cap, h->rsc_cap, h->rwt_cap, h->rch_cap, h->rpc_cap, h->rmg_cap, h->rsm_cap,
                          h->rbr_cap, h->rcol_cap, h->aq_cap, h->arl_cap, h->ask_cap, h->apos_cap, h->aatt_cap, h->alg_cap,
-                         h->bxq_cap, h->bxk_cap, h->bxv_cap, h->blin_cap, h->bdyn_cap, h->bk_cap, h->bv_cap, h->brs_cap,
+                         h->apm_cap, h->bxq_cap, h->bxk_cap, h->bxv_cap, h->blin_cap, h->bdyn_cap, h->bk_cap, h->bv_cap, h->brs_cap,
                          h->bga_cap, h->bout_cap };
     pthread_mutex_unlock(&h->mu);
     int n = 0;
@@ -15727,7 +15788,7 @@ void gpu_ink2_free(gpu_ink2 *h) {
         if (h->dx) cu.MemFree(h->dx);
         if (h->dy) cu.MemFree(h->dy);
         const CUdeviceptr eb[] = { h->ex, h->eo, h->exe, h->eact, h->edn, h->eidx, h->ew, h->eint, h->esc,
-                                   h->aq, h->arl, h->ask, h->apos, h->aatt, h->alg, h->bxq, h->bxk, h->bxv, h->blin,
+                                   h->aq, h->arl, h->ask, h->apos, h->aatt, h->alg, h->apm, h->bxq, h->bxk, h->bxv, h->blin,
                                    h->bdyn, h->bk, h->bv, h->brs, h->bga, h->bout, h->mx, h->mm, h->mgh, h->md,
                                    h->mfa, h->mga, h->mout, h->rsc, h->rwt, h->rch, h->rpc, h->rmg, h->rsm, h->rbr, h->rcol };
         for (size_t k = 0; k < sizeof eb / sizeof *eb; k++)

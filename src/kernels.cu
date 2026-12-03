@@ -9892,3 +9892,477 @@ extern "C" __global__ void __launch_bounds__(INK2_DC_T, 1) k_ink2_attn_dcore(con
                                                                          ink2_attn_args a) {
     ink2_dc_body<false>(vr, NULL, sk, pos, lg, att, nks, a);
 }
+
+// R4.48.64.21: the core at T > 1 in two passes. At the end of this file, so the PTX of every kernel above keeps its labels.
+// R4.48.64.21: the core at T > 1 (a prompt's chunk, and its sliding calls) in TWO PASSES with no stored logits, by
+// (K/V head, INK2_PQ queries), over a float32 or q8 ring, at Inkling 2 Mini's shape (head_dim 128, 3 heads a K/V head;
+// any other shape keeps the pair above). The pair runs one block per (query, head), each re-reading its K/V head's
+// keys and values for every key, and stores every logit; here a block's INK2_PR = INK2_PQ x 3 rows (query qi, head g
+// of the group: row 3 qi + g) share each K and V tile of INK2_PK keys, staged once into shared memory (a q8 key's
+// value (float)q * d exactly as ink2_kvq8_at computes it: (float)q by the 2^23 offset, times d). Every value and every
+// order of the pair is kept:
+// - k_ink2_attn_pmax[_q8] (pass 1): grid (query tiles, nkv, key splits of INK2_PS keys). Every admitted logit by
+//   k_ink2_attn_logits's expression: the serial fmaf over e ascending from 0, then s * scale + the bias of d < ext as
+//   ONE fmaf (written out, so no mul is left beside an add for the JIT to fuse or not); and each row's maximum over
+//   its split, pm[(i * nh + h) * ns + split]. The maximum is exact in any order, which is why it may be split and
+//   reduced in any order: fmaxf returns one of its operands (a NaN only if both are), so the same set of logits gives
+//   the same maximum whatever the order, up to the sign of a zero; and the sign of a zero maximum moves no value that
+//   uses it (x - (+0) and x - (-0) are x for x != 0, and expf of either zero is 1).
+// - k_ink2_attn_pcore[_q8] (pass 2): grid (query tiles, nkv). Each row's maximum over its sink and pass 1's partials
+//   (fmaxf, as above); then the block's key tiles ascending, from its first query's lo to its last query (one span of
+//   the ring: at most a window plus 15 keys, or the call's keys): the same logits again, e = expf(logit - max) (the
+//   pair's value), zero outside the row's range; each row's 32-key chunks counted from ITS OWN lo (the pair's
+//   r = key - lo), so a chunk may span two tiles: e is kept for three tiles (es4[t % 3]), and tile t - 1's chunks
+//   are summed while tile t's logits are computed. A chunk is summed by the pair's own tree: by the shuffles
+//   (__shfl_down from 16 across a warp, lane x holding the chunk's key x, zero past the row's last key), a warp's 6
+//   rows' trees interleaved; or, when every chunk a warp takes is a whole tile (a full layer's rows), by one lane a
+//   row in registers in the same tree (lane 0's value: t16[x] = e[x] + e[x + 16], then t8, t4, t2). The chunk's
+//   sum is added to the row's sum in ascending order; each
+//   (row, dimension)'s fmaf chain runs over the row's keys ascending, a key outside the row's range skipped (not
+//   added as a zero); one division by (sum + expf(sink - max)).
+// Bits: tests/test_inkling2_cuda.c (pc): the reference kernel against these, float32 and q8, full and sliding calls,
+// chunks across the window's start and every residue of a row's lo against a chunk and a tile; the CUDA gate's
+// ink2-prompt-core step, the rows with and without TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE=1 (the pair).
+// Each pass declares more shared memory than a launch gets by default: a device that will not give it (a 64 KB
+// card) runs the pair.
+#define INK2_PQ 16
+#define INK2_PK 32
+#define INK2_PR 48
+#define INK2_PS 2048
+#define INK2_PT 256
+struct ink2_pc_smem {
+    // pass 1 uses only the fields up to vs (INK2_PM_SMEM bytes)
+    float4 qs4[32][INK2_PR];           // q of row r, dimensions 4x .. 4x + 3
+    float4 ks4[32][INK2_PK + 1];       // the tile's K, key k, dimensions 4x .. 4x + 3 (pitch 33: conflict-free stores)
+    uint2 kraw[INK2_PK * 17];          // a q8 tile's K head slices as loaded (17 8-byte words a key)
+    float red[4][INK2_PR];
+    int pq[INK2_PQ], lq[INK2_PQ];
+    float vs[INK2_PK][132];            // the tile's V, key k, dimension d
+    float4 es4[3][INK2_PK / 4][INK2_PR];  // e of row r, keys 4x .. 4x + 3 of tile t (buffer t % 3): tile t - 1's are
+                                          // summed while tile t's are written, with tile t - 2's for a chunk from a
+                                          // row's own lo that spans two tiles
+    uint2 vraw[INK2_PK * 17];
+    float mx[INK2_PR], tot[INK2_PR];
+};
+// the host's INK2_PM_SMEM_HOST and INK2_PC_SMEM_HOST (src/cuda.c): pass 1 declares the fields before vs, pass 2 all
+static_assert(__builtin_offsetof(ink2_pc_smem, vs) == 46720, "pass 1's shared memory (INK2_PM_SMEM_HOST)");
+static_assert(sizeof(ink2_pc_smem) == 86784, "pass 2's shared memory (INK2_PC_SMEM_HOST)");
+
+// the words of tile jt's keys in registers: q8, a key's 136-byte head slice as 17 8-byte words (x = tid + 256 j, key
+// x / 17); float32, a key's 32 float4 (x = tid + 256 j, key x / 32)
+template <bool Q8> struct ink2_pc_words { uint2 w[Q8 ? 3 : 1]; float4 f[Q8 ? 1 : 4]; };
+template <bool Q8>
+__device__ __forceinline__ void ink2_pc_load(ink2_pc_words<Q8> &X, const float *rf, const unsigned char *r8, int jt,
+                                             int jlo, int jhi, int s0, int kh, const ink2_attn_args &a) {
+    const int tid = threadIdx.x;
+    if (Q8) {
+#pragma unroll
+        for (int j = 0; j < 3; j++) {
+            const int x = tid + INK2_PT * j, k = x / 17;
+            X.w[j] = make_uint2(0u, 0u);
+            if (x < INK2_PK * 17 && jt + k <= jhi) {
+                int row = s0 + (jt + k - jlo);
+                if (row >= a.R) row -= a.R;
+                X.w[j] = ((const uint2 *)(r8 + (ulong64)row * INK2_Q8_RB(a.C) + (ulong64)kh * 136))[x - k * 17];
+            }
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int x = tid + INK2_PT * j, k = x >> 5;
+            X.f[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (jt + k <= jhi) {
+                int row = s0 + (jt + k - jlo);
+                if (row >= a.R) row -= a.R;
+                X.f[j] = ((const float4 *)(rf + (ulong64)row * a.C + (ulong64)kh * 128))[x & 31];
+            }
+        }
+    }
+}
+// half (H) of a q8 key's block: values H * 16 .. H * 16 + 15 of the block (v[l] is value H * 16 + l)
+template <int A, int H>
+__device__ __forceinline__ void ink2_pc_dec16_a(const unsigned int *w9, float v[16]) {
+    enum { W0 = (A + 2 + H * 16) >> 2, W1 = (A + 2 + H * 16 + 15) >> 2 };
+    unsigned int kw[W1 - W0 + 1];
+#pragma unroll
+    for (int c = 0; c <= W1 - W0; c++) kw[c] = w9[W0 + c] ^ 0x80808080u;
+    const float dd = __half2float(__ushort_as_half((unsigned short)(w9[0] >> (A * 8))));
+#pragma unroll
+    for (int l = 0; l < 16; l++) {
+        const int B = A + 2 + H * 16 + l;   // byte B of the slice: 0x4B0000 | (q ^ 0x80), then less 2^23 + 128
+        v[l] = (__int_as_float(__byte_perm(kw[(B >> 2) - W0], 0x4B000000u, 0x7540 | (B & 3))) - 8388736.0f) * dd;
+    }
+}
+__device__ __forceinline__ void ink2_pc_dec16(const uint2 *raw, int k, int qb, int hh, float v[16]) {
+    const unsigned int *w9 = (const unsigned int *)raw + k * 34 + ((qb * 34) >> 2);
+    if (qb & 1) { if (hh) ink2_pc_dec16_a<2, 1>(w9, v); else ink2_pc_dec16_a<2, 0>(w9, v); }
+    else { if (hh) ink2_pc_dec16_a<0, 1>(w9, v); else ink2_pc_dec16_a<0, 0>(w9, v); }
+}
+// rows, ranges and q of the block's queries (rows of query qi: 3 qi + g, head kh * 3 + g)
+__device__ __forceinline__ void ink2_pc_rows(ink2_pc_smem &S, const float *q, const int *pos, int i0, int nq, int kh,
+                                             const ink2_attn_args &a) {
+    const int tid = threadIdx.x;
+    if (tid < INK2_PQ) {
+        const int p = tid < nq ? pos[i0 + tid] : -1;
+        S.pq[tid] = p;
+        S.lq[tid] = tid < nq ? (a.global ? 0 : (p - a.window + 1 > 0 ? p - a.window + 1 : 0)) : 0x7fffffff;
+    }
+    for (int x = tid; x < INK2_PQ * 96; x += INK2_PT) {   // query x / 96, head (x / 32) % 3, dimensions 4 (x % 32) ..
+        const int qi = x / 96, g = (x / 32) % 3, eq = x & 31;
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (qi < nq) v = ((const float4 *)(q + (ulong64)(i0 + qi) * a.Q + (ulong64)kh * 384))[g * 32 + eq];
+        S.qs4[eq][qi * 3 + g] = v;
+    }
+}
+// the tile's K into ks4, V into vs (q8: from kraw / vraw, thread t decodes half t / 128 of key t % 32's block
+// (t / 32) % 4; float32: the words as loaded)
+template <bool Q8>
+__device__ __forceinline__ void ink2_pc_stage_k(ink2_pc_smem &S, const ink2_pc_words<Q8> &X) {
+    const int tid = threadIdx.x;
+    if (Q8) {
+        const int k = tid & 31, qb = (tid >> 5) & 3, hh = tid >> 7;
+        float v[16];
+        ink2_pc_dec16(S.kraw, k, qb, hh, v);
+#pragma unroll
+        for (int u = 0; u < 4; u++) S.ks4[qb * 8 + hh * 4 + u][k] = make_float4(v[4 * u], v[4 * u + 1], v[4 * u + 2], v[4 * u + 3]);
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; j++) { const int x = tid + INK2_PT * j; S.ks4[x & 31][x >> 5] = X.f[j]; }
+    }
+}
+template <bool Q8>
+__device__ __forceinline__ void ink2_pc_stage_v(ink2_pc_smem &S, const ink2_pc_words<Q8> &X) {
+    const int tid = threadIdx.x;
+    if (Q8) {
+        const int k = tid & 31, qb = (tid >> 5) & 3, hh = tid >> 7;
+        float v[16];
+        ink2_pc_dec16(S.vraw, k, qb, hh, v);
+#pragma unroll
+        for (int u = 0; u < 4; u++)
+            *(float4 *)&S.vs[k][qb * 32 + hh * 16 + 4 * u] = make_float4(v[4 * u], v[4 * u + 1], v[4 * u + 2], v[4 * u + 3]);
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; j++) { const int x = tid + INK2_PT * j; *(float4 *)&S.vs[x >> 5][4 * (x & 31)] = X.f[j]; }
+    }
+}
+// the logits of the thread's 3 rows (query rg's heads) x 2 keys (2 kg, 2 kg + 1) of tile jt, each the pair's
+// expression; valid[kk]: key 2 kg + kk is in query rg's range
+__device__ __forceinline__ void ink2_pc_qk(const ink2_pc_smem &S, int rg, int kg, int jt, int kh, const float *rl,
+                                           int i0, int nq, float l[3][2], bool valid[2], const ink2_attn_args &a) {
+    float s[3][2];
+#pragma unroll
+    for (int r = 0; r < 3; r++) { s[r][0] = 0.0f; s[r][1] = 0.0f; }
+#pragma unroll 4
+    for (int eq = 0; eq < 32; eq++) {
+        const float4 k0 = S.ks4[eq][2 * kg], k1 = S.ks4[eq][2 * kg + 1];
+#pragma unroll
+        for (int r = 0; r < 3; r++) {
+            const float4 qv = S.qs4[eq][3 * rg + r];
+            s[r][0] = fmaf(qv.x, k0.x, s[r][0]); s[r][1] = fmaf(qv.x, k1.x, s[r][1]);
+            s[r][0] = fmaf(qv.y, k0.y, s[r][0]); s[r][1] = fmaf(qv.y, k1.y, s[r][1]);
+            s[r][0] = fmaf(qv.z, k0.z, s[r][0]); s[r][1] = fmaf(qv.z, k1.z, s[r][1]);
+            s[r][0] = fmaf(qv.w, k0.w, s[r][0]); s[r][1] = fmaf(qv.w, k1.w, s[r][1]);
+        }
+    }
+    const int p = S.pq[rg], lo = S.lq[rg];
+#pragma unroll
+    for (int kk = 0; kk < 2; kk++) {
+        const int j = jt + 2 * kg + kk, d = p - j;
+        valid[kk] = rg < nq && j >= lo && j <= p;
+#pragma unroll
+        for (int r = 0; r < 3; r++) {
+            float b = 0.0f;
+            if (valid[kk] && d < a.ext) b = rl[((ulong64)(i0 + rg) * a.nh + kh * 3 + r) * a.ext + d];
+            l[r][kk] = fmaf(s[r][kk], a.scale, b);   // the pair's s * scale + bias, as ONE fmaf, written out
+        }
+    }
+}
+
+template <bool Q8>
+__device__ __forceinline__ void ink2_pmax_body(const float *q, const float *kf, const unsigned char *k8, const float *rl,
+                                               const int *pos, float *pm, int T, int ns, const ink2_attn_args &a) {
+    extern __shared__ __align__(16) unsigned char pc_dyn[];
+    ink2_pc_smem &S = *(ink2_pc_smem *)pc_dyn;
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, kh = blockIdx.y, i0 = blockIdx.x * INK2_PQ;
+    const int nq = T - i0 < INK2_PQ ? T - i0 : INK2_PQ, split = blockIdx.z;
+    ink2_pc_rows(S, q, pos, i0, nq, kh, a);
+    __syncthreads();
+    const int jlo = S.lq[0], jhi = S.pq[nq - 1], s0 = jlo % a.R, nt = (jhi - jlo + INK2_PK) / INK2_PK;
+    const int t0 = split * (INK2_PS / INK2_PK), t1 = t0 + INK2_PS / INK2_PK < nt ? t0 + INK2_PS / INK2_PK : nt;
+    const int rg = (w >> 2) * 8 + (lane >> 2), kg = (w & 3) * 4 + (lane & 3);
+    float m[3] = { -INFINITY, -INFINITY, -INFINITY };
+    if (t0 < t1) {
+        ink2_pc_words<Q8> XK;
+        ink2_pc_load<Q8>(XK, kf, k8, jlo + t0 * INK2_PK, jlo, jhi, s0, kh, a);
+        if (Q8) {
+#pragma unroll
+            for (int j = 0; j < 3; j++) if (tid + INK2_PT * j < INK2_PK * 17) S.kraw[tid + INK2_PT * j] = XK.w[j];
+            __syncthreads();
+        }
+        ink2_pc_stage_k<Q8>(S, XK);
+        if (t0 + 1 < t1) ink2_pc_load<Q8>(XK, kf, k8, jlo + (t0 + 1) * INK2_PK, jlo, jhi, s0, kh, a);
+        __syncthreads();
+        for (int t = t0; t < t1; t++) {
+            const int jt = jlo + t * INK2_PK;
+            float l[3][2];
+            bool valid[2];
+            ink2_pc_qk(S, rg, kg, jt, kh, rl, i0, nq, l, valid, a);
+#pragma unroll
+            for (int kk = 0; kk < 2; kk++)
+                if (valid[kk])
+#pragma unroll
+                    for (int r = 0; r < 3; r++) m[r] = fmaxf(m[r], l[r][kk]);
+            if (Q8 && t + 1 < t1) {
+#pragma unroll
+                for (int j = 0; j < 3; j++) if (tid + INK2_PT * j < INK2_PK * 17) S.kraw[tid + INK2_PT * j] = XK.w[j];
+            }
+            __syncthreads();
+            if (t + 1 < t1) {
+                ink2_pc_stage_k<Q8>(S, XK);
+                if (t + 2 < t1) ink2_pc_load<Q8>(XK, kf, k8, jlo + (t + 2) * INK2_PK, jlo, jhi, s0, kh, a);
+            }
+            __syncthreads();
+        }
+    }
+    // each row's maximum over the split: the 16 threads of query rg (4 lanes of a warp, 4 warps), fmaxf (order-free)
+#pragma unroll
+    for (int r = 0; r < 3; r++) {
+        m[r] = fmaxf(m[r], __shfl_xor_sync(0xffffffffu, m[r], 1));
+        m[r] = fmaxf(m[r], __shfl_xor_sync(0xffffffffu, m[r], 2));
+        if ((lane & 3) == 0) S.red[w & 3][3 * rg + r] = m[r];
+    }
+    __syncthreads();
+    if (tid < 3 * nq) {
+        const float v = fmaxf(fmaxf(S.red[0][tid], S.red[1][tid]), fmaxf(S.red[2][tid], S.red[3][tid]));
+        pm[((ulong64)(i0 + tid / 3) * a.nh + kh * 3 + tid % 3) * ns + split] = v;
+    }
+}
+
+// the chunk trees of tile tt (jt its first key) for warp w's rows 6 w + rr: each pass sums the next completed chunk of
+// every row that has one, the 6 rows' trees interleaved (independent shuffle chains); a row's own tree and the order
+// of its sums are the pair's. ec: tile tt's e, ep: tile tt - 1's
+__device__ __forceinline__ void ink2_pc_trees(const float *ec, const float *ep, int jt, int w, int lane, int ncs[6],
+                                              const int prw[6], float &sum) {
+    const int tend = jt + INK2_PK - 1;
+    for (;;) {
+        bool take[6], any = false, whole = true;
+#pragma unroll
+        for (int rr = 0; rr < 6; rr++) {
+            take[rr] = ncs[rr] <= prw[rr] && (ncs[rr] + 31 <= tend || prw[rr] <= tend);
+            any |= take[rr];
+            whole &= !take[rr] || (ncs[rr] == jt && prw[rr] >= tend);
+        }
+        if (!any) break;
+        if (whole) {
+            // every chunk taken is this tile's 32 keys whole (a full layer's rows): lane rr < 6 forms row 6 w + rr's
+            // tree in registers from 8 float4, the same tree the shuffles form (lane 0's value of __shfl_down from 16)
+            if (lane < 6) {
+                bool tk = false;
+#pragma unroll
+                for (int rr = 0; rr < 6; rr++) tk |= rr == lane && take[rr];
+                if (tk) {
+                    const int row = 6 * w + lane;
+                    float e[32];
+#pragma unroll
+                    for (int u = 0; u < 8; u++) {
+                        const float4 v = ((const float4 *)ec)[u * INK2_PR + row];
+                        e[4 * u] = v.x; e[4 * u + 1] = v.y; e[4 * u + 2] = v.z; e[4 * u + 3] = v.w;
+                    }
+                    float t16[16], t8[8], t4[4], t2[2];
+#pragma unroll
+                    for (int x = 0; x < 16; x++) t16[x] = e[x] + e[x + 16];
+#pragma unroll
+                    for (int x = 0; x < 8; x++) t8[x] = t16[x] + t16[x + 8];
+#pragma unroll
+                    for (int x = 0; x < 4; x++) t4[x] = t8[x] + t8[x + 4];
+#pragma unroll
+                    for (int x = 0; x < 2; x++) t2[x] = t4[x] + t4[x + 2];
+                    sum += t2[0] + t2[1];
+                }
+            }
+#pragma unroll
+            for (int rr = 0; rr < 6; rr++) if (take[rr]) ncs[rr] += 32;
+            continue;
+        }
+        float cs[6];
+#pragma unroll
+        for (int rr = 0; rr < 6; rr++) {
+            const int row = 6 * w + rr, key = ncs[rr] + lane, o = key - jt;
+            cs[rr] = !take[rr] || key > prw[rr] ? 0.0f
+                     : o >= 0 ? ec[((o >> 2) * INK2_PR + row) * 4 + (o & 3)]
+                              : ep[(((o + INK2_PK) >> 2) * INK2_PR + row) * 4 + ((o + INK2_PK) & 3)];
+        }
+#pragma unroll
+        for (int of = 16; of > 0; of >>= 1)
+#pragma unroll
+            for (int rr = 0; rr < 6; rr++) cs[rr] += __shfl_down_sync(0xffffffffu, cs[rr], of);
+#pragma unroll
+        for (int rr = 0; rr < 6; rr++) {
+            const float c0 = __shfl_sync(0xffffffffu, cs[rr], 0);
+            if (take[rr]) {
+                if (lane == rr) sum += c0;
+                ncs[rr] += 32;
+            }
+        }
+    }
+}
+
+template <bool Q8>
+__device__ __forceinline__ void ink2_pcore_body(const float *q, const float *kf, const unsigned char *k8, const float *vf,
+                                                const unsigned char *v8, const float *rl, const float *sk,
+                                                const int *pos, const float *pm, float *att, int T, int ns,
+                                                const ink2_attn_args &a) {
+    extern __shared__ __align__(16) unsigned char pc_dyn[];
+    ink2_pc_smem &S = *(ink2_pc_smem *)pc_dyn;
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, kh = blockIdx.y, i0 = blockIdx.x * INK2_PQ;
+    const int nq = T - i0 < INK2_PQ ? T - i0 : INK2_PQ;
+    ink2_pc_rows(S, q, pos, i0, nq, kh, a);
+    // the maximum over the sink and pass 1's partials (fmaxf: order-free, as there)
+    if (tid < 3 * nq) {
+        const ulong64 ih = (ulong64)(i0 + tid / 3) * a.nh + kh * 3 + tid % 3;
+        float m = sk[ih];
+        for (int s = 0; s < ns; s++) m = fmaxf(m, pm[ih * ns + s]);
+        S.mx[tid] = m;
+    }
+    __syncthreads();
+    const int jlo = S.lq[0], jhi = S.pq[nq - 1], s0 = jlo % a.R, nt = (jhi - jlo + INK2_PK) / INK2_PK;
+    const int lo_max = S.lq[nq - 1], p_min = S.pq[0];
+    // QK: query rg (its 3 rows), keys 2 kg, 2 kg + 1; PV: rows 6 r6 .. + 5 (queries 2 r6, 2 r6 + 1), dimensions 4 dg ..
+    const int rg = (w >> 2) * 8 + (lane >> 2), kg = (w & 3) * 4 + (lane & 3);
+    const int r6 = lane >> 2, dg = w * 4 + (lane & 3);
+    float mxr[3];
+#pragma unroll
+    for (int r = 0; r < 3; r++) mxr[r] = S.mx[3 * rg + r];
+    float acc[6][4];
+#pragma unroll
+    for (int r = 0; r < 6; r++) for (int d = 0; d < 4; d++) acc[r][d] = 0.0f;
+    // the sums: warp w's rows 6 w + rr (rr < 6), each chunk by the pair's shuffle tree across the warp; lane rr holds
+    // row 6 w + rr's sum; ncs: the start of the row's next chunk (from its own lo), p: its last key
+    float sum = 0.0f;
+    int ncs[6], prw[6];
+#pragma unroll
+    for (int rr = 0; rr < 6; rr++) {
+        const int qi = (6 * w + rr) / 3;
+        ncs[rr] = qi < nq ? S.lq[qi] : 0x7fffffff;
+        prw[rr] = qi < nq ? S.pq[qi] : -1;
+    }
+    // the prologue: K of tile 0 staged; V of tile 0 in shared (q8: raw) or registers (float32); K of tile 1 loading
+    ink2_pc_words<Q8> XK, XV;
+    ink2_pc_load<Q8>(XK, kf, k8, jlo, jlo, jhi, s0, kh, a);
+    if (Q8) {
+#pragma unroll
+        for (int j = 0; j < 3; j++) if (tid + INK2_PT * j < INK2_PK * 17) S.kraw[tid + INK2_PT * j] = XK.w[j];
+        __syncthreads();
+    }
+    ink2_pc_stage_k<Q8>(S, XK);
+    ink2_pc_load<Q8>(XV, vf, v8, jlo, jlo, jhi, s0, kh, a);
+    if (Q8) {
+#pragma unroll
+        for (int j = 0; j < 3; j++) if (tid + INK2_PT * j < INK2_PK * 17) S.vraw[tid + INK2_PT * j] = XV.w[j];
+    }
+    if (nt > 1) ink2_pc_load<Q8>(XK, kf, k8, jlo + INK2_PK, jlo, jhi, s0, kh, a);
+    __syncthreads();
+    for (int t = 0; t < nt; t++) {
+        const int jt = jlo + t * INK2_PK, cb = t % 3;
+        // A: the tile's logits and e (zero outside the row's range) into es4[cb]; V of this tile staged (q8: decoded
+        // from vraw; float32: from the registers); K of the next tile's words to kraw (q8); V of the next tile loading
+        {
+            float l[3][2];
+            bool valid[2];
+            ink2_pc_qk(S, rg, kg, jt, kh, rl, i0, nq, l, valid, a);
+#pragma unroll
+            for (int r = 0; r < 3; r++) {
+                const float e0 = valid[0] ? expf(l[r][0] - mxr[r]) : 0.0f;
+                const float e1 = valid[1] ? expf(l[r][1] - mxr[r]) : 0.0f;
+                *(float2 *)((float *)&S.es4[cb][kg >> 1][3 * rg + r] + 2 * (kg & 1)) = make_float2(e0, e1);
+            }
+            // tile t - 1's chunks, beside this tile's logits (its e and tile t - 2's are not written in this phase)
+            if (t > 0)
+                ink2_pc_trees((const float *)&S.es4[(t + 2) % 3][0][0], (const float *)&S.es4[(t + 1) % 3][0][0],
+                              jt - INK2_PK, w, lane, ncs, prw, sum);
+            ink2_pc_stage_v<Q8>(S, XV);
+            if (Q8 && t + 1 < nt) {
+#pragma unroll
+                for (int j = 0; j < 3; j++) if (tid + INK2_PT * j < INK2_PK * 17) S.kraw[tid + INK2_PT * j] = XK.w[j];
+            }
+            if (t + 1 < nt) ink2_pc_load<Q8>(XV, vf, v8, jt + INK2_PK, jlo, jhi, s0, kh, a);
+        }
+        __syncthreads();
+        // C: the warp's rows' completed chunks summed; the chains over the tile's keys ascending (a key outside a
+        // row's range skipped); K of the next tile staged; V of the next tile's words to vraw (q8); K two ahead loading
+        {
+            const bool full = jt >= lo_max && jt + INK2_PK - 1 <= p_min;
+            int qa_lo = 0, qa_hi = -1, qb_lo = 0, qb_hi = -1;
+            if (!full) {
+                if (2 * r6 < nq) { qa_lo = S.lq[2 * r6]; qa_hi = S.pq[2 * r6]; }
+                if (2 * r6 + 1 < nq) { qb_lo = S.lq[2 * r6 + 1]; qb_hi = S.pq[2 * r6 + 1]; }
+            }
+#pragma unroll 2
+            for (int kq = 0; kq < INK2_PK / 4; kq++) {
+                float4 e4[6], v4[4];
+#pragma unroll
+                for (int r = 0; r < 6; r++) e4[r] = S.es4[cb][kq][6 * r6 + r];
+#pragma unroll
+                for (int u = 0; u < 4; u++) v4[u] = *(const float4 *)&S.vs[4 * kq + u][4 * dg];
+#pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    const int key = jt + 4 * kq + u;
+                    const bool va = full || (key >= qa_lo && key <= qa_hi), vb = full || (key >= qb_lo && key <= qb_hi);
+                    const float vv[4] = { v4[u].x, v4[u].y, v4[u].z, v4[u].w };
+#pragma unroll
+                    for (int r = 0; r < 6; r++) {
+                        const float ev = u == 0 ? e4[r].x : u == 1 ? e4[r].y : u == 2 ? e4[r].z : e4[r].w;
+                        if (r < 3 ? va : vb)
+#pragma unroll
+                            for (int d = 0; d < 4; d++) acc[r][d] = fmaf(ev, vv[d], acc[r][d]);
+                    }
+                }
+            }
+        }
+        if (t + 1 < nt) {
+            ink2_pc_stage_k<Q8>(S, XK);
+            if (Q8) {
+#pragma unroll
+                for (int j = 0; j < 3; j++) if (tid + INK2_PT * j < INK2_PK * 17) S.vraw[tid + INK2_PT * j] = XV.w[j];
+            }
+            if (t + 2 < nt) ink2_pc_load<Q8>(XK, kf, k8, jt + 2 * INK2_PK, jlo, jhi, s0, kh, a);
+        }
+        __syncthreads();
+    }
+    // the last tile's chunks
+    if (nt > 0)
+        ink2_pc_trees((const float *)&S.es4[(nt - 1) % 3][0][0], (const float *)&S.es4[(nt + 1) % 3][0][0],
+                      jlo + (nt - 1) * INK2_PK, w, lane, ncs, prw, sum);
+    if (lane < 6) {
+        const int row = 6 * w + lane;
+        if (row < 3 * nq) S.tot[row] = sum + expf(sk[(ulong64)(i0 + row / 3) * a.nh + kh * 3 + row % 3] - S.mx[row]);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int r = 0; r < 6; r++) {
+        const int row = 6 * r6 + r, qi = row / 3, g = row % 3;
+        if (qi < nq) {
+            float4 o;
+            o.x = acc[r][0] / S.tot[row]; o.y = acc[r][1] / S.tot[row]; o.z = acc[r][2] / S.tot[row]; o.w = acc[r][3] / S.tot[row];
+            *(float4 *)(att + (ulong64)(i0 + qi) * a.Q + (ulong64)(kh * 3 + g) * 128 + 4 * dg) = o;
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(INK2_PT, 2) k_ink2_attn_pmax_q8(const float *q, const unsigned char *kr,
+        const float *rl, const int *pos, float *pm, int T, int ns, ink2_attn_args a) {
+    ink2_pmax_body<true>(q, NULL, kr, rl, pos, pm, T, ns, a);
+}
+extern "C" __global__ void __launch_bounds__(INK2_PT, 2) k_ink2_attn_pmax(const float *q, const float *kr,
+        const float *rl, const int *pos, float *pm, int T, int ns, ink2_attn_args a) {
+    ink2_pmax_body<false>(q, kr, NULL, rl, pos, pm, T, ns, a);
+}
+extern "C" __global__ void __launch_bounds__(INK2_PT, 1) k_ink2_attn_pcore_q8(const float *q, const unsigned char *kr,
+        const unsigned char *vr, const float *rl, const float *sk, const int *pos, const float *pm, float *att, int T,
+        int ns, ink2_attn_args a) {
+    ink2_pcore_body<true>(q, NULL, kr, NULL, vr, rl, sk, pos, pm, att, T, ns, a);
+}
+extern "C" __global__ void __launch_bounds__(INK2_PT, 1) k_ink2_attn_pcore(const float *q, const float *kr,
+        const float *vr, const float *rl, const float *sk, const int *pos, const float *pm, float *att, int T, int ns,
+        ink2_attn_args a) {
+    ink2_pcore_body<false>(q, kr, NULL, vr, NULL, rl, sk, pos, pm, att, T, ns, a);
+}
