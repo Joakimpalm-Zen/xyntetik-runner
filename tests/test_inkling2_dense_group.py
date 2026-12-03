@@ -26,10 +26,13 @@ def test_dense_group_matches_solo(runner_bin, tmp_path, kv):
         assert result.returncode == 0, result.stderr[-2500:]
         return result, rows
 
-    grouped, grouped_rows = run("grouped", {})
+    grouped, grouped_rows = run("grouped", {"RUNNER_INKLING2_CUDA_DENSE_GROUP": "1"})
     if b"the weights on CUDA" not in grouped.stderr:
         pytest.skip("CUDA device unavailable for grouped attention products")
-    solo, solo_rows = run("solo", {"RUNNER_INKLING2_CUDA_TEST_NO_DENSE_GROUP": "1"})
+    solo, solo_rows = run("solo", {})
+    notice = b"RUNNER_INKLING2_CUDA_DENSE_GROUP=1: grouping independent decode projections"
+    assert notice in grouped.stderr
+    assert notice not in solo.stderr
     pattern = rb"attention dense applications (\d+), grouped (\d+), launches (\d+)"
     counts = [re.findall(pattern, result.stderr) for result in (grouped, solo)]
     assert all(len(entry) == 1 for entry in counts), (grouped.stderr, solo.stderr)

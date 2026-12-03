@@ -1220,7 +1220,7 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
                *atv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE"),   // read when the handle binds
                *dcv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE"),   // R4.48.64.20: the same
                *dwv = getenv("RUNNER_INKLING2_CUDA_DECODE_WIDE"),  // R4.48.64.22.7: the same
-               *dgv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_DENSE_GROUP");
+               *dgv = getenv("RUNNER_INKLING2_CUDA_DENSE_GROUP");
     char key[1280];
     snprintf(key, sizeof key, "%s|%llu|%llu|%lld|moe %d|%s|c %d|b %d|slots %d|pf %s|ne %s|cap %s|na %s|nb %s|st %d|pd %d|pt %d|ph %s|pp %s|at %s|dc %s|dw %s|dg %s",
              m->path, (unsigned long long)fsize, (unsigned long long)fino, (long long)fmt, p->cpu_moe ? 1 : 0, dev,

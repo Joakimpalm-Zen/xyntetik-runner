@@ -216,7 +216,7 @@ prove that a missing factor, declined path or device failure is detected.
 | `RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE=1` | Keep the attention logits' per-key kernels at T > 1 instead of the query tiles (the tiles' bits are the per-key kernels'). |
 | `RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE=1` | Keep the per-(query, head) attention pair at one query (decode) instead of the core by K/V head (the latter's bits are the pair's). |
 | `RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1` | Keep the non-resident prompt rather than the resident prompt (independent of `TEST_STEP`). |
-| `RUNNER_INKLING2_CUDA_TEST_NO_DENSE_GROUP=1` | Use separate launches for the five independent dense products in per-op decode. |
+| `RUNNER_INKLING2_CUDA_DENSE_GROUP=1` | Group five independent dense products in one launch during per-op decode. Default off pending Windows CUDA verification. |
 | `RUNNER_INKLING2_CUDA_TEST_LOGITS_G` | Retired. The prompt's attention stores no logits at two or more queries, and the stored logits are the one-query floor. Setting it prints a note once. |
 | `RUNNER_INKLING2_CUDA_TEST_DENSE_COUNTS=1` | Print per-op singleton application and dense launch counts at teardown. |
 | `RUNNER_INKLING2_CUDA_TEST_PROMPT_T` | Cap the resident prompt's program width (at least 4), so a chunk runs in pieces. |

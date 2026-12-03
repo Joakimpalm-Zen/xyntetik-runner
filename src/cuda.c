@@ -13204,7 +13204,7 @@ struct gpu_ink2 {
     bool attn_pcore_off;
     CUdeviceptr apm; size_t apm_cap;
     CUfunction f_dense_group;
-    bool dense_group_off;
+    bool dense_group;
     long n_dense_apps, n_grouped_apps;
     unsigned char *hq; size_t hq_cap;   // R4.48.8.5: a chunk's K or V as q8 rows on the host (gpu_ink2_attn)
     CUdeviceptr aq, arl, ask, apos, aatt, alg;
@@ -13360,8 +13360,10 @@ gpu_ink2 *gpu_ink2_bind(void) {
     }
     if (cu.ModuleGetFunction(&h->f_attn_ref_q8, h->mod, "k_ink2_attn_ref_q8") != 0) h->f_attn_ref_q8 = NULL;
     if (cu.ModuleGetFunction(&h->f_dense_group, h->mod, "k_ink2_dense_group") != 0) h->f_dense_group = NULL;
-    const char *no_dense_group = getenv("RUNNER_INKLING2_CUDA_TEST_NO_DENSE_GROUP");
-    h->dense_group_off = no_dense_group && !strcmp(no_dense_group, "1");
+    const char *dense_group = getenv("RUNNER_INKLING2_CUDA_DENSE_GROUP");
+    h->dense_group = h->f_dense_group && dense_group && !strcmp(dense_group, "1");
+    if (h->dense_group)
+        fprintf(stderr, "inkling2 cuda: RUNNER_INKLING2_CUDA_DENSE_GROUP=1: grouping independent decode projections\n");
     if (cu.ModuleGetFunction(&h->f_kvst_q8, h->mod, "k_ink2_kv_store_q8") != 0) h->f_kvst_q8 = NULL;
     if (cu.ModuleGetFunction(&h->f_attn_ref, h->mod, "k_ink2_attn_ref") != 0) h->f_attn_ref = NULL;
     static const struct { size_t off; const char *name; } gl[] = {
@@ -14922,7 +14924,7 @@ bool gpu_ink2_test_dense_group(gpu_ink2 *h, const int *views, const int *types, 
 static bool ink2_block_dense_group(gpu_ink2 *h, const gpu_ink2_block *b, int H, int Q, int C, int rel,
                                   CUdeviceptr xq, CUdeviceptr xk, CUdeviceptr xv, bool *grouped) {
     *grouped = false;
-    if (!h->f_dense_group || h->dense_group_off || h->mv_ref || h->blin_cap < 2 * sizeof(float) * (size_t)C)
+    if (!h->dense_group || h->mv_ref || h->blin_cap < 2 * sizeof(float) * (size_t)C)
         return true;
     const int roles[] = { GI2_Q, GI2_K, GI2_V, GI2_R, GI2_G };
     const int widths[] = { Q, C, C, rel, Q };
