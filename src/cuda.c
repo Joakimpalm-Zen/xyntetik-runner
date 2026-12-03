@@ -13134,6 +13134,12 @@ struct gpu_ink2 {
     // R4.48.39 stage 2: a dense product's decode GEMV (k_gemv_*) and its width-classed twins (k_gemvb_*_x4 / x8 / x16,
     // every column the GEMV's bits), for the types that have them; the expert stacks keep mv / mvseg
     CUfunction mvd[KT_N], mvdb[3][KT_N];
+    // R4.48.64.22.5: Q6_K's 16-column twin ROW-BLOCKED (k_gemvb_q6_K_rb4: 4 rows a warp, every column of a product in one
+    // launch, each column the GEMV's bits), which a dense Q6_K product takes under RUNNER_INKLING2_CUDA_DENSE_RB=1
+    // (default off until its checks pass)
+    CUfunction mvdb_rb_q6k;
+    bool dense_rb;
+    long n_dense_rb;   // TEST-ONLY count of its dispatches (gpu_ink2_test_dense_rb)
     // R4.48.39 stage 2, experts (1): a SCALED stack's segmented kernel (the factors esc) where its type has one apart
     // from mvseg (IQ3_XXS); NVFP4's mvseg takes the factors itself
     CUfunction mvseg_s[KT_N];
@@ -13244,6 +13250,12 @@ gpu_ink2 *gpu_ink2_bind(void) {
                          cu.ModuleGetFunction(&h->mvdb[1][ty], h->mod, dg[k].x8) == 0 &&
                          cu.ModuleGetFunction(&h->mvdb[2][ty], h->mod, dg[k].x16) == 0;
         if (!all) h->mvd[ty] = h->mvdb[0][ty] = h->mvdb[1][ty] = h->mvdb[2][ty] = NULL;
+    }
+    if (!h->mvdb[2][T_Q6_K] || cu.ModuleGetFunction(&h->mvdb_rb_q6k, h->mod, "k_gemvb_q6_K_rb4") != 0) h->mvdb_rb_q6k = NULL;
+    {
+        const char *rb_ = getenv("RUNNER_INKLING2_CUDA_DENSE_RB");
+        h->dense_rb = rb_ && !strcmp(rb_, "1") && h->mvdb_rb_q6k;
+        if (h->dense_rb) fprintf(stderr, "inkling2 cuda: dense Q6_K products row-blocked (RUNNER_INKLING2_CUDA_DENSE_RB=1)\n");
     }
     // D2: the segmented twins of the same five, for the expert body's fused launches
     static const struct { int type; const char *name; } ms[] = {
@@ -13410,6 +13422,16 @@ static void ink2_scratch_free(CUdeviceptr *d, int n) {
 static bool ink2_mv_dense(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_off, int n_in, int n_out, int n,
                           CUdeviceptr x, int xs, CUdeviceptr y) {
     bool ok = true;
+    // R4.48.64.22.5: under the switch a dense Q6_K product of two or more columns is ONE launch of the row-blocked twin
+    // (16 columns a block over grid.y, 4 rows a warp, 8 warps a block); each column is the GEMV's bits as below
+    if (n >= 2 && !h->mv_ref && type == T_Q6_K && h->dense_rb && (n + 15) / 16 <= 65535) {
+        h->n_mvb++;
+        h->n_dense_rb++;
+        mv_args a = { n_in, n_out, w_off, 0, n, xs, n_out };
+        void *p[] = { &w, &x, &y, &a, &x };
+        return cu.LaunchKernel(h->mvdb_rb_q6k, ((unsigned)n_out + 31) / 32, (unsigned)((n + 15) / 16), 1, 256, 1, 1, 0,
+                               NULL, p, NULL) == 0;
+    }
     if (n >= 2 && !h->mv_ref) {
         h->n_mvb++;
         const bool kq = type == T_Q4_K || type == T_Q5_K || type == T_Q6_K;
@@ -13839,6 +13861,14 @@ void gpu_ink2_test_mv_ref(gpu_ink2 *h, int on) {
     pthread_mutex_lock(&h->mu);
     h->mv_ref = on;
     pthread_mutex_unlock(&h->mu);
+}
+long gpu_ink2_test_dense_rb(gpu_ink2 *h, int on) {
+    if (!h || !h->mvdb_rb_q6k) return -1;
+    pthread_mutex_lock(&h->mu);
+    if (on >= 0) h->dense_rb = on != 0;
+    const long n = h->n_dense_rb;
+    pthread_mutex_unlock(&h->mu);
+    return n;
 }
 // TEST-ONLY (gpu.h, D1d.3a): the device-routed expert body on its bounded launches (on) or its sized ones (off, the
 // default), and the sized body's count readbacks so far
