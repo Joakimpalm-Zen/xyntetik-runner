@@ -43,7 +43,7 @@ def _fit(runner_bin, model, batch, *, ctx=CTX, **extra):
     if "CUDA route:" not in out:
         pytest.skip("no CUDA device here: the device fit is a CUDA host's")
     terms = {}
-    for k in ("dev weights", "dev buffers", "dev logits", "dev small", "dev slots", "dev kept", "non-weight"):
+    for k in ("dev weights", "dev buffers", "dev small", "dev slots", "dev kept", "non-weight"):
         m = re.search(re.escape(k) + r"\s+[0-9.]+ GiB \((\d+) bytes", out)
         assert m, (k, out)
         terms[k] = int(m.group(1))
@@ -140,16 +140,14 @@ def test_the_session_image_after_a_resident_prompt_is_todays(runner_bin, tiny, t
     assert parts["on"][2] == parts["off"][2], (len(parts["on"][2]), len(parts["off"][2]))
 
 
-def test_logits_rung_uses_only_spare_after_prompt(runner_bin, tmp_path):
+def test_the_retired_logits_rung_moves_no_term_of_the_fit(runner_bin, tmp_path):
+    """R4.48.64.21: the logits rung of R4.48.64.19 is retired (the two-pass prompt core stores no logits at two or more
+    queries). At a long context the fit has no logits term beside the buffers, and its retired switch moves nothing."""
     ctx = 65536
     tiny = _write(tmp_path / "long-context.gguf", _kvs(ctx=ctx), _tensors())
-    floor, out = _fit(runner_bin, tiny, 256, ctx=ctx, RUNNER_INKLING2_CUDA_TEST_LOGITS_G="0")
-    assert floor["whole"] and floor["prompt"], out
-    grown, out = _fit(runner_bin, tiny, 256, ctx=ctx)
-    assert grown["whole"] and grown["dev logits"] > floor["dev logits"], out
-    assert grown["non-weight"] - floor["non-weight"] == grown["dev logits"] - floor["dev logits"], out
-    for term in ("dev weights", "dev buffers", "dev small", "dev slots", "dev kept", "prompt"):
-        assert grown[term] == floor[term], (term, grown, floor)
-    cap = floor["dev weights"] + floor["dev small"] + floor["dev slots"] + floor["dev kept"] + floor["prompt"][0]
-    limited, out = _fit(runner_bin, tiny, 256, ctx=ctx, RUNNER_INKLING2_CUDA_TEST_FREE=str(cap))
-    assert limited == floor, out
+    plain, out = _fit(runner_bin, tiny, 256, ctx=ctx)
+    assert plain["whole"] and plain["prompt"] and "dev logits" not in out, out
+    for g in ("0", "64"):
+        retired, out_g = _fit(runner_bin, tiny, 256, ctx=ctx, RUNNER_INKLING2_CUDA_TEST_LOGITS_G=g)
+        for term in ("dev weights", "dev buffers", "dev small", "dev slots", "dev kept", "non-weight", "prompt", "whole"):
+            assert retired[term] == plain[term], (g, term, retired, plain)

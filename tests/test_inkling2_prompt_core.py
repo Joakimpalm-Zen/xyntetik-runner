@@ -72,3 +72,27 @@ def test_the_prompt_core_keeps_the_pairs_rows(runner_bin, tiny, tmp_path, kv, ba
     assert len(rows_new) >= 320 * 264 * 4, len(rows_new)
     assert rows_new == rows_old, f"the rows differ (kv {kv}, -b {batch})"
     assert new.stdout == old.stdout
+
+
+def _stderr(runner_bin, model, extra):
+    r = subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "auto", "-c", "512", "-b", "8", "--kv", "q8",
+                        "-t", "2", "-p", PROMPT[:40], "-n", "1", "--temp", "0", "--no-tray"],
+                       capture_output=True, encoding="utf-8", errors="replace", timeout=600, env=_env(extra))
+    assert r.returncode == 0, r.stderr[-2000:]
+    return r.stderr
+
+
+def test_the_fallback_names_its_reason_and_the_retired_rung_switch_says_so_once(runner_bin, tiny, tmp_path):
+    """With the logits rung retired, a load that will not take the two-pass core at two or more queries says why in
+    one line, and RUNNER_INKLING2_CUDA_TEST_LOGITS_G (the rung's switch) prints its retirement note once."""
+    plain = _stderr(runner_bin, tiny, {"RUNNER_INKLING2_CUDA_TEST_LOGITS_G": "64"})
+    if "inkling2_loop: the weights on CUDA" not in plain:
+        pytest.skip("no CUDA device here: the prompt's attention in two passes is a CUDA host's")
+    assert plain.count("RUNNER_INKLING2_CUDA_TEST_LOGITS_G retired") == 1, plain
+    assert "not the two-pass core" not in plain, plain
+    off = _stderr(runner_bin, tiny, {"RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE": "1"})
+    assert off.count("not the two-pass core (TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE=1)") == 1, off
+    # the tiny file at its own shape (head_dim 32, 2 heads on 1 K/V head): the pair, for the shape
+    other = inkling2_tiny._write(tmp_path / "tiny-hd32.gguf", inkling2_tiny._kvs(ctx=512), inkling2_tiny._tensors())
+    shape = _stderr(runner_bin, other, {})
+    assert shape.count("not the two-pass core (this file's attention is not head_dim 128 with 3 heads a K/V head)") == 1, shape

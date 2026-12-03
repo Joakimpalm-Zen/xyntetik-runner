@@ -907,10 +907,11 @@ size_t     gpu_ink2_kv_post_bytes(const gpu_ink2_kv *kv);
 bool       gpu_ink2_attn_ok(const gpu_ink2 *h);
 // (nk_max: the most keys a query admits, -c: the stored logits' buffer, at most 16 MiB, is reserved with the rest)
 bool       gpu_ink2_reserve_attn(gpu_ink2 *h, int T, int Q, int nh, int ext, int nk_max);
+// R4.48.64.21: NULL when a prompt chunk's attention (head_dim 128, 3 heads a K/V head) takes the two-pass core on this
+// handle, else why not (the card refused its kernels' shared memory, or the TEST-ONLY switch)
+const char *gpu_ink2_prompt_core_why(gpu_ink2 *h);
 // TEST-ONLY: on (1), the core runs the former single kernel k_ink2_attn_ref, the reference the production pair must
 // equal byte for byte; off (0) the production pair
-size_t     gpu_ink2_attn_logits_bytes(gpu_ink2 *h);
-bool       gpu_ink2_reserve_attn_logits(gpu_ink2 *h, size_t bytes);
 void       gpu_ink2_test_attn_ref(gpu_ink2 *h, int on);
 // step 2b: gpu_ink2_attn_block's ten buffers allocated now for a chunk of T (H the hidden width, C a layer's K/V row
 // width, R its dynamic taps nkv x K, nhdr its relative states nh x dr, Q its query width: each the largest layer's),
