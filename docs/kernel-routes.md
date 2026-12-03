@@ -420,10 +420,14 @@ Around the matvec:
     selective-q6_k-expnvfp4-mix file) only the selective mix has Q6_K
     attention and takes it with the switch on; UD-Q8_K_XL's attention is BF16
     and UD-Q4_K_XL's is Q8_0. On a 16 GB card with the selective mix at
-    context 80,896 (the largest it holds whole there; q8 ring, chunks of 256),
-    the dense products take 184 against 272 ms a chunk, the prompt reads 175.1
+    context 80,896 (the largest it holds whole there: at 81,152 one expert
+    stack goes to the host; q8 ring, chunks of 256), the prompt reads 175.1
     against 165.0 tokens a second at a 512 fill and 162.1 against 157.2 at a
-    32K fill, and decode is unchanged. Gate: `test-inkling2-cuda` (drb), every
+    32K fill, and decode is unchanged. At the 32K fill the dense products take
+    184 against 272 ms a chunk, measured with a profiler at context 73,216,
+    where every weight stays on the device and the prompt takes the same route
+    as at 80,896; at 80,896 the profiler's own memory moves one expert stack to
+    the host. Gate: `test-inkling2-cuda` (drb), every
     value against the per-column launches at 1 to 257 columns, with the kernel
     on and off.
   - Gates, on a CUDA host: `test-inkling2-cuda` (n) (the core cases against the
