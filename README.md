@@ -74,9 +74,9 @@ It takes about a minute to try: [quick start](#quick-start).
   <a href="docs/community-results.md">Community results</a>
 </p>
 
-> **Published release: 1.23.0.** The [latest release](https://github.com/Joakimpalm-Zen/xyntetik-runner/releases/latest) extends Inkling 2 Mini's opt-in CUDA route (`RUNNER_INKLING2_CUDA=1`) to community quantization types and to files that do not fit a card whole, speeds up OLMo 2/3 and Gemma 4/Granite serving, extends the quantizer, and adds a Linux desktop tray (`runner --tray`). On the Inkling route, more dense and expert-stack types run on the device, a prompt's whole forward runs there, an 8-bit K/V cache (`--kv q8`) is added on CPU and CUDA, a file that does not fit whole moves expert stacks to the host one at a time, where it used to keep them all there, and Linux keeps 256 MiB of the card free, down from 512 MiB (Windows stays at 512 MiB; on Linux, nothing more is allocated on the card after load). Limits on Inkling 2 Mini: the CPU remains the default route, `--kv q8` on CUDA is held to a tolerance of the CPU's q8 and not to the same tokens, `inkling2_loop` has no Metal backend, a file placed with any expert stack on the host runs neither the resident decode step nor the resident prompt, and neither validated Inkling 2 Mini file fits a 16 GB card whole. For dense models, OLMo 2/3 `Q4_K`, `Q5_K` and `Q6_K` now take CUDA tensor-core prefill by default (prefill output moves within the measured tolerance, not bit for bit), OLMo decode is faster with bit-identical output, the Gemma 4, Muse Glimmer and Granite output head runs on the CPU thread pool on GCC builds (the Linux and Windows releases) with unchanged output, large-vocabulary sampling stalls are removed, and Linux loads prefault cached weight pages by default (`RUNNER_POPULATE=cached`). Also in this release: `IQ3_XXS` and two-level `NVFP4` writers in the quantizer, a repair for ordinary tokens that some BPE files type as control tokens (`RUNNER_TOK_REPAIR=0` keeps the file's types), Gemma 4 E-series CPU prompts that no longer depend on the batch width (passes of 1 to 7 rows change bits once), and five opt-in route switches retired or narrowed. Replay guarantees follow [docs/determinism-scope.md](docs/determinism-scope.md) (T1, same binary on the same system libraries). The [CHANGELOG](CHANGELOG.md) lists every change, measured figure, and limit.
+> **Published release: 1.24.0.** This release makes long-context prompt and decode faster on Inkling 2 Mini's opt-in CUDA route (`RUNNER_INKLING2_CUDA=1`). The two-pass prompt core and the one-query decode core preserve the previous arithmetic. Row-blocked dense prompt products, a wider q8 decode core, grouped decode projections and merged decode uploads now run by default where supported. The CPU remains the default backend for Inkling 2 Mini. CUDA still needs enough device memory for whole placement, and CPU and CUDA logits are compared within a tolerance. See the [CHANGELOG](CHANGELOG.md) for all changes and known limits.
 
-> **Version `1.23.0`.** The command line, the HTTP API, the record formats and
+> **Version `1.24.0`.** The command line, the HTTP API, the record formats and
 > the model files that load stay compatible across 1.x
 > ([versioning policy](docs/versioning.md)). This page is the short version;
 > every flag, endpoint, limit and measurement is in the [manual](MANUAL.md).
@@ -517,7 +517,7 @@ passing evaluation made for those exact bytes.
 git clone https://github.com/Joakimpalm-Zen/xyntetik-runner
 cd xyntetik-runner
 make
-./runner --version   # -> runner 1.23.0
+./runner --version   # -> runner 1.24.0
 ```
 
 Linux, macOS and Windows. NVIDIA GPUs need a driver with CUDA 13.0 support
