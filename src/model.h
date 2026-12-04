@@ -2001,7 +2001,11 @@ int         model_gpu_layer_count(const model_t *m);
 float *model_spec_row_logits(model_t *m, int b);
 // The caller wrote KV rows [lo, ...) into the host cache itself (a prefix
 // snapshot or a session image installed): a device mirror of the cache takes
-// them from the host before it reads them (gpu_kv_host_wrote).
+// them from the host before it reads them (gpu_kv_host_wrote). The caller HAS
+// WRITTEN those rows: since R18.12.2 a CUDA prefill may leave rows on the
+// device only (a deferred copy-back), and this call drops them. A caller that
+// wants the device to re-read a slot whose host rows may lag syncs first
+// (model_kv_sync_host), as tests/test_spec_identity.c's reference does.
 void   model_kv_host_wrote(model_t *m, int lo);
 // Pull any device-only KV rows in [0, upto) back into the host kcache/vcache
 // before a host-side reader touches them (no-op when clean or non-CUDA).

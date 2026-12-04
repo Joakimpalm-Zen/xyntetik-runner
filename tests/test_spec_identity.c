@@ -11,7 +11,13 @@
 //     holds (kv_rows) instead of taking the whole prefix from the host again.
 //   R decodes the same rows one solo step at a time, and before each round
 //     marks its whole cache as written by the host (model_kv_host_wrote), so
-//     its device reads the authoritative host rows every round.
+//     its device reads the authoritative host rows every round. Since R18.12.2
+//     a CUDA prefill on a fully resident dense f32/f16 cache defers its host
+//     copy-back, so R's host rows may lag its device: host_wrote(0) says the
+//     host HAS WRITTEN every row, so R first brings its device-only rows back
+//     (model_kv_sync_host). Without that, R's device re-read rows the deferred
+//     copy never returned and the reference, not the verify, was wrong
+//     (R18.12.2.1: the 1.24.0 pin's CUDA gate, test.gguf and OLMo's file).
 //
 // Every row of every round must match. Round widths run 2..16 (the walk's
 // widest is SPEC_DRAFT_MAX = 16), acceptance runs from 0 to every draft, and
@@ -33,7 +39,11 @@
 // On the host, a qwen35 or Mamba-2 model files them on every verify forward,
 // so it must have restored some partial rounds too.
 //
-//   test-spec-identity MODEL.gguf [cpu]
+//   test-spec-identity MODEL.gguf [cpu|lazy]
+//
+// lazy (R18.12.2.1, the kv-lazy gate step): the reference's prefill must have
+// deferred its host copy-back (a dirty span after it, gpu_kv_dirty_range), so
+// this caller's shape meets every change to the deferred copy-back.
 #include "runner.h"
 #include "gate_gpu.h"
 
@@ -64,6 +74,7 @@ static bool load(model_t *m, const char *path, bool cpu) {
 int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1] : "test.gguf";
     bool cpu = argc > 2 && strcmp(argv[2], "cpu") == 0;
+    bool lazy = argc > 2 && strcmp(argv[2], "lazy") == 0;
     f16_init();
 
     model_t V, R;
@@ -98,6 +109,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "FAIL: the two instances' prefills differ\n");
         return 1;
     }
+    int dlo = 0, dhi = 0;   // the rows the reference's prefill left on its device only
+    gpu_kv_dirty_range(&R, &dlo, &dhi);
+    const int deferred = dhi > dlo ? dhi - dlo : 0;
     int32_t cur = argmax(lv, nv);
     int pos = PROMPT;
     uint32_t lcg = 12345u;
@@ -125,6 +139,10 @@ int main(int argc, char **argv) {
             float *lg = model_spec_row_logits(&V, r);
             if (!lg) { fprintf(stderr, "FAIL: no row %d\n", r); return 1; }
             memcpy(rows + (size_t)r * nv, lg, sizeof(float) * (size_t)nv);
+        }
+        if (!model_kv_sync_host(&R, -1)) {
+            fprintf(stderr, "FAIL: the reference cannot bring its device rows back at %d\n", pos);
+            return 1;
         }
         model_kv_host_wrote(&R, 0);
         for (int r = 0; r < n; r++) {
@@ -191,6 +209,11 @@ int main(int argc, char **argv) {
         printf("spec-identity: FAILED (%s, %s)\n", where, path);
         return 1;
     }
+    if (lazy && deferred == 0) {
+        printf("FAIL: the reference's %d-token prefill deferred no host rows: the lazy case did not "
+               "run\nspec-identity: FAILED\n", PROMPT);
+        return 1;
+    }
     if (strcmp(where, "cpu") == 0 && host_rows && restored == 0) {
         printf("FAIL: no partial round restored a per-row checkpoint on the "
                "host: every rollback re-folded (the verify forward did not "
@@ -212,6 +235,6 @@ int main(int argc, char **argv) {
     }
 #endif
     printf("spec-identity: ok (%s, %d rows byte-identical to solo steps, %lu exact tiles, "
-           "%d rounds restored a row)\n", where, checked, tiles, restored);
+           "%d rounds restored a row, %d prefill rows deferred)\n", where, checked, tiles, restored, deferred);
     return 0;
 }

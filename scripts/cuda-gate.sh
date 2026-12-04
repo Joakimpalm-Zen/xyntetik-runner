@@ -42,7 +42,9 @@
 #   qknorm-full  make test-cuda-qknorm-full (k_qknorm_full staged form vs shipped
 #                k_qknorm, bit for bit across block sizes and edge rows, R18.12.8)
 #   kv-lazy      make test-cuda-kv-lazy (deferred CUDA prefill KV copy-back,
-#                per-slot dirty span, sync failure, scope guards, R18.12.2)
+#                per-slot dirty span, sync failure, scope guards, R18.12.2; and
+#                the speculative walk's reference after a deferred prefill,
+#                test-spec-identity's lazy case, R18.12.2.1)
 #   kv-lazy-asan make test-cuda-kv-lazy-asan (ASan+UBSan poisoned host KV rows
 #                with shadow-poisoning assertions on CUDA, R18.12.2)
 #   attn-wide    make test-cuda-attn-wide (the wide-head tensor-core prefill
