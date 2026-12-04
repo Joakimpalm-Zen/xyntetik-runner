@@ -417,6 +417,14 @@ def test_cuda_route_fields_and_receipt_verify(runner_bin, tiny, tmp_path):
     r_w = subprocess.run(common + ["--score", "1", "-p", PROMPT],
                          capture_output=True, encoding="utf-8", errors="replace", env=env_cuda, timeout=600)
     assert r_w.returncode == 0, r_w.stderr[-2000:]
+
+    # R4.48.67: a CPU-only load prints no --cpu-moe notice
+    r_off = subprocess.run([str(runner_bin), "-m", str(tiny), "--gpu", "off", "-c", str(CTX),
+                            "-t", "2", "-b", "8", "--cpu-moe", "1", "--score", "1", "-p", PROMPT],
+                           capture_output=True, encoding="utf-8", errors="replace", timeout=600)
+    assert r_off.returncode == 0, r_off.stderr[-2000:]
+    assert "is not read on this route" not in r_off.stderr, r_off.stderr[-2000:]
+
     if "inkling2_loop: the weights on CUDA" not in r_w.stderr:
         pytest.skip("no CUDA device available for inkling2_loop route test")
     rw = _score_route(r_w.stderr)
@@ -435,6 +443,19 @@ def test_cuda_route_fields_and_receipt_verify(runner_bin, tiny, tmp_path):
     rm = _score_route(r_m.stderr)
     assert rm["backend"] == "cuda" and rm["gpu_layers"] == N_BLOCK, rm
     assert rm["experts_on_host"] == N_BLOCK and "placed=M" in rm["backend_detail"], rm
+    assert "is not read on this route" not in r_m.stderr, r_m.stderr[-2000:]
+
+    # R4.48.67: N and auto print the notice exactly once, same host placement
+    for spec in ("1", "auto"):
+        r_n = subprocess.run(common + ["--cpu-moe", spec, "--score", "1", "-p", PROMPT],
+                             capture_output=True, encoding="utf-8", errors="replace", env=env_cuda, timeout=600)
+        assert r_n.returncode == 0, r_n.stderr[-2000:]
+        note = f"inkling2_loop: --cpu-moe {spec} is not read on this route"
+        assert r_n.stderr.count(note) == 1, r_n.stderr[-2000:]
+        assert "every expert stack stays on the host, as a bare --cpu-moe" in r_n.stderr, r_n.stderr[-2000:]
+        n_rm = _score_route(r_n.stderr)
+        assert n_rm["backend"] == "cuda" and n_rm["gpu_layers"] == N_BLOCK, n_rm
+        assert n_rm["experts_on_host"] == N_BLOCK and "placed=M" in n_rm["backend_detail"], n_rm
 
     rec_path = tmp_path / "ink2_cuda.json"
     r_rec = subprocess.run(common + ["-p", "hi", "-n", "2", "--temp", "0", "--record", str(rec_path)],

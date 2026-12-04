@@ -1429,6 +1429,13 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
             sh->exp_dev ? " and each layer's expert body whole" : "",
             sh->placed == 'M' ? "; the expert stacks on the host" : "", hosted,
             r->no_factor ? "; TEST-ONLY: the expert factor left out" : "", model_inkling2_cuda_kept() >> 20, rsv_note);
+    if (made && p->cpu_moe && p->cpu_moe_layers != CPU_MOE_ALL) {
+        // R4.48.67: the route reads only the bare flag; say so, once per copy, with the value as given
+        if (p->cpu_moe_layers == CPU_MOE_AUTO)
+            fprintf(stderr, "inkling2_loop: --cpu-moe auto is not read on this route; every expert stack stays on the host, as a bare --cpu-moe\n");
+        else
+            fprintf(stderr, "inkling2_loop: --cpu-moe %d is not read on this route; every expert stack stays on the host, as a bare --cpu-moe\n", p->cpu_moe_layers);
+    }
     {
         const char *lg_ = getenv("RUNNER_INKLING2_CUDA_TEST_LOGITS_G");
         if (lg_ && *lg_) pthread_once(&retired_logits_warning_once, warn_retired_logits_switch);
