@@ -44,3 +44,8 @@ tests/fixtures/nvfp4-prefill-prompt.txt -text
 # compares every byte with ggml's output files.
 tests/fixtures/quant-golden/*.bf16 -text
 tests/fixtures/quant-golden/*.bin -text
+
+# The embedded PTX (src/kernels_ptx.h, src/kernels_ptx80.h). A device run checks these headers' sha256 against the
+# commit's; a Windows checkout with core.autocrlf turned their LF into CRLF and changed both hashes, though the PTX
+# they embed (the string literals the compiler reads) was the commit's to the byte (R4.48.64.22.6, 2026-12-04).
+src/kernels_ptx*.h -text
