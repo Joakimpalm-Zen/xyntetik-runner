@@ -784,7 +784,8 @@ Every adapter is written with `ADAPTER.gguf.train.json`
 
 | Field | What it records |
 | --- | --- |
-| `runner`, `build` | Version, binary sha256, compiler, OS, architecture, `flavor` (`t3` or `default`), `commit`, `dirty` |
+| `runner`, `build` | Version, binary sha256, compiler, OS, architecture, `flavor` (`t3` or `default`), `math` (the build's math kind, `libc` or `portable`, the value `--caps` reports), `commit`, `dirty` |
+| `platform` | The C library the run recorded under: `{"libc":"glibc","libc_version":"<gnu_get_libc_version()>"}` on glibc, `{"libc":"unknown"}` elsewhere (no guessed version) |
 | `determinism` | `cpu-t3-exact` (T3 CPU dense LoRA cross-entropy with empty `canon_gaps`, no `RUNNER_` switch outside the inert set, from a clean stamped commit), `cpu-same-binary`, or `gpu-within-tolerance` |
 | `determinism_reasons` | Every reason the run is not `cpu-t3-exact`, in words (absent when it is) |
 | `model_overrides` | The model overrides the run took, each of which moves a forward: `rope_base`, `rope_scale`, `yarn_factor` (absent when none; `--mtp` moves no training bytes, the predictor is never read by training) |
@@ -858,6 +859,8 @@ flipped byte.
 ```sh
 ./runner attest replay adapter.gguf.train.json
 ```
+
+The record names the build's math kind (`build.math`, the value `--caps` reports (`libc` or `portable`), beside `flavor`) and the C library it was made under (a top-level `platform` object: glibc with its version, else `unknown`). Replay refuses nothing for either, and the exit codes are unchanged. When the adapter's sha256 mismatches and the record's C library or version differs from this host's, the cause is printed beside the `MISMATCH` line as `POSSIBLE CAUSE platform.libc: recorded ..., this host ...; this build's math ...` (wording depending on whether the build's math is the C library's or portable and whether the record's determinism reasons name a C-library call; never a bare `CAUSE`). On `VERIFIED`, the same facts are one stderr note. A record without `platform` (written by 1.24.0 or older) says `not recorded`, and only on a mismatch. Segment and sample replays print their mismatch as before, without this line.
 
 **Limits first:** cross-machine replay works only for strict `T3=1` CPU dense LoRA cross-entropy records (`"determinism":"cpu-t3-exact"`, 27% to 41% slower on Apple Silicon at 4B); GPU records (`gpu-within-tolerance`) are refused, `cpu-same-binary` records require `--allow-same-binary` with the exact `build.binary_sha256`, the auditor must hold the base GGUF and training data, and replay proves training provenance rather than adapter quality. Pre-flight checks the signature (`--trust-key`), `runner` version, build compatibility, and every input sha256 before training begins, exiting `0` (`VERIFIED <path> sha256 <hex>`) or `2` (`MISMATCH <field>: ...`).
 

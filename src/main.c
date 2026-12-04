@@ -1,4 +1,6 @@
 // runner — CLI: one-shot completion, interactive chat, and server launcher.
+#include <assert.h>
+
 #include "completion.h"
 #include "micro_sched.h"   // R3.72: a tiled turn's decode schedule
 #include "decide.h"
@@ -6652,11 +6654,14 @@ static const char *train_determinism(const cli_opts *o, const cli_run *rt,
     // and MoE/full-weight or canon-gap formats lack cross-ISA checks.
     char gaps[128] = "", buf[700];
     bool exact = true;
-    if (o->dpo_path) { exact = false; train_reason(why, "objective dpo: its loss calls the C library's double exp and log1p"); }
-    if (tt) { exact = false; train_reason(why, "objective kl-to-teacher: its loss calls the C library's double exp and log"); }
+    if (o->dpo_path) { exact = false; const char *s = "objective dpo: its loss calls the C library's double exp and log1p";
+        train_reason(why, s); assert(train_record_reason_names_c_library(s)); }
+    if (tt) { exact = false; const char *s = "objective kl-to-teacher: its loss calls the C library's double exp and log";
+        train_reason(why, s); assert(train_record_reason_names_c_library(s)); }
     if (model_full_on(&rt->m)) { exact = false; train_reason(why, "--train-full: no cross-ISA check of full-weight training"); }
     if (rt->m.n_expert) { exact = false; train_reason(why, "mixture of experts: no cross-ISA check"); }
-    if (train_has_recurrent(&rt->m)) { exact = false; train_reason(why, "recurrent layers: log1pf and erff outside pmath.h"); }
+    if (train_has_recurrent(&rt->m)) { exact = false; const char *s = "recurrent layers: log1pf and erff outside pmath.h";
+        train_reason(why, s); assert(train_record_reason_names_c_library(s)); }
     if (!model_canon_gaps(&rt->m, gaps, sizeof gaps) || gaps[0]) {
         exact = false;
         snprintf(buf, sizeof buf, "no canonical-order kernel for %s", gaps[0] ? gaps : "a weight type");
@@ -6722,6 +6727,11 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
     sb_lit(&rec, build_arch);
     sb_lit(&rec, "\",\"flavor\":\"");
     sb_lit(&rec, RUNNER_BUILD_FLAVOR ? RUNNER_BUILD_FLAVOR : "default");
+    // R6.137: the math the binary uses, beside the flavor, as --caps names it.
+    // The macro is a bare string; the quote that opens the commit emission
+    // closes the "math" value, the same pattern the flavor block uses.
+    sb_lit(&rec, "\",\"math\":\"");
+    sb_lit(&rec, RUNNER_BUILD_MATH);
     bool build_dirty = train_build_dirty();
     const char *build_commit = provenance_build_commit(NULL);
     sb_lit(&rec, "\",\"commit\":");
@@ -6733,7 +6743,15 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
         sb_lit(&rec, build_dirty ? "null,\"dirty\":true" : "null,\"dirty\":null");
     }
     sbuf why = {0};
-    sb_lit(&rec, "},\"determinism\":\"");
+    // R6.137: the platform beside the record's build identity. A top-level
+    // object, not inside "environment" (the replay refuses non-switch keys in
+    // that block). Only what this host actually says about the C library:
+    // "glibc" with the running binary's version on glibc, else "unknown".
+    char host_libc[32], host_version[128];
+    train_record_host_platform(host_libc, sizeof host_libc, host_version, sizeof host_version);
+    sb_lit(&rec, "},");   // close the build object
+    train_record_platform_json(&rec, host_libc, host_version);
+    sb_lit(&rec, ",\"determinism\":\"");
     const char *word = train_determinism(o, rt, tt, &why);   // once: sb_lit reads its argument twice
     sb_lit(&rec, word);
     sb_lit(&rec, "\"");
@@ -7292,11 +7310,21 @@ static int run_replay_train(cli_opts *o, cli_run *rt, const cli_replay *rp,
     if (strcmp(got_sha, rp->want_out_sha) != 0) {
         replay_fail(&rc, rp->is_full ? "variant.sha256" : "adapter.sha256",
                     rp->want_out_sha, got_sha);
+        // R6.137: beside the mismatch, the C library identity of record and
+        // host when they differ. Never a gate: the exit code does not move.
+        if (!rp->platform_recorded)
+            fputs("POSSIBLE CAUSE platform.libc: not recorded\n", stdout);
+        else if (rp->platform_facts[0])
+            printf("POSSIBLE CAUSE platform.libc: %s\n", rp->platform_facts);
         return rc;
     }
     fputs("VERIFIED ", stdout);
     envelope_print_safe(stdout, rp->want_out_path, 0, "?", false);
     printf(" sha256 %s\n", got_sha);
+    // R6.137: the same facts on stderr when record and host differ. The
+    // verdict line stays byte-for-byte the same as before.
+    if (rp->platform_recorded && rp->platform_facts[0])
+        fprintf(stderr, "platform.libc: %s\n", rp->platform_facts);
     return 0;
 }
 

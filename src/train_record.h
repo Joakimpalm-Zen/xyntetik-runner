@@ -18,6 +18,12 @@
 #define TRAIN_ADAM_WD    0.01
 
 typedef struct {
+    // R6.137: the C library difference beside the verdict: the record's facts
+    // and this host's facts, as one line (empty when they match or neither side
+    // names a C library). Printed beside a mismatch (never a gate) and as a
+    // stderr note on VERIFIED.
+    char  platform_facts[384];
+    bool  platform_recorded;
     bool  is_full, want_t3_exact;
     int   want_ctx, want_eot_id, want_resumed_at;
     float want_alpha;
@@ -77,6 +83,18 @@ bool train_env_counts(const char *name, size_t n);
 // R17.9 step 4b: a record's segments for attest replay --sample (bounds[0] = 0, then each checkpoint step)
 bool train_record_sample_plan(const train_record_host *host, const train_record_opts *o, int *bounds, int cap,
                                int *m, char head[65], int *rc);
+// R6.137: the host's C library identity, for the record's platform object and
+// the replay's cause line. "glibc" and the running binary's glibc version on
+// glibc, else "unknown" (nothing guessed).
+void train_record_host_platform(char *libc, size_t libc_cap, char *version, size_t version_cap);
+// R6.137: the platform object as JSON: `"platform":{"libc":"<libc>"}` with
+// `,"libc_version":"<version>"` when version names one. The libc string is
+// closed unconditionally, whatever the version is; a caller writes the rest of
+// the record before and after it.
+void train_record_platform_json(sbuf *rec, const char *libc, const char *version);
+// R6.137: whether the reason text (as it is recorded) names a C-library call.
+// The one place that holds the set, shared with train_determinism.
+bool train_record_reason_names_c_library(const char *reason);
 bool train_env_is_secret(const char *name, size_t n);
 bool train_record_num(jv *obj, const char *key, double min, double max, double *out);
 bool train_record_int(jv *obj, const char *key, int min, int max, int *out);

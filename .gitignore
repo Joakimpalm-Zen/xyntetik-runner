@@ -389,6 +389,8 @@ test-mvt
 test-mvt.exe
 test-train-gpu
 test-train-gpu.exe
+test-train-record
+test-train-record.exe
 test-lora-q8.*
 test-lora-qk.*
 test-qk.gguf
