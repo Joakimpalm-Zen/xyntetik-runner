@@ -396,12 +396,8 @@ Around the matvec:
     card that cannot give a block 87 KB of shared memory. The stored logits
     are then not used at two or more queries. Where the two-pass core does
     not run (another attention shape, such a card, or the switch), the load
-    says why in one line, and the pair works over the floor: at a deep fill
-    that is one query a group, which on a 16 GB card read 17 prompt tokens a
-    second at a 98K fill (against 194.9 with the two-pass core). On a 16 GB card with an
-    unpublished 12 GB test file at context 102,400 (q8 ring, chunks of 256)
-    the prompt reads 225.9 tokens a second at a 32K fill (145.2 with the
-    switch) and 194.9 at a 98K fill (85.1 before).
+    says why in one line, and the pair uses the fitted floor.
+    On a 16 GB card with the released Inkling 2 Mini selective mix (80,896-token context, q8 ring, chunks of 256), the 1.24.0 release-recipe pin processed prompts at 292.5 tok/s at a 512-token fill, 260.1 at 32,768 and 229.5 at 80,640. The shipped 1.23.0 binary read 251.8 and 117.1 tok/s at the first two fills.
   - R4.48.64.22.3: `RUNNER_INKLING2_CUDA_DENSE_GROUP` (on by default since
     R4.48.64.22.6; `=0` turns it off) groups the five
     independent attention projections (Q, K, V, relative states and gate)
