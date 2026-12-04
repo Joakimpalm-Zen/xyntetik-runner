@@ -15,6 +15,7 @@ runner-debug.exe
 runner-no-manifest.exe
 test-utf8-console
 test-utf8-console.exe
+test-inkling2-cuda-bin.exe
 # `make debug` on macOS leaves a 2.5 MB debug bundle beside the binary; the
 # binary itself is ignored above and this is the rest of the same artifact.
 runner-debug.dSYM/
