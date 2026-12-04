@@ -237,6 +237,11 @@ static bool step_requested(void) {
     const char *v = getenv("RUNNER_INKLING2_CUDA_TEST_STEP");
     return v && !strcmp(v, "1");
 }
+// R4.48.64.22.6: an Inkling CUDA switch's effective state for the share key, "1" (on, the default) or "0" (the value
+// "0" turns it off), as src/cuda.c reads it when the handle binds
+static const char *ink2_switch_state(const char *v) {   // v: the switch's getenv value
+    return v && !strcmp(v, "0") ? "0" : "1";
+}
 // R4.48.47 stage A (condition 2): TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV=1, today's prompt route
 static bool prompt_dev_requested(void) {
     const char *v = getenv("RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV");
@@ -1219,15 +1224,17 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     const char *phv = getenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_HEAD_COLS"), *ppv = getenv("RUNNER_INKLING2_CUDA_TEST_PROMPT_POISON"),
                *atv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_ATTN_TILE"),   // read when the handle binds
                *dcv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE"),   // R4.48.64.20: the same
-               *dwv = getenv("RUNNER_INKLING2_CUDA_DECODE_WIDE"),  // R4.48.64.22.7: the same
-               *dgv = getenv("RUNNER_INKLING2_CUDA_DENSE_GROUP"),
-               *umv = getenv("RUNNER_INKLING2_CUDA_UPLOAD_MERGE");  // R4.48.64.22.10.1: the same
+               // R4.48.64.22.6: the four switches by their effective state (on unless "0"), all four in the key
+               *dwv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_DECODE_WIDE")),
+               *dgv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_DENSE_GROUP")),
+               *umv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_UPLOAD_MERGE")),
+               *rbv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_DENSE_RB"));
     char key[1280];
-    snprintf(key, sizeof key, "%s|%llu|%llu|%lld|moe %d|%s|c %d|b %d|slots %d|pf %s|ne %s|cap %s|na %s|nb %s|st %d|pd %d|pt %d|ph %s|pp %s|at %s|dc %s|dw %s|dg %s|um %s",
+    snprintf(key, sizeof key, "%s|%llu|%llu|%lld|moe %d|%s|c %d|b %d|slots %d|pf %s|ne %s|cap %s|na %s|nb %s|st %d|pd %d|pt %d|ph %s|pp %s|at %s|dc %s|dw %s|dg %s|um %s|rb %s",
              m->path, (unsigned long long)fsize, (unsigned long long)fino, (long long)fmt, p->cpu_moe ? 1 : 0, dev,
              m->n_ctx, m->n_batch, n_slots, pf ? pf : "", ne ? ne : "", capv ? capv : "", nav ? nav : "", nbv ? nbv : "",
              step_req ? 1 : 0, prompt_req ? 1 : 0, prompt_t_cap(), phv ? phv : "", ppv ? ppv : "", atv ? atv : "",
-             dcv ? dcv : "", dwv ? dwv : "", dgv ? dgv : "", umv ? umv : "");
+             dcv ? dcv : "", dwv, dgv, umv, rbv);
     pthread_mutex_lock(&g_share_mu);
     ink2_share *sh = NULL;
     for (ink2_share *q = g_shares; q; q = q->next)

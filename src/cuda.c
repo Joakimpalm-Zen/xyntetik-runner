@@ -13097,6 +13097,13 @@ bool gpu_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
 typedef struct { CUdeviceptr rows, scale; size_t bytes; int n_scale; const float *scale_src; CUdeviceptr alloc; } ink2_dev_tensor;
 // R4.48.64.21: the two-pass prompt core's geometry (src/kernels.cu INK2_PQ, INK2_PS, INK2_PT) and the shared memory
 // each pass declares (INK2_PM_SMEM, INK2_PC_SMEM: kernels.cu asserts its own layout to these numbers)
+// R4.48.64.22.6: the four Inkling CUDA switches (RUNNER_INKLING2_CUDA_DENSE_RB, _DECODE_WIDE, _DENSE_GROUP and
+// _UPLOAD_MERGE) are ON by default: the value "0" turns one off; unset, empty, "1" or any other value leaves it on
+static bool ink2_switch_on(const char *v) {   // v: the switch's getenv value
+    return !(v && !strcmp(v, "0"));
+}
+// R4.48.64.22.6 (TEST-ONLY, gpu.h): the row-blocked dense launches and the grouped decode projections in this process
+static long g_ink2_dense_rbs, g_ink2_dense_groups;
 #define INK2_PQ_HOST 16
 #define INK2_PS_HOST 2048
 #define INK2_PT_HOST 256
@@ -13136,7 +13143,7 @@ struct gpu_ink2 {
     CUfunction mvd[KT_N], mvdb[3][KT_N];
     // R4.48.64.22.5: Q6_K's 16-column twin ROW-BLOCKED (k_gemvb_q6_K_rb4: 4 rows a warp, every column of a product in one
     // launch, each column the GEMV's bits), which a dense Q6_K product of two or more columns takes under
-    // RUNNER_INKLING2_CUDA_DENSE_RB=1 (default off until its Windows CUDA run; off: the 16-column twin mvdb, the same bits)
+    // RUNNER_INKLING2_CUDA_DENSE_RB (on by default since R4.48.64.22.6; "0": the 16-column twin mvdb, the same bits)
     CUfunction mvdb_rb_q6k;
     bool dense_rb;
     long n_dense_rb;   // TEST-ONLY count of its dispatches (gpu_ink2_test_dense_rb)
@@ -13191,13 +13198,13 @@ struct gpu_ink2 {
     // TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE=1: the pair above at T = 1 too. The launches counted
     CUfunction f_attn_dlg, f_attn_dlg_q8, f_attn_dcore, f_attn_dcore_q8;
     bool attn_dcore_off;
-    // R4.48.64.22.7 (D2): under RUNNER_INKLING2_CUDA_DECODE_WIDE=1 (default off until its Windows CUDA run), over a q8
+    // R4.48.64.22.7 (D2): with RUNNER_INKLING2_CUDA_DECODE_WIDE on (the default since R4.48.64.22.6; "0" off), over a q8
     // ring whose rows are a multiple of 4 bytes, the core by k_ink2_attn_dcore_w_q8 (the same values, the V reads wide,
     // eight staging warps); off or absent: k_ink2_attn_dcore_q8 (gpu_ink2_test_attn_wide_dcore sets it in tests). The
     // launches counted
     CUfunction f_attn_dcore_w_q8;
     bool attn_dcw_on;
-    // R4.48.64.22.10.1: under RUNNER_INKLING2_CUDA_UPLOAD_MERGE=1 (default off until its Windows CUDA run), a decode
+    // R4.48.64.22.10.1: with RUNNER_INKLING2_CUDA_UPLOAD_MERGE on (the default since R4.48.64.22.6; "0" off), a decode
     // step's uploads that land in one reserved buffer go up as ONE copy each: an attention block's three input rows (q,
     // k and v contiguous in bxq), a message step's x rows and message rows (contiguous in mx), the expert body's tables
     // with its row (the row after the tables in eint). The same bytes reach the same kernels; no buffer grows for it
@@ -13269,9 +13276,9 @@ gpu_ink2 *gpu_ink2_bind(void) {
     }
     if (!h->mvdb[2][T_Q6_K] || cu.ModuleGetFunction(&h->mvdb_rb_q6k, h->mod, "k_gemvb_q6_K_rb4") != 0) h->mvdb_rb_q6k = NULL;
     {
-        const char *rb_ = getenv("RUNNER_INKLING2_CUDA_DENSE_RB");
-        h->dense_rb = rb_ && !strcmp(rb_, "1") && h->mvdb_rb_q6k;
-        if (h->dense_rb) fprintf(stderr, "inkling2 cuda: RUNNER_INKLING2_CUDA_DENSE_RB=1: dense Q6_K products row-blocked\n");
+        const bool rb_on = ink2_switch_on(getenv("RUNNER_INKLING2_CUDA_DENSE_RB"));   // R4.48.64.22.6: on by default
+        h->dense_rb = rb_on && h->mvdb_rb_q6k;
+        if (!rb_on) fprintf(stderr, "inkling2 cuda: RUNNER_INKLING2_CUDA_DENSE_RB=0: dense Q6_K products not row-blocked\n");
     }
     // D2: the segmented twins of the same five, for the expert body's fused launches
     static const struct { int type; const char *name; } ms[] = {
@@ -13343,13 +13350,12 @@ gpu_ink2 *gpu_ink2_bind(void) {
     {
         const char *nd_ = getenv("RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE");
         h->attn_dcore_off = nd_ && !strcmp(nd_, "1");
-        const char *dw_ = getenv("RUNNER_INKLING2_CUDA_DECODE_WIDE");
-        h->attn_dcw_on = dw_ && !strcmp(dw_, "1") && h->f_attn_dcore_w_q8;
-        if (h->attn_dcw_on) fprintf(stderr, "inkling2 cuda: RUNNER_INKLING2_CUDA_DECODE_WIDE=1: the decode core over a q8 ring wide\n");
-        const char *um_ = getenv("RUNNER_INKLING2_CUDA_UPLOAD_MERGE");
-        h->up_merge_on = um_ && !strcmp(um_, "1");
-        if (h->up_merge_on)
-            fprintf(stderr, "inkling2 cuda: RUNNER_INKLING2_CUDA_UPLOAD_MERGE=1: a decode step's uploads merged where they share a buffer\n");
+        const bool dw_on = ink2_switch_on(getenv("RUNNER_INKLING2_CUDA_DECODE_WIDE"));   // R4.48.64.22.6: on by default
+        h->attn_dcw_on = dw_on && h->f_attn_dcore_w_q8;
+        if (!dw_on) fprintf(stderr, "inkling2 cuda: RUNNER_INKLING2_CUDA_DECODE_WIDE=0: the decode core over a q8 ring not wide\n");
+        h->up_merge_on = ink2_switch_on(getenv("RUNNER_INKLING2_CUDA_UPLOAD_MERGE"));   // R4.48.64.22.6: on by default
+        if (!h->up_merge_on)
+            fprintf(stderr, "inkling2 cuda: RUNNER_INKLING2_CUDA_UPLOAD_MERGE=0: a decode step's uploads not merged\n");
     }
     {
         // R4.48.64.21: each pass takes more shared memory than a launch gets by default (INK2_PM_SMEM_HOST,
@@ -13371,10 +13377,9 @@ gpu_ink2 *gpu_ink2_bind(void) {
     }
     if (cu.ModuleGetFunction(&h->f_attn_ref_q8, h->mod, "k_ink2_attn_ref_q8") != 0) h->f_attn_ref_q8 = NULL;
     if (cu.ModuleGetFunction(&h->f_dense_group, h->mod, "k_ink2_dense_group") != 0) h->f_dense_group = NULL;
-    const char *dense_group = getenv("RUNNER_INKLING2_CUDA_DENSE_GROUP");
-    h->dense_group = h->f_dense_group && dense_group && !strcmp(dense_group, "1");
-    if (h->dense_group)
-        fprintf(stderr, "inkling2 cuda: RUNNER_INKLING2_CUDA_DENSE_GROUP=1: grouping independent decode projections\n");
+    const bool dg_on = ink2_switch_on(getenv("RUNNER_INKLING2_CUDA_DENSE_GROUP"));   // R4.48.64.22.6: on by default
+    h->dense_group = h->f_dense_group && dg_on;
+    if (!dg_on) fprintf(stderr, "inkling2 cuda: RUNNER_INKLING2_CUDA_DENSE_GROUP=0: independent decode projections not grouped\n");
     if (cu.ModuleGetFunction(&h->f_kvst_q8, h->mod, "k_ink2_kv_store_q8") != 0) h->f_kvst_q8 = NULL;
     if (cu.ModuleGetFunction(&h->f_attn_ref, h->mod, "k_ink2_attn_ref") != 0) h->f_attn_ref = NULL;
     static const struct { size_t off; const char *name; } gl[] = {
@@ -13451,12 +13456,13 @@ static void ink2_scratch_free(CUdeviceptr *d, int n) {
 static bool ink2_mv_dense(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_off, int n_in, int n_out, int n,
                           CUdeviceptr x, int xs, CUdeviceptr y) {
     bool ok = true;
-    // R4.48.64.22.5: under RUNNER_INKLING2_CUDA_DENSE_RB=1 a dense Q6_K product of two or more columns is ONE launch of the
+    // R4.48.64.22.5: with RUNNER_INKLING2_CUDA_DENSE_RB on (the default) a dense Q6_K product of two or more columns is ONE launch of the
     // row-blocked twin (16 columns a block over grid.y, 4 rows a warp, 8 warps a block); each column is the GEMV's bits as
-    // below. Default off: the 16-column twins below
+    // below. "0": the 16-column twins below
     if (n >= 2 && !h->mv_ref && type == T_Q6_K && h->dense_rb && (n + 15) / 16 <= 65535) {
         h->n_mvb++;
         h->n_dense_rb++;
+        __atomic_add_fetch(&g_ink2_dense_rbs, 1, __ATOMIC_RELAXED);
         mv_args a = { n_in, n_out, w_off, 0, n, xs, n_out };
         void *p[] = { &w, &x, &y, &a, &x };
         return cu.LaunchKernel(h->mvdb_rb_q6k, ((unsigned)n_out + 31) / 32, (unsigned)((n + 15) / 16), 1, 256, 1, 1, 0,
@@ -14970,6 +14976,7 @@ static bool ink2_block_dense_group(gpu_ink2 *h, const gpu_ink2_block *b, int H, 
         group.products[j] = (ink2_dense_product){ h->t[i].rows, inputs[j], outputs[j], H, widths[j], type };
     }
     *grouped = true;
+    __atomic_add_fetch(&g_ink2_dense_groups, 1, __ATOMIC_RELAXED);
     return ink2_launch_dense_group(h, &group);
 }
 static bool ink2_launch1(CUfunction f, unsigned gx, unsigned gy, void **p) {
@@ -15684,6 +15691,8 @@ int gpu_ink2_test_prompt_allocs(gpu_ink2 *h, size_t out[4]) {
 long gpu_ink2_test_attn_tiles(gpu_ink2 *h) { (void)h; return __atomic_load_n(&g_ink2_attn_tiles, __ATOMIC_RELAXED); }
 long gpu_ink2_test_attn_dcores(gpu_ink2 *h) { (void)h; return __atomic_load_n(&g_ink2_attn_dcores, __ATOMIC_RELAXED); }
 long gpu_ink2_test_attn_dcws(gpu_ink2 *h) { (void)h; return __atomic_load_n(&g_ink2_attn_dcws, __ATOMIC_RELAXED); }
+long gpu_ink2_test_dense_rbs(gpu_ink2 *h) { (void)h; return __atomic_load_n(&g_ink2_dense_rbs, __ATOMIC_RELAXED); }
+long gpu_ink2_test_dense_groups(gpu_ink2 *h) { (void)h; return __atomic_load_n(&g_ink2_dense_groups, __ATOMIC_RELAXED); }
 void gpu_ink2_test_upload_merges(gpu_ink2 *h, long out[3]) {
     (void)h;
     for (int k = 0; out && k < 3; k++) out[k] = __atomic_load_n(&g_ink2_up_merges[k], __ATOMIC_RELAXED);
