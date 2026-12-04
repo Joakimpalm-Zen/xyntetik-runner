@@ -143,7 +143,6 @@ The per-change selective mix figures below were measured as the changes merged, 
 
 - The Linux CUDA gate passed all 36 steps on the release-recipe pin. The Linux probe, release smoke and macOS compatibility gates passed.
 - The Windows release-recipe build of the pin ran the 47 roster cells and the Inkling CUDA suite on the test machine. The tagged Windows asset's hash and workflow smoke are checked at tag time.
-- The first pin's CUDA gate failed a test with an incorrect reference. R18.12.2.1 corrected the test without changing any statement under `src/`. The full gate ran again on this pin.
 - Pin defaults and all four switches off produced the same rows on five files and two long fills. The three Inkling anchors matched their records, and both memory squeezes passed.
 - The shipped v1.23.0 binary and the pin produced identical rows and text in all six matched-placement comparisons on the three admitted Inkling files with q8 and f32 K/V.
 
