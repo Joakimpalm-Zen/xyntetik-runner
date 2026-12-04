@@ -446,6 +446,10 @@ void engine_mark_scored(engine *e, int pos) {
 //   backend (CUDA's mirror uploads what it lacks; Metal's buffer is the host
 //   cache), so a snapshot is a memcpy both ways, and the install tells the
 //   mirror its rows changed (model_kv_host_wrote).
+//   On CUDA a prefill on a fully resident dense f32/f16 cache may defer its
+//   copy-back (R18.12.2), so the newest rows can be on the device only until
+//   model_kv_sync_host; pfx_save syncs first, and model_kv_host_wrote's caller
+//   has written the rows it names (R18.12.2.1).
 //   Hazard: a fork that does not match the new prompt's true prefix answers
 //   plausibly from another request's context. So candidates keep their whole
 //   token vector and are compared element by element; hashing covers only

@@ -20,7 +20,9 @@ even in a bash started directly with a minimal environment.
 checks; it requires pytest. The sanitizer build is separate. See
 [CI execution and device verification](docs/ci.md) for Linux, Windows,
 macOS, T3, fuzzing, sanitizer, and owned-hardware lanes. A skipped device
-check is not evidence that a device path works.
+check is not evidence that a device path works. A PR that changes a CUDA code
+path runs the gate steps covering it on a device ([AGENTS.md](AGENTS.md),
+section 3).
 
 Read [AGENTS.md](AGENTS.md) before changing the repository. Protect the
 smallest observable behavior first, implement it through the real layers,

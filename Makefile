@@ -1297,9 +1297,12 @@ $(TEST_CUDA_KV_LAZY): $(TEST_CUDA_KV_LAZY_SRC) $(HDR)
 $(OBJDIR)/test-kv-lazy-h32.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 	@mkdir -p $(dir $@)
 	$(PYTHON) scripts/make-test-model.py --head-dim 32 $@ > /dev/null
-test-cuda-kv-lazy: $(TEST_CUDA_KV_LAZY) $(OBJDIR)/test-kv-lazy-h32.gguf
+# R18.12.2.1: the speculative walk's reference (test-spec-identity's lazy case) after a prefill that deferred its
+# copy-back, so a change to the deferred copy-back meets that caller's shape in this step
+test-cuda-kv-lazy: $(TEST_CUDA_KV_LAZY) $(TEST_SPEC_ID) $(OBJDIR)/test-kv-lazy-h32.gguf
 	./$(TEST_CUDA_KV_LAZY) $(OBJDIR)/test-kv-lazy-h32.gguf
 	RUNNER_TEST_KV_DUMP=20,0 ./$(TEST_CUDA_KV_LAZY) $(OBJDIR)/test-kv-lazy-h32.gguf --kv-dump
+	./$(TEST_SPEC_ID) $(OBJDIR)/test-kv-lazy-h32.gguf lazy
 
 # S2 (R18.12.2) poisoned host-KV gate under ASan+UBSan (every TU instrumented;
 # MinGW ships no libasan, so Windows runs the same gate without sanitizers).
