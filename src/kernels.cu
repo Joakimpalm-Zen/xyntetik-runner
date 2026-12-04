@@ -6536,8 +6536,10 @@ extern "C" __global__ void k_ink2_attn_logits_q8(const float *q, const unsigned 
 // key), stages the keys' rows (a q8 ring's through ink2_kvq8_at: exact) and the queries' rows in shared memory once,
 // and each thread computes 4 logits. Each logit is k_ink2_attn_logits's own expression: the serial fmaf dot over e
 // ascending from 0, times the scale, plus the bias of distance d < ext, written where that kernel writes it, so not
-// one bit moves; a key a query does not admit is not written. Grid ((nks + INK2_LT_Q - 1 + 63) / 64, nh, query
-// tiles over g), block 256; hd <= INK2_LT_HD.
+// one bit moves (R4.48.64.36: the scale and bias as ONE explicit fmaf, the value that kernel's contracted
+// s * a.scale + bias gives, so no logit's multiply and add are left apart for the driver to fuse); a key a query
+// does not admit is not written. Grid ((nks + INK2_LT_Q - 1 + 63) / 64, nh, query tiles over g), block 256;
+// hd <= INK2_LT_HD.
 #define INK2_LT_Q 16
 #define INK2_LT_K 64
 #define INK2_LT_HD 128
@@ -6584,7 +6586,7 @@ __device__ __forceinline__ void ink2_attn_logits_tile(const float *q, const floa
         if (j > pi || jr < 0 || jr >= nks) continue;
         const float s = sv[m];
         const int d = pi - j;
-        lg[((ulong64)i * a.nh + h) * nks + jr] = s * a.scale + (d < a.ext ? bias[d] : 0.0f);
+        lg[((ulong64)i * a.nh + h) * nks + jr] = fmaf(s, a.scale, d < a.ext ? bias[d] : 0.0f);
     }
 }
 extern "C" __global__ void k_ink2_attn_logits_t(const float *q, const float *kr, const float *rl, const int *pos,
