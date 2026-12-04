@@ -2340,7 +2340,18 @@ TEST_INKLING2_CUDA_SRC = tests/test_inkling2_cuda.c $(OBJDIR)/gguf.o $(OBJDIR)/c
 INKLING2_TINY_CTX4K = test-inkling2-ctx4k.gguf
 $(INKLING2_TINY_CTX4K): tests/inkling2_tiny.py
 	$(PYTHON) tests/inkling2_tiny.py $@ --dense f32 --ctx 4096
-INKLING2_TINY_CUDA = $(INKLING2_TINY_DENSE) test-inkling2-tiny-f16.gguf test-inkling2-tiny-lora.gguf $(INKLING2_TINY_CTX4K)
+# R4.48.64.22.6.1: the wide tiny file (H 256, 2 K/V heads of 64: a K/V row of 128) and its twin with the 20 attention
+# projections and the head in Q6_K, written by Runner's own rewrite from the committed plan: the shape on which all four
+# Inkling CUDA switches (DENSE_RB, DECODE_WIDE, DENSE_GROUP, UPLOAD_MERGE) reach the model, for the suite's (wq)
+INKLING2_WIDE = test-inkling2-wide-f32.gguf
+INKLING2_WIDE_Q6K = test-inkling2-wide-q6k.gguf
+$(INKLING2_WIDE): tests/inkling2_tiny.py
+	$(PYTHON) tests/inkling2_tiny.py $@ --wide
+$(INKLING2_WIDE_Q6K): $(INKLING2_WIDE) tests/inkling2_tiny_wide_q6k.json | runner
+	RUNNER_GPU=off ./$(RUNNER_EXE) -m $(INKLING2_WIDE) --gpu off -t 4 --type-plan tests/inkling2_tiny_wide_q6k.json \
+	  --type-plan-strict --rewrite $@
+INKLING2_TINY_CUDA = $(INKLING2_TINY_DENSE) test-inkling2-tiny-f16.gguf test-inkling2-tiny-lora.gguf $(INKLING2_TINY_CTX4K) \
+                     $(INKLING2_WIDE_Q6K)
 # the tiny model's LoRA adapter (an explicit rule: it is not a --dense variant)
 test-inkling2-tiny-lora.gguf: tests/inkling2_tiny.py
 	$(PYTHON) tests/inkling2_tiny.py $@ --lora
@@ -5398,7 +5409,7 @@ clean:
 	      $(TEST_KV_TOL) $(TEST_PREFILL_BITS) $(TEST_KV_FP4) $(TEST_CUDA_KVFP4) $(TEST_CUDA_QKNORM_FULL) $(TEST_CUDA_KV_LAZY) $(TEST_TC_TOL) $(TEST_MV_TOL) $(TEST_ATTN_TOL) $(TEST_GPU_ID) $(TEST_MOE_TOL) $(TEST_MOE_ROUTER) $(TEST_PAGING_WARN) $(TEST_AUTOFIT) $(TEST_RESP_SM) $(TEST_PREFIX) $(TEST_GRAMMAR_FF) $(TEST_CHOICE_MASS) $(TEST_TOOLS) $(DIFFTOK) \
 	      $(TEST_QUANTS_SIMD) $(TEST_INSTANCES) $(TEST_INSTANCES_OOM) $(TEST_METAL_ADMISSION) $(TEST_TRAY_CORE) \
 	      $(TEST_QUANTIZE) $(TEST_KVSNAP_REPLACE) $(TEST_PARTIAL_FDOPEN) $(TEST_VRAM_ROLLBACK) $(TEST_GGUF_GETTERS) $(TEST_HFHUB) \
-	      $(TEST_PARSE) $(TEST_THREAD_DEFAULT) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) test-inkling2-threads.out $(TEST_INKLING2_FAST) test-inkling2-fast.out $(TEST_INKLING2_REQUANT) test-inkling2-requant.out $(TEST_INKLING2_KVQ8) test-inkling2-kvq8.out $(TEST_INKLING2_VMATH) test-inkling2-vmath.out $(INKLING2_TINY_DENSE) $(INKLING2_TINY_CTX4K) $(TEST_INK2_POOL_BENCH_BIN) test-inkling2-tiny-f16.gguf test-inkling2-tiny-lora.gguf $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_NVFP4_DOT) test-nvfp4-dot.out $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_CAPACITY) $(TEST_METAL_OWNERSHIP) $(TEST_METAL_SHADERS) $(TEST_METAL_KQUANTS) $(TEST_MODEL_LOAD_FAILURE) $(TEST_MODEL_LOAD_OOM) test-load-oom-* test-model-load-oom.err $(TEST_QUANTIZE_OOM) test-quantize-oom* $(TEST_MOE_HOST_BRIDGE) test-bridge-nemo* test-moe-host-bridge.err $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) \
+	      $(TEST_PARSE) $(TEST_THREAD_DEFAULT) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) test-inkling2-threads.out $(TEST_INKLING2_FAST) test-inkling2-fast.out $(TEST_INKLING2_REQUANT) test-inkling2-requant.out $(TEST_INKLING2_KVQ8) test-inkling2-kvq8.out $(TEST_INKLING2_VMATH) test-inkling2-vmath.out $(INKLING2_TINY_DENSE) $(INKLING2_TINY_CTX4K) $(INKLING2_WIDE) $(INKLING2_WIDE_Q6K) $(INKLING2_WIDE_Q6K).quant.json $(TEST_INK2_POOL_BENCH_BIN) test-inkling2-tiny-f16.gguf test-inkling2-tiny-lora.gguf $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_NVFP4_DOT) test-nvfp4-dot.out $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_CAPACITY) $(TEST_METAL_OWNERSHIP) $(TEST_METAL_SHADERS) $(TEST_METAL_KQUANTS) $(TEST_MODEL_LOAD_FAILURE) $(TEST_MODEL_LOAD_OOM) test-load-oom-* test-model-load-oom.err $(TEST_QUANTIZE_OOM) test-quantize-oom* $(TEST_MOE_HOST_BRIDGE) test-bridge-nemo* test-moe-host-bridge.err $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) \
 	      $(TEST_FILE_ID) test-file-identity.tmp \
 	      $(TEST_BUDGET) $(TEST_ATTRIB) $(TEST_MSG_OOM) $(TEST_SESSION_DF) $(TEST_STOP_CONSTRAINT) $(TEST_ROPE_YARN) $(TEST_LONGROPE) $(TEST_PREFILL_BATCH) $(TEST_CUDA_LONGROPE) $(TEST_CUDA_BATCH_COLS) $(TEST_CUDA_BATCH_Q35) $(TEST_ATTN_SCALE) $(TEST_DOT_ROUTE) \
 	      $(TMPL_CONF_RENDER) \

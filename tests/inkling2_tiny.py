@@ -282,7 +282,13 @@ if __name__ == "__main__":
                     help="the training context (R4.48.54: a chunk of 2048 needs a context past it)")
     ap.add_argument("--varied", action="store_true",
                     help="the expert stacks' NVFP4 scales varied and per-expert factors that are not powers of two")
+    ap.add_argument("--wide", action="store_true",
+                    help="R4.48.64.22.6.1: H 256 and 2 K/V heads of 64 (a K/V row of 128), so the dense projections can "
+                         "hold Q6_K's 256-value blocks and the q8 ring takes the wide decode core; the Makefile writes "
+                         "its Q6_K twin from it with Runner's own --rewrite")
     a = ap.parse_args()
+    if a.wide:
+        H, NKV, HD = 256, 2, 64
     if a.lora:
         kv, ts = _lora()
         _write(pathlib.Path(a.out), kv, ts)

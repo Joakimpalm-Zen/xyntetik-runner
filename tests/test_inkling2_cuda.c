@@ -86,6 +86,18 @@ static const int32_t PROMPT[N_TOK] = { 1, 5, 9, 2, 7, 3, 8, 4, 6, 0, 11, 13, 17,
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL: " __VA_ARGS__); printf("\n"); fails++; } else { printf("ok: " __VA_ARGS__); printf("\n"); } } while (0)
 
+// R4.48.64.22.6.1: a case that sets a switch for its own arms keeps the value it found, and puts it back when it ends
+// (empty when it was unset: every switch reads anything but "1" as off), so the suite run with the switches on in the
+// environment keeps them on for the cases after it
+static char *env_keep(const char *name) {
+    const char *v = getenv(name);
+    return v ? strdup(v) : NULL;
+}
+static void env_put_back(const char *name, char *kept) {
+    plat_setenv(name, kept ? kept : "");
+    free(kept);
+}
+
 static bool cpu_moe;   // the next loads' --cpu-moe
 static int n_seq;      // the next loads' slot count (model_params.n_seq: a server's --parallel)
 static int ctx_len;    // the next loads' -c (0: 64)
@@ -2329,17 +2341,18 @@ int main(int argc, char **argv) {
         {
             int same = 0, sets = 0, fit_same = 0;
             long mon[3] = { 0, 0, 0 }, moff[3] = { 0, 0, 0 };
+            char *um_kept = env_keep("RUNNER_INKLING2_CUDA_UPLOAD_MERGE");   // R4.48.64.22.6.1: the arms set here
             for (int f = 1; f <= 2; f++)
                 for (int q8 = 0; q8 < 2; q8++) {
                     long u0[3], u1[3], u2[3];
                     kv_q8_on = q8;
                     gpu_ink2_test_upload_merges(NULL, u0);
+                    plat_setenv("RUNNER_INKLING2_CUDA_UPLOAD_MERGE", "");   // the separate copies' arm, off whatever was set
                     model_t *sep = load(argv[f], true, false, 64);
                     float *a = sep ? rows_steps(sep) : NULL;
                     gpu_ink2_test_upload_merges(NULL, u1);
                     plat_setenv("RUNNER_INKLING2_CUDA_UPLOAD_MERGE", "1");
                     model_t *mg = load(argv[f], true, false, 64);
-                    plat_setenv("RUNNER_INKLING2_CUDA_UPLOAD_MERGE", "");
                     float *b = mg ? rows_steps(mg) : NULL;
                     gpu_ink2_test_upload_merges(NULL, u2);
                     kv_q8_on = false;
@@ -2352,6 +2365,7 @@ int main(int argc, char **argv) {
                     free(a); free(b);
                     drop(sep); drop(mg);
                 }
+            env_put_back("RUNNER_INKLING2_CUDA_UPLOAD_MERGE", um_kept);
             CHECK(same == sets && fit_same == sets && moff[0] == 0 && moff[1] == 0 && moff[2] == 0 && mon[0] > 0 &&
                   mon[1] > 0 && mon[2] > 0,
                   "(um) the merged uploads in the model: %d of %d row sets (F32 and BF16 dense, f32 and q8 rings, the "
@@ -3316,6 +3330,7 @@ int main(int argc, char **argv) {
         // read when each case's handle binds)
         const long e0 = gpu_ink2_test_attn_dcores(NULL);
         long wl[2] = { 0, 0 };
+        char *dw_kept = env_keep("RUNNER_INKLING2_CUDA_DECODE_WIDE");   // R4.48.64.22.6.1: the arms set here
         for (int wide = 0; wide < 2; wide++) {
         const long w0 = gpu_ink2_test_attn_dcws(NULL);
         plat_setenv("RUNNER_INKLING2_CUDA_DECODE_WIDE", wide ? "1" : "");
@@ -3336,7 +3351,7 @@ int main(int argc, char **argv) {
         }
         wl[wide] = gpu_ink2_test_attn_dcws(NULL) - w0;
         }
-        plat_setenv("RUNNER_INKLING2_CUDA_DECODE_WIDE", "");
+        env_put_back("RUNNER_INKLING2_CUDA_DECODE_WIDE", dw_kept);
         // R4.48.64.24: the single steps above (head_dim up to 128) ran the one-query core by K/V head
         const long e1 = gpu_ink2_test_attn_dcores(NULL);
         CHECK(e1 - e0 > 0, "(n8) the one-query core by K/V head: %ld launches over the cases above (want > 0)", e1 - e0);
@@ -4199,6 +4214,59 @@ int main(int argc, char **argv) {
             free(w); free(x); free(yr); free(ys);
         }
 #undef RNDU
+    }
+    // R4.48.64.22.6.1 (wq): the four Inkling CUDA switches together on a model they all reach. The wide tiny file's
+    // Q6_K twin (argv[7], test-inkling2-wide-q6k.gguf: H 256, a K/V row of 128, the attention projections and the head
+    // in Q6_K): every row with RUNNER_INKLING2_CUDA_DENSE_RB, _DECODE_WIDE, _DENSE_GROUP and _UPLOAD_MERGE all on equals
+    // every row with all four off, byte for byte, the K/V rings in float32 and in q8. -b 8, the first 16 ids as a prompt
+    // (two chunks of 8: the Q6_K products at 8 columns, where the row-blocked twin runs), then the other 8 one position
+    // a call (decode: the grouped projections, the merged uploads and, on the q8 ring, the wide core); the window of 8
+    // wraps the sliding rings. The wide core and the merges are counted on (want > 0); DENSE_RB and DENSE_GROUP have no
+    // count reachable from here, so they are held by the file's types and the chunk width. The four values found in the
+    // environment are put back.
+    {
+        static const char *const sw[4] = { "RUNNER_INKLING2_CUDA_DENSE_RB", "RUNNER_INKLING2_CUDA_DECODE_WIDE",
+                                           "RUNNER_INKLING2_CUDA_DENSE_GROUP", "RUNNER_INKLING2_CUDA_UPLOAD_MERGE" };
+        if (argc <= 7) {
+            CHECK(0, "(wq) the wide Q6_K tiny file is given (argv[7], test-inkling2-wide-q6k.gguf)");
+        } else {
+            char *kept[4];
+            for (int k = 0; k < 4; k++) kept[k] = env_keep(sw[k]);
+            int same = 0, sets = 0, q6 = 0;
+            long dw = 0, mg = 0;
+            gguf_file gw;
+            if (gguf_open_header(&gw, argv[7])) {   // the file's own types: the Q6_K projections DENSE_RB and the group take
+                for (uint64_t i = 0; i < gw.n_tensors; i++) q6 += gw.tensors[i].type == T_Q6_K;
+                gguf_close(&gw);
+            }
+            for (int q8 = 0; q8 < 2; q8++) {
+                kv_q8_on = q8;
+                for (int k = 0; k < 4; k++) plat_setenv(sw[k], "");
+                model_t *off = load(argv[7], true, false, 8);
+                float *a = off ? prompt_then_steps(off, 16) : NULL;
+                for (int k = 0; k < 4; k++) plat_setenv(sw[k], "1");
+                const long w0 = gpu_ink2_test_attn_dcws(NULL);
+                long u0[3], u1[3];
+                gpu_ink2_test_upload_merges(NULL, u0);
+                model_t *on = load(argv[7], true, false, 8);
+                float *b = on ? prompt_then_steps(on, 16) : NULL;
+                gpu_ink2_test_upload_merges(NULL, u1);
+                if (q8) dw += gpu_ink2_test_attn_dcws(NULL) - w0;
+                for (int k = 0; k < 3; k++) mg += u1[k] - u0[k];
+                same += a && b && model_inkling2_cuda(off) && model_inkling2_cuda(on) &&
+                        !memcmp(a, b, sizeof(float) * N_TOK * (size_t)off->n_vocab);
+                sets++;
+                free(a); free(b);
+                drop(off); drop(on);
+            }
+            kv_q8_on = false;
+            for (int k = 0; k < 4; k++) env_put_back(sw[k], kept[k]);
+            CHECK(same == sets && q6 >= 21 && dw > 0 && mg > 0,
+                  "(wq) the four switches on against all off on the wide Q6_K file: %d of %d row sets (f32 and q8 rings, "
+                  "a 16-id prompt in two chunks of 8, then 8 decode steps) equal byte for byte (want all); %d Q6_K "
+                  "tensors (want 21); wide-core launches %ld on the q8 ring, merged uploads %ld (want > 0 each)",
+                  same, sets, q6, dw, mg);
+        }
     }
     printf(fails ? "FAIL %d\n" : "PASS\n", fails);
     return fails ? 1 : 0;
