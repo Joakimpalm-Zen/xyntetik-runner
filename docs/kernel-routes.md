@@ -327,8 +327,8 @@ Around the matvec:
     while the chain warps run tile t, each forming its chunks' sums in the
     pair's tree from the e it holds. The same bits; at 32K keys a global
     call's logits and core take about 380 us together, against 1,280.
-  - R4.48.64.22.7: under `RUNNER_INKLING2_CUDA_DECODE_WIDE=1` (default off
-    until its Windows CUDA run), on a q8 ring whose rows are a multiple of
+  - R4.48.64.22.7: with `RUNNER_INKLING2_CUDA_DECODE_WIDE` on (the default
+    since R4.48.64.22.6; `=0` turns it off), on a q8 ring whose rows are a multiple of
     4 bytes (C a multiple of 64, as Inkling 2 Mini's 1,024), the core is
     `k_ink2_attn_dcore_w_q8`. At depth `k_ink2_attn_dcore_q8` waited on its
     V reads: each block reads a 34-byte slice of every row. The wide core
@@ -349,8 +349,8 @@ Around the matvec:
     decode 30.3 against 34.1 ms a token; at a 512-token fill decode takes
     23.54 against 23.60 ms a token; the prompt moves by under 1% at both
     lengths.
-  - R4.48.64.22.10.1: under `RUNNER_INKLING2_CUDA_UPLOAD_MERGE=1` (default
-    off until its Windows CUDA run), a decode step's uploads on the per-op
+  - R4.48.64.22.10.1: with `RUNNER_INKLING2_CUDA_UPLOAD_MERGE` on (the
+    default since R4.48.64.22.6; `=0` turns it off), a decode step's uploads on the per-op
     route that land in one reserved buffer go up as one copy each:
     - an attention block's three different input rows (q, k and v, contiguous
       on the host), into `bxq` with k and v after q;
@@ -402,14 +402,14 @@ Around the matvec:
     unpublished 12 GB test file at context 102,400 (q8 ring, chunks of 256)
     the prompt reads 225.9 tokens a second at a 32K fill (145.2 with the
     switch) and 194.9 at a 98K fill (85.1 before).
-  - R4.48.64.22.3: `RUNNER_INKLING2_CUDA_DENSE_GROUP=1` groups the five
+  - R4.48.64.22.3: `RUNNER_INKLING2_CUDA_DENSE_GROUP` (on by default since
+    R4.48.64.22.6; `=0` turns it off) groups the five
     independent attention projections (Q, K, V, relative states and gate)
     into one launch during per-op decode. The output projection still runs
     after gated attention. Each product uses the same row arithmetic, so
-    outputs are byte-identical with the switch on or off. The switch
-    defaults to off pending the Windows CUDA run.
-  - R4.48.64.22.5: under `RUNNER_INKLING2_CUDA_DENSE_RB=1` (default off until
-    the Windows CUDA run of the Inkling suite) the prompt's dense Q6_K
+    outputs are byte-identical with the switch on or off.
+  - R4.48.64.22.5: with `RUNNER_INKLING2_CUDA_DENSE_RB` on (the default since
+    R4.48.64.22.6; `=0` turns it off) the prompt's dense Q6_K
     products (the attention's q, k, v, gate, rel and output) run as one launch
     of `k_gemvb_q6_K_rb4` over every column of the chunk: the 16-column twin
     with 4 rows a warp instead of 2, so each column's x loads serve 4 rows.
@@ -430,6 +430,13 @@ Around the matvec:
     the host. Gate: `test-inkling2-cuda` (drb), every
     value against the per-column launches at 1 to 257 columns, with the kernel
     on and off.
+  - R4.48.64.22.6: the four switches above (`RUNNER_INKLING2_CUDA_DENSE_RB`,
+    `_DECODE_WIDE`, `_DENSE_GROUP` and `_UPLOAD_MERGE`) are on by default. The
+    value `0` turns one off and prints one line at load saying so; unset,
+    empty or `1` leaves it on. Each keeps every output bit. Gates:
+    `test-inkling2-cuda` (wq), the four on against the four off on the wide
+    Q6_K tiny file with each switch's launches or merges counted on and zero
+    off, and (swd), each switch's `0`, empty and `1` with the rows unchanged.
   - Gates, on a CUDA host: `test-inkling2-cuda` (n) (the core cases against the
     reference kernel, the tiled launches counted, and the tiny files' model
     rows against the per-key kernels at 24 and 40 positions), (n8) and (pc)

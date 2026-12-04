@@ -853,7 +853,7 @@ bool       gpu_ink2_test_add_softcap(gpu_ink2 *h, const float *a, const float *b
 // or NVFP4 product of at least 16 columns runs batched (k_mv_bf16_b, k_ink2_mv_nvfp4_b; the expert body's NVFP4 tiles,
 // k_mvsegb_nvfp4; BF16 experts stay per column), the same bits
 void       gpu_ink2_test_mv_ref(gpu_ink2 *h, int on);
-// TEST-ONLY (R4.48.64.22.5): the dense Q6_K row-blocked twin (RUNNER_INKLING2_CUDA_DENSE_RB=1; default off) on (1)
+// TEST-ONLY (R4.48.64.22.5): the dense Q6_K row-blocked twin (RUNNER_INKLING2_CUDA_DENSE_RB, on by default since R4.48.64.22.6) on (1)
 // or off (0) for this handle, -1 leaving it; returns the row-blocked dispatches so far, or -1 where the kernel did not load
 long       gpu_ink2_test_dense_rb(gpu_ink2 *h, int on);
 // TEST-ONLY: the products run batched so far (each batched dense product and each tiled expert product counts once),
@@ -917,10 +917,10 @@ const char *gpu_ink2_prompt_core_why(gpu_ink2 *h);
 // equal byte for byte; off (0) the production pair
 void       gpu_ink2_test_attn_ref(gpu_ink2 *h, int on);
 // R4.48.64.22.7 TEST-ONLY: on (1), a q8 ring's one-query core is the wide k_ink2_attn_dcore_w_q8 where it applies (as
-// RUNNER_INKLING2_CUDA_DECODE_WIDE=1 sets it); off (0) k_ink2_attn_dcore_q8, the reference it must equal byte for byte
+// RUNNER_INKLING2_CUDA_DECODE_WIDE sets it, on by default since R4.48.64.22.6); off (0) k_ink2_attn_dcore_q8, the reference it must equal byte for byte
 void       gpu_ink2_test_attn_wide_dcore(gpu_ink2 *h, int on);
 // R4.48.64.22.10.1 TEST-ONLY: on (1), a decode step's uploads that share a reserved buffer go up as one copy each (as
-// RUNNER_INKLING2_CUDA_UPLOAD_MERGE=1 sets it); off (0) the separate copies, the reference whose rows it must equal
+// RUNNER_INKLING2_CUDA_UPLOAD_MERGE sets it, on by default since R4.48.64.22.6); off (0) the separate copies, the reference whose rows it must equal
 void       gpu_ink2_test_upload_merge(gpu_ink2 *h, int on);
 // step 2b: gpu_ink2_attn_block's ten buffers allocated now for a chunk of T (H the hidden width, C a layer's K/V row
 // width, R its dynamic taps nkv x K, nhdr its relative states nh x dr, Q its query width: each the largest layer's),
@@ -1024,6 +1024,10 @@ bool gpu_ink2_test_dense_group(gpu_ink2 *h, const int *views, const int *types, 
 long       gpu_ink2_test_attn_dcores(gpu_ink2 *h);
 // R4.48.64.22.7 (TEST-ONLY): of those, the wide q8 cores (k_ink2_attn_dcore_w_q8) launched so far (h unused)
 long       gpu_ink2_test_attn_dcws(gpu_ink2 *h);
+// TEST-ONLY (R4.48.64.22.6): the row-blocked dense Q6_K launches (RUNNER_INKLING2_CUDA_DENSE_RB) and the grouped
+// decode projections (RUNNER_INKLING2_CUDA_DENSE_GROUP) in this process so far, every handle (h may be NULL)
+long       gpu_ink2_test_dense_rbs(gpu_ink2 *h);
+long       gpu_ink2_test_dense_groups(gpu_ink2 *h);
 // R4.48.64.22.10.1 (TEST-ONLY): the merged uploads made so far in this process (h unused): out[0] attention inputs,
 // out[1] message rows, out[2] the expert body's tables with its row; -1 each without CUDA
 void       gpu_ink2_test_upload_merges(gpu_ink2 *h, long out[3]);

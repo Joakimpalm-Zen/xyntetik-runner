@@ -617,6 +617,8 @@ void gpu_ink2_test_prompt_stats(gpu_ink2 *h, long out[3]) { (void)h; (void)out; 
 long gpu_ink2_test_attn_tiles(gpu_ink2 *h) { (void)h; return -1; }
 long gpu_ink2_test_attn_dcores(gpu_ink2 *h) { (void)h; return -1; }
 long gpu_ink2_test_attn_dcws(gpu_ink2 *h) { (void)h; return -1; }
+long gpu_ink2_test_dense_rbs(gpu_ink2 *h) { (void)h; return -1; }
+long gpu_ink2_test_dense_groups(gpu_ink2 *h) { (void)h; return -1; }
 void gpu_ink2_test_upload_merges(gpu_ink2 *h, long out[3]) { (void)h; for (int k = 0; out && k < 3; k++) out[k] = -1; }
 long gpu_ink2_test_attn_pcores(gpu_ink2 *h) { (void)h; return -1; }
 int gpu_ink2_prompt_sizes(const gpu_ink2 *h, const gpu_ink2_step_app *app, int n_app, int loop_start, int H, int V,
