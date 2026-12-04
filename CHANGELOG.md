@@ -37,7 +37,7 @@ The per-change selective mix figures below were measured as the changes merged, 
   - **Turning one off:** set its variable to `0`. One line at load says which is off; before, the line named a switch turned on. Unset, empty or `1` leaves it on.
   - **Why now:** each shipped off until the Inkling CUDA suite had run on Windows. It has: STRICT and release-recipe builds, every case passing with the four on and with them off. The model's rows were also equal with the four on and off, on both K/V rings:
     - on the suite's fixtures on Linux and on Windows;
-    - on the three admitted Inkling 2 Mini files and two unpublished test files on Linux;
+    - on the three admitted Inkling 2 Mini files and two further test files on Linux;
     - after long fills on Linux.
   - **Tests:** `tests/test_inkling2_cuda.c`:
     - (wq) counts each switch where it acts, more than zero with the four on and zero with them off;
