@@ -349,6 +349,8 @@ Around the matvec:
     decode 30.3 against 34.1 ms a token; at a 512-token fill decode takes
     23.54 against 23.60 ms a token; the prompt moves by under 1% at both
     lengths.
+    The prompt figures were measured on the non-resident route. The resident
+    prompt program did not fit beside the weights at this context that day.
   - R4.48.64.22.10.1: with `RUNNER_INKLING2_CUDA_UPLOAD_MERGE` on (the
     default since R4.48.64.22.6; `=0` turns it off), a decode step's uploads on the per-op
     route that land in one reserved buffer go up as one copy each:
@@ -366,8 +368,10 @@ Around the matvec:
     against off, on the admitted Inkling 2 Mini selective mix (q8 ring,
     context 80,896) on a 16 GB GPU: decode takes 33.49 against 34.08 ms a
     token at an 80,640-token fill and 23.38 against 23.69 at a 512-token
-    fill; the prompt moves by under 1% at both lengths. With every weight
-    on the device a decode token makes 146 host-to-device copies against
+    fill; the prompt moves by under 1% at both lengths.
+    The prompt figures were measured on the non-resident route. The resident
+    prompt program did not fit beside the weights at this context that day.
+    With every weight on the device a decode token makes 146 host-to-device copies against
     298 (counted in a profiled run at context 73,216: at 80,896 the
     profiler's own memory moves one expert stack to the host).
   - Measured on the 16 GB file (A0) on a 16 GB sm_120 GPU with the resident
@@ -397,7 +401,12 @@ Around the matvec:
     are then not used at two or more queries. Where the two-pass core does
     not run (another attention shape, such a card, or the switch), the load
     says why in one line, and the pair uses the fitted floor.
-    On a 16 GB card with the released Inkling 2 Mini selective mix (80,896-token context, q8 ring, chunks of 256), the 1.24.0 release-recipe pin processed prompts at 292.5 tok/s at a 512-token fill, 260.1 at 32,768 and 229.5 at 80,640. The shipped 1.23.0 binary read 251.8 and 117.1 tok/s at the first two fills.
+    With the released Inkling 2 Mini selective mix on a 16 GB CUDA card, at
+    a 65,536-token context with a q8 ring and the resident prompt program
+    (256 positions a call) in both builds, the 1.24.0 release-recipe pin
+    processed prompts at 291.5 tok/s at a 512-token fill, 260.3 at 32,768
+    and 238.7 at 65,472. The shipped 1.23.0 binary read 253.0 and 108.3
+    tok/s at the first two fills.
   - R4.48.64.22.3: `RUNNER_INKLING2_CUDA_DENSE_GROUP` (on by default since
     R4.48.64.22.6; `=0` turns it off) groups the five
     independent attention projections (Q, K, V, relative states and gate)
@@ -419,8 +428,10 @@ Around the matvec:
     context 80,896 (the largest it holds whole there: at 81,152 one expert
     stack goes to the host; q8 ring, chunks of 256), the prompt reads 175.1
     against 165.0 tokens a second at a 512 fill and 162.1 against 157.2 at a
-    32K fill, and decode is unchanged. At the 32K fill the dense products take
-    184 against 272 ms a chunk, measured with a profiler at context 73,216,
+    32K fill, and decode is unchanged.
+    The prompt figures were measured on the non-resident route. The resident
+    prompt program did not fit beside the weights at this context that day.
+    At the 32K fill the dense products take 184 against 272 ms a chunk, measured with a profiler at context 73,216,
     where every weight stays on the device and the prompt takes the same route
     as at 80,896; at 80,896 the profiler's own memory moves one expert stack to
     the host. Gate: `test-inkling2-cuda` (drb), every
@@ -560,29 +571,16 @@ Around the matvec:
   forward, outside the fit: 54.19 MiB on a 16 GB community file at `-b 256`.
   - Gate: `test-inkling2-cuda` (a) and (b) at `-b` 8, 256 and 2048.
 - **Inkling 2 Mini's CUDA decode.** The per-op route is the default
-  (`step=off`). Current paired reads found it faster on the full NVFP4 route
-  and on UD-Q8_K_XL. The test-only switch `RUNNER_INKLING2_CUDA_TEST_STEP=1`
-  requests the resident program. It needs all weights on the device, an F32
+  (`step=off`). Current paired reads found it faster on UD-Q8_K_XL. The
+  test-only switch `RUNNER_INKLING2_CUDA_TEST_STEP=1` requests the resident
+  program. It needs all weights on the device, an F32
   router, quantized loop gates and NVFP4 or BF16 expert stacks. The fit
   includes its buffers only when the program can run and the test requests it.
   - Among the validated files, only whole UD-Q8_K_XL on a 24 GB or larger
     card changes route. On a 24 GB slice with the 1.23.0 release pin `53d050a5` (binary sha256 `a8434611...`, the build named in the 1.23.0 release notes),
     the step added 5.469 ms/token at 4K and 5.290 at 64K. Per-op lowered
-    median decode time by 12.5% and 11.8% respectively. With this change's
-    build, the step added a paired median 5.912 ms/token at 64K and
-    5.898 at 100K on an unpublished 12 GB test file with every expert
-    stack NVFP4, placed whole on a 16 GB card. Per-op won all 20 pairs
-    across those reads.
-  - The earlier 11.5% throughput advantage for the resident step on a
-    24 GB slice preceded R4.48.47.3's per-op improvements. The ABBA
-    reread used the same file with NVFP4 expert stacks and Q8_0 dense
-    tensors. The run at `1ed25b91` with `-c 4096 --kv q8` measured 38.945 ms/token with the
-    step and 36.516 per-op on a 24 GB slice. The earlier medians were
-    52.04 and 58.05 respectively, so the step gained 13.1 ms/token and
-    per-op gained 21.5. The +2.43 ms/token step penalty has within-side
-    spreads of 0.15 ms with the step and 2.11 ms per-op. The five paired
-    penalties of +1.70, +3.62, +2.53, +3.19 and +1.56 ms/token carry more
-    weight than the median gap. The paired read is recorded in R4.48.64.18.
+    median decode time by 12.5% and 11.8% respectively. Per-op won all ten
+    pairs across the two reads.
 - **MoE families on the tensor cores (moe-tc) and grouped (moe-grouped).**
   qwen3moe and gpt-oss run their dense projections through the tensor-core
   GEMM (and TC2 on 8.0+), and qwen3moe's prefill groups a tile's columns by

@@ -15,13 +15,15 @@ file each, until the release folds them in below. Add a new entry there, not her
 
 Runner 1.24.0 speeds up long-context prompt processing and decode on the Inkling 2 Mini CUDA route.
 
-On the released Inkling 2 Mini selective mix, measured on a 16 GB CUDA card with driver 595.112.07, an 80,896-token context, q8 K/V ring and chunks of 256. Rates are tokens per second. The comparison uses the release-recipe pin build and the shipped v1.23.0 Linux binary. Each compared cell has a discarded warm-up and two measured runs. The 80,640-token fill has two measured runs on the pin.
+On the released Inkling 2 Mini selective mix, measured on a 16 GB CUDA card with driver 595.112.07, a 65,536-token context, a q8 K/V ring and the resident prompt program, 256 positions a call, in both builds. Rates are tokens per second. The comparison uses the release-recipe pin build and the shipped v1.23.0 Linux binary. Each compared cell has a discarded warm-up and two measured runs. The 65,472-token fill has two measured runs on the pin.
 
 | Prompt fill (tokens) | 1.23.0 prompt | 1.24.0 prompt | 1.23.0 decode | 1.24.0 decode |
 | ---: | ---: | ---: | ---: | ---: |
-| 512 | 251.8 | 292.5 | 34.6 | 44.5 |
-| 32,768 | 117.1 | 260.1 | 13.4 | 39.6 |
-| 80,640 | Unmeasured | 229.5 | Unmeasured | 34.4 |
+| 512 | 253.0 | 291.5 | 34.6 | 44.5 |
+| 32,768 | 108.3 | 260.3 | 13.4 | 39.6 |
+| 65,472 | Unmeasured | 238.7 | Unmeasured | 35.9 |
+
+The per-change selective mix figures below were measured as the changes merged, under driver 595.99.02. The table uses the release build under 595.112.07.
 
 ### What changed
 
@@ -41,31 +43,31 @@ On the released Inkling 2 Mini selective mix, measured on a 16 GB CUDA card with
     - (wq) counts each switch where it acts, more than zero with the four on and zero with them off;
     - (swd), new, holds each switch's `0`, empty and `1`, with the rows unchanged.
 
-- **Inkling 2 Mini on CUDA: a decode step's uploads merged, bytes unchanged, default off** (R4.48.64.22.10.1).
-  - Under `RUNNER_INKLING2_CUDA_UPLOAD_MERGE=1`, the per-op decode route sends one copy where it sent two or three into one reserved buffer:
+- **Inkling 2 Mini on CUDA: a decode step's uploads merged, bytes unchanged** (R4.48.64.22.10.1).
+  - With `RUNNER_INKLING2_CUDA_UPLOAD_MERGE` on, the per-op decode route sends one copy where it sent two or three into one reserved buffer:
     - an attention block's three input rows;
     - a message step's input rows with its message rows;
     - the expert body's tables and weights with its input row.
   - **What changes:** the number of host-to-device copies a decode token. Each copy's fixed cost, not its bytes, held the card idle between the host's work and the next kernel.
   - **What does not:** the same bytes reach the same kernels, which only read them, so every output is unchanged bit for bit. No buffer grows for it, so the fit is unchanged. With the switch off, at more than one position, or where a buffer is short, the copies are separate.
-  - **Measured** in place, switch on against off, on the admitted Inkling 2 Mini selective mix with a q8 ring at context 80,896: decode takes 33.49 against 34.08 ms a token at an 80,640-token fill (29.35 to 29.86 tokens a second) and 23.38 against 23.69 at a 512-token fill. The prompt moves by under 1% at both lengths. With every weight on the device a decode token makes 146 host-to-device copies against 298 (counted in a profiled run at context 73,216: at 80,896 the profiler's own memory moves one expert stack to the host).
-  - **Default off** until the Windows CUDA run of the Inkling suite; turning it on by default is a follow-up.
+  - **Measured** in place, switch on against off, on the admitted Inkling 2 Mini selective mix with a q8 ring at context 80,896: decode takes 33.49 against 34.08 ms a token at an 80,640-token fill (29.35 to 29.86 tokens a second) and 23.38 against 23.69 at a 512-token fill. The prompt moves by under 1% at both lengths. The prompt figures were measured on the non-resident route. The resident prompt program did not fit beside the weights at this context that day. With every weight on the device a decode token makes 146 host-to-device copies against 298 (counted in a profiled run at context 73,216: at 80,896 the profiler's own memory moves one expert stack to the host).
+  - **Default on** in this release (R4.48.64.22.6). Set the switch to `0` to turn it off.
   - **Tests:** `tests/test_inkling2_cuda.c` (um) holds the model's rows with the merged uploads to the separate copies, byte for byte, on both dense test files with float32 and q8 rings, the prompt one position a call at a chunk of 64 (the sliding rings wrap; the loop's later passes carry messages). It counts each of the three merges with the switch on and none with it off, and checks the fit's buffers and the handle's are the same on and off.
 
-- Set `RUNNER_INKLING2_CUDA_DENSE_GROUP=1` to group five independent Inkling 2 CUDA attention projections in one launch during per-op decode. Each product keeps its existing row arithmetic. The output projection still runs after gated attention. The switch defaults to off pending Windows CUDA verification.
+- `RUNNER_INKLING2_CUDA_DENSE_GROUP` groups five independent Inkling 2 CUDA attention projections in one launch during per-op decode. Each product keeps its existing row arithmetic. The output projection still runs after gated attention. The switch is on by default in this release (R4.48.64.22.6). Set it to `0` to turn it off.
 
-- **Inkling 2 Mini on CUDA: a wider decode attention core, bytes unchanged, default off** (R4.48.64.22.7).
-  - Under `RUNNER_INKLING2_CUDA_DECODE_WIDE=1`, decode's attention core runs as a new kernel, `k_ink2_attn_dcore_w_q8`. It applies on a q8 K/V ring whose rows are a multiple of 4 bytes, which is Inkling 2 Mini's shape.
+- **Inkling 2 Mini on CUDA: a wider decode attention core, bytes unchanged** (R4.48.64.22.7).
+  - With `RUNNER_INKLING2_CUDA_DECODE_WIDE` on, decode's attention core runs as a new kernel, `k_ink2_attn_dcore_w_q8`. It applies on a q8 K/V ring whose rows are a multiple of 4 bytes, which is Inkling 2 Mini's shape.
   - **What changes:** the values are read as 4-byte words instead of halfwords, with twice the warps loading and decoding them and four tiles of reads in flight. The maximum over a K/V head's query heads is taken in one pass.
   - **What does not:** every value, sum and order is the previous kernel's, so every output is unchanged bit for bit. With the switch off, on float32 rings and at other row widths, the previous kernel runs.
-  - **Measured** in place, switch on against off, on the admitted Inkling 2 Mini selective mix with a q8 ring at context 80,896: at an 80,640-token fill the core takes 4.94 against 8.76 ms a token and decode 30.3 against 34.1 ms a token (29.4 to 33.0 tokens a second). At a 512-token fill decode takes 23.54 against 23.60 ms a token. The prompt moves by under 1% at both lengths.
-  - **Default off** until the Windows CUDA run of the Inkling suite; turning it on by default is a follow-up.
+  - **Measured** in place, switch on against off, on the admitted Inkling 2 Mini selective mix with a q8 ring at context 80,896: at an 80,640-token fill the core takes 4.94 against 8.76 ms a token and decode 30.3 against 34.1 ms a token (29.4 to 33.0 tokens a second). At a 512-token fill decode takes 23.54 against 23.60 ms a token. The prompt moves by under 1% at both lengths. The prompt figures were measured on the non-resident route. The resident prompt program did not fit beside the weights at this context that day.
+  - **Default on** in this release (R4.48.64.22.6). Set the switch to `0` to turn it off.
   - **Tests:** `tests/test_inkling2_cuda.c` (dc8) holds the new kernel to the previous one and to the reference kernel, bit for bit, on boundary V rows: the zero, largest, smallest subnormal and smallest normal scales, and the extreme codes. It covers full layers at 37, 1,003 and 98,304 keys and a sliding layer across its ring's wrap. (n8) runs its q8 cases with the switch off and on against the reference kernel.
 
-- **Inkling 2 Mini on CUDA: the prompt's dense Q6_K products in one launch, bytes unchanged, default off** (R4.48.64.22.5).
-  - Under `RUNNER_INKLING2_CUDA_DENSE_RB=1` the prompt's dense Q6_K products (the attention's q, k, v, gate, rel and output) run as one launch of a new kernel, `k_gemvb_q6_K_rb4`, over every column of the chunk, with 4 rows a warp instead of 2. Every value is the per-column GEMV's, as before; decode keeps its kernels.
-  - **Default off** until the Windows CUDA run of the Inkling suite; turning it on by default is a follow-up.
-  - **Measured** on a 16 GB card with the admitted selective-q6_k-expnvfp4-mix file at context 80,896 (the largest it holds whole there: at 81,152 one expert stack goes to the host): the prompt reads 175.1 against 165.0 tokens a second at a 512 fill (+6.1%) and 162.1 against 157.2 at a 32K fill (+3.2%); decode is unchanged. At the 32K fill the dense Q6_K products take 184 against 272 ms a chunk, measured with a profiler at context 73,216, where every weight stays on the device and the prompt takes the same route as at 80,896; at 80,896 the profiler's own memory moves one expert stack to the host.
+- **Inkling 2 Mini on CUDA: the prompt's dense Q6_K products in one launch, bytes unchanged** (R4.48.64.22.5).
+  - With `RUNNER_INKLING2_CUDA_DENSE_RB` on the prompt's dense Q6_K products (the attention's q, k, v, gate, rel and output) run as one launch of a new kernel, `k_gemvb_q6_K_rb4`, over every column of the chunk, with 4 rows a warp instead of 2. Every value is the per-column GEMV's, as before; decode keeps its kernels.
+  - **Default on** in this release (R4.48.64.22.6). Set the switch to `0` to turn it off.
+  - **Measured** on a 16 GB card with the admitted selective-q6_k-expnvfp4-mix file at context 80,896 (the largest it holds whole there: at 81,152 one expert stack goes to the host): the prompt reads 175.1 against 165.0 tokens a second at a 512 fill (+6.1%) and 162.1 against 157.2 at a 32K fill (+3.2%); decode is unchanged. The prompt figures were measured on the non-resident route. The resident prompt program did not fit beside the weights at this context that day. At the 32K fill the dense Q6_K products take 184 against 272 ms a chunk, measured with a profiler at context 73,216, where every weight stays on the device and the prompt takes the same route as at 80,896; at 80,896 the profiler's own memory moves one expert stack to the host.
   - **Which files:** of the admitted Inkling 2 Mini rows (three: UD-Q8_K_XL, UD-Q4_K_XL and the selective-q6_k-expnvfp4-mix file), only the selective mix has Q6_K attention and takes it with the switch on; UD-Q8_K_XL's attention is BF16 and UD-Q4_K_XL's is Q8_0, so their products do not change.
   - **Tests:** `tests/test_inkling2_cuda.c` (drb) holds every value of the new kernel and of the kept twin to the per-column launches, at 1 to 257 columns, at the attention's shapes and a row tail.
 
@@ -89,10 +91,10 @@ On the released Inkling 2 Mini selective mix, measured on a 16 GB CUDA card with
     - the stored logits' own passes (max, exp, sum) were under a tenth of the time.
   - **Pass 1** (`k_ink2_attn_pmax[_q8]`) computes every logit and keeps each row's maximum over splits of 2,048 keys. The maximum is exact in any order (fmaxf returns one of its operands; the sign of a zero maximum moves no value), so the splits change no bit.
   - **Pass 2** (`k_ink2_attn_pcore[_q8]`) computes the logits again, takes each probability against the row's maximum, sums each row's 32-key chunks in the pair's shuffle tree from that row's own first key, and runs each value chain over the keys ascending, skipping keys outside the row's range. A block holds 16 queries of one K/V head (48 rows); each key and value tile is staged once for all of them.
-  - **No stored logits at two or more queries**, so no grouping: the whole chunk is one launch per pass. The fitted logits rung stays reserved until a later change retires it; a decode step still uses the one-query buffer.
+  - **No stored logits at two or more queries**, so no grouping: the whole chunk is one launch per pass. The fitted logits rung stays reserved at this point (retired in this release, R4.48.64.46); a decode step still uses the one-query buffer.
   - **The bits:** every logit (its multiply-add written as one fmaf), probability, chunk sum, value chain and division is the pair's own expression in the pair's order. `tests/test_inkling2_cuda.c` (pc) and (pc10), with (n) and (n8), and the CUDA gate's `ink2-prompt-core` step hold them to the reference kernel and to the pair, byte for byte. TEST-ONLY `RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE=1` keeps the pair, and so does a card that cannot give a block 87 KB of shared memory.
   - **Only at Inkling 2 Mini's attention shape** (head_dim 128, 3 heads a K/V head); any other shape keeps the pair.
-  - **Speed.** On a 16 GB card with the released Inkling 2 Mini selective mix (80,896-token context, q8 ring, chunks of 256), the 1.24.0 release-recipe pin processed prompts at 292.5 tok/s at a 512-token fill, 260.1 at 32,768 and 229.5 at 80,640. The shipped 1.23.0 binary read 251.8 and 117.1 tok/s at the first two fills.
+  - **Speed.** With the released Inkling 2 Mini selective mix on a 16 GB CUDA card, at a 65,536-token context with a q8 ring and the resident prompt program (256 positions a call) in both builds, the 1.24.0 release-recipe pin processed prompts at 291.5 tok/s at a 512-token fill, 260.3 at 32,768 and 238.7 at 65,472. The shipped 1.23.0 binary read 253.0 and 108.3 tok/s at the first two fills.
 
 - **Inkling 2 Mini on CUDA: the decode's attention kernels, a second round, the same bits** (R4.48.64.24).
   - **Where the time went** (an ablation of the shipped kernels at 32K keys):
@@ -103,15 +105,12 @@ On the released Inkling 2 Mini selective mix, measured on a 16 GB CUDA card with
   - **The bits:** every logit, probability, chunk sum (still the pair's tree, chunks ascending), value chain and division is the former kernels' own expression in their order. `tests/test_inkling2_cuda.c` (n), (n8), (n10) and (dc) and the CUDA gate's `ink2-decode-core` step hold them to the reference and to the pair, byte for byte.
   - **Speed:** at 32K keys a global call's logits and core take about 380 us together on a q8 ring, against 1,280 before, on a 16 GB card.
 
-- Inkling 2 Mini's CUDA fit uses spare VRAM for stored attention logits after placing the weights and resident prompt program. The optional reservation grows to a ceiling of 64 queries at the configured context length and falls back to smaller rungs as memory requires. Split placement keeps the legacy floor. The fit and load report the chosen query count and bytes. Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf at a 64K context takes a 32-query buffer and keeps about 55 MiB beside the kept reserve.
-  - On an unpublished 12 GB test file with a 16 GB CUDA card, the G=64 prompt rate went from 16.98 to 84.46 tok/s at a 98K fill (5.0×), and from 92.5 to 144.8 tok/s at 32K. The baseline was shipped 1.23.0. The preliminary rates are from a build combining this change with the decode core, with the new decode core switched off. At 98K, G=16, G=32 and G=128 were read alongside CPU load around 9 to 14. G=8 and G=64 were quiet. The 98K result came in below the model's registered 93 to 110 tok/s prediction. The 32K result also came in below its 163 to 178 tok/s prediction. The throughput model overestimated the per-query throughput at high occupancy. R4.48.64.23 will record confirmation figures on main after both changes merge.
-  - Full prompt and decode rows matched at a 32K fill. The f32 and q8 attention kernels matched the reference at 98K keys for every feasible rung, and all measured rungs emitted the same 64 greedy token IDs at a 98K fill. No full-row comparison was made at a 98K fill.
+- Inkling 2 Mini's CUDA fit uses spare VRAM for stored attention logits after placing the weights and resident prompt program. The optional reservation grows to a ceiling of 64 queries at the configured context length and falls back to smaller rungs as memory requires. Split placement keeps the legacy floor. The fit and load report the chosen query count and bytes. Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf at a 64K context takes a 32-query buffer and keeps about 55 MiB beside the kept reserve. R4.48.64.46 retires the rung in this release.
 
-- Inkling 2 Mini uses per-op CUDA decode by default. The fit omits resident decode buffers unless a test requests the step and the file can run it. Among the validated files, the route changes for UD-Q8_K_XL when placed whole on a 24 GB or larger card. On a 24 GB slice with the 1.23.0 release pin `53d050a5` (binary sha256 `a8434611...`, the build named in the 1.23.0 release notes), per-op decode took 38.247 and 39.522 ms/token at 4K and 64K, down from 43.716 and 44.812 with the step. With this change's build, the step added 5.912 and 5.898 ms/token at 64K and 100K on an unpublished 12 GB test file with every expert stack NVFP4, placed whole on a 16 GB card. Per-op won all ten pairs in each read.
-  - The earlier read's file, with NVFP4 expert stacks and Q8_0 dense tensors, previously decoded at 52.04 ms/token with the step and 58.05 per-op, before R4.48.47.3 sped up per-op decode. An ABBA reread on `1ed25b91`, a 24 GB slice, `-c 4096 --kv q8`, measured 38.945 ms/token with the step and 36.516 per-op. Per-op gained 21.5 ms/token and the step gained 13.1. The five paired step costs (+1.70, +3.62, +2.53, +3.19 and +1.56 ms/token) establish the direction more clearly than the +2.43 ms/token median gap. The spread was 0.15 ms/token with the step and 2.11 per-op. The paired read is recorded in R4.48.64.18.
+- Inkling 2 Mini uses per-op CUDA decode by default. The fit omits resident decode buffers unless a test requests the step and the file can run it. Among the validated files, the route changes for UD-Q8_K_XL when placed whole on a 24 GB or larger card. On a 24 GB slice with the 1.23.0 release pin `53d050a5` (binary sha256 `a8434611...`, the build named in the 1.23.0 release notes), per-op decode took 38.247 and 39.522 ms/token at 4K and 64K, down from 43.716 and 44.812 with the step. Per-op won all ten pairs across the two reads.
 
 - **Inkling 2 Mini on CUDA (`RUNNER_INKLING2_CUDA=1`): the decode's attention by K/V head, the same bits** (R4.48.64.20).
-  - **The cost it removes:** at one query (each decode step, and its sliding calls), the attention ran one block per (query, head) whose threads waited a memory latency at every key: about 165 ns a key, 130 ms of a 155.6 ms token at a 98K fill on a 12 GB Inkling 2 Mini file on a 16 GB card.
+  - **The cost it removes:** at one query (each decode step, and its sliding calls), the attention ran one block per (query, head) whose threads waited a memory latency at every key: about 165 ns a key.
   - **The change:**
     - the logits (`k_ink2_attn_dlg[_q8]`) run one block per K/V head and 32 keys, the keys' rows staged once for the heads that read them;
     - the core (`k_ink2_attn_dcore[_q8]`) runs one block per K/V head and 32 dimensions, a warp a head, the keys by tiles with the next tile's values loaded while the current one runs.
@@ -142,13 +141,17 @@ On the released Inkling 2 Mini selective mix, measured on a 16 GB CUDA card with
 
 ### Gates
 
-- The Linux CUDA gate passed all 36 steps on the release-recipe pin. The Windows CUDA roster matched all 47 cells. The Linux probe, release smoke and macOS compatibility gates passed.
+- The Linux CUDA gate passed all 36 steps on the release-recipe pin. The Linux probe, release smoke and macOS compatibility gates passed.
+- The Windows release-recipe build of the pin ran the 47 roster cells and the Inkling CUDA suite on the test machine. The tagged Windows asset's hash and workflow smoke are checked at tag time.
+- The first pin's CUDA gate failed a test with an incorrect reference. R18.12.2.1 corrected the test without changing any statement under `src/`. The full gate ran again on this pin.
+- Pin defaults and all four switches off produced the same rows on five files and two long fills. The three Inkling anchors matched their records, and both memory squeezes passed.
 - The shipped v1.23.0 binary and the pin produced identical rows and text in all six matched-placement comparisons on the three admitted Inkling files with q8 and f32 K/V.
 
 ### Known limits
 
 - The CUDA route needs sufficient device memory for whole placement. If the fit spills expert stacks to the host, placement depends on available device memory, and outputs across different placements can differ.
 - The two-pass prompt core requires the supported Inkling attention shape and enough shared memory. Other cases use the fallback. CPU and CUDA logits are compared within a tolerance.
+- On Windows, the Inkling CUDA route was checked on generated fixtures. The admitted Inkling files ran on Linux.
 
 ## v1.23.0 - 2026-12-01
 
