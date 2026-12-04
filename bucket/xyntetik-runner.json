@@ -1,12 +1,12 @@
 {
-    "version": "1.23.0",
+    "version": "1.24.0",
     "description": "Local LLM inference engine for GGUF models, with signed, replayable records of what ran.",
     "homepage": "https://github.com/Joakimpalm-Zen/xyntetik-runner",
     "license": "Apache-2.0",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/Joakimpalm-Zen/xyntetik-runner/releases/download/v1.23.0/runner-windows-x86_64.exe",
-            "hash": "7a71f3e44313a1922ebf803f9077c8a987bec2578f9dd7ee02d650b11c00e923"
+            "url": "https://github.com/Joakimpalm-Zen/xyntetik-runner/releases/download/v1.24.0/runner-windows-x86_64.exe",
+            "hash": "02cead8e0c0e843bca5f0a6e27b23d712cb40c51d9a1a4bd372ec6ae60bbe5bb"
         }
     },
     "bin": [
