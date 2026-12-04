@@ -300,15 +300,9 @@ after load, and the second process must be refused memory while Runner
 serves. Record the two results, the fit and the pin binary's SHA256 in the
 gate record.
 
-**Between releases (recommended):** the full gate on main's head once a day, at a quiet
-hour. A session is not a daemon, so something on the box has to start it:
-- **A cron entry on the CUDA host,** for example
-  `30 3 * * * cd <checkout> && git pull -q --ff-only && make runner && GATE_MODEL=<model> RUNNER_LLAMA_CPP_BIN=<dir> scripts/cuda-gate.sh . <out dir>`;
-- **or, where no cron can run,** the coordinator's daily check-in asks for it.
-
-A daily run would have caught R3.56 on 2026-11-05, the day after R3.3.7 changed the
-default draft width. Runs filtered by the files a target reads would not: a default in
-`src/main.c` broke a device target's comparison.
+**When it runs:** the full CUDA gate runs on the release pin, at release time. Between
+releases, a PR that changes a CUDA code path runs the gate steps covering it on a device
+([AGENTS.md](../AGENTS.md), section 3).
 
 Two reads on the same binary:
 

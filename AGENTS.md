@@ -60,6 +60,14 @@ system is right.
   a mutated source, `sleep 1`, `touch` it and confirm a compile happened; in
   any A/B of two binaries from one tree, confirm they differ (a behavioural
   probe beats a hash) before trusting a number from them.
+- **A PR that changes a CUDA code path runs the gate steps that cover that
+  path on a real GPU.** The PR body names those steps (the
+  `scripts/cuda-gate.sh` step names or the test targets) and pastes their
+  result from a device run of the PR's head, with the device class and the
+  driver version. CI has no device and the full CUDA gate runs only on a
+  release pin (`docs/release-checklist.md`), so this run is the only device
+  check between a merge and the next release. A PR that finds no gate step
+  covering the path it changes says so in its body.
 
 ### The provider's reference implementation is the primary anchor
 
