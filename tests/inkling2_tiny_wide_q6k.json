@@ -1,0 +1,89 @@
+{
+  "default": "keep",
+  "rules": [
+    {
+      "name": "blk.0.attn_q.weight",
+      "type": "q6_k"
+    },
+    {
+      "name": "blk.0.attn_k.weight",
+      "type": "q6_k"
+    },
+    {
+      "name": "blk.0.attn_v.weight",
+      "type": "q6_k"
+    },
+    {
+      "name": "blk.0.attn_gate.weight",
+      "type": "q6_k"
+    },
+    {
+      "name": "blk.0.attn_rel.weight",
+      "type": "q6_k"
+    },
+    {
+      "name": "blk.1.attn_q.weight",
+      "type": "q6_k"
+    },
+    {
+      "name": "blk.1.attn_k.weight",
+      "type": "q6_k"
+    },
+    {
+      "name": "blk.1.attn_v.weight",
+      "type": "q6_k"
+    },
+    {
+      "name": "blk.1.attn_gate.weight",
+      "type": "q6_k"
+    },
+    {
+      "name": "blk.1.attn_rel.weight",
+      "type": "q6_k"
+    },
+    {
+      "name": "blk.2.attn_q.weight",
+      "type": "q6_k"
+    },
+    {
+      "name": "blk.2.attn_k.weight",
+      "type": "q6_k"
+    },
+    {
+      "name": "blk.2.attn_v.weight",
+      "type": "q6_k"
+    },
+    {
+      "name": "blk.2.attn_gate.weight",
+      "type": "q6_k"
+    },
+    {
+      "name": "blk.2.attn_rel.weight",
+      "type": "q6_k"
+    },
+    {
+      "name": "blk.3.attn_q.weight",
+      "type": "q6_k"
+    },
+    {
+      "name": "blk.3.attn_k.weight",
+      "type": "q6_k"
+    },
+    {
+      "name": "blk.3.attn_v.weight",
+      "type": "q6_k"
+    },
+    {
+      "name": "blk.3.attn_gate.weight",
+      "type": "q6_k"
+    },
+    {
+      "name": "blk.3.attn_rel.weight",
+      "type": "q6_k"
+    },
+    {
+      "name": "output.weight",
+      "type": "q6_k"
+    }
+  ]
+}
