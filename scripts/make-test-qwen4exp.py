@@ -13,12 +13,14 @@ QWEN4EXP_TEST_EXPERTS (default 8; 512 is the release file's count),
 QWEN4EXP_TEST_EMBD (default 32) and QWEN4EXP_TEST_HC_BF16=1 (below).
 QWEN4EXP_TEST_FUSED=1 writes the published projection layout.
 QWEN4EXP_TEST_PLE_SCALE=1 stores half-size table values and a scale of two.
+QWEN4EXP_TEST_METADATA_SPLIT=1 writes three parts at the output prefix,
+with metadata in part 1, trunk tensors in part 2 and the table in part 3.
 """
 import os
 import struct
 import sys
 
-from gguf_fixture import s, ku, kf, ks, kb, kas, kaf, kai, kau, kau64, kab, ones
+from gguf_fixture import ku, kf, ks, kb, kas, kaf, kai, kau, kau64, kab, ones, write_gguf
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else "test-qwen4exp.gguf"
 # the first argument is the output path: an option there (`--help`) used to
@@ -235,18 +237,12 @@ kvs = [
     ku("tokenizer.ggml.eos_token_id", 2), kb("tokenizer.ggml.add_bos_token", True),
 ]
 if FUSED:
-    kvs.append(kab(f"{A}.attention.recurrent_layers", recurrent))
-meta = b"".join(kvs)
-info, off = b"", 0
-for name, dims, payload, ty in t:
-    info += s(name) + struct.pack("<I", len(dims))
-    info += b"".join(struct.pack("<Q", d) for d in dims)
-    info += struct.pack("<IQ", ty, off)
-    off = (off + len(payload) + 31) & ~31
-head = struct.pack("<IIQQ", 0x46554747, 3, len(t), len(kvs)) + meta + info
-with open(OUT, "wb") as f:
-    f.write(head + b"\0" * ((-len(head)) % 32))
-    for _, _, payload, _ in t:
-        f.write(payload)
-        f.write(b"\0" * ((-len(payload)) % 32))
-print(f"wrote {OUT}")
+    kvs.extend([kab(f"{A}.attention.recurrent_layers", recurrent), ks("tokenizer.ggml.pre", "qwen4")])
+if os.environ.get("QWEN4EXP_TEST_METADATA_SPLIT") == "1":
+    table = [tensor for tensor in t if tensor[0].startswith("per_layer_token_embd.")]
+    trunk = [tensor for tensor in t if not tensor[0].startswith("per_layer_token_embd.")]
+    for i, group in enumerate(([], trunk, table)):
+        split = [ku("split.no", i), ku("split.count", 3), ku("split.tensors.count", len(t))]
+        write_gguf(f"{OUT}-{i + 1:05d}-of-00003.gguf", group, (kvs if i == 0 else []) + split)
+else:
+    write_gguf(OUT, t, kvs)

@@ -2854,6 +2854,16 @@ static const model_params *model_default_placement(const model_t *m, const model
     return p;
 }
 
+static bool qwen4_execution_allowed(const model_t *m) {
+    if (!m->qwen4_text_export) return true;
+    const char *allow = getenv("RUNNER_ALLOW_UNVERIFIED_QWEN4");
+    if (allow && strcmp(allow, "1") == 0) return true;
+    fprintf(stderr, "error: Qwen4 text export is bound, not yet checked against "
+            "the publisher's reference (set RUNNER_ALLOW_UNVERIFIED_QWEN4=1 "
+            "for developer tests)\n");
+    return false;
+}
+
 static bool model_load_inner(model_t *m, const char *path, const model_params *p) {
     uint64_t size = 0, ino = 0;
     int64_t  mtime = 0, ctime = 0;
@@ -2871,6 +2881,10 @@ static bool model_load_inner(model_t *m, const char *path, const model_params *p
     pthread_mutex_lock(&g_weights_mu);
     model_weights *w = id_ok ? mw_find(path, p, size, ino, mtime, ctime) : NULL;
     if (w) {
+        if (!qwen4_execution_allowed(&w->proto)) {
+            pthread_mutex_unlock(&g_weights_mu);
+            return false;
+        }
         w->refs++;
         *m = w->proto;      // scalars, plus aliases into the shared buffers
         m->W = w;
@@ -4115,6 +4129,26 @@ static bool check_qwen4_layer_keys(model_t *m, gguf_file *g, const char *arch,
     return true;
 }
 
+// Qwen4 and the Qwen3.8 preview share qwen4exp. The tokenizer label can
+// change on re-export, so also identify the Qwen4 layer map and fused weights.
+static bool is_qwen4_text_export(gguf_file *g, const char *arch) {
+    char key[128];
+    if (strcmp(gguf_get_str(g, "tokenizer.ggml.pre", ""), "qwen4") == 0 ||
+        gguf_get(g, AK("attention.recurrent_layers")))
+        return true;
+    for (uint64_t i = 0; i < g->n_tensors; i++) {
+        const char *name = g->tensors[i].name;
+        if (strncmp(name, "blk.", 4) != 0) continue;
+        const char *suffix = strchr(name + 4, '.');
+        if (suffix && (strcmp(suffix, ".hc_attn_down_inject.weight") == 0 ||
+                       strcmp(suffix, ".hc_ffn_down_inject.weight") == 0 ||
+                       strcmp(suffix, ".attn_qkv_gate.weight") == 0 ||
+                       strcmp(suffix, ".ssm_beta_alpha.weight") == 0))
+            return true;
+    }
+    return false;
+}
+
 // qwen4exp: hyper-connections, the dense-prefix admission limit, and the
 // per-layer n-gram embedding (PLE4) geometry.
 static bool bind_meta_qwen4exp(model_t *m, gguf_file *g, const char *arch) {
@@ -4133,8 +4167,7 @@ static bool bind_meta_qwen4exp(model_t *m, gguf_file *g, const char *arch) {
     // tokens and enforce the cap in model_ctx_admit.
     uint32_t topk = gguf_get_u32(g, AK("attention.indexer.top_k"), 0);
     m->ctx_cap = topk > (uint32_t)INT_MAX ? INT_MAX : (int)topk;
-    const char *pre = gguf_get_str(g, "tokenizer.ggml.pre", "");
-    m->qwen4_text_export = strcmp(pre, "qwen4") == 0;
+    m->qwen4_text_export = is_qwen4_text_export(g, arch);
     m->qwen4_index_heads = (int)gguf_get_u32(g, AK("attention.indexer.head_count"), 0);
     m->qwen4_index_dim = (int)gguf_get_u32(g, AK("attention.indexer.key_length"), 0);
     if (m->qwen4_index_heads < 0 || m->qwen4_index_heads > MDL_DIM_MAX ||
@@ -6488,6 +6521,10 @@ static bool model_bind_weights(model_t *m, const char *path, const model_params 
     // the plan first, its agent-profile check first of all (R6.68.50): a file
     // it refuses is refused before the load allocates its path or tensors
     if (!model_plan(m, g, p)) return false;
+    if (!qwen4_execution_allowed(m)) return false;
+    if (m->qwen4_text_export)
+        bind_note(m, "warning: RUNNER_ALLOW_UNVERIFIED_QWEN4=1 allows "
+                  "experimental Qwen4 execution before reference checks\n");
     // kept for the backend's shared-weight registry: two instances of the same
     // file are what let `--parallel N` upload the weights once
     size_t plen = strlen(path) + 1;

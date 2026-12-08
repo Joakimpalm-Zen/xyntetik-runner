@@ -21,12 +21,12 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "test.gguf"
 sys.path.insert(0, str(ROOT / "scripts"))
-from gguf_fixture import ku, ks, s  # noqa: E402
+from gguf_fixture import kau, ku, ks, s  # noqa: E402
 
 
-def run(runner_bin, *args):
+def run(runner_bin, *args, env=None):
     return subprocess.run([runner_bin, *args], cwd=ROOT, timeout=180,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
 
 
 @pytest.fixture(scope="module")
@@ -133,20 +133,21 @@ def test_qwen4_fused_projections_and_split_engram(runner_bin, tmp_path):
     """
     scripts = ROOT / "scripts"
     env = {**os.environ, "QWEN4EXP_TEST_HC_BF16": "1", "QWEN4EXP_TEST_CTX": "4096",
-           "QWEN4EXP_TEST_FUSED": "0", "QWEN4EXP_TEST_PLE_SCALE": "0"}
+           "QWEN4EXP_TEST_FUSED": "0", "QWEN4EXP_TEST_PLE_SCALE": "0",
+           "QWEN4EXP_TEST_MTP": "1", "QWEN4EXP_TEST_METADATA_SPLIT": "0"}
     separate, fused = (tmp_path / name for name in ("separate.gguf", "fused.gguf"))
-    for path, layout in ((separate, {}), (fused, {
-        "QWEN4EXP_TEST_FUSED": "1", "QWEN4EXP_TEST_PLE_SCALE": "1",
-    })):
+    prefix = tmp_path / "parts"
+    published = {"QWEN4EXP_TEST_FUSED": "1", "QWEN4EXP_TEST_PLE_SCALE": "1"}
+    for path, layout in ((separate, {}), (fused, published), (
+        prefix, {**published, "QWEN4EXP_TEST_METADATA_SPLIT": "1"},
+    )):
         subprocess.run([sys.executable, scripts / "make-test-qwen4exp.py", path],
                        env={**env, **layout}, check=True, timeout=30)
-    prefix = tmp_path / "parts"
-    subprocess.run([sys.executable, scripts / "gguf-split.py", fused, prefix, "2",
-                    "--sparse-metadata"], check=True, timeout=30)
-    part1, part2 = (tmp_path / f"parts-{i:05d}-of-00002.gguf" for i in (1, 2))
+    part1, part2, part3 = (tmp_path / f"parts-{i:05d}-of-00003.gguf" for i in (1, 2, 3))
     table = b"per_layer_token_embd.weight"
-    first, second = part1.read_bytes(), part2.read_bytes()
-    assert table not in first and table in second
+    table_part = part3.read_bytes()
+    assert struct.unpack_from("<Q", part1.read_bytes(), 8)[0] == 0
+    assert table not in part2.read_bytes() and table in table_part
 
     fit_args = ("--info", "fit", "--gpu", "off")
     p = run(runner_bin, "-m", str(part1), *fit_args, "-c", "128")
@@ -154,22 +155,72 @@ def test_qwen4_fused_projections_and_split_engram(runner_bin, tmp_path):
     p = run(runner_bin, "-m", str(part1), *fit_args, "-c", "2049")
     assert p.returncode != 0 and b"2048" in p.stdout + p.stderr
 
-    def score(path):
-        p = run(runner_bin, "-m", str(path), "--score", "-p", "one two three four",
-                "--gpu", "off", "--no-tray", "-c", "128")
+    score_args = ("--score", "-p", "one two three four", "--gpu", "off", "--no-tray", "-c", "128")
+    load_env = {k: v for k, v in os.environ.items() if k != "RUNNER_ALLOW_UNVERIFIED_QWEN4"}
+    for mode in ({}, {"RUNNER_ALLOW_UNVERIFIED_QWEN4": "0"}):
+        p = run(runner_bin, "-m", str(part1), *score_args, env={**load_env, **mode})
+        assert p.returncode != 0 and not p.stdout
+        assert b"Qwen4 text export is bound, not yet checked against the publisher's reference" in p.stderr
+
+    def score(path, allowed=False):
+        override = {"RUNNER_ALLOW_UNVERIFIED_QWEN4": "1"} if allowed else {}
+        p = run(runner_bin, "-m", str(path), *score_args, env={**load_env, **override})
         assert p.returncode == 0, p.stderr
         out = json.loads(p.stdout)
         # Fifteen letters and four three-byte SentencePiece word markers.
         assert len(out["logprobs"]) == 27
         return out["logprobs"], out["argmax"]
 
-    assert score(separate) == score(part1)
-    part2.write_bytes(second.replace(table, b"x" + table[1:], 1))
+    scores = score(separate)
+    assert scores == score(part1, allowed=True)
+    scale = b"per_layer_token_embd.scale"
+    part3.write_bytes(table_part.replace(scale, b"x" + scale[1:], 1))
+    assert scores[0] != score(part1, allowed=True)[0]
+    part3.write_bytes(table_part.replace(table, b"x" + table[1:], 1))
     p = run(runner_bin, "-m", str(part1), *fit_args, "-c", "128")
     assert p.returncode != 0 and b"missing tensor " + table in p.stdout + p.stderr
-    part2.write_bytes(second)
+    table_backup = part3.with_suffix(".missing")
+    part3.rename(table_backup)
+    p = run(runner_bin, "-m", str(part1), *fit_args, "-c", "128")
+    assert p.returncode != 0 and b"missing or unreadable split GGUF part 3/3" in p.stderr
+    table_backup.rename(part3)
 
     whole = fused.read_bytes()
+    pre = "tokenizer.ggml.pre"
+    reexport = whole.replace(ks(pre, "qwen4"), ks(pre, "other"), 1)
+    # Protect a re-export even if one of the two structural markers is removed.
+    recurrent_key = b"qwen4exp.attention.recurrent_layers"
+    for raw in (reexport, reexport.replace(recurrent_key, b"x" + recurrent_key[1:], 1)):
+        fused.write_bytes(raw)
+        p = run(runner_bin, "-m", str(fused), *score_args, env=load_env)
+        assert p.returncode != 0 and b"Qwen4 text export is bound" in p.stderr
+
+    fused.write_bytes(whole)
+    p = run(runner_bin, "-m", str(fused), *fit_args, "--mtp", "-c", "128")
+    assert p.returncode == 0 and b"1 NextN/MTP block charged" in p.stdout
+    mtp_args = ("--mtp", "-p", "one two", "-n", "1", "--gpu", "off", "--no-tray", "-c", "128")
+    mtp_env = {**load_env, "RUNNER_ALLOW_UNVERIFIED_QWEN4": "1"}
+    p = run(runner_bin, "-m", str(fused), *mtp_args, env=mtp_env)
+    assert p.returncode == 0, p.stderr
+
+    ple_key = "qwen4exp.ple.layers"
+    missing_ple = whole.replace(kau(ple_key, [1]), kau("x" + ple_key[1:], [1]), 1)
+    wrong_layer = whole.replace(kau(ple_key, [1]), kau(ple_key, [0]), 1)
+    no_geometry = whole
+    for key in ("qwen4exp.attention.indexer.head_count", "qwen4exp.attention.indexer.key_length"):
+        no_geometry = no_geometry.replace(ku(key, 2 if key.endswith("count") else 8), ku(key, 0), 1)
+    for raw, error in ((missing_ple, b"ple.layers is required"),
+                       (wrong_layer, b"invalid qwen4exp PLE geometry"),
+                       (no_geometry, b"invalid qwen4exp attention.indexer geometry")):
+        fused.write_bytes(raw)
+        p = run(runner_bin, "-m", str(fused), *fit_args, "-c", "128")
+        assert p.returncode != 0 and error in p.stdout + p.stderr
+
+    index = b"blk.4.indexer.q_proj.weight"
+    fused.write_bytes(whole.replace(index, b"x" + index[1:], 1))
+    p = run(runner_bin, "-m", str(fused), *mtp_args, env=mtp_env)
+    assert p.returncode != 0 and b"missing tensor " + index in p.stdout + p.stderr
+
     index = b"blk.3.indexer.q_proj.weight"
     fused.write_bytes(whole.replace(index, b"x" + index[1:], 1))
     p = run(runner_bin, "-m", str(fused), *fit_args, "-c", "128")

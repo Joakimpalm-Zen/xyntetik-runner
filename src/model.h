@@ -662,7 +662,7 @@ typedef struct {
     int      seq_n;
     int    hc_count, hc_low_rank;
     int    qwen4_index_heads, qwen4_index_dim;
-    bool   qwen4_text_export;                  // tokenizer.ggml.pre = qwen4
+    bool   qwen4_text_export;                  // Qwen4 layout or tokenizer marker
     float       *hc_head_norm;                  // [hc * n_embd]
     gguf_tensor *hc_head_down, *hc_head_up;
     float       *x_hc, *hc_inject, *hc_mix_lo;  // scratch
