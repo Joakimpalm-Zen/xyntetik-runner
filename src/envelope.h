@@ -79,6 +79,10 @@ bool envelope_is_sha256_hex(const char *s);
 // '?' for any string from a record, data file, or caller-supplied path.
 void envelope_print_safe(FILE *out, const char *s, size_t max_chars,
                          const char *fallback, bool ellipsis);
+// The same escaping into a buffer (control bytes and bytes >= 0x7f as \xHH, a
+// backslash doubled), truncated at a whole escape to fit cap; dst is always
+// terminated when cap > 0.
+void envelope_copy_safe(char *dst, size_t cap, const char *s, const char *fallback);
 
 // ---- notarized inference D1: xyntetik.runner.transcript.v2 ----------------
 // The record that makes one inference a REPLAYABLE COMPUTATION: everything a

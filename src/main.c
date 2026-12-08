@@ -1,6 +1,4 @@
 // runner — CLI: one-shot completion, interactive chat, and server launcher.
-#include <assert.h>
-
 #include "completion.h"
 #include "micro_sched.h"   // R3.72: a tiled turn's decode schedule
 #include "decide.h"
@@ -6654,14 +6652,13 @@ static const char *train_determinism(const cli_opts *o, const cli_run *rt,
     // and MoE/full-weight or canon-gap formats lack cross-ISA checks.
     char gaps[128] = "", buf[700];
     bool exact = true;
-    if (o->dpo_path) { exact = false; const char *s = "objective dpo: its loss calls the C library's double exp and log1p";
-        train_reason(why, s); assert(train_record_reason_names_c_library(s)); }
-    if (tt) { exact = false; const char *s = "objective kl-to-teacher: its loss calls the C library's double exp and log";
-        train_reason(why, s); assert(train_record_reason_names_c_library(s)); }
+    // R6.137: the reasons that name a C-library call come from the one table the
+    // replay's cause line reads (train_record_c_library_reason, src/train_record.c).
+    if (o->dpo_path) { exact = false; train_reason(why, train_record_c_library_reason(TRAIN_CLIB_DPO)); }
+    if (tt) { exact = false; train_reason(why, train_record_c_library_reason(TRAIN_CLIB_KL_TEACHER)); }
     if (model_full_on(&rt->m)) { exact = false; train_reason(why, "--train-full: no cross-ISA check of full-weight training"); }
     if (rt->m.n_expert) { exact = false; train_reason(why, "mixture of experts: no cross-ISA check"); }
-    if (train_has_recurrent(&rt->m)) { exact = false; const char *s = "recurrent layers: log1pf and erff outside pmath.h";
-        train_reason(why, s); assert(train_record_reason_names_c_library(s)); }
+    if (train_has_recurrent(&rt->m)) { exact = false; train_reason(why, train_record_c_library_reason(TRAIN_CLIB_RECURRENT)); }
     if (!model_canon_gaps(&rt->m, gaps, sizeof gaps) || gaps[0]) {
         exact = false;
         snprintf(buf, sizeof buf, "no canonical-order kernel for %s", gaps[0] ? gaps : "a weight type");
@@ -7310,21 +7307,20 @@ static int run_replay_train(cli_opts *o, cli_run *rt, const cli_replay *rp,
     if (strcmp(got_sha, rp->want_out_sha) != 0) {
         replay_fail(&rc, rp->is_full ? "variant.sha256" : "adapter.sha256",
                     rp->want_out_sha, got_sha);
-        // R6.137: beside the mismatch, the C library identity of record and
-        // host when they differ. Never a gate: the exit code does not move.
-        if (!rp->platform_recorded)
-            fputs("POSSIBLE CAUSE platform.libc: not recorded\n", stdout);
-        else if (rp->platform_facts[0])
-            printf("POSSIBLE CAUSE platform.libc: %s\n", rp->platform_facts);
+        // R6.137: beside the mismatch, the C library identities of record and
+        // host when they differ, or what is not recorded. Never a gate: the
+        // exit code does not move. The line is escaped where it is built.
+        if (rp->platform_line[0])
+            printf("POSSIBLE CAUSE platform.libc: %s\n", rp->platform_line);
         return rc;
     }
     fputs("VERIFIED ", stdout);
     envelope_print_safe(stdout, rp->want_out_path, 0, "?", false);
     printf(" sha256 %s\n", got_sha);
-    // R6.137: the same facts on stderr when record and host differ. The
-    // verdict line stays byte-for-byte the same as before.
-    if (rp->platform_recorded && rp->platform_facts[0])
-        fprintf(stderr, "platform.libc: %s\n", rp->platform_facts);
+    // R6.137: the same facts on stderr when both identities are known and
+    // differ. The verdict line stays byte-for-byte the same as before.
+    if (rp->platform_verdict == TRAIN_PLATFORM_DIFFERS)
+        fprintf(stderr, "platform.libc: %s\n", rp->platform_line);
     return 0;
 }
 

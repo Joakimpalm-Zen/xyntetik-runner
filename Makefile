@@ -2135,10 +2135,11 @@ $(TEST_HFHUB): tests/test_hfhub.c $(OBJDIR)/hfhub.o $(OBJDIR)/envelope.o $(OBJDI
 $(TEST_ENVELOPE): tests/test_envelope.c $(OBJDIR)/envelope.o $(OBJDIR)/ed25519.o $(MLDSA_OBJ) $(OBJDIR)/json.o $(OBJDIR)/compat.o src/envelope.h src/json.h src/runner.h
 	$(CC) $(CFLAGS) -I src tests/test_envelope.c $(OBJDIR)/envelope.o $(OBJDIR)/ed25519.o $(MLDSA_OBJ) $(OBJDIR)/json.o $(OBJDIR)/compat.o -o $@ $(LDFLAGS)
 
-# R6.137: the platform JSON helper (well-formed whatever it is handed) and the
-# one set of determinism reasons that name a C-library call. Only the two
-# helpers under test; the reader/writer stay linked in so a signature change
-# in train_record.h fails the build, not the test.
+# R6.137: the platform JSON helper (well-formed whatever it is handed), the one
+# enum-keyed table of determinism reasons that name a C-library call, and the
+# replay's platform verdict with the host's facts injected (every known and
+# unknown combination, escaping). The reader/writer stay linked in so a
+# signature change in train_record.h fails the build, not the test.
 $(TEST_TRAIN_RECORD): tests/test_train_record.c $(OBJDIR)/train_record.o $(OBJDIR)/envelope.o $(OBJDIR)/ed25519.o $(MLDSA_OBJ) $(OBJDIR)/json.o $(OBJDIR)/compat.o src/train_record.h src/json.h src/runner.h
 	$(CC) $(CFLAGS) -I src tests/test_train_record.c $(OBJDIR)/train_record.o $(OBJDIR)/envelope.o $(OBJDIR)/ed25519.o $(MLDSA_OBJ) $(OBJDIR)/json.o $(OBJDIR)/compat.o -o $@ $(LDFLAGS)
 

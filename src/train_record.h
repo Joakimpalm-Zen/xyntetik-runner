@@ -18,12 +18,12 @@
 #define TRAIN_ADAM_WD    0.01
 
 typedef struct {
-    // R6.137: the C library difference beside the verdict: the record's facts
-    // and this host's facts, as one line (empty when they match or neither side
-    // names a C library). Printed beside a mismatch (never a gate) and as a
-    // stderr note on VERIFIED.
-    char  platform_facts[384];
-    bool  platform_recorded;
+    // R6.137: the C library line beside the verdict (train_record_platform_cause):
+    // empty when record and host agree; escaped, so it prints as it is. Printed
+    // beside a mismatch (never a gate); on VERIFIED, a stderr note only when the
+    // two identities are both known and differ.
+    char  platform_line[384];
+    int   platform_verdict;   // train_platform_verdict
     bool  is_full, want_t3_exact;
     int   want_ctx, want_eot_id, want_resumed_at;
     float want_alpha;
@@ -92,9 +92,32 @@ void train_record_host_platform(char *libc, size_t libc_cap, char *version, size
 // closed unconditionally, whatever the version is; a caller writes the rest of
 // the record before and after it.
 void train_record_platform_json(sbuf *rec, const char *libc, const char *version);
-// R6.137: whether the reason text (as it is recorded) names a C-library call.
-// The one place that holds the set, shared with train_determinism.
+// R6.137: the determinism reasons that name a C-library call. ONE table keyed by
+// this enum: train_determinism writes these strings into a record, and the
+// replay's cause line recognizes them, by exact text, in a record's reasons.
+typedef enum {
+    TRAIN_CLIB_DPO,          // objective dpo: exp and log1p
+    TRAIN_CLIB_KL_TEACHER,   // objective kl-to-teacher: exp and log
+    TRAIN_CLIB_RECURRENT,    // recurrent layers: log1pf and erff
+    TRAIN_CLIB_COUNT
+} train_clib_reason;
+// The reason text for r, as it is recorded; NULL out of range.
+const char *train_record_c_library_reason(train_clib_reason r);
+// Whether a recorded reason is one of the table's entries.
 bool train_record_reason_names_c_library(const char *reason);
+// R6.137: the C library verdict of a record against a host. An identity is known
+// when it names a C library other than "unknown"; "unknown" (or no platform) is
+// not recorded, and a difference is inferred only when both identities are known
+// (and, for the version, both versions). The host's facts are parameters so a
+// test can stand in for any host.
+typedef enum {
+    TRAIN_PLATFORM_SAME,          // both known and equal: no line
+    TRAIN_PLATFORM_DIFFERS,       // both known, name or version differs
+    TRAIN_PLATFORM_NOT_RECORDED,  // either side (or a version to compare) unknown
+} train_platform_verdict;
+// Writes the line beside the verdict into out (escaped; empty for SAME).
+train_platform_verdict train_record_platform_cause(jv *rec, const char *host_libc, const char *host_version,
+                                                   char *out, size_t cap);
 bool train_env_is_secret(const char *name, size_t n);
 bool train_record_num(jv *obj, const char *key, double min, double max, double *out);
 bool train_record_int(jv *obj, const char *key, int min, int max, int *out);

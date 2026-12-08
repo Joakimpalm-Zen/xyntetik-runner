@@ -467,12 +467,57 @@ def test_replay_names_platform_and_build_math_and_says_it_on_a_mismatch(runner_b
     assert plt["libc"] in ("glibc", "unknown"), plt
     if plt["libc"] == "glibc":
         assert plt.get("libc_version"), plt
-    host_version = plt.get("libc_version", "")
 
     ok = _run_env(runner_bin, ["attest", "replay", rec, "-t", "1", *_same_binary(rec)], _clean_env())
     assert ok.returncode == 0 and f"VERIFIED math.gguf sha256 {sha}" in ok.stdout, ok.stdout + ok.stderr
     assert "platform.libc" not in ok.stdout and "CAUSE" not in ok.stdout
     assert "platform.libc" not in ok.stderr, "no note when record and host agree"
+
+    # A record without platform (a 1.24.0-or-older record, math also dropped):
+    # "not recorded" is said only on a mismatch.
+    _check_not_recorded(runner_bin, tmp_path, raw, sha, "gone", lambda r: r.pop("platform", None), drop_math=True)
+    # A record whose C library is "unknown" is not recorded either: nothing is
+    # inferred from it, whatever this host is.
+    _check_not_recorded(runner_bin, tmp_path, raw, sha, "unknown", lambda r: r.__setitem__("platform", {"libc": "unknown"}))
+
+
+def _host_libc_or_skip(raw):
+    """The record this binary just wrote names this host's C library as the binary sees
+    it. The version-difference cases need a known identity on both sides (glibc here);
+    elsewhere they are skipped, and the unit test covers them with injected host facts."""
+    plt = raw["platform"]
+    if plt.get("libc") != "glibc" or not plt.get("libc_version"):
+        pytest.skip(f"needs a glibc host (this binary records {plt})")
+    return plt["libc_version"]
+
+
+def _check_not_recorded(runner_bin, tmp_path, raw, sha, name, edit, drop_math=False):
+    """VERIFIED says nothing about the platform; a mismatch says 'not recorded'."""
+    rec = json.loads(json.dumps(raw))
+    edit(rec)
+    if drop_math:
+        rec["build"].pop("math", None)
+    rec_file = tmp_path / f"{name}.train.json"
+    rec_file.write_text(json.dumps(rec), encoding="utf-8")
+    verified = _run_env(runner_bin, ["attest", "replay", rec_file, "-t", "1", *_same_binary(rec_file)], _clean_env())
+    assert verified.returncode == 0 and f"VERIFIED math.gguf sha256 {sha}" in verified.stdout, verified.stdout + verified.stderr
+    assert "not recorded" not in verified.stdout and "platform.libc" not in verified.stdout
+    assert "platform.libc" not in verified.stderr
+    rec["adapter"]["sha256"] = "e" * 64
+    rec_file.write_text(json.dumps(rec), encoding="utf-8")
+    miss = _run_env(runner_bin, ["attest", "replay", rec_file, "-t", "1", *_same_binary(rec_file)], _clean_env())
+    assert miss.returncode == 2 and "MISMATCH adapter.sha256" in miss.stdout, miss.stdout + miss.stderr
+    assert "POSSIBLE CAUSE platform.libc: not recorded\n" in miss.stdout, miss.stdout + miss.stderr
+    assert "platform.libc" not in miss.stderr
+
+
+def test_replay_names_a_differing_glibc_version(runner_bin, fx, tmp_path):
+    """Both identities known (glibc on both sides) and the versions differ: the cause line
+    beside a mismatch, one stderr note on VERIFIED; a version missing on one side is not
+    compared. glibc hosts only (the unit test covers other hosts with injected facts)."""
+    rec, sha = _trained(runner_bin, fx, tmp_path, "math")
+    raw = json.loads(rec.read_text(encoding="utf-8"))
+    host_version = _host_libc_or_skip(raw)
 
     # Mismatch path: another libc_version in the record, wrong adapter sha.
     bad = json.loads(json.dumps(raw))
@@ -496,22 +541,21 @@ def test_replay_names_platform_and_build_math_and_says_it_on_a_mismatch(runner_b
     assert "platform.libc" not in same.stdout and "CAUSE" not in same.stdout
     assert f"platform.libc: recorded glibc 99.99, this host glibc {host_version}" in same.stderr
 
-    # A record without platform (a 1.24.0-or-older record, math also dropped):
-    # "not recorded" is said only on a mismatch.
-    flat = json.loads(json.dumps(raw))
-    flat.pop("platform", None)
-    flat["build"].pop("math", None)
-    flat_file = tmp_path / "gone.train.json"
-    flat_file.write_text(json.dumps(flat), encoding="utf-8")
-    verified = _run_env(runner_bin, ["attest", "replay", flat_file, "-t", "1", *_same_binary(flat_file)], _clean_env())
-    assert verified.returncode == 0 and f"VERIFIED math.gguf sha256 {sha}" in verified.stdout, verified.stdout + verified.stderr
-    assert "not recorded" not in verified.stdout and "platform.libc" not in verified.stdout
-    assert "platform.libc" not in verified.stderr
-    flat["adapter"]["sha256"] = "e" * 64
-    flat_file.write_text(json.dumps(flat), encoding="utf-8")
-    miss = _run_env(runner_bin, ["attest", "replay", flat_file, "-t", "1", *_same_binary(flat_file)], _clean_env())
-    assert miss.returncode == 2 and "MISMATCH adapter.sha256" in miss.stdout, miss.stdout + miss.stderr
-    assert "POSSIBLE CAUSE platform.libc: not recorded" in miss.stdout, miss.stdout + miss.stderr
+    # The record's glibc names no version: the versions are not compared, so nothing
+    # is inferred: no note on VERIFIED, and the line says so beside a mismatch.
+    nover = json.loads(json.dumps(raw))
+    nover["platform"].pop("libc_version", None)
+    nover_file = tmp_path / "nover.train.json"
+    nover_file.write_text(json.dumps(nover), encoding="utf-8")
+    ok2 = _run_env(runner_bin, ["attest", "replay", nover_file, "-t", "1", *_same_binary(nover_file)], _clean_env())
+    assert ok2.returncode == 0 and f"VERIFIED math.gguf sha256 {sha}" in ok2.stdout, ok2.stdout + ok2.stderr
+    assert "platform.libc" not in ok2.stdout and "platform.libc" not in ok2.stderr
+    nover["adapter"]["sha256"] = "d" * 64
+    nover_file.write_text(json.dumps(nover), encoding="utf-8")
+    mis2 = _run_env(runner_bin, ["attest", "replay", nover_file, "-t", "1", *_same_binary(nover_file)], _clean_env())
+    assert mis2.returncode == 2 and "MISMATCH adapter.sha256" in mis2.stdout, mis2.stdout + mis2.stderr
+    assert (f"POSSIBLE CAUSE platform.libc: recorded glibc, this host glibc {host_version}; "
+            "one side records no version, so the versions are not compared") in mis2.stdout, mis2.stdout
 
 
 def test_replay_cause_line_comes_from_the_record_math(runner_bin, fx, tmp_path):
@@ -520,7 +564,7 @@ def test_replay_cause_line_comes_from_the_record_math(runner_bin, fx, tmp_path):
     splits on whether the record's determinism reasons name a C-library call."""
     rec, sha = _trained(runner_bin, fx, tmp_path, "math")
     raw = json.loads(rec.read_text(encoding="utf-8"))
-    host_version = raw["platform"].get("libc_version", "")
+    host_version = _host_libc_or_skip(raw)
 
     def _bad(name, math=None, reasons=None, drop_math=False):
         flat = json.loads(json.dumps(raw))
