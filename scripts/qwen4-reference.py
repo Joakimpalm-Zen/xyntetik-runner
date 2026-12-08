@@ -464,6 +464,7 @@ def run_reference(args, fallbacks):
         "vocab_size": config.vocab_size,
         "top_k": args.top_k,
         "selected_groups_per_row": config.indexer_budget // config.indexer_compress_ratio,
+        "selected_group_order": "Order within a position carries no meaning. Compare group membership.",
         "experts_per_row": config.num_experts_per_tok,
         "trace_layers": traces.layers,
         "byte_order": "little",
