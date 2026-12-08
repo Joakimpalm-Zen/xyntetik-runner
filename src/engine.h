@@ -625,14 +625,14 @@ void   engine_gen_begin(engine *e, int max_new);
 // The live sequence as bytes and back: the KV rows of [0, pos) per layer and
 // the recurrent fold at pos, in the prefix cache's entry layout
 // (prefix_cache_entry_bytes(m, pos) bytes). Load installs n rows and
-// hist[0..n) on a reset engine, leaving it at pos n. Both refuse a ring or
-// tied-V cache (no contiguous rows).
+// hist[0..n) on a reset engine, leaving it at pos n. Both refuse a ring cache
+// with a gap below its span (no contiguous rows).
 size_t engine_state_bytes(const engine *e);
 bool   engine_state_save(const engine *e, uint8_t *dst);
 bool   engine_state_load(engine *e, const int32_t *hist, int n, const uint8_t *src);
 // R4.48.57: the sentence --resume prints when a model's image cannot be resumed, and --session-out, --suspend-after
 // and the server's sessions print when they refuse to write one (model_state_resumable)
-#define ENGINE_STATE_UNRESUMABLE "this model's KV layout (a tied-V cache, or a ring with a gap below its span) cannot be resumed"
+#define ENGINE_STATE_UNRESUMABLE "this model's KV layout (inkling2_loop's own cache, or a ring with a gap below its span) cannot be resumed"
 // Resume a suspended generation: with the state of n_prompt + n_generated
 // tokens loaded, begin a generation of max_new tokens exactly as
 // engine_gen_begin would have at the prompt's end, then replay the
@@ -726,7 +726,7 @@ enum {
     PFX_CTX_UNKNOWN     = -1,   // no context of that name for this model
     PFX_CTX_MISMATCH    = -2,   // it exists but the tokens do not extend it
     PFX_CTX_NOSPACE     = -3,   // the budget cannot hold it beside other pins
-    PFX_CTX_UNSUPPORTED = -4,   // ring or tied-V KV: no contiguous snapshot
+    PFX_CTX_UNSUPPORTED = -4,   // ring KV: no contiguous snapshot
     PFX_CTX_BADNAME     = -5,   // 1..64 of [A-Za-z0-9._:-]
     PFX_CTX_CORRUPT     = -6,   // a snapshot file that is not one whole entry
     PFX_CTX_IO          = -7,   // the snapshot file could not be written
@@ -796,7 +796,7 @@ int  prefix_context_export(const char *name, const char *path);
 int  prefix_context_stage(const char *name, const char *path,
                           char *tmp_out, size_t tmp_cap);
 // The same file, written straight from the slot: rows [0, n) of what e holds
-// (e->pos at least n), on a model without recurrent layers, a ring or tied-V
+// (e->pos at least n), on a model without recurrent layers or a ring
 // (PFX_CTX_UNSUPPORTED otherwise). It takes nothing from the prefix cache's
 // budget: the copy lives for the length of the write (R3.62).
 int  prefix_slot_export(const engine *e, int n, const char *path);

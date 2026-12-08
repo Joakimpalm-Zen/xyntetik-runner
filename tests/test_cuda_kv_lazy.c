@@ -20,7 +20,7 @@
 //     than continuing on stale host rows; resetting the slot recovers cleanly
 //     on the CPU.
 //  6. Named scope guards: quantized K/V (q8, fp4, k8v4), partial splits,
-//     rings, tied-V, recurrent, MoE, and training stay eager (dirty == [0, 0)).
+//     rings, recurrent, MoE, and training stay eager (dirty == [0, 0)).
 //
 // Skips cleanly when no CUDA device is present.
 #include "runner.h"

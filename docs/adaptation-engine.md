@@ -52,7 +52,7 @@ full-attention layers' fused query-and-gate projection. Expert adapters,
 unsupported gating/group/bias/shared-expert shapes, Gemma dual-branch MoE, the
 Mamba-2 hybrids, qwen4exp's hyper-connections, MoE on a DeltaNet model,
 removed sublayers, attention sinks, LayerNorm (StableLM), and unimplemented
-backward properties refuse by name. Derived-K (`RUNNER_TIEDV`), ring KV, and non-f16 training caches
+backward properties refuse by name. Ring KV and non-f16 training caches
 retain their refusals. `--info adapter` reports serving and training support
 for the actual loaded model.
 

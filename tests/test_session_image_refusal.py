@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT / "tests" / "conformance"))
 from harness import RunnerServer  # noqa: E402
 from inkling2_tiny import _kvs, _tensors, _write  # noqa: E402
 
-SENTENCE = "this model's KV layout (a tied-V cache, or a ring with a gap below its span) cannot be resumed"
+SENTENCE = "this model's KV layout (inkling2_loop's own cache, or a ring with a gap below its span) cannot be resumed"
 
 
 @pytest.fixture(scope="module")

@@ -212,7 +212,7 @@ static bool save_one(const engine *e, const char *ctx, int slot_n, jv *req, sbuf
                            : prefix_context_stage(ctx, kvpath, kv_tmp, sizeof kv_tmp);
         if (slot_n > 0 && n == PFX_CTX_UNSUPPORTED) {
             fail(err, 409, "context_unsupported", "this model's KV has no "
-                 "contiguous prefix to write (a ring, tied-V or recurrent layout)");
+                 "contiguous prefix to write (a ring or recurrent layout)");
             break;
         }
         if (slot_n > 0 && n == PFX_CTX_MISMATCH) {
@@ -459,7 +459,7 @@ static bool load_one(engine *e, const char *id, const char *name, bool slot, sbu
         }
         if (n == PFX_CTX_UNSUPPORTED) {
             fail(err, 409, "context_unsupported", "this model cannot fork a "
-                 "pinned prefix (a ring or tied-V KV layout)");
+                 "pinned prefix (a ring KV layout)");
             break;
         }
         if (n < 0) {

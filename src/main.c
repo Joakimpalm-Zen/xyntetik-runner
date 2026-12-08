@@ -5821,8 +5821,7 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
     }
     if (o->train_kv_f32 && (o->train_gpu || rt->m.gpu || !rt->m.kv_f32)) {
         fprintf(stderr, "error: --train-kv-f32 keeps an f32 KV cache on the CPU path only "
-                "(run with --gpu off, without --train-gpu, without --kv q8, k8v4 or fp4, on a model "
-                "without tied V)\n");
+                "(run with --gpu off, without --train-gpu, without --kv q8, k8v4 or fp4)\n");
         return false;
     }
     if (o->train_full && !rt->m.gpu) return train_full_prepare(o, rt);

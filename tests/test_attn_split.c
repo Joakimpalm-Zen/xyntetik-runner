@@ -17,11 +17,11 @@
 // 7 threads on a 4-head fixture is where the automatic decision splits.
 // The cases cover every branch of the attention inner loops: f16, q8_0,
 // fp4 and k8v4 caches, a head width that is not a multiple of the channel
-// slice (24), a sliding-window ring, attention sinks and tied-V (K derived
-// from the cached V).
+// slice (24), a sliding-window ring, attention sinks and gemma4-hetero's
+// V-less layers.
 //
 // Usage: test-attn-split PATH[:opt,...] ...
-//   opts: q8 | fp4 | k8v4 (KV type), ring (RUNNER_KV_RING), tied (RUNNER_TIEDV)
+//   opts: q8 | fp4 | k8v4 (KV type), ring (RUNNER_KV_RING)
 #include "runner.h"
 
 #include <stdio.h>
@@ -39,7 +39,7 @@
 
 enum { N_POS = 600, N_CTX = 1024, N_BATCH_CHUNK = 64 };
 
-typedef struct { bool q8, fp4, k8v4, ring, tied; } opts;
+typedef struct { bool q8, fp4, k8v4, ring; } opts;
 
 static bool load(model_t *m, const char *path, const opts *o, int threads) {
     model_params p;
@@ -51,7 +51,6 @@ static bool load(model_t *m, const char *path, const opts *o, int threads) {
     p.kv_fp4 = o->fp4;
     p.kv_split = o->k8v4;
     if (o->ring) env_set("RUNNER_KV_RING", "1"); else env_unset("RUNNER_KV_RING");
-    if (o->tied) env_set("RUNNER_TIEDV", "1"); else env_unset("RUNNER_TIEDV");
     return model_load(m, path, &p);
 }
 
@@ -69,7 +68,6 @@ static bool run(const char *path, const opts *o, int threads, int split, int aba
     int nv = m.n_vocab;
     *nv_out = nv;
     if (o->ring && m.kv_ring <= 0) { fprintf(stderr, "attn-split: %s: ring did not engage\n", path); model_free(&m); return false; }
-    if (o->tied && !m.tied_v) { fprintf(stderr, "attn-split: %s: tied-V did not engage\n", path); model_free(&m); return false; }
     for (int t = 0; t < N_POS; t++) {
         float *lg = model_forward(&m, tok_at(t, nv), t);
         if (!lg) { fprintf(stderr, "attn-split: forward failed\n"); model_free(&m); return false; }
@@ -106,7 +104,6 @@ static int check(const char *arg) {
             else if (!strcmp(t, "fp4")) o.fp4 = true;
             else if (!strcmp(t, "k8v4")) o.k8v4 = true;
             else if (!strcmp(t, "ring")) o.ring = true;
-            else if (!strcmp(t, "tied")) o.tied = true;
             else { fprintf(stderr, "attn-split: unknown option %s\n", t); return 1; }
         }
     }
