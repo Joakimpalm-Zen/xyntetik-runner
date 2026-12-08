@@ -394,7 +394,7 @@ int engine_rewind_prompt(engine *e, const int32_t *toks, int n) {
 // -b 2 and up. engine_feed takes its route from this, and engine_prompt_route
 // names it, so the two cannot disagree.
 bool engine_prompt_prefill(const engine *e) {
-    return e->m->gpu == NULL && e->m->n_batch > 1;
+    return model_batch_is_prefill(e->m);
 }
 
 // R3.60: the route identity of the rows this engine writes now: the receipt's

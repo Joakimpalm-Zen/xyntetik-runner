@@ -3602,7 +3602,10 @@ against a reference such as the publisher's float32 model, `scripts/gold-logits.
 `RUNNER_SCORE_CHUNKED=1` every position comes from the batched prefill route,
 in chunks of 16 rows; `RUNNER_SPEC_BATCH=N` (up to 64 on CUDA) widens them,
 so a MoE model's batched expert paths, which a wider prompt window admits,
-are the ones scored.
+are the ones scored. On the CPU each chunk is a prefill pass, as a prompt's feed is
+(the batch route at every width), so a row's score does not depend on `-b` or
+`RUNNER_SPEC_BATCH`: a short last chunk, a one-row chunk included, is computed as a
+full one is. A device's batch kernels make no such claim.
 
 `RUNNER_SCORE_MICRO=N` (2 to 8) scores every position as one column of an N-wide decode
 microbatch: the text in column 0 and N-1 more instances of the same file decoding the same

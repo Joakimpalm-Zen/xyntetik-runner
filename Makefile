@@ -4356,13 +4356,16 @@ test-gates-core: test-head-pool test-python-deps test-sample-nan test-pe-buildid
 	./runner -b 3 -m test-qwen4exp.gguf -p "hello world one two three four" -n 4 --temp 0 --gpu off -c 128 > test-qwen4exp.b.out 2>/dev/null
 	@# bytes, via python: the Windows CI shell (MSYS2) has no cmp
 	$(PYTHON) -c "import sys; a=open('test-qwen4exp.a.out','rb').read(); b=open('test-qwen4exp.b.out','rb').read(); print('qwen4exp chunked vs single-shot prefill: %s' % ('identical' if a==b else 'DIFFER')); sys.exit(0 if a==b else 1)"
-	./runner -b 1 -m test-qwen4exp.gguf --score -p "hello world one two three four five six" --gpu off -c 128 > test-qwen4exp.a.out 2>/dev/null
-	RUNNER_SCORE_CHUNKED=1 ./runner -b 3 -m test-qwen4exp.gguf --score -p "hello world one two three four five six" --gpu off -c 128 > test-qwen4exp.b.out 2>/dev/null
-	@# bytes: below MV_SMALL_BATCH rows the batched forward IS the solo forward
-	@# (the routed experts sum in the router's order on both paths since
-	@# 2026-10-07; a speculation verify batch must not move a near-tie)
-	$(PYTHON) -c "import json,sys; a=json.load(open('test-qwen4exp.a.out'))['logprobs']; b=json.load(open('test-qwen4exp.b.out'))['logprobs']; d=max(abs(x-y) for x,y in zip(a,b)); print('qwen4exp batched vs solo score: %d positions, max %.2e' % (len(a), d)); sys.exit(0 if len(a)==len(b)==56 and d == 0 else 1)"
-	rm -f test-qwen4exp.a.out test-qwen4exp.b.out
+	@# a row scored out of a batch (the per-row hyper-connection head) equals the
+	@# same row scored alone, bytes: on the CPU a chunked score is a prefill pass at
+	@# every width (R4.51), so one-row chunks (RUNNER_SPEC_BATCH=1) are the row alone
+	@# on the same route, and a wider chunk (-b 8) moves no row either. The verify
+	@# round's own identity with the solo step is tests/test_spec_identity.c's.
+	RUNNER_SCORE_CHUNKED=1 ./runner -b 3 -m test-qwen4exp.gguf --score -p "hello world one two three four five six" --gpu off -c 128 > test-qwen4exp.a.out 2>/dev/null
+	RUNNER_SCORE_CHUNKED=1 RUNNER_SPEC_BATCH=1 ./runner -b 3 -m test-qwen4exp.gguf --score -p "hello world one two three four five six" --gpu off -c 128 > test-qwen4exp.b.out 2>/dev/null
+	RUNNER_SCORE_CHUNKED=1 ./runner -b 8 -m test-qwen4exp.gguf --score -p "hello world one two three four five six" --gpu off -c 128 > test-qwen4exp.c.out 2>/dev/null
+	$(PYTHON) -c "import json,sys; r=[json.load(open('test-qwen4exp.%s.out' % k)) for k in 'abc']; rows=[x['score_route']['paths']['keep']['rows_max'] for x in r]; same=r[0]['logprobs']==r[1]['logprobs']==r[2]['logprobs']; print('qwen4exp chunked score, 3-row chunks against one-row and 8-row: %d positions, rows %s, %s' % (len(r[0]['logprobs']), rows, 'identical' if same else 'DIFFER')); sys.exit(0 if same and rows==[3,1,8] and len(r[0]['logprobs'])==56 else 1)"
+	rm -f test-qwen4exp.a.out test-qwen4exp.b.out test-qwen4exp.c.out
 	./$(TEST_ATTN_SCALE) test-gemma3-62.gguf test-gemma3-26.gguf
 	./$(TEST_DOT_ROUTE) test-q8.gguf
 	$(PYTHON) scripts/check-ptx-roster.py src/cuda.c src/kernels_ptx.h

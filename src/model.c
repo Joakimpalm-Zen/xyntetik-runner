@@ -18161,6 +18161,10 @@ bool model_kv_sync_host(model_t *m, int upto) {
     return (m && m->gpu) ? gpu_kv_sync_host(m, upto) : true;
 }
 
+bool model_batch_is_prefill(const model_t *m) {
+    return m->gpu == NULL && m->n_batch > 1;
+}
+
 bool model_forward_batch_keep(model_t *m, const int32_t *tokens, int n, int pos) {
     if (m->ink2) {
         if (n <= m->n_batch && model_inkling2_forward(m, tokens, n, pos, true, true) != NULL) {

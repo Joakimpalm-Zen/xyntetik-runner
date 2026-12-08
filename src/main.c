@@ -8271,8 +8271,16 @@ static int run_score(cli_opts *o, cli_run *rt, const char *load_path) {
         int k = n_prompt - 1 - pos;
         int cap = rt->m.spec_batch < rt->m.n_batch ? rt->m.spec_batch : rt->m.n_batch;
         if (k > cap) k = cap;
-        if (!solo && k > 1 &&
-            model_forward_batch_keep(&rt->m, rt->toks + pos, k, pos)) {
+        // R4.51: a chunk is a prefill pass on a CPU-only run, as a prompt's
+        // feed is (R3.60): every product takes the batch route at every width,
+        // so a short last chunk, one row included, is computed as a full one
+        // and -b does not move a row. Off the CPU the device's kernels make no
+        // width claim, and a one-row chunk there stays the solo step.
+        const bool prefill = model_batch_is_prefill(&rt->m);
+        rt->m.prefill_pass = prefill;
+        bool kept = !solo && (k > 1 || prefill) && model_forward_batch_keep(&rt->m, rt->toks + pos, k, pos);
+        rt->m.prefill_pass = false;
+        if (kept) {
             for (int b = 0; b < k; b++) {
                 float *lg = model_spec_row_logits(&rt->m, b);
                 // raw-logit log-softmax through the one normalizer every

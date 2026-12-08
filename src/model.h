@@ -1980,6 +1980,12 @@ void   model_moe_place_host(model_t *m, int host_layers);
 // each row's logits lazily (false/NULL on full GPU offload, a device-resident
 // recurrent fold, or n > spec_batch)
 bool   model_forward_batch_keep(model_t *m, const int32_t *tokens, int n, int pos);
+// R3.60: whether a batch forward on m is a prefill pass (model_t.prefill_pass):
+// a CPU-only model at -b 2 and up, where every host product takes the batch
+// route at every width, so the rows do not depend on how many share a batch.
+// A device's batch kernels make no width claim. engine_feed's prompt and the
+// chunked score route (R4.51) both take their pass from this one rule.
+bool   model_batch_is_prefill(const model_t *m);
 // The speculative walk's verify round: model_forward_batch_keep with every
 // row computed as a solo decode step at its position would compute it, so
 // the walk's tokens are the plain path's (a backend whose batched rows are
