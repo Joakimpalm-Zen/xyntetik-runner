@@ -3857,15 +3857,8 @@ static bool creq_stops(const creq_ctx *c, completion_req *q, creq_err *err) {
     return true;
 }
 
-// R3.39.4 (engine_draft_default): a request with draft_hints takes the lookup
-// on this slot when the operator named no source and did not pass --draft
-// off, on CUDA with every layer on the device (the measured edit row).
 static bool hints_take_lookup(const slot_t *s) {
-    const engine *e = &s->e;
-    draft_workload w = { .server = true, .chosen = SV.draft_requested || SV.draft_off,
-                         .cuda_full = engine_cuda_full(e) || engine_draft_scope_forced(),
-                         .hints = true };
-    return engine_draft_default(&w) == DRAFT_DEFAULT_LOOKUP && model_spec_verify_ok(s->m);
+    return engine_lookup_default(&s->e, SV.draft_requested || SV.draft_off);
 }
 
 static bool creq_hints(const creq_ctx *c, completion_req *q, creq_err *err) {

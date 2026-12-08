@@ -3646,7 +3646,7 @@ void engine_note_draft_route(engine *e) {
     if (e->m) model_route_draft(e->m, src, src && e->draft_default);
 }
 
-bool engine_draft_scope_forced(void) {
+static bool engine_draft_scope_forced(void) {
     static int on = -1;
     if (on < 0) {
         const char *v = getenv("RUNNER_TEST_DRAFT_SCOPE");
@@ -3655,10 +3655,9 @@ bool engine_draft_scope_forced(void) {
     return on;
 }
 
-draft_default engine_draft_default(const draft_workload *w) {
-    if (w->chosen || !w->cuda_full) return DRAFT_DEFAULT_NONE;
-    if (w->server) return w->hints ? DRAFT_DEFAULT_LOOKUP : DRAFT_DEFAULT_NONE;
-    return w->json_output && w->head_measured ? DRAFT_DEFAULT_MTP : DRAFT_DEFAULT_NONE;
+bool engine_lookup_default(const engine *e, bool source_chosen) {
+    return !source_chosen && (engine_cuda_full(e) || engine_draft_scope_forced()) &&
+           model_spec_verify_ok(e->m);
 }
 
 int engine_lookup_draft(const int32_t *hist, int len, int k, int32_t *out) {

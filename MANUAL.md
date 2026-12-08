@@ -3251,30 +3251,19 @@ The tables, the negative rows included, are in
 <a id="draft-defaults"></a>
 #### Draft defaults per workload
 
-With no `--draft`, Runner picks a source where one measured faster for the workload.
-Each draft source here emits plain decoding's tokens, so only speed is at stake. Both
-defaults need CUDA with every layer on the device:
+On CUDA with every layer on the device, a server request with `draft_hints`
+takes `lookup` at width 7 if the operator leaves the source unspecified. The
+measured speed was 2.86x plain decoding on an in-context edit. The lookup
+belongs to that request. The next request without hints decodes plain, and
+`GET /v1/capabilities` advertises `draft.default.draft_hints: "lookup"`.
 
-- **A server request with `draft_hints`** takes `lookup` at width 7, measured at 2.86x
-  plain on an in-context edit. The lookup belongs to that request: the next request
-  without hints decodes plain. `GET /v1/capabilities` shows it as
-  `draft.default.draft_hints: "lookup"`.
-- **A one-shot CLI run with `--json` or `--json-schema`** on Qwen3.5-4B Q4_K_M with
-  its NextN block takes `mtp` at width 2, measured at 1.13x plain on a tool call. Other
-  NextN models, other quants and other backends have no row and decode plain. If the
-  head would cost the run its full offload, Runner reloads without it.
-
-Everything else decodes plain, including prose, chat, `--serve` without hints,
-`tool_choice: "auto"` (it may answer in prose), the CPU and Metal. The head reads 0.88x
-on prose. The lookup has no prose row. On Metal, a verify row costs a full step.
-`--draft off` turns the defaults off. The startup line names a default and its scope,
-and the route line (`RUNNER_DEBUG_ROUTE=1`) marks it `draft=lookup:default` or
-`draft=mtp:default`. A record names the source it ran, with `"default": true` when the
-default chose it, and `--verify` binds that same source, whatever today's default rule
-would choose. The walk's tokens are plain decoding's, but its route is not: on CUDA the
-head's walk takes no decode graph, so a plain replay would fail the route check. The table of every speed
-switch is in [docs/speed-defaults.md](docs/speed-defaults.md), and the rows are in the
-[report](docs/compat-reports/r3.3.7-draft-width-defaults-2026-11-03/README.md).
+For one-shot CLI runs, select a source with `--draft`, including for `--json`
+and `--json-schema`. `--draft off` disables the server's hinted lookup default.
+The route line (`RUNNER_DEBUG_ROUTE=1`) marks a defaulted lookup
+`draft=lookup:default`. A record names the source it ran, with `"default": true`
+when a workload default chose it. `--verify` binds and checks that recorded
+source, including MTP in older records. See the [speed defaults](docs/speed-defaults.md)
+and the [measurements](docs/compat-reports/r3.3.7-draft-width-defaults-2026-11-03/README.md).
 
 <a id="cli-draft-required"></a>
 #### `--draft-required`

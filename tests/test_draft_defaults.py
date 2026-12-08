@@ -1,20 +1,8 @@
-"""Speculative decoding defaults per workload (R3.39.4).
+"""Draft defaults and replay through the CLI and server public surfaces.
 
-The lookup and the NextN head emit plain decoding's tokens, so a default is a
-speed question, answered by the measured rows
-(docs/compat-reports/r3.3.7-draft-width-defaults-2026-11-03): with no source
-named, a server request with draft_hints takes the lookup and a CLI run whose
-output is one JSON document takes Qwen3.5-4B's NextN head, both only with
-every layer on a CUDA device. Anything else decodes plain, because the head
-reads 0.88x plain on prose and the lookup has no prose row.
-
-The decision table itself is pinned in tests/test_lookup_draft.c. This file
-pins what each surface does with a request without the signal (plain, on
-every backend), the explicit `--draft off`, and that a JSON run's record
-replays under --verify. The positive CUDA rows need a CUDA device; the head's
-positive row also needs the measured file, which no fixture is (the
-geometry gate is cli_head_measured), so it is checked on the CUDA gate
-with the real file, not here.
+JSON output on the CLI uses plain decoding when no source is named. A hinted
+server request can still select lookup on the measured CUDA placement. The
+scope switch lets CPU fixtures exercise that server default and its receipts.
 """
 import json
 import os
@@ -90,12 +78,18 @@ def test_cli_prose_decodes_plain(runner_bin, model, mtp_model, which):
     assert _plain(err), err
 
 
-def test_cli_json_without_the_measured_head_decodes_plain(runner_bin, mtp_model):
-    """--json is the tool signal, but this head has no row: plain decoding."""
-    rc, err = _run(runner_bin, mtp_model, "--json", *_gpu_args(runner_bin))
+@pytest.mark.parametrize("flag", ["--json", "--json-schema"])
+def test_cli_json_with_a_nextn_head_decodes_plain(runner_bin, mtp_model, tmp_path, monkeypatch, flag):
+    monkeypatch.setenv("RUNNER_TEST_DRAFT_SCOPE", "1")
+    args = [flag]
+    if flag == "--json-schema":
+        schema = tmp_path / "schema.json"
+        schema.write_text('{"type":"object"}')
+        args.append(str(schema))
+    rc, err = _run(runner_bin, mtp_model, *args, *_scope_gpu(runner_bin))
     assert rc == 0, err
     assert _plain(err), err
-    assert "the default for JSON output" not in err
+    assert "not consumed (pass --mtp to draft from it)" in err, err
 
 
 def test_cli_draft_off_is_a_source_of_its_own(runner_bin, model):
@@ -115,9 +109,7 @@ def test_cli_lookup_route_line_names_the_source(runner_bin, model):
 
 
 def test_json_record_replays_under_verify(runner_bin, model, tmp_path):
-    """A --json run's record verifies. Where the default takes the head, the
-    replay decodes plain (verify is not a default's mode) and the identity
-    class gives it the same tokens."""
+    """A plain JSON run's record verifies with the same constraints."""
     rec = tmp_path / "r.json"
     p = subprocess.run(
         [runner_bin, "-m", str(model), "-p", REPEAT, "-n", "16", "-c", "512",
@@ -197,12 +189,8 @@ def test_server_draft_off_refuses_hints(runner_bin, model):
 
 # ------------------------------------------ a defaulted run's record verifies
 #
-# RUNNER_TEST_DRAFT_SCOPE=1 makes the default sites treat this host and any
-# single NextN head as the measured scope, so the defaults fire on fixtures.
-# The replay runs WITHOUT it: a record replays the source it names, never the
-# answer today's default rule would give. On a CUDA host (the CUDA gate) this
-# is the case the measured file exposed: the head's walk takes no decode
-# graph, so a plain replay took another route and the verify refused it.
+# RUNNER_TEST_DRAFT_SCOPE lets CPU fixtures exercise the server's hinted
+# lookup default. Replay uses the source recorded in the receipt.
 
 SCOPE = {"RUNNER_TEST_DRAFT_SCOPE": "1"}
 
@@ -210,30 +198,6 @@ SCOPE = {"RUNNER_TEST_DRAFT_SCOPE": "1"}
 def _scope_gpu(runner_bin):
     # every layer on CUDA where it is; elsewhere the CPU, the head's route
     return ["--gpu", "99"] if _cuda(runner_bin) else ["--gpu", "off"]
-
-
-def test_a_defaulted_head_records_and_verifies(runner_bin, mtp_model, tmp_path):
-    rec = tmp_path / "r.json"
-    p = subprocess.run(
-        [runner_bin, "-m", str(mtp_model), "-p", REPEAT, "-n", "16", "-c", "512",
-         "--temp", "0", "-t", "2", "--json", "--record", str(rec),
-         *_scope_gpu(runner_bin)],
-        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300,
-        env={**os.environ, **SCOPE, "RUNNER_DEBUG_ROUTE": "1"})
-    err = p.stderr.decode(errors="replace")
-    assert p.returncode == 0, err
-    assert "the default for JSON output" in err, err
-    assert " draft=mtp:default " in err, err
-    spec = json.loads(rec.read_text())["speculation"]
-    assert spec["source"] == "mtp" and spec["default"] is True, spec
-    v = subprocess.run(
-        [runner_bin, "-m", str(mtp_model), "--verify", str(rec), "--json", "-t", "2",
-         *_scope_gpu(runner_bin)],
-        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300,
-        env={**os.environ, "RUNNER_DEBUG_ROUTE": "1"})
-    out = (v.stdout + v.stderr).decode(errors="replace")
-    assert v.returncode == 0 and "VERIFIED" in out, out[-1500:]
-    assert "the record's default source" in out and " draft=mtp:default " in out, out[-1500:]
 
 
 def test_a_named_source_record_verifies_without_the_flag(runner_bin, mtp_model, tmp_path):
