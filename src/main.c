@@ -1937,20 +1937,16 @@ static int run_fit_check(const char *path, int n_ctx_want,
     const uint64_t kv_f16_all = f.kv_f16 * slots, kv_q8_all = f.kv_q8 * slots,
                    kv_fp4_all = f.kv_fp4 * slots;
     const char *fewer = f.n_seq > 1 ? ", fewer --parallel slots" : "";
-    const char *v = model_fit_verdict(&f);
-    printf("  verdict       %s", v);
+    model_fit_decision decision = model_fit_decide(&f, f.gpu);
+    printf("  verdict       %s", model_fit_verdict_text(decision));
     if (f.gpu && f.available) {
-        int k = !strcmp(v, "FITS") ? 0 : !strcmp(v, "FITS WITH --kv q8") ? 1
-              : !strcmp(v, "FITS WITH --kv k8v4") ? 2 : !strcmp(v, "FITS WITH --kv fp4") ? 3 : -1;
-        if (k >= 0) {
+        if (decision.code == FIT_FITS || decision.code == FIT_FITS_WITH_KV) {
             char slack[32];
-            fit_gib(slack, sizeof slack, f.available - f.host_need[k]);
+            fit_gib(slack, sizeof slack, decision.budget_bytes - decision.required_bytes);
             printf(" — %d of %d layers on the GPU, %s of RAM to spare at ctx %d\n",
-                   f.gpu_layers[k], f.n_layer, slack, f.n_ctx);
+                   f.gpu_layers[decision.kv_format], f.n_layer, slack, f.n_ctx);
         } else {
-            uint64_t least = UINT64_MAX;
-            for (int j = 0; j < 4; j++)
-                if (f.gpu_layers[j] >= 0 && f.host_need[j] < least) least = f.host_need[j];
+            uint64_t least = decision.kv_format >= 0 ? decision.required_bytes : UINT64_MAX;
             char over[32];
             fit_gib(over, sizeof over, least - f.available);
             printf(" — %s more RAM than is available even with the smallest cache "
@@ -1961,19 +1957,19 @@ static int run_fit_check(const char *path, int n_ctx_want,
     } else if (!f.available) {
         printf("\n                available RAM could not be read, so this is "
                "sizes only\n");
-    } else if (!strcmp(v, "FITS")) {
+    } else if (decision.code == FIT_FITS) {
         char slack[32];
-        fit_gib(slack, sizeof slack, f.available - f.hot - kv_f16_all);
+        fit_gib(slack, sizeof slack, decision.budget_bytes - decision.required_bytes);
         printf(" — %s to spare at ctx %d\n", slack, f.n_ctx);
-    } else if (!strcmp(v, "FITS WITH --kv q8")) {
+    } else if (decision.code == FIT_FITS_WITH_KV && decision.kv_format == FIT_KV_Q8) {
         char over[32];
         fit_gib(over, sizeof over, f.hot + kv_f16_all - f.available);
         printf(" — an f16 cache is %s over; q8 halves it\n", over);
-    } else if (!strcmp(v, "FITS WITH --kv k8v4")) {
+    } else if (decision.code == FIT_FITS_WITH_KV && decision.kv_format == FIT_KV_K8V4) {
         char over[32];
         fit_gib(over, sizeof over, f.hot + kv_q8_all - f.available);
         printf(" — a q8 cache is %s over; k8v4 (fp4 V) takes a quarter off it\n", over);
-    } else if (!strcmp(v, "FITS WITH --kv fp4")) {
+    } else if (decision.code == FIT_FITS_WITH_KV && decision.kv_format == FIT_KV_FP4) {
         char over[32];
         fit_gib(over, sizeof over, f.hot + (kv_q8_all ? kv_q8_all : kv_f16_all) - f.available);
         printf(" — a q8 cache is %s over; fp4 halves it again\n", over);

@@ -99,9 +99,22 @@ size_t       gguf_map_data_offset(const gguf_file *g, uint32_t i);
 // from pointing a tensor at memory outside the mapping). Nothing here weakens
 // it. This path instead answers a different question -- "what would this file
 // need if I downloaded it" -- and marks the handle so tensor data cannot be
-// read through it. Split-GGUF continuation is deliberately not followed:
-// callers get this part's header and the split metadata to reason with.
+// read through it. For a split GGUF read every part's header.
 bool         gguf_open_header(gguf_file *g, const char *path);
+typedef enum {
+    GGUF_HEADER_OK,
+    GGUF_HEADER_UNREADABLE,
+    GGUF_HEADER_INVALID_SPLIT,
+    GGUF_HEADER_UNREADABLE_PART,
+    GGUF_HEADER_INCONSISTENT_PART,
+    GGUF_HEADER_NO_MEMORY,
+} gguf_header_error_code;
+typedef struct {
+    gguf_header_error_code code;
+    uint32_t part;              // 1-based when the failure identifies a part
+    uint32_t part_count;
+} gguf_header_error;
+bool         gguf_open_header_with_error(gguf_file *g, const char *path, gguf_header_error *error);
 // The path of part i (0-based) of the set `path` belongs to, and the number of parts in *count (1 for a
 // single file, whose only part is itself). False for an index past the end, an unreadable header, or a
 // split file whose name does not follow <prefix>-NNNNN-of-NNNNN.gguf.

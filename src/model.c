@@ -1179,6 +1179,7 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, model_fit *out) {
     // trained context is the plan's (2048 when the header has none, as a load
     // reads it; the header's 0 put the fit's default at 4096)
     out->train_ctx = geo.n_ctx_train;
+    out->ctx_cap = geo.ctx_cap;
     out->moe_host_default = geo.moe_host_default;
     out->inference_gated = geo.inference_gated;
     snprintf(out->head_why, sizeof out->head_why, "%s", geo.head_why);
@@ -1715,23 +1716,41 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
     return true;
 }
 
-const char *model_fit_verdict(const model_fit *f) {
-    if (!f->available) return "UNKNOWN";
-    if (f->gpu) {
-        // RAM against what the split leaves on the host, format by format
-        static const char *const words[4] = {
-            "FITS", "FITS WITH --kv q8", "FITS WITH --kv k8v4", "FITS WITH --kv fp4" };
-        for (int k = 0; k < 4; k++)
-            if (f->gpu_layers[k] >= 0 && f->host_need[k] <= f->available)
-                return words[k];
-        return "PAGES";
+model_fit_decision model_fit_decide(const model_fit *f, bool device) {
+    model_fit_decision d = { .code = FIT_UNKNOWN, .kv_format = -1, .budget_bytes = f->available };
+    if (!f->available || (device && !f->gpu)) return d;
+
+    uint64_t slots = f->n_seq > 1 ? (uint64_t)f->n_seq : 1;
+    const uint64_t kv[] = { f->kv_f16, f->kv_q8, f->kv_k8v4, f->kv_fp4 };
+    d.code = FIT_PAGES;
+    for (int k = FIT_KV_F16; k <= FIT_KV_FP4; k++) {
+        if (device ? f->gpu_layers[k] < 0 : k != FIT_KV_F16 && !kv[k]) continue;
+        uint64_t need = device ? f->host_need[k] : f->hot + kv[k] * slots;
+        if (need <= d.budget_bytes) {
+            d.code = k == FIT_KV_F16 ? FIT_FITS : FIT_FITS_WITH_KV;
+            d.kv_format = k;
+            d.required_bytes = need;
+            break;
+        }
+        if (d.kv_format < 0 || need < d.required_bytes) {
+            d.kv_format = k;
+            d.required_bytes = need;
+        }
     }
-    const uint64_t s = f->n_seq > 1 ? (uint64_t)f->n_seq : 1;
-    if (f->hot + f->kv_f16 * s <= f->available) return "FITS";
-    if (f->kv_q8 && f->hot + f->kv_q8 * s <= f->available) return "FITS WITH --kv q8";
-    if (f->kv_k8v4 && f->hot + f->kv_k8v4 * s <= f->available) return "FITS WITH --kv k8v4";
-    if (f->kv_fp4 && f->hot + f->kv_fp4 * s <= f->available) return "FITS WITH --kv fp4";
-    return "PAGES";
+    return d;
+}
+
+const char *model_fit_verdict_text(model_fit_decision d) {
+    static const char *const words[] = {
+        "FITS", "FITS WITH --kv q8", "FITS WITH --kv k8v4", "FITS WITH --kv fp4",
+    };
+    switch (d.code) {
+    case FIT_FITS:
+    case FIT_FITS_WITH_KV: return words[d.kv_format];
+    case FIT_PAGES:        return "PAGES";
+    case FIT_UNKNOWN:      return "UNKNOWN";
+    }
+    return "UNKNOWN";
 }
 
 // R3.63. A split is slower even one layer short of full offload (measured
