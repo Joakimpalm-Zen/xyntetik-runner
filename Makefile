@@ -4785,6 +4785,12 @@ test-gates-core: test-head-pool test-python-deps test-sample-nan test-pe-buildid
 	$(PYTHON) scripts/make-test-nemotron.py test-spec-cpu-nemotron > /dev/null
 	@for f in test-ornith.gguf test-spec-cpu-granite.gguf test-spec-cpu-granite-dense.gguf \
 	  test-spec-cpu-nemotron.gguf test-qwen4exp.gguf; do ./$(TEST_SPEC_ID) $$f cpu || exit 1; done
+	@# R4.51: the verify round under each quantized cache on the CPU is the solo step's bits, on OLMo-2 at head_dim
+	@# 32 (where q8 and k8v4 engage). A chunked score's narrow chunks no longer hold this (they are prefill passes),
+	@# so this is where a decode-route batch under a quantized cache stays pinned to the solo step.
+	$(PYTHON) scripts/make-test-olmo2.py test-spec-cpu-olmo2-h32.gguf --head-dim 32 --gqa > /dev/null
+	@for kv in q8 k8v4 fp4; do ./$(TEST_SPEC_ID) test-spec-cpu-olmo2-h32.gguf cpu $$kv || exit 1; done
+	rm -f test-spec-cpu-olmo2-h32.gguf
 	$(PYTHON) scripts/check-generated.py
 	$(MAKE) --no-print-directory test-moe PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-deepseek2 PYTHON="$(PYTHON)"
