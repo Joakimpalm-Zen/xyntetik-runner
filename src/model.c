@@ -536,6 +536,14 @@ static bool rope_setup(model_t *m, gguf_file *g, const char *arch,
     m->rope_inv_freq = malloc(sizeof(float) * half);
     if (!m->rope_inv_freq) return false;
     model_rope_inv_freq_fill(m->rope_inv_freq, half, m->rope_base, m->rope_dim);
+    // R22.11: a Qwen4 text export's table is the publisher's own constants,
+    // 1 / float32(base ** float32(2j / dim)) as its code computes them (two
+    // roundings; 15 of Qwen4-35B-A3B's 32 entries are one ulp from the
+    // once-rounded table above). The weights were trained against these
+    // values. Every other family, the qwen4exp preview included, keeps its
+    // table: a released surface.
+    if (m->qwen4_text_export)
+        model_rope_inv_freq_fill_pub(m->rope_inv_freq, half, m->rope_base, m->rope_dim);
 
     // per-dimension frequency factors (llama 3.x long-context models)
     gguf_tensor *ff = gguf_find_tensor(g, "rope_freqs.weight");
@@ -16244,6 +16252,21 @@ void model_rope_inv_freq_fill(float *out, int half, float base, int dim) {
         float y = -2.0f * j / dim;
         if (base <= 0.0f) out[j] = base == 0.0f ? 0.0f : 0.0f / 0.0f;   // p_powf's guard
         else out[j] = (float)train_bc_exp_d((double)y * train_bc_log_d((double)base));
+    }
+}
+// R22.11: the table as transformers' default rope builds it, for the family
+// whose publisher reference Runner is held to (Qwen4 text exports): the power
+// rounded to float32, then its float32 reciprocal. The power itself is the
+// strict exp and log above, rounded once to float32 (it reproduces the
+// publisher's 32 values for Qwen4-35B-A3B exactly).
+TRAIN_BC_ATTR
+void model_rope_inv_freq_fill_pub(float *out, int half, float base, int dim) {
+    TRAIN_BC_SCOPE
+    for (int j = 0; j < half; j++) {
+        float x = (float)(2 * j) / (float)dim;
+        if (base <= 0.0f) { out[j] = base == 0.0f ? 0.0f : 0.0f / 0.0f; continue; }
+        float pw = (float)train_bc_exp_d((double)x * train_bc_log_d((double)base));
+        out[j] = 1.0f / pw;
     }
 }
 // the strict log itself, for the gate that holds these functions' arithmetic
