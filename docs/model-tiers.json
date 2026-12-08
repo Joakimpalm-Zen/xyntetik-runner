@@ -2893,8 +2893,8 @@
       "id": "qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head",
       "model": "Qwen3.8-Flash-Next",
       "family": "Qwen3.8",
-      "tier": "tier2",
-      "claim": "Experimental, and refused by releases 1.22.0 to 1.24.0: part 2 of this 4-part set names the trunk-only set (general.name `Qwen3.8-Flash-Next GSQ-RCO`, 48 blocks) while part 1 names the set with the head (`Qwen3.8-Flash-Next GSQ-RCO + MTP head`, 49 blocks), and since 1.22.0 the loader refuses a part from another set (`split GGUF part 2/4 is from another set`). A corrected part 2 will be published. The 2-part trunk ([qwen3.8-flash-next-gsq-rco-iq3_s](#qwen3.8-flash-next-gsq-rco-iq3_s)) is not affected: release 1.24.0 reads its published headers. The standalone head ([qwen3.8-flash-next-mtp-q8_0](#qwen3.8-flash-next-mtp-q8_0), `--draft mtp:FILE`) is the other published form of the head; its composed check with that trunk last ran at 1.5.1. The qwen4exp architecture is admitted with its publisher float32 comparison still unmeasured, and no gate has run on this 4-part file; the admission evidence is on the upstream 2-part trunk.",
+      "tier": "tier1",
+      "claim": "Experimental: part 2 of this 4-part set was republished on 2026-12-08 with metadata that agrees with part 1, its tensor bytes unchanged; releases 1.22.0 to 1.24.0 refused the earlier part 2 (`split GGUF part 2/4 is from another set`). On the CPU, Runner 1.24.0 loads the published set and answers the pinned 48-token request with the same 223 bytes (sha256 `d10ba25da7047454`), with and without `--mtp`, as the 2-part trunk ([qwen3.8-flash-next-gsq-rco-iq3_s](#qwen3.8-flash-next-gsq-rco-iq3_s)) with the standalone head ([qwen3.8-flash-next-mtp-q8_0](#qwen3.8-flash-next-mtp-q8_0), `--mtp-file`) gives on the same build. The qwen4exp architecture is admitted with its publisher float32 comparison still unmeasured, and no gate has run on this 4-part file; the admission evidence is on the upstream 2-part trunk.",
       "architecture": "qwen4exp",
       "upstream": {
         "checkpoint": "Qwen/Qwen3.8-Flash-Next",
@@ -2909,7 +2909,7 @@
           "name": "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf",
           "path": "trunk-with-head/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf",
           "repo": "Joakimpalm-Zen/Qwen3.8-Flash-Next-MTP-GGUF",
-          "revision": "c104e657903116b7ad852cdd31b9775ad4c7e5d9",
+          "revision": "edf4496e9248848c529c98ff387aca0bf81493d6",
           "sha256": "522632bbb6f2c353621762be5bd48b270b1ff9fe60a9630bd47d5ef097aa0fa2",
           "bytes": 26481462400
         },
@@ -2917,15 +2917,15 @@
           "name": "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00002-of-00004.gguf",
           "path": "trunk-with-head/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00002-of-00004.gguf",
           "repo": "Joakimpalm-Zen/Qwen3.8-Flash-Next-MTP-GGUF",
-          "revision": "c104e657903116b7ad852cdd31b9775ad4c7e5d9",
-          "sha256": "f82cc8f151e15b73bbb84c75baf78f179df1b9b368437d7c75d8b3a7618cb8c8",
+          "revision": "edf4496e9248848c529c98ff387aca0bf81493d6",
+          "sha256": "1bf19aeb071d34889f4a2a0b176fe7be85f2d3dafcb7192a4f5414a94af6e337",
           "bytes": 28347013600
         },
         {
           "name": "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00003-of-00004.gguf",
           "path": "trunk-with-head/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00003-of-00004.gguf",
           "repo": "Joakimpalm-Zen/Qwen3.8-Flash-Next-MTP-GGUF",
-          "revision": "c104e657903116b7ad852cdd31b9775ad4c7e5d9",
+          "revision": "edf4496e9248848c529c98ff387aca0bf81493d6",
           "sha256": "53ada4d2c3f2e189ce209520ecad0ae9649028b19e6bb9a55a021613b204e93b",
           "bytes": 28800138432
         },
@@ -2933,7 +2933,7 @@
           "name": "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00004-of-00004.gguf",
           "path": "trunk-with-head/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00004-of-00004.gguf",
           "repo": "Joakimpalm-Zen/Qwen3.8-Flash-Next-MTP-GGUF",
-          "revision": "c104e657903116b7ad852cdd31b9775ad4c7e5d9",
+          "revision": "edf4496e9248848c529c98ff387aca0bf81493d6",
           "sha256": "3a8c77474c82c5e81212ef3c5ef2330e75413cc60241d600fcfd87e4e2143b66",
           "bytes": 2803798784
         }
@@ -2952,7 +2952,7 @@
           "docs/qwen4exp-admission-evidence/README.md",
           "tests/compatibility/coverage.json"
         ],
-        "missing": "A part 2 whose metadata agrees with part 1; every gate on this file; the publisher float32 comparison."
+        "missing": "Every gate on this file; the publisher float32 comparison."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -3009,10 +3009,15 @@
           "effective": "2026-12-08",
           "reason": "Owner decision 2026-12-08 (R23): releases 1.22.0 to 1.24.0 refuse the published 4-part set, because part 2's general.name and block count are the trunk-only set's. The row is Tier 2 until a republished part 2 passes a real load with a release binary, and then returns to Tier 1. It stays published and its records stay as dated evidence.",
           "last_validated_release": "1.5.1"
+        },
+        {
+          "tier": "tier1",
+          "effective": "2026-12-08",
+          "reason": "Owner decision 2026-12-08: back to Tier 1. Part 2 was republished on 2026-12-08 with metadata that agrees with part 1 and its tensor bytes unchanged (from byte 10,985,696 to the end, identical to the earlier part 2). With the published files at this revision, Runner 1.24.0 on the CPU loads the set as one 4-part set and answers the pinned 48-token request with output sha256 d10ba25da7047454, byte-identical to the 2-part trunk with the standalone head on the same build; with --mtp it drafts from the head inside the set and the text is the same.",
+          "last_validated_release": "1.24.0"
         }
       ],
-      "experimental": true,
-      "published_exception": "Owner decision 2026-12-08 (R23): releases 1.22.0 to 1.24.0 refuse this 4-part set; Tier 2 until a republished part 2 passes a real load, then back to Tier 1."
+      "experimental": true
     },
     {
       "id": "qwen3.8-flash-next-mtp-q8_0",
