@@ -5,6 +5,7 @@ import argparse
 from bisect import bisect_right
 from contextlib import ExitStack
 from copy import deepcopy
+from functools import wraps
 import hashlib
 from importlib.metadata import PackageNotFoundError, distribution
 from importlib.util import find_spec
@@ -16,6 +17,7 @@ import resource
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 import safetensors
 from safetensors import safe_open
@@ -297,6 +299,15 @@ def text_trunk(model):
     return model.model
 
 
+def cutoff_gap(scores, kept):
+    """Gap in the given score domain, NaN where no eligible candidate was dropped."""
+    if scores.size(-1) <= kept:
+        return torch.full(scores.shape[:-1], torch.nan, dtype=torch.float32)
+    boundary = scores.topk(kept + 1, dim=-1).values[..., -2:].float()
+    last_kept, first_dropped = boundary.unbind(-1)
+    return (last_kept - first_dropped).masked_fill(~first_dropped.isfinite(), torch.nan)
+
+
 class Traces:
     def __init__(self, model, directory, stack):
         self.layers = {"selected-groups": [], "routed-experts": []}
@@ -325,23 +336,52 @@ class Traces:
                 write("<i4", handle, groups)
             return record
 
-        def router_hook(handle):
+        def capture_group_gap(forward, handle):
+            @wraps(forward)
+            def record(*args, **kwargs):
+                select = qwen.select_topk_indices
+                calls = 0
+
+                def capture(scores, budget, *select_args, **select_kwargs):
+                    nonlocal calls
+                    chosen = select(scores, budget, *select_args, **select_kwargs)
+                    # The pinned caller already masks incomplete and future groups.
+                    write("<f4", handle, cutoff_gap(scores, budget))
+                    calls += 1
+                    return chosen
+
+                with patch.object(qwen, "select_topk_indices", capture):
+                    result = forward(*args, **kwargs)
+                if calls != 1:
+                    raise ValueError(f"indexer called the group selector {calls} times")
+                return result
+            return record
+
+        def router_hook(handle, gap_handle):
             def record(_module, inputs, output):
+                logits = output[0]
                 ids = output[2]
-                if (ids.dtype not in (torch.int32, torch.int64)
+                if (logits.shape != (inputs[0].shape[0], config.num_experts)
+                        or ids.dtype not in (torch.int32, torch.int64)
                         or ids.shape != (inputs[0].shape[0], config.num_experts_per_tok)
                         or (ids < 0).any() or (ids >= config.num_experts).any()):
-                    raise ValueError("router returned invalid expert IDs")
+                    raise ValueError("router returned an invalid logit or expert ID layout")
                 write("<i4", handle, ids)
+                write("<f4", gap_handle, cutoff_gap(logits, config.num_experts_per_tok))
             return record
 
         for layer_id, layer in enumerate(trunk.layers):
             router = stack.enter_context((directory / f"experts-{layer_id:02}.i32").open("xb"))
-            stack.callback(layer.mlp.gate.register_forward_hook(router_hook(router)).remove)
+            router_gap = stack.enter_context((directory / f"expert-gap-{layer_id:02}.f32").open("xb"))
+            stack.callback(layer.mlp.gate.register_forward_hook(router_hook(router, router_gap)).remove)
             self.layers["routed-experts"].append(layer_id)
             if config.layer_types[layer_id] == "indexed_attention":
-                indexer = stack.enter_context((directory / f"groups-{layer_id:02}.i32").open("xb"))
-                stack.callback(layer.self_attn.indexer.register_forward_hook(indexer_hook(indexer)).remove)
+                groups = stack.enter_context((directory / f"groups-{layer_id:02}.i32").open("xb"))
+                group_gap = stack.enter_context((directory / f"group-gap-{layer_id:02}.f32").open("xb"))
+                indexer = layer.self_attn.indexer
+                stack.callback(indexer.register_forward_hook(indexer_hook(groups)).remove)
+                stack.enter_context(patch.object(indexer, "forward",
+                                                 capture_group_gap(indexer.forward, group_gap)))
                 self.layers["selected-groups"].append(layer_id)
 
 
@@ -467,6 +507,12 @@ def run_reference(args, fallbacks):
         "selected_group_order": "Order within a position carries no meaning. Compare group membership.",
         "experts_per_row": config.num_experts_per_tok,
         "trace_layers": traces.layers,
+        "gap_trace_format": {
+            "expert-gap-NN.f32": "One float32 per position: kth minus (k+1)th router logit.",
+            "expert_selection_domain": "The gap uses raw logits. The publisher selects on their float32 softmax and breaks ties in that probability domain.",
+            "group-gap-NN.f32": "One float32 per position: last kept minus first dropped eligible group score.",
+            "missing": "NaN when no eligible candidate was dropped.",
+        },
         "byte_order": "little",
         "logits_dtype": str(dtype).removeprefix("torch."),
         "dtype_mode": "bf16_no_upcast" if args.no_upcast else "float32_from_checkpoint",
@@ -541,6 +587,16 @@ def compare_tiny(config, stock_dir, root, checkpoint, dtype):
             cached_trace = path.read_bytes()
             if cached_trace != (streamed_traces / path.name).read_bytes():
                 raise RuntimeError(f"{dtype} {path.name} differs at chunk length {size}")
+            if path.suffix == ".f32":
+                gaps = torch.frombuffer(bytearray(cached_trace), dtype=torch.float32)
+                expected_gap = torch.ones(ids.size(1), dtype=torch.bool)
+                if path.name.startswith("group-gap-"):
+                    positions = torch.arange(1, ids.size(1) + 1)
+                    expected_gap = positions // config.indexer_compress_ratio > groups
+                if (gaps.numel() != ids.size(1) or not torch.equal(gaps.isfinite(), expected_gap)
+                        or not (gaps[~expected_gap].isnan()).all() or (gaps[expected_gap] < 0).any()):
+                    raise RuntimeError(f"{dtype} invalid gap coverage in {path.name}")
+                continue
             plain_trace = (plain_dir / path.name).read_bytes()
             if cached_trace != plain_trace:
                 # QSA feeds a mask, so stock may rank the same selected group set differently.
@@ -570,6 +626,10 @@ def compare_tiny(config, stock_dir, root, checkpoint, dtype):
 
 @torch.inference_mode()
 def self_test():
+    masked = torch.tensor([[5., 3., 1., -torch.inf],
+                           [5., 3., 3., -torch.inf],
+                           [5., 3., -torch.inf, -torch.inf]])
+    torch.testing.assert_close(cutoff_gap(masked, 2), torch.tensor([2., 0., torch.nan]), equal_nan=True)
     config = tiny_config()
     torch.manual_seed(20261208)
     vision = qwen.Qwen4MoeVisionConfig(
