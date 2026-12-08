@@ -444,3 +444,245 @@ def test_replay_preserves_nonzero_train_seed(runner_bin, fx, tmp_path):
     assert f"VERIFIED seeded.gguf sha256 {want_sha}" in verdict.stdout
 
 
+
+
+def _caps_math(runner_bin):
+    p = _run(runner_bin, ["--caps"])
+    assert p.returncode == 0, p.stderr
+    return json.loads(p.stdout)["math"]
+
+
+# R6.137: the record gains build.math (as --caps names it) and a top-level platform
+# object (glibc with its version, else "unknown"), beside build identity. Replay refuses
+# nothing for either and the schema name stays xyntetik.runner.train.v1.
+def test_replay_names_platform_and_build_math_and_says_it_on_a_mismatch(runner_bin, fx, tmp_path):
+    """The record gains build.math (as --caps names it) and a top-level platform object
+    (glibc with its version, else "unknown"), beside build identity. Replay refuses nothing for
+    them and the schema name stays xyntetik.runner.train.v1."""
+    rec, sha = _trained(runner_bin, fx, tmp_path, "math")
+    raw = json.loads(rec.read_text(encoding="utf-8"))
+    assert raw["schema_version"] == "xyntetik.runner.train.v1"
+    assert raw["build"]["math"] == _caps_math(runner_bin), raw["build"]["math"]
+    plt = raw["platform"]
+    assert plt["libc"] in ("glibc", "unknown"), plt
+    if plt["libc"] == "glibc":
+        assert plt.get("libc_version"), plt
+
+    ok = _run_env(runner_bin, ["attest", "replay", rec, "-t", "1", *_same_binary(rec)], _clean_env())
+    assert ok.returncode == 0 and f"VERIFIED math.gguf sha256 {sha}" in ok.stdout, ok.stdout + ok.stderr
+    assert "platform.libc" not in ok.stdout and "CAUSE" not in ok.stdout
+    assert "platform.libc" not in ok.stderr, "no note when record and host agree"
+
+    # A record without platform (a 1.24.0-or-older record, math also dropped):
+    # "not recorded" is said only on a mismatch.
+    _check_not_recorded(runner_bin, tmp_path, raw, sha, "gone", lambda r: r.pop("platform", None), drop_math=True)
+    # A record whose C library is "unknown" is not recorded either: nothing is
+    # inferred from it, whatever this host is.
+    _check_not_recorded(runner_bin, tmp_path, raw, sha, "unknown", lambda r: r.__setitem__("platform", {"libc": "unknown"}))
+
+
+def _host_libc_or_skip(raw):
+    """The record this binary just wrote names this host's C library as the binary sees
+    it. The version-difference cases need a known identity on both sides (glibc here);
+    elsewhere they are skipped, and the unit test covers them with injected host facts."""
+    plt = raw["platform"]
+    if plt.get("libc") != "glibc" or not plt.get("libc_version"):
+        pytest.skip(f"needs a glibc host (this binary records {plt})")
+    return plt["libc_version"]
+
+
+def _check_not_recorded(runner_bin, tmp_path, raw, sha, name, edit, drop_math=False):
+    """VERIFIED says nothing about the platform; a mismatch says 'not recorded'."""
+    rec = json.loads(json.dumps(raw))
+    edit(rec)
+    if drop_math:
+        rec["build"].pop("math", None)
+    rec_file = tmp_path / f"{name}.train.json"
+    rec_file.write_text(json.dumps(rec), encoding="utf-8")
+    verified = _run_env(runner_bin, ["attest", "replay", rec_file, "-t", "1", *_same_binary(rec_file)], _clean_env())
+    assert verified.returncode == 0 and f"VERIFIED math.gguf sha256 {sha}" in verified.stdout, verified.stdout + verified.stderr
+    assert "not recorded" not in verified.stdout and "platform.libc" not in verified.stdout
+    assert "platform.libc" not in verified.stderr
+    rec["adapter"]["sha256"] = "e" * 64
+    rec_file.write_text(json.dumps(rec), encoding="utf-8")
+    miss = _run_env(runner_bin, ["attest", "replay", rec_file, "-t", "1", *_same_binary(rec_file)], _clean_env())
+    assert miss.returncode == 2 and "MISMATCH adapter.sha256" in miss.stdout, miss.stdout + miss.stderr
+    assert "POSSIBLE CAUSE platform.libc: not recorded\n" in miss.stdout, miss.stdout + miss.stderr
+    assert "platform.libc" not in miss.stderr
+
+
+def test_replay_names_a_differing_glibc_version(runner_bin, fx, tmp_path):
+    """Both identities known (glibc on both sides) and the versions differ: the cause line
+    beside a mismatch, one stderr note on VERIFIED; a version missing on one side is not
+    compared. glibc hosts only (the unit test covers other hosts with injected facts)."""
+    rec, sha = _trained(runner_bin, fx, tmp_path, "math")
+    raw = json.loads(rec.read_text(encoding="utf-8"))
+    host_version = _host_libc_or_skip(raw)
+
+    # Mismatch path: another libc_version in the record, wrong adapter sha.
+    bad = json.loads(json.dumps(raw))
+    bad["adapter"]["sha256"] = "f" * 64
+    bad["platform"]["libc_version"] = "99.99"
+    bad_file = tmp_path / "bad.train.json"
+    bad_file.write_text(json.dumps(bad), encoding="utf-8")
+    mis = _run_env(runner_bin, ["attest", "replay", bad_file, "-t", "1", *_same_binary(bad_file)], _clean_env())
+    assert mis.returncode == 2 and "MISMATCH adapter.sha256" in mis.stdout, mis.stdout + mis.stderr
+    assert f"POSSIBLE CAUSE platform.libc: recorded glibc 99.99, this host glibc {host_version}" in mis.stdout, mis.stdout + mis.stderr
+    assert "POSSIBLE CAUSE" in mis.stdout
+    assert "platform.libc" not in mis.stderr, "cause line is beside the MISMATCH, on stdout"
+
+    # VERIFIED with a differing platform: one stderr note, stdout unchanged.
+    same_ok = json.loads(json.dumps(raw))
+    same_ok["platform"]["libc_version"] = "99.99"
+    same_file = tmp_path / "same.train.json"
+    same_file.write_text(json.dumps(same_ok), encoding="utf-8")
+    same = _run_env(runner_bin, ["attest", "replay", same_file, "-t", "1", *_same_binary(same_file)], _clean_env())
+    assert same.returncode == 0 and f"VERIFIED math.gguf sha256 {sha}" in same.stdout, same.stdout + same.stderr
+    assert "platform.libc" not in same.stdout and "CAUSE" not in same.stdout
+    assert f"platform.libc: recorded glibc 99.99, this host glibc {host_version}" in same.stderr
+
+    # The record's glibc names no version: the versions are not compared, so nothing
+    # is inferred: no note on VERIFIED, and the line says so beside a mismatch.
+    nover = json.loads(json.dumps(raw))
+    nover["platform"].pop("libc_version", None)
+    nover_file = tmp_path / "nover.train.json"
+    nover_file.write_text(json.dumps(nover), encoding="utf-8")
+    ok2 = _run_env(runner_bin, ["attest", "replay", nover_file, "-t", "1", *_same_binary(nover_file)], _clean_env())
+    assert ok2.returncode == 0 and f"VERIFIED math.gguf sha256 {sha}" in ok2.stdout, ok2.stdout + ok2.stderr
+    assert "platform.libc" not in ok2.stdout and "platform.libc" not in ok2.stderr
+    nover["adapter"]["sha256"] = "d" * 64
+    nover_file.write_text(json.dumps(nover), encoding="utf-8")
+    mis2 = _run_env(runner_bin, ["attest", "replay", nover_file, "-t", "1", *_same_binary(nover_file)], _clean_env())
+    assert mis2.returncode == 2 and "MISMATCH adapter.sha256" in mis2.stdout, mis2.stdout + mis2.stderr
+    assert (f"POSSIBLE CAUSE platform.libc: recorded glibc, this host glibc {host_version}; "
+            "one side records no version, so the versions are not compared") in mis2.stdout, mis2.stdout
+
+
+def test_replay_cause_line_comes_from_the_record_math(runner_bin, fx, tmp_path):
+    """The cause line's wording is read off the record's build.math (the binary's own build
+    math is the fallback for a record written before the field existed), and the portable case
+    splits on whether the record's determinism reasons name a C-library call."""
+    rec, sha = _trained(runner_bin, fx, tmp_path, "math")
+    raw = json.loads(rec.read_text(encoding="utf-8"))
+    host_version = _host_libc_or_skip(raw)
+
+    def _bad(name, math=None, reasons=None, drop_math=False):
+        flat = json.loads(json.dumps(raw))
+        flat["adapter"]["sha256"] = "f" * 64
+        flat["platform"]["libc_version"] = "99.99"
+        if drop_math:
+            flat["build"].pop("math", None)
+        elif math is not None:
+            flat["build"]["math"] = math
+        if reasons is not None:
+            flat["determinism_reasons"] = reasons
+        flat_file = tmp_path / name
+        flat_file.write_text(json.dumps(flat), encoding="utf-8")
+        return flat_file
+
+    def _run(flat_file):
+        return _run_env(runner_bin, ["attest", "replay", flat_file, "-t", "1", *_same_binary(flat_file)], _clean_env())
+
+    # Branch 1: the record's build.math is "libc" (a C-library reason present too;
+    # the math kind wins).
+    libc_file = _bad("libc.train.json", math="libc", reasons=["objective dpo: its loss calls the C library's double exp and log1p"])
+    r = _run(libc_file)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "MISMATCH adapter.sha256" in r.stdout
+    assert f"POSSIBLE CAUSE platform.libc: recorded glibc 99.99, this host glibc {host_version}" in r.stdout
+    assert "this build's math is the C library's, so a same-binary replay need not be byte-exact across C libraries" in r.stdout, r.stdout + r.stderr
+
+    # Branch 2: the record's build.math is "portable" and a reason names a C-library call.
+    reasons2 = ["objective dpo: its loss calls the C library's double exp and log1p",
+                "recurrent layers: log1pf and erff outside pmath.h"]
+    port_file = _bad("port.train.json", math="portable", reasons=reasons2)
+    r = _run(port_file)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "this build's math is portable, but this record's determinism reasons name C-library calls" in r.stdout, r.stdout + r.stderr
+    assert "objective dpo: its loss calls the C library's double exp and log1p" in r.stdout, r.stdout + r.stderr
+    assert "recurrent layers: log1pf and erff outside pmath.h" in r.stdout, r.stdout + r.stderr
+
+    # Branch 3: the record's build.math is "portable" and no reason names a C-library call.
+    reasons3 = ["--train-gpu: products ran on the GPU"]
+    plain_file = _bad("plain.train.json", math="portable", reasons=reasons3)
+    r = _run(plain_file)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "this build's math is portable and the record names no C-library call, so it is not expected to matter" in r.stdout, r.stdout + r.stderr
+
+    # Older record without build.math: the binary's own build math is the fallback.
+    old_file = _bad("old.train.json", drop_math=True)
+    r = _run(old_file)
+    assert r.returncode == 2, r.stdout + r.stderr
+    if _caps_math(runner_bin) == "libc":
+        assert "this build's math is the C library's" in r.stdout, r.stdout + r.stderr
+    else:
+        assert "this build's math is portable" in r.stdout, r.stdout + r.stderr
+
+
+def test_replay_across_the_1_24_0_boundary_is_unchanged(runner_bin, fx, tmp_path):
+    """The shipped 1.24.0 binary replays a record written by the new build (same verdict it gives today), and the new build replays a record written by 1.24.0 (it refuses nothing for the missing platform; the mismatch is what a foreign binary gives today, exit 2). Also the records carry build.math and platform: the shipped old binary reads them as unknown keys and VERIFIED/MISMATCH unchanged."""
+    # The released v1.24.0 binary, from the environment: XR_RELEASE_1_24_0_BIN names it (the
+    # runner-linux-x86_64 asset of the v1.24.0 release). Not a RUNNER_ name, so it never counts
+    # as a switch, and _clean_env keeps it from the binaries this test runs.
+    released = os.environ.get("XR_RELEASE_1_24_0_BIN", "")
+    if not released:
+        pytest.skip("XR_RELEASE_1_24_0_BIN is unset (point it at the released v1.24.0 Linux binary)")
+    shipped = pathlib.Path(released)
+    if not shipped.is_file():
+        pytest.skip(f"XR_RELEASE_1_24_0_BIN names no file: {shipped}")
+    ver = _run_env(shipped, ["--version"], _clean_env())
+    assert ver.returncode == 0 and "1.24.0" in ver.stdout, (
+        f"XR_RELEASE_1_24_0_BIN must be the released v1.24.0 binary; --version says: {ver.stdout.strip()!r}")
+    rec = _trained(runner_bin, fx, tmp_path, "cross")[0]
+    host_version = json.loads(rec.read_text(encoding="utf-8"))["platform"].get("libc_version", "")
+
+    # (a) the shipped v1.24.0 binary replays a record written by the new build
+    new_rec = rec.read_text(encoding="utf-8")
+    new_rec_file = tmp_path / "new.train.json"
+    new_rec_file.write_text(new_rec, encoding="utf-8")
+    a = _run_env(shipped, ["attest", "replay", new_rec_file, "--allow-same-binary", "-t", "1"], _clean_env())
+    assert a.returncode == 2, a.stdout + a.stderr
+    assert "MISMATCH build.binary_sha256" in a.stdout, a.stdout
+    assert "platform.libc" not in a.stdout and "not recorded" not in a.stdout
+    assert "platform.libc" not in a.stderr
+
+    # (b) the new build replays a record written by v1.24.0
+    old_dir = tmp_path / "old"
+    old_dir.mkdir()
+    shutil.copy(fx / "base.gguf", old_dir / "base.gguf")
+    shutil.copy(fx / "corpus.txt", old_dir / "corpus.txt")
+    out_old = old_dir / "old.gguf"
+    p = _run_env(shipped, ["-m", old_dir / "base.gguf", "--train", old_dir / "corpus.txt", "--train-steps", "2",
+                          "--lr", "3e-3", "--train-out", out_old, "-t", "2", "--gpu", "off"], _clean_env())
+    assert p.returncode == 0, p.stderr
+    old_sha = _sha(out_old)
+    old_rec = pathlib.Path(f"{out_old}.train.json")
+    assert "platform" not in json.loads(old_rec.read_text(encoding="utf-8"))
+    assert "math" not in json.loads(old_rec.read_text(encoding="utf-8"))["build"]
+    b = _run_env(runner_bin, ["attest", "replay", old_rec, "--allow-same-binary", "-t", "1"], _clean_env())
+    assert b.returncode == 2, b.stdout + b.stderr
+    assert "MISMATCH build.binary_sha256" in b.stdout, b.stdout
+    assert "platform.libc" not in b.stdout and "not recorded" not in b.stdout
+    assert "platform.libc" not in b.stderr
+
+    # (a') the SHIPPED v1.24.0 binary trains its own tiny record; the new fields are injected
+    # (as the new build writes them) so the old binary replays them: VERIFIED, then MISMATCH
+    # with a wrong adapter sha256, and NO platform line either way.
+    injected = json.loads(old_rec.read_text(encoding="utf-8"))
+    injected["build"]["math"] = "libc"
+    injected["platform"] = {"libc": "glibc", "libc_version": host_version}
+    a_ok_file = tmp_path / "a_injected.train.json"
+    a_ok_file.write_text(json.dumps(injected), encoding="utf-8")
+    a_ok = _run_env(shipped, ["attest", "replay", a_ok_file, "--allow-same-binary", "-t", "1"], _clean_env())
+    assert a_ok.returncode == 0, a_ok.stdout + a_ok.stderr
+    assert f"VERIFIED old.gguf sha256 {old_sha}" in a_ok.stdout, a_ok.stdout + a_ok.stderr
+    assert "platform.libc" not in a_ok.stdout and "not recorded" not in a_ok.stdout
+    assert "platform.libc" not in a_ok.stderr
+    injected["adapter"]["sha256"] = "e" * 64
+    a_bad_file = tmp_path / "a_bad.train.json"
+    a_bad_file.write_text(json.dumps(injected), encoding="utf-8")
+    a_bad = _run_env(shipped, ["attest", "replay", a_bad_file, "--allow-same-binary", "-t", "1"], _clean_env())
+    assert a_bad.returncode == 2, a_bad.stdout + a_bad.stderr
+    assert "MISMATCH adapter.sha256" in a_bad.stdout, a_bad.stdout
+    assert "platform.libc" not in a_bad.stdout and "not recorded" not in a_bad.stdout
+    assert "platform.libc" not in a_bad.stderr

@@ -355,6 +355,10 @@ static void copy_safe_str(char *dst, size_t cap, const char *s, const char *fall
     dst[pos] = 0;
 }
 
+void envelope_copy_safe(char *dst, size_t cap, const char *s, const char *fallback) {
+    copy_safe_str(dst, cap, s, fallback);
+}
+
 // ---- notarized inference D1: the transcript writer -------------------------
 // The record body is built in memory first because the chain hash covers the
 // exact serialized bytes: hash the buffer, then write buffer + chain in one

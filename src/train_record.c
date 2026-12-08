@@ -13,6 +13,7 @@
 #include "envelope.h"
 #include "fpclass.h"
 #include "lineage.h"
+#include "runner.h"
 
 #define MAX_INPUT_FILE (256u * 1024u * 1024u)
 
@@ -42,6 +43,170 @@ bool train_record_num(jv *obj, const char *key, double min, double max, double *
 
 bool train_record_int(jv *obj, const char *key, int min, int max, int *out) {
     return record_int(obj, key, min, max, out);
+}
+
+#ifdef __GLIBC__
+#include <gnu/libc-version.h>
+#endif
+
+// R6.137: the host's C library identity: "glibc" and the running binary's glibc
+// version on glibc, else "unknown" (nothing guessed). Shared by the record
+// writer (the platform object beside build identity) and the replay's cause line.
+void train_record_host_platform(char *libc, size_t libc_cap, char *version, size_t version_cap) {
+    if (libc_cap) libc[0] = 0;
+    if (version_cap) version[0] = 0;
+    if (!libc_cap) return;
+#ifdef __GLIBC__
+    const char *v = gnu_get_libc_version();
+    snprintf(libc, libc_cap, "%s", "glibc");
+    if (version_cap && v && *v) snprintf(version, version_cap, "%s", v);
+#else
+    snprintf(libc, libc_cap, "%s", "unknown");
+#endif
+}
+
+// R6.137: the platform object as JSON. The libc string is closed
+// unconditionally (an "unknown" platform with no version must still parse);
+// the version is added only when it names one.
+void train_record_platform_json(sbuf *rec, const char *libc, const char *version) {
+    sb_lit(rec, "\"platform\":{\"libc\":\"");
+    sb_esc(rec, libc, strlen(libc));
+    sb_lit(rec, "\"");
+    if (version && version[0]) {
+        sb_lit(rec, ",\"libc_version\":\"");
+        sb_esc(rec, version, strlen(version));
+        sb_lit(rec, "\"");
+    }
+    sb_lit(rec, "}");
+}
+
+// R6.137: the determinism reasons that name a C-library call. ONE table keyed by
+// train_clib_reason (train_record.h): train_determinism (src/main.c) writes these
+// exact strings into a record's determinism_reasons, and the replay's cause line
+// recognizes them there by exact text. The strings are the ones records have
+// always carried; changing one changes what older records are recognized as.
+static const char *const c_library_reasons[TRAIN_CLIB_COUNT] = {
+    [TRAIN_CLIB_DPO]        = "objective dpo: its loss calls the C library's double exp and log1p",
+    [TRAIN_CLIB_KL_TEACHER] = "objective kl-to-teacher: its loss calls the C library's double exp and log",
+    [TRAIN_CLIB_RECURRENT]  = "recurrent layers: log1pf and erff outside pmath.h",
+};
+
+const char *train_record_c_library_reason(train_clib_reason r) {
+    return (unsigned)r < (unsigned)TRAIN_CLIB_COUNT ? c_library_reasons[r] : NULL;
+}
+
+bool train_record_reason_names_c_library(const char *reason) {
+    if (!reason || !*reason) return false;
+    for (int r = 0; r < TRAIN_CLIB_COUNT; r++)
+        if (!strcmp(reason, c_library_reasons[r])) return true;
+    return false;
+}
+
+// R6.137: an identity is known when it names a C library other than "unknown".
+static bool platform_known(const char *libc) {
+    return libc && *libc && strcmp(libc, "unknown") != 0;
+}
+
+// R6.137: s escaped (a control or line-break byte prints as \xHH), at most
+// max bytes of whole escapes; a longer one ends with "..." (never a silent cut).
+static void platform_field(sbuf *line, const char *s, size_t max) {
+    size_t n = s ? strlen(s) : 0;
+    char *full = malloc(4 * n + 1);
+    if (!full) { line->failed = true; return; }
+    envelope_copy_safe(full, 4 * n + 1, s, "");
+    char kept[128];
+    size_t cap = max + 1 < sizeof kept ? max + 1 : sizeof kept;
+    envelope_copy_safe(kept, cap, s, "");
+    sb_lit(line, kept);
+    if (strlen(full) > strlen(kept)) sb_lit(line, "...");
+    free(full);
+}
+
+// R6.137: "<label> <libc>[ <version>]", each escaped and capped (63 and 127 bytes).
+static void platform_side(sbuf *line, const char *label, const char *libc, const char *version) {
+    sb_lit(line, label);
+    sb_lit(line, " ");
+    platform_field(line, libc, 63);
+    if (version && *version) {
+        sb_lit(line, " ");
+        platform_field(line, version, 127);
+    }
+}
+
+train_platform_verdict train_record_platform_cause(jv *rec, const char *host_libc, const char *host_version,
+                                                   char *out, size_t cap) {
+    if (cap) out[0] = 0;
+    jv *plat = jv_get(rec, "platform");
+    const char *record_libc = (plat && plat->type == J_OBJ) ? jv_str(jv_get(plat, "libc"), NULL) : NULL;
+    const char *record_version = (plat && plat->type == J_OBJ) ? jv_str(jv_get(plat, "libc_version"), NULL) : NULL;
+    if (!record_version) record_version = "";
+    if (!host_version) host_version = "";
+    // "unknown" means not recorded: a difference is inferred only when both
+    // identities are known, and for the version only when both versions are.
+    if (!platform_known(record_libc)) {
+        snprintf(out, cap, "%s", "not recorded");
+        return TRAIN_PLATFORM_NOT_RECORDED;
+    }
+    sbuf line = {0};
+    train_platform_verdict verdict;
+    platform_side(&line, "recorded", record_libc, record_version);
+    if (!platform_known(host_libc)) {
+        sb_lit(&line, ", this host not recorded");
+        verdict = TRAIN_PLATFORM_NOT_RECORDED;
+    } else {
+        platform_side(&line, ", this host", host_libc, host_version);
+        if (strcmp(record_libc, host_libc) != 0) verdict = TRAIN_PLATFORM_DIFFERS;
+        else if (!record_version[0] || !host_version[0]) {
+            sb_lit(&line, "; one side records no version, so the versions are not compared");
+            verdict = TRAIN_PLATFORM_NOT_RECORDED;
+        } else verdict = strcmp(record_version, host_version) != 0 ? TRAIN_PLATFORM_DIFFERS : TRAIN_PLATFORM_SAME;
+    }
+    if (verdict == TRAIN_PLATFORM_SAME) {
+        free(line.s);
+        return verdict;
+    }
+    if (verdict == TRAIN_PLATFORM_DIFFERS) {
+        // The math kind is the record's; a record written before build.math
+        // existed falls back to this binary's own build.
+        jv *build = jv_get(rec, "build");
+        const char *math = build && build->type == J_OBJ ? jv_str(jv_get(build, "math"), NULL) : NULL;
+        if (!math || !*math) math = RUNNER_BUILD_MATH;
+        if (strcmp(math, "portable") != 0) {
+            sb_lit(&line, "; this build's math is the C library's, so a same-binary replay need not be byte-exact across C libraries");
+        } else {
+            // The record's reasons that are table entries, quoted from the table.
+            bool seen[TRAIN_CLIB_COUNT] = {0}, have = false;
+            jv *reasons = jv_get(rec, "determinism_reasons");
+            if (reasons && reasons->type == J_ARR)
+                for (int i = 0; i < reasons->n; i++) {
+                    const char *t = jv_str(reasons->items[i], NULL);
+                    for (int r = 0; t && r < TRAIN_CLIB_COUNT; r++)
+                        if (!strcmp(t, c_library_reasons[r])) { seen[r] = true; have = true; }
+                }
+            if (have) {
+                sb_lit(&line, "; this build's math is portable, but this record's determinism reasons name C-library calls (");
+                bool first = true;
+                for (int r = 0; r < TRAIN_CLIB_COUNT; r++) {
+                    if (!seen[r]) continue;
+                    if (!first) sb_lit(&line, ", ");
+                    sb_lit(&line, c_library_reasons[r]);
+                    first = false;
+                }
+                sb_lit(&line, "), so it can still matter");
+            } else {
+                sb_lit(&line, "; this build's math is portable and the record names no C-library call, so it is not expected to matter");
+            }
+        }
+    }
+    if (line.failed) line.n = 0;   // OOM: keep the line empty rather than truncate silently
+    if (cap) {
+        snprintf(out, cap, "%s", line.s && line.n ? line.s : "");
+        // Never a silent cut: a line longer than cap ends with "..." (the
+        // caller's TRAIN_PLATFORM_LINE_CAP holds the longest line there is).
+        if (line.n >= cap && cap > 4) memcpy(out + cap - 4, "...", 4);
+    }
+    free(line.s);
+    return verdict;
 }
 
 // R17.9 and R3.60: whether the variable `name` (n bytes) is a switch a
@@ -985,6 +1150,15 @@ bool train_record_prepare(const train_record_host *host, train_record_opts *o, c
     bool ok = (retrain ? unlearn_check_eligible(o, rec, rc)
                        : replay_check_compat(host, o, rec, rbuf, rlen, &rp->want_t3_exact, rc)) &&
               replay_check_environment(host, rec, rc) && replay_apply_overrides(o, rec, rc);
+    // R6.137: the record's C library identity for the cause line beside a
+    // mismatch and the stderr note on VERIFIED. It is read here, before any
+    // refusal, and is used only in the verdict path: replay refuses nothing
+    // because of these fields.
+    char host_libc[32], host_version[128];
+    train_record_host_platform(host_libc, sizeof host_libc, host_version, sizeof host_version);
+    rp->platform_verdict = train_record_platform_cause(rec, host_libc, host_version,
+                                                       rp->platform_line, sizeof rp->platform_line);
+
     // R17.9 step 4: the segment's checks after the record's own (schema,
     // signature, determinism, environment), before its bytes go
     if (ok && o->replay_segment && !segment_precheck(o, rec, rbuf, rlen, rec_path, rp, rc)) {
