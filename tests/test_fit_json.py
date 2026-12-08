@@ -329,3 +329,21 @@ def test_inkling2_reports_its_own_planner(runner_bin, tmp_path):
     p, obj = _json(runner_bin, ["--info", "fit", "-m", str(model), "--gpu", "off"], env)
     assert p.returncode == text.returncode == 1
     assert obj["refusal"]["code"] == "invalid_setting" and obj["refusal"]["message"] in text.stdout
+
+
+def test_a_path_the_object_must_escape(runner_bin, fixture, tmp_path):
+    """The writer escapes on its own (fitjson.h needs libc alone): a quote, a backslash, a tab and a byte that is
+    not UTF-8 in the path still give one valid object, the path as given with that byte as U+FFFD."""
+    if sys.platform == "win32":
+        pytest.skip("the name holds characters Windows does not allow")
+    name = b'q"b\\s\tt\xff.gguf'
+    link = os.path.join(os.fsencode(str(tmp_path)), name)
+    os.symlink(str(FIXTURE), link)
+    p = subprocess.run([str(runner_bin), "--fit", link, "--gpu", "off", "--format", "json"], cwd=ROOT,
+                       capture_output=True, timeout=120, env=_env())
+    assert p.returncode == 0, p.stderr
+    lines = p.stdout.decode("utf-8").splitlines()
+    assert len(lines) == 1
+    obj = json.loads(lines[0])
+    _shape(obj)
+    assert obj["path"] == str(tmp_path) + '/q"b\\s\tt�.gguf', obj["path"]
