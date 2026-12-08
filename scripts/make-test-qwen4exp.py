@@ -11,12 +11,14 @@ on the attention blocks with compress_ratios 0 (dense attention in both
 engines). Environment: QWEN4EXP_TEST_LAYERS (default 4), QWEN4EXP_TEST_SEED,
 QWEN4EXP_TEST_EXPERTS (default 8; 512 is the release file's count),
 QWEN4EXP_TEST_EMBD (default 32) and QWEN4EXP_TEST_HC_BF16=1 (below).
+QWEN4EXP_TEST_FUSED=1 writes the published projection layout.
+QWEN4EXP_TEST_PLE_SCALE=1 stores half-size table values and a scale of two.
 """
 import os
 import struct
 import sys
 
-from gguf_fixture import s, ku, kf, ks, kb, kas, kaf, kai, kau, kau64, ones
+from gguf_fixture import s, ku, kf, ks, kb, kas, kaf, kai, kau, kau64, kab, ones
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else "test-qwen4exp.gguf"
 # the first argument is the output path: an option there (`--help`) used to
@@ -166,6 +168,34 @@ if MTP:
     add(t, f"blk.{i}.nextn.hc_head_up.weight", [HC_LR, HCD])
 
 A = "qwen4exp"
+FUSED = os.environ.get("QWEN4EXP_TEST_FUSED") == "1"
+if FUSED:
+    weights = {tensor[0]: tensor for tensor in t}
+    for i in range(LAYERS + int(MTP)):
+        for left, right, fused in (
+            ("hc_attn_down", "hc_attn_inject", "hc_attn_down_inject"),
+            ("hc_ffn_down", "hc_ffn_inject", "hc_ffn_down_inject"),
+            ("attn_qkv", "attn_gate", "attn_qkv_gate"),
+            ("ssm_beta", "ssm_alpha", "ssm_beta_alpha"),
+        ):
+            prefix = f"blk.{i}."
+            if prefix + left + ".weight" not in weights:
+                continue
+            a = weights.pop(prefix + left + ".weight")
+            b = weights.pop(prefix + right + ".weight")
+            assert a[1][0] == b[1][0] and a[3] == b[3]
+            name = prefix + fused + ".weight"
+            weights[name] = (name, [a[1][0], a[1][1] + b[1][1]], a[2] + b[2], a[3])
+    table = weights.pop("per_layer_token_embd.weight")
+    t = [*weights.values(), table]
+if os.environ.get("QWEN4EXP_TEST_PLE_SCALE") == "1":
+    i = next(i for i, tensor in enumerate(t) if tensor[0] == "per_layer_token_embd.weight")
+    name, dims, payload, ty = t[i]
+    half = vals([x[0] * 0.5 for x in struct.iter_unpack("<f", payload)])
+    t[i] = (name, dims, half, ty)
+    add(t, "per_layer_token_embd.scale", [1], vals([2.0]))
+
+recurrent = [(i + 1) % 4 != 0 and i < LAYERS for i in range(LAYERS + int(MTP))]
 kvs = [
     ks("general.architecture", A), ku(f"{A}.block_count", LAYERS + (1 if MTP else 0)),
     # QWEN4EXP_TEST_CTX: a trained context past the indexer's top_k, for the
@@ -192,7 +222,7 @@ kvs = [
     ku(f"{A}.attention.indexer.head_count", IDX_HEADS),
     ku(f"{A}.attention.indexer.key_length", IDX_DIM),
     ku(f"{A}.attention.indexer.top_k", IDX_TOPK),
-    kau(f"{A}.attention.compress_ratios", [0] * (LAYERS + (1 if MTP else 0))),
+    kau(f"{A}.attention.compress_ratios", [4 if FUSED and not r else 0 for r in recurrent]),
 ] + ([ku(f"{A}.nextn_predict_layers", 1)] if MTP else []) + [
     kau(f"{A}.ple.layers", [PLE_LAYER]), ku(f"{A}.ple.ngram_size", PLE_NGRAM),
     ku(f"{A}.ple.heads_per_ngram", PLE_PER), ku(f"{A}.ple.conv_kernel", PLE_K),
@@ -204,6 +234,8 @@ kvs = [
     kai("tokenizer.ggml.token_type", TTYPE), ku("tokenizer.ggml.bos_token_id", 1),
     ku("tokenizer.ggml.eos_token_id", 2), kb("tokenizer.ggml.add_bos_token", True),
 ]
+if FUSED:
+    kvs.append(kab(f"{A}.attention.recurrent_layers", recurrent))
 meta = b"".join(kvs)
 info, off = b"", 0
 for name, dims, payload, ty in t:

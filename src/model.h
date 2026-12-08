@@ -661,6 +661,8 @@ typedef struct {
     int32_t *seq;
     int      seq_n;
     int    hc_count, hc_low_rank;
+    int    qwen4_index_heads, qwen4_index_dim;
+    bool   qwen4_text_export;                  // tokenizer.ggml.pre = qwen4
     float       *hc_head_norm;                  // [hc * n_embd]
     gguf_tensor *hc_head_down, *hc_head_up;
     float       *x_hc, *hc_inject, *hc_mix_lo;  // scratch
@@ -670,7 +672,7 @@ typedef struct {
     int32_t ple4_eos;
     uint64_t ple4_mult[8];
     uint32_t ple4_off[64], ple4_vocab[64];
-    gguf_tensor *ple4_table;                     // [ple4_head_dim, rows], part 2
+    gguf_tensor *ple4_table;                     // [ple4_head_dim, rows], owned by GGUF
     int32_t *ple4_prev;                          // [n_ctx] token history for the hash
     float  *ple4_emb, *ple4_tmp, *ple4_conv_hist; // scratch; conv_hist's first
                                                   // (K-1)*ngram rows are recurrent STATE

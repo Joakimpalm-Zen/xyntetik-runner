@@ -125,6 +125,65 @@ def test_fit_does_not_fetch(runner_bin):
     assert b"http" not in p.stdout.lower()
 
 
+def test_qwen4_fused_projections_and_split_engram(runner_bin, tmp_path):
+    """Exporter row order is down/inject, QKV/gate and beta/alpha.
+
+    The fixture packs each pair by concatenating its original row bytes.
+    Its scaled table stores half the original values and a scale of two.
+    """
+    scripts = ROOT / "scripts"
+    env = {**os.environ, "QWEN4EXP_TEST_HC_BF16": "1", "QWEN4EXP_TEST_CTX": "4096",
+           "QWEN4EXP_TEST_FUSED": "0", "QWEN4EXP_TEST_PLE_SCALE": "0"}
+    separate, fused = (tmp_path / name for name in ("separate.gguf", "fused.gguf"))
+    for path, layout in ((separate, {}), (fused, {
+        "QWEN4EXP_TEST_FUSED": "1", "QWEN4EXP_TEST_PLE_SCALE": "1",
+    })):
+        subprocess.run([sys.executable, scripts / "make-test-qwen4exp.py", path],
+                       env={**env, **layout}, check=True, timeout=30)
+    prefix = tmp_path / "parts"
+    subprocess.run([sys.executable, scripts / "gguf-split.py", fused, prefix, "2",
+                    "--sparse-metadata"], check=True, timeout=30)
+    part1, part2 = (tmp_path / f"parts-{i:05d}-of-00002.gguf" for i in (1, 2))
+    table = b"per_layer_token_embd.weight"
+    first, second = part1.read_bytes(), part2.read_bytes()
+    assert table not in first and table in second
+
+    fit_args = ("--info", "fit", "--gpu", "off")
+    p = run(runner_bin, "-m", str(part1), *fit_args, "-c", "128")
+    assert p.returncode == 0 and b"4 layers" in p.stdout, p.stdout + p.stderr
+    p = run(runner_bin, "-m", str(part1), *fit_args, "-c", "2049")
+    assert p.returncode != 0 and b"2048" in p.stdout + p.stderr
+
+    def score(path):
+        p = run(runner_bin, "-m", str(path), "--score", "-p", "one two three four",
+                "--gpu", "off", "--no-tray", "-c", "128")
+        assert p.returncode == 0, p.stderr
+        out = json.loads(p.stdout)
+        # Fifteen letters and four three-byte SentencePiece word markers.
+        assert len(out["logprobs"]) == 27
+        return out["logprobs"], out["argmax"]
+
+    assert score(separate) == score(part1)
+    part2.write_bytes(second.replace(table, b"x" + table[1:], 1))
+    p = run(runner_bin, "-m", str(part1), *fit_args, "-c", "128")
+    assert p.returncode != 0 and b"missing tensor " + table in p.stdout + p.stderr
+    part2.write_bytes(second)
+
+    whole = fused.read_bytes()
+    index = b"blk.3.indexer.q_proj.weight"
+    fused.write_bytes(whole.replace(index, b"x" + index[1:], 1))
+    p = run(runner_bin, "-m", str(fused), *fit_args, "-c", "128")
+    assert p.returncode != 0 and b"missing tensor " + index in p.stdout + p.stderr
+
+    name = b"blk.0.attn_qkv_gate.weight"
+    raw = bytearray(whole)
+    rows = raw.index(name) + len(name) + 4 + 8
+    struct.pack_into("<Q", raw, rows, struct.unpack_from("<Q", raw, rows)[0] - 1)
+    fused.write_bytes(raw)
+    p = run(runner_bin, "-m", str(fused), *fit_args, "-c", "128")
+    assert p.returncode != 0 and name + b" must have shape" in p.stdout + p.stderr
+
+
 def _ple_header(path, arch="gemma4", ple_width=512, ffn=True):
     """Only descriptors, never weights: 8.5 GiB of Q8_0 PLE rows.
 
