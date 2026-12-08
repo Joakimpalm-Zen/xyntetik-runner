@@ -8387,8 +8387,10 @@ static void score_top_fill(const float *lg, int nv, float lse, int n, int *ids,
 }
 
 // --score-ids: the ids of a JSON array file into toks[cap], each a token of
-// this vocabulary; the count, or -1 with the reason printed.
-static int score_ids_read(const char *path, int32_t *toks, size_t cap, int n_vocab) {
+// this vocabulary; the count, or -1 with the reason printed. `head` > 0 reads
+// the file's first `head` ids only (--score-tokens), so a long file can be
+// scored in part at a short context.
+static int score_ids_read(const char *path, int32_t *toks, size_t cap, int n_vocab, int head) {
     size_t n = 0;
     char *buf = plat_read_file(path, MAX_INPUT_FILE, &n);
     if (!buf) {
@@ -8400,12 +8402,12 @@ static int score_ids_read(const char *path, int32_t *toks, size_t cap, int n_voc
     int count = -1;
     if (!v || v->type != J_ARR) {
         fprintf(stderr, "error: --score-ids: %s is not a JSON array of token ids\n", path);
-    } else if ((size_t)v->n > cap) {
+    } else if ((size_t)(head > 0 && head < v->n ? head : v->n) > cap) {
         fprintf(stderr, "error: --score-ids: %s holds %d ids, more than this context can "
-                "take\n", path, v->n);
+                "take (--score-tokens scores the first N)\n", path, v->n);
     } else {
-        count = v->n;
-        for (int i = 0; i < v->n; i++) {
+        count = head > 0 && head < v->n ? head : v->n;
+        for (int i = 0; i < count; i++) {
             jv *e = v->items[i];
             if (e->type != J_NUM || !e->num_int || e->num < 0 || e->num >= n_vocab) {
                 fprintf(stderr, "error: --score-ids: entry %d of %s is not a token id of this "
@@ -8438,7 +8440,8 @@ static int run_score(cli_opts *o, cli_run *rt, const char *load_path) {
     }
     if (o->score_ids) {
         // the reference's own ids: no tokenizer in the arithmetic being scored
-        n_prompt = score_ids_read(o->score_ids, rt->toks, rt->tok_cap, rt->m.n_vocab);
+        n_prompt = score_ids_read(o->score_ids, rt->toks, rt->tok_cap, rt->m.n_vocab,
+                                  o->score_tokens);
         if (n_prompt < 0) return 1;
     } else {
         char *p = prompt_copy(o->prompt);

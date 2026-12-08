@@ -185,6 +185,12 @@ def test_score_ids_scores_the_files_ids(runner_bin, sparse, tmp_path):
     assert rc == 0, err[-400:]
     got = json.loads(out)
     assert got["tokens"] == plain["tokens"] and got["logprobs"] == plain["logprobs"] and got["n_special"] == 0
+    # --score-tokens N scores the file's first N ids, however long the file
+    ids.write_text(json.dumps(plain["tokens"] * 20))
+    rc, out, err = run(runner_bin, sparse, "--score", "--score-ids", str(ids), "--score-tokens", "40",
+                       "--gpu", "off", "-c", "64")
+    assert rc == 0, err[-400:]
+    assert json.loads(out)["tokens"] == (plain["tokens"] * 20)[:40]
     ids.write_text(json.dumps([1, 2, 10 ** 6]))
     rc, _, err = run(runner_bin, sparse, "--score", "--score-ids", str(ids), "--gpu", "off", "-c", "256")
     assert rc != 0 and "not a token id of this vocabulary" in err
