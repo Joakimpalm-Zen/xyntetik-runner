@@ -2894,7 +2894,7 @@
       "model": "Qwen3.8-Flash-Next",
       "family": "Qwen3.8",
       "tier": "tier1",
-      "claim": "Experimental: the qwen4exp architecture is admitted with its publisher float32 comparison still unmeasured, and no gate has run on this 4-part file; the admission evidence is on the upstream 2-part trunk.",
+      "claim": "Experimental, and refused by releases 1.22.0 to 1.24.0: part 2 of this 4-part set names the trunk-only set (general.name `Qwen3.8-Flash-Next GSQ-RCO`, 48 blocks) while part 1 names the set with the head (`Qwen3.8-Flash-Next GSQ-RCO + MTP head`, 49 blocks), and since 1.22.0 the loader refuses a part from another set (`split GGUF part 2/4 is from another set`). A corrected part 2 will be published. The 2-part trunk ([qwen3.8-flash-next-gsq-rco-iq3_s](#qwen3.8-flash-next-gsq-rco-iq3_s)) is not affected: release 1.24.0 reads its published headers. The standalone head ([qwen3.8-flash-next-mtp-q8_0](#qwen3.8-flash-next-mtp-q8_0), `--draft mtp:FILE`) is the other published form of the head; its composed check with that trunk last ran at 1.5.1. The qwen4exp architecture is admitted with its publisher float32 comparison still unmeasured, and no gate has run on this 4-part file; the admission evidence is on the upstream 2-part trunk.",
       "architecture": "qwen4exp",
       "upstream": {
         "checkpoint": "Qwen/Qwen3.8-Flash-Next",
@@ -2952,7 +2952,7 @@
           "docs/qwen4exp-admission-evidence/README.md",
           "tests/compatibility/coverage.json"
         ],
-        "missing": "Every gate on this file; the publisher float32 comparison."
+        "missing": "A part 2 whose metadata agrees with part 1; every gate on this file; the publisher float32 comparison."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
