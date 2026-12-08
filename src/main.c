@@ -1435,8 +1435,7 @@ static void usage_to(FILE *f, const char *prog) {
         "                 the context itself: no weights, no draft forward),\n"
         "                 or off (none, not even a default: on CUDA with every\n"
         "                 layer on the device a server request with\n"
-        "                 draft_hints takes lookup, and --json output on\n"
-        "                 Qwen3.5-4B Q4_K_M takes its NextN head)\n"
+        "                 draft_hints takes lookup)\n"
         "  --draft-k N    draft tokens per round (default 4; on CUDA 7 for\n"
         "                 lookup and 2 for the NextN head)\n"
         "  --draft-required  fail instead of decoding plain if --draft PATH is\n"
@@ -2503,8 +2502,7 @@ typedef struct {
     // speculation and reasoning controls
     const char *draft_path;
     bool draft_required, mtp_on, draft_lookup, loop_guard;
-    // R3.39.4: --draft off (no source, not even a default one), and whether
-    // the head this run binds is the workload default rather than --draft mtp
+    // A replay preserves the receipt's default-source marker for either draft.
     bool draft_off, mtp_default, lookup_default;
     int draft_k;
     // R4.12.16: server-side default reasoning budget in tokens (0 = off); a
@@ -5201,81 +5199,6 @@ static int run_adapt_info(cli_run *rt) {
     return 0;
 }
 
-// The load: the model (with its signature and the adapter's), its tokenizer, the
-// modes that answer from the file alone, the envelope gate, the instance
-// registry and the sampler; a swap-mode server loads nothing here. The slot
-// count is set before the FIRST load: a reservation is divided by slots, and a
-// slot 0 sized alone would over-commit and miss CUDA's shared-weight registry.
-// The one NextN head with a measured row is Qwen3.5-4B's (qwen35, 32 trunk layers
-// plus one predictor block, width 2560, no experts) as Q4_K_M (file_type 15),
-// read from the header since binding the head is decided before the load. Other
-// files have no row; under RUNNER_TEST_DRAFT_SCOPE any one-predictor file counts.
-static bool cli_head_measured(const char *path) {
-    gguf_file g;
-    if (!gguf_open_header(&g, path)) return false;
-    const char *arch = gguf_get_str(&g, "general.architecture", "");
-    char key[96];
-    snprintf(key, sizeof key, "%s.nextn_predict_layers", arch);
-    bool ok = gguf_get_u32(&g, key, 0) == 1;
-    if (!engine_draft_scope_forced())
-        ok = ok && arch_find(arch)->id == ARCH_QWEN35 &&
-             gguf_get_u32(&g, "qwen35.block_count", 0) == 33 &&
-             gguf_get_u32(&g, "qwen35.embedding_length", 0) == 2560 &&
-             gguf_get_u32(&g, "qwen35.expert_count", 0) == 0 &&
-             gguf_get_u32(&g, "general.file_type", 0) == 15;
-    gguf_close(&g);
-    return ok;
-}
-
-// Whether this run may take the head by default: a one-shot generation whose
-// output is one JSON document (--json, --json-schema), no source named and no
-// --draft off, the GPU not turned off, on a CUDA build, and the measured
-// model. The load then binds the head; cli_mtp_default_settle keeps it only
-// at full offload. Every other mode (serve, chat, train, score, ...) decodes
-// plain; --verify binds whatever source its record names instead.
-static bool cli_mtp_default_wanted(const cli_opts *o, const char *load_path, bool registry) {
-    bool forced = engine_draft_scope_forced();
-#if !defined(RUNNER_GPU_CUDA)
-    if (!forced) return false;
-#endif
-    if (registry || o->serve || o->interactive || o->draft_off || o->draft_path ||
-        o->mtp_on || o->draft_lookup || (o->mp.gpu_mode == GPU_OFF && !forced))
-        return false;
-    // an explicit --gpu N below the measured model's 32 trunk layers is a
-    // partial offload by request: no row, and no reason to bind the head
-    if (!forced && o->mp.gpu_layers_override > 0 && o->mp.gpu_layers_override < 32)
-        return false;
-    if (!o->json_mode && !o->schema_file) return false;
-    if (o->train_path || o->dpo_path || o->verify_path || o->decide_path ||
-        o->systemone_path || o->score || o->doctor || o->resume_path ||
-        o->session_out || o->tool_info || o->adapt_info)
-        return false;
-    draft_workload w = { .cuda_full = true, .json_output = true,
-                         .head_measured = cli_head_measured(load_path) };
-    return engine_draft_default(&w) == DRAFT_DEFAULT_MTP;
-}
-
-// After a load that bound the head by default: keep it only where the row was
-// measured, CUDA with every layer on the device. A load that the head pushed
-// into a partial offload is redone without it, so the default never costs a
-// run the fit plain decoding would have had.
-static bool cli_mtp_default_settle(cli_opts *o, cli_run *rt, const char *load_path) {
-    engine probe = { .m = &rt->m };
-    const char *why = !engine_cuda_full(&probe) && !engine_draft_scope_forced()
-                        ? "not every layer is on the CUDA device"
-                    : !model_mtp_ready(&rt->m) ? "the head is not ready on this route"
-                    : NULL;
-    if (!why) {
-        o->mtp_on = true;
-        return true;
-    }
-    fprintf(stderr, "mtp: default off (%s); decoding plain\n", why);
-    o->mtp_default = false;
-    o->mp.mtp = false;
-    model_free(&rt->m);
-    return model_load(&rt->m, load_path, &o->mp);
-}
-
 // A refusal after the model loaded: release what the load took, then report.
 // Three refusals in cli_load_model (the model's signature, the adapter's,
 // the tokenizer) used to return with the model's runtime buffers
@@ -5328,15 +5251,7 @@ static bool cli_load_model(cli_opts *o, cli_run *rt, const char *load_path, bool
             if (aosr.status[0])
                 oms_result_json(&aosr, rt->adapter_sig_json, sizeof rt->adapter_sig_json);
         }
-        // (a --verify replay set mtp_default from its record, not from here)
-        bool mtp_wanted = cli_mtp_default_wanted(o, load_path, registry);
-        if (mtp_wanted) { o->mtp_default = true; o->mp.mtp = true; }
         if (!model_load(&rt->m, load_path, &o->mp)) { *rc = 1; return true; }
-        // (a failed settle is a failed reload: model_load released it)
-        if (mtp_wanted && !cli_mtp_default_settle(o, rt, load_path)) {
-            *rc = 1;
-            return true;
-        }
         if (!tokenizer_init(&rt->tok, &rt->m.gf)) return cli_load_refused(rt, rc);
         // serve mode: the registry model's own pool is one thread by design
         // (slots create their pools), so the honest number here is the count
@@ -5428,7 +5343,7 @@ static bool cli_load_model(cli_opts *o, cli_run *rt, const char *load_path, bool
         if (rt->m.mtp_layers)
             fprintf(stderr, "mtp: %d predictor block(s) declared, excluded from "
                     "the backbone; %s\n", rt->m.mtp_layers,
-                    rt->m.mtp_ready ? (o->mtp_default ? "bound as the draft head (the default for JSON output)"
+                    rt->m.mtp_ready ? (o->mtp_default ? "bound as the draft head (from the record)"
                                                       : "bound as the draft head (--mtp)")
                                 : "not consumed (pass --mtp to draft from it)");
         if (rt->m.agent_profile)
@@ -5544,10 +5459,7 @@ static bool cli_engine_setup(cli_opts *o, cli_run *rt, bool wm_on, wm_state *cli
         rt->e.draft_default = o->mtp_default;
         fprintf(stderr, "mtp: drafting from the model's NextN head "
                 "(%d tokens per round)%s\n", engine_draft_k(&rt->e),
-                !o->mtp_default ? ""
-                : o->verify_path ? "; the record's default source (JSON output)"
-                : "; the default for JSON output on Qwen3.5-4B Q4_K_M with every "
-                  "layer on CUDA, measured 1.13x plain (--draft off decodes plain)");
+                o->mtp_default ? "; the record's default source (JSON output)" : "");
     }
     if (o->draft_lookup) {
         if (!model_spec_verify_ok(&rt->m)) {

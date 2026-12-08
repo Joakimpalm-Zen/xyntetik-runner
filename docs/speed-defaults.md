@@ -22,7 +22,7 @@ never silent.
 | Source | Default | Scope and evidence |
 |---|---|---|
 | `--draft lookup` | **On for a server request that carries `draft_hints`.** Off for every other request and for the CLI. | CUDA with every layer on the device, at width 7: 2.86x plain on an in-context edit (Qwen2.5-Coder-7B-Instruct Q4_K_M, RTX 3070). There is no prose row, so a request without hints decodes plain. Before this default, a request with hints was refused unless the server ran with `--draft lookup`. [Report](compat-reports/r3.3.7-draft-width-defaults-2026-11-03/README.md). |
-| `--draft mtp` | **On for a one-shot CLI run whose output is one JSON document (`--json`, `--json-schema`) on Qwen3.5-4B Q4_K_M with its NextN block.** Off for every other model, mode and backend. | CUDA with every layer on the device, at width 2: 1.13x plain on a tool call and on code. On prose the head reads 0.88x, so free text decodes plain. If binding the head would cost the run its full offload, Runner reloads without the head and decodes plain. [Report](compat-reports/r3.3.7-draft-width-defaults-2026-11-03/README.md). |
+| `--draft mtp` | Off until explicitly selected. | On CUDA with every layer on the device, the head uses width 2 by default. [Report](compat-reports/r3.3.7-draft-width-defaults-2026-11-03/README.md). |
 | `--draft PATH` | Off. A draft model is the caller's choice. | |
 | `--draft off` | Turns the defaults above off for the run or the server. | |
 

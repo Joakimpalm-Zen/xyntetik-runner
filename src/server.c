@@ -2893,9 +2893,7 @@ static void send_capabilities(sock_t fd) {
                  : e->lookup_on && !e->draft_default ? "lookup" : NULL;
         // R3.39.4: with no source named, a request with draft_hints takes
         // the lookup where the measured row holds (CUDA, every layer on it)
-        if (!SV.draft_requested && !SV.draft_off &&
-            (engine_cuda_full(e) || engine_draft_scope_forced()) &&
-            model_spec_verify_ok(slot->m))
+        if (engine_lookup_default(e, SV.draft_requested || SV.draft_off))
             lookup_default = true;
     }
     sb_fmt(&r, ",\"slots\":%d,\"draft\":{\"requested\":%s,\"active\":%s",
