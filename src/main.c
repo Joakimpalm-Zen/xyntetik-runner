@@ -1986,6 +1986,8 @@ static int run_fit_check(const char *path, int n_ctx_want,
         printf("                fixes: a smaller quantization, a shorter -c%s, "
                "or --gpu-layers to split it\n", fewer);
     }
+    if (f.inference_gated)
+        printf("  note          Qwen4 inference is gated by default in this build\n");
     if (f.sparse)
         printf("  note          the verdict uses the hot set; a sparse MoE runs "
                "usefully while the file exceeds RAM\n");

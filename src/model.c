@@ -1017,7 +1017,7 @@ int model_kv_ring_resolve(int mode, const char **src) {
 typedef struct { uint64_t *kv_dim; uint64_t n_head, head_dim_max, kv_dim_max; int trunk; bool v_shared;
                  unsigned kv_formats; uint64_t routed; int n_expert, n_expert_used;
                  int ctx_cap, n_ctx_train;
-                 bool moe_host_default; char head_why[200]; } fit_geom;
+                 bool moe_host_default, inference_gated; char head_why[200]; } fit_geom;
 
 // R3.44: the qwen35 family's Gated DeltaNet layers own no KV rows
 // (bind_meta_qwen35) unless RUNNER_KV_RECURRENT_ROWS=1 keeps the layout that
@@ -1127,6 +1127,7 @@ static bool fit_geometry(gguf_file *g, int n_layer, bool mtp, fit_geom *o,
     o->ctx_cap = pm.ctx_cap;
     o->n_ctx_train = pm.n_ctx_train;
     o->moe_host_default = model_moe_router_host_default(&pm);
+    o->inference_gated = pm.qwen4_text_export;
     o->head_why[0] = 0;
     model_gpu_odd_head_why(&pm, o->head_why, sizeof o->head_why);
     model_free_weights(&pm);
@@ -1179,6 +1180,7 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, model_fit *out) {
     // reads it; the header's 0 put the fit's default at 4096)
     out->train_ctx = geo.n_ctx_train;
     out->moe_host_default = geo.moe_host_default;
+    out->inference_gated = geo.inference_gated;
     snprintf(out->head_why, sizeof out->head_why, "%s", geo.head_why);
     // the device's router caps, as the load applies them (R6.68.67)
     {

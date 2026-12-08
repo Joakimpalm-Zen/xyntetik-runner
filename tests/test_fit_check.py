@@ -152,6 +152,7 @@ def test_qwen4_fused_projections_and_split_engram(runner_bin, tmp_path):
     fit_args = ("--info", "fit", "--gpu", "off")
     p = run(runner_bin, "-m", str(part1), *fit_args, "-c", "128")
     assert p.returncode == 0 and b"4 layers" in p.stdout, p.stdout + p.stderr
+    assert b"Qwen4 inference is gated by default in this build" in p.stdout
     p = run(runner_bin, "-m", str(part1), *fit_args, "-c", "2049")
     assert p.returncode != 0 and b"2048" in p.stdout + p.stderr
 
@@ -584,6 +585,7 @@ def test_qwen4exp_holds_a_default_context_to_its_indexer_top_k(runner_bin, tmp_p
     fit = run(runner_bin, "-m", str(model), "--info", "fit", "--gpu", "off")
     assert fit.returncode == 0, fit
     assert b"at ctx 2048" in fit.stdout, fit.stdout
+    assert b"Qwen4 inference is gated" not in fit.stdout
 
 
 def test_a_router_past_the_device_caps_runs_on_the_cpu_and_the_fit_says_so(runner_bin, tmp_path):
