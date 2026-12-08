@@ -3678,7 +3678,9 @@ ids: `logits.path` holds their log-probabilities ([N, K] float32), `logits.ids_p
 each with its sha256, `logits.shape` [N, K] and `n_vocab` the model's vocabulary (the layout
 `scripts/qwen4-reference.py` writes). Its `ref_kl_method` is `pooled-topK-f64`: the KL over the
 reference's K ids, each side's log-probability, plus one bucket holding the reference's tail mass
-against the candidate's own mass outside those ids, in float64. Merging outcomes cannot raise a
+against the candidate's own mass outside those ids, in float64. The reference row is normalized
+by its own total first: a file written from a float32 log-softmax is off by one constant per row
+(up to a few 1e-4 nats over a large vocabulary), which the KL would otherwise read. Merging outcomes cannot raise a
 KL divergence, so it is a lower bound on the full KL. Top-1 is the reference's first id;
 `max_abs` is the largest log-probability difference on the reference's ids.
 

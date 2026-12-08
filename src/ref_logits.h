@@ -12,7 +12,10 @@
 // logits.tail_path, each with its sha256; logits.shape [N, K], n_vocab the
 // model's V). Its KL is the POOLED top-K KL: over the reference's K ids, each
 // side's log-probability, plus one bucket holding the reference's tail mass
-// against the candidate's own mass outside those ids, in float64. Merging
+// against the candidate's own mass outside those ids, in float64. The
+// reference row is first normalized by its own total (its K probabilities and
+// its tail): a file written from a float32 log-softmax is off by one constant
+// per row, which the KL would otherwise read. Merging
 // outcomes cannot raise a KL divergence, so it is a lower bound on the full KL.
 // Top-1 is the reference's first id (its descending order); max_abs is then
 // the largest log-probability difference on the reference's ids.

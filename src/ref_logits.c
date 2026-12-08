@@ -614,11 +614,20 @@ static bool score_row_topk(ref_logits_reader *r, int32_t emitted_pos, int64_t fi
     double lse_o = c_best + log(so);
     bool ok = true;
     double kl = 0.0, max_abs = 0.0;
+    // The reference row normalized by its own total: a top-K file written from a
+    // float32 log-softmax is off by one constant per row (its K log-probabilities
+    // and its tail together sum to e^c, c up to a few 1e-4 nats over a 248K
+    // vocabulary), and against such a row the pooled KL would read c. The
+    // normalized row is the reference's own distribution to the file's rounding.
+    double tot = fp_finite_f32(tail_f) ? exp((double)tail_f) : 0.0;
+    for (int32_t k = 0; k < K; k++)
+        if (fp_finite_f32(r->row_buf[k])) tot += exp((double)r->row_buf[k]);
+    double cn = tot > 0.0 ? log(tot) : 0.0;
     for (int32_t k = 0; k < K; k++) {
         int32_t id = r->ids_buf[k];
         if (id < 0 || id >= V || r->mark[id] || !fp_finite_f32(r->row_buf[k])) { ok = false; break; }
         r->mark[id] = 1;
-        double lr = (double)r->row_buf[k], lo = (double)cand[id] - lse_o;
+        double lr = (double)r->row_buf[k] - cn, lo = (double)cand[id] - lse_o;
         kl += exp(lr) * (lr - lo);
         if (fabs(lr - lo) > max_abs) max_abs = fabs(lr - lo);
     }
@@ -635,7 +644,7 @@ static bool score_row_topk(ref_logits_reader *r, int32_t emitted_pos, int64_t fi
                 "or a non-finite log-probability", (long long)file_row);
         return false;
     }
-    double tail = fp_finite_f32(tail_f) ? exp((double)tail_f) : 0.0;   // log(0) is -inf: no tail
+    double tail = fp_finite_f32(tail_f) ? exp((double)tail_f - cn) : 0.0;   // log(0) is -inf: no tail
     if (tail > 0.0) kl += tail * (log(tail) - log(rest > 0.0 ? rest : DBL_MIN));
     out->pos = emitted_pos;
     out->kld = kl;
