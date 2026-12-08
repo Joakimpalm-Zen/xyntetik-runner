@@ -450,7 +450,10 @@ def test_the_owner_decisions_of_2026_10_22_are_in_the_roster():
     # Tier 1 until 2026-10-27, when Tier 1 began to follow pull
     assert by_file["Trinity-Nano-Preview-Q8_0.gguf"]["tier"] == "tier2"
     flash = by_file["Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf"]
-    assert flash["tier"] == "tier1"
+    # Tier 1 until 2026-12-08, when the owner moved it to Tier 2 (R23):
+    # releases 1.22.0 to 1.24.0 refuse the published 4-part set
+    assert flash["tier"] == "tier2"
+    assert flash["published_exception"].startswith("Owner decision 2026-12-08 (R23)")
     assert mt.first_word(flash["claim"]) == "Experimental"
     assert not [r for r in rows.values() if r["tier"] == "tier3"]
 
