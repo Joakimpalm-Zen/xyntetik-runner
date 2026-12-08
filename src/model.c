@@ -7142,9 +7142,24 @@ static void kv_ring_unformed_note_once(const model_t *m, int n_ctx, const char *
                 "keeping flat cache\n", src, m->swa_window, m->n_batch, n_ctx);
 }
 
+// R25.5: RUNNER_TIEDV and RUNNER_TIEDV_CHECK are removed. A run that still sets
+// one is told once, at the first load, so a K cache that grew back to its full
+// size is not a surprise only the changelog explains.
+static void removed_tiedv_note(void) {
+    static _Atomic bool said;
+    const char *t = getenv("RUNNER_TIEDV"), *c = getenv("RUNNER_TIEDV_CHECK");
+    bool st = t && *t, sc = c && *c;
+    if (!(st || sc) || !plat_once(&said)) return;
+    fprintf(stderr, "note: %s%s%s %s removed and ignored: the derived-K cache layout is gone, so every "
+            "layer stores its K rows (a gemma-4 K cache is its full size again)\n",
+            st ? "RUNNER_TIEDV" : "", st && sc ? " and " : "", sc ? "RUNNER_TIEDV_CHECK" : "",
+            st && sc ? "are" : "is");
+}
+
 // The KV cache's layout: the sliding-window ring (opt-in), every layer's
 // offset into the cache and the MTP head's region.
 static bool runtime_kv_layout(model_t *m, const model_params *p, int n_ctx) {
+    removed_tiedv_note();
     // A sliding layer clamps its attention start to p - swa_window + 1, so rows
     // older than the window are written once and never read. RUNNER_KV_RING=1
     // gives those layers only the rows they can reach and indexes them modulo
