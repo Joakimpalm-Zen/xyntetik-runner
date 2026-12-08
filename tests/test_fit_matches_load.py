@@ -12,6 +12,7 @@ that loads, and on each KV format the fit says the file takes.
 Absolute anchor: test.gguf's KV row, from make-test-model.py's declared shape
 (2 layers, 2 KV heads of 16 channels, K and V in f16: 2 * 2 * 16 * 2 * 2 bytes).
 """
+import json
 import os
 import pathlib
 import re
@@ -62,6 +63,13 @@ def _fit(runner_bin, name, ctx):
     return p.returncode, _line(_text(p.stderr), "fit")
 
 
+def _fit_json(runner_bin, name, ctx):
+    p = subprocess.run([runner_bin, "-m", name, "--info", "fit", "--gpu", "off", "-c", str(ctx),
+                        "--format", "json"], cwd=ROOT, capture_output=True, timeout=120, env=_env())
+    assert p.returncode == 0, p.stderr[-1500:]
+    return json.loads(p.stdout)
+
+
 def _load(runner_bin, name, ctx, kv):
     p = subprocess.run([runner_bin, "-m", name, "-p", "hi", "-n", "1", "--gpu", "off", "-t", "1",
                         "-c", str(ctx), "--kv", kv], cwd=ROOT, capture_output=True, timeout=120,
@@ -99,6 +107,17 @@ def test_the_fit_predicts_the_load(runner_bin, name):
         assert got == want, (name, kv, "fit", want, "load", got)
         checked += 1
     assert checked, "no KV format to compare"
+    # R10.32: the JSON form states the same file: the trunk the load built, the
+    # blocks it bound, and each format's flat cache as the per-token row the
+    # load allocates times the context
+    obj = _fit_json(runner_bin, name, ctx)
+    assert obj["model"]["layers"] == int(fit.group(1)), obj["model"]
+    assert obj["model"]["nextn_blocks_charged"] == (int(fit.group(2)) > 0), obj["model"]
+    assert obj["context"]["effective"] == ctx, obj["context"]
+    flat = obj["estimate"]["kv_flat_bytes"]
+    for kv in FORMATS:
+        want = per_tok[kv] * ctx if per_tok[kv] or kv == "f16" else None
+        assert flat[kv] == want, (name, kv, flat, per_tok)
 
 
 def test_a_crlf_stderr_is_read_like_an_lf_one():

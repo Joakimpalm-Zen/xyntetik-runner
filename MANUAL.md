@@ -2665,6 +2665,7 @@ flags into unrelated feature sections.
 | `--force-uncertified` | Load a model even when its measured-envelope sidecar records an `outside-envelope` verdict for this runtime (refused by default). See [Measured-envelope gate](#measured-envelope-gate). |
 | `--json [FILE]` | Constrain output to one valid JSON object, or to the JSON Schema in `FILE`. The two are different constraints and a record names the one it ran under. With `--pull` or `runner cached`, print the result as one JSON object instead. |
 | `--info KIND` | Answer one question and exit. `caps`: machine, backend, quant, architecture, placement and sampling capabilities as JSON, no model needed. `tools`: load `-m` and print its tool-call protocol, chat template and sampling preset. `adapter`: whether a LoRA adapter can be served on `-m` and trained on it, with the sentence the real operation would refuse with. `doctor`: load `-m`, run one short probe and print a diagnostic report. `fit`: whether `-m` fits this machine, from its header alone. `recommend` (also `runner recommend`): the listed model files that fit this machine, with each one's fidelity line, offline. `cached` (also `runner cached`): the files in the `-hf` cache, with sizes and fresh SHA-256 digests, offline. [Details](#cli-info). |
+| `--format F` | With `--info fit` or `--fit PATH`: `text` (default) or `json`, the fit as one JSON object on stdout (schema `xyntetik.runner.fit.v1`). [Details](#fit-check-as-json). |
 | `--sizes-only` | With `runner cached` (`--info cached`): list actual sizes without reading model content or computing digests. [Details](#cli-cached). |
 | `--memory GIB` | With `--info recommend`: plan for this much RAM instead of this machine's. [Details](#cli-recommend). |
 | `--ram-share F` | With `--info recommend`: the share of the RAM a file's resident weights may take, `0.1` to `1`, default `0.5`. [Details](#cli-recommend). |
@@ -4009,6 +4010,93 @@ they come from the tensor descriptors rather than from how many bytes arrived.
 Loading such a file still fails, as it should: the normal loader refuses a GGUF
 whose data section does not cover the tensors it declares, and `--info fit` reads
 through a separate path rather than relaxing that check.
+
+#### Fit check as JSON
+
+`--format json` (with `--info fit`, or with `--fit PATH`) writes the same answer as one JSON object on stdout, for a
+client that should not parse the text report. `--format text` is the report above and the default. `--format` shapes
+the fit's output only; `--json` keeps its generation meaning.
+
+```sh
+runner -m MODEL.gguf --info fit -c 16384 --format json
+```
+
+The object is computed from the same plan as the text report, and the exit status is the text report's: 0 for an
+answer, 1 when the file will not load, its header cannot be read, `-m` is missing, or (for `inkling2_loop`) the
+fit says the file does not fit or the device route cannot place it. Every object is written whole. stdout holds
+that one object and nothing else, including on a refusal; diagnostics such as which split part is missing stay on
+stderr. A command-line error that is not the fit's (an unknown flag, `--format` without a fit, a value other than
+`text` or `json`) is the usual CLI error: a message on stderr, exit 1, nothing on stdout.
+
+Every byte figure is the planner's **estimate** from the header, not a measurement of a load: the same estimate,
+with the same limits, as the text report (the KV ring, partial `--cpu-moe`, and the row-gathered table, each named
+in `notes` when it applies). File facts (`model`, the trained context and the cap) are kept apart from this
+machine's state right now (`machine`).
+
+Schema `xyntetik.runner.fit.v1`. Every key below is present in every object; a value that is not known, or not
+reached because the fit refused, is `null` (an empty list for `gates` and `notes`). Byte counts are integers.
+
+| key | type | meaning |
+|---|---|---|
+| `schema_version` | string | `"xyntetik.runner.fit.v1"` |
+| `runner_version` | string | this build's version |
+| `path` | string or null | the path as given on the command line, not resolved; `null` when `-m` was not given |
+| `model` | object or null | the file: `architecture`, `layers` (the trunk), `experts` and `experts_used` (null for a dense model), `sparse` (a routed MoE whose verdict uses the hot set), `nextn_blocks_declared`, `nextn_blocks_charged` (true under `--mtp`), `split_parts` (1 for a single file) |
+| `context` | object or null | `requested` (`-c`, null when not given), `effective` (the context the estimate is for), `trained` (the file's), `cap` (the largest context the loader admits for this file, null when it sets none) |
+| `estimate` | object or null | `weights_bytes` (the whole file's tensors), `hot_set_bytes` (what a token streams; null where the planner prices none), `row_gathered_bytes` (Gemma E-series, null otherwise), `slots` (`--parallel`), `kv_flat_bytes` (each KV format's flat cache across every slot, keyed by format; null for a format this file cannot use) |
+| `machine` | object or null | `available_ram_bytes` (null when it could not be read), `gpu` (the GPU's name when the fit saw one, else null; always null with `--gpu off`) |
+| `verdict` | object | `code`, `plan` (`host` or `device`: which plan the verdict is), `kv_format` (the cache that plan needs; for `pages`, the smallest it tried), `spare_bytes` (the plan's spare host RAM, negative for a shortfall, null when unknown or not stated) |
+| `plans` | object or null | `host` and `device`, below |
+| `refusal` | object or null | why there is no answer: `code`, `message`, and `part` and `part_count` for a split part (else null) |
+| `gates` | list | inference gates that hold this file even when it fits; each with `code` and `message` |
+| `notes` | list | qualifications of the estimate; each with `code` and `message` (the text report's words) |
+| `detail` | object or null | a planner's own breakdown, keyed by architecture; null for the common planner |
+
+**Plans.** `plans.host` is the plan with every layer on the host, and `plans.device` the plan a discrete GPU load
+would make (null when there is none: no GPU, `--gpu off`, or a file the load runs on the CPU, which a
+`runs_on_cpu` note then says). Each plan has `code`, `kv_format`, `required_host_bytes`, `available_host_bytes` and
+`spare_host_bytes`: both plans are judged by the RAM the host must hold, since the device's own budget decides the
+split itself. `plans.device.placement` holds the split: `backend` (`cuda`), `device` (its name), `budget_bytes`
+(the offload budget), `scratch_and_headroom_bytes` (the planner's one figure for both) and `headroom_bytes` (the
+loader's headroom within it), `per_kv_format` (for each format the file can use: `gpu_layers` of `layers`,
+`kv_ring` when that split is charged the ring, `host_bytes`, `device_bytes`, `device_weight_bytes`; null for a
+format it cannot use), `full_offload_kv_format` (the first smaller cache that puts every layer on the GPU when the
+default does not, as the `full offload` line), and `experts_on_host` (`default` for a router the load keeps on the
+host, `cpu_moe` under `--cpu-moe`, else null).
+
+**Closed lists.** v1 uses these values only; a later release can add to them, and a client reads an unknown
+value as it reads an unknown key.
+
+- `verdict.code` and a plan's `code`: `fits`, `fits_with_kv` (fits only with the compressed `kv_format`), `pages`
+  (does not fit; the host would page from disk), `does_not_fit` (`inkling2_loop`), `unknown` (RAM unreadable, a
+  device plan not sized, or no input), `will_not_load` (a refusal).
+- `kv_format`: `f16`, `q8`, `k8v4`, `fp4`; `inkling2_loop` also `f32` and `f32_round_trip`.
+- `refusal.code`: `no_model` (no `-m`; the verdict is `unknown`), `unreadable`, `invalid_split`, `missing_part`,
+  `inconsistent_part`, `no_memory`, `loader_refuses` (the loader's own reason as `message`), `no_geometry` (the
+  header lacks the architecture, block count or head counts), `invalid_setting` (an environment setting the
+  planner cannot use).
+- `gates[].code`: `qwen4_unverified`, with `switch` (the setting that lifts it, `RUNNER_ALLOW_UNVERIFIED_QWEN4=1`)
+  and `context_cap` (the file's cap). A gate is not a refusal: the file can fit, and the load is held until the
+  switch is set.
+- `notes[].code`: `runs_on_cpu`, `available_ram_unknown`, `cpu_moe_partial` (R3.58: under `--cpu-moe N` or `auto`
+  the device plan sizes a full offload), `sparse_hot_set`, `row_gathered_excluded`, `kv_ring_charged`,
+  `kv_ring_cannot_form`, `kv_ring_possible` (R3.50: the cache figures are the flat cache; a load may ring the
+  sliding layers), and for `inkling2_loop`: `kv_format_fallback` (the asked `--kv` is not one of its formats, so
+  it kept the one named), `kv_ring_always`, `device_not_requested`, `device_route_cpu_only`, `device_unknown`.
+
+**`inkling2_loop`.** Its own planner answers: `detail.inkling2_loop` holds `applications`, `route` (`fast` or
+`reference`), `batch`, `mapped_bytes`, `dense_f32_bytes` and `expert_cache_bytes` (the reference route's; null on
+the fast route), `small_f32_bytes`, `cache_bytes` and `cache_kv_format`, `sliding_applications`, `window`,
+`logits_bytes`, `total_bytes`, and `device`: the CUDA route's placement when `RUNNER_INKLING2_CUDA=1` made one
+(`placed`: `all_weights`, `experts_on_host` or `cpu`; `device_weight_bytes`, `host_weight_bytes`, `host_tensors`,
+`ladder_bytes`, `ladder_stacks`, `buffer_bytes`, `small_bytes`, `prompt_bytes`, `slot_bytes`, `kept_bytes`,
+`reserve_bytes`, `non_weight_bytes`, `free_bytes`, `total_bytes`), else null. Its host plan charges `total_bytes`
+against available RAM. Its device plan is judged by device memory, so its host-byte fields are null, and so is
+the verdict's `spare_bytes` when the verdict is the device plan's.
+
+Compatibility follows [docs/versioning.md](docs/versioning.md): within v1 a key keeps its name, type and meaning,
+new keys and new code values can appear in any release, and a client ignores what it does not know. A change that
+cannot be made that way gets `xyntetik.runner.fit.v2`.
 
 ### Usage behavior
 

@@ -13,6 +13,7 @@
 
 #include "compat.h"
 #include "json.h"
+#include "fitjson.h"
 #include "envelope.h"
 #include "lineage.h"
 #include "train_record.h"
@@ -1114,6 +1115,8 @@ static void usage_to(FILE *f, const char *prog) {
         "                 measured fidelity line or named unmeasured; offline\n"
         "                 cached (also runner cached): files in the -hf cache,\n"
         "                 with sizes and full SHA-256 digests; offline\n"
+        "  --format F     with --info fit or --fit: text (default) or json, one\n"
+        "                 object on stdout (schema xyntetik.runner.fit.v1)\n"
         "  --sizes-only   with runner cached: skip content hashing (fast)\n"
         "  --memory GIB   with --info recommend: plan for this much RAM\n"
         "                 instead of this machine's\n"
@@ -1762,13 +1765,256 @@ static const char *fit_nh_moe_cpu_why(gguf_file *g, const char *arch) {
     return NULL;
 }
 
+// ---- --info fit --format json (R10.32; MANUAL "Fit check as JSON") ----
+// The JSON is written from the same computed fit as the text report: the
+// model_fit the planner filled, the decisions model_fit_decide draws from it,
+// and the few facts run_fit_check derives beside it (fit_view).
+#if defined(RUNNER_GPU_CUDA)
+#define FIT_GPU_BACKEND "cuda"
+#elif defined(RUNNER_GPU_METAL)
+#define FIT_GPU_BACKEND "metal"
+#else
+#define FIT_GPU_BACKEND "gpu"
+#endif
+static const char *const fit_kv_code[4] = { "f16", "q8", "k8v4", "fp4" };
+
+typedef struct {
+    const char *cpu_why;      // the load runs on the CPU for this reason, or NULL
+    const char *gpu_name;     // the GPU this fit saw, or NULL (none, or --gpu off)
+    uint64_t    headroom;     // the device budget's headroom (gpu_offload_budget)
+    bool        host_experts, host_default;
+    int         full;         // model_fit_full_offload's format, -1 for none
+    uint32_t    split;        // split.count, 0 for a single file
+} fit_view;
+
+static const char *fit_verdict_code(model_fit_verdict_code c) {
+    switch (c) {
+    case FIT_FITS:         return "fits";
+    case FIT_FITS_WITH_KV: return "fits_with_kv";
+    case FIT_PAGES:        return "pages";
+    case FIT_UNKNOWN:      break;
+    }
+    return "unknown";
+}
+
+// one plan's decision: the host RAM it needs against the host RAM available
+static void fit_json_decision(fj *w, model_fit_decision d) {
+    const bool sized = d.code != FIT_UNKNOWN && d.kv_format >= 0;
+    fj_str(w, "code", fit_verdict_code(d.code));
+    fj_str(w, "kv_format", sized ? fit_kv_code[d.kv_format] : NULL);
+    fj_u64_or_null(w, "required_host_bytes", sized, d.required_bytes);
+    fj_u64_or_null(w, "available_host_bytes", d.budget_bytes > 0, d.budget_bytes);
+    fj_i64_or_null(w, "spare_host_bytes", sized, fj_spare(d.budget_bytes, d.required_bytes));
+}
+
+// the header read's refusal (the diagnostic itself went to stderr)
+static void fit_json_header_refusal(fj *w, const gguf_header_error *e) {
+    char msg[160];
+    const char *code = "unreadable";
+    snprintf(msg, sizeof msg, "the GGUF header cannot be read");
+    switch (e->code) {
+    case GGUF_HEADER_INVALID_SPLIT:
+        code = "invalid_split";
+        snprintf(msg, sizeof msg, "the split set's part names or counts do not agree");
+        break;
+    case GGUF_HEADER_UNREADABLE_PART:
+        code = "missing_part";
+        snprintf(msg, sizeof msg, "part %u of %u cannot be read", e->part, e->part_count);
+        break;
+    case GGUF_HEADER_INCONSISTENT_PART:
+        code = "inconsistent_part";
+        snprintf(msg, sizeof msg, "part %u of %u does not belong to this split set", e->part, e->part_count);
+        break;
+    case GGUF_HEADER_NO_MEMORY:
+        code = "no_memory";
+        snprintf(msg, sizeof msg, "out of memory reading the header");
+        break;
+    case GGUF_HEADER_OK:
+    case GGUF_HEADER_UNREADABLE:
+        break;
+    }
+    fj_refusal(w, "will_not_load", code, msg, e->part, e->part_count);
+}
+
+// R3.50: the KV line's qualification, in the words both reports print;
+// returns its note code, or NULL when the file has none
+static const char *fit_ring_note(const model_fit *f, char *msg, size_t n) {
+    bool ringed = false;
+    for (int k = 0; f->gpu && k < 4; k++) ringed |= f->gpu_layers[k] >= 0 && f->kv_ring[k];
+    if (ringed) {
+        snprintf(msg, n, "KV is the flat cache; a split marked \"with the KV ring\" "
+                 "charges the %d sliding-window layers %d rows each, as a load does when "
+                 "the weights and the flat cache do not fit (--kv-ring auto)",
+                 f->n_swa_layers, f->kv_ring_rows);
+        return "kv_ring_charged";
+    }
+    if (!f->swa) return NULL;
+    const char *ring_src = NULL;
+    int fit_batch = f->n_batch > f->n_ctx ? f->n_ctx : f->n_batch;
+    if (f->kv_ring_rows == 0 && model_kv_ring_resolve(f->kv_ring_mode, &ring_src) == KV_RING_ON) {
+        snprintf(msg, n, "KV is the flat cache; %s requested the KV ring, but at ctx %d "
+                 "with batch %d it cannot form (needs window + batch < ctx)",
+                 ring_src, f->n_ctx, fit_batch);
+        return "kv_ring_cannot_form";
+    }
+    snprintf(msg, n, "KV is the flat cache; a load turns on the KV ring "
+             "(--kv-ring auto) when the weights and this cache do not fit, "
+             "giving sliding-window layers only their window");
+    return "kv_ring_possible";
+}
+
+#define FIT_NOTE_SPARSE "the verdict uses the hot set; a sparse MoE runs usefully while the file exceeds RAM"
+#define FIT_NOTE_GATHERED "the verdict excludes the full row-gathered table; allow extra RAM for touched rows, " \
+                          "scratch and other processes"
+#define FIT_NOTE_QWEN4 "Qwen4 inference is gated by default in this build"
+
+static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_ctx_want,
+                            const model_params *mp) {
+    const uint64_t slots = (uint64_t)f->n_seq;
+    fj_obj(w, "model");
+    fj_str(w, "architecture", f->arch);
+    fj_i64(w, "layers", f->n_layer);
+    fj_i64_or_null(w, "experts", f->n_expert > 0, f->n_expert);
+    fj_i64_or_null(w, "experts_used", f->n_expert > 0, f->n_expert_used);
+    fj_bool(w, "sparse", f->sparse);
+    fj_i64(w, "nextn_blocks_declared", f->n_mtp);
+    fj_bool(w, "nextn_blocks_charged", f->n_mtp > 0 && f->mtp);
+    fj_u64(w, "split_parts", v->split > 1 ? v->split : 1);
+    fj_end(w);
+
+    fj_obj(w, "context");
+    fj_i64_or_null(w, "requested", n_ctx_want > 0, n_ctx_want);
+    fj_i64(w, "effective", f->n_ctx);
+    fj_i64_or_null(w, "trained", f->train_ctx > 0, f->train_ctx);
+    fj_i64_or_null(w, "cap", f->ctx_cap > 0, f->ctx_cap);
+    fj_end(w);
+
+    const uint64_t kv[4] = { f->kv_f16, f->kv_q8, f->kv_k8v4, f->kv_fp4 };
+    fj_obj(w, "estimate");
+    fj_u64(w, "weights_bytes", f->weights);
+    fj_u64(w, "hot_set_bytes", f->hot);
+    fj_u64_or_null(w, "row_gathered_bytes", f->gathered > 0, f->gathered);
+    fj_u64(w, "slots", slots);
+    fj_obj(w, "kv_flat_bytes");
+    for (int k = 0; k < 4; k++) fj_u64_or_null(w, fit_kv_code[k], k == FIT_KV_F16 || kv[k], kv[k] * slots);
+    fj_end(w);
+    fj_end(w);
+
+    fj_obj(w, "machine");
+    fj_u64_or_null(w, "available_ram_bytes", f->available > 0, f->available);
+    fj_str(w, "gpu", v->gpu_name);
+    fj_end(w);
+
+    const model_fit_decision host = model_fit_decide(f, false);
+    const model_fit_decision dev = model_fit_decide(f, true);
+    const model_fit_decision used = f->gpu ? dev : host;
+    const bool sized = used.code != FIT_UNKNOWN && used.kv_format >= 0;
+    fj_obj(w, "verdict");
+    fj_str(w, "code", fit_verdict_code(used.code));
+    fj_str(w, "plan", f->gpu ? "device" : "host");
+    fj_str(w, "kv_format", sized ? fit_kv_code[used.kv_format] : NULL);
+    fj_i64_or_null(w, "spare_bytes", sized, fj_spare(used.budget_bytes, used.required_bytes));
+    fj_end(w);
+
+    fj_obj(w, "plans");
+    fj_obj(w, "host");
+    fit_json_decision(w, host);
+    fj_end(w);
+    if (!f->gpu) {
+        fj_null(w, "device");
+    } else {
+        fj_obj(w, "device");
+        fit_json_decision(w, dev);
+        fj_obj(w, "placement");
+        fj_str(w, "backend", FIT_GPU_BACKEND);
+        fj_str(w, "device", v->gpu_name);
+        fj_u64(w, "budget_bytes", f->gpu_budget);
+        fj_u64(w, "scratch_and_headroom_bytes", f->gpu_fixed);
+        fj_u64(w, "headroom_bytes", v->headroom);
+        fj_obj(w, "per_kv_format");
+        for (int k = 0; k < 4; k++) {
+            if (f->gpu_layers[k] < 0) { fj_null(w, fit_kv_code[k]); continue; }
+            fj_obj(w, fit_kv_code[k]);
+            fj_i64(w, "gpu_layers", f->gpu_layers[k]);
+            fj_i64(w, "layers", f->n_layer);
+            fj_bool(w, "kv_ring", f->kv_ring[k]);
+            fj_u64(w, "host_bytes", f->host_need[k]);
+            fj_u64(w, "device_bytes", f->gpu_used[k]);
+            fj_u64(w, "device_weight_bytes", f->gpu_weights[k]);
+            fj_end(w);
+        }
+        fj_end(w);
+        fj_str(w, "full_offload_kv_format", v->full > 0 ? fit_kv_code[v->full] : NULL);
+        const bool partial = f->sparse && mp->cpu_moe && mp->cpu_moe_layers != CPU_MOE_ALL;
+        fj_str(w, "experts_on_host", !partial && f->sparse && v->host_experts
+                                     ? (v->host_default ? "default" : "cpu_moe") : NULL);
+        fj_end(w);
+        fj_end(w);
+    }
+    fj_end(w);
+
+    fj_arr(w, "gates");
+    if (f->inference_gated) {
+        fj_obj(w, NULL);
+        fj_str(w, "code", "qwen4_unverified");
+        fj_str(w, "switch", "RUNNER_ALLOW_UNVERIFIED_QWEN4=1");
+        fj_i64_or_null(w, "context_cap", f->ctx_cap > 0, f->ctx_cap);
+        fj_str(w, "message", FIT_NOTE_QWEN4);
+        fj_end(w);
+    }
+    fj_end_arr(w);
+
+    fj_arr(w, "notes");
+    if (v->cpu_why && v->gpu_name) fj_note(w, "runs_on_cpu", v->cpu_why);
+    if (!f->available) fj_note(w, "available_ram_unknown", "available RAM could not be read, so this is sizes only");
+    if (f->gpu && f->sparse && mp->cpu_moe && mp->cpu_moe_layers != CPU_MOE_ALL)
+        fj_note(w, "cpu_moe_partial", mp->cpu_moe_layers == CPU_MOE_AUTO
+                ? "the device plan sizes a full offload; this load keeps the expert banks the budget leaves "
+                  "out on the host, so the GPU holds less and RAM more than shown"
+                : "the device plan sizes a full offload; this load keeps the deepest expert banks on the "
+                  "host, so the GPU holds less and RAM more than shown");
+    if (f->sparse) fj_note(w, "sparse_hot_set", FIT_NOTE_SPARSE);
+    if (f->gathered) fj_note(w, "row_gathered_excluded", FIT_NOTE_GATHERED);
+    char rn[400];
+    const char *ring = fit_ring_note(f, rn, sizeof rn);
+    if (ring) fj_note(w, ring, rn);
+    fj_end_arr(w);
+}
+
+static int fit_check(const char *path, int n_ctx_want, const model_params *mp, int n_seq, fj *w);
+
+// --info fit / --fit: the text report, or with `json` the one JSON object on
+// stdout; the exit status is the text report's either way
 static int run_fit_check(const char *path, int n_ctx_want,
-                         const model_params *mp, int n_seq) {
+                         const model_params *mp, int n_seq, bool json) {
+    if (!json) return fit_check(path, n_ctx_want, mp, n_seq, NULL);
+    fj w;
+    fj_begin(&w, path);
+    int rc;
+    if (!path) {   // --info fit without -m: an input not given
+        fj_refusal(&w, "unknown", "no_model", "--info fit estimates whether -m fits; give -m PATH", 0, 0);
+        rc = 1;
+    } else {
+        rc = fit_check(path, n_ctx_want, mp, n_seq, &w);
+    }
+    fj_finish(&w);
+    if (!fj_emit(&w)) {
+        fprintf(stderr, "error: out of memory writing the fit's JSON\n");
+        return 1;
+    }
+    return rc;
+}
+
+static int fit_check(const char *path, int n_ctx_want, const model_params *mp, int n_seq, fj *w) {
     gguf_file g;
-    if (!gguf_open_header(&g, path)) return 1;   // already reported why
+    gguf_header_error herr;
+    if (!gguf_open_header_with_error(&g, path, &herr)) {   // already reported why
+        if (w) fit_json_header_refusal(w, &herr);
+        return 1;
+    }
     // inkling2_loop: its own engine's parts, not the llama-style KV formats and split
     if (!strcmp(gguf_get_str(&g, "general.architecture", ""), "inkling2_loop")) {
-        int rc = model_inkling2_fit_print(&g, path, n_ctx_want, mp, n_seq);
+        int rc = model_inkling2_fit_print(&g, path, n_ctx_want, mp, n_seq, w);
         gguf_close(&g);
         return rc;
     }
@@ -1777,12 +2023,16 @@ static int run_fit_check(const char *path, int n_ctx_want,
     if (!model_fit_report(&g, n_ctx_want, mp->mtp, &f)) {
         // the loader's plan refused the header: that is the answer (R6.68.29),
         // exit 1 as for any file the fit cannot clear for a load
-        if (f.refused[0]) {
+        if (f.refused[0] && w) {
+            fj_refusal(w, "will_not_load", "loader_refuses", f.refused, 0, 0);
+        } else if (f.refused[0]) {
             printf("fit: %s\n  verdict       WILL NOT LOAD — the loader refuses this file: %s\n",
                    path, f.refused);
         } else {
             fprintf(stderr, "error: %s does not carry the geometry a fit check "
                             "needs (architecture, block_count, head counts)\n", path);
+            if (w) fj_refusal(w, "will_not_load", "no_geometry", "the file does not carry the geometry a "
+                              "fit check needs (architecture, block_count, head counts)", 0, 0);
         }
         gguf_close(&g);
         return 1;
@@ -1795,6 +2045,7 @@ static int run_fit_check(const char *path, int n_ctx_want,
     // it serves with 35 of 40 layers on the card would page every token.
     char gname[128] = "";
     uint64_t gbudget = 0, gheadroom = 0;
+    bool gpu_seen = false;
     // a family the loader never puts on a GPU fits from RAM, as it loads
     char akey[96];
     const char *farch = gguf_get_str(&g, "general.architecture", "");
@@ -1825,7 +2076,7 @@ static int run_fit_check(const char *path, int n_ctx_want,
     host_default = !mp->cpu_moe && f.moe_host_default;
     host_experts = host_default || (mp->cpu_moe && mp->cpu_moe_layers == CPU_MOE_ALL);
 #endif
-    if (mp->gpu_mode != GPU_OFF && !cpu_why && gpu_available(gname, sizeof gname) &&
+    if (mp->gpu_mode != GPU_OFF && !cpu_why && (gpu_seen = gpu_available(gname, sizeof gname)) &&
         gpu_offload_budget(mp->reserve_vram_pct, &gbudget, &gheadroom))
         model_fit_gpu(&g, &f, gbudget, gheadroom, mp->gpu_layers_override, host_experts);
     if (getenv("RUNNER_DEBUG_VRAM")) model_fit_print_geometry(&g, &f);
@@ -1842,9 +2093,22 @@ static int run_fit_check(const char *path, int n_ctx_want,
                 (int)f.kv_ring[0], f.kv_ring_rows, f.n_swa_layers);
     }
 
-    char w[32], h[32], kf[32], kq[32], av[32];
+    if (w) {
+        // the text's own probe, for a load the CPU keeps (its gpu line)
+        if (!gpu_seen && cpu_why && mp->gpu_mode != GPU_OFF) gpu_seen = gpu_available(gname, sizeof gname);
+        const fit_view v = {
+            .cpu_why = cpu_why, .gpu_name = gpu_seen && gname[0] ? gname : NULL, .headroom = gheadroom,
+            .host_experts = host_experts, .host_default = host_default,
+            .full = mp->gpu_layers_override > 0 ? -1 : model_fit_full_offload(&f),
+            .split = gguf_get_u32(&g, "split.count", 0),
+        };
+        fit_json_report(w, &f, &v, n_ctx_want, mp);
+        gguf_close(&g);
+        return 0;
+    }
+    char wb[32], h[32], kf[32], kq[32], av[32];
     const uint64_t slots = (uint64_t)f.n_seq;
-    fit_gib(w, sizeof w, f.weights);
+    fit_gib(wb, sizeof wb, f.weights);
     fit_gib(h, sizeof h, f.hot);
     fit_gib(kf, sizeof kf, f.kv_f16 * slots);
     fit_gib(kq, sizeof kq, f.kv_q8 * slots);
@@ -1867,7 +2131,7 @@ static int run_fit_check(const char *path, int n_ctx_want,
     // so the figures below are the whole model's, from whichever part was named
     if (split > 1)
         printf("  parts         %u files; the sizes below are the whole set's\n", split);
-    printf("  weights       %s\n", w);
+    printf("  weights       %s\n", wb);
     if (f.n_seq > 1)
         printf("  slots         %d (--parallel): the weights once, a KV cache "
                "per slot; the cache below is all of them\n", f.n_seq);
@@ -1983,35 +2247,17 @@ static int run_fit_check(const char *path, int n_ctx_want,
                "or --gpu-layers to split it\n", fewer);
     }
     if (f.inference_gated)
-        printf("  note          Qwen4 inference is gated by default in this build\n");
+        printf("  note          %s\n", FIT_NOTE_QWEN4);
     if (f.sparse)
-        printf("  note          the verdict uses the hot set; a sparse MoE runs "
-               "usefully while the file exceeds RAM\n");
+        printf("  note          %s\n", FIT_NOTE_SPARSE);
     if (f.gathered)
-        printf("  note          the verdict excludes the full row-gathered table; "
-               "allow extra RAM for touched rows, scratch and other processes\n");
+        printf("  note          %s\n", FIT_NOTE_GATHERED);
     // The KV line is each layer's own rows (model_fit_report), as the loader
     // allocates them; what a load can still do differently is the opt-in
     // ring, which gives sliding-window layers only their window.
-    bool ringed = false;
-    for (int k = 0; f.gpu && k < 4; k++) ringed |= f.gpu_layers[k] >= 0 && f.kv_ring[k];
-    if (ringed)
-        printf("  note          KV is the flat cache; a split marked \"with the KV ring\" "
-               "charges the %d sliding-window layers %d rows each, as a load does when "
-               "the weights and the flat cache do not fit (--kv-ring auto)\n",
-               f.n_swa_layers, f.kv_ring_rows);
-    else if (f.swa) {
-        const char *ring_src = NULL;
-        int fit_batch = f.n_batch > f.n_ctx ? f.n_ctx : f.n_batch;
-        if (f.kv_ring_rows == 0 && model_kv_ring_resolve(f.kv_ring_mode, &ring_src) == KV_RING_ON)
-            printf("  note          KV is the flat cache; %s requested the KV ring, but at ctx %d "
-                   "with batch %d it cannot form (needs window + batch < ctx)\n",
-                   ring_src, f.n_ctx, fit_batch);
-        else
-            printf("  note          KV is the flat cache; a load turns on the KV ring "
-                   "(--kv-ring auto) when the weights and this cache do not fit, "
-                   "giving sliding-window layers only their window\n");
-    }
+    char rn[400];
+    if (fit_ring_note(&f, rn, sizeof rn))
+        printf("  note          %s\n", rn);
 
     gguf_close(&g);
     return 0;
@@ -2471,6 +2717,11 @@ typedef struct {
     // parsed, in cli_resolve_shape(); the fields the modes read stay the
     // ones they always read.
     bool fit_info;                 // --info fit: fit-check -m without loading it
+    // --format text|json for --info fit / --fit (R10.32); fit_json is its
+    // resolved value, and fit_no_model a JSON fit asked without -m, which
+    // answers with the refusal object instead of a CLI error
+    const char *fit_format;
+    bool fit_json, fit_no_model;
     // --info recommend (runner recommend, R10.25): its roster, the RAM to plan
     // for (0 = this machine's) and the share of it the resident weights may take
     bool recommend, cached, sizes_only;
@@ -2840,6 +3091,7 @@ static const cli_opt CLI_OPTS[] = {
     { "--tool-info", NULL, OPT_FLAG, false, OPT_AT(bool, tool_info), OPT_NONE, 0, 0 },
     { "--adapt-info", NULL, OPT_FLAG, false, OPT_AT(bool, adapt_info), OPT_NONE, 0, 0 },
     { "--fit", NULL, OPT_STR, false, OPT_AT(const char *, fit_path), OPT_NONE, 0, 0 },
+    { "--format", NULL, OPT_STR, false, OPT_AT(const char *, fit_format), OPT_NONE, 0, 0 },
     { "--roster", NULL, OPT_STR, false, OPT_AT(const char *, roster_path), OPT_NONE, 0, 0 },
 };
 #undef OPT_AT
@@ -3301,13 +3553,29 @@ static bool cli_resolve_shape(cli_opts *o) {
         if (o->serve) o->receipts_dir = o->record_path;
         else o->transcript_path = o->record_path;
     }
-    // --info fit reads -m's header; the older --fit took the path itself
-    if (o->fit_info) {
-        if (!o->model_path) {
-            fprintf(stderr, "error: --info fit estimates whether -m fits; give -m PATH\n");
+    // --format shapes the fit's report only (R10.32); --json keeps its
+    // generation meaning
+    if (o->fit_format) {
+        if (!o->fit_info && !o->fit_path) {
+            fprintf(stderr, "error: --format shapes the fit's report and needs --info fit or --fit\n");
             return false;
         }
-        o->fit_path = o->model_path;
+        if (strcmp(o->fit_format, "text") && strcmp(o->fit_format, "json")) {
+            fprintf(stderr, "error: --format takes text or json\n");
+            return false;
+        }
+        o->fit_json = !strcmp(o->fit_format, "json");
+    }
+    // --info fit reads -m's header; the older --fit took the path itself
+    if (o->fit_info) {
+        if (!o->model_path && o->fit_json) {
+            o->fit_no_model = true;   // the JSON fit's refusal object says so
+        } else if (!o->model_path) {
+            fprintf(stderr, "error: --info fit estimates whether -m fits; give -m PATH\n");
+            return false;
+        } else {
+            o->fit_path = o->model_path;
+        }
     }
     // recommend's knobs, refused elsewhere rather than ignored
     if ((o->roster_path || o->memory_gib > 0 || o->ram_share > 0) && !o->recommend) {
@@ -3329,7 +3597,7 @@ static bool cli_resolve_shape(cli_opts *o) {
         fprintf(stderr, "error: --ttl unloads an idle served model and needs --serve\n");
         return false;
     }
-    if (o->parallel > 1 && !o->serve && !o->fit_path) {
+    if (o->parallel > 1 && !o->serve && !o->fit_path && !o->fit_no_model) {
         fprintf(stderr, "error: --parallel sizes server slots and needs --serve "
                 "(or --info fit, to size for them)\n");
         return false;
@@ -9542,7 +9810,8 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
         o->n_threads = plat_cpu_count() * o->reserve_cpu_pct / 100;
         if (o->n_threads < 1) o->n_threads = 1;
     }
-    if (o->fit_path) return run_fit_check(o->fit_path, o->mp.n_ctx, &o->mp, o->parallel);
+    if (o->fit_path || o->fit_no_model)
+        return run_fit_check(o->fit_path, o->mp.n_ctx, &o->mp, o->parallel, o->fit_json);
     if (o->recommend)
         return run_recommend(o->roster_path, o->memory_gib,
                              o->ram_share > 0 ? o->ram_share : 0.5);

@@ -71,6 +71,16 @@ def models(runner_bin, tmp_path_factory):
     return out
 
 
+def _json_placement(runner_bin, model, args, extra=None):
+    """`--fit --format json`'s device placement (R10.32), with the same arguments and environment."""
+    p = subprocess.run([str(runner_bin), "--fit", str(model), *args, "--format", "json"], cwd=ROOT,
+                       capture_output=True, text=True, errors="replace", timeout=120, env=_env(extra))
+    assert p.returncode == 0, p.stderr[-1500:]
+    obj = json.loads(p.stdout)
+    assert obj["verdict"]["plan"] == "device" and obj["plans"]["device"], obj
+    return obj["plans"]["device"]["placement"]
+
+
 def _env(extra=None):
     env = {k: v for k, v in os.environ.items() if k != "RUNNER_MLA_NAIVE"}
     return {**env, "RUNNER_DEBUG_VRAM": "1", **(extra or {})}
@@ -94,6 +104,9 @@ def test_the_fit_charges_the_instance_the_loader_plans(runner_bin, models, name)
     fit_fixed, fit_head = int(f.group(1)), int(f.group(2))
     plan_fixed, plan_head = int(p.group(1)), int(p.group(2))
     assert fit_fixed - fit_head == plan_fixed - plan_head, (name, fit_fixed, fit_head, plan_fixed, plan_head)
+    # R10.32: the JSON form's placement is the same plan, read against the load directly
+    place = _json_placement(runner_bin, model, ["-c", ctx], extra)
+    assert place["scratch_and_headroom_bytes"] - place["headroom_bytes"] == plan_fixed - plan_head, (name, place)
 
 
 # R3.58: a load that keeps every expert bank on the host (--cpu-moe, or
@@ -136,3 +149,9 @@ def test_the_fit_charges_a_load_whose_experts_stay_on_the_host(runner_bin, tmp_p
     assert f and p and fw and pw, (fit.stderr[-1500:], load.stderr[-1500:])
     assert (int(f.group(1)), int(f.group(2))) == (int(p.group(1)), int(p.group(2))), name
     assert (int(fw.group(1)), int(fw.group(2))) == (int(pw.group(1)), int(pw.group(2))), name
+    # R10.32: the JSON form's placement against the load's own line
+    place = _json_placement(runner_bin, model, ["-c", "4096", *flags])
+    assert (place["scratch_and_headroom_bytes"], place["headroom_bytes"]) == (int(p.group(1)), int(p.group(2))), name
+    f16 = place["per_kv_format"]["f16"]
+    assert (f16["device_weight_bytes"], f16["gpu_layers"]) == (int(pw.group(1)), int(pw.group(2))), (name, f16)
+    assert place["experts_on_host"] == ("cpu_moe" if "--cpu-moe" in flags else "default"), place
