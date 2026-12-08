@@ -17,12 +17,18 @@
 #define TRAIN_ADAM_EPS   1e-8
 #define TRAIN_ADAM_WD    0.01
 
+// R6.137: room for the longest cause line: two escaped sides (63 bytes of
+// libc and 127 of version each, plus their labels) and the longest branch
+// (portable, quoting all three C-library reasons), with margin. A longer line
+// would end with "..." rather than be cut silently.
+#define TRAIN_PLATFORM_LINE_CAP 1024
+
 typedef struct {
     // R6.137: the C library line beside the verdict (train_record_platform_cause):
     // empty when record and host agree; escaped, so it prints as it is. Printed
     // beside a mismatch (never a gate); on VERIFIED, a stderr note only when the
     // two identities are both known and differ.
-    char  platform_line[384];
+    char  platform_line[TRAIN_PLATFORM_LINE_CAP];
     int   platform_verdict;   // train_platform_verdict
     bool  is_full, want_t3_exact;
     int   want_ctx, want_eot_id, want_resumed_at;

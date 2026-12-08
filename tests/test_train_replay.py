@@ -621,9 +621,18 @@ def test_replay_cause_line_comes_from_the_record_math(runner_bin, fx, tmp_path):
 
 def test_replay_across_the_1_24_0_boundary_is_unchanged(runner_bin, fx, tmp_path):
     """The shipped 1.24.0 binary replays a record written by the new build (same verdict it gives today), and the new build replays a record written by 1.24.0 (it refuses nothing for the missing platform; the mismatch is what a foreign binary gives today, exit 2). Also the records carry build.math and platform: the shipped old binary reads them as unknown keys and VERIFIED/MISMATCH unchanged."""
-    shipped = ROOT.parent / "dispatch" / "release-1.24.0-assets" / "runner-linux-x86_64"
-    if not shipped.exists():
-        pytest.skip("no shipped v1.24.0 binary at " + str(shipped))
+    # The released v1.24.0 binary, from the environment: XR_RELEASE_1_24_0_BIN names it (the
+    # runner-linux-x86_64 asset of the v1.24.0 release). Not a RUNNER_ name, so it never counts
+    # as a switch, and _clean_env keeps it from the binaries this test runs.
+    released = os.environ.get("XR_RELEASE_1_24_0_BIN", "")
+    if not released:
+        pytest.skip("XR_RELEASE_1_24_0_BIN is unset (point it at the released v1.24.0 Linux binary)")
+    shipped = pathlib.Path(released)
+    if not shipped.is_file():
+        pytest.skip(f"XR_RELEASE_1_24_0_BIN names no file: {shipped}")
+    ver = _run_env(shipped, ["--version"], _clean_env())
+    assert ver.returncode == 0 and "1.24.0" in ver.stdout, (
+        f"XR_RELEASE_1_24_0_BIN must be the released v1.24.0 binary; --version says: {ver.stdout.strip()!r}")
     rec = _trained(runner_bin, fx, tmp_path, "cross")[0]
     host_version = json.loads(rec.read_text(encoding="utf-8"))["platform"].get("libc_version", "")
 

@@ -50,7 +50,7 @@ static void check_cause(const char *name, const char *record_json, const char *h
                         const char *want_absent) {
     jv *rec = json_parse(record_json, strlen(record_json));
     assert(rec && rec->type == J_OBJ);
-    char line[384];
+    char line[TRAIN_PLATFORM_LINE_CAP];
     train_platform_verdict got = train_record_platform_cause(rec, host_libc, host_version, line, sizeof line);
     if (got != want || (want_in && !strstr(line, want_in)) || (want_absent && strstr(line, want_absent))) {
         fprintf(stderr, "platform_cause %s: verdict %d (want %d), line \"%s\"\n", name, got, want, line);
@@ -110,7 +110,42 @@ static void check_platform_cause(void) {
     memset(longver, 'v', sizeof longver - 1);
     longver[sizeof longver - 1] = 0;
     snprintf(longrec, sizeof longrec, "{\"platform\":{\"libc\":\"glibc\",\"libc_version\":\"%s\"},\"build\":{\"math\":\"libc\"}}", longver);
-    check_cause("long version", longrec, "glibc", "2.43", TRAIN_PLATFORM_DIFFERS, "recorded glibc vvv", NULL);
+    check_cause("long version", longrec, "glibc", "2.43", TRAIN_PLATFORM_DIFFERS, "vvv..., this host glibc 2.43", NULL);
+
+    // The longest line there is: libc and version past their caps, made of bytes that
+    // escape to four, on both sides, in the portable branch quoting all three reasons.
+    // It fits whole: the branch's last words are there and nothing is cut.
+    char worst_libc[200], worst_ver[400], worst[2400], host_l[200], host_v[400];
+    memset(worst_libc, 0, sizeof worst_libc);
+    memset(worst_ver, 0, sizeof worst_ver);
+    for (size_t i = 0; i < 6 * 30; i += 6) memcpy(worst_libc + i, "\\u0001", 6);
+    for (size_t i = 0; i < 6 * 60; i += 6) memcpy(worst_ver + i, "\\u0002", 6);
+    snprintf(worst, sizeof worst,
+             "{\"platform\":{\"libc\":\"%s\",\"libc_version\":\"%s\"},\"build\":{\"math\":\"portable\"},"
+             "\"determinism_reasons\":[\"%s\",\"%s\",\"%s\"]}",
+             worst_libc, worst_ver, train_record_c_library_reason(TRAIN_CLIB_DPO),
+             train_record_c_library_reason(TRAIN_CLIB_KL_TEACHER), train_record_c_library_reason(TRAIN_CLIB_RECURRENT));
+    memset(host_l, 'h', 120); host_l[120] = 0;
+    memset(host_v, 'w', 300); host_v[300] = 0;
+    check_cause("worst-case length", worst, host_l, host_v, TRAIN_PLATFORM_DIFFERS,
+                "outside pmath.h), so it can still matter", NULL);
+    {   // the caps are marked, and the whole line fits: it ends with the branch's own words
+        jv *r = json_parse(worst, strlen(worst));
+        char l[TRAIN_PLATFORM_LINE_CAP];
+        train_record_platform_cause(r, host_l, host_v, l, sizeof l);
+        assert(strstr(l, "\\x01...") && strstr(l, "\\x02...") && strstr(l, "hhh...") && strstr(l, "www..."));
+        size_t ln = strlen(l);
+        assert(ln < sizeof l - 1 && !strcmp(l + ln - strlen("so it can still matter"), "so it can still matter"));
+        printf("platform_cause worst-case line is %zu bytes of %zu\n", ln, sizeof l);
+        jv_free(r);
+    }
+    // And a line that cannot fit a small buffer ends with "...", never a silent cut.
+    jv *wrec = json_parse(worst, strlen(worst));
+    char small[64];
+    train_record_platform_cause(wrec, "glibc", "2.43", small, sizeof small);
+    assert(strlen(small) == sizeof small - 1 && !strcmp(small + sizeof small - 4, "..."));
+    jv_free(wrec);
+    printf("platform_cause cut line ends with ...: ok\n");
 }
 
 int main(void) {

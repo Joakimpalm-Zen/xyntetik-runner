@@ -107,18 +107,29 @@ static bool platform_known(const char *libc) {
     return libc && *libc && strcmp(libc, "unknown") != 0;
 }
 
-// R6.137: "<label> <libc>[ <version>]" with the libc and version escaped (they
-// may come from the record: a control or line-break byte prints as \xHH).
+// R6.137: s escaped (a control or line-break byte prints as \xHH), at most
+// max bytes of whole escapes; a longer one ends with "..." (never a silent cut).
+static void platform_field(sbuf *line, const char *s, size_t max) {
+    size_t n = s ? strlen(s) : 0;
+    char *full = malloc(4 * n + 1);
+    if (!full) { line->failed = true; return; }
+    envelope_copy_safe(full, 4 * n + 1, s, "");
+    char kept[128];
+    size_t cap = max + 1 < sizeof kept ? max + 1 : sizeof kept;
+    envelope_copy_safe(kept, cap, s, "");
+    sb_lit(line, kept);
+    if (strlen(full) > strlen(kept)) sb_lit(line, "...");
+    free(full);
+}
+
+// R6.137: "<label> <libc>[ <version>]", each escaped and capped (63 and 127 bytes).
 static void platform_side(sbuf *line, const char *label, const char *libc, const char *version) {
-    char safe_libc[64], safe_version[128];
-    envelope_copy_safe(safe_libc, sizeof safe_libc, libc, "");
-    envelope_copy_safe(safe_version, sizeof safe_version, version, "");
     sb_lit(line, label);
     sb_lit(line, " ");
-    sb_lit(line, safe_libc);
-    if (safe_version[0]) {
+    platform_field(line, libc, 63);
+    if (version && *version) {
         sb_lit(line, " ");
-        sb_lit(line, safe_version);
+        platform_field(line, version, 127);
     }
 }
 
@@ -188,7 +199,12 @@ train_platform_verdict train_record_platform_cause(jv *rec, const char *host_lib
         }
     }
     if (line.failed) line.n = 0;   // OOM: keep the line empty rather than truncate silently
-    snprintf(out, cap, "%s", line.s && line.n ? line.s : "");
+    if (cap) {
+        snprintf(out, cap, "%s", line.s && line.n ? line.s : "");
+        // Never a silent cut: a line longer than cap ends with "..." (the
+        // caller's TRAIN_PLATFORM_LINE_CAP holds the longest line there is).
+        if (line.n >= cap && cap > 4) memcpy(out + cap - 4, "...", 4);
+    }
     free(line.s);
     return verdict;
 }
