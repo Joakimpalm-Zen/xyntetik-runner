@@ -4,8 +4,10 @@
 import argparse
 from bisect import bisect_right
 from contextlib import ExitStack
+from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import resource
@@ -19,6 +21,7 @@ from safetensors.torch import save_file
 import torch
 from torch import nn
 import transformers
+from transformers.integrations.moe import ALL_EXPERTS_FUNCTIONS
 from transformers.models.qwen4_moe import modeling_qwen4_moe as qwen
 
 
@@ -27,11 +30,56 @@ TRANSFORMERS_COMMIT = "dbe0f7546e32e2dc3fdc19123b303289908d2e90"
 TRANSFORMERS_WHEEL_SHA256 = "ce1887eb0c67d2d2a9fb7638c3f979a4b0619845ac9343a88a0c3bf7068d3b84"
 
 
+class TensorHashes:
+    """Audit the bytes handed to the publisher, using the original checkpoint keys."""
+
+    def __init__(self):
+        self.bindings = {}
+        self.records = {}
+
+    def bind(self, stored, target, role):
+        if stored in self.bindings:
+            raise ValueError(f"{stored}: mapped to more than one target")
+        self.bindings[stored] = (target, role)
+
+    def record(self, stored, tensor):
+        if stored not in self.records:
+            target, role = self.bindings[stored]
+            raw = tensor.detach().contiguous().reshape(-1).view(torch.uint8).numpy()
+            self.records[stored] = {
+                "target": target,
+                "role": role,
+                "dtype": str(tensor.dtype).removeprefix("torch."),
+                "shape": list(tensor.shape),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }
+
+    def finish(self, checkpoint, out):
+        missing = self.bindings.keys() - self.records.keys()
+        if missing:
+            raise ValueError(f"mapped checkpoint keys were never materialized: {sorted(missing)}")
+        outside = {"vision": [], "mtp": [], "other": []}
+        for key in sorted(checkpoint.keys.keys() - self.bindings.keys()):
+            group = "vision" if key.startswith("model.visual.") else "mtp" if key.startswith("mtp.") else "other"
+            outside[group].append(key)
+        (out / "tensor-hashes.json").write_text(json.dumps({
+            "byte_order": "little",
+            "description": "First materialization per checkpoint key. Engram records represent its full backing shards.",
+            "tensors": self.records,
+            "outside_text_forward": outside,
+        }, indent=2, sort_keys=True) + "\n")
+        if outside["other"]:
+            raise ValueError(f"unexpected keys in the text checkpoint: {outside['other']}")
+
+
 class ShardedEmbedding(nn.Embedding):
     """Keep Engram's checkpoint rows on disk until the publisher selects them."""
 
-    def __init__(self, source, shards, original):
-        super().__init__(original.num_embeddings, original.embedding_dim, device="meta", dtype=torch.float32)
+    def __init__(self, source, shards, original, dtype):
+        if (original.padding_idx is not None or original.max_norm is not None
+                or original.scale_grad_by_freq or original.sparse):
+            raise ValueError("Engram embedding must be a plain lookup")
+        super().__init__(original.num_embeddings, original.embedding_dim, device="meta", dtype=dtype)
         self.source = source
         self.shards = shards
         self.starts = [0]
@@ -49,7 +97,7 @@ class ShardedEmbedding(nn.Embedding):
         if ids and (ids[0] < 0 or ids[-1] >= self.starts[-1]):
             raise IndexError("Engram row outside its checkpoint table")
         # Sorted IDs give one contiguous compact buffer per backing shard.
-        rows = torch.empty((len(ids), self.embedding_dim), dtype=torch.float32)
+        rows = torch.empty((len(ids), self.embedding_dim), dtype=self.weight.dtype)
         begin = 0
         while begin < len(ids):
             shard = bisect_right(self.starts, ids[begin]) - 1
@@ -91,7 +139,7 @@ class Checkpoint:
             return name
         return name.replace("model.", "model.language_model.", 1) if name.startswith("model.") else name
 
-    def embedding(self, name, original):
+    def embedding(self, name, original, dtype, audit):
         stored = self.stored_name(name + ".weight")
         if stored in self.keys:
             shards = [stored]
@@ -104,10 +152,15 @@ class Checkpoint:
             expected = [f"{stem}.shard_{i}.weight" for i in range(len(shards))]
             if not shards or shards != expected:
                 raise ValueError(f"{stem}: missing or non-contiguous Engram shards")
-        return ShardedEmbedding(self, shards, original)
+        table = ShardedEmbedding(self, shards, original, dtype)
+        if audit is not None:
+            for shard in shards:
+                audit.bind(shard, name + ".weight", "engram_backing_shard")
+                audit.record(shard, self.tensor(shard).to(dtype))
+        return table
 
 
-def build_streamed(config, checkpoint):
+def build_streamed(config, checkpoint, dtype=torch.float32, audit=None):
     """Attach weight-residency hooks to the publisher's CPU/eager model."""
     with torch.device("meta"):
         model = qwen.Qwen4MoeForCausalLM(config).eval()
@@ -115,7 +168,9 @@ def build_streamed(config, checkpoint):
     model.model.rotary_emb = qwen.Qwen4MoeTextRotaryEmbedding(config)
     for path, module in list(model.named_modules()):
         if isinstance(module, qwen.Qwen4MoeTextNGramEmbedding):
-            module.ngram_embedding = checkpoint.embedding(path + ".ngram_embedding", module.ngram_embedding)
+            module.ngram_embedding = checkpoint.embedding(
+                path + ".ngram_embedding", module.ngram_embedding, dtype, audit
+            )
 
     def attach(module, parameters):
         def load(_module, _input):
@@ -123,7 +178,10 @@ def build_streamed(config, checkpoint):
                 value = checkpoint.tensor(stored)
                 if value.dtype not in (torch.float32, torch.bfloat16):
                     raise ValueError(f"{stored}: expected BF16 or float32 weights")
-                owner._parameters[name] = nn.Parameter(value.float(), requires_grad=False)
+                value = value.to(dtype)
+                owner._parameters[name] = nn.Parameter(value, requires_grad=False)
+                if audit is not None:
+                    audit.record(stored, owner._parameters[name])
 
         def unload(_module, _input, _output):
             for owner, name, meta, _ in parameters:
@@ -150,14 +208,20 @@ def build_streamed(config, checkpoint):
                 raise ValueError(f"{stored}: missing parameter or mismatched shape")
             scope = direct_readers.get(module, module)
             parameters_by_scope.setdefault(scope, []).append((module, name, value, stored))
+            if audit is not None:
+                audit.bind(stored, key, "parameter")
         for name, value in module.named_buffers(recurse=False):
             if not value.is_meta:
                 continue
-            stored = checkpoint.stored_name(f"{path}.{name}")
+            key = f"{path}.{name}"
+            stored = checkpoint.stored_name(key)
             if stored not in checkpoint.keys:
                 raise ValueError(f"{stored}: missing initialized buffer")
             source = checkpoint.tensor(stored)
-            module._buffers[name] = source.float() if source.is_floating_point() else source
+            module._buffers[name] = source.to(dtype) if source.is_floating_point() else source
+            if audit is not None:
+                audit.bind(stored, key, "buffer")
+                audit.record(stored, module._buffers[name])
     for module, parameters in parameters_by_scope.items():
         attach(module, parameters)
     return model
@@ -167,6 +231,29 @@ def eager_config(config):
     config._attn_implementation = "eager"
     config._experts_implementation = "eager"
     return config
+
+
+def checked_dispatch(model):
+    # Transformers v5.27.0, modeling_qwen4_moe.py:1472 and integrations/moe.py:780.
+    # Query the same registries with the same per-module settings as the publisher.
+    attention = set()
+    experts = set()
+    for module in model.modules():
+        if isinstance(module, qwen.Qwen4MoeTextAttention):
+            name = module.config._attn_implementation
+            selected = qwen.ALL_ATTENTION_FUNCTIONS.get_interface(name, qwen.eager_attention_forward)
+            if name != "eager" or selected is not qwen.eager_attention_forward:
+                raise ValueError(f"attention dispatcher selected {name!r}, expected eager")
+            attention.add(name)
+        if isinstance(module, qwen.Qwen4MoeTextExperts):
+            name = module.config._experts_implementation
+            original = module.forward.__wrapped__
+            if name != "eager" or ALL_EXPERTS_FUNCTIONS.get_interface(name, original) is not original:
+                raise ValueError(f"expert dispatcher selected {name!r}, expected eager")
+            experts.add(name)
+    if attention != {"eager"} or experts != {"eager"}:
+        raise ValueError("expected both eager attention and eager experts in the Qwen4 model")
+    return {"attention": "eager", "experts": "eager"}
 
 
 class Traces:
@@ -180,14 +267,30 @@ class Traces:
         def indexer_hook(handle):
             def record(_module, _inputs, physical):
                 # This reader uses one unpadded sequence. The tail follows the budgeted groups.
-                positions = physical[..., :config.indexer_budget:config.indexer_compress_ratio]
-                groups = torch.where(positions < 0, -1, positions // config.indexer_compress_ratio)
+                ratio = config.indexer_compress_ratio
+                budget = config.indexer_budget
+                if (physical.dtype not in (torch.int32, torch.int64) or physical.ndim != 3
+                        or physical.shape[0] != 1 or physical.shape[-1] != budget + ratio - 1):
+                    raise ValueError("indexer returned an unexpected selection layout")
+                members = physical[..., :budget].unflatten(-1, (budget // ratio, ratio))
+                starts = members[..., 0]
+                valid = starts >= 0
+                successors = starts.unsqueeze(-1) + torch.arange(ratio)
+                expected = torch.where(valid.unsqueeze(-1), successors, -1)
+                if (starts[valid].remainder(ratio) != 0).any() or not torch.equal(members, expected):
+                    raise ValueError("indexer returned an unaligned group or non-consecutive members")
+                groups = torch.where(valid, starts // ratio, -1)
                 write("<i4", handle, groups)
             return record
 
         def router_hook(handle):
-            def record(_module, _inputs, output):
-                write("<i4", handle, output[2])
+            def record(_module, inputs, output):
+                ids = output[2]
+                if (ids.dtype not in (torch.int32, torch.int64)
+                        or ids.shape != (inputs[0].shape[0], config.num_experts_per_tok)
+                        or (ids < 0).any() or (ids >= config.num_experts).any()):
+                    raise ValueError("router returned invalid expert IDs")
+                write("<i4", handle, ids)
             return record
 
         for layer_id, layer in enumerate(model.model.layers):
@@ -207,7 +310,7 @@ def logits_chunks(model, ids, chunk_length):
     for chunk in ids.split(chunk_length, dim=1):
         result = model(input_ids=chunk, cache=cache, use_cache=True)
         cache = result.cache
-        logits = result.logits[0].float()
+        logits = result.logits[0]
         if not logits.isfinite().all():
             raise ValueError("publisher forward returned non-finite logits")
         yield logits
@@ -248,26 +351,38 @@ def run_reference(args):
         raise ValueError("top-k must be between zero and the vocabulary size")
     args.out.mkdir()
     start = time.monotonic()
+    dtype = torch.bfloat16 if args.no_upcast else torch.float32
+    logits_type = "bf16" if args.no_upcast else "f32"
+    audit = TensorHashes() if args.tensor_hashes else None
     with ExitStack() as stack:
         checkpoint = Checkpoint(args.checkpoint, stack)
-        model = build_streamed(config, checkpoint)
+        model = build_streamed(config, checkpoint, dtype, audit)
+        dispatch = checked_dispatch(model)
+        shard_lists = [
+            [{"key": key, "file": checkpoint.keys[key]} for key in module.shards]
+            for module in model.modules()
+            if isinstance(module, ShardedEmbedding)
+        ]
         traces = Traces(model, args.out, stack)
-        full = stack.enter_context((args.out / "logits.f32").open("xb")) if args.full_rows else None
+        full = stack.enter_context((args.out / f"logits.{logits_type}").open("xb")) if args.full_rows else None
         top_ids = stack.enter_context((args.out / "top-ids.i32").open("xb"))
         top_logprobs = stack.enter_context((args.out / "top-logprobs.f32").open("xb"))
         tail_logmass = stack.enter_context((args.out / "tail-logmass.f32").open("xb"))
         for logits in logits_chunks(model, torch.tensor([data]), args.chunk_length):
             if full:
-                full.write(logits.contiguous().numpy().astype("<f4", copy=False).tobytes())
-            logprobs = logits.log_softmax(-1)
+                full.write(logits.contiguous().view(torch.uint8).numpy().tobytes())
+            logprobs = logits.float().log_softmax(-1)
             order = logprobs.argsort(dim=-1, descending=True, stable=True)[:, :args.top_k]
             top = logprobs.gather(-1, order)
             tail = logprobs.scatter_(-1, order, -torch.inf).logsumexp(-1)
             top_ids.write(order.numpy().astype("<i4", copy=False).tobytes())
             top_logprobs.write(top.numpy().astype("<f4", copy=False).tobytes())
             tail_logmass.write(tail.numpy().astype("<f4", copy=False).tobytes())
+        if audit is not None:
+            audit.finish(checkpoint, args.out)
     sidecar = {
         "schema": "xyntetik.qwen4-reference.v1",
+        "checkpoint_repository": args.checkpoint_repo,
         "checkpoint_revision": args.revision,
         "checkpoint_manifest_sha256": args.weight_manifest_sha256,
         "checkpoint_index_sha256": sha256(checkpoint.index),
@@ -282,6 +397,16 @@ def run_reference(args):
         "transformers_commit": TRANSFORMERS_COMMIT,
         "transformers_wheel_sha256": TRANSFORMERS_WHEEL_SHA256,
         "torch_cpu_capability": torch.backends.cpu.get_cpu_capability(),
+        "dispatch_environment": {key: os.environ.get(key) for key in (
+            "ATEN_CPU_CAPABILITY", "ONEDNN_MAX_CPU_ISA", "DNNL_MAX_CPU_ISA",
+            "MKL_ENABLE_INSTRUCTIONS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+        )},
+        "dispatch": dispatch,
+        "model_class": type(model).__name__,
+        "engram_shards": shard_lists,
+        "engram_shard_list_sha256": hashlib.sha256(
+            json.dumps(shard_lists, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest(),
         "argv": sys.argv,
         "threads": args.threads,
         "chunk_length": args.chunk_length,
@@ -292,7 +417,9 @@ def run_reference(args):
         "experts_per_row": config.num_experts_per_tok,
         "trace_layers": traces.layers,
         "byte_order": "little",
-        "engine": "publisher CPU float32 eager",
+        "logits_dtype": str(dtype).removeprefix("torch."),
+        "dtype_mode": "bf16_no_upcast" if args.no_upcast else "float32_from_checkpoint",
+        "engine": f"publisher CPU {dtype} eager",
         "peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024),
         **linux_measurements(),
         "elapsed_seconds": time.monotonic() - start,
@@ -320,6 +447,57 @@ def tiny_config():
     ))
 
 
+def compare_tiny(config, source, root, checkpoint, dtype):
+    direct = qwen.Qwen4MoeForCausalLM(deepcopy(config)).eval().to(dtype)
+    direct.load_state_dict(source.state_dict())
+    direct.model.rotary_emb = qwen.Qwen4MoeTextRotaryEmbedding(direct.config)
+    audit = TensorHashes()
+    streamed = build_streamed(deepcopy(config), checkpoint, dtype, audit)
+    checked_dispatch(direct)
+    checked_dispatch(streamed)
+    ids = torch.tensor([[1, 8, 16, 11, 9, 6, 8, 12, 14, 17, 26, 34, 3, 29, 2, 9, 14]])
+    bits = torch.int16 if dtype == torch.bfloat16 else torch.int32
+    plain_dir = root / "plain"
+    plain_dir.mkdir()
+    with ExitStack() as trace_stack:
+        Traces(direct, plain_dir, trace_stack)
+        plain = direct(input_ids=ids, use_cache=False).logits[0]
+    for size in (ids.size(1), 5):
+        direct_traces = root / f"direct-{size}"
+        streamed_traces = root / f"streamed-{size}"
+        direct_traces.mkdir()
+        streamed_traces.mkdir()
+        with ExitStack() as trace_stack:
+            Traces(direct, direct_traces, trace_stack)
+            Traces(streamed, streamed_traces, trace_stack)
+            expected = torch.cat(list(logits_chunks(direct, ids, size)))
+            actual = torch.cat(list(logits_chunks(streamed, ids, size)))
+        if expected.dtype != dtype or actual.dtype != dtype:
+            raise RuntimeError(f"expected native {dtype} logits")
+        if not torch.equal(expected.view(bits), actual.view(bits)):
+            raise RuntimeError(f"{dtype} row bytes differ at chunk length {size}")
+        for path in direct_traces.iterdir():
+            if path.read_bytes() != (streamed_traces / path.name).read_bytes():
+                raise RuntimeError(f"{dtype} {path.name} differs at chunk length {size}")
+            if path.read_bytes() != (plain_dir / path.name).read_bytes():
+                raise RuntimeError(f"{dtype} stock {path.name} changed under caching at chunk length {size}")
+        if dtype == torch.float32:
+            torch.testing.assert_close(expected, plain, rtol=1e-5, atol=1e-7)
+        else:
+            # A BF16-rounded value has about 0.8% relative spacing.
+            torch.testing.assert_close(expected, plain, rtol=0.008, atol=0.001)
+        groups = config.indexer_budget // config.indexer_compress_ratio
+        reached = ids.size(1) // config.indexer_compress_ratio
+        observed = torch.from_file(str(streamed_traces / "groups-01.i32"),
+                                   size=ids.size(1) * groups, dtype=torch.int32)
+        if reached <= groups or not (observed[-groups:] >= 0).all():
+            raise RuntimeError("tiny fixture did not exercise selection beyond the sparse budget")
+    audit.finish(checkpoint, root)
+    if audit.records.keys() != checkpoint.keys.keys():
+        raise RuntimeError("tiny fixture did not hash every index entry")
+    print(f"tiny Qwen4 {dtype}: bit-identical logits and traces past the sparse budget")
+
+
 @torch.inference_mode()
 def self_test():
     config = tiny_config()
@@ -345,38 +523,18 @@ def self_test():
         save_file({key: value.contiguous().clone() for key, value in state.items()}, root / "trunk.safetensors")
         weight_map.update({key: "trunk.safetensors" for key in state})
         (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
-        direct = qwen.Qwen4MoeForCausalLM(config).eval()
-        direct.load_state_dict(source.state_dict())
-        streamed = build_streamed(config, Checkpoint(root, stack))
-        ids = torch.tensor([[1, 8, 16, 11, 9, 6, 8, 12, 14, 17, 26, 34, 3, 29, 2, 9, 14]])
-        for size in (ids.size(1), 5):
-            direct_traces = root / f"direct-{size}"
-            streamed_traces = root / f"streamed-{size}"
-            direct_traces.mkdir()
-            streamed_traces.mkdir()
-            with ExitStack() as trace_stack:
-                Traces(direct, direct_traces, trace_stack)
-                Traces(streamed, streamed_traces, trace_stack)
-                expected = torch.cat(list(logits_chunks(direct, ids, size)))
-                actual = torch.cat(list(logits_chunks(streamed, ids, size)))
-            if not torch.equal(expected.view(torch.int32), actual.view(torch.int32)):
-                raise RuntimeError(f"float32 row bytes differ at chunk length {size}")
-            for path in direct_traces.iterdir():
-                if path.read_bytes() != (streamed_traces / path.name).read_bytes():
-                    raise RuntimeError(f"{path.name} differs at chunk length {size}")
-            groups = config.indexer_budget // config.indexer_compress_ratio
-            reached = ids.size(1) // config.indexer_compress_ratio
-            observed = torch.from_file(str(streamed_traces / "groups-01.i32"),
-                                       size=ids.size(1) * groups, dtype=torch.int32)
-            if reached <= groups or not (observed[-groups:] >= 0).all():
-                raise RuntimeError("tiny fixture did not exercise selection beyond the sparse budget")
-    print("tiny Qwen4: publisher and mapped reference logits are bit-identical past the sparse budget")
+        checkpoint = Checkpoint(root, stack)
+        for dtype in (torch.float32, torch.bfloat16):
+            output = root / str(dtype).removeprefix("torch.")
+            output.mkdir()
+            compare_tiny(config, source, output, checkpoint, dtype)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--checkpoint-repo", help="published checkpoint repository")
     parser.add_argument("--revision", help="pinned checkpoint revision")
     parser.add_argument("--weight-manifest-sha256", help="SHA-256 of the checkpoint's verified weight manifest")
     parser.add_argument("--tokenizer-revision", help="tokenizer revision if different from the checkpoint")
@@ -387,9 +545,13 @@ def main():
     parser.add_argument("--chunk-length", type=int, default=128)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--full-rows", action="store_true", help="also export dense logits for a comparison")
+    parser.add_argument("--no-upcast", action="store_true", help="run the publisher's BF16 forward for the B3 check")
+    parser.add_argument("--tensor-hashes", action="store_true", help="record first materialization per checkpoint key")
     args = parser.parse_args()
     if transformers.__version__ != TRANSFORMERS_VERSION:
         parser.error(f"requires Transformers {TRANSFORMERS_VERSION}, got {transformers.__version__}")
+    if sys.byteorder != "little":
+        parser.error("the reference file layouts require a little-endian host")
     if not 1 <= args.threads <= 16 or args.chunk_length <= 0:
         parser.error("threads must be 1–16 and chunk-length must be positive")
     torch.set_num_threads(args.threads)
@@ -398,8 +560,9 @@ def main():
     if args.self_test:
         self_test()
     else:
-        if not all((args.checkpoint, args.revision, args.weight_manifest_sha256, args.tokens, args.out)):
-            parser.error("a reference run requires checkpoint, revision, weight manifest, tokens and out")
+        if not all((args.checkpoint, args.checkpoint_repo, args.revision,
+                    args.weight_manifest_sha256, args.tokens, args.out)):
+            parser.error("a reference run requires checkpoint, checkpoint repo, revision, weight manifest, tokens and out")
         if not re.fullmatch(r"[a-f0-9]{64}", args.weight_manifest_sha256):
             parser.error("weight-manifest-sha256 must be a lowercase SHA-256 digest")
         run_reference(args)
