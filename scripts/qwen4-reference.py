@@ -291,10 +291,17 @@ def compared_environment(lock):
     return {"purpose": "compared", "prefix": str(prefix), "lock_sha256": sha256(lock)}
 
 
+def text_trunk(model):
+    if isinstance(model, qwen.Qwen4MoeForConditionalGeneration):
+        return model.model.language_model
+    return model.model
+
+
 class Traces:
     def __init__(self, model, directory, stack):
         self.layers = {"selected-groups": [], "routed-experts": []}
-        config = model.config
+        trunk = text_trunk(model)
+        config = trunk.config
 
         def write(dtype, handle, values):
             handle.write(values.contiguous().numpy().astype(dtype, copy=False).tobytes())
@@ -328,7 +335,7 @@ class Traces:
                 write("<i4", handle, ids)
             return record
 
-        for layer_id, layer in enumerate(model.model.layers):
+        for layer_id, layer in enumerate(trunk.layers):
             router = stack.enter_context((directory / f"experts-{layer_id:02}.i32").open("xb"))
             stack.callback(layer.mlp.gate.register_forward_hook(router_hook(router)).remove)
             self.layers["routed-experts"].append(layer_id)
@@ -491,7 +498,7 @@ def tiny_config():
 
 
 def compare_tiny(config, stock_dir, root, checkpoint, dtype):
-    direct, loading = qwen.Qwen4MoeForCausalLM.from_pretrained(
+    direct, loading = qwen.Qwen4MoeForConditionalGeneration.from_pretrained(
         stock_dir, dtype=dtype, local_files_only=True, attn_implementation="eager",
         experts_implementation="eager", use_kernels=False, output_loading_info=True,
     )
@@ -501,8 +508,9 @@ def compare_tiny(config, stock_dir, root, checkpoint, dtype):
     streamed = build_streamed(deepcopy(config), checkpoint, dtype, audit)
     checked_dispatch(direct)
     checked_dispatch(streamed)
+    stock_rotary = text_trunk(direct).rotary_emb
     for name in ("inv_freq", "original_inv_freq"):
-        plain_buffer = getattr(direct.model.rotary_emb, name)
+        plain_buffer = getattr(stock_rotary, name)
         mapped_buffer = getattr(streamed.model.rotary_emb, name)
         if plain_buffer.dtype != mapped_buffer.dtype or not torch.equal(plain_buffer, mapped_buffer):
             raise RuntimeError(f"mapped {name} differs from the untouched stock {dtype} load")
@@ -527,26 +535,35 @@ def compare_tiny(config, stock_dir, root, checkpoint, dtype):
             raise RuntimeError(f"expected native {dtype} logits")
         if not torch.equal(expected.view(bits), actual.view(bits)):
             raise RuntimeError(f"{dtype} row bytes differ at chunk length {size}")
+        groups = config.indexer_budget // config.indexer_compress_ratio
         for path in direct_traces.iterdir():
-            if path.read_bytes() != (streamed_traces / path.name).read_bytes():
+            cached_trace = path.read_bytes()
+            if cached_trace != (streamed_traces / path.name).read_bytes():
                 raise RuntimeError(f"{dtype} {path.name} differs at chunk length {size}")
-            if path.read_bytes() != (plain_dir / path.name).read_bytes():
-                raise RuntimeError(f"{dtype} stock {path.name} changed under caching at chunk length {size}")
+            plain_trace = (plain_dir / path.name).read_bytes()
+            if cached_trace != plain_trace:
+                # QSA feeds a mask, so stock may rank the same selected group set differently.
+                if path.name.startswith("groups-"):
+                    a = torch.frombuffer(bytearray(cached_trace), dtype=torch.int32).reshape(-1, groups)
+                    b = torch.frombuffer(bytearray(plain_trace), dtype=torch.int32).reshape(-1, groups)
+                    if torch.equal(a.sort().values, b.sort().values):
+                        continue
+                raise RuntimeError(f"{dtype} stock {path.name} membership changed at chunk length {size}")
         if dtype == torch.float32:
             torch.testing.assert_close(expected, plain, rtol=1e-5, atol=1e-7)
         else:
             # A BF16-rounded value has about 0.8% relative spacing.
             torch.testing.assert_close(expected, plain, rtol=0.008, atol=0.001)
-        groups = config.indexer_budget // config.indexer_compress_ratio
         reached = ids.size(1) // config.indexer_compress_ratio
         observed = torch.from_file(str(streamed_traces / "groups-01.i32"),
                                    size=ids.size(1) * groups, dtype=torch.int32)
         if reached <= groups or not (observed[-groups:] >= 0).all():
             raise RuntimeError("tiny fixture did not exercise selection beyond the sparse budget")
     audit.finish(checkpoint, root)
-    if audit.records.keys() != checkpoint.keys.keys():
+    text_keys = {key for key in checkpoint.keys if not key.startswith("model.visual.")}
+    if audit.records.keys() != text_keys:
         raise RuntimeError("tiny fixture did not hash every index entry")
-    print(f"tiny Qwen4 {dtype}: stock rotary {direct.model.rotary_emb.inv_freq.dtype}, "
+    print(f"tiny sharded Qwen4 {dtype}: stock rotary {stock_rotary.inv_freq.dtype}, "
           "bit-identical logits and traces past the sparse budget")
 
 
@@ -554,21 +571,20 @@ def compare_tiny(config, stock_dir, root, checkpoint, dtype):
 def self_test():
     config = tiny_config()
     torch.manual_seed(20261208)
-    source = qwen.Qwen4MoeForCausalLM(config).eval().to(torch.bfloat16)
+    vision = qwen.Qwen4MoeVisionConfig(
+        depth=1, hidden_size=32, intermediate_size=64, num_heads=4,
+        out_hidden_size=32, num_position_embeddings=16,
+    )
+    stock_config = eager_config(qwen.Qwen4MoeConfig(text_config=deepcopy(config), vision_config=vision))
+    source = qwen.Qwen4MoeForConditionalGeneration(stock_config).eval().to(torch.bfloat16)
     state = source.state_dict()
     # Exercise numbered, uneven shards in the real publisher's namespace.
     table_key = next(k for k in state if k.endswith("ngram_embedding.weight"))
     table = state.pop(table_key)
-    table_key = table_key.replace("model.", "model.language_model.", 1)
-    state = {
-        key.replace("model.", "model.language_model.", 1) if key.startswith("model.") else key: value
-        for key, value in state.items()
-    }
     weight_map = {}
     with tempfile.TemporaryDirectory(prefix="qwen4-reference-") as tmp, ExitStack() as stack:
         root = Path(tmp)
-        stock_dir = root / "stock"
-        source.save_pretrained(stock_dir)
+        stock_config.save_pretrained(root)
         for shard, rows in enumerate((table[:27], table[27:])):
             key = table_key.removesuffix(".weight") + f".shard_{shard}.weight"
             file = f"engram-{shard}.safetensors"
@@ -576,12 +592,15 @@ def self_test():
             weight_map[key] = file
         save_file({key: value.contiguous().clone() for key, value in state.items()}, root / "trunk.safetensors")
         weight_map.update({key: "trunk.safetensors" for key in state})
-        (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+        total_size = table.nbytes + sum(value.nbytes for value in state.values())
+        (root / "model.safetensors.index.json").write_text(json.dumps({
+            "metadata": {"total_size": total_size}, "weight_map": weight_map,
+        }))
         checkpoint = Checkpoint(root, stack)
         for dtype in (torch.float32, torch.bfloat16):
             output = root / str(dtype).removeprefix("torch.")
             output.mkdir()
-            compare_tiny(config, stock_dir, output, checkpoint, dtype)
+            compare_tiny(config, root, output, checkpoint, dtype)
 
 
 def main():
