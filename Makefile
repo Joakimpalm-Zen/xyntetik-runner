@@ -4924,6 +4924,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_family_fixtures.py \
     tests/test_fidelity_index.py \
     tests/test_fit_check.py \
+    tests/test_fit_json.py \
     tests/test_fit_matches_load.py \
     tests/test_flint.py \
     tests/test_full_train.py \

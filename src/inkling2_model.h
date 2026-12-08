@@ -41,7 +41,10 @@ bool   model_inkling2_fit(model_t *m, inkling2_fit *f);
 char   model_inkling2_route(const model_t *m);
 // --info fit on an inkling2_loop header (no weights read): what a load at n_ctx and n_batch would hold, by the same
 // parts, against the RAM available now. Prints the report; returns the exit code (0 fits, 1 does not).
-int    model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, const model_params *mp, int n_seq);
+// w: the JSON fit's object (fitjson.h), or NULL for the text report
+struct fj;
+int    model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, const model_params *mp, int n_seq,
+                               struct fj *w);
 // R4.48.8.5: one slot's device bytes (its K/V rings in kind INK2_KV_*, the sliding ones packed, its convolution
 // histories when hist_rows > 0 and, with the step, its post convolutions' copies), each allocation as the driver rounds
 // it: what the CUDA load's fit counts per slot and --info fit prints

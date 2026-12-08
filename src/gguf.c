@@ -481,7 +481,7 @@ static void gguf_bind_scale_companions(gguf_file *g) {
     }
 }
 
-static bool gguf_open_set(gguf_file *g, const char *path, bool header_only);
+static bool gguf_open_set(gguf_file *g, const char *path, bool header_only, gguf_header_error *error);
 
 // The header of the whole model: a file in several parts
 // (<prefix>-00001-of-0000N.gguf) keeps each part's tensors in that part's own
@@ -490,7 +490,11 @@ static bool gguf_open_set(gguf_file *g, const char *path, bool header_only);
 // the loader takes (2026-11-15), and derive's planner had made the same
 // mistake the day before. Every part's header is read, the data of none.
 bool gguf_open_header(gguf_file *g, const char *path) {
-    return gguf_open_set(g, path, true);
+    return gguf_open_set(g, path, true, NULL);
+}
+
+bool gguf_open_header_with_error(gguf_file *g, const char *path, gguf_header_error *error) {
+    return gguf_open_set(g, path, true, error);
 }
 
 static bool split_part_path(char *out, size_t cap, const char *path,
@@ -644,17 +648,21 @@ bool gguf_split_part_path(const char *path, uint32_t i, char *out, size_t cap, u
 }
 
 bool gguf_open(gguf_file *g, const char *path) {
-    return gguf_open_set(g, path, false);
+    return gguf_open_set(g, path, false, NULL);
 }
 
 // One file, or every part of a split set merged into one tensor table.
 // header_only reads no tensor data (gguf_open_one_x): the parts may be
 // partial downloads, each as long as its own header. The scale companions
 // are bound from tensor data, so only a full open binds them.
-static bool gguf_open_set(gguf_file *g, const char *path, bool header_only) {
+static bool gguf_open_set(gguf_file *g, const char *path, bool header_only, gguf_header_error *error) {
     memset(g, 0, sizeof(*g));
+    if (error) *error = (gguf_header_error){0};
     gguf_file probe;
-    if (!gguf_open_one_x(&probe, path, header_only)) return false;
+    if (!gguf_open_one_x(&probe, path, header_only)) {
+        if (error) error->code = GGUF_HEADER_UNREADABLE;
+        return false;
+    }
     uint32_t count = gguf_get_u32(&probe, "split.count", 0);
     if (count <= 1) {
         *g = probe;
@@ -663,9 +671,11 @@ static bool gguf_open_set(gguf_file *g, const char *path, bool header_only) {
     }
     uint32_t current = gguf_get_u32(&probe, "split.no", UINT32_MAX);
     uint32_t expected = gguf_get_u32(&probe, "split.tensors.count", UINT32_MAX);
+    if (error) error->part_count = count;
     if (current >= count || expected == UINT32_MAX || expected > 100000 ||
         count > expected || count > 10000) {
         fprintf(stderr, "error: invalid split GGUF metadata in %s\n", path);
+        if (error) error->code = GGUF_HEADER_INVALID_SPLIT;
         gguf_close(&probe);
         return false;
     }
@@ -674,22 +684,28 @@ static bool gguf_open_set(gguf_file *g, const char *path, bool header_only) {
     if (!split_part_path(first, sizeof first, path, current, count, 0)) {
         fprintf(stderr, "error: split GGUF filename does not follow "
                 "<prefix>-00001-of-%05u.gguf: %s\n", count, path);
+        if (error) error->code = GGUF_HEADER_INVALID_SPLIT;
         gguf_close(&probe);
         return false;
     }
     gguf_close(&probe);
 
     gguf_file *parts = calloc(count, sizeof(*parts));
-    if (!parts) return false;
+    if (!parts) {
+        if (error) error->code = GGUF_HEADER_NO_MEMORY;
+        return false;
+    }
     uint64_t total = 0, mapped = 0;
-    bool ok = true;
+    gguf_header_error failure = { .part_count = count };
     for (uint32_t i = 0; i < count; i++) {
         char part_path[4096] = {0};
         if (!split_part_path(part_path, sizeof part_path, first, 0, count, i) ||
             !gguf_open_one_x(&parts[i], part_path, header_only)) {
             fprintf(stderr, "error: missing or unreadable split GGUF part %u/%u: %s\n",
                     i + 1, count, part_path);
-            ok = false; break;
+            failure.code = GGUF_HEADER_UNREADABLE_PART;
+            failure.part = i + 1;
+            break;
         }
         uint32_t no = gguf_get_u32(&parts[i], "split.no", UINT32_MAX);
         uint32_t nc = gguf_get_u32(&parts[i], "split.count", 0);
@@ -711,7 +727,9 @@ static bool gguf_open_set(gguf_file *g, const char *path, bool header_only) {
             mapped > UINT64_MAX - parts[i].mapped_size) {
             fprintf(stderr, "error: inconsistent split GGUF metadata in %s\n",
                     part_path);
-            ok = false; break;
+            failure.code = GGUF_HEADER_INCONSISTENT_PART;
+            failure.part = i + 1;
+            break;
         }
         // R19.17.1: a part from another set of the same model (another quant split the same way) agrees on every
         // split key; where it states a key the first part states and contradicts it, it is refused by name
@@ -728,19 +746,22 @@ static bool gguf_open_set(gguf_file *g, const char *path, bool header_only) {
             else
                 fprintf(stderr, "error: split GGUF part %u/%u is from another set: %s %s against %s in part 1: %s\n",
                         i + 1, count, kvi->key, vi, v0, part_path);
-            ok = false; break;
+            failure.code = GGUF_HEADER_INCONSISTENT_PART;
+            failure.part = i + 1;
+            break;
         }
         total += parts[i].n_tensors;
         // what the whole part is: its mapping, or under header_only the size
         // its header declares (the same number for a complete file)
         mapped += parts[i].mapped_size;
     }
-    if (ok && total != expected) {
+    if (!failure.code && total != expected) {
         fprintf(stderr, "error: split GGUF declares %u tensors but parts contain %llu\n",
                 expected, (unsigned long long)total);
-        ok = false;
+        failure.code = GGUF_HEADER_INVALID_SPLIT;
     }
-    if (!ok) {
+    if (failure.code) {
+        if (error) *error = failure;
         for (uint32_t i = 0; i < count; i++) gguf_close(&parts[i]);
         free(parts);
         return false;
@@ -751,6 +772,7 @@ static bool gguf_open_set(gguf_file *g, const char *path, bool header_only) {
     size_t *sizes = calloc(count, sizeof(*sizes));
     size_t *doffs = calloc(count, sizeof(*doffs));
     if ((total && !merged) || !maps || !sizes || !doffs) {
+        if (error) error->code = GGUF_HEADER_NO_MEMORY;
         free(merged); free(maps); free(sizes); free(doffs);
         for (uint32_t i = 0; i < count; i++) gguf_close(&parts[i]);
         free(parts);
@@ -788,12 +810,20 @@ static bool gguf_open_set(gguf_file *g, const char *path, bool header_only) {
 
     if (g->n_tensors > 1) {
         const char **names = malloc((size_t)g->n_tensors * sizeof(*names));
-        if (!names) { gguf_close(g); return false; }
+        if (!names) {
+            if (error) error->code = GGUF_HEADER_NO_MEMORY;
+            gguf_close(g);
+            return false;
+        }
         for (uint64_t i = 0; i < g->n_tensors; i++) names[i] = g->tensors[i].name;
         const char *d = first_duplicate_inplace(names, g->n_tensors);
         if (d) fprintf(stderr, "error: duplicate tensor name across split GGUF parts: '%s'\n", d);
         free(names);
-        if (d) { gguf_close(g); return false; }
+        if (d) {
+            if (error) error->code = GGUF_HEADER_INVALID_SPLIT;
+            gguf_close(g);
+            return false;
+        }
     }
     if (!header_only) gguf_bind_scale_companions(g);
     return true;

@@ -52,7 +52,7 @@ SOURCE_RULES = [
     ("runtime", {"server", "server_int", "http", "api", "api_anthropic", "api_responses",
                  "schema", "schema_int", "schema_tools", "jsre", "jsonmode", "sample", "template",
                  "template_inkling", "registry", "session", "respstore", "kvsnap", "decide", "clef",
-                 "vramreg", "hfhub", "model_roster"}),
+                 "vramreg", "hfhub", "model_roster", "fitjson"}),
     ("substrate", {"gguf", "tokenizer", "unicode_classes", "unicode_nfc", "npy", "json",
                    "compat", "arch", "pe_buildid"}),
     ("production", {"quantize", "derive", "ref_logits", "dpo", "tdn_args", "train_lr"}),
@@ -73,7 +73,7 @@ CLI_RULES = {
         "--fork-seed", "--suspend-after", "--kv-snapshots", "--kv-snapshots-auto", "--reserve",
         "--wait-for-vram",
         "--vram-priority", "--yield-on-request", "--parent-pid", "--memory", "--ram-share",
-        "--roster", "--sizes-only", "--doctor-include-text",
+        "--roster", "--sizes-only", "--doctor-include-text", "--fit", "--format",
         "runner recommend", "runner cached",
     },
     "execution": {
@@ -131,7 +131,7 @@ ENV_NAME_RULES = [
 
 RECORD_RULES = {
     "runtime": {"session", "kv_snapshot", "cached", "decision", "doctor", "model-tiers",
-                "score"},
+                "score", "fit"},
     "production": {"train", "merge", "quant", "derive", "eval", "context-surgery",
                    "gold-logits", "ref-logits"},
     "proof": {"transcript", "verify", "bundle", "envelope", "evidence-pack", "signkey",

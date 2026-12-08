@@ -1,5 +1,6 @@
 // R4.48.6: Inkling 2 Mini on Runner's normal path (see inkling2_model.h).
 #include "inkling2_model.h"
+#include "fitjson.h"
 #include "inkling2.h"
 #include "inkling2_ecache.h"
 #include "inkling2_gguf.h"
@@ -1982,13 +1983,166 @@ static const char *placed_words(char p) {
     return p == 'W' ? "every weight on the device" : p == 'M' ? "the expert stacks on the host (--cpu-moe)" : "the CPU";
 }
 
-int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, const model_params *mp, int n_seq) {
+// ---- the JSON fit (R10.32; MANUAL "Fit check as JSON") ----
+// The figures the text report prints, kept for the JSON object, which is
+// written from them and not recomputed.
+typedef struct {
+    char route;
+    int n_app, n_batch, n_sliding, window, kind;
+    uint64_t mapped, dense, small, cache, ec, logits, total, avail;
+    const char *kv_note;   // kv_kind_pick's sentence, "" for none
+    bool ring_note;        // --kv-ring off, which this engine does not honour
+} ink2_json_host;
+
+static const char *kv_kind_code(int kind) {
+    return kind == INK2_KV_Q8 ? "q8" : kind == INK2_KV_RT ? "f32_round_trip" : "f32";
+}
+
+static void ink2_json_head(fj *w, gguf_file *g, const ink2_shape *s, int n_ctx_want, int n_ctx, int train,
+                           int slots, const ink2_json_host *h) {
+    fj_obj(w, "model");
+    fj_str(w, "architecture", "inkling2_loop");
+    fj_i64(w, "layers", s->n_block);
+    fj_i64(w, "experts", s->n_expert);
+    fj_i64(w, "experts_used", s->n_used);
+    fj_bool(w, "sparse", s->n_used < s->n_expert);
+    fj_i64(w, "nextn_blocks_declared", 0);
+    fj_bool(w, "nextn_blocks_charged", false);
+    const uint32_t parts = gguf_get_u32(g, "split.count", 0);
+    fj_u64(w, "split_parts", parts > 1 ? parts : 1);
+    fj_end(w);
+    fj_obj(w, "context");
+    fj_i64_or_null(w, "requested", n_ctx_want > 0, n_ctx_want);
+    fj_i64(w, "effective", n_ctx);
+    fj_i64(w, "trained", train);
+    fj_null(w, "cap");
+    fj_end(w);
+    fj_obj(w, "estimate");
+    fj_u64(w, "weights_bytes", h->mapped);
+    fj_null(w, "hot_set_bytes");
+    fj_null(w, "row_gathered_bytes");
+    fj_u64(w, "slots", (uint64_t)slots);
+    fj_obj(w, "kv_flat_bytes");
+    fj_u64(w, kv_kind_code(h->kind), h->cache);
+    fj_end(w);
+    fj_end(w);
+    fj_obj(w, "machine");
+    fj_u64_or_null(w, "available_ram_bytes", h->avail > 0, h->avail);
+    fj_null(w, "gpu");
+    fj_end(w);
+    fj_arr(w, "gates");
+    fj_end_arr(w);
+}
+
+// the rest: the breakdown, the host plan, the device plan when one was made
+// (t; dev_code alone for a plan that could not be sized), the verdict of the
+// plan the load takes, and the notes (nodev_code: why there is no device plan)
+static void ink2_json_tail(fj *w, const ink2_json_host *h, const ink2_dev_terms *t, const char *dev_code,
+                           const char *nodev_code, const char *nodev_msg_or_kv) {
+    const bool sized = h->avail > 0;
+    const char *host_code = !sized ? "unknown" : h->total <= h->avail ? "fits" : "does_not_fit";
+    const bool dev = t || dev_code;
+    const char *dev_kv = t ? nodev_msg_or_kv : NULL;
+    fj_obj(w, "detail");
+    fj_obj(w, "inkling2_loop");
+    fj_i64(w, "applications", h->n_app);
+    fj_str(w, "route", h->route == 'F' ? "fast" : "reference");
+    fj_i64(w, "batch", h->n_batch);
+    fj_u64(w, "mapped_bytes", h->mapped);
+    fj_u64_or_null(w, "dense_f32_bytes", h->route == 'R', h->dense);
+    fj_u64(w, "small_f32_bytes", h->small);
+    fj_u64(w, "cache_bytes", h->cache);
+    fj_str(w, "cache_kv_format", kv_kind_code(h->kind));
+    fj_i64(w, "sliding_applications", h->n_sliding);
+    fj_i64(w, "window", h->window);
+    fj_u64_or_null(w, "expert_cache_bytes", h->route == 'R', h->ec);
+    fj_u64(w, "logits_bytes", h->logits);
+    fj_u64(w, "total_bytes", h->total);
+    if (!t) {
+        fj_null(w, "device");
+    } else {
+        const size_t rest = t->reserved + t->small + t->slots + t->kept + t->prompt_b;
+        fj_obj(w, "device");
+        fj_str(w, "placed", t->placed == 'W' ? "all_weights" : t->placed == 'M' ? "experts_on_host" : "cpu");
+        fj_u64(w, "device_weight_bytes", t->weights);
+        fj_u64(w, "host_weight_bytes", t->host_b);
+        fj_i64(w, "host_tensors", t->host_n);
+        fj_u64(w, "ladder_bytes", t->lad_b);
+        fj_i64(w, "ladder_stacks", t->lad_n);
+        fj_u64(w, "buffer_bytes", t->reserved);
+        fj_u64(w, "small_bytes", t->small);
+        fj_u64(w, "prompt_bytes", t->prompt_b);
+        fj_u64(w, "slot_bytes", t->slots);
+        fj_u64(w, "kept_bytes", t->kept);
+        fj_u64(w, "reserve_bytes", t->reserve_b);
+        fj_u64(w, "non_weight_bytes", rest);
+        fj_u64(w, "free_bytes", t->free_b);
+        fj_u64(w, "total_bytes", t->total_b);
+        fj_end(w);
+    }
+    fj_end(w);
+    fj_end(w);
+
+    fj_obj(w, "plans");
+    fj_obj(w, "host");
+    fj_str(w, "code", host_code);
+    fj_str(w, "kv_format", kv_kind_code(h->kind));
+    fj_u64(w, "required_host_bytes", h->total);
+    fj_u64_or_null(w, "available_host_bytes", sized, h->avail);
+    fj_i64_or_null(w, "spare_host_bytes", sized, fj_spare(h->avail, h->total));
+    fj_end(w);
+    if (!dev) {
+        fj_null(w, "device");
+    } else {
+        fj_obj(w, "device");
+        fj_str(w, "code", t ? dev_code : "unknown");
+        fj_str(w, "kv_format", dev_kv);
+        fj_null(w, "required_host_bytes");
+        fj_null(w, "available_host_bytes");
+        fj_null(w, "spare_host_bytes");
+        if (!t) {
+            fj_null(w, "placement");
+        } else {
+            fj_obj(w, "placement");
+            fj_str(w, "backend", "cuda");
+            fj_null(w, "device");
+            fj_u64(w, "budget_bytes", t->total_b);
+            fj_null(w, "scratch_and_headroom_bytes");
+            fj_null(w, "headroom_bytes");
+            fj_null(w, "per_kv_format");
+            fj_null(w, "full_offload_kv_format");
+            fj_str(w, "experts_on_host", t->placed == 'M' ? "cpu_moe" : NULL);
+            fj_end(w);
+        }
+        fj_end(w);
+    }
+    fj_end(w);
+
+    fj_obj(w, "verdict");
+    fj_str(w, "code", dev ? (t ? dev_code : "unknown") : host_code);
+    fj_str(w, "plan", dev ? "device" : "host");
+    fj_str(w, "kv_format", dev ? dev_kv : kv_kind_code(h->kind));
+    fj_i64_or_null(w, "spare_bytes", !dev && sized, fj_spare(h->avail, h->total));
+    fj_end(w);
+
+    fj_arr(w, "notes");
+    if (!sized) fj_note(w, "available_ram_unknown", "available RAM could not be read, so this is sizes only");
+    if (h->kv_note && h->kv_note[0]) fj_note(w, "kv_format_fallback", h->kv_note);
+    if (h->ring_note) fj_note(w, "kv_ring_always", RING_NOTE);
+    if (nodev_code) fj_note(w, nodev_code, nodev_msg_or_kv);
+    fj_end_arr(w);
+}
+
+#define TXT(...) do { if (!w) printf(__VA_ARGS__); } while (0)
+int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, const model_params *mp, int n_seq,
+                             fj *w) {
     int n_batch = mp->n_batch;
     const int slots = n_seq > 1 ? n_seq : 1;
     ink2_shape s;
     char why[512] = { 0 };
     if (ink2g_shape(g, &s, why, sizeof why)) {
-        printf("fit: %s\n  verdict       WILL NOT LOAD: %s\n", path, why);
+        if (w) fj_refusal(w, "will_not_load", "loader_refuses", why, 0, 0);
+        TXT("fit: %s\n  verdict       WILL NOT LOAD: %s\n", path, why);
         return 1;
     }
     int train = (int)gguf_get_u32(g, "inkling2_loop.context_length", 4096);
@@ -1998,7 +2152,8 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     // its unpadded rows
     const char route = route_of_env();
     if (!route) {
-        printf("fit: %s\n  verdict       WILL NOT LOAD: RUNNER_INKLING2_ROUTE takes \"fast\" or \"reference\"\n", path);
+        if (w) fj_refusal(w, "will_not_load", "invalid_setting", "RUNNER_INKLING2_ROUTE takes \"fast\" or \"reference\"", 0, 0);
+        TXT("fit: %s\n  verdict       WILL NOT LOAD: RUNNER_INKLING2_ROUTE takes \"fast\" or \"reference\"\n", path);
         return 1;
     }
     uint64_t dense = 0, small = 0;   // the matrices' float32 (the reference route), the small tensors' (both)
@@ -2024,44 +2179,62 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     if (!mapped) for (uint64_t i = 0; i < g->n_tensors; i++) mapped += g->tensors[i].nbytes;
     uint64_t total = dense + small + cache + ec + logits + mapped;
     uint64_t avail = plat_ram_available_bytes();
-    printf("fit: %s\n", path);
-    printf("  arch          inkling2_loop, %d layers, %d applications, %d experts (%d used)\n",
+    // R10.32: the JSON fit's figures are these, the text's own
+    const ink2_json_host jh = {
+        .route = route, .n_app = s.n_app, .n_batch = n_batch, .n_sliding = n_sliding, .window = s.window,
+        .kind = kind, .mapped = mapped, .dense = dense, .small = small, .cache = cache, .ec = ec, .logits = logits,
+        .total = total, .avail = avail, .kv_note = note, .ring_note = mp->kv_ring == KV_RING_OFF,
+    };
+    if (w) ink2_json_head(w, g, &s, n_ctx_want, n_ctx, train, slots, &jh);
+    TXT("fit: %s\n", path);
+    TXT("  arch          inkling2_loop, %d layers, %d applications, %d experts (%d used)\n",
            s.n_block, s.n_app, s.n_expert, s.n_used);
-    printf("  route         %s\n", route_words(route));
-    printf("  context       %d (trained %d), batch %d\n", n_ctx, train, n_batch);
-    printf("  file mapped   %.2f GiB (%s)\n", mapped / 1073741824.0,
+    TXT("  route         %s\n", route_words(route));
+    TXT("  context       %d (trained %d), batch %d\n", n_ctx, train, n_batch);
+    TXT("  file mapped   %.2f GiB (%s)\n", mapped / 1073741824.0,
            route == 'F' ? "every weight is read from it" : "the experts are read from it");
-    if (route == 'R') printf("  dense f32     %.2f GiB (the matrices, decoded once)\n", dense / 1073741824.0);
-    printf("  small f32     %.3f GiB (norms, convolution taps, queries, scales, the router; decoded once)\n",
+    if (route == 'R') TXT("  dense f32     %.2f GiB (the matrices, decoded once)\n", dense / 1073741824.0);
+    TXT("  small f32     %.3f GiB (norms, convolution taps, queries, scales, the router; decoded once)\n",
            small / 1073741824.0);
-    printf("  cache         %.2f GiB (%llu bytes; K/V %s per application, the %d sliding ones for window %d + batch; "
+    TXT("  cache         %.2f GiB (%llu bytes; K/V %s per application, the %d sliding ones for window %d + batch; "
            "convolutions%s)\n", cache / 1073741824.0, (unsigned long long)cache, kv_kind_name(kind), n_sliding, s.window,
            slots > 1 ? "; every slot's" : "");
-    if (slots > 1) printf("  slots         %d, each its own cache\n", slots);
-    if (note[0]) printf("  note          %s\n", note);
-    if (mp->kv_ring == KV_RING_OFF) printf("  note          %s\n", RING_NOTE);
-    if (route == 'R') printf("  expert cache  up to %.2f GiB (the budget, RUNNER_INKLING2_EXPERT_CACHE)\n", ec / 1073741824.0);
-    printf("  logits        %.2f GiB\n", logits / 1073741824.0);
-    printf("  total         %.2f GiB of RAM (%.2f GB)\n", total / 1073741824.0, total / 1e9);
+    if (slots > 1) TXT("  slots         %d, each its own cache\n", slots);
+    if (note[0]) TXT("  note          %s\n", note);
+    if (mp->kv_ring == KV_RING_OFF) TXT("  note          %s\n", RING_NOTE);
+    if (route == 'R') TXT("  expert cache  up to %.2f GiB (the budget, RUNNER_INKLING2_EXPERT_CACHE)\n", ec / 1073741824.0);
+    TXT("  logits        %.2f GiB\n", logits / 1073741824.0);
+    TXT("  total         %.2f GiB of RAM (%.2f GB)\n", total / 1073741824.0, total / 1e9);
     if (avail)
-        printf("  verdict       %s (%.2f GiB available)\n", total <= avail ? "FITS" : "DOES NOT FIT", avail / 1073741824.0);
+        TXT("  verdict       %s (%.2f GiB available)\n", total <= avail ? "FITS" : "DOES NOT FIT", avail / 1073741824.0);
     else
-        printf("  verdict       unknown (available RAM unreadable)\n");
+        TXT("  verdict       unknown (available RAM unreadable)\n");
     // R4.48.8.5: the CUDA route, as its load would place it (a dry run of share_place), with every term the load
     // checks; the non-weight line is everything on the device but the weights
     const char *on = getenv("RUNNER_INKLING2_CUDA");
     if (mp->gpu_mode == GPU_OFF || !on || strcmp(on, "1")) {
-        if (mp->gpu_mode != GPU_OFF) printf("  device        the CPU (RUNNER_INKLING2_CUDA=1 opts the fast route into CUDA)\n");
+        if (mp->gpu_mode != GPU_OFF) TXT("  device        the CPU (RUNNER_INKLING2_CUDA=1 opts the fast route into CUDA)\n");
+        if (w) ink2_json_tail(w, &jh, NULL, NULL, mp->gpu_mode != GPU_OFF ? "device_not_requested" : NULL,
+                              "RUNNER_INKLING2_CUDA=1 opts the fast route into CUDA");
         return avail && total > avail ? 1 : 0;
     }
-    if (route != 'F') { printf("  device        the CPU (the CUDA route takes the fast route's rows only)\n"); return 0; }
+    if (route != 'F') {
+        TXT("  device        the CPU (the CUDA route takes the fast route's rows only)\n");
+        if (w) ink2_json_tail(w, &jh, NULL, NULL, "device_route_cpu_only", "the CUDA route takes the fast route's rows only");
+        return 0;
+    }
     ink2_dev_terms t;
     char dwhy[512] = "";
     if (!fit_device(path, n_ctx, n_batch, slots, mp, kind, &t, dwhy, sizeof dwhy)) {
-        printf("  device        unknown: %s\n", dwhy);
+        TXT("  device        unknown: %s\n", dwhy);
+        if (w) ink2_json_tail(w, &jh, NULL, "unknown", "device_unknown", dwhy);
         return 1;
     }
-    if (t.placed == 'C' && !t.total_b) { printf("  device        the CPU: %s\n", dwhy); return 0; }
+    if (t.placed == 'C' && !t.total_b) {
+        TXT("  device        the CPU: %s\n", dwhy);
+        if (w) ink2_json_tail(w, &jh, NULL, NULL, "runs_on_cpu", dwhy);
+        return 0;
+    }
     const size_t rest = t.reserved + t.small + t.slots + t.kept + t.prompt_b;
     char tl[200] = "";
     type_list(t.host_types, tl, sizeof tl);
@@ -2075,55 +2248,56 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
         char hn[256] = "", ln[160] = "";   // hn holds tl (up to 199 bytes) and its 46 bytes of words
         if (t.host_n > 0) snprintf(hn, sizeof hn, "; %d tensors (types %s) run on the host", t.host_n, tl);
         if (t.lad_n > 0) snprintf(ln, sizeof ln, "; %d expert stacks on the host by the ladder", t.lad_n);
-        printf("  device        CUDA route: %s%zu of %zu %s bytes on the device%s%s\n",
+        TXT("  device        CUDA route: %s%zu of %zu %s bytes on the device%s%s\n",
                t.placed == 'M' ? "the expert stacks on the host (--cpu-moe); of the other product weights, " : "",
                t.dev_raw, t.dev_raw + t.host_b + t.lad_b, t.placed == 'M' ? "weight" : "product weight", hn, ln);
     } else {
-        printf("  device        CUDA route: %s%s%s\n", placed_words(t.placed), t.placed == 'C' ? ": " : "", t.placed == 'C' ? dwhy : "");
+        TXT("  device        CUDA route: %s%s%s\n", placed_words(t.placed), t.placed == 'C' ? ": " : "", t.placed == 'C' ? dwhy : "");
     }
-    printf("  dev weights   %.2f GiB (%zu bytes, as the driver allocates them)\n", t.weights / 1073741824.0, t.weights);
+    TXT("  dev weights   %.2f GiB (%zu bytes, as the driver allocates them)\n", t.weights / 1073741824.0, t.weights);
     if (t.placed != 'C' && t.host_n > 0 && t.host_scaled > 0)
-        printf("  host weights  %.2f GiB (%zu bytes: %d tensors the CUDA products do not run (%s): %d for their type, %d "
+        TXT("  host weights  %.2f GiB (%zu bytes: %d tensors the CUDA products do not run (%s): %d for their type, %d "
                "for a per-expert factor, which the device applies on NVFP4 stacks only; their products run on the "
                "CPU)\n", t.host_b / 1073741824.0, t.host_b, t.host_n, tl, t.host_n - t.host_scaled, t.host_scaled);
     else if (t.placed != 'C' && t.host_n > 0)
-        printf("  host weights  %.2f GiB (%zu bytes: %d tensors whose types the CUDA products do not run (%s); their "
+        TXT("  host weights  %.2f GiB (%zu bytes: %d tensors whose types the CUDA products do not run (%s); their "
                "products run on the CPU)\n", t.host_b / 1073741824.0, t.host_b, t.host_n, tl);
     if (t.placed != 'C' && t.lad_n > 0)   // R4.48.59: why, which rule, and what would bring them back
-        printf("  ladder        %.2f GiB (%zu bytes: %d expert stacks left on the host because every weight on the "
+        TXT("  ladder        %.2f GiB (%zu bytes: %d expert stacks left on the host because every weight on the "
                "device is %zu bytes (%.0f MiB) short; the ladder leaves the stacks outside the loop first, the larger "
                "first, one at a time until the rest fits; a smaller context (-c) or chunk (-b) that frees as much puts "
                "every weight on the device)\n", t.lad_b / 1073741824.0, t.lad_b, t.lad_n, t.lad_short,
                t.lad_short / 1048576.0);
-    printf("  dev buffers   %.2f GiB (%zu bytes: the products', experts', attention's, block's and message step's "
+    TXT("  dev buffers   %.2f GiB (%zu bytes: the products', experts', attention's, block's and message step's "
            "reservations at a chunk of %zu)\n",
            t.reserved / 1073741824.0, t.reserved, (size_t)n_batch);
-    printf("  dev small     %.2f GiB (%zu bytes: the attention's small tensors%s)\n", t.small / 1073741824.0, t.small,
+    TXT("  dev small     %.2f GiB (%zu bytes: the attention's small tensors%s)\n", t.small / 1073741824.0, t.small,
            t.step_b > 0 ? " and the resident step's" : "");
     // R4.48.47 stage A (condition 1): the resident prompt's program, at the width the fit chose, or why it is off
     if (t.prompt_T > 0)
-        printf("  dev prompt    %.2f GiB (%zu bytes: the resident prompt's program at T %d; its other rows in the "
+        TXT("  dev prompt    %.2f GiB (%zu bytes: the resident prompt's program at T %d; its other rows in the "
                "buffers above)\n", t.prompt_b / 1073741824.0, t.prompt_b, t.prompt_T);
     else
-        printf("  dev prompt    none (%s): the prompt keeps today's route\n", t.prompt_why ? t.prompt_why : "no placement");
-    printf("  dev slots     %.2f GiB (%zu bytes: %d %s K/V rings in %s and histories)\n", t.slots / 1073741824.0,
+        TXT("  dev prompt    none (%s): the prompt keeps today's route\n", t.prompt_why ? t.prompt_why : "no placement");
+    TXT("  dev slots     %.2f GiB (%zu bytes: %d %s K/V rings in %s and histories)\n", t.slots / 1073741824.0,
            t.slots, slots, inkling2_slots_possessive(slots), kv_kind_name(kind));
-    printf("  dev kept      %.2f GiB (%zu bytes)\n", t.kept / 1073741824.0, t.kept);
+    TXT("  dev kept      %.2f GiB (%zu bytes)\n", t.kept / 1073741824.0, t.kept);
     if (t.reserve_pct > 0)
-        printf("  dev reserve   %.2f GiB (%zu bytes: --reserve vram=%d, %d%% of the device's %zu bytes; the placement, its "
+        TXT("  dev reserve   %.2f GiB (%zu bytes: --reserve vram=%d, %d%% of the device's %zu bytes; the placement, its "
                "buffers included, stays within it)\n", t.reserve_b / 1073741824.0, t.reserve_b, t.reserve_pct, t.reserve_pct,
                t.total_b);
-    printf("  non-weight    %.2f GiB (%zu bytes: everything above but the weights)\n", rest / 1073741824.0, rest);
+    TXT("  non-weight    %.2f GiB (%zu bytes: everything above but the weights)\n", rest / 1073741824.0, rest);
     if (t.whole) {
         const size_t wrest = t.w_reserved + t.w_small + t.w_slots + t.kept;
-        printf("  whole         %.2f GiB of weights (%zu bytes) and %.2f GiB besides them (non-weight %zu bytes): %s, %s\n",
+        TXT("  whole         %.2f GiB of weights (%zu bytes) and %.2f GiB besides them (non-weight %zu bytes): %s, %s\n",
                t.w_weights / 1073741824.0, t.w_weights, wrest / 1073741824.0, wrest,
                t.w_host_n > 0 ? "every weight the CUDA products run on the device" : "every weight on the device",
                t.placed == 'W' && !t.lad_n ? "the placement above" : "what a device holding it would need");
     }
-    printf("  dev free      %.2f GiB of %.2f GiB (after the context, the module and the buffers%s)\n",
+    TXT("  dev free      %.2f GiB of %.2f GiB (after the context, the module and the buffers%s)\n",
            t.free_b / 1073741824.0, t.total_b / 1073741824.0, t.reserve_pct > 0 ? "; at most the reserve less the buffers" : "");
     const char *dv = t.placed == 'W' ? "FITS" : "DOES NOT FIT";
+    int dv_kind = kind;   // the cache the device verdict names
     // the generic vocabulary: FITS WITH --kv q8 when the f32 cache leaves the weights off the device and q8 does not
     model_params alt = *mp;
     char anote[256];
@@ -2137,7 +2311,8 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
             // R4.48.59: the other cache's fit counts only when every weight goes up (a ladder's partial placement is 'W')
             const bool tw = t.placed == 'W' && !t.lad_n, aw = ta.placed == 'W' && !ta.lad_n;
             if (kind == INK2_KV_Q8 && tw) dv = aw ? "FITS" : "FITS WITH --kv q8";
-            if (kind == INK2_KV_F32 && !tw && aw) dv = "FITS WITH --kv q8";
+            if (kind == INK2_KV_Q8 && tw && aw) dv_kind = akind;
+            if (kind == INK2_KV_F32 && !tw && aw) { dv = "FITS WITH --kv q8"; dv_kind = akind; }
         }
     }
     // R4.48.37: a fit with weights left on the host says so; the verdict's first word is the generic vocabulary's
@@ -2151,9 +2326,12 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
         const size_t o = strlen(dvx);
         snprintf(dvx + o, sizeof dvx - o, "; %d expert stacks on the host by the ladder", t.lad_n);
     }
-    printf("  dev verdict   %s%s\n", dv, dvx);
+    TXT("  dev verdict   %s%s\n", dv, dvx);
+    if (w) ink2_json_tail(w, &jh, &t, !strcmp(dv, "FITS") ? "fits" : strcmp(dv, "DOES NOT FIT") ? "fits_with_kv" : "does_not_fit",
+                          NULL, dv_kind == INK2_KV_Q8 ? "q8" : dv_kind == INK2_KV_RT ? "f32_round_trip" : "f32");
     return (avail && total > avail) || t.placed == 'C' || (t.placed == 'M' && !mp->cpu_moe) ? 1 : 0;
 }
+#undef TXT
 
 char model_inkling2_route(const model_t *m) {
     const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;

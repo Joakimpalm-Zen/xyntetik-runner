@@ -1756,6 +1756,7 @@ typedef struct {
     // file's to choose. See meta_printable() in model.c.
     char     arch[32];
     int      n_layer, n_ctx, train_ctx, n_expert, n_expert_used;
+    int      ctx_cap;
     // R3.45: n_layer is the trunk, as the loader counts it; n_mtp the
     // declared NextN/MTP blocks past it (nextn_predict_layers), charged
     // only when `mtp` (--mtp) would bind them
@@ -1812,6 +1813,17 @@ typedef struct {
 
 enum { FIT_KV_F16 = 0, FIT_KV_Q8, FIT_KV_K8V4, FIT_KV_FP4 };
 
+typedef enum {
+    FIT_UNKNOWN, FIT_FITS, FIT_FITS_WITH_KV, FIT_PAGES,
+} model_fit_verdict_code;
+
+typedef struct {
+    model_fit_verdict_code code;
+    int      kv_format;       // selected format or the least costly attempt, -1 if unknown
+    uint64_t required_bytes;  // host RAM needed for that placement
+    uint64_t budget_bytes;    // available host RAM, 0 when unknown
+} model_fit_decision;
+
 // Bytes of the allocated KV a run can ever read back, and how many layers
 // slide. Equal to the allocation on a model with no sliding layers; strictly
 // smaller when a window is shorter than the context. See model.c.
@@ -1826,7 +1838,8 @@ gpu_layer_charge model_cuda_layer_charge(gguf_file *g, int layer, bool host_expe
 bool        model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, model_fit *out);
 // RUNNER_DEBUG_VRAM: the fit's geometry line, the shape of a load's own
 void        model_fit_print_geometry(gguf_file *g, const model_fit *f);
-const char *model_fit_verdict(const model_fit *f);
+model_fit_decision model_fit_decide(const model_fit *f, bool device);
+const char *model_fit_verdict_text(model_fit_decision decision);
 // R3.63: the first cache format (FIT_KV_Q8..FIT_KV_FP4, the report's order)
 // that puts every layer on the device when the default f16 cache leaves
 // some on the CPU; -1 when f16 already holds them all, when no format

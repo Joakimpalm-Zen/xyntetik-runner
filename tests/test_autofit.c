@@ -260,6 +260,12 @@ static void test_fit_full_offload(const char *fixture) {
 // 1.0.0 clean-setup run on an RTX 3070: granite-4.2-8b Q4_K_M at 16k, served
 // with 35 of 40 layers on the card, was told PAGES because the verdict
 // added every weight and every KV row to the RAM bill.
+
+// the text report's verdict words, from the shared decision (R10.32): the plan
+// the fit takes, the device split when there is one
+static const char *fit_verdict(const model_fit *f) {
+    return model_fit_verdict_text(model_fit_decide(f, f->gpu));
+}
 static void test_fit_gpu(const char *fixture) {
     gguf_file g;
     if (!fixture || !gguf_open_header(&g, fixture)) {
@@ -286,7 +292,7 @@ static void test_fit_gpu(const char *fixture) {
        "fit gpu: tiny budget bills the whole file and cache to RAM");
     f.available = base.weights + base.kv_f16;
     model_fit r = base; r.available = f.available;
-    ck(!strcmp(model_fit_verdict(&f), model_fit_verdict(&r)),
+    ck(!strcmp(fit_verdict(&f), fit_verdict(&r)),
        "fit gpu: no offload, same verdict as RAM-only");
 
     // --gpu-layers caps the split like the loader's override.
@@ -301,11 +307,11 @@ static void test_fit_gpu(const char *fixture) {
     f.available = f.host_need[FIT_KV_F16];
     r = base; r.available = f.available;
     ck(f.available < base.hot + base.kv_fp4, "fit gpu: the case is real (RAM-only short)");
-    ck(!strcmp(model_fit_verdict(&r), "PAGES"), "fit gpu: RAM-only verdict pages");
-    ck(!strcmp(model_fit_verdict(&f), "FITS"), "fit gpu: offloaded verdict fits");
+    ck(!strcmp(fit_verdict(&r), "PAGES"), "fit gpu: RAM-only verdict pages");
+    ck(!strcmp(fit_verdict(&f), "FITS"), "fit gpu: offloaded verdict fits");
     // and one byte less RAM than the host needs is not a fit at f16
     f.available = f.host_need[FIT_KV_F16] - 1;
-    ck(strcmp(model_fit_verdict(&f), "FITS") != 0, "fit gpu: one byte short is not FITS");
+    ck(strcmp(fit_verdict(&f), "FITS") != 0, "fit gpu: one byte short is not FITS");
 
     // The device bytes never exceed the budget, for any format and budget.
     for (uint64_t b = 1; b < (64ull << 20); b = b * 3 + 7) {
@@ -350,8 +356,8 @@ static void test_fit_gpu(const char *fixture) {
     model_fit r1 = base, r2 = base;
     r2.n_seq = 2;
     r1.available = r2.available = base.hot + base.kv_f16;
-    ck(!strcmp(model_fit_verdict(&r1), "FITS"), "fit slots: one slot fits at f16");
-    ck(strcmp(model_fit_verdict(&r2), "FITS") != 0, "fit slots: two slots at f16 do not");
+    ck(!strcmp(fit_verdict(&r1), "FITS"), "fit slots: one slot fits at f16");
+    ck(strcmp(fit_verdict(&r2), "FITS") != 0, "fit slots: two slots at f16 do not");
 
     // A row-gathered table never uploads. Removing 1024 such bytes from the
     // host estimate must save exactly 1024 bytes at every split, not a share

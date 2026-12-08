@@ -23,6 +23,9 @@ fields it does not know. This covers the OpenAI-compatible surfaces (Chat
 Completions, Completions, Responses, Embeddings), Anthropic Messages, and the
 Runner endpoints under `/v1/runner/`, `/v1/decide`, `/health` and `/metrics`.
 `runner_telemetry` is additive in the same way.
+The fit's JSON form (`--info fit --format json`, schema `xyntetik.runner.fit.v1`) is
+additive in the same way: a key keeps its name, type and meaning, new keys and new values in its
+closed code lists can appear, and a client ignores what it does not know.
 
 **Record formats.** Every record Runner writes carries a `schema_version`
 such as `xyntetik.runner.verify.v1` or `xyntetik.runner.evidence-pack.v1`. A
