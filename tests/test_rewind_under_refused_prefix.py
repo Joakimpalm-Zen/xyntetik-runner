@@ -73,16 +73,3 @@ def _three_identical(runner_bin, model, env_key):
 
 def test_ring_slot_rewinds_between_requests(runner_bin, ring_model):
     _three_identical(runner_bin, ring_model, "RUNNER_KV_RING")
-
-
-# R25.5: the derived-K layout and its two switches are removed. A run that still sets one is told
-# once, so a K cache back at its full size is not a surprise only the changelog explains.
-@pytest.mark.parametrize("names", [("RUNNER_TIEDV",), ("RUNNER_TIEDV_CHECK",), ("RUNNER_TIEDV", "RUNNER_TIEDV_CHECK")])
-def test_a_removed_tiedv_switch_is_named_once(runner_bin, names):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("RUNNER_TIEDV")}
-    env.update({n: "1" for n in names}, RUNNER_GPU="off")
-    p = subprocess.run([str(runner_bin), "-m", str(ROOT / "test.gguf"), "--gpu", "off", "-p", "hi", "-n", "1"],
-                       cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
-    assert p.returncode == 0, p.stderr[-1500:]
-    lines = [l for l in p.stderr.splitlines() if "removed and ignored" in l]
-    assert len(lines) == 1 and all(n in lines[0] for n in names), p.stderr[-1500:]

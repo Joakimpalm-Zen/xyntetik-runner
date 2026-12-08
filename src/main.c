@@ -9892,13 +9892,18 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
 }
 
 // R3.84: opt-in routes retired because their own records showed no gain or a
-// loss. Setting any of these prints one notice on stderr and changes nothing.
+// loss; R25.5: the derived-K cache layout's two switches. Setting any of these
+// prints one notice on stderr and changes nothing.
 static void warn_retired_switches(void) {
     static const struct { const char *name; const char *why; } retired[] = {
         { "RUNNER_METAL_MOE_EM", "retired in R3.84 (measured 3 to 4% slower)" },
         { "RUNNER_METAL_TENSOR", "retired in R3.84 (measured parity only on M5)" },
         { "RUNNER_CPU_I8", "retired in R3.84 (no format cleared the 0/64 bar with a gain worth taking: +7.8% and +1.0% decode failed it, and the one that passed gained +1.0%)" },
         { "RUNNER_PREFETCH", "retired in R3.84 (load-time WILLNEED sweep measured slower or flat)" },
+        // R25.5: the derived-K cache layout is gone, so every layer stores its K
+        // rows and a gemma-4 K cache is its full size again
+        { "RUNNER_TIEDV", "retired in R25.5 (the derived-K cache layout is gone; every layer stores its K rows)" },
+        { "RUNNER_TIEDV_CHECK", "retired in R25.5 with the derived-K cache layout it checked" },
     };
     for (size_t i = 0; i < sizeof(retired) / sizeof(*retired); i++) {
         const char *v = getenv(retired[i].name);

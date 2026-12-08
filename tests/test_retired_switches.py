@@ -41,6 +41,10 @@ RETIRED_WITH_NOTICE = {
         "granite-4.1-8b Q4_0 2/64 FAIL at +1.0%, SmolLM2-135M Q8_0 0/64 PASS at +1.0%)"
     ),
     "RUNNER_PREFETCH": "R3.84: load-time WILLNEED sweep measured slower or flat on macOS, Linux and Windows",
+    # R25.5: the derived-K (tied-V) cache layout, removed; a run that still sets one is told, since the K cache
+    # of a gemma-4 file is its full size again
+    "RUNNER_TIEDV": "R25.5: the derived-K cache layout is removed",
+    "RUNNER_TIEDV_CHECK": "R25.5: its check went with the layout",
 }
 
 # R3.84: symbols belonging exclusively to the retired RUNNER_CPU_I8 decode route
