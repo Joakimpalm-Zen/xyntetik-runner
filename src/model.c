@@ -354,6 +354,42 @@ static gguf_tensor *opt_tensor(gguf_file *g, const char *fmt, int i) {
     return gguf_find_tensor(g, name);
 }
 
+// Two row ranges in Qwen4's fused projections, in exporter order. The
+// views borrow the tensor's backing mapping, including on a split GGUF.
+enum {
+    QWEN4_HC_ATTN = 0, QWEN4_HC_FFN = 2,
+    QWEN4_QKV_GATE = 4, QWEN4_BETA_ALPHA = 6, QWEN4_FUSED_VIEWS = 8,
+};
+
+static bool bind_qwen4_pair(gguf_file *g, int i, int width, const char *fused,
+                            const char *left, int left_rows, gguf_tensor **a,
+                            const char *right, int right_rows, gguf_tensor **b,
+                            gguf_tensor *views) {
+    gguf_tensor *t = opt_tensor(g, fused, i);
+    if (!t) {
+        bool ok = true;
+        *a = need_tensor(g, left, i, &ok);
+        *b = need_tensor(g, right, i, &ok);
+        return ok;
+    }
+    if (opt_tensor(g, left, i) || opt_tensor(g, right, i)) {
+        tensor_err("error: tensor %s also has separate projections\n", t->name);
+        return false;
+    }
+    if (!check_type(t, t->name, i)) return false;
+    uint64_t rows = (uint64_t)left_rows + right_rows;
+    if (t->n_dims != 2 || t->ne[0] != (uint64_t)width || t->ne[1] != rows) {
+        tensor_err("error: tensor %s must have shape [%d,%llu]\n",
+                   t->name, width, (unsigned long long)rows);
+        return false;
+    }
+    *a = slice_rows(t, &views[0], 0, left_rows);
+    *b = slice_rows(t, &views[1], left_rows, right_rows);
+    snprintf(views[0].name, sizeof views[0].name, left, i);
+    snprintf(views[1].name, sizeof views[1].name, right, i);
+    return true;
+}
+
 // qwen4exp hyper-connection tensors of one block (both mixers), and its
 // PLE block when this is the one. Shapes per llama.cpp b11433
 // qwen4exp.cpp::load_arch_tensors: norms [n_embd, hc] (read flat as
@@ -366,13 +402,19 @@ static bool bind_hc_block(model_t *m, gguf_file *g, layer_t *l, int i) {
     int hcd = m->hc_count * m->n_embd, lr = m->hc_low_rank;
     gguf_tensor *an = need_tensor(g, "blk.%d.hc_attn_norm.weight", i, &ok);
     gguf_tensor *fn = need_tensor(g, "blk.%d.hc_ffn_norm.weight",  i, &ok);
-    l->hc_attn_down   = need_tensor(g, "blk.%d.hc_attn_down.weight",   i, &ok);
     l->hc_attn_up     = need_tensor(g, "blk.%d.hc_attn_up.weight",     i, &ok);
-    l->hc_attn_inject = need_tensor(g, "blk.%d.hc_attn_inject.weight", i, &ok);
-    l->hc_ffn_down    = need_tensor(g, "blk.%d.hc_ffn_down.weight",    i, &ok);
     l->hc_ffn_up      = need_tensor(g, "blk.%d.hc_ffn_up.weight",      i, &ok);
-    l->hc_ffn_inject  = need_tensor(g, "blk.%d.hc_ffn_inject.weight",  i, &ok);
-    if (!ok) return false;
+    gguf_tensor *v = &m->fused_splits[(size_t)i * QWEN4_FUSED_VIEWS];
+    if (!ok ||
+        !bind_qwen4_pair(g, i, hcd, "blk.%d.hc_attn_down_inject.weight",
+                        "blk.%d.hc_attn_down.weight", lr, &l->hc_attn_down,
+                        "blk.%d.hc_attn_inject.weight", m->hc_count, &l->hc_attn_inject,
+                        v + QWEN4_HC_ATTN) ||
+        !bind_qwen4_pair(g, i, hcd, "blk.%d.hc_ffn_down_inject.weight",
+                        "blk.%d.hc_ffn_down.weight", lr, &l->hc_ffn_down,
+                        "blk.%d.hc_ffn_inject.weight", m->hc_count, &l->hc_ffn_inject,
+                        v + QWEN4_HC_FFN))
+        return false;
     if (!check_shape(l->hc_attn_down, hcd, lr, "hc_attn_down", i) ||
         !check_shape(l->hc_attn_up, lr, hcd, "hc_attn_up", i) ||
         !check_shape(l->hc_attn_inject, hcd, m->hc_count, "hc_attn_inject", i) ||
@@ -383,14 +425,26 @@ static bool bind_hc_block(model_t *m, gguf_file *g, layer_t *l, int i) {
     l->hc_attn_norm = tensor_to_f32(an, hcd, &ok);
     l->hc_ffn_norm  = tensor_to_f32(fn, hcd, &ok);
     if (!ok) return false;
-    bool full_attn = (i + 1) % m->full_attn_interval == 0;
+    // Older external heads omit the indexer entirely. The trunk and a head
+    // declaring it use the same four tensors, even off the trunk interval.
+    bool full_attn = i < m->n_layer ? !l->recurrent
+                    : (i + 1) % m->full_attn_interval == 0 ||
+                      opt_tensor(g, "blk.%d.indexer.q_proj.weight", i) != NULL ||
+                      m->qwen4_text_export;
     if (full_attn) {
         static const char *const idx[] = { "blk.%d.indexer.q_proj.weight",
             "blk.%d.indexer.k_proj.weight", "blk.%d.indexer.q_norm.weight",
             "blk.%d.indexer.k_norm.weight" };
+        gguf_tensor *w[4];
         for (size_t k = 0; k < sizeof idx / sizeof idx[0]; k++)
-            need_tensor(g, idx[k], i, &ok);
-        if (!ok) return false;
+            w[k] = need_tensor(g, idx[k], i, &ok);
+        if (!ok ||
+            (m->qwen4_index_dim &&
+             (!check_shape(w[0], m->n_embd, m->qwen4_index_dim * m->qwen4_index_heads, w[0]->name, i) ||
+              !check_shape(w[1], m->n_embd, m->qwen4_index_dim, w[1]->name, i) ||
+              !check_shape(w[2], m->qwen4_index_dim, 1, w[2]->name, i) ||
+              !check_shape(w[3], m->qwen4_index_dim, 1, w[3]->name, i))))
+            return false;
     }
     if (i == m->ple4_layer) {
         l->ple4 = true;
@@ -963,7 +1017,7 @@ int model_kv_ring_resolve(int mode, const char **src) {
 typedef struct { uint64_t *kv_dim; uint64_t n_head, head_dim_max, kv_dim_max; int trunk; bool v_shared;
                  unsigned kv_formats; uint64_t routed; int n_expert, n_expert_used;
                  int ctx_cap, n_ctx_train;
-                 bool moe_host_default; char head_why[200]; } fit_geom;
+                 bool moe_host_default, inference_gated; char head_why[200]; } fit_geom;
 
 // R3.44: the qwen35 family's Gated DeltaNet layers own no KV rows
 // (bind_meta_qwen35) unless RUNNER_KV_RECURRENT_ROWS=1 keeps the layout that
@@ -1073,6 +1127,7 @@ static bool fit_geometry(gguf_file *g, int n_layer, bool mtp, fit_geom *o,
     o->ctx_cap = pm.ctx_cap;
     o->n_ctx_train = pm.n_ctx_train;
     o->moe_host_default = model_moe_router_host_default(&pm);
+    o->inference_gated = pm.qwen4_text_export;
     o->head_why[0] = 0;
     model_gpu_odd_head_why(&pm, o->head_why, sizeof o->head_why);
     model_free_weights(&pm);
@@ -1125,6 +1180,7 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, model_fit *out) {
     // reads it; the header's 0 put the fit's default at 4096)
     out->train_ctx = geo.n_ctx_train;
     out->moe_host_default = geo.moe_host_default;
+    out->inference_gated = geo.inference_gated;
     snprintf(out->head_why, sizeof out->head_why, "%s", geo.head_why);
     // the device's router caps, as the load applies them (R6.68.67)
     {
@@ -2800,6 +2856,16 @@ static const model_params *model_default_placement(const model_t *m, const model
     return p;
 }
 
+static bool qwen4_execution_allowed(const model_t *m) {
+    if (!m->qwen4_text_export) return true;
+    const char *allow = getenv("RUNNER_ALLOW_UNVERIFIED_QWEN4");
+    if (allow && strcmp(allow, "1") == 0) return true;
+    fprintf(stderr, "error: Qwen4 text export is bound, not yet checked against "
+            "the publisher's reference (set RUNNER_ALLOW_UNVERIFIED_QWEN4=1 "
+            "for developer tests)\n");
+    return false;
+}
+
 static bool model_load_inner(model_t *m, const char *path, const model_params *p) {
     uint64_t size = 0, ino = 0;
     int64_t  mtime = 0, ctime = 0;
@@ -2817,6 +2883,10 @@ static bool model_load_inner(model_t *m, const char *path, const model_params *p
     pthread_mutex_lock(&g_weights_mu);
     model_weights *w = id_ok ? mw_find(path, p, size, ino, mtime, ctime) : NULL;
     if (w) {
+        if (!qwen4_execution_allowed(&w->proto)) {
+            pthread_mutex_unlock(&g_weights_mu);
+            return false;
+        }
         w->refs++;
         *m = w->proto;      // scalars, plus aliases into the shared buffers
         m->W = w;
@@ -4020,8 +4090,69 @@ static bool bind_meta_qwen35(model_t *m, gguf_file *g, const char *arch) {
     return true;
 }
 
-// qwen4exp: its hyper-connections and the per-layer n-gram embedding (PLE4)
-// geometry.
+// The published array and the preview's interval describe the same trunk
+// layout. Refuse disagreements while recurrence and KV layout share the
+// interval. The compressed attention path will consume the ratios directly.
+static bool check_qwen4_layer_keys(model_t *m, gguf_file *g, const char *arch,
+                                   uint32_t topk) {
+    char key[128];
+    int blocks = m->n_layer + (m->mtp_external ? 0 : m->mtp_layers);
+    gguf_kv *rec = gguf_get(g, AK("attention.recurrent_layers"));
+    if (rec && (rec->type != GGUF_T_ARR || rec->arr_type != GGUF_T_BOOL ||
+                rec->arr_n != (uint64_t)blocks || !rec->arr_raw)) {
+        bind_err(m, "error: %s must have one boolean per block\n", key);
+        return false;
+    }
+    gguf_kv *ratios = gguf_get(g, AK("attention.compress_ratios"));
+    if (ratios && ratios->type == GGUF_T_ARR &&
+        (ratios->arr_n != (uint64_t)blocks || !ratios->arr_raw)) {
+        bind_err(m, "error: %s must have one ratio per block\n", key);
+        return false;
+    }
+    uint32_t group = 0;
+    for (int i = 0; i < blocks; i++) {
+        bool recurrent = layer_is_recurrent(m, g, i);
+        if (rec && ((const uint8_t *)rec->arr_raw)[i] != recurrent) {
+            bind_err(m, "error: qwen4exp attention.recurrent_layers disagrees "
+                        "with the layer layout at blk.%d\n", i);
+            return false;
+        }
+        if (!ratios) continue;
+        uint32_t ratio = gguf_get_u32_idx(g, key, (uint64_t)i, UINT32_MAX);
+        // A scalar is shorthand for the same ratio on all attention blocks.
+        if (ratios->type != GGUF_T_ARR && recurrent && ratio != UINT32_MAX) continue;
+        if (ratio == UINT32_MAX || (ratio && (recurrent || ratio < 2 ||
+            !topk || topk % ratio || (group && group != ratio)))) {
+            bind_err(m, "error: invalid %s at blk.%d\n", key, i);
+            return false;
+        }
+        if (ratio) group = ratio;
+    }
+    return true;
+}
+
+// Qwen4 and the Qwen3.8 preview share qwen4exp. The tokenizer label can
+// change on re-export, so also identify the Qwen4 layer map and fused weights.
+static bool is_qwen4_text_export(gguf_file *g, const char *arch) {
+    char key[128];
+    if (strcmp(gguf_get_str(g, "tokenizer.ggml.pre", ""), "qwen4") == 0 ||
+        gguf_get(g, AK("attention.recurrent_layers")))
+        return true;
+    for (uint64_t i = 0; i < g->n_tensors; i++) {
+        const char *name = g->tensors[i].name;
+        if (strncmp(name, "blk.", 4) != 0) continue;
+        const char *suffix = strchr(name + 4, '.');
+        if (suffix && (strcmp(suffix, ".hc_attn_down_inject.weight") == 0 ||
+                       strcmp(suffix, ".hc_ffn_down_inject.weight") == 0 ||
+                       strcmp(suffix, ".attn_qkv_gate.weight") == 0 ||
+                       strcmp(suffix, ".ssm_beta_alpha.weight") == 0))
+            return true;
+    }
+    return false;
+}
+
+// qwen4exp: hyper-connections, the dense-prefix admission limit, and the
+// per-layer n-gram embedding (PLE4) geometry.
 static bool bind_meta_qwen4exp(model_t *m, gguf_file *g, const char *arch) {
     char key[128];
     m->hyper_conn  = true;
@@ -4033,39 +4164,51 @@ static bool bind_meta_qwen4exp(model_t *m, gguf_file *g, const char *arch) {
                 "(count %d, low rank %d)\n", m->hc_count, m->hc_low_rank);
         return false;
     }
-    // The sparse-attention indexer (QSA) scores blocks of compress_ratio
-    // cells and attends the top indexer.top_k of them. Below top_k cells
-    // every cell is kept, so attention is exactly dense there; this
-    // admission runs dense and caps the context at top_k until the
-    // indexer is implemented (R4.26.2). The cap is recorded here and applied
-    // where the context is decided (model_ctx_admit, R6.68.55): it was
-    // checked here against m->n_ctx, which no load has set yet at bind time,
-    // so it never fired.
-    {
-        uint32_t topk = gguf_get_u32(g, AK("attention.indexer.top_k"), 0);
-        m->ctx_cap = topk > (uint32_t)INT_MAX ? INT_MAX : (int)topk;
+    // QSA ranks groups of compress_ratio cells under a top_k token budget.
+    // Until selection is implemented, use dense attention up to top_k
+    // tokens and enforce the cap in model_ctx_admit.
+    uint32_t topk = gguf_get_u32(g, AK("attention.indexer.top_k"), 0);
+    m->ctx_cap = topk > (uint32_t)INT_MAX ? INT_MAX : (int)topk;
+    m->qwen4_text_export = is_qwen4_text_export(g, arch);
+    m->qwen4_index_heads = (int)gguf_get_u32(g, AK("attention.indexer.head_count"), 0);
+    m->qwen4_index_dim = (int)gguf_get_u32(g, AK("attention.indexer.key_length"), 0);
+    if (m->qwen4_index_heads < 0 || m->qwen4_index_heads > MDL_DIM_MAX ||
+        m->qwen4_index_dim < 0 || m->qwen4_index_dim > MDL_DIM_MAX ||
+        (uint64_t)m->qwen4_index_heads * m->qwen4_index_dim > INT_MAX ||
+        ((m->qwen4_index_dim == 0) != (m->qwen4_index_heads == 0)) ||
+        (m->qwen4_text_export && (!topk || !m->qwen4_index_dim))) {
+        bind_err(m, "error: invalid qwen4exp attention.indexer geometry\n");
+        return false;
     }
-    // PLE n-gram block: optional, at most one, must be a recurrent block
+    if (!check_qwen4_layer_keys(m, g, arch, topk)) return false;
+
+    // Qwen4 declares one required Engram block. Older qwen4exp variants
+    // can omit it, but a table with no matching metadata cannot be used.
     gguf_kv *pl = gguf_get(g, AK("ple.layers"));
+    if (!pl && (m->qwen4_text_export || gguf_find_tensor(g, "per_layer_token_embd.weight"))) {
+        bind_err(m, "error: qwen4exp ple.layers is required for per_layer_token_embd.weight\n");
+        return false;
+    }
     if (pl) {
         if (pl->type != GGUF_T_ARR || pl->arr_n != 1) {
             bind_err(m, "error: qwen4exp ple.layers must name exactly one block\n");
             return false;
         }
-        int li = (int)gguf_get_u32_idx(g, AK("ple.layers"), 0, 0);
+        int li = (int)gguf_get_u32_idx(g, AK("ple.layers"), 0, UINT32_MAX);
         m->ple4_ngram          = (int)gguf_get_u32(g, AK("ple.ngram_size"), 0);
         m->ple4_heads_per_gram = (int)gguf_get_u32(g, AK("ple.heads_per_ngram"), 0);
         m->ple4_conv_kernel    = (int)gguf_get_u32(g, AK("ple.conv_kernel"), 0);
         m->ple4_head_dim       = (int)gguf_get_u32(g, AK("embedding_length_per_layer_input"), 0);
         m->ple4_eos            = (int32_t)gguf_get_u32(g, AK("ple.eos_token_id"), 0);
-        m->ple4_n_heads = (m->ple4_ngram - 1) * m->ple4_heads_per_gram;
         if (li < 0 || li >= m->n_layer || m->ple4_ngram < 2 || m->ple4_ngram > 8 ||
-            m->ple4_heads_per_gram <= 0 || m->ple4_n_heads > 64 ||
+            !layer_is_recurrent(m, g, li) || (m->qwen4_text_export && li != 1) ||
+            m->ple4_heads_per_gram <= 0 || m->ple4_heads_per_gram > 64 / (m->ple4_ngram - 1) ||
             m->ple4_conv_kernel <= 0 || m->ple4_conv_kernel > 8 ||
             m->ple4_head_dim <= 0 || m->ple4_head_dim > MDL_DIM_MAX) {
             bind_err(m, "error: invalid qwen4exp PLE geometry\n");
             return false;
         }
+        m->ple4_n_heads = (m->ple4_ngram - 1) * m->ple4_heads_per_gram;
         gguf_kv *mu = gguf_get(g, AK("ple.layer_multipliers"));
         gguf_kv *of = gguf_get(g, AK("ple.head_offsets"));
         gguf_kv *vs = gguf_get(g, AK("ple.head_vocab_sizes"));
@@ -4075,10 +4218,15 @@ static bool bind_meta_qwen4exp(model_t *m, gguf_file *g, const char *arch) {
             bind_err(m, "error: qwen4exp PLE hash arrays are missing or the wrong length\n");
             return false;
         }
-        for (int k = 0; k < m->ple4_ngram; k++)
+        for (int k = 0; k < m->ple4_ngram; k++) {
             m->ple4_mult[k] = gguf_get_u64_idx(g, AK("ple.layer_multipliers"), (uint64_t)k, 0);
+            if (!m->ple4_mult[k]) {
+                bind_err(m, "error: invalid qwen4exp ple.layer_multipliers[%d]\n", k);
+                return false;
+            }
+        }
         for (int h = 0; h < m->ple4_n_heads; h++) {
-            uint64_t o = gguf_get_u64_idx(g, AK("ple.head_offsets"), (uint64_t)h, 0);
+            uint64_t o = gguf_get_u64_idx(g, AK("ple.head_offsets"), (uint64_t)h, UINT64_MAX);
             uint64_t v = gguf_get_u64_idx(g, AK("ple.head_vocab_sizes"), (uint64_t)h, 0);
             if (v == 0 || o > INT32_MAX || v > INT32_MAX || o + v > INT32_MAX) {
                 bind_err(m, "error: qwen4exp PLE head %d range does not fit\n", h);
@@ -5261,11 +5409,26 @@ static bool bind_global_tensors(model_t *m, gguf_file *g) {
         if (m->ple4_layer >= 0) {
             m->ple4_table = need_tensor(g, "per_layer_token_embd.weight", 0, &ok);
             if (!ok) return false;
-            if ((int64_t)m->ple4_table->ne[0] != m->ple4_head_dim) {
-                bind_err(m, "error: per_layer_token_embd row width %llu, "
-                         "expected %d\n", (unsigned long long)m->ple4_table->ne[0],
+            if (m->ple4_table->n_dims != 2 ||
+                m->ple4_table->ne[0] != (uint64_t)m->ple4_head_dim) {
+                bind_err(m, "error: per_layer_token_embd.weight must be a matrix "
+                         "of row width %d\n",
                          m->ple4_head_dim);
                 return false;
+            }
+            gguf_tensor *scale = gguf_find_tensor(g, "per_layer_token_embd.scale");
+            if (scale) {
+                if (scale->type != T_F32 || scale->nbytes != sizeof(float)) {
+                    bind_err(m, "error: per_layer_token_embd.scale must be an F32 scalar\n");
+                    return false;
+                }
+                if (scale->data) {
+                    float value = *(const float *)scale->data;
+                    if (!fp_isfinite(value) || !(value > 0.0f)) {
+                        bind_err(m, "error: per_layer_token_embd.scale must be positive and finite\n");
+                        return false;
+                    }
+                }
             }
             for (int h = 0; h < m->ple4_n_heads; h++)
                 if ((uint64_t)m->ple4_off[h] + m->ple4_vocab[h] > m->ple4_table->ne[1]) {
@@ -5462,11 +5625,26 @@ static bool bind_layer_ple(model_t *m, gguf_file *g, layer_t *l, int i, bool *ok
 static bool bind_deltanet_mixer(model_t *m, gguf_file *g, layer_t *l, int i,
                                 gguf_tensor *an, gguf_tensor *fn, bool *okp) {
     bool ok = *okp;
-    l->wqkv      = need_tensor(g, "blk.%d.attn_qkv.weight", i, &ok);
-    l->wq_gate   = need_tensor(g, "blk.%d.attn_gate.weight", i, &ok);
+    int keydim  = m->ssm.state * m->ssm.groups;
+    int convdim = 2 * keydim + m->ssm.inner;
+    if (m->hyper_conn) {
+        gguf_tensor *v = &m->fused_splits[(size_t)i * QWEN4_FUSED_VIEWS];
+        if (!bind_qwen4_pair(g, i, m->n_embd, "blk.%d.attn_qkv_gate.weight",
+                            "blk.%d.attn_qkv.weight", convdim, &l->wqkv,
+                            "blk.%d.attn_gate.weight", m->ssm.inner, &l->wq_gate,
+                            v + QWEN4_QKV_GATE) ||
+            !bind_qwen4_pair(g, i, m->n_embd, "blk.%d.ssm_beta_alpha.weight",
+                            "blk.%d.ssm_beta.weight", m->ssm.v_heads, &l->ssm_beta,
+                            "blk.%d.ssm_alpha.weight", m->ssm.v_heads, &l->ssm_alpha,
+                            v + QWEN4_BETA_ALPHA))
+            return false;
+    } else {
+        l->wqkv      = need_tensor(g, "blk.%d.attn_qkv.weight", i, &ok);
+        l->wq_gate   = need_tensor(g, "blk.%d.attn_gate.weight", i, &ok);
+        l->ssm_beta  = need_tensor(g, "blk.%d.ssm_beta.weight", i, &ok);
+        l->ssm_alpha = need_tensor(g, "blk.%d.ssm_alpha.weight", i, &ok);
+    }
     l->ssm_conv  = need_tensor(g, "blk.%d.ssm_conv1d.weight", i, &ok);
-    l->ssm_beta  = need_tensor(g, "blk.%d.ssm_beta.weight", i, &ok);
-    l->ssm_alpha = need_tensor(g, "blk.%d.ssm_alpha.weight", i, &ok);
     l->ssm_out   = need_tensor(g, "blk.%d.ssm_out.weight", i, &ok);
     // llama.cpp-era Ornith exports used `ssm_dt`; current Qwen3.5
     // GGUFs use `ssm_dt.bias`. They carry the same per-head vector.
@@ -5490,8 +5668,6 @@ static bool bind_deltanet_mixer(model_t *m, gguf_file *g, layer_t *l, int i,
     // convolution or more heads than its own tensors hold and the
     // recurrence would read past them.
     {
-        int keydim  = m->ssm.state * m->ssm.groups;
-        int convdim = 2 * keydim + m->ssm.inner;
         int hv      = m->ssm.inner / m->ssm.v_heads;
         if (!check_shape(l->wqkv, m->n_embd, convdim, "attn_qkv", i) ||
             !check_shape(l->wq_gate, m->n_embd, m->ssm.inner,
@@ -6012,12 +6188,12 @@ static bool bind_layer(model_t *m, gguf_file *g, const char *arch, int i,
                     : (m->qwen35 || m->gptoss)
         ? need_tensor(g, "blk.%d.post_attention_norm.weight", i, &ok)
         : need_tensor(g, "blk.%d.ffn_norm.weight", i, &ok);
+    l->recurrent = layer_is_recurrent(m, g, i);
     if (m->hyper_conn && !bind_hc_block(m, g, l, i)) return false;
     if ((m->gptoss || m->flint) && !no_attn)
         l->attn_sinks = tensor_to_f32(
             need_tensor(g, "blk.%d.attn_sinks.weight", i, &ok),
             m->n_head, &ok);
-    l->recurrent = layer_is_recurrent(m, g, i);
     if (l->recurrent && m->qwen35) {
         if (!bind_deltanet_mixer(m, g, l, i, an, fn, &ok)) return false;
         l->out_scale = 1.0f;
@@ -6272,8 +6448,10 @@ static bool bind_tensors(model_t *m, gguf_file *g, const model_params *p) {
     // phi3 fuses Q/K/V into attn_qkv and gate/up into ffn_up: five slice
     // descriptors per layer, pointing into the mmapped weights
     bool fused_qkv = m->ad->id == ARCH_PHI3;
-    if (fused_qkv || m->attn_qkv_split) {
-        m->fused_splits = calloc((size_t)m->n_layer * 5, sizeof(gguf_tensor));
+    size_t views = m->hyper_conn ? ((size_t)m->n_layer + 1) * QWEN4_FUSED_VIEWS
+                 : fused_qkv || m->attn_qkv_split ? (size_t)m->n_layer * 5 : 0;
+    if (views) {
+        m->fused_splits = calloc(views, sizeof(gguf_tensor));
         if (!m->fused_splits) return false;
     }
     // NextN/MTP head consumption (model_params.mtp): block n_layer has the
@@ -6345,6 +6523,10 @@ static bool model_bind_weights(model_t *m, const char *path, const model_params 
     // the plan first, its agent-profile check first of all (R6.68.50): a file
     // it refuses is refused before the load allocates its path or tensors
     if (!model_plan(m, g, p)) return false;
+    if (!qwen4_execution_allowed(m)) return false;
+    if (m->qwen4_text_export)
+        bind_note(m, "warning: RUNNER_ALLOW_UNVERIFIED_QWEN4=1 allows "
+                  "experimental Qwen4 execution before reference checks\n");
     // kept for the backend's shared-weight registry: two instances of the same
     // file are what let `--parallel N` upload the weights once
     size_t plen = strlen(path) + 1;
@@ -16534,10 +16716,13 @@ static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens,
         int32_t rows[64];
         ple4_rows(m, tokens[b], pos + b, rows);
         size_t ers = ggml_row_size(m->ple4_table->type, D);
-        for (int h = 0; h < H; h++)
+        for (int h = 0; h < H; h++) {
+            float *row = m->ple4_emb + (size_t)b * ed + (size_t)h * D;
             dequant_row(m->ple4_table->type,
-                        (const uint8_t *)m->ple4_table->data + (size_t)rows[h] * ers,
-                        m->ple4_emb + (size_t)b * ed + (size_t)h * D, D);
+                        (const uint8_t *)m->ple4_table->data + (size_t)rows[h] * ers, row, D);
+            if (m->ple4_table->scale != 1.0f)
+                for (int j = 0; j < D; j++) row[j] *= m->ple4_table->scale;
+        }
     }
     float *key   = m->ple4_tmp;                          // [n][hcd]
     float *query = key + (size_t)n * hcd;                // [n][hcd]
