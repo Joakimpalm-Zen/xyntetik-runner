@@ -5751,6 +5751,86 @@
           "RUNNER_INKLING2_CUDA": "1"
         }
       }
+    },
+    "inkling-2-mini-selective-q6_k-expiq3_xxs-mix": {
+      "n_predict": 600,
+      "ctx": 1024,
+      "request": {
+        "enable_thinking": false,
+        "reasoning_effort": "none"
+      },
+      "pins": {
+        "linux-x86_64-cuda/cpu": {
+          "path": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.linux-x86_64-cuda.cpu.txt",
+          "sha256": "334395d325053c4286812a900754775881c9c38e6df5bf5cae4cb9b784acede0",
+          "bytes": 622,
+          "finish_reason": "stop",
+          "completion_tokens": 378,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 600,
+            "ctx": 1024,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false,
+              "reasoning_effort": "none"
+            }
+          },
+          "pinned": {
+            "date": "2026-12-08",
+            "runner_version": "1.24.0",
+            "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
+            "build": {
+              "binary_sha256": "16340f21080120af2674056f81fec73bb44aecf722fac6e2dd1cbbd5fa82b905",
+              "compiler": "13.3.0",
+              "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
+              "dirty": false
+            }
+          }
+        },
+        "linux-x86_64-cuda/cuda": {
+          "path": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.linux-x86_64-cuda.cuda.txt",
+          "sha256": "334395d325053c4286812a900754775881c9c38e6df5bf5cae4cb9b784acede0",
+          "bytes": 622,
+          "finish_reason": "stop",
+          "completion_tokens": 378,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 600,
+            "ctx": 1024,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false,
+              "reasoning_effort": "none"
+            },
+            "backend_env": {
+              "RUNNER_INKLING2_CUDA": "1"
+            }
+          },
+          "pinned": {
+            "date": "2026-12-08",
+            "runner_version": "1.24.0",
+            "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
+            "build": {
+              "binary_sha256": "16340f21080120af2674056f81fec73bb44aecf722fac6e2dd1cbbd5fa82b905",
+              "compiler": "13.3.0",
+              "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
+              "dirty": false
+            }
+          }
+        }
+      },
+      "backend_env": {
+        "cuda": {
+          "RUNNER_INKLING2_CUDA": "1"
+        }
+      }
     }
   }
 }
