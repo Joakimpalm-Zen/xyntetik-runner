@@ -1132,6 +1132,9 @@ static void usage_to(FILE *f, const char *prog) {
         "                 also prints each position's N most likely tokens\n"
         "  --score-out F  with --score: write the JSON to F, not stdout\n"
         "  --score-tokens N  with --score: score the text's first N tokens only\n"
+        "  --score-ids F  with --score: score the token ids in F (a JSON array of\n"
+        "                 integers) in place of a -p/-f text: no tokenizer runs and\n"
+        "                 no BOS is added, so the positions are the file's own\n"
         "  --score-ref F  with --score: stream pre-computed reference logits from\n"
         "                 pinned manifest F (xyntetik.runner.ref-logits.v1) for\n"
         "                 exact full-vocabulary float64 KL\n"
@@ -2019,7 +2022,7 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     }
 
     model_fit f;
-    if (!model_fit_report(&g, n_ctx_want, mp->mtp, &f)) {
+    if (!model_fit_report(&g, n_ctx_want, mp->mtp, mp->gpu_mode, &f)) {
         // the loader's plan refused the header: that is the answer (R6.68.29),
         // exit 1 as for any file the fit cannot clear for a load
         if (f.refused[0] && w) {
@@ -2705,6 +2708,7 @@ typedef struct {
     const char *score_out;   // --score-out: the score JSON to this file, not stdout
     int  score_tokens;       // --score-tokens: score the text's first N tokens only
     const char *score_ref;   // --score-ref: pinned ref-logits manifest for streaming f64 KL
+    const char *score_ids;   // --score-ids: score these token ids (a JSON array), not a text
     bool adapt_info;    // --adapt-info: adapter eligibility as JSON
     bool doctor;        // --doctor: one diagnostic report, then exit
     bool doctor_text;   // --doctor-include-text: keep the probe's text
@@ -3043,6 +3047,7 @@ static const cli_opt CLI_OPTS[] = {
     { "--score-out", NULL, OPT_STR, false, OPT_AT(const char *, score_out), OPT_NONE, 0, 0 },
     { "--score-tokens", NULL, OPT_INT, false, OPT_AT(int, score_tokens), OPT_NONE, 2, INT_MAX },
     { "--score-ref", NULL, OPT_STR, false, OPT_AT(const char *, score_ref), OPT_NONE, 0, 0 },
+    { "--score-ids", NULL, OPT_STR, false, OPT_AT(const char *, score_ids), OPT_NONE, 0, 0 },
     { "--decide", NULL, OPT_STR, false, OPT_AT(const char *, decide_path), OPT_NONE, 0, 0 },
     { "--systemone", NULL, OPT_STR, false, OPT_AT(const char *, systemone_path), OPT_NONE, 0, 0 },
     { "--lora", NULL, OPT_STR, false, OPT_AT(const char *, lora_path), OPT_NONE, 0, 0 },
@@ -3586,9 +3591,15 @@ static bool cli_resolve_shape(cli_opts *o) {
         fprintf(stderr, "error: --port is the server's port and needs --serve\n");
         return false;
     }
-    if ((o->score_out || o->score_tokens || o->score_ref) && !o->score) {
+    if ((o->score_out || o->score_tokens || o->score_ref || o->score_ids) && !o->score) {
         fprintf(stderr, "error: %s shapes --score's output and needs --score\n",
-                o->score_out ? "--score-out" : o->score_tokens ? "--score-tokens" : "--score-ref");
+                o->score_out ? "--score-out" : o->score_tokens ? "--score-tokens"
+                : o->score_ref ? "--score-ref" : "--score-ids");
+        return false;
+    }
+    if (o->score_ids && o->prompt) {
+        fprintf(stderr, "error: --score-ids scores the file's token ids in place of a "
+                "text; drop -p/-f\n");
         return false;
     }
     if (o->ttl_given && !o->serve) {
@@ -4310,7 +4321,8 @@ static bool cli_resolve_inputs(cli_opts *o, const char *prog, bool have_detect_t
     if (!o->prompt && !o->interactive && !o->serve && !o->quant_out && !o->merge_out &&
         !o->context_out && !o->quant_error_out && !o->type_plan_show &&
         !o->bench_json && !o->doctor && !o->tool_info && !o->adapt_info && !o->train_path && !o->dpo_path && !o->verify_path &&
-        !o->decide_path && !o->systemone_path && !have_detect_text && !o->resume_path) {
+        !o->decide_path && !o->systemone_path && !have_detect_text && !o->resume_path &&
+        !o->score_ids) {
         fprintf(stderr, "error: need -p PROMPT, -i, or --serve\n");
         usage_pointer();
         *rc = 1;
@@ -8374,14 +8386,48 @@ static void score_top_fill(const float *lg, int nv, float lse, int n, int *ids,
     for (int j = 0; j < k; j++) lps[j] -= lse;
 }
 
+// --score-ids: the ids of a JSON array file into toks[cap], each a token of
+// this vocabulary; the count, or -1 with the reason printed.
+static int score_ids_read(const char *path, int32_t *toks, size_t cap, int n_vocab) {
+    size_t n = 0;
+    char *buf = plat_read_file(path, MAX_INPUT_FILE, &n);
+    if (!buf) {
+        fprintf(stderr, "error: --score-ids: cannot read %s\n", path);
+        return -1;
+    }
+    jv *v = json_parse(buf, n);
+    free(buf);
+    int count = -1;
+    if (!v || v->type != J_ARR) {
+        fprintf(stderr, "error: --score-ids: %s is not a JSON array of token ids\n", path);
+    } else if ((size_t)v->n > cap) {
+        fprintf(stderr, "error: --score-ids: %s holds %d ids, more than this context can "
+                "take\n", path, v->n);
+    } else {
+        count = v->n;
+        for (int i = 0; i < v->n; i++) {
+            jv *e = v->items[i];
+            if (e->type != J_NUM || !e->num_int || e->num < 0 || e->num >= n_vocab) {
+                fprintf(stderr, "error: --score-ids: entry %d of %s is not a token id of this "
+                        "vocabulary (0 to %d)\n", i, path, n_vocab - 1);
+                count = -1;
+                break;
+            }
+            toks[i] = (int32_t)e->num;
+        }
+    }
+    jv_free(v);
+    return count;
+}
+
 static int run_score(cli_opts *o, cli_run *rt, const char *load_path) {
     int n_prompt;
     // Teacher-forced scoring: log P(token | prefix) over the RAW prompt bytes,
     // solo by default (one forward per position, the sampler's numerics), since
     // the batched CPU forward is not bit-identical (max |dlp| ~1e-6).
     // RUNNER_SCORE_CHUNKED=1 takes the ~10x faster batched path (tests/test_score.py).
-    if (!o->prompt || !*o->prompt) {
-        fprintf(stderr, "error: --score needs a prompt (-p or -f)\n");
+    if (!o->score_ids && (!o->prompt || !*o->prompt)) {
+        fprintf(stderr, "error: --score needs a prompt (-p or -f) or --score-ids\n");
         return 1;
     }
     // --score-out: the document goes to a file (runner derive's sub-runs);
@@ -8390,12 +8436,19 @@ static int run_score(cli_opts *o, cli_run *rt, const char *load_path) {
         fprintf(stderr, "error: cannot write --score-out %s\n", o->score_out);
         return 1;
     }
-    char *p = prompt_copy(o->prompt);
-    n_prompt = tok_encode(&rt->tok, p, rt->toks, (int)rt->tok_cap, !o->no_bos, true);
-    free(p);
-    if (n_prompt < 0) {
-        fprintf(stderr, "error: out of memory tokenizing prompt\n");
-        return 1;
+    if (o->score_ids) {
+        // the reference's own ids: no tokenizer in the arithmetic being scored
+        n_prompt = score_ids_read(o->score_ids, rt->toks, rt->tok_cap, rt->m.n_vocab);
+        if (n_prompt < 0) return 1;
+    } else {
+        char *p = prompt_copy(o->prompt);
+        n_prompt = tok_encode(&rt->tok, p, rt->toks, (int)rt->tok_cap, !o->no_bos,
+                              !rt->tok.literal_controls);
+        free(p);
+        if (n_prompt < 0) {
+            fprintf(stderr, "error: out of memory tokenizing prompt\n");
+            return 1;
+        }
     }
     // --score-tokens: the head of the text only, so a window over a long
     // corpus (runner derive's measurement) fits a short context
@@ -8452,7 +8505,8 @@ static int run_score(cli_opts *o, cli_run *rt, const char *load_path) {
     // n_special (additive): 1 when the tokenizer prepended BOS, so a reader
     // can line positions of the text up across files (runner derive,
     // --score-ref, and gold-logits.py's own special-prefix rule)
-    int n_special = !o->no_bos && rt->tok.add_bos && rt->tok.bos_id >= 0 &&
+    // --score-ids adds nothing: every id is the file's
+    int n_special = !o->score_ids && !o->no_bos && rt->tok.add_bos && rt->tok.bos_id >= 0 &&
                     n_prompt > 0 && rt->toks[0] == rt->tok.bos_id;
     ref_logits_reader ref_r;
     memset(&ref_r, 0, sizeof ref_r);
@@ -8530,22 +8584,52 @@ static int run_score(cli_opts *o, cli_run *rt, const char *load_path) {
     // R4.40: the text is one sequence of n_prompt tokens, scored on the
     // LongRoPE set that length takes from its first position
     model_rope_for_len(&rt->m, n_prompt);
+    // RUNNER_SCORE_ROWS=N (R22.11), with RUNNER_SCORE_CHUNKED=1: the wide
+    // route, N rows a forward (at most -b), each row's head after a plain
+    // batch forward (model_score_row_logits). The keep route's rows are capped
+    // at 64 because it also files every row's recurrent state for a verify
+    // rollback, which scoring never takes; a file larger than memory reads
+    // its experts once a forward, so the forward's width sets the run's time.
+    // Host route only.
+    int wide = (int)env_i64("RUNNER_SCORE_ROWS", 0, INT_MAX, 0);
+    if (wide && (solo || micro || rt->m.gpu)) {
+        fprintf(stderr, "error: RUNNER_SCORE_ROWS is chunked --score's wide route: it needs "
+                "RUNNER_SCORE_CHUNKED=1 on the host route (--gpu off), without "
+                "RUNNER_SCORE_MICRO\n");
+        return 1;
+    }
+    // RUNNER_SCORE_SOLO_FROM=N (R22.11): with RUNNER_SCORE_CHUNKED=1, the
+    // positions from N on are scored one token a forward, the decode step's
+    // own route, after a chunked prefill of the first N (a long context, then
+    // generation-shaped steps with everything the prefill left in place)
+    int solo_from = (int)env_i64("RUNNER_SCORE_SOLO_FROM", 0, INT_MAX, 0);
     while (pos < n_prompt - 1 && !fail) {
         int k = n_prompt - 1 - pos;
-        int cap = rt->m.spec_batch < rt->m.n_batch ? rt->m.spec_batch : rt->m.n_batch;
+        int cap = wide ? wide
+                : rt->m.spec_batch < rt->m.n_batch ? rt->m.spec_batch : rt->m.n_batch;
+        if (cap > rt->m.n_batch) cap = rt->m.n_batch;
+        if (solo_from > 0 && pos < solo_from && cap > solo_from - pos) cap = solo_from - pos;
+        if (solo_from > 0 && pos >= solo_from) cap = 1;
         if (k > cap) k = cap;
         // R4.51: a chunk is a prefill pass on a CPU-only run, as a prompt's
         // feed is (R3.60): every product takes the batch route at every width,
         // so a short last chunk, one row included, is computed as a full one
         // and -b does not move a row. Off the CPU the device's kernels make no
-        // width claim, and a one-row chunk there stays the solo step.
-        const bool prefill = model_batch_is_prefill(&rt->m);
+        // width claim, and a one-row chunk there stays the solo step. The
+        // positions RUNNER_SCORE_SOLO_FROM hands to the decode step stay its
+        // own route (one row, not a prefill pass).
+        const bool solo_here = solo_from > 0 && pos >= solo_from;
+        const bool prefill = !solo_here && model_batch_is_prefill(&rt->m);
         rt->m.prefill_pass = prefill;
-        bool kept = !solo && (k > 1 || prefill) && model_forward_batch_keep(&rt->m, rt->toks + pos, k, pos);
+        bool ran = !solo && (k > 1 || prefill) &&
+            (wide ? (model_forward_batch(&rt->m, rt->toks + pos, k, pos, false),
+                     !rt->m.kv_sync_failed)
+                  : model_forward_batch_keep(&rt->m, rt->toks + pos, k, pos));
         rt->m.prefill_pass = false;
-        if (kept) {
+        if (ran) {
             for (int b = 0; b < k; b++) {
-                float *lg = model_spec_row_logits(&rt->m, b);
+                float *lg = wide ? model_score_row_logits(&rt->m, b)
+                                 : model_spec_row_logits(&rt->m, b);
                 // raw-logit log-softmax through the one normalizer every
                 // reported logprob uses (engine_logsumexp, engine.h)
                 int arg = 0;
@@ -8690,9 +8774,14 @@ static int run_score(cli_opts *o, cli_run *rt, const char *load_path) {
            json_numg(nt, 9, nll), json_numg(nm, 9, mean), json_numg(np, 9, exp(mean)),
            n_special, sroute);
     if (ref_on) {
+        // full rows: the exact full-vocabulary KL; a topk reference: the
+        // pooled top-K KL, a lower bound on it (ref_logits.h)
+        char kl_method[40];
+        if (ref_r.m.topk) snprintf(kl_method, sizeof kl_method, "pooled-top%d-f64", (int)ref_r.m.topk);
+        else snprintf(kl_method, sizeof kl_method, "full-vocab-f64");
         printf(",\"ref_manifest_sha256\":\"%s\",\"ref_logits_sha256\":\"%s\","
-               "\"ref_kl_method\":\"full-vocab-f64\",\"ref_rows\":[",
-               ref_r.m.manifest_sha256, ref_r.m.logits_sha256);
+               "\"ref_kl_method\":\"%s\",\"ref_rows\":[",
+               ref_r.m.manifest_sha256, ref_r.m.logits_sha256, kl_method);
         for (int i = 0; i < n_ref_rows; i++) {
             const ref_logits_row_result *rr = &ref_rows[i];
             printf("%s{\"pos\":%d,\"kld\":%.17g,\"gold_margin\":%.17g,"
@@ -8981,7 +9070,8 @@ static int run_bench(cli_opts *o, cli_run *rt) {
         fprintf(stderr, "error: out of memory building benchmark prompt\n");
         return 1;
     }
-    n_prompt = tok_encode(&rt->tok, p, rt->toks, (int)rt->tok_cap, !o->no_bos, true);
+    n_prompt = tok_encode(&rt->tok, p, rt->toks, (int)rt->tok_cap, !o->no_bos,
+                              !rt->tok.literal_controls);
     if (n_prompt < 0) {
         fprintf(stderr, "error: out of memory tokenizing benchmark prompt\n");
         free(p);
@@ -9122,7 +9212,8 @@ static int run_oneshot(cli_opts *o, cli_run *rt, const char *load_path, bool wm_
     int n_prompt, n_gen;
     // one-shot completion
     char *p = prompt_copy(o->prompt);
-    n_prompt = tok_encode(&rt->tok, p, rt->toks, (int)rt->tok_cap, !o->no_bos, true);
+    n_prompt = tok_encode(&rt->tok, p, rt->toks, (int)rt->tok_cap, !o->no_bos,
+                              !rt->tok.literal_controls);
     if (n_prompt < 0) { fprintf(stderr, "error: out of memory tokenizing prompt\n"); free(p); return 1; }
     if (n_prompt == 0) { fprintf(stderr, "error: empty prompt\n"); free(p); return 1; }
     if (n_prompt >= rt->m.n_ctx) {

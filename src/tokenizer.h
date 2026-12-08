@@ -65,6 +65,11 @@ typedef struct {
     // the publisher's BPE takes a pre-token that is a vocabulary entry whole,
     // before any merge (tokenizer.json "ignore_merges")
     bool     ignore_merges;
+    // R22.11: a control token's spelling in caller text is ordinary text, as
+    // the publisher's encoder reads it (Qwen4: tokenize_segment with
+    // allow_special=False). Raw prompts (TOK_RAW) read as TOK_TEXT; control
+    // tokens enter only through a template's own runs, or as ids.
+    bool     literal_controls;
     // A BPE file's tokenizer.ggml.pre value that names no split rule here, so
     // GPT2 is assumed; "" when the name is known or absent, or when the
     // vocabulary is not plain BPE (no other model reads the split). Characters outside
@@ -126,7 +131,8 @@ size_t tok_strip_marks(char *s);
 // spells the test fixture's space as three tokens, 81 for a 39-byte text.
 // This one sizes the buffer to the text, growing until the encoding fits
 // with `spare` slots after it. TOK_TEXT is caller text (no control tokens),
-// TOK_RAW a caller-composed prompt (specials recognized anywhere), TOK_PROMPT
+// TOK_RAW a caller-composed prompt (specials recognized anywhere; read as
+// TOK_TEXT under literal_controls), TOK_PROMPT
 // a rendered prompt (control tokens inside the marks only). Returns the
 // token count with the buffer in *out, the caller's to free, or -1 on
 // allocation failure (*out NULL).

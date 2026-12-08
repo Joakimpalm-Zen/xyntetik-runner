@@ -445,6 +445,15 @@ static bool bind_hc_block(model_t *m, gguf_file *g, layer_t *l, int i) {
               !check_shape(w[2], m->qwen4_index_dim, 1, w[2]->name, i) ||
               !check_shape(w[3], m->qwen4_index_dim, 1, w[3]->name, i))))
             return false;
+        // the indexer runs on the trunk of a text export (qsa_select); its
+        // norms are read whole per row, so they are kept as F32
+        if (m->qwen4_text_export && m->qwen4_index_dim && i < m->n_layer) {
+            l->idx_wq = w[0];
+            l->idx_wk = w[1];
+            l->idx_qnorm = tensor_to_f32(w[2], m->qwen4_index_dim, &ok);
+            l->idx_knorm = tensor_to_f32(w[3], m->qwen4_index_dim, &ok);
+            if (!ok) return false;
+        }
     }
     if (i == m->ple4_layer) {
         l->ple4 = true;
@@ -1016,7 +1025,7 @@ int model_kv_ring_resolve(int mode, const char **src) {
 // build, or "" (model_gpu_odd_head_why, the load's own rule).
 typedef struct { uint64_t *kv_dim; uint64_t n_head, head_dim_max, kv_dim_max; int trunk; bool v_shared;
                  unsigned kv_formats; uint64_t routed; int n_expert, n_expert_used;
-                 int ctx_cap, n_ctx_train;
+                 int ctx_cap, n_ctx_train, qsa_budget; bool qsa;
                  bool moe_host_default, inference_gated; char head_why[200]; } fit_geom;
 
 // R3.44: the qwen35 family's Gated DeltaNet layers own no KV rows
@@ -1039,7 +1048,8 @@ static bool model_plan(model_t *m, gguf_file *g, const model_params *p);
 static bool bind_tensors(model_t *m, gguf_file *g, const model_params *p);
 static int model_ctx_default(int n_ctx_train);
 static bool model_ctx_admit(int cap, const char *arch, int asked, int *n_ctx,
-                            char *why, size_t why_n);
+                            char *why, size_t why_n, int qsa_cpu);
+static bool qsa_device_route_possible(int gpu_mode);
 static void model_free_weights(model_t *m);
 
 // The loader's plan of the header for --info fit: its metadata binders
@@ -1125,6 +1135,8 @@ static bool fit_geometry(gguf_file *g, int n_layer, bool mtp, fit_geom *o,
     o->n_expert = pm.n_expert;
     o->n_expert_used = pm.n_expert_used;
     o->ctx_cap = pm.ctx_cap;
+    o->qsa = pm.qsa;
+    o->qsa_budget = pm.qsa_budget;
     o->n_ctx_train = pm.n_ctx_train;
     o->moe_host_default = model_moe_router_host_default(&pm);
     o->inference_gated = pm.qwen4_text_export;
@@ -1154,7 +1166,7 @@ static uint64_t fit_kv_row(uint64_t d, int kind, bool v_shared) {
     }
 }
 
-bool model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, model_fit *out) {
+bool model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, int gpu_mode, model_fit *out) {
     memset(out, 0, sizeof(*out));
     char key[128];
     const char *arch = gguf_get_str(g, "general.architecture", "");
@@ -1191,8 +1203,12 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, model_fit *out) {
                                 out->route_why, sizeof out->route_why);
     }
     out->n_ctx = n_ctx_want > 0 ? n_ctx_want : model_ctx_default(geo.n_ctx_train);
-    if (!model_ctx_admit(geo.ctx_cap, out->arch, n_ctx_want, &out->n_ctx,
-                         out->refused, sizeof out->refused)) {
+    // the load's own rule (runtime_context): QSA runs past top_k on the CPU route only
+    bool fit_dev = geo.qsa && qsa_device_route_possible(gpu_mode);
+    int fit_cap = fit_dev ? geo.qsa_budget : geo.ctx_cap;
+    int fit_qsa = !geo.qsa ? 0 : fit_dev ? -1 : 1;
+    if (!model_ctx_admit(fit_cap, out->arch, n_ctx_want, &out->n_ctx,
+                         out->refused, sizeof out->refused, fit_qsa)) {
         free(geo.kv_dim);
         return false;
     }
@@ -2718,6 +2734,7 @@ static const size_t LAYER_OWNED[] = {
     offsetof(layer_t, hc_attn_norm), offsetof(layer_t, hc_ffn_norm),
     offsetof(layer_t, ple4_norm_key), offsetof(layer_t, ple4_norm_query),
     offsetof(layer_t, ple4_norm_conv), offsetof(layer_t, ple4_conv_w),
+    offsetof(layer_t, idx_qnorm), offsetof(layer_t, idx_knorm),
     offsetof(layer_t, ffn_pre_norm2_w), offsetof(layer_t, ffn_post_norm1_w),
     offsetof(layer_t, ffn_post_norm2_w), offsetof(layer_t, ssm_dt), offsetof(layer_t, ssm_a),
     offsetof(layer_t, ssm_norm_w), offsetof(layer_t, ssm_conv_w),
@@ -2764,7 +2781,10 @@ static const size_t MODEL_RUNTIME_OWNED[] = {
     offsetof(model_t, moe_gath), offsetof(model_t, moe_gate_b), offsetof(model_t, moe_up_b),
     offsetof(model_t, moe_dexp_b), offsetof(model_t, moe_sel), offsetof(model_t, moe_selw),
     offsetof(model_t, moe_trace_norms), offsetof(model_t, moe_gidx), offsetof(model_t, moe_gw),
-    offsetof(model_t, moe_probe_hist),
+    offsetof(model_t, moe_probe_hist), offsetof(model_t, qsa_slot),
+    offsetof(model_t, qsa_kraw), offsetof(model_t, qsa_kgrp), offsetof(model_t, qsa_q),
+    offsetof(model_t, qsa_k), offsetof(model_t, qsa_score), offsetof(model_t, qsa_gap),
+    offsetof(model_t, qsa_keep), offsetof(model_t, qsa_masked),
 };
 
 // Frees each row's pointer in `base` and clears it. The rows are fields of
@@ -4112,6 +4132,12 @@ static bool bind_meta_qwen35(model_t *m, gguf_file *g, const char *arch) {
 // The published array and the preview's interval describe the same trunk
 // layout. Refuse disagreements while recurrence and KV layout share the
 // interval. The compressed attention path will consume the ratios directly.
+// R22.11: the context a Qwen4 text export's sparse attention is admitted to on
+// the CPU route: the longest context checked against the publisher's reference
+// so far (the R22 gate's longest text, 33,215 tokens). It is lifted when the
+// paging and placement evidence for longer contexts exists, not before.
+#define QWEN4_CPU_CTX 33215
+
 static bool check_qwen4_layer_keys(model_t *m, gguf_file *g, const char *arch,
                                    uint32_t topk) {
     char key[128];
@@ -4147,6 +4173,7 @@ static bool check_qwen4_layer_keys(model_t *m, gguf_file *g, const char *arch,
         }
         if (ratio) group = ratio;
     }
+    m->qsa_ratio = (int)group;   // 0: no block compresses (dense everywhere)
     return true;
 }
 
@@ -4200,6 +4227,17 @@ static bool bind_meta_qwen4exp(model_t *m, gguf_file *g, const char *arch) {
         return false;
     }
     if (!check_qwen4_layer_keys(m, g, arch, topk)) return false;
+    // R22.11: a text export's indexer runs on the CPU route (qsa_select), so its
+    // context is admitted past top_k, up to the longest context checked against
+    // the publisher's reference (QWEN4_CPU_CTX). The device route has no indexer yet and
+    // stays at top_k (runtime_context). RUNNER_QWEN4_CTX_CAP is a developer
+    // switch for tests: a row claims no context that was not run.
+    if (m->qwen4_text_export && m->qsa_ratio > 0 && m->qwen4_index_dim > 0) {
+        m->qsa = true;
+        m->qsa_budget = m->ctx_cap;
+        long cap = env_i64("RUNNER_QWEN4_CTX_CAP", 1, INT_MAX, QWEN4_CPU_CTX);
+        m->ctx_cap = (int)cap;
+    }
 
     // Qwen4 declares one required Engram block. Older qwen4exp variants
     // can omit it, but a table with no matching metadata cannot be used.
@@ -6943,13 +6981,31 @@ static int model_ctx_default(int n_ctx_train) {
 // The context against the file's admitted cap (model_t.ctx_cap, R6.68.55): a
 // context the caller asked for past it is refused with the reason in `why`,
 // one the load chose (the default, a reservation's auto-fit) is held to it.
+// R22.11: whether a load could put Qwen4's attention on a device, which has
+// no sparse attention yet: not under --gpu off, and not on a machine with no
+// device this build can use (there the route is the CPU's whatever -g says)
+static bool qsa_device_route_possible(int gpu_mode) {
+    char name[256];
+    return gpu_mode != GPU_OFF && gpu_available(name, (int)sizeof name);
+}
+
 static bool model_ctx_admit(int cap, const char *arch, int asked, int *n_ctx,
-                            char *why, size_t why_n) {
+                            char *why, size_t why_n, int qsa_cpu) {
     if (cap <= 0 || *n_ctx <= cap) return true;
     if (asked > 0) {
-        snprintf(why, why_n, "%s sparse attention (indexer top_k %d) is not "
-                 "implemented; this build runs it dense and admits contexts up "
-                 "to %d tokens (asked %d)", arch, cap, cap, asked);
+        if (qsa_cpu > 0)
+            snprintf(why, why_n, "%s sparse attention runs on the CPU route up to %d "
+                     "tokens, the longest context checked against the publisher's "
+                     "reference so far (asked %d)", arch, cap, asked);
+        else if (qsa_cpu < 0)
+            snprintf(why, why_n, "%s sparse attention runs on the CPU route only in "
+                     "this build: with a GPU route possible the context is held to the "
+                     "indexer's top_k, %d tokens (asked %d); --gpu off admits more", arch,
+                     cap, asked);
+        else
+            snprintf(why, why_n, "%s sparse attention (indexer top_k %d) is not "
+                     "implemented; this build runs it dense and admits contexts up "
+                     "to %d tokens (asked %d)", arch, cap, cap, asked);
         return false;
     }
     *n_ctx = cap;
@@ -7016,13 +7072,22 @@ static bool runtime_context(model_t *m, const model_params *p) {
     if (n_ctx <= 0) n_ctx = model_ctx_default(m->n_ctx_train);
     char why[256];
     int chosen = n_ctx;
-    if (!model_ctx_admit(m->ctx_cap, m->arch, p->n_ctx, &n_ctx, why, sizeof why)) {
+    // QSA has no device path yet: with a GPU route possible, top_k holds
+    bool dev = m->qsa && qsa_device_route_possible(p->gpu_mode);
+    int cap = dev ? m->qsa_budget : m->ctx_cap;
+    int qsa_cpu = !m->qsa ? 0 : dev ? -1 : 1;
+    if (!model_ctx_admit(cap, m->arch, p->n_ctx, &n_ctx, why, sizeof why, qsa_cpu)) {
         fprintf(stderr, "error: %s\n", why);
         return false;
     }
-    if (n_ctx < chosen)
+    if (n_ctx < chosen && !m->qsa)
         fprintf(stderr, "%s: context %d, the indexer's top_k (sparse attention runs "
                 "dense, which is exact up to it)\n", m->arch, n_ctx);
+    else if (n_ctx < chosen)
+        fprintf(stderr, "%s: context %d, %s\n", m->arch, n_ctx, qsa_cpu > 0
+                ? "the longest context its sparse attention is checked to on the CPU route"
+                : "the indexer's top_k: the device route has no sparse attention yet "
+                  "(--gpu off admits more)");
     m->n_ctx = n_ctx;
     int batch_default = model_batch_default(p->gpu_mode, plat_ram_bytes());
     m->n_batch = p->n_batch > 0 ? p->n_batch : batch_default;
@@ -7271,6 +7336,30 @@ static bool runtime_buffers(model_t *m, int n_ctx, int B, int q_dim, int kv_dim,
             if (!m->ple4_emb || !m->ple4_tmp || !m->ple4_conv_hist || !m->ple4_prev) return false;
             for (int i = 0; i < m->n_ctx + B; i++) m->ple4_prev[i] = -1;
         }
+    }
+    if (m->qsa && n_ctx >= m->qsa_budget + m->qsa_ratio) {
+        // R22.11: the indexer's state, only where a row can see more complete
+        // groups than the budget (below that every row attends every position
+        // and the selection is the whole causal span)
+        int ns = 0;
+        m->qsa_slot = malloc(sizeof(int) * (size_t)m->n_layer);
+        if (!m->qsa_slot) return false;
+        for (int l = 0; l < m->n_layer; l++) m->qsa_slot[l] = m->layers[l].idx_wq ? ns++ : -1;
+        size_t D = (size_t)m->qwen4_index_dim, H = (size_t)m->qwen4_index_heads;
+        m->qsa_n_slots = ns;
+        m->qsa_groups  = n_ctx / m->qsa_ratio + 1;
+        size_t G = (size_t)m->qsa_groups;
+        m->qsa_kraw   = malloc(sizeof(float) * (size_t)ns * (size_t)n_ctx * D);
+        m->qsa_kgrp   = malloc(sizeof(float) * (size_t)ns * G * D);
+        m->qsa_q      = malloc(sizeof(float) * (size_t)B * H * D);
+        m->qsa_k      = malloc(sizeof(float) * (size_t)B * D);
+        m->qsa_score  = malloc(sizeof(float) * (size_t)B * 2 * G);
+        m->qsa_gap    = calloc((size_t)B, sizeof(float));
+        m->qsa_keep   = calloc((size_t)B * G, 1);
+        m->qsa_masked = calloc((size_t)B, 1);
+        if (!ns || !m->qsa_kraw || !m->qsa_kgrp || !m->qsa_q || !m->qsa_k || !m->qsa_score ||
+            !m->qsa_gap || !m->qsa_keep || !m->qsa_masked)
+            return false;
     }
     m->xb     = malloc(sizeof(float) * (size_t)B * xdim);
     m->xb2    = malloc(sizeof(float) * (size_t)B * xdim);
@@ -8372,6 +8461,27 @@ static void rope_apply(model_t *m, float *v, int n_heads, int pos, int layer) {
     }
 }
 
+// Rope one head's slice in place. rope_apply() strides over n_heads of a full
+// row at the attention's head width; Qwen4's sparse-attention indexer (R22.11)
+// ropes its own query heads, at the indexer's width, one at a time, so this is
+// the same rotation with the head loop removed: one definition of the angles,
+// shared through the same tables.
+static void rope_head(const model_t *m, float *p, int layer, int pos) {
+    bool local = model_is_swa(m, layer);
+    int half   = model_rope_dim(m, layer) / 2;
+    const float *fr = local ? m->rope_inv_freq_local : m->rope_inv_freq;
+    float ms = model_rope_mscale(m, layer);
+    for (int j = 0; j < half; j++) {
+        float a = pos * fr[j];
+        float c = cosf(a) * ms, sn = sinf(a) * ms;
+        float *p0 = m->rope_neox ? p + j : p + 2 * j;
+        float *p1 = m->rope_neox ? p + j + half : p0 + 1;
+        float x0 = *p0, x1 = *p1;
+        *p0 = x0 * c - x1 * sn;
+        *p1 = x0 * sn + x1 * c;
+    }
+}
+
 typedef struct {
     model_t *m;
     const uint8_t *kc, *vc; // this layer's cache (f16 rows or q8_0 blocks)
@@ -8385,7 +8495,20 @@ typedef struct {
     int kk, vk;             // K / V cache kind: 0 f16, 1 q8_0, 2 fp4
     float scale;
     const float *sinks;     // gpt-oss per-head sink logits, or NULL
+    // QSA (R22.11, attn_qsa): a sparse row attends the complete groups whose
+    // byte in gkeep is set and every position from gfull on (its own
+    // incomplete group). NULL attends the whole span, as every other row does.
+    const uint8_t *gkeep;
+    int          gratio, gfull;
 } attn_job;
+
+// Whether position t is in this row's selection. The publisher masks the rest
+// with the float32 minimum before a dense softmax, so their weights are 0 and
+// their terms add nothing; skipping them in the scores, the softmax and the
+// values is that arithmetic without the dead terms.
+static inline bool attn_kept(const attn_job *j, int t) {
+    return !j->gkeep || t >= j->gfull || j->gkeep[t / j->gratio];
+}
 
 // One head's scores att[t] = q.k_t * scale for t in [t_lo, t_hi]. Each score
 // is one dot computed whole, so which call computes it cannot change its bits.
@@ -8402,6 +8525,7 @@ static __attribute__((noinline)) void attn_scores(const attn_job *j, int h,
     int kvh = h / kv_mul;
     size_t hoff_k = kv_bytes_of_kind(j->kk, (size_t)kvh * hd);
     for (int t = t_lo; t <= t_hi; t++) {
+        if (!attn_kept(j, t)) continue;
         // att[] stays indexed by ABSOLUTE position (it is n_ctx wide and
         // softmax works on the [t0, pos] span); only the cache row moves.
         size_t slot = j->ring ? (size_t)(t % j->ring) : (size_t)t;
@@ -8428,6 +8552,18 @@ static __attribute__((noinline)) void attn_scores(const attn_job *j, int h,
 // its vectorized exp both depend on where a range starts.
 static __attribute__((noinline)) void attn_softmax(const attn_job *j, int h) {
     float *att = j->m->att + (size_t)h * j->m->n_ctx;
+    if (j->gkeep) {
+        // a sparse row (QSA): softmax() over its selected positions only, in
+        // position order; the others are never read (attn_values skips them)
+        float mx = -FLT_MAX, s = 0;
+        for (int t = j->t0; t <= j->pos; t++)
+            if (attn_kept(j, t) && att[t] > mx) mx = att[t];
+        for (int t = j->t0; t <= j->pos; t++)
+            if (attn_kept(j, t)) { att[t] = expf(att[t] - mx); s += att[t]; PM_IN_ORDER(s); }
+        for (int t = j->t0; t <= j->pos; t++)
+            if (attn_kept(j, t)) att[t] /= s;
+        return;
+    }
     if (j->sinks) softmax_sink(att + j->t0, j->pos + 1 - j->t0, j->sinks[h]);
     else          softmax(att + j->t0, j->pos + 1 - j->t0);
 }
@@ -8476,6 +8612,7 @@ static __attribute__((noinline)) void attn_values(const attn_job *j, int h,
         for (; c0 + VT <= n; c0 += VT) {
             float acc[VT] = { 0 };
             for (int t = j->t0; t <= j->pos; t++) {
+                if (!attn_kept(j, t)) continue;
                 size_t slot = j->ring ? (size_t)(t % j->ring) : (size_t)t;
                 const f16_t *vh = (const f16_t *)(j->vc + slot * j->v_row_b + hoff_v) + c0;
                 float a = att[t];
@@ -8490,6 +8627,7 @@ static __attribute__((noinline)) void attn_values(const attn_job *j, int h,
     }
 #endif
     for (int t = j->t0; t <= j->pos; t++) {
+        if (!attn_kept(j, t)) continue;
         size_t slot = j->ring ? (size_t)(t % j->ring) : (size_t)t;
         const uint8_t *vt = j->vc + slot * j->v_row_b + hoff_v;
         float a = att[t];
@@ -9249,6 +9387,21 @@ static void dbg_stat_f16(const char *tag, int layer, const f16_t *v, size_t n) {
 // zero cost when unset (one cached getenv + a cached FILE*, same shape as
 // dbg_act_mode above). The CUDA paths write theirs through
 // model_moe_trace_route, norms included.
+// RUNNER_REPLAY_DIFFS=path (R22.11, G3b): under RUNNER_MOE_REPLAY or
+// RUNNER_QSA_REPLAY, one JSONL line for every routing or group selection the
+// replay changed from this run's own choice, written before the pin is
+// applied: {"kind":"experts"|"groups","pos","layer","own_only":[...],
+// "imposed_only":[...], ...} with this run's own values at its cut (experts:
+// "own_logprob" of each id in either list and "own_cut", the log-probability
+// of its last kept and first dropped expert; groups: "own_score" of each group
+// in either list, "own_last_kept" and "own_gap"). The reference's side of a
+// near-tie comes from its own gap traces. Off by default.
+static FILE *replay_diffs_file(void) {
+    static plat_env_file f;
+    return plat_env_file_get(&f, "RUNNER_REPLAY_DIFFS");
+}
+static pthread_mutex_t g_diffs_mu = PTHREAD_MUTEX_INITIALIZER;
+
 static FILE *moe_trace_file(void) {
     static plat_env_file f;   // any slot may ask first (compat.h)
     return plat_env_file_get(&f, "RUNNER_MOE_TRACE");
@@ -9431,12 +9584,18 @@ static void act_trace_route(int pos, int layer, const int *sel, const float *sel
 // choice and counters).
 #define ROUTE_USED_MAX 64   // experts a token uses; every admitted family is under it
 typedef struct { int pos, layer, n; int ids[ROUTE_USED_MAX]; } route_rec;
+// R22.11: per layer, the routings forced and how many of those forced another
+// expert SET than this run's own choice (the counts above are per expert slot,
+// so a set chosen in another order counts there too); the CPU routers only
+#define ROUTE_LAYERS_MAX 512
 static struct {
     _Atomic bool tried;
     bool on;
     route_rec *r;
     size_t n;
     _Atomic unsigned long forced, differed, missing;
+    _Atomic unsigned long l_forced[ROUTE_LAYERS_MAX], l_differed[ROUTE_LAYERS_MAX],
+                          l_swapped[ROUTE_LAYERS_MAX];
 } g_replay;
 static pthread_mutex_t g_replay_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -9452,6 +9611,69 @@ static void route_replay_report(void) {
             "were not in the trace and routed as usual\n",
             (unsigned long)g_replay.forced, (unsigned long)g_replay.differed,
             (unsigned long)g_replay.missing);
+    for (int l = 0; l < ROUTE_LAYERS_MAX; l++)
+        if (g_replay.l_forced[l])
+            fprintf(stderr, "moe-replay: layer %d: %lu routings forced, %lu of them another "
+                    "expert set than this run's own (%lu experts swapped)\n", l,
+                    (unsigned long)g_replay.l_forced[l], (unsigned long)g_replay.l_differed[l],
+                    (unsigned long)g_replay.l_swapped[l]);
+}
+
+// One forced routing's per-layer count: this run's own choice made as the
+// CPU routers make it (`used` rounds of the largest score, a tie to the lowest
+// index) against the forced set, compared as sets.
+// the position a forced routing belongs to, for its RUNNER_REPLAY_DIFFS line:
+// set by route_replay_ids, read by the router it feeds on the same thread
+static _Thread_local int g_route_pos = -1;
+
+static void route_replay_note(int layer, const float *scores, int ne, int used,
+                              const int *forced) {
+    if (layer < 0 || layer >= ROUTE_LAYERS_MAX || ne > 4096 || used > ROUTE_USED_MAX) return;
+    uint8_t taken[4096];
+    memset(taken, 0, (size_t)ne);
+    for (int t = 0; t < used; t++) {
+        int best = -1;
+        for (int e = 0; e < ne; e++)
+            if (!taken[e] && (best < 0 || scores[e] > scores[best])) best = e;
+        if (best >= 0) taken[best] = 1;
+    }
+    int same = 0;
+    for (int t = 0; t < used; t++) same += forced[t] >= 0 && forced[t] < ne && taken[forced[t]];
+    g_replay.l_forced[layer]++;
+    if (same != used) {
+        g_replay.l_differed[layer]++;
+        g_replay.l_swapped[layer] += (unsigned long)(used - same);
+        FILE *fp = replay_diffs_file();
+        if (fp) {
+            // the own cut: the smallest kept and the largest dropped score
+            int lk = -1, fd = -1;
+            for (int e = 0; e < ne; e++) {
+                if (taken[e] && (lk < 0 || scores[e] < scores[lk])) lk = e;
+                if (!taken[e] && (fd < 0 || scores[e] > scores[fd])) fd = e;
+            }
+            uint8_t imp[4096];
+            memset(imp, 0, (size_t)ne);
+            for (int t = 0; t < used; t++) if (forced[t] >= 0 && forced[t] < ne) imp[forced[t]] = 1;
+            char nb[32];
+            pthread_mutex_lock(&g_diffs_mu);
+            fprintf(fp, "{\"kind\":\"experts\",\"pos\":%d,\"layer\":%d,\"own_only\":[", g_route_pos, layer);
+            int k = 0;
+            for (int e = 0; e < ne; e++) if (taken[e] && !imp[e]) fprintf(fp, "%s%d", k++ ? "," : "", e);
+            fprintf(fp, "],\"imposed_only\":[");
+            k = 0;
+            for (int e = 0; e < ne; e++) if (imp[e] && !taken[e]) fprintf(fp, "%s%d", k++ ? "," : "", e);
+            fprintf(fp, "],\"own_logprob\":{");
+            k = 0;
+            for (int e = 0; e < ne; e++)
+                if (taken[e] != imp[e])
+                    fprintf(fp, "%s\"%d\":%s", k++ ? "," : "", e,
+                            json_numg(nb, 9, scores[e] > 0 ? log((double)scores[e]) : -1e300));
+            fprintf(fp, "},\"own_cut\":[%s,", json_numg(nb, 9, lk >= 0 && scores[lk] > 0 ? log((double)scores[lk]) : -1e300));
+            fprintf(fp, "%s]}\n", json_numg(nb, 9, fd >= 0 && scores[fd] > 0 ? log((double)scores[fd]) : -1e300));
+            fflush(fp);
+            pthread_mutex_unlock(&g_diffs_mu);
+        }
+    }
 }
 
 // The value after "key": in one JSON line, past any whitespace, or NULL.
@@ -9542,6 +9764,7 @@ static void route_replay_load(void) {
 // The recorded experts for (pos, layer), or NULL. A record with another
 // expert count than the model's is a trace of another model: refused.
 static const int *route_replay_ids(int pos, int layer, int used) {
+    g_route_pos = pos;
     if (!g_replay.tried) route_replay_load();
     if (!g_replay.on || pos < 0) return NULL;
     route_rec key = { .pos = pos, .layer = layer };
@@ -9656,6 +9879,8 @@ size_t model_moe_pin_replay(bool on, const char **why) {
             g_replay.r = g_pin.r;
             g_replay.n = n = g_pin.n;
             g_replay.forced = g_replay.differed = g_replay.missing = 0;
+            for (int l = 0; l < ROUTE_LAYERS_MAX; l++)
+                g_replay.l_forced[l] = g_replay.l_differed[l] = g_replay.l_swapped[l] = 0;
             g_replay.on = true;
         } else {
             cause = "a duplicate (position, layer) in the CPU run's routing";
@@ -9675,6 +9900,183 @@ void model_moe_pin_counts(unsigned long *forced, unsigned long *differed,
 
 bool model_moe_trace_on(void) {
     return moe_trace_file() != NULL;
+}
+
+// ------------------------------------------------------ QSA trace and replay (R22.11)
+// The Qwen4 sparse attention's group selection (attn_qsa), seen and pinned the
+// way RUNNER_MOE_TRACE and RUNNER_MOE_REPLAY see and pin the routing, in the
+// layout of the reference driver (scripts/qwen4-reference.py, its trace files)
+// so one script compares the two sides:
+//   groups-LL.i32     a row a position of budget / ratio little-endian int32
+//                     group ids: the complete groups the row attends,
+//                     ascending, -1 after the last (order within a row carries
+//                     no meaning; the driver's is the publisher's top-k order)
+//   group-gap-LL.f32  a float32 a position: the last kept minus the first
+//                     dropped eligible group score of this run's own ranking,
+//                     NaN where no eligible group was dropped
+// LL is the layer index, two digits. A row is written at its position's
+// offset, so one sequence from position 0 gives the driver's layout; a served
+// run with several sequences overwrites rows. Both are off by default and cost
+// one cached getenv when unset. The trace sees the host forward (--gpu off).
+//
+// RUNNER_QSA_TRACE=dir writes those two files for every layer with an
+// indexer, created at the first row this process writes.
+//
+// RUNNER_QSA_REPLAY=dir reads groups-LL.i32 files of that layout (the
+// driver's, or an earlier RUNNER_QSA_TRACE) and makes every sparse row attend
+// the recorded groups in place of its own choice: a measurement switch, so two
+// runs compared under one replay differ by their arithmetic and never by a
+// selection flip. Only a row with more complete groups than the budget selects
+// anything (the others attend their whole causal span) and only those are
+// counted. At exit it says, per layer, how many selections it imposed, how many
+// of those differed from this run's own choice, how many groups that swapped,
+// and how many sparse rows found no recorded row and kept their own. An
+// imposed count of 0 is a replay that did nothing.
+#define QSA_LAYERS_MAX 512
+static struct {
+    _Atomic bool tried;
+    bool on;
+    char dir[4096];
+    FILE *f[QSA_LAYERS_MAX];
+    long rows[QSA_LAYERS_MAX];
+    _Atomic unsigned long imposed[QSA_LAYERS_MAX], differed[QSA_LAYERS_MAX],
+                          swapped[QSA_LAYERS_MAX], missing[QSA_LAYERS_MAX];
+} g_qsa_replay;
+static struct {
+    _Atomic bool tried;
+    bool on;
+    char dir[4096];
+    FILE *groups[QSA_LAYERS_MAX], *gap[QSA_LAYERS_MAX];
+} g_qsa_trace;
+static pthread_mutex_t g_qsa_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void qsa_replay_report(void) {
+    unsigned long ti = 0, td = 0, ts = 0, tm = 0;
+    for (int l = 0; l < QSA_LAYERS_MAX; l++) {
+        unsigned long i = g_qsa_replay.imposed[l], d = g_qsa_replay.differed[l],
+                      sw = g_qsa_replay.swapped[l], mi = g_qsa_replay.missing[l];
+        if (!g_qsa_replay.f[l] && !i && !mi) continue;
+        fprintf(stderr, "qsa-replay: layer %d: %lu selections imposed, %lu of them differed "
+                "from this run's own (%lu groups swapped); %lu sparse rows had no recorded "
+                "row\n", l, i, d, sw, mi);
+        ti += i; td += d; ts += sw; tm += mi;
+    }
+    fprintf(stderr, "qsa-replay: %lu selections imposed in all, %lu of them differed (%lu "
+            "groups swapped); %lu sparse rows had no recorded row\n", ti, td, ts, tm);
+}
+
+static bool qsa_replay_on(void) {
+    if (g_qsa_replay.tried) return g_qsa_replay.on;
+    pthread_mutex_lock(&g_qsa_mu);
+    if (!g_qsa_replay.tried) {
+        const char *dir = getenv("RUNNER_QSA_REPLAY");
+        if (dir && *dir) {
+            if (strlen(dir) + 32 > sizeof g_qsa_replay.dir) {
+                fprintf(stderr, "error: RUNNER_QSA_REPLAY: the path is too long\n");
+                exit(1);
+            }
+            snprintf(g_qsa_replay.dir, sizeof g_qsa_replay.dir, "%s", dir);
+            g_qsa_replay.on = true;
+            atexit(qsa_replay_report);
+            fprintf(stderr, "qsa-replay: group selection pinned to %s/groups-LL.i32\n", dir);
+        }
+        g_qsa_replay.tried = true;
+    }
+    pthread_mutex_unlock(&g_qsa_mu);
+    return g_qsa_replay.on;
+}
+
+// The recorded groups of (layer, pos) into ids[gb]: false when the layer's
+// file holds no row for pos. A file that is missing, or is not whole rows of
+// gb ids, is a replay of another model: refused.
+static bool qsa_replay_row(int layer, int pos, int gb, int32_t *ids) {
+    if (layer < 0 || layer >= QSA_LAYERS_MAX) return false;
+    pthread_mutex_lock(&g_qsa_mu);
+    FILE *f = g_qsa_replay.f[layer];
+    if (!f) {
+        char path[4200];
+        snprintf(path, sizeof path, "%s/groups-%02d.i32", g_qsa_replay.dir, layer);
+        f = plat_fopen(path, "rb");
+        long size = -1;
+        if (f && fseek(f, 0, SEEK_END) == 0) size = ftell(f);
+        if (!f || size < 0 || size % ((long)gb * 4)) {
+            fprintf(stderr, "error: RUNNER_QSA_REPLAY: %s %s\n", path, !f ? "cannot be opened"
+                    : "is not whole rows of this model's selection (budget / ratio int32 ids)");
+            exit(1);
+        }
+        g_qsa_replay.f[layer] = f;
+        g_qsa_replay.rows[layer] = size / ((long)gb * 4);
+    }
+    bool have = pos < g_qsa_replay.rows[layer];
+    if (have && (fseek(f, (long)pos * gb * 4, SEEK_SET) != 0 ||
+                 fread(ids, 4, (size_t)gb, f) != (size_t)gb)) {
+        fprintf(stderr, "error: RUNNER_QSA_REPLAY: layer %d position %d cannot be read\n",
+                layer, pos);
+        exit(1);
+    }
+    pthread_mutex_unlock(&g_qsa_mu);
+    return have;
+}
+
+static void qsa_trace_close(void) {
+    pthread_mutex_lock(&g_qsa_mu);
+    for (int l = 0; l < QSA_LAYERS_MAX; l++) {
+        if (g_qsa_trace.groups[l]) fclose(g_qsa_trace.groups[l]);
+        if (g_qsa_trace.gap[l]) fclose(g_qsa_trace.gap[l]);
+        g_qsa_trace.groups[l] = g_qsa_trace.gap[l] = NULL;
+    }
+    pthread_mutex_unlock(&g_qsa_mu);
+}
+
+static bool qsa_trace_on(void) {
+    if (g_qsa_trace.tried) return g_qsa_trace.on;
+    pthread_mutex_lock(&g_qsa_mu);
+    if (!g_qsa_trace.tried) {
+        const char *dir = getenv("RUNNER_QSA_TRACE");
+        if (dir && *dir) {
+            if (strlen(dir) + 32 > sizeof g_qsa_trace.dir || !plat_mkdir_exist_ok(dir)) {
+                fprintf(stderr, "error: RUNNER_QSA_TRACE=%s cannot be made a directory\n", dir);
+                exit(1);
+            }
+            snprintf(g_qsa_trace.dir, sizeof g_qsa_trace.dir, "%s", dir);
+            g_qsa_trace.on = true;
+            atexit(qsa_trace_close);
+        }
+        g_qsa_trace.tried = true;
+    }
+    pthread_mutex_unlock(&g_qsa_mu);
+    return g_qsa_trace.on;
+}
+
+// One row of each trace file at pos: ids[gb], and the gap (NaN when !has_gap).
+static void qsa_trace_row(int layer, int pos, int gb, const int32_t *ids, float gap,
+                          bool has_gap) {
+    if (layer < 0 || layer >= QSA_LAYERS_MAX) return;
+    pthread_mutex_lock(&g_qsa_mu);
+    if (!g_qsa_trace.groups[layer]) {
+        char pg[4200], pp[4200];
+        snprintf(pg, sizeof pg, "%s/groups-%02d.i32", g_qsa_trace.dir, layer);
+        snprintf(pp, sizeof pp, "%s/group-gap-%02d.f32", g_qsa_trace.dir, layer);
+        g_qsa_trace.groups[layer] = plat_fopen(pg, "w+b");
+        g_qsa_trace.gap[layer] = plat_fopen(pp, "w+b");
+        if (!g_qsa_trace.groups[layer] || !g_qsa_trace.gap[layer]) {
+            fprintf(stderr, "error: RUNNER_QSA_TRACE: %s cannot be written\n",
+                    g_qsa_trace.groups[layer] ? pp : pg);
+            exit(1);
+        }
+    }
+    // NaN by its bits: this build's fast math may fold a NaN constant
+    uint32_t gb32 = 0x7fc00000u;
+    if (has_gap) memcpy(&gb32, &gap, 4);
+    FILE *fg = g_qsa_trace.groups[layer], *fp = g_qsa_trace.gap[layer];
+    if (fseek(fg, (long)pos * gb * 4, SEEK_SET) != 0 ||
+        fwrite(ids, 4, (size_t)gb, fg) != (size_t)gb ||
+        fseek(fp, (long)pos * 4, SEEK_SET) != 0 || fwrite(&gb32, 4, 1, fp) != 1) {
+        fprintf(stderr, "error: RUNNER_QSA_TRACE: layer %d position %d cannot be written\n",
+                layer, pos);
+        exit(1);
+    }
+    pthread_mutex_unlock(&g_qsa_mu);
 }
 
 void model_moe_trace_route(int pos, int layer, const int *sel, const float *selw,
@@ -10596,7 +10998,13 @@ static void moe_route(model_t *m, const layer_t *ly, const float *xin,
         }
     }
 
-    // --- top-k over the selection scores, weights read from `probs`
+    // --- top-k over the selection scores, weights read from `probs`. The
+    // selection domain is these scores: the softmax probabilities (plus a
+    // selection bias where the family has one), float32. A tie goes to the
+    // lowest expert index (the strict > below, from expert 0). Qwen4's
+    // publisher selects in the same domain with torch.topk, whose order among
+    // equal probabilities is not specified.
+    if (forced) route_replay_note((int)(ly - m->layers), scores, ne, used, forced);
     float denom = 0.0f;
     for (int t = 0; t < used; t++) {
         int best = 0;
@@ -11140,6 +11548,7 @@ static void gemma_route(model_t *m, const layer_t *ly, const float *h,
     float ssum = 0.0f;
     for (int e = 0; e < ne; e++) { float p = expf(m->moe_logits[e] - mx); m->moe_logits[e] = p; ssum += p; PM_IN_ORDER(ssum); }
     for (int e = 0; e < ne; e++) m->moe_logits[e] /= ssum;
+    if (forced) route_replay_note((int)(ly - m->layers), m->moe_logits, ne, used, forced);
     float denom = 0.0f;
     for (int t = 0; t < used; t++) {
         int best = 0; float bp = -1.0f;
@@ -11311,8 +11720,10 @@ static bool rec_fold(const model_t *m) { return model_has_recurrent(m) && !m->in
 // POST /v1/runner/sessions) ask, so they cannot drift apart: no recurrent state the image does not carry (inkling2_loop's short-convolution histories live in its own cache: rec_fold). A ring with a gap
 // below its span depends on the run (a rewind), and engine_state_save refuses that one when it arises
 bool model_state_resumable(const model_t *m) {
-    return m && (!model_has_recurrent(m) || rec_fold(m));
+    return m && (!model_has_recurrent(m) || rec_fold(m)) && !model_qsa_state_live(m);
 }
+
+bool model_qsa_state_live(const model_t *m) { return m && m->qsa_kraw; }
 
 void model_recurrent_reset(model_t *m) {
     if (!rec_fold(m)) return;   // inkling2: the next forward at 0 starts over
@@ -12649,7 +13060,7 @@ bool model_attn_ref(int T, int n_head, int kv_mul, int hd, int swa, float scale,
         attn_job aj = { &mm, kc, vc, q + (size_t)t * q_dim, ao + (size_t)t * q_dim, t,
                         swa > 0 && t - swa + 1 > 0 ? t - swa + 1 : 0,   // attn_window_start's rule
                         hd, kv_dim, k_row_b, v_row_b, 0,
-                        kind_k, kind_v, scale, NULL };
+                        kind_k, kind_v, scale, NULL, NULL, 0, 0 };
         attn_run(&mm, &aj, n_head);
     }
     free(mm.att);
@@ -13583,7 +13994,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
             attn_job aj = { m, kc_l, vc_l, qt, ao + (size_t)t * q_dim, t,
                            attn_window_start(swa, t),
                            hd, kv_dim, k_row_b, v_row_b, 0,
-                           model_kv_kind_k(m), model_kv_kind_v(m), scale, NULL };
+                           model_kv_kind_k(m), model_kv_kind_v(m), scale, NULL, NULL, 0, 0 };
             attn_run(m, &aj, n_head);
         }
     }
@@ -13596,7 +14007,8 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
                 attn_job aj = { m, kc_l, vc_l, q + (size_t)t * q_dim, ao + (size_t)t * q_dim, t,
                                attn_window_start(swa, t),
                                hd, kv_dim, k_row_b, v_row_b, 0,
-                               model_kv_kind_k(m), model_kv_kind_v(m), scale, NULL };
+                               model_kv_kind_k(m), model_kv_kind_v(m), scale, NULL,
+                               NULL, 0, 0 };
                 attn_run(m, &aj, n_head);
             }
     }
@@ -17101,6 +17513,215 @@ NUM_STAGE void attn_rope_store(model_t *m, const fwd_layer *c) {
     }
 }
 
+// ---- R22.11: QSA, the Qwen4 sparse attention's selection on the CPU route --
+// The publisher's indexer (transformers, Qwen4MoeTextQSAIndexer and
+// select_compression_indices), on one sequence:
+//   q    = index q_proj(x), per head (qwen4_index_heads of qwen4_index_dim)
+//          RMS-normed, then rotated at the row's position (the attention's own
+//          partial rotary; text positions put all three M-RoPE sections at one
+//          position, so the sections are the plain rotation)
+//   k    = index k_proj(x), one head, kept RAW for every position
+//   key  = group g of qsa_ratio positions, once complete: the mean of its raw
+//          keys, RMS-normed, rotated at the group's FIRST position
+//   s(g) = sum over heads of relu(q_h . key_g) / sqrt(dim), for every complete
+//          group g < (p + 1) / ratio
+// A row attends the budget / ratio highest-scoring complete groups and every
+// position of its own incomplete group (the tail, outside the budget). With
+// no more complete groups than that, the selection is every group and the row
+// attends its whole causal span.
+//
+// Ties: the publisher ranks with torch.topk, whose order among equal scores
+// is not specified. Runner's rule is the lower group index: among groups equal
+// to the cut's score, the lowest indices are kept. The router's rule is the
+// same in its own domain (moe_route: the float32 softmax probabilities, the
+// lower expert index). A tie at the cut is rare (two in 39,410 cuts, R22's
+// census) and is where the publisher's choice and this one can part.
+typedef struct { model_t *m; const fwd_layer *c; int slot; } qsa_job;
+
+// The k-th largest of a[0, n) (k from 1), reordering a: a quickselect.
+static float qsa_kth_largest(float *a, int n, int k) {
+    int lo = 0, hi = n - 1, want = k - 1;
+    while (lo < hi) {
+        float piv = a[lo + (hi - lo) / 2];
+        int i = lo, j = hi;
+        while (i <= j) {
+            while (a[i] > piv) i++;
+            while (a[j] < piv) j--;
+            if (i <= j) { float t = a[i]; a[i] = a[j]; a[j] = t; i++; j--; }
+        }
+        if (want <= j) hi = j;
+        else if (want >= i) lo = i;
+        else return a[want];
+    }
+    return a[want];
+}
+
+// Rows [b0, b1): each sparse row's scores, its selection (qsa_keep) and the
+// gap at its cut (qsa_gap); a dense row is marked so (qsa_masked 0).
+static void qsa_select_rows(void *ctx, int b0, int b1) {
+    qsa_job *qj = ctx;
+    model_t *m = qj->m;
+    const int H = m->qwen4_index_heads, D = m->qwen4_index_dim, R = m->qsa_ratio;
+    const int gb = m->qsa_budget / R, G = m->qsa_groups;
+    const float *keys = m->qsa_kgrp + (size_t)qj->slot * (size_t)G * (size_t)D;
+    const float root = sqrtf((float)D);
+    for (int b = b0; b < b1; b++) {
+        int p = qj->c->pos + b, cg = (p + 1) / R;
+        m->qsa_masked[b] = cg > gb;
+        if (cg <= gb) continue;
+        const float *q = m->qsa_q + (size_t)b * (size_t)(H * D);
+        float *sc = m->qsa_score + (size_t)b * 2 * (size_t)G, *work = sc + G;
+        uint8_t *keep = m->qsa_keep + (size_t)b * (size_t)G;
+        for (int g = 0; g < cg; g++) {
+            const float *k = keys + (size_t)g * (size_t)D;
+            float acc = 0;
+            for (int h = 0; h < H; h++) {
+                const float *qh = q + (size_t)h * (size_t)D;
+                float d = 0;
+                for (int i = 0; i < D; i++) d += qh[i] * k[i];
+                acc += d > 0 ? d : 0;
+            }
+            sc[g] = acc / root;
+        }
+        memcpy(work, sc, sizeof(float) * (size_t)cg);
+        float cut = qsa_kth_largest(work, cg, gb);
+        int above = 0;
+        for (int g = 0; g < cg; g++) above += sc[g] > cut;
+        int at_cut = gb - above;   // groups equal to the cut that are kept: the lowest
+        float dropped = -FLT_MAX;
+        for (int g = 0; g < cg; g++) {
+            bool k = sc[g] > cut;
+            if (!k && sc[g] == cut && at_cut > 0) { k = true; at_cut--; }
+            keep[g] = k;
+            if (!k && sc[g] > dropped) dropped = sc[g];
+        }
+        m->qsa_gap[b] = cut - dropped;
+    }
+}
+
+// The indexer on a layer that carries one, after attn_rope_store and before
+// attn_rows: the rows' index queries and raw keys, the keys of the groups this
+// batch completes, then every row's selection (attn_row_job reads it). The
+// replay and the trace follow in row order.
+NUM_STAGE void attn_qsa(model_t *m, const fwd_layer *c) {
+    const layer_t *ly = c->ly;
+    const int l = c->l, n = c->n, pos = c->pos;
+    const int R = m->qsa_ratio, gb = m->qsa_budget / R;
+    const bool live = m->qsa_kraw != NULL, trace = qsa_trace_on();
+    if (!live && !trace) return;
+    if (live) {
+        const int H = m->qwen4_index_heads, D = m->qwen4_index_dim, G = m->qsa_groups;
+        const int slot = m->qsa_slot[l];
+        mv_part pr[2] = {
+            { m->qsa_q, H * D, ly->idx_wq, H * D, NULL },
+            { m->qsa_k, D, ly->idx_wk, D, NULL },
+        };
+        matvec_b_parts(m->tp, pr, 2, m->xb, c->xdim, c->n_embd, n);
+        float *kraw = m->qsa_kraw + (size_t)slot * (size_t)m->n_ctx * (size_t)D;
+        float *kgrp = m->qsa_kgrp + (size_t)slot * (size_t)G * (size_t)D;
+        for (int b = 0; b < n; b++) {
+            int p = pos + b;
+            float *q = m->qsa_q + (size_t)b * (size_t)(H * D);
+            qk_norm(q, ly->idx_qnorm, H, D, m->rms_eps);
+            for (int h = 0; h < H; h++) rope_head(m, q + (size_t)h * (size_t)D, l, p);
+            memcpy(kraw + (size_t)p * (size_t)D, m->qsa_k + (size_t)b * (size_t)D,
+                   sizeof(float) * (size_t)D);
+            if ((p + 1) % R) continue;
+            // p completes group g: its key, from the raw keys of its R positions
+            int g = p / R;
+            float *kg = kgrp + (size_t)g * (size_t)D;
+            const float *r0 = kraw + (size_t)g * (size_t)R * (size_t)D;
+            for (int i = 0; i < D; i++) {
+                float sum = r0[i];
+                for (int r = 1; r < R; r++) sum += r0[(size_t)r * (size_t)D + i];
+                kg[i] = sum / (float)R;
+            }
+            rmsnorm(kg, kg, ly->idx_knorm, D, m->rms_eps);
+            rope_head(m, kg, l, g * R);
+        }
+        qsa_job qj = { m, c, slot };
+        tpool_run(m->tp, qsa_select_rows, &qj, n);
+    }
+    const bool replay = live && qsa_replay_on();
+    if (!replay && !trace) return;
+    int32_t *ids = malloc(sizeof(int32_t) * (size_t)gb);
+    if (!ids) { fprintf(stderr, "error: out of memory in the QSA trace\n"); exit(1); }
+    for (int b = 0; b < n; b++) {
+        int p = pos + b, cg = (p + 1) / R;
+        bool sparse = live && m->qsa_masked[b];
+        uint8_t *keep = sparse ? m->qsa_keep + (size_t)b * (size_t)m->qsa_groups : NULL;
+        if (sparse && replay) {
+            if (qsa_replay_row(l, p, gb, ids)) {
+                int same = 0;
+                for (int k = 0; k < gb; k++) {
+                    if (ids[k] < 0 || ids[k] >= cg) {
+                        fprintf(stderr, "error: RUNNER_QSA_REPLAY: layer %d position %d holds "
+                                "group %d, outside this row's %d complete groups; the replay "
+                                "is of another sequence\n", l, p, (int)ids[k], cg);
+                        exit(1);
+                    }
+                    same += keep[ids[k]];
+                }
+                FILE *df = same != gb ? replay_diffs_file() : NULL;
+                if (df) {
+                    // G3b, before the pin: this run's own choice against the
+                    // recorded one, with its own scores at the cut
+                    const float *sc = m->qsa_score + (size_t)b * 2 * (size_t)m->qsa_groups;
+                    uint8_t *imp = (uint8_t *)(m->qsa_score + (size_t)b * 2 * (size_t)m->qsa_groups +
+                                               (size_t)m->qsa_groups);   // the row's free half
+                    memset(imp, 0, (size_t)cg);
+                    for (int k = 0; k < gb; k++) imp[ids[k]] = 1;
+                    float last = FLT_MAX;
+                    for (int g = 0; g < cg; g++) if (keep[g] && sc[g] < last) last = sc[g];
+                    char nb[32];
+                    pthread_mutex_lock(&g_diffs_mu);
+                    fprintf(df, "{\"kind\":\"groups\",\"pos\":%d,\"layer\":%d,\"own_only\":[", p, l);
+                    int w = 0;
+                    for (int g = 0; g < cg; g++) if (keep[g] && !imp[g]) fprintf(df, "%s%d", w++ ? "," : "", g);
+                    fprintf(df, "],\"imposed_only\":[");
+                    w = 0;
+                    for (int g = 0; g < cg; g++) if (imp[g] && !keep[g]) fprintf(df, "%s%d", w++ ? "," : "", g);
+                    fprintf(df, "],\"own_score\":{");
+                    w = 0;
+                    for (int g = 0; g < cg; g++)
+                        if (keep[g] != imp[g])
+                            fprintf(df, "%s\"%d\":%s", w++ ? "," : "", g, json_numg(nb, 9, sc[g]));
+                    fprintf(df, "},\"own_last_kept\":%s,", json_numg(nb, 9, last));
+                    fprintf(df, "\"own_gap\":%s}\n", json_numg(nb, 9, m->qsa_gap[b]));
+                    fflush(df);
+                    pthread_mutex_unlock(&g_diffs_mu);
+                }
+                memset(keep, 0, (size_t)cg);
+                for (int k = 0; k < gb; k++) {
+                    if (keep[ids[k]]) {
+                        fprintf(stderr, "error: RUNNER_QSA_REPLAY: layer %d position %d holds "
+                                "group %d twice\n", l, p, (int)ids[k]);
+                        exit(1);
+                    }
+                    keep[ids[k]] = 1;
+                }
+                if (l < QSA_LAYERS_MAX) {
+                    g_qsa_replay.imposed[l]++;
+                    if (same != gb) {
+                        g_qsa_replay.differed[l]++;
+                        g_qsa_replay.swapped[l] += (unsigned long)(gb - same);
+                    }
+                }
+            } else if (l < QSA_LAYERS_MAX) {
+                g_qsa_replay.missing[l]++;
+            }
+        }
+        if (trace) {
+            int k = 0;
+            if (sparse) { for (int g = 0; g < cg; g++) if (keep[g]) ids[k++] = g; }
+            else        { for (int g = 0; g < cg && k < gb; g++) ids[k++] = g; }
+            for (; k < gb; k++) ids[k] = -1;
+            qsa_trace_row(l, p, gb, ids, sparse ? m->qsa_gap[b] : 0.0f, sparse);
+        }
+    }
+    free(ids);
+}
+
 // R3.27: a batch's attention in ONE pool pass, one item a head.
 // The per-row loop below ran a pool pass per query row (a 588-token prefill
 // on 28 layers is 16,464 passes of a few tens of microseconds each), so the
@@ -17136,7 +17757,14 @@ static attn_job attn_row_job(model_t *m, const fwd_layer *c, int b) {
     attn_job aj = { m, c->kc_l, c->vc_l, m->q + (size_t)b * c->q_dim,
                     m->xb2 + (size_t)b * c->xdim, p, t0, c->hd, c->kv_dim,
                     c->k_row_b, c->v_row_b, model_kv_is_ring(m, l) ? m->kv_ring : 0,
-                    model_kv_kind_k(m), model_kv_kind_v(m), c->scale, c->ly->attn_sinks };
+                    model_kv_kind_k(m), model_kv_kind_v(m), c->scale, c->ly->attn_sinks,
+                    NULL, 0, 0 };
+    // QSA: the selection attn_qsa made for this row on this layer
+    if (c->ly->idx_wq && m->qsa_kraw && m->qsa_masked[b]) {
+        aj.gkeep  = m->qsa_keep + (size_t)b * (size_t)m->qsa_groups;
+        aj.gratio = m->qsa_ratio;
+        aj.gfull  = (p + 1) / m->qsa_ratio * m->qsa_ratio;
+    }
     return aj;
 }
 
@@ -17564,6 +18192,7 @@ static void forward_layer(model_t *m, int l, int n, int pos, int dbg) {
         } else {
             attn_project(m, &c);
             attn_rope_store(m, &c);
+            if (c.ly->idx_wq) attn_qsa(m, &c);
             attn_rows(m, &c);
             attn_output(m, &c);
         }
@@ -18096,6 +18725,22 @@ float *model_spec_row_logits(model_t *m, int b) {
              m->n_vocab, NULL, 1);
     apply_head_transforms(m, lg);
     return lg;
+}
+
+// R22.11: row b's logits after a plain model_forward_batch(.., false) on the
+// host, into m->logits (valid until the next call): the head
+// model_spec_row_logits computes, without the keep-forward's per-row
+// recurrent snapshots, which a forward as wide as a prompt chunk could not
+// hold (Qwen4's DeltaNet fold is 60 MB a row). Chunked --score's wide route
+// (RUNNER_SCORE_ROWS). NULL where the rows are not on the host.
+float *model_score_row_logits(model_t *m, int b) {
+    if (m->ink2 || m->gpu || b < 0 || b >= m->n_batch) return NULL;
+    int n_embd = m->n_embd, xdim = m->xdim;
+    head_norm_row(m, b);
+    matvec_b(m->tp, m->logits, m->n_vocab, m->output, m->xb, xdim, n_embd,
+             m->n_vocab, NULL, 1);
+    apply_head_transforms(m, m->logits);
+    return m->logits;
 }
 
 // The heads of a round's n rows (m->x) on the host in one product, into

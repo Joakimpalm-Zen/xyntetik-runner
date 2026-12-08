@@ -701,6 +701,14 @@ bool tokenizer_init(tokenizer *t, gguf_file *g) {
     // viramas, Thai vowels and tones) ride inside the letter run and are
     // excluded from the symbol run; qwen2 (Qwen 3) splits at every mark
     else if (strcmp(pre, "qwen35") == 0) t->pre = TOK_PRE_QWEN35;
+    // qwen4 (Qwen4, R22.11): the same split, the publisher's pat_str in
+    // tokenization_qwen4.py (letter runs take \p{M}, which the symbol run
+    // excludes; one digit a piece), encoded by tiktoken over tiktoken.model.
+    // Unlike qwen35 it has no NFC step (tiktoken normalizes nothing; the
+    // compatibility tokenizer.json's normalizer is null) and it reads a
+    // vocabulary entry whole (ignore_merges, below). Checked against the
+    // publisher's tokenize_segment(allow_special=False) by the R22.11 gate.
+    else if (strcmp(pre, "qwen4") == 0) t->pre = TOK_PRE_QWEN35;
     else if (strcmp(pre, "smollm") == 0) t->pre = TOK_PRE_SMOLLM;
     // mellum2 (JetBrains Mellum2.x): Digits(individual_digits) then the GPT-2
     // byte-level regex, smollm's pre-tokenizer exactly
@@ -741,7 +749,8 @@ bool tokenizer_init(tokenizer *t, gguf_file *g) {
         }
     }
     // a qwen35 file trained with the qwen2 split reads as qwen2, and says why
-    if (t->pre == TOK_PRE_QWEN35) {
+    // (not a qwen4 file: that name is its own publisher's tiktoken split)
+    if (t->pre == TOK_PRE_QWEN35 && strcmp(pre, "qwen4") != 0) {
         const char *rule = qwen2_trained_rule(g);
         if (rule) {
             t->pre = TOK_PRE_QWEN2;
@@ -780,8 +789,10 @@ bool tokenizer_init(tokenizer *t, gguf_file *g) {
     // covers LFM2.5-1.2B's and 350M's 65,536 tokens, whose tokenizer.json
     // leaves the flag off; there the rule changes nothing, because the only
     // entries its merges do not build whole are its 507 special and reserved
-    // tokens, which no split yields as a pre-token. Every other family here
-    // leaves the flag off (granite, Qwen, MiniCPM5, Spark, K2-Horizon,
+    // tokens, which no split yields as a pre-token. Qwen4 ("qwen4") sets it
+    // too: tiktoken reads a vocabulary entry whole, and the compatibility
+    // tokenizer.json says ignore_merges. Every other family here
+    // leaves the flag off (granite, Qwen up to 3.8, MiniCPM5, Spark, K2-Horizon,
     // Mellum, Trinity, flint). Without it the merges built " l" + "äs" + "a"
     // where LFM2.5-8B's tokenizer reads " läsa" (7 of the gold corpus's 107
     // passages) and " Vi" + "ệ" + "t" for Llama 3's " Việt" (1 of the 721
@@ -790,7 +801,12 @@ bool tokenizer_init(tokenizer *t, gguf_file *g) {
         (strcmp(pre, "llama-bpe") == 0 || strcmp(pre, "llama4") == 0 ||
          strcmp(pre, "gpt-4o") == 0 || strcmp(pre, "inkling2") == 0 ||
          strcmp(pre, "tekken") == 0 ||
-         strcmp(pre, "pixtral") == 0 || strcmp(pre, "lfm2") == 0);
+         strcmp(pre, "pixtral") == 0 || strcmp(pre, "lfm2") == 0 ||
+         strcmp(pre, "qwen4") == 0);
+    // Qwen4's content rule: its encoder reads a control spelling in text as
+    // text (tokenization_qwen4.py, tokenize_segment(allow_special=False)), in
+    // message content and in raw text alike
+    t->literal_controls = t->model == TOK_BPE && strcmp(pre, "qwen4") == 0;
 
     gguf_kv *scores = gguf_get(g, "tokenizer.ggml.scores");
     if (scores && scores->type == GGUF_T_ARR && scores->arr_type == GGUF_T_F32 &&
@@ -2110,9 +2126,21 @@ static int bpe_spm_encode_text(tokenizer *t, const char *text, size_t n,
 // The encoder proper. `raw_run`, when given, holds for every byte the length
 // of the template-owned run starting there (0 for caller text), and a
 // special token is recognized only when it lies entirely inside such a run.
+// `brk`, when given, marks the bytes a new segment starts at: the text before
+// is tokenized apart from the text after, as an encoder that tokenizes its
+// segments one by one does (literal_controls: Qwen4's).
+static int encode_core_b(tokenizer *t, const char *text, size_t n,
+                         const size_t *raw_run, const unsigned char *brk,
+                         int32_t *out, int cap, bool add_bos, bool parse_special);
 static int encode_core(tokenizer *t, const char *text, size_t n,
                        const size_t *raw_run, int32_t *out, int cap,
                        bool add_bos, bool parse_special) {
+    return encode_core_b(t, text, n, raw_run, NULL, out, cap, add_bos, parse_special);
+}
+
+static int encode_core_b(tokenizer *t, const char *text, size_t n,
+                         const size_t *raw_run, const unsigned char *brk,
+                         int32_t *out, int cap, bool add_bos, bool parse_special) {
     int n_out = 0;
     tls_encode_oom = false;   // set by a helper that had to drop a segment
     // A render whose template writes the BOS itself (R4.50.10: OLMo 2 Instruct's, the one template that sets
@@ -2129,6 +2157,16 @@ static int encode_core(tokenizer *t, const char *text, size_t n,
     size_t seg = 0;   // start of pending plain-text segment
     bool first = true;
     for (size_t i = 0; i < n; ) {
+        if (brk && brk[i] && i > seg) {
+            // a segment boundary: the pending text is tokenized on its own
+            n_out = t->model == TOK_SPM
+                ? spm_encode_text(t, text + seg, i - seg, out, cap, n_out, first)
+                : t->model == TOK_BPE_SPM
+                ? bpe_spm_encode_text(t, text + seg, i - seg, out, cap, n_out)
+                : bpe_encode_text(t, text + seg, i - seg, out, cap, n_out);
+            seg = i;
+            first = false;
+        }
         int matched = -1;
         if (parse_special && (!raw_run || raw_run[i] > 0)) {
             int b0 = (uint8_t)text[i];
@@ -2203,11 +2241,18 @@ int tok_encode_prompt(tokenizer *t, const char *text, int32_t *out, int cap,
         tls_encode_oom = true;
         return -1;
     }
+    // literal_controls (Qwen4): every mark starts a segment, tokenized on its own
+    unsigned char *brk = t->literal_controls ? calloc(n + 1, 1) : NULL;
+    if (t->literal_controls && !brk) {
+        free(clean); free(own); free(run);
+        tls_encode_oom = true;
+        return -1;
+    }
     size_t m = 0;
     bool raw = false;
     for (size_t i = 0; i < n; i++) {
-        if (text[i] == PROMPT_RAW_OPEN) { raw = true; continue; }
-        if (text[i] == PROMPT_RAW_CLOSE) { raw = false; continue; }
+        if (text[i] == PROMPT_RAW_OPEN) { raw = true; if (brk) brk[m] = 1; continue; }
+        if (text[i] == PROMPT_RAW_CLOSE) { raw = false; if (brk) brk[m] = 1; continue; }
         own[m] = raw;
         clean[m++] = text[i];
     }
@@ -2217,8 +2262,8 @@ int tok_encode_prompt(tokenizer *t, const char *text, int32_t *out, int cap,
         acc = own[i] ? acc + 1 : 0;
         run[i] = acc;
     }
-    int r = encode_core(t, clean, m, run, out, cap, add_bos, true);
-    free(clean); free(own); free(run);
+    int r = encode_core_b(t, clean, m, run, brk, out, cap, add_bos, true);
+    free(clean); free(own); free(run); free(brk);
     return r;
 }
 
@@ -2233,7 +2278,7 @@ int tok_encode_fit(tokenizer *t, const char *text, bool add_bos, tok_mode mode,
         int32_t *buf = malloc(sizeof(int32_t) * (size_t)cap);
         if (!buf) return -1;
         int k = mode == TOK_PROMPT ? tok_encode_prompt(t, text, buf, cap, add_bos)
-              : tok_encode(t, text, buf, cap, add_bos, mode == TOK_RAW);
+              : tok_encode(t, text, buf, cap, add_bos, mode == TOK_RAW && !t->literal_controls);
         if (k < 0) { free(buf); return -1; }
         // fits with the spare slots free: the encoder did not stop short
         if (k + spare < cap) { *out = buf; return k; }

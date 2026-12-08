@@ -778,6 +778,13 @@ static const sampler_preset PRESETS[] = {
     { "qwen38", "Qwen3.8 generation_config.json and model card (thinking mode)",
       1.00f, 0.95f, 0.00f, 1.00f, 20 },
 
+    // Qwen/Qwen4-35B-A3B generation_config.json (e45bb952): temperature 1.0,
+    // top_p 0.95, top_k 20 (R22.11). Chosen by the template (TMPL_QWEN4); the
+    // qwen3-coder preset its function-XML declarations otherwise led to was
+    // another family's.
+    { "qwen4", "Qwen4 generation_config.json",
+      1.00f, 0.95f, 0.00f, 1.00f, 20 },
+
     // Qwen/Qwen3-Coder-30B-A3B-Instruct generation_config.json: temperature
     // 0.7, top_p 0.8, top_k 20, repetition_penalty 1.05. The penalty is NOT
     // taken: measured on the Linux CUDA host 2026-09-15 with the 30B-A3B Q4_K_M,
@@ -958,6 +965,7 @@ const sampler_preset *sampler_preset_for(const char *arch, const char *name,
     // than its name.
     if (is_gemma4(tmpl) || id == ARCH_GEMMA4) return by_name("gemma4");
     if (tmpl == TMPL_QWEN38)      return by_name("qwen38");
+    if (tmpl == TMPL_QWEN4)       return by_name("qwen4");
     if (tmpl == TMPL_QWEN3_CODER) return by_name("qwen3-coder");
     if (tmpl == TMPL_GRANITE42)   return by_name("granite42");
     if (tmpl == TMPL_NEMOTRON35)  return by_name("nemotron35");

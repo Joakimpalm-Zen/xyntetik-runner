@@ -340,6 +340,22 @@ enum { TMPL_CHATML, TMPL_LLAMA2, TMPL_LLAMA3, TMPL_ZEPHYR, TMPL_GEMMA,
        // by the file's EOS; no tool protocol, refused by name as on OLMo 2.
        TMPL_TULU3,
        TMPL_TULU3_OLMO2,
+       // Qwen4 (Qwen/Qwen4-35B-A3B, R22.11): the publisher's Python encoder
+       // (encoding_qwen4.py), not its GGUF's Jinja template, which says it is
+       // "for compatibility only". A conversation is a list of segments, each
+       // tokenized on its own: protocol delimiters with control tokens, data
+       // (every content, reasoning and tool-call body) as text, so a control
+       // spelling inside data stays text. A system turn "Reasoning effort is
+       // set to E." opens every conversation (E: xhigh, high, low or off; high
+       // when neither enable_thinking nor reasoning_effort is given) and takes
+       // the tool declarations; every assistant turn carries one tight
+       // `<think>R</think>` block (empty when it has no reasoning, or when
+       // preserve_thinking is false and the turn is before the last user
+       // turn); tool results keep the `tool` role and follow their calls'
+       // order by tool_call_id; the generation prompt is
+       // `<|im_start|>assistant\n<think>` (closed at once when E is off).
+       // Detected by the compatibility template's own first line. Appended last.
+       TMPL_QWEN4,
        // Not a family: how many there are, so a test can walk every one (R2.4.8).
        TMPL_COUNT };
 
@@ -524,6 +540,11 @@ enum { THINK_DEFAULT = 0, THINK_ON, THINK_OFF };
 enum { THINK_EFFORT_XHIGH = 0, THINK_EFFORT_MEDIUM = 0x10,
        THINK_EFFORT_LOW = 0x20, THINK_EFFORT_MASK = 0x30,
        THINK_MODE_MASK = 0x0f };
+// TMPL_QWEN4's effective effort in the same bits, enable_thinking already
+// folded in by req_template_effort (the encoder's THINKING_MAPPING): high is
+// the default and 0; the mode nibble is not read for this family.
+enum { QWEN4_EFFORT_HIGH = 0, QWEN4_EFFORT_OFF = 0x10, QWEN4_EFFORT_LOW = 0x20,
+       QWEN4_EFFORT_XHIGH = 0x30 };
 // Muse only: how a BARE tool name (no dot) is written into the system turn's
 // "# Valid recipients" line. The reference template renders every name as a
 // namespace pattern, `"read.*"`, and Meta's Muse-Glimmer-30B discussion #60

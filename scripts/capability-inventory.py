@@ -69,7 +69,7 @@ CLI_RULES = {
         "--top-k", "--top-p", "--min-p", "--repeat-penalty", "--think", "--reasoning-budget",
         "--reasoning-budget-message", "--reasoning-temp", "--loop-guard", "--ignore-eos",
         "--chat-template", "--bare-recipients", "--decide", "--systemone", "--score",
-        "--score-out", "--score-tokens", "--score-ref", "--sessions", "--session-out", "--resume",
+        "--score-out", "--score-tokens", "--score-ref", "--score-ids", "--sessions", "--session-out", "--resume",
         "--fork-seed", "--suspend-after", "--kv-snapshots", "--kv-snapshots-auto", "--reserve",
         "--wait-for-vram",
         "--vram-priority", "--yield-on-request", "--parent-pid", "--memory", "--ram-share",
@@ -120,10 +120,10 @@ ENV_NAME_RULES = [
     ("production", re.compile(r"^(TRAIN_|LORA_ADAM_|GOLD_|TEST_BUILD_DIRTY$|TEST_TRAIN_RES_NAN$|TEST_TRAIN_OPT_PULL_FAIL$)")),
     ("runtime", re.compile(r"^(SCHEMA_|PREFIX_CACHE_|REPEAT_COUNT$|SCORE_|TEST_SCRIPTED_REPLY$|TEST_ROUTE_FLIP_AT$|TEST_IDENTITY_WAIT$|"
                            r"TEST_STREAM_OUT_CAP$|TEST_SESSION_WRITE_UNRESUMABLE$|VRAM_PRIORITY$)")),
-    ("substrate", re.compile(r"^(ALLOW_UNKNOWN_ARCH|ALLOW_UNVERIFIED_QWEN4|POPULATE|PREFETCH|TOK_REPAIR$|"
+    ("substrate", re.compile(r"^(ALLOW_UNKNOWN_ARCH|ALLOW_UNVERIFIED_QWEN4|QWEN4_CTX_CAP$|POPULATE|PREFETCH|TOK_REPAIR$|"
                              r"TEST_LOAD_DELAY_MS|TEST_NO_FILE_ID|TEST_NO_INODE|TEST_PARTIAL_SUFFIX$|LORA_INSTALL_FAIL)$")),
     ("execution", re.compile(r"^(ACT_TRACE|ATTN_|CPU_MOE_DEFAULT$|DEBUG_(ACT|ROUTE|TIME|VRAM)$|GPU_FALLBACK$|"
-                             r"KV_|LAYER_SIM$|MLA_|MOE_|MTP_|MV_FUSE$|SPEC_BATCH$|"
+                             r"KV_|LAYER_SIM$|MLA_|MOE_|MTP_|MV_FUSE$|QSA_|REPLAY_DIFFS$|SPEC_BATCH$|"
                              r"TEST_VRAM_FREE_MB$|"
                              # read in metal.m and by --verify's tiled replay in main.c (R3.72)
                              r"METAL_BATCH_TILES$|TEST_RAM_AVAILABLE_MB$)")),

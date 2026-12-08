@@ -10,6 +10,7 @@
 
 #include <ctype.h>
 #include <limits.h>
+#include <float.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -198,8 +199,8 @@ bool ref_logits_load_manifest(const char *manifest_path, bool verify_sha256,
     }
 
     const char *fmt = jv_str(jv_get(lg, "format"), NULL);
-    if (!fmt || (strcmp(fmt, "npy") != 0 && strcmp(fmt, "raw-f32") != 0)) {
-        set_why(why, why_cap, "reference manifest logits.format must be \"npy\" or \"raw-f32\"");
+    if (!fmt || (strcmp(fmt, "npy") != 0 && strcmp(fmt, "raw-f32") != 0 && strcmp(fmt, "topk") != 0)) {
+        set_why(why, why_cap, "reference manifest logits.format must be \"npy\", \"raw-f32\" or \"topk\"");
         jv_free(root);
         return false;
     }
@@ -229,10 +230,33 @@ bool ref_logits_load_manifest(const char *manifest_path, bool verify_sha256,
         jv_free(root);
         return false;
     }
-    if (!jv_exact_i64(jv_get(root, "n_vocab"), &nv_top) || nv_top != sh1) {
-        set_why(why, why_cap, "reference manifest n_vocab does not match logits.shape[1]");
+    bool topk = strcmp(out->logits_format, "topk") == 0;
+    // full rows: shape[1] is the vocabulary; topk: it is K, at most the vocabulary
+    if (!jv_exact_i64(jv_get(root, "n_vocab"), &nv_top) ||
+        (topk ? nv_top < sh1 || nv_top > INT32_MAX : nv_top != sh1)) {
+        set_why(why, why_cap, topk ? "reference manifest n_vocab is smaller than logits.shape[1] (K)"
+                                   : "reference manifest n_vocab does not match logits.shape[1]");
         jv_free(root);
         return false;
+    }
+    if (topk) {
+        // the ids [N, K] int32 and the tail log-mass [N] float32 beside them
+        const char *keys[2][2] = { { "ids_path", "ids_sha256" }, { "tail_path", "tail_sha256" } };
+        char *paths[2] = { out->ids_path, out->tail_path };
+        char *shas[2] = { out->ids_sha256, out->tail_sha256 };
+        for (int k = 0; k < 2; k++) {
+            const char *rel = jv_str(jv_get(lg, keys[k][0]), NULL);
+            const char *sha = jv_str(jv_get(lg, keys[k][1]), NULL);
+            if (!valid_rel_path(rel) || !resolve_manifest_rel(manifest_path, rel, paths[k], 4096) ||
+                !sha || !envelope_is_sha256_hex(sha)) {
+                set_why(why, why_cap, "reference manifest format topk needs logits.%s (a relative path "
+                        "inside the manifest directory) and logits.%s", keys[k][0], keys[k][1]);
+                jv_free(root);
+                return false;
+            }
+            copy_hex_lower(shas[k], sha);
+        }
+        out->topk = (int32_t)sh1;
     }
     if (!jv_exact_i64(jv_get(root, "n_special"), &nspec) || nspec < 0 || nspec > INT32_MAX) {
         set_why(why, why_cap, "reference manifest n_special must be a non-negative integer");
@@ -247,7 +271,7 @@ bool ref_logits_load_manifest(const char *manifest_path, bool verify_sha256,
     }
     int64_t data_bytes = sh0 * sh1 * 4;
     out->n_rows = sh0;
-    out->n_vocab = (int32_t)sh1;
+    out->n_vocab = (int32_t)(topk ? nv_top : sh1);
     out->n_special = (int32_t)nspec;
 
     // Parse tokens[] array.
@@ -391,6 +415,27 @@ bool ref_logits_load_manifest(const char *manifest_path, bool verify_sha256,
         }
     }
     fclose(lf);
+    // topk: the ids and tail files, regular, of their exact sizes
+    for (int k = 0; out->topk && k < 2; k++) {
+        const char *path = k ? out->tail_path : out->ids_path;
+        int64_t want = k ? out->n_rows * 4 : data_bytes;
+        FILE *f = record_regular_file_nofollow(path) ? plat_fopen(path, "rb") : NULL;
+        int64_t sz = f ? npy_file_size(f) : -1;
+        if (f) fclose(f);
+        if (sz != want) {
+            set_why(why, why_cap, "reference topk file %s is missing, not a regular file, or not %lld "
+                    "bytes", path, (long long)want);
+            ref_logits_manifest_free(out);
+            return false;
+        }
+        char got[65];
+        if (verify_sha256 && (!envelope_cited_regular_sha256(path, got) ||
+                              !hex_lower_eq(got, k ? out->tail_sha256 : out->ids_sha256))) {
+            set_why(why, why_cap, "reference topk file %s does not hash to its manifest sha256", path);
+            ref_logits_manifest_free(out);
+            return false;
+        }
+    }
 
     if (verify_sha256) {
         char got_sha[65];
@@ -482,6 +527,17 @@ bool ref_logits_open(const char *manifest_path, int model_n_vocab, int n_special
     }
 
     r->row_buf = malloc(sizeof(float) * (size_t)r->m.n_vocab);
+    if (r->m.topk) {
+        r->ids_buf = malloc(sizeof(int32_t) * (size_t)r->m.topk);
+        r->mark = calloc((size_t)r->m.n_vocab, 1);
+        r->fp_ids = plat_fopen(r->m.ids_path, "rb");
+        r->fp_tail = plat_fopen(r->m.tail_path, "rb");
+        if (!r->ids_buf || !r->mark || !r->fp_ids || !r->fp_tail) {
+            set_why(why, why_cap, "cannot open the reference topk files for streaming");
+            ref_logits_close(r);
+            return false;
+        }
+    }
     if (!r->row_buf) {
         set_why(why, why_cap, "out of memory allocating reference logit row buffer (%d floats)",
                 (int)r->m.n_vocab);
@@ -501,6 +557,10 @@ bool ref_logits_open(const char *manifest_path, int model_n_vocab, int n_special
 void ref_logits_close(ref_logits_reader *r) {
     if (!r) return;
     if (r->fp) fclose(r->fp);
+    if (r->fp_ids) fclose(r->fp_ids);
+    if (r->fp_tail) fclose(r->fp_tail);
+    free(r->ids_buf);
+    free(r->mark);
     free(r->row_buf);
     ref_logits_manifest_free(&r->m);
     memset(r, 0, sizeof *r);
@@ -524,6 +584,69 @@ bool ref_logits_want_pos(ref_logits_reader *r, int32_t emitted_pos, int64_t *fil
     return false;
 }
 
+// Format topk (header comment): the pooled top-K KL of one row, in float64.
+static bool score_row_topk(ref_logits_reader *r, int32_t emitted_pos, int64_t file_row,
+                           const float *cand, ref_logits_row_result *out,
+                           char *why, size_t why_cap) {
+    const int32_t V = r->m.n_vocab, K = r->m.topk;
+    float tail_f = 0;
+    if (!npy_seek(r->fp, file_row * (int64_t)K * 4) ||
+        fread(r->row_buf, sizeof(float), (size_t)K, r->fp) != (size_t)K ||
+        !npy_seek(r->fp_ids, file_row * (int64_t)K * 4) ||
+        fread(r->ids_buf, sizeof(int32_t), (size_t)K, r->fp_ids) != (size_t)K ||
+        !npy_seek(r->fp_tail, file_row * 4) || fread(&tail_f, sizeof(float), 1, r->fp_tail) != 1) {
+        set_why(why, why_cap, "short read on the reference topk files at row %lld", (long long)file_row);
+        return false;
+    }
+    // the candidate's own normalizer over the whole vocabulary, and its top-1
+    double c_best = (double)cand[0];
+    int32_t c_best_i = 0;
+    for (int32_t i = 0; i < V; i++) {
+        if (!fp_finite_f32(cand[i])) {
+            set_why(why, why_cap, "non-finite candidate logit at position %d, vocab %d",
+                    (int)emitted_pos, (int)i);
+            return false;
+        }
+        if ((double)cand[i] > c_best) { c_best = (double)cand[i]; c_best_i = i; }
+    }
+    double so = 0.0;
+    for (int32_t i = 0; i < V; i++) so += exp((double)cand[i] - c_best);
+    double lse_o = c_best + log(so);
+    bool ok = true;
+    double kl = 0.0, max_abs = 0.0;
+    for (int32_t k = 0; k < K; k++) {
+        int32_t id = r->ids_buf[k];
+        if (id < 0 || id >= V || r->mark[id] || !fp_finite_f32(r->row_buf[k])) { ok = false; break; }
+        r->mark[id] = 1;
+        double lr = (double)r->row_buf[k], lo = (double)cand[id] - lse_o;
+        kl += exp(lr) * (lr - lo);
+        if (fabs(lr - lo) > max_abs) max_abs = fabs(lr - lo);
+    }
+    // the bucket: the reference's tail mass against the candidate's mass outside its K ids
+    double rest = 0.0;
+    for (int32_t i = 0; ok && i < V; i++)
+        if (!r->mark[i]) rest += exp((double)cand[i] - lse_o);
+    for (int32_t k = 0; k < K; k++) {
+        int32_t id = r->ids_buf[k];
+        if (id >= 0 && id < V) r->mark[id] = 0;
+    }
+    if (!ok) {
+        set_why(why, why_cap, "reference topk row %lld holds an id outside the vocabulary, a repeated id "
+                "or a non-finite log-probability", (long long)file_row);
+        return false;
+    }
+    double tail = fp_finite_f32(tail_f) ? exp((double)tail_f) : 0.0;   // log(0) is -inf: no tail
+    if (tail > 0.0) kl += tail * (log(tail) - log(rest > 0.0 ? rest : DBL_MIN));
+    out->pos = emitted_pos;
+    out->kld = kl;
+    out->gold_top1 = r->ids_buf[0];
+    out->gold_margin = K > 1 ? (double)r->row_buf[0] - (double)r->row_buf[1] : 0.0;
+    out->cand_top1 = c_best_i;
+    out->agree = c_best_i == r->ids_buf[0];
+    out->max_abs = max_abs;
+    return true;
+}
+
 bool ref_logits_score_row(ref_logits_reader *r, int32_t emitted_pos, int64_t file_row,
                           const float *cand_logits, ref_logits_row_result *out,
                           char *why, size_t why_cap) {
@@ -537,6 +660,7 @@ bool ref_logits_score_row(ref_logits_reader *r, int32_t emitted_pos, int64_t fil
         return false;
     }
     int32_t V = r->m.n_vocab;
+    if (r->m.topk) return score_row_topk(r, emitted_pos, file_row, cand_logits, out, why, why_cap);
     int64_t off = r->m.data_offset + file_row * (int64_t)V * 4;
     if (!npy_seek(r->fp, off)) {
         set_why(why, why_cap, "seek failed on reference logits file at row %lld", (long long)file_row);

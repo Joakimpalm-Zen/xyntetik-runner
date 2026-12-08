@@ -140,6 +140,12 @@ typedef struct {
     float       *hc_attn_norm, *hc_ffn_norm;        // [hc * n_embd] F32
     gguf_tensor *hc_attn_down, *hc_attn_up, *hc_attn_inject;
     gguf_tensor *hc_ffn_down,  *hc_ffn_up,  *hc_ffn_inject;
+    // A Qwen4 text export's sparse-attention indexer (QSA) on a full-attention
+    // block: a query projection of qwen4_index_heads heads and a one-head key
+    // projection of the attention input, each width qwen4_index_dim, with a
+    // per-head RMS norm (the converter folded the publisher's 1 + w into it).
+    gguf_tensor *idx_wq, *idx_wk;         // [n_embd, heads * dim], [n_embd, dim]
+    float       *idx_qnorm, *idx_knorm;   // [dim] F32
     // qwen4exp PLE n-gram layer (one block carries it): the hashed rows of
     // the n-gram table are gathered on the host (model_ple4_rows), then
     // key/value projections, three grouped norms, a dilated depthwise conv
@@ -657,6 +663,23 @@ typedef struct {
     int    hc_count, hc_low_rank;
     int    qwen4_index_heads, qwen4_index_dim;
     bool   qwen4_text_export;                  // Qwen4 layout or tokenizer marker
+    // QSA on the CPU route (R22.11): the indexer scores groups of qsa_ratio
+    // tokens and a query attends the top qsa_budget / qsa_ratio complete groups
+    // plus its own incomplete group's tokens (model.c, attn_qsa). The state is
+    // allocated only when a row can see more complete groups than that (a
+    // context of qsa_budget + qsa_ratio or more): per indexed layer (qsa_slot[l],
+    // -1 elsewhere) every token's raw index key and every complete group's
+    // normed, rotated key, both indexed by position like the KV rows, so a
+    // rewind and a re-feed rewrite them as they rewrite the cache.
+    bool   qsa;
+    int    qsa_ratio, qsa_budget, qsa_n_slots, qsa_groups;  // qsa_groups: n_ctx / ratio + 1
+    int   *qsa_slot;                         // [n_layer]
+    float *qsa_kraw, *qsa_kgrp;              // [slots][n_ctx][dim], [slots][qsa_groups][dim]
+    float *qsa_q, *qsa_k;                    // scratch [B][heads * dim], [B][dim]
+    float *qsa_score;                        // scratch [B][2 * qsa_groups]
+    float *qsa_gap;                          // [B]: last kept minus first dropped score
+    uint8_t *qsa_keep;                       // [B][qsa_groups]: the complete groups row b attends
+    uint8_t *qsa_masked;                     // [B]: row b attends a selection, not every position
     float       *hc_head_norm;                  // [hc * n_embd]
     gguf_tensor *hc_head_down, *hc_head_up;
     float       *x_hc, *hc_inject, *hc_mix_lo;  // scratch
@@ -1656,6 +1679,10 @@ bool   model_forward_errored(const model_t *m);
 bool model_has_recurrent(const model_t *m);
 // R4.48.57: whether --resume could load this model's session image (model.c); ENGINE_STATE_UNRESUMABLE says why not
 bool model_state_resumable(const model_t *m);
+// R22.11: whether the CPU route keeps a sparse-attention index (QSA) beside
+// the KV rows. Session images and the prefix cache copy KV rows only, so
+// both refuse such a model rather than restore rows without their index.
+bool model_qsa_state_live(const model_t *m);
 // R4.48.41: how many of a model's expert stacks run on the host, and in *total how many it has, as its backend counts
 // them. -1 when the backend does not count them; the caller's generic rule (m->gpu) then applies.
 int model_experts_on_host(const model_t *m, int *total);
@@ -1818,7 +1845,8 @@ int         model_kv_swa_layers(const model_t *m);
 typedef struct { uint64_t file, tables; } gpu_layer_charge;
 gpu_layer_charge model_cuda_layer_charge(gguf_file *g, int layer, bool host_experts);
 
-bool        model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, model_fit *out);
+bool        model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, int gpu_mode,
+                             model_fit *out);
 // RUNNER_DEBUG_VRAM: the fit's geometry line, the shape of a load's own
 void        model_fit_print_geometry(gguf_file *g, const model_fit *f);
 model_fit_decision model_fit_decide(const model_fit *f, bool device);
@@ -2004,6 +2032,9 @@ bool        model_uses_gpu(const model_t *m);
 int         model_layer_count(const model_t *m);
 int         model_gpu_layer_count(const model_t *m);
 float *model_spec_row_logits(model_t *m, int b);
+// R22.11: row b's logits after a host model_forward_batch(.., false): chunked
+// --score's wide route (RUNNER_SCORE_ROWS); NULL off the host route
+float *model_score_row_logits(model_t *m, int b);
 // The caller wrote KV rows [lo, ...) into the host cache itself (a prefix
 // snapshot or a session image installed): a device mirror of the cache takes
 // them from the host before it reads them (gpu_kv_host_wrote). The caller HAS

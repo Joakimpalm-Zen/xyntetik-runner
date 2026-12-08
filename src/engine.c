@@ -574,7 +574,11 @@ static uint64_t model_identity(const model_t *m, const tokenizer *tok, bool prio
 // context import, so a pin is never accepted for a model the tier will not serve (the lists had drifted: a pin on
 // inkling2_loop was taken, copied a KV it does not use, and was never forked). Not inkling2_loop (its cache is the
 // engine's own, ink2_cache).
-static bool pfx_tier_serves(const model_t *m) { return m && !m->ink2; }
+// Not while a sparse-attention index lives beside the KV rows (R22.11): a
+// snapshot copies the rows and not the index.
+static bool pfx_tier_serves(const model_t *m) {
+    return m && !m->ink2 && !model_qsa_state_live(m);
+}
 
 static int pfx_rows(const model_t *m, int l, int n) {
     return model_kv_is_ring(m, l) && n > m->kv_ring ? m->kv_ring : n;

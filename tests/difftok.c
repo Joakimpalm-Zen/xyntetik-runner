@@ -155,13 +155,19 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    // Corpus strings are short by construction; the cap is generous.
-    static char line[1 << 16];
-    static char text[1 << 16];
-    static int32_t ids[1 << 15];
+    // Corpus strings are mostly short; whole source files (the R22.11 gate's
+    // depth text, 175 KB) fit too. A line or an encoding past the caps is an
+    // error, never a silently shorter result.
+    static char line[1 << 22];
+    static char text[1 << 22];
+    static int32_t ids[1 << 20];
 
     while (fgets(line, sizeof(line), f)) {
         size_t len = strlen(line);
+        if (len == sizeof(line) - 1 && line[len - 1] != '\n') {
+            fprintf(stderr, "difftok: a corpus line is longer than %zu bytes\n", sizeof(line) - 2);
+            return 1;
+        }
         while (len && (line[len - 1] == '\n' || line[len - 1] == '\r'))
             line[--len] = '\0';
         if (len == 0) continue;
@@ -174,6 +180,11 @@ int main(int argc, char **argv) {
         // by length: a corpus string may hold U+0000
         int n = tok_encode_n(&t, text, (size_t)tn, ids, (int)(sizeof(ids) / sizeof(*ids)),
                              false, parse_special);
+        if (n < 0 || n == (int)(sizeof(ids) / sizeof(*ids))) {
+            fprintf(stderr, "difftok: a corpus line does not fit %zu token ids\n",
+                    sizeof(ids) / sizeof(*ids) - 1);
+            return 1;
+        }
         for (int i = 0; i < n; i++) printf("%s%d", i ? " " : "", ids[i]);
         printf("\n");
     }

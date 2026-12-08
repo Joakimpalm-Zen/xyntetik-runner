@@ -12,6 +12,7 @@ engines). Environment: QWEN4EXP_TEST_LAYERS (default 4), QWEN4EXP_TEST_SEED,
 QWEN4EXP_TEST_EXPERTS (default 8; 512 is the release file's count),
 QWEN4EXP_TEST_EMBD (default 32) and QWEN4EXP_TEST_HC_BF16=1 (below).
 QWEN4EXP_TEST_FUSED=1 writes the published projection layout.
+QWEN4EXP_TEST_TOPK sets the indexer's top_k (default 2048).
 QWEN4EXP_TEST_PLE_SCALE=1 stores half-size table values and a scale of two.
 QWEN4EXP_TEST_METADATA_SPLIT=1 writes three parts at the output prefix,
 with metadata in part 1, trunk tensors in part 2 and the table in part 3.
@@ -44,7 +45,11 @@ HC, HC_LR = 4, int(os.environ.get("QWEN4EXP_TEST_HC_LOWRANK", "16"))
 # QWEN4EXP_TEST_EXPERTS raises the expert count (the release file has 512; a
 # device path that clamped its router to 256 passed every 8-expert fixture)
 N_EXP, N_USED, FF_EXP, FF_SHEXP = int(os.environ.get("QWEN4EXP_TEST_EXPERTS", "8")), 2, 16, 16
-IDX_HEADS, IDX_DIM, IDX_TOPK = 2, 8, 2048
+# QWEN4EXP_TEST_TOPK: the indexer's token budget. With QWEN4EXP_TEST_FUSED=1
+# (compress ratio 4, a text export) a budget of 8 makes rows from position
+# 11 on select 2 of their complete groups: the sparse attention at toy size.
+IDX_HEADS, IDX_DIM = 2, 8
+IDX_TOPK = int(os.environ.get("QWEN4EXP_TEST_TOPK", "2048"))
 PLE_LAYER, PLE_NGRAM, PLE_PER, PLE_K, PLE_DIM = 1, 3, 2, 4, 8
 PLE_HEADS = (PLE_NGRAM - 1) * PLE_PER
 PLE_VOCAB = [37, 41, 43, 47]              # one small prime per head

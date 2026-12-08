@@ -24,6 +24,7 @@
 #include "model.h"
 #include "gguf.h"
 #include "gpu_tables.h"
+#include "gpu.h"       // GPU_AUTO: the fit report takes the load's GPU mode
 #include "compat.h"
 
 static int g_fail = 0;
@@ -221,7 +222,7 @@ static void test_fit_full_offload(const char *fixture) {
     }
     // a long context, so the cache is what decides the split of a toy model
     model_fit base;
-    ck(model_fit_report(&g, 65536, false, &base), "full offload: report from the header");
+    ck(model_fit_report(&g, 65536, false, GPU_AUTO, &base), "full offload: report from the header");
     int nl = base.n_layer;
     model_fit f = base;
     model_fit_gpu(&g, &f, 1ull << 40, 0, 0, false);
@@ -273,7 +274,7 @@ static void test_fit_gpu(const char *fixture) {
         return;
     }
     model_fit base;
-    ck(model_fit_report(&g, 512, false, &base), "fit gpu: report from the header");
+    ck(model_fit_report(&g, 512, false, GPU_AUTO, &base), "fit gpu: report from the header");
     int nl = base.n_layer;
 
     // A budget far beyond the file: every layer and the output on the device,
@@ -394,7 +395,7 @@ static void test_fit_gpu_boundaries(const char *fixture) {
         return;
     }
     model_fit base;
-    ck(model_fit_report(&g, 512, false, &base), "fit gpu boundaries: report");
+    ck(model_fit_report(&g, 512, false, GPU_AUTO, &base), "fit gpu boundaries: report");
     int nl = base.n_layer;
     uint64_t lb[64] = {0}, tok = 0, out = 0;
     ck(nl > 1 && nl <= 64, "fit gpu boundaries: a multi-layer fixture");
@@ -652,7 +653,7 @@ static void test_fit_layer_tables(const char *fixture) {
     const gguf_tensor *out = gguf_find_tensor(&g, "output.weight");
     if (!out) out = gguf_find_tensor(&g, "token_embd.weight");
     model_fit f;
-    ck(out && model_fit_report(&g, 512, false, &f), "table fixture report");
+    ck(out && model_fit_report(&g, 512, false, GPU_AUTO, &f), "table fixture report");
     if (!out) { gguf_close(&g); return; }
     gpu_act_cost ac = model_gpu_act_cost(64, 64, 64, 32, 128, 4, 512,
                                        gguf_find_tensor(&g, "token_embd.weight")->ne[1]);
