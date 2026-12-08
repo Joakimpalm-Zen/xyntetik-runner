@@ -6,6 +6,8 @@ from bisect import bisect_right
 from contextlib import ExitStack
 from copy import deepcopy
 import hashlib
+from importlib.metadata import PackageNotFoundError, distribution
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
@@ -234,12 +236,14 @@ def eager_config(config):
 
 
 def checked_dispatch(model):
-    # Transformers v5.27.0, modeling_qwen4_moe.py:1472 and integrations/moe.py:780.
+    # Transformers v5.27.0, modeling_qwen4_moe.py:1472/1860 and integrations/moe.py:780.
     # Query the same registries with the same per-module settings as the publisher.
+    if getattr(model, "_use_kernels", False):
+        raise ValueError("the reference uses the publisher's PyTorch fallbacks without Hub kernels")
     attention = set()
     experts = set()
     for module in model.modules():
-        if isinstance(module, qwen.Qwen4MoeTextAttention):
+        if isinstance(module, (qwen.Qwen4MoeTextAttention, qwen.Qwen4MoeVisionAttention)):
             name = module.config._attn_implementation
             selected = qwen.ALL_ATTENTION_FUNCTIONS.get_interface(name, qwen.eager_attention_forward)
             if name != "eager" or selected is not qwen.eager_attention_forward:
@@ -254,6 +258,37 @@ def checked_dispatch(model):
     if attention != {"eager"} or experts != {"eager"}:
         raise ValueError("expected both eager attention and eager experts in the Qwen4 model")
     return {"attention": "eager", "experts": "eager"}
+
+
+def checked_pytorch_fallbacks():
+    # These are the original-package candidates of the pinned upstream fallback wrappers.
+    for package, module in (("causal-conv1d", "causal_conv1d"), ("flash-linear-attention", "fla")):
+        try:
+            distribution(package)
+        except PackageNotFoundError:
+            if find_spec(module) is None:
+                continue
+        raise ValueError(f"{package} must be absent for the reference PyTorch arithmetic")
+    return {
+        "causal_conv1d": "publisher reference PyTorch",
+        "chunk_gated_delta_rule": "publisher reference PyTorch",
+        "recurrent_gated_delta_rule": "publisher reference PyTorch",
+    }
+
+
+def compared_environment(lock):
+    if lock is None:
+        return {"purpose": "smoke", "lock_sha256": None}
+    prefix = Path(sys.prefix).resolve()
+    transient = (Path("/tmp").resolve(), Path(tempfile.gettempdir()).resolve())
+    if any(prefix.is_relative_to(path) for path in transient):
+        raise ValueError("compared rows require a durable environment built from the lab lock")
+    for module in (torch, transformers, safetensors):
+        if not Path(module.__file__).resolve().is_relative_to(prefix):
+            raise ValueError(f"{module.__name__} is outside the locked environment {prefix}")
+    if torch.backends.cpu.get_cpu_capability() != "AVX2" or torch.get_num_threads() != 8:
+        raise ValueError("compared rows require the AVX2 path and 8 threads")
+    return {"purpose": "compared", "prefix": str(prefix), "lock_sha256": sha256(lock)}
 
 
 class Traces:
@@ -339,7 +374,8 @@ def linux_measurements():
     return measurements
 
 
-def run_reference(args):
+def run_reference(args, fallbacks):
+    environment = compared_environment(args.environment_lock)
     config_path = args.checkpoint / "config.json"
     config = eager_config(qwen.Qwen4MoeTextConfig.from_dict(json.loads(config_path.read_text())["text_config"]))
     data = json.loads(args.tokens.read_text())
@@ -358,6 +394,10 @@ def run_reference(args):
         checkpoint = Checkpoint(args.checkpoint, stack)
         model = build_streamed(config, checkpoint, dtype, audit)
         dispatch = checked_dispatch(model)
+        rotary = {
+            name: str(getattr(model.model.rotary_emb, name).dtype).removeprefix("torch.")
+            for name in ("inv_freq", "original_inv_freq")
+        }
         shard_lists = [
             [{"key": key, "file": checkpoint.keys[key]} for key in module.shards]
             for module in model.modules()
@@ -399,10 +439,13 @@ def run_reference(args):
         "torch_cpu_capability": torch.backends.cpu.get_cpu_capability(),
         "dispatch_environment": {key: os.environ.get(key) for key in (
             "ATEN_CPU_CAPABILITY", "ONEDNN_MAX_CPU_ISA", "DNNL_MAX_CPU_ISA",
-            "MKL_ENABLE_INSTRUCTIONS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+            "MKL_ENABLE_INSTRUCTIONS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "USE_HUB_KERNELS",
         )},
         "dispatch": dispatch,
+        "fallbacks": fallbacks,
+        "environment": environment,
         "model_class": type(model).__name__,
+        "rotary_buffer_dtypes": rotary,
         "engram_shards": shard_lists,
         "engram_shard_list_sha256": hashlib.sha256(
             json.dumps(shard_lists, sort_keys=True, separators=(",", ":")).encode()
@@ -447,14 +490,22 @@ def tiny_config():
     ))
 
 
-def compare_tiny(config, source, root, checkpoint, dtype):
-    direct = qwen.Qwen4MoeForCausalLM(deepcopy(config)).eval().to(dtype)
-    direct.load_state_dict(source.state_dict())
-    direct.model.rotary_emb = qwen.Qwen4MoeTextRotaryEmbedding(direct.config)
+def compare_tiny(config, stock_dir, root, checkpoint, dtype):
+    direct, loading = qwen.Qwen4MoeForCausalLM.from_pretrained(
+        stock_dir, dtype=dtype, local_files_only=True, attn_implementation="eager",
+        experts_implementation="eager", use_kernels=False, output_loading_info=True,
+    )
+    if any(loading.get(key) for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")):
+        raise RuntimeError(f"tiny stock load did not match its stored weights: {loading}")
     audit = TensorHashes()
     streamed = build_streamed(deepcopy(config), checkpoint, dtype, audit)
     checked_dispatch(direct)
     checked_dispatch(streamed)
+    for name in ("inv_freq", "original_inv_freq"):
+        plain_buffer = getattr(direct.model.rotary_emb, name)
+        mapped_buffer = getattr(streamed.model.rotary_emb, name)
+        if plain_buffer.dtype != mapped_buffer.dtype or not torch.equal(plain_buffer, mapped_buffer):
+            raise RuntimeError(f"mapped {name} differs from the untouched stock {dtype} load")
     ids = torch.tensor([[1, 8, 16, 11, 9, 6, 8, 12, 14, 17, 26, 34, 3, 29, 2, 9, 14]])
     bits = torch.int16 if dtype == torch.bfloat16 else torch.int32
     plain_dir = root / "plain"
@@ -495,7 +546,8 @@ def compare_tiny(config, source, root, checkpoint, dtype):
     audit.finish(checkpoint, root)
     if audit.records.keys() != checkpoint.keys.keys():
         raise RuntimeError("tiny fixture did not hash every index entry")
-    print(f"tiny Qwen4 {dtype}: bit-identical logits and traces past the sparse budget")
+    print(f"tiny Qwen4 {dtype}: stock rotary {direct.model.rotary_emb.inv_freq.dtype}, "
+          "bit-identical logits and traces past the sparse budget")
 
 
 @torch.inference_mode()
@@ -515,6 +567,8 @@ def self_test():
     weight_map = {}
     with tempfile.TemporaryDirectory(prefix="qwen4-reference-") as tmp, ExitStack() as stack:
         root = Path(tmp)
+        stock_dir = root / "stock"
+        source.save_pretrained(stock_dir)
         for shard, rows in enumerate((table[:27], table[27:])):
             key = table_key.removesuffix(".weight") + f".shard_{shard}.weight"
             file = f"engram-{shard}.safetensors"
@@ -527,7 +581,7 @@ def self_test():
         for dtype in (torch.float32, torch.bfloat16):
             output = root / str(dtype).removeprefix("torch.")
             output.mkdir()
-            compare_tiny(config, source, output, checkpoint, dtype)
+            compare_tiny(config, stock_dir, output, checkpoint, dtype)
 
 
 def main():
@@ -547,6 +601,7 @@ def main():
     parser.add_argument("--full-rows", action="store_true", help="also export dense logits for a comparison")
     parser.add_argument("--no-upcast", action="store_true", help="run the publisher's BF16 forward for the B3 check")
     parser.add_argument("--tensor-hashes", action="store_true", help="record first materialization per checkpoint key")
+    parser.add_argument("--environment-lock", type=Path, help="lab dependency lock for a compared run")
     args = parser.parse_args()
     if transformers.__version__ != TRANSFORMERS_VERSION:
         parser.error(f"requires Transformers {TRANSFORMERS_VERSION}, got {transformers.__version__}")
@@ -557,7 +612,9 @@ def main():
     torch.set_num_threads(args.threads)
     torch.set_num_interop_threads(1)
     torch.use_deterministic_algorithms(True)
+    fallbacks = checked_pytorch_fallbacks()
     if args.self_test:
+        compared_environment(args.environment_lock)
         self_test()
     else:
         if not all((args.checkpoint, args.checkpoint_repo, args.revision,
@@ -565,7 +622,7 @@ def main():
             parser.error("a reference run requires checkpoint, checkpoint repo, revision, weight manifest, tokens and out")
         if not re.fullmatch(r"[a-f0-9]{64}", args.weight_manifest_sha256):
             parser.error("weight-manifest-sha256 must be a lowercase SHA-256 digest")
-        run_reference(args)
+        run_reference(args, fallbacks)
 
 
 if __name__ == "__main__":
