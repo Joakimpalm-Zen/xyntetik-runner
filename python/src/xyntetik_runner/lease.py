@@ -145,9 +145,9 @@ UNVERIFIED_LEASE_TTL_SECONDS = 900.0
 
 
 def _unverified_ttl() -> float:
-    """RUNNER_UNVERIFIED_LEASE_TTL read as the C lease reads it (env_f64 in
-    src/compat.c): a finite number of seconds in [0, 1e12], else a warning
-    and the default. A bare float() raised ValueError out of acquire() on a
+    """RUNNER_UNVERIFIED_LEASE_TTL as the engine's lease read it before R25.1
+    removed that side: a finite number of seconds in [0, 1e12], else a
+    warning and the default. A bare float() raised ValueError out of acquire() on a
     value like "soon", and took "nan" (never fresh) or "inf" (fresh for ever)
     as given."""
     raw = os.environ.get("RUNNER_UNVERIFIED_LEASE_TTL")

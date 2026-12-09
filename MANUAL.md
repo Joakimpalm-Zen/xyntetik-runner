@@ -4470,7 +4470,7 @@ Kernel knobs and A/B arms, and two environment controls:
 | `RUNNER_TRAIN_DEVICE_STEP=0` | Keeps `--train-gpu`'s FFN on the host: its products on the device, the adapter's passes and the activation on the CPU, as before the device-resident FFN. For comparison; the two give different bits within the tolerance. Without it, a dense gated SiLU FFN runs on the device when the device holds every tensor, and the run says so once on stderr, or why not. |
 | `RUNNER_TRAIN_MM_KERNEL=warp`, `RUNNER_TRAIN_MVT_KERNEL=chain` | `--train-gpu`'s kernel families, for comparison: `warp` takes the per-warp training matmuls instead of the register-blocked ones (the arithmetic before R8.20), and `chain` the CPU chain's transpose matvec in device mode. Within a family every column gets the same bits; across families they differ, so one family serves a whole run. Read per call, so the training gate can compare them. |
 | `RUNNER_CURL=PATH` | The curl program Hub downloads run (default `curl` on `PATH`). The tests point it at a stand-in. |
-| `RUNNER_UNVERIFIED_LEASE_TTL=SECONDS` | How long a lease record whose owner can be neither proven alive nor dead is honoured (default 900). An older one ages out, so a crashed owner does not hold its instance for ever. The engine and the Python client both read it. |
+| `RUNNER_UNVERIFIED_LEASE_TTL=SECONDS` | How long a lease record whose owner can be neither proven alive nor dead is honoured (default 900). An older one ages out, so a crashed owner does not hold its instance for ever. The Python client reads it; the engine no longer takes the lease (R25.1). |
 
 The diagnostics, each on stderr unless it names a file:
 
