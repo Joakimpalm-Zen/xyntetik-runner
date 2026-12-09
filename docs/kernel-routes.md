@@ -681,7 +681,11 @@ device: `k_mvfc_q4_K` (of `k_mvf_q4_K`), `k_mvc_q8_0` and `k_mvc_q6_K` (of
 Any differing bit refuses the twin. One stderr line names the twin, the base
 kernel and the shape, and the base kernel serves with the same bits, so the
 route detail and hash do not move. A probe that cannot run (a buffer, a
-command buffer) says so in its own line and refuses too. `./test-mv-tol` fails
+command buffer) says so in its own line and refuses too. When the base
+kernel's column walk does not give one column its one-column bits at a shape,
+the twin is refused, the line says the walk that serves instead is not proven
+there, the device route still serves (on that walk), and `./test-mv-tol` fails
+on the refusal. `./test-mv-tol` fails
 on any refusal (`gpu_twin_refusals()`), and `tests/test_metal_twin_refuse.py`
 forces one through the test seam `RUNNER_TEST_TWIN_REFUSE=<twin>` and holds
 the logits equal to the unforced run's, bit for bit. The shape probe reads each distinct shape's tensor a
