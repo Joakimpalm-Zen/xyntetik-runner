@@ -1012,9 +1012,15 @@ static inline bool model_kv_ring_resumes(const model_t *m, int keep) {
     int need = keep - m->swa_window + 1;
     return (need > 0 ? need : 0) >= m->kv_ring_lo;
 }
+// R8.34: the attention scale 1 / sqrt(width) as a strict build computes it
+// (the square root, then the divide, each rounded), in every build. Under
+// -ffast-math GCC on x86 took it from an approximate reciprocal square root,
+// a bit off at widths such as 24, 96 and 168; Apple clang kept the divide.
+float  model_scale_inv_sqrt(int width);
+// R8.34: MLA's scale mscale^2 / sqrt(qk), as a strict build computes it
+float  model_scale_mla(float mscale, int qk);
 static inline float model_attn_scale(const model_t *m, int l) {
-    return m->attn_scale > 0 ? m->attn_scale
-                             : 1.0f / sqrtf((float)model_head_dim(m, l));
+    return m->attn_scale > 0 ? m->attn_scale : model_scale_inv_sqrt(model_head_dim(m, l));
 }
 // bytes per cached KV row / per layer start, honoring the storage format.
 // q8_0 packs each 32 values into a 34-byte block; kv_dim is always a

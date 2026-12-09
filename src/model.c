@@ -722,7 +722,7 @@ static bool rope_setup(model_t *m, gguf_file *g, const char *arch,
         if (m->deepseek2) {
             float mla_ms = 1.0f + log_mul * logf(factor);
             m->rope_mscale = 1.0f;
-            m->attn_scale  = mla_ms * mla_ms / sqrtf((float)m->mla_qk);
+            m->attn_scale  = model_scale_mla(mla_ms, m->mla_qk);
         }
     }
     // The local table above was built from the raw base, BEFORE the block that
@@ -3714,7 +3714,7 @@ static bool bind_meta_gemma3(model_t *m, gguf_file *g, const char *arch) {
     // The GGUF does not carry it; the 27B is the 62-block size, which is
     // how llama.cpp recovers the same rule (gemma_pytorch config.py).
     if (m->n_layer == 62 && m->n_head > 0)
-        m->attn_scale = 1.0f / sqrtf((float)(m->n_embd / m->n_head));
+        m->attn_scale = model_scale_inv_sqrt(m->n_embd / m->n_head);
     return true;
 }
 
@@ -3906,7 +3906,7 @@ static bool bind_meta_deepseek2(model_t *m, gguf_file *g, const char *arch) {
     const char *naive = getenv("RUNNER_MLA_NAIVE");
     m->mla_absorb = !(naive && *naive && strcmp(naive, "0") != 0);
     m->mla_qk = m->head_dim;
-    m->attn_scale = 1.0f / sqrtf((float)m->mla_qk);   // rope_setup adds YaRN's mscale^2
+    m->attn_scale = model_scale_inv_sqrt(m->mla_qk);   // rope_setup adds YaRN's mscale^2
     if (m->mla_absorb) {
         m->head_dim  = m->mla_kv_lora + m->rope_dim;
         m->n_head_kv = 1;
@@ -16168,6 +16168,19 @@ int model_lora_rank(const model_t *m) {
 #define TRAIN_BC_ATTR
 #define TRAIN_BC_SCOPE
 #endif
+
+// R8.34: the attention scale, and MLA's, as a strict build computes them, in
+// every build (model.h)
+TRAIN_BC_ATTR
+float model_scale_inv_sqrt(int width) {
+    TRAIN_BC_SCOPE
+    return 1.0f / sqrtf((float)width);
+}
+TRAIN_BC_ATTR
+float model_scale_mla(float mscale, int qk) {
+    TRAIN_BC_SCOPE
+    return mscale * mscale / sqrtf((float)qk);
+}
 
 // a fresh adapter's two scales: A's init range 1 / sqrt(n_in), and alpha / rank
 TRAIN_BC_ATTR
