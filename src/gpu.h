@@ -305,6 +305,12 @@ unsigned long gpu_kernel_dispatches(const char *kernel);
 // synthetic probe or its per-shape probe over the model's own rows (R6.160).
 // A refusal costs speed, not bits; a gate asserts zero. 0 off Metal.
 int gpu_twin_refusals(void);
+// R4.48.70: how often this process has tried to load the GPU driver: CUDA's
+// one dlopen of the driver library (counted when it is attempted, found or
+// not, so a host without one can still run the test), and each Metal device
+// creation. A --gpu off run must leave it at 0 (tests/test_cpu_run_no_driver.py
+// reads it through RUNNER_TEST_DRIVER_LOADS). 0 on a build with no backend.
+unsigned long gpu_driver_load_attempts(void);
 // CUDA's BF16 split-K decode GEMV (k_mv_bf16_splitk) launches, so its gate
 // can prove the route ran; 0 on every other backend.
 unsigned long gpu_splitk_dispatches(void);

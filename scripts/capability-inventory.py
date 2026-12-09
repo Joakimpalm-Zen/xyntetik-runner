@@ -134,6 +134,8 @@ ENV_NAME_RULES = [
     ("execution", re.compile(r"^(ACT_TRACE|ATTN_|CPU_MOE_DEFAULT$|DEBUG_(ACT|ROUTE|TIME|VRAM)$|GPU_FALLBACK$|"
                              r"KV_|LAYER_SIM$|MLA_|MOE_|MTP_|MV_FUSE$|QSA_|REPLAY_DIFFS$|SPEC_BATCH$|"
                              r"TEST_VRAM_FREE_MB$|"
+                             # the GPU driver load count, read in main.c (R4.48.70)
+                             r"TEST_DRIVER_LOADS$|"
                              # read in metal.m and by --verify's tiled replay in main.c (R3.72)
                              r"METAL_BATCH_TILES$|TEST_RAM_AVAILABLE_MB$)")),
 ]
