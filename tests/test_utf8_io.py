@@ -163,24 +163,6 @@ def test_a_non_ascii_hf_cache_directory_is_used_as_named(runner_bin, model, tmp_
     assert cached.read_bytes() == blob
 
 
-def test_a_spawned_child_gets_a_spaced_non_ascii_argument_whole(runner_bin, tmp_path):
-    """--shadow-mode spawns the Python client with the model path: on Windows
-    the spawn joined argv with spaces and quoted nothing, so a path with a
-    space reached the client as two arguments, and the narrow spawn read the
-    rest in the ANSI code page."""
-    home = tmp_path / "home"
-    (home / ".codex").mkdir(parents=True)
-    model = tmp_path / ODD_DIR / "my model.gguf"
-    model.parent.mkdir()
-    model.write_bytes(b"GGUF")
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    env.update(HOME=str(home), USERPROFILE=str(home), PYTHONUTF8="1")
-    p = run(runner_bin, "--shadow-mode", "-m", str(model), "--yes", env=env)
-    assert p.returncode == 0, p.stdout + p.stderr
-    cfg = json.loads((home / ".xyntetik" / "shadow" / "config.json").read_text(encoding="utf-8"))
-    assert cfg["model"] == str(model)
-
-
 def test_caps_reports_the_code_page(runner_bin):
     p = run(runner_bin, "--caps")
     assert p.returncode == 0, p.stderr

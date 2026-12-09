@@ -5104,7 +5104,6 @@ ROOT_PYTEST_TESTS = \
     tests/test_server_shared_pool.py \
     tests/test_session_image_refusal.py \
     tests/test_session_images.py \
-    tests/test_shadow_mode_flag.py \
     tests/test_sign_model.py \
     tests/test_site_tiers.py \
     tests/test_soak_serve.py \

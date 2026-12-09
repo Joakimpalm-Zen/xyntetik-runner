@@ -1145,11 +1145,6 @@ static void usage_to(FILE *f, const char *prog) {
         "  --systemone FILE  Clef typed decisions: one /v1/systemone request\n"
         "                 (model, state, questions) per line of FILE, one\n"
         "                 response per line on stdout (- reads stdin)\n"
-        "  --shadow-mode  deprecated: keeps working with a warning for the rest\n"
-        "                 of 1.x and is removed no earlier than 2.0.0; installs\n"
-        "                 shadow mode for Claude Code and Codex if present (asks\n"
-        "                 first; --yes skips the question); -m MODEL names the\n"
-        "                 model the /shadow offload will serve\n"
         "  --version      print the runner version and exit\n"
         "  -v             verbose model info\n"
         "  -h, --help     print this help to stdout and exit\n\n"
@@ -1259,7 +1254,7 @@ static void usage_to(FILE *f, const char *prog) {
         "                 plus the hex SHA-256 of its bytes, or a file holding\n"
         "                 either (runner attest keygen's output as written)\n"
         "  --require-eval K  refuse to load -m unless it carries a passing\n"
-        "                 evaluation of kind K (fidelity | agent) made for\n"
+        "                 evaluation of kind K (fidelity) made for\n"
         "                 this file, signed by --trust-key when given\n"
         "                 (scripts/eval-record.py writes them)\n"
         "  --model-sig F  OpenSSF Model Signing bundle for -m (default: -m's\n"
@@ -2413,101 +2408,6 @@ static int run_recommend(const char *roster_path, double memory_gib, double shar
 }
 
 
-// --shadow-mode: exec the Python client's `shadow install`. The client is
-// stdlib-only and lives at <exe dir>/python/src in the source tree and in the
-// release archive, so PYTHONPATH gets that directory when it exists; an
-// installed package is found by Python itself otherwise. Everything the user
-// is asked, and everything written, is the Python side's, which has the tests.
-#ifdef _WIN32
-#include <process.h>
-#endif
-static int run_shadow_mode(const char *model, bool yes) {
-    // Deprecated in 1.x (docs/versioning.md, R18.8.10): the offload leaves
-    // Runner no earlier than 2.0.0. The warning goes out here, once, before
-    // the hand-off: a successful execvp never returns, and both platforms
-    // fall back to a second interpreter name, so a print beside either
-    // attempt would be lost or repeated.
-    fprintf(stderr, "warning: --shadow-mode is deprecated: it keeps working with "
-                    "this warning for the rest of 1.x and is removed no earlier "
-                    "than 2.0.0\n");
-    fflush(stderr);
-    char *exe = plat_executable_path();
-#ifndef _WIN32
-    // Linux answers "/proc/self/exe": a link, whose directory is /proc/self.
-    // The client lives beside the real binary, and the recorded runner path
-    // must outlive this process, so resolve the link first.
-    char real[4096];
-    if (exe && plat_realpath(exe, real, sizeof real)) {
-        char *copy = strdup(real);
-        if (copy) { free(exe); exe = copy; }
-    }
-#endif
-    char client[4096] = "";
-    if (exe) {
-        const char *slash = strrchr(exe, '/');
-#ifdef _WIN32
-        const char *bslash = strrchr(exe, '\\');
-        if (!slash || (bslash && bslash > slash)) slash = bslash;
-#endif
-        size_t dir_len = slash ? (size_t)(slash - exe) : 0;
-        static const char probe_suffix[] = "/python/src/xyntetik_runner/shadow/cli.py";
-        char probe[sizeof client];
-        // Reserve the full probe suffix and its NUL, not just the client
-        // directory suffix: the path checked must be the complete path.
-        if (dir_len && dir_len <= sizeof probe - sizeof probe_suffix) {
-            memcpy(probe, exe, dir_len);
-            memcpy(probe + dir_len, probe_suffix, sizeof probe_suffix);
-            plat_stat_t st;
-            if (plat_stat(probe, &st) == 0) {
-                size_t client_len = dir_len + sizeof("/python/src") - 1;
-                memcpy(client, probe, client_len);
-                client[client_len] = '\0';
-            }
-        }
-    }
-    if (client[0]) {
-        const char *old = getenv("PYTHONPATH");
-        char joined[8192];
-#ifdef _WIN32
-        const char *sep = ";";
-#else
-        const char *sep = ":";
-#endif
-        if (old && *old) snprintf(joined, sizeof joined, "%s%s%s", client, sep, old);
-        else snprintf(joined, sizeof joined, "%s", client);
-        plat_setenv("PYTHONPATH", joined);
-    }
-    const char *argv[16];
-    int n = 0;
-    argv[n++] = "python3";
-    argv[n++] = "-m";
-    argv[n++] = "xyntetik_runner.shadow";
-    argv[n++] = "install";
-    argv[n++] = "--runner";
-    argv[n++] = exe ? exe : "runner";
-    if (model) { argv[n++] = "--model"; argv[n++] = model; }
-    if (yes) argv[n++] = "--yes";
-    argv[n] = NULL;
-#ifdef _WIN32
-    argv[0] = "python";
-    int rc = plat_spawn_wait(argv);
-    if (rc == -1) { argv[0] = "py"; rc = plat_spawn_wait(argv); }
-    if (rc == -1) {
-        fprintf(stderr, "error: --shadow-mode needs Python 3 on PATH (python or py); "
-                        "the client is stdlib-only and ships beside this binary\n");
-        return 2;
-    }
-    return (int)rc;
-#else
-    execvp("python3", (char *const *)argv);
-    argv[0] = "python";
-    execvp("python", (char *const *)argv);
-    fprintf(stderr, "error: --shadow-mode needs python3 on PATH; the client is "
-                    "stdlib-only and ships beside this binary (python/src)\n");
-    return 2;
-#endif
-}
-
 // --caps: what this build and machine can do, as one JSON document, with no
 // model loaded. Every field comes from the build or a live query, never from
 // a flag, which is why it takes no options.
@@ -2701,7 +2601,7 @@ typedef struct {
     bool n_given, kv_given, seed_given;
     bool interactive, verbose, no_bos, ignore_eos, json_mode;
     // modes that answer without generating
-    bool serve, caps, tool_info, bench_json, score, shadow_mode, shadow_yes;
+    bool serve, caps, tool_info, bench_json, score;
     // --pull: fetch to the cache and exit. pull_other is the first option
     // given beside it other than --json, which the mode refuses by name
     const char *pull_spec, *pull_other;
@@ -3083,12 +2983,6 @@ static const cli_opt CLI_OPTS[] = {
     { "--reserve-cpu", NULL, OPT_INT, false, OPT_AT(int, reserve_cpu_pct), OPT_NONE, 0, 100 },
     { "--vram-priority", NULL, OPT_INT, false, OPT_AT(int, mp.vram_priority), OPT_NONE, -1000, 1000 },
     { "--caps", NULL, OPT_FLAG, false, OPT_AT(bool, caps), OPT_NONE, 0, 0 },
-    // --shadow-mode: hand off to the Python client's `shadow install`
-    // (confirmation, hooks, the /shadow skill and prompt, the model to
-    // serve for offloading). The client ships beside the binary in the
-    // release archive and in the source tree; nothing is downloaded.
-    { "--shadow-mode", NULL, OPT_FLAG, false, OPT_AT(bool, shadow_mode), OPT_NONE, 0, 0 },
-    { "--yes", NULL, OPT_FLAG, false, OPT_AT(bool, shadow_yes), OPT_NONE, 0, 0 },
     // Per-MODEL evidence: the native tool-call protocol resolved from this
     // model's chat template (a build property --caps cannot carry). Loads
     // the model, prints one JSON line, exits.
@@ -3501,7 +3395,6 @@ static int cli_verbs(const cli_opts *o, const char **names, int cap) {
     verb_note(names, &n, cap, o->fit_info || o->fit_path, o->fit_info ? "--info fit" : "--fit");
     verb_note(names, &n, cap, o->recommend, "--info recommend");
     verb_note(names, &n, cap, o->cached, "--info cached");
-    verb_note(names, &n, cap, o->shadow_mode, "--shadow-mode");
     verb_note(names, &n, cap, o->keygen_path, "--keygen");
     verb_note(names, &n, cap, o->sign_record, "--sign-record");
     verb_note(names, &n, cap, o->check_record, "--check-record");
@@ -9849,7 +9742,6 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
         return run_recommend(o->roster_path, o->memory_gib,
                              o->ram_share > 0 ? o->ram_share : 0.5);
 
-    if (o->shadow_mode) return run_shadow_mode(o->model_path, o->shadow_yes);
     if (o->caps) return run_caps();
     if (cli_resolve_inputs(o, argv[0], detect_text != NULL, owned_prompt, &rc))
         return rc;

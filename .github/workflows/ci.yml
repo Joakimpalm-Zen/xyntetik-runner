@@ -490,8 +490,8 @@ jobs:
           make test-utf8-console.exe
           ./test-utf8-console.exe
       - name: python client tests
-        # UTF-8 regardless of the runner's locale: the shadow fixtures carry
-        # non-ASCII text and a cp1252 default turns them into a SyntaxError
+        # UTF-8 regardless of the runner's locale, so a test's non-ASCII text
+        # reads the same on every runner
         env:
           PYTHONUTF8: "1"
         run: PYTHONPATH=python/src python3 -m pytest python/tests/

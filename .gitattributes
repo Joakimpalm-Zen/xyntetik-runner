@@ -21,13 +21,6 @@ scripts/tool-choice-boundary-bank.jsonl -text
 # saved for.
 tests/fuzz/corpus/** -text
 
-# Shadow mode's frozen repair task: the protected manifest records the sha256
-# of each test file and refuses a file that differs. The hash folds CRLF to LF
-# (python/src/xyntetik_runner/shadow/baseline.py), so a translated checkout
-# still loads; this rule keeps the bytes stable on top of that, the way the
-# rest of this file treats anything a test hashes.
-python/tests/fixtures/** -text
-
 # The tier smoke's pinned texts: tests/test_tier_smoke.py checks each one's
 # sha256 and byte count against tests/compatibility/tier-smoke.json, and
 # scripts/tier-smoke.py compares a run's output with them. A CRLF checkout

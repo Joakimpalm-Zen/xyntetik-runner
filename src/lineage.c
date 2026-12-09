@@ -205,7 +205,7 @@ static void walk_record(const char *rec_path, const char *want_rec_sha,
 // The evaluations a file carries (<file>.eval.<kind>.json, R17.2): shown
 // beside its chain. An evaluation made for another file (its subject hash
 // differs) is STALE and does not count; a bad signature is BROKEN.
-static const char *const EVAL_KINDS[] = { "fidelity", "agent" };
+static const char *const EVAL_KINDS[] = { "fidelity" };
 
 static int lineage_safe_count(jv *v, int min_val, int fallback) {
     if (!v || v->type != J_NUM || !fp_isfinite(v->num)) return fallback;
@@ -228,20 +228,13 @@ static void walk_evals(const char *file, const char *sha, const char *trust_hex,
         jv *pass = jv_get(ev, "pass");
         const char *pw = !pass || pass->type == J_NULL ? "no threshold set"
                        : pass->type == J_BOOL && pass->b ? "pass" : "FAIL";
-        printf("eval %s: ", EVAL_KINDS[k]);
-        if (!strcmp(EVAL_KINDS[k], "fidelity")) {
-            fputs("vs ", stdout);
-            envelope_print_safe(stdout, jv_str(jv_get(jv_get(ev, "reference"), "path"), "?"),
-                                255, "?", false);
-            printf(", %d positions, top-1 %.1f%%, mean KL %.4g; %s",
-                   lineage_safe_count(jv_get(m, "positions_scored"), 0, 0),
-                   jv_num(jv_get(m, "top1_agreement_pct"), 0),
-                   jv_num(jv_get(m, "mean_kld"), 0), pw);
-        } else
-            printf("%d of %d tasks verified, %d aborts; %s",
-                   lineage_safe_count(jv_get(m, "tasks_verified"), 0, 0),
-                   lineage_safe_count(jv_get(m, "tasks_attempted"), 0, 0),
-                   lineage_safe_count(jv_get(m, "engine_error_aborts"), 0, 0), pw);
+        printf("eval %s: vs ", EVAL_KINDS[k]);
+        envelope_print_safe(stdout, jv_str(jv_get(jv_get(ev, "reference"), "path"), "?"),
+                            255, "?", false);
+        printf(", %d positions, top-1 %.1f%%, mean KL %.4g; %s",
+               lineage_safe_count(jv_get(m, "positions_scored"), 0, 0),
+               jv_num(jv_get(m, "top1_agreement_pct"), 0),
+               jv_num(jv_get(m, "mean_kld"), 0), pw);
         if (!envelope_is_sha256_hex(subj)) {
             printf("  BROKEN: invalid subject.sha256\n");
             note(w, 2);

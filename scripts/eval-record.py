@@ -9,7 +9,7 @@ whether they passed. `--sign-key` signs it in place (`runner --sign-record`).
 `runner --lineage` shows a file's evaluations beside its chain, and
 `runner --require-eval KIND` refuses to load a model without a passing one.
 
-Two kinds:
+One kind:
 
   fidelity  the model against a reference over a text corpus, through
             scripts/kld-compare-raw.py: mean KL, top-1 agreement (plain and
@@ -19,21 +19,11 @@ Two kinds:
           --corpus text.txt [--max-positions 200] [--max-mean-kld 0.05] \\
           [--min-top1 95] [--sign-key key.json] [--runner ./runner]
 
-  agent     an agent-bank run (xyntetik_runner.shadow replay evidence) on the
-            model: tasks attempted and verified, engine-error aborts, walls,
-            tool calls, and turns that carried more than one call when the
-            attempt transcripts are given.
-
-      eval-record.py agent --model q.gguf --evidence evidence.jsonl \\
-          [--attempts DIR] [--min-verified 4] [--sign-key key.json]
-
 Exit 0 when the record is written and every threshold set passed, 1 when a
 threshold failed (the record is still written, with "pass": false), 2 on an
 error (no record written).
 """
 import argparse
-import ast
-import glob
 import json
 import os
 import pathlib
@@ -147,95 +137,24 @@ def fidelity(args):
     return 1 if ok is False else 0
 
 
-def count_multi_call_turns(attempts_dir):
-    turns = multi = 0
-    for f in glob.glob(os.path.join(attempts_dir, "*", "*.transcript.jsonl")):
-        for line in open(f, encoding="utf-8"):
-            r = json.loads(line)
-            if r.get("role") != "assistant":
-                continue
-            tc = r.get("tool_calls") or []
-            if isinstance(tc, str):
-                try:
-                    tc = ast.literal_eval(tc)
-                except (ValueError, SyntaxError):
-                    tc = []
-            turns += 1
-            multi += len(tc) > 1
-    return turns, multi
-
-
-def agent(args):
-    try:
-        ev = [json.loads(l) for l in open(args.evidence, encoding="utf-8") if l.strip()]
-    except (OSError, ValueError) as e:
-        print(f"error: cannot read {args.evidence}: {e}", file=sys.stderr)
-        return 2
-    if not ev:
-        print("error: the evidence file is empty", file=sys.stderr)
-        return 2
-    walls = [r.get("wall_s", 0) for r in ev]
-    res = [r.get("resources", {}) for r in ev]
-    metrics = {
-        "tasks_attempted": len(ev),
-        "tasks_verified": sum(1 for r in ev if str(r.get("disposition", "")).startswith("verified")),
-        "engine_error_aborts": sum(1 for r in ev if "model error" in ((r.get("reasons") or [""])[0])),
-        "wall_s_total": round(sum(walls), 1),
-        "wall_s_mean": round(sum(walls) / len(walls), 1),
-        "turns": int(sum(x.get("turns", 0) for x in res)),
-        "tool_calls": int(sum(x.get("tool_calls", 0) for x in res)),
-    }
-    if args.attempts:
-        t, m = count_multi_call_turns(args.attempts)
-        metrics["multi_call_turns"] = m
-        metrics["transcript_turns"] = t
-    ok, detail = judge([
-        ("min_verified", None if args.min_verified is None
-         else metrics["tasks_verified"] >= args.min_verified),
-    ])
-    rec = {
-        "schema_version": SCHEMA, "kind": "agent",
-        "runner": runner_version(args.runner),
-        "subject": file_entry(args.model),
-        "evidence": file_entry(args.evidence),
-        "method": {"tool": "xyntetik_runner.shadow replay",
-                   "harness": (ev[0].get("identity") or {}).get("harness_version")},
-        "metrics": metrics,
-        "thresholds": {"min_verified": args.min_verified},
-        "checks": detail, "pass": ok,
-    }
-    out = write_record(args.model, "agent", rec, args.sign_key, args.runner)
-    if not out:
-        return 2
-    print(json.dumps({"record": out, "metrics": metrics, "pass": ok}, indent=1, allow_nan=False))
-    return 1 if ok is False else 0
-
-
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="kind", required=True)
     exe = "runner.exe" if sys.platform == "win32" else "runner"
-    for name in ("fidelity", "agent"):
-        sp = sub.add_parser(name)
-        sp.add_argument("--model", required=True, help="the file under evaluation")
-        sp.add_argument("--runner", default=str(ROOT / exe))
-        sp.add_argument("--sign-key", default=None, help="sign the record in place")
-        if name == "fidelity":
-            sp.add_argument("--reference", required=True)
-            sp.add_argument("--corpus", required=True)
-            sp.add_argument("--max-positions", type=int, default=200)
-            sp.add_argument("--threads", type=int, default=0)
-            sp.add_argument("--max-mean-kld", type=float, default=None)
-            sp.add_argument("--min-top1", type=float, default=None,
-                            help="minimum top-1 agreement, percent")
-        else:
-            sp.add_argument("--evidence", required=True, help="shadow replay evidence.jsonl")
-            sp.add_argument("--attempts", default=None,
-                            help="the replay's attempts/ directory (multi-call turns)")
-            sp.add_argument("--min-verified", type=int, default=None)
+    sp = sub.add_parser("fidelity")
+    sp.add_argument("--model", required=True, help="the file under evaluation")
+    sp.add_argument("--runner", default=str(ROOT / exe))
+    sp.add_argument("--sign-key", default=None, help="sign the record in place")
+    sp.add_argument("--reference", required=True)
+    sp.add_argument("--corpus", required=True)
+    sp.add_argument("--max-positions", type=int, default=200)
+    sp.add_argument("--threads", type=int, default=0)
+    sp.add_argument("--max-mean-kld", type=float, default=None)
+    sp.add_argument("--min-top1", type=float, default=None,
+                    help="minimum top-1 agreement, percent")
     args = ap.parse_args(argv)
-    return fidelity(args) if args.kind == "fidelity" else agent(args)
+    return fidelity(args)
 
 
 if __name__ == "__main__":
