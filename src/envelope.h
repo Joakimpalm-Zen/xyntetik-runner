@@ -80,7 +80,7 @@ bool envelope_is_sha256_hex(const char *s);
 // (0x20..0x7e) prints as %XX (two uppercase hex digits), '%' itself as %25,
 // every other byte as typed, a backslash included, so a Windows path reads as
 // typed. The output is printable ASCII only, and two inputs never print the
-// same (tests/test_safe_escape.c). max_chars counts input bytes; each is
+// same (tests/test_envelope.c, test_safe_escape). max_chars counts input bytes; each is
 // written whole, so a cut never ends inside an escape.
 void envelope_print_safe(FILE *out, const char *s, size_t max_chars,
                          const char *fallback, bool ellipsis);
