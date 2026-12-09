@@ -31,7 +31,9 @@ import json
 import math
 import os
 import pathlib
+import random
 import re
+import struct
 import subprocess
 import sys
 
@@ -264,3 +266,230 @@ def test_iquant_tc_matches_scalar(runner_bin, tc_tol_bin, iq_files, t):
     for x in claimed:
         assert re.search(rf"tc-b64\s+TC dispatches:.*\b{x}=[1-9]", log), (
             f"{t}: {x} never dispatched its tensor-core GEMM in the forced-on arm\n{log}")
+
+
+# ------------------------------------------------------------------
+# Python fixture encoder round-trip checks (R6.159).
+#
+# Independent decoders verify decode(encode(x)) lands within each type's
+# quantization step of x (and for random-grid IQ1_S/IQ1_M writers, that
+# block geometry, fp16 scale packing/scattering and decoded value bounds
+# hold), so a malformed fixture encoder cannot slip through as finite scores.
+
+
+def _import_gguf_fixture():
+    scripts_dir = str(ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import gguf_fixture
+    return gguf_fixture
+
+
+def _decode_q4_1(raw):
+    assert len(raw) % 20 == 0
+    out = []
+    for off in range(0, len(raw), 20):
+        d, m = struct.unpack_from("<ee", raw, off)
+        qs = raw[off + 4:off + 20]
+        lo = [(qs[j] & 0xF) * d + m for j in range(16)]
+        hi = [(qs[j] >> 4) * d + m for j in range(16)]
+        out.extend(lo)
+        out.extend(hi)
+    return out
+
+
+def _decode_q5_0(raw):
+    assert len(raw) % 22 == 0
+    out = []
+    for off in range(0, len(raw), 22):
+        d, qh = struct.unpack_from("<eI", raw, off)
+        qs = raw[off + 6:off + 22]
+        lo = [(((qs[j] & 0xF) | (((qh >> j) & 1) << 4)) - 16) * d for j in range(16)]
+        hi = [(((qs[j] >> 4) | (((qh >> (j + 16)) & 1) << 4)) - 16) * d for j in range(16)]
+        out.extend(lo)
+        out.extend(hi)
+    return out
+
+
+def _decode_q2_k(raw):
+    assert len(raw) % 84 == 0
+    out = []
+    for off in range(0, len(raw), 84):
+        scales = raw[off:off + 16]
+        qs = raw[off + 16:off + 80]
+        d, dmin = struct.unpack_from("<ee", raw, off + 80)
+        is_idx = 0
+        for half in range(2):
+            q = qs[half * 32:(half + 1) * 32]
+            for j in range(4):
+                shift = 2 * j
+                sc = scales[is_idx]
+                is_idx += 1
+                dl, ml = d * (sc & 0xF), dmin * (sc >> 4)
+                out.extend(dl * ((q[l] >> shift) & 3) - ml for l in range(16))
+                sc = scales[is_idx]
+                is_idx += 1
+                dl, ml = d * (sc & 0xF), dmin * (sc >> 4)
+                out.extend(dl * ((q[l + 16] >> shift) & 3) - ml for l in range(16))
+    return out
+
+
+def _decode_iq4_xs(raw, kvalues):
+    assert len(raw) % 136 == 0
+    out = []
+    for off in range(0, len(raw), 136):
+        d, scales_h = struct.unpack_from("<eH", raw, off)
+        scales_l = raw[off + 4:off + 8]
+        qs = raw[off + 8:off + 136]
+        for ib in range(8):
+            ls = ((scales_l[ib // 2] >> (4 * (ib % 2))) & 0xF) | (((scales_h >> (2 * ib)) & 3) << 4)
+            dl = d * (ls - 32)
+            q = qs[ib * 16:(ib + 1) * 16]
+            out.extend(dl * kvalues[q[j] & 0xF] for j in range(16))
+            out.extend(dl * kvalues[q[j] >> 4] for j in range(16))
+    return out
+
+
+def test_python_encoder_round_trip_q4_1():
+    gf = _import_gguf_fixture()
+    rng = random.Random(101)
+    # 16 blocks (512 values): all-zero, constant, positive, negative, mixed ranges
+    x = ([0.0] * 32 + [1.25] * 32 + [-0.75] * 32
+         + [rng.uniform(-2.0, 3.5) for _ in range(32 * 13)])
+    raw = gf.q4_1_row(x)
+    assert len(raw) == (len(x) // 32) * 20
+    got = _decode_q4_1(raw)
+    assert len(got) == len(x)
+    assert all(v == 0.0 for v in got[:32])
+    for b in range(0, len(x), 32):
+        d, _m = struct.unpack_from("<ee", raw, (b // 32) * 20)
+        amax = max(abs(v) for v in x[b:b + 32])
+        tol = 0.5 * abs(d) + 2e-3 * max(1.0, amax)
+        for i in range(b, b + 32):
+            assert abs(got[i] - x[i]) <= tol, f"Q4_1 elem {i}: got={got[i]} x={x[i]} tol={tol}"
+
+
+def test_python_encoder_round_trip_q5_0():
+    gf = _import_gguf_fixture()
+    rng = random.Random(102)
+    x = ([0.0] * 32 + [2.5] * 32 + [-2.5] * 32
+         + [rng.uniform(-4.0, 4.0) for _ in range(32 * 13)])
+    raw = gf.q5_0_row(x)
+    assert len(raw) == (len(x) // 32) * 22
+    got = _decode_q5_0(raw)
+    assert len(got) == len(x)
+    assert all(v == 0.0 for v in got[:32])
+    for b in range(0, len(x), 32):
+        (d,) = struct.unpack_from("<e", raw, (b // 32) * 22)
+        amax = max(abs(v) for v in x[b:b + 32])
+        tol = 0.5 * abs(d) + 2e-3 * max(1.0, amax)
+        for i in range(b, b + 32):
+            assert abs(got[i] - x[i]) <= tol, f"Q5_0 elem {i}: got={got[i]} x={x[i]} tol={tol}"
+
+
+def test_python_encoder_round_trip_q2_k():
+    gf = _import_gguf_fixture()
+    rng = random.Random(103)
+    # Block 0: uniform range across all 16 sub-blocks (tight 0.5 * dl step);
+    # Block 1: mixed ranges including an all-zero sub-block and negative sub-block.
+    blk0 = []
+    for _ in range(16):
+        sub = [-1.5, 1.5] + [rng.uniform(-1.5, 1.5) for _ in range(14)]
+        blk0.extend(sub)
+    blk1 = ([0.0] * 16 + [-2.0 + 0.05 * i for i in range(16)]
+            + [rng.uniform(-0.8, 1.2) for _ in range(256 - 32)])
+    x = blk0 + blk1
+    raw = gf.q2_k_row(x)
+    assert len(raw) == 2 * 84
+    got = _decode_q2_k(raw)
+    assert len(got) == len(x)
+    # Block 0: all 16 sub-blocks share max range, so is_d=15, is_m=15 and error <= 0.5 * dl
+    d0, dmin0 = struct.unpack_from("<ee", raw, 80)
+    for s_i in range(16):
+        sc = raw[s_i]
+        dl = d0 * (sc & 0xF)
+        tol = 0.5 * dl + 3e-3
+        for i in range(s_i * 16, (s_i + 1) * 16):
+            assert abs(got[i] - x[i]) <= tol, f"Q2_K blk0 elem {i}: got={got[i]} x={x[i]} tol={tol}"
+    # Block 1: all-zero sub-block decodes to 0, mixed sub-blocks within quantized scale+min step
+    assert all(v == 0.0 for v in got[256:272])
+    d1, dmin1 = struct.unpack_from("<ee", raw, 84 + 80)
+    for s_i in range(16):
+        sc = raw[84 + s_i]
+        dl = d1 * (sc & 0xF)
+        tol = 0.5 * dl + 1.5 * d1 + 0.5 * dmin1 + 3e-3
+        for i in range(256 + s_i * 16, 256 + (s_i + 1) * 16):
+            assert abs(got[i] - x[i]) <= tol, f"Q2_K blk1 elem {i}: got={got[i]} x={x[i]} tol={tol}"
+
+
+def test_python_encoder_round_trip_iq4_xs():
+    gf = _import_gguf_fixture()
+    rng = random.Random(104)
+    # Block 0: alternating positive/negative max-magnitude sub-blocks (exercises ls < 32 and ls > 32)
+    blk0 = []
+    for ib in range(8):
+        peak = 2.0 if (ib % 2 == 0) else -2.0
+        sub = [peak] + [rng.uniform(-1.8, 1.8) for _ in range(31)]
+        blk0.extend(sub)
+    # Block 1: all-zero sub-block (ls == 32 -> dl == 0) + varied scales
+    blk1 = [0.0] * 32 + [rng.uniform(-3.0, 3.0) * (0.2 + 0.1 * (i // 32)) for i in range(256 - 32)]
+    x = blk0 + blk1
+    raw = gf.iq4_xs_row(x)
+    assert len(raw) == 2 * 136
+    got = _decode_iq4_xs(raw, gf.KVALUES_IQ4NL)
+    assert len(got) == len(x)
+    # Verify blk0 exercises both ls < 32 and ls > 32, and blk1 sub-block 0 decodes to exact 0
+    _, sh0 = struct.unpack_from("<eH", raw, 0)
+    sl0 = raw[4:8]
+    ls_vals = [((sl0[ib // 2] >> (4 * (ib % 2))) & 0xF) | (((sh0 >> (2 * ib)) & 3) << 4)
+               for ib in range(8)]
+    assert any(ls < 32 for ls in ls_vals) and any(ls > 32 for ls in ls_vals)
+    assert all(v == 0.0 for v in got[256:288])
+    # Max adjacent gap in KVALUES_IQ4NL is 24 (half-gap 12); sub-scale rounding adds <= 0.5*d*127
+    for b_idx in range(2):
+        off = b_idx * 136
+        d, sh = struct.unpack_from("<eH", raw, off)
+        sl = raw[off + 4:off + 8]
+        for ib in range(8):
+            ls = ((sl[ib // 2] >> (4 * (ib % 2))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4)
+            dl = d * (ls - 32)
+            tol = max(12.0 * abs(dl), 64.0 * abs(d)) + 1e-2
+            base = b_idx * 256 + ib * 32
+            for i in range(base, base + 32):
+                assert abs(got[i] - x[i]) <= tol, (
+                    f"IQ4_XS blk{b_idx} sub{ib} elem {i}: got={got[i]} x={x[i]} tol={tol}")
+
+
+def test_python_encoder_iq1_s_and_iq1_m_scale_round_trip():
+    gf = _import_gguf_fixture()
+    rng = random.Random(105)
+    zeros = [0.0] * 256
+    vals = [rng.uniform(-2.0, 2.0) for _ in range(256)]
+    expected_d = gf._f16_round(max(abs(v) for v in vals) / 16.0)
+
+    # IQ1_S: 50 bytes/block, f16 d at offset 0
+    raw_z = gf.iq1_s_row(zeros, rng)
+    assert len(raw_z) == 50
+    assert struct.unpack_from("<e", raw_z, 0)[0] == 0.0
+    raw_s = gf.iq1_s_row(vals, rng)
+    assert len(raw_s) == 50
+    d_s = struct.unpack_from("<e", raw_s, 0)[0]
+    assert math.isfinite(d_s) and d_s == expected_d
+    # Max possible IQ1_S magnitude is 15 * d * (1 + 0.125) = 16.875 * d
+    assert 0.0 < 16.875 * d_s <= 1.1 * max(abs(v) for v in vals)
+
+    # IQ1_M: 56 bytes/block, f16 d scattered across top nibbles of scales[0..3]
+    def unpack_iq1_m_d(block):
+        sc = struct.unpack_from("<4H", block, 48)
+        sd = ((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) |
+              ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000))
+        return struct.unpack("<e", struct.pack("<H", sd))[0]
+
+    raw_mz = gf.iq1_m_row(zeros, rng)
+    assert len(raw_mz) == 56
+    assert unpack_iq1_m_d(raw_mz) == 0.0
+    raw_m = gf.iq1_m_row(vals, rng)
+    assert len(raw_m) == 56
+    d_m = unpack_iq1_m_d(raw_m)
+    assert math.isfinite(d_m) and d_m == expected_d
+    assert 0.0 < 16.875 * d_m <= 1.1 * max(abs(v) for v in vals)
