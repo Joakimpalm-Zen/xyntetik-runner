@@ -89,6 +89,15 @@ enum { STEPS = 64, MAX_TOK = 192, N_BATCH = 64 };
 // |dlogit| below this is the two runs agreeing to fp32 rounding, and the
 // ratio is taken against it rather than against zero.
 #define FLOOR_EPS      1e-5
+// Every ratio below divides by max(floor, FLOOR_EPS). When the clamp is in
+// force the measured floor is not the denominator, so "x the floor" would be
+// untrue (a floor of 3.2e-10 and a device of 3.8e-8 read "0.00x the floor"):
+// the line then names the clamp and prints the measured floor beside it.
+static const char *ratio_text(char *buf, size_t n, double ratio, double floor) {
+    if (floor > FLOOR_EPS) snprintf(buf, n, "%.2fx the floor", ratio);
+    else snprintf(buf, n, "%.2fx the clamp %g (the measured floor %.3g is below it)", ratio, FLOOR_EPS, floor);
+    return buf;
+}
 // TIE_FRAC: a top-1 disagreement is only excusable if the two candidates were
 // within this fraction of the logit range of each other — i.e. a genuine
 // near-tie. A disagreement with a decisive margin is a bug no matter what the
@@ -435,6 +444,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     g_npos = g_windows * STEPS;
+    char rtxt[192];   // ratio_text's line part
     const char *path = arg[0] ? arg[0] : "test.gguf";
     if (arg[1]) g_reserve_vram_pct = atoi(arg[1]);
 
@@ -480,6 +490,14 @@ int main(int argc, char **argv) {
     // of KV rows.
     for (int i = n_tok; i < MAX_TOK; i++) toks[i] = toks[i - n_tok + 1];
     int n_text = n_tok;   // the text's own tokens, before the tiling (--windows rotates within them)
+    // N windows are N distinct rotations of the text after BOS: with fewer
+    // tokens than windows two windows would be the same rotation, and the
+    // pooled figures would count one sample twice (R6.156)
+    if (g_windows > n_text - 1) {
+        fprintf(stderr, "--windows %d: the text has only %d tokens after BOS on this file's tokenizer, "
+                "fewer than the windows asked\n", g_windows, n_text - 1);
+        return 2;
+    }
     n_tok = MAX_TOK;
 
     if (g_windows == 1)
@@ -536,6 +554,14 @@ int main(int argc, char **argv) {
             window_tokens(toks, n_text, w, wtoks);
             if (!run_config(&cfgs[i], path, wtoks, n_tok, n_vocab, w)) {
                 cfgs[i].available = false;   // a config is all its windows or none
+                // window 0 ran, so the configuration exists here: a later
+                // window that fails (a load, a NULL forward) is a failure,
+                // never the 'skipped' a configuration this host lacks prints
+                if (w > 0) {
+                    fprintf(stderr, "FAIL: %s ran window 0 and failed at window %d of %d\n",
+                            cfgs[i].name, w, g_windows);
+                    g_fail = 1;
+                }
                 break;
             }
         }
@@ -638,10 +664,10 @@ int main(int argc, char **argv) {
         double lim_worst = fmax(TIE_FRAC, TOP1_SLACK * w_b1);
         double kld_floor = mean_kld(q8c, q8b1, n_vocab), kld_impl = mean_kld(q8c, q8g, n_vocab);
         double kld_ratio = kld_impl / (kld_floor > FLOOR_EPS ? kld_floor : FLOOR_EPS);
-        printf("  q8 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs cpu %.3g, %.2fx the floor (limit %.1fx)\n",
-               kld_floor, kld_impl, kld_ratio, REASSOC_SLACK);
-        printf("  q8-gpu    vs q8-cpu  : mean|dlogit| %.3g   %.2fx the floor "
-               "(limit %.1fx)\n", impl_err, ratio, REASSOC_SLACK);
+        printf("  q8 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs cpu %.3g, %s (limit %.1fx)\n",
+               kld_floor, kld_impl, ratio_text(rtxt, sizeof rtxt, kld_ratio, kld_floor), REASSOC_SLACK);
+        printf("  q8-gpu    vs q8-cpu  : mean|dlogit| %.3g   %s "
+               "(limit %.1fx)\n", impl_err, ratio_text(rtxt, sizeof rtxt, ratio, reassoc), REASSOC_SLACK);
         printf("  q8-gpu    vs q8-cpu  : top1 diff %d/%d (%.1f%%, limit %.0f%%)"
                ", worst margin %.3g of range (limit %.3f)\n",
                n_diff, g_npos, 100.0 * frac, 100.0 * DISAGREE_MAX,
@@ -708,10 +734,10 @@ int main(int argc, char **argv) {
         double lim_worst = fmax(TIE_FRAC, TOP1_SLACK * w_b1);
         double kld_floor = mean_kld(fp4c, fp4b1, n_vocab), kld_impl = mean_kld(fp4c, fp4g, n_vocab);
         double kld_ratio = kld_impl / (kld_floor > FLOOR_EPS ? kld_floor : FLOOR_EPS);
-        printf("  fp4 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs cpu %.3g, %.2fx the floor (limit %.1fx)\n",
-               kld_floor, kld_impl, kld_ratio, REASSOC_SLACK);
-        printf("  fp4-gpu   vs fp4-cpu : mean|dlogit| %.3g   %.2fx the floor "
-               "(limit %.1fx)\n", impl_err, ratio, REASSOC_SLACK);
+        printf("  fp4 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs cpu %.3g, %s (limit %.1fx)\n",
+               kld_floor, kld_impl, ratio_text(rtxt, sizeof rtxt, kld_ratio, kld_floor), REASSOC_SLACK);
+        printf("  fp4-gpu   vs fp4-cpu : mean|dlogit| %.3g   %s "
+               "(limit %.1fx)\n", impl_err, ratio_text(rtxt, sizeof rtxt, ratio, reassoc), REASSOC_SLACK);
         printf("  fp4-gpu   vs fp4-cpu : top1 diff %d/%d (%.1f%%, limit %.0f%%)"
                ", worst margin %.3g of range (limit %.3f)\n",
                n_diff, g_npos, 100.0 * frac, 100.0 * DISAGREE_MAX,
@@ -851,10 +877,10 @@ int main(int argc, char **argv) {
         double lim_worst = fmax(TIE_FRAC, TOP1_SLACK * w_b1);
         double kld_floor = mean_kld(k84c, k84b1, n_vocab), kld_impl = mean_kld(k84c, k84g, n_vocab);
         double kld_ratio = kld_impl / (kld_floor > FLOOR_EPS ? kld_floor : FLOOR_EPS);
-        printf("  k8v4 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs cpu %.3g, %.2fx the floor (limit %.1fx)\n",
-               kld_floor, kld_impl, kld_ratio, REASSOC_SLACK);
-        printf("  k8v4-gpu  vs k8v4-cpu: mean|dlogit| %.3g   %.2fx the floor "
-               "(limit %.1fx)\n", impl_err, ratio, REASSOC_SLACK);
+        printf("  k8v4 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs cpu %.3g, %s (limit %.1fx)\n",
+               kld_floor, kld_impl, ratio_text(rtxt, sizeof rtxt, kld_ratio, kld_floor), REASSOC_SLACK);
+        printf("  k8v4-gpu  vs k8v4-cpu: mean|dlogit| %.3g   %s "
+               "(limit %.1fx)\n", impl_err, ratio_text(rtxt, sizeof rtxt, ratio, reassoc), REASSOC_SLACK);
         printf("  k8v4-gpu  vs k8v4-cpu: top1 diff %d/%d (%.1f%%, limit %.0f%%)"
                ", worst margin %.3g of range (limit %.3f)\n",
                n_diff, g_npos, 100.0 * frac, 100.0 * DISAGREE_MAX,
@@ -911,8 +937,13 @@ int main(int argc, char **argv) {
         double ratio = f32_impl / (f16_impl > FLOOR_EPS ? f16_impl : FLOOR_EPS);
         int n_diff; double worst;
         top1_stats(f32c, f32g, n_vocab, &n_diff, &worst);
-        printf("  f32-gpu   vs f32-cpu : mean|dlogit| %.3g, top1 diff %d/%d, %.2fx the f16 pair's "
-               "%.3g (limit %.1fx)\n", f32_impl, n_diff, g_npos, ratio, f16_impl, REASSOC_SLACK);
+        if (f16_impl > FLOOR_EPS)
+            printf("  f32-gpu   vs f32-cpu : mean|dlogit| %.3g, top1 diff %d/%d, %.2fx the f16 pair's "
+                   "%.3g (limit %.1fx)\n", f32_impl, n_diff, g_npos, ratio, f16_impl, REASSOC_SLACK);
+        else
+            printf("  f32-gpu   vs f32-cpu : mean|dlogit| %.3g, top1 diff %d/%d, %.2fx the clamp %g (the f16 "
+                   "pair's %.3g is below it) (limit %.1fx)\n", f32_impl, n_diff, g_npos, ratio, FLOOR_EPS,
+                   f16_impl, REASSOC_SLACK);
         printf("  f16-gpu   vs f32-cpu : mean|dlogit| %.3g   (the device's f16 cache against the "
                "CPU's f32; the f32 cache must sit closer)\n", f16_vs_f32);
         printf("  f32 kld             : gpu vs cpu %.3e, f16-gpu vs f32-cpu %.3e\n",
