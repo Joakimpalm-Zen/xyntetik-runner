@@ -1231,16 +1231,13 @@ def fetch_oracle(name, fam, oracle_dir):
             meta[k] = data.get(k)
         meta["revision"] = doc.get("sha")
     else:
-        # models/ is gitignored, so the GGUF may live elsewhere:
-        # RUNNER_MODELS_DIR overrides, otherwise ROOT/models.
-        base = os.environ.get("RUNNER_MODELS_DIR")
-        path = (os.path.join(base, os.path.basename(ref)) if base
-                else os.path.join(ROOT, ref))
-        if not os.path.exists(path):
-            return False, ("%s not present. Point RUNNER_MODELS_DIR at the "
-                           "model shelf, or run --network-only to check just "
-                           "the families whose oracle is fetched over HTTP."
-                           % path)
+        # R6.166: the template GGUF is the family's pinned file (the derived
+        # vocab-only file carries tokenizer.chat_template byte for byte), on
+        # the shelf (RUNNER_MODELS_DIR, otherwise ROOT/models); a file that is
+        # not the pinned one is refused as the tokenizer is.
+        path, why = template_resolve(name)
+        if not path:
+            return False, why
         kv = gguf_kv(path)
         tmpl = kv.get("tokenizer.chat_template")
         toks = kv.get("tokenizer.ggml.tokens") or []
@@ -1254,6 +1251,11 @@ def fetch_oracle(name, fam, oracle_dir):
     os.makedirs(oracle_dir, exist_ok=True)
     with open(os.path.join(oracle_dir, name + ".jinja"), "w") as f:
         f.write(tmpl)
+    if kind == "gguf":
+        # the pinned published file the template was read from (R6.166), not a shelf name
+        rec = tokenizer_record().get(name) or {}
+        src = (rec if rec.get("template") == "tokenizer" else rec.get("template") or {}).get("source") or {}
+        ref = "%s@%s/%s" % (src.get("repo"), src.get("revision"), src.get("file"))
     meta["source"] = "%s:%s" % (kind, ref)
     meta["sha256"] = sha(tmpl)
     meta["fetched_at"] = datetime.datetime.now(
@@ -1605,13 +1607,7 @@ UNPINNED = set()         # families that ran on a file that is not the pinned on
 REFUSED = {}             # family -> why its tokenizer file was refused
 
 
-def tokenizer_resolve(n):
-    """(path or None, why not): the family's pinned tokenizer file on the shelf. A file there whose
-    sha256 is not the pinned one is REFUSED (a gate does not run on a file it cannot name), unless
-    --allow-unpinned, which uses it and marks the family UNPINNED."""
-    rec = tokenizer_record().get(n)
-    if not rec:
-        return None, "no pinned tokenizer source for %s in %s" % (n, os.path.relpath(TOKENIZER_SOURCES, ROOT))
+def _pinned_file(n, rec, what):
     base = os.environ.get("RUNNER_MODELS_DIR") or os.path.join(ROOT, "models")
     p = os.path.join(base, rec["file"])
     if not os.path.exists(p):
@@ -1621,10 +1617,33 @@ def tokenizer_resolve(n):
     got = file_sha256(p)
     if got != rec["derived_sha256"]:
         if not ALLOW_UNPINNED:
-            return None, ("REFUSED: %s has sha256 %s, not the pinned %s (--allow-unpinned runs it, and the "
-                          "result is not an admission)" % (p, got, rec["derived_sha256"]))
+            return None, ("REFUSED: %s (%s) has sha256 %s, not the pinned %s (--allow-unpinned runs it, and the "
+                          "result is not an admission)" % (p, what, got, rec["derived_sha256"]))
         UNPINNED.add(n)
     return p, None
+
+
+def template_resolve(n):
+    """(path or None, why not): the GGUF a ("gguf", ...) family's template oracle is read from: its pinned
+    tokenizer file when the record says the template comes from the same source, else its own pin."""
+    rec = tokenizer_record().get(n)
+    t = (rec or {}).get("template")
+    if not t:
+        return None, "no pinned template GGUF for %s in %s" % (n, os.path.relpath(TOKENIZER_SOURCES, ROOT))
+    path, why = _pinned_file(n, rec if t == "tokenizer" else t, "the template GGUF")
+    if why and why.startswith("REFUSED"):
+        REFUSED[n] = why
+    return path, why
+
+
+def tokenizer_resolve(n):
+    """(path or None, why not): the family's pinned tokenizer file on the shelf. A file there whose
+    sha256 is not the pinned one is REFUSED (a gate does not run on a file it cannot name), unless
+    --allow-unpinned, which uses it and marks the family UNPINNED."""
+    rec = tokenizer_record().get(n)
+    if not rec:
+        return None, "no pinned tokenizer source for %s in %s" % (n, os.path.relpath(TOKENIZER_SOURCES, ROOT))
+    return _pinned_file(n, rec, "the tokenizer file")
 
 
 def file_sha256(path):
