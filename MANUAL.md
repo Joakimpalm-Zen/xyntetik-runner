@@ -10,7 +10,7 @@ load stay compatible across 1.x.
 
 **Guides:** [Quick start](#quick-start) · [Use cases](#use-cases) ·
 [Everything in 1.0](#everything-in-10) · [What Runner adds](#what-runner-adds) ·
-[Record and verify](#record-and-verify-a-run) · [Shadow mode](#shadow-mode-what-could-your-local-model-have-done) ·
+[Record and verify](#record-and-verify-a-run) ·
 [Structured output](#structured-output)
 
 **Reference:** [Models](#models-and-conversion) · [Support matrix](#support-matrix) ·
@@ -160,7 +160,6 @@ $response.choices[0].message.content
 | Train, serve or merge an adapter | [LoRA training](#adaptation) and the [training walkthrough](docs/train-lora-on-quantized-gguf.md) |
 | Reproduce or audit a run, or hand one to a reviewer | [Record and verify a run](#record-and-verify-a-run), [the audit demo](docs/audit-demo.md) |
 | Suspend a generation and resume or fork it later | Session images (`--sessions DIR`) in the [CLI reference](#conversion-diagnostics-and-integration) |
-| Test local coding tasks alongside an existing agent | [Shadow mode](#shadow-mode-what-could-your-local-model-have-done) |
 | Choose, convert or prune a model | [Models and conversion](#models-and-conversion), [published artifacts](#published-artifacts), [support matrix](#support-matrix) |
 | Check fit, manage hardware or report a problem | [Check before downloading](#deciding-before-you-download), [runtime and hardware](#runtime-and-hardware), `runner --info doctor` |
 
@@ -248,9 +247,6 @@ A map of what the binary does, with the section that documents each part.
   evictable weights; a desktop tray on macOS and Windows; a container image
   on GHCR; the opt-in T3 build for the same bytes on any machine.
   [Runtime and hardware](#runtime-and-hardware), [builds](#build-and-platforms)
-- **Shadow mode.** A bench with receipts that tries a local model on your own
-  coding tasks under your repository's tests, beside the agent you already use.
-  [Shadow mode](#shadow-mode-what-could-your-local-model-have-done)
 - **Evidence.** Admission against the publisher's reference implementation,
   a compatibility matrix re-run per release, a device-evidence ledger for the
   hardware CI cannot reach, and a family sweep that put 56 real models through
@@ -780,9 +776,6 @@ signs it. Two kinds:
 # fidelity: the file against a reference over a corpus (kld-compare-raw.py)
 scripts/eval-record.py fidelity --model q.gguf --reference ref.gguf \
     --corpus text.txt --max-mean-kld 0.05 --min-top1 95 --sign-key key.json
-# agent: an agent-bank run (shadow replay evidence) on the file
-scripts/eval-record.py agent --model q.gguf --evidence evidence.jsonl \
-    --attempts attempts/ --min-verified 4 --sign-key key.json
 ```
 
 `runner attest lineage` shows a file's evaluations beside its chain, VERIFIED or
@@ -792,172 +785,6 @@ evaluation (the record names another hash). `--require-eval fidelity`
 `--trust-key` the evaluation must be signed by that key. The script exits
 0 when every threshold passed, 1 when one failed (the record still says
 so), 2 on an error.
-
-## Shadow mode: what could your local model have done?
-
-**Deprecated in 1.x.** `runner --shadow-mode` keeps working with a warning
-for the rest of 1.x and is removed no earlier than 2.0.0, as
-[the versioning policy](docs/versioning.md) requires for a flag. The
-shadow research it served closed in September 2026, and the offload is
-planned to leave Runner for a companion product
-([ownership](docs/ownership.md#6-shadow-a-companion)). Until it is removed,
-the flag, the Python package `xyntetik_runner.shadow` and everything below
-work as documented; the warning is one line on stderr, printed once, before
-the installer's own output.
-
-`python -m xyntetik_runner.shadow` is a bench with receipts: it records
-evidence about local coding attempts on your own work, and it does not train
-or learn (the proven set changes only when the model changes).
-It imports replayable tasks from local agent sessions and repository history,
-checks that their protected tests fail before the recorded fix and pass after
-it, and runs bounded local attempts in scratch worktrees. The protected tests
-are outside the model's editable workspace. Results distinguish verified fixes,
-failures, no-ops and inconclusive verification; a passing result is scoped to
-the tests that ran.
-
-Capture v2 also retains raw hook payloads, task provenance and bounded workspace
-snapshots in local storage under `~/.xyntetik/shadow`. Payloads may contain agent
-text and tool data. Content blobs supplement recorded Git heads; replay still
-requires the referenced repositories and Git objects. Capture reports expose
-partial snapshots and uncertain attribution. See [capture and learning
-boundaries](docs/shadow-boundaries.md) for limits and the optional verification
-event. These local records are not uploaded by Shadow.
-
-```sh
-runner --shadow-mode -m ~/models/a.gguf     # asks first, then wires Claude Code and Codex
-```
-
-<details>
-<summary>Setup behavior, capture, replay, tandem work and full Shadow reference</summary>
-
-That one command finds the stdlib-only Python client beside the binary (it
-ships in the release archive), tells you exactly what it will write, and
-asks before writing: prompt, stop and post-edit capture hooks plus a `/shadow`
-skill for Claude Code; prompt, stop, post-edit and verification capture hooks
-plus a `/shadow` prompt for Codex; and the model the `/shadow` offload will
-serve. Codex reviews new or changed hooks before trusting them. It ends by
-saying what happens next. The hooks run small launcher files, not shell lines, so
-they work the same under sh, cmd and PowerShell and can never fail a
-prompt: every error is swallowed and the exit code is always zero.
-
-It also tells the harness what Runner can do. A capability sheet is
-written beside the ledger, and a short marked note goes into the
-harness's own instruction file (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`)
-so that when you ask for something a local model could do, the assistant
-reads the sheet before proposing another local inference tool or a hosted
-API, and uses Runner where Runner does it. Your own instructions in those
-files are kept; `shadow uninstall` removes exactly the block. `--yes` skips the question
-for scripts. Inside either harness, `/shadow` then shows the ledger, and
-when you ask it to offload a task, reads where the local model has verified
-successes (`shadow routes`), runs the task on a scratch worktree with the
-repository's own tests (`shadow delegate`), and shows the diff and the
-verdict for you to apply with `git apply`; the working tree is never
-touched and nothing is applied silently. You keep your harness and your
-frontier model; the runner takes what the evidence says it can.
-
-Once the ledger holds verified successes for a repository, the local
-model works in tandem: each request that is work also starts a bounded
-attempt on a scratch copy in the background while your assistant works
-on it, and a verified result is offered to you as a patch, once, never
-applied. Every such attempt joins the ledger with the class its diff had,
-Routes keep repository and model-stack evidence separate, including adapter
-and scaffold identity; results from one stack do not qualify another. `shadow tandem off`
-stops it; `shadow delegations` lists them.
-
-The ledger fills through `sync`, which `/shadow` runs on every status:
-it imports what the hooks captured since last time, admits the tasks
-that can be replayed, and says how many wait for the local model. When
-you say so, `sync --replay N` runs the next N of them against the local
-model; nothing replays by itself. The runner these commands use stays
-warm between them, unloads by itself when idle, and is listed and ended
-by `shadow server`, so a second delegation a minute after the first does
-not pay the model load again.
-
-Without `-m`, `--shadow-mode` looks for GGUF files under the usual
-directories, asks the runner's own `--info fit` about each, and proposes the
-largest that fits at the offload context; the list it looked at is
-printed, and `-m` always wins.
-
-Learning recipes and scaffold optimization belong to the optional Shade tools.
-The former `shadow adapt` and `shadow optimize` commands now print a migration
-message and exit without running. With Shade installed, their equivalents are
-`python -m xyntetik_shade.shadow adapt` and
-`python -m xyntetik_shade.shadow optimize`. Learning experiments produce candidate
-artifacts and evaluation records; they do not change Shadow's serving
-configuration. Existing configured adapters remain loadable through Runner's
-`--lora` support. Runner's low-level training and scoring commands remain part
-of the engine.
-
-To measure first, the bench runs the models on your disk against your own
-repository's history:
-
-```sh
-python -m xyntetik_runner.shadow bench --repo . \
-    --models ~/models/a.gguf,~/models/b.gguf --runner ./runner
-```
-
-One command: the bank is built from your repository's own history (commits
-that touched tests and source, whose tests fail before the fix and pass
-after it, classified `function`, `file` or `multi-file` by where the change
-sits), each model is served in turn, probed for fit, and replayed over every
-task, and the result is a table per model with the receipt identity on each
-row: attempted, verified, failed, and verified over attempted per task
-class. Counts before rates; no percentage before thirty independent tasks.
-The longer road (`import` your frontier history, `replay`, `report`) is
-the same machinery over the tasks your own sessions produced.
-
-The report prints counts and both denominators (verified over the episodes
-that could be replayed, and over everything observed) and refuses to print
-a percentage before thirty independent eligible episodes, because a
-percentage over a handful of tasks is not a measurement. What this is not:
-a router, a training loop, or a sandbox. The attempt's test runs and the
-verifier run as you, with the network reachable; treat the scratch copy as
-you would any code you run locally.
-
-Two limits found on the first real run, both properties of history rather
-than of any model. Agentic sessions commit many turns after the request,
-so the last prompt before a commit is often a side remark and the fix
-cannot be attributed to its request from the timeline alone. And a terse
-request ("check why CI fails and fix it") carries no failing signal the
-model can see, because the tests that fail at the pre-fix state are the
-new ones. Both are addressed by capturing prospectively: prompt and stop
-hooks record the request with the repository HEAD at both ends, while a
-post-edit hook binds each resulting change set to the edit that produced it.
-The task's commit range is exact, without conflating unrelated edits between
-prompt and stop.
-
-```json
-{"hooks": {
-  "UserPromptSubmit": [{"hooks": [{"type": "command",
-    "command": "python3 -m xyntetik_runner.shadow capture --event prompt"}]}],
-  "Stop": [{"hooks": [{"type": "command",
-    "command": "python3 -m xyntetik_runner.shadow capture --event stop"}]}],
-  "PostToolUse": [{"matcher": "Write|Edit|NotebookEdit", "hooks": [{"type": "command",
-    "command": "python3 -m xyntetik_runner.shadow capture --event post"}]}]}}
-```
-
-`python -m xyntetik_runner.shadow install` writes the equivalent for you
-(the hooks call small launcher files rather than these shell lines): the
-capture hooks are merged into Claude Code's settings and Codex's `hooks.json`
-beside whatever is already there, with backups next to both files. It also
-writes a `/shadow` skill for Claude Code and a `/shadow` prompt for Codex.
-Installation is explicit, nothing runs until you submit a prompt, and Codex
-reviews the commands before trusting them. `uninstall` removes only Runner's
-entries and launchers. A prompt event records your
-request, the directory, the time and the commit ids
-(the HEAD of every repository at or under the directory, so a session
-started from a parent directory still gets exact ranges), and capture v2
-adds the raw hook payload and a bounded snapshot of the changed files, all
-of it local, as described above; the file is
-`~/.xyntetik/shadow/capture.jsonl` and `import` reads it beside the
-session files. Earlier requests of the same session travel with a task as
-context. `replay` probes decode speed first and refuses a model below
-`--min-tps` (default 15 tokens per second): serve something that fits the
-card, at an 8K context for coding attempts. Design, gates and the negative controls that prove the
-verifier can fail: [python/README.md](python/README.md).
-
-</details>
-
 
 ## Desktop tray
 
@@ -2727,7 +2554,6 @@ flags into unrelated feature sections.
 | `--score-ids F` | With `--score`: score the token ids in F (a JSON array of integers) in place of a `-p`/`-f` text. No tokenizer runs and no BOS is added, so the positions are the file's own. |
 | `--decide FILE` | Typed decisions: one `/v1/decide` request per line of `FILE` (`state`, `questions[{question, options}]`), one response per line on stdout; the options are scored verbatim in context, no sampling. `-` reads stdin. |
 | `--systemone FILE` | Clef typed decisions: one `/v1/systemone` request (`model`, `state`, `questions`) per line of `FILE`, one response per line on stdout. `-` reads stdin. |
-| `--shadow-mode` | Deprecated: keeps working with a warning for the rest of 1.x and is removed no earlier than 2.0.0 ([why](#shadow-mode-what-could-your-local-model-have-done)). Install shadow mode for Claude Code and Codex if present, asking first (`--yes` skips the question); `-m MODEL` names the model the `/shadow` offload serves. Hands off to the stdlib-only Python client beside the binary (`python/src`); see the shadow-mode section. |
 | `--version` | Print the version and exit. |
 | `-h`, `--help` | Print the option reference to stdout and exit `0`. Help asked for is written to stdout. A usage error (an unknown option, a flag with no value) prints its error line and `see runner --help` on stderr with a non-zero exit, not the whole reference, so the reason is the last thing a script or a person reads; a bare `runner` still prints the reference and ends with `error: need -m MODEL or -hf REPO[:TAG]`. |
 | `--parent-pid N` | Exit when process `N` dies, whichever of its threads launched the Runner: at once on Linux 5.3 or later and on Windows, within 2 s elsewhere. A process already gone is refused. Intended for supervisor cleanup. |
@@ -2757,7 +2583,7 @@ written).
 | Command | Purpose |
 |---|---|
 | `runner attest keygen OUT [--algo ed25519\|ml-dsa-44]` | Write a receipt-signing key (`xyntetik.runner.signkey.v1`: `algo`, the 32-byte seed and the public key as hex) to `OUT` and print the public key; the seed comes from the OS generator. `ed25519` (default; RFC 8032, 32-byte key, 64-byte signature) or `ml-dsa-44` (FIPS 204, post-quantum; 1312-byte key, 2420-byte signature; deterministic keygen and signing, verified against the NIST ACVP known answers). Verification accepts both; the record's signature object names its algorithm. Keep the file private. `OUT` must not exist: a key is never replaced, and a path that holds a file is refused by name (remove the file yourself to retire a key). |
-| `runner attest sign RECORD --key KEYFILE [--prev PREV]` | Sign a JSON object in place, the transcript's chain and signature objects; `--prev` links it to a previous signed record. Shadow delegation receipts use this generic interface. |
+| `runner attest sign RECORD --key KEYFILE [--prev PREV]` | Sign a JSON object in place, the transcript's chain and signature objects; `--prev` links it to a previous signed record. |
 | `runner attest check RECORD [--trust-key K]` | Verify one record's signature and chain fields. |
 | `runner attest lineage FILE [--trust-key K]` | Walk the provenance chain of a model or adapter file, of its record, of an answer's receipt, or of a `--record` directory. An unlearned adapter's chain goes through its parent record (`unlearn.parent_record`, by sha256), with the dropped row count; a missing or changed parent, or a parent link without a sha256, is BROKEN, as are a record that is its own ancestor (a cycle) and a chain longer than 32 links. Also a (versions served, timeline, chain continuity) back to its origins: each step's record re-hashed and checked against the next, each signature verified, `--trust-key` pinning the signer. Exit 0 verified and signed, 1 consistent but not all signed, 2 broken or no record. [Details](#lineage). |
 | `runner attest replay RECORD [-m BASE] [--data FILE] [--teacher DIR] [--lora FILE] [--allow-same-binary] [--trust-key K] [--segment A..B \| --sample s --seed S [--report FILE]]` | Replay a training record (`.train.json`, up to `16 MiB`) on CPU and check that the output artifact's sha256 matches byte for byte. The recipe, the model overrides (`model_overrides`) and the `RUNNER_` switches (`environment`, restricted to tracked training switches) come from the record alone: a caller's flag or switch that differs is refused before training, naming the field. Pre-flight checks types, schema, signature (`--trust-key`), runner version, build compatibility (`cpu-t3-exact` requires a `T3=1` binary; `cpu-same-binary` requires `--allow-same-binary` with matching `binary_sha256`; `gpu-within-tolerance` is refused), hyperparameters, eval/kill consistency, and every cited input hash before loading weights or training. Record-cited paths omitted from CLI flags are resolved beside `RECORD` as local basenames only with symlinks/reparse points refused on both files and automatic `teacher/` directories (explicit CLI flag overrides keep caller-selected paths). Diagnostics printed from records, data files, and paths print every byte outside printable ASCII (`0x20`–`0x7e`) as `%XX` (two uppercase hex digits) and a `%` as `%25`, and every other byte as typed, a backslash included: a Windows path reads as typed, and non-ASCII file names and data lines show percent-escaped. Replay proves what data and recipe produced the weights, requires the auditor to hold the base GGUF and training data, and costs a full run (27% to 41% slower under `T3=1` on measured 4B CPU runs). Exit 0 `VERIFIED`, 2 `MISMATCH` naming the first differing field, 1 on read/CLI errors. `--segment A..B` re-runs only steps A+1..B from the step-A checkpoint beside the record and checks every checkpoint between, adapter and optimizer state byte for byte, against the record's `checkpoints` and their `checkpoint_chain` (a `--save-every` run's). A sampled audit is probabilistic: an unchecked segment is unproven, and the sample has to be the auditor's, drawn after the record is fixed ([docs/lora.md](docs/lora.md#segment-replay-an-audit-of-part-of-a-run)). `--sample s --seed S` draws s of the record's segments at random from the auditor's seed (32 or more hex digits, or `os`), replays each with `--segment`, and prints the draw so a third party can redo it, with a bound on a false segment going unseen that holds only for random draws; `--report FILE` writes it as JSON ([docs/lora.md](docs/lora.md#sampled-audit-s-random-segments)). The record carries `build.math` (`libc` or `portable`) and a top-level `platform` object (glibc with its version, else `unknown`); replay refuses nothing because of them and the exit codes are unchanged. When the output's sha256 mismatches (`adapter.sha256`, or `variant.sha256` for a full-weight record), a cause line is printed beside the `MISMATCH` line: when the record and this host both name their C library and it or its version differs, `POSSIBLE CAUSE platform.libc: recorded ..., this host ...; this build's math ...` (wording depending on whether the build's math comes from the C library or is portable); `VERIFIED` carries the same facts on stderr in that case only. `unknown` means not recorded: a record with no `platform` (written by 1.24.0 or older) or an `unknown` C library says `not recorded`, a host whose C library is unknown says `this host not recorded`, and a version missing on one side is not compared; nothing is inferred from these, and they are said only beside a mismatch. Record text in the line is escaped. Segment and sample replays print their mismatch as before, without this line. |
@@ -3350,7 +3176,7 @@ whether the draft is `active` there.
 | `--require-signed` | With `--verify`: an unsigned record is `UNVERIFIABLE`. Signature, trust and link checks all run before the model is loaded for the replay. |
 | `--trust-key K` | The public key a record, bundle, pack, lineage, evaluation or snapshot manifest must be signed by: its hex bytes, `sha256:` plus the hex SHA-256 of those bytes (an ML-DSA-44 key is 2624 hex characters; its digest fits a policy file), or a file holding either (`runner attest keygen`'s output as written). With `--verify`: unsigned, or signed by any other key, is `UNVERIFIABLE`; the verdict JSON carries `signed`, `public_key` and `prev` either way. |
 | `--sign-key FILE` | With `--rewrite` or `runner train`: sign the step's provenance record in place. With `--record`: sign the receipt with the key in FILE. The signature object is appended inside the record after the chain and covers every byte before its own `,"signature"` key, chain hash included, so any Ed25519 (or ML-DSA-44) library verifies it from the file bytes and the embedded public key alone. |
-| `--require-eval KIND` | Refuse to load `-m` unless it carries a passing evaluation of KIND (`fidelity` or `agent`, written by `scripts/eval-record.py`) made for this very file, signed by `--trust-key` when one is given. Hashes the model at load. [Details](#evaluation-records). |
+| `--require-eval KIND` | Refuse to load `-m` unless it carries a passing evaluation of KIND (`fidelity`, written by `scripts/eval-record.py`) made for this very file, signed by `--trust-key` when one is given. Hashes the model at load. [Details](#evaluation-records). |
 | `--model-sig FILE` | Verify an OpenSSF Model Signing bundle against the model and supplied public key. [Details](#cli-model-sig). |
 | `--lora-sig FILE` | The OMS bundle for the `--lora` adapter (default `<adapter>.sig`), verified with `--model-pubkey`; `--require-signed-model` requires it. [Details](#cli-model-sig). |
 | `--model-pubkey FILE` | The PEM `PUBLIC KEY` (EC, P-256/384/521) an OMS bundle must verify with. Given without `--model-sig`, it turns an auto-detected `<model>.sig` into a gate. |

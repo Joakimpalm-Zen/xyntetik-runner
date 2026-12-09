@@ -4,16 +4,16 @@
 
 Every public surface of Runner and the one component that owns it. The components are those of [who owns what](ownership.md). The list is read from the source, and `scripts/capability-inventory.py --check` fails when a surface has no owner or this page is out of date.
 
-| surface | Runtime | Execution | Model substrate | Model production | Proof | Shadow | Desktop | total |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Command line | 59 | 15 | 5 | 14 | 28 | 1 | 1 | 123 |
-| HTTP routes | 22 |  |  |  | 1 |  |  | 23 |
-| `RUNNER_*` switches | 32 | 153 | 16 | 21 |  |  | 8 | 230 |
-| Record formats | 9 |  |  | 8 | 13 |  |  | 30 |
-| Python client | 14 |  |  |  |  | 25 |  | 39 |
-| TypeScript client | 18 |  |  |  | 7 |  |  | 25 |
+| surface | Runtime | Execution | Model substrate | Model production | Proof | Desktop | total |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Command line | 59 | 15 | 5 | 14 | 28 | 1 | 122 |
+| HTTP routes | 22 |  |  |  | 1 |  | 23 |
+| `RUNNER_*` switches | 32 | 153 | 16 | 21 |  | 8 | 230 |
+| Record formats | 9 |  |  | 8 | 13 |  | 30 |
+| Python client | 14 |  |  |  |  |  | 14 |
+| TypeScript client | 18 |  |  |  | 7 |  | 25 |
 
-## Command line (123)
+## Command line (122)
 
 Every option `runner --help` declares, the subcommands, and the `runner attest` verbs.
 
@@ -24,7 +24,6 @@ Every option `runner --help` declares, the subcommands, and the `runner attest` 
 | Model substrate | 5 | `--adapter`, `--lora`, `--lora-scale`, `--no-bos`, `-m` |
 | Model production | 14 | `--context-surgery`, `--imatrix`, `--merge-allow-erased`, `--merge-lora`, `--prune-experts`, `--quant`, `--quant-error`, `--remove-sublayer`, `--rewrite`, `--type-plan`, `--type-plan-show`, `--type-plan-strict`, `runner derive`, `runner train` |
 | Proof | 28 | `--force-uncertified`, `--lora-sig`, `--model-pubkey`, `--model-sig`, `--record`, `--record-keep`, `--record-prev`, `--require-eval`, `--require-signed`, `--require-signed-model`, `--sign-key`, `--trust-key`, `--verify`, `--watermark`, `runner attest`, `runner attest bundle`, `runner attest check`, `runner attest check-bundle`, `runner attest check-pack`, `runner attest detect`, `runner attest keygen`, `runner attest lineage`, `runner attest pack`, `runner attest replay`, `runner attest sign`, `runner attest sign-model`, `runner attest unlearn`, `runner attest watermark-keygen` |
-| Shadow | 1 | `--shadow-mode` |
 | Desktop | 1 | `--tray` |
 
 ## HTTP routes (23)
@@ -58,14 +57,13 @@ Every `xyntetik.runner.*` schema identifier, without the prefix.
 | Model production | 8 | `context-surgery.v1`, `derive.v1`, `eval.v1`, `gold-logits.v4`, `merge.v1`, `quant.v1`, `ref-logits.v1`, `train.v1` |
 | Proof | 13 | `bundle.v1`, `envelope.v1`, `evidence-pack.v1`, `sample.v1`, `signkey.v1`, `train.chain.v1`, `train.sample.v1`, `transcript.v1`, `transcript.v2`, `verify.v1`, `watermark.key_id.v1`, `watermark_detect.v1`, `watermark_key.v1` |
 
-## Python client (39)
+## Python client (14)
 
 The names in each package's `__all__`.
 
 | owner | count | surfaces |
 |---|---:|---|
 | Runtime | 14 | `xyntetik_runner.ManagedRunner`, `xyntetik_runner.RunnerCancelledError`, `xyntetik_runner.RunnerEndpoint`, `xyntetik_runner.RunnerHttpError`, `xyntetik_runner.RunnerProtocolError`, `xyntetik_runner.RunnerStallError`, `xyntetik_runner.ServerLaunch`, `xyntetik_runner.StartupLease`, `xyntetik_runner.StreamResult`, `xyntetik_runner.ToolCall`, `xyntetik_runner.build_server_args`, `xyntetik_runner.model_registry_argument`, `xyntetik_runner.query_system_capabilities`, `xyntetik_runner.spawn_detached` |
-| Shadow | 25 | `xyntetik_runner.shadow.Baseline`, `xyntetik_runner.shadow.CONFIG_BASENAMES`, `xyntetik_runner.shadow.Calibration`, `xyntetik_runner.shadow.Changes`, `xyntetik_runner.shadow.CohortSummary`, `xyntetik_runner.shadow.Disposition`, `xyntetik_runner.shadow.EpisodeEvidence`, `xyntetik_runner.shadow.HEADLINE_MIN_EPISODES`, `xyntetik_runner.shadow.Identity`, `xyntetik_runner.shadow.InstrumentError`, `xyntetik_runner.shadow.ProtectedTests`, `xyntetik_runner.shadow.SCAFFOLD_SCHEMA`, `xyntetik_runner.shadow.SCHEMA_VERSION`, `xyntetik_runner.shadow.Scaffold`, `xyntetik_runner.shadow.Summary`, `xyntetik_runner.shadow.VerifierOutcome`, `xyntetik_runner.shadow.calibrate`, `xyntetik_runner.shadow.check`, `xyntetik_runner.shadow.file_sha256`, `xyntetik_runner.shadow.fixed_ids`, `xyntetik_runner.shadow.render`, `xyntetik_runner.shadow.summarize`, `xyntetik_runner.shadow.tree_hashes`, `xyntetik_runner.shadow.tree_sha256`, `xyntetik_runner.shadow.verify` |
 
 ## TypeScript client (25)
 

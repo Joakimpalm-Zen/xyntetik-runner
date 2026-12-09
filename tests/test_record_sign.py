@@ -73,7 +73,7 @@ def test_sign_check_tamper_and_chain(tmp_path):
     pub = json.loads(key.read_text(encoding="utf-8"))["public_key"]
     a = tmp_path / "a.json"
     a.write_text(json.dumps({"_type": "https://in-toto.io/Statement/v1", "subject": [{"name": "x", "digest": {"sha256": "00" * 32}}],
-                             "predicateType": "https://xyntetik.com/shadow/delegation/v1", "predicate": {"verdict": "passed"}}) + "\n",
+                             "predicateType": "https://xyntetik.com/example/statement/v1", "predicate": {"verdict": "passed"}}) + "\n",
                  encoding="utf-8")
     assert run("--check-record", str(a)).stdout.startswith("UNSIGNED")
     assert run("--sign-record", str(a)).returncode == 1, "needs --sign-key"
@@ -114,28 +114,3 @@ def test_sign_check_tamper_and_chain(tmp_path):
     assert forged.returncode == 2 and "after its signature" in forged.stdout
     b.write_text(good + "\n", encoding="utf-8")
     assert run("--check-record", str(b)).returncode == 0
-
-
-def test_delegation_receipt_round_trip_through_the_binary(tmp_path):
-    """The client's statement body, signed and checked by the runner."""
-    sys.path.insert(0, str(ROOT / "python" / "src"))
-    from xyntetik_runner.shadow import receipt
-    home = tmp_path / "home"
-    key = receipt.keygen(home, str(RUNNER))
-    assert key.is_file() and receipt.keygen(home, str(RUNNER)) == key, "one key per installation"
-    body = receipt.statement(repo="/r/proj", head="a" * 40, request="fix it", patch_path="/p/x.patch",
-                             patch_sha256="11" * 32, changed_paths=("a.py",), verdict="tests passed on the scratch copy",
-                             tests_exit=0, task_class="function", model="/m/coder.gguf", model_sha256="22" * 32,
-                             adapter_sha256="", runner_build="0.5.1", backend="cpu", budget_turns=6,
-                             budget_wall_s=300.0, turns=2, tool_calls=2, wall_s=4.2, stop_reason="finish",
-                             observed_at="2026-09-08T00:00:00Z")
-    first = receipt.write_receipt(home, body, runner=str(RUNNER), key=key)
-    second = receipt.write_receipt(home, dict(body, predicate=dict(body["predicate"], verdict="tests failed")),
-                                   runner=str(RUNNER), key=key)
-    assert receipt.check_with_runner(str(RUNNER), first.path)[0] == 0
-    rc, text = receipt.check_with_runner(str(RUNNER), second.path, trust_key=first.public_key)
-    assert rc == 0 and first.chain_hash in json.loads(second.path.read_text(encoding="utf-8"))["chain"]["prev"]
-    listing = receipt.render_receipts(home, runner=str(RUNNER), check=True)
-    assert listing.count("| OK |") == 2
-    first.path.write_text(first.path.read_text(encoding="utf-8").replace('"tests passed', '"tests PASSED'), encoding="utf-8")
-    assert "BAD SIGNATURE" in receipt.render_receipts(home, runner=str(RUNNER), check=True)

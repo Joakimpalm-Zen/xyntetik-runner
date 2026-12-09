@@ -146,26 +146,3 @@ def test_an_eval_for_another_file_is_stale(runner_bin, work):
     p = _run([runner_bin, "-m", "q.gguf", "--require-eval", "fidelity", "-p", "hi", "-n",
               "2", "--gpu", "off"], work)
     assert p.returncode != 0 and "made for another file" in p.stderr
-
-
-def test_an_agent_eval_summarizes_a_bank_run(runner_bin, work):
-    ev = work / "evidence.jsonl"
-    rows = [{"disposition": "verified_local_attempt", "wall_s": 100.0, "reasons": ["ok"],
-             "resources": {"turns": 4, "tool_calls": 6}, "identity": {"harness_version": "shadow-0.1"}},
-            {"disposition": "rejected", "wall_s": 50.0,
-             "reasons": ["attempt: model error: HTTP 500"], "resources": {"turns": 2, "tool_calls": 2}}]
-    ev.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
-    att = work / "attempts" / "task1"
-    att.mkdir(parents=True)
-    (att / "x.transcript.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
-        {"role": "assistant", "tool_calls": [{"function": {"name": "a"}}, {"function": {"name": "b"}}]},
-        {"role": "assistant", "tool_calls": [{"function": {"name": "c"}}]},
-    ]), encoding="utf-8")
-    p = _run([sys.executable, SCRIPT, "agent", "--model", "q.gguf", "--evidence", ev,
-              "--attempts", work / "attempts", "--min-verified", "1", "--runner", runner_bin], work)
-    assert p.returncode == 0, p.stderr
-    m = json.loads((work / "q.gguf.eval.agent.json").read_text(encoding="utf-8"))["metrics"]
-    assert (m["tasks_attempted"], m["tasks_verified"], m["engine_error_aborts"]) == (2, 1, 1)
-    assert (m["turns"], m["tool_calls"], m["multi_call_turns"]) == (6, 8, 1)
-    w = _run([runner_bin, "--lineage", "q.gguf"], work)
-    assert "eval agent: 1 of 2 tasks verified, 1 aborts; pass" in w.stdout, w.stdout

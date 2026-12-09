@@ -1,9 +1,3 @@
-# The shadow fixtures carry real pytest files on purpose (a frozen repair
-# task and its protected tests); the verifier runs those in a scratch copy.
-# They are not this suite's tests, so collection must not descend into them.
-collect_ignore_glob = ["fixtures/*"]
-
-
 # The suite exercises code whose whole job is to write into a user's home:
 # hooks, configs, ledgers, delegation patches. Every one of those call sites
 # takes a home or an --out, and every one of them has a default that is the

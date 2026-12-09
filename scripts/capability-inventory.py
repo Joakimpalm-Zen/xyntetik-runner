@@ -39,10 +39,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 PAGE = ROOT / "docs" / "capability-inventory.md"
 HEADER = ROOT / "src" / "runner_switches.h"
 
-COMPONENTS = ["runtime", "execution", "substrate", "production", "proof", "shadow", "desktop"]
+COMPONENTS = ["runtime", "execution", "substrate", "production", "proof", "desktop"]
 TITLES = {
     "runtime": "Runtime", "execution": "Execution", "substrate": "Model substrate",
-    "production": "Model production", "proof": "Proof", "shadow": "Shadow",
+    "production": "Model production", "proof": "Proof",
     "desktop": "Desktop", "shared": "Shared",
 }
 
@@ -105,7 +105,6 @@ CLI_RULES = {
         "runner attest pack", "runner attest check-pack", "runner attest sign-model",
         "runner attest watermark-keygen", "runner attest detect",
     },
-    "shadow": {"--shadow-mode"},
     "desktop": {"--tray"},
 }
 
@@ -150,7 +149,7 @@ RECORD_RULES = {
               "train.sample", "sample"},
 }
 
-PYTHON_RULES = {"runtime": {"xyntetik_runner"}, "shadow": {"xyntetik_runner.shadow"}}
+PYTHON_RULES = {"runtime": {"xyntetik_runner"}}
 
 TYPESCRIPT_RULES = {
     "runtime": {"RunnerClient", "RunnerClientOptions", "RunnerAPIError", "RunnerProtocolError",

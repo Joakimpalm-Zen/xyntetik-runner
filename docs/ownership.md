@@ -119,18 +119,6 @@ Saying, in a form anyone can check, what was executed.
     `evidence-pack.v1`, `signkey.v1` and the two watermark-key records.
 - **Primary:** prove a run with records, signatures and replay.
 
-### 6. Shadow: a companion
-
-Offloading work from Claude Code and Codex to a local model, with capture, routing and delegation on a
-scratch worktree.
-
-- **Sources:** the Python package `xyntetik_runner.shadow` (22 files) and `--shadow-mode` in `main.c`.
-- **Boundary:** it uses Runner through HTTP, `/v1/capabilities` and receipts, like any client, and owns
-  nothing inside the engine.
-- **Disposition:** planned to leave Runner for a companion product. The owner decided to deprecate it
-  during 1.x (R18.8.7): `--shadow-mode` is marked deprecated in `--help`, warns once at use, keeps working
-  for the rest of 1.x and is removed no earlier than 2.0.0 (R18.8.10).
-
 ### 7. Desktop: a companion
 
 The menu-bar and taskbar tray and its autostart.
@@ -147,8 +135,8 @@ The menu-bar and taskbar tray and its autostart.
 Three files carry more than one owner today. That is the coupling the refactor plan's later phases would
 cut. This page records it and moves nothing.
 
-- **`main.c`:** the command line for every component (run modes, training, quantizing, verify, shadow
-  mode, the tray).
+- **`main.c`:** the command line for every component (run modes, training, quantizing, verify, the
+  tray).
 - **`model.c`:** the loader (model substrate), the forward math (execution), and LoRA and full-weight
   training (model production).
 - **`completion.c`:** request policy (runtime), and the receipt recording it starts (proof).
@@ -174,7 +162,7 @@ cut. This page records it and moves nothing.
 4. Tools and structured output.
 5. Prove the run: records, signatures, replay.
 6. Advanced operations, in the manual.
-7. Shadow and the desktop tray, as companions, not reasons to choose Runner.
+7. The desktop tray, as a companion, not a reason to choose Runner.
 
 ## The inventory
 
