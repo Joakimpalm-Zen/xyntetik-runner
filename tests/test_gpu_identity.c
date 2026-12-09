@@ -54,8 +54,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-// MinGW has no setenv; the two-argument shim is the same idiom
-// tests/test_instances.c uses. Without it this file does not compile on
+// MinGW has no setenv; the two-argument shim is the usual idiom for it.
+// Without it this file does not compile on
 // Windows, which is where the CUDA gates run (CI builds Windows but does not
 // run `make test` there, so it went unseen).
 #ifdef _WIN32
