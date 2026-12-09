@@ -369,6 +369,26 @@ def test_replay_takes_the_environment_from_the_record_alone(runner_bin, fx, tmp_
     assert added.returncode == 2 and "MISMATCH environment" in added.stdout, added.stdout + added.stderr
 
 
+def test_a_record_naming_a_variable_no_source_reads_is_refused(runner_bin, fx, tmp_path):
+    """R6.162: a run never writes a RUNNER_ name no source reads into its record, and a record with an
+    environment replays only under its own binary (it is never cpu-t3-exact), so a record naming one has been
+    edited: it is refused before training, field environment, as an inert name is."""
+    rec, sha = _trained(runner_bin, fx, tmp_path, "old")
+    raw = json.loads(rec.read_text(encoding="utf-8"))
+    raw["environment"] = {**raw.get("environment", {}), "RUNNER_GPU": "off"}
+    old = tmp_path / "old-env.train.json"
+    old.write_text(json.dumps(raw), encoding="utf-8")
+    r = _run_env(runner_bin, ["attest", "replay", old, "-t", "1", *_same_binary(rec)], _clean_env())
+    assert r.returncode == 2 and "MISMATCH environment" in r.stdout and "RUNNER_GPU not a training switch" in r.stdout, \
+        r.stdout + r.stderr
+    assert "train:" not in r.stderr, "refused only after training"
+    raw["environment"] = {"RUNNER_TRAIN_ROWS": "1"}
+    inert = tmp_path / "inert-env.train.json"
+    inert.write_text(json.dumps(raw), encoding="utf-8")
+    r = _run_env(runner_bin, ["attest", "replay", inert, "-t", "1", *_same_binary(rec)], _clean_env())
+    assert r.returncode == 2 and "MISMATCH environment" in r.stdout, r.stdout + r.stderr
+
+
 def test_replay_of_an_exact_record_refuses_a_dirty_build_on_either_side(runner_bin, fx, tmp_path):
     """A dirty build's source is not a commit: a record that says cpu-t3-exact and build.dirty true is not one a
     clean T3 run writes, and a dirty replaying binary is not the commit's. Both are refused before training."""

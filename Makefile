@@ -2360,7 +2360,7 @@ INKLING2_WIDE_Q6K = test-inkling2-wide-q6k.gguf
 $(INKLING2_WIDE): tests/inkling2_tiny.py
 	$(PYTHON) tests/inkling2_tiny.py $@ --wide
 $(INKLING2_WIDE_Q6K): $(INKLING2_WIDE) tests/inkling2_tiny_wide_q6k.json | runner
-	RUNNER_GPU=off ./$(RUNNER_EXE) -m $(INKLING2_WIDE) --gpu off -t 4 --type-plan tests/inkling2_tiny_wide_q6k.json \
+	./$(RUNNER_EXE) -m $(INKLING2_WIDE) --gpu off -t 4 --type-plan tests/inkling2_tiny_wide_q6k.json \
 	  --type-plan-strict --rewrite $@
 INKLING2_TINY_CUDA = $(INKLING2_TINY_DENSE) test-inkling2-tiny-f16.gguf test-inkling2-tiny-lora.gguf $(INKLING2_TINY_CTX4K) \
                      $(INKLING2_WIDE_Q6K)
@@ -5154,6 +5154,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_type_plan_exact.py \
     tests/test_type_plan_size.py \
     tests/test_unicode_classes.py \
+    tests/test_unknown_switches.py \
     tests/test_unload_honesty.py \
     tests/test_utf8_io.py \
     tests/test_verify_gguf.py \

@@ -283,7 +283,7 @@ def q8_model(tmp_path_factory):
 
 
 def _chunked_rows(runner_bin, model, b):
-    env = dict(os.environ, RUNNER_SCORE_CHUNKED="1", RUNNER_GPU="off")
+    env = dict(os.environ, RUNNER_SCORE_CHUNKED="1")
     env.pop("RUNNER_SPEC_BATCH", None)
     p = subprocess.run([runner_bin, "-m", str(model), "--score", "-p", LONG_TEXT, "-t", "2", "--gpu", "off",
                         "-b", str(b), "-c", "512"],

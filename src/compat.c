@@ -5,6 +5,7 @@
 #endif
 #include "compat.h"
 #include "fpclass.h"
+#include "runner_switches.h"   // R6.162: the RUNNER_ names src/ reads, generated
 
 #include <stdatomic.h>
 
@@ -3324,12 +3325,12 @@ bool plat_running_image_id(char *out, size_t cap) {
 #endif
 
 // R17.9, shared since R3.60: the RUNNER_ variables that cannot change
-// arithmetic. Every other one a run starts with counts as a switch that may:
-// a training record names it, and it is part of a row's route identity. No
-// list of the switches that move bytes is known to be complete for every
-// model (RUNNER_CPU_I8_PREFILL and RUNNER_CPU_I8K move a default build's), so
-// the environment is read whole, as route_tuning reads it, and only these
-// are let through.
+// arithmetic. Every other one a run starts with that a source reads counts as
+// a switch that may: a training record names it, and it is part of a row's
+// route identity. No list of the switches that move bytes is known to be
+// complete for every model (RUNNER_CPU_I8_PREFILL and RUNNER_CPU_I8K move a
+// default build's), so every read name counts but these. A name no source
+// reads (R6.162, runner_switches.h) does not count, and is named at startup.
 // Here, in the platform layer, because every binary that links the model or
 // reads a training record links compat: the one rule needs no other unit
 // (the record reader's fuzz target links train_record.c without the model).
@@ -3337,6 +3338,8 @@ static const char *const RUNNER_SWITCH_INERT[] = {
     // read only by the test harness, never by this binary
     "RUNNER_EXE", "RUNNER_CONFORMANCE_OUT", "RUNNER_TEST_GPU_OFF", "RUNNER_TEST_TIMEOUT_SCALE",
     "RUNNER_REQUIRE_TURN_GUARD", "RUNNER_SWEEP_MODELS", "RUNNER_LLAMA_CPP_BIN",
+    "RUNNER_REQUIRE_IQ_GATES", "RUNNER_GPU_LOCK", "RUNNER_TEST_MODEL", "RUNNER_CONFORMANCE_UPDATE",
+    "RUNNER_TEST_LARGE",
     // set by GitHub Actions' runner on every job, never read by this binary
     "RUNNER_NAME", "RUNNER_OS", "RUNNER_ARCH", "RUNNER_TEMP", "RUNNER_TOOL_CACHE", "RUNNER_WORKSPACE",
     "RUNNER_ENVIRONMENT", "RUNNER_TRACKING_ID", "RUNNER_DEBUG", "RUNNER_PERFLOG",
@@ -3358,13 +3361,31 @@ static const char *const RUNNER_SWITCH_INERT[] = {
     "RUNNER_TEST_PUBLISH_PAUSE_BETWEEN", // pauses between Step A and Step B (R6.112)
 };
 
+static bool runner_name_in(const char *const *set, size_t count, const char *name, size_t n) {
+    for (size_t i = 0; i < count; i++)
+        if (strlen(set[i]) == n && !strncmp(set[i], name, n)) return true;
+    return false;
+}
+
+// R6.162: a RUNNER_ name no source reads cannot move a byte, so it is not a
+// switch: it no longer changes the route hash or enters a training record. The
+// read set is generated from the source by scripts/capability-inventory.py,
+// whose check also fails on a RUNNER_ literal it cannot place, so a switch
+// read through a helper it does not know cannot drop out of the hash unseen.
 bool runner_switch_counts(const char *name, size_t n) {
     if (n == 12 && !strncmp(name, "XR_SSM_CHUNK", 12)) return true;
     if (n == 13 && !strncmp(name, "XR_SSM_SERIAL", 13)) return true;
     if (n <= 7 || strncmp(name, "RUNNER_", 7) != 0) return false;
-    for (size_t i = 0; i < sizeof RUNNER_SWITCH_INERT / sizeof *RUNNER_SWITCH_INERT; i++)
-        if (strlen(RUNNER_SWITCH_INERT[i]) == n && !strncmp(RUNNER_SWITCH_INERT[i], name, n)) return false;
-    return true;
+    if (runner_name_in(RUNNER_SWITCH_INERT, sizeof RUNNER_SWITCH_INERT / sizeof *RUNNER_SWITCH_INERT, name, n))
+        return false;
+    return runner_name_in(RUNNER_SWITCHES_READ, sizeof RUNNER_SWITCHES_READ / sizeof *RUNNER_SWITCHES_READ,
+                          name, n);
+}
+
+bool runner_switch_known(const char *name, size_t n) {
+    if (n <= 7 || strncmp(name, "RUNNER_", 7) != 0) return true;
+    return runner_name_in(RUNNER_SWITCH_INERT, sizeof RUNNER_SWITCH_INERT / sizeof *RUNNER_SWITCH_INERT, name, n) ||
+           runner_name_in(RUNNER_SWITCHES_READ, sizeof RUNNER_SWITCHES_READ / sizeof *RUNNER_SWITCHES_READ, name, n);
 }
 
 // R17.9 step 4b: a new file for writing, created exclusively and never
