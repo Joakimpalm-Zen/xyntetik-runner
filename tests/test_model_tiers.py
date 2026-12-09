@@ -461,12 +461,17 @@ def test_the_owner_decisions_of_2026_10_22_are_in_the_roster():
 
 
 def test_the_committed_families_are_the_owners_list():
-    """Since 2026-10-27 Tier 1 follows pull: the families whose repositories
-    showed at least 1,000 downloads in 30 days, plus the publisher files the
-    owner named for active validation on 2026-10-29 (Bolt E4B, Mellum2.1);
-    they are listed in alphabetical order."""
+    """The Tier 1 roster the owner set on 2026-12-08 for the next release
+    (before it, since 2026-10-27, Tier 1 followed pull: families with 1,000
+    downloads in 30 days, plus Bolt E4B and Mellum2.1 named on 2026-10-29).
+    The two Inkling 2 selective files, Bolt E4B (Gemma 4), Mellum2.1, the
+    Qwen3-4B tool-use adapter with its base, SmolLM2-135M and OLMo-3-7B-Think
+    join or stay; the Kvist-14B files move to Tier 2; the Qwen3.8 rows stay
+    until the download count at release decides them. Listed in alphabetical
+    order."""
     families = [f for f, _ in mt.tier1_families(committed())]
-    assert set(families) == {"Gemma 4", "Mellum2.1", "Qwen3.8", "Xyntetik-Kvist-14B"}
+    assert set(families) == {"Gemma 4", "Inkling 2", "Mellum2.1", "OLMo 2 / OLMo 3", "Qwen3", "Qwen3.8",
+                             "SmolLM"}
     assert families == sorted(families, key=str.casefold)
 
 
