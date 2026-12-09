@@ -37,10 +37,17 @@
 //     ./test-mv-tol models/e2b-q40.gguf
 //     ./test-mv-tol models/granite-4.1-8b-Q4_0.gguf 8   # force 8 GPU layers
 //     ./test-mv-tol test-q8.gguf --kernel k_mvf_q8_0 --require-abs
+//     RUNNER_METAL_MVG=0 ./test-mv-tol test-q4k.gguf --batch 2 --kernel k_mvfc_q4_K --require-abs
 //
 // --kernel NAME (R6.149): the fast arm must have run that kernel and the
 // scalar arms must not have, read from the per-kernel count; a route count
-// alone cannot tell which kernel ran. --require-abs: the file must have an
+// alone cannot tell which kernel ran. --batch N (R6.158): every config decodes
+// N sequences of the file together (model_batch_decode), so a decode matvec
+// carries N columns in one dispatch; that is the only way k_mvfc_q4_K, the
+// column-tile twin of k_mvf_q4_K, is reached. The sequences are fed different
+// token streams (sequence i starts BATCH_SHIFT * i tokens further into the
+// text), so a column that read another column's input would show. Every
+// sequence's logits are compared. --require-abs: the file must have an
 // absolute bound in MV_ABS below (every committed fixture does), so a fixture
 // added without one fails instead of running under the range bound alone.
 //
@@ -65,6 +72,9 @@ enum { STEPS = 64, MAX_TOK = 192, N_BATCH = 64 };
 static int g_fail = 0;
 static int g_gpu_layers = 0;
 static const char *g_kernel = NULL;   // --kernel: the fast kernel the arm names
+static int g_batch = 1;               // --batch N: sequences decoded together
+static int g_rows = STEPS;            // logit rows compared: STEPS per sequence
+enum { BATCH_MAX = 8, BATCH_SHIFT = 11 };
 static bool g_require_abs = false;    // --require-abs
 
 // The fast decode matvecs a load can take (src/metal.m, metal_mv_fast_for and
@@ -89,6 +99,8 @@ static const tol_abs_bound MV_ABS[] = {
     // k_mvf_q4_K is reached with RUNNER_METAL_MVG=0 (the narrow-slice kernel off)
     { "test-q4k.gguf",                   259,   "k_mvf_q4_K", "-",   1.55e-06, 1e2 },
     { "test-q6k.gguf",                   259,   "k_mvg_q6_K", "-",   1.38e-06, 1e2 },
+    // --batch 2 under RUNNER_METAL_MVG=0: the column-tile twin k_mvfc_q4_K (R6.158)
+    { "test-q4k.gguf",                   259,   "k_mvfc_q4_K", "batch", 1.91e-06, 1e2 },
     // the release checklist's real small file (its Mac step runs this arm)
     { "SmolLM2-135M-Instruct-Q8_0.gguf", 49152, "k_mvf_q8_0", "-",   6.08e-03, 1e2 },
 };
@@ -122,8 +134,8 @@ typedef struct {
     const char *name;
     int         mv;          // gpu_mv_force argument while this config runs
     bool        available;
-    float      *logits;      // [STEPS][n_vocab], owned
-    int32_t    *top1;        // [STEPS], owned
+    float      *logits;      // [g_rows][n_vocab], owned: sequence-major
+    int32_t    *top1;        // [g_rows], owned
 } config;
 
 static int argmax(const float *v, int n) {
@@ -158,8 +170,8 @@ static bool run_config(config *c, const char *path, const int32_t *toks,
                        int n_tok, int n_vocab) {
     gpu_mv_force(c->mv);
 
-    model_t m;
-    memset(&m, 0, sizeof(m));
+    static model_t ms[BATCH_MAX];
+    memset(ms, 0, sizeof(ms));
     model_params p;
     memset(&p, 0, sizeof(p));
     p.gpu_mode = GPU_AUTO;          // this is a GPU route; the CPU would hide it
@@ -167,39 +179,87 @@ static bool run_config(config *c, const char *path, const int32_t *toks,
     p.n_batch  = N_BATCH;
     p.gpu_layers_override = g_gpu_layers;
 
-    if (!model_load(&m, path, &p)) {
-        fprintf(stderr, "  %-12s load failed\n", c->name);
+    int loaded = 0;
+    for (; loaded < g_batch; loaded++)
+        if (!model_load(&ms[loaded], path, &p)) {
+            fprintf(stderr, "  %-12s load failed\n", c->name);
+            for (int j = 0; j < loaded; j++) model_free(&ms[j]);
+            return false;
+        }
+#define FREE_ALL() do { for (int j_ = 0; j_ < loaded; j_++) model_free(&ms[j_]); } while (0)
+
+    c->logits = malloc(sizeof(float) * (size_t)g_rows * (size_t)n_vocab);
+    c->top1   = malloc(sizeof(int32_t) * (size_t)g_rows);
+    if (!c->logits || !c->top1) { FREE_ALL(); return false; }
+
+    // sequence q's token stream: the text, BATCH_SHIFT * q tokens further in
+    #define TOK(q, k) toks[((k) + BATCH_SHIFT * (q)) % n_tok]
+    int prefill = n_tok - STEPS;
+    static int32_t seq_toks[MAX_TOK];
+    for (int q = 0; q < g_batch; q++) {
+        for (int k = 0; k < n_tok; k++) seq_toks[k] = TOK(q, k);
+        float *lg = NULL;
+        for (int off = 0; off < prefill; off += N_BATCH) {
+            int n = prefill - off < N_BATCH ? prefill - off : N_BATCH;
+            lg = model_forward_batch(&ms[q], seq_toks + off, n, off, off + n == prefill);
+            if (off + n == prefill && !lg) { FREE_ALL(); return false; }
+        }
+        if (!lg) { FREE_ALL(); return false; }
+        size_t row = (size_t)q * STEPS;
+        memcpy(c->logits + row * n_vocab, lg, sizeof(float) * (size_t)n_vocab);
+        c->top1[row] = (int32_t)argmax(lg, n_vocab);
+    }
+
+    model_t *sp[BATCH_MAX];
+    for (int q = 0; q < g_batch; q++) sp[q] = &ms[q];
+    model_batch *mb = g_batch > 1 ? model_batch_create(sp, g_batch) : NULL;
+    if (g_batch > 1 && !model_batch_engaged(mb)) {
+        // a batch that falls back to one sequence at a time never puts several
+        // columns in one dispatch: the arm would not test what it names. On
+        // Metal that is a failure (the fixture is eligible); without a device
+        // microbatch (the CPU) the config is unavailable and the gate skips.
+#ifdef RUNNER_GPU_METAL
+        fprintf(stderr, "FAIL: %s: the Metal microbatch did not engage for this file\n", c->name);
+        g_fail = 1;
+#else
+        printf("  %s: no device microbatch here\n", c->name);
+#endif
+        model_batch_free(mb);
+        FREE_ALL();
         return false;
     }
-
-    c->logits = malloc(sizeof(float) * (size_t)STEPS * (size_t)n_vocab);
-    c->top1   = malloc(sizeof(int32_t) * STEPS);
-    if (!c->logits || !c->top1) { model_free(&m); return false; }
-
-    int prefill = n_tok - STEPS;
-    float *lg = NULL;
-    for (int off = 0; off < prefill; off += N_BATCH) {
-        int n = prefill - off < N_BATCH ? prefill - off : N_BATCH;
-        lg = model_forward_batch(&m, toks + off, n, off, off + n == prefill);
-        if (off + n == prefill && !lg) { model_free(&m); return false; }
-    }
-    if (!lg) { model_free(&m); return false; }
-    memcpy(c->logits, lg, sizeof(float) * (size_t)n_vocab);
-    c->top1[0] = (int32_t)argmax(lg, n_vocab);
-
     for (int s = 1; s < STEPS; s++) {
         // feed the REAL token, never this configuration's own prediction
-        lg = model_forward(&m, toks[prefill + s - 1], prefill + s - 1);
-        if (!lg) { model_free(&m); return false; }
-        memcpy(c->logits + (size_t)s * n_vocab, lg,
-               sizeof(float) * (size_t)n_vocab);
-        c->top1[s] = (int32_t)argmax(lg, n_vocab);
+        int32_t tk[BATCH_MAX];
+        int idx[BATCH_MAX], pos[BATCH_MAX];
+        float *out[BATCH_MAX] = { 0 };
+        for (int q = 0; q < g_batch; q++) {
+            idx[q] = q;
+            tk[q] = TOK(q, prefill + s - 1);
+            pos[q] = prefill + s - 1;
+        }
+        if (mb) {
+            if (!model_batch_decode(mb, idx, tk, pos, g_batch, out)) {
+                model_batch_free(mb); FREE_ALL(); return false;
+            }
+        } else {
+            out[0] = model_forward(&ms[0], tk[0], pos[0]);
+        }
+        for (int q = 0; q < g_batch; q++) {
+            if (!out[q]) { model_batch_free(mb); FREE_ALL(); return false; }
+            size_t row = (size_t)q * STEPS + (size_t)s;
+            memcpy(c->logits + row * n_vocab, out[q], sizeof(float) * (size_t)n_vocab);
+            c->top1[row] = (int32_t)argmax(out[q], n_vocab);
+        }
     }
-    model_free(&m);
+    #undef TOK
+    model_batch_free(mb);
+    FREE_ALL();
+#undef FREE_ALL
 
     // anti-vacuity: a run that produced no logits proves nothing
     double absmax = 0;
-    for (size_t i = 0; i < (size_t)STEPS * (size_t)n_vocab; i++) {
+    for (size_t i = 0; i < (size_t)g_rows * (size_t)n_vocab; i++) {
         double a = fabs((double)c->logits[i]);
         if (a > absmax) absmax = a;
     }
@@ -214,7 +274,7 @@ static bool run_config(config *c, const char *path, const int32_t *toks,
 
 static double mean_abs_diff(const config *a, const config *b, int n_vocab) {
     double sum = 0;
-    size_t n = (size_t)STEPS * (size_t)n_vocab;
+    size_t n = (size_t)g_rows * (size_t)n_vocab;
     for (size_t i = 0; i < n; i++)
         sum += fabs((double)a->logits[i] - (double)b->logits[i]);
     return sum / (double)n;
@@ -222,16 +282,16 @@ static double mean_abs_diff(const config *a, const config *b, int n_vocab) {
 
 static double mean_range(const config *a, int n_vocab) {
     double sum = 0;
-    for (int s = 0; s < STEPS; s++)
+    for (int s = 0; s < g_rows; s++)
         sum += (double)logit_range(a->logits + (size_t)s * n_vocab, n_vocab);
-    return sum / STEPS;
+    return sum / g_rows;
 }
 
 static void top1_stats(const config *a, const config *b, int n_vocab,
                        int *n_diff, double *worst_frac) {
     *n_diff = 0;
     *worst_frac = 0.0;
-    for (int s = 0; s < STEPS; s++) {
+    for (int s = 0; s < g_rows; s++) {
         if (a->top1[s] == b->top1[s]) continue;
         (*n_diff)++;
         const float *row = a->logits + (size_t)s * n_vocab;
@@ -247,8 +307,14 @@ int main(int argc, char **argv) {
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--kernel") && i + 1 < argc) g_kernel = argv[++i];
         else if (!strcmp(argv[i], "--require-abs")) g_require_abs = true;
+        else if (!strcmp(argv[i], "--batch") && i + 1 < argc) g_batch = atoi(argv[++i]);
         else g_gpu_layers = atoi(argv[i]);
     }
+    if (g_batch < 1 || g_batch > BATCH_MAX) {
+        fprintf(stderr, "FAIL: --batch takes 1 to %d sequences\n", BATCH_MAX);
+        return 1;
+    }
+    g_rows = STEPS * g_batch;
 
     f16_init();
 
@@ -286,6 +352,8 @@ int main(int argc, char **argv) {
 
     printf("mv-tol: %s | %d tokens, %d teacher-forced positions\n",
            path, n_tok, STEPS);
+    if (g_batch > 1)
+        printf("  batch               : %d sequences decoded together, %d logit rows compared\n", g_batch, g_rows);
     if (!has_mv_type) {
         if (argc > 1) {
             fprintf(stderr, "FAIL: named fixture %s has no fast-capable tensor "
@@ -368,7 +436,7 @@ int main(int argc, char **argv) {
         top1_stats(ref, ctrl, n_vocab, &cd, &cw);
         printf("  scalar-rerun vs scalar : mean|dlogit| %.9f, top1 diff %d/%d  "
                "(determinism control; the GPU decode route is reproducible)\n",
-               floor_, cd, STEPS);
+               floor_, cd, g_rows);
         ck(floor_ == 0.0 && cd == 0,
            "the scalar GPU decode route is run-to-run deterministic");
     }
@@ -385,7 +453,7 @@ int main(int argc, char **argv) {
            "%.5f of mean logit range %.2f (limit %.3f)\n",
            fired, impl, frac_of_range, range, MV_DEV_FRAC);
     printf("  mv-fast   vs scalar : top1 diff %d/%d (limit %d), worst flip "
-           "margin %.4f of range\n", n_diff, STEPS, DISAGREE_MAX, worst);
+           "margin %.4f of range\n", n_diff, g_rows, DISAGREE_MAX, worst);
 
     ck(frac_of_range <= MV_DEV_FRAC,
        "fast-matvec logits stay within the deviation bound of the scalar path");
@@ -410,10 +478,11 @@ int main(int argc, char **argv) {
 
     // R6.149: the absolute bound (tests/tol_bound.h)
     bool same = false;
-    double mx = tol_max_abs_diff(fast->logits, ref->logits, (size_t)STEPS * (size_t)n_vocab, &same);
+    double mx = tol_max_abs_diff(fast->logits, ref->logits, (size_t)g_rows * (size_t)n_vocab, &same);
     printf("  max|dlogit|         : %.6g, %s\n", mx,
            same ? "bit-identical to scalar" : "not bit-identical to scalar");
-    const tol_abs_bound *ab = g_kernel ? tol_abs_find(MV_ABS, N_MV_ABS, path, n_vocab, g_kernel, "-") : NULL;
+    const tol_abs_bound *ab = g_kernel ? tol_abs_find(MV_ABS, N_MV_ABS, path, n_vocab, g_kernel,
+                                                      g_batch > 1 ? "batch" : "-") : NULL;
     if (ab) {
         double bound = ab->clean_max * ab->headroom;
         printf("  absolute bound      : %.3g = clean max %.3g x %g (limit)\n", bound, ab->clean_max, ab->headroom);
