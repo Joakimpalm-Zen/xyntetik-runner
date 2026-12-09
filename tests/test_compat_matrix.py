@@ -1077,7 +1077,15 @@ def _linked_model(module, tmp_path, monkeypatch):
     model.write_bytes(b"GGUF")
     tree = tmp_path / "worktree"
     tree.mkdir()
-    (tree / "models").symlink_to(shelf, target_is_directory=True)
+    try:
+        (tree / "models").symlink_to(shelf, target_is_directory=True)
+    except OSError as e:
+        # R6.150: an account without the right to make links (Windows without Developer Mode or the
+        # privilege; CI's Windows jobs have it, so these still run there) skips, as test_cached's link
+        # test does; any other failure is a failure
+        if os.name == "nt" and getattr(e, "winerror", None) == 1314:   # ERROR_PRIVILEGE_NOT_HELD
+            pytest.skip("this account cannot create symlinks")
+        raise
     monkeypatch.setattr(module.Path, "home", classmethod(lambda cls: home.resolve()))
     monkeypatch.setattr(module, "ROOT", tree)
     manifest = tmp_path / "models.json"

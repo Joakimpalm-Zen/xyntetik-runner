@@ -510,8 +510,8 @@ int main(int argc, char **argv) {
         int n_diff;
         double worst;
         top1_stats(q8c, f16c, n_vocab, &n_diff, &worst);
-        printf("  q8-cpu    vs f16-cpu : mean|dlogit| %.6f, top1 diff %d/%d, "
-               "worst margin %.4f (reassoc floor %.6f)\n",
+        printf("  q8-cpu    vs f16-cpu : mean|dlogit| %.3g, top1 diff %d/%d, "
+               "worst margin %.3g (reassoc floor %.3g)\n",
                quant_err, n_diff, STEPS, worst, reassoc);
         // q8 is a lossy cache, so f16 disagreement is expected -- but every
         // disagreement must be a near-tie. A real q8 bug moves a decision,
@@ -536,26 +536,26 @@ int main(int argc, char **argv) {
         top1_stats(q8c, q8g, n_vocab, &n_diff, &worst);
         double frac = (double)n_diff / STEPS;
 
-        printf("  q8-cpu    vs f16-cpu : mean|dlogit| %.6f   (what the format "
+        printf("  q8-cpu    vs f16-cpu : mean|dlogit| %.3g   (what the format "
                "costs; context, not the gate)\n", quant_err);
-        printf("  q8-cpu-b1 vs q8-cpu  : mean|dlogit| %.6f   (reassociation "
+        printf("  q8-cpu-b1 vs q8-cpu  : mean|dlogit| %.3g   (reassociation "
                "floor, CPU only)\n", reassoc);
         // how often the CPU flips a token against ITSELF under legal
         // reassociation: the floor the GPU top-1 checks are taken against
         int nd_b1; double w_b1;
         top1_stats(q8c, q8b1, n_vocab, &nd_b1, &w_b1);
-        printf("  q8-cpu-b1 vs q8-cpu  : top1 diff %d/%d, worst margin %.4f "
+        printf("  q8-cpu-b1 vs q8-cpu  : top1 diff %d/%d, worst margin %.3g "
                "(the floor's own flip rate)\n", nd_b1, STEPS, w_b1);
         double lim_frac  = fmax(DISAGREE_MAX, TOP1_SLACK * (double)nd_b1 / STEPS);
         double lim_worst = fmax(TIE_FRAC, TOP1_SLACK * w_b1);
         double kld_floor = mean_kld(q8c, q8b1, n_vocab), kld_impl = mean_kld(q8c, q8g, n_vocab);
         double kld_ratio = kld_impl / (kld_floor > FLOOR_EPS ? kld_floor : FLOOR_EPS);
-        printf("  q8 kld floor / impl   : cpu-b1 vs cpu %.6f, gpu vs cpu %.6f, %.2fx the floor (limit %.1fx)\n",
+        printf("  q8 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs cpu %.3g, %.2fx the floor (limit %.1fx)\n",
                kld_floor, kld_impl, kld_ratio, REASSOC_SLACK);
-        printf("  q8-gpu    vs q8-cpu  : mean|dlogit| %.6f   %.2fx the floor "
+        printf("  q8-gpu    vs q8-cpu  : mean|dlogit| %.3g   %.2fx the floor "
                "(limit %.1fx)\n", impl_err, ratio, REASSOC_SLACK);
         printf("  q8-gpu    vs q8-cpu  : top1 diff %d/%d (%.1f%%, limit %.0f%%)"
-               ", worst margin %.4f of range (limit %.3f)\n",
+               ", worst margin %.3g of range (limit %.3f)\n",
                n_diff, STEPS, 100.0 * frac, 100.0 * DISAGREE_MAX,
                worst, TIE_FRAC);
 
@@ -565,7 +565,7 @@ int main(int argc, char **argv) {
         ck(ratio <= REASSOC_SLACK,
            "q8 GPU differs from q8 CPU no more than q8 CPU differs from "
            "itself under legal reassociation");
-        printf("  q8 parity limits used: top1 %.1f%%, worst margin %.4f (the fixed bar or "
+        printf("  q8 parity limits used: top1 %.1f%%, worst margin %.3g (the fixed bar or "
                "%.1fx the floor's own, whichever is larger)\n", 100.0 * lim_frac, lim_worst, TOP1_SLACK);
         if (nd_b1 == 0)
             ck(frac <= lim_frac,
@@ -594,8 +594,8 @@ int main(int argc, char **argv) {
         int n_diff;
         double worst;
         top1_stats(fp4c, f16c, n_vocab, &n_diff, &worst);
-        printf("  fp4-cpu   vs f16-cpu : mean|dlogit| %.6f, top1 diff %d/%d, "
-               "worst margin %.4f (the format's cost; reported, not gated)\n",
+        printf("  fp4-cpu   vs f16-cpu : mean|dlogit| %.3g, top1 diff %d/%d, "
+               "worst margin %.3g (the format's cost; reported, not gated)\n",
                quant_err, n_diff, STEPS, worst);
     } else {
         printf("  fp4 cpu report     : skipped (fp4 unavailable)\n");
@@ -608,24 +608,24 @@ int main(int argc, char **argv) {
         double worst;
         top1_stats(fp4c, fp4g, n_vocab, &n_diff, &worst);
         double frac = (double)n_diff / STEPS;
-        printf("  fp4-cpu-b1 vs fp4-cpu: mean|dlogit| %.6f   (reassociation "
+        printf("  fp4-cpu-b1 vs fp4-cpu: mean|dlogit| %.3g   (reassociation "
                "floor, CPU only)\n", reassoc);
         // how often the CPU flips a token against ITSELF under legal
         // reassociation: the floor the GPU top-1 checks are taken against
         int nd_b1; double w_b1;
         top1_stats(fp4c, fp4b1, n_vocab, &nd_b1, &w_b1);
-        printf("  fp4-cpu-b1 vs fp4-cpu: top1 diff %d/%d, worst margin %.4f "
+        printf("  fp4-cpu-b1 vs fp4-cpu: top1 diff %d/%d, worst margin %.3g "
                "(the floor's own flip rate)\n", nd_b1, STEPS, w_b1);
         double lim_frac  = fmax(DISAGREE_MAX, TOP1_SLACK * (double)nd_b1 / STEPS);
         double lim_worst = fmax(TIE_FRAC, TOP1_SLACK * w_b1);
         double kld_floor = mean_kld(fp4c, fp4b1, n_vocab), kld_impl = mean_kld(fp4c, fp4g, n_vocab);
         double kld_ratio = kld_impl / (kld_floor > FLOOR_EPS ? kld_floor : FLOOR_EPS);
-        printf("  fp4 kld floor / impl   : cpu-b1 vs cpu %.6f, gpu vs cpu %.6f, %.2fx the floor (limit %.1fx)\n",
+        printf("  fp4 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs cpu %.3g, %.2fx the floor (limit %.1fx)\n",
                kld_floor, kld_impl, kld_ratio, REASSOC_SLACK);
-        printf("  fp4-gpu   vs fp4-cpu : mean|dlogit| %.6f   %.2fx the floor "
+        printf("  fp4-gpu   vs fp4-cpu : mean|dlogit| %.3g   %.2fx the floor "
                "(limit %.1fx)\n", impl_err, ratio, REASSOC_SLACK);
         printf("  fp4-gpu   vs fp4-cpu : top1 diff %d/%d (%.1f%%, limit %.0f%%)"
-               ", worst margin %.4f of range (limit %.3f)\n",
+               ", worst margin %.3g of range (limit %.3f)\n",
                n_diff, STEPS, 100.0 * frac, 100.0 * DISAGREE_MAX,
                worst, TIE_FRAC);
         ck(kld_ratio <= REASSOC_SLACK,
@@ -634,7 +634,7 @@ int main(int argc, char **argv) {
         ck(ratio <= REASSOC_SLACK,
            "fp4 GPU differs from fp4 CPU no more than fp4 CPU differs from "
            "itself under legal reassociation");
-        printf("  fp4 parity limits used: top1 %.1f%%, worst margin %.4f (the fixed bar or "
+        printf("  fp4 parity limits used: top1 %.1f%%, worst margin %.3g (the fixed bar or "
                "%.1fx the floor's own, whichever is larger)\n", 100.0 * lim_frac, lim_worst, TOP1_SLACK);
         if (nd_b1 == 0)
             ck(frac <= lim_frac,
@@ -736,8 +736,8 @@ int main(int argc, char **argv) {
         int n_diff;
         double worst;
         top1_stats(k84c, f16c, n_vocab, &n_diff, &worst);
-        printf("  k8v4-cpu  vs f16-cpu : mean|dlogit| %.6f, top1 diff %d/%d, "
-               "worst margin %.4f (the format's cost; reported, not gated)\n",
+        printf("  k8v4-cpu  vs f16-cpu : mean|dlogit| %.3g, top1 diff %d/%d, "
+               "worst margin %.3g (the format's cost; reported, not gated)\n",
                quant_err, n_diff, STEPS, worst);
     } else {
         printf("  k8v4 cpu report    : skipped (k8v4 unavailable)\n");
@@ -750,24 +750,24 @@ int main(int argc, char **argv) {
         double worst;
         top1_stats(k84c, k84g, n_vocab, &n_diff, &worst);
         double frac = (double)n_diff / STEPS;
-        printf("  k8v4-cpu-b1 vs k8v4-cpu: mean|dlogit| %.6f   (reassociation "
+        printf("  k8v4-cpu-b1 vs k8v4-cpu: mean|dlogit| %.3g   (reassociation "
                "floor, CPU only)\n", reassoc);
         // how often the CPU flips a token against ITSELF under legal
         // reassociation: the floor the GPU top-1 checks are taken against
         int nd_b1; double w_b1;
         top1_stats(k84c, k84b1, n_vocab, &nd_b1, &w_b1);
-        printf("  k8v4-cpu-b1 vs k8v4-cpu: top1 diff %d/%d, worst margin %.4f "
+        printf("  k8v4-cpu-b1 vs k8v4-cpu: top1 diff %d/%d, worst margin %.3g "
                "(the floor's own flip rate)\n", nd_b1, STEPS, w_b1);
         double lim_frac  = fmax(DISAGREE_MAX, TOP1_SLACK * (double)nd_b1 / STEPS);
         double lim_worst = fmax(TIE_FRAC, TOP1_SLACK * w_b1);
         double kld_floor = mean_kld(k84c, k84b1, n_vocab), kld_impl = mean_kld(k84c, k84g, n_vocab);
         double kld_ratio = kld_impl / (kld_floor > FLOOR_EPS ? kld_floor : FLOOR_EPS);
-        printf("  k8v4 kld floor / impl   : cpu-b1 vs cpu %.6f, gpu vs cpu %.6f, %.2fx the floor (limit %.1fx)\n",
+        printf("  k8v4 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs cpu %.3g, %.2fx the floor (limit %.1fx)\n",
                kld_floor, kld_impl, kld_ratio, REASSOC_SLACK);
-        printf("  k8v4-gpu  vs k8v4-cpu: mean|dlogit| %.6f   %.2fx the floor "
+        printf("  k8v4-gpu  vs k8v4-cpu: mean|dlogit| %.3g   %.2fx the floor "
                "(limit %.1fx)\n", impl_err, ratio, REASSOC_SLACK);
         printf("  k8v4-gpu  vs k8v4-cpu: top1 diff %d/%d (%.1f%%, limit %.0f%%)"
-               ", worst margin %.4f of range (limit %.3f)\n",
+               ", worst margin %.3g of range (limit %.3f)\n",
                n_diff, STEPS, 100.0 * frac, 100.0 * DISAGREE_MAX,
                worst, TIE_FRAC);
         ck(kld_ratio <= REASSOC_SLACK,
@@ -776,7 +776,7 @@ int main(int argc, char **argv) {
         ck(ratio <= REASSOC_SLACK,
            "k8v4 GPU differs from k8v4 CPU no more than k8v4 CPU differs from "
            "itself under legal reassociation");
-        printf("  k8v4 parity limits used: top1 %.1f%%, worst margin %.4f (the fixed bar or "
+        printf("  k8v4 parity limits used: top1 %.1f%%, worst margin %.3g (the fixed bar or "
                "%.1fx the floor's own, whichever is larger)\n", 100.0 * lim_frac, lim_worst, TOP1_SLACK);
         if (nd_b1 == 0)
             ck(frac <= lim_frac,
@@ -812,7 +812,7 @@ int main(int argc, char **argv) {
     if (f32c->available && f32b1->available) {
         int nd_b1; double w_b1;
         top1_stats(f32c, f32b1, n_vocab, &nd_b1, &w_b1);
-        printf("  f32-cpu-b1 vs f32-cpu: mean|dlogit| %.6f, top1 diff %d/%d   (reassociation floor, "
+        printf("  f32-cpu-b1 vs f32-cpu: mean|dlogit| %.3g, top1 diff %d/%d   (reassociation floor, "
                "CPU only; reported)\n", mean_abs_diff(f32b1, f32c, n_vocab), nd_b1, STEPS);
     }
     if (f32c->available && f32g->available && f16c->available && f16g->available) {
@@ -822,9 +822,9 @@ int main(int argc, char **argv) {
         double ratio = f32_impl / (f16_impl > FLOOR_EPS ? f16_impl : FLOOR_EPS);
         int n_diff; double worst;
         top1_stats(f32c, f32g, n_vocab, &n_diff, &worst);
-        printf("  f32-gpu   vs f32-cpu : mean|dlogit| %.6f, top1 diff %d/%d, %.2fx the f16 pair's "
-               "%.6f (limit %.1fx)\n", f32_impl, n_diff, STEPS, ratio, f16_impl, REASSOC_SLACK);
-        printf("  f16-gpu   vs f32-cpu : mean|dlogit| %.6f   (the device's f16 cache against the "
+        printf("  f32-gpu   vs f32-cpu : mean|dlogit| %.3g, top1 diff %d/%d, %.2fx the f16 pair's "
+               "%.3g (limit %.1fx)\n", f32_impl, n_diff, STEPS, ratio, f16_impl, REASSOC_SLACK);
+        printf("  f16-gpu   vs f32-cpu : mean|dlogit| %.3g   (the device's f16 cache against the "
                "CPU's f32; the f32 cache must sit closer)\n", f16_vs_f32);
         printf("  f32 kld             : gpu vs cpu %.3e, f16-gpu vs f32-cpu %.3e\n",
                mean_kld(f32c, f32g, n_vocab), mean_kld(f32c, f16g, n_vocab));

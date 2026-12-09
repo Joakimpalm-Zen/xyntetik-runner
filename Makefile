@@ -4310,7 +4310,7 @@ test-sample-nan: tests/test_sample_nan.c src/sample.c scripts/check-sample-nan.s
 	$(CC) $(SN_STRICT) -I src tests/test_sample_nan.c src/sample.c -o test-sample-nan-strict$(SN_EXT) $(LDFLAGS)
 	sh scripts/check-sample-nan.sh "$(SN_EXT)" $(SN_BASE) $(CC) $(CFLAGS) -- $(LDFLAGS)
 
-test-gates-core: test-head-pool test-python-deps test-sample-nan test-pe-buildid $(TEST_SAMPLE_ORDER) $(TEST_JSON_SCHEMA) $(TEST_SVAL_WALK) $(TEST_JSRE) $(TEST_JSON_OOM) $(TEST_MICRO_SCHED) $(TEST_SCHEMA_OOM) $(TEST_SAMPLER) $(TEST_LORA_GRAD) $(TEST_INKLING2_GRAD) $(TEST_FULL_GRAD) $(TEST_DPO_GRAD) $(TEST_KD_GRAD) $(TEST_MVT) $(TEST_TRAIN_GPU) $(TEST_MVCANON) \
+test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-head-pool test-python-deps test-sample-nan test-pe-buildid $(TEST_SAMPLE_ORDER) $(TEST_JSON_SCHEMA) $(TEST_SVAL_WALK) $(TEST_JSRE) $(TEST_JSON_OOM) $(TEST_MICRO_SCHED) $(TEST_SCHEMA_OOM) $(TEST_SAMPLER) $(TEST_LORA_GRAD) $(TEST_INKLING2_GRAD) $(TEST_FULL_GRAD) $(TEST_DPO_GRAD) $(TEST_KD_GRAD) $(TEST_MVT) $(TEST_TRAIN_GPU) $(TEST_MVCANON) \
       $(TEST_TOKENIZER) $(TEST_TOK_MERGE) $(TEST_TOKENIZER_OOM) $(TEST_TOK_CLASSES) $(TEST_TEMPLATE) $(TEST_PROMPT_MARKS) \
       $(TEST_TEMPLATE_OOM) $(TEST_ATEM_OOM) $(TEST_TEMPLATE_FAMILIES) \
       $(OBJDIR)/test-kv-lazy-h32.gguf \
@@ -4557,6 +4557,10 @@ test-gates-core: test-head-pool test-python-deps test-sample-nan test-pe-buildid
 	@# R6.35: Q4_0 weights, whose prefill on the scalar route runs the batch-1
 	@# GEMV's twins; before that its q8 arm read 10.7x the reassociation floor
 	./$(TEST_KV_TOL) test-q40.gguf
+	@# R6.150: F32 weights with 32-wide heads (the CUDA KV-lazy fixture), so the
+	@# q8 and k8v4 (split) arms activate on any backend whose q8 cache wants
+	@# 32-element blocks, as test.gguf's 16-wide heads never let them
+	./$(TEST_KV_TOL) $(OBJDIR)/test-kv-lazy-h32.gguf
 	@# R6.41, R6.50, R6.54, R6.57, R6.58: on the scalar route a prompt's layer-0
 	@# KV rows are a batch-1 prefill's, byte for byte, at batch 9, 17, 24 and 64
 	@# (f16 cache), and every type's prefill runs its 16-wide twin, the batch-1

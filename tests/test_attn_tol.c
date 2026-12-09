@@ -382,7 +382,7 @@ int main(int argc, char **argv) {
         double floor_ = mean_abs_diff(ctrl, ref, n_vocab);
         int cd; double cw;
         top1_stats(ref, ctrl, n_vocab, &cd, &cw);
-        printf("  scalar-rerun vs scalar : mean|dlogit| %.9f, top1 diff %d/%d  "
+        printf("  scalar-rerun vs scalar : mean|dlogit| %.3g, top1 diff %d/%d  "
                "(determinism control; the GPU decode route is reproducible)\n",
                floor_, cd, STEPS);
         ck(floor_ == 0.0 && cd == 0,
@@ -397,11 +397,11 @@ int main(int argc, char **argv) {
     double worst;
     top1_stats(ref, fast, n_vocab, &n_diff, &worst);
 
-    printf("  attn-coop vs scalar : %lu fast matvecs, mean|dlogit| %.6f = "
-           "%.5f of mean logit range %.2f (limit %.3f)\n",
+    printf("  attn-coop vs scalar : %lu fast matvecs, mean|dlogit| %.3g = "
+           "%.3g of mean logit range %.2f (limit %.3f)\n",
            fired, impl, frac_of_range, range, COOP_DEV_FRAC);
     printf("  attn-coop vs scalar : top1 diff %d/%d (limit %d), worst flip "
-           "margin %.4f of range\n", n_diff, STEPS, DISAGREE_MAX, worst);
+           "margin %.3g of range\n", n_diff, STEPS, DISAGREE_MAX, worst);
 
     ck(frac_of_range <= COOP_DEV_FRAC,
        "fast-matvec logits stay within the deviation bound of the scalar path");

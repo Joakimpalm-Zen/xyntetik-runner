@@ -303,7 +303,7 @@ int main(int argc, char **argv) {
     double dev_frac = range > 0 ? dev / range : 0.0;
     printf("  mean|dlogit|       : %.3e  (%.3e of the %.3f mean range)\n",
            dev, dev_frac, range);
-    printf("  top-1 flips        : %d/%d (worst decisive margin %.4f of range)\n",
+    printf("  top-1 flips        : %d/%d (worst decisive margin %.3g of range)\n",
            n_diff, STEPS, worst);
 
     ck(n_diff <= (int)(DISAGREE_MAX * STEPS + 0.5),
