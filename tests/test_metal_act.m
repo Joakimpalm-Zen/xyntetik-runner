@@ -3,17 +3,17 @@
 //
 // Why: the library is compiled with default options, so a bare exp() is the
 // device's FAST exp, and its error differs between Apple GPU generations. On
-// an Apple M5 Max it reached 16 ulp in [-20, 20] and 64 near +-87 against a
+// one generation it reached 16 ulp in [-20, 20] and 64 near +-87 against a
 // correctly rounded exp, where libm's expf stays within 1. k_silu_mul
-// inherited that error and test-kv-tol's k8v4 arm on test-q40.gguf read 5.48x
-// its floor there, while an Apple M1 read 0.01x. Several kernels also lacked
-// act.h's -80 cut point, so a -inf input gave NaN where the CPU gives 0. The
-// kernels now call act_silu and act_sigmoid (kernels.metal), and this test
-// runs every kernel that does, as the backend dispatches it, with its other
-// inputs set so that its output is the activation itself, or, where the kernel
-// multiplies by an up projection, the activation times a deterministic up value
-// in the CPU's own order, (g / (1 + expf(-g))) * u as model.c's gated_act has it
-// (the multiply is where a fast-math compiler may reorder):
+// inherited that error, and test-kv-tol's k8v4 arm on test-q40.gguf read 5.48x
+// its floor there, while an older generation read 0.01x. Several kernels also
+// lacked act.h's -80 cut point, so a -inf input gave NaN where the CPU gives
+// 0. The kernels now call act_silu and act_sigmoid (kernels.metal), and this
+// test runs every kernel that does, as the backend dispatches it, with its
+// other inputs set so that its output is the activation itself, or, where the
+// kernel multiplies by an up projection, the activation times a deterministic
+// up value in the CPU's own order, (g / (1 + expf(-g))) * u as model.c's
+// gated_act has it (the multiply is where a fast-math compiler may reorder):
 //
 //   k_silu_mul, k_head_sigmoid_mul, k_sigmoid_mul, k_moe_actmul,
 //   k_moe_gua_f32 (MOE_GUA_KERNEL), k_dn_conv, k_dn_recur (beta),
@@ -25,12 +25,13 @@
 // cut points either side, the exp overflow edge near 88, +-infinity, and an
 // even grid over [-90, 90]. The reference is the host's function, compiled
 // here without fast math. The bound, MAX_ULP, is stated and was measured on
-// the M5 Max: 5 ulp for the SiLU times its up value, 4 for the sigmoid; the
-// fast exp read 61 and more. A host result within 16 smallest normals of zero
-// may come back as 0: Metal's float arithmetic flushes subnormals, and here a
-// subnormal SiLU or gate value times an up factor below 8 can still round to a
-// normal number on the host. Those are counted apart. A NaN from the device is
-// always a failure. Skips (not passes) without a Metal device.
+// the newer generation: 5 ulp for the SiLU times its up value, 4 for the
+// sigmoid; the fast exp read 61 and more. A host result within 16 smallest
+// normals of zero may come back as 0: Metal's float arithmetic flushes
+// subnormals, and here a subnormal SiLU or gate value times an up factor below
+// 8 can still round to a normal number on the host. Those are counted apart.
+// A NaN from the device is always a failure. Skips (not passes) without a
+// Metal device.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <float.h>

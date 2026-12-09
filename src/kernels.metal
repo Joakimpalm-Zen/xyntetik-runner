@@ -4330,14 +4330,15 @@ kernel void k_attn_combine(device const float *acc_all [[buffer(0)]],
 // sigmoid_f): the same -80 and 80 cut points, and an exp within an ulp of the
 // host's libm expf (R6.123). The library is compiled with default options, so
 // a bare exp() is the device's FAST exp, and its error differs between Apple
-// GPU generations: on an Apple M5 Max it reached 16 ulp in [-20, 20] and 64
-// near +-87 against a correctly rounded exp, where precise::exp stays within
-// 1 of libm. The SiLU inherited that, and test-kv-tol's k8v4 arm on
-// test-q40.gguf read 5.48x its floor there (0.01x on an Apple M1). Without the
-// cut points a -inf input gave NaN where the CPU gives 0. Every activation
-// kernel below calls these two; gpt-oss's swiglu_oai keeps its own -50 cut and
-// alpha, as model.c's gated_act does, with the same exp. tests/test_metal_act.m
-// holds each of them to the CPU's functions on boundary inputs.
+// GPU generations: on one generation it reached 16 ulp in [-20, 20] and 64
+// near +-87 against a correctly rounded exp, where precise::exp stays within 1
+// of libm. The SiLU inherited that, and test-kv-tol's k8v4 arm on
+// test-q40.gguf read 5.48x its floor there (0.01x on an older generation).
+// Without the cut points a -inf input gave NaN where the CPU gives 0. Every
+// activation kernel below calls these two; gpt-oss's swiglu_oai keeps its own
+// -50 cut and alpha, as model.c's gated_act does, with the same exp.
+// tests/test_metal_act.m holds each of them to the CPU's functions on
+// boundary inputs.
 static inline float act_sigmoid(float x) {
     return x < -80.0f ? 0.0f : x > 80.0f ? 1.0f : 1.0f / (1.0f + precise::exp(-x));
 }

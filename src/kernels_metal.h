@@ -4332,14 +4332,15 @@ static const char *k_metal_src =
     "// sigmoid_f): the same -80 and 80 cut points, and an exp within an ulp of the\n"
     "// host's libm expf (R6.123). The library is compiled with default options, so\n"
     "// a bare exp() is the device's FAST exp, and its error differs between Apple\n"
-    "// GPU generations: on an Apple M5 Max it reached 16 ulp in [-20, 20] and 64\n"
-    "// near +-87 against a correctly rounded exp, where precise::exp stays within\n"
-    "// 1 of libm. The SiLU inherited that, and test-kv-tol's k8v4 arm on\n"
-    "// test-q40.gguf read 5.48x its floor there (0.01x on an Apple M1). Without the\n"
-    "// cut points a -inf input gave NaN where the CPU gives 0. Every activation\n"
-    "// kernel below calls these two; gpt-oss's swiglu_oai keeps its own -50 cut and\n"
-    "// alpha, as model.c's gated_act does, with the same exp. tests/test_metal_act.m\n"
-    "// holds each of them to the CPU's functions on boundary inputs.\n"
+    "// GPU generations: on one generation it reached 16 ulp in [-20, 20] and 64\n"
+    "// near +-87 against a correctly rounded exp, where precise::exp stays within 1\n"
+    "// of libm. The SiLU inherited that, and test-kv-tol's k8v4 arm on\n"
+    "// test-q40.gguf read 5.48x its floor there (0.01x on an older generation).\n"
+    "// Without the cut points a -inf input gave NaN where the CPU gives 0. Every\n"
+    "// activation kernel below calls these two; gpt-oss's swiglu_oai keeps its own\n"
+    "// -50 cut and alpha, as model.c's gated_act does, with the same exp.\n"
+    "// tests/test_metal_act.m holds each of them to the CPU's functions on\n"
+    "// boundary inputs.\n"
     "static inline float act_sigmoid(float x) {\n"
     "    return x < -80.0f ? 0.0f : x > 80.0f ? 1.0f : 1.0f / (1.0f + precise::exp(-x));\n"
     "}\n"
@@ -5881,4 +5882,4 @@ static const char *k_metal_src =
     "\n"
 ;
 // SHA-256 of kernels.metal as embedded above.
-static const char *k_metal_sha = "3c43c81fac2482f64d6a1d53f271ada536f1377202607f4fd83210f48a434011";
+static const char *k_metal_sha = "bfca74f511c90aeda2295f75b74d59ec121569d016cbeaf9365876c27bc4871f";
