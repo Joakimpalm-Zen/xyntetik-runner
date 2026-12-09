@@ -163,6 +163,36 @@ def test_a_non_ascii_hf_cache_directory_is_used_as_named(runner_bin, model, tmp_
     assert cached.read_bytes() == blob
 
 
+def test_a_spawned_child_gets_a_spaced_non_ascii_record_path_whole(runner_bin, model, tmp_path):
+    """attest replay --sample runs this binary once per drawn segment, with the
+    record's path among its arguments. On Windows the spawn once joined argv
+    with spaces and quoted nothing, so a path with a space reached the child
+    as two arguments, and the narrow spawn read the rest in the ANSI code page
+    (win_quote and the wide spawn in compat.c fixed both). --shadow-mode held
+    this check until shadow mode was removed; the replay's spawn keeps it."""
+    d = tmp_path / ODD_DIR
+    d.mkdir()
+    base = d / ODD_FILE
+    shutil.copy(model, base)
+    data = d / "data set.jsonl"
+    data.write_text("".join(json.dumps({"prompt": "question %d" % i, "completion": " answer %d" % i}) + "\n"
+                            for i in range(4)), encoding="utf-8")
+    out = d / "adapter one.gguf"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RUNNER_") and not k.startswith("XR_")}
+    p = run(runner_bin, "-m", str(base), "--train", str(data), "--train-steps", "4", "--save-every", "2",
+            "--lr", "3e-3", "--train-batch", "2", "--gpu", "off", "-t", "2", "--train-out", str(out), env=env)
+    assert p.returncode == 0, p.stderr[-800:]
+    rec_path = pathlib.Path(str(out) + ".train.json")
+    rec = json.loads(rec_path.read_text(encoding="utf-8"))
+    same = ["--allow-same-binary"] if rec.get("determinism") == "cpu-same-binary" else []
+    r = run(runner_bin, "attest", "replay", str(rec_path), "-t", "2", *same,
+            "--sample", "2", "--seed", "0123456789abcdef0123456789abcdef", env=env)
+    assert r.returncode == 0, (r.stdout + r.stderr)[-800:]
+    # each drawn segment was replayed by a child that opened the record by its whole path
+    assert r.stdout.count("VERIFIED segment ") == 2, r.stdout
+    assert "VERIFIED sample: 2 of 2 segments" in r.stdout, r.stdout
+
+
 def test_caps_reports_the_code_page(runner_bin):
     p = run(runner_bin, "--caps")
     assert p.returncode == 0, p.stderr
