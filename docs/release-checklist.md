@@ -291,7 +291,7 @@ gate beside it:
 ```sh
 sha256sum runner > ../runner.sha256
 PATH="$PWD/tools/release-make:$PATH" GATE_MODEL=qwen3-0.6b-q8_0.gguf \
-  RUNNER_LLAMA_CPP_BIN=<llama.cpp bin> scripts/cuda-gate.sh . <out dir>
+  scripts/cuda-gate.sh . <out dir>
 sha256sum -c ../runner.sha256
 python scripts/release-cuda-gate.py --binary ./runner \
   --model qwen3-0.6b-q8_0.gguf --version X.Y.Z [--card rtx3070]

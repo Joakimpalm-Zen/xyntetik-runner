@@ -33,7 +33,151 @@ ALIGN = 32
 U8, I8, U16, I16, U32, I32, F32, BOOL, STR, ARR, U64, I64, F64 = range(13)
 
 # ggml tensor types the fixtures write (quants.h)
-T_F32, T_F16, T_Q8_0, T_BF16, T_MXFP4, T_NVFP4 = 0, 1, 8, 30, 39, 40
+T_F32, T_F16, T_Q4_1, T_Q5_0, T_Q5_1, T_Q8_0 = 0, 1, 3, 6, 7, 8
+T_Q2_K, T_IQ1_S, T_IQ4_NL, T_IQ4_XS, T_IQ1_M = 10, 19, 20, 23, 29
+T_BF16, T_MXFP4, T_NVFP4 = 30, 39, 40
+
+KVALUES_IQ4NL = (-127, -104, -83, -65, -49, -35, -22, -10,
+                 1, 13, 25, 38, 53, 69, 89, 113)
+
+
+def _f16_round(v):
+    return struct.unpack("<e", struct.pack("<e", v))[0]
+
+
+def q4_1_row(vals):
+    """One row of floats -> ggml Q4_1 blocks (f16 d, f16 m, 16 nibble bytes per 32)."""
+    assert len(vals) % 32 == 0
+    out = bytearray()
+    for b in range(0, len(vals), 32):
+        blk = vals[b:b + 32]
+        mn, mx = min(blk), max(blk)
+        d = _f16_round((mx - mn) / 15.0)
+        m = _f16_round(mn)
+        inv = (1.0 / d) if d else 0.0
+        q = [max(0, min(15, int(round((v - m) * inv)))) for v in blk]
+        out += struct.pack("<ee", d, m)
+        out += bytes(q[j] | (q[j + 16] << 4) for j in range(16))
+    return bytes(out)
+
+
+def q5_0_row(vals):
+    """One row of floats -> ggml Q5_0 blocks (f16 d, u32 qh, 16 nibble bytes per 32)."""
+    assert len(vals) % 32 == 0
+    out = bytearray()
+    for b in range(0, len(vals), 32):
+        blk = vals[b:b + 32]
+        amax = max(abs(v) for v in blk)
+        d = _f16_round(amax / 15.0)
+        inv = (1.0 / d) if d else 0.0
+        q = [max(0, min(31, int(round(v * inv)) + 16)) for v in blk]
+        qh = 0
+        for j in range(16):
+            if q[j] & 16:
+                qh |= 1 << j
+            if q[j + 16] & 16:
+                qh |= 1 << (j + 16)
+        out += struct.pack("<eI", d, qh)
+        out += bytes((q[j] & 0xF) | ((q[j + 16] & 0xF) << 4) for j in range(16))
+    return bytes(out)
+
+
+def q2_k_row(vals):
+    """One row of floats -> ggml Q2_K blocks (scales[16], qs[64], f16 d, f16 dmin per 256)."""
+    assert len(vals) % 256 == 0
+    out = bytearray()
+    for b in range(0, len(vals), 256):
+        blk = vals[b:b + 256]
+        neg_min = []
+        dl_raw = []
+        for s_i in range(16):
+            sub = blk[s_i * 16:(s_i + 1) * 16]
+            nm = max(0.0, -min(sub))
+            neg_min.append(nm)
+            dl_raw.append(max(0.0, max(sub) + nm) / 3.0)
+        d = _f16_round(max(dl_raw) / 15.0)
+        dmin = _f16_round(max(neg_min) / 15.0)
+        scales = bytearray(16)
+        sub_q = []
+        for s_i in range(16):
+            is_d = max(0, min(15, int(round(dl_raw[s_i] / d)))) if d else 0
+            is_m = max(0, min(15, int(round(neg_min[s_i] / dmin)))) if dmin else 0
+            scales[s_i] = (is_m << 4) | is_d
+            dl = d * is_d
+            ml = dmin * is_m
+            inv = (1.0 / dl) if dl else 0.0
+            sub = blk[s_i * 16:(s_i + 1) * 16]
+            sub_q.append([max(0, min(3, int(round((v + ml) * inv)))) for v in sub])
+        qs = bytearray(64)
+        for half in range(2):
+            q_off = half * 32
+            s_base = half * 8
+            for j in range(4):
+                shift = 2 * j
+                q0 = sub_q[s_base + 2 * j]
+                q1 = sub_q[s_base + 2 * j + 1]
+                for l in range(16):
+                    qs[q_off + l] |= q0[l] << shift
+                    qs[q_off + l + 16] |= q1[l] << shift
+        out += bytes(scales) + bytes(qs) + struct.pack("<ee", d, dmin)
+    return bytes(out)
+
+
+def iq4_xs_row(vals):
+    """One row of floats -> ggml IQ4_XS blocks (f16 d, u16 scales_h, scales_l[4], qs[128] per 256)."""
+    assert len(vals) % 256 == 0
+    out = bytearray()
+    for b in range(0, len(vals), 256):
+        blk = vals[b:b + 256]
+        dl_raw = []
+        for ib in range(8):
+            sub = blk[ib * 32:(ib + 1) * 32]
+            vmax = max(sub, key=abs)
+            dl_raw.append(vmax / -127.0)
+        d = _f16_round(max(abs(x) for x in dl_raw) / 31.0)
+        scales_l = bytearray(4)
+        scales_h = 0
+        qs = bytearray(128)
+        for ib in range(8):
+            ls = max(0, min(63, int(round(dl_raw[ib] / d)) + 32)) if d else 32
+            scales_l[ib // 2] |= (ls & 0xF) << (4 * (ib % 2))
+            scales_h |= ((ls >> 4) & 3) << (2 * ib)
+            dl = d * (ls - 32)
+            sub = blk[ib * 32:(ib + 1) * 32]
+            if dl == 0.0:
+                k = [8] * 32
+            else:
+                k = [min(range(16), key=lambda idx: abs(dl * KVALUES_IQ4NL[idx] - v))
+                     for v in sub]
+            q_off = ib * 16
+            for j in range(16):
+                qs[q_off + j] = k[j] | (k[j + 16] << 4)
+        out += struct.pack("<eH", d, scales_h) + bytes(scales_l) + bytes(qs)
+    return bytes(out)
+
+
+def iq1_s_row(vals, rng):
+    """One row of floats -> ggml IQ1_S blocks (f16 d, qs[32], qh[8] u16 per 256)."""
+    assert len(vals) % 256 == 0
+    out = bytearray()
+    for b in range(0, len(vals), 256):
+        amax = max(abs(v) for v in vals[b:b + 256])
+        d = _f16_round(amax / 16.0)
+        out += struct.pack("<e", d) + rng.randbytes(48)
+    return bytes(out)
+
+
+def iq1_m_row(vals, rng):
+    """One row of floats -> ggml IQ1_M blocks (qs[32], qh[16], scales[8] with scattered f16 d per 256)."""
+    assert len(vals) % 256 == 0
+    out = bytearray()
+    for b in range(0, len(vals), 256):
+        amax = max(abs(v) for v in vals[b:b + 256])
+        d = _f16_round(amax / 16.0)
+        sd = struct.unpack("<H", struct.pack("<e", d))[0]
+        sc = [(rng.randrange(4096) | (((sd >> (4 * k)) & 0xF) << 12)) for k in range(4)]
+        out += rng.randbytes(48) + struct.pack("<4H", *sc)
+    return bytes(out)
 
 
 def s(x):

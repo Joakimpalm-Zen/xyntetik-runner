@@ -130,3 +130,46 @@ llama.cpp.
   - A failure of the test says whether the writer moved to `c1`'s bytes.
 - `x` and `qw` are float32 bit patterns, 8 hex digits each, most significant first. The `about` field is the note
   the file was made with; it predates the decision to keep Runner's order.
+
+## Dequantizer known-answer vectors (R6.159)
+
+`ggml-b12642-dequant-kat.bin` is the outside anchor for `tests/test_quant_kat.c` across all 14 formats
+exercised by the i-quant, K-quant and legacy-quant test suites (`IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`,
+`IQ2_S`, `IQ1_S`, `IQ1_M`, `IQ4_XS`, `IQ4_NL`, `Q2_K`, `Q4_1`, `Q5_0`, `Q5_K`, `Q5_1`). Each format carries
+8 deterministic encoded blocks (112 blocks, 21,504 float32 outputs total):
+
+- block 0: zero scale (`d = +0.0`, `dmin`/`m = +0.0` where present) with non-zero payload and sign bits;
+- block 1: largest finite fp16 scale (`0x7BFF` = `65504.0`; scattered across the four top nibbles for `IQ1_M`)
+  with first and last grid/code entries and extreme sub-scales;
+- block 2: negative scale (`-1.0`) with first and last grid/code entries, high-bit boundaries and extreme signs;
+- blocks 3..6: complete sign-pattern, sub-scale, high-bit and subnormal-scale sweeps (for `IQ2_XXS`, `IQ2_XS`
+  and `IQ3_XXS`, all 128 `ksigns_iq2xs` indices `0..127`; for `IQ2_S` and `IQ3_S`, all 8 single-bit masks,
+  complements, `0x00`, `0xFF`, `0x55`, `0xAA` and strided classes; for `IQ1_S`/`IQ1_M`, both `±IQ1S_DELTA`
+  and all 8 high-3-bit grid planes; for `IQ4_NL`/`IQ4_XS`, all 16 `kvalues_iq4nl` entries and `ls - 32`
+  across `0..63`);
+- block 7: seeded pseudo-random block with valid finite fp16 scale(s).
+
+The expected float32 outputs come from unmodified `ggml/src/ggml-quants.c` at llama.cpp `b12642`
+(`5bacb7c868a2bc98682de15f447fc1ce17c9c49c`, `ggml/src/ggml-quants.c` sha256
+`1665bffa9c0ef0e692f8799523a729879960a6aa07adaa32f9efb41f7076a3da`, MIT, see NOTICE), compiled with
+`-O2 -std=gnu11 -fno-fast-math -ffp-contract=off`. No Runner code participates in generating these outputs,
+and no external binary is needed to build or run `test-quant-kat`. Runner's `dequant_row()` matches all 14
+types bit for bit (`uint32_t` equality, 0 ULP, signed zeros included) under AVX2, scalar and T3 builds.
+
+To regenerate, set `GGML_SRC` to a clean llama.cpp checkout at the pinned commit, then run from Runner:
+
+```sh
+test "$(git -C "$GGML_SRC" rev-parse HEAD)" = 5bacb7c868a2bc98682de15f447fc1ce17c9c49c
+mkdir -p .build/golden
+cc -O2 -std=gnu11 -fno-fast-math -ffp-contract=off \
+    -I"$GGML_SRC/ggml/include" -I"$GGML_SRC/ggml/src" -I"$GGML_SRC/ggml/src/ggml-cpu" \
+    tests/fixtures/quant-golden/generate-dequant-kat.c "$GGML_SRC/ggml/src/ggml-quants.c" \
+    -lm -o .build/golden/generate-dequant-kat
+.build/golden/generate-dequant-kat tests/fixtures/quant-golden/ggml-b12642-dequant-kat.bin
+```
+
+Dequantizer KAT sha256:
+
+```text
+ebf62ea1713db74282202c6de1cf813f200473525e4cccd7b6b7382d98b9e088  ggml-b12642-dequant-kat.bin
+```

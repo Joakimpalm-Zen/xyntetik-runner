@@ -656,7 +656,7 @@ class _CudaGateCopy:
     """Runs a copy of cuda-gate.sh from a scratch directory, so a box's own
     env file beside the checkout's copy is never read."""
 
-    SETTINGS = ("GATE_MODEL", "GATE_PYTHON", "RUNNER_LLAMA_CPP_BIN", "RUNNER_IQ_FIXTURES")
+    SETTINGS = ("GATE_MODEL", "GATE_PYTHON")
 
     @staticmethod
     def as_evidence(path):
@@ -711,8 +711,9 @@ class CudaGateExplainsNotRun(_CudaGateCopy, unittest.TestCase):
         out = r.stdout
         self.assertIn("env file: %s (not found)" % env_path, out)
         self.assertIn("GATE_MODEL is not set", out)
-        self.assertIn("RUNNER_LLAMA_CPP_BIN is not set", out)
-        for name in ("GATE_MODEL", "GATE_PYTHON", "RUNNER_LLAMA_CPP_BIN"):
+        self.assertNotIn("RUNNER_LLAMA_CPP_BIN", out)
+        self.assertNotIn("RUNNER_IQ_FIXTURES", out)
+        for name in ("GATE_MODEL", "GATE_PYTHON"):
             self.assertRegex(out, r"settings:.* %s unset" % name)
         self.assertRegex(out, r"shell: \S*bash")
         self.assertIn("result: not-run", out)
@@ -801,13 +802,11 @@ class CudaGateRefusesADegradedLaunch(_CudaGateCopy, unittest.TestCase):
         runner.write_text("#!/bin/sh\necho '{\"gpu\": null}'\n")
         runner.chmod(0o755)
         (base / "m.gguf").write_bytes(b"")
-        (base / "llama").mkdir()
         (base / "stand-in").mkdir()
         (base / "stand-in/pytest.py").write_text("")  # the preflight only imports it
         (base / "tmp").mkdir()
         env = {"GATE_PYTHON": PYTHON, "GATE_MODEL": (base / "m.gguf").as_posix(),
                "TMPDIR": (base / "tmp").as_posix(),
-               "RUNNER_LLAMA_CPP_BIN": (base / "llama").as_posix(),
                "PYTHONPATH": (base / "stand-in").as_posix()}
         env.update(extra)
         return env
@@ -973,64 +972,33 @@ class CudaGateRefusesADegradedLaunch(_CudaGateCopy, unittest.TestCase):
 
 
 @needs_make
-class LlamaQuantizeByName(unittest.TestCase):
-    """The CUDA gate steps that quantize fixtures run llama-quantize from
-    RUNNER_LLAMA_CPP_BIN, resolved by name. A llama.cpp Windows release
-    directory (b11748) holds llama-quantize-impl.dll beside
-    llama-quantize.exe; under C collation "-" (0x2D) sorts before "."
-    (0x2E), so a `llama-quantize*` glob's first match was the DLL and the
-    1.5.2 gate on the Windows CUDA host tried to execute it. Under a UTF-8
-    locale the exe sorted first, which is why the same step had passed.
+class NoLlamaCppInGates(unittest.TestCase):
+    """Runner stands alone: no build, test, or release gate may depend on
+    llama.cpp (R6.159 / R6.152.1). Fixtures come from Runner's own quantizer
+    or self-contained fixture generators, never llama-quantize or llama-imatrix,
+    and neither scripts/cuda-gate.sh nor docs/release-checklist.md nor
+    tests/test_iquants.py may read RUNNER_LLAMA_CPP_BIN or RUNNER_IQ_FIXTURES."""
 
-    The byte order of the two names is the absolute anchor; the helper is
-    held through `make llama-quantize-path`, which prints what the steps
-    run."""
+    GATE_TARGETS = ("test-cuda-tc-kq", "test-cuda-moe-legacy",
+                    "test-cuda-batch-identity", "test-cuda-spec-identity",
+                    "test-cuda-iquants", "test-metal-iquants")
+    FORBIDDEN = ("RUNNER_LLAMA_CPP_BIN", "RUNNER_IQ_FIXTURES",
+                 "LLAMA_QUANTIZE", "llama-quantize", "llama-imatrix")
 
-    QUANTIZE_TARGETS = ("test-cuda-tc-kq", "test-cuda-moe-legacy",
-                        "test-cuda-batch-identity", "test-cuda-spec-identity")
-
-    def resolve(self, names, bin_dir=True):
-        env = {k: v for k, v in os.environ.items() if k != "RUNNER_LLAMA_CPP_BIN"}
-        env["LC_ALL"] = "C"
-        with tempfile.TemporaryDirectory() as td:
-            d = pathlib.Path(td)
-            for n in names:
-                (d / n).write_text("#!/bin/sh\nexit 0\n")
-                (d / n).chmod(0o755)
-            if bin_dir:
-                env["RUNNER_LLAMA_CPP_BIN"] = d.as_posix()
-            p = subprocess.run(["make", "-s", "--no-print-directory", "llama-quantize-path"],
-                               cwd=ROOT, env=env, capture_output=True, text=True)
-        return p, d.as_posix()
-
-    def test_the_exe_beside_the_impl_dll_under_c_collation(self):
-        self.assertLess(b"llama-quantize-impl.dll", b"llama-quantize.exe")
-        p, d = self.resolve(["llama-quantize-impl.dll", "llama-quantize.exe"])
-        self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(p.stdout.strip(), d + "/llama-quantize.exe")
-
-    @unittest.skipIf(os.name == "nt", "NTFS keeps no mode bits: whether MSYS2 calls a bare name executable is its own")
-    def test_the_bare_name(self):
-        p, d = self.resolve(["llama-quantize"])
-        self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(p.stdout.strip(), d + "/llama-quantize")
-
-    def test_neither_name_fails_naming_the_directory_and_both_names(self):
-        p, d = self.resolve(["llama-quantize-impl.dll"])
-        self.assertNotEqual(p.returncode, 0)
-        self.assertEqual(p.stdout.strip(), "")
-        for word in (d, "llama-quantize ", "llama-quantize.exe", "RUNNER_LLAMA_CPP_BIN"):
-            self.assertIn(word, p.stderr)
-        p, _ = self.resolve([], bin_dir=False)
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("RUNNER_LLAMA_CPP_BIN is not set", p.stderr)
-
-    def test_every_quantize_step_uses_the_helper(self):
-        p = subprocess.run(["make", "-n", "--no-print-directory", *self.QUANTIZE_TARGETS],
+    def test_gate_targets_never_invoke_llama_cpp(self):
+        p = subprocess.run(["make", "-n", "--no-print-directory", *self.GATE_TARGETS],
                            cwd=ROOT, capture_output=True, text=True, check=True)
-        self.assertNotIn("llama-quantize*", p.stdout)
-        self.assertEqual(p.stdout.count("neither llama-quantize nor llama-quantize.exe"),
-                         len(self.QUANTIZE_TARGETS))
+        for token in (*self.FORBIDDEN, "not exercised"):
+            self.assertNotIn(token, p.stdout)
+
+    def test_makefile_cuda_gate_checklist_and_iquants_are_standalone(self):
+        for rel in ("Makefile", "scripts/cuda-gate.sh",
+                    "docs/release-checklist.md", "tests/test_iquants.py"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            for token in self.FORBIDDEN:
+                self.assertNotIn(token, text, f"{rel} still references {token}")
+        iq_text = (ROOT / "tests/test_iquants.py").read_text(encoding="utf-8")
+        self.assertNotIn("llama-server", iq_text)
 
 
 @needs_make

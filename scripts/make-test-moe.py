@@ -27,7 +27,7 @@ import sys
 
 from gguf_fixture import (
     s, ku, kf, ks, kb, kas, kaf, kai, kau, kab,
-    pack, ones, write_gguf, T_MXFP4)
+    pack, ones, write_gguf, T_MXFP4, T_Q4_1, T_Q5_0, q4_1_row, q5_0_row)
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else "test-moe"
 # the first argument is the output path: an option there (`--help`) used to
@@ -45,6 +45,21 @@ if str(OUT).startswith("-"):
 # exist for Q8_0 and MXFP4 experts). The dense twin is
 # scripts/make-test-model.py's flag of the same name.
 OVF = "--act-fp16-overflow" in sys.argv[2:]
+QUANT_MOE4 = None
+_extra_args = sys.argv[2:]
+_ai = 0
+while _ai < len(_extra_args):
+    if _extra_args[_ai] == "--quant-moe4":
+        if _ai + 1 >= len(_extra_args):
+            sys.exit("make-test-moe: --quant-moe4 requires a type (q4_1, q5_0)")
+        QUANT_MOE4 = _extra_args[_ai + 1].lower()
+        if QUANT_MOE4 not in ("q4_1", "q5_0"):
+            sys.exit(f"make-test-moe: --quant-moe4 unsupported type {QUANT_MOE4!r} (have: q4_1, q5_0)")
+        _ai += 2
+    elif _extra_args[_ai] == "--act-fp16-overflow":
+        _ai += 1
+    else:
+        sys.exit(f"make-test-moe: unknown option {_extra_args[_ai]!r}")
 E, HEADS, KV, FF, LAYERS = 32, 4, 2, 64, 2
 # MOE_TEST_DIMS=E,FF (R3.81): wider embedding and expert widths, heads of 64
 # (E/64 of them, 2 KV), so a Q4_0 requantization has blocks enough for the
@@ -198,31 +213,32 @@ def moe_ffn_split(i, n_expert, expert1_down):
     return tensors
 
 
-dense = list(shared)
-for i in range(LAYERS):
-    dense += dense_ffn(i)
-write_gguf(f"{OUT}.dense.gguf", dense, base_meta("llama", []))
+if QUANT_MOE4 is None:
+    dense = list(shared)
+    for i in range(LAYERS):
+        dense += dense_ffn(i)
+    write_gguf(f"{OUT}.dense.gguf", dense, base_meta("llama", []))
 
-# moe1: expert_used=1, expert 0 = dense, expert 1 = zeros
-moe1 = list(shared)
-for i in range(LAYERS):
-    moe1 += moe_ffn(i, 2, [0.0] * (FF * E))
-write_gguf(f"{OUT}.moe1.gguf", moe1,
-      base_meta("llama", [ku("llama.expert_count", 2), ku("llama.expert_used_count", 1)]))
+    # moe1: expert_used=1, expert 0 = dense, expert 1 = zeros
+    moe1 = list(shared)
+    for i in range(LAYERS):
+        moe1 += moe_ffn(i, 2, [0.0] * (FF * E))
+    write_gguf(f"{OUT}.moe1.gguf", moe1,
+          base_meta("llama", [ku("llama.expert_count", 2), ku("llama.expert_used_count", 1)]))
 
-# moe2: expert_used=2, both experts = dense
-moe2 = list(shared)
-for i in range(LAYERS):
-    moe2 += moe_ffn(i, 2, ffn[i]["down"])
-write_gguf(f"{OUT}.moe2.gguf", moe2,
-      base_meta("llama", [ku("llama.expert_count", 2), ku("llama.expert_used_count", 2)]))
+    # moe2: expert_used=2, both experts = dense
+    moe2 = list(shared)
+    for i in range(LAYERS):
+        moe2 += moe_ffn(i, 2, ffn[i]["down"])
+    write_gguf(f"{OUT}.moe2.gguf", moe2,
+          base_meta("llama", [ku("llama.expert_count", 2), ku("llama.expert_used_count", 2)]))
 
-# moe3: legacy SPLIT per-expert layout, expert_used=1, expert 0 = dense (like moe1)
-moe3 = list(shared)
-for i in range(LAYERS):
-    moe3 += moe_ffn_split(i, 2, [0.0] * (FF * E))
-write_gguf(f"{OUT}.moe3.gguf", moe3,
-      base_meta("llama", [ku("llama.expert_count", 2), ku("llama.expert_used_count", 1)]))
+    # moe3: legacy SPLIT per-expert layout, expert_used=1, expert 0 = dense (like moe1)
+    moe3 = list(shared)
+    for i in range(LAYERS):
+        moe3 += moe_ffn_split(i, 2, [0.0] * (FF * E))
+    write_gguf(f"{OUT}.moe3.gguf", moe3,
+          base_meta("llama", [ku("llama.expert_count", 2), ku("llama.expert_used_count", 1)]))
 
 # moe4: real router, distinct experts, top-2 of 4. Not dense-equivalent by
 # design — its job is to give the fused-vs-eager routing comparison something
@@ -230,6 +246,24 @@ write_gguf(f"{OUT}.moe3.gguf", moe3,
 moe4 = list(shared)
 for i in range(LAYERS):
     moe4 += moe_ffn_routed(i, 4)
+if QUANT_MOE4 is not None:
+    # Emit only the quantized moe4 fixture (used by test-cuda-moe-legacy for
+    # legacy 32-element types that Runner's own quantizer does not expose on CLI).
+    _qt, _qfn = (T_Q4_1, q4_1_row) if QUANT_MOE4 == "q4_1" else (T_Q5_0, q5_0_row)
+    _qmoe4 = []
+    for _name, _dims, _payload in moe4:
+        if (len(_dims) >= 2 and _dims[0] % 32 == 0
+                and _name != "token_embd.weight"
+                and not _name.endswith(".ffn_gate_inp.weight")):
+            _vals = struct.unpack(f"<{len(_payload) // 4}f", _payload)
+            _nrows = len(_vals) // _dims[0]
+            _qdata = b"".join(_qfn(_vals[r * _dims[0]:(r + 1) * _dims[0]]) for r in range(_nrows))
+            _qmoe4.append((_name, _dims, _qdata, _qt))
+        else:
+            _qmoe4.append((_name, _dims, _payload))
+    write_gguf(f"{OUT}.moe4-{QUANT_MOE4}.gguf", _qmoe4,
+               base_meta("llama", [ku("llama.expert_count", 4), ku("llama.expert_used_count", 2)]))
+    sys.exit(0)
 write_gguf(f"{OUT}.moe4.gguf", moe4,
       base_meta("llama", [ku("llama.expert_count", 4), ku("llama.expert_used_count", 2)]))
 
