@@ -11279,6 +11279,31 @@ static inline float gated_act(int act, float g, float u) {
     return (g / (1.0f + expf(-g))) * u;
 }
 
+// R6.164: array helper for gated FFN activations. Under RUNNER_PORTABLE_MATH
+// (where expf is an out-of-line call into the single strict pmath.o object),
+// the SiLU branch evaluates p_expf(-g) in 256-float L1 chunks through
+// p_expf_arr so prompt/decode FFN loops keep full SIMD speed with zero bit
+// movement on T3.
+static inline void gated_act_arr(int act, float *dst, const float *g, const float *u, size_t n) {
+#ifdef RUNNER_PORTABLE_MATH
+    if (act == ACT_SILU) {
+        float buf[256];
+        for (size_t i = 0; i < n; ) {
+            int m = (n - i > 256) ? 256 : (int)(n - i);
+            for (int j = 0; j < m; j++) buf[j] = -g[i + (size_t)j];
+            p_expf_arr(buf, buf, m);
+            for (int j = 0; j < m; j++) {
+                float gj = g[i + (size_t)j];
+                dst[i + (size_t)j] = gj < -80.0f ? 0.0f : (gj / (1.0f + buf[j])) * u[i + (size_t)j];
+            }
+            i += (size_t)m;
+        }
+        return;
+    }
+#endif
+    for (size_t i = 0; i < n; i++) dst[i] = gated_act(act, g[i], u[i]);
+}
+
 // Shared always-on expert. A dense FFN over the SAME normed input the router
 // saw, summed into the routed output. Qwen2-MoE scales it by sigmoid of a
 // scalar router (llama.cpp writes that sigmoid as silu(x)/x); DeepSeek has no
@@ -11300,8 +11325,7 @@ static void shexp_add(model_t *m, const layer_t *ly, const float *in,
         }
     } else {
         matvec_b(m->tp, m->shexp_g, nf, ly->w_gate_shexp, in, ne, ne, nf, NULL, n);
-        for (size_t i = 0; i < (size_t)n * nf; i++)
-            m->shexp_g[i] = gated_act(m->ffn_act, m->shexp_g[i], m->shexp_u[i]);
+        gated_act_arr(m->ffn_act, m->shexp_g, m->shexp_g, m->shexp_u, (size_t)n * nf);
     }
     matvec_b(m->tp, m->shexp_o, ne, ly->w_down_shexp, m->shexp_g, nf, nf, ne, NULL, n);
     for (int b = 0; b < n; b++) {
@@ -11366,8 +11390,7 @@ NUM_STAGE void moe_expert_act_row(const model_t *m, const layer_t *ly, int e,
     if (ly->ffn_up_exps_b)
         for (int j = 0; j < nff; j++)
             u[j] += ly->ffn_up_exps_b[(size_t)e * nff + j];
-    for (int j = 0; j < nff; j++)
-        g[j] = gated_act(m->ffn_act, g[j], u[j]);
+    gated_act_arr(m->ffn_act, g, g, u, (size_t)nff);
 }
 
 // The width the routed experts read and write: n_embd, or a LatentMoE
@@ -13234,7 +13257,7 @@ static void lffn_hact(void *ctx, int t0, int t1) {
     for (int t = t0; t < t1; t++) {
         const float *gt = J->g + (size_t)t * J->nff, *ut = J->u + (size_t)t * J->nff;
         float *ht = J->out + (size_t)t * J->nff;
-        for (int i = 0; i < J->nff; i++) ht[i] = gated_act(J->act, gt[i], ut[i]);
+        gated_act_arr(J->act, ht, gt, ut, (size_t)J->nff);
     }
 }
 static void lffn_dg(void *ctx, int t0, int t1) {
@@ -16293,93 +16316,22 @@ static void lora_res_adam_why(const char *why) {
 }
 
 // AdamW's bias correction for the device optimizer, 1 - beta^step, as a T3
-// build's powf (pmath.h's p_powf) gives it, in every build: its own copies of
-// p_powf's steps under the precise attribute (model_lora_train_init's note).
-// The CPU trainer keeps powf.
-TRAIN_BC_ATTR
-static double train_bc_ldexp2(double x, int k) {   // pm_ldexp2
-    TRAIN_BC_SCOPE
-    union { double d; uint64_t u; } v;
-    while (k > 1000) { v.d = 0x1p1000; x *= v.d; k -= 1000; }
-    while (k < -1000) { v.d = 0x1p-1000; x *= v.d; k += 1000; }
-    v.u = (uint64_t)(k + 1023) << 52;
-    return x * v.d;
-}
-TRAIN_BC_ATTR
-static double train_bc_exp_d(double x) {   // pm_exp_d
-    TRAIN_BC_SCOPE
-    if (x != x) return x;
-    if (x > 709.0) return 1.0 / 0.0;
-    if (x < -745.0) return 0.0;
-    const double ln2_hi = 6.93147180369123816490e-01;
-    const double ln2_lo = 1.90821492927058770002e-10;
-    const double inv_ln2 = 1.44269504088896338700e+00;
-    double kd = x * inv_ln2;
-    TRAIN_BC_BAR(kd);   // rounded before the half is added
-    int k = (int)(kd >= 0 ? kd + 0.5 : kd - 0.5);
-    double khi = (double)k * ln2_hi, klo = (double)k * ln2_lo;
-    TRAIN_BC_BAR(khi);
-    TRAIN_BC_BAR(klo);
-    double r = (x - khi) - klo;
-    double p = 1.0 / 6227020800.0;
-    TRAIN_BC_MADD(p, p, r, 1.0 / 479001600.0);
-    TRAIN_BC_MADD(p, p, r, 1.0 / 39916800.0);
-    TRAIN_BC_MADD(p, p, r, 1.0 / 3628800.0);
-    TRAIN_BC_MADD(p, p, r, 1.0 / 362880.0);
-    TRAIN_BC_MADD(p, p, r, 1.0 / 40320.0);
-    TRAIN_BC_MADD(p, p, r, 1.0 / 5040.0);
-    TRAIN_BC_MADD(p, p, r, 1.0 / 720.0);
-    TRAIN_BC_MADD(p, p, r, 1.0 / 120.0);
-    TRAIN_BC_MADD(p, p, r, 1.0 / 24.0);
-    TRAIN_BC_MADD(p, p, r, 1.0 / 6.0);
-    TRAIN_BC_MADD(p, p, r, 0.5);
-    TRAIN_BC_MADD(p, p, r, 1.0);
-    TRAIN_BC_MADD(p, p, r, 1.0);
-    return train_bc_ldexp2(p, k);
-}
-TRAIN_BC_ATTR
-static double train_bc_log_d(double x) {   // pm_log_d
-    TRAIN_BC_SCOPE
-    if (x != x) return x;
-    if (x <= 0.0) return x == 0.0 ? -1.0 / 0.0 : 0.0 / 0.0;
-    if (x > 1.7976931348623157e308) return x;
-    union { double d; uint64_t u; } v = { x };
-    int k = (int)((v.u >> 52) & 0x7ff) - 1023;
-    v.u = (v.u & 0x000fffffffffffffULL) | 0x3ff0000000000000ULL;
-    double mm = v.d;
-    if (mm > 1.41421356237309504880) { mm *= 0.5; k += 1; }
-    double s = (mm - 1.0) / (mm + 1.0), s2 = s * s;
-    double p = 1.0 / 25.0;
-    TRAIN_BC_MADD(p, p, s2, 1.0 / 23.0);
-    TRAIN_BC_MADD(p, p, s2, 1.0 / 21.0);
-    TRAIN_BC_MADD(p, p, s2, 1.0 / 19.0);
-    TRAIN_BC_MADD(p, p, s2, 1.0 / 17.0);
-    TRAIN_BC_MADD(p, p, s2, 1.0 / 15.0);
-    TRAIN_BC_MADD(p, p, s2, 1.0 / 13.0);
-    TRAIN_BC_MADD(p, p, s2, 1.0 / 11.0);
-    TRAIN_BC_MADD(p, p, s2, 1.0 / 9.0);
-    TRAIN_BC_MADD(p, p, s2, 1.0 / 7.0);
-    TRAIN_BC_MADD(p, p, s2, 1.0 / 5.0);
-    TRAIN_BC_MADD(p, p, s2, 1.0 / 3.0);
-    TRAIN_BC_MADD(p, p, s2, 1.0);
-    double kl = (double)k * 6.93147180559945309417e-01, sp = 2.0 * s * p;
-    TRAIN_BC_BAR(kl);
-    TRAIN_BC_BAR(sp);
-    return kl + sp;
-}
+// build's powf (pmath.h's p_powf) gives it, in every build: calls the single
+// strictly compiled pmath.o helpers (pm_exp_d / pm_log_d, R6.164), keeping
+// TRAIN_BC_ATTR/TRAIN_BC_SCOPE for the outer float ops.
 TRAIN_BC_ATTR
 float model_adam_bias_corr(float beta, int step) {   // 1.0f - p_powf(beta, (float)step)
     TRAIN_BC_SCOPE
     float y = (float)step, p;
     if (beta <= 0.0f) p = beta == 0.0f ? 0.0f : 0.0f / 0.0f;
-    else p = (float)train_bc_exp_d((double)y * train_bc_log_d((double)beta));
+    else p = (float)pm_exp_d((double)y * pm_log_d((double)beta));
     return 1.0f - p;
 }
 // R8.30: a model's rope inverse frequencies, base^(-2j/dim) for j below half
 // (rope_setup's two tables; the CPU forward reads them and the CUDA and Metal
 // back ends build theirs from them), as a T3 build's powf (pmath.h's p_powf)
-// gives them, in every build: the exponent as written and p_powf's steps, both
-// under the precise attribute. A default build had called the C library here.
+// gives them, in every build: the exponent as written and pmath.o's strict
+// pm_exp_d/pm_log_d (R6.164). A default build had called the C library here.
 // On Linux gcc vectorized the loop under -ffast-math into the library's VECTOR
 // powf, a few last bits off the scalar one, so a libc-math build's forward,
 // and with it a --train-gpu adapter, differed from a strict build's from the
@@ -16391,13 +16343,13 @@ void model_rope_inv_freq_fill(float *out, int half, float base, int dim) {
     for (int j = 0; j < half; j++) {
         float y = -2.0f * j / dim;
         if (base <= 0.0f) out[j] = base == 0.0f ? 0.0f : 0.0f / 0.0f;   // p_powf's guard
-        else out[j] = (float)train_bc_exp_d((double)y * train_bc_log_d((double)base));
+        else out[j] = (float)pm_exp_d((double)y * pm_log_d((double)base));
     }
 }
 // R22.11: the table as transformers' default rope builds it, for the family
 // whose publisher reference Runner is held to (Qwen4 text exports): the power
 // rounded to float32, then its float32 reciprocal. The power itself is the
-// strict exp and log above, rounded once to float32 (it reproduces the
+// strict exp and log in pmath.o, rounded once to float32 (it reproduces the
 // publisher's 32 values for Qwen4-35B-A3B exactly).
 TRAIN_BC_ATTR
 void model_rope_inv_freq_fill_pub(float *out, int half, float base, int dim) {
@@ -16405,16 +16357,14 @@ void model_rope_inv_freq_fill_pub(float *out, int half, float base, int dim) {
     for (int j = 0; j < half; j++) {
         float x = (float)(2 * j) / (float)dim;
         if (base <= 0.0f) { out[j] = base == 0.0f ? 0.0f : 0.0f / 0.0f; continue; }
-        float pw = (float)train_bc_exp_d((double)x * train_bc_log_d((double)base));
+        float pw = (float)pm_exp_d((double)x * pm_log_d((double)base));
         out[j] = 1.0f / pw;
     }
 }
 // the strict log itself, for the gate that holds these functions' arithmetic
 // (not only their rounded results) to a T3 build's (tests/test_train_gpu.c)
-TRAIN_BC_ATTR
 double model_strict_log_d(double x) {
-    TRAIN_BC_SCOPE
-    return train_bc_log_d(x);
+    return pm_log_d(x);
 }
 #undef TRAIN_BC_SCOPE
 #undef TRAIN_BC_ATTR
@@ -18196,8 +18146,7 @@ NUM_STAGE void layer_dense_ffn(model_t *m, const fwd_layer *c) {
     matvec_b_parts(m->tp, gu, 2, m->xb, xdim, n_embd, n);
     LORA_HOOK(LW_GATE, m->hb, nff, m->xb, xdim, n_embd, nff, n);
     LORA_HOOK(LW_UP, m->hb2, nff, m->xb, xdim, n_embd, nff, n);
-    for (size_t i = 0; i < (size_t)n * nff; i++)
-        m->hb[i] = gated_act(m->ffn_act, m->hb[i], m->hb2[i]);
+    gated_act_arr(m->ffn_act, m->hb, m->hb, m->hb2, (size_t)n * nff);
     }
     if (dbg) dbg_stat("ffn-act", l, m->hb + (size_t)(n - 1) * nff, nff);
     matvec_b(m->tp, m->xb, xdim, ly->w_down, m->hb, nff, nff, n_embd, NULL, n);

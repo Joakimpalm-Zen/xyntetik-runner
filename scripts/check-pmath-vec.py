@@ -1,41 +1,32 @@
 #!/usr/bin/env python3
-"""The loops the portable exp sits in are vectorized, by the compiler's own report (R6.86).
+"""The portable exp array loops in src/pmath.c are vectorized, by the compiler's own report (R6.86 / R6.164).
 
-Usage: check-pmath-vec.py --cc CC --source src/model.c -- <the compile command's arguments>
+Usage: check-pmath-vec.py --cc CC --source src/pmath.c -- <PMATH_CFLAGS compile arguments>
 
-It compiles the source once with the compiler's vectorization remarks on (the loops it reads may sit in a header
-the source includes: each one names its file):
-  - clang: -Rpass=loop-vectorize and -Rpass-missed=loop-vectorize;
-  - gcc: -fopt-info-vec-optimized and -fopt-info-vec-missed.
-Each REQUIRED loop in LOOPS must have at least one "vectorized" remark at its line; a reported one is printed
-with what the compiler said and decides nothing. The lines are found by their text in
-the source, so an edit that moves them moves the check along; an edit that changes their text fails it, saying
-which one is gone. A loop the compiler copied into several callers is reported once for each; one vectorized copy
-is enough, and every remark at those lines is printed for the record.
-
-The arguments must be a portable build of the engine's default flags (-ffast-math and -DRUNNER_PORTABLE_MATH):
-make test-pmath-vec gives them. Under strict float (T3=1) the softmax's sum stays in order, which no vector loop
-does, so the check says why and passes without reading anything.
-
-Until R6.86 p_expf called pm_exp_d, whose early returns and pm_ldexp2's loops kept the softmax scalar: on Windows
-the portable build was 8 to 15% slower on a prompt than the default (R6.85). A compiler's word is not a timing:
-make bench-pmath-loops times the same loops.
+Since R6.164, portable math lives in ONE strictly compiled object (src/pmath.c,
+built with -fno-fast-math -ffp-contract=off -fno-trapping-math
+-DRUNNER_PMATH_STRICT_BODIES), and src/softmax.h calls p_expf_sub_arr(). This
+check verifies both that:
+  1. src/softmax.h still delegates its portable exp loops to p_expf_sub_arr();
+  2. compiling src/pmath.c with PMATH_CFLAGS vectorizes both p_expf_arr() and
+     p_expf_sub_arr() (by clang's -Rpass=loop-vectorize or gcc's
+     -fopt-info-vec-optimized).
 """
 import re
 import subprocess
 import sys
 
-# (what it is, its file, the loop's text as it stands on one line there, how many times it appears, required)
-# The softmax's exp loop is the one the portable exp kept scalar (R6.85, R6.86): required. In a portable build it is
-# a loop of its own, the sum after it kept in order (src/softmax.h). The SwiGLU loop is
-# reported: its body is gated_act's switch, whose GELU branches call tanhf and erff, and Apple clang keeps it scalar
-# in the default build and in a portable one alike (it does not unswitch the switch), so it says nothing about the
-# exp; on Windows gcc vectorized it in a portable build already on main (R6.85's compiler reports).
+SOFTMAX_CALL = ("src/softmax.h", "p_expf_sub_arr(x, x, mx, n);", 2)
+
 LOOPS = [
-    ("the attention softmax's exp loop (softmax_sink, softmax)", "src/softmax.h",
-     "for (int i = 0; i < n; i++) x[i] = expf(x[i] - mx);", 2, True),
-    ("the prompt FFN's SwiGLU (lffn_hact)", "src/model.c",
-     "for (int i = 0; i < J->nff; i++) ht[i] = gated_act(J->act, gt[i], ut[i]);", 1, False),
+    ("p_expf_arr in-place loop", "src/pmath.c",
+     "for (int i = 0; i < n; i++) p[i] = p_expf_body(p[i]);", 1, True),
+    ("p_expf_arr out-of-place loop", "src/pmath.c",
+     "for (int i = 0; i < n; i++) dst[i] = p_expf_body(src[i]);", 1, True),
+    ("p_expf_sub_arr in-place loop (softmax, softmax_sink)", "src/pmath.c",
+     "for (int i = 0; i < n; i++) p[i] = p_expf_body(p[i] - bias);", 1, True),
+    ("p_expf_sub_arr out-of-place loop", "src/pmath.c",
+     "for (int i = 0; i < n; i++) dst[i] = p_expf_body(src[i] - bias);", 1, True),
 ]
 
 
@@ -55,14 +46,23 @@ def main(argv):
     i = argv.index("--")
     opts, args = argv[:i], argv[i + 1:]
     cc = opts[opts.index("--cc") + 1]
-    source = opts[opts.index("--source") + 1]
-    if "-DRUNNER_PORTABLE_MATH" not in args:
-        print("FAIL: not a portable build: the arguments must carry -DRUNNER_PORTABLE_MATH (make test-pmath-vec)")
+    if "-DRUNNER_PMATH_STRICT_BODIES" not in args:
+        print("FAIL: arguments must carry -DRUNNER_PMATH_STRICT_BODIES (PMATH_CFLAGS)")
         return 1
-    if "-ffast-math" not in args or "-fno-fast-math" in args:
-        print("test-pmath-vec: not run: strict float flags (T3=1) keep the softmax's sum in order, which a vector "
-              "loop does not; this check reads the default flags")
-        return 0
+    if "-ffast-math" in args:
+        print("FAIL: src/pmath.c must never be compiled with -ffast-math")
+        return 1
+    if "-fno-fast-math" not in args or "-ffp-contract=off" not in args:
+        print("FAIL: src/pmath.c must be compiled with -fno-fast-math -ffp-contract=off")
+        return 1
+
+    sm_path, sm_text, sm_count = SOFTMAX_CALL
+    sm_lines = [n for n, ln in enumerate(open(sm_path, encoding="utf-8").read().splitlines(), 1)
+                if ln.strip() == sm_text]
+    if len(sm_lines) != sm_count:
+        print("FAIL: %s: expected %d calls to %s, found %d" % (sm_path, sm_count, sm_text, len(sm_lines)))
+        return 1
+
     fam = family(cc)
     if fam is None:
         print("FAIL: %s is neither clang nor gcc; the check reads only their remarks" % cc)
@@ -102,12 +102,11 @@ def main(argv):
             if required and not ok:
                 bad.append("%s at %s:%d" % (what, path, n))
     if bad:
-        print("FAIL: in a portable build these loops are not vectorized, so the portable exp costs a prompt its "
-              "vector loop (R6.86):")
+        print("FAIL: these strict pmath array loops are not vectorized:")
         for b in bad:
             print("  " + b)
         return 1
-    print("pmath-vec: ok (%s): every required loop is vectorized in a portable build of the default flags" % fam)
+    print("pmath-vec: ok (%s): every strict pmath exp array loop is vectorized (and src/softmax.h calls p_expf_sub_arr)" % fam)
     return 0
 
 

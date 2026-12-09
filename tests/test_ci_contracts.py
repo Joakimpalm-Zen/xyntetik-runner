@@ -1247,6 +1247,37 @@ class ExternalAnchorContracts(unittest.TestCase):
         self.assertIn("16340f21080120af2674056f81fec73bb44aecf722fac6e2dd1cbbd5fa82b905", doc)
 
 
+class PmathOneCopyContract(unittest.TestCase):
+    """R6.164: portable math lives in ONE strictly compiled object (src/pmath.c);
+    fast-math files see declarations only and requesting bodies under __FAST_MATH__
+    is a compile-time error."""
+
+    def test_makefile_wires_strict_pmath_object_and_gates_into_make_test(self):
+        make = (ROOT / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("PMATH_OBJ = $(OBJDIR)/pmath.o", make)
+        self.assertIn("-fno-fast-math -ffp-contract=off", make.split("PMATH_CFLAGS =", 1)[1].splitlines()[0])
+        self.assertIn("-DRUNNER_PMATH_STRICT_BODIES", make.split("PMATH_CFLAGS =", 1)[1].splitlines()[0])
+        self.assertIn("test-pmath-one-copy", make)
+        self.assertIn("$(TEST_PMATH_GATE)", make)
+        self.assertIn("scripts/check-pmath-one-copy.py", make)
+
+    def test_pmath_header_refuses_strict_bodies_under_fast_math(self):
+        import shutil
+        import tempfile
+        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        self.assertIsNotNone(cc, "no C compiler found on PATH")
+        with tempfile.TemporaryDirectory() as td:
+            out_o = pathlib.Path(td) / "probe.o"
+            p = subprocess.run(
+                [cc, "-O3", "-ffast-math", "-DRUNNER_PMATH_STRICT_BODIES",
+                 "-I", str(ROOT / "src"), "-x", "c", "-c", "-", "-o", str(out_o)],
+                input='#include "pmath.h"\nint r6164_probe(void){return 0;}\n',
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(p.returncode, 0, "pmath.h must reject -ffast-math + RUNNER_PMATH_STRICT_BODIES")
+            self.assertIn("strict pmath bodies", p.stderr)
+
+
 class BuildStamp(unittest.TestCase):
     """R6.67: a binary states the commit it was built from. The stamp was
     given to provenance.o alone, so the binaries made from $(SRC) in one
