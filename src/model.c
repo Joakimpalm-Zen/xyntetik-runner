@@ -9055,11 +9055,13 @@ static void route_device_init(void) {
 }
 
 static void route_collect(const model_t *m, route_facts *r) {
-    pthread_once(&route_device_once, route_device_init);
-    const char *device = route_device_name;
+    // R4.48.70: the device is probed only for a model on it. Off the device
+    // the field was always empty, so no route text or hash moves; what moves is
+    // that a --gpu off run no longer loads the driver to fill a field it drops.
     const bool on_gpu = model_uses_gpu(m);
+    if (on_gpu) pthread_once(&route_device_once, route_device_init);
     r->backend = route_backend(m);
-    snprintf(r->device, sizeof r->device, "%s", on_gpu ? device : "");
+    snprintf(r->device, sizeof r->device, "%s", on_gpu ? route_device_name : "");
     r->gpu_layers = model_gpu_layer_count(m);
     r->n_layer = model_layer_count(m);
     r->moe_layers = r->moe_host = 0;

@@ -4900,6 +4900,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_coverage_inventory.py \
     tests/test_cpu_cuda_margin.py \
     tests/test_cpu_i8_prefill.py \
+    tests/test_cpu_run_no_driver.py \
     tests/test_cuda_act_probe.py \
     tests/test_cuda_buffer_lifetime.py \
     tests/test_cuda_fit_full_offload.py \

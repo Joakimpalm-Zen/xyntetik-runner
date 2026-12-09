@@ -845,13 +845,22 @@ static bool metal_ensure_batch(gpu_t *g, model_t *m, int n) {
 // A device that exists is not a backend that works: --caps compiles the shader
 // library as gpu_init does, so a failing library reports Metal unusable instead
 // of a run that falls back to the CPU (tests/test_metal_shaders.m gates it).
+// R4.48.70: every Metal device creation goes through here and is counted; a
+// --gpu off run must create none (gpu_driver_load_attempts).
+static _Atomic unsigned long g_driver_loads;
+static id<MTLDevice> metal_device_create(void) {
+    g_driver_loads++;
+    return MTLCreateSystemDefaultDevice();
+}
+unsigned long gpu_driver_load_attempts(void) { return g_driver_loads; }
+
 // Every exported function that reaches Objective-C drains its own autorelease
 // pool: callers are plain C threads with none, and each load leaked ~113 MB in
 // the driver without it. Nothing pool-dependent outlives a return
 // (tests/test_metal_memory.py).
 bool gpu_available(char *name, int cap) {
     @autoreleasepool {
-    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    id<MTLDevice> dev = metal_device_create();
     if (!dev) {
         fprintf(stderr, "gpu: no Metal device is available — using CPU\n");
         return false;
@@ -905,7 +914,7 @@ const char *gpu_compute_capability(void) { return NULL; }   // a CUDA notion
 
 bool gpu_max_working_set(size_t *bytes) {
     @autoreleasepool {
-    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    id<MTLDevice> dev = metal_device_create();
     if (!dev) return false;
     uint64_t ws = dev.recommendedMaxWorkingSetSize;
     [dev release];
@@ -2484,7 +2493,7 @@ static bool metal_admit(model_t *m) {
 // nothing is left allocated; on success the library is the caller's.
 static gpu_t *metal_open(id<MTLLibrary> *lib_out) {
     id<MTLDevice> dev = metal_init_injected("device")
-                      ? nil : MTLCreateSystemDefaultDevice();
+                      ? nil : metal_device_create();
     if (!dev) {
         fprintf(stderr, "gpu: no Metal device is available — using CPU\n");
         return NULL;
@@ -4176,7 +4185,7 @@ void gpu_free(model_t *m) {
     // it would the machine-wide driver figure (codex's third read of PR G).
     if (getenv("RUNNER_TEST_METAL_HELD_AFTER_FREE")) {
         @autoreleasepool {
-            id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+            id<MTLDevice> dev = metal_device_create();
             fprintf(stderr, "test: the Metal device holds %llu bytes after the model is freed\n",
                     (unsigned long long)(dev ? dev.currentAllocatedSize : 0));
             [dev release];

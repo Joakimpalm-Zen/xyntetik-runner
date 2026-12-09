@@ -10044,7 +10044,15 @@ static void warn_retired_switches(void) {
     }
 }
 
+// R4.48.70, a test seam: RUNNER_TEST_DRIVER_LOADS=1 prints, at exit, how
+// often this process tried to load the GPU driver, so a test can hold a
+// --gpu off run at zero on any host, one without a driver included.
+static void report_driver_loads(void) {
+    fprintf(stderr, "test: driver load attempts %lu\n", gpu_driver_load_attempts());
+}
+
 int main(int argc, char **argv) {
+    if (getenv("RUNNER_TEST_DRIVER_LOADS")) atexit(report_driver_loads);
     // before anything reads argv or the environment: on Windows both arrive
     // in the ANSI code page unless the manifest made that UTF-8 (compat.h)
     plat_utf8_startup(&argc, &argv);

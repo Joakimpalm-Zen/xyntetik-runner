@@ -200,7 +200,11 @@ static void *sym2(const char *name) {
 // table cu.lib guards, so a second engine initialising at that moment saw
 // "loaded" and could call a NULL cu.Init; and a later call answered true even
 // when the first had found a required symbol missing.
+static _Atomic unsigned long g_driver_loads;   // R4.48.70
+unsigned long gpu_driver_load_attempts(void) { return g_driver_loads; }
+
 static bool cu_load_now(void) {
+    g_driver_loads++;   // the attempt counts, whether or not the library is there
     cu.lib = dl_open();
     if (!cu.lib) return false;
     cu.Init              = dl_sym(cu.lib, "cuInit");
