@@ -504,7 +504,9 @@ static bool replay_check_compat(const train_record_host *host, const train_recor
     if (sig == 1 && o->trust_key)
         return !replay_fail(rc, "signature", "signed record (--trust-key)", "unsigned");
     const char *det = jv_str(jv_get(rec, "determinism"), "");
-    if (jv_get(rec, "products") || strcmp(det, "gpu-within-tolerance") == 0)
+    jv *products = jv_get(rec, "products");
+    if ((products && strcmp(jv_str(jv_get(products, "device"), ""), "cpu") != 0)
+            || strcmp(det, "gpu-within-tolerance") == 0)
         return !replay_fail(rc, "determinism", "cpu-t3-exact or cpu-same-binary", "gpu-within-tolerance");
     if (strcmp(det, "cpu-t3-exact") != 0 && strcmp(det, "cpu-same-binary") != 0)
         return !replay_fail(rc, "determinism", "cpu-t3-exact or cpu-same-binary", det);
