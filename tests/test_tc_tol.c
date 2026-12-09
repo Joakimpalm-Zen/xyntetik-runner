@@ -561,7 +561,7 @@ int main(int argc, char **argv) {
     double frac_of_range = range > 0 ? impl / range : DBL_MAX;
     if (ctrl->available) {
         double floor_ = mean_abs_diff(ctrl, ref, n_vocab);
-        printf("  scalar-b16 vs scalar-b64 : mean|dlogit| %.6f   "
+        printf("  scalar-b16 vs scalar-b64 : mean|dlogit| %.3g   "
                "(fp32 reassociation floor; context, not the gate)\n", floor_);
     }
 
@@ -570,11 +570,13 @@ int main(int argc, char **argv) {
     top1_stats(ref, tc, n_vocab, &n_diff, &worst);
     double flip_frac = (double)n_diff / STEPS;
 
-    printf("  tc-b64     vs scalar-b64 : mean|dlogit| %.6f = %.5f of mean "
-           "logit range %.2f (limit %.3f)\n", impl, frac_of_range, range,
+    // %.3g, not fixed decimals: a clean run's fraction is ~6e-05, which %.5f
+    // printed as 0.00006 (one digit), too coarse to compare runs by (R6.157)
+    printf("  tc-b64     vs scalar-b64 : mean|dlogit| %.3g = %.3g of mean "
+           "logit range %.3g (limit %.3g)\n", impl, frac_of_range, range,
            TC_DEV_FRAC);
     printf("  tc-b64     vs scalar-b64 : top1 diff %d/%d (%.1f%%, limit "
-           "%.0f%%), worst margin %.4f of range (limit %.3f)\n",
+           "%.0f%%), worst margin %.3g of range (limit %.3g)\n",
            n_diff, STEPS, 100.0 * flip_frac, 100.0 * DISAGREE_MAX,
            worst, TIE_FRAC);
 
