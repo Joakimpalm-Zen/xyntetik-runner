@@ -4584,6 +4584,7 @@ test-gates-core: test-head-pool test-python-deps test-sample-nan test-pe-buildid
 	RUNNER_METAL_MVG=0 ./$(TEST_MV_TOL) test-q4k.gguf --kernel k_mvf_q4_K --require-abs
 	./$(TEST_MV_TOL) test-q6k.gguf --kernel k_mvg_q6_K --require-abs
 	RUNNER_METAL_MVG=0 ./$(TEST_MV_TOL) test-q4k.gguf --batch 2 --kernel k_mvfc_q4_K --require-abs
+	$(PYTHON) -m pytest -q tests/test_metal_twin_refuse.py
 	./$(TEST_ATTN_TOL) test-q4k.gguf --arm coop --require-abs
 	./$(TEST_ATTN_TOL) test-q4k.gguf --arm coop q8 --require-abs
 	./$(TEST_ATTN_TOL) test-q4k.gguf --arm chunk --require-abs
@@ -5169,6 +5170,7 @@ ROOT_PYTEST_TESTS = \
 #   tests/test_inkling2_decode_core.py test-cuda-ink2-decode-core (a CUDA host's, scripts/cuda-gate.sh)
 #   tests/test_inkling2_dense_group.py test-cuda-ink2-dense-group (a CUDA host's, scripts/cuda-gate.sh)
 #   tests/test_inkling2_prompt_core.py test-cuda-ink2-prompt-core (a CUDA host's, scripts/cuda-gate.sh)
+#   tests/test_metal_twin_refuse.py test-gates-core (needs test-mv-tol; skips off Darwin)
 #   tests/test_moe.py            test-moe / test-cuda-gated
 #   tests/test_prune_experts.py  test-prune-experts
 #   tests/test_weight_io_bench.py test-weight-io-bench
@@ -5178,6 +5180,7 @@ ROOT_PYTEST_EXCLUDE = \
     tests/test_inkling2_decode_core.py \
     tests/test_inkling2_dense_group.py \
     tests/test_inkling2_prompt_core.py \
+    tests/test_metal_twin_refuse.py \
     tests/test_moe.py \
     tests/test_prune_experts.py \
     tests/test_weight_io_bench.py

@@ -1106,6 +1106,15 @@ static void metal_twin_refused(int tw, int n_in, int n_out, const char *where) {
             tw_name[tw], tw_base[tw], n_in, n_out, where, tw_base[tw]);
 }
 
+// The synthetic probe's verdict line: a differing bit, or a probe that could
+// not run (said as such); either refuses the twin and counts.
+static void metal_twin_not_admitted(int tw, int n_in, int n_out, const char *norun) {
+    if (!norun) { metal_twin_refused(tw, n_in, n_out, "the load's synthetic probe"); return; }
+    g_twin_refusals++;
+    fprintf(stderr, "gpu: %s could not be probed at %d x %d (the load's synthetic probe: %s); "
+            "it is refused, and %s serves instead\n", tw_name[tw], n_in, n_out, norun, tw_base[tw]);
+}
+
 // Where a block's fp16 scales sit, by type: Q8_0 d; Q6_K d; Q4_K d and dmin.
 // Returns how many (0: not a twin's type); *bsz is the block's bytes, *bel its
 // elements.
@@ -1161,6 +1170,7 @@ static bool metal_mv2_self_test_run(id<MTLDevice> dev, id<MTLComputePipelineStat
     static const int shp[][2] = { { 2048, 37 }, { 8192, 21 } };
     bool ok = true;
     int fail_in = 0, fail_out = 0;
+    const char *norun = NULL;   // why the probe could not run, if it could not
     id<MTLCommandQueue> q = [dev newCommandQueue];
     for (size_t si = 0; ok && si < sizeof shp / sizeof *shp; si++) {
         int n_in = shp[si][0], n_out = shp[si][1];
@@ -1168,7 +1178,7 @@ static bool metal_mv2_self_test_run(id<MTLDevice> dev, id<MTLComputePipelineStat
         size_t rb = (size_t)n_in / 256 * 210, wbytes = rb * n_out;
         uint8_t *wh = malloc(wbytes);
         float *xh = malloc(sizeof(float) * n_in);
-        if (!wh || !xh) { free(wh); free(xh); ok = false; break; }
+        if (!wh || !xh) { free(wh); free(xh); ok = false; norun = "a probe buffer could not be allocated"; break; }
         uint32_t r = 2463534242u;
         for (size_t i = 0; i < wbytes; i++) { r ^= r << 13; r ^= r >> 17; r ^= r << 5; wh[i] = (uint8_t)r; }
         for (size_t blk = 0; blk < wbytes / 210; blk++) {   // finite fp16 d, as a real block has
@@ -1182,7 +1192,7 @@ static bool metal_mv2_self_test_run(id<MTLDevice> dev, id<MTLComputePipelineStat
         id<MTLBuffer> y2 = [dev newBufferWithLength:sizeof(float) * n_out options:MTLResourceStorageModeShared];
         id<MTLBuffer> bb = [dev newBufferWithLength:sizeof(float) * n_out options:MTLResourceStorageModeShared];
         free(wh); free(xh);
-        if (!wbuf || !xb || !y1 || !y2 || !bb) ok = false;
+        if (!wbuf || !xb || !y1 || !y2 || !bb) { ok = false; norun = "a probe buffer could not be allocated"; }
         if (ok) {
             metal_twin_sentinel(y1, (size_t)n_out, 0x7fc00001u);
             metal_twin_sentinel(y2, (size_t)n_out, 0x7fc00002u);
@@ -1199,13 +1209,13 @@ static bool metal_mv2_self_test_run(id<MTLDevice> dev, id<MTLComputePipelineStat
                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
             [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
-            ok = cb.status == MTLCommandBufferStatusCompleted &&
-                 memcmp(y1.contents, y2.contents, sizeof(float) * n_out) == 0;
+            if (cb.status != MTLCommandBufferStatusCompleted) norun = "the probe's command buffer did not complete";
+            ok = !norun && memcmp(y1.contents, y2.contents, sizeof(float) * n_out) == 0;
         }
         [wbuf release]; [xb release]; [y1 release]; [y2 release]; [bb release];
     }
     [q release];
-    if (!ok) metal_twin_refused(TW_MV2_Q6K, fail_in, fail_out, "the load's synthetic probe");
+    if (!ok) metal_twin_not_admitted(TW_MV2_Q6K, fail_in, fail_out, norun);
     return ok;
 }
 
@@ -1229,6 +1239,7 @@ static bool metal_mvc_self_test_run(id<MTLDevice> dev, id<MTLComputePipelineStat
     static const int shp[][2] = { { 2048, 37 }, { 4096, 21 } };
     bool ok = true;
     int fail_in = 0, fail_out = 0;
+    const char *norun = NULL;   // why the probe could not run, if it could not
     id<MTLCommandQueue> q = [dev newCommandQueue];
     for (size_t sj = 0; ok && sj < 2 * (sizeof shp / sizeof *shp); sj++) {
         size_t si = sj / 2;
@@ -1237,7 +1248,7 @@ static bool metal_mvc_self_test_run(id<MTLDevice> dev, id<MTLComputePipelineStat
         size_t rb = (size_t)n_in / bel * bsz, wbytes = rb * n_out;
         uint8_t *wh = malloc(wbytes);
         float *xh = malloc(sizeof(float) * n_in * NC);
-        if (!wh || !xh) { free(wh); free(xh); ok = false; break; }
+        if (!wh || !xh) { free(wh); free(xh); ok = false; norun = "a probe buffer could not be allocated"; break; }
         uint32_t r = 2463534242u + (uint32_t)type;
         for (size_t i = 0; i < wbytes; i++) { r ^= r << 13; r ^= r >> 17; r ^= r << 5; wh[i] = (uint8_t)r; }
         for (size_t blk = 0; blk < wbytes / bsz; blk++)   // finite fp16 scales, as a real block has
@@ -1258,7 +1269,7 @@ static bool metal_mvc_self_test_run(id<MTLDevice> dev, id<MTLComputePipelineStat
         id<MTLBuffer> y2 = [dev newBufferWithLength:sizeof(float) * n_out * NC options:MTLResourceStorageModeShared];
         id<MTLBuffer> bb = [dev newBufferWithLength:sizeof(float) * n_out options:MTLResourceStorageModeShared];
         free(wh); free(xh);
-        if (!wbuf || !xb || !y1 || !y2 || !bb) ok = false;
+        if (!wbuf || !xb || !y1 || !y2 || !bb) { ok = false; norun = "a probe buffer could not be allocated"; }
         if (ok) {
             float *bh = bb.contents;
             for (int i = 0; i < n_out; i++) { r ^= r << 13; r ^= r >> 17; r ^= r << 5; bh[i] = (float)(int)(r % 2001 - 1000) / 499.0f; }
@@ -1286,13 +1297,13 @@ static bool metal_mvc_self_test_run(id<MTLDevice> dev, id<MTLComputePipelineStat
             [e dispatchThreadgroups:MTLSizeMake((n_out + tg_rows - 1) / tg_rows, (NC + 7) / 8, 1)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
-            ok = cb.status == MTLCommandBufferStatusCompleted &&
-                 memcmp(y1.contents, y2.contents, sizeof(float) * n_out * NC) == 0;
+            if (cb.status != MTLCommandBufferStatusCompleted) norun = "the probe's command buffer did not complete";
+            ok = !norun && memcmp(y1.contents, y2.contents, sizeof(float) * n_out * NC) == 0;
         }
         [wbuf release]; [xb release]; [y1 release]; [y2 release]; [bb release];
     }
     [q release];
-    if (!ok) metal_twin_refused(tw, fail_in, fail_out, "the load's synthetic probe");
+    if (!ok) metal_twin_not_admitted(tw, fail_in, fail_out, norun);
     return ok;
 }
 
@@ -2096,8 +2107,11 @@ static bool metal_wrap_check(gpu_t *g, model_t *m, uint64_t wlen) {
 // row; the twins have one runtime column loop, so no other width takes a
 // different path. k_mv2_q6_K serves one column and is probed at one. Bias off
 // and on. Any differing bit, or a row either kernel leaves unwritten, refuses
-// the twin for this load. A verdict is kept per (twin, shape) for the process,
-// so the slots of a multi-slot server, which load the same file, probe once.
+// the twin for this load; so does a probe that cannot run (its own line), and a
+// base kernel whose column walk does not give one column, dispatched alone,
+// that column's bits at this shape. A verdict is kept per (twin, shape) for the
+// process, so the slots of a multi-slot server, which load the same file,
+// probe once; a tensor not on the device gives no verdict.
 static int metal_col_tile(void);
 static pthread_mutex_t g_twp_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct { int tw, n_in, n_out; bool ok; } g_twp[256];
@@ -2110,37 +2124,42 @@ static int metal_twp_find(int tw, int n_in, int n_out) {   // -1 unknown, else 0
     return -1;
 }
 
-// true: the twin gave the base kernel's bits (or the tensor is not on the
-// device, so the twin cannot serve it); false: refused, or the probe could not
-// run, which refuses too.
-static bool metal_twin_probe_one(gpu_t *g, id<MTLComputePipelineState> p1, int rows1,
-                                 id<MTLComputePipelineState> pc, int rowsc, int nc, int tile,
-                                 const gguf_tensor *t, int n_in, int n_out) {
+// The probe's outcome for one tensor. TWP_SKIP is no verdict: the tensor is
+// not on the device (a split leaves it on the host), so nothing is cached and
+// the next tensor of the shape is tried.
+enum { TWP_OK, TWP_DIFF, TWP_WALK, TWP_NORUN, TWP_SKIP };
+
+static int metal_twin_probe_one(gpu_t *g, id<MTLComputePipelineState> p1, int rows1,
+                                id<MTLComputePipelineState> pc, int rowsc, int nc, int tile,
+                                const gguf_tensor *t, int n_in, int n_out, const char **why) {
     uint64_t within = 0;
     id<MTLBuffer> wb = metal_wbuf_for(g, (uint64_t)(uintptr_t)t->data, t->nbytes, &within);
-    if (!wb) return true;
+    if (!wb) return TWP_SKIP;
     id<MTLDevice> dev = g->dev;
     size_t nx = (size_t)n_in * nc, ny = (size_t)n_out * nc;
     id<MTLBuffer> xb = [dev newBufferWithLength:sizeof(float) * nx options:MTLResourceStorageModeShared];
     id<MTLBuffer> y1 = [dev newBufferWithLength:sizeof(float) * ny options:MTLResourceStorageModeShared];
     id<MTLBuffer> y2 = [dev newBufferWithLength:sizeof(float) * ny options:MTLResourceStorageModeShared];
+    id<MTLBuffer> y3 = [dev newBufferWithLength:sizeof(float) * (size_t)n_out options:MTLResourceStorageModeShared];
     id<MTLBuffer> bb = [dev newBufferWithLength:sizeof(float) * n_out options:MTLResourceStorageModeShared];
-    bool ok = xb && y1 && y2 && bb;
-    if (ok) {
+    int res = TWP_OK;
+    if (!xb || !y1 || !y2 || !y3 || !bb) { res = TWP_NORUN; *why = "a probe buffer could not be allocated"; }
+    if (res == TWP_OK) {
         uint32_t r = 2463534242u ^ (uint32_t)n_in ^ ((uint32_t)n_out << 7);
         float *xh = xb.contents, *bh = bb.contents;
         for (size_t i = 0; i < nx; i++) { r ^= r << 13; r ^= r >> 17; r ^= r << 5; xh[i] = (float)(int)(r % 2001 - 1000) / 997.0f; }
         for (int i = 0; i < n_out; i++) { r ^= r << 13; r ^= r >> 17; r ^= r << 5; bh[i] = (float)(int)(r % 2001 - 1000) / 499.0f; }
     }
-    for (int has_bias = 0; ok && has_bias < 2; has_bias++) {
+    // the solo column: the last, which sits in the second tile wherever nc > 1
+    int cs = nc - 1;
+    for (int has_bias = 0; res == TWP_OK && has_bias < 2; has_bias++) {
         metal_twin_sentinel(y1, ny, 0x7fc00001u);
         metal_twin_sentinel(y2, ny, 0x7fc00002u);
+        metal_twin_sentinel(y3, (size_t)n_out, 0x7fc00003u);
         id<MTLCommandBuffer> cb = [g->queue commandBuffer];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-        // the base kernel walking the same columns in the same tiles: exactly
-        // what serves when the twin is refused (enc_mv_n), each column the
-        // one-column bits (test-batch-identity; the synthetic probe above
-        // compares against single-column dispatches)
+        // (1) the base kernel walking the same columns in the same tiles:
+        // exactly what serves when the twin is refused (enc_mv_n)
         mv_args a = { n_in, n_out, within, has_bias, nc, n_in, n_out, tile };
         [e setComputePipelineState:p1];
         [e setBuffer:wb offset:0 atIndex:0]; [e setBuffer:xb offset:0 atIndex:1];
@@ -2148,6 +2167,14 @@ static bool metal_twin_probe_one(gpu_t *g, id<MTLComputePipelineState> p1, int r
         [e setBuffer:bb offset:0 atIndex:4];
         [e dispatchThreadgroups:MTLSizeMake((n_out + 4 * rows1 - 1) / (4 * rows1), (nc + tile - 1) / tile, 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        // (2) the base kernel on column cs alone: the walk must give that
+        // column the one-column bits at this shape too, not only on fixtures
+        mv_args a1 = { n_in, n_out, within, has_bias, 1, n_in, n_out, 1 };
+        [e setBuffer:xb offset:sizeof(float) * (size_t)n_in * cs atIndex:1];
+        [e setBuffer:y3 offset:0 atIndex:2]; [e setBytes:&a1 length:sizeof a1 atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((n_out + 4 * rows1 - 1) / (4 * rows1), 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        // (3) the twin over the same columns
         [e setComputePipelineState:pc];
         [e setBuffer:wb offset:0 atIndex:0]; [e setBuffer:xb offset:0 atIndex:1];
         [e setBuffer:y2 offset:0 atIndex:2]; [e setBytes:&a length:sizeof a atIndex:3];
@@ -2155,11 +2182,17 @@ static bool metal_twin_probe_one(gpu_t *g, id<MTLComputePipelineState> p1, int r
         [e dispatchThreadgroups:MTLSizeMake((n_out + 4 * rowsc - 1) / (4 * rowsc), (nc + tile - 1) / tile, 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
-        ok = cb.status == MTLCommandBufferStatusCompleted &&
-             memcmp(y1.contents, y2.contents, sizeof(float) * ny) == 0;
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            res = TWP_NORUN; *why = "the probe's command buffer did not complete";
+        } else if (memcmp((const float *)y1.contents + (size_t)n_out * cs, y3.contents,
+                          sizeof(float) * (size_t)n_out)) {
+            res = TWP_WALK;
+        } else if (memcmp(y1.contents, y2.contents, sizeof(float) * ny)) {
+            res = TWP_DIFF;
+        }
     }
-    [xb release]; [y1 release]; [y2 release]; [bb release];
-    return ok;
+    [xb release]; [y1 release]; [y2 release]; [y3 release]; [bb release];
+    return res;
 }
 
 static void metal_twin_shape_probe(gpu_t *g, model_t *m) {
@@ -2172,6 +2205,10 @@ static void metal_twin_shape_probe(gpu_t *g, model_t *m) {
         [TW_MVC_Q6K]  = { &g->p_mvc[T_Q6_K],  g->p_mv[T_Q6_K],  T_Q6_K, 1, 1, tile + 1, tile },
         [TW_MV2_Q6K]  = { &g->p_mv2[T_Q6_K],  g->p_mv[T_Q6_K],  T_Q6_K, 1, 2, 1, 1 },
     };
+    // RUNNER_TEST_TWIN_REFUSE=<twin>: that twin's next unprobed shape is
+    // refused without a probe, so the refusal path (one line, the count, the
+    // base kernel's bits) can be run on a device where every twin passes
+    const char *force = getenv("RUNNER_TEST_TWIN_REFUSE");
     struct timespec ts0, ts1;
     clock_gettime(CLOCK_MONOTONIC, &ts0);
     int probed = 0;
@@ -2190,19 +2227,38 @@ static void metal_twin_shape_probe(gpu_t *g, model_t *m) {
             pthread_mutex_lock(&g_twp_mu);
             int v = metal_twp_find(k, n_in, n_out);
             if (v < 0) {
-                v = metal_twin_probe_one(g, tw[k].p1, tw[k].rows1, *tw[k].pc, tw[k].rowsc,
-                                         tw[k].nc, tw[k].tile, t, n_in, n_out);
-                probed++;
-                if (g_twp_n < (int)(sizeof g_twp / sizeof *g_twp))
-                    g_twp[g_twp_n++] = (typeof(g_twp[0])){ k, n_in, n_out, v };
-                if (!v) {
+                const char *why = "";
+                int res = force && !strcmp(force, tw_name[k]) ? TWP_DIFF
+                        : metal_twin_probe_one(g, tw[k].p1, tw[k].rows1, *tw[k].pc, tw[k].rowsc,
+                                               tw[k].nc, tw[k].tile, t, n_in, n_out, &why);
+                if (res != TWP_SKIP) {
+                    probed++;
+                    v = res == TWP_OK;
+                    if (g_twp_n < (int)(sizeof g_twp / sizeof *g_twp))
+                        g_twp[g_twp_n++] = (typeof(g_twp[0])){ k, n_in, n_out, v };
                     char where[192];
                     snprintf(where, sizeof where, "every row of %s, %d columns", t->name, tw[k].nc);
-                    metal_twin_refused(k, n_in, n_out, where);
+                    if (force && !strcmp(force, tw_name[k])) {
+                        g_twin_refusals++;
+                        fprintf(stderr, "gpu: %s refused at %d x %d by the test seam RUNNER_TEST_TWIN_REFUSE; "
+                                "%s serves instead, with the same bits\n", tw_name[k], n_in, n_out, tw_base[k]);
+                    } else if (res == TWP_DIFF) {
+                        metal_twin_refused(k, n_in, n_out, where);
+                    } else if (res == TWP_WALK) {
+                        g_twin_refusals++;
+                        fprintf(stderr, "gpu: %s walking %d columns does not give column %d the bits of a "
+                                "one-column dispatch on this device at %d x %d (%s); %s is refused, and the "
+                                "column walk that serves instead is not proven here\n", tw_base[k], tw[k].nc,
+                                tw[k].nc - 1, n_in, n_out, t->name, tw_name[k]);
+                    } else if (res == TWP_NORUN) {
+                        g_twin_refusals++;
+                        fprintf(stderr, "gpu: %s could not be probed at %d x %d (%s: %s); it is refused, "
+                                "and %s serves instead\n", tw_name[k], n_in, n_out, t->name, why, tw_base[k]);
+                    }
                 }
             }
             pthread_mutex_unlock(&g_twp_mu);
-            if (!v) { [*tw[k].pc release]; *tw[k].pc = nil; }
+            if (v == 0) { [*tw[k].pc release]; *tw[k].pc = nil; }
         }
     }
     if (metal_env_on("RUNNER_METAL_STATS"))

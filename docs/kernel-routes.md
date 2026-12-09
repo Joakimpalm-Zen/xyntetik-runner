@@ -672,15 +672,21 @@ device: `k_mvfc_q4_K` (of `k_mvf_q4_K`), `k_mvc_q8_0` and `k_mvc_q6_K` (of
   the weights are placed: one real tensor of each shape, every row, the served
   column tile plus one column (one column for `k_mv2_q6_K`), bias off and on,
   against the base kernel walking the same columns, which is what serves when
-  the twin is refused. The synthetic probe alone stopped at 37 rows, and a
-  twin wrong past row 37 was admitted.
+  the twin is refused; that walk's last column is itself checked against a
+  one-column dispatch of the base kernel at the same shape. A tensor not on
+  the device (a split) gives no verdict, and the next tensor of its shape is
+  probed instead. The synthetic probe alone stopped at 37 rows, and a test
+  build of a twin wrong only past row 37 would have been admitted.
 
 Any differing bit refuses the twin. One stderr line names the twin, the base
 kernel and the shape, and the base kernel serves with the same bits, so the
-route detail and hash do not move. `./test-mv-tol` fails on any refusal
-(`gpu_twin_refusals()`). The shape probe reads each distinct shape's tensor a
+route detail and hash do not move. A probe that cannot run (a buffer, a
+command buffer) says so in its own line and refuses too. `./test-mv-tol` fails
+on any refusal (`gpu_twin_refusals()`), and `tests/test_metal_twin_refuse.py`
+forces one through the test seam `RUNNER_TEST_TWIN_REFUSE=<twin>` and holds
+the logits equal to the unforced run's, bit for bit. The shape probe reads each distinct shape's tensor a
 few times: on an Apple M1, warm loads took about 0.25 s longer on
-SmolLM2-1.7B Q4_K_M and 0.6 s longer on Qwen3-4B Q4_K_M, most of it the Q6_K
+SmolLM2-1.7B Q4_K_M and 0.8 s longer on Qwen3-4B Q4_K_M, most of it the Q6_K
 output head.
 
 Around the matvec:
