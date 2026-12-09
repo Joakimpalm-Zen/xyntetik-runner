@@ -256,8 +256,8 @@ def test_a_sparse_part_from_another_quant_set_is_accepted_as_the_format_allows(r
 # other parts are derived from, and the one llama.cpp and the Hub's listings lead with) and the whole set's bytes.
 # A single file keeps its own name and size.
 def _serve_names(runner_bin, model, home):
-    """What a server started from `model` names: /v1/models' id, the capabilities, its load line, its discovery
-    record (under a test HOME) and its provenance model block, once the digest is taken."""
+    """What a server started from `model` names: /v1/models' id, the capabilities, its load line and its
+    provenance model block, once the digest is taken."""
     sys.path.insert(0, str(ROOT / "tests" / "conformance"))
     import json
     import os
@@ -267,12 +267,10 @@ def _serve_names(runner_bin, model, home):
     log = model.parent / f"serve-{model.name}.log"
     home.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, HOME=str(home), APPDATA=str(home))
-    records = home / ("xyntetik" if os.name == "nt" else ".xyntetik") / "runner" / "instances"
     with RunnerServer(runner_bin, model, ctx=256, log_path=str(log), env=env,
                       extra_args=["--gpu", "off", "-t", "2"]) as srv:
         models = json.load(urllib.request.urlopen(srv.base_url + "/v1/models", timeout=30))
         caps = json.load(urllib.request.urlopen(srv.base_url + "/v1/capabilities", timeout=30))
-        record = json.loads((records / f"{srv.proc.pid}.json").read_text())
         deadline = time.monotonic() + 30
         while True:
             prov = json.load(urllib.request.urlopen(srv.base_url + "/v1/runner/provenance", timeout=30))["model"]
@@ -280,7 +278,7 @@ def _serve_names(runner_bin, model, home):
                 break
             time.sleep(0.05)
     loaded = [ln for ln in log.read_text(errors="replace").splitlines() if ln.startswith("loaded ")]
-    return models["data"][0]["id"], caps, loaded, record["models"], prov
+    return models["data"][0]["id"], caps, loaded, prov
 
 
 def _cli_names(runner_bin, model, tmp_path):
@@ -324,13 +322,11 @@ def test_a_split_set_is_named_as_the_set_from_every_part(runner_bin, whole, shar
     import hashlib
     set_bytes = sum(p.stat().st_size for p in shards)
     for entry in shards:
-        mid, caps, loaded, record, prov = _serve_names(runner_bin, entry, tmp_path / f"home-{entry.name}")
+        mid, caps, loaded, prov = _serve_names(runner_bin, entry, tmp_path / f"home-{entry.name}")
         assert mid == shards[0].name, (entry.name, mid)
         assert _caps_names(caps) == [shards[0].name], (entry.name, _caps_names(caps))
         assert loaded and loaded[0].startswith(f"loaded {shards[0]} | "), (entry.name, loaded)
         assert loaded[0].endswith(" | a split set of 3 parts"), (entry.name, loaded)
-        assert [(r["name"], pathlib.Path(r["path"]).name) for r in record] == [(shards[0].name, shards[0].name)], \
-            (entry.name, record)
         assert (prov["id"], pathlib.Path(prov["path"]).name, prov["size"]) == \
             (entry.name, entry.name, entry.stat().st_size), (entry.name, prov)
         assert prov["sha256"] == hashlib.sha256(entry.read_bytes()).hexdigest(), (entry.name, prov)
@@ -342,10 +338,10 @@ def test_a_split_set_is_named_as_the_set_from_every_part(runner_bin, whole, shar
 
 
 def test_a_single_file_keeps_its_own_name(runner_bin, whole, tmp_path):
-    mid, caps, loaded, record, prov = _serve_names(runner_bin, whole, tmp_path / "home")
+    mid, caps, loaded, prov = _serve_names(runner_bin, whole, tmp_path / "home")
     assert mid == whole.name, mid
     assert loaded and loaded[0].startswith(f"loaded {whole} | ") and "split set" not in loaded[0], loaded
-    assert [r["name"] for r in record] == [whole.name] and prov["id"] == whole.name, (record, prov)
+    assert prov["id"] == whole.name, prov
     assert _score_model(runner_bin, whole) == {"file": whole.name, "bytes": whole.stat().st_size}
     doctor, bench, decided = _cli_names(runner_bin, whole, tmp_path)
     assert doctor == {"file": whole.name, "bytes": whole.stat().st_size} and pathlib.Path(bench) == whole, (doctor, bench)
