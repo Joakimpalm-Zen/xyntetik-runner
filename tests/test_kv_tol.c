@@ -696,8 +696,18 @@ int main(int argc, char **argv) {
     // default fixture is bounded: the maxima are its own, and on a real file
     // the distance is the model's and the format's, which the relative checks
     // are for.
+    // The fixture is matched by its base name, so ./test.gguf or a full path
+    // to it is bounded too, and one line always says whether the bounds
+    // applied: a check that silently does not apply must not read as a pass.
 #ifdef RUNNER_GPU_CUDA
-    if (strcmp(path, "test.gguf") == 0) {
+    const char *fix_base = path;
+    for (const char *p = path; *p; p++)
+        if (*p == '/' || *p == '\\') fix_base = p + 1;
+    bool fixture = strcmp(fix_base, "test.gguf") == 0;
+    printf("  fixture bounds     : %s\n", fixture
+           ? "applied (the default fixture test.gguf, CUDA build)"
+           : "not applied (not test.gguf: the bounds are that fixture's own)");
+    if (fixture) {
         if (f16c->available && f16g->available) {
             double e = mean_abs_diff(f16g, f16c, n_vocab);
             printf("  f16-gpu   vs f16-cpu : mean|dlogit| %.3g, fixture bound %.3g (%.0fx the clean "
@@ -711,6 +721,8 @@ int main(int argc, char **argv) {
             ck(e <= FIX_FP4_BOUND, "fp4 GPU stays within its absolute bound on the fixture");
         }
     }
+#else
+    printf("  fixture bounds     : not applied (not a CUDA build)\n");
 #endif
 
     // ----------------------------------------------------------- k8v4 arms
