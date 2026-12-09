@@ -5,6 +5,7 @@
 #include "runner.h"
 
 #include <assert.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -99,7 +100,96 @@ static const char *ABC_SHA =
 static const char *ZERO_SHA =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
+// R10.34: the safe printer's escape (envelope_print_safe, envelope_copy_safe).
+// '%' prints as %25, every byte outside 0x20..0x7e as %XX (uppercase hex), every
+// other byte as typed, a backslash included. The properties R6.94 bought, held
+// over every byte, with an independent decoder: the output is printable ASCII,
+// two inputs never print the same, and a cut never ends inside an escape.
+static int esc_hex(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;   // lowercase is not this form
+}
+
+// The inverse of the escape: false on any '%' not followed by two uppercase hex
+// digits (a cut inside an escape, or a form the printer never writes).
+static bool esc_decode(const char *s, unsigned char *out, size_t *n) {
+    size_t k = 0;
+    for (size_t i = 0; s[i]; i++) {
+        if (s[i] != '%') { out[k++] = (unsigned char)s[i]; continue; }
+        int hi = esc_hex((unsigned char)s[i + 1]), lo = hi < 0 ? -1 : esc_hex((unsigned char)s[i + 2]);
+        if (hi < 0 || lo < 0) return false;
+        out[k++] = (unsigned char)(hi * 16 + lo);
+        i += 2;
+    }
+    *n = k;
+    return true;
+}
+
+static void test_safe_escape(void) {
+    char out[64];
+    unsigned char back[64];
+    size_t nb;
+    // 1. the output alphabet, and 2. every one-byte input round-trips
+    for (int c = 1; c < 256; c++) {
+        char in[2] = { (char)c, 0 };
+        envelope_copy_safe(out, sizeof out, in, "");
+        for (const char *p = out; *p; p++)
+            assert((unsigned char)*p >= 0x20 && (unsigned char)*p <= 0x7e);
+        assert(esc_decode(out, back, &nb) && nb == 1 && back[0] == (unsigned char)c);
+        bool plain = c >= 0x20 && c <= 0x7e && c != '%';
+        assert(strlen(out) == (plain ? 1u : 3u));
+    }
+    // the cases the form is for: a backslash as typed, '%' escaped, uppercase
+    envelope_copy_safe(out, sizeof out, "C:\\Users\\a%b\x1b\xc2\x9b", "");
+    assert(!strcmp(out, "C:\\Users\\a%25b%1B%C2%9B"));
+    // 2. every two-byte input round-trips, so no two inputs print the same
+    for (int a = 1; a < 256; a++)
+        for (int b = 1; b < 256; b++) {
+            char in[3] = { (char)a, (char)b, 0 };
+            envelope_copy_safe(out, sizeof out, in, "");
+            assert(esc_decode(out, back, &nb) && nb == 2 &&
+                   back[0] == (unsigned char)a && back[1] == (unsigned char)b);
+        }
+    // 3. a cut never ends inside an escape: at every capacity the result is a
+    // whole number of escapes, the escape of a prefix of the input
+    const char *mix = "a%\\\x01z\xff%%\x7f" "b";
+    size_t mixn = strlen(mix);
+    char full[64];
+    envelope_copy_safe(full, sizeof full, mix, "");
+    for (size_t cap = 1; cap <= strlen(full) + 2; cap++) {
+        char cut[64];
+        envelope_copy_safe(cut, cap, mix, "");
+        size_t cl = strlen(cut);
+        assert(cl < cap);
+        assert(esc_decode(cut, back, &nb) && nb <= mixn && !memcmp(back, mix, nb));
+        assert(!strncmp(cut, full, cl));
+        assert(!(cl >= 1 && cut[cl - 1] == '%') && !(cl >= 2 && cut[cl - 2] == '%'));
+    }
+    // and the printer's max_chars (input bytes), with and without the ellipsis
+    for (size_t mx = 1; mx <= mixn + 1; mx++)
+        for (int ell = 0; ell < 2; ell++) {
+            FILE *f = tmpfile();
+            assert(f);
+            envelope_print_safe(f, mix, mx, "", ell);
+            long len = ftell(f);
+            assert(len >= 0 && len < (long)sizeof out);
+            rewind(f);
+            size_t got = fread(out, 1, (size_t)len, f);
+            out[got] = 0;
+            fclose(f);
+            size_t keep = mx < mixn ? mx : mixn;
+            if (ell && mx < mixn) {
+                assert(got >= 3 && !strcmp(out + got - 3, "..."));
+                out[got - 3] = 0;
+            }
+            assert(esc_decode(out, back, &nb) && nb == keep && !memcmp(back, mix, keep));
+        }
+    printf("safe escape: 255 single bytes and 65025 pairs round-trip, every cut is whole\n");
+}
+
 int main(void) {
+    test_safe_escape();
     char out[256];
     init_paths();
 

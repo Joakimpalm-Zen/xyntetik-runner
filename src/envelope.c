@@ -314,16 +314,15 @@ bool envelope_is_sha256_hex(const char *s) {
     return i == 64 && s[i] == '\0';
 }
 
-static int format_escaped_byte(unsigned char c, char out[4]) {
-    static const char hexd[] = "0123456789abcdef";
-    if (c == '\\') {
-        out[0] = '\\'; out[1] = '\\';
-        return 2;
-    }
-    if (c < 0x20 || c >= 0x7f) {
-        out[0] = '\\'; out[1] = 'x';
-        out[2] = hexd[c >> 4]; out[3] = hexd[c & 15];
-        return 4;
+// R10.34: the escape introducer is '%' (it was a backslash, R6.94, so every
+// Windows path printed with its separators doubled). '%' is the one byte that
+// must itself escape; a backslash is printable ASCII and prints as typed.
+static int format_escaped_byte(unsigned char c, char out[3]) {
+    static const char hexd[] = "0123456789ABCDEF";
+    if (c == '%' || c < 0x20 || c >= 0x7f) {
+        out[0] = '%';
+        out[1] = hexd[c >> 4]; out[2] = hexd[c & 15];
+        return 3;
     }
     out[0] = (char)c;
     return 1;
@@ -334,7 +333,7 @@ void envelope_print_safe(FILE *out, const char *s, size_t max_chars,
     const char *src = s ? s : (fallback ? fallback : "missing");
     size_t i = 0;
     for (; src[i] && (!s || max_chars == 0 || i < max_chars); i++) {
-        char esc[4];
+        char esc[3];
         int n = format_escaped_byte((unsigned char)src[i], esc);
         fwrite(esc, 1, (size_t)n, out);
     }
@@ -346,7 +345,7 @@ static void copy_safe_str(char *dst, size_t cap, const char *s, const char *fall
     const char *src = s ? s : (fallback ? fallback : "");
     size_t pos = 0;
     for (size_t i = 0; src[i]; i++) {
-        char esc[4];
+        char esc[3];
         int n = format_escaped_byte((unsigned char)src[i], esc);
         if (pos + (size_t)n >= cap) break;
         memcpy(dst + pos, esc, (size_t)n);

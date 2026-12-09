@@ -107,7 +107,7 @@ static bool platform_known(const char *libc) {
     return libc && *libc && strcmp(libc, "unknown") != 0;
 }
 
-// R6.137: s escaped (a control or line-break byte prints as \xHH), at most
+// R6.137: s escaped (a control or line-break byte prints as %XX, R10.34), at most
 // max bytes of whole escapes; a longer one ends with "..." (never a silent cut).
 static void platform_field(sbuf *line, const char *s, size_t max) {
     size_t n = s ? strlen(s) : 0;

@@ -100,10 +100,15 @@ static void check_platform_cause(void) {
     check_cause("control bytes in the record",
                 "{\"platform\":{\"libc\":\"glibc\\n\",\"libc_version\":\"2.39\\r\\u001b[31m\\u007f\"},\"build\":{\"math\":\"libc\"}}",
                 "glibc", "2.43", TRAIN_PLATFORM_DIFFERS,
-                "recorded glibc\\x0a 2.39\\x0d\\x1b[31m\\x7f, this host glibc 2.43", NULL);
+                "recorded glibc%0A 2.39%0D%1B[31m%7F, this host glibc 2.43", NULL);
+    // R10.34: a backslash prints as typed; a literal '%' escapes as %25, so a
+    // record cannot spell the escape of a byte it does not hold
     check_cause("backslash in the record",
                 "{\"platform\":{\"libc\":\"glibc\",\"libc_version\":\"2.39\\\\x0a\"},\"build\":{\"math\":\"libc\"}}",
-                "glibc", "2.43", TRAIN_PLATFORM_DIFFERS, "recorded glibc 2.39\\\\x0a, this host", NULL);
+                "glibc", "2.43", TRAIN_PLATFORM_DIFFERS, "recorded glibc 2.39\\x0a, this host", NULL);
+    check_cause("percent in the record",
+                "{\"platform\":{\"libc\":\"glibc\",\"libc_version\":\"2.39%0A\"},\"build\":{\"math\":\"libc\"}}",
+                "glibc", "2.43", TRAIN_PLATFORM_DIFFERS, "recorded glibc 2.39%250A, this host", NULL);
     // A very long version is cut at a whole escape; the line stays terminated.
     char longrec[1200];
     char longver[700];
@@ -133,7 +138,7 @@ static void check_platform_cause(void) {
         jv *r = json_parse(worst, strlen(worst));
         char l[TRAIN_PLATFORM_LINE_CAP];
         train_record_platform_cause(r, host_l, host_v, l, sizeof l);
-        assert(strstr(l, "\\x01...") && strstr(l, "\\x02...") && strstr(l, "hhh...") && strstr(l, "www..."));
+        assert(strstr(l, "%01...") && strstr(l, "%02...") && strstr(l, "hhh...") && strstr(l, "www..."));
         size_t ln = strlen(l);
         assert(ln < sizeof l - 1 && !strcmp(l + ln - strlen("so it can still matter"), "so it can still matter"));
         printf("platform_cause worst-case line is %zu bytes of %zu\n", ln, sizeof l);
