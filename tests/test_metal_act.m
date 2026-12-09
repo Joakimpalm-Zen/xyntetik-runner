@@ -45,6 +45,15 @@
 #include "../src/kernels_metal.h"  // k_metal_src
 
 enum { GRID = 1 << 18, MAX_ULP = 8, HV = 256, PER_G = 256 };
+// The largest error bounds one element; a small SAME-SIGN error in every
+// activation adds up through the layers instead (an older GPU generation
+// moved 6213 of 6216 olmo2 logits that way while every element stayed inside
+// MAX_ULP). So each kernel's mean SIGNED error over [-20, 20], every input
+// counted, must stay within this bound. It was registered before the fix
+// was read against it: the previous commit's kernels read 0.645 to 0.68 ulp
+// on the newer generation and fail it.
+#define MAX_MEAN_SIGNED_ULP 0.5
+
 
 // kernels.metal's argument structs, field for field (as src/metal.m mirrors them)
 typedef struct { int n, convdim, histn, K, in_stride, sk, ng, nh, hv, keydim, inner;
@@ -101,9 +110,15 @@ static void finish(id<MTLComputeCommandEncoder> e, id<MTLCommandBuffer> cb) {
 
 static void check(const char *kernel, const float *xs, const float *got, const float *want, int n) {
     int64_t worst = 0; float worst_x = 0; int over = 0, ftz = 0, nan = 0;
+    double signed_sum = 0; int signed_n = 0;
     for (int i = 0; i < n; i++) {
         float g = got[i], w = want[i];
         if (isnan(g) || isnan(w)) { if (!(isnan(g) && isnan(w))) { nan++; worst_x = xs[i]; } continue; }
+        if (xs[i] >= -20.0f && xs[i] <= 20.0f && !isinf(g) && !isinf(w) &&
+            !(fabsf(w) < 16 * FLT_MIN && g == 0.0f)) {
+            signed_sum += (double)(ord(g) - ord(w));
+            signed_n++;
+        }
         if (g == w) continue;
         if (fabsf(w) < 16 * FLT_MIN && g == 0.0f) { ftz++; continue; }
         int64_t u = ord(g) - ord(w); if (u < 0) u = -u;
@@ -111,9 +126,12 @@ static void check(const char *kernel, const float *xs, const float *got, const f
         if (u > MAX_ULP) { over++; if (over <= 3) printf("    %s: x = %.9g, device %.9g, host %.9g\n", kernel, xs[i], g, w); }
         if (u > worst) { worst = u; worst_x = xs[i]; }
     }
-    int ok = over == 0 && nan == 0;
-    printf("  %-20s %7d inputs: max %lld ulp (x = %.9g), %d over %d ulp, %d NaN, %d flushed near 0%s\n",
-           kernel, n, (long long)worst, worst_x, over, MAX_ULP, nan, ftz, ok ? "" : "  <-- FAIL");
+    double mean_signed = signed_n ? signed_sum / signed_n : 0;
+    int ok = over == 0 && nan == 0 && fabs(mean_signed) <= MAX_MEAN_SIGNED_ULP;
+    printf("  %-20s %7d inputs: max %lld ulp (x = %.9g), %d over %d ulp, %d NaN, %d flushed near 0, "
+           "mean signed %+.3f ulp over [-20, 20] (bound %.1f)%s\n",
+           kernel, n, (long long)worst, worst_x, over, MAX_ULP, nan, ftz, mean_signed,
+           MAX_MEAN_SIGNED_ULP, ok ? "" : "  <-- FAIL");
     if (!ok) failures++;
 }
 
@@ -276,7 +294,7 @@ int main(void) {
             free(zf); free(want);
         }
         free(xs); free(silu); free(sig); free(ones); free(zeros); free(up); free(gated); free(oai); free(oai_up);
-        if (failures) { printf("FAIL: %d activation kernel(s) outside %d ulp of act.h, or NaN\n", failures, MAX_ULP); return 1; }
+        if (failures) { printf("FAIL: %d activation kernel(s) outside %d ulp of the CPU's function, a mean signed error over %.1f ulp, or NaN\n", failures, MAX_ULP, MAX_MEAN_SIGNED_ULP); return 1; }
         printf("metal act ok (10 kernels, swiglu_oai through two of them)\n");
         return 0;
     }
