@@ -42,6 +42,7 @@
 #include "runner.h"
 #include "gate_gpu.h"
 #include "tol_bound.h"
+#include "compat.h"   // plat_setenv: setenv is not in the MinGW-w64 CRT
 
 #include <float.h>
 #include <math.h>
@@ -262,16 +263,16 @@ int main(int argc, char **argv) {
     const char *named;
     if (!strcmp(g_arm, "coop")) {
         named = "k_attn_coop";
-        setenv("RUNNER_METAL_ATTN_CHUNK", "0", 1);
-        setenv("RUNNER_METAL_ATTN_GQA", "0", 1);
+        plat_setenv("RUNNER_METAL_ATTN_CHUNK", "0");
+        plat_setenv("RUNNER_METAL_ATTN_GQA", "0");
     } else if (!strcmp(g_arm, "chunk")) {
         named = "k_attn_chunk_coop";
-        setenv("RUNNER_METAL_ATTN_CHUNK", "64", 1);
-        setenv("RUNNER_METAL_ATTN_GQA", "0", 1);
+        plat_setenv("RUNNER_METAL_ATTN_CHUNK", "64");
+        plat_setenv("RUNNER_METAL_ATTN_GQA", "0");
     } else if (!strcmp(g_arm, "gqa")) {
         named = "k_attn_chunk_gqa";
-        setenv("RUNNER_METAL_ATTN_CHUNK", "64", 1);
-        setenv("RUNNER_METAL_ATTN_GQA", "1", 1);
+        plat_setenv("RUNNER_METAL_ATTN_CHUNK", "64");
+        plat_setenv("RUNNER_METAL_ATTN_GQA", "1");
         if (g_kv_q8) {
             fprintf(stderr, "FAIL: --arm gqa takes a 16-bit cache: the grouped kernel never reads q8\n");
             return 1;
