@@ -1,0 +1,1366 @@
+{
+ "about": "The tokenizer file each template-conformance family reads (R6.166): a vocab-only GGUF made by scripts/derive-tokenizer-gguf.py from a pinned published GGUF, by range reads of the Hub's content at that revision. The tool refuses a file whose sha256 is not derived_sha256 (--allow-unpinned runs it, prints UNPINNED and makes the result unusable as an admission).",
+ "families": {
+  "apertus": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 7875136,
+   "derived_sha256": "32fc7a6271d7bee3b7234a364b34f92a546c969cd7deb702144a151f27a49caa",
+   "file": "swiss-ai_Apertus-8B-Instruct-2509-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    7875124
+   ],
+   "read_sha256": "afdb105f75d05156b5af709471c7b7c042682ca1d9e8ad711278fcddaf2b6461",
+   "replaces": [
+    "swiss-ai_Apertus-8B-Instruct-2509-Q4_K_M.gguf",
+    "Apertus-8B-Instruct-2509-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 5057885568,
+    "file": "swiss-ai_Apertus-8B-Instruct-2509-Q4_K_M.gguf",
+    "repo": "bartowski/swiss-ai_Apertus-8B-Instruct-2509-GGUF",
+    "revision": "d2ffbcc459d0a1bccb2097aca8bb825974f7678c",
+    "sha256": "5901007f15aec9aabeea401cbe65559671166fc851bbdf8c26f56c2b61e9cd1d"
+   }
+  },
+  "apertus15": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 7883904,
+   "derived_sha256": "efdcba3e30ea6a31f11cd98af5b74607c69d002fc0452431e451bbd614894c36",
+   "file": "apertus-v1.5-8b-text-q8_0.tokenizer.gguf",
+   "read_range": [
+    0,
+    7883904
+   ],
+   "read_sha256": "7ea112726b919572a928539e50be102063d564dac217565c507d37d5aed105bc",
+   "replaces": [
+    "apertus-v1.5-8b-text-q8_0.gguf",
+    "apertus-v1.5-8b-text-q4_k_m.gguf"
+   ],
+   "source": {
+    "bytes": 8567121856,
+    "file": "apertus-v1.5-8b-text-q8_0.gguf",
+    "repo": "andreasmartin/apertus-v1.5-8b-text-Q8_0-GGUF",
+    "revision": "2028c3184c0fa060b4259b33ee25e836da6896e5",
+    "sha256": "dea904ad80cd725ec89962abae464477f5d8114d1f4377514f381f7dc2ed202d"
+   }
+  },
+  "chatml": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 5931200,
+   "derived_sha256": "c1de392853f3a84944ec164a4451ac4c13f353b1b17d37923404fb86da29f7b6",
+   "file": "qwen2.5-1.5b-instruct-q8_0.tokenizer.gguf",
+   "read_range": [
+    0,
+    5931189
+   ],
+   "read_sha256": "427da081a2513ea02204d5d3c66cef0c5599aeaf1325ed78f7c1474c3c16fcde",
+   "replaces": [
+    "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+    "Qwen2.5-7B-Instruct-Q8_0.gguf",
+    "qwen2.5-1.5b-instruct-q8_0.gguf"
+   ],
+   "source": {
+    "bytes": 1894532128,
+    "file": "qwen2.5-1.5b-instruct-q8_0.gguf",
+    "repo": "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+    "revision": "91cad51170dc346986eccefdc2dd33a9da36ead9",
+    "sha256": "d7efb072e7724d25048a4fda0a3e10b04bdef5d06b1403a1c93bd9f1240a63c8"
+   }
+  },
+  "chatml-think": {
+   "basis": "tests/compatibility/models.json sha256, on the Hub",
+   "derived_bytes": 5932864,
+   "derived_sha256": "49b7f7396299a0edec91dbdc18746fedb24b94e48d1261e1f5466c88c4209d4a",
+   "file": "Qwen3-4B-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    5932859
+   ],
+   "read_sha256": "f60c4ad45829e67964683dfacc939c9adccf640f62db14e6de7cb63be7b7b23a",
+   "replaces": [
+    "Qwen3-4B-Q4_K_M.gguf",
+    "Qwen3-4B-Q8_0.gguf"
+   ],
+   "source": {
+    "bytes": 2497280256,
+    "file": "Qwen3-4B-Q4_K_M.gguf",
+    "repo": "Qwen/Qwen3-4B-GGUF",
+    "revision": "bc640142c66e1fdd12af0bd68f40445458f3869b",
+    "sha256": "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5"
+   }
+  },
+  "clef-flash": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 10944608,
+   "derived_sha256": "18997f1a767c844369cb9cdd19dc4e99b2c34be0fd71747b77ee71ade29c1e50",
+   "file": "Clef-Flash-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    10944588
+   ],
+   "read_sha256": "f98a67b0256642aa8a4baf7de435202f8bba7963a1e6c5e35ef8d759268c44c8",
+   "replaces": [
+    "Clef-Flash-Q4_K_M.gguf",
+    "Clef-Flash-Q8_0.gguf"
+   ],
+   "source": {
+    "bytes": 6732781824,
+    "file": "Clef-Flash-Q4_K_M.gguf",
+    "repo": "ggml-org/Clef-Flash-GGUF",
+    "revision": "6e2a164d70aae2af7fce86005da3f91805565b1d",
+    "sha256": "eef2968c238a80d49d340430f22410ea3db9934ad1c6fdb233a503cbf9a9b54e"
+   }
+  },
+  "deepseek2": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 3972000,
+   "derived_sha256": "74c25d50125e4e6befd6e29fd1c60ffa4405e25c8ee397ce9c36d87eefcdf6b8",
+   "file": "DeepSeek-V2-Lite-Chat.Q8_0.tokenizer.gguf",
+   "read_range": [
+    0,
+    3971976
+   ],
+   "read_sha256": "6a92852e63fe0ae76be27a49245929019de0cc036cee8b89de2a1b4a15ceb5c9",
+   "replaces": [
+    "DeepSeek-V2-Lite-Chat.Q8_0.gguf",
+    "DeepSeek-V2-Lite-Chat.Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 16702518016,
+    "file": "DeepSeek-V2-Lite-Chat.Q8_0.gguf",
+    "repo": "mradermacher/DeepSeek-V2-Lite-Chat-GGUF",
+    "revision": "9ee9f1f8f39f673e1022e176d586aef4228f630d",
+    "sha256": "78a1a180db56416782f71cd7e019ea3d7227cf11a918de9ca1d50f038caba0ec"
+   }
+  },
+  "empero-qwen38-35b-a3b-distill": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 10943232,
+   "derived_sha256": "c62c2d762865a5b5d8898ac58f3019cb8517ffd0d5a57f2b5462b480dc0ce394",
+   "file": "Qwen3.8-35B-A3B-Q6_K.tokenizer.gguf",
+   "read_range": [
+    0,
+    10943208
+   ],
+   "read_sha256": "a3c35c864e23405e51851184b2199cf7c051e2fb15467c3d939e28fe784e9e07",
+   "replaces": [
+    "Qwen3.8-35B-A3B-Q6_K.gguf",
+    "Qwen3.8-35B-A3B-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 29208731296,
+    "file": "Qwen3.8-35B-A3B-Q6_K.gguf",
+    "repo": "empero-ai/Qwen3.8-35B-A3B-Distill-GGUF",
+    "revision": "b1f9d1dcc3de8aa867669b0ab919384aeeb9b8d5",
+    "sha256": "0bb743311ee5d58eeeeff67d42d0e62a52347539e825ceb320d1a2178003f47b"
+   }
+  },
+  "eurollm": {
+   "basis": "tests/compatibility/models.json sha256, on the Hub",
+   "derived_bytes": 3064384,
+   "derived_sha256": "90eb4dbdeddef00c92abad1170d66f227e89050dfc2206a417e62674caff1121",
+   "file": "EuroLLM-9B-Instruct-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    3064383
+   ],
+   "read_sha256": "e9801df9ce72f36440f1bb242018ac6381d3de6e2d3ea7f72f346d9b0e42e54a",
+   "replaces": [
+    "EuroLLM-9B-Instruct-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 5582838496,
+    "file": "EuroLLM-9B-Instruct-Q4_K_M.gguf",
+    "repo": "bartowski/EuroLLM-9B-Instruct-GGUF",
+    "revision": "55e5590cc457e42ed197c34c5b10403472b05d54",
+    "sha256": "785a3b2883532381704ef74f866f822f179a931801d1ed1cf12e6deeb838806b"
+   }
+  },
+  "flint": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 5420768,
+   "derived_sha256": "1c90f0327bc4fef04fa6e9c86eb08a2673fbcd790948e6cdd9181e1ed2de4aed",
+   "file": "flint-int4-q4_1.tokenizer.gguf",
+   "read_range": [
+    0,
+    5420750
+   ],
+   "read_sha256": "4532e972211aa85631e9394b75113da173bc33ca884f6e38aba94be5e62fce03",
+   "replaces": [
+    "flint-int4-q4_1.gguf"
+   ],
+   "source": {
+    "bytes": 25992966976,
+    "file": "flint-int4-q4_1.gguf",
+    "repo": "RecursiveSI/flint-int4-gguf",
+    "revision": "9c47151036bc2c34331142dda04488bceab2bc9f",
+    "sha256": "43c07baccdba42eb7528a9630ee15699b1942c297291dc1b39a061f508ee1a4b"
+   }
+  },
+  "gemma": {
+   "basis": "tests/compatibility/models.json sha256, on the Hub",
+   "derived_bytes": 6513312,
+   "derived_sha256": "501f89953ec5915ac85303cba30230c0e6c9bcb9effe5a2cfe35bb6545a9b18c",
+   "file": "google_gemma-3-4b-it-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    6513312
+   ],
+   "read_sha256": "3cd2cbaba78dc121ac54e225161af565d929ffc18c1acc8e4fb7f9a4f657734c",
+   "replaces": [
+    "google_gemma-3-4b-it-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 2489758112,
+    "file": "google_gemma-3-4b-it-Q4_K_M.gguf",
+    "repo": "bartowski/google_gemma-3-4b-it-GGUF",
+    "revision": "71506238f970075ca85125cd749c28b1b0eee84e",
+    "sha256": "4996030242583a40aa151ff93f49ed787ac8c25e4120c3ae4588b2e2a7d1ae94"
+   }
+  },
+  "gemma4": {
+   "basis": "chosen by R6.166's order (publisher, roster quantizer, big community)",
+   "derived_bytes": 15783232,
+   "derived_sha256": "7a9ce76579aac1cffd35529b147897540a2e496c7208a8793234c658ff9e5fd1",
+   "file": "gemma-4-E4B_q4_0-it.tokenizer.gguf",
+   "read_range": [
+    0,
+    15783230
+   ],
+   "read_sha256": "d072b4e518c28b8ae9f83ab0a4b60e320d1ba0d01929ec1eef4d339a0821b0e6",
+   "replaces": [
+    "e2b-q40.gguf",
+    "e4b-q4km.gguf"
+   ],
+   "source": {
+    "bytes": 5154941280,
+    "file": "gemma-4-E4B_q4_0-it.gguf",
+    "repo": "google/gemma-4-E4B-it-qat-q4_0-gguf",
+    "revision": "4b4a2c1d584be7264f87aac328a1bc739ce81b6c",
+    "sha256": "676c35070db6dbe52f93e9c864ee0fba4eddea94b9c875d9cb10daff453fbaee"
+   }
+  },
+  "gemma4-mainline": {
+   "basis": "tests/compatibility/models.json sha256, on the Hub",
+   "derived_bytes": 15783648,
+   "derived_sha256": "5c73dc4b25b01ba115dec6d51aaf0ae6a14c834268ede5570d0abe6aa32d559e",
+   "file": "gemma-4-26B-A4B-it-Q4_0.tokenizer.gguf",
+   "read_range": [
+    0,
+    15783620
+   ],
+   "read_sha256": "9100c2e413f013f1d54a94ed8b4758682fbb38ab185311e49ee441508850be17",
+   "replaces": [
+    "gemma-4-12B-it-Q4_K_M.gguf",
+    "gemma-4-26B-A4B-it-Q4_0.gguf",
+    "e2b-q40.gguf"
+   ],
+   "source": {
+    "bytes": 14618145824,
+    "file": "gemma-4-26B-A4B-it-Q4_0.gguf",
+    "repo": "ggml-org/gemma-4-26B-A4B-it-GGUF",
+    "revision": "1ca99aae748b4b01f609fa51eb23682ee5f00b85",
+    "sha256": "d208665ab1cd3a69f7a9a4bc59430e8448c8093d9b06334f566ac59d6d504a03"
+   }
+  },
+  "granite": {
+   "basis": "tests/compatibility/models.json sha256, on the Hub",
+   "derived_bytes": 3546688,
+   "derived_sha256": "9c65fab43ffe081b53ff3ad16e18e3818864f9bad65bf95797958f9b28341577",
+   "file": "granite-4.1-8b-Q4_0.tokenizer.gguf",
+   "read_range": [
+    0,
+    3546686
+   ],
+   "read_sha256": "7018912eecbcee9f51232a0afaa086cfca44f7664a9791746d74d3cd2e2999e8",
+   "replaces": [
+    "granite-4.1-8b-Q4_0.gguf",
+    "granite-4.1-3b-Q8_0.gguf"
+   ],
+   "source": {
+    "bytes": 5055951520,
+    "file": "granite-4.1-8b-Q4_0.gguf",
+    "repo": "ibm-granite/granite-4.1-8b-GGUF",
+    "revision": "865b82c2e7970d82e3731278c88c57ae7138359c",
+    "sha256": "5adf9b6b78921093bd4a805e1060f85d7f744c3eafc14d1ca449364d1e721a1a"
+   }
+  },
+  "granite40h": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 3548000,
+   "derived_sha256": "9301ecdf57a46a35123d0b415e013d05c110bae2fe92109a4195f7c0424c6a16",
+   "file": "granite-4.0-h-micro-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    3547993
+   ],
+   "read_sha256": "5373b88da63bd3373115051e417e86879955ad429b24fa3f607b69504f3e55a0",
+   "replaces": [
+    "granite-4.0-h-small-Q4_K_M.gguf",
+    "granite-4.0-h-micro-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 1942564800,
+    "file": "granite-4.0-h-micro-Q4_K_M.gguf",
+    "repo": "unsloth/granite-4.0-h-micro-GGUF",
+    "revision": "0577b1ba05f77dc2b7f554cf427a69dd0c8f18af",
+    "sha256": "1f21ba20ca249f6de1b7fcc436d95bba80a11d40060532bf6eb0c6a9e54e5d28"
+   }
+  },
+  "granite42": {
+   "basis": "tests/compatibility/models.json sha256, on the Hub",
+   "derived_bytes": 3549664,
+   "derived_sha256": "0189b61a236c1e9afe4f161d802017242ba673a6a3f6ae10fdfa819c5fce6682",
+   "file": "granite-4.2-3b-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    3549635
+   ],
+   "read_sha256": "03d1fe131b2085afdd5f1ee42bbf38e0ac143a5719b3c29a8c45daa461a6396d",
+   "replaces": [
+    "granite-4.2-3b-Q4_K_M.gguf",
+    "granite-4.2-8b-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 2244011552,
+    "file": "granite-4.2-3b-Q4_K_M.gguf",
+    "repo": "ibm-granite/granite-4.2-3b-GGUF",
+    "revision": "c40945d71cd90f249a56985e8155551a9188dc30",
+    "sha256": "e0406663965846ae22a403456eb826ccce5f450840491f71952f18a7cb78e7d5"
+   }
+  },
+  "harmony": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 12980384,
+   "derived_sha256": "60a66423ec4eb6e8f3c853160f423587cd4bd019308b561cf546e683d03145e1",
+   "file": "gpt-oss-20b-MXFP4.tokenizer.gguf",
+   "read_range": [
+    0,
+    12980357
+   ],
+   "read_sha256": "01fa929adc5d4029a5295d6856711acc0d8a6d74360e58a4b9f30390c8d121e3",
+   "replaces": [
+    "gpt-oss-20b-MXFP4.gguf"
+   ],
+   "source": {
+    "bytes": 12109566624,
+    "file": "gpt-oss-20b-MXFP4.gguf",
+    "repo": "ggml-org/gpt-oss-20b-GGUF",
+    "revision": "41e8a94d15d62070b36cf4553a0250717ecf46b8",
+    "sha256": "27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901"
+   }
+  },
+  "hermes4": {
+   "basis": "chosen by R6.166's order (publisher, roster quantizer, big community)",
+   "derived_bytes": 5933472,
+   "derived_sha256": "b8a9e4b0965bb8f03b31713fa78966533c08aa2c39d4e3a811c30d1868b4334b",
+   "file": "NousResearch_Hermes-4-14B-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    5933472
+   ],
+   "read_sha256": "4b6d1120f7ea99a7dd88dfaf332bb774da4afd754165958bfdc6e8305fd0c509",
+   "replaces": [
+    "NousResearch_Hermes-4-14B-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 9001753536,
+    "file": "NousResearch_Hermes-4-14B-Q4_K_M.gguf",
+    "repo": "bartowski/NousResearch_Hermes-4-14B-GGUF",
+    "revision": "0693c8f45031215d6734406947e6b43d1b3ee0de",
+    "sha256": "7ad9be1e446e3da0c149fdf55284c90be666d3e13c6e2581587853f4f9538073"
+   }
+  },
+  "inkling2": {
+   "basis": "chosen by R6.166's order (publisher, roster quantizer, big community)",
+   "derived_bytes": 11931616,
+   "derived_sha256": "876a3f236121a250dbfde14846126ff1e8c3cfac4f098d80ecf43aeb035491bf",
+   "file": "Inkling-2-Mini-selective-q6_k-expiq3_xxs-mix.tokenizer.gguf",
+   "read_range": [
+    0,
+    11931585
+   ],
+   "read_sha256": "7f841d70a3d7b78f6deef6731a754333322ed7b627602af2f452dfaa958500f8",
+   "replaces": [
+    "Inkling-2-Mini-tokenizer.gguf"
+   ],
+   "source": {
+    "bytes": 12224115776,
+    "file": "Inkling-2-Mini-selective-q6_k-expiq3_xxs-mix.gguf",
+    "repo": "Joakimpalm-Zen/Inkling-2-Mini-selective-Q6_K-expIQ3_XXS-mix-GGUF",
+    "revision": "07afe4a1ca21f11f7de624309af08a07eb291393",
+    "sha256": "b854ce1bce571106f9b1423c8556b30f4e6225e35228c7266958d058ac8100a5"
+   }
+  },
+  "k2-horizon": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 2663008,
+   "derived_sha256": "9d40cc7501550a3d06b45db7db5c5e5f85e9b26d00b65c0f37549e667d642c10",
+   "file": "K2-Horizon-1B-Q8_0.tokenizer.gguf",
+   "read_range": [
+    0,
+    2662982
+   ],
+   "read_sha256": "b2af3258a65c6e79450e0d43a864640c5bf6f3fc438e32a966af8ecbb3f204ad",
+   "replaces": [
+    "K2-Horizon-1B-Q8_0.gguf"
+   ],
+   "source": {
+    "bytes": 1148614016,
+    "file": "K2-Horizon-1B-Q8_0.gguf",
+    "repo": "IFM/K2-Horizon-0.9B-GGUF",
+    "revision": "118965081cf1d876990219a1856a93a97b2668fa",
+    "sha256": "741fb9ad263956c003883cb7caddeb14b4dfb9b4b67b5414ad12967e965dd547"
+   }
+  },
+  "lfm2": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 2376768,
+   "derived_sha256": "ad7965441e570b28f60e82c9c9d97d5d08eab7f3270a613087e98198b1b3277d",
+   "file": "LFM2.5-1.2B-Instruct-Q8_0.tokenizer.gguf",
+   "read_range": [
+    0,
+    2376746
+   ],
+   "read_sha256": "df634c2b7bd6ab0c2c8fc51d8e52ac60c9d53f78005ac15979bfd4e60afcb834",
+   "replaces": [
+    "LFM2.5-1.2B-Instruct-Q8_0.gguf",
+    "LFM2.5-350M-Q8_0.gguf"
+   ],
+   "source": {
+    "bytes": 1246253888,
+    "file": "LFM2.5-1.2B-Instruct-Q8_0.gguf",
+    "repo": "LiquidAI/LFM2.5-1.2B-Instruct-GGUF",
+    "revision": "8ed288026e23958ad9dfa92d53ed773a8eee7125",
+    "sha256": "f6b981dcb86917fa463f78a362320bd5e2dc45445df147287eedb85e5a30d26a"
+   }
+  },
+  "lfm2-24b": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 8222400,
+   "derived_sha256": "ee3a9bddd41d9eb5e7133f8bb4c00a04cc9bb8262900141133a77c5725cede30",
+   "file": "LFM2.5-24B-A2B-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    8222392
+   ],
+   "read_sha256": "8318726c48bfde6c555953b31df3d18e0e27e4e3006aef61304111946a4f1044",
+   "replaces": [
+    "LFM2.5-24B-A2B-Q4_K_M.gguf",
+    "LFM2.5-8B-A1B-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 14526258464,
+    "file": "LFM2.5-24B-A2B-Q4_K_M.gguf",
+    "repo": "LiquidAI/LFM2.5-24B-A2B-GGUF",
+    "revision": "d790f111166905bfb36a81e12a403701ac23a1ca",
+    "sha256": "d3334405b96228eb9908cdebb5c6194908f2da64282bda852afc3a3910c64e7d"
+   }
+  },
+  "lfm2-8b": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 8222048,
+   "derived_sha256": "7969c6f5532d7e50a42df05873bfb65ebd3e93070444f9aed77865aff452e204",
+   "file": "LFM2.5-8B-A1B-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    8222036
+   ],
+   "read_sha256": "d6b4b382c0c1e4151711a8f555d075fc046688e5bb9b303d5e859d3b6ea02030",
+   "replaces": [
+    "LFM2.5-8B-A1B-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 5155564768,
+    "file": "LFM2.5-8B-A1B-Q4_K_M.gguf",
+    "repo": "LiquidAI/LFM2.5-8B-A1B-GGUF",
+    "revision": "49c14831707011e64d70b2ebd8462ba08d608434",
+    "sha256": "4923ec14f06b968b74d663e5949867d2d9c3bf13a20b8be1a9f9af39989b2bb0"
+   }
+  },
+  "llama2": {
+   "basis": "chosen by R6.166's order (publisher, roster quantizer, big community)",
+   "derived_bytes": 723776,
+   "derived_sha256": "0bf50163083406033e3a4613d7fc2dd20fb20e99f42b445360456cb60644470a",
+   "file": "llama-2-7b-chat.Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    723753
+   ],
+   "read_sha256": "dfa131b995879a2b9764c7145b1e9b662bea896e9224011658a14fd9eee27251",
+   "replaces": [
+    "llama-2-7b-chat-Q4_K_M.gguf",
+    "tinyllama-q2k.gguf"
+   ],
+   "source": {
+    "bytes": 4081004224,
+    "file": "llama-2-7b-chat.Q4_K_M.gguf",
+    "repo": "TheBloke/Llama-2-7B-Chat-GGUF",
+    "revision": "191239b3e26b2882fb562ffccdd1cf0f65402adb",
+    "sha256": "08a5566d61d7cb6b420c3e4387a39e0078e1f2fe5f055f3a03887385304d4bfa"
+   }
+  },
+  "llama3": {
+   "basis": "tests/compatibility/models.json sha256, on the Hub",
+   "derived_bytes": 7822880,
+   "derived_sha256": "5e24a2a377a8de60fed913ed1f0d2042371b5eb8bbae03de2ab9f114db01d359",
+   "file": "Llama-3.2-3B-Instruct-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    7822851
+   ],
+   "read_sha256": "871264e655095dc092777ba636975b0eba615ae5dbc7b54e1dbaa4f8fbbb0373",
+   "replaces": [
+    "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+    "Llama-3.2-3B-Instruct-Q8_0.gguf"
+   ],
+   "source": {
+    "bytes": 2019377696,
+    "file": "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+    "repo": "bartowski/Llama-3.2-3B-Instruct-GGUF",
+    "revision": "5ab33fa94d1d04e903623ae72c95d1696f09f9e8",
+    "sha256": "6c1a2b41161032677be168d354123594c0e6e67d2b9227c84f296ad037c728ff"
+   }
+  },
+  "lucie": {
+   "basis": "chosen by R6.166's order (publisher, roster quantizer, big community)",
+   "derived_bytes": 1552416,
+   "derived_sha256": "6da5af1131caa9dcf0a10a8772240c572e32c83c37ff14aa5938d8f92c40cf35",
+   "file": "Lucie-7B-Instruct.Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    1552409
+   ],
+   "read_sha256": "00007dba3eb79910f0c1e88652580a7f024e9624d50d98bec3a6754ffb2e12b6",
+   "replaces": [
+    "Lucie-7B-Instruct-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 4068733856,
+    "file": "Lucie-7B-Instruct.Q4_K_M.gguf",
+    "repo": "mradermacher/Lucie-7B-Instruct-GGUF",
+    "revision": "d8e3588d643ea3397ef94c9c4bd41dbdef10679b",
+    "sha256": "0d889e0c126eb0424e478029dd9198af2afdffce29b0d98a86455c3c5b506db3"
+   }
+  },
+  "mellum": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 3568192,
+   "derived_sha256": "97699feba53367f271ff097d8263c65c0ad97a239d620596d97648bcbb022b10",
+   "file": "Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    3568165
+   ],
+   "read_sha256": "e980eb7c3668d0bb7267152bd9ba3e5b287d88491f0e8ed696f24290376c2f93",
+   "replaces": [
+    "Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 8071295264,
+    "file": "Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf",
+    "repo": "JetBrains/Mellum2.1-12B-A2.5B-Thinking-GGUF",
+    "revision": "4159d684ffdb09ba89dc2a58feb3e75c54eef036",
+    "sha256": "ecc4d5b8107fc219e23c494b2d107552137637b6c6002ee713e0ba8af7fa2755"
+   }
+  },
+  "mimo": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 10939328,
+   "derived_sha256": "92d78615dde5633001601d6b5dc438ebe8c344e8dc8e105226876b6efc594320",
+   "file": "MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    10939321
+   ],
+   "read_sha256": "311b03a0b89fb9856ef47c77b82fd36f6b06a4e910413faa2c1f3c63559bb8b3",
+   "replaces": [
+    "MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+    "MiMo-V2.6-Distill-Qwen-9B-Q8_0.gguf"
+   ],
+   "source": {
+    "bytes": 5841049120,
+    "file": "MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
+    "repo": "bartowski/MiMo-V2.6-Distill-Qwen-9B-GGUF",
+    "revision": "4371da10c84fb26da3592d4cf312d24aa82b7b65",
+    "sha256": "4bca6f18c73f72270c7a20c2ea2bea581de8246e318714277120369d34048c81"
+   }
+  },
+  "minicpm5": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 5122880,
+   "derived_sha256": "e73479433951e97e9525e22af5440fe4c2fc888017999993e12467c811f87138",
+   "file": "MiniCPM5-2B-Q8_0.tokenizer.gguf",
+   "read_range": [
+    0,
+    5122873
+   ],
+   "read_sha256": "de6e20d28aa2712e484ee1c84f6652b0452049ea62aae2b32b3d72d200262109",
+   "replaces": [
+    "MiniCPM5-2B-Q8_0.gguf",
+    "MiniCPM5-2B-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 2679710688,
+    "file": "MiniCPM5-2B-Q8_0.gguf",
+    "repo": "openbmb/MiniCPM5-2B-GGUF",
+    "revision": "2079a22f3beaa4e306449978533478fe0522f4b3",
+    "sha256": "c5415f8989bf88a8288f1b55a3cc371af53c07b0faa220a63bd7a990cfaba078"
+   }
+  },
+  "minicpmv47": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 10938336,
+   "derived_sha256": "c1360d17b0f6b69e378b36ca53e6eca9512bcdc438f8f32b2f992b3179eb432c",
+   "file": "MiniCPM-V-4_7-35B-A3B-Q8_0.tokenizer.gguf",
+   "read_range": [
+    0,
+    10938323
+   ],
+   "read_sha256": "ea464270f1880bf0372192f1f1e6d32f214506edff81a398ee8401a7bb5e8b7d",
+   "replaces": [
+    "MiniCPM-V-4_7-35B-A3B-Q8_0.gguf",
+    "MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 36902368928,
+    "file": "MiniCPM-V-4_7-35B-A3B-Q8_0.gguf",
+    "repo": "openbmb/MiniCPM-V-4.7-35B-A3B-gguf",
+    "revision": "cf943fbe32f840b20ca05ccc146e7dc72baf9a9b",
+    "sha256": "851fdec9d87d689342c3df04e509de4565ac3a96a226f06e7b12af651311b5ef"
+   }
+  },
+  "minicpmv47-fixed": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 10938336,
+   "derived_sha256": "c1360d17b0f6b69e378b36ca53e6eca9512bcdc438f8f32b2f992b3179eb432c",
+   "file": "MiniCPM-V-4_7-35B-A3B-Q8_0.tokenizer.gguf",
+   "read_range": [
+    0,
+    10938323
+   ],
+   "read_sha256": "ea464270f1880bf0372192f1f1e6d32f214506edff81a398ee8401a7bb5e8b7d",
+   "replaces": [
+    "MiniCPM-V-4_7-35B-A3B-Q8_0.gguf",
+    "MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 36902368928,
+    "file": "MiniCPM-V-4_7-35B-A3B-Q8_0.gguf",
+    "repo": "openbmb/MiniCPM-V-4.7-35B-A3B-gguf",
+    "revision": "cf943fbe32f840b20ca05ccc146e7dc72baf9a9b",
+    "sha256": "851fdec9d87d689342c3df04e509de4565ac3a96a226f06e7b12af651311b5ef"
+   }
+  },
+  "mistral": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 740704,
+   "derived_sha256": "57e26580e02d713ec3db14f65a566562e1cee19e052221fe7a0056b50ac0b476",
+   "file": "Mistral-7B-Instruct-v0.3-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    740685
+   ],
+   "read_sha256": "119f095a0d8088fed0f56068b78673eae2eed09b7963dcd6064e8c8767aa3a64",
+   "replaces": [
+    "Mistral-7B-Instruct-v0.3-Q4_K_M.gguf",
+    "Mistral-7B-Instruct-v0.3-Q8_0.gguf"
+   ],
+   "source": {
+    "bytes": 4372812000,
+    "file": "Mistral-7B-Instruct-v0.3-Q4_K_M.gguf",
+    "repo": "bartowski/Mistral-7B-Instruct-v0.3-GGUF",
+    "revision": "61fd4167fff3ab01ee1cfe0da183fa27a944db48",
+    "sha256": "1270d22c0fbb3d092fb725d4d96c457b7b687a5f5a715abe1e818da303e562b6"
+   }
+  },
+  "mistral-file": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 740704,
+   "derived_sha256": "57e26580e02d713ec3db14f65a566562e1cee19e052221fe7a0056b50ac0b476",
+   "file": "Mistral-7B-Instruct-v0.3-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    740685
+   ],
+   "read_sha256": "119f095a0d8088fed0f56068b78673eae2eed09b7963dcd6064e8c8767aa3a64",
+   "replaces": [
+    "Mistral-7B-Instruct-v0.3-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 4372812000,
+    "file": "Mistral-7B-Instruct-v0.3-Q4_K_M.gguf",
+    "repo": "bartowski/Mistral-7B-Instruct-v0.3-GGUF",
+    "revision": "61fd4167fff3ab01ee1cfe0da183fa27a944db48",
+    "sha256": "1270d22c0fbb3d092fb725d4d96c457b7b687a5f5a715abe1e818da303e562b6"
+   }
+  },
+  "mistral-nemo": {
+   "basis": "chosen by R6.166's order (publisher, roster quantizer, big community)",
+   "derived_bytes": 7864352,
+   "derived_sha256": "46ca77e121ac8985c854373beb1f2f51659ea6b001978864e7dc6b3e633e324e",
+   "file": "Mistral-Nemo-Instruct-2407-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    7864331
+   ],
+   "read_sha256": "adf9888e833f8120a75e3c834ead7013cb88fc1ee3b858ac1dd8988b22efcdd5",
+   "replaces": [
+    "Mistral-Nemo-Instruct-2407-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 7477208192,
+    "file": "Mistral-Nemo-Instruct-2407-Q4_K_M.gguf",
+    "repo": "bartowski/Mistral-Nemo-Instruct-2407-GGUF",
+    "revision": "a2dd64a0a76ea1bdb2bb6ab6fa5496b003c7c908",
+    "sha256": "7c1a10d202d8788dbe5628dc962254d10654c853cae6aaeca0618f05490d4a46"
+   }
+  },
+  "mistral-sys": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 8393184,
+   "derived_sha256": "2a3f98458294b8742e5eba10ba1f981653532a9b660feef9c37c1923e6cf77d6",
+   "file": "Ministral-3-3B-Instruct-2512-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    8393183
+   ],
+   "read_sha256": "38e51182bc1d7a450d4542ef9fb77d3b3fce9535a23f6133fa4a477c5b523b96",
+   "replaces": [
+    "Ministral-3-3B-Instruct-2512-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 2147023008,
+    "file": "Ministral-3-3B-Instruct-2512-Q4_K_M.gguf",
+    "repo": "mistralai/Ministral-3-3B-Instruct-2512-GGUF",
+    "revision": "eb599d408350ea2bb60452cb86be7c7b2fc28227",
+    "sha256": "9ed150d4367e68df0ac8e1540f6ddc65b42d0ee26378329d1ecbca60f93fc5f8"
+   }
+  },
+  "muse": {
+   "basis": "chosen by R6.166's order (publisher, roster quantizer, big community)",
+   "derived_bytes": 13070496,
+   "derived_sha256": "8a962d6ff9bc7782ce812199867b7d366e1484f68dd2f80a7837accb498ec147",
+   "file": "Muse-Glimmer-30B-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    13070473
+   ],
+   "read_sha256": "4e1764f6a3408159f12b66f2ff24d7fe15064ef1f7a37ab59785b4d54c2d138c",
+   "replaces": [
+    "Muse-Glimmer-30B-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 17306324000,
+    "file": "Muse-Glimmer-30B-Q4_K_M.gguf",
+    "repo": "bartowski/Muse-Glimmer-30B-GGUF",
+    "revision": "01e1b7c30e19e1823ee9a73dec51d12f59ec4857",
+    "sha256": "0d3fc85f61d10fdc84072f0bba6005d61c1ac5605a2627b0fd5ea4ff8194c384"
+   }
+  },
+  "nemotron-lightning": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 7871712,
+   "derived_sha256": "f50df90fe4c55f3d40123116d1ed336fca30495b22dd9e2fb3a683089396c27b",
+   "file": "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.tokenizer.gguf",
+   "read_range": [
+    0,
+    7871705
+   ],
+   "read_sha256": "3037cb6ca22a18e656de4256a7922b3b368f3e10a1bd04b9ea2eb49460f8ffdc",
+   "replaces": [
+    "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf"
+   ],
+   "source": {
+    "bytes": 18898091584,
+    "file": "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf",
+    "repo": "ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF",
+    "revision": "8cd082170ed313484be1cf44f256a5caa2cfdad3",
+    "sha256": "61f87e75974e4b535dcdf9aad056541a9514f1dfa4538b463b081d19b7a00e3c"
+   }
+  },
+  "nemotron-nano": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 7866912,
+   "derived_sha256": "2d7d1ebaf72b5f219df9a1a26d69d7a48c82f911852bbf59a2046e841ca3d069",
+   "file": "NVIDIA-Nemotron-Nano-9B-v2-Q8_0.tokenizer.gguf",
+   "read_range": [
+    0,
+    7866884
+   ],
+   "read_sha256": "9bcec3e5af2a3d350bd1f9a9e340c85005783ffc4ab751493dc1ee16e602653f",
+   "replaces": [
+    "NVIDIA-Nemotron-Nano-9B-v2-Q8_0.gguf"
+   ],
+   "source": {
+    "bytes": 9458093632,
+    "file": "NVIDIA-Nemotron-Nano-9B-v2-Q8_0.gguf",
+    "repo": "Joakimpalm-Zen/NVIDIA-Nemotron-Nano-9B-v2-Q8_0-GGUF",
+    "revision": "3b6a1cf5035f6bfecf5ec6c62942e197dcd589da",
+    "sha256": "d3224286484df1ae79c2b74d2a0913e1bbb5a364b0dd7c1061c95fa97ee608d7"
+   }
+  },
+  "nemotron3-nano": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 7876192,
+   "derived_sha256": "d476b5a5bc8ea8ed2aeeb6747ccf6e92f1a64f94d7a4df7d42221f1b893e8e29",
+   "file": "NVIDIA-Nemotron-3-Nano-30B-A3B-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    7876172
+   ],
+   "read_sha256": "03eaaa63d8a5d9aa41a0298db76796e51a6e57baacdb8acaca54defbcb349070",
+   "replaces": [
+    "NVIDIA-Nemotron-3-Nano-30B-A3B-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 22421827488,
+    "file": "NVIDIA-Nemotron-3-Nano-30B-A3B-Q4_K_M.gguf",
+    "repo": "ggml-org/NVIDIA-Nemotron-3-Nano-30B-A3B-GGUF",
+    "revision": "fe801509a580ff84a5728d4a9104e3f6f7e9b0dd",
+    "sha256": "0f111a0d49777a2a0178758b1aee14e5365c495987499401ef3ebe87754322a8"
+   }
+  },
+  "nemotron35-bolt": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 7874528,
+   "derived_sha256": "e423b1311bab565d96f82e37e7aa8e9dc6cf9dab616eff3535ab5b42686bf816",
+   "file": "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.tokenizer.gguf",
+   "read_range": [
+    0,
+    7874499
+   ],
+   "read_sha256": "73de7c82f77ac315cf4ee325814d5c1afdf4f396ecc66ded9e1766db8fdc8f22",
+   "replaces": [
+    "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf"
+   ],
+   "source": {
+    "bytes": 22018326528,
+    "file": "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf",
+    "repo": "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF",
+    "revision": "e0fecb69cb3e5e4c5e8a056fa2aec98c78e91246",
+    "sha256": "91d63363e782c8a3d5f4be42816eba8e0d42dd2530bd07a7d0d2dc440599af75"
+   }
+  },
+  "nemotron35-super": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 7874976,
+   "derived_sha256": "3fd9b356293922beec80d34ebad64eb7263aab3577b3ffa8d58ff43da4bcec74",
+   "file": "NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-Q4_0.tokenizer.gguf",
+   "read_range": [
+    0,
+    7874976
+   ],
+   "read_sha256": "194edf9c55c9985e70f11996569d16a63970b0846e2fa01e2caf7556bd8e5156",
+   "replaces": [
+    "NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-Q4_0.gguf"
+   ],
+   "source": {
+    "bytes": 71933775840,
+    "file": "NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-Q4_0.gguf",
+    "repo": "ggml-org/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF",
+    "revision": "99144d1d7a318f045f1412a85bbb807f3c8a17a0",
+    "sha256": "502276c53b8e0173bfdabf3c06071631197eadd8beef44d0e69d1fba36d15e72"
+   }
+  },
+  "occamy-1.0-qwen35moe": {
+   "basis": "chosen by R6.166's order (publisher, roster quantizer, big community)",
+   "derived_bytes": 10942624,
+   "derived_sha256": "3bbd1cba9e20c8b6df7ec678c7c54abde3e2e135c88c50f37ea04a2e7a15d105",
+   "file": "occamy-1.0-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    10942599
+   ],
+   "read_sha256": "bde41adf46a6968c56b9d983a99d4e5616390800f743ea097316f4d05115f6c1",
+   "replaces": [
+    "occamy-1.0-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 21166757696,
+    "file": "occamy-1.0-Q4_K_M.gguf",
+    "repo": "Accio-Lab/occamy-1.0-GGUF",
+    "revision": "15027de49a5f8bbb5a131ed3fcfc1b54a543089d",
+    "sha256": "ffb25f763ff9c27f5f4e2adcdef399c5654f9f840fdac33dffe7035ba8266a87"
+   }
+  },
+  "olmo2": {
+   "basis": "chosen by R6.166's order (publisher, roster quantizer, big community)",
+   "derived_bytes": 3541696,
+   "derived_sha256": "61f5378d950a0c39d5c9aa73e77ec74b617e27170a5dcb8fd02d8819b24fe8dd",
+   "file": "OLMo-2-0425-1B-Instruct-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    3541680
+   ],
+   "read_sha256": "06f9a2fdd6bfea8a1310a8fb1c9ed43a7ff7bdce57a5b1dae9b6b524a4e9f27e",
+   "replaces": [
+    "OLMo-2-0425-1B-Instruct-tokenizer.gguf"
+   ],
+   "source": {
+    "bytes": 935515296,
+    "file": "OLMo-2-0425-1B-Instruct-Q4_K_M.gguf",
+    "repo": "allenai/OLMo-2-0425-1B-Instruct-GGUF",
+    "revision": "62f8c199538474c3e33ed5d7e0580abd66686a27",
+    "sha256": "abd8187934a438fbf7cfff0a1de5b9d2793ce913f158794df1951dcba6c93cc6"
+   }
+  },
+  "olmo3": {
+   "basis": "chosen by R6.166's order (publisher, roster quantizer, big community)",
+   "derived_bytes": 3541216,
+   "derived_sha256": "405de562d17486a9a28efe55b8483b61a209c78892c5029359fdff1565e31da0",
+   "file": "Olmo-3-7B-Think-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    3541212
+   ],
+   "read_sha256": "b013971883d22a8c24f85e66f4cfcc3a79fe13189429052d7316e2e749406a28",
+   "replaces": [
+    "Olmo-3-7B-Think-tokenizer.gguf"
+   ],
+   "source": {
+    "bytes": 4471600960,
+    "file": "Olmo-3-7B-Think-Q4_K_M.gguf",
+    "repo": "unsloth/Olmo-3-7B-Think-GGUF",
+    "revision": "1dcda0d5e447e9da698330014e38a9080616f2df",
+    "sha256": "fff99a0185f28daff91a6871169be9cf5db9b1e3e70aea1394a93ea09fca5a64"
+   }
+  },
+  "olmo3-gguf": {
+   "basis": "chosen by R6.166's order (publisher, roster quantizer, big community)",
+   "derived_bytes": 3541216,
+   "derived_sha256": "405de562d17486a9a28efe55b8483b61a209c78892c5029359fdff1565e31da0",
+   "file": "Olmo-3-7B-Think-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    3541212
+   ],
+   "read_sha256": "b013971883d22a8c24f85e66f4cfcc3a79fe13189429052d7316e2e749406a28",
+   "replaces": [
+    "Olmo-3-7B-Think-tokenizer.gguf"
+   ],
+   "source": {
+    "bytes": 4471600960,
+    "file": "Olmo-3-7B-Think-Q4_K_M.gguf",
+    "repo": "unsloth/Olmo-3-7B-Think-GGUF",
+    "revision": "1dcda0d5e447e9da698330014e38a9080616f2df",
+    "sha256": "fff99a0185f28daff91a6871169be9cf5db9b1e3e70aea1394a93ea09fca5a64"
+   }
+  },
+  "ornith": {
+   "basis": "chosen by R6.166's order (publisher, roster quantizer, big community)",
+   "derived_bytes": 10942368,
+   "derived_sha256": "217e290a307ebddc61eea1668a7fd75cffa450acc1aac1234a2c2189ba9fe404",
+   "file": "ornith-1.0-9b-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    10942337
+   ],
+   "read_sha256": "6296c91903c3c05d682a82cf41ca3d66ae791706ef163e9c88e5b39678094a39",
+   "replaces": [
+    "Ornith-1.0-9B-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 5629108704,
+    "file": "ornith-1.0-9b-Q4_K_M.gguf",
+    "repo": "ornith-ai/Ornith-1.0-9B-GGUF",
+    "revision": "3296bc7a404871a72ac3f1903f561459c09b5c17",
+    "sha256": "5720d1f671b4996481274fffe01868c3c36e87c135cc8538471cc7bd6087b106"
+   }
+  },
+  "ornith15-35b-a3b": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 10942944,
+   "derived_sha256": "1816642f8d2084c3d225032b83f6835b9dc0a9f1c49ba07dd5113767f7ef48f1",
+   "file": "Ornith-1.5-35B-Q8_0.tokenizer.gguf",
+   "read_range": [
+    0,
+    10942935
+   ],
+   "read_sha256": "88d518ec7a87cfc0c6eb8221f8083b1dc4c8dc39adcb64bbb92d6d2da9e0bcb7",
+   "replaces": [
+    "Ornith-1.5-35B-Q8_0.gguf",
+    "Ornith-1.5-35B-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 37802149280,
+    "file": "Ornith-1.5-35B-Q8_0.gguf",
+    "repo": "ornith-ai/Ornith-1.5-35B-A3B-GGUF",
+    "revision": "12393612fd4f730ff5aadc23e9b8f9648aa49ceb",
+    "sha256": "de46c4baf4b4dd85ea438bb0f757f21c38841a353506579979bba114311658c3"
+   }
+  },
+  "phi3": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 727040,
+   "derived_sha256": "4abb4ad933617e22b10e09880ca52a961221b2ae7ef6f3382f21a5205d30ee48",
+   "file": "Phi-3.5-mini-instruct-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    727029
+   ],
+   "read_sha256": "b7ba7fc903a26f1a743cb71f5d7322daf39d0d5ffd45e7ecd0f8b7a6c3583de3",
+   "replaces": [
+    "Phi-3.5-mini-instruct-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 2393232672,
+    "file": "Phi-3.5-mini-instruct-Q4_K_M.gguf",
+    "repo": "bartowski/Phi-3.5-mini-instruct-GGUF",
+    "revision": "6d70da17e749a471ccb62ade694486011a75cda3",
+    "sha256": "e4165e3a71af97f1b4820da61079826d8752a2088e313af0c7d346796c38eff5"
+   }
+  },
+  "phi4mini": {
+   "basis": "chosen by R6.166's order (publisher, roster quantizer, big community)",
+   "derived_bytes": 8239776,
+   "derived_sha256": "b8c5b264fefcba95a51a4adb6c65cd28b5c371cf7da18f00235abd34bdbdaaa6",
+   "file": "microsoft_Phi-4-mini-instruct-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    8239768
+   ],
+   "read_sha256": "138b634193e31919035ad7e60a9a6976365c68f542980f5d8cce074ec9c8adf8",
+   "replaces": [
+    "Phi-4-mini-instruct-q4_0.gguf"
+   ],
+   "source": {
+    "bytes": 2491874688,
+    "file": "microsoft_Phi-4-mini-instruct-Q4_K_M.gguf",
+    "repo": "bartowski/microsoft_Phi-4-mini-instruct-GGUF",
+    "revision": "7ff82c2aaa4dde30121698a973765f39be5288c0",
+    "sha256": "01999f17c39cc3074afae5e9c539bc82d45f2dd7faa3917c66cbef76fce8c0c2"
+   }
+  },
+  "qwen3-coder": {
+   "basis": "tests/compatibility/models.json sha256, on the Hub",
+   "derived_bytes": 5935904,
+   "derived_sha256": "0364e24f2f2a7b8bbadff2f6f9aeac28dce19a4a45012558f2d5e9414cf7b02c",
+   "file": "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    5935891
+   ],
+   "read_sha256": "d43c03c9d582ca5441ee829d37b50cbb6fbea3c5ad5c15a031ccfa55be3dcc3a",
+   "replaces": [
+    "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 18632186176,
+    "file": "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf",
+    "repo": "lmstudio-community/Qwen3-Coder-30B-A3B-Instruct-GGUF",
+    "revision": "1f4ceb1041258b3fbfe59e1175d1321c6b41863b",
+    "sha256": "79ad15a5ee3caddc3f4ff0db33a14454a5a3eb503d7fa1c1e35feafc579de486"
+   }
+  },
+  "qwen35-0.8b": {
+   "basis": "chosen by R6.166's order (publisher, roster quantizer, big community)",
+   "derived_bytes": 10943104,
+   "derived_sha256": "cb50f708c4d2c29a538d0d6504f816067d71cd83194fe7748e1353fdd1343f57",
+   "file": "Qwen3.5-0.8B-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    10943082
+   ],
+   "read_sha256": "76b06ce4c03777ad28f54b0e518fb0d8fe04ce8c0d4e4526a6669b86d0902339",
+   "replaces": [
+    "Qwen3.5-0.8B-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 532517120,
+    "file": "Qwen3.5-0.8B-Q4_K_M.gguf",
+    "repo": "unsloth/Qwen3.5-0.8B-GGUF",
+    "revision": "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+    "sha256": "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517"
+   }
+  },
+  "qwen35-4b": {
+   "basis": "chosen by R6.166's order (publisher, roster quantizer, big community)",
+   "derived_bytes": 10943104,
+   "derived_sha256": "5b6300c305c3d2920507849956d4b36e8161a17f9634077375070d2ab7b1a54e",
+   "file": "Qwen3.5-4B-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    10943081
+   ],
+   "read_sha256": "2198c666383ea6d5d34fbf3d5da92e19e68d2c630b4d003f6871986eaeebd252",
+   "replaces": [
+    "Qwen3.5-4B-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 2740937888,
+    "file": "Qwen3.5-4B-Q4_K_M.gguf",
+    "repo": "unsloth/Qwen3.5-4B-GGUF",
+    "revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+    "sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"
+   }
+  },
+  "qwen36-27b": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 10942592,
+   "derived_sha256": "dbb3b12d4774edd8f4b2254a1196f436ff02555a504e968e6c37197a7eb538b7",
+   "file": "Qwen3.6-27B-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    10942570
+   ],
+   "read_sha256": "da30886f8c1e2da98d21cb0a6cab5dd6cfeef58a7b609f211f091ba6b0ce6b74",
+   "replaces": [
+    "Qwen3.6-27B-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 19095766304,
+    "file": "Qwen3.6-27B-Q4_K_M.gguf",
+    "repo": "ggml-org/Qwen3.6-27B-GGUF",
+    "revision": "1132d03976d88e30a09ab0ddbf1531d5e1b46e7c",
+    "sha256": "65b753ea835627f7b511143c6ceb976525c7f21f5df8c664bc0a9c23d1c49921"
+   }
+  },
+  "qwen36-35b-a3b": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 10943168,
+   "derived_sha256": "546a8602f8c852e3516c308765f6f31ed6a962655ceadf8a3dd5800b47c53f67",
+   "file": "Qwen_Qwen3.6-35B-A3B-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    10943153
+   ],
+   "read_sha256": "8fed061d7fc1b1f789a2b3a504b3fa4f6a703295453770b9337db2069a93c3bf",
+   "replaces": [
+    "Qwen_Qwen3.6-35B-A3B-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 22285080192,
+    "file": "Qwen_Qwen3.6-35B-A3B-Q4_K_M.gguf",
+    "repo": "bartowski/Qwen_Qwen3.6-35B-A3B-GGUF",
+    "revision": "5c2410d71524f4f72b023ce8daf7a80528226d5f",
+    "sha256": "b46fedd33e0bfb0cae308aa3c158d0a4b2c4a1d2185a1ed6f093cdaf39064772"
+   }
+  },
+  "qwen38": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 10945408,
+   "derived_sha256": "6df9a6f2e07ef1bd972d7b655e9eeed9fb83e580938f6e10459e16b4aa2c6e43",
+   "file": "Qwen3.8-27B-UD-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    10945379
+   ],
+   "read_sha256": "ae3aacdfa0a4177859d305cfc7fb0df9ead527cef239bf17dc6370dc47635ed1",
+   "replaces": [
+    "Qwen3.8-27B-UD-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 16464440224,
+    "file": "Qwen3.8-27B-UD-Q4_K_M.gguf",
+    "repo": "unsloth/Qwen3.8-27B-GGUF",
+    "revision": "4ca720788d1e01f1bff70c033e0d0028fd02e502",
+    "sha256": "322e194ff79741c7baa497c240f677f54b201b0efab44ca8e50f122b39123482"
+   }
+  },
+  "sage-a1.5-qwen35moe": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 10943776,
+   "derived_sha256": "a346213a5cc4f54c00a7e0f809e2e9376a0d05beb649bc67d4eaa809d147eb9a",
+   "file": "Sage-A1.5-Q6_K.tokenizer.gguf",
+   "read_range": [
+    0,
+    10943769
+   ],
+   "read_sha256": "021189df9579eb8e2aab21ec85eae1fbf3b7a07e3ea66f04fedb0e5dd4c36449",
+   "replaces": [
+    "Sage-A1.5-Q6_K.gguf",
+    "Sage-A1.5-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 29208731872,
+    "file": "Sage-A1.5-Q6_K.gguf",
+    "repo": "InternScience/Sage-A1.5-Q6_K-GGUF",
+    "revision": "8dfbf093a3e252e047a72f5cda56133a3cbd9ddd",
+    "sha256": "6862a4df34d209fc83d454f491460a4ebac23d1778c563b3266acf81bcd2397e"
+   }
+  },
+  "smollm2": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 1769792,
+   "derived_sha256": "fef51d4ee5231b2605e2477e67c0008d3f919f3c278dc54ffea7efcf76abc797",
+   "file": "SmolLM2-135M-Instruct-Q8_0.tokenizer.gguf",
+   "read_range": [
+    0,
+    1769787
+   ],
+   "read_sha256": "9dd13667f835103d5a1f140f9895d309bb65bc01ed679e1fd8e414f3a24a1cf8",
+   "replaces": [
+    "SmolLM2-135M-Instruct-Q8_0.gguf"
+   ],
+   "source": {
+    "bytes": 144811360,
+    "file": "SmolLM2-135M-Instruct-Q8_0.gguf",
+    "repo": "bartowski/SmolLM2-135M-Instruct-GGUF",
+    "revision": "09816acd5d99df7be770d85ea30822623dab342c",
+    "sha256": "5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83"
+   }
+  },
+  "spark": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 5370720,
+   "derived_sha256": "9fc139035ec23d0fc4d3f4f080cfc9ca94062feea4c36630ce0609234c65c83c",
+   "file": "Spark-X2.6-4B-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    5370706
+   ],
+   "read_sha256": "534a38e4781bb03d7977be66cc86b18e9863bc0c870ab02b6e9abf3f7095468c",
+   "replaces": [
+    "Spark-X2.6-4B-Q4_K_M.gguf",
+    "Spark-X2.6-1.7B-Q8_0.gguf"
+   ],
+   "source": {
+    "bytes": 3543441312,
+    "file": "Spark-X2.6-4B-Q4_K_M.gguf",
+    "repo": "XHToken/Spark-X2.6-4B-GGUF",
+    "revision": "0e8aa39a34063946ce07bbaaff392093b11b6829",
+    "sha256": "91cb2811aebb47ac916aa619d27d4cdd7f4143106b7917accb8ead4cd7f5cbd9"
+   }
+  },
+  "spark25": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 5370464,
+   "derived_sha256": "b87dbc75917f6e5d6ee8573368a0335398d5e2c5d6379ef1cda0e15bf55c43df",
+   "file": "Spark-X2.5-4B-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    5370453
+   ],
+   "read_sha256": "319c71f331891838cae42ebfcf0e973a29c4491c2042e280f9b9e30469a5b4ce",
+   "replaces": [
+    "Spark-X2.5-4B-Q4_K_M.gguf",
+    "Spark-X2.6-1.7B-Q8_0.gguf"
+   ],
+   "source": {
+    "bytes": 2600224352,
+    "file": "Spark-X2.5-4B-Q4_K_M.gguf",
+    "repo": "XHToken/Spark-X2.5-4B-GGUF",
+    "revision": "9826e0be84e6e6e8b9668abc91421109a1df1e2d",
+    "sha256": "adfcfa19a4ed6a5985da8bf565fe15f8e1a7e131d79bae2d19d48d1c40109428"
+   }
+  },
+  "stablelm2": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 3543488,
+   "derived_sha256": "e7c156400ab3f175f77da1a2b6f09f8d0aeea9baeac5a2ede5ebd93424a2f2d8",
+   "file": "stablelm-2-1_6b-chat.Q8_0.tokenizer.gguf",
+   "read_range": [
+    0,
+    3543477
+   ],
+   "read_sha256": "8c1764bd69a7e2190749630da5edf03bcf2f52736d1bf9da3ef894d294484ccb",
+   "replaces": [
+    "stablelm-2-1_6b-chat.Q8_0.gguf"
+   ],
+   "source": {
+    "bytes": 1751882848,
+    "file": "stablelm-2-1_6b-chat.Q8_0.gguf",
+    "repo": "mradermacher/stablelm-2-1_6b-chat-GGUF",
+    "revision": "037d59f734d37096f8317ddf9f732ceaa857f0af",
+    "sha256": "70fa97127815cffc3e5dd004976c8986fca1011c74bb8fd581c784cdc00b9760"
+   }
+  },
+  "trinity": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 7328064,
+   "derived_sha256": "3fcaccf8185c81306079f3921857b3a723091ae36f8ca0950c2d4241aa5d0704",
+   "file": "Trinity-Nano-Preview-Q8_0.tokenizer.gguf",
+   "read_range": [
+    0,
+    7328064
+   ],
+   "read_sha256": "49eb6eebceb6823d39a97f8fa081a71d1100d9165f80dbee2e53dfdd0e2ac7e0",
+   "replaces": [
+    "Trinity-Nano-Preview-Q8_0.gguf"
+   ],
+   "source": {
+    "bytes": 6531428640,
+    "file": "Trinity-Nano-Preview-Q8_0.gguf",
+    "repo": "arcee-ai/Trinity-Nano-Preview-GGUF",
+    "revision": "2aa08593b79242d224da0215fb36924dcc0f87ea",
+    "sha256": "5fcc2428c325e8b2035d280ff28c4c659ea240ce317a9536f230acfc352b79d1"
+   }
+  },
+  "tulu3": {
+   "basis": "chosen by R6.166's order (publisher, roster quantizer, big community)",
+   "derived_bytes": 7820032,
+   "derived_sha256": "6e6d670baf0aa288c8291797b349c0e7a93ccfd3398c99316cde5aaefa3bdbd2",
+   "file": "Llama-3.1-Tulu-3-8B-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    7820010
+   ],
+   "read_sha256": "a1ca1e0fa736fe8f5836f4059235bcccf8dc70e86cc45485f04b1f80c48982b8",
+   "replaces": [
+    "Llama-3.1-Tulu-3-8B-tokenizer.gguf"
+   ],
+   "source": {
+    "bytes": 4920780992,
+    "file": "Llama-3.1-Tulu-3-8B-Q4_K_M.gguf",
+    "repo": "bartowski/Llama-3.1-Tulu-3-8B-GGUF",
+    "revision": "0a0c4fcc19923626e71686a41302090dc3cd356c",
+    "sha256": "12c3f945020278557768e6ecbdf2b410fe82db8ec179ea09f65d5f73e825383c"
+   }
+  },
+  "tulu3-olmo2": {
+   "basis": "chosen by R6.166's order (publisher, roster quantizer, big community)",
+   "derived_bytes": 3541312,
+   "derived_sha256": "79a7a31485d3d8b72cddaee186b4b6b082598d1719317941409346ac2c2999b5",
+   "file": "OLMo-2-0325-32B-Instruct-Q4_0.tokenizer.gguf",
+   "read_range": [
+    0,
+    3541294
+   ],
+   "read_sha256": "ecadcaf9a915161f1032b0024c3be4151b54e6336c0bfef029814f4ace4588bd",
+   "replaces": [
+    "OLMo-2-0325-32B-Instruct-tokenizer.gguf"
+   ],
+   "source": {
+    "bytes": 18271453216,
+    "file": "OLMo-2-0325-32B-Instruct-Q4_0.gguf",
+    "repo": "allenai/OLMo-2-0325-32B-Instruct-GGUF",
+    "revision": "66b39389b9c7839798fb4c9b85c849f194ad8c67",
+    "sha256": "81360c3bb1e02f3cc61e066220b18f5fbac36347c98f131023256ff7c17a0adf"
+   }
+  },
+  "zephyr": {
+   "basis": "chosen by R6.166's order (publisher, roster quantizer, big community)",
+   "derived_bytes": 717632,
+   "derived_sha256": "8321f18a504b478734c0e8ec8c1b57e06a6d7effb16904db4ac6b0813cbc37f2",
+   "file": "zephyr-7b-beta.Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    717607
+   ],
+   "read_sha256": "5f95839a8a3db187ea87bdcf979c3115ba1ed9d8bde32fcafa12eeda9497d118",
+   "replaces": [
+    "zephyr-7b-beta-Q4_K_M.gguf"
+   ],
+   "source": {
+    "bytes": 4368438976,
+    "file": "zephyr-7b-beta.Q4_K_M.gguf",
+    "repo": "TheBloke/zephyr-7B-beta-GGUF",
+    "revision": "e4714d14e9652aa9658fa937732cceadc63ac42e",
+    "sha256": "503580dce392c6e64669ad21a77023ba2a17baa0c381250fb67c11ba6406a85e"
+   }
+  }
+ },
+ "former": {
+  "Mistral-Nemo-Instruct-2407-Q4_K_M.gguf": {
+   "note": "recorded in tests/compatibility/models.json; no longer published at any revision R6.166 found (the publisher's current file differs)",
+   "sha256": "5964f3e6d9c17b99e3d2174022048f3ec58b12ee8fefa987888e0562d070d52e"
+  },
+  "gemma-4-12B-it-Q4_K_M.gguf": {
+   "note": "recorded in tests/compatibility/models.json; no longer published at any revision R6.166 found (the publisher's current file differs)",
+   "sha256": "e4db6f8c1e48f7297069fa23ca3ff34e0b0155f8de5485498ed9a0e59944bc8c"
+  }
+ },
+ "schema": "xyntetik.runner.tokenizer-sources.v1"
+}

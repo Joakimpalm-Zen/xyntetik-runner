@@ -130,7 +130,7 @@ OLMO3_CANNOT = {
 
 class Family:
     def __init__(self, runner, source, note="", tool_family=False,
-                 thinking_var=None, skip=None, tokenizer=(), cannot=None,
+                 thinking_var=None, skip=None, cannot=None,
                  oracle_tool_shape=None, call_ids=None, content_parts=False,
                  reasoning_history=False, reasoning_keys=(), hostile_args=False,
                  developer_role=False, trims_content=False):
@@ -140,12 +140,10 @@ class Family:
         self.tool_family = tool_family  # matrix includes the tool rows
         self.thinking_var = thinking_var
         self.skip = skip                # reason this family has no oracle
-        # GGUF basenames that carry THIS family's tokenizer, best first. The
-        # token-level check needs a tokenizer, and only a tokenizer from the
-        # same family answers the question: borrowing another family's would
-        # manufacture agreement (or disagreement) out of an unrelated vocab.
-        # Several names because a shelf may hold any quant of the checkpoint.
-        self.tokenizer = tokenizer
+        # The family's tokenizer (R6.166) is not named here: it is the vocab-only file
+        # tests/compatibility/tokenizer-sources.json pins for this family, derived from a pinned
+        # published GGUF of the same checkpoint (only a tokenizer from the same family answers the
+        # token question; borrowing another's would manufacture agreement from an unrelated vocab).
         # The reference template reads a content part-array itself (LFM2's
         # parse_content joins the text parts with nothing between), so the
         # content-array case hands it the array, not runner's joined string.
@@ -203,8 +201,7 @@ FAMILIES = {
     # turns, the eos after an assistant turn. Runner detected it as zephyr until then (every turn ending with </s>).
     "olmo2": Family(
         "olmo2", ("hf", "allenai/OLMo-2-0425-1B-Instruct"),
-        note="OLMo 2 Instruct; publisher revision 48d788eca847d4d7548f375ad03d3c9312f6139e",
-        tokenizer=("OLMo-2-0425-1B-Instruct-tokenizer.gguf",)),
+        note="OLMo 2 Instruct; publisher revision 48d788eca847d4d7548f375ad03d3c9312f6139e"),
     # Tulu 3's template (R4.50.11): OLMo 2's turns with no BOS written (the tokenizer's, when it adds one) and the
     # FILE'S OWN eos after an assistant turn. Llama-3.1-Tulu-3 8B, 70B and 405B and OLMo-2-0325-32B-Instruct ship it
     # byte for byte; one family per vocabulary, because the eos it spells is the file's: Tulu 3's <|end_of_text|>,
@@ -212,44 +209,37 @@ FAMILIES = {
     "tulu3": Family(
         "tulu3", ("hf", "allenai/Llama-3.1-Tulu-3-8B"),
         note="Tulu 3; publisher revision 666943798adbde0b1aff34626007e26986a3c107 (70B cfc1d855, 405B eac9accd: "
-             "the same template)",
-        tokenizer=("Llama-3.1-Tulu-3-8B-tokenizer.gguf",)),
+             "the same template)"),
     "tulu3-olmo2": Family(
         "tulu3-olmo2", ("hf", "allenai/OLMo-2-0325-32B-Instruct"),
-        note="OLMo 2 Instruct 32B, Tulu 3's template; publisher revision 6be039a1d9a088cf7f1b835cf1f570d0eac956f8",
-        tokenizer=("OLMo-2-0325-32B-Instruct-tokenizer.gguf",)),
+        note="OLMo 2 Instruct 32B, Tulu 3's template; publisher revision 6be039a1d9a088cf7f1b835cf1f570d0eac956f8"),
     "olmo3": Family(
         "olmo3", ("hf", "allenai/Olmo-3-7B-Think"),
         note="OLMo 3 Think native fields; publisher revision d97e442d",
-        reasoning_history=True, tokenizer=("Olmo-3-7B-Think-tokenizer.gguf",), cannot=OLMO3_CANNOT),
+        reasoning_history=True, cannot=OLMO3_CANNOT),
     "olmo3-gguf": Family(
         "olmo3", ("hf-gguf", "unsloth/Olmo-3-7B-Think-GGUF"),
         note="Hub's parsed GGUF chat_template, metadata only; revision 1dcda0d5",
-        reasoning_history=True, tokenizer=("Olmo-3-7B-Think-tokenizer.gguf",), cannot=OLMO3_CANNOT),
+        reasoning_history=True, cannot=OLMO3_CANNOT),
     "inkling2": Family(
         "inkling2", ("hf", "thinkingmachines/Inkling-2-Mini"),
         note="Publisher revision b85c3cfa615fc413cc9af3379f491b963f3b586a",
         tool_family=True, content_parts=True, reasoning_history=True, hostile_args=True,
         developer_role=True,
         cannot={"developer-turn": ("reference", "publisher raises Unknown message role"),
-                "developer-mid-history": ("reference", "publisher raises Unknown message role")},
-        tokenizer=("Inkling-2-Mini-tokenizer.gguf",)),
+                "developer-mid-history": ("reference", "publisher raises Unknown message role")}),
     "qwen3-coder": Family(
         "qwen3-coder", ("hf", "Qwen/Qwen3-Coder-30B-A3B-Instruct"),
-        tool_family=True,
-        tokenizer=("Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf",)),
+        tool_family=True),
     "chatml": Family(
         "chatml", ("hf", "Qwen/Qwen2.5-7B-Instruct"),
         note="generic ChatML; Qwen2.5 is the concrete checkpoint the repo "
              "tests against (models/Qwen2.5-7B-Instruct-Q4_K_M.gguf)",
-        tool_family=True,
-        tokenizer=("Qwen2.5-7B-Instruct-Q4_K_M.gguf",
-                   "Qwen2.5-7B-Instruct-Q8_0.gguf", "qwen2.5-1.5b-instruct-q8_0.gguf")),
+        tool_family=True),
     "chatml-think": Family(
         "chatml-think", ("hf", "Qwen/Qwen3-4B"),
         note="src/template.h cites 'Qwen/Qwen3-* tokenizer_config.json'",
-        tool_family=True, thinking_var="enable_thinking",
-        tokenizer=("Qwen3-4B-Q4_K_M.gguf", "Qwen3-4B-Q8_0.gguf")),
+        tool_family=True, thinking_var="enable_thinking"),
     # JetBrains Mellum2.1 Thinking: ChatML with Qwen3's think shape and
     # Hermes-JSON tool calls; no empty thought block on a trailing assistant
     # turn. Its own template (4849 bytes, byte-identical to
@@ -260,8 +250,7 @@ FAMILIES = {
         ("gguf", "models/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf"),
         note="Mellum2.1-12B-A2.5B-Thinking's own template, read from the "
              "publisher's Q4_K_M",
-        tool_family=True, thinking_var="enable_thinking",
-        tokenizer=("Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf",)),
+        tool_family=True, thinking_var="enable_thinking"),
     # MiniCPM5 (openbmb): ChatML with Qwen3's think shape, read by the
     # chatml-think renderer (template_detect finds <|im_start|> and <think>
     # and none of the phrases that name a more specific family). Its own
@@ -271,8 +260,7 @@ FAMILIES = {
     "minicpm5": Family(
         "minicpm5", ("hf", "openbmb/MiniCPM5-2B"),
         note="openbmb/MiniCPM5-2B chat_template.jinja at f9740005",
-        tool_family=True, thinking_var="enable_thinking",
-        tokenizer=("MiniCPM5-2B-Q8_0.gguf", "MiniCPM5-2B-Q4_K_M.gguf")),
+        tool_family=True, thinking_var="enable_thinking"),
     # Liquid LFM2 / LFM2.5: ChatML with the declarations as one `List of
     # tools: [...]` line in the system turn, the thought kept on the last
     # assistant turn only, results as their own `tool` turn, and calls as a
@@ -281,8 +269,7 @@ FAMILIES = {
         "lfm2", ("hf", "LiquidAI/LFM2.5-1.2B-Instruct"),
         note="LiquidAI/LFM2.5-1.2B-Instruct chat_template.jinja at 0f604ada",
         tool_family=True, content_parts=True, reasoning_history=True,
-        reasoning_keys=("thinking", "reasoning", "reasoning_content"), hostile_args=True,
-        tokenizer=("LFM2.5-1.2B-Instruct-Q8_0.gguf", "LFM2.5-350M-Q8_0.gguf")),
+        reasoning_keys=("thinking", "reasoning", "reasoning_content"), hostile_args=True),
     # LFM2.5-8B-A1B: the earlier LFM2.5 template its GGUF carries, with string
     # arguments raw, lists as Python's str(), and the thought read from
     # `thinking` alone and kept on every assistant turn after the last user
@@ -292,8 +279,7 @@ FAMILIES = {
         "lfm2-8b", ("gguf", "models/LFM2.5-8B-A1B-Q4_K_M.gguf"),
         note="the template embedded in LiquidAI/LFM2.5-8B-A1B-GGUF at 49c14831",
         tool_family=True, content_parts=True, reasoning_history=True,
-        reasoning_keys=("thinking",), hostile_args=True,
-        tokenizer=("LFM2.5-8B-A1B-Q4_K_M.gguf",)),
+        reasoning_keys=("thinking",), hostile_args=True),
     # LFM2.5-24B-A2B: the 1.2B's template with the thought kept on every
     # assistant turn after the last user turn and the generation prompt
     # opening it. Its own template (the same bytes in its GGUF) is the
@@ -304,8 +290,7 @@ FAMILIES = {
         "lfm2-24b", ("hf", "LiquidAI/LFM2.5-24B-A2B"),
         note="LiquidAI/LFM2.5-24B-A2B chat_template.jinja at 3fcfdbfa",
         tool_family=True, content_parts=True, reasoning_history=True,
-        reasoning_keys=("thinking", "reasoning", "reasoning_content"), hostile_args=True,
-        tokenizer=("LFM2.5-24B-A2B-Q4_K_M.gguf", "LFM2.5-8B-A1B-Q4_K_M.gguf")),
+        reasoning_keys=("thinking", "reasoning", "reasoning_content"), hostile_args=True),
     # XiaomiMiMo MiMo-V2.6-Distill-Qwen-9B: ChatML joined with no newlines,
     # a thought block on every assistant turn, a kept `tool` role and
     # Qwen3-Coder's XML written compact. Its own template (byte-identical in
@@ -313,9 +298,7 @@ FAMILIES = {
     "mimo": Family(
         "mimo", ("hf", "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B"),
         note="XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B chat_template.jinja at 1f09ddcc",
-        tool_family=True, thinking_var="enable_thinking",
-        tokenizer=("MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf",
-                   "MiMo-V2.6-Distill-Qwen-9B-Q8_0.gguf")),
+        tool_family=True, thinking_var="enable_thinking"),
     # XHToken Spark X2.6 and X2.5: DeepSeek-style turn tokens with ASCII role
     # tags, an always-written system block and GLM-style <arg_key> calls.
     # The three Spark tokenizer.json files (X2.5-4B, X2.6-4B, X2.6-1.7B) are
@@ -323,13 +306,11 @@ FAMILIES = {
     "spark": Family(
         "spark", ("hf", "XHToken/Spark-X2.6-4B"),
         note="XHToken/Spark-X2.6-4B chat_template.jinja at d1b5f260",
-        tool_family=True, thinking_var="enable_thinking",
-        tokenizer=("Spark-X2.6-4B-Q4_K_M.gguf", "Spark-X2.6-1.7B-Q8_0.gguf")),
+        tool_family=True, thinking_var="enable_thinking"),
     "spark25": Family(
         "spark25", ("hf", "XHToken/Spark-X2.5-4B"),
         note="XHToken/Spark-X2.5-4B chat_template.jinja at 0bcb3567",
-        tool_family=True, thinking_var="enable_thinking",
-        tokenizer=("Spark-X2.5-4B-Q4_K_M.gguf", "Spark-X2.6-1.7B-Q8_0.gguf")),
+        tool_family=True, thinking_var="enable_thinking"),
     # IFM K2-Horizon: <|ifm|im_start|> turns, a think block on every
     # assistant turn, markdown tool declarations and <ifm|tool_calls> blocks.
     # The oracle is the template the GGUFs carry (the same 43,040 bytes in
@@ -339,41 +320,30 @@ FAMILIES = {
         "k2-horizon", ("gguf", "models/K2-Horizon-1B-Q8_0.gguf"),
         note="the template embedded in IFM/K2-Horizon-0.9B-GGUF and "
              "IFM/K2-Horizon-7B-GGUF",
-        tool_family=True, thinking_var="enable_thinking",
-        tokenizer=("K2-Horizon-1B-Q8_0.gguf",)),
+        tool_family=True, thinking_var="enable_thinking"),
     # RecursiveSI flint: GLM-style role tokens with no end-of-turn token,
     # caller text through the template's flint_text filter, tools as a
     # <|system|> turn of their own, Spark's <arg_key> calls.
     "flint": Family(
         "flint", ("hf", "RecursiveSI/flint"),
         note="RecursiveSI/flint chat_template.jinja at 2a247be0",
-        tool_family=True, developer_role=True,
-        tokenizer=("flint-int4-q4_1.gguf",)),
+        tool_family=True, developer_role=True),
     "llama2": Family(
         "llama2", ("hf", "unsloth/llama-2-7b-chat"),
         note="meta-llama/Llama-2-7b-chat-hf is gated (HTTP 401); this mirror "
              "carries the identical Llama-2 template",
-        # TinyLlama ships Llama-2's tokenizer verbatim (same 32000-entry
-        # SPM vocab), so it answers the token question for this family when
-        # the 7B chat GGUF is not on the shelf. The report names the file
-        # that was actually used, so the substitution is never silent.
-        tokenizer=("llama-2-7b-chat-Q4_K_M.gguf", "tinyllama-q2k.gguf"),
         cannot={"consecutive-user": ALTERNATE,
                 "consecutive-assistant": ALTERNATE,
                 "system-mid-history": ALTERNATE}),
     "llama3": Family(
         "llama3", ("hf", "unsloth/Llama-3.2-3B-Instruct"),
         note="meta-llama/Llama-3.2-3B-Instruct is gated (HTTP 401); this "
-             "mirror carries the identical Llama-3.2 template",
-        tokenizer=("Llama-3.2-3B-Instruct-Q4_K_M.gguf",
-                   "Llama-3.2-3B-Instruct-Q8_0.gguf")),
-    "zephyr": Family("zephyr", ("hf", "HuggingFaceH4/zephyr-7b-beta"),
-                     tokenizer=("zephyr-7b-beta-Q4_K_M.gguf",)),
+             "mirror carries the identical Llama-3.2 template"),
+    "zephyr": Family("zephyr", ("hf", "HuggingFaceH4/zephyr-7b-beta")),
     "gemma": Family(
         "gemma", ("gguf", "models/google_gemma-3-4b-it-Q4_K_M.gguf"),
         note="google/gemma-3-4b-it is gated on HF (401); the GGUF the repo "
              "already tests against carries the same tokenizer.chat_template",
-        tokenizer=("google_gemma-3-4b-it-Q4_K_M.gguf",),
         cannot={"consecutive-user": ALTERNATE,
                 "consecutive-assistant": ALTERNATE,
                 "system-mid-history": ALTERNATE}),
@@ -399,8 +369,7 @@ FAMILIES = {
         # matrix generated no tool rows at all and the entire tool path was
         # UNMEASURED while the family reported CLEAN.
         tool_family=True,
-        thinking_var="enable_thinking",
-        tokenizer=("e2b-q40.gguf", "e4b-q4km.gguf")),
+        thinking_var="enable_thinking"),
     # The gemma-4 MAINLINE revision (12B, 26B-A4B, 31B; chat_template sha
     # ae53464b, byte-identical across the three). A SECOND gemma4 oracle, not
     # a replacement: gemma4 above stays the E-series (E2B) oracle. The two
@@ -410,9 +379,9 @@ FAMILIES = {
     # Decision 2026-08-19: keep E2B as the E-series oracle, add this.
     # The gemma-4 tokenizer vocab is byte-identical across every checkpoint
     # (verified: 262144 tokens / 514906 merges share one hash on 12B, 26B-A4B,
-    # E2B and E4B), so the token check falls back to the E-series GGUF when a
-    # mainline GGUF is not on the shelf -- the same vocabulary, not a borrowed
-    # one; the report still names the file it used.
+    # E2B and E4B), so any of them answers the token question; the pinned
+    # tokenizer file (R6.166) is the one tests/compatibility/tokenizer-sources.json
+    # names, and the report names it with its sha256.
     "gemma4-mainline": Family(
         "gemma4-mainline",
         ("gguf", "models/gemma-4-12B-it-Q4_K_M.gguf"),
@@ -421,18 +390,13 @@ FAMILIES = {
              "pre-seeded empty thought block on the thinking-off generation "
              "prompt",
         tool_family=True,
-        thinking_var="enable_thinking",
-        tokenizer=("gemma-4-12B-it-Q4_K_M.gguf",
-                   "gemma-4-26B-A4B-it-Q4_0.gguf", "e2b-q40.gguf")),
+        thinking_var="enable_thinking"),
     "mistral": Family("mistral", ("hf", "mistralai/Mistral-7B-Instruct-v0.3"),
                       tool_family=True, call_ids=MISTRAL_CALL_IDS,
-                      tokenizer=("Mistral-7B-Instruct-v0.3-Q4_K_M.gguf",
-                                 "Mistral-7B-Instruct-v0.3-Q8_0.gguf"),
                       cannot={"consecutive-user": ALTERNATE_AFTER_SYS,
                               "consecutive-assistant": ALTERNATE_AFTER_SYS,
                               "system-mid-history": ALTERNATE_AFTER_SYS}),
-    "phi3": Family("phi3", ("hf", "microsoft/Phi-3.5-mini-instruct"),
-                   tokenizer=("Phi-3.5-mini-instruct-Q4_K_M.gguf",)),
+    "phi3": Family("phi3", ("hf", "microsoft/Phi-3.5-mini-instruct")),
     "apertus": Family(
         "apertus", ("hf", "swiss-ai/Apertus-8B-Instruct-2509"),
         note="tests/test_template.c cites this repo's chat_template.jinja",
@@ -445,8 +409,6 @@ FAMILIES = {
         # list appended to the still-open assistant turn. Declared without
         # tool_family until 2026-08-14, so none of it had been compared.
         tool_family=True, oracle_tool_shape="flat-string",
-        tokenizer=("swiss-ai_Apertus-8B-Instruct-2509-Q4_K_M.gguf",
-                   "Apertus-8B-Instruct-2509-Q4_K_M.gguf"),
         cannot={"system-mid-history": NO_MID_SYSTEM_ROLE}),
     # Apertus v1.5 8B (R4.38.1): the text-only extraction's GGUFs embed
     # swiss-ai/Apertus-v1.5-8B's chat_template.jinja at 1519de0a byte for byte
@@ -459,7 +421,6 @@ FAMILIES = {
         note="the template embedded in andreasmartin/apertus-v1.5-8b-text-Q8_0-GGUF at 2028c318, "
              "byte-identical to swiss-ai/Apertus-v1.5-8B's chat_template.jinja at 1519de0a",
         tool_family=True, thinking_var="enable_thinking", reasoning_history=True,
-        tokenizer=("apertus-v1.5-8b-text-q8_0.gguf", "apertus-v1.5-8b-text-q4_k_m.gguf"),
         cannot={"system-mid-history": NO_MID_SYSTEM_ROLE}),
     "ornith": Family(
         "ornith", ("hf", "ornith-ai/Ornith-1.0-9B"),
@@ -467,7 +428,6 @@ FAMILIES = {
              "same checkpoint", tool_family=True, hostile_args=True,
         thinking_var="enable_thinking",
         trims_content=True,
-        tokenizer=("Ornith-1.0-9B-Q4_K_M.gguf",),
         cannot={"system-mid-history": NO_MID_SYSTEM}),
     # Ornith-1.5-35B-A3B (qwen35moe, R4.27.3): ornith-ai's GGUF carries its
     # own template (7,828 bytes, sha256 f55f5293), 1.0's with qwen36's
@@ -483,7 +443,6 @@ FAMILIES = {
         tool_family=True, hostile_args=True, developer_role=True,
         thinking_var="enable_thinking",
         trims_content=True,
-        tokenizer=("Ornith-1.5-35B-Q8_0.gguf", "Ornith-1.5-35B-Q4_K_M.gguf"),
         cannot={c: ("runner", "the ornith renderer refuses a system or "
                     "developer turn after history has started; this file's "
                     "template renders the conversation without it (drops it "
@@ -495,20 +454,17 @@ FAMILIES = {
              "thinking, function-XML tools; docs/granite-42-qwen38-cert-"
              "2026-09-06.md",
         tool_family=True, hostile_args=True, thinking_var="enable_thinking",
-        tokenizer=("Qwen3.8-27B-UD-Q4_K_M.gguf",),
         cannot={"system-mid-history": NO_MID_SYSTEM}),
     "granite42": Family(
         "granite42", ("hf", "ibm-granite/granite-4.2-3b"),
         note="ornith's declaration text and call syntax under granite 4.2's "
              "own renderer; docs/granite-42-qwen38-cert-2026-09-06.md",
-        tool_family=True, hostile_args=True, thinking_var="enable_thinking",
-        tokenizer=("granite-4.2-3b-Q4_K_M.gguf", "granite-4.2-8b-Q4_K_M.gguf")),
+        tool_family=True, hostile_args=True, thinking_var="enable_thinking"),
     "muse": Family(
         "muse", ("hf", "meta-models/Muse-Glimmer-30B"),
         note="src/template.c cites 'the model's OWN tokenizer.chat_template, "
              "read from the official meta-models GGUF'",
-        tool_family=True,
-        tokenizer=("Muse-Glimmer-30B-Q4_K_M.gguf",)),
+        tool_family=True),
     # ---- the golden pass, R6.7 (2026-09-07): every admitted family's own
     # publisher template, or the template embedded in the pinned file where
     # the publisher page is gated. The runner name is what template_detect
@@ -518,21 +474,18 @@ FAMILIES = {
         "trinity", ("hf", "arcee-ai/Trinity-Nano-Preview"),
         note="afmoe; ChatML with its own tools section, no default system, "
              "and a blank line after each assistant header and turn",
-        tool_family=True, tokenizer=("Trinity-Nano-Preview-Q8_0.gguf",)),
+        tool_family=True),
     "smollm2": Family(
         "chatml", ("hf", "HuggingFaceTB/SmolLM2-135M-Instruct"),
-        note="the smollm pre-tokenizer family; plain ChatML",
-        tokenizer=("SmolLM2-135M-Instruct-Q8_0.gguf",)),
+        note="the smollm pre-tokenizer family; plain ChatML"),
     "stablelm2": Family(
         "chatml", ("hf", "stabilityai/stablelm-2-1_6b-chat"),
-        note="the stablelm2 pre-tokenizer family; ChatML with a default system turn",
-        tokenizer=("stablelm-2-1_6b-chat.Q8_0.gguf",)),
+        note="the stablelm2 pre-tokenizer family; ChatML with a default system turn"),
     "hermes4": Family(
         "hermes4", ("hf", "NousResearch/Hermes-4-14B"),
         note="ChatML with its own system turn and tools preamble; reasoning "
              "is asked for through the system prompt (`thinking`)",
-        tool_family=True, thinking_var="thinking",
-        tokenizer=("NousResearch_Hermes-4-14B-Q4_K_M.gguf",)),
+        tool_family=True, thinking_var="thinking"),
     "phi4mini": Family(
         "phi4", ("hf", "microsoft/Phi-4-mini-instruct"),
         note="phi3's tags with no newlines. No tool rows: the template "
@@ -541,27 +494,23 @@ FAMILIES = {
              "becomes, and writes an assistant turn's content alone, so its "
              "render of a tool conversation is the conversation with the "
              "tools and the calls deleted. That is nothing to conform to; "
-             "the runner declares the tools through its generic envelope",
-        tokenizer=("Phi-4-mini-instruct-q4_0.gguf",)),
+             "the runner declares the tools through its generic envelope"),
     "granite40h": Family(
         "granite4", ("hf", "ibm-granite/granite-4.0-h-small"),
         note="granitehybrid; the 4.0 template with its tools section",
-        tool_family=True,
-        tokenizer=("granite-4.0-h-small-Q4_K_M.gguf", "granite-4.0-h-micro-Q4_K_M.gguf")),
+        tool_family=True),
     "qwen35-4b": Family(
         "qwen35", ("hf", "Qwen/Qwen3.5-4B"),
         note="ornith's template with the thought block kept only on the "
              "assistant turns after the last user query",
         tool_family=True, hostile_args=True, thinking_var="enable_thinking",
         trims_content=True,
-        tokenizer=("Qwen3.5-4B-Q4_K_M.gguf",),
         cannot={"system-mid-history": NO_MID_SYSTEM}),
     "qwen35-0.8b": Family(
         "qwen35-nothink", ("hf", "Qwen/Qwen3.5-0.8B"),
         note="the small Qwen 3.5 defaults thinking OFF in its template",
         tool_family=True, hostile_args=True, thinking_var="enable_thinking",
         trims_content=True,
-        tokenizer=("Qwen3.5-0.8B-Q4_K_M.gguf",),
         cannot={"system-mid-history": NO_MID_SYSTEM}),
     # MiniCPM-V 4.7 (qwen35moe, R4.27.6): openbmb's GGUF repository at
     # cf943fbe ships two sets with byte-identical weights. The thinking/ files
@@ -578,7 +527,6 @@ FAMILIES = {
              "files at cf943fbe, byte-identical to the repository's chat_template.jinja",
         tool_family=True, hostile_args=True, thinking_var="enable_thinking",
         content_parts=True, reasoning_history=True, trims_content=True,
-        tokenizer=("MiniCPM-V-4_7-35B-A3B-Q8_0.gguf", "MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf"),
         cannot={"system-mid-history": NO_MID_SYSTEM}),
     "minicpmv47-fixed": Family(
         "minicpmv-fixed", ("gguf", "models/MiniCPM-V-4_7-35B-A3B-Q8_0.gguf"),
@@ -586,7 +534,6 @@ FAMILIES = {
              "at cf943fbe: thinking fixed off",
         tool_family=True, hostile_args=True, thinking_var="enable_thinking",
         content_parts=True, reasoning_history=True, trims_content=True,
-        tokenizer=("MiniCPM-V-4_7-35B-A3B-Q8_0.gguf", "MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf"),
         cannot={"system-mid-history": NO_MID_SYSTEM}),
     # Cloudflare Clef-Flash (clef, on Qwen3.5-9B): the template embedded in
     # the pinned ggml-org Q4_K_M, byte-identical to chat_template.jinja in
@@ -597,7 +544,6 @@ FAMILIES = {
              "chat path of a decision model, served on its qwen35 backbone",
         tool_family=True, hostile_args=True, thinking_var="enable_thinking",
         trims_content=True,
-        tokenizer=("Clef-Flash-Q4_K_M.gguf", "Clef-Flash-Q8_0.gguf"),
         cannot={"system-mid-history": NO_MID_SYSTEM}),
     # Qwen3.6-35B-A3B (qwen35moe): Qwen 3.5's template with two changes, a
     # preserve_thinking switch (undefined by default, so the thought stays
@@ -610,7 +556,6 @@ FAMILIES = {
              "byte-identical in bartowski's GGUF at 5c2410d7",
         tool_family=True, thinking_var="enable_thinking", hostile_args=True,
         trims_content=True,
-        tokenizer=("Qwen_Qwen3.6-35B-A3B-Q4_K_M.gguf",),
         cannot={"system-mid-history": NO_MID_SYSTEM}),
     # Qwen3.6-27B (dense): the same template bytes as the 35B-A3B's (sha256
     # e84f32a2 at Qwen/Qwen3.6-27B 6a9e13bd), its own tokenizer; the R4.29
@@ -623,7 +568,6 @@ FAMILIES = {
              "byte-identical in ggml-org's GGUF at 1132d039",
         tool_family=True, thinking_var="enable_thinking", hostile_args=True,
         trims_content=True,
-        tokenizer=("Qwen3.6-27B-Q4_K_M.gguf",),
         cannot={"system-mid-history": NO_MID_SYSTEM}),
     # empero-ai's Qwen3.8-35B-A3B-Distill (qwen35moe, R4.27.1), a finetune of
     # Qwen3.6-35B-A3B: its GGUF carries Qwen3.6-35B-A3B's template byte for
@@ -636,7 +580,6 @@ FAMILIES = {
              "b1f9d1dc, byte-identical to empero-ai's chat_template.jinja at bcc2dbe2",
         tool_family=True, thinking_var="enable_thinking", hostile_args=True,
         trims_content=True,
-        tokenizer=("Qwen3.8-35B-A3B-Q6_K.gguf", "Qwen3.8-35B-A3B-Q4_K_M.gguf"),
         cannot={"system-mid-history": NO_MID_SYSTEM}),
     # InternScience's Sage-A1.5 (qwen35moe, R4.27.7), built on Qwen3.6-35B-A3B and
     # InternScience's Agents-A1: its GGUF embeds its chat_template.jinja at
@@ -649,7 +592,6 @@ FAMILIES = {
              "byte-identical to InternScience/Sage-A1.5's chat_template.jinja at 0e3205cf",
         tool_family=True, thinking_var="enable_thinking", hostile_args=True,
         trims_content=True,
-        tokenizer=("Sage-A1.5-Q6_K.gguf", "Sage-A1.5-Q4_K_M.gguf"),
         cannot={"system-mid-history": NO_MID_SYSTEM}),
     # Accio-Lab's occamy-1.0 (qwen35moe, R4.27.7), a finetune of
     # Qwen3.6-35B-A3B: its GGUF carries Qwen3.6-35B-A3B's template byte for
@@ -661,25 +603,20 @@ FAMILIES = {
              "byte-identical to Accio-Lab/occamy-1.0's chat_template.jinja at 72ca9603",
         tool_family=True, thinking_var="enable_thinking", hostile_args=True,
         trims_content=True,
-        tokenizer=("occamy-1.0-Q4_K_M.gguf",),
         cannot={"system-mid-history": NO_MID_SYSTEM}),
     "deepseek2": Family(
         "deepseek2", ("hf", "deepseek-ai/DeepSeek-V2-Lite-Chat"),
         note="DeepSeek-V2-Lite-Chat's chat_template (tokenizer_config.json), "
-             "byte-identical in mradermacher's GGUF at 9ee9f1f8 (R4.4.5)",
-        tokenizer=("DeepSeek-V2-Lite-Chat.Q8_0.gguf",
-                   "DeepSeek-V2-Lite-Chat.Q4_K_M.gguf")),
+             "byte-identical in mradermacher's GGUF at 9ee9f1f8 (R4.4.5)"),
     "lucie": Family(
         "llama3", ("hf", "OpenLLM-France/Lucie-7B-Instruct-v1.1"),
-        note="llama3 framing with a leading bos and trimmed content",
-        tokenizer=("Lucie-7B-Instruct-Q4_K_M.gguf",)),
+        note="llama3 framing with a leading bos and trimmed content"),
     "mistral-nemo": Family(
         "mistral-nemo", ("hf", "mistralai/Mistral-Nemo-Instruct-2407"),
         note="the publisher's current template, which the runner detects as "
              "mistral-nemo; the pinned GGUF embeds an OLDER template that "
              "detects as the v0.3 form (an artifact-freshness matter, R4.22.7)",
         tool_family=True, call_ids=MISTRAL_CALL_IDS,
-        tokenizer=("Mistral-Nemo-Instruct-2407-Q4_K_M.gguf",),
         cannot={"consecutive-user": ALTERNATE_AFTER_SYS,
                 "consecutive-assistant": ALTERNATE_AFTER_SYS,
                 "system-mid-history": ALTERNATE_AFTER_SYS}),
@@ -692,7 +629,6 @@ FAMILIES = {
         note="the template embedded in mistralai/Ministral-3-3B-Instruct-2512-GGUF "
              "at eb599d40",
         tool_family=True,
-        tokenizer=("Ministral-3-3B-Instruct-2512-Q4_K_M.gguf",),
         cannot={"consecutive-user": MSYS_ALTERNATE,
                 "consecutive-assistant": MSYS_ALTERNATE,
                 "system-mid-history": MSYS_ROLES}),
@@ -703,7 +639,6 @@ FAMILIES = {
              "vocabulary (R4.22.7), and this row keeps the v0.1 renderer "
              "checked against a real v0.1-form template; the hf row above is "
              "the publisher's current template",
-        tokenizer=("Mistral-7B-Instruct-v0.3-Q4_K_M.gguf",),
         cannot={"consecutive-user": ALTERNATE,
                 "consecutive-assistant": ALTERNATE,
                 "system-mid-history": ALTERNATE,
@@ -722,15 +657,13 @@ FAMILIES = {
              "and it reads no keyword, so a think-off row would compare the "
              "runner honouring the request against a reference that never "
              "saw it",
-        tool_family=True,
-        tokenizer=("NVIDIA-Nemotron-Nano-9B-v2-Q8_0.gguf",)),
+        tool_family=True),
     "nemotron-lightning": Family(
         "nemotron35", ("gguf", "models/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf"),
         note="granite 4.2's template with Qwen3-Coder's nested-XML tool "
              "declarations; served as granite42 until 2026-10-09 (R4.22.5), "
              "when its four tool cases drifted at the declarations",
-        tool_family=True, hostile_args=True, thinking_var="enable_thinking",
-        tokenizer=("NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf",)),
+        tool_family=True, hostile_args=True, thinking_var="enable_thinking"),
     # NVIDIA Nemotron 3 Nano 30B-A3B (nemotron_h_moe, R4.27.4.1): the template
     # in ggml-org's conversion (fe801509) is the publisher's chat_template.jinja
     # at bf77c317 byte for byte (10,504 bytes, sha256 ab7813c3), under the
@@ -739,8 +672,7 @@ FAMILIES = {
         "nemotron35", ("gguf", "models/NVIDIA-Nemotron-3-Nano-30B-A3B-Q4_K_M.gguf"),
         note="nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16 chat_template.jinja at "
              "bf77c317, byte-identical in ggml-org's GGUF at fe801509",
-        tool_family=True, hostile_args=True, thinking_var="enable_thinking",
-        tokenizer=("NVIDIA-Nemotron-3-Nano-30B-A3B-Q4_K_M.gguf",)),
+        tool_family=True, hostile_args=True, thinking_var="enable_thinking"),
     # NVIDIA Nemotron 3.5 Super-VL 120B-A12B (nemotron_h_moe with LatentMoE,
     # R4.27.4.4): the template in ggml-org's conversion (99144d1d) is the
     # publisher's chat_template.jinja at fb0ee0bc byte for byte (12,927 bytes,
@@ -749,8 +681,7 @@ FAMILIES = {
         "nemotron35", ("gguf", "models/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-Q4_0.gguf"),
         note="nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16 chat_template.jinja "
              "at fb0ee0bc, byte-identical in ggml-org's GGUF at 99144d1d",
-        tool_family=True, hostile_args=True, thinking_var="enable_thinking",
-        tokenizer=("NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-Q4_0.gguf",)),
+        tool_family=True, hostile_args=True, thinking_var="enable_thinking"),
     # NVIDIA Nemotron 3.5 Bolt 74B-A9B (nemotron_h_moe with LatentMoE and
     # per-layer experts, R4.27.4.4 S2): the template in NVIDIA's own 24GB GGUF
     # (e0fecb69) is the publisher's chat_template.jinja at e09a4ced byte for
@@ -759,17 +690,14 @@ FAMILIES = {
         "nemotron35", ("gguf", "models/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf"),
         note="nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 chat_template.jinja "
              "at e09a4ced, byte-identical in NVIDIA's 24GB GGUF at e0fecb69",
-        tool_family=True, hostile_args=True, thinking_var="enable_thinking",
-        tokenizer=("NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf",)),
+        tool_family=True, hostile_args=True, thinking_var="enable_thinking"),
     "eurollm": Family(
         "chatml", ("gguf", "models/EuroLLM-9B-Instruct-Q4_K_M.gguf"),
-        note="publisher page gated; the file's embedded template",
-        tokenizer=("EuroLLM-9B-Instruct-Q4_K_M.gguf",)),
+        note="publisher page gated; the file's embedded template"),
     "granite": Family(
         "granite4", ("gguf", "models/granite-4.1-8b-Q4_0.gguf"),
         note="src/template.c cites 'the model's OWN tokenizer.chat_template'; "
-             "the ibm-granite HF repo is gated (401)",
-        tokenizer=("granite-4.1-8b-Q4_0.gguf", "granite-4.1-3b-Q8_0.gguf")),
+             "the ibm-granite HF repo is gated (401)"),
     # The one family whose oracle is NOT its jinja. gpt-oss's wire format is
     # defined by the openai-harmony library and its docs/format.md; the jinja
     # in the GGUF is a reimplementation of that spec with gaps it cannot
@@ -783,8 +711,7 @@ FAMILIES = {
         note="the openai-harmony library (docs/format.md + encoding.rs) is "
              "the protocol's reference implementation; the GGUF's jinja is a "
              "lossy reimplementation of it",
-        tool_family=True,
-        tokenizer=("gpt-oss-20b-MXFP4.gguf",)),
+        tool_family=True),
     "raw": Family("raw", None,
                   skip="TMPL_RAW is runner's own no-framing mode: it "
                        "concatenates message contents and has no upstream "
@@ -1644,21 +1571,85 @@ def render_runner(binary, cases):
 #   * a per-family opt-in makes "nobody enabled it here" indistinguishable
 #     from "it passed", which is the failure this whole script is against.
 #
-# It runs for any family with a tokenizer on the shelf, needs no flag, and
-# reports THREE states per case exactly as the text check does: agreed,
-# differed, or NOT CHECKED because no tokenizer for that family was found.
+# It runs for any family whose pinned tokenizer file (R6.166) is on the shelf,
+# needs no flag, and reports THREE states per case exactly as the text check
+# does: agreed, differed, or NOT CHECKED because that file was not found (or
+# was refused: not the pinned file).
 # NOT CHECKED is never folded into the pass -- it is counted, printed, and
 # named in the final line. `--require-tokens` promotes it to exit 2, which is
 # what the per-family fix runs should use.
 
-def tokenizer_path(fam):
-    """Absolute path to a GGUF carrying this family's tokenizer, or None."""
+# R6.166: every tokenizer file a family can read is pinned to a published file (repository,
+# revision, sha256, size), so an admission that rested on one can be repeated by anyone; a run
+# names the file it used and that file's sha256 on the family's line.
+TOKENIZER_SOURCES = os.path.join(ROOT, "tests", "compatibility", "tokenizer-sources.json")
+_SHA_MEMO = {}
+
+
+def tokenizer_record(path=None):
+    """{family: {file, source{repo, revision, file, sha256, bytes}, derived_sha256, ...}}."""
+    try:
+        with open(path or TOKENIZER_SOURCES, encoding="utf-8") as f:
+            return json.load(f).get("families", {})
+    except FileNotFoundError:
+        return {}
+
+
+def tokenizer_pins(path=None):
+    """{derived file name: {"sha256": its pinned sha256, ...}}: what tok_label checks a file against."""
+    return {r["file"]: dict(r, sha256=r["derived_sha256"]) for r in tokenizer_record(path).values()}
+
+
+ALLOW_UNPINNED = False   # --allow-unpinned: the one visible escape (R6.166)
+UNPINNED = set()         # families that ran on a file that is not the pinned one
+REFUSED = {}             # family -> why its tokenizer file was refused
+
+
+def tokenizer_resolve(n):
+    """(path or None, why not): the family's pinned tokenizer file on the shelf. A file there whose
+    sha256 is not the pinned one is REFUSED (a gate does not run on a file it cannot name), unless
+    --allow-unpinned, which uses it and marks the family UNPINNED."""
+    rec = tokenizer_record().get(n)
+    if not rec:
+        return None, "no pinned tokenizer source for %s in %s" % (n, os.path.relpath(TOKENIZER_SOURCES, ROOT))
     base = os.environ.get("RUNNER_MODELS_DIR") or os.path.join(ROOT, "models")
-    for name in fam.tokenizer:
-        p = os.path.join(base, name)
-        if os.path.exists(p):
-            return p
-    return None
+    p = os.path.join(base, rec["file"])
+    if not os.path.exists(p):
+        s = rec["source"]
+        return None, ("%s not present (make it: scripts/derive-tokenizer-gguf.py --repo %s --revision %s --file %s "
+                      "--out %s)" % (p, s["repo"], s["revision"], s["file"], p))
+    got = file_sha256(p)
+    if got != rec["derived_sha256"]:
+        if not ALLOW_UNPINNED:
+            return None, ("REFUSED: %s has sha256 %s, not the pinned %s (--allow-unpinned runs it, and the "
+                          "result is not an admission)" % (p, got, rec["derived_sha256"]))
+        UNPINNED.add(n)
+    return p, None
+
+
+def file_sha256(path):
+    if path not in _SHA_MEMO:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        _SHA_MEMO[path] = h.hexdigest()
+    return _SHA_MEMO[path]
+
+
+def tok_label(path, pins):
+    """`tok:<file> sha256:<hash>`, and whether the file is the one the record pins."""
+    name = os.path.basename(path)
+    sha = file_sha256(path)
+    label = "tok:%s sha256:%s" % (name, sha)
+    pin = pins.get(name)
+    if pin and pin.get("sha256") != sha and ALLOW_UNPINNED:
+        label += " UNPINNED (pinned sha256 %s; this result is not an admission)" % pin.get("sha256")
+    elif not pin:
+        label += " (no pinned source in %s)" % os.path.relpath(TOKENIZER_SOURCES, ROOT)
+    elif pin.get("sha256") != sha:
+        label += " (NOT the pinned file: %s pins sha256 %s)" % (name, pin.get("sha256"))
+    return label
 
 
 def token_check(binary, jobs):
@@ -2104,7 +2095,9 @@ def run(args):
         patches = [(d, compile_patch(d, meta.get("bos_token")))
                    for d in fam_devs if d.kind == "text"]
 
-        tok_gguf = tokenizer_path(fam)
+        tok_gguf, tok_why = tokenizer_resolve(n)
+        if tok_why and tok_why.startswith("REFUSED"):
+            REFUSED[n] = tok_why
         # The oracle's own text goes along: the server reads a model's
         # publisher default system prompt out of its chat template, and this
         # harness drives the handlers with no model loaded.
@@ -2120,14 +2113,7 @@ def run(args):
         if tok_gguf:
             tok_sources[n] = tok_gguf
         else:
-            tok_missing[n] = (
-                "no GGUF carrying the %s tokenizer on the model shelf "
-                "(looked for %s in %s). The text comparison ran; the TOKEN "
-                "comparison did not." % (
-                    n, ", ".join(fam.tokenizer) or "nothing -- no tokenizer "
-                    "is declared for this family",
-                    os.environ.get("RUNNER_MODELS_DIR")
-                    or os.path.join(ROOT, "models")))
+            tok_missing[n] = ("%s. The text comparison ran; the TOKEN comparison did not." % tok_why)
         tok_jobs = []
         tok_ctx = {}    # cid_full -> (tokenizer GGUF, the caller's text)
 
@@ -2375,6 +2361,7 @@ def report(args, results, not_checked, structural, rot, moved, oracle_meta,
            tok_missing, known, rebased, tok_accepted=None, tok_refused=None):
     tok_accepted = tok_accepted or {}
     tok_refused = tok_refused or {}
+    pins = tokenizer_pins()
     for r in rebased:
         print("ORACLE CACHE INVALIDATED  %s" % r)
     per_family = {}
@@ -2435,7 +2422,7 @@ def report(args, results, not_checked, structural, rot, moved, oracle_meta,
         refused_count = sum(v == "intentional-refusal" for _c, v, _d in per_family[n])
         if refused_count:
             state += " (%d intentional refusals)" % refused_count
-        tk = ("tok:%s" % os.path.basename(tok_sources[n])
+        tk = (tok_label(tok_sources[n], pins)
               if n in tok_sources else "tok:NOT-CHECKED")
         print("%-15s %-30s [%s %s] %s"
               % (n, state, oracle_meta[n]["source"], oracle_meta[n]["sha256"],
@@ -2538,6 +2525,16 @@ def report(args, results, not_checked, structural, rot, moved, oracle_meta,
               "costs no longer match the tree. Nothing drifted, but the "
               "gate's own premises did.")
         return EXIT_DRIFT
+    if REFUSED:
+        print("\nREFUSED: %d families' tokenizer files are not the pinned ones; their token "
+              "comparison did not run. This is not a pass:" % len(REFUSED))
+        for n, why in sorted(REFUSED.items()):
+            print("    %s: %s" % (n, why))
+        return EXIT_NOT_CHECKED
+    if UNPINNED:
+        print("\nUNPINNED: %d families ran on tokenizer files that are not the pinned ones "
+              "(--allow-unpinned): %s. This run is NOT an admission." % (len(UNPINNED), ", ".join(sorted(UNPINNED))))
+        return EXIT_NOT_CHECKED
     if not_checked:
         print("\nNOT CHECKED: %d families/cases were not compared. This is "
               "not a pass." % len(not_checked))
@@ -2700,7 +2697,17 @@ def main():
                          "this on the family you are actively fixing: a "
                          "whitespace change that looks cosmetic in the text "
                          "diff can still change the token sequence.")
+    ap.add_argument("--allow-unpinned", action="store_true",
+                    help="run a family whose tokenizer file on the shelf is not the one "
+                         "tests/compatibility/tokenizer-sources.json pins (refused otherwise). "
+                         "The family's line says UNPINNED, the run exits 2, and its result "
+                         "is not an admission; --write-baseline refuses it.")
     args = ap.parse_args()
+    global ALLOW_UNPINNED
+    ALLOW_UNPINNED = args.allow_unpinned
+    if args.allow_unpinned and args.write_baseline:
+        raise SystemExit("--write-baseline with --allow-unpinned would record a result that is not "
+                         "an admission")
     if args.network_only:
         args.family = (args.family or []) + list(NETWORK_ONLY)
     if args.write_baseline and args.raw:
