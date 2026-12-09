@@ -1449,6 +1449,38 @@ unsigned long gpu_attn_coop_dispatches(void) { return g_coop_dispatches; }
 // RUNNER_METAL_ATTN_GQA=0 pins that kernel.
 static _Atomic unsigned long g_gqa_dispatches;
 unsigned long gpu_attn_gqa_dispatches(void) { return g_gqa_dispatches; }
+
+// Dispatches per named kernel (R6.149). A route count says a route ran, not
+// which kernel: the grouped-head kernel ran under the cooperative count, so
+// the 16-bit arm of the attention gate never ran the kernels it named and
+// still read a nonzero count. These are counted from the pipeline actually
+// set at the decode matvec and decode attention sites, so a tolerance arm can
+// assert that the kernel it names is the one that ran.
+enum { KD_MVF_Q4_0, KD_MVF_Q8_0, KD_MVF_Q4_K, KD_MVFC_Q4_K, KD_MVG_Q4_K, KD_MVG_Q6_K,
+       KD_ATTN, KD_ATTN_COOP, KD_ATTN_TILE, KD_ATTN_CHUNK, KD_ATTN_CHUNK_COOP,
+       KD_ATTN_CHUNK_GQA, KD_N };
+static const char *const kd_name[KD_N] = {
+    "k_mvf_q4_0", "k_mvf_q8_0", "k_mvf_q4_K", "k_mvfc_q4_K", "k_mvg_q4_K", "k_mvg_q6_K",
+    "k_attn", "k_attn_coop", "k_attn_tile", "k_attn_chunk", "k_attn_chunk_coop",
+    "k_attn_chunk_gqa",
+};
+static _Atomic unsigned long g_kd[KD_N];
+static void kd_count(const gpu_t *g, id<MTLComputePipelineState> p) {
+    if (!p) return;
+    const id<MTLComputePipelineState> map[KD_N] = {
+        g->p_mvf[T_Q4_0], g->p_mvf[T_Q8_0], g->p_mvf[T_Q4_K], g->p_mvfc_q4k,
+        g->p_mvg_q4k, g->p_mvg_q6k,
+        g->p_attn, g->p_attn_coop, g->p_attn_tile, g->p_attn_chunk, g->p_attn_chunk_coop,
+        g->p_attn_chunk_gqa,
+    };
+    for (int i = 0; i < KD_N; i++)
+        if (map[i] == p) { g_kd[i]++; return; }
+}
+unsigned long gpu_kernel_dispatches(const char *kernel) {
+    for (int i = 0; kernel && i < KD_N; i++)
+        if (!strcmp(kernel, kd_name[i])) return g_kd[i];
+    return 0;
+}
 // CUDA-only route; present so its gate links and reports 'never here'.
 unsigned long gpu_splitk_dispatches(void) { return 0; }
 unsigned long gpu_splitk_twin_dispatches(void) { return 0; }
@@ -3058,6 +3090,7 @@ static void enc_mv_cols(gpu_t *g, id<MTLComputeCommandEncoder> e,
         g_disp.mv++;
     }
     [e setComputePipelineState:mv];
+    kd_count(g, mv);
     a.w_off = metal_bind_weights(g, e,
                   (uint64_t)(uintptr_t)w->data,
                   w->nbytes);
@@ -4722,11 +4755,15 @@ static void metal_enc_attn_core(gpu_t *g, id<MTLComputeCommandEncoder> e, model_
                                model_kv_is_ring(m, l) ? m->kv_ring : 0,
                                voff, vq8 };
         bool coopc = metal_attn_coop_on() && g->p_attn_chunk_coop;
-        if (coopc) g_coop_dispatches++;
+        // the grouped-head kernel is not a cooperative one: it ran under this
+        // count until R6.149, so the cooperative gate read its dispatches
+        if (coopc && !gqa) g_coop_dispatches++;
         if (gqa) g_gqa_dispatches++;
-        [e setComputePipelineState:gqa ? g->p_attn_chunk_gqa
-                                 : coopc ? g->p_attn_chunk_coop
-                                         : g->p_attn_chunk];
+        id<MTLComputePipelineState> ap = gqa ? g->p_attn_chunk_gqa
+                                       : coopc ? g->p_attn_chunk_coop
+                                               : g->p_attn_chunk;
+        [e setComputePipelineState:ap];
+        kd_count(g, ap);
         [e setBuffer:q          offset:q_off atIndex:0];
         [e setBuffer:kc         offset:0 atIndex:1];
         [e setBuffer:vc         offset:0 atIndex:2];
@@ -4776,6 +4813,7 @@ static void metal_enc_attn_core(gpu_t *g, id<MTLComputeCommandEncoder> e, model_
                 metal_attn_tile_on() && g->p_attn_tile;
     [e setComputePipelineState:tile ? g->p_attn_tile
                           : coop ? g->p_attn_coop : g->p_attn];
+    kd_count(g, tile ? g->p_attn_tile : coop ? g->p_attn_coop : g->p_attn);
     [e setBuffer:kc     offset:0 atIndex:1];
     [e setBuffer:vc     offset:0 atIndex:2];
     [e setBuffer:g->att offset:0 atIndex:3];

@@ -110,6 +110,7 @@ unsigned long gpu_attn_dec_mla_dispatches(void) { return 0; }
 unsigned long gpu_attn_tcw_mla_dispatches(void) { return 0; }
 unsigned long gpu_kv_gather_tokens(void) { return 0; }
 unsigned long gpu_attn_gqa_dispatches(void) { return 0; }
+unsigned long gpu_kernel_dispatches(const char *kernel) { (void)kernel; return 0; }   // Metal's per-kernel count
 unsigned long gpu_splitk_dispatches(void) { return 0; }
 unsigned long gpu_splitk_twin_dispatches(void) { return 0; }
 long gpu_live_buffers(void) { return -1; }
