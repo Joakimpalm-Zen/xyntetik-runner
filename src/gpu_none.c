@@ -142,6 +142,11 @@ bool gpu_eseries_ok(void) {
     return false;
 }
 
+bool gpu_takes(const model_t *m, bool say) {
+    (void)m; (void)say;
+    return false;
+}
+
 bool gpu_init(model_t *m) {
     (void)m;
     return false;

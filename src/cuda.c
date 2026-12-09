@@ -1063,19 +1063,25 @@ static bool inject_no_kernel(int type) {
 
 static void tc_scalar_notice(const model_t *m);
 
+// R22.11 PR 3a: the admission (cuda_admit and the type check it calls) speaks its refusal when gpu_init asks it,
+// and is quiet when the load asks it ahead, through gpu_takes, to decide the route before the context is fixed:
+// one function decides both, and a reason prints once
+static _Thread_local bool admit_quiet;
+#define ADMIT_SAY(...) do { if (!admit_quiet) fprintf(stderr, __VA_ARGS__); } while (0)
+
 static bool gpu_tensor_type_ok(const gguf_tensor *t) {
     if (!t) return true;
     if (t->scale != 1.0f && !gpu_scale_companion_ok(t->type)) {
         // the per-tensor scale companion is applied on the host dot seam; a
         // device kernel that read the raw rows would reintroduce the unscaled
         // NVFP4 defect on one backend only
-        fprintf(stderr, "gpu: tensor %s carries a per-tensor scale companion, "
+        ADMIT_SAY("gpu: tensor %s carries a per-tensor scale companion, "
                 "which no CUDA kernel for %s applies — using CPU\n", t->name,
                 ggml_type_name(t->type));
         return false;
     }
     if (gpu_type_ok(t->type) && !inject_no_kernel(t->type)) return true;
-    fprintf(stderr, "gpu: tensor %s uses %s, which has no CUDA kernel — "
+    ADMIT_SAY("gpu: tensor %s uses %s, which has no CUDA kernel — "
             "using CPU\n", t->name, ggml_type_name(t->type));
     return false;
 }
@@ -3674,6 +3680,15 @@ typedef struct {
 // qwen35moe composes dense qwen35's trunk, the routed MoE kernels and
 // tile_shexp, held by test-cuda-qwen35moe and the real-file cells.
 static bool cuda_admit(model_t *m) {
+    // TEST-ONLY RUNNER_TEST_GPU_DECLINE=1: the backend declines every model, as it does one it has no path for,
+    // so a suite with no device can reach the route a declined model takes (gpu_takes asks this same function)
+    {
+        const char *dec = getenv("RUNNER_TEST_GPU_DECLINE");
+        if (dec && strcmp(dec, "1") == 0) {
+            ADMIT_SAY("gpu: declined by RUNNER_TEST_GPU_DECLINE — using CPU\n");
+            return false;
+        }
+    }
     // deepseek2 runs here in both forms of the multi-head latent attention
     // (R4.4.5 c1 naive, c2 absorbed). The q-lora pair (attn_q_a -> norm ->
     // attn_q_b: DeepSeek-V2 and V3, not V2-Lite) has no device path yet
@@ -3681,7 +3696,7 @@ static bool cuda_admit(model_t *m) {
         bool qlora = false;
         for (int l = 0; l < m->n_layer; l++) qlora = qlora || m->layers[l].wq_a;
         if (qlora) {
-            fprintf(stderr, "gpu: deepseek2 with a q-lora (attn_q_a) is not on "
+            ADMIT_SAY("gpu: deepseek2 with a q-lora (attn_q_a) is not on "
                     "the CUDA backend yet — using CPU\n");
             return false;
         }
@@ -3692,7 +3707,7 @@ static bool cuda_admit(model_t *m) {
     // that refuse these models today, so a router kernel added later cannot
     // admit them at the wrong width.
     if (m->moe_latent > 0) {
-        fprintf(stderr, "gpu: LatentMoE (experts at width %d between "
+        ADMIT_SAY("gpu: LatentMoE (experts at width %d between "
                 "ffn_latent_down and ffn_latent_up) has no device path, "
                 "running on CPU\n", m->moe_latent);
         return false;
@@ -3702,7 +3717,7 @@ static bool cuda_admit(model_t *m) {
     // --gpu reaches here without that check
     char head_why[200];
     if (model_gpu_odd_head_why(m, head_why, sizeof head_why)) {
-        fprintf(stderr, "gpu: %s, running on CPU\n", head_why);
+        ADMIT_SAY("gpu: %s, running on CPU\n", head_why);
         return false;
     }
     // Per-layer expert widths (Nemotron 3.5 Bolt, which the rule above already
@@ -3712,7 +3727,7 @@ static bool cuda_admit(model_t *m) {
     for (int l = 0; l < m->n_layer; l++)
         if (m->layers[l].is_moe && m->layers[l].n_ff_exp > 0 &&
             m->layers[l].n_ff_exp != m->n_ff_exp) {
-            fprintf(stderr, "gpu: per-layer expert widths (blk.%d is %d wide, the "
+            ADMIT_SAY("gpu: per-layer expert widths (blk.%d is %d wide, the "
                     "widest %d) have no device path, running on CPU\n", l,
                     m->layers[l].n_ff_exp, m->n_ff_exp);
             return false;
@@ -3726,12 +3741,12 @@ static bool cuda_admit(model_t *m) {
     if (m->n_expert > 0 && moe_any_on_device(m) &&
         model_moe_route_why(m->n_expert, m->n_expert_used, MOE_ROUTE_MAX, MOE_MAX_USED,
                             route_why, sizeof route_why)) {
-        fprintf(stderr, "gpu: %s, running on CPU (--cpu-moe keeps the experts and "
+        ADMIT_SAY("gpu: %s, running on CPU (--cpu-moe keeps the experts and "
                 "their routing on the host)\n", route_why);
         return false;
     }
     if (m->n_expert > 0 && moe_any_on_device(m) && !model_moe_router_is_plain_any_norm(m)) {
-        fprintf(stderr, "gpu: this model's MoE router (gating=%d groups=%d "
+        ADMIT_SAY("gpu: this model's MoE router (gating=%d groups=%d "
                 "norm_w=%d scale=%g) has no device kernel, running on CPU "
                 "(--cpu-moe keeps the experts and their routing on the host)\n",
                 m->expert_gating, m->n_expert_groups, (int)m->expert_norm_w,
@@ -3741,7 +3756,7 @@ static bool cuda_admit(model_t *m) {
     for (int l = 0; l < m->n_layer && m->n_expert > 0; l++)
         if (m->layers[l].exp_probs_b && m->layers[l].is_moe &&
             (!moe_on_host(m, l) || moe_hot_on(m, l))) {
-            fprintf(stderr, "gpu: MoE selection bias (exp_probs_b) has no "
+            ADMIT_SAY("gpu: MoE selection bias (exp_probs_b) has no "
                     "device kernel, running on CPU (--cpu-moe keeps the "
                     "experts and their routing on the host)\n");
             return false;
@@ -3759,7 +3774,7 @@ static bool cuda_admit(model_t *m) {
             if (m->layers[l].is_moe && !moe_on_host(m, l) && !moe_bank_device_ok(m, l))
                 ok_shape = false;
         if (!ok_shape) {
-            fprintf(stderr, "gpu: this shared-expert shape has no device path — "
+            ADMIT_SAY("gpu: this shared-expert shape has no device path — "
                     "running on CPU (--cpu-moe keeps it on the host)\n");
             return false;
         }
@@ -3771,7 +3786,7 @@ static bool cuda_admit(model_t *m) {
     // FFN. The MoE kernels' ffn_act selector knows SiLU, tanh-GELU and
     // swiglu_oai only, so an expert FFN with the exact GELU stays on the host.
     if (m->ffn_act == ACT_GELU_ERF && m->n_expert > 0) {
-        fprintf(stderr, "gpu: experts with the exact GELU are not on the CUDA "
+        ADMIT_SAY("gpu: experts with the exact GELU are not on the CUDA "
                 "backend yet — using CPU\n");
         return false;
     }
@@ -3779,7 +3794,7 @@ static bool cuda_admit(model_t *m) {
         // afmoe: per-element attention output gate + sparse MoE has no
         // certified device path; running it would be unverified, so the
         // whole model stays on the host.
-        fprintf(stderr, "gpu: gated attention with sparse MoE (afmoe) is not "
+        ADMIT_SAY("gpu: gated attention with sparse MoE (afmoe) is not "
                 "on the CUDA backend yet — using CPU\n");
         return false;
     }
@@ -3800,7 +3815,7 @@ static bool cuda_admit(model_t *m) {
         // GGUF contract. Keeping it F32 avoids a second quant decoder in the
         // stateful kernel; an unexpected export falls back safely.
         if (ly->ssm_conv && ly->ssm_conv->type != T_F32) {
-            fprintf(stderr, "gpu: tensor %s uses %s; the CUDA recurrent "
+            ADMIT_SAY("gpu: tensor %s uses %s; the CUDA recurrent "
                     "kernel requires F32 — using CPU\n", ly->ssm_conv->name,
                     ggml_type_name(ly->ssm_conv->type));
             return false;
@@ -4494,6 +4509,15 @@ static void cuda_release_host_weights(model_t *m) {
 }
 
 static bool kv_gather_init(gpu_t *g, model_t *m);
+
+// R22.11 PR 3a: the backend's answer to "would you take this model", from the admission gpu_init itself makes
+// (cuda_admit, every refusal that needs no driver), loading no driver; quiet unless `say`
+bool gpu_takes(const model_t *m, bool say) {
+    admit_quiet = !say;
+    bool ok = cuda_admit((model_t *)m);   // it only reads the model: it writes no field
+    admit_quiet = false;
+    return ok;
+}
 
 bool gpu_init(model_t *m) {
     if (!cuda_admit(m) || !cuda_open_driver()) return false;

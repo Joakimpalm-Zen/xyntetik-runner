@@ -26,6 +26,9 @@ import sys
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+# whether this build's device backend takes qwen4exp: CUDA does; Metal declines it in its admission (metal.m) and
+# runs it on the CPU, so a Metal build has no device route to hold (R22.11 PR 3a)
+BACKEND_TAKES_QWEN4 = sys.platform != "darwin"
 TEXT = ("hello world one two three four five six seven eight nine ten hello world one two "
         "three four five six seven eight nine ten hello world")
 GB = 2   # the budget in groups: top_k 8 / ratio 4
@@ -166,13 +169,47 @@ def test_wide_route_needs_the_chunked_host_score(runner_bin, sparse):
 
 
 def test_context_past_top_k_is_the_cpu_routes(runner_bin, sparse):
-    # where a device route is possible (the seam stands in for a device; the switch opens that route)
-    # the context is held to top_k
+    # where a device route is possible (the seam stands in for a device; the switch opens that route) and the
+    # backend takes the model, the context is held to top_k; a Metal build declines qwen4exp, so its load runs on
+    # the CPU at the CPU's cap with no --gpu off
     rc, _, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "64",
                      RUNNER_TEST_QWEN4_DEVICE_ROUTE=1, RUNNER_ALLOW_UNVERIFIED_QWEN4=1)
-    assert rc != 0 and "--gpu off admits more" in err, err[-400:]
+    if BACKEND_TAKES_QWEN4:
+        assert rc != 0 and "--gpu off admits more" in err, err[-400:]
+    else:
+        assert rc == 0 and "--gpu off admits more" not in err, err[-400:]
     rc, _, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "64", "--gpu", "off")
     assert rc == 0, err[-400:]
+
+
+def test_a_backend_that_declines_the_model_leaves_the_cpu_cap(runner_bin, sparse):
+    """R22.11 PR 3a: the route is decided after the backend has said whether it takes the model, by the same
+    admission its device start makes (gpu_takes). A backend that declines it (by the decline seam on a CUDA build;
+    for real on a Metal build) runs it on the CPU at the CPU's cap with no --gpu off and no hold, and says why
+    once."""
+    seams = dict(RUNNER_TEST_QWEN4_DEVICE_ROUTE=1, RUNNER_ALLOW_UNVERIFIED_QWEN4=1)
+    if BACKEND_TAKES_QWEN4:
+        seams["RUNNER_TEST_GPU_DECLINE"] = 1
+    rc, out, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "64", **seams)
+    assert rc == 0 and out and "--gpu off admits more" not in err, err[-400:]
+    # the reason prints EXACTLY once (the route's ask is quiet, the start's is aloud: a flag left set would
+    # silence it, one never set would print it twice), and a declined model opens no device: no backend or
+    # driver line beside it
+    gpu_lines = [l for l in err.splitlines() if l.startswith("gpu:")]
+    reason = "declined by RUNNER_TEST_GPU_DECLINE" if BACKEND_TAKES_QWEN4 else "is not on the metal backend yet"
+    assert len(gpu_lines) == 1 and reason in gpu_lines[0], gpu_lines
+
+
+@pytest.mark.skipif(not BACKEND_TAKES_QWEN4, reason="a Metal build declines qwen4exp: no device start to fail")
+def test_a_device_start_that_fails_leaves_the_cpu_cap(runner_bin, sparse):
+    """R22.11 PR 3a: the backend takes the model, so the context is held for the device route, and then the
+    device does not start (the seam stands in for a device, and none is visible). The CPU run that follows
+    decides its context again as a --gpu off load does: the CPU's cap, not the device's hold of top_k (8 tokens
+    on this toy), so a prompt longer than the hold runs."""
+    rc, out, err = run(runner_bin, sparse, "-p", TEXT, "-n", "2", CUDA_VISIBLE_DEVICES="",
+                       RUNNER_TEST_QWEN4_DEVICE_ROUTE=1, RUNNER_ALLOW_UNVERIFIED_QWEN4=1)
+    assert rc == 0 and out, err[-600:]
+    assert err.count("the device did not start; the context is decided again for the CPU route") == 1, err[-600:]
 
 
 def test_a_checked_geometry_loads_on_the_cpu_route_unasked(runner_bin, sparse):
@@ -181,10 +218,14 @@ def test_a_checked_geometry_loads_on_the_cpu_route_unasked(runner_bin, sparse):
     rc, out, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "16", "--gpu", "off",
                        RUNNER_ALLOW_UNVERIFIED_QWEN4=0, RUNNER_TEST_QWEN4_CHECKED_TOY=1)
     assert rc == 0 and out and "RUNNER_ALLOW_UNVERIFIED_QWEN4" not in err, err[-400:]
-    # its device route is still refused, with the device message
+    # its device route is still refused, with the device message, where the backend takes the model; a Metal
+    # build declines qwen4exp, so the same load runs on the CPU route unasked
     rc, out, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "16",
                        RUNNER_ALLOW_UNVERIFIED_QWEN4=0, RUNNER_TEST_QWEN4_CHECKED_TOY=1, RUNNER_TEST_QWEN4_DEVICE_ROUTE=1)
-    assert rc != 0 and not out and "the device route not yet; run it with --gpu off" in err, err[-400:]
+    if BACKEND_TAKES_QWEN4:
+        assert rc != 0 and not out and "the device route not yet; run it with --gpu off" in err, err[-400:]
+    else:
+        assert rc == 0 and out and "the device route not yet" not in err, err[-400:]
 
 
 def test_a_geometry_not_checked_needs_the_switch_on_every_route(runner_bin, sparse):

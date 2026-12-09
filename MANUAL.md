@@ -1630,8 +1630,10 @@ merely dense matvec/matmul support.
     distributions stayed within a KL divergence of 1.3e-7 at every position. The publisher's own reference code,
     run three times on one machine, differed between runs by a mean KL divergence of up to 2.3e-5, with the same
     top token at 99.98% of positions.
-  - Where a GPU route is possible (a device this build can use, without `--gpu off`), the context is held to top_k
-    (2,048), since the device route has no indexer yet. `--gpu off` admits more.
+  - Where a GPU route is possible (a device this build can use, whose backend takes the model, without `--gpu off`),
+    the context is held to top_k (2,048), since the device route has no indexer yet. `--gpu off` admits more. A
+    backend that declines the model (Metal, for now) leaves it on the CPU route at the CPU's cap, and so does a device
+    that then fails to start.
   - Session images and the prefix cache are refused while the index lives beside the KV rows, because they carry
     the rows and not the index.
 - **Ties.** The publisher ranks with `torch.topk`, whose order among equal values is not specified. Runner's rule is
