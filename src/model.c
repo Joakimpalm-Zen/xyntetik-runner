@@ -2929,11 +2929,16 @@ static const qwen4_geometry QWEN4_CHECKED[] = {
       4, 4096, 128, 32, 16, 248320 },
 };
 
-const char *qwen4_checked_geometry(const model_t *m) {
-    if (!m || !m->qwen4_text_export || !m->qsa) return NULL;
-    for (size_t i = 0; i < sizeof QWEN4_CHECKED / sizeof QWEN4_CHECKED[0]; i++) {
-        const qwen4_geometry *q = &QWEN4_CHECKED[i];
-        if (m->n_layer == q->n_layer && m->full_attn_interval == q->full_attn_interval &&
+// RUNNER_TEST_QWEN4_CHECKED_TOY=1 (a test seam) also counts this row, the
+// sparse toy fixture's geometry (make-test-qwen4exp.py with QWEN4EXP_TEST_FUSED=1),
+// as checked, so a suite reaches the checked route's LOAD path: its guard must
+// see every field it compares already set
+static const qwen4_geometry QWEN4_TEST_TOY = {
+    "the sparse toy fixture (RUNNER_TEST_QWEN4_CHECKED_TOY)", 4, 4, 32, 4, 2, 8, 8, 2, 16, 16, 2, 8, 4, 8, 4, 16,
+    4, 32, 8, 4, 2, 259 };
+
+static bool qwen4_geometry_equal(const model_t *m, const qwen4_geometry *q) {
+    return m->n_layer == q->n_layer && m->full_attn_interval == q->full_attn_interval &&
             m->n_embd == q->n_embd && m->n_head == q->n_head && m->n_head_kv == q->n_head_kv &&
             m->head_dim == q->head_dim && m->n_expert == q->n_expert &&
             m->n_expert_used == q->n_expert_used && m->n_ff_exp == q->n_ff_exp &&
@@ -2943,9 +2948,16 @@ const char *qwen4_checked_geometry(const model_t *m) {
             m->hc_low_rank == q->hc_low_rank && m->ssm.conv_kernel == q->ssm_conv_kernel &&
             m->ssm.inner == q->ssm_inner && m->ssm.state == q->ssm_state &&
             m->ssm.v_heads == q->ssm_v_heads && m->ssm.groups == q->ssm_groups &&
-            m->n_vocab == q->n_vocab)
-            return q->name;
-    }
+            m->n_vocab == q->n_vocab;
+}
+
+const char *qwen4_checked_geometry(const model_t *m) {
+    if (!m || !m->qwen4_text_export || !m->qsa) return NULL;
+    for (size_t i = 0; i < sizeof QWEN4_CHECKED / sizeof QWEN4_CHECKED[0]; i++)
+        if (qwen4_geometry_equal(m, &QWEN4_CHECKED[i])) return QWEN4_CHECKED[i].name;
+    const char *seam = getenv("RUNNER_TEST_QWEN4_CHECKED_TOY");
+    if (seam && strcmp(seam, "1") == 0 && qwen4_geometry_equal(m, &QWEN4_TEST_TOY))
+        return QWEN4_TEST_TOY.name;
     return NULL;
 }
 
@@ -6644,13 +6656,6 @@ static bool model_bind_weights(model_t *m, const char *path, const model_params 
     // the plan first, its agent-profile check first of all (R6.68.50): a file
     // it refuses is refused before the load allocates its path or tensors
     if (!model_plan(m, g, p)) return false;
-    if (!qwen4_execution_allowed(m, p)) return false;
-    if (m->qwen4_text_export && !qwen4_checked_geometry(m))
-        bind_note(m, "warning: RUNNER_ALLOW_UNVERIFIED_QWEN4=1 runs a Qwen4 text export whose "
-                  "geometry is not checked against the publisher's reference\n");
-    else if (m->qwen4_text_export && qsa_device_route_possible(p->gpu_mode))
-        bind_note(m, "warning: RUNNER_ALLOW_UNVERIFIED_QWEN4=1 opens Qwen4's device "
-                  "route, which is not yet checked against the publisher's reference\n");
     // kept for the backend's shared-weight registry: two instances of the same
     // file are what let `--parallel N` upload the weights once
     size_t plen = strlen(path) + 1;
@@ -6659,6 +6664,16 @@ static bool model_bind_weights(model_t *m, const char *path, const model_params 
     memcpy(m->path, path, plen);
     model_record_file_id(m, path);
     if (!bind_tensors(m, g, p)) return false;
+    // R22.11: the Qwen4 guard after the binding, which sets the vocabulary
+    // from token_embd's shape: the checked-geometry match reads every field it
+    // compares only once all of them are set (before it, n_vocab is 0)
+    if (!qwen4_execution_allowed(m, p)) return false;
+    if (m->qwen4_text_export && !qwen4_checked_geometry(m))
+        bind_note(m, "warning: RUNNER_ALLOW_UNVERIFIED_QWEN4=1 runs a Qwen4 text export whose "
+                  "geometry is not checked against the publisher's reference\n");
+    else if (m->qwen4_text_export && qsa_device_route_possible(p->gpu_mode))
+        bind_note(m, "warning: RUNNER_ALLOW_UNVERIFIED_QWEN4=1 opens Qwen4's device "
+                  "route, which is not yet checked against the publisher's reference\n");
 
     bind_kv_layout(m, p);
 

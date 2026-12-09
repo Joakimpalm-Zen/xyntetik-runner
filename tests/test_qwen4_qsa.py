@@ -11,6 +11,7 @@ RUNNER_QSA_REPLAY:
   - the chunked score and the wide route select what the solo score selects;
   - the context past top_k is the CPU route's: refused where a GPU route is possible, admitted with --gpu off;
   - the toy's geometry is not a checked one, so every route needs the developer switch, and says why;
+  - counted as checked (RUNNER_TEST_QWEN4_CHECKED_TOY=1), it loads on the CPU route unasked, through the load path;
   - session images refuse a model whose index lives beside its KV rows;
   - speculative decoding (an MTP head, which rewinds across group boundaries) gives the greedy output.
 The model's arithmetic against the publisher's is the fixture-scale anchor's (the R22.11 receipt), not this test's.
@@ -172,6 +173,18 @@ def test_context_past_top_k_is_the_cpu_routes(runner_bin, sparse):
     assert rc != 0 and "--gpu off admits more" in err, err[-400:]
     rc, _, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "64", "--gpu", "off")
     assert rc == 0, err[-400:]
+
+
+def test_a_checked_geometry_loads_on_the_cpu_route_unasked(runner_bin, sparse):
+    # the LOAD path with a geometry counted as checked (RUNNER_TEST_QWEN4_CHECKED_TOY=1 counts the toy's): the
+    # guard runs after the binding, which sets the vocabulary, so every field it compares is set when it reads them
+    rc, out, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "16", "--gpu", "off",
+                       RUNNER_ALLOW_UNVERIFIED_QWEN4=0, RUNNER_TEST_QWEN4_CHECKED_TOY=1)
+    assert rc == 0 and out and "RUNNER_ALLOW_UNVERIFIED_QWEN4" not in err, err[-400:]
+    # its device route is still refused, with the device message
+    rc, out, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "16",
+                       RUNNER_ALLOW_UNVERIFIED_QWEN4=0, RUNNER_TEST_QWEN4_CHECKED_TOY=1, RUNNER_TEST_QWEN4_DEVICE_ROUTE=1)
+    assert rc != 0 and not out and "the device route not yet; run it with --gpu off" in err, err[-400:]
 
 
 def test_a_geometry_not_checked_needs_the_switch_on_every_route(runner_bin, sparse):
