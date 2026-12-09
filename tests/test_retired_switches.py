@@ -8,6 +8,7 @@ release (docs/versioning.md); each removal is recorded in the changelog.
   inventory or active documentation, and setting one prints one notice on
   stderr with zero effect on output.
 """
+import json
 import os
 import pathlib
 import re
@@ -166,8 +167,11 @@ def test_q8x_iq3_s_stays_and_narrowed_notice_exists():
 def test_q8x_retired_types_print_one_notice_on_cuda(runner_bin, tiny_model):
     """On a CUDA host, RUNNER_CUDA_Q8X=1 on a Q8_0 model prints one notice that
     Q8_0 was retired in R3.84 and produces byte-identical output."""
-    info = subprocess.run([str(runner_bin), "--doctor"], cwd=ROOT, capture_output=True, text=True, timeout=30)
-    if '"backend":"cuda"' not in info.stdout.replace(" ", ""):
+    # the device the way the other device tests ask for it (R6.151): a bare --doctor needs -m and printed
+    # nothing, so this case was skipped on every host, CUDA ones included
+    caps = json.loads(subprocess.run([str(runner_bin), "--caps"], cwd=ROOT, check=True, capture_output=True,
+                                     timeout=30).stdout)
+    if (caps.get("gpu") or {}).get("backend") != "cuda":
         pytest.skip("needs a CUDA device")
     base_env = {k: v for k, v in os.environ.items() if k != "RUNNER_CUDA_Q8X"}
     cmd = [str(runner_bin), "-m", str(tiny_model), "-p", "hi", "-n", "4",

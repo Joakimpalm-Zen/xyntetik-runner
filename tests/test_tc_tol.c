@@ -381,7 +381,7 @@ static void free_running_arm(const char *path, const int32_t *toks, int n_tok) {
             float lo = r[0], hi = r[0];
             for (int v = 1; v < nv; v++) { if (r[v] < lo) lo = r[v]; if (r[v] > hi) hi = r[v]; }
             double gap = (double)r[fr_scalar[at]] - r[fr_tc[at]];
-            printf(", scalar margin %.4f = %.5f of range %.2f", gap,
+            printf(", scalar margin %.3g = %.3g of range %.2f", gap,
                    hi > lo ? gap / (hi - lo) : 0.0, (double)(hi - lo));
         }
         printf("\n");
@@ -570,7 +570,7 @@ int main(int argc, char **argv) {
     top1_stats(ref, tc, n_vocab, &n_diff, &worst);
     double flip_frac = (double)n_diff / STEPS;
 
-    // %.3g, not fixed decimals: a clean run's fraction is ~6e-05, which %.5f
+    // %.3g, not fixed decimals: a clean run's fraction is ~6e-05, which %.3g
     // printed as 0.00006 (one digit), too coarse to compare runs by (R6.157)
     printf("  tc-b64     vs scalar-b64 : mean|dlogit| %.3g = %.3g of mean "
            "logit range %.3g (limit %.3g)\n", impl, frac_of_range, range,

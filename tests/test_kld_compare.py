@@ -424,6 +424,19 @@ def _standin_http_server(port):
     return srv
 
 
+def _stub_interpreter():
+    """The interpreter that runs a stand-in server as the Popen'd process itself. server_probe checks that
+    the pid a server reports is the pid of the process it started. On Windows a venv's python.exe is a
+    launcher that starts the base interpreter as its own child, so Popen(...).pid was the launcher's and
+    never the os.getpid() the stub served: every attempt read as a port conflict (R6.150; measured on a
+    Windows venv, Popen pid 20408 against the stub's 6972). The stubs need only the standard library, so
+    they run on the base interpreter there. The real runner is spawned directly and never had this."""
+    base = getattr(sys, "_base_executable", None)
+    if os.name == "nt" and sys.prefix != sys.base_prefix and base and os.path.exists(base):
+        return base
+    return sys.executable
+
+
 @pytest.mark.parametrize("exit_early", [False, True])
 def test_start_own_server_retries_on_port_conflict_and_stops_losing_child(exit_early):
     """When two evaluations on one worker draw the same low_free_port, the
@@ -459,7 +472,7 @@ def test_start_own_server_retries_on_port_conflict_and_stops_losing_child(exit_e
     proc = None
     try:
         def spawn(p):
-            c = subprocess.Popen([sys.executable, "-c", stub_code, str(p), "1" if exit_early else "0"],
+            c = subprocess.Popen([_stub_interpreter(), "-c", stub_code, str(p), "1" if exit_early else "0"],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             spawned.append((c, p))
             return c
@@ -529,8 +542,9 @@ def test_kld_scripts_start_server_retries_and_returns_actual_port(tmp_path, monk
     monkeypatch.setenv("PYTHONPATH", str(tmp_path) + os.pathsep + os.environ.get("PYTHONPATH", ""))
     proc = None
     try:
-        # sys.executable -m fake_kld_stub keeps proc.pid == os.getpid() on POSIX and Windows.
-        proc, actual = mod.start_server(sys.executable, "fake_kld_stub", taken)
+        # the interpreter -m fake_kld_stub, started as the process the script waits on (see
+        # _stub_interpreter: a Windows venv's python.exe would be a launcher with the stub as its child)
+        proc, actual = mod.start_server(_stub_interpreter(), "fake_kld_stub", taken)
         assert actual != taken
         assert proc.poll() is None
     finally:
