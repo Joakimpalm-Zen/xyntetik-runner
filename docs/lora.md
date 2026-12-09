@@ -407,8 +407,9 @@ per-piece path for the rest, and the count says how many steps did not.
 Inkling 2 Mini trains on its serial float32 CPU reference route. If you ask for
 `--train-gpu`, Runner says once that the flag has no effect, continues on the
 CPU, and writes `products.device: "cpu"` with a `products.reason` in the receipt.
-The receipt uses the CPU's determinism classification. A CUDA training run
-whose recorded device counts are all zero also reports CPU products.
+The receipt uses the CPU's determinism classification. A run that entered
+CUDA training mode retains its CUDA receipt and replay restriction even when
+all device counts are zero. The receipt gives the actual counts and reason.
 
 The weights are cached as long as the device budget allows, and the rest
 train on the CPU, where a tensor's products take the CPU's order. So the

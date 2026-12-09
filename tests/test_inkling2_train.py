@@ -74,10 +74,12 @@ def test_train_gpu_reports_inkling2_cpu_reference(runner_bin, tiny_ink2, tmp_pat
     assert requested.read_bytes() == cpu.read_bytes()
     receipt = tmp_path / "requested.gguf.train.json"
     record = json.loads(receipt.read_text())
-    assert record["determinism"] == "cpu-same-binary"
+    cpu_record = json.loads((tmp_path / "cpu.gguf.train.json").read_text())
+    assert record["determinism"] == cpu_record["determinism"]
     assert record["products"] == {"device": "cpu", "reason": reason}
     assert "--train-gpu: products ran on the GPU" not in record.get("determinism_reasons", [])
-    replay = _run(runner_bin, ["attest", "replay", receipt, "--allow-same-binary"], tmp_path, env=env)
+    replay_flags = ["--allow-same-binary"] if record["determinism"] == "cpu-same-binary" else []
+    replay = _run(runner_bin, ["attest", "replay", receipt, *replay_flags], tmp_path, env=env)
     assert "VERIFIED" in replay.stdout
 
 

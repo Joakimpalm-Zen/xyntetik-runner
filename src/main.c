@@ -6837,8 +6837,9 @@ static bool train_common_reasons(sbuf *why) {
 // switch outside the inert set, and a build whose source is a clean commit.
 static const char *train_determinism(const cli_opts *o, const cli_run *rt,
                                      const train_teacher *tt, bool cuda_products, sbuf *why) {
-    if (cuda_products) {
-        train_reason(why, "--train-gpu: products ran on the GPU");
+    if (rt->m.train_dev) {
+        train_reason(why, cuda_products ? "--train-gpu: products ran on the GPU"
+                    : "--train-gpu: device mode was on; no product was recorded on the device");
         return "gpu-within-tolerance";
     }
 #ifdef RUNNER_T3_BUILD
@@ -7057,10 +7058,14 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
             first_loss, last_loss);
     // R8.19: a device-mode run names its device; its adapter is the CPU's
     // within tolerance, so a reader comparing two records must know
-    if (cuda_products) {
+    if (rt->m.train_dev) {
         char gname[128] = "CUDA GPU";
         gpu_available(gname, (int)sizeof gname);
-        fprintf(stderr, "train-gpu: training products ran on CUDA (%d weight tensors on the device)\n", on_dev);
+        if (cuda_products)
+            fprintf(stderr, "train-gpu: training products ran on CUDA (%d weight tensors on the device); "
+                    "the adapter matches a CPU run within tolerance, with possible byte differences\n", on_dev);
+        else
+            fprintf(stderr, "train-gpu: device mode was on; no product was recorded on the device\n");
         sb_lit(&rec, "\"products\":{\"device\":\"cuda\",\"name\":\"");
         sb_esc(&rec, gname, strlen(gname));
         // which weights the device held: a tensor the VRAM budget kept on the
@@ -7078,9 +7083,8 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
                on_dev, (unsigned long long)dev_b, on_cpu, (unsigned long long)cpu_b,
                dn_dev, dn_failed, ab_dev, ab_failed, rt->m.train_res_steps,
                rt->m.train_res_adam_steps);
-    } else if (o->train_gpu) {
-        const char *reason = rt->m.ink2 ? train_inkling_cpu_reason : "no CUDA training products were recorded";
-        if (!rt->m.ink2) fprintf(stderr, "train-gpu: training ran on the CPU (%s)\n", reason);
+    } else if (rt->m.ink2 && o->train_gpu) {
+        const char *reason = train_inkling_cpu_reason;
         sb_lit(&rec, "\"products\":{\"device\":\"cpu\",\"reason\":\"");
         sb_esc(&rec, reason, strlen(reason));
         sb_lit(&rec, "\"},");
