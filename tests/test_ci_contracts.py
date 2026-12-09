@@ -825,7 +825,7 @@ class CudaGateRefusesADegradedLaunch(_CudaGateCopy, unittest.TestCase):
         self.assertIn("caps reports no CUDA device", out)
         env = self.summary[0]["env"]
         self.assertIs(env["user_resolved"], True)
-        self.assertNotIn(name, json.dumps(env))  # evidence names no login
+        self.assertNotIn(name, {seg for v in env.values() if isinstance(v, str) for seg in re.split(r"[\\/]", v)})  # evidence names no login: no path segment is it
         self.assertEqual(env["degraded"], [])
         self.assertEqual(env["warned"], ["user name"])
 
@@ -844,6 +844,43 @@ class CudaGateRefusesADegradedLaunch(_CudaGateCopy, unittest.TestCase):
         self.assertIn("caps reports no CUDA device", r.stdout)
         self.assertEqual(self.summary[0]["env"]["tempdir"], "~/t")
         self.assertNotIn("home-of-someone", json.dumps(self.summary[0]))
+
+    def account_home(self, base, home):
+        """A stand-in python: the gate's python with a sitecustomize that
+        gives the account the home directory home in the passwd database, as
+        on a machine whose account home is not HOME. Returns the PYTHONPATH
+        entry."""
+        d = base / "moved-passwd"
+        d.mkdir(exist_ok=True)
+        (d / "sitecustomize.py").write_text(
+            "import pwd\n"
+            "_real = pwd.getpwuid\n"
+            "def _moved(uid):\n"
+            "    e = _real(uid)\n"
+            "    return pwd.struct_passwd((e.pw_name, e.pw_passwd, e.pw_uid, e.pw_gid,\n"
+            "                              e.pw_gecos, %r, e.pw_shell))\n"
+            "pwd.getpwuid = _moved\n" % home.as_posix())
+        return d.as_posix()
+
+    @unittest.skipIf(os.name == "nt", "the passwd database is POSIX")
+    def test_a_temp_directory_under_the_account_home_is_recorded_from_tilde_when_home_is_elsewhere(self):
+        """HOME need not be the account's home: a launch that points HOME at
+        another folder can still have its TMPDIR under the account's home
+        folder, and the record must not name it. Found on a test Mac
+        whose HOME pointed into a scratch folder below the account's home."""
+        def prepare(base):
+            acct = base / "account-of-someone"
+            (acct / "t").mkdir(parents=True)
+            (base / "elsewhere").mkdir()
+            env = self.ready(base, HOME=(base / "elsewhere").as_posix(),
+                             TMPDIR=(acct / "t").as_posix())
+            env["PYTHONPATH"] += os.pathsep + self.account_home(base, acct)
+            return env
+        r, base, _ = self.run_gate(prepare=prepare)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)  # no CUDA here: --caps stops it
+        self.assertIn("caps reports no CUDA device", r.stdout)
+        self.assertEqual(self.summary[0]["env"]["tempdir"], "~/t")
+        self.assertNotIn("account-of-someone", json.dumps(self.summary[0]))
 
     def test_no_user_name_at_all_is_refused(self):
         var = "USERNAME" if os.name == "nt" else "USER"

@@ -160,7 +160,7 @@ note() { echo "[cuda-gate $(date -u +%H:%M:%S)] $*"; }
 STEPS=""
 add_step() { STEPS="$STEPS${STEPS:+,}{\"step\":\"$1\",\"result\":\"$2\",\"seconds\":$3}"; }
 json_str() { printf '"%s"' "$(printf '%s' "$1" | tr -d '\000-\037' | sed 's/[\\"]/\\&/g')"; }
-ENV_TMP="" ENV_USER="" ENV_DEGRADED="" ENV_WARNED="" ENV_LOGIN=false
+ENV_TMP="" ENV_USER="" ENV_ACCT_HOME="" ENV_DEGRADED="" ENV_WARNED="" ENV_LOGIN=false
 shopt -q login_shell && ENV_LOGIN=true
 finish() {  # result exit_code
   # the summary is committed as device evidence, so it says whether a user
@@ -237,10 +237,12 @@ degraded() {  # check detail
   else problem "$1: $2"; fi
 }
 warned() { ENV_WARNED=$(listed "$ENV_WARNED" "$1"); note "warning: $1: $2"; }
-# Six lines, from python's stdin (no multi-line argument for MSYS2 to quote
+# Seven lines, from python's stdin (no multi-line argument for MSYS2 to quote
 # for a Windows python): the temp directory, the TMPDIR/TEMP/TMP (the first
 # set, in python's order) it did not use, whether it is writable, the user,
-# why getuser() raised, and SYSTEMROOT as a child process gets it.
+# why getuser() raised, SYSTEMROOT as a child process gets it, and the
+# account's home directory in the passwd database (empty where there is none:
+# Windows, or a uid with no entry).
 ENV_PROBE='import getpass, os, sys, tempfile
 try: t = tempfile.gettempdir()
 except Exception: t = ""
@@ -251,17 +253,24 @@ if named and os.path.normcase(os.path.abspath(named[0][1])) != os.path.normcase(
 try: u, why = getpass.getuser(), ""
 except Exception as e: u, why = "", "%s: %s" % (type(e).__name__, e)
 root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or ""
+try:
+    import pwd
+    acct = pwd.getpwuid(os.getuid()).pw_dir
+except Exception: acct = ""
 w = "1" if t and os.access(t, os.W_OK) else "0"
-lines = (str(x).replace("\n", " ") for x in (t, unused, w, u, why, root))
+lines = (str(x).replace("\n", " ") for x in (t, unused, w, u, why, root, acct))
 sys.stdout.buffer.write(("\n".join(lines) + "\n").encode("utf-8", "replace"))
 '
 path_key() { printf '%s' "$1" | tr '\\' / | tr '[:upper:]' '[:lower:]' | sed 's:/*$::'; }
 # The summary is committed as evidence: a temp directory under the user's home
-# (HOME, or USERPROFILE on Windows) is written from ~, so the record names no
-# login and no home layout. The console notes keep the path as it is.
+# (HOME, or USERPROFILE on Windows, or the account's home in the passwd
+# database, which HOME need not be: a launch that points HOME elsewhere can
+# still have its TMPDIR under the account's home folder) is written from ~, so
+# the record names no login and no home layout. The console notes keep the
+# path as it is.
 evidence_path() {
   local p="$1" h hk
-  for h in "${HOME:-}" "${USERPROFILE:-}"; do
+  for h in "${HOME:-}" "${USERPROFILE:-}" "${ENV_ACCT_HOME:-}"; do
     hk=$(path_key "$h")
     [ -n "$hk" ] || continue
     case "$(path_key "$p")" in
@@ -278,7 +287,8 @@ env_check() {
     problem "$PY could not report its temp directory and user"; return
   fi
   { IFS= read -r ENV_TMP; IFS= read -r unused; IFS= read -r writable
-    IFS= read -r ENV_USER; IFS= read -r why; IFS= read -r root; } <<< "$probe"
+    IFS= read -r ENV_USER; IFS= read -r why; IFS= read -r root
+    IFS= read -r ENV_ACCT_HOME; } <<< "$probe"
   if [ -z "$ENV_TMP" ]; then degraded "temp directory" "python finds no usable one"
   elif [ -n "$win" ]; then
     # compared without regard to case or slash direction: C:\WINDOWS holds
