@@ -349,6 +349,8 @@ test-metal-admission
 test-metal-admission.exe
 test-metal-shaders
 test-metal-shaders.exe
+test-metal-act
+test-metal-act.exe
 test-metal-kquants
 test-metal-kquants.exe
 test-autofit
