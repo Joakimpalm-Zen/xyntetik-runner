@@ -56,6 +56,8 @@
 //
 //     ./test-kv-tol models/Qwen3-4B-Q4_K_M.gguf
 //     ./test-kv-tol models/Qwen3-4B-Q4_K_M.gguf 20   # cap VRAM at 20%
+//     ./test-kv-tol models/Qwen3-4B-Q4_K_M.gguf --windows 8   # a real file's form
+//                                                  (see WINDOWS below)
 //
 // Default model is test.gguf, whose head_dim is not a multiple of 32, so the
 // q8 half self-skips there and `make test` still exercises the harness.
@@ -87,6 +89,15 @@ enum { STEPS = 64, MAX_TOK = 192, N_BATCH = 64 };
 // |dlogit| below this is the two runs agreeing to fp32 rounding, and the
 // ratio is taken against it rather than against zero.
 #define FLOOR_EPS      1e-5
+// Every ratio below divides by max(floor, FLOOR_EPS). When the clamp is in
+// force the measured floor is not the denominator, so "x the floor" would be
+// untrue (a floor of 3.2e-10 and a device of 3.8e-8 read "0.00x the floor"):
+// the line then names the clamp and prints the measured floor beside it.
+static const char *ratio_text(char *buf, size_t n, double ratio, double floor) {
+    if (floor > FLOOR_EPS) snprintf(buf, n, "%.2fx the floor", ratio);
+    else snprintf(buf, n, "%.2fx the clamp %g (the measured floor %.3g is below it)", ratio, FLOOR_EPS, floor);
+    return buf;
+}
 // TIE_FRAC: a top-1 disagreement is only excusable if the two candidates were
 // within this fraction of the logit range of each other — i.e. a genuine
 // near-tie. A disagreement with a decisive margin is a bug no matter what the
@@ -114,6 +125,27 @@ enum { STEPS = 64, MAX_TOK = 192, N_BATCH = 64 };
 // mean KL sat at 1.07x the floor), so the mean-KL ratio and the worst-margin
 // check carry the gate and the count is reported.
 #define TOP1_SLACK     2.0
+// WINDOWS (--windows N, default 1; R6.156): the near-tie check compares the
+// device's worst margin with twice the CPU floor's worst margin, and on one
+// window that floor is ONE draw of a worst-of-64: batch widths 1, 2 and 4 give
+// the same bits, batch 8 equals the batch-64 reference, and the thread count
+// changes nothing, so no other floor sample exists. On a real file the floor's
+// single draw failed a tier-1 row whose device sat at 0.9 to 1.7x the CPU's
+// distance from itself. Over eight windows the device flipped about as often
+// as the CPU does against itself (303 against 307 flips on five files), and
+// that row's fp4 worst lay below the CPU's own.
+// With N windows every configuration runs the text N times, window w rotated
+// by w/N of its length after BOS (window 0 is the text as before), and every
+// figure is taken over all N x 64 positions: the means, the counts and both
+// worst margins. The formula and its constants do not change, and nothing is
+// fitted. One check keeps window 0 as its sample: the q8 CPU format check
+// below compares a fixed bar with a worst margin and has no floor term, so
+// pooling would tighten that bar in effect; its pooled figure is printed, not
+// gated. A real file runs --windows 8; the toy fixture stays at one window,
+// where its absolute bounds were measured. The windows are rotations of one
+// short text: they share its content and differ in context and position.
+static int g_windows = 1;
+static int g_npos = STEPS;   // teacher-forced positions over all windows
 // FIX_*: absolute bounds on mean |dlogit| for the CUDA f16 and fp4 arms on the
 // default fixture (test.gguf), each a headroom times the arm's clean maximum;
 // the derivation is at the check, below the fp4 arms (R6.157).
@@ -164,8 +196,8 @@ typedef struct {
     int         gpu_mode;
     int         n_batch;     // prompt batch size; varying it only reassociates
     bool        available;   // config actually ran as requested
-    float      *logits;      // [STEPS][n_vocab], owned
-    int32_t    *top1;        // [STEPS], owned
+    float      *logits;      // [g_npos][n_vocab], owned (window w at w * STEPS)
+    int32_t    *top1;        // [g_npos], owned
     unsigned long tiled, gqa, mla;   // attention route dispatches during this config's run
 } config;
 
@@ -210,8 +242,19 @@ static float logit_range(const float *v, int n) {
 // Teacher-forced sweep: position i always sees the real token i, never this
 // configuration's own prediction. That is what makes the per-position logit
 // comparison below a comparison of arithmetic rather than of drift.
+// --windows: window w of g_windows, the text (n_text tokens, BOS first) rotated
+// by w / g_windows of its length after BOS; window 0 is base unchanged
+static void window_tokens(const int32_t *base, int n_text, int w, int32_t *out) {
+    int per = (n_text < MAX_TOK ? n_text : MAX_TOK) - 1;
+    int shift = per > 1 ? (w * per) / g_windows : 0;
+    out[0] = base[0];
+    for (int i = 1; i < MAX_TOK; i++)
+        out[i] = shift ? base[1 + ((i - 1 + shift) % per)] : base[i];
+}
+
+// One window (win) of a configuration: its STEPS rows land at win * STEPS.
 static bool run_config(config *c, const char *path, const int32_t *toks,
-                       int n_tok, int n_vocab) {
+                       int n_tok, int n_vocab, int win) {
     model_t m;
     memset(&m, 0, sizeof(m));
     model_params p = params_for(c, n_tok + 8);
@@ -263,9 +306,13 @@ static bool run_config(config *c, const char *path, const int32_t *toks,
         return false;
     }
 
-    c->logits = malloc(sizeof(float) * (size_t)STEPS * (size_t)n_vocab);
-    c->top1   = malloc(sizeof(int32_t) * STEPS);
+    if (win == 0) {
+        c->logits = malloc(sizeof(float) * (size_t)g_npos * (size_t)n_vocab);
+        c->top1   = malloc(sizeof(int32_t) * (size_t)g_npos);
+    }
     if (!c->logits || !c->top1) { model_free(&m); return false; }
+    float   *wl  = c->logits + (size_t)win * STEPS * (size_t)n_vocab;   // this window's rows
+    int32_t *wt1 = c->top1 + (size_t)win * STEPS;
 
     unsigned long tiled0 = gpu_attn_tiled_dispatches(), gqa0 = gpu_attn_dec_gqa_dispatches(),
                   mla0 = gpu_attn_dec_mla_dispatches();
@@ -279,20 +326,20 @@ static bool run_config(config *c, const char *path, const int32_t *toks,
         if (off + n == prefill && !lg) { model_free(&m); return false; }
     }
     if (!lg) { model_free(&m); return false; }
-    memcpy(c->logits, lg, sizeof(float) * (size_t)n_vocab);
-    c->top1[0] = (int32_t)argmax(lg, n_vocab);
+    memcpy(wl, lg, sizeof(float) * (size_t)n_vocab);
+    wt1[0] = (int32_t)argmax(lg, n_vocab);
 
     for (int s = 1; s < STEPS; s++) {
         // feed the REAL token at prefill+s-1, not our own argmax
         lg = model_forward(&m, toks[prefill + s - 1], prefill + s - 1);
         if (!lg) { model_free(&m); return false; }
-        memcpy(c->logits + (size_t)s * n_vocab, lg,
+        memcpy(wl + (size_t)s * n_vocab, lg,
                sizeof(float) * (size_t)n_vocab);
-        c->top1[s] = (int32_t)argmax(lg, n_vocab);
+        wt1[s] = (int32_t)argmax(lg, n_vocab);
     }
-    c->tiled = gpu_attn_tiled_dispatches() - tiled0;
-    c->gqa = gpu_attn_dec_gqa_dispatches() - gqa0;
-    c->mla = gpu_attn_dec_mla_dispatches() - mla0;
+    c->tiled += gpu_attn_tiled_dispatches() - tiled0;
+    c->gqa += gpu_attn_dec_gqa_dispatches() - gqa0;
+    c->mla += gpu_attn_dec_mla_dispatches() - mla0;
     // A device forward that fails releases the backend and the sweep goes on
     // on the CPU, so a GPU arm can end as a CPU arm and agree with the CPU
     // perfectly. It came up on the GPU at load; it must still be there.
@@ -313,7 +360,7 @@ static bool run_config(config *c, const char *path, const int32_t *toks,
     // configuration that did not actually produce logits.
     double absmax = 0;
     for (size_t i = 0; i < (size_t)STEPS * (size_t)n_vocab; i++) {
-        double a = fabs((double)c->logits[i]);
+        double a = fabs((double)wl[i]);
         if (a > absmax) absmax = a;
     }
     if (absmax < 1e-6) {
@@ -334,7 +381,7 @@ static bool run_config(config *c, const char *path, const int32_t *toks,
 // against the KL between the CPU and itself under reassociation is not.
 static double mean_kld(const config *a, const config *b, int n_vocab) {
     double tot = 0;
-    for (int s = 0; s < STEPS; s++) {
+    for (int s = 0; s < g_npos; s++) {
         const float *la = a->logits + (size_t)s * n_vocab, *lb = b->logits + (size_t)s * n_vocab;
         double ma = -1e300, mb = -1e300;
         for (int i = 0; i < n_vocab; i++) { if (la[i] > ma) ma = la[i]; if (lb[i] > mb) mb = lb[i]; }
@@ -347,12 +394,12 @@ static double mean_kld(const config *a, const config *b, int n_vocab) {
         }
         tot += kl;
     }
-    return tot / STEPS;
+    return tot / g_npos;
 }
 
 static double mean_abs_diff(const config *a, const config *b, int n_vocab) {
     double sum = 0;
-    size_t n = (size_t)STEPS * (size_t)n_vocab;
+    size_t n = (size_t)g_npos * (size_t)n_vocab;
     for (size_t i = 0; i < n; i++)
         sum += fabs((double)a->logits[i] - (double)b->logits[i]);
     return sum / (double)n;
@@ -360,11 +407,12 @@ static double mean_abs_diff(const config *a, const config *b, int n_vocab) {
 
 // how often the two configs' argmax differs, and the worst margin at which
 // they disagreed (as a fraction of the logit range at that position)
-static void top1_stats(const config *a, const config *b, int n_vocab,
-                       int *n_diff, double *worst_frac) {
+// over the first npos positions (STEPS: window 0 alone; g_npos: every window)
+static void top1_stats_n(const config *a, const config *b, int n_vocab,
+                         int npos, int *n_diff, double *worst_frac) {
     *n_diff = 0;
     *worst_frac = 0.0;
-    for (int s = 0; s < STEPS; s++) {
+    for (int s = 0; s < npos; s++) {
         if (a->top1[s] == b->top1[s]) continue;
         (*n_diff)++;
         const float *row = a->logits + (size_t)s * n_vocab;
@@ -375,9 +423,30 @@ static void top1_stats(const config *a, const config *b, int n_vocab,
     }
 }
 
+static void top1_stats(const config *a, const config *b, int n_vocab,
+                       int *n_diff, double *worst_frac) {
+    top1_stats_n(a, b, n_vocab, g_npos, n_diff, worst_frac);
+}
+
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "test.gguf";
-    if (argc > 2) g_reserve_vram_pct = atoi(argv[2]);
+    // [MODEL] [VRAM_PCT], and --windows N anywhere (WINDOWS above)
+    const char *arg[2] = { NULL, NULL };
+    int n_arg = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--windows") == 0) {
+            g_windows = i + 1 < argc ? atoi(argv[++i]) : 0;
+            continue;
+        }
+        if (n_arg < 2) arg[n_arg++] = argv[i];
+    }
+    if (g_windows < 1 || g_windows > 64) {
+        fprintf(stderr, "--windows takes a count from 1 to 64\n");
+        return 2;
+    }
+    g_npos = g_windows * STEPS;
+    char rtxt[192];   // ratio_text's line part
+    const char *path = arg[0] ? arg[0] : "test.gguf";
+    if (arg[1]) g_reserve_vram_pct = atoi(arg[1]);
 
     // Builds the fp16 -> fp32 lookup table. Without it every f16_to_f32 call
     // returns 0, so the whole CPU forward pass — embeddings, KV reads, logits
@@ -420,10 +489,23 @@ int main(int argc, char **argv) {
     // fixed length either way, so every model is gated over the same number
     // of KV rows.
     for (int i = n_tok; i < MAX_TOK; i++) toks[i] = toks[i - n_tok + 1];
+    int n_text = n_tok;   // the text's own tokens, before the tiling (--windows rotates within them)
+    // N windows are N distinct rotations of the text after BOS: with fewer
+    // tokens than windows two windows would be the same rotation, and the
+    // pooled figures would count one sample twice (R6.156)
+    if (g_windows > n_text - 1) {
+        fprintf(stderr, "--windows %d: the text has only %d tokens after BOS on this file's tokenizer, "
+                "fewer than the windows asked\n", g_windows, n_text - 1);
+        return 2;
+    }
     n_tok = MAX_TOK;
 
-    printf("kv-tol: %s | %d tokens, %d teacher-forced positions\n",
-           path, n_tok, STEPS);
+    if (g_windows == 1)
+        printf("kv-tol: %s | %d tokens, %d teacher-forced positions\n",
+               path, n_tok, STEPS);
+    else
+        printf("kv-tol: %s | %d tokens, %d teacher-forced positions: %d windows of %d, "
+               "every figure over all of them\n", path, n_tok, g_npos, g_windows, STEPS);
 
     enum { N_CFG = 14 };
     config cfgs[N_CFG] = {
@@ -467,7 +549,22 @@ int main(int argc, char **argv) {
     }
 
     for (int i = 0; i < N_CFG; i++)
-        run_config(&cfgs[i], path, toks, n_tok, n_vocab);
+        for (int w = 0; w < g_windows; w++) {
+            static int32_t wtoks[MAX_TOK];
+            window_tokens(toks, n_text, w, wtoks);
+            if (!run_config(&cfgs[i], path, wtoks, n_tok, n_vocab, w)) {
+                cfgs[i].available = false;   // a config is all its windows or none
+                // window 0 ran, so the configuration exists here: a later
+                // window that fails (a load, a NULL forward) is a failure,
+                // never the 'skipped' a configuration this host lacks prints
+                if (w > 0) {
+                    fprintf(stderr, "FAIL: %s ran window 0 and failed at window %d of %d\n",
+                            cfgs[i].name, w, g_windows);
+                    g_fail = 1;
+                }
+                break;
+            }
+        }
 
     config *f16c = &cfgs[0], *f16g = &cfgs[1], *q8c = &cfgs[2],
            *q8g  = &cfgs[3], *q8b1 = &cfgs[4],
@@ -482,7 +579,7 @@ int main(int argc, char **argv) {
         int n_diff;
         double worst;
         top1_stats(f16c, f16g, n_vocab, &n_diff, &worst);
-        printf("  f16-cpu vs f16-gpu : top1 diff %d/%d\n", n_diff, STEPS);
+        printf("  f16-cpu vs f16-gpu : top1 diff %d/%d\n", n_diff, g_npos);
         ck(n_diff == 0, "fp16 GPU is token-identical to fp16 CPU "
                         "(teacher-forced)");
     } else {
@@ -509,10 +606,27 @@ int main(int argc, char **argv) {
         double reassoc   = mean_abs_diff(q8b1, q8c, n_vocab);
         int n_diff;
         double worst;
-        top1_stats(q8c, f16c, n_vocab, &n_diff, &worst);
-        printf("  q8-cpu    vs f16-cpu : mean|dlogit| %.3g, top1 diff %d/%d, "
-               "worst margin %.3g (reassoc floor %.3g)\n",
-               quant_err, n_diff, STEPS, worst, reassoc);
+        // The gate's sample is window 0 alone, as with one window: this is a
+        // fixed bar against a worst-of-positions, so pooling N windows would
+        // raise the expected worst genuine flip and so tighten the bar in
+        // effect. The pooled figure is printed beside it, not gated.
+        top1_stats_n(q8c, f16c, n_vocab, STEPS, &n_diff, &worst);
+        if (g_windows == 1) {
+            printf("  q8-cpu    vs f16-cpu : mean|dlogit| %.3g, top1 diff %d/%d, "
+                   "worst margin %.3g (reassoc floor %.3g)\n",
+                   quant_err, n_diff, STEPS, worst, reassoc);
+        } else {
+            int n_all;
+            double worst_all;
+            top1_stats(q8c, f16c, n_vocab, &n_all, &worst_all);
+            printf("  q8-cpu    vs f16-cpu : mean|dlogit| %.3g, top1 diff %d/%d, "
+                   "worst margin %.3g (reassoc floor %.3g; all %d windows; "
+                   "reported, not gated)\n",
+                   quant_err, n_all, g_npos, worst_all, reassoc, g_windows);
+            printf("  q8-cpu    vs f16-cpu : window 0: top1 diff %d/%d, "
+                   "worst margin %.3g (the gate's sample, limit %.3f)\n",
+                   n_diff, STEPS, worst, TIE_FRAC);
+        }
         // q8 is a lossy cache, so f16 disagreement is expected -- but every
         // disagreement must be a near-tie. A real q8 bug moves a decision,
         // not a coin flip, which is what the field report described.
@@ -534,7 +648,7 @@ int main(int argc, char **argv) {
         int n_diff;
         double worst;
         top1_stats(q8c, q8g, n_vocab, &n_diff, &worst);
-        double frac = (double)n_diff / STEPS;
+        double frac = (double)n_diff / g_npos;
 
         printf("  q8-cpu    vs f16-cpu : mean|dlogit| %.3g   (what the format "
                "costs; context, not the gate)\n", quant_err);
@@ -545,18 +659,18 @@ int main(int argc, char **argv) {
         int nd_b1; double w_b1;
         top1_stats(q8c, q8b1, n_vocab, &nd_b1, &w_b1);
         printf("  q8-cpu-b1 vs q8-cpu  : top1 diff %d/%d, worst margin %.3g "
-               "(the floor's own flip rate)\n", nd_b1, STEPS, w_b1);
-        double lim_frac  = fmax(DISAGREE_MAX, TOP1_SLACK * (double)nd_b1 / STEPS);
+               "(the floor's own flip rate)\n", nd_b1, g_npos, w_b1);
+        double lim_frac  = fmax(DISAGREE_MAX, TOP1_SLACK * (double)nd_b1 / g_npos);
         double lim_worst = fmax(TIE_FRAC, TOP1_SLACK * w_b1);
         double kld_floor = mean_kld(q8c, q8b1, n_vocab), kld_impl = mean_kld(q8c, q8g, n_vocab);
         double kld_ratio = kld_impl / (kld_floor > FLOOR_EPS ? kld_floor : FLOOR_EPS);
-        printf("  q8 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs cpu %.3g, %.2fx the floor (limit %.1fx)\n",
-               kld_floor, kld_impl, kld_ratio, REASSOC_SLACK);
-        printf("  q8-gpu    vs q8-cpu  : mean|dlogit| %.3g   %.2fx the floor "
-               "(limit %.1fx)\n", impl_err, ratio, REASSOC_SLACK);
+        printf("  q8 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs cpu %.3g, %s (limit %.1fx)\n",
+               kld_floor, kld_impl, ratio_text(rtxt, sizeof rtxt, kld_ratio, kld_floor), REASSOC_SLACK);
+        printf("  q8-gpu    vs q8-cpu  : mean|dlogit| %.3g   %s "
+               "(limit %.1fx)\n", impl_err, ratio_text(rtxt, sizeof rtxt, ratio, reassoc), REASSOC_SLACK);
         printf("  q8-gpu    vs q8-cpu  : top1 diff %d/%d (%.1f%%, limit %.0f%%)"
                ", worst margin %.3g of range (limit %.3f)\n",
-               n_diff, STEPS, 100.0 * frac, 100.0 * DISAGREE_MAX,
+               n_diff, g_npos, 100.0 * frac, 100.0 * DISAGREE_MAX,
                worst, TIE_FRAC);
 
         ck(kld_ratio <= REASSOC_SLACK,
@@ -596,7 +710,7 @@ int main(int argc, char **argv) {
         top1_stats(fp4c, f16c, n_vocab, &n_diff, &worst);
         printf("  fp4-cpu   vs f16-cpu : mean|dlogit| %.3g, top1 diff %d/%d, "
                "worst margin %.3g (the format's cost; reported, not gated)\n",
-               quant_err, n_diff, STEPS, worst);
+               quant_err, n_diff, g_npos, worst);
     } else {
         printf("  fp4 cpu report     : skipped (fp4 unavailable)\n");
     }
@@ -607,7 +721,7 @@ int main(int argc, char **argv) {
         int n_diff;
         double worst;
         top1_stats(fp4c, fp4g, n_vocab, &n_diff, &worst);
-        double frac = (double)n_diff / STEPS;
+        double frac = (double)n_diff / g_npos;
         printf("  fp4-cpu-b1 vs fp4-cpu: mean|dlogit| %.3g   (reassociation "
                "floor, CPU only)\n", reassoc);
         // how often the CPU flips a token against ITSELF under legal
@@ -615,18 +729,18 @@ int main(int argc, char **argv) {
         int nd_b1; double w_b1;
         top1_stats(fp4c, fp4b1, n_vocab, &nd_b1, &w_b1);
         printf("  fp4-cpu-b1 vs fp4-cpu: top1 diff %d/%d, worst margin %.3g "
-               "(the floor's own flip rate)\n", nd_b1, STEPS, w_b1);
-        double lim_frac  = fmax(DISAGREE_MAX, TOP1_SLACK * (double)nd_b1 / STEPS);
+               "(the floor's own flip rate)\n", nd_b1, g_npos, w_b1);
+        double lim_frac  = fmax(DISAGREE_MAX, TOP1_SLACK * (double)nd_b1 / g_npos);
         double lim_worst = fmax(TIE_FRAC, TOP1_SLACK * w_b1);
         double kld_floor = mean_kld(fp4c, fp4b1, n_vocab), kld_impl = mean_kld(fp4c, fp4g, n_vocab);
         double kld_ratio = kld_impl / (kld_floor > FLOOR_EPS ? kld_floor : FLOOR_EPS);
-        printf("  fp4 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs cpu %.3g, %.2fx the floor (limit %.1fx)\n",
-               kld_floor, kld_impl, kld_ratio, REASSOC_SLACK);
-        printf("  fp4-gpu   vs fp4-cpu : mean|dlogit| %.3g   %.2fx the floor "
-               "(limit %.1fx)\n", impl_err, ratio, REASSOC_SLACK);
+        printf("  fp4 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs cpu %.3g, %s (limit %.1fx)\n",
+               kld_floor, kld_impl, ratio_text(rtxt, sizeof rtxt, kld_ratio, kld_floor), REASSOC_SLACK);
+        printf("  fp4-gpu   vs fp4-cpu : mean|dlogit| %.3g   %s "
+               "(limit %.1fx)\n", impl_err, ratio_text(rtxt, sizeof rtxt, ratio, reassoc), REASSOC_SLACK);
         printf("  fp4-gpu   vs fp4-cpu : top1 diff %d/%d (%.1f%%, limit %.0f%%)"
                ", worst margin %.3g of range (limit %.3f)\n",
-               n_diff, STEPS, 100.0 * frac, 100.0 * DISAGREE_MAX,
+               n_diff, g_npos, 100.0 * frac, 100.0 * DISAGREE_MAX,
                worst, TIE_FRAC);
         ck(kld_ratio <= REASSOC_SLACK,
            "fp4 GPU distribution differs from fp4 CPU no more than the CPU differs from "
@@ -703,10 +817,11 @@ int main(int argc, char **argv) {
     const char *fix_base = path;
     for (const char *p = path; *p; p++)
         if (*p == '/' || *p == '\\') fix_base = p + 1;
-    bool fixture = strcmp(fix_base, "test.gguf") == 0;
+    bool fixture = strcmp(fix_base, "test.gguf") == 0 && g_windows == 1;
     printf("  fixture bounds     : %s\n", fixture
            ? "applied (the default fixture test.gguf, CUDA build)"
-           : "not applied (not test.gguf: the bounds are that fixture's own)");
+           : g_windows > 1 ? "not applied (--windows: the bounds are one window's)"
+                           : "not applied (not test.gguf: the bounds are that fixture's own)");
     if (fixture) {
         if (f16c->available && f16g->available) {
             double e = mean_abs_diff(f16g, f16c, n_vocab);
@@ -738,7 +853,7 @@ int main(int argc, char **argv) {
         top1_stats(k84c, f16c, n_vocab, &n_diff, &worst);
         printf("  k8v4-cpu  vs f16-cpu : mean|dlogit| %.3g, top1 diff %d/%d, "
                "worst margin %.3g (the format's cost; reported, not gated)\n",
-               quant_err, n_diff, STEPS, worst);
+               quant_err, n_diff, g_npos, worst);
     } else {
         printf("  k8v4 cpu report    : skipped (k8v4 unavailable)\n");
     }
@@ -749,7 +864,7 @@ int main(int argc, char **argv) {
         int n_diff;
         double worst;
         top1_stats(k84c, k84g, n_vocab, &n_diff, &worst);
-        double frac = (double)n_diff / STEPS;
+        double frac = (double)n_diff / g_npos;
         printf("  k8v4-cpu-b1 vs k8v4-cpu: mean|dlogit| %.3g   (reassociation "
                "floor, CPU only)\n", reassoc);
         // how often the CPU flips a token against ITSELF under legal
@@ -757,18 +872,18 @@ int main(int argc, char **argv) {
         int nd_b1; double w_b1;
         top1_stats(k84c, k84b1, n_vocab, &nd_b1, &w_b1);
         printf("  k8v4-cpu-b1 vs k8v4-cpu: top1 diff %d/%d, worst margin %.3g "
-               "(the floor's own flip rate)\n", nd_b1, STEPS, w_b1);
-        double lim_frac  = fmax(DISAGREE_MAX, TOP1_SLACK * (double)nd_b1 / STEPS);
+               "(the floor's own flip rate)\n", nd_b1, g_npos, w_b1);
+        double lim_frac  = fmax(DISAGREE_MAX, TOP1_SLACK * (double)nd_b1 / g_npos);
         double lim_worst = fmax(TIE_FRAC, TOP1_SLACK * w_b1);
         double kld_floor = mean_kld(k84c, k84b1, n_vocab), kld_impl = mean_kld(k84c, k84g, n_vocab);
         double kld_ratio = kld_impl / (kld_floor > FLOOR_EPS ? kld_floor : FLOOR_EPS);
-        printf("  k8v4 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs cpu %.3g, %.2fx the floor (limit %.1fx)\n",
-               kld_floor, kld_impl, kld_ratio, REASSOC_SLACK);
-        printf("  k8v4-gpu  vs k8v4-cpu: mean|dlogit| %.3g   %.2fx the floor "
-               "(limit %.1fx)\n", impl_err, ratio, REASSOC_SLACK);
+        printf("  k8v4 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs cpu %.3g, %s (limit %.1fx)\n",
+               kld_floor, kld_impl, ratio_text(rtxt, sizeof rtxt, kld_ratio, kld_floor), REASSOC_SLACK);
+        printf("  k8v4-gpu  vs k8v4-cpu: mean|dlogit| %.3g   %s "
+               "(limit %.1fx)\n", impl_err, ratio_text(rtxt, sizeof rtxt, ratio, reassoc), REASSOC_SLACK);
         printf("  k8v4-gpu  vs k8v4-cpu: top1 diff %d/%d (%.1f%%, limit %.0f%%)"
                ", worst margin %.3g of range (limit %.3f)\n",
-               n_diff, STEPS, 100.0 * frac, 100.0 * DISAGREE_MAX,
+               n_diff, g_npos, 100.0 * frac, 100.0 * DISAGREE_MAX,
                worst, TIE_FRAC);
         ck(kld_ratio <= REASSOC_SLACK,
            "k8v4 GPU distribution differs from k8v4 CPU no more than the CPU differs from "
@@ -813,7 +928,7 @@ int main(int argc, char **argv) {
         int nd_b1; double w_b1;
         top1_stats(f32c, f32b1, n_vocab, &nd_b1, &w_b1);
         printf("  f32-cpu-b1 vs f32-cpu: mean|dlogit| %.3g, top1 diff %d/%d   (reassociation floor, "
-               "CPU only; reported)\n", mean_abs_diff(f32b1, f32c, n_vocab), nd_b1, STEPS);
+               "CPU only; reported)\n", mean_abs_diff(f32b1, f32c, n_vocab), nd_b1, g_npos);
     }
     if (f32c->available && f32g->available && f16c->available && f16g->available) {
         double f32_impl = mean_abs_diff(f32g, f32c, n_vocab);
@@ -822,8 +937,13 @@ int main(int argc, char **argv) {
         double ratio = f32_impl / (f16_impl > FLOOR_EPS ? f16_impl : FLOOR_EPS);
         int n_diff; double worst;
         top1_stats(f32c, f32g, n_vocab, &n_diff, &worst);
-        printf("  f32-gpu   vs f32-cpu : mean|dlogit| %.3g, top1 diff %d/%d, %.2fx the f16 pair's "
-               "%.3g (limit %.1fx)\n", f32_impl, n_diff, STEPS, ratio, f16_impl, REASSOC_SLACK);
+        if (f16_impl > FLOOR_EPS)
+            printf("  f32-gpu   vs f32-cpu : mean|dlogit| %.3g, top1 diff %d/%d, %.2fx the f16 pair's "
+                   "%.3g (limit %.1fx)\n", f32_impl, n_diff, g_npos, ratio, f16_impl, REASSOC_SLACK);
+        else
+            printf("  f32-gpu   vs f32-cpu : mean|dlogit| %.3g, top1 diff %d/%d, %.2fx the clamp %g (the f16 "
+                   "pair's %.3g is below it) (limit %.1fx)\n", f32_impl, n_diff, g_npos, ratio, FLOOR_EPS,
+                   f16_impl, REASSOC_SLACK);
         printf("  f16-gpu   vs f32-cpu : mean|dlogit| %.3g   (the device's f16 cache against the "
                "CPU's f32; the f32 cache must sit closer)\n", f16_vs_f32);
         printf("  f32 kld             : gpu vs cpu %.3e, f16-gpu vs f32-cpu %.3e\n",
