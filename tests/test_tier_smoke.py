@@ -720,3 +720,88 @@ def test_a_check_against_a_pin_records_null_and_warns_once(world, env, why):
         assert r.returncode == 0, r.stdout
         assert r.stdout.count(why) == 1, r.stdout   # stderr is merged into stdout
         assert result(world)["commit"] is None
+
+
+# --- R6.163: separate part-count mismatches from missing files ----------------
+
+def _make_sharded(world, n_parts=4):
+    """Turn toy-q8_0 into an n_parts sharded row with real files on disk."""
+    base_dir = world["model"].parent
+    parts = []
+    entries = []
+    for i in range(1, n_parts + 1):
+        p = base_dir / f"toy-Q8_0-{i:05d}-of-{n_parts:05d}.gguf"
+        data = f"GGUF toy shard {i} of {n_parts}".encode("utf-8")
+        p.write_bytes(data)
+        parts.append(p)
+        entries.append({"name": p.name, "sha256": hashlib.sha256(data).hexdigest(),
+                        "bytes": len(data)})
+    doc = mt.load(world["roster"])
+    doc["rows"][0]["files"] = entries
+    mt.save(doc, world["roster"])
+    return parts
+
+
+def _run_smoke_raw(world, *args):
+    cmd = [sys.executable, str(SMOKE), "--runner", str(FAKE),
+           "--roster", str(world["roster"]),
+           "--device-evidence", str(world["devices"]),
+           "--manifest", str(world["manifest"]), "--pins", str(world["pins"]),
+           "--backend", "metal", "--out", str(world["out"])] + list(args)
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, env=dict(os.environ, FAKE_RUNNER_COMMIT=CLEAN))
+
+
+def test_model_part_count_mismatch_reports_counts_not_file_not_found(world):
+    """R6.163: passing 1 existing shard of a 4-part row must say how many parts
+    the row expects and how many --model gave, never 'file not found'."""
+    parts = _make_sharded(world, n_parts=4)
+    r = _run_smoke_raw(world, "--row", "toy-q8_0", "--model", str(parts[0]), "--pin")
+    assert r.returncode != 0
+    assert "row toy-q8_0 has 4 parts; 1 given with --model" in r.stdout, r.stdout
+    assert "file not found" not in r.stdout
+    assert "no such file" not in r.stdout
+
+
+def test_missing_model_path_names_the_missing_file(world):
+    """R6.163: an explicit --model path that does not exist prints '<path>: no such file'."""
+    missing = world["model"].parent / "does-not-exist.gguf"
+    r = _run_smoke_raw(world, "--row", "toy-q8_0", "--model", str(missing), "--pin")
+    assert r.returncode != 0
+    assert f"{missing}: no such file" in r.stdout, r.stdout
+    assert "Traceback" not in r.stdout
+    assert "has 1 part" not in r.stdout
+
+
+def test_with_model_part_count_mismatch_reports_counts_not_file_not_found(world):
+    """R6.163: passing 1 existing shard for a 4-part runs_with row names the
+    base row, expected parts, and --with-model count."""
+    parts = _make_sharded(world, n_parts=4)
+    comp = add_companion(world, "mtp-head", "mtp-file", "toy-mtp.gguf")
+    r = _run_smoke_raw(world, "--row", "toy-mtp-head",
+                       "--model", str(comp), "--with-model", str(parts[0]), "--pin")
+    assert r.returncode != 0
+    assert "row toy-q8_0 has 4 parts; 1 given with --with-model" in r.stdout, r.stdout
+    assert "not found" not in r.stdout
+    assert "no such file" not in r.stdout
+
+
+def test_missing_with_model_path_names_the_missing_file(world):
+    """R6.163: an explicit --with-model path that does not exist prints '<path>: no such file'."""
+    comp = add_companion(world, "mtp-head", "mtp-file", "toy-mtp.gguf")
+    missing = world["model"].parent / "missing-base.gguf"
+    r = _run_smoke_raw(world, "--row", "toy-mtp-head",
+                       "--model", str(comp), "--with-model", str(missing), "--pin")
+    assert r.returncode != 0
+    assert f"{missing}: no such file" in r.stdout, r.stdout
+    assert "Traceback" not in r.stdout
+
+
+def test_models_dir_missing_file_names_the_file_and_dir(world, tmp_path):
+    """R6.163: --models DIR missing a part names the missing file, not a generic skip."""
+    empty = tmp_path / "empty-models"
+    empty.mkdir()
+    r = _run_smoke_raw(world, "--row", "toy-q8_0", "--models", str(empty), "--pin")
+    assert r.returncode != 0
+    assert f"toy-Q8_0.gguf: no such file in {empty}" in r.stdout, r.stdout
+

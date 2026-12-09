@@ -300,6 +300,31 @@ def find_file(name, models_dir):
     return None
 
 
+def resolve_files(target_row, explicit, flag, models_dir):
+    """Resolve target_row's files from explicit --model/--with-model paths or --models.
+
+    Separates a part-count mismatch from a missing file on disk so a partial
+    sharded invocation is never misreported as 'file not found' (R6.163).
+    """
+    want = len(target_row["files"])
+    if explicit:
+        got = len(explicit)
+        if got != want:
+            noun = "part" if want == 1 else "parts"
+            return None, f"row {target_row['id']} has {want} {noun}; {got} given with {flag}"
+        for p in explicit:
+            if not os.path.exists(p):
+                return None, f"{p}: no such file"
+            if not os.path.isfile(p):
+                return None, f"{p}: not a file"
+        return explicit, None
+    paths = [find_file(f["name"], models_dir) for f in target_row["files"]]
+    missing = [f["name"] for f, p in zip(target_row["files"], paths) if not p]
+    if missing:
+        return None, f"{missing[0]}: no such file in {models_dir}"
+    return paths, None
+
+
 def hash_files(row, paths):
     """The files' digests, refusing any file that is not the row's."""
     hashed = []
@@ -579,29 +604,22 @@ def main():
     failed = 0
     for row in todo:
         backend = args.backend or row["smoke"]["backend"]
-        if args.model:
-            paths = args.model
-        elif args.models:
-            paths = [find_file(f["name"], args.models) for f in row["files"]]
-        else:
+        if not args.model and not args.models:
             raise SystemExit("name the file with --model or a directory with --models")
         with_row = with_paths = None
         if row.get("runs_with"):
             with_row = next(r for r in doc["rows"] if r["id"] == row["runs_with"]["row"])
-            if args.with_model:
-                with_paths = args.with_model
-            elif args.models:
-                with_paths = [find_file(f["name"], args.models) for f in with_row["files"]]
-            else:
+            if not args.with_model and not args.models:
                 raise SystemExit(f"{row['id']} runs with {with_row['id']}: name its file "
                                  f"with --with-model or a directory with --models")
-            if len(with_paths) != len(with_row["files"]) or not all(with_paths):
-                print(f"SKIP  {row['id']}: the file of {with_row['id']} not found",
-                      file=sys.stderr)
+            with_paths, err = resolve_files(with_row, args.with_model, "--with-model", args.models)
+            if err:
+                print(f"SKIP  {row['id']}: {err}", file=sys.stderr)
                 failed += 1
                 continue
-        if len(paths) != len(row["files"]) or not all(paths):
-            print(f"SKIP  {row['id']}: file not found", file=sys.stderr)
+        paths, err = resolve_files(row, args.model, "--model", args.models)
+        if err:
+            print(f"SKIP  {row['id']}: {err}", file=sys.stderr)
             failed += 1
             continue
         res = smoke_one(row, backend, dc, paths, runner, caps, manifest, args.pins,
