@@ -1034,7 +1034,7 @@ int model_kv_ring_resolve(int mode, const char **src) {
 typedef struct { uint64_t *kv_dim; uint64_t n_head, head_dim_max, kv_dim_max; int trunk; bool v_shared;
                  unsigned kv_formats; uint64_t routed; int n_expert, n_expert_used;
                  int ctx_cap, n_ctx_train, qsa_budget; bool qsa;
-                 bool moe_host_default, inference_gated; char head_why[200]; } fit_geom;
+                 bool moe_host_default, inference_gated, geometry_unchecked; char head_why[200]; } fit_geom;
 
 // R3.44: the qwen35 family's Gated DeltaNet layers own no KV rows
 // (bind_meta_qwen35) unless RUNNER_KV_RECURRENT_ROWS=1 keeps the layout that
@@ -1148,6 +1148,7 @@ static bool fit_geometry(gguf_file *g, int n_layer, bool mtp, fit_geom *o,
     o->n_ctx_train = pm.n_ctx_train;
     o->moe_host_default = model_moe_router_host_default(&pm);
     o->inference_gated = pm.qwen4_text_export;
+    o->geometry_unchecked = pm.qwen4_text_export && !qwen4_checked_geometry(&pm);
     o->head_why[0] = 0;
     model_gpu_odd_head_why(&pm, o->head_why, sizeof o->head_why);
     model_free_weights(&pm);
@@ -1201,8 +1202,11 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, int gpu_mode, mode
     out->train_ctx = geo.n_ctx_train;
     out->ctx_cap = geo.ctx_cap;
     out->moe_host_default = geo.moe_host_default;
-    // the load's own rule (qwen4_execution_allowed): only the device route is gated
-    out->inference_gated = geo.inference_gated && qsa_device_route_possible(gpu_mode);
+    // the load's own rule (qwen4_execution_allowed): an unchecked geometry on any
+    // route, a checked one where a device route is possible
+    out->inference_gated = geo.inference_gated &&
+                           (geo.geometry_unchecked || qsa_device_route_possible(gpu_mode));
+    out->inference_gated_geometry = geo.inference_gated && geo.geometry_unchecked;
     snprintf(out->head_why, sizeof out->head_why, "%s", geo.head_why);
     // the device's router caps, as the load applies them (R6.68.67)
     {
@@ -2904,16 +2908,64 @@ static const model_params *model_default_placement(const model_t *m, const model
     return p;
 }
 
-// R22.11: a Qwen4 text export's CPU route is checked against the publisher's
-// reference (gates G3a to G3c); its device route is not yet, so a load that
-// could put the model on a device is refused, short of the developer switch
+// R22.11: the Qwen4 geometries whose CPU route is checked against the
+// publisher's reference (replayed and free runs on code and chat texts up to
+// the admitted context). A text export whose structure equals a row loads on
+// the CPU route unasked; fine-tunes and quantized files of a checked model
+// share its geometry. The trunk is compared, not the NextN/MTP head, so a file
+// that drops the head matches too. The next checked model is one more row.
+typedef struct {
+    const char *name;
+    int n_layer, full_attn_interval;              // the trunk; attention every interval-th block
+    int n_embd, n_head, n_head_kv, head_dim;
+    int n_expert, n_expert_used, n_ff_exp, n_ff_shexp;
+    int index_heads, index_dim, qsa_ratio, qsa_top_k;
+    int hc_count, hc_low_rank;
+    int ssm_conv_kernel, ssm_inner, ssm_state, ssm_v_heads, ssm_groups;
+    int n_vocab;
+} qwen4_geometry;
+static const qwen4_geometry QWEN4_CHECKED[] = {
+    { "Qwen4-35B-A3B", 40, 4, 2048, 16, 2, 256, 256, 8, 512, 512, 4, 128, 4, 2048, 4, 256,
+      4, 4096, 128, 32, 16, 248320 },
+};
+
+const char *qwen4_checked_geometry(const model_t *m) {
+    if (!m || !m->qwen4_text_export || !m->qsa) return NULL;
+    for (size_t i = 0; i < sizeof QWEN4_CHECKED / sizeof QWEN4_CHECKED[0]; i++) {
+        const qwen4_geometry *q = &QWEN4_CHECKED[i];
+        if (m->n_layer == q->n_layer && m->full_attn_interval == q->full_attn_interval &&
+            m->n_embd == q->n_embd && m->n_head == q->n_head && m->n_head_kv == q->n_head_kv &&
+            m->head_dim == q->head_dim && m->n_expert == q->n_expert &&
+            m->n_expert_used == q->n_expert_used && m->n_ff_exp == q->n_ff_exp &&
+            m->n_ff_shexp == q->n_ff_shexp && m->qwen4_index_heads == q->index_heads &&
+            m->qwen4_index_dim == q->index_dim && m->qsa_ratio == q->qsa_ratio &&
+            m->qsa_budget == q->qsa_top_k && m->hc_count == q->hc_count &&
+            m->hc_low_rank == q->hc_low_rank && m->ssm.conv_kernel == q->ssm_conv_kernel &&
+            m->ssm.inner == q->ssm_inner && m->ssm.state == q->ssm_state &&
+            m->ssm.v_heads == q->ssm_v_heads && m->ssm.groups == q->ssm_groups &&
+            m->n_vocab == q->n_vocab)
+            return q->name;
+    }
+    return NULL;
+}
+
+// R22.11: a Qwen4 text export of a checked geometry runs on the CPU route
+// unasked. Its device route is not checked yet, and neither is any other
+// geometry on any route: those loads are refused, short of the developer switch
 static bool qwen4_execution_allowed(const model_t *m, const model_params *p) {
-    if (!m->qwen4_text_export || !qsa_device_route_possible(p->gpu_mode)) return true;
+    if (!m->qwen4_text_export) return true;
+    const bool checked = qwen4_checked_geometry(m) != NULL;
+    if (checked && !qsa_device_route_possible(p->gpu_mode)) return true;
     const char *allow = getenv("RUNNER_ALLOW_UNVERIFIED_QWEN4");
     if (allow && strcmp(allow, "1") == 0) return true;
-    fprintf(stderr, "error: Qwen4 text export: the CPU route is checked against the "
-            "publisher's reference, the device route not yet; run it with --gpu off "
-            "(RUNNER_ALLOW_UNVERIFIED_QWEN4=1 opens the device route for developer tests)\n");
+    if (!checked)
+        fprintf(stderr, "error: Qwen4 text export: this file's geometry is not one checked "
+                "against the publisher's reference (checked: %s); "
+                "RUNNER_ALLOW_UNVERIFIED_QWEN4=1 runs it for developer tests\n", QWEN4_CHECKED[0].name);
+    else
+        fprintf(stderr, "error: Qwen4 text export: the CPU route is checked against the "
+                "publisher's reference, the device route not yet; run it with --gpu off "
+                "(RUNNER_ALLOW_UNVERIFIED_QWEN4=1 opens the device route for developer tests)\n");
     return false;
 }
 
@@ -6593,7 +6645,10 @@ static bool model_bind_weights(model_t *m, const char *path, const model_params 
     // it refuses is refused before the load allocates its path or tensors
     if (!model_plan(m, g, p)) return false;
     if (!qwen4_execution_allowed(m, p)) return false;
-    if (m->qwen4_text_export && qsa_device_route_possible(p->gpu_mode))
+    if (m->qwen4_text_export && !qwen4_checked_geometry(m))
+        bind_note(m, "warning: RUNNER_ALLOW_UNVERIFIED_QWEN4=1 runs a Qwen4 text export whose "
+                  "geometry is not checked against the publisher's reference\n");
+    else if (m->qwen4_text_export && qsa_device_route_possible(p->gpu_mode))
         bind_note(m, "warning: RUNNER_ALLOW_UNVERIFIED_QWEN4=1 opens Qwen4's device "
                   "route, which is not yet checked against the publisher's reference\n");
     // kept for the backend's shared-weight registry: two instances of the same
@@ -9405,7 +9460,8 @@ static void dbg_stat_f16(const char *tag, int layer, const f16_t *v, size_t n) {
 // zero cost when unset (one cached getenv + a cached FILE*, same shape as
 // dbg_act_mode above). The CUDA paths write theirs through
 // model_moe_trace_route, norms included.
-// RUNNER_REPLAY_DIFFS=path (R22.11, G3b): under RUNNER_MOE_REPLAY or
+// RUNNER_REPLAY_DIFFS=path (R22.11; the check of each place a run would choose
+// otherwise, the reference's choices before it): under RUNNER_MOE_REPLAY or
 // RUNNER_QSA_REPLAY, one JSONL line for every routing or group selection the
 // replay changed from this run's own choice, written before the pin is
 // applied: {"kind":"experts"|"groups","pos","layer","own_only":[...],
@@ -17697,7 +17753,7 @@ NUM_STAGE void attn_qsa(model_t *m, const fwd_layer *c) {
                 }
                 FILE *df = same != gb ? replay_diffs_file() : NULL;
                 if (df) {
-                    // G3b, before the pin: this run's own choice against the
+                    // Before the pin: this run's own choice against the
                     // recorded one, with its own scores at the cut
                     const float *sc = m->qsa_score + (size_t)b * 2 * (size_t)m->qsa_groups;
                     uint8_t *imp = (uint8_t *)(m->qsa_score + (size_t)b * 2 * (size_t)m->qsa_groups +

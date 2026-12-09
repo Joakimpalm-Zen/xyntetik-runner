@@ -729,8 +729,46 @@ static void gpu_tables_rows_are_whole(void) {
     ck(unnamed == 0, "gpu tables: every mixer row names its tensor");
 }
 
+// R22.11: the checked Qwen4 geometry (qwen4_checked_geometry): the checked model's
+// structure matches its row, and a change to any one structural field does not, so
+// the fit's gate and the load's guard hold every other geometry to the switch
+static void test_qwen4_checked_geometry(void) {
+    model_t *m = calloc(1, sizeof *m);
+    ck(m != NULL, "qwen4 geometry: alloc");
+    if (!m) return;
+    m->qwen4_text_export = true; m->qsa = true;
+    m->n_layer = 40; m->full_attn_interval = 4;
+    m->n_embd = 2048; m->n_head = 16; m->n_head_kv = 2; m->head_dim = 256;
+    m->n_expert = 256; m->n_expert_used = 8; m->n_ff_exp = 512; m->n_ff_shexp = 512;
+    m->qwen4_index_heads = 4; m->qwen4_index_dim = 128; m->qsa_ratio = 4; m->qsa_budget = 2048;
+    m->hc_count = 4; m->hc_low_rank = 256;
+    m->ssm.conv_kernel = 4; m->ssm.inner = 4096; m->ssm.state = 128; m->ssm.v_heads = 32; m->ssm.groups = 16;
+    m->n_vocab = 248320;
+    const char *name = qwen4_checked_geometry(m);
+    ck(name && strcmp(name, "Qwen4-35B-A3B") == 0, "qwen4 geometry: the checked model matches its row");
+    int *fields[] = { &m->n_layer, &m->full_attn_interval, &m->n_embd, &m->n_head, &m->n_head_kv,
+                      &m->head_dim, &m->n_expert, &m->n_expert_used, &m->n_ff_exp, &m->n_ff_shexp,
+                      &m->qwen4_index_heads, &m->qwen4_index_dim, &m->qsa_ratio, &m->qsa_budget,
+                      &m->hc_count, &m->hc_low_rank, &m->ssm.conv_kernel, &m->ssm.inner, &m->ssm.state,
+                      &m->ssm.v_heads, &m->ssm.groups, &m->n_vocab };
+    int moved = 0;
+    for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) {
+        int keep = *fields[i];
+        *fields[i] = keep + 1;
+        if (qwen4_checked_geometry(m) == NULL) moved++;
+        *fields[i] = keep;
+    }
+    ck(moved == (int)(sizeof fields / sizeof fields[0]), "qwen4 geometry: any one field changed is not a checked geometry");
+    m->qsa = false;
+    ck(qwen4_checked_geometry(m) == NULL, "qwen4 geometry: no sparse attention, no match");
+    m->qsa = true; m->qwen4_text_export = false;
+    ck(qwen4_checked_geometry(m) == NULL, "qwen4 geometry: not a Qwen4 text export, no match");
+    free(m);
+}
+
 int main(int argc, char **argv) {
     gpu_tables_rows_are_whole();
+    test_qwen4_checked_geometry();
     moe_host_default_table();
     test_gpu_window();
     test_gpu_budget();

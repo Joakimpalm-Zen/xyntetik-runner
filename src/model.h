@@ -1774,7 +1774,8 @@ typedef struct {
     // only when `mtp` (--mtp) would bind them
     int      n_mtp;
     bool     mtp;
-    bool     inference_gated;    // Qwen4 on a possible device route: the estimate stands, inference is held by a switch
+    bool     inference_gated;    // Qwen4 held by a switch: the estimate stands (an unchecked geometry, or a possible device route)
+    bool     inference_gated_geometry;   // ... because the file's geometry is not a checked one
     // a GPU load with no placement named keeps the expert banks and their
     // routing on the host (model_moe_router_host_default over the plan,
     // R6.68.78): nemotron_h_moe's CUDA default
@@ -1847,6 +1848,8 @@ int         model_kv_swa_layers(const model_t *m);
 typedef struct { uint64_t file, tables; } gpu_layer_charge;
 gpu_layer_charge model_cuda_layer_charge(gguf_file *g, int layer, bool host_experts);
 
+// R22.11: the checked Qwen4 geometry a text export's structure equals, or NULL
+const char *qwen4_checked_geometry(const model_t *m);
 bool        model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, int gpu_mode,
                              model_fit *out);
 // RUNNER_DEBUG_VRAM: the fit's geometry line, the shape of a load's own
