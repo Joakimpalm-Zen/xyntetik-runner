@@ -17,17 +17,20 @@
 //
 //   k_silu_mul, k_head_sigmoid_mul, k_sigmoid_mul, k_moe_actmul,
 //   k_moe_gua_f32 (MOE_GUA_KERNEL), k_dn_conv, k_dn_recur (beta),
-//   k_dn_gnorm, k_m2_conv, and k_m2_gnorm (its RMS scale replayed on the host).
+//   k_dn_gnorm, k_m2_conv, and k_m2_gnorm (its RMS scale replayed on the host),
+//   and gpt-oss's swiglu_oai through k_moe_actmul and k_moe_gua_f32 (act 2),
+//   against a copy of model.c's gated_act ACT_SWIGLU_OAI branch.
 //
 // Inputs are deterministic: zero, the smallest normals, +-20, the -80 and 80
 // cut points either side, the exp overflow edge near 88, +-infinity, and an
 // even grid over [-90, 90]. The reference is the host's function, compiled
 // here without fast math. The bound, MAX_ULP, is stated and was measured on
 // the M5 Max: 5 ulp for the SiLU times its up value, 4 for the sigmoid; the
-// fast exp read 61 and more. A host result below the smallest normal float may come back as 0, since
-// Metal's float arithmetic flushes subnormals; those are counted apart. A NaN
-// from the device is always a failure. Skips (not passes) without a Metal
-// device.
+// fast exp read 61 and more. A host result within 16 smallest normals of zero
+// may come back as 0: Metal's float arithmetic flushes subnormals, and here a
+// subnormal SiLU or gate value times an up factor below 8 can still round to a
+// normal number on the host. Those are counted apart. A NaN from the device is
+// always a failure. Skips (not passes) without a Metal device.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <float.h>
@@ -54,6 +57,15 @@ static id<MTLDevice> dev;
 static id<MTLLibrary> lib;
 static id<MTLCommandQueue> queue;
 static int failures;
+
+// model.c gated_act, ACT_SWIGLU_OAI branch, line for line (it is static there)
+static float swiglu_oai_host(float g, float u) {
+    const float alpha = 1.702f, limit = 7.0f;
+    float x = g < limit ? g : limit;
+    float y = u < -limit ? -limit : (u > limit ? limit : u);
+    float gl = x < -50.0f ? 0.0f : x / (1.0f + expf(alpha * -x));
+    return gl * (y + 1.0f);
+}
 
 static int64_t ord(float f) { int32_t i; memcpy(&i, &f, 4); return i < 0 ? (int64_t)INT32_MIN - i : i; }
 
@@ -92,14 +104,14 @@ static void check(const char *kernel, const float *xs, const float *got, const f
         float g = got[i], w = want[i];
         if (isnan(g) || isnan(w)) { if (!(isnan(g) && isnan(w))) { nan++; worst_x = xs[i]; } continue; }
         if (g == w) continue;
-        if (fabsf(w) < FLT_MIN && g == 0.0f) { ftz++; continue; }
+        if (fabsf(w) < 16 * FLT_MIN && g == 0.0f) { ftz++; continue; }
         int64_t u = ord(g) - ord(w); if (u < 0) u = -u;
         if (isinf(g) || isinf(w)) u = INT32_MAX;
         if (u > MAX_ULP) { over++; if (over <= 3) printf("    %s: x = %.9g, device %.9g, host %.9g\n", kernel, xs[i], g, w); }
         if (u > worst) { worst = u; worst_x = xs[i]; }
     }
     int ok = over == 0 && nan == 0;
-    printf("  %-20s %7d inputs: max %lld ulp (x = %.9g), %d over %d ulp, %d NaN, %d subnormal flushed%s\n",
+    printf("  %-20s %7d inputs: max %lld ulp (x = %.9g), %d over %d ulp, %d NaN, %d flushed near 0%s\n",
            kernel, n, (long long)worst, worst_x, over, MAX_ULP, nan, ftz, ok ? "" : "  <-- FAIL");
     if (!ok) failures++;
 }
@@ -131,6 +143,9 @@ int main(void) {
             up[i] = 0.3f + 1.7f * (float)((i * 2654435761u) % 1000003u) / 1000003.0f;
             gated[i] = silu_f(xs[i]) * up[i];
         }
+        float *oai = malloc((size_t)n * sizeof(float));   // up values spread across the +-7 clamp
+        float *oai_up = malloc((size_t)n * sizeof(float));
+        for (int i = 0; i < n; i++) { oai_up[i] = 9.0f * (up[i] - 1.15f) / 0.85f; oai[i] = swiglu_oai_host(xs[i], oai_up[i]); }
         printf("metal act on %s: each activation kernel against act.h, bound %d ulp\n",
                dev.name.UTF8String, MAX_ULP);
         id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> e;
@@ -168,13 +183,20 @@ int main(void) {
             [e dispatchThreads:grid1 threadsPerThreadgroup:tg256]; finish(e, cb);
             check("k_moe_actmul", xs, g.contents, gated, n);
         }
-        {   // k_moe_gua_f32: row r's gate weights are (x_r, 0, ..., 0), its up weights (u_r, 0, ..., 0)
+        {   // k_moe_actmul, act 2 (gpt-oss swiglu_oai)
+            id<MTLBuffer> g = buf(xs, n), u = buf(oai_up, n); int args[4] = { n, n, n, 2 };
+            e = begin("k_moe_actmul", &cb);
+            [e setBuffer:g offset:0 atIndex:0]; [e setBuffer:u offset:0 atIndex:1]; [e setBytes:args length:16 atIndex:2];
+            [e dispatchThreads:grid1 threadsPerThreadgroup:tg256]; finish(e, cb);
+            check("k_moe_actmul oai", xs, g.contents, oai, n);
+        }
+        for (int act = 0; act <= 2; act += 2) {   // k_moe_gua_f32, act 0 (SiLU) and 2 (swiglu_oai): row r's gate weights are (x_r, 0, ..., 0), its up weights (u_r, 0, ..., 0)
             // and the input is (1, 0, ..., 0), so the gate sum is x_r and the up sum u_r, exactly
             enum { NIN = 32 };
             size_t wn = (size_t)n * NIN * 2;
             float *w = calloc(wn, sizeof(float)), x[NIN] = { 1.0f };
-            for (int r = 0; r < n; r++) { w[(size_t)r * NIN] = xs[r]; w[(size_t)n * NIN + (size_t)r * NIN] = up[r]; }
-            moe_gua_args a = { NIN, n, 0, (uint64_t)n * NIN * sizeof(float), 0, 0, NIN, 0, 0, 0, n };
+            for (int r = 0; r < n; r++) { w[(size_t)r * NIN] = xs[r]; w[(size_t)n * NIN + (size_t)r * NIN] = act ? oai_up[r] : up[r]; }
+            moe_gua_args a = { NIN, n, 0, (uint64_t)n * NIN * sizeof(float), 0, 0, NIN, 0, act, 0, n };
             int sel = 0;
             id<MTLBuffer> wb = buf(w, wn), xb = buf(x, NIN), y = buf(NULL, n);
             e = begin("k_moe_gua_f32", &cb);
@@ -183,7 +205,7 @@ int main(void) {
             [e setBuffer:wb offset:0 atIndex:5]; [e setBuffer:wb offset:0 atIndex:6];
             [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(n + 7) / 8, 1, 1) threadsPerThreadgroup:tg256];
             finish(e, cb);
-            check("k_moe_gua_f32", xs, y.contents, gated, n);
+            check(act ? "k_moe_gua_f32 oai" : "k_moe_gua_f32", xs, y.contents, act ? oai : gated, n);
             free(w);
         }
         {   // k_dn_conv: one column, one tap of weight 1 and no window: out = silu(in)
@@ -252,9 +274,9 @@ int main(void) {
             check("k_m2_gnorm", zf, y.contents, want, nf);
             free(zf); free(want);
         }
-        free(xs); free(silu); free(sig); free(ones); free(zeros); free(up); free(gated);
+        free(xs); free(silu); free(sig); free(ones); free(zeros); free(up); free(gated); free(oai); free(oai_up);
         if (failures) { printf("FAIL: %d activation kernel(s) outside %d ulp of act.h, or NaN\n", failures, MAX_ULP); return 1; }
-        printf("metal act ok (10 kernels)\n");
+        printf("metal act ok (10 kernels, swiglu_oai through two of them)\n");
         return 0;
     }
 }

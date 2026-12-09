@@ -4337,8 +4337,9 @@ static const char *k_metal_src =
     "// 1 of libm. The SiLU inherited that, and test-kv-tol's k8v4 arm on\n"
     "// test-q40.gguf read 5.48x its floor there (0.01x on an Apple M1). Without the\n"
     "// cut points a -inf input gave NaN where the CPU gives 0. Every activation\n"
-    "// kernel below calls these two, and tests/test_metal_act.m holds each of them\n"
-    "// to act.h on boundary inputs.\n"
+    "// kernel below calls these two; gpt-oss's swiglu_oai keeps its own -50 cut and\n"
+    "// alpha, as model.c's gated_act does, with the same exp. tests/test_metal_act.m\n"
+    "// holds each of them to the CPU's functions on boundary inputs.\n"
     "static inline float act_sigmoid(float x) {\n"
     "    return x < -80.0f ? 0.0f : x > 80.0f ? 1.0f : 1.0f / (1.0f + precise::exp(-x));\n"
     "}\n"
@@ -5358,7 +5359,7 @@ static const char *k_metal_src =
     "    const float alpha = 1.702f, limit = 7.0f;\n"
     "    float x = g < limit ? g : limit;\n"
     "    float y = clamp(u, -limit, limit);\n"
-    "    float gl = x < -50.0f ? 0.0f : x / (1.0f + exp(alpha * -x));\n"
+    "    float gl = x < -50.0f ? 0.0f : x / (1.0f + precise::exp(alpha * -x));   // as act_silu (R6.123)\n"
     "    return gl * (y + 1.0f);\n"
     "}\n"
     "\n"
@@ -5880,4 +5881,4 @@ static const char *k_metal_src =
     "\n"
 ;
 // SHA-256 of kernels.metal as embedded above.
-static const char *k_metal_sha = "da496fc9a9141e95a6fce4c01fdc628fc902f7c51d0d1d6f5d1b492838aef389";
+static const char *k_metal_sha = "3c43c81fac2482f64d6a1d53f271ada536f1377202607f4fd83210f48a434011";

@@ -4335,8 +4335,9 @@ kernel void k_attn_combine(device const float *acc_all [[buffer(0)]],
 // 1 of libm. The SiLU inherited that, and test-kv-tol's k8v4 arm on
 // test-q40.gguf read 5.48x its floor there (0.01x on an Apple M1). Without the
 // cut points a -inf input gave NaN where the CPU gives 0. Every activation
-// kernel below calls these two, and tests/test_metal_act.m holds each of them
-// to act.h on boundary inputs.
+// kernel below calls these two; gpt-oss's swiglu_oai keeps its own -50 cut and
+// alpha, as model.c's gated_act does, with the same exp. tests/test_metal_act.m
+// holds each of them to the CPU's functions on boundary inputs.
 static inline float act_sigmoid(float x) {
     return x < -80.0f ? 0.0f : x > 80.0f ? 1.0f : 1.0f / (1.0f + precise::exp(-x));
 }
@@ -5356,7 +5357,7 @@ static inline float swiglu_oai(float g, float u) {
     const float alpha = 1.702f, limit = 7.0f;
     float x = g < limit ? g : limit;
     float y = clamp(u, -limit, limit);
-    float gl = x < -50.0f ? 0.0f : x / (1.0f + exp(alpha * -x));
+    float gl = x < -50.0f ? 0.0f : x / (1.0f + precise::exp(alpha * -x));   // as act_silu (R6.123)
     return gl * (y + 1.0f);
 }
 
