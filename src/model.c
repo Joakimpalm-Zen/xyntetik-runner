@@ -9702,7 +9702,7 @@ static _Thread_local int g_route_pos = -1;
 
 static void route_replay_note(int layer, const float *scores, int ne, int used,
                               const int *forced) {
-    if (layer < 0 || layer >= ROUTE_LAYERS_MAX || ne > 4096 || used > ROUTE_USED_MAX) return;
+    if (layer < 0 || layer >= ROUTE_LAYERS_MAX || ne <= 0 || ne > 4096 || used > ROUTE_USED_MAX) return;
     uint8_t taken[4096];
     memset(taken, 0, (size_t)ne);
     for (int t = 0; t < used; t++) {
