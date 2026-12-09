@@ -61,6 +61,17 @@ def test_a_name_no_source_reads_is_named_once_and_changes_nothing(runner_bin, mo
     assert named.stdout == clean.stdout
 
 
+def test_the_warning_prints_the_name_through_the_safe_printer(runner_bin):
+    """The name is the caller's string: a control byte in it never reaches the terminal raw."""
+    hostile = "RUNNER_NOT_A_SWITCH\x1b[31mR6162"
+    p = subprocess.run([str(runner_bin), "--version"], cwd=ROOT, env=_clean_env(**{hostile: "1"}),
+                       capture_output=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    assert b"\x1b" not in p.stderr, p.stderr
+    assert p.stderr.count(b"warning: RUNNER_NOT_A_SWITCH") == 1 and b"[31mR6162 is not a Runner switch" in p.stderr, \
+        p.stderr
+
+
 def _read_names():
     text = (ROOT / "src" / "runner_switches.h").read_text(encoding="utf-8")
     names = re.findall(r'^\s*"(RUNNER_[A-Z0-9_]+)",$', text, re.M)

@@ -565,17 +565,6 @@ static bool replay_check_environment(const train_record_host *host, jv *rec, int
     for (int i = 0; want && i < want->n; i++) {
         const char *k = want->keys[i];
         size_t kl = strlen(k);
-        // R6.162: a record from before it may name a RUNNER_ variable no
-        // source reads; that name changed nothing in its run, so it asks
-        // nothing of this one, and the replay says so (the name escaped; its
-        // value is not shown). An inert name is still refused below.
-        if (!strchr(k, '=') && !runner_switch_known(k, kl)) {
-            char nb[200];
-            envelope_copy_safe(nb, sizeof nb, k, "");
-            fprintf(stderr, "replay: the record names %s, which this build does not read; it moved no byte "
-                    "of the run and is not required\n", nb);
-            continue;
-        }
         if (strchr(k, '=') || !train_env_counts(k, kl)) {
             snprintf(gb, sizeof gb, "%.200s not a training switch", k);
             return !replay_fail(rc, "environment", "known training switches only", gb);

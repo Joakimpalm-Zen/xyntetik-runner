@@ -10036,8 +10036,11 @@ static void warn_retired_switches(void) {
         for (size_t i = 0; i < sizeof(retired) / sizeof(*retired); i++)
             if (strlen(retired[i].name) == (size_t)(eq - *e) && !strncmp(retired[i].name, *e, (size_t)(eq - *e)))
                 is_retired = true;
-        if (!is_retired)
-            fprintf(stderr, "warning: %.*s is not a Runner switch; ignored\n", (int)(eq - *e), *e);
+        if (!is_retired) {   // the name is the caller's string: printed through the safe printer
+            fputs("warning: ", stderr);
+            envelope_print_safe(stderr, *e, (size_t)(eq - *e), "?", false);
+            fputs(" is not a Runner switch; ignored\n", stderr);
+        }
     }
 }
 
