@@ -10008,6 +10008,7 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
 // R3.84: opt-in routes retired because their own records showed no gain or a
 // loss; R25.5: the derived-K cache layout's two switches. Setting any of these
 // prints one notice on stderr and changes nothing.
+// R6.162: and a RUNNER_ variable no source reads prints one warning naming it.
 static void warn_retired_switches(void) {
     static const struct { const char *name; const char *why; } retired[] = {
         { "RUNNER_METAL_MOE_EM", "retired in R3.84 (measured 3 to 4% slower)" },
@@ -10024,6 +10025,19 @@ static void warn_retired_switches(void) {
         if (v && *v)
             fprintf(stderr, "notice: %s is %s; setting it has no effect\n",
                     retired[i].name, retired[i].why);
+    }
+    // R6.162: every other RUNNER_ variable no source reads, named once and
+    // ignored (runner_switch_known; such a name leaves the route hash and a
+    // training record alone). A retired name has its notice above.
+    for (char **e = TRAIN_ENVIRON; e && *e; e++) {
+        const char *eq = strchr(*e, '=');
+        if (!eq || runner_switch_known(*e, (size_t)(eq - *e))) continue;
+        bool is_retired = false;
+        for (size_t i = 0; i < sizeof(retired) / sizeof(*retired); i++)
+            if (strlen(retired[i].name) == (size_t)(eq - *e) && !strncmp(retired[i].name, *e, (size_t)(eq - *e)))
+                is_retired = true;
+        if (!is_retired)
+            fprintf(stderr, "warning: %.*s is not a Runner switch; ignored\n", (int)(eq - *e), *e);
     }
 }
 

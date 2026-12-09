@@ -69,7 +69,11 @@ These were never cross-version promises, and 1.0 does not make them one:
   verdict can change when a re-measurement says it should, and that change
   is published.
 - **`RUNNER_*` environment variables** are tuning and diagnostic switches
-  and can change in any release, including those the README mentions.
+  and can change in any release, including those the README mentions. A
+  `RUNNER_` name the release does not read (a typo, or one retired without a
+  notice of its own) is named once on stderr at startup ("RUNNER_GPU is not a
+  Runner switch; ignored") and changes nothing: no output, no route identity,
+  no training record.
 - **Log and progress text** on stderr is for people, not parsers. Use the
   JSON outputs (`--info caps`, `--info doctor`, `--bench-json`, `--info tools`,
   `runner_telemetry`) instead.

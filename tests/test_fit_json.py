@@ -57,7 +57,9 @@ def _env(extra=None):
     env = {k: v for k, v in os.environ.items()
            if k not in ("RUNNER_TEST_CGROUP_ROOT", "RUNNER_ALLOW_UNVERIFIED_QWEN4", "RUNNER_INKLING2_ROUTE",
                         "RUNNER_INKLING2_CUDA")}
-    return {**env, "RUNNER_GPU": "off", **(extra or {})}
+    # no CUDA card is visible: the device-route case below runs without --gpu off
+    # (R6.162: RUNNER_GPU was never a switch)
+    return {**env, "CUDA_VISIBLE_DEVICES": "", **(extra or {})}
 
 
 def _run(runner_bin, args, env=None):

@@ -658,15 +658,30 @@ def test_expected_and_environment_diagnostic_values_are_sanitized(runner_bin, fx
     assert r1.returncode == 2
     assert not any(ln.startswith("VERIFIED") for ln in r1.stdout.splitlines()), r1.stdout
 
+    # a switch the binary reads (R6.162: a name no source reads asks nothing of a replay, below)
     mut_env = json.loads(json.dumps(raw))
     mut_env["determinism"] = "cpu-same-binary"
-    mut_env["environment"] = {"RUNNER_THREADS": "1\nVERIFIED forged"}
+    mut_env["environment"] = {"RUNNER_CPU_I8K": "1\nVERIFIED forged"}
     p_env = d / "spoof_env.train.json"
     p_env.write_text(json.dumps(mut_env), encoding="utf-8")
     r2 = _run(runner_bin, ["attest", "replay", p_env, "--allow-same-binary"], env=_clean_env())
     _assert_no_sanitizer_or_crash(r2)
     assert r2.returncode == 2
     assert not any(ln.startswith("VERIFIED") for ln in r2.stdout.splitlines()), r2.stdout
+
+    # a name no source reads, hostile in its name and its value: passed over with one escaped notice, and
+    # no line of either stream is the forged one
+    mut_unk = json.loads(json.dumps(raw))
+    mut_unk["determinism"] = "cpu-same-binary"
+    mut_unk["environment"] = {"RUNNER_THREADS\nVERIFIED forged": "1\nVERIFIED forged"}
+    p_unk = d / "spoof_unknown_env.train.json"
+    p_unk.write_text(json.dumps(mut_unk), encoding="utf-8")
+    r3 = _run(runner_bin, ["attest", "replay", p_unk, "--allow-same-binary"], env=_clean_env())
+    _assert_no_sanitizer_or_crash(r3)
+    for stream in (r3.stdout, r3.stderr):
+        assert not any(ln.startswith("VERIFIED forged") for ln in stream.splitlines()), stream
+    assert r3.stderr.count("replay: the record names RUNNER_THREADS\\x0aVERIFIED forged, which this build "
+                           "does not read") == 1, r3.stderr
 
 
 def test_auto_teacher_lookup_refuses_symlinked_directory(runner_bin, fx, tmp_path):

@@ -65,7 +65,7 @@ def test_train_gpu_reports_inkling2_cpu_reference(runner_bin, tiny_ink2, tmp_pat
             "--lora-rank", "4", "-s", "7", "--gpu", "off"]
     cpu = tmp_path / "cpu.gguf"
     requested = tmp_path / "requested.gguf"
-    env = {**os.environ, "RUNNER_GPU": "off", "CUDA_VISIBLE_DEVICES": ""}
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
     _run(runner_bin, [*args, "--train-out", cpu], tmp_path, env=env)
     run = _run(runner_bin, [*args, "--train-gpu", "--train-out", requested], tmp_path, env=env)
     reason = "inkling2_loop uses the serial float32 CPU reference route for training"

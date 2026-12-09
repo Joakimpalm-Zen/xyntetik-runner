@@ -918,9 +918,10 @@ def test_a_model_override_that_moves_the_bytes_is_in_the_record(runner_bin, base
 
 def test_a_runner_switch_in_the_environment_is_recorded_and_not_exact(runner_bin, base, tmp_path):
     """RUNNER_CPU_I8_PREFILL=1 (arm64) and RUNNER_CPU_I8K=1 (AVX2) move a default build's bytes. No list of
-    switches is known to be complete for every model, so every RUNNER_ variable outside a named inert set is in
-    the record, and a run with one set is never cpu-t3-exact. RUNNER_TRAIN_ROWS is in the inert set: every width
-    trains the same bytes (test_batched_taped_forward_is_the_solo_bytes)."""
+    switches is known to be complete for every model, so every RUNNER_ variable a source reads, outside a named
+    inert set, is in the record, and a run with one set is never cpu-t3-exact. RUNNER_TRAIN_ROWS is in the inert
+    set: every width trains the same bytes (test_batched_taped_forward_is_the_solo_bytes). A name no source reads
+    (R6.162) is named on stderr and left out: it cannot move a byte."""
     sw = "RUNNER_CPU_I8_PREFILL" if platform.machine().lower() in ("arm64", "aarch64") else "RUNNER_CPU_I8K"
     rec, _ = _train_record_with(runner_bin, base, tmp_path, "i8", env={sw: "1", "RUNNER_TRAIN_ROWS": "1"})
     assert rec.get("environment") == {sw: "1"}, rec.get("environment")
@@ -929,7 +930,8 @@ def test_a_runner_switch_in_the_environment_is_recorded_and_not_exact(runner_bin
     # inert: RUNNER_TRAIN_ROWS, and the variables GitHub Actions' runner sets on every job (the binary reads none)
     inert, _ = _train_record_with(runner_bin, base, tmp_path, "rows",
                                   env={"RUNNER_TRAIN_ROWS": "1", "RUNNER_OS": "Linux", "RUNNER_TEMP": "/tmp",
-                                       "RUNNER_NAME": "GitHub Actions 1", "RUNNER_ARCH": "X64"})
+                                       "RUNNER_NAME": "GitHub Actions 1", "RUNNER_ARCH": "X64",
+                                       "RUNNER_NOT_A_SWITCH_R6162": "1"})
     assert "environment" not in inert, inert.get("environment")
 
 

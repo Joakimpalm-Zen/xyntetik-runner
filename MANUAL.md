@@ -3597,7 +3597,7 @@ carry the optimizer state, and `--resume` continues such a run exactly (recordin
 B zero); checkpoints are adapter GGUFs that `--lora` loads back. `runner train` with `--lora`
 continues that adapter: it keeps its rank and alpha, AdamW starts fresh (`--lora` loads
 the weights only; `--resume` loads a checkpoint's optimizer state too), and the record names it as `from_adapter`, hashed before the
-first step, with `lora_scale`, `no_bos`, `kv_cache` (`"f16"` or `"f32"`), `build.flavor`, `build.commit`, `build.dirty`, `determinism` (`"cpu-t3-exact"`, `"cpu-same-binary"`, or `"gpu-within-tolerance"`) with `determinism_reasons` naming why it is not exact, and what else decided the bytes: `model_overrides` (`--rope-base`, `--rope-scale`, `--yarn-factor`) and `environment` (every `RUNNER_` variable outside a short inert set, and `XR_SSM_CHUNK` / `XR_SSM_SERIAL`). A dirty or unstamped build, or one such variable, keeps the word at `"cpu-same-binary"`, so `runner attest lineage` walks back through every earlier run. Deterministic by
+first step, with `lora_scale`, `no_bos`, `kv_cache` (`"f16"` or `"f32"`), `build.flavor`, `build.commit`, `build.dirty`, `determinism` (`"cpu-t3-exact"`, `"cpu-same-binary"`, or `"gpu-within-tolerance"`) with `determinism_reasons` naming why it is not exact, and what else decided the bytes: `model_overrides` (`--rope-base`, `--rope-scale`, `--yarn-factor`) and `environment` (every `RUNNER_` variable this binary reads, outside a short inert set, and `XR_SSM_CHUNK` / `XR_SSM_SERIAL`; a `RUNNER_` name it does not read is left out, and a record from an older build that names one replays without it). A dirty or unstamped build, or one such variable, keeps the word at `"cpu-same-binary"`, so `runner attest lineage` walks back through every earlier run. Deterministic by
 default: same data + same seed produce a byte-identical adapter file, gated in `make
 test`. One example per step, cycled in file order; before the first step `runner train`
 warns when the run is likely to memorize (more than three passes over fewer than 200
@@ -4641,7 +4641,10 @@ own requests, so a scraper on a timer does not measure itself.
 ### Server environment
 
 These environment variables are operator controls rather than hidden feature
-switches:
+switches. A `RUNNER_` variable this binary does not read is named once on
+stderr at startup (`warning: RUNNER_GPU is not a Runner switch; ignored`) and
+changes nothing: not the output, not the route identity of persisted rows, not
+a training record.
 
 | Variable | Default | Purpose |
 |---|---:|---|
