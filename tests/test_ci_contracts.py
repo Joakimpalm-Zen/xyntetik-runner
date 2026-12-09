@@ -1203,6 +1203,34 @@ class ReverseProxySelection(unittest.TestCase):
         self.assertNotIn("needs.changes.outputs.engine == 'true'", job)
 
 
+class ExternalAnchorContracts(unittest.TestCase):
+    """R6.152.5: keep the model-signing anchors in CI `anchors` (--no-skips),
+    the Clef-only LoRA cases free of dead qwen35 skips, and the v1.24.0 replay
+    boundary step named in the release checklist."""
+
+    def test_ci_anchors_runs_both_model_signing_suites_without_skips(self):
+        make = (ROOT / "Makefile").read_text(encoding="utf-8")
+        anchor_block = make.split("ANCHOR_TESTS =", 1)[1].split("test-anchors:", 1)[0]
+        self.assertIn("tests/test_sign_model.py", anchor_block)
+        self.assertIn("tests/test_oms.py", anchor_block)
+        target = make.split("test-anchors:", 1)[1].split(".PHONY: test-anchors", 1)[0]
+        self.assertIn("check-junit.py --no-skips-matching '.'", target)
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        job = workflow.split("\n  anchors:\n", 1)[1].split("\n  windows-suite:\n", 1)[0]
+        self.assertIn("model-signing", job)
+        self.assertIn("test-anchors", job)
+
+    def test_clef_lora_cases_do_not_self_skip_on_qwen35(self):
+        src = (ROOT / "tests/test_lora_qwen35.py").read_text(encoding="utf-8")
+        self.assertNotIn("the clef fixture carries this case", src)
+
+    def test_release_checklist_names_v1_24_0_replay_boundary_step(self):
+        doc = (ROOT / "docs/release-checklist.md").read_text(encoding="utf-8")
+        self.assertIn("XR_RELEASE_1_24_0_BIN", doc)
+        self.assertIn("test_replay_across_the_1_24_0_boundary_is_unchanged", doc)
+        self.assertIn("16340f21080120af2674056f81fec73bb44aecf722fac6e2dd1cbbd5fa82b905", doc)
+
+
 class BuildStamp(unittest.TestCase):
     """R6.67: a binary states the commit it was built from. The stamp was
     given to provenance.o alone, so the binaries made from $(SRC) in one

@@ -374,6 +374,24 @@ Two reads on the same binary:
 
 Commit the reports to the release branch, or to main if they arrive after the cut.
 
+**Previous-release training replay boundary (Linux CPU, required).**
+Fetch the released `runner-linux-x86_64` asset for the previous replay boundary
+(`v1.24.0`, sha256 `16340f21080120af2674056f81fec73bb44aecf722fac6e2dd1cbbd5fa82b905`
+from that release's `SHA256SUMS`), verify its hash, and run the cross-release
+replay gate on CPU with `XR_RELEASE_1_24_0_BIN` pointing at it:
+
+```sh
+# Fetch once into a temporary directory outside the checkout and check its sha256:
+# gh release download v1.24.0 -p runner-linux-x86_64 -p SHA256SUMS -D <tmp dir>
+# (cd <tmp dir> && sha256sum -c --ignore-missing SHA256SUMS) && chmod +x <tmp dir>/runner-linux-x86_64
+CUDA_VISIBLE_DEVICES="" XR_RELEASE_1_24_0_BIN=<tmp dir>/runner-linux-x86_64 \
+  <venv>/bin/python -m pytest -ra tests/test_train_replay.py \
+  -k test_replay_across_the_1_24_0_boundary_is_unchanged
+```
+
+The run must end `1 passed` with 0 skipped and 0 failed (R6.152.5). Quote the
+pytest summary line and the `sha256sum -c` check in the gate record.
+
 ## 5. The PR (worker)
 
 - Open the PR from `release/X.Y.Z` to main as non-draft. The body lists the

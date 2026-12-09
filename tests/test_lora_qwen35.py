@@ -46,15 +46,29 @@ def _lora(base, prefix, **env):
                    env=dict(os.environ, LORA_TARGETS="qwen35", LORA_ALPHA="32", **env))
 
 
-@pytest.fixture(scope="module", params=["qwen35", "clef"])
-def fx(request, tmp_path_factory):
+def _make_fx(arch, tmp_path_factory):
     d = tmp_path_factory.mktemp("lora-q35")
     base = d / "base.gguf"
-    _gen("make-test-ornith.py" if request.param == "qwen35" else "make-test-clef.py", base)
+    _gen("make-test-ornith.py" if arch == "qwen35" else "make-test-clef.py", base)
     _lora(base, d / "fx")
-    return {"arch": request.param, "dir": d, "base": base,
+    return {"arch": arch, "dir": d, "base": base,
             "adapter": d / "fx.adapter.gguf", "zero": d / "fx.zero.gguf",
             "merged": d / "fx.merged.gguf"}
+
+
+@pytest.fixture(scope="module")
+def qwen35_fx(tmp_path_factory):
+    return _make_fx("qwen35", tmp_path_factory)
+
+
+@pytest.fixture(scope="module")
+def clef_fx(tmp_path_factory):
+    return _make_fx("clef", tmp_path_factory)
+
+
+@pytest.fixture(scope="module", params=["qwen35", "clef"])
+def fx(request, qwen35_fx, clef_fx):
+    return qwen35_fx if request.param == "qwen35" else clef_fx
 
 
 def _score(runner_bin, model, lora=None, gpu=False):
@@ -84,36 +98,32 @@ def test_adapter_matches_the_merged_reference_at_every_site(runner_bin, fx):
     assert _gap(adapted, _score(runner_bin, fx["base"])) > 1e-3   # it does something
 
 
-def test_a_qwen35_adapter_serves_on_clef(runner_bin, fx, tmp_path):
+def test_a_qwen35_adapter_serves_on_clef(runner_bin, clef_fx, tmp_path):
     """llama.cpp's converter names the architecture from the backbone, so an
     adapter trained on Clef's Qwen3.5/3.8 backbone says qwen35."""
-    if fx["arch"] != "clef":
-        pytest.skip("the clef fixture carries this case")
-    _lora(fx["base"], tmp_path / "q", LORA_ARCH="qwen35")
-    assert (_score(runner_bin, fx["base"], tmp_path / "q.adapter.gguf")
-            == _score(runner_bin, fx["base"], fx["adapter"]))
+    _lora(clef_fx["base"], tmp_path / "q", LORA_ARCH="qwen35")
+    assert (_score(runner_bin, clef_fx["base"], tmp_path / "q.adapter.gguf")
+            == _score(runner_bin, clef_fx["base"], clef_fx["adapter"]))
 
 
-def test_an_adapter_reaches_the_clef_decision(runner_bin, fx):
+def test_an_adapter_reaches_the_clef_decision(runner_bin, clef_fx):
     """The decision head reads the backbone's hidden rows, so an adapter on the
     backbone moves the joint head's scores (the head itself takes none)."""
-    if fx["arch"] != "clef":
-        pytest.skip("the clef fixture carries this case")
     text = (ROOT / "tests" / "fixtures" / "clef-records.jsonl").read_text(encoding="utf-8")
     rec = next(json.loads(x) for x in text.split("\n")
                if x.strip() and json.loads(x)["id"] == "many-questions")
     rec["runner_logits"] = True
 
     def decide(*extra):
-        p = subprocess.run([runner_bin, "-m", str(fx["base"]), "--gpu", "off", "-c", "4096",
+        p = subprocess.run([runner_bin, "-m", str(clef_fx["base"]), "--gpu", "off", "-c", "4096",
                             *extra, "--systemone", "-"], input=(json.dumps(rec) + "\n").encode(),
                            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
         assert p.returncode == 0, p.stderr.decode(errors="replace")
         return json.loads(p.stdout)["runner_logits"]
 
     bare = decide()
-    assert decide("--lora", str(fx["zero"])) == bare
-    assert decide("--lora", str(fx["adapter"])) != bare
+    assert decide("--lora", str(clef_fx["zero"])) == bare
+    assert decide("--lora", str(clef_fx["adapter"])) != bare
 
 
 def test_the_merge_folds_the_deltanet_projections(runner_bin, fx, tmp_path):

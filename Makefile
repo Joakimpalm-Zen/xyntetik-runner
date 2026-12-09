@@ -5663,7 +5663,8 @@ test-cuda-ink2-dense-group: runner
 # the packages and allows no skip but the one macOS-only refusal.
 ANCHOR_TESTS = tests/test_gold_logits.py tests/test_act_trace.py tests/test_deltanet_autograd.py \
                tests/test_kld_compare.py tests/test_draft_lookup.py \
-               tests/test_difftok.py tests/test_receipts.py tests/test_sign_model.py
+               tests/test_difftok.py tests/test_receipts.py tests/test_sign_model.py \
+               tests/test_oms.py
 test-anchors: runner test.gguf $(TEST_LORA_GRAD) $(DIFFTOK)
 	@$(PYTHON) -c "import pytest, torch, transformers, accelerate, tokenizers, cryptography, model_signing" || { \
 		echo "error: make test-anchors needs pytest, torch, transformers, accelerate, tokenizers, cryptography and model-signing for $(PYTHON)"; exit 1; }
