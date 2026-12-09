@@ -692,3 +692,28 @@ def test_precomputed_gold_rows_and_rows_sides_score_as_the_in_process_reference(
     with pytest.raises(SystemExit):
         _run_main(common + ["--gold-rows", paths["gold"], "--gold-ids", ids_file, "--rows-a", paths["side"],
                             "--out", out_c], monkeypatch, capsys)
+
+
+def test_gold_logits_pinned_environment_and_release_checklist_step():
+    """R6.152.7: tests/test_gold_logits.py carries a pinned requirements file
+    with exact == pins for its runtime dependencies and a CPU release-checklist
+    step so the reference-loader tests cannot stay silently skipped everywhere."""
+    req = ROOT / "tests" / "compatibility" / "gold-logits-requirements.txt"
+    assert req.is_file(), f"missing pinned environment file: {req}"
+    pkgs = set()
+    for raw in req.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("--"):
+            continue
+        spec = line.split(";", 1)[0].strip()
+        assert "==" in spec, f"unpinned requirement in {req.name}: {line!r}"
+        name, ver = spec.split("==", 1)
+        assert name.strip() and ver.strip(), f"malformed pin in {req.name}: {line!r}"
+        pkgs.add(name.strip().lower().replace("-", "_"))
+    for needed in ("torch", "transformers", "accelerate", "safetensors",
+                   "tokenizers", "kernels", "numpy", "pytest"):
+        assert needed in pkgs, f"{needed} missing from {req.name}"
+    checklist = (ROOT / "docs" / "release-checklist.md").read_text(encoding="utf-8")
+    assert "tests/compatibility/gold-logits-requirements.txt" in checklist
+    assert "tests/test_gold_logits.py" in checklist
+

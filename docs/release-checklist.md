@@ -261,6 +261,26 @@ project venv, not the system python3).
    `absolute bound` lines in the gate record. `test-mv-tol` also prints `twin refusals`,
    which must be 0 (R6.160): a refused twin matvec keeps the bits but is a kernel or
    driver fault on that machine, and the gate fails on it. Quote that line too.
+7. **gold-logits harness on the CPU** (`tests/test_gold_logits.py`, R6.152.7). CI runs
+   without PyTorch and skips the 10 `torch`/`transformers` tests in `tests/test_gold_logits.py`
+   (which verify `scripts/gold-logits.py` against publishers' `transformers` classes:
+   `--upcast-at-use`, float32 init checks, FP8 CPU dequantization, `--offload-dir`, and
+   precomputed `--gold-rows`). Run the whole file on the CPU in a venv built from its
+   pinned requirements file (`tests/compatibility/gold-logits-requirements.txt`), which
+   pins `torch`, `transformers`, `accelerate`, `safetensors`, `tokenizers`, `kernels`,
+   `numpy`, and `pytest` at exact versions:
+
+   ```sh
+   python3 -m venv <gold-venv>
+   <gold-venv>/bin/pip install -r tests/compatibility/gold-logits-requirements.txt
+   CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 <gold-venv>/bin/pytest -ra tests/test_gold_logits.py
+   ```
+
+   Every test builds tiny in-memory synthetic models (no model files on disk, no network
+   access, no GPU). The run must pass with **0 failed and 0 skipped**; quote the pytest
+   summary line and the `tests/compatibility/gold-logits-requirements.txt` commit in the
+   PR's gate record. Any failure in the pinned environment is a real defect and stops the
+   release.
 
 ## 4. CUDA gate (CUDA host), on the pin commit
 

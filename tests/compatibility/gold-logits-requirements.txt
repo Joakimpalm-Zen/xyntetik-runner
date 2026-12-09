@@ -1,0 +1,52 @@
+# Pinned CPU environment for tests/test_gold_logits.py (R6.152.7).
+# Built and verified on Python 3.14 (CPU-only, HF_HUB_OFFLINE=1, CUDA_VISIBLE_DEVICES="").
+# Install with:
+#   python3 -m venv <venv>
+#   <venv>/bin/pip install -r tests/compatibility/gold-logits-requirements.txt
+--extra-index-url https://download.pytorch.org/whl/cpu
+accelerate==1.16.0
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+click==8.5.1
+filelock==4.4.1
+fsspec==2026.9.0
+h11==0.16.0
+hf-xet==1.8.2
+httpcore2==2.18.1
+httpx2==2.18.1
+huggingface_hub==2.6.0
+idna==3.21
+iniconfig==2.3.1
+Jinja2==3.1.6
+kernels==0.19.1
+markdown-it-py==4.3.0
+MarkupSafe==3.0.4
+mdurl==0.1.2
+mpmath==1.3.0
+networkx==3.7
+numpy==2.5.5
+packaging==26.4
+pluggy==1.7.0
+psutil==7.2.2
+pydantic==2.14.4
+pydantic_core==2.50.5
+Pygments==2.21.0
+pytest==9.1.1
+PyYAML==6.0.4
+regex==2026.12.8
+rich==15.0.0
+safetensors==0.8.0
+setuptools==84.2.1
+shellingham==1.5.4
+sympy==1.14.0
+tokenizers==0.23.3
+tomlkit==0.15.3
+torch==2.14.0+cpu; sys_platform == "linux"
+torch==2.14.0; sys_platform != "linux"
+tqdm==4.70.1
+transformers==5.27.0
+truststore==0.10.5
+typer==0.29.3
+typing-inspection==0.4.5
+typing_extensions==4.16.0
