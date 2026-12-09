@@ -401,6 +401,14 @@ int main(int argc, char **argv) {
     unsigned long fired = gpu_mv_dispatches() - before;
     gpu_mv_force(-1);
 
+    // R6.160: every twin kernel admitted at each load above, by the synthetic
+    // probe and by the probe over every row of each shape the file sends it.
+    // A refusal keeps the bits (the base kernel serves) but is a kernel or
+    // driver fault on this device, so the gate fails instead of passing slowly.
+    printf("  twin refusals       : %d (load probes; 0 off Metal)\n", gpu_twin_refusals());
+    ck(gpu_twin_refusals() == 0,
+       "a twin kernel was refused at load on this device (stderr names the twin and shape)");
+
     config *ref = &cfgs[0], *ctrl = &cfgs[1], *fast = &cfgs[2];
 
     if (!ref->available || !fast->available) {

@@ -11,6 +11,8 @@
 #include "micro_sched.h"   // MICRO_SCHED_TILES_MIN: the tiles' floor, one value for the recorder and the replay
 
 #include <mach/mach.h>   // vm_allocate: the KV cache's host allocation (R3.68)
+#include <pthread.h>
+#include <time.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1078,20 +1080,91 @@ static id<MTLComputePipelineState> mk_pipeline(id<MTLDevice> dev,
     return p;
 }
 
+// ------------------------------------------------ twin admission (R6.160)
+// Four identity-class kernels are rewrites ("twins") of a one-column or
+// one-row kernel and serve only where they give that kernel's bits on this
+// device: k_mvfc_q4_K (of k_mvf_q4_K), k_mvc_q8_0 and k_mvc_q6_K (of k_mv_q8_0
+// and k_mv_q6_K), k_mv2_q6_K (of k_mv_q6_K). Each is admitted twice: by a
+// synthetic probe when the pipelines are made (random blocks plus the boundary
+// rows below, every column slot, bias on and off), and by a probe at every
+// shape the loaded model will send it, over every row of a real tensor of that
+// shape (metal_twin_shape_probe, after the weights are placed). The synthetic
+// probe alone stopped at 37 rows, so a twin wrong past row 37 was admitted and
+// served (R6.160). A refusal is one stderr line naming the twin and the shape;
+// the one-column kernel then serves, with the same bits, so no route field
+// moves. gpu_twin_refusals() is the count a gate asserts zero on.
+enum { TW_MVFC_Q4K, TW_MVC_Q8_0, TW_MVC_Q6K, TW_MV2_Q6K, TW_N };
+static const char *const tw_name[TW_N] = { "k_mvfc_q4_K", "k_mvc_q8_0", "k_mvc_q6_K", "k_mv2_q6_K" };
+static const char *const tw_base[TW_N] = { "k_mvf_q4_K", "k_mv_q8_0", "k_mv_q6_K", "k_mv_q6_K" };
+static _Atomic int g_twin_refusals;
+int gpu_twin_refusals(void) { return g_twin_refusals; }
+
+static void metal_twin_refused(int tw, int n_in, int n_out, const char *where) {
+    g_twin_refusals++;
+    fprintf(stderr, "gpu: %s is not bit-identical to %s on this device at %d x %d (%s); "
+            "%s serves instead, with the same bits\n",
+            tw_name[tw], tw_base[tw], n_in, n_out, where, tw_base[tw]);
+}
+
+// Where a block's fp16 scales sit, by type: Q8_0 d; Q6_K d; Q4_K d and dmin.
+// Returns how many (0: not a twin's type); *bsz is the block's bytes, *bel its
+// elements.
+static int metal_twin_block(int type, int *bsz, int *bel, int dpos[2]) {
+    if (type == T_Q8_0) { *bsz = 34;  *bel = 32;  dpos[0] = 0;   return 1; }
+    if (type == T_Q6_K) { *bsz = 210; *bel = 256; dpos[0] = 208; return 1; }
+    if (type == T_Q4_K) { *bsz = 144; *bel = 256; dpos[0] = 0; dpos[1] = 2; return 2; }
+    return 0;
+}
+
+// Deterministic boundary rows over the random ones (AGENTS.md: random inputs
+// are not equivalence): rows 0 to 5 of a synthetic probe take, block by
+// block, the lowest codes and zero scales under the largest finite fp16
+// scale; every byte 0xFF (top codes, top 6-bit scales and mins) under the
+// largest and under the smallest subnormal scale; the all-zero block; every
+// byte 0x80 (int8's most negative code) under the largest scale; every byte
+// 0x7F under the smallest normal scale.
+static void metal_twin_boundary_rows(uint8_t *wh, int type, int bsz, size_t rb, int n_out) {
+    static const struct { uint8_t fill; uint16_t d; } br[] = {
+        { 0x00, 0x7BFF }, { 0xFF, 0x7BFF }, { 0xFF, 0x0001 },
+        { 0x00, 0x0000 }, { 0x80, 0x7BFF }, { 0x7F, 0x0400 },
+    };
+    int bsz_t, bel, dpos[2], nd = metal_twin_block(type, &bsz_t, &bel, dpos);
+    (void)bsz_t;
+    for (int row = 0; row < (int)(sizeof br / sizeof *br) && row < n_out; row++)
+        for (size_t blk = 0; blk < rb / (size_t)bsz; blk++) {
+            uint8_t *b = wh + (size_t)row * rb + blk * (size_t)bsz;
+            memset(b, br[row].fill, (size_t)bsz);
+            for (int k = 0; k < nd; k++) {
+                b[dpos[k]] = (uint8_t)(br[row].d & 0xFF);
+                b[dpos[k] + 1] = (uint8_t)(br[row].d >> 8);
+            }
+        }
+}
+
+// Two different quiet-NaN payloads, so a row neither kernel writes still
+// differs between the two outputs.
+static void metal_twin_sentinel(id<MTLBuffer> y, size_t n, uint32_t pat) {
+    uint32_t *p = (uint32_t *)y.contents;
+    for (size_t i = 0; i < n; i++) p[i] = pat;
+}
+
 // The two-row Q6_K decode matvec (k_mv2_q6_K) is admitted only when it is
 // bit-identical to k_mv_q6_K on this device: the same weights and
 // activations through both, at a width where every lane takes one
 // half-superblock and at one where lanes take several, with odd row counts
 // so the second row of the last simdgroup is past the end. Pseudo-random
-// quants, scales and activations; any differing bit refuses it.
-static bool metal_mv2_self_test(id<MTLDevice> dev, id<MTLComputePipelineState> p1,
-                                id<MTLComputePipelineState> p2) {
+// quants, scales and activations plus the boundary rows; any differing bit
+// refuses it.
+static bool metal_mv2_self_test_run(id<MTLDevice> dev, id<MTLComputePipelineState> p1,
+                                    id<MTLComputePipelineState> p2) {
     if (!p1 || !p2) return false;
     static const int shp[][2] = { { 2048, 37 }, { 8192, 21 } };
     bool ok = true;
+    int fail_in = 0, fail_out = 0;
     id<MTLCommandQueue> q = [dev newCommandQueue];
     for (size_t si = 0; ok && si < sizeof shp / sizeof *shp; si++) {
         int n_in = shp[si][0], n_out = shp[si][1];
+        fail_in = n_in; fail_out = n_out;
         size_t rb = (size_t)n_in / 256 * 210, wbytes = rb * n_out;
         uint8_t *wh = malloc(wbytes);
         float *xh = malloc(sizeof(float) * n_in);
@@ -1101,6 +1174,7 @@ static bool metal_mv2_self_test(id<MTLDevice> dev, id<MTLComputePipelineState> p
         for (size_t blk = 0; blk < wbytes / 210; blk++) {   // finite fp16 d, as a real block has
             wh[blk * 210 + 208] = (uint8_t)(blk * 37); wh[blk * 210 + 209] = 0x1c + (uint8_t)(blk % 8);
         }
+        metal_twin_boundary_rows(wh, T_Q6_K, 210, rb, n_out);
         for (int i = 0; i < n_in; i++) { r ^= r << 13; r ^= r >> 17; r ^= r << 5; xh[i] = (float)(int)(r % 2001 - 1000) / 997.0f; }
         id<MTLBuffer> wbuf = [dev newBufferWithBytes:wh length:wbytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> xb = [dev newBufferWithBytes:xh length:sizeof(float) * n_in options:MTLResourceStorageModeShared];
@@ -1110,6 +1184,8 @@ static bool metal_mv2_self_test(id<MTLDevice> dev, id<MTLComputePipelineState> p
         free(wh); free(xh);
         if (!wbuf || !xb || !y1 || !y2 || !bb) ok = false;
         if (ok) {
+            metal_twin_sentinel(y1, (size_t)n_out, 0x7fc00001u);
+            metal_twin_sentinel(y2, (size_t)n_out, 0x7fc00002u);
             mv_args a = { n_in, n_out, 0, 0, 1, n_in, n_out, 1 };
             id<MTLCommandBuffer> cb = [q commandBuffer];
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
@@ -1129,8 +1205,7 @@ static bool metal_mv2_self_test(id<MTLDevice> dev, id<MTLComputePipelineState> p
         [wbuf release]; [xb release]; [y1 release]; [y2 release]; [bb release];
     }
     [q release];
-    if (!ok) fprintf(stderr, "gpu: two-row Q6_K matvec is not bit-identical on this device, "
-                     "decode keeps k_mv_q6_K\n");
+    if (!ok) metal_twin_refused(TW_MV2_Q6K, fail_in, fail_out, "the load's synthetic probe");
     return ok;
 }
 
@@ -1140,14 +1215,11 @@ static bool metal_mv2_self_test(id<MTLDevice> dev, id<MTLComputePipelineState> p
 // it is not admitted (the compiler may contract a rewritten loop differently,
 // as k_mv2_q6_K found). `rows` is the output rows a simdgroup computes, the
 // same for both kernels.
-static bool metal_mvc_self_test(id<MTLDevice> dev, id<MTLComputePipelineState> p1,
-                                id<MTLComputePipelineState> pc, int type, int rows) {
+static bool metal_mvc_self_test_run(id<MTLDevice> dev, id<MTLComputePipelineState> p1,
+                                    id<MTLComputePipelineState> pc, int type, int rows, int tw) {
     if (!p1 || !pc) return false;
-    int bsz, bel, dpos[2], nd;
-    if (type == T_Q8_0)      { bsz = 34;  bel = 32;  dpos[0] = 0;   nd = 1; }
-    else if (type == T_Q6_K) { bsz = 210; bel = 256; dpos[0] = 208; nd = 1; }
-    else if (type == T_Q4_K) { bsz = 144; bel = 256; dpos[0] = 0; dpos[1] = 2; nd = 2; }
-    else return false;
+    int bsz, bel, dpos[2], nd = metal_twin_block(type, &bsz, &bel, dpos);
+    if (!nd) return false;
     // 13 columns: one full tile of 8 and a partial one of 5, so every column
     // slot of the twin's tile is compared on this device, and each shape
     // once without a bias and once with one (R6.68.87 sends every MoE prompt
@@ -1156,6 +1228,7 @@ static bool metal_mvc_self_test(id<MTLDevice> dev, id<MTLComputePipelineState> p
     enum { NC = 13 };
     static const int shp[][2] = { { 2048, 37 }, { 4096, 21 } };
     bool ok = true;
+    int fail_in = 0, fail_out = 0;
     id<MTLCommandQueue> q = [dev newCommandQueue];
     for (size_t sj = 0; ok && sj < 2 * (sizeof shp / sizeof *shp); sj++) {
         size_t si = sj / 2;
@@ -1172,7 +1245,13 @@ static bool metal_mvc_self_test(id<MTLDevice> dev, id<MTLComputePipelineState> p
                 wh[blk * bsz + dpos[k]] = (uint8_t)(blk * 37 + k);
                 wh[blk * bsz + dpos[k] + 1] = 0x1c + (uint8_t)((blk + k) % 8);
             }
+        metal_twin_boundary_rows(wh, type, bsz, rb, n_out);
         for (int i = 0; i < n_in * NC; i++) { r ^= r << 13; r ^= r >> 17; r ^= r << 5; xh[i] = (float)(int)(r % 2001 - 1000) / 997.0f; }
+        for (int i = 0; i < n_in; i++) {   // boundary columns: all ones, and +-1000 alternating
+            xh[i] = 1.0f;
+            xh[n_in + i] = (i & 1) ? -1000.0f : 1000.0f;
+        }
+        fail_in = n_in; fail_out = n_out;
         id<MTLBuffer> wbuf = [dev newBufferWithBytes:wh length:wbytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> xb = [dev newBufferWithBytes:xh length:sizeof(float) * n_in * NC options:MTLResourceStorageModeShared];
         id<MTLBuffer> y1 = [dev newBufferWithLength:sizeof(float) * n_out * NC options:MTLResourceStorageModeShared];
@@ -1183,6 +1262,8 @@ static bool metal_mvc_self_test(id<MTLDevice> dev, id<MTLComputePipelineState> p
         if (ok) {
             float *bh = bb.contents;
             for (int i = 0; i < n_out; i++) { r ^= r << 13; r ^= r >> 17; r ^= r << 5; bh[i] = (float)(int)(r % 2001 - 1000) / 499.0f; }
+            metal_twin_sentinel(y1, (size_t)n_out * NC, 0x7fc00001u);
+            metal_twin_sentinel(y2, (size_t)n_out * NC, 0x7fc00002u);
             id<MTLCommandBuffer> cb = [q commandBuffer];
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
             int tg_rows = 4 * rows;
@@ -1211,9 +1292,33 @@ static bool metal_mvc_self_test(id<MTLDevice> dev, id<MTLComputePipelineState> p
         [wbuf release]; [xb release]; [y1 release]; [y2 release]; [bb release];
     }
     [q release];
-    if (!ok) fprintf(stderr, "gpu: the column-inner %s matvec (%d rows a simdgroup) is not bit-identical "
-                     "on this device, the decode microbatch keeps the column walk\n",
-                     ggml_type_name(type), rows);
+    if (!ok) metal_twin_refused(tw, fail_in, fail_out, "the load's synthetic probe");
+    return ok;
+}
+
+// The synthetic verdicts, once per process: the device and the compiled
+// shader are the process's, so a second load (a server's next slot) would only
+// repeat the probe and its stderr line.
+static pthread_mutex_t g_tws_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_tws[TW_N];   // 0 not run, 1 admitted, 2 refused
+
+static bool metal_mv2_self_test(id<MTLDevice> dev, id<MTLComputePipelineState> p1,
+                                id<MTLComputePipelineState> p2) {
+    if (!p1 || !p2) return false;
+    pthread_mutex_lock(&g_tws_mu);
+    if (!g_tws[TW_MV2_Q6K]) g_tws[TW_MV2_Q6K] = metal_mv2_self_test_run(dev, p1, p2) ? 1 : 2;
+    bool ok = g_tws[TW_MV2_Q6K] == 1;
+    pthread_mutex_unlock(&g_tws_mu);
+    return ok;
+}
+
+static bool metal_mvc_self_test(id<MTLDevice> dev, id<MTLComputePipelineState> p1,
+                                id<MTLComputePipelineState> pc, int type, int rows, int tw) {
+    if (!p1 || !pc) return false;
+    pthread_mutex_lock(&g_tws_mu);
+    if (!g_tws[tw]) g_tws[tw] = metal_mvc_self_test_run(dev, p1, pc, type, rows, tw) ? 1 : 2;
+    bool ok = g_tws[tw] == 1;
+    pthread_mutex_unlock(&g_tws_mu);
     return ok;
 }
 
@@ -1984,6 +2089,131 @@ static bool metal_wrap_check(gpu_t *g, model_t *m, uint64_t wlen) {
     return true;
 }
 
+// R6.160: each twin against its base kernel at every shape this model sends
+// it, over every row of a real placed tensor of that shape. The columns are the
+// served tile (RUNNER_METAL_COL_TILE, at most MVFC_COLS) plus one, so every
+// column slot of a full tile and the second tile's first slot run on every
+// row; the twins have one runtime column loop, so no other width takes a
+// different path. k_mv2_q6_K serves one column and is probed at one. Bias off
+// and on. Any differing bit, or a row either kernel leaves unwritten, refuses
+// the twin for this load. A verdict is kept per (twin, shape) for the process,
+// so the slots of a multi-slot server, which load the same file, probe once.
+static int metal_col_tile(void);
+static pthread_mutex_t g_twp_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct { int tw, n_in, n_out; bool ok; } g_twp[256];
+static int g_twp_n;
+
+static int metal_twp_find(int tw, int n_in, int n_out) {   // -1 unknown, else 0/1
+    for (int i = 0; i < g_twp_n; i++)
+        if (g_twp[i].tw == tw && g_twp[i].n_in == n_in && g_twp[i].n_out == n_out)
+            return g_twp[i].ok;
+    return -1;
+}
+
+// true: the twin gave the base kernel's bits (or the tensor is not on the
+// device, so the twin cannot serve it); false: refused, or the probe could not
+// run, which refuses too.
+static bool metal_twin_probe_one(gpu_t *g, id<MTLComputePipelineState> p1, int rows1,
+                                 id<MTLComputePipelineState> pc, int rowsc, int nc, int tile,
+                                 const gguf_tensor *t, int n_in, int n_out) {
+    uint64_t within = 0;
+    id<MTLBuffer> wb = metal_wbuf_for(g, (uint64_t)(uintptr_t)t->data, t->nbytes, &within);
+    if (!wb) return true;
+    id<MTLDevice> dev = g->dev;
+    size_t nx = (size_t)n_in * nc, ny = (size_t)n_out * nc;
+    id<MTLBuffer> xb = [dev newBufferWithLength:sizeof(float) * nx options:MTLResourceStorageModeShared];
+    id<MTLBuffer> y1 = [dev newBufferWithLength:sizeof(float) * ny options:MTLResourceStorageModeShared];
+    id<MTLBuffer> y2 = [dev newBufferWithLength:sizeof(float) * ny options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bb = [dev newBufferWithLength:sizeof(float) * n_out options:MTLResourceStorageModeShared];
+    bool ok = xb && y1 && y2 && bb;
+    if (ok) {
+        uint32_t r = 2463534242u ^ (uint32_t)n_in ^ ((uint32_t)n_out << 7);
+        float *xh = xb.contents, *bh = bb.contents;
+        for (size_t i = 0; i < nx; i++) { r ^= r << 13; r ^= r >> 17; r ^= r << 5; xh[i] = (float)(int)(r % 2001 - 1000) / 997.0f; }
+        for (int i = 0; i < n_out; i++) { r ^= r << 13; r ^= r >> 17; r ^= r << 5; bh[i] = (float)(int)(r % 2001 - 1000) / 499.0f; }
+    }
+    for (int has_bias = 0; ok && has_bias < 2; has_bias++) {
+        metal_twin_sentinel(y1, ny, 0x7fc00001u);
+        metal_twin_sentinel(y2, ny, 0x7fc00002u);
+        id<MTLCommandBuffer> cb = [g->queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        // the base kernel walking the same columns in the same tiles: exactly
+        // what serves when the twin is refused (enc_mv_n), each column the
+        // one-column bits (test-batch-identity; the synthetic probe above
+        // compares against single-column dispatches)
+        mv_args a = { n_in, n_out, within, has_bias, nc, n_in, n_out, tile };
+        [e setComputePipelineState:p1];
+        [e setBuffer:wb offset:0 atIndex:0]; [e setBuffer:xb offset:0 atIndex:1];
+        [e setBuffer:y1 offset:0 atIndex:2]; [e setBytes:&a length:sizeof a atIndex:3];
+        [e setBuffer:bb offset:0 atIndex:4];
+        [e dispatchThreadgroups:MTLSizeMake((n_out + 4 * rows1 - 1) / (4 * rows1), (nc + tile - 1) / tile, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [e setComputePipelineState:pc];
+        [e setBuffer:wb offset:0 atIndex:0]; [e setBuffer:xb offset:0 atIndex:1];
+        [e setBuffer:y2 offset:0 atIndex:2]; [e setBytes:&a length:sizeof a atIndex:3];
+        [e setBuffer:bb offset:0 atIndex:4];
+        [e dispatchThreadgroups:MTLSizeMake((n_out + 4 * rowsc - 1) / (4 * rowsc), (nc + tile - 1) / tile, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        ok = cb.status == MTLCommandBufferStatusCompleted &&
+             memcmp(y1.contents, y2.contents, sizeof(float) * ny) == 0;
+    }
+    [xb release]; [y1 release]; [y2 release]; [bb release];
+    return ok;
+}
+
+static void metal_twin_shape_probe(gpu_t *g, model_t *m) {
+    @autoreleasepool {
+    int tile = metal_col_tile();
+    if (tile > 8) tile = 8;   // the twins' cap (MVFC_COLS), as enc_mv_n applies it
+    struct { id<MTLComputePipelineState> *pc, p1; int type, rows1, rowsc, nc, tile; } tw[TW_N] = {
+        [TW_MVFC_Q4K] = { &g->p_mvfc_q4k,     g->p_mvf[T_Q4_K], T_Q4_K, 2, 2, tile + 1, tile },
+        [TW_MVC_Q8_0] = { &g->p_mvc[T_Q8_0],  g->p_mv[T_Q8_0],  T_Q8_0, 1, 1, tile + 1, tile },
+        [TW_MVC_Q6K]  = { &g->p_mvc[T_Q6_K],  g->p_mv[T_Q6_K],  T_Q6_K, 1, 1, tile + 1, tile },
+        [TW_MV2_Q6K]  = { &g->p_mv2[T_Q6_K],  g->p_mv[T_Q6_K],  T_Q6_K, 1, 2, 1, 1 },
+    };
+    struct timespec ts0, ts1;
+    clock_gettime(CLOCK_MONOTONIC, &ts0);
+    int probed = 0;
+    for (int k = 0; k < TW_N; k++) {
+        if (!*tw[k].pc || !tw[k].p1) continue;
+        int bsz, bel, dpos[2];
+        if (!metal_twin_block(tw[k].type, &bsz, &bel, dpos)) continue;
+        for (uint64_t i = 0; *tw[k].pc && i < m->gf.n_tensors; i++) {
+            const gguf_tensor *t = &m->gf.tensors[i];
+            if ((int)t->type != tw[k].type || !t->data || metal_host_only(m, t)) continue;
+            if (t->n_dims != 2 || t->ne[0] % (uint64_t)bel || t->ne[1] == 0) continue;
+            // the token table is gathered, not multiplied, unless it is the head
+            if (t == m->tok_embd && m->output != m->tok_embd) continue;
+            if (t->ne[0] > INT32_MAX || t->ne[1] > INT32_MAX) continue;
+            int n_in = (int)t->ne[0], n_out = (int)t->ne[1];
+            pthread_mutex_lock(&g_twp_mu);
+            int v = metal_twp_find(k, n_in, n_out);
+            if (v < 0) {
+                v = metal_twin_probe_one(g, tw[k].p1, tw[k].rows1, *tw[k].pc, tw[k].rowsc,
+                                         tw[k].nc, tw[k].tile, t, n_in, n_out);
+                probed++;
+                if (g_twp_n < (int)(sizeof g_twp / sizeof *g_twp))
+                    g_twp[g_twp_n++] = (typeof(g_twp[0])){ k, n_in, n_out, v };
+                if (!v) {
+                    char where[192];
+                    snprintf(where, sizeof where, "every row of %s, %d columns", t->name, tw[k].nc);
+                    metal_twin_refused(k, n_in, n_out, where);
+                }
+            }
+            pthread_mutex_unlock(&g_twp_mu);
+            if (!v) { [*tw[k].pc release]; *tw[k].pc = nil; }
+        }
+    }
+    if (metal_env_on("RUNNER_METAL_STATS"))
+    {
+        clock_gettime(CLOCK_MONOTONIC, &ts1);
+        fprintf(stderr, "metal-twin-probe: %d shape(s) probed in %.1f ms\n", probed,
+                (double)(ts1.tv_sec - ts0.tv_sec) * 1e3 + (double)(ts1.tv_nsec - ts0.tv_nsec) / 1e6);
+    }
+    }
+}
+
 // A test seam stands in for one measurement in this one decision, and says so
 // on stderr at every load it changes. It only lowers a limit: a value above
 // the measured one is not used, and that is said too, so an inherited seam can
@@ -2311,14 +2541,15 @@ static void metal_make_pipelines(gpu_t *g, id<MTLDevice> dev, id<MTLLibrary> lib
     g->p_mvfc_q4k     = mk_pipeline(dev, lib, @"k_mvfc_q4_K");
     g->p_mvg_q4k      = mk_pipeline(dev, lib, @"k_mvg_q4_K");
     g->p_mvg_q6k      = mk_pipeline(dev, lib, @"k_mvg_q6_K");
-    if (g->p_mvfc_q4k && !metal_mvc_self_test(dev, g->p_mvf[T_Q4_K], g->p_mvfc_q4k, T_Q4_K, 2)) {
+    if (g->p_mvfc_q4k && !metal_mvc_self_test(dev, g->p_mvf[T_Q4_K], g->p_mvfc_q4k, T_Q4_K, 2, TW_MVFC_Q4K)) {
         [g->p_mvfc_q4k release];
         g->p_mvfc_q4k = nil;
     }
     g->p_mvc[T_Q8_0]  = mk_pipeline(dev, lib, @"k_mvc_q8_0");
     g->p_mvc[T_Q6_K]  = mk_pipeline(dev, lib, @"k_mvc_q6_K");
     for (int t = 0; t < METAL_TYPE_SLOTS; t++)
-        if (g->p_mvc[t] && !metal_mvc_self_test(dev, g->p_mv[t], g->p_mvc[t], t, 1)) {
+        if (g->p_mvc[t] && !metal_mvc_self_test(dev, g->p_mv[t], g->p_mvc[t], t, 1,
+                                                t == T_Q8_0 ? TW_MVC_Q8_0 : TW_MVC_Q6K)) {
             [g->p_mvc[t] release];
             g->p_mvc[t] = nil;
         }
@@ -2825,6 +3056,7 @@ bool gpu_init(model_t *m) {
         return false;
     }
     if (!metal_place_weights(m, g, dev, wlen, page)) return false;
+    metal_twin_shape_probe(g, m);
     g->kv_layers = gpu_K;
     if (!metal_alloc_state(m, g, dev)) return false;
     if (!metal_upload_constants(m, g, dev)) return false;

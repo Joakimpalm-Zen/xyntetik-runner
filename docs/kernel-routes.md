@@ -656,7 +656,32 @@ Around the matvec:
 | identity matvec (`k_mv`) | otherwise | token-identical to the CPU scalar route | `test-gpu-identity`, `make test-metal-kquant` and the other `test-metal-*` text gates |
 | fast decode matvec (`k_mvf_*`: Q4_0, Q8_0; Q4_K runs `k_mvg_q4_K` since R3.28.2, its microbatch columns walking the one-column arithmetic, `k_mvf_q4_K` under `RUNNER_METAL_MVG=0`) | decode columns (one token, or the microbatch's slots), kernel present; Q4_K by default on dense models since 2026-10-23 for inputs at least 2048 wide (R3.28.1: the fast kernel was 15% slower at 1536; narrower inputs keep identity; route detail `mv=mvg-q4_K>=2048+q6_K>=1536|rows>=32768`; MoE models keep identity: their D1 rows do not exist), every type under `RUNNER_METAL_MV=1`, none under `=0` | tolerance; Q4_K promoted on D1 rows (mean KL 0.9993x / 0.9998x, decode +11-13% on the Llama 1B / 3B files), Q4_0 / Q8_0 neutral when measured and opt-in; never on prefill; each column is the one-column kernel's bits, so microbatch and verify rows equal solo decode | `./test-mv-tol MODEL.gguf`; `test-batch-identity` and `test-spec-identity` on `test-q4k.gguf` in `make test` |
 | narrow-slice Q6_K matvec (`k_mvg_q6_K`, R3.28.3) | decode columns of a dense model's Q6_K tensor whose input is at least 1536 wide, or that has 32,768 rows or more (a tied output head, R3.42) (every one under `RUNNER_METAL_MV=1`), not under `RUNNER_METAL_MVG=0` or `RUNNER_METAL_MV=0`; route detail `mv=mvg-q4_K>=2048+q6_K>=1536|rows>=32768` | tolerance (a different summation order from `k_mv_q6_K`); each microbatch column runs the one-column arithmetic | `./test-mv-tol MODEL.gguf`; `test-batch-identity` and `test-spec-identity` on `test-q6k.gguf` in `make test`; its float32-reference row in R3.28.3 |
-| two-row identity matvec (`k_mv2_q6_K`) | one column, a Q6_K tensor, not the fast route, `RUNNER_METAL_MV2` not `0`, the load-time self-test passed | bit-exact to `k_mv_q6_K` (the self-test runs both on pseudo-random blocks and refuses the kernel on a device where any bit differs) | the load-time self-test; the identity and `test-metal-*` gates through the default route |
+| two-row identity matvec (`k_mv2_q6_K`) | one column, a Q6_K tensor, not the fast route, `RUNNER_METAL_MV2` not `0`, the load-time self-test passed | bit-exact to `k_mv_q6_K` (admitted at load, see "Twin admission at load" below) | the load-time twin admission; the identity and `test-metal-*` gates through the default route |
+
+**Twin admission at load (R6.160).** Four identity matvecs are rewrites
+("twins") of a simpler kernel and serve only where they give its bits on this
+device: `k_mvfc_q4_K` (of `k_mvf_q4_K`), `k_mvc_q8_0` and `k_mvc_q6_K` (of
+`k_mv_q8_0` and `k_mv_q6_K`, the multi-column identity route above) and
+`k_mv2_q6_K` (of `k_mv_q6_K`). Each is admitted twice, once per process:
+
+- **A synthetic probe** when the pipelines are made: pseudo-random blocks plus
+  fixed boundary rows (the lowest and highest codes, int8's -128 and 127, the
+  zero block, the largest finite and the smallest subnormal fp16 scale), 13
+  columns, bias off and on.
+- **A probe at every shape the loaded model has of the twin's type**, after
+  the weights are placed: one real tensor of each shape, every row, the served
+  column tile plus one column (one column for `k_mv2_q6_K`), bias off and on,
+  against the base kernel walking the same columns, which is what serves when
+  the twin is refused. The synthetic probe alone stopped at 37 rows, and a
+  twin wrong past row 37 was admitted.
+
+Any differing bit refuses the twin. One stderr line names the twin, the base
+kernel and the shape, and the base kernel serves with the same bits, so the
+route detail and hash do not move. `./test-mv-tol` fails on any refusal
+(`gpu_twin_refusals()`). The shape probe reads each distinct shape's tensor a
+few times: on an Apple M1, warm loads took about 0.25 s longer on
+SmolLM2-1.7B Q4_K_M and 0.6 s longer on Qwen3-4B Q4_K_M, most of it the Q6_K
+output head.
 
 Around the matvec:
 
