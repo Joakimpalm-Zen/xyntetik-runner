@@ -9,7 +9,8 @@ counts one refusal, never runs k_mvfc_q4_K, and its fast arm's logits are the
 unforced run's bit for bit. The unforced run is the live control: it must
 have run k_mvfc_q4_K, or the comparison would be of a route against itself.
 
-`make test-gates-core` builds test-mv-tol and test-q4k.gguf before this runs.
+It reads test-mv-tol and test-q4k.gguf from the tree: `make test-gates-core` builds both before it runs this
+file, and CI's macos-suite metal-pytest part builds both in its build step.
 """
 import os
 import pathlib

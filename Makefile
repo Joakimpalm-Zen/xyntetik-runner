@@ -5170,7 +5170,7 @@ ROOT_PYTEST_TESTS = \
 #   tests/test_inkling2_decode_core.py test-cuda-ink2-decode-core (a CUDA host's, scripts/cuda-gate.sh)
 #   tests/test_inkling2_dense_group.py test-cuda-ink2-dense-group (a CUDA host's, scripts/cuda-gate.sh)
 #   tests/test_inkling2_prompt_core.py test-cuda-ink2-prompt-core (a CUDA host's, scripts/cuda-gate.sh)
-#   tests/test_metal_twin_refuse.py test-gates-core (needs test-mv-tol; skips off Darwin)
+#   tests/test_metal_twin_refuse.py test-gates-core, and CI's macos-suite metal-pytest part (needs test-mv-tol)
 #   tests/test_moe.py            test-moe / test-cuda-gated
 #   tests/test_prune_experts.py  test-prune-experts
 #   tests/test_weight_io_bench.py test-weight-io-bench
