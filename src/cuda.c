@@ -4673,6 +4673,7 @@ static _Atomic unsigned long g_attn_tiled_dispatches;
 unsigned long gpu_attn_tiled_dispatches(void) { return g_attn_tiled_dispatches; }
 unsigned long gpu_attn_gqa_dispatches(void) { return 0; }
 unsigned long gpu_kernel_dispatches(const char *kernel) { (void)kernel; return 0; }   // Metal's per-kernel count
+int gpu_twin_refusals(void) { return 0; }   // Metal's load-time twin admission
 
 static _Atomic unsigned long g_splitk_dispatches;
 unsigned long gpu_splitk_dispatches(void) { return g_splitk_dispatches; }

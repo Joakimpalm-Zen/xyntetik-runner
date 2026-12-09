@@ -258,7 +258,9 @@ project venv, not the system python3).
    real widths (R6.149): a fault there can sit inside a bound that a real model breaks at
    once. A clean run over a bound is a finding, reported with its figures in the gate
    record; the bound is never raised to make it pass. Quote each gate's `max|dlogit|` and
-   `absolute bound` lines in the gate record.
+   `absolute bound` lines in the gate record. `test-mv-tol` also prints `twin refusals`,
+   which must be 0 (R6.160): a refused twin matvec keeps the bits but is a kernel or
+   driver fault on that machine, and the gate fails on it. Quote that line too.
 
 ## 4. CUDA gate (CUDA host), on the pin commit
 

@@ -300,6 +300,11 @@ unsigned long gpu_attn_gqa_dispatches(void);   // grouped-query decode groups (M
 // is the one that ran. The names are the kernels' own in kernels.metal; an
 // unknown name reads 0, and every name reads 0 on another backend.
 unsigned long gpu_kernel_dispatches(const char *kernel);
+// Twin kernels (identity rewrites admitted only where they give their base
+// kernel's bits on this device) refused so far in this process, by the load's
+// synthetic probe or its per-shape probe over the model's own rows (R6.160).
+// A refusal costs speed, not bits; a gate asserts zero. 0 off Metal.
+int gpu_twin_refusals(void);
 // CUDA's BF16 split-K decode GEMV (k_mv_bf16_splitk) launches, so its gate
 // can prove the route ran; 0 on every other backend.
 unsigned long gpu_splitk_dispatches(void);

@@ -1190,12 +1190,15 @@ jobs:
         if: matrix.part != 'metal-pytest'
         run: .venv/bin/python scripts/ci-run.py --timeout 3300 macos-suite-${{ matrix.part }} -- make -j3 test-${{ matrix.part }} PYTHON=.venv/bin/python PYTEST_WORKERS=auto
       # what the Metal pytest files read from the tree: the runner binary and
-      # test.gguf (every other fixture they build in a temporary directory)
+      # test.gguf (every other fixture they build in a temporary directory),
+      # and test-mv-tol with test-q4k.gguf for tests/test_metal_twin_refuse.py
+      # (R6.160), which drives the tolerance gate binary on its fixture
       - name: build and test model
         if: matrix.part == 'metal-pytest'
         run: |
           make
           python3 scripts/make-test-model.py test.gguf
+          make test-mv-tol test-q4k.gguf
       - name: Metal pytest files
         if: matrix.part == 'metal-pytest'
         run: .venv/bin/python scripts/ci-run.py --timeout 1800 metal-pytest -- .venv/bin/python -m pytest -n auto --dist loadfile -q -ra --junitxml=.build/ci/metal-pytest.xml tests/test_metal_*.py

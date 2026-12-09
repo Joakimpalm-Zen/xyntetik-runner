@@ -50,6 +50,11 @@
 // sequence's logits are compared. --require-abs: the file must have an
 // absolute bound in MV_ABS below (every committed fixture does), so a fixture
 // added without one fails instead of running under the range bound alone.
+// --expect-refusals N (R6.160, default 0): the twin matvecs refused at load
+// in this process (0 off Metal, where the option asks nothing); --dump FILE
+// writes the fast arm's logits as raw floats, so two runs can be compared bit
+// for bit (tests/test_metal_twin_refuse.py runs one under
+// RUNNER_TEST_TWIN_REFUSE).
 //
 // Default model is test.gguf (F32 toy): the harness runs and self-skips,
 // because F32 has no fast kernel. A NAMED fixture without a suitable tensor
@@ -76,6 +81,8 @@ static int g_batch = 1;               // --batch N: sequences decoded together
 static int g_rows = STEPS;            // logit rows compared: STEPS per sequence
 enum { BATCH_MAX = 8, BATCH_SHIFT = 11 };
 static bool g_require_abs = false;    // --require-abs
+static int g_expect_refusals = 0;     // --expect-refusals N
+static const char *g_dump = NULL;     // --dump FILE
 
 // The fast decode matvecs a load can take (src/metal.m, metal_mv_fast_for and
 // the narrow-slice routes); each fast arm reports which of them ran.
@@ -308,6 +315,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--kernel") && i + 1 < argc) g_kernel = argv[++i];
         else if (!strcmp(argv[i], "--require-abs")) g_require_abs = true;
         else if (!strcmp(argv[i], "--batch") && i + 1 < argc) g_batch = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--expect-refusals") && i + 1 < argc) g_expect_refusals = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--dump") && i + 1 < argc) g_dump = argv[++i];
         else g_gpu_layers = atoi(argv[i]);
     }
     if (g_batch < 1 || g_batch > BATCH_MAX) {
@@ -400,6 +409,25 @@ int main(int argc, char **argv) {
     }
     unsigned long fired = gpu_mv_dispatches() - before;
     gpu_mv_force(-1);
+
+    // R6.160: every twin kernel admitted at each load above, by the synthetic
+    // probe and by the probe over every row of each shape the file sends it.
+    // A refusal keeps the bits (the base kernel serves) but is a kernel or
+    // driver fault on this device, so the gate fails instead of passing slowly.
+    int want_refusals = g_expect_refusals;
+#ifndef RUNNER_GPU_METAL
+    want_refusals = 0;   // no load-time twin admission off Metal
+#endif
+    printf("  twin refusals       : %d (load probes; 0 off Metal; expected %d)\n",
+           gpu_twin_refusals(), want_refusals);
+    ck(gpu_twin_refusals() == want_refusals,
+       "twin matvecs refused at load on this device differ from the expected count (stderr names each twin and shape)");
+    if (g_dump && cfgs[2].available && cfgs[2].logits) {
+        FILE *df = fopen(g_dump, "wb");
+        size_t nf = (size_t)g_rows * (size_t)n_vocab;
+        ck(df && fwrite(cfgs[2].logits, sizeof(float), nf, df) == nf, "--dump: the fast arm's logits were written");
+        if (df) fclose(df);
+    }
 
     config *ref = &cfgs[0], *ctrl = &cfgs[1], *fast = &cfgs[2];
 
