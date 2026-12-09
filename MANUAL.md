@@ -1558,6 +1558,11 @@ merely dense matvec/matmul support.
   - the router selects its 8 experts on the float32 softmax probabilities (the publisher's own domain), with a tie
     going to the lower expert index.
   - A tie exactly at a cut is rare (two in 39,410 group cuts of one 5,992-token text) and is where the two can part.
+- **The scores' arithmetic.** A group's score is computed in one fixed order on every build: each head's dot product
+  by the canonical kernels' eight-lane tree with fused multiply-adds, the heads summed in order, then a division by
+  the square root of the width. It lives in one strict function (`src/qsa_score.c`, built with fast math and
+  contraction off), so the same queries and keys select the same groups on a native, release or T3 build. The
+  queries and keys themselves come from the rest of the forward, whose last bits can still differ between builds.
 - **The DeltaNet output gate.** Runner gates the DeltaNet's normed output with sigmoid on this architecture, as the
   Qwen4 config states (`output_gate_type: sigmoid`). A GGUF has no key that says which gate its checkpoint used, so a
   checkpoint trained with another gate would load and run wrongly with nothing in the file to catch it. Read the gate

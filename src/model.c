@@ -20,6 +20,7 @@
 #include "pmath.h"
 #include "softmax.h"   // softmax, softmax_sink: one copy, tests/test_pmath_callers.c reads it too
 #include "pm_order.h"   // PM_IN_ORDER: sums a portable build keeps in order (R6.86)
+#include "qsa_score.h"  // Qwen4's indexer scores and selection, a strict object (R22.11 PR 3b)
 #include <float.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -17699,24 +17700,6 @@ NUM_STAGE void attn_rope_store(model_t *m, const fwd_layer *c) {
 // census) and is where the publisher's choice and this one can part.
 typedef struct { model_t *m; const fwd_layer *c; int slot; } qsa_job;
 
-// The k-th largest of a[0, n) (k from 1), reordering a: a quickselect.
-static float qsa_kth_largest(float *a, int n, int k) {
-    int lo = 0, hi = n - 1, want = k - 1;
-    while (lo < hi) {
-        float piv = a[lo + (hi - lo) / 2];
-        int i = lo, j = hi;
-        while (i <= j) {
-            while (a[i] > piv) i++;
-            while (a[j] < piv) j--;
-            if (i <= j) { float t = a[i]; a[i] = a[j]; a[j] = t; i++; j--; }
-        }
-        if (want <= j) hi = j;
-        else if (want >= i) lo = i;
-        else return a[want];
-    }
-    return a[want];
-}
-
 // Rows [b0, b1): each sparse row's scores, its selection (qsa_keep) and the
 // gap at its cut (qsa_gap); a dense row is marked so (qsa_masked 0).
 static void qsa_select_rows(void *ctx, int b0, int b1) {
@@ -17725,38 +17708,14 @@ static void qsa_select_rows(void *ctx, int b0, int b1) {
     const int H = m->qwen4_index_heads, D = m->qwen4_index_dim, R = m->qsa_ratio;
     const int gb = m->qsa_budget / R, G = m->qsa_groups;
     const float *keys = m->qsa_kgrp + (size_t)qj->slot * (size_t)G * (size_t)D;
-    const float root = sqrtf((float)D);
     for (int b = b0; b < b1; b++) {
         int p = qj->c->pos + b, cg = (p + 1) / R;
         m->qsa_masked[b] = cg > gb;
         if (cg <= gb) continue;
-        const float *q = m->qsa_q + (size_t)b * (size_t)(H * D);
-        float *sc = m->qsa_score + (size_t)b * 2 * (size_t)G, *work = sc + G;
-        uint8_t *keep = m->qsa_keep + (size_t)b * (size_t)G;
-        for (int g = 0; g < cg; g++) {
-            const float *k = keys + (size_t)g * (size_t)D;
-            float acc = 0;
-            for (int h = 0; h < H; h++) {
-                const float *qh = q + (size_t)h * (size_t)D;
-                float d = 0;
-                for (int i = 0; i < D; i++) d += qh[i] * k[i];
-                acc += d > 0 ? d : 0;
-            }
-            sc[g] = acc / root;
-        }
-        memcpy(work, sc, sizeof(float) * (size_t)cg);
-        float cut = qsa_kth_largest(work, cg, gb);
-        int above = 0;
-        for (int g = 0; g < cg; g++) above += sc[g] > cut;
-        int at_cut = gb - above;   // groups equal to the cut that are kept: the lowest
-        float dropped = -FLT_MAX;
-        for (int g = 0; g < cg; g++) {
-            bool k = sc[g] > cut;
-            if (!k && sc[g] == cut && at_cut > 0) { k = true; at_cut--; }
-            keep[g] = k;
-            if (!k && sc[g] > dropped) dropped = sc[g];
-        }
-        m->qsa_gap[b] = cut - dropped;
+        float *sc = m->qsa_score + (size_t)b * 2 * (size_t)G;
+        // the canonical scores and selection (R22.11 PR 3b): one copy, a strict object, the same bits on every build
+        m->qsa_gap[b] = qsa_select_row(m->qsa_q + (size_t)b * (size_t)(H * D), keys, H, D, cg, gb,
+                                       sc, sc + G, m->qsa_keep + (size_t)b * (size_t)G);
     }
 }
 

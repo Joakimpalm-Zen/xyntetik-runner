@@ -56,7 +56,7 @@ SOURCE_RULES = [
     ("execution", {"cuda", "metal", "gpu", "gpu_none", "engine", "scheduler", "quants",
                    "quants_iq_grids", "tpool", "act", "dn_eps", "fp16", "fpclass", "fpenv",
                    "iq_decode", "kernel_args", "kq_stage", "metal_admission", "nvfp4_segt", "pmath",
-                   "pm_order", "softmax", "upload_report", "gpu_tables", "train_args",
+                   "pm_order", "softmax", "upload_report", "gpu_tables", "train_args", "qsa_score",
                    "inkling2", "inkling2_bwd", "inkling2_gguf", "inkling2_ecache", "inkling2_model"}),
     ("runtime", {"server", "server_int", "http", "api", "api_anthropic", "api_responses",
                  "schema", "schema_int", "schema_tools", "jsre", "jsonmode", "sample", "template",
