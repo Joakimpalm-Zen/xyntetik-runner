@@ -4511,9 +4511,9 @@ static void cuda_release_host_weights(model_t *m) {
 static bool kv_gather_init(gpu_t *g, model_t *m);
 
 // R22.11 PR 3a: the backend's answer to "would you take this model", from the admission gpu_init itself makes
-// (cuda_admit, every refusal that needs no driver), asked quietly and loading no driver
-bool gpu_takes(const model_t *m) {
-    admit_quiet = true;
+// (cuda_admit, every refusal that needs no driver), loading no driver; quiet unless `say`
+bool gpu_takes(const model_t *m, bool say) {
+    admit_quiet = !say;
     bool ok = cuda_admit((model_t *)m);   // it only reads the model: it writes no field
     admit_quiet = false;
     return ok;

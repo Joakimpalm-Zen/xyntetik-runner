@@ -675,6 +675,9 @@ typedef struct {
     // rewind and a re-feed rewrite them as they rewrite the cache.
     bool   qsa;
     int    qsa_ratio, qsa_budget, qsa_n_slots, qsa_groups;  // qsa_groups: n_ctx / ratio + 1
+    // the context was held to qsa_budget for a device route (runtime_context); if the device then does not
+    // start, model_alloc_runtime decides the context again for the CPU route (R22.11 PR 3a)
+    bool   qsa_device_held;
     int   *qsa_slot;                         // [n_layer]
     float *qsa_kraw, *qsa_kgrp;              // [slots][n_ctx][dim], [slots][qsa_groups][dim]
     float *qsa_q, *qsa_k;                    // scratch [B][heads * dim], [B][dim]

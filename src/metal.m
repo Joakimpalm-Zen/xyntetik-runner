@@ -3096,10 +3096,10 @@ static void metal_publish(model_t *m, gpu_t *g, id<MTLDevice> dev, int gpu_K,
 }
 
 // R22.11 PR 3a: the backend's answer to "would you take this model", from the admission gpu_init itself makes
-// (metal_admit, every refusal that needs no device), asked quietly and opening no device
-bool gpu_takes(const model_t *m) {
+// (metal_admit, every refusal that needs no device), opening no device; quiet unless `say`
+bool gpu_takes(const model_t *m, bool say) {
     @autoreleasepool {
-    admit_quiet = true;
+    admit_quiet = !say;
     bool ok = metal_admit((model_t *)m);   // it only reads the model: it writes no field
     admit_quiet = false;
     return ok;

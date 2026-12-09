@@ -192,8 +192,24 @@ def test_a_backend_that_declines_the_model_leaves_the_cpu_cap(runner_bin, sparse
         seams["RUNNER_TEST_GPU_DECLINE"] = 1
     rc, out, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "64", **seams)
     assert rc == 0 and out and "--gpu off admits more" not in err, err[-400:]
-    if BACKEND_TAKES_QWEN4:
-        assert err.count("declined by RUNNER_TEST_GPU_DECLINE") <= 1, err[-400:]   # the early ask is quiet
+    # the reason prints EXACTLY once (the route's ask is quiet, the start's is aloud: a flag left set would
+    # silence it, one never set would print it twice), and a declined model opens no device: no backend or
+    # driver line beside it
+    gpu_lines = [l for l in err.splitlines() if l.startswith("gpu:")]
+    reason = "declined by RUNNER_TEST_GPU_DECLINE" if BACKEND_TAKES_QWEN4 else "is not on the metal backend yet"
+    assert len(gpu_lines) == 1 and reason in gpu_lines[0], gpu_lines
+
+
+@pytest.mark.skipif(not BACKEND_TAKES_QWEN4, reason="a Metal build declines qwen4exp: no device start to fail")
+def test_a_device_start_that_fails_leaves_the_cpu_cap(runner_bin, sparse):
+    """R22.11 PR 3a: the backend takes the model, so the context is held for the device route, and then the
+    device does not start (the seam stands in for a device, and none is visible). The CPU run that follows
+    decides its context again as a --gpu off load does: the CPU's cap, not the device's hold of top_k (8 tokens
+    on this toy), so a prompt longer than the hold runs."""
+    rc, out, err = run(runner_bin, sparse, "-p", TEXT, "-n", "2", CUDA_VISIBLE_DEVICES="",
+                       RUNNER_TEST_QWEN4_DEVICE_ROUTE=1, RUNNER_ALLOW_UNVERIFIED_QWEN4=1)
+    assert rc == 0 and out, err[-600:]
+    assert err.count("the device did not start; the context is decided again for the CPU route") == 1, err[-600:]
 
 
 def test_a_checked_geometry_loads_on_the_cpu_route_unasked(runner_bin, sparse):

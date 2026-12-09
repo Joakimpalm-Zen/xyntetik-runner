@@ -2097,6 +2097,7 @@ static void model_vram_commit(model_t *m, size_t before) {
 static bool model_load_inner(model_t *m, const char *path, const model_params *p);
 static bool model_bind_weights(model_t *m, const char *path, const model_params *p);
 static bool model_alloc_runtime(model_t *m, const model_params *p);
+static void runtime_free(model_t *m);
 static bool model_mtp_bind(model_t *m, gguf_file *g);
 static bool model_clef_bind(model_t *m, gguf_file *g, const char *arch);
 
@@ -7088,7 +7089,7 @@ static const char *model_gpu_decline_why(const model_t *m, char *buf, size_t n) 
 // gets. Quiet: gpu_init and runtime_gpu_admit print the reason when the load reaches them.
 static bool model_device_admits(const model_t *m) {
     char why[sizeof m->route_fallback];
-    return !model_gpu_decline_why(m, why, sizeof why) && gpu_takes(m);
+    return !model_gpu_decline_why(m, why, sizeof why) && gpu_takes(m, false);
 }
 
 // R22.11: whether a load could put Qwen4's attention on a device, which has
@@ -7197,6 +7198,7 @@ static bool runtime_context(model_t *m, const model_params *p) {
     int chosen = n_ctx;
     // QSA has no device path yet: with a GPU route possible, top_k holds
     bool dev = m->qsa && qsa_device_route_for(m, p->gpu_mode);
+    m->qsa_device_held = dev;   // model_alloc_runtime decides again if the device then does not start
     int cap = dev ? m->qsa_budget : m->ctx_cap;
     int qsa_cpu = !m->qsa ? 0 : dev ? -1 : 1;
     if (!model_ctx_admit(cap, m->arch, p->n_ctx, &n_ctx, why, sizeof why, qsa_cpu)) {
@@ -7741,6 +7743,10 @@ static bool runtime_gpu_admit(model_t *m, const model_params *p, size_t kv_claim
     // head_why is the size of the route record's field it is copied into
     // below: the reason is about 120 bytes, and a larger buffer here is a
     // truncation GCC refuses to compile (-Werror=format-truncation)
+    // R22.11 PR 3a: for the files whose route asked the backend (model_device_admits), its admission again
+    // first, aloud (the function gpu_init calls, which prints only a refusal): a model it declines runs on the
+    // CPU with its one reason printed, and no driver is loaded for it
+    if ((m->qsa || m->qwen4_text_export) && !gpu_takes(m, true)) return true;
     char gname[128], head_why[sizeof m->route_fallback];
     const char *cpu_why = NULL;
     if (gpu_available(gname, sizeof(gname)))
@@ -7903,6 +7909,19 @@ static bool model_alloc_runtime(model_t *m, const model_params *p) {
     // layout but the shared one, whose single table is the whole cache
     size_t kv_claim = model_kv_v_shared(m) ? k_bytes : kv_bytes * 2;
     if (p->gpu_mode == GPU_AUTO && !runtime_gpu_admit(m, p, kv_claim)) return false;
+    // R22.11 PR 3a: a context held for the device route whose device then did not start (its start failed after
+    // the backend admitted the model) runs on the CPU: it is decided again as a --gpu off load decides it, so the
+    // CPU run has the CPU's cap and not the device's hold. The runtime is released and made again; the VRAM claim
+    // of the start that failed goes with it.
+    if (m->qsa_device_held && !m->gpu) {
+        fprintf(stderr, "gpu: the device did not start; the context is decided again for the CPU route\n");
+        vram_release(m->vram);
+        m->vram = NULL;
+        runtime_free(m);
+        model_params cpu = *p;
+        cpu.gpu_mode = GPU_OFF;
+        return model_alloc_runtime(m, &cpu);
+    }
 
     if (p->verbose) runtime_report(m, kv_bytes, k_bytes);
     return true;
