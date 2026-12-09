@@ -129,6 +129,8 @@ static struct {
     // absent, they stay pageable
     CUresult (*MemHostRegister)(void *, size_t, unsigned);
     CUresult (*MemHostUnregister)(void *);
+    // optional (R6.161.1): the KV tap's mapped host buffer, a test seam
+    CUresult (*MemHostGetDevicePointer)(CUdeviceptr *, void *, unsigned);
     // optional: CUDA graphs for the single-token decode path (Experiment A).
     // Not required for the backend to function — see cu_graphs_ok().
     CUresult (*StreamCreate)(CUstream *, unsigned);
@@ -248,6 +250,7 @@ static bool cu_load_now(void) {
     cu.MemFreeHost       = dl_sym(cu.lib, "cuMemFreeHost");
     cu.MemHostRegister   = sym2("cuMemHostRegister");
     cu.MemHostUnregister = dl_sym(cu.lib, "cuMemHostUnregister");
+    cu.MemHostGetDevicePointer = sym2("cuMemHostGetDevicePointer");
     // optional graph entry points — absence just disables the graph path
     cu.StreamCreate       = dl_sym(cu.lib, "cuStreamCreate");
     cu.StreamDestroy      = sym2("cuStreamDestroy");
@@ -652,6 +655,10 @@ enum { SPLITK_PARTIALS = 65536 };   // floats: n_out * splits of one split-K GEM
 typedef struct {
     gpu_weights *sw;                    // shared weights, refcounted
     CUdeviceptr kc, vc;
+    // R6.161.1 test seam: model_kv_tap's buffer, registered and mapped so the
+    // store kernel writes the floats it quantises straight into it (0: off)
+    CUdeviceptr tapdev;
+    void       *tap_host;
     CUdeviceptr x, xb, xb2, q, kt, vt, hb, hb2, att, attn_part, logits;
     // a speculative verify round (model_forward_verify) runs its tile in the
     // one-token decode arithmetic per row (exact_rows); its decode attention
@@ -4548,6 +4555,20 @@ bool gpu_init(model_t *m) {
         goto fail;
     cuda_plan_graphs(m, g);
     if (!cuda_alloc_host_staging(m, g)) goto fail;
+    if (m->kv_tap && m->kv_tap->buf) {
+        size_t tb = (size_t)m->n_layer * (size_t)m->kv_tap->n_pos * 2u * (size_t)m->kv_tap->stride * sizeof(float);
+        enum { HOSTREGISTER_DEVICEMAP = 0x02 };
+        if (!cu.MemHostRegister || !cu.MemHostGetDevicePointer ||
+            cu.MemHostRegister(m->kv_tap->buf, tb, HOSTREGISTER_DEVICEMAP) != 0) {
+            fprintf(stderr, "gpu: the KV tap buffer (a test seam) could not be mapped\n");
+            goto fail;
+        }
+        g->tap_host = m->kv_tap->buf;
+        if (cu.MemHostGetDevicePointer(&g->tapdev, m->kv_tap->buf, 0) != 0) {
+            fprintf(stderr, "gpu: the KV tap buffer (a test seam) has no device address\n");
+            goto fail;
+        }
+    }
     cuda_report_init(m, g, D.act_bytes);
 
     vram_probe("after instance buffers");
@@ -5693,6 +5714,7 @@ static void gpu_ctx_free(model_t *m, gpu_t *g) {
         if (g->graph[i] && cu.GraphDestroy) cu.GraphDestroy(g->graph[i]);
     }
     if (g->stream && cu.StreamDestroy) cu.StreamDestroy(g->stream);
+    if (g->tap_host && cu.MemHostUnregister) cu.MemHostUnregister(g->tap_host);
     CUdeviceptr bufs[] = { g->kc, g->vc == g->kc ? 0 : g->vc, g->x, g->xb, g->xb2,
                            g->q, g->kt, g->vt, g->hb, g->hb2, g->att,
                            g->attn_part, g->logits, g->xsc, g->xh, g->pos_dev, g->q8x_q, g->q8x_d,
@@ -8298,8 +8320,11 @@ static bool tile_kv_store(gpu_t *g, model_t *m, int l, int tn, int hd,
         // the rotated K row over itself, the same bytes in the same thread,
         // where vt's unrotated copy would overwrite k_pe
         CUdeviceptr *vsrc = model_kv_v_shared(m) ? &g->kt : &g->vt;
+        // R6.161.1: the tap (a test seam, off unless a harness set it)
+        int tnp = g->tapdev ? m->kv_tap->n_pos : 0, tst = g->tapdev ? m->kv_tap->stride : 0;
+        uint64_t tbase = g->tapdev ? (uint64_t)l * (uint64_t)tnp * 2u * (uint64_t)tst : 0;
         void *ps[] = { &g->kt, vsrc, &g->kc, &g->vc, &kv_dim, &l_off,
-                       &g->pos_dev, &q8, &kring, &v_off, &vq8 };
+                       &g->pos_dev, &q8, &kring, &v_off, &vq8, &g->tapdev, &tnp, &tst, &tbase };
         ok = ok && launch(g, g->sw->f_store, (units + 63) / 64, tn, 1, 64, ps);
     }
     return ok;

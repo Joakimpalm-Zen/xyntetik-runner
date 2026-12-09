@@ -3159,6 +3159,7 @@ bool model_load(model_t *m, const char *path, const model_params *p) {
     // load owns it, so no caller can run a model on a table of zeros
     f16_init();
     if (!path || !p) return false;
+    m->kv_tap = p->kv_tap;   // R6.161.1 test seam, NULL unless a harness set it
     if (!model_load_inner(m, path, p) ||
         (p->lora_path && !model_lora_load(m, p->lora_path, p->lora_scale))) {
         model_free(m);
@@ -17639,15 +17640,22 @@ NUM_STAGE void attn_rope_store(model_t *m, const fwd_layer *c) {
         int kk = model_kv_kind_k(m), vk = model_kv_kind_v(m);
         const float *ksrc = m->k_tmp + (size_t)b * kv_dim;
         const float *vsrc = m->v_tmp + (size_t)b * kv_dim;
+        if (m->kv_tap && pos + b < m->kv_tap->n_pos) {   // R6.161.1: the floats the quantiser reads
+            float *t = m->kv_tap->buf + (((size_t)l * m->kv_tap->n_pos + (size_t)(pos + b)) * 2) * m->kv_tap->stride;
+            memcpy(t, ksrc, sizeof(float) * (size_t)kv_dim);
+            memcpy(t + m->kv_tap->stride, model_kv_v_shared(m) ? ksrc : vsrc, sizeof(float) * (size_t)kv_dim);
+        }
         if (kk == 3)      memcpy(kc, ksrc, sizeof(float) * (size_t)kv_dim);
         else if (kk == 2) fp4_quant_row(ksrc, kc, kv_dim);
         else if (kk == 1) q8_quant_row(ksrc, kc, kv_dim);
         else for (int i = 0; i < kv_dim; i++) ((f16_t *)kc)[i] = f32_to_f16(ksrc[i]);
+        if (m->kv_tap && m->kv_tap->hook) m->kv_tap->hook(m->kv_tap->ctx, l, pos + b, 0, kc, ksrc, kv_dim);
         if (model_kv_v_shared(m)) continue;   // V is the row K's store just wrote
         if (vk == 3)      memcpy(vc, vsrc, sizeof(float) * (size_t)kv_dim);
         else if (vk == 2) fp4_quant_row(vsrc, vc, kv_dim);
         else if (vk == 1) q8_quant_row(vsrc, vc, kv_dim);
         else for (int i = 0; i < kv_dim; i++) ((f16_t *)vc)[i] = f32_to_f16(vsrc[i]);
+        if (m->kv_tap && m->kv_tap->hook) m->kv_tap->hook(m->kv_tap->ctx, l, pos + b, 1, vc, vsrc, kv_dim);
     }
     if (dbg && owns_kv) {
         dbg_stat("q-post-rope", l, m->q + (size_t)(n - 1) * q_dim, q_dim);

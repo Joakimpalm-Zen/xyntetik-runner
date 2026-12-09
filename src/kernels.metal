@@ -3067,9 +3067,11 @@ static inline void kv_store_row(device uchar *cache, device const float *src,
         device const float *x = src + i * 16;
         float amax = 0;
         for (int j = 0; j < 16; j++) amax = max(amax, fabs(x[j]));
-        uint sc = kv_ue4m3_ceil(amax / 6.0f);
+        // precise::divide: the library builds under fast math, whose divide
+        // is not correctly rounded, and the CPU's encoder is (R6.161.1)
+        uint sc = kv_ue4m3_ceil(precise::divide(amax, 6.0f));
         float d = kv_ue4m3_f(sc);
-        float id = d > 0 ? 1.0f / d : 0.0f;
+        float id = d > 0 ? precise::divide(1.0f, d) : 0.0f;
         blk[0] = (uchar)sc;
         for (int j = 0; j < 8; j++)
             blk[1 + j] = (uchar)(kv_e2m1_code(x[j] * id) |
@@ -3081,8 +3083,11 @@ static inline void kv_store_row(device uchar *cache, device const float *src,
         device const float *x = src + i * 32;
         float amax = 0;
         for (int j = 0; j < 32; j++) amax = max(amax, fabs(x[j]));
-        float d = amax / 127.0f;
-        float id = d > 0 ? 1.0f / d : 0.0f;
+        // precise::divide (R6.161.1): fast math's 1 / d was 2 ulp off on an
+        // Apple GPU, so x * id fell just short of a k + 0.5 tie and the code
+        // rounded toward zero where q8_quant_row rounds away
+        float d = precise::divide(amax, 127.0f);
+        float id = d > 0 ? precise::divide(1.0f, d) : 0.0f;
         *dptr = (half)d;
         for (int j = 0; j < 32; j++) q[j] = (char)round(x[j] * id);
     } else {
@@ -3151,8 +3156,12 @@ static inline float2 kv_pair(device const uchar *row, int i2, int q8) {
 // pos + c, modulo kv_rows when a ring is active (0 = flat absolute rows).
 // q8 / off / row_b describe the K cache, vq8 / voff / vrow_b the V cache:
 // the two differ under --kv k8v4 (K q8_0, V fp4).
+// tap (R6.161.1, a test seam, 0 in every real run): also copy the floats a
+// store reads into tap at tap_base + position * 2 * tap_stride (K), + tap_stride
+// (V), for positions below tap_npos. It writes the tap and changes nothing else.
 struct store_args { int kv_dim, q8, stride, pos, kv_rows; ulong off, row_b;
-                    int vq8; ulong voff, vrow_b; };
+                    int vq8; ulong voff, vrow_b;
+                    int tap, tap_stride, tap_npos, tap_pad; ulong tap_base; };
 
 static inline int kv_units(int kv_dim, int q8) {
     return q8 == 2 ? kv_dim / 16 : q8 ? kv_dim / 32 : kv_dim;
@@ -3163,10 +3172,18 @@ kernel void k_store_kv(device const float *k_all [[buffer(0)]],
                        device uchar       *kc [[buffer(2)]],
                        device uchar       *vc [[buffer(3)]],
                        constant store_args &a [[buffer(4)]],
+                       device float       *tap [[buffer(5)]],
                        uint2 gid [[thread_position_in_grid]]) {
     int nk = kv_units(a.kv_dim, a.q8), nv = kv_units(a.kv_dim, a.vq8);
     uint i = gid.x, col = gid.y;
     int p = a.pos + (int)col;
+    if (a.tap && p < a.tap_npos) {   // R6.161.1: the floats this unit's store reads
+        device float *t = tap + a.tap_base + (ulong)p * 2 * (ulong)a.tap_stride;
+        int wk = a.q8 == 2 ? 16 : a.q8 ? 32 : 1, wv = a.vq8 == 2 ? 16 : a.vq8 ? 32 : 1;
+        device const float *ks = k_all + (ulong)col * a.stride, *vs = v_all + (ulong)col * a.stride;
+        if ((int)i < nk) for (int j = 0; j < wk; j++) t[i * wk + j] = ks[i * wk + j];
+        if ((int)i < nv) for (int j = 0; j < wv; j++) t[a.tap_stride + i * wv + j] = vs[i * wv + j];
+    }
     if (a.kv_rows > 0) p %= a.kv_rows;
     if ((int)i < nk)
         kv_store_row(kc + a.off + (ulong)p * a.row_b, k_all + (ulong)col * a.stride, a.q8, i);
@@ -3196,6 +3213,7 @@ struct rope_store_args {
     float mscale;
     int   q_off_e, k_off_e, v_off_e;   // element offsets into the stage bufs
     ulong kc_off, vc_off;              // byte offsets of this row in the cache
+    int   tap, tap_stride, tap_npos, tap_pad; ulong tap_base;   // as store_args (R6.161.1)
 };
 
 kernel void k_rope_store(device float        *q    [[buffer(0)]],
@@ -3205,6 +3223,7 @@ kernel void k_rope_store(device float        *q    [[buffer(0)]],
                          device uchar        *vc   [[buffer(4)]],
                          device const float  *fr   [[buffer(5)]],
                          constant rope_store_args &a [[buffer(6)]],
+                         device float        *tap  [[buffer(7)]],
                          uint t [[thread_position_in_grid]]) {
     int hd = a.head_dim, hf = a.half_dim;
     int rd = 2 * hf;                         // roped dims per head
@@ -3214,6 +3233,9 @@ kernel void k_rope_store(device float        *q    [[buffer(0)]],
     int kv_dim  = a.n_kv * hd;
     device half *kh = (device half *)(kc + a.kc_off);
     device half *vh = (device half *)(vc + a.vc_off);
+    // R6.161.1: the floats each f16 store below reads, when the tap is on
+    bool tapping = a.tap && a.pos < a.tap_npos;
+    device float *tk = tap + a.tap_base + (ulong)a.pos * 2 * (ulong)a.tap_stride, *tv = tk + a.tap_stride;
     int i = (int)t;
     if (i < q_pairs) {
         int h = i / hf, j = i % hf;
@@ -3238,6 +3260,7 @@ kernel void k_rope_store(device float        *q    [[buffer(0)]],
         p[i1] = y.y;
         kh[h * hd + i0] = (half)y.x;
         kh[h * hd + i1] = (half)y.y;
+        if (tapping) { tk[h * hd + i0] = y.x; tk[h * hd + i1] = y.y; }
         return;
     }
     i -= k_pairs;
@@ -3245,13 +3268,17 @@ kernel void k_rope_store(device float        *q    [[buffer(0)]],
         int per = hd - rd;
         int h = i / per, j = rd + i % per;
         kh[h * hd + j] = (half)kt[a.k_off_e + h * hd + j];
+        if (tapping) tk[h * hd + j] = kt[a.k_off_e + h * hd + j];
         return;
     }
     i -= k_tail;
     if (2 * i < kv_dim) {
         vh[2 * i]     = (half)vt[a.v_off_e + 2 * i];
-        if (2 * i + 1 < kv_dim)
+        if (tapping) tv[2 * i] = vt[a.v_off_e + 2 * i];
+        if (2 * i + 1 < kv_dim) {
             vh[2 * i + 1] = (half)vt[a.v_off_e + 2 * i + 1];
+            if (tapping) tv[2 * i + 1] = vt[a.v_off_e + 2 * i + 1];
+        }
     }
 }
 

@@ -1253,7 +1253,7 @@ $(TEST_UPLOAD_REPORT): tests/test_upload_report.c src/upload_report.h
 # fixed piece of real text rather than synthetic token ids
 TEST_KV_TOL_SRC = tests/test_kv_tol.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
                   $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(OBJDIR)/vramreg.o $(GPU_OBJ)
-$(TEST_KV_TOL): $(TEST_KV_TOL_SRC) $(HDR)
+$(TEST_KV_TOL): $(TEST_KV_TOL_SRC) $(HDR) tests/kv_straddle.h
 	$(CC) $(CFLAGS) -I src $(TEST_KV_TOL_SRC) -o $@ $(LDFLAGS)
 
 # R6.41: a prompt's layer-0 KV rows are a batch-1 prefill's on CUDA's scalar route
@@ -1814,7 +1814,7 @@ test-cuda-moe-limb: $(TEST_CUDA_MOE_LIMB)
 TEST_GPU_ID_SRC = tests/test_gpu_identity.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
                   $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(OBJDIR)/vramreg.o $(GPU_OBJ) \
                   $(FINITE_CHECK_OBJ)
-$(TEST_GPU_ID): $(TEST_GPU_ID_SRC) $(HDR) tests/finite_check.h
+$(TEST_GPU_ID): $(TEST_GPU_ID_SRC) $(HDR) tests/finite_check.h tests/kv_straddle.h
 	$(CC) $(CFLAGS) -I src -I tests $(TEST_GPU_ID_SRC) -o $@ $(LDFLAGS)
 
 # GPU-matvec vs GPU-grouped-MMA on the house fidelity columns (the routing
@@ -3521,19 +3521,20 @@ test-cuda-hybrids: runner $(TEST_GPU_ID) test-ornith.gguf
 # prefill_pass, so at MV_SMALL_BATCH (8) columns or more its products take the
 # f32 tile, and below it the native dot.
 # On these toys a compact cache turns any reassociation of the K and V products
-# into a whole code step, and the CPU's two paths are not consistent with each
-# other there: h32's q8 rows move the CPU's own logits by 6.25e-5 of range
-# between batch 32 and 7, and gqa's fp4 rows by 3.19e-5, where the device is
-# byte-identical at every width. So those two arms hold the house's bound for a
-# compact cache, 1e-3; the others, where no step flips, hold 1e-5.
+# into a whole code step: h32's q8 rows moved the CPU's own logits by 6.25e-5 of
+# range between batch 32 and 7, and gqa's fp4 rows by 3.19e-5, so from 11-24
+# those two arms held 1e-3. Since R6.161.1 the device is judged against a CPU
+# replay that takes the device's code at each rounding straddle (the harness's
+# straddle stage, tests/kv_straddle.h), so a code step that is a straddle no
+# longer reaches the logits, and every arm holds 1e-5.
 # Skips itself on a box whose --caps report no CUDA device.
 OLMO2_ID_RUN = > test-cuda-olmo2.out 2>&1 || { cat test-cuda-olmo2.out; echo "test-cuda-olmo2: $$f ($$what) FAILED"; exit 1; }; \
 	  if grep -q 'skipped\|cpu,\|keeping f16' test-cuda-olmo2.out; then cat test-cuda-olmo2.out; \
 	    echo "test-cuda-olmo2: $$f ($$what) did not run on the device, or not with its KV cache"; exit 1; fi; \
 	  echo "$$f ($$what): $$(tail -1 test-cuda-olmo2.out)"
 # file:cache:bound, the compact KV caches' arms
-OLMO2_KV_ARMS = h32:q8:1e-3 h32:k8v4:1e-5 h32-gqa:q8:1e-5 h32-gqa:k8v4:1e-5 h32-gqa:fp4:1e-5 \
-                gqa:fp4:1e-3 olmo3:fp4:1e-5
+OLMO2_KV_ARMS = h32:q8:1e-5 h32:k8v4:1e-5 h32-gqa:q8:1e-5 h32-gqa:k8v4:1e-5 h32-gqa:fp4:1e-5 \
+                gqa:fp4:1e-5 olmo3:fp4:1e-5
 test-cuda-olmo2: runner $(TEST_GPU_ID) $(TEST_BATCH_ID) $(TEST_SPEC_ID)
 	@set -e; \
 	if ./$(RUNNER_EXE) --caps | $(PYTHON) -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if (d.get('gpu') or {}).get('backend') == 'cuda' else 1)"; then \

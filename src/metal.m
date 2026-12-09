@@ -133,6 +133,7 @@ typedef struct {
     bool          replay_tried;
     id<MTLBuffer> moe_sh, moe_shl;   // shared expert: [out | gate | up] per column, its gate logits
     id<MTLBuffer> inv_freq, inv_freq_local, out_norm, dummy;
+    id<MTLBuffer> tapbuf;   // R6.161.1 test seam: model_kv_tap's buffer, wrapped without a copy (nil: off)
     id<MTLBuffer> *ppn;                 // gemma4 E-series per-layer post_norm
     id<MTLBuffer> ple, ple_tmp;         // [n][n_layer][P] slices, [n][P] gate
     id<MTLBuffer> *attn_norm, *ffn_norm;        // per layer
@@ -184,10 +185,19 @@ static bool metal_recurrent(const model_t *m) {
     return m->qwen35 || m->granite_hybrid || m->nemotron_h || m->lfm2;
 }
 typedef struct { int kv_dim, q8, stride, pos, kv_rows; uint64_t off, row_b;
-                 int vq8; uint64_t voff, vrow_b; } store_args;
+                 int vq8; uint64_t voff, vrow_b;
+                 int tap, tap_stride, tap_npos, tap_pad; uint64_t tap_base; } store_args;
 typedef struct { int n_head, n_kv, head_dim, half_dim, pos, neox;
                  float mscale; int q_off_e, k_off_e, v_off_e;
-                 uint64_t kc_off, vc_off; } rope_store_args;
+                 uint64_t kc_off, vc_off;
+                 int tap, tap_stride, tap_npos, tap_pad; uint64_t tap_base; } rope_store_args;
+// R6.161.1: the tap fields of a store's arguments for layer l (all zero when
+// the tap is off, and the kernels then never touch buffer 5 / 7)
+#define METAL_TAP_FIELDS(G, M, L) \
+    ((G)->tapbuf && (M)->kv_tap) ? 1 : 0, \
+    ((G)->tapbuf && (M)->kv_tap) ? (M)->kv_tap->stride : 0, \
+    ((G)->tapbuf && (M)->kv_tap) ? (M)->kv_tap->n_pos : 0, 0, \
+    ((G)->tapbuf && (M)->kv_tap) ? (uint64_t)(L) * (uint64_t)(M)->kv_tap->n_pos * 2u * (uint64_t)(M)->kv_tap->stride : 0
 typedef struct { int n; float eps; } add_norm_args;
 typedef struct { int n_embd, n_head, n_kv, head_dim, half_dim, pos, neox;
                  float mscale, eps;
@@ -449,7 +459,7 @@ static void gpu_release_state(gpu_t *g, int n_layer) {
                              g->moe_hb, g->moe_hb2, g->moe_eout,
                              g->moe_colmap, g->moe_eoff, g->moe_sh, g->moe_shl,
                              g->inv_freq, g->inv_freq_local, g->out_norm,
-                             g->dummy, g->suppress, g->ple, g->ple_tmp,
+                             g->dummy, g->tapbuf, g->suppress, g->ple, g->ple_tmp,
                              g->agate, g->dn_qkv, g->dn_z, g->dn_braw,
                              g->dn_araw, g->dn_aux, g->dn_y, g->dn_conv,
                              g->dn_state };
@@ -3141,6 +3151,13 @@ bool gpu_init(model_t *m) {
     metal_twin_shape_probe(g, m);
     g->kv_layers = gpu_K;
     if (!metal_alloc_state(m, g, dev)) return false;
+    if (m->kv_tap && m->kv_tap->buf) {   // R6.161.1 test seam: the harness's buffer, page-aligned
+        size_t tb = (size_t)m->n_layer * (size_t)m->kv_tap->n_pos * 2u * (size_t)m->kv_tap->stride * sizeof(float);
+        tb = (tb + 16383) & ~(size_t)16383;
+        g->tapbuf = [dev newBufferWithBytesNoCopy:m->kv_tap->buf length:tb
+                                          options:MTLResourceStorageModeShared deallocator:nil];
+        if (!g->tapbuf) return gpu_init_fail(m, g, nil, "the KV tap buffer (a test seam) could not be wrapped");
+    }
     if (!metal_upload_constants(m, g, dev)) return false;
     metal_publish(m, g, dev, gpu_K, wlen, ws_limit);
     return true;
@@ -4947,7 +4964,7 @@ static void metal_enc_rope_store(metal_fwd *F, int l, const metal_layer_plan *P)
                           (uint64_t)model_kv_row_at(m, l, pos) * vrow_b;
         rope_store_args ra = {
             m->n_head, n_kv, hd, half, pos, m->rope_neox,
-            model_rope_mscale(m, l), 0, 0, 0, roff, roff_v };
+            model_rope_mscale(m, l), 0, 0, 0, roff, roff_v, METAL_TAP_FIELDS(g, m, l) };
         bool local = model_is_swa(m, l);
         [F->e setComputePipelineState:g->p_rope_store];
         [F->e setBuffer:g->q  offset:0 atIndex:0];
@@ -4959,6 +4976,7 @@ static void metal_enc_rope_store(metal_fwd *F, int l, const metal_layer_plan *P)
                                                   : g->inv_freq
               offset:0 atIndex:5];
         [F->e setBytes:&ra length:sizeof(ra) atIndex:6];
+        [F->e setBuffer:g->tapbuf ? g->tapbuf : g->dummy offset:0 atIndex:7];
         int threads = m->n_head * half + n_kv * half +
                       n_kv * (hd - 2 * half) + (kv_dim_l + 1) / 2;
         g_disp.rope++;
@@ -4989,13 +5007,14 @@ static void metal_enc_rope_store(metal_fwd *F, int l, const metal_layer_plan *P)
         store_args sa = { kv_dim_l, q8, kv_dim, pos,
                           model_kv_is_ring(m, l) ? m->kv_ring : 0,
                           metal_koff(g, m, l), (uint64_t)row_b,
-                          vq8, metal_voff(g, m, l), (uint64_t)vrow_b };
+                          vq8, metal_voff(g, m, l), (uint64_t)vrow_b, METAL_TAP_FIELDS(g, m, l) };
         [F->e setComputePipelineState:g->p_store];
         [F->e setBuffer:g->kt offset:0 atIndex:0];
         [F->e setBuffer:g->vt offset:0 atIndex:1];
         [F->e setBuffer:metal_kbuf(g, m, l) offset:0 atIndex:2];
         [F->e setBuffer:metal_vbuf(g, m, l) offset:0 atIndex:3];
         [F->e setBytes:&sa length:sizeof(sa) atIndex:4];
+        [F->e setBuffer:g->tapbuf ? g->tapbuf : g->dummy offset:0 atIndex:5];
         g_disp.store++;
         [F->e dispatchThreads:MTLSizeMake(kv_units, n, 1)
           threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
@@ -6180,13 +6199,14 @@ bool gpu_batch_decode(gpu_batch *b, const int *idx, const int32_t *tok,
             if (owns_kv) {
                 store_args sa = { kv_dim_l, q8, kv_dim, p, 0,
                                   metal_koff(gs, ms, l), (uint64_t)row_b,
-                                  vq8, metal_voff(gs, ms, l), (uint64_t)vrow_b };
+                                  vq8, metal_voff(gs, ms, l), (uint64_t)vrow_b, METAL_TAP_FIELDS(gs, ms, l) };
                 [e setComputePipelineState:g->p_store];
                 [e setBuffer:g->kt offset:foff((size_t)c * kv_dim) atIndex:0];
                 [e setBuffer:g->vt offset:foff((size_t)c * kv_dim) atIndex:1];
                 [e setBuffer:metal_kbuf(gs, ms, l) offset:0 atIndex:2];
                 [e setBuffer:metal_vbuf(gs, ms, l) offset:0 atIndex:3];
                 [e setBytes:&sa length:sizeof(sa) atIndex:4];
+                [e setBuffer:gs->tapbuf ? gs->tapbuf : g->dummy offset:0 atIndex:5];
                 g_disp.store++;
                 [e dispatchThreads:MTLSizeMake(kv_units, 1, 1)
                   threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];

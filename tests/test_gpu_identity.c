@@ -46,6 +46,7 @@
 #include "runner.h"
 #include "finite_check.h"
 #include "gate_gpu.h"
+#include "kv_straddle.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -148,6 +149,11 @@ static const char *TEXT =
 static bool g_fell_back;
 // set by run() when a load did not take the cache GPU_ID_KV asked for
 static bool g_kv_dropped;
+// R6.161.1: under a quantised GPU_ID_KV, run() taps the KV stores into g_cap
+// and captures the stored rows (kv_straddle.h); g_kv_force names the cache
+// for one run instead of GPU_ID_KV ("" = f16, the bound's arm)
+static kvs_capture *g_cap;
+static const char *g_kv_force;
 
 static float *run(const char *path, int gpu_mode, int *n_vocab_out,
                   bool *used_gpu, const int32_t *toks, int n_tok) {
@@ -172,7 +178,8 @@ static float *run(const char *path, int gpu_mode, int *n_vocab_out,
     // the publisher's float32 model instead (Qwen3-4B Q4_K_M, 2,000
     // positions), the device's fp4 cache reads as close as the CPU's: mean
     // KL 0.2500 against 0.2552, paired p 0.82, top-1 1315 against 1314.
-    const char *kv = getenv("GPU_ID_KV");
+    const char *kv = g_kv_force ? g_kv_force : getenv("GPU_ID_KV");
+    if (g_cap) p.kv_tap = &g_cap->tap;
     if (kv && !strcmp(kv, "q8")) p.kv_q8 = true;
     else if (kv && !strcmp(kv, "fp4")) p.kv_fp4 = true;
     else if (kv && !strcmp(kv, "k8v4")) p.kv_split = true;
@@ -230,6 +237,12 @@ static float *run(const char *path, int gpu_mode, int *n_vocab_out,
     // failure of the device route, not a skip: the Q3_K decode GEMV faulted
     // on every misaligned block this way and the comparison still read ok.
     if (loaded_on_gpu && !m.gpu) g_fell_back = true;
+    if (g_cap && !kvs_capture_take(g_cap, &m)) {
+        fprintf(stderr, "kv tap: the stored rows could not be captured\n");
+        model_free(&m);
+        free(out);
+        return NULL;
+    }
     model_free(&m);
     return out;
 }
@@ -382,6 +395,84 @@ static int self_test(void) {
     return fail;
 }
 
+// R6.161.1: a quantised cache's device arm against the CPU, at the codes.
+// A q8 or fp4 code is a rounding of a float; two backends whose floats differ
+// by an ulp put a value that sits on a rounding boundary on either side of it,
+// and every later position reads the changed cache (on olmo2 at head 32 one
+// element at 98.499992 against 98.500000 moved an Apple GPU's q8 case from
+// 5.8e-08 to 3.96e-05 of range). So the CPU is run again with a store hook that takes
+// the device's block wherever the two differ by a STRADDLE (kv_straddle.h's
+// rules), fails on any other difference, and the logits limit is then taken
+// against that replay. The direct CPU-device figure is printed beside it.
+// cc and cd: the CPU and device arms' captures, taken in their runs.
+static int kv_straddle_stage(const char *path, const int32_t *toks, int n_tok, int nv,
+                             const kvs_capture *cc, const kvs_capture *cd, float **replay) {
+    // the bound: 4x the f16 arm's largest pre-quantisation difference, same tap
+    kvs_capture f[2];
+    int fail = 0;
+    for (int a = 0; a < 2; a++) {
+        int nvx = 0;
+        bool ux = false;
+        kvs_capture_init(&f[a], cc->n_layer, cc->n_pos, cc->tap.stride);
+        g_cap = &f[a];
+        g_kv_force = "";
+        float *o = run(path, a ? GPU_AUTO : GPU_OFF, &nvx, &ux, toks, n_tok);
+        g_cap = NULL;
+        g_kv_force = NULL;
+        if (!o) fail = 1;
+        free(o);
+    }
+    if (fail) {
+        printf("FAIL: the f16 arm the straddle bound is taken from did not run\n");
+        kvs_capture_free(&f[0]);
+        kvs_capture_free(&f[1]);
+        return 1;
+    }
+    double f16max = kvs_max_au(&f[0], &f[1], cd->kind_k, cd->kind_v), bound = 4 * f16max;
+    kvs_capture_free(&f[0]);
+    kvs_capture_free(&f[1]);
+    printf("  kv straddles : the f16 arm's largest pre-quantisation difference %.3g ulps of the block amax, "
+           "bound %.3g\n", f16max, bound);
+
+    // direct: each side's codes against its own floats (rule 1) gates; the rest is printed
+    kvs_stats d;
+    kvs_init(&d);
+    kvs_compare(&d, cc, cd, bound, false);
+    kvs_report(&d, "direct", bound);
+    if (d.rule1_cpu || d.rule1_dev) {
+        printf("FAIL: a side's stored codes are not the CPU quantiser's on that side's own floats (CPU %ld, "
+               "device %ld blocks)\n", d.rule1_cpu, d.rule1_dev);
+        fail = 1;
+    }
+
+    // the live replay
+    kvs_replay rp;
+    memset(&rp, 0, sizeof rp);
+    kvs_init(&rp.st);
+    rp.dev = cd;
+    rp.bound = bound;
+    kvs_capture cr;
+    kvs_capture_init(&cr, cc->n_layer, cc->n_pos, cc->tap.stride);
+    cr.tap.hook = kvs_replay_hook;
+    cr.tap.ctx = &rp;
+    g_cap = &cr;
+    int nvr = 0;
+    bool ur = false;
+    *replay = run(path, GPU_OFF, &nvr, &ur, toks, n_tok);
+    g_cap = NULL;
+    kvs_capture_free(&cr);
+    if (!*replay || nvr != nv) {
+        printf("FAIL: the straddle replay did not run\n");
+        return 1;
+    }
+    if (!kvs_report(&rp.st, "replay", bound)) {
+        printf("FAIL: the device's stored codes differ from the CPU's by more than rounding straddles "
+               "(see the replay lines)\n");
+        fail = 1;
+    }
+    return fail;
+}
+
 int main(int argc, char **argv) {
     (void)gpu_dev_limit(GPU_DEV_FRAC);   // a bad GPU_ID_LIMIT stops before any run
     if (argc > 1 && strcmp(argv[1], "--self-test") == 0) return self_test();
@@ -425,11 +516,40 @@ int main(int argc, char **argv) {
 
     int nv_cpu = 0, nv_gpu = 0;
     bool cpu_used_gpu = false, gpu_used_gpu = false;
+    // R6.161.1: a quantised cache's arms are tapped (kv_straddle_stage, below)
+    const char *kvq = getenv("GPU_ID_KV");
+    bool straddles = kvq && (!strcmp(kvq, "q8") || !strcmp(kvq, "fp4") || !strcmp(kvq, "k8v4"));
+    static kvs_capture cap_cpu, cap_dev;
+    if (straddles) {
+        // the geometry the taps are sized by, from a CPU load of the file
+        model_t pr;
+        memset(&pr, 0, sizeof pr);
+        model_params pp;
+        memset(&pp, 0, sizeof pp);
+        pp.gpu_mode = GPU_OFF;
+        pp.n_ctx = n_tok + 8;
+        pp.n_batch = g_n_batch;
+        if (!model_load(&pr, path, &pp)) { printf("gpu-identity: FAILED (probe load)\n"); return 1; }
+        int stride = 0;
+        for (int l = 0; l < pr.n_layer; l++)
+            if (model_kv_dim(&pr, l) > stride) stride = model_kv_dim(&pr, l);
+        int nl = pr.n_layer;
+        model_free(&pr);
+        // the last token is never fed: n_tok - 1 positions are stored
+        if (!kvs_capture_init(&cap_cpu, nl, n_tok - 1, stride) ||
+            !kvs_capture_init(&cap_dev, nl, n_tok - 1, stride)) {
+            printf("gpu-identity: FAILED (kv tap allocation)\n");
+            return 1;
+        }
+    }
     model_moe_pin_record(true);   // a MoE file's routing, for the pinned arm
+    g_cap = straddles ? &cap_cpu : NULL;
     float *cpu = run(path, GPU_OFF, &nv_cpu, &cpu_used_gpu, toks, n_tok);
     model_moe_pin_record(false);
     if (!cpu) { printf("gpu-identity: FAILED (cpu run)\n"); return 1; }
+    g_cap = straddles ? &cap_dev : NULL;
     float *gpu = run(path, GPU_AUTO, &nv_gpu, &gpu_used_gpu, toks, n_tok);
+    g_cap = NULL;
     if (!gpu) { free(cpu); printf("gpu-identity: FAILED (gpu run)\n"); return 1; }
     if (g_kv_dropped) {
         printf("FAIL: GPU_ID_KV=%s did not engage (the load kept the f16 cache, see its kv: line): the "
@@ -466,6 +586,31 @@ int main(int argc, char **argv) {
                "gpu-identity: ok (skipped)\n");
         free(cpu); free(gpu);
         return 0;
+    }
+    if (straddles) {
+        // the direct figure, before the replay (printed, not gated)
+        double sum = 0, rsum = 0;
+        for (size_t i = 0; i < (size_t)STEPS * (size_t)nv_cpu; i++) sum += fabs((double)cpu[i] - (double)gpu[i]);
+        for (int s2 = 0; s2 < STEPS; s2++) {
+            double lo = 1e300, hi = -1e300;
+            for (int v = 0; v < nv_cpu; v++) {
+                double x = (double)cpu[(size_t)s2 * nv_cpu + v];
+                if (x <= -1e29) continue;
+                if (x < lo) lo = x;
+                if (x > hi) hi = x;
+            }
+            if (hi > lo) rsum += hi - lo;
+        }
+        double before = rsum > 0 ? (sum / ((double)STEPS * nv_cpu)) / (rsum / STEPS) : 0;
+        float *replay = NULL;
+        int rc = kv_straddle_stage(path, toks, n_tok, nv_cpu, &cap_cpu, &cap_dev, &replay);
+        kvs_capture_free(&cap_cpu);
+        kvs_capture_free(&cap_dev);
+        if (rc) { free(cpu); free(gpu); free(replay); printf("gpu-identity: FAILED\n"); return 1; }
+        printf("  before the replay: %.3g of mean range (printed, not gated); below, the device "
+               "against the CPU's replay\n", before);
+        free(cpu);
+        cpu = replay;
     }
     if (want_splitk) {
         unsigned long launched = gpu_splitk_dispatches();

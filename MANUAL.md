@@ -2344,7 +2344,7 @@ Vulkan is not implemented; AMD and Intel GPUs use the CPU path.
   16 channels, the NVFP4 block layout without a second-level scale), quantised
   after RoPE and dequantised at attention, when every layer's head dimension
   is divisible by 16. Same three backends, same auto-fit participation, same
-  fallback rule, and the stored rows are byte-identical across backends. It is
+  fallback rule, and every backend stores the same bytes for the same values. It is
   lossier than q8; the fidelity cost is per model and is measured against the
   same file's f16 cache, never assumed.
 - `--kv k8v4` is the split: K rows stay q8_0 and V rows are fp4, about 41% of
@@ -2955,6 +2955,18 @@ the context that fits; `k8v4` keeps K at q8_0 and stores only V as fp4, about 41
 because K is the side a 4-bit cache hurts (see the measured split under [Long contexts](#long-contexts)). All are
 lossy: output is not token-identical to an f16 cache, and the cost is measured per model
 with `scripts/kld-compare-raw.py` against the same file's f16 cache. f16 is the default.
+
+How the quantised formats round, the same on every backend:
+
+- **q8:** each value is divided by its block's largest magnitude over 127 (in f32, before
+  that scale is stored as f16) and rounded to the nearest integer, a tie away from zero.
+- **fp4:** the block's scale is rounded up to the next UE4M3 value; each scaled value takes
+  the nearest E2M1 level, a value halfway between two levels taking the larger magnitude.
+- **Across backends:** the CPU, CUDA and Metal store the same codes for the same values. A
+  value that lands on a rounding boundary still stores one code apart when two backends'
+  floats differ in the last bit. On one Apple GPU a q8 element reached 98.500000 where the
+  CPU had 98.499992. The device and CPU gates count such straddles and judge the device
+  against a CPU replay that takes the device's code at each one (`tests/kv_straddle.h`).
 
 `f32` keeps K and V unrounded. It is a measurement instrument, not a speed or quality
 default.
