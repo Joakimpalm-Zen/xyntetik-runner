@@ -10,6 +10,7 @@ RUNNER_QSA_REPLAY:
   - one changed group changes that row's output only, is counted, and is written by RUNNER_REPLAY_DIFFS;
   - the chunked score and the wide route select what the solo score selects;
   - the context past top_k is the CPU route's: refused where a GPU route is possible, admitted with --gpu off;
+  - the CPU route runs without the developer switch; the device route is refused without it;
   - session images refuse a model whose index lives beside its KV rows;
   - speculative decoding (an MTP head, which rewinds across group boundaries) gives the greedy output.
 The model's arithmetic against the publisher's is the fixture-scale anchor's (the R22.11 receipt), not this test's.
@@ -44,7 +45,7 @@ def sparse(tmp_path_factory):
 def run(runner_bin, model, *args, **env):
     e = {k: v for k, v in os.environ.items() if not k.startswith(("RUNNER_QSA", "RUNNER_MOE", "RUNNER_SCORE",
                                                                    "RUNNER_REPLAY"))}
-    e["RUNNER_ALLOW_UNVERIFIED_QWEN4"] = "1"
+    e.pop("RUNNER_ALLOW_UNVERIFIED_QWEN4", None)   # the CPU route needs no switch (R22.11)
     e.update({k: str(v) for k, v in env.items()})
     p = subprocess.run([str(runner_bin), "-m", str(model), *args], cwd=ROOT, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, timeout=180, env=e)
@@ -164,11 +165,20 @@ def test_wide_route_needs_the_chunked_host_score(runner_bin, sparse):
 
 
 def test_context_past_top_k_is_the_cpu_routes(runner_bin, sparse):
-    rc, _, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "64")
-    if "GPU route" in err or rc != 0:   # a build that can reach a GPU holds the context to top_k
-        assert rc != 0 and "--gpu off admits more" in err
+    # where a device route is possible (the seam stands in for a device; the switch opens that route)
+    # the context is held to top_k
+    rc, _, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "64",
+                     RUNNER_TEST_QWEN4_DEVICE_ROUTE=1, RUNNER_ALLOW_UNVERIFIED_QWEN4=1)
+    assert rc != 0 and "--gpu off admits more" in err, err[-400:]
     rc, _, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "64", "--gpu", "off")
     assert rc == 0, err[-400:]
+
+
+def test_the_cpu_route_needs_no_switch_and_the_device_route_is_refused(runner_bin, sparse):
+    rc, _, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "16", "--gpu", "off")
+    assert rc == 0 and "RUNNER_ALLOW_UNVERIFIED_QWEN4" not in err, err[-400:]
+    rc, out, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "16", RUNNER_TEST_QWEN4_DEVICE_ROUTE=1)
+    assert rc != 0 and not out and "the device route not yet; run it with --gpu off" in err, err[-400:]
 
 
 def test_session_image_refuses_a_live_index(runner_bin, sparse, tmp_path):

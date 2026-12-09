@@ -1783,11 +1783,21 @@ merely dense matvec/matmul support.
 
 #### Qwen4 (`qwen4exp` text exports)
 
+- **Routes.** The CPU route (`--gpu off`, or a machine with no device this build can use) is checked against the
+  publisher's reference and runs without any setting. The device route is not checked yet: a load that could take
+  it is refused, with a message that names `--gpu off`, until its own check against the reference.
+  `RUNNER_ALLOW_UNVERIFIED_QWEN4=1` opens it for developer tests.
 - **Sparse attention.** Every fourth block is gated attention with Qwen4's indexer. A query attends the
   top_k / 4 highest-scoring complete groups of 4 tokens (512 of them on Qwen4-35B-A3B), plus every token of its own
   incomplete group. Below that many groups it attends everything, which is why a context up to top_k is dense.
   - The indexer runs on the CPU route, admitted up to 33,215 tokens: the longest context checked against the
     publisher's reference so far. It is lifted when the paging and placement evidence for longer contexts exists.
+  - On long texts the deep layers amplify rounding differences even when every routing choice is the same, so two
+    correct runs can differ at late positions. Measured on a 32,768-token text: with the same choices imposed, two
+    implementations' deep-layer activations differed by up to a few percent late in the text, while their output
+    distributions stayed within a KL divergence of 1.3e-7 at every position. The publisher's own reference code,
+    run three times on one machine, differed between runs by a mean KL divergence of up to 2.3e-5, with the same
+    top token at 99.98% of positions.
   - Where a GPU route is possible (a device this build can use, without `--gpu off`), the context is held to top_k
     (2,048), since the device route has no indexer yet. `--gpu off` admits more.
   - Session images and the prefix cache are refused while the index lives beside the KV rows, because they carry
@@ -4129,8 +4139,9 @@ value as it reads an unknown key.
   header lacks the architecture, block count or head counts), `invalid_setting` (an environment setting the
   planner cannot use).
 - `gates[].code`: `qwen4_unverified`, with `switch` (the setting that lifts it, `RUNNER_ALLOW_UNVERIFIED_QWEN4=1`)
-  and `context_cap` (the file's cap). A gate is not a refusal: the file can fit, and the load is held until the
-  switch is set.
+  and `context_cap` (the file's cap). It appears for a Qwen4 text export where a device route is possible; the CPU
+  route (`--gpu off`) is checked and has no gate. A gate is not a refusal: the file can fit, and the load is held
+  until the switch is set.
 - `notes[].code`: `runs_on_cpu`, `available_ram_unknown`, `cpu_moe_partial` (R3.58: under `--cpu-moe N` or `auto`
   the device plan sizes a full offload), `sparse_hot_set`, `row_gathered_excluded`, `kv_ring_charged`,
   `kv_ring_cannot_form`, `kv_ring_possible` (R3.50: the cache figures are the flat cache; a load may ring the
@@ -4638,7 +4649,7 @@ switches:
 | `RUNNER_REPEAT_COUNT` | unset | `1` counts exact repeats for `/metrics`: per request one 64-bit fingerprint of the model, the rendered prompt, the sampling settings, the seed and the token cap, held in memory (at most 65,536) and never written; no content is kept. `runner_repeat_requests_exact_total` counts the requests seen before, and `runner_repeat_requests_cacheable_total` those of them that were greedy or seeded. The evidence an answer cache would need first. |
 | `RUNNER_MOE_PREFETCH` | per-machine auto | Compatibility fallback for `--moe-prefetch`; the CLI flag has precedence. `0`/`off` disables it and other non-empty values enable it. |
 | `RUNNER_ALLOW_UNKNOWN_ARCH` | unset | Admit a GGUF whose `general.architecture` this binary does not implement, running it through llama-style math. Unset, such a file is refused at load. Set, the load is attempted and a warning says the output may be silently wrong. Experimental, not a supported configuration. |
-| `RUNNER_ALLOW_UNVERIFIED_QWEN4` | unset | Set to `1` for developer tests that load Qwen4 text exports before validation against the publisher's reference. By default, inference is gated and `--info fit` provides a memory estimate. |
+| `RUNNER_ALLOW_UNVERIFIED_QWEN4` | unset | Set to `1` to open a Qwen4 text export's device route for developer tests. The CPU route (`--gpu off`, or a machine with no device this build can use) is checked against the publisher's reference and runs without it; the device route is not checked yet, so by default a load that could take it is refused, and `--info fit` reports the gate beside its memory estimate. |
 | `RUNNER_QWEN4_CTX_CAP` | 33215 | A developer switch for tests: the context a Qwen4 text export's sparse attention is admitted to on the CPU route. The default is the longest context checked against the publisher's reference so far; a result claims no context that was not run. |
 | `RUNNER_ATTN_BATCH` | on | CPU prefill attention runs a batch's rows in one thread-pool pass over (query row, head) items, instead of one pass per row. Bit-identical either way (each row and head computes in the same order); `0` restores the per-row passes, for an A/B. Measured on a 64-core Threadripper with Qwen3-0.6B Q8_0 on a shared, loaded host: the attention stage of a 588-token prefill at 16 threads took 1.3 s against 3.7 s, where the per-row passes had stopped gaining past 4 threads; end to end, interleaved 512-token rounds read 1.0x to 1.4x. |
 | `RUNNER_VRAM_PRIORITY` | `0` | Baseline for `--vram-priority`; the flag overrides it. |

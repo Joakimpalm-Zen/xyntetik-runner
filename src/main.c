@@ -1868,7 +1868,7 @@ static const char *fit_ring_note(const model_fit *f, char *msg, size_t n) {
 #define FIT_NOTE_SPARSE "the verdict uses the hot set; a sparse MoE runs usefully while the file exceeds RAM"
 #define FIT_NOTE_GATHERED "the verdict excludes the full row-gathered table; allow extra RAM for touched rows, " \
                           "scratch and other processes"
-#define FIT_NOTE_QWEN4 "Qwen4 inference is gated by default in this build"
+#define FIT_NOTE_QWEN4 "Qwen4 inference on the device route is gated in this build; the CPU route (--gpu off) is checked against the publisher's reference"
 
 static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_ctx_want,
                             const model_params *mp) {

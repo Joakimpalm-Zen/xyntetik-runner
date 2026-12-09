@@ -152,16 +152,29 @@ def test_qwen4_fused_projections_and_split_engram(runner_bin, tmp_path):
     fit_args = ("--info", "fit", "--gpu", "off")
     p = run(runner_bin, "-m", str(part1), *fit_args, "-c", "128")
     assert p.returncode == 0 and b"4 layers" in p.stdout, p.stdout + p.stderr
-    assert b"Qwen4 inference is gated by default in this build" in p.stdout
-    p = run(runner_bin, "-m", str(part1), *fit_args, "-c", "2049")
-    assert p.returncode != 0 and b"2048" in p.stdout + p.stderr
+    # the CPU route is checked (R22.11); the device route is gated (the seam stands in for a device)
+    assert b"Qwen4 inference on the device route is gated" not in p.stdout
+    seam = {**{k: v for k, v in os.environ.items() if k != "RUNNER_ALLOW_UNVERIFIED_QWEN4"},
+            "RUNNER_TEST_QWEN4_DEVICE_ROUTE": "1"}
+    p = run(runner_bin, "-m", str(part1), "--info", "fit", "-c", "128", env=seam)
+    assert p.returncode == 0 and b"Qwen4 inference on the device route is gated" in p.stdout, p.stdout + p.stderr
+    # the CPU route admits the sparse attention up to the longest context checked (33,215)
+    p = run(runner_bin, "-m", str(part1), *fit_args, "-c", "33216")
+    assert p.returncode != 0 and b"33215" in p.stdout + p.stderr
 
     score_args = ("--score", "-p", "one two three four", "--gpu", "off", "--no-tray", "-c", "128")
     load_env = {k: v for k, v in os.environ.items() if k != "RUNNER_ALLOW_UNVERIFIED_QWEN4"}
+    # the device route (no --gpu off; the seam stands in for a device) is refused without the switch
+    dev_args = tuple(a for a in score_args if a not in ("--gpu", "off"))
+    dev_env = {**load_env, "RUNNER_TEST_QWEN4_DEVICE_ROUTE": "1"}
+    refused = b"Qwen4 text export: the CPU route is checked against the publisher's reference, the device route not yet"
     for mode in ({}, {"RUNNER_ALLOW_UNVERIFIED_QWEN4": "0"}):
-        p = run(runner_bin, "-m", str(part1), *score_args, env={**load_env, **mode})
+        p = run(runner_bin, "-m", str(part1), *dev_args, env={**dev_env, **mode})
         assert p.returncode != 0 and not p.stdout
-        assert b"Qwen4 text export is bound, not yet checked against the publisher's reference" in p.stderr
+        assert refused in p.stderr, p.stderr
+    # the CPU route needs no switch and says nothing about one
+    p = run(runner_bin, "-m", str(part1), *score_args, env=load_env)
+    assert p.returncode == 0 and b"RUNNER_ALLOW_UNVERIFIED_QWEN4" not in p.stderr, p.stderr
 
     def score(path, allowed=False):
         override = {"RUNNER_ALLOW_UNVERIFIED_QWEN4": "1"} if allowed else {}
@@ -193,8 +206,8 @@ def test_qwen4_fused_projections_and_split_engram(runner_bin, tmp_path):
     recurrent_key = b"qwen4exp.attention.recurrent_layers"
     for raw in (reexport, reexport.replace(recurrent_key, b"x" + recurrent_key[1:], 1)):
         fused.write_bytes(raw)
-        p = run(runner_bin, "-m", str(fused), *score_args, env=load_env)
-        assert p.returncode != 0 and b"Qwen4 text export is bound" in p.stderr
+        p = run(runner_bin, "-m", str(fused), *dev_args, env=dev_env)
+        assert p.returncode != 0 and refused in p.stderr
 
     fused.write_bytes(whole)
     p = run(runner_bin, "-m", str(fused), *fit_args, "--mtp", "-c", "128")

@@ -1774,7 +1774,7 @@ typedef struct {
     // only when `mtp` (--mtp) would bind them
     int      n_mtp;
     bool     mtp;
-    bool     inference_gated;    // the memory estimate is available before inference admission
+    bool     inference_gated;    // Qwen4 on a possible device route: the estimate stands, inference is held by a switch
     // a GPU load with no placement named keeps the expert banks and their
     // routing on the host (model_moe_router_host_default over the plan,
     // R6.68.78): nemotron_h_moe's CUDA default

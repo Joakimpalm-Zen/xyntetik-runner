@@ -1201,7 +1201,8 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, int gpu_mode, mode
     out->train_ctx = geo.n_ctx_train;
     out->ctx_cap = geo.ctx_cap;
     out->moe_host_default = geo.moe_host_default;
-    out->inference_gated = geo.inference_gated;
+    // the load's own rule (qwen4_execution_allowed): only the device route is gated
+    out->inference_gated = geo.inference_gated && qsa_device_route_possible(gpu_mode);
     snprintf(out->head_why, sizeof out->head_why, "%s", geo.head_why);
     // the device's router caps, as the load applies them (R6.68.67)
     {
@@ -2903,13 +2904,16 @@ static const model_params *model_default_placement(const model_t *m, const model
     return p;
 }
 
-static bool qwen4_execution_allowed(const model_t *m) {
-    if (!m->qwen4_text_export) return true;
+// R22.11: a Qwen4 text export's CPU route is checked against the publisher's
+// reference (gates G3a to G3c); its device route is not yet, so a load that
+// could put the model on a device is refused, short of the developer switch
+static bool qwen4_execution_allowed(const model_t *m, const model_params *p) {
+    if (!m->qwen4_text_export || !qsa_device_route_possible(p->gpu_mode)) return true;
     const char *allow = getenv("RUNNER_ALLOW_UNVERIFIED_QWEN4");
     if (allow && strcmp(allow, "1") == 0) return true;
-    fprintf(stderr, "error: Qwen4 text export is bound, not yet checked against "
-            "the publisher's reference (set RUNNER_ALLOW_UNVERIFIED_QWEN4=1 "
-            "for developer tests)\n");
+    fprintf(stderr, "error: Qwen4 text export: the CPU route is checked against the "
+            "publisher's reference, the device route not yet; run it with --gpu off "
+            "(RUNNER_ALLOW_UNVERIFIED_QWEN4=1 opens the device route for developer tests)\n");
     return false;
 }
 
@@ -2930,7 +2934,7 @@ static bool model_load_inner(model_t *m, const char *path, const model_params *p
     pthread_mutex_lock(&g_weights_mu);
     model_weights *w = id_ok ? mw_find(path, p, size, ino, mtime, ctime) : NULL;
     if (w) {
-        if (!qwen4_execution_allowed(&w->proto)) {
+        if (!qwen4_execution_allowed(&w->proto, p)) {
             pthread_mutex_unlock(&g_weights_mu);
             return false;
         }
@@ -6588,10 +6592,10 @@ static bool model_bind_weights(model_t *m, const char *path, const model_params 
     // the plan first, its agent-profile check first of all (R6.68.50): a file
     // it refuses is refused before the load allocates its path or tensors
     if (!model_plan(m, g, p)) return false;
-    if (!qwen4_execution_allowed(m)) return false;
-    if (m->qwen4_text_export)
-        bind_note(m, "warning: RUNNER_ALLOW_UNVERIFIED_QWEN4=1 allows "
-                  "experimental Qwen4 execution before reference checks\n");
+    if (!qwen4_execution_allowed(m, p)) return false;
+    if (m->qwen4_text_export && qsa_device_route_possible(p->gpu_mode))
+        bind_note(m, "warning: RUNNER_ALLOW_UNVERIFIED_QWEN4=1 opens Qwen4's device "
+                  "route, which is not yet checked against the publisher's reference\n");
     // kept for the backend's shared-weight registry: two instances of the same
     // file are what let `--parallel N` upload the weights once
     size_t plen = strlen(path) + 1;
@@ -6991,10 +6995,16 @@ static int model_ctx_default(int n_ctx_train) {
 // one the load chose (the default, a reservation's auto-fit) is held to it.
 // R22.11: whether a load could put Qwen4's attention on a device, which has
 // no sparse attention yet: not under --gpu off, and not on a machine with no
-// device this build can use (there the route is the CPU's whatever -g says)
+// device this build can use (there the route is the CPU's whatever -g says).
+// RUNNER_TEST_QWEN4_DEVICE_ROUTE=1 (a test seam) answers yes on a machine
+// without one, so a suite with no device still reaches the device route's
+// refusal and its context hold
 static bool qsa_device_route_possible(int gpu_mode) {
+    if (gpu_mode == GPU_OFF) return false;
+    const char *seam = getenv("RUNNER_TEST_QWEN4_DEVICE_ROUTE");
+    if (seam && strcmp(seam, "1") == 0) return true;
     char name[256];
-    return gpu_mode != GPU_OFF && gpu_available(name, (int)sizeof name);
+    return gpu_available(name, (int)sizeof name);
 }
 
 static bool model_ctx_admit(int cap, const char *arch, int asked, int *n_ctx,

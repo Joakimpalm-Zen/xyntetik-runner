@@ -125,7 +125,7 @@ def _parity(text, obj):
     if obj["verdict"]["code"] == "fits" and obj["verdict"]["plan"] == "host":
         assert f"— {_gib(obj['verdict']['spare_bytes'])} to spare" in t, (t, obj["verdict"])
     gated = any(g["code"] == "qwen4_unverified" for g in obj["gates"])
-    assert gated == ("Qwen4 inference is gated by default in this build" in t)
+    assert gated == ("Qwen4 inference on the device route is gated in this build" in t)
     notes = {n["code"] for n in obj["notes"]}
     assert ("sparse_hot_set" in notes) == ("the verdict uses the hot set" in t)
     assert ("row_gathered_excluded" in notes) == ("excludes the full row-gathered table" in t)
@@ -269,25 +269,37 @@ def test_the_gated_family_names_the_switch_and_the_cap(runner_bin, tmp_path):
     text = _run(runner_bin, args, budget)
     p, obj = _json(runner_bin, args, budget)
     assert p.returncode == text.returncode == 0, p.stderr
-    # the gate is not a refusal: the file fits, and inference is held by a switch
+    # the CPU route is checked against the publisher's reference (R22.11): no gate under --gpu off
     assert obj["refusal"] is None and obj["verdict"]["code"] == "fits", obj["verdict"]
-    assert obj["gates"] == [{"code": "qwen4_unverified", "switch": "RUNNER_ALLOW_UNVERIFIED_QWEN4=1",
-                             "context_cap": 2048, "message": "Qwen4 inference is gated by default in this build"}]
-    assert obj["context"]["cap"] == 2048
+    # the CPU route admits the sparse attention up to the longest context checked (33,215)
+    assert obj["gates"] == [] and obj["context"]["cap"] == 33215
     _parity(text, obj)
-    # past the cap the loader refuses, which is a refusal and not the gate
-    args[-1] = "2049"
-    text = _run(runner_bin, args, budget)
-    p, obj = _json(runner_bin, args, budget)
-    assert p.returncode == text.returncode == 1
-    assert obj["refusal"]["code"] == "loader_refuses" and "2048" in obj["refusal"]["message"], obj["refusal"]
-    assert obj["refusal"]["message"] in text.stdout
+    # where a device route is possible (the seam stands in for a device) the gate is not a refusal:
+    # the file fits, and inference is held by a switch
+    dev = {**budget, "RUNNER_TEST_QWEN4_DEVICE_ROUTE": "1"}
+    dargs = ["--info", "fit", "-m", str(model), "-c", "128"]
+    text = _run(runner_bin, dargs, dev)
+    p, obj = _json(runner_bin, dargs, dev)
+    assert p.returncode == text.returncode == 0, p.stderr
+    assert obj["refusal"] is None, obj["refusal"]
+    assert obj["gates"] == [{"code": "qwen4_unverified", "switch": "RUNNER_ALLOW_UNVERIFIED_QWEN4=1",
+                             "context_cap": 33215, "message": "Qwen4 inference on the device route is gated in this build; the CPU route (--gpu off) is checked against the publisher's reference"}]
+    _parity(text, obj)
+    # past the cap the loader refuses, which is a refusal and not the gate: on the device route the
+    # context is held to top_k (2048), on the CPU route to the longest context checked
+    for a, env, cap in ((dargs, dev, "2048"), (args, budget, "33215")):
+        a[-1] = str(int(cap) + 1)
+        text = _run(runner_bin, a, env)
+        p, obj = _json(runner_bin, a, env)
+        assert p.returncode == text.returncode == 1
+        assert obj["refusal"]["code"] == "loader_refuses" and cap in obj["refusal"]["message"], obj["refusal"]
+        assert obj["refusal"]["message"] in text.stdout
 
 
 def test_a_header_the_loader_refuses_reads_as_its_words(runner_bin, tmp_path):
     """The plan's refusal (R6.68.29) is the JSON's refusal message, word for word."""
     model = _qwen4(tmp_path)
-    args = ["--info", "fit", "-m", str(model), "--gpu", "off", "-c", "4096"]
+    args = ["--info", "fit", "-m", str(model), "--gpu", "off", "-c", "40000"]
     text = _run(runner_bin, args)
     p, obj = _json(runner_bin, args)
     assert p.returncode == text.returncode == 1
