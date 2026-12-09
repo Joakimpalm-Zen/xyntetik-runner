@@ -248,6 +248,10 @@
     "mistral-sys": {
       "fixture": "plain",
       "reasoning": "none"
+    },
+    "qwen4": {
+      "fixture": "plain",
+      "reasoning": "tags"
     }
   }
 }
