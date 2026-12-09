@@ -36,6 +36,12 @@ def test_a_signing_key_is_readable_by_its_owner_alone(tmp_path, algo):
         os.umask(old)
 
 
+def _shown(text):
+    """A path as Runner's diagnostics print it (src/envelope.c, R10.34): '%' as %25, every byte outside
+    0x20..0x7e as %XX, every other byte as typed, so a Windows path prints with its backslashes."""
+    return "".join(chr(b) if 0x20 <= b <= 0x7E and b != 0x25 else f"%{b:02X}" for b in text.encode("utf-8"))
+
+
 @pytest.mark.parametrize("algo", ["ed25519", "ml-dsa-44"])
 def test_keygen_never_replaces_a_key(tmp_path, algo):
     """A second keygen on a path that holds a key replaced it without a word
@@ -48,7 +54,7 @@ def test_keygen_never_replaces_a_key(tmp_path, algo):
     key.chmod(0o640)
     again = run("--keygen", str(key), "--keygen-algo", algo)
     assert again.returncode == 1, again.stderr
-    assert str(key) in again.stderr and "never replaced" in again.stderr, again.stderr
+    assert _shown(str(key)) in again.stderr and "never replaced" in again.stderr, again.stderr
     assert again.stdout == "", again.stdout
     assert key.read_bytes() == before
     if os.name != "nt":

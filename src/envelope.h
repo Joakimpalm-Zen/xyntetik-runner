@@ -75,13 +75,19 @@ static inline int hex_digit_value(int c) {
 
 // Strict 64-hex validator for every sha256 string read from a record or sidecar.
 bool envelope_is_sha256_hex(const char *s);
-// Single shared terminal-safe printer: escapes control bytes (<0x20 or 0x7f) to
-// '?' for any string from a record, data file, or caller-supplied path.
+// Single shared terminal-safe printer for any string from a record, data file
+// or caller-supplied path (R6.94, R10.34): every byte outside printable ASCII
+// (0x20..0x7e) prints as %XX (two uppercase hex digits), '%' itself as %25,
+// every other byte as typed, a backslash included, so a Windows path reads as
+// typed. The output is printable ASCII only, and two inputs never print the
+// same (tests/test_envelope.c, test_safe_escape). max_chars counts input bytes; each is
+// written whole, so a cut never ends inside an escape.
 void envelope_print_safe(FILE *out, const char *s, size_t max_chars,
                          const char *fallback, bool ellipsis);
-// The same escaping into a buffer (control bytes and bytes >= 0x7f as \xHH, a
-// backslash doubled), truncated at a whole escape to fit cap; dst is always
-// terminated when cap > 0.
+// The same escaping into a buffer, truncated at a whole escape to fit cap (no
+// trailing '%' or '%X'); dst is always terminated when cap > 0. The result is
+// for people to read: no caller uses it as a format string, parses it back or
+// opens it as a path.
 void envelope_copy_safe(char *dst, size_t cap, const char *s, const char *fallback);
 
 // ---- notarized inference D1: xyntetik.runner.transcript.v2 ----------------

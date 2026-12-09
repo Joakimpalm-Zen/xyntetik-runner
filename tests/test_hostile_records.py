@@ -681,7 +681,7 @@ def test_expected_and_environment_diagnostic_values_are_sanitized(runner_bin, fx
     assert r3.returncode == 2
     for stream in (r3.stdout, r3.stderr):
         assert not any(ln.startswith("VERIFIED") for ln in stream.splitlines()), stream
-    assert "MISMATCH environment" in r3.stdout and "RUNNER_THREADS\\x0aVERIFIED forged not a training switch" \
+    assert "MISMATCH environment" in r3.stdout and "RUNNER_THREADS%0AVERIFIED forged not a training switch" \
         in r3.stdout, r3.stdout
 
 
@@ -902,7 +902,8 @@ def test_lineage_and_envelope_reject_non_hex_sha256_without_forging_verified_lin
 
 
 def test_diagnostic_sanitizers_escape_c1_bidi_and_raw_high_bytes(runner_bin, fx, tmp_path):
-    """Bytes outside printable ASCII (0x20..0x7e) — C1 controls, bidi overrides, lone 0xff — escape as \\xNN."""
+    """Bytes outside printable ASCII (0x20..0x7e) — C1 controls, bidi overrides, lone 0xff — escape as %XX, a '%'
+    as %25, and a backslash prints as typed (R10.34; it was \\xNN with the backslash doubled, R6.94)."""
     d = tmp_path / "esc_high"
     shutil.copytree(fx, d)
 
@@ -926,7 +927,7 @@ def test_diagnostic_sanitizers_escape_c1_bidi_and_raw_high_bytes(runner_bin, fx,
     ])
     assert r_c1.returncode != 0
     assert b"\xc2\x9b2J" not in r_c1.stderr and b"\xc2\x9b" not in r_c1.stdout, (r_c1.stdout, r_c1.stderr)
-    assert b"\\xc2\\x9b" in r_c1.stderr, r_c1.stderr
+    assert b"%C2%9B" in r_c1.stderr, r_c1.stderr
 
     lin_c1 = d / "lin_c1.json"
     lin_c1.write_bytes(json.dumps({
@@ -938,7 +939,7 @@ def test_diagnostic_sanitizers_escape_c1_bidi_and_raw_high_bytes(runner_bin, fx,
     r_lc1 = run_bytes(["attest", "lineage", lin_c1])
     assert r_lc1.returncode == 1
     assert b"\xc2\x9b2J" not in r_lc1.stdout and b"\xc2\x9b" not in r_lc1.stderr, (r_lc1.stdout, r_lc1.stderr)
-    assert b"\\xc2\\x9b" in r_lc1.stdout, r_lc1.stdout
+    assert b"%C2%9B" in r_lc1.stdout, r_lc1.stdout
 
     # 2. Bidi override (U+202E -> E2 80 AE) in record field & envelope sidecar schema
     rec = json.loads((d / "plain.gguf.train.json").read_text(encoding="utf-8"))
@@ -948,7 +949,7 @@ def test_diagnostic_sanitizers_escape_c1_bidi_and_raw_high_bytes(runner_bin, fx,
     r_bidi = run_bytes(["attest", "replay", p_bidi, *_replay_flags(p_bidi)])
     assert r_bidi.returncode == 2
     assert b"\xe2\x80\xae" not in r_bidi.stdout and b"\xe2\x80\xae" not in r_bidi.stderr
-    assert b"\\xe2\\x80\\xae" in r_bidi.stdout, r_bidi.stdout
+    assert b"%E2%80%AE" in r_bidi.stdout, r_bidi.stdout
 
     env_mdl = d / "env_probe.gguf"
     shutil.copyfile(d / "base.gguf", env_mdl)
@@ -958,9 +959,10 @@ def test_diagnostic_sanitizers_escape_c1_bidi_and_raw_high_bytes(runner_bin, fx,
     r_env = run_bytes(["-m", env_mdl, "-p", "hi", "-n", "1", "--gpu", "off"])
     assert b"\xc2\x9b" not in r_env.stderr and b"\xe2\x80\xae" not in r_env.stderr, r_env.stderr
 
-    # 3. Lone invalid UTF-8 byte 0xff in --unlearn drop line (and backslash doubling)
+    # 3. Lone invalid UTF-8 byte 0xff in --unlearn drop line, beside a backslash (as typed) and a literal
+    # "%41" (escaped as %2541, so it cannot be read back as the escape of "A")
     drop_ff = d / "drop_ff.jsonl"
-    drop_ff.write_bytes(b'{"prompt":"x\\y\xff"}\n')
+    drop_ff.write_bytes(b'{"prompt":"x\\y%41\xff"}\n')
     r_ff = run_bytes([
         "--unlearn", d / "parent.gguf.train.json", "--drop", drop_ff,
         "-m", d / "base.gguf", "--train", d / "data1.jsonl", "--train-out", d / "u_ff.gguf",
@@ -968,7 +970,8 @@ def test_diagnostic_sanitizers_escape_c1_bidi_and_raw_high_bytes(runner_bin, fx,
     ])
     assert r_ff.returncode != 0
     assert b"\xff" not in r_ff.stderr and b"\xff" not in r_ff.stdout, (r_ff.stdout, r_ff.stderr)
-    assert b"\\xff" in r_ff.stderr and b"\\\\" in r_ff.stderr, r_ff.stderr
+    assert b"%FF" in r_ff.stderr and b"%2541" in r_ff.stderr, r_ff.stderr
+    assert b"\\xff" not in r_ff.stderr and b"y%41" not in r_ff.stderr, r_ff.stderr
 
 
 
