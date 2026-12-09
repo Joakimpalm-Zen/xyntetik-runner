@@ -4672,6 +4672,7 @@ unsigned long gpu_attn_tile_dispatches(void) { return 0; }
 static _Atomic unsigned long g_attn_tiled_dispatches;
 unsigned long gpu_attn_tiled_dispatches(void) { return g_attn_tiled_dispatches; }
 unsigned long gpu_attn_gqa_dispatches(void) { return 0; }
+unsigned long gpu_kernel_dispatches(const char *kernel) { (void)kernel; return 0; }   // Metal's per-kernel count
 
 static _Atomic unsigned long g_splitk_dispatches;
 unsigned long gpu_splitk_dispatches(void) { return g_splitk_dispatches; }

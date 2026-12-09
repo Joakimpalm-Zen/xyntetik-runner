@@ -295,6 +295,11 @@ unsigned long gpu_attn_dec_mla_dispatches(void); // absorbed MLA decode attentio
 unsigned long gpu_attn_tcw_mla_dispatches(void); // absorbed MLA tensor-core prefill attention launches (R3.32)
 unsigned long gpu_kv_gather_tokens(void);       // rows (decoded tokens, forwards of <= 16 rows) whose K/V came back in one copy
 unsigned long gpu_attn_gqa_dispatches(void);   // grouped-query decode groups (Metal), 0 elsewhere
+// Dispatches of one named Metal kernel so far, at the decode matvec and decode
+// attention sites (R6.149): a tolerance arm asserts that the kernel it names
+// is the one that ran. The names are the kernels' own in kernels.metal; an
+// unknown name reads 0, and every name reads 0 on another backend.
+unsigned long gpu_kernel_dispatches(const char *kernel);
 // CUDA's BF16 split-K decode GEMV (k_mv_bf16_splitk) launches, so its gate
 // can prove the route ran; 0 on every other backend.
 unsigned long gpu_splitk_dispatches(void);

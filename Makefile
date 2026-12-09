@@ -4578,11 +4578,15 @@ test-gates-core: test-head-pool test-python-deps test-sample-nan test-pe-buildid
 	@if ./$(TEST_MV_TOL) test.gguf > test-mv-tol-missing.out 2>&1; then \
 	  cat test-mv-tol-missing.out; echo "FAIL: named unsuitable fixture passed"; exit 1; \
 	else grep -q '^FAIL: named fixture' test-mv-tol-missing.out; fi
-	./$(TEST_MV_TOL) test-q8.gguf
-	./$(TEST_MV_TOL) test-q4k.gguf
-	./$(TEST_MV_TOL) test-q40.gguf
-	./$(TEST_ATTN_TOL) test-q4k.gguf
-	./$(TEST_ATTN_TOL) test-q4k.gguf q8
+	./$(TEST_MV_TOL) test-q8.gguf --kernel k_mvf_q8_0 --require-abs
+	./$(TEST_MV_TOL) test-q4k.gguf --kernel k_mvg_q4_K --require-abs
+	./$(TEST_MV_TOL) test-q40.gguf --kernel k_mvf_q4_0 --require-abs
+	RUNNER_METAL_MVG=0 ./$(TEST_MV_TOL) test-q4k.gguf --kernel k_mvf_q4_K --require-abs
+	./$(TEST_MV_TOL) test-q6k.gguf --kernel k_mvg_q6_K --require-abs
+	./$(TEST_ATTN_TOL) test-q4k.gguf --arm coop --require-abs
+	./$(TEST_ATTN_TOL) test-q4k.gguf --arm coop q8 --require-abs
+	./$(TEST_ATTN_TOL) test-q4k.gguf --arm chunk --require-abs
+	./$(TEST_ATTN_TOL) test-q4k.gguf --arm gqa --require-abs
 	./$(TEST_GPU_ID) --self-test
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID)
 	$(PYTHON) scripts/make-test-model.py --noisy-norms --qk-norm test-noisy-norms.gguf > /dev/null

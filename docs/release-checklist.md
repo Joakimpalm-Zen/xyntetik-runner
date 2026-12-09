@@ -90,6 +90,10 @@ different claims; their evidence and exclusions stay with them.
   `676c35070db6dbe52f93e9c864ee0fba4eddea94b9c875d9cb10daff453fbaee`), from
   `https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf/resolve/main/gemma-4-E4B_q4_0-it.gguf`.
   Check it at prep time, not at gate time.
+- The Metal tolerance gates' real file (section 3, step 6) is present too:
+  `models/SmolLM2-135M-Instruct-Q8_0.gguf` (144,811,360 bytes, sha256
+  `5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83`), bartowski's
+  `SmolLM2-135M-Instruct-GGUF` at revision `09816acd5d99df7be770d85ea30822623dab342c`.
 - Read the whole `## Unreleased` section of CHANGELOG.md, and the entries waiting in
   `changes/` (`python3 scripts/changelog-entries.py fold` prints them without writing).
   Merges can keep both sides of a rewritten entry, or leave a stub heading. Fix those
@@ -234,6 +238,27 @@ project venv, not the system python3).
    before the PR, like a failed test. On an 8 GB Mac under memory pressure the
    process's resident size is not a measurement; say so if a growth finding is
    the only one, and rerun on a quiet machine.
+6. **Metal tolerance gates on a real small file**, after make test (which runs them on
+   the toy fixtures). The file is bartowski's SmolLM2-135M-Instruct Q8_0, the one
+   `docs/model-tiers.json` names: `models/SmolLM2-135M-Instruct-Q8_0.gguf`, sha256
+   `5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83`. Check the hash
+   first; the gates' absolute bounds for it are keyed to that file.
+
+   ```sh
+   F=models/SmolLM2-135M-Instruct-Q8_0.gguf
+   shasum -a 256 $F   # must print the sha256 above
+   ./test-mv-tol   $F --kernel k_mvf_q8_0 --require-abs
+   ./test-attn-tol $F --arm coop --require-abs
+   ./test-attn-tol $F --arm coop q8 --require-abs
+   ./test-attn-tol $F --arm chunk --require-abs
+   ./test-attn-tol $F --arm gqa --require-abs
+   ```
+
+   Each must end `ok`. The toy fixtures are too small to show what a fast route does at
+   real widths (R6.149): a fault there can sit inside a bound that a real model breaks at
+   once. A clean run over a bound is a finding, reported with its figures in the gate
+   record; the bound is never raised to make it pass. Quote each gate's `max|dlogit|` and
+   `absolute bound` lines in the gate record.
 
 ## 4. CUDA gate (CUDA host), on the pin commit
 

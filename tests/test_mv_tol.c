@@ -36,12 +36,20 @@
 //
 //     ./test-mv-tol models/e2b-q40.gguf
 //     ./test-mv-tol models/granite-4.1-8b-Q4_0.gguf 8   # force 8 GPU layers
+//     ./test-mv-tol test-q8.gguf --kernel k_mvf_q8_0 --require-abs
+//
+// --kernel NAME (R6.149): the fast arm must have run that kernel and the
+// scalar arms must not have, read from the per-kernel count; a route count
+// alone cannot tell which kernel ran. --require-abs: the file must have an
+// absolute bound in MV_ABS below (every committed fixture does), so a fixture
+// added without one fails instead of running under the range bound alone.
 //
 // Default model is test.gguf (F32 toy): the harness runs and self-skips,
 // because F32 has no fast kernel. A NAMED fixture without a suitable tensor
 // is an error, as is a named Metal fixture whose route never dispatches.
 #include "runner.h"
 #include "gate_gpu.h"
+#include "tol_bound.h"
 
 #include <float.h>
 #include <math.h>
@@ -56,6 +64,35 @@ enum { STEPS = 64, MAX_TOK = 192, N_BATCH = 64 };
 
 static int g_fail = 0;
 static int g_gpu_layers = 0;
+static const char *g_kernel = NULL;   // --kernel: the fast kernel the arm names
+static bool g_require_abs = false;    // --require-abs
+
+// The fast decode matvecs a load can take (src/metal.m, metal_mv_fast_for and
+// the narrow-slice routes); each fast arm reports which of them ran.
+static const char *const FAST_MV[] = {
+    "k_mvf_q4_0", "k_mvf_q8_0", "k_mvf_q4_K", "k_mvfc_q4_K", "k_mvg_q4_K", "k_mvg_q6_K",
+};
+enum { N_FAST_MV = (int)(sizeof(FAST_MV) / sizeof(FAST_MV[0])) };
+
+// Absolute bounds per arm (tests/tol_bound.h says how each was derived):
+// clean_max is the largest |dlogit| of the clean fast route against scalar
+// on this file; the bound is clean_max * headroom.
+static const tol_abs_bound MV_ABS[] = {
+    // file                             vocab  kernel        cache  clean max  headroom
+    // Every arm here has room for the full 100: its nearest proven fault
+    // (largest |dlogit|) is test-q8 0.0471, test-q40 0.778, test-q4k 0.775
+    // (k_mvg_q4_K) and 0.775 (k_mvf_q4_K), test-q6k 0.982, and
+    // SmolLM2-135M Q8_0 8.70, each above 100 times its clean maximum.
+    { "test-q8.gguf",                    259,   "k_mvf_q8_0", "-",   4.10e-07, 1e2 },
+    { "test-q40.gguf",                   259,   "k_mvf_q4_0", "-",   1.88e-06, 1e2 },
+    { "test-q4k.gguf",                   259,   "k_mvg_q4_K", "-",   2.51e-06, 1e2 },
+    // k_mvf_q4_K is reached with RUNNER_METAL_MVG=0 (the narrow-slice kernel off)
+    { "test-q4k.gguf",                   259,   "k_mvf_q4_K", "-",   1.55e-06, 1e2 },
+    { "test-q6k.gguf",                   259,   "k_mvg_q6_K", "-",   1.38e-06, 1e2 },
+    // the release checklist's real small file (its Mac step runs this arm)
+    { "SmolLM2-135M-Instruct-Q8_0.gguf", 49152, "k_mvf_q8_0", "-",   6.08e-03, 1e2 },
+};
+enum { N_MV_ABS = (int)(sizeof(MV_ABS) / sizeof(MV_ABS[0])) };
 
 static void ck(int cond, const char *what) {
     if (!cond) { fprintf(stderr, "FAIL: %s\n", what); g_fail = 1; }
@@ -207,7 +244,11 @@ static void top1_stats(const config *a, const config *b, int n_vocab,
 
 int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1] : "test.gguf";
-    if (argc > 2) g_gpu_layers = atoi(argv[2]);
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--kernel") && i + 1 < argc) g_kernel = argv[++i];
+        else if (!strcmp(argv[i], "--require-abs")) g_require_abs = true;
+        else g_gpu_layers = atoi(argv[i]);
+    }
 
     f16_init();
 
@@ -216,13 +257,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cannot open %s\n", path);
         return 1;
     }
-    // The fast kernels exist for Q4_0, Q8_0 and Q4_K. Without one of those
+    // The fast kernels exist for Q4_0, Q8_0, Q4_K and Q6_K. Without one of those
     // types the two configurations run the same code and the gate measures
     // nothing.
     bool has_mv_type = false;
     for (uint64_t i = 0; i < gf.n_tensors; i++)
         if (gf.tensors[i].type == T_Q4_0 || gf.tensors[i].type == T_Q8_0 ||
-            gf.tensors[i].type == T_Q4_K)
+            gf.tensors[i].type == T_Q4_K || gf.tensors[i].type == T_Q6_K)
             has_mv_type = true;
 
     tokenizer tk;
@@ -248,11 +289,11 @@ int main(int argc, char **argv) {
     if (!has_mv_type) {
         if (argc > 1) {
             fprintf(stderr, "FAIL: named fixture %s has no fast-capable tensor "
-                    "(Q4_0/Q8_0/Q4_K)\n", path);
+                    "(Q4_0/Q8_0/Q4_K/Q6_K)\n", path);
             return 1;
         }
         printf("  skipped: no fast-capable tensor in this model (kernels: "
-               "Q4_0/Q8_0/Q4_K)\n" "mv-tol: ok (skipped)\n");
+               "Q4_0/Q8_0/Q4_K/Q6_K)\n" "mv-tol: ok (skipped)\n");
         return 0;
     }
 
@@ -282,8 +323,13 @@ int main(int argc, char **argv) {
     }
 
     unsigned long before = gpu_mv_dispatches();
-    for (int i = 0; i < N_CFG; i++)
+    unsigned long kd[N_CFG][N_FAST_MV];   // per-kernel dispatches, per config
+    for (int i = 0; i < N_CFG; i++) {
+        unsigned long k0[N_FAST_MV];
+        for (int k = 0; k < N_FAST_MV; k++) k0[k] = gpu_kernel_dispatches(FAST_MV[k]);
         run_config(&cfgs[i], path, toks, n_tok, n_vocab);
+        for (int k = 0; k < N_FAST_MV; k++) kd[i][k] = gpu_kernel_dispatches(FAST_MV[k]) - k0[k];
+    }
     unsigned long fired = gpu_mv_dispatches() - before;
     gpu_mv_force(-1);
 
@@ -343,6 +389,39 @@ int main(int argc, char **argv) {
 
     ck(frac_of_range <= MV_DEV_FRAC,
        "fast-matvec logits stay within the deviation bound of the scalar path");
+
+    // R6.149: which fast kernels each arm ran, and the named one's check
+    printf("  fast kernels run    :");
+    for (int k = 0; k < N_FAST_MV; k++)
+        if (kd[2][k]) printf(" %s %lu", FAST_MV[k], kd[2][k]);
+    printf("\n");
+    for (int k = 0; k < N_FAST_MV; k++)
+        ck(kd[0][k] == 0 && kd[1][k] == 0,
+           "a scalar arm ran a fast matvec kernel: the reference is not the identity route");
+    if (g_kernel) {
+        int nk = -1;
+        for (int k = 0; k < N_FAST_MV; k++) if (!strcmp(FAST_MV[k], g_kernel)) nk = k;
+        ck(nk >= 0, "--kernel names no fast matvec kernel this gate knows");
+        if (nk >= 0) {
+            printf("  named kernel        : %s, %lu dispatches in the fast arm\n", g_kernel, kd[2][nk]);
+            ck(kd[2][nk] > 0, "the kernel this arm names never ran in its fast arm");
+        }
+    }
+
+    // R6.149: the absolute bound (tests/tol_bound.h)
+    bool same = false;
+    double mx = tol_max_abs_diff(fast->logits, ref->logits, (size_t)STEPS * (size_t)n_vocab, &same);
+    printf("  max|dlogit|         : %.6g, %s\n", mx,
+           same ? "bit-identical to scalar" : "not bit-identical to scalar");
+    const tol_abs_bound *ab = g_kernel ? tol_abs_find(MV_ABS, N_MV_ABS, path, n_vocab, g_kernel, "-") : NULL;
+    if (ab) {
+        double bound = ab->clean_max * ab->headroom;
+        printf("  absolute bound      : %.3g = clean max %.3g x %g (limit)\n", bound, ab->clean_max, ab->headroom);
+        ck(mx <= bound, "the fast matvec moved a logit by more than the absolute bound for this file");
+    } else {
+        printf("  absolute bound      : none for this file and kernel\n");
+        ck(!g_require_abs, "--require-abs: this file and kernel have no absolute bound in MV_ABS");
+    }
     ck(n_diff <= DISAGREE_MAX,
        "this (format, model) combo is NOT promotable: the fast matvec and the "
        "scalar route disagree on at least one teacher-forced token");

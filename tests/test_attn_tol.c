@@ -22,8 +22,27 @@
 //
 // Default model is test.gguf (F32 toy): it runs and self-skips only if the
 // route never dispatches.
+//
+// --arm (R6.149) picks which Metal decode attention kernel the fast arm runs,
+// through the existing route switches, set before the first load:
+//   coop   k_attn_coop, the single-pass cooperative kernel (the default):
+//          RUNNER_METAL_ATTN_CHUNK=0 keeps decode off the chunked split
+//   chunk  k_attn_chunk_coop: RUNNER_METAL_ATTN_CHUNK=64 splits the history
+//          into chunks of 64, RUNNER_METAL_ATTN_GQA=0 keeps the grouped kernel off
+//   gqa    k_attn_chunk_gqa, the grouped-head kernel: the same split with the
+//          grouped kernel on; it takes a 16-bit cache and a model with
+//          grouped heads (2 to 8 query heads per KV head)
+// Before R6.149 a 16-bit run on a model with grouped heads took the grouped
+// kernel while the count credited the cooperative one, so this gate's 16-bit
+// arm had never run the kernels it named. Each arm now asserts that the
+// kernel it names ran in its fast arm and that no other fast attention kernel
+// did. --require-abs: the file must have an absolute bound in ATTN_ABS below.
+//
+//     ./test-attn-tol test-q4k.gguf --arm coop q8 --require-abs
 #include "runner.h"
 #include "gate_gpu.h"
+#include "tol_bound.h"
+#include "compat.h"   // plat_setenv: setenv is not in the MinGW-w64 CRT
 
 #include <float.h>
 #include <math.h>
@@ -39,6 +58,36 @@ enum { STEPS = 64, MAX_TOK = 192, N_BATCH = 64 };
 static int g_fail = 0;
 static int g_gpu_layers = 0;
 static bool g_kv_q8 = false;   // exercise kv_dot_coop's q8 branch
+static const char *g_arm = "coop";   // --arm: coop, chunk or gqa
+static bool g_require_abs = false;
+
+// The fast decode attention kernels; each arm names one of them.
+static const char *const FAST_ATTN[] = { "k_attn_coop", "k_attn_chunk_coop", "k_attn_chunk_gqa" };
+enum { N_FAST_ATTN = 3 };
+
+// Absolute bounds per arm (tests/tol_bound.h says how each was derived).
+static const tol_abs_bound ATTN_ABS[] = {
+    // file                             vocab  kernel               cache  clean max  headroom
+    // The nearest proven fault on each arm (its largest |dlogit|), which the
+    // bound must sit under: test-q4k coop/f16 0.00832 and coop/q8 0.00823 (the
+    // first row of the window read from the next row), chunk/f16 and gqa/f16
+    // 0.0120 (the same in the chunked and grouped kernels); SmolLM2-135M Q8_0
+    // coop/f16 16.5 and chunk/f16 16.5 (one term of the cooperative dot
+    // dropped), coop/q8 2.25 (the same), gqa/f16 19.5 (wrong first row).
+    // Every arm has room for the full 100 but one: coop/q8 on SmolLM2, where
+    // the clean 8-bit route already moves a logit by 0.147 and the dropped
+    // term lands at 2.25, 15 times that; its headroom is 10.
+    { "test-q4k.gguf",                   259,   "k_attn_coop",       "f16", 2.03e-06, 1e2 },
+    { "test-q4k.gguf",                   259,   "k_attn_coop",       "q8",  1.17e-06, 1e2 },
+    { "test-q4k.gguf",                   259,   "k_attn_chunk_coop", "f16", 1.47e-06, 1e2 },
+    { "test-q4k.gguf",                   259,   "k_attn_chunk_gqa",  "f16", 1.47e-06, 1e2 },
+    // the release checklist's real small file
+    { "SmolLM2-135M-Instruct-Q8_0.gguf", 49152, "k_attn_coop",       "f16", 7.98e-03, 1e2 },
+    { "SmolLM2-135M-Instruct-Q8_0.gguf", 49152, "k_attn_coop",       "q8",  1.48e-01, 1e1 },
+    { "SmolLM2-135M-Instruct-Q8_0.gguf", 49152, "k_attn_chunk_coop", "f16", 4.06e-03, 1e2 },
+    { "SmolLM2-135M-Instruct-Q8_0.gguf", 49152, "k_attn_chunk_gqa",  "f16", 4.06e-03, 1e2 },
+};
+enum { N_ATTN_ABS = (int)(sizeof(ATTN_ABS) / sizeof(ATTN_ABS[0])) };
 
 static void ck(int cond, const char *what) {
     if (!cond) { fprintf(stderr, "FAIL: %s\n", what); g_fail = 1; }
@@ -206,7 +255,31 @@ int main(int argc, char **argv) {
     // promoted having never executed.
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "q8")) g_kv_q8 = true;
+        else if (!strcmp(argv[i], "--arm") && i + 1 < argc) g_arm = argv[++i];
+        else if (!strcmp(argv[i], "--require-abs")) g_require_abs = true;
         else g_gpu_layers = atoi(argv[i]);
+    }
+    // The arm's route switches, before anything reads them (each is read once).
+    const char *named;
+    if (!strcmp(g_arm, "coop")) {
+        named = "k_attn_coop";
+        plat_setenv("RUNNER_METAL_ATTN_CHUNK", "0");
+        plat_setenv("RUNNER_METAL_ATTN_GQA", "0");
+    } else if (!strcmp(g_arm, "chunk")) {
+        named = "k_attn_chunk_coop";
+        plat_setenv("RUNNER_METAL_ATTN_CHUNK", "64");
+        plat_setenv("RUNNER_METAL_ATTN_GQA", "0");
+    } else if (!strcmp(g_arm, "gqa")) {
+        named = "k_attn_chunk_gqa";
+        plat_setenv("RUNNER_METAL_ATTN_CHUNK", "64");
+        plat_setenv("RUNNER_METAL_ATTN_GQA", "1");
+        if (g_kv_q8) {
+            fprintf(stderr, "FAIL: --arm gqa takes a 16-bit cache: the grouped kernel never reads q8\n");
+            return 1;
+        }
+    } else {
+        fprintf(stderr, "FAIL: --arm %s: coop, chunk or gqa\n", g_arm);
+        return 1;
     }
 
     f16_init();
@@ -237,8 +310,8 @@ int main(int argc, char **argv) {
     for (int i = n_tok; i < MAX_TOK; i++) toks[i] = toks[i - n_tok + 1];
     n_tok = MAX_TOK;
 
-    printf("attn-tol: %s | %d tokens, %d teacher-forced positions%s\n",
-           path, n_tok, STEPS, g_kv_q8 ? " | kv q8" : "");
+    printf("attn-tol: %s | %d tokens, %d teacher-forced positions%s | arm %s (%s)\n",
+           path, n_tok, STEPS, g_kv_q8 ? " | kv q8" : "", g_arm, named);
     enum { N_CFG = 3 };
     config cfgs[N_CFG] = {
         { "scalar",       0, false, NULL, NULL },
@@ -264,10 +337,15 @@ int main(int argc, char **argv) {
         model_free(&probe);
     }
 
-    unsigned long before = gpu_attn_coop_dispatches();
-    for (int i = 0; i < N_CFG; i++)
+    unsigned long before = gpu_attn_coop_dispatches() + gpu_attn_gqa_dispatches();
+    unsigned long kd[N_CFG][N_FAST_ATTN];   // per-kernel dispatches, per config
+    for (int i = 0; i < N_CFG; i++) {
+        unsigned long k0[N_FAST_ATTN];
+        for (int k = 0; k < N_FAST_ATTN; k++) k0[k] = gpu_kernel_dispatches(FAST_ATTN[k]);
         run_config(&cfgs[i], path, toks, n_tok, n_vocab);
-    unsigned long fired = gpu_attn_coop_dispatches() - before;
+        for (int k = 0; k < N_FAST_ATTN; k++) kd[i][k] = gpu_kernel_dispatches(FAST_ATTN[k]) - k0[k];
+    }
+    unsigned long fired = gpu_attn_coop_dispatches() + gpu_attn_gqa_dispatches() - before;
     gpu_attn_coop_force(-1);
 
     config *ref = &cfgs[0], *ctrl = &cfgs[1], *fast = &cfgs[2];
@@ -327,6 +405,33 @@ int main(int argc, char **argv) {
 
     ck(frac_of_range <= COOP_DEV_FRAC,
        "fast-matvec logits stay within the deviation bound of the scalar path");
+
+    // R6.149: the kernel the arm names ran in its fast arm, alone; the scalar
+    // arms ran none of the fast kernels
+    printf("  fast kernels run    :");
+    for (int k = 0; k < N_FAST_ATTN; k++) printf(" %s %lu", FAST_ATTN[k], kd[2][k]);
+    printf("\n");
+    for (int k = 0; k < N_FAST_ATTN; k++) {
+        ck(kd[0][k] == 0 && kd[1][k] == 0,
+           "a scalar arm ran a fast attention kernel: the reference is not the identity route");
+        if (!strcmp(FAST_ATTN[k], named)) ck(kd[2][k] > 0, "the kernel this arm names never ran in its fast arm");
+        else ck(kd[2][k] == 0, "the fast arm ran a fast attention kernel other than the one it names");
+    }
+
+    // R6.149: the absolute bound (tests/tol_bound.h)
+    bool same = false;
+    double mx = tol_max_abs_diff(fast->logits, ref->logits, (size_t)STEPS * (size_t)n_vocab, &same);
+    printf("  max|dlogit|         : %.6g, %s\n", mx,
+           same ? "bit-identical to scalar" : "not bit-identical to scalar");
+    const tol_abs_bound *ab = tol_abs_find(ATTN_ABS, N_ATTN_ABS, path, n_vocab, named, g_kv_q8 ? "q8" : "f16");
+    if (ab) {
+        double bound = ab->clean_max * ab->headroom;
+        printf("  absolute bound      : %.3g = clean max %.3g x %g (limit)\n", bound, ab->clean_max, ab->headroom);
+        ck(mx <= bound, "the fast attention moved a logit by more than the absolute bound for this file");
+    } else {
+        printf("  absolute bound      : none for this file, kernel and cache\n");
+        ck(!g_require_abs, "--require-abs: this file, kernel and cache have no absolute bound in ATTN_ABS");
+    }
     ck(n_diff <= DISAGREE_MAX,
        "this (format, model) combo is NOT promotable: the fast matvec and the "
        "scalar route disagree on at least one teacher-forced token");
