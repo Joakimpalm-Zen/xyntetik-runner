@@ -10,7 +10,12 @@ there, Metal's device creations count), and RUNNER_TEST_DRIVER_LOADS=1 prints
 the count at exit. Generation, --score, training and a server start under
 --gpu off leave it at 0, on any host: one without a driver library, as hosted
 CI is, still counts the attempt. A default (--gpu auto) run is the live
-control: it attempts the load.
+control: it attempts the load. Every runner build these tests run against
+has a backend: the platform builds compile cuda.c (Linux, Windows) or metal.m
+(macOS), and so does `make debug`, the sanitizer lane's binary. Only the
+link check `test-gpu-stub` and the fuzz and TSan targets use src/gpu_none.c,
+whose count is always 0, and none of them runs this file; on such a build the
+control below would fail, which is the point of having one.
 """
 import os
 import pathlib
@@ -80,6 +85,10 @@ def test_a_cpu_server_makes_no_driver_load(runner_bin, fx, tmp_path):
             headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=60) as r:
             assert r.status == 200
+        # the count is printed at exit, so a clean, asked-for exit is part of the check: SIGTERM, and on
+        # Windows CTRL_BREAK, which the runner takes as SIGTERM. A server the harness had to terminate prints
+        # nothing, and strict says so instead of reading a missing line as no count
+        srv.stop(strict=True)
     assert _attempts(log.read_text(encoding="utf-8", errors="replace")) == 0
 
 
