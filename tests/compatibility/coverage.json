@@ -1016,6 +1016,24 @@
     "metal": "NOT RUN"
    },
    "note": "R4.50.11: template conformance 16 of 16 cases against allenai/OLMo-2-0325-32B-Instruct's chat template (6be039a1, Tulu 3's byte for byte; the same bytes as its publisher GGUF's at 66b39389), text and tokens, the eos <|endoftext|>, no BOS (its tokenizer adds none); its tokenizer is OLMo 2 1B Instruct's byte for byte and so OLMo 3's, which tests/compatibility/tokenizer-references/olmo-3-7b-think.tokenizer-json.json covers"
+  },
+  "qwen4": {
+   "tool_protocol": {
+    "status": "NOT RUN",
+    "note": "the publisher's function-XML form is parsed and rendered as its encoder does (465 of 465 template cases equal the encoder, ids and text); no client tool loop has been run against a Qwen4 file yet"
+   },
+   "client_loop": {
+    "status": "NOT RUN"
+   },
+   "sampling_anchor": {
+    "status": "NOT RUN",
+    "note": "the qwen4 preset follows the publisher's generation config; no sampling anchor recorded"
+   },
+   "backends": {
+    "cpu": "NOT RUN",
+    "cuda": "NOT RUN",
+    "metal": "NOT RUN"
+   }
   }
  },
  "architectures": {

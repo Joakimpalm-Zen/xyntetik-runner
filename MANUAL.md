@@ -1757,6 +1757,7 @@ merely dense matvec/matmul support.
 | `qwen35` | Dense Qwen3.5/3.8/Ornith Gated DeltaNet plus full attention; CPU, CUDA and Metal. On Metal the whole model runs on the device (its logits within reduction-order rounding of the CPU's, `make test-metal-qwen35`, and Qwen3.5-0.8B Q8_0's greedy text identical); a model that does not fit whole, carries an adapter, drafts with `--mtp` or is a `clef` file runs on the CPU there. Qwen3.8-27B (tokenizer 0/721 after the `qwen35` rule learned `[\p{L}\p{M}]+` runs; its NextN block feeds `--draft mtp`; its own `qwen38` chat template with the reasoning-effort preamble, `reasoning_effort` xhigh/medium/low honoured); evidence in `docs/granite-42-qwen38-cert-2026-09-06.md`. CPU recurrent folds support speculative decode, grammar fast-forward, and exact shared-prefix restore. A recurrent instance forks an exact shared-prefix hit on the CPU and on CUDA, where the device fold moves through the host (R4.26.7; checked live on Qwen3.5-4B, the forked answer identical to a cold one); its own turn mark resumes the next request at the prompt boundary on CPU and CUDA alike; a CUDA-resident recurrent layer runs speculative decode (per-row recurrent checkpoints restore a partially accepted round) and declines grammar fast-forward; a Metal-resident one runs speculative decode by rolling back to the round's start and re-folding the kept rows (`--draft lookup`; its rows byte-identical to plain decoding, `make test-metal-qwen35`). |
 | `qwen35moe` | Qwen3.5 and Qwen3.6-35B-A3B and the models built on them (Ornith-1.5-35B-A3B, Sage-A1.5, occamy-1.0, MiniCPM-V-4.7-35B-A3B's language model): `qwen35`'s Gated DeltaNet and gated attention with 256 routed experts (softmax, top-8, renormalized) and a sigmoid-gated shared expert on every block. CPU, CUDA and Metal. CUDA since R4.27 A2: `make test-cuda-qwen35moe` holds it to the CPU's logits at 1e-5 on toy models, and Qwen3.6-35B-A3B's file runs with every block on the device ([the record](docs/compat-reports/qwen35moe-cuda-2026-11-05/README.md)). Metal is held to the CPU's logits on toy models only (`make test-metal-qwen35moe`): no file has run on a Mac that holds one (the 35B files are 21-22 GB). Its NextN block (an attention block with the trunk's MoE FFN) feeds `--mtp`. Checked against transformers' float32 `Qwen3_5MoeForCausalLM` on a converted random model ([the record](docs/compat-reports/qwen35moe-toy-2026-10-30/README.md)); file rows follow. |
 | `clef` | Cloudflare's Clef decision models (Cloudflare/clef on Qwen3.8-27B, Cloudflare/clef-flash on Qwen3.5-9B): the `qwen35` backbone plus the joint schema head, served at `POST /v1/systemone` and `--systemone FILE` ([Clef decisions](#clef-decisions-v1systemone)). Text input only; a request with images or videos is refused. Gold against the publisher's `joint_schema_model.py` in `docs/clef-admission-2026-10-16.md`. |
+| `qwen4exp` | Qwen3.8-Flash-Next and Qwen4-35B-A3B text exports: hyper-connection streams in place of the norms, the PLE n-gram block, Gated DeltaNet (its output gated by sigmoid), gated attention with Qwen4's sparse attention (QSA) on the CPU route, 256 experts top-8 with a gated shared expert. A text export of a checked geometry (Qwen4-35B-A3B) runs on the CPU route unasked; any other geometry, and every device route, stays behind `RUNNER_ALLOW_UNVERIFIED_QWEN4` until its own check; see Qwen4 below. |
 | `qwen3moe` | Fused and legacy split sparse-MoE layouts on CPU/CUDA; supported fused layouts on Metal. |
 | `k2-horizon` | IFM K2-Horizon, the dense members (0.9B, 3.7B, 7B): a llama-shaped decoder (GQA, SiLU MLP, NeoX rope, untied head) whose RMSNorms normalise the hidden vector in `attention.group_norm_groups` equal slices before one full-width weight (the 7B uses 4, the 0.9B 1); tokenizer pre `k2-horizon`. A grouped file runs on the CPU (the GPU backends implement full-width RMSNorm only) and refuses LoRA training by name; an ungrouped one runs on the GPU as usual. The family's larger members (per-head QK norms, an attention output gate, routed experts, value experts) are refused by name. |
 | `spark2_5` | XHToken Spark 2.5 and 2.6 (X2.5 and X2.6, 1.7B and 4B): a dense transformer with Q, K and V fused in `attn_qkv`, a 512-token sliding window on three of every four layers, NeoX rope at different widths and bases on the two layer types, a per-head sigmoid output gate and a gated exact-erf GELU; tokenizer pre `spark2_5`; its own `spark` and `spark25` chat templates. It runs on the CPU, Metal and CUDA. Metal has no erf, so its exact GELU computes erf by Abramowitz and Stegun 7.1.26 (absolute error at most 1.5e-7), where the CPU and CUDA use erff ([the record](docs/compat-reports/spark2_5-gpu-2026-10-30/README.md)). LoRA training is refused (the per-head gate is not in the backward); serving an adapter works. |
@@ -1779,6 +1780,51 @@ merely dense matvec/matmul support.
 | `olmo2` | OLMo 2 and OLMo 3: CPU yes, Metal yes, CUDA yes; CPU LoRA training yes, GPU training refused. Post-norm-only blocks and full-width QK RMS norms. [File evidence and limits](#olmo-2-and-olmo-3). |
 
 </details>
+
+#### Qwen4 (`qwen4exp` text exports)
+
+- **Routes and geometries.** The CPU route (`--gpu off`, or a machine with no device this build can use) is checked
+  against the publisher's reference for the checked geometries, today Qwen4-35B-A3B's; fine-tunes and quantized files
+  of it share the geometry (layer count and types, widths, heads, experts and top-k, the indexer, the hyper-connection
+  streams, the DeltaNet sizes and the vocabulary), and such a file runs there without any setting. Any other Qwen4
+  text export is refused on every route with a message saying its geometry is not a checked one. The device route
+  is not checked yet: a load that could take it is refused, with a message that names `--gpu off`, until its own
+  check. `RUNNER_ALLOW_UNVERIFIED_QWEN4=1` runs either for developer tests.
+- **Sparse attention.** Every fourth block is gated attention with Qwen4's indexer. A query attends the
+  top_k / 4 highest-scoring complete groups of 4 tokens (512 of them on Qwen4-35B-A3B), plus every token of its own
+  incomplete group. Below that many groups it attends everything, which is why a context up to top_k is dense.
+  - The indexer runs on the CPU route, admitted up to 33,215 tokens: the longest context checked against the
+    publisher's reference so far. It is lifted when the paging and placement evidence for longer contexts exists.
+  - On long texts the deep layers amplify rounding differences even when every routing choice is the same, so two
+    correct runs can differ at late positions. Measured on a 32,768-token text: with the same choices imposed, two
+    implementations' deep-layer activations differed by up to a few percent late in the text, while their output
+    distributions stayed within a KL divergence of 1.3e-7 at every position. The publisher's own reference code,
+    run three times on one machine, differed between runs by a mean KL divergence of up to 2.3e-5, with the same
+    top token at 99.98% of positions.
+  - Where a GPU route is possible (a device this build can use, without `--gpu off`), the context is held to top_k
+    (2,048), since the device route has no indexer yet. `--gpu off` admits more.
+  - Session images and the prefix cache are refused while the index lives beside the KV rows, because they carry
+    the rows and not the index.
+- **Ties.** The publisher ranks with `torch.topk`, whose order among equal values is not specified. Runner's rule is
+  the lower index:
+  - a group equal to the cut's score is kept lowest index first;
+  - the router selects its 8 experts on the float32 softmax probabilities (the publisher's own domain), with a tie
+    going to the lower expert index.
+  - A tie exactly at a cut is rare (two in 39,410 group cuts of one 5,992-token text) and is where the two can part.
+- **The DeltaNet output gate.** Runner gates the DeltaNet's normed output with sigmoid on this architecture, as the
+  Qwen4 config states (`output_gate_type: sigmoid`). A GGUF has no key that says which gate its checkpoint used, so a
+  checkpoint trained with another gate would load and run wrongly with nothing in the file to catch it. Read the gate
+  type from the checkpoint's own config before trusting a new one.
+- **Tokenizer.** `tokenizer.ggml.pre = "qwen4"` is the publisher's tiktoken split: the qwen35 split, with neither the
+  NFC step Qwen's tokenizer.json applies nor its merge rule (a pre-token that is a vocabulary entry is read whole).
+- **Content rule.** A control token's spelling in text is ordinary text, as the publisher's encoder reads it (its
+  `tokenize_segment(allow_special=False)`). That holds in message content and in raw text alike: `--score`, raw
+  prompts, raw completions and training text. Control tokens enter only through the template's own structure; a
+  caller who wants control ids passes ids (`--score-ids`, or an array of ids as a completion's `prompt`).
+- **Chat template.** Runner renders the publisher's chat encoder (`encoding_qwen4.py`), not the Jinja template
+  embedded in the GGUF, which the publisher marks as an approximation for other runtimes. A message whose content
+  is several text parts is tokenized part by part, as the encoder does. The embedded template joins the parts first,
+  so the ids can differ where two parts meet. A client that wants the joined reading sends one part.
 
 Admission remains layout-specific: an unsupported split expert layout, a
 non-SiLU MoE outside gemma-4's dual-branch form, or an architecture-specific
@@ -2675,7 +2721,8 @@ flags into unrelated feature sections.
 | `--score [N]` | Return teacher-forced token logprobs, NLL, perplexity and top-1 metrics as JSON over the raw `-p`/`-f` text. With `N` (1 to 256), also report each position's N most likely tokens as `[id, logprob]` pairs, best first, in a `top` array. [Details](#cli-score). |
 | `--score-out F` | With `--score`: write the JSON to F instead of stdout. |
 | `--score-tokens N` | With `--score`: score only the text's first N tokens (BOS included), so a window at the head of a long corpus fits a short context. |
-| `--score-ref F` | With `--score`: stream pre-computed reference logits from pinned manifest F (`xyntetik.runner.ref-logits.v1`, `.npy` or `raw-f32`) one row at a time (`O(V)` RAM) and report exact full-vocabulary float64 KL (`ref_rows`). |
+| `--score-ref F` | With `--score`: stream pre-computed reference logits from pinned manifest F (`xyntetik.runner.ref-logits.v1`, `.npy` or `raw-f32`) one row at a time (`O(V)` RAM) and report exact full-vocabulary float64 KL (`ref_rows`). A `topk` manifest (a reference that kept each row's K most likely ids) gives the pooled top-K KL, a lower bound on it (see `--score`). |
+| `--score-ids F` | With `--score`: score the token ids in F (a JSON array of integers) in place of a `-p`/`-f` text. No tokenizer runs and no BOS is added, so the positions are the file's own. |
 | `--decide FILE` | Typed decisions: one `/v1/decide` request per line of `FILE` (`state`, `questions[{question, options}]`), one response per line on stdout; the options are scored verbatim in context, no sampling. `-` reads stdin. |
 | `--systemone FILE` | Clef typed decisions: one `/v1/systemone` request (`model`, `state`, `questions`) per line of `FILE`, one response per line on stdout. `-` reads stdin. |
 | `--shadow-mode` | Deprecated: keeps working with a warning for the rest of 1.x and is removed no earlier than 2.0.0 ([why](#shadow-mode-what-could-your-local-model-have-done)). Install shadow mode for Claude Code and Codex if present, asking first (`--yes` skips the question); `-m MODEL` names the model the `/shadow` offload serves. Hands off to the stdlib-only Python client beside the binary (`python/src`); see the shadow-mode section. |
@@ -3623,6 +3670,33 @@ model file (`file`, `bytes`; a split set's first part and the whole set's bytes)
 `score_route` out (`scripts/score_record.py`), since it differs whenever a route switch is
 on.
 
+`--score-ids F` scores a JSON array of token ids in place of a text: no tokenizer runs and no
+BOS is added (`n_special` is 0), so a reference's own ids are scored position for position and
+no tokenizer sits in the arithmetic being compared.
+
+`RUNNER_SCORE_ROWS=N` with `RUNNER_SCORE_CHUNKED=1` is the wide route, N rows a forward (at most
+`-b`), host route only (`--gpu off`). Each row's head is computed after a plain batch forward.
+The chunked route above stops at 64 rows because it also files every row's recurrent state for
+a speculative rollback, which scoring never takes; that state is 60 MB a row on Qwen4. A file
+larger than memory reads its experts once a forward, so the forward's width sets the run's time.
+At equal width the two routes give the same bytes. `paths` reads `batch`.
+
+`RUNNER_SCORE_SOLO_FROM=N` with `RUNNER_SCORE_CHUNKED=1` scores the positions from N on one
+token a forward, the decode step's route, after a chunked prefill of the first N: generation
+after a long context, scored against the same reference.
+
+A `--score-ref` manifest of format `topk` names a reference that kept each row's K most likely
+ids: `logits.path` holds their log-probabilities ([N, K] float32), `logits.ids_path` the ids
+([N, K] int32, descending), `logits.tail_path` the log of the mass outside them ([N] float32),
+each with its sha256, `logits.shape` [N, K] and `n_vocab` the model's vocabulary (the layout
+`scripts/qwen4-reference.py` writes). Its `ref_kl_method` is `pooled-topK-f64`: the KL over the
+reference's K ids, each side's log-probability, plus one bucket holding the reference's tail mass
+against the candidate's own mass outside those ids, in float64. The reference row is normalized
+by its own total first: a file written from a float32 log-softmax is off by one constant per row
+(up to a few 1e-4 nats over a large vocabulary), which the KL would otherwise read. Merging outcomes cannot raise a
+KL divergence, so it is a lower bound on the full KL. Top-1 is the reference's first id;
+`max_abs` is the largest log-probability difference on the reference's ids.
+
 **A prefill-route reading needs `RUNNER_SCORE_CHUNKED=1`.** A solo score never reaches a
 prefill GEMM (a tensor-core route, a batched MoE kernel), so two solo scores of one file
 with and without such a route are the same bytes and measure nothing. `RUNNER_SPEC_BATCH`
@@ -4068,8 +4142,10 @@ value as it reads an unknown key.
   header lacks the architecture, block count or head counts), `invalid_setting` (an environment setting the
   planner cannot use).
 - `gates[].code`: `qwen4_unverified`, with `switch` (the setting that lifts it, `RUNNER_ALLOW_UNVERIFIED_QWEN4=1`)
-  and `context_cap` (the file's cap). A gate is not a refusal: the file can fit, and the load is held until the
-  switch is set.
+  and `context_cap` (the file's cap). It appears for a Qwen4 text export whose geometry is not a checked one (on
+  every route), and for a checked one where a device route is possible; its `message` says which. A checked
+  geometry on the CPU route (`--gpu off`) has no gate. A gate is not a refusal: the file can fit, and the load is held
+  until the switch is set.
 - `notes[].code`: `runs_on_cpu`, `available_ram_unknown`, `cpu_moe_partial` (R3.58: under `--cpu-moe N` or `auto`
   the device plan sizes a full offload), `sparse_hot_set`, `row_gathered_excluded`, `kv_ring_charged`,
   `kv_ring_cannot_form`, `kv_ring_possible` (R3.50: the cache figures are the flat cache; a load may ring the
@@ -4219,7 +4295,7 @@ engine's listener and security model unchanged.
 | `GET /v1/runner/prefix-cache` | Prefix-cache size, limits, and counters. Takes no request body and remains available while inference is active. |
 | `GET /v1/runner/provenance` | What the server can vouch for about itself, in the receipt's vocabulary: `build.binary_sha256` (the executable, hashed at start), `build.commit` and `build.dirty` (the git commit the binary was built from and whether its tracked files differed from it, stamped at build time; both `null` for a build outside git), the resident `model` (`sha256` of the file, hashed in the background when something first needs it: this route, an `expect_resident` digest, or, from the load on, a server with `--record`, `--sessions` or `--kv-snapshots`; a reload of the same unchanged file reuses its digest. `sha256_state` reads `hashing` until it is known, and `changed_since_load` with the digest withheld when the file on disk no longer has the size and timestamps it had at load), the load-time OMS `signature` verdict and `envelope` state, the `adapter` and its digest, the `profile` (device, threads, context, KV type, slots) and the effective `config`. `model` and `profile` are `null` while nothing is resident. Not an attestation: a process can only report on itself. Takes no request body. |
 | `POST /v1/runner/prefix-cache/clear` | Release cached prefixes without unloading the model. Takes no request body and remains available while inference is active. |
-| `POST /v1/runner/contexts` | Pin a named context: `{"id": ..., "prompt": ...}` (raw text) or `{"id": ..., "messages": [...], "tools": [...]}` (rendered by the model's template WITHOUT the assistant generation prompt, so it is exactly what a later request with the same leading messages renders first). The prompt is prefilled once and its KV snapshot pinned: no TTL, never evicted by traffic, counted in `RUNNER_PREFIX_CACHE_MB` (`507` with code `context_budget` when it does not fit beside the other pins). Re-pinning an id replaces it. A model the prefix cache does not serve is refused with `409` (`context_unsupported`), saying why: a ring KV layout, or an `inkling2_loop` model (Inkling 2 Mini), whose cache is its engine's own. A recurrent model (qwen35, qwen4exp, granite hybrid, nemotron-H, and lfm2 where it runs on the device) pins on CUDA and on the Metal backend as on the CPU: the pin prefills its prompt in the shape a completion's prefill takes (all but the last token, then that token alone), and the pin and each request naming it move the recurrent state through host memory, so a request naming the context answers as the automatic prefix cache does, bit for bit (R4.48.22, R4.48.22.2). On the Metal backend a cold prefill of the same prompt is not held to those bits: its one batch takes the prefill GEMM, a tolerance class against the decode matvec (measured up to `6.7e-6` in logprobs on F32 weights, `3.5e-3` on Q4_K). A request carrying `"context_id": id` must start with the context's tokens: it is refused with `404` (`context_not_found`) or `409` (`context_mismatch`, naming the first differing token) rather than served cold, and `runner_telemetry.context` reports `{id, tokens}` beside the usual `prompt_cached_tokens`. `context_id` needs the prefix cache (`cache_prompt`/`prefix_cache` not false) and is refused with `echo`/`prompt_logprobs`. A model whose template folds the system turn into the first user turn renders nothing for system messages alone and says so. Ids are 1 to 64 characters of `[A-Za-z0-9._:-]`. |
+| `POST /v1/runner/contexts` | Pin a named context: `{"id": ..., "prompt": ...}` (raw text) or `{"id": ..., "messages": [...], "tools": [...]}` (rendered by the model's template WITHOUT the assistant generation prompt, so it is exactly what a later request with the same leading messages renders first). The prompt is prefilled once and its KV snapshot pinned: no TTL, never evicted by traffic, counted in `RUNNER_PREFIX_CACHE_MB` (`507` with code `context_budget` when it does not fit beside the other pins). Re-pinning an id replaces it. A model the prefix cache does not serve is refused with `409` (`context_unsupported`), saying why: a ring KV layout, an `inkling2_loop` model (Inkling 2 Mini), whose cache is its engine's own, or a Qwen4 text export whose sparse-attention index lives beside the KV rows (the CPU route at a context past the indexer's budget), which a snapshot does not carry. A recurrent model (qwen35, qwen4exp, granite hybrid, nemotron-H, and lfm2 where it runs on the device) pins on CUDA and on the Metal backend as on the CPU: the pin prefills its prompt in the shape a completion's prefill takes (all but the last token, then that token alone), and the pin and each request naming it move the recurrent state through host memory, so a request naming the context answers as the automatic prefix cache does, bit for bit (R4.48.22, R4.48.22.2). On the Metal backend a cold prefill of the same prompt is not held to those bits: its one batch takes the prefill GEMM, a tolerance class against the decode matvec (measured up to `6.7e-6` in logprobs on F32 weights, `3.5e-3` on Q4_K). A request carrying `"context_id": id` must start with the context's tokens: it is refused with `404` (`context_not_found`) or `409` (`context_mismatch`, naming the first differing token) rather than served cold, and `runner_telemetry.context` reports `{id, tokens}` beside the usual `prompt_cached_tokens`. `context_id` needs the prefix cache (`cache_prompt`/`prefix_cache` not false) and is refused with `echo`/`prompt_logprobs`. A model whose template folds the system turn into the first user turn renders nothing for system messages alone and says so. Ids are 1 to 64 characters of `[A-Za-z0-9._:-]`. |
 | `GET /v1/runner/contexts` | The pinned contexts: `id`, `tokens`, `bytes`, `hits`, `age_seconds`. Takes no request body. |
 | `DELETE /v1/runner/contexts/{id}` | Release one context (`404` when there is none). `POST /v1/runner/prefix-cache/clear` and `/unload` release every context with the rest of the cache. |
 | `POST /v1/runner/contexts/{id}/snapshot` | With `--kv-snapshots DIR`: write context `id` to `DIR/<name>.kv` (the prefix cache's own `runner.prefix.v1` format, one entry) and `DIR/<name>.kv.json`, a `xyntetik.runner.kv_snapshot.v1` manifest naming the KV file's sha256 and size, the token count and the sha256 of the token ids, the served model's sha256 and the engine's model key, the KV type and context length, the binary's sha256, and `producer.receipt` when the body names one (`{"receipt": "receipt-<n>.json"}`, a receipt this server wrote whose chain recomputes). The manifest is chained like any record and signed with `--sign-key` (`runner attest check` verifies it). Body `{}` or `{"name", "receipt"}`; `name` defaults to the id; an existing snapshot is never overwritten (`409 snapshot_exists`). Loading is `POST /v1/runner/contexts` with `{"id": ..., "snapshot": "<name>"}`: the manifest must recompute and verify, the `.kv` bytes must be the ones it names, the model and KV type must be this server's, and the snapshot's tokens must fit this server's context, else `409` (`snapshot_record_invalid`, `snapshot_digest_mismatch`, `snapshot_model_mismatch`, `snapshot_kv_type_mismatch`). A request built on a loaded context names the snapshot in its receipt (`serve.kv_snapshot`: name, KV sha256, manifest chain hash) and replays from its prompt tokens like any other. |
@@ -4577,7 +4653,8 @@ switches:
 | `RUNNER_REPEAT_COUNT` | unset | `1` counts exact repeats for `/metrics`: per request one 64-bit fingerprint of the model, the rendered prompt, the sampling settings, the seed and the token cap, held in memory (at most 65,536) and never written; no content is kept. `runner_repeat_requests_exact_total` counts the requests seen before, and `runner_repeat_requests_cacheable_total` those of them that were greedy or seeded. The evidence an answer cache would need first. |
 | `RUNNER_MOE_PREFETCH` | per-machine auto | Compatibility fallback for `--moe-prefetch`; the CLI flag has precedence. `0`/`off` disables it and other non-empty values enable it. |
 | `RUNNER_ALLOW_UNKNOWN_ARCH` | unset | Admit a GGUF whose `general.architecture` this binary does not implement, running it through llama-style math. Unset, such a file is refused at load. Set, the load is attempted and a warning says the output may be silently wrong. Experimental, not a supported configuration. |
-| `RUNNER_ALLOW_UNVERIFIED_QWEN4` | unset | Set to `1` for developer tests that load Qwen4 text exports before validation against the publisher's reference. By default, inference is gated and `--info fit` provides a memory estimate. |
+| `RUNNER_ALLOW_UNVERIFIED_QWEN4` | unset | Set to `1` for developer tests that run a Qwen4 text export where it is not checked against the publisher's reference: a geometry other than a checked one, on any route, or the device route of any. A checked geometry on the CPU route (`--gpu off`, or a machine with no device this build can use) runs without it. By default the unchecked loads are refused, and `--info fit` reports the gate beside its memory estimate. |
+| `RUNNER_QWEN4_CTX_CAP` | 33215 | A developer switch for tests: the context a Qwen4 text export's sparse attention is admitted to on the CPU route. The default is the longest context checked against the publisher's reference so far; a result claims no context that was not run. |
 | `RUNNER_ATTN_BATCH` | on | CPU prefill attention runs a batch's rows in one thread-pool pass over (query row, head) items, instead of one pass per row. Bit-identical either way (each row and head computes in the same order); `0` restores the per-row passes, for an A/B. Measured on a 64-core Threadripper with Qwen3-0.6B Q8_0 on a shared, loaded host: the attention stage of a 588-token prefill at 16 threads took 1.3 s against 3.7 s, where the per-row passes had stopped gaining past 4 threads; end to end, interleaved 512-token rounds read 1.0x to 1.4x. |
 | `RUNNER_VRAM_PRIORITY` | `0` | Baseline for `--vram-priority`; the flag overrides it. |
 | `RUNNER_TEST_SESSION_WRITE_UNRESUMABLE` | unset | Test-only. `1` lets `--session-out` write an image for a model this binary will NOT resume (`--resume` refuses it, with the switch or without), as 1.22.0 and 1.22.1 did; it exists so the tests can hold `--resume`'s refusal of such images. Never set it to keep a session. |
@@ -4699,6 +4776,31 @@ a traced or replayed run decodes without CUDA graphs, and its trace records
 carry no `norms`); Metal's since 2026-11-03 (its one router, both the
 batched and the per-column route). Off by default, and nothing changes
 without it.
+
+The exit report also counts per layer, on the CPU routers: the routings forced, how many of them
+forced another expert SET than this run's own choice (the count above is per expert slot, so a set
+chosen in another order counts there too), and the experts swapped. A replay that forced nothing
+on a layer measured nothing there.
+
+**Qwen4's sparse attention (QSA): `RUNNER_QSA_TRACE` and `RUNNER_QSA_REPLAY`.** The same pair for
+the indexer's group selection, in the reference driver's own layout so one script reads both sides.
+`RUNNER_QSA_TRACE=dir` writes, for every layer with an indexer, `groups-LL.i32` (a row a position of
+budget / ratio int32 group ids: the complete groups the row attends, ascending, `-1` after the last)
+and `group-gap-LL.f32` (a float32 a position: this run's last kept minus its first dropped group
+score, NaN where nothing was dropped). `RUNNER_QSA_REPLAY=dir` reads `groups-LL.i32` files of that
+layout and makes every sparse row attend the recorded groups in place of its own choice. Only a row
+with more complete groups than the budget selects anything, and only those count. At exit it prints,
+per layer, the selections imposed, how many differed from this run's own, the groups swapped, and the
+sparse rows that found no recorded row. A file that is not whole rows of this model's selection, a
+group outside a row's complete groups, or a group recorded twice is refused. Both see the host
+forward; a row is written at its position's offset, so they read and write one sequence.
+
+`RUNNER_REPLAY_DIFFS=path` writes one JSONL line for every routing or selection a replay changed from
+this run's own choice, before the pin is applied: `kind` (`experts` or `groups`), `pos`, `layer`,
+`own_only` and `imposed_only`, and this run's own values at its cut (experts: `own_logprob` of each
+id in either list and `own_cut`, the log-probabilities of its last kept and first dropped expert;
+groups: `own_score`, `own_last_kept` and `own_gap`). It is how a near-tie at a cut is told from a
+defect while the replay holds everything else fixed.
 
 `test-gpu-identity` runs a MoE file twice on the device: with its own
 routing, and with the CPU run's expert choices replayed (the same pin, from

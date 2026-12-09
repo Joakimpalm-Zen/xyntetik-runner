@@ -1,0 +1,233 @@
+"""Qwen4's sparse attention (QSA) on the CPU route (R22.11), on the toy fixture.
+
+make-test-qwen4exp.py with QWEN4EXP_TEST_FUSED=1 writes a Qwen4 text export (compress ratio 4 on the attention
+block); QWEN4EXP_TEST_TOPK=8 makes its budget 2 groups, so from position 11 on a row ranks more complete groups than
+it may keep and attends a selection. The test reads the selection through RUNNER_QSA_TRACE and pins it through
+RUNNER_QSA_REPLAY:
+  - rows with no more complete groups than the budget attend every group; later rows keep exactly the budget;
+  - a cut with equal scores keeps the lower group index (the fixture has one, gap 0);
+  - a run's own selection replayed gives the same bytes and counts every imposed selection, none differing;
+  - one changed group changes that row's output only, is counted, and is written by RUNNER_REPLAY_DIFFS;
+  - the chunked score and the wide route select what the solo score selects;
+  - the context past top_k is the CPU route's: refused where a GPU route is possible, admitted with --gpu off;
+  - the toy's geometry is not a checked one, so every route needs the developer switch, and says why;
+  - counted as checked (RUNNER_TEST_QWEN4_CHECKED_TOY=1), it loads on the CPU route unasked, through the load path;
+  - session images refuse a model whose index lives beside its KV rows;
+  - speculative decoding (an MTP head, which rewinds across group boundaries) gives the greedy output.
+The model's arithmetic against the publisher's is the fixture-scale anchor's (the R22.11 receipt), not this test's.
+"""
+import json
+import os
+import pathlib
+import struct
+import subprocess
+import sys
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+TEXT = ("hello world one two three four five six seven eight nine ten hello world one two "
+        "three four five six seven eight nine ten hello world")
+GB = 2   # the budget in groups: top_k 8 / ratio 4
+
+
+def make(path, **env):
+    e = dict(os.environ, QWEN4EXP_TEST_FUSED="1", QWEN4EXP_TEST_TOPK="8", **env)
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-qwen4exp.py", str(path)],
+                   check=True, cwd=ROOT, stdout=subprocess.DEVNULL, env=e)
+    return path
+
+
+@pytest.fixture(scope="module")
+def sparse(tmp_path_factory):
+    return make(tmp_path_factory.mktemp("qsa") / "q4.gguf")
+
+
+def run(runner_bin, model, *args, **env):
+    e = {k: v for k, v in os.environ.items() if not k.startswith(("RUNNER_QSA", "RUNNER_MOE", "RUNNER_SCORE",
+                                                                   "RUNNER_REPLAY"))}
+    e["RUNNER_ALLOW_UNVERIFIED_QWEN4"] = "1"   # the toy's geometry is not a checked one (R22.11)
+    e.update({k: str(v) for k, v in env.items()})
+    p = subprocess.run([str(runner_bin), "-m", str(model), *args], cwd=ROOT, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, timeout=180, env=e)
+    return p.returncode, p.stdout, p.stderr.decode(errors="replace")
+
+
+def score(runner_bin, model, *extra, **env):
+    rc, out, err = run(runner_bin, model, "--score", "-p", TEXT, "--gpu", "off", "-c", "256", "-t", "2",
+                       *extra, **env)
+    assert rc == 0, err[-600:]
+    return json.loads(out), err
+
+
+def rows(trace_dir, layer=3):
+    b = (trace_dir / f"groups-{layer:02}.i32").read_bytes()
+    return [struct.unpack_from(f"<{GB}i", b, i * 4 * GB) for i in range(len(b) // (4 * GB))]
+
+
+def gaps(trace_dir, layer=3):
+    b = (trace_dir / f"group-gap-{layer:02}.f32").read_bytes()
+    return struct.unpack(f"<{len(b) // 4}f", b)
+
+
+def test_selection_keeps_the_budget_and_ties_to_the_lower_group(runner_bin, sparse, tmp_path):
+    plain, err = score(runner_bin, sparse)
+    assert "qsa-replay" not in err
+    traced, _ = score(runner_bin, sparse, RUNNER_QSA_TRACE=tmp_path / "t")
+    assert traced["logprobs"] == plain["logprobs"]   # tracing changes nothing
+    sel, gap = rows(tmp_path / "t"), gaps(tmp_path / "t")
+    assert len(sel) == plain["n_tokens"] - 1
+    for p, r in enumerate(sel):
+        complete = (p + 1) // 4
+        if complete <= GB:   # every complete group, -1 after them; no cut, so no gap
+            assert list(r) == list(range(complete)) + [-1] * (GB - complete)
+            assert gap[p] != gap[p]
+        else:                # exactly the budget, ascending, all complete groups
+            assert len(set(r)) == GB and list(r) == sorted(r) and all(0 <= g < complete for g in r)
+            assert gap[p] >= 0
+    ties = [p for p in range(len(gap)) if gap[p] == 0]
+    assert ties, "the fixture holds a tie at a cut"
+    # at the first tie, impose each dropped group in place of a kept one: the swap whose scores are equal is the
+    # tie, and Runner must have kept the lower index of the two
+    p = ties[0]
+    kept = list(sel[p])
+    found = False
+    for drop in [g for g in range((p + 1) // 4) if g not in kept]:
+        for i in range(GB):
+            alt = sorted(kept[:i] + kept[i + 1:] + [drop])
+            rep = tmp_path / f"r{drop}-{i}"
+            rep.mkdir()
+            b = bytearray((tmp_path / "t" / "groups-03.i32").read_bytes())
+            struct.pack_into(f"<{GB}i", b, p * 4 * GB, *alt)
+            (rep / "groups-03.i32").write_bytes(bytes(b))
+            score(runner_bin, sparse, RUNNER_QSA_REPLAY=rep, RUNNER_REPLAY_DIFFS=rep / "d.jsonl")
+            d = json.loads((rep / "d.jsonl").read_text().splitlines()[0])
+            sc = {int(k): v for k, v in d["own_score"].items()}
+            if sc[d["own_only"][0]] == sc[d["imposed_only"][0]]:
+                assert d["own_only"][0] < d["imposed_only"][0]   # equal scores: the lower group was kept
+                found = True
+    assert found, "no swap at the tied cut had equal scores"
+
+
+def test_replay_of_its_own_selection_is_byte_identical(runner_bin, sparse, tmp_path):
+    plain, _ = score(runner_bin, sparse, RUNNER_QSA_TRACE=tmp_path / "t")
+    same, err = score(runner_bin, sparse, RUNNER_QSA_REPLAY=tmp_path / "t")
+    assert same["logprobs"] == plain["logprobs"]
+    sparse_rows = sum(1 for p in range(plain["n_tokens"] - 1) if (p + 1) // 4 > GB)
+    assert (f"qsa-replay: layer 3: {sparse_rows} selections imposed, 0 of them differed from this run's own "
+            "(0 groups swapped); 0 sparse rows had no recorded row") in err
+
+
+def test_one_changed_group_moves_its_row_and_is_counted(runner_bin, sparse, tmp_path):
+    plain, _ = score(runner_bin, sparse, RUNNER_QSA_TRACE=tmp_path / "t")
+    rep = tmp_path / "r"
+    rep.mkdir()
+    b = bytearray((tmp_path / "t" / "groups-03.i32").read_bytes())
+    p = 40
+    a, c = struct.unpack_from(f"<{GB}i", b, p * 4 * GB)
+    other = next(g for g in range((p + 1) // 4) if g not in (a, c))
+    struct.pack_into(f"<{GB}i", b, p * 4 * GB, *sorted((a, other)))
+    (rep / "groups-03.i32").write_bytes(bytes(b))
+    diffs = tmp_path / "diffs.jsonl"
+    moved, err = score(runner_bin, sparse, RUNNER_QSA_REPLAY=rep, RUNNER_REPLAY_DIFFS=diffs)
+    changed = [i for i, (x, y) in enumerate(zip(plain["logprobs"], moved["logprobs"])) if x != y]
+    assert changed == [p]   # one attention layer: only that row's prediction moves
+    assert "1 of them differed from this run's own (1 groups swapped)" in err
+    line = json.loads(diffs.read_text().splitlines()[0])
+    assert (line["kind"], line["pos"], line["layer"]) == ("groups", p, 3)
+    assert line["imposed_only"] == [other] and line["own_only"] == [c]
+
+
+def test_replay_refuses_a_group_the_row_cannot_see(runner_bin, sparse, tmp_path):
+    score(runner_bin, sparse, RUNNER_QSA_TRACE=tmp_path / "t")
+    b = bytearray((tmp_path / "t" / "groups-03.i32").read_bytes())
+    struct.pack_into("<i", b, 20 * 4 * GB, 999)
+    (tmp_path / "t" / "groups-03.i32").write_bytes(bytes(b))
+    rc, _, err = run(runner_bin, sparse, "--score", "-p", TEXT, "--gpu", "off", "-c", "256",
+                     RUNNER_QSA_REPLAY=tmp_path / "t")
+    assert rc != 0 and "outside this row's" in err
+
+
+def test_chunked_and_wide_routes_select_what_solo_selects(runner_bin, sparse, tmp_path):
+    score(runner_bin, sparse, RUNNER_QSA_TRACE=tmp_path / "solo")
+    score(runner_bin, sparse, "-b", "16", RUNNER_SCORE_CHUNKED=1, RUNNER_QSA_TRACE=tmp_path / "keep")
+    wide, _ = score(runner_bin, sparse, "-b", "64", RUNNER_SCORE_CHUNKED=1, RUNNER_SCORE_ROWS=64,
+                    RUNNER_QSA_TRACE=tmp_path / "wide")
+    keep64, _ = score(runner_bin, sparse, "-b", "64", RUNNER_SCORE_CHUNKED=1, RUNNER_SPEC_BATCH=64)
+    assert rows(tmp_path / "keep") == rows(tmp_path / "solo") == rows(tmp_path / "wide")
+    assert wide["logprobs"] == keep64["logprobs"]   # the wide route and the keep route at one width
+    assert "batch" in wide["score_route"]["paths"]
+
+
+def test_wide_route_needs_the_chunked_host_score(runner_bin, sparse):
+    rc, _, err = run(runner_bin, sparse, "--score", "-p", TEXT, "--gpu", "off", "-c", "256",
+                     RUNNER_SCORE_ROWS=64)
+    assert rc != 0 and "RUNNER_SCORE_ROWS" in err
+
+
+def test_context_past_top_k_is_the_cpu_routes(runner_bin, sparse):
+    # where a device route is possible (the seam stands in for a device; the switch opens that route)
+    # the context is held to top_k
+    rc, _, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "64",
+                     RUNNER_TEST_QWEN4_DEVICE_ROUTE=1, RUNNER_ALLOW_UNVERIFIED_QWEN4=1)
+    assert rc != 0 and "--gpu off admits more" in err, err[-400:]
+    rc, _, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "64", "--gpu", "off")
+    assert rc == 0, err[-400:]
+
+
+def test_a_checked_geometry_loads_on_the_cpu_route_unasked(runner_bin, sparse):
+    # the LOAD path with a geometry counted as checked (RUNNER_TEST_QWEN4_CHECKED_TOY=1 counts the toy's): the
+    # guard runs after the binding, which sets the vocabulary, so every field it compares is set when it reads them
+    rc, out, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "16", "--gpu", "off",
+                       RUNNER_ALLOW_UNVERIFIED_QWEN4=0, RUNNER_TEST_QWEN4_CHECKED_TOY=1)
+    assert rc == 0 and out and "RUNNER_ALLOW_UNVERIFIED_QWEN4" not in err, err[-400:]
+    # its device route is still refused, with the device message
+    rc, out, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "16",
+                       RUNNER_ALLOW_UNVERIFIED_QWEN4=0, RUNNER_TEST_QWEN4_CHECKED_TOY=1, RUNNER_TEST_QWEN4_DEVICE_ROUTE=1)
+    assert rc != 0 and not out and "the device route not yet; run it with --gpu off" in err, err[-400:]
+
+
+def test_a_geometry_not_checked_needs_the_switch_on_every_route(runner_bin, sparse):
+    # the toy is not the checked geometry: refused without the switch on the CPU route too, and it says why
+    rc, out, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "16", "--gpu", "off",
+                       RUNNER_ALLOW_UNVERIFIED_QWEN4=0)
+    assert rc != 0 and not out and "this file's geometry is not one checked" in err, err[-400:]
+    rc, _, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "16", "--gpu", "off")
+    assert rc == 0 and "geometry is not checked" in err, err[-400:]
+
+
+def test_session_image_refuses_a_live_index(runner_bin, sparse, tmp_path):
+    rc, _, err = run(runner_bin, sparse, "-p", "hello world one two three", "-n", "2", "--temp", "0",
+                     "--gpu", "off", "-c", "64", "--session-out", str(tmp_path / "s.bin"))
+    assert rc != 0 and "sparse-attention index" in err
+
+
+def test_score_ids_scores_the_files_ids(runner_bin, sparse, tmp_path):
+    plain, _ = score(runner_bin, sparse)
+    ids = tmp_path / "ids.json"
+    ids.write_text(json.dumps(plain["tokens"]))
+    rc, out, err = run(runner_bin, sparse, "--score", "--score-ids", str(ids), "--gpu", "off", "-c", "256")
+    assert rc == 0, err[-400:]
+    got = json.loads(out)
+    assert got["tokens"] == plain["tokens"] and got["logprobs"] == plain["logprobs"] and got["n_special"] == 0
+    # --score-tokens N scores the file's first N ids, however long the file
+    ids.write_text(json.dumps(plain["tokens"] * 20))
+    rc, out, err = run(runner_bin, sparse, "--score", "--score-ids", str(ids), "--score-tokens", "40",
+                       "--gpu", "off", "-c", "64")
+    assert rc == 0, err[-400:]
+    assert json.loads(out)["tokens"] == (plain["tokens"] * 20)[:40]
+    ids.write_text(json.dumps([1, 2, 10 ** 6]))
+    rc, _, err = run(runner_bin, sparse, "--score", "--score-ids", str(ids), "--gpu", "off", "-c", "256")
+    assert rc != 0 and "not a token id of this vocabulary" in err
+    rc, _, err = run(runner_bin, sparse, "--score", "--score-ids", str(ids), "-p", "x", "--gpu", "off")
+    assert rc != 0 and "drop -p/-f" in err
+
+
+def test_speculative_decoding_keeps_the_greedy_output(runner_bin, tmp_path):
+    model = make(tmp_path / "q4mtp.gguf", QWEN4EXP_TEST_MTP="1")
+    args = ("-p", TEXT[:60], "-n", "48", "--temp", "0", "--gpu", "off", "-c", "160", "-t", "2")
+    rc, greedy, err = run(runner_bin, model, *args)
+    assert rc == 0, err[-400:]
+    rc, spec, err = run(runner_bin, model, *args, "--mtp")
+    assert rc == 0, err[-400:]
+    assert spec == greedy

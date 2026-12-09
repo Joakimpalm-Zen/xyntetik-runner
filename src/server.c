@@ -864,7 +864,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
     }
     int last_user = -1;
     if (tmpl_chatml_think(s->tmpl) || tmpl_qwen35(s->tmpl) || s->tmpl == TMPL_LFM2_8B ||
-        s->tmpl == TMPL_LFM2_24B || s->tmpl == TMPL_QWEN38)
+        s->tmpl == TMPL_LFM2_24B || s->tmpl == TMPL_QWEN38 || s->tmpl == TMPL_QWEN4)
         for (int i = 0; i < msgs->n; i++)
             if (!strcmp(chat_role(msgs->items[i]), "user")) last_user = i;
     // LFM2 keeps the thought of the last assistant turn only (the 8B's and
@@ -887,12 +887,15 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
         const char *turn_name = NULL;
         if (!strcmp(role, "tool")) {
             turn_name = chat_result_name(msgs, i, owned, &n_own);
-            if (!turn_name && s->tmpl != TMPL_INKLING2) turn_name = sole_tool_name(tools);
+            if (!turn_name && s->tmpl != TMPL_INKLING2 && s->tmpl != TMPL_QWEN4)
+                turn_name = sole_tool_name(tools);
             // A result that matches no prior call cannot be assigned safely
             // when several functions exist. Gemma4 and Muse put the resolved
             // name on the turn header; Harmony authors the turn by it; other
             // families still need the call/result relationship to be honest.
-            if (!turn_name && s->tmpl != TMPL_INKLING2) {
+            // Qwen4's encoder names no function on a result and orders a run
+            // by tool_call_id where it can: an unattributed result is rendered
+            if (!turn_name && s->tmpl != TMPL_INKLING2 && s->tmpl != TMPL_QWEN4) {
                 const char *id = jv_str(jv_get(msgs->items[i], "tool_call_id"),
                                         NULL);
                 char e[288];
@@ -912,6 +915,16 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
             cm[n_cm++] = (chat_msg){ .role = role, .content = "", .name = turn_name,
                                     .source = msgs->items[i],
                                     .effort = req_inkling_effort(req) };
+            continue;
+        }
+        if (s->tmpl == TMPL_QWEN4) {
+            // the renderer reads the message itself (render_qwen4): content
+            // parts, reasoning, tool calls and tool_call_id, as the encoder
+            // does. preserve_thinking false clears the reasoning of every
+            // assistant turn before the last user turn (none when there is none)
+            cm[n_cm++] = (chat_msg){ .role = role, .content = "", .source = msgs->items[i],
+                                    .no_thought = !strcmp(role, "assistant") &&
+                                                  preserve_thinking == 2 && i < last_user };
             continue;
         }
         // OLMo 3's renderer reads the turn's own functions / function_calls off it (render_olmo3)
@@ -1121,6 +1134,13 @@ static void context_pin_prompt(slot_t *s, sock_t fd, const char *prompt,
         send_error_detail(fd, 409, "this model cannot fork a pinned prefix: inkling2_loop keeps its K/V and "
                           "convolution histories in its own cache, which the shared prefix cache does not "
                           "serve (a request repeating a prefix re-prefills it)", NULL, "context_unsupported");
+        return;
+    }
+    if (rc == PFX_CTX_UNSUPPORTED && model_qsa_state_live(s->m)) {
+        send_error_detail(fd, 409, "this model cannot fork a pinned prefix: its sparse-attention index "
+                          "(Qwen4 on the CPU route, at a context past the indexer's budget) lives beside "
+                          "the KV rows, and a snapshot does not carry it (a request repeating a prefix "
+                          "re-prefills it)", NULL, "context_unsupported");
         return;
     }
     if (rc == PFX_CTX_UNSUPPORTED) {

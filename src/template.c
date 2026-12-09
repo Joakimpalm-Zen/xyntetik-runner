@@ -86,6 +86,10 @@ static int gemma4_variant(const char *meta_tmpl) {
 
 int template_detect(const char *meta_tmpl, tokenizer *tok) {
     if (meta_tmpl) {
+        // Qwen4: its GGUF carries the publisher's compatibility template, whose
+        // first line says so; Runner renders the encoder it stands in for
+        if (strstr(meta_tmpl, "Qwen4 Jinja chat template for compatibility only"))
+            return TMPL_QWEN4;
         if (strstr(meta_tmpl, "<|message_model|>") && strstr(meta_tmpl, "Thinking effort level:"))
             return TMPL_INKLING2;
 
@@ -343,6 +347,7 @@ static const struct { int tmpl; const char *name; bool flag; } TEMPLATE_NAMES[] 
     { TMPL_NEMOTRON35, "nemotron35", true },
     { TMPL_QWEN3_CODER, "qwen3-coder", true },
     { TMPL_QWEN38, "qwen38", true },
+    { TMPL_QWEN4, "qwen4", true },
     { TMPL_INKLING2, "inkling2", true },
     { TMPL_MUSE, "muse", true },
     { TMPL_HARMONY, "harmony", true },
@@ -904,6 +909,35 @@ int req_template_effort(int tmpl, struct jv *req, const char **why) {
         }
         return 0;
     }
+    if (tmpl == TMPL_QWEN4) {
+        // the encoder's THINKING_MAPPING: (enable_thinking, reasoning_effort)
+        // to the effective effort; a pair it maps to nothing is its conflict
+        // (thinking off with an effort, or on with "off"), refused as it
+        // refuses it
+        jv *kw = req ? jv_get((jv *)req, "chat_template_kwargs") : NULL;
+        jv *v  = kw ? jv_get(kw, "reasoning_effort") : NULL;
+        if (!v || v->type == J_NULL) v = req ? jv_get((jv *)req, "reasoning_effort") : NULL;
+        const char *e = v && v->type != J_NULL ? jv_str(v, NULL) : NULL;
+        if (v && v->type != J_NULL && !e) e = "";
+        int mode = req_thinking_mode(req);
+        int eff = !e ? -2 : !strcmp(e, "xhigh") ? QWEN4_EFFORT_XHIGH : !strcmp(e, "high") ? QWEN4_EFFORT_HIGH
+                : !strcmp(e, "low") ? QWEN4_EFFORT_LOW : !strcmp(e, "off") ? QWEN4_EFFORT_OFF : -1;
+        if (eff == -1) {
+            *why = "reasoning_effort must be one of xhigh, high, low, off for this model";
+            return -1;
+        }
+        if (mode == THINK_DEFAULT) return eff == -2 ? QWEN4_EFFORT_HIGH : eff;
+        if (mode == THINK_OFF) {
+            if (eff == -2 || eff == QWEN4_EFFORT_OFF) return QWEN4_EFFORT_OFF;
+            *why = "enable_thinking false conflicts with a reasoning_effort other than off for this model";
+            return -1;
+        }
+        if (eff == QWEN4_EFFORT_OFF) {
+            *why = "enable_thinking true conflicts with reasoning_effort off for this model";
+            return -1;
+        }
+        return eff == -2 ? QWEN4_EFFORT_HIGH : eff;
+    }
     if (tmpl == TMPL_QWEN38) {
         // the template's own contract: xhigh (default), medium or low
         int e = req_reasoning_effort(req);
@@ -978,7 +1012,7 @@ int req_bare_recipients(struct jv *req) {
 }
 
 bool template_think_tags(int tmpl, const char **open, const char **close) {
-    if (tmpl_chatml_think(tmpl) || tmpl == TMPL_QWEN38 ||
+    if (tmpl_chatml_think(tmpl) || tmpl == TMPL_QWEN38 || tmpl == TMPL_QWEN4 ||
         tmpl == TMPL_NEMOTRON || tmpl == TMPL_HERMES4 || tmpl == TMPL_MINICPM5 ||
         tmpl_lfm2(tmpl) ||
         tmpl == TMPL_MIMO ||
@@ -2288,6 +2322,327 @@ static size_t render_qwen3_coder(int tmpl, const chat_msg *msgs, int n_msgs,
     }
     if (add_assistant)
         off = emit(out, cap, off, "<|im_start|>assistant\n", NULL, NULL);
+    return off;
+}
+
+// ---- TMPL_QWEN4 (R22.11): the publisher's encoder, encoding_qwen4.py ------
+// Each of the encoder's segments is one emit: a protocol delimiter (its _sp,
+// control tokens recognized) is a template-owned run, a datum (its _dt: every
+// content, reasoning, tool schema and tool-call body) a caller run, and an
+// empty owned run opens every datum so two data segments never join. Under the
+// "qwen4" tokenizer every run is tokenized on its own (tokenizer.c,
+// literal_controls), as the encoder tokenizes each segment, so the ids are the
+// encoder's and a control spelling inside data stays text.
+
+// Python's str.isspace() for the code point at s (n bytes); its length in *len.
+static bool q4_space_at(const char *s, size_t n, size_t *len) {
+    unsigned char c = (unsigned char)s[0];
+    if (c < 0x80) { *len = 1; return c == ' ' || (c >= 0x09 && c <= 0x0d) || (c >= 0x1c && c <= 0x1f); }
+    uint32_t cp; size_t k;
+    if ((c & 0xe0) == 0xc0) { cp = c & 0x1f; k = 2; }
+    else if ((c & 0xf0) == 0xe0) { cp = c & 0x0f; k = 3; }
+    else { *len = 1; return false; }
+    if (k > n) { *len = 1; return false; }
+    for (size_t i = 1; i < k; i++) cp = (cp << 6) | ((unsigned char)s[i] & 0x3f);
+    *len = k;
+    return cp == 0x85 || cp == 0xa0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200a) ||
+           cp == 0x2028 || cp == 0x2029 || cp == 0x202f || cp == 0x205f || cp == 0x3000;
+}
+
+// The span of s that Python's s.strip() keeps (lead / trail select the ends).
+static void q4_strip(const char *s, bool lead, bool trail, const char **b, size_t *n) {
+    size_t len = strlen(s), i = 0, k;
+    if (lead) while (i < len && q4_space_at(s + i, len - i, &k)) i += k;
+    size_t e = len;
+    if (trail) {
+        // walk the code points from i, remembering where the last non-space ended
+        size_t j = i, keep = i;
+        while (j < len) {
+            bool sp = q4_space_at(s + j, len - j, &k);
+            j += k;
+            if (!sp) keep = j;
+        }
+        e = keep;
+    }
+    *b = s + i;
+    *n = e - i;
+}
+
+static size_t q4_sp(char *out, size_t cap, size_t off, const char *text) {
+    return text && *text ? emit_raw(out, cap, off, "%s", text, NULL) : off;
+}
+
+// a datum: an empty owned run (the segment boundary), then the caller's bytes
+static size_t q4_dt_n(char *out, size_t cap, size_t off, const char *text, size_t n) {
+    if (!text || !n) return off;
+    off = emit_raw(out, cap, off, "", NULL, NULL);
+    if (off >= cap) return off + n;
+    int k = snprintf(out + off, cap - off, "%.*s", (int)n, text);
+    return k > 0 ? off + (size_t)k : off;
+}
+
+static size_t q4_dt(char *out, size_t cap, size_t off, const char *text) {
+    return q4_dt_n(out, cap, off, text, text ? strlen(text) : 0);
+}
+
+// _render_content: a string is one datum; a part list, one datum per text part.
+// Media parts have no text-export rendering here and fail the render.
+static size_t q4_content(char *out, size_t cap, size_t off, const jv *c, bool *bad) {
+    if (!c || c->type == J_NULL) return off;
+    if (c->type == J_STR) return q4_dt(out, cap, off, c->str);
+    if (c->type == J_ARR) {
+        for (int i = 0; i < c->n; i++) {
+            const jv *part = c->items[i];
+            if (part->type == J_STR) { off = q4_dt(out, cap, off, part->str); continue; }
+            const char *ty = jv_str(jv_get((jv *)part, "type"), "");
+            if (!strcmp(ty, "text")) off = q4_dt(out, cap, off, jv_str(jv_get((jv *)part, "text"), ""));
+            else *bad = true;
+        }
+        return off;
+    }
+    sbuf b = {0};
+    jv_dump_tojson(c, &b);
+    off = q4_dt_n(out, cap, off, b.s, b.n);
+    free(b.s);
+    return off;
+}
+
+// _reasoning_to_text: a string as is, a part list's text parts joined
+static char *q4_reasoning(const jv *m) {
+    const jv *r = jv_get((jv *)m, "reasoning_content");
+    if (!r) r = jv_get((jv *)m, "reasoning");
+    sbuf b = {0};
+    if (r && r->type == J_STR) sb_put(&b, r->str, strlen(r->str));
+    else if (r && r->type == J_ARR)
+        for (int i = 0; i < r->n; i++) {
+            const jv *p = r->items[i];
+            if (p->type == J_STR) sb_put(&b, p->str, strlen(p->str));
+            else if (p->type == J_OBJ) {
+                const char *ty = jv_str(jv_get((jv *)p, "type"), NULL);
+                if (!ty || !strcmp(ty, "text")) {
+                    const char *t = jv_str(jv_get((jv *)p, "text"), "");
+                    sb_put(&b, t, strlen(t));
+                } else jv_dump_tojson(p, &b);
+            } else jv_dump_tojson(p, &b);
+        }
+    else if (r && r->type != J_NULL) jv_dump_tojson(r, &b);
+    sb_put(&b, "", 0);
+    return b.s ? b.s : strdup("");
+}
+
+// One tool call's body (_tool_call_segments): `<function=NAME>\n`, then each
+// argument as `<parameter=K>\nV\n</parameter>\n` (V verbatim when a string,
+// else JSON), then `</function>\n`. Arguments as a JSON string, an object or
+// a list of objects; anything else fails the render (the encoder's strict
+// arguments).
+static bool q4_call_body(const jv *tc, sbuf *b) {
+    const jv *fn = jv_get((jv *)tc, "function");
+    const jv *src = fn && fn->type == J_OBJ ? fn : tc;
+    const char *name = jv_str(jv_get((jv *)src, "name"), "");
+    const jv *args = jv_get((jv *)src, "arguments");
+    jv *parsed = NULL;
+    if (args && args->type == J_STR) {
+        const char *a; size_t an;
+        q4_strip(args->str, true, true, &a, &an);
+        if (an) {
+            parsed = json_parse(a, an);
+            if (!parsed) return false;
+            args = parsed;
+        } else args = NULL;
+    }
+    sb_put(b, "<function=", 10); sb_put(b, name, strlen(name)); sb_put(b, ">\n", 2);
+    bool ok = true;
+    const jv *objs[1] = { args };
+    int nobj = args && args->type == J_OBJ ? 1 : 0;
+    if (args && args->type != J_OBJ && args->type != J_ARR && args->type != J_NULL) ok = false;
+    for (int pass = 0; ok && args && pass < (args->type == J_ARR ? args->n : nobj); pass++) {
+        const jv *o = args->type == J_ARR ? args->items[pass] : objs[0];
+        if (o->type != J_OBJ) { ok = false; break; }
+        for (int k = 0; k < o->n; k++) {
+            sb_put(b, "<parameter=", 11); sb_put(b, o->keys[k], strlen(o->keys[k])); sb_put(b, ">\n", 2);
+            const jv *v = o->items[k];
+            if (v->type == J_STR) sb_put(b, v->str, strlen(v->str));
+            else jv_dump_tojson(v, b);
+            sb_put(b, "\n</parameter>\n", 14);
+        }
+    }
+    sb_put(b, "</function>\n", 12);
+    jv_free(parsed);
+    return ok && !b->failed;
+}
+
+// The message order after _reorder_tool_results: each run of tool messages
+// follows the preceding assistant's tool_calls order by tool_call_id (an id
+// the calls do not carry, or a missing one, leaves the run as it was).
+static void q4_order(const chat_msg *msgs, int n, int *order) {
+    for (int i = 0; i < n; i++) order[i] = i;
+    const jv *calls = NULL;
+    for (int i = 0; i < n; ) {
+        const jv *m = msgs[i].source;
+        if (!strcmp(msgs[i].role, "assistant")) { calls = m ? jv_get((jv *)m, "tool_calls") : NULL; i++; continue; }
+        if (strcmp(msgs[i].role, "tool")) { i++; continue; }
+        int j = i;
+        while (j < n && !strcmp(msgs[j].role, "tool")) j++;
+        // each result's call position (1-based); 0 for an unresolved one
+        int pos[256], len = j - i;
+        bool resolved = len <= 256 && calls && calls->type == J_ARR;
+        for (int r = 0; resolved && r < len; r++) {
+            const jv *tm = msgs[i + r].source;
+            const jv *cid = tm ? jv_get((jv *)tm, "tool_call_id") : NULL;
+            if (!cid || cid->type == J_NULL) cid = tm ? jv_get((jv *)tm, "id") : NULL;
+            pos[r] = 0;
+            if (cid && cid->type != J_NULL) {
+                sbuf want = {0};
+                if (cid->type == J_STR) sb_put(&want, cid->str, strlen(cid->str)); else jv_dump(cid, &want);
+                sb_put(&want, "", 0);
+                for (int c = 0; c < calls->n && !pos[r]; c++) {
+                    const jv *id = calls->items[c]->type == J_OBJ ? jv_get(calls->items[c], "id") : NULL;
+                    if (!id || id->type == J_NULL) continue;
+                    sbuf got = {0};
+                    if (id->type == J_STR) sb_put(&got, id->str, strlen(id->str)); else jv_dump(id, &got);
+                    sb_put(&got, "", 0);
+                    // duplicate ids keep their first occurrence: the first match wins
+                    if (want.s && got.s && !strcmp(want.s, got.s)) pos[r] = c + 1;
+                    free(got.s);
+                }
+                free(want.s);
+            }
+            if (!pos[r]) resolved = false;
+        }
+        if (resolved) {
+            // stable by (call position, original offset)
+            for (int a = 1; a < len; a++)
+                for (int b = a; b > 0 && pos[b - 1] > pos[b]; b--) {
+                    int t = pos[b]; pos[b] = pos[b - 1]; pos[b - 1] = t;
+                    t = order[i + b]; order[i + b] = order[i + b - 1]; order[i + b - 1] = t;
+                }
+        }
+        i = j;
+    }
+}
+
+static size_t render_qwen4(const chat_msg *msgs, int n_msgs, bool add_assistant,
+                           int thinking, const jv *tools, char *out, size_t cap,
+                           render_state *st) {
+    size_t off = 0;
+    bool bad = false;
+    int effort = thinking & THINK_EFFORT_MASK;
+    const char *eword = effort == QWEN4_EFFORT_XHIGH ? "xhigh" : effort == QWEN4_EFFORT_LOW ? "low"
+                      : effort == QWEN4_EFFORT_OFF ? "off" : "high";
+    char instr[64];
+    snprintf(instr, sizeof instr, "Reasoning effort is set to %s.", eword);
+    // the effort turn opens the conversation and takes the declarations
+    off = q4_sp(out, cap, off, "<|im_start|>system\n");
+    off = q4_dt(out, cap, off, instr);
+    bool have_tools = tools && tools->type == J_ARR && tools->n > 0;
+    if (have_tools) {
+        off = q4_sp(out, cap, off, "\n\n");
+        off = q4_sp(out, cap, off, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                    "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        for (int i = 0; i < tools->n; i++) {
+            const jv *t = tools->items[i];
+            sbuf b = {0};
+            const jv *fn = t->type == J_OBJ ? jv_get((jv *)t, "function") : NULL;
+            const char *ty = t->type == J_OBJ ? jv_str(jv_get((jv *)t, "type"), NULL) : NULL;
+            if (t->type != J_OBJ) { bad = true; break; }
+            if (fn && ty && !strcmp(ty, "function")) jv_dump_tojson(t, &b);   // as given
+            else {
+                sb_lit(&b, "{\"type\": \"function\", \"function\": ");
+                jv_dump_tojson(fn ? fn : t, &b);
+                sb_lit(&b, "}");
+            }
+            if (b.failed) { free(b.s); return SIZE_MAX; }
+            off = q4_dt_n(out, cap, off, b.s, b.n);
+            free(b.s);
+            off = q4_sp(out, cap, off, "\n");
+        }
+        off = q4_sp(out, cap, off, "</tools>\n\nIf you choose to call a function, use exactly this format:\n");
+        off = q4_sp(out, cap, off, "<tool_call>\n");
+        off = q4_dt(out, cap, off, "<function={function-name}>\n<parameter={parameter-name}>\n"
+                    "{parameter-value}\n</parameter>\n</function>\n");
+        off = q4_sp(out, cap, off, "</tool_call>");
+    }
+    off = q4_sp(out, cap, off, "<|im_end|>\n");
+    int *order = malloc(sizeof(int) * (size_t)(n_msgs > 0 ? n_msgs : 1));
+    if (!order) return SIZE_MAX;
+    q4_order(msgs, n_msgs, order);
+    for (int k = 0; k < n_msgs && !bad; k++) {
+        const chat_msg *m = &msgs[order[k]];
+        const jv *src = m->source;
+        const char *role = !strcmp(m->role, "developer") ? "system" : m->role;
+        const jv *content = src ? jv_get((jv *)src, "content") : NULL;
+        if (!strcmp(role, "system") || !strcmp(role, "user")) {
+            off = q4_sp(out, cap, off, !strcmp(role, "system") ? "<|im_start|>system\n" : "<|im_start|>user\n");
+            off = src ? q4_content(out, cap, off, content, &bad) : q4_dt(out, cap, off, m->content);
+            off = q4_sp(out, cap, off, "<|im_end|>\n");
+        } else if (!strcmp(role, "tool")) {
+            off = q4_sp(out, cap, off, "<|im_start|>tool\n");
+            off = src ? q4_content(out, cap, off, content, &bad) : q4_dt(out, cap, off, m->content);
+            off = q4_sp(out, cap, off, "\n<|im_end|>\n");
+        } else if (!strcmp(role, "assistant")) {
+            off = q4_sp(out, cap, off, "<|im_start|>assistant\n");
+            char *reason = src && !m->no_thought ? q4_reasoning(src) : strdup("");
+            if (!reason) { free(order); return SIZE_MAX; }
+            const char *rb; size_t rn;
+            q4_strip(reason, true, true, &rb, &rn);
+            off = q4_sp(out, cap, off, "<think>");
+            off = q4_dt_n(out, cap, off, rb, rn);
+            off = q4_sp(out, cap, off, "</think>");
+            free(reason);
+            // the content's outer whitespace trimmed (its first text from the
+            // left, its last from the right); a part list's inner parts as given
+            if (!src || (content && content->type == J_STR)) {
+                const char *cb; size_t cn;
+                q4_strip(src ? content->str : m->content, true, true, &cb, &cn);
+                off = q4_dt_n(out, cap, off, cb, cn);
+            } else if (content && content->type == J_ARR) {
+                int first = -1, last = -1;
+                for (int i = 0; i < content->n; i++) {
+                    const jv *p = content->items[i];
+                    const char *t = p->type == J_STR ? p->str
+                                  : !strcmp(jv_str(jv_get((jv *)p, "type"), ""), "text")
+                                  ? jv_str(jv_get((jv *)p, "text"), "") : NULL;
+                    if (!t) { bad = true; break; }
+                    if (*t) { if (first < 0) first = i; last = i; }
+                }
+                for (int i = 0; !bad && i < content->n; i++) {
+                    const jv *p = content->items[i];
+                    const char *t = p->type == J_STR ? p->str : jv_str(jv_get((jv *)p, "text"), "");
+                    const char *cb; size_t cn;
+                    q4_strip(t, i == first, i == last, &cb, &cn);
+                    off = q4_dt_n(out, cap, off, cb, cn);
+                }
+            } else if (content && content->type != J_NULL) {
+                off = q4_content(out, cap, off, content, &bad);
+            }
+            const jv *calls = src ? jv_get((jv *)src, "tool_calls") : NULL;
+            for (int c = 0; calls && calls->type == J_ARR && c < calls->n && !bad; c++) {
+                sbuf body = {0};
+                if (calls->items[c]->type != J_OBJ || !q4_call_body(calls->items[c], &body)) bad = true;
+                else {
+                    off = q4_sp(out, cap, off, "<tool_call>\n");
+                    off = q4_dt_n(out, cap, off, body.s, body.n);
+                    off = q4_sp(out, cap, off, "</tool_call>");
+                }
+                free(body.s);
+            }
+            off = q4_sp(out, cap, off, "<|im_end|>");
+            off = q4_sp(out, cap, off, "\n");
+        } else {
+            bad = true;   // the encoder's roles are system, developer, user, assistant, tool
+        }
+    }
+    free(order);
+    if (bad) return SIZE_MAX;
+    if (add_assistant) {
+        off = q4_sp(out, cap, off, "<|im_start|>assistant\n");
+        off = q4_sp(out, cap, off, "<think>");
+        if (effort == QWEN4_EFFORT_OFF) off = q4_sp(out, cap, off, "</think>");
+        if (st) {
+            st->reasoning_open = effort != QWEN4_EFFORT_OFF;
+            st->opener = st->reasoning_open ? "<think>" : NULL;
+        }
+    }
     return off;
 }
 
@@ -4886,6 +5241,8 @@ size_t render_messages_state_rf(int tmpl, const chat_msg *msgs, int n_msgs,
         return render_flint(msgs, n_msgs, add_assistant, tools, out, cap);
     case TMPL_QWEN38:
         return render_qwen38(tmpl, msgs, n_msgs, add_assistant, thinking, tools, out, cap, st);
+    case TMPL_QWEN4:
+        return render_qwen4(msgs, n_msgs, add_assistant, thinking, tools, out, cap, st);
     case TMPL_GRANITE42:
     case TMPL_NEMOTRON35:
         return render_granite42(tmpl, msgs, n_msgs, add_assistant, thinking, tools, out, cap, st);
@@ -6573,7 +6930,7 @@ const jv *tool_decl_native(int tmpl, bool strict, bool atem_tool_calling,
     // measured decision (template.h, tool_envelope.parse_only). Both choices
     // reach the client through one parser, so a call is a call on every
     // surface, streamed or buffered.
-    bool xml = tmpl == TMPL_QWEN38 || tmpl_granite42_like(tmpl) ||
+    bool xml = tmpl == TMPL_QWEN38 || tmpl == TMPL_QWEN4 || tmpl_granite42_like(tmpl) ||
                tmpl_ornith_like(tmpl) || tmpl == TMPL_QWEN3_CODER;
     // A required or named choice on these families is held by the XML
     // grammar, and that grammar has no way to enforce some schemas (a string
@@ -6753,8 +7110,8 @@ const jv *tool_decl_native(int tmpl, bool strict, bool atem_tool_calling,
     // tools_render_for (the caller's system-turn merge), so they are not in
     // skip_generic's list even though their protocol is native.
     // An XML family that fell back renders the generic system turn too.
-    bool xml_in_template = (tmpl == TMPL_QWEN38 || tmpl == TMPL_QWEN3_CODER) &&
-                           !xml_fellback;
+    bool xml_in_template = (tmpl == TMPL_QWEN38 || tmpl == TMPL_QWEN4 ||
+                            tmpl == TMPL_QWEN3_CODER) && !xml_fellback;
     // Nemotron Nano renders its declarations whenever tools are present,
     // like gemma4: its template has no tool_choice, so `none` keeps the
     // native list rather than a second, untrained protocol.
@@ -10519,7 +10876,7 @@ static int inkling2_tool_calls_parse(sbuf *content, sbuf *tc) {
 int tool_calls_parse_for(int tmpl, sbuf *content, sbuf *tc) {
     return tmpl_hermes_json(tmpl)
                                ? qwen_tool_calls_parse(content, tc)
-         : tmpl_ornith_like(tmpl) || tmpl == TMPL_QWEN38 ||
+         : tmpl_ornith_like(tmpl) || tmpl == TMPL_QWEN38 || tmpl == TMPL_QWEN4 ||
            tmpl_granite42_like(tmpl) ? ornith_tool_calls_parse(content, tc)
          : is_gemma4(tmpl)     ? gemma4_tool_calls_parse(content, tc)
          : tmpl == TMPL_INKLING2 ? inkling2_tool_calls_parse(content, tc)

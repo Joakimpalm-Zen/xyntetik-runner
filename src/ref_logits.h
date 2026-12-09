@@ -6,6 +6,20 @@
 // format (parsed via src/npy.h) or headerless `raw-f32` format (directly
 // compatible with ref_firstlight.py's `*.logits.f32` dumps).
 //
+// R22.11: format `topk` is a reference that kept each row's K most likely ids
+// only (scripts/qwen4-reference.py: top-logprobs.f32 [N, K] as logits.path,
+// top-ids.i32 [N, K] as logits.ids_path, tail-logmass.f32 [N] as
+// logits.tail_path, each with its sha256; logits.shape [N, K], n_vocab the
+// model's V). Its KL is the POOLED top-K KL: over the reference's K ids, each
+// side's log-probability, plus one bucket holding the reference's tail mass
+// against the candidate's own mass outside those ids, in float64. The
+// reference row is first normalized by its own total (its K probabilities and
+// its tail): a file written from a float32 log-softmax is off by one constant
+// per row, which the KL would otherwise read. Merging
+// outcomes cannot raise a KL divergence, so it is a lower bound on the full KL.
+// Top-1 is the reference's first id (its descending order); max_abs is then
+// the largest log-probability difference on the reference's ids.
+//
 // Memory use during scoring is O(V) (~0.8 MB for Inkling 2 Mini's V=200,058),
 // independent of sequence length N, and the KL calculation matches
 // compare_full.py's exact full-vocabulary float64 log_softmax formula.
@@ -23,7 +37,7 @@ typedef struct {
     char     manifest_sha256[65];
     char     logits_path[4096];    // resolved path on disk (regular non-symlink file)
     char     logits_rel[512];      // relative path recorded in manifest
-    char     logits_format[16];    // "npy" or "raw-f32"
+    char     logits_format[16];    // "npy", "raw-f32" or "topk"
     char     logits_sha256[65];    // lowercase 64-hex
     char     corpus_sha256[65];    // "" if omitted in manifest
     int64_t  n_rows;
@@ -33,6 +47,10 @@ typedef struct {
     int32_t  n_tokens;
     int32_t *row_indices;          // NULL if dense; strictly increasing [n_rows] if sparse
     int64_t  data_offset;          // .npy data start offset, or 0 for raw-f32
+    // format "topk": K, and the ids and tail files beside the log-probabilities
+    int32_t  topk;                 // 0 for full rows
+    char     ids_path[4096], tail_path[4096];
+    char     ids_sha256[65], tail_sha256[65];
     // Provenance metadata (owned heap strings, NULL if absent)
     char    *ref_repo;
     char    *ref_revision;
@@ -57,6 +75,9 @@ typedef struct {
 typedef struct {
     ref_logits_manifest m;
     FILE               *fp;
+    FILE               *fp_ids, *fp_tail;   // format "topk"
+    int32_t            *ids_buf;            // [topk]
+    unsigned char      *mark;               // [n_vocab], all 0 between rows
     float              *row_buf;   // [m.n_vocab]
     int64_t             cursor;    // next sparse index to check
 } ref_logits_reader;
