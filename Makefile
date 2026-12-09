@@ -4583,6 +4583,7 @@ test-gates-core: test-head-pool test-python-deps test-sample-nan test-pe-buildid
 	./$(TEST_MV_TOL) test-q40.gguf --kernel k_mvf_q4_0 --require-abs
 	RUNNER_METAL_MVG=0 ./$(TEST_MV_TOL) test-q4k.gguf --kernel k_mvf_q4_K --require-abs
 	./$(TEST_MV_TOL) test-q6k.gguf --kernel k_mvg_q6_K --require-abs
+	RUNNER_METAL_MVG=0 ./$(TEST_MV_TOL) test-q4k.gguf --batch 2 --kernel k_mvfc_q4_K --require-abs
 	./$(TEST_ATTN_TOL) test-q4k.gguf --arm coop --require-abs
 	./$(TEST_ATTN_TOL) test-q4k.gguf --arm coop q8 --require-abs
 	./$(TEST_ATTN_TOL) test-q4k.gguf --arm chunk --require-abs
