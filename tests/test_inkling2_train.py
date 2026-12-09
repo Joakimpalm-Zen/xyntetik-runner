@@ -56,6 +56,31 @@ def test_info_adapter_admits_inkling2(runner_bin, tiny_ink2, tmp_path):
     assert info["training"]["host"] == "cpu"
 
 
+def test_train_gpu_reports_inkling2_cpu_reference(runner_bin, tiny_ink2, tmp_path):
+    model = tmp_path / "tiny.gguf"
+    shutil.copy(tiny_ink2, model)
+    corpus = tmp_path / "data.txt"
+    corpus.write_text(TEXT * 4)
+    args = ["-m", model, "--train", corpus, "--train-steps", "2",
+            "--lora-rank", "4", "-s", "7", "--gpu", "off"]
+    cpu = tmp_path / "cpu.gguf"
+    requested = tmp_path / "requested.gguf"
+    env = {**os.environ, "RUNNER_GPU": "off", "CUDA_VISIBLE_DEVICES": ""}
+    _run(runner_bin, [*args, "--train-out", cpu], tmp_path, env=env)
+    run = _run(runner_bin, [*args, "--train-gpu", "--train-out", requested], tmp_path, env=env)
+    reason = "inkling2_loop uses the serial float32 CPU reference route for training"
+    assert run.stderr.count(f"train-gpu: {reason}; --train-gpu has no effect") == 1
+    assert "every weight product on the GPU" not in run.stderr
+    assert requested.read_bytes() == cpu.read_bytes()
+    receipt = tmp_path / "requested.gguf.train.json"
+    record = json.loads(receipt.read_text())
+    assert record["determinism"] == "cpu-same-binary"
+    assert record["products"] == {"device": "cpu", "reason": reason}
+    assert "--train-gpu: products ran on the GPU" not in record.get("determinism_reasons", [])
+    replay = _run(runner_bin, ["attest", "replay", receipt, "--allow-same-binary"], tmp_path, env=env)
+    assert "VERIFIED" in replay.stdout
+
+
 def test_train_loss_drops_determinism_resume_and_serve(runner_bin, tiny_ink2, tmp_path):
     model = tmp_path / "tiny.gguf"
     shutil.copy(tiny_ink2, model)

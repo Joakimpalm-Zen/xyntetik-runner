@@ -404,6 +404,12 @@ ran as a resident step; a run whose planes stop fitting partway takes the
 per-piece path for the rest, and the count says how many steps did not.
 `resident_adam_steps` counts the steps whose optimizer ran on the device.
 
+Inkling 2 Mini trains on its serial float32 CPU reference route. If you ask for
+`--train-gpu`, Runner says once that the flag has no effect, continues on the
+CPU, and writes `products.device: "cpu"` with a `products.reason` in the receipt.
+The receipt uses the CPU's determinism classification. A CUDA training run
+whose recorded device counts are all zero also reports CPU products.
+
 The weights are cached as long as the device budget allows, and the rest
 train on the CPU, where a tensor's products take the CPU's order. So the
 adapter's bits depend on that split, and the budget decides it. By default

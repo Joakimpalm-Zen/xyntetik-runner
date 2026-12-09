@@ -5823,6 +5823,9 @@ static bool train_full_prepare(cli_opts *o, cli_run *rt) {
     return true;
 }
 
+static const char train_inkling_cpu_reason[] =
+    "inkling2_loop uses the serial float32 CPU reference route for training";
+
 static bool train_prepare(cli_opts *o, cli_run *rt) {
     if (rt->m.ink2 && o->train_teacher) {
         fprintf(stderr, "error: teacher distillation (KD) does not cover inkling2_loop yet\n");
@@ -5855,7 +5858,13 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
                 "projection (alpha %g)\n", o->lora_rank,
                 (double)(2.0f * o->lora_rank));
     }
-    // R8.19 --train-gpu: every weight product of a step (the forward, the
+    // Inkling's reference engine has no training device path.
+    if (rt->m.ink2) {
+        if (o->train_gpu)
+            fprintf(stderr, "train-gpu: %s; --train-gpu has no effect\n", train_inkling_cpu_reason);
+        return true;
+    }
+    // R8.19 --train-gpu: the weight products of a step (the forward, the
     // heads, the recompute, the transposed products) on the device. Asked
     // for by name, so no device is an error, not a quiet CPU run.
     if (o->train_gpu) {
@@ -5878,9 +5887,6 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
         }
         rt->m.train_dev = true;
         model_train_pin_scratch(&rt->m);   // R8.24.1: faster copies only
-        fprintf(stderr, "train-gpu: every weight product on the GPU; the "
-                "adapter matches a CPU run within tolerance, not byte for "
-                "byte\n");
         return true;
     }
     // D8 slice 2, opt-in: run the backward's transposed matvec on the
@@ -6649,7 +6655,7 @@ static int train_ce_steps(cli_opts *o, cli_run *rt, train_ex *exs, int n_ex,
         bool norms_ok = dev || !fp_finite_f64(ml) ||
                         (full ? model_full_grad_norms(&rt->m, &gmax, &gmean)
                               : model_lora_grad_norms(&rt->m, &gmax, &gmean));
-        if (!dev && fp_finite_f64(ml) && o->train_gpu && getenv("RUNNER_TRAIN_PROF"))
+        if (!dev && fp_finite_f64(ml) && rt->m.train_dev && getenv("RUNNER_TRAIN_PROF"))
             fprintf(stderr, "train-prof: the scale and norms on the host %.3fs\n", plat_now() - tn0);
         if (dev == -2 || !fp_finite_f64(ml) || !norms_ok) {
             fprintf(stderr, "error: step %d: the loss or a gradient is not finite; "
@@ -6830,8 +6836,8 @@ static bool train_common_reasons(sbuf *why) {
 // decides its bytes is in the record and is the same on every ISA: no RUNNER_
 // switch outside the inert set, and a build whose source is a clean commit.
 static const char *train_determinism(const cli_opts *o, const cli_run *rt,
-                                     const train_teacher *tt, sbuf *why) {
-    if (rt->m.train_dev) {
+                                     const train_teacher *tt, bool cuda_products, sbuf *why) {
+    if (cuda_products) {
         train_reason(why, "--train-gpu: products ran on the GPU");
         return "gpu-within-tolerance";
     }
@@ -6878,6 +6884,17 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
     bool hash_ok = envelope_file_sha256(load_path, bsha) &&
                    envelope_file_sha256(data_path, dsha) &&
                    envelope_file_sha256(o->train_out, asha);
+    int on_dev = 0, on_cpu = 0;
+    size_t dev_b = 0, cpu_b = 0, bud = 0;
+    bool bud_set = false;
+    long dn_dev = 0, dn_failed = 0, ab_dev = 0, ab_failed = 0;
+    if (rt->m.train_dev) {
+        gpu_train_placement(&rt->m, &on_dev, &dev_b, &on_cpu, &cpu_b, &bud, &bud_set);
+        gpu_train_dn_counts(&rt->m, &dn_dev, &dn_failed);
+        gpu_train_attn_counts(&rt->m, &ab_dev, &ab_failed);
+    }
+    bool cuda_products = on_dev > 0 || dn_dev > 0 || ab_dev > 0
+                      || rt->m.train_res_steps > 0 || rt->m.train_res_adam_steps > 0;
     // The running binary's own hash and build identity, so a report tells
     // "same executable" from "same source": determinism is artifact-level (same
     // binary and inputs, same adapter bytes); another ISA profile changes the
@@ -6939,7 +6956,7 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
     sb_lit(&rec, "},");   // close the build object
     train_record_platform_json(&rec, host_libc, host_version);
     sb_lit(&rec, ",\"determinism\":\"");
-    const char *word = train_determinism(o, rt, tt, &why);   // once: sb_lit reads its argument twice
+    const char *word = train_determinism(o, rt, tt, cuda_products, &why);
     sb_lit(&rec, word);
     sb_lit(&rec, "\"");
     if (why.n) {
@@ -7040,9 +7057,10 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
             first_loss, last_loss);
     // R8.19: a device-mode run names its device; its adapter is the CPU's
     // within tolerance, so a reader comparing two records must know
-    if (rt->m.train_dev) {
+    if (cuda_products) {
         char gname[128] = "CUDA GPU";
         gpu_available(gname, (int)sizeof gname);
+        fprintf(stderr, "train-gpu: training products ran on CUDA (%d weight tensors on the device)\n", on_dev);
         sb_lit(&rec, "\"products\":{\"device\":\"cuda\",\"name\":\"");
         sb_esc(&rec, gname, strlen(gname));
         // which weights the device held: a tensor the VRAM budget kept on the
@@ -7050,15 +7068,6 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
         // write different adapters, and this says whether they did
         // the budget that decided it, and where it came from: passed back
         // as --train-gpu-budget it reproduces the split
-        int on_dev, on_cpu;
-        size_t dev_b, cpu_b, bud;
-        bool bud_set;
-        gpu_train_placement(&rt->m, &on_dev, &dev_b, &on_cpu, &cpu_b, &bud, &bud_set);
-        // R8.21: the DeltaNet recurrence's calls on the device and the ones
-        // that failed there and ran on the CPU (both 0 on other models)
-        long dn_dev, dn_failed, ab_dev, ab_failed;
-        gpu_train_dn_counts(&rt->m, &dn_dev, &dn_failed);
-        gpu_train_attn_counts(&rt->m, &ab_dev, &ab_failed);
         sb_fmt(&rec, "\",\"budget_bytes\":%llu,\"budget_from\":\"%s\","
                      "\"tensors_on_device\":%d,\"device_bytes\":%llu,"
                      "\"tensors_on_cpu\":%d,\"cpu_bytes\":%llu,"
@@ -7069,6 +7078,12 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
                on_dev, (unsigned long long)dev_b, on_cpu, (unsigned long long)cpu_b,
                dn_dev, dn_failed, ab_dev, ab_failed, rt->m.train_res_steps,
                rt->m.train_res_adam_steps);
+    } else if (o->train_gpu) {
+        const char *reason = rt->m.ink2 ? train_inkling_cpu_reason : "no CUDA training products were recorded";
+        if (!rt->m.ink2) fprintf(stderr, "train-gpu: training ran on the CPU (%s)\n", reason);
+        sb_lit(&rec, "\"products\":{\"device\":\"cpu\",\"reason\":\"");
+        sb_esc(&rec, reason, strlen(reason));
+        sb_lit(&rec, "\"},");
     }
     // R8.17: the held-out sets (rows and teacher hashed like the data), the
     // kill rule and the step a resumed run started from
