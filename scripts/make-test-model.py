@@ -61,7 +61,6 @@ ESERIES_PLE = 0
 DROP_KV = None
 FFN_WIDTHS = None  # per-layer FFN widths -> ARRAY-typed feed_forward_length
 G4HETERO = False   # gemma4 heterogeneous attention geometry (26B/12B shape)
-G4_HD32 = False    # --g4-hd32: widen every g4-hetero head to 32 (q8-able rows)
 ACT_OVERFLOW = 0   # scale on ffn_gate weights, to drive the activation extreme
 UP_SCALE = 1.0     # scale on ffn_up weights (--act-fp16-overflow)
 MUSE = False       # muse-glimmer: gated attention + QK/sandwich norms + NoPE
@@ -380,12 +379,6 @@ while i < len(args):
         # norms + per-layer output scale + logit softcap.
         G4HETERO = True
         ARCH = "gemma4"
-    elif a == "--g4-hd32":
-        # q8-able variant of --gemma4-hetero: every head 32 wide, so a q8_0
-        # KV cache can engage (blocks need row width % 32 == 0). The layer
-        # pattern, V-less full layers and per-layer KV head counts are
-        # unchanged — this exists so the tied-V x q8 refusal is testable.
-        G4_HD32 = True
     elif a == "--drop-kv":
         # "shared" (the real export shape) or "0,4,..." (hostile)
         i += 1
@@ -550,7 +543,7 @@ if LAYERS is not None:
 # head_dim 32 / 2 KV heads / no V tensor; sliding layers head_dim 16 /
 # 1 KV head / V present. Q width therefore varies 128 vs 64.
 def g4_swa(i):  return (i % 3) != 2
-def g4_hd(i):   return 32 if (G4_HD32 or not g4_swa(i)) else 16
+def g4_hd(i):   return 32 if not g4_swa(i) else 16
 def g4_kv(i):   return 1 if g4_swa(i) else 2
 
 # Layers whose K/V/K-norm tensors are left out of the file entirely.
@@ -717,10 +710,9 @@ for i in range(N_LAYER + MTP_LAYERS):
         ]
     if ESERIES_SHARED_KV or ESERIES_PLE or G4HETERO:
         head_dim = g4_hd(i) if G4HETERO else HEAD_DIM or N_EMBD // N_HEAD
-        # G4HETERO varies the K-norm weights: the tied-V derivation
-        # multiplies the stored V by exactly these, so all-ones would let
-        # an implementation that forgets the multiply pass its gate.
-        # Drawn unconditionally, for the reason the projections are.
+        # G4HETERO varies the K-norm weights, so all-ones cannot hide a
+        # forgotten multiply. Drawn unconditionally, for the reason the
+        # projections are.
         kn_data = tensor_data(head_dim) if G4HETERO else ones(head_dim)
         tensors += [
             (f"blk.{i}.attn_q_norm.weight", [head_dim], ones(head_dim)),
@@ -941,13 +933,13 @@ if G4HETERO:
         ku(f"{ARCH}.embedding_length_per_layer_input", 0),
         ku(f"{ARCH}.attention.shared_kv_layers", 0),
         ku(f"{ARCH}.attention.key_length", 32),
-        ku(f"{ARCH}.attention.key_length_swa", 32 if G4_HD32 else 16),
+        ku(f"{ARCH}.attention.key_length_swa", 16),
         kau(f"{ARCH}.attention.head_count_kv",
                    [g4_kv(i) for i in range(N_LAYER)]),
         ku(f"{ARCH}.attention.sliding_window", 32),
         kab(f"{ARCH}.attention.sliding_window_pattern", pattern),
         ku(f"{ARCH}.rope.dimension_count", 32),
-        ku(f"{ARCH}.rope.dimension_count_swa", 32 if G4_HD32 else 16),
+        ku(f"{ARCH}.rope.dimension_count_swa", 16),
         kf(f"{ARCH}.final_logit_softcapping", 30.0),
     ]
 if GRANITE:

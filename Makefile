@@ -1839,7 +1839,7 @@ $(TEST_SPEC_ID): $(TEST_SPEC_ID_SRC) $(HDR)
 # f16 and fp4 (test.gguf), q8_0 and k8v4 (head width 32), heads cut into
 # two 32-channel slices (width 64, every cache kind) and three 16-channel
 # ones (width 48, f16 and fp4), a width no slice divides (muse, 24), a
-# sliding-window ring, tied-V (gemma4-hetero) and attention sinks (gpt-oss).
+# sliding-window ring, gemma4-hetero's V-less layers and attention sinks (gpt-oss).
 TEST_ATTN_SPLIT_SRC = tests/test_attn_split.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
                       $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) \
                       $(OBJDIR)/vramreg.o $(GPU_OBJ)
@@ -1853,7 +1853,7 @@ ATTN_SPLIT_CASES = test.gguf test.gguf:fp4 attn-split-hd32.gguf \
 	attn-split-hd32.gguf:q8 attn-split-hd32.gguf:k8v4 test-muse.gguf \
 	attn-split-hd64.gguf attn-split-hd64.gguf:q8 attn-split-hd64.gguf:fp4 \
 	attn-split-hd64.gguf:k8v4 attn-split-hd48.gguf attn-split-hd48.gguf:fp4 \
-	attn-split-swa.gguf:ring attn-split-g4h.gguf:tied \
+	attn-split-swa.gguf:ring attn-split-g4h.gguf \
 	attn-split-moe.gptoss-top1.gguf
 test-attn-split: $(TEST_ATTN_SPLIT) test.gguf test-muse.gguf
 	@set -e; \
@@ -5115,7 +5115,6 @@ ROOT_PYTEST_TESTS = \
     tests/test_template_conformance_token_only.py \
     tests/test_template_kwargs.py \
     tests/test_think_replay.py \
-    tests/test_tiedv.py \
     tests/test_tier_smoke.py \
     tests/test_token_divergence.py \
     tests/test_tokenizer_corpus.py \

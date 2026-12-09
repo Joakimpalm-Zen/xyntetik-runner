@@ -5826,14 +5826,13 @@ static void kv_dirty_clamp_below(gpu_t *g, const model_t *m, int bound) {
 
 // S2 (R18.12.2) named scope guard: defer host KV copy-back only on prefill
 // (n > 1) of f32/f16 K/V on a fully device-resident dense model. Quantized K/V,
-// rings, tied-V, recurrent state, MoE, partial splits sharing the cache,
+// rings, recurrent state, MoE, partial splits sharing the cache,
 // speculative verify/keep snapshots, and training all stay eager.
 static bool kv_lazy_prefill_ok(const gpu_t *g, const model_t *m, int n, bool partial) {
     if (!g || !m || n <= 1) return false;
     if (partial || m->gpu_layers < m->n_layer) return false;       // partial split stays eager
     if (m->kv_q8 || m->kv_fp4 || m->kv_split) return false;        // quantized K/V stays eager
     if (model_kv_ring_active(m)) return false;                     // KV rings stay eager
-    if (m->tied_v) return false;                                   // tied-V stays eager
     if (model_has_recurrent(m)) return false;                      // recurrent state stays eager
     if (m->n_expert > 0) return false;                             // dense models only
     if (model_has_training_state(m)) return false;                 // training stays eager

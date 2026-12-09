@@ -1355,7 +1355,7 @@ static bool scope_reason_holds(const char *got, const char *want) {
 static int b_scope_checks(void) {
     static layer_t ly[1];
     static bool swa1[1] = { true };
-    static float knw[1], sink[1];
+    static float sink[1];
     model_t s;
     int bad = 0, cases = 0;
 #define SCOPE_RESET() do { memset(&s, 0, sizeof s); memset(ly, 0, sizeof ly); \
@@ -1379,8 +1379,6 @@ static int b_scope_checks(void) {
     SCOPE_RESET(); s.l_is_swa = swa1;   // a sliding layer without a ring: the twin's window
     SCOPE_CASE("a flat sliding layer", NULL, 0, 300, 128, 8, 4096, 4096);
     SCOPE_RESET(); ly[0].attn_sinks = sink; SCOPE_CASE("sinks", "sinks", 0, 300, 128, 8, 4096, 4096);
-    SCOPE_RESET(); s.tied_v = true; s.v_rmsnorm = true; ly[0].knorm_w = knw;
-    SCOPE_CASE("tied V", "tied-V", 0, 300, 128, 8, 4096, 4096);
     SCOPE_RESET(); s.kv_q8 = true; SCOPE_CASE("a q8 cache", "q8 or fp4", 0, 300, 128, 8, 4096, 4096);
     SCOPE_RESET(); s.kv_fp4 = true; SCOPE_CASE("an fp4 cache", "q8 or fp4", 0, 300, 128, 8, 4096, 4096);
     SCOPE_RESET(); s.kv_split = true; SCOPE_CASE("k8v4", "q8 or fp4", 0, 300, 128, 8, 4096, 4096);

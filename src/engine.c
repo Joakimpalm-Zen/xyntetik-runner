@@ -572,9 +572,9 @@ static uint64_t model_identity(const model_t *m, const tokenizer *tok, bool prio
 // position order; a flat layer's is [0, n).
 // R4.48.21: the models the shared prefix tier serves, ONE predicate for its reuse, its publish, a context pin and a
 // context import, so a pin is never accepted for a model the tier will not serve (the lists had drifted: a pin on
-// inkling2_loop was taken, copied a KV it does not use, and was never forked). Not under tied-V (pfx_save would read K
-// rows kcache does not hold); not inkling2_loop (its cache is the engine's own, ink2_cache).
-static bool pfx_tier_serves(const model_t *m) { return m && !m->tied_v && !m->ink2; }
+// inkling2_loop was taken, copied a KV it does not use, and was never forked). Not inkling2_loop (its cache is the
+// engine's own, ink2_cache).
+static bool pfx_tier_serves(const model_t *m) { return m && !m->ink2; }
 
 static int pfx_rows(const model_t *m, int l, int n) {
     return model_kv_is_ring(m, l) && n > m->kv_ring ? m->kv_ring : n;
@@ -873,8 +873,6 @@ prefix_reuse engine_prefix_reuse(engine *e, const int32_t *toks, int n) {
     // A ring snapshot holds the last positions before its end, so an entry
     // serves a shared prefix only when the ring part still covers what the
     // prefix's next position reads (pfx_ring_serves, docs/kv-ring.md).
-    // Tied-V refuses the mechanism: its K cache is smaller than kv_off
-    // describes, so the flat copy would read past kcache.
     // Refusing the shared tier must not skip the slot's own rewind: this is the
     // only call between two requests that resets e->pos, and skipping it leaves
     // the next prompt appended to stale context.
@@ -882,7 +880,7 @@ prefix_reuse engine_prefix_reuse(engine *e, const int32_t *toks, int n) {
     // the slot's own KV first: it is already in place and costs nothing (below
     // any scored rows, R3.60)
     r.keep = engine_rewind_prompt(e, toks, n);
-    if (!pfx_tier_serves(e->m)) return r;   // tied-V, inkling2_loop: no shared prefix tier
+    if (!pfx_tier_serves(e->m)) return r;   // inkling2_loop: no shared prefix tier
     if (!e->hist || n < 2) return r;
 
     pthread_mutex_lock(&PFX.mu);
@@ -968,9 +966,8 @@ prefix_reuse engine_prefix_reuse(engine *e, const int32_t *toks, int n) {
 
 void engine_prefix_publish(engine *e, const int32_t *toks, int n,
                            int fed, double prefill_s) {
-    // Under tied-V pfx_save would read K rows kv_off describes but kcache
-    // does not hold. A ring holds the prompt's end only while the slot is at
-    // it: past it, decode has recycled rows the snapshot would claim.
+    // A ring holds the prompt's end only while the slot is at it: past it,
+    // decode has recycled rows the snapshot would claim.
     bool ring = model_kv_ring_active(e->m);
     if (!pfx_tier_serves(e->m)) return;
     // R3.60: rows a scoring feed wrote are the decode route's, and a later
@@ -1483,8 +1480,8 @@ static int prefix_slot_export_impl(const engine *e, int n, const char *path,
                                    char *tmp_out, size_t tmp_cap) {
     if (!path || !*path) return PFX_CTX_IO;
     // what a pin refuses, for the same reasons: no contiguous snapshot under
-    // a ring or tied-V, and a recurrent fold belongs to position e->pos alone
-    if (!e || !e->m || !e->hist || e->m->tied_v || model_kv_ring_active(e->m) ||
+    // a ring, and a recurrent fold belongs to position e->pos alone
+    if (!e || !e->m || !e->hist || model_kv_ring_active(e->m) ||
         model_has_recurrent(e->m))
         return PFX_CTX_UNSUPPORTED;
     if (n < 1 || e->pos < n) return PFX_CTX_MISMATCH;
@@ -1628,7 +1625,7 @@ out:
 
 int prefix_slot_import(engine *e, const char *path) {
     // what prefix_slot_export writes: an attention-only layout, no ring
-    if (!e || !e->m || !e->hist || e->m->tied_v || model_kv_ring_active(e->m) ||
+    if (!e || !e->m || !e->hist || model_kv_ring_active(e->m) ||
         model_has_recurrent(e->m))
         return PFX_CTX_UNSUPPORTED;
     uint64_t bytes = 0;
@@ -1835,7 +1832,6 @@ static void kv_dump(const engine *e, int lo, int hi) {
     for (int l = 0; l < m->n_layer; l++) {
         size_t kn = model_kv_dim(m, l) > 0 ? model_k_row_bytes(m, l) : 0;
         size_t vn = model_kv_dim(m, l) > 0 ? model_v_row_bytes(m, l) : 0;
-        if (model_layer_tied_v(m, l)) kn = 0;   // a tied layer owns no K rows
         int row = model_kv_row_at(m, l, p);
         const uint8_t *k = kn ? (const uint8_t *)m->kcache + model_k_byte_off(m, l) + (size_t)row * kn : NULL;
         const uint8_t *v = vn ? (const uint8_t *)m->vcache + model_v_byte_off(m, l) + (size_t)row * vn : NULL;
@@ -3564,7 +3560,7 @@ size_t engine_state_bytes(const engine *e) {
 bool engine_state_save(const engine *e, uint8_t *dst) {
     // an image carries no ring watermark: a ring with a hole below its span
     // (a rewind before this point) cannot be imaged whole
-    if (!e || !e->m || !dst || e->m->tied_v ||
+    if (!e || !e->m || !dst ||
         (model_kv_ring_active(e->m) && e->m->kv_ring_lo > pfx_ring_first(e->m, e->pos)))
         return false;
     // R4.40: an image says how many tokens it holds, not which LongRoPE set

@@ -1,8 +1,7 @@
 """The slot still rewinds when the SHARED prefix tier is refused.
 
-A KV ring (RUNNER_KV_RING=1) and tied-V (RUNNER_TIEDV=1) both refuse the
-shared prefix cache: a ring's rows are recycled, and a tied-V K cache is
-smaller than the flat copy expects. That refusal used to return before the
+A KV ring (RUNNER_KV_RING=1) refuses the shared prefix cache: a ring's rows
+are recycled. That refusal used to return before the
 slot's own engine_rewind, which is the one call between two requests that
 resets the engine's position, so with the default cache_prompt:true the
 next prompt was appended to the previous one's context: identical prompts
@@ -44,11 +43,6 @@ def ring_model(tmp_path_factory):
     return _make(tmp_path_factory, "ringrewind", ["--swa", "32,2"])
 
 
-@pytest.fixture(scope="module")
-def tiedv_model(tmp_path_factory):
-    return _make(tmp_path_factory, "tiedvrewind", ["--gemma4-hetero"])
-
-
 def _complete(base_url):
     body = {"prompt": PROMPT, "temperature": 0, "max_tokens": 8}
     req = urllib.request.Request(
@@ -79,7 +73,3 @@ def _three_identical(runner_bin, model, env_key):
 
 def test_ring_slot_rewinds_between_requests(runner_bin, ring_model):
     _three_identical(runner_bin, ring_model, "RUNNER_KV_RING")
-
-
-def test_tiedv_slot_rewinds_between_requests(runner_bin, tiedv_model):
-    _three_identical(runner_bin, tiedv_model, "RUNNER_TIEDV")

@@ -1125,8 +1125,8 @@ static void context_pin_prompt(slot_t *s, sock_t fd, const char *prompt,
     }
     if (rc == PFX_CTX_UNSUPPORTED) {
         send_error_detail(fd, 409, "this model cannot fork a pinned prefix: its "
-                          "KV layout has no contiguous prefix (a ring or "
-                          "tied-V cache)", NULL, "context_unsupported");
+                          "KV layout has no contiguous prefix (a ring "
+                          "cache)", NULL, "context_unsupported");
         return;
     }
     if (rc == PFX_CTX_NOSPACE) {
@@ -1254,8 +1254,7 @@ static const char *session_unsupported(const model_t *m) {
     // R4.48.57: the one predicate --resume and the image writers ask; a session would hand out an image its own
     // resume refuses
     if (!model_state_resumable(m))
-        return m->tied_v ? "this model's KV layout (a tied-V cache) has no contiguous state to image"
-                         : ENGINE_STATE_UNRESUMABLE;
+        return ENGINE_STATE_UNRESUMABLE;
     if (model_has_recurrent(m) && m->gpu)
         return "a recurrent model on a device keeps state the host cannot "
                "restore; serve it with --gpu off to use sessions";

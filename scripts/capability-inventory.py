@@ -123,7 +123,7 @@ ENV_NAME_RULES = [
     ("substrate", re.compile(r"^(ALLOW_UNKNOWN_ARCH|ALLOW_UNVERIFIED_QWEN4|POPULATE|PREFETCH|TOK_REPAIR$|"
                              r"TEST_LOAD_DELAY_MS|TEST_NO_FILE_ID|TEST_NO_INODE|TEST_PARTIAL_SUFFIX$|LORA_INSTALL_FAIL)$")),
     ("execution", re.compile(r"^(ACT_TRACE|ATTN_|CPU_MOE_DEFAULT$|DEBUG_(ACT|ROUTE|TIME|VRAM)$|GPU_FALLBACK$|"
-                             r"KV_|LAYER_SIM$|MLA_|MOE_|MTP_|MV_FUSE$|SPEC_BATCH$|TIEDV|"
+                             r"KV_|LAYER_SIM$|MLA_|MOE_|MTP_|MV_FUSE$|SPEC_BATCH$|"
                              r"TEST_VRAM_FREE_MB$|"
                              # read in metal.m and by --verify's tiled replay in main.c (R3.72)
                              r"METAL_BATCH_TILES$|TEST_RAM_AVAILABLE_MB$)")),

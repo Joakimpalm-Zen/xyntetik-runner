@@ -2736,7 +2736,7 @@ static const size_t MODEL_WEIGHTS_OWNED[] = {
     offsetof(model_t, mtp_head_norm_w),
 };
 static const size_t MODEL_RUNTIME_OWNED[] = {
-    offsetof(model_t, kv_off), offsetof(model_t, kv_off_k), offsetof(model_t, ple),
+    offsetof(model_t, kv_off), offsetof(model_t, ple),
     offsetof(model_t, ple_tmp), offsetof(model_t, rope_inv_freq),
     offsetof(model_t, rope_inv_freq_local), offsetof(model_t, rope_freq_short),
     offsetof(model_t, rope_freq_long), offsetof(model_t, x), offsetof(model_t, xb),
@@ -7143,7 +7143,7 @@ static void kv_ring_unformed_note_once(const model_t *m, int n_ctx, const char *
 }
 
 // The KV cache's layout: the sliding-window ring (opt-in), every layer's
-// offset into the cache, the MTP head's region, and tied-V's K table (opt-in).
+// offset into the cache and the MTP head's region.
 static bool runtime_kv_layout(model_t *m, const model_params *p, int n_ctx) {
     // A sliding layer clamps its attention start to p - swa_window + 1, so rows
     // older than the window are written once and never read. RUNNER_KV_RING=1
@@ -7201,53 +7201,6 @@ static bool runtime_kv_layout(model_t *m, const model_params *p, int n_ctx) {
     m->kv_off[m->n_layer + 1] = m->kv_off[m->n_layer] +
         (m->mtp_ready ? (size_t)model_kv_rows(m, m->n_layer) *
                             model_kv_dim(m, m->n_layer) : 0);
-    // Tied-V (RUNNER_TIEDV=1): a gemma-4 layer with no attn_v.weight computes
-    // V as the raw K projection, so after the weightless V norm the stored V
-    // row already determines K: K = rope(V * knorm_w) — the same two steps the
-    // store path would have taken, replayed at read time. Such a layer needs
-    // no K rows at all. OPT-IN and CPU-only: the device kernels read a stored
-    // K row, and a q8 cache would re-quantize the derived row rather than
-    // read it, so both refuse loudly instead of engaging. Like the KV ring,
-    // the asymmetric layout breaks the flat-copy prefix snapshot, which
-    // fails closed in engine.c.
-    m->tied_v = false; m->kv_off_k = NULL;
-    {
-        const char *e = getenv("RUNNER_TIEDV");
-        if (e && *e && strcmp(e, "0") != 0) {
-            int n_tied = 0;
-            for (int l = 0; l < m->n_layer; l++)
-                if (model_kv_owner(m, l) == l && !m->layers[l].wv &&
-                    m->layers[l].knorm_w && m->v_rmsnorm &&
-                    model_head_dim(m, l) <= 1024)  // derivation stack buffer
-                    n_tied++;
-            if (n_tied > 0 && m->mtp_ready) {
-                fprintf(stderr, "kv: tied-V refused — the NextN/MTP head's "
-                        "KV region sits past the backbone's K table\n");
-            } else if (n_tied > 0 && p->gpu_mode != GPU_OFF) {
-                fprintf(stderr, "kv: tied-V refused — the GPU attention "
-                        "kernels read a stored K row; rerun with --gpu off\n");
-            } else if (n_tied > 0 && (m->kv_q8 || m->kv_fp4 || m->kv_split || m->kv_f32)) {
-                fprintf(stderr, "kv: tied-V refused — a %s cache would "
-                        "re-quantize the derived K row rather than read it; "
-                        "use the default f16 KV\n",
-                        model_kv_name(m));
-            } else if (n_tied > 0) {
-                m->kv_off_k = malloc(sizeof(size_t) * (m->n_layer + 1));
-                if (!m->kv_off_k) return false;
-                m->tied_v = true;
-                m->kv_off_k[0] = 0;
-                for (int l = 0; l < m->n_layer; l++)
-                    m->kv_off_k[l + 1] = m->kv_off_k[l] +
-                        ((model_kv_owner(m, l) == l && !model_layer_tied_v(m, l))
-                             ? (size_t)model_kv_rows(m, l) * model_kv_dim(m, l)
-                             : 0);
-                fprintf(stderr, "kv: tied-V on — %d layers derive K from the "
-                        "stored V (K = rope(V*w)); K cache %zu -> %zu bytes\n",
-                        n_tied, model_v_boundary_bytes(m, m->n_layer),
-                        model_k_boundary_bytes(m, m->n_layer));
-            }
-        }
-    }
     return true;
 }
 
@@ -7732,12 +7685,10 @@ static bool model_alloc_runtime(model_t *m, const model_params *p) {
     int xdim   = q_dim > m->n_embd ? q_dim : m->n_embd;
     m->xdim    = xdim;   // cached so the forward paths reuse it (RNC-3)
     int B      = m->n_batch;
-    // the V table always spans the head's region too; the tied-V K table
-    // (kv_off_k, n_layer+1 entries) exists only when the head is refused
-    // kv_bytes is 0 when V is the K table (the absorbed MLA form)
+    // both tables span the head's region too; kv_bytes is 0 when V is the K
+    // table (the absorbed MLA form)
     size_t kv_bytes = model_kv_v_shared(m) ? 0 : model_v_boundary_bytes(m, m->n_layer + 1);
-    size_t k_bytes  = m->kv_off_k ? model_k_boundary_bytes(m, m->n_layer)
-                                  : model_k_boundary_bytes(m, m->n_layer + 1);
+    size_t k_bytes  = model_k_boundary_bytes(m, m->n_layer + 1);
     if (!runtime_buffers(m, n_ctx, B, q_dim, kv_dim, xdim, kv_bytes, k_bytes))
         return false;
 
@@ -8421,26 +8372,6 @@ static void rope_apply(model_t *m, float *v, int n_heads, int pos, int layer) {
     }
 }
 
-// Rope one head's slice in place. rope_apply() strides over n_heads of a full
-// row; the tied-V derivation needs exactly one head at one position, so this
-// is the same rotation with the head loop removed — one definition of the
-// angles, shared through the same tables.
-static void rope_head(const model_t *m, float *p, int layer, int pos) {
-    bool local = model_is_swa(m, layer);
-    int half   = model_rope_dim(m, layer) / 2;
-    const float *fr = local ? m->rope_inv_freq_local : m->rope_inv_freq;
-    float ms = model_rope_mscale(m, layer);
-    for (int j = 0; j < half; j++) {
-        float a = pos * fr[j];
-        float c = cosf(a) * ms, sn = sinf(a) * ms;
-        float *p0 = m->rope_neox ? p + j : p + 2 * j;
-        float *p1 = m->rope_neox ? p + j + half : p0 + 1;
-        float x0 = *p0, x1 = *p1;
-        *p0 = x0 * c - x1 * sn;
-        *p1 = x0 * sn + x1 * c;
-    }
-}
-
 typedef struct {
     model_t *m;
     const uint8_t *kc, *vc; // this layer's cache (f16 rows or q8_0 blocks)
@@ -8454,11 +8385,6 @@ typedef struct {
     int kk, vk;             // K / V cache kind: 0 f16, 1 q8_0, 2 fp4
     float scale;
     const float *sinks;     // gpt-oss per-head sink logits, or NULL
-    // tied-V: this layer stores no K rows. K is derived per position from the
-    // stored V as rope(V * knw), which is what makes the K cache unnecessary.
-    bool         tied;
-    const float *knw;       // attn_k_norm weights [hd] (set when tied)
-    int          layer;
 } attn_job;
 
 // One head's scores att[t] = q.k_t * scale for t in [t_lo, t_hi]. Each score
@@ -8475,41 +8401,24 @@ static __attribute__((noinline)) void attn_scores(const attn_job *j, int h,
     float *att = m->att + (size_t)h * m->n_ctx;
     int kvh = h / kv_mul;
     size_t hoff_k = kv_bytes_of_kind(j->kk, (size_t)kvh * hd);
-    size_t hoff_v = kv_bytes_of_kind(j->vk, (size_t)kvh * hd);
     for (int t = t_lo; t <= t_hi; t++) {
         // att[] stays indexed by ABSOLUTE position (it is n_ctx wide and
         // softmax works on the [t0, pos] span); only the cache row moves.
         size_t slot = j->ring ? (size_t)(t % j->ring) : (size_t)t;
         float s;
-        if (j->tied) {
-            // no K row exists: rebuild this head's K from the stored V.
-            // V is the weightless-normed raw projection, so K1 = V*w and
-            // K = rope(K1) — the same two steps the store path would have
-            // taken, replayed at read time against the cached V. (tied
-            // implies an f16 cache; q8 is refused at activation.)
-            float kb[1024];
-            const f16_t *vh0 = (const f16_t *)(j->vc + slot * j->v_row_b + hoff_v);
-            for (int i = 0; i < hd; i++)
-                kb[i] = f16_load(vh0 + i) * j->knw[i];
-            if (model_layer_ropes(m, j->layer))
-                rope_head(m, kb, j->layer, t);
+        const uint8_t *kt = j->kc + slot * j->k_row_b + hoff_k;
+        if (j->kk == 2) {
+            s = fp4_dot_row(kt, qh, hd);
+        } else if (j->kk == 1) {
+            s = vec_dot(T_Q8_0, kt, qh, hd);
+        } else if (j->kk == 3) {
+            const float *kf = (const float *)kt;
             s = 0;
-            for (int i = 0; i < hd; i++) s += qh[i] * kb[i];
+            for (int i = 0; i < hd; i++) s += qh[i] * kf[i];
         } else {
-            const uint8_t *kt = j->kc + slot * j->k_row_b + hoff_k;
-            if (j->kk == 2) {
-                s = fp4_dot_row(kt, qh, hd);
-            } else if (j->kk == 1) {
-                s = vec_dot(T_Q8_0, kt, qh, hd);
-            } else if (j->kk == 3) {
-                const float *kf = (const float *)kt;
-                s = 0;
-                for (int i = 0; i < hd; i++) s += qh[i] * kf[i];
-            } else {
-                const f16_t *kh = (const f16_t *)kt;
-                s = 0;
-                for (int i = 0; i < hd; i++) s += qh[i] * f16_load(kh + i);
-            }
+            const f16_t *kh = (const f16_t *)kt;
+            s = 0;
+            for (int i = 0; i < hd; i++) s += qh[i] * f16_load(kh + i);
         }
         att[t] = s * j->scale;
     }
@@ -8693,14 +8602,6 @@ static void attn_run(model_t *m, attn_job *j, int n_head) {
 // forward pass to stderr. Off by default; zero cost when unset (one cached
 // getenv + a predictable branch per dumped tensor).
 
-static bool tiedv_check(void) {
-    static _Atomic int on = -1;
-    if (on < 0) {
-        const char *e = getenv("RUNNER_TIEDV_CHECK");
-        on = e && *e && strcmp(e, "0") != 0 ? 1 : 0;
-    }
-    return on != 0;
-}
 static int dbg_act_mode(void) {
     static _Atomic int mode = -1;
     if (mode < 0) {
@@ -11407,11 +11308,10 @@ bool model_has_recurrent(const model_t *m) {
 static bool rec_fold(const model_t *m) { return model_has_recurrent(m) && !m->ink2; }
 // R4.48.57: whether a session image of this model can be resumed at all, the ONE predicate the image's reader
 // (engine_state_load) and every writer (engine_state_save, --session-out / --suspend-after at the start, the server's
-// POST /v1/runner/sessions) ask, so they cannot drift apart: not a tied-V cache, and no recurrent state the image
-// does not carry (inkling2_loop's short-convolution histories live in its own cache: rec_fold). A ring with a gap
+// POST /v1/runner/sessions) ask, so they cannot drift apart: no recurrent state the image does not carry (inkling2_loop's short-convolution histories live in its own cache: rec_fold). A ring with a gap
 // below its span depends on the run (a rewind), and engine_state_save refuses that one when it arises
 bool model_state_resumable(const model_t *m) {
-    return m && !m->tied_v && (!model_has_recurrent(m) || rec_fold(m));
+    return m && (!model_has_recurrent(m) || rec_fold(m));
 }
 
 void model_recurrent_reset(model_t *m) {
@@ -11873,14 +11773,6 @@ bool model_lora_serve_supported(const model_t *m, char *why, size_t cap) {
     if (m->moe_gemma) {
         snprintf(why, cap, "--lora does not cover the gemma-4 dual-branch "
                  "FFN yet");
-        return false;
-    }
-    if (m->tied_v) {
-        // A K-side adapter delta would be silently dropped at read time on a
-        // tied layer (K is derived from the stored V, which the hook never
-        // touched), so the combination refuses rather than degrades.
-        snprintf(why, cap, "--lora cannot run with RUNNER_TIEDV — the derived "
-                 "K rows bypass the adapter hooks; unset RUNNER_TIEDV");
         return false;
     }
     return true;
@@ -12757,7 +12649,7 @@ bool model_attn_ref(int T, int n_head, int kv_mul, int hd, int swa, float scale,
         attn_job aj = { &mm, kc, vc, q + (size_t)t * q_dim, ao + (size_t)t * q_dim, t,
                         swa > 0 && t - swa + 1 > 0 ? t - swa + 1 : 0,   // attn_window_start's rule
                         hd, kv_dim, k_row_b, v_row_b, 0,
-                        kind_k, kind_v, scale, NULL, false, NULL, 0 };
+                        kind_k, kind_v, scale, NULL };
         attn_run(&mm, &aj, n_head);
     }
     free(mm.att);
@@ -12871,9 +12763,8 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
     // (V is the raw K projection, gemma-4's full-attention layers), the
     // shared KV of the E-series (a sharing layer's dK/dV flow to the owner's
     // projections) and the per-layer embedding branch are in the backward,
-    // pinned by the gemma4, tied-V and E-series fixtures. Still out: the
-    // derived-K cache layout (RUNNER_TIEDV), sinks, ungated FFNs.
-    else if (m->tied_v) r = "derived-K cache layout (RUNNER_TIEDV)";
+    // pinned by the gemma4, V-less and E-series fixtures. Still out: sinks,
+    // ungated FFNs.
     // R8.16 (2026-10-23): partial-dimension rope trains (rope_unapply
     // rotates the same rope_dim dims the forward does; gated on llama and
     // neox fixtures rotating half of each head). That refusal had been what
@@ -13688,13 +13579,11 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
         if (vnorm && !ly->wv)
             memcpy(vpre + (size_t)t * kv_dim, kpre + (size_t)t * kv_dim,
                    sizeof(float) * (size_t)kv_dim);
-        // the derived-K cache layout (m->tied_v) is refused above, so the
-        // attention below always reads real K and V rows
         if (!dev_attn) {
             attn_job aj = { m, kc_l, vc_l, qt, ao + (size_t)t * q_dim, t,
                            attn_window_start(swa, t),
                            hd, kv_dim, k_row_b, v_row_b, 0,
-                           model_kv_kind_k(m), model_kv_kind_v(m), scale, NULL, false, NULL, l };
+                           model_kv_kind_k(m), model_kv_kind_v(m), scale, NULL };
             attn_run(m, &aj, n_head);
         }
     }
@@ -13707,8 +13596,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
                 attn_job aj = { m, kc_l, vc_l, q + (size_t)t * q_dim, ao + (size_t)t * q_dim, t,
                                attn_window_start(swa, t),
                                hd, kv_dim, k_row_b, v_row_b, 0,
-                               model_kv_kind_k(m), model_kv_kind_v(m), scale, NULL, false,
-                               NULL, l };
+                               model_kv_kind_k(m), model_kv_kind_v(m), scale, NULL };
                 attn_run(m, &aj, n_head);
             }
     }
@@ -16942,39 +16830,6 @@ static void trace_layer_cfg(model_t *m, const fwd_layer *c) {
     dbg_stat("post-attn-norm", l, m->xb + (size_t)(n - 1) * xdim, n_embd);
 }
 
-static void tiedv_check_row(model_t *m, const fwd_layer *c, int b) {
-    const layer_t *ly = c->ly;
-    const int l = c->l, pos = c->pos, hd = c->hd, n_kv = c->n_kv, kv_dim = c->kv_dim;
-    // TIED-V CHECK (RUNNER_TIEDV_CHECK=1, diagnostic only), placed
-    // AFTER rope so both sides are the post-rope rows the cache
-    // actually stores: the derived rope(V*w) against the K the store
-    // path computed. Prints per-row f32/f16 agreement so a real model
-    // can certify the derivation before RUNNER_TIEDV trusts it.
-    if (!ly->wv && ly->knorm_w && m->v_rmsnorm && tiedv_check()
-        && kv_dim <= 8192) {
-        const float *V = m->v_tmp + (size_t)b * kv_dim;
-        const float *K = m->k_tmp + (size_t)b * kv_dim;   // post-rope
-        float drv[8192];
-        for (int i = 0; i < kv_dim; i++)
-            drv[i] = V[i] * ly->knorm_w[i % hd];          // = K1
-        if (model_layer_ropes(m, l))
-            rope_apply(m, drv, n_kv, pos + b, l);         // = rope(V*w)
-        double worst = 0; long same16 = 0, exact32 = 0;
-        for (int i = 0; i < kv_dim; i++) {
-            if (drv[i] == K[i]) exact32++;
-            if (f32_to_f16(drv[i]) == f32_to_f16(K[i])) same16++;
-            double d = fabs((double)drv[i] - (double)K[i]);
-            double den = fabs((double)K[i]);
-            double rel = den > 0 ? d / den : d;
-            if (rel > worst) worst = rel;
-        }
-        fprintf(stderr, "tiedv L%-2d pos%-5d: f32 %ld/%d exact, worst "
-                "rel %.3e | f16 rows agree %ld/%d (%.4f%%)\n",
-                l, pos + b, exact32, kv_dim, worst, same16, kv_dim,
-                100.0 * (double)same16 / kv_dim);
-    }
-}
-
 // ---- forward_layer's stages
 
 // The mixer's input: the attention norm, or on hyper-connections the PLE
@@ -17213,20 +17068,16 @@ NUM_STAGE void attn_rope_store(model_t *m, const fwd_layer *c) {
                     kn_width, m->rms_eps);
         if (model_layer_ropes(m, l))
             rope_apply(m, m->k_tmp + (size_t)b * kv_dim, n_kv, pos + b, l);
-        tiedv_check_row(m, c, b);
         size_t slot = (size_t)model_kv_row_at(m, l, pos + b);
         uint8_t *kc = kc_l + slot * k_row_b;
         uint8_t *vc = vc_l + slot * v_row_b;
-        bool tied = model_layer_tied_v(m, l);
         int kk = model_kv_kind_k(m), vk = model_kv_kind_v(m);
         const float *ksrc = m->k_tmp + (size_t)b * kv_dim;
         const float *vsrc = m->v_tmp + (size_t)b * kv_dim;
-        if (!tied) {   // a tied layer owns no K rows to write into
-            if (kk == 3)      memcpy(kc, ksrc, sizeof(float) * (size_t)kv_dim);
-            else if (kk == 2) fp4_quant_row(ksrc, kc, kv_dim);
-            else if (kk == 1) q8_quant_row(ksrc, kc, kv_dim);
-            else for (int i = 0; i < kv_dim; i++) ((f16_t *)kc)[i] = f32_to_f16(ksrc[i]);
-        }
+        if (kk == 3)      memcpy(kc, ksrc, sizeof(float) * (size_t)kv_dim);
+        else if (kk == 2) fp4_quant_row(ksrc, kc, kv_dim);
+        else if (kk == 1) q8_quant_row(ksrc, kc, kv_dim);
+        else for (int i = 0; i < kv_dim; i++) ((f16_t *)kc)[i] = f32_to_f16(ksrc[i]);
         if (model_kv_v_shared(m)) continue;   // V is the row K's store just wrote
         if (vk == 3)      memcpy(vc, vsrc, sizeof(float) * (size_t)kv_dim);
         else if (vk == 2) fp4_quant_row(vsrc, vc, kv_dim);
@@ -17240,7 +17091,7 @@ NUM_STAGE void attn_rope_store(model_t *m, const fwd_layer *c) {
         int kk = model_kv_kind_k(m), vk = model_kv_kind_v(m);
         if (kk == 0 || vk == 0) {
             size_t dslot = (size_t)model_kv_row_at(m, l, pos + n - 1);
-            if (kk == 0 && !model_layer_tied_v(m, l))
+            if (kk == 0)
                 dbg_stat_f16("k-cached", l,
                     (const f16_t *)(kc_l + dslot * k_row_b), kv_dim);
             if (vk == 0)
@@ -17285,8 +17136,7 @@ static attn_job attn_row_job(model_t *m, const fwd_layer *c, int b) {
     attn_job aj = { m, c->kc_l, c->vc_l, m->q + (size_t)b * c->q_dim,
                     m->xb2 + (size_t)b * c->xdim, p, t0, c->hd, c->kv_dim,
                     c->k_row_b, c->v_row_b, model_kv_is_ring(m, l) ? m->kv_ring : 0,
-                    model_kv_kind_k(m), model_kv_kind_v(m), c->scale, c->ly->attn_sinks,
-                    model_layer_tied_v(m, l), c->ly->knorm_w, l };
+                    model_kv_kind_k(m), model_kv_kind_v(m), c->scale, c->ly->attn_sinks };
     return aj;
 }
 
@@ -17394,7 +17244,6 @@ const char *model_attn_dev_why(const model_t *m, int l, int pos, int n, int hd, 
     if (m->mla_kv_lora > 0) return "MLA attention";
     if (model_kv_is_ring(m, l)) return "a ring layer's K/V rows";
     if (ly->attn_sinks) return "attention sinks";
-    if (model_layer_tied_v(m, l)) return "a tied-V layer";
     int kk = model_kv_kind_k(m), vk = model_kv_kind_v(m);
     if ((kk != 0 && kk != 3) || (vk != 0 && vk != 3)) return "a q8 or fp4 K/V cache";
     if (hd < 1 || hd > 512) return "a head wider than 512";

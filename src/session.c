@@ -88,8 +88,8 @@ bool session_write(const char *path, const engine *e, const session_meta *mt,
     uint8_t *state = malloc(sn ? sn : 1);
     if (!state || !engine_state_save(e, state)) {
         free(state);
-        fprintf(stderr, "error: session: this model's KV layout (a ring or tied-V "
-                "cache) cannot be imaged\n");
+        fprintf(stderr, "error: session: this model's KV layout (a ring cache) "
+                "cannot be imaged\n");
         return false;
     }
     sbuf h = {0};

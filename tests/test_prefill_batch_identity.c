@@ -127,7 +127,7 @@ static void prompt_tokens(const model_t *m, int32_t *t, int n) {
 }
 
 static const uint8_t *k_row(const model_t *m, int l, int p) {
-    size_t kn = model_kv_dim(m, l) > 0 && !model_layer_tied_v(m, l) ? model_k_row_bytes(m, l) : 0;
+    size_t kn = model_kv_dim(m, l) > 0 ? model_k_row_bytes(m, l) : 0;
     return kn ? (const uint8_t *)m->kcache + model_k_byte_off(m, l) +
                 (size_t)model_kv_row_at(m, l, p) * kn : NULL;
 }
