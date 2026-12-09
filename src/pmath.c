@@ -5,8 +5,8 @@
 // binary (including -ffast-math engine units) sees declarations only, so
 // fast-math reassociation and FMA contraction can never alter a Cody-Waite
 // reduction or Horner step at any call site.
-#ifndef RUNNER_PMATH_STRICT_BODIES
-#error "src/pmath.c must be compiled with PMATH_CFLAGS (-DRUNNER_PMATH_STRICT_BODIES -fno-fast-math -ffp-contract=off)"
+#if !defined(RUNNER_PMATH_STRICT_BODIES) || !defined(RUNNER_PMATH_IMPL)
+#error "src/pmath.c must be compiled with PMATH_CFLAGS (-DRUNNER_PMATH_STRICT_BODIES -DRUNNER_PMATH_IMPL -fno-fast-math -ffp-contract=off)"
 #endif
 #if defined(__FAST_MATH__)
 #error "src/pmath.c must never be compiled with -ffast-math"

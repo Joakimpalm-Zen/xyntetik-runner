@@ -36,6 +36,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#if !defined(RUNNER_PMATH_STRICT_BODIES) || defined(RUNNER_PMATH_IMPL)
 // Double helpers (compiled once in src/pmath.c under strict float flags)
 double pm_ldexp2(double x, int k);
 double pm_exp_d(double x);
@@ -49,6 +50,7 @@ float p_sinf(float x);
 float p_cosf(float x);
 float p_tanhf(float x);
 float p_powf(float x, float y);
+#endif
 
 // Array float entry points (compiled once in src/pmath.c under strict flags,
 // vectorized across independent lanes with zero contraction/reassociation)
@@ -61,9 +63,10 @@ void p_tanhf_arr(float *dst, const float *src, int n);
 void p_powf_arr(float *dst, const float *x, const float *y, int n);
 
 // Inline bodies: visible ONLY to files the Makefile marks strict with
-// -DRUNNER_PMATH_STRICT_BODIES (src/pmath.c and the strict reference gate).
-// Fast-math translation units never see a body, and requesting one under
-// __FAST_MATH__ stops the compile.
+// -DRUNNER_PMATH_STRICT_BODIES (src/pmath.c, the five Inkling objects built
+// with INKLING2_CFLAGS, and the strict reference gate). Fast-math translation
+// units never see a body, and requesting one under __FAST_MATH__ stops the
+// compile.
 #ifdef RUNNER_PMATH_STRICT_BODIES
 #if defined(__FAST_MATH__)
 #error "src/pmath.h: strict pmath bodies requested under -ffast-math; compile with -fno-fast-math -ffp-contract=off"
@@ -75,7 +78,17 @@ void p_powf_arr(float *dst, const float *x, const float *y, int n);
 #pragma STDC FP_CONTRACT OFF
 #endif
 
-static inline double pm_ldexp2_body(double x, int k) {
+// src/pmath.c compiles with RUNNER_PMATH_IMPL to export the non-inline external
+// symbols from *_body helpers; strictly compiled callers (e.g. the five Inkling
+// objects built with INKLING2_CFLAGS) compile without RUNNER_PMATH_IMPL and get
+// direct static inline definitions matching pre-R6.164 pmath.h token-for-token.
+#ifdef RUNNER_PMATH_IMPL
+#define PMATH_DEF(name) name##_body
+#else
+#define PMATH_DEF(name) name
+#endif
+
+static inline double PMATH_DEF(pm_ldexp2)(double x, int k) {
     // x * 2^k by exponent arithmetic, exact
     union { double d; uint64_t u; } v;
     while (k > 1000) { v.d = 0x1p1000; x *= v.d; k -= 1000; }
@@ -84,7 +97,7 @@ static inline double pm_ldexp2_body(double x, int k) {
     return x * v.d;
 }
 
-static inline double pm_exp_d_body(double x) {
+static inline double PMATH_DEF(pm_exp_d)(double x) {
     // exp(x) = 2^k * exp(r), r = x - k*ln2 in [-ln2/2, ln2/2]
     if (x != x) return x;                 // NaN: the int conversion below is undefined on it
     if (x > 709.0) return 1.0 / 0.0;
@@ -110,10 +123,10 @@ static inline double pm_exp_d_body(double x) {
     p = p * r + 0.5;
     p = p * r + 1.0;
     p = p * r + 1.0;
-    return pm_ldexp2_body(p, k);
+    return PMATH_DEF(pm_ldexp2)(p, k);
 }
 
-static inline double pm_log_d_body(double x) {
+static inline double PMATH_DEF(pm_log_d)(double x) {
     // log(x) = k*ln2 + 2*atanh(s), s = (m-1)/(m+1), m in [sqrt(1/2), sqrt(2))
     if (x != x) return x;                       // NaN in, NaN out
     if (x <= 0.0) return x == 0.0 ? -1.0 / 0.0 : 0.0 / 0.0;
@@ -141,7 +154,7 @@ static inline double pm_log_d_body(double x) {
     return (double)k * 6.93147180559945309417e-01 + 2.0 * s * p;
 }
 
-static inline void pm_sincos_d_body(double x, double *sn, double *cs) {
+static inline void PMATH_DEF(pm_sincos_d)(double x, double *sn, double *cs) {
     // reduce by pi/2: x = k*(pi/2) + r, |r| <= pi/4, then Taylor on r
     const double pio2_hi = 1.57079632679489655800e+00;
     const double pio2_lo = 6.12323399573676603587e-17;
@@ -193,7 +206,7 @@ static inline void pm_sincos_d_body(double x, double *sn, double *cs) {
 // -ffp-contract=off -fno-trapping-math).
 // - for every float that is not a NaN, the exact bits of (float)pm_exp_d((double)x);
 // - for a NaN, the input NaN quieted (sign and payload preserved, quiet bit set).
-static inline float p_expf_body(float x) {
+static inline float PMATH_DEF(p_expf)(float x) {
     const double ln2_hi = 6.93147180369123816490e-01;
     const double ln2_lo = 1.90821492927058770002e-10;
     const double inv_ln2 = 1.44269504088896338700e+00;
@@ -233,11 +246,11 @@ static inline float p_expf_body(float x) {
     return o;
 }
 
-static inline float p_logf_body(float x)  { return (float)pm_log_d_body((double)x); }
-static inline float p_sinf_body(float x)  { double s, c; pm_sincos_d_body((double)x, &s, &c); return (float)s; }
-static inline float p_cosf_body(float x)  { double s, c; pm_sincos_d_body((double)x, &s, &c); return (float)c; }
+static inline float PMATH_DEF(p_logf)(float x)  { return (float)PMATH_DEF(pm_log_d)((double)x); }
+static inline float PMATH_DEF(p_sinf)(float x)  { double s, c; PMATH_DEF(pm_sincos_d)((double)x, &s, &c); return (float)s; }
+static inline float PMATH_DEF(p_cosf)(float x)  { double s, c; PMATH_DEF(pm_sincos_d)((double)x, &s, &c); return (float)c; }
 
-static inline float p_tanhf_body(float x) {
+static inline float PMATH_DEF(p_tanhf)(float x) {
     double xd = (double)x;
     if (xd > 20.0) return 1.0f;
     if (xd < -20.0) return -1.0f;
@@ -245,22 +258,24 @@ static inline float p_tanhf_body(float x) {
     // tanh x is x; the odd series is exact to double there
     // written as x*(1 - x^2/3), not x - x^3/3: the latter turns -0 into +0
     if (xd < 1e-4 && xd > -1e-4) return (float)(xd * (1.0 - xd * xd * (1.0 / 3.0)));
-    double e = pm_exp_d_body(2.0 * xd);
+    double e = PMATH_DEF(pm_exp_d)(2.0 * xd);
     return (float)((e - 1.0) / (e + 1.0));
 }
 
-static inline float p_powf_body(float x, float y) {
+static inline float PMATH_DEF(p_powf)(float x, float y) {
     // the engine only raises positive bases (rope base, Adam betas)
     if (x <= 0.0f) return x == 0.0f ? 0.0f : 0.0f / 0.0f;
-    return (float)pm_exp_d_body((double)y * pm_log_d_body((double)x));
+    return (float)PMATH_DEF(pm_exp_d)((double)y * PMATH_DEF(pm_log_d)((double)x));
 }
+
+#undef PMATH_DEF
 
 #if defined(__clang__)
 #pragma float_control(pop)
 #endif
 #endif // RUNNER_PMATH_STRICT_BODIES
 
-#if defined(RUNNER_PORTABLE_MATH) && !defined(RUNNER_PMATH_STRICT_BODIES)
+#if defined(RUNNER_PORTABLE_MATH) && !defined(RUNNER_PMATH_IMPL)
 #define expf  p_expf
 #define logf  p_logf
 #define sinf  p_sinf

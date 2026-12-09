@@ -423,7 +423,7 @@ QSA_SCORE_CFLAGS = $(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contr
 # FMA contraction, bit-exact to T3) while allowing GCC/Clang to vectorize
 # p_expf_arr / p_expf_sub_arr across independent lanes.
 PMATH_OBJ = $(OBJDIR)/pmath.o
-PMATH_CFLAGS = $(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contract=off -fno-trapping-math -DRUNNER_PMATH_STRICT_BODIES
+PMATH_CFLAGS = $(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contract=off -fno-trapping-math -DRUNNER_PMATH_STRICT_BODIES -DRUNNER_PMATH_IMPL
 PMATH_SAN_OBJ = $(OBJDIR)/pmath-san.o
 PMATH_ASAN_OBJ = $(OBJDIR)/pmath-asan.o
 PMATH_TSAN_OBJ = $(OBJDIR)/pmath-tsan.o
@@ -448,7 +448,7 @@ $(QUANTS_OBJ): src/quants.c $(HDR)
 # R4.48.6: Inkling 2 Mini's engine, its GGUF weight source, its decoded-expert cache and the model_t seam. The engine's
 # claim is a serial, uncontracted float32 order (bit for bit against the publisher's reference), so these build with
 # fast-math off and contraction off, as the engine's own test targets do; the rest of the binary keeps -ffast-math.
-INKLING2_CFLAGS = $(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contract=off
+INKLING2_CFLAGS = $(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES
 INKLING2_SRC = src/inkling2.c src/inkling2_bwd.c src/inkling2_gguf.c src/inkling2_ecache.c src/inkling2_model.c
 INKLING2_OBJS = $(OBJDIR)/inkling2.o $(OBJDIR)/inkling2_bwd.o $(OBJDIR)/inkling2_gguf.o $(OBJDIR)/inkling2_ecache.o $(OBJDIR)/inkling2_model.o
 $(OBJDIR)/inkling2.o: src/inkling2.c $(HDR)
@@ -484,15 +484,15 @@ $(PMATH_OBJ): src/pmath.c src/pmath.h Makefile
 
 $(PMATH_SAN_OBJ): src/pmath.c src/pmath.h Makefile
 	mkdir -p $(dir $@)
-	$(CC) $(SAN_FLAGS) -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES -I src -c src/pmath.c -o $@
+	$(CC) $(SAN_FLAGS) -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES -DRUNNER_PMATH_IMPL -I src -c src/pmath.c -o $@
 
 $(PMATH_ASAN_OBJ): src/pmath.c src/pmath.h Makefile
 	mkdir -p $(dir $@)
-	$(CC) -O1 -g $(TEST_BATCH_OWNER_SAN) -fno-omit-frame-pointer -fno-fast-math -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES -std=gnu11 -Wall -I src -c src/pmath.c -o $@
+	$(CC) -O1 -g $(TEST_BATCH_OWNER_SAN) -fno-omit-frame-pointer -fno-fast-math -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES -DRUNNER_PMATH_IMPL -std=gnu11 -Wall -I src -c src/pmath.c -o $@
 
 $(PMATH_TSAN_OBJ): src/pmath.c src/pmath.h Makefile
 	mkdir -p $(dir $@)
-	$(CC) $(TSAN_FLAGS) -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES -I src -c src/pmath.c -o $@
+	$(CC) $(TSAN_FLAGS) -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES -DRUNNER_PMATH_IMPL -I src -c src/pmath.c -o $@
 
 # ---------------------------------------------------------------- object layer
 # Every test binary used to recompile the engine from source (model.c alone
@@ -2132,10 +2132,12 @@ test-pmath-gate-all: $(TEST_PMATH_GATE)
 
 # R6.164 gate (b): structural check across every object runner links.
 # Verifies: (1) pmath.h rejects -ffast-math + -DRUNNER_PMATH_STRICT_BODIES;
-# (2) all pmath symbols and Cody-Waite constants live ONLY in $(PMATH_OBJ);
-# (3) $(PMATH_OBJ) contains 0 fused multiply-add instructions.
+# (2) pmath bodies may exist ONLY in strict objects ($(PMATH_OBJ) and
+# $(INKLING2_OBJS)), never in any other object; (3) each strict object has 0
+# fused double operations (0 FMA of any kind in $(PMATH_OBJ)) and preserves
+# unfolded two-constant Cody-Waite reductions.
 test-pmath-one-copy: $(RUNNER_OBJ) scripts/check-pmath-one-copy.py
-	$(PYTHON) scripts/check-pmath-one-copy.py --nm "$(NM)" --cc "$(CC)" --pmath-obj $(PMATH_OBJ) -- $(RUNNER_OBJ)
+	$(PYTHON) scripts/check-pmath-one-copy.py --nm "$(NM)" --cc "$(CC)" --pmath-obj $(PMATH_OBJ) $(foreach o,$(INKLING2_OBJS),--strict-obj $(o)) -- $(RUNNER_OBJ)
 
 # R6.86 / R6.164: the compiler's own report that the strict portable exp array
 # loops in src/pmath.c (p_expf_arr, p_expf_sub_arr) are vectorized under

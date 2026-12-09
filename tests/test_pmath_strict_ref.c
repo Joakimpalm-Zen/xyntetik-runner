@@ -12,14 +12,14 @@
 
 #include "pmath.h"
 
-double ref_pm_ldexp2(double x, int k) { return pm_ldexp2_body(x, k); }
-double ref_pm_exp_d(double x)         { return pm_exp_d_body(x); }
-double ref_pm_log_d(double x)         { return pm_log_d_body(x); }
-void   ref_pm_sincos_d(double x, double *sn, double *cs) { pm_sincos_d_body(x, sn, cs); }
+double ref_pm_ldexp2(double x, int k) { return pm_ldexp2(x, k); }
+double ref_pm_exp_d(double x)         { return pm_exp_d(x); }
+double ref_pm_log_d(double x)         { return pm_log_d(x); }
+void   ref_pm_sincos_d(double x, double *sn, double *cs) { pm_sincos_d(x, sn, cs); }
 
-float ref_p_expf(float x)          { return p_expf_body(x); }
-float ref_p_logf(float x)          { return p_logf_body(x); }
-float ref_p_sinf(float x)          { return p_sinf_body(x); }
-float ref_p_cosf(float x)          { return p_cosf_body(x); }
-float ref_p_tanhf(float x)         { return p_tanhf_body(x); }
-float ref_p_powf(float x, float y) { return p_powf_body(x, y); }
+float ref_p_expf(float x)          { return p_expf(x); }
+float ref_p_logf(float x)          { return p_logf(x); }
+float ref_p_sinf(float x)          { return p_sinf(x); }
+float ref_p_cosf(float x)          { return p_cosf(x); }
+float ref_p_tanhf(float x)         { return p_tanhf(x); }
+float ref_p_powf(float x, float y) { return p_powf(x, y); }
