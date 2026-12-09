@@ -73,17 +73,18 @@ static const tol_abs_bound ATTN_ABS[] = {
     // 0.0120 (the same in the chunked and grouped kernels); SmolLM2-135M Q8_0
     // coop/f16 16.5 and chunk/f16 16.5 (one term of the cooperative dot
     // dropped), coop/q8 2.25 (the same), gqa/f16 19.5 (wrong first row).
-    // coop/q8 on SmolLM2 has the least room: the clean 8-bit route already
-    // moves a logit by 0.147 there, so its headroom is the floor, 10.
-    { "test-q4k.gguf",                   259,   "k_attn_coop",       "f16", 2.03e-06, 1e3 },
-    { "test-q4k.gguf",                   259,   "k_attn_coop",       "q8",  1.17e-06, 1e3 },
-    { "test-q4k.gguf",                   259,   "k_attn_chunk_coop", "f16", 1.47e-06, 1e3 },
-    { "test-q4k.gguf",                   259,   "k_attn_chunk_gqa",  "f16", 1.47e-06, 1e3 },
+    // Every arm has room for the full 100 but one: coop/q8 on SmolLM2, where
+    // the clean 8-bit route already moves a logit by 0.147 and the dropped
+    // term lands at 2.25, 15 times that; its headroom is 10.
+    { "test-q4k.gguf",                   259,   "k_attn_coop",       "f16", 2.03e-06, 1e2 },
+    { "test-q4k.gguf",                   259,   "k_attn_coop",       "q8",  1.17e-06, 1e2 },
+    { "test-q4k.gguf",                   259,   "k_attn_chunk_coop", "f16", 1.47e-06, 1e2 },
+    { "test-q4k.gguf",                   259,   "k_attn_chunk_gqa",  "f16", 1.47e-06, 1e2 },
     // the release checklist's real small file
-    { "SmolLM2-135M-Instruct-Q8_0.gguf", 49152, "k_attn_coop",       "f16", 7.98e-03, 1e3 },
+    { "SmolLM2-135M-Instruct-Q8_0.gguf", 49152, "k_attn_coop",       "f16", 7.98e-03, 1e2 },
     { "SmolLM2-135M-Instruct-Q8_0.gguf", 49152, "k_attn_coop",       "q8",  1.48e-01, 1e1 },
-    { "SmolLM2-135M-Instruct-Q8_0.gguf", 49152, "k_attn_chunk_coop", "f16", 4.06e-03, 1e3 },
-    { "SmolLM2-135M-Instruct-Q8_0.gguf", 49152, "k_attn_chunk_gqa",  "f16", 4.06e-03, 1e3 },
+    { "SmolLM2-135M-Instruct-Q8_0.gguf", 49152, "k_attn_chunk_coop", "f16", 4.06e-03, 1e2 },
+    { "SmolLM2-135M-Instruct-Q8_0.gguf", 49152, "k_attn_chunk_gqa",  "f16", 4.06e-03, 1e2 },
 };
 enum { N_ATTN_ABS = (int)(sizeof(ATTN_ABS) / sizeof(ATTN_ABS[0])) };
 

@@ -79,16 +79,18 @@ enum { N_FAST_MV = (int)(sizeof(FAST_MV) / sizeof(FAST_MV[0])) };
 // on this file; the bound is clean_max * headroom.
 static const tol_abs_bound MV_ABS[] = {
     // file                             vocab  kernel        cache  clean max  headroom
-    // The nearest proven fault on each arm (its largest |dlogit|), which the
-    // bound must sit under: test-q8 0.0471 (one row reading the next row's
-    // weights); test-q40 0.778 (one term dropped); test-q4k 0.775 (wrong row);
-    // SmolLM2-135M Q8_0 8.70 (one term dropped). A headroom ten times larger
-    // would let that fault through on each of them.
-    { "test-q8.gguf",                    259,   "k_mvf_q8_0", "-",   4.10e-07, 1e5 },
-    { "test-q40.gguf",                   259,   "k_mvf_q4_0", "-",   1.88e-06, 1e5 },
-    { "test-q4k.gguf",                   259,   "k_mvg_q4_K", "-",   2.51e-06, 1e5 },
+    // Every arm here has room for the full 100: its nearest proven fault
+    // (largest |dlogit|) is test-q8 0.0471, test-q40 0.778, test-q4k 0.775
+    // (k_mvg_q4_K) and 0.775 (k_mvf_q4_K), test-q6k 0.982, and
+    // SmolLM2-135M Q8_0 8.70, each above 100 times its clean maximum.
+    { "test-q8.gguf",                    259,   "k_mvf_q8_0", "-",   4.10e-07, 1e2 },
+    { "test-q40.gguf",                   259,   "k_mvf_q4_0", "-",   1.88e-06, 1e2 },
+    { "test-q4k.gguf",                   259,   "k_mvg_q4_K", "-",   2.51e-06, 1e2 },
+    // k_mvf_q4_K is reached with RUNNER_METAL_MVG=0 (the narrow-slice kernel off)
+    { "test-q4k.gguf",                   259,   "k_mvf_q4_K", "-",   1.55e-06, 1e2 },
+    { "test-q6k.gguf",                   259,   "k_mvg_q6_K", "-",   1.38e-06, 1e2 },
     // the release checklist's real small file (its Mac step runs this arm)
-    { "SmolLM2-135M-Instruct-Q8_0.gguf", 49152, "k_mvf_q8_0", "-",   6.08e-03, 1e3 },
+    { "SmolLM2-135M-Instruct-Q8_0.gguf", 49152, "k_mvf_q8_0", "-",   6.08e-03, 1e2 },
 };
 enum { N_MV_ABS = (int)(sizeof(MV_ABS) / sizeof(MV_ABS[0])) };
 
@@ -255,13 +257,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cannot open %s\n", path);
         return 1;
     }
-    // The fast kernels exist for Q4_0, Q8_0 and Q4_K. Without one of those
+    // The fast kernels exist for Q4_0, Q8_0, Q4_K and Q6_K. Without one of those
     // types the two configurations run the same code and the gate measures
     // nothing.
     bool has_mv_type = false;
     for (uint64_t i = 0; i < gf.n_tensors; i++)
         if (gf.tensors[i].type == T_Q4_0 || gf.tensors[i].type == T_Q8_0 ||
-            gf.tensors[i].type == T_Q4_K)
+            gf.tensors[i].type == T_Q4_K || gf.tensors[i].type == T_Q6_K)
             has_mv_type = true;
 
     tokenizer tk;
@@ -287,11 +289,11 @@ int main(int argc, char **argv) {
     if (!has_mv_type) {
         if (argc > 1) {
             fprintf(stderr, "FAIL: named fixture %s has no fast-capable tensor "
-                    "(Q4_0/Q8_0/Q4_K)\n", path);
+                    "(Q4_0/Q8_0/Q4_K/Q6_K)\n", path);
             return 1;
         }
         printf("  skipped: no fast-capable tensor in this model (kernels: "
-               "Q4_0/Q8_0/Q4_K)\n" "mv-tol: ok (skipped)\n");
+               "Q4_0/Q8_0/Q4_K/Q6_K)\n" "mv-tol: ok (skipped)\n");
         return 0;
     }
 

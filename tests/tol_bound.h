@@ -10,14 +10,15 @@
 // bar); beside it, each (file, kernel, cache) arm carries the largest
 // |dlogit| its clean fast route was measured to produce, and a headroom.
 //
-// How the headroom is chosen, per arm: the largest power of ten, and never
-// under 10, at which every fault proven on that arm (a scratch build of the
-// kernel with one row or block reading its neighbour, or one term dropped)
-// is ABOVE the bound. The bound comes from the clean noise and is proven by
-// the faults; it is never moved to make a run pass. If no headroom of 10
-// separates a proven fault from the clean maximum, tolerance cannot see that
-// fault and the arm needs another kind of check: such an arm is not given a
-// bound here.
+// How the headroom is chosen: 100 times the clean maximum, on every arm. It
+// drops to 10 only on an arm where a fault proven there (a scratch build of
+// the kernel with one row or block reading its neighbour, or one term
+// dropped) lies under 100 times the clean maximum; if even 10 does not
+// separate a proven fault from the clean route, tolerance cannot see that
+// fault and the arm needs another kind of check, so it gets no bound here.
+// The bound comes from the clean noise and is proven by the faults. It is
+// never raised to make a run pass: a clean run on another Apple GPU that
+// exceeds a bound is reported with its figures.
 //
 // The clean maxima were measured on an Apple M1 (macOS 27.0.1, Apple clang 21),
 // with the fault table in the pull request that added this. The kernels' sums
