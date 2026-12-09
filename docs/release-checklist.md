@@ -259,6 +259,8 @@ python scripts/release-cuda-gate.py --binary ./runner \
     MTP check was red from 2026-11-04 to 2026-11-10, through 1.14.0 and 1.15.0, and no
     release gate ran it (R3.56).
   - 1.16.0: 23 of 23 steps, about 14 minutes on the lab's CUDA MIG slice.
+- Run `make test-gates-core` with CUDA visible on the same host and pin. Record
+  its result alongside the named device targets from `scripts/cuda-gate.sh`.
 - **`tools/release-make` first on PATH:** every make a gate step runs gets the release
   recipe's CFLAGS on its command line.
   - Without it a step relinks a different runner. A CFLAGS from the environment is
