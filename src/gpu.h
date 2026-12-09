@@ -341,6 +341,10 @@ static inline bool gpu_cc_usable(int major, int minor) {
 }
 // test hook: force (1) or forbid (0) the eager MoE routing path; -1 = env
 void   gpu_moe_eager_force(int on);
+// Whether this backend would take the model, by the admission gpu_init itself makes (every refusal that needs no
+// device): quiet, and it loads no driver. The load asks it before it fixes the context, so a route decided for a
+// device is one the backend will take (R22.11 PR 3a); gpu_init asks the same function again, aloud.
+bool   gpu_takes(const model_t *m);
 bool   gpu_init(model_t *m);                     // false = unsupported, use CPU
 // process n tokens starting at pos (prompt batches); on success returns true
 // and sets *logits to the last token's logits when want_logits (else NULL).

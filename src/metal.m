@@ -975,18 +975,24 @@ static bool metal_moe_type_ok(int type) {
     }
 }
 
+// R22.11 PR 3a: the admission (metal_admit and the checks it calls) speaks its refusal when gpu_init asks it, and
+// is quiet when the load asks it ahead, through gpu_takes, to decide the route before the context is fixed: one
+// function decides both, and a reason prints once
+static _Thread_local bool admit_quiet;
+#define ADMIT_SAY(...) do { if (!admit_quiet) fprintf(stderr, __VA_ARGS__); } while (0)
+
 static bool metal_tensor_type_ok(const gguf_tensor *t, bool moe) {
     if (!t) return true;
     if (t->scale != 1.0f) {
         // see cuda.c: the companion is a host-seam operand, not a kernel input
-        fprintf(stderr, "gpu: tensor %s carries a per-tensor scale companion, "
+        ADMIT_SAY( "gpu: tensor %s carries a per-tensor scale companion, "
                 "which no Metal kernel applies — using CPU\n", t->name);
         return false;
     }
     if ((moe ? metal_moe_type_ok(t->type) : gpu_type_ok(t->type)) &&
         !metal_inject_no_kernel(t->type))
         return true;
-    fprintf(stderr, "gpu: tensor %s uses %s, which has no Metal%s kernel — "
+    ADMIT_SAY( "gpu: tensor %s uses %s, which has no Metal%s kernel — "
             "using CPU\n", t->name, ggml_type_name(t->type),
             moe ? " MoE" : "");
     return false;
@@ -998,17 +1004,17 @@ static bool metal_moe_supported(const model_t *m) {
     if (m->n_expert_used < 1 ||
         model_moe_route_why(m->n_expert, m->n_expert_used, 256, 256, why, sizeof why)) {
         // the words --info fit gives for the same file (R6.68.67)
-        fprintf(stderr, "gpu: %s, using CPU\n", m->n_expert_used < 1
+        ADMIT_SAY( "gpu: %s, using CPU\n", m->n_expert_used < 1
                 ? "this MoE geometry is outside the Metal router limit" : why);
         return false;
     }
     // LatentMoE: no Metal path at the latent width (see cuda_admit)
     if (m->moe_latent > 0) {
-        fprintf(stderr, "gpu: LatentMoE has no Metal path, using CPU\n");
+        ADMIT_SAY( "gpu: LatentMoE has no Metal path, using CPU\n");
         return false;
     }
     if (!model_moe_router_is_plain(m)) {
-        fprintf(stderr, "gpu: this model's MoE router has no Metal kernel — using CPU\n");
+        ADMIT_SAY( "gpu: this model's MoE router has no Metal kernel — using CPU\n");
         return false;
     }
     // The shared expert runs as the CPU's shexp_add does (enc_shexp): a gated
@@ -1018,31 +1024,31 @@ static bool metal_moe_supported(const model_t *m) {
     for (int l = 0; l < m->n_layer; l++) {
         const layer_t *ly = &m->layers[l];
         if (ly->w_up_shexp && !ly->w_gate_shexp) {
-            fprintf(stderr, "gpu: a gate-less shared expert has no Metal path yet — using CPU\n");
+            ADMIT_SAY( "gpu: a gate-less shared expert has no Metal path yet — using CPU\n");
             return false;
         }
     }
     if (m->ffn_act != ACT_SILU &&
         !(m->gptoss && m->ffn_act == ACT_SWIGLU_OAI) &&
         !(m->moe_gemma && m->ffn_act == ACT_GELU)) {
-        fprintf(stderr, "gpu: this MoE activation has no Metal kernel yet — using CPU\n");
+        ADMIT_SAY( "gpu: this MoE activation has no Metal kernel yet — using CPU\n");
         return false;
     }
     for (int l = 0; l < m->n_layer; l++) {
         const layer_t *ly = &m->layers[l];
         if (!ly->is_moe) continue;
         if (ly->moe_split) {
-            fprintf(stderr, "gpu: split expert layout is not on the metal backend yet — using CPU\n");
+            ADMIT_SAY( "gpu: split expert layout is not on the metal backend yet — using CPU\n");
             return false;
         }
         if (ly->exp_probs_b) {
-            fprintf(stderr, "gpu: MoE router/expert bias has no Metal path yet — using CPU\n");
+            ADMIT_SAY( "gpu: MoE router/expert bias has no Metal path yet — using CPU\n");
             return false;
         }
         if (ly->moe_gemma) {
             if (!ly->ffn_gate_inp || !ly->ffn_gate_up_exps ||
                 !ly->ffn_down_exps || !ly->w_gate || !ly->w_up || !ly->w_down) {
-                fprintf(stderr, "gpu: unsupported Gemma MoE tensor layout for Metal — using CPU\n");
+                ADMIT_SAY( "gpu: unsupported Gemma MoE tensor layout for Metal — using CPU\n");
                 return false;
             }
             if (!metal_tensor_type_ok(ly->ffn_gate_inp, false) ||
@@ -1053,7 +1059,7 @@ static bool metal_moe_supported(const model_t *m) {
         } else {
             if (!ly->ffn_gate_inp || !ly->ffn_gate_exps ||
                 !ly->ffn_up_exps || !ly->ffn_down_exps) {
-                fprintf(stderr, "gpu: unsupported MoE tensor layout for Metal — using CPU\n");
+                ADMIT_SAY( "gpu: unsupported MoE tensor layout for Metal — using CPU\n");
                 return false;
             }
             if (!metal_tensor_type_ok(ly->ffn_gate_inp, false) ||
@@ -2415,13 +2421,13 @@ static bool metal_admit(model_t *m) {
                         : m->ssm.conv_kernel - 1 > 8 ? "with a conv window over 8"
                         : NULL;
         if (why) {
-            fprintf(stderr, "gpu: '%s' %s is not on the metal backend yet — using CPU\n",
+            ADMIT_SAY( "gpu: '%s' %s is not on the metal backend yet — using CPU\n",
                     m->arch, why);
             return false;
         }
     }
     if (m->lfm2 && m->ssm.conv_kernel - 1 > 8) {
-        fprintf(stderr, "gpu: '%s' with a conv window over 8 is not on the metal backend yet — using CPU\n",
+        ADMIT_SAY( "gpu: '%s' with a conv window over 8 is not on the metal backend yet — using CPU\n",
                 m->arch);
         return false;
     }
@@ -2436,7 +2442,7 @@ static bool metal_admit(model_t *m) {
             if (!m->layers[l].recurrent && m->layers[l].bq)
                 why = "with a Q bias";
         if (why) {
-            fprintf(stderr, "gpu: qwen35 %s is not on the metal backend yet — using CPU\n", why);
+            ADMIT_SAY( "gpu: qwen35 %s is not on the metal backend yet — using CPU\n", why);
             return false;
         }
     }
@@ -2448,7 +2454,7 @@ static bool metal_admit(model_t *m) {
         // the dense output gate (muse-glimmer) is implemented below; gate +
         // sparse MoE (afmoe) has never been run against the identity gates,
         // so it keeps its CPU fallback rather than gaining silent support
-        fprintf(stderr, "gpu: gated attention with sparse MoE (afmoe) is not on the metal backend yet — using CPU\n");
+        ADMIT_SAY( "gpu: gated attention with sparse MoE (afmoe) is not on the metal backend yet — using CPU\n");
         return false;
     }
     if (!metal_moe_supported(m))
@@ -2457,7 +2463,7 @@ static bool metal_admit(model_t *m) {
         !(m->n_expert == 0 && m->ffn_act == ACT_GELU_ERF) &&
         !(m->n_expert == 0 && m->ffn_act == ACT_XIELU) &&
         !(m->n_expert > 0 && m->gptoss && m->ffn_act == ACT_SWIGLU_OAI)) {
-        fprintf(stderr, "gpu: '%s' FFN activation is not on the metal backend yet — using CPU\n",
+        ADMIT_SAY( "gpu: '%s' FFN activation is not on the metal backend yet — using CPU\n",
                 m->arch);
         return false;
     }
@@ -2466,12 +2472,12 @@ static bool metal_admit(model_t *m) {
     for (int l = 0; l < m->n_layer; l++) {
         layer_t *ly = &m->layers[l];
         if (!ly->wv && !m->v_rmsnorm && !ly->skip_mixer && !(metal_recurrent(m) && ly->recurrent)) {
-            fprintf(stderr, "gpu: '%s' layer layout is not on the metal backend yet — using CPU\n",
+            ADMIT_SAY( "gpu: '%s' layer layout is not on the metal backend yet — using CPU\n",
                     m->arch);
             return false;
         }
         if (model_is_swa(m, l) && !m->rope_inv_freq_local) {
-            fprintf(stderr, "gpu: '%s' sliding-window rope table is missing — using CPU\n",
+            ADMIT_SAY( "gpu: '%s' sliding-window rope table is missing — using CPU\n",
                     m->arch);
             return false;
         }
@@ -3087,6 +3093,17 @@ static void metal_publish(model_t *m, gpu_t *g, id<MTLDevice> dev, int gpu_K,
                 "remaining %d run on the CPU.\n",
                 gpu_K, m->n_layer, wlen / 1e9, m->gf.map_size / 1e9,
                 ws_limit / 1e9, m->n_layer - gpu_K);
+}
+
+// R22.11 PR 3a: the backend's answer to "would you take this model", from the admission gpu_init itself makes
+// (metal_admit, every refusal that needs no device), asked quietly and opening no device
+bool gpu_takes(const model_t *m) {
+    @autoreleasepool {
+    admit_quiet = true;
+    bool ok = metal_admit((model_t *)m);   // it only reads the model: it writes no field
+    admit_quiet = false;
+    return ok;
+    }
 }
 
 bool gpu_init(model_t *m) {

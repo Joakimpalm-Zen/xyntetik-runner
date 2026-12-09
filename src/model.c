@@ -395,8 +395,9 @@ static bool bind_qwen4_pair(gguf_file *g, int i, int width, const char *fused,
 // qwen4exp.cpp::load_arch_tensors: norms [n_embd, hc] (read flat as
 // hc*n_embd F32), down [hc*n_embd, low_rank], up [low_rank, hc*n_embd],
 // inject [hc*n_embd, hc]. The indexer tensors on a full-attention block are
-// checked present and left unread: this admission runs attention dense
-// under the indexer's top_k (the loader refused a longer context).
+// checked present here; the CPU route reads them for the sparse attention
+// (attn_qsa), and the device route, which has no sparse attention yet, runs
+// attention dense under the indexer's top_k (runtime_context holds it there).
 static bool bind_hc_block(model_t *m, gguf_file *g, layer_t *l, int i) {
     bool ok = true;
     int hcd = m->hc_count * m->n_embd, lr = m->hc_low_rank;
@@ -1034,7 +1035,7 @@ int model_kv_ring_resolve(int mode, const char **src) {
 typedef struct { uint64_t *kv_dim; uint64_t n_head, head_dim_max, kv_dim_max; int trunk; bool v_shared;
                  unsigned kv_formats; uint64_t routed; int n_expert, n_expert_used;
                  int ctx_cap, n_ctx_train, qsa_budget; bool qsa;
-                 bool moe_host_default, inference_gated, geometry_unchecked; char head_why[200]; } fit_geom;
+                 bool moe_host_default, inference_gated, geometry_unchecked, device_admits; char head_why[200]; } fit_geom;
 
 // R3.44: the qwen35 family's Gated DeltaNet layers own no KV rows
 // (bind_meta_qwen35) unless RUNNER_KV_RECURRENT_ROWS=1 keeps the layout that
@@ -1057,7 +1058,9 @@ static bool bind_tensors(model_t *m, gguf_file *g, const model_params *p);
 static int model_ctx_default(int n_ctx_train);
 static bool model_ctx_admit(int cap, const char *arch, int asked, int *n_ctx,
                             char *why, size_t why_n, int qsa_cpu);
-static bool qsa_device_route_possible(int gpu_mode);
+static bool qsa_device_route_possible(int gpu_mode, bool admits);
+static bool qsa_device_route_for(const model_t *m, int gpu_mode);
+static bool model_device_admits(const model_t *m);
 static void model_free_weights(model_t *m);
 
 // The loader's plan of the header for --info fit: its metadata binders
@@ -1149,6 +1152,8 @@ static bool fit_geometry(gguf_file *g, int n_layer, bool mtp, fit_geom *o,
     o->moe_host_default = model_moe_router_host_default(&pm);
     o->inference_gated = pm.qwen4_text_export;
     o->geometry_unchecked = pm.qwen4_text_export && !qwen4_checked_geometry(&pm);
+    // the backend's admission, asked of the plan as the load asks it of the bound model (R22.11 PR 3a)
+    o->device_admits = (pm.qsa || pm.qwen4_text_export) && model_device_admits(&pm);   // read only for these
     o->head_why[0] = 0;
     model_gpu_odd_head_why(&pm, o->head_why, sizeof o->head_why);
     model_free_weights(&pm);
@@ -1205,7 +1210,7 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, int gpu_mode, mode
     // the load's own rule (qwen4_execution_allowed): an unchecked geometry on any
     // route, a checked one where a device route is possible
     out->inference_gated = geo.inference_gated &&
-                           (geo.geometry_unchecked || qsa_device_route_possible(gpu_mode));
+                           (geo.geometry_unchecked || qsa_device_route_possible(gpu_mode, geo.device_admits));
     out->inference_gated_geometry = geo.inference_gated && geo.geometry_unchecked;
     snprintf(out->head_why, sizeof out->head_why, "%s", geo.head_why);
     // the device's router caps, as the load applies them (R6.68.67)
@@ -1217,7 +1222,7 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, int gpu_mode, mode
     }
     out->n_ctx = n_ctx_want > 0 ? n_ctx_want : model_ctx_default(geo.n_ctx_train);
     // the load's own rule (runtime_context): QSA runs past top_k on the CPU route only
-    bool fit_dev = geo.qsa && qsa_device_route_possible(gpu_mode);
+    bool fit_dev = geo.qsa && qsa_device_route_possible(gpu_mode, geo.device_admits);
     int fit_cap = fit_dev ? geo.qsa_budget : geo.ctx_cap;
     int fit_qsa = !geo.qsa ? 0 : fit_dev ? -1 : 1;
     if (!model_ctx_admit(fit_cap, out->arch, n_ctx_want, &out->n_ctx,
@@ -2967,7 +2972,7 @@ const char *qwen4_checked_geometry(const model_t *m) {
 static bool qwen4_execution_allowed(const model_t *m, const model_params *p) {
     if (!m->qwen4_text_export) return true;
     const bool checked = qwen4_checked_geometry(m) != NULL;
-    if (checked && !qsa_device_route_possible(p->gpu_mode)) return true;
+    if (checked && !qsa_device_route_for(m, p->gpu_mode)) return true;
     const char *allow = getenv("RUNNER_ALLOW_UNVERIFIED_QWEN4");
     if (allow && strcmp(allow, "1") == 0) return true;
     if (!checked)
@@ -4287,8 +4292,9 @@ static bool bind_meta_qwen4exp(model_t *m, gguf_file *g, const char *arch) {
         return false;
     }
     // QSA ranks groups of compress_ratio cells under a top_k token budget.
-    // Until selection is implemented, use dense attention up to top_k
-    // tokens and enforce the cap in model_ctx_admit.
+    // The CPU route selects them (attn_qsa, up to the checked context); the
+    // device route runs attention dense up to top_k tokens, the cap
+    // model_ctx_admit enforces where a device route is possible.
     uint32_t topk = gguf_get_u32(g, AK("attention.indexer.top_k"), 0);
     m->ctx_cap = topk > (uint32_t)INT_MAX ? INT_MAX : (int)topk;
     m->qwen4_text_export = is_qwen4_text_export(g, arch);
@@ -6671,7 +6677,7 @@ static bool model_bind_weights(model_t *m, const char *path, const model_params 
     if (m->qwen4_text_export && !qwen4_checked_geometry(m))
         bind_note(m, "warning: RUNNER_ALLOW_UNVERIFIED_QWEN4=1 runs a Qwen4 text export whose "
                   "geometry is not checked against the publisher's reference\n");
-    else if (m->qwen4_text_export && qsa_device_route_possible(p->gpu_mode))
+    else if (m->qwen4_text_export && qsa_device_route_for(m, p->gpu_mode))
         bind_note(m, "warning: RUNNER_ALLOW_UNVERIFIED_QWEN4=1 opens Qwen4's device "
                   "route, which is not yet checked against the publisher's reference\n");
 
@@ -7063,18 +7069,47 @@ static int model_ctx_default(int n_ctx_train) {
 // The context against the file's admitted cap (model_t.ctx_cap, R6.68.55): a
 // context the caller asked for past it is refused with the reason in `why`,
 // one the load chose (the default, a reservation's auto-fit) is held to it.
+// The load's own reasons a GPU backend here would serve this model wrongly (runtime_gpu_admit prints the one it
+// finds and runs the model on the CPU): removed sublayers, a LayerNorm family, weights or a head width no device
+// path takes. NULL when none applies; `buf` holds a formatted reason. Needs no driver.
+static const char *model_gpu_decline_why(const model_t *m, char *buf, size_t n) {
+    if (m->n_removed > 0 && !gpu_removed_sublayers_ok())
+        return "this backend does not omit removed sublayers (--remove-sublayer) yet";
+    const char *why = model_gpu_cpu_only_why(m->arch, m->norm_groups);
+    if (!why) why = model_gpu_weights_why(m->arch, &m->gf, buf, n);
+    if (!why) why = model_gpu_odd_head_why(m, buf, n);
+    return why;
+}
+
+// R22.11 PR 3a: whether this build's device backend would take the model at all, by the checks the device start
+// itself makes that need no driver: the load's (model_gpu_decline_why) and the backend's own admission (gpu_takes,
+// the function gpu_init calls). Asked before the context is fixed, so a route held for a device is one the backend
+// takes: Metal declines qwen4exp and runs it on the CPU, and a load there is no longer held for a device it never
+// gets. Quiet: gpu_init and runtime_gpu_admit print the reason when the load reaches them.
+static bool model_device_admits(const model_t *m) {
+    char why[sizeof m->route_fallback];
+    return !model_gpu_decline_why(m, why, sizeof why) && gpu_takes(m);
+}
+
 // R22.11: whether a load could put Qwen4's attention on a device, which has
-// no sparse attention yet: not under --gpu off, and not on a machine with no
+// no sparse attention yet: not under --gpu off, not for a model the backend
+// declines (`admits`, model_device_admits), and not on a machine with no
 // device this build can use (there the route is the CPU's whatever -g says).
-// RUNNER_TEST_QWEN4_DEVICE_ROUTE=1 (a test seam) answers yes on a machine
-// without one, so a suite with no device still reaches the device route's
-// refusal and its context hold
-static bool qsa_device_route_possible(int gpu_mode) {
-    if (gpu_mode == GPU_OFF) return false;
+// RUNNER_TEST_QWEN4_DEVICE_ROUTE=1 (a test seam) stands in for the device on
+// a machine without one, so a suite with no device still reaches the device
+// route's refusal and its context hold; the backend's admission is asked all
+// the same
+static bool qsa_device_route_possible(int gpu_mode, bool admits) {
+    if (gpu_mode == GPU_OFF || !admits) return false;
     const char *seam = getenv("RUNNER_TEST_QWEN4_DEVICE_ROUTE");
     if (seam && strcmp(seam, "1") == 0) return true;
     char name[256];
     return gpu_available(name, (int)sizeof name);
+}
+
+// the route for a bound model: its admission asked only when a device route is asked for at all
+static bool qsa_device_route_for(const model_t *m, int gpu_mode) {
+    return gpu_mode != GPU_OFF && qsa_device_route_possible(gpu_mode, model_device_admits(m));
 }
 
 static bool model_ctx_admit(int cap, const char *arch, int asked, int *n_ctx,
@@ -7161,7 +7196,7 @@ static bool runtime_context(model_t *m, const model_params *p) {
     char why[256];
     int chosen = n_ctx;
     // QSA has no device path yet: with a GPU route possible, top_k holds
-    bool dev = m->qsa && qsa_device_route_possible(p->gpu_mode);
+    bool dev = m->qsa && qsa_device_route_for(m, p->gpu_mode);
     int cap = dev ? m->qsa_budget : m->ctx_cap;
     int qsa_cpu = !m->qsa ? 0 : dev ? -1 : 1;
     if (!model_ctx_admit(cap, m->arch, p->n_ctx, &n_ctx, why, sizeof why, qsa_cpu)) {
@@ -7708,15 +7743,8 @@ static bool runtime_gpu_admit(model_t *m, const model_params *p, size_t kv_claim
     // truncation GCC refuses to compile (-Werror=format-truncation)
     char gname[128], head_why[sizeof m->route_fallback];
     const char *cpu_why = NULL;
-    if (gpu_available(gname, sizeof(gname))) {
-        if (m->n_removed > 0 && !gpu_removed_sublayers_ok())
-            cpu_why = "this backend does not omit removed sublayers "
-                      "(--remove-sublayer) yet";
-        else
-            cpu_why = model_gpu_cpu_only_why(m->arch, m->norm_groups);
-        if (!cpu_why) cpu_why = model_gpu_weights_why(m->arch, &m->gf, head_why, sizeof head_why);
-        if (!cpu_why) cpu_why = model_gpu_odd_head_why(m, head_why, sizeof head_why);
-    }
+    if (gpu_available(gname, sizeof(gname)))
+        cpu_why = model_gpu_decline_why(m, head_why, sizeof head_why);
     if (cpu_why) {
         fprintf(stderr, "gpu: %s — using CPU\n", cpu_why);
         snprintf(m->route_fallback, sizeof m->route_fallback, "%s", cpu_why);
