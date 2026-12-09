@@ -10,6 +10,7 @@ three ways here:
 - the refusals, the missing input, unknown RAM, the gated family and Inkling 2's own planner, each with the text
   report's exit status, and stdout holding exactly one object.
 """
+import errno
 import json
 import os
 import pathlib
@@ -344,18 +345,61 @@ def test_inkling2_reports_its_own_planner(runner_bin, tmp_path):
 
 
 def test_a_path_the_object_must_escape(runner_bin, fixture, tmp_path):
-    """The writer escapes on its own (fitjson.h needs libc alone): a quote, a backslash, a tab and a byte that is
-    not UTF-8 in the path still give one valid object, the path as given with that byte as U+FFFD."""
+    """The writer escapes on its own (fitjson.h needs libc alone): a quote, a backslash and a tab in the path of a
+    file that loads still give one valid object, with the path as given."""
     if sys.platform == "win32":
         pytest.skip("the name holds characters Windows does not allow")
-    name = b'q"b\\s\tt\xff.gguf'
-    link = os.path.join(os.fsencode(str(tmp_path)), name)
+    link = tmp_path / 'q"b\\s\tt.gguf'
     os.symlink(str(FIXTURE), link)
-    p = subprocess.run([str(runner_bin), "--fit", link, "--gpu", "off", "--format", "json"], cwd=ROOT,
+    p = subprocess.run([str(runner_bin), "--fit", str(link), "--gpu", "off", "--format", "json"], cwd=ROOT,
                        capture_output=True, timeout=120, env=_env())
     assert p.returncode == 0, p.stderr
     lines = p.stdout.decode("utf-8").splitlines()
     assert len(lines) == 1
     obj = json.loads(lines[0])
     _shape(obj)
-    assert obj["path"] == str(tmp_path) + '/q"b\\s\tt�.gguf', obj["path"]
+    assert obj["path"] == str(tmp_path) + '/q"b\\s\tt.gguf', obj["path"]
+
+
+def _fit_bytes(runner_bin, path):
+    return subprocess.run([str(runner_bin), "--fit", path, "--gpu", "off", "--format", "json"], cwd=ROOT,
+                          capture_output=True, timeout=120, env=_env())
+
+
+def test_a_path_byte_that_is_not_utf8_is_written_as_u_fffd(runner_bin, fixture, tmp_path):
+    """A path byte that is not UTF-8 is written as U+FFFD, so the object stays valid UTF-8. The path need not
+    exist: the refusal carries the path as given, through the same writer, so this holds on every file system,
+    including one that refuses such a name (APFS does, with EILSEQ)."""
+    if sys.platform == "win32":
+        pytest.skip("a command-line argument on Windows cannot carry a byte that is not UTF-8")
+    path = os.path.join(os.fsencode(str(tmp_path)), b'absent', b'q"b\\s\tt\xff.gguf')
+    p = _fit_bytes(runner_bin, path)
+    assert p.returncode == 1, p.stderr
+    lines = p.stdout.decode("utf-8").splitlines()
+    assert len(lines) == 1
+    obj = json.loads(lines[0])
+    _shape(obj)
+    assert obj["refusal"]["code"] == "unreadable", obj["refusal"]
+    assert obj["path"] == str(tmp_path) + '/absent/q"b\\s\tt\ufffd.gguf', obj["path"]
+
+
+def test_a_file_that_loads_under_a_name_that_is_not_utf8(runner_bin, fixture, tmp_path):
+    """The same byte in the name of a file that loads: one valid object and a fit answer. It needs a file system
+    that stores such a name; APFS refuses it (EILSEQ), and only that refusal skips."""
+    if sys.platform == "win32":
+        pytest.skip("the name holds characters Windows does not allow")
+    link = os.path.join(os.fsencode(str(tmp_path)), b'q"b\\s\tt\xff.gguf')
+    try:
+        os.symlink(str(FIXTURE), link)
+    except OSError as e:
+        if e.errno != errno.EILSEQ:
+            raise
+        pytest.skip("this file system refuses a name that is not UTF-8 (EILSEQ); "
+                    "test_a_path_byte_that_is_not_utf8_is_written_as_u_fffd covers the writer here")
+    p = _fit_bytes(runner_bin, link)
+    assert p.returncode == 0, p.stderr
+    lines = p.stdout.decode("utf-8").splitlines()
+    assert len(lines) == 1
+    obj = json.loads(lines[0])
+    _shape(obj)
+    assert obj["path"] == str(tmp_path) + '/q"b\\s\tt\ufffd.gguf', obj["path"]
