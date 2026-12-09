@@ -585,6 +585,17 @@ class HostedT3Skips(unittest.TestCase):
                     self.assertTrue(any(t in fn.name for t in terms),
                                     f"{f}::{fn.name} skips without CUDA but t3's -k keeps it")
 
+    def test_sanitizer_and_t3_only_files_are_wired_with_no_skips(self):
+        """R6.152.3: every file holding sanitizer-only or T3-only tests is run
+        in a CI job that builds that flavor and checks --no-skips."""
+        wf = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn("tests/test_hostile_geometry.py", wf)
+        self.assertIn("check-junit.py --no-skips .build/ci/sanitized-geometry.xml", wf)
+        for path in ("tests/test_canon_gaps.py", "tests/test_train_segments.py",
+                     "tests/test_train_replay.py"):
+            self.assertIn(path, wf)
+        self.assertIn("check-junit.py --no-skips .build/ci/t3.xml", wf)
+
 
 # The bash on PATH, which is the one the scheduled task runs the nightly
 # with. A bare "bash" is not that on Windows: CreateProcess looks in System32
