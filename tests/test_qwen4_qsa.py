@@ -73,21 +73,27 @@ def gaps(trace_dir, layer=3):
     return struct.unpack(f"<{len(b) // 4}f", b)
 
 
+def cuts(trace_dir, layer=3):
+    b = (trace_dir / f"group-cut-{layer:02}.f32").read_bytes()
+    return struct.unpack(f"<{len(b) // 4}f", b)
+
+
 def test_selection_keeps_the_budget_and_ties_to_the_lower_group(runner_bin, sparse, tmp_path):
     plain, err = score(runner_bin, sparse)
     assert "qsa-replay" not in err
     traced, _ = score(runner_bin, sparse, RUNNER_QSA_TRACE=tmp_path / "t")
     assert traced["logprobs"] == plain["logprobs"]   # tracing changes nothing
-    sel, gap = rows(tmp_path / "t"), gaps(tmp_path / "t")
-    assert len(sel) == plain["n_tokens"] - 1
+    sel, gap, cut = rows(tmp_path / "t"), gaps(tmp_path / "t"), cuts(tmp_path / "t")
+    assert len(sel) == plain["n_tokens"] - 1 and len(cut) == len(gap)
     for p, r in enumerate(sel):
         complete = (p + 1) // 4
         if complete <= GB:   # every complete group, -1 after them; no cut, so no gap
             assert list(r) == list(range(complete)) + [-1] * (GB - complete)
-            assert gap[p] != gap[p]
+            assert gap[p] != gap[p] and cut[p] != cut[p]
         else:                # exactly the budget, ascending, all complete groups
             assert len(set(r)) == GB and list(r) == sorted(r) and all(0 <= g < complete for g in r)
-            assert gap[p] >= 0
+            # the cut is a score (relu sums: never negative) and the gap is it less a score no larger
+            assert 0 <= gap[p] <= cut[p] < float("inf")
     ties = [p for p in range(len(gap)) if gap[p] == 0]
     assert ties, "the fixture holds a tie at a cut"
     # at the first tie, impose each dropped group in place of a kept one: the swap whose scores are equal is the

@@ -4544,7 +4544,9 @@ the indexer's group selection, in the reference driver's own layout so one scrip
 `RUNNER_QSA_TRACE=dir` writes, for every layer with an indexer, `groups-LL.i32` (a row a position of
 budget / ratio int32 group ids: the complete groups the row attends, ascending, `-1` after the last)
 and `group-gap-LL.f32` (a float32 a position: this run's last kept minus its first dropped group
-score, NaN where nothing was dropped). `RUNNER_QSA_REPLAY=dir` reads `groups-LL.i32` files of that
+score, NaN where nothing was dropped), and Runner's own `group-cut-LL.f32` (a float32 a position: this
+run's cut, the budget-th largest group score, NaN where nothing was dropped, so a gap reads in units
+of its cut's ulp; the driver writes none). `RUNNER_QSA_REPLAY=dir` reads `groups-LL.i32` files of that
 layout and makes every sparse row attend the recorded groups in place of its own choice. Only a row
 with more complete groups than the budget selects anything, and only those count. At exit it prints,
 per layer, the selections imposed, how many differed from this run's own, the groups swapped, and the

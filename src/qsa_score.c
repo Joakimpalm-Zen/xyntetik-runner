@@ -62,11 +62,15 @@ static float kth_largest(float *a, int n, int k) {
     return a[want];
 }
 
+float qsa_cut(const float *sc, int cg, int gb, float *work) {
+    memcpy(work, sc, sizeof(float) * (size_t)cg);
+    return kth_largest(work, cg, gb);
+}
+
 float qsa_select_row(const float *q, const float *keys, int H, int D, int cg, int gb,
                      float *sc, float *work, uint8_t *keep) {
     for (int g = 0; g < cg; g++) sc[g] = qsa_group_score(q, keys + (size_t)g * (size_t)D, H, D);
-    memcpy(work, sc, sizeof(float) * (size_t)cg);
-    float cut = kth_largest(work, cg, gb);
+    float cut = qsa_cut(sc, cg, gb, work);
     int above = 0;
     for (int g = 0; g < cg; g++) above += sc[g] > cut;
     int at_cut = gb - above;   // groups equal to the cut that are kept: the lowest

@@ -18,6 +18,11 @@
 //   Selection over the cg complete groups with budget gb groups (cg > gb): the cut is the gb-th largest score; a
 //     group above the cut is kept, and of the groups equal to it the lowest indices are kept until gb are; the gap is
 //     the cut minus the largest score not kept. Comparisons only, so no rounding is involved past the scores.
+//
+// FOR A DEVICE KERNEL (R22.11 PR 3c and after): every fmaf step above is ONE fused multiply-add (fmaf, __fmaf_rn,
+// fma), and every other operation is a single unfused IEEE operation: the per-lane and tree additions, the tail's
+// product and its sum, the head sum and the division. No contraction of a product into a following add, no other
+// association, no reciprocal, no approximate division or square root. sqrtf(D) is the correctly rounded root.
 #ifndef QSA_SCORE_H
 #define QSA_SCORE_H
 
@@ -28,6 +33,9 @@ float qsa_dot(const float *q, const float *k, int D);
 
 // One group's score: H query heads of D floats each (q, head-major) against the group key k.
 float qsa_group_score(const float *q, const float *k, int H, int D);
+
+// The cut of a row's scores: the gb-th largest of sc[0, cg) (0 < gb <= cg). work holds cg floats of scratch.
+float qsa_cut(const float *sc, int cg, int gb, float *work);
 
 // One row's selection over cg complete groups (keys: cg rows of D floats), keeping gb of them (0 < gb < cg).
 // Writes sc[0, cg) (the scores) and keep[0, cg) (1 kept, 0 not); work holds cg floats of scratch. Returns the gap.
