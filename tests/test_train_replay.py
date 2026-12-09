@@ -375,17 +375,18 @@ def test_a_record_naming_a_variable_no_source_reads_is_refused(runner_bin, fx, t
     edited: it is refused before training, field environment, as an inert name is."""
     rec, sha = _trained(runner_bin, fx, tmp_path, "old")
     raw = json.loads(rec.read_text(encoding="utf-8"))
+    raw["determinism"] = "cpu-same-binary"
     raw["environment"] = {**raw.get("environment", {}), "RUNNER_GPU": "off"}
     old = tmp_path / "old-env.train.json"
     old.write_text(json.dumps(raw), encoding="utf-8")
-    r = _run_env(runner_bin, ["attest", "replay", old, "-t", "1", *_same_binary(rec)], _clean_env())
+    r = _run_env(runner_bin, ["attest", "replay", old, "-t", "1", *_same_binary(old)], _clean_env())
     assert r.returncode == 2 and "MISMATCH environment" in r.stdout and "RUNNER_GPU not a training switch" in r.stdout, \
         r.stdout + r.stderr
     assert "train:" not in r.stderr, "refused only after training"
     raw["environment"] = {"RUNNER_TRAIN_ROWS": "1"}
     inert = tmp_path / "inert-env.train.json"
     inert.write_text(json.dumps(raw), encoding="utf-8")
-    r = _run_env(runner_bin, ["attest", "replay", inert, "-t", "1", *_same_binary(rec)], _clean_env())
+    r = _run_env(runner_bin, ["attest", "replay", inert, "-t", "1", *_same_binary(inert)], _clean_env())
     assert r.returncode == 2 and "MISMATCH environment" in r.stdout, r.stdout + r.stderr
 
 
@@ -406,6 +407,34 @@ def test_replay_of_an_exact_record_refuses_a_dirty_build_on_either_side(runner_b
     assert r.returncode == 2 and "MISMATCH build.dirty" in r.stdout, r.stdout + r.stderr
     marked = _run_env(runner_bin, ["attest", "replay", rec], _clean_env(RUNNER_TEST_BUILD_DIRTY="1"))
     assert marked.returncode == 2 and "MISMATCH build.dirty" in marked.stdout, marked.stdout + marked.stderr
+
+
+def test_replay_of_an_exact_record_refuses_an_environment_or_reason(runner_bin, fx, tmp_path):
+    """R17.9: a cpu-t3-exact record carries neither a training switch nor a determinism reason. Adding either
+    without relabelling determinism is refused before training on field determinism."""
+    if _flavor(runner_bin) != "t3":
+        pytest.skip("a default build writes no cpu-t3-exact record")
+    rec, _ = _trained(runner_bin, fx, tmp_path, "exact")
+    raw = json.loads(rec.read_text(encoding="utf-8"))
+    if raw["determinism"] != "cpu-t3-exact":
+        pytest.skip("this T3 build is dirty or unstamped, so its records are not exact")
+    sw = "RUNNER_CPU_I8_PREFILL" if platform.machine().lower() in ("arm64", "aarch64") else "RUNNER_CPU_I8K"
+    with_env = json.loads(json.dumps(raw))
+    with_env["environment"] = {sw: "1"}
+    env_file = tmp_path / "exact-env.train.json"
+    env_file.write_text(json.dumps(with_env), encoding="utf-8")
+    r = _run_env(runner_bin, ["attest", "replay", env_file, "-t", "1"], _clean_env(**{sw: "1"}))
+    assert r.returncode == 2 and "MISMATCH determinism: expected cpu-t3-exact with no switch and no reason" in r.stdout, \
+        r.stdout + r.stderr
+    assert "train:" not in r.stderr, "refused only after training"
+    with_reason = json.loads(json.dumps(raw))
+    with_reason["determinism_reasons"] = ["--train-gpu: products ran on the GPU"]
+    reason_file = tmp_path / "exact-reason.train.json"
+    reason_file.write_text(json.dumps(with_reason), encoding="utf-8")
+    r = _run_env(runner_bin, ["attest", "replay", reason_file, "-t", "1"], _clean_env())
+    assert r.returncode == 2 and "MISMATCH determinism: expected cpu-t3-exact with no switch and no reason" in r.stdout, \
+        r.stdout + r.stderr
+    assert "train:" not in r.stderr, "refused only after training"
 
 
 def test_a_changed_data_byte_that_passes_preflight_is_a_mismatch_after_training(runner_bin, fx, tmp_path):
@@ -595,6 +624,7 @@ def test_replay_cause_line_comes_from_the_record_math(runner_bin, fx, tmp_path):
         elif math is not None:
             flat["build"]["math"] = math
         if reasons is not None:
+            flat["determinism"] = "cpu-same-binary"
             flat["determinism_reasons"] = reasons
         flat_file = tmp_path / name
         flat_file.write_text(json.dumps(flat), encoding="utf-8")
