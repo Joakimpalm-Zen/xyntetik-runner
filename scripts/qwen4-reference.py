@@ -3,7 +3,7 @@
 
 import argparse
 from bisect import bisect_right
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from functools import wraps
 import hashlib
@@ -88,7 +88,7 @@ class ShardedEmbedding(nn.Embedding):
         self.shards = shards
         self.starts = [0]
         for shard in shards:
-            rows, width = source.slice(shard).get_shape()
+            rows, width = source.shape(shard)
             if width != original.embedding_dim:
                 raise ValueError(f"{shard}: expected width {original.embedding_dim}, got {width}")
             self.starts.append(self.starts[-1] + rows)
@@ -106,37 +106,39 @@ class ShardedEmbedding(nn.Embedding):
         while begin < len(ids):
             shard = bisect_right(self.starts, ids[begin]) - 1
             end = bisect_right(ids, self.starts[shard + 1] - 1, lo=begin)
-            weight = self.source.tensor(self.shards[shard])
-            if weight.dtype != torch.bfloat16:
-                raise ValueError(f"{self.shards[shard]}: expected BF16 Engram")
-            rows[begin:end] = weight.index_select(0, unique[begin:end] - self.starts[shard])
-            del weight
+            with self.source.mapped_tensor(self.shards[shard]) as weight:
+                if weight.dtype != torch.bfloat16:
+                    raise ValueError(f"{self.shards[shard]}: expected BF16 Engram")
+                rows[begin:end] = weight.index_select(0, unique[begin:end] - self.starts[shard])
+                del weight
             begin = end
         # The same embedding operation, on the exact selected rows, in the original order.
         return nn.functional.embedding(inverse.reshape(indices.shape), rows)
 
 
 class Checkpoint:
-    def __init__(self, directory, stack):
+    def __init__(self, directory):
         self.directory = directory
         self.index = directory / "model.safetensors.index.json"
         self.keys = json.loads(self.index.read_text())["weight_map"]
-        self.stack = stack
-        self.files = {}
 
-    def store(self, name):
-        path = self.keys[name]
-        if path not in self.files:
-            self.files[path] = self.stack.enter_context(
-                safe_open(self.directory / path, framework="pt", device="cpu")
-            )
-        return self.files[path]
+    @contextmanager
+    def mapped_tensor(self, name):
+        """Copy what is needed and release the mapped tensor before leaving."""
+        path = self.directory / self.keys[name]
+        with path.open("rb") as file:
+            try:
+                with safe_open(path, framework="pt", device="cpu") as store:
+                    yield store.get_tensor(name)
+            finally:
+                # Close the mapping first. DONTNEED can then drop the clean
+                # pages read for this tensor, including the kernel's read-ahead.
+                if hasattr(os, "posix_fadvise"):
+                    os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
 
-    def tensor(self, name):
-        return self.store(name).get_tensor(name)
-
-    def slice(self, name):
-        return self.store(name).get_slice(name)
+    def shape(self, name):
+        with safe_open(self.directory / self.keys[name], framework="pt", device="cpu") as store:
+            return store.get_slice(name).get_shape()
 
     def stored_name(self, name):
         if name in self.keys:
@@ -160,7 +162,11 @@ class Checkpoint:
         if audit is not None:
             for shard in shards:
                 audit.bind(shard, name + ".weight", "engram_backing_shard")
-                audit.record(shard, self.tensor(shard).to(dtype))
+                with self.mapped_tensor(shard) as source:
+                    value = source.to(dtype, copy=True)
+                    del source
+                audit.record(shard, value)
+                del value
         return table
 
 
@@ -179,10 +185,11 @@ def build_streamed(config, checkpoint, dtype=torch.float32, audit=None):
     def attach(module, parameters):
         def load(_module, _input):
             for owner, name, _, stored in parameters:
-                value = checkpoint.tensor(stored)
-                if value.dtype not in (torch.float32, torch.bfloat16):
-                    raise ValueError(f"{stored}: expected BF16 or float32 weights")
-                value = value.to(dtype)
+                with checkpoint.mapped_tensor(stored) as source:
+                    if source.dtype not in (torch.float32, torch.bfloat16):
+                        raise ValueError(f"{stored}: expected BF16 or float32 weights")
+                    value = source.to(dtype, copy=True)
+                    del source
                 owner._parameters[name] = nn.Parameter(value, requires_grad=False)
                 if audit is not None:
                     audit.record(stored, owner._parameters[name])
@@ -208,7 +215,7 @@ def build_streamed(config, checkpoint, dtype=torch.float32, audit=None):
         for name, value in module.named_parameters(recurse=False):
             key = f"{path}.{name}" if path else name
             stored = checkpoint.stored_name(key)
-            if stored not in checkpoint.keys or tuple(checkpoint.slice(stored).get_shape()) != tuple(value.shape):
+            if stored not in checkpoint.keys or tuple(checkpoint.shape(stored)) != tuple(value.shape):
                 raise ValueError(f"{stored}: missing parameter or mismatched shape")
             scope = direct_readers.get(module, module)
             parameters_by_scope.setdefault(scope, []).append((module, name, value, stored))
@@ -221,8 +228,9 @@ def build_streamed(config, checkpoint, dtype=torch.float32, audit=None):
             stored = checkpoint.stored_name(key)
             if stored not in checkpoint.keys:
                 raise ValueError(f"{stored}: missing initialized buffer")
-            source = checkpoint.tensor(stored)
-            module._buffers[name] = source.to(dtype) if source.is_floating_point() else source
+            with checkpoint.mapped_tensor(stored) as source:
+                module._buffers[name] = source.to(dtype if source.is_floating_point() else source.dtype, copy=True)
+                del source
             if audit is not None:
                 audit.bind(stored, key, "buffer")
                 audit.record(stored, module._buffers[name])
@@ -284,7 +292,7 @@ def compared_environment(lock):
     prefix = Path(sys.prefix).resolve()
     transient = (Path("/tmp").resolve(), Path(tempfile.gettempdir()).resolve())
     if any(prefix.is_relative_to(path) for path in transient):
-        raise ValueError("compared rows require a durable environment built from the lab lock")
+        raise ValueError("compared rows require a durable environment built from the reference lock")
     for module in (torch, transformers, safetensors):
         if not Path(module.__file__).resolve().is_relative_to(prefix):
             raise ValueError(f"{module.__name__} is outside the locked environment {prefix}")
@@ -299,13 +307,15 @@ def text_trunk(model):
     return model.model
 
 
-def cutoff_gap(scores, kept):
-    """Gap in the given score domain, NaN where no eligible candidate was dropped."""
+def cutoff_gap_and_kept(scores, kept):
+    """Gap and last kept score, NaN where no eligible candidate was dropped."""
     if scores.size(-1) <= kept:
-        return torch.full(scores.shape[:-1], torch.nan, dtype=torch.float32)
+        missing = torch.full(scores.shape[:-1], torch.nan, dtype=torch.float32)
+        return missing, missing
     boundary = scores.topk(kept + 1, dim=-1).values[..., -2:].float()
     last_kept, first_dropped = boundary.unbind(-1)
-    return (last_kept - first_dropped).masked_fill(~first_dropped.isfinite(), torch.nan)
+    missing = ~first_dropped.isfinite()
+    return (last_kept - first_dropped).masked_fill(missing, torch.nan), last_kept.masked_fill(missing, torch.nan)
 
 
 class Traces:
@@ -336,7 +346,7 @@ class Traces:
                 write("<i4", handle, groups)
             return record
 
-        def capture_group_gap(forward, handle):
+        def capture_group_gap(forward, gap_handle, kept_handle):
             @wraps(forward)
             def record(*args, **kwargs):
                 select = qwen.select_topk_indices
@@ -346,7 +356,9 @@ class Traces:
                     nonlocal calls
                     chosen = select(scores, budget, *select_args, **select_kwargs)
                     # The pinned caller already masks incomplete and future groups.
-                    write("<f4", handle, cutoff_gap(scores, budget))
+                    gap, kept = cutoff_gap_and_kept(scores, budget)
+                    write("<f4", gap_handle, gap)
+                    write("<f4", kept_handle, kept)
                     calls += 1
                     return chosen
 
@@ -367,7 +379,8 @@ class Traces:
                         or (ids < 0).any() or (ids >= config.num_experts).any()):
                     raise ValueError("router returned an invalid logit or expert ID layout")
                 write("<i4", handle, ids)
-                write("<f4", gap_handle, cutoff_gap(logits, config.num_experts_per_tok))
+                gap, _ = cutoff_gap_and_kept(logits, config.num_experts_per_tok)
+                write("<f4", gap_handle, gap)
             return record
 
         for layer_id, layer in enumerate(trunk.layers):
@@ -378,10 +391,11 @@ class Traces:
             if config.layer_types[layer_id] == "indexed_attention":
                 groups = stack.enter_context((directory / f"groups-{layer_id:02}.i32").open("xb"))
                 group_gap = stack.enter_context((directory / f"group-gap-{layer_id:02}.f32").open("xb"))
+                group_kept = stack.enter_context((directory / f"group-kept-{layer_id:02}.f32").open("xb"))
                 indexer = layer.self_attn.indexer
                 stack.callback(indexer.register_forward_hook(indexer_hook(groups)).remove)
                 stack.enter_context(patch.object(indexer, "forward",
-                                                 capture_group_gap(indexer.forward, group_gap)))
+                                                 capture_group_gap(indexer.forward, group_gap, group_kept)))
                 self.layers["selected-groups"].append(layer_id)
 
 
@@ -403,6 +417,24 @@ def sha256(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def top_rows(logits, count):
+    # Bound export scratch independently of the publisher's forward chunk.
+    for batch in logits.split(16):
+        logprobs = batch.double().log_softmax(-1)
+        order = logprobs.argsort(dim=-1, descending=True, stable=True)[:, :count]
+        top = logprobs.gather(-1, order)
+        tail = logprobs.scatter_(-1, order, -torch.inf).logsumexp(-1)
+        total = torch.logaddexp(top.logsumexp(-1), tail)
+        yield order, top - total[:, None], tail - total
+
+
+def load_average():
+    try:
+        return os.getloadavg()
+    except OSError:
+        return None
+
+
 def linux_measurements():
     if sys.platform != "linux":
         return {}
@@ -410,14 +442,30 @@ def linux_measurements():
     try:
         rows = (line.split() for line in Path("/proc/self/io").read_text().splitlines())
         measurements["io_bytes"] = {key.rstrip(":"): int(value) for key, value in rows}
-        for line in Path("/proc/self/cgroup").read_text().splitlines():
-            if line.startswith("0::"):
-                cgroup = Path("/sys/fs/cgroup") / line[3:].lstrip("/")
-                measurements["cgroup_peak_bytes"] = int((cgroup / "memory.peak").read_text())
-                measurements["cgroup_limit_bytes"] = (cgroup / "memory.max").read_text().strip()
-                break
     except (OSError, ValueError):
         pass
+    try:
+        lines = Path("/proc/self/cgroup").read_text().splitlines()
+    except OSError:
+        return measurements
+    current = next((line[3:] for line in lines if line.startswith("0::")), None)
+    if current is None:
+        return measurements
+    cgroup = Path("/sys/fs/cgroup") / current.lstrip("/")
+    measurements["cgroup_path"] = current
+
+    def read(name):
+        try:
+            return (cgroup / name).read_text().strip()
+        except OSError:
+            return None
+
+    limits = {name: read(name) for name in ("memory.max", "memory.high", "memory.swap.max")}
+    measurements["cgroup_memory_limits"] = limits
+    measurements["cgroup_limit_bytes"] = limits["memory.max"]
+    for key, name in (("cgroup_peak_bytes", "memory.peak"), ("cgroup_swap_peak_bytes", "memory.swap.peak")):
+        value = read(name)
+        measurements[key] = int(value) if value is not None else None
     return measurements
 
 
@@ -434,11 +482,12 @@ def run_reference(args, fallbacks):
         raise ValueError("top-k must be between zero and the vocabulary size")
     args.out.mkdir()
     start = time.monotonic()
+    load_start = load_average()
     dtype = torch.bfloat16 if args.no_upcast else torch.float32
     logits_type = "bf16" if args.no_upcast else "f32"
     audit = TensorHashes() if args.tensor_hashes else None
     with ExitStack() as stack:
-        checkpoint = Checkpoint(args.checkpoint, stack)
+        checkpoint = Checkpoint(args.checkpoint)
         model = build_streamed(config, checkpoint, dtype, audit)
         dispatch = checked_dispatch(model)
         rotary = {
@@ -458,13 +507,10 @@ def run_reference(args, fallbacks):
         for logits in logits_chunks(model, torch.tensor([data]), args.chunk_length):
             if full:
                 full.write(logits.contiguous().view(torch.uint8).numpy().tobytes())
-            logprobs = logits.float().log_softmax(-1)
-            order = logprobs.argsort(dim=-1, descending=True, stable=True)[:, :args.top_k]
-            top = logprobs.gather(-1, order)
-            tail = logprobs.scatter_(-1, order, -torch.inf).logsumexp(-1)
-            top_ids.write(order.numpy().astype("<i4", copy=False).tobytes())
-            top_logprobs.write(top.numpy().astype("<f4", copy=False).tobytes())
-            tail_logmass.write(tail.numpy().astype("<f4", copy=False).tobytes())
+            for order, top, tail in top_rows(logits, args.top_k):
+                top_ids.write(order.numpy().astype("<i4", copy=False).tobytes())
+                top_logprobs.write(top.numpy().astype("<f4", copy=False).tobytes())
+                tail_logmass.write(tail.numpy().astype("<f4", copy=False).tobytes())
         if audit is not None:
             audit.finish(checkpoint, args.out)
     sidecar = {
@@ -503,6 +549,7 @@ def run_reference(args, fallbacks):
         "positions": len(data),
         "vocab_size": config.vocab_size,
         "top_k": args.top_k,
+        "top_row_normalisation": "FP64 log-probabilities and tail divided by their joint row mass before float32 storage.",
         "selected_groups_per_row": config.indexer_budget // config.indexer_compress_ratio,
         "selected_group_order": "Order within a position carries no meaning. Compare group membership.",
         "experts_per_row": config.num_experts_per_tok,
@@ -511,6 +558,7 @@ def run_reference(args, fallbacks):
             "expert-gap-NN.f32": "One float32 per position: kth minus (k+1)th router logit.",
             "expert_selection_domain": "The gap uses raw logits. The publisher selects on their float32 softmax and breaks ties in that probability domain.",
             "group-gap-NN.f32": "One float32 per position: last kept minus first dropped eligible group score.",
+            "group-kept-NN.f32": "One float32 per position: last kept eligible group score when the gap is defined.",
             "missing": "NaN when no eligible candidate was dropped.",
         },
         "byte_order": "little",
@@ -518,6 +566,7 @@ def run_reference(args, fallbacks):
         "dtype_mode": "bf16_no_upcast" if args.no_upcast else "float32_from_checkpoint",
         "engine": f"publisher CPU {dtype} eager",
         "peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024),
+        "load_average": {"start": load_start, "end": load_average()},
         **linux_measurements(),
         "elapsed_seconds": time.monotonic() - start,
         "files": {p.name: {"bytes": p.stat().st_size, "sha256": sha256(p)} for p in sorted(args.out.iterdir())},
@@ -590,7 +639,7 @@ def compare_tiny(config, stock_dir, root, checkpoint, dtype):
             if path.suffix == ".f32":
                 gaps = torch.frombuffer(bytearray(cached_trace), dtype=torch.float32)
                 expected_gap = torch.ones(ids.size(1), dtype=torch.bool)
-                if path.name.startswith("group-gap-"):
+                if path.name.startswith("group-"):
                     positions = torch.arange(1, ids.size(1) + 1)
                     expected_gap = positions // config.indexer_compress_ratio > groups
                 if (gaps.numel() != ids.size(1) or not torch.equal(gaps.isfinite(), expected_gap)
@@ -629,7 +678,13 @@ def self_test():
     masked = torch.tensor([[5., 3., 1., -torch.inf],
                            [5., 3., 3., -torch.inf],
                            [5., 3., -torch.inf, -torch.inf]])
-    torch.testing.assert_close(cutoff_gap(masked, 2), torch.tensor([2., 0., torch.nan]), equal_nan=True)
+    gap, kept = cutoff_gap_and_kept(masked, 2)
+    torch.testing.assert_close(gap, torch.tensor([2., 0., torch.nan]), equal_nan=True)
+    torch.testing.assert_close(kept, torch.tensor([3., 3., torch.nan]), equal_nan=True)
+    order, top, tail = next(top_rows(torch.zeros((1, 4)), 2))
+    torch.testing.assert_close(order, torch.tensor([[0, 1]]))
+    torch.testing.assert_close(top.exp(), torch.full((1, 2), 0.25, dtype=torch.float64))
+    torch.testing.assert_close(tail.exp(), torch.tensor([0.5], dtype=torch.float64))
     config = tiny_config()
     torch.manual_seed(20261208)
     vision = qwen.Qwen4MoeVisionConfig(
@@ -643,7 +698,7 @@ def self_test():
     table_key = next(k for k in state if k.endswith("ngram_embedding.weight"))
     table = state.pop(table_key)
     weight_map = {}
-    with tempfile.TemporaryDirectory(prefix="qwen4-reference-") as tmp, ExitStack() as stack:
+    with tempfile.TemporaryDirectory(prefix="qwen4-reference-") as tmp:
         root = Path(tmp)
         stock_config.save_pretrained(root)
         for shard, rows in enumerate((table[:27], table[27:])):
@@ -657,7 +712,7 @@ def self_test():
         (root / "model.safetensors.index.json").write_text(json.dumps({
             "metadata": {"total_size": total_size}, "weight_map": weight_map,
         }))
-        checkpoint = Checkpoint(root, stack)
+        checkpoint = Checkpoint(root)
         for dtype in (torch.float32, torch.bfloat16):
             output = root / str(dtype).removeprefix("torch.")
             output.mkdir()
@@ -681,14 +736,14 @@ def main():
     parser.add_argument("--full-rows", action="store_true", help="also export dense logits for a comparison")
     parser.add_argument("--no-upcast", action="store_true", help="run the publisher's BF16 forward for the B3 check")
     parser.add_argument("--tensor-hashes", action="store_true", help="record first materialization per checkpoint key")
-    parser.add_argument("--environment-lock", type=Path, help="lab dependency lock for a compared run")
+    parser.add_argument("--environment-lock", type=Path, help="reference dependency lock for a compared run")
     args = parser.parse_args()
     if transformers.__version__ != TRANSFORMERS_VERSION:
         parser.error(f"requires Transformers {TRANSFORMERS_VERSION}, got {transformers.__version__}")
     if sys.byteorder != "little":
         parser.error("the reference file layouts require a little-endian host")
     if not 1 <= args.threads <= 16 or args.chunk_length <= 0:
-        parser.error("threads must be 1–16 and chunk-length must be positive")
+        parser.error("threads must be 1 to 16 and chunk-length must be positive")
     torch.set_num_threads(args.threads)
     torch.set_num_interop_threads(1)
     torch.use_deterministic_algorithms(True)
