@@ -71,7 +71,7 @@ def test_the_gpu_is_not_used_for_it_yet(runner_bin, tmp_path):
 
 def test_training_is_refused_by_name(runner_bin, tmp_path):
     m = _make(tmp_path, "flint")
-    p = subprocess.run([runner_bin, "-m", m, "--adapt-info", "--no-tray"],
+    p = subprocess.run([runner_bin, "-m", m, "--adapt-info"],
                        cwd=ROOT, capture_output=True, timeout=60)
     assert p.returncode == 0, p.stderr.decode(errors="replace")
     info = json.loads(p.stdout)

@@ -43,7 +43,7 @@ def _env(extra=None):
 
 def _run(runner_bin, model, extra_env=None, *args):
     return subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "auto", "-c", str(CTX), "-t", "2", "-b", "4",
-                           "--temp", "0", "--no-tray", *map(str, args)],
+                           "--temp", "0", *map(str, args)],
                           capture_output=True, encoding="utf-8", errors="replace", env=_env(extra_env), timeout=600)
 
 
@@ -234,7 +234,7 @@ SERVER_CPU_DECODE_FAIL = {"RUNNER_INKLING2_TEST_FWD_FAIL": "8"}
 def test_a_cpu_route_failure_is_not_a_device_failure_on_the_cli(runner_bin, tiny):
     for extra in (CPU_PREFILL_FAIL, CPU_DECODE_FAIL):
         r = subprocess.run([str(runner_bin), "-m", str(tiny), "--gpu", "off", "-c", str(CTX), "-t", "2", "-b", "4",
-                            "--temp", "0", "--no-tray", "-p", PROMPT, "-n", "6"],
+                            "--temp", "0", "-p", PROMPT, "-n", "6"],
                            capture_output=True, encoding="utf-8", errors="replace", env=_env(extra), timeout=600)
         assert r.returncode == 1, (extra, r.returncode, r.stderr[-2000:])
         assert "device" not in r.stderr.split("refused (test injection)")[-1], (extra, r.stderr[-2000:])

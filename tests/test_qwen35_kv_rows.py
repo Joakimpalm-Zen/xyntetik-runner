@@ -233,8 +233,7 @@ PROMPT = "hello world one two three four five six"
 
 
 def _score(runner_bin, path, *args):
-    r = subprocess.run([str(runner_bin), "-b", "1", "-m", str(path), "--score", "-p", PROMPT, "--no-tray",
-                        "-c", "128", *args], cwd=ROOT, capture_output=True, timeout=300,
+    r = subprocess.run([str(runner_bin), "-b", "1", "-m", str(path), "--score", "-p", PROMPT, "-c", "128", *args], cwd=ROOT, capture_output=True, timeout=300,
                        env={**os.environ, "RUNNER_GPU_FALLBACK": "fail"})
     assert r.returncode == 0, r.stderr.decode(errors="replace")[-1500:]
     return json.loads(r.stdout), r.stderr.decode(errors="replace")
@@ -245,8 +244,7 @@ def test_every_partial_cuda_split_of_a_hybrid_runs_on_the_device(runner_bin, fx,
     if not _cuda(runner_bin):
         pytest.skip("needs a CUDA device")
     path = fx[fam]
-    info = subprocess.run([str(runner_bin), "-m", str(path), "--gpu", "off", "-p", "hi", "-n", "1", "-v",
-                           "--no-tray"], cwd=ROOT, capture_output=True, timeout=120).stderr.decode(errors="replace")
+    info = subprocess.run([str(runner_bin), "-m", str(path), "--gpu", "off", "-p", "hi", "-n", "1", "-v"], cwd=ROOT, capture_output=True, timeout=120).stderr.decode(errors="replace")
     n = int(re.search(r"^layers\s+(\d+)", info, re.M).group(1))
     cpu, _ = _score(runner_bin, path, "--gpu", "off")
     for gl in range(1, n):

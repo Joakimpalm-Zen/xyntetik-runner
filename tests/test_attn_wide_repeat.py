@@ -40,7 +40,7 @@ def _score(exe, model, wide):
     env = dict(os.environ, RUNNER_SCORE_CHUNKED="1", RUNNER_SPEC_BATCH="64",
                RUNNER_CUDA_ATTN_TC_WIDE=wide)
     p = subprocess.run([str(exe), "-m", str(model), "--gpu", "auto", "-c", "1024",
-                        "--score", "-p", TEXT, "--no-tray"],
+                        "--score", "-p", TEXT],
                        cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
     assert p.returncode == 0, p.stderr.decode(errors="replace")
     return p.stdout
@@ -109,8 +109,7 @@ def test_absorbed_mla_takes_the_wide_tile_by_default(runner_bin, tmp_path):
     assert " attn_wide=on " in rec["score_route"]["backend_detail"], rec["score_route"]
     assert rec["n_scored"] > 300, rec["n_scored"]
     assert body_bytes(a) == body_bytes(b)
-    cpu = subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "off", "-c", "1024", "--score", "-p", TEXT,
-                          "--no-tray"], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
+    cpu = subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "off", "-c", "1024", "--score", "-p", TEXT], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
     assert cpu.returncode == 0, cpu.stderr.decode(errors="replace")
     worst = max(abs(x - y) for x, y in zip(rec["logprobs"], json.loads(cpu.stdout)["logprobs"]))
     assert worst < 1e-4, worst

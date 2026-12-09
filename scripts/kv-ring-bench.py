@@ -104,7 +104,7 @@ def prefix_run(a, arm, tpw, rnd):
     users = ["User: " + text_of(int(40 / tpw), 11) + "\nAssistant:",
              "User: " + text_of(int(40 / tpw), 12) + "\nAssistant:"]
     port = free_port()
-    cmd = [a.runner, "-m", a.model, "--serve", "--no-tray", "--port", str(port),
+    cmd = [a.runner, "-m", a.model, "--serve", "--port", str(port),
            "-c", str(a.server_ctx), "--kv-ring", arm, *a.extra]
     srv = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env_clean())
     try:

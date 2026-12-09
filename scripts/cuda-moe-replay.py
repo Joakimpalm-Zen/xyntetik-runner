@@ -64,8 +64,7 @@ def score(runner, model, gpu, env):
     e = {k: v for k, v in os.environ.items() if k not in CLEAR}
     e.update(env)
     e["RUNNER_GPU_FALLBACK"] = "fail"
-    p = subprocess.run([runner, "-m", model, "--score", "-p", PROMPT, "--no-tray",
-                        "--gpu", "auto" if gpu else "off"], env=e,
+    p = subprocess.run([runner, "-m", model, "--score", "-p", PROMPT, "--gpu", "auto" if gpu else "off"], env=e,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
     err = p.stderr.decode(errors="replace")
     if p.returncode != 0:

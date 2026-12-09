@@ -39,7 +39,7 @@ def model(tmp_path_factory):
 
 
 def serve(model, port, log_file=None):
-    return subprocess.Popen([str(EXE), "-m", str(model), "--serve", "--no-tray", "--port", str(port), "--parallel", "1",
+    return subprocess.Popen([str(EXE), "-m", str(model), "--serve", "--port", str(port), "--parallel", "1",
                              "-c", "256", "--gpu", "off"], cwd=ROOT,
                             stdout=log_file if log_file is not None else subprocess.PIPE,
                             stderr=subprocess.STDOUT)

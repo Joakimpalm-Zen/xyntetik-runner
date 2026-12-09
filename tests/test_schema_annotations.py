@@ -28,7 +28,7 @@ def _compile(runner_bin, tmp_path, schema):
     f = tmp_path / "s.json"
     f.write_text(json.dumps(schema), encoding="utf-8")
     p = subprocess.run([str(runner_bin), "-m", str(MODEL), "--json-schema", str(f), "-p", "x", "-n", "1",
-                        "--temp", "0", "--gpu", "off", "--no-tray"],
+                        "--temp", "0", "--gpu", "off"],
                        cwd=ROOT, capture_output=True, text=True, timeout=60)
     return p.returncode, p.stderr
 

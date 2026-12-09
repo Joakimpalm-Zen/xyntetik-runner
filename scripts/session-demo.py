@@ -54,8 +54,7 @@ def main():
     port = free_port()
     model = (["-m", a.model] if a.model
              else ["-hf", "bartowski/SmolLM2-135M-Instruct-GGUF:Q8_0"])
-    proc = subprocess.Popen([a.runner, *model, "--serve", "--no-tray",
-                             "--port", str(port), "-c", "1024",
+    proc = subprocess.Popen([a.runner, *model, "--serve", "--port", str(port), "-c", "1024",
                              "--sessions", str(sess)],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     base = f"http://127.0.0.1:{port}"

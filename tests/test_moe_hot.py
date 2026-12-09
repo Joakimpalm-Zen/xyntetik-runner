@@ -50,7 +50,7 @@ def _run(args, hot=None, tmp=None, env=None):
         f = tmp / "hot.txt"
         f.write_text(hot)
         e["RUNNER_MOE_HOT"] = str(f)
-    return subprocess.run([str(EXE), *args, "--no-tray"], cwd=ROOT, env=e, stdout=subprocess.PIPE,
+    return subprocess.run([str(EXE), *args], cwd=ROOT, env=e, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, timeout=600)
 
 

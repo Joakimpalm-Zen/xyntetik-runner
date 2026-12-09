@@ -43,7 +43,7 @@ def model(runner_bin, tmp_path_factory):
 
 def _fit(runner_bin, model, extra):
     out = subprocess.run([str(runner_bin), "--info", "fit", "-m", str(model), "-c", CTX, "--kv-ring", "off",
-                          "--no-tray", *extra], cwd=ROOT, capture_output=True, timeout=120).stdout.decode()
+                          *extra], cwd=ROOT, capture_output=True, timeout=120).stdout.decode()
     split = re.search(r"^\s+split\s+f16: (\d+) of (\d+) layers on the GPU", out, re.M)
     assert split, out
     hint = re.search(r"^\s+full offload\s+--kv (\S+) puts all (\d+) layers on the GPU at ctx (\d+); "
@@ -53,7 +53,7 @@ def _fit(runner_bin, model, extra):
 
 def _load_layers(runner_bin, model, extra):
     err = subprocess.run([str(runner_bin), "-m", str(model), "-p", "hi", "-n", "1", "--temp", "0", "-c", CTX,
-                          "--kv-ring", "off", "-v", "--no-tray", *extra], cwd=ROOT, capture_output=True,
+                          "--kv-ring", "off", "-v", *extra], cwd=ROOT, capture_output=True,
                          timeout=300).stderr.decode(errors="replace")
     split = re.search(r"gpu-split: budget=\S+ fixed=\S+ G=(\d+)/(\d+)", err)
     assert split, err[-2000:]

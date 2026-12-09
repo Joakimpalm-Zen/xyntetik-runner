@@ -29,7 +29,7 @@ def wide(tmp_path_factory):
 def test_training_refuses_a_kv_cache_its_backward_does_not_read(runner_bin, tmp_path, wide, kv):
     model, data = wide
     p = subprocess.run([str(runner_bin), "-m", str(model), "--train", str(data), "--train-steps", "1",
-                        "--kv", kv, "--train-out", str(tmp_path / "a.gguf"), "--no-tray", "--gpu", "off", "-t", "2"],
+                        "--kv", kv, "--train-out", str(tmp_path / "a.gguf"), "--gpu", "off", "-t", "2"],
                        cwd=ROOT, capture_output=True, text=True, timeout=300)
     assert p.returncode != 0
     assert f"training does not cover this model yet: {kv} KV cache (use --kv f16)" in p.stderr, p.stderr[-800:]
@@ -39,7 +39,7 @@ def test_training_refuses_a_kv_cache_its_backward_does_not_read(runner_bin, tmp_
 def test_the_f16_cache_still_trains(runner_bin, tmp_path, wide):
     model, data = wide
     p = subprocess.run([str(runner_bin), "-m", str(model), "--train", str(data), "--train-steps", "1",
-                        "--train-out", str(tmp_path / "a.gguf"), "--no-tray", "--gpu", "off", "-t", "2"],
+                        "--train-out", str(tmp_path / "a.gguf"), "--gpu", "off", "-t", "2"],
                        cwd=ROOT, capture_output=True, text=True, timeout=300)
     assert p.returncode == 0, p.stderr[-800:]
     assert (tmp_path / "a.gguf").exists()

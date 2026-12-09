@@ -51,7 +51,7 @@ def files(tmp_path_factory):
 
 def _score(model, gpu):
     p = subprocess.run([str(EXE), "-m", str(model), "--score", "-p", PROMPT,
-                        "--gpu", gpu, "--no-tray"], cwd=ROOT, capture_output=True, timeout=120)
+                        "--gpu", gpu], cwd=ROOT, capture_output=True, timeout=120)
     err = p.stderr.decode(errors="replace")
     assert p.returncode == 0, err
     return json.loads(p.stdout)["logprobs"], err

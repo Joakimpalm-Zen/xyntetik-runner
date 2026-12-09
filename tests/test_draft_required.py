@@ -44,15 +44,9 @@ def unusable_draft(tmp_path_factory):
 
 
 def _run(runner_bin, model, extra):
-    # --no-tray: one of these runs is interactive (-i), and an interactive
-    # run whose stdin is a terminal raises the detached tray BEFORE the
-    # --draft-required check refuses it. Under an ssh session with a tty that
-    # left a `runner --tray` resident after the suite, holding the executable
-    # open against the next relink. The ordering is the engine's to fix; these
-    # tests never wanted a tray.
     return subprocess.run(
         [runner_bin, "-m", str(model), "-p", PROMPT, "-n", "1",
-         "-t", "2", "--gpu", "off", "--no-tray", *extra],
+         "-t", "2", "--gpu", "off", *extra],
         cwd=ROOT, env=dict(os.environ),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
 
@@ -99,7 +93,7 @@ def test_draft_required_also_guards_interactive_chat(
     # mode before the draft check runs, so this run carries none
     p = subprocess.run(
         [runner_bin, "-m", str(model), "-n", "1", "-t", "2", "--gpu", "off",
-         "--no-tray", "-i", "--draft", str(unusable_draft), "--draft-required"],
+         "-i", "--draft", str(unusable_draft), "--draft-required"],
         cwd=ROOT, env=dict(os.environ), input=b"",
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
     assert p.returncode != 0
@@ -127,7 +121,7 @@ def test_a_draft_in_swap_mode_refuses_to_start(runner_bin, model):
     instead of serving without the draft and leaving it to a capabilities
     poll to notice."""
     p = subprocess.run(
-        [runner_bin, "--serve", "--no-tray", "-m", f"a={model},b={model}",
+        [runner_bin, "--serve", "-m", f"a={model},b={model}",
          "--draft", str(model), "--port", "18779"],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
     assert p.returncode == 1, p.stderr

@@ -59,7 +59,7 @@ def _run(runner_bin, *args, timeout=300, **env):
 
 
 def _gen(runner_bin, model, *extra, **env):
-    return _run(runner_bin, "-m", model, "-p", PROMPT, "-n", "16", "--temp", "0", "--no-tray", *extra, **env)
+    return _run(runner_bin, "-m", model, "-p", PROMPT, "-n", "16", "--temp", "0", *extra, **env)
 
 
 def _find(obj, key):
@@ -223,7 +223,7 @@ def test_vram_priority_is_the_flags_baseline(runner_bin, fx, tmp_path, env_value
                RUNNER_TEST_LOAD_DELAY_MS="3000")
     if env_value is not None:
         env["RUNNER_VRAM_PRIORITY"] = env_value
-    args = [str(runner_bin), "-m", str(fx["f32"]), "-p", "hi", "-n", "1", "--temp", "0", "--no-tray"]
+    args = [str(runner_bin), "-m", str(fx["f32"]), "-p", "hi", "-n", "1", "--temp", "0"]
     if flag is not None:
         args += ["--vram-priority", flag]
     p = subprocess.Popen(args, cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)

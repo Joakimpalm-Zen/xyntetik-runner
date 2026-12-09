@@ -36,7 +36,7 @@ def _cuda(runner_bin):
 
 
 def _run(runner_bin, *args, cwd, env=None):
-    return subprocess.run([str(runner_bin), *args, "--gpu", "99", "--no-tray", "-t", "2"], cwd=cwd,
+    return subprocess.run([str(runner_bin), *args, "--gpu", "99", "-t", "2"], cwd=cwd,
                           capture_output=True, text=True, errors="replace", timeout=300,
                           env={**os.environ, **(env or {})})
 

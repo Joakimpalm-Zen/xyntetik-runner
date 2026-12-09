@@ -70,9 +70,8 @@ LDFLAGS += -lws2_32 -lpsapi -static   # psapi: QueryWorkingSetEx / GetProcessMem
 # R20: a content-derived build id in the image's CodeView record, which a dirty
 # build's route identity reads from memory (compat.c plat_running_image_id)
 LDFLAGS += -Wl,--build-id
-# tray: gdi32 (icon painting) and comdlg32 (GetOpenFileName) are not in the
-# MinGW default lib set; shell32/advapi32 are but stay explicit for clarity
-LDFLAGS += -lshell32 -lgdi32 -lcomdlg32 -ladvapi32
+# shell32/advapi32 are in the MinGW default lib set but stay explicit
+LDFLAGS += -lshell32 -ladvapi32
 # The Python suites read and write UTF-8 (the runner's output, fixtures,
 # records); without UTF-8 mode Windows decodes them as cp1252 and a test
 # fails on whatever bytes the model happened to print. CI sets it per job;
@@ -84,7 +83,6 @@ export PYTHONUTF8 = 1
 WINDRES ?= windres
 GPU_SRC  = src/cuda.c
 GPU_BACKEND_DEF = -DRUNNER_GPU_CUDA
-TRAY_SRC = src/tray.c src/tray_win.c
 RUNNER_EXE = runner.exe
 TEST_JSON_SCHEMA = test-json-schema.exe
 TEST_SVAL_WALK = test-sval-walk.exe
@@ -118,10 +116,6 @@ GPU_BACKEND_DEF = -DRUNNER_GPU_METAL
 # arithmetic regime.
 CFLAGS += -Werror=nan-infinity-disabled -Werror=unknown-attributes
 LDFLAGS += -framework Metal -framework Foundation
-# AppKit only on Darwin, only for the tray backend; UniformTypeIdentifiers
-# for the non-deprecated NSOpenPanel file filter
-LDFLAGS += -framework AppKit -framework UniformTypeIdentifiers
-TRAY_SRC = src/tray.c src/tray_macos.m
 RUNNER_EXE = runner
 TEST_JSON_SCHEMA = test-json-schema
 TEST_SVAL_WALK = test-sval-walk
@@ -150,14 +144,6 @@ else
 GPU_SRC  = src/cuda.c
 GPU_BACKEND_DEF = -DRUNNER_GPU_CUDA
 LDFLAGS += -ldl
-# R18.15: Linux's tray is a StatusNotifierItem on the session bus, libdbus-1
-# dlopen'd at --tray time (no DT_NEEDED, no -dev package); other Unixes and
-# the static riscv64 cross build (CROSS_SRC) keep the stub
-ifeq ($(BUILD_OS),Linux)
-TRAY_SRC = src/tray.c src/tray_linux.c src/tray_dbus.c
-else
-TRAY_SRC = src/tray.c src/tray_stub.c
-endif
 RUNNER_EXE = runner
 TEST_JSON_SCHEMA = test-json-schema
 TEST_SVAL_WALK = test-sval-walk
@@ -282,10 +268,7 @@ TEST_PREFILL_BITS = $(TEST_BATCH:test-batch%=test-prefill-bits%)
 TEST_KV_FP4 = $(TEST_BATCH:test-batch%=test-kv-fp4%)
 TEST_METAL_KVFP4 = $(TEST_BATCH:test-batch%=test-metal-kvfp4%)
 TEST_QUANTS_SIMD = $(TEST_BATCH:test-batch%=test-quants-simd%)
-TEST_INSTANCES = $(TEST_BATCH:test-batch%=test-instances%)
 TEST_METAL_ADMISSION = $(TEST_BATCH:test-batch%=test-metal-admission%)
-TEST_TRAY_CORE = $(TEST_BATCH:test-batch%=test-tray-core%)
-TEST_TRAY_WIN = $(TEST_BATCH:test-batch%=test-tray-win-menu%)
 TEST_UTF8_CONSOLE = $(TEST_BATCH:test-batch%=test-utf8-console%)
 TEST_TC_TOL = $(TEST_BATCH:test-batch%=test-tc-tol%)
 TEST_LORA_GRAD = $(TEST_BATCH:test-batch%=test-lora-grad%)
@@ -322,9 +305,6 @@ TMPL_CONF_RENDER = $(TEST_BATCH:test-batch%=template-conformance-render%)
 # on the POSIX dev boxes) rather than shimming the transport under the test.
 # test_tool_attribution reads its refusals back off the same kind of pair, so
 # it skips on the same terms.
-# test_tray_win_menu is the inverse case: it reads the popup menu back through
-# the Win32 API (GetMenuStringW), which exists nowhere else, so POSIX skips
-# it loudly and the Windows job and the Windows box run it.
 ifeq ($(BUILD_OS),Windows)
 TEST_RESP_SM_DEP =
 TEST_RESP_SM_RUN = @echo "skip: test-responses-sm (POSIX socketpair; covered by Linux CI)"
@@ -334,9 +314,6 @@ TEST_MSG_OOM_DEP =
 TEST_MSG_OOM_RUN = @echo "skip: test-prompt-oom (POSIX socketpair; covered by Linux CI)"
 TEST_SESSION_DF_DEP =
 TEST_SESSION_DF_RUN = @echo "skip: test-session-device-fail (POSIX socketpair; covered by Linux CI)"
-TEST_TRAY_WIN_DEP = $(TEST_TRAY_WIN)
-TEST_TRAY_WIN_RUN = ./$(TEST_TRAY_WIN)
-TEST_INSTANCES_UBSAN_RUN = @echo "skip: test-instances-ubsan (no sanitizer runtime on MinGW; covered by Linux and macOS)"
 TEST_UTF8_CONSOLE_DEP = $(TEST_UTF8_CONSOLE)
 TEST_UTF8_CONSOLE_RUN = ./$(TEST_UTF8_CONSOLE)
 else
@@ -348,19 +325,8 @@ TEST_MSG_OOM_DEP = $(TEST_MSG_OOM)
 TEST_MSG_OOM_RUN = ./$(TEST_MSG_OOM)
 TEST_SESSION_DF_DEP = $(TEST_SESSION_DF)
 TEST_SESSION_DF_RUN = ./$(TEST_SESSION_DF)
-TEST_TRAY_WIN_DEP =
-TEST_TRAY_WIN_RUN = @echo "skip: test-tray-win-menu (Win32 menu readback; covered by the Windows job)"
-TEST_INSTANCES_UBSAN_RUN = $(MAKE) --no-print-directory test-instances-ubsan
 TEST_UTF8_CONSOLE_DEP =
 TEST_UTF8_CONSOLE_RUN = @echo "skip: test-utf8-console (Windows console code page; covered by the Windows job)"
-endif
-ifeq ($(BUILD_OS),Darwin)
-TEST_TRAY_MAC = test-tray-macos-arc
-TEST_TRAY_MAC_DEP = $(TEST_TRAY_MAC)
-TEST_TRAY_MAC_RUN = ./$(TEST_TRAY_MAC)
-else
-TEST_TRAY_MAC_DEP =
-TEST_TRAY_MAC_RUN = @echo "skip: test-tray-macos-arc (AppKit menu ownership; macOS only)"
 endif
 TEST_QUANTIZE = $(TEST_BATCH:test-batch%=test-quantize%)
 TEST_QUANTIZE_OOM = $(TEST_BATCH:test-batch%=test-quantize-oom%)
@@ -497,8 +463,8 @@ $(TRAIN_LR_OBJ): src/train_lr.c $(HDR) Makefile
 # sources are now compiled ONCE with exactly $(CFLAGS) and the standard test
 # rules link the objects: the same flags, the same code, one compile.
 # What stays on sources, deliberately: `runner` itself and its -D test
-# variants (SRC), the sanitizer builds, the QUANTS_CFLAGS kernels, the tray
-# core (-DRUNNER_TEST_TRAY_HTTP) and the -O0 interface stub -- every rule
+# variants (SRC), the sanitizer builds, the QUANTS_CFLAGS kernels
+# and the -O0 interface stub -- every rule
 # whose flags differ from $(CFLAGS) keeps compiling what it links.
 #
 # The objects live under a directory keyed by CC and CFLAGS (a cksum of the
@@ -508,7 +474,7 @@ $(TRAIN_LR_OBJ): src/train_lr.c $(HDR) Makefile
 # macOS default) resolves to whole seconds. The hazard the quant objects'
 # old FORCE guarded is answered by construction rather than by rebuilding
 # them in every one of `make test`'s 17 sub-makes.
-ENGINE_OBJ_NAMES = gguf compat instances tokenizer model sample vramreg template \
+ENGINE_OBJ_NAMES = gguf compat tokenizer model sample vramreg template \
                    jsonmode schema schema_tools jsre engine json envelope ed25519 ecdsa oms http \
                    registry provenance respstore receipts watermark kvsnap session scheduler completion api_responses api_anthropic server hfhub
 ENGINE_OBJ = $(ENGINE_OBJ_NAMES:%=$(OBJDIR)/%.o) $(MLDSA_OBJ)
@@ -593,15 +559,15 @@ $(OBJDIR)/metal.o: src/metal.m $(HDR) src/kernels_metal.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I src -c $< -o $@
 
-SRC = src/gguf.c src/compat.c $(QUANTS_OBJ) $(INKLING2_OBJS) src/instances.c src/tokenizer.c src/model.c src/sample.c src/dpo.c \
+SRC = src/gguf.c src/compat.c $(QUANTS_OBJ) $(INKLING2_OBJS) src/tokenizer.c src/model.c src/sample.c src/dpo.c \
       src/vramreg.c src/npy.c src/ref_logits.c \
       src/template.c src/jsonmode.c $(SCHEMA_SRC) $(QUANTIZE_OBJ) $(TRAIN_LR_OBJ) src/engine.c src/decide.c src/clef.c src/json.c src/envelope.c src/ed25519.c $(MLDSA_SRC) src/ecdsa.c src/oms.c src/http.c src/registry.c src/provenance.c src/lineage.c src/train_record.c src/respstore.c src/receipts.c src/watermark.c src/kvsnap.c src/session.c src/scheduler.c src/completion.c src/api_responses.c src/api_anthropic.c src/server.c src/hfhub.c src/bundle.c \
-      src/derive.c src/main.c $(GPU_SRC) $(TRAY_SRC)
+      src/derive.c src/main.c $(GPU_SRC)
 
 # Cross-compile a static riscv64 binary with zig (no toolchain install;
 # https://ziglang.org, `ZIG=path/to/zig`): the bit-exact configuration from
 # docs/portable-bitexact-2026-09-05.md, strict float, portable math and
-# canonical kernels, CUDA backend compiled in but dormant, tray stubbed.
+# canonical kernels, CUDA backend compiled in but dormant.
 # Runs under qemu-riscv64 (user mode) or on an RVA20+ board; not a release
 # target. `make cross-riscv64 && qemu-riscv64 ./runner-riscv64 --help`.
 ZIG ?= zig
@@ -609,8 +575,8 @@ CROSS_TARGET ?= riscv64-linux-musl
 CROSS_CFLAGS = -O3 -fno-fast-math -ffp-contract=off -std=gnu11 -Wno-unused-parameter \
                -DRUNNER_GPU_CUDA -DRUNNER_PORTABLE_MATH -DRUNNER_CANON_KERNELS \
                -include src/pmath.h -D_GNU_SOURCE
-CROSS_SRC = $(filter-out $(GPU_SRC) $(TRAY_SRC),$(filter %.c,$(SRC))) $(INKLING2_SRC) \
-            src/quants.c src/quantize.c src/train_lr.c src/cuda.c src/tray.c src/tray_stub.c
+CROSS_SRC = $(filter-out $(GPU_SRC),$(filter %.c,$(SRC))) $(INKLING2_SRC) \
+            src/quants.c src/quantize.c src/train_lr.c src/cuda.c
 cross-riscv64:
 	@rm -rf .build/cross-$(CROSS_TARGET) && mkdir -p .build/cross-$(CROSS_TARGET)
 	@for f in $(CROSS_SRC); do \
@@ -658,14 +624,6 @@ endif
 $(OBJDIR)/%.o: src/%.m $(HDR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I src -c $< -o $@
-# R6.68.5: the macOS tray is built with ARC, so AppKit's ownership is the
-# compiler's rather than counted by hand (built without it, every menu open
-# leaked the menu it replaced). OBJC_ARC is its own variable because a release
-# sets CFLAGS on make's command line, which must not drop it.
-OBJC_ARC = -fobjc-arc
-$(OBJDIR)/tray_macos.o: src/tray_macos.m $(HDR)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(OBJC_ARC) -I src -c $< -o $@
 # The executable is keyed too: switching back from T3 must not keep a newer
 # T3 runner merely because the default objects are older. Comparison keeps no-op
 # builds cheap while selecting the exact configured executable on every call.
@@ -918,11 +876,8 @@ TEST_SPAWN_EINTR = $(TEST_BATCH:test-batch%=test-spawn-eintr%)
 $(TEST_SPAWN_EINTR): tests/test_spawn_eintr.c src/compat.c $(HDR)
 	$(CC) $(CFLAGS) -I src tests/test_spawn_eintr.c src/compat.c -o $@ $(LDFLAGS)
 
-# A bare `runner` in a terminal starts the tray; a bare `runner` anywhere
-# else must NOT — a GUI event loop on a piped stdin would hang every script
-# that ever probes the binary, including this test. Piping stdin here is
-# therefore both the test setup and the property under test. --no-tray is the
-# documented spelling of the same suppression and must stay a known flag.
+# A bare `runner` prints usage and fails: a script that probes the binary
+# with no arguments gets text, never a hang.
 # The binary must carry the kernels currently in the tree. check-generated.py
 # compares src/kernels_metal.h to src/kernels.metal, but neither can see a
 # STALE BINARY, and a kernel measured against one looks exactly like an honest
@@ -951,12 +906,7 @@ test-bare-invocation: runner
 	echo "$$out" | grep -q "usage:" || { \
 		echo "FAIL: bare runner with piped stdin did not print usage"; exit 1; }; \
 	[ $$rc -ne 0 ] || { echo "FAIL: bare runner exited 0 without doing anything"; exit 1; }; \
-	out=$$(echo "" | ./runner --no-tray 2>&1) || true; \
-	echo "$$out" | grep -q "unknown option" && { \
-		echo "FAIL: --no-tray is not a recognized flag"; exit 1; }; \
-	echo "$$out" | grep -q "usage:" || { \
-		echo "FAIL: bare --no-tray did not print usage"; exit 1; }; \
-	echo "bare invocation ok (non-tty gets usage, --no-tray recognized)"
+	echo "bare invocation ok (usage, nonzero exit)"
 
 # RI-6: requested help is an ANSWER, not a diagnostic. `runner --help` is how
 # a script or a package manifest discovers this binary's interface, so it goes
@@ -1404,77 +1354,10 @@ $(TEST_CANON_KERNELS): tests/test_canon_kernels.c src/quants.c $(HDR)
 	$(CC) $(QUANTS_CFLAGS) -ffp-contract=off -DRUNNER_CANON_KERNELS -I src \
 	    tests/test_canon_kernels.c src/quants.c -o $@ -lm -lpthread
 
-# discovery registry: pure-C, runs against a private HOME/APPDATA
-TEST_INSTANCES_SRC = tests/test_instances.c $(OBJDIR)/instances.o $(OBJDIR)/json.o $(OBJDIR)/compat.o
-$(TEST_INSTANCES): $(TEST_INSTANCES_SRC) $(HDR)
-	$(CC) $(CFLAGS) -I src $(TEST_INSTANCES_SRC) -o $@ -lm
-# R6.68.10: the same test with float-to-integer overflow as a hard error, so a
-# record number cast before its range is checked stops the run (the registry
-# reader converted a pid of 1e300 to long). No sanitizer runtime on MinGW.
-test-instances-ubsan: tests/test_instances.c src/instances.c src/json.c src/compat.c $(HDR)
-	$(CC) -O1 -g -std=gnu11 -Wall -fsanitize=float-cast-overflow,undefined \
-	    -fno-sanitize-recover=all -I src tests/test_instances.c src/instances.c src/json.c \
-	    src/compat.c -o test-instances-ubsan-bin -lm -lpthread
-	./test-instances-ubsan-bin
-
-# the same registry under injected allocation failure. instances.c is compiled
-# INTO the test (macro-substituted allocators), so it is deliberately absent
-# from the source list here.
-TEST_INSTANCES_OOM = $(TEST_BATCH:test-batch%=test-instances-oom%)
-$(TEST_INSTANCES_OOM): tests/test_instances_oom.c $(OBJDIR)/instances.o $(OBJDIR)/json.o $(OBJDIR)/compat.o $(HDR)
-	$(CC) $(CFLAGS) -I src tests/test_instances_oom.c $(OBJDIR)/json.o $(OBJDIR)/compat.o -o $@ -lm
-
 # Pure policy seam: simulates a Mac whose model is larger than one MTLBuffer
 # but still inside the aggregate Metal working set.
 $(TEST_METAL_ADMISSION): tests/test_metal_admission.c src/metal_admission.h
 	$(CC) $(CFLAGS) -I src tests/test_metal_admission.c -o $@
-
-# links the stub backend on EVERY platform: this gate tests the portable
-# core (menu model, managed spawn/stop, quit semantics), not the GUI.
-# ws2_32: the core's /v1/models enrichment uses sockets on Windows
-ifeq ($(BUILD_OS),Windows)
-TRAY_TEST_LIBS = -lws2_32
-else
-TRAY_TEST_LIBS =
-endif
-# R6.68.5: the macOS tray's menu rebuild gives back what it made
-# (tests/test_tray_macos_arc.m, itself ARC for zeroing weak references)
-TEST_TRAY_MAC_OBJ = $(OBJDIR)/tray_macos.o $(OBJDIR)/tray.o $(OBJDIR)/instances.o \
-                    $(OBJDIR)/json.o $(OBJDIR)/compat.o
-test-tray-macos-arc: tests/test_tray_macos_arc.m $(TEST_TRAY_MAC_OBJ) $(HDR)
-	$(CC) $(CFLAGS) -fobjc-arc -I src tests/test_tray_macos_arc.m $(TEST_TRAY_MAC_OBJ) -o $@ $(LDFLAGS)
-TEST_TRAY_CORE_SRC = tests/test_tray_core.c src/tray.c src/tray_stub.c \
-                     src/instances.c src/json.c src/compat.c
-$(TEST_TRAY_CORE): $(TEST_TRAY_CORE_SRC) $(HDR)
-	$(CC) $(CFLAGS) -DRUNNER_TEST_TRAY_HTTP -I src $(TEST_TRAY_CORE_SRC) \
-		-o $@ -lm $(TRAY_TEST_LIBS)
-
-# R18.15: Linux's tray on a private session bus against a fake tray host
-# (tests/test_tray_linux.c). Built with the real <dbus/dbus.h> when
-# pkg-config has dbus-1 (libdbus-1-dev, the CI test job's): the test then
-# static-asserts our own libdbus declarations against it. Linux only; it
-# skips (77) without dbus-daemon or libdbus, and takes the tiny model for
-# its managed-child case.
-TEST_TRAY_LINUX_SRC = tests/test_tray_linux.c src/tray.c src/tray_stub.c src/tray_dbus.c \
-                      src/instances.c src/json.c src/compat.c
-TRAY_LINUX_DBUS_CFLAGS := $(shell pkg-config --cflags dbus-1 2>/dev/null)
-test-tray-linux: $(TEST_TRAY_LINUX_SRC) src/tray_dbus.h $(HDR)
-	$(CC) $(CFLAGS) -I src $(if $(TRAY_LINUX_DBUS_CFLAGS),-DTRAY_TEST_REAL_HEADER $(TRAY_LINUX_DBUS_CFLAGS)) \
-		$(TEST_TRAY_LINUX_SRC) -o $@ -lm -ldl $(TRAY_TEST_LIBS)
-.PHONY: test-tray-linux-run
-test-tray-linux-run: test-tray-linux runner test.gguf
-	@if [ "$$(uname -s)" != Linux ]; then echo "SKIP: test-tray-linux (Linux only)"; exit 0; fi; \
-	st=0; ./test-tray-linux ./runner test.gguf || st=$$?; \
-	if [ $$st -eq 77 ]; then echo "SKIP: test-tray-linux (no dbus-daemon or libdbus)"; exit 0; fi; exit $$st
-
-# The Win32 backend's menu, read back through GetMenuStringW: the test
-# includes src/tray_win.c and links the core it calls into. Windows only;
-# the POSIX suite skips it by name (see TEST_TRAY_WIN_RUN).
-TEST_TRAY_WIN_SRC = tests/test_tray_win_menu.c src/tray.c src/instances.c \
-                    src/json.c src/compat.c
-$(TEST_TRAY_WIN): $(TEST_TRAY_WIN_SRC) src/tray_win.c $(HDR)
-	$(CC) $(CFLAGS) -I src $(TEST_TRAY_WIN_SRC) -o $@ -lm \
-		-lws2_32 -lpsapi -lshell32 -lgdi32 -lcomdlg32 -ladvapi32
 
 # plat_utf8_startup and the console's output code page: set to UTF-8 for a
 # console on stdout or stderr, left alone when both are redirected, restored
@@ -3053,7 +2936,7 @@ test-cuda-i8: runner $(TEST_TC_TOL)
 	for v in 1 0; do \
 	  want=$$([ $$v = 1 ] && echo on || echo off); \
 	  RUNNER_CUDA_I8=$$v ./$(RUNNER_EXE) -m test-i8-q8_0.gguf --gpu auto --score -p "the int8 route names itself" \
-	    --no-tray 2> /dev/null | $(PYTHON) -c "import json,sys; d=json.load(sys.stdin)['score_route']['backend_detail']; \
+	    2> /dev/null | $(PYTHON) -c "import json,sys; d=json.load(sys.stdin)['score_route']['backend_detail']; \
 	    sys.exit(0 if ' i8=$$want ' in d else 'test-cuda-i8: RUNNER_CUDA_I8=$$v route detail lacks i8=$$want: ' + d)"; \
 	done; \
 	echo "test-cuda-i8: the route detail says i8=on under RUNNER_CUDA_I8=1, i8=off without"
@@ -3344,10 +3227,10 @@ test-cuda-qwen4exp: runner $(TEST_GPU_ID) $(TEST_CUDA_TEARDOWN) test.gguf
 		$(PYTHON) scripts/make-test-qwen4exp.py test-qwen4exp.gguf > /dev/null; \
 		QWEN4EXP_TEST_EXPERTS=512 $(PYTHON) scripts/make-test-qwen4exp.py test-qwen4exp-512.gguf > /dev/null; \
 		for f in test-qwen4exp.gguf test-qwen4exp-512.gguf; do \
-		  ./$(RUNNER_EXE) -b 1 -m $$f --score -p "hello world one two three four five six" --gpu off --no-tray -c 128 2>/dev/null > cuda-q4e-cpu.score; \
+		  ./$(RUNNER_EXE) -b 1 -m $$f --score -p "hello world one two three four five six" --gpu off -c 128 2>/dev/null > cuda-q4e-cpu.score; \
 		  for arm in "" "--cpu-moe" "--gpu-layers 2" "--gpu-layers 2 --cpu-moe" "eager"; do \
 		    E=""; if [ "$$arm" = eager ]; then E="RUNNER_MOE_EAGER=1"; arm=""; fi; \
-		    env $$E ./$(RUNNER_EXE) -b 1 -m $$f --score -p "hello world one two three four five six" $$arm --no-tray -c 128 2>cuda-q4e-gpu.err > cuda-q4e-gpu.score; \
+		    env $$E ./$(RUNNER_EXE) -b 1 -m $$f --score -p "hello world one two three four five six" $$arm -c 128 2>cuda-q4e-gpu.err > cuda-q4e-gpu.score; \
 		    [ -n "$$E" ] && arm="eager experts"; \
 		    grep -q "CUDA backend" cuda-q4e-gpu.err || { echo "FAIL: $$f [$$arm] did not run on the device"; cat cuda-q4e-gpu.err; exit 1; }; \
 		    $(PYTHON) -c "import json,sys; a=json.load(open('cuda-q4e-cpu.score')); b=json.load(open('cuda-q4e-gpu.score')); d=max(abs(x-y) for x,y in zip(a['logprobs'],b['logprobs'])); am=sum(1 for x,y in zip(a['argmax'],b['argmax']) if x!=y); assert len(a['logprobs'])==len(b['logprobs'])==56 and d < 2e-5 and am == 0, (len(a['logprobs']), len(b['logprobs']), d, am); print('%s [%s]: cpu/cuda logprob max diff %.2e, argmax flips %d' % (sys.argv[1], sys.argv[2], d, am))" $$f "$$arm"; \
@@ -3359,10 +3242,10 @@ test-cuda-qwen4exp: runner $(TEST_GPU_ID) $(TEST_CUDA_TEARDOWN) test.gguf
 		P="hello world one two three four five six seven eight nine ten"; \
 		for k in 2 4; do \
 		rm -f cuda-q4e-mtp-cpu.dump cuda-q4e-mtp-gpu.dump; \
-		RUNNER_MTP_DUMP=cuda-q4e-mtp-cpu.dump ./$(RUNNER_EXE) -m test-q4e-mtp.gguf -p "$$P" -n 24 --temp 0 --gpu off --mtp --draft-k $$k --no-tray -c 128 > cuda-q4e-mtp-cpu.out 2>/dev/null; \
+		RUNNER_MTP_DUMP=cuda-q4e-mtp-cpu.dump ./$(RUNNER_EXE) -m test-q4e-mtp.gguf -p "$$P" -n 24 --temp 0 --gpu off --mtp --draft-k $$k -c 128 > cuda-q4e-mtp-cpu.out 2>/dev/null; \
 		for arm in "" "--cpu-moe"; do \
 		  rm -f cuda-q4e-mtp-gpu.dump; \
-		  RUNNER_MTP_DUMP=cuda-q4e-mtp-gpu.dump ./$(RUNNER_EXE) -m test-q4e-mtp.gguf -p "$$P" -n 24 --temp 0 --mtp --draft-k $$k $$arm --no-tray -c 128 > cuda-q4e-mtp-gpu.out 2>cuda-q4e-mtp-gpu.err; \
+		  RUNNER_MTP_DUMP=cuda-q4e-mtp-gpu.dump ./$(RUNNER_EXE) -m test-q4e-mtp.gguf -p "$$P" -n 24 --temp 0 --mtp --draft-k $$k $$arm -c 128 > cuda-q4e-mtp-gpu.out 2>cuda-q4e-mtp-gpu.err; \
 		  grep -q "CUDA backend" cuda-q4e-mtp-gpu.err || { echo "FAIL: --mtp [$$arm --draft-k $$k] did not run on the device"; cat cuda-q4e-mtp-gpu.err; exit 1; }; \
 		  $(PYTHON) -c "import sys; a=open('cuda-q4e-mtp-cpu.out','rb').read(); b=open('cuda-q4e-mtp-gpu.out','rb').read(); assert a and a == b, 'generated text differs'; da=[l.split() for l in open('cuda-q4e-mtp-cpu.dump') if l.strip()]; db=[l.split() for l in open('cuda-q4e-mtp-gpu.dump') if l.strip()]; assert len(da) == len(db) > 10, (len(da), len(db)); bad=[(x,y) for x,y in zip(da,db) if x[:3] != y[:3] or x[4] != y[4] or abs(float(x[5])-float(y[5])) > 1e-5 or abs(float(x[7])-float(y[7])) > 1e-5]; assert not bad, 'head logits differ: %s' % bad[:2]; print('mtp head [%s]: %d draft steps, device head == CPU head (argmax, logit and gap within 1e-5), text identical' % (sys.argv[1], len(da)))" "$$arm --draft-k $$k"; \
 		done; \
@@ -3372,7 +3255,7 @@ test-cuda-qwen4exp: runner $(TEST_GPU_ID) $(TEST_CUDA_TEARDOWN) test.gguf
 		GPU_ID_REQUIRE_SPLITK=1 ./$(TEST_GPU_ID) test-q4e-bf16.gguf; \
 		rm -f test-q4e-bf16.gguf; \
 		$(PYTHON) scripts/gguf-split.py test-qwen4exp.gguf test-q4e-split 2 > /dev/null; \
-		./$(RUNNER_EXE) --serve --port 18840 -m test-q4e-split-00001-of-00002.gguf --parallel 2 --no-tray -c 256 > cuda-q4e-serve.log 2>&1 & pid=$$!; \
+		./$(RUNNER_EXE) --serve --port 18840 -m test-q4e-split-00001-of-00002.gguf --parallel 2 -c 256 > cuda-q4e-serve.log 2>&1 & pid=$$!; \
 		for i in $$(seq 1 60); do curl -sf http://127.0.0.1:18840/health > /dev/null 2>&1 && break; sleep 1; done; \
 		kill $$pid 2>/dev/null; wait $$pid 2>/dev/null || true; \
 		grep -q "reusing resident weights" cuda-q4e-serve.log || { echo "FAIL: the second slot of a split GGUF did not share the first slot's device weights"; cat cuda-q4e-serve.log; exit 1; }; \
@@ -3427,16 +3310,16 @@ test-cuda-qwen35moe: runner $(TEST_GPU_ID) $(TEST_SPEC_ID)
 	  ./$(TEST_SPEC_ID) $$f | tail -1 | grep -q 'ok (gpu' || { ./$(TEST_SPEC_ID) $$f; exit 1; }; \
 	done; \
 	P="hello world one two three four five six"; \
-	./$(RUNNER_EXE) -b 1 -m test-ornith-moe-s40.gguf --score -p "$$P" --gpu off --no-tray -c 128 2>/dev/null > cuda-q35m-cpu.score; \
+	./$(RUNNER_EXE) -b 1 -m test-ornith-moe-s40.gguf --score -p "$$P" --gpu off -c 128 2>/dev/null > cuda-q35m-cpu.score; \
 	for arm in "" "--cpu-moe" "--gpu-layers 2" "--gpu-layers 2 --cpu-moe"; do \
-	  ./$(RUNNER_EXE) -b 1 -m test-ornith-moe-s40.gguf --score -p "$$P" $$arm --no-tray -c 128 2>cuda-q35m-gpu.err > cuda-q35m-gpu.score; \
+	  ./$(RUNNER_EXE) -b 1 -m test-ornith-moe-s40.gguf --score -p "$$P" $$arm -c 128 2>cuda-q35m-gpu.err > cuda-q35m-gpu.score; \
 	  grep -q "CUDA backend" cuda-q35m-gpu.err || { echo "FAIL: [$$arm] did not run on the device"; cat cuda-q35m-gpu.err; exit 1; }; \
 	  $(PYTHON) -c "import json,sys; a=json.load(open('cuda-q35m-cpu.score')); b=json.load(open('cuda-q35m-gpu.score')); d=max(abs(x-y) for x,y in zip(a['logprobs'],b['logprobs'])); am=sum(1 for x,y in zip(a['argmax'],b['argmax']) if x!=y); assert len(a['logprobs'])==len(b['logprobs'])>0 and d < 2e-5 and am == 0, (len(a['logprobs']), len(b['logprobs']), d, am); print('test-ornith-moe-s40.gguf [%s]: cpu/cuda logprob max diff %.2e, argmax flips %d' % (sys.argv[1] or 'all on device', d, am))" "$$arm"; \
 	done; \
 	for f in test-ornith-moe.gguf test-ornith-moe-s40.gguf test-ornith-moe-s72.gguf test-ornith-moe-s128.gguf; do \
-	  ./$(RUNNER_EXE) -m $$f -p "$$P" -n 32 --temp 0 --ignore-eos --gpu off --no-tray -c 128 > cuda-q35m-cpu.out 2>/dev/null; \
-	  RUNNER_CUDA_GRAPH_OFF=1 ./$(RUNNER_EXE) -m $$f -p "$$P" -n 32 --temp 0 --ignore-eos --no-tray -c 128 > cuda-q35m-eager.out 2>/dev/null; \
-	  RUNNER_DEBUG_ROUTE=1 ./$(RUNNER_EXE) -m $$f -p "$$P" -n 32 --temp 0 --ignore-eos --no-tray -c 128 > cuda-q35m-graph.out 2> cuda-q35m-graph.err || { cat cuda-q35m-graph.err; exit 1; }; \
+	  ./$(RUNNER_EXE) -m $$f -p "$$P" -n 32 --temp 0 --ignore-eos --gpu off -c 128 > cuda-q35m-cpu.out 2>/dev/null; \
+	  RUNNER_CUDA_GRAPH_OFF=1 ./$(RUNNER_EXE) -m $$f -p "$$P" -n 32 --temp 0 --ignore-eos -c 128 > cuda-q35m-eager.out 2>/dev/null; \
+	  RUNNER_DEBUG_ROUTE=1 ./$(RUNNER_EXE) -m $$f -p "$$P" -n 32 --temp 0 --ignore-eos -c 128 > cuda-q35m-graph.out 2> cuda-q35m-graph.err || { cat cuda-q35m-graph.err; exit 1; }; \
 	  grep -a ' rows=1 ' cuda-q35m-graph.err | grep -q 'graph=replay' || { grep -a 'rows=1 \|off by design' cuda-q35m-graph.err; \
 	    echo "FAIL: $$f: the decode did not replay a captured graph"; exit 1; }; \
 	  $(PYTHON) -c "import sys; a, b, c = (open(p, 'rb').read() for p in sys.argv[1:]); sys.exit(0 if a and a == b == c else 1)" \
@@ -3460,12 +3343,12 @@ test-cuda-nvfp4: runner
 	if ./$(RUNNER_EXE) --caps | $(PYTHON) -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if (d.get('gpu') or {}).get('backend') == 'cuda' else 1)"; then \
 		$(PYTHON) scripts/make-test-model.py test-nvfp4.gguf --quant nvfp4 > /dev/null; \
 		for f in test-nvfp4.gguf $(NVFP4_MODEL); do \
-		  ./$(RUNNER_EXE) -m $$f -p "The capital of France is" -n 16 --temp 0 --gpu off --no-tray > cuda-nvfp4-cpu.out 2>/dev/null; \
-		  ./$(RUNNER_EXE) -m $$f -p "The capital of France is" -n 16 --temp 0 --gpu auto --no-tray --transcript cuda-nvfp4-gpu.json > cuda-nvfp4-gpu.out 2>cuda-nvfp4-gpu.err; \
+		  ./$(RUNNER_EXE) -m $$f -p "The capital of France is" -n 16 --temp 0 --gpu off > cuda-nvfp4-cpu.out 2>/dev/null; \
+		  ./$(RUNNER_EXE) -m $$f -p "The capital of France is" -n 16 --temp 0 --gpu auto --transcript cuda-nvfp4-gpu.json > cuda-nvfp4-gpu.out 2>cuda-nvfp4-gpu.err; \
 		  $(PYTHON) -c "import sys; a=open('cuda-nvfp4-cpu.out','rb').read(); b=open('cuda-nvfp4-gpu.out','rb').read(); sys.exit(0 if a == b and a else 1)" || { echo "FAIL: $$f CPU and CUDA tokens differ"; cat cuda-nvfp4-cpu.out; echo; cat cuda-nvfp4-gpu.out; echo; exit 1; }; \
 		  $(PYTHON) -c "import json,sys; p=json.load(open('cuda-nvfp4-gpu.json'))['profile']; assert p['gpu_layers'] > 0, 'CUDA declined ' + sys.argv[1]" $$f; \
-		  ./$(RUNNER_EXE) -m $$f --score -p "The capital of France is Paris, and the runner trains the model on hardware you own." --gpu off --no-tray 2>/dev/null > cuda-nvfp4-cpu.score; \
-		  ./$(RUNNER_EXE) -m $$f --score -p "The capital of France is Paris, and the runner trains the model on hardware you own." --gpu auto --no-tray 2>/dev/null > cuda-nvfp4-gpu.score; \
+		  ./$(RUNNER_EXE) -m $$f --score -p "The capital of France is Paris, and the runner trains the model on hardware you own." --gpu off 2>/dev/null > cuda-nvfp4-cpu.score; \
+		  ./$(RUNNER_EXE) -m $$f --score -p "The capital of France is Paris, and the runner trains the model on hardware you own." --gpu auto 2>/dev/null > cuda-nvfp4-gpu.score; \
 		  $(PYTHON) -c "import json,sys; a=json.load(open('cuda-nvfp4-cpu.score'))['logprobs']; b=json.load(open('cuda-nvfp4-gpu.score'))['logprobs']; d=max(abs(x-y) for x,y in zip(a,b)); assert len(a)==len(b)>3 and d < (1e-4 if sys.argv[1] == 'test-nvfp4.gguf' else 2e-2), (len(a), len(b), d); print(sys.argv[1], 'cpu/cuda logprob max diff %.2e over %d positions' % (d, len(a)))" $$f; \
 		done; \
 		echo "cuda nvfp4 ok"; \
@@ -3579,7 +3462,7 @@ test-cuda-attn-wide: runner $(TEST_GPU_ID)
 	    w=$${c%%:*}; h=$${c#*:}; h=$$(echo $$h | tr : x); \
 	    $(PYTHON) scripts/make-test-model.py --head-dim $$w --heads $${c#*:} test-attn-wide-$$w-$$h.gguf > /dev/null; \
 	    RUNNER_CUDA_ATTN_TC_WIDE=1 ./$(RUNNER_EXE) -m test-attn-wide-$$w-$$h.gguf --gpu auto --score \
-	      -p "the quick brown fox jumps over the lazy dog and keeps running past the mill" --no-tray 2> /dev/null | \
+	      -p "the quick brown fox jumps over the lazy dog and keeps running past the mill" 2> /dev/null | \
 	      $(PYTHON) -c "import json,sys; d=json.load(sys.stdin)['score_route']['backend_detail']; \
 	      sys.exit(0 if ' attn_wide=on ' in d else 'test-cuda-attn-wide: no attn_wide=on in ' + d)"; \
 	    RUNNER_CUDA_ATTN_TC_WIDE=1 GPU_ID_LIMIT=1e-5 ./$(TEST_GPU_ID) test-attn-wide-$$w-$$h.gguf > test-cuda-attn-wide.out 2>&1 || \
@@ -3698,12 +3581,12 @@ ifeq ($(BUILD_OS),Darwin)
 	  echo "metal moe grouped-mma: SKIP (no Metal device)"; exit 0; fi; \
 	RUNNER_METAL_MOE_MM=1 ./$(RUNNER_EXE) -m test-moe-fixture.gptoss-mxfp4.gguf \
 	  -p "The quick brown fox jumps over the lazy dog again" -n 16 -b 32 \
-	  --temp 0 --no-tray > moe-mm.out 2> moe-mm.err; \
+	  --temp 0 > moe-mm.out 2> moe-mm.err; \
 	grep -q "grouped-MMA prefill kernels on" moe-mm.err || { \
 	  echo "FAIL: grouped-MMA never engaged — vacuous"; exit 1; }; \
 	RUNNER_METAL_MOE_MM=0 ./$(RUNNER_EXE) -m test-moe-fixture.gptoss-mxfp4.gguf \
 	  -p "The quick brown fox jumps over the lazy dog again" -n 16 -b 32 \
-	  --temp 0 --no-tray > moe-mm-ref.out 2>/dev/null; \
+	  --temp 0 > moe-mm-ref.out 2>/dev/null; \
 	cmp -s moe-mm.out moe-mm-ref.out || { \
 	  echo "FAIL: grouped-MMA diverges from the matvec path at fixture scale"; \
 	  echo "  (empirically byte-identical there: values are small enough that"; \
@@ -3774,8 +3657,8 @@ ifeq ($(BUILD_OS),Darwin)
 	         test-moe-fixture.moe4-q8.gguf \
 	         test-moe-fixture.gemma4-moe.gguf; do \
 	  RUNNER_METAL_FUSE=0 ./$(RUNNER_EXE) -m $$f -p "$$prompt" -n 24 \
-	    --temp 0 --no-tray > fuse-off.out 2>/dev/null; \
-	  ./$(RUNNER_EXE) -m $$f -p "$$prompt" -n 24 --temp 0 --no-tray \
+	    --temp 0 > fuse-off.out 2>/dev/null; \
+	  ./$(RUNNER_EXE) -m $$f -p "$$prompt" -n 24 --temp 0 \
 	    > fuse-on.out 2> fuse-on.err; \
 	  grep -q "decode fusion on" fuse-on.err || { \
 	    echo "FAIL: $$f never dispatched a fused kernel — vacuous"; exit 1; }; \
@@ -3784,9 +3667,9 @@ ifeq ($(BUILD_OS),Darwin)
 	  echo "  metal decode fusion ok ($$f, byte-identical)"; \
 	done; \
 	RUNNER_METAL_FUSE=0 ./$(RUNNER_EXE) -m test-moe-fixture.moe4-q8.gguf \
-	  --score -p "$$prompt $$prompt $$prompt" --no-tray > fuse-sc-off.json 2>/dev/null; \
+	  --score -p "$$prompt $$prompt $$prompt" > fuse-sc-off.json 2>/dev/null; \
 	./$(RUNNER_EXE) -m test-moe-fixture.moe4-q8.gguf \
-	  --score -p "$$prompt $$prompt $$prompt" --no-tray > fuse-sc-on.json 2>/dev/null; \
+	  --score -p "$$prompt $$prompt $$prompt" > fuse-sc-on.json 2>/dev/null; \
 	$(PYTHON) scripts/score_record.py fuse-sc-off.json fuse-sc-on.json || { \
 	  echo "FAIL: fused teacher-forced logprobs differ from unfused"; exit 1; }; \
 	echo "  metal decode fusion ok (score logprobs byte-identical)"; \
@@ -3803,9 +3686,9 @@ ifeq ($(BUILD_OS),Darwin)
 	            "test-moe-fixture.moe4-q4.gguf:(q4_0)"; do \
 	  f=$${spec%%:*}; want=$${spec##*:}; \
 	  RUNNER_METAL_MV=0 RUNNER_METAL_FUSE=0 ./$(RUNNER_EXE) -m $$f -p "$$prompt" -n 24 \
-	    --temp 0 --no-tray > fuse-off.out 2>/dev/null; \
+	    --temp 0 > fuse-off.out 2>/dev/null; \
 	  RUNNER_METAL_MV=0 RUNNER_METAL_FRONT=all ./$(RUNNER_EXE) -m $$f -p "$$prompt" -n 24 \
-	    --temp 0 --no-tray > fuse-on.out 2> fuse-on.err; \
+	    --temp 0 > fuse-on.out 2> fuse-on.err; \
 	  grep -qF "attention front on $$want" fuse-on.err || { \
 	    echo "FAIL: $$f never engaged the $$want front kernel — vacuous"; \
 	    exit 1; }; \
@@ -3814,13 +3697,13 @@ ifeq ($(BUILD_OS),Darwin)
 	  echo "  attention front ok ($$f $$want, byte-identical)"; \
 	done; \
 	./$(RUNNER_EXE) -m test-moe-fixture.moe4-q4.gguf -p "$$prompt" -n 4 \
-	  --temp 0 --no-tray 2> fuse-on.err >/dev/null; \
+	  --temp 0 2> fuse-on.err >/dev/null; \
 	grep -qF "attention front on (q4_0)" fuse-on.err || { \
 	  echo "FAIL: MoE fixture no longer front-admitted by DEFAULT"; exit 1; }; \
 	RUNNER_METAL_MV=0 RUNNER_METAL_FUSE=0 ./$(RUNNER_EXE) -m test-qkw-q4k.gguf \
-	  --score -p "$$prompt $$prompt $$prompt" --no-tray > fuse-sc-off.json 2>/dev/null; \
+	  --score -p "$$prompt $$prompt $$prompt" > fuse-sc-off.json 2>/dev/null; \
 	RUNNER_METAL_MV=0 RUNNER_METAL_FRONT=all ./$(RUNNER_EXE) -m test-qkw-q4k.gguf \
-	  --score -p "$$prompt $$prompt $$prompt" --no-tray > fuse-sc-on.json 2>/dev/null; \
+	  --score -p "$$prompt $$prompt $$prompt" > fuse-sc-on.json 2>/dev/null; \
 	$(PYTHON) scripts/score_record.py fuse-sc-off.json fuse-sc-on.json || { \
 	  echo "FAIL: front (q4_k+qk-norm) teacher-forced logprobs differ"; exit 1; }; \
 	echo "  attention front ok (qk-norm score logprobs byte-identical)"; \
@@ -3828,10 +3711,10 @@ ifeq ($(BUILD_OS),Darwin)
 	            "test-moe-fixture.gptoss-mxfp4.gguf:"; do \
 	  f=$${spec%%:*}; fr=$${spec##*:}; \
 	  RUNNER_METAL_FUSE=0 ./$(RUNNER_EXE) -m $$f \
-	    --score -p "$$prompt $$prompt $$prompt" --no-tray \
+	    --score -p "$$prompt $$prompt $$prompt" \
 	    > fuse-sc-off.json 2>/dev/null; \
 	  RUNNER_METAL_FRONT=$$fr ./$(RUNNER_EXE) -m $$f \
-	    --score -p "$$prompt $$prompt $$prompt" --no-tray \
+	    --score -p "$$prompt $$prompt $$prompt" \
 	    > fuse-sc-on.json 2>/dev/null; \
 	  $(PYTHON) scripts/score_record.py fuse-sc-off.json fuse-sc-on.json || { \
 	    echo "FAIL: $$f fused teacher-forced logprobs differ (per-type"\
@@ -4071,8 +3954,8 @@ ifeq ($(BUILD_OS),Darwin)
 	if grep -q 'skipped' test-metal-olmo2.out; then cat test-metal-olmo2.out; \
 	  echo "test-metal-olmo2: partial offload did not run on the device"; exit 1; fi; \
 	prompt="The quick brown fox jumps over the lazy dog"; \
-	RUNNER_METAL_FUSE=0 ./$(RUNNER_EXE) -m test-olmo2-gqa.gguf -p "$$prompt" -n 24 --temp 0 --no-tray > test-metal-olmo2-fuse0.out 2>/dev/null; \
-	./$(RUNNER_EXE) -m test-olmo2-gqa.gguf -p "$$prompt" -n 24 --temp 0 --no-tray > test-metal-olmo2-fuse1.out 2> test-metal-olmo2-fuse1.err; \
+	RUNNER_METAL_FUSE=0 ./$(RUNNER_EXE) -m test-olmo2-gqa.gguf -p "$$prompt" -n 24 --temp 0 > test-metal-olmo2-fuse0.out 2>/dev/null; \
+	./$(RUNNER_EXE) -m test-olmo2-gqa.gguf -p "$$prompt" -n 24 --temp 0 > test-metal-olmo2-fuse1.out 2> test-metal-olmo2-fuse1.err; \
 	grep -q "decode fusion on" test-metal-olmo2-fuse1.err || { cat test-metal-olmo2-fuse1.err; echo "test-metal-olmo2: F1 decode fusion did not run"; exit 1; }; \
 	cmp -s test-metal-olmo2-fuse0.out test-metal-olmo2-fuse1.out || { echo "test-metal-olmo2: F1 decode fusion diverged"; exit 1; }; \
 	$(PYTHON) scripts/make-test-olmo2.py test-olmo2-llama-gqa.gguf --llama --gqa > /dev/null; \
@@ -4293,7 +4176,7 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-head-pool test-python-deps
       $(OBJDIR)/test-kv-lazy-h32.gguf \
       $(TEST_TOOLS) $(TEST_SHARED) $(TEST_MLOCK) test-es-mlock.gguf $(TEST_WILLNEED) $(TEST_POPULATE) $(TEST_SPAWN_EINTR) $(TEST_FILE_ID) $(TEST_SPEC_ID) $(TEST_BIND) $(TEST_HOST_HEADER) \
       $(TEST_PREFIX) $(TEST_GRAMMAR_FF) $(TEST_CHOICE_MASS) $(TEST_LOOKUP_DRAFT) $(TEST_VRAMREG) $(TEST_UPLOAD_REPORT) $(TEST_KV_TOL) $(TEST_PREFILL_BITS) $(TEST_KV_FP4) $(TEST_CUDA_KVFP4) $(TEST_CUDA_QKNORM_FULL) $(TEST_CUDA_KV_LAZY) $(TEST_TC_TOL) $(TEST_MV_TOL) $(TEST_ATTN_TOL) $(TEST_GPU_ID) $(TEST_MOE_TOL) $(TEST_MOE_ROUTER) $(TEST_PAGING_WARN) $(TEST_AUTOFIT) $(TEST_RESP_SM_DEP) \
-      $(TEST_QUANTS_SIMD) $(TEST_IQ_DECODE) $(TEST_KQ_STAGE) $(TEST_QUANT_KAT) $(TEST_NVFP4_SEGT) $(TEST_INSTANCES) $(TEST_INSTANCES_OOM) $(TEST_METAL_ADMISSION) $(TEST_TRAY_CORE) $(TEST_TRAY_WIN_DEP) $(TEST_TRAY_MAC_DEP) $(TEST_UTF8_CONSOLE_DEP) $(RUNNER_NO_MANIFEST) \
+      $(TEST_QUANTS_SIMD) $(TEST_IQ_DECODE) $(TEST_KQ_STAGE) $(TEST_QUANT_KAT) $(TEST_NVFP4_SEGT) $(TEST_METAL_ADMISSION) $(TEST_UTF8_CONSOLE_DEP) $(RUNNER_NO_MANIFEST) \
       $(TEST_QUANTIZE) $(TEST_QUANTIZE_OOM) $(TEST_LINEAGE_OOM) $(TEST_DERIVE_OOM) test-lora.full.gguf \
       $(TEST_VRAM_ROLLBACK) $(TEST_GGUF_GETTERS) $(TEST_HFHUB) $(TEST_GGUF_SPLIT) $(TEST_PARSE) $(TEST_ENVELOPE) $(TEST_TRAIN_RECORD) $(TEST_SHA256) $(TEST_ED25519) $(TEST_MLDSA) $(TEST_PMATH) $(TEST_PMATH_EXPF) $(TEST_PMATH_EXPF_DEFAULT) $(TEST_PMATH_SOFTMAX) $(TEST_FPCLASS) $(TEST_ACT) $(TEST_ECDSA) $(TEST_WATERMARK) $(TEST_CANON_KERNELS) \
       $(TEST_THREAD_DEFAULT) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) $(TEST_INKLING2_FAST) $(INKLING2_TINY_DENSE) $(TEST_INKLING2_REQUANT) $(INKLING2_TINY_VARIED) $(TEST_INKLING2_KVQ8) $(TEST_NVFP4_DOT) $(TEST_INKLING2_VMATH) $(TEST_SEND_ERROR) \
@@ -4579,13 +4462,7 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-head-pool test-python-deps
 	./$(TEST_KQ_STAGE)
 	./$(TEST_QUANT_KAT)
 	./$(TEST_NVFP4_SEGT)
-	./$(TEST_INSTANCES)
-	$(TEST_INSTANCES_UBSAN_RUN)
-	./$(TEST_INSTANCES_OOM)
 	./$(TEST_METAL_ADMISSION)
-	./$(TEST_TRAY_CORE)
-	$(TEST_TRAY_WIN_RUN)
-	$(TEST_TRAY_MAC_RUN)
 	$(TEST_UTF8_CONSOLE_RUN)
 	@# the CPU-only backend stub, which no platform branch ever builds
 	$(MAKE) --no-print-directory test-gpu-stub
@@ -4822,13 +4699,13 @@ test-gates-batch: runner $(TEST_BATCH) $(TEST_BATCH_ID) $(TEST_ATTN_SPLIT) test.
 
 # The python half: the client tests and the root pytest. Its prerequisites
 # are the fixtures and gate binaries the root tests read by name: they skip,
-# not fail, without them (a local -n 3 run without test-instances and
-# test-tc-tol lost six cases to skips), so they are listed here instead of
+# not fail, without them (a local -n 3 run without test-tc-tol lost cases
+# to skips), so they are listed here instead of
 # being left to the old recipe's order.
 # PYTEST_WORKERS=N (or auto) runs the root pytest under pytest-xdist, whole
 # files per worker: every module's server fixture starts once per file.
-# The gate binaries the root tests drive or skip without: test-instances
-# (lease interop), test-tc-tol (TC eligibility, iquants), test-gpu-identity
+# The gate binaries the root tests drive or skip without: test-tc-tol
+# (TC eligibility, iquants), test-gpu-identity
 # (iquants), test-lora-grad (DeltaNet autograd), the manifest-less runner
 # (Windows console tests).
 # Root pytest files run by test-python, one file per line and sorted
@@ -4973,7 +4850,6 @@ ROOT_PYTEST_TESTS = \
     tests/test_kv_reachable.py \
     tests/test_kv_ring.py \
     tests/test_kv_snapshots.py \
-    tests/test_lease_interop.py \
     tests/test_lfm2.py \
     tests/test_lineage.py \
     tests/test_lineage_unlearn.py \
@@ -5126,8 +5002,6 @@ ROOT_PYTEST_TESTS = \
     tests/test_train_teacher.py \
     tests/test_train_unlearn.py \
     tests/test_transcript.py \
-    tests/test_tray_not_raised_on_refusal.py \
-    tests/test_tray_not_raised_without_console.py \
     tests/test_truncation_benchmark.py \
     tests/test_ttl_releases_draft.py \
     tests/test_tulu3_template.py \
@@ -5169,7 +5043,7 @@ ROOT_PYTEST_EXCLUDE = \
     tests/test_moe.py \
     tests/test_prune_experts.py \
     tests/test_weight_io_bench.py
-test-python: test-python-deps runner runner-turn-guard test.gguf $(TMPL_CONF_RENDER) $(DIFFTOK) $(TEST_INSTANCES) $(TEST_TC_TOL) $(TEST_GPU_ID) $(TEST_LORA_GRAD) $(RUNNER_NO_MANIFEST) \
+test-python: test-python-deps runner runner-turn-guard test.gguf $(TMPL_CONF_RENDER) $(DIFFTOK) $(TEST_TC_TOL) $(TEST_GPU_ID) $(TEST_LORA_GRAD) $(RUNNER_NO_MANIFEST) \
              test.gguf test-lora.full.gguf test-moe-train.moe4-train.gguf test-es.gguf
 	@[ -f test-moe-fixture.moe4.gguf ] || $(PYTHON) scripts/make-test-moe.py test-moe-fixture > /dev/null
 	PYTHONPATH=python/src $(PYTHON) -m pytest python/tests/
@@ -5426,7 +5300,7 @@ clean:
 	      $(TEST_TOKENIZER_OOM) $(TEST_TOK_CLASSES) $(TEST_TEMPLATE) $(TEST_PROMPT_MARKS) $(TEST_SHARED) $(TEST_MLOCK) $(TEST_WILLNEED) $(TEST_POPULATE) $(TEST_SPAWN_EINTR) \
 	      $(TEST_BATCH) $(TEST_BIND) $(TEST_HOST_HEADER) $(TEST_VRAMREG) $(TEST_UPLOAD_REPORT) $(TEST_TRAIN_GPU) $(TEST_TRAIN_RECORD) test-shared-asan-bin \
 	      $(TEST_KV_TOL) $(TEST_PREFILL_BITS) $(TEST_KV_FP4) $(TEST_CUDA_KVFP4) $(TEST_CUDA_QKNORM_FULL) $(TEST_CUDA_KV_LAZY) $(TEST_TC_TOL) $(TEST_MV_TOL) $(TEST_ATTN_TOL) $(TEST_GPU_ID) $(TEST_MOE_TOL) $(TEST_MOE_ROUTER) $(TEST_PAGING_WARN) $(TEST_AUTOFIT) $(TEST_RESP_SM) $(TEST_PREFIX) $(TEST_GRAMMAR_FF) $(TEST_CHOICE_MASS) $(TEST_TOOLS) $(DIFFTOK) \
-	      $(TEST_QUANTS_SIMD) $(TEST_IQ_DECODE) $(TEST_KQ_STAGE) $(TEST_QUANT_KAT) $(TEST_INSTANCES) $(TEST_INSTANCES_OOM) $(TEST_METAL_ADMISSION) $(TEST_TRAY_CORE) \
+	      $(TEST_QUANTS_SIMD) $(TEST_IQ_DECODE) $(TEST_KQ_STAGE) $(TEST_QUANT_KAT) $(TEST_METAL_ADMISSION) \
 	      $(TEST_QUANTIZE) $(TEST_KVSNAP_REPLACE) $(TEST_PARTIAL_FDOPEN) $(TEST_VRAM_ROLLBACK) $(TEST_GGUF_GETTERS) $(TEST_HFHUB) \
 	      $(TEST_PARSE) $(TEST_THREAD_DEFAULT) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) test-inkling2-threads.out $(TEST_INKLING2_FAST) test-inkling2-fast.out $(TEST_INKLING2_REQUANT) test-inkling2-requant.out $(TEST_INKLING2_KVQ8) test-inkling2-kvq8.out $(TEST_INKLING2_VMATH) test-inkling2-vmath.out $(INKLING2_TINY_DENSE) $(INKLING2_TINY_CTX4K) $(INKLING2_WIDE) $(INKLING2_WIDE_Q6K) $(INKLING2_WIDE_Q6K).quant.json $(TEST_INK2_POOL_BENCH_BIN) test-inkling2-tiny-f16.gguf test-inkling2-tiny-lora.gguf $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_NVFP4_DOT) test-nvfp4-dot.out $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_CAPACITY) $(TEST_METAL_OWNERSHIP) $(TEST_METAL_SHADERS) $(TEST_METAL_KQUANTS) $(TEST_MODEL_LOAD_FAILURE) $(TEST_MODEL_LOAD_OOM) test-load-oom-* test-model-load-oom.err $(TEST_QUANTIZE_OOM) test-quantize-oom* $(TEST_MOE_HOST_BRIDGE) test-bridge-nemo* test-moe-host-bridge.err $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) \
 	      $(TEST_FILE_ID) test-file-identity.tmp \
@@ -5542,7 +5416,6 @@ test-makefile-sane:
 		echo "FAIL: command-line CFLAGS dropped backend identity $(GPU_BACKEND_DEF)"; \
 		exit 1; \
 	}; \
-	if grep -q 'system(' src/tray.c src/tray_*.c src/tray_*.m; then echo "FAIL: tray launches through a shell"; exit 1; fi; \
 	for f in src/model.c src/engine.c src/completion.c src/server.c src/scheduler.c src/registry.c src/provenance.c src/lineage.c src/train_record.c src/respstore.c src/receipts.c src/watermark.c src/kvsnap.c src/session.c src/api_responses.c src/api_anthropic.c src/template.c $(SCHEMA_SRC) src/jsonmode.c src/tokenizer.c src/sample.c src/envelope.c src/oms.c src/http.c src/json.c src/gguf.c; do \
 	  $(CC) -fsyntax-only -std=gnu11 -Werror=vla -DRUNNER_GPU_CUDA -I src $$f 2>/dev/null || { \
 	    echo "FAIL: $$f declares a variable-length stack array (the forward runs on 512 KB server threads; size by file values goes on the heap)"; exit 1; }; done; \

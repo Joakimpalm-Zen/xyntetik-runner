@@ -40,7 +40,7 @@ def _env(extra):
 def _rows(runner_bin, model, tmp_path, tag, kv, batch, extra):
     out = tmp_path / f"rows-{tag}.f32"
     r = subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "auto", "-c", "512", "-b", str(batch), "--kv", kv,
-                        "-t", "2", "-p", PROMPT, "-n", "16", "--temp", "0", "--no-tray"],
+                        "-t", "2", "-p", PROMPT, "-n", "16", "--temp", "0"],
                        capture_output=True, encoding="utf-8", errors="replace", timeout=600,
                        env=_env({"RUNNER_INKLING2_ROWS": str(out), **extra}))
     assert r.returncode == 0, (tag, r.stderr[-2000:])
@@ -76,7 +76,7 @@ def test_the_prompt_core_keeps_the_pairs_rows(runner_bin, tiny, tmp_path, kv, ba
 
 def _stderr(runner_bin, model, extra):
     r = subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "auto", "-c", "512", "-b", "8", "--kv", "q8",
-                        "-t", "2", "-p", PROMPT[:40], "-n", "1", "--temp", "0", "--no-tray"],
+                        "-t", "2", "-p", PROMPT[:40], "-n", "1", "--temp", "0"],
                        capture_output=True, encoding="utf-8", errors="replace", timeout=600, env=_env(extra))
     assert r.returncode == 0, r.stderr[-2000:]
     return r.stderr

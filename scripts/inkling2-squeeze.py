@@ -131,8 +131,7 @@ def card_free_mib():
 def start_server(runner, model, ctx, extra, log):
     port = free_port()
     env = dict(os.environ, RUNNER_INKLING2_CUDA="1")
-    argv = [runner, "-m", model, "-c", str(ctx), "--parallel", "2", "--serve", "--port", str(port), "--no-tray",
-            *shlex.split(extra)]
+    argv = [runner, "-m", model, "-c", str(ctx), "--parallel", "2", "--serve", "--port", str(port), *shlex.split(extra)]
     f = open(log, "wb")
     p = subprocess.Popen(argv, stdout=f, stderr=subprocess.STDOUT, env=env, start_new_session=True)
     t0 = time.time()

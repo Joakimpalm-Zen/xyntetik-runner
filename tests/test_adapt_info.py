@@ -32,7 +32,7 @@ def fx(tmp_path_factory):
 
 
 def _info(exe, model):
-    p = subprocess.run([exe, "-m", str(model), "--adapt-info", "--no-tray"],
+    p = subprocess.run([exe, "-m", str(model), "--adapt-info"],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
     assert p.returncode == 0, p.stderr.decode(errors="replace")
     return json.loads(p.stdout)
@@ -77,14 +77,14 @@ def test_the_refusal_is_the_loaders_own_sentence(fx):
     subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py",
                     str(d / "b.gguf"), str(d / "fx")], check=True, stdout=subprocess.DEVNULL)
     p = subprocess.run([exe, "-m", str(model), "--lora", str(d / "fx.adapter.gguf"),
-                        "-p", "hi", "-n", "1", "--gpu", "off", "--no-tray"],
+                        "-p", "hi", "-n", "1", "--gpu", "off"],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
     assert p.returncode != 0
     assert reason in p.stderr.decode(errors="replace")
 
 
 def _banner(exe, model):
-    p = subprocess.run([exe, "-m", str(model), "--adapt-info", "--no-tray"],
+    p = subprocess.run([exe, "-m", str(model), "--adapt-info"],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
     return p.stderr.decode(errors="replace")
 

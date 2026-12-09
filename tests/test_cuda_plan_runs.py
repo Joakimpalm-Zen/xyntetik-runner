@@ -45,7 +45,7 @@ def fixtures(runner_bin, tmp_path_factory):
 def test_the_plan_costs_the_weights_as_the_upload_allocates_them(runner_bin, fixtures, name):
     model = fixtures / f"fx.{name}.gguf"
     p = subprocess.run([str(runner_bin), "-m", str(model), "-p", "Hello", "-n", "2", "--temp", "0", "--gpu", "99",
-                        "--cpu-moe", "auto", "--no-tray", "-t", "2"], cwd=ROOT, capture_output=True, text=True,
+                        "--cpu-moe", "auto", "-t", "2"], cwd=ROOT, capture_output=True, text=True,
                        errors="replace", timeout=300, env={**os.environ, "RUNNER_DEBUG_VRAM": "1"})
     assert p.returncode == 0, p.stderr[-1500:]
     plan = re.search(r"vram-plan: .*weights ([0-9.]+) GB greedy, ([0-9.]+) GB by (\d+) runs, banks (\d+).*"

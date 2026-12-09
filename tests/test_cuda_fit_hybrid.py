@@ -95,7 +95,7 @@ def test_the_fit_charges_the_instance_the_loader_plans(runner_bin, models, name)
                          text=True, errors="replace", timeout=120, env=_env(extra))
     assert fit.returncode == 0, fit.stderr[-1500:]
     load = subprocess.run([str(runner_bin), "-m", str(model), "-p", "hi", "-n", "1", "-c", ctx, "--gpu", "99",
-                           "--no-tray", "-t", "2"], cwd=ROOT, capture_output=True, text=True, errors="replace",
+                           "-t", "2"], cwd=ROOT, capture_output=True, text=True, errors="replace",
                           timeout=300, env=_env(extra))
     assert load.returncode == 0, load.stderr[-1500:]
     f = FIT.search(fit.stderr)
@@ -139,8 +139,7 @@ def test_the_fit_charges_a_load_whose_experts_stay_on_the_host(runner_bin, tmp_p
                          capture_output=True, text=True, errors="replace", timeout=120, env=_env())
     assert fit.returncode == 0, fit.stderr[-1500:]
     assert "experts       on the host" in fit.stdout, fit.stdout
-    load = subprocess.run([str(runner_bin), "-m", str(model), "-p", "hi", "-n", "1", "-c", "4096", "--no-tray",
-                           "-t", "2", *flags], cwd=ROOT, capture_output=True, text=True, errors="replace",
+    load = subprocess.run([str(runner_bin), "-m", str(model), "-p", "hi", "-n", "1", "-c", "4096", "-t", "2", *flags], cwd=ROOT, capture_output=True, text=True, errors="replace",
                           timeout=300, env={**_env(), "RUNNER_GPU_FALLBACK": "fail"})
     assert load.returncode == 0, load.stderr[-1500:]
     assert re.search(r"experts 0/\d+ layers on GPU", load.stderr), load.stderr[-1500:]

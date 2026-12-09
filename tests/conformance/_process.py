@@ -273,8 +273,7 @@ class RunnerServer:
         self._healthy = False
         self.port = free_port()
         argv = (list(self.exe) if isinstance(self.exe, list) else [self.exe]) + [
-                "-m", self.model, "--serve", "--no-tray",
-                "--port", str(self.port), "--parallel", str(self.parallel),
+                "-m", self.model, "--serve", "--port", str(self.port), "--parallel", str(self.parallel),
                 "-c", str(self.ctx)] + self.extra_args
         # With no log path the server still writes to a file of ours, kept
         # until a clean stop: a failure has to be able to show what it said.

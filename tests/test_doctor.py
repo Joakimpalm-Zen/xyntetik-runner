@@ -35,7 +35,7 @@ def _doctor(exe, m, *extra, cgroup_root=None):
     env.pop("RUNNER_TEST_CGROUP_ROOT", None)
     if cgroup_root is not None:
         env["RUNNER_TEST_CGROUP_ROOT"] = str(cgroup_root)
-    p = subprocess.run([exe, "-m", str(m), "--gpu", "off", "--no-tray", *extra],
+    p = subprocess.run([exe, "-m", str(m), "--gpu", "off", *extra],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
                        env=env)
     return p.returncode, json.loads(p.stdout), p.stderr.decode(errors="replace")

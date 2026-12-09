@@ -54,7 +54,7 @@ class Server:
     def __init__(self, exe, model, ctx, threads, parallel=1):
         self.port = free_port()
         self.args = runner_args(exe, model, ctx, threads) + [
-            "--serve", "--no-tray", "--port", str(self.port), "--parallel", str(parallel)]
+            "--serve", "--port", str(self.port), "--parallel", str(parallel)]
 
     def __enter__(self):
         self.p = subprocess.Popen(self.args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

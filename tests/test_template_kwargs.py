@@ -66,7 +66,7 @@ class Server:
         self.port = free_port()
         self.log = open(tmp / "server.log", "wb")
         self.p = subprocess.Popen([str(EXE), "-m", str(model), "--serve", "--port", str(self.port), "--gpu", "off",
-                                   "-c", "512", "--no-tray", *extra], cwd=ROOT, stdout=self.log,
+                                   "-c", "512", *extra], cwd=ROOT, stdout=self.log,
                                   stderr=self.log)
         import time
         for _ in range(300):

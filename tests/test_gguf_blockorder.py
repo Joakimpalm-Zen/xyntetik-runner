@@ -89,7 +89,7 @@ def test_the_runner_reads_both_files_alike(tmp_path):
     texts = []
     for m in (alpha, block):
         p = subprocess.run([str(EXE), "-m", str(m), "-p", "The quick brown", "-n", "8",
-                            "--temp", "0", "-t", "2", "--gpu", "off", "--no-tray"],
+                            "--temp", "0", "-t", "2", "--gpu", "off"],
                            capture_output=True, text=True, cwd=ROOT, timeout=120)
         assert p.returncode == 0, p.stderr
         texts.append(p.stdout.strip())

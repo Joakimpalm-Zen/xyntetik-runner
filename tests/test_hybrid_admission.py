@@ -323,7 +323,7 @@ def test_nemotron_h_moe_cpu_moe_runs_the_trunk_on_the_device(runner_bin, models,
     def score(*extra):
         env = dict(os.environ, RUNNER_GPU_FALLBACK="fail")
         p = subprocess.run([runner_bin, "-m", str(good), "--score", "4", "-p", prompt,
-                            "--no-tray", *extra], cwd=ROOT, capture_output=True,
+                            *extra], cwd=ROOT, capture_output=True,
                            timeout=120, env=env)
         assert p.returncode == 0, p.stderr.decode(errors="replace")
         return json.loads(p.stdout), p.stderr.decode(errors="replace")
@@ -359,7 +359,7 @@ def test_nemotron_h_moe_takes_the_split_by_default_on_cuda(runner_bin, models):
     def score(*extra, env_extra=None):
         env = dict(os.environ, RUNNER_GPU_FALLBACK="fail", **(env_extra or {}))
         p = subprocess.run([runner_bin, "-m", str(good), "--score", "4", "-p", prompt,
-                            "--no-tray", *extra], cwd=ROOT, capture_output=True,
+                            *extra], cwd=ROOT, capture_output=True,
                            timeout=120, env=env)
         assert p.returncode == 0, p.stderr.decode(errors="replace")
         return json.loads(p.stdout), p.stderr.decode(errors="replace")
@@ -376,8 +376,7 @@ def test_nemotron_h_moe_cpu_moe_default_0_keeps_the_cpu_and_names_the_flag(
         runner_bin, models):
     _cuda_or_skip(runner_bin)
     good, _ = models["nemotron_h_moe"]
-    proc = subprocess.run([runner_bin, "-m", str(good), "-p", "hi", "-n", "2", "--temp", "0",
-                           "--no-tray"], cwd=ROOT, capture_output=True, timeout=120,
+    proc = subprocess.run([runner_bin, "-m", str(good), "-p", "hi", "-n", "2", "--temp", "0"], cwd=ROOT, capture_output=True, timeout=120,
                           env=dict(os.environ, RUNNER_CPU_MOE_DEFAULT="0"))
     err = proc.stderr.decode(errors="replace")
     assert proc.returncode == 0, err
@@ -439,8 +438,7 @@ def test_nemotron_h_moe_routes_with_a_sigmoid_when_the_file_names_no_gating(
                         "--arch", "nemotron_h_moe"], check=True, cwd=ROOT, env=env,
                        stdout=subprocess.DEVNULL)
         p = subprocess.run([runner_bin, "-m", str(pfx.with_suffix(".gguf")), "--score",
-                            "-p", "the quick brown fox jumps over the lazy dog", "--gpu", "off",
-                            "--no-tray"], cwd=ROOT, capture_output=True, timeout=120)
+                            "-p", "the quick brown fox jumps over the lazy dog", "--gpu", "off"], cwd=ROOT, capture_output=True, timeout=120)
         assert p.returncode == 0, p.stderr.decode(errors="replace")
         scores[tag] = json.loads(p.stdout)["logprobs"]
     assert scores["absent"] == scores["sigmoid"]

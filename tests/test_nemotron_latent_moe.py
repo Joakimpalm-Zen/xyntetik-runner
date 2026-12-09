@@ -60,7 +60,7 @@ def pair(tmp_path_factory):
 def score(runner_bin, model, chunked=False):
     env = dict(os.environ, RUNNER_SCORE_CHUNKED="1" if chunked else "0")
     p = subprocess.run([str(runner_bin), "-m", str(model), "-p", PROMPT, "--score", "8",
-                        "--gpu", "off", "--no-tray"], env=env,
+                        "--gpu", "off"], env=env,
                        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
     assert p.returncode == 0, p.stderr.decode(errors="replace")
     return json.loads(p.stdout), p.stderr.decode(errors="replace")
@@ -112,7 +112,7 @@ def test_the_twin_is_a_test_the_experts_move_the_logits(runner_bin, pair, tmp_pa
 def test_a_broken_latent_layout_is_refused_by_name(runner_bin, tmp_path, brk, needle):
     lat, _ = make(tmp_path, "brk", brk)
     p = subprocess.run([str(runner_bin), "-m", str(lat), "-p", "hi", "-n", "1",
-                        "--gpu", "off", "--no-tray"],
+                        "--gpu", "off"],
                        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
     err = p.stderr.decode(errors="replace")
     assert p.returncode != 0, err
@@ -128,7 +128,7 @@ def test_a_latent_file_on_cuda_takes_no_split_and_names_the_refusal(runner_bin, 
     if (caps.get("gpu") or {}).get("backend") != "cuda":
         pytest.skip("the default placement is CUDA-side")
     lat, _ = pair
-    p = subprocess.run([str(runner_bin), "-m", str(lat), "-p", "hi", "-n", "1", "--no-tray"],
+    p = subprocess.run([str(runner_bin), "-m", str(lat), "-p", "hi", "-n", "1"],
                        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
     err = p.stderr.decode(errors="replace")
     assert p.returncode == 0, err

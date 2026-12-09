@@ -63,7 +63,7 @@ def main(argv=None):
     with log.open("w") as output:
         proc = subprocess.Popen(
             [str(args.runner.resolve()), "-m", str(args.model.resolve()),
-             "--serve", "--no-tray", "--port", str(port),
+             "--serve", "--port", str(port),
              "--parallel", "2", "--gpu", "off"],
             stdout=output, stderr=subprocess.STDOUT)
         try:

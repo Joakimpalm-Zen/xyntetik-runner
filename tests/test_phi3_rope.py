@@ -47,7 +47,7 @@ def _make(tmp_path, name, *extra):
 def _score(runner_bin, model):
     proc = subprocess.run(
         [runner_bin, "-m", str(model), "--score", "-p", PROMPT, "--gpu", "off",
-         "--no-tray", "-c", "256"],
+         "-c", "256"],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
     assert proc.returncode == 0, proc.stderr.decode(errors="replace")
     assert b"phi3 LongRoPE short factors" in proc.stderr
@@ -71,7 +71,7 @@ def test_phi3_window_shorter_than_the_prompt_still_masks(runner_bin, tmp_path):
 def _load_lines(runner_bin, model, ctx):
     proc = subprocess.run(
         [runner_bin, "-m", str(model), "--score", "-p", PROMPT, "--gpu", "off",
-         "--no-tray", "-c", str(ctx)],
+         "-c", str(ctx)],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
     assert proc.returncode == 0, proc.stderr.decode(errors="replace")
     return proc.stderr.decode(errors="replace")
@@ -94,7 +94,7 @@ def test_phi3_context_within_the_original_says_nothing(runner_bin, tmp_path):
 def _logprobs(runner_bin, model, ctx, prompt):
     proc = subprocess.run(
         [runner_bin, "-m", str(model), "--score", "-p", prompt, "--gpu", "off",
-         "--no-tray", "-c", str(ctx)],
+         "-c", str(ctx)],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
     assert proc.returncode == 0, proc.stderr.decode(errors="replace")
     d = json.loads(proc.stdout)

@@ -131,7 +131,7 @@ def test_a_broken_newest_record_refuses_the_start(runner_bin, fx, tmp_path):
     d.mkdir()
     (d / "receipt-0000000007.json").write_text("{not json")
     p = subprocess.run([runner_bin, "-m", fx["model"], "--serve", "--port", "1",
-                        "--no-tray", "--gpu", "off", "--receipts", d],
+                        "--gpu", "off", "--receipts", d],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                        timeout=60)
     assert p.returncode != 0 and b"second chain" in p.stderr, p.stderr[-300:]

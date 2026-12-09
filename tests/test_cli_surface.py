@@ -62,7 +62,7 @@ def accepted_up_to_the_load(runner_bin, *args):
 def test_two_verbs_are_refused_by_name(runner_bin, a, b):
     """Two modes on one line used to resolve by the order main() dispatches
     them: `-p hi --serve` started the server and dropped the prompt."""
-    err = refused(runner_bin, "-m", "no-such-model.gguf", *a, *b, "--no-tray")
+    err = refused(runner_bin, "-m", "no-such-model.gguf", *a, *b)
     assert "one mode per run" in err, err[-400:]
     assert a[0] in err and b[0] in err, err[-400:]
 
@@ -72,8 +72,7 @@ def test_two_verbs_are_refused_by_name(runner_bin, a, b):
     ["--verify", "r.json"], ["--train", "d.txt"],
 ])
 def test_a_prompt_beside_a_verb_that_never_reads_it_is_refused(runner_bin, verb):
-    err = refused(runner_bin, "-m", "no-such-model.gguf", "-p", "hi", *verb,
-                  "--no-tray")
+    err = refused(runner_bin, "-m", "no-such-model.gguf", "-p", "hi", *verb)
     assert "-p" in err and verb[0] in err, err[-400:]
 
 
@@ -81,7 +80,7 @@ def test_a_prompt_file_that_is_missing_is_still_reported_as_such(runner_bin):
     """The prompt-versus-verb rule runs after the inputs resolve, so the
     older, more useful refusal keeps its place."""
     p = run(runner_bin, "-m", "no-such-model.gguf", "-i", "-f",
-            "no-such-prompt.txt", "--no-tray")
+            "no-such-prompt.txt")
     assert b"cannot read no-such-prompt.txt" in p.stderr
 
 
@@ -108,12 +107,12 @@ def test_think_auto_is_the_default_and_valid_anywhere(runner_bin):
     accepted_up_to_the_load(runner_bin, "-p", "x", "--think", "auto")
 
 
-def test_tray_off_is_the_old_no_tray(runner_bin):
-    accepted_up_to_the_load(runner_bin, "-p", "x", "--tray", "off")
-    accepted_up_to_the_load(runner_bin, "-p", "x", "--tray", "auto")
-    err = refused(runner_bin, "-m", "no-such-model.gguf", "-p", "x", "--tray",
-                  "sometimes")
-    assert "--tray" in err
+# R25.1: the desktop tray is removed with its flags, no stubs: --tray, --tray off and
+# --no-tray are unknown options now, refused like any other.
+@pytest.mark.parametrize("flag", [("--tray",), ("--tray", "off"), ("--no-tray",)])
+def test_the_tray_flags_are_gone(runner_bin, flag):
+    err = refused(runner_bin, "-m", "no-such-model.gguf", "-p", "x", *flag)
+    assert "--tray" in err or "--no-tray" in err, err
 
 
 def test_gpu_takes_a_layer_count(runner_bin):
@@ -142,12 +141,12 @@ def test_record_is_the_transcript_in_one_shot(runner_bin, tmp_path):
         pytest.skip("fixture test.gguf not built")
     out = tmp_path / "run.json"
     p = run(runner_bin, "-m", str(FIXTURE), "-p", "hi", "-n", "2", "-s", "1",
-            "--record", str(out), "--gpu", "off", "--no-tray")
+            "--record", str(out), "--gpu", "off")
     assert p.returncode == 0, p.stderr.decode(errors="replace")[-400:]
     rec = json.loads(out.read_text())
     assert rec["schema_version"] == "xyntetik.runner.transcript.v2"
     v = run(runner_bin, "-m", str(FIXTURE), "--verify", str(out), "--gpu",
-            "off", "--no-tray")
+            "off")
     assert v.returncode == 0, v.stderr.decode(errors="replace")[-400:]
 
 
@@ -156,14 +155,13 @@ def test_record_is_the_receipts_directory_when_serving(runner_bin, tmp_path):
     which happens before the model is opened: that line naming the --record
     path proves --record went to the receipts side under --serve."""
     d = tmp_path / "receipts"
-    err = accepted_up_to_the_load(runner_bin, "--serve", "--record", str(d),
-                                  "--no-tray")
+    err = accepted_up_to_the_load(runner_bin, "--serve", "--record", str(d))
     assert "receipts: " + str(d) in err, err[-400:]
 
 
 def test_record_keep_needs_a_record_directory(runner_bin):
     err = refused(runner_bin, "-m", "no-such-model.gguf", "--serve",
-                  "--record-keep", "3", "--no-tray")
+                  "--record-keep", "3")
     assert "--record-keep" in err
 
 
@@ -278,19 +276,17 @@ def test_legacy_rewrite_verbs_still_take_their_output(runner_bin):
 
 
 def test_wait_for_vram_accepts_zero_as_fail_fast(runner_bin):
-    accepted_up_to_the_load(runner_bin, "--serve", "--wait-for-vram", "0", "--no-tray")
+    accepted_up_to_the_load(runner_bin, "--serve", "--wait-for-vram", "0")
 
 
 @pytest.mark.parametrize("value", ["on", "off"])
 def test_yield_on_request_takes_on_or_off(runner_bin, value):
-    accepted_up_to_the_load(runner_bin, "--serve", "--yield-on-request", value,
-                            "--no-tray")
+    accepted_up_to_the_load(runner_bin, "--serve", "--yield-on-request", value)
 
 
 @pytest.mark.parametrize("flag", ["--port", "--ttl"])
 def test_serve_only_knobs_are_refused_without_serve(runner_bin, flag):
-    err = refused(runner_bin, "-m", "no-such-model.gguf", "-p", "x", flag, "9",
-                  "--no-tray")
+    err = refused(runner_bin, "-m", "no-such-model.gguf", "-p", "x", flag, "9")
     assert flag in err and "--serve" in err
 
 
@@ -392,7 +388,7 @@ USAGE_ERRORS = [
     (["-m"], "error: -m needs a value"),
     (["-m", "x.gguf", "--quantize"], "error: --quantize needs a value"),
     (["-p", "hi"], "error: need -m MODEL or -hf REPO[:TAG]"),
-    (["--no-tray", "-p", "hi"], "error: need -m MODEL or -hf REPO[:TAG]"),
+    (["-p", "hi"], "error: need -m MODEL or -hf REPO[:TAG]"),
 ]
 
 
@@ -405,11 +401,10 @@ def test_a_usage_error_ends_with_the_error_and_a_pointer(runner_bin, args, line)
     assert p.stderr.decode().splitlines() == [line, "see runner --help"]
 
 
-@pytest.mark.parametrize("args", [[], ["--no-tray"], ["--tray", "off"]])
-def test_a_bare_runner_shows_the_usage_and_ends_with_the_error(runner_bin, args):
+def test_a_bare_runner_shows_the_usage_and_ends_with_the_error(runner_bin):
     """Someone running runner for the first time needs the usage, and the end
     of the output is still the error line."""
-    p = run(runner_bin, *args)
+    p = run(runner_bin)
     lines = p.stderr.decode().splitlines()
     assert p.returncode == 1 and p.stdout == b""
     assert lines[0].startswith("usage:") and len(lines) > 100
@@ -462,7 +457,7 @@ def test_train_help_and_mapping(runner_bin, tmp_path):
     for extra in (["--steps", "1", "--out", str(tmp_path / "a.gguf")],
                   ["--dpo", "--dpo-beta", "0.2"]):
         p = run(runner_bin, "train", str(data), "-m", "no-such-model.gguf",
-                *extra, "--no-tray")
+                *extra)
         err = p.stderr.decode(errors="replace")
         assert p.returncode != 0 and "cannot open" in err, err[-400:]
 
@@ -481,7 +476,7 @@ def test_help_lists_the_subcommands_and_not_the_legacy_spellings(runner_bin):
     assert p.returncode == 0
     assert "runner attest" in text and "runner train" in text
     declared = [l for l in text.splitlines() if l.startswith("  -")]
-    for old in ("--gpu-layers", "--no-tray", "--tool-info", "--score-top",
+    for old in ("--gpu-layers", "--tool-info", "--score-top",
                 "--transcript ", "--receipts ", "--export-pack", "--keygen",
                 "--train-steps", "--draft-lookup", "--mtp-file"):
         assert not any(old in l for l in declared), old

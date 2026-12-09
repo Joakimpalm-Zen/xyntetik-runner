@@ -130,8 +130,7 @@ def test_spec_prof_prints_when_a_constrained_document_completes(tmp_path):
     env = dict(os.environ, RUNNER_SPEC_PROF="1")
     p = subprocess.run(
         [str(find_runner(ROOT)), "-m", str(model), "-p", "A JSON object:", "-n", "400",
-         "--temp", "0", "--gpu", "off", "--json", str(schema), "--draft", str(model),
-         "--no-tray"],
+         "--temp", "0", "--gpu", "off", "--json", str(schema), "--draft", str(model)],
         cwd=ROOT, env=env, capture_output=True, timeout=120)
     err = p.stderr.decode(errors="replace")
     assert p.returncode == 0, err

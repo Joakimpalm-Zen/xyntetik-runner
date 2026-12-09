@@ -436,10 +436,6 @@ class, date and Runner version; earlier class runs stay in the evidence.
   loud and `--loop-guard` closes a turn that has started repeating itself.
   [Reasoning budget](MANUAL.md#reasoning-budget) ·
   [Loop guard](MANUAL.md#loop-guard)
-- <a id="desktop-tray"></a>**Desktop tray.** On macOS, Windows and Linux
-  desktops (Ubuntu's GNOME with its AppIndicator extension) an icon shows
-  which models are loaded and starts or stops them.
-  [Details](MANUAL.md#desktop-tray)
 - **Draft decoding.** `--draft small.gguf`, `--draft mtp`, `--draft mtp:head.gguf`
   (a NextN/MTP head shipped as a companion file) or `--draft lookup`. On CUDA
   with every layer on the device, a server request with `draft_hints` uses

@@ -42,7 +42,7 @@ def model(runner_bin, tmp_path_factory):
 
 def _fit(runner_bin, model, extra):
     out = subprocess.run([str(runner_bin), "--info", "fit", "-m", str(model), "-c", "65536",
-                          "--no-tray", *extra], cwd=ROOT, capture_output=True, timeout=120).stdout.decode()
+                          *extra], cwd=ROOT, capture_output=True, timeout=120).stdout.decode()
     split = re.search(r"^\s+split\s+f16: (\d+) of (\d+) layers on the GPU( with the KV ring)?", out, re.M)
     assert split, out
     return int(split.group(1)), bool(split.group(3)), out
@@ -50,7 +50,7 @@ def _fit(runner_bin, model, extra):
 
 def _load(runner_bin, model, extra):
     err = subprocess.run([str(runner_bin), "-m", str(model), "-p", "hi", "-n", "1", "--temp", "0",
-                          "-c", "65536", "-v", "--no-tray", *extra], cwd=ROOT, capture_output=True,
+                          "-c", "65536", "-v", *extra], cwd=ROOT, capture_output=True,
                          timeout=300).stderr.decode(errors="replace")
     split = re.search(r"gpu-split: budget=\S+ fixed=\S+ G=(\d+)/(\d+)", err)
     assert split, err[-2000:]

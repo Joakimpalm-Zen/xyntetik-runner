@@ -312,7 +312,7 @@ def test_metal_failure_after_a_forked_prefix_rebuilds_from_that_prefix(tmp_path)
             env["RUNNER_METAL_INJECT_FAILURE"] = inject
         srv = subprocess.Popen(
             [str(RUNNER), "-m", str(model), "--serve", "--port", str(port), "--parallel", "1",
-             "-c", "512", "--tray", "off", "--gpu", gpu],
+             "-c", "512", "--gpu", gpu],
             stdout=subprocess.DEVNULL, stderr=log.file, env=env)
 
         def post(path, payload):

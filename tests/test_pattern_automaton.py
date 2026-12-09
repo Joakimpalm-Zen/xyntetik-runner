@@ -141,12 +141,11 @@ def test_a_record_replays_on_a_cold_cache(exe, model, tmp_path):
     schema.write_text(json.dumps(SCHEMA), encoding="utf-8")
     rec = tmp_path / "r.json"
     run = subprocess.run([str(exe), "-m", str(model), "--json-schema", str(schema), "-p", "Give an id.",
-                          "-n", "48", "--temp", "0.9", "-s", "21", "--gpu", "off", "--no-tray",
-                          "--record", str(rec)], cwd=ROOT, capture_output=True, text=True, timeout=120)
+                          "-n", "48", "--temp", "0.9", "-s", "21", "--gpu", "off", "--record", str(rec)], cwd=ROOT, capture_output=True, text=True, timeout=120)
     assert run.returncode == 0, run.stderr[-1500:]
     for env in ({}, {"RUNNER_TEST_JSRE_POOL_BYTES": "1"}):
         v = subprocess.run([str(exe), "--verify", str(rec), "-m", str(model), "--json-schema", str(schema),
-                            "--gpu", "off", "--no-tray"], cwd=ROOT, capture_output=True, text=True,
+                            "--gpu", "off"], cwd=ROOT, capture_output=True, text=True,
                            timeout=120, env={**os.environ, **env})
         out = v.stdout + v.stderr
         # the exit code alone is not the verdict: an UNVERIFIABLE record exits 0 too

@@ -2444,8 +2444,8 @@ static void send_health(sock_t fd) {
     char b[2304];
     int n, res = resident_load();
     // Inference requests in flight. "A model is loaded" and "the model is
-    // working" look identical from outside the process, and the tray needs to
-    // tell them apart to show the right glyph. This is the count the server
+    // working" look identical from outside the process, and a controller needs
+    // to tell them apart. This is the count the server
     // already keeps for swap and unload decisions, so reading it costs an
     // atomic load and adds nothing to the request path. /health is not itself
     // counted (the increment at dispatch covers the inference routes only), so
@@ -3702,7 +3702,7 @@ static bool stop_was_requested(void) { return win_stop_requested != 0; }
 // GRACE: an active request may finish on its own; past it every request's stop
 // predicate answers true, so a generating turn returns what it has
 // (finish_detail "shutdown") and one still in its prompt gets 503. 2 s fits
-// the tray's 3 s SIGTERM-then-SIGKILL stop.
+// a supervisor's 3 s SIGTERM-then-SIGKILL stop.
 // HARD: requests stop only between steps (a half forward would leave KV a reuse
 // could trust), and one step can take minutes; past this the process exits.
 // It watches all of server_run's shutdown (teardown writes too), owes nothing

@@ -103,7 +103,7 @@ serve() {  # name port gpu threads model -> pid in SRV_PID
     return 1
   fi
   # shellcheck disable=SC2086
-  $PIN "$RUNNER" --serve --no-tray -m "$model" -c "$CTX" --port "$port" \
+  $PIN "$RUNNER" --serve -m "$model" -c "$CTX" --port "$port" \
       --gpu "$gpu" -t "$threads" > "$OUT/$name.server.log" 2>&1 &
   SRV_PID=$!
   if ! wait_port "$port" 900; then

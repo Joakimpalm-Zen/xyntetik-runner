@@ -32,7 +32,7 @@ def fixtures(tmp_path_factory):
 def score(runner_bin, model, gpu="off"):
     r = subprocess.run([runner_bin, "-m", model, "--score", "-p",
                         "the quick brown fox jumps over the lazy dog",
-                        "--gpu", gpu, "--no-tray"],
+                        "--gpu", gpu],
                        capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout), r.stderr
@@ -68,8 +68,7 @@ def test_gpu_auto_matches_the_cpu_and_says_which_path_ran(runner_bin, fixtures, 
     if backend == "cuda":
         rec = tmp_path / "auto.json"
         r = subprocess.run([runner_bin, "-m", fixtures["nvfp4"], "-p", "the quick",
-                            "-n", "2", "--temp", "0", "--gpu", "auto", "--no-tray",
-                            "--transcript", str(rec)],
+                            "-n", "2", "--temp", "0", "--gpu", "auto", "--transcript", str(rec)],
                            capture_output=True, text=True, timeout=120)
         assert r.returncode == 0, r.stderr
         prof = json.loads(rec.read_bytes())["profile"]
@@ -95,7 +94,7 @@ def test_fork_layout_is_refused_by_name(runner_bin, fixtures):
     alike). The loader measures the span between tensor offsets and refuses
     the variant by name instead."""
     r = subprocess.run([runner_bin, "-m", fixtures["nvfp4-fork40"], "-p", "hi", "-n", "1",
-                        "--gpu", "off", "--no-tray"], capture_output=True, text=True, timeout=120)
+                        "--gpu", "off"], capture_output=True, text=True, timeout=120)
     assert r.returncode != 0
     assert "40 bytes per 64" in r.stderr and "fp16 sub-block scales" in r.stderr, r.stderr
     assert "blk.0." in r.stderr, "the refusal must name the tensor"
@@ -118,8 +117,7 @@ def test_fork_layout_is_refused_wherever_its_tensor_sits(runner_bin, tmp_path, p
         tensors.reverse()
     path = tmp_path / f"fork40-{place}.gguf"
     gf.write_gguf(path, tensors, [], announce=False)
-    r = subprocess.run([runner_bin, "-m", path, "-p", "hi", "-n", "1", "--gpu", "off",
-                        "--no-tray"], capture_output=True, text=True, timeout=120)
+    r = subprocess.run([runner_bin, "-m", path, "-p", "hi", "-n", "1", "--gpu", "off"], capture_output=True, text=True, timeout=120)
     assert r.returncode != 0
     assert "40 bytes per 64" in r.stderr and "blk.0.attn_q.weight" in r.stderr, r.stderr
 

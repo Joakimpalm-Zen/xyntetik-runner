@@ -49,7 +49,7 @@ def models(runner_bin, tmp_path_factory):
 
 def _gemm(runner_bin, model, text, **env):
     p = subprocess.run([str(runner_bin), "-m", str(model), "--score", "-f", str(text), "--score-tokens", "120",
-                        "--gpu", "99", "--no-tray", "-t", "2"], cwd=ROOT, capture_output=True, text=True, timeout=300,
+                        "--gpu", "99", "-t", "2"], cwd=ROOT, capture_output=True, text=True, timeout=300,
                        env={**os.environ, "RUNNER_SCORE_CHUNKED": "1", **env})
     assert p.returncode == 0, p.stderr[-1500:]
     gemm = re.search(r'"gemm_by_type":(\{[^}]*\})', p.stderr)

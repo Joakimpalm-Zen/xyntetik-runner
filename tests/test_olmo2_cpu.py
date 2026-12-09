@@ -258,7 +258,7 @@ def test_the_gpu_backends_say_where_the_admitted_family_runs(runner_bin, files):
     assert "olmo2" in caps["architectures"], caps["architectures"]
     assert "olmo2" not in {a["name"] for a in caps["architectures_pending"]}, caps["architectures_pending"]
     assert "note: architecture 'olmo2' is not admitted yet: " not in err, err
-    info = subprocess.run([str(runner_bin), "-m", str(files["olmo2"]), "--adapt-info", "--no-tray"],
+    info = subprocess.run([str(runner_bin), "-m", str(files["olmo2"]), "--adapt-info"],
                           capture_output=True, timeout=120)
     assert info.returncode == 0, info.stderr.decode(errors="replace")
     assert json.loads(info.stdout)["training"] == {"supported": True, "reason": None, "host": "cpu"}

@@ -100,7 +100,7 @@ def test_the_apple_gpu_takes_it_where_the_layer_weights_are_q4_k(runner_bin, tmp
     import os
     for model, backend, said in ((f32, "cpu", True), (q4k, "metal", False)):
         p = subprocess.run([runner_bin, "-m", str(model), "-p", "hello world, again and again", "-n", "4",
-                            "--temp", "0", "--no-tray"], cwd=ROOT, capture_output=True, timeout=60,
+                            "--temp", "0"], cwd=ROOT, capture_output=True, timeout=60,
                            env=dict(os.environ, **env))
         assert p.returncode == 0, p.stderr.decode(errors="replace")
         why = b"lfm2 takes the Apple GPU only where its layer weights are mostly Q4_K, measured"
@@ -111,7 +111,7 @@ def test_the_apple_gpu_takes_it_where_the_layer_weights_are_q4_k(runner_bin, tmp
 
 def test_lora_and_training_are_refused_by_name(runner_bin, tmp_path):
     m = _make(tmp_path, "lfm2")
-    p = subprocess.run([runner_bin, "-m", m, "--adapt-info", "--no-tray"],
+    p = subprocess.run([runner_bin, "-m", m, "--adapt-info"],
                        cwd=ROOT, capture_output=True, timeout=60)
     assert p.returncode == 0, p.stderr.decode(errors="replace")
     info = json.loads(p.stdout)

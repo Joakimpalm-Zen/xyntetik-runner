@@ -27,7 +27,7 @@ def make(tmp, name, *extra):
 
 def train(runner_bin, model, data, out, *extra):
     p = subprocess.run([str(runner_bin), "-m", str(model), "--train", str(data), "--train-out", str(out),
-                        "--no-tray", "--gpu", "off", "-t", "2", *extra],
+                        "--gpu", "off", "-t", "2", *extra],
                        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
     return p.returncode, p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace")
 
@@ -50,8 +50,7 @@ def test_full_weight_training_refuses_a_kv_cache_its_backward_does_not_read(runn
 
 def test_train_kv_f32_is_a_training_flag(runner_bin, tmp_path, data):
     base = make(tmp_path, "base")
-    p = subprocess.run([str(runner_bin), "-m", str(base), "-p", "hi", "-n", "1", "--train-kv-f32", "--gpu", "off",
-                        "--no-tray"], cwd=ROOT, capture_output=True, text=True, timeout=120)
+    p = subprocess.run([str(runner_bin), "-m", str(base), "-p", "hi", "-n", "1", "--train-kv-f32", "--gpu", "off"], cwd=ROOT, capture_output=True, text=True, timeout=120)
     assert p.returncode != 0 and "--train-kv-f32" in p.stderr and "--train" in p.stderr
     rc, _, se = train(runner_bin, base, data, tmp_path / "k.gguf", "--train-steps", "2", "--train-kv-f32",
                       "--train-full")

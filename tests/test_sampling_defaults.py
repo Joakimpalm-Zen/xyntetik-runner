@@ -345,7 +345,7 @@ def test_a_small_cli_seed_does_not_pin_the_first_token(model):
         p = subprocess.run([exe, "-m", str(model), "-p", "hello", "-n", "1",
                             "--temp", "1", "--top-k", "0", "--top-p", "1",
                             "--min-p", "0", "-s", str(seed), "--gpu", "off",
-                            "-t", "2", "--no-tray"],
+                            "-t", "2"],
                            capture_output=True, check=True)
         firsts.add(p.stdout)
     assert len(firsts) > 1, firsts

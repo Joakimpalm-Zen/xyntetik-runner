@@ -40,8 +40,7 @@ def _launch(model, parent):
     if not pathlib.Path(exe).exists():
         pytest.skip("runner not built")
     port = free_port()
-    proc = subprocess.Popen([exe, "-m", str(model), "--serve", "--no-tray",
-                             "--port", str(port), "--gpu", "off", "-t", "2",
+    proc = subprocess.Popen([exe, "-m", str(model), "--serve", "--port", str(port), "--gpu", "off", "-t", "2",
                              "--parent-pid", str(parent)],
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     return proc, port

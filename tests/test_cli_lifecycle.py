@@ -73,8 +73,7 @@ def test_an_early_exit_ends_parsing_where_it_stands(runner_bin):
 def test_port_domain_is_the_tcp_port_range(runner_bin, value, ok):
     """--port is a server knob (refused without --serve), so a valid value
     is proven by the run reaching the model that is not there."""
-    p = run(runner_bin, "--port", value, "--serve", "-m", "no-such-model.gguf",
-            "--no-tray")
+    p = run(runner_bin, "--port", value, "--serve", "-m", "no-such-model.gguf")
     assert p.returncode != 0
     if ok:
         assert "cannot open" in p.stderr, p.stderr

@@ -119,24 +119,12 @@ Saying, in a form anyone can check, what was executed.
     `evidence-pack.v1`, `signkey.v1` and the two watermark-key records.
 - **Primary:** prove a run with records, signatures and replay.
 
-### 7. Desktop: a companion
-
-The menu-bar and taskbar tray and its autostart.
-
-- **Sources:** `tray.c`, `tray_win.c`, `tray_macos.m`, `tray_linux.c` with its libdbus loader `tray_dbus.c`, `tray_stub.c`, and the instance registry
-  `instances.c`, which every Runner process writes and the tray reads.
-- **Boundary:** the tray starts, lists and stops Runner processes through public lifecycle surfaces: the
-  instance records, `/health`, `/unload` and the startup lease shared with the Python client.
-- **Disposition:** planned to leave Runner for a companion product once that companion matches it. 1.x
-  behaviour stays.
-
 ## Files that serve more than one component
 
 Three files carry more than one owner today. That is the coupling the refactor plan's later phases would
 cut. This page records it and moves nothing.
 
-- **`main.c`:** the command line for every component (run modes, training, quantizing, verify, the
-  tray).
+- **`main.c`:** the command line for every component (run modes, training, quantizing, verify).
 - **`model.c`:** the loader (model substrate), the forward math (execution), and LoRA and full-weight
   training (model production).
 - **`completion.c`:** request policy (runtime), and the receipt recording it starts (proof).
@@ -162,7 +150,6 @@ cut. This page records it and moves nothing.
 4. Tools and structured output.
 5. Prove the run: records, signatures, replay.
 6. Advanced operations, in the manual.
-7. The desktop tray, as a companion, not a reason to choose Runner.
 
 ## The inventory
 

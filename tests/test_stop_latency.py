@@ -67,8 +67,7 @@ def test_sigterm_does_not_wait_for_the_reaper_poll(runner_bin, model):
     env.pop("RUNNER_TTL_POLL_S", None)   # the shipped 5 s cadence, deliberately
     port = _free_port()
     log = KeptProcessLog()
-    proc = subprocess.Popen([str(runner_bin), "-m", str(model), "--serve", "--no-tray",
-                             "--port", str(port), "--gpu", "off"],
+    proc = subprocess.Popen([str(runner_bin), "-m", str(model), "--serve", "--port", str(port), "--gpu", "off"],
                             cwd=ROOT, env=env, stdout=log.file, stderr=subprocess.STDOUT)
     try:
         deadline = time.monotonic() + scaled_timeout(10)

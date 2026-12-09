@@ -78,7 +78,7 @@ def score(runner_bin, model, mv, mvg=None):
     if mvg is not None:
         env["RUNNER_METAL_MVG"] = mvg
     r = subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "auto", "--score",
-                        "-p", TEXT, "--no-tray"], env=env, capture_output=True, text=True,
+                        "-p", TEXT], env=env, capture_output=True, text=True,
                        timeout=120)
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip(), "empty score output"

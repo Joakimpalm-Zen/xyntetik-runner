@@ -1053,7 +1053,7 @@ class LaunchTests(_PrivateStateRoot):
         args = build_server_args(launch)
 
         self.assertEqual(args[:2], ["runner.exe", "--serve"])
-        self.assertIn("--no-tray", args)
+        self.assertNotIn("--no-tray", args)   # R25.1: the flag is gone; Runner refuses it
         self.assertEqual(args[args.index("-c") + 1], "0")
         self.assertEqual(args[args.index("--reserve") + 1], "55")
         self.assertEqual(args[args.index("--parent-pid") + 1], "1234")

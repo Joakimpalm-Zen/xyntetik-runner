@@ -38,7 +38,7 @@ class Server:
         self.f = open(self.log, "wb")
         self.p = subprocess.Popen(
             [str(GUARD), "-m", str(MODEL), "--serve", "--port", str(self.port), "--gpu", "off", "--parallel", "2",
-             "--draft", "lookup", "--sessions", str(tmp), "-c", "1024", "--no-tray", *extra],
+             "--draft", "lookup", "--sessions", str(tmp), "-c", "1024", *extra],
             cwd=ROOT, stdout=self.f, stderr=self.f, env=dict(os.environ, **(env or {})))
         for _ in range(300):
             if self.p.poll() is not None:

@@ -182,7 +182,7 @@ def wait_ready(url, timeout):
 
 def serve(args, adapter, port):
     cmd = [args.runner, "-m", args.model, "--serve", "--port", str(port),
-           "--no-tray", "--gpu", args.gpu]
+           "--gpu", args.gpu]
     if args.threads > 0:
         cmd += ["-t", str(args.threads)]
     if adapter:

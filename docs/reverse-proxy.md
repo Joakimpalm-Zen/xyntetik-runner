@@ -19,7 +19,7 @@ identity or authorization system.
 From the repository root, in one terminal:
 
 ```sh
-./runner -m model.gguf --serve --port 8080 --no-tray
+./runner -m model.gguf --serve --port 8080
 ```
 
 Leave Runner on loopback. Publish only the proxy's HTTPS port, never the

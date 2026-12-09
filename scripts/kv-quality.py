@@ -378,8 +378,7 @@ class Server:
         logdir = Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
         logpath = logdir / ("kvq-%s-%d.log" % (self.kv, self.port))
         self.log = open(logpath, "w")
-        cmd = [str(Path(self.binary).resolve()), "--serve", "--no-tray",
-               "--port", str(self.port), "-m", str(self.model),
+        cmd = [str(Path(self.binary).resolve()), "--serve", "--port", str(self.port), "-m", str(self.model),
                "-c", str(self.ctx), "--kv", self.kv, "--gpu", self.gpu]
         if self.verbose:
             print("    $ " + " ".join(cmd), file=sys.stderr)

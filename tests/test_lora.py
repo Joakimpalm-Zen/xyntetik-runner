@@ -169,8 +169,7 @@ def test_device_adapter_generates_what_the_cpu_generates(runner_bin, fx_all):
     for gpu in ("off", "auto"):
         p = subprocess.run([runner_bin, "-m", str(fx_all["base"]), "--lora",
                             str(fx_all["adapter"]), "-p", prompt, "-n", "12",
-                            "-b", "8", "--temp", "0", "-t", "2", "--gpu", gpu,
-                            "--no-tray"], cwd=ROOT, stdout=subprocess.PIPE,
+                            "-b", "8", "--temp", "0", "-t", "2", "--gpu", gpu], cwd=ROOT, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, timeout=120)
         assert p.returncode == 0, p.stderr.decode(errors="replace")
         outs.append(p.stdout)
@@ -206,8 +205,7 @@ def test_device_adapter_decode_replays_its_graph(runner_bin, fx_all):
                    RUNNER_DEBUG_ROUTE="1", **env_extra)
         p = subprocess.run([runner_bin, "-m", str(fx_all["base"]), "--lora",
                             str(fx_all["adapter"]), "-p", prompt, "-n", "24",
-                            "-b", "8", "--temp", "0", "-t", "2", "--gpu", gpu,
-                            "--no-tray"], cwd=ROOT, env=env,
+                            "-b", "8", "--temp", "0", "-t", "2", "--gpu", gpu], cwd=ROOT, env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            timeout=120)
         err = p.stderr.decode(errors="replace")
@@ -353,7 +351,7 @@ def test_an_adapter_that_is_not_finite_is_refused_by_name(runner_bin, fx, tmp_pa
     # served (--lora)
     _refused(run("--score", "-p", PROMPT, "--lora", adapter), needle, what)
     # a per-request adapter, at the server's startup
-    _refused(run("--serve", "--port", "1", "--no-tray", "--adapter", f"t={adapter}"),
+    _refused(run("--serve", "--port", "1", "--adapter", f"t={adapter}"),
              needle, what)
     # a training run that continues from it, and one that resumes from it
     rows = tmp_path / "rows.jsonl"

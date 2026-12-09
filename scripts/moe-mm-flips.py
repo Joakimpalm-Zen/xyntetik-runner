@@ -40,7 +40,7 @@ def run_arm(runner, model, text, ctx, batch, trace_path, mm_env):
     env["RUNNER_MOE_TRACE"] = str(trace_path)
     proc = subprocess.run(
         [runner, "-m", model, "-f", text, "-c", str(ctx), "-n", "1",
-         "--temp", "0", "-b", str(batch), "--no-tray"],
+         "--temp", "0", "-b", str(batch)],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3600,
         env=env,
     )

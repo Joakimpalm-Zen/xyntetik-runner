@@ -32,7 +32,7 @@ before(async () => {
   execFileSync("python3", [join(ROOT, "scripts/make-test-model.py"), MODEL],
                { stdio: "ignore" });
   const port = await freePort();
-  proc = spawn(RUNNER, ["-m", MODEL, "--serve", "--no-tray", "--port", String(port),
+  proc = spawn(RUNNER, ["-m", MODEL, "--serve", "--port", String(port),
                         "-c", "1024", "--gpu", "off", "-t", "2"], { stdio: "ignore" });
   client = new RunnerClient({ baseURL: `http://127.0.0.1:${port}` });
   for (let i = 0; i < 200; i++) {

@@ -42,7 +42,7 @@ def _rows(runner_bin, model, tmp_path, tag, kv, batch, extra):
     out = tmp_path / f"rows-{tag}.f32"
     receipt = tmp_path / f"route-{tag}.json"
     r = subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "auto", "-c", "512", "-b", str(batch), "--kv", kv,
-                        "-t", "2", "-p", PROMPT, "-n", "16", "--temp", "0", "--no-tray", "--record", str(receipt)],
+                        "-t", "2", "-p", PROMPT, "-n", "16", "--temp", "0", "--record", str(receipt)],
                        capture_output=True, encoding="utf-8", errors="replace", timeout=600,
                        env=_env({"RUNNER_INKLING2_ROWS": str(out), **extra}))
     assert r.returncode == 0, (tag, r.stderr[-2000:])

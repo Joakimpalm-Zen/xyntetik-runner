@@ -39,11 +39,11 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 PAGE = ROOT / "docs" / "capability-inventory.md"
 HEADER = ROOT / "src" / "runner_switches.h"
 
-COMPONENTS = ["runtime", "execution", "substrate", "production", "proof", "desktop"]
+COMPONENTS = ["runtime", "execution", "substrate", "production", "proof"]
 TITLES = {
     "runtime": "Runtime", "execution": "Execution", "substrate": "Model substrate",
     "production": "Model production", "proof": "Proof",
-    "desktop": "Desktop", "shared": "Shared",
+    "shared": "Shared",
 }
 
 # ---------------------------------------------------------------- the rules
@@ -67,7 +67,6 @@ SOURCE_RULES = [
     ("production", {"quantize", "derive", "ref_logits", "dpo", "tdn_args", "train_lr"}),
     ("proof", {"receipts", "bundle", "provenance", "envelope", "lineage", "train_record", "oms", "ecdsa",
                "ed25519", "mldsa", "watermark", "build_arch", "micro_sched"}),
-    ("desktop", {"tray", "tray_win", "tray_macos", "tray_linux", "tray_dbus", "tray_stub", "instances"}),
     ("shared", {"main", "model", "completion", "runner"}),
 ]
 
@@ -105,7 +104,6 @@ CLI_RULES = {
         "runner attest pack", "runner attest check-pack", "runner attest sign-model",
         "runner attest watermark-keygen", "runner attest detect",
     },
-    "desktop": {"--tray"},
 }
 
 HTTP_RULES = {
