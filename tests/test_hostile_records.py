@@ -681,7 +681,7 @@ def test_expected_and_environment_diagnostic_values_are_sanitized(runner_bin, fx
     assert r3.returncode == 2
     for stream in (r3.stdout, r3.stderr):
         assert not any(ln.startswith("VERIFIED") for ln in stream.splitlines()), stream
-    assert "MISMATCH environment" in r3.stdout and "RUNNER_THREADS\\x0aVERIFIED forged not a training switch" \
+    assert "MISMATCH environment" in r3.stdout and "RUNNER_THREADS%0AVERIFIED forged not a training switch" \
         in r3.stdout, r3.stdout
 
 
