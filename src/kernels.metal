@@ -4327,24 +4327,27 @@ kernel void k_attn_combine(device const float *acc_all [[buffer(0)]],
 // ---------------------------------------------------------------- elementwise
 
 // The SiLU and the sigmoid, as the CPU route computes them (act.h's silu_f and
-// sigmoid_f): the same -80 and 80 cut points, and an exp within an ulp of the
-// host's libm expf (R6.123). The library is compiled with default options, so
-// a bare exp() is the device's FAST exp, and its error differs between Apple
-// GPU generations: on one generation it reached 16 ulp in [-20, 20] and 64
-// near +-87 against a correctly rounded exp, where precise::exp stays within 1
-// of libm. The SiLU inherited that, and test-kv-tol's k8v4 arm on
-// test-q40.gguf read 5.48x its floor there (0.01x on an older generation).
-// Without the cut points a -inf input gave NaN where the CPU gives 0. Every
-// activation kernel below calls these two; gpt-oss's swiglu_oai keeps its own
-// -50 cut and alpha, as model.c's gated_act does, with the same exp.
-// tests/test_metal_act.m holds each of them to the CPU's functions on
+// sigmoid_f): the same -80 and 80 cut points, an exp within an ulp of the
+// host's libm expf, and an IEEE divide (R6.123). The library is compiled with
+// default options, so a bare exp() is the device's FAST exp, and its error
+// differs between Apple GPU generations: on one generation it reached 16 ulp
+// in [-20, 20] and 64 near +-87 against a correctly rounded exp, where
+// precise::exp stays within 1 of libm. The SiLU inherited that, and
+// test-kv-tol's k8v4 arm on test-q40.gguf read 5.48x its floor there (0.01x on
+// an older generation). Without the cut points a -inf input gave NaN where the
+// CPU gives 0. The divide is precise:: so the result is the order act.h and a
+// strict build write, (x / (1 + e)) * up, on every input: with a bare / the
+// compiler is free to reassociate the caller's multiply into the division.
+// Every activation kernel below calls these two; gpt-oss's swiglu_oai keeps its
+// own -50 cut and alpha, as model.c's gated_act does, with the same exp and
+// divide. tests/test_metal_act.m holds each of them to the CPU's functions on
 // boundary inputs.
 static inline float act_sigmoid(float x) {
-    return x < -80.0f ? 0.0f : x > 80.0f ? 1.0f : 1.0f / (1.0f + precise::exp(-x));
+    return x < -80.0f ? 0.0f : x > 80.0f ? 1.0f : precise::divide(1.0f, 1.0f + precise::exp(-x));
 }
 
 static inline float act_silu(float x) {
-    return x < -80.0f ? 0.0f : x / (1.0f + precise::exp(-x));
+    return x < -80.0f ? 0.0f : precise::divide(x, 1.0f + precise::exp(-x));
 }
 
 // The elementwise family takes the prompt batch in grid.y: thread (i, col)
@@ -5358,7 +5361,7 @@ static inline float swiglu_oai(float g, float u) {
     const float alpha = 1.702f, limit = 7.0f;
     float x = g < limit ? g : limit;
     float y = clamp(u, -limit, limit);
-    float gl = x < -50.0f ? 0.0f : x / (1.0f + precise::exp(alpha * -x));   // as act_silu (R6.123)
+    float gl = x < -50.0f ? 0.0f : precise::divide(x, 1.0f + precise::exp(alpha * -x));   // as act_silu (R6.123)
     return gl * (y + 1.0f);
 }
 
