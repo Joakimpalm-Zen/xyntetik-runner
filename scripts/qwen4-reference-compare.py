@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Compare two completed Qwen4 reference runs using the R22 section 41 rule.
+"""Compare two completed Qwen4 reference runs made under the same settings.
+
+Accept bit identity or a small difference after the first chunk. The first
+changed trace layer must have numeric evidence within 2e-6 for cutoff gaps
+and two ULPs for kept scores. The remaining rows must have mean pooled KLD
+at most 0.02 and at least 95% top-1 agreement.
 
 Rows and layers in the JSON are zero-based. ULP distances refer to the
 stored values. Pooled KLD normalizes both rows and uses the intersection of
@@ -14,6 +19,8 @@ import numpy as np
 
 
 TOP_FILES = ("top-ids.i32", "top-logprobs.f32", "tail-logmass.f32")
+REQUIRED_SETTINGS = ("threads", "dtype_mode", "torch_version", "transformers_commit",
+                     "torch_cpu_capability", "dispatch_environment")
 
 
 def row_layout(run, meta):
@@ -80,11 +87,12 @@ def first_difference(name, a, b, layer):
 def spread(a, b, start):
     """Normalize each row and pool all mass outside the two top lists' intersection."""
     ids, lp, tail = TOP_FILES
-    kl, same = 0.0, 0
+    kl, disagreements = 0.0, 0
+    max_kl, max_row = -float("inf"), start
     for row in range(start, len(a[ids])):
         ai, bi = a[ids][row], b[ids][row]
         _, ia, ib = np.intersect1d(ai, bi, assume_unique=True, return_indices=True)
-        same += int(ai[0] == bi[0])
+        disagreements += int(ai[0] != bi[0])
         pools = []
         for side, kept in ((a, ia), (b, ib)):
             logs = side[lp][row].astype(np.float64)
@@ -95,14 +103,24 @@ def spread(a, b, start):
             pools.append(pool - np.logaddexp.reduce(pool))
         p, q = pools
         nonzero = np.isfinite(p)
-        kl += float(np.sum(np.exp(p[nonzero]) * (p[nonzero] - q[nonzero])))
+        row_kl = float(np.sum(np.exp(p[nonzero]) * (p[nonzero] - q[nonzero])))
+        kl += row_kl
+        if row_kl > max_kl:
+            max_kl, max_row = row_kl, row
     count = len(a[ids]) - start
     return {"rows": count, "mean_pooled_kld_left_to_right": kl / count if np.isfinite(kl) else None,
-            "top1_agreement": same / count}
+            "max_pooled_kld_left_to_right": max_kl if np.isfinite(max_kl) else None,
+            "max_pooled_kld_row": max_row, "top1_agreement": (count - disagreements) / count,
+            "top1_disagreements": disagreements}
 
 
 def compare(left, right):
     a_meta, b_meta = (json.loads((run / "reference.json").read_text()) for run in (left, right))
+    for key in REQUIRED_SETTINGS:
+        if a_meta.get(key) is None or b_meta.get(key) is None:
+            raise ValueError(f"run sidecar missing {key}")
+        if a_meta[key] != b_meta[key]:
+            raise ValueError(f"run sidecars disagree on {key}")
     for key in ("schema", "input_sha256", "checkpoint_manifest_sha256", "config_sha256", "positions",
                 "chunk_length", "vocab_size", "top_k", "logits_dtype", "experts_per_row",
                 "selected_groups_per_row", "trace_layers", "top_row_normalisation"):
@@ -129,20 +147,22 @@ def compare(left, right):
     layers = [d["layer"] for d in initial if d["layer"] is not None]
     first_layer = min(layers, default=None)
     cutoff = [d for d in initial if d["layer"] is not None and d["layer"] == first_layer and "ulps" in d]
-    # A router gap is a subtraction. Use the registered absolute tolerance
-    # there and report its stored-float ULP distance separately.
+    # Both gaps are subtractions. Their absolute change is in score units.
     small = bool(cutoff) and all(d["ulps"] is not None and (
-        d["abs_delta"] <= 2e-6 if d["file"].startswith("expert-gap-") else d["ulps"] <= 2
+        d["abs_delta"] <= 2e-6 if d["file"].startswith(("expert-gap-", "group-gap-")) else d["ulps"] <= 2
     ) for d in cutoff)
     first_chunk = first_row >= min(a_meta["chunk_length"], a_meta["positions"])
     stats = spread(a, b, first_row)
     mean_kld = stats["mean_pooled_kld_left_to_right"]
     accepted = first_chunk and small and mean_kld is not None and mean_kld <= 2e-2 and stats["top1_agreement"] >= .95
+    first = {"row": first_row, "layer": first_layer, "files": initial}
+    if first_layer is None:
+        first["note"] = "No trace witnesses the first difference."
     return {
         "result": "within_registered_spread" if accepted else "review",
         "files_compared": len(layout),
         "first_chunk_bit_identical": first_chunk,
-        "first_difference": {"row": first_row, "layer": first_layer, "files": initial},
+        "first_difference": first,
         "first_difference_within_last_bit_rule": small,
         "from_first_difference": stats,
     }
