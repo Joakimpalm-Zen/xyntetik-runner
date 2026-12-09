@@ -59,11 +59,17 @@ static int argmax(const float *v, int n) {
     return b;
 }
 
+// the KV cache format, from an optional third argument (q8, k8v4 or fp4; f16 when absent): R4.51 pins the verify
+// round's solo bits under each quantized cache on the CPU, the property the chunked score route no longer has
+static const char *g_kv;
 static bool load(model_t *m, const char *path, bool cpu) {
     model_params p;
     memset(&p, 0, sizeof(p));
     p.gpu_mode = cpu ? GPU_OFF : GPU_AUTO;
     p.n_ctx = 256;
+    p.kv_q8 = g_kv && !strcmp(g_kv, "q8");
+    p.kv_split = g_kv && !strcmp(g_kv, "k8v4");
+    p.kv_fp4 = g_kv && !strcmp(g_kv, "fp4");
     if (!model_load(m, path, &p)) {
         fprintf(stderr, "cannot load %s\n", path);
         return false;
@@ -75,6 +81,11 @@ int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1] : "test.gguf";
     bool cpu = argc > 2 && strcmp(argv[2], "cpu") == 0;
     bool lazy = argc > 2 && strcmp(argv[2], "lazy") == 0;
+    g_kv = argc > 3 ? argv[3] : NULL;
+    if (g_kv && strcmp(g_kv, "q8") && strcmp(g_kv, "k8v4") && strcmp(g_kv, "fp4")) {
+        fprintf(stderr, "spec-identity: unknown cache format %s (q8, k8v4 or fp4)\n", g_kv);
+        return 2;
+    }
     f16_init();
 
     model_t V, R;
@@ -83,6 +94,13 @@ int main(int argc, char **argv) {
     // would compare the CPU against itself
     if (!cpu && !V.gpu && gate_no_device("spec-identity")) { model_free(&V); model_free(&R); return 1; }
     const char *where = V.gpu ? "gpu" : "cpu";
+    // the asked format must engage on both instances, not fall back to f16 with a note
+    if (g_kv && (strcmp(model_kv_name(&V), g_kv) || strcmp(model_kv_name(&R), g_kv))) {
+        fprintf(stderr, "spec-identity: FAIL: asked for a %s cache, the models kept %s and %s\n", g_kv,
+                model_kv_name(&V), model_kv_name(&R));
+        model_free(&V); model_free(&R);
+        return 1;
+    }
     if (!model_spec_verify_ok(&V)) {
         printf("spec-identity: ok (skipped: %s cannot serve the verify walk for %s)\n",
                where, path);
@@ -234,7 +252,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 #endif
-    printf("spec-identity: ok (%s, %d rows byte-identical to solo steps, %lu exact tiles, "
-           "%d rounds restored a row, %d prefill rows deferred)\n", where, checked, tiles, restored, deferred);
+    printf("spec-identity: ok (%s, %s cache, %d rows byte-identical to solo steps, %lu exact tiles, "
+           "%d rounds restored a row, %d prefill rows deferred)\n", where, g_kv ? g_kv : "f16", checked, tiles,
+           restored, deferred);
     return 0;
 }

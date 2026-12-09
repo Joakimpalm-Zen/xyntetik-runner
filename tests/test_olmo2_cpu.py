@@ -125,29 +125,34 @@ def _score_kv(runner_bin, model, kv, batch, threads, tmp):
     return json.loads(out.read_text()), p.stderr.decode(errors="replace")
 
 
-@pytest.mark.parametrize("kv", ["q8", "k8v4", "fp4"])
-def test_each_quantized_kv_cache_engages_and_keeps_the_solo_bits(runner_bin, files, tmp_path, kv):
-    """The quantized caches on olmo2, at head_dim 32 (R4.50.4): at the other fixtures' 16, q8 and k8v4 keep f16 with
-    a note, so they were never run.
-    - Each format engages: no "keeping f16" note.
-    - It keeps the solo bits: one row a forward at -t 1 and -t 4, and the batched route at -b 7, give the same
-      logprobs. A batch narrower than MV_SMALL_BATCH takes the solo step's own native dot (model.c mv_rows), and a
-      quantized row would turn any other sum into a whole step.
-      - The batched route at 8 or more is not held to it: that route takes the f32 tile, which sums in another order
-        by design. The engine's prompt prefill (prefill_pass) takes the tile at every width instead.
-    - The format is live: its scores differ from the f32 cache's.
+@pytest.mark.parametrize("kv", ["f32", "f16", "q8", "k8v4", "fp4"])
+def test_each_kv_cache_keeps_the_solo_bits_and_width_independent_chunks(runner_bin, files, tmp_path, kv):
+    """Every KV cache format on olmo2 at head_dim 32 (R4.50.4; at the other fixtures' 16, q8 and k8v4 keep f16 with a
+    note, so they were never run), held to three things:
+    - A quantized format engages (no "keeping f16" note) and is live (its scores differ from the f32 cache's).
+    - One row a forward gives the same logprobs at -t 1 and -t 4.
+    - The chunked route's rows do not depend on the chunk width: 7-row chunks give the 16-row chunks' rows bit for
+      bit (R4.51: every chunk is a prefill pass, the f32 tile at every width). Before R4.51 a chunk under
+      MV_SMALL_BATCH rows took the decode route and kept the solo bits; that property, a decode-route batch under
+      a quantized cache equal to the solo step, is held by the verify round (tests/test_spec_identity.c, run on
+      this fixture under q8, k8v4 and fp4 in the Makefile's gates).
     Accuracy against float is test-kv-tol's question, calibrated there against the CPU's own reassociation noise."""
     model = files["olmo2-h32-gqa"]
     runs = {"solo -t 1": _score_kv(runner_bin, model, kv, None, 1, tmp_path),
             "solo -t 4": _score_kv(runner_bin, model, kv, None, 4, tmp_path),
-            "batched -b 7": _score_kv(runner_bin, model, kv, 7, 2, tmp_path)}
+            "chunked -b 7": _score_kv(runner_bin, model, kv, 7, 2, tmp_path),
+            "chunked -b 64": _score_kv(runner_bin, model, kv, 64, 2, tmp_path)}
     for route, (rec, err) in runs.items():
         assert "keeping f16" not in err, (kv, route, err)
         assert rec["n_scored"] == N_TOKENS - 1, (kv, route, rec["n_scored"])
-    solo = runs["solo -t 1"][0]["logprobs"]
-    assert runs["solo -t 4"][0]["logprobs"] == solo and runs["batched -b 7"][0]["logprobs"] == solo, kv
-    f32 = _score(runner_bin, model, tmp=tmp_path)
-    assert solo != f32["logprobs"], (kv, "the format changed no score: it did not engage")
+    assert runs["solo -t 4"][0]["logprobs"] == runs["solo -t 1"][0]["logprobs"], kv
+    narrow, wide = runs["chunked -b 7"][0], runs["chunked -b 64"][0]
+    assert narrow["score_route"]["paths"]["keep"]["rows_max"] == 7, narrow["score_route"]
+    assert wide["score_route"]["paths"]["keep"]["rows_max"] == 16, wide["score_route"]
+    assert narrow["logprobs"] == wide["logprobs"], (kv, "chunked rows depend on the chunk width")
+    if kv in ("q8", "k8v4", "fp4"):
+        f32 = _score(runner_bin, model, tmp=tmp_path)
+        assert runs["solo -t 1"][0]["logprobs"] != f32["logprobs"], (kv, "the format changed no score: it did not engage")
 
 
 def _f32_script_distance(model, tokens):

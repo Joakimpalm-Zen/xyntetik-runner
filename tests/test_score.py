@@ -262,3 +262,48 @@ def test_score_top_needs_score(runner_bin, models):
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
     assert p.returncode != 0
     assert b"--score-top" in p.stderr and b"needs --score" in p.stderr
+
+
+# R4.51: on the CPU the chunked route's rows do not depend on the chunk width.
+# A chunk is a prefill pass (R3.60): every product takes the batch route at every
+# width. Before, a short last chunk took the decode route's kernels: under
+# MV_SMALL_BATCH (8) columns the per-column dot, at one row the solo step (int8
+# activations on a quantized file). Its rows then differed from the same rows
+# computed inside a wider chunk: row 153 of 159 at -b 8 against -b 64 on the plain
+# fixture; row 158 at -b 2, a one-row last chunk, on q8_0.
+LONG_TEXT = (PROMPT + ", ") * 3
+
+
+@pytest.fixture(scope="module")
+def q8_model(tmp_path_factory):
+    q8 = tmp_path_factory.mktemp("score-q8") / "q8.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", "--quant", "q8_0", str(q8)],
+                   check=True, cwd=ROOT, stdout=subprocess.DEVNULL)
+    return q8
+
+
+def _chunked_rows(runner_bin, model, b):
+    env = dict(os.environ, RUNNER_SCORE_CHUNKED="1", RUNNER_GPU="off")
+    env.pop("RUNNER_SPEC_BATCH", None)
+    p = subprocess.run([runner_bin, "-m", str(model), "--score", "-p", LONG_TEXT, "-t", "2", "--gpu", "off",
+                        "-b", str(b), "-c", "512"],
+                       cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+    assert p.returncode == 0, p.stderr.decode(errors="replace")
+    d = json.loads(p.stdout)
+    route = [ln for ln in p.stderr.decode().splitlines() if ln.startswith("score: route ")][0]
+    return d["n_scored"], d["logprobs"], d["argmax"], json.loads(route[len("score: route "):])["paths"]
+
+
+@pytest.mark.parametrize("kind", ["dense", "recurrent", "q8_0"])
+def test_score_chunked_rows_do_not_depend_on_the_width(runner_bin, models, q8_model, kind):
+    model = q8_model if kind == "q8_0" else models[kind]
+    n, lp8, am8, _ = _chunked_rows(runner_bin, model, 8)
+    assert n > 64 and n % 8 not in (0, 1), n            # -b 8 ends on a short chunk
+    widths = [w for w in (2, 3, 5, 7, 16) if n % w == 1][:1] + [7, 16]   # one width ends on a one-row chunk
+    assert any(n % w == 1 for w in widths), (n, widths)
+    for b in widths:
+        nb, lp, am, paths = _chunked_rows(runner_bin, model, b)
+        assert nb == n
+        assert set(paths) == {"keep"}, (b, paths)       # every chunk, one row included, on the batch route
+        diff = [i for i, (x, y) in enumerate(zip(lp8, lp)) if x != y]
+        assert not diff and am == am8, (kind, b, diff[:8])
