@@ -2899,19 +2899,35 @@ __device__ __forceinline__ int kv_units(int kv_dim, int q8) {
     return q8 == 3 ? kv_dim : q8 == 2 ? kv_dim / 16 : q8 ? kv_dim / 32 : kv_dim;
 }
 
+// tap (R6.161.1, a test seam; NULL off): the floats each stored unit came
+// from, written to [layer][position][K, V][tap_stride] of a harness's mapped
+// host buffer (tap_base is the layer's offset). Arithmetic is unchanged.
+__device__ __forceinline__ void kv_tap_unit(float *t, const float *src, int q8, int i) {
+    int n = q8 == 1 ? 32 : q8 == 2 ? 16 : 1;
+    for (int j = 0; j < n; j++) t[i * n + j] = src[i * n + j];
+}
+
 extern "C" __global__ void k_store_kv(const float *k, const float *v,
                                       unsigned char *kc, unsigned char *vc,
                                       int kv_dim, ulong64 l_off,
                                       const int *posp, int q8, int ring,
-                                      ulong64 v_off, int vq8) {
+                                      ulong64 v_off, int vq8,
+                                      float *tap, int tap_npos, int tap_stride,
+                                      ulong64 tap_base) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    ulong64 slot = kv_slot(*posp + blockIdx.y, ring);
+    int p = *posp + blockIdx.y;
+    ulong64 slot = kv_slot(p, ring);
     const float *ks = k + (ulong64)blockIdx.y * kv_dim;
     const float *vs = v + (ulong64)blockIdx.y * kv_dim;
-    if (i < kv_units(kv_dim, q8))
+    float *tk = tap && p < tap_npos ? tap + tap_base + (ulong64)p * 2 * tap_stride : NULL;
+    if (i < kv_units(kv_dim, q8)) {
         kv_store_row(kc + l_off + slot * KV_ROW_BYTES(kv_dim, q8), ks, kv_dim, q8, i);
-    if (i < kv_units(kv_dim, vq8))
+        if (tk) kv_tap_unit(tk, ks, q8, i);
+    }
+    if (i < kv_units(kv_dim, vq8)) {
         kv_store_row(vc + v_off + slot * KV_ROW_BYTES(kv_dim, vq8), vs, kv_dim, vq8, i);
+        if (tk) kv_tap_unit(tk + tap_stride, vs, vq8, i);
+    }
 }
 
 // ---------------------------------------------------------------- attention

@@ -282,6 +282,21 @@ project venv, not the system python3).
    PR's gate record. Any failure in the pinned environment is a real defect and stops the
    release.
 
+8. **The Metal gates on the canonical (T3) build**, after the steps above (R6.161.1). A T3
+   build's CPU arithmetic is not the default build's, and the device gates hold the device
+   to whichever CPU they were built with: `make T3=1 test-metal-olmo2` failed on main on an
+   Apple M1 (the q8 identity case, 1.48e-04 of range), unseen, because only default builds
+   ran the Metal gates. The objects are kept per build flavor (`.build/<id>`), so the T3
+   run needs no clean; relink the default binaries after it, for anything that follows:
+
+   ```sh
+   make STRICT=1 T3=1 test-metal
+   make STRICT=1 runner
+   ```
+
+   It must exit 0. Quote the identity cases' `before the replay` and logits lines for the
+   compact caches (`KV q8`, `KV k8v4`, `KV fp4`) in the gate record.
+
 ## 4. CUDA gate (CUDA host), on the pin commit
 
 Build the binary at the pin commit with the pinned PTX and the release recipe

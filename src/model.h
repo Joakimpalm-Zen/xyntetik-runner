@@ -275,6 +275,24 @@ gguf_tensor moe_expert_weight(const layer_t *ly, int which, int e,
 //
 // Every instance's copy of a shared pointer aliases the record's, which is
 // what kept this split from touching a field access in the backends.
+// R6.161.1, a test seam: every K/V store also copies the floats its quantiser
+// is about to read into buf, at [layer][position][0 = K, 1 = V][stride], so a
+// gate can compare the device's values and codes with the CPU's before and
+// after quantising. Set by a harness through model_params.kv_tap; NULL (off) by
+// default, and it changes no arithmetic. On Metal buf must be page-aligned (the
+// backend wraps it without a copy); positions at or past n_pos are not copied.
+typedef struct model_kv_tap {
+    float *buf;
+    int    n_pos;    // positions buf holds
+    int    stride;   // floats a row (at least every layer's kv_dim)
+    // The replay hook (CPU only, NULL by default): called after the CPU stores
+    // a K (v = 0) or V (v = 1) row, with the row's codes and the floats they
+    // came from; a harness may rewrite the codes (adopting the device's at a
+    // rounding straddle) before any read of that row.
+    void (*hook)(void *ctx, int l, int pos, int v, uint8_t *row, const float *x, int kv_dim);
+    void  *ctx;
+} model_kv_tap;
+
 typedef struct {
     // ---- immutable: file and geometry ----
     gguf_file gf;
@@ -521,6 +539,7 @@ typedef struct {
     bool   kv_fp4;           // KV rows stored as fp4 blocks (16 values in 9 bytes)
     bool   kv_split;         // K rows q8_0, V rows fp4 (--kv k8v4): the caches differ
     bool   kv_f32;           // --kv f32 / --train-kv-f32: K and V rows f32, CPU only (kind 3)
+    model_kv_tap *kv_tap;    // R6.161.1 test seam (model_params.kv_tap): the pre-quantisation K/V
     float *x, *xb, *xb2, *q, *hb, *hb2;   // [n_batch][dim] activations
     float *k_tmp, *v_tmp;                 // [n_batch][kv_dim]
     float *q_gate;                        // qwen35 full-attention output gate
@@ -1310,6 +1329,7 @@ typedef struct {
     const char *lora_path;
     const char *lora_sig;   // R1.2.3: explicit OMS bundle for lora_path (NULL: PATH.sig)
     float lora_scale;
+    model_kv_tap *kv_tap;   // R6.161.1 test seam: see model_kv_tap; NULL in every real load
 } model_params;
 
 // R4.12.6: the publisher sampling defaults the file carries (sample.h).

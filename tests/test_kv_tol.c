@@ -63,6 +63,7 @@
 // q8 half self-skips there and `make test` still exercises the harness.
 #include "runner.h"
 #include "gate_gpu.h"
+#include "kv_straddle.h"
 
 #include <float.h>
 #include <math.h>
@@ -201,6 +202,10 @@ typedef struct {
     unsigned long tiled, gqa, mla;   // attention route dispatches during this config's run
 } config;
 
+// R6.161.1: the KV tap of the configuration being run (NULL: none); see the
+// straddle stage in main
+static kvs_capture *g_run_cap;
+
 static model_params params_for(const config *c, int n_ctx) {
     model_params p;
     memset(&p, 0, sizeof(p));
@@ -213,6 +218,7 @@ static model_params params_for(const config *c, int n_ctx) {
     p.kv_split  = c->kv_split;
     p.kv_f32    = c->kv_f32;
     p.reserve_vram_pct = g_reserve_vram_pct;
+    if (g_run_cap) p.kv_tap = &g_run_cap->tap;
     return p;
 }
 
@@ -348,6 +354,12 @@ static bool run_config(config *c, const char *path, const int32_t *toks,
     if (c->gpu_mode == GPU_AUTO && (m.gpu_lost || m.gpu == NULL)) {
         fprintf(stderr, "FAIL: %s lost the GPU during its sweep and finished on the CPU (%s)\n",
                 c->name, m.route_fallback[0] ? m.route_fallback : "no reason recorded");
+        g_fail = 1;
+        model_free(&m);
+        return false;
+    }
+    if (g_run_cap && !kvs_capture_take(g_run_cap, &m)) {
+        fprintf(stderr, "FAIL: %s: the KV tap's stored rows could not be captured\n", c->name);
         g_fail = 1;
         model_free(&m);
         return false;
@@ -507,7 +519,7 @@ int main(int argc, char **argv) {
         printf("kv-tol: %s | %d tokens, %d teacher-forced positions: %d windows of %d, "
                "every figure over all of them\n", path, n_tok, g_npos, g_windows, STEPS);
 
-    enum { N_CFG = 14 };
+    enum { N_CFG = 17 };
     config cfgs[N_CFG] = {
         { "f16-cpu",   false, false, false, false, GPU_OFF,  N_BATCH, false, NULL, NULL, 0, 0, 0 },
         { "f16-gpu",   false, false, false, false, GPU_AUTO, N_BATCH, false, NULL, NULL, 0, 0, 0 },
@@ -532,10 +544,18 @@ int main(int argc, char **argv) {
         { "f32-cpu",    false, false, false, true, GPU_OFF,  N_BATCH, false, NULL, NULL, 0, 0, 0 },
         { "f32-gpu",    false, false, false, true, GPU_AUTO, N_BATCH, false, NULL, NULL, 0, 0, 0 },
         { "f32-cpu-b1", false, false, false, true, GPU_OFF,  1,       false, NULL, NULL, 0, 0, 0 },
+        // R6.161.1: the CPU arm of each quantised cache run again, its store
+        // hook taking the device's block wherever the two differ by a rounding
+        // straddle (the straddle stage below); the device arm is judged
+        // against this replay, the direct figure printed beside it
+        { "q8-replay",   true,  false, false, false, GPU_OFF, N_BATCH, false, NULL, NULL, 0, 0, 0 },
+        { "fp4-replay",  false, true,  false, false, GPU_OFF, N_BATCH, false, NULL, NULL, 0, 0, 0 },
+        { "k8v4-replay", false, false, true,  false, GPU_OFF, N_BATCH, false, NULL, NULL, 0, 0, 0 },
     };
 
     // n_vocab is a property of the file; read it from the first load
-    int n_vocab = 0;
+    // n_vocab is a property of the file, and so are the KV tap's sizes
+    int n_vocab = 0, tap_layers = 0, tap_stride = 0;
     {
         model_t probe;
         memset(&probe, 0, sizeof(probe));
@@ -545,15 +565,77 @@ int main(int argc, char **argv) {
             return 1;
         }
         n_vocab = probe.n_vocab;
+        tap_layers = probe.n_layer;
+        for (int l = 0; l < probe.n_layer; l++)
+            if (model_kv_dim(&probe, l) > tap_stride) tap_stride = model_kv_dim(&probe, l);
         model_free(&probe);
     }
 
-    for (int i = 0; i < N_CFG; i++)
-        for (int w = 0; w < g_windows; w++) {
-            static int32_t wtoks[MAX_TOK];
-            window_tokens(toks, n_text, w, wtoks);
-            if (!run_config(&cfgs[i], path, wtoks, n_tok, n_vocab, w)) {
+    // THE STRADDLE STAGE (R6.161.1). A q8 or fp4 code is a rounding of a
+    // float, and two backends whose floats differ in the last bit store a
+    // value on a rounding boundary one code apart; every later position then
+    // reads a changed cache. Per window: the f16 arms are tapped for the
+    // bound (4x their largest pre-quantisation difference, in ulps of the
+    // block amax), each quantised cache's CPU and device arms are tapped and
+    // compared at the codes (rule 1, each side's codes are the CPU
+    // quantiser's on its own floats, gates; the rest is printed), and the
+    // replay arm runs the CPU again with a store hook that adopts the
+    // device's block at each straddle and fails on any other difference
+    // (kv_straddle.h). The device's ratios below are taken against the replay.
+    // Windows are the outer loop so that each window's captures are freed in
+    // it; every configuration is still all its windows or none.
+    enum { CF16 = 0, GF16 = 1 };
+    static const int kq_cpu[3] = { 2, 5, 8 }, kq_gpu[3] = { 3, 6, 9 }, kq_rep[3] = { 14, 15, 16 };
+    static const int kq_k[3] = { KVS_Q8, KVS_FP4, KVS_Q8 }, kq_v[3] = { KVS_Q8, KVS_FP4, KVS_FP4 };
+    static const char *kq_name[3] = { "q8", "fp4", "k8v4" };
+    static kvs_capture caps[N_CFG];
+    kvs_stats direct[3];
+    kvs_replay rps[3];
+    double bound_max[3] = { 0, 0, 0 };
+    bool alive[N_CFG];
+    for (int k = 0; k < 3; k++) {
+        kvs_init(&direct[k]);
+        memset(&rps[k], 0, sizeof rps[k]);
+        kvs_init(&rps[k].st);
+    }
+    for (int i = 0; i < N_CFG; i++) alive[i] = true;
+
+    for (int w = 0; w < g_windows; w++) {
+        static int32_t wtoks[MAX_TOK];
+        window_tokens(toks, n_text, w, wtoks);
+        double bound[3] = { 0, 0, 0 };
+        bool have_bound = false;
+        for (int i = 0; i < N_CFG; i++) {
+            if (!alive[i]) continue;
+            int kr = i == kq_rep[0] ? 0 : i == kq_rep[1] ? 1 : i == kq_rep[2] ? 2 : -1;
+            bool tapped = i == CF16 || i == GF16 || i == kq_cpu[0] || i == kq_gpu[0] || i == kq_cpu[1] ||
+                          i == kq_gpu[1] || i == kq_cpu[2] || i == kq_gpu[2];
+            if (kr >= 0 && (!have_bound || !caps[kq_gpu[kr]].taken)) {
+                // no device arm (or no bound) this window: nothing to replay against
+                alive[i] = false;
+                cfgs[i].available = false;
+                continue;
+            }
+            g_run_cap = NULL;
+            if (tapped || kr >= 0) {
+                if (!kvs_capture_init(&caps[i], tap_layers, n_tok - 1, tap_stride)) {
+                    fprintf(stderr, "FAIL: the KV tap could not be allocated\n");
+                    return 1;
+                }
+                g_run_cap = &caps[i];
+                if (kr >= 0) {
+                    rps[kr].dev = &caps[kq_gpu[kr]];
+                    rps[kr].bound = bound[kr];
+                    caps[i].tap.hook = kvs_replay_hook;
+                    caps[i].tap.ctx = &rps[kr];
+                }
+            }
+            bool ran = run_config(&cfgs[i], path, wtoks, n_tok, n_vocab, w);
+            g_run_cap = NULL;
+            if (!ran) {
+                alive[i] = false;
                 cfgs[i].available = false;   // a config is all its windows or none
+                kvs_capture_free(&caps[i]);
                 // window 0 ran, so the configuration exists here: a later
                 // window that fails (a load, a NULL forward) is a failure,
                 // never the 'skipped' a configuration this host lacks prints
@@ -562,15 +644,63 @@ int main(int argc, char **argv) {
                             cfgs[i].name, w, g_windows);
                     g_fail = 1;
                 }
-                break;
+                continue;
+            }
+            if (i == GF16 && caps[CF16].taken) {
+                for (int k = 0; k < 3; k++) {
+                    bound[k] = 4.0 * kvs_max_au(&caps[CF16], &caps[GF16], kq_k[k], kq_v[k]);
+                    if (bound[k] > bound_max[k]) bound_max[k] = bound[k];
+                }
+                have_bound = true;
+            }
+            if (i == GF16) {
+                kvs_capture_free(&caps[CF16]);
+                kvs_capture_free(&caps[GF16]);
+            }
+            for (int k = 0; k < 3; k++)
+                if (i == kq_gpu[k]) {
+                    if (have_bound && caps[kq_cpu[k]].taken)
+                        kvs_compare(&direct[k], &caps[kq_cpu[k]], &caps[i], bound[k], false);
+                    kvs_capture_free(&caps[kq_cpu[k]]);
+                }
+            if (kr >= 0) {
+                kvs_capture_free(&caps[i]);
+                kvs_capture_free(&caps[kq_gpu[kr]]);
             }
         }
+        for (int i = 0; i < N_CFG; i++) kvs_capture_free(&caps[i]);   // a window's leftovers
+    }
 
     config *f16c = &cfgs[0], *f16g = &cfgs[1], *q8c = &cfgs[2],
            *q8g  = &cfgs[3], *q8b1 = &cfgs[4],
            *fp4c = &cfgs[5], *fp4g = &cfgs[6], *fp4b1 = &cfgs[7],
            *k84c = &cfgs[8], *k84g = &cfgs[9], *k84b1 = &cfgs[10],
            *f32c = &cfgs[11], *f32g = &cfgs[12], *f32b1 = &cfgs[13];
+    // the device arms' references: the replay where it ran (the straddle stage), else the CPU arm
+    config *q8r  = cfgs[14].available ? &cfgs[14] : q8c,
+           *fp4r = cfgs[15].available ? &cfgs[15] : fp4c,
+           *k84r = cfgs[16].available ? &cfgs[16] : k84c;
+
+    // ------------------------------------------------------ the straddle stage's verdicts
+    for (int k = 0; k < 3; k++) {
+        config *g = &cfgs[kq_gpu[k]], *r = &cfgs[kq_rep[k]];
+        printf("  %-5s ref          : %s (the device arm's reference below)\n", kq_name[k],
+               r->available ? r->name : cfgs[kq_cpu[k]].name);
+        if (!g->available || !r->available) {
+            printf("  %-5s straddles    : skipped (no device arm to judge)\n", kq_name[k]);
+            continue;
+        }
+        printf("  %-5s straddles    : the f16 arm's bound %.3g ulps of the block amax (the largest over %d window%s)\n",
+               kq_name[k], bound_max[k], g_windows, g_windows == 1 ? "" : "s");
+        kvs_report(&direct[k], "direct", bound_max[k]);
+        ck(direct[k].rule1_cpu == 0 && direct[k].rule1_dev == 0,
+           "each side's stored KV codes are the CPU quantiser's on that side's own floats");
+        bool rok = kvs_report(&rps[k].st, "replay", bound_max[k]);
+        ck(rok, "the device's stored KV codes differ from the CPU's only by rounding straddles, within their limits");
+        printf("  %-5s before replay: gpu vs cpu mean|dlogit| %.6g, mean KL %.6g (printed; the ratios below are "
+               "against the replay)\n", kq_name[k], mean_abs_diff(g, &cfgs[kq_cpu[k]], n_vocab),
+               mean_kld(&cfgs[kq_cpu[k]], g, n_vocab));
+    }
 
     // ---------------------------------------------------------- invariant
     // fp16 GPU is token-identical to fp16 CPU. Strict, and staying strict:
@@ -642,12 +772,12 @@ int main(int argc, char **argv) {
         f16c->available) {
         double quant_err  = mean_abs_diff(q8c, f16c, n_vocab);  // context only
         double reassoc    = mean_abs_diff(q8b1, q8c, n_vocab);  // the floor
-        double impl_err   = mean_abs_diff(q8g, q8c, n_vocab);   // the measure
+        double impl_err   = mean_abs_diff(q8g, q8r, n_vocab);   // the measure
         double ratio = impl_err / (reassoc > FLOOR_EPS ? reassoc : FLOOR_EPS);
 
         int n_diff;
         double worst;
-        top1_stats(q8c, q8g, n_vocab, &n_diff, &worst);
+        top1_stats(q8r, q8g, n_vocab, &n_diff, &worst);
         double frac = (double)n_diff / g_npos;
 
         printf("  q8-cpu    vs f16-cpu : mean|dlogit| %.3g   (what the format "
@@ -662,13 +792,13 @@ int main(int argc, char **argv) {
                "(the floor's own flip rate)\n", nd_b1, g_npos, w_b1);
         double lim_frac  = fmax(DISAGREE_MAX, TOP1_SLACK * (double)nd_b1 / g_npos);
         double lim_worst = fmax(TIE_FRAC, TOP1_SLACK * w_b1);
-        double kld_floor = mean_kld(q8c, q8b1, n_vocab), kld_impl = mean_kld(q8c, q8g, n_vocab);
+        double kld_floor = mean_kld(q8c, q8b1, n_vocab), kld_impl = mean_kld(q8r, q8g, n_vocab);
         double kld_ratio = kld_impl / (kld_floor > FLOOR_EPS ? kld_floor : FLOOR_EPS);
-        printf("  q8 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs cpu %.3g, %s (limit %.1fx)\n",
+        printf("  q8 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs ref %.3g, %s (limit %.1fx)\n",
                kld_floor, kld_impl, ratio_text(rtxt, sizeof rtxt, kld_ratio, kld_floor), REASSOC_SLACK);
-        printf("  q8-gpu    vs q8-cpu  : mean|dlogit| %.3g   %s "
+        printf("  q8-gpu    vs q8-ref  : mean|dlogit| %.3g   %s "
                "(limit %.1fx)\n", impl_err, ratio_text(rtxt, sizeof rtxt, ratio, reassoc), REASSOC_SLACK);
-        printf("  q8-gpu    vs q8-cpu  : top1 diff %d/%d (%.1f%%, limit %.0f%%)"
+        printf("  q8-gpu    vs q8-ref  : top1 diff %d/%d (%.1f%%, limit %.0f%%)"
                ", worst margin %.3g of range (limit %.3f)\n",
                n_diff, g_npos, 100.0 * frac, 100.0 * DISAGREE_MAX,
                worst, TIE_FRAC);
@@ -701,8 +831,9 @@ int main(int argc, char **argv) {
     // fidelity protocol, kld-compare-raw against the f16 cache, is where
     // the format answers for itself). What IS gated is implementation
     // parity: the GPU fp4 path may differ from the CPU fp4 path by no more
-    // than the CPU differs from itself under legal reassociation, since the
-    // stored rows are byte-identical across backends by construction.
+    // than the CPU differs from itself under legal reassociation: the
+    // backends store the same codes for the same values, and where a value on
+    // a rounding boundary does not, the replay takes the device's (R6.161.1).
     if (fp4c->available && f16c->available) {
         double quant_err = mean_abs_diff(fp4c, f16c, n_vocab);
         int n_diff;
@@ -716,11 +847,11 @@ int main(int argc, char **argv) {
     }
     if (fp4c->available && fp4g->available && fp4b1->available) {
         double reassoc  = mean_abs_diff(fp4b1, fp4c, n_vocab);
-        double impl_err = mean_abs_diff(fp4g, fp4c, n_vocab);
+        double impl_err = mean_abs_diff(fp4g, fp4r, n_vocab);
         double ratio = impl_err / (reassoc > FLOOR_EPS ? reassoc : FLOOR_EPS);
         int n_diff;
         double worst;
-        top1_stats(fp4c, fp4g, n_vocab, &n_diff, &worst);
+        top1_stats(fp4r, fp4g, n_vocab, &n_diff, &worst);
         double frac = (double)n_diff / g_npos;
         printf("  fp4-cpu-b1 vs fp4-cpu: mean|dlogit| %.3g   (reassociation "
                "floor, CPU only)\n", reassoc);
@@ -732,13 +863,13 @@ int main(int argc, char **argv) {
                "(the floor's own flip rate)\n", nd_b1, g_npos, w_b1);
         double lim_frac  = fmax(DISAGREE_MAX, TOP1_SLACK * (double)nd_b1 / g_npos);
         double lim_worst = fmax(TIE_FRAC, TOP1_SLACK * w_b1);
-        double kld_floor = mean_kld(fp4c, fp4b1, n_vocab), kld_impl = mean_kld(fp4c, fp4g, n_vocab);
+        double kld_floor = mean_kld(fp4c, fp4b1, n_vocab), kld_impl = mean_kld(fp4r, fp4g, n_vocab);
         double kld_ratio = kld_impl / (kld_floor > FLOOR_EPS ? kld_floor : FLOOR_EPS);
-        printf("  fp4 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs cpu %.3g, %s (limit %.1fx)\n",
+        printf("  fp4 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs ref %.3g, %s (limit %.1fx)\n",
                kld_floor, kld_impl, ratio_text(rtxt, sizeof rtxt, kld_ratio, kld_floor), REASSOC_SLACK);
-        printf("  fp4-gpu   vs fp4-cpu : mean|dlogit| %.3g   %s "
+        printf("  fp4-gpu   vs fp4-ref : mean|dlogit| %.3g   %s "
                "(limit %.1fx)\n", impl_err, ratio_text(rtxt, sizeof rtxt, ratio, reassoc), REASSOC_SLACK);
-        printf("  fp4-gpu   vs fp4-cpu : top1 diff %d/%d (%.1f%%, limit %.0f%%)"
+        printf("  fp4-gpu   vs fp4-ref : top1 diff %d/%d (%.1f%%, limit %.0f%%)"
                ", worst margin %.3g of range (limit %.3f)\n",
                n_diff, g_npos, 100.0 * frac, 100.0 * DISAGREE_MAX,
                worst, TIE_FRAC);
@@ -830,8 +961,8 @@ int main(int argc, char **argv) {
             ck(e <= FIX_F16_BOUND, "f16 GPU stays within its absolute bound on the fixture");
         }
         if (fp4c->available && fp4g->available) {
-            double e = mean_abs_diff(fp4g, fp4c, n_vocab);
-            printf("  fp4-gpu   vs fp4-cpu : mean|dlogit| %.3g, fixture bound %.3g (%.0fx the clean "
+            double e = mean_abs_diff(fp4g, fp4r, n_vocab);
+            printf("  fp4-gpu   vs fp4-ref : mean|dlogit| %.3g, fixture bound %.3g (%.0fx the clean "
                    "maximum %.3g)\n", e, FIX_FP4_BOUND, FIX_FP4_HEADROOM, FIX_FP4_CLEAN_MAX);
             ck(e <= FIX_FP4_BOUND, "fp4 GPU stays within its absolute bound on the fixture");
         }
@@ -859,11 +990,11 @@ int main(int argc, char **argv) {
     }
     if (k84c->available && k84g->available && k84b1->available) {
         double reassoc  = mean_abs_diff(k84b1, k84c, n_vocab);
-        double impl_err = mean_abs_diff(k84g, k84c, n_vocab);
+        double impl_err = mean_abs_diff(k84g, k84r, n_vocab);
         double ratio = impl_err / (reassoc > FLOOR_EPS ? reassoc : FLOOR_EPS);
         int n_diff;
         double worst;
-        top1_stats(k84c, k84g, n_vocab, &n_diff, &worst);
+        top1_stats(k84r, k84g, n_vocab, &n_diff, &worst);
         double frac = (double)n_diff / g_npos;
         printf("  k8v4-cpu-b1 vs k8v4-cpu: mean|dlogit| %.3g   (reassociation "
                "floor, CPU only)\n", reassoc);
@@ -875,13 +1006,13 @@ int main(int argc, char **argv) {
                "(the floor's own flip rate)\n", nd_b1, g_npos, w_b1);
         double lim_frac  = fmax(DISAGREE_MAX, TOP1_SLACK * (double)nd_b1 / g_npos);
         double lim_worst = fmax(TIE_FRAC, TOP1_SLACK * w_b1);
-        double kld_floor = mean_kld(k84c, k84b1, n_vocab), kld_impl = mean_kld(k84c, k84g, n_vocab);
+        double kld_floor = mean_kld(k84c, k84b1, n_vocab), kld_impl = mean_kld(k84r, k84g, n_vocab);
         double kld_ratio = kld_impl / (kld_floor > FLOOR_EPS ? kld_floor : FLOOR_EPS);
-        printf("  k8v4 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs cpu %.3g, %s (limit %.1fx)\n",
+        printf("  k8v4 kld floor / impl   : cpu-b1 vs cpu %.3g, gpu vs ref %.3g, %s (limit %.1fx)\n",
                kld_floor, kld_impl, ratio_text(rtxt, sizeof rtxt, kld_ratio, kld_floor), REASSOC_SLACK);
-        printf("  k8v4-gpu  vs k8v4-cpu: mean|dlogit| %.3g   %s "
+        printf("  k8v4-gpu  vs k8v4-ref: mean|dlogit| %.3g   %s "
                "(limit %.1fx)\n", impl_err, ratio_text(rtxt, sizeof rtxt, ratio, reassoc), REASSOC_SLACK);
-        printf("  k8v4-gpu  vs k8v4-cpu: top1 diff %d/%d (%.1f%%, limit %.0f%%)"
+        printf("  k8v4-gpu  vs k8v4-ref: top1 diff %d/%d (%.1f%%, limit %.0f%%)"
                ", worst margin %.3g of range (limit %.3f)\n",
                n_diff, g_npos, 100.0 * frac, 100.0 * DISAGREE_MAX,
                worst, TIE_FRAC);
