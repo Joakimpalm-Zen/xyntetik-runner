@@ -9,7 +9,11 @@ import random
 import struct
 import sys
 
-from gguf_fixture import s, ku, ki, kf, ks, kb, kas, kaf, kai, kau, kab, ones
+from gguf_fixture import (
+    s, ku, ki, kf, ks, kb, kas, kaf, kai, kau, kab, ones,
+    T_Q4_1, T_Q5_0, T_Q2_K, T_IQ1_S, T_IQ4_XS, T_IQ1_M,
+    q4_1_row, q5_0_row, q2_k_row, iq4_xs_row, iq1_s_row, iq1_m_row,
+)
 
 OUT = "test.gguf"
 SUPPRESS_ALL_BUT_EOS = False
@@ -92,6 +96,8 @@ MLA_WIDE = False   # --mla-wide: deepseek2 at DeepSeek-V2-Lite's attention geome
 # --quant for the codebook i-quants: GGML type id and bytes per 256-value block
 CODEBOOK = {"iq2_xxs": (16, 66), "iq2_xs": (17, 74), "iq2_s": (22, 82),
             "iq3_xxs": (18, 98), "iq3_s": (21, 110)}
+WIDE_QUANTS = (*CODEBOOK, "q2_k", "iq1_s", "iq1_m", "iq4_xs")
+LEGACY_QUANTS = ("q4_1", "q5_0")
 N_FF_SET = None    # --n-ff N: FFN width (an odd N gives odd ffn_gate/ffn_up row counts)
 N_EMBD_SET = None  # --n-embd N: model width
 GPU_UNSUPPORTED = None  # one named tensor stored as CPU-only IQ2_XXS
@@ -320,10 +326,10 @@ while i < len(args):
         i += 1
         QUANT = args[i].lower()
         if QUANT not in ("q8_0", "bf16", "f16", "nvfp4", "nvfp4-dequant", "nvfp4-fork40",
-                         *CODEBOOK):
+                         *WIDE_QUANTS, *LEGACY_QUANTS):
             sys.exit(f"--quant: unsupported type {QUANT!r} "
-                     f"(have: q8_0, bf16, f16, nvfp4, {', '.join(CODEBOOK)})")
-        if QUANT in CODEBOOK:
+                     f"(have: q8_0, bf16, f16, nvfp4, {', '.join((*WIDE_QUANTS, *LEGACY_QUANTS))})")
+        if QUANT in WIDE_QUANTS:
             WIDE = True
     elif a == "--yarn":
         i += 1
@@ -1201,8 +1207,7 @@ def quantize(name, ne, data):
         # Random grid indices, signs and sub-block scales under an f16 block
         # scale: every bit pattern of these blocks decodes (each index field
         # addresses its whole grid), so the file reaches the codebook kernels
-        # with no quantizer, where llama-quantize writes the IQ2 types only
-        # from an importance matrix. The scale follows the block's float
+        # with no external quantizer. The scale follows the block's float
         # absmax, keeping the fixture's weight magnitude to within a few times.
         if ne[0] % 256:
             return GGML_F32, data
@@ -1212,6 +1217,27 @@ def quantize(name, ne, data):
         return ttype, b"".join(
             struct.pack("<e", max(abs(v) for v in vals[b:b + 256]) / 128) +
             rng.randbytes(bs - 2) for b in range(0, len(vals), 256))
+    if QUANT in ("iq1_s", "iq1_m", "q2_k", "iq4_xs"):
+        if ne[0] % 256:
+            return GGML_F32, data
+        vals = struct.unpack(f"<{len(data) // 4}f", data)
+        rows = [vals[r * ne[0]:(r + 1) * ne[0]] for r in range(ne[1])]
+        if QUANT == "q2_k":
+            return T_Q2_K, b"".join(q2_k_row(r) for r in rows)
+        if QUANT == "iq4_xs":
+            return T_IQ4_XS, b"".join(iq4_xs_row(r) for r in rows)
+        rng = random.Random(name)
+        if QUANT == "iq1_s":
+            return T_IQ1_S, b"".join(iq1_s_row(r, rng) for r in rows)
+        return T_IQ1_M, b"".join(iq1_m_row(r, rng) for r in rows)
+    if QUANT in ("q4_1", "q5_0"):
+        if ne[0] % 32:
+            return GGML_F32, data
+        vals = struct.unpack(f"<{len(data) // 4}f", data)
+        rows = [vals[r * ne[0]:(r + 1) * ne[0]] for r in range(ne[1])]
+        if QUANT == "q4_1":
+            return T_Q4_1, b"".join(q4_1_row(r) for r in rows)
+        return T_Q5_0, b"".join(q5_0_row(r) for r in rows)
     if QUANT == "bf16":
         return GGML_BF16, bf16_data(data)
     if QUANT == "f16":

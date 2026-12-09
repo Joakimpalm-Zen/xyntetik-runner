@@ -6,8 +6,7 @@
 #
 # BUILD_DIR is a checkout whose `runner` is already built with CUDA. Exit 0
 # when every step passed, 1 when a step failed, 2 when the gate could not run
-# (no CUDA device, no model, no python, no llama.cpp directory): a gate that
-# cannot run is not a pass.
+# (no CUDA device, no model, no python): a gate that cannot run is not a pass.
 #
 # Steps, each with its own log under OUT_DIR/cuda-gate-<stamp>/:
 #   caps         --caps reports a CUDA device
@@ -91,9 +90,6 @@
 #   GATE_PYTHON      python with pytest (default python3)
 #   GATE_MODEL       GGUF for the cpu-cuda step
 #   GATE_MAKE_ARGS   extra make arguments, e.g. CC=... or -j4
-#   RUNNER_IQ_FIXTURES / RUNNER_LLAMA_CPP_BIN   as tests/test_iquants.py reads
-#                    (moe-legacy needs llama-quantize there, so the gate does
-#                    not run without RUNNER_LLAMA_CPP_BIN)
 #   GATE_LOCK        lock file to hold while running (optional)
 #   GATE_SKIP_IF     shell command; when it exits 0 the gate SKIPS, logged
 #   GATE_ALLOW_DEGRADED_ENV=1   run in a degraded launch environment (below)
@@ -205,7 +201,7 @@ run_step() {  # name command...
 
 # Everything the gate needs before a step runs, every gap reported at once,
 # then where the settings came from.
-SETTINGS="GATE_MODEL GATE_PYTHON RUNNER_LLAMA_CPP_BIN RUNNER_IQ_FIXTURES"
+SETTINGS="GATE_MODEL GATE_PYTHON"
 env_report() {
   local v val list="" crs="" root=""
   note "env file: $GATE_ENV ($GATE_ENV_STATE)"
@@ -317,11 +313,6 @@ else
 fi
 if [ -z "$MODEL" ]; then problem "GATE_MODEL is not set: the cpu-cuda step needs a GGUF"
 elif [ ! -f "$MODEL" ]; then problem "GATE_MODEL $MODEL does not exist"; fi
-if [ -z "${RUNNER_LLAMA_CPP_BIN:-}" ]; then
-  problem "RUNNER_LLAMA_CPP_BIN is not set: moe-legacy quantizes its fixtures with the llama-quantize there"
-elif [ ! -d "$RUNNER_LLAMA_CPP_BIN" ]; then
-  problem "RUNNER_LLAMA_CPP_BIN $RUNNER_LLAMA_CPP_BIN is not a directory"
-fi
 [ "$PROBLEMS" = 0 ] || { env_report; finish not-run 2; }
 
 "$EXE" --caps > "$DIR/caps.json" 2> "$DIR/caps.err"

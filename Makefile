@@ -2994,14 +2994,12 @@ else
 endif
 
 # CUDA codebook i-quants: the device decoders against the CPU ones at logit
-# precision on the llama-quantize fixtures of all seven types (the GPU leg of
-# tests/test_iquants.py), REQUIRED rather than skippable: a box that lacks a
-# device, the fixtures, or the gate binary FAILS this target instead of
-# reading green. The fixtures are quantized with the llama.cpp tools in
-# RUNNER_LLAMA_CPP_BIN, or read pre-built from RUNNER_IQ_FIXTURES on a box
-# without them (the Windows CUDA box); the llama.cpp comparison leg runs
-# where llama-server is present and is not required here. Part of the
-# release evidence on both CUDA classes since 0.5.3.
+# precision on the self-contained fixtures of all nine types (tests/test_iquants.py:
+# IQ3_XXS and IQ4_NL from Runner's own quantizer, the remaining seven and the
+# odd-row fixtures from scripts/make-test-model.py), REQUIRED rather than
+# skippable: a box that lacks a device or the gate binaries FAILS this target
+# instead of reading green. Part of the release evidence on both CUDA classes
+# since 0.5.3.
 # Builds both binaries tests/test_iquants.py runs and requires both legs: without
 # test-tc-tol the forced-TC leg skipped its 9 cases while the target read green
 # (R6.65; cuda-gate.sh only ran them because its tc-overflow step builds it first).
@@ -3020,29 +3018,6 @@ test-cuda-q3k: runner $(TEST_GPU_ID)
 	$(PYTHON) scripts/make-test-model.py --wide test-q3k-src.gguf > /dev/null; \
 	./$(RUNNER_EXE) -m test-q3k-src.gguf --quantize test-q3k.gguf --quant q3_k > /dev/null 2>&1; \
 	./$(TEST_GPU_ID) test-q3k.gguf
-
-# llama-quantize from RUNNER_LLAMA_CPP_BIN for the CUDA gate steps that
-# quantize fixtures with it, resolved by name: `lq=$$($(LLAMA_QUANTIZE))` sets
-# lq to $RUNNER_LLAMA_CPP_BIN/llama-quantize or .../llama-quantize.exe,
-# whichever is an executable file, or fails with the directory and both names
-# on stderr. Never a glob: a llama.cpp Windows release directory holds
-# llama-quantize-impl.dll beside llama-quantize.exe, "-" sorts before "."
-# under C collation, and the `llama-quantize*` glob these steps used picked
-# the DLL (the 1.6.0 CUDA gate on the Windows CUDA host; under a UTF-8 locale
-# the exe sorted first and the same step had passed). The .exe name is tried
-# first: MSYS2's stat resolves a bare name to its .exe, so the other order
-# printed llama-quantize for llama-quantize.exe (the windows-suite job, every
-# push from d8544b6f to f960e470). `make llama-quantize-path` prints what the
-# steps run (tests/test_ci_contracts.py).
-LLAMA_QUANTIZE = d="$$RUNNER_LLAMA_CPP_BIN"; \
-	[ -n "$$d" ] || { echo "llama-quantize: RUNNER_LLAMA_CPP_BIN is not set" >&2; exit 1; }; \
-	for n in llama-quantize.exe llama-quantize; do \
-	  if [ -f "$$d/$$n" ] && [ -x "$$d/$$n" ]; then echo "$$d/$$n"; exit 0; fi; \
-	done; \
-	echo "llama-quantize: neither llama-quantize nor llama-quantize.exe is an executable file in RUNNER_LLAMA_CPP_BIN ($$d)" >&2; exit 1
-.PHONY: llama-quantize-path
-llama-quantize-path:
-	@$(LLAMA_QUANTIZE)
 
 # The int8 tensor-core prefill (R3.14, RUNNER_CUDA_I8=1, kernels_i8.cuh),
 # through test-tc-tol's teacher-forced tolerance gate on a 256-wide fixture at
@@ -3080,9 +3055,8 @@ test-cuda-i8: runner $(TEST_TC_TOL)
 # The tensor-core prefill of the K-quants and legacy quants that had none
 # until 2026-10-21 (kernels_kq_stage.cuh, decoders held to dequant_row by
 # test-kq-stage), through test-tc-tol's teacher-forced tolerance gate: a
-# 256-wide fixture at Q3_K (runner --quantize) and at NVFP4 with its companion
-# tensor scale (make-test-model.py, R4.9.5) and, where RUNNER_LLAMA_CPP_BIN
-# has llama-quantize, at Q5_K, Q2_K, Q4_1, Q5_0 and Q5_1, each on the TC2
+# 256-wide fixture at Q3_K, Q5_K and Q5_1 (runner --quantize) and at NVFP4,
+# Q2_K, Q4_1 and Q5_0 (make-test-model.py --wide --quant), each on the TC2
 # kernels TC2's auto mode picks (compute_80 at 8.0 and up), on the
 # compute_75 TC2 kernels and on the TC route's kernels. test-tc-tol forces
 # the tensor-core route on, so the legs run whether or not a type is
@@ -3090,15 +3064,15 @@ test-cuda-i8: runner $(TEST_TC_TOL)
 test-cuda-tc-kq: runner $(TEST_TC_TOL)
 	@set -e; \
 	$(PYTHON) scripts/make-test-model.py --wide test-tckq-wide.gguf > /dev/null; \
-	./$(RUNNER_EXE) -m test-tckq-wide.gguf --quantize test-tckq-q3_k.gguf --quant q3_k > /dev/null 2>&1; \
-	$(PYTHON) scripts/make-test-model.py --wide --quant nvfp4 test-tckq-nvfp4.gguf > /dev/null; \
-	files="test-tckq-q3_k.gguf test-tckq-nvfp4.gguf"; \
-	if lq=$$($(LLAMA_QUANTIZE)); then \
-	  for q in Q5_K_S Q2_K Q4_1 Q5_0 Q5_1; do \
-	    "$$lq" test-tckq-wide.gguf test-tckq-$$q.gguf $$q > /dev/null 2>&1 && files="$$files test-tckq-$$q.gguf" || \
-	      echo "test-cuda-tc-kq: $$lq $$q failed, $$q not exercised"; \
-	  done; \
-	else echo "test-cuda-tc-kq: no llama-quantize in RUNNER_LLAMA_CPP_BIN, only Q3_K exercised"; fi; \
+	files=""; \
+	for q in q3_k q5_k q5_1; do \
+	  ./$(RUNNER_EXE) -m test-tckq-wide.gguf --quantize test-tckq-$$q.gguf --quant $$q > /dev/null 2>&1; \
+	  files="$$files test-tckq-$$q.gguf"; \
+	done; \
+	for q in nvfp4 q2_k q4_1 q5_0; do \
+	  $(PYTHON) scripts/make-test-model.py --wide --quant $$q test-tckq-$$q.gguf > /dev/null; \
+	  files="$$files test-tckq-$$q.gguf"; \
+	done; \
 	for f in $$files; do \
 	  for leg in default "RUNNER_CUDA_TC2=1 RUNNER_CUDA_SM80=0" RUNNER_CUDA_TC2=0; do \
 	    e=$$leg; [ "$$leg" = default ] && e=; \
@@ -3112,22 +3086,19 @@ test-cuda-tc-kq: runner $(TEST_TC_TOL)
 
 # MoE experts in the 32-element legacy types on the fused device routing
 # (k_moe_mv_q5_0 / q4_1 / q5_1, 2026-10-21; until then a model with such
-# experts, llama-quantize's Q4_K_M of gemma-4-26B-A4B among them, ran its MoE
-# layers on the eager path): the moe4 fixture quantized to each type with
-# llama-quantize (RUNNER_LLAMA_CPP_BIN), held to the eager path by
-# test-moe-tol's teacher-forced gate. test-moe-tol skips when the two paths
-# are bit-identical, which here means the fused path never engaged, so a skip
-# fails the step. Without llama-quantize there is no fixture, so the step
-# fails rather than narrowing its coverage as the other llama-quantize steps
-# do: a CUDA gate host needs it.
+# experts ran its MoE layers on the eager path): the moe4 fixture quantized to
+# Q5_1 with Runner's own quantizer and to Q5_0 and Q4_1 with make-test-moe.py
+# --quant-moe4, held to the eager path by test-moe-tol's teacher-forced gate.
+# test-moe-tol skips when the two paths are bit-identical, which here means the
+# fused path never engaged, so a skip fails the step.
 test-cuda-moe-legacy: runner $(TEST_MOE_TOL)
 	@set -e; \
-	lq=$$($(LLAMA_QUANTIZE)) || { echo "test-cuda-moe-legacy: needs llama-quantize in RUNNER_LLAMA_CPP_BIN"; exit 1; }; \
 	$(PYTHON) scripts/make-test-moe.py test-moe-legacy > /dev/null; \
-	for q in Q5_0 Q4_1 Q5_1; do \
-	  f=test-moe-legacy-$$q.gguf; \
-	  "$$lq" test-moe-legacy.moe4.gguf $$f $$q > test-cuda-moe-legacy.out 2>&1 || \
-	    { tail -n 20 test-cuda-moe-legacy.out; echo "test-cuda-moe-legacy: $$lq $$q failed"; exit 1; }; \
+	./$(RUNNER_EXE) -m test-moe-legacy.moe4.gguf --quantize test-moe-legacy-Q5_1.gguf --quant q5_1 > /dev/null 2>&1; \
+	$(PYTHON) scripts/make-test-moe.py test-moe-legacy --quant-moe4 q5_0 > /dev/null; \
+	$(PYTHON) scripts/make-test-moe.py test-moe-legacy --quant-moe4 q4_1 > /dev/null; \
+	for pair in Q5_0:test-moe-legacy.moe4-q5_0.gguf Q4_1:test-moe-legacy.moe4-q4_1.gguf Q5_1:test-moe-legacy-Q5_1.gguf; do \
+	  q=$${pair%%:*}; f=$${pair#*:}; \
 	  ./$(TEST_MOE_TOL) $$f > test-cuda-moe-legacy.out 2>&1 || \
 	    { cat test-cuda-moe-legacy.out; echo "test-cuda-moe-legacy: $$q FAILED"; exit 1; }; \
 	  if ! grep -q 'moe-tol: ok' test-cuda-moe-legacy.out || grep -qi 'skip' test-cuda-moe-legacy.out; then \
@@ -3207,35 +3178,29 @@ test-cuda-moe-twin: runner $(TEST_GPU_ID)
 
 # The decode microbatch on CUDA, byte for byte against sequential decode
 # (docs/cuda-microbatch-identity-2026-08-18.md) on the F32, Q8_0 and BF16
-# fixtures, a 256-wide model at Q4_K, Q6_K, Q4_0 and Q3_K, the five codebook
-# i-quants (make-test-model.py --quant) and, where RUNNER_LLAMA_CPP_BIN has
-# llama-quantize, Q5_K and IQ4_XS, with the default routes and with the
-# grouped decode attention off (the two decode attentions the microbatch
-# twins). `make test` runs the F32 case where it builds, which on a Mac is
-# Metal, so until 2026-10-21 no gate held the CUDA microbatch: making the
-# grouped decode attention the default left the microbatch on the old kernel,
-# and no gate saw it; IQ4_XS's twins were the lane kernels' twins while its
-# single step ran the coalesced GEMV (since #243), and no gate had an IQ4_XS
-# file; a codebook i-quant file never batched at all. A host without a CUDA
-# device fails here, as a gate that did not run.
+# fixtures, a 256-wide model at Q4_K, Q5_K, Q6_K, Q4_0 and Q3_K (runner
+# --quantize), and the six codebook i-quants (make-test-model.py --quant,
+# including IQ4_XS), with the default routes and with the grouped decode
+# attention off (the two decode attentions the microbatch twins). `make test`
+# runs the F32 case where it builds, which on a Mac is Metal, so until
+# 2026-10-21 no gate held the CUDA microbatch: making the grouped decode
+# attention the default left the microbatch on the old kernel, and no gate saw
+# it; IQ4_XS's twins were the lane kernels' twins while its single step ran the
+# coalesced GEMV (since #243), and no gate had an IQ4_XS file; a codebook
+# i-quant file never batched at all. A host without a CUDA device fails here,
+# as a gate that did not run.
 test-cuda-batch-identity: runner $(TEST_BATCH_ID) test.gguf test-q8.gguf test-bf16.gguf
 	@set -e; \
 	$(PYTHON) scripts/make-test-model.py --wide test-batch-wide.gguf > /dev/null; \
 	files="test.gguf test-q8.gguf test-bf16.gguf"; \
-	for q in q4_k q6_k q4_0 q3_k; do \
+	for q in q4_k q5_k q6_k q4_0 q3_k; do \
 	  ./$(RUNNER_EXE) -m test-batch-wide.gguf --quantize test-batch-wide-$$q.gguf --quant $$q > /dev/null 2>&1; \
 	  files="$$files test-batch-wide-$$q.gguf"; \
 	done; \
-	for q in iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s; do \
+	for q in iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_xs; do \
 	  $(PYTHON) scripts/make-test-model.py --quant $$q test-batch-$$q.gguf > /dev/null; \
 	  files="$$files test-batch-$$q.gguf"; \
 	done; \
-	if lq=$$($(LLAMA_QUANTIZE)); then \
-	  for q in Q5_K_S IQ4_XS; do \
-	    "$$lq" test-batch-wide.gguf test-batch-wide-$$q.gguf $$q > /dev/null 2>&1 && files="$$files test-batch-wide-$$q.gguf" || \
-	      echo "test-cuda-batch-identity: $$lq $$q failed, $$q not exercised"; \
-	  done; \
-	else echo "test-cuda-batch-identity: no llama-quantize in RUNNER_LLAMA_CPP_BIN, the Q5_K and IQ4_XS twins not exercised"; fi; \
 	for f in $$files; do \
 	  for dec in 1 0; do \
 	    RUNNER_CUDA_ATTN_DEC=$$dec ./$(TEST_BATCH_ID) $$f > test-cuda-batch-identity.out 2>&1 || \
@@ -3249,13 +3214,13 @@ test-cuda-batch-identity: runner $(TEST_BATCH_ID) test.gguf test-q8.gguf test-bf
 # A speculative verify round's rows on CUDA, byte for byte against solo
 # decode steps (tests/test_spec_identity.c, rounds 2 to 16 rows with the
 # walk's rollback): the dense fixtures (F32, Q8_0, BF16), a 256-wide model at
-# Q4_K, Q6_K and Q3_K, the codebook i-quants IQ2_XXS and IQ3_S (and Q5_K_S and
-# IQ4_XS where RUNNER_LLAMA_CPP_BIN has llama-quantize), the MoE ones (Q8_0, Q4_0, gpt-oss MXFP4, gemma-4's dual
-# branch), the Gated DeltaNet tracer and a dense Mamba-2 hybrid, with the
-# default routes, then the grouped MoE prefill and the grouped decode
-# attention forced each way. Until 2026-10-21 a CUDA verify row ran the
-# prompt kernels, so a drafted run equalled the plain one only up to
-# near-ties (4 of 12 runs differed on the MoE pairs).
+# Q4_K, Q5_K, Q6_K and Q3_K (runner --quantize), the codebook i-quants
+# IQ2_XXS, IQ3_S and IQ4_XS (make-test-model.py --quant), the MoE ones (Q8_0,
+# Q4_0, gpt-oss MXFP4, gemma-4's dual branch), the Gated DeltaNet tracer and a
+# dense Mamba-2 hybrid, with the default routes, then the grouped MoE prefill
+# and the grouped decode attention forced each way. Until 2026-10-21 a CUDA
+# verify row ran the prompt kernels, so a drafted run equalled the plain one
+# only up to near-ties (4 of 12 runs differed on the MoE pairs).
 SPEC_ID_RUN = ./$(TEST_SPEC_ID) $$f > test-cuda-spec-identity.out 2>&1 || { cat test-cuda-spec-identity.out; exit 1; }; \
 	  if grep -q 'cpu,\|skipped' test-cuda-spec-identity.out; then \
 	    cat test-cuda-spec-identity.out; echo "test-cuda-spec-identity: skipped (no CUDA device for $$f)"; exit 1; fi; \
@@ -3268,21 +3233,18 @@ test-cuda-spec-identity: runner $(TEST_SPEC_ID) test.gguf test-q8.gguf test-bf16
 	./$(RUNNER_EXE) -m test-spec-moe.gemma4-moe.gguf --quantize test-spec-moe-g4.gguf --quant q8_0 > /dev/null 2>&1; \
 	$(PYTHON) scripts/make-test-model.py --wide test-spec-wide.gguf > /dev/null; \
 	./$(RUNNER_EXE) -m test-spec-wide.gguf --quantize test-spec-wide-q4k.gguf --quant q4_k > /dev/null 2>&1; \
+	./$(RUNNER_EXE) -m test-spec-wide.gguf --quantize test-spec-wide-q5k.gguf --quant q5_k > /dev/null 2>&1; \
 	./$(RUNNER_EXE) -m test-spec-wide.gguf --quantize test-spec-wide-q6k.gguf --quant q6_k > /dev/null 2>&1; \
 	./$(RUNNER_EXE) -m test-spec-wide.gguf --quantize test-spec-wide-q3k.gguf --quant q3_k > /dev/null 2>&1; \
 	$(PYTHON) scripts/make-test-model.py --quant iq2_xxs test-spec-iq2_xxs.gguf > /dev/null; \
 	$(PYTHON) scripts/make-test-model.py --quant iq3_s test-spec-iq3_s.gguf > /dev/null; \
+	$(PYTHON) scripts/make-test-model.py --quant iq4_xs test-spec-iq4_xs.gguf > /dev/null; \
 	$(PYTHON) scripts/make-test-hybrid.py test-spec-hybrid --dense --rope > /dev/null; \
-	files="test.gguf test-q8.gguf test-bf16.gguf test-spec-wide-q4k.gguf test-spec-wide-q6k.gguf \
-	       test-spec-wide-q3k.gguf test-spec-iq2_xxs.gguf test-spec-iq3_s.gguf \
-	       test-spec-moe-q8.gguf test-spec-moe-q40.gguf test-spec-moe.gptoss-mxfp4.gguf test-spec-moe-g4.gguf \
+	files="test.gguf test-q8.gguf test-bf16.gguf test-spec-wide-q4k.gguf test-spec-wide-q5k.gguf \
+	       test-spec-wide-q6k.gguf test-spec-wide-q3k.gguf test-spec-iq2_xxs.gguf test-spec-iq3_s.gguf \
+	       test-spec-iq4_xs.gguf test-spec-moe-q8.gguf test-spec-moe-q40.gguf \
+	       test-spec-moe.gptoss-mxfp4.gguf test-spec-moe-g4.gguf \
 	       test-ornith-draft.gguf test-spec-hybrid.gguf"; \
-	if lq=$$($(LLAMA_QUANTIZE)); then \
-	  for q in Q5_K_S IQ4_XS; do \
-	    "$$lq" test-spec-wide.gguf test-spec-wide-$$q.gguf $$q > /dev/null 2>&1 && files="$$files test-spec-wide-$$q.gguf" || \
-	      echo "test-cuda-spec-identity: $$lq $$q failed, $$q not exercised"; \
-	  done; \
-	else echo "test-cuda-spec-identity: no llama-quantize in RUNNER_LLAMA_CPP_BIN, the Q5_K and IQ4_XS twins not exercised"; fi; \
 	env=default; for f in $$files; do $(SPEC_ID_RUN); done; \
 	env=RUNNER_MOE_GROUPED=1; f=test-spec-moe-q8.gguf; export RUNNER_MOE_GROUPED=1; $(SPEC_ID_RUN); unset RUNNER_MOE_GROUPED; \
 	export RUNNER_CUDA_ATTN_DEC=0; env=RUNNER_CUDA_ATTN_DEC=0; \
@@ -3314,11 +3276,19 @@ test-cuda-tc2-bytes: runner
 	$(PYTHON) scripts/cuda-tc2-bytes.py ./$(RUNNER_EXE) test-tc2b-q8.gguf test-tc2b-q4k.gguf
 
 # The same gate on a Mac: the Metal codebook i-quant kernels (2026-09-17)
-# against the CPU decoders at logit precision on the fixture set, which
-# tests/test_iquants.py builds with llama-quantize/llama-imatrix from
-# RUNNER_LLAMA_CPP_BIN (Homebrew's llama.cpp: RUNNER_LLAMA_CPP_BIN=/opt/homebrew/bin).
+# against the CPU decoders at logit precision on the self-contained fixture set
+# (tests/test_iquants.py, zero external quantizer).
 test-metal-iquants: runner $(TEST_GPU_ID)
-	RUNNER_REQUIRE_IQ_GATES=gpu $(PYTHON) -m pytest -q tests/test_iquants.py
+ifeq ($(BUILD_OS),Darwin)
+	@set -e; \
+	if ./$(RUNNER_EXE) --caps | $(PYTHON) -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if (d.get('gpu') or {}).get('backend') == 'metal' else 1)"; then \
+	  RUNNER_REQUIRE_IQ_GATES=gpu $(PYTHON) -m pytest -q tests/test_iquants.py; \
+	else \
+	  echo "metal i-quant gate skipped: no Metal device reported by --caps"; \
+	fi
+else
+	@echo "metal i-quant gate skipped: macOS-only backend"
+endif
 
 # The fp16 range of the tensor-core operands: a fixture whose FFN activation
 # is 1e7 at the ffn_down input (finite in fp32, far past fp16's 65504)
@@ -4008,11 +3978,10 @@ endif
 # step of scripts/cuda-gate.sh, except the ones DEVICE_OPT_IN names, each for
 # the input it needs that no lane has (scripts/check-ci-roster.py holds this:
 # ten Metal smokes went two months with no caller, and three CUDA gates):
-#   test-metal-iquants            llama-quantize (RUNNER_LLAMA_CPP_BIN) and its fixtures
 #   test-metal-bigmodel           BIGMODEL=, a real multi-GB GGUF
 #   test-metal-bigmodel-multibuf  BIGMODEL=, the same
 #   test-cuda-moe-limb            MOE_LIMB_MODEL=, a real gemma-4 MoE Q4_0 GGUF (14 GB)
-DEVICE_OPT_IN = test-metal-iquants test-metal-bigmodel test-metal-bigmodel-multibuf test-cuda-moe-limb
+DEVICE_OPT_IN = test-metal-bigmodel test-metal-bigmodel-multibuf test-cuda-moe-limb
 .PHONY: test-metal
 test-metal:
 	@[ -f test-moe-fixture.moe1.gguf ] || $(PYTHON) scripts/make-test-moe.py test-moe-fixture
@@ -4041,6 +4010,7 @@ test-metal:
 	$(MAKE) --no-print-directory test-metal-mamba2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-lfm2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-olmo2 PYTHON="$(PYTHON)"
+	$(MAKE) --no-print-directory test-metal-iquants PYTHON="$(PYTHON)"
 
 # olmo2 (OLMo 2 / OLMo 3) on Metal (R4.50.4): post-norm-only blocks (no pre-norms,
 # residual stream fed directly to Q/K/V and SwiGLU), full-width QK-norm over
