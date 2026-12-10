@@ -1240,7 +1240,7 @@ test-cuda-kv-fp4: $(TEST_CUDA_KVFP4)
 # Bit-identity gate for k_qknorm_full against shipped k_qknorm (R18.12.8):
 # standalone driver API test, builds without a CUDA toolkit and skips without a driver
 TEST_CUDA_QKNORM_FULL = $(TEST_BATCH:test-batch%=test-cuda-qknorm-full-bin%)
-$(TEST_CUDA_QKNORM_FULL): tests/test_cuda_qknorm_full.c src/kernels_ptx.h
+$(TEST_CUDA_QKNORM_FULL): tests/test_cuda_qknorm_full.c src/kernels_ptx.h src/kernels_params.h
 	$(CC) $(CFLAGS) -I src tests/test_cuda_qknorm_full.c -o $@ $(LDFLAGS)
 test-cuda-qknorm-full: $(TEST_CUDA_QKNORM_FULL)
 	./$(TEST_CUDA_QKNORM_FULL)
@@ -4246,6 +4246,7 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-head-pool test-python-deps
 	./$(TEST_DOT_ROUTE) test-q8.gguf
 	$(PYTHON) scripts/check-ptx-roster.py src/cuda.c src/kernels_ptx.h
 	$(PYTHON) scripts/check-ptx-isa.py --self-test src/kernels_ptx.h src/kernels_ptx80.h
+	$(PYTHON) scripts/ptx-param-counts.py --check
 	$(PYTHON) scripts/check-ci-roster.py
 	$(PYTHON) scripts/check-fpclass.py
 	$(PYTHON) scripts/template-conformance.py --cites-only
@@ -5364,6 +5365,8 @@ ptx: src/kernels.cu src/kernels_sm80.cu src/kernels_tc2.cuh src/kernels_tc2_iq.c
 	python3 scripts/embed-ptx.py || python scripts/embed-ptx.py
 	EMBED_IN=src/kernels_sm80.ptx EMBED_OUT=src/kernels_ptx80.h EMBED_NAME=k_ptx80_src python3 scripts/embed-ptx.py || \
 	EMBED_IN=src/kernels_sm80.ptx EMBED_OUT=src/kernels_ptx80.h EMBED_NAME=k_ptx80_src python scripts/embed-ptx.py
+	@# R6.161.2: each kernel's parameter count, which a hand launch in tests is held to
+	python3 scripts/ptx-param-counts.py --write || python scripts/ptx-param-counts.py --write
 	@# R6.90: nothing in the embedded strings above their pinned .version (the
 	@# driver's JIT rejects a module whole for one such line); ptxas, for the
 	@# target each names, decides, beside the scan of the features we know

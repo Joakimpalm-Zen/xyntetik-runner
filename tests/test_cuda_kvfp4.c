@@ -14,6 +14,7 @@
 #include "../src/fp16.h"
 #include "../src/quants.h"
 #include "../src/kernels_ptx.h"
+#include "../src/kernels_params.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -85,13 +86,21 @@ static int run_case(CUfunction f, const float *k, const float *v, int kv_dim, in
     CK(cu.MemAlloc(&dkc, kb * cols)); CK(cu.MemAlloc(&dvc, vb * cols)); CK(cu.MemAlloc(&dpos, sizeof(int)));
     CK(cu.MemcpyHtoD(dk, k, sizeof(float) * kv_dim * cols)); CK(cu.MemcpyHtoD(dv, v, sizeof(float) * kv_dim * cols));
     CK(cu.MemsetD8(dkc, 0xAB, kb * cols)); CK(cu.MemsetD8(dvc, 0xAB, vb * cols)); CK(cu.MemcpyHtoD(dpos, &pos0, sizeof pos0));
-    // k_store_kv(k, v, kc, vc, kv_dim, l_off, posp, q8, ring, v_off, vq8): the
-    // cuda.c launch shape, one thread per stored unit over max(units_k, units_v)
+    // k_store_kv(k, v, kc, vc, kv_dim, l_off, posp, q8, ring, v_off, vq8,
+    //            tap, tap_npos, tap_stride, tap_base): all fifteen, in
+    // cuda.c's order, with the tap off (NULL, as cuda.c passes it unless a
+    // harness set one). The cuda.c launch shape, one thread per stored unit
+    // over max(units_k, units_v)
     int ku = kk == 3 ? kv_dim : kk == 2 ? kv_dim / 16 : kk ? kv_dim / 32 : kv_dim;
     int vu = vk == 3 ? kv_dim : vk == 2 ? kv_dim / 16 : vk ? kv_dim / 32 : kv_dim;
     int units = ku > vu ? ku : vu, ring = 0;
     unsigned long long l_off = 0, v_off = 0;
-    void *ps[] = { &dk, &dv, &dkc, &dvc, &kv_dim, &l_off, &dpos, &kk, &ring, &v_off, &vk };
+    CUdeviceptr tap = 0;
+    int tap_npos = 0, tap_stride = 0;
+    unsigned long long tap_base = 0;
+    void *ps[] = { &dk, &dv, &dkc, &dvc, &kv_dim, &l_off, &dpos, &kk, &ring, &v_off, &vk,
+                   &tap, &tap_npos, &tap_stride, &tap_base };
+    KPARAMS_CHECK(k_store_kv, ps);   // fails to compile when k_store_kv's parameter list moves
     CK(cu.LaunchKernel(f, (units + 63) / 64, cols, 1, 64, 1, 1, 0, NULL, ps, NULL));
     CK(cu.CtxSynchronize());
     uint8_t *hk = malloc(kb * cols), *hv = malloc(vb * cols), *ref = malloc(kb > vb ? kb : vb);

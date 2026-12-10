@@ -7,7 +7,6 @@ with its sha256."""
 import hashlib
 import importlib.util
 import os
-import re
 import types
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -21,16 +20,18 @@ def load(name):
 
 
 def test_the_probe_reads_the_embedded_ptx_and_its_three_kernels():
+    """The probe's own argument lists, built by the function run() launches from, against each kernel's .param
+    list in the PTX it loads (R6.161.2): count and kinds, with no device. A list one argument short is refused."""
     probe = load("cuda-act-probe")
     ptx = probe.ptx_from_header(os.path.join(ROOT, "src", "kernels_ptx.h"))
     assert ptx.lstrip().startswith("//") and ".target sm_75" in ptx
-    want = {"k_q35_attn_gate": ["u64", "u64", "u32", "u32", "u32"],
-            "k_silu_mul": ["u64", "u64", "u32"],
-            "k_moe_actmul": ["u64", "u64", "u32", "u32", "u32", "u32", "u64", "u64", "u64", "u64", "u64"]}
-    for kernel, params in want.items():
-        m = re.search(r"\.entry " + kernel + r"\(\s*(.*?)\)", ptx, re.S)
-        assert m, kernel
-        assert re.findall(r"\.param \.(\w+) ", m.group(1)) == params, kernel
+    stand_in = lambda values, ctype=None: probe.ctypes.c_uint64(0)
+    plan = probe.launches(stand_in, len(probe.XS))
+    assert [k for k, _, _, _ in plan] == ["k_q35_attn_gate", "k_silu_mul", "k_moe_actmul"]
+    assert probe.check_args(ptx, plan) == []
+    short = [(k, args[:-1] if k == "k_silu_mul" else args, out, want) for k, args, out, want in plan]
+    assert probe.check_args(ptx, short) == [
+        "k_silu_mul: 2 arguments (u64, u64), the PTX's 3 parameters (u64, u64, u32)"]
 
 
 def test_the_comparison_refuses_nan_and_takes_exact_zero():

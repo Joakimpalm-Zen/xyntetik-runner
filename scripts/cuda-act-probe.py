@@ -20,8 +20,13 @@ same inputs, and each value is compared with a float64 reference:
     k_silu_mul        g = (g/(1+expf(-g))) * u      (SiLU, the dense FFN)
     k_moe_actmul      SiLU(g) * u * selw * dscale   (the MoE expert activation)
 
+Each launch's argument list is held to its kernel's .param list in that PTX,
+count and kinds, before the driver is opened (R6.161.2): a kernel whose
+parameter list changed without this script refuses to run, on any host.
+
 Exit 0 when every value is finite and within 1e-6 relative (1e-30 absolute)
-of the reference, 1 when one is not, 2 when no device could be used.
+of the reference, 1 when one is not or when an argument list does not match
+its kernel, 2 when no device could be used.
 """
 import argparse
 import ctypes
@@ -53,6 +58,47 @@ def sigmoid(x):
 
 def close(got, want):
     return math.isfinite(got) and abs(got - want) <= 1e-6 * max(1.0, abs(want)) + 1e-30
+
+
+def launches(upload, n):
+    """The probe's three launches, in order: (kernel, its arguments, the buffer read back, the reference).
+    upload(values, ctype) gives a device pointer. main() first calls this with a stand-in that touches no
+    device, so the same argument lists run() launches are checked against the PTX before the driver opens."""
+    null = ctypes.c_uint64(0)
+    # the sigmoid: x (ones) *= 1/(1+expf(-gate)), one row
+    x = upload([1.0] * n)
+    # SiLU(g) * u with u = 2
+    g = upload(XS)
+    # the MoE expert activation, act 0 (SiLU), one selected expert, weight 1
+    g2 = upload(XS)
+    return [
+        ("k_q35_attn_gate", [x, upload(XS), ctypes.c_int(n), ctypes.c_int(n), ctypes.c_int(n)],
+         x, [sigmoid(v) for v in XS]),
+        ("k_silu_mul", [g, upload([2.0] * n), ctypes.c_int(n)], g, [2.0 * v * sigmoid(v) for v in XS]),
+        ("k_moe_actmul", [g2, upload([2.0] * n), ctypes.c_int(n), ctypes.c_int(n), ctypes.c_int(n),
+                          ctypes.c_int(0), upload([1.0]), upload([1.0]), upload([0], ctypes.c_int), null, null],
+         g2, [2.0 * v * sigmoid(v) for v in XS]),
+    ]
+
+
+# the PTX parameter kind each ctypes argument stands for: a device pointer is .u64, an int .u32
+PARAM_KIND = {ctypes.c_uint64: "u64", ctypes.c_int: "u32"}
+
+
+def check_args(ptx, plan):
+    """Problems with each launch's arguments against its kernel's .entry in ptx: one line a problem."""
+    bad = []
+    for kernel, args, _, _ in plan:
+        m = re.search(r"\.entry " + kernel + r"\(\s*(.*?)\)", ptx, re.S)
+        if not m:
+            bad.append(f"{kernel}: no such entry in the PTX")
+            continue
+        params = re.findall(r"\.param \.(\w+) ", m.group(1))
+        kinds = [PARAM_KIND.get(type(a), type(a).__name__) for a in args]
+        if kinds != params:
+            bad.append(f"{kernel}: {len(args)} arguments ({', '.join(kinds)}), the PTX's {len(params)} parameters "
+                       f"({', '.join(params)})")
+    return bad
 
 
 class Cuda:
@@ -105,22 +151,10 @@ def run(ptx):
         cu("cuLaunchKernel", fn, 1, 1, 1, 32, 1, 1, 0, None, params, None)
         cu("cuCtxSynchronize")
 
-    null = ctypes.c_uint64(0)
     results = {}
-    # the sigmoid: x (ones) *= 1/(1+expf(-gate)), one row
-    x = upload([1.0] * n)
-    launch("k_q35_attn_gate", [x, upload(XS), ctypes.c_int(n), ctypes.c_int(n), ctypes.c_int(n)])
-    results["k_q35_attn_gate"] = (download(x), [sigmoid(v) for v in XS])
-    # SiLU(g) * u with u = 2
-    g = upload(XS)
-    launch("k_silu_mul", [g, upload([2.0] * n), ctypes.c_int(n)])
-    results["k_silu_mul"] = (download(g), [2.0 * v * sigmoid(v) for v in XS])
-    # the MoE expert activation, act 0 (SiLU), one selected expert, weight 1
-    g2 = upload(XS)
-    launch("k_moe_actmul", [g2, upload([2.0] * n), ctypes.c_int(n), ctypes.c_int(n), ctypes.c_int(n),
-                            ctypes.c_int(0), upload([1.0]), upload([1.0]), upload([0], ctypes.c_int),
-                            null, null])
-    results["k_moe_actmul"] = (download(g2), [2.0 * v * sigmoid(v) for v in XS])
+    for kernel, args, out, want in launches(upload, n):
+        launch(kernel, args)
+        results[kernel] = (download(out), want)
     cu("cuDevicePrimaryCtxRelease_v2", dev)
     return name.value.decode(errors="replace"), drv.value, results
 
@@ -131,6 +165,13 @@ def main():
     ap.add_argument("--out")
     a = ap.parse_args()
     ptx = ptx_from_header(a.ptx)
+    # before the driver: each launch's arguments against its kernel's parameters in this PTX
+    mismatch = check_args(ptx, launches(lambda values, ctype=ctypes.c_float: ctypes.c_uint64(0), len(XS)))
+    for line in mismatch:
+        print(f"FAIL: cuda-act-probe: {line}", file=sys.stderr)
+    if mismatch:
+        print("cuda-act-probe: refused, an argument list does not match its kernel", file=sys.stderr)
+        return 1
     try:
         device, driver, results = run(ptx)
     except (OSError, RuntimeError, AttributeError) as e:

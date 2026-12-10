@@ -14,6 +14,7 @@
 // JITs the committed PTX and launches both kernels directly. Builds without a
 // CUDA toolkit; skips cleanly when no CUDA driver/device is present.
 #include "../src/kernels_ptx.h"
+#include "../src/kernels_params.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -217,6 +218,8 @@ static int run_case(CUfunction f_ref, CUfunction f_full, const qknorm_case_t *c)
     int hd = c->hd, vs = c->vs;
     float eps = c->eps;
     void *params[] = { &dv, &dw, &hd, &eps, &vs };
+    KPARAMS_CHECK(k_qknorm, params);   // one array serves both kernels
+    KPARAMS_CHECK(k_qknorm_full, params);
 
     // Reference: shipped k_qknorm at 64 threads, smem = 0
     CK(cu.MemcpyHtoD(dv, h_in, v_bytes));
