@@ -1825,5 +1825,169 @@ class NoEmptyCudaVisibleDevices(unittest.TestCase):
             self.assertFalse(self.EMPTY.search(line), line)
 
 
+class EveryPytestRunRefusesAFixtureNotGenerated(unittest.TestCase):
+    """R6.161.12: a case that skips because its fixture was "not generated" passes as a skip wherever its pytest run
+    is not followed by a JUnit check that refuses it. test-cuda-gated let four tests/test_train.py cases through that
+    way on a fresh tree, the class's third instance (test-python's root pytest and the fit test's declared list were
+    the first two, R6.161.9). So every pytest run in the Makefile's recipes and in the workflows' run steps
+    (scripts/conformance.sh runs pytest with its caller's arguments, so its calls count) writes its own JUnit record,
+    and a check-junit call after it reads that record with options that refuse such a skip. What is tested is the
+    rule, not a spelling: the call's own options are run against a record holding one "not generated" skip, so
+    --no-skips, '.', or any pattern that matches the reason all hold, and a pattern that does not, fails."""
+
+    RUN = re.compile(r"-m pytest\b|scripts/conformance\.sh\b")
+    JUNIT = re.compile(r"--junitxml[= ](\S+)")
+    DIRECTIVE = re.compile(r"^(?:ifeq|ifneq|ifdef|ifndef|else|endif)\b")
+
+    @staticmethod
+    def _logical(lines):
+        """(first line number, text) per logical line, joining backslash continuations."""
+        out, cur, start = [], None, None
+        for n, line in lines:
+            if cur is None:
+                cur, start = line, n
+            else:
+                cur += " " + line.strip()
+            if cur.rstrip().endswith("\\"):
+                cur = cur.rstrip()[:-1]
+                continue
+            out.append((start, cur))
+            cur = None
+        if cur is not None:
+            out.append((start, cur))
+        return out
+
+    def _makefile_runs(self):
+        """Each recipe as (name, logical lines): a rule's tab lines, through the conditionals, comments and blank
+        lines between them, up to the next line that is none of those."""
+        lines = (ROOT / "Makefile").read_text(encoding="utf-8").split("\n")
+        blocks, cur = [], None
+        for n, line in enumerate(lines, 1):
+            if line.startswith("\t"):
+                if cur is None:
+                    cur = ("Makefile:%d" % n, [])
+                    blocks.append(cur)
+                cur[1].append((n, line))
+            elif not line.strip() or line.startswith("#") or self.DIRECTIVE.match(line):
+                continue
+            else:
+                cur = None
+        return [(name, self._logical(body)) for name, body in blocks]
+
+    def _workflow_runs(self):
+        """Each workflow job as (name, logical lines of its run steps, in order)."""
+        jobs = []
+        for wf in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            lines = wf.read_text(encoding="utf-8").split("\n")
+            in_jobs, job, i = False, None, 0
+            while i < len(lines):
+                line = lines[i]
+                if re.match(r"^jobs:\s*$", line):
+                    in_jobs = True
+                m = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+                if in_jobs and m:
+                    job = ("%s:%s" % (wf.name, m.group(1)), [])
+                    jobs.append(job)
+                m = re.match(r"^(\s+)(?:- )?run:\s*(.*)$", line)
+                if job and m:
+                    indent, value = len(m.group(1)), m.group(2).strip()
+                    body = []
+                    if value in ("|", "|-", ">", ">-"):
+                        j = i + 1
+                        while j < len(lines) and (not lines[j].strip()
+                                                  or len(lines[j]) - len(lines[j].lstrip()) > indent):
+                            body.append((j + 1, lines[j]))
+                            j += 1
+                        i = j - 1
+                    else:
+                        body.append((i + 1, value))
+                    job[1].extend(self._logical(body))
+                i += 1
+        return jobs
+
+    @staticmethod
+    def _options(text):
+        """check-junit.py's options on a logical line, up to the shell's next ; && or ||, without record paths."""
+        import shlex
+        rest = text.split("check-junit.py", 1)[1]
+        lex = shlex.shlex(rest, posix=True, punctuation_chars=";&|")
+        lex.whitespace_split = True
+        opts = []
+        for tok in lex:
+            if tok in (";", "&&", "||", "&", "|"):
+                break
+            if not tok.endswith(".xml"):
+                opts.append(tok)
+        return opts
+
+    def _refuses(self, opts):
+        with tempfile.TemporaryDirectory() as td:
+            xml = pathlib.Path(td) / "r.xml"
+            def run(body):
+                xml.write_text("<testsuite><testcase name='a'/>%s</testsuite>" % body)
+                return subprocess.run([sys.executable, str(ROOT / "scripts/check-junit.py"), *opts, str(xml)],
+                                      capture_output=True).returncode
+            clean = run("")
+            skip = run("<testcase name='b'><skipped message='fixture test-x.gguf not generated (see the test "
+                       "target)'/></testcase>")
+            return clean == 0 and skip == 1
+
+    def _check(self, units):
+        problems, paths = [], {}
+        for unit, logical in units:
+            for k, (n, text) in enumerate(logical):
+                if not self.RUN.search(text) or text.lstrip().startswith("#"):
+                    continue
+                m = self.JUNIT.search(text)
+                if not m:
+                    problems.append("%s line %d: a pytest run writes no JUnit record" % (unit, n))
+                    continue
+                path = m.group(1).strip("'\"")
+                paths.setdefault(unit.split(":")[0] if unit.startswith("Makefile") else unit, []).append(
+                    (path, "%s line %d" % (unit, n)))
+                # the rest of the run's own logical line (a shell block joined by continuations), then the lines after
+                rest = text[m.end():]
+                checks = [t for t in [rest] + [t for _, t in logical[k + 1:]] if "check-junit.py" in t and path in t]
+                if not checks:
+                    problems.append("%s line %d: nothing checks %s after the run" % (unit, n, path))
+                elif not any(self._refuses(self._options(t)) for t in checks):
+                    problems.append("%s line %d: the check of %s lets a 'not generated' skip pass" % (unit, n, path))
+        for where, seen in paths.items():
+            names = [p for p, _ in seen]
+            for p, at in seen:
+                if names.count(p) > 1:
+                    problems.append("%s: %s is written by more than one pytest run, so a check reads only the "
+                                    "last" % (at, p))
+        return problems
+
+    def test_every_makefile_pytest_run_refuses_a_fixture_not_generated(self):
+        units = self._makefile_runs()
+        self.assertGreaterEqual(sum(1 for _, lg in units for _, t in lg if self.RUN.search(t)), 20)
+        self.assertEqual(self._check(units), [])
+
+    def test_every_workflow_pytest_run_refuses_a_fixture_not_generated(self):
+        units = self._workflow_runs()
+        self.assertGreaterEqual(sum(1 for _, lg in units for _, t in lg if self.RUN.search(t)), 12)
+        self.assertEqual(self._check(units), [])
+
+    def test_the_check_reads_the_reason_the_way_the_lanes_need(self):
+        """The rule's own probe: --no-skips and the CUDA lane's pattern refuse the skip; a device-only pattern,
+        test-cuda-gated's before R6.161.12, lets it pass."""
+        self.assertTrue(self._refuses(["--no-skips"]))
+        self.assertTrue(self._refuses(["--no-skips-matching", "(?i)cuda|device|gpu|not generated",
+                                       "--allow-skip", "CUDA runtime is available"]))
+        self.assertFalse(self._refuses(["--no-skips-matching", "(?i)cuda|device|gpu",
+                                        "--allow-skip", "CUDA runtime is available"]))
+
+    def test_the_cuda_gate_builds_the_fixtures_its_tests_open(self):
+        """test-cuda-gated's tests open test.gguf, test-q8.gguf and test-bf16.gguf from the tree root
+        (test_train.py, the spec and draft cases); the gate builds them, so a fresh tree runs them."""
+        make = (ROOT / "Makefile").read_text(encoding="utf-8")
+        m = re.search(r"^CUDA_GATED_FIXTURES = (.*)$", make, re.M)
+        self.assertIsNotNone(m, "the Makefile names no CUDA_GATED_FIXTURES for test-cuda-gated to build")
+        fixtures = m.group(1).split()
+        self.assertTrue({"test.gguf", "test-q8.gguf", "test-bf16.gguf"} <= set(fixtures), fixtures)
+        self.assertRegex(make, r"(?m)^test-cuda-gated: .*\$\(CUDA_GATED_FIXTURES\)")
+
 if __name__ == "__main__":
     unittest.main()
