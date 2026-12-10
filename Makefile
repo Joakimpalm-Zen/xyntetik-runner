@@ -5653,7 +5653,8 @@ CUDA_GATED_TESTS = tests/test_apertus.py tests/test_gpu_declines.py tests/test_a
 # every case needs a CUDA device and must not skip here.
 # test_batch_truth.py verifies truthful decode-microbatch banners, decline reasons
 # and honest batch vs solo-fallback counters across eligible and declined fixtures
-# (R3.82.1): its 7 CUDA cases must run on a CUDA host without skipping.
+# (R3.82.1): its 9 GPU cases (the dense engage, 7 declines, the backend-specific
+# engage) must run on a CUDA host without skipping.
 # test_recurrent_prefix_pick.py's CUDA cases fork a recurrent model's named
 # context and automatic tier on the device (R4.48.22.4); they must not skip here.
 # test_ple_fork_history.py's CUDA case forks qwen4exp's automatic prefix tier
