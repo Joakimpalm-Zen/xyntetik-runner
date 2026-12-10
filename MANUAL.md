@@ -2764,7 +2764,7 @@ least effort, not thinking off.
 #### `--chat-template NAME`
 
 Force `chatml`, `chatml-think`, `llama2`, `llama3`, `mistral`, `mistral-v1`,
-`mistral-nemo`, `mistral-sys`, `zephyr`, `phi3`, `phi4`, `gemma`, `gemma4`, `gemma4-mainline`, `apertus`,
+`mistral-nemo`, `mistral-sys`, `zephyr`, `phi3`, `phi4`, `gemma`, `gemma4`, `gemma4-mainline`, `gemma4-bolt`, `apertus`,
 `ornith`, `qwen35`, `qwen35-nothink`, `qwen36`, `nemotron`, `nemotron35`, `hermes4`, `granite`, `granite4`, `granite42`,
 `qwen38`, `qwen3-coder`, `mellum`, `minicpm5`, `trinity`, `lfm2`, `lfm2-8b`, `lfm2-24b`, `mimo`, `spark`, `spark25`,
 `k2-horizon`, `flint`, `muse`, `harmony`, `olmo3`, `olmo2`, `tulu3`, `tulu3-olmo2`, or `raw`; default is auto-detection. The three Mistral framings are not interchangeable: `mistral`
@@ -2777,7 +2777,12 @@ marker. gemma-4 likewise ships two
 chat-template revisions that auto-detect and are byte-exact to their own reference:
 `gemma4` is the E-series (E2B/E4B) form, `gemma4-mainline` is the 12B/26B-A4B/31B form,
 which pre-seeds an empty thought block on the thinking-off generation prompt where the
-E-series pre-seeds nothing. `olmo3` is OLMo 3's own template (allenai/Olmo-3-7B-Think), byte-exact to
+E-series pre-seeds nothing. `gemma4-bolt` is NVIDIA's form for Nemotron 3.5 Bolt E4B,
+also detected from the template text: an assistant turn that carries tool calls writes its
+text before the calls rather than after the tool results, and the model's turn stays open
+after a tool result. That is the publisher's template as fixed on 2026-11-16, and Runner
+renders it so for the Bolt files published before the fix too, whose template closed that
+turn. `olmo3` is OLMo 3's own template (allenai/Olmo-3-7B-Think), byte-exact to
 it: a request declares functions as a string in `messages[].functions` (a system or user turn), replays a call as
 a string in `messages[].function_calls`, and returns its result as an `environment` turn. The template has no
 OpenAI tool protocol, so `tools`, `tool_calls` and `tool` turns (and the Responses and Messages surfaces' tool

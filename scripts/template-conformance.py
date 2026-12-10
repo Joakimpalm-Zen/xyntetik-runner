@@ -133,9 +133,20 @@ class Family:
                  thinking_var=None, skip=None, cannot=None,
                  oracle_tool_shape=None, call_ids=None, content_parts=False,
                  reasoning_history=False, reasoning_keys=(), hostile_args=False,
-                 developer_role=False, trims_content=False):
+                 developer_role=False, trims_content=False, revision=None,
+                 template_sha256=None, selects_itself=False):
         self.runner = runner            # --chat-template name
         self.source = source            # ("hf", repo) | ("gguf", path)
+        # An ("hf", repo) reference pinned to a commit, and the sha256 its
+        # template text must have there (R6.147.1.1): read at `revision`, not
+        # main, and refused when the bytes differ. None keeps main.
+        self.revision = revision
+        self.template_sha256 = template_sha256
+        # Runner tells this family apart from its siblings by the template's
+        # own text (the gemma4 forms, R6.147.1.1): the run asserts that the
+        # pinned reference, read as runner reads a GGUF's template, selects
+        # this family's name.
+        self.selects_itself = selects_itself
         self.note = note
         self.tool_family = tool_family  # matrix includes the tool rows
         self.thinking_var = thinking_var
@@ -369,7 +380,7 @@ FAMILIES = {
         # matrix generated no tool rows at all and the entire tool path was
         # UNMEASURED while the family reported CLEAN.
         tool_family=True,
-        thinking_var="enable_thinking"),
+        thinking_var="enable_thinking", selects_itself=True),
     # The gemma-4 MAINLINE revision (12B, 26B-A4B, 31B; chat_template sha
     # ae53464b, byte-identical across the three). A SECOND gemma4 oracle, not
     # a replacement: gemma4 above stays the E-series (E2B) oracle. The two
@@ -390,7 +401,25 @@ FAMILIES = {
              "pre-seeded empty thought block on the thinking-off generation "
              "prompt",
         tool_family=True,
-        thinking_var="enable_thinking"),
+        thinking_var="enable_thinking", selects_itself=True),
+    # NVIDIA's Gemma 4 template for Nemotron 3.5 Bolt E4B (R6.147.1.1): the
+    # E-series (gemma4) with an assistant turn's text written BEFORE its tool
+    # calls, and the turn left open after the tool responses (the publisher's
+    # fix of 2026-11-16). The reference is the publisher's own
+    # chat_template.jinja at the commit that carries the fix, pinned by its
+    # sha256: the GGUFs it published on 2026-12-04 (f42033d1) embed it byte
+    # for byte; the ones before carry the pre-fix template (35b7d064), which
+    # Runner does not reproduce.
+    "gemma4-bolt": Family(
+        "gemma4-bolt", ("hf", "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16"),
+        revision="45cdd367821cb229f1484dfa665954f738f710dc",
+        template_sha256="eb6e372b1e1dbdb3782d3c264a292afb446df162d3afaed6a8d7052c570fb571",
+        note="the publisher's chat_template.jinja at 45cdd367 (the GGUF at "
+             "f42033d1 embeds it byte for byte); conversational_mode, a spoken "
+             "system line the template adds only when asked, is not a Runner "
+             "request field and is not rendered",
+        tool_family=True,
+        thinking_var="enable_thinking", selects_itself=True),
     "mistral": Family("mistral", ("hf", "mistralai/Mistral-7B-Instruct-v0.3"),
                       tool_family=True, call_ids=MISTRAL_CALL_IDS,
                       cannot={"consecutive-user": ALTERNATE_AFTER_SYS,
@@ -1167,8 +1196,8 @@ def request_body(family, msgs, thinking, tools, response_format=None):
 
 # --------------------------------------------------------- oracle loading
 
-def hf_raw(repo, path, tries=3):
-    url = "https://huggingface.co/%s/raw/main/%s" % (repo, path)
+def hf_raw(repo, path, tries=3, revision=None):
+    url = "https://huggingface.co/%s/raw/%s/%s" % (repo, revision or "main", path)
     req = urllib.request.Request(url, headers={"User-Agent": "runner-conf"})
     last = None
     for _ in range(tries):
@@ -1198,7 +1227,7 @@ def fetch_oracle(name, fam, oracle_dir):
     kind, ref = fam.source
     tmpl, meta = None, {}
     if kind == "hf":
-        raw, err = hf_raw(ref, "tokenizer_config.json")
+        raw, err = hf_raw(ref, "tokenizer_config.json", revision=fam.revision)
         if raw:
             cfg = json.loads(raw)
             t = cfg.get("chat_template")
@@ -1210,10 +1239,16 @@ def fetch_oracle(name, fam, oracle_dir):
                 v = cfg.get(k)
                 meta[k] = v.get("content") if isinstance(v, dict) else v
         if tmpl is None:
-            tmpl, err2 = hf_raw(ref, "chat_template.jinja")
+            tmpl, err2 = hf_raw(ref, "chat_template.jinja", revision=fam.revision)
             err = err or err2
         if tmpl is None:
             return False, "cannot fetch %s (%s)" % (ref, err)
+        if fam.template_sha256:
+            got = hashlib.sha256(tmpl.encode("utf-8")).hexdigest()
+            if got != fam.template_sha256:
+                return False, ("REFUSED: %s@%s's template has sha256 %s, not the pinned %s"
+                               % (ref, fam.revision, got, fam.template_sha256))
+            meta["revision"] = fam.revision
     elif kind == "hf-gguf":
         # The Hub exposes parsed GGUF template metadata as JSON. No model
         # file or binary range is downloaded for this oracle.
@@ -1603,6 +1638,8 @@ def tokenizer_pins(path=None):
 
 
 ALLOW_UNPINNED = False   # --allow-unpinned: the one visible escape (R6.166)
+MISSELECTED = []         # families whose pinned reference selects another family (R6.147.1.1)
+SELECTED = []            # families whose pinned reference selects itself
 UNPINNED = set()         # families that ran on a file that is not the pinned one
 REFUSED = {}             # family -> why its tokenizer file was refused
 
@@ -2034,6 +2071,7 @@ def run(args):
     stale = []          # --refresh failed but a cached oracle was usable
     rot_skips = []      # Family.cannot entries that stopped being true
     rot_extra = []      # oracle-specific rot (the harmony fixture)
+    selection_jobs = [] # pinned references runner must select their own family from
     rebased = []        # caches invalidated because the family's source moved
     tokens = {}         # cid_full -> (verdict, detail)
     tok_accepted = {}   # cid_full -> (deviation id, why): token-only, accounted
@@ -2103,6 +2141,13 @@ def run(args):
                     # rather than throwing away a comparison we can make.
                     stale.append((n, ferr))
             tmpl_src = open(jpath).read()
+            if fam.template_sha256 and hashlib.sha256(tmpl_src.encode("utf-8")).hexdigest() != fam.template_sha256:
+                # a cached copy answers for the pin only if it is the pinned text
+                not_checked.append((n, "REFUSED: the cached oracle %s is not the pinned template %s "
+                                       "(--refresh re-reads it at %s)" % (jpath, fam.template_sha256, fam.revision)))
+                continue
+            if fam.selects_itself:
+                selection_jobs.append({"id": n, "chat_template": tmpl_src})
             with open(mpath) as f:
                 meta = json.load(f)
             oracle_meta[n] = {"source": meta.get("source", "?"),
@@ -2335,6 +2380,15 @@ def run(args):
     # So is a committed harmony fixture that no longer matches the library.
     rot += rot_skips + rot_extra
 
+    # ---- which family each pinned reference selects, read as runner reads it
+    if selection_jobs:
+        for d in run_renderer(binary, {"detect": selection_jobs}).get("detected", []):
+            want = FAMILIES[d["id"]].runner
+            if d["template"] == want:
+                SELECTED.append(d["id"])
+            else:
+                MISSELECTED.append((d["id"], d["template"], want))
+
     # ---- upstream oracle movement
     moved = []
     for n, om in oracle_meta.items():
@@ -2530,6 +2584,15 @@ def report(args, results, not_checked, structural, rot, moved, oracle_meta,
         for t in tok_moved:
             print("  " + t)
 
+    if SELECTED:
+        print("\nselection: each pinned reference selects its own family: %s"
+              % ", ".join(sorted(SELECTED)))
+    if MISSELECTED:
+        print("\nFAIL: %d pinned references select another family, so runner renders those files "
+              "with the wrong template:" % len(MISSELECTED))
+        for n, got, want in sorted(MISSELECTED):
+            print("    %s's pinned reference selects %s, not %s" % (n, got, want))
+        return EXIT_DRIFT
     if new_drift or changed or fixed:
         print("\nFAIL: %d new, %d changed, %d fixed-but-still-listed."
               % (new_drift, changed, fixed))

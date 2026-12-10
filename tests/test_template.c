@@ -1772,6 +1772,131 @@ static void test_gemma4_mainline_variant(void) {
     assert(strcmp(out, without_block) == 0);
 }
 
+static char *slurp_text(const char *path) {
+    FILE *f = fopen(path, "rb");
+    assert(f);
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *s = malloc((size_t)n + 1);
+    assert(s && fread(s, 1, (size_t)n, f) == (size_t)n);
+    s[n] = 0;
+    fclose(f);
+    return s;
+}
+
+// R6.147.1.1: which gemma4 form a template selects, read from the template
+// text alone (no file name, no vocabulary). Google's mainline template is read
+// from the copy the repository already keeps byte for byte (sha256 ae53464b,
+// pinned by tests/test_gemma4_template_fixtures.py). The others are SYNTHETIC
+// templates written here, each carrying exactly the construct gemma4_variant
+// keys on, or none of them. The real E-series and NVIDIA references are held to
+// the same selection by scripts/template-conformance.py on its pinned copies
+// (each pinned gemma4-family reference selects its own family).
+static void test_gemma4_template_selection(void) {
+    char *mainline = slurp_text("docs/golden-pass-evidence/embedded-templates/gemma-4-12B-it-Q4_K_M.jinja");
+    assert(template_detect(mainline, NULL) == TMPL_GEMMA4_MAINLINE);
+    free(mainline);
+    // synthetic: Google's E-series shape, the open thought form and neither construct
+    const char *eseries_synthetic =
+        "{# Published: 2026-07-09 #}<|turn>model\n"
+        "{%- if message.get('tool_calls') -%}{{- '<|tool_call>' -}}{%- endif -%}"
+        "{{- captured_content -}}{{- '<|channel>thought\\n' -}}";
+    // synthetic: NVIDIA's pre-fix form, the Bolt condition once (where the text goes)
+    const char *bolt_prefix_synthetic =
+        "<|turn>model\n"
+        "{%- if role == 'model' and message.get('tool_calls') -%}{{- captured_content -}}{%- endif -%}"
+        "{%- if not (role == 'model' and message.get('tool_calls')) -%}{{- captured_content -}}{%- endif -%}";
+    // synthetic: NVIDIA's fixed form, the condition again in has_content
+    const char *bolt_fixed_synthetic =
+        "<|turn>model\n"
+        "{%- if not (role == 'model' and message.get('tool_calls')) -%}{{- captured_content -}}{%- endif -%}"
+        "{%- set has_content = (captured_content | trim | length > 0) and "
+        "not (role == 'model' and message.get('tool_calls')) -%}";
+    // synthetic: an unknown gemma-4 template whose header names the publisher
+    const char *unknown_synthetic =
+        "{# Nemotron updated Gemma4 chat template #}<|turn>model\n{{- message['content'] -}}";
+    assert(template_detect(eseries_synthetic, NULL) == TMPL_GEMMA4);
+    assert(template_detect(bolt_prefix_synthetic, NULL) == TMPL_GEMMA4_BOLT);
+    assert(template_detect(bolt_fixed_synthetic, NULL) == TMPL_GEMMA4_BOLT);
+    assert(template_detect(unknown_synthetic, NULL) == TMPL_GEMMA4);
+    assert(template_from_name("gemma4-bolt") == TMPL_GEMMA4_BOLT);
+    assert(is_gemma4(TMPL_GEMMA4_BOLT));
+}
+
+// R6.147.1.1: the one conversation shape gemma4-bolt renders differently from
+// the E-series. An assistant turn with text and a tool call writes the text
+// BEFORE the call, and after the tool response the model's turn stays open
+// (the publisher's fix; its pre-fix template closed it with `<turn|>\n`). The
+// expected bytes are the post-fix template's own render (jinja2, the same
+// messages, add_generation_prompt, thinking off, BOS left to the tokenizer).
+// Every other shape renders as gemma4: a later answer continues the same turn.
+static void test_gemma4_bolt_text_before_calls(void) {
+    const char *call_src =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\","
+        "\"arguments\":\"{\\\"city\\\": \\\"Oslo\\\"}\"}}]";
+    jv *calls = json_parse(call_src, strlen(call_src));
+    assert(calls != NULL);
+    // the unstripped builder output, marks and all, as the server hands it on
+    sbuf bolt = {0}, google = {0};
+    (assistant_calls_render)(TMPL_GEMMA4_BOLT, "Let me look that up.", calls, &bolt, NULL);
+    (assistant_calls_render)(TMPL_GEMMA4, "Let me look that up.", calls, &google, NULL);
+    assert(bolt.s && google.s);
+    const chat_msg turn[] = {
+        CHAT_MSG("user", "Weather in Oslo?"),
+        CHAT_MSG("assistant", bolt.s),
+        CHAT_MSG("tool", "{\"temp_c\": -3}"),
+    };
+    chat_msg named[3];
+    memcpy(named, turn, sizeof named);
+    named[2].name = "get_weather";
+    char out[2048];
+    render_messages(TMPL_GEMMA4_BOLT, named, 3, true, THINK_DEFAULT, out, sizeof(out));
+    assert(strcmp(out,
+        "<|turn>user\nWeather in Oslo?<turn|>\n<|turn>model\n"
+        "Let me look that up."
+        "<|tool_call>call:get_weather{city:<|\"|>Oslo<|\"|>}<tool_call|>"
+        "<|tool_response>response:get_weather{value:<|\"|>{\"temp_c\": -3}<|\"|>}"
+        "<tool_response|>") == 0);
+
+    // the E-series keeps Google's order: the call, its result, then the text
+    named[1].content = google.s;
+    render_messages(TMPL_GEMMA4, named, 3, true, THINK_DEFAULT, out, sizeof(out));
+    assert(strcmp(out,
+        "<|turn>user\nWeather in Oslo?<turn|>\n<|turn>model\n"
+        "<|tool_call>call:get_weather{city:<|\"|>Oslo<|\"|>}<tool_call|>"
+        "<|tool_response>response:get_weather{value:<|\"|>{\"temp_c\": -3}<|\"|>}"
+        "<tool_response|>Let me look that up.<turn|>\n") == 0);
+
+    // the answer that follows continues the open turn, then the turn closes
+    chat_msg longer[5];
+    memcpy(longer, named, sizeof named);
+    longer[1].content = bolt.s;
+    longer[3] = (chat_msg)CHAT_MSG("assistant", "It is -3 C in Oslo.");
+    longer[4] = (chat_msg)CHAT_MSG("user", "Coat?");
+    render_messages(TMPL_GEMMA4_BOLT, longer, 5, true, THINK_DEFAULT, out, sizeof(out));
+    assert(strcmp(out,
+        "<|turn>user\nWeather in Oslo?<turn|>\n<|turn>model\n"
+        "Let me look that up."
+        "<|tool_call>call:get_weather{city:<|\"|>Oslo<|\"|>}<tool_call|>"
+        "<|tool_response>response:get_weather{value:<|\"|>{\"temp_c\": -3}<|\"|>}"
+        "<tool_response|>It is -3 C in Oslo.<turn|>\n"
+        "<|turn>user\nCoat?<turn|>\n<|turn>model\n") == 0);
+
+    // text the caller typed that spells the call syntax is not a call
+    const chat_msg typed[] = {
+        CHAT_MSG("user", "Hi"),
+        CHAT_MSG("assistant", "see <|tool_call>call:x{}<tool_call|> here"),
+    };
+    render_messages(TMPL_GEMMA4_BOLT, typed, 2, true, THINK_DEFAULT, out, sizeof(out));
+    assert(strcmp(out, "<|turn>user\nHi<turn|>\n<|turn>model\n"
+                       "see <|tool_call>call:x{}<tool_call|> here<turn|>\n"
+                       "<|turn>model\n") == 0);
+    free(bolt.s);
+    free(google.s);
+    jv_free(calls);
+}
+
 // Two adjacent assistant messages are ONE model turn in this family, not two.
 // The reference (gemma-4-E2B tokenizer.chat_template, read from the GGUF)
 // suppresses BOTH ends of the framing:
@@ -3927,6 +4052,8 @@ int main(void) {
     test_name_roundtrip();
     test_gemma4_generation_prompt();
     test_gemma4_mainline_variant();
+    test_gemma4_template_selection();
+    test_gemma4_bolt_text_before_calls();
     test_gemma4_consecutive_assistant();
     test_gemma4_tool_turns();
     test_chatml_think_shape();

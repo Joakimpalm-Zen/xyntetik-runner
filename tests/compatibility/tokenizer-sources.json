@@ -247,6 +247,24 @@
    },
    "template": "tokenizer"
   },
+  "gemma4-bolt": {
+   "basis": "docs/model-tiers.json (the Bolt row's file, re-pinned by R6.147.1 at the publisher's 2026-12-04 upload)",
+   "derived_bytes": 15785248,
+   "derived_sha256": "2395332386ed3004f6737b1ec85355ead4a4fc5e078e7fab76c1b7595623a896",
+   "file": "Nemotron-3.5-Bolt-E4B-Q4_K_M.tokenizer.gguf",
+   "read_range": [
+    0,
+    15785227
+   ],
+   "read_sha256": "1a54a4eb8ef4c8107ac3a1ba4e081d6e71c3c8eff9ee129e96260df30dec4977",
+   "source": {
+    "bytes": 6180446624,
+    "file": "Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf",
+    "repo": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB",
+    "revision": "f42033d1f1cbbb6c01610ee05d33644e7a611f49",
+    "sha256": "813360d24b7a366bd376f6ad479d4064d33c00568a9ca69eee514832f31f6514"
+   }
+  },
   "gemma4-mainline": {
    "basis": "tests/compatibility/models.json sha256, on the Hub",
    "derived_bytes": 15783648,

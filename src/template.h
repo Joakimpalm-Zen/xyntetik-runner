@@ -356,6 +356,15 @@ enum { TMPL_CHATML, TMPL_LLAMA2, TMPL_LLAMA3, TMPL_ZEPHYR, TMPL_GEMMA,
        // `<|im_start|>assistant\n<think>` (closed at once when E is off).
        // Detected by the compatibility template's own first line. Appended last.
        TMPL_QWEN4,
+       // NVIDIA's Gemma 4 template for Nemotron 3.5 Bolt E4B (R6.147.1.1): the E-series template with one
+       // conversation shape changed. An assistant turn that carries tool calls writes its text BEFORE the calls,
+       // where Google's writes it after the tool responses, and after those responses the model's turn is left
+       // open for the answer (the publisher's fix of 2026-11-16, chat_template.jinja at
+       // nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16@45cdd367; its pre-fix template, still in the GGUFs published
+       // before 2026-12-04, closed that turn when it had text). Runner renders the fixed form for both, and
+       // TMPL_GEMMA4's every other behaviour. Detected from the template's own text (gemma4_variant).
+       // Appended last.
+       TMPL_GEMMA4_BOLT,
        // Not a family: how many there are, so a test can walk every one (R2.4.8).
        TMPL_COUNT };
 
@@ -408,13 +417,15 @@ int template_inkling_spell_ids(tokenizer *tok, int *out, int cap, bool include_t
 int template_inkling_turn_header_stops(tokenizer *tok, int *out, int cap);
 bool template_is_inkling_turn_header(const char *sp);
 
-// True for EITHER gemma-4 template family. The mainline and the E-series
+// True for ANY gemma-4 template family. The mainline and the E-series
 // differ at exactly one generation-prompt site (see TMPL_GEMMA4_MAINLINE
-// above); every other tmpl-dependent decision -- the native tool protocol,
-// tool-call replay, tool parsing, the primed-think probe -- is identical, so
-// those sites ask this rather than naming one id and silently breaking the
-// other. Added when the mainline id split off TMPL_GEMMA4 (2026-08-19): a
-// missed site would leave mainline tool calls speaking the generic protocol.
+// above), NVIDIA's Bolt form from the E-series at one conversation shape (an
+// assistant turn with text and tool calls, see TMPL_GEMMA4_BOLT); every other
+// tmpl-dependent decision -- the native tool protocol, tool parsing, the
+// primed-think probe -- is identical, so those sites ask this rather than
+// naming one id and silently breaking the others. Added when the mainline id
+// split off TMPL_GEMMA4 (2026-08-19): a missed site would leave mainline tool
+// calls speaking the generic protocol.
 // The system turn a publisher's own template writes when the caller sends
 // none, for the families where that is a FIXED string (not a live date, which
 // the runner never embeds). `meta_tmpl` is the model's chat template: the
@@ -443,7 +454,7 @@ struct jv;
 bool tool_parallel_default(int tmpl, const struct jv *choice);
 
 static inline bool is_gemma4(int tmpl) {
-    return tmpl == TMPL_GEMMA4 || tmpl == TMPL_GEMMA4_MAINLINE;
+    return tmpl == TMPL_GEMMA4 || tmpl == TMPL_GEMMA4_MAINLINE || tmpl == TMPL_GEMMA4_BOLT;
 }
 
 // The ornith family: ornith itself and the Qwen 3.5 templates it was derived
