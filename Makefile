@@ -2492,8 +2492,18 @@ attn-split-swa.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-model.py --swa 32,2 attn-split-swa.gguf > /dev/null
 attn-split-g4h.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-model.py --gemma4-hetero attn-split-g4h.gguf > /dev/null
+MOE_FIXTURE_VARIANTS = afmoe-plain dense gemma4-moe-hetero gemma4-moe ggroup gnonorm gprobsb \
+                       gptoss-mxfp4 gptoss-top1 gptoss-yarn gscale gsigmoid gsmw gsqrtsp \
+                       moe1 moe2 moe3 moe4-train-nonorm moe4-train moe4 pruneprobe-bias \
+                       pruneprobe rsigmoid rsmw rsoft rsoftnn rsqrtsp shexp shexpg
+ATTN_SPLIT_MOE_SIBLINGS = $(addprefix attn-split-moe.,$(addsuffix .gguf,$(filter-out gptoss-top1,$(MOE_FIXTURE_VARIANTS))))
+TEST_LOAD_OOM_MOE_SIBLINGS = $(addprefix test-load-oom-moe.,$(addsuffix .gguf,$(filter-out moe4,$(MOE_FIXTURE_VARIANTS))))
 attn-split-moe.gptoss-top1.gguf: scripts/make-test-moe.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-moe.py attn-split-moe > /dev/null
+$(ATTN_SPLIT_MOE_SIBLINGS): attn-split-moe.gptoss-top1.gguf
+	@if [ ! -f "$@" ] || [ "$@" -ot scripts/make-test-moe.py ] || [ "$@" -ot $(GGUF_FIXTURE_LIB) ]; then \
+		$(PYTHON) scripts/make-test-moe.py attn-split-moe > /dev/null; \
+	fi
 test-noisy-norms.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-model.py --noisy-norms --qk-norm test-noisy-norms.gguf > /dev/null
 test-deepseek2-wide.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
@@ -2508,6 +2518,10 @@ test-load-oom-ffw.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-model.py --ffn-widths 128,96 test-load-oom-ffw.gguf > /dev/null
 test-load-oom-moe.moe4.gguf: scripts/make-test-moe.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-moe.py test-load-oom-moe > /dev/null
+$(TEST_LOAD_OOM_MOE_SIBLINGS): test-load-oom-moe.moe4.gguf
+	@if [ ! -f "$@" ] || [ "$@" -ot scripts/make-test-moe.py ] || [ "$@" -ot $(GGUF_FIXTURE_LIB) ]; then \
+		$(PYTHON) scripts/make-test-moe.py test-load-oom-moe > /dev/null; \
+	fi
 test-load-oom-hybrid.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-hybrid.py test-load-oom-hybrid > /dev/null
 test-load-oom-nemotron.gguf: scripts/make-test-nemotron.py $(GGUF_FIXTURE_LIB)
@@ -4337,7 +4351,10 @@ test-sample-nan: tests/test_sample_nan.c src/sample.c scripts/check-sample-nan.s
 test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-deepseek2-wide.gguf test-spec-cpu-granite.gguf \
                  test-spec-cpu-granite-dense.gguf test-spec-cpu-nemotron.gguf test-bridge-nemo.gguf test-spark.gguf \
                  test-spark-swa.gguf test-noisy-norms.gguf test-load-oom-g4h.gguf test-load-oom-mtp.gguf \
-                 test-load-oom-ffw.gguf test-load-oom-moe.moe4.gguf test-load-oom-hybrid.gguf test-load-oom-nemotron.gguf \
+                 test-load-oom-ffw.gguf test-load-oom-moe.afmoe-plain.gguf test-load-oom-moe.gemma4-moe.gguf \
+                 test-load-oom-moe.ggroup.gguf test-load-oom-moe.gptoss-mxfp4.gguf test-load-oom-moe.moe4.gguf \
+                 test-load-oom-moe.rsigmoid.gguf test-load-oom-moe.shexp.gguf test-load-oom-moe.shexpg.gguf \
+                 test-load-oom-hybrid.gguf test-load-oom-nemotron.gguf \
                  test-load-oom-cut.gguf test-head-pool test-python-deps test-sample-nan test-pe-buildid $(TEST_SAMPLE_ORDER) $(TEST_JSON_SCHEMA) $(TEST_SVAL_WALK) $(TEST_JSRE) $(TEST_JSON_OOM) $(TEST_MICRO_SCHED) $(TEST_SCHEMA_OOM) $(TEST_SAMPLER) $(TEST_LORA_GRAD) $(TEST_INKLING2_GRAD) $(TEST_FULL_GRAD) $(TEST_DPO_GRAD) $(TEST_KD_GRAD) $(TEST_MVT) $(TEST_TRAIN_GPU) $(TEST_MVCANON) \
       $(TEST_TOKENIZER) $(TEST_TOK_MERGE) $(TEST_TOKENIZER_OOM) $(TEST_TOK_CLASSES) $(TEST_TEMPLATE) $(TEST_PROMPT_MARKS) \
       $(TEST_TEMPLATE_OOM) $(TEST_ATEM_OOM) $(TEST_TEMPLATE_FAMILIES) \
@@ -5228,7 +5245,7 @@ FIT_FIXTURE_TARGETS = attn-split-g4h.gguf attn-split-hd32.gguf attn-split-hd48.g
                       test-spark-swa.gguf test-spark.gguf test-spec-cpu-granite-dense.gguf test-spec-cpu-granite.gguf \
                       test-spec-cpu-nemotron.gguf test-yarn.gguf
 test-python: test-python-deps runner runner-turn-guard $(TMPL_CONF_RENDER) $(DIFFTOK) $(TEST_TC_TOL) $(TEST_QSA_SCORE) $(TEST_GPU_ID) $(TEST_LORA_GRAD) $(RUNNER_NO_MANIFEST) \
-             $(ROOT_PYTEST_FIXTURES) $(FIT_FIXTURE_TARGETS)
+             $(ROOT_PYTEST_FIXTURES) $(FIT_FIXTURE_TARGETS) $(ATTN_SPLIT_MOE_SIBLINGS) $(TEST_LOAD_OOM_MOE_SIBLINGS)
 	@[ -f test-moe-fixture.moe4.gguf ] || $(PYTHON) scripts/make-test-moe.py test-moe-fixture > /dev/null
 	PYTHONPATH=python/src $(PYTHON) -m pytest python/tests/
 	RUNNER_REQUIRE_TURN_GUARD=1 $(ROOT_PYTEST_ENV) $(PYTHON) scripts/ci-run.py --timeout $(ROOT_PYTEST_TIMEOUT) root-pytest -- $(PYTHON) -m pytest $(PYTEST_XDIST) $(ROOT_PYTEST_ARGS) --durations=25 -ra --junitxml=.build/ci/root.xml -q $(ROOT_PYTEST_TESTS)
@@ -5511,6 +5528,12 @@ clean:
 	rm -f metal-gemma4-moe-cpu.out metal-gemma4-moe-gpu.out metal-gemma4-moe-gpu.err
 	rm -f metal-swa-cpu.out metal-swa-gpu.out metal-swa-gpu.err test-swa.gguf
 	rm -f test-spark.gguf test-spark-swa.gguf test-spark-q8.gguf test-spark-q40.gguf test-deepseek2.gguf test-deepseek2-wide.gguf
+	rm -f attn-split-hd32.gguf attn-split-hd48.gguf attn-split-hd64.gguf attn-split-swa.gguf attn-split-g4h.gguf attn-split-moe.*.gguf \
+	      test-g4h.gguf test-noisy-norms.gguf test-apertus-batch.gguf test-fp16ovf.gguf \
+	      test-spec-cpu-granite.gguf test-spec-cpu-granite.missing-ssm_d.gguf \
+	      test-spec-cpu-granite-dense.gguf test-spec-cpu-granite-dense.missing-ssm_d.gguf \
+	      test-spec-cpu-nemotron.gguf test-spec-cpu-nemotron.missing-ssm_d.gguf \
+	      test-hybrid-batch.gguf test-hybrid-batch.missing-ssm_d.gguf
 	rm -f metal-es-cpu.out metal-es-gpu.out metal-es-gpu.err test-es.gguf test-es-cfg.gguf
 	rm -f $(addprefix fuzz-,$(FUZZ_TARGETS))
 	rm -rf fuzz-corpus

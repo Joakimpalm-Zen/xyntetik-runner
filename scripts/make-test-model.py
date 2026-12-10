@@ -10,7 +10,7 @@ import struct
 import sys
 
 from gguf_fixture import (
-    s, ku, ki, kf, ks, kb, kas, kaf, kai, kau, kab, ones,
+    s, ku, ki, kf, ks, kb, kas, kaf, kai, kau, kab, ones, write_atomic,
     T_Q4_1, T_Q5_0, T_Q2_K, T_IQ1_S, T_IQ4_XS, T_IQ1_M,
     q4_1_row, q5_0_row, q2_k_row, iq4_xs_row, iq1_s_row, iq1_m_row,
 )
@@ -1307,10 +1307,13 @@ for index, (name, ne, data, ttype) in enumerate(tensors):
 head = header + meta + info
 pad = (-len(head)) % 32
 
-with open(OUT, "wb") as f:
+def _write_model(f):
     f.write(head + b"\0" * pad)
     for _, _, data, _ in tensors:
         f.write(data)
         f.write(b"\0" * ((-len(data)) % 32))
+
+
+write_atomic(OUT, _write_model)
 
 print(f"wrote {OUT}")

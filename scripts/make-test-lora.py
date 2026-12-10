@@ -37,7 +37,7 @@ import os
 import struct
 import sys
 
-from gguf_fixture import kf, ks, read_header, write_gguf, T_F32, T_F16
+from gguf_fixture import kf, ks, read_header, write_atomic, write_gguf, T_F32, T_F16
 
 BASE, OUT = sys.argv[1], sys.argv[2]
 BASE_ARCH = "llama"
@@ -187,7 +187,7 @@ for name, (dims, toff) in (targets.items() if targets_f32 else []):
             w[i] += scale * delta
         struct.pack_into("<%df" % nin, merged, row, *w)
 if targets_f32:
-    open(OUT + ".merged.gguf", "wb").write(merged)
+    write_atomic(OUT + ".merged.gguf", lambda f: f.write(merged))
     print(f"wrote {OUT}.merged.gguf")
 
 # full-coverage adapter for the D3 gradient gate: rank-2 pairs on EVERY
