@@ -4065,12 +4065,11 @@ static void cuda_instance_dims(const model_t *m, cuda_dims *D) {
     }
     if (m->attn_out_gate && !m->qwen35) per_col += sizeof(float) * (size_t)q_dim;
     if (m->qsa && m->qsa_kraw) {
-        size_t Dq = (size_t)m->qwen4_index_dim, Hq = (size_t)m->qwen4_index_heads;
-        size_t Gq = (size_t)m->qsa_groups;
-        act_bytes += sizeof(float) * (size_t)m->qsa_n_slots * ((size_t)m->n_ctx + Gq) * Dq;
-        act_bytes += (sizeof(float) + 1) * (size_t)ATT_COLS * Gq;
-        act_bytes += (3 * sizeof(int) + 2 * sizeof(float)) * (size_t)ATT_COLS;
-        per_col   += sizeof(float) * (Hq + 1) * Dq;
+        gpu_act_cost qc = model_gpu_qsa_cost((uint64_t)m->qsa_n_slots, (uint64_t)m->n_ctx,
+                                             (uint64_t)m->qsa_ratio, (uint64_t)m->qsa_budget,
+                                             (uint64_t)m->qwen4_index_heads, (uint64_t)m->qwen4_index_dim);
+        act_bytes += (size_t)(qc.fixed + GPU_WINDOW_MIN * qc.per_col);
+        per_col   += (size_t)qc.per_col;
     }
     D->q_dim = q_dim;
     D->kv_dim = kv_dim;
@@ -8984,8 +8983,9 @@ static bool tile_qsa_prep(gpu_t *g, model_t *m, layer_t *ly, int l, int tn, int 
     ok = ok && enc_mv_same_x(g, m, ly->idx_wk, g->xb, g->qsa_k, n_embd, D, 0, tn, xdim, D);
     ok = ok && enc_qknorm(g, m, g->qsa_q, g->sw->idx_qn[l], H, D, tn, H * D);
     CUdeviceptr fr = rope_table(g, model_is_swa(m, l));
-    if (ok && model_layer_ropes(m, l)) {
-        rope_args ra = { D, H, model_rope_dim(m, l) / 2, m->rope_neox, model_rope_mscale(m, l) };
+    int rd = model_qsa_rope_dim(m, l);
+    if (ok && rd > 0) {
+        rope_args ra = { D, H, rd / 2, m->rope_neox, model_rope_mscale(m, l) };
         int qvs = H * D;
         void *pr[] = { &g->qsa_q, &fr, &ra, &g->pos_dev, &qvs };
         KPARAMS_CHECK(k_rope, pr);
@@ -9003,8 +9003,7 @@ static bool tile_qsa_prep(gpu_t *g, model_t *m, layer_t *ly, int l, int tn, int 
     int g0 = pos / R, g1 = (pos + tn) / R, ng = g1 - g0;
     if (ok && ng > 0) {
         CUdeviceptr kgrp_slot = g->qsa_kgrp + (size_t)slot * (size_t)G * (size_t)D * sizeof(float);
-        rope_args ka = { D, 1, model_layer_ropes(m, l) ? model_rope_dim(m, l) / 2 : 0,
-                         m->rope_neox, model_rope_mscale(m, l) };
+        rope_args ka = { D, 1, rd / 2, m->rope_neox, model_rope_mscale(m, l) };
         float eps = m->rms_eps;
         void *pk[] = { &kraw_slot, &kgrp_slot, &g->sw->idx_kn[l], &fr, &ka, &eps, &g0, &R, &D };
         KPARAMS_CHECK(k_qsa_kgroup, pk);

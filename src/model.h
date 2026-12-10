@@ -954,6 +954,15 @@ static inline bool model_layer_ropes(const model_t *m, int l) {
     return !(m->no_rope_layer_step > 0 &&
              (l + 1) % m->no_rope_layer_step == 0);
 }
+// R22.13 PR 3d: rotary width for Qwen4's sparse-attention indexer on layer l.
+// Matches transformers 5.27.0 modeling_qwen4.py: Qwen4TextQSAIndexer.forward
+// (lines 313, 327-329) applies apply_rotary_pos_emb to both index Q and group K
+// using the same position_embeddings that Qwen4TextAttention.forward (429-441)
+// applies to attention Q/K. Both CPU (attn_qsa) and CUDA (tile_qsa_prep) read
+// this one helper so they always agree on whether and how many dims to rotate.
+static inline int model_qsa_rope_dim(const model_t *m, int l) {
+    return model_layer_ropes(m, l) ? model_rope_dim(m, l) : 0;
+}
 // The per-token Q scale of the attention temperature, from llama.cpp's
 // llm_graph_input_attn_temp::set_input. Returns 1 when the knob is off.
 static inline float model_attn_temp(const model_t *m, int pos) {
@@ -1953,6 +1962,13 @@ typedef struct { uint64_t per_col, fixed; } gpu_act_cost;
 gpu_act_cost model_gpu_act_cost(uint64_t n_embd, uint64_t xdim, uint64_t q_dim,
                                 uint64_t kv_dim, uint64_t n_ff, uint64_t n_head,
                                 uint64_t n_ctx, uint64_t n_vocab);
+// R22.13 PR 3d: what Qwen4 sparse attention (QSA) adds to one CUDA instance
+// when live (n_ctx >= budget + ratio): n_slots * (n_ctx + G) * dim floats for
+// raw and group keys, ATT_COLS (64) sub-tile score/keep/metadata scratch, and
+// (n_heads + 1) * dim floats per window column for index Q/K. Both cuda.c
+// (cuda_instance_dims) and --info fit (model_fit_gpu) call this one function.
+gpu_act_cost model_gpu_qsa_cost(uint64_t n_slots, uint64_t n_ctx, uint64_t ratio,
+                                uint64_t budget, uint64_t n_heads, uint64_t dim);
 // R3.46: what a hybrid's recurrent layers add to one device instance beyond
 // the attention activations, as cuda_alloc_recurrent allocates it at the
 // narrowest window: the fold (qwen35's Gated DeltaNet) or the conv window

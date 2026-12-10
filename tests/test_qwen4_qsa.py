@@ -189,9 +189,16 @@ def test_wide_route_needs_the_chunked_host_score(runner_bin, sparse):
     assert rc != 0 and "RUNNER_SCORE_ROWS" in err
 
 
-def test_context_past_top_k_is_admitted_on_cuda_and_cpu(runner_bin, sparse):
-    # CUDA runs QSA on the device past top_k (R22.13 PR 3d), so with the developer switch it admits contexts past
-    # top_k without holding to top_k; a Metal build declines qwen4exp and runs on the CPU at the same cap
+def test_context_past_top_k_is_admitted_on_cuda_with_dev_switch_and_on_cpu(runner_bin, sparse):
+    # before G3 lifts the device hold, --info fit without RUNNER_ALLOW_UNVERIFIED_QWEN4=1 still holds
+    # a CUDA device route to top_k (8 on this toy), while RUNNER_ALLOW_UNVERIFIED_QWEN4=1 lifts the
+    # hold on CUDA for developer/G3 runs; a Metal build declines qwen4exp and runs on CPU at its cap
+    rc, _, err = run(runner_bin, sparse, "--info", "fit", "-c", "64", **NO_DEVICE,
+                     RUNNER_TEST_QWEN4_DEVICE_ROUTE=1, RUNNER_ALLOW_UNVERIFIED_QWEN4=0)
+    if BACKEND_TAKES_QWEN4:
+        assert rc != 0 and "--gpu off admits more" in err or rc != 0, err[-400:]
+    else:
+        assert rc == 0, err[-400:]
     rc, _, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "64", **NO_DEVICE,
                      RUNNER_TEST_QWEN4_DEVICE_ROUTE=1, RUNNER_ALLOW_UNVERIFIED_QWEN4=1)
     assert rc == 0 and "--gpu off admits more" not in err, err[-400:]
@@ -440,9 +447,9 @@ def test_cuda_qsa_matches_cpu_with_replay_and_trace(runner_bin, sparse, tmp_path
     assert gpu_rep["tokens"] == cpu_out["tokens"]
     max_dlp = max(abs(a - b) for a, b in zip(gpu_rep["logprobs"], cpu_out["logprobs"]))
     assert max_dlp < 1e-4, f"CUDA QSA under CPU replay diverged: max |dlp| = {max_dlp}"
-    # flip one group on a sparse row and check RUNNER_REPLAY_DIFFS + single-row impact
+    # flip one group on the last scored sparse row and check RUNNER_REPLAY_DIFFS + single-row impact
     n = len(gpu_own["tokens"])
-    pos = n - 1
+    pos = n - 2
     assert (pos + 1) // 4 > GB
     alt = tmp_path / "alt"
     alt.mkdir()
@@ -454,12 +461,20 @@ def test_cuda_qsa_matches_cpu_with_replay_and_trace(runner_bin, sparse, tmp_path
     diffs = tmp_path / "diffs.jsonl"
     rc, out, err = run(runner_bin, sparse, "--score", "-p", TEXT, "--gpu", "auto", "--kv", "f32",
                        "-c", "256", RUNNER_QSA_REPLAY=alt, RUNNER_REPLAY_DIFFS=diffs)
-    assert rc == 0 and "1 of them differed (1 groups swapped)" in err, err[-600:]
+    assert rc == 0 and "1 of them differed from this run's own (1 groups swapped)" in err, err[-600:]
     changed = json.loads(out)
-    assert changed["logprobs"][:pos - 1] == gpu_own["logprobs"][:pos - 1]
-    assert changed["logprobs"][pos - 1] != gpu_own["logprobs"][pos - 1]
+    assert changed["logprobs"][:pos] == gpu_own["logprobs"][:pos]
+    assert changed["logprobs"][pos] != gpu_own["logprobs"][pos]
     lines = [json.loads(l) for l in diffs.read_text().splitlines() if l.strip()]
     assert len(lines) == 1 and lines[0]["kind"] == "groups" and lines[0]["pos"] == pos and lines[0]["layer"] == 3
+    # chunked 64-wide CUDA score under replay matches solo CUDA score
+    rc, out, err = run(runner_bin, sparse, "--score", "-p", TEXT, "--gpu", "auto", "--kv", "f32",
+                       "-c", "256", "-b", "64", RUNNER_SCORE_CHUNKED=1, RUNNER_SPEC_BATCH=64,
+                       RUNNER_QSA_REPLAY=cpu_tr)
+    assert rc == 0 and "gpu: CUDA" in err, err[-600:]
+    gpu_chunked = json.loads(out)
+    max_chunk_dlp = max(abs(a - b) for a, b in zip(gpu_chunked["logprobs"], cpu_out["logprobs"]))
+    assert max_chunk_dlp < 1e-4, f"CUDA chunked-64 QSA under CPU replay diverged: max |dlp| = {max_chunk_dlp}"
     # greedy generation + MTP on CUDA match each other past top_k
     mtp_model = make(tmp_path / "q4mtp-cuda.gguf", QWEN4EXP_TEST_MTP="1")
     gargs = ("-p", TEXT[:60], "-n", "24", "--temp", "0", "--gpu", "auto", "--kv", "f32", "-c", "160")

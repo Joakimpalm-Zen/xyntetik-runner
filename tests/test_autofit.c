@@ -908,10 +908,25 @@ static void test_gpu_inst_rows(void) {
 }
 
 #include "test_stdout.h"
+
+// R22.13 PR 3d: model_gpu_qsa_cost is the one QSA device-memory formula shared
+// by cuda.c (cuda_instance_dims) and --info fit (model_fit_gpu).
+static void test_gpu_qsa_cost(void) {
+    gpu_act_cost dense = model_gpu_qsa_cost(10, 2048, 4, 2048, 4, 128);
+    ck(dense.fixed == 0 && dense.per_col == 0, "qsa cost: zero below budget + ratio");
+    gpu_act_cost live = model_gpu_qsa_cost(10, 33215, 4, 2048, 4, 128);
+    uint64_t G = 33215ull / 4ull + 1ull;   // 8304
+    uint64_t want_fixed = 4ull * 10ull * (33215ull + G) * 128ull +
+                          5ull * 64ull * G + 20ull * 64ull;
+    uint64_t want_col   = 4ull * (4ull + 1ull) * 128ull;
+    ck(live.fixed == want_fixed, "qsa cost: fixed matches raw+group keys and ATT_COLS scratch at 33215");
+    ck(live.per_col == want_col, "qsa cost: per_col matches (H+1)*D floats");
+}
 int main(int argc, char **argv) {
     test_stdout_by_line();
     gpu_tables_rows_are_whole();
     test_qwen4_checked_geometry();
+    test_gpu_qsa_cost();
     moe_host_default_table();
     test_gpu_window();
     test_gpu_budget();

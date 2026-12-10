@@ -1037,8 +1037,13 @@ int model_kv_ring_resolve(int mode, const char **src) {
 // build, or "" (model_gpu_odd_head_why, the load's own rule).
 typedef struct { uint64_t *kv_dim; uint64_t n_head, head_dim_max, kv_dim_max; int trunk; bool v_shared;
                  unsigned kv_formats; uint64_t routed; int n_expert, n_expert_used;
-                 int ctx_cap, n_ctx_train, qsa_budget; bool qsa;
+                 int ctx_cap, n_ctx_train, qsa_budget, qsa_ratio, qsa_heads, qsa_dim, qsa_slots; bool qsa;
                  bool moe_host_default, inference_gated, geometry_unchecked, device_admits; char head_why[200]; } fit_geom;
+
+static bool qwen4_dev_switch_on(void) {
+    const char *allow = getenv("RUNNER_ALLOW_UNVERIFIED_QWEN4");
+    return allow && strcmp(allow, "1") == 0;
+}
 
 // R3.44: the qwen35 family's Gated DeltaNet layers own no KV rows
 // (bind_meta_qwen35) unless RUNNER_KV_RECURRENT_ROWS=1 keeps the layout that
@@ -1151,6 +1156,12 @@ static bool fit_geometry(gguf_file *g, int n_layer, bool mtp, fit_geom *o,
     o->ctx_cap = pm.ctx_cap;
     o->qsa = pm.qsa;
     o->qsa_budget = pm.qsa_budget;
+    o->qsa_ratio = pm.qsa_ratio;
+    o->qsa_heads = pm.qwen4_index_heads;
+    o->qsa_dim = pm.qwen4_index_dim;
+    o->qsa_slots = 0;
+    for (int l = 0; l < pm.n_layer; l++)
+        if (pm.layers[l].idx_wq) o->qsa_slots++;
     o->n_ctx_train = pm.n_ctx_train;
     o->moe_host_default = model_moe_router_host_default(&pm);
     o->inference_gated = pm.qwen4_text_export;
@@ -1225,8 +1236,10 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, int gpu_mode, mode
     }
     out->n_ctx = n_ctx_want > 0 ? n_ctx_want : model_ctx_default(geo.n_ctx_train);
     // the load's own rule (runtime_context): QSA holds the context to top_k
-    // only on a device backend without a QSA path
-    bool fit_dev = geo.qsa && qsa_device_route_possible(gpu_mode, geo.device_admits) && !gpu_qsa_ok();
+    // on a device route while unchecked; RUNNER_ALLOW_UNVERIFIED_QWEN4=1 lifts
+    // the hold on a backend with a QSA path for developer/G3 runs
+    bool fit_dev = geo.qsa && qsa_device_route_possible(gpu_mode, geo.device_admits) &&
+                   !(gpu_qsa_ok() && qwen4_dev_switch_on());
     int fit_cap = fit_dev ? geo.qsa_budget : geo.ctx_cap;
     int fit_qsa = !geo.qsa ? 0 : fit_dev ? -1 : 1;
     if (!model_ctx_admit(fit_cap, out->arch, n_ctx_want, &out->n_ctx,
@@ -1605,6 +1618,20 @@ int model_gpu_batch_rows(uint64_t mvb, uint64_t n_vocab, model_gpu_row *out) {
     return 4;
 }
 
+gpu_act_cost model_gpu_qsa_cost(uint64_t n_slots, uint64_t n_ctx, uint64_t ratio,
+                                uint64_t budget, uint64_t n_heads, uint64_t dim) {
+    gpu_act_cost c = { 0, 0 };
+    if (!n_slots || !ratio || !dim || n_ctx < budget + ratio) return c;
+    uint64_t G = n_ctx / ratio + 1;
+    // persistent raw + group keys across n_slots QSA layers, plus ATT_COLS (64)
+    // sub-tile score (f32), keep (u8), cg/masked/fault (i32) and cut/gap (f32)
+    c.fixed   = 4ull * n_slots * (n_ctx + G) * dim +
+                (4ull + 1ull) * (uint64_t)MODEL_GPU_MVB * G +
+                (3ull * 4ull + 2ull * 4ull) * (uint64_t)MODEL_GPU_MVB;
+    c.per_col = 4ull * (n_heads + 1ull) * dim;
+    return c;
+}
+
 int model_gpu_window(uint64_t spare, uint64_t per_col, int instances,
                      int n_batch, int force) {
     int cap = n_batch < GPU_WINDOW_MAX ? n_batch : GPU_WINDOW_MAX;
@@ -1872,6 +1899,12 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
     uint64_t act = ac.fixed + GPU_WINDOW_MIN * ac.per_col +
                    model_gpu_recurrent_cost(rec, rec_n, ssm_conv, ssm_inner,
                                             ssm_state, ssm_groups, ssm_heads, q_dim);
+    if (geo.qsa) {
+        gpu_act_cost qc = model_gpu_qsa_cost((uint64_t)geo.qsa_slots, (uint64_t)f->n_ctx,
+                                             (uint64_t)geo.qsa_ratio, (uint64_t)geo.qsa_budget,
+                                             (uint64_t)geo.qsa_heads, (uint64_t)geo.qsa_dim);
+        act += qc.fixed + GPU_WINDOW_MIN * qc.per_col;
+    }
     const uint64_t slots = f->n_seq > 1 ? (uint64_t)f->n_seq : 1;
     f->gpu = true;
     f->gpu_budget = budget;
@@ -7476,8 +7509,10 @@ static bool runtime_context(model_t *m, const model_params *p) {
     if (n_ctx <= 0) n_ctx = model_ctx_default(m->n_ctx_train);
     char why[256];
     int chosen = n_ctx;
-    // With a GPU route possible whose backend has no QSA path yet, top_k holds
-    bool dev = m->qsa && qsa_device_route_for(m, p->gpu_mode) && !gpu_qsa_ok();
+    // QSA holds the context to top_k on a device route while unchecked;
+    // RUNNER_ALLOW_UNVERIFIED_QWEN4=1 lifts the hold on a backend with a QSA path
+    bool dev = m->qsa && qsa_device_route_for(m, p->gpu_mode) &&
+               !(gpu_qsa_ok() && qwen4_dev_switch_on());
     m->qsa_device_held = dev;   // model_alloc_runtime decides again if the device then does not start
     int cap = dev ? m->qsa_budget : m->ctx_cap;
     int qsa_cpu = !m->qsa ? 0 : dev ? -1 : 1;
@@ -18133,11 +18168,13 @@ NUM_STAGE void attn_qsa(model_t *m, const fwd_layer *c) {
         matvec_b_parts(m->tp, pr, 2, m->xb, c->xdim, c->n_embd, n);
         float *kraw = m->qsa_kraw + (size_t)slot * (size_t)m->n_ctx * (size_t)D;
         float *kgrp = m->qsa_kgrp + (size_t)slot * (size_t)G * (size_t)D;
+        const int rd = model_qsa_rope_dim(m, l);
         for (int b = 0; b < n; b++) {
             int p = pos + b;
             float *q = m->qsa_q + (size_t)b * (size_t)(H * D);
             qk_norm(q, ly->idx_qnorm, H, D, m->rms_eps);
-            for (int h = 0; h < H; h++) rope_head(m, q + (size_t)h * (size_t)D, l, p);
+            if (rd > 0)
+                for (int h = 0; h < H; h++) rope_head(m, q + (size_t)h * (size_t)D, l, p);
             memcpy(kraw + (size_t)p * (size_t)D, m->qsa_k + (size_t)b * (size_t)D,
                    sizeof(float) * (size_t)D);
             if ((p + 1) % R) continue;
@@ -18151,7 +18188,7 @@ NUM_STAGE void attn_qsa(model_t *m, const fwd_layer *c) {
                 kg[i] = sum / (float)R;
             }
             rmsnorm(kg, kg, ly->idx_knorm, D, m->rms_eps);
-            rope_head(m, kg, l, g * R);
+            if (rd > 0) rope_head(m, kg, l, g * R);
             if (trace) qsa_trace_key(l, g, kg, D);
         }
         qsa_job qj = { m, c, slot };
