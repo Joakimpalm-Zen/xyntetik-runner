@@ -8,6 +8,7 @@ reads the figure print the one the build used, read from the build and never wri
 placement fits at exactly its terms with the kept figure, and one byte under it does not.
 """
 
+import json
 import os
 import re
 import subprocess
@@ -35,7 +36,8 @@ def _env(**extra):
     e.pop("RUNNER_INKLING2_ROUTE", None)
     for k in ("RUNNER_INKLING2_CUDA_TEST_FREE", "RUNNER_INKLING2_CUDA_TEST_PLACEMENT",
               "RUNNER_INKLING2_CUDA_TEST_HOST_VIEWS", "RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV",
-              "RUNNER_INKLING2_CUDA_TEST_STEP", "RUNNER_INKLING2_CUDA_TEST_NO_STEP"):
+              "RUNNER_INKLING2_CUDA_TEST_STEP", "RUNNER_INKLING2_CUDA_TEST_NO_STEP",
+              "RUNNER_TEST_GPU_OS_BUDGET"):
         e.pop(k, None)
     e.update({k: v for k, v in extra.items() if v is not None})
     return e
@@ -275,3 +277,82 @@ def test_reserve_ram_and_the_context_auto_fit_say_they_do_not_apply(runner_bin, 
     assert "note: inkling2_loop: --reserve ram=50 does not apply to this architecture" in r.stderr, r.stderr[-2000:]
     assert re.search(r"note: inkling2_loop: the context is not auto-fit to --reserve; it is \d+ \(-c sets another\)",
                      r.stderr), r.stderr[-2000:]
+
+
+# ---- R6.141: Inkling 2 CUDA placement and fit respect the OS video-memory budget ----
+#
+# On Windows (WDDM), the OS publishes a per-process video-memory budget that can sit below the driver's free view.
+# RUNNER_TEST_GPU_OS_BUDGET="<budget_bytes>[,<usage_bytes>]" injects that OS budget on any CUDA host (naming itself
+# on stderr and never raising a real OS budget). Both --info fit (text and JSON, where budget_bytes now reports the
+# effective budget rather than the device total) and the real load place within os_budget - os_usage, report when
+# the OS budget bound, and refuse CUDA placement with a reason when nothing fits.
+
+def _run_env(runner_bin, model, args, **extra):
+    return subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "auto", *args], capture_output=True,
+                          encoding="utf-8", errors="replace", env=_env(**extra), timeout=600)
+
+
+def test_os_budget_seam_bounds_inkling2_fit_and_load(runner_bin, tiny):
+    f, _ = _fit(runner_bin, tiny)   # skips on a host with no CUDA device
+    base = f["dev weights"] + f["dev small"] + f["dev slots"] + KEPT
+
+    # Baseline JSON fit: plans.device.placement.budget_bytes reports the effective budget, not the device total
+    pj = _run_env(runner_bin, tiny, ["-c", str(CTX), "-b", "16", "--kv", "q8", "--info", "fit", "--format", "json"])
+    assert pj.returncode == 0, pj.stderr
+    obj = json.loads(pj.stdout)
+    dev_d = obj["detail"]["inkling2_loop"]["device"]
+    assert obj["plans"]["device"]["placement"]["budget_bytes"] == dev_d["free_bytes"], obj
+    assert dev_d["free_bytes"] < dev_d["total_bytes"], dev_d
+
+    # 1) Exact threshold: os_budget - os_usage == base (with non-zero usage) -> fits whole and says OS budget bound
+    usage = 128 << 20
+    seam_at = f"{base + usage},{usage}"
+    ft_at = _run_env(runner_bin, tiny, ["-c", str(CTX), "-b", "16", "--kv", "q8", "--info", "fit"],
+                     RUNNER_TEST_GPU_OS_BUDGET=seam_at)
+    assert ft_at.returncode == 0, ft_at.stdout + ft_at.stderr
+    assert "test seam: RUNNER_TEST_GPU_OS_BUDGET=" in ft_at.stderr, ft_at.stderr
+    assert "CUDA route: every weight on the device" in ft_at.stdout, ft_at.stdout
+    assert f"dev os budget" in ft_at.stdout and f"({base} bytes:" in ft_at.stdout and "bounds the fit" in ft_at.stdout, ft_at.stdout
+    assert "bounded by the OS video-memory budget" in ft_at.stdout, ft_at.stdout
+
+    fj_at = _run_env(runner_bin, tiny, ["-c", str(CTX), "-b", "16", "--kv", "q8", "--info", "fit", "--format", "json"],
+                     RUNNER_TEST_GPU_OS_BUDGET=seam_at)
+    assert fj_at.returncode == 0, fj_at.stderr
+    obj_at = json.loads(fj_at.stdout)
+    assert obj_at["plans"]["device"]["placement"]["budget_bytes"] == base, obj_at
+    assert obj_at["detail"]["inkling2_loop"]["device"]["os_budget_bytes"] == base + usage
+    assert obj_at["detail"]["inkling2_loop"]["device"]["os_usage_bytes"] == usage
+    assert obj_at["detail"]["inkling2_loop"]["device"]["os_budget_bound"] is True
+
+    ld_at = _run_env(runner_bin, tiny, ["-c", str(CTX), "-b", "16", "--kv", "q8", "-p", "hello", "-n", "1", "--temp", "0"],
+                     RUNNER_TEST_GPU_OS_BUDGET=seam_at)
+    assert ld_at.returncode == 0, ld_at.stderr[-2000:]
+    assert "test seam: RUNNER_TEST_GPU_OS_BUDGET=" in ld_at.stderr, ld_at.stderr[-2000:]
+    assert re.search(r"inkling2_loop: the weights on CUDA .*; bounded by OS video-memory budget", ld_at.stderr), \
+        ld_at.stderr[-2000:]
+
+    # 2) One byte below whole need: ladder moves 1 expert stack to the host within the OS budget
+    seam_under = f"{base - 1 + usage},{usage}"
+    ft_under = _run_env(runner_bin, tiny, ["-c", str(CTX), "-b", "16", "--kv", "q8", "--info", "fit"],
+                        RUNNER_TEST_GPU_OS_BUDGET=seam_under)
+    assert ft_under.returncode == 0, ft_under.stdout + ft_under.stderr
+    assert "; 1 expert stacks on the host by the ladder" in ft_under.stdout, ft_under.stdout
+    ld_under = _run_env(runner_bin, tiny, ["-c", str(CTX), "-b", "16", "--kv", "q8", "-p", "hello", "-n", "1", "--temp", "0"],
+                        RUNNER_TEST_GPU_OS_BUDGET=seam_under)
+    assert ld_under.returncode == 0, ld_under.stderr[-2000:]
+    assert "within the OS video-memory budget" in ld_under.stderr, ld_under.stderr[-2000:]
+    assert re.search(r"inkling2_loop: the weights on CUDA .*; 1 expert stacks stay on the host by the ladder.*; bounded by OS video-memory budget",
+                     ld_under.stderr), ld_under.stderr[-2000:]
+
+    # 3) Exhausted OS budget (usage > budget): nothing fits -> fit fails and load refuses CUDA with OS budget reason
+    seam_zero = f"{usage},{usage * 2}"
+    ft_zero = _run_env(runner_bin, tiny, ["-c", str(CTX), "-b", "16", "--kv", "q8", "--info", "fit"],
+                       RUNNER_TEST_GPU_OS_BUDGET=seam_zero)
+    assert ft_zero.returncode == 1, ft_zero.stdout + ft_zero.stderr
+    assert "DOES NOT FIT" in ft_zero.stdout and "within the OS video-memory budget" in ft_zero.stdout, ft_zero.stdout
+    ld_zero = _run_env(runner_bin, tiny, ["-c", str(CTX), "-b", "16", "--kv", "q8", "-p", "hello", "-n", "1", "--temp", "0"],
+                       RUNNER_TEST_GPU_OS_BUDGET=seam_zero)
+    assert ld_zero.returncode == 0, ld_zero.stderr[-2000:]
+    assert "inkling2_loop: the weights on CUDA" not in ld_zero.stderr, ld_zero.stderr[-2000:]
+    assert "within the OS video-memory budget" in ld_zero.stderr and "running on the CPU" in ld_zero.stderr, \
+        ld_zero.stderr[-2000:]

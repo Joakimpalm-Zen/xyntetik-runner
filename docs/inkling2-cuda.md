@@ -48,10 +48,14 @@ configured context length. The load log gives the same query count and bytes.
 The fit chooses this buffer after fitting the weights and resident prompt
 program. Split placements keep the legacy floor.
 The verdict is `FITS`, `FITS WITH --kv q8` or `DOES NOT FIT`.
-`--reserve vram=P` caps the fit at `P` percent of the device's total: the free
-figure it reads is at most that share less the buffers it reserved, so everything
-it counts stays within it. The fit prints a `dev reserve` line, and the load line
-ends with `within --reserve vram=P`.
+`--reserve vram=P` and the OS video-memory budget (WDDM on Windows) cap the fit through
+the same device budget function the generic CUDA loader uses (`gpu_device_budget` /
+`model_gpu_budget_plan`). Under `--reserve vram=P`, the free figure is at most `P` percent
+of the device's total less the buffers it reserved, so everything it counts stays within
+it. Where the OS publishes a video-memory budget, the fit bounds the driver's free figure
+at `os_budget - os_usage`, prints `dev os budget` in `--info fit`, and notes on the load
+line when the OS budget bound. `plans.device.placement.budget_bytes` in `--info fit --format json`
+reports the effective budget the fit used.
 
 `--kv q8` stores q8 rings on the device too (`k_ink2_attn_q8`,
 `k_ink2_attn_logits_q8`, `k_ink2_kv_store_q8`), written with the host's own
@@ -223,4 +227,6 @@ prove that a missing factor, declined path or device failure is detected.
 | `RUNNER_INKLING2_CUDA_TEST_PROMPT_POISON=1` | Overwrite the scratch the resident prompt's rows alias when its core returns, to show no row is live across that core. |
 | `RUNNER_INKLING2_CUDA_TEST_PLACEMENT` | A file: the views the instance holds on the device, one a line, so placements compare by tensor list. |
 | `RUNNER_INKLING2_CUDA_TEST_DEVFORM` | `1` passes private device buffers to the cores; `2`, `3` and `4` additionally make a required attention, expert or message buffer appear short, to check refusal. |
+| `RUNNER_INKLING2_CUDA_TEST_FREE` | Cap the free device memory the fit reads (bytes); forces ladder / `--cpu-moe` / CPU fallback paths. |
+| `RUNNER_TEST_GPU_OS_BUDGET` | Inject an OS video-memory budget and usage (`<budget_bytes>[,<usage_bytes>]`) into the shared CUDA budget function (stands in where the OS publishes none; only lowers a real OS budget; names itself on stderr). |
 | `RUNNER_INKLING2_CUDA_TEST_DUP_IDX=1` | Repeat a scatter-list position, to check that the call refuses it. |

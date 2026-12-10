@@ -905,6 +905,12 @@ bool gpu_os_vidmem(const model_t *m, uint64_t *budget, uint64_t *usage,
 }
 
 // unified memory: --fit's RAM figure is already the device's budget
+bool gpu_device_budget(int reserve_vram_pct, uint64_t already_held,
+                       bool allow_integrated, model_gpu_budget_info *out) {
+    (void)reserve_vram_pct; (void)already_held; (void)allow_integrated; (void)out;
+    return false;
+}
+
 bool gpu_offload_budget(int reserve_vram_pct, uint64_t *budget,
                         uint64_t *headroom) {
     (void)reserve_vram_pct; (void)budget; (void)headroom;

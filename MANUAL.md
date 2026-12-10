@@ -2858,11 +2858,13 @@ fewer, which fitted, ran three times slower on a MoE file because that layer's e
 then ran on the CPU. If decoding is slower than expected, compare with a smaller share
 of the card (this flag) or fewer GPU layers.
 
-Inkling 2 Mini on CUDA (`RUNNER_INKLING2_CUDA=1`) places its weights by its own fit,
-and this flag caps that fit too: everything it counts (the weights, the small tensors,
-every slot's K/V, the buffers it reserves and the memory it keeps free) stays within
-`P` percent of the device's total. `--info fit` prints the reservation (`dev reserve`),
-and the load line names it. `--reserve ram=P` and the context auto-fit do not apply to
+Inkling 2 Mini on CUDA (`RUNNER_INKLING2_CUDA=1`) places its weights through the same
+device budget calculation as the generic loader: driver free memory bounded by the OS
+video-memory budget (WDDM on Windows) and `--reserve vram=P`. Everything the fit counts
+(the weights, the small tensors, every slot's K/V, the buffers it reserves and the memory
+it keeps free) stays within that budget. `--info fit` prints the reservation (`dev reserve`)
+and, where the OS publishes a video-memory budget, `dev os budget`; the load line names
+whichever bound the placement. `--reserve ram=P` and the context auto-fit do not apply to
 `inkling2_loop`; the load says so.
 
 <a id="cli-kv"></a>
@@ -3919,7 +3921,9 @@ the fast route), `small_f32_bytes`, `cache_bytes` and `cache_kv_format`, `slidin
 `logits_bytes`, `total_bytes`, and `device`: the CUDA route's placement when `RUNNER_INKLING2_CUDA=1` made one
 (`placed`: `all_weights`, `experts_on_host` or `cpu`; `device_weight_bytes`, `host_weight_bytes`, `host_tensors`,
 `ladder_bytes`, `ladder_stacks`, `buffer_bytes`, `small_bytes`, `prompt_bytes`, `slot_bytes`, `kept_bytes`,
-`reserve_bytes`, `non_weight_bytes`, `free_bytes`, `total_bytes`), else null. Its host plan charges `total_bytes`
+`reserve_bytes`, `non_weight_bytes`, `free_bytes`, `total_bytes`, `os_budget_bytes`, `os_usage_bytes`,
+`os_budget_bound`), else null; `plans.device.placement.budget_bytes` holds the effective device budget the fit
+used. Its host plan charges `total_bytes`
 against available RAM. Its device plan is judged by device memory, so its host-byte fields are null, and so is
 the verdict's `spare_bytes` when the verdict is the device plan's.
 
