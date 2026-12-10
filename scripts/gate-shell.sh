@@ -17,14 +17,38 @@ for line do :; done        # the last argument is the recipe line
 case "$line" in
   *gate-summary.sh*) exit "$rc" ;;   # the summary's own verdict is never swallowed
 esac
+# -k is a letter of an option cluster: MAKEFLAGS' first word when it has no dash (`k`, `ks`, 3.81's
+# `kI /some/kit`), or a single-dash word (a 3.81 sub-make's ` --no-print-directory -kI /some/kit`).
+# An option that takes an argument ends its cluster, and its argument (the rest of the word, or
+# the next word) is never read for a k: `-I/some/kit` is not -k. -S turns -k off.
 keep=
+skip=
+num=
+first=y
 set -f
 for w in $MAKEFLAGS; do
+  if [ -n "$skip" ]; then skip=; first=; continue; fi
+  if [ -n "$num" ]; then
+    num=
+    case "$w" in (*[!0-9.]*|'') ;; (*) first=; continue ;; esac
+  fi
   case "$w" in
     (--) break ;;            # what follows is command-line variables
-    (--*|*=*) ;;
-    (*k*) keep=y; break ;;
+    (--*|*=*) first=; continue ;;
+    (-*) letters=${w#-} ;;
+    (*) if [ -n "$first" ]; then letters=$w; else first=; continue; fi ;;
   esac
+  first=
+  while [ -n "$letters" ]; do
+    c=${letters%"${letters#?}"}
+    letters=${letters#?}
+    case "$c" in
+      (k) keep=y ;;
+      (S) keep= ;;
+      ([CfIoWEO]) [ -z "$letters" ] && skip=y; letters= ;;   # its argument: the rest, or the next word
+      ([jl]) [ -z "$letters" ] && num=y; letters= ;;         # an optional number, likewise
+    esac
+  done
 done
 set +f
 if [ -n "$keep" ] && [ -n "$GATE_FAILURES" ]; then
