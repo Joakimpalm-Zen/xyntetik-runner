@@ -8,9 +8,11 @@
 //                      "add_generation_prompt":true,
 //                      "request":{<a verbatim OpenAI chat request body>}}, ...],
 //            "tokenize":[{"id":"...", "gguf":"/abs/path.gguf",
-//                         "text":"..."}, ...]}
+//                         "text":"..."}, ...],
+//            "detect":[{"id":"...", "chat_template":"..."}, ...]}
 //   stdout: {"results":[{"id":"...","prompt":"...","error":null} ...],
-//            "tokens":[{"id":"...","ids":[1,2],"error":null} ...]}
+//            "tokens":[{"id":"...","ids":[1,2],"error":null} ...],
+//            "detected":[{"id":"...","template":"gemma4"} ...]}   (with "detect")
 //
 // ---------------------------------------------------------------------------
 // WHY THIS DRIVES handle_chat AND NOT render_messages_with_tools
@@ -501,6 +503,26 @@ static int do_tokenize(jv *jobs, sbuf *out) {
     return 0;
 }
 
+// Which family a chat template selects (R6.147.1.1): template_detect on the
+// template text alone, no vocabulary, as runner reads the GGUF's
+// tokenizer.chat_template. The harness asserts that each pinned reference of a
+// family that is told apart by its text (the gemma4 forms) selects that family.
+static int do_detect(jv *jobs, sbuf *out) {
+    sb_lit(out, "\"detected\":[");
+    for (int i = 0; i < jobs->n; i++) {
+        jv *j = jobs->items[i];
+        if (i) sb_lit(out, ",");
+        sb_lit(out, "{");
+        emit_str(out, "id", jv_str(jv_get(j, "id"), ""));
+        sb_lit(out, ",");
+        emit_str(out, "template",
+                 template_name(template_detect(jv_str(jv_get(j, "chat_template"), ""), NULL)));
+        sb_lit(out, "}");
+    }
+    sb_lit(out, "]");
+    return 0;
+}
+
 int main(void) {
     // Winsock must be started before any socket call; on POSIX this is the
     // no-op the same function already is for runner's own main.
@@ -527,6 +549,12 @@ int main(void) {
         if (rc) return rc;
     } else {
         sb_lit(&out, "\"tokens\":[]");
+    }
+    jv *detect = jv_get(req, "detect");
+    if (detect && detect->type == J_ARR) {
+        sb_lit(&out, ",");
+        int rc = do_detect(detect, &out);
+        if (rc) return rc;
     }
     sb_lit(&out, "}");
 

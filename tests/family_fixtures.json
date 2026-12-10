@@ -75,6 +75,10 @@
       "fixture": "gemma4",
       "reasoning": "channel"
     },
+    "gemma4-bolt": {
+      "fixture": "gemma4",
+      "reasoning": "channel"
+    },
     "granite": {
       "fixture": "plain",
       "reasoning": "none"

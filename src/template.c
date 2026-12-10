@@ -79,7 +79,20 @@ static int mistral_variant(const char *meta_tmpl, tokenizer *tok) {
 // misfire and regress the E-series), and a bare `channel>thought` substring
 // matches the OPEN block both E-series templates emit when thinking. Only the
 // CLOSED construct is unique to the mainline.
+//
+// NVIDIA's Bolt form (R6.147.1.1) is told by the construct that IS its one
+// change: the turn's text is written after the tool responses only when the
+// turn is not a model turn with tool calls,
+// `not (role == 'model' and message.get('tool_calls'))`. Both of the
+// publisher's templates carry it (35b7d064 before the fix of 2026-11-16 and
+// eb6e372b after it, the second also in its has_content), and none of
+// Google's (ae53464b, 0a2c8073) does. The name in its header comment was
+// rejected for the same reason as `Published:` above: a comment says nothing
+// about what the template renders. Any other `<|turn>` template falls to the
+// E-series, the family default.
 static int gemma4_variant(const char *meta_tmpl) {
+    if (strstr(meta_tmpl, "not (role == 'model' and message.get('tool_calls'))"))
+        return TMPL_GEMMA4_BOLT;
     return strstr(meta_tmpl, "<|channel>thought\\n<channel|>")
                ? TMPL_GEMMA4_MAINLINE : TMPL_GEMMA4;
 }
@@ -323,6 +336,9 @@ static const struct { int tmpl; const char *name; bool flag; } TEMPLATE_NAMES[] 
     // places it automatically from the template text; this is the explicit override and the
     // conformance name.
     { TMPL_GEMMA4_MAINLINE, "gemma4-mainline", true },
+    // NVIDIA's form for Nemotron 3.5 Bolt E4B (R6.147.1.1): the E-series with an assistant turn's text before its
+    // tool calls. Detection places it from the template text; this is the override and the conformance name.
+    { TMPL_GEMMA4_BOLT, "gemma4-bolt", true },
     // `mistral` is the v0.3 form. The two others are named for the checkpoints that carry them rather
     // than for their spacing, because that is what an operator has in front of them when they reach
     // for the flag: a GGUF whose card says Nemo-2407, or a v0.1/v0.2 7B. `mistral-nemo` also matches
@@ -788,7 +804,7 @@ static bool name_in(const char *name, const char *const *list) {
 // surface replays by preserve_thinking; the Messages surface reads no effort.
 static bool renderer_honours(int tmpl, int surface, const char *key) {
     static const char *const thinking[] = {
-        "apertus", "apertus15", "chatml-think", "gemma4", "gemma4-mainline", "granite42", "harmony",
+        "apertus", "apertus15", "chatml-think", "gemma4", "gemma4-mainline", "gemma4-bolt", "granite42", "harmony",
         "hermes4", "inkling2", "k2-horizon", "mellum", "mimo", "minicpm5", "minicpmv", "muse",
         "nemotron", "nemotron35", "ornith", "qwen35", "qwen35-nothink", "qwen36",
         "qwen38", "spark", "spark25", NULL };
@@ -1534,6 +1550,17 @@ static const char *g4_calls_end(const char *s) {
         p = last;
     }
     return last;
+}
+
+// Where the calls begin in a gemma4-bolt assistant turn, whose flattened form is
+// the visible text and then the calls (assistant_calls_render): the first
+// `<|tool_call>` the builder wrote, which opens with its mark (text the caller
+// typed carries none). NULL when the turn has no calls.
+static const char *g4_calls_start(const char *s) {
+    static const char OPEN[] = "<|tool_call>";
+    for (const char *p = s; (p = strchr(p, PROMPT_RAW_OPEN)); p++)
+        if (!strncmp(p + 1, OPEN, sizeof(OPEN) - 1)) return p;
+    return NULL;
 }
 
 // `captured_content | trim | length > 0` on the reference's side.
@@ -3740,12 +3767,23 @@ static size_t render_gemma4(int tmpl, const chat_msg *msgs, int n_msgs,
                           !strcmp(prev_non_tool, "assistant");
         if (!merge_prev)
             off = emit(out, cap, off, "<|turn>%s\n", role, NULL);
-        // calls first, then the results they collected, then the text
-        const char *calls_end = g4_calls_end(msgs[i].content);
-        const char *text = calls_end ? calls_end : msgs[i].content;
+        // calls first, then the results they collected, then the text.
+        // gemma4-bolt writes the text BEFORE the calls instead (its
+        // `{%- if role == 'model' and message.get('tool_calls') -%}
+        // {{- captured_content -}}`), and nothing after the results: what
+        // follows them below is then empty, so the close sees no content,
+        // which is the publisher's fix (has_content is false for a model
+        // turn with calls) and leaves the turn open after a tool response.
+        const char *body = msgs[i].content;
+        const char *calls_at = tmpl == TMPL_GEMMA4_BOLT ? g4_calls_start(body)
+                                                        : body;
+        const char *calls_end = calls_at ? g4_calls_end(calls_at) : NULL;
+        const char *text = calls_end ? calls_end : body;
         if (calls_end) {
-            off = emit_n(out, cap, off, msgs[i].content,
-                         (size_t)(calls_end - msgs[i].content));
+            if (calls_at > body)
+                off = emit_n(out, cap, off, body, (size_t)(calls_at - body));
+            off = emit_n(out, cap, off, calls_at,
+                         (size_t)(calls_end - calls_at));
             g4_prev = 1;
         }
         bool tr = false;
@@ -5360,6 +5398,7 @@ size_t render_messages_state_rf(int tmpl, const chat_msg *msgs, int n_msgs,
         return render_granite(tmpl, msgs, n_msgs, add_assistant, thinking, tools, out, cap, st);
     case TMPL_GEMMA4_MAINLINE:
     case TMPL_GEMMA4:
+    case TMPL_GEMMA4_BOLT:
         return render_gemma4(tmpl, msgs, n_msgs, add_assistant, thinking, tools, out, cap, st);
     case TMPL_GEMMA:
         return render_gemma(tmpl, msgs, n_msgs, add_assistant, thinking, tools, out, cap, st);
@@ -6452,8 +6491,9 @@ jv *tool_call_synth(const char *name, const char *args_json, const char *id) {
 // NULL when the family needs none.
 //
 // This is the one place the CALL ordering lives -- gemma4 renders its calls
-// before the visible text, muse emits no visible text at all beside a call, and
-// every other family appends the calls after the text. message_text delegates
+// before the visible text (NVIDIA's gemma4-bolt form after it, as the other
+// families do), muse emits no visible text at all beside a call, and every
+// other family appends the calls after the text. message_text delegates
 // here so the chat path and the typed surfaces cannot drift.
 void assistant_calls_render(int tmpl, const char *text, const jv *calls,
                             sbuf *out, const char **turn_name) {
@@ -6466,7 +6506,8 @@ void assistant_calls_render(int tmpl, const char *text, const jv *calls,
     bool has_text = history_text_visible(text);
     bool muse_calls = (tmpl == TMPL_MUSE || tmpl_mistral_tools(tmpl)) &&
                       calls && calls->type == J_ARR && calls->n > 0;
-    if (is_gemma4(tmpl)) tool_history_render_for(tmpl, calls, has_text, out);
+    bool calls_first = is_gemma4(tmpl) && tmpl != TMPL_GEMMA4_BOLT;
+    if (calls_first) tool_history_render_for(tmpl, calls, has_text, out);
     if (!muse_calls && text) {
         const char *b = text, *e = text + strlen(text);
         if ((tmpl == TMPL_QWEN3_CODER || tmpl == TMPL_NEMOTRON) &&
@@ -6475,7 +6516,7 @@ void assistant_calls_render(int tmpl, const char *text, const jv *calls,
         }
         sb_put(out,b,(size_t)(e-b));
     }
-    if (!is_gemma4(tmpl)) tool_history_render_for(tmpl, calls, has_text, out);
+    if (!calls_first) tool_history_render_for(tmpl, calls, has_text, out);
     if (muse_calls && tmpl == TMPL_MUSE && turn_name) {
         jv *fn = jv_get(calls->items[0], "function");
         *turn_name = jv_str(jv_get(fn, "name"), NULL);

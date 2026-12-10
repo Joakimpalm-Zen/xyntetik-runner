@@ -143,6 +143,26 @@
     "metal": "NOT RUN"
    }
   },
+  "gemma4-bolt": {
+   "artifact": "nemotron-3.5-bolt-e4b-q4_k_m",
+   "tool_protocol": {
+    "status": "NOT RUN",
+    "note": "gemma4-bolt (R6.147.1.1) is held byte for byte to the publisher's template by template-conformance; the tool-protocol gate has not run on this file"
+   },
+   "client_loop": {
+    "status": "NOT RUN"
+   },
+   "sampling_anchor": {
+    "status": "PASS",
+    "preset": "gemma4",
+    "anchor": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16@45cdd367 generation_config.json (temperature 1.0, top_k 64, top_p 0.95: the gemma4 preset's values)"
+   },
+   "backends": {
+    "cpu": "NOT RUN",
+    "cuda": "NOT RUN",
+    "metal": "NOT RUN"
+   }
+  },
   "gemma4": {
    "artifact": "gemma-4-e4b-it-q4_k_m",
    "tool_protocol": {
@@ -1244,7 +1264,8 @@
   "gemma4": {
    "templates": [
     "gemma4",
-    "gemma4-mainline"
+    "gemma4-mainline",
+    "gemma4-bolt"
    ],
    "artifacts": [
     "gemma-4-12b-it-q4_k_m",

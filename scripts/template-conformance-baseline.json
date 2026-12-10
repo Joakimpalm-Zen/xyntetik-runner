@@ -68,6 +68,10 @@
       "source": "gguf:models/e4b-q4km.gguf",
       "sha256": "0a2c8073c878ab1d"
     },
+    "gemma4-bolt": {
+      "source": "hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+      "sha256": "eb6e372b1e1dbdb3"
+    },
     "gemma4-mainline": {
       "source": "gguf:models/gemma-4-12B-it-Q4_K_M.gguf",
       "sha256": "ae53464bf3be2580"

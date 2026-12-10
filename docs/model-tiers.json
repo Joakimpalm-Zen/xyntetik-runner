@@ -402,7 +402,7 @@
         "fp32_reference": "owed",
         "anchor": "Family: gemma-4-E2B bf16 against Google's float32 reference (1.5.0 golden pass). This file (the publisher's replacement of 2026-12-04): publisher tokenizer agreement (0 of 721 corpus strings differ, against the BF16 repository at 45cdd367) and the smoke's chat answer at temperature 0 on each recorded cell, byte-identical across them (one output sha256); the CPU-vs-CUDA check agreed on 9 of 9 prompts, re-made on this file on 2026-12-10 on the linux-x86_64-cuda class (eager routing). No fidelity or cross-engine number.",
         "context": 4096,
-        "limitations": "No vision: the row is the text path only; the repository's vision projector (mmproj) is not read. Runner renders this model with its built-in Gemma 4 template; the publisher's template differs from it for an assistant turn that has both text and a tool call (text before the call, the turn left open after the tool's response), so such histories are rendered Google's way. 6.18 GB of weights page from disk on an 8 GB machine with other applications open; the validation run recorded that state.",
+        "limitations": "No vision: the row is the text path only; the repository's vision projector (mmproj) is not read. 6.18 GB of weights page from disk on an 8 GB machine with other applications open; the validation run recorded that state.",
         "evidence": [
           "docs/compat-reports/1.7.0-2026-10-28-macos-arm64-nemotron-3.5-bolt-e4b-q4_k_m.json",
           "docs/compat-reports/1.7.0-2026-10-29-windows-x86_64-nemotron-3.5-bolt-e4b-q4_k_m.json",
