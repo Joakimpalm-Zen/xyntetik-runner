@@ -5,7 +5,7 @@
 #ifndef RUNNER_SWITCHES_H
 #define RUNNER_SWITCHES_H
 
-static const char *const RUNNER_SWITCHES_READ[225] = {
+static const char *const RUNNER_SWITCHES_READ[226] = {
     "RUNNER_ACT_TRACE",
     "RUNNER_ACT_TRACE_POS",
     "RUNNER_ACT_TRACE_VALUES",
@@ -139,6 +139,7 @@ static const char *const RUNNER_SWITCHES_READ[225] = {
     "RUNNER_MOE_TRACE",
     "RUNNER_MOE_TWIN",
     "RUNNER_MTP_DUMP",
+    "RUNNER_MTP_QSA_REUSE",
     "RUNNER_MV_FUSE",
     "RUNNER_POPULATE",
     "RUNNER_PREFIX_CACHE_MB",
