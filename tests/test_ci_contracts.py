@@ -596,6 +596,14 @@ class HostedT3Skips(unittest.TestCase):
             self.assertIn(path, wf)
         self.assertIn("check-junit.py --no-skips .build/ci/t3.xml", wf)
 
+    def test_t3_runs_the_whole_root_pytest(self):
+        """R6.161.8: the t3 job runs the whole root pytest in its own T3 build, so a T3-only failure in any file is
+        seen on a pull request: tests/test_hostile_records.py's non-hex binary_sha256 case failed on T3 builds only,
+        and no file the job ran held it."""
+        wf = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        job = wf.split("\n  t3:\n", 1)[1].split("\n  # ", 1)[0]
+        self.assertIn("make T3=1 test-python PYTHON=.venv/bin/python PYTEST_WORKERS=auto", job)
+
 
 # The bash on PATH, which is the one the scheduled task runs the nightly
 # with. A bare "bash" is not that on Windows: CreateProcess looks in System32
