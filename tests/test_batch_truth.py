@@ -299,6 +299,30 @@ def _expected_solo_steps(responses):
     return sum(resp["usage"]["completion_tokens"] for resp in responses)
 
 
+def _assert_start_refused(runner_bin, model, extra_args, expected_substrings, env=None):
+    port = _free_port()
+    cmd = [
+        str(runner_bin), "-m", str(model), "--serve",
+        "--port", str(port), "--parallel", "2", "-c", "128", "-t", "2",
+        *extra_args,
+    ]
+    run_env = dict(os.environ)
+    run_env.pop("RUNNER_REQUIRE_BATCH_TRUTH_CUDA", None)
+    run_env.pop("RUNNER_REQUIRE_BATCH_TRUTH_GPU", None)
+    if env:
+        run_env.update(env)
+    proc = subprocess.run(
+        cmd, cwd=ROOT, env=run_env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace",
+        timeout=45,
+    )
+    assert proc.returncode == 1, (proc.returncode, proc.stdout, proc.stderr)
+    assert ", continuous batching" not in proc.stderr, proc.stderr
+    for sub in expected_substrings:
+        assert sub in proc.stderr, f"expected {sub!r} in stderr:\n{proc.stderr}"
+
+
 def _assert_declined(runner_bin, model, extra_args, expected_substrings, env=None,
                      concurrent=True, speculative=False):
     with _run_server(runner_bin, model, extra_args, env=env) as (port, _proc, banner_box):
@@ -446,6 +470,15 @@ def test_gpu_flat_rows_decline_truthfully_and_count_solo_fallbacks(runner_bin, f
     elif case == "ink2":
         model, args, conc, expected = fixtures["ink2"], [], False, ["Inkling 2"]
     elif case == "mtp":
+        if backend == "metal":
+            # Metal binds no device MTP head (gpu_mtp_bound is false), so
+            # model_mtp_ready refuses --mtp at server start before the
+            # scheduler runs (src/server.c).
+            _assert_start_refused(
+                runner_bin, fixtures["mtp"], ["--mtp", "--draft-k", "1"],
+                ["error: --mtp: slot 0 needs the CPU path (rerun with --gpu off)"],
+            )
+            return
         model, args, conc, expected = fixtures["mtp"], ["--mtp", "--draft-k", "1"], False, ["speculative decoding (mtp)"]
         speculative = True
     elif case == "partial_offload":
