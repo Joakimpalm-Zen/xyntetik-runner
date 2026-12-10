@@ -52,6 +52,21 @@ bool        jv_bool(jv *v, bool dflt);
 // True when the member is absent, null, or a string (i.e. usable); false when
 // it is present with some other type. Read the value with jv_str as before.
 bool        jv_str_ok(jv *v);
+// Range-checked JSON number readers (R6.161.18): jv_num() returns a raw double
+// and falls back on missing or non-numeric fields, so casting jv_num() to int
+// or float on untrusted JSON is undefined behaviour when the number lies
+// outside the target type's representable range.
+//
+// jv_int_range: true iff v is a finite J_NUM whole number in [lo, hi] (checked
+// in double before converting to int, immune to -ffast-math via fp_finite_f64).
+// jv_int: the full [INT_MIN, INT_MAX] range.
+// jv_float_range: true iff v is a finite J_NUM in [lo, hi] and within
+// [-FLT_MAX, FLT_MAX], so the float conversion is always defined and finite.
+// jv_float: the full [-FLT_MAX, FLT_MAX] finite float range.
+bool        jv_int_range  (const jv *v, int lo, int hi, int *out);
+bool        jv_int        (const jv *v, int *out);
+bool        jv_float_range(const jv *v, double lo, double hi, float *out);
+bool        jv_float      (const jv *v, float *out);
 
 // escape s (n bytes) as JSON string content (no surrounding quotes);
 // returns bytes written, always NUL-terminates within cap

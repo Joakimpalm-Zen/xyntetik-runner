@@ -1393,15 +1393,12 @@ static bool session_int(sock_t fd, jv *req, const char *key, int lo, int hi,
         send_error_detail(fd, 400, msg, key, "invalid_value");
         return false;
     }
-    // the range first: (long long) of a double outside its range is undefined
-    if (v->type != J_NUM || v->num < lo || v->num > hi ||
-        v->num != (double)(long long)v->num) {
+    if (!jv_int_range(v, lo, hi, out)) {
         char msg[128];
         snprintf(msg, sizeof msg, "%s must be an integer in [%d, %d]", key, lo, hi);
         send_error_detail(fd, 400, msg, key, "invalid_value");
         return false;
     }
-    *out = (int)v->num;
     return true;
 }
 
@@ -1413,13 +1410,12 @@ static bool session_float(sock_t fd, jv *req, const char *key, double lo,
                           double hi, float *out) {
     jv *v = jv_get(req, key);
     if (!v || v->type == J_NULL) return true;
-    if (v->type != J_NUM || !fp_isfinite(v->num) || v->num < lo || v->num > hi) {
+    if (!jv_float_range(v, lo, hi, out)) {
         char msg[128];
         snprintf(msg, sizeof msg, "%s must be a number in [%g, %g]", key, lo, hi);
         send_error_detail(fd, 400, msg, key, "invalid_value");
         return false;
     }
-    *out = (float)v->num;
     return true;
 }
 
@@ -1846,15 +1842,14 @@ static char *prompt_ids_text(slot_t *s, const jv *a, char *why, size_t cap) {
             free(t.s);
             return NULL;
         }
-        if (v->num != (double)(int32_t)v->num || v->num < 0 ||
-            v->num >= s->tok->n_vocab) {
+        int id = 0;
+        if (!jv_int_range(v, 0, s->tok->n_vocab - 1, &id)) {
             snprintf(why, cap, "prompt[%d] is not a token id of this model "
                      "(an integer in 0..%d)", i, s->tok->n_vocab - 1);
             free(t.s);
             return NULL;
         }
         char buf[512];
-        int id = (int)v->num;
         int n = tok_decode(s->tok, id, buf, sizeof buf);
         if (n > 0) sb_put(&t, buf, (size_t)n);
         else if (tok_is_control(s->tok, id) && tok_raw(s->tok, id))
