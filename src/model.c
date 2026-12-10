@@ -1589,6 +1589,292 @@ int model_gpu_batch_rows(uint64_t mvb, uint64_t n_vocab, model_gpu_row *out) {
     return 4;
 }
 
+// R3.82.6 PR-B: driver allocation overhead above raw row bytes (Linux CUDA 595).
+// Large allocations (>= 1 MiB) round up to 2 MiB physical pages; small ones
+// (< 1 MiB, 512 B aligned) pack into 2 MiB sub-allocator pages; plus a 1 MiB
+// per-slot driver metadata reserve. Windows uses this form until measured.
+uint64_t model_gpu_inst_allowance(const model_gpu_row *rows, int n_rows) {
+    if (!rows || n_rows <= 0) return 0;
+    const uint64_t G2M = 2ull << 20;
+    const uint64_t LARGE = 1ull << 20;
+    const uint64_t SMALL_ALIGN = 512ull;
+    const uint64_t SLOT_FIXED = 1ull << 20;
+    uint64_t raw = 0, large_rounded = 0, small_sum = 0;
+    for (int i = 0; i < n_rows; i++) {
+        uint64_t b = rows[i].bytes;
+        raw += b;
+        if (b >= LARGE) {
+            large_rounded += ((b + G2M - 1) / G2M) * G2M;
+        } else if (b > 0) {
+            small_sum += ((b + SMALL_ALIGN - 1) / SMALL_ALIGN) * SMALL_ALIGN;
+        }
+    }
+    uint64_t small_pages = small_sum ? ((small_sum + G2M - 1) / G2M) * G2M : 0;
+    uint64_t total = large_rounded + small_pages + SLOT_FIXED;
+    return total > raw ? total - raw : 0;
+}
+
+uint64_t model_gpu_inst_charge(const model_gpu_inst_shape *S, uint64_t *raw_out,
+                               uint64_t *allow_out) {
+    model_gpu_row r[MGB_COUNT];
+    const int n = model_gpu_inst_rows(S, r);
+    uint64_t raw = 0;
+    for (int i = 0; i < n; i++) raw += r[i].bytes;
+    uint64_t allow = model_gpu_inst_allowance(r, n);
+    if (raw_out) *raw_out = raw;
+    if (allow_out) *allow_out = allow;
+    return raw + allow;
+}
+
+uint64_t model_gpu_batch_charge(uint64_t mvb, uint64_t n_vocab, uint64_t *raw_out,
+                                uint64_t *allow_out) {
+    model_gpu_row b[4];
+    int n = model_gpu_batch_rows(mvb, n_vocab, b);
+    uint64_t raw = 0;
+    for (int i = 0; i < n; i++) raw += b[i].bytes;
+    uint64_t allow = model_gpu_inst_allowance(b, n);
+    if (raw_out) *raw_out = raw;
+    if (allow_out) *allow_out = allow;
+    return raw + allow;
+}
+
+int model_default_spec_batch(void) {
+    int sb = 16;
+    const char *e = getenv("RUNNER_SPEC_BATCH");
+    int v = e && *e ? atoi(e) : 0;
+    if (v >= 1 && v <= 64) sb = v;
+    return sb;
+}
+
+bool model_moe_twin_type_ok(int type) {
+    switch (type) {
+    case T_Q8_0: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_MXFP4: case T_Q4_0:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool model_moe_twin_eligible_plan(const model_t *m, bool host_experts) {
+    if (!m || m->n_expert <= 0 || m->n_expert > 512) return false;
+    bool any_dev = false;
+    for (int l = 0; l < m->n_layer; l++) {
+        const layer_t *ly = &m->layers[l];
+        if (!ly->is_moe) continue;
+        bool on_host = host_experts || (m->moe_host && m->moe_host[l]);
+        if (on_host) continue;
+        any_dev = true;
+        if (ly->moe_split) return false;
+        if (ly->moe_gemma) {
+            if (!ly->ffn_gate_up_exps || !ly->ffn_down_exps ||
+                !model_moe_twin_type_ok(ly->ffn_gate_up_exps->type) ||
+                !model_moe_twin_type_ok(ly->ffn_down_exps->type))
+                return false;
+            continue;
+        }
+        if (!ly->ffn_gate_exps || !ly->ffn_up_exps || !ly->ffn_down_exps ||
+            !model_moe_twin_type_ok(ly->ffn_gate_exps->type) ||
+            !model_moe_twin_type_ok(ly->ffn_up_exps->type) ||
+            !model_moe_twin_type_ok(ly->ffn_down_exps->type))
+            return false;
+    }
+    return any_dev;
+}
+
+bool model_moe_limb_scope_ok(const model_t *m) {
+    if (!m || !m->moe_gemma || m->n_expert <= 0) return false;
+    for (int l = 0; l < m->n_layer; l++) {
+        const layer_t *ly = &m->layers[l];
+        if (ly->n_expert <= 0) continue;
+        if (ly->moe_split || !ly->ffn_gate_up_exps || !ly->ffn_down_exps) return false;
+        if (ly->ffn_gate_up_exps->type != T_Q4_0 || ly->ffn_down_exps->type != T_Q4_0)
+            return false;
+    }
+    return true;
+}
+
+void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64_t n_ctx,
+                          uint64_t n_batch, bool mtp, bool mtp_snap, bool shexp,
+                          bool tc2, bool i8, bool q8x, bool kvg, bool twin, bool limb,
+                          bool moe_hot, bool replay, uint64_t replay_cells,
+                          uint64_t k_bytes, uint64_t v_bytes,
+                          uint64_t kvg_layers, uint64_t kvg_row,
+                          model_gpu_inst_shape *S) {
+    memset(S, 0, sizeof *S);
+    S->mvb = MODEL_GPU_MVB;
+    S->att_cols = 64;
+    S->tc_n = 64;
+    S->attn_splits = 8;
+    S->splitk_partials = 65536;
+    S->kvg_rows = 16;
+    S->kvg_entry = 32;
+    S->win = win;
+    int q_dim = 0, kv_dim = 0, max_hd = 0;
+    for (int l = 0; l < m->n_layer; l++) {
+        if (model_q_dim(m, l)    > q_dim)  q_dim  = model_q_dim(m, l);
+        if (model_kv_dim(m, l)   > kv_dim) kv_dim = model_kv_dim(m, l);
+        if (model_head_dim(m, l) > max_hd) max_hd = model_head_dim(m, l);
+    }
+    int xdim = q_dim > m->n_embd ? q_dim : m->n_embd;
+    int q35_convdim = m->qwen35
+                    ? 2 * m->ssm.state * m->ssm.groups + m->ssm.inner : 0;
+    int q35_mixdim = q35_convdim > 2 * q_dim ? q35_convdim : 2 * q_dim;
+    S->n_layer = (uint64_t)m->n_layer;
+    S->n_embd = (uint64_t)m->n_embd;
+    S->xdim = (uint64_t)xdim;
+    S->q_dim = (uint64_t)q_dim;
+    S->kv_dim = (uint64_t)kv_dim;
+    S->max_hd = (uint64_t)max_hd;
+    S->n_ff = (uint64_t)m->n_ff;
+    S->n_head = (uint64_t)m->n_head;
+    S->n_ctx = n_ctx;
+    S->n_vocab = (uint64_t)m->n_vocab;
+    int sb = m->spec_batch > 0 ? m->spec_batch : model_default_spec_batch();
+    S->logit_rows = (uint64_t)sb;
+    S->n_batch = n_batch;
+    S->k_bytes = k_bytes;
+    S->v_bytes = v_bytes;
+    S->v_shared = model_kv_v_shared(m);
+    if (kvg && kvg_layers >= 1) {
+        S->kvg = true;
+        S->kvg_layers = kvg_layers;
+        S->kvg_row = kvg_row;
+    }
+    S->n_embd_ple = m->n_embd_ple > 0 ? (uint64_t)m->n_embd_ple : 0;
+    if (m->qwen35) {
+        S->qwen35 = true;
+        S->q35_mixdim = (uint64_t)q35_mixdim;
+        S->q35_convdim = (uint64_t)q35_convdim;
+        S->ssm_inner = (uint64_t)m->ssm.inner;
+        S->ssm_v_heads = (uint64_t)m->ssm.v_heads;
+        S->q35_hist = rec_n * (uint64_t)(m->ssm.conv_kernel - 1) * (uint64_t)q35_convdim;
+        S->q35_state = rec_n * (uint64_t)m->ssm.v_heads * (uint64_t)m->ssm.state * (uint64_t)m->ssm.state;
+    }
+    if (mtp) {
+        S->mtp = true;
+        uint64_t streams = m->hyper_conn ? (uint64_t)m->hc_count : 1ull;
+        S->mtp_hcd = streams * (uint64_t)m->n_embd;
+        if (m->qwen35 && mtp_snap) {
+            S->mtp_snap = true;
+            S->snap_rows = (uint64_t)(sb < 8 ? sb : 8);
+        }
+    }
+    if (m->hyper_conn) {
+        S->hyper_conn = true;
+        S->hc_count = (uint64_t)m->hc_count;
+        S->hc_low_rank = (uint64_t)m->hc_low_rank;
+    }
+    if (m->deepseek2) {
+        uint64_t r = (uint64_t)m->mla_kv_lora, rd = (uint64_t)m->rope_dim;
+        uint64_t H = (uint64_t)m->n_head;
+        uint64_t nope = (uint64_t)(m->mla_qk - m->rope_dim), vd = (uint64_t)m->mla_v_dim;
+        uint64_t mid = m->mla_absorb ? H * (uint64_t)m->mla_qk : H * (nope + vd);
+        S->mla = true;
+        S->mla_cols = (r + rd) + r + mid + H * vd;
+    }
+    S->moe_gemma = m->moe_gemma;
+    S->n_ff_exp = (uint64_t)m->n_ff_exp;
+    if (q8x) {
+        int mi = xdim;
+        if (m->n_ff > mi) mi = m->n_ff;
+        if (q35_mixdim > mi) mi = q35_mixdim;
+        if (2 * m->n_embd > mi) mi = 2 * m->n_embd;
+        if (m->ssm.inner > mi) mi = m->ssm.inner;
+        S->q8x = true;
+        S->q8x_cap = (uint64_t)mi;
+    }
+    if (shexp && m->n_ff_shexp > 0) {
+        S->shexp = true;
+        S->n_ff_shexp = (uint64_t)m->n_ff_shexp;
+    }
+    if (tc2) {
+        uint64_t xh = (uint64_t)xdim;
+        if ((uint64_t)m->n_ff > xh) xh = (uint64_t)m->n_ff;
+        if ((uint64_t)q35_mixdim > xh) xh = (uint64_t)q35_mixdim;
+        if (2ull * (uint64_t)m->n_embd > xh) xh = 2ull * (uint64_t)m->n_embd;
+        if ((uint64_t)m->ssm.inner > xh) xh = (uint64_t)m->ssm.inner;
+        if ((uint64_t)m->n_ff_shexp > xh) xh = (uint64_t)m->n_ff_shexp;
+        S->tc2 = true;
+        S->xh_cap = xh;
+        if (i8 && xh % 32 == 0) S->i8 = true;
+    }
+    if (m->granite_hybrid || m->nemotron_h) {
+        uint64_t cd = (uint64_t)(m->ssm.inner + 2 * m->ssm.groups * m->ssm.state);
+        uint64_t dip = (uint64_t)(2 * m->ssm.inner + 2 * m->ssm.groups * m->ssm.state + m->ssm.v_heads);
+        S->mamba = true;
+        S->mamba_dip = dip;
+        S->mamba_cd = cd;
+        S->ssm_inner = (uint64_t)m->ssm.inner;
+        S->mamba_conv = rec_n * (uint64_t)(m->ssm.conv_kernel - 1) * cd;
+        S->mamba_state = rec_n * (uint64_t)m->ssm.inner * (uint64_t)m->ssm.state;
+    }
+    S->attn_gate = m->attn_out_gate && !m->qwen35;
+    if (m->n_expert > 0) {
+        int used_c = m->n_expert_used;
+        if (used_c < 1) used_c = 1;
+        if (used_c > 256) used_c = 256;
+        S->n_expert = (uint64_t)m->n_expert;
+        S->moe_used = (uint64_t)used_c;
+        S->moe_hot = moe_hot;
+        S->replay = replay;
+        S->replay_cells = replay_cells;
+        S->twin = twin;
+        S->limb = limb;
+    }
+}
+
+void model_gpu_shape_print(const char *tag, const model_gpu_inst_shape *S) {
+    uint64_t raw = 0, allow = 0;
+    model_gpu_inst_charge(S, &raw, &allow);
+    fprintf(stderr,
+            "%s: (shape: win=%llu nl=%llu embd=%llu xdim=%llu q=%llu kv=%llu hd=%llu ff=%llu "
+            "nh=%llu ctx=%llu vocab=%llu lrows=%llu batch=%llu kb=%llu vb=%llu vsh=%d "
+            "kvg=%d/%llu/%llu ple=%llu mtp=%d/%llu/%d/%llu hc=%d/%llu/%llu mla=%d/%llu "
+            "mg=%d/%llu q8x=%d/%llu sh=%d/%llu tc2=%d/%llu/%d q35=%d/%llu/%llu mb=%d/%llu/%llu "
+            "ag=%d ne=%llu/%llu hot=%d rep=%d/%llu tw=%d lb=%d raw=%llu allow=%llu)\n",
+            tag,
+            (unsigned long long)S->win, (unsigned long long)S->n_layer,
+            (unsigned long long)S->n_embd, (unsigned long long)S->xdim,
+            (unsigned long long)S->q_dim, (unsigned long long)S->kv_dim,
+            (unsigned long long)S->max_hd, (unsigned long long)S->n_ff,
+            (unsigned long long)S->n_head, (unsigned long long)S->n_ctx,
+            (unsigned long long)S->n_vocab, (unsigned long long)S->logit_rows,
+            (unsigned long long)S->n_batch, (unsigned long long)S->k_bytes,
+            (unsigned long long)S->v_bytes, (int)S->v_shared,
+            (int)S->kvg, (unsigned long long)S->kvg_layers, (unsigned long long)S->kvg_row,
+            (unsigned long long)S->n_embd_ple,
+            (int)S->mtp, (unsigned long long)S->mtp_hcd, (int)S->mtp_snap, (unsigned long long)S->snap_rows,
+            (int)S->hyper_conn, (unsigned long long)S->hc_count, (unsigned long long)S->hc_low_rank,
+            (int)S->mla, (unsigned long long)S->mla_cols,
+            (int)S->moe_gemma, (unsigned long long)S->n_ff_exp,
+            (int)S->q8x, (unsigned long long)S->q8x_cap,
+            (int)S->shexp, (unsigned long long)S->n_ff_shexp,
+            (int)S->tc2, (unsigned long long)S->xh_cap, (int)S->i8,
+            (int)S->qwen35, (unsigned long long)S->q35_hist, (unsigned long long)S->q35_state,
+            (int)S->mamba, (unsigned long long)S->mamba_conv, (unsigned long long)S->mamba_state,
+            (int)S->attn_gate, (unsigned long long)S->n_expert, (unsigned long long)S->moe_used,
+            (int)S->moe_hot, (int)S->replay, (unsigned long long)S->replay_cells,
+            (int)S->twin, (int)S->limb,
+            (unsigned long long)raw, (unsigned long long)allow);
+}
+
+int model_gpu_window_for_shape(const model_gpu_inst_shape *S_min, uint64_t spare,
+                               int instances, int n_batch, int force) {
+    int cap = n_batch < GPU_WINDOW_MAX ? n_batch : GPU_WINDOW_MAX;
+    if (force > 0 && force < cap) cap = force;
+    uint64_t inst = instances > 1 ? (uint64_t)instances : 1;
+    uint64_t base = model_gpu_inst_charge(S_min, NULL, NULL);
+    for (int w = cap / GPU_WINDOW_MIN * GPU_WINDOW_MIN; w > GPU_WINDOW_MIN;
+         w -= GPU_WINDOW_MIN) {
+        model_gpu_inst_shape Sw = *S_min;
+        Sw.win = (uint64_t)w;
+        uint64_t cost = model_gpu_inst_charge(&Sw, NULL, NULL);
+        uint64_t delta = cost > base ? cost - base : 0;
+        if (delta <= spare / inst) return w;
+    }
+    return GPU_WINDOW_MIN;
+}
+
 int model_gpu_window(uint64_t spare, uint64_t per_col, int instances,
                      int n_batch, int force) {
     int cap = n_batch < GPU_WINDOW_MAX ? n_batch : GPU_WINDOW_MAX;
@@ -1789,40 +2075,34 @@ void model_fit_print_geometry(gguf_file *g, const model_fit *f) {
             n_swa, n_swa ? window : 0, (unsigned long long)rec_n);
 }
 
+static void fit_kv_row_pair(uint64_t d, int k, bool v_shared, uint64_t *kr, uint64_t *vr) {
+    if (k == 0) { *kr = d * 2; *vr = v_shared ? 0 : d * 2; }
+    else if (k == 1) { *kr = (d / 32) * 34; *vr = v_shared ? 0 : *kr; }
+    else if (k == 2) { *kr = (d / 32) * 34; *vr = v_shared ? 0 : (d / 16) * 9; }
+    else { *kr = (d / 16) * 9; *vr = v_shared ? 0 : *kr; }
+}
+
 bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
                    uint64_t headroom, int max_layers, bool host_experts) {
     if (f->n_layer <= 0) return false;
-    char key[128];
-    const char *arch = gguf_get_str(g, "general.architecture", "");
-    uint64_t n_embd    = gguf_get_u32(g, AK("embedding_length"), 0);
-    // the scratch width the loader sizes by (bind_hparams' n_ff): the scalar,
-    // else an experts-only file's expert width, else the widest entry of a
-    // per-layer array (a hybrid's typed blocks, a removed FFN); 4 x n_embd
-    // only for a header that declares none. Reading the scalar alone took
-    // that default on Qwen3.6-35B-A3B (no dense width) and on per-layer
-    // arrays: 3.9 MB of window scratch over the loader's (R3.46).
-    uint64_t n_ff = gguf_get_u32(g, AK("feed_forward_length"), 0);
-    if (!n_ff) n_ff = gguf_get_u32(g, AK("expert_feed_forward_length"), 0);
-    if (!n_ff)
-        for (int l = 0; l < f->n_layer; l++) {
-            uint64_t w = gguf_get_u32_idx(g, AK("feed_forward_length"), (uint64_t)l, 0);
-            if (w > n_ff) n_ff = w;
-        }
-    if (!n_ff) n_ff = 4 * n_embd;
+    model_t pm;
+    if (!fit_plan(g, &pm)) return false;
     int rec;
     uint64_t rec_n = fit_rec_layers(g, f->n_layer, &rec);
-    uint64_t ssm_conv   = gguf_get_u32(g, AK("ssm.conv_kernel"), 0);
-    uint64_t ssm_inner  = gguf_get_u32(g, AK("ssm.inner_size"), 0);
-    uint64_t ssm_state  = gguf_get_u32(g, AK("ssm.state_size"), 0);
-    uint64_t ssm_groups = gguf_get_u32(g, AK("ssm.group_count"), 0);
-    uint64_t ssm_heads  = gguf_get_u32(g, AK("ssm.time_step_rank"), 0);
     fit_geom geo;
     const int blocks = f->n_layer + f->n_mtp;   // the trunk, then the declared NextN/MTP blocks
-    if (!fit_geometry(g, blocks, f->mtp, &geo, NULL, 0)) return false;
-    uint64_t n_head = geo.n_head, head_dim = geo.head_dim_max;
+    if (!fit_geometry(g, blocks, f->mtp, &geo, NULL, 0)) {
+        model_free_weights(&pm);
+        return false;
+    }
     uint64_t *lb = calloc((size_t)blocks, sizeof(uint64_t));
     uint64_t *cost = calloc((size_t)blocks, sizeof(uint64_t));
-    if (!lb || !cost) { free(lb); free(cost); free(geo.kv_dim); return false; }
+    uint64_t *c_inst = calloc((size_t)(f->n_layer + 1), sizeof(uint64_t));
+    if (!lb || !cost || !c_inst) {
+        free(lb); free(cost); free(c_inst); free(geo.kv_dim);
+        model_free_weights(&pm);
+        return false;
+    }
     uint64_t tables = 0;
     for (int l = 0; l < blocks; l++) {
         gpu_layer_charge c = model_cuda_layer_charge(g, l, host_experts);
@@ -1841,47 +2121,75 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
         } else if (!strcmp(t->name, "output.weight"))
             out = t->nbytes;
     }
-    // tied embeddings: the loader's output IS token_embd. The table is not
-    // charged otherwise (cuda.c shared_plan_budget): the forward stages its
-    // rows from the host, so the device holds it only as a full split's head
     if (!out) out = tok;
-    const uint64_t full_extra = out;
-    uint64_t q_dim = n_head * head_dim, kv_dim = geo.kv_dim_max;
-    uint64_t xdim = q_dim > n_embd ? q_dim : n_embd;
-    gpu_act_cost ac = model_gpu_act_cost(n_embd, xdim, q_dim, kv_dim, n_ff, n_head,
-                                         (uint64_t)f->n_ctx, n_vocab);
-    // the plan's charge at the narrowest window; a wider one is paid from
-    // what the split leaves spare and moves no layer, so the counts below
-    // are the loader's whatever window it then picks
-    uint64_t act = ac.fixed + GPU_WINDOW_MIN * ac.per_col +
-                   model_gpu_recurrent_cost(rec, rec_n, ssm_conv, ssm_inner,
-                                            ssm_state, ssm_groups, ssm_heads, q_dim);
+    if (!pm.n_vocab) pm.n_vocab = (int)n_vocab;
+    // R3.82.6 PR-B: read the route switches from the backend's own authoritative
+    // readers (no duplicate getenv); without a queried card, assume CC >= 8.0 for TC2.
+    bool tc2_f = false, tc2_off = false, sm80 = true, i8_on = false;
+    bool q8x_on = false, kvg_on = true, eager = false;
+    int limb_req = -1;
+    gpu_cuda_plan_switches(&tc2_f, &tc2_off, &sm80, &i8_on, &q8x_on, &kvg_on, &eager, &limb_req);
+    bool cc8 = (f->gpu_cc_major == 0) || (f->gpu_cc_major >= 8);
+    f->gpu_tc2_assumed = (f->gpu_cc_major == 0);
+    bool tc2_on = tc2_f || (!tc2_off && sm80 && cc8);
+    bool twin_on = pm.n_expert > 0 && !host_experts && !eager &&
+                   model_moe_twin_eligible_plan(&pm, host_experts);
+    bool limb_scope = model_moe_limb_scope_ok(&pm) && !eager;
+    bool limb_partial = (limb_req == 1) && limb_scope;
+    bool limb_full = (limb_req != 0) && limb_scope && (limb_req == 1 || !host_experts);
+    bool shexp_on = pm.n_ff_shexp > 0 && pm.n_expert > 0 && !host_experts;
+    bool replay_on = false;
+    uint64_t replay_cells = 0;
+    if (pm.n_expert > 0 && model_moe_replay_on()) {
+        int np = 0;
+        int *tab = model_moe_replay_table(pm.n_layer, pm.n_expert_used, &np);
+        if (tab) {
+            replay_on = true;
+            replay_cells = (uint64_t)np * (uint64_t)pm.n_layer * (uint64_t)pm.n_expert_used;
+            free(tab);
+        }
+    }
+    int batch = f->n_batch > 0 ? f->n_batch : 64;
+    if (batch > f->n_ctx) batch = f->n_ctx;
     const uint64_t slots = f->n_seq > 1 ? (uint64_t)f->n_seq : 1;
+    uint64_t batch_c = slots > 1 ? model_gpu_batch_charge(MODEL_GPU_MVB, n_vocab, NULL, NULL) : 0;
+    model_gpu_inst_shape S0;
+    model_gpu_base_shape(&pm, rec_n, GPU_WINDOW_MIN, (uint64_t)f->n_ctx, (uint64_t)batch,
+                         false, false, shexp_on, tc2_on, i8_on, q8x_on,
+                         false, twin_on, limb_partial, false, replay_on, replay_cells,
+                         0, 0, 0, 0, &S0);
+    uint64_t raw0 = 0, allow0 = 0;
+    uint64_t C0 = model_gpu_inst_charge(&S0, &raw0, &allow0);
     f->gpu = true;
     f->gpu_budget = budget;
-    f->gpu_fixed = act * slots + headroom;
+    f->gpu_batch_charge = batch_c;
+    f->gpu_inst_raw = raw0;
+    f->gpu_inst_allow = allow0;
+    f->gpu_fixed = C0 * slots + batch_c + headroom;
     cuda_charge_add(&f->gpu_fixed, tables);
     const uint64_t per_tok[4] = { f->kv_f16_per_tok, f->kv_q8_per_tok,
                                   f->kv_k8v4_per_tok, f->kv_fp4_per_tok };
-    // R3.45: a block --mtp binds rides with the plan's fixed charge, its
-    // tensors and its KV rows (cuda.c shared_plan_budget); unbound, it is in
-    // no layer and costs the device nothing
+    // R3.45: a block --mtp binds rides with a full split: its tensors (plus
+    // MTP projections), its KV rows, and its device buffers.
     uint64_t mtp_w = 0;
-    for (int l = f->n_layer; f->mtp && l < blocks; l++) mtp_w += lb[l];
-    // R3.50: the sliding layers and the rows a ring gives them (window plus
-    // the prompt batch, model_kv_ring_rows), so the split below charges what
-    // a load allocates rather than the flat cache
+    if (f->mtp) {
+        for (int l = f->n_layer; l < blocks; l++) mtp_w += lb[l];
+        if (pm.mtp_eh_proj) mtp_w += pm.mtp_eh_proj->nbytes;
+        if (pm.mtp_head && pm.mtp_head != pm.output) mtp_w += pm.mtp_head->nbytes;
+        if (pm.mtp_hc_head_down) mtp_w += pm.mtp_hc_head_down->nbytes;
+        if (pm.mtp_hc_head_up) mtp_w += pm.mtp_hc_head_up->nbytes;
+    }
     bool *is_swa = calloc((size_t)f->n_layer, sizeof(bool));
-    if (!is_swa) { free(lb); free(cost); free(geo.kv_dim); return false; }
+    if (!is_swa) {
+        free(lb); free(cost); free(c_inst); free(geo.kv_dim);
+        model_free_weights(&pm);
+        return false;
+    }
     int window = fit_swa_layers(g, f->n_layer, is_swa);
-    int batch = f->n_batch > 0 ? f->n_batch : 64;
-    if (batch > f->n_ctx) batch = f->n_ctx;
     int rows = window > 0 ? model_kv_ring_rows(window, batch, f->n_ctx) : f->n_ctx;
     f->n_swa_layers = 0;
     for (int l = 0; window > 0 && l < f->n_layer; l++) f->n_swa_layers += is_swa[l];
     f->kv_ring_rows = rows < f->n_ctx ? rows : 0;
-    // the loader's weight estimate (model_cuda_weight_estimate): the mapped
-    // file less the row-gathered table that never leaves the host
     const uint64_t weights_est = f->weights > f->gathered ? f->weights - f->gathered : f->weights;
     for (int k = 0; k < 4; k++) {
         f->gpu_layers[k] = -1;
@@ -1897,37 +2205,89 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
         bool ring = f->kv_ring_rows > 0 &&
                     fit_kv_ring_on(f->kv_ring_mode, weights_est, flat_kv, ring_kv, budget, headroom);
         f->kv_ring[k] = ring;
+        // Per-prefix instance charges C[0..n_layer] directly from the table,
+        // so KV, KV gather, and driver allowance telescope to the exact byte.
+        uint64_t k_acc = 0, v_acc = 0, kvg_acc = 0;
+        c_inst[0] = C0;
+        for (int l = 0; l < f->n_layer; l++) {
+            uint64_t kr = 0, vr = 0, gkr = 0, gvr = 0;
+            fit_kv_row_pair(geo.kv_dim[l], k, geo.v_shared, &kr, &vr);
+            uint64_t lrows = (uint64_t)(ring && is_swa[l] ? rows : f->n_ctx);
+            k_acc += kr * lrows;
+            v_acc += vr * lrows;
+            fit_kv_row_pair((uint64_t)model_kv_dim(&pm, l), k, geo.v_shared, &gkr, &gvr);
+            kvg_acc += gkr + gvr;
+            model_gpu_inst_shape Sl;
+            model_gpu_base_shape(&pm, rec_n, GPU_WINDOW_MIN, (uint64_t)f->n_ctx, (uint64_t)batch,
+                                 false, false, shexp_on, tc2_on, i8_on, q8x_on,
+                                 kvg_on, twin_on, limb_partial, false, replay_on, replay_cells,
+                                 k_acc, v_acc, (uint64_t)(l + 1), kvg_acc, &Sl);
+            c_inst[l + 1] = model_gpu_inst_charge(&Sl, NULL, NULL);
+        }
+        // Full-split candidate shape: includes limb (when full offload takes it)
+        // and any bound MTP block's KV rows and scratch.
+        uint64_t mtp_k = 0, mtp_v = 0;
+        for (int l = f->n_layer; f->mtp && l < blocks; l++) {
+            uint64_t kr = 0, vr = 0;
+            fit_kv_row_pair(geo.kv_dim[l], k, geo.v_shared, &kr, &vr);
+            mtp_k += kr * (uint64_t)f->n_ctx;
+            mtp_v += vr * (uint64_t)f->n_ctx;
+        }
+        model_gpu_inst_shape Sfull;
+        model_gpu_base_shape(&pm, rec_n, GPU_WINDOW_MIN, (uint64_t)f->n_ctx, (uint64_t)batch,
+                             f->mtp, f->mtp && pm.qwen35, shexp_on, tc2_on, i8_on, q8x_on,
+                             kvg_on, twin_on, limb_full, false, replay_on, replay_cells,
+                             k_acc + mtp_k, v_acc + mtp_v, (uint64_t)f->n_layer, kvg_acc, &Sfull);
+        uint64_t raw_full = 0, allow_full = 0;
+        uint64_t C_full = model_gpu_inst_charge(&Sfull, &raw_full, &allow_full);
+        uint64_t full_extra = out + mtp_w +
+                              (C_full > c_inst[f->n_layer] ? (C_full - c_inst[f->n_layer]) * slots : 0);
+
         int G = 0;
-        uint64_t mtp_kv = 0;
-        for (int l = f->n_layer; f->mtp && l < blocks; l++)
-            mtp_kv += fit_kv_row(geo.kv_dim[l], k, geo.v_shared) * (uint64_t)f->n_ctx * slots;
-        uint64_t used = f->gpu_fixed + mtp_w + mtp_kv, dev_w = 0;
+        uint64_t used = f->gpu_fixed, dev_w = 0;
+        bool is_full = false;
         if (used <= budget) {
-            // each layer pays its own KV rows (fit_geometry), not an average;
-            // a sliding layer under the ring pays only the ring's rows
-            for (int l = 0; l < f->n_layer; l++)
-                cost[l] = lb[l] + fit_kv_row(geo.kv_dim[l], k, geo.v_shared) *
-                                  (uint64_t)(ring && is_swa[l] ? rows : f->n_ctx) * slots;
+            for (int l = 0; l < f->n_layer; l++) {
+                uint64_t idelta = c_inst[l + 1] > c_inst[l] ? c_inst[l + 1] - c_inst[l] : 0;
+                cost[l] = lb[l] + idelta * slots;
+            }
             G = gpu_plan_prefix(cost, f->n_layer, max_layers, budget, &used);
             for (int l = 0; l < G; l++) dev_w += lb[l];
-            // The loader's full-split test: the output head, once (a tied
-            // head is the embedding table, which nothing else charges). It
-            // used to add the embedding on top of a fixed charge that held it
-            // already (charged twice; RTX 3070, granite-4.2-8b, --kv q8 at
-            // 16k: 39 of 40); mirrored either way, because this must predict
-            // the split the loader makes.
             bool gave_back;
             if (gpu_plan_full_split(&G, f->n_layer, &used, cost, full_extra, budget,
                                     &gave_back)) {
-                used += full_extra; dev_w += full_extra + mtp_w;   // the bound block uploads with a full split
+                is_full = true;
+                used += full_extra; dev_w += out + mtp_w;
             } else if (gave_back) {
-                dev_w -= lb[G];   // its cost has left `used` already
+                dev_w -= lb[G];
             }
         } else {
             used = 0; dev_w = 0;   // not even the fixed charge fits: all CPU
         }
-        // The gathered table stays on the host at every split, but does not
-        // become a full resident allocation merely because a GPU is present.
+        if (k == 0) {
+            if (is_full) {
+                f->gpu_inst_raw = raw_full;
+                f->gpu_inst_allow = allow_full;
+                if (getenv("RUNNER_DEBUG_VRAM")) model_gpu_shape_print("fit", &Sfull);
+            } else {
+                uint64_t kg = 0, vg = 0, kvgg = 0;
+                for (int l = 0; l < G; l++) {
+                    uint64_t kr = 0, vr = 0, gkr = 0, gvr = 0;
+                    fit_kv_row_pair(geo.kv_dim[l], k, geo.v_shared, &kr, &vr);
+                    uint64_t lrows = (uint64_t)(ring && is_swa[l] ? rows : f->n_ctx);
+                    kg += kr * lrows; vg += vr * lrows;
+                    fit_kv_row_pair((uint64_t)model_kv_dim(&pm, l), k, geo.v_shared, &gkr, &gvr);
+                    kvgg += gkr + gvr;
+                }
+                model_gpu_inst_shape Schosen;
+                model_gpu_base_shape(&pm, rec_n, GPU_WINDOW_MIN, (uint64_t)f->n_ctx, (uint64_t)batch,
+                                     false, false, shexp_on, tc2_on, i8_on, q8x_on,
+                                     kvg_on && G >= 1, twin_on, limb_partial, false, replay_on, replay_cells,
+                                     kg, vg, (uint64_t)G, kvgg, &Schosen);
+                model_gpu_inst_charge(&Schosen, &f->gpu_inst_raw, &f->gpu_inst_allow);
+                if (getenv("RUNNER_DEBUG_VRAM")) model_gpu_shape_print("fit", &Schosen);
+            }
+        }
         uint64_t resident = f->weights - f->gathered;
         uint64_t host_w = resident > dev_w ? resident - dev_w : 0;
         if (f->sparse && resident)   // the routed banks are touched sparsely
@@ -1935,13 +2295,14 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
         f->gpu_layers[k] = G;
         f->gpu_used[k] = used;
         f->gpu_weights[k] = dev_w;
-        // the host's cache is the same layout: ringed sliding layers there too
         f->host_need[k] = host_w + (ring ? ring_kv : per_tok[k] * (uint64_t)f->n_ctx * slots);
     }
     free(is_swa);
     free(lb);
     free(cost);
+    free(c_inst);
     free(geo.kv_dim);
+    model_free_weights(&pm);
     return true;
 }
 

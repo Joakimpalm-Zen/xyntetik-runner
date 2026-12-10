@@ -2048,13 +2048,19 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     host_experts = host_default || (mp->cpu_moe && mp->cpu_moe_layers == CPU_MOE_ALL);
 #endif
     if (mp->gpu_mode != GPU_OFF && !cpu_why && (gpu_seen = gpu_available(gname, sizeof gname)) &&
-        gpu_offload_budget(mp->reserve_vram_pct, &gbudget, &gheadroom))
+        gpu_offload_budget(mp->reserve_vram_pct, &gbudget, &gheadroom)) {
+        const char *cc = gpu_compute_capability();
+        if (cc && *cc) f.gpu_cc_major = atoi(cc);
         model_fit_gpu(&g, &f, gbudget, gheadroom, mp->gpu_layers_override, host_experts);
+    }
     if (getenv("RUNNER_DEBUG_VRAM")) model_fit_print_geometry(&g, &f);
     // the loader's own line has the same two figures (cuda.c, gpu-split)
     if (f.gpu && getenv("RUNNER_DEBUG_VRAM")) {
         fprintf(stderr, "fit: (bytes: fixed %llu, headroom %llu)\n",
                 (unsigned long long)f.gpu_fixed, (unsigned long long)gheadroom);
+        fprintf(stderr, "fit: (bytes: instance_raw %llu, allowance %llu, batch %llu)\n",
+                (unsigned long long)f.gpu_inst_raw, (unsigned long long)f.gpu_inst_allow,
+                (unsigned long long)f.gpu_batch_charge);
         // the split's own figures, beside the loader's gpu-split line
         fprintf(stderr, "fit: (bytes: used %llu, weights %llu, layers %d)\n",
                 (unsigned long long)f.gpu_used[0], (unsigned long long)f.gpu_weights[0],
@@ -2132,7 +2138,8 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
         fit_gib(gb, sizeof gb, f.gpu_budget);
         fit_gib(fx, sizeof fx, f.gpu_fixed);
         printf("  gpu           %s, offload budget %s right now (%s of it for "
-               "scratch and headroom)\n", gname, gb, fx);
+               "scratch, driver allowance and headroom%s)\n", gname, gb, fx,
+               f.gpu_tc2_assumed ? "; TC2 assumed" : "");
         printf("  split        ");
         for (int k = 0, first = 1; k < 4; k++) {
             if (f.gpu_layers[k] < 0) continue;

@@ -3814,8 +3814,14 @@ all at contexts of 8,192 tokens or more, and none by a shorter context alone. Th
 The answer is "right now": a server already holding the GPU or the RAM is
 counted against the budget, so ask before starting one. `-c N` sizes the KV estimate for the context you
 actually intend to run, and `--parallel N` for that many server slots: the
-weights are counted once, a KV cache (and, on a discrete GPU, the device
-scratch) once per slot, which is how the server's load bills them. On a
+weights are counted once, a KV cache (and, on a discrete GPU, the per-instance
+device buffers) once per slot, which is how the server's load bills them. On a
+CUDA GPU the per-instance charge is summed from the same buffer table the loader
+allocates (activations, attention and MoE staging, recurrent state, TC2/Q8X
+scratch, per-layer KV and KV gather, and `moe-limb` scratch on full-offload
+candidates that take it) plus a driver allocation-rounding allowance (fitted on
+Linux; Windows uses the same form until measured), and when `--parallel` is
+greater than 1 the shared decode microbatch buffers are charged once. On a
 discrete GPU the RAM figure includes the whole KV cache, offloaded layers too,
 because the host keeps the authoritative copy of every layer's cache. When the
 weights and that flat cache do not fit the budget, a load gives sliding-window

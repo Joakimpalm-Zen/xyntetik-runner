@@ -1883,6 +1883,14 @@ typedef struct {
     // why a CUDA load runs the file on the CPU for an odd attention head
     // width, or "" (model_gpu_odd_head_why over the plan, R6.68.112)
     char     head_why[200];
+    // R3.82.6 PR-B: device capability input (0 = no card queried, assumes
+    // compute capability >= 8.0 for TC2) and per-instance table charge + driver
+    // overhead allowance + gate-batch charge (--parallel > 1).
+    int      gpu_cc_major;
+    bool     gpu_tc2_assumed;
+    uint64_t gpu_inst_raw;
+    uint64_t gpu_inst_allow;
+    uint64_t gpu_batch_charge;
 } model_fit;
 
 enum { FIT_KV_F16 = 0, FIT_KV_Q8, FIT_KV_K8V4, FIT_KV_FP4 };
@@ -2013,9 +2021,38 @@ typedef struct {
 // The rows, in allocation order, into out[MGB_COUNT]; returns how many.
 int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out);
 uint64_t model_gpu_inst_bytes(const model_gpu_inst_shape *S);
+// R3.82.6 PR-B: driver allocation overhead above raw row bytes (granule
+// rounding + per-slot driver page-table overhead, fitted on Linux CUDA 595;
+// Windows uses the Linux form until measured).
+uint64_t model_gpu_inst_allowance(const model_gpu_row *rows, int n_rows);
+// Total per-instance device charge (raw table sum + driver allowance).
+uint64_t model_gpu_inst_charge(const model_gpu_inst_shape *S, uint64_t *raw_out,
+                               uint64_t *allow_out);
 // The gate batch's rows: MVB logit rows and positions, and the KV row offsets.
 int model_gpu_batch_rows(uint64_t mvb, uint64_t n_vocab, model_gpu_row *out);
+uint64_t model_gpu_batch_charge(uint64_t mvb, uint64_t n_vocab, uint64_t *raw_out,
+                                uint64_t *allow_out);
 const char *model_gpu_buf_name(model_gpu_buf id);
+// R3.82.6 PR-B: one base-shape builder shared by --info fit (model_fit_gpu),
+// the CUDA split/window planner, and cuda_instance_shape.
+int  model_default_spec_batch(void);
+bool model_moe_twin_type_ok(int type);
+bool model_moe_twin_eligible_plan(const model_t *m, bool host_experts);
+bool model_moe_limb_scope_ok(const model_t *m);
+void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64_t n_ctx,
+                          uint64_t n_batch, bool mtp, bool mtp_snap, bool shexp,
+                          bool tc2, bool i8, bool q8x, bool kvg, bool twin, bool limb,
+                          bool moe_hot, bool replay, uint64_t replay_cells,
+                          uint64_t k_bytes, uint64_t v_bytes,
+                          uint64_t kvg_layers, uint64_t kvg_row,
+                          model_gpu_inst_shape *S);
+void model_gpu_shape_print(const char *tag, const model_gpu_inst_shape *S);
+// Table-driven prompt window: widest multiple of GPU_WINDOW_MIN up to
+// min(n_batch, GPU_WINDOW_MAX) (and <= force when positive) whose full-table
+// charge delta over S_min (including driver allowance) for `instances` slots
+// fits inside `spare`.
+int model_gpu_window_for_shape(const model_gpu_inst_shape *S_min, uint64_t spare,
+                               int instances, int n_batch, int force);
 // Why a family runs on the CPU though a GPU is present (LayerNorm, lfm2,
 // grouped norms, flint, deepseek2 off CUDA), or NULL: the loader's decline
 // and --fit's answer for the same file.

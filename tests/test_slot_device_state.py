@@ -27,6 +27,7 @@ refused: these cases need a CUDA device and run in the CUDA gate.
 import json
 import os
 import pathlib
+import re
 import socket
 import subprocess
 import sys
@@ -212,3 +213,76 @@ def test_slots_without_an_identity_on_one_placement_serve(cuda_runner, moe_model
     status, err = _served(cuda_runner, moe_model, parallel=2, extra=("--cpu-moe", "auto"), env_extra=NO_ID)
     assert status == 200
     assert "error: slot" not in err, err[-4000:]
+
+
+# R3.82.6 PR-B: per-slot driver take vs plan charge across shapes (dense, MoE,
+# and partial-split) at --parallel 4. One-sided first: driver take <= charge +
+# epsilon, and charge is not above driver take by more than a stated bound.
+_AFTER_INST_RE = re.compile(r"vram: after instance buffers\s+free [0-9.]+ GB \((\d+) bytes\)")
+_CHARGE_RE = re.compile(
+    r"gpu-split: prompt window \d+ columns \([^)]*?; instance ([0-9.]+) MB \+ ([0-9.]+) MB driver allowance\)"
+)
+
+
+@pytest.mark.parametrize("shape_id,extra", [
+    ("dense-full", ()),
+    ("moe-full", ()),
+    ("dense-partial", ("--gpu-layers", "1")),
+])
+def test_per_slot_charge_holds_driver_take_across_shapes(cuda_runner, model, moe_model, shape_id, extra):
+    mpath = moe_model if shape_id == "moe-full" else model
+    status, err = _served(cuda_runner, mpath, parallel=4, extra=extra,
+                          env_extra={"RUNNER_DEBUG_VRAM": "1"})
+    assert status == 200
+    cm = _CHARGE_RE.search(err)
+    assert cm, f"{shape_id}: missing instance charge/allowance line:\n{err[-3000:]}"
+    charge_b = (float(cm.group(1)) + float(cm.group(2))) * 1e6
+    frees = [int(m.group(1)) for m in _AFTER_INST_RE.finditer(err)]
+    assert len(frees) == 4, f"{shape_id}: expected 4 slot probes, got {len(frees)}:\n{err[-3000:]}"
+    # Slots 1..3 share the resident weights, so free[i-1] - free[i] is one slot's
+    # pure driver allocation take. One-sided first (epsilon = 4 MiB for driver
+    # pool granularity noise), plus upper bound (16 MiB) against bloated charges.
+    eps_b = 4 * 1024 * 1024
+    max_over_b = 16 * 1024 * 1024
+    for i in range(1, len(frees)):
+        take_b = frees[i - 1] - frees[i]
+        assert take_b <= charge_b + eps_b, (
+            f"{shape_id} slot {i}: driver take {take_b/1e6:.2f} MB exceeded charge "
+            f"{charge_b/1e6:.2f} MB + {eps_b/1e6:.2f} MB"
+        )
+        assert charge_b - take_b <= max_over_b, (
+            f"{shape_id} slot {i}: charge {charge_b/1e6:.2f} MB exceeded driver take "
+            f"{take_b/1e6:.2f} MB by more than {max_over_b/1e6:.2f} MB"
+        )
+
+
+def test_lazy_lora_oom_refuses_load(cuda_runner, model, tmp_path):
+    """R3.82.6 PR-B: a LoRA VRAM allocation failure refuses the load loudly (never serves unadapted)."""
+    prefix = tmp_path / "ltest"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", str(model), str(prefix)],
+                   check=True, cwd=ROOT, stdout=subprocess.DEVNULL)
+    adapter = tmp_path / "ltest.adapter.gguf"
+    env = {**os.environ, "RUNNER_TEST_GPU_LORA_OOM": "1"}
+    p = subprocess.run([cuda_runner, "-m", str(model), "--lora", str(adapter),
+                        "-p", "hi", "-n", "1", "--temp", "0", "-t", "2"],
+                       cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+    assert p.returncode != 0, p.stderr[-2000:]
+    assert "cannot place the adapter in VRAM" in p.stderr, p.stderr[-2000:]
+
+
+def test_lazy_mamba_snap_oom_refolds_same_route(cuda_runner, tmp_path):
+    """R3.82.6 PR-B: a Mamba verify-checkpoint allocation failure logs and re-folds on the same CUDA route."""
+    stem = tmp_path / "mh"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-hybrid.py", str(stem), "--dense"],
+                   check=True, cwd=ROOT, stdout=subprocess.DEVNULL)
+    mpath = tmp_path / "mh.gguf"
+    base_cmd = [cuda_runner, "-m", str(mpath), "--draft", str(mpath),
+                "-p", "the quick brown fox", "-n", "16", "--temp", "0", "-c", "128", "-t", "2"]
+    p_ok = subprocess.run(base_cmd, cwd=ROOT, capture_output=True, text=True, timeout=120)
+    assert p_ok.returncode == 0 and "CUDA backend on" in p_ok.stderr, p_ok.stderr[-2000:]
+    env = {**os.environ, "RUNNER_TEST_GPU_MAMBA_SNAP_OOM": "1"}
+    p_oom = subprocess.run(base_cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+    assert p_oom.returncode == 0, p_oom.stderr[-2000:]
+    assert "no room for the verify checkpoints" in p_oom.stderr, p_oom.stderr[-2000:]
+    assert "re-folds its kept rows" in p_oom.stderr, p_oom.stderr[-2000:]
+    assert p_oom.stdout == p_ok.stdout
