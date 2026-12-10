@@ -1487,6 +1487,50 @@ class PmathOneCopyContract(unittest.TestCase):
             )
 
 
+class RootBinariesRelinkOnAConfigurationSwitch(unittest.TestCase):
+    """R6.161.7: every test binary a rule compiles and links into the repository root (`$(CC) ... -o $@`)
+    is in ROOT_TEST_BINS, the list that depends on the configuration stamp. One left out keeps a binary
+    from another configuration after a switch of T3, PORTABLE_MATH, STRICT, CC or CFLAGS: make calls it
+    up to date, and a gate runs the wrong build. test-makefile-sane checks the relink itself."""
+
+    RULE = re.compile(r"^((?:\$\([A-Z0-9_]+\)|[A-Za-z][\w.+-]*)(?:\s+(?:\$\([A-Z0-9_]+\)|[A-Za-z][\w.+-]*))*)\s*:(?![=:])")
+
+    def _linked_rule_targets(self, lines):
+        out, i = [], 0
+        while i < len(lines):
+            m = self.RULE.match(lines[i])
+            if not m:
+                i += 1
+                continue
+            j = i + 1
+            while lines[j - 1].endswith("\\"):
+                j += 1
+            recipe = []
+            while j < len(lines) and (lines[j].startswith("\t") or not lines[j].strip()):
+                if lines[j].startswith("\t"):
+                    recipe.append(lines[j])
+                j += 1
+            body = "\n".join(recipe)
+            if re.search(r"\$\((CC|CXX|NVCC)\)", body) and re.search(r'-o "?\$@', body):
+                out += m.group(1).split()
+            i = j
+        return out
+
+    def test_every_root_link_rule_is_in_root_test_bins(self):
+        make = (ROOT / "Makefile").read_text(encoding="utf-8")
+        listed_src = make.split("\nROOT_TEST_BINS = ", 1)[1]
+        listed = set()
+        for line in listed_src.splitlines():
+            listed.update(line.replace("\\", " ").split())
+            if not line.rstrip().endswith("\\"):
+                break
+        # object-directory targets (*_OBJ, and those expanding under $(OBJDIR)) are keyed by configuration
+        linked = {t for t in self._linked_rule_targets(make.splitlines()) if not t.endswith("_OBJ)")}
+        self.assertGreaterEqual(len(linked), 150, "the link rules were not found")
+        self.assertEqual(sorted(linked - listed), [], "root link rules missing from ROOT_TEST_BINS")
+        self.assertIn("$(foreach b,$(ROOT_TEST_BINS),$(if $(findstring /,$(b)),,$(b))): $(CONFIG_STAMP) $(CONFIG_SWITCH)", make)
+
+
 class BuildStamp(unittest.TestCase):
     """R6.67: a binary states the commit it was built from. The stamp was
     given to provenance.o alone, so the binaries made from $(SRC) in one
