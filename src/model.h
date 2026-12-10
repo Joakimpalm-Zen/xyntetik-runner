@@ -1019,9 +1019,10 @@ static inline bool model_kv_ring_resumes(const model_t *m, int keep) {
 float  model_scale_inv_sqrt(int width);
 // R8.34: MLA's scale mscale^2 / sqrt(qk), as a strict build computes it
 float  model_scale_mla(float mscale, int qk);
-static inline float model_attn_scale(const model_t *m, int l) {
-    return m->attn_scale > 0 ? m->attn_scale : model_scale_inv_sqrt(model_head_dim(m, l));
-}
+// Layer l's attention scale: the model's own, or 1 / sqrt(its head width) as above. Defined in model.c beside the
+// two helpers, not inline here: an inline in this header must not need a symbol that only some includers link
+// (tests/test_metal_ownership.m compiles metal.m without model.c), and the scale's one strict copy stays in model.c.
+float  model_attn_scale(const model_t *m, int l);
 // bytes per cached KV row / per layer start, honoring the storage format.
 // q8_0 packs each 32 values into a 34-byte block; kv_dim is always a
 // multiple of 32 when kv_q8 is enabled (checked at load)

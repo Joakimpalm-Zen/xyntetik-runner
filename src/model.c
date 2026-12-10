@@ -16181,6 +16181,10 @@ float model_scale_mla(float mscale, int qk) {
     TRAIN_BC_SCOPE
     return mscale * mscale / sqrtf((float)qk);
 }
+// layer l's attention scale (model.h): the model's own, or the strict 1 / sqrt(head width)
+float model_attn_scale(const model_t *m, int l) {
+    return m->attn_scale > 0 ? m->attn_scale : model_scale_inv_sqrt(model_head_dim(m, l));
+}
 
 // a fresh adapter's two scales: A's init range 1 / sqrt(n_in), and alpha / rank
 TRAIN_BC_ATTR
