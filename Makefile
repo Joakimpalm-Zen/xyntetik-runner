@@ -260,6 +260,14 @@ ifneq ($(shell cat $(CONFIG_STAMP) 2>/dev/null),$(BUILD_ID))
 CONFIG_SWITCH = FORCE
 endif
 
+# The gate targets built as one chained recipe run each line through
+# scripts/gate-shell.sh (R6.161.6): /bin/sh, the status unchanged, so a plain
+# make stops at the first failing gate as before; under make -k a failing gate
+# is recorded in GATE_FAILURES and the recipe goes on, and its last line
+# (scripts/gate-summary.sh) names every failed gate and fails the target.
+GATE_SHELL = $(CURDIR)/scripts/gate-shell.sh
+GATE_FAILURES_DIR = $(CURDIR)/.build
+
 # same .exe suffix rule as every other test binary, without repeating the
 # three-way platform branch above
 TEST_PREFIX = $(TEST_BATCH:test-batch%=test-prefix%)
@@ -4061,6 +4069,7 @@ endif
 DEVICE_OPT_IN = test-metal-bigmodel test-metal-bigmodel-multibuf test-cuda-moe-limb
 .PHONY: test-metal
 test-metal:
+	@mkdir -p $(GATE_FAILURES_DIR) && : > "$$GATE_FAILURES"
 	@[ -f test-moe-fixture.moe1.gguf ] || $(PYTHON) scripts/make-test-moe.py test-moe-fixture
 	$(MAKE) --no-print-directory test-metal-shader-gate
 	$(MAKE) --no-print-directory test-metal-fallback PYTHON="$(PYTHON)"
@@ -4088,6 +4097,9 @@ test-metal:
 	$(MAKE) --no-print-directory test-metal-lfm2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-olmo2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-iquants PYTHON="$(PYTHON)"
+	@sh scripts/gate-summary.sh "$$GATE_FAILURES" test-metal
+test-metal: SHELL := $(GATE_SHELL)
+test-metal: export GATE_FAILURES := $(GATE_FAILURES_DIR)/gate-failures-test-metal
 
 # olmo2 (OLMo 2 / OLMo 3) on Metal (R4.50.4): post-norm-only blocks (no pre-norms,
 # residual stream fed directly to Q/K/V and SwiGLU), full-width QK-norm over
@@ -4295,12 +4307,21 @@ endif
 # same order and load as the one recipe this used to be; CI runs the three as
 # parallel jobs on macOS and Windows (R6.13 step 2), where the root pytest
 # also runs under pytest-xdist when PYTEST_WORKERS is set.
-test: test-gates
+test:
+	@mkdir -p $(GATE_FAILURES_DIR) && : > "$$GATE_FAILURES"
+	$(MAKE) --no-print-directory test-gates PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-python PYTHON="$(PYTHON)"
+	@sh scripts/gate-summary.sh "$$GATE_FAILURES" test
+test: SHELL := $(GATE_SHELL)
+test: export GATE_FAILURES := $(GATE_FAILURES_DIR)/gate-failures-test
 
 test-gates:
+	@mkdir -p $(GATE_FAILURES_DIR) && : > "$$GATE_FAILURES"
 	$(MAKE) --no-print-directory test-gates-core PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-gates-batch PYTHON="$(PYTHON)"
+	@sh scripts/gate-summary.sh "$$GATE_FAILURES" test-gates
+test-gates: SHELL := $(GATE_SHELL)
+test-gates: export GATE_FAILURES := $(GATE_FAILURES_DIR)/gate-failures-test-gates
 
 # R6.68.15: in the gates a CUDA decode graph that does not capture or launch
 # ends the run (RUNNER_REQUIRE_GRAPH_CAPTURE, src/cuda.c) instead of falling
@@ -4382,6 +4403,15 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-deepse
       runner test.gguf test-q8.gguf test-bf16.gguf test-q4k.gguf test-q5k.gguf test-q6k.gguf test-q40.gguf test-q3k-prefill.gguf $(PREFILL_IQ_FIXTURES) $(PREFILL_SPLITK_FIXTURES) test-mxfp4-prefill.gguf $(PREFILL_PERCOL_FIXTURES) test-oddff.gguf test-oddff-f16.gguf test-ornith.gguf test-clef.gguf test-ornith-draft.gguf test-yarn.gguf test-rope-local.gguf \
       test-qk.gguf test-gemma3.gguf test-gemma4.gguf test-es.gguf test-muse.gguf test-granite.gguf \
       test-gemma3-62.gguf test-gemma3-26.gguf test-qwen4exp.gguf test-lfm2.gguf test-lfm2-moe.gguf
+	$(MAKE) --no-print-directory test-gates-core-run PYTHON="$(PYTHON)"
+# test-gates-core's gates, in their order, under the gate shell (R6.161.6): its prerequisites
+# above are built by the ordinary shell, this target has none, so the shell is
+# never inherited by a compile.
+.PHONY: test-gates-core-run
+test-gates-core-run: SHELL := $(GATE_SHELL)
+test-gates-core-run: export GATE_FAILURES := $(GATE_FAILURES_DIR)/gate-failures-test-gates-core-run
+test-gates-core-run:
+	@mkdir -p $(GATE_FAILURES_DIR) && : > "$$GATE_FAILURES"
 	./$(TEST_RECURRENT)
 	RECURRENT_FIXTURE=test-lfm2.gguf ./$(TEST_RECURRENT)
 	RECURRENT_FIXTURE=test-lfm2-moe.gguf ./$(TEST_RECURRENT)
@@ -4845,6 +4875,7 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-deepse
 	$(MAKE) --no-print-directory test-moe PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-deepseek2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-prune-experts PYTHON="$(PYTHON)"
+	@sh scripts/gate-summary.sh "$$GATE_FAILURES" test-gates-core
 
 # The microbatch gates: byte identity of the batched forward against the
 # sequential one on the F32, Q8_0, BF16, Q4_K, Q5_K and Q6_K fixtures (plus
@@ -4853,6 +4884,15 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-deepse
 # They are the longest gates and share nothing with the rest, so CI runs them
 # as their own job.
 test-gates-batch: runner $(TEST_BATCH) $(TEST_BATCH_ID) $(TEST_ATTN_SPLIT) test.gguf test-q8.gguf test-bf16.gguf test-q4k.gguf test-q5k.gguf test-q6k.gguf test-muse.gguf test-hybrid-batch.gguf test-apertus-batch.gguf
+	$(MAKE) --no-print-directory test-gates-batch-run PYTHON="$(PYTHON)"
+# test-gates-batch's gates, in their order, under the gate shell (R6.161.6): its prerequisites
+# above are built by the ordinary shell, this target has none, so the shell is
+# never inherited by a compile.
+.PHONY: test-gates-batch-run
+test-gates-batch-run: SHELL := $(GATE_SHELL)
+test-gates-batch-run: export GATE_FAILURES := $(GATE_FAILURES_DIR)/gate-failures-test-gates-batch-run
+test-gates-batch-run:
+	@mkdir -p $(GATE_FAILURES_DIR) && : > "$$GATE_FAILURES"
 	./$(TEST_BATCH)
 	@# and again on a QUANTIZED fixture: the F32 run above cannot reach a
 	@# quantized matvec at all, so on its own it gates nothing real
@@ -4878,6 +4918,7 @@ test-gates-batch: runner $(TEST_BATCH) $(TEST_BATCH_ID) $(TEST_ATTN_SPLIT) test.
 	./$(TEST_BATCH_ID) test-q4k.gguf
 	./$(TEST_BATCH_ID) test-q6k.gguf
 	$(MAKE) --no-print-directory test-attn-split
+	@sh scripts/gate-summary.sh "$$GATE_FAILURES" test-gates-batch
 
 # The python half: the client tests and the root pytest. Its prerequisites
 # are the fixtures and gate binaries the root tests read by name: they skip,
