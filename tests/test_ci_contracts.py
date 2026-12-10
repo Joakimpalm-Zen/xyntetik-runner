@@ -1920,6 +1920,16 @@ class EveryPytestRunRefusesAFixtureNotGenerated(unittest.TestCase):
                 opts.append(tok)
         return opts
 
+    @staticmethod
+    def _stops_at_a_failed_run(before, rest):
+        """A run and its check on one shell line: the line's status is its last command's, so a failed run must
+        stop the line, by 'set -e' before the run or by '&&' between the run and the check."""
+        if re.search(r"(?:^|[;\s@])set -e\b", before):
+            return True
+        between = rest[:rest.index("check-junit.py")]
+        seps = re.findall(r"&&|\|\||;", between)
+        return bool(seps) and seps[-1] == "&&"
+
     def _refuses(self, opts):
         with tempfile.TemporaryDirectory() as td:
             xml = pathlib.Path(td) / "r.xml"
@@ -1948,6 +1958,11 @@ class EveryPytestRunRefusesAFixtureNotGenerated(unittest.TestCase):
                 # the rest of the run's own logical line (a shell block joined by continuations), then the lines after
                 rest = text[m.end():]
                 checks = [t for t in [rest] + [t for _, t in logical[k + 1:]] if "check-junit.py" in t and path in t]
+                if "check-junit.py" in rest and path in rest and not self._stops_at_a_failed_run(text[:m.start()],
+                                                                                              rest):
+                    problems.append("%s line %d: the run and its check share one shell line joined by ';' with no "
+                                    "'set -e' before the run, so a failed run is hidden by a check that passes"
+                                    % (unit, n))
                 if not checks:
                     problems.append("%s line %d: nothing checks %s after the run" % (unit, n, path))
                 elif not any(self._refuses(self._options(t)) for t in checks):
@@ -1978,6 +1993,22 @@ class EveryPytestRunRefusesAFixtureNotGenerated(unittest.TestCase):
                                        "--allow-skip", "CUDA runtime is available"]))
         self.assertFalse(self._refuses(["--no-skips-matching", "(?i)cuda|device|gpu",
                                         "--allow-skip", "CUDA runtime is available"]))
+
+    def test_a_check_never_hides_a_failed_run(self):
+        """The shapes: a run and its check on separate recipe lines (make stops at the failed run), on one line under
+        'set -e', or joined by '&&', hold; on one line joined by ';' with neither, the line's status is the check's,
+        so a failed run would be hidden, and the contract names it."""
+        ck = "$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/x.xml"
+        run = "$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/x.xml tests/test_x.py"
+        def problems(lines):
+            return self._check([("Makefile:1", self._logical(list(enumerate(lines, 1))))])
+        self.assertEqual(problems(["\t" + run, "\t" + ck]), [])
+        self.assertEqual(problems(["\t@set -e; \\", "\tif true; then \\", "\t  %s; \\" % run,
+                                   "\t  %s; \\" % ck, "\tfi"]), [])
+        self.assertEqual(problems(["\t%s && %s" % (run, ck)]), [])
+        bad = problems(["\t@if true; then \\", "\t  %s; \\" % run, "\t  %s; \\" % ck, "\tfi"])
+        self.assertEqual(len(bad), 1, bad)
+        self.assertIn("a failed run is hidden", bad[0])
 
     def test_the_cuda_gate_builds_the_fixtures_its_tests_open(self):
         """test-cuda-gated's tests open test.gguf, test-q8.gguf and test-bf16.gguf from the tree root
