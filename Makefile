@@ -1366,9 +1366,8 @@ test-cuda-kv-lazy-asan: $(OBJDIR)/test-cuda-kv-lazy-asan$(if $(filter Windows,$(
 # decode; the wide MLA rows, and head_dim 256 in the decode, take the generic
 # kernels, past the decode tiles' shared memory), and the microbatch stays
 # byte-identical over it. A run that did not reach the device fails.
-test-cuda-kv-f32: runner $(TEST_KV_TOL) $(TEST_CUDA_KVFP4) $(TEST_BATCH_ID) test.gguf test-q8.gguf
+test-cuda-kv-f32: runner $(TEST_KV_TOL) $(TEST_CUDA_KVFP4) $(TEST_BATCH_ID) test.gguf test-q8.gguf test-deepseek2.gguf
 	@set -e; \
-	$(PYTHON) scripts/make-test-model.py --arch deepseek2 test-deepseek2.gguf > /dev/null; \
 	$(PYTHON) scripts/make-test-model.py --arch deepseek2 --mla-wide test-attn-wide-mla.gguf > /dev/null; \
 	$(PYTHON) scripts/make-test-model.py --wide test-batch-wide.gguf > /dev/null; \
 	$(PYTHON) scripts/make-test-model.py --head-dim 256 --heads 4:2 test-attn-wide-256-4x2.gguf > /dev/null; \
@@ -1836,9 +1835,8 @@ ATTN_SPLIT_CASES = test.gguf test.gguf:fp4 attn-split-hd32.gguf \
 	attn-split-hd64.gguf:k8v4 attn-split-hd48.gguf attn-split-hd48.gguf:fp4 \
 	attn-split-swa.gguf:ring attn-split-g4h.gguf \
 	attn-split-moe.gptoss-top1.gguf
-test-attn-split: $(TEST_ATTN_SPLIT) test.gguf test-muse.gguf
+test-attn-split: $(TEST_ATTN_SPLIT) test.gguf test-muse.gguf attn-split-hd32.gguf
 	@set -e; \
-	$(PYTHON) scripts/make-test-model.py --head-dim 32 attn-split-hd32.gguf > /dev/null; \
 	$(PYTHON) scripts/make-test-model.py --head-dim 64 attn-split-hd64.gguf > /dev/null; \
 	$(PYTHON) scripts/make-test-model.py --head-dim 48 attn-split-hd48.gguf > /dev/null; \
 	$(PYTHON) scripts/make-test-model.py --swa 32,2 attn-split-swa.gguf > /dev/null; \
@@ -2460,6 +2458,29 @@ test-gpu-stub: $(CPU_STUB_SRC) $(HDR)
 
 test.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-model.py test.gguf
+
+# R6.161.9: the gemma4 heterogeneous fixture tests/test_hostile_geometry.py names, as a file target (a Metal gate
+# writes it inline too, and no other target did on Linux or Windows)
+test-g4h.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --gemma4-hetero test-g4h.gguf
+
+# R6.161.9: one fixture of each model family only a gate had written inline, as a file target, so that
+# tests/test_fit_matches_load.py declares it and test-python builds it: MLA (deepseek2), an attention-split head
+# width, the Mamba-2 hybrids (Granite, Nemotron-H and Nemotron-H MoE; each script writes its .missing-ssm_d copy
+# beside it) and Spark 2.5. The gates that wrote them inline depend on these targets now; each keeps one generator
+# line.
+test-deepseek2.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --arch deepseek2 test-deepseek2.gguf > /dev/null
+attn-split-hd32.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --head-dim 32 attn-split-hd32.gguf > /dev/null
+test-spec-cpu-granite.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-hybrid.py test-spec-cpu-granite > /dev/null
+test-spec-cpu-nemotron.gguf: scripts/make-test-nemotron.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-nemotron.py test-spec-cpu-nemotron > /dev/null
+test-bridge-nemo.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-hybrid.py test-bridge-nemo --arch nemotron_h_moe > /dev/null
+test-spark.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --spark2-5 test-spark.gguf > /dev/null
 
 # tiny qwen35 recurrent (SSM) fixture — 3 recurrent + 1 attention layer — for
 # the recurrent-state cache-seam gate (make-test-model.py cannot emit an SSM arch)
@@ -4273,7 +4294,8 @@ test-sample-nan: tests/test_sample_nan.c src/sample.c scripts/check-sample-nan.s
 	$(CC) $(SN_STRICT) -I src tests/test_sample_nan.c src/sample.c $(PMATH_OBJ) -o test-sample-nan-strict$(SN_EXT) $(LDFLAGS)
 	sh scripts/check-sample-nan.sh "$(SN_EXT)" $(SN_BASE) $(CC) $(CFLAGS) -- $(PMATH_OBJ) $(LDFLAGS)
 
-test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-head-pool test-python-deps test-sample-nan test-pe-buildid $(TEST_SAMPLE_ORDER) $(TEST_JSON_SCHEMA) $(TEST_SVAL_WALK) $(TEST_JSRE) $(TEST_JSON_OOM) $(TEST_MICRO_SCHED) $(TEST_SCHEMA_OOM) $(TEST_SAMPLER) $(TEST_LORA_GRAD) $(TEST_INKLING2_GRAD) $(TEST_FULL_GRAD) $(TEST_DPO_GRAD) $(TEST_KD_GRAD) $(TEST_MVT) $(TEST_TRAIN_GPU) $(TEST_MVCANON) \
+test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-cpu-granite.gguf test-spec-cpu-nemotron.gguf \
+                 test-bridge-nemo.gguf test-spark.gguf test-head-pool test-python-deps test-sample-nan test-pe-buildid $(TEST_SAMPLE_ORDER) $(TEST_JSON_SCHEMA) $(TEST_SVAL_WALK) $(TEST_JSRE) $(TEST_JSON_OOM) $(TEST_MICRO_SCHED) $(TEST_SCHEMA_OOM) $(TEST_SAMPLER) $(TEST_LORA_GRAD) $(TEST_INKLING2_GRAD) $(TEST_FULL_GRAD) $(TEST_DPO_GRAD) $(TEST_KD_GRAD) $(TEST_MVT) $(TEST_TRAIN_GPU) $(TEST_MVCANON) \
       $(TEST_TOKENIZER) $(TEST_TOK_MERGE) $(TEST_TOKENIZER_OOM) $(TEST_TOK_CLASSES) $(TEST_TEMPLATE) $(TEST_PROMPT_MARKS) \
       $(TEST_TEMPLATE_OOM) $(TEST_ATEM_OOM) $(TEST_TEMPLATE_FAMILIES) \
       $(OBJDIR)/test-kv-lazy-h32.gguf \
@@ -4603,7 +4625,6 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-head-pool test-python-deps
 	@# deepseek2's multi-head latent attention on the device (R4.4.5 c1, c2),
 	@# CPU against CUDA on the toy fixture in both forms: the absorbed one
 	@# (the default) and the naive one (RUNNER_MLA_NAIVE=1)
-	$(PYTHON) scripts/make-test-model.py --arch deepseek2 test-deepseek2.gguf > /dev/null
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2.gguf
 	RUNNER_MLA_NAIVE=1 $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2.gguf
 	@# the absorbed MLA decode (R3.31): DeepSeek-V2-Lite's geometry, 16 heads
@@ -4651,7 +4672,6 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-head-pool test-python-deps
 	@# fused tensor, the per-head output gate, the exact-erf GELU and two rope
 	@# widths and bases, against the CPU at logit precision, batched and one
 	@# token at a time, and with every layer sliding
-	$(PYTHON) scripts/make-test-model.py --spark2-5 test-spark.gguf > /dev/null
 	$(PYTHON) scripts/make-test-model.py --spark2-5 --spark-all-swa test-spark-swa.gguf > /dev/null
 	$(GPU_ID_TIGHT_SPARK) ./$(TEST_GPU_ID) test-spark.gguf
 	$(GPU_ID_TIGHT_SPARK) ./$(TEST_GPU_ID) test-spark.gguf 0 1
@@ -4729,7 +4749,6 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-head-pool test-python-deps
 	@# the host MoE bridge equals the forward's FFN on every MoE layer: the
 	@# routings above, Granite's residual scale, Nemotron-H's gate-less
 	@# shared expert
-	$(PYTHON) scripts/make-test-hybrid.py test-bridge-nemo --arch nemotron_h_moe > /dev/null
 	./$(TEST_MOE_HOST_BRIDGE) test-load-oom-moe.gptoss-mxfp4.gguf test-load-oom-moe.shexpg.gguf \
 	    test-load-oom-moe.shexp.gguf test-load-oom-moe.gemma4-moe.gguf test-load-oom-moe.moe4.gguf \
 	    test-load-oom-moe.afmoe-plain.gguf test-load-oom-moe.ggroup.gguf test-load-oom-moe.rsigmoid.gguf \
@@ -4752,9 +4771,7 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-head-pool test-python-deps
 	@# row, and the next round's rows must still be the plain path's bits;
 	@# qwen4exp (R4.48.22.1): a fold reloaded with no tokens named is refused,
 	@# and the reference's reloads, naming them, stay the verify rows' bits
-	$(PYTHON) scripts/make-test-hybrid.py test-spec-cpu-granite > /dev/null
 	$(PYTHON) scripts/make-test-hybrid.py test-spec-cpu-granite-dense --dense --rope > /dev/null
-	$(PYTHON) scripts/make-test-nemotron.py test-spec-cpu-nemotron > /dev/null
 	@for f in test-ornith.gguf test-spec-cpu-granite.gguf test-spec-cpu-granite-dense.gguf \
 	  test-spec-cpu-nemotron.gguf test-qwen4exp.gguf; do ./$(TEST_SPEC_ID) $$f cpu || exit 1; done
 	@# R4.51: the verify round under each quantized cache on the CPU is the solo step's bits, on OLMo-2 at head_dim
@@ -5152,11 +5169,33 @@ ROOT_PYTEST_EXCLUDE = \
     tests/test_moe.py \
     tests/test_prune_experts.py \
     tests/test_weight_io_bench.py
-test-python: test-python-deps runner runner-turn-guard test.gguf $(TMPL_CONF_RENDER) $(DIFFTOK) $(TEST_TC_TOL) $(TEST_QSA_SCORE) $(TEST_GPU_ID) $(TEST_LORA_GRAD) $(RUNNER_NO_MANIFEST) \
-             test.gguf test-lora.full.gguf test-moe-train.moe4-train.gguf test-es.gguf
+# R6.161.9: what the root pytest covers must not depend on what an earlier target left in the tree. test-python builds
+# every fixture a root test opens from the tree root by name (ROOT_PYTEST_FIXTURES: test_canon_gaps, test_prefix_scored,
+# test_train, test_train_replay, test_merge, test_moe_lora and test_hostile_geometry's sanitizer list; test-lora.full.gguf
+# and test-moe-train.moe4-train.gguf also write the test-lora.* and test-moe-train.* files those tests read), and every
+# fixture tests/test_fit_matches_load.py declares or lists (FIT_FIXTURE_TARGETS, those with a target of their own; the rest are
+# the test-moe-fixture.* run below and the files the targets above write beside theirs). A root test that skips because
+# its fixture was "not generated" fails the run (check-junit.py at the end).
+ROOT_PYTEST_FIXTURES = test.gguf test-q8.gguf test-q4k.gguf test-bf16.gguf test-es.gguf test-g4h.gguf test-lora.full.gguf \
+                       test-moe-train.moe4-train.gguf
+FIT_FIXTURE_TARGETS = attn-split-hd32.gguf test-apertus-train.gguf test-apertus-wide.gguf test-bridge-nemo.gguf \
+                      test-clef.gguf test-deepseek2.gguf test-es-mlock.gguf test-es8.gguf test-g4v.gguf \
+                      test-gemma3-26.gguf test-gemma3-62.gguf test-gemma3.gguf test-gemma4.gguf test-granite.gguf \
+                      test-inkling2-tiny-f32.gguf test-iq2s-prefill.gguf test-iq2xs-prefill.gguf test-iq2xxs-prefill.gguf \
+                      test-iq3s-prefill.gguf test-iq3xxs-prefill.gguf test-iq4nl-prefill.gguf test-lfm2-moe.gguf \
+                      test-lfm2.gguf test-moe-train.moe4-train-nonorm.gguf test-muse.gguf test-mxfp4-prefill.gguf \
+                      test-nope.gguf test-nvfp4-prefill.gguf test-oddff-f16.gguf test-oddff.gguf test-olmo2-plain.gguf \
+                      test-olmo2.gguf test-ornith-draft.gguf test-ornith.gguf test-phi3-longrope.gguf test-prope-neox.gguf \
+                      test-prope.gguf test-q3k-prefill.gguf test-q40.gguf test-q4e-splitk-1024.gguf \
+                      test-q4e-splitk-lr512.gguf test-q4e-splitk.gguf test-q50-prefill.gguf test-q51-prefill.gguf \
+                      test-q5k.gguf test-q6k.gguf test-qk.gguf test-qwen4exp.gguf test-rope-local.gguf test-spark.gguf \
+                      test-spec-cpu-granite.gguf test-spec-cpu-nemotron.gguf test-yarn.gguf
+test-python: test-python-deps runner runner-turn-guard $(TMPL_CONF_RENDER) $(DIFFTOK) $(TEST_TC_TOL) $(TEST_QSA_SCORE) $(TEST_GPU_ID) $(TEST_LORA_GRAD) $(RUNNER_NO_MANIFEST) \
+             $(ROOT_PYTEST_FIXTURES) $(FIT_FIXTURE_TARGETS)
 	@[ -f test-moe-fixture.moe4.gguf ] || $(PYTHON) scripts/make-test-moe.py test-moe-fixture > /dev/null
 	PYTHONPATH=python/src $(PYTHON) -m pytest python/tests/
 	RUNNER_REQUIRE_TURN_GUARD=1 $(ROOT_PYTEST_ENV) $(PYTHON) scripts/ci-run.py --timeout $(ROOT_PYTEST_TIMEOUT) root-pytest -- $(PYTHON) -m pytest $(PYTEST_XDIST) $(ROOT_PYTEST_ARGS) --durations=25 -ra --junitxml=.build/ci/root.xml -q $(ROOT_PYTEST_TESTS)
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/root.xml
 
 # The python half again, against the ASan+UBSan build (R6.68.21): `make
 # debug`, copied over ./runner for the run (RUNNER_COPY_FROM, so the

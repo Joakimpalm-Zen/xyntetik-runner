@@ -6,8 +6,18 @@ Under RUNNER_DEBUG_VRAM both print one geometry line of the same shape, the fit
 `fit: (geometry: ...)` from the header and the load `load: (geometry: ...)` from
 the model it built: the trunk's block count, the NextN/MTP blocks bound, the KV
 bytes a token costs, the sliding layers and their window, and the layers that
-carry recurrent state. This test holds the two equal on every fixture in the tree
-that loads, and on each KV format the fit says the file takes.
+carry recurrent state. This test holds the two equal on every fixture it declares
+(FIXTURES), and on each KV format the fit says the file takes.
+
+R6.161.9: the cases are DECLARED, the same in every tree. They were every *.gguf
+the tree held, so a tree where the gates had run gave 126 more cases than a fresh
+one after `make test-python`, and a fixture that did not load skipped. Now
+`make test-python` builds every declared fixture (the Makefile's
+FIT_FIXTURE_TARGETS and ROOT_PYTEST_FIXTURES, and the files those targets write
+beside theirs); a declared one that is missing, that the fit gives no geometry line for,
+or that does not load fails. The adapters and the deliberately broken LoRA files
+test-lora.full.gguf writes beside its merged model are not models and are not
+declared.
 
 Absolute anchor: test.gguf's KV row, from make-test-model.py's declared shape
 (2 layers, 2 KV heads of 16 channels, K and V in f16: 2 * 2 * 16 * 2 * 2 bytes).
@@ -48,13 +58,141 @@ def _line(text, side):
     return found[-1] if found else None
 
 
-def _fixtures():
-    out = []
-    for f in sorted(ROOT.glob("*.gguf")):
-        if re.search(r"-0000[2-9]-of-|\.adapter|\.lora|lora-", f.name):
-            continue
-        out.append(f.name)
-    return out
+FIXTURES = [
+    "attn-split-hd32.gguf",
+    "test-apertus-train.gguf",
+    "test-apertus-wide.gguf",
+    "test-bf16.gguf",
+    "test-bridge-nemo.gguf",
+    "test-clef.gguf",
+    "test-deepseek2.gguf",
+    "test-es-mlock.gguf",
+    "test-es.gguf",
+    "test-es8.gguf",
+    "test-g4v.gguf",
+    "test-gemma3-26.gguf",
+    "test-gemma3-62.gguf",
+    "test-gemma3.gguf",
+    "test-gemma4.gguf",
+    "test-granite.gguf",
+    "test-iq2s-prefill.gguf",
+    "test-iq2xs-prefill.gguf",
+    "test-iq2xxs-prefill.gguf",
+    "test-iq3s-prefill.gguf",
+    "test-iq3xxs-prefill.gguf",
+    "test-iq4nl-prefill.gguf",
+    "test-lfm2-moe.gguf",
+    "test-lfm2.gguf",
+    "test-lora.merged.gguf",
+    "test-moe-fixture.afmoe-plain.gguf",
+    "test-moe-fixture.dense.gguf",
+    "test-moe-fixture.gemma4-moe-hetero.gguf",
+    "test-moe-fixture.gemma4-moe.gguf",
+    "test-moe-fixture.ggroup.gguf",
+    "test-moe-fixture.gnonorm.gguf",
+    "test-moe-fixture.gprobsb.gguf",
+    "test-moe-fixture.gptoss-mxfp4.gguf",
+    "test-moe-fixture.gptoss-top1.gguf",
+    "test-moe-fixture.gptoss-yarn.gguf",
+    "test-moe-fixture.gscale.gguf",
+    "test-moe-fixture.gsigmoid.gguf",
+    "test-moe-fixture.gsmw.gguf",
+    "test-moe-fixture.gsqrtsp.gguf",
+    "test-moe-fixture.moe1.gguf",
+    "test-moe-fixture.moe2.gguf",
+    "test-moe-fixture.moe3.gguf",
+    "test-moe-fixture.moe4-train-nonorm.gguf",
+    "test-moe-fixture.moe4-train.gguf",
+    "test-moe-fixture.moe4.gguf",
+    "test-moe-fixture.pruneprobe-bias.gguf",
+    "test-moe-fixture.pruneprobe.gguf",
+    "test-moe-fixture.rsigmoid.gguf",
+    "test-moe-fixture.rsmw.gguf",
+    "test-moe-fixture.rsoft.gguf",
+    "test-moe-fixture.rsoftnn.gguf",
+    "test-moe-fixture.rsqrtsp.gguf",
+    "test-moe-fixture.shexp.gguf",
+    "test-moe-fixture.shexpg.gguf",
+    "test-moe-train.afmoe-plain.gguf",
+    "test-moe-train.dense.gguf",
+    "test-moe-train.gemma4-moe-hetero.gguf",
+    "test-moe-train.gemma4-moe.gguf",
+    "test-moe-train.ggroup.gguf",
+    "test-moe-train.gnonorm.gguf",
+    "test-moe-train.gprobsb.gguf",
+    "test-moe-train.gptoss-mxfp4.gguf",
+    "test-moe-train.gptoss-top1.gguf",
+    "test-moe-train.gptoss-yarn.gguf",
+    "test-moe-train.gscale.gguf",
+    "test-moe-train.gsigmoid.gguf",
+    "test-moe-train.gsmw.gguf",
+    "test-moe-train.gsqrtsp.gguf",
+    "test-moe-train.moe1.gguf",
+    "test-moe-train.moe2.gguf",
+    "test-moe-train.moe3.gguf",
+    "test-moe-train.moe4-train-nonorm.gguf",
+    "test-moe-train.moe4-train.gguf",
+    "test-moe-train.moe4.gguf",
+    "test-moe-train.pruneprobe-bias.gguf",
+    "test-moe-train.pruneprobe.gguf",
+    "test-moe-train.rsigmoid.gguf",
+    "test-moe-train.rsmw.gguf",
+    "test-moe-train.rsoft.gguf",
+    "test-moe-train.rsoftnn.gguf",
+    "test-moe-train.rsqrtsp.gguf",
+    "test-moe-train.shexp.gguf",
+    "test-moe-train.shexpg.gguf",
+    "test-muse.gguf",
+    "test-mxfp4-prefill.gguf",
+    "test-nope.gguf",
+    "test-nvfp4-prefill.gguf",
+    "test-oddff-f16.gguf",
+    "test-oddff.gguf",
+    "test-olmo2-plain.gguf",
+    "test-olmo2.gguf",
+    "test-ornith-draft.gguf",
+    "test-ornith.gguf",
+    "test-phi3-longrope.gguf",
+    "test-prope-neox.gguf",
+    "test-prope.gguf",
+    "test-q3k-prefill.gguf",
+    "test-q40.gguf",
+    "test-q4e-splitk-1024.gguf",
+    "test-q4e-splitk-lr512.gguf",
+    "test-q4e-splitk.gguf",
+    "test-q4k.gguf",
+    "test-q50-prefill.gguf",
+    "test-q51-prefill.gguf",
+    "test-q5k.gguf",
+    "test-q6k.gguf",
+    "test-q8.gguf",
+    "test-qk.gguf",
+    "test-qwen4exp.gguf",
+    "test-rope-local.gguf",
+    "test-spark.gguf",
+    "test-spec-cpu-granite.gguf",
+    "test-spec-cpu-nemotron.gguf",
+    "test-yarn.gguf",
+    "test.gguf",
+]
+
+
+# R6.161.9: fixtures whose fit prints no geometry line yet, declared so their family stays in the test. The fit
+# answers for them (exit 0, its report and verdict); the `fit: (geometry: ...)` line this test compares with the
+# load's is what it lacks. Each must exist and must still print none; once it prints one (R6.141 is moving the
+# Inkling 2 fit), the case fails
+# until the file moves into FIXTURES.
+FIT_NO_GEOMETRY = {
+    "test-inkling2-tiny-f32.gguf": "the fit prints no geometry line for an Inkling 2 file yet",
+}
+
+
+def _make_list(var):
+    """A Makefile variable's words (a backslash-continued assignment)."""
+    text = (ROOT / "Makefile").read_text(encoding="utf-8")
+    m = re.search(rf"^{var} = ((?:[^\n]*\\\n)*[^\n]*)$", text, re.M)
+    assert m, f"no {var} in the Makefile"
+    return m.group(1).replace("\\\n", " ").split()
 
 
 def _fit(runner_bin, name, ctx):
@@ -79,27 +217,50 @@ def _load(runner_bin, name, ctx, kv):
 
 
 def test_the_anchor_row(runner_bin):
-    if not (ROOT / "test.gguf").exists():
-        pytest.skip("test.gguf not generated")
+    assert (ROOT / "test.gguf").exists(), "test.gguf is missing: make test-python builds it"
     rc, fit = _fit(runner_bin, "test.gguf", 256)
     assert rc == 0 and fit, "no fit geometry line"
     assert int(fit.group(3)) == 2 * 2 * 16 * 2 * 2
 
 
-@pytest.mark.parametrize("name", _fixtures())
+def test_the_declared_fixtures_are_the_ones_test_python_builds():
+    """Every declared fixture with a target of its own is a prerequisite of test-python, and the rest are files
+    those prerequisites (or its test-moe-fixture run) write beside their own, so no tree's leftovers decide the cases."""
+    built = set(_make_list("ROOT_PYTEST_FIXTURES")) | set(_make_list("FIT_FIXTURE_TARGETS"))
+    text = (ROOT / "Makefile").read_text(encoding="utf-8")
+    targets = {t for m in re.finditer(r"^([^\s:#=][^:=]*?):(?!=)", text, re.M) for t in m.group(1).split()}
+    for name in [*FIXTURES, *FIT_NO_GEOMETRY]:
+        if name in built:
+            continue
+        assert name not in targets, f"{name} has a target but test-python does not build it"
+        assert re.match(r"test-moe-fixture\.|test-moe-train\.|test-lora\.merged\.gguf$", name), \
+            f"{name} is not built by test-python and is not a file a test-python prerequisite writes"
+    assert len(FIXTURES) == len(set(FIXTURES)) and not set(FIXTURES) & set(FIT_NO_GEOMETRY)
+
+
+@pytest.mark.parametrize("name", sorted(FIT_NO_GEOMETRY))
+def test_a_declared_file_whose_fit_prints_no_geometry_yet(runner_bin, name):
+    assert (ROOT / name).exists(), f"{name} is a declared fixture and is missing: make test-python builds it"
+    rc, fit = _fit(runner_bin, name, 256)
+    assert rc == 0, f"the fit refuses {name} (exit {rc}): it answered an Inkling 2 file, with no geometry line"
+    assert fit is None, f"the fit now prints a geometry line for {name}: move it from FIT_NO_GEOMETRY into FIXTURES"
+    pytest.skip(FIT_NO_GEOMETRY[name])
+
+
+@pytest.mark.parametrize("name", FIXTURES)
 def test_the_fit_predicts_the_load(runner_bin, name):
+    assert (ROOT / name).exists(), f"{name} is a declared fixture and is missing: make test-python builds it"
     ctx = 256
     rc, fit = _fit(runner_bin, name, ctx)
-    if rc != 0 or fit is None:
-        pytest.skip("the fit has no answer for this file")
+    assert rc == 0 and fit is not None, f"the fit gives no geometry line for the declared fixture {name}"
     per_tok = dict(zip(FORMATS, (int(fit.group(i)) for i in range(3, 7))))
     checked = 0
     for kv in FORMATS:
         if not per_tok[kv]:
             continue   # the fit says this format does not apply; the load keeps f16
         rc, load, err = _load(runner_bin, name, ctx, kv)
-        if rc != 0 or load is None:
-            pytest.skip(f"the file does not load (--kv {kv}): {err.strip().splitlines()[-1:]}")
+        assert rc == 0 and load is not None, (name, kv, "the declared fixture does not load",
+                                               err.strip().splitlines()[-1:])
         want = {"layers": fit.group(1), "mtp": fit.group(2), "kv": str(per_tok[kv]), "as": kv,
                 "sliding": fit.group(7), "window": fit.group(8), "recurrent": fit.group(9)}
         got = {"layers": load.group(1), "mtp": load.group(2), "kv": load.group(3), "as": load.group(4),
