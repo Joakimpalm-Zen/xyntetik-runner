@@ -48,8 +48,7 @@ def _gpu_lines(err):
 
 
 def _bench(runner_bin, ctx, **seams):
-    p = subprocess.run([str(runner_bin), "-m", str(MODEL), "--bench-json", "-n", "2", "-c", str(ctx),
-                        "--no-tray"], cwd=ROOT, env=_env(**seams), capture_output=True, text=True,
+    p = subprocess.run([str(runner_bin), "-m", str(MODEL), "--bench-json", "-n", "2", "-c", str(ctx)], cwd=ROOT, env=_env(**seams), capture_output=True, text=True,
                        timeout=300)
     assert p.returncode == 0, _gpu_lines(p.stderr)
     return json.loads(p.stdout), p.stderr
@@ -58,7 +57,7 @@ def _bench(runner_bin, ctx, **seams):
 def _generate(runner_bin, prompt, **seams):
     # bytes: a toy model's tokens need not decode as UTF-8, and identity is over the bytes
     p = subprocess.run([str(runner_bin), "-m", str(MODEL), "-p", prompt, "-n", "48", "-c", "1024",
-                        "--temp", "0", "--no-tray"], cwd=ROOT, env=_env(**seams), capture_output=True,
+                        "--temp", "0"], cwd=ROOT, env=_env(**seams), capture_output=True,
                        timeout=300)
     p.stderr = p.stderr.decode("utf-8", "replace")
     return p
@@ -126,7 +125,7 @@ def test_a_multipart_model_grows_against_all_of_its_weights(runner_bin, tmp_path
 
     def run(model):
         p = subprocess.run([str(runner_bin), "-m", str(model), "-f", str(prompt), "-n", "1", "-c", "4096",
-                            "--temp", "0", "--no-tray"], cwd=ROOT, capture_output=True, timeout=600,
+                            "--temp", "0"], cwd=ROOT, capture_output=True, timeout=600,
                            env=_env(RUNNER_TEST_METAL_WORKING_SET_MB=WS_MB))
         err = p.stderr.decode("utf-8", "replace")
         assert p.returncode == 0, _gpu_lines(err)
@@ -157,7 +156,7 @@ def test_a_runtime_failure_keeps_the_backend_error_past_cpu_fallback(runner_bin,
     prompt = tmp_path / "long.txt"
     prompt.write_text("the river city market " * 500, encoding="utf-8")   # about 15,000 tokens
     p = subprocess.run([str(runner_bin), "-m", str(MODEL), "-f", str(prompt), "-n", "1", "-c", "16384",
-                        "--temp", "0", "--no-tray"], cwd=ROOT, capture_output=True, timeout=300,
+                        "--temp", "0"], cwd=ROOT, capture_output=True, timeout=300,
                        env=_env(RUNNER_METAL_INJECT_FAILURE=3))
     err = p.stderr.decode("utf-8", "replace")
     assert p.returncode == 0, _gpu_lines(err)
@@ -206,7 +205,7 @@ def test_a_grow_charges_the_weights_the_device_really_holds(runner_bin, tmp_path
 
     def run(**seams):
         p = subprocess.run([str(runner_bin), "-m", str(model), "-p", TEXT, "-n", "8", "-c", "4096",
-                            "--gpu-layers", "1", "--temp", "0", "--no-tray"], cwd=ROOT, capture_output=True,
+                            "--gpu-layers", "1", "--temp", "0"], cwd=ROOT, capture_output=True,
                            timeout=300, env=_env(RUNNER_TEST_METAL_WORKING_SET_MB=560,
                                                  RUNNER_TEST_METAL_KV_STEP=16, **seams))
         err = p.stderr.decode("utf-8", "replace")
@@ -243,7 +242,7 @@ def test_a_wrap_that_fails_part_way_releases_what_it_made(runner_bin, tmp_path):
 
     def held(**seams):
         p = subprocess.run([str(runner_bin), "-m", str(model), "-p", "hello there", "-n", "4", "-c", "1024",
-                            "--gpu-layers", "1", "--temp", "0", "--no-tray"], cwd=ROOT, capture_output=True,
+                            "--gpu-layers", "1", "--temp", "0"], cwd=ROOT, capture_output=True,
                            timeout=300, env=_env(RUNNER_TEST_METAL_HELD_AFTER_FREE=1, **seams))
         err = p.stderr.decode("utf-8", "replace")
         assert p.returncode == 0, _gpu_lines(err)

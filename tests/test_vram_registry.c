@@ -633,9 +633,9 @@ static void test_dead_pid_reservation_is_reclaimed(void) {
 // standing indefinitely. The test above reaps the child before asking, which
 // is why it never saw this.
 //
-// instances.c's instance_pid_alive already excludes zombies, for the tray's
-// version of the same bug ("a permanent ghost row that Stop can never clear").
-// The platform layer the VRAM ledger reaps through did not.
+// The removed tray's instance registry had met the same bug ("a permanent
+// ghost row that Stop can never clear") and excluded zombies; the platform
+// layer the VRAM ledger reaps through did not.
 static void test_unreaped_dead_pid_reservation_is_reclaimed(void) {
     scratch_dir();
     const char *gpu = "MIG-zombie-pid-test";

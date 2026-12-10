@@ -128,7 +128,7 @@ def test_cuda_label_and_dispatch_match_the_policy(runner_bin, cuda_models, quant
         env["RUNNER_CUDA_TC"] = override
     p = subprocess.run([str(runner_bin), "-m", str(cuda_models[quant]), "--score", "-f",
                         str(ROOT / "tests/fixtures/gold-corpus-2k.txt"), "--score-tokens", "120", "-c", "256",
-                        "-b", "64", "--gpu", "99", "--no-tray", "-t", "2"], cwd=ROOT, env=env,
+                        "-b", "64", "--gpu", "99", "-t", "2"], cwd=ROOT, env=env,
                        capture_output=True, text=True, timeout=300)
     assert p.returncode == 0, p.stderr[-2000:]
     route = re.search(r" tc=([a-z-]+)", p.stderr)

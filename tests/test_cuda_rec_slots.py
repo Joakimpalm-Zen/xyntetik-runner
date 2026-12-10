@@ -64,8 +64,7 @@ def _score(runner_bin, model, prior):
     env = {k: v for k, v in os.environ.items() if k != KNOB}
     if prior:
         env[KNOB] = "1"
-    p = subprocess.run([str(runner_bin), "-m", str(model), "-p", TEXT, "--score", "2", "--gpu", "99", "-t", "2",
-                        "--no-tray"], cwd=ROOT, capture_output=True, text=True, errors="replace", timeout=300,
+    p = subprocess.run([str(runner_bin), "-m", str(model), "-p", TEXT, "--score", "2", "--gpu", "99", "-t", "2"], cwd=ROOT, capture_output=True, text=True, errors="replace", timeout=300,
                        env=env)
     assert p.returncode == 0, p.stderr[-1500:]
     return json.loads(p.stdout), p.stderr

@@ -164,7 +164,7 @@ def test_qwen4_fused_projections_and_split_engram(runner_bin, tmp_path):
     p = run(runner_bin, "-m", str(part1), *fit_args, "-c", "33216")
     assert p.returncode != 0 and b"33215" in p.stdout + p.stderr
 
-    score_args = ("--score", "-p", "one two three four", "--gpu", "off", "--no-tray", "-c", "128")
+    score_args = ("--score", "-p", "one two three four", "--gpu", "off", "-c", "128")
     load_env = {k: v for k, v in os.environ.items() if k != "RUNNER_ALLOW_UNVERIFIED_QWEN4"}
     # a geometry not checked is refused without the switch on the CPU route and on the device route
     # (no --gpu off; the seam stands in for a device), and says so
@@ -216,7 +216,7 @@ def test_qwen4_fused_projections_and_split_engram(runner_bin, tmp_path):
     fused.write_bytes(whole)
     p = run(runner_bin, "-m", str(fused), *fit_args, "--mtp", "-c", "128")
     assert p.returncode == 0 and b"1 NextN/MTP block charged" in p.stdout
-    mtp_args = ("--mtp", "-p", "one two", "-n", "1", "--gpu", "off", "--no-tray", "-c", "128")
+    mtp_args = ("--mtp", "-p", "one two", "-n", "1", "--gpu", "off", "-c", "128")
     mtp_env = {**load_env, "RUNNER_ALLOW_UNVERIFIED_QWEN4": "1"}
     p = run(runner_bin, "-m", str(fused), *mtp_args, env=mtp_env)
     assert p.returncode == 0, p.stderr

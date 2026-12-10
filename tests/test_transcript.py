@@ -165,7 +165,7 @@ def test_tiled_receipt_without_decode_schedule_is_unverifiable(runner_bin, tmp_p
                    "min_p": 0, "repeat_penalty": 1, "n_predict": 1},
         "chain": {"hash": "", "prev": ""},
     })
-    p = subprocess.run([runner_bin, "-m", str(model), "--verify", str(rec), "--no-tray"], cwd=tmp_path,
+    p = subprocess.run([runner_bin, "-m", str(model), "--verify", str(rec)], cwd=tmp_path,
                        capture_output=True, text=True, timeout=10)
     assert p.returncode == 3, p.stdout + p.stderr
     assert "tiled microbatch" in p.stderr and "decode schedule" in p.stderr, p.stderr
@@ -200,7 +200,7 @@ def test_a_valid_tiled_schedule_replays_only_on_a_metal_build(runner_bin, tmp_pa
     model.touch()  # deliberately not a model: a refusal must precede loading
     _forge_tiled(rec, {"backend": backend, "cpu_act": "f32", "backend_detail": "fusion=on micro=tiles",
                        "micro": "tiles", "micro_steps": [[12, 40, 8], [60, 3, 6]]})
-    p = subprocess.run([runner_bin, "-m", str(model), "--verify", str(rec), "--no-tray"], cwd=tmp_path,
+    p = subprocess.run([runner_bin, "-m", str(model), "--verify", str(rec)], cwd=tmp_path,
                        capture_output=True, text=True, timeout=10)
     if _backend(runner_bin) != "metal":
         assert p.returncode == 3, p.stdout + p.stderr
@@ -229,7 +229,7 @@ def test_tiled_receipt_schedule_is_read_before_loading(runner_bin, tmp_path, ste
     route = {"backend": "metal", "cpu_act": "f32", "backend_detail": "fusion=on micro=tiles", "micro": "tiles"}
     route.update(steps)
     _forge_tiled(rec, route)
-    p = subprocess.run([runner_bin, "-m", str(model), "--verify", str(rec), "--no-tray"], cwd=tmp_path,
+    p = subprocess.run([runner_bin, "-m", str(model), "--verify", str(rec)], cwd=tmp_path,
                        capture_output=True, text=True, timeout=10)
     assert p.returncode == 3, p.stdout + p.stderr
     assert "tiled microbatch" in p.stderr and want in p.stderr, p.stderr
@@ -435,8 +435,7 @@ def test_cuda_record_carries_and_enforces_its_prompt_window(
     rec = tmp_path / "cuda-window.json"
     p = subprocess.run(
         [runner_bin, "-m", str(base), "-p", "the runner trains the", "-n", "12",
-         "--temp", "0", "-s", "7", "-t", "2", "-b", "3", "--no-tray",
-         "--transcript", str(rec)],
+         "--temp", "0", "-s", "7", "-t", "2", "-b", "3", "--transcript", str(rec)],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
     assert p.returncode == 0, p.stderr.decode(errors="replace")
     r = json.loads(rec.read_bytes())
@@ -447,7 +446,7 @@ def test_cuda_record_carries_and_enforces_its_prompt_window(
 
     def verify(path):
         return subprocess.run(
-            [runner_bin, "-m", str(base), "--verify", str(path), "-t", "2", "--no-tray"],
+            [runner_bin, "-m", str(base), "--verify", str(path), "-t", "2"],
             cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
     v = verify(rec)
     assert v.returncode == 0, v.stderr.decode(errors="replace")
@@ -509,8 +508,7 @@ def test_cuda_record_carries_and_replays_its_routes(runner_bin, base, tmp_path):
         rec = tmp_path / f"cuda-route-{route}.json"
         p = subprocess.run(
             [runner_bin, "-m", str(base), "-p", "the runner trains the", "-n", "12",
-             "--temp", "0", "-s", "7", "-t", "2", "--gpu-route", route, "--no-tray",
-             "--transcript", str(rec)],
+             "--temp", "0", "-s", "7", "-t", "2", "--gpu-route", route, "--transcript", str(rec)],
             cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
         assert p.returncode == 0, p.stderr.decode(errors="replace")
         r = json.loads(rec.read_bytes())
@@ -520,8 +518,7 @@ def test_cuda_record_carries_and_replays_its_routes(runner_bin, base, tmp_path):
         # the replay pins the record's routes whatever the command line asks
         v = subprocess.run(
             [runner_bin, "-m", str(base), "--verify", str(rec), "-t", "2",
-             "--gpu-route", "reference" if route != "reference" else "attn-tile",
-             "--no-tray"],
+             "--gpu-route", "reference" if route != "reference" else "attn-tile"],
             cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
         assert v.returncode == 0, v.stderr.decode(errors="replace")
         assert json.loads(v.stdout)["verdict"] == "VERIFIED"
@@ -546,7 +543,7 @@ def test_cuda_moe_family_routes_are_recorded_and_replayed(runner_bin, base, tmp_
         rec = tmp_path / name
         p = subprocess.run(
             [runner_bin, "-m", str(model), "-p", "the runner trains the", "-n", "12",
-             "--temp", "0", "-s", "7", "-t", "2", "--no-tray", "--transcript",
+             "--temp", "0", "-s", "7", "-t", "2", "--transcript",
              str(rec), *route], cwd=ROOT, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, timeout=120)
         assert p.returncode == 0, p.stderr.decode(errors="replace")
@@ -557,8 +554,7 @@ def test_cuda_moe_family_routes_are_recorded_and_replayed(runner_bin, base, tmp_
 
     rec, routes = record(oss, "oss-default.json")
     assert "moe-tc" in routes and "moe-grouped" not in routes, routes
-    v = subprocess.run([runner_bin, "-m", str(oss), "--verify", str(rec), "-t", "2",
-                        "--no-tray"], cwd=ROOT, stdout=subprocess.PIPE,
+    v = subprocess.run([runner_bin, "-m", str(oss), "--verify", str(rec), "-t", "2"], cwd=ROOT, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, timeout=120)
     assert v.returncode == 0, v.stderr.decode(errors="replace")
     assert json.loads(v.stdout)["verdict"] == "VERIFIED"
@@ -581,8 +577,7 @@ def test_cuda_moe_family_routes_are_recorded_and_replayed(runner_bin, base, tmp_
     finally:
         del os.environ["RUNNER_MOE_GROUPED"]
     assert "moe-grouped" in routes and "moe-tc" not in routes, routes
-    v = subprocess.run([runner_bin, "-m", str(g4), "--verify", str(rec), "-t", "2",
-                        "--no-tray"], cwd=ROOT, stdout=subprocess.PIPE,
+    v = subprocess.run([runner_bin, "-m", str(g4), "--verify", str(rec), "-t", "2"], cwd=ROOT, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, timeout=120)
     assert v.returncode == 0, v.stderr.decode(errors="replace")
     assert json.loads(v.stdout)["verdict"] == "VERIFIED"

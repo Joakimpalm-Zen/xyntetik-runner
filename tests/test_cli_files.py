@@ -113,7 +113,7 @@ def test_gpu_off_also_applies_to_speculative_draft(runner_bin, model):
 
 
 def _chat(runner_bin, model, system, n_ctx, stdin=b"hello\n/exit\n"):
-    argv = [runner_bin, "-m", model, "--gpu", "off", "--no-tray", "-i",
+    argv = [runner_bin, "-m", model, "--gpu", "off", "-i",
             "-c", str(n_ctx), "-n", "1", "--temp", "0"]
     if system is not None:
         argv += ["--system", system]
@@ -142,7 +142,7 @@ def test_chat_only_flags_are_refused_outside_interactive_mode(
     reached first rather than proving mode validation exists.
     """
     missing = tmp_path / "missing.gguf"
-    proc = _run(runner_bin, missing, *mode, *flag_args, "--no-tray")
+    proc = _run(runner_bin, missing, *mode, *flag_args)
     assert proc.returncode != 0
     assert flag_args[0].encode() in proc.stderr, proc.stderr[-300:]
     assert b"cannot open" not in proc.stderr, proc.stderr[-300:]
@@ -156,7 +156,7 @@ def test_chat_only_flags_are_refused_outside_interactive_mode(
 def test_chat_only_flags_remain_valid_in_interactive_mode(
         runner_bin, model, flag_args):
     proc = subprocess.run(
-        [runner_bin, "-m", model, "--gpu", "off", "--no-tray", "-i",
+        [runner_bin, "-m", model, "--gpu", "off", "-i",
          *flag_args],
         input=b"/exit\n", cwd=ROOT, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, timeout=60,

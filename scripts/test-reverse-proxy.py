@@ -126,8 +126,7 @@ def main():
         compose_used = False
         try:
             log = (box / 'runner.log').open('w')
-            proc = subprocess.Popen([str(runner), '-m', str(fixture), '--serve', '--no-tray',
-                                     '--gpu', 'off', '--draft', 'off', '-t', '1', '-c', '128',
+            proc = subprocess.Popen([str(runner), '-m', str(fixture), '--serve', '--gpu', 'off', '--draft', 'off', '-t', '1', '-c', '128',
                                      '--port', str(upstream)], cwd=ROOT, env=env,
                                     stdout=subprocess.DEVNULL, stderr=log)
             base = f'http://127.0.0.1:{upstream}'

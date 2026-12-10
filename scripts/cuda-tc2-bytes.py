@@ -48,8 +48,7 @@ def score(runner, model, tc2, reuse=None):
         env["RUNNER_CUDA_TC2"] = tc2
     if reuse is not None:
         env["RUNNER_CUDA_XH_REUSE"] = reuse
-    p = subprocess.run([runner, "-m", model, "--score", "-p", PROMPT, "-c", "1024",
-                        "--no-tray"], env=env, stdout=subprocess.PIPE,
+    p = subprocess.run([runner, "-m", model, "--score", "-p", PROMPT, "-c", "1024"], env=env, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, timeout=300)
     if p.returncode != 0:
         sys.exit("FAIL %s (TC2 %s): exit %d\n%s" % (model, tc2 or "default", p.returncode,

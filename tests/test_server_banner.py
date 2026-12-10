@@ -55,8 +55,7 @@ def test_startup_banner_lists_every_public_route(tmp_path):
     )
     port = _free_port()
     proc = subprocess.Popen(
-        [runner, "-m", model, "--serve", "--port", str(port), "--gpu", "off",
-         "--no-tray"],
+        [runner, "-m", model, "--serve", "--port", str(port), "--gpu", "off"],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     try:

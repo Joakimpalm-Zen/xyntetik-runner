@@ -16,8 +16,8 @@ from .lease import StartupLease, lease_holder
 def default_lease_dir() -> Path | None:
     """Where every launcher takes the startup lease: the Runner's state root's
     `leases` directory, ~/.xyntetik/runner/leases (%APPDATA%\\xyntetik\\runner\\
-    leases on Windows), read from HOME and APPDATA exactly as the tray and the
-    Suite read them. None when neither is set."""
+    leases on Windows), read from HOME and APPDATA exactly as the Suite reads
+    them. None when neither is set."""
     if os.name == "nt":
         base = os.environ.get("APPDATA")
         return Path(base) / "xyntetik" / "runner" / "leases" if base else None
@@ -142,7 +142,6 @@ def build_server_args(launch: ServerLaunch) -> list[str]:
     args = [
         str(launch.executable),
         "--serve",
-        "--no-tray",
         "--port", str(launch.port),
         "-c", "0" if launch.reserve_pct > 0 else str(launch.context_size),
         "-m", model,
@@ -176,8 +175,8 @@ class ManagedRunner:
         self._spawn = spawn or self._default_spawn
         self._endpoint_factory = endpoint_factory or RunnerEndpoint
         self.process: Any = None
-        # The startup lease on this port (R4.12.24), the one the tray and the
-        # Suite take, so no two launchers start a Runner on one port. Held from
+        # The startup lease on this port (R4.12.24), the one the Suite takes
+        # too, so no two launchers start a Runner on one port. Held from
         # the spawn until the child is stopped. `lease_dir` None = the default.
         self._lease_wanted = lease
         self._lease_dir = Path(lease_dir) if lease_dir is not None else None

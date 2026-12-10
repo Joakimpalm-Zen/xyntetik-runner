@@ -147,7 +147,7 @@ def main():
         # path (see the docstring); the prefix cache keeps it to one pass
         # per prompt, so it costs almost nothing here
         cmd = [args.runner, "-m", args.model, "--serve", "--port", str(port),
-               "--no-tray", "--gpu", "off", "-b", "1", *tflag]
+               "--gpu", "off", "-b", "1", *tflag]
         if adapter:
             cmd += ["--lora", str(adapter)]
         srv = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,

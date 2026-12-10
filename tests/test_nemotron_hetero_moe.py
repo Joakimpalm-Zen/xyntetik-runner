@@ -62,7 +62,7 @@ def pair(request, tmp_path_factory):
 def score(runner_bin, model, chunked=False):
     env = dict(os.environ, RUNNER_SCORE_CHUNKED="1" if chunked else "0")
     p = subprocess.run([str(runner_bin), "-m", str(model), "-p", PROMPT, "--score", "8",
-                        "--gpu", "off", "--no-tray"], env=env,
+                        "--gpu", "off"], env=env,
                        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
     assert p.returncode == 0, p.stderr.decode(errors="replace")
     return json.loads(p.stdout), p.stderr.decode(errors="replace")
@@ -120,7 +120,7 @@ def test_the_twin_is_a_test_the_narrow_block_moves_the_logits(runner_bin, pair, 
 def test_a_broken_per_layer_layout_is_refused_by_name(runner_bin, tmp_path, brk, needle):
     het, _ = make(tmp_path, "brk", 16, brk)
     p = subprocess.run([str(runner_bin), "-m", str(het), "-p", "hi", "-n", "1",
-                        "--gpu", "off", "--no-tray"],
+                        "--gpu", "off"],
                        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
     err = p.stderr.decode(errors="replace")
     assert p.returncode != 0, err
@@ -137,7 +137,7 @@ def test_varying_widths_on_cuda_take_no_split_and_name_the_refusal(runner_bin, t
     if (caps.get("gpu") or {}).get("backend") != "cuda":
         pytest.skip("the refusal is CUDA-side")
     het, _ = make(tmp_path, "cuda", 0)
-    p = subprocess.run([str(runner_bin), "-m", str(het), "-p", "hi", "-n", "1", "--no-tray"],
+    p = subprocess.run([str(runner_bin), "-m", str(het), "-p", "hi", "-n", "1"],
                        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
     err = p.stderr.decode(errors="replace")
     assert p.returncode == 0, err

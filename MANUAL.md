@@ -123,8 +123,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 A successful response is JSON with the reply in `choices[0].message.content`.
 The exact wording depends on generation settings. Stop the server with Ctrl-C
-in its terminal. On macOS and Windows the [desktop tray](#desktop-tray) can
-remain running afterwards.
+in its terminal.
 
 <details>
 <summary>Send the same request in Windows PowerShell</summary>
@@ -153,7 +152,7 @@ $response.choices[0].message.content
 
 | I want to… | Start here |
 |---|---|
-| Chat or run a prompt | [Everyday commands](#everyday-commands) or the [desktop tray](#desktop-tray) |
+| Chat or run a prompt | [Everyday commands](#everyday-commands) |
 | Connect an app or coding agent | [Serving and APIs](#serving-and-apis), [coding-agent evidence](#coding-agent-evidence), [Python client](python/README.md), [TypeScript client](clients/typescript/README.md) |
 | Generate JSON or tool calls | [Tool-call recovery](#truncation) and [structured output](#structured-output) |
 | Gate a model's decision on its confidence | [`confirm_below` and decision records](#structured-output), [docs/decision-record.md](docs/decision-record.md) |
@@ -203,8 +202,7 @@ adapter, with a provenance sidecar. [Adaptation](#adaptation)
 **A model that lives on your workstation.** `--info fit` answers whether a model
 fits from its header before the download; processes on one GPU share a VRAM
 registry instead of crashing each other; an idle server unloads on a timer or
-lets the operating system reclaim its memory; a tray on macOS and Windows
-starts and stops it. [Designed to stay on](#designed-to-stay-on)
+lets the operating system reclaim its memory. [Designed to stay on](#designed-to-stay-on)
 
 **Smaller files that keep their quality.** Requantize with a per-tensor type
 plan, prune experts, or remove whole sublayers, and measure each result
@@ -244,7 +242,7 @@ A map of what the binary does, with the section that documents each part.
   [models and conversion](#models-and-conversion)
 - **Hardware and coexistence.** CPU (AVX2/FMA, NEON), CUDA with tensor cores,
   Metal; `--info caps`, `--info fit` and `--info doctor`; a cross-process VRAM registry;
-  evictable weights; a desktop tray on macOS and Windows; a container image
+  evictable weights; a container image
   on GHCR; the opt-in T3 build for the same bytes on any machine.
   [Runtime and hardware](#runtime-and-hardware), [builds](#build-and-platforms)
 - **Evidence.** Admission against the publisher's reference implementation,
@@ -558,7 +556,7 @@ These capabilities help when managing several models or evaluating decisions:
   model file and returns one JSON document containing live RAM/VRAM, backend and
   GPU limits, CPU and GPU quant lists, admitted architectures (and apart, under
   `architectures_pending`, any that load before a real file of theirs is validated,
-  each with why), placement modes, and model-count limits. A supervisor, tray controller, or CI job can reject an
+  each with why), placement modes, and model-count limits. A supervisor or CI job can reject an
   incompatible placement before dispatch, which removes a whole class of
   load-wait-fail-retry loops. For a specific file, `--info fit` answers the same
   question from the model's GGUF header - the first few megabytes - so a ranged
@@ -785,88 +783,6 @@ evaluation (the record names another hash). `--require-eval fidelity`
 `--trust-key` the evaluation must be signed by that key. The script exits
 0 when every threshold passed, 1 when one failed (the record still says
 so), 2 on an error.
-
-## Desktop tray
-
-macOS, Windows and Linux desktops ship a menu-bar / notification-area
-controller. It lists every runner instance live on the machine - however it
-was started - with the models each has loaded, and lets you stop any of them,
-pick a GGUF, and start a desktop-managed server.
-
-On Linux the tray is a StatusNotifierItem with a D-Bus menu on the session
-bus, run live on Ubuntu's GNOME desktop with its AppIndicator extension (on by
-default there). KDE Plasma, and XFCE or Cinnamon with their tray plugins, host
-the same protocol but have not been run live. The bus library (libdbus-1) is
-loaded only when a tray starts, so a machine without it, without a session
-bus, without a display or without a tray host (stock GNOME without the
-AppIndicator extension, a headless server) loses only the tray: `--tray` ends
-with one line saying which is missing and exit code 1, and every other command
-is unchanged. A tray whose host goes away waits 30 s for it to come back (a
-shell restart), then ends as Quit does: the server it started stops with it,
-and a server someone else started keeps running
-([details](docs/tray-controller.md#linux-when-the-tray-host-or-the-bus-goes-away)). The icon is drawn light, for GNOME's dark top bar; on Linux it
-cannot follow the theme.
-
-### When it appears
-
-The tray follows a session you sit with, and is left running afterwards so the
-next model can be loaded from it.
-
-| Invocation | Tray |
-|---|---|
-| `runner` with no arguments at a terminal, or a double-click | yes |
-| `runner -m model.gguf --serve` | yes |
-| `runner -m model.gguf -i` | yes |
-| `runner -m model.gguf -p "..."` | no |
-| `--info caps`, `--rewrite`, `--bench-json`, `--version` | no |
-| anything with `--tray off` | no |
-| pipes, scripts, CI | no |
-| Linux without a desktop session (no session bus, no display, or no tray host on the bus) | no |
-
-A terminal on **either** stdin or stdout is what counts as "a person launched
-this", so `runner --serve > server.log` still raises one while CI, which
-usually has neither, does not. On Linux the run also needs a desktop session
-a tray can show in: a session bus, `WAYLAND_DISPLAY` or `DISPLAY`, and a tray
-host owning `org.kde.StatusNotifierWatcher` on that bus. A one-shot `-p` run raises nothing on purpose:
-a two-second process should not leave a menu-bar icon behind it.
-
-`--tray` means *be* the tray rather than run a model. It is required wherever
-there is no terminal - launchd, Task Scheduler, a service wrapper - because
-every launch in the table above needs one. `--tray off` opts out everywhere.
-
-One tray runs per machine; a second exits naming the pid that owns the icon.
-The tray is spawned detached with its own session, so stopping a server with
-Ctrl-C leaves the menu bar alone, and it outlives the run that raised it.
-
-### Icon states
-
-The Xyntetik ensö, the same drawing as the brand mark on xyntetik.com. On
-macOS it is a template image, so it follows light and dark menu bars.
-
-| State | Glyph | Meaning |
-|---|---|---|
-| Idle | the bare ensö | No runner registered. |
-| Model loaded | ensö with the spark on its end | A runner is up with a model resident, nothing in flight. |
-| Running | the full Runner mark: ensö, spark and three streaks | Inference is in flight. |
-
-A menu-bar template image cannot animate, so the streaks are what says
-"moving": the ring itself is the same in every state.
-
-"Loaded" and "running" are told apart by `active_requests` from `/health`,
-polled on the same 5-second timer that refreshes the icon - so a request
-shorter than the tick can pass unseen. It is an indicator, not telemetry. When
-the count cannot be read the icon shows "model loaded", because a server that
-is up but unreachable still has a model resident.
-
-Configuration, the instance registry, autostart, uninstall, and the headless
-validation seams are documented in
-[docs/tray-controller.md](docs/tray-controller.md).
-
-The macOS release is ad-hoc signed, not Apple-notarized. A browser download may
-therefore be blocked by Gatekeeper even when its published checksum matches.
-Verify the SHA-256 checksum first, then remove the quarantine attribute from
-the extracted binary with `xattr -d com.apple.quarantine runner`; obtaining a
-Developer ID and notarizing releases remains an owner action.
 
 ## Structured output
 
@@ -1146,7 +1062,7 @@ split keys, so nothing in it can tell another set's part: such a part is
 accepted, as llama.cpp accepts it (the format carries no set identity). A split
 set goes by the set's name whichever part opens it, the first part's file name
 (the name the other parts are derived from), wherever the model is named:
-`/v1/models`, the capabilities' `resident`, the discovery record the tray reads,
+`/v1/models`, the capabilities' `resident`,
 `--score`'s `score_route.model` and `--info doctor`'s `model` (each with the
 whole set's bytes), `--bench-json`'s `model`, `--decide`'s `model`, and the
 load line, which names the first part and ends `| a split set of N parts`. Where
@@ -1675,7 +1591,6 @@ silently dropped branch.
 | Sampling | Greedy, temperature, top-k, top-p, min-p, repeat penalty, stop strings, JSON/schema constraints, speculative decoding. A NaN logit (a defect upstream) gets no probability in any build; if every candidate is NaN, the lowest id is returned and the sampler says so once. |
 | Context | Batched prefill, f16/q8 KV, linear/YaRN/llama-3 scaling, automatic extension. |
 | Serving | Chat Completions, Responses, legacy completions, embeddings, Anthropic Messages, SSE, parallel slots, model swap, prefix reuse. |
-| Desktop | macOS menu bar and Windows notification-area controller. |
 | Provenance | Replay-verifiable transcripts; Ed25519- or ML-DSA-44-signed, chained receipts with a one-exit-code verifier; OpenSSF Model Signing verification of the loaded GGUF (key method, P-256/384/521). |
 
 Not implemented: Vulkan; TLS/auth; remote bind; remote/streamed GGUF parts; the
@@ -2535,7 +2450,6 @@ flags into unrelated feature sections.
 | `--pull REPO[:TAG]` | Download and verify what `-hf` would fetch, print the result and exit; no model is loaded. A mode of its own. [Details](#cli-pull). |
 | `-i` | Stateful interactive chat. |
 | `--serve` | Start the HTTP server. |
-| `--tray [off\|auto]` | Bare: be the macOS/Windows tray controller instead of running a model, required where there is no terminal. `off` opts out of the tray everywhere, including the one that otherwise follows `--serve` and `-i`; `auto` is that default spelled out. See [Desktop tray](#desktop-tray). |
 | `--port N` | Server port, default `8080`. Refused without `--serve`. A port another server holds is refused at startup, with `cannot bind`, on every platform. |
 | `--parallel N` | Independent inference slots, default `1`; eligible CUDA/Metal dense models use microbatched decode. Valid with `--serve`, and with `--info fit` to size the estimate for the slots. [Details](#cli-parallel). |
 | `--ttl N` | Swap-mode idle unload timeout, default `300`; `0` disables it. Refused without `--serve`. |
@@ -4065,12 +3979,6 @@ from metadata and vocabulary. Thinking channels are displayed separately.
 The server additionally reuses the longest shared prompt prefix across
 requests.
 
-On macOS and Windows, a session you sit with - a bare invocation, `--serve`, or
-`-i` - also raises the desktop tray, which is left running afterwards. One-shot
-`-p` runs, tooling modes, pipes, scripts, CI, and Linux keep text-mode
-behavior, and `--tray off` opts out everywhere. A run refused by an argument
-check raises nothing: the tray is detached, so one spawned by a process that
-then exits would outlive it. See [Desktop tray](#desktop-tray).
 
 ### Older spellings
 
@@ -4082,7 +3990,6 @@ and `runner --help` present the current one.
 |---|---|
 | `--json FILE` | `--json-schema FILE` |
 | `--think off` | `--no-think` |
-| `--tray off` | `--no-tray` |
 | `--gpu N` | `--gpu-layers N` |
 | `--reserve vram=P,ram=P,cpu=P` | `--reserve-vram P`, `--reserve-ram P`, `--reserve-cpu P` |
 | `--rope linear=F,yarn=F,base=F` | `--rope-scale F`, `--yarn-factor F`, `--rope-base F` |
@@ -4563,7 +4470,7 @@ Kernel knobs and A/B arms, and two environment controls:
 | `RUNNER_TRAIN_DEVICE_STEP=0` | Keeps `--train-gpu`'s FFN on the host: its products on the device, the adapter's passes and the activation on the CPU, as before the device-resident FFN. For comparison; the two give different bits within the tolerance. Without it, a dense gated SiLU FFN runs on the device when the device holds every tensor, and the run says so once on stderr, or why not. |
 | `RUNNER_TRAIN_MM_KERNEL=warp`, `RUNNER_TRAIN_MVT_KERNEL=chain` | `--train-gpu`'s kernel families, for comparison: `warp` takes the per-warp training matmuls instead of the register-blocked ones (the arithmetic before R8.20), and `chain` the CPU chain's transpose matvec in device mode. Within a family every column gets the same bits; across families they differ, so one family serves a whole run. Read per call, so the training gate can compare them. |
 | `RUNNER_CURL=PATH` | The curl program Hub downloads run (default `curl` on `PATH`). The tests point it at a stand-in. |
-| `RUNNER_UNVERIFIED_LEASE_TTL=SECONDS` | How long a lease record whose owner can be neither proven alive nor dead is honoured (default 900). An older one ages out, so a crashed owner does not hold its instance for ever. The engine and the Python client both read it. |
+| `RUNNER_UNVERIFIED_LEASE_TTL=SECONDS` | How long a lease record whose owner can be neither proven alive nor dead is honoured (default 900). An older one ages out, so a crashed owner does not hold its instance for ever. The Python client reads it; the engine no longer takes the lease (R25.1). |
 
 The diagnostics, each on stderr unless it names a file:
 
@@ -6207,7 +6114,6 @@ src/api_responses.c   OpenAI Responses translation
 src/api_anthropic.c   Anthropic Messages translation
 src/registry.c        model swap and unload lifecycle
 src/vramreg.c         cross-process VRAM ownership and bounded waiting
-src/tray*.c           macOS/Windows desktop controller
 src/compat.c          platform process, memory, mmap, clock, and socket helpers;
                       the UTF-8 doors to file names, argv and the environment
 src/runner.rc         Windows resources: the UTF-8 application manifest

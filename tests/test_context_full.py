@@ -39,7 +39,7 @@ def model(tmp_path_factory):
 
 def oneshot(exe, model, *args):
     p = subprocess.run([str(exe), "-m", str(model), "-p", "the runner trains the",
-                        "--temp", "0", "--gpu", "off", "-t", "2", "--no-tray", *args],
+                        "--temp", "0", "--gpu", "off", "-t", "2", *args],
                        cwd=ROOT, capture_output=True, text=True, timeout=120)
     assert p.returncode == 0, p.stderr
     return p.stderr

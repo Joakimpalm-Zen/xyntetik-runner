@@ -363,7 +363,7 @@ def smoke_one(row, backend, dc, model_paths, runner, caps, manifest, pins_dir,
 
     # --adapt-info answers for the model the configuration trains and serves
     # on: for a companion, the trunk or base it runs with
-    p = run(runner + ["-m", model, "--adapt-info", "--no-tray"], timeout)
+    p = run(runner + ["-m", model, "--adapt-info"], timeout)
     if p.returncode != 0:
         raise SystemExit("--adapt-info failed: " + p.stderr.decode(errors="replace"))
     adapt = json.loads(p.stdout)

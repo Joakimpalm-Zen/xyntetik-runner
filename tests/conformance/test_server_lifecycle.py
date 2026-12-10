@@ -339,8 +339,7 @@ def test_signal_during_startup_aborts_startup():
     # survivor in either will at least say where startup was.
     for delay in [0.0003, 0.0005, 0.0008, 0.001, 0.002, 0.005] * 2:
         proc = subprocess.Popen(
-            [exe, "-m", model, "--serve", "--no-tray",
-             "--port", str(free_port()),
+            [exe, "-m", model, "--serve", "--port", str(free_port()),
              "--parallel", "2", "-c", "1024", "--gpu", "off"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
@@ -507,8 +506,7 @@ def _serve_on_a_pipe(model_spec, parallel, env_extra):
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     port = free_port()
     r, w = os.pipe()
-    argv = [find_runner(root), "-m", model_spec, "--serve", "--no-tray",
-            "--port", str(port), "--parallel", str(parallel), "-c", "1024",
+    argv = [find_runner(root), "-m", model_spec, "--serve", "--port", str(port), "--parallel", str(parallel), "-c", "1024",
             "--gpu", "off"]
     proc = subprocess.Popen(argv, stdout=w, stderr=w, env=dict(os.environ, **env_extra))
     os.set_blocking(r, False)   # this end only: the server holds its own copy of w

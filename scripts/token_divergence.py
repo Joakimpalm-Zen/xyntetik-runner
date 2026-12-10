@@ -231,7 +231,7 @@ def main():
     procs = []
     try:
         procs.append(subprocess.Popen(
-            [args.runner, "--serve", "--no-tray", "-m", args.model,
+            [args.runner, "--serve", "-m", args.model,
              "-c", str(args.ctx),
              "--port", "18201", "--gpu", "off"] + run_extra,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))

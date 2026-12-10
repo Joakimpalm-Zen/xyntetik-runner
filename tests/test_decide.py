@@ -54,7 +54,7 @@ def server(runner_bin, model):
     port = _free_port()
     proc = subprocess.Popen(
         [str(runner_bin), "-m", str(model), "--serve", "--port", str(port),
-         "-c", "512", "--gpu", "off", "--no-tray", "-t", "2"],
+         "-c", "512", "--gpu", "off", "-t", "2"],
         cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     base = f"http://127.0.0.1:{port}"
     deadline = time.time() + 60

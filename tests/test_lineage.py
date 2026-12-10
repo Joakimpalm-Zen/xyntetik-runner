@@ -255,8 +255,7 @@ def test_a_servers_receipts_show_versions_timeline_and_lineage(runner_bin, tmp_p
     _chain(runner_bin, tmp_path)
     port = _free_port()
     srv = subprocess.Popen(
-        [str(runner_bin), "--serve", "--port", str(port), "--gpu", "off", "--no-tray",
-         "-m", f"a={tmp_path / 'final.gguf'},b={tmp_path / 'merged.gguf'}",
+        [str(runner_bin), "--serve", "--port", str(port), "--gpu", "off", "-m", f"a={tmp_path / 'final.gguf'},b={tmp_path / 'merged.gguf'}",
          "--receipts", "rc", "--sign-key", "key.json"],
         cwd=tmp_path, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:

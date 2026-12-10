@@ -303,7 +303,7 @@ def test_cli_chat_starts_where_its_prompt_left_the_turn(exe, qwen3_model, family
     opened the thought block shows its first tokens as [thinking], one that
     did not shows them as the answer."""
     argv = [str(exe), "-m", str(qwen3_model), "--chat-template", family, "-i", "-n", "8",
-            "--temp", "0", "--no-tray", "-c", "2048"] + ([flag] if flag else [])
+            "--temp", "0", "-c", "2048"] + ([flag] if flag else [])
     p = subprocess.run(argv, input=b"Hello\n", capture_output=True, timeout=120)
     assert p.returncode == 0, p.stderr[-400:]
     assert (b"[thinking]" in p.stdout) == primed, (family, flag, p.stdout[-200:])

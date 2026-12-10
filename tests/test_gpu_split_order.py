@@ -66,7 +66,7 @@ def _run(model, *extra):
     # (twelve layers emit lone 0xC4 bytes), and the CLI writes the model's
     # bytes as they are: compare them as bytes, not as decoded text.
     p = subprocess.run([str(EXE), "-m", str(model), "-p", "The quick brown", "-n", "8",
-                        "--temp", "0", "-t", "2", "--no-tray", *extra],
+                        "--temp", "0", "-t", "2", *extra],
                        capture_output=True, timeout=300, cwd=ROOT)
     err = p.stderr.decode("utf-8", "replace")
     assert p.returncode == 0, err

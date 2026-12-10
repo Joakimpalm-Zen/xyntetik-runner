@@ -3349,10 +3349,16 @@ static const char *const RUNNER_SWITCH_INERT[] = {
     "RUNNER_HF_CACHE", "RUNNER_CURL", "RUNNER_PREFIX_CACHE_MB",   // downloads, the server's prefix cache
     "RUNNER_TEST_BUILD_DIRTY", // marks a training build dirty: it can only take a claim down
     "RUNNER_BATCH_QWEN35",     // qwen35's CUDA decode microbatch off (read when a batch is first created): every column's bits are its solo step's (test-cuda-batch-q35)
+    // read by a client, never by this binary, and set in the environment a runner starts in: the Python
+    // client's lease view (python/src/xyntetik_runner/lease.py, MANUAL's environment table; the engine
+    // stopped reading it when R25.1 removed its lease), and the key the manual's Codex setup exports
+    // before starting the server (env_key = "RUNNER_API_KEY"). tests/test_unknown_switches.py scans the
+    // clients and the manual for such names.
+    "RUNNER_UNVERIFIED_LEASE_TTL", "RUNNER_API_KEY",
     // test seams that only wait (a sleep between steps, chunks or phases) or print
     "RUNNER_TEST_STEP_DELAY_MS", "RUNNER_TEST_PREFILL_DELAY_MS", "RUNNER_TEST_LOAD_DELAY_MS",
     "RUNNER_TEST_REQUEST_TAIL_MS", "RUNNER_TEST_DRAIN_GRACE_MS", "RUNNER_TEST_DRAIN_HARD_MS",
-    "RUNNER_TEST_DRAIN_LATE_MS", "RUNNER_TEST_INSTANCE_SWEEP_DELAY_MS",
+    "RUNNER_TEST_DRAIN_LATE_MS",
     "RUNNER_TEST_KV_DUMP",     // prints a KV row's hash
     "RUNNER_TEST_REC_DUMP",    // prints the recurrent fold after a prompt feed (R4.48.34)
     "RUNNER_TEST_IDENTITY_WAIT",   // waits before the route identity is taken (R20)

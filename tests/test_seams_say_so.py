@@ -34,8 +34,7 @@ def _backend():
 
 def _load(tmp_path, free_mb):
     env = dict(os.environ, RUNNER_TEST_VRAM_FREE_MB=str(free_mb), RUNNER_VRAM_REGISTRY_DIR=str(tmp_path))
-    p = subprocess.run([str(_runner_or_skip()), "-m", str(MODEL), "-p", "x", "-n", "1", "--temp", "0",
-                        "--no-tray"], cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+    p = subprocess.run([str(_runner_or_skip()), "-m", str(MODEL), "-p", "x", "-n", "1", "--temp", "0"], cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
     assert p.returncode == 0, p.stderr[-800:]
     return p.stderr
 

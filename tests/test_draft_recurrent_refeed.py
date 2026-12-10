@@ -43,7 +43,7 @@ def pair(tmp_path_factory):
 
 def _run(runner_bin, target, *extra):
     p = subprocess.run([runner_bin, "-m", str(target), "-p", PROMPT, "-n", "48", "--temp", "0",
-                        "--gpu", "off", "-t", "2", "--no-tray", *extra],
+                        "--gpu", "off", "-t", "2", *extra],
                        cwd=ROOT, capture_output=True, timeout=300)
     assert p.returncode == 0, p.stderr.decode(errors="replace")
     return p

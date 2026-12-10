@@ -90,8 +90,7 @@ def test_the_grouped_kernel_is_the_one_that_runs(exe, tmp_path):
     for gqa in (1, 0):
         env = dict(os.environ, RUNNER_METAL_ATTN_GQA=str(gqa),
                    RUNNER_METAL_ATTN_CHUNK="16", RUNNER_METAL_STATS="1")
-        p = subprocess.run([exe, "-m", str(model), "-p", PROMPT, "-n", "8", "--temp", "0",
-                            "--no-tray"], env=env,
+        p = subprocess.run([exe, "-m", str(model), "-p", PROMPT, "-n", "8", "--temp", "0"], env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
         assert p.returncode == 0
         seen = [int(line.split("gqa ")[1].split(")")[0])

@@ -75,7 +75,7 @@ def _serve(runner_bin, spec, *extra):
     port = _free_port()
     proc = subprocess.Popen(
         [str(runner_bin), "-m", spec, "--serve", "--port", str(port),
-         "-c", "512", "--gpu", "off", "--no-tray", *extra],
+         "-c", "512", "--gpu", "off", *extra],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         base = f"http://127.0.0.1:{port}"

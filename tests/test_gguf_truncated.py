@@ -41,7 +41,7 @@ def test_a_cut_file_is_named_truncated_with_its_sizes(runner_bin, toy, tmp_path,
     cut = cuts(toy)[which]
     t = tmp_path / "cut.gguf"
     t.write_bytes(toy.read_bytes()[:cut])
-    p = subprocess.run([str(runner_bin), "-m", str(t), "-p", "hi", "--gpu", "off", "--no-tray"],
+    p = subprocess.run([str(runner_bin), "-m", str(t), "-p", "hi", "--gpu", "off"],
                        cwd=ROOT, capture_output=True, text=True, timeout=60)
     assert p.returncode == 1, p.stderr
     err = p.stderr

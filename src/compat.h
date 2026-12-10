@@ -289,7 +289,7 @@ void plat_utf8_startup(int *argc, char ***argv);
 
 // The doors convert in buffers of their own and hand nothing back to free,
 // apart from plat_executable_path and plat_console_read_line. That matters:
-// the tests/test_*_oom.c gates compile model.c, instances.c and others with
+// the tests/test_*_oom.c gates compile model.c and others with
 // counting allocators, and read a free() there of memory compat.c allocated
 // as a release with no allocation behind it. None of those modules calls the
 // two that do hand memory back.

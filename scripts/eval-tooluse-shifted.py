@@ -145,7 +145,7 @@ def runner_version(binary):
 def serve(args, adapter, port):
     """Launch the runner server."""
     cmd = [args.runner, "-m", args.model, "--serve", "--port", str(port),
-           "--no-tray", "--gpu", getattr(args, "gpu", "off")]
+           "--gpu", getattr(args, "gpu", "off")]
     if args.threads > 0:
         cmd += ["-t", str(args.threads)]
     if adapter:

@@ -60,13 +60,8 @@ def _free_port():
 def _serve(runner_bin, model_spec, *extra):
     port = _free_port()
     proc = subprocess.Popen(
-        # --no-tray is load-bearing, not tidiness: the tray deliberately
-        # OUTLIVES the session that raised it (README: "LEFT RUNNING
-        # afterwards"), so without it every server this fixture starts
-        # leaks a process that holds runner.exe open and the next build
-        # fails to link on Windows with "Permission denied".
         [str(runner_bin), "-m", str(model_spec), "--serve", "--port", str(port),
-         "-c", "512", "--gpu", "off", "--no-tray", *extra],
+         "-c", "512", "--gpu", "off", *extra],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         base = f"http://127.0.0.1:{port}"
@@ -134,11 +129,7 @@ def test_one_entry_registry_still_takes_the_override(runner_bin, model):
 
 
 def _run(runner_bin, *args):
-    # --no-tray for the same reason _serve passes it: the swap-set case below
-    # invokes --serve, and the tray is raised BEFORE the refusal is printed,
-    # then deliberately outlives the session. A one-shot -p never raises one,
-    # but passing it unconditionally keeps that from being a trap later.
-    return subprocess.run([str(runner_bin), "--gpu", "off", "--no-tray", *args],
+    return subprocess.run([str(runner_bin), "--gpu", "off", *args],
                           cwd=ROOT,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           timeout=60)
@@ -181,7 +172,7 @@ def test_registry_refuses_an_empty_entry(runner_bin, model, registry):
     port = _free_port()
     log = tempfile.TemporaryFile()
     proc = subprocess.Popen(
-        [str(runner_bin), "--gpu", "off", "--no-tray", "-m",
+        [str(runner_bin), "--gpu", "off", "-m",
          registry.format(model=model), "--serve", "--port", str(port)],
         cwd=ROOT, stdout=subprocess.DEVNULL, stderr=log)
     try:

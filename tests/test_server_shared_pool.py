@@ -52,7 +52,7 @@ def _start(model, parallel):
     port = _free_port()
     proc = subprocess.Popen(
         [RUNNER, "-m", model, "--serve", "--port", str(port), "--gpu", "off",
-         "--no-tray", "-t", "4", "--parallel", str(parallel), "-c", "256"],
+         "-t", "4", "--parallel", str(parallel), "-c", "256"],
         cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     deadline = time.time() + 60
     while time.time() < deadline:

@@ -200,7 +200,7 @@ def test_receipt_names_actual_tiles_and_refuses_missing_schedule(runner_bin, mod
 
         def verify(path, extra_env=None):
             return subprocess.run([runner_bin, "-m", str(model), "--verify", str(path),
-                                   "--ignore-eos", "--no-tray"], capture_output=True, text=True,
+                                   "--ignore-eos"], capture_output=True, text=True,
                                   timeout=120, env=dict(env, **(extra_env or {})))
         def tiled_steps(path):
             return sum(c for _, c, _ in json.loads(path.read_bytes())["profile"]["route"]["micro_steps"])

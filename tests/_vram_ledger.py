@@ -39,7 +39,7 @@ def probe_ledger_name(runner, model, directory, env, cwd):
     """The ledger name a load on this host writes: one short load into an empty registry directory.
     For a test that must write a claim before its own load, when there is no file to find yet."""
     assert not ledgers(directory), f"the probe needs an empty registry directory: {directory}"
-    r = subprocess.run([str(runner), "-m", str(model), "-p", "hi", "-n", "1", "--temp", "0", "--no-tray"],
+    r = subprocess.run([str(runner), "-m", str(model), "-p", "hi", "-n", "1", "--temp", "0"],
                        cwd=cwd, env=dict(env, RUNNER_VRAM_REGISTRY_DIR=str(directory)),
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120)
     assert r.returncode == 0, r.stderr.decode(errors="replace")[-800:]

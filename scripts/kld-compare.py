@@ -43,8 +43,7 @@ from server_probe import BIND_ATTEMPTS, port_flag_given, require_served, start_o
 
 def start_server(runner, model, port, threads=0, ctx=0, attempts=BIND_ATTEMPTS, avoid=()):
     def _spawn(p):
-        cmd = [runner, "-m", model, "--serve", "--no-tray",
-               "--port", str(p), "--gpu", "off"]
+        cmd = [runner, "-m", model, "--serve", "--port", str(p), "--gpu", "off"]
         # server-mode passthrough (the lab, 2026-09-23)
         if threads > 0:
             cmd += ["-t", str(threads)]

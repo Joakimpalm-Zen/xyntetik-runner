@@ -8,8 +8,6 @@
 #include "dpo.h"
 #include "hfhub.h"
 #include "runner.h"
-#include "instances.h"
-#include "tray.h"
 
 #include "compat.h"
 #include "json.h"
@@ -46,16 +44,10 @@
 #include "pmath.h"
 #include "model_roster.h"
 
-// Bare-invocation tray launch needs to know whether a human is at the other
-// end: a piped/redirected probe (CI, scripts, `runner | head`) must get usage
-// text, never a GUI event loop. plat_is_terminal answers it per platform (on
-// Windows a console, not any character device: NUL is one).
 #ifdef _WIN32
 #include <io.h>
-#define RUNNER_TTY(f) plat_is_terminal(_fileno(f))
 #else
 #include <unistd.h>
-#define RUNNER_TTY(f) plat_is_terminal(fileno(f))
 #endif
 #include <sys/stat.h>
 
@@ -1076,15 +1068,6 @@ static void usage_to(FILE *f, const char *prog) {
         "                 (appended after -p text)\n"
         "  -i             interactive chat mode\n"
         "  --serve        HTTP server mode (OpenAI-compatible API)\n"
-        "  --tray [off|auto]  bare: BE the desktop tray/menu-bar controller\n"
-        "                 (macOS, Windows) instead of running a model. Required\n"
-        "                 when there is no terminal (launchd, Task Scheduler, a\n"
-        "                 service wrapper); bare `runner` at a terminal, or a\n"
-        "                 double-click, does the same. auto (the default): the\n"
-        "                 tray follows a session you sit with (--serve, -i) at\n"
-        "                 a terminal and is LEFT RUNNING afterwards; one-shot\n"
-        "                 -p runs and tooling modes never raise one. off: no\n"
-        "                 tray at all\n"
         "  --port N       server port (default 8080; --serve only)\n"
         "  --parallel N   parallel inference slots in server mode (default 1)\n"
         "                 -m \"name=path,name2=path2\" serves multiple models,\n"
@@ -1455,7 +1438,7 @@ static void usage_to(FILE *f, const char *prog) {
         "  --parent-pid N exit when process N dies, not when the thread that\n"
         "                 launched this one does (supervisor cleanup)\n\n"
         "older spellings, still accepted and meaning the same: --json-schema F\n"
-        "(--json F); --no-think (--think off); --no-tray (--tray off); --gpu-layers N\n"
+        "(--json F); --no-think (--think off); --gpu-layers N\n"
         "(--gpu N); --reserve-vram P, --reserve-ram P, --reserve-cpu P (--reserve\n"
         "vram=P,...); --rope-scale F, --yarn-factor F, --rope-base F (--rope\n"
         "linear=F, yarn=F, base=F); --mtp, --mtp-file F, --draft-lookup (--draft mtp,\n"
@@ -1654,16 +1637,6 @@ static void usage_train_to(FILE *f) {
 // and the usage would put the error hundreds of lines above it (R10.19).
 static void usage_pointer(void) { fputs("see runner --help\n", stderr); }
 
-// No arguments, or only the tray opt-outs: --no-tray is there for wrappers that
-// want a bare runner guaranteed text-only, so that run is a bare one too.
-static bool invoked_bare(int argc, char **argv) {
-    for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--no-tray")) continue;
-        if (!strcmp(argv[i], "--tray") && i + 1 < argc) { i++; continue; }
-        return false;
-    }
-    return true;
-}
 
 // --transcript capture: stream to stdout AND keep the exact bytes for the
 // record (the transcript's output.text is what the terminal saw, verbatim)
@@ -2640,8 +2613,8 @@ typedef struct {
     // serving
     int port, parallel, ttl;
     long parent_pid;
-    bool no_tray, force_uncertified;
-    bool bare;   // nothing asked of this run: see invoked_bare
+    bool force_uncertified;
+    bool bare;   // nothing asked of this run: no arguments at all
     // R1.2.2: per-request receipts in serve mode
     const char *receipts_dir;
     int receipts_keep;
@@ -2803,7 +2776,7 @@ static void cli_opts_init(cli_opts *o) {
 
 
 // The flags, in order. Parsing stops where an early exit stands (--version,
-// --help, --tray), so a flag after one is never read; *rc is the process exit
+// --help), so a flag after one is never read; *rc is the process exit
 // status whenever this returns false.
 // R8.17: notes the first recipe flag (--lr-schedule, --train-batch, ...) so a
 // run without --train can refuse it by name; true, so it reads as a condition.
@@ -2851,7 +2824,6 @@ static const cli_opt CLI_OPTS[] = {
     { "-i", NULL, OPT_FLAG, false, OPT_AT(bool, interactive), OPT_NONE, 0, 0 },
     { "-v", NULL, OPT_FLAG, false, OPT_AT(bool, verbose), OPT_NONE, 0, 0 },
     { "--serve", NULL, OPT_FLAG, false, OPT_AT(bool, serve), OPT_NONE, 0, 0 },
-    { "--no-tray", NULL, OPT_FLAG, false, OPT_AT(bool, no_tray), OPT_NONE, 0, 0 },
     { "--force-uncertified", NULL, OPT_FLAG, false, OPT_AT(bool, force_uncertified), OPT_NONE, 0, 0 },
     { "--port", NULL, OPT_INT, false, OPT_AT(int, port), OPT_AT(bool, port_given), 1, 65535 },
     { "--parallel", NULL, OPT_INT, false, OPT_AT(int, parallel), OPT_NONE, 1, 16 },
@@ -3102,17 +3074,6 @@ static bool cli_parse(cli_opts *o, int argc, char **argv, int *rc) {
             else { fprintf(stderr, "error: --think expects on, off or auto\n"); *rc = 1; return false; }
         }
         else if (!strcmp(a, "--no-think")) o->thinking = THINK_OFF;
-        // Bare --tray: BE the tray. --tray off is the standing opt-out, and
-        // no no-op: it suppresses both the bare-invocation launch above and
-        // the tray that otherwise follows a --serve or -i session below.
-        // --tray auto is that default, spelled out.
-        else if (!strcmp(a, "--tray")) {
-            const char *v = opt_operand(argc, argv, &i);
-            if (!v) { *rc = tray_main(); return false; }
-            if (!strcmp(v, "off")) o->no_tray = true;
-            else if (!strcmp(v, "auto")) o->no_tray = false;
-            else { fprintf(stderr, "error: --tray expects off or auto, or nothing (be the tray)\n"); *rc = 1; return false; }
-        }
         // --json alone constrains to one JSON object; --json FILE to the
         // schema in FILE (the two are different constraints, and a record
         // names the one it ran under)
@@ -4782,12 +4743,6 @@ static bool cli_model_flags_ok(const cli_opts *o, int *tmpl_override) {
     return true;
 }
 
-// The tray follows a session a person sits with (a server, an interactive chat)
-// and stays afterwards; one-shot -p runs and tooling modes raise nothing. A
-// terminal on EITHER stdin or stdout means a person (so `runner --serve > log`
-// counts); --no-tray opts out. main() calls this after every argument check a
-// serve or chat run can fail, so a refused run leaves no detached tray holding
-// the executable; a run that fails later, at model load, still raises it.
 // Why the last feed or generation stopped on a forward that returned no row,
 // or NULL when none did: the device (e->fwd_failed: the instance computes no
 // more rows) or anything else (e->oom: an allocation, a refusal). Never a
@@ -4805,23 +4760,6 @@ static const char *cli_gen_fault(const engine *e) {
     return e->fwd_failed ? "a forward failed on the device"
          : e->oom        ? "out of memory"
                          : NULL;
-}
-
-static void cli_tray_follow(const cli_opts *o) {
-#if defined(__APPLE__) || defined(_WIN32)
-    if (!o->no_tray && (o->serve || o->interactive) &&
-        (RUNNER_TTY(stdin) || RUNNER_TTY(stdout)))
-        tray_ensure_running();
-#elif defined(__linux__)
-    // the same rule, plus a desktop session a tray could show in (a session
-    // bus, a display, a tray host on that bus): a headless serve, or a GNOME
-    // without the AppIndicator extension, spawns no tray that would only fail
-    if (!o->no_tray && (o->serve || o->interactive) &&
-        (RUNNER_TTY(stdin) || RUNNER_TTY(stdout)) && tray_linux_session_ok())
-        tray_ensure_running();
-#else
-    (void)o->no_tray;
-#endif
 }
 
 typedef struct {
@@ -5498,18 +5436,6 @@ static bool cli_load_model(cli_opts *o, cli_run *rt, const char *load_path, bool
                     .signature = &osr, .adapter_signature = &aosr,
                     .envelope_state = env_state, .envelope_detail = env_line });
         }
-        // Discovery registry: run modes announce themselves so the tray (or
-        // any controller) can list every live runner. Best-effort — failure
-        // never affects the run. Utility modes (--quantize/--caps/--bench)
-        // stay unregistered.
-        if (!o->bench_json && !o->quant_out) {
-            const char *named = cli_model_name(rt, load_path);   // R19.17.1: the name /v1/models lists
-            const char *bn = plat_path_base(named);
-            const char *const names[] = { bn };
-            const char *const paths[] = { named };
-            instances_register(o->serve ? "serve" : "cli", o->serve ? o->port : 0,
-                               names, paths, 1);
-        }
         if (rt->m.mtp_layers)
             fprintf(stderr, "mtp: %d predictor block(s) declared, excluded from "
                     "the backbone; %s\n", rt->m.mtp_layers,
@@ -5563,11 +5489,6 @@ static int run_serve(cli_opts *o, cli_run *rt, const wm_key *wmk, bool wm_on,
     server_set_draft_off(o->draft_off);
     if (o->n_adapters) server_set_adapters(o->adapter_names, o->adapter_paths,
                                         o->n_adapters, o->lora_scale);
-    if (registry) {
-        // swap-mode server: models come and go at runtime; the record
-        // carries none and readers ask /v1/models live
-        instances_register("serve", o->port, NULL, NULL, 0);
-    }
     int rc = server_run(registry ? NULL : &rt->m, registry ? NULL : &rt->tok,
                         o->model_path, &o->mp, o->smp, &o->ov, o->port, o->parallel, o->n_threads,
                         o->ttl, o->draft_path, o->draft_k, o->draft_lookup,
@@ -9651,16 +9572,8 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
     cli_opts *o = &opts;
     int rc;   // the exit status a step that ends the process hands back
 
-    // A bare `runner` (no arguments, a terminal on stdin AND stdout, a platform
-    // with a tray) starts the tray; scripts always pass something, and pipes and
-    // CI get usage text. --no-tray suppresses this launch and nothing else.
-#if defined(__APPLE__) || defined(_WIN32)
-    if (argc == 1 && RUNNER_TTY(stdin) && RUNNER_TTY(stdout))
-        return tray_main();
-#endif
-
     if (!cli_parse(o, argc, argv, &rc)) return rc;
-    o->bare = invoked_bare(argc, argv);
+    o->bare = argc == 1;
     if (o->pull_spec) return run_pull(o);
     if (o->sizes_only && !o->cached) {
         fprintf(stderr, "error: --sizes-only needs runner cached (--info cached)\n");
@@ -9847,7 +9760,6 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
 
     if (!cli_require_eval_ok(o, load_path)) return 1;
 
-    cli_tray_follow(o);
 
     oms_policy signing = { o->model_sig, o->model_pubkey, o->require_signed_model };
     if (cli_load_model(o, rt, load_path, registry, tmpl_override, &signing, &rc))
@@ -9948,8 +9860,6 @@ int main(int argc, char **argv) {
     // before anything reads argv or the environment: on Windows both arrive
     // in the ANSI code page unless the manifest made that UTF-8 (compat.h)
     plat_utf8_startup(&argc, &argv);
-    if (argc == 2 && !strcmp(argv[1], "--internal-instance-sweep"))
-        return instances_sweep_worker();
     // runner derive orchestrates the other modes as sub-runs of this binary
     if (argc >= 2 && !strcmp(argv[1], "derive")) return derive_main(argc - 1, argv + 1);
     char **original_argv = argv;

@@ -1309,7 +1309,7 @@ typedef struct {
     // FFN reads them. 0 = auto (platform default: on for Apple Silicon when
     // weights exceed available RAM, off elsewhere — the A/B'd split), 1 =
     // force on, -1 = force off. A flag rather than env-only because a GUI
-    // relaunch (tray LaunchAgent) does not inherit a shell's environment.
+    // relaunch (a LaunchAgent) does not inherit a shell's environment.
     int   moe_prefetch;
     // --mlock: wire the mmap'd weights into RAM so the OS cannot reclaim them.
     // Opt-in and fail-soft by design: locking 5 GB on a 16 GB laptop can cause

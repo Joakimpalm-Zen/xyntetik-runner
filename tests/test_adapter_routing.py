@@ -140,7 +140,7 @@ def test_models_and_refusals(runner_bin, fx):
                           (["--adapter", "noequals"], b"NAME=PATH"),
                           (["--adapter", f"bad name={fx['tuned']}"], b"NAME")]:
         p = subprocess.run([runner_bin, "-m", str(fx["base"]), "--serve",
-                            "--port", "1", "--no-tray", *ARGS, *extra],
+                            "--port", "1", *ARGS, *extra],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            timeout=60)
         assert p.returncode != 0 and needle in p.stderr, p.stderr[-400:]

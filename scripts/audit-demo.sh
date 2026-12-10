@@ -36,7 +36,7 @@ step "2. record 1,000 sampled tokens, signed"
 t=$(now)
 # shellcheck disable=SC2086
 "$RUNNER" $MODEL_ARGS -p "$PROMPT" -n 1000 --ignore-eos --temp 0.8 -s 42 \
-    --no-tray --transcript "$DIR/run.json" --sign-key "$DIR/key.json" \
+    --transcript "$DIR/run.json" --sign-key "$DIR/key.json" \
     > "$DIR/output.txt" 2> "$DIR/record.log" || { tail -5 "$DIR/record.log"; exit 2; }
 echo "recorded in $(since "$t"): $(wc -c < "$DIR/run.json" | tr -d ' ') bytes, output in $DIR/output.txt"
 
@@ -44,7 +44,7 @@ step "3. the verifier replays it, trusting only that key"
 t=$(now)
 # shellcheck disable=SC2086
 "$RUNNER" $MODEL_ARGS --verify "$DIR/run.json" --ignore-eos --require-signed \
-    --trust-key "$PUB" --no-tray > "$DIR/verify.log" 2>&1
+    --trust-key "$PUB" > "$DIR/verify.log" 2>&1
 rc=$?
 grep -E "VERIFIED|DIVERGED|UNVERIFIABLE" "$DIR/verify.log" | tail -n 1
 echo "exit $rc in $(since "$t")"
@@ -80,7 +80,7 @@ fails=0
 check() {  # record require-signed(0/1)
     if [ "$2" = 1 ]; then extra="--require-signed --trust-key $PUB"; else extra=""; fi
     # shellcheck disable=SC2086
-    "$RUNNER" $MODEL_ARGS --verify "$DIR/$1.json" --ignore-eos $extra --no-tray \
+    "$RUNNER" $MODEL_ARGS --verify "$DIR/$1.json" --ignore-eos $extra \
         > "$DIR/$1.log" 2>&1
     rc=$?
     why=$(grep -E '^(VERIFIED|DIVERGED|UNVERIFIABLE)' "$DIR/$1.log" | tail -n 1)

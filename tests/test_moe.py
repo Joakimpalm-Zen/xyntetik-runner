@@ -283,8 +283,8 @@ def test_moe_prefetch_flag_and_env_precedence(runner_bin, models, setup,
 
     The per-class default itself (Apple Silicon + oversubscription -> on) is
     not testable with a fixture that fits in RAM; what is pinned here is the
-    precedence chain and both hard overrides, which are what the tray and the
-    A/B harnesses depend on. The banner is the observable: the workmac A/B
+    precedence chain and both hard overrides, which are what a LaunchAgent
+    start and the A/B harnesses depend on. The banner is the observable: the workmac A/B
     voids itself without it, so its exact prefix is part of the contract.
     """
     env = dict(os.environ)

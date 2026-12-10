@@ -124,8 +124,7 @@ def test_endpoint_mode_reuses_an_already_running_server(runner_bin, small_model,
     # (Task 5a's pruned-vs-unpruned comparison will likely run this way).
     port = str(_ports(1)[0])
     proc = subprocess.Popen(
-        [str(runner_bin), "-m", str(small_model), "--serve", "--no-tray",
-         "--port", port, "--gpu", "off"],
+        [str(runner_bin), "-m", str(small_model), "--serve", "--port", port, "--gpu", "off"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         import time
@@ -182,8 +181,7 @@ def test_endpoint_mode_refuses_an_unserved_model_name(runner_bin, small_model, c
     # still write a report; now it is a one-line refusal naming the served ids
     port = str(_ports(1)[0])
     proc = subprocess.Popen(
-        [str(runner_bin), "-m", str(small_model), "--serve", "--no-tray",
-         "--port", port, "--gpu", "off"],
+        [str(runner_bin), "-m", str(small_model), "--serve", "--port", port, "--gpu", "off"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         import time
@@ -269,8 +267,7 @@ def test_a_server_already_on_the_port_is_not_scored(runner_bin, corpus, tmp_path
         pytest.skip("test.gguf fixture not built")
     taken, spare = (str(p) for p in _ports(2))
     other = subprocess.Popen(
-        [str(runner_bin), "-m", str(model), "--serve", "--no-tray",
-         "--port", taken, "--gpu", "off"],
+        [str(runner_bin), "-m", str(model), "--serve", "--port", taken, "--gpu", "off"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         import time

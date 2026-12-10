@@ -58,7 +58,7 @@ def fx(runner_bin, tmp_path_factory):
 
 def _run(runner_bin, model, *args, env=None):
     return subprocess.run([runner_bin, "-m", str(model), "-p", "the runner trains the", "-n", "12", "--temp", "0",
-                           "-s", "7", "-t", "2", "--no-tray", *map(str, args)], cwd=ROOT, stdout=subprocess.PIPE,
+                           "-s", "7", "-t", "2", *map(str, args)], cwd=ROOT, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, timeout=120, env=env or _env())
 
 
@@ -74,7 +74,7 @@ def _record(runner_bin, model, rec, *args, env=None):
 
 
 def _verify(runner_bin, model, rec, env=None):
-    v = subprocess.run([runner_bin, "-m", str(model), "--verify", str(rec), "-t", "2", "--no-tray"], cwd=ROOT,
+    v = subprocess.run([runner_bin, "-m", str(model), "--verify", str(rec), "-t", "2"], cwd=ROOT,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, env=env or _env())
     assert v.returncode == 0, v.stderr.decode(errors="replace")
     return json.loads(v.stdout)["verdict"]

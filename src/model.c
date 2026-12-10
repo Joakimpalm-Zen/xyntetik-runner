@@ -3066,7 +3066,7 @@ static bool model_load_inner(model_t *m, const char *path, const model_params *p
 //
 // Precedence: --moe-prefetch flag, then RUNNER_MOE_PREFETCH env, then the
 // per-class default above. The flag exists because env-only opt-in dies on
-// GUI relaunch: a tray started by a login LaunchAgent runs with launchd's
+// GUI relaunch: a process a login LaunchAgent starts runs with launchd's
 // environment, and a measured win that evaporates on reboot reads as a
 // regression (workmac deployment report, 2026-08-07).
 static bool moe_prefetch_default(const model_t *m, int flag) {

@@ -119,7 +119,7 @@ def test_the_route_line_names_where_a_failed_forward_ended(runner_bin, model):
     if (caps.get("gpu") or {}).get("backend") != "cuda":
         pytest.skip("needs a CUDA device for the injected forward failure")
     proc = subprocess.run([runner_bin, "-m", str(model), "-p", "hello there", "-n", "3",
-                           "--temp", "0", "--no-tray"], cwd=ROOT, stdout=subprocess.PIPE,
+                           "--temp", "0"], cwd=ROOT, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, timeout=120,
                           env=dict(os.environ, RUNNER_DEBUG_ROUTE="1",
                                    RUNNER_CUDA_INJECT_FAILURE="1"))
@@ -141,7 +141,7 @@ def test_the_closing_line_says_a_failed_forward_finished_on_the_cpu(runner_bin, 
     if (caps.get("gpu") or {}).get("backend") != "cuda":
         pytest.skip("needs a CUDA device for the injected forward failure")
     cmd = [runner_bin, "-m", str(model), "-p", "hello there", "-n", "3",
-           "--temp", "0", "--no-tray"]
+           "--temp", "0"]
     note = "gpu: this run finished on the CPU (forward failed at runtime)"
     lost = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           timeout=120, env=dict(os.environ, RUNNER_CUDA_INJECT_FAILURE="1"))
@@ -170,7 +170,7 @@ def test_gpu_fallback_fail_ends_the_run(runner_bin, model):
     if inject is None:
         pytest.skip("needs a CUDA or Metal device for the injected forward failure")
     cmd = [runner_bin, "-m", str(model), "-p", "hello there", "-n", "3",
-           "--temp", "0", "--no-tray"]
+           "--temp", "0"]
     soft = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           timeout=120, env=dict(os.environ, **inject))
     assert soft.returncode == 0, soft.stderr.decode(errors="replace")

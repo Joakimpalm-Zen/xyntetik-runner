@@ -98,6 +98,35 @@ def test_no_name_runner_knows_is_warned(runner_bin):
     assert warned == [MADE_UP], warned   # the made-up name is the live control
 
 
+def _client_names():
+    """Every RUNNER_ name a client reads, by a scan of their sources (the Python package and the TypeScript
+    client), plus every one the manual or the README tells a user to export beside a running server (the
+    Codex setup's env_key)."""
+    names = set()
+    for d in (ROOT / "python" / "src", ROOT / "clients" / "typescript" / "src"):
+        for p in d.rglob("*"):
+            if p.is_file() and p.suffix in (".py", ".ts", ".mjs", ".js"):
+                names |= set(re.findall(r"\b(RUNNER_[A-Z0-9_]+)\b", p.read_text(encoding="utf-8")))
+    for doc in ("MANUAL.md", "README.md"):
+        names |= set(re.findall(r"\bexport (RUNNER_[A-Z0-9_]+)=", (ROOT / doc).read_text(encoding="utf-8")))
+    return names
+
+
+def test_a_name_a_client_reads_is_not_warned(runner_bin):
+    """The Python client reads RUNNER_UNVERIFIED_LEASE_TTL (MANUAL's environment table), and the manual's
+    Codex setup exports RUNNER_API_KEY before starting the server: a runner started in that environment
+    must not call them ignored. A made-up name beside them still warns."""
+    names = _client_names()
+    # the scans found what they exist for (a pattern that matched nothing would pass vacuously)
+    assert {"RUNNER_UNVERIFIED_LEASE_TTL", "RUNNER_API_KEY"} <= names, names
+    env = _clean_env(**{n: "5" for n in names}, **{MADE_UP: "1"})
+    p = subprocess.run([str(runner_bin), "--version"], cwd=ROOT, env=env, capture_output=True, text=True,
+                       errors="replace", timeout=60)
+    assert p.returncode == 0, p.stderr
+    warned = re.findall(r"warning: (RUNNER_[A-Z0-9_]+) is not a Runner switch; ignored", p.stderr)
+    assert warned == [MADE_UP], warned
+
+
 def _preamble_snapshot(runner_bin, model, snaps, env):
     """The automatic preamble snapshot's file name, which carries the route identity of the rows it holds
     (tests/test_kv_snapshots.py)."""

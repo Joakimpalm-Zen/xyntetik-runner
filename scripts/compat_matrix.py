@@ -222,7 +222,7 @@ def run_chat(runner, model, params, timeout, gpu_mode="auto"):
     (2026-09-04)."""
     prompt = params.get("prompt", "What is 2+2?")
     gpu = "off" if gpu_mode == "off" else params.get("gpu", "auto")
-    cmd = [str(runner), "-m", str(model), "-i", "--no-tray", "--temp", "0",
+    cmd = [str(runner), "-m", str(model), "-i", "--temp", "0",
            "--gpu", gpu, "-n", str(params.get("max_tokens", 200))] + \
           (["--wait-for-vram", "300"] if gpu == "auto" else [])
     # The smoke asks whether the model answers and stops through its

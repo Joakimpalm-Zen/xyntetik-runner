@@ -124,6 +124,6 @@ def test_served_adapters_are_verified(runner_bin, fx, tmp_path):
     bad.write_bytes(raw)
     shutil.copyfile(fx["d"] / "fx.adapter.gguf.sig", tmp_path / "x.adapter.gguf.sig")
     p = _run(runner_bin, "-m", fx["base"], "--serve", "--port", "1",
-             "--no-tray", "--gpu", "off", "--model-pubkey", fx["pub"],
+             "--gpu", "off", "--model-pubkey", fx["pub"],
              "--adapter", f"bad={bad}")
     assert p.returncode != 0 and b"digest differs" in p.stderr, p.stderr[-400:]

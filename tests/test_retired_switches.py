@@ -175,7 +175,7 @@ def test_q8x_retired_types_print_one_notice_on_cuda(runner_bin, tiny_model):
         pytest.skip("needs a CUDA device")
     base_env = {k: v for k, v in os.environ.items() if k != "RUNNER_CUDA_Q8X"}
     cmd = [str(runner_bin), "-m", str(tiny_model), "-p", "hi", "-n", "4",
-           "--temp", "0", "-s", "1", "--no-tray", "-t", "2"]
+           "--temp", "0", "-s", "1", "-t", "2"]
     base = subprocess.run(cmd, cwd=ROOT, env=base_env, capture_output=True, timeout=60)
     assert base.returncode == 0, base.stderr.decode("utf-8", "replace")
     q8x = subprocess.run(cmd, cwd=ROOT, env={**base_env, "RUNNER_CUDA_Q8X": "1"}, capture_output=True, timeout=60)
@@ -213,7 +213,7 @@ def tiny_model(tmp_path_factory):
 def test_retired_switch_prints_one_notice_and_has_no_effect(runner_bin, tiny_model, name):
     base_env = {k: v for k, v in os.environ.items() if k not in RETIRED_WITH_NOTICE}
     cmd = [str(runner_bin), "-m", str(tiny_model), "-p", "hi", "-n", "4",
-           "--temp", "0", "-s", "1", "--gpu", "off", "--no-tray", "-t", "2"]
+           "--temp", "0", "-s", "1", "--gpu", "off", "-t", "2"]
     base = subprocess.run(cmd, cwd=ROOT, env=base_env, capture_output=True, timeout=60)
     assert base.returncode == 0, base.stderr.decode("utf-8", "replace")
     assert name.encode() not in base.stderr

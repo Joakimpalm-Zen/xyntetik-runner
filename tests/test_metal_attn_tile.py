@@ -101,7 +101,7 @@ def test_the_tiled_kernel_is_the_one_that_runs(exe, tmp_path):
     for tile in (1, 0):
         env = dict(os.environ, RUNNER_METAL_ATTN_TILE=str(tile), RUNNER_METAL_STATS="1")
         p = subprocess.run([exe, "-m", str(model), "-p", PROMPT, "-n", "2", "--temp", "0",
-                            "-b", "24", "--no-tray"], env=env,
+                            "-b", "24"], env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
         assert p.returncode == 0
         tiles = [int(line.split("(tile ")[1].split(")")[0])
@@ -117,13 +117,13 @@ def _tiles(exe, model, **env):
     detail a --score receipt names."""
     e = dict(os.environ, RUNNER_METAL_STATS="1", **env)
     p = subprocess.run([exe, "-m", str(model), "-p", PROMPT, "-n", "2", "--temp", "0",
-                        "-b", "24", "--no-tray"], env=e,
+                        "-b", "24"], env=e,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
     assert p.returncode == 0, p.stderr.decode(errors="replace")[-400:]
     tiles = [int(line.split("(tile ")[1].split(")")[0])
              for line in p.stderr.decode(errors="replace").splitlines()
              if "metal-census" in line]
-    s = subprocess.run([exe, "-m", str(model), "--score", "-p", PROMPT, "--no-tray"], env=e,
+    s = subprocess.run([exe, "-m", str(model), "--score", "-p", PROMPT], env=e,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
     assert s.returncode == 0, s.stderr.decode(errors="replace")[-400:]
     detail = json.loads(s.stdout)["score_route"]["backend_detail"]

@@ -19,7 +19,7 @@ def test_dense_group_matches_solo(runner_bin, tmp_path, kv):
         result = subprocess.run(
             [str(runner_bin), "-m", str(model), "--gpu", "auto", "-c", "512", "-b", "8",
              "--kv", kv, "-t", "2", "-p", "the river bends west below the mill. " * 8,
-             "-n", "16", "--temp", "0", "--no-tray"],
+             "-n", "16", "--temp", "0"],
             env={**env, **extra, "RUNNER_INKLING2_ROWS": str(rows)},
             capture_output=True, timeout=600,
         )

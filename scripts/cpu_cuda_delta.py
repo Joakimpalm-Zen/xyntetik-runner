@@ -26,7 +26,7 @@ from cpu_cuda_check import PROMPTS  # noqa: E402
 
 
 def run(runner, args, env):
-    p = subprocess.run([runner, *args, "--no-tray"], env=env,
+    p = subprocess.run([runner, *args], env=env,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if p.returncode != 0:
         sys.exit("runner failed: %s\n%s" % (" ".join(args), p.stderr.decode(errors="replace")[-2000:]))

@@ -40,7 +40,7 @@ failure), `tests/conformance/test_server_smokes.py` (control routes past a
 pinned slot, the 408 reaper, model swap, a self-drafting server against the
 plain one) and the torture-harness unit tests, all wired into `make test`.
 What stays a workflow step is what the suite cannot own: the strict client
-type check, the Windows tray menu and backslash path, the Windows parent-pid
+type check, the Windows backslash path, the Windows parent-pid
 watch (the test skips there), and the sanitizer and ThreadSanitizer lanes.
 
 Superseded PR runs are cancelled. Main and scheduled runs have distinct

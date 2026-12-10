@@ -51,7 +51,7 @@ def test_a_group_count_that_does_not_divide_the_width_is_refused(runner_bin, tmp
 
 def test_training_is_refused_by_name(runner_bin, tmp_path):
     m = _make(tmp_path, "g4", "--k2-horizon", "4")
-    p = subprocess.run([runner_bin, "-m", m, "--adapt-info", "--no-tray"],
+    p = subprocess.run([runner_bin, "-m", m, "--adapt-info"],
                        cwd=ROOT, capture_output=True, timeout=60)
     assert p.returncode == 0, p.stderr.decode(errors="replace")
     info = json.loads(p.stdout)

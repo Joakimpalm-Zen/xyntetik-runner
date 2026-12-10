@@ -14,7 +14,7 @@
 // "/tmp/..." literals, which on Windows resolve to C:\tmp -- a directory that
 // happens to exist on the lab box and does not on a fresh CI runner, so
 // `assert(f)` in write_manifest fired and the whole suite stopped at exit 127.
-// Every sibling test here (instances, instances_oom, tray_core, vram_rollback)
+// Every sibling test here (vram_rollback)
 // already branches on TEMP; this file was the one that did not.
 // 256, not 512: every derived path is `char[512]` and the compiler has to be
 // able to PROVE the suffix fits (the Windows build is -Werror=format-truncation).

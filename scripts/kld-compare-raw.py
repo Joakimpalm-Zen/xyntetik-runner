@@ -45,8 +45,7 @@ def server_cmd_env(runner, model, port, threads=0, ctx=0, gpu="off",
     runner flags for this side only and `env_extra` NAME=value settings for
     it (an A/B of one switch, e.g. RUNNER_CUDA_TC=0 against =1, in one
     scorer run). The scorer serves on the CPU unless `gpu` says otherwise."""
-    cmd = [runner, "-m", model, "--serve", "--no-tray",
-           "--port", str(port), "--gpu", gpu]
+    cmd = [runner, "-m", model, "--serve", "--port", str(port), "--gpu", gpu]
     # server-mode passthrough (the lab, 2026-09-23): without it the
     # rehearsal pre-started both servers by hand to pin threads and context
     if threads > 0:

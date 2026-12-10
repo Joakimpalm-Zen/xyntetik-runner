@@ -33,7 +33,7 @@ LONG = ("the quick brown fox jumps over the lazy dog and then the dog sleeps und
 def _score(exe, model, out, naive, gpu="off", route=False):
     env = dict(os.environ, RUNNER_MLA_NAIVE="1" if naive else "0")
     p = subprocess.run([str(exe), "-m", str(model), "--gpu", gpu, "-t", "2", "-c", "256", "--score", "-p", TEXT,
-                        "--score-out", str(out), "--no-tray"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                        "--score-out", str(out)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     err = p.stderr.decode(errors="replace")
     assert p.returncode == 0, err
     score = json.loads(out.read_text())
@@ -238,7 +238,7 @@ def test_a_full_batch_prefill_in_both_forms(fixture):
     for naive in (False, True):
         env = dict(os.environ, RUNNER_MLA_NAIVE="1" if naive else "0")
         p = subprocess.run([str(exe), "-m", str(model), "--gpu", "off", "-t", "2", "-c", "256", "-p", LONG,
-                            "-n", "8", "--temp", "0", "--no-tray"], env=env, stdout=subprocess.PIPE,
+                            "-n", "8", "--temp", "0"], env=env, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE)
         err = p.stderr.decode(errors="replace")
         assert p.returncode == 0, err[-2000:]
@@ -273,7 +273,7 @@ def test_the_absorbed_cache_is_one_table(fixture):
     for naive in (False, True):
         env = dict(os.environ, RUNNER_MLA_NAIVE="1" if naive else "0")
         p = subprocess.run([str(exe), "-m", str(model), "--gpu", "off", "-t", "2", "-c", str(ctx), "-p", TEXT,
-                            "-n", "1", "-v", "--no-tray"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                            "-n", "1", "-v"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         err = p.stderr.decode(errors="replace")
         assert p.returncode == 0, err[-2000:]
         got[naive] = (re.search(r"^kv cache\s+([0-9.]+) MB", err, re.M).group(1),

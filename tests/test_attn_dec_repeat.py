@@ -48,7 +48,7 @@ def _model(tmp_path, *flags):
 
 def _score(exe, model, text):
     p = subprocess.run([str(exe), "-m", str(model), "--gpu", "auto", "-c", str(N_CTX),
-                        "--score", "-p", text, "--no-tray"],
+                        "--score", "-p", text],
                        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
     assert p.returncode == 0, p.stderr.decode(errors="replace")
     return p.stdout
@@ -98,7 +98,7 @@ def test_absorbed_mla_decode_is_the_same_bytes_twice_and_the_cpus(runner_bin, tm
     n = json.loads(a)["n_scored"]
     assert n > (400 if repeats > 2 else 10), n
     p = subprocess.run([str(runner_bin), "-m", str(model), "--gpu", "off", "-c", str(N_CTX),
-                        "--score", "-p", text, "--no-tray"],
+                        "--score", "-p", text],
                        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
     assert p.returncode == 0, p.stderr.decode(errors="replace")
     ga, cpu = json.loads(a)["logprobs"], json.loads(p.stdout)["logprobs"]

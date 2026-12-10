@@ -1070,7 +1070,6 @@ def test_r2_cli_chat_stops_at_turn_header(tmp_path):
             "16",
             "--temp",
             "0",
-            "--no-tray",
             "-c",
             "1024",
         ],
@@ -1338,7 +1337,7 @@ def test_r4416_cli_interactive_think_flags(inkling_model):
 
     def _ntok(flag_args):
         p = subprocess.run([str(exe), "-m", str(inkling_model), "--chat-template", "inkling2",
-                            "-i", "-n", "1", "--temp", "0", "--no-tray", "-c", "512", "--gpu", "off",
+                            "-i", "-n", "1", "--temp", "0", "-c", "512", "--gpu", "off",
                             *flag_args],
                            input="hi\n/exit\n", capture_output=True, text=True, env=env, timeout=60)
         assert p.returncode == 0, p.stderr

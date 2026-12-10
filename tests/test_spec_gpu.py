@@ -37,7 +37,7 @@ def runner_bin():
 def run(runner_bin, *extra):
     proc = subprocess.run(
         [runner_bin, "-m", "test.gguf", "-p", "The quick brown fox",
-         "-n", "24", "--temp", "0", "--no-tray", *extra],
+         "-n", "24", "--temp", "0", *extra],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
     )
     assert proc.returncode == 0, proc.stderr.decode(errors="replace")
