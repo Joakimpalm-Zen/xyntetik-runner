@@ -146,6 +146,8 @@ test-quants-simd
 test-quants-simd.exe
 test-tc-tol
 test-tc-tol.exe
+test-qsa-score
+test-qsa-score.exe
 test-mv-tol
 test-mv-tol.exe
 test-vram-registry

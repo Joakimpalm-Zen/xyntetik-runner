@@ -1558,6 +1558,11 @@ merely dense matvec/matmul support.
   - the router selects its 8 experts on the float32 softmax probabilities (the publisher's own domain), with a tie
     going to the lower expert index.
   - A tie exactly at a cut is rare (two in 39,410 group cuts of one 5,992-token text) and is where the two can part.
+- **The scores' arithmetic.** A group's score is computed in one fixed order on every build: each head's dot product
+  by the canonical kernels' eight-lane tree with fused multiply-adds, the heads summed in order, then a division by
+  the square root of the width. It lives in one strict function (`src/qsa_score.c`, built with fast math and
+  contraction off), so the same queries and keys select the same groups on a native, release or T3 build. The
+  queries and keys themselves come from the rest of the forward, whose last bits can still differ between builds.
 - **The DeltaNet output gate.** Runner gates the DeltaNet's normed output with sigmoid on this architecture, as the
   Qwen4 config states (`output_gate_type: sigmoid`). A GGUF has no key that says which gate its checkpoint used, so a
   checkpoint trained with another gate would load and run wrongly with nothing in the file to catch it. Read the gate
@@ -4539,7 +4544,9 @@ the indexer's group selection, in the reference driver's own layout so one scrip
 `RUNNER_QSA_TRACE=dir` writes, for every layer with an indexer, `groups-LL.i32` (a row a position of
 budget / ratio int32 group ids: the complete groups the row attends, ascending, `-1` after the last)
 and `group-gap-LL.f32` (a float32 a position: this run's last kept minus its first dropped group
-score, NaN where nothing was dropped). `RUNNER_QSA_REPLAY=dir` reads `groups-LL.i32` files of that
+score, NaN where nothing was dropped), and Runner's own `group-cut-LL.f32` (a float32 a position: this
+run's cut, the budget-th largest group score, NaN where nothing was dropped, so a gap reads in units
+of its cut's ulp; the driver writes none). `RUNNER_QSA_REPLAY=dir` reads `groups-LL.i32` files of that
 layout and makes every sparse row attend the recorded groups in place of its own choice. Only a row
 with more complete groups than the budget selects anything, and only those count. At exit it prints,
 per layer, the selections imposed, how many differed from this run's own, the groups swapped, and the
