@@ -18,7 +18,7 @@
       "cuda",
       "metal"
     ],
-    "admission": "Tier 1 follows pull (policy decision 2026-10-27): it holds the project's own published files whose repository shows at least 1,000 downloads on the Hub in the last 30 days, read at each release and written into the transition that moves a row; a head or an adapter follows its base. A file under the bar, and every file another publisher maintains, is Tier 2: maintained on report, its records kept as dated evidence, never gated. A row moves back up when its repository crosses the bar at a release. An admitted row carries the pass that admitted it: the Runner version, date and device class of its validation run, written by --record from the run's result file before the row moves to Tier 1."
+    "admission": "Policy decision 2026-12-08: for the next release the owner names the Tier 1 roster; pull (the 1,000-download bar) decides only the rows he left to it, read at that release. Tier 1 follows pull (policy decision 2026-10-27): it holds the project's own published files whose repository shows at least 1,000 downloads on the Hub in the last 30 days, read at each release and written into the transition that moves a row; a head or an adapter follows its base. A file under the bar, and every file another publisher maintains, is Tier 2: maintained on report, its records kept as dated evidence, never gated. A row moves back up when its repository crosses the bar at a release. An admitted row carries the pass that admitted it: the Runner version, date and device class of its validation run, written by --record from the run's result file before the row moves to Tier 1."
   },
   "exempt": [
     {
