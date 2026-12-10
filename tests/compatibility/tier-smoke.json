@@ -1421,6 +1421,66 @@
             "runner_version": "1.7.0",
             "commit": "3ad637c18f985201fd38806305593df8417422d6"
           }
+        },
+        "linux-x86_64-cuda/cpu": {
+          "path": "tests/compatibility/tier-smoke/nemotron-3.5-bolt-e4b-q4_k_m.linux-x86_64-cuda.cpu.txt",
+          "sha256": "0ae60d3e43338350748be517a266cf38bbf595d150ebb8d2c044e13095757716",
+          "bytes": 198,
+          "finish_reason": "length",
+          "completion_tokens": 48,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 48,
+            "ctx": 512,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false
+            }
+          },
+          "pinned": {
+            "date": "2026-12-10",
+            "runner_version": "1.24.0",
+            "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
+            "build": {
+              "binary_sha256": "16340f21080120af2674056f81fec73bb44aecf722fac6e2dd1cbbd5fa82b905",
+              "compiler": "13.3.0",
+              "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
+              "dirty": false
+            }
+          }
+        },
+        "linux-x86_64-cuda/cuda": {
+          "path": "tests/compatibility/tier-smoke/nemotron-3.5-bolt-e4b-q4_k_m.linux-x86_64-cuda.cuda.txt",
+          "sha256": "0ae60d3e43338350748be517a266cf38bbf595d150ebb8d2c044e13095757716",
+          "bytes": 198,
+          "finish_reason": "length",
+          "completion_tokens": 48,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 48,
+            "ctx": 512,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false
+            }
+          },
+          "pinned": {
+            "date": "2026-12-10",
+            "runner_version": "1.24.0",
+            "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
+            "build": {
+              "binary_sha256": "16340f21080120af2674056f81fec73bb44aecf722fac6e2dd1cbbd5fa82b905",
+              "compiler": "13.3.0",
+              "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
+              "dirty": false
+            }
+          }
         }
       }
     },
