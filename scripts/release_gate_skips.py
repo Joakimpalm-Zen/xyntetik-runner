@@ -137,17 +137,44 @@ def platform_os():
     return "win32" if sys.platform == "win32" else "darwin" if sys.platform == "darwin" else "linux"
 
 
+class RunnerUnreadable(RuntimeError):
+    """The runner the platform is read from could not say which device it has."""
+
+
 def platform_device(runner=None):
-    """gpu.backend from `runner --caps`, or `none` (no device, or no binary to ask)."""
-    exe = pathlib.Path(runner) if runner else ROOT / ("runner.exe" if sys.platform == "win32" else "runner")
-    if not exe.exists():
-        return "none"
+    """gpu.backend from `runner --caps`. "none" only when the binary itself reports no device
+    (`"gpu": null`). A runner that does not exist, cannot be run, exits non-zero, or whose --caps is
+    not JSON naming a known backend raises RunnerUnreadable: graded "none", a CUDA host's skips were
+    held to no entry of its own (R6.152.8, a relative `--runner ./runner`: pathlib dropped the `./`,
+    so subprocess searched PATH for `runner`, and the OSError read as no device)."""
+    if runner:
+        # resolved against the caller's directory, not ROOT (the run's cwd), and never left to a
+        # PATH search
+        exe = os.path.abspath(runner)
+    else:
+        exe = str(ROOT / ("runner.exe" if sys.platform == "win32" else "runner"))
+    if not os.path.isfile(exe):
+        raise RunnerUnreadable(f"{runner or exe}: no runner binary there to read the device from")
     try:
-        p = subprocess.run([str(exe), "--caps"], cwd=ROOT, capture_output=True, timeout=60)
-        backend = ((json.loads(p.stdout) or {}).get("gpu") or {}).get("backend")
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+        p = subprocess.run([exe, "--caps"], cwd=ROOT, capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RunnerUnreadable(f"{exe} --caps could not be run: {e}") from e
+    if p.returncode != 0:
+        raise RunnerUnreadable(f"{exe} --caps exited {p.returncode}: "
+                               f"{p.stderr.decode(errors='replace').strip()[-300:]}")
+    try:
+        caps = json.loads(p.stdout)
+    except ValueError as e:
+        raise RunnerUnreadable(f"{exe} --caps printed no JSON: {p.stdout[:120]!r}") from e
+    gpu = caps.get("gpu") if isinstance(caps, dict) else None
+    if not isinstance(caps, dict) or "gpu" not in caps:
+        raise RunnerUnreadable(f"{exe} --caps names no gpu field")
+    if gpu is None:
         return "none"
-    return backend if backend in DEVICES else "none"
+    backend = gpu.get("backend") if isinstance(gpu, dict) else None
+    if backend not in DEVICES or backend == "none":
+        raise RunnerUnreadable(f"{exe} --caps names a device this gate does not know: {gpu!r}")
+    return backend
 
 
 def applies(entry, os_, device):
@@ -270,7 +297,11 @@ def main(argv=None):
     entries = load(args.allowlist)
     problems = check_list(entries)
     if args.c_log:
-        os_, device = platform_os(), platform_device(args.runner)
+        try:
+            os_, device = platform_os(), platform_device(args.runner)
+        except RunnerUnreadable as e:
+            print(f"release gate: ERROR: {e}", file=sys.stderr)
+            return 2
         text = pathlib.Path(args.c_log).read_text(encoding="utf-8", errors="replace")
         problems += check_c_log(text, entries, os_, device)
         skips = c_skips(text)

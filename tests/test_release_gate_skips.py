@@ -300,3 +300,32 @@ def test_a_c_entry_on_every_release_platform_names_where_the_arm_runs(reason, ok
             gate.parse(line)
     # on fewer platforms the reason is free
     gate.parse(f"c | darwin:metal | ./test-kv-tol test.gguf | q8 tolerance gate : skipped | {reason}\n")
+
+
+def test_an_unreadable_runner_is_an_error_not_no_device(tmp_path, monkeypatch):
+    """R6.152.8: an explicit --runner that does not exist, cannot be run, or whose --caps cannot be read
+    is an error; "none" is only what the binary itself reports. It returned "none" for each, and a
+    relative `--runner ./runner` graded a CUDA host as linux:none: every one of its 66 skip lines was
+    then held to no entry of its own."""
+    monkeypatch.chdir(tmp_path)
+    text = tmp_path / "not-a-runner.txt"
+    text.write_text("not a program\n")
+    for runner in ("./no-such-runner", str(text), sys.executable):   # missing, not runnable, --caps fails
+        with pytest.raises(gate.RunnerUnreadable):
+            gate.platform_device(runner)
+    log = tmp_path / "gates.log"
+    log.write_text("./test-x\nskipped: something\n")
+    assert gate.main(["--c-log", str(log), "--runner", "./no-such-runner"]) == 2
+
+
+def test_a_relative_runner_is_the_file_it_names(monkeypatch):
+    """`--runner ./runner` reads that file's --caps, whatever the PATH holds: the device it reports,
+    or "none" only when it reports none."""
+    exe = ROOT / ("runner.exe" if sys.platform == "win32" else "runner")
+    if not exe.is_file():
+        pytest.skip("needs the runner binary (make runner)")
+    caps = json.loads(subprocess.run([str(exe), "--caps"], capture_output=True, timeout=60).stdout)
+    want = (caps.get("gpu") or {}).get("backend") or "none"
+    monkeypatch.chdir(ROOT)
+    assert gate.platform_device("./" + exe.name) == want
+    assert gate.platform_device(exe.name) == want
