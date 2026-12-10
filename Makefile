@@ -1835,13 +1835,10 @@ ATTN_SPLIT_CASES = test.gguf test.gguf:fp4 attn-split-hd32.gguf \
 	attn-split-hd64.gguf:k8v4 attn-split-hd48.gguf attn-split-hd48.gguf:fp4 \
 	attn-split-swa.gguf:ring attn-split-g4h.gguf \
 	attn-split-moe.gptoss-top1.gguf
-test-attn-split: $(TEST_ATTN_SPLIT) test.gguf test-muse.gguf attn-split-hd32.gguf
+test-attn-split: $(TEST_ATTN_SPLIT) test.gguf test-muse.gguf attn-split-hd32.gguf \
+                 attn-split-hd64.gguf attn-split-hd48.gguf attn-split-swa.gguf \
+                 attn-split-g4h.gguf attn-split-moe.gptoss-top1.gguf
 	@set -e; \
-	$(PYTHON) scripts/make-test-model.py --head-dim 64 attn-split-hd64.gguf > /dev/null; \
-	$(PYTHON) scripts/make-test-model.py --head-dim 48 attn-split-hd48.gguf > /dev/null; \
-	$(PYTHON) scripts/make-test-model.py --swa 32,2 attn-split-swa.gguf > /dev/null; \
-	$(PYTHON) scripts/make-test-model.py --gemma4-hetero attn-split-g4h.gguf > /dev/null; \
-	$(PYTHON) scripts/make-test-moe.py attn-split-moe > /dev/null; \
 	printf '%s\n' $(ATTN_SPLIT_CASES) > attn-split.list; \
 	./$(TEST_ATTN_SPLIT) @attn-split.list 2> attn-split.err || { \
 		tail -40 attn-split.err; exit 1; }; \
@@ -2482,6 +2479,64 @@ test-bridge-nemo.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-hybrid.py test-bridge-nemo --arch nemotron_h_moe > /dev/null
 test-spark.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-model.py --spark2-5 test-spark.gguf > /dev/null
+
+# R6.161.10: the remaining inline gate fixtures promoted to file targets so
+# tests/test_fit_matches_load.py declares every model fixture built by the
+# gates and test-python builds the exact same set in a fresh tree:
+# attn-split variants, test-load-oom-*, test-deepseek2-wide, SSM-hybrid
+# variants, test-spark-swa, test-apertus-batch, test-noisy-norms, test-fp16ovf.
+attn-split-hd64.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --head-dim 64 attn-split-hd64.gguf > /dev/null
+attn-split-hd48.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --head-dim 48 attn-split-hd48.gguf > /dev/null
+attn-split-swa.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --swa 32,2 attn-split-swa.gguf > /dev/null
+attn-split-g4h.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --gemma4-hetero attn-split-g4h.gguf > /dev/null
+MOE_FIXTURE_VARIANTS = afmoe-plain dense gemma4-moe-hetero gemma4-moe ggroup gnonorm gprobsb \
+                       gptoss-mxfp4 gptoss-top1 gptoss-yarn gscale gsigmoid gsmw gsqrtsp \
+                       moe1 moe2 moe3 moe4-train-nonorm moe4-train moe4 pruneprobe-bias \
+                       pruneprobe rsigmoid rsmw rsoft rsoftnn rsqrtsp shexp shexpg
+ATTN_SPLIT_MOE_SIBLINGS = $(addprefix attn-split-moe.,$(addsuffix .gguf,$(filter-out gptoss-top1,$(MOE_FIXTURE_VARIANTS))))
+TEST_LOAD_OOM_MOE_SIBLINGS = $(addprefix test-load-oom-moe.,$(addsuffix .gguf,$(filter-out moe4,$(MOE_FIXTURE_VARIANTS))))
+attn-split-moe.gptoss-top1.gguf: scripts/make-test-moe.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-moe.py attn-split-moe > /dev/null
+$(ATTN_SPLIT_MOE_SIBLINGS): attn-split-moe.gptoss-top1.gguf
+	@if [ ! -f "$@" ] || [ "$@" -ot scripts/make-test-moe.py ] || [ "$@" -ot $(GGUF_FIXTURE_LIB) ]; then \
+		$(PYTHON) scripts/make-test-moe.py attn-split-moe > /dev/null; \
+	fi
+test-noisy-norms.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --noisy-norms --qk-norm test-noisy-norms.gguf > /dev/null
+test-deepseek2-wide.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --arch deepseek2 --mla-wide test-deepseek2-wide.gguf > /dev/null
+test-spark-swa.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --spark2-5 --spark-all-swa test-spark-swa.gguf > /dev/null
+test-load-oom-g4h.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --gemma4-hetero test-load-oom-g4h.gguf > /dev/null
+test-load-oom-mtp.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --mtp-layers 1 test-load-oom-mtp.gguf > /dev/null
+test-load-oom-ffw.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --ffn-widths 128,96 test-load-oom-ffw.gguf > /dev/null
+test-load-oom-moe.moe4.gguf: scripts/make-test-moe.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-moe.py test-load-oom-moe > /dev/null
+$(TEST_LOAD_OOM_MOE_SIBLINGS): test-load-oom-moe.moe4.gguf
+	@if [ ! -f "$@" ] || [ "$@" -ot scripts/make-test-moe.py ] || [ "$@" -ot $(GGUF_FIXTURE_LIB) ]; then \
+		$(PYTHON) scripts/make-test-moe.py test-load-oom-moe > /dev/null; \
+	fi
+test-load-oom-hybrid.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-hybrid.py test-load-oom-hybrid > /dev/null
+test-load-oom-nemotron.gguf: scripts/make-test-nemotron.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-nemotron.py test-load-oom-nemotron > /dev/null
+test-load-oom-cut.gguf: test.gguf runner
+	./$(RUNNER_EXE) -m test.gguf --quantize test-load-oom-cut.gguf --remove-sublayer attn:1 > /dev/null 2>&1
+test-spec-cpu-granite-dense.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-hybrid.py test-spec-cpu-granite-dense --dense --rope > /dev/null
+test-hybrid-batch.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-hybrid.py test-hybrid-batch --dense --rope
+test-apertus-batch.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --apertus REAL test-apertus-batch.gguf
+test-fp16ovf.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --wide --quant q8_0 --act-fp16-overflow test-fp16ovf.gguf > /dev/null
 
 # tiny qwen35 recurrent (SSM) fixture — 3 recurrent + 1 attention layer — for
 # the recurrent-state cache-seam gate (make-test-model.py cannot emit an SSM arch)
@@ -3321,9 +3376,8 @@ endif
 # passes, where there is no device). Metal's tiled path stages activations
 # the same way and was the last unscaled one until 2026-09-17 (k_colabsmax
 # + the scaled MM_BODY in kernels.metal), so the gate runs on Darwin too.
-test-tc-overflow: runner $(TEST_TC_TOL)
+test-tc-overflow: runner $(TEST_TC_TOL) test-fp16ovf.gguf
 	@set -e; \
-	$(PYTHON) scripts/make-test-model.py --wide --quant q8_0 --act-fp16-overflow test-fp16ovf.gguf > /dev/null; \
 	./$(TEST_TC_TOL) test-fp16ovf.gguf > tc-overflow.out 2>&1 || { cat tc-overflow.out; exit 1; }; \
 	grep -q "tc-tol: ok" tc-overflow.out || { cat tc-overflow.out; exit 1; }; \
 	grep -q "ok (skipped)" tc-overflow.out && echo "tc overflow gate: skipped (no CUDA device)" || \
@@ -4304,8 +4358,14 @@ test-sample-nan: tests/test_sample_nan.c src/sample.c scripts/check-sample-nan.s
 	$(CC) $(SN_STRICT) -I src tests/test_sample_nan.c src/sample.c $(PMATH_OBJ) -o test-sample-nan-strict$(SN_EXT) $(LDFLAGS)
 	sh scripts/check-sample-nan.sh "$(SN_EXT)" $(SN_BASE) $(CC) $(CFLAGS) -- $(PMATH_OBJ) $(LDFLAGS)
 
-test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-cpu-granite.gguf test-spec-cpu-nemotron.gguf \
-                 test-bridge-nemo.gguf test-spark.gguf test-head-pool test-python-deps test-sample-nan test-pe-buildid $(TEST_SAMPLE_ORDER) $(TEST_JSON_SCHEMA) $(TEST_SVAL_WALK) $(TEST_JSRE) $(TEST_JSON_OOM) $(TEST_MICRO_SCHED) $(TEST_SCHEMA_OOM) $(TEST_SAMPLER) $(TEST_LORA_GRAD) $(TEST_INKLING2_GRAD) $(TEST_FULL_GRAD) $(TEST_DPO_GRAD) $(TEST_KD_GRAD) $(TEST_MVT) $(TEST_TRAIN_GPU) $(TEST_MVCANON) \
+test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-deepseek2-wide.gguf test-spec-cpu-granite.gguf \
+                 test-spec-cpu-granite-dense.gguf test-spec-cpu-nemotron.gguf test-bridge-nemo.gguf test-spark.gguf \
+                 test-spark-swa.gguf test-noisy-norms.gguf test-load-oom-g4h.gguf test-load-oom-mtp.gguf \
+                 test-load-oom-ffw.gguf test-load-oom-moe.afmoe-plain.gguf test-load-oom-moe.gemma4-moe.gguf \
+                 test-load-oom-moe.ggroup.gguf test-load-oom-moe.gptoss-mxfp4.gguf test-load-oom-moe.moe4.gguf \
+                 test-load-oom-moe.rsigmoid.gguf test-load-oom-moe.shexp.gguf test-load-oom-moe.shexpg.gguf \
+                 test-load-oom-hybrid.gguf test-load-oom-nemotron.gguf \
+                 test-load-oom-cut.gguf test-head-pool test-python-deps test-sample-nan test-pe-buildid $(TEST_SAMPLE_ORDER) $(TEST_JSON_SCHEMA) $(TEST_SVAL_WALK) $(TEST_JSRE) $(TEST_JSON_OOM) $(TEST_MICRO_SCHED) $(TEST_SCHEMA_OOM) $(TEST_SAMPLER) $(TEST_LORA_GRAD) $(TEST_INKLING2_GRAD) $(TEST_FULL_GRAD) $(TEST_DPO_GRAD) $(TEST_KD_GRAD) $(TEST_MVT) $(TEST_TRAIN_GPU) $(TEST_MVCANON) \
       $(TEST_TOKENIZER) $(TEST_TOK_MERGE) $(TEST_TOKENIZER_OOM) $(TEST_TOK_CLASSES) $(TEST_TEMPLATE) $(TEST_PROMPT_MARKS) \
       $(TEST_TEMPLATE_OOM) $(TEST_ATEM_OOM) $(TEST_TEMPLATE_FAMILIES) \
       $(OBJDIR)/test-kv-lazy-h32.gguf \
@@ -4592,7 +4652,6 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-c
 	./$(TEST_ATTN_TOL) test-q4k.gguf --arm gqa --require-abs
 	./$(TEST_GPU_ID) --self-test
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID)
-	$(PYTHON) scripts/make-test-model.py --noisy-norms --qk-norm test-noisy-norms.gguf > /dev/null
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-noisy-norms.gguf
 	./$(TEST_QUANTS_SIMD)
 	./$(TEST_IQ_DECODE)
@@ -4641,7 +4700,6 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-c
 	@# the absorbed MLA decode (R3.31): DeepSeek-V2-Lite's geometry, 16 heads
 	@# on one 576-wide row, the shape k_attn_dec_mla's fast tile takes, at the
 	@# fp16 cache and at q8 (the toy's 24-wide row keeps f16), 512 tokens
-	$(PYTHON) scripts/make-test-model.py --arch deepseek2 --mla-wide test-deepseek2-wide.gguf > /dev/null
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2-wide.gguf 99 32 512
 	GPU_ID_KV=q8 $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2-wide.gguf 99 32 512
 	RUNNER_MLA_NAIVE=1 $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2-wide.gguf 99 32 512
@@ -4684,7 +4742,6 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-c
 	@# fused tensor, the per-head output gate, the exact-erf GELU and two rope
 	@# widths and bases, against the CPU at logit precision, batched and one
 	@# token at a time, and with every layer sliding
-	$(PYTHON) scripts/make-test-model.py --spark2-5 --spark-all-swa test-spark-swa.gguf > /dev/null
 	$(GPU_ID_TIGHT_SPARK) ./$(TEST_GPU_ID) test-spark.gguf
 	$(GPU_ID_TIGHT_SPARK) ./$(TEST_GPU_ID) test-spark.gguf 0 1
 	$(GPU_ID_TIGHT_SPARK) ./$(TEST_GPU_ID) test-spark-swa.gguf
@@ -4729,13 +4786,6 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-c
 	@# binding shape: dense, qk-norm, sliding, Gemma 4 (plain, mixed heads,
 	@# E-series), Muse, Granite, the recurrent hybrids, PLE/MTP, three MoE
 	@# routings, a trunk MTP head, a removed sublayer, per-layer FFN widths
-	$(PYTHON) scripts/make-test-model.py --gemma4-hetero test-load-oom-g4h.gguf > /dev/null
-	$(PYTHON) scripts/make-test-model.py --mtp-layers 1 test-load-oom-mtp.gguf > /dev/null
-	$(PYTHON) scripts/make-test-model.py --ffn-widths 128,96 test-load-oom-ffw.gguf > /dev/null
-	$(PYTHON) scripts/make-test-moe.py test-load-oom-moe > /dev/null
-	$(PYTHON) scripts/make-test-hybrid.py test-load-oom-hybrid > /dev/null
-	$(PYTHON) scripts/make-test-nemotron.py test-load-oom-nemotron > /dev/null
-	./runner -m test.gguf --quantize test-load-oom-cut.gguf --remove-sublayer attn:1 > /dev/null 2>&1
 	./$(TEST_MODEL_LOAD_OOM) test.gguf test-qk.gguf test-gemma3.gguf test-gemma4.gguf \
 	    test-load-oom-g4h.gguf test-es.gguf test-muse.gguf test-granite.gguf \
 	    test-ornith.gguf test-clef.gguf test-qwen4exp.gguf test-load-oom-moe.gptoss-mxfp4.gguf \
@@ -4783,7 +4833,6 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-c
 	@# row, and the next round's rows must still be the plain path's bits;
 	@# qwen4exp (R4.48.22.1): a fold reloaded with no tokens named is refused,
 	@# and the reference's reloads, naming them, stay the verify rows' bits
-	$(PYTHON) scripts/make-test-hybrid.py test-spec-cpu-granite-dense --dense --rope > /dev/null
 	@for f in test-ornith.gguf test-spec-cpu-granite.gguf test-spec-cpu-granite-dense.gguf \
 	  test-spec-cpu-nemotron.gguf test-qwen4exp.gguf; do ./$(TEST_SPEC_ID) $$f cpu || exit 1; done
 	@# R4.51: the verify round under each quantized cache on the CPU is the solo step's bits, on OLMo-2 at head_dim
@@ -4803,7 +4852,7 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-c
 # attention split.
 # They are the longest gates and share nothing with the rest, so CI runs them
 # as their own job.
-test-gates-batch: runner $(TEST_BATCH) $(TEST_BATCH_ID) $(TEST_ATTN_SPLIT) test.gguf test-q8.gguf test-bf16.gguf test-q4k.gguf test-q5k.gguf test-q6k.gguf test-muse.gguf
+test-gates-batch: runner $(TEST_BATCH) $(TEST_BATCH_ID) $(TEST_ATTN_SPLIT) test.gguf test-q8.gguf test-bf16.gguf test-q4k.gguf test-q5k.gguf test-q6k.gguf test-muse.gguf test-hybrid-batch.gguf test-apertus-batch.gguf
 	./$(TEST_BATCH)
 	@# and again on a QUANTIZED fixture: the F32 run above cannot reach a
 	@# quantized matvec at all, so on its own it gates nothing real
@@ -4820,12 +4869,10 @@ test-gates-batch: runner $(TEST_BATCH) $(TEST_BATCH_ID) $(TEST_ATTN_SPLIT) test.
 	@# fwd_batch has no recurrent/skip-layer path and would treat its NULL
 	@# attention projections as dense weights. The sequential fallback remains
 	@# the byte-identity reference until a real recurrent batch loop exists.
-	$(PYTHON) scripts/make-test-hybrid.py test-hybrid-batch --dense --rope
 	./$(TEST_BATCH) test-hybrid-batch.gguf 2
 	@# Apertus is dense but ungated: fwd_batch's gated FFN would pass its NULL
 	@# w_gate to enc_mv_batch. It must use the sequential GPU fallback until
 	@# that loop grows an explicit xIELU branch.
-	$(PYTHON) scripts/make-test-model.py --apertus REAL test-apertus-batch.gguf
 	./$(TEST_BATCH) test-apertus-batch.gguf 2
 	./$(TEST_BATCH_ID) test.gguf
 	./$(TEST_BATCH_ID) test-q4k.gguf
@@ -5196,20 +5243,27 @@ PYTEST_SHORTCUTS = test-apertus test-ornith-cpu test-turn-guard test-weight-io-b
 # its fixture was "not generated" fails the run (check-junit.py at the end).
 ROOT_PYTEST_FIXTURES = test.gguf test-q8.gguf test-q4k.gguf test-bf16.gguf test-es.gguf test-g4h.gguf test-lora.full.gguf \
                        test-moe-train.moe4-train.gguf
-FIT_FIXTURE_TARGETS = attn-split-hd32.gguf test-apertus-train.gguf test-apertus-wide.gguf test-bridge-nemo.gguf \
-                      test-clef.gguf test-deepseek2.gguf test-es-mlock.gguf test-es8.gguf test-g4v.gguf \
+FIT_FIXTURE_TARGETS = attn-split-g4h.gguf attn-split-hd32.gguf attn-split-hd48.gguf attn-split-hd64.gguf \
+                      attn-split-moe.gptoss-top1.gguf attn-split-swa.gguf test-apertus-batch.gguf test-apertus-train.gguf \
+                      test-apertus-wide.gguf test-bridge-nemo.gguf test-clef.gguf test-deepseek2-wide.gguf \
+                      test-deepseek2.gguf test-es-mlock.gguf test-es8.gguf test-fp16ovf.gguf test-g4v.gguf \
                       test-gemma3-26.gguf test-gemma3-62.gguf test-gemma3.gguf test-gemma4.gguf test-granite.gguf \
-                      test-inkling2-tiny-f32.gguf test-iq2s-prefill.gguf test-iq2xs-prefill.gguf test-iq2xxs-prefill.gguf \
-                      test-iq3s-prefill.gguf test-iq3xxs-prefill.gguf test-iq4nl-prefill.gguf test-lfm2-moe.gguf \
-                      test-lfm2.gguf test-moe-train.moe4-train-nonorm.gguf test-muse.gguf test-mxfp4-prefill.gguf \
+                      test-hybrid-batch.gguf test-inkling2-tiny-bf16.gguf test-inkling2-tiny-f32.gguf \
+                      test-inkling2-tiny-q8_0.gguf test-inkling2-train.gguf test-inkling2-varied.gguf \
+                      test-iq2s-prefill.gguf test-iq2xs-prefill.gguf test-iq2xxs-prefill.gguf test-iq3s-prefill.gguf \
+                      test-iq3xxs-prefill.gguf test-iq4nl-prefill.gguf test-lfm2-moe.gguf test-lfm2.gguf \
+                      test-load-oom-cut.gguf test-load-oom-ffw.gguf test-load-oom-g4h.gguf test-load-oom-hybrid.gguf \
+                      test-load-oom-moe.moe4.gguf test-load-oom-mtp.gguf test-load-oom-nemotron.gguf \
+                      test-moe-train.moe4-train-nonorm.gguf test-muse.gguf test-mxfp4-prefill.gguf test-noisy-norms.gguf \
                       test-nope.gguf test-nvfp4-prefill.gguf test-oddff-f16.gguf test-oddff.gguf test-olmo2-plain.gguf \
                       test-olmo2.gguf test-ornith-draft.gguf test-ornith.gguf test-phi3-longrope.gguf test-prope-neox.gguf \
                       test-prope.gguf test-q3k-prefill.gguf test-q40.gguf test-q4e-splitk-1024.gguf \
                       test-q4e-splitk-lr512.gguf test-q4e-splitk.gguf test-q50-prefill.gguf test-q51-prefill.gguf \
-                      test-q5k.gguf test-q6k.gguf test-qk.gguf test-qwen4exp.gguf test-rope-local.gguf test-spark.gguf \
-                      test-spec-cpu-granite.gguf test-spec-cpu-nemotron.gguf test-yarn.gguf
+                      test-q5k.gguf test-q6k.gguf test-qk.gguf test-qwen4exp.gguf test-rope-local.gguf \
+                      test-spark-swa.gguf test-spark.gguf test-spec-cpu-granite-dense.gguf test-spec-cpu-granite.gguf \
+                      test-spec-cpu-nemotron.gguf test-yarn.gguf
 test-python: test-python-deps runner runner-turn-guard $(TMPL_CONF_RENDER) $(DIFFTOK) $(TEST_TC_TOL) $(TEST_QSA_SCORE) $(TEST_GPU_ID) $(TEST_LORA_GRAD) $(RUNNER_NO_MANIFEST) \
-             $(ROOT_PYTEST_FIXTURES) $(FIT_FIXTURE_TARGETS)
+             $(ROOT_PYTEST_FIXTURES) $(FIT_FIXTURE_TARGETS) $(ATTN_SPLIT_MOE_SIBLINGS) $(TEST_LOAD_OOM_MOE_SIBLINGS)
 	@[ -f test-moe-fixture.moe4.gguf ] || $(PYTHON) scripts/make-test-moe.py test-moe-fixture > /dev/null
 	PYTHONPATH=python/src $(PYTHON) -m pytest -rs --junitxml=.build/ci/client-python.xml python/tests/
 	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/client-python.xml
@@ -5493,6 +5547,12 @@ clean:
 	rm -f metal-gemma4-moe-cpu.out metal-gemma4-moe-gpu.out metal-gemma4-moe-gpu.err
 	rm -f metal-swa-cpu.out metal-swa-gpu.out metal-swa-gpu.err test-swa.gguf
 	rm -f test-spark.gguf test-spark-swa.gguf test-spark-q8.gguf test-spark-q40.gguf test-deepseek2.gguf test-deepseek2-wide.gguf
+	rm -f attn-split-hd32.gguf attn-split-hd48.gguf attn-split-hd64.gguf attn-split-swa.gguf attn-split-g4h.gguf attn-split-moe.*.gguf \
+	      test-g4h.gguf test-noisy-norms.gguf test-apertus-batch.gguf test-fp16ovf.gguf \
+	      test-spec-cpu-granite.gguf test-spec-cpu-granite.missing-ssm_d.gguf \
+	      test-spec-cpu-granite-dense.gguf test-spec-cpu-granite-dense.missing-ssm_d.gguf \
+	      test-spec-cpu-nemotron.gguf test-spec-cpu-nemotron.missing-ssm_d.gguf \
+	      test-hybrid-batch.gguf test-hybrid-batch.missing-ssm_d.gguf
 	rm -f metal-es-cpu.out metal-es-gpu.out metal-es-gpu.err test-es.gguf test-es-cfg.gguf
 	rm -f $(addprefix fuzz-,$(FUZZ_TARGETS))
 	rm -rf fuzz-corpus
