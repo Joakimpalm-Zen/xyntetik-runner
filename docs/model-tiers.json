@@ -10474,26 +10474,26 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.21.0",
-          "date": "2026-11-21",
+          "runner_version": "1.24.0",
+          "date": "2026-12-10",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "7b0d9e4cd938ec20866e14544dadeae237d9d546",
+          "commit": "51ecab93d32dff123679500eb72365368568c5af",
           "caps": {
-            "version": "1.21.0",
+            "version": "1.24.0",
             "os": "linux",
             "arch": "x86_64",
-            "cpu_cores": 26,
+            "cpu_cores": 24,
             "gpu_backend": "cuda",
-            "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition MIG 1g.24gb"
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
           },
-          "output_sha256": "70827d501fa8dc01eb53edd654e02da4829cf3aa439af54f451148fdf32baf12",
+          "output_sha256": "eae8d81a354865063f6edb2a6e83c627b6c4b6d7f8c8749e5fac353dca7b294b",
           "ran": "runner -m DeepSeek-V2-Lite-Chat.Q6_K.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/deepseek-v2-lite-chat-q6_k.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "3e0d296ad851d65aa52096031ae8a00f5ff6459d5832dbabd3882a911fb5ce3d",
+            "binary_sha256": "6b2ae86acc7e71c5606506daa8ed6b359ba8936e9b72b34759f9b07a17d66a9a",
             "compiler": "13.3.0",
-            "commit": "7b0d9e4cd938ec20866e14544dadeae237d9d546",
+            "commit": "51ecab93d32dff123679500eb72365368568c5af",
             "dirty": false
           }
         },
@@ -10543,8 +10543,8 @@
           "supported": false,
           "reason": "--lora does not cover multi-head latent attention yet (deepseek2)"
         },
-        "runner_version": "1.21.0",
-        "date": "2026-11-21"
+        "runner_version": "1.24.0",
+        "date": "2026-12-10"
       }
     },
     {
