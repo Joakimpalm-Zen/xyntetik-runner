@@ -1251,8 +1251,9 @@ def test_validate_manifest_refuses_new_pin_without_build_block_or_release_asset(
             "completion_tokens": 48, "spec": {}, "pinned": pinned,
         }}}}}
 
-    # Historical pin before cutoff without build block is tolerated
-    assert mt.validate_manifest(_pin("2026-11-04", build=None)) == []
+    # Historical Linux pin before cutoff without build block must carry provenance 'unknown'
+    assert mt.validate_manifest(_pin("2026-11-04", build=None, prov="unknown")) == []
+    assert any("provenance" in e for e in mt.validate_manifest(_pin("2026-11-04", build=None)))
     # New pin without build block is REFUSED
     errs = mt.validate_manifest(_pin("2026-12-10", build=None))
     assert any("build block is mandatory" in e for e in errs), errs
