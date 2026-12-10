@@ -278,7 +278,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 <tbody>
 <tr><td colspan="5"><b>DeepSeek-V2-Lite-Chat (DeepSeek)</b></td></tr>
 <tr><td><a href="#deepseek-v2-lite-chat-q6_k"><code>DeepSeek-V2-Lite-Chat.Q6_K.gguf</code></a></td><td nowrap>✅ 1.21.0<sup>b</sup><br>2026-11-21</td><td nowrap>✅ 1.16.0<sup>b</sup><br>2026-11-11</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td>no: multi-head latent attention (deepseek2)</td></tr>
-<tr><td><a href="#deepseek-v2-lite-chat-q8_0"><code>DeepSeek-V2-Lite-Chat.Q8_0.gguf</code></a></td><td nowrap>✅ 1.12.0<sup>b</sup><br>2026-11-04</td><td nowrap>✅ 1.16.0<sup>b</sup><br>2026-11-11</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td>no: multi-head latent attention (deepseek2)</td></tr>
+<tr><td><a href="#deepseek-v2-lite-chat-q8_0"><code>DeepSeek-V2-Lite-Chat.Q8_0.gguf</code></a></td><td nowrap>✅ 1.24.0<sup>b</sup><br>2026-12-10</td><td nowrap>✅ 1.16.0<sup>b</sup><br>2026-11-11</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td>no: multi-head latent attention (deepseek2)</td></tr>
 </tbody>
 </table>
 </details>
@@ -1004,11 +1004,11 @@ A third party's Q8_0 (mradermacher, static), the fidelity file of DeepSeek-V2-Li
 - **Still missing:** The Metal row (a Metal build runs the model on the CPU) and the Windows CUDA host's cells; the KV cache's size and decode past the window (R4.4.5 step e); a live tool gate (the template has none); task quality.
 - **Evidence:** [docs/compat-reports/deepseek-v2-lite-chat-2026-11-04/README.md](compat-reports/deepseek-v2-lite-chat-2026-11-04/README.md).
 - **Validation run:** on linux-x86_64-cuda (borrowed hardware: dated evidence, its absence does not hold a release), cuda backend; last run 1.16.0 on 2026-11-11.
-- **CPU:** ✅ v1.12.0 2026-11-04 on linux-x86_64-cuda (borrowed hardware) at commit `0676f2639410`, output sha256 `eae8d81a35486506`, [pin](../tests/compatibility/tier-smoke/deepseek-v2-lite-chat-q8_0.linux-x86_64-cuda.cpu.txt)
+- **CPU:** ✅ v1.24.0 2026-12-10 on linux-x86_64-cuda (borrowed hardware) at commit `68fe6894186f`, output sha256 `cedb5bd6c51ecd3b`, [pin](../tests/compatibility/tier-smoke/deepseek-v2-lite-chat-q8_0.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.16.0 2026-11-11 on linux-x86_64-cuda (borrowed hardware) at commit `d30ae1f825af`, output sha256 `eae8d81a35486506`, [pin](../tests/compatibility/tier-smoke/deepseek-v2-lite-chat-q8_0.linux-x86_64-cuda.cuda.txt)
 - **Metal:** [n/a](../MANUAL.md#support-matrix): deepseek2's multi-head latent attention is validated on the CPU and CUDA only; a Metal build runs the model on the CPU and says why.
-- **LoRA training:** no: multi-head latent attention (deepseek2) (runner 1.16.0, 2026-11-11).
-- **LoRA adapter serving:** no: --lora does not cover multi-head latent attention yet (deepseek2) (runner 1.16.0, 2026-11-11).
+- **LoRA training:** no: multi-head latent attention (deepseek2) (runner 1.24.0, 2026-12-10).
+- **LoRA adapter serving:** no: --lora does not cover multi-head latent attention yet (deepseek2) (runner 1.24.0, 2026-12-10).
 
 ### Devstral
 
