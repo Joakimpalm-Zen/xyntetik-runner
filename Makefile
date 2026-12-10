@@ -5156,6 +5156,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_verify_gguf.py \
     tests/test_verify_tc_compat.py \
     tests/test_watermark.py \
+    tests/test_weight_io_bench.py \
     tests/test_worktree_identity_hook.py \
     tests/test_write_stall_experiment.py \
     tests/test_xml_schema_fallback.py \
@@ -5170,7 +5171,6 @@ ROOT_PYTEST_TESTS = \
 #   tests/test_metal_twin_refuse.py test-gates-core, and CI's macos-suite metal-pytest part (needs test-mv-tol)
 #   tests/test_moe.py            test-moe / test-cuda-gated
 #   tests/test_prune_experts.py  test-prune-experts
-#   tests/test_weight_io_bench.py test-weight-io-bench
 ROOT_PYTEST_EXCLUDE = \
     tests/test_attn_knobs.py \
     tests/test_deepseek2.py \
@@ -5179,8 +5179,13 @@ ROOT_PYTEST_EXCLUDE = \
     tests/test_inkling2_prompt_core.py \
     tests/test_metal_twin_refuse.py \
     tests/test_moe.py \
-    tests/test_prune_experts.py \
-    tests/test_weight_io_bench.py
+    tests/test_prune_experts.py
+# R6.161.17: targets that run root-collected pytest files on their own, for a quick local run. Nothing calls them:
+# the root suite (test-python) runs their files, with the same environment. scripts/check-ci-roster.py holds that
+# every make target with a pytest run is reached from a workflow step or a CUDA gate step, or is listed here with
+# every file it runs collected by the root suite. (tests/test_weight_io_bench.py sat in ROOT_PYTEST_EXCLUDE from
+# R6.96 on as run under test-weight-io-bench, which nothing called: nothing ran it.)
+PYTEST_SHORTCUTS = test-apertus test-ornith-cpu test-turn-guard test-weight-io-bench
 # R6.161.9: what the root pytest covers must not depend on what an earlier target left in the tree. test-python builds
 # every fixture a root test opens from the tree root by name (ROOT_PYTEST_FIXTURES: test_canon_gaps, test_prefix_scored,
 # test_train, test_train_replay, test_merge, test_moe_lora and test_hostile_geometry's sanitizer list; test-lora.full.gguf

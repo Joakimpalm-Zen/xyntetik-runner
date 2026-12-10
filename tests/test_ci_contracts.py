@@ -105,6 +105,10 @@ class SanitizerBuild(unittest.TestCase):
         self.assertNotIn("quants.o", line)
 
 
+# R6.161.17: the synthetic trees' one workflow step, the roster's root: what it names is reached, so each tree's
+# targets run as they did before the roster asked what runs; a tree that wants a target unreached leaves it out
+_ROSTER_WORKFLOW = "  targets: probe\n      - run: make test test-python test-beta test-forgotten test-own\n"
+
 class CommandGate(unittest.TestCase):
     def test_roster_refuses_an_empty_root_inventory(self):
         with tempfile.TemporaryDirectory() as td:
@@ -115,7 +119,7 @@ class CommandGate(unittest.TestCase):
             script.write_bytes((ROOT / "scripts/check-ci-roster.py").read_bytes())
             (root / "tests/fuzz/fuzz_probe.c").write_text("")
             (root / "Makefile").write_text("FUZZ_TARGETS = probe\n")
-            (root / ".github/workflows/ci.yml").write_text("  targets: probe\n")
+            (root / ".github/workflows/ci.yml").write_text(_ROSTER_WORKFLOW)
             result = subprocess.run([sys.executable, str(script)], capture_output=True)
             self.assertNotEqual(result.returncode, 0)
 
@@ -129,7 +133,7 @@ class CommandGate(unittest.TestCase):
             (root / "tests/test_new.py").write_text("")
             (root / "tests/fuzz/fuzz_probe.c").write_text("")
             workflow = root / ".github/workflows/ci.yml"
-            workflow.write_text("  targets: probe\n")
+            workflow.write_text(_ROSTER_WORKFLOW)
             make = root / "Makefile"
             make.write_text("FUZZ_TARGETS = probe\n# tests/test_new.py is not an execution entry\n")
             def run():
@@ -149,7 +153,7 @@ class CommandGate(unittest.TestCase):
         for name in ("test_a.py", "test_lane.py", "test_own.py"):
             (root / "tests" / name).write_text("")
         (root / "tests/fuzz/fuzz_probe.c").write_text("")
-        (root / ".github/workflows/ci.yml").write_text("  targets: probe\n")
+        (root / ".github/workflows/ci.yml").write_text(_ROSTER_WORKFLOW)
         (root / "Makefile").write_text("FUZZ_TARGETS = probe\n" + make_text)
         p = subprocess.run([sys.executable, str(script)], capture_output=True, text=True)
         return p.returncode, p.stdout + p.stderr
@@ -177,6 +181,86 @@ class CommandGate(unittest.TestCase):
             self.assertNotEqual(rc, 0, out)
             self.assertIn("tests/test_own.py", out)
 
+    def _reach_tree(self, td, make_text, workflow, script_edit=None):
+        """A tree for R6.161.17's rules: its own workflow line and Makefile, test_a.py collected by the root suite,
+        test_own.py excluded from it."""
+        root = pathlib.Path(td)
+        for d in ("scripts", "tests/fuzz", ".github/workflows"):
+            (root / d).mkdir(parents=True, exist_ok=True)
+        src = (ROOT / "scripts/check-ci-roster.py").read_text()
+        (root / "scripts/check-ci-roster.py").write_text(script_edit(src) if script_edit else src)
+        for name in ("test_a.py", "test_own.py"):
+            (root / "tests" / name).write_text("")
+        (root / "tests/fuzz/fuzz_probe.c").write_text("")
+        (root / ".github/workflows/ci.yml").write_text("  targets: probe\n" + workflow)
+        (root / "Makefile").write_text("FUZZ_TARGETS = probe\nROOT_PYTEST_TESTS = \\\n    tests/test_a.py\n"
+                                       "ROOT_PYTEST_EXCLUDE = \\\n    tests/test_own.py\n"
+                                       "test-python:\n\tpython -m pytest $(ROOT_PYTEST_TESTS)\n" + make_text)
+        p = subprocess.run([sys.executable, str(root / "scripts/check-ci-roster.py")], capture_output=True, text=True)
+        return p.returncode, p.stdout + p.stderr
+
+    def test_roster_holds_that_a_named_file_runs_only_through_a_reached_target(self):
+        """R6.161.17: tests/test_weight_io_bench.py was excluded from the root suite as run by its own target, which
+        nothing called. A file runs when a target that runs it is REACHED: named by a workflow step or a CUDA gate
+        step, or a prerequisite of one, or called through $(MAKE) by one."""
+        own = "test-own:\n\tpython -m pytest tests/test_own.py\n"
+        step = "      - run: make test-python\n"
+        with tempfile.TemporaryDirectory() as td:   # named in a recipe that nothing reaches: run by nothing
+            rc, out = self._reach_tree(td, own, step)
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn("tests/test_own.py is run by nothing", out)
+            self.assertIn("test-own runs pytest and no workflow step", out)
+        for how, make_text, wf in (
+                ("a workflow step names it", own, "      - run: make test-python test-own\n"),
+                ("a reached target's prerequisite", own + "gates: test-own\n", "      - run: make test-python gates\n"),
+                ("a reached recipe's $(MAKE)", own + "gates:\n\t$(MAKE) --no-print-directory test-own\n",
+                 "      - run: make test-python gates\n")):
+            with tempfile.TemporaryDirectory() as td:
+                rc, out = self._reach_tree(td, make_text, wf)
+                self.assertEqual(rc, 0, f"{how}: {out}")
+        with tempfile.TemporaryDirectory() as td:   # a CUDA gate step
+            (pathlib.Path(td) / "scripts").mkdir(parents=True)
+            (pathlib.Path(td) / "scripts/cuda-gate.sh").write_text('DEVICE_STEPS="own:test-own"\n')
+            rc, out = self._reach_tree(td, own, step)
+            self.assertEqual(rc, 0, out)
+
+    def test_roster_holds_that_an_uncalled_pytest_target_is_a_shortcut_of_root_files(self):
+        """R6.161.17: a target that runs pytest and that nothing reaches is a shortcut: listed in PYTEST_SHORTCUTS,
+        every file it runs collected by the root suite. One that runs a file the root suite does not collect is not
+        a shortcut, listed or not; and the root suite must itself be run by a reached target."""
+        step = "      - run: make test-python test-own\n"
+        own = "test-own:\n\tpython -m pytest tests/test_own.py\n"
+        alone = "test-a-alone:\n\tpython -m pytest tests/test_a.py\n"
+        with tempfile.TemporaryDirectory() as td:
+            rc, out = self._reach_tree(td, own + alone, step)
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn("test-a-alone runs pytest and no workflow step", out)
+        with tempfile.TemporaryDirectory() as td:
+            rc, out = self._reach_tree(td, own + alone + "PYTEST_SHORTCUTS = test-a-alone\n", step)
+            self.assertEqual(rc, 0, out)
+        with tempfile.TemporaryDirectory() as td:   # a "shortcut" for a file the root suite does not collect
+            rc, out = self._reach_tree(td, own + "test-own-alone:\n\tpython -m pytest tests/test_own.py\n"
+                                       "PYTEST_SHORTCUTS = test-own-alone\n", step)
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn("test-own-alone is a pytest shortcut, but the root suite does not collect tests/test_own.py", out)
+        with tempfile.TemporaryDirectory() as td:   # the root suite's own target unreached
+            rc, out = self._reach_tree(td, own, "      - run: make test-own\n")
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn("no reached target runs $(ROOT_PYTEST_TESTS)", out)
+
+    def test_roster_takes_a_file_run_by_nothing_only_with_its_reason(self):
+        """R6.161.17: a file nothing runs is allowed only in NOT_RUN, with the reason."""
+        step = "      - run: make test-python\n"
+        def with_not_run(entry):
+            return lambda src: src.replace("NOT_RUN = {}", "NOT_RUN = {%s}" % entry, 1)
+        with tempfile.TemporaryDirectory() as td:
+            rc, out = self._reach_tree(td, "", step, with_not_run('"tests/test_own.py": "measures a disk"'))
+            self.assertEqual(rc, 0, out)
+        with tempfile.TemporaryDirectory() as td:
+            rc, out = self._reach_tree(td, "", step, with_not_run('"tests/test_own.py": " "'))
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn("NOT_RUN lists tests/test_own.py without a reason", out)
+
     def test_roster_catches_a_device_target_no_lane_runs(self):
         """A test-cuda-* target outside cuda-gate.sh's DEVICE_STEPS, or a
         test-metal-* target test-metal does not call, is a gate nothing runs;
@@ -190,7 +274,7 @@ class CommandGate(unittest.TestCase):
             script.write_bytes((ROOT / "scripts/check-ci-roster.py").read_bytes())
             (root / "tests/fuzz/fuzz_probe.c").write_text("")
             (root / "tests/test_new.py").write_text("")
-            (root / ".github/workflows/ci.yml").write_text("  targets: probe\n")
+            (root / ".github/workflows/ci.yml").write_text(_ROSTER_WORKFLOW)
             gate = root / "scripts/cuda-gate.sh"
             make = root / "Makefile"
             base = ("FUZZ_TARGETS = probe\ntest:\n\tpython -m pytest tests/test_new.py\n"
@@ -218,7 +302,7 @@ class CommandGate(unittest.TestCase):
             script = root / "scripts/check-ci-roster.py"
             script.write_bytes((ROOT / "scripts/check-ci-roster.py").read_bytes())
             (root / "tests/fuzz/fuzz_probe.c").write_text("")
-            (root / ".github/workflows/ci.yml").write_text("  targets: probe\n")
+            (root / ".github/workflows/ci.yml").write_text(_ROSTER_WORKFLOW)
             (root / "tests/test_inkling2_dev.py").write_text(
                 'import pytest\n\n\ndef test_x():\n    pytest.skip("no CUDA device " + "here")\n')
             (root / "tests/test_inkling2_host.py").write_text(
@@ -247,7 +331,7 @@ class CommandGate(unittest.TestCase):
             script = root / "scripts/check-ci-roster.py"
             script.write_bytes((ROOT / "scripts/check-ci-roster.py").read_bytes())
             (root / "tests/fuzz/fuzz_probe.c").write_text("")
-            (root / ".github/workflows/ci.yml").write_text("  targets: probe\n")
+            (root / ".github/workflows/ci.yml").write_text(_ROSTER_WORKFLOW)
             for name in ("test_alpha.py", "test_beta.py", "test_forgotten.py"):
                 (root / "tests" / name).write_text("")
             make = root / "Makefile"
