@@ -204,6 +204,65 @@ static void test_gpu_budget(void) {
     // a 24 GB card)
     b = model_gpu_budget(24 * G, 24 * G, true, 20 * G, 0, 0, &headroom);
     ck(b == 20 * G && headroom == 20 * G / 32, "headroom is taken from the effective budget");
+
+    // R6.141: model_gpu_budget_plan — one pure budget function for every
+    // placement and fit path, including inkling2_loop's already_held buffers
+    model_gpu_budget_info bi;
+    b = model_gpu_budget_plan(14 * G, 16 * G, false, 0, 0, 0, 256 * M, &bi);
+    ck(b == 14 * G && bi.budget == 14 * G && !bi.os_known && !bi.os_bound && !bi.reserve_bound &&
+       bi.driver_free == 14 * G && bi.driver_total == 16 * G && bi.reserve_cap == 0,
+       "no OS budget, no reserve: already_held does not double-subtract from driver_free");
+
+    // OS budget below driver free: os_bound is true and exact os_avail wins
+    b = model_gpu_budget_plan(14 * G, 16 * G, true, 11 * G, 1 * G, 0, 256 * M, &bi);
+    ck(b == 10 * G && bi.os_known && bi.os_bound && !bi.reserve_bound &&
+       bi.os_budget == 11 * G && bi.os_usage == 1 * G && bi.os_avail == 10 * G,
+       "OS budget below driver_free binds and reports os_avail = os_budget - os_usage");
+
+    // OS budget above driver free: driver_free stays, os_bound is false
+    b = model_gpu_budget_plan(10 * G, 16 * G, true, 14 * G, 1 * G, 0, 0, &bi);
+    ck(b == 10 * G && bi.os_known && !bi.os_bound && !bi.reserve_bound && bi.os_avail == 13 * G,
+       "OS budget above driver_free does not raise budget or claim os_bound");
+
+    // Exhausted OS budget (usage >= budget): clamps to 0 without wrap and binds
+    b = model_gpu_budget_plan(10 * G, 16 * G, true, 2 * G, 3 * G, 0, 0, &bi);
+    ck(b == 0 && bi.os_known && bi.os_bound && bi.os_avail == 0 && bi.headroom == 512 * M,
+       "exhausted OS budget clamps to 0 with os_bound=true");
+
+    // --reserve vram=P deducts already_held (Inkling's reserved buffers)
+    b = model_gpu_budget_plan(14 * G, 16 * G, false, 0, 0, 50, 512 * M, &bi);
+    uint64_t cap50 = 16 * G / 100 * 50;
+    ck(b == cap50 - 512 * M && bi.reserve_cap == cap50 && bi.reserve_bound && !bi.os_bound,
+       "--reserve vram=P deducts already_held buffers cleanly");
+
+    // already_held >= reserve_cap saturates at 0 without unsigned underflow
+    b = model_gpu_budget_plan(14 * G, 16 * G, false, 0, 0, 1, 1 * G, &bi);
+    ck(b == 0 && bi.reserve_bound && !bi.os_bound,
+       "already_held past reserve_cap saturates at 0");
+
+    // Interaction: OS budget tighter than --reserve -> os_bound wins
+    b = model_gpu_budget_plan(14 * G, 16 * G, true, 7 * G, 1 * G, 50, 512 * M, &bi);
+    ck(b == 6 * G && bi.os_bound && !bi.reserve_bound,
+       "OS budget tighter than --reserve sets os_bound=true, reserve_bound=false");
+
+    // Interaction: --reserve tighter than OS budget -> reserve_bound wins
+    b = model_gpu_budget_plan(14 * G, 16 * G, true, 12 * G, 1 * G, 50, 512 * M, &bi);
+    ck(b == cap50 - 512 * M && !bi.os_bound && bi.reserve_bound,
+       "--reserve tighter than OS budget sets reserve_bound=true, os_bound=false");
+
+    // RUNNER_TEST_GPU_OS_BUDGET seam parser: exact valid and invalid cases
+    uint64_t sb = 99, su = 99;
+    ck(model_parse_os_budget_seam("10737418240", &sb, &su) && sb == 10 * G && su == 0,
+       "seam parser: single integer sets usage=0");
+    ck(model_parse_os_budget_seam("10737418240,1073741824", &sb, &su) && sb == 10 * G && su == 1 * G,
+       "seam parser: budget,usage pair");
+    ck(model_parse_os_budget_seam("0,0", &sb, &su) && sb == 0 && su == 0,
+       "seam parser: zero pair");
+    ck(!model_parse_os_budget_seam(NULL, &sb, &su) && !model_parse_os_budget_seam("", &sb, &su) &&
+       !model_parse_os_budget_seam("-1", &sb, &su) && !model_parse_os_budget_seam("100,", &sb, &su) &&
+       !model_parse_os_budget_seam(",100", &sb, &su) && !model_parse_os_budget_seam("100,200,300", &sb, &su) &&
+       !model_parse_os_budget_seam("100MB", &sb, &su) && !model_parse_os_budget_seam("999999999999999999999999", &sb, &su),
+       "seam parser rejects empty, negative, trailing, extra fields, and overflow");
 }
 
 

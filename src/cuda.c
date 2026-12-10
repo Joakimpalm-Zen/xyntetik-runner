@@ -951,31 +951,97 @@ bool gpu_mem_info(size_t *free_bytes, size_t *total_bytes) {
 
 static bool cu_dev_integrated(CUdevice dev);
 
-bool gpu_offload_budget(int reserve_vram_pct, uint64_t *budget,
-                        uint64_t *headroom) {
+static pthread_mutex_t g_os_budget_seam_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_os_budget_seam_last[128] = "";
+
+// R6.141: one OS video-memory budget query for every CUDA placement/fit path.
+// Reads WDDM QueryVideoMemoryInfo via plat_gpu_os_budget() when available, and
+// applies the RUNNER_TEST_GPU_OS_BUDGET="<budget_bytes>[,<usage_bytes>]" test
+// seam (which names itself once per value and only lowers a real OS limit).
+static bool cu_os_budget(CUdevice dev, uint64_t *budget, uint64_t *usage) {
+    uint64_t real_b = 0, real_u = 0;
+    bool real_ok = false;
+    if (cu.DeviceGetLuid) {
+        char luid[8]; unsigned mask = 0;
+        if (cu.DeviceGetLuid(luid, &mask, dev) == 0)
+            real_ok = plat_gpu_os_budget((const unsigned char *)luid,
+                                         &real_b, &real_u);
+    }
+    const char *v = getenv("RUNNER_TEST_GPU_OS_BUDGET");
+    uint64_t sb = 0, su = 0;
+    if (v && *v && model_parse_os_budget_seam(v, &sb, &su)) {
+        uint64_t seam_avail = sb > su ? sb - su : 0;
+        uint64_t real_avail = real_ok && real_b > real_u ? real_b - real_u : 0;
+        bool kept_real = real_ok && real_avail < seam_avail;
+        bool say = false;
+        pthread_mutex_lock(&g_os_budget_seam_mu);
+        if (strcmp(g_os_budget_seam_last, v) != 0) {
+            snprintf(g_os_budget_seam_last, sizeof g_os_budget_seam_last, "%s", v);
+            say = true;
+        }
+        pthread_mutex_unlock(&g_os_budget_seam_mu);
+        if (say) {
+            if (!real_ok)
+                fprintf(stderr, "test seam: RUNNER_TEST_GPU_OS_BUDGET=%s stands in for "
+                        "an OS video-memory budget (this host publishes none)\n", v);
+            else if (kept_real)
+                fprintf(stderr, "test seam: RUNNER_TEST_GPU_OS_BUDGET=%s is above the "
+                        "measured OS video-memory budget (%llu bytes available), so the "
+                        "measured value is kept: a seam only lowers a limit\n",
+                        v, (unsigned long long)real_avail);
+            else
+                fprintf(stderr, "test seam: RUNNER_TEST_GPU_OS_BUDGET=%s in place of the "
+                        "measured OS video-memory budget (%llu bytes available)\n",
+                        v, (unsigned long long)real_avail);
+        }
+        if (kept_real) {
+            if (budget) *budget = real_b;
+            if (usage) *usage = real_u;
+            return true;
+        }
+        if (budget) *budget = sb;
+        if (usage) *usage = su;
+        return true;
+    }
+    if (real_ok) {
+        if (budget) *budget = real_b;
+        if (usage) *usage = real_u;
+    }
+    return real_ok;
+}
+
+bool gpu_device_budget(int reserve_vram_pct, uint64_t already_held,
+                       bool allow_integrated, model_gpu_budget_info *out) {
     if (!cu_load() || cu.Init(0) != 0) return false;
     int n = 0;
     if (cu.DeviceGetCount(&n) != 0 || n < 1) return false;
     CUdevice dev;
     CUcontext ctx;
     if (cu.DeviceGet(&dev, 0) != 0) return false;
-    if (cu_dev_integrated(dev)) return false;   // one pool: RAM is the answer
+    bool integrated = cu_dev_integrated(dev);
+    if (integrated && !allow_integrated) return false;   // one pool: RAM is the answer
     if (cu.PrimaryCtxRetain(&ctx, dev) != 0) return false;
     size_t f = 0, t = 0;
     bool ok = cu.CtxSetCurrent(ctx) == 0 && cu.MemGetInfo(&f, &t) == 0;
     cu.PrimaryCtxRelease(dev);
     if (!ok) return false;
+    uint64_t eff_free = (uint64_t)f;
+    if (integrated)
+        eff_free = gpu_plan_unified_cap(eff_free, plat_ram_available_bytes());
     // the same OS budget lookup and arithmetic as the loader (shared_build)
     uint64_t os_budget = 0, os_usage = 0;
-    bool os_known = false;
-    if (cu.DeviceGetLuid) {
-        char luid[8]; unsigned mask = 0;
-        if (cu.DeviceGetLuid(luid, &mask, dev) == 0)
-            os_known = plat_gpu_os_budget((const unsigned char *)luid,
-                                          &os_budget, &os_usage);
-    }
-    *budget = model_gpu_budget(f, t, os_known, os_budget, os_usage,
-                               reserve_vram_pct, headroom);
+    bool os_known = cu_os_budget(dev, &os_budget, &os_usage);
+    model_gpu_budget_plan(eff_free, (uint64_t)t, os_known, os_budget, os_usage,
+                          reserve_vram_pct, already_held, out);
+    return true;
+}
+
+bool gpu_offload_budget(int reserve_vram_pct, uint64_t *budget,
+                        uint64_t *headroom) {
+    model_gpu_budget_info bi;
+    if (!gpu_device_budget(reserve_vram_pct, 0, false, &bi)) return false;
+    if (budget) *budget = bi.budget;
+    if (headroom) *headroom = bi.headroom;
     return true;
 }
 
@@ -2316,17 +2382,13 @@ static bool shared_plan_budget(gpu_weights *w, model_t *m, size_t act_bytes,
     // WDDM pages a process past its budget over PCIe, and the driver's free
     // count does not know it. Matched by LUID (two adapters). model_gpu_budget
     // bounds the driver's view by it and sizes the headroom.
-    uint64_t os_budget = 0, os_usage = 0, headroom = 0;
-    bool os_known = false;
-    if (cu.DeviceGetLuid) {
-        char luid[8]; unsigned mask = 0;
-        if (cu.DeviceGetLuid(luid, &mask, w->dev) == 0)
-            os_known = plat_gpu_os_budget((const unsigned char *)luid,
-                                          &os_budget, &os_usage);
-    }
-    vram_budget = (size_t)model_gpu_budget(vram_budget, vram_total, os_known,
-                                           os_budget, os_usage,
-                                           m->reserve_vram_pct, &headroom);
+    uint64_t os_budget = 0, os_usage = 0;
+    bool os_known = cu_os_budget(w->dev, &os_budget, &os_usage);
+    model_gpu_budget_info bi;
+    vram_budget = (size_t)model_gpu_budget_plan(vram_budget, vram_total, os_known,
+                                                os_budget, os_usage,
+                                                m->reserve_vram_pct, 0, &bi);
+    uint64_t headroom = bi.headroom;
     if (os_known)
         fprintf(stderr, "gpu: OS video memory budget %.2f GB for this "
                         "process, %.2f GB in use; offload budget %.2f GB, "

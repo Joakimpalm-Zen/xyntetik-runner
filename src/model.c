@@ -6732,21 +6732,64 @@ bool model_kv_trade_note(int gpu_layers, int n_layer, uint64_t kv_dev,
     return kv_dev * 4 > weights;
 }
 
-uint64_t model_gpu_budget(uint64_t driver_free, uint64_t driver_total,
-                          bool os_known, uint64_t os_budget, uint64_t os_usage,
-                          int reserve_pct, uint64_t *headroom) {
+static bool parse_u64_dec(const char *s, const char *end, uint64_t *out) {
+    if (!s || s >= end) return false;
+    uint64_t v = 0;
+    for (const char *p = s; p < end; p++) {
+        if (*p < '0' || *p > '9') return false;
+        uint64_t d = (uint64_t)(*p - '0');
+        if (v > (UINT64_MAX - d) / 10) return false;
+        v = v * 10 + d;
+    }
+    *out = v;
+    return true;
+}
+
+bool model_parse_os_budget_seam(const char *s, uint64_t *budget,
+                                uint64_t *usage) {
+    if (!s || !*s) return false;
+    const char *comma = strchr(s, ',');
+    uint64_t b = 0, u = 0;
+    if (!comma) {
+        if (!parse_u64_dec(s, s + strlen(s), &b)) return false;
+    } else {
+        if (!parse_u64_dec(s, comma, &b)) return false;
+        const char *u_start = comma + 1;
+        if (!parse_u64_dec(u_start, u_start + strlen(u_start), &u)) return false;
+    }
+    if (budget) *budget = b;
+    if (usage) *usage = u;
+    return true;
+}
+
+uint64_t model_gpu_budget_plan(uint64_t driver_free, uint64_t driver_total,
+                               bool os_known, uint64_t os_budget, uint64_t os_usage,
+                               int reserve_pct, uint64_t already_held,
+                               model_gpu_budget_info *out) {
     uint64_t budget = driver_free;
+    uint64_t os_avail = 0;
+    bool os_bound = false;
     // The OS budget is what this process may keep resident before the OS
     // pages it (WDDM's QueryVideoMemoryInfo Budget); what it already holds
     // is counted against it. The driver's free view knows nothing of that
     // and over-promises on a card shared with the desktop.
     if (os_known) {
-        uint64_t os_avail = os_budget > os_usage ? os_budget - os_usage : 0;
-        if (os_avail < budget) budget = os_avail;
+        os_avail = os_budget > os_usage ? os_budget - os_usage : 0;
+        if (os_avail < budget) {
+            budget = os_avail;
+            os_bound = true;
+        }
     }
+    uint64_t rsv_cap = 0;
+    bool reserve_bound = false;
     if (reserve_pct > 0) {
-        uint64_t cap = driver_total / 100 * (uint64_t)reserve_pct;
-        if (cap < budget) budget = cap;
+        rsv_cap = driver_total / 100 * (uint64_t)reserve_pct;
+        uint64_t rsv_avail = rsv_cap > already_held ? rsv_cap - already_held : 0;
+        if (rsv_avail < budget) {
+            budget = rsv_avail;
+            os_bound = false;
+            reserve_bound = true;
+        }
     }
     // A thirty-second of the budget, 512 MiB at least. It was a sixteenth
     // while the placement plan undercounted the device: on a 24 GB MIG slice
@@ -6758,8 +6801,32 @@ uint64_t model_gpu_budget(uint64_t driver_free, uint64_t driver_total,
     // margin: a pinned --cpu-moe 30 on Qwen3.8-Flash-Next lost its full split.
     uint64_t hr = budget / 32;
     if (hr < (512ull << 20)) hr = 512ull << 20;
-    if (headroom) *headroom = hr;
+    if (out) {
+        *out = (model_gpu_budget_info){
+            .budget = budget,
+            .headroom = hr,
+            .driver_free = driver_free,
+            .driver_total = driver_total,
+            .os_budget = os_known ? os_budget : 0,
+            .os_usage = os_known ? os_usage : 0,
+            .os_avail = os_avail,
+            .reserve_cap = rsv_cap,
+            .os_known = os_known,
+            .os_bound = os_bound,
+            .reserve_bound = reserve_bound,
+        };
+    }
     return budget;
+}
+
+uint64_t model_gpu_budget(uint64_t driver_free, uint64_t driver_total,
+                          bool os_known, uint64_t os_budget, uint64_t os_usage,
+                          int reserve_pct, uint64_t *headroom) {
+    model_gpu_budget_info bi;
+    model_gpu_budget_plan(driver_free, driver_total, os_known, os_budget,
+                          os_usage, reserve_pct, 0, &bi);
+    if (headroom) *headroom = bi.headroom;
+    return bi.budget;
 }
 
 // The leading-layer fit every GPU backend makes, and the header estimate
@@ -7174,12 +7241,12 @@ static bool runtime_context(model_t *m, const model_params *p) {
                                         MODEL_AUTOFIT_HEAD, kv_per_tok, n_seq);
         }
         if (p->reserve_vram_pct > 0 && p->gpu_mode == GPU_AUTO) {
-            size_t vfree = 0, vtotal = 0;
-            if (gpu_mem_info(&vfree, &vtotal)) {
-                // device budget covers one weights copy plus every slot's KV
-                size_t budget = vtotal / 100 * p->reserve_vram_pct;
+            model_gpu_budget_info bi;
+            if (gpu_device_budget(p->reserve_vram_pct, 0, true, &bi)) {
+                // device budget covers one weights copy plus every slot's KV,
+                // bounded by driver free, the OS video-memory budget, and --reserve vram=P
                 long long fit = model_autofit_tokens(
-                    budget, model_cuda_weight_estimate(m, p),
+                    (size_t)bi.budget, model_cuda_weight_estimate(m, p),
                     MODEL_AUTOFIT_HEAD, kv_per_tok, n_seq);
                 if (best < 0 || fit < best) best = fit;
             }

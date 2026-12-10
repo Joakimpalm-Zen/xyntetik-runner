@@ -1128,6 +1128,35 @@ int       gpu_plan_expert_banks(const bool *is_moe, const uint64_t *bank,
 // sixteenth of the budget, since a flat 512 MiB let a 12 GB card fill to
 // 11.7 GB and page, and a 16 GB slice run its last allocation into the
 // wall. Public so the arithmetic is gated without a card.
+// R6.141: ONE pure budget calculation feeding every CUDA placement and fit
+// path (generic loader, --fit, --kv-ring auto, auto-fit context, and
+// inkling2_loop). `already_held` is bytes already allocated by this placement
+// before the query (0 for the generic loader; fit_reserved_bytes() for
+// inkling2_loop) and is deducted from --reserve vram=P's share of total VRAM;
+// `driver_free` and `os_budget - os_usage` already reflect it.
+typedef struct {
+    uint64_t budget;        // effective remaining device budget (bytes)
+    uint64_t headroom;      // generic loader headroom: max(512 MiB, budget / 32)
+    uint64_t driver_free;   // driver's free view (bytes)
+    uint64_t driver_total;  // device's total memory (bytes)
+    uint64_t os_budget;     // OS video-memory budget for this process (0 if !os_known)
+    uint64_t os_usage;      // OS video-memory usage for this process (0 if !os_known)
+    uint64_t os_avail;      // os_budget > os_usage ? os_budget - os_usage : 0
+    uint64_t reserve_cap;   // driver_total / 100 * reserve_pct (0 if reserve_pct <= 0)
+    bool     os_known;      // true when an OS budget (or test seam) was supplied
+    bool     os_bound;      // true when os_avail strictly narrowed the effective budget
+    bool     reserve_bound; // true when --reserve vram=P strictly narrowed the effective budget
+} model_gpu_budget_info;
+
+uint64_t  model_gpu_budget_plan(uint64_t driver_free, uint64_t driver_total,
+                                bool os_known, uint64_t os_budget, uint64_t os_usage,
+                                int reserve_pct, uint64_t already_held,
+                                model_gpu_budget_info *out);
+// Parse RUNNER_TEST_GPU_OS_BUDGET="<budget_bytes>[,<usage_bytes>]". Pure,
+// strict decimal parsing (rejects empty, negative, overflow, trailing junk).
+bool      model_parse_os_budget_seam(const char *s, uint64_t *budget,
+                                     uint64_t *usage);
+
 uint64_t  model_gpu_budget(uint64_t driver_free, uint64_t driver_total,
                            bool os_known, uint64_t os_budget, uint64_t os_usage,
                            int reserve_pct, uint64_t *headroom);

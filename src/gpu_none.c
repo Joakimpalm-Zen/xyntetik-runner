@@ -14,6 +14,12 @@ bool gpu_device_id(char *id, int cap) {
 
 bool gpu_unified_memory(void) { return false; }
 
+bool gpu_device_budget(int reserve_vram_pct, uint64_t already_held,
+                       bool allow_integrated, model_gpu_budget_info *out) {
+    (void)reserve_vram_pct; (void)already_held; (void)allow_integrated; (void)out;
+    return false;
+}
+
 bool gpu_offload_budget(int reserve_vram_pct, uint64_t *budget,
                         uint64_t *headroom) {
     (void)reserve_vram_pct; (void)budget; (void)headroom;

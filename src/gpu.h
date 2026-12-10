@@ -30,12 +30,20 @@ bool   gpu_unified_memory(void);
 // itself. false without a loaded device or where the OS publishes none.
 bool   gpu_os_vidmem(const model_t *m, uint64_t *budget, uint64_t *usage,
                      uint64_t *nonlocal);
-// The offload budget a load would split against right now, computed the way
-// the CUDA loader computes it (driver free view, bounded by the OS video
-// memory budget and --reserve-vram) with the loader's headroom beside it.
-// For `--fit`, which has no model to load. false when there is no discrete
-// device: Metal and integrated CUDA share one pool with the CPU, where the
-// RAM figure already is the answer.
+// Effective device placement budget, computed in one place for every placement
+// and fit path (generic CUDA loader, --fit, --kv-ring auto, auto-fit context,
+// and inkling2_loop's CUDA route). Reads driver free/total memory and the OS
+// video-memory budget (WDDM QueryVideoMemoryInfo, or RUNNER_TEST_GPU_OS_BUDGET)
+// and feeds them through model_gpu_budget_plan().
+// `already_held` is bytes already allocated by this placement before the query
+// (0 for the generic loader; fit_reserved_bytes() for inkling2_loop), deducted
+// from --reserve vram=P. On an integrated CUDA device, returns false unless
+// `allow_integrated` is true (generic --fit / --kv-ring treat unified memory
+// through the RAM budget; inkling2_loop and explicit reserve sizing read it).
+bool   gpu_device_budget(int reserve_vram_pct, uint64_t already_held,
+                         bool allow_integrated, model_gpu_budget_info *out);
+// Convenience wrapper over gpu_device_budget(..., 0, false, &bi) for callers
+// that only need the discrete-GPU offload budget and headroom.
 bool   gpu_offload_budget(int reserve_vram_pct, uint64_t *budget,
                           uint64_t *headroom);
 // The GPU-side fit ceiling, which is NOT the same number as free RAM: on
