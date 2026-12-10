@@ -1081,6 +1081,15 @@ jobs:
           # no object of the T3 build imports the C library's expf, logf,
           # sinf, cosf, tanhf or powf (R6.86)
           make T3=1 test-portable-imports
+      # R6.161.11: the Inkling 2 fixture harness, built here strictly (CI=true
+      # turns -Werror on) and not run, since its reference record store is not
+      # in the repository. No job built it before, so a warning its compiler
+      # raises went unseen: gcc 15.2's -Wstringop-overflow named an
+      # out-of-bounds write in it. The compiler's version is printed once.
+      - name: the Inkling 2 fixture harness builds strictly (built, not run)
+        run: |
+          cc --version | head -1
+          make T3=1 test-inkling2-fixture-bin
       - name: install pytest
         run: |
           python3 -m venv .venv
