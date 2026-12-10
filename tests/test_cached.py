@@ -131,17 +131,23 @@ def test_sizes_only_does_not_open_content_and_read_errors_are_reported(runner_bi
 
 def test_symlinks_are_not_followed(runner_bin, tmp_path):
     import pytest
-    if os.name == "nt":
-        pytest.skip("creating symlinks requires Windows privileges")
     cache = tmp_path / "cache"
     repo = cache / "owner--repo"
     repo.mkdir(parents=True)
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "secret.gguf").write_bytes(b"outside")
-    (repo / "link.gguf").symlink_to(outside / "secret.gguf")
-    (repo / "folder").symlink_to(outside, target_is_directory=True)
-    (cache / "linked--repo").symlink_to(outside, target_is_directory=True)
+    # skip only where this host refuses the links themselves (a Windows account
+    # without the symlink right, WinError 1314), not on Windows as such: the
+    # hosted Windows job can create them, and there the case runs
+    try:
+        (repo / "link.gguf").symlink_to(outside / "secret.gguf")
+        (repo / "folder").symlink_to(outside, target_is_directory=True)
+        (cache / "linked--repo").symlink_to(outside, target_is_directory=True)
+    except OSError as e:
+        if os.name == "nt" and getattr(e, "winerror", None) == 1314:   # ERROR_PRIVILEGE_NOT_HELD
+            pytest.skip("this account cannot create symlinks")
+        raise
     result = _run(runner_bin, cache, "--json")
     assert result.returncode == 0 and json.loads(result.stdout)["models"] == []
 
