@@ -1160,14 +1160,96 @@ def test_no_two_roster_files_in_one_folder_are_one_file_on_a_case_insensitive_fi
     assert roster_case_collisions(pair) == [["Toy-Q8_0.gguf", "toy-q8_0.gguf"]]
 
 
-def test_the_release_gate_is_gone():
-    """R6.25: --gate asked the release gate's question of the Tier 1 rows, and
-    nothing has asked it since the tiers were retired (2026-11-07):
-    scripts/check-release.py no longer calls it, and validation runs when a
-    model is chosen, never per release. The tier field stays (Dojo reads it);
-    the question and its --today clock go."""
-    assert not hasattr(mt, "gate") and not hasattr(mt, "today")
-    for flag in (["--gate"], ["--today", "2026-11-14"]):
-        r = subprocess.run([sys.executable, str(SCRIPT), *flag], stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, text=True)
-        assert r.returncode == 2 and "unrecognized arguments" in r.stderr, (flag, r.stderr[-300:])
+def test_tier1_release_gate_enforces_policy_gate():
+    """R6.147.3: model-tiers.py --gate enforces policy.gate plus Decision 1:
+    a Tier 1 row on a Linux class counts at tag time ONLY if its provenance is
+    'release binary' or 'release-recipe build'. Everyday --check only reports
+    unverified Linux cells and exits 0."""
+    import datetime, io
+    now = datetime.date(2026, 12, 10)
+    # 1. Passing old record on non-Linux class (age never refuses)
+    buf = io.StringIO()
+    assert mt.gate(gated(metal=gate("2026-08-01")), now, out=buf, borrowed=frozenset()) == []
+    assert "ok" in buf.getvalue()
+    # 2. Missing pass on owned hardware -> refused
+    buf = io.StringIO()
+    assert mt.gate(gated(metal=None), now, out=buf, borrowed=frozenset()) == ["toy-q8_0"]
+    assert "NEVER" in buf.getvalue()
+    # 3. Missing pass on borrowed hardware -> accepted
+    buf = io.StringIO()
+    assert mt.gate(gated(metal=None), now, out=buf, borrowed=frozenset({"macos-arm64-metal"})) == []
+    assert "borrowed hardware" in buf.getvalue()
+    # 4. Failure on ANY backend (even borrowed) -> refused
+    fail_cell = gate("2026-12-09")
+    fail_cell["result"] = "fail"
+    buf = io.StringIO()
+    assert mt.gate(gated(metal=gate("2026-12-09"), cpu=fail_cell), now, out=buf,
+                   borrowed=frozenset({"macos-arm64-metal"})) == ["toy-q8_0"]
+    assert "FAILING" in buf.getvalue()
+    # 5. Linux Tier 1 cell from a local build -> refused even on borrowed hardware
+    lin_cell = gate("2026-12-09")
+    lin_cell["device_class"] = "linux-x86_64-cuda"
+    lin_cell["build"] = {"binary_sha256": "3d251b97" * 8, "compiler": "15.2.0"}
+    lin_doc = gated(cpu=lin_cell)
+    lin_doc["rows"][0]["smoke"] = {"device_class": "linux-x86_64-cuda", "backend": "cpu"}
+    buf = io.StringIO()
+    assert mt.gate(lin_doc, now, out=buf, borrowed=frozenset({"linux-x86_64-cuda"})) == ["toy-q8_0"]
+    assert "LOCAL" in buf.getvalue() and "15.2.0" in buf.getvalue()
+    # 6. Linux Tier 1 cell from release binary or release-recipe build -> accepted
+    for prov, ra in (("release binary", True), ("release-recipe build", False)):
+        lin_cell["build"] = {"binary_sha256": "7ec04aed" * 8, "compiler": "13.3.0",
+                             "flags": "-O3 -march=x86-64-v3", "release_asset": ra,
+                             "provenance": prov}
+        buf = io.StringIO()
+        assert mt.gate(lin_doc, now, out=buf, borrowed=frozenset({"linux-x86_64-cuda"})) == []
+        assert "ok" in buf.getvalue()
+    # 7. RED PROOF on today's committed roster: --check PASSES (reports), --gate REFUSES naming local 15.2.0 cells
+    chk = subprocess.run([sys.executable, str(SCRIPT), "--check"],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert chk.returncode == 0, chk.stdout + chk.stderr
+    assert "lack release-recipe provenance" in chk.stdout and "15.2.0" in chk.stdout
+    gt = subprocess.run([sys.executable, str(SCRIPT), "--gate", "--today", "2026-12-10"],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert gt.returncode == 1, gt.stdout + gt.stderr
+    assert "LOCAL" in gt.stdout and "15.2.0" in gt.stdout and "3d251b97" in gt.stdout
+
+
+def test_validate_manifest_refuses_new_pin_without_build_block_or_release_asset():
+    """R6.147.3: a new pin without a build block is refused by model-tiers.py;
+    new pins from PIN_FULL_BUILD_FROM also require flags, release_asset, and provenance."""
+    def _pin(day, build=None, prov=None):
+        pinned = {"date": day, "runner_version": "1.24.0", "commit": "b" * 40}
+        if build is not None:
+            pinned["build"] = build
+        if prov is not None:
+            pinned["provenance"] = prov
+        return {"rows": {"toy-q8_0": {"pins": {"linux-x86_64-cuda/cpu": {
+            "path": "tests/compatibility/tier-smoke/toy.txt",
+            "sha256": "a" * 64, "bytes": 100, "finish_reason": "length",
+            "completion_tokens": 48, "spec": {}, "pinned": pinned,
+        }}}}}
+
+    # Historical pin before cutoff without build block is tolerated
+    assert mt.validate_manifest(_pin("2026-11-04", build=None)) == []
+    # New pin without build block is REFUSED
+    errs = mt.validate_manifest(_pin("2026-12-10", build=None))
+    assert any("build block is mandatory" in e for e in errs), errs
+    # New pin from full_from without flags or release_asset is REFUSED
+    partial = {"binary_sha256": "e" * 64, "compiler": "13.3.0"}
+    errs2 = mt.validate_manifest(_pin("2026-12-11", build=partial))
+    assert any("build.flags" in e for e in errs2) and any("build.release_asset" in e for e in errs2), errs2
+    # Mismatched release_asset vs provenance is REFUSED
+    bad_rel = {"binary_sha256": "e" * 64, "compiler": "13.3.0",
+               "flags": "-O3 -march=x86-64-v3", "release_asset": True,
+               "provenance": "local build"}
+    errs3 = mt.validate_manifest(_pin("2026-12-11", build=bad_rel, prov="local build"))
+    assert any("disagrees" in e for e in errs3), errs3
+    # Valid released asset and valid commit build both pass
+    ok_rel = {"binary_sha256": "e" * 64, "compiler": "13.3.0",
+              "flags": "-O3 -march=x86-64-v3", "release_asset": True,
+              "release_tag": "v1.24.0", "provenance": "release binary"}
+    assert mt.validate_manifest(_pin("2026-12-11", build=ok_rel, prov="release binary")) == []
+    ok_cand = {"binary_sha256": "e" * 64, "compiler": "13.3.0",
+               "flags": "-O3 -march=x86-64-v3", "release_asset": False,
+               "provenance": "release-recipe build"}
+    assert mt.validate_manifest(_pin("2026-12-11", build=ok_cand, prov="release-recipe build")) == []

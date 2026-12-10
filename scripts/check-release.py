@@ -427,6 +427,29 @@ def check(args):
             ok &= full_cuda_gate_recorded(args.device_evidence, version,
                                           getattr(args, "evidence_root", None) or ROOT)
 
+    # R6.147.3: the Tier 1 model files (docs/model-tiers.json). A row with no
+    # recorded pass on the backend its smoke names (on owned hardware), or a
+    # recorded failure on any backend, refuses the tag; a record's age never
+    # refuses (policy decision 2026-10-28), and a missing record on borrowed
+    # hardware never refuses (policy.gate).
+    tiers = getattr(args, "model_tiers", None)
+    if tiers:
+        if not tiers.exists():
+            ok &= fail(f"model tier roster {tiers} does not exist (it is the "
+                       f"record of every file's last validation run)")
+        else:
+            cmd = [sys.executable, str(ROOT / "scripts" / "model-tiers.py"),
+                   "--gate", "--json", str(tiers)]
+            if args.device_evidence:
+                cmd += ["--device-evidence", str(args.device_evidence)]
+            if getattr(args, "tiers_today", None):
+                cmd += ["--today", args.tiers_today]
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True)
+            if proc.returncode != 0:
+                ok &= fail("Tier 1 model files are not recorded as passing:\n" +
+                           proc.stdout.rstrip())
+
     return ok
 
 
@@ -547,6 +570,14 @@ def main(argv=None):
                         help="the ledger of when each claimed device class "
                              "last ran the gates; a release is refused while "
                              "one is stale, because CI cannot see them")
+    parser.add_argument("--model-tiers", type=Path,
+                        default=ROOT / "docs" / "model-tiers.json",
+                        help="the support roster; a release is refused while a "
+                             "Tier 1 row lacks a pass on owned hardware or "
+                             "carries a failure on any backend (R6.147.3)")
+    parser.add_argument("--tiers-today", default=None,
+                        help="the UTC date (YYYY-MM-DD) the tier gate measures "
+                             "ages from (tests); default the UTC clock")
     parser.add_argument("--commit", required=True,
                         help="commit SHA expected in BUILD-INFO.txt")
     parser.add_argument("--site-pages", type=Path, default=ROOT / "site" / "pages",
