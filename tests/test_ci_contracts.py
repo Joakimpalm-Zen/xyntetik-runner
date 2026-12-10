@@ -1773,11 +1773,8 @@ class GateShellKeepsGoing(unittest.TestCase):
             mk = td / "gates.mk"
             mk.write_text(self.RECIPE.format(shell=ROOT / "scripts/gate-shell.sh", failures=td / "failures",
                                              ran=ran, summary=ROOT / "scripts/gate-summary.sh"))
-            # a nested make takes only the flags this test gives it, never the calling make's
-            env = {k: v for k, v in os.environ.items()
-                   if k not in {"MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "GNUMAKEFLAGS", "MAKELEVEL",
-                                "T3", "STRICT", "PORTABLE_MATH"}}
-            p = subprocess.run(["make", "-f", str(mk), *extra, "gates"], cwd=td, env=env,
+            # a nested make takes only the flags this test gives it, never the calling make's (R6.161.8)
+            p = subprocess.run(["make", "-f", str(mk), *extra, "gates"], cwd=td, env=nested_make_env(),
                                capture_output=True, text=True)
             return p, (ran.read_text().split() if ran.exists() else [])
 
