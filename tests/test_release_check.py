@@ -701,6 +701,40 @@ def test_release_check_refuses_a_never_validated_tier1_row(monkeypatch, tmp_path
 
 
 @needs_git_checkout
+def test_release_check_refuses_a_missing_linux_tier1_record_as_on_windows(
+        monkeypatch, tmp_path, capsys):
+    """Owner decision 2026-12-10 (R6.142, R6.147.3): reading the committed
+    ownership of linux-x86_64-cuda and windows-x86_64-cuda from
+    docs/device-evidence.json, check-release.py refuses a Tier 1 row with no
+    recorded pass on Linux just as on Windows."""
+    _pinned(monkeypatch)
+    committed = {
+        c["id"]: c.get("ownership", "owned")
+        for c in json.loads((ROOT / "docs" / "device-evidence.json").read_text(encoding="utf-8"))["classes"]
+    }
+    for cls_id in ("linux-x86_64-cuda", "windows-x86_64-cuda"):
+        args = good_args(tmp_path)
+        de_path = device_ledger(tmp_path, days_ago=1)
+        de = json.loads(de_path.read_text(encoding="utf-8"))
+        de["classes"].append({
+            "id": cls_id, "max_age_days": 45, "ownership": committed[cls_id],
+            "last_verified": dict(de["classes"][0]["last_verified"]),
+        })
+        de_path.write_text(json.dumps(de) + "\n", encoding="utf-8")
+        args.device_evidence = de_path
+
+        roster_path = tier_roster(tmp_path, gated_on=None)
+        doc = json.loads(roster_path.read_text(encoding="utf-8"))
+        doc["rows"][0]["smoke"] = {"device_class": cls_id, "backend": "cuda"}
+        roster_path.write_text(json.dumps(doc) + "\n", encoding="utf-8")
+        args.model_tiers = roster_path
+        assert check_release.check(args) is False, cls_id
+        err = capsys.readouterr().err
+        assert "NEVER" in err and "toy-q8_0" in err
+        assert "borrowed hardware" not in err
+
+
+@needs_git_checkout
 def test_release_check_refuses_a_failing_tier1_row(monkeypatch, tmp_path, capsys):
     """R6.147.3: a recorded failure on any backend of a Tier 1 row refuses a
     tag on both owned and borrowed hardware."""

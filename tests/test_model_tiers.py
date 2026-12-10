@@ -710,10 +710,32 @@ def test_borrowed_classes_come_from_the_ledgers_ownership_field():
     assert mt.borrowed_classes(devices) == frozenset({"a"})
 
 
-def test_the_committed_ledger_marks_the_lent_linux_host_borrowed():
-    """The decision this encodes: the Linux CUDA host is lent with no terms."""
-    assert "linux-x86_64-cuda" in mt.borrowed_classes()
+def test_the_committed_ledger_marks_all_three_readme_classes_owned():
+    """The decision this encodes: all three README device classes are owned."""
+    assert "linux-x86_64-cuda" not in mt.borrowed_classes()
     assert "windows-x86_64-cuda" not in mt.borrowed_classes()
+    assert "macos-arm64-metal" not in mt.borrowed_classes()
+
+
+def test_tier1_gate_refuses_a_missing_linux_record_as_on_windows(tmp_path):
+    """Owner decision 2026-12-10 (R6.142, R6.147.3): with linux-x86_64-cuda
+    owned in docs/device-evidence.json, a Tier 1 row naming linux-x86_64-cuda
+    with no recorded pass refuses a tag through model-tiers.py --gate just as
+    a missing windows-x86_64-cuda record does (closing the absence hole)."""
+    for cls_id, backend in (("linux-x86_64-cuda", "cuda"),
+                            ("linux-x86_64-cuda", "cpu"),
+                            ("windows-x86_64-cuda", "cuda")):
+        doc = roster(tier1_row(smoke={"device_class": cls_id, "backend": backend}))
+        rpath = tmp_path / f"{cls_id}-{backend}.json"
+        rpath.write_text(json.dumps(doc) + "\n", encoding="utf-8")
+        r = subprocess.run(
+            [sys.executable, str(SCRIPT), "--gate", "--json", str(rpath),
+             "--today", "2026-12-10"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        assert r.returncode == 1, (cls_id, backend, r.stdout, r.stderr)
+        assert "NEVER" in r.stdout and "toy-q8_0" in r.stdout
+        assert "borrowed hardware" not in r.stdout
 
 
 def test_an_overview_mark_on_borrowed_hardware_carries_the_superscript():
