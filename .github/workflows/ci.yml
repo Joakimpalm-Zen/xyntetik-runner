@@ -1071,7 +1071,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.engine == 'true' && needs.changes.outputs.tested != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: build actual T3 binary and fixture
@@ -1085,6 +1085,12 @@ jobs:
         run: |
           python3 -m venv .venv
           .venv/bin/pip install -r tests/ci/requirements.txt
+      - name: the strict build's C gates
+        # make test's C gates on the T3 (canon) build, its device steps skipping
+        # on a hosted runner as they do in make-test. No job ran them before
+        # R6.161.5, so a gate that does not hold for a canon build went unseen:
+        # test-nvfp4-dot's check 5 failed every T3 build from 1.24.0 on.
+        run: .venv/bin/python scripts/ci-run.py --timeout 2400 t3-gates -- make -j"$(nproc)" T3=1 test-gates-core PYTHON=.venv/bin/python
       - name: deterministic generation, training and replay
         run: |
           # the CUDA-only cases (test_cuda_*, the GPU training pair) run in the
