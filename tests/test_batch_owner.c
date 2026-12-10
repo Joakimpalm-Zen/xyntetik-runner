@@ -64,11 +64,13 @@ int main(void) {
     if (!b) return 2;
     gpu_batch_release_orphaned(b);
     ck(b->sw == w && w->refs == 2, "a batch whose lead still has its backend keeps its device side");
+    ck(!gpu_batch_is_orphaned(b), "live batch is not reported orphaned");
     m[0].gpu = NULL;
     shared_release(w);   // the lead's backend
     ck(w->refs == 1, "the lead's release leaves the batch's reference");
     gpu_batch_release_orphaned(b);   // the last reference: the upload is destroyed here
     ck(b->sw == NULL, "a batch whose lead gave up its backend releases its device side");
+    ck(gpu_batch_is_orphaned(b), "released batch reports orphaned");
     {
         int idx[2] = { 0, 1 }, pos[2] = { 3, 3 };
         int32_t tok[2] = { 1, 2 };
@@ -90,6 +92,155 @@ int main(void) {
     gpu_batch_free(b);
     ck(w->refs == 1, "a batch freed on the partial-create path gives its reference back");
     shared_release(w);
+
+    // 4. model_batch_create_declined carries an explicit reason (e.g. spec/MTP)
+    {
+        model_batch *db = model_batch_create_declined(seqs, 2, "speculative decoding (mtp) runs each stream alone");
+        ck(db && !model_batch_engaged(db), "declined model_batch is not engaged");
+        ck(db && strstr(model_batch_decline_reason(db), "speculative decoding (mtp)") != NULL,
+           "declined model_batch preserves caller reason");
+        model_batch_free(db);
+    }
+
+    // 5. R3.82.1: batch_eligible returns truthful decline reasons across every
+    // flat row kind (device-free, zero driver calls).
+    {
+        gpu_weights *ew = upload();
+        gpu_weights *ew2 = upload();
+        layer_t *ly = calloc(2, sizeof *ly);
+        gguf_tensor t_q4k = { .type = T_Q4_K, .n_dims = 2, .ne = {256, 256}, .scale = 1.0f };
+        gguf_tensor t_q2k = { .type = T_Q2_K, .n_dims = 2, .ne = {256, 256}, .scale = 1.0f };
+        gguf_tensor t_iq1m = { .type = T_IQ1_M, .n_dims = 2, .ne = {256, 256}, .scale = 1.0f };
+        gguf_tensor t_scaled = { .type = T_Q4_K, .n_dims = 2, .ne = {256, 256}, .scale = 0.5f };
+        if (!ew || !ew2 || !ly) return 2;
+        int dummy_fn = 1;
+        ew->f_rope_seq = &dummy_fn;
+        ew->f_store_seq = &dummy_fn;
+        ew->f_attn_dec_seq = &dummy_fn;
+        ew->f_gemvb[BW_4][T_Q4_K] = &dummy_fn;
+        ew->f_gemvb[BW_8][T_Q4_K] = &dummy_fn;
+        // Leave T_Q2_K and T_IQ1_M without f_gemvb / f_mvb (matching CUDA today).
+        for (int l = 0; l < 2; l++) {
+            ly[l].wq = &t_q4k; ly[l].wk = &t_q4k; ly[l].wv = &t_q4k; ly[l].wo = &t_q4k;
+            ly[l].w_gate = &t_q4k; ly[l].w_up = &t_q4k; ly[l].w_down = &t_q4k;
+        }
+        memset(m, 0, sizeof(*m) * 2);
+        memset(g, 0, sizeof(*g) * 2);
+        for (int i = 0; i < 2; i++) {
+            g[i].sw = ew;
+            g[i].rope_set = 0;
+            m[i].gpu = &g[i];
+            m[i].n_layer = 2;
+            m[i].gpu_layers = 2;
+            m[i].n_head = 4;
+            m[i].n_head_kv = 2;
+            m[i].head_dim = 64;
+            m[i].output = &t_q4k;
+            m[i].layers = ly;
+        }
+        gpu_t *lead = NULL;
+        char why[256];
+
+        ck(batch_eligible(seqs, 2, &lead, why, sizeof why) && lead == &g[0] && why[0] == '\0',
+           "eligible dense model passes with empty decline reason");
+
+        int dummy_ink = 1;
+        m[0].ink2 = &dummy_ink;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) && strstr(why, "Inkling 2") != NULL,
+           "Inkling 2 decline names Inkling 2");
+        m[0].ink2 = NULL;
+
+        m[0].gpu = NULL;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) && strstr(why, "no GPU offload") != NULL,
+           "CPU route decline names no GPU offload");
+        m[0].gpu = &g[0];
+
+        m[0].gpu_layers = 1;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) && strstr(why, "partial GPU offload (1/2") != NULL,
+           "partial offload decline names GPU/total layer counts");
+        m[0].gpu_layers = 2;
+
+        int dummy_lora = 1;
+        m[0].lora = (struct lora_w *)&dummy_lora;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) && strstr(why, "LoRA") != NULL,
+           "LoRA decline names LoRA adapter");
+        m[0].lora = NULL;
+
+        m[0].n_expert = 4;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) &&
+           strstr(why, "MoE") != NULL && strstr(why, "4 experts") != NULL,
+           "sparse MoE decline names MoE and expert count");
+        m[0].n_expert = 0;
+
+        m[0].moe_gemma = true;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) &&
+           strstr(why, "MoE") != NULL && strstr(why, "Gemma-4") != NULL,
+           "Gemma-4 dual-branch decline names MoE and Gemma-4");
+        m[0].moe_gemma = false;
+
+        // Missing twin types across multiple layers + duplicate in output: must
+        // collect ALL distinct missing types (Q2_K and IQ1_M) once each.
+        m[0].output = &t_q2k;
+        ly[0].w_down = &t_q2k;
+        ly[1].wq = &t_iq1m;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) &&
+           strcmp(why, "tensor types lack batched kernels: Q2_K, IQ1_M") == 0,
+           "missing twin-type decline lists all distinct missing types (Q2_K, IQ1_M)");
+        m[0].output = &t_q4k;
+        ly[0].w_down = &t_q4k;
+        ly[1].wq = &t_q4k;
+
+        // Tensor whose type has a kernel but whose route is non-twin (scale != 1)
+        ly[1].w_down = &t_scaled;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) &&
+           strcmp(why, "tensor routes lack batched twins: Q4_K") == 0,
+           "non-twin route decline names the tensor type");
+        ly[1].w_down = &t_q4k;
+
+        m[0].hyper_conn = true;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) && strstr(why, "hyper-connections") != NULL,
+           "qwen4exp decline names hyper-connections");
+        m[0].hyper_conn = false;
+
+        m[0].deepseek2 = true;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) && strstr(why, "DeepSeek-2") != NULL,
+           "deepseek2 decline names DeepSeek-2");
+        m[0].deepseek2 = false;
+
+        m[0].granite_hybrid = true;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) && strstr(why, "Mamba-2") != NULL,
+           "hybrid decline names Mamba-2");
+        m[0].granite_hybrid = false;
+
+        m[0].attn_out_gate = true;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) && strstr(why, "attention output gate") != NULL,
+           "attn_out_gate decline names attention output gate");
+        m[0].attn_out_gate = false;
+
+        m[0].nope_on_full = true;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) && strstr(why, "NoPE") != NULL,
+           "NoPE decline names NoPE");
+        m[0].nope_on_full = false;
+
+        m[0].attn_temp_scale = 0.1f;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) && strstr(why, "attention temperature") != NULL,
+           "attention temperature decline names attention temperature");
+        m[0].attn_temp_scale = 0.0f;
+
+        ly[0].w_gate = NULL;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) && strstr(why, "ungated") != NULL,
+           "ungated FFN decline names ungated layer");
+        ly[0].w_gate = &t_q4k;
+
+        g[1].sw = ew2;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) && strstr(why, "share one device weight upload") != NULL,
+           "mismatched shared upload decline names upload mismatch");
+        g[1].sw = ew;
+
+        free(ly);
+        shared_release(ew);
+        shared_release(ew2);
+    }
 
     free(m); free(g);
     printf(g_fail ? "batch-owner: FAILED\n" : "batch-owner: ok\n");

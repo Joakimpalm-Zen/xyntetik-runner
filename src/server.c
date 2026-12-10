@@ -2436,7 +2436,7 @@ static bool handle_cancel(sock_t fd, const char *path, bool may_detach) {
 }
 
 static void send_health(sock_t fd) {
-    char b[2304];
+    char b[2432];
     int n, res = resident_load();
     // Inference requests in flight. "A model is loaded" and "the model is
     // working" look identical from outside the process, and a controller needs
@@ -2460,8 +2460,8 @@ static void send_health(sock_t fd) {
     // this box. Reported as the same kind of raw monotonic pair as the token
     // totals, for the same reason: the averaging window belongs to whoever is
     // asking. Both stay 0 on a server that never started the scheduler.
-    unsigned long long bs = 0, bq = 0;
-    sched_batch_totals(&bs, &bq);
+    unsigned long long bs = 0, bq = 0, bsf = 0;
+    sched_batch_totals(&bs, &bq, &bsf);
     // The two readings come from different kernel counters on Linux (statm
     // for current, ru_maxrss for peak) whose split-RSS accounting can lag
     // each other, so a raw pair can report current above peak — observed
@@ -2481,17 +2481,18 @@ static void send_health(sock_t fd) {
     char fp[48] = "";
     if (plat_proc_phys_footprint_bytes(&footprint))
         snprintf(fp, sizeof fp, ",\"phys_footprint_bytes\":%llu", (unsigned long long)footprint);
-    char m[496];
+    char m[576];
     snprintf(m, sizeof(m),
              ",\"load_generation\":%llu"
              ",\"rss_bytes\":%llu,\"peak_rss_bytes\":%llu%s,"
              "\"tokens_prompt\":%llu,\"tokens_generated\":%llu,"
              "\"generate_seconds\":%.6f,"
-             "\"batch_steps\":%llu,\"batch_sequences\":%llu",
+             "\"batch_steps\":%llu,\"batch_sequences\":%llu,"
+             "\"batch_solo_fallbacks\":%llu",
              (unsigned long long)provenance_load_generation(NULL),
              (unsigned long long)cur_rss,
              (unsigned long long)peak_rss, fp,
-             wt.prompt_tokens, wt.gen_tokens, wt.gen_seconds, bs, bq);
+             wt.prompt_tokens, wt.gen_tokens, wt.gen_seconds, bs, bq, bsf);
 
     // What each busy slot is doing (R10.12.7): a client waiting on a long
     // prefill can tell it from a hang, and one that closed its connection can
@@ -2658,8 +2659,18 @@ static void metric_f64(mbuf *b, const char *name, const char *type,
 static void send_metrics(sock_t fd) {
     work_totals wt;
     server_work_totals(&wt);
-    unsigned long long bs = 0, bq = 0;
-    sched_batch_totals(&bs, &bq);
+    unsigned long long bs = 0, bq = 0, bsf = 0;
+    sched_batch_totals(&bs, &bq, &bsf);
+    bool batch_on = sched_batch_engaged();
+    const char *batch_why = sched_batch_decline_reason();
+    char batch_help[320];
+    if (batch_on)
+        snprintf(batch_help, sizeof(batch_help),
+                 "Decode microbatch active (1) or declined (0): active.");
+    else
+        snprintf(batch_help, sizeof(batch_help),
+                 "Decode microbatch active (1) or declined (0): %s.",
+                 (batch_why && batch_why[0]) ? batch_why : "off");
     prefix_cache_stats st;
     prefix_cache_stats_get(&st);
     // Same self-consistency fix /health applies, and for the same reason: the
@@ -2700,9 +2711,12 @@ static void send_metrics(sock_t fd) {
                "Seconds spent in generation, for differencing against "
                "runner_generated_tokens_total.", wt.gen_seconds);
     metric_u64(&b, "runner_batch_steps_total", "counter",
-               "Scheduler microbatch steps.", bs);
+               "Decode microbatch steps that ran batched (width >= 2).", bs);
     metric_u64(&b, "runner_batch_sequences_total", "counter",
-               "Sequences cut into those microbatch steps.", bq);
+               "Sequences evaluated inside those batched microbatch steps.", bq);
+    metric_u64(&b, "runner_batch_solo_fallbacks_total", "counter",
+               "Solo sequence decode steps (width-1 rounds, declined microbatch "
+               "fallbacks, runtime GPU fallbacks, and speculative verify rounds).", bsf);
     metric_u64(&b, "runner_prefix_cache_hits_total", "counter",
                "Shared prefix-cache lookups that forked a snapshot.", st.hits);
     metric_u64(&b, "runner_prefix_cache_misses_total", "counter",
@@ -2725,6 +2739,8 @@ static void send_metrics(sock_t fd) {
                "Tokens proposed by a draft source.", wt.spec_drafted);
     metric_u64(&b, "runner_speculation_accepted_tokens_total", "counter",
                "Proposed tokens the target model accepted.", wt.spec_accepted);
+    metric_u64(&b, "runner_batch_engaged", "gauge",
+               batch_help, batch_on ? 1ULL : 0ULL);
     metric_u64(&b, "runner_active_requests", "gauge",
                "Inference requests in flight right now.",
                (unsigned long long)(long long)atomic_load(&SV.active_requests));
@@ -2926,6 +2942,17 @@ static void send_capabilities(sock_t fd) {
         sb_lit(&r, "\"");
     }
     sb_lit(&r, "}");
+    {
+        bool batch_on = sched_batch_engaged();
+        const char *batch_why = sched_batch_decline_reason();
+        sb_fmt(&r, ",\"batching\":{\"engaged\":%s", batch_on ? "true" : "false");
+        if (!batch_on && batch_why && batch_why[0]) {
+            sb_lit(&r, ",\"reason\":\"");
+            sb_esc(&r, batch_why, strlen(batch_why));
+            sb_lit(&r, "\"");
+        }
+        sb_lit(&r, "}");
+    }
     // The reasoning channel's own serving defaults, when the operator set
     // any. Without this an eval can only learn which sampler produced a
     // trace by reading the server's source (the lab, 2026-09-26): the
@@ -4497,7 +4524,7 @@ int server_run(model_t *base, tokenizer *tok, const char *model_path,
     // has. Declining is not an error: sched_generate then runs the untouched
     // solo path, which is what a single slot, swap mode, or a backend without
     // batched kernels all get.
-    bool batched = sched_start();
+    sched_start();
 
     slot_fpenv = fpenv_get();
     for (int i = 0; i < parallel; i++) {
@@ -4528,11 +4555,20 @@ int server_run(model_t *base, tokenizer *tok, const char *model_path,
                 "server listening on http://127.0.0.1:%d — %d models, swap on demand"
                 " (ttl %ds)\n",
                 port, SV.n_reg, SV.ttl);
+    else if (parallel > 1 && sched_batch_engaged())
+        fprintf(stderr,
+                "server listening on http://127.0.0.1:%d — %d slots sharing %d threads, "
+                "continuous batching\n",
+                port, parallel, shared_pool_threads);
+    else if (parallel > 1)
+        fprintf(stderr,
+                "server listening on http://127.0.0.1:%d — %d slots sharing %d threads, "
+                "batching off (%s)\n",
+                port, parallel, shared_pool_threads, sched_batch_decline_reason());
     else
         fprintf(stderr,
-                "server listening on http://127.0.0.1:%d — %d slot%s sharing %d threads%s\n",
-                port, parallel, parallel > 1 ? "s" : "", shared_pool_threads,
-                batched ? ", continuous batching" : "");
+                "server listening on http://127.0.0.1:%d — 1 slot sharing %d threads\n",
+                port, shared_pool_threads);
     fputs("  POST /v1/chat/completions | POST /v1/responses | POST /v1/completions\n"
           "  POST /v1/embeddings | POST /v1/rerank | POST /v1/messages"
           " | POST /v1/messages/count_tokens\n"

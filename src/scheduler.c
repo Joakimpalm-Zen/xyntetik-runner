@@ -96,7 +96,11 @@ static struct {
     int    *w_ps;
     float  **w_out;
     // metrics
-    atomic_long steps, seqs_batched;
+    atomic_long steps, seqs_batched, solo_fallbacks;
+    // Truthful batching status published for the banner, /v1/capabilities and
+    // /metrics without touching SCH.batch->gb from the accept thread.
+    atomic_int  engaged;       // 1 = live GPU microbatch, 0 = off/declined/orphaned
+    char        decline_why[256];
 } SCH;
 
 // The device turn is a FIFO turnstile, not a mutex.
@@ -135,15 +139,32 @@ static void dev_give(void) {
 
 bool sched_on(void) { return SCH.running; }
 
-void sched_batch_totals(unsigned long long *steps, unsigned long long *seqs) {
+bool sched_batch_engaged(void) {
+    return SCH.running && atomic_load_explicit(&SCH.engaged, memory_order_relaxed) != 0;
+}
+
+const char *sched_batch_decline_reason(void) {
+    if (SV.n_reg > 0 && !SV.single) return "swap mode";
+    if (SV.n_slots < 2) return "single slot (--parallel 1)";
+    if (!SCH.running) return SCH.decline_why[0] ? SCH.decline_why : "scheduler not running";
+    if (atomic_load_explicit(&SCH.engaged, memory_order_relaxed) != 0) return "";
+    if (SCH.decline_why[0]) return SCH.decline_why;
+    return "device batch orphaned after runtime GPU failure";
+}
+
+void sched_batch_totals(unsigned long long *steps, unsigned long long *seqs,
+                        unsigned long long *solo_fallbacks) {
     // relaxed: these are counters for a dashboard, not a synchronisation edge,
-    // and the two are read one after the other by definition
+    // and the fields are read together by definition
     if (steps)
         *steps = (unsigned long long)atomic_load_explicit(&SCH.steps,
                                                           memory_order_relaxed);
     if (seqs)
         *seqs = (unsigned long long)atomic_load_explicit(&SCH.seqs_batched,
                                                          memory_order_relaxed);
+    if (solo_fallbacks)
+        *solo_fallbacks = (unsigned long long)atomic_load_explicit(&SCH.solo_fallbacks,
+                                                                   memory_order_relaxed);
 }
 
 // Absolute deadline for pthread_cond_timedwait, which measures against
@@ -220,9 +241,15 @@ static void *decode_worker(void *unused) {
                 if (out[i])
                     memcpy(SCH.seq[idx[i]].logits, out[i],
                            sizeof(float) * (size_t)n_vocab);
+        unsigned long long bst = 0, bsq = 0, sfb = 0;
+        model_batch_last_counts(SCH.batch, &bst, &bsq, &sfb);
+        if (!model_batch_engaged(SCH.batch) &&
+            atomic_load_explicit(&SCH.engaged, memory_order_relaxed) != 0)
+            atomic_store_explicit(&SCH.engaged, 0, memory_order_relaxed);
         if (SCH.device_turn) dev_give();
-        atomic_fetch_add(&SCH.steps, 1);
-        atomic_fetch_add(&SCH.seqs_batched, nb);
+        if (bst) atomic_fetch_add(&SCH.steps, (long)bst);
+        if (bsq) atomic_fetch_add(&SCH.seqs_batched, (long)bsq);
+        if (sfb) atomic_fetch_add(&SCH.solo_fallbacks, (long)sfb);
 
         pthread_mutex_lock(&SCH.mu);
         for (int i = 0; i < nb; i++) {
@@ -277,9 +304,31 @@ bool sched_start(void) {
 #ifdef RUNNER_TEST_TURN_GUARD
     SCH.device_turn = true;   // the turnstile needs no GPU, so neither does its test
 #endif
-    SCH.batch = model_batch_create(ms, n);
+    // Server-wide speculative decoding (MTP, draft model, or explicit prompt
+    // lookup) runs each stream through engine_generate() solo and never enters
+    // the microbatch. Decline up front so no device batch buffers are wasted
+    // and the banner / capabilities / metrics state the exact reason.
+    const char *spec_why = NULL;
+    for (int i = 0; i < n && !spec_why; i++) {
+        const engine *e = &SV.slots[i].e;
+        if (e->mtp_on)
+            spec_why = "speculative decoding (mtp) runs each stream alone";
+        else if (e->dm)
+            spec_why = "speculative decoding (draft model) runs each stream alone";
+        else if (e->lookup_on && !e->draft_default)
+            spec_why = "speculative decoding (lookup) runs each stream alone";
+    }
+    SCH.batch = spec_why ? model_batch_create_declined(ms, n, spec_why)
+                         : model_batch_create(ms, n);
     free(ms);
     if (!SCH.batch) { sched_free_buffers(); return false; }
+    bool eng = model_batch_engaged(SCH.batch);
+    atomic_store_explicit(&SCH.engaged, eng ? 1 : 0, memory_order_relaxed);
+    if (!eng)
+        snprintf(SCH.decline_why, sizeof(SCH.decline_why), "%s",
+                 model_batch_decline_reason(SCH.batch));
+    else
+        SCH.decline_why[0] = '\0';
 
     // sync primitives — torn down in reverse on any subsequent failure
     if (pthread_mutex_init(&SCH.mu, NULL) != 0) { sched_free_buffers(); return false; }
@@ -404,16 +453,21 @@ int sched_generate(slot_t *s, float *logits, int max_new,
         // A solo generation on a batching server still has to take the device
         // turn: its model_forward launches would break a concurrent
         // microbatch's graph capture just as a prefill would.
-        if (!sched_on() || !SCH.device_turn)
-            return engine_generate(e, logits, max_new, cb, ud, gen_time);
-        // NOTE: this holds the turn for the WHOLE generation, not per forward,
-        // so on a GPU one speculative request still stalls every other slot for
-        // its full length. Taking the turn per forward needs engine_generate to
-        // call a hook around each one; filed, not done.
-        dev_take();
-        int n = engine_generate(e, logits, max_new, cb, ud, gen_time);
-        dev_give();
-        return n;
+        int n_gen;
+        if (!sched_on() || !SCH.device_turn) {
+            n_gen = engine_generate(e, logits, max_new, cb, ud, gen_time);
+        } else {
+            // NOTE: this holds the turn for the WHOLE generation, not per forward,
+            // so on a GPU one speculative request still stalls every other slot for
+            // its full length. Taking the turn per forward needs engine_generate to
+            // call a hook around each one; filed, not done.
+            dev_take();
+            n_gen = engine_generate(e, logits, max_new, cb, ud, gen_time);
+            dev_give();
+        }
+        if (sched_on() && e->spec_st.rounds > 0)
+            atomic_fetch_add(&SCH.solo_fallbacks, (long)e->spec_st.rounds);
+        return n_gen;
     }
 
     pthread_mutex_lock(&SCH.mu);

@@ -10,14 +10,21 @@
 
 #include "server_int.h"
 
-// Is batching running at all? A single-slot server never starts it.
+// Is the multi-slot decode scheduler running? A single-slot or swap server
+// never starts it. Note: sched_on() can be true even when the model's GPU
+// microbatch declined (requests then decode sequentially via the fallback);
+// ask sched_batch_engaged() to know whether real multi-sequence microbatching
+// is active.
 bool sched_on(void);
-// Cumulative microbatch steps and the sequences cut into them, monotonic for
-// the life of the process. The ratio is the mean batch size, which is the only
-// answer to "is batching earning its thread here" -- but the window belongs to
-// whoever is asking, so this reports the two totals and not a rate. Zero on a
-// server that never started the scheduler.
-void sched_batch_totals(unsigned long long *steps, unsigned long long *seqs);
+bool sched_batch_engaged(void);
+// Human-readable reason why microbatching is off ("" when engaged).
+const char *sched_batch_decline_reason(void);
+// Cumulative microbatch steps that actually ran batched (width >= 2), the
+// sequences evaluated inside them, and solo fallback steps (declined model,
+// runtime fallback, speculative walk, or width == 1), monotonic for the life
+// of the process. Zero on a server that never started the scheduler.
+void sched_batch_totals(unsigned long long *steps, unsigned long long *seqs,
+                        unsigned long long *solo_fallbacks);
 // Start / tear down the decode thread. sched_start allocates every buffer the
 // worker will need, so the worker itself can never fail (RNR-005).
 bool sched_start(void);

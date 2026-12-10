@@ -9392,36 +9392,134 @@ static bool batch_q35_on(void) {
     return on == 1;
 }
 
+// R3.82.1: collect every distinct tensor type whose matvec lacks a width-classed
+// batched kernel (or whose route is not twin-eligible) across the whole model so
+// the decline reason names all missing types (e.g. "Q2_K, IQ1_M") at once.
+typedef struct {
+    int  no_kernel[KT_N];
+    int  n_no_kernel;
+    int  no_route[KT_N];
+    int  n_no_route;
+    bool unknown_type;
+} batch_type_miss;
+
+static void batch_miss_add(int *arr, int *cnt, int type) {
+    for (int i = 0; i < *cnt; i++)
+        if (arr[i] == type) return;
+    if (*cnt < KT_N) arr[(*cnt)++] = type;
+}
+
+static void batch_check_tensor(const gpu_t *g, const gguf_tensor *t,
+                               batch_type_miss *miss) {
+    if (!t) return;
+    int type = t->type;
+    if (type < 0 || type >= KT_N) {
+        miss->unknown_type = true;
+        return;
+    }
+    const gpu_weights *sw = g->sw;
+    bool has_kernel = (sw->f_gemvb[BW_4][type] && sw->f_gemvb[BW_8][type]) ||
+                      (!sw->f_gemv[type] && mvb_is_mv_twin(type) && sw->f_mvb[type]);
+    if (!has_kernel) {
+        batch_miss_add(miss->no_kernel, &miss->n_no_kernel, type);
+        return;
+    }
+    if (!mv_twin_route(g, t, (int)t->ne[0], (int)t->ne[1]))
+        batch_miss_add(miss->no_route, &miss->n_no_route, type);
+}
+
+static bool batch_miss_any(const batch_type_miss *miss) {
+    return miss->n_no_kernel > 0 || miss->n_no_route > 0 || miss->unknown_type;
+}
+
+static void batch_format_miss(const batch_type_miss *miss, char *why, size_t cap) {
+    if (!why || !cap) return;
+    bool missing_k = miss->n_no_kernel > 0 || miss->unknown_type;
+    const char *prefix = missing_k
+        ? "tensor types lack batched kernels: "
+        : "tensor routes lack batched twins: ";
+    const int *arr = missing_k ? miss->no_kernel : miss->no_route;
+    int cnt = missing_k ? miss->n_no_kernel : miss->n_no_route;
+    size_t pos = 0;
+    int w = snprintf(why, cap, "%s", prefix);
+    if (w > 0) pos = (size_t)w < cap ? (size_t)w : cap - 1;
+    for (int i = 0; i < cnt && pos + 1 < cap; i++) {
+        w = snprintf(why + pos, cap - pos, "%s%s", i ? ", " : "", ggml_type_name(arr[i]));
+        if (w > 0) pos += (size_t)w < cap - pos ? (size_t)w : cap - pos - 1;
+    }
+    if (miss->unknown_type && pos + 1 < cap)
+        snprintf(why + pos, cap - pos, "%sunknown", cnt ? ", " : "");
+}
+
 // A qwen35 recurrent layer in the microbatch: its four input projections, its
 // output projection and the FFN take the width-classed twins, and the mixer
 // itself is the solo step's kernels launched once per column
 // (fwd_batch_q35_mixer), so it needs those kernels and nothing new.
-static bool batch_q35_mixer_ok(const gpu_t *g, const model_t *m, const layer_t *ly) {
+static bool batch_q35_mixer_check(const gpu_t *g, const model_t *m, const layer_t *ly,
+                                  batch_type_miss *miss, char *why, size_t why_cap) {
     if (!ly->wqkv || !ly->wq_gate || !ly->ssm_beta || !ly->ssm_alpha || !ly->ssm_out ||
-        !ly->ssm_conv || !ly->w_gate || !ly->w_up || !ly->w_down)
+        !ly->ssm_conv || !ly->w_gate || !ly->w_up || !ly->w_down) {
+        if (why && why_cap)
+            snprintf(why, why_cap, "qwen35 recurrent layer missing required projections");
         return false;
+    }
     // the question the step asks (fwd_batch_q35_mixer, as gpu_q35_recurrent):
     // the whole-tile pair where recur_seq_admits takes it (RUNNER_CUDA_RECUR_SEQ,
     // the shape limits, both kernels loaded; the column-split delta1 only where
     // its own check passes, else the pair's delta), else the legacy pair
-    if (!recur_seq_admits(g, m) && !(g->sw->f_q35_conv && g->sw->f_q35_delta))
+    if (!recur_seq_admits(g, m) && !(g->sw->f_q35_conv && g->sw->f_q35_delta)) {
+        if (why && why_cap)
+            snprintf(why, why_cap, "qwen35 recurrent mixer kernels not available");
         return false;
+    }
     const gguf_tensor *ws[] = { ly->wqkv, ly->wq_gate, ly->ssm_beta, ly->ssm_alpha,
                                 ly->ssm_out, ly->w_gate, ly->w_up, ly->w_down };
     for (size_t k = 0; k < sizeof(ws) / sizeof(*ws); k++)
-        if (!batch_mv_twin_ok(g, ws[k])) return false;
+        batch_check_tensor(g, ws[k], miss);
     return true;
 }
 
-static bool batch_eligible(model_t **seqs, int n, gpu_t **lead_out) {
-    if (n < 1) return false;
-    if (seqs[0] && seqs[0]->hyper_conn) return false;   // qwen4exp: no microbatch path yet
+static bool batch_eligible(model_t **seqs, int n, gpu_t **lead_out,
+                           char *why, size_t why_cap) {
+    if (why && why_cap) why[0] = '\0';
+    if (n < 1) {
+        if (why && why_cap) snprintf(why, why_cap, "fewer than 1 slot");
+        return false;
+    }
+    if (seqs[0] && seqs[0]->ink2) {
+        if (why && why_cap)
+            snprintf(why, why_cap, "Inkling 2 runs one stream at a time (no decode microbatch)");
+        return false;
+    }
+    if (seqs[0] && seqs[0]->hyper_conn) {
+        if (why && why_cap)
+            snprintf(why, why_cap, "qwen4exp hyper-connections have no microbatch path");
+        return false;
+    }
     gpu_t *lead = NULL;
     for (int i = 0; i < n; i++) {
         model_t *m = seqs[i];
-        if (!m || !m->gpu) return false;
+        if (!m || !m->gpu) {
+            if (why && why_cap) snprintf(why, why_cap, "no GPU offload (CPU route)");
+            return false;
+        }
         gpu_t *g = m->gpu;
-        if (m->gpu_layers < m->n_layer) return false;
+        if (m->gpu_layers < m->n_layer) {
+            if (why && why_cap)
+                snprintf(why, why_cap,
+                         "partial GPU offload (%d/%d layers on GPU; microbatch requires full offload)",
+                         m->gpu_layers, m->n_layer);
+            return false;
+        }
+        // fwd_batch has its own projection sites and does not carry the
+        // adapter hooks (R8.7.2 wired fwd_tile only), so an adapted model
+        // declines the multi-sequence batch and decodes sequentially rather
+        // than losing its adapter on the batched path.
+        if (m->lora) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "LoRA adapter loaded (microbatch does not apply adapters yet)");
+            return false;
+        }
         // fwd_batch runs a dense FFN unconditionally; MoE (sparse experts or
         // the gemma-4 dual-branch) has no path there, and it neither projects
         // the attention output gate nor skips rope on nope_on_full layers —
@@ -9435,38 +9533,94 @@ static bool batch_eligible(model_t **seqs, int n, gpu_t **lead_out) {
         // attention temperature (mistral3's scales every layer's Q by a
         // per-position factor fwd_batch does not apply); the same check in
         // gpu_batch_decode stays as the runtime backstop.
-        if (m->n_expert > 0 || m->moe_gemma || (m->qwen35 && !batch_q35_on()) || m->deepseek2 ||
-            m->granite_hybrid || m->nemotron_h ||
-            m->attn_out_gate || m->nope_on_full ||
-            m->no_rope_layer_step > 0 || m->attn_temp_scale != 0.0f) return false;
-        // fwd_batch has its own projection sites and does not carry the
-        // adapter hooks (R8.7.2 wired fwd_tile only), so an adapted model
-        // declines the multi-sequence batch and decodes sequentially rather
-        // than losing its adapter on the batched path.
-        if (m->lora) return false;
+        if (m->moe_gemma) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "MoE model (Gemma-4 dual-branch FFN has no microbatch path yet)");
+            return false;
+        }
+        if (m->n_expert > 0) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "MoE model (%d experts; sparse experts have no microbatch path yet)",
+                         m->n_expert);
+            return false;
+        }
+        if (m->qwen35 && !batch_q35_on()) {
+            if (why && why_cap) snprintf(why, why_cap, "disabled by RUNNER_BATCH_QWEN35=0");
+            return false;
+        }
+        if (m->deepseek2) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "DeepSeek-2 MLA architecture has no microbatch path");
+            return false;
+        }
+        if (m->granite_hybrid || m->nemotron_h) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "Mamba-2 hybrid architecture has no microbatch path");
+            return false;
+        }
+        if (m->attn_out_gate) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "attention output gate has no microbatch path");
+            return false;
+        }
+        if (m->nope_on_full || m->no_rope_layer_step > 0) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "NoPE layers have no microbatch path");
+            return false;
+        }
+        if (m->attn_temp_scale != 0.0f) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "per-position attention temperature has no microbatch path");
+            return false;
+        }
         // Each column rotates from its own set's table (enc_rope_batch,
         // R4.40.3). This runs once, when the batch is made: the members' sets
         // can change after it, so gpu_batch_decode reads them on every step
         // (the split, and a refusal of a table the device does not hold).
-        if (g->rope_set < 0) return false;
-        if (!g->sw->f_rope_seq || !g->sw->f_store_seq || !g->sw->f_attn_dec_seq)
+        if (g->rope_set < 0) {
+            if (why && why_cap) snprintf(why, why_cap, "RoPE table not resident on device");
             return false;
-        // every tensor fwd_batch hands to enc_mv_batch must have a real twin
-        if (!batch_mv_twin_ok(g, m->output)) return false;
+        }
+        if (!lead) lead = g;
+        // one upload, one geometry: a member from a different registry entry
+        // would index a different weight blob with this one's offsets
+        else if (g->sw != lead->sw) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "slots do not share one device weight upload");
+            return false;
+        }
+        if (!g->sw->f_rope_seq || !g->sw->f_store_seq || !g->sw->f_attn_dec_seq) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "microbatch CUDA kernels not available in this build");
+            return false;
+        }
+        // Scan all layers and the output head so every tensor type lacking a
+        // batched twin is reported together (R3.82.1(e)).
+        batch_type_miss miss = {0};
+        batch_check_tensor(g, m->output, &miss);
         for (int l = 0; l < m->n_layer; l++) {
             const layer_t *ly = &m->layers[l];
             if (m->qwen35 && ly->recurrent) {
                 // R3.82: the mixer steps each column with the solo step's
                 // kernels (fwd_batch_q35_mixer); its projections and the
                 // FFN take the width-classed twins
-                if (!batch_q35_mixer_ok(g, m, ly)) return false;
+                if (!batch_q35_mixer_check(g, m, ly, &miss, why, why_cap)) return false;
                 continue;
             }
             // the decode attention the layer runs alone needs its twin here
-            if (batch_attn_gqa(g, m, model_head_dim(m, l), model_n_head_kv(m, l)) < 0)
+            if (batch_attn_gqa(g, m, model_head_dim(m, l), model_n_head_kv(m, l)) < 0) {
+                if (why && why_cap)
+                    snprintf(why, why_cap,
+                             "attention head geometry (head_dim=%d, n_head_kv=%d) has no microbatch kernel",
+                             model_head_dim(m, l), model_n_head_kv(m, l));
                 return false;
+            }
             // qwen35's Q carries the output gate interleaved per head
-            if (m->qwen35 && (!g->sw->f_q35_split || !g->sw->f_q35_gate)) return false;
+            if (m->qwen35 && (!g->sw->f_q35_split || !g->sw->f_q35_gate)) {
+                if (why && why_cap)
+                    snprintf(why, why_cap, "qwen35 attention gate kernels not available");
+                return false;
+            }
             // fwd_batch implements the gated dense transformer loop only.
             // Apertus is dense but deliberately has no w_gate (its FFN is
             // up -> xIELU -> down); admitting it would hand NULL to
@@ -9474,17 +9628,20 @@ static bool batch_eligible(model_t **seqs, int n, gpu_t **lead_out) {
             // path until the batched loop has an explicit ungated branch.
             if (!ly->wq || !ly->wo || !ly->w_gate ||
                 !ly->w_up || !ly->w_down ||
-                (model_kv_owner(m, l) == l && !ly->wk))
+                (model_kv_owner(m, l) == l && !ly->wk)) {
+                if (why && why_cap)
+                    snprintf(why, why_cap, "ungated or non-standard transformer layer has no microbatch path");
                 return false;
+            }
             const gguf_tensor *ws[] = { ly->wq, ly->wk, ly->wv, ly->wo,
                                         ly->w_gate, ly->w_up, ly->w_down };
             for (size_t k = 0; k < sizeof(ws) / sizeof(*ws); k++)
-                if (!batch_mv_twin_ok(g, ws[k])) return false;
+                batch_check_tensor(g, ws[k], &miss);
         }
-        if (!lead) lead = g;
-        // one upload, one geometry: a member from a different registry entry
-        // would index a different weight blob with this one's offsets
-        else if (g->sw != lead->sw) return false;
+        if (batch_miss_any(&miss)) {
+            batch_format_miss(&miss, why, why_cap);
+            return false;
+        }
     }
     *lead_out = lead;
     return true;
@@ -12220,17 +12377,21 @@ static gpu_batch *batch_host_new(model_t **seqs, int n, gpu_t *lead) {
     return b;
 }
 
-gpu_batch *gpu_batch_create(model_t **seqs, int n) {
+gpu_batch *gpu_batch_create(model_t **seqs, int n, char *why, size_t why_cap) {
     gpu_t *lead = NULL;
-    if (!batch_eligible(seqs, n, &lead)) return NULL;
+    if (!batch_eligible(seqs, n, &lead, why, why_cap)) return NULL;
     model_t *m0 = seqs[0];
     gpu_batch *b = batch_host_new(seqs, n, lead);
-    if (!b) return NULL;
+    if (!b) {
+        if (why && why_cap) snprintf(why, why_cap, "CUDA batch host allocation failed");
+        return NULL;
+    }
 
     CUresult ctx_rc = cu.CtxSetCurrent(b->sw->ctx);
     if (ctx_rc != 0) {
         fprintf(stderr, "gpu: CUDA batch context selection failed: %s — "
                 "using sequential GPU forwards\n", cu_err(ctx_rc));
+        if (why && why_cap) snprintf(why, why_cap, "CUDA batch context selection failed");
         goto fail;
     }
     CK(cu.MemAlloc(&b->logits_n, sizeof(float) * (size_t)MVB * b->n_vocab));
@@ -12241,6 +12402,7 @@ gpu_batch *gpu_batch_create(model_t **seqs, int n) {
     if (!b->h_logits) {
         fprintf(stderr, "gpu: CUDA batch host-logit allocation failed — using "
                 "sequential GPU forwards\n");
+        if (why && why_cap) snprintf(why, why_cap, "CUDA batch host-logit allocation failed");
         goto fail;
     }
     // no stream means no graphs; plain launches still work, just slower.
@@ -12264,6 +12426,8 @@ gpu_batch *gpu_batch_create(model_t **seqs, int n) {
     return b;
 
 fail:
+    if (why && why_cap && !why[0])
+        snprintf(why, why_cap, "CUDA batch device allocation failed");
     gpu_batch_free(b);
     return NULL;
 }
@@ -12306,6 +12470,10 @@ void gpu_batch_free(gpu_batch *b) {
 // every member released it.
 void gpu_batch_release_orphaned(gpu_batch *b) {
     if (b && b->sw && b->n > 0 && b->seqs[0]->gpu != b->lead) batch_release_device(b);
+}
+
+bool gpu_batch_is_orphaned(const gpu_batch *b) {
+    return !b || !b->sw;
 }
 
 // Matvec for a decode microbatch. The selection rule is the whole correctness

@@ -5812,47 +5812,142 @@ struct gpu_batch {
     id<MTLBuffer> logits_n;   // [MODEL_BATCH_MAX][n_vocab]
 };
 
+static void metal_batch_miss_add(int *arr, int *cnt, int cap, int type) {
+    for (int i = 0; i < *cnt; i++)
+        if (arr[i] == type) return;
+    if (*cnt < cap) arr[(*cnt)++] = type;
+}
+
 // Dense gated transformers only, full offload, uniform engine config across
 // the slots. Everything else decodes sequentially — correctness first, and
 // the decline list mirrors CUDA's for the same reasons (no MoE/dual-branch
 // path here, no recurrent mixer, no output gate, no per-layer embeddings).
-static bool metal_batch_eligible(model_t **seqs, int n, gpu_t **lead_out) {
-    if (n < 2) return false;
-    if (!metal_env_default_on("RUNNER_METAL_BATCH")) return false;
+static bool metal_batch_eligible(model_t **seqs, int n, gpu_t **lead_out,
+                                 char *why, size_t why_cap) {
+    if (why && why_cap) why[0] = '\0';
+    if (n < 2) {
+        if (why && why_cap) snprintf(why, why_cap, "single slot (--parallel 1)");
+        return false;
+    }
+    if (!metal_env_default_on("RUNNER_METAL_BATCH")) {
+        if (why && why_cap) snprintf(why, why_cap, "disabled by RUNNER_METAL_BATCH=0");
+        return false;
+    }
     model_t *m0 = seqs[0];
+    if (m0 && m0->ink2) {
+        if (why && why_cap)
+            snprintf(why, why_cap, "Inkling 2 runs one stream at a time (no decode microbatch)");
+        return false;
+    }
     gpu_t *lead = NULL;
     for (int i = 0; i < n; i++) {
         model_t *m = seqs[i];
-        if (!m || !m->gpu) return false;
-        gpu_t *g = (gpu_t *)m->gpu;
-        if (m->gpu_layers < m->n_layer) return false;
-        if (g->lora_a) return false;   // the adapter delta is encoded on the solo path
-        if (m->n_expert > 0 || m->qwen35 || m->granite_hybrid ||
-            m->nemotron_h || m->attn_out_gate || m->n_embd_ple > 0)
+        if (!m || !m->gpu) {
+            if (why && why_cap) snprintf(why, why_cap, "no GPU offload (CPU route)");
             return false;
-        for (int l = 0; l < m->n_layer; l++)
-            if (m->layers[l].moe_gemma || m->layers[l].is_moe ||
-                m->layers[l].recurrent || m->layers[l].skip_mixer ||
-                m->layers[l].skip_ffn)
+        }
+        gpu_t *g = (gpu_t *)m->gpu;
+        if (m->gpu_layers < m->n_layer) {
+            if (why && why_cap)
+                snprintf(why, why_cap,
+                         "partial GPU offload (%d/%d layers on GPU; microbatch requires full offload)",
+                         m->gpu_layers, m->n_layer);
+            return false;
+        }
+        if (g->lora_a || m->lora) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "LoRA adapter loaded (microbatch does not apply adapters yet)");
+            return false;
+        }
+        if (m->n_expert > 0) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "MoE model (%d experts; sparse experts have no microbatch path yet)",
+                         m->n_expert);
+            return false;
+        }
+        if (m->qwen35 || m->granite_hybrid || m->nemotron_h) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "recurrent/hybrid architecture has no Metal microbatch path");
+            return false;
+        }
+        if (m->attn_out_gate) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "attention output gate has no Metal microbatch path");
+            return false;
+        }
+        if (m->n_embd_ple > 0) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "per-layer embeddings have no Metal microbatch path");
+            return false;
+        }
+        for (int l = 0; l < m->n_layer; l++) {
+            if (m->layers[l].moe_gemma) {
+                if (why && why_cap)
+                    snprintf(why, why_cap, "MoE model (Gemma-4 dual-branch FFN has no microbatch path yet)");
                 return false;
-        if (model_kv_ring_active(m)) return false;
+            }
+            if (m->layers[l].is_moe) {
+                if (why && why_cap)
+                    snprintf(why, why_cap, "MoE model (sparse experts have no microbatch path yet)");
+                return false;
+            }
+            if (m->layers[l].recurrent) {
+                if (why && why_cap)
+                    snprintf(why, why_cap, "recurrent architecture has no Metal microbatch path");
+                return false;
+            }
+            if (m->layers[l].skip_mixer || m->layers[l].skip_ffn) {
+                if (why && why_cap)
+                    snprintf(why, why_cap, "skipped-layer architecture has no Metal microbatch path");
+                return false;
+            }
+        }
+        if (model_kv_ring_active(m)) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "sliding-window KV ring has no Metal microbatch path");
+            return false;
+        }
         if (m->n_vocab != m0->n_vocab || m->n_embd != m0->n_embd ||
             m->n_ctx != m0->n_ctx || m->kv_q8 != m0->kv_q8 ||
             m->kv_fp4 != m0->kv_fp4 || m->kv_split != m0->kv_split ||
-            m->n_layer != m0->n_layer) return false;
+            m->n_layer != m0->n_layer) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "slots differ in model geometry or KV cache type");
+            return false;
+        }
         // every projection this walk will hand to enc_mv_cols needs the
-        // identity matvec kernel for its type
+        // identity matvec kernel for its type; collect all missing types
+        int miss_types[64];
+        int n_miss = 0;
         const gguf_tensor *ws0[] = { m->output, m->tok_embd };
         for (size_t k = 0; k < sizeof(ws0) / sizeof(*ws0); k++)
-            if (ws0[k] && !g->p_mv[ws0[k]->type]) return false;
+            if (ws0[k] && !g->p_mv[ws0[k]->type])
+                metal_batch_miss_add(miss_types, &n_miss, 64, ws0[k]->type);
         for (int l = 0; l < m->n_layer; l++) {
             const layer_t *ly = &m->layers[l];
-            if (!ly->wq || !ly->wo || !ly->w_gate || !ly->w_up || !ly->w_down)
+            if (!ly->wq || !ly->wo || !ly->w_gate || !ly->w_up || !ly->w_down) {
+                if (why && why_cap)
+                    snprintf(why, why_cap, "ungated or non-standard transformer layer has no microbatch path");
                 return false;
+            }
             const gguf_tensor *ws[] = { ly->wq, ly->wk, ly->wv, ly->wo,
                                         ly->w_gate, ly->w_up, ly->w_down };
             for (size_t k = 0; k < sizeof(ws) / sizeof(*ws); k++)
-                if (ws[k] && !g->p_mv[ws[k]->type]) return false;
+                if (ws[k] && !g->p_mv[ws[k]->type])
+                    metal_batch_miss_add(miss_types, &n_miss, 64, ws[k]->type);
+        }
+        if (n_miss > 0) {
+            if (why && why_cap) {
+                size_t pos = 0;
+                int w = snprintf(why, why_cap, "tensor types lack batched kernels: ");
+                if (w > 0) pos = (size_t)w < why_cap ? (size_t)w : why_cap - 1;
+                for (int mi = 0; mi < n_miss && pos + 1 < why_cap; mi++) {
+                    w = snprintf(why + pos, why_cap - pos, "%s%s",
+                                 mi ? ", " : "", ggml_type_name(miss_types[mi]));
+                    if (w > 0) pos += (size_t)w < why_cap - pos ? (size_t)w : why_cap - pos - 1;
+                }
+            }
+            return false;
         }
         if (!lead) lead = g;
     }
@@ -5920,10 +6015,10 @@ float *gpu_spec_logits(model_t *mm, int row) {
     return (float *)g->logits.contents + (size_t)row * mm->n_vocab;
 }
 
-gpu_batch *gpu_batch_create(model_t **seqs, int n) {
+gpu_batch *gpu_batch_create(model_t **seqs, int n, char *why, size_t why_cap) {
     @autoreleasepool {
     gpu_t *lead = NULL;
-    if (!metal_batch_eligible(seqs, n, &lead)) return NULL;
+    if (!metal_batch_eligible(seqs, n, &lead, why, why_cap)) return NULL;
     model_t *m0 = seqs[0];
     // The lead's scratch for every width the batch can take, now, before any
     // request exists. Growing it per step replaced g->logits while the lead's
@@ -5931,12 +6026,20 @@ gpu_batch *gpu_batch_create(model_t **seqs, int n) {
     if (!metal_ensure_batch(lead, m0, n < MODEL_BATCH_MAX ? n : MODEL_BATCH_MAX)) {
         fprintf(stderr, "gpu: Metal batch scratch allocation failed, using "
                 "sequential GPU forwards\n");
+        if (why && why_cap) snprintf(why, why_cap, "Metal batch scratch allocation failed");
         return NULL;
     }
     gpu_batch *b = calloc(1, sizeof(gpu_batch));
-    if (!b) return NULL;
+    if (!b) {
+        if (why && why_cap) snprintf(why, why_cap, "Metal batch host allocation failed");
+        return NULL;
+    }
     b->seqs = malloc(sizeof(model_t *) * (size_t)n);
-    if (!b->seqs) { free(b); return NULL; }
+    if (!b->seqs) {
+        free(b);
+        if (why && why_cap) snprintf(why, why_cap, "Metal batch sequence-table allocation failed");
+        return NULL;
+    }
     memcpy(b->seqs, seqs, sizeof(model_t *) * (size_t)n);
     b->n = n;
     b->lead = lead;
@@ -5950,6 +6053,7 @@ gpu_batch *gpu_batch_create(model_t **seqs, int n) {
     if (!metal_buffer_ok(b->logits_n)) {
         fprintf(stderr, "gpu: Metal batch logits allocation failed — using "
                 "sequential GPU forwards\n");
+        if (why && why_cap) snprintf(why, why_cap, "Metal batch logits allocation failed");
         gpu_batch_free(b);
         return NULL;
     }
@@ -5999,6 +6103,12 @@ static bool enc_mb_mv(gpu_t *g, id<MTLComputeCommandEncoder> e,
 bool gpu_batch_failed_stepped(const gpu_batch *b) { (void)b; return false; }
 bool gpu_recurrent_rescue(model_t *m) { (void)m; return true; }
 void gpu_batch_release_orphaned(gpu_batch *b) { (void)b; }
+bool gpu_batch_is_orphaned(const gpu_batch *b) {
+    if (!b || !b->lead) return true;
+    for (int i = 0; i < b->n; i++)
+        if (b->seqs[i]->gpu == (void *)b->lead) return false;
+    return true;
+}
 bool gpu_batch_tiles_used(const gpu_batch *b) { return b && b->last_tiles; }
 
 // RUNNER_METAL_TIMING=2 (R3.24): the decode microbatch commits and waits at

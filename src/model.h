@@ -2267,6 +2267,10 @@ int model_batch_max(void);
 // backend the context still works and decodes sequentially, so the scheduler
 // above it needs no backend-specific branch.
 model_batch *model_batch_create(model_t **seqs, int n);
+// Create a sequential-only batch context with an explicit caller-supplied
+// decline reason (e.g. server-wide speculative decoding / MTP) without
+// allocating a backend microbatch.
+model_batch *model_batch_create_declined(model_t **seqs, int n, const char *why);
 void         model_batch_free(model_batch *b);
 
 // Advance the n sequences named by idx (indices into the create() array) by
@@ -2284,10 +2288,22 @@ void         model_batch_free(model_batch *b);
 // whose own forward returned no row (an inkling2_loop instance the device
 // failed under, model_forward_errored) gets out[i] == NULL; the others still
 // get their rows.
-// Did this batch get a backend microbatch? False means every decode falls
+// Did this batch get a live backend microbatch? False means every decode falls
 // through to the sequential path — the identity gate uses this to refuse a
-// vacuous self-comparison.
+// vacuous self-comparison, and the server banner / capabilities / metrics read
+// this alongside model_batch_decline_reason().
 bool model_batch_engaged(const model_batch *b);
+// Human-readable reason why the microbatch did not engage (or was orphaned),
+// or "" when engaged.
+const char *model_batch_decline_reason(const model_batch *b);
+// Step counts from the most recent model_batch_decode() call:
+//   batched_steps: chunks that actually ran batched on the device (width >= 2)
+//   batched_seqs:  sequences evaluated inside those batched chunks
+//   solo_steps:    chunks run solo (declined microbatch, runtime fallback, or width == 1)
+void model_batch_last_counts(const model_batch *b,
+                             unsigned long long *batched_steps,
+                             unsigned long long *batched_seqs,
+                             unsigned long long *solo_steps);
 bool model_batch_decode(model_batch *b, const int *idx, const int32_t *tok,
                         const int *pos, int n, float **out);
 
