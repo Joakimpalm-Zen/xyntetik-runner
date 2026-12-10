@@ -19,6 +19,10 @@ the build configuration the Makefile reads from the environment. A test that
 wants a configuration passes it on its own make command line (T3=1,
 PORTABLE_MATH=1, STRICT=1), or in extra when it is an environment setting by
 nature (CI=true).
+
+OS is not configuration: it is the platform. The Makefile counts OS=Windows_NT as
+Windows for a shell whose uname does not say so, so it stays. A test that stubs
+the platform drops it by name (drop=("OS",)).
 """
 import os
 
@@ -26,13 +30,14 @@ import os
 MAKE_FLAG_VARIABLES = ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "GNUMAKEFLAGS", "MAKELEVEL",
                        "MAKE_TERMOUT", "MAKE_TERMERR")
 # the build configuration the Makefile takes from the environment: the build flavor (T3), the warning policy
-# (STRICT, and CI, which turns it on in CI), the math (PORTABLE_MATH) and the platform (OS, which Windows sets)
-CONFIGURATION_VARIABLES = ("T3", "STRICT", "PORTABLE_MATH", "CI", "OS")
+# (STRICT, and CI, which turns it on in CI) and the math (PORTABLE_MATH)
+CONFIGURATION_VARIABLES = ("T3", "STRICT", "PORTABLE_MATH", "CI")
 
 
-def nested_make_env(base=None, **extra):
-    """base (os.environ by default) without make's flag variables and the build configuration, then extra."""
-    drop = {k.upper() for k in MAKE_FLAG_VARIABLES + CONFIGURATION_VARIABLES}
+def nested_make_env(base=None, drop=(), **extra):
+    """base (os.environ by default) without make's flag variables, the build configuration and the names in drop
+    (case-insensitive: OS for a test that stubs the platform), then extra."""
+    drop = {k.upper() for k in MAKE_FLAG_VARIABLES + CONFIGURATION_VARIABLES + tuple(drop)}
     env = {k: v for k, v in (os.environ if base is None else base).items() if k.upper() not in drop}
     env.update(extra)
     return env
