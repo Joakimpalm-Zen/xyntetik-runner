@@ -162,7 +162,7 @@ TYPESCRIPT_RULES = {
 # ---------------------------------------------------------------- reading the source
 
 SRC_SUFFIXES = {".c", ".h", ".m", ".cu", ".cuh", ".metal"}
-GENERATED = re.compile(r"^(kernels_(metal|ptx|ptx80|tensor_metal)|runner_switches)\.h$")
+GENERATED = re.compile(r"^(kernels_(metal|params|ptx|ptx80|tensor_metal)|runner_switches)\.h$")
 # getenv and every helper that reads the environment for a caller: the env_*
 # readers and the test seams that lower a measured limit (lowering_seam,
 # metal_test_seam)
