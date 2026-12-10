@@ -350,6 +350,7 @@ BENCH_PMATH_LOOPS = $(TEST_BATCH:test-batch%=bench-pmath-loops-bin%)
 TEST_PMATH_CALLERS_D = $(TEST_BATCH:test-batch%=test-pmath-callers-default%)
 TEST_PMATH_SOFTMAX = $(TEST_BATCH:test-batch%=test-pmath-softmax%)
 TEST_PMATH_CALLERS_P = $(TEST_BATCH:test-batch%=test-pmath-callers-portable%)
+TEST_PMATH_GATE = $(TEST_BATCH:test-batch%=test-pmath-gate%)
 TEST_FPCLASS = $(TEST_BATCH:test-batch%=test-fpclass%)
 TEST_ACT = $(TEST_BATCH:test-batch%=test-act%)
 TEST_ECDSA = $(TEST_BATCH:test-batch%=test-ecdsa%)
@@ -415,6 +416,22 @@ TRAIN_LR_CFLAGS = $(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contra
 # wherever model.c is linked. test-makefile-sane checks its compile line, default and T3.
 QSA_SCORE_OBJ = $(OBJDIR)/qsa_score.o
 QSA_SCORE_CFLAGS = $(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contract=off
+# R6.164: portable math lives in ONE strictly compiled object (src/pmath.c).
+# Every other file sees declarations only (src/pmath.h), so -ffast-math can
+# never fold Cody-Waite reductions or contract Horner steps at inlined sites.
+# -fno-trapping-math keeps strict IEEE-754 values (zero reassociation, zero
+# FMA contraction, bit-exact to T3) while allowing GCC/Clang to vectorize
+# p_expf_arr / p_expf_sub_arr across independent lanes.
+PMATH_STRICT_FLAGS = -fno-fast-math -ffp-contract=off
+PMATH_STRICT_DEFS = -DRUNNER_PMATH_STRICT_BODIES -DRUNNER_PMATH_IMPL
+PMATH_STRICT = $(PMATH_STRICT_FLAGS) $(PMATH_STRICT_DEFS)
+PMATH_OBJ = $(OBJDIR)/pmath.o
+PMATH_CFLAGS = $(filter-out -ffast-math,$(CFLAGS)) $(PMATH_STRICT_FLAGS) -fno-trapping-math $(PMATH_STRICT_DEFS)
+PMATH_SAN_OBJ = $(OBJDIR)/pmath-san.o
+PMATH_ASAN_OBJ = $(OBJDIR)/pmath-asan.o
+PMATH_TSAN_OBJ = $(OBJDIR)/pmath-tsan.o
+PMATH_FUZZ_OBJ = $(OBJDIR)/pmath-fuzz.o
+PMATH_FUZZ_REPLAY_OBJ = $(OBJDIR)/pmath-fuzz-replay.o
 
 # These used to carry FORCE (rebuild on every invocation) because the
 # requested CC/CFLAGS were not encoded anywhere, and reusing a native
@@ -436,7 +453,7 @@ $(QUANTS_OBJ): src/quants.c $(HDR)
 # R4.48.6: Inkling 2 Mini's engine, its GGUF weight source, its decoded-expert cache and the model_t seam. The engine's
 # claim is a serial, uncontracted float32 order (bit for bit against the publisher's reference), so these build with
 # fast-math off and contraction off, as the engine's own test targets do; the rest of the binary keeps -ffast-math.
-INKLING2_CFLAGS = $(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contract=off
+INKLING2_CFLAGS = $(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES
 INKLING2_SRC = src/inkling2.c src/inkling2_bwd.c src/inkling2_gguf.c src/inkling2_ecache.c src/inkling2_model.c
 INKLING2_OBJS = $(OBJDIR)/inkling2.o $(OBJDIR)/inkling2_bwd.o $(OBJDIR)/inkling2_gguf.o $(OBJDIR)/inkling2_ecache.o $(OBJDIR)/inkling2_model.o
 $(OBJDIR)/inkling2.o: src/inkling2.c $(HDR)
@@ -466,6 +483,29 @@ $(TRAIN_LR_OBJ): src/train_lr.c $(HDR) Makefile
 $(QSA_SCORE_OBJ): src/qsa_score.c $(HDR) Makefile
 	mkdir -p $(dir $@)
 	$(CC) $(QSA_SCORE_CFLAGS) -I src -c src/qsa_score.c -o $@
+$(PMATH_OBJ): src/pmath.c src/pmath.h Makefile
+	mkdir -p $(dir $@)
+	$(CC) $(PMATH_CFLAGS) -I src -c src/pmath.c -o $@
+
+$(PMATH_SAN_OBJ): src/pmath.c src/pmath.h Makefile
+	mkdir -p $(dir $@)
+	$(CC) $(SAN_FLAGS) $(PMATH_STRICT) -I src -c src/pmath.c -o $@
+
+$(PMATH_ASAN_OBJ): src/pmath.c src/pmath.h Makefile
+	mkdir -p $(dir $@)
+	$(CC) -O1 -g $(TEST_BATCH_OWNER_SAN) -fno-omit-frame-pointer $(PMATH_STRICT) -std=gnu11 -Wall -I src -c src/pmath.c -o $@
+
+$(PMATH_TSAN_OBJ): src/pmath.c src/pmath.h Makefile
+	mkdir -p $(dir $@)
+	$(CC) $(TSAN_FLAGS) $(PMATH_STRICT) -I src -c src/pmath.c -o $@
+
+$(PMATH_FUZZ_OBJ): src/pmath.c src/pmath.h Makefile
+	mkdir -p $(dir $@)
+	$(FUZZ_CLANG) $(FUZZ_FLAGS) $(FUZZ_EXTRA_FLAGS) $(PMATH_STRICT) -c src/pmath.c -o $@
+
+$(PMATH_FUZZ_REPLAY_OBJ): src/pmath.c src/pmath.h Makefile
+	mkdir -p $(dir $@)
+	$(FUZZ_CLANG) $(filter-out $(FUZZ_INSTRUMENTATION),$(FUZZ_FLAGS)) -fsanitize=address,undefined $(PMATH_STRICT) -c src/pmath.c -o $@
 
 # ---------------------------------------------------------------- object layer
 # Every test binary used to recompile the engine from source (model.c alone
@@ -569,7 +609,7 @@ $(OBJDIR)/metal.o: src/metal.m $(HDR) src/kernels_metal.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I src -c $< -o $@
 
-SRC = src/gguf.c src/compat.c $(QUANTS_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ) src/tokenizer.c src/model.c src/sample.c src/dpo.c \
+SRC = src/gguf.c src/compat.c $(QUANTS_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) src/tokenizer.c src/model.c src/sample.c src/dpo.c \
       src/vramreg.c src/npy.c src/ref_logits.c \
       src/template.c src/jsonmode.c $(SCHEMA_SRC) $(QUANTIZE_OBJ) $(TRAIN_LR_OBJ) src/engine.c src/decide.c src/clef.c src/json.c src/envelope.c src/ed25519.c $(MLDSA_SRC) src/ecdsa.c src/oms.c src/http.c src/registry.c src/provenance.c src/lineage.c src/train_record.c src/respstore.c src/receipts.c src/watermark.c src/kvsnap.c src/session.c src/scheduler.c src/completion.c src/api_responses.c src/api_anthropic.c src/server.c src/hfhub.c src/bundle.c \
       src/derive.c src/main.c $(GPU_SRC)
@@ -586,11 +626,12 @@ CROSS_CFLAGS = -O3 -fno-fast-math -ffp-contract=off -std=gnu11 -Wno-unused-param
                -DRUNNER_GPU_CUDA -DRUNNER_PORTABLE_MATH -DRUNNER_CANON_KERNELS \
                -include src/pmath.h -D_GNU_SOURCE
 CROSS_SRC = $(filter-out $(GPU_SRC),$(filter %.c,$(SRC))) $(INKLING2_SRC) src/qsa_score.c \
-            src/quants.c src/quantize.c src/train_lr.c src/cuda.c
+            src/quants.c src/quantize.c src/train_lr.c src/pmath.c src/cuda.c
 cross-riscv64:
 	@rm -rf .build/cross-$(CROSS_TARGET) && mkdir -p .build/cross-$(CROSS_TARGET)
 	@for f in $(CROSS_SRC); do \
-	  $(ZIG) cc -target $(CROSS_TARGET) $(CROSS_CFLAGS) -I src -c $$f \
+	  extra=""; [ "$$f" = "src/pmath.c" ] && extra="$(PMATH_STRICT) -fno-trapping-math"; \
+	  $(ZIG) cc -target $(CROSS_TARGET) $(CROSS_CFLAGS) $$extra -I src -c $$f \
 	    -o .build/cross-$(CROSS_TARGET)/$$(basename $$f .c).o || exit 1; done
 	$(ZIG) cc -target $(CROSS_TARGET) -static .build/cross-$(CROSS_TARGET)/*.o \
 	  -o runner-$(CROSS_TARGET:%-linux-musl=%) -lm -lpthread
@@ -604,7 +645,7 @@ cross-riscv64:
 # quantization and crypto objects keep their existing compilation rules.
 RUNNER_OBJ = $(patsubst src/%.c,$(OBJDIR)/%.o,$(filter-out $(MLDSA_SRC),$(filter %.c,$(SRC)))) \
              $(patsubst src/%.m,$(OBJDIR)/%.o,$(filter %.m,$(SRC))) \
-             $(QUANTS_OBJ) $(QUANTIZE_OBJ) $(TRAIN_LR_OBJ) $(MLDSA_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ)
+             $(QUANTS_OBJ) $(QUANTIZE_OBJ) $(TRAIN_LR_OBJ) $(MLDSA_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ)
 # The Windows executable's resources: the UTF-8 application manifest. A build
 # without it is a runner that reads a non-ASCII -p prompt in the ANSI code
 # page (cp1252 on a Western European system, "?" for what that cannot
@@ -667,9 +708,9 @@ runner-turn-guard: $(SRC) $(HDR) src/kernels_ptx.h $(OBJDIR)/build-commit.stamp
 # An optimized object linked into this binary silently loses its sanitizer gate.
 SAN_FLAGS = -O0 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
             -fno-omit-frame-pointer -fno-fast-math -std=gnu11 -Wall $(GPU_BACKEND_DEF)
-SAN_SRC = $(filter-out $(QUANTS_OBJ) $(QUANTIZE_OBJ) $(TRAIN_LR_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ),$(SRC)) src/quants.c src/quantize.c src/train_lr.c $(INKLING2_SRC) src/qsa_score.c
-debug: $(SAN_SRC) $(HDR) $(OBJDIR)/build-commit.stamp
-	$(CC) $(SAN_FLAGS) $(BUILD_STAMP) $(SAN_SRC) -o runner-debug $(LDFLAGS)
+SAN_SRC = $(filter-out $(QUANTS_OBJ) $(PMATH_OBJ) $(QUANTIZE_OBJ) $(TRAIN_LR_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ),$(SRC)) src/quants.c src/quantize.c src/train_lr.c $(INKLING2_SRC) src/qsa_score.c
+debug: $(PMATH_SAN_OBJ) $(SAN_SRC) $(HDR) $(OBJDIR)/build-commit.stamp
+	$(CC) $(SAN_FLAGS) $(BUILD_STAMP) $(PMATH_SAN_OBJ) $(SAN_SRC) -o runner-debug $(LDFLAGS)
 
 # $(CFLAGS), not a hand-rolled flag list: schema bounds compile in the same
 # -ffast-math configuration as the shipped binary. Building this test without
@@ -741,14 +782,14 @@ $(TEST_TOOLS): $(TEST_TOOLS_SRC) $(HDR)
 
 # sampler presets and the greedy/penalty contract need no model, so the test
 # links src/sample.c alone
-$(TEST_SAMPLER): tests/test_sampler.c $(OBJDIR)/sample.o $(HDR)
-	$(CC) $(CFLAGS) -I src tests/test_sampler.c $(OBJDIR)/sample.o -o $@ -lm
+$(TEST_SAMPLER): tests/test_sampler.c $(OBJDIR)/sample.o $(PMATH_OBJ) $(HDR)
+	$(CC) $(CFLAGS) -I src tests/test_sampler.c $(OBJDIR)/sample.o $(PMATH_OBJ) -o $@ -lm
 
 # R4.48.50: the sampler's ranked order and its cost (tests/test_sample_order.c): no full-vocabulary comparison sort on
 # the unfiltered overflow, and every pick equal to the sampler's before the change (a recorded golden table)
 TEST_SAMPLE_ORDER = $(TEST_SAMPLER:test-sampler%=test-sample-order%)
-$(TEST_SAMPLE_ORDER): tests/test_sample_order.c $(OBJDIR)/sample.o $(HDR)
-	$(CC) $(CFLAGS) -I src tests/test_sample_order.c $(OBJDIR)/sample.o -o $@ -lm
+$(TEST_SAMPLE_ORDER): tests/test_sample_order.c $(OBJDIR)/sample.o $(PMATH_OBJ) $(HDR)
+	$(CC) $(CFLAGS) -I src tests/test_sample_order.c $(OBJDIR)/sample.o $(PMATH_OBJ) -o $@ -lm
 
 # compiles src/json.c directly into the test with instrumented allocators
 $(TEST_JSON_OOM): tests/test_json_oom.c src/json.c src/json.h
@@ -801,7 +842,7 @@ $(TEST_SCHEMA_OOM): tests/test_schema_oom.c $(SCHEMA_OBJ) $(OBJDIR)/json.o $(OBJ
 # shared model weights: needs the real model + backend, so it links the same
 # sources the runner does minus the CLI/server front end
 TEST_SHARED_SRC = tests/test_shared_weights.c src/gguf.c src/compat.c \
-                  $(QUANTS_OBJ) src/model.c $(INKLING2_OBJS) $(QSA_SCORE_OBJ) src/vramreg.c $(GPU_SRC)
+                  $(QUANTS_OBJ) src/model.c $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) src/vramreg.c $(GPU_SRC)
 $(TEST_SHARED): $(TEST_SHARED_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_SHARED_SRC) -o $@ $(LDFLAGS)
 
@@ -810,7 +851,7 @@ $(TEST_SHARED): $(TEST_SHARED_SRC) $(HDR)
 # the kernel's locked-memory limit. The fixture's per-layer token table sits
 # between hot ranges, several pages wide at either page size.
 TEST_MLOCK_SRC = tests/test_mlock.c src/gguf.c src/compat.c \
-                 $(QUANTS_OBJ) src/model.c $(INKLING2_OBJS) $(QSA_SCORE_OBJ) src/vramreg.c $(GPU_SRC)
+                 $(QUANTS_OBJ) src/model.c $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) src/vramreg.c $(GPU_SRC)
 $(TEST_MLOCK): $(TEST_MLOCK_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_MLOCK_SRC) -o $@ $(LDFLAGS)
 # R3.41: plat_willneed brings a whole unaligned range in on Linux
@@ -818,7 +859,7 @@ $(TEST_WILLNEED): tests/test_willneed.c src/compat.c $(HDR)
 	$(CC) $(CFLAGS) -I src tests/test_willneed.c src/compat.c -o $@ $(LDFLAGS)
 # R18.13: post-bind Linux PTE population (MADV_POPULATE_READ)
 TEST_POPULATE_SRC = tests/test_populate.c src/gguf.c src/compat.c \
-                    $(QUANTS_OBJ) src/model.c $(INKLING2_OBJS) $(QSA_SCORE_OBJ) src/vramreg.c $(GPU_SRC)
+                    $(QUANTS_OBJ) src/model.c $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) src/vramreg.c $(GPU_SRC)
 $(TEST_POPULATE): $(TEST_POPULATE_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_POPULATE_SRC) -o $@ $(LDFLAGS)
 test-es-mlock.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
@@ -846,9 +887,9 @@ fixture-scale-note:
 
 # same test under ASan/UBSan: the free-exactly-once half of it only fails
 # loudly here. Kept out of `make test` because a sanitized model load is slow.
-test-shared-asan: $(TEST_SHARED_SRC) $(HDR) test.gguf fixture-scale-note
+test-shared-asan: $(PMATH_ASAN_OBJ) $(TEST_SHARED_SRC) $(HDR) test.gguf fixture-scale-note
 	$(CC) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
-	    -std=gnu11 -Wall -I src $(filter-out $(QUANTS_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ),$(TEST_SHARED_SRC)) src/quants.c $(INKLING2_SRC) src/qsa_score.c -o test-shared-asan-bin $(LDFLAGS)
+	    -std=gnu11 -Wall -I src $(filter-out $(QUANTS_OBJ) $(PMATH_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ),$(TEST_SHARED_SRC)) src/quants.c $(PMATH_ASAN_OBJ) $(INKLING2_SRC) src/qsa_score.c -o test-shared-asan-bin $(LDFLAGS)
 	RUNNER_TEST_GPU_OFF=1 LSAN_OPTIONS=suppressions=tests/lsan.supp \
 	    ./test-shared-asan-bin $(ASAN_MODEL)
 
@@ -878,7 +919,7 @@ test-shared-noid: $(TEST_SHARED) fixture-scale-note
 # (the fixture-scale gates can never see the >2 GB stat() cliff that did it)
 TEST_FILE_ID = $(TEST_BATCH:test-batch%=test-file-identity%)
 TEST_FILE_ID_SRC = tests/test_file_identity.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                   $(QUANTS_OBJ) $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                   $(QUANTS_OBJ) $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_FILE_ID): $(TEST_FILE_ID_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_FILE_ID_SRC) -o $@ $(LDFLAGS)
 
@@ -955,7 +996,7 @@ test-help-interface: runner
 # Windows was unaffected only because `test-batch.exe` yields a distinct name.
 TEST_SPLIT_GUARD = $(TEST_BATCH:test-batch%=test-split-guard-bin%)
 TEST_SPLIT_GUARD_SRC = tests/test_split_guard.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                       $(QUANTS_OBJ) $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                       $(QUANTS_OBJ) $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_SPLIT_GUARD): $(TEST_SPLIT_GUARD_SRC) $(HDR)
 	$(CC) $(CFLAGS) $(GPU_BACKEND_DEF) -I src $(TEST_SPLIT_GUARD_SRC) -o $@ $(LDFLAGS)
 
@@ -979,7 +1020,7 @@ test-split-guard: $(TEST_SPLIT_GUARD) test.gguf
 # batched decode: same sources as the shared-weights test (real model +
 # backend), because the property under test is a backend property
 TEST_BATCH_SRC = tests/test_batch.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                 $(QUANTS_OBJ) $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                 $(QUANTS_OBJ) $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_BATCH): $(TEST_BATCH_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_BATCH_SRC) -o $@ $(LDFLAGS)
 
@@ -1003,7 +1044,7 @@ $(TEST_SEND_ERROR): tests/test_send_error.c $(OBJDIR)/http.o $(OBJDIR)/json.o $(
 # engine, because the property under test is that a forked cache produces the
 # same logits the model would have produced by prefilling
 TEST_PREFIX_SRC = tests/test_prefix.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/sample.o $(OBJDIR)/jsonmode.o \
+                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/sample.o $(OBJDIR)/jsonmode.o \
                   $(SCHEMA_OBJ) $(OBJDIR)/json.o $(OBJDIR)/engine.o $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_PREFIX): $(TEST_PREFIX_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_PREFIX_SRC) -o $@ $(LDFLAGS)
@@ -1012,10 +1053,10 @@ $(TEST_PREFIX): $(TEST_PREFIX_SRC) $(HDR)
 # prefix gate, because the property under test is the same — bit-identical
 # logits — but on the recurrent (SSM) fold that a rewind must snapshot/restore.
 TEST_RECURRENT_SRC = tests/test_recurrent_rewind.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/sample.o $(OBJDIR)/jsonmode.o \
+                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/sample.o $(OBJDIR)/jsonmode.o \
                   $(SCHEMA_OBJ) $(OBJDIR)/json.o $(OBJDIR)/engine.o $(OBJDIR)/vramreg.o $(GPU_OBJ)
 TEST_PENALTY_WINDOW_SRC = tests/test_penalty_window.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/sample.o $(OBJDIR)/jsonmode.o \
+                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/sample.o $(OBJDIR)/jsonmode.o \
                   $(SCHEMA_OBJ) $(OBJDIR)/json.o $(OBJDIR)/engine.o $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_PENALTY_WINDOW): $(TEST_PENALTY_WINDOW_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_PENALTY_WINDOW_SRC) -o $@ $(LDFLAGS)
@@ -1024,7 +1065,7 @@ $(TEST_PENALTY_WINDOW): $(TEST_PENALTY_WINDOW_SRC) $(HDR)
 # unrounded, transformers' default rounded); the same link set as the
 # penalty-window gate, since model_load is the interface under test
 TEST_ROPE_YARN_SRC = tests/test_rope_yarn.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/sample.o $(OBJDIR)/jsonmode.o \
+                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/sample.o $(OBJDIR)/jsonmode.o \
                   $(SCHEMA_OBJ) $(OBJDIR)/json.o $(OBJDIR)/engine.o $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_ROPE_YARN): $(TEST_ROPE_YARN_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_ROPE_YARN_SRC) -o $@ $(LDFLAGS)
@@ -1140,10 +1181,10 @@ TEST_BATCH_OWNER_SRC = tests/test_batch_owner.c src/gguf.c src/compat.c src/quan
 # sanitizers: its reference-count checks still fail a missing retain or release
 # there, and the sanitized run is Linux's and macOS's.
 TEST_BATCH_OWNER_SAN = $(if $(filter Windows,$(BUILD_OS)),,-fsanitize=address,undefined -fno-sanitize-recover=undefined)
-test-batch-owner-asan: $(TEST_BATCH_OWNER_SRC) src/cuda.c $(HDR) src/kernels_ptx.h
+test-batch-owner-asan: $(PMATH_ASAN_OBJ) $(TEST_BATCH_OWNER_SRC) src/cuda.c $(HDR) src/kernels_ptx.h
 	$(CC) -O1 -g $(TEST_BATCH_OWNER_SAN) -fno-omit-frame-pointer \
 	    -fno-fast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -DRUNNER_GPU_CUDA -I src \
-	    $(TEST_BATCH_OWNER_SRC) -o test-batch-owner-asan-bin $(LDFLAGS)
+	    $(TEST_BATCH_OWNER_SRC) $(PMATH_ASAN_OBJ) -o test-batch-owner-asan-bin $(LDFLAGS)
 	@# LeakSanitizer does not exist on macOS (ASan aborts on detect_leaks=1 there): the
 	@# reference-count checks in the test still fail a missing release on that host.
 	$(if $(filter Windows,$(BUILD_OS)),@echo "test-batch-owner-asan: no sanitizer runtime on this host: running the reference-count checks only",@true)
@@ -1167,7 +1208,7 @@ test-cuda-batch-columns: runner $(TEST_CUDA_BATCH_COLS) test.gguf test-q8.gguf t
 # widening that loop into a public test API; the generated recurrent fixture
 # makes stale-fold reuse observable as byte divergence.
 TEST_REQUEST_STOP_SRC = tests/test_request_stop.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/sample.o \
+                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/sample.o \
                   $(OBJDIR)/jsonmode.o $(SCHEMA_OBJ) $(OBJDIR)/json.o $(OBJDIR)/engine.o \
                   $(OBJDIR)/vramreg.o $(OBJDIR)/http.o $(GPU_OBJ)
 $(TEST_REQUEST_STOP): $(TEST_REQUEST_STOP_SRC) src/scheduler.c $(HDR) test-ornith.gguf test-ornith-draft.gguf
@@ -1176,7 +1217,7 @@ $(TEST_REQUEST_STOP): $(TEST_REQUEST_STOP_SRC) src/scheduler.c $(HDR) test-ornit
 # grammar fast-forward: same full-engine link as the prefix test — the gate
 # is byte identity of a real constrained generation with the walk on and off
 TEST_GRAMMAR_FF_SRC = tests/test_grammar_ff.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/sample.o \
+                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/sample.o \
                   $(OBJDIR)/jsonmode.o $(SCHEMA_OBJ) $(OBJDIR)/json.o $(OBJDIR)/engine.o \
                   $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_GRAMMAR_FF): $(TEST_GRAMMAR_FF_SRC) $(HDR)
@@ -1192,7 +1233,7 @@ $(TEST_CHOICE_MASS): $(TEST_CHOICE_MASS_SRC) $(HDR)
 # absolute anchor of --draft-lookup; the CLI identity gate is in
 # tests/test_draft_lookup.py). Links the engine, so it takes engine.c's deps.
 TEST_LOOKUP_DRAFT_SRC = tests/test_lookup_draft.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/sample.o \
+                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/sample.o \
                   $(OBJDIR)/jsonmode.o $(SCHEMA_OBJ) $(OBJDIR)/json.o $(OBJDIR)/engine.o \
                   $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_LOOKUP_DRAFT): $(TEST_LOOKUP_DRAFT_SRC) $(HDR)
@@ -1212,13 +1253,13 @@ $(TEST_UPLOAD_REPORT): tests/test_upload_report.c src/upload_report.h
 # q8 KV tolerance gate: needs the tokenizer too, because it teacher-forces a
 # fixed piece of real text rather than synthetic token ids
 TEST_KV_TOL_SRC = tests/test_kv_tol.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_KV_TOL): $(TEST_KV_TOL_SRC) $(HDR) tests/kv_straddle.h
 	$(CC) $(CFLAGS) -I src $(TEST_KV_TOL_SRC) -o $@ $(LDFLAGS)
 
 # R6.41: a prompt's layer-0 KV rows are a batch-1 prefill's on CUDA's scalar route
 TEST_PREFILL_BITS_SRC = tests/test_prefill_bits.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                        $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                        $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_PREFILL_BITS): $(TEST_PREFILL_BITS_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_PREFILL_BITS_SRC) -o $@ $(LDFLAGS)
 
@@ -1266,7 +1307,7 @@ test-cuda-qwen4: runner $(TEST_CUDA_QSA)
 # handling, and named scope guards); skips cleanly when no CUDA device is present
 TEST_CUDA_KV_LAZY = $(TEST_BATCH:test-batch%=test-cuda-kv-lazy-bin%)
 TEST_CUDA_KV_LAZY_SRC = tests/test_cuda_kv_lazy.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                        $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/sample.o \
+                        $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/sample.o \
                         $(OBJDIR)/jsonmode.o $(SCHEMA_OBJ) $(OBJDIR)/json.o $(OBJDIR)/engine.o \
                         $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_CUDA_KV_LAZY): $(TEST_CUDA_KV_LAZY_SRC) $(HDR)
@@ -1289,11 +1330,11 @@ TEST_KV_LAZY_SAN_SRC = tests/test_cuda_kv_lazy.c src/gguf.c src/compat.c src/qua
                        src/vramreg.c $(GPU_SRC)
 TEST_KV_LAZY_SAN = $(if $(filter Windows,$(BUILD_OS)),,-fsanitize=address,undefined -fno-sanitize-recover=undefined -DTEST_ASAN)
 TEST_KV_LAZY_SAN_ENV = $(if $(filter Windows,$(BUILD_OS)),,ASAN_OPTIONS=protect_shadow_gap=0:detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1)
-$(OBJDIR)/test-cuda-kv-lazy-asan$(if $(filter Windows,$(BUILD_OS)),.exe): $(TEST_KV_LAZY_SAN_SRC) $(HDR) src/kernels_ptx.h
+$(OBJDIR)/test-cuda-kv-lazy-asan$(if $(filter Windows,$(BUILD_OS)),.exe): $(PMATH_ASAN_OBJ) $(TEST_KV_LAZY_SAN_SRC) $(HDR) src/kernels_ptx.h
 	@mkdir -p $(dir $@)
 	$(CC) -O1 -g $(TEST_KV_LAZY_SAN) -fno-omit-frame-pointer -fno-fast-math -std=gnu11 \
 	    -Wall -Wextra -Wno-unused-parameter $(GPU_BACKEND_DEF) -I src \
-	    $(TEST_KV_LAZY_SAN_SRC) -o $@ $(LDFLAGS)
+	    $(TEST_KV_LAZY_SAN_SRC) $(PMATH_ASAN_OBJ) -o $@ $(LDFLAGS)
 test-cuda-kv-lazy-asan: $(OBJDIR)/test-cuda-kv-lazy-asan$(if $(filter Windows,$(BUILD_OS)),.exe) $(OBJDIR)/test-kv-lazy-h32.gguf
 	$(TEST_KV_LAZY_SAN_ENV) ./$(OBJDIR)/test-cuda-kv-lazy-asan$(if $(filter Windows,$(BUILD_OS)),.exe) $(OBJDIR)/test-kv-lazy-h32.gguf
 	RUNNER_TEST_KV_DUMP=20,0 $(TEST_KV_LAZY_SAN_ENV) ./$(OBJDIR)/test-cuda-kv-lazy-asan$(if $(filter Windows,$(BUILD_OS)),.exe) $(OBJDIR)/test-kv-lazy-h32.gguf --kv-dump
@@ -1402,7 +1443,7 @@ $(FINITE_CHECK_OBJ): tests/finite_check.c tests/finite_check.h
 	$(CC) $(QUANTS_CFLAGS) -I tests -c tests/finite_check.c -o $@
 
 TEST_TC_TOL_SRC = tests/test_tc_tol.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ) \
+                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ) \
                   $(FINITE_CHECK_OBJ)
 $(TEST_TC_TOL): $(TEST_TC_TOL_SRC) $(HDR) tests/finite_check.h
 	$(CC) $(CFLAGS) -I src -I tests $(TEST_TC_TOL_SRC) -o $@ $(LDFLAGS)
@@ -1415,7 +1456,7 @@ $(TEST_QSA_SCORE): tests/test_qsa_score.c $(QSA_SCORE_OBJ) src/qsa_score.h
 # adaptation D3: finite-difference gradient gate over the full-coverage
 # adapter fixture (rank-2 pairs on every hooked projection of every layer)
 TEST_LORA_GRAD_SRC = tests/test_lora_grad.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o \
+                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o \
                   $(GPU_OBJ)
 $(TEST_LORA_GRAD): $(TEST_LORA_GRAD_SRC) $(HDR) test.gguf test-lora.full.gguf test-apertus-train.gguf test-lora-apertus.full.gguf test-apertus-wide.gguf test-lora-apertus-wide.full.gguf test-q8.gguf test-lora-q8.full.gguf test-qk.gguf test-lora-qk.full.gguf test-nope.gguf test-lora-nope.full.gguf test-prope.gguf test-lora-prope.full.gguf test-prope-neox.gguf test-lora-prope-neox.full.gguf test-ornith.gguf test-lora-ornith.full.gguf test-clef.gguf test-lora-clef.full.gguf test-granite.gguf test-lora-granite.full.gguf test-muse.gguf test-lora-muse.full.gguf test-gemma3.gguf test-lora-gemma3.full.gguf test-gemma4.gguf test-lora-gemma4.full.gguf test-g4v.gguf test-lora-g4v.full.gguf test-es8.gguf test-lora-es8.full.gguf test-moe-train.moe4-train.gguf test-lora-moe4.full.gguf test-moe-train.moe4-train-nonorm.gguf test-lora-moe4n.full.gguf test-olmo2.gguf test-lora-olmo2.full.gguf test-olmo2-plain.gguf test-lora-olmo2-plain.full.gguf
 	$(CC) $(CFLAGS) -I src $(TEST_LORA_GRAD_SRC) -o $@ $(LDFLAGS)
@@ -1425,7 +1466,7 @@ test-inkling2-train.gguf: tests/test_inkling2_hardening.py
 	$(PYTHON) -c "import pathlib, sys; sys.path.insert(0, 'tests'); import test_inkling2_hardening as h; h._write(pathlib.Path('$@'), h._kvs(), h._tensors())"
 
 TEST_INKLING2_GRAD_SRC = tests/test_inkling2_grad.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                       $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o \
+                       $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o \
                        $(GPU_OBJ)
 $(TEST_INKLING2_GRAD): $(TEST_INKLING2_GRAD_SRC) $(HDR) test-inkling2-train.gguf
 	$(CC) $(CFLAGS) -I src $(TEST_INKLING2_GRAD_SRC) -o $@ $(LDFLAGS)
@@ -1433,7 +1474,7 @@ $(TEST_INKLING2_GRAD): $(TEST_INKLING2_GRAD_SRC) $(HDR) test-inkling2-train.gguf
 # R8.25.2 gate A1: full-weight training's dense gradient against finite
 # differences, its determinism, and the Q8_0 read copy after a step
 TEST_FULL_GRAD_SRC = tests/test_full_grad.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o \
+                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o \
                   $(GPU_OBJ)
 $(TEST_FULL_GRAD): $(TEST_FULL_GRAD_SRC) $(HDR) test.gguf test-q8.gguf
 	$(CC) $(CFLAGS) -I src $(TEST_FULL_GRAD_SRC) -o $@ $(LDFLAGS)
@@ -1450,7 +1491,7 @@ test-lora.full.gguf: test.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
 # directional derivative against central differences of the actual loss)
 # before any training wall clock is spent on the objective.
 TEST_DPO_GRAD_SRC = tests/test_dpo_grad.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) \
+                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) \
                   $(OBJDIR)/dpo.o $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_DPO_GRAD): $(TEST_DPO_GRAD_SRC) $(HDR) test.gguf test-lora.full.gguf
 	$(CC) $(CFLAGS) -I src $(TEST_DPO_GRAD_SRC) -o $@ $(LDFLAGS)
@@ -1460,7 +1501,7 @@ $(TEST_DPO_GRAD): $(TEST_DPO_GRAD_SRC) $(HDR) test.gguf test-lora.full.gguf
 # teacher, an independent loss formula, and central differences of the loss,
 # on the plain, logit-scaled (granite) and soft-capped (gemma4) heads
 TEST_KD_GRAD_SRC = tests/test_kd_grad.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) \
+                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) \
                   $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_KD_GRAD): $(TEST_KD_GRAD_SRC) $(HDR) test.gguf test-lora.full.gguf test-granite.gguf test-lora-granite.full.gguf test-gemma4.gguf test-lora-gemma4.full.gguf
 	$(CC) $(CFLAGS) -I src $(TEST_KD_GRAD_SRC) -o $@ $(LDFLAGS)
@@ -1477,7 +1518,7 @@ $(OBJDIR)/quants-wrap.o: src/quants.c $(HDR)
 	$(CC) $(QUANTS_CFLAGS) -Dtpool_run=__real_tpool_run -I src -c src/quants.c -o $@
 endif
 $(TEST_HEAD_POOL): tests/test_head_pool.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(TEST_HEAD_POOL_QUANTS) \
-                   $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ) $(HDR)
+                   $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ) $(HDR)
 	$(CC) $(CFLAGS) $(TEST_HEAD_POOL_FLAGS) -I src $(filter-out $(HDR),$^) -o $@ $(LDFLAGS)
 
 $(OBJDIR)/head-pool.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
@@ -1503,7 +1544,7 @@ test-lora-q8.full.gguf: test-q8.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LI
 # D8 slice 1: device transposed matvec vs the CPU trainer's chain (skips
 # without a CUDA device; the three fixture runs cover F32, Q8_0 and BF16)
 TEST_MVT_SRC = tests/test_mvt.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_MVT): $(TEST_MVT_SRC) $(HDR) test.gguf test-q8.gguf test-bf16.gguf
 	$(CC) $(CFLAGS) -I src $(TEST_MVT_SRC) -o $@ $(LDFLAGS)
 
@@ -1511,7 +1552,7 @@ $(TEST_MVT): $(TEST_MVT_SRC) $(HDR) test.gguf test-q8.gguf test-bf16.gguf
 # blocks: the transposed product the CPU chain's bytes, the forward product
 # batch-invariant (skips without a CUDA device)
 TEST_TRAIN_GPU_SRC = tests/test_train_gpu.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ) $(TRAIN_LR_OBJ)
+                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ) $(TRAIN_LR_OBJ)
 $(TEST_TRAIN_GPU): $(TEST_TRAIN_GPU_SRC) $(HDR) tests/dn_ref.h tests/attn_ref.h
 	$(CC) $(CFLAGS) -I src $(TEST_TRAIN_GPU_SRC) -o $@ $(LDFLAGS)
 
@@ -1522,7 +1563,7 @@ $(TEST_TRAIN_GPU): $(TEST_TRAIN_GPU_SRC) $(HDR) tests/dn_ref.h tests/attn_ref.h
 # QUANTS_CFLAGS, not CFLAGS: under -ffast-math gcc reassociates the host
 # Q4_K kernel, and the reference stops being the canonical order (R12.1b).
 TEST_MVCANON_SRC = tests/test_mvcanon.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                   $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o \
+                   $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o \
                    $(GPU_OBJ)
 $(TEST_MVCANON): $(TEST_MVCANON_SRC) src/quants.c $(HDR) test.gguf test-q8.gguf
 	$(CC) $(QUANTS_CFLAGS) -ffp-contract=off -DRUNNER_CANON_KERNELS -I src \
@@ -1673,14 +1714,14 @@ test-lora-qk.full.gguf: test-qk.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LI
 # forced logits, 0/64 top-1 flips + bounded deviation, per (type, model) via
 # the model argument. Self-skips on backends with no fast matvec kernel.
 TEST_MV_TOL_SRC = tests/test_mv_tol.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_MV_TOL): $(TEST_MV_TOL_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_MV_TOL_SRC) -o $@ $(LDFLAGS)
 
 # cooperative-KV attention read: same shape as the fast-matvec gate, for the
 # other reassociating Metal route. Self-skips where it never dispatches.
 TEST_ATTN_TOL_SRC = tests/test_attn_tol.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                    $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                    $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_ATTN_TOL): $(TEST_ATTN_TOL_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_ATTN_TOL_SRC) -o $@ $(LDFLAGS)
 
@@ -1691,7 +1732,7 @@ $(TEST_ATTN_TOL): $(TEST_ATTN_TOL_SRC) $(HDR)
 # compares the logit vectors themselves.
 TEST_CUDA_TEARDOWN = $(TEST_BATCH:test-batch%=test-cuda-teardown%)
 TEST_CUDA_TEARDOWN_SRC = tests/test_cuda_teardown.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_CUDA_TEARDOWN): $(TEST_CUDA_TEARDOWN_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src -I tests $(TEST_CUDA_TEARDOWN_SRC) -o $@ $(LDFLAGS)
 
@@ -1701,7 +1742,7 @@ $(TEST_CUDA_TEARDOWN): $(TEST_CUDA_TEARDOWN_SRC) $(HDR)
 # experts are the route's scope; MOE_LIMB_LAYERS=all (default) or 0,15,29.
 TEST_CUDA_MOE_LIMB = $(TEST_BATCH:test-batch%=test-moe-limb-cuda%)
 TEST_CUDA_MOE_LIMB_SRC = tests/test_cuda_moe_limb.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_CUDA_MOE_LIMB): $(TEST_CUDA_MOE_LIMB_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src -I tests $(TEST_CUDA_MOE_LIMB_SRC) -o $@ $(LDFLAGS)
 MOE_LIMB_LAYERS ?= all
@@ -1726,7 +1767,7 @@ test-cuda-moe-limb: $(TEST_CUDA_MOE_LIMB)
 	else ./$(TEST_CUDA_MOE_LIMB) "$(MOE_LIMB_MODEL)" $(MOE_LIMB_LAYERS); fi
 
 TEST_GPU_ID_SRC = tests/test_gpu_identity.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ) \
+                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ) \
                   $(FINITE_CHECK_OBJ)
 $(TEST_GPU_ID): $(TEST_GPU_ID_SRC) $(HDR) tests/finite_check.h tests/kv_straddle.h
 	$(CC) $(CFLAGS) -I src -I tests $(TEST_GPU_ID_SRC) -o $@ $(LDFLAGS)
@@ -1734,7 +1775,7 @@ $(TEST_GPU_ID): $(TEST_GPU_ID_SRC) $(HDR) tests/finite_check.h tests/kv_straddle
 # GPU-matvec vs GPU-grouped-MMA on the house fidelity columns (the routing
 # half of the account is scripts/moe-mm-flips.py). Same link as gpu-identity.
 TEST_MOE_MM_AB_SRC = tests/test_moe_mm_ab.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                     $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                     $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_MOE_MM_AB): $(TEST_MOE_MM_AB_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_MOE_MM_AB_SRC) -o $@ $(LDFLAGS)
 
@@ -1742,14 +1783,14 @@ $(TEST_MOE_MM_AB): $(TEST_MOE_MM_AB_SRC) $(HDR)
 # engagement check so a declined batch cannot pass by comparing the
 # sequential path against itself.
 TEST_BATCH_ID_SRC = tests/test_batch_identity.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                    $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                    $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_BATCH_ID): $(TEST_BATCH_ID_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_BATCH_ID_SRC) -o $@ $(LDFLAGS)
 
 # Speculative verify rows vs solo decode steps: byte identity on every row of
 # rounds 2..16 wide with rewinds (tests/test_spec_identity.c).
 TEST_SPEC_ID_SRC = tests/test_spec_identity.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                   $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                   $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_SPEC_ID): $(TEST_SPEC_ID_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_SPEC_ID_SRC) -o $@ $(LDFLAGS)
 
@@ -1761,7 +1802,7 @@ $(TEST_SPEC_ID): $(TEST_SPEC_ID_SRC) $(HDR)
 # ones (width 48, f16 and fp4), a width no slice divides (muse, 24), a
 # sliding-window ring, gemma4-hetero's V-less layers and attention sinks (gpt-oss).
 TEST_ATTN_SPLIT_SRC = tests/test_attn_split.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                      $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) \
+                      $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) \
                       $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_ATTN_SPLIT): $(TEST_ATTN_SPLIT_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_ATTN_SPLIT_SRC) -o $@ $(LDFLAGS)
@@ -1792,26 +1833,26 @@ test-attn-split: $(TEST_ATTN_SPLIT) test.gguf test-muse.gguf
 # the same self-skipping shape (no GPU / not MoE / no full offload / the fused
 # router never engaged all skip rather than pass)
 TEST_MOE_TOL_SRC = tests/test_moe_tol.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_MOE_TOL): $(TEST_MOE_TOL_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_MOE_TOL_SRC) -o $@ $(LDFLAGS)
 
 TEST_MOE_ROUTER_SRC = tests/test_moe_router.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_MOE_ROUTER): $(TEST_MOE_ROUTER_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_MOE_ROUTER_SRC) -o $@ $(LDFLAGS)
 
 # residency-warning wording: needs the loader (the hot-set estimate has to
 # agree with the actual tensor set), so it takes the same link as the two above
 TEST_PAGING_WARN_SRC = tests/test_paging_warn.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_PAGING_WARN): $(TEST_PAGING_WARN_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_PAGING_WARN_SRC) -o $@ $(LDFLAGS)
 # reservation auto-fit arithmetic: no model file, no GPU, no fixture -- the
 # regime it covers is unreachable on a dev machine, so it is fed real 7B/24 GB
 # numbers directly. See the header of tests/test_autofit.c.
 TEST_AUTOFIT_SRC = tests/test_autofit.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                  $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_AUTOFIT): $(TEST_AUTOFIT_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_AUTOFIT_SRC) -o $@ $(LDFLAGS)
 # the Responses framing state machine, driven directly over a socketpair.
@@ -1819,7 +1860,7 @@ $(TEST_AUTOFIT): $(TEST_AUTOFIT_SRC) $(HDR)
 # around it — the runner's object set minus main.c, server.c and the file the
 # test itself includes.
 TEST_RESP_SM_SRC = tests/test_responses_sm.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/sample.o \
+                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/sample.o \
                   $(OBJDIR)/jsonmode.o $(SCHEMA_OBJ) $(OBJDIR)/json.o $(OBJDIR)/engine.o \
                   $(OBJDIR)/template.o $(OBJDIR)/vramreg.o $(OBJDIR)/http.o $(OBJDIR)/envelope.o $(OBJDIR)/ed25519.o $(MLDSA_OBJ) $(OBJDIR)/ecdsa.o $(OBJDIR)/oms.o $(OBJDIR)/registry.o $(OBJDIR)/provenance.o $(OBJDIR)/respstore.o $(OBJDIR)/receipts.o $(OBJDIR)/watermark.o $(OBJDIR)/kvsnap.o $(OBJDIR)/scheduler.o $(OBJDIR)/decide.o $(OBJDIR)/clef.o $(GPU_OBJ)
 $(TEST_RESP_SM): $(TEST_RESP_SM_SRC) src/completion.c $(HDR)
@@ -1830,7 +1871,7 @@ $(TEST_RESP_SM): $(TEST_RESP_SM_SRC) src/completion.c $(HDR)
 # completion.c, and the property under test is that the engine's validator and
 # that sink agree on what the client received, so neither side may be stubbed.
 TEST_STOP_CONSTRAINT_SRC = tests/test_stop_constraint.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/sample.o \
+                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/sample.o \
                   $(OBJDIR)/jsonmode.o $(SCHEMA_OBJ) $(OBJDIR)/json.o $(OBJDIR)/engine.o \
                   $(OBJDIR)/template.o $(OBJDIR)/vramreg.o $(OBJDIR)/http.o $(OBJDIR)/envelope.o $(OBJDIR)/ed25519.o $(MLDSA_OBJ) $(OBJDIR)/ecdsa.o $(OBJDIR)/oms.o $(OBJDIR)/registry.o $(OBJDIR)/provenance.o $(OBJDIR)/respstore.o $(OBJDIR)/receipts.o $(OBJDIR)/watermark.o $(OBJDIR)/kvsnap.o \
                   $(OBJDIR)/scheduler.o $(OBJDIR)/decide.o $(OBJDIR)/clef.o $(GPU_OBJ)
@@ -1844,7 +1885,7 @@ $(TEST_STOP_CONSTRAINT): $(TEST_STOP_CONSTRAINT_SRC) src/completion.c $(HDR)
 # left out of the link; completion.c is out too, because the test captures the
 # prompt instead of generating from it.
 TEST_BUDGET_SRC = tests/test_prompt_budget.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/sample.o \
+                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/sample.o \
                   $(OBJDIR)/jsonmode.o $(SCHEMA_OBJ) $(OBJDIR)/json.o $(OBJDIR)/engine.o \
                   $(OBJDIR)/template.o $(OBJDIR)/vramreg.o $(OBJDIR)/http.o $(OBJDIR)/envelope.o $(OBJDIR)/ed25519.o $(MLDSA_OBJ) $(OBJDIR)/ecdsa.o $(OBJDIR)/oms.o $(OBJDIR)/registry.o $(OBJDIR)/provenance.o $(OBJDIR)/respstore.o $(OBJDIR)/receipts.o $(OBJDIR)/watermark.o $(OBJDIR)/kvsnap.o \
                   $(OBJDIR)/scheduler.o $(OBJDIR)/decide.o $(OBJDIR)/clef.o $(OBJDIR)/api_responses.o $(OBJDIR)/api_anthropic.o \
@@ -1858,7 +1899,7 @@ $(TEST_BUDGET): $(TEST_BUDGET_SRC) src/server.c $(HDR)
 # link -- plus a socketpair, because half of what is asserted is the 400 a
 # request that cannot be attributed gets back.
 TEST_ATTRIB_SRC = tests/test_tool_attribution.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/sample.o \
+                  $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/sample.o \
                   $(OBJDIR)/jsonmode.o $(SCHEMA_OBJ) $(OBJDIR)/json.o $(OBJDIR)/engine.o \
                   $(OBJDIR)/template.o $(OBJDIR)/vramreg.o $(OBJDIR)/http.o $(OBJDIR)/envelope.o $(OBJDIR)/ed25519.o $(MLDSA_OBJ) $(OBJDIR)/ecdsa.o $(OBJDIR)/oms.o $(OBJDIR)/registry.o $(OBJDIR)/provenance.o $(OBJDIR)/respstore.o $(OBJDIR)/receipts.o $(OBJDIR)/watermark.o $(OBJDIR)/kvsnap.o \
                   $(OBJDIR)/scheduler.o $(OBJDIR)/decide.o $(OBJDIR)/clef.o $(OBJDIR)/api_responses.o $(OBJDIR)/api_anthropic.o \
@@ -1900,7 +1941,7 @@ $(TEST_SESSION_DF): $(TEST_SESSION_DF_SRC) src/server.c src/session.c $(HDR)
 # keeps the add_generation_prompt interception (see the driver's header
 # comment) confined to one translation unit.
 TMPL_CONF_RENDER_SRC = scripts/template-conformance-render.c $(OBJDIR)/gguf.o \
-                  $(OBJDIR)/compat.o $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) \
+                  $(OBJDIR)/compat.o $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) \
                   $(OBJDIR)/sample.o $(OBJDIR)/jsonmode.o $(SCHEMA_OBJ) $(OBJDIR)/json.o \
                   $(OBJDIR)/engine.o $(OBJDIR)/template.o $(OBJDIR)/vramreg.o $(OBJDIR)/http.o \
                   $(OBJDIR)/envelope.o $(OBJDIR)/ed25519.o $(MLDSA_OBJ) $(OBJDIR)/ecdsa.o $(OBJDIR)/oms.o $(OBJDIR)/registry.o $(OBJDIR)/provenance.o $(OBJDIR)/respstore.o $(OBJDIR)/receipts.o $(OBJDIR)/watermark.o $(OBJDIR)/kvsnap.o $(OBJDIR)/scheduler.o $(OBJDIR)/decide.o $(OBJDIR)/clef.o $(OBJDIR)/session.o $(GPU_OBJ)
@@ -1911,7 +1952,7 @@ $(TMPL_CONF_RENDER): $(TMPL_CONF_RENDER_SRC) src/server.c $(HDR)
 # hide forever, because nothing ever asks the state to come back.
 TEST_RESTART = $(TEST_BATCH:test-batch%=test-server-restart%)
 TEST_RESTART_SRC = tests/test_server_restart.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                   $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/sample.o \
+                   $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/sample.o \
                    $(OBJDIR)/jsonmode.o $(SCHEMA_OBJ) $(OBJDIR)/json.o $(OBJDIR)/engine.o \
                    $(OBJDIR)/template.o $(OBJDIR)/vramreg.o $(OBJDIR)/http.o $(OBJDIR)/envelope.o $(OBJDIR)/ed25519.o $(MLDSA_OBJ) $(OBJDIR)/ecdsa.o $(OBJDIR)/oms.o $(OBJDIR)/registry.o $(OBJDIR)/provenance.o $(OBJDIR)/respstore.o $(OBJDIR)/receipts.o $(OBJDIR)/watermark.o $(OBJDIR)/kvsnap.o \
                    $(OBJDIR)/scheduler.o $(OBJDIR)/completion.o $(OBJDIR)/decide.o $(OBJDIR)/clef.o $(OBJDIR)/api_responses.o \
@@ -1942,9 +1983,9 @@ test-tokenizer-race: $(TEST_TOKENIZER_RACE_SRC) $(HDR) test.gguf
 	    $(TEST_TOKENIZER_RACE_SRC) -o test-tokenizer-race-bin -lm -lpthread
 	TSAN_OPTIONS=halt_on_error=1 ./test-tokenizer-race-bin test.gguf
 
-test-swap-race: $(TEST_SWAP_RACE_SRC) tests/test_cancel_race.c $(HDR) test.gguf
+test-swap-race: $(PMATH_ASAN_OBJ) $(TEST_SWAP_RACE_SRC) tests/test_cancel_race.c $(HDR) test.gguf
 	$(CC) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
-	    -fno-fast-math -std=gnu11 -Wall -I src $(TEST_SWAP_RACE_SRC) \
+	    -fno-fast-math -std=gnu11 -Wall -I src $(TEST_SWAP_RACE_SRC) $(PMATH_ASAN_OBJ) \
 	    -o test-swap-race-bin $(LDFLAGS)
 	ASAN_OPTIONS=detect_leaks=0 ./test-swap-race-bin test.gguf
 	$(MAKE) test-cancel-race
@@ -1953,10 +1994,10 @@ test-swap-race: $(TEST_SWAP_RACE_SRC) tests/test_cancel_race.c $(HDR) test.gguf
 # cancel waiter to resume only after its slot has been reused or stopped
 # (R6.68.8, R6.68.9). The stop case runs on its own port: a waiter that reads
 # its slot after the stop freed it is a heap-use-after-free here.
-test-cancel-race: tests/test_cancel_race.c $(TEST_SWAP_RACE_SRC) $(HDR) test.gguf
+test-cancel-race: $(PMATH_ASAN_OBJ) tests/test_cancel_race.c $(TEST_SWAP_RACE_SRC) $(HDR) test.gguf
 	$(CC) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
 	    -fno-fast-math -std=gnu11 -Wall -I src -DRUNNER_TEST_CANCEL_WAIT \
-	    tests/test_cancel_race.c $(filter-out tests/test_swap_race.c,$(TEST_SWAP_RACE_SRC)) \
+	    tests/test_cancel_race.c $(filter-out tests/test_swap_race.c,$(TEST_SWAP_RACE_SRC)) $(PMATH_ASAN_OBJ) \
 	    -o test-cancel-race-bin $(LDFLAGS)
 	ASAN_OPTIONS=detect_leaks=0 ./test-cancel-race-bin test.gguf 18107
 	ASAN_OPTIONS=detect_leaks=0 ./test-cancel-race-bin test.gguf 18108 stop
@@ -1977,7 +2018,7 @@ $(TEST_CAPACITY): tests/test_capacity.c $(OBJDIR)/compat.o $(HDR)
 # test (the turnstile is static) so it is NOT linked here.
 TEST_SCHED_TURN = $(TEST_BATCH:test-batch%=test-sched-turn%)
 TEST_SCHED_TURN_SRC = tests/test_sched_turn.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                      $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/sample.o \
+                      $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/sample.o \
                       $(OBJDIR)/jsonmode.o $(SCHEMA_OBJ) $(OBJDIR)/json.o $(OBJDIR)/engine.o \
                       $(OBJDIR)/template.o $(OBJDIR)/vramreg.o $(OBJDIR)/http.o $(OBJDIR)/envelope.o $(OBJDIR)/ed25519.o $(MLDSA_OBJ) $(OBJDIR)/ecdsa.o $(OBJDIR)/oms.o $(OBJDIR)/registry.o $(OBJDIR)/provenance.o $(OBJDIR)/respstore.o $(OBJDIR)/receipts.o $(OBJDIR)/watermark.o $(OBJDIR)/kvsnap.o $(GPU_OBJ)
 $(TEST_SCHED_TURN): $(TEST_SCHED_TURN_SRC) src/scheduler.c $(HDR)
@@ -1995,7 +2036,7 @@ test-turn-guard: runner-turn-guard test.gguf
 # snapshot persistence: the round trip, and the refusals that matter more
 TEST_PFX_PERSIST = $(TEST_BATCH:test-batch%=test-prefix-persist%)
 TEST_PFX_PERSIST_SRC = tests/test_prefix_persist.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                       $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/sample.o \
+                       $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/sample.o \
                        $(OBJDIR)/jsonmode.o $(SCHEMA_OBJ) $(OBJDIR)/json.o $(OBJDIR)/engine.o \
                        $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_PFX_PERSIST): $(TEST_PFX_PERSIST_SRC) $(HDR)
@@ -2012,7 +2053,7 @@ $(TEST_PARTIAL_FDOPEN): tests/test_partial_fdopen.c src/compat.c $(HDR)
 	$(CC) $(CFLAGS) -I src tests/test_partial_fdopen.c -o $@ $(LDFLAGS)
 
 TEST_QUANTIZE_SRC = tests/test_quantize.c $(QUANTIZE_OBJ) $(OBJDIR)/gguf.o \
-                    $(OBJDIR)/compat.o $(QUANTS_OBJ) $(OBJDIR)/json.o
+                    $(OBJDIR)/compat.o $(QUANTS_OBJ) $(PMATH_OBJ) $(OBJDIR)/json.o
 $(TEST_QUANTIZE): $(TEST_QUANTIZE_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_QUANTIZE_SRC) -o $@ $(LDFLAGS)
 
@@ -2082,48 +2123,59 @@ $(TEST_FPCLASS): tests/test_fpclass.c src/fpclass.h
 
 # act.h's sigmoid and SiLU under the engine's own CFLAGS (-ffast-math): the
 # plain forms return NaN below about -88 on x86-64 (see the header)
-$(TEST_ACT): tests/test_act.c src/act.h src/fpclass.h
-	$(CC) $(CFLAGS) -I src tests/test_act.c -o $@ $(LDFLAGS)
+$(TEST_ACT): tests/test_act.c src/act.h src/fpclass.h $(PMATH_OBJ)
+	$(CC) $(CFLAGS) -I src tests/test_act.c $(PMATH_OBJ) -o $@ $(LDFLAGS)
 
-$(TEST_PMATH): tests/test_pmath.c src/pmath.h
-	$(CC) -O2 -fno-fast-math -ffp-contract=off -std=gnu11 -Wall -I src tests/test_pmath.c -o $@ -lm
+$(TEST_PMATH): tests/test_pmath.c $(PMATH_OBJ) src/pmath.h
+	$(CC) -O2 -fno-fast-math -ffp-contract=off -std=gnu11 -Wall -I src tests/test_pmath.c $(PMATH_OBJ) -o $@ -lm
 
-# R6.86: pmath.h's p_expf, with no branch and no loop so that the loops that
-# call it vectorize, against the p_expf it replaced, (float)pm_exp_d, bit for
-# bit (tests/test_pmath_expf.c). This binary takes the T3 build's float flags
-# (the engine's, without fast-math, without contraction), at the engine's -O3
-# and -march, so its buffer loop is vectorized as the engine's loops are.
-# make test runs the named inputs, the sample and the mutant, and the -default
-# binary's named inputs and sample. The -default
-# binary takes the engine's own CFLAGS (-ffast-math): the build a portable
-# default would be. In both a NaN must give the NaN quieted, and every other
-# float the old function's bits. The two -all targets compare every one of the
-# 2^32 floats, about a minute each.
-$(TEST_PMATH_EXPF): tests/test_pmath_expf.c src/pmath.h
-	$(CC) $(QUANTS_CFLAGS) -ffp-contract=off -I src tests/test_pmath_expf.c -o $@ -lm
-$(TEST_PMATH_EXPF_DEFAULT): tests/test_pmath_expf.c src/pmath.h
-	$(CC) $(CFLAGS) -I src tests/test_pmath_expf.c -o $@ -lm
+# R6.86 / R6.164: pmath.h's p_expf against (float)pm_exp_d, bit for bit.
+# Since R6.164 both bodies live in $(PMATH_OBJ) (strict float).
+$(TEST_PMATH_EXPF): tests/test_pmath_expf.c $(PMATH_OBJ) src/pmath.h
+	$(CC) $(QUANTS_CFLAGS) -ffp-contract=off -I src tests/test_pmath_expf.c $(PMATH_OBJ) -o $@ -lm
+$(TEST_PMATH_EXPF_DEFAULT): tests/test_pmath_expf.c $(PMATH_OBJ) src/pmath.h
+	$(CC) $(CFLAGS) -I src tests/test_pmath_expf.c $(PMATH_OBJ) -o $@ -lm
 .PHONY: test-pmath-expf-all test-pmath-expf-all-default
 test-pmath-expf-all: $(TEST_PMATH_EXPF)
 	./$(TEST_PMATH_EXPF) --all
 test-pmath-expf-all-default: $(TEST_PMATH_EXPF_DEFAULT)
 	./$(TEST_PMATH_EXPF_DEFAULT) --all
 
-# R6.86: the compiler's own report that the loops the portable exp sits in are
-# vectorized, in a portable build of the engine's default flags: what a build
-# with -DRUNNER_PORTABLE_MATH makes, a Windows default among them. Required:
-# the attention softmax's exp loop (softmax and softmax_sink). Reported: the
-# prompt FFN's SwiGLU. Clang's -Rpass=loop-vectorize or gcc's -fopt-info-vec,
-# whichever $(CC) is (scripts/check-pmath-vec.py). make test runs it, with
-# Linux gcc in CI; the macos and windows jobs run it with Apple clang and
-# MinGW gcc. A compiler's word only: make bench-pmath-loops times the same
-# loops. Not for T3=1: the T3 build keeps the softmax's sum in order, which a
-# vector loop does not.
+# R6.164 gate (a) and (c): every pmath float function (array + scalar loops
+# compiled with the build's DEFAULT -ffast-math flags) and every double helper
+# against a strict T3 reference object compiled with -fno-fast-math -ffp-contract=off
+# (without -fno-trapping-math). Linked without -ffast-math so crtfastmath.o
+# never flushes subnormals during the bit-exact check.
+$(OBJDIR)/test_pmath_strict_ref.o: tests/test_pmath_strict_ref.c src/pmath.h Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES -I src -c tests/test_pmath_strict_ref.c -o $@
+$(OBJDIR)/test_pmath_loop_caller.o: tests/test_pmath_loop_caller.c src/pmath.h Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -I src -c tests/test_pmath_loop_caller.c -o $@
+$(TEST_PMATH_GATE): tests/test_pmath_gate.c $(OBJDIR)/test_pmath_loop_caller.o $(OBJDIR)/test_pmath_strict_ref.o $(PMATH_OBJ)
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contract=off -I src \
+	    tests/test_pmath_gate.c $(OBJDIR)/test_pmath_loop_caller.o $(OBJDIR)/test_pmath_strict_ref.o $(PMATH_OBJ) -o $@ $(LDFLAGS)
+.PHONY: test-pmath-gate-all test-pmath-one-copy
+test-pmath-gate-all: $(TEST_PMATH_GATE)
+	./$(TEST_PMATH_GATE) --all
+
+# R6.164 gate (b): structural check across every object runner links.
+# Verifies: (1) pmath.h rejects -ffast-math + -DRUNNER_PMATH_STRICT_BODIES;
+# (2) pmath bodies may exist ONLY in strict objects ($(PMATH_OBJ) and
+# $(INKLING2_OBJS)), never in any other object; (3) each strict object has 0
+# fused double operations (0 FMA of any kind in $(PMATH_OBJ)) and preserves
+# unfolded two-constant Cody-Waite reductions.
+test-pmath-one-copy: $(RUNNER_OBJ) scripts/check-pmath-one-copy.py
+	$(PYTHON) scripts/check-pmath-one-copy.py --nm "$(NM)" --cc "$(CC)" --pmath-obj $(PMATH_OBJ) $(foreach o,$(INKLING2_OBJS),--strict-obj $(o)) -- $(RUNNER_OBJ)
+
+# R6.86 / R6.164: the compiler's own report that the strict portable exp array
+# loops in src/pmath.c (p_expf_arr, p_expf_sub_arr) are vectorized under
+# PMATH_CFLAGS, and that src/softmax.h delegates to p_expf_sub_arr().
 PMATH_VEC_FLAGS = $(CFLAGS) $(if $(filter -DRUNNER_PORTABLE_MATH,$(CFLAGS)),,-DRUNNER_PORTABLE_MATH -include src/pmath.h $(PMATH_FEATURES_$(BUILD_OS)))
 .PHONY: test-pmath-vec
 test-pmath-vec:
 	@mkdir -p $(OBJDIR)
-	$(PYTHON) scripts/check-pmath-vec.py --cc "$(CC)" --source src/model.c -- $(PMATH_VEC_FLAGS) -I src -c src/model.c -o $(OBJDIR)/pmath-vec-model.o
+	$(PYTHON) scripts/check-pmath-vec.py --cc "$(CC)" --source src/pmath.c -- $(PMATH_CFLAGS) -I src -c src/pmath.c -o $(OBJDIR)/pmath-vec-pmath.o
 
 # R6.86: what a NaN does at the portable exp's callers (tests/test_pmath_callers.c):
 # the engine's sampler and softmax built with the default flags (the C
@@ -2131,10 +2183,10 @@ test-pmath-vec:
 # its answers for NaN inputs; the two must be identical, so that a portable
 # default changes nothing for a poisoned value. In make test. Not for T3=1,
 # whose flags are already portable: both builds would be the same.
-$(TEST_PMATH_CALLERS_D): tests/test_pmath_callers.c src/sample.c src/sample.h src/softmax.h
-	$(CC) $(CFLAGS) -I src tests/test_pmath_callers.c src/sample.c -o $@ -lm
-$(TEST_PMATH_CALLERS_P): tests/test_pmath_callers.c src/sample.c src/sample.h src/softmax.h src/pmath.h
-	$(CC) $(PMATH_VEC_FLAGS) -I src tests/test_pmath_callers.c src/sample.c -o $@ -lm
+$(TEST_PMATH_CALLERS_D): tests/test_pmath_callers.c src/sample.c src/sample.h src/softmax.h $(PMATH_OBJ)
+	$(CC) $(CFLAGS) -I src tests/test_pmath_callers.c src/sample.c $(PMATH_OBJ) -o $@ -lm
+$(TEST_PMATH_CALLERS_P): tests/test_pmath_callers.c src/sample.c src/sample.h src/softmax.h src/pmath.h $(PMATH_OBJ)
+	$(CC) $(PMATH_VEC_FLAGS) -I src tests/test_pmath_callers.c src/sample.c $(PMATH_OBJ) -o $@ -lm
 .PHONY: test-pmath-callers
 test-pmath-callers: $(TEST_PMATH_CALLERS_D) $(TEST_PMATH_CALLERS_P)
 	@case " $(CFLAGS) " in *" -DRUNNER_PORTABLE_MATH "*) \
@@ -2152,15 +2204,15 @@ test-pmath-callers: $(TEST_PMATH_CALLERS_D) $(TEST_PMATH_CALLERS_P)
 # main's expf), over every length to 300 and around the SIMD steps to 4096;
 # with a live control (the fused loop with the vector-friendly exp must
 # differ under -ffast-math). In make test (tests/test_pmath_softmax.c).
-$(TEST_PMATH_SOFTMAX): tests/test_pmath_softmax.c src/softmax.h src/pm_order.h src/pmath.h
-	$(CC) $(PMATH_VEC_FLAGS) -I src tests/test_pmath_softmax.c -o $@ -lm
+$(TEST_PMATH_SOFTMAX): tests/test_pmath_softmax.c src/softmax.h src/pm_order.h src/pmath.h $(PMATH_OBJ)
+	$(CC) $(PMATH_VEC_FLAGS) -I src tests/test_pmath_softmax.c $(PMATH_OBJ) -o $@ -lm
 
 # R6.86: the softmax and SwiGLU loops timed with the p_expf this change
 # replaced and with the new one, interleaved, in one binary built as
 # test-pmath-vec compiles the engine (tests/bench_pmath_loops.c). A
 # measurement for the record, not a gate.
-$(BENCH_PMATH_LOOPS): tests/bench_pmath_loops.c src/pmath.h
-	$(CC) $(PMATH_VEC_FLAGS) -I src tests/bench_pmath_loops.c -o $@ -lm
+$(BENCH_PMATH_LOOPS): tests/bench_pmath_loops.c src/pmath.h $(PMATH_OBJ)
+	$(CC) $(PMATH_VEC_FLAGS) -I src tests/bench_pmath_loops.c $(PMATH_OBJ) -o $@ -lm
 .PHONY: bench-pmath-loops
 bench-pmath-loops: $(BENCH_PMATH_LOOPS)
 	./$(BENCH_PMATH_LOOPS)
@@ -2213,14 +2265,14 @@ $(TEST_SLOW_NOTE): tests/test_slow_note.c $(OBJDIR)/compat.o src/compat.h $(QUAN
 # R4.48.6: Inkling 2 Mini's forward runs at its instance's pool size (a server swaps the slot's load pool), and two
 # slots' forwards at once give one thread's bits; on the committed tiny inkling2_loop file
 TEST_INKLING2_THREADS_SRC = tests/test_inkling2_threads.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                            $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                            $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 INKLING2_TINY = tests/fuzz/corpus/inkling_open/tiny-valid.gguf
 $(TEST_INKLING2_THREADS): $(TEST_INKLING2_THREADS_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_INKLING2_THREADS_SRC) -o $@ $(LDFLAGS)
 # R4.48.15: Inkling 2 Mini's fast CPU route against its reference route, on the tiny file with each dense type the
 # real files carry (written by tests/inkling2_tiny.py); and the NVFP4 kernels it takes
 TEST_INKLING2_FAST_SRC = tests/test_inkling2_fast.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                         $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                         $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 INKLING2_TINY_DENSE = test-inkling2-tiny-f32.gguf test-inkling2-tiny-bf16.gguf test-inkling2-tiny-q8_0.gguf
 test-inkling2-tiny-%.gguf: tests/inkling2_tiny.py
 	$(PYTHON) tests/inkling2_tiny.py $@ --dense $*
@@ -2232,7 +2284,7 @@ $(TEST_INKLING2_FAST): $(TEST_INKLING2_FAST_SRC) $(HDR)
 INKLING2_TINY_VARIED = test-inkling2-varied.gguf
 $(INKLING2_TINY_VARIED): tests/inkling2_tiny.py
 	$(PYTHON) tests/inkling2_tiny.py $@ --varied
-TEST_INKLING2_REQUANT_SRC = tests/test_inkling2_requant.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
+TEST_INKLING2_REQUANT_SRC = tests/test_inkling2_requant.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) $(PMATH_OBJ) \
                             $(OBJDIR)/json.o $(OBJDIR)/inkling2_gguf.o $(OBJDIR)/inkling2.o
 $(TEST_INKLING2_REQUANT): $(TEST_INKLING2_REQUANT_SRC) src/quantize.c $(HDR)
 	$(CC) $(QUANTIZE_CFLAGS) -I src $(TEST_INKLING2_REQUANT_SRC) -o $@ $(LDFLAGS)
@@ -2243,7 +2295,7 @@ $(TEST_INKLING2_KVQ8): $(TEST_INKLING2_FAST_SRC:tests/test_inkling2_fast.c=tests
 # R4.48.25: the fast route's own vector kernels (exp, tanh, the SwiGLU block, the attention core) each against
 # pmath's double forms, to a bound a few roundings wide (tests/test_inkling2_vmath.c states each rule)
 TEST_INKLING2_VMATH_SRC = tests/test_inkling2_vmath.c $(OBJDIR)/inkling2.o $(OBJDIR)/inkling2_ecache.o \
-                          $(OBJDIR)/compat.o $(QUANTS_OBJ)
+                          $(OBJDIR)/compat.o $(QUANTS_OBJ) $(PMATH_OBJ)
 $(TEST_INKLING2_VMATH): $(TEST_INKLING2_VMATH_SRC) $(HDR)
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contract=off -I src $(TEST_INKLING2_VMATH_SRC) -o $@ $(LDFLAGS)
 $(TEST_NVFP4_DOT): tests/test_nvfp4_dot.c $(OBJDIR)/compat.o src/compat.h $(QUANTS_OBJ)
@@ -2253,7 +2305,7 @@ $(TEST_NVFP4_DOT): tests/test_nvfp4_dot.c $(OBJDIR)/compat.o src/compat.h $(QUAN
 # the house tpool (src/quants.c) on empty barriers and a 2304x2304 BF16 product
 # across 1, 4, 8, and 16 threads; timed before switching ink2_par onto tpool.
 TEST_INK2_POOL_BENCH_SRC = tests/test_ink2_pool_bench.c $(OBJDIR)/inkling2.o $(OBJDIR)/inkling2_ecache.o \
-                           $(OBJDIR)/compat.o $(QUANTS_OBJ)
+                           $(OBJDIR)/compat.o $(QUANTS_OBJ) $(PMATH_OBJ)
 $(TEST_INK2_POOL_BENCH_BIN): $(TEST_INK2_POOL_BENCH_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_INK2_POOL_BENCH_SRC) -o $@ $(LDFLAGS)
 .PHONY: test-ink2-pool-bench
@@ -2267,7 +2319,7 @@ test-ink2-pool-bench: $(TEST_INK2_POOL_BENCH_BIN)
 # logged first; another backend's build says SKIP (CUDA-only backend) and exits 0 without running the binary or
 # flock (stock macOS has none), as the house's other backend-only targets do.
 TEST_INKLING2_CUDA_SRC = tests/test_inkling2_cuda.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                         $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                         $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 # R4.48.54: the f32 tiny file at a 4096 training context, for the route's reservations at a chunk of 2048
 INKLING2_TINY_CTX4K = test-inkling2-ctx4k.gguf
 $(INKLING2_TINY_CTX4K): tests/inkling2_tiny.py
@@ -2300,7 +2352,7 @@ endif
 # R4.48.9: a BENCH, not a test (not in make test): the device attention core at a decode step on Inkling 2 Mini's
 # attention shape, the production pair against the TEST-ONLY reference kernel (tests/bench_inkling2_cuda_core.c)
 BENCH_INKLING2_CUDA_CORE_SRC = tests/bench_inkling2_cuda_core.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
-                               $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+                               $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(BENCH_INKLING2_CUDA_CORE): $(BENCH_INKLING2_CUDA_CORE_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(BENCH_INKLING2_CUDA_CORE_SRC) -o $@ $(LDFLAGS)
 .PHONY: bench-inkling2-cuda-core
@@ -2312,7 +2364,7 @@ else
 endif
 
 TEST_MODEL_LOAD_FAILURE_SRC = tests/test_model_load_failure.c $(OBJDIR)/gguf.o \
-                              $(OBJDIR)/compat.o $(QUANTS_OBJ) $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) \
+                              $(OBJDIR)/compat.o $(QUANTS_OBJ) $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) \
                               $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_MODEL_LOAD_FAILURE): $(TEST_MODEL_LOAD_FAILURE_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_MODEL_LOAD_FAILURE_SRC) -o $@ $(LDFLAGS)
@@ -2320,7 +2372,7 @@ $(TEST_MODEL_LOAD_FAILURE): $(TEST_MODEL_LOAD_FAILURE_SRC) $(HDR)
 # Every allocation of a model load failed in turn (tests/test_model_load_oom.c):
 # model.c is compiled into the test with its allocators substituted, so it
 # links every other engine object model.o would, and not model.o itself.
-TEST_MODEL_LOAD_OOM_SRC = $(INKLING2_OBJS) $(QSA_SCORE_OBJ) tests/test_model_load_oom.c $(OBJDIR)/gguf.o \
+TEST_MODEL_LOAD_OOM_SRC = $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) tests/test_model_load_oom.c $(OBJDIR)/gguf.o \
                           $(OBJDIR)/compat.o $(QUANTS_OBJ) \
                           $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_MODEL_LOAD_OOM): $(TEST_MODEL_LOAD_OOM_SRC) src/model.c $(HDR)
@@ -2328,7 +2380,7 @@ $(TEST_MODEL_LOAD_OOM): $(TEST_MODEL_LOAD_OOM_SRC) src/model.c $(HDR)
 
 # The host MoE bridge (--cpu-moe on CUDA) against the CPU forward's FFN
 # (tests/test_moe_host_bridge.c), built the same way: model.c compiled in.
-TEST_MOE_HOST_BRIDGE_SRC = $(INKLING2_OBJS) $(QSA_SCORE_OBJ) tests/test_moe_host_bridge.c $(OBJDIR)/gguf.o \
+TEST_MOE_HOST_BRIDGE_SRC = $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) tests/test_moe_host_bridge.c $(OBJDIR)/gguf.o \
                            $(OBJDIR)/compat.o $(QUANTS_OBJ) \
                            $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_MOE_HOST_BRIDGE): $(TEST_MOE_HOST_BRIDGE_SRC) src/model.c $(HDR)
@@ -2340,7 +2392,7 @@ $(TEST_MOE_HOST_BRIDGE): $(TEST_MOE_HOST_BRIDGE_SRC) src/model.c $(HDR)
 # -ffast-math may reassociate an fmaf chain into a vector reduction (it did
 # at -march=native on a Zen 5, each loop its own way; the release ISAs and
 # clang keep the chains). See the test's header.
-TEST_LORA_CHAINS_SRC = $(INKLING2_OBJS) $(QSA_SCORE_OBJ) tests/test_lora_chains.c $(OBJDIR)/gguf.o \
+TEST_LORA_CHAINS_SRC = $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) tests/test_lora_chains.c $(OBJDIR)/gguf.o \
                        $(OBJDIR)/compat.o $(QUANTS_OBJ) \
                        $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_LORA_CHAINS): $(TEST_LORA_CHAINS_SRC) src/model.c $(HDR)
@@ -2348,7 +2400,7 @@ $(TEST_LORA_CHAINS): $(TEST_LORA_CHAINS_SRC) src/model.c $(HDR)
 
 # The trainer's transposed product (matvec_t's tiles) against its per-element
 # contract on every weight type (tests/test_mvt_chains.c), model.c compiled in.
-TEST_MVT_CHAINS_SRC = $(INKLING2_OBJS) $(QSA_SCORE_OBJ) tests/test_mvt_chains.c $(OBJDIR)/gguf.o \
+TEST_MVT_CHAINS_SRC = $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) tests/test_mvt_chains.c $(OBJDIR)/gguf.o \
                       $(OBJDIR)/compat.o $(QUANTS_OBJ) \
                       $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_MVT_CHAINS): $(TEST_MVT_CHAINS_SRC) src/model.c $(HDR)
@@ -2357,7 +2409,7 @@ $(TEST_MVT_CHAINS): $(TEST_MVT_CHAINS_SRC) src/model.c $(HDR)
 # The CPU trainer's Gated DeltaNet recurrence (the recompute and the sweep
 # through time) against a double-precision reference (tests/dn_ref.h, the
 # device's reference too), model.c compiled in (tests/test_dn_recurrence.c).
-TEST_DN_RECURRENCE_SRC = $(INKLING2_OBJS) $(QSA_SCORE_OBJ) tests/test_dn_recurrence.c $(OBJDIR)/gguf.o \
+TEST_DN_RECURRENCE_SRC = $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) tests/test_dn_recurrence.c $(OBJDIR)/gguf.o \
                          $(OBJDIR)/compat.o $(QUANTS_OBJ) \
                          $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_DN_RECURRENCE): $(TEST_DN_RECURRENCE_SRC) src/model.c $(HDR) tests/dn_ref.h
@@ -2365,7 +2417,7 @@ $(TEST_DN_RECURRENCE): $(TEST_DN_RECURRENCE_SRC) src/model.c $(HDR) tests/dn_ref
 
 # The CPU trainer's attention backward against a double-precision reference
 # (tests/attn_ref.h, the device's reference too), model.c compiled in.
-TEST_ATTN_BW_SRC = $(INKLING2_OBJS) $(QSA_SCORE_OBJ) tests/test_attn_bw.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
+TEST_ATTN_BW_SRC = $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) tests/test_attn_bw.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
                    $(QUANTS_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
 $(TEST_ATTN_BW): $(TEST_ATTN_BW_SRC) src/model.c $(HDR) tests/attn_ref.h
 	$(CC) $(CFLAGS) -I src $(TEST_ATTN_BW_SRC) -o $@ $(LDFLAGS)
@@ -4194,12 +4246,12 @@ SN_PORTABLE := $(CFLAGS) -DRUNNER_PORTABLE_MATH $(SN_PMATH)
 SN_STRICT := $(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contract=off \
              -DRUNNER_PORTABLE_MATH -DRUNNER_CANON_KERNELS -DRUNNER_T3_BUILD $(SN_PMATH)
 SN_BASE := 6e035a770e5952c873c6170c37e1a857985eb48f
-test-sample-nan: tests/test_sample_nan.c src/sample.c scripts/check-sample-nan.sh $(HDR)
-	$(CC) $(CFLAGS) -I src tests/test_sample_nan.c src/sample.c -o test-sample-nan-default$(SN_EXT) $(LDFLAGS)
-	$(CC) $(SN_PORTABLE) -I src tests/test_sample_nan.c src/sample.c -o test-sample-nan-portable$(SN_EXT) $(LDFLAGS)
-	$(if $(filter Windows,$(BUILD_OS)),,$(CC) $(CFLAGS) -fsanitize=address -fno-omit-frame-pointer -I src tests/test_sample_nan.c src/sample.c -o test-sample-nan-asan $(LDFLAGS))
-	$(CC) $(SN_STRICT) -I src tests/test_sample_nan.c src/sample.c -o test-sample-nan-strict$(SN_EXT) $(LDFLAGS)
-	sh scripts/check-sample-nan.sh "$(SN_EXT)" $(SN_BASE) $(CC) $(CFLAGS) -- $(LDFLAGS)
+test-sample-nan: tests/test_sample_nan.c src/sample.c scripts/check-sample-nan.sh $(PMATH_OBJ) $(HDR)
+	$(CC) $(CFLAGS) -I src tests/test_sample_nan.c src/sample.c $(PMATH_OBJ) -o test-sample-nan-default$(SN_EXT) $(LDFLAGS)
+	$(CC) $(SN_PORTABLE) -I src tests/test_sample_nan.c src/sample.c $(PMATH_OBJ) -o test-sample-nan-portable$(SN_EXT) $(LDFLAGS)
+	$(if $(filter Windows,$(BUILD_OS)),,$(CC) $(CFLAGS) -fsanitize=address -fno-omit-frame-pointer -I src tests/test_sample_nan.c src/sample.c $(PMATH_OBJ) -o test-sample-nan-asan $(LDFLAGS))
+	$(CC) $(SN_STRICT) -I src tests/test_sample_nan.c src/sample.c $(PMATH_OBJ) -o test-sample-nan-strict$(SN_EXT) $(LDFLAGS)
+	sh scripts/check-sample-nan.sh "$(SN_EXT)" $(SN_BASE) $(CC) $(CFLAGS) -- $(PMATH_OBJ) $(LDFLAGS)
 
 test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-head-pool test-python-deps test-sample-nan test-pe-buildid $(TEST_SAMPLE_ORDER) $(TEST_JSON_SCHEMA) $(TEST_SVAL_WALK) $(TEST_JSRE) $(TEST_JSON_OOM) $(TEST_MICRO_SCHED) $(TEST_SCHEMA_OOM) $(TEST_SAMPLER) $(TEST_LORA_GRAD) $(TEST_INKLING2_GRAD) $(TEST_FULL_GRAD) $(TEST_DPO_GRAD) $(TEST_KD_GRAD) $(TEST_MVT) $(TEST_TRAIN_GPU) $(TEST_MVCANON) \
       $(TEST_TOKENIZER) $(TEST_TOK_MERGE) $(TEST_TOKENIZER_OOM) $(TEST_TOK_CLASSES) $(TEST_TEMPLATE) $(TEST_PROMPT_MARKS) \
@@ -4209,7 +4261,7 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-head-pool test-python-deps
       $(TEST_PREFIX) $(TEST_GRAMMAR_FF) $(TEST_CHOICE_MASS) $(TEST_LOOKUP_DRAFT) $(TEST_VRAMREG) $(TEST_UPLOAD_REPORT) $(TEST_KV_TOL) $(TEST_PREFILL_BITS) $(TEST_KV_FP4) $(TEST_CUDA_KVFP4) $(TEST_CUDA_QKNORM_FULL) $(TEST_CUDA_KV_LAZY) $(TEST_TC_TOL) $(TEST_MV_TOL) $(TEST_ATTN_TOL) $(TEST_GPU_ID) $(TEST_MOE_TOL) $(TEST_MOE_ROUTER) $(TEST_PAGING_WARN) $(TEST_AUTOFIT) $(TEST_RESP_SM_DEP) \
       $(TEST_QUANTS_SIMD) $(TEST_IQ_DECODE) $(TEST_KQ_STAGE) $(TEST_QUANT_KAT) $(TEST_NVFP4_SEGT) $(TEST_METAL_ADMISSION) $(TEST_UTF8_CONSOLE_DEP) $(RUNNER_NO_MANIFEST) \
       $(TEST_QUANTIZE) $(TEST_QUANTIZE_OOM) $(TEST_LINEAGE_OOM) $(TEST_DERIVE_OOM) test-lora.full.gguf \
-      $(TEST_VRAM_ROLLBACK) $(TEST_GGUF_GETTERS) $(TEST_HFHUB) $(TEST_GGUF_SPLIT) $(TEST_PARSE) $(TEST_ENVELOPE) $(TEST_TRAIN_RECORD) $(TEST_SHA256) $(TEST_ED25519) $(TEST_MLDSA) $(TEST_PMATH) $(TEST_PMATH_EXPF) $(TEST_PMATH_EXPF_DEFAULT) $(TEST_PMATH_SOFTMAX) $(TEST_FPCLASS) $(TEST_ACT) $(TEST_ECDSA) $(TEST_WATERMARK) $(TEST_CANON_KERNELS) \
+      $(TEST_VRAM_ROLLBACK) $(TEST_GGUF_GETTERS) $(TEST_HFHUB) $(TEST_GGUF_SPLIT) $(TEST_PARSE) $(TEST_ENVELOPE) $(TEST_TRAIN_RECORD) $(TEST_SHA256) $(TEST_ED25519) $(TEST_MLDSA) $(TEST_PMATH) $(TEST_PMATH_EXPF) $(TEST_PMATH_EXPF_DEFAULT) $(TEST_PMATH_SOFTMAX) $(TEST_PMATH_GATE) $(TEST_FPCLASS) $(TEST_ACT) $(TEST_ECDSA) $(TEST_WATERMARK) $(TEST_CANON_KERNELS) \
       $(TEST_THREAD_DEFAULT) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) $(TEST_INKLING2_FAST) $(INKLING2_TINY_DENSE) $(TEST_INKLING2_REQUANT) $(INKLING2_TINY_VARIED) $(TEST_INKLING2_KVQ8) $(TEST_NVFP4_DOT) $(TEST_INKLING2_VMATH) $(TEST_SEND_ERROR) \
       $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) \
       $(TEST_MODEL_LOAD_FAILURE) $(TEST_MODEL_LOAD_OOM) $(TEST_MOE_HOST_BRIDGE) $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_RESTART) $(TEST_PFX_PERSIST) $(TEST_KVSNAP_REPLACE) $(TEST_PARTIAL_FDOPEN) \
@@ -4603,6 +4655,8 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-head-pool test-python-deps
 	./$(TEST_PMATH_EXPF)
 	./$(TEST_PMATH_EXPF_DEFAULT)
 	./$(TEST_PMATH_SOFTMAX)
+	./$(TEST_PMATH_GATE)
+	$(MAKE) --no-print-directory test-pmath-one-copy
 	$(MAKE) --no-print-directory test-pmath-vec
 	$(MAKE) --no-print-directory test-pmath-callers
 	./$(TEST_FPCLASS)
@@ -5258,8 +5312,8 @@ FUZZ_SRC_train_record   = src/train_record.c src/envelope.c src/ed25519.c $(MLDS
 # whole source set, as the thread-sanitizer gates do
 FUZZ_SRC_session_read   = $(filter-out tests/test_swap_race.c $(GPU_SRC),$(TEST_SWAP_RACE_SRC)) src/gpu_none.c
 
-fuzz-%: tests/fuzz/fuzz_%.c tests/fuzz/fuzz_files.h $(wildcard src/*.c) $(HDR)
-	$(FUZZ_CLANG) $(FUZZ_FLAGS) $(FUZZ_EXTRA_FLAGS) tests/fuzz/fuzz_$*.c $(FUZZ_SRC_$*) -o $@ -lm -lpthread $(FUZZ_EXTRA_FLAGS)
+fuzz-%: tests/fuzz/fuzz_%.c tests/fuzz/fuzz_files.h $(PMATH_FUZZ_OBJ) $(wildcard src/*.c) $(HDR)
+	$(FUZZ_CLANG) $(FUZZ_FLAGS) $(FUZZ_EXTRA_FLAGS) tests/fuzz/fuzz_$*.c $(FUZZ_SRC_$*) $(PMATH_FUZZ_OBJ) -o $@ -lm -lpthread $(FUZZ_EXTRA_FLAGS)
 
 # the registered targets, one per line, for a job that shards them itself
 fuzz-targets:
@@ -5335,7 +5389,7 @@ clean:
 	      $(TEST_KV_TOL) $(TEST_PREFILL_BITS) $(TEST_KV_FP4) $(TEST_CUDA_KVFP4) $(TEST_CUDA_QKNORM_FULL) $(TEST_CUDA_KV_LAZY) $(TEST_TC_TOL) $(TEST_MV_TOL) $(TEST_ATTN_TOL) $(TEST_GPU_ID) $(TEST_MOE_TOL) $(TEST_MOE_ROUTER) $(TEST_PAGING_WARN) $(TEST_AUTOFIT) $(TEST_RESP_SM) $(TEST_PREFIX) $(TEST_GRAMMAR_FF) $(TEST_CHOICE_MASS) $(TEST_TOOLS) $(DIFFTOK) \
 	      $(TEST_QUANTS_SIMD) $(TEST_IQ_DECODE) $(TEST_KQ_STAGE) $(TEST_QUANT_KAT) $(TEST_METAL_ADMISSION) \
 	      $(TEST_QUANTIZE) $(TEST_KVSNAP_REPLACE) $(TEST_PARTIAL_FDOPEN) $(TEST_VRAM_ROLLBACK) $(TEST_GGUF_GETTERS) $(TEST_HFHUB) \
-	      $(TEST_PARSE) $(TEST_THREAD_DEFAULT) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) test-inkling2-threads.out $(TEST_INKLING2_FAST) test-inkling2-fast.out $(TEST_INKLING2_REQUANT) test-inkling2-requant.out $(TEST_INKLING2_KVQ8) test-inkling2-kvq8.out $(TEST_INKLING2_VMATH) test-inkling2-vmath.out $(INKLING2_TINY_DENSE) $(INKLING2_TINY_CTX4K) $(INKLING2_WIDE) $(INKLING2_WIDE_Q6K) $(INKLING2_WIDE_Q6K).quant.json $(TEST_INK2_POOL_BENCH_BIN) test-inkling2-tiny-f16.gguf test-inkling2-tiny-lora.gguf $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_NVFP4_DOT) test-nvfp4-dot.out $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_CAPACITY) $(TEST_METAL_OWNERSHIP) $(TEST_METAL_SHADERS) $(TEST_METAL_KQUANTS) $(TEST_MODEL_LOAD_FAILURE) $(TEST_MODEL_LOAD_OOM) test-load-oom-* test-model-load-oom.err $(TEST_QUANTIZE_OOM) test-quantize-oom* $(TEST_MOE_HOST_BRIDGE) test-bridge-nemo* test-moe-host-bridge.err $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) \
+	      $(TEST_PARSE) $(TEST_PMATH_GATE) $(TEST_THREAD_DEFAULT) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) test-inkling2-threads.out $(TEST_INKLING2_FAST) test-inkling2-fast.out $(TEST_INKLING2_REQUANT) test-inkling2-requant.out $(TEST_INKLING2_KVQ8) test-inkling2-kvq8.out $(TEST_INKLING2_VMATH) test-inkling2-vmath.out $(INKLING2_TINY_DENSE) $(INKLING2_TINY_CTX4K) $(INKLING2_WIDE) $(INKLING2_WIDE_Q6K) $(INKLING2_WIDE_Q6K).quant.json $(TEST_INK2_POOL_BENCH_BIN) test-inkling2-tiny-f16.gguf test-inkling2-tiny-lora.gguf $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_NVFP4_DOT) test-nvfp4-dot.out $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_CAPACITY) $(TEST_METAL_OWNERSHIP) $(TEST_METAL_SHADERS) $(TEST_METAL_KQUANTS) $(TEST_MODEL_LOAD_FAILURE) $(TEST_MODEL_LOAD_OOM) test-load-oom-* test-model-load-oom.err $(TEST_QUANTIZE_OOM) test-quantize-oom* $(TEST_MOE_HOST_BRIDGE) test-bridge-nemo* test-moe-host-bridge.err $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) \
 	      $(TEST_FILE_ID) test-file-identity.tmp \
 	      $(TEST_BUDGET) $(TEST_ATTRIB) $(TEST_MSG_OOM) $(TEST_SESSION_DF) $(TEST_STOP_CONSTRAINT) $(TEST_ROPE_YARN) $(TEST_LONGROPE) $(TEST_PREFILL_BATCH) $(TEST_CUDA_LONGROPE) $(TEST_CUDA_BATCH_COLS) $(TEST_CUDA_BATCH_Q35) $(TEST_ATTN_SCALE) $(TEST_DOT_ROUTE) \
 	      $(TMPL_CONF_RENDER) \
@@ -5453,6 +5507,20 @@ test-makefile-sane:
 	sline=$$($(MAKE) -Bn --no-print-directory T3=1 runner | grep -- ' -c src/qsa_score.c '); \
 	echo "$$sline" | grep -q -- ' -ffp-contract=off' || { echo "FAIL: the T3 build's qsa_score.c lacks -ffp-contract=off"; exit 1; }; \
 	case "$$sline" in *" -ffast-math "*) echo "FAIL: the T3 build's qsa_score.c has -ffast-math"; exit 1;; esac; \
+	for tgt in runner debug test-batch-owner-asan test-inkling2-threads-tsan fuzz-gguf_open fuzz-replay-gguf_open; do \
+	  pline=$$($(MAKE) -Bn --no-print-directory $$tgt | grep -- ' -c src/pmath.c '); \
+	  test -n "$$pline" || { echo "FAIL: $$tgt does not compile src/pmath.c as a separate translation unit"; exit 1; }; \
+	  for flag in -fno-fast-math -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES -DRUNNER_PMATH_IMPL; do \
+	    echo "$$pline" | grep -q -- " $$flag" || { echo "FAIL: $$tgt pmath.c lacks $$flag"; exit 1; }; \
+	  done; \
+	  echo "$$pline" | grep -qE -- '(^|[[:space:]])-ffast-math([[:space:]]|$$)' && { echo "FAIL: $$tgt pmath.c still has -ffast-math"; exit 1; } || true; \
+	done; \
+	xline=$$($(MAKE) -Bn --no-print-directory cross-riscv64 | grep -- 'src/pmath.c'); \
+	test -n "$$xline" || { echo "FAIL: cross-riscv64 has no src/pmath.c compile rule"; exit 1; }; \
+	for flag in -fno-fast-math -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES -DRUNNER_PMATH_IMPL; do \
+	  echo "$$xline" | grep -q -- "$$flag" || { echo "FAIL: cross-riscv64 pmath.c lacks $$flag"; exit 1; }; \
+	done; \
+	echo "$$xline" | grep -qE -- '(^|[[:space:]])-ffast-math([[:space:]]|$$)' && { echo "FAIL: cross-riscv64 pmath.c has -ffast-math"; exit 1; } || true; \
 	bline=$$($(MAKE) -Bn --no-print-directory CFLAGS=-O0 runner | grep -- ' src/model.c '); \
 	test -n "$$bline" || { echo "FAIL: release-style build has no model.c compile line"; exit 1; }; \
 	echo "$$bline" | grep -q -- ' $(GPU_BACKEND_DEF) ' || { \
@@ -5596,17 +5664,17 @@ test-pool-race:
 	TSAN_OPTIONS=halt_on_error=1 ./test-pool-race-bin
 
 # R4.48.6: the Inkling 2 Mini engine's process-wide pool under two slots with different counts
-test-inkling2-threads-tsan:
+test-inkling2-threads-tsan: $(PMATH_TSAN_OBJ)
 	$(CC) $(TSAN_FLAGS) -ffp-contract=off tests/test_inkling2_threads.c src/model.c $(INKLING2_SRC) src/qsa_score.c src/gguf.c \
-	    src/compat.c src/quants.c src/vramreg.c src/gpu_none.c -o test-inkling2-threads-tsan-bin $(LDFLAGS)
+	    src/compat.c src/quants.c $(PMATH_TSAN_OBJ) src/vramreg.c src/gpu_none.c -o test-inkling2-threads-tsan-bin $(LDFLAGS)
 	TSAN_OPTIONS=halt_on_error=1 ./test-inkling2-threads-tsan-bin $(INKLING2_TINY)
 
-test-server-race-tsan: test.gguf
-	$(CC) $(TSAN_FLAGS) $(filter-out $(GPU_SRC),$(TEST_SWAP_RACE_SRC)) src/gpu_none.c -o test-server-race-tsan-bin $(LDFLAGS)
+test-server-race-tsan: $(PMATH_TSAN_OBJ) test.gguf
+	$(CC) $(TSAN_FLAGS) $(filter-out $(GPU_SRC),$(TEST_SWAP_RACE_SRC)) $(PMATH_TSAN_OBJ) src/gpu_none.c -o test-server-race-tsan-bin $(LDFLAGS)
 	TSAN_OPTIONS=halt_on_error=1 ./test-server-race-tsan-bin test.gguf
 	@# the cancel ticket and the waiter count under TSan (R6.68.8, R6.68.9)
 	$(CC) $(TSAN_FLAGS) -DRUNNER_TEST_CANCEL_WAIT tests/test_cancel_race.c \
-	    $(filter-out tests/test_swap_race.c $(GPU_SRC),$(TEST_SWAP_RACE_SRC)) src/gpu_none.c \
+	    $(filter-out tests/test_swap_race.c $(GPU_SRC),$(TEST_SWAP_RACE_SRC)) $(PMATH_TSAN_OBJ) src/gpu_none.c \
 	    -o test-cancel-race-tsan-bin $(LDFLAGS)
 	TSAN_OPTIONS=halt_on_error=1 ./test-cancel-race-tsan-bin test.gguf 18117
 	TSAN_OPTIONS=halt_on_error=1 ./test-cancel-race-tsan-bin test.gguf 18118 stop
@@ -5615,8 +5683,8 @@ test-server-race-tsan: test.gguf
 # shares; slots answer on their own threads. TSan halting on an unguarded
 # increment is the gate (tests/test_decide_race.c). CI runs it beside the two
 # above; MinGW has no TSan.
-test-decide-race: test.gguf
-	$(CC) $(TSAN_FLAGS) tests/test_decide_race.c $(filter-out tests/test_swap_race.c $(GPU_SRC),$(TEST_SWAP_RACE_SRC)) src/gpu_none.c -o test-decide-race-bin $(LDFLAGS)
+test-decide-race: $(PMATH_TSAN_OBJ) test.gguf
+	$(CC) $(TSAN_FLAGS) tests/test_decide_race.c $(filter-out tests/test_swap_race.c $(GPU_SRC),$(TEST_SWAP_RACE_SRC)) $(PMATH_TSAN_OBJ) src/gpu_none.c -o test-decide-race-bin $(LDFLAGS)
 	TSAN_OPTIONS=halt_on_error=1 ./test-decide-race-bin test.gguf
 # The same with the build's GPU backend under the four engines (Metal on a
 # Mac, CUDA where the build has it), so the backend's own first-use state is
@@ -5627,20 +5695,22 @@ test-decide-race: test.gguf
 ifeq ($(BUILD_OS),Windows)
 DECIDE_RACE_GPU_FLAGS = -O1 -g -std=gnu11 -Wall -I src
 DECIDE_RACE_GPU_RUN   =
+DECIDE_RACE_GPU_PMATH = $(PMATH_OBJ)
 else
 DECIDE_RACE_GPU_FLAGS = $(TSAN_FLAGS)
 DECIDE_RACE_GPU_RUN   = TSAN_OPTIONS=halt_on_error=1
+DECIDE_RACE_GPU_PMATH = $(PMATH_TSAN_OBJ)
 endif
-test-decide-race-gpu: test.gguf
-	$(CC) $(DECIDE_RACE_GPU_FLAGS) $(GPU_BACKEND_DEF) tests/test_decide_race.c $(filter-out tests/test_swap_race.c,$(TEST_SWAP_RACE_SRC)) -o test-decide-race-gpu-bin $(LDFLAGS)
+test-decide-race-gpu: $(DECIDE_RACE_GPU_PMATH) test.gguf
+	$(CC) $(DECIDE_RACE_GPU_FLAGS) $(GPU_BACKEND_DEF) tests/test_decide_race.c $(filter-out tests/test_swap_race.c,$(TEST_SWAP_RACE_SRC)) $(DECIDE_RACE_GPU_PMATH) -o test-decide-race-gpu-bin $(LDFLAGS)
 	$(DECIDE_RACE_GPU_RUN) ./test-decide-race-gpu-bin test.gguf gpu
 
 .PHONY: test-pool-race test-inkling2-threads-tsan test-server-race-tsan test-decide-race test-decide-race-gpu
 
 # the sources it links, as fuzz-% has them: a replay binary older than a
 # changed src/*.c replayed the old code
-fuzz-replay-%: tests/fuzz/fuzz_%.c tests/fuzz/replay.c tests/fuzz/fuzz_files.h $(wildcard src/*.c) $(HDR)
-	$(FUZZ_CLANG) $(filter-out $(FUZZ_INSTRUMENTATION),$(FUZZ_FLAGS)) -fsanitize=address,undefined tests/fuzz/replay.c tests/fuzz/fuzz_$*.c $(FUZZ_SRC_$*) -o $@ -lm -lpthread
+fuzz-replay-%: tests/fuzz/fuzz_%.c tests/fuzz/replay.c tests/fuzz/fuzz_files.h $(PMATH_FUZZ_REPLAY_OBJ) $(wildcard src/*.c) $(HDR)
+	$(FUZZ_CLANG) $(filter-out $(FUZZ_INSTRUMENTATION),$(FUZZ_FLAGS)) -fsanitize=address,undefined tests/fuzz/replay.c tests/fuzz/fuzz_$*.c $(FUZZ_SRC_$*) $(PMATH_FUZZ_REPLAY_OBJ) -o $@ -lm -lpthread
 
 
 # R4.48: the Inkling2Loop fixture harness (tests/test_inkling2_fixture.c). It checks the structure and every piece of
@@ -5649,8 +5719,8 @@ fuzz-replay-%: tests/fuzz/fuzz_%.c tests/fuzz/replay.c tests/fuzz/fuzz_files.h $
 # (-fno-fast-math -ffp-contract=off): inkling2.c's claim is a serial, uncontracted order. Not part of `make test` until
 # the fixture ships with the repository.
 TEST_INKLING2 = test-inkling2-fixture-bin
-$(TEST_INKLING2): tests/test_inkling2_fixture.c src/inkling2_ecache.c src/inkling2_ecache.h src/inkling2.c src/inkling2.h src/json.c $(QUANTS_OBJ) $(HDR)
-	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -I src -I tests tests/test_inkling2_fixture.c src/inkling2_ecache.c src/inkling2.c src/json.c $(QUANTS_OBJ) -o $@ $(LDFLAGS)
+$(TEST_INKLING2): tests/test_inkling2_fixture.c src/inkling2_ecache.c src/inkling2_ecache.h src/inkling2.c src/inkling2.h src/json.c $(QUANTS_OBJ) $(PMATH_OBJ) $(HDR)
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -I src -I tests tests/test_inkling2_fixture.c src/inkling2_ecache.c src/inkling2.c src/json.c $(QUANTS_OBJ) $(PMATH_OBJ) -o $@ $(LDFLAGS)
 .PHONY: test-inkling2-fixture
 test-inkling2-fixture: $(TEST_INKLING2)
 	@if [ -z "$(INKLING2_FIXTURE)" ]; then echo "test-inkling2-fixture: no fixture (set INKLING2_FIXTURE=<dir>)"; \
@@ -5668,18 +5738,18 @@ $(TEST_INKLING2_PROVIDER): tests/test_inkling2_provider.c tests/inkling2_provide
 #   make test-inkling2-gguf INKLING2_GGUF=<file.gguf> INKLING2_CKPT=<model.safetensors> INKLING2_MAP=<map> INKLING2_SHAPES=<shapes>
 INKLING2_GGUF_SRC = src/inkling2_gguf.c src/gguf.c src/compat.c src/quants.c tests/inkling2_provider.c src/inkling2.c src/json.c
 TEST_INKLING2_GGUF = test-inkling2-gguf-bin
-$(TEST_INKLING2_GGUF): tests/test_inkling2_gguf.c src/inkling2_gguf.h $(INKLING2_GGUF_SRC) tests/inkling2_provider.h src/inkling2.h $(HDR)
-	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -I src -I tests tests/test_inkling2_gguf.c $(INKLING2_GGUF_SRC) -o $@ $(LDFLAGS)
+$(TEST_INKLING2_GGUF): tests/test_inkling2_gguf.c src/inkling2_gguf.h $(INKLING2_GGUF_SRC) $(PMATH_OBJ) tests/inkling2_provider.h src/inkling2.h $(HDR)
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -I src -I tests tests/test_inkling2_gguf.c $(INKLING2_GGUF_SRC) $(PMATH_OBJ) -o $@ $(LDFLAGS)
 INKLING2_READ = inkling2-read-bin
-$(INKLING2_READ): tests/inkling2_read.c src/inkling2_gguf.h $(INKLING2_GGUF_SRC) src/inkling2_ecache.c src/inkling2_ecache.h tests/inkling2_provider.h src/inkling2.h $(HDR)
-	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -I src -I tests tests/inkling2_read.c $(INKLING2_GGUF_SRC) src/inkling2_ecache.c -o $@ $(LDFLAGS)
+$(INKLING2_READ): tests/inkling2_read.c src/inkling2_gguf.h $(INKLING2_GGUF_SRC) $(PMATH_OBJ) src/inkling2_ecache.c src/inkling2_ecache.h tests/inkling2_provider.h src/inkling2.h $(HDR)
+	$(CC) $(CFLAGS) -fno-fast-math -ffp-contract=off -I src -I tests tests/inkling2_read.c $(INKLING2_GGUF_SRC) src/inkling2_ecache.c $(PMATH_OBJ) -o $@ $(LDFLAGS)
 # R4.48.17: the read harness under ASan and UBSan in its prefill mode with a prefill wider than its chunk (8 against
 # 4) on the committed tiny inkling2_loop file: its logits buffer must hold the widest call. CI runs it in the
 # sanitized conformance job.
-test-inkling2-read-san: tests/inkling2_read.c $(INKLING2_GGUF_SRC) src/inkling2_ecache.c tests/fuzz/corpus/inkling_open/tiny-valid.gguf $(HDR)
+test-inkling2-read-san: $(PMATH_ASAN_OBJ) tests/inkling2_read.c $(INKLING2_GGUF_SRC) src/inkling2_ecache.c tests/fuzz/corpus/inkling_open/tiny-valid.gguf $(HDR)
 	$(CC) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
 	    -fno-fast-math -ffp-contract=off -std=gnu11 -Wall -I src -I tests tests/inkling2_read.c $(INKLING2_GGUF_SRC) \
-	    src/inkling2_ecache.c -o test-inkling2-read-san -lm -lpthread -ldl
+	    src/inkling2_ecache.c $(PMATH_ASAN_OBJ) -o test-inkling2-read-san -lm -lpthread -ldl
 	printf '1 5 9 2 7 3 8 4 6 10 11 13\n' > test-inkling2-read-san.ids
 	INK2_READ_PREFILL=8 INK2_READ_CHUNK=4 ./test-inkling2-read-san gguf tests/fuzz/corpus/inkling_open/tiny-valid.gguf \
 	    test-inkling2-read-san.ids test-inkling2-read-san.out 12

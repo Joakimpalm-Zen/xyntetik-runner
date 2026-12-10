@@ -1247,6 +1247,131 @@ class ExternalAnchorContracts(unittest.TestCase):
         self.assertIn("16340f21080120af2674056f81fec73bb44aecf722fac6e2dd1cbbd5fa82b905", doc)
 
 
+class PmathOneCopyContract(unittest.TestCase):
+    """R6.164: portable math bodies live ONLY in strict objects (src/pmath.c and
+    the five strict Inkling objects); fast-math files see declarations only,
+    requesting bodies under __FAST_MATH__ is a compile-time error, and a
+    fast-math object carrying a pmath body fails check-pmath-one-copy.py."""
+
+    def test_makefile_wires_strict_pmath_object_and_gates_into_make_test(self):
+        make = (ROOT / "Makefile").read_text(encoding="utf-8")
+        pmath_strict_flags = make.split("PMATH_STRICT_FLAGS =", 1)[1].splitlines()[0]
+        pmath_strict_defs = make.split("PMATH_STRICT_DEFS =", 1)[1].splitlines()[0]
+        pmath_strict = make.split("PMATH_STRICT =", 1)[1].splitlines()[0]
+        pmath_cflags = make.split("PMATH_CFLAGS =", 1)[1].splitlines()[0]
+        self.assertIn("PMATH_OBJ = $(OBJDIR)/pmath.o", make)
+        self.assertIn("-fno-fast-math -ffp-contract=off", pmath_strict_flags)
+        self.assertIn("-DRUNNER_PMATH_STRICT_BODIES", pmath_strict_defs)
+        self.assertIn("-DRUNNER_PMATH_IMPL", pmath_strict_defs)
+        self.assertIn("$(PMATH_STRICT_FLAGS)", pmath_strict)
+        self.assertIn("$(PMATH_STRICT_DEFS)", pmath_strict)
+        self.assertIn("$(PMATH_STRICT_FLAGS)", pmath_cflags)
+        self.assertIn("$(PMATH_STRICT_DEFS)", pmath_cflags)
+        self.assertIn("-DRUNNER_PMATH_STRICT_BODIES", make.split("INKLING2_CFLAGS =", 1)[1].splitlines()[0])
+        self.assertIn("test-pmath-one-copy", make)
+        self.assertIn("$(TEST_PMATH_GATE)", make)
+        self.assertIn("scripts/check-pmath-one-copy.py", make)
+
+    def test_every_pmath_compile_recipe_uses_pmath_strict(self):
+        make = (ROOT / "Makefile").read_text(encoding="utf-8")
+        # Every Makefile recipe compiling src/pmath.c (including cross-riscv64's loop)
+        # must expand $(PMATH_STRICT) or $(PMATH_CFLAGS) rather than hand-copying defines.
+        compile_lines = [
+            (lineno, ln.strip())
+            for lineno, ln in enumerate(make.splitlines(), 1)
+            if ln.startswith("\t")
+            and "src/pmath.c" in ln
+            and ("-c src/pmath.c" in ln or '"$$f" = "src/pmath.c"' in ln)
+            and "grep --" not in ln
+        ]
+        self.assertGreaterEqual(len(compile_lines), 7, f"expected >=7 pmath.c compile recipes, found {compile_lines}")
+        for lineno, ln in compile_lines:
+            self.assertTrue(
+                "$(PMATH_STRICT)" in ln or "$(PMATH_CFLAGS)" in ln,
+                f"Makefile:{lineno} compiles src/pmath.c without $(PMATH_STRICT)/$(PMATH_CFLAGS): {ln}",
+            )
+            self.assertNotIn(
+                "-DRUNNER_PMATH_STRICT_BODIES",
+                ln,
+                f"Makefile:{lineno} hand-copies -DRUNNER_PMATH_STRICT_BODIES instead of $(PMATH_STRICT): {ln}",
+            )
+            self.assertNotIn(
+                "-DRUNNER_PMATH_IMPL",
+                ln,
+                f"Makefile:{lineno} hand-copies -DRUNNER_PMATH_IMPL instead of $(PMATH_STRICT): {ln}",
+            )
+
+    def test_pmath_header_refuses_strict_bodies_under_fast_math(self):
+        import shutil
+        import tempfile
+        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        self.assertIsNotNone(cc, "no C compiler found on PATH")
+        with tempfile.TemporaryDirectory() as td:
+            out_o = pathlib.Path(td) / "probe.o"
+            p = subprocess.run(
+                [cc, "-O3", "-ffast-math", "-DRUNNER_PMATH_STRICT_BODIES",
+                 "-I", str(ROOT / "src"), "-x", "c", "-c", "-", "-o", str(out_o)],
+                input='#include "pmath.h"\nint r6164_probe(void){return 0;}\n',
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(p.returncode, 0, "pmath.h must reject -ffast-math + RUNNER_PMATH_STRICT_BODIES")
+            self.assertIn("strict pmath bodies", p.stderr)
+
+    def test_one_copy_check_rejects_fast_math_object_with_pmath_body(self):
+        import shutil
+        import tempfile
+        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        nm = shutil.which("nm")
+        if not cc or not nm:
+            self.skipTest("cc or nm unavailable")
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            pmath_o = td / "pmath.o"
+            bad_o = td / "bad_fastmath.o"
+            subprocess.run(
+                [cc, "-O3", "-fno-fast-math", "-ffp-contract=off", "-fno-trapping-math",
+                 "-DRUNNER_PMATH_STRICT_BODIES", "-DRUNNER_PMATH_IMPL", "-std=gnu11",
+                 "-I", str(ROOT / "src"), "-c", str(ROOT / "src/pmath.c"), "-o", str(pmath_o)],
+                check=True, capture_output=True, text=True,
+            )
+            # Red probe: a fast-math object containing an inlined Cody-Waite exp body
+            bad_src = (
+                "double r6164_bad_exp(double x) {\n"
+                "  const double ln2_hi = 6.93147180369123816490e-01;\n"
+                "  const double ln2_lo = 1.90821492927058770002e-10;\n"
+                "  const double inv_ln2 = 1.44269504088896338700e+00;\n"
+                "  double kd = x * inv_ln2;\n"
+                "  int k = (int)(kd >= 0 ? kd + 0.5 : kd - 0.5);\n"
+                "  double r = (x - (double)k * ln2_hi) - (double)k * ln2_lo;\n"
+                "  return ((0.5 * r + 1.0) * r + 1.0);\n"
+                "}\n"
+            )
+            subprocess.run(
+                [cc, "-O3", "-ffast-math", "-std=gnu11", "-x", "c", "-c", "-", "-o", str(bad_o)],
+                input=bad_src, check=True, capture_output=True, text=True,
+            )
+            # 1) As a non-strict object: must fail
+            r1 = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/check-pmath-one-copy.py"),
+                 "--nm", nm, "--cc", cc, "--pmath-obj", str(pmath_o), "--", str(pmath_o), str(bad_o)],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r1.returncode, 0, f"non-strict fast-math body must fail: {r1.stdout}\n{r1.stderr}")
+            self.assertIn("outside strict objects", r1.stderr)
+            # 2) Even if listed as --strict-obj: must fail on folded reduction or fused double op
+            r2 = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/check-pmath-one-copy.py"),
+                 "--nm", nm, "--cc", cc, "--pmath-obj", str(pmath_o),
+                 "--strict-obj", str(bad_o), "--", str(pmath_o), str(bad_o)],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r2.returncode, 0, f"fast-math body listed as strict must fail: {r2.stdout}\n{r2.stderr}")
+            self.assertTrue(
+                "folded" in r2.stderr or "fused double" in r2.stderr,
+                f"expected folded/fused-double diagnostic, got: {r2.stderr}",
+            )
+
+
 class BuildStamp(unittest.TestCase):
     """R6.67: a binary states the commit it was built from. The stamp was
     given to provenance.o alone, so the binaries made from $(SRC) in one

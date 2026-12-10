@@ -424,6 +424,8 @@ bench-pmath-loops-bin
 bench-pmath-loops-bin.exe
 test-pmath-softmax
 test-pmath-softmax.exe
+test-pmath-gate
+test-pmath-gate.exe
 test-pmath-callers-default
 test-pmath-callers-default.exe
 test-pmath-callers-portable

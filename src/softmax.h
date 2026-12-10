@@ -15,6 +15,9 @@
 
 #include <math.h>
 
+#ifdef RUNNER_PORTABLE_MATH
+#include "pmath.h"
+#endif
 #include "pm_order.h"
 
 // Attention softmax with a learned sink logit (gpt-oss). Transcribed from
@@ -28,7 +31,7 @@ static void softmax_sink(float *x, int n, float sink) {
     if (sink > mx) mx = sink;
     float s = 0;
 #ifdef RUNNER_PORTABLE_MATH
-    for (int i = 0; i < n; i++) x[i] = expf(x[i] - mx);
+    p_expf_sub_arr(x, x, mx, n);
     for (int i = 0; i < n; i++) { s += x[i]; PM_IN_ORDER(s); }
 #else
     for (int i = 0; i < n; i++) { x[i] = expf(x[i] - mx); s += x[i]; }
@@ -42,7 +45,7 @@ static void softmax(float *x, int n) {
     for (int i = 1; i < n; i++) if (x[i] > mx) mx = x[i];
     float s = 0;
 #ifdef RUNNER_PORTABLE_MATH
-    for (int i = 0; i < n; i++) x[i] = expf(x[i] - mx);
+    p_expf_sub_arr(x, x, mx, n);
     for (int i = 0; i < n; i++) { s += x[i]; PM_IN_ORDER(s); }
 #else
     for (int i = 0; i < n; i++) { x[i] = expf(x[i] - mx); s += x[i]; }
