@@ -5099,6 +5099,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_session_images.py \
     tests/test_sign_model.py \
     tests/test_site_tiers.py \
+    tests/test_slot_device_state.py \
     tests/test_soak_serve.py \
     tests/test_spark2_5.py \
     tests/test_spec_gpu.py \
