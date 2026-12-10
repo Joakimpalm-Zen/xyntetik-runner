@@ -422,11 +422,16 @@ QSA_SCORE_CFLAGS = $(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contr
 # -fno-trapping-math keeps strict IEEE-754 values (zero reassociation, zero
 # FMA contraction, bit-exact to T3) while allowing GCC/Clang to vectorize
 # p_expf_arr / p_expf_sub_arr across independent lanes.
+PMATH_STRICT_FLAGS = -fno-fast-math -ffp-contract=off
+PMATH_STRICT_DEFS = -DRUNNER_PMATH_STRICT_BODIES -DRUNNER_PMATH_IMPL
+PMATH_STRICT = $(PMATH_STRICT_FLAGS) $(PMATH_STRICT_DEFS)
 PMATH_OBJ = $(OBJDIR)/pmath.o
-PMATH_CFLAGS = $(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contract=off -fno-trapping-math -DRUNNER_PMATH_STRICT_BODIES -DRUNNER_PMATH_IMPL
+PMATH_CFLAGS = $(filter-out -ffast-math,$(CFLAGS)) $(PMATH_STRICT_FLAGS) -fno-trapping-math $(PMATH_STRICT_DEFS)
 PMATH_SAN_OBJ = $(OBJDIR)/pmath-san.o
 PMATH_ASAN_OBJ = $(OBJDIR)/pmath-asan.o
 PMATH_TSAN_OBJ = $(OBJDIR)/pmath-tsan.o
+PMATH_FUZZ_OBJ = $(OBJDIR)/pmath-fuzz.o
+PMATH_FUZZ_REPLAY_OBJ = $(OBJDIR)/pmath-fuzz-replay.o
 
 # These used to carry FORCE (rebuild on every invocation) because the
 # requested CC/CFLAGS were not encoded anywhere, and reusing a native
@@ -484,15 +489,23 @@ $(PMATH_OBJ): src/pmath.c src/pmath.h Makefile
 
 $(PMATH_SAN_OBJ): src/pmath.c src/pmath.h Makefile
 	mkdir -p $(dir $@)
-	$(CC) $(SAN_FLAGS) -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES -DRUNNER_PMATH_IMPL -I src -c src/pmath.c -o $@
+	$(CC) $(SAN_FLAGS) $(PMATH_STRICT) -I src -c src/pmath.c -o $@
 
 $(PMATH_ASAN_OBJ): src/pmath.c src/pmath.h Makefile
 	mkdir -p $(dir $@)
-	$(CC) -O1 -g $(TEST_BATCH_OWNER_SAN) -fno-omit-frame-pointer -fno-fast-math -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES -DRUNNER_PMATH_IMPL -std=gnu11 -Wall -I src -c src/pmath.c -o $@
+	$(CC) -O1 -g $(TEST_BATCH_OWNER_SAN) -fno-omit-frame-pointer $(PMATH_STRICT) -std=gnu11 -Wall -I src -c src/pmath.c -o $@
 
 $(PMATH_TSAN_OBJ): src/pmath.c src/pmath.h Makefile
 	mkdir -p $(dir $@)
-	$(CC) $(TSAN_FLAGS) -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES -DRUNNER_PMATH_IMPL -I src -c src/pmath.c -o $@
+	$(CC) $(TSAN_FLAGS) $(PMATH_STRICT) -I src -c src/pmath.c -o $@
+
+$(PMATH_FUZZ_OBJ): src/pmath.c src/pmath.h Makefile
+	mkdir -p $(dir $@)
+	$(FUZZ_CLANG) $(FUZZ_FLAGS) $(FUZZ_EXTRA_FLAGS) $(PMATH_STRICT) -c src/pmath.c -o $@
+
+$(PMATH_FUZZ_REPLAY_OBJ): src/pmath.c src/pmath.h Makefile
+	mkdir -p $(dir $@)
+	$(FUZZ_CLANG) $(filter-out $(FUZZ_INSTRUMENTATION),$(FUZZ_FLAGS)) -fsanitize=address,undefined $(PMATH_STRICT) -c src/pmath.c -o $@
 
 # ---------------------------------------------------------------- object layer
 # Every test binary used to recompile the engine from source (model.c alone
@@ -617,7 +630,7 @@ CROSS_SRC = $(filter-out $(GPU_SRC),$(filter %.c,$(SRC))) $(INKLING2_SRC) src/qs
 cross-riscv64:
 	@rm -rf .build/cross-$(CROSS_TARGET) && mkdir -p .build/cross-$(CROSS_TARGET)
 	@for f in $(CROSS_SRC); do \
-	  extra=""; [ "$$f" = "src/pmath.c" ] && extra="-DRUNNER_PMATH_STRICT_BODIES -fno-trapping-math"; \
+	  extra=""; [ "$$f" = "src/pmath.c" ] && extra="$(PMATH_STRICT) -fno-trapping-math"; \
 	  $(ZIG) cc -target $(CROSS_TARGET) $(CROSS_CFLAGS) $$extra -I src -c $$f \
 	    -o .build/cross-$(CROSS_TARGET)/$$(basename $$f .c).o || exit 1; done
 	$(ZIG) cc -target $(CROSS_TARGET) -static .build/cross-$(CROSS_TARGET)/*.o \
@@ -5282,10 +5295,8 @@ FUZZ_SRC_train_record   = src/train_record.c src/envelope.c src/ed25519.c $(MLDS
 # whole source set, as the thread-sanitizer gates do
 FUZZ_SRC_session_read   = $(filter-out tests/test_swap_race.c $(GPU_SRC),$(TEST_SWAP_RACE_SRC)) src/gpu_none.c
 
-fuzz-%: tests/fuzz/fuzz_%.c tests/fuzz/fuzz_files.h $(wildcard src/*.c) $(HDR)
-	@mkdir -p $(OBJDIR)
-	$(FUZZ_CLANG) $(FUZZ_FLAGS) $(FUZZ_EXTRA_FLAGS) -fno-fast-math -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES -c src/pmath.c -o $(OBJDIR)/pmath-fuzz.o
-	$(FUZZ_CLANG) $(FUZZ_FLAGS) $(FUZZ_EXTRA_FLAGS) tests/fuzz/fuzz_$*.c $(FUZZ_SRC_$*) $(OBJDIR)/pmath-fuzz.o -o $@ -lm -lpthread $(FUZZ_EXTRA_FLAGS)
+fuzz-%: tests/fuzz/fuzz_%.c tests/fuzz/fuzz_files.h $(PMATH_FUZZ_OBJ) $(wildcard src/*.c) $(HDR)
+	$(FUZZ_CLANG) $(FUZZ_FLAGS) $(FUZZ_EXTRA_FLAGS) tests/fuzz/fuzz_$*.c $(FUZZ_SRC_$*) $(PMATH_FUZZ_OBJ) -o $@ -lm -lpthread $(FUZZ_EXTRA_FLAGS)
 
 # the registered targets, one per line, for a job that shards them itself
 fuzz-targets:
@@ -5477,12 +5488,20 @@ test-makefile-sane:
 	sline=$$($(MAKE) -Bn --no-print-directory T3=1 runner | grep -- ' -c src/qsa_score.c '); \
 	echo "$$sline" | grep -q -- ' -ffp-contract=off' || { echo "FAIL: the T3 build's qsa_score.c lacks -ffp-contract=off"; exit 1; }; \
 	case "$$sline" in *" -ffast-math "*) echo "FAIL: the T3 build's qsa_score.c has -ffast-math"; exit 1;; esac; \
-	pline=$$($(MAKE) -Bn --no-print-directory runner | grep -- ' -c src/pmath.c '); \
-	test -n "$$pline" || { echo "FAIL: pmath.c is not a separate translation unit"; exit 1; }; \
-	echo "$$pline" | grep -q -- ' -fno-fast-math ' || { echo "FAIL: pmath.c lacks -fno-fast-math"; exit 1; }; \
-	echo "$$pline" | grep -q -- ' -ffp-contract=off' || { echo "FAIL: pmath.c lacks -ffp-contract=off"; exit 1; }; \
-	echo "$$pline" | grep -q -- ' -DRUNNER_PMATH_STRICT_BODIES' || { echo "FAIL: pmath.c lacks -DRUNNER_PMATH_STRICT_BODIES"; exit 1; }; \
-	case "$$pline" in *" -ffast-math "*) echo "FAIL: pmath.c still has -ffast-math"; exit 1;; esac; \
+	for tgt in runner debug test-batch-owner-asan test-inkling2-threads-tsan fuzz-gguf_open fuzz-replay-gguf_open; do \
+	  pline=$$($(MAKE) -Bn --no-print-directory $$tgt | grep -- ' -c src/pmath.c '); \
+	  test -n "$$pline" || { echo "FAIL: $$tgt does not compile src/pmath.c as a separate translation unit"; exit 1; }; \
+	  for flag in -fno-fast-math -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES -DRUNNER_PMATH_IMPL; do \
+	    echo "$$pline" | grep -q -- " $$flag" || { echo "FAIL: $$tgt pmath.c lacks $$flag"; exit 1; }; \
+	  done; \
+	  echo "$$pline" | grep -qE -- '(^|[[:space:]])-ffast-math([[:space:]]|$$)' && { echo "FAIL: $$tgt pmath.c still has -ffast-math"; exit 1; } || true; \
+	done; \
+	xline=$$($(MAKE) -Bn --no-print-directory cross-riscv64 | grep -- 'src/pmath.c'); \
+	test -n "$$xline" || { echo "FAIL: cross-riscv64 has no src/pmath.c compile rule"; exit 1; }; \
+	for flag in -fno-fast-math -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES -DRUNNER_PMATH_IMPL; do \
+	  echo "$$xline" | grep -q -- "$$flag" || { echo "FAIL: cross-riscv64 pmath.c lacks $$flag"; exit 1; }; \
+	done; \
+	echo "$$xline" | grep -qE -- '(^|[[:space:]])-ffast-math([[:space:]]|$$)' && { echo "FAIL: cross-riscv64 pmath.c has -ffast-math"; exit 1; } || true; \
 	bline=$$($(MAKE) -Bn --no-print-directory CFLAGS=-O0 runner | grep -- ' src/model.c '); \
 	test -n "$$bline" || { echo "FAIL: release-style build has no model.c compile line"; exit 1; }; \
 	echo "$$bline" | grep -q -- ' $(GPU_BACKEND_DEF) ' || { \
@@ -5671,10 +5690,8 @@ test-decide-race-gpu: $(DECIDE_RACE_GPU_PMATH) test.gguf
 
 # the sources it links, as fuzz-% has them: a replay binary older than a
 # changed src/*.c replayed the old code
-fuzz-replay-%: tests/fuzz/fuzz_%.c tests/fuzz/replay.c tests/fuzz/fuzz_files.h $(wildcard src/*.c) $(HDR)
-	@mkdir -p $(OBJDIR)
-	$(FUZZ_CLANG) $(filter-out $(FUZZ_INSTRUMENTATION),$(FUZZ_FLAGS)) -fsanitize=address,undefined -fno-fast-math -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES -c src/pmath.c -o $(OBJDIR)/pmath-fuzz-replay.o
-	$(FUZZ_CLANG) $(filter-out $(FUZZ_INSTRUMENTATION),$(FUZZ_FLAGS)) -fsanitize=address,undefined tests/fuzz/replay.c tests/fuzz/fuzz_$*.c $(FUZZ_SRC_$*) $(OBJDIR)/pmath-fuzz-replay.o -o $@ -lm -lpthread
+fuzz-replay-%: tests/fuzz/fuzz_%.c tests/fuzz/replay.c tests/fuzz/fuzz_files.h $(PMATH_FUZZ_REPLAY_OBJ) $(wildcard src/*.c) $(HDR)
+	$(FUZZ_CLANG) $(filter-out $(FUZZ_INSTRUMENTATION),$(FUZZ_FLAGS)) -fsanitize=address,undefined tests/fuzz/replay.c tests/fuzz/fuzz_$*.c $(FUZZ_SRC_$*) $(PMATH_FUZZ_REPLAY_OBJ) -o $@ -lm -lpthread
 
 
 # R4.48: the Inkling2Loop fixture harness (tests/test_inkling2_fixture.c). It checks the structure and every piece of

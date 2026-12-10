@@ -1255,14 +1255,51 @@ class PmathOneCopyContract(unittest.TestCase):
 
     def test_makefile_wires_strict_pmath_object_and_gates_into_make_test(self):
         make = (ROOT / "Makefile").read_text(encoding="utf-8")
+        pmath_strict_flags = make.split("PMATH_STRICT_FLAGS =", 1)[1].splitlines()[0]
+        pmath_strict_defs = make.split("PMATH_STRICT_DEFS =", 1)[1].splitlines()[0]
+        pmath_strict = make.split("PMATH_STRICT =", 1)[1].splitlines()[0]
+        pmath_cflags = make.split("PMATH_CFLAGS =", 1)[1].splitlines()[0]
         self.assertIn("PMATH_OBJ = $(OBJDIR)/pmath.o", make)
-        self.assertIn("-fno-fast-math -ffp-contract=off", make.split("PMATH_CFLAGS =", 1)[1].splitlines()[0])
-        self.assertIn("-DRUNNER_PMATH_STRICT_BODIES", make.split("PMATH_CFLAGS =", 1)[1].splitlines()[0])
-        self.assertIn("-DRUNNER_PMATH_IMPL", make.split("PMATH_CFLAGS =", 1)[1].splitlines()[0])
+        self.assertIn("-fno-fast-math -ffp-contract=off", pmath_strict_flags)
+        self.assertIn("-DRUNNER_PMATH_STRICT_BODIES", pmath_strict_defs)
+        self.assertIn("-DRUNNER_PMATH_IMPL", pmath_strict_defs)
+        self.assertIn("$(PMATH_STRICT_FLAGS)", pmath_strict)
+        self.assertIn("$(PMATH_STRICT_DEFS)", pmath_strict)
+        self.assertIn("$(PMATH_STRICT_FLAGS)", pmath_cflags)
+        self.assertIn("$(PMATH_STRICT_DEFS)", pmath_cflags)
         self.assertIn("-DRUNNER_PMATH_STRICT_BODIES", make.split("INKLING2_CFLAGS =", 1)[1].splitlines()[0])
         self.assertIn("test-pmath-one-copy", make)
         self.assertIn("$(TEST_PMATH_GATE)", make)
         self.assertIn("scripts/check-pmath-one-copy.py", make)
+
+    def test_every_pmath_compile_recipe_uses_pmath_strict(self):
+        make = (ROOT / "Makefile").read_text(encoding="utf-8")
+        # Every Makefile recipe compiling src/pmath.c (including cross-riscv64's loop)
+        # must expand $(PMATH_STRICT) or $(PMATH_CFLAGS) rather than hand-copying defines.
+        compile_lines = [
+            (lineno, ln.strip())
+            for lineno, ln in enumerate(make.splitlines(), 1)
+            if ln.startswith("\t")
+            and "src/pmath.c" in ln
+            and ("-c src/pmath.c" in ln or '"$$f" = "src/pmath.c"' in ln)
+            and "grep --" not in ln
+        ]
+        self.assertGreaterEqual(len(compile_lines), 7, f"expected >=7 pmath.c compile recipes, found {compile_lines}")
+        for lineno, ln in compile_lines:
+            self.assertTrue(
+                "$(PMATH_STRICT)" in ln or "$(PMATH_CFLAGS)" in ln,
+                f"Makefile:{lineno} compiles src/pmath.c without $(PMATH_STRICT)/$(PMATH_CFLAGS): {ln}",
+            )
+            self.assertNotIn(
+                "-DRUNNER_PMATH_STRICT_BODIES",
+                ln,
+                f"Makefile:{lineno} hand-copies -DRUNNER_PMATH_STRICT_BODIES instead of $(PMATH_STRICT): {ln}",
+            )
+            self.assertNotIn(
+                "-DRUNNER_PMATH_IMPL",
+                ln,
+                f"Makefile:{lineno} hand-copies -DRUNNER_PMATH_IMPL instead of $(PMATH_STRICT): {ln}",
+            )
 
     def test_pmath_header_refuses_strict_bodies_under_fast_math(self):
         import shutil
