@@ -221,9 +221,17 @@ int main(void) {
         vec_dot_multi(T_NVFP4, row, (const float *const *)cols, nc, n, out);
     }
     const unsigned long fb_nvfp4 = vec_dot_multi_fallbacks() - fb0;
-    CHECK(fb_nvfp4 == 0,
-          "5. vec_dot_multi for NVFP4 takes the per-column fallback for 0 columns over nc=2..%d (got %lu)",
-          VEC_DOT_MULTI_MAX, fb_nvfp4);
+#ifdef RUNNER_CANON_KERNELS
+    // A canon (T3) build compiles vec_dot_multi's per-type kernels out (src/quants.c, the
+    // `#ifndef RUNNER_CANON_KERNELS` switch): every column of every call takes the per-column
+    // vec_dot fallback, 2 + 3 + ... + VEC_DOT_MULTI_MAX of them, and check 4 holds it byte-equal.
+    const unsigned long fb_want = (unsigned long)(VEC_DOT_MULTI_MAX * (VEC_DOT_MULTI_MAX + 1) / 2 - 1);
+#else
+    const unsigned long fb_want = 0;
+#endif
+    CHECK(fb_nvfp4 == fb_want,
+          "5. vec_dot_multi for NVFP4 takes the per-column fallback for %lu columns over nc=2..%d (got %lu)",
+          fb_want, VEC_DOT_MULTI_MAX, fb_nvfp4);
     const long multi_diff = check_multi_widths_and_strides(lens, sizeof lens / sizeof *lens);
     CHECK(multi_diff == 0, "6. vec_dot_multi byte-equal across widths 64..6144, strides, guards and nc=9: %ld differ",
           multi_diff);
