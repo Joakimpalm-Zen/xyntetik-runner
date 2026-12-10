@@ -317,7 +317,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Gemma 4</b>, 6 models: CPU 🟨 3 of 6 · CUDA ✅ · Metal 🟨 2 of 6 · Train 🟨 3 of 6</summary>
+<summary><b>Gemma 4</b>, 6 models: CPU 🟨 3 of 6 · CUDA ✅ · Metal 🟨 2 of 6 · Train 🟨 4 of 6</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
@@ -332,7 +332,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 <tr><td colspan="5"><b>Gemma 4 E2B</b>, text path only</td></tr>
 <tr><td><a href="#gemma-4-e2b-it-q4_k_m-q4_0-mix"><code>gemma-4-E2B-it-Q4_K_M-Q4_0-mix.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td></tr>
 <tr><td colspan="5"><b>Nemotron 3.5 Bolt E4B</b>, text path only</td></tr>
-<tr><td><a href="#nemotron-3.5-bolt-e4b-q4_k_m"><code>Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td>no: recycled KV rows (RUNNER_KV_RING)</td></tr>
+<tr><td><a href="#nemotron-3.5-bolt-e4b-q4_k_m"><code>Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.24.0<br>2026-12-10</td><td nowrap>✅ 1.24.0<br>2026-12-10</td><td nowrap>✅ 1.24.0<br>2026-12-10</td><td nowrap>✅ 1.24.0<br>2026-12-10</td></tr>
 </tbody>
 </table>
 </details>
@@ -1220,24 +1220,24 @@ Text path only: the smoke-test file from the quickstart; it fails the fidelity b
 
 Text path only: NVIDIA's post-train of Gemma-4-E4B-it in the publisher's own Q4_K_M, admitted on the owner's request to run on the Metal laptop; it loads, tokenizes as the publisher's tokenizer.json does and answers through its chat template, and no fidelity measurement against its BF16 parent has been made.
 
-- **File:** `Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf` (sha256 `c8af2b8aea10a690a1d9491db744a9446660173cb38fc489612b556615a69612`, 6,180,446,208 bytes, from [nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) at revision `1db54d5b1253`).
-- **Upstream checkpoint:** nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16 at revision `49843eed8db1`.
+- **File:** `Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf` (sha256 `813360d24b7a366bd376f6ad479d4064d33c00568a9ca69eee514832f31f6514`, 6,180,446,624 bytes, from [nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) at revision `f42033d1f1cb`).
+- **Upstream checkpoint:** nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16 at revision `45cdd367821c`.
 - **Quantization:** Q4_K_M (publisher).
 - **Licence:** `openmdw-1.1`, as the nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16 model card states it.
 - **Features claimed:** text. A feature not listed is not claimed.
-- **Numerical anchor (a publisher float32 comparison is feasible and owed):** Family: gemma-4-E2B bf16 against Google's float32 reference (1.5.0 golden pass). This file: load, publisher tokenizer agreement (0 of 721 corpus strings differ) and a chat answer at temperature 0 on the Metal laptop and on the Windows CUDA host (CUDA, and CPU with the GPU off); the smoke reply is byte-identical across the Metal, CUDA and CPU cells (one output sha256), and the CPU-vs-CUDA check agreed on 9 of 9 prompts. A 20-step LoRA smoke with --train-gpu wrote an adapter that changes the answer. No fidelity or cross-engine number.
+- **Numerical anchor (a publisher float32 comparison is feasible and owed):** Family: gemma-4-E2B bf16 against Google's float32 reference (1.5.0 golden pass). This file (the publisher's replacement of 2026-12-04): publisher tokenizer agreement (0 of 721 corpus strings differ, against the BF16 repository at 45cdd367) and the smoke's chat answer at temperature 0 on each recorded cell, byte-identical across them (one output sha256); the CPU-vs-CUDA check agreed on 9 of 9 prompts, re-made on this file on 2026-12-10 on the linux-x86_64-cuda class (eager routing). No fidelity or cross-engine number.
 - **Context tested:** 4096.
-- **Known limitations:** No vision: the publisher's mmproj is not part of this repository and would not be loaded. 6.18 GB of weights page from disk on an 8 GB machine with other applications open; the validation run recorded that state.
+- **Known limitations:** No vision: the row is the text path only; the repository's vision projector (mmproj) is not read. Runner renders this model with its built-in Gemma 4 template; the publisher's template differs from it for an assistant turn that has both text and a tool call (text before the call, the turn left open after the tool's response), so such histories are rendered Google's way. 6.18 GB of weights page from disk on an 8 GB machine with other applications open; the validation run recorded that state.
 - **Still missing:** Fidelity against the BF16 parent (nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16); the repository's DFlash drafter file (Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf), which Runner has no path for.
 - **Evidence:** [docs/compat-reports/1.7.0-2026-10-28-macos-arm64-nemotron-3.5-bolt-e4b-q4_k_m.json](compat-reports/1.7.0-2026-10-28-macos-arm64-nemotron-3.5-bolt-e4b-q4_k_m.json), [docs/compat-reports/1.7.0-2026-10-29-windows-x86_64-nemotron-3.5-bolt-e4b-q4_k_m.json](compat-reports/1.7.0-2026-10-29-windows-x86_64-nemotron-3.5-bolt-e4b-q4_k_m.json), [docs/compat-reports/train-smoke-1.7.0-2026-10-29-windows-x86_64-nemotron-3.5-bolt-e4b.md](compat-reports/train-smoke-1.7.0-2026-10-29-windows-x86_64-nemotron-3.5-bolt-e4b.md), [tests/compatibility/coverage.json](../tests/compatibility/coverage.json).
-- **Validation run:** on macos-arm64-metal, metal backend; last run 1.22.0 on 2026-11-26.
-- **CPU:** ✅ v1.22.0 2026-11-26 on windows-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `0ae60d3e43338350`, [pin](../tests/compatibility/tier-smoke/nemotron-3.5-bolt-e4b-q4_k_m.windows-x86_64-cuda.cpu.txt)
-- **CUDA:** ✅ v1.22.0 2026-11-26 on windows-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `0ae60d3e43338350`, [pin](../tests/compatibility/tier-smoke/nemotron-3.5-bolt-e4b-q4_k_m.windows-x86_64-cuda.cuda.txt)
-- **Metal:** ✅ v1.22.0 2026-11-26 on macos-arm64-metal at commit `a616bb8ecbea`, output sha256 `0ae60d3e43338350`, [pin](../tests/compatibility/tier-smoke/nemotron-3.5-bolt-e4b-q4_k_m.macos-arm64-metal.metal.txt)
+- **Validation run:** on macos-arm64-metal, metal backend; last run 1.24.0 on 2026-12-10.
+- **CPU:** ✅ v1.24.0 2026-12-10 on windows-x86_64-cuda at commit `3dfd32223a2a`, output sha256 `0ae60d3e43338350`, [pin](../tests/compatibility/tier-smoke/nemotron-3.5-bolt-e4b-q4_k_m.windows-x86_64-cuda.cpu.txt)
+- **CUDA:** ✅ v1.24.0 2026-12-10 on windows-x86_64-cuda at commit `3dfd32223a2a`, output sha256 `0ae60d3e43338350`, [pin](../tests/compatibility/tier-smoke/nemotron-3.5-bolt-e4b-q4_k_m.windows-x86_64-cuda.cuda.txt)
+- **Metal:** ✅ v1.24.0 2026-12-10 on macos-arm64-metal at commit `3dfd32223a2a`, output sha256 `0ae60d3e43338350`, [pin](../tests/compatibility/tier-smoke/nemotron-3.5-bolt-e4b-q4_k_m.macos-arm64-metal.metal.txt)
 - **8 GB laptop fit (Metal, 2026-10-29, runner 1.7.0 at commit `0800f47350d5`):** one resident server at `-c 4096 -b 32 --kv q8 --mlock` on an 8 GB Apple Silicon laptop wires 3.19 GB of weights while the 2.99 GB row-gathered table stays pageable; a 262-token prompt answers in 4.0-5.1 s to the first token and decodes 128 tokens at 8.5-9.0 tok/s; the first response after 8 minutes idle took 4.7 s with `--mlock` and 24.9 s without it (the weights were evicted while idle); the laptop swaps other applications to hold the weights, and the sliding-window KV ring (`RUNNER_KV_RING=1`) saved 77 MB of cache without changing these figures; it then cost the prefix cache, which since R5.5 resumes from what the ring holds (`--kv-ring`).
 - **8 GB laptop prefill (Metal, 2026-11-03, the R3.6.3.2 wide tile):** a 16K-token prefill of this file does not fit the 8 GB laptop without swap (five attempts, each stopped as other memory began to page out, the sliding-window KV ring on or off). An 8K prefill (7,902 tokens) takes 117 to 123 s of GPU time, 56.5 tok/s, against 274 s before the tile took the 512-wide global layers; a 4K prefill (3,902 tokens) reads 50.3 tok/s against 35.1.
-- **LoRA training:** no: recycled KV rows (RUNNER_KV_RING) (runner 1.22.0, 2026-11-26).
-- **LoRA adapter serving:** supported (runner 1.22.0, 2026-11-26).
+- **LoRA training:** supported (runner 1.24.0, 2026-12-10).
+- **LoRA adapter serving:** supported (runner 1.24.0, 2026-12-10).
 
 ### gpt-oss
 
@@ -3335,5 +3335,6 @@ The record from when tiers applied (retired 2026-11-07), oldest first. Last vali
 | 2026-12-09 | [Inkling 2 Mini (Thinking Machines Lab), `Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf`](#inkling-2-mini-selective-q6_k-expnvfp4-mix) | Tier 1, actively validated | Owner decision 2026-12-08: in the Tier 1 roster for the next release. The pass that admits it: the linux-x86_64-cuda CPU and CUDA tier-smoke cells recorded at 1.24.0 on 2026-12-09. | none recorded |
 | 2026-12-09 | [Inkling 2 Mini (Thinking Machines Lab), `Inkling-2-Mini-selective-q6_k-expiq3_xxs-mix.gguf`](#inkling-2-mini-selective-q6_k-expiq3_xxs-mix) | Tier 1, actively validated | Owner decision 2026-12-08: in the Tier 1 roster for the next release. The pass that admits it: the linux-x86_64-cuda CPU and CUDA tier-smoke cells recorded at 1.24.0 on 2026-12-09. | none recorded |
 | 2026-12-09 | [OLMo 3 7B Think, `Olmo-3-7B-Think-Q8_0.gguf`](#olmo-3-7b-think-q8_0) | Tier 1, actively validated | Owner decision 2026-12-08: in the Tier 1 roster for the next release. The pass that admits it: the linux-x86_64-cuda CPU and CUDA tier-smoke cells recorded at 1.24.0 on 2026-12-09. | none recorded |
+| 2026-12-10 | [Nemotron 3.5 Bolt E4B, `Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf`](#nemotron-3.5-bolt-e4b-q4_k_m) | Tier 1, actively validated | Re-pinned: on 2026-12-04 the publisher replaced the file and the repository's history, and the BF16 repository's. Revision 1db54d5b (sha256 c8af2b8aea10a690, 6,180,446,208 bytes) is no longer served; the row pins revision f42033d1 (sha256 813360d24b7a366b, 6,180,446,624 bytes), whose 720 tensors are byte-identical to the earlier file's and whose chat template carries the publisher's fix for tool-call turns. Runner renders this model with its built-in Gemma 4 template, so what it sends the model is unchanged. The earlier file's cells (windows-x86_64-cuda cpu (1.22.0, 2026-11-26), windows-x86_64-cuda cuda (1.22.0, 2026-11-26), macos-arm64-metal metal (1.22.0, 2026-11-26); output sha256 0ae60d3e43338350) are its history; every cell is recorded again for this file. | 1.24.0 |
 
 <!-- model-tiers:rows:end -->

@@ -377,7 +377,7 @@
       "architecture": "gemma4",
       "upstream": {
         "checkpoint": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
-        "revision": "49843eed8db1f1c616c47af75cfd36e07aec0667"
+        "revision": "45cdd367821cb229f1484dfa665954f738f710dc"
       },
       "licence": {
         "id": "openmdw-1.1",
@@ -387,9 +387,9 @@
         {
           "name": "Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf",
           "repo": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB",
-          "revision": "1db54d5b12533ff1bcaa8e42cf4c667988a1f1be",
-          "sha256": "c8af2b8aea10a690a1d9491db744a9446660173cb38fc489612b556615a69612",
-          "bytes": 6180446208,
+          "revision": "f42033d1f1cbbb6c01610ee05d33644e7a611f49",
+          "sha256": "813360d24b7a366bd376f6ad479d4064d33c00568a9ca69eee514832f31f6514",
+          "bytes": 6180446624,
           "resident_bytes": 3189013217
         }
       ],
@@ -400,9 +400,9 @@
           "text"
         ],
         "fp32_reference": "owed",
-        "anchor": "Family: gemma-4-E2B bf16 against Google's float32 reference (1.5.0 golden pass). This file: load, publisher tokenizer agreement (0 of 721 corpus strings differ) and a chat answer at temperature 0 on the Metal laptop and on the Windows CUDA host (CUDA, and CPU with the GPU off); the smoke reply is byte-identical across the Metal, CUDA and CPU cells (one output sha256), and the CPU-vs-CUDA check agreed on 9 of 9 prompts. A 20-step LoRA smoke with --train-gpu wrote an adapter that changes the answer. No fidelity or cross-engine number.",
+        "anchor": "Family: gemma-4-E2B bf16 against Google's float32 reference (1.5.0 golden pass). This file (the publisher's replacement of 2026-12-04): publisher tokenizer agreement (0 of 721 corpus strings differ, against the BF16 repository at 45cdd367) and the smoke's chat answer at temperature 0 on each recorded cell, byte-identical across them (one output sha256); the CPU-vs-CUDA check agreed on 9 of 9 prompts, re-made on this file on 2026-12-10 on the linux-x86_64-cuda class (eager routing). No fidelity or cross-engine number.",
         "context": 4096,
-        "limitations": "No vision: the publisher's mmproj is not part of this repository and would not be loaded. 6.18 GB of weights page from disk on an 8 GB machine with other applications open; the validation run recorded that state.",
+        "limitations": "No vision: the row is the text path only; the repository's vision projector (mmproj) is not read. Runner renders this model with its built-in Gemma 4 template; the publisher's template differs from it for an assistant turn that has both text and a tool call (text before the call, the turn left open after the tool's response), so such histories are rendered Google's way. 6.18 GB of weights page from disk on an 8 GB machine with other applications open; the validation run recorded that state.",
         "evidence": [
           "docs/compat-reports/1.7.0-2026-10-28-macos-arm64-nemotron-3.5-bolt-e4b-q4_k_m.json",
           "docs/compat-reports/1.7.0-2026-10-29-windows-x86_64-nemotron-3.5-bolt-e4b-q4_k_m.json",
@@ -418,13 +418,13 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.22.0",
-          "date": "2026-11-26",
+          "runner_version": "1.24.0",
+          "date": "2026-12-10",
           "device_class": "windows-x86_64-cuda",
           "result": "pass",
-          "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
+          "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
           "caps": {
-            "version": "1.22.0",
+            "version": "1.24.0",
             "os": "windows",
             "arch": "x86_64",
             "cpu_cores": 16,
@@ -435,21 +435,21 @@
           "ran": "runner -m Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/nemotron-3.5-bolt-e4b-q4_k_m.windows-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "5596516495b652cf321d7dfc7f172c1618f06b2d7ee6c69bc4aada6e7dfcfb6b",
+            "binary_sha256": "02cead8e0c0e843bca5f0a6e27b23d712cb40c51d9a1a4bd372ec6ae60bbe5bb",
             "compiler": "16.2.0",
-            "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
+            "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
             "dirty": false
           }
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.22.0",
-          "date": "2026-11-26",
+          "runner_version": "1.24.0",
+          "date": "2026-12-10",
           "device_class": "windows-x86_64-cuda",
           "result": "pass",
-          "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
+          "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
           "caps": {
-            "version": "1.22.0",
+            "version": "1.24.0",
             "os": "windows",
             "arch": "x86_64",
             "cpu_cores": 16,
@@ -460,21 +460,21 @@
           "ran": "runner -m Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/nemotron-3.5-bolt-e4b-q4_k_m.windows-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "5596516495b652cf321d7dfc7f172c1618f06b2d7ee6c69bc4aada6e7dfcfb6b",
+            "binary_sha256": "02cead8e0c0e843bca5f0a6e27b23d712cb40c51d9a1a4bd372ec6ae60bbe5bb",
             "compiler": "16.2.0",
-            "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
+            "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
             "dirty": false
           }
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.22.0",
-          "date": "2026-11-26",
+          "runner_version": "1.24.0",
+          "date": "2026-12-10",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
+          "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
           "caps": {
-            "version": "1.22.0",
+            "version": "1.24.0",
             "os": "macos",
             "arch": "arm64",
             "cpu_cores": 8,
@@ -485,24 +485,24 @@
           "ran": "runner -m Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/nemotron-3.5-bolt-e4b-q4_k_m.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "fa9181654d43ef0ee2123ae0e782f7220eb302769a5e6773877964eb5de98cef",
+            "binary_sha256": "b233129d72b2344587996035f37f5d94c79b2354b6943782d217ded38eca835c",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.1.1.101)",
-            "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
+            "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
             "dirty": false
           }
         }
       },
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "recycled KV rows (RUNNER_KV_RING)"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.22.0",
-        "date": "2026-11-26"
+        "runner_version": "1.24.0",
+        "date": "2026-12-10"
       },
       "transitions": [
         {
@@ -516,6 +516,12 @@
           "effective": "2026-10-29",
           "reason": "Owner decision 2026-10-29: promoted to Tier 1 for active validation (the publisher's file; the 2026-10-27 pull rule yields to the owner's call). The admitting Metal, CUDA and CPU cells and the train smoke stand as the record; the BF16-parent fidelity measurement is still owed.",
           "last_validated_release": "1.7.0"
+        },
+        {
+          "tier": "tier1",
+          "effective": "2026-12-10",
+          "reason": "Re-pinned: on 2026-12-04 the publisher replaced the file and the repository's history, and the BF16 repository's. Revision 1db54d5b (sha256 c8af2b8aea10a690, 6,180,446,208 bytes) is no longer served; the row pins revision f42033d1 (sha256 813360d24b7a366b, 6,180,446,624 bytes), whose 720 tensors are byte-identical to the earlier file's and whose chat template carries the publisher's fix for tool-call turns. Runner renders this model with its built-in Gemma 4 template, so what it sends the model is unchanged. The earlier file's cells (windows-x86_64-cuda cpu (1.22.0, 2026-11-26), windows-x86_64-cuda cuda (1.22.0, 2026-11-26), macos-arm64-metal metal (1.22.0, 2026-11-26); output sha256 0ae60d3e43338350) are its history; every cell is recorded again for this file.",
+          "last_validated_release": "1.24.0"
         }
       ],
       "measurements": [
