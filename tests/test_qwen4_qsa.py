@@ -9,7 +9,7 @@ RUNNER_QSA_REPLAY:
   - a run's own selection replayed gives the same bytes and counts every imposed selection, none differing;
   - one changed group changes that row's output only, is counted, and is written by RUNNER_REPLAY_DIFFS;
   - the chunked score and the wide route select what the solo score selects;
-  - the context past top_k is the CPU route's: refused where a GPU route is possible, admitted with --gpu off;
+  - the context past top_k is admitted on CUDA as on CPU (R22.13 PR 3d); a Metal build declines qwen4exp and runs on CPU;
   - the toy's geometry is not a checked one, so every route needs the developer switch, and says why;
   - counted as checked (RUNNER_TEST_QWEN4_CHECKED_TOY=1), it loads on the CPU route unasked, through the load path;
   - session images refuse a model whose index lives beside its KV rows;
@@ -189,16 +189,12 @@ def test_wide_route_needs_the_chunked_host_score(runner_bin, sparse):
     assert rc != 0 and "RUNNER_SCORE_ROWS" in err
 
 
-def test_context_past_top_k_is_the_cpu_routes(runner_bin, sparse):
-    # where a device route is possible (the seam stands in for a device; the switch opens that route) and the
-    # backend takes the model, the context is held to top_k; a Metal build declines qwen4exp, so its load runs on
-    # the CPU at the CPU's cap with no --gpu off
-    rc, _, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "64",
+def test_context_past_top_k_is_admitted_on_cuda_and_cpu(runner_bin, sparse):
+    # CUDA runs QSA on the device past top_k (R22.13 PR 3d), so with the developer switch it admits contexts past
+    # top_k without holding to top_k; a Metal build declines qwen4exp and runs on the CPU at the same cap
+    rc, _, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "64", **NO_DEVICE,
                      RUNNER_TEST_QWEN4_DEVICE_ROUTE=1, RUNNER_ALLOW_UNVERIFIED_QWEN4=1)
-    if BACKEND_TAKES_QWEN4:
-        assert rc != 0 and "--gpu off admits more" in err, err[-400:]
-    else:
-        assert rc == 0 and "--gpu off admits more" not in err, err[-400:]
+    assert rc == 0 and "--gpu off admits more" not in err, err[-400:]
     rc, _, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "64", "--gpu", "off")
     assert rc == 0, err[-400:]
 
@@ -223,16 +219,11 @@ def test_a_backend_that_declines_the_model_leaves_the_cpu_cap(runner_bin, sparse
 
 @pytest.mark.skipif(not BACKEND_TAKES_QWEN4, reason="a Metal build declines qwen4exp: no device start to fail")
 def test_a_device_start_that_fails_leaves_the_cpu_cap(runner_bin, sparse):
-    """R22.11 PR 3a: the backend takes the model, so the context is held for the device route, and then the
-    device does not start (the seam stands in for a device, and none is visible). The CPU run that follows
-    decides its context again as a --gpu off load does: the CPU's cap, not the device's hold of top_k (8 tokens
-    on this toy), so a prompt longer than the hold runs."""
-    # NO_DEVICE, not an empty CUDA_VISIBLE_DEVICES: on Windows the empty form left the card visible, the device
-    # started, the context stayed at the device's hold and this prompt was refused (R6.152.8.1)
+    """When the device does not start (the seam stands in for a device, and none is visible), the CPU fallback
+    still runs a prompt longer than top_k (8 tokens on this toy)."""
     rc, out, err = run(runner_bin, sparse, "-p", TEXT, "-n", "2", **NO_DEVICE,
                        RUNNER_TEST_QWEN4_DEVICE_ROUTE=1, RUNNER_ALLOW_UNVERIFIED_QWEN4=1)
     assert rc == 0 and out, err[-600:]
-    assert err.count("the device did not start; the context is decided again for the CPU route") == 1, err[-600:]
 
 
 def test_a_checked_geometry_loads_on_the_cpu_route_unasked(runner_bin, sparse):
@@ -429,3 +420,51 @@ def test_cuda_fallback_decode_restores_nonzero_ple4_conv_history(runner_bin, tmp
     assert rc == 0 and "continuing on CPU" in err, err[-600:]
     assert fb2_g == cpu_g, f"decode-step fallback diverged:\n  fb2={fb2_g!r}\n  cpu={cpu_g!r}"
 
+
+def test_cuda_qsa_matches_cpu_with_replay_and_trace(runner_bin, sparse, tmp_path):
+    """R22.13 PR 3d: on a CUDA host, QSA runs past top_k on the device with trace, replay, diffs and MTP."""
+    if not _cuda_visible(runner_bin):
+        pytest.skip("needs a CUDA device")
+    cpu_tr = tmp_path / "cpu-tr"
+    gpu_tr = tmp_path / "gpu-tr"
+    cpu_out, _ = score(runner_bin, sparse, "--kv", "f32", RUNNER_QSA_TRACE=cpu_tr)
+    rc, out, err = run(runner_bin, sparse, "--score", "-p", TEXT, "--gpu", "auto", "--kv", "f32",
+                       "-c", "256", RUNNER_QSA_TRACE=gpu_tr)
+    assert rc == 0 and "gpu: CUDA" in err, err[-600:]
+    gpu_own = json.loads(out)
+    # replay CPU's selections onto CUDA and compare logprobs
+    rc, out, err = run(runner_bin, sparse, "--score", "-p", TEXT, "--gpu", "auto", "--kv", "f32",
+                       "-c", "256", RUNNER_QSA_REPLAY=cpu_tr)
+    assert rc == 0 and "gpu: CUDA" in err and "qsa-replay:" in err, err[-600:]
+    gpu_rep = json.loads(out)
+    assert gpu_rep["tokens"] == cpu_out["tokens"]
+    max_dlp = max(abs(a - b) for a, b in zip(gpu_rep["logprobs"], cpu_out["logprobs"]))
+    assert max_dlp < 1e-4, f"CUDA QSA under CPU replay diverged: max |dlp| = {max_dlp}"
+    # flip one group on a sparse row and check RUNNER_REPLAY_DIFFS + single-row impact
+    n = len(gpu_own["tokens"])
+    pos = n - 1
+    assert (pos + 1) // 4 > GB
+    alt = tmp_path / "alt"
+    alt.mkdir()
+    buf = bytearray((gpu_tr / "groups-03.i32").read_bytes())
+    old = list(struct.unpack_from(f"<{GB}i", buf, pos * GB * 4))
+    other = next(g for g in range((pos + 1) // 4) if g not in old)
+    struct.pack_into(f"<{GB}i", buf, pos * GB * 4, old[0], other)
+    (alt / "groups-03.i32").write_bytes(buf)
+    diffs = tmp_path / "diffs.jsonl"
+    rc, out, err = run(runner_bin, sparse, "--score", "-p", TEXT, "--gpu", "auto", "--kv", "f32",
+                       "-c", "256", RUNNER_QSA_REPLAY=alt, RUNNER_REPLAY_DIFFS=diffs)
+    assert rc == 0 and "1 of them differed (1 groups swapped)" in err, err[-600:]
+    changed = json.loads(out)
+    assert changed["logprobs"][:pos - 1] == gpu_own["logprobs"][:pos - 1]
+    assert changed["logprobs"][pos - 1] != gpu_own["logprobs"][pos - 1]
+    lines = [json.loads(l) for l in diffs.read_text().splitlines() if l.strip()]
+    assert len(lines) == 1 and lines[0]["kind"] == "groups" and lines[0]["pos"] == pos and lines[0]["layer"] == 3
+    # greedy generation + MTP on CUDA match each other past top_k
+    mtp_model = make(tmp_path / "q4mtp-cuda.gguf", QWEN4EXP_TEST_MTP="1")
+    gargs = ("-p", TEXT[:60], "-n", "24", "--temp", "0", "--gpu", "auto", "--kv", "f32", "-c", "160")
+    rc, greedy, err = run(runner_bin, mtp_model, *gargs)
+    assert rc == 0 and "gpu: CUDA" in err, err[-600:]
+    rc, spec, err = run(runner_bin, mtp_model, *gargs, "--mtp")
+    assert rc == 0 and "gpu: CUDA" in err, err[-600:]
+    assert spec == greedy

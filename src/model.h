@@ -1743,10 +1743,22 @@ bool   model_forward_errored(const model_t *m);
 bool model_has_recurrent(const model_t *m);
 // R4.48.57: whether --resume could load this model's session image (model.c); ENGINE_STATE_UNRESUMABLE says why not
 bool model_state_resumable(const model_t *m);
-// R22.11: whether the CPU route keeps a sparse-attention index (QSA) beside
+// R22.11: whether the route keeps a sparse-attention index (QSA) beside
 // the KV rows. Session images and the prefix cache copy KV rows only, so
 // both refuse such a model rather than restore rows without their index.
 bool model_qsa_state_live(const model_t *m);
+// R22.13 PR 3d: shared QSA replay and trace helpers used by both the CPU and
+// CUDA attention paths so RUNNER_QSA_REPLAY, RUNNER_REPLAY_DIFFS and
+// RUNNER_QSA_TRACE keep one implementation and one counter set.
+bool model_qsa_replay_on(void);
+bool model_qsa_trace_on(void);
+void model_qsa_trace_key(int l, int g, const float *k, int D);
+void model_qsa_replay_and_trace(const model_t *m, int l, int pos, int n,
+                                bool live, int keep_stride, int sc_stride,
+                                const uint8_t *masked, uint8_t *keep,
+                                const float *sc, const float *gap,
+                                const float *cut, const float *q,
+                                bool *any_imposed);
 // R4.48.41: how many of a model's expert stacks run on the host, and in *total how many it has, as its backend counts
 // them. -1 when the backend does not count them; the caller's generic rule (m->gpu) then applies.
 int model_experts_on_host(const model_t *m, int *total);
@@ -1975,6 +1987,8 @@ typedef enum {
     MGB_MOE_GATH, MGB_MOE_DOUT, MGB_MOE_GIDX, MGB_MOE_GW, MGB_MOE_HOT_SEL,
     MGB_REPLAY_TAB, MGB_REPLAY_CNT, MGB_MOE_GPOS, MGB_MOE_GSEL, MGB_MOE_SLOTS,
     MGB_MOE_LQ, MGB_MOE_LSC, MGB_MOE_LFLAG, MGB_MOE_LSEL0, MGB_G_SCR,
+    MGB_QSA_KRAW, MGB_QSA_KGRP, MGB_QSA_Q, MGB_QSA_K, MGB_QSA_SC, MGB_QSA_KEEP,
+    MGB_QSA_CG, MGB_QSA_CUT, MGB_QSA_GAP, MGB_QSA_MASKED, MGB_QSA_FAULT,
     // the gate batch (gpu_batch_create), once per batch of slots
     MGB_BATCH_LOGITS, MGB_BATCH_POS, MGB_BATCH_KCP, MGB_BATCH_VCP,
     MGB_COUNT
@@ -2010,6 +2024,8 @@ typedef struct {
     // sparse MoE: experts, picks a token (clamped), and the routes taken
     uint64_t n_expert, moe_used; bool moe_hot, replay; uint64_t replay_cells;
     bool twin, limb;
+    // Qwen4 sparse attention (QSA): offloaded QSA layers, indexer geometry, and group count
+    uint64_t qsa_dev_slots, qsa_dim, qsa_heads, qsa_groups;
 } model_gpu_inst_shape;
 // The rows, in allocation order, into out[MGB_COUNT]; returns how many.
 int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out);

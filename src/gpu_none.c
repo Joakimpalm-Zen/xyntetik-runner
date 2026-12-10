@@ -150,6 +150,7 @@ bool gpu_moe_route_caps(int *max_experts, int *max_used) {
     return false;
 }
 bool gpu_qwen35_ok(void) { return false; }
+bool gpu_qsa_ok(void) { return false; }
 
 bool gpu_eseries_ok(void) {
     return false;

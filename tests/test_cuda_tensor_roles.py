@@ -26,8 +26,6 @@ HOST_SIDE = {
     "ple4_conv1d": "the n-gram PLE block runs on the host (fwd_tile, ple4)",
     "ffn_latent_down": "LatentMoE runs on the host: CUDA refuses a latent model by name (cuda_admit)",
     "ffn_latent_up": "LatentMoE runs on the host: CUDA refuses a latent model by name (cuda_admit)",
-    "idx_wq": "Qwen4's sparse-attention indexer runs on the CPU route only; the device route holds the context to top_k",
-    "idx_wk": "Qwen4's sparse-attention indexer runs on the CPU route only; the device route holds the context to top_k",
 }
 
 

@@ -1224,8 +1224,9 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, int gpu_mode, mode
                                 out->route_why, sizeof out->route_why);
     }
     out->n_ctx = n_ctx_want > 0 ? n_ctx_want : model_ctx_default(geo.n_ctx_train);
-    // the load's own rule (runtime_context): QSA runs past top_k on the CPU route only
-    bool fit_dev = geo.qsa && qsa_device_route_possible(gpu_mode, geo.device_admits);
+    // the load's own rule (runtime_context): QSA holds the context to top_k
+    // only on a device backend without a QSA path
+    bool fit_dev = geo.qsa && qsa_device_route_possible(gpu_mode, geo.device_admits) && !gpu_qsa_ok();
     int fit_cap = fit_dev ? geo.qsa_budget : geo.ctx_cap;
     int fit_qsa = !geo.qsa ? 0 : fit_dev ? -1 : 1;
     if (!model_ctx_admit(fit_cap, out->arch, n_ctx_want, &out->n_ctx,
@@ -1419,6 +1420,8 @@ static const char *const MGB_NAMES[MGB_COUNT] = {
     "moe_gath", "moe_dout", "moe_gidx", "moe_gw", "moe_hot_sel",
     "replay_tab", "replay_cnt", "moe_gpos", "moe_gsel", "moe_slots",
     "moe_lq", "moe_lsc", "moe_lflag", "moe_lsel0", "g_scr",
+    "qsa_kraw", "qsa_kgrp", "qsa_q", "qsa_k", "qsa_sc", "qsa_keep",
+    "qsa_cg", "qsa_cut", "qsa_gap", "qsa_masked", "qsa_fault",
     "batch_logits", "batch_pos", "batch_kcp", "batch_vcp",
 };
 
@@ -1508,6 +1511,19 @@ int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out) {
         }
     }
     ROW(MGB_POS_DEV, I * ((W + S->att_cols - 1) / S->att_cols));
+    if (S->qsa_dev_slots > 0) {
+        ROW(MGB_QSA_KRAW,   F * S->qsa_dev_slots * S->n_ctx * S->qsa_dim);
+        ROW(MGB_QSA_KGRP,   F * S->qsa_dev_slots * S->qsa_groups * S->qsa_dim);
+        ROW(MGB_QSA_Q,      F * W * S->qsa_heads * S->qsa_dim);
+        ROW(MGB_QSA_K,      F * W * S->qsa_dim);
+        ROW(MGB_QSA_SC,     F * S->att_cols * S->qsa_groups);
+        ROW(MGB_QSA_KEEP,   S->att_cols * S->qsa_groups);
+        ROW(MGB_QSA_CG,     I * S->att_cols);
+        ROW(MGB_QSA_CUT,    F * S->att_cols);
+        ROW(MGB_QSA_GAP,    F * S->att_cols);
+        ROW(MGB_QSA_MASKED, I * S->att_cols);
+        ROW(MGB_QSA_FAULT,  I * S->att_cols);
+    }
     // the recurrent state and scratch (cuda_alloc_recurrent)
     if (S->qwen35) {
         const uint64_t hist = S->q35_hist ? S->q35_hist : 1;
@@ -7460,8 +7476,8 @@ static bool runtime_context(model_t *m, const model_params *p) {
     if (n_ctx <= 0) n_ctx = model_ctx_default(m->n_ctx_train);
     char why[256];
     int chosen = n_ctx;
-    // QSA has no device path yet: with a GPU route possible, top_k holds
-    bool dev = m->qsa && qsa_device_route_for(m, p->gpu_mode);
+    // With a GPU route possible whose backend has no QSA path yet, top_k holds
+    bool dev = m->qsa && qsa_device_route_for(m, p->gpu_mode) && !gpu_qsa_ok();
     m->qsa_device_held = dev;   // model_alloc_runtime decides again if the device then does not start
     int cap = dev ? m->qsa_budget : m->ctx_cap;
     int qsa_cpu = !m->qsa ? 0 : dev ? -1 : 1;
@@ -17990,6 +18006,113 @@ static void qsa_select_rows(void *ctx, int b0, int b1) {
     }
 }
 
+bool model_qsa_replay_on(void) { return qsa_replay_on(); }
+bool model_qsa_trace_on(void) { return qsa_trace_on(); }
+void model_qsa_trace_key(int l, int g, const float *k, int D) { qsa_trace_key(l, g, k, D); }
+
+void model_qsa_replay_and_trace(const model_t *m, int l, int pos, int n,
+                                bool live, int keep_stride, int sc_stride,
+                                const uint8_t *masked, uint8_t *keep_base,
+                                const float *sc_base, const float *gap,
+                                const float *cut_in, const float *q_base,
+                                bool *any_imposed) {
+    const int R = m->qsa_ratio, gb = m->qsa_budget / R;
+    // the replay pins the trunk's layers to a reference's traces; the publisher ships no MTP forward, so there is
+    // no reference for the head's block, and its selection is always its own (R22.15)
+    const bool replay = live && l < m->n_layer && qsa_replay_on();
+    const bool trace = qsa_trace_on();
+    if (any_imposed) *any_imposed = false;
+    if (!replay && !trace) return;
+    int32_t *ids = malloc(sizeof(int32_t) * (size_t)gb);
+    float *work = keep_stride > 0 ? malloc(sizeof(float) * (size_t)keep_stride) : NULL;
+    if (!ids || (keep_stride > 0 && !work)) {
+        fprintf(stderr, "error: out of memory in the QSA trace\n");
+        exit(1);
+    }
+    const size_t qdim = (size_t)m->qwen4_index_heads * (size_t)m->qwen4_index_dim;
+    for (int b = 0; b < n; b++) {
+        int p = pos + b, cg = (p + 1) / R;
+        bool sparse = live && masked && masked[b];
+        uint8_t *keep = sparse ? keep_base + (size_t)b * (size_t)keep_stride : NULL;
+        const float *sc = sparse && sc_base ? sc_base + (size_t)b * (size_t)sc_stride : NULL;
+        if (sparse && replay) {
+            if (qsa_replay_row(l, p, gb, ids)) {
+                int same = 0;
+                for (int k = 0; k < gb; k++) {
+                    if (ids[k] < 0 || ids[k] >= cg) {
+                        fprintf(stderr, "error: RUNNER_QSA_REPLAY: layer %d position %d holds "
+                                "group %d, outside this row's %d complete groups; the replay "
+                                "is of another sequence\n", l, p, (int)ids[k], cg);
+                        exit(1);
+                    }
+                    same += keep[ids[k]];
+                }
+                FILE *df = same != gb ? replay_diffs_file() : NULL;
+                if (df && sc) {
+                    // Before the pin: this run's own choice against the
+                    // recorded one, with its own scores at the cut
+                    uint8_t *imp = (uint8_t *)work;
+                    memset(imp, 0, (size_t)cg);
+                    for (int k = 0; k < gb; k++) imp[ids[k]] = 1;
+                    float last = FLT_MAX;
+                    for (int g = 0; g < cg; g++) if (keep[g] && sc[g] < last) last = sc[g];
+                    char nb[32];
+                    pthread_mutex_lock(&g_diffs_mu);
+                    fprintf(df, "{\"kind\":\"groups\",\"pos\":%d,\"layer\":%d,\"own_only\":[", p, l);
+                    int w = 0;
+                    for (int g = 0; g < cg; g++) if (keep[g] && !imp[g]) fprintf(df, "%s%d", w++ ? "," : "", g);
+                    fprintf(df, "],\"imposed_only\":[");
+                    w = 0;
+                    for (int g = 0; g < cg; g++) if (imp[g] && !keep[g]) fprintf(df, "%s%d", w++ ? "," : "", g);
+                    fprintf(df, "],\"own_score\":{");
+                    w = 0;
+                    for (int g = 0; g < cg; g++)
+                        if (keep[g] != imp[g])
+                            fprintf(df, "%s\"%d\":%s", w++ ? "," : "", g, json_numg(nb, 9, sc[g]));
+                    fprintf(df, "},\"own_last_kept\":%s,", json_numg(nb, 9, last));
+                    fprintf(df, "\"own_gap\":%s}\n", json_numg(nb, 9, gap ? gap[b] : 0.0f));
+                    fflush(df);
+                    pthread_mutex_unlock(&g_diffs_mu);
+                }
+                memset(keep, 0, (size_t)cg);
+                for (int k = 0; k < gb; k++) {
+                    if (keep[ids[k]]) {
+                        fprintf(stderr, "error: RUNNER_QSA_REPLAY: layer %d position %d holds "
+                                "group %d twice\n", l, p, (int)ids[k]);
+                        exit(1);
+                    }
+                    keep[ids[k]] = 1;
+                }
+                if (any_imposed) *any_imposed = true;
+                if (l < QSA_LAYERS_MAX) {
+                    g_qsa_replay.imposed[l]++;
+                    if (same != gb) {
+                        g_qsa_replay.differed[l]++;
+                        g_qsa_replay.swapped[l] += (unsigned long)(gb - same);
+                    }
+                }
+            } else if (l < QSA_LAYERS_MAX) {
+                g_qsa_replay.missing[l]++;
+            }
+        }
+        if (trace) {
+            int k = 0;
+            if (sparse) { for (int g = 0; g < cg; g++) if (keep[g]) ids[k++] = g; }
+            else        { for (int g = 0; g < cg && k < gb; g++) ids[k++] = g; }
+            for (; k < gb; k++) ids[k] = -1;
+            // this run's own cut, from its own scores (a replay may have imposed another keep set)
+            float cut = !sparse ? 0.0f
+                      : cut_in ? cut_in[b]
+                      : qsa_cut(sc, cg, gb, work);
+            qsa_trace_row(l, p, gb, ids, sparse && gap ? gap[b] : 0.0f, cut, sparse,
+                          live && q_base ? q_base + (size_t)b * qdim : NULL,
+                          m->qwen4_index_heads * m->qwen4_index_dim);
+        }
+    }
+    free(work);
+    free(ids);
+}
+
 // The indexer on a layer that carries one, after attn_rope_store and before
 // attn_rows: the rows' index queries and raw keys, the keys of the groups this
 // batch completes, then every row's selection (attn_row_job reads it). The
@@ -17997,7 +18120,7 @@ static void qsa_select_rows(void *ctx, int b0, int b1) {
 NUM_STAGE void attn_qsa(model_t *m, const fwd_layer *c) {
     const layer_t *ly = c->ly;
     const int l = c->l, n = c->n, pos = c->pos;
-    const int R = m->qsa_ratio, gb = m->qsa_budget / R;
+    const int R = m->qsa_ratio;
     const bool live = m->qsa_kraw != NULL, trace = qsa_trace_on();
     if (!live && !trace) return;
     if (live) {
@@ -18034,92 +18157,9 @@ NUM_STAGE void attn_qsa(model_t *m, const fwd_layer *c) {
         qsa_job qj = { m, c, slot };
         tpool_run(m->tp, qsa_select_rows, &qj, n);
     }
-    // the replay pins the trunk's layers to a reference's traces; the publisher ships no MTP forward, so there is
-    // no reference for the head's block, and its selection is always its own (R22.15)
-    const bool replay = live && l < m->n_layer && qsa_replay_on();
-    if (!replay && !trace) return;
-    int32_t *ids = malloc(sizeof(int32_t) * (size_t)gb);
-    if (!ids) { fprintf(stderr, "error: out of memory in the QSA trace\n"); exit(1); }
-    for (int b = 0; b < n; b++) {
-        int p = pos + b, cg = (p + 1) / R;
-        bool sparse = live && m->qsa_masked[b];
-        uint8_t *keep = sparse ? m->qsa_keep + (size_t)b * (size_t)m->qsa_groups : NULL;
-        if (sparse && replay) {
-            if (qsa_replay_row(l, p, gb, ids)) {
-                int same = 0;
-                for (int k = 0; k < gb; k++) {
-                    if (ids[k] < 0 || ids[k] >= cg) {
-                        fprintf(stderr, "error: RUNNER_QSA_REPLAY: layer %d position %d holds "
-                                "group %d, outside this row's %d complete groups; the replay "
-                                "is of another sequence\n", l, p, (int)ids[k], cg);
-                        exit(1);
-                    }
-                    same += keep[ids[k]];
-                }
-                FILE *df = same != gb ? replay_diffs_file() : NULL;
-                if (df) {
-                    // Before the pin: this run's own choice against the
-                    // recorded one, with its own scores at the cut
-                    const float *sc = m->qsa_score + (size_t)b * 2 * (size_t)m->qsa_groups;
-                    uint8_t *imp = (uint8_t *)(m->qsa_score + (size_t)b * 2 * (size_t)m->qsa_groups +
-                                               (size_t)m->qsa_groups);   // the row's free half
-                    memset(imp, 0, (size_t)cg);
-                    for (int k = 0; k < gb; k++) imp[ids[k]] = 1;
-                    float last = FLT_MAX;
-                    for (int g = 0; g < cg; g++) if (keep[g] && sc[g] < last) last = sc[g];
-                    char nb[32];
-                    pthread_mutex_lock(&g_diffs_mu);
-                    fprintf(df, "{\"kind\":\"groups\",\"pos\":%d,\"layer\":%d,\"own_only\":[", p, l);
-                    int w = 0;
-                    for (int g = 0; g < cg; g++) if (keep[g] && !imp[g]) fprintf(df, "%s%d", w++ ? "," : "", g);
-                    fprintf(df, "],\"imposed_only\":[");
-                    w = 0;
-                    for (int g = 0; g < cg; g++) if (imp[g] && !keep[g]) fprintf(df, "%s%d", w++ ? "," : "", g);
-                    fprintf(df, "],\"own_score\":{");
-                    w = 0;
-                    for (int g = 0; g < cg; g++)
-                        if (keep[g] != imp[g])
-                            fprintf(df, "%s\"%d\":%s", w++ ? "," : "", g, json_numg(nb, 9, sc[g]));
-                    fprintf(df, "},\"own_last_kept\":%s,", json_numg(nb, 9, last));
-                    fprintf(df, "\"own_gap\":%s}\n", json_numg(nb, 9, m->qsa_gap[b]));
-                    fflush(df);
-                    pthread_mutex_unlock(&g_diffs_mu);
-                }
-                memset(keep, 0, (size_t)cg);
-                for (int k = 0; k < gb; k++) {
-                    if (keep[ids[k]]) {
-                        fprintf(stderr, "error: RUNNER_QSA_REPLAY: layer %d position %d holds "
-                                "group %d twice\n", l, p, (int)ids[k]);
-                        exit(1);
-                    }
-                    keep[ids[k]] = 1;
-                }
-                if (l < QSA_LAYERS_MAX) {
-                    g_qsa_replay.imposed[l]++;
-                    if (same != gb) {
-                        g_qsa_replay.differed[l]++;
-                        g_qsa_replay.swapped[l] += (unsigned long)(gb - same);
-                    }
-                }
-            } else if (l < QSA_LAYERS_MAX) {
-                g_qsa_replay.missing[l]++;
-            }
-        }
-        if (trace) {
-            int k = 0;
-            if (sparse) { for (int g = 0; g < cg; g++) if (keep[g]) ids[k++] = g; }
-            else        { for (int g = 0; g < cg && k < gb; g++) ids[k++] = g; }
-            for (; k < gb; k++) ids[k] = -1;
-            // this run's own cut, from its own scores (a replay may have imposed another keep set); the row's
-            // scratch half of the score buffer is free once its selection is made
-            float *sc = sparse ? m->qsa_score + (size_t)b * 2 * (size_t)m->qsa_groups : NULL;
-            float cut = sparse ? qsa_cut(sc, cg, gb, sc + m->qsa_groups) : 0.0f;
-            qsa_trace_row(l, p, gb, ids, sparse ? m->qsa_gap[b] : 0.0f, cut, sparse,
-                          live ? m->qsa_q + (size_t)b * (size_t)(m->qwen4_index_heads * m->qwen4_index_dim) : NULL,
-                          m->qwen4_index_heads * m->qwen4_index_dim);
-        }
-    }
-    free(ids);
+    model_qsa_replay_and_trace(m, l, pos, n, live, m->qsa_groups, 2 * m->qsa_groups,
+                               m->qsa_masked, m->qsa_keep, m->qsa_score, m->qsa_gap,
+                               NULL, m->qsa_q, NULL);
 }
 
 // R3.27: a batch's attention in ONE pool pass, one item a head.
