@@ -1104,7 +1104,3 @@ def test_hostile_session_image_and_sidecar_numeric_overflow_refused_without_ub(r
     r_rec = _run(runner_bin, ["recommend", "--memory", "16", "--roster", bad_roster], env=_clean_env())
     _assert_no_sanitizer_or_crash(r_rec)
     assert r_rec.returncode == 0, r_rec.stderr
-
-
-
-

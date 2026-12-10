@@ -60,8 +60,9 @@ bool        jv_str_ok(jv *v);
 // jv_int_range: true iff v is a finite J_NUM whole number in [lo, hi] (checked
 // in double before converting to int, immune to -ffast-math via fp_finite_f64).
 // jv_int: the full [INT_MIN, INT_MAX] range.
-// jv_float_range: true iff v is a finite J_NUM in [lo, hi] and within
-// [-FLT_MAX, FLT_MAX], so the float conversion is always defined and finite.
+// jv_float_range: true iff v is a finite J_NUM that rounds to a finite binary32
+// (|d| < 2^128 - 2^103, so "%.9g"-formatted FLT_MAX round-trips to FLT_MAX) and
+// lies in [lo, hi] after clamping that half-ULP binary32 tail to [-FLT_MAX, FLT_MAX].
 // jv_float: the full [-FLT_MAX, FLT_MAX] finite float range.
 bool        jv_int_range  (const jv *v, int lo, int hi, int *out);
 bool        jv_int        (const jv *v, int *out);

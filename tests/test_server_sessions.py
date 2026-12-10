@@ -264,3 +264,21 @@ def test_a_refused_resume_names_the_setting_and_both_values(exe, model, tmp_path
             "--gpu", "off", "-t", "2", "--sessions", sessions]) as srv:
         code, b = _post(srv, f"/v1/runner/sessions/{a['id']}/resume", {})
         assert code == 200, b
+
+
+def test_api_accepted_sampler_extremes_write_and_resume(exe, model, tmp_path):
+    """R6.161.18: every sampler boundary accepted by POST /v1/runner/sessions
+    (including repeat_penalty=0, temperature=10, top_k=2^20, top_p/min_p in
+    {0, 1}) writes an image that POST /v1/runner/sessions/<id>/resume reads."""
+    with RunnerServer(exe, model, ctx=256, extra_args=[
+            "--gpu", "off", "-t", "2", "--sessions", str(tmp_path / "s")]) as srv:
+        for knobs in (
+            {"temperature": 0, "repeat_penalty": 0},
+            {"temperature": 10, "seed": 7, "repeat_penalty": 10},
+            {"temperature": 0.8, "seed": 7, "top_k": 0, "top_p": 0, "min_p": 0},
+            {"temperature": 0.8, "seed": 7, "top_k": 1 << 20, "top_p": 1, "min_p": 1},
+        ):
+            code, a = _post(srv, "/v1/runner/sessions", {**START, **knobs, "max_tokens": 6, "suspend_after": 3})
+            assert code == 200 and a["finish_reason"] == "suspended", (knobs, a)
+            code, b = _post(srv, f"/v1/runner/sessions/{a['id']}/resume", {})
+            assert code == 200 and b["tokens"] == a["tokens"] + 3, (knobs, b)

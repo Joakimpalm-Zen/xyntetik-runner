@@ -6,6 +6,7 @@
 
 #include <assert.h>
 #include <fenv.h>
+#include <float.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -4958,6 +4959,8 @@ static void test_jv_int_and_float_range_helpers(void) {
         "\"under\":-2147483649,\"over\":2147483648,\"topk_ub\":4.095e10,"
         "\"frac\":3.5,\"exp_int\":1e2,\"huge_int\":99999999999999999999,"
         "\"fmax\":3.4028234663852886e+38,\"nfmax\":-3.4028234663852886e+38,"
+        "\"fmax_g9\":3.40282347e+38,\"nfmax_g9\":-3.40282347e+38,"
+        "\"fmax_inf\":3.4028235677973366e+38,\"nfmax_inf\":-3.4028235677973366e+38,"
         "\"fover\":1e100,\"nfover\":-1e100,"
         "\"s\":\"42\",\"b\":true,\"n\":null}";
     jv *r = json_parse(doc, strlen(doc));
@@ -4984,8 +4987,14 @@ static void test_jv_int_and_float_range_helpers(void) {
 
     float fv = -999.0f;
     assert(jv_float(jv_get(r, "z"), &fv) && fv == 0.0f);
-    assert(jv_float(jv_get(r, "fmax"), &fv) && fp_finite_f32(fv));
-    assert(jv_float(jv_get(r, "nfmax"), &fv) && fp_finite_f32(fv));
+    assert(jv_float(jv_get(r, "fmax"), &fv) && fv == FLT_MAX);
+    assert(jv_float(jv_get(r, "nfmax"), &fv) && fv == -FLT_MAX);
+    assert(jv_float(jv_get(r, "fmax_g9"), &fv) && fv == FLT_MAX);
+    assert(jv_float(jv_get(r, "nfmax_g9"), &fv) && fv == -FLT_MAX);
+    assert(jv_float_range(jv_get(r, "fmax_g9"), 0.0, (double)FLT_MAX, &fv) && fv == FLT_MAX);
+    assert(!jv_float_range(jv_get(r, "fmax_g9"), 0.0, 10.0, &fv));
+    assert(!jv_float(jv_get(r, "fmax_inf"), &fv));
+    assert(!jv_float(jv_get(r, "nfmax_inf"), &fv));
     assert(jv_float_range(jv_get(r, "frac"), 0.0, 10.0, &fv) && fv == 3.5f);
     assert(!jv_float_range(jv_get(r, "frac"), 4.0, 10.0, &fv));
     assert(!jv_float(jv_get(r, "fover"), &fv));
