@@ -736,3 +736,72 @@ def test_out_of_range_stop_token_id_is_rejected_without_undefined_behaviour(clie
     if log:
         tail = open(log, "rb").read()[before:].decode("utf-8", "replace")
         assert "runtime error" not in tail, tail[:400]
+
+
+@pytest.mark.parametrize("assistant_turn,label", [
+    ({"role": "assistant"}, "absent"),
+    ({"role": "assistant", "content": None}, "null"),
+    ({"role": "assistant", "content": []}, "empty-array"),
+])
+def test_empty_assistant_content_forms_match_empty_string(client, assistant_turn, label):
+    """R10.35: an assistant turn with no other payload whose content is absent,
+    null, or [] is accepted and rendered identically to content: \"\" on both
+    /v1/chat/completions and POST /v1/runner/contexts."""
+    base_msgs = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": ""},
+        {"role": "user", "content": "continue"},
+    ]
+    alt_msgs = [
+        {"role": "user", "content": "hi"},
+        assistant_turn,
+        {"role": "user", "content": "continue"},
+    ]
+    r_base = client.chat({"messages": base_msgs, "max_tokens": 4, "temperature": 0},
+                         name=f"chat-empty-assistant-base-{label}").expect_status(200)
+    r_alt = client.chat({"messages": alt_msgs, "max_tokens": 4, "temperature": 0},
+                        name=f"chat-empty-assistant-{label}").expect_status(200)
+    assert r_alt.json["usage"]["prompt_tokens"] == r_base.json["usage"]["prompt_tokens"], (
+        r_base.json["usage"], r_alt.json["usage"])
+    assert r_alt.json["choices"][0]["message"]["content"] == r_base.json["choices"][0]["message"]["content"]
+
+    ctx_id = f"r1035-ctx-{label}"
+    r_ctx = client.raw(f"contexts-empty-assistant-{label}", "POST",
+                       "/v1/runner/contexts", {"id": ctx_id, "messages": alt_msgs})
+    r_ctx.expect_status(200)
+    client.raw(f"contexts-empty-assistant-del-{label}", "DELETE",
+               f"/v1/runner/contexts/{ctx_id}")
+
+
+@pytest.mark.parametrize("role", ["user", "system", "developer", "tool"])
+@pytest.mark.parametrize("bad_msg,label", [
+    ({}, "absent"),
+    ({"content": None}, "null"),
+    ({"content": []}, "empty-array"),
+])
+def test_non_assistant_empty_content_forms_remain_rejected(client, role, bad_msg, label):
+    """R10.35: relaxing absent/null/[] applies only to role=assistant; every
+    other role stays 400."""
+    msg = dict(bad_msg, role=role)
+    if role == "tool":
+        msg["name"] = "f"
+    client.expect_400(
+        {"messages": [msg, {"role": "user", "content": "hi"}],
+         "max_tokens": 4, "temperature": 0},
+        name=f"chat-non-assistant-{role}-{label}", contains="content")
+
+
+@pytest.mark.parametrize("bad_content,label", [
+    (7, "number"),
+    ({"text": "hi"}, "object"),
+    (True, "bool"),
+])
+def test_malformed_assistant_content_types_remain_rejected(client, bad_content, label):
+    client.expect_400(
+        {"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": bad_content},
+            {"role": "user", "content": "continue"},
+        ], "max_tokens": 4, "temperature": 0},
+        name=f"chat-bad-assistant-content-{label}", contains="content")
+

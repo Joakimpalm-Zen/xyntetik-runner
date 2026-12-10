@@ -256,11 +256,21 @@ static char *message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
     // Flatten the visible content into one string first: the shared assembler
     // and the result wrapper both take flat text, and this is the single place
     // the AI-SDK part-array's text parts are joined (with '\n' between two text
-    // parts, never in front of the first).
+    // parts, never in front of the first). An assistant turn with no other
+    // payload whose content is absent, null or [] reads as "" (R10.35); turns
+    // that DO carry tool_calls or reasoning_content keep their existing NULL
+    // text path so no previously-accepted conversation changes bytes.
     sbuf txt = {0};
+    bool assistant_empty = !strcmp(role, "assistant") &&
+        !(calls && calls->type == J_ARR && calls->n > 0) &&
+        !(reason && reason[0]) &&
+        !(tmpl == TMPL_OLMO3 && jv_str(jv_get(msg, "function_calls"), NULL)) &&
+        (!content || content->type == J_NULL ||
+         (content->type == J_ARR && content->n == 0));
     if (content && content->type == J_STR) {
         sb_put(&txt, content->str, strlen(content->str));
     } else if (content && content->type == J_ARR) {
+        if (assistant_empty) sb_put(&txt, "", 0);
         int parts = 0;
         for (int i = 0; i < content->n; i++) {
             const char *type = jv_str(jv_get(content->items[i], "type"), "");
@@ -270,6 +280,8 @@ static char *message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
             if (parts++ && !tmpl_lfm2(tmpl)) sb_lit(&txt, "\n");
             sb_put(&txt, text, strlen(text));
         }
+    } else if (assistant_empty) {
+        sb_put(&txt, "", 0);
     }
     // The qwen35-family references trim every message's content and its
     // reasoning_content (`|trim`, python's str.strip()) before they frame it.
@@ -493,24 +505,19 @@ static bool validate_chat_messages(const jv *msgs, int tmpl, char *err, size_t e
                      "messages[%d].reasoning_content must be a string", i);
             return false;
         }
-        const char *reason = jv_str(reasoning, NULL);
-        bool assistant_payload = !strcmp(role, "assistant") &&
-            ((calls && calls->type == J_ARR && calls->n > 0) ||
-             (reason && reason[0]) ||
-             // OLMo 3's turn may be only its calls (the template's `content is not none` guard)
-             (tmpl == TMPL_OLMO3 && jv_str(jv_get(msg, "function_calls"), NULL)));
+        bool is_assistant = !strcmp(role, "assistant");
         jv *content = jv_get(msg, "content");
         bool content_shape = content &&
                              (content->type == J_STR || content->type == J_ARR);
         bool content_absent = !content || content->type == J_NULL;
         if ((!content_shape && !content_absent) ||
-            (content_absent && !assistant_payload)) {
+            (content_absent && !is_assistant)) {
             snprintf(err, err_cap,
                      "messages[%d].content must be a string or an array", i);
             return false;
         }
         if (content && content->type == J_ARR) {
-            if (content->n == 0 && !assistant_payload) {
+            if (content->n == 0 && !is_assistant) {
                 snprintf(err, err_cap,
                          "messages[%d].content must not be an empty array", i);
                 return false;

@@ -78,4 +78,50 @@ static void test_inkling_edge_parts(void) {
     CHECK(strstr(A, "{\"name\":\"f\",\"args\":{}}<|end_message|>") != NULL,
           "Inkling empty argument string is the publisher's empty object");
     jv_free(source);
+
+    // R10.35: empty assistant turn (no calls, no reasoning) with absent, null,
+    // or [] content renders byte-identically to content: "".
+    static const char *const empty_forms[4] = {
+        "[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"\"},{\"role\":\"user\",\"content\":\"continue\"}]",
+        "[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\"},{\"role\":\"user\",\"content\":\"continue\"}]",
+        "[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":null},{\"role\":\"user\",\"content\":\"continue\"}]",
+        "[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":[]},{\"role\":\"user\",\"content\":\"continue\"}]",
+    };
+    const char *want_empty =
+        "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+        "<|message_user|><|content_text|>hi<|end_message|>"
+        "<|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>"
+        "<|message_user|><|content_text|>continue<|end_message|>";
+    for (int f = 0; f < 4; f++) {
+        jv *arr = json_parse(empty_forms[f], strlen(empty_forms[f]));
+        CHECK(arr != NULL && arr->n == 3, "Inkling empty-assistant fixture %d parses", f);
+        if (!arr) continue;
+        chat_msg ms[3];
+        for (int i = 0; i < 3; i++)
+            ms[i] = (chat_msg){ .role = jv_str(jv_get(arr->items[i], "role"), ""),
+                                .content = "", .source = arr->items[i] };
+        render(TMPL_INKLING2, ms, 3, true, THINK_DEFAULT, NULL, A, sizeof A);
+        tok_strip_marks(A);
+        CHECK(!strcmp(A, want_empty),
+              "Inkling empty-assistant form %d differs from content:\"\" render", f);
+        jv_free(arr);
+    }
+    // With reasoning_content present, null/[] content must still omit the empty text block.
+    const char *reason_only =
+        "[{\"role\":\"user\",\"content\":\"hi\"},"
+        "{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"why\"},"
+        "{\"role\":\"user\",\"content\":\"continue\"}]";
+    jv *rarr = json_parse(reason_only, strlen(reason_only));
+    CHECK(rarr != NULL && rarr->n == 3, "Inkling reasoning-only fixture parses");
+    if (rarr) {
+        chat_msg ms[3];
+        for (int i = 0; i < 3; i++)
+            ms[i] = (chat_msg){ .role = jv_str(jv_get(rarr->items[i], "role"), ""),
+                                .content = "", .source = rarr->items[i] };
+        render(TMPL_INKLING2, ms, 3, true, THINK_DEFAULT, NULL, A, sizeof A);
+        tok_strip_marks(A);
+        CHECK(!strstr(A, "<|message_model|><|content_text|>"),
+              "Inkling reasoning+null assistant must not gain an empty text block");
+        jv_free(rarr);
+    }
 }

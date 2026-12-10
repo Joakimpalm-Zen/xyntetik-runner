@@ -5441,10 +5441,19 @@ could never fire: a model with no reasoning channel and no widening.
 
 A model can re-enter reasoning after each forced close and loop again, so
 `loop_guard_max_closes` (3 by default) caps how many times one request may be
-closed before it ends with `finish_reason` `loop` instead. Measured on a
-distilled student: one task took five closes and 648 thinking tokens without
-ever terminating, and closing a turn forever is not a guard, it is a slower
-loop.
+closed before the turn ends with `finish_reason` `length` and
+`runner_telemetry.finish_detail` `loop` (`status` `incomplete` with reason
+`max_output_tokens` on `/v1/responses`; `stop_reason` `max_tokens` on
+`/v1/messages`). Measured on a distilled student: one task took five closes
+and 648 thinking tokens without ever terminating, and closing a turn forever
+is not a guard, it is a slower loop. When such a turn (or one that spends
+`max_tokens` inside reasoning) finishes with no visible content and no tool
+calls, a client may either omit that assistant turn and retry, or replay it
+with `content` as `""`, absent, `null`, or `[]`: `/v1/chat/completions` and
+`/v1/responses` render absent, `null`, or `[]` as an empty assistant turn
+(matching `content: ""`), while `/v1/messages` reads absent and `null` as `[]`
+(contributing no turn, matching a thinking-only array once thinking is
+stripped).
 
 `runner_telemetry.loop_guard` reports the thresholds, the cap, how many times
 it fired and whether it ended the turn. This is the detect-and-close half; rewinding

@@ -255,9 +255,13 @@ static char *responses_item_text(jv *item, int tmpl, const char **role,
     // their own (tmpl_renders_developer)
     if (!strcmp(*role, "developer") && !tmpl_renders_developer(tmpl)) *role = "system";
     jv *content = jv_get(item, "content");
+    bool assistant_empty = !strcmp(*role, "assistant") &&
+        (!content || content->type == J_NULL ||
+         (content->type == J_ARR && content->n == 0));
     if (content && content->type == J_STR) {
         sb_put(&b, content->str, strlen(content->str));
     } else if (content && content->type == J_ARR) {
+        if (assistant_empty) sb_put(&b, "", 0);
         for (int i = 0; i < content->n; i++) {
             jv *part = content->items[i];
             const char *pt = jv_str(jv_get(part, "type"), "");
@@ -271,6 +275,8 @@ static char *responses_item_text(jv *item, int tmpl, const char **role,
             if (b.n) sb_lit(&b, "\n");
             sb_put(&b, txt, strlen(txt));
         }
+    } else if (assistant_empty) {
+        sb_put(&b, "", 0);
     }
     if (b.failed) { free(b.s); *oom = true; return NULL; }
     // the qwen35-family references trim every message's content (`|trim`)
@@ -431,15 +437,20 @@ static bool responses_validate_content_parts(jv *input, char *err,
                          "developer", i);
                 return false;
             }
-            if (!content || (content->type != J_STR && content->type != J_ARR)) {
-                snprintf(err, err_cap,
-                         "input[%d].content must be a string or an array", i);
-                return false;
-            }
-            if (content->type == J_ARR && content->n == 0) {
-                snprintf(err, err_cap,
-                         "input[%d].content must not be an empty array", i);
-                return false;
+            bool assistant_empty = !strcmp(role, "assistant") &&
+                (!content || content->type == J_NULL ||
+                 (content->type == J_ARR && content->n == 0));
+            if (!assistant_empty) {
+                if (!content || (content->type != J_STR && content->type != J_ARR)) {
+                    snprintf(err, err_cap,
+                             "input[%d].content must be a string or an array", i);
+                    return false;
+                }
+                if (content->type == J_ARR && content->n == 0) {
+                    snprintf(err, err_cap,
+                             "input[%d].content must not be an empty array", i);
+                    return false;
+                }
             }
         } else if (!strcmp(item_type, "function_call")) {
             jv *call_id = jv_get(item, "call_id");

@@ -327,3 +327,137 @@ def test_a_buffered_response_cut_by_the_guard_is_incomplete(muse_draft):
     streamed = _responses(muse_draft, stream=True)
     assert streamed["status"] == "incomplete", streamed
 
+
+def _post_chat(server, **body):
+    req = urllib.request.Request(server.base_url + "/v1/chat/completions",
+                                 data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+@pytest.mark.parametrize("assistant_turn", [
+    {"role": "assistant"},
+    {"role": "assistant", "content": None},
+    {"role": "assistant", "content": []},
+], ids=["absent", "null", "empty-array"])
+def test_loop_stopped_empty_assistant_turn_replays_without_reasoning(muse, assistant_turn):
+    """R10.35: drive a chat turn to a loop-guard stop inside reasoning with no
+    visible content and no tool calls, then replay that conversation as a client
+    without reasoning that omits empty content (absent, null, or []) and get a
+    reply."""
+    code, body = _post_chat(
+        muse,
+        messages=[{"role": "user", "content": "solve it"}],
+        max_tokens=200,
+        temperature=0,
+        runner_test_reply=" to=self<|message|>" + REOPENING_LOOP,
+        loop_guard_max_closes=1,
+        **BARE_CLOSE,
+        **GUARD,
+    )
+    assert code == 200, body
+    choice = body["choices"][0]
+    assert choice["finish_reason"] == "length", body
+    assert body["runner_telemetry"]["finish_detail"] == "loop", body
+    assert _guard(body)["ended_turn"] is True, body
+    assert choice["message"]["content"] == "", body
+    assert "tool_calls" not in choice["message"], body
+
+    # Replay without reasoning_content, spelling the empty assistant turn with
+    # absent / null / [] content, followed by a new user turn.
+    code2, body2 = _post_chat(
+        muse,
+        messages=[
+            {"role": "user", "content": "solve it"},
+            assistant_turn,
+            {"role": "user", "content": "try again briefly"},
+        ],
+        max_tokens=16,
+        temperature=0,
+        runner_test_reply="done<|eot|>",
+    )
+    assert code2 == 200, (assistant_turn, body2)
+    assert body2["choices"][0]["message"]["content"] == "done", body2
+
+
+def test_empty_assistant_content_matches_empty_string_across_all_pinned_templates():
+    """R10.35: absent, null, and [] assistant content (with no other payload)
+    render byte-identically to content: \"\" on every conformance-pinned
+    template family plus qwen4, while payload-bearing assistant turns keep
+    their existing null/[] rendering (no-change guard)."""
+    import importlib.util
+
+    exe = ROOT / ("template-conformance-render.exe" if sys.platform == "win32"
+                  else "template-conformance-render")
+    if not exe.exists():
+        pytest.skip("template-conformance-render not built")
+    sys.path.insert(0, str(ROOT / "scripts"))
+    spec = importlib.util.spec_from_file_location("tc_r1035", ROOT / "scripts/template-conformance.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    templates = []
+    for key in ["inkling2"] + [k for k in mod.FAMILIES if k != "inkling2"]:
+        r = mod.FAMILIES[key].runner
+        if r not in templates:
+            templates.append(r)
+    if "qwen4" not in templates:
+        templates.append("qwen4")
+
+    forms = [
+        ("str", {"role": "assistant", "content": ""}),
+        ("absent", {"role": "assistant"}),
+        ("null", {"role": "assistant", "content": None}),
+        ("arr", {"role": "assistant", "content": []}),
+    ]
+    cases = []
+    for t in templates:
+        for fname, msg in forms:
+            cases.append({
+                "id": f"{t}:{fname}",
+                "template": t,
+                "add_generation_prompt": True,
+                "request": {"messages": [
+                    {"role": "user", "content": "hi"},
+                    msg,
+                    {"role": "user", "content": "continue"},
+                ]},
+            })
+    # No-change guard: reasoning_content + null/[] must keep existing rendering on muse & chatml-think
+    for t in ("muse", "chatml-think"):
+        for fname, extra in [("str", {"content": ""}), ("null", {"content": None}), ("arr", {"content": []})]:
+            cases.append({
+                "id": f"guard:{t}:{fname}",
+                "template": t,
+                "add_generation_prompt": True,
+                "request": {"messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "reasoning_content": "thought", **extra},
+                    {"role": "user", "content": "continue"},
+                ]},
+            })
+
+    p = subprocess.run([str(exe)], input=json.dumps({"cases": cases}),
+                       text=True, capture_output=True, check=True)
+    by_id = {r["id"]: r for r in json.loads(p.stdout)["results"]}
+    for t in templates:
+        base = by_id[f"{t}:str"]
+        assert base["error"] is None, (t, base)
+        for fname in ("absent", "null", "arr"):
+            got = by_id[f"{t}:{fname}"]
+            assert got["error"] is None, (t, fname, got)
+            assert got["prompt"] == base["prompt"], (t, fname, got["prompt"], base["prompt"])
+    for t in ("muse", "chatml-think"):
+        s_res = by_id[f"guard:{t}:str"]
+        n_res = by_id[f"guard:{t}:null"]
+        a_res = by_id[f"guard:{t}:arr"]
+        assert s_res["error"] is None and n_res["error"] is None and a_res["error"] is None
+        assert n_res["prompt"] == a_res["prompt"]
+        assert n_res["prompt"] != s_res["prompt"], (t, "reasoning+null must not turn into reasoning+empty-string")
+
+
+
