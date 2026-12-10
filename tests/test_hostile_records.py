@@ -901,6 +901,61 @@ def test_lineage_and_envelope_reject_non_hex_sha256_without_forging_verified_lin
     assert r_bld.returncode == 2 and "MISMATCH build.binary_sha256:" in r_bld.stdout, (r_bld.stdout, r_bld.stderr)
 
 
+def test_record_forms_are_refused_before_the_determinism_class(runner_bin, fx, tmp_path):
+    """R6.161.8: the form of every hash field and of each build field is checked when the record is read, before
+    anything branches on cpu-t3-exact or cpu-same-binary, so a default build and a T3 build refuse the same records.
+    The T3 branch never read build.binary_sha256: a T3 build replayed a record whose binary_sha256 was not a hash and
+    printed VERIFIED. Each case names its field; the unmutated record still replays."""
+    d = tmp_path / "forms"
+    shutil.copytree(fx, d)
+    raw = json.loads((d / "plain.gguf.train.json").read_text(encoding="utf-8"))
+    flags = _replay_flags(d / "plain.gguf.train.json")
+
+    def build(key, value):
+        return lambda m: m["build"].__setitem__(key, value)
+
+    def gpu_and_bad_binary(m):   # the form is refused before the class is read
+        m["determinism"] = "gpu-within-tolerance"
+        m["build"]["binary_sha256"] = "x"
+
+    cases = [
+        ("build.binary_sha256", lambda m: m["build"].pop("binary_sha256")),
+        ("build.binary_sha256", build("binary_sha256", None)),
+        ("build.binary_sha256", build("binary_sha256", "A" * 63)),
+        ("build.binary_sha256", gpu_and_bad_binary),
+        ("build.flavor", build("flavor", "fast")),
+        ("build.math", build("math", 1)),
+        ("build.os", build("os", "plan9")),
+        ("build.arch", build("arch", "x86")),
+        ("build.compiler", build("compiler", "gcc\nVERIFIED")),
+        ("build.compiler", build("compiler", "")),
+        ("build.commit", build("commit", "abc123")),
+        ("build.dirty", build("dirty", "false")),
+        ("base.sha256", lambda m: m["base"].update({"sha256": "z" * 64})),
+        ("data.sha256", lambda m: m["data"].update({"sha256": 7})),
+        ("adapter.sha256", lambda m: m["adapter"].update({"sha256": "a" * 65})),
+        ("base.record.sha256", lambda m: m["base"].update({"record": {"path": "b.json", "sha256": "\nVERIFIED"}})),
+        ("checkpoints[0].adapter_sha256", lambda m: m.update({"checkpoints": [
+            {"step": 1, "cursor": 0, "adapter_sha256": "q" * 64, "optim_sha256": "0" * 64}]})),
+        ("checkpoint_chain.h0", lambda m: m.update({"checkpoint_chain": {
+            "basis": "xyntetik.runner.train.chain.v1", "h0": "not hex", "head": "0" * 64}})),
+    ]
+    if raw["build"].get("commit") is not None:   # null is the form only beside a null commit
+        cases.append(("build.dirty", build("dirty", None)))
+    for i, (field, mutate) in enumerate(cases):
+        m = json.loads(json.dumps(raw))
+        mutate(m)
+        p = d / f"form{i}.train.json"
+        p.write_text(json.dumps(m), encoding="utf-8")
+        r = _run(runner_bin, ["attest", "replay", p, *flags], env=_clean_env())
+        _assert_no_sanitizer_or_crash(r)
+        assert not any(ln.startswith("VERIFIED") for ln in r.stdout.splitlines()), (field, r.stdout)
+        assert r.returncode == 2 and f"MISMATCH {field}:" in r.stdout, (field, r.returncode, r.stdout, r.stderr)
+
+    r = _run(runner_bin, ["attest", "replay", d / "plain.gguf.train.json", *flags], env=_clean_env())
+    assert r.returncode == 0 and "VERIFIED plain.gguf sha256 " in r.stdout, (r.stdout, r.stderr)
+
+
 def test_diagnostic_sanitizers_escape_c1_bidi_and_raw_high_bytes(runner_bin, fx, tmp_path):
     """Bytes outside printable ASCII (0x20..0x7e) — C1 controls, bidi overrides, lone 0xff — escape as %XX, a '%'
     as %25, and a backslash prints as typed (R10.34; it was \\xNN with the backslash doubled, R6.94)."""
