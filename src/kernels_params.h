@@ -30,6 +30,7 @@
 #define KPARAMS_k_attn_merge32          5
 #define KPARAMS_k_attn_merge32_seq      5
 #define KPARAMS_k_attn_qsa              12
+#define KPARAMS_k_attn_qsa_paged        13
 #define KPARAMS_k_attn_tc               10
 #define KPARAMS_k_attn_tcw              10
 #define KPARAMS_k_attn_tcw_mla          11
@@ -389,7 +390,7 @@
 #define KPARAMS_k_q8x_iq3_s_x8          6
 #define KPARAMS_k_qknorm                5
 #define KPARAMS_k_qknorm_full           5
-#define KPARAMS_k_qsa_kgroup            9
+#define KPARAMS_k_qsa_kgroup            10
 #define KPARAMS_k_qsa_score             8
 #define KPARAMS_k_qsa_select            9
 #define KPARAMS_k_quant_i8              7
