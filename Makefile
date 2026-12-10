@@ -2049,7 +2049,8 @@ $(TEST_STREAM_OUT): tests/test_stream_out.c $(OBJDIR)/http.o $(OBJDIR)/json.o $(
 
 # no blocking client write under the device turn, on a CPU server
 test-turn-guard: runner-turn-guard test.gguf
-	RUNNER_REQUIRE_TURN_GUARD=1 $(PYTHON) -m pytest -q tests/test_turn_write_guard.py
+	RUNNER_REQUIRE_TURN_GUARD=1 $(PYTHON) -m pytest -q -rs --junitxml=.build/ci/turn-guard.xml tests/test_turn_write_guard.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/turn-guard.xml
 
 # snapshot persistence: the round trip, and the refusals that matter more
 TEST_PFX_PERSIST = $(TEST_BATCH:test-batch%=test-prefix-persist%)
@@ -2634,25 +2635,31 @@ test-bf16.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 # Ornith/Qwen3.5 CPU tracer: a committed generator builds a tiny hybrid model
 # with three recurrent DeltaNet blocks and one full-attention block.
 test-ornith-cpu: runner
-	$(PYTHON) -m pytest -q tests/test_ornith_cpu.py
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/ornith-cpu.xml tests/test_ornith_cpu.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/ornith-cpu.xml
 
 test-apertus: runner
-	$(PYTHON) -m pytest -q tests/test_apertus.py
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/apertus.xml tests/test_apertus.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/apertus.xml
 
 test-moe: runner
-	$(PYTHON) -m pytest -q tests/test_moe.py
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/moe.xml tests/test_moe.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/moe.xml
 
 # deepseek2 (R4.4.5): the CPU multi-head latent attention against a plain-Python
 # forward of the publisher's math on a two-layer fixture, and the family's refusals
 test-deepseek2: runner
-	$(PYTHON) -m pytest -q tests/test_deepseek2.py
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/deepseek2.xml tests/test_deepseek2.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/deepseek2.xml
 
 # --prune-experts: stacked-layout MoE expert pruning in the quantize path.
 test-prune-experts: runner
-	$(PYTHON) -m pytest -q tests/test_prune_experts.py
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/prune-experts.xml tests/test_prune_experts.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/prune-experts.xml
 
 test-weight-io-bench:
-	$(PYTHON) -m pytest -q tests/test_weight_io_bench.py
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/weight-io-bench.xml tests/test_weight_io_bench.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/weight-io-bench.xml
 
 $(TEST_METAL_SHADERS): tests/test_metal_shaders.m src/kernels_metal.h
 	$(CC) -std=gnu11 -Wall -Wextra -Wno-unused-parameter -I src \
@@ -3017,7 +3024,8 @@ endif
 # test-tc-tol the forced-TC leg skipped its 9 cases while the target read green
 # (R6.65; cuda-gate.sh only ran them because its tc-overflow step builds it first).
 test-cuda-iquants: runner $(TEST_GPU_ID) $(TEST_TC_TOL)
-	RUNNER_REQUIRE_IQ_GATES=gpu,tc $(PYTHON) -m pytest -q tests/test_iquants.py
+	RUNNER_REQUIRE_IQ_GATES=gpu,tc $(PYTHON) -m pytest -q -rs --junitxml=.build/ci/cuda-iquants.xml tests/test_iquants.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/cuda-iquants.xml
 
 # CUDA Q3_K decode (k_gemv_q3_K): a fixture quantized to Q3_K, the device
 # against the CPU at logit precision. Q3_K's 110-byte blocks put three of
@@ -3295,7 +3303,8 @@ test-metal-iquants: runner $(TEST_GPU_ID)
 ifeq ($(BUILD_OS),Darwin)
 	@set -e; \
 	if ./$(RUNNER_EXE) --caps | $(PYTHON) -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if (d.get('gpu') or {}).get('backend') == 'metal' else 1)"; then \
-	  RUNNER_REQUIRE_IQ_GATES=gpu $(PYTHON) -m pytest -q tests/test_iquants.py; \
+	  RUNNER_REQUIRE_IQ_GATES=gpu $(PYTHON) -m pytest -q -rs --junitxml=.build/ci/metal-iquants.xml tests/test_iquants.py; \
+	  $(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/metal-iquants.xml; \
 	else \
 	  echo "metal i-quant gate skipped: no Metal device reported by --caps"; \
 	fi
@@ -4258,9 +4267,10 @@ test-gates-core test-gates-batch test-cuda-%: export RUNNER_REQUIRE_GRAPH_CAPTUR
 .PHONY: test-metal-kv-grow
 test-metal-kv-grow: runner test.gguf test-python-deps
 ifeq ($(UNAME_S),Darwin)
-	RUNNER_TEST_METAL_KV_STEP=16 $(PYTHON) -m pytest -q -p no:cacheprovider \
+	RUNNER_TEST_METAL_KV_STEP=16 $(PYTHON) -m pytest -q -rs -p no:cacheprovider --junitxml=.build/ci/metal-kv-grow.xml \
 	  tests/test_kv_snapshots.py tests/test_prefix_budget.py tests/test_named_contexts.py \
 	  tests/test_server_sessions.py tests/test_metal_kv_grow.py tests/test_metal_kv_restores.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/metal-kv-grow.xml
 else
 	@echo "test-metal-kv-grow: NOT RUN, the Metal backend's growing KV cache (this host has no Metal)"
 endif
@@ -4574,7 +4584,8 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-c
 	RUNNER_METAL_MVG=0 ./$(TEST_MV_TOL) test-q4k.gguf --kernel k_mvf_q4_K --require-abs
 	./$(TEST_MV_TOL) test-q6k.gguf --kernel k_mvg_q6_K --require-abs
 	RUNNER_METAL_MVG=0 ./$(TEST_MV_TOL) test-q4k.gguf --batch 2 --kernel k_mvfc_q4_K --require-abs
-	$(PYTHON) -m pytest -q tests/test_metal_twin_refuse.py
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/metal-twin-refuse.xml tests/test_metal_twin_refuse.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/metal-twin-refuse.xml
 	./$(TEST_ATTN_TOL) test-q4k.gguf --arm coop --require-abs
 	./$(TEST_ATTN_TOL) test-q4k.gguf --arm coop q8 --require-abs
 	./$(TEST_ATTN_TOL) test-q4k.gguf --arm chunk --require-abs
@@ -4656,7 +4667,8 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-c
 	@# exactly 1.0 for every position a test prompt reaches, so the knob's
 	@# arithmetic is never actually exercised. This fixture makes it live.
 	$(PYTHON) scripts/make-test-model.py --attn-knobs 1,5.0,4 test-attn/k_temp_live.gguf
-	$(PYTHON) -m pytest -q tests/test_attn_knobs.py
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/attn-knobs.xml tests/test_attn_knobs.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/attn-knobs.xml
 	@# CPU/GPU agreement at logit precision on each knob. Token identity (the
 	@# text gates) is blind at fixture scale -- see the test's header.
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-attn/k_off.gguf
@@ -5193,7 +5205,8 @@ FIT_FIXTURE_TARGETS = attn-split-hd32.gguf test-apertus-train.gguf test-apertus-
 test-python: test-python-deps runner runner-turn-guard $(TMPL_CONF_RENDER) $(DIFFTOK) $(TEST_TC_TOL) $(TEST_QSA_SCORE) $(TEST_GPU_ID) $(TEST_LORA_GRAD) $(RUNNER_NO_MANIFEST) \
              $(ROOT_PYTEST_FIXTURES) $(FIT_FIXTURE_TARGETS)
 	@[ -f test-moe-fixture.moe4.gguf ] || $(PYTHON) scripts/make-test-moe.py test-moe-fixture > /dev/null
-	PYTHONPATH=python/src $(PYTHON) -m pytest python/tests/
+	PYTHONPATH=python/src $(PYTHON) -m pytest -rs --junitxml=.build/ci/client-python.xml python/tests/
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/client-python.xml
 	RUNNER_REQUIRE_TURN_GUARD=1 $(ROOT_PYTEST_ENV) $(PYTHON) scripts/ci-run.py --timeout $(ROOT_PYTEST_TIMEOUT) root-pytest -- $(PYTHON) -m pytest $(PYTEST_XDIST) $(ROOT_PYTEST_ARGS) --durations=25 -ra --junitxml=.build/ci/root.xml -q $(ROOT_PYTEST_TESTS)
 	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/root.xml
 
@@ -5645,14 +5658,18 @@ CUDA_GATED_TESTS = tests/test_apertus.py tests/test_gpu_declines.py tests/test_a
 # gpu-identity cannot (R3.31).
 # test_draft_defaults.py takes its CUDA branch there (a hinted request takes
 # the lookup by default, the next one decodes plain); it skips nothing.
-# test_spec_gpu.py, test_draft_k_defaults.py and test_draft_defaults.py read test.gguf from the tree
-# root (the others build their fixtures in a temporary directory), so the
-# target builds it: on a fresh
-# tree the gate's first run otherwise fails the three spec cases.
-test-cuda-gated: runner test.gguf
+# The gate builds every fixture its tests open from the tree root by name (CUDA_GATED_FIXTURES; the others
+# build theirs in a temporary directory), so what it runs does not depend on what an earlier target left in
+# the tree: test_spec_gpu.py, test_draft_k_defaults.py and test_draft_defaults.py read test.gguf (on a fresh
+# tree the three spec cases failed), and test_train.py reads test.gguf, test-q8.gguf and test-bf16.gguf. Four
+# test_train.py cases skipped as "not generated" on a fresh tree, and the lane let them pass (R6.161.12): a
+# skip for a fixture "not generated" now fails the lane like a skip for want of the device.
+# tests/test_ci_contracts.py holds both.
+CUDA_GATED_FIXTURES = test.gguf test-q8.gguf test-bf16.gguf
+test-cuda-gated: runner $(CUDA_GATED_FIXTURES)
 	@mkdir -p .build/ci
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/cuda-gated.xml $(CUDA_GATED_TESTS)
-	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' \
+	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu|not generated' \
 	    --allow-skip 'CUDA runtime is available' .build/ci/cuda-gated.xml
 
 # R6.144 (b): the Inkling 2 pytest files that run only on a CUDA host (each skips itself without a device, so CPU CI
@@ -5664,7 +5681,7 @@ INK2_CUDA_PYTEST = tests/test_inkling2_device_fail.py tests/test_inkling2_iq4nl_
 test-cuda-ink2-pytest: runner
 	@mkdir -p .build/ci
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/ink2-pytest.xml $(INK2_CUDA_PYTEST)
-	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' .build/ci/ink2-pytest.xml
+	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu|not generated' .build/ci/ink2-pytest.xml
 
 # R4.48.64.20: Inkling 2 Mini's decode attention by K/V head against the pair it replaced (TEST-ONLY
 # RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE=1): the CLI's rows byte for byte on the tiny inkling2_loop file, float32 and
@@ -5673,7 +5690,7 @@ test-cuda-ink2-pytest: runner
 test-cuda-ink2-decode-core: runner
 	@mkdir -p .build/ci
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/ink2-decode-core.xml tests/test_inkling2_decode_core.py
-	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' .build/ci/ink2-decode-core.xml
+	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu|not generated' .build/ci/ink2-decode-core.xml
 
 # R4.48.64.21: Inkling 2 Mini's prompt attention in two passes against the pair it replaced (TEST-ONLY
 # RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE=1): the CLI's rows byte for byte on the tiny inkling2_loop file written at
@@ -5682,13 +5699,13 @@ test-cuda-ink2-decode-core: runner
 test-cuda-ink2-prompt-core: runner
 	@mkdir -p .build/ci
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/ink2-prompt-core.xml tests/test_inkling2_prompt_core.py
-	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' .build/ci/ink2-prompt-core.xml
+	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu|not generated' .build/ci/ink2-prompt-core.xml
 
 # The grouped attention products preserve the solo launches' rows and reduce their count.
 test-cuda-ink2-dense-group: runner
 	@mkdir -p .build/ci
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/ink2-dense-group.xml tests/test_inkling2_dense_group.py
-	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' .build/ci/ink2-dense-group.xml
+	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu|not generated' .build/ci/ink2-dense-group.xml
 
 # The tests anchored outside this repository (R6.68.11): torch's float32
 # forward and autograd, transformers' activations, Hugging Face tokenizers,
