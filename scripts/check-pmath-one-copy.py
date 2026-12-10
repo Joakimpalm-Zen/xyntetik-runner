@@ -11,7 +11,8 @@ Verifies four invariants on every platform (Linux, macOS, Windows):
   2. Symbol table (nm): all 17 exported pmath symbols are defined in pmath.o
      (live control) and ZERO pmath symbols (defined T/t/W/w) exist in any
      non-strict object.
-  3. Object bytes (constant pool):
+  3. Constants (the object's bytes, and the doubles its AArch64 code builds from
+     MOVZ/MOVN/MOVK immediates, which leave no eight-byte copy in the object):
      - pmath.o carries all four unfolded Cody-Waite constants (ln2_hi, ln2_lo,
        pio2_hi, pio2_lo);
      - every other strict object (--strict-obj, e.g. the five Inkling objects)
@@ -123,12 +124,69 @@ def defined_symbols(nm_cmd, obj_path):
     return defined
 
 
-def find_pmath_constants(obj_path):
+# An AArch64 move of a 16-bit immediate into a register, as llvm-objdump and GNU
+# objdump print it: `mov x9, #0xfee00000` (MOVZ, or MOVN / ORR, printed with the
+# whole value), `movz x9, #0xfee0, lsl #16`, `movk x9, #0x2e42, lsl #32`.
+_A64_MOVE = re.compile(
+    r"\b(mov|movz|movn|movk)\s+([xw])(\d+),\s*#(-?(?:0x[0-9a-f]+|\d+))(?:,\s*lsl\s*#(\d+))?",
+    re.IGNORECASE,
+)
+# a function's first line (`0000000000000478 <_p_expf>:`, `_p_expf:`): register
+# contents do not carry across it
+_FUNCTION_START = re.compile(r"^(?:[0-9a-f]+ )?<?[\w.$]+>?:\s*$", re.IGNORECASE)
+
+
+def immediate_doubles(objdump_cmd, obj_path):
+    """The 64-bit values an object builds in general registers from immediates.
+
+    Where the compiler keeps a double in a constant pool (x86-64, and some
+    AArch64 code) its eight bytes are in the object and the raw search finds
+    them. AArch64 clang more often builds the double in a register, 16 bits at
+    a time (MOVZ, then MOVK into the other halves, then FMOV to the FP
+    register), and then no eight bytes of it exist anywhere in the object: the
+    raw search reported pmath.o's Cody-Waite constants missing on every Apple
+    Silicon build, and could never see a body inlined into a non-strict object.
+    This replays each register's MOVZ/MOVN/MOVK run and returns every value the
+    x registers hold along the way. Returns (values, error)."""
+    if not objdump_cmd or not shutil.which(objdump_cmd[0]):
+        return set(), None
+    r = subprocess.run(objdump_cmd + ["-d", str(obj_path)], capture_output=True, text=True)
+    if r.returncode != 0:
+        return set(), f"objdump -d failed on {obj_path}: {r.stderr.strip()}"
+    regs, values = {}, set()
+    for line in r.stdout.splitlines():
+        if _FUNCTION_START.match(line.strip()):
+            regs.clear()
+            continue
+        m = _A64_MOVE.search(line)
+        if not m:
+            continue
+        op, kind, reg, imm, shift = m.group(1).lower(), m.group(2).lower(), m.group(3), m.group(4), m.group(5)
+        width = 64 if kind == "x" else 32
+        mask = (1 << width) - 1
+        imm, shift = int(imm, 0), int(shift or 0)
+        if op == "movk":
+            field = 0xFFFF << shift
+            value = (regs.get(reg, 0) & ~field) | ((imm & 0xFFFF) << shift)
+        elif op == "movn":
+            value = ~(imm << shift)
+        else:   # movz, or the `mov` alias printed with its whole (possibly negative) value
+            value = imm << shift
+        value &= mask
+        regs[reg] = value
+        if kind == "x":
+            values.add(value)
+    return values, None
+
+
+def find_pmath_constants(obj_path, immediates=frozenset()):
+    """The pmath constants an object carries: as eight bytes anywhere in it,
+    or built from immediates in a register (immediate_doubles)."""
     raw = Path(obj_path).read_bytes()
     found = set()
     for name, vals in PMATH_CONSTANTS.items():
         for v in vals:
-            if struct.pack("<Q", v) in raw or struct.pack(">Q", v) in raw:
+            if struct.pack("<Q", v) in raw or struct.pack(">Q", v) in raw or v in immediates:
                 found.add(name)
                 break
     return found
@@ -232,7 +290,10 @@ def main(argv):
             continue
         abs_obj = os.path.abspath(obj)
         syms = defined_symbols(nm_cmd, obj)
-        consts = find_pmath_constants(obj)
+        imms, imm_err = immediate_doubles(objdump_cmd, obj)
+        if imm_err:
+            errors.append(imm_err)
+        consts = find_pmath_constants(obj, imms)
 
         if abs_obj == pmath_path:
             seen_strict.add(abs_obj)
