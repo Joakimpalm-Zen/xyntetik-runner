@@ -340,6 +340,9 @@ def validate(doc, devices):
     classes = device_classes(devices)
     errs = []
     policy = doc.get("policy") or {}
+    if str(policy.get("admission") or "").startswith("Policy decision") and not admission_decision(doc):
+        errs.append("policy.admission leads with a decision the page cannot show: one sentence, "
+                    "'Policy decision YYYY-MM-DD: ...', ending in a full stop")
     if list(policy.get("backends") or []) != list(BACKENDS):
         errs.append(f"policy.backends must be {list(BACKENDS)}")
     for e in doc.get("exempt") or []:
@@ -834,6 +837,20 @@ def _model_heading(quals, model, width):
     return f'<tr><td colspan="{width}"><b>{_esc(model)}</b>{_esc(label)}</td></tr>'
 
 
+ADMISSION_DECISION_RE = re.compile(r"^(Policy decision \d{4}-\d{2}-\d{2}: [^.]+\.)(?: |$)")
+
+
+def admission_decision(doc):
+    """The dated decision the roster's admission policy leads with, when it
+    leads with one (policy decision 2026-12-08: the owner names the Tier 1
+    roster for the next release). docs/model-support.md shows that sentence
+    once, at the head of its overview, so the page states it beside the Tier 2
+    rows' own "Tier 1 follows pull" notes. None when the admission text leads
+    with the standing rule. One sentence, ending in a full stop."""
+    m = ADMISSION_DECISION_RE.match((doc.get("policy") or {}).get("admission") or "")
+    return m.group(1) if m else None
+
+
 def render_overview(doc, borrowed=None):
     """The validation runs at a glance, the opening of docs/model-support.md's
     rendered block (render_doc). Until 2026-10-27 this was the README's
@@ -999,8 +1016,11 @@ def render_doc(doc, borrowed=None):
     # a blank line on each side keeps the marker's HTML comment apart from
     # the legend; the <details> blocks are HTML, so no blank line falls
     # inside one
-    lines = ["", "", '<a id="overview"></a>', "## Validation runs at a glance", "",
-             render_overview(doc, borrowed), ""]
+    lines = ["", "", '<a id="overview"></a>', "## Validation runs at a glance", ""]
+    decision = admission_decision(doc)
+    if decision:
+        lines += [decision, ""]
+    lines += [render_overview(doc, borrowed), ""]
     # the anchors old links name stay, on the one list
     lines += ['<a id="models"></a><a id="tier1"></a><a id="tier2"></a><a id="tier3"></a>',
               "## Models", ""]

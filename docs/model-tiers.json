@@ -18,7 +18,7 @@
       "cuda",
       "metal"
     ],
-    "admission": "Tier 1 follows pull (policy decision 2026-10-27): it holds the project's own published files whose repository shows at least 1,000 downloads on the Hub in the last 30 days, read at each release and written into the transition that moves a row; a head or an adapter follows its base. A file under the bar, and every file another publisher maintains, is Tier 2: maintained on report, its records kept as dated evidence, never gated. A row moves back up when its repository crosses the bar at a release. An admitted row carries the pass that admitted it: the Runner version, date and device class of its validation run, written by --record from the run's result file before the row moves to Tier 1."
+    "admission": "Policy decision 2026-12-08: for the next release the owner names the Tier 1 roster; pull (the 1,000-download bar) decides only the rows he left to it, read at that release. Tier 1 follows pull (policy decision 2026-10-27): it holds the project's own published files whose repository shows at least 1,000 downloads on the Hub in the last 30 days, read at each release and written into the transition that moves a row; a head or an adapter follows its base. A file under the bar, and every file another publisher maintains, is Tier 2: maintained on report, its records kept as dated evidence, never gated. A row moves back up when its repository crosses the bar at a release. An admitted row carries the pass that admitted it: the Runner version, date and device class of its validation run, written by --record from the run's result file before the row moves to Tier 1."
   },
   "exempt": [
     {
@@ -1377,7 +1377,7 @@
       "id": "xyntetik-kvist-14b-bf16",
       "model": "Xyntetik-Kvist-14B",
       "family": "Xyntetik-Kvist-14B",
-      "tier": "tier1",
+      "tier": "tier2",
       "claim": "Built for one job, tool-calling agent loops on this runner from a 24 GB card, and not a drop-in replacement for Muse-Glimmer-30B or any general-purpose model: a dense 14B student distilled from Muse-Glimmer-30B, this is its BF16 file.",
       "architecture": "muse-glimmer",
       "upstream": {
@@ -1457,14 +1457,21 @@
           "effective": "2026-10-22",
           "reason": "Migration: published under the maintainer's Hugging Face account, Tier 1 by policy decision 1.",
           "last_validated_release": null
+        },
+        {
+          "tier": "tier2",
+          "effective": "2026-12-09",
+          "reason": "Owner decision 2026-12-08: moves to Tier 2 in the roster for the next release; it stays published.",
+          "last_validated_release": "1.5.1"
         }
-      ]
+      ],
+      "published_exception": "Owner decision 2026-12-08: the four Kvist-14B files move to Tier 2 in the roster for the next release and stay published."
     },
     {
       "id": "xyntetik-kvist-14b-q8_0",
       "model": "Xyntetik-Kvist-14B",
       "family": "Xyntetik-Kvist-14B",
-      "tier": "tier1",
+      "tier": "tier2",
       "claim": "Built for one job, tool-calling agent loops on this runner from a 24 GB card, and not a drop-in replacement for Muse-Glimmer-30B or any general-purpose model: a dense 14B student distilled from Muse-Glimmer-30B, this is its Q8_0 file.",
       "architecture": "muse-glimmer",
       "upstream": {
@@ -1544,14 +1551,21 @@
           "effective": "2026-10-22",
           "reason": "Migration: published under the maintainer's Hugging Face account, Tier 1 by policy decision 1.",
           "last_validated_release": null
+        },
+        {
+          "tier": "tier2",
+          "effective": "2026-12-09",
+          "reason": "Owner decision 2026-12-08: moves to Tier 2 in the roster for the next release; it stays published.",
+          "last_validated_release": "1.5.1"
         }
-      ]
+      ],
+      "published_exception": "Owner decision 2026-12-08: the four Kvist-14B files move to Tier 2 in the roster for the next release and stay published."
     },
     {
       "id": "xyntetik-kvist-14b-q5_0-mix",
       "model": "Xyntetik-Kvist-14B",
       "family": "Xyntetik-Kvist-14B",
-      "tier": "tier1",
+      "tier": "tier2",
       "claim": "Built for one job, tool-calling agent loops on this runner from a 24 GB card, and not a drop-in replacement for Muse-Glimmer-30B or any general-purpose model: a dense 14B student distilled from Muse-Glimmer-30B, this is its Q5_0 mix file.",
       "architecture": "muse-glimmer",
       "upstream": {
@@ -1637,14 +1651,21 @@
           "effective": "2026-10-22",
           "reason": "Migration: published under the maintainer's Hugging Face account, Tier 1 by policy decision 1.",
           "last_validated_release": null
+        },
+        {
+          "tier": "tier2",
+          "effective": "2026-12-09",
+          "reason": "Owner decision 2026-12-08: moves to Tier 2 in the roster for the next release; it stays published.",
+          "last_validated_release": "1.22.0"
         }
-      ]
+      ],
+      "published_exception": "Owner decision 2026-12-08: the four Kvist-14B files move to Tier 2 in the roster for the next release and stay published."
     },
     {
       "id": "xyntetik-kvist-14b-iq4_nl-mix",
       "model": "Xyntetik-Kvist-14B",
       "family": "Xyntetik-Kvist-14B",
-      "tier": "tier1",
+      "tier": "tier2",
       "claim": "Built for one job, tool-calling agent loops on this runner from a 24 GB card, and not a drop-in replacement for Muse-Glimmer-30B or any general-purpose model: a dense 14B student distilled from Muse-Glimmer-30B, this is its IQ4_NL mix file.",
       "architecture": "muse-glimmer",
       "upstream": {
@@ -1754,8 +1775,15 @@
           "effective": "2026-10-22",
           "reason": "Migration: published under the maintainer's Hugging Face account, Tier 1 by policy decision 1.",
           "last_validated_release": null
+        },
+        {
+          "tier": "tier2",
+          "effective": "2026-12-09",
+          "reason": "Owner decision 2026-12-08: moves to Tier 2 in the roster for the next release; it stays published.",
+          "last_validated_release": "1.22.0"
         }
-      ]
+      ],
+      "published_exception": "Owner decision 2026-12-08: the four Kvist-14B files move to Tier 2 in the roster for the next release and stay published."
     },
     {
       "id": "qwen3-30b-a3b-expq4_0-attnq8_0",
@@ -2738,7 +2766,7 @@
       "id": "qwen3-4b-runner-tooluse-lora",
       "model": "Qwen3-4B Runner ToolUse",
       "family": "Qwen3",
-      "tier": "tier2",
+      "tier": "tier1",
       "claim": "The tool-use LoRA adapter for Qwen3-4B, served with --lora on the base its card names (bartowski's Q4_K_M): an adapter, not a model.",
       "architecture": "qwen3",
       "upstream": {
@@ -2787,26 +2815,26 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.22.0",
-          "date": "2026-11-26",
-          "device_class": "windows-x86_64-cuda",
+          "runner_version": "1.24.0",
+          "date": "2026-12-09",
+          "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
+          "commit": "0d8776450e197588adee4dc54e0d550153bacaf5",
           "caps": {
-            "version": "1.22.0",
-            "os": "windows",
+            "version": "1.24.0",
+            "os": "linux",
             "arch": "x86_64",
-            "cpu_cores": 16,
+            "cpu_cores": 24,
             "gpu_backend": "cuda",
-            "gpu_name": "NVIDIA GeForce RTX 5070"
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
           },
           "output_sha256": "9a878ce06241ebaa98c9b52ec373e5ccdb72ceb80ffdd73cad2e8e736610c1b3",
           "ran": "runner -m Qwen_Qwen3-4B-Q4_K_M.gguf --lora Qwen3-4B-ToolUse-LoRA.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
-          "evidence": "tests/compatibility/tier-smoke/qwen3-4b-runner-tooluse-lora.windows-x86_64-cuda.cpu.txt",
+          "evidence": "tests/compatibility/tier-smoke/qwen3-4b-runner-tooluse-lora.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "5596516495b652cf321d7dfc7f172c1618f06b2d7ee6c69bc4aada6e7dfcfb6b",
-            "compiler": "16.2.0",
-            "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
+            "binary_sha256": "3d251b9773235a741cf2eb1ef90a857506809b8b8ff53c516b92dae2170cb22a",
+            "compiler": "15.2.0",
+            "commit": "0d8776450e197588adee4dc54e0d550153bacaf5",
             "dirty": false
           }
         },
@@ -2870,8 +2898,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.22.0",
-        "date": "2026-11-26"
+        "runner_version": "1.24.0",
+        "date": "2026-12-09"
       },
       "transitions": [
         {
@@ -2885,9 +2913,14 @@
           "effective": "2026-10-27",
           "reason": "Policy decision 2026-10-27: Tier 1 follows pull; the repository showed 639 downloads in the 30 days to 2026-10-27, under the 1,000 bar. Maintained on report; it stays published and its records stay as dated evidence.",
           "last_validated_release": "1.5.1"
+        },
+        {
+          "tier": "tier1",
+          "effective": "2026-12-09",
+          "reason": "Owner decision 2026-12-08: in the Tier 1 roster for the next release. The pass that admits it: the linux-x86_64-cuda CPU tier-smoke cell recorded at 1.24.0 on 2026-12-09, run with its base file.",
+          "last_validated_release": null
         }
-      ],
-      "published_exception": "Policy decision 2026-10-27: Tier 1 follows pull; 639 downloads in 30 days, under the 1,000 bar."
+      ]
     },
     {
       "id": "qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head",
@@ -3186,7 +3219,7 @@
       "id": "qwen3-4b-q4_k_m-bartowski",
       "model": "Qwen3-4B",
       "family": "Qwen3",
-      "tier": "tier2",
+      "tier": "tier1",
       "claim": "The base the published tool-use adapter was trained through and runs on, named by sha256 on the adapter's card: maintained on report, and run on every release only as the adapter's base in its composed smoke.",
       "architecture": "qwen3",
       "upstream": {
@@ -3320,6 +3353,12 @@
           "tier": "tier2",
           "effective": "2026-10-22",
           "reason": "Migration: the base of a Tier 1 adapter, added 2026-10-23 so the adapter's smoke can run; not on the owner's Tier 1 roster.",
+          "last_validated_release": null
+        },
+        {
+          "tier": "tier1",
+          "effective": "2026-12-09",
+          "reason": "Owner decision 2026-12-08: in the Tier 1 roster for the next release. The pass that admits it: the macos-arm64-metal Metal tier-smoke cell recorded at 1.22.0 on 2026-11-26.",
           "last_validated_release": null
         }
       ]
@@ -3630,7 +3669,7 @@
       "id": "smollm2-135m-instruct-q8_0",
       "model": "SmolLM2-135M-Instruct (Hugging Face)",
       "family": "SmolLM",
-      "tier": "tier2",
+      "tier": "tier1",
       "claim": "bartowski's Q8_0 of HuggingFaceTB's SmolLM2-135M-Instruct, the file the CI anchors, the sanitizer default and the demos run: against the publisher's BF16 checkpoint computed in float32 it reads 0.0074 ± 0.0005 mean KLD and 100% margin-qualified top-1 over 595 positions (two windows: 0.0071 and 0.0077; plain top-1 98.5%, CPU), against a bar of 0.05 and 97%.",
       "architecture": "llama",
       "upstream": {
@@ -3699,51 +3738,51 @@
         },
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.17.0",
-          "date": "2026-11-13",
+          "runner_version": "1.24.0",
+          "date": "2026-12-09",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "4934c3590189c771c73723a2aac6ff9f5cb2d06e",
+          "commit": "0d8776450e197588adee4dc54e0d550153bacaf5",
           "caps": {
-            "version": "1.17.0",
+            "version": "1.24.0",
             "os": "linux",
             "arch": "x86_64",
-            "cpu_cores": 40,
+            "cpu_cores": 24,
             "gpu_backend": "cuda",
-            "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition MIG 1g.24gb"
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
           },
           "output_sha256": "5f570ac872a4e4f39958757c4f6a37862ce18e587832ca08a641cd850ca746e2",
           "ran": "runner -m SmolLM2-135M-Instruct-Q8_0.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/smollm2-135m-instruct-q8_0.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "3eddc1c0c18be4b76dd9d2d4bfbe5b0142c97d833a6ccf634987e3ace06f303f",
-            "compiler": "13.3.0",
-            "commit": "4934c3590189c771c73723a2aac6ff9f5cb2d06e",
+            "binary_sha256": "3d251b9773235a741cf2eb1ef90a857506809b8b8ff53c516b92dae2170cb22a",
+            "compiler": "15.2.0",
+            "commit": "0d8776450e197588adee4dc54e0d550153bacaf5",
             "dirty": false
           }
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.17.0",
-          "date": "2026-11-13",
+          "runner_version": "1.24.0",
+          "date": "2026-12-09",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "4934c3590189c771c73723a2aac6ff9f5cb2d06e",
+          "commit": "0d8776450e197588adee4dc54e0d550153bacaf5",
           "caps": {
-            "version": "1.17.0",
+            "version": "1.24.0",
             "os": "linux",
             "arch": "x86_64",
-            "cpu_cores": 40,
+            "cpu_cores": 24,
             "gpu_backend": "cuda",
-            "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition MIG 1g.24gb"
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
           },
           "output_sha256": "5f570ac872a4e4f39958757c4f6a37862ce18e587832ca08a641cd850ca746e2",
           "ran": "runner -m SmolLM2-135M-Instruct-Q8_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/smollm2-135m-instruct-q8_0.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "3eddc1c0c18be4b76dd9d2d4bfbe5b0142c97d833a6ccf634987e3ace06f303f",
-            "compiler": "13.3.0",
-            "commit": "4934c3590189c771c73723a2aac6ff9f5cb2d06e",
+            "binary_sha256": "3d251b9773235a741cf2eb1ef90a857506809b8b8ff53c516b92dae2170cb22a",
+            "compiler": "15.2.0",
+            "commit": "0d8776450e197588adee4dc54e0d550153bacaf5",
             "dirty": false
           }
         }
@@ -3753,6 +3792,12 @@
           "tier": "tier2",
           "effective": "2026-11-13",
           "reason": "Joins the roster 2026-11-13 with the admitting CPU and CUDA cells from the lab lanes (R4.39.1) and a float32 reference measurement against the publisher's checkpoint, so the SmolLM family has a file with cells. Maintained on report.",
+          "last_validated_release": null
+        },
+        {
+          "tier": "tier1",
+          "effective": "2026-12-09",
+          "reason": "Owner decision 2026-12-08: in the Tier 1 roster for the next release. The pass that admits it: the linux-x86_64-cuda CPU and CUDA tier-smoke cells recorded at 1.24.0 on 2026-12-09.",
           "last_validated_release": null
         }
       ],
@@ -3765,8 +3810,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.22.0",
-        "date": "2026-11-26"
+        "runner_version": "1.24.0",
+        "date": "2026-12-09"
       }
     },
     {
@@ -10767,7 +10812,7 @@
       "id": "inkling-2-mini-selective-q6_k-expnvfp4-mix",
       "model": "Inkling 2 Mini (Thinking Machines Lab)",
       "family": "Inkling 2",
-      "tier": "tier2",
+      "tier": "tier1",
       "claim": "Text path only. Selective-precision rewrite of the publisher's Inkling 2 Mini checkpoint (via unsloth's bit-exact UD-Q8_K_XL GGUF) sized to fit a 16 GB CUDA card whole at 64K context with q8 KV rings on Linux (Runner 1.23.0+): keeps 33 of 40 NVFP4 expert stacks verbatim, re-quantizes 7 early gate_up stacks to IQ3_XXS (folded .scale), 8 tail stacks to IQ4_NL, and 146 dense/head matrices to Q6_K using an unpublished importance matrix (sha256 780f78dd...). Against the publisher's float32 reference (1,991 positions each, top-20, pre-release build ddf3f793, binary aecb5929...): opt-in CUDA route (-c 4096 -b 64, whole on device, resident prompt program; decode runs per-op device route because the resident decode step accepts NVFP4/BF16 stacks only) reads 0.00920 mean KL / 97.44% top-1 / 99.83% margin-qualified on chat and 0.01968 / 94.27% / 99.47% on raw; default fast vectorized CPU route (12 threads) reads 0.00919 / 97.44% / 99.83% on chat and 0.01968 / 94.27% / 99.47% on raw. About 2.3 times UD-Q4_K_XL's mean KL (2.28x chat, 2.25x raw) at 14.30 GB vs 17.63 GB.",
       "architecture": "inkling2_loop",
       "upstream": {
@@ -10789,7 +10834,6 @@
       ],
       "quantization": "Runner's selective rewrite (--rewrite --type-plan --type-plan-strict --imatrix, commit 5bb81dec, binary 9295c1d5...): 33/40 publisher NVFP4 expert stacks kept byte for byte (20 down blk 0-19, 13 gate_up blk 5 and 8-19), 7 gate_up stacks (blk 0-4, 6-7) IQ3_XXS with per-expert .scale folded and omitted, 8 tail stacks (blk 20-23) IQ4_NL, 144 dense attention + token_embd + output Q6_K, 144 loop gates BF16 (kept); importance matrix sha256 780f78dd... (not published)",
       "published": true,
-      "published_exception": "Policy decision 2026-10-27: Tier 1 follows pull; a new repository (published 2026-12-01) has no downloads yet.",
       "vision_upstream": true,
       "envelope": {
         "features": [
@@ -10814,13 +10858,13 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.23.0",
-          "date": "2026-12-01",
+          "runner_version": "1.24.0",
+          "date": "2026-12-09",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "13df766032f9f1f51cbea877d89eefb8874ef737",
+          "commit": "0d8776450e197588adee4dc54e0d550153bacaf5",
           "caps": {
-            "version": "1.23.0",
+            "version": "1.24.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -10831,21 +10875,21 @@
           "ran": "runner -m Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf --serve -c 1024 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "6c6c090bc16e3a2e31ee2bc92f7edea9de0354de3e6643c6632ffddab353311a",
-            "compiler": "13.3.0",
-            "commit": "13df766032f9f1f51cbea877d89eefb8874ef737",
+            "binary_sha256": "3d251b9773235a741cf2eb1ef90a857506809b8b8ff53c516b92dae2170cb22a",
+            "compiler": "15.2.0",
+            "commit": "0d8776450e197588adee4dc54e0d550153bacaf5",
             "dirty": false
           }
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.23.0",
-          "date": "2026-12-01",
+          "runner_version": "1.24.0",
+          "date": "2026-12-09",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "13df766032f9f1f51cbea877d89eefb8874ef737",
+          "commit": "0d8776450e197588adee4dc54e0d550153bacaf5",
           "caps": {
-            "version": "1.23.0",
+            "version": "1.24.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -10856,9 +10900,9 @@
           "ran": "env RUNNER_INKLING2_CUDA=1 runner -m Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "6c6c090bc16e3a2e31ee2bc92f7edea9de0354de3e6643c6632ffddab353311a",
-            "compiler": "13.3.0",
-            "commit": "13df766032f9f1f51cbea877d89eefb8874ef737",
+            "binary_sha256": "3d251b9773235a741cf2eb1ef90a857506809b8b8ff53c516b92dae2170cb22a",
+            "compiler": "15.2.0",
+            "commit": "0d8776450e197588adee4dc54e0d550153bacaf5",
             "dirty": false
           }
         },
@@ -10877,14 +10921,20 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.23.0",
-        "date": "2026-12-01"
+        "runner_version": "1.24.0",
+        "date": "2026-12-09"
       },
       "transitions": [
         {
           "tier": "tier2",
           "effective": "2026-12-01",
           "reason": "Admitted at Tier 2 with Runner 1.23.0 on the float32 anchor (both CPU default and opt-in CUDA routes), protocol gates (difftok, check-vocab-types, template-conformance, tool-protocol CPU and CUDA), and linux-x86_64-cuda CPU + CUDA tier-smoke cells; Tier 1 follows pull (policy decision 2026-10-27).",
+          "last_validated_release": null
+        },
+        {
+          "tier": "tier1",
+          "effective": "2026-12-09",
+          "reason": "Owner decision 2026-12-08: in the Tier 1 roster for the next release. The pass that admits it: the linux-x86_64-cuda CPU and CUDA tier-smoke cells recorded at 1.24.0 on 2026-12-09.",
           "last_validated_release": null
         }
       ]
@@ -10893,7 +10943,7 @@
       "id": "inkling-2-mini-selective-q6_k-expiq3_xxs-mix",
       "model": "Inkling 2 Mini (Thinking Machines Lab)",
       "family": "Inkling 2",
-      "tier": "tier2",
+      "tier": "tier1",
       "claim": "Text path only. Selective-precision GGUF of the publisher's Inkling 2 Mini checkpoint (via unsloth's bit-exact UD-Q8_K_XL GGUF) made to run whole on a 16 GB CUDA card at a 102,400-token context with a q8 K/V ring on Linux (Runner 1.24.0+): all 128 experts kept, the publisher's NVFP4 down stacks of layers 0-19 byte for byte, all 24 gate_up stacks IQ3_XXS and the 4 tail down stacks IQ4_NL with their block scales (and the gate_up codes) refit against each expert's outputs outside Runner, and 146 dense/head matrices Q6_K using an unpublished importance matrix (sha256 780f78dd...). Against the publisher's float32 reference (1,991 positions each, top-20, Runner 1.24.0 release binary 16340f21...): CPU route (float32 K/V) reads 0.0326 mean KL / 92.92% top-1 / 98.94% margin-qualified on raw and 0.0199 / 95.73% / 99.15% on chat; opt-in CUDA route (-c 102400 -b 256, q8 ring, whole on device, resident prompt program) reads 0.0327 / 92.97% / 99.07% on raw and 0.0215 / 95.53% / 99.09% on chat. On its card's sealed 8-document gate (20,792 positions, CPU, float32 K/V) it reads 0.01763 / 93.56% / 99.42%, and the 14.30 GB selective file's summed KL is 0.47 of its own (R = 2.1288) at 14.30 GB vs 12.22 GB.",
       "architecture": "inkling2_loop",
       "upstream": {
@@ -10915,7 +10965,6 @@
       ],
       "quantization": "Three stages. Stage 1, Runner's selective rewrite on the released 1.23.0 Linux binary (sha256 6c6c090b...): --rewrite --type-plan plan.json (published, sha256 850fec88...) --type-plan-strict --imatrix (sha256 780f78dd..., not published): 146 dense attention + token_embd + output Q6_K, 24 gate_up stacks IQ3_XXS (per-expert .scale folded and omitted for the 20 the parent stores in NVFP4), 4 down stacks (blk 20-23) IQ4_NL, every other tensor as the parent stores it (20 NVFP4 down stacks blk 0-19 and their .scale, 176 BF16 incl. 144 loop gates). Stages 2-3, outside Runner (code not public yet): the block scales of the 24 IQ3_XXS gate_up and 4 IQ4_NL down stacks refit against each expert's outputs on recorded inputs, and the IQ3_XXS gate_up codes searched by greedy coordinate descent against the same output error; the other 696 of 724 tensors are stage 1's byte for byte. 724 tensors: F32 354, BF16 176, Q6_K 146, IQ3_XXS 24, NVFP4 20, IQ4_NL 4.",
       "published": true,
-      "published_exception": "Policy decision 2026-10-27: Tier 1 follows pull, read at each release; the repository was published 2026-12-05, after Runner 1.24.0's release, so no release has read it yet.",
       "vision_upstream": true,
       "envelope": {
         "features": [
@@ -10941,10 +10990,10 @@
         "cpu": {
           "kind": "gate",
           "runner_version": "1.24.0",
-          "date": "2026-12-08",
+          "date": "2026-12-09",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
+          "commit": "0d8776450e197588adee4dc54e0d550153bacaf5",
           "caps": {
             "version": "1.24.0",
             "os": "linux",
@@ -10957,19 +11006,19 @@
           "ran": "runner -m Inkling-2-Mini-selective-q6_k-expiq3_xxs-mix.gguf --serve -c 1024 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "16340f21080120af2674056f81fec73bb44aecf722fac6e2dd1cbbd5fa82b905",
-            "compiler": "13.3.0",
-            "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
+            "binary_sha256": "3d251b9773235a741cf2eb1ef90a857506809b8b8ff53c516b92dae2170cb22a",
+            "compiler": "15.2.0",
+            "commit": "0d8776450e197588adee4dc54e0d550153bacaf5",
             "dirty": false
           }
         },
         "cuda": {
           "kind": "gate",
           "runner_version": "1.24.0",
-          "date": "2026-12-08",
+          "date": "2026-12-09",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
+          "commit": "0d8776450e197588adee4dc54e0d550153bacaf5",
           "caps": {
             "version": "1.24.0",
             "os": "linux",
@@ -10982,9 +11031,9 @@
           "ran": "env RUNNER_INKLING2_CUDA=1 runner -m Inkling-2-Mini-selective-q6_k-expiq3_xxs-mix.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "16340f21080120af2674056f81fec73bb44aecf722fac6e2dd1cbbd5fa82b905",
-            "compiler": "13.3.0",
-            "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
+            "binary_sha256": "3d251b9773235a741cf2eb1ef90a857506809b8b8ff53c516b92dae2170cb22a",
+            "compiler": "15.2.0",
+            "commit": "0d8776450e197588adee4dc54e0d550153bacaf5",
             "dirty": false
           }
         },
@@ -11004,13 +11053,19 @@
           "reason": null
         },
         "runner_version": "1.24.0",
-        "date": "2026-12-08"
+        "date": "2026-12-09"
       },
       "transitions": [
         {
           "tier": "tier2",
           "effective": "2026-12-08",
           "reason": "Admitted at Tier 2 with Runner 1.24.0 on the float32 anchor (CPU float32 K/V and opt-in CUDA q8-ring routes), protocol gates (difftok, check-vocab-types, template-conformance, tool-protocol CPU and CUDA), and linux-x86_64-cuda CPU + CUDA tier-smoke cells on the released 1.24.0 Linux binary; Tier 1 follows pull (policy decision 2026-10-27).",
+          "last_validated_release": null
+        },
+        {
+          "tier": "tier1",
+          "effective": "2026-12-09",
+          "reason": "Owner decision 2026-12-08: in the Tier 1 roster for the next release. The pass that admits it: the linux-x86_64-cuda CPU and CUDA tier-smoke cells recorded at 1.24.0 on 2026-12-09.",
           "last_validated_release": null
         }
       ]
@@ -11168,7 +11223,7 @@
       "id": "olmo-3-7b-think-q8_0",
       "model": "OLMo 3 7B Think",
       "family": "OLMo 2 / OLMo 3",
-      "tier": "tier2",
+      "tier": "tier1",
       "claim": "The 7B file exceeds the owned 8 GB macos-arm64-metal device; Metal is a declared file/hardware limit. Against the publisher's float32 reference Runner reads 1.3671e-03 mean KL and 100% margin-qualified top-1; llama.cpp on the same file reads 9.1434e-02 and 95.77%, but it applies this file's YaRN attention factor twice (ggml-org/llama.cpp#33191); with that corrected it reads 2.397744e-03 against Runner's 1.290873e-03. CPU LoRA training is supported; GPU training is refused.",
       "architecture": "olmo2",
       "upstream": {
@@ -11213,51 +11268,51 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.21.0",
-          "date": "2026-11-25",
+          "runner_version": "1.24.0",
+          "date": "2026-12-09",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "4020cee507f616c7015ba97fe40def05418f7a7f",
+          "commit": "0d8776450e197588adee4dc54e0d550153bacaf5",
           "caps": {
-            "version": "1.21.0",
+            "version": "1.24.0",
             "os": "linux",
             "arch": "x86_64",
-            "cpu_cores": 16,
+            "cpu_cores": 24,
             "gpu_backend": "cuda",
-            "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition MIG 1g.24gb"
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
           },
           "output_sha256": "89360cee1c4ce4b6c2bc9e077edc171c54dd175125535ff235e4aca967f383f7",
           "ran": "runner -m Olmo-3-7B-Think-Q8_0.gguf --serve -c 4096 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=3072 stream=false",
           "evidence": "tests/compatibility/tier-smoke/olmo-3-7b-think-q8_0.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "5b294f6c90d1ad3fdb757e1057abefcdea7d90f3987b2917bdc02141608515e6",
-            "compiler": "13.3.0",
-            "commit": "4020cee507f616c7015ba97fe40def05418f7a7f",
+            "binary_sha256": "3d251b9773235a741cf2eb1ef90a857506809b8b8ff53c516b92dae2170cb22a",
+            "compiler": "15.2.0",
+            "commit": "0d8776450e197588adee4dc54e0d550153bacaf5",
             "dirty": false
           }
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.21.0",
-          "date": "2026-11-25",
+          "runner_version": "1.24.0",
+          "date": "2026-12-09",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "4020cee507f616c7015ba97fe40def05418f7a7f",
+          "commit": "0d8776450e197588adee4dc54e0d550153bacaf5",
           "caps": {
-            "version": "1.21.0",
+            "version": "1.24.0",
             "os": "linux",
             "arch": "x86_64",
-            "cpu_cores": 16,
+            "cpu_cores": 24,
             "gpu_backend": "cuda",
-            "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition MIG 1g.24gb"
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
           },
           "output_sha256": "89360cee1c4ce4b6c2bc9e077edc171c54dd175125535ff235e4aca967f383f7",
           "ran": "runner -m Olmo-3-7B-Think-Q8_0.gguf --serve -c 4096 -b 64; POST /v1/chat/completions temperature=0 max_tokens=3072 stream=false",
           "evidence": "tests/compatibility/tier-smoke/olmo-3-7b-think-q8_0.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "5b294f6c90d1ad3fdb757e1057abefcdea7d90f3987b2917bdc02141608515e6",
-            "compiler": "13.3.0",
-            "commit": "4020cee507f616c7015ba97fe40def05418f7a7f",
+            "binary_sha256": "3d251b9773235a741cf2eb1ef90a857506809b8b8ff53c516b92dae2170cb22a",
+            "compiler": "15.2.0",
+            "commit": "0d8776450e197588adee4dc54e0d550153bacaf5",
             "dirty": false
           }
         },
@@ -11276,8 +11331,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.21.0",
-        "date": "2026-11-25"
+        "runner_version": "1.24.0",
+        "date": "2026-12-09"
       },
       "measurements": [
         "**Chat smoke request:** the initial 600-token linux-x86_64-cuda CPU/CUDA attempts reached the cap with empty content and wrote no pin. The fixed rerun uses max_tokens 3072, context 4096, the same greedy prompt and fact/length guards, and no ignored thinking flag. Pin and comparison on that class both use taskset -c 0-15; no per-backend request tuning.",
@@ -11289,6 +11344,12 @@
           "tier": "tier2",
           "effective": "2026-11-24",
           "reason": "R4.50.6: publisher float32 admission bar passed on this exact file, with llama.cpp as the second read; backend smoke cells remain unrecorded until their scheduled runs.",
+          "last_validated_release": null
+        },
+        {
+          "tier": "tier1",
+          "effective": "2026-12-09",
+          "reason": "Owner decision 2026-12-08: in the Tier 1 roster for the next release. The pass that admits it: the linux-x86_64-cuda CPU and CUDA tier-smoke cells recorded at 1.24.0 on 2026-12-09.",
           "last_validated_release": null
         }
       ]
