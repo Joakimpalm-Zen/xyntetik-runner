@@ -59,10 +59,13 @@ def _line(text, side):
 
 
 FIXTURES = [
+    "attn-split-hd32.gguf",
     "test-apertus-train.gguf",
     "test-apertus-wide.gguf",
     "test-bf16.gguf",
+    "test-bridge-nemo.gguf",
     "test-clef.gguf",
+    "test-deepseek2.gguf",
     "test-es-mlock.gguf",
     "test-es.gguf",
     "test-es8.gguf",
@@ -72,6 +75,11 @@ FIXTURES = [
     "test-gemma3.gguf",
     "test-gemma4.gguf",
     "test-granite.gguf",
+    "test-iq2s-prefill.gguf",
+    "test-iq2xs-prefill.gguf",
+    "test-iq2xxs-prefill.gguf",
+    "test-iq3s-prefill.gguf",
+    "test-iq3xxs-prefill.gguf",
     "test-iq4nl-prefill.gguf",
     "test-lfm2-moe.gguf",
     "test-lfm2.gguf",
@@ -161,9 +169,20 @@ FIXTURES = [
     "test-qk.gguf",
     "test-qwen4exp.gguf",
     "test-rope-local.gguf",
+    "test-spark.gguf",
+    "test-spec-cpu-granite.gguf",
+    "test-spec-cpu-nemotron.gguf",
     "test-yarn.gguf",
     "test.gguf",
 ]
+
+
+# R6.161.9: fixtures the fit cannot answer for yet, declared so their family stays in the test: each must exist and
+# must still get no answer from the fit; once the fit answers (R6.141 is moving the Inkling 2 fit), the case fails
+# until the file moves into FIXTURES.
+FIT_NO_ANSWER = {
+    "test-inkling2-tiny-f32.gguf": "the fit has no answer for an Inkling 2 file yet",
+}
 
 
 def _make_list(var):
@@ -208,13 +227,21 @@ def test_the_declared_fixtures_are_the_ones_test_python_builds():
     built = set(_make_list("ROOT_PYTEST_FIXTURES")) | set(_make_list("FIT_FIXTURE_TARGETS"))
     text = (ROOT / "Makefile").read_text(encoding="utf-8")
     targets = {t for m in re.finditer(r"^([^\s:#=][^:=]*?):(?!=)", text, re.M) for t in m.group(1).split()}
-    for name in FIXTURES:
-        if name in targets:
-            assert name in built, f"{name} has a target but test-python does not build it"
-        else:
-            assert re.match(r"test-moe-fixture\.|test-moe-train\.|test-lora\.merged\.gguf$", name), \
-                f"{name} has no target and is not a file a test-python prerequisite writes"
-    assert len(FIXTURES) == len(set(FIXTURES))
+    for name in [*FIXTURES, *FIT_NO_ANSWER]:
+        if name in built:
+            continue
+        assert name not in targets, f"{name} has a target but test-python does not build it"
+        assert re.match(r"test-moe-fixture\.|test-moe-train\.|test-lora\.merged\.gguf$", name), \
+            f"{name} is not built by test-python and is not a file a test-python prerequisite writes"
+    assert len(FIXTURES) == len(set(FIXTURES)) and not set(FIXTURES) & set(FIT_NO_ANSWER)
+
+
+@pytest.mark.parametrize("name", sorted(FIT_NO_ANSWER))
+def test_a_declared_file_the_fit_cannot_answer_for_yet(runner_bin, name):
+    assert (ROOT / name).exists(), f"{name} is a declared fixture and is missing: make test-python builds it"
+    rc, fit = _fit(runner_bin, name, 256)
+    assert rc != 0 or fit is None, f"the fit now answers for {name}: move it from FIT_NO_ANSWER into FIXTURES"
+    pytest.skip(FIT_NO_ANSWER[name])
 
 
 @pytest.mark.parametrize("name", FIXTURES)
