@@ -12,10 +12,13 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+from _nested_make import nested_make_env  # noqa: E402
 
 SSM_FUNCS = (
     "mamba2_ssd_core_serial",
@@ -41,6 +44,7 @@ def _model_compile_cmd(make_cmd, extra_make_args):
     p = subprocess.run(
         [make_cmd, "-Bn", "--no-print-directory", *extra_make_args, "runner"],
         cwd=ROOT,
+        env=nested_make_env(),   # R6.161.8: the "default" build is the default, whatever make runs this test
         capture_output=True,
         text=True,
         check=True,
