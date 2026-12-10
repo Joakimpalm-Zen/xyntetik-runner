@@ -1425,5 +1425,68 @@ class RunnerBinaryName(unittest.TestCase):
             self.assertFalse(self.BARE.search(line) and "runner.exe" not in line, line)
 
 
+class NoEmptyCudaVisibleDevices(unittest.TestCase):
+    """An empty CUDA_VISIBLE_DEVICES hides the CUDA card on Linux and not on
+    Windows, where the driver reads the empty value as unset (R6.152.8.1): a
+    test copied with it ran with the device visible there and failed for a
+    reason it did not name. The no-device environment comes from
+    tests/_no_device.py (-1, which hides the card on both); --gpu off is the
+    runner's own word for it. No test, script, tool, workflow, Makefile line
+    or checklist line sets the variable empty again.
+
+    The scan covers what runs, or tells someone to run, today: tests/,
+    scripts/, tools/, .github/, the Makefile and docs/release-checklist.md.
+    The committed records of past runs (docs/golden-pass-evidence/ and the
+    docs/*-evidence/ directories) are left as they ran and are outside it."""
+
+    SCAN_DIRS = ("tests", "scripts", "tools", ".github")
+    SCAN_FILES = ("Makefile", "docs/release-checklist.md")
+    SUFFIXES = {".py", ".sh", ".ps1", ".bat", ".cmd", ".txt", ".md", ".yml", ".yaml", ".mk", ".json", ".toml", ""}
+    SELF = {"tests/test_ci_contracts.py"}   # the pattern's own examples, below
+    # the shell and Make spelling (= then a space, a line continuation or the end of the line), the quoted empty
+    # value after = or : (Python keywords and dicts, PowerShell, YAML), and a quoted empty second argument
+    # (os.environ.setdefault, putenv)
+    EMPTY = re.compile(r'''CUDA_VISIBLE_DEVICES(?:=(?=[ \t]|\\|$)|["']?\]?\s*[:=]\s*(?:""|'')(?![\w"'])'''
+                       r'''|["']\s*,\s*(?:""|'')\s*\))''')
+
+    def _files(self):
+        paths = [ROOT / f for f in self.SCAN_FILES]
+        for d in self.SCAN_DIRS:
+            paths += [p for p in sorted((ROOT / d).rglob("*")) if p.is_file() and p.suffix in self.SUFFIXES]
+        for p in paths:
+            rel = p.relative_to(ROOT).as_posix()
+            if rel in self.SELF or p.stat().st_size > 4 << 20:
+                continue
+            try:
+                yield rel, p.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue   # a binary fixture
+
+    def test_nothing_sets_cuda_visible_devices_empty(self):
+        bad = [f"{rel}:{n}: {line.strip()}" for rel, text in self._files()
+               for n, line in enumerate(text.splitlines(), 1) if self.EMPTY.search(line)]
+        self.assertEqual(bad, [], "hide the CUDA card with tests/_no_device.py (CUDA_VISIBLE_DEVICES=-1) or "
+                                  "--gpu off: an empty value hides nothing on Windows")
+
+    def test_the_scan_reads_the_files_it_names(self):
+        seen = {rel for rel, _ in self._files()}
+        for rel in ("Makefile", "docs/release-checklist.md", "tests/_no_device.py", "scripts/ci-pr-sanitized.py",
+                    "tests/test_fit_json.py"):
+            self.assertIn(rel, seen)
+
+    def test_the_pattern_catches_the_spellings_it_was_written_for(self):
+        v = "CUDA_VISIBLE_DEVICES"
+        for line in (f'{v}= RUNNER_ALLOW_UNVERIFIED_QWEN4=1 ./runner \\', f'export {v}=', f'SAN = {v}= X=8 \\',
+                     f'set {v}=', f'    {v}="",', f'    return {{**env, "{v}": "", **(extra or {{}})}}',
+                     f'env = dict(os.environ, {v}="")', f'env["{v}"] = ""', f"env['{v}'] = ''",
+                     f"$env:{v} = ''", f'      {v}: ""', f'{v}="" HF_HUB_OFFLINE=1 pytest',
+                     f'os.environ.setdefault("{v}", "")', f'run(exe, m, {v}="", RUNNER_X=1)'):
+            self.assertTrue(self.EMPTY.search(line), line)
+        for line in (f'{v}=-1 HF_HUB_OFFLINE=1 pytest', f'env={{"{v}": None}}', f'"{v}", "CUDA_DEVICE_ORDER",',
+                     f'{v}=<your GPU or MIG device>', f"lines.append(f\"{v} is {{os.environ['{v}']!r}}\")",
+                     f'if "{v}" in os.environ:', f'{v}=0 ./test-gpu-identity', f'no_device = {{"{v}": "-1"}}'):
+            self.assertFalse(self.EMPTY.search(line), line)
+
+
 if __name__ == "__main__":
     unittest.main()

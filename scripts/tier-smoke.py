@@ -20,8 +20,9 @@ lora field, through scripts/model-tiers.py's own record().
 The device class is matched from this machine's --caps against
 docs/device-evidence.json, or named with --device-class. A CPU cell of a GPU
 class runs with the GPU visible and --backend cpu: the smoke serves it with
---gpu off itself, and a hidden GPU (CUDA_VISIBLE_DEVICES empty) leaves --caps
-with no GPU, which matches no GPU class. When no class matches, the refusal
+--gpu off itself, and a hidden GPU (CUDA_VISIBLE_DEVICES=-1; an empty value
+hides it on Linux but not on Windows) leaves --caps with no GPU, which matches
+no GPU class. When no class matches, the refusal
 lists every class with the caps fields it expected otherwise.
 
 Why the chat path: `runner -p` is a raw one-shot prompt with no chat
@@ -188,8 +189,9 @@ def no_class_message(caps, classes, where):
     if caps.get("gpu_backend") is None:
         if "CUDA_VISIBLE_DEVICES" in os.environ:
             lines.append(f"CUDA_VISIBLE_DEVICES is {os.environ['CUDA_VISIBLE_DEVICES']!r} "
-                         f"in this environment, and an empty value or an index with no "
-                         f"device hides the GPU from the runner.")
+                         f"in this environment, and -1 or an index with no device hides "
+                         f"the GPU from the runner (an empty value does on Linux, not on "
+                         f"Windows).")
         named = " or ".join(f"--device-class {c}" for c in hidden_gpu) or "--device-class ID"
         lines.append("A CPU cell of a GPU class is run on that class's machine with the "
                      "GPU visible and --backend cpu (the smoke serves with --gpu off "

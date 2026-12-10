@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 sys.path.insert(0, str(ROOT / "scripts"))
 import test_inkling2_hardening as h  # noqa: E402
 import score_record  # noqa: E402
+from _no_device import no_device_env  # noqa: E402
 
 TEXT = "the quick brown fox jumps over the lazy dog and keeps on running.\n"
 
@@ -65,7 +66,7 @@ def test_train_gpu_reports_inkling2_cpu_reference(runner_bin, tiny_ink2, tmp_pat
             "--lora-rank", "4", "-s", "7", "--gpu", "off"]
     cpu = tmp_path / "cpu.gguf"
     requested = tmp_path / "requested.gguf"
-    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+    env = no_device_env()
     _run(runner_bin, [*args, "--train-out", cpu], tmp_path, env=env)
     run = _run(runner_bin, [*args, "--train-gpu", "--train-out", requested], tmp_path, env=env)
     reason = "inkling2_loop uses the serial float32 CPU reference route for training"

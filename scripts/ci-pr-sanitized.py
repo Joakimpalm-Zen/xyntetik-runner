@@ -10,6 +10,9 @@ import sys
 import time
 from xml.etree import ElementTree
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+from _no_device import NO_DEVICE  # noqa: E402  (the one no-device environment, R6.152.8.1)
+
 
 FLOOR = (
     "tests/test_session_image_refusal.py",
@@ -42,7 +45,7 @@ def run_file(root, path, artifacts, timeout):
         ASAN_OPTIONS="detect_leaks=1",
         UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1",
         LSAN_OPTIONS=f"suppressions={root / 'tests/lsan.supp'}",
-        CUDA_VISIBLE_DEVICES="",
+        **NO_DEVICE,
         RUNNER_TEST_GPU_OFF="1",
         RUNNER_TEST_TIMEOUT_SCALE="8",
         PYTHONPATH=os.pathsep.join(str(root / p) for p in ("tests", "python/src")),

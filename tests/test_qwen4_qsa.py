@@ -26,6 +26,9 @@ import sys
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+from _no_device import NO_DEVICE  # noqa: E402
+
 # whether this build's device backend takes qwen4exp: CUDA does; Metal declines it in its admission (metal.m) and
 # runs it on the CPU, so a Metal build has no device route to hold (R22.11 PR 3a)
 BACKEND_TAKES_QWEN4 = sys.platform != "darwin"
@@ -217,7 +220,9 @@ def test_a_device_start_that_fails_leaves_the_cpu_cap(runner_bin, sparse):
     device does not start (the seam stands in for a device, and none is visible). The CPU run that follows
     decides its context again as a --gpu off load does: the CPU's cap, not the device's hold of top_k (8 tokens
     on this toy), so a prompt longer than the hold runs."""
-    rc, out, err = run(runner_bin, sparse, "-p", TEXT, "-n", "2", CUDA_VISIBLE_DEVICES="",
+    # NO_DEVICE, not an empty CUDA_VISIBLE_DEVICES: on Windows the empty form left the card visible, the device
+    # started, the context stayed at the device's hold and this prompt was refused (R6.152.8.1)
+    rc, out, err = run(runner_bin, sparse, "-p", TEXT, "-n", "2", **NO_DEVICE,
                        RUNNER_TEST_QWEN4_DEVICE_ROUTE=1, RUNNER_ALLOW_UNVERIFIED_QWEN4=1)
     assert rc == 0 and out, err[-600:]
     assert err.count("the device did not start; the context is decided again for the CPU route") == 1, err[-600:]
