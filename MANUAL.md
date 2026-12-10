@@ -3821,7 +3821,9 @@ allocates (activations, attention and MoE staging, recurrent state, TC2/Q8X
 scratch, per-layer KV and KV gather, and `moe-limb` scratch on full-offload
 candidates that take it) plus a driver allocation-rounding allowance (fitted on
 Linux; Windows uses the same form until measured), and when `--parallel` is
-greater than 1 the shared decode microbatch buffers are charged once. On a
+greater than 1 the shared decode microbatch buffers are charged once. Training
+(`--train-gpu`) is a separate mode with its own buffers and is not part of
+serving's instance table. On a
 discrete GPU the RAM figure includes the whole KV cache, offloaded layers too,
 because the host keeps the authoritative copy of every layer's cache. When the
 weights and that flat cache do not fit the budget, a load gives sliding-window

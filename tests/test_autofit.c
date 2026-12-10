@@ -961,15 +961,17 @@ static void test_gpu_inst_charge_and_window(const char *fixture) {
     uint64_t c_no_limb = model_gpu_inst_charge(&S, NULL, NULL);
     uint64_t c_limb = model_gpu_inst_charge(&Sl, NULL, NULL);
     ck(c_limb > c_no_limb, "inst charge: limb adds its 4 rows directly through the table");
-    // Header shape == loader shape on test.gguf (CPU-only, no card needed)
+    // Builder arithmetic parity on test.gguf: header fit vs model_gpu_base_shape
+    // on a loaded model_t given identical route flags (CPU-only; real loader
+    // flag parity is checked field-by-field in tests/test_cuda_fit_hybrid.py).
     if (fixture) {
         gguf_file g;
         if (gguf_open_header(&g, fixture)) {
             model_fit f = {0};
-            ck(model_fit_report(&g, 512, false, GPU_AUTO, &f), "shape parity: header report");
+            ck(model_fit_report(&g, 512, false, GPU_AUTO, &f), "builder arithmetic: header report");
             f.gpu_cc_major = 8;
-            ck(model_fit_gpu(&g, &f, 1ull << 40, 0, 0, false), "shape parity: header fit");
-            ck(!f.gpu_tc2_assumed, "shape parity: explicit cc_major clears tc2_assumed");
+            ck(model_fit_gpu(&g, &f, 1ull << 40, 0, 0, false), "builder arithmetic: header fit");
+            ck(!f.gpu_tc2_assumed, "builder arithmetic: explicit cc_major clears tc2_assumed");
             model_params mp;
             memset(&mp, 0, sizeof mp);
             mp.n_ctx = 512; mp.n_batch = 64; mp.gpu_mode = GPU_OFF;
@@ -988,10 +990,10 @@ static void test_gpu_inst_charge_and_window(const char *fixture) {
                 uint64_t mraw = 0, mallow = 0;
                 model_gpu_inst_charge(&Sm, &mraw, &mallow);
                 ck(f.gpu_inst_raw == mraw && f.gpu_inst_allow == mallow,
-                   "shape parity: header model_fit_gpu matches loaded model_t byte for byte");
+                   "builder arithmetic: header fit equals model_gpu_base_shape on loaded model_t given identical flags");
                 model_free(&m);
             } else {
-                ck(0, "shape parity: test.gguf loads");
+                ck(0, "builder arithmetic: test.gguf loads");
             }
             gguf_close(&g);
         }

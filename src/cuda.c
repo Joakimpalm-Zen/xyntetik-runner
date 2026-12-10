@@ -4078,12 +4078,6 @@ static bool cuda_instance_shape(model_t *m, gpu_t *g, const cuda_dims *D,
     uint64_t replay_cells = 0;
     bool twin_on = false, limb_on = false;
     if (m->n_expert > 0) {
-        if (m->moe_hot_n) {
-            int hx = m->n_embd;
-            for (int l = 0; l < m->n_layer; l++)
-                if (model_q_dim(m, l) > hx) hx = model_q_dim(m, l);
-            g->hot_xdim = hx;
-        }
         g->moe_renorm = m->expert_norm_w ? 1 : 0;
         if (model_moe_replay_on()) {
             int np = 0;
@@ -4121,6 +4115,7 @@ static bool cuda_instance_shape(model_t *m, gpu_t *g, const cuda_dims *D,
                          replay_on, replay_cells,
                          k_bytes, v_bytes, (uint64_t)m->gpu_layers, kvg_row, S);
     // Mirror shape widths back into gpu_t runtime fields.
+    if (S->moe_hot) g->hot_xdim = (int)S->xdim;
     if (S->mtp_snap) g->snap_rows = (int)S->snap_rows;
     if (S->q8x) g->q8x_cap = (int)S->q8x_cap;
     if (S->tc2) g->xh_cap = (int)S->xh_cap;
@@ -7456,6 +7451,8 @@ static bool gpu_moe_ffn_hot(gpu_t *g, model_t *m, const layer_t *ly, int tn, int
     CUdeviceptr bank = w->hot_bank[l];
     hot_prof_init(m);
     double t0 = hotp.on ? hot_now() : 0;
+    // h_hot_x is allocated at start to S->xdim (the widest activation width across
+    // all layers), so xdim > g->hot_xdim is a defensive guard only — no lazy alloc.
     if (xdim > g->hot_xdim) return false;
     if (!enc_router(g, m, ly->ffn_gate_inp, g->xb, xdim, g->moe_logits, n_embd, ne,
                     w->gib[l], tn) ||

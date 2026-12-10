@@ -25,6 +25,33 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIT = re.compile(r"fit: \(bytes: fixed (\d+), headroom (\d+)\)")
 PLAN = re.compile(r"gpu-split: \(bytes: fixed (\d+), headroom (\d+)\)")
+FIT_SHAPE = re.compile(r"fit: \(shape: ([^)]+)\)")
+PLAN_SHAPE = re.compile(r"gpu-split: \(shape: ([^)]+)\)")
+INIT_SHAPE = re.compile(r"gpu-init: \(shape: ([^)]+)\)")
+
+
+def _parse_shape(line):
+    return dict(tok.split("=", 1) for tok in line.split())
+
+
+def _assert_shape_parity(name, fit_err, load_err):
+    fs = FIT_SHAPE.search(fit_err)
+    ps = PLAN_SHAPE.search(load_err)
+    ins = INIT_SHAPE.search(load_err)
+    assert fs and ps and ins, (name, fit_err[-1500:], load_err[-1500:])
+    fit_fields = _parse_shape(fs.group(1))
+    plan_fields = _parse_shape(ps.group(1))
+    init_fields = _parse_shape(ins.group(1))
+    assert fit_fields == plan_fields, (name, {k: (fit_fields.get(k), plan_fields.get(k))
+                                              for k in set(fit_fields) | set(plan_fields)
+                                              if fit_fields.get(k) != plan_fields.get(k)})
+    # gpu-init widens win from spare budget (so win/raw/allow scale); every geometry and
+    # route-flag field must match fit field by field.
+    non_win = {k: v for k, v in fit_fields.items() if k not in ("win", "raw", "allow")}
+    init_non_win = {k: v for k, v in init_fields.items() if k not in ("win", "raw", "allow")}
+    assert non_win == init_non_win, (name, {k: (non_win.get(k), init_non_win.get(k))
+                                            for k in set(non_win) | set(init_non_win)
+                                            if non_win.get(k) != init_non_win.get(k)})
 
 # (id, generator, its arguments, its environment)
 FAMILIES = [
@@ -104,6 +131,9 @@ def test_the_fit_charges_the_instance_the_loader_plans(runner_bin, models, name)
     fit_fixed, fit_head = int(f.group(1)), int(f.group(2))
     plan_fixed, plan_head = int(p.group(1)), int(p.group(2))
     assert fit_fixed - fit_head == plan_fixed - plan_head, (name, fit_fixed, fit_head, plan_fixed, plan_head)
+    # R3.82.6 PR-B: field-by-field shape parity between --info fit, the split planner's
+    # minimum-window shape, and the loader's actual cuda_instance_shape.
+    _assert_shape_parity(name, fit.stderr, load.stderr)
     # R10.32: the JSON form's placement is the same plan, read against the load directly
     place = _json_placement(runner_bin, model, ["-c", ctx], extra)
     assert place["scratch_and_headroom_bytes"] - place["headroom_bytes"] == plan_fixed - plan_head, (name, place)
@@ -148,6 +178,7 @@ def test_the_fit_charges_a_load_whose_experts_stay_on_the_host(runner_bin, tmp_p
     assert f and p and fw and pw, (fit.stderr[-1500:], load.stderr[-1500:])
     assert (int(f.group(1)), int(f.group(2))) == (int(p.group(1)), int(p.group(2))), name
     assert (int(fw.group(1)), int(fw.group(2))) == (int(pw.group(1)), int(pw.group(2))), name
+    _assert_shape_parity(name, fit.stderr, load.stderr)
     # R10.32: the JSON form's placement against the load's own line
     place = _json_placement(runner_bin, model, ["-c", "4096", *flags])
     assert (place["scratch_and_headroom_bytes"], place["headroom_bytes"]) == (int(p.group(1)), int(p.group(2))), name
