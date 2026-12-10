@@ -1942,6 +1942,73 @@ gpu_act_cost model_gpu_act_cost(uint64_t n_embd, uint64_t xdim, uint64_t q_dim,
 // (cuda.c cuda_instance_dims) and --fit both charge this one figure.
 enum { MODEL_GPU_REC_NONE, MODEL_GPU_REC_DELTANET, MODEL_GPU_REC_MAMBA2 };
 #define MODEL_GPU_MVB 64   // cuda.c MVB, the activation rows of a scratch buffer
+// R3.82.6: the device buffers one CUDA instance allocates (every --parallel
+// slot, and a draft model), by name and bytes, in the order cuda.c allocates
+// them. cuda.c builds the shape (the model's widths, the window, and the route
+// decisions the device and the switches make) and allocates exactly these
+// rows, so a list and an allocation cannot disagree; the gate batch's rows
+// (gpu_batch_create) are model_gpu_batch_rows'. Pure: a host test holds the
+// rows for known dimensions. The fills and copies a row needs (the KV and
+// recurrent zeros, the gather and replay tables) are cuda.c's, after the rows.
+typedef enum {
+    MGB_KC, MGB_VC, MGB_KVG_TAB, MGB_KVG_DEV, MGB_KVG_POS,
+    MGB_PLE, MGB_PLE_G, MGB_X, MGB_XB, MGB_XB2,
+    MGB_MTP_H, MGB_MTP_PENDING, MGB_MTP_CAT, MGB_MTP_HID, MGB_MTP_EN, MGB_MTP_HN, MGB_MTP_ROWS,
+    MGB_SNAP_STATE, MGB_SNAP_HIST,
+    MGB_X_HC, MGB_HC_XN, MGB_HC_GATE, MGB_HC_LO, MGB_HC_INJECT, MGB_SPLITK,
+    MGB_Q, MGB_KT, MGB_VT, MGB_MLA_BUF, MGB_HB, MGB_HB2, MGB_Q8X_Q, MGB_Q8X_D,
+    MGB_SHEXP_IN, MGB_SHEXP_G, MGB_SHEXP_U, MGB_SHEXP_O, MGB_SHEXP_GATE,
+    MGB_ATT, MGB_VCOL_POS, MGB_VCOL_KCP, MGB_VCOL_VCP, MGB_ATTN_PART, MGB_LOGITS, MGB_XSC,
+    MGB_XH, MGB_I8_XQ, MGB_I8_XD, MGB_I8_XS, MGB_POS_DEV,
+    MGB_Q35_MIX, MGB_Q35_CV, MGB_Q35_Z, MGB_Q35_BETA, MGB_Q35_ALPHA, MGB_Q35_GATE,
+    MGB_Q35_HIST, MGB_Q35_STATE, MGB_Q35_HIST_PREV, MGB_Q35_STATE_PREV,
+    MGB_MAMBA_PROJ, MGB_MAMBA_XBC, MGB_MAMBA_Y, MGB_MAMBA_CONV, MGB_MAMBA_STATE, MGB_MAMBA_CONV_PREV,
+    MGB_MOE_LOGITS, MGB_MOE_EOUT, MGB_MOE_SEL, MGB_MOE_SELW, MGB_MOE_HB, MGB_MOE_HB2,
+    MGB_MOE_GATH, MGB_MOE_DOUT, MGB_MOE_GIDX, MGB_MOE_GW, MGB_MOE_HOT_SEL,
+    MGB_REPLAY_TAB, MGB_REPLAY_CNT, MGB_MOE_GPOS, MGB_MOE_GSEL, MGB_MOE_SLOTS,
+    MGB_MOE_LQ, MGB_MOE_LSC, MGB_MOE_LFLAG, MGB_MOE_LSEL0, MGB_G_SCR,
+    // the gate batch (gpu_batch_create), once per batch of slots
+    MGB_BATCH_LOGITS, MGB_BATCH_POS, MGB_BATCH_KCP, MGB_BATCH_VCP,
+    MGB_COUNT
+} model_gpu_buf;
+typedef struct { model_gpu_buf id; uint64_t bytes; } model_gpu_row;
+typedef struct {
+    // cuda.c's kernel constants: MVB, ATT_COLS, TC_N, ATTN_SPLITS,
+    // SPLITK_PARTIALS, KVG_ROWS and sizeof(kvg_entry)
+    uint64_t mvb, att_cols, tc_n, attn_splits, splitk_partials, kvg_rows, kvg_entry;
+    // the window, the widths (per-layer maxima), the context and the logit rows
+    uint64_t win, n_layer, n_embd, xdim, q_dim, kv_dim, max_hd, n_ff, n_head, n_ctx,
+             n_vocab, logit_rows, n_batch;
+    // the device layers' K and V bytes (0: none; a 256-byte stand-in is
+    // allocated), and whether V is K's rows (the absorbed MLA form: no V row)
+    uint64_t k_bytes, v_bytes; bool v_shared;
+    // the KV gather: on, over kvg_layers layers, kvg_row bytes a row
+    bool kvg; uint64_t kvg_layers, kvg_row;
+    uint64_t n_embd_ple;                      // gemma-3n's per-layer embeddings (0: none)
+    // a NextN/MTP block on the device: its streams' width, and a qwen35
+    // verify's recurrent snapshots (snap_rows rows of q35_state + q35_hist)
+    bool mtp; uint64_t mtp_hcd; bool mtp_snap; uint64_t snap_rows;
+    bool hyper_conn; uint64_t hc_count, hc_low_rank;
+    bool mla; uint64_t mla_cols;              // deepseek2's absorbed attention columns
+    bool moe_gemma; uint64_t n_ff_exp;
+    bool q8x; uint64_t q8x_cap;               // RUNNER_CUDA_Q8X's input staging
+    bool shexp; uint64_t n_ff_shexp;          // a shared expert on the device
+    bool tc2; uint64_t xh_cap; bool i8;       // TC2's fp16 activations; the int8 route's
+    // qwen35's Gated DeltaNet (elements: the conv history and the state)
+    bool qwen35; uint64_t q35_mixdim, q35_convdim, ssm_inner, ssm_v_heads, q35_hist, q35_state;
+    // Mamba-2 (granite hybrid, nemotron-h): widths and elements
+    bool mamba; uint64_t mamba_dip, mamba_cd, mamba_conv, mamba_state;
+    bool attn_gate;                           // gated attention outside qwen35
+    // sparse MoE: experts, picks a token (clamped), and the routes taken
+    uint64_t n_expert, moe_used; bool moe_hot, replay; uint64_t replay_cells;
+    bool twin, limb;
+} model_gpu_inst_shape;
+// The rows, in allocation order, into out[MGB_COUNT]; returns how many.
+int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out);
+uint64_t model_gpu_inst_bytes(const model_gpu_inst_shape *S);
+// The gate batch's rows: MVB logit rows and positions, and the KV row offsets.
+int model_gpu_batch_rows(uint64_t mvb, uint64_t n_vocab, model_gpu_row *out);
+const char *model_gpu_buf_name(model_gpu_buf id);
 // Why a family runs on the CPU though a GPU is present (LayerNorm, lfm2,
 // grouped norms, flint, deepseek2 off CUDA), or NULL: the loader's decline
 // and --fit's answer for the same file.

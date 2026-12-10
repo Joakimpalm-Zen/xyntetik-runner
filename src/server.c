@@ -3885,6 +3885,89 @@ static bool load_adapters(const model_t *base) {
 // tokenizer, adapters, queue, slots), released alike for a normal shutdown and
 // every refusal before the serving loop, so it reads the state as it is: slots
 // not made yet, a model never loaded, a swap runtime never started.
+// R3.82.6: whether a slot's model holds device state. Inkling's engine keeps
+// its own CUDA handle and leaves m->gpu NULL, and counts its stacks instead.
+static bool slot_on_device(const model_t *m) {
+    int total = 0;
+    return m && (m->gpu != NULL || model_experts_on_host(m, &total) >= 0);
+}
+
+// R3.82.6: two slots on the same side of the device can still run two routes:
+// another split, other experts on the host, another KV form. The route is the
+// receipt's (model_route_text: backend, device, the split and the experts on
+// the host, Inkling's stacks included, KV, the backend's detail, the build),
+// and slot 0's is every slot's. They share it by construction where the slots
+// share one placement: CUDA slots of a file with an identity reuse one upload
+// (cuda.c shared_acquire, shared_matches), and Inkling's join one placement by
+// key (inkling2_model.c, r->placed = sh->placed). A CUDA slot without a file
+// identity builds its own upload and re-decides its split (split_guard said so
+// and served on), and an init that fails under --cpu-moe auto retries with
+// fewer expert banks on the device (model.c): either can place a slot apart.
+// This compares, so no slot serves on a route slot 0 does not.
+static bool slot_same_route(const model_t *m0, const model_t *mi, int i) {
+    char a[1024], b[1024];
+    model_route_text(m0, a, sizeof a);
+    model_route_text(mi, b, sizeof b);
+    if (!strcmp(a, b)) return true;
+    // name the fields that differ (model_route_text's order)
+    static const char *const field[] = {
+        "backend", "device",
+        "layers on the device/layers/MoE layers/MoE layers with experts on the host/hot expert slots",
+        "KV", "backend detail", "build", "codegen", "CPU activation", "weights", "compiler",
+        "source and binary", "device routes" };
+    const int nf = (int)(sizeof field / sizeof *field);
+    char said[1536] = "";
+    size_t n = 0;
+    const char *p = a, *q = b;
+    for (int f = 0; f < nf && n < sizeof said; f++) {
+        const size_t la = strcspn(p, "|"), lb = strcspn(q, "|");
+        if (la != lb || strncmp(p, q, la) != 0) {
+            int w = snprintf(said + n, sizeof said - n, "%s%s: slot 0 '%.*s', slot %d '%.*s'", n ? "; " : "",
+                             field[f], (int)la, p, i, (int)lb, q);
+            if (w > 0) n += (size_t)w;
+        }
+        p += la + (p[la] == '|');
+        q += lb + (q[lb] == '|');
+    }
+    fprintf(stderr, "error: slot %d does not run the route slot 0 runs (%s); two routes would answer the "
+                    "same request differently, so the start ends here\n", i, n ? said : "the route records differ");
+    return false;
+}
+
+// R3.82.6: a slot that does not run where slot 0 runs ends the start. Each
+// slot after the first loads its own device instance (its KV, scratch and
+// state beside the shared weights); one whose instance could not be allocated
+// fell back to the CPU, and up to 1.24.0 the server kept it, said only the
+// driver's "out of memory" line at the start, and served every request that
+// slot took on the CPU: one request in N at another route's speed, and on a
+// file whose two routes differ in the last bits, another route's bytes. It
+// ends the start now, naming the slot and, where the backend counts them,
+// what its buffers needed and what was free. Both directions are a mismatch
+// (slot 0 refused and a later slot placed is the same fault reversed); every
+// slot on the CPU, by choice or because slot 0's load fell back as a
+// one-slot load does, is one route and serves.
+static bool slot_route_matches(const model_t *m0, const model_t *mi, int i) {
+    const bool d0 = slot_on_device(m0), di = slot_on_device(mi);
+    if (d0 == di) return slot_same_route(m0, mi, i);
+    uint64_t need = 0, avail = 0, refused = 0;
+    const char *what = NULL;
+    if (d0 && gpu_instance_shortfall(&need, &avail, &what, &refused))
+        fprintf(stderr, "error: slot %d could not get its device state: its buffers need %.1f MB on the device "
+                        "and %.1f MB was free (%s, %.2f MB, was refused). Slot 0 runs on the device, and a slot "
+                        "on the CPU would answer its share of the requests on another route; the start ends "
+                        "here (fewer slots with --parallel, or a smaller -c, may fit)\n",
+                i, need / 1e6, avail / 1e6, what ? what : "?", refused / 1e6);
+    else if (d0)
+        fprintf(stderr, "error: slot %d could not get its device state (see the gpu: lines above). Slot 0 "
+                        "runs on the device, and a slot on the CPU would answer its share of the requests on "
+                        "another route; the start ends here\n", i);
+    else
+        fprintf(stderr, "error: slot %d runs on the device but slot 0 could not get its device state (see the "
+                        "gpu: lines above); slots on two routes would answer the same request differently, "
+                        "so the start ends here\n", i);
+    return false;
+}
+
 static void serve_release(model_t *base, tokenizer *tok) {
     int n = SV.slots ? SV.n_slots : 0;
     // the caller's model sits in slot 0 once startup placed it there
@@ -4286,6 +4369,9 @@ int server_run(model_t *base, tokenizer *tok, const char *model_path,
                 tpool_destroy(s->m->tp);    // the single-thread load pool
                 tpool_retain(shared_pool);
                 s->m->tp = shared_pool;
+                // R3.82.6: every slot runs where slot 0 runs, or the start ends
+                if (!slot_route_matches(SV.slots[0].m, s->m, i))
+                    return serve_start_end(base, tok, 1);
             }
             template_bind_think_tags(tmpl, &s->m->think_open, &s->m->think_close);
             template_bind_tokenizer(tmpl, s->tok);

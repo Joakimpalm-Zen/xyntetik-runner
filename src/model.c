@@ -1395,6 +1395,198 @@ gpu_act_cost model_gpu_act_cost(uint64_t n_embd, uint64_t xdim, uint64_t q_dim,
     return c;
 }
 
+// R3.82.6: the buffers one CUDA instance allocates, in cuda.c's order (see
+// model.h). Every size is the expression the allocator used before the table
+// existed, so the ordered list (name and bytes) is unchanged by construction
+// of the same arithmetic; the fixtures behind each condition are named in the
+// change that made it.
+static const char *const MGB_NAMES[MGB_COUNT] = {
+    "kc", "vc", "kvg_tab", "kvg_dev", "kvg_pos",
+    "ple", "ple_g", "x", "xb", "xb2",
+    "mtp_h", "mtp_pending", "mtp_cat", "mtp_hid", "mtp_en", "mtp_hn", "mtp_rows",
+    "snap_state", "snap_hist",
+    "x_hc", "hc_xn", "hc_gate", "hc_lo", "hc_inject", "splitk",
+    "q", "kt", "vt", "mla_buf", "hb", "hb2", "q8x_q", "q8x_d",
+    "shexp_in", "shexp_g", "shexp_u", "shexp_o", "shexp_gate",
+    "att", "vcol_pos", "vcol_kcp", "vcol_vcp", "attn_part", "logits", "xsc",
+    "xh", "i8_xq", "i8_xd", "i8_xs", "pos_dev",
+    "q35_mix", "q35_cv", "q35_z", "q35_beta", "q35_alpha", "q35_gate",
+    "q35_hist", "q35_state", "q35_hist_prev", "q35_state_prev",
+    "mamba_proj", "mamba_xBC", "mamba_y", "mamba_conv", "mamba_state", "mamba_conv_prev",
+    "moe_logits", "moe_eout", "moe_sel", "moe_selw", "moe_hb", "moe_hb2",
+    "moe_gath", "moe_dout", "moe_gidx", "moe_gw", "moe_hot_sel",
+    "replay_tab", "replay_cnt", "moe_gpos", "moe_gsel", "moe_slots",
+    "moe_lq", "moe_lsc", "moe_lflag", "moe_lsel0", "g_scr",
+    "batch_logits", "batch_pos", "batch_kcp", "batch_vcp",
+};
+
+const char *model_gpu_buf_name(model_gpu_buf id) {
+    return (unsigned)id < MGB_COUNT ? MGB_NAMES[id] : "?";
+}
+
+int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out) {
+    int n = 0;
+#define ROW(ID, BYTES) do { out[n].id = (ID); out[n].bytes = (uint64_t)(BYTES); n++; } while (0)
+    const uint64_t F = sizeof(float), I = sizeof(int), W = S->win;
+    // the KV cache (cuda_alloc_kv): a hybrid whose device layers all hold
+    // state owns no rows, and cuMemAlloc refuses 0, so 256 bytes stand in
+    ROW(MGB_KC, S->k_bytes ? S->k_bytes : 256);
+    if (!S->v_shared) ROW(MGB_VC, S->v_bytes ? S->v_bytes : 256);
+    if (S->kvg) {   // kv_gather_init: the table and kvg_rows rows of staging
+        const uint64_t st = S->kvg_row * S->kvg_rows;
+        ROW(MGB_KVG_TAB, S->kvg_entry * S->kvg_layers);
+        ROW(MGB_KVG_DEV, st ? st : 1);
+        ROW(MGB_KVG_POS, I * S->kvg_rows);
+    }
+    // the activations (cuda_alloc_activations)
+    if (S->n_embd_ple > 0) {
+        ROW(MGB_PLE,   F * W * (S->n_layer * S->n_embd_ple));
+        ROW(MGB_PLE_G, F * W * S->n_embd_ple);
+    }
+    ROW(MGB_X,   F * W * S->n_embd);
+    ROW(MGB_XB,  F * W * S->xdim);
+    ROW(MGB_XB2, F * W * S->xdim);
+    if (S->mtp) {
+        const uint64_t hcd = S->mtp_hcd;
+        ROW(MGB_MTP_H,       F * S->n_batch * hcd);
+        ROW(MGB_MTP_PENDING, F * hcd);
+        ROW(MGB_MTP_CAT,     F * W * hcd * 2);
+        ROW(MGB_MTP_HID,     F * hcd);
+        ROW(MGB_MTP_EN,      F * W * S->n_embd);
+        ROW(MGB_MTP_HN,      F * W * hcd);
+        ROW(MGB_MTP_ROWS,    F * S->n_batch * hcd);
+        if (S->mtp_snap) {
+            ROW(MGB_SNAP_STATE, F * S->q35_state * S->snap_rows);
+            ROW(MGB_SNAP_HIST,  F * (S->q35_hist ? S->q35_hist : 1) * S->snap_rows);
+        }
+    }
+    if (S->hyper_conn) {
+        const uint64_t hcd = S->hc_count * S->n_embd;
+        ROW(MGB_X_HC,      F * W * hcd);
+        ROW(MGB_HC_XN,     F * W * hcd);
+        ROW(MGB_HC_GATE,   F * W * hcd);
+        ROW(MGB_HC_LO,     F * W * S->hc_low_rank);
+        ROW(MGB_HC_INJECT, F * W * S->hc_count);
+        ROW(MGB_SPLITK,    F * S->splitk_partials);
+    }
+    ROW(MGB_Q,  F * W * S->q_dim);
+    ROW(MGB_KT, F * W * S->kv_dim);
+    ROW(MGB_VT, F * W * S->kv_dim);
+    if (S->mla) ROW(MGB_MLA_BUF, F * W * S->mla_cols);
+    // hb/hb2 also hold gemma-4 MoE's fused gate_up for one token
+    uint64_t hb = W * S->n_ff;
+    if (S->moe_gemma && 2 * S->n_ff_exp > hb) hb = 2 * S->n_ff_exp;
+    ROW(MGB_HB,  F * hb);
+    ROW(MGB_HB2, F * hb);
+    if (S->q8x) {
+        ROW(MGB_Q8X_Q, S->mvb * S->q8x_cap);
+        ROW(MGB_Q8X_D, F * S->mvb * (S->q8x_cap / 32 + 1));
+    }
+    if (S->shexp) {
+        ROW(MGB_SHEXP_IN,   F * W * S->xdim);
+        ROW(MGB_SHEXP_G,    F * W * S->n_ff_shexp);
+        ROW(MGB_SHEXP_U,    F * W * S->n_ff_shexp);
+        ROW(MGB_SHEXP_O,    F * W * S->n_embd);
+        ROW(MGB_SHEXP_GATE, F * W);
+    }
+    ROW(MGB_ATT,       F * S->att_cols * S->n_head * S->n_ctx);
+    ROW(MGB_VCOL_POS,  I * S->mvb);
+    ROW(MGB_VCOL_KCP,  sizeof(uint64_t) * S->mvb);
+    ROW(MGB_VCOL_VCP,  sizeof(uint64_t) * S->mvb);
+    ROW(MGB_ATTN_PART, F * S->mvb * S->n_head * S->attn_splits * (S->max_hd + 2));
+    ROW(MGB_LOGITS,    F * S->logit_rows * S->n_vocab);
+    ROW(MGB_XSC,       F * (W > S->tc_n ? W : S->tc_n));
+    if (S->tc2) {
+        ROW(MGB_XH, 2 * W * S->xh_cap);
+        if (S->i8) {
+            const uint64_t nb = W * (S->xh_cap / 32);
+            ROW(MGB_I8_XQ, W * S->xh_cap);
+            ROW(MGB_I8_XD, F * nb);
+            ROW(MGB_I8_XS, F * nb);
+        }
+    }
+    ROW(MGB_POS_DEV, I * ((W + S->att_cols - 1) / S->att_cols));
+    // the recurrent state and scratch (cuda_alloc_recurrent)
+    if (S->qwen35) {
+        const uint64_t hist = S->q35_hist ? S->q35_hist : 1;
+        ROW(MGB_Q35_MIX,        F * W * S->q35_mixdim);
+        ROW(MGB_Q35_CV,         F * W * S->q35_convdim);
+        ROW(MGB_Q35_Z,          F * W * S->ssm_inner);
+        ROW(MGB_Q35_BETA,       F * W * S->ssm_v_heads);
+        ROW(MGB_Q35_ALPHA,      F * W * S->ssm_v_heads);
+        ROW(MGB_Q35_GATE,       F * W * S->q_dim);
+        ROW(MGB_Q35_HIST,       F * hist);
+        ROW(MGB_Q35_STATE,      F * S->q35_state);
+        ROW(MGB_Q35_HIST_PREV,  F * hist);
+        ROW(MGB_Q35_STATE_PREV, F * S->q35_state);
+    }
+    if (S->mamba) {
+        const uint64_t conv = S->mamba_conv ? S->mamba_conv : 1;
+        ROW(MGB_MAMBA_PROJ,      F * W * S->mamba_dip);
+        ROW(MGB_MAMBA_XBC,       F * W * S->mamba_cd);
+        ROW(MGB_MAMBA_Y,         F * W * S->ssm_inner);
+        ROW(MGB_MAMBA_CONV,      F * conv);
+        ROW(MGB_MAMBA_STATE,     2 * F * S->mamba_state);
+        ROW(MGB_MAMBA_CONV_PREV, F * conv);
+    }
+    if (S->attn_gate) ROW(MGB_Q35_GATE, F * W * S->q_dim);
+    // sparse MoE (cuda_alloc_moe): both the fused indirect path and the eager
+    // fallback's, then the routes this instance takes
+    if (S->n_expert > 0) {
+        const uint64_t used = S->moe_used, rows = used > W ? used : W;
+        uint64_t gw = S->n_ff_exp * (S->moe_gemma ? 2 : 1);
+        if (gw < 1) gw = 1;
+        ROW(MGB_MOE_LOGITS, F * W * S->n_expert);
+        ROW(MGB_MOE_EOUT,   F * rows * S->n_embd);
+        ROW(MGB_MOE_SEL,    I * W * used);
+        ROW(MGB_MOE_SELW,   F * W * used);
+        ROW(MGB_MOE_HB,     F * rows * gw);
+        ROW(MGB_MOE_HB2,    F * rows * gw);
+        ROW(MGB_MOE_GATH,   F * W * S->n_embd);
+        ROW(MGB_MOE_DOUT,   F * W * S->n_embd);
+        ROW(MGB_MOE_GIDX,   I * W * used);
+        ROW(MGB_MOE_GW,     F * W * used);
+        if (S->moe_hot) ROW(MGB_MOE_HOT_SEL, I * W * used);
+        if (S->replay) {
+            ROW(MGB_REPLAY_TAB, I * (S->replay_cells ? S->replay_cells : 1));
+            ROW(MGB_REPLAY_CNT, sizeof(unsigned) * 3);
+        }
+        if (S->twin) {
+            ROW(MGB_MOE_GPOS,  I * W * used);
+            ROW(MGB_MOE_GSEL,  I * W * used);
+            ROW(MGB_MOE_SLOTS, F * W * used * S->n_embd);
+        }
+        if (S->limb) {
+            const uint64_t lin = S->n_embd > S->n_ff_exp ? S->n_embd : S->n_ff_exp;
+            const uint64_t lcols = W > used ? W : used;
+            ROW(MGB_MOE_LQ,    lcols * lin * 3);
+            ROW(MGB_MOE_LSC,   F * lcols * (lin / 32));
+            ROW(MGB_MOE_LFLAG, I * lcols);
+            ROW(MGB_MOE_LSEL0, I * lcols);
+        }
+    }
+    // gemma-4 MoE's dual-branch scratch, five window columns of n_embd
+    if (S->moe_gemma) ROW(MGB_G_SCR, F * 5 * W * S->n_embd);
+#undef ROW
+    return n;
+}
+
+uint64_t model_gpu_inst_bytes(const model_gpu_inst_shape *S) {
+    model_gpu_row r[MGB_COUNT];
+    const int n = model_gpu_inst_rows(S, r);
+    uint64_t sum = 0;
+    for (int i = 0; i < n; i++) sum += r[i].bytes;
+    return sum;
+}
+
+int model_gpu_batch_rows(uint64_t mvb, uint64_t n_vocab, model_gpu_row *out) {
+    out[0] = (model_gpu_row){ MGB_BATCH_LOGITS, sizeof(float) * mvb * n_vocab };
+    out[1] = (model_gpu_row){ MGB_BATCH_POS,    sizeof(int) * mvb };
+    out[2] = (model_gpu_row){ MGB_BATCH_KCP,    sizeof(uint64_t) * mvb };
+    out[3] = (model_gpu_row){ MGB_BATCH_VCP,    sizeof(uint64_t) * mvb };
+    return 4;
+}
+
 int model_gpu_window(uint64_t spare, uint64_t per_col, int instances,
                      int n_batch, int force) {
     int cap = n_batch < GPU_WINDOW_MAX ? n_batch : GPU_WINDOW_MAX;
