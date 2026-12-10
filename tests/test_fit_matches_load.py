@@ -242,7 +242,8 @@ def test_the_declared_fixtures_are_the_ones_test_python_builds():
 def test_a_declared_file_whose_fit_prints_no_geometry_yet(runner_bin, name):
     assert (ROOT / name).exists(), f"{name} is a declared fixture and is missing: make test-python builds it"
     rc, fit = _fit(runner_bin, name, 256)
-    assert rc != 0 or fit is None, f"the fit now prints a geometry line for {name}: move it from FIT_NO_GEOMETRY into FIXTURES"
+    assert rc == 0, f"the fit refuses {name} (exit {rc}): it answered an Inkling 2 file, with no geometry line"
+    assert fit is None, f"the fit now prints a geometry line for {name}: move it from FIT_NO_GEOMETRY into FIXTURES"
     pytest.skip(FIT_NO_GEOMETRY[name])
 
 
