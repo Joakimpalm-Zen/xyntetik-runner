@@ -2801,19 +2801,32 @@ endif
 # Metal arm fall back to CPU, a routed MoE may legitimately answer to a
 # sensitivity floor rather than byte identity, and a 235B checkpoint turns a
 # focused kernel smoke into an unbounded multi-hour gate. The small pinned
-# filename is the automatic fixture; operators can still opt a specific
-# standalone dense artifact in with KQUANT_MODELS=/path/model.gguf.
-KQUANT_MODELS ?= $(wildcard models/tinyllama-q2k.gguf \
-    models/SmolLM2-360M-Instruct-IQ3_S.gguf models/SmolLM2-360M-Instruct-IQ1_M.gguf)
+# file is the automatic fixture; operators can still opt a specific
+# standalone dense artifact in with KQUANT_MODELS=/path/model.gguf, and must
+# then name the tensor types it holds too (KQUANT_TYPES="..."): every file's
+# types are asserted, so a file cannot stand in for another unnoticed.
+# R6.152.4: ONE published file, pinned in the release checklist's real-file
+# table (bartowski's SmolLM2-360M-Instruct IQ3_XS, which holds IQ3_S, IQ4_NL,
+# Q8_0 and F32 tensors). Its tensor types are printed and asserted, so the
+# record says what the real-file parity covered and another file cannot stand
+# in unnoticed. The three files named here before had no recorded origin;
+# their Q2_K and IQ1_M parity is test-metal-kquants' (generated blocks).
+KQUANT_PINNED = SmolLM2-360M-Instruct-IQ3_XS.gguf
+KQUANT_TYPES ?= F32 IQ3_S IQ4_NL Q8_0
+KQUANT_MODELS ?= $(wildcard models/$(KQUANT_PINNED))
 test-metal-kquant: runner
 ifeq ($(BUILD_OS),Darwin)
 	@set -e; \
 	if [ -z "$(KQUANT_MODELS)" ]; then \
-	  echo "metal quant parity: SKIP (no q2_K/q3_K/iq4_xs/f16/bf16 checkpoint in models/)"; \
+	  echo "metal quant parity: SKIP (models/$(KQUANT_PINNED) not present; the release checklist's real-file table fetches it)"; \
 	  exit 0; fi; \
 	if ./$(RUNNER_EXE) --caps | $(PYTHON) -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if (d.get('gpu') or {}).get('backend') == 'metal' else 1)"; then \
 	  long=$$($(PYTHON) -c "print(' '.join(['the quick brown fox jumps over the lazy dog']*40))"); \
 	  for m in $(KQUANT_MODELS); do \
+	    types=$$($(PYTHON) scripts/gguf-inspect.py $$m | $(PYTHON) -c "import ast,sys; l=[x for x in sys.stdin if x.startswith('tensor type histogram')][0]; print(' '.join(sorted(ast.literal_eval(l.split(': ',1)[1]))))"); \
+	    echo "  metal quant parity: $$m holds $$types"; \
+	    if [ "$$types" != "$(KQUANT_TYPES)" ]; then \
+	      echo "FAIL: $$m holds $$types, not the asserted $(KQUANT_TYPES) (set KQUANT_TYPES with KQUANT_MODELS)"; exit 1; fi; \
 	    for which in short long; do \
 	      if [ $$which = short ]; then prompt="The capital of France is"; \
 	      else prompt="$$long"; fi; \
@@ -4398,6 +4411,7 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-deepse
 	$(PYTHON) scripts/make-test-ornith.py test-prefill-rec-ornith.gguf > /dev/null; \
 	$(PYTHON) scripts/make-test-qwen4exp.py test-prefill-rec-qwen4exp.gguf > /dev/null; \
 	$(PYTHON) scripts/make-test-model.py --eseries 0,16 test-prefill-eseries-ple.gguf > /dev/null; \
+	echo "./$(TEST_PREFILL_BATCH) test-prefill-*.gguf"; \
 	./$(TEST_PREFILL_BATCH) test-prefill-wide-q4_k.gguf test-prefill-wide-q6_k.gguf \
 	  test-prefill-moe-q8.gguf test-prefill-moe.gptoss-mxfp4.gguf \
 	  test-prefill-rec-nemotron.gguf test-prefill-rec-hybrid.gguf test-prefill-rec-ornith.gguf \
@@ -5118,6 +5132,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_recurrent_device_contexts.py \
     tests/test_recurrent_prefix_pick.py \
     tests/test_release_check.py \
+    tests/test_release_gate_skips.py \
     tests/test_remove_sublayer.py \
     tests/test_repeat_count.py \
     tests/test_repeated_tool_calls.py \
