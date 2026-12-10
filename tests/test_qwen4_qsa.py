@@ -193,12 +193,13 @@ def test_context_past_top_k_is_admitted_on_cuda_with_dev_switch_and_on_cpu(runne
     # before G3 lifts the device hold, --info fit without RUNNER_ALLOW_UNVERIFIED_QWEN4=1 still holds
     # a CUDA device route to top_k (8 on this toy), while RUNNER_ALLOW_UNVERIFIED_QWEN4=1 lifts the
     # hold on CUDA for developer/G3 runs; a Metal build declines qwen4exp and runs on CPU at its cap
-    rc, _, err = run(runner_bin, sparse, "--info", "fit", "-c", "64", **NO_DEVICE,
-                     RUNNER_TEST_QWEN4_DEVICE_ROUTE=1, RUNNER_ALLOW_UNVERIFIED_QWEN4=0)
+    rc, out, err = run(runner_bin, sparse, "--info", "fit", "-c", "64", **NO_DEVICE,
+                       RUNNER_TEST_QWEN4_DEVICE_ROUTE=1, RUNNER_ALLOW_UNVERIFIED_QWEN4=0)
+    fit_out = out.decode("utf-8", "replace")
     if BACKEND_TAKES_QWEN4:
-        assert rc != 0 and "--gpu off admits more" in err or rc != 0, err[-400:]
+        assert rc != 0 and "--gpu off admits more" in fit_out, (fit_out[-400:], err[-400:])
     else:
-        assert rc == 0, err[-400:]
+        assert rc == 0 and "--gpu off admits more" not in fit_out, (fit_out[-400:], err[-400:])
     rc, _, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "64", **NO_DEVICE,
                      RUNNER_TEST_QWEN4_DEVICE_ROUTE=1, RUNNER_ALLOW_UNVERIFIED_QWEN4=1)
     assert rc == 0 and "--gpu off admits more" not in err, err[-400:]

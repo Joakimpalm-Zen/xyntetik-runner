@@ -3219,8 +3219,7 @@ static bool qwen4_execution_allowed(const model_t *m, const model_params *p) {
     if (!m->qwen4_text_export) return true;
     const bool checked = qwen4_checked_geometry(m) != NULL;
     if (checked && !qsa_device_route_for(m, p->gpu_mode)) return true;
-    const char *allow = getenv("RUNNER_ALLOW_UNVERIFIED_QWEN4");
-    if (allow && strcmp(allow, "1") == 0) return true;
+    if (qwen4_dev_switch_on()) return true;
     if (!checked)
         fprintf(stderr, "error: Qwen4 text export: this file's geometry is not one checked "
                 "against the publisher's reference (checked: %s); "
