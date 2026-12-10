@@ -1317,6 +1317,121 @@ class PmathOneCopyContract(unittest.TestCase):
             self.assertNotEqual(p.returncode, 0, "pmath.h must reject -ffast-math + RUNNER_PMATH_STRICT_BODIES")
             self.assertIn("strict pmath bodies", p.stderr)
 
+    def _checker(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("check_pmath_one_copy", ROOT / "scripts/check-pmath-one-copy.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_the_live_control_passes_on_the_real_pmath_object(self):
+        """The strict pmath.o this host's compiler builds passes on its own. AArch64 clang builds pmath's
+        doubles from MOVZ/MOVK immediates, so no eight-byte copy of ln2_hi exists in the object and the
+        byte search alone failed every Apple Silicon `make test` (R6.164.1)."""
+        import shutil
+        import tempfile
+        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        nm = shutil.which("nm")
+        if not cc or not nm:
+            self.skipTest("cc or nm unavailable")
+        with tempfile.TemporaryDirectory() as td:
+            pmath_o = pathlib.Path(td) / "pmath.o"
+            subprocess.run(
+                [cc, "-O3", "-fno-fast-math", "-ffp-contract=off", "-fno-trapping-math",
+                 "-DRUNNER_PMATH_STRICT_BODIES", "-DRUNNER_PMATH_IMPL", "-std=gnu11",
+                 "-I", str(ROOT / "src"), "-c", str(ROOT / "src/pmath.c"), "-o", str(pmath_o)],
+                check=True, capture_output=True, text=True,
+            )
+            r = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/check-pmath-one-copy.py"),
+                 "--nm", nm, "--cc", cc, "--pmath-obj", str(pmath_o), "--", str(pmath_o)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("unfolded Cody-Waite reductions", r.stdout)
+
+    @staticmethod
+    def _fake_objdump(td, name, text, rc=0):
+        """A stand-in disassembler that prints `text` and exits `rc`: a Python script run by this
+        interpreter, so it runs on Windows as on Linux and macOS (a #!/bin/sh file does not)."""
+        out = pathlib.Path(td) / (name + ".txt")
+        out.write_text(text)
+        fake = pathlib.Path(td) / (name + ".py")
+        fake.write_text("import sys\nsys.stdout.write(open(%r).read())\nsys.exit(%d)\n" % (str(out), rc))
+        return [sys.executable, str(fake)]
+
+    def test_a_blind_disassembler_is_an_error_not_an_empty_result(self):
+        """The object decides whether its disassembly is needed: an AArch64 object (here a bare Mach-O
+        arm64 header and an ELF aarch64 one, no toolchain needed) whose disassembler exits non-zero,
+        prints nothing or is not on PATH FAILS the constant search with a line naming the object,
+        where an empty set would have read as "no constant built here" (R6.164.1). An x86-64 object
+        is read by its bytes alone and needs no disassembler."""
+        mod = self._checker()
+        with tempfile.TemporaryDirectory() as td:
+            macho = pathlib.Path(td) / "arm64-macho.o"
+            macho.write_bytes(b"\xcf\xfa\xed\xfe" + (0x0100000C).to_bytes(4, "little") + bytes(56))
+            elf = pathlib.Path(td) / "aarch64-elf.o"
+            elf.write_bytes(b"\x7fELF\x02\x01\x01" + bytes(11) + (183).to_bytes(2, "little") + bytes(44))
+            cases = {
+                "exits 1": self._fake_objdump(td, "fails", "", rc=1),
+                "prints nothing": self._fake_objdump(td, "silent", ""),
+                "not on PATH": [str(pathlib.Path(td) / "no-such-objdump")],
+            }
+            for obj in (macho, elf):
+                self.assertEqual(mod.object_machine(obj), "aarch64", obj.name)
+                for what, cmd in cases.items():
+                    consts, how, err = mod.read_constants(obj, cmd)
+                    self.assertEqual((consts, how), (set(), "disassembly"), what)
+                    self.assertTrue(err and str(obj) in err and "could not read" in err, f"{obj.name}, {what}: {err}")
+            x86 = pathlib.Path(td) / "x86-64-macho.o"
+            x86.write_bytes(b"\xcf\xfa\xed\xfe" + (0x01000007).to_bytes(4, "little") + bytes(56))
+            self.assertEqual(mod.read_constants(x86, cases["not on PATH"]), (set(), "bytes", None))
+            other = pathlib.Path(td) / "unknown.o"
+            other.write_bytes(bytes(64))
+            self.assertIn("no machine this check knows", mod.read_constants(other, cases["exits 1"])[2])
+
+    def test_aarch64_immediates_are_read_as_the_doubles_they_build(self):
+        """The constant search reads a register's MOVZ/MOVN/MOVK run back into its 64-bit value, in both
+        disassemblers' spelling, on any host (the disassembly is canned, so an x86-64 CI job checks the
+        AArch64 reading too). The values are the published IEEE-754 bits of each constant."""
+        mod = self._checker()
+        llvm = (
+            "0000000000000478 <_p_expf>:\n"
+            "     478: d2bfdc09     \tmov\tx9, #0xfee00000         ; =4276092928\n"
+            "     47c: f2c5c849     \tmovk\tx9, #0x2e42, lsl #32\n"
+            "     480: 9e670121     \tfmov\td1, x9\n"   # an unrelated line between the halves
+            "     484: f2e7fcc9     \tmovk\tx9, #0x3fe6, lsl #48\n"
+            "     488: d2878ec8     \tmov\tx8, #0x3c76             ; =15478\n"
+            "     48c: f2a6af28     \tmovk\tx8, #0x3579, lsl #16\n"
+            "     490: f2c73de8     \tmovk\tx8, #0x39ef, lsl #32\n"
+            "     494: f2e7bd48     \tmovk\tx8, #0x3dea, lsl #48\n"
+            "0000000000000500 <_p_sinf>:\n"
+            "     500: f2e7f248     \tmovk\tx8, #0x3f92, lsl #48\n"   # x8 does not carry into a new function
+        )
+        gnu = (
+            "0000000000000000 <p_cosf>:\n"
+            "   0:\td28b8a00 \tmov\tx0, #0x2d18                \t// #11544\n"
+            "   4:\tf2a88840 \tmovk\tx0, #0x5444, lsl #16\n"
+            "   8:\tf2c43f60 \tmovk\tx0, #0x21fb, lsl #32\n"
+            "   c:\tf2e7f320 \tmovk\tx0, #0x3ff9, lsl #48\n"
+            "  10:\t92800000 \tmov\tx1, #0xffffffffffffffff    \t// #-1\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            seen = []
+            for i, text in enumerate((llvm, gnu)):
+                values, err = mod.immediate_doubles(self._fake_objdump(td, "d%d" % i, text), pathlib.Path(td) / "x.o")
+                self.assertIsNone(err)
+                seen.append(values)
+        llvm_values, gnu_values = seen
+        self.assertIn(0x3FE62E42FEE00000, llvm_values)          # ln2_hi
+        self.assertIn(0x3DEA39EF35793C76, llvm_values)          # ln2_lo
+        self.assertNotIn(0x3F923DEA39EF3C76, llvm_values)       # x8's halves stay in their function
+        self.assertIn(0x3FF921FB54442D18, gnu_values)           # pio2_hi
+        self.assertIn(0xFFFFFFFFFFFFFFFF, gnu_values)
+        empty = pathlib.Path(tempfile.mkdtemp()) / "empty.o"
+        empty.write_bytes(b"")
+        self.assertEqual(mod.find_pmath_constants(empty, llvm_values), {"ln2_hi", "ln2_lo"})
+
     def test_one_copy_check_rejects_fast_math_object_with_pmath_body(self):
         import shutil
         import tempfile
