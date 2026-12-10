@@ -3916,8 +3916,9 @@ static bool slot_same_route(const model_t *m0, const model_t *mi, int i) {
     if (!strcmp(a, b)) return true;
     // name the fields that differ (model_route_text's order)
     static const char *const field[] = {
-        "backend", "device", "layers on the device/layers/MoE layers/MoE layers with experts on the host/hot "
-        "expert slots", "KV", "backend detail", "build", "codegen", "CPU activation", "weights", "compiler",
+        "backend", "device",
+        "layers on the device/layers/MoE layers/MoE layers with experts on the host/hot expert slots",
+        "KV", "backend detail", "build", "codegen", "CPU activation", "weights", "compiler",
         "source and binary", "device routes" };
     const int nf = (int)(sizeof field / sizeof *field);
     char said[1536] = "";
