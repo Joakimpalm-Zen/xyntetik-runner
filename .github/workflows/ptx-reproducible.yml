@@ -2,8 +2,9 @@ name: ptx-reproducible
 
 # The committed PTX headers (src/kernels_ptx.h, src/kernels_ptx80.h) are
 # regenerated from source with the pinned toolchain (tools/ptx-toolchain) and
-# must match byte for byte (R8.23). nvcc needs no GPU, so a hosted runner
-# builds them.
+# must match byte for byte (R8.23), and so must the parameter counts make ptx
+# writes from them (src/kernels_params.h, R6.161.2). nvcc needs no GPU, so a
+# hosted runner builds them.
 on:
   pull_request:
     paths: &ptx_inputs
@@ -49,7 +50,7 @@ jobs:
         run: python3 scripts/check-ptx-isa.py --self-test --ptxas "$RUNNER_TEMP/ptx-toolchain/bin/ptxas" src/kernels_ptx.h src/kernels_ptx80.h
       - name: the regenerated headers' sha256
         if: always()
-        run: sha256sum src/kernels_ptx.h src/kernels_ptx80.h
+        run: sha256sum src/kernels_ptx.h src/kernels_ptx80.h src/kernels_params.h
       # A host without the pinned toolchain (the Windows CUDA host) writes the kernel change,
       # lets this job regenerate the headers, and commits them from the artifact:
       #   gh run download RUN_ID -n ptx-headers -D src/
@@ -61,6 +62,7 @@ jobs:
           path: |
             src/kernels_ptx.h
             src/kernels_ptx80.h
+            src/kernels_params.h
           if-no-files-found: error
       - name: the committed headers, byte for byte
-        run: git diff --exit-code --stat src/kernels_ptx.h src/kernels_ptx80.h
+        run: git diff --exit-code --stat src/kernels_ptx.h src/kernels_ptx80.h src/kernels_params.h
