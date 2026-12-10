@@ -23,6 +23,10 @@
 // unless --allow-red names it (for the record of what has landed).
 //
 // usage: test-inkling2-fixture FIXTURE_DIR [--allow-red piece,piece,...]
+//
+// This harness cannot be run today for want of its reference record store (fixture-weights.safetensors and the rest,
+// recorded at transformers PR 51050, 6173a2f6): it is on no machine; R4.48.72 decides between re-recording it exactly
+// and retiring the harness.
 #include "inkling2.h"
 #include "inkling2_ecache.h"
 #include "json.h"
@@ -224,8 +228,23 @@ static void bound_gate(const float *x, const float *m, const float *wd, const fl
 //   d(act) = |sig capu| d(capg) + |capg capu| d(sig) + |capg sig| d(capu) + 2 u |act|
 //   d(down)_h = c F u sum |W2_hj act_j| + sum |W2_hj| d(act_j)
 //   bound_h = sum_i (|w_i| d(down)_ih + dw_i |down_ih|) + c K u sum_i |w_i down_ih|
+// R6.161.11: bound_moe and select_d pick K of E experts. With K greater than E, or E = 0, a pass finds no unchosen
+// expert, best stays -1, and ch[best] wrote one byte before the buffer (gcc 15's -Wstringop-overflow under STRICT=1
+// named it). The runner refuses that geometry at load (src/inkling2_gguf.c: expert_used_count outside
+// 1..expert_count), so this harness computes no expectation for it either: both selections refuse a K outside 1..E
+// on entry, naming the two. They do not clamp: a fixture that quietly chose fewer experts would hand out values for
+// a file the runner never loads.
+static void require_used_experts(const char *fn, int K, int E) {
+    if (E < 1 || K < 1 || K > E) {
+        fprintf(stderr, "%s: %d experts used of %d is outside 1..%d: refused, as the runner refuses it at load\n",
+                fn, K, E, E);
+        exit(1);
+    }
+}
+
 static void bound_moe(const float *x, const float *wr, const float *br, const float *w13, const float *w2, int H, int E,
                       int K, int F, double R, double capg, double capu, double *y, double *bound, int *sel) {
+    require_used_experts("bound_moe", K, E);
     double *l = malloc(sizeof(double) * (size_t)(4 * E + 6 * F + 2 * H)), *A = l + E, *sg = A + E, *ds = sg + E;
     double *gu = ds + E, *G = gu + 2 * F, *act = G + 2 * F, *dact = act + F, *down = dact + F, *ddown = down + H;
     unsigned char *ch = calloc((size_t)E, 1);
@@ -731,6 +750,7 @@ static void bound_attn_dx(const ink2_shape *s, const attn_wd *A, int T, const do
 static int moe_dx(const double *x, const double *dx, const float *wr, const float *br, const float *w13, const float *w2, int H, int E,
                   int K, int F, double R, double capg, double capu, double *y, double *bound, int *sel_out, double *v_out,
                   double *dv_out) {
+    require_used_experts("moe_dx", K, E);
     double *l = malloc(sizeof(double) * (size_t)(4 * E + 6 * F + 2 * H)), *A = l + E, *sg = A + E, *ds = sg + E;
     double *gu = ds + E, *G = gu + 2 * F, *act = G + 2 * F, *dact = act + F, *down = dact + F, *ddown = down + H;
     unsigned char *ch = calloc((size_t)E, 1); int *sel = malloc(sizeof(int) * (size_t)K);
@@ -925,7 +945,12 @@ static double moe_harness_rel = 0, moe_tie_frac = 0, attn_harness_rel[2] = {0, 0
 // + bias_e, the n_used largest (ties lowest index first); dv_e the score's own error bound in float32 (bound_moe's
 // ds_e = s (1 - s) c H u A_e + 3 u s, plus the bias add's u |v_e|). brd: the bias in double (the planted case edits it).
 static void select_d(const float *x, const float *wr, const double *brd, int H, int E, int K, int *sel, double *v, double *dv) {
+    require_used_experts("select_d", K, E);
     unsigned char ch[256] = {0};
+    if (E > (int)sizeof ch) {   // R6.161.11: the chosen-expert table has 256 entries; more experts wrote past it
+        fprintf(stderr, "select_d: %d experts is more than its table of %d: refused\n", E, (int)sizeof ch);
+        exit(1);
+    }
     for (int e = 0; e < E; e++) {
         double a = 0, m = 0;
         for (int h = 0; h < H; h++) { double p = (double)wr[(size_t)e * H + h] * x[h]; a += p; m += fabs(p); }
@@ -944,7 +969,19 @@ static void select_d(const float *x, const float *wr, const double *brd, int H, 
 // choice for an engine within the bound); 2 different OUTSIDE the bound (a wrong selection). gap: the truth's last
 // chosen score minus its first unchosen; gapb: the two scores' bounds summed (gap < gapb: a near-tie).
 static int sel_classify(const int *ours, const int *tr, const double *v, const double *dv, int E, int K, double *gap, double *gapb) {
+    require_used_experts("sel_classify", K, E);
     unsigned char in_t[256] = {0}, in_o[256] = {0};
+    // R6.161.11: both tables have 256 entries, and the truth's ids come from the reference's recorded routing: an id
+    // outside 0..E-1 (or E past the tables) indexed past them
+    if (E > (int)sizeof in_t) {
+        fprintf(stderr, "sel_classify: %d experts is more than its tables of %d: refused\n", E, (int)sizeof in_t);
+        exit(1);
+    }
+    for (int k = 0; k < K; k++)
+        if (tr[k] < 0 || tr[k] >= E || ours[k] < 0 || ours[k] >= E) {
+            fprintf(stderr, "sel_classify: expert id %d (truth) or %d (ours) is outside 0..%d: refused\n", tr[k], ours[k], E - 1);
+            exit(1);
+        }
     for (int k = 0; k < K; k++) { in_t[tr[k]] = 1; in_o[ours[k]] = 1; }
     int last = -1, first = -1; double lo = 1e300, hi = -1e300;
     for (int e = 0; e < E; e++) {

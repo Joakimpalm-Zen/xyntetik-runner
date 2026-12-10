@@ -52,6 +52,24 @@ def _patch_u32(src, dst, key, value):
     return dst
 
 
+def _read_u32(src, key):
+    """One U32-typed metadata value, found the way _patch_u32 finds it."""
+    b = src.read_bytes()
+    k = struct.pack("<Q", len(key)) + key.encode()
+    i = b.find(k)
+    assert i >= 0, f"{key} not found in {src}"
+    kind, value = struct.unpack_from("<II", b, i + len(k))
+    assert kind == 4, f"{key} is type {kind}, not U32"
+    return value
+
+
+def _fit(runner_bin, model):
+    return subprocess.run(
+        [runner_bin, "-m", model, "--info", "fit", "--gpu", "off"],
+        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+    )
+
+
 def _patch_str_value(src, dst, key, value):
     """Rewrite one STR-typed metadata value in place, same length as before.
 
@@ -602,6 +620,44 @@ def test_expert_count_above_int_max_is_refused(runner_bin, tmp_path):
     proc = _run(runner_bin, bad)
     assert proc.returncode > 0, "an out-of-range expert_count must be refused"
     assert "expert_count" in proc.stderr.decode(errors="replace")
+
+
+def _more_used_than_experts(runner_bin, good, bad, arch, refusal):
+    """expert_used_count one past expert_count: the unmodified file runs; the rewritten one is refused at load (rc 1)
+    with REFUSAL naming both counts, and --info fit says it will not load, naming the same."""
+    count = _read_u32(good, f"{arch}.expert_count")
+    _patch_u32(good, bad, f"{arch}.expert_used_count", count + 1)
+    assert _run(runner_bin, good).returncode == 0, "the unmodified fixture must run"
+    proc = _run(runner_bin, bad)
+    err = proc.stderr.decode(errors="replace")
+    assert proc.returncode == 1, (proc.returncode, err[-600:])
+    assert refusal(count) in err, err[-600:]
+    fit = _fit(runner_bin, bad)
+    said = (fit.stdout + fit.stderr).decode(errors="replace")
+    assert "WILL NOT LOAD" in said and refusal(count) in said, said[-600:]
+
+
+def test_more_experts_a_token_than_the_model_has_is_refused(runner_bin, tmp_path):
+    """R6.161.11: expert_used_count above expert_count asks every token for more experts than the model has; a
+    top-k over the experts then finds none left to pick. The general MoE loader refuses it at load (src/model.c,
+    "invalid MoE geometry"), on every family that binds through it, and so does --info fit. This holds it on the
+    plain MoE fixture; 68 fixtures across nine architectures were found refused the same way when the case was
+    written, with no sanitizer report."""
+    subprocess.run(
+        [sys.executable, ROOT / "scripts/make-test-moe.py", str(tmp_path / "moe")],
+        check=True, cwd=ROOT, stdout=subprocess.DEVNULL)
+    _more_used_than_experts(runner_bin, tmp_path / "moe.moe4.gguf", tmp_path / "moe-used-over.gguf", "llama",
+                            lambda n: f"invalid MoE geometry (experts={n} used={n + 1} ")
+
+
+def test_nemotron_h_moe_picking_more_experts_than_it_has_is_refused(runner_bin, tmp_path):
+    """R6.161.11: the same for Nemotron-H MoE, whose experts are configured by its own loader (src/model.c,
+    "invalid nemotron_h_moe expert config")."""
+    subprocess.run(
+        [sys.executable, ROOT / "scripts/make-test-hybrid.py", str(tmp_path / "nemo"), "--arch", "nemotron_h_moe"],
+        check=True, cwd=ROOT, stdout=subprocess.DEVNULL)
+    _more_used_than_experts(runner_bin, tmp_path / "nemo.gguf", tmp_path / "nemo-used-over.gguf", "nemotron_h_moe",
+                            lambda n: f"invalid nemotron_h_moe expert config (count={n} used={n + 1} ")
 
 
 def test_per_layer_embedding_width_above_int_max_is_refused(runner_bin, tmp_path):
