@@ -23,6 +23,10 @@
 // unless --allow-red names it (for the record of what has landed).
 //
 // usage: test-inkling2-fixture FIXTURE_DIR [--allow-red piece,piece,...]
+//
+// This harness cannot be run today for want of its reference record store (fixture-weights.safetensors and the rest,
+// recorded at transformers PR 51050, 6173a2f6): it is on no machine; R4.48.72 decides between re-recording it exactly
+// and retiring the harness.
 #include "inkling2.h"
 #include "inkling2_ecache.h"
 #include "json.h"
