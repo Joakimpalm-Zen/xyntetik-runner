@@ -160,14 +160,14 @@ jobs:
       # Separate from `make test` (which would build it as a prerequisite) so a
       # compile failure is legible as one, matching the other jobs.
       - name: build
-        run: make
+        run: make CFLAGS="-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
       - name: python client type check
         run: MYPYPATH=python/src .venv/bin/python -m mypy --strict -p xyntetik_runner
       - name: make test
         # -j: the test binaries are independent builds and the Makefile's
         # object layer makes each one a link; the recipe body (the gates
         # themselves) still runs in order inside the one `test` rule
-        run: .venv/bin/python scripts/ci-run.py --timeout 2400 make-test -- make -j"$(nproc)" test PYTHON=.venv/bin/python
+        run: .venv/bin/python scripts/ci-run.py --timeout 2400 make-test -- make -j"$(nproc)" test PYTHON=.venv/bin/python CFLAGS="-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
       - name: CI timing and test reports
         if: always()
         uses: actions/upload-artifact@v7
