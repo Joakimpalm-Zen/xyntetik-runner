@@ -4899,6 +4899,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_depth_slice.py \
     tests/test_derive.py \
     tests/test_derive_ref_logits.py \
+    tests/test_derive_tokenizer_gguf.py \
     tests/test_device_evidence.py \
     tests/test_device_writers.py \
     tests/test_difftok.py \
@@ -5104,6 +5105,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_tc_spark_promotion.py \
     tests/test_template_conformance_refusal.py \
     tests/test_template_conformance_token_only.py \
+    tests/test_template_conformance_tokenizer_sources.py \
     tests/test_template_kwargs.py \
     tests/test_think_replay.py \
     tests/test_tier_smoke.py \

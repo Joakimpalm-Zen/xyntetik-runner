@@ -73,6 +73,22 @@ against pinned publisher templates/tokenizers. Text-only checks and
 accounted-for deviations do not establish token identity for every family.
 Keep template baselines, allowlists, and coverage declarations deliberate.
 
+The tokenizer each family reads, and the template GGUF of a family whose
+oracle is a GGUF's own template, is a small vocab-only file pinned in
+`tests/compatibility/tokenizer-sources.json` (R6.166): the KV metadata of a
+published GGUF (repository, full revision, sha256), with no tensors, made by
+`scripts/derive-tokenizer-gguf.py`. Put every pinned file on a shelf with:
+
+```sh
+python3 scripts/derive-tokenizer-gguf.py --from-record tests/compatibility/tokenizer-sources.json --shelf models
+```
+
+It reads only each file's header, by range requests on the pinned revision,
+and checks every result against its pinned sha256. The tool refuses a file
+that is not the pinned one; `--allow-unpinned` runs it, prints `UNPINNED` on
+that family's line, exits 2 and makes the run unusable as an admission. Each
+family's line names the file it used and that file's sha256.
+
 ## API and library consumers
 
 ```sh
