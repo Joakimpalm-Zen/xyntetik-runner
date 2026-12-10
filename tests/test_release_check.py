@@ -689,14 +689,96 @@ def test_release_check_accepts_fresh_device_evidence(monkeypatch, tmp_path):
     assert check_release.check(args) is True
 
 
-def test_release_check_does_not_read_a_rows_record(monkeypatch, tmp_path):
-    """Validation runs when the project chooses, not with every release
-    (owner decision 2026-11-07), so a row with no recorded pass never
-    refuses a tag."""
+@needs_git_checkout
+def test_release_check_refuses_a_never_validated_tier1_row(monkeypatch, tmp_path, capsys):
+    """R6.147.3: check-release.py calls model-tiers.py --gate so policy.gate
+    holds: a Tier 1 row on owned hardware with no recorded pass refuses a tag."""
     _pinned(monkeypatch)
     args = good_args(tmp_path)
     args.model_tiers = tier_roster(tmp_path, gated_on=None)
+    assert check_release.check(args) is False
+    assert "toy-q8_0" in capsys.readouterr().err
+
+
+@needs_git_checkout
+def test_release_check_refuses_a_failing_tier1_row(monkeypatch, tmp_path, capsys):
+    """R6.147.3: a recorded failure on any backend of a Tier 1 row refuses a
+    tag on both owned and borrowed hardware."""
+    _pinned(monkeypatch)
+    args = good_args(tmp_path)
+    args.device_evidence = device_ledger(tmp_path, days_ago=1, ownership="borrowed")
+    roster_path = tier_roster(tmp_path, gated_on="2026-10-22")
+    doc = json.loads(roster_path.read_text(encoding="utf-8"))
+    doc["rows"][0]["backends"]["cpu"]["result"] = "fail"
+    roster_path.write_text(json.dumps(doc) + "\n", encoding="utf-8")
+    args.model_tiers = roster_path
+    assert check_release.check(args) is False
+    err = capsys.readouterr().err
+    assert "toy-q8_0" in err and "FAILING" in err
+
+
+@needs_git_checkout
+def test_release_check_refuses_a_missing_tier_roster(monkeypatch, tmp_path):
+    """Naming a roster that is not there must not read as nothing to check."""
+    _pinned(monkeypatch)
+    args = good_args(tmp_path)
+    args.model_tiers = tmp_path / "gone.json"
+    assert check_release.check(args) is False
+
+
+@needs_git_checkout
+def test_release_check_refuses_local_linux_tier1_cell_and_accepts_release_recipe(
+        monkeypatch, tmp_path, capsys):
+    """R6.147.3 (Decision 1): at a tag, a Tier 1 pass on a Linux class counts
+    only when its provenance is 'release binary' or 'release-recipe build'.
+    Today's committed roster with local gcc 15.2.0 cells is refused."""
+    _pinned(monkeypatch)
+    args = good_args(tmp_path)
+    # 1. Synthetic Linux Tier 1 cell from a local build -> refused
+    de_path = device_ledger(tmp_path, days_ago=1)
+    de = json.loads(de_path.read_text(encoding="utf-8"))
+    de["classes"].append({
+        "id": "linux-x86_64-cuda", "max_age_days": 45, "ownership": "borrowed",
+        "last_verified": {"date": TIERS_TODAY, "commit": "abc123",
+                          "ran": "make test", "result": "pass"},
+    })
+    de_path.write_text(json.dumps(de) + "\n", encoding="utf-8")
+    args.device_evidence = de_path
+
+    roster_path = tier_roster(tmp_path, gated_on="2026-10-22")
+    doc = json.loads(roster_path.read_text(encoding="utf-8"))
+    doc["rows"][0]["smoke"] = {"device_class": "linux-x86_64-cuda", "backend": "cpu"}
+    doc["rows"][0]["backends"]["cpu"]["device_class"] = "linux-x86_64-cuda"
+    doc["rows"][0]["backends"]["cpu"]["build"] = {
+        "binary_sha256": "3d251b97" * 8, "compiler": "15.2.0",
+        "flags": "-O3 -march=native", "release_asset": False, "provenance": "local build",
+    }
+    roster_path.write_text(json.dumps(doc) + "\n", encoding="utf-8")
+    args.model_tiers = roster_path
+    assert check_release.check(args) is False
+    err = capsys.readouterr().err
+    assert "toy-q8_0" in err and "15.2.0" in err and "3d251b97" in err
+
+    # 2. Same cell from a release-recipe build -> accepted
+    doc["rows"][0]["backends"]["cpu"]["build"] = {
+        "binary_sha256": "7ec04aed" * 8, "compiler": "13.3.0",
+        "flags": "-O3 -march=x86-64-v3", "release_asset": False,
+        "provenance": "release-recipe build",
+    }
+    roster_path.write_text(json.dumps(doc) + "\n", encoding="utf-8")
     assert check_release.check(args) is True
+
+    # 3. Committed docs/model-tiers.json -> refused by check-release.py naming the 9 local 15.2.0 cells
+    args.device_evidence = ROOT / "docs" / "device-evidence.json"
+    args.model_tiers = ROOT / "docs" / "model-tiers.json"
+    assert check_release.check(args) is False
+    err2 = capsys.readouterr().err
+    assert "15.2.0" in err2 and "3d251b97" in err2
+    for row_id in ("qwen3-4b-runner-tooluse-lora", "smollm2-135m-instruct-q8_0",
+                   "inkling-2-mini-selective-q6_k-expnvfp4-mix",
+                   "inkling-2-mini-selective-q6_k-expiq3_xxs-mix",
+                   "olmo-3-7b-think-q8_0"):
+        assert row_id in err2, err2
 
 
 @needs_git_checkout
