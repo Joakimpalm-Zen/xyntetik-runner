@@ -43,7 +43,11 @@ Checks:
                fails, and the summary prints passed, skipped-listed and
                skipped-unlisted, and whether this platform is a release one.
   C gates      `python3 scripts/release_gate_skips.py --c-log LOG`: every skip
-               line of a make log, keyed by its command; the same rules.
+               line of a make log, keyed by its command; the same rules. A log
+               that shows a failed step (make's `***` line, a pytest failure or
+               error, a step's nonzero exit) fails too: it is no gate record.
+  the OS       linux, darwin or win32 from sys.platform; any other (MSYS2's
+               "msys", Cygwin's "cygwin") is an error, as an unreadable runner is.
 
 Building or refreshing a platform's entries: a gated make stops at its first
 failing step, so the collection pass runs the gate in its record mode, which
@@ -133,12 +137,29 @@ def load(path=ALLOWLIST):
     return parse(pathlib.Path(path).read_text(encoding="utf-8"), str(path))
 
 
-def platform_os():
-    return "win32" if sys.platform == "win32" else "darwin" if sys.platform == "darwin" else "linux"
+class PlatformUnreadable(RuntimeError):
+    """The gate cannot say which platform it runs on, so it cannot say which entries are this
+    platform's: an error, never a platform it guessed."""
 
 
-class RunnerUnreadable(RuntimeError):
+class PlatformUnknown(PlatformUnreadable):
+    """sys.platform names an OS the gate does not know."""
+
+
+class RunnerUnreadable(PlatformUnreadable):
     """The runner the platform is read from could not say which device it has."""
+
+
+def platform_os():
+    """linux, darwin or win32. Any other sys.platform is an error: MSYS2's /usr/bin/python3 says
+    "msys" and Cygwin's "cygwin" on a Windows host, and read as linux they held a Windows host's
+    skips to linux:cuda's entries (R6.152.8, from an independent review)."""
+    if sys.platform.startswith("linux"):
+        return "linux"
+    if sys.platform in ("darwin", "win32"):
+        return sys.platform
+    raise PlatformUnknown(f"sys.platform {sys.platform!r} is no OS this gate knows (linux, darwin, win32): "
+                          "run it with the platform's own Python (on Windows, not MSYS2's or Cygwin's)")
 
 
 def platform_device(runner=None):
@@ -236,6 +257,17 @@ _NOT_A_SKIP = re.compile(r"^\s*(?:ok\b|GATE_RECIPE\b)")
 # pytest's own summary and -ra lines: its skips are the pytest hook's to judge
 # and its failure output, the hook's own words among it ("release gate: skipped on ...")
 _PYTEST_LINE = re.compile(r"\b\d+ skipped\b|^SKIPPED \[|^(?:FAILED|ERROR) \S|^E\s|^release gate")
+# a step that failed, in the log the C check reads (R6.152.8, from an independent review): make's own `***` line (not
+# a `-` recipe's, which make ignores by design), ci-run.py's status line with a nonzero exit or a
+# timeout, and pytest's failed and errored tests, its usage errors, crashes, interrupted runs and
+# failing summaries. The skip scan above leaves these to the pytest hook; this check does not, since
+# a run whose C lines were all listed passed it even when test-python failed after them.
+_FAILED = re.compile(
+    r"^\S*make(?:\.exe)?(?:\[\d+\])?: \*\*\* (?!.*\(ignored\)\s*$)"
+    r"|^[\w.-]+: \d+(?:\.\d+)?s, exit (?:-?[1-9]\d*|[^\d,-]\S*), timeout="
+    r"|^[\w.-]+: \d+(?:\.\d+)?s, exit \S+, timeout=True\s*$"
+    r"|^(?:FAILED|ERROR) \S|^ERROR: |^INTERNALERROR>|^Interrupted: "
+    r"|\b[1-9]\d* (?:failed|errors?)\b.*\bin \d+(?:\.\d+)?s\b")
 _BUILD = re.compile(r"\.build[/\\][0-9]+[/\\]")
 _EXE = re.compile(r"\.exe\b")
 # a make-echoed test command: env assignments, then a ./test-* program
@@ -267,12 +299,18 @@ def c_skips(log_text):
     return out
 
 
+def c_failures(log_text):
+    """The lines of a make log that show a step failed (_FAILED), as they stand."""
+    return [line.strip() for line in log_text.splitlines() if _FAILED.search(line.strip())]
+
+
 def check_c_log(log_text, entries, os_, device):
-    """The failures: unlisted skip lines, and entries for this platform that
-    matched no line. Empty when the gate passes."""
+    """The failures: lines showing a failed step, unlisted skip lines, and entries
+    for this platform that matched no line. Empty when the gate passes."""
     mine = for_platform(entries, "c", os_, device)
     used = set()
-    problems = []
+    problems = [f"the log shows a failed step, so this run is no gate record: {line}"
+                for line in c_failures(log_text)]
     for command, line in c_skips(log_text):
         e = match(mine, command, line)
         if e is None:
@@ -299,7 +337,7 @@ def main(argv=None):
     if args.c_log:
         try:
             os_, device = platform_os(), platform_device(args.runner)
-        except RunnerUnreadable as e:
+        except PlatformUnreadable as e:
             print(f"release gate: ERROR: {e}", file=sys.stderr)
             return 2
         text = pathlib.Path(args.c_log).read_text(encoding="utf-8", errors="replace")

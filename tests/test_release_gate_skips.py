@@ -331,6 +331,96 @@ def test_a_relative_runner_is_the_file_it_names(monkeypatch):
     assert gate.platform_device(exe.name) == want
 
 
+FAILED_TAILS = [
+    # make stopped (or, under -k, went on) after a failed recipe: test-python-deps, root-pytest
+    "make: *** [test-python-deps] Error 1",
+    "make[1]: *** [Makefile:5212: test-python] Error 2",
+    "/usr/bin/make: *** [test] Error 2",
+    # ci-run.py's status line for a pytest step that failed or timed out
+    "root-pytest: 412.07s, exit 1, timeout=False",
+    "root-pytest: 2400.00s, exit -9, timeout=True",
+    # pytest's own words: a failed or errored test, the hook's usage error, a crash, an interrupted run
+    "FAILED tests/test_moe.py::test_counts - release gate: skipped on linux:cuda without an entry",
+    "ERROR tests/test_x.py - ModuleNotFoundError: No module named 'pytest_timeout'",
+    "ERROR: release gate: ./runner: no runner binary there to read the device from",
+    "INTERNALERROR> Traceback (most recent call last):",
+    "Interrupted: 1 error during collection",
+    "==== 1 failed, 3923 passed, 254 skipped in 889.60s (0:14:49) ====",
+    "2 errors in 0.31s",
+]
+
+
+@pytest.mark.parametrize("tail", FAILED_TAILS)
+def test_the_c_check_fails_a_log_that_shows_a_failed_step(tail, monkeypatch, tmp_path):
+    """R6.152.8, an independent review: test-gates-core ran to its end, every C skip line listed, and then
+    test-python failed. The checklist's `make ... | tee` returned tee's 0 and the C check, which
+    left pytest's failure lines to the pytest hook, passed too. The C check now fails a log that
+    shows a failed step."""
+    monkeypatch.setattr(gate, "platform_os", lambda: "darwin")
+    monkeypatch.setattr(gate, "platform_device", lambda runner=None: "metal")
+    allow = tmp_path / "allow.txt"
+    allow.write_text("c | darwin:metal | ./test-kv-tol test.gguf | q8 cpu gate : skipped (q8 unavailable) "
+                     "| platform: q8 is off here\n", encoding="utf-8")
+    head = "./test-kv-tol test.gguf\nq8 cpu gate : skipped (q8 unavailable)\nkv-tol: ok\n"
+    log = tmp_path / "gates.log"
+    log.write_text(head, encoding="utf-8")
+    assert gate.main(["--c-log", str(log), "--allowlist", str(allow)]) == 0     # the step that passed
+    log.write_text(head + tail + "\n", encoding="utf-8")
+    assert gate.main(["--c-log", str(log), "--allowlist", str(allow)]) == 1, tail
+    assert any(tail in p for p in gate.check_c_log(log.read_text(), gate.load(allow), "darwin", "metal"))
+
+
+@pytest.mark.parametrize("line", [
+    "make: *** [test-x] Error 1 (ignored)",               # a `-` recipe line: make goes on, by design
+    "root-pytest: 876.69s, exit 0, timeout=False",
+    "3958 passed, 254 skipped, 44 subtests passed in 889.60s (0:14:49)",
+    "check-fuzz: 0 failed, 12 ok",
+])
+def test_a_passing_step_is_not_a_failed_one(line):
+    assert gate.c_failures(line + "\n") == []
+
+
+def test_the_checklist_gate_pipelines_keep_makes_exit_status():
+    """R6.152.8, an independent review: without pipefail, `make ... | tee LOG` exits with tee's status, 0 whatever make
+    did. Every gate pipeline in the release checklist sets pipefail first, in the same block."""
+    doc = (ROOT / "docs" / "release-checklist.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```(?:sh|bash)?\n(.*?)```", doc, re.S)
+    gated = [b for b in blocks if re.search(r"RUNNER_RELEASE_GATE=1 make\b.*\| *tee\b", b)]
+    assert len(gated) == 2, gated     # the macOS step and the CUDA step
+    for b in gated:
+        tee = re.search(r"RUNNER_RELEASE_GATE=1 make\b.*\| *tee\b", b).start()
+        assert "set -o pipefail" in b[:tee], b
+
+
+@pytest.mark.parametrize("platform", ["msys", "cygwin", "freebsd14", "aix"])
+def test_an_unknown_os_is_an_error_not_linux(platform, monkeypatch, tmp_path):
+    """R6.152.8, an independent review: MSYS2's /usr/bin/python3 reports sys.platform "msys" on a Windows host, and
+    platform_os() read every platform it did not know as linux: a Windows host was then judged by
+    linux:cuda's entries. An OS the gate does not know is an error."""
+    monkeypatch.setattr(sys, "platform", platform)
+    with pytest.raises(gate.PlatformUnknown, match=platform):
+        gate.platform_os()
+    log = tmp_path / "gates.log"
+    log.write_text("./test-x\nkv-tol: ok\n")
+    assert gate.main(["--c-log", str(log)]) == 2
+
+
+@pytest.mark.parametrize("platform, want", [("linux", "linux"), ("darwin", "darwin"), ("win32", "win32")])
+def test_the_known_oses(platform, want, monkeypatch):
+    monkeypatch.setattr(sys, "platform", platform)
+    assert gate.platform_os() == want
+
+
+def test_the_plugin_ends_the_run_on_an_unknown_os(monkeypatch):
+    sys.path.insert(0, str(ROOT / "tests"))
+    import release_gate_plugin as plugin
+    monkeypatch.setenv("RUNNER_RELEASE_GATE", "1")
+    monkeypatch.setattr(sys, "platform", "msys")
+    monkeypatch.setattr(plugin, "_STATE", dict(plugin._STATE))
+    with pytest.raises(pytest.UsageError, match=r"^release gate: .*msys"):
+        plugin.pytest_configure(None)
+
+
 def test_the_plugin_ends_the_run_when_there_is_no_runner_to_read(tmp_path, monkeypatch):
     """The pytest hook's other caller of platform_device: with no runner binary it raised inside the
     hook. It ends the session with the reason (pytest.UsageError, no traceback), never judging the run

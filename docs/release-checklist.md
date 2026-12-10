@@ -198,9 +198,15 @@ project venv, not the system python3).
 1. **make test**, under a swap guard and the release gate:
 
    ```sh
+   set -o pipefail   # the pipeline's status is make's, not tee's
    RUNNER_RELEASE_GATE=1 make STRICT=1 test PYTHON=<venv>/bin/python 2>&1 | tee ../gates-macos.log
+   echo "make exit status: $?"
    python3 scripts/release_gate_skips.py --c-log ../gates-macos.log
    ```
+
+   Both must exit 0: make's status is the first line's (without `pipefail` it was
+   tee's, 0 whatever make did), and the C check fails a log that shows a failed
+   step (make's `***` line, a pytest failure or error, a step's nonzero exit).
 
    Under `RUNNER_RELEASE_GATE=1` a root pytest skip is a failure unless
    `tests/release-gate-skips.txt` lists it for this platform (`darwin:metal`) with
@@ -370,9 +376,15 @@ python scripts/release-cuda-gate.py --binary ./runner \
   `win32:cuda`) run this, with the same rules as the macOS step:
 
   ```sh
+  set -o pipefail   # the pipeline's status is make's, not tee's
   RUNNER_RELEASE_GATE=1 make test-gates-core test-python 2>&1 | tee ../gates-cuda.log
+  echo "make exit status: $?"
   python3 scripts/release_gate_skips.py --c-log ../gates-cuda.log
   ```
+
+  Both must exit 0, as on macOS. On Windows, run the check with the Windows Python
+  (`sys.platform` `win32`), not MSYS2's or Cygwin's: the gate refuses an OS it does
+  not know.
 - **`tools/release-make` first on PATH:** every make a gate step runs gets the release
   recipe's CFLAGS on its command line.
   - Without it a step relinks a different runner. A CFLAGS from the environment is
