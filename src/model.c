@@ -10058,6 +10058,13 @@ bool model_moe_trace_on(void) {
 //                     largest group score (qsa_cut), NaN where nothing was
 //                     dropped; Runner's own file, the driver writes none
 //                     (R22.11 PR 3b: a gap read in units of its cut's ulp)
+//   q-LL.f32          heads * dim float32 a position: the row's index query
+//                     as the scores read it (normed, roped); Runner's own
+//   group-keys-LL.f32 dim float32 a group, at the group's offset: its key as
+//                     the scores read it (the mean of its raw keys, normed,
+//                     roped); Runner's own. With q-LL.f32 these are the
+//                     scores' whole input, so a device kernel can be held to
+//                     the CPU's function on identical inputs (R22.11 PR 3c)
 // LL is the layer index, two digits. A row is written at its position's
 // offset, so one sequence from position 0 gives the driver's layout; a served
 // run with several sequences overwrites rows. Both are off by default and cost
@@ -10091,6 +10098,7 @@ static struct {
     bool on;
     char dir[4096];
     FILE *groups[QSA_LAYERS_MAX], *gap[QSA_LAYERS_MAX], *cut[QSA_LAYERS_MAX];
+    FILE *q[QSA_LAYERS_MAX], *keys[QSA_LAYERS_MAX];   // R22.11 PR 3c: the scores' own inputs
 } g_qsa_trace;
 static pthread_mutex_t g_qsa_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -10168,7 +10176,10 @@ static void qsa_trace_close(void) {
         if (g_qsa_trace.groups[l]) fclose(g_qsa_trace.groups[l]);
         if (g_qsa_trace.gap[l]) fclose(g_qsa_trace.gap[l]);
         if (g_qsa_trace.cut[l]) fclose(g_qsa_trace.cut[l]);
+        if (g_qsa_trace.q[l]) fclose(g_qsa_trace.q[l]);
+        if (g_qsa_trace.keys[l]) fclose(g_qsa_trace.keys[l]);
         g_qsa_trace.groups[l] = g_qsa_trace.gap[l] = g_qsa_trace.cut[l] = NULL;
+        g_qsa_trace.q[l] = g_qsa_trace.keys[l] = NULL;
     }
     pthread_mutex_unlock(&g_qsa_mu);
 }
@@ -10194,24 +10205,43 @@ static bool qsa_trace_on(void) {
 }
 
 // One row of each trace file at pos: ids[gb], and the gap (NaN when !has_gap).
-static void qsa_trace_row(int layer, int pos, int gb, const int32_t *ids, float gap, float cut,
-                          bool has_gap) {
-    if (layer < 0 || layer >= QSA_LAYERS_MAX) return;
-    pthread_mutex_lock(&g_qsa_mu);
-    if (!g_qsa_trace.groups[layer]) {
-        char pg[4200], pp[4200], pc[4200];
-        snprintf(pg, sizeof pg, "%s/groups-%02d.i32", g_qsa_trace.dir, layer);
-        snprintf(pp, sizeof pp, "%s/group-gap-%02d.f32", g_qsa_trace.dir, layer);
-        snprintf(pc, sizeof pc, "%s/group-cut-%02d.f32", g_qsa_trace.dir, layer);
-        g_qsa_trace.groups[layer] = plat_fopen(pg, "w+b");
-        g_qsa_trace.gap[layer] = plat_fopen(pp, "w+b");
-        g_qsa_trace.cut[layer] = plat_fopen(pc, "w+b");
-        if (!g_qsa_trace.groups[layer] || !g_qsa_trace.gap[layer] || !g_qsa_trace.cut[layer]) {
-            fprintf(stderr, "error: RUNNER_QSA_TRACE: %s cannot be written\n",
-                    !g_qsa_trace.groups[layer] ? pg : !g_qsa_trace.gap[layer] ? pp : pc);
+// a layer's trace files, made at the first write to any of them; under g_qsa_mu
+static void qsa_trace_open(int layer) {
+    if (g_qsa_trace.groups[layer]) return;
+    static const char *const name[5] = { "groups-%02d.i32", "group-gap-%02d.f32", "group-cut-%02d.f32",
+                                         "q-%02d.f32", "group-keys-%02d.f32" };
+    FILE **f[5] = { &g_qsa_trace.groups[layer], &g_qsa_trace.gap[layer], &g_qsa_trace.cut[layer],
+                    &g_qsa_trace.q[layer], &g_qsa_trace.keys[layer] };
+    for (int i = 0; i < 5; i++) {
+        char leaf[64], path[4200];
+        snprintf(leaf, sizeof leaf, name[i], layer);
+        snprintf(path, sizeof path, "%s/%s", g_qsa_trace.dir, leaf);
+        *f[i] = plat_fopen(path, "w+b");
+        if (!*f[i]) {
+            fprintf(stderr, "error: RUNNER_QSA_TRACE: %s cannot be written\n", path);
             exit(1);
         }
     }
+}
+
+// R22.11 PR 3c: a group's key as the scores read it (the mean of its raw keys, normed, roped), at its group's offset
+static void qsa_trace_key(int layer, int g, const float *kg, int D) {
+    if (layer < 0 || layer >= QSA_LAYERS_MAX) return;
+    pthread_mutex_lock(&g_qsa_mu);
+    qsa_trace_open(layer);
+    FILE *fk = g_qsa_trace.keys[layer];
+    if (fseek(fk, (long)g * D * 4, SEEK_SET) != 0 || fwrite(kg, 4, (size_t)D, fk) != (size_t)D) {
+        fprintf(stderr, "error: RUNNER_QSA_TRACE: layer %d group %d's key cannot be written\n", layer, g);
+        exit(1);
+    }
+    pthread_mutex_unlock(&g_qsa_mu);
+}
+
+static void qsa_trace_row(int layer, int pos, int gb, const int32_t *ids, float gap, float cut,
+                          bool has_gap, const float *q, int hd) {
+    if (layer < 0 || layer >= QSA_LAYERS_MAX) return;
+    pthread_mutex_lock(&g_qsa_mu);
+    qsa_trace_open(layer);
     // NaN by its bits: this build's fast math may fold a NaN constant
     uint32_t gb32 = 0x7fc00000u, cb32 = 0x7fc00000u;
     if (has_gap) { memcpy(&gb32, &gap, 4); memcpy(&cb32, &cut, 4); }
@@ -10219,7 +10249,9 @@ static void qsa_trace_row(int layer, int pos, int gb, const int32_t *ids, float 
     if (fseek(fg, (long)pos * gb * 4, SEEK_SET) != 0 ||
         fwrite(ids, 4, (size_t)gb, fg) != (size_t)gb ||
         fseek(fp, (long)pos * 4, SEEK_SET) != 0 || fwrite(&gb32, 4, 1, fp) != 1 ||
-        fseek(fc, (long)pos * 4, SEEK_SET) != 0 || fwrite(&cb32, 4, 1, fc) != 1) {
+        fseek(fc, (long)pos * 4, SEEK_SET) != 0 || fwrite(&cb32, 4, 1, fc) != 1 ||
+        (q && (fseek(g_qsa_trace.q[layer], (long)pos * hd * 4, SEEK_SET) != 0 ||
+               fwrite(q, 4, (size_t)hd, g_qsa_trace.q[layer]) != (size_t)hd))) {
         fprintf(stderr, "error: RUNNER_QSA_TRACE: layer %d position %d cannot be written\n",
                 layer, pos);
         exit(1);
@@ -17766,6 +17798,7 @@ NUM_STAGE void attn_qsa(model_t *m, const fwd_layer *c) {
             }
             rmsnorm(kg, kg, ly->idx_knorm, D, m->rms_eps);
             rope_head(m, kg, l, g * R);
+            if (trace) qsa_trace_key(l, g, kg, D);
         }
         qsa_job qj = { m, c, slot };
         tpool_run(m->tp, qsa_select_rows, &qj, n);
@@ -17848,7 +17881,9 @@ NUM_STAGE void attn_qsa(model_t *m, const fwd_layer *c) {
             // scratch half of the score buffer is free once its selection is made
             float *sc = sparse ? m->qsa_score + (size_t)b * 2 * (size_t)m->qsa_groups : NULL;
             float cut = sparse ? qsa_cut(sc, cg, gb, sc + m->qsa_groups) : 0.0f;
-            qsa_trace_row(l, p, gb, ids, sparse ? m->qsa_gap[b] : 0.0f, cut, sparse);
+            qsa_trace_row(l, p, gb, ids, sparse ? m->qsa_gap[b] : 0.0f, cut, sparse,
+                          live ? m->qsa_q + (size_t)b * (size_t)(m->qwen4_index_heads * m->qwen4_index_dim) : NULL,
+                          m->qwen4_index_heads * m->qwen4_index_dim);
         }
     }
     free(ids);

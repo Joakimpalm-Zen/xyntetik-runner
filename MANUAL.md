@@ -4546,8 +4546,11 @@ budget / ratio int32 group ids: the complete groups the row attends, ascending, 
 and `group-gap-LL.f32` (a float32 a position: this run's last kept minus its first dropped group
 score, NaN where nothing was dropped), and Runner's own `group-cut-LL.f32` (a float32 a position: this
 run's cut, the budget-th largest group score, NaN where nothing was dropped, so a gap reads in units
-of its cut's ulp; the driver writes none). `RUNNER_QSA_REPLAY=dir` reads `groups-LL.i32` files of that
-layout and makes every sparse row attend the recorded groups in place of its own choice. Only a row
+of its cut's ulp; the driver writes none), and the scores' own inputs: `q-LL.f32` (heads times dim
+float32 a position, the row's index query as the scores read it) and `group-keys-LL.f32` (dim float32
+a group, at its offset: the group's key as the scores read it). `RUNNER_QSA_REPLAY=dir` reads
+`groups-LL.i32` files of that layout and makes every sparse row attend the recorded groups in place
+of its own choice. Only a row
 with more complete groups than the budget selects anything, and only those count. At exit it prints,
 per layer, the selections imposed, how many differed from this run's own, the groups swapped, and the
 sparse rows that found no recorded row. A file that is not whole rows of this model's selection, a
