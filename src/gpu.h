@@ -329,6 +329,11 @@ unsigned long gpu_splitk_twin_dispatches(void);
 // and has not freed), or -1 where the backend does not count them. A model
 // loaded and freed must leave it where it was (tests/test_cuda_teardown.c).
 long gpu_live_buffers(void);
+// R3.82.6: the last device instance this process could not allocate: what its
+// buffers needed in all, what was free when it began, and the buffer refused.
+// false when none was refused (and on a backend that does not count them).
+bool gpu_instance_shortfall(uint64_t *need, uint64_t *free_bytes,
+                            const char **what, uint64_t *what_bytes);
 // R6.90: NULL, or the first kernel module that did not load on a device that
 // was up, with the CUDA error and the driver's JIT log. A gate that finds no
 // engaged device asks this before it skips (tests/gate_gpu.h): a module the

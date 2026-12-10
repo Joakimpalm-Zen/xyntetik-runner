@@ -119,6 +119,12 @@ unsigned long gpu_attn_gqa_dispatches(void) { return 0; }
 unsigned long gpu_kernel_dispatches(const char *kernel) { (void)kernel; return 0; }   // Metal's per-kernel count
 int gpu_twin_refusals(void) { return 0; }   // Metal's load-time twin admission
 unsigned long gpu_driver_load_attempts(void) { return 0; }   // no backend, no driver
+// R3.82.6: this backend does not count an instance's buffers
+bool gpu_instance_shortfall(uint64_t *need, uint64_t *free_bytes,
+                            const char **what, uint64_t *what_bytes) {
+    (void)need; (void)free_bytes; (void)what; (void)what_bytes;
+    return false;
+}
 unsigned long gpu_splitk_dispatches(void) { return 0; }
 unsigned long gpu_splitk_twin_dispatches(void) { return 0; }
 long gpu_live_buffers(void) { return -1; }

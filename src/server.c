@@ -3890,6 +3890,47 @@ static bool load_adapters(const model_t *base) {
 // tokenizer, adapters, queue, slots), released alike for a normal shutdown and
 // every refusal before the serving loop, so it reads the state as it is: slots
 // not made yet, a model never loaded, a swap runtime never started.
+// R3.82.6: whether a slot's model holds device state. Inkling's engine keeps
+// its own CUDA handle and leaves m->gpu NULL, and counts its stacks instead.
+static bool slot_on_device(const model_t *m) {
+    int total = 0;
+    return m && (m->gpu != NULL || model_experts_on_host(m, &total) >= 0);
+}
+
+// R3.82.6: a slot that does not run where slot 0 runs ends the start. Each
+// slot after the first loads its own device instance (its KV, scratch and
+// state beside the shared weights); one whose instance could not be allocated
+// fell back to the CPU, and up to 1.24.0 the server kept it, said only the
+// driver's "out of memory" line at the start, and served every request that
+// slot took on the CPU: one request in N at another route's speed, and on a
+// file whose two routes differ in the last bits, another route's bytes. It
+// ends the start now, naming the slot and, where the backend counts them,
+// what its buffers needed and what was free. Both directions are a mismatch
+// (slot 0 refused and a later slot placed is the same fault reversed); every
+// slot on the CPU, by choice or because slot 0's load fell back as a
+// one-slot load does, is one route and serves.
+static bool slot_route_matches(const model_t *m0, const model_t *mi, int i) {
+    const bool d0 = slot_on_device(m0), di = slot_on_device(mi);
+    if (d0 == di) return true;
+    uint64_t need = 0, avail = 0, refused = 0;
+    const char *what = NULL;
+    if (d0 && gpu_instance_shortfall(&need, &avail, &what, &refused))
+        fprintf(stderr, "error: slot %d could not get its device state: its buffers need %.1f MB on the device "
+                        "and %.1f MB was free (%s, %.2f MB, was refused). Slot 0 runs on the device, and a slot "
+                        "on the CPU would answer its share of the requests on another route; the start ends "
+                        "here (fewer slots with --parallel, or a smaller -c, may fit)\n",
+                i, need / 1e6, avail / 1e6, what ? what : "?", refused / 1e6);
+    else if (d0)
+        fprintf(stderr, "error: slot %d could not get its device state (see the gpu: lines above). Slot 0 "
+                        "runs on the device, and a slot on the CPU would answer its share of the requests on "
+                        "another route; the start ends here\n", i);
+    else
+        fprintf(stderr, "error: slot %d runs on the device but slot 0 could not get its device state (see the "
+                        "gpu: lines above); slots on two routes would answer the same request differently, "
+                        "so the start ends here\n", i);
+    return false;
+}
+
 static void serve_release(model_t *base, tokenizer *tok) {
     int n = SV.slots ? SV.n_slots : 0;
     // the caller's model sits in slot 0 once startup placed it there
@@ -4291,6 +4332,9 @@ int server_run(model_t *base, tokenizer *tok, const char *model_path,
                 tpool_destroy(s->m->tp);    // the single-thread load pool
                 tpool_retain(shared_pool);
                 s->m->tp = shared_pool;
+                // R3.82.6: every slot runs where slot 0 runs, or the start ends
+                if (!slot_route_matches(SV.slots[0].m, s->m, i))
+                    return serve_start_end(base, tok, 1);
             }
             template_bind_think_tags(tmpl, &s->m->think_open, &s->m->think_close);
             template_bind_tokenizer(tmpl, s->tok);

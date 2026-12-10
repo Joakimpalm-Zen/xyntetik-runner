@@ -863,6 +863,12 @@ static id<MTLDevice> metal_device_create(void) {
     return MTLCreateSystemDefaultDevice();
 }
 unsigned long gpu_driver_load_attempts(void) { return g_driver_loads; }
+// R3.82.6: this backend does not count an instance's buffers
+bool gpu_instance_shortfall(uint64_t *need, uint64_t *free_bytes,
+                            const char **what, uint64_t *what_bytes) {
+    (void)need; (void)free_bytes; (void)what; (void)what_bytes;
+    return false;
+}
 
 // Every exported function that reaches Objective-C drains its own autorelease
 // pool: callers are plain C threads with none, and each load leaked ~113 MB in
