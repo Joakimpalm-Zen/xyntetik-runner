@@ -50,7 +50,12 @@ def pytest_configure(config):
         return
     _STATE["on"] = True
     _STATE["enforce"] = mode == "1"   # `record`: the collection pass, nothing fails
-    _STATE["os"], _STATE["device"] = gate.platform_os(), gate.platform_device()
+    try:
+        _STATE["os"], _STATE["device"] = gate.platform_os(), gate.platform_device()
+    except gate.RunnerUnreadable as e:
+        # the run ends with the reason, not a traceback: a gate that cannot read the device cannot
+        # say which entries are this platform's (it used to read "none" and judge by none's)
+        raise pytest.UsageError(f"release gate: {e}") from None
     path = os.environ.get("RUNNER_RELEASE_GATE_ALLOWLIST") or gate.ALLOWLIST
     entries = gate.load(path)
     problems = gate.check_list(entries)

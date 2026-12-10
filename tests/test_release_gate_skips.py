@@ -329,3 +329,16 @@ def test_a_relative_runner_is_the_file_it_names(monkeypatch):
     monkeypatch.chdir(ROOT)
     assert gate.platform_device("./" + exe.name) == want
     assert gate.platform_device(exe.name) == want
+
+
+def test_the_plugin_ends_the_run_when_there_is_no_runner_to_read(tmp_path, monkeypatch):
+    """The pytest hook's other caller of platform_device: with no runner binary it raised inside the
+    hook. It ends the session with the reason (pytest.UsageError, no traceback), never judging the run
+    by the "none" platform's entries as it used to."""
+    sys.path.insert(0, str(ROOT / "tests"))
+    import release_gate_plugin as plugin
+    monkeypatch.setenv("RUNNER_RELEASE_GATE", "1")
+    monkeypatch.setattr(plugin.gate, "ROOT", tmp_path)          # a tree with no runner binary
+    monkeypatch.setattr(plugin, "_STATE", dict(plugin._STATE))
+    with pytest.raises(pytest.UsageError, match=r"^release gate: .*no runner binary there to read the device from"):
+        plugin.pytest_configure(None)
