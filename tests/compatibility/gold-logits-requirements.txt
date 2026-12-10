@@ -1,5 +1,6 @@
 # Pinned CPU environment for tests/test_gold_logits.py (R6.152.7).
-# Built and verified on Python 3.14 (CPU-only, HF_HUB_OFFLINE=1, CUDA_VISIBLE_DEVICES="").
+# Built and verified on Python 3.14 (CPU-only, HF_HUB_OFFLINE=1, no CUDA device visible).
+# Run it with CUDA_VISIBLE_DEVICES=-1 (tests/_no_device.py): an empty value hides nothing on Windows.
 # Install with:
 #   python3 -m venv <venv>
 #   <venv>/bin/pip install -r tests/compatibility/gold-logits-requirements.txt

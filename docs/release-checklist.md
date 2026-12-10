@@ -273,7 +273,7 @@ project venv, not the system python3).
    ```sh
    python3 -m venv <gold-venv>
    <gold-venv>/bin/pip install -r tests/compatibility/gold-logits-requirements.txt
-   CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 <gold-venv>/bin/pytest -ra tests/test_gold_logits.py
+   CUDA_VISIBLE_DEVICES=-1 HF_HUB_OFFLINE=1 <gold-venv>/bin/pytest -ra tests/test_gold_logits.py
    ```
 
    Every test builds tiny in-memory synthetic models (no model files on disk, no network
@@ -399,7 +399,7 @@ replay gate on CPU with `XR_RELEASE_1_24_0_BIN` pointing at it:
 # Fetch once into a temporary directory outside the checkout and check its sha256:
 # gh release download v1.24.0 -p runner-linux-x86_64 -p SHA256SUMS -D <tmp dir>
 # (cd <tmp dir> && sha256sum -c --ignore-missing SHA256SUMS) && chmod +x <tmp dir>/runner-linux-x86_64
-CUDA_VISIBLE_DEVICES="" XR_RELEASE_1_24_0_BIN=<tmp dir>/runner-linux-x86_64 \
+CUDA_VISIBLE_DEVICES=-1 XR_RELEASE_1_24_0_BIN=<tmp dir>/runner-linux-x86_64 \
   <venv>/bin/python -m pytest -ra tests/test_train_replay.py \
   -k test_replay_across_the_1_24_0_boundary_is_unchanged
 ```

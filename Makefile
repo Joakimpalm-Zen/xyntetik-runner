@@ -1297,7 +1297,7 @@ $(TEST_CUDA_QSA): tests/test_cuda_qsa.c src/kernels_ptx.h src/kernels_params.h s
 test-cuda-qwen4: runner $(TEST_CUDA_QSA)
 	@rm -rf .build/qsa-trace && mkdir -p .build/qsa-trace
 	QWEN4EXP_TEST_FUSED=1 QWEN4EXP_TEST_TOPK=8 $(PYTHON) scripts/make-test-qwen4exp.py .build/qsa-trace/q4.gguf > /dev/null
-	CUDA_VISIBLE_DEVICES= RUNNER_ALLOW_UNVERIFIED_QWEN4=1 RUNNER_QSA_TRACE=.build/qsa-trace/t ./$(RUNNER_EXE) \
+	CUDA_VISIBLE_DEVICES=-1 RUNNER_ALLOW_UNVERIFIED_QWEN4=1 RUNNER_QSA_TRACE=.build/qsa-trace/t ./$(RUNNER_EXE) \
 	  -m .build/qsa-trace/q4.gguf --score --gpu off -c 256 \
 	  -p "hello world one two three four five six seven eight nine ten hello world one two three four five six seven eight nine ten" > /dev/null
 	./$(TEST_CUDA_QSA) --trace .build/qsa-trace/t --heads 2 --dim 8 --ratio 4 --budget 2 --layers 3
@@ -4975,6 +4975,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_native_xml_routing.py \
     tests/test_nemotron_hetero_moe.py \
     tests/test_nemotron_latent_moe.py \
+    tests/test_no_device.py \
     tests/test_nonfinite_records.py \
     tests/test_nonfinite_responses.py \
     tests/test_nvfp4_scale.py \
@@ -5146,8 +5147,10 @@ test-python: test-python-deps runner runner-turn-guard test.gguf $(TMPL_CONF_REN
 # cuInit fails unless ASAN_OPTIONS has protect_shadow_gap=0, and the driver
 # keeps process-lifetime allocations (tests/lsan.supp). -O0 is several times
 # slower than the optimized build, hence the scale on absolute test timeouts
-# (RUNNER_TEST_TIMEOUT_SCALE) and the longer limit.
-SAN_PYTEST_ENV = CUDA_VISIBLE_DEVICES= RUNNER_TEST_TIMEOUT_SCALE=8 \
+# (RUNNER_TEST_TIMEOUT_SCALE) and the longer limit. No device is visible
+# through CUDA_VISIBLE_DEVICES=-1, the value tests/_no_device.py holds: an
+# empty value hides nothing on Windows (R6.152.8.1).
+SAN_PYTEST_ENV = CUDA_VISIBLE_DEVICES=-1 RUNNER_TEST_TIMEOUT_SCALE=8 \
                  ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 \
                  LSAN_OPTIONS=suppressions=$(CURDIR)/tests/lsan.supp PYTHONPATH=tests
 test-python-sanitized: debug

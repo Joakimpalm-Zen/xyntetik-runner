@@ -19,6 +19,8 @@ import sys
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+from _no_device import no_device_env  # noqa: E402
 CORPUS = ("the runner trains the adapter and the adapter learns the corpus. "
           * 3)
 SENT = "the runner trains the adapter and the adapter learns the corpus."
@@ -345,9 +347,10 @@ def test_train_gpu_is_refused_without_training_or_a_device(runner_bin, base, tmp
     # The value is an invalid ordinal, not an empty string: the driver shows
     # only the devices listed before the first invalid index, so -1 hides all
     # of them everywhere, while a variable set to "" reads as unset on Windows
-    # (the 1.5.2 gate on a CUDA host trained to completion with it).
+    # (the 1.5.2 gate on a CUDA host trained to completion with it). The value
+    # lives in tests/_no_device.py since R6.152.8.1.
     out = tmp_path / "ad.gguf"
-    no_device = dict(os.environ, CUDA_VISIBLE_DEVICES="-1")
+    no_device = no_device_env()
     p = _run_train(runner_bin, base, out, "corpus.txt", extra=("--train-gpu",),
                    env=no_device)
     assert p.returncode != 0, p.stdout[-400:]

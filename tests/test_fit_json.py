@@ -23,6 +23,7 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "test.gguf"
 sys.path.insert(0, str(ROOT / "tests"))
+from _no_device import NO_DEVICE  # noqa: E402
 
 TOP = {"schema_version", "runner_version", "path", "model", "context", "estimate", "machine", "verdict", "plans",
        "refusal", "gates", "notes", "detail"}
@@ -58,8 +59,8 @@ def _env(extra=None):
            if k not in ("RUNNER_TEST_CGROUP_ROOT", "RUNNER_ALLOW_UNVERIFIED_QWEN4", "RUNNER_INKLING2_ROUTE",
                         "RUNNER_INKLING2_CUDA")}
     # no CUDA card is visible: the device-route case below runs without --gpu off
-    # (R6.162: RUNNER_GPU was never a switch)
-    return {**env, "CUDA_VISIBLE_DEVICES": "", **(extra or {})}
+    # (R6.162: RUNNER_GPU was never a switch; R6.152.8.1: an empty CUDA_VISIBLE_DEVICES hid nothing on Windows)
+    return {**env, **NO_DEVICE, **(extra or {})}
 
 
 def _run(runner_bin, args, env=None):

@@ -160,8 +160,9 @@ The device class comes from the binary's own `--info caps`, matched against
 [`docs/device-evidence.json`](device-evidence.json). The backend defaults to
 the row's; `--backend cpu` adds a CPU cell on a GPU host. Run that cell with
 the GPU visible, since the smoke serves it with `--gpu off` itself: a GPU
-hidden with an empty `CUDA_VISIBLE_DEVICES` leaves `--info caps` with no GPU, which
-matches no GPU class. When no class matches, the refusal lists every class
+hidden with `CUDA_VISIBLE_DEVICES=-1` leaves `--info caps` with no GPU, which
+matches no GPU class (an empty value hides the GPU on Linux, not on Windows).
+When no class matches, the refusal lists every class
 with the caps fields it expected otherwise; `--device-class` names the class
 outright. `--record` writes the
 cell and the `--info adapter` answer into the roster and re-renders this page:

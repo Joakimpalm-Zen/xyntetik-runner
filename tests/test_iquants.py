@@ -40,6 +40,8 @@ import sys
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+from _no_device import no_device_env  # noqa: E402
 
 IQ_TYPES = ["IQ3_XXS", "IQ3_S", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ1_S", "IQ1_M",
             "IQ4_XS", "IQ4_NL"]
@@ -110,7 +112,7 @@ def test_iquant_cpu_scores_finite(runner_bin, iq_files, t):
     deterministic logprobs (runs on every platform, including CPU-only CI)."""
     model, types = iq_files[t]
     assert t in types
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
+    env = no_device_env()
     runs = []
     for _ in range(2):
         p = subprocess.run(

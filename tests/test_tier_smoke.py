@@ -28,6 +28,8 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SMOKE = ROOT / "scripts" / "tier-smoke.py"
 FAKE = ROOT / "tests" / "fixtures" / "tier_smoke_fake_runner.py"
+sys.path.insert(0, str(ROOT / "tests"))
+from _no_device import NO_DEVICE, NO_DEVICE_VALUE  # noqa: E402
 # the build commit the stand-in names by default: a clean build (R6.67)
 CLEAN = "d" * 40
 
@@ -429,21 +431,21 @@ TWO_CLASSES = {
 
 
 def test_a_hidden_gpu_is_refused_with_the_classes_and_what_differed(world):
-    """The Linux CUDA lab box, a CPU row run with CUDA_VISIBLE_DEVICES empty:
-    --caps reported no GPU, no class matched, and the refusal said only that
+    """The Linux CUDA lab box, a CPU row run with the GPU hidden: --caps
+    reported no GPU, no class matched, and the refusal said only that
     ("matches device classes []"). It now names every class the ledger has,
     the caps fields each one expected otherwise, and the two ways a GPU
     class's CPU cell is run."""
     world["devices"].write_text(json.dumps(TWO_CLASSES), encoding="utf-8")
     r = smoke(world, "--backend", "cpu", "--pin",
-              env={"FAKE_RUNNER_CAPS": str(NO_GPU_CAPS), "CUDA_VISIBLE_DEVICES": ""})
+              env={"FAKE_RUNNER_CAPS": str(NO_GPU_CAPS), **NO_DEVICE})
     assert r.returncode != 0
     out = r.stdout
     assert "no device class in" in out and "(os linux, arch x86_64, no GPU)" in out
     assert "caps report no GPU; class linux-x86_64-cuda expects gpu_backend cuda" in out
     assert ("caps report os linux, arch x86_64, no GPU; class macos-arm64-metal "
             "expects os macos, arch arm64, gpu_backend metal") in out
-    assert "CUDA_VISIBLE_DEVICES is '' in this environment" in out
+    assert f"CUDA_VISIBLE_DEVICES is {NO_DEVICE_VALUE!r} in this environment" in out
     assert "with the GPU visible and --backend cpu" in out and "--gpu off" in out
     # the one class this machine differs from only by the hidden GPU is named
     assert "--device-class linux-x86_64-cuda" in out
@@ -464,7 +466,7 @@ def test_a_named_class_runs_the_cpu_cell_with_the_gpu_hidden(world):
     """The explicit class is the other way the refusal offers, and it runs."""
     world["devices"].write_text(json.dumps(TWO_CLASSES), encoding="utf-8")
     r = smoke(world, "--backend", "cpu", "--pin", "--device-class", "linux-x86_64-cuda",
-              env={"FAKE_RUNNER_CAPS": str(NO_GPU_CAPS), "CUDA_VISIBLE_DEVICES": ""})
+              env={"FAKE_RUNNER_CAPS": str(NO_GPU_CAPS), **NO_DEVICE})
     assert r.returncode == 0, r.stdout
     assert (world["pins"] / "toy-q8_0.linux-x86_64-cuda.cpu.txt").exists()
     assert result(world)["caps"]["gpu_backend"] is None
