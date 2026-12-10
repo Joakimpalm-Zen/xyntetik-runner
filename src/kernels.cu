@@ -10750,3 +10750,155 @@ extern "C" __global__ void k_qsa_select(const float *sc, const int *cg_rows, int
         fault[row] = 0;
     }
 }
+
+// QSA (R22.13 PR 3d): build the completed group keys for groups [g0, g0 + gridDim.x).
+// LAUNCH INVARIANT: blockDim.x must be a power of two <= 128 (red[]'s size; host uses 64).
+// Each block owns one group g = g0 + blockIdx.x: average R consecutive raw keys from
+// kraw[g*R .. g*R+R-1], RMSNorm with knorm, and RoPE at pos = g * R (matching model.c attn_qsa).
+extern "C" __global__ void k_qsa_kgroup(const float *kraw, float *kgrp, const float *knorm,
+                                        const float *fr, rope_args a, float eps,
+                                        int g0, int R, int D) {
+    __shared__ float red[128];
+    const int g = g0 + (int)blockIdx.x;
+    const int tid = (int)threadIdx.x, tpg = (int)blockDim.x;
+    const float *r0 = kraw + (ulong64)g * (ulong64)R * (ulong64)D;
+    float *kg = kgrp + (ulong64)g * (ulong64)D;
+    float ss = 0.0f;
+    for (int i = tid; i < D; i += tpg) {
+        float sum = r0[i];
+        for (int r = 1; r < R; r++) sum += r0[(ulong64)r * (ulong64)D + i];
+        float v = sum / (float)R;
+        kg[i] = v;
+        ss += v * v;
+    }
+    red[tid] = ss;
+    __syncthreads();
+    for (int off = tpg / 2; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        __syncthreads();
+    }
+    float inv = rsqrtf(red[0] / (float)D + eps);
+    for (int i = tid; i < D; i += tpg) kg[i] = kg[i] * inv * knorm[i];
+    __syncthreads();
+    int pos = g * R;
+    for (int j = tid; j < a.half_dim; j += tpg) {
+        float ang = (float)pos * fr[j];
+        float c = cosf(ang) * a.mscale, s = sinf(ang) * a.mscale;
+        int i0 = a.neox ? j : 2 * j;
+        int i1 = a.neox ? j + a.half_dim : i0 + 1;
+        float x0 = kg[i0], x1 = kg[i1];
+        kg[i0] = x0 * c - x1 * s;
+        kg[i1] = x0 * s + x1 * c;
+    }
+}
+
+// QSA (R22.13 PR 3d): k_attn's twin with a per-row group keep mask.
+// LAUNCH INVARIANT: blockDim.x must be a power of two <= 256 (red[]/vpart[] size; host uses 256).
+// Each row tk in [0, gridDim.y) has pos = *posp + tk; when masked_rows[tk] != 0, complete groups
+// t < gfull = ((pos + 1) / ratio) * ratio are skipped where keep_rows[tk * G + t / ratio] == 0.
+// Unmasked rows attend the full causal span [t0, pos] identically to k_attn.
+extern "C" __global__ void k_attn_qsa(const float *q, const unsigned char *kc,
+                                      const unsigned char *vc, float *att, float *out,
+                                      attn_args a, const int *posp, const float *sinks,
+                                      const unsigned char *keep_rows, const int *masked_rows,
+                                      int G, int ratio) {
+    __shared__ float red[256];
+    __shared__ float vpart[256 * 2];
+    int h = blockIdx.x, tid = threadIdx.x, tpg = blockDim.x;
+    int tk = blockIdx.y;
+    int pos = *posp + tk;
+    int hd = a.head_dim;
+    int kvh = h / (a.n_head / a.n_head_kv);
+    int kv_dim = a.n_head_kv * hd;
+    ulong64 row_b = KV_ROW_BYTES(kv_dim, a.q8);
+    ulong64 base  = a.l_off + kv_head_off(kvh, hd, a.q8);
+    ulong64 row_v = KV_ROW_BYTES(kv_dim, a.vq8);
+    ulong64 base_v = a.v_off + kv_head_off(kvh, hd, a.vq8);
+    int t0 = 0;
+    if (a.window > 0 && pos - a.window + 1 > 0) t0 = pos - a.window + 1;
+    const float *qh = q + (ulong64)tk * a.qs + h * hd;
+    float *ah = att + ((ulong64)tk * a.n_head + h) * a.n_ctx;
+    const bool masked = masked_rows[tk] != 0;
+    const unsigned char *keep = masked ? keep_rows + (ulong64)tk * (ulong64)G : NULL;
+    const int gfull = masked ? ((pos + 1) / ratio) * ratio : 0;
+
+    // pass 1: scores and max (skipping unkept positions)
+    float mx = -3.402823466e+38f;
+    for (int t = t0 + tid; t <= pos; t += tpg) {
+        if (keep && t < gfull && !keep[t / ratio]) continue;
+        float s = kv_dot(kc + base + kv_slot(t, a.ring) * row_b, qh, hd, a.q8) * a.scale;
+        ah[t] = s;
+        mx = fmaxf(mx, s);
+    }
+    red[tid] = mx;
+    __syncthreads();
+    for (int off = tpg / 2; off > 0; off >>= 1) {
+        if (tid < off) red[tid] = fmaxf(red[tid], red[tid + off]);
+        __syncthreads();
+    }
+    mx = red[0];
+    if (sinks && sinks[h] > mx) mx = sinks[h];
+    __syncthreads();
+
+    // pass 2: exp + sum (skipping unkept positions)
+    float sum = 0.0f;
+    for (int t = t0 + tid; t <= pos; t += tpg) {
+        if (keep && t < gfull && !keep[t / ratio]) continue;
+        float e = expf(ah[t] - mx);
+        ah[t] = e;
+        sum += e;
+    }
+    red[tid] = sum;
+    __syncthreads();
+    for (int off = tpg / 2; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        __syncthreads();
+    }
+    sum = red[0];
+    if (sinks) sum += expf(sinks[h] - mx);
+    __syncthreads();
+
+    // pass 3: V accumulation (skipping unkept positions)
+    const int lanes  = hd / 2;
+    int nchunk = lanes > 0 ? tpg / lanes : 1;
+    if (nchunk < 1) nchunk = 1;
+    if (nchunk > ATTN_VMAX) nchunk = ATTN_VMAX;
+    const int vlane  = lanes > 0 ? tid % lanes : 0;
+    const int vchunk = lanes > 0 ? tid / lanes : 0;
+
+    if (lanes > 0 && lanes <= tpg) {
+        if (vchunk < nchunk && vlane < lanes) {
+            float o0 = 0.0f, o1 = 0.0f;
+            for (int t = t0 + vchunk; t <= pos; t += nchunk) {
+                if (keep && t < gfull && !keep[t / ratio]) continue;
+                float2 vf = kv_pair(vc + base_v + kv_slot(t, a.ring) * row_v, vlane, a.vq8);
+                o0 += ah[t] * vf.x;
+                o1 += ah[t] * vf.y;
+            }
+            vpart[(vchunk * lanes + vlane) * 2 + 0] = o0;
+            vpart[(vchunk * lanes + vlane) * 2 + 1] = o1;
+        }
+        __syncthreads();
+        for (int i2 = tid; i2 < lanes; i2 += tpg) {
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int c = 0; c < nchunk; c++) {
+                s0 += vpart[(c * lanes + i2) * 2 + 0];
+                s1 += vpart[(c * lanes + i2) * 2 + 1];
+            }
+            out[(ulong64)tk * a.os + h * hd + 2 * i2]     = s0 / sum;
+            out[(ulong64)tk * a.os + h * hd + 2 * i2 + 1] = s1 / sum;
+        }
+    } else {
+        for (int i2 = tid; i2 < lanes; i2 += tpg) {
+            float o0 = 0.0f, o1 = 0.0f;
+            for (int t = t0; t <= pos; t++) {
+                if (keep && t < gfull && !keep[t / ratio]) continue;
+                float2 vf = kv_pair(vc + base_v + kv_slot(t, a.ring) * row_v, i2, a.vq8);
+                o0 += ah[t] * vf.x;
+                o1 += ah[t] * vf.y;
+            }
+            out[(ulong64)tk * a.os + h * hd + 2 * i2]     = o0 / sum;
+            out[(ulong64)tk * a.os + h * hd + 2 * i2 + 1] = o1 / sum;
+        }
+    }
+}
