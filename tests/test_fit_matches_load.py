@@ -59,22 +59,60 @@ def _line(text, side):
 
 
 FIXTURES = [
+    "attn-split-g4h.gguf",
     "attn-split-hd32.gguf",
+    "attn-split-hd48.gguf",
+    "attn-split-hd64.gguf",
+    "attn-split-moe.afmoe-plain.gguf",
+    "attn-split-moe.dense.gguf",
+    "attn-split-moe.gemma4-moe-hetero.gguf",
+    "attn-split-moe.gemma4-moe.gguf",
+    "attn-split-moe.ggroup.gguf",
+    "attn-split-moe.gnonorm.gguf",
+    "attn-split-moe.gprobsb.gguf",
+    "attn-split-moe.gptoss-mxfp4.gguf",
+    "attn-split-moe.gptoss-top1.gguf",
+    "attn-split-moe.gptoss-yarn.gguf",
+    "attn-split-moe.gscale.gguf",
+    "attn-split-moe.gsigmoid.gguf",
+    "attn-split-moe.gsmw.gguf",
+    "attn-split-moe.gsqrtsp.gguf",
+    "attn-split-moe.moe1.gguf",
+    "attn-split-moe.moe2.gguf",
+    "attn-split-moe.moe3.gguf",
+    "attn-split-moe.moe4-train-nonorm.gguf",
+    "attn-split-moe.moe4-train.gguf",
+    "attn-split-moe.moe4.gguf",
+    "attn-split-moe.pruneprobe-bias.gguf",
+    "attn-split-moe.pruneprobe.gguf",
+    "attn-split-moe.rsigmoid.gguf",
+    "attn-split-moe.rsmw.gguf",
+    "attn-split-moe.rsoft.gguf",
+    "attn-split-moe.rsoftnn.gguf",
+    "attn-split-moe.rsqrtsp.gguf",
+    "attn-split-moe.shexp.gguf",
+    "attn-split-moe.shexpg.gguf",
+    "attn-split-swa.gguf",
+    "test-apertus-batch.gguf",
     "test-apertus-train.gguf",
     "test-apertus-wide.gguf",
     "test-bf16.gguf",
     "test-bridge-nemo.gguf",
     "test-clef.gguf",
+    "test-deepseek2-wide.gguf",
     "test-deepseek2.gguf",
     "test-es-mlock.gguf",
     "test-es.gguf",
     "test-es8.gguf",
+    "test-fp16ovf.gguf",
+    "test-g4h.gguf",
     "test-g4v.gguf",
     "test-gemma3-26.gguf",
     "test-gemma3-62.gguf",
     "test-gemma3.gguf",
     "test-gemma4.gguf",
     "test-granite.gguf",
+    "test-hybrid-batch.gguf",
     "test-iq2s-prefill.gguf",
     "test-iq2xs-prefill.gguf",
     "test-iq2xxs-prefill.gguf",
@@ -83,6 +121,41 @@ FIXTURES = [
     "test-iq4nl-prefill.gguf",
     "test-lfm2-moe.gguf",
     "test-lfm2.gguf",
+    "test-load-oom-cut.gguf",
+    "test-load-oom-ffw.gguf",
+    "test-load-oom-g4h.gguf",
+    "test-load-oom-hybrid.gguf",
+    "test-load-oom-moe.afmoe-plain.gguf",
+    "test-load-oom-moe.dense.gguf",
+    "test-load-oom-moe.gemma4-moe-hetero.gguf",
+    "test-load-oom-moe.gemma4-moe.gguf",
+    "test-load-oom-moe.ggroup.gguf",
+    "test-load-oom-moe.gnonorm.gguf",
+    "test-load-oom-moe.gprobsb.gguf",
+    "test-load-oom-moe.gptoss-mxfp4.gguf",
+    "test-load-oom-moe.gptoss-top1.gguf",
+    "test-load-oom-moe.gptoss-yarn.gguf",
+    "test-load-oom-moe.gscale.gguf",
+    "test-load-oom-moe.gsigmoid.gguf",
+    "test-load-oom-moe.gsmw.gguf",
+    "test-load-oom-moe.gsqrtsp.gguf",
+    "test-load-oom-moe.moe1.gguf",
+    "test-load-oom-moe.moe2.gguf",
+    "test-load-oom-moe.moe3.gguf",
+    "test-load-oom-moe.moe4-train-nonorm.gguf",
+    "test-load-oom-moe.moe4-train.gguf",
+    "test-load-oom-moe.moe4.gguf",
+    "test-load-oom-moe.pruneprobe-bias.gguf",
+    "test-load-oom-moe.pruneprobe.gguf",
+    "test-load-oom-moe.rsigmoid.gguf",
+    "test-load-oom-moe.rsmw.gguf",
+    "test-load-oom-moe.rsoft.gguf",
+    "test-load-oom-moe.rsoftnn.gguf",
+    "test-load-oom-moe.rsqrtsp.gguf",
+    "test-load-oom-moe.shexp.gguf",
+    "test-load-oom-moe.shexpg.gguf",
+    "test-load-oom-mtp.gguf",
+    "test-load-oom-nemotron.gguf",
     "test-lora.merged.gguf",
     "test-moe-fixture.afmoe-plain.gguf",
     "test-moe-fixture.dense.gguf",
@@ -144,6 +217,7 @@ FIXTURES = [
     "test-moe-train.shexpg.gguf",
     "test-muse.gguf",
     "test-mxfp4-prefill.gguf",
+    "test-noisy-norms.gguf",
     "test-nope.gguf",
     "test-nvfp4-prefill.gguf",
     "test-oddff-f16.gguf",
@@ -169,7 +243,9 @@ FIXTURES = [
     "test-qk.gguf",
     "test-qwen4exp.gguf",
     "test-rope-local.gguf",
+    "test-spark-swa.gguf",
     "test-spark.gguf",
+    "test-spec-cpu-granite-dense.gguf",
     "test-spec-cpu-granite.gguf",
     "test-spec-cpu-nemotron.gguf",
     "test-yarn.gguf",
@@ -177,13 +253,16 @@ FIXTURES = [
 ]
 
 
-# R6.161.9: fixtures whose fit prints no geometry line yet, declared so their family stays in the test. The fit
-# answers for them (exit 0, its report and verdict); the `fit: (geometry: ...)` line this test compares with the
-# load's is what it lacks. Each must exist and must still print none; once it prints one (R6.141 is moving the
-# Inkling 2 fit), the case fails
-# until the file moves into FIXTURES.
+# R6.161.9 / R6.161.10: fixtures whose fit prints no geometry line yet, declared so their family stays in the test.
+# The fit answers for them (exit 0, its report and verdict); the `fit: (geometry: ...)` line this test compares with
+# the load's is what it lacks. Each must exist and must still print none; once it prints one, the case fails until
+# the file moves into FIXTURES.
 FIT_NO_GEOMETRY = {
+    "test-inkling2-tiny-bf16.gguf": "the fit prints no geometry line for an Inkling 2 file yet",
     "test-inkling2-tiny-f32.gguf": "the fit prints no geometry line for an Inkling 2 file yet",
+    "test-inkling2-tiny-q8_0.gguf": "the fit prints no geometry line for an Inkling 2 file yet",
+    "test-inkling2-train.gguf": "the fit prints no geometry line for an Inkling 2 file yet",
+    "test-inkling2-varied.gguf": "the fit prints no geometry line for an Inkling 2 file yet",
 }
 
 
@@ -233,7 +312,7 @@ def test_the_declared_fixtures_are_the_ones_test_python_builds():
         if name in built:
             continue
         assert name not in targets, f"{name} has a target but test-python does not build it"
-        assert re.match(r"test-moe-fixture\.|test-moe-train\.|test-lora\.merged\.gguf$", name), \
+        assert re.match(r"(?:attn-split-moe|test-load-oom-moe|test-moe-fixture|test-moe-train)\.|test-lora\.merged\.gguf$", name), \
             f"{name} is not built by test-python and is not a file a test-python prerequisite writes"
     assert len(FIXTURES) == len(set(FIXTURES)) and not set(FIXTURES) & set(FIT_NO_GEOMETRY)
 
