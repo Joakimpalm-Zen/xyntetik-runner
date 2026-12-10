@@ -475,6 +475,31 @@ def test_the_committed_families_are_the_owners_list():
     assert families == sorted(families, key=str.casefold)
 
 
+def test_the_admission_decision_shows_once_at_the_head_of_the_overview():
+    """The admission policy leads with the owner's decision of 2026-12-08 for the
+    next release. The page shows that sentence once, at the head of its
+    overview, beside the Tier 2 rows' own "Tier 1 follows pull" notes. It is
+    rendered from the policy block, not typed into the page, and a leading
+    decision the page cannot show fails the check rather than vanishing."""
+    doc = committed()
+    decision = mt.admission_decision(doc)
+    assert decision and decision.startswith("Policy decision 2026-12-08: for the next release the owner names "
+                                            "the Tier 1 roster;"), decision
+    page = (ROOT / "docs" / "model-support.md").read_text(encoding="utf-8")
+    assert page.count(decision) == 1
+    head = page.split("## Validation runs at a glance", 1)[1].split("<details>", 1)[0]
+    assert decision in head
+    rule = doc["policy"]["admission"][len(decision):].lstrip()
+    other = copy.deepcopy(doc)
+    other["policy"]["admission"] = "Policy decision 2099-01-01: a sentence from the block. " + rule
+    assert "Policy decision 2099-01-01: a sentence from the block." in mt.render_doc(other)
+    other["policy"]["admission"] = rule   # the standing rule alone: nothing shown
+    assert "Policy decision 2026-12-08" not in mt.render_doc(other).split("<details>", 1)[0]
+    other["policy"]["admission"] = "Policy decision 2099-01-01 without its colon. " + rule
+    devices = json.loads((ROOT / "docs" / "device-evidence.json").read_text(encoding="utf-8"))
+    assert any("policy.admission leads with a decision" in e for e in mt.validate(other, devices))
+
+
 def test_no_cell_in_the_committed_roster_was_typed():
     """A gate cell names the run that wrote it: a commit, a caps fingerprint
     and an output digest. A cell without them was not written by --record."""
@@ -774,11 +799,13 @@ def test_the_readme_links_to_the_overview_and_carries_no_render():
 
 def test_the_doc_block_opens_with_the_overview():
     """The rendered block of docs/model-support.md starts with the validation
-    runs at a glance (its anchor, heading and legend), before the tiers."""
+    runs at a glance (its anchor, heading, the admission policy's leading
+    decision when it has one, and the legend), before the tiers."""
     doc = committed()
     text = mt.render_doc(doc).lstrip("\n")
+    decision = mt.admission_decision(doc)
     assert text.startswith('<a id="overview"></a>\n## Validation runs at a glance\n\n'
-                           + mt.OVERVIEW_LEGEND)
+                           + (decision + "\n\n" if decision else "") + mt.OVERVIEW_LEGEND)
     assert text.index("</details>") < text.index('<a id="tier1"></a>')
 
 
