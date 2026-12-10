@@ -1222,6 +1222,44 @@ def gguf_kv(path):
     return kv
 
 
+def oracle_source(name, fam):
+    """The source a family's oracle is named by: what fetch_oracle records in
+    the cached <name>.json, and what a run compares that record with before it
+    reuses the cache. A ("gguf", ...) family is named by the pinned published
+    file its template is read from (R6.166), not by its shelf path; until
+    R6.166.1 the writer used that name and the check the shelf path, so every
+    GGUF family's cache was thrown away on every run after the first."""
+    kind, ref = fam.source
+    if kind == "gguf":
+        rec = tokenizer_record().get(name) or {}
+        src = (rec if rec.get("template") == "tokenizer" else rec.get("template") or {}).get("source") or {}
+        ref = "%s@%s/%s" % (src.get("repo"), src.get("revision"), src.get("file"))
+    return "%s:%s" % (kind, ref)
+
+
+def oracle_cache_usable(name, fam, oracle_dir):
+    """(usable, why not): whether the cached oracle of `name` in oracle_dir
+    answers for the source the family names now (oracle_source). A missing
+    cache is (False, None); a cache from another source is (False, the
+    ORACLE CACHE INVALIDATED line)."""
+    jpath = os.path.join(oracle_dir, name + ".jinja")
+    mpath = os.path.join(oracle_dir, name + ".json")
+    if not (os.path.exists(jpath) and os.path.exists(mpath)):
+        return False, None
+    want_source = oracle_source(name, fam)
+    try:
+        with open(mpath) as f:
+            cached_source = json.load(f).get("source")
+    except (OSError, ValueError):
+        cached_source = None
+    if cached_source != want_source:
+        return False, ("%s: cached oracle was fetched from %s, the family now "
+                       "names %s. Re-fetching; the cached copy cannot answer "
+                       "for a source it did not come from."
+                       % (name, cached_source or "an unreadable meta file", want_source))
+    return True, None
+
+
 def fetch_oracle(name, fam, oracle_dir):
     """Write <oracle_dir>/<name>.jinja and <name>.json. Returns (ok, err)."""
     kind, ref = fam.source
@@ -1286,12 +1324,7 @@ def fetch_oracle(name, fam, oracle_dir):
     os.makedirs(oracle_dir, exist_ok=True)
     with open(os.path.join(oracle_dir, name + ".jinja"), "w") as f:
         f.write(tmpl)
-    if kind == "gguf":
-        # the pinned published file the template was read from (R6.166), not a shelf name
-        rec = tokenizer_record().get(name) or {}
-        src = (rec if rec.get("template") == "tokenizer" else rec.get("template") or {}).get("source") or {}
-        ref = "%s@%s/%s" % (src.get("repo"), src.get("revision"), src.get("file"))
-    meta["source"] = "%s:%s" % (kind, ref)
+    meta["source"] = oracle_source(name, fam)
     meta["sha256"] = sha(tmpl)
     meta["fetched_at"] = datetime.datetime.now(
         datetime.timezone.utc).replace(microsecond=0).isoformat()
@@ -2114,22 +2147,9 @@ def run(args):
             # A cached artifact that outlives the reason it was cached is
             # the same class of bug as every other one this gate exists to
             # catch, so the mismatch invalidates rather than warns.
-            want_source = "%s:%s" % fam.source
-            cached = os.path.exists(jpath) and os.path.exists(mpath)
-            if cached:
-                try:
-                    with open(mpath) as f:
-                        cached_source = json.load(f).get("source")
-                except (OSError, ValueError):
-                    cached_source = None
-                if cached_source != want_source:
-                    rebased.append(
-                        "%s: cached oracle was fetched from %s, the family now "
-                        "names %s. Re-fetching; the cached copy cannot answer "
-                        "for a source it did not come from."
-                        % (n, cached_source or "an unreadable meta file",
-                           want_source))
-                    cached = False
+            cached, why_not = oracle_cache_usable(n, fam, args.oracle_dir)
+            if why_not:
+                rebased.append(why_not)
             if args.refresh or not cached:
                 ok, ferr = fetch_oracle(n, fam, args.oracle_dir)
                 if not ok and not cached:
