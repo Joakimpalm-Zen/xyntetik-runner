@@ -12,9 +12,9 @@
 //     group-keys-LL.f32), so the device reads exactly what the CPU's selection read. The function on those inputs
 //     must first give the forward's own selection (groups-LL.i32, group-gap-LL.f32, group-cut-LL.f32, bit for bit),
 //     which shows the traced inputs are the ones the forward read. It cannot pass on nothing: a
-//     layer with no row compared, a sparse row needing more group keys than the file holds, or a listed position
-//     that is not a traced sparse row fails; a row whose query is all zero bytes (a hole in q-LL.f32) is counted and
-//     printed apart, never compared;
+//     layer with no row compared, a sparse row needing more group keys than the file holds, a listed position that
+//     is not a traced sparse row, or a selected row whose query is all zero bytes (a hole in q-LL.f32: a row the
+//     trace did not write, so the gate did not check it) fails; holes are counted and printed apart, never compared;
 //   - faults: a NaN and a negative score written between the two kernels must come back as the row's fault flag,
 //     never as a selection (the "not possible" case, run).
 //
@@ -477,7 +477,10 @@ static int traced(const char *dir, int H, int D, int R, int gb, const char *laye
             n_fail++;
         }
         if (!total) { printf("FAIL: traced layer %d: no row compared\n", l); n_fail++; }
-        if (holes) printf("traced layer %d: %d rows with an all-zero query (a hole in q-%02d.f32), not compared\n", l, holes, l);
+        if (holes) {   // a row the trace did not write is a row the gate did not check
+            printf("FAIL: traced layer %d: %d rows with an all-zero query (a hole in q-%02d.f32), not compared\n", l, holes, l);
+            n_fail += holes;
+        }
         n_holes += holes;
         printf("traced layer %d: %d sparse rows of %d positions compared (every %d; %d listed, %d of them off that grid)\n",
                l, total, n_pos, every, n_listed, off_grid);
@@ -543,7 +546,7 @@ int main(int argc, char **argv) {
     if (!generated()) return 1;
     if (trace && !traced(trace, H, D, R, gb, layers, every)) return 1;
     printf("cuda qsa: %d rows (%d sparse) compared bit for bit with qsa_select_row, %d failure(s) (%d of them a traced "
-           "row the function does not reproduce), %d all-zero queries not compared\n", n_rows_checked,
+           "row the function does not reproduce, %d a traced row with an all-zero query)\n", n_rows_checked,
            n_sparse_checked, n_fail, n_unfaithful, n_holes);
     return n_fail ? 1 : 0;
 }
