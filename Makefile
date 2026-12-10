@@ -5560,9 +5560,14 @@ test-makefile-sane:
 	  echo "$$tline" | grep -q -- " $$f " || { echo "FAIL: T3=1 build lacks $$f"; exit 1; }; done; \
 	echo "$$tline" | grep -q -- " -include src/pmath.h " || { echo "FAIL: T3=1 build does not read pmath.h first in every unit (R6.86)"; exit 1; }; \
 	rplan=$$($(MAKE) -n --no-print-directory CC="$(CC) -DRUNNER_R6161_7_SWITCH" $(TEST_NVFP4_DOT)); \
-	echo "$$rplan" | grep -q -- "> $(CONFIG_STAMP)" || { echo "FAIL: a configuration switch does not rewrite $(CONFIG_STAMP) (R6.161.7)"; exit 1; }; \
-	echo "$$rplan" | grep -q -- "-o $(TEST_NVFP4_DOT)" || { echo "FAIL: a configuration switch does not relink $(TEST_NVFP4_DOT), a root test binary (R6.161.7)"; exit 1; }; \
-	$(MAKE) -n --no-print-directory $(TEST_NVFP4_DOT) | grep -q -- "> $(CONFIG_STAMP)" && { echo "FAIL: $(CONFIG_STAMP) is rewritten with no configuration switch (R6.161.7)"; exit 1; }; \
+	printf '%s\n' "$$rplan" | grep -q -- "> $(CONFIG_STAMP)" || { echo "FAIL: a configuration switch does not rewrite $(CONFIG_STAMP) (R6.161.7)"; exit 1; }; \
+	printf '%s\n' "$$rplan" | grep -- "> $(CONFIG_STAMP)" | grep -q -- "sleep 1 &&" || { echo "FAIL: a configuration switch writes $(CONFIG_STAMP) without the one-second wait, so a binary linked in that second stays the old configuration's (R6.161.7)"; exit 1; }; \
+	printf '%s\n' "$$rplan" | grep -q -- "-o $(TEST_NVFP4_DOT)" || { echo "FAIL: a configuration switch does not relink $(TEST_NVFP4_DOT), a root test binary (R6.161.7)"; exit 1; }; \
+	if [ -z "$(CONFIG_SWITCH)" ]; then \
+	  $(MAKE) -n --no-print-directory $(TEST_NVFP4_DOT) | grep -q -- "> $(CONFIG_STAMP)" && { echo "FAIL: $(CONFIG_STAMP) is rewritten with no configuration switch (R6.161.7)"; exit 1; }; \
+	else \
+	  echo "note: $(CONFIG_STAMP) names another configuration than this run's, so the no-switch case is not checked here"; \
+	fi; \
 	echo "makefile ok (no discarded recipes; T3 switch reaches the engine; a configuration switch relinks the root test binaries)"
 
 
@@ -5825,6 +5830,12 @@ ROOT_TEST_BINS = $(RUNNER_NO_MANIFEST) runner-no-write-timeout runner-sigpipe-de
     $(TEST_MODEL_LOAD_OOM) $(TEST_MOE_HOST_BRIDGE) $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) \
     $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_METAL_SHADERS) $(TEST_METAL_KVFP4) $(TEST_METAL_KQUANTS) \
     $(TEST_METAL_OWNERSHIP) $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ)
+# The wait: make compares whole seconds, so a root binary of the old
+# configuration linked in the second the stamp is written (and not rebuilt by
+# the run that switched) would be as new as the stamp and called up to date in
+# the next run of the new configuration. Written a second later, the stamp is
+# strictly newer than everything linked before the switch; a switch costs that
+# second.
 $(CONFIG_STAMP): $(CONFIG_SWITCH)
-	@mkdir -p .build && printf '%s\n' "$(BUILD_ID)" > $@
+	@mkdir -p .build && sleep 1 && printf '%s\n' "$(BUILD_ID)" > $@
 $(foreach b,$(ROOT_TEST_BINS),$(if $(findstring /,$(b)),,$(b))): $(CONFIG_STAMP) $(CONFIG_SWITCH)
