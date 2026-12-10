@@ -13,11 +13,24 @@
 //   3. Where a block's stored SCALE differs, the scale is judged as its own
 //      code: the two blocks' amax values must sit either side of one rounding
 //      boundary of the stored scale (the two scales adjacent) within the
-//      bound, else it fails. Those blocks' element codes are judged by rule 1
-//      alone. Scale straddles are counted apart, against an EXPECTED count
-//      from the tapped values (the sum over blocks of the amax difference
-//      over the scale's spacing there): more than 10x the expectation fails,
-//      or more than one where the expectation is below one.
+//      bound, else it fails, whatever the count below. Those blocks' element
+//      codes are judged by rule 1 alone.
+//      Scale straddles are also COUNTED, against what the tapped values
+//      predict. A block whose two scale inputs differ by d, where the stored
+//      scale's spacing is s, has a rounding boundary between them with
+//      probability min(1, d / s), the boundaries falling anywhere relative to
+//      the values; a block straddles at most once. The count over the blocks
+//      is a sum of independent rare events: Poisson with mean L, the sum of
+//      min(1, d / s) over EVERY block compared, those whose stored bytes agree
+//      as well as those that differ. The count fails above the limit k, the
+//      least count with P(X > k) <= 1e-5 under Poisson(L), computed here from
+//      L (kvs_poisson_limit: 0 at L = 0, where no block can straddle; 1 at L
+//      around 1e-4; 7 at 0.82; 9 at 1.56; 26 at 10).
+//      R6.161.14: the direct comparison summed only the blocks whose bytes
+//      already differed, a near-circular expectation (0.000488 on a k8v4 arm
+//      where every block gives 0.836), and the limit was 1 below an
+//      expectation of one and 10x above it. That failed a correct store about
+//      one run in five at L 0.84 (P(X >= 2)), and jumped from 1 to 10 at L = 1.
 //   4. Where the scales agree, every differing element code must be a
 //      STRADDLE: the two codes adjacent (one rounding boundary between them)
 //      and the two values within the bound. Any other difference fails.
@@ -87,6 +100,47 @@ static inline double kvs_f16_spacing(float v) {
     return (double)b - (double)a;
 }
 
+// rule 3: the chance that one block's stored scale straddles, from the two sides' amax: the distance between the
+// two scale inputs over the stored scale's spacing there, capped at 1 (a block straddles at most once). q8 stores
+// amax / 127 as fp16; fp4 stores amax / 6 as UE4M3, whose spacing is read below the CPU's stored code.
+static inline double kvs_straddle_chance(int kind, float amax_c, float amax_d, uint8_t scale_c) {
+    double e;
+    if (kind == KVS_Q8) {
+        float dc = amax_c / 127.0f, dd = amax_d / 127.0f;
+        e = fabs((double)dc - (double)dd) / kvs_f16_spacing(dc);
+    } else {
+        double sp = scale_c ? (double)kv_ue4m3_to_f32(scale_c) - (double)kv_ue4m3_to_f32((uint8_t)(scale_c - 1)) : 1.0;
+        e = fabs((double)amax_c - (double)amax_d) / 6.0 / (sp > 0 ? sp : 1.0);
+    }
+    return e < 1.0 ? e : 1.0;
+}
+
+// P(X >= n) under Poisson(L), each term in log space so a large L does not underflow; below the mean through the
+// complement of the lower sum, above it as the upper sum, whose terms fall from the first
+static inline double kvs_poisson_tail_ge(long n, double L) {
+    if (n <= 0) return 1.0;
+    if (!(L > 0)) return 0.0;
+    double lg = log(L), sum = 0.0;
+    if ((double)n <= L) {
+        for (long i = 0; i < n; i++) sum += exp(-L + (double)i * lg - lgamma((double)i + 1.0));
+        return sum < 1.0 ? 1.0 - sum : 0.0;
+    }
+    for (long i = n; i < n + 1000000; i++) {
+        double t = exp(-L + (double)i * lg - lgamma((double)i + 1.0));
+        sum += t;
+        if (t <= sum * 1e-17) break;
+    }
+    return sum < 1.0 ? sum : 1.0;
+}
+
+// rule 3's count limit: the least k with P(X > k) <= KVS_COUNT_ALPHA under Poisson(L)
+#define KVS_COUNT_ALPHA 1e-5
+static inline long kvs_poisson_limit(double L) {
+    long k = 0;
+    while (kvs_poisson_tail_ge(k + 1, L) > KVS_COUNT_ALPHA) k++;
+    return k;
+}
+
 // e2m1 codes adjacent: magnitudes one apart, the same sign, or one of them 0
 static inline bool kvs_e2m1_adjacent(uint8_t a, uint8_t b) {
     int ma = a & 7, mb = b & 7;
@@ -131,17 +185,11 @@ static inline void kvs_row(kvs_stats *s, int kind, const float *xc, const uint8_
             snprintf(why, sizeof why, "the device's stored block %d is not the CPU quantiser's on the device's own floats", b0 / bel);
             kvs_bad(s, l, p, why);
         }
+        // rule 3's expectation: every block adds its chance of a straddle, the blocks whose bytes agree too
+        s->sc_expected += kvs_straddle_chance(kind, amax_c, amax_d, bc[0]);
         if (!memcmp(bc, bd, bb)) continue;
         // rule 3: the scale
         bool scale_differs = kind == KVS_Q8 ? memcmp(bc, bd, 2) != 0 : bc[0] != bd[0];
-        if (kind == KVS_Q8) {
-            float dc = amax_c / 127.0f, dd = amax_d / 127.0f;
-            s->sc_expected += fabs((double)dc - (double)dd) / kvs_f16_spacing(dc);
-        } else {
-            uint8_t k = bc[0];
-            double sp = k ? (double)kv_ue4m3_to_f32(k) - (double)kv_ue4m3_to_f32((uint8_t)(k - 1)) : 1.0;
-            s->sc_expected += fabs((double)amax_c - (double)amax_d) / 6.0 / (sp > 0 ? sp : 1.0);
-        }
         if (scale_differs) {
             s->sc_diff++;
             bool adjacent;
@@ -192,17 +240,18 @@ static inline void kvs_row(kvs_stats *s, int kind, const float *xc, const uint8_
 
 // the verdict on the rules; prints one line per figure and returns false on any failure
 static inline bool kvs_report(const kvs_stats *s, const char *arm, double bound) {
-    double sc_limit = s->sc_expected < 1.0 ? 1.0 : 10.0 * s->sc_expected;
+    long sc_limit = kvs_poisson_limit(s->sc_expected);
     bool ok = s->rule1_cpu == 0 && s->rule1_dev == 0 && s->over_bound == 0 && s->el_bad == 0 &&
               s->sc_bad == 0 && (double)s->el_straddle * 4096.0 <= (double)s->codes &&
-              (double)s->sc_straddle <= sc_limit;
+              s->sc_straddle <= sc_limit;
     printf("  %-6s straddles : pre-quant max %.3g ulps of the block amax (bound %.3g = 4x the f16 arm's; %ld values "
            "over it), %ld rows, %ld codes in %ld blocks\n", arm, s->max_au, bound, s->over_bound, s->rows, s->codes,
            s->blocks);
     printf("  %-6s straddles : own-floats check CPU %ld, device %ld blocks off; element codes differing %ld "
-           "(straddles %ld, limit %.1f; not straddles %ld); scales differing %ld (straddles %ld, expected %.3g, "
-           "limit %.3g; not straddles %ld)\n", arm, s->rule1_cpu, s->rule1_dev, s->el_diff, s->el_straddle,
-           (double)s->codes / 4096.0, s->el_bad, s->sc_diff, s->sc_straddle, s->sc_expected, sc_limit, s->sc_bad);
+           "(straddles %ld, limit %.1f; not straddles %ld); scales differing %ld (straddles %ld, L %.3g, limit %ld, "
+           "P(X >= %ld) %.2g; not straddles %ld)\n", arm, s->rule1_cpu, s->rule1_dev, s->el_diff, s->el_straddle,
+           (double)s->codes / 4096.0, s->el_bad, s->sc_diff, s->sc_straddle, s->sc_expected, sc_limit, s->sc_straddle,
+           kvs_poisson_tail_ge(s->sc_straddle, s->sc_expected), s->sc_bad);
     if (s->bad_l >= 0)
         printf("  %-6s straddles : first failure at layer %d, position %d: %s\n", arm, s->bad_l, s->bad_p, s->bad_what);
     return ok;
@@ -400,14 +449,7 @@ static inline void kvs_replay_hook(void *ctx, int l, int pos, int v, uint8_t *ro
             if (au > r->st.max_au) r->st.max_au = au;
             if (au > r->bound) r->st.over_bound++;
         }
-        if (kind == KVS_Q8) {
-            float dc = ac / 127.0f, dd = ad / 127.0f;
-            r->st.sc_expected += fabs((double)dc - (double)dd) / kvs_f16_spacing(dc);
-        } else {
-            uint8_t s0 = bc[0];
-            double sp = s0 ? (double)kv_ue4m3_to_f32(s0) - (double)kv_ue4m3_to_f32((uint8_t)(s0 - 1)) : 1.0;
-            r->st.sc_expected += fabs((double)ac - (double)ad) / 6.0 / (sp > 0 ? sp : 1.0);
-        }
+        r->st.sc_expected += kvs_straddle_chance(kind, ac, ad, bc[0]);
         if (!memcmp(bc, bd, bb)) continue;
         bool scale_differs = kind == KVS_Q8 ? memcmp(bc, bd, 2) != 0 : bc[0] != bd[0];
         bool straddle;
