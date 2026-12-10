@@ -116,3 +116,32 @@ def test_a_template_gguf_is_read_through_its_pin(tmp_path, monkeypatch):
     rec["families"]["fam"].pop("template")
     pathlib.Path(tc.TOKENIZER_SOURCES).write_text(json.dumps(rec))
     assert tc.template_resolve("fam")[0] is None
+
+
+def test_a_cached_gguf_oracle_is_named_as_the_cache_check_names_it(tmp_path, monkeypatch):
+    """R6.166.1: fetch_oracle records a GGUF family's oracle under the pinned published file it was
+    read from, and a run compares that record with oracle_source before it reuses the cache. The two
+    were written apart (the pinned file against the shelf path), so every GGUF family's cached oracle
+    was thrown away, "ORACLE CACHE INVALIDATED", on every run after the first."""
+    _shelf(tmp_path, monkeypatch, b"tok", hashlib.sha256(b"tok").hexdigest())
+    rec = json.loads(pathlib.Path(tc.TOKENIZER_SOURCES).read_text())
+    rec["families"]["fam"]["template"] = "tokenizer"
+    pathlib.Path(tc.TOKENIZER_SOURCES).write_text(json.dumps(rec))
+    monkeypatch.setattr(tc, "gguf_kv", lambda path: {"tokenizer.chat_template": "{{ x }}",
+                                                     "tokenizer.ggml.tokens": ["<s>"],
+                                                     "tokenizer.ggml.bos_token_id": 0})
+    fam = tc.Family("fam", ("gguf", "models/fam.gguf"))
+    out = tmp_path / "oracles"
+    assert tc.fetch_oracle("fam", fam, str(out)) == (True, None)
+    recorded = json.loads((out / "fam.json").read_text())["source"]
+    assert recorded == tc.oracle_source("fam", fam) == "gguf:o/r@%s/fam.gguf" % ("a" * 40)
+    # the next run reuses it instead of re-reading
+    assert tc.oracle_cache_usable("fam", fam, str(out)) == (True, None)
+    # and a cache from another source is still thrown away, and says so
+    other = tc.Family("fam", ("gguf", "models/fam.gguf"))
+    rec["families"]["fam"]["source"]["revision"] = "c" * 40
+    pathlib.Path(tc.TOKENIZER_SOURCES).write_text(json.dumps(rec))
+    usable, why = tc.oracle_cache_usable("fam", other, str(out))
+    assert not usable and "now names gguf:o/r@%s/fam.gguf" % ("c" * 40) in why, why
+    # an hf family keeps the name it always had, so its existing caches stay valid
+    assert tc.oracle_source("x", tc.Family("x", ("hf", "o/r"))) == "hf:o/r"
