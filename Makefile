@@ -240,6 +240,26 @@ endif
 BUILD_ID := $(firstword $(shell printf '%s' '$(CC) $(CFLAGS) $(LDFLAGS)' | cksum))
 OBJDIR = .build/$(BUILD_ID)
 
+# The test binaries in the repository root are not keyed by configuration the
+# way the objects are, so a switch of T3, PORTABLE_MATH, STRICT, CC or CFLAGS
+# left them in place: an earlier default build's binary is newer than the
+# configuration's older objects, make called it up to date, and `make T3=1`
+# ran default-built gates (R6.161.7). Every root test binary (ROOT_TEST_BINS,
+# at the end of this file) depends on CONFIG_STAMP, which holds the BUILD_ID of
+# the configuration last built. Reading the makefile only compares: when the
+# stamp names another configuration, every root binary a run builds is out of
+# date by FORCE (not by mtime: make compares whole seconds, and a stamp
+# rewritten in the second a binary was linked would not be newer than it), and
+# the stamp's rule (beside ROOT_TEST_BINS) rewrites it. A make that builds no
+# root binary (a probe compiling one object for another platform) leaves it
+# alone, a dry run prints the rewrite and does not do it, and `make -n` plans
+# exactly the relinks a real run makes, none when the configuration has not
+# changed.
+CONFIG_STAMP = .build/config.stamp
+ifneq ($(shell cat $(CONFIG_STAMP) 2>/dev/null),$(BUILD_ID))
+CONFIG_SWITCH = FORCE
+endif
+
 # same .exe suffix rule as every other test binary, without repeating the
 # three-way platform branch above
 TEST_PREFIX = $(TEST_BATCH:test-batch%=test-prefix%)
@@ -5539,7 +5559,11 @@ test-makefile-sane:
 	for f in -fno-fast-math -ffp-contract=off -DRUNNER_PORTABLE_MATH -DRUNNER_CANON_KERNELS -DRUNNER_T3_BUILD; do \
 	  echo "$$tline" | grep -q -- " $$f " || { echo "FAIL: T3=1 build lacks $$f"; exit 1; }; done; \
 	echo "$$tline" | grep -q -- " -include src/pmath.h " || { echo "FAIL: T3=1 build does not read pmath.h first in every unit (R6.86)"; exit 1; }; \
-	echo "makefile ok (no discarded recipes; T3 switch reaches the engine)"
+	rplan=$$($(MAKE) -n --no-print-directory CC="$(CC) -DRUNNER_R6161_7_SWITCH" $(TEST_NVFP4_DOT)); \
+	echo "$$rplan" | grep -q -- "> $(CONFIG_STAMP)" || { echo "FAIL: a configuration switch does not rewrite $(CONFIG_STAMP) (R6.161.7)"; exit 1; }; \
+	echo "$$rplan" | grep -q -- "-o $(TEST_NVFP4_DOT)" || { echo "FAIL: a configuration switch does not relink $(TEST_NVFP4_DOT), a root test binary (R6.161.7)"; exit 1; }; \
+	$(MAKE) -n --no-print-directory $(TEST_NVFP4_DOT) | grep -q -- "> $(CONFIG_STAMP)" && { echo "FAIL: $(CONFIG_STAMP) is rewritten with no configuration switch (R6.161.7)"; exit 1; }; \
+	echo "makefile ok (no discarded recipes; T3 switch reaches the engine; a configuration switch relinks the root test binaries)"
 
 
 .PHONY: template-conformance template-conformance-refresh template-conformance-baseline template-conformance-harmony-oracle
@@ -5760,3 +5784,47 @@ test-inkling2-read-san: $(PMATH_ASAN_OBJ) tests/inkling2_read.c $(INKLING2_GGUF_
 test-inkling2-gguf: $(TEST_INKLING2_GGUF)
 	@if [ -z "$(INKLING2_GGUF)" ]; then echo "test-inkling2-gguf: no files (set INKLING2_GGUF, INKLING2_CKPT, INKLING2_MAP, INKLING2_SHAPES)"; \
 	else ./$(TEST_INKLING2_GGUF) $(INKLING2_GGUF) $(INKLING2_CKPT) $(INKLING2_MAP) $(INKLING2_SHAPES); fi
+
+# R6.161.7: the binaries built in the repository root by a compile-and-link rule
+# (`$(CC) ... -o $@`), each relinked when the build configuration changes (see
+# CONFIG_STAMP beside BUILD_ID). tests/test_ci_contracts.py holds this list to
+# every such rule in the file, so a new one cannot be left out; a name that
+# expands into the object directory is keyed by configuration already and is
+# dropped. Root binaries a rule links under another name than its target
+# (test-sample-nan's four, test-pe-buildid, runner-gpu-stub) are rebuilt on every
+# run of that target, and the runner is copied from its object directory on
+# every run (`runner: ... FORCE`), so neither can go stale.
+ROOT_TEST_BINS = $(RUNNER_NO_MANIFEST) runner-no-write-timeout runner-sigpipe-default runner-turn-guard \
+    $(TEST_JSON_SCHEMA) $(TEST_SVAL_WALK) $(TEST_JSRE) $(TEST_TOKENIZER) $(TEST_TOK_MERGE) $(TEST_GGUF_SPLIT) \
+    $(DIFFTOK) $(TEST_TEMPLATE) $(TEST_PROMPT_MARKS) $(TEST_TOOLS) $(TEST_SAMPLER) $(TEST_SAMPLE_ORDER) \
+    $(TEST_JSON_OOM) $(TEST_MICRO_SCHED) $(TEST_TOKENIZER_OOM) $(TEST_TOK_CLASSES) $(TEST_TEMPLATE_OOM) \
+    $(TEST_ATEM_OOM) $(TEST_TEMPLATE_FAMILIES) $(TEST_SCHEMA_OOM) $(TEST_SHARED) $(TEST_MLOCK) \
+    $(TEST_WILLNEED) $(TEST_POPULATE) $(TEST_FILE_ID) $(TEST_SPAWN_EINTR) $(TEST_SPLIT_GUARD) $(TEST_BATCH) \
+    $(TEST_BIND) $(TEST_HOST_HEADER) $(TEST_SEND_ERROR) $(TEST_PREFIX) $(TEST_PENALTY_WINDOW) \
+    $(TEST_ROPE_YARN) $(TEST_ATTN_SCALE) $(TEST_DOT_ROUTE) $(TEST_RECURRENT) $(TEST_LONGROPE) \
+    $(TEST_PREFILL_BATCH) $(TEST_CUDA_LONGROPE) $(TEST_CUDA_BATCH_COLS) $(TEST_CUDA_BATCH_Q35) \
+    $(TEST_REQUEST_STOP) $(TEST_GRAMMAR_FF) $(TEST_CHOICE_MASS) $(TEST_LOOKUP_DRAFT) $(TEST_VRAMREG) \
+    $(TEST_UPLOAD_REPORT) $(TEST_KV_TOL) $(TEST_PREFILL_BITS) $(TEST_KV_FP4) $(TEST_CUDA_KVFP4) \
+    $(TEST_CUDA_QKNORM_FULL) $(TEST_CUDA_QSA) $(TEST_CUDA_KV_LAZY) $(TEST_IQ_DECODE) $(TEST_KQ_STAGE) \
+    $(TEST_QUANT_KAT) $(TEST_NVFP4_SEGT) $(TEST_QUANTS_SIMD) $(TEST_CANON_KERNELS) $(TEST_METAL_ADMISSION) \
+    $(TEST_UTF8_CONSOLE) $(TEST_TC_TOL) $(TEST_QSA_SCORE) $(TEST_LORA_GRAD) $(TEST_INKLING2_GRAD) \
+    $(TEST_FULL_GRAD) $(TEST_DPO_GRAD) $(TEST_KD_GRAD) $(TEST_HEAD_POOL) $(TEST_MVT) $(TEST_TRAIN_GPU) \
+    $(TEST_MVCANON) $(TEST_MV_TOL) $(TEST_ATTN_TOL) $(TEST_CUDA_TEARDOWN) $(TEST_CUDA_MOE_LIMB) \
+    $(TEST_GPU_ID) $(TEST_MOE_MM_AB) $(TEST_BATCH_ID) $(TEST_SPEC_ID) $(TEST_ATTN_SPLIT) $(TEST_MOE_TOL) \
+    $(TEST_MOE_ROUTER) $(TEST_PAGING_WARN) $(TEST_AUTOFIT) $(TEST_RESP_SM) $(TEST_STOP_CONSTRAINT) \
+    $(TEST_BUDGET) $(TEST_ATTRIB) $(TEST_MSG_OOM) $(TEST_SESSION_DF) $(TMPL_CONF_RENDER) $(TEST_RESTART) \
+    $(TEST_RESIDENCY) $(TEST_CAPACITY) $(TEST_SCHED_TURN) $(TEST_STREAM_OUT) $(TEST_PFX_PERSIST) \
+    $(TEST_KVSNAP_REPLACE) $(TEST_PARTIAL_FDOPEN) $(TEST_QUANTIZE) $(TEST_QUANTIZE_OOM) $(TEST_LINEAGE_OOM) \
+    $(TEST_DERIVE_OOM) $(TEST_VRAM_ROLLBACK) $(TEST_GGUF_GETTERS) $(TEST_PARSE) $(TEST_HFHUB) \
+    $(TEST_ENVELOPE) $(TEST_TRAIN_RECORD) $(TEST_SHA256) $(TEST_ED25519) $(TEST_FPCLASS) $(TEST_ACT) \
+    $(TEST_PMATH) $(TEST_PMATH_EXPF) $(TEST_PMATH_EXPF_DEFAULT) $(TEST_PMATH_GATE) $(TEST_PMATH_CALLERS_D) \
+    $(TEST_PMATH_CALLERS_P) $(TEST_PMATH_SOFTMAX) $(BENCH_PMATH_LOOPS) $(TEST_MLDSA) $(TEST_WATERMARK) \
+    $(TEST_ECDSA) $(TEST_THREAD_DEFAULT) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) $(TEST_INKLING2_FAST) \
+    $(TEST_INKLING2_REQUANT) $(TEST_INKLING2_KVQ8) $(TEST_INKLING2_VMATH) $(TEST_NVFP4_DOT) \
+    $(TEST_INK2_POOL_BENCH_BIN) $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_MODEL_LOAD_FAILURE) \
+    $(TEST_MODEL_LOAD_OOM) $(TEST_MOE_HOST_BRIDGE) $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) \
+    $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_METAL_SHADERS) $(TEST_METAL_KVFP4) $(TEST_METAL_KQUANTS) \
+    $(TEST_METAL_OWNERSHIP) $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ)
+$(CONFIG_STAMP): $(CONFIG_SWITCH)
+	@mkdir -p .build && printf '%s\n' "$(BUILD_ID)" > $@
+$(foreach b,$(ROOT_TEST_BINS),$(if $(findstring /,$(b)),,$(b))): $(CONFIG_STAMP) $(CONFIG_SWITCH)
