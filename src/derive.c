@@ -16,6 +16,7 @@
 // above 0.5 nats. Position pos of the window is score row
 // n_special + pos - 1 (the row that predicts the token at pos).
 #include "derive.h"
+#include <limits.h>
 #include "compat.h"
 #include "gguf.h"
 #include "json.h"
@@ -406,17 +407,27 @@ static jv *read_json(const char *path) {
     return v;
 }
 
+static bool opt_nonneg_int(jv *obj, const char *key, int hi, int *out) {
+    jv *v = jv_get(obj, key);
+    if (!v || v->type == J_NULL) { *out = 0; return true; }
+    return jv_int_range(v, 0, hi, out);
+}
+
 // The window must lie inside the scored text: the last position's token is
 // row k + last, so the score needs k + last + 1 tokens.
 static bool window_fits(const derive_opts *o, jv *sc) {
     jv *toks = jv_get(sc, "tokens");
     int have = toks && toks->type == J_ARR ? toks->n : 0;
-    int k = (int)jv_num(jv_get(sc, "n_special"), 0);
-    int need = k + o->start + o->count * o->stride + 1;   // gold-logits.py's span
-    if (have < need) {
-        fprintf(stderr, "error: the window %d:%d:%d needs %d tokens of the corpus and it "
+    int k = 0;
+    if (!opt_nonneg_int(sc, "n_special", 1 << 20, &k)) {
+        fprintf(stderr, "error: invalid n_special in score output\n");
+        return false;
+    }
+    int64_t need = (int64_t)k + o->start + (int64_t)o->count * o->stride + 1;   // gold-logits.py's span
+    if ((int64_t)have < need) {
+        fprintf(stderr, "error: the window %d:%d:%d needs %lld tokens of the corpus and it "
                 "gives %d; give a longer --corpus or a smaller --window\n",
-                o->start, o->stride, o->count, need, have);
+                o->start, o->stride, o->count, (long long)need, have);
         return false;
     }
     return true;
@@ -434,10 +445,11 @@ static bool row_pairs(jv *row, int *ids, double *lps, int *n) {
     for (int i = 0; i < row->n; i++) {
         jv *p = row->items[i];
         if (!p || p->type != J_ARR || p->n != 2) return false;
-        if (!p->items[0] || p->items[0]->type != J_NUM || !p->items[1] ||
+        int id = 0;
+        if (!p->items[0] || !jv_int_range(p->items[0], 0, INT_MAX, &id) || !p->items[1] ||
             p->items[1]->type != J_NUM || !fp_isfinite(p->items[1]->num))
             return false;
-        ids[*n] = (int)p->items[0]->num;
+        ids[*n] = id;
         lps[(*n)++] = p->items[1]->num;
     }
     return true;
@@ -463,8 +475,9 @@ static bool compare_scores(const derive_opts *o, jv *ref, jv *run, derive_measur
     bool same = rt && ft && rt->type == J_ARR && ft->type == J_ARR && rt->n == ft->n;
     for (int i = 0; same && i < rt->n; i++)
         same = jv_num(rt->items[i], -1) == jv_num(ft->items[i], -2);
-    int k = (int)jv_num(jv_get(ref, "n_special"), 0);
-    if (!same || k != (int)jv_num(jv_get(run, "n_special"), 0)) {
+    int k = 0, rk = 0;
+    if (!same || !opt_nonneg_int(ref, "n_special", 1 << 20, &k) ||
+        !opt_nonneg_int(run, "n_special", 1 << 20, &rk) || k != rk) {
         fprintf(stderr, "error: the parent and the file tokenize the corpus differently; a "
                 "rewrite keeps the vocabulary, so this file is not comparable by position\n");
         return false;
@@ -659,7 +672,8 @@ static bool gold_read_result(const char *gold_out, derive_measure *m) {
         jv_free(g);
         return false;
     }
-    m->positions = (int)jv_num(jv_get(sum, "positions"), 0);
+    if (!jv_int_range(jv_get(sum, "positions"), 1, INT_MAX, &m->positions))
+        m->positions = 0;
     bool whole = num_of(side, "mean_kld_vs_gold", &m->mean_kld) &&
                  num_of(side, "max_kld_vs_gold", &m->max_kld) &&
                  num_of(side, "top1_agreement_pct", &m->top1_pct) &&
@@ -761,7 +775,11 @@ static bool logits_measure(const derive_opts *o, const ref_logits_manifest *rm,
         fprintf(stderr, "error: score output has no ref_rows (--score-ref)\n");
         return false;
     }
-    int n_special = (int)jv_num(jv_get(run_doc, "n_special"), 0);
+    int n_special = 0;
+    if (!opt_nonneg_int(run_doc, "n_special", 1 << 20, &n_special)) {
+        fprintf(stderr, "error: score output has invalid n_special\n");
+        return false;
+    }
     jv **picked = calloc((size_t)o->count, sizeof *picked);
     if (!picked) {
         fprintf(stderr, "error: out of memory selecting reference window rows\n");
@@ -772,9 +790,14 @@ static bool logits_measure(const derive_opts *o, const ref_logits_manifest *rm,
     int agree = 0, qual = 0, qual_hit = 0;
     for (int n = 0; n < o->count; n++) {
         int want = n_special + o->start + n * o->stride - 1;
-        while (cur < rrows->n && (int)jv_num(jv_get(rrows->items[cur], "pos"), -1) < want)
+        int rpos = -1;
+        while (cur < rrows->n &&
+               jv_int_range(jv_get(rrows->items[cur], "pos"), 0, INT_MAX, &rpos) &&
+               rpos < want)
             cur++;
-        if (cur >= rrows->n || (int)jv_num(jv_get(rrows->items[cur], "pos"), -1) != want) {
+        if (cur >= rrows->n ||
+            !jv_int_range(jv_get(rrows->items[cur], "pos"), 0, INT_MAX, &rpos) ||
+            rpos != want) {
             fprintf(stderr, "error: reference score row for position %d is missing\n", want);
             free(picked);
             return false;
@@ -815,13 +838,19 @@ static bool logits_measure(const derive_opts *o, const ref_logits_manifest *rm,
     sb_lit(&b, "}}},\"rows\":[");
     for (int n = 0; n < o->count; n++) {
         jv *row = picked[n];
-        int pos = (int)jv_num(jv_get(row, "pos"), 0);
+        int pos = 0, gtop = 0, ctop = 0;
+        if (!jv_int_range(jv_get(row, "pos"), 0, INT_MAX, &pos) ||
+            !jv_int_range(jv_get(row, "gold_top1"), 0, INT_MAX, &gtop) ||
+            !jv_int_range(jv_get(row, "cand_top1"), 0, INT_MAX, &ctop)) {
+            fprintf(stderr, "error: malformed ref_rows integers\n");
+            free(picked);
+            free(b.s);
+            return false;
+        }
         double kld = 0.0, margin = 0.0, max_abs = 0.0;
         num_of(row, "kld", &kld);
         num_of(row, "gold_margin", &margin);
         num_of(row, "max_abs", &max_abs);
-        int gtop = (int)jv_num(jv_get(row, "gold_top1"), 0);
-        int ctop = (int)jv_num(jv_get(row, "cand_top1"), 0);
         bool hit = jv_bool(jv_get(row, "agree"), false);
         sb_fmt(&b, "%s{\"pos\":%d,\"gold_margin\":", n ? "," : "", pos);
         sb_numj(&b, margin);
@@ -2227,7 +2256,9 @@ static bool derive_measure_file(derive_run *d) {
             plat_remove(d->quant_rec);
             return false;
         }
-        if (!gold_measure(&d->o, d->gold_script, d->file_score, (int)jv_num(jv_get(d->run, "n_special"), 0),
+        int n_spec = 0;
+        if (!opt_nonneg_int(d->run, "n_special", 1 << 20, &n_spec) ||
+            !gold_measure(&d->o, d->gold_script, d->file_score, n_spec,
                           d->gold_out, &d->m))
             return false;
     } else if (!compare_scores(&d->o, d->ref, d->run, &d->m)) {

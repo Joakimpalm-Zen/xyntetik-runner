@@ -2330,13 +2330,15 @@ static int run_recommend(const char *roster_path, double memory_gib, double shar
         bool ok = true;
         for (int k = 0; k < files->n; k++) {
             double b = jv_num(jv_get(files->items[k], "bytes"), -1);
-            if (b <= 0) { ok = false; break; }
+            if (!fp_isfinite(b) || b <= 0 || b > 9007199254740991.0 ||
+                (uint64_t)b > UINT64_MAX - total) { ok = false; break; }
             total += (uint64_t)b;
         }
         if (!ok || total > ram) continue;
         n_cand++;
         double rb = jv_num(jv_get(f0, "resident_bytes"), 0);
-        uint64_t resident = rb > 0 && (uint64_t)rb < total ? (uint64_t)rb : total;
+        uint64_t resident = fp_isfinite(rb) && rb > 0 && rb < (double)total && (uint64_t)rb < total
+                          ? (uint64_t)rb : total;
         if (resident > bar) continue;
         jv *env = jv_get(row, "envelope");
         e[n_fit++] = (rec_entry){ id, repo, name, jv_str(jv_get(env, "fp32_reference"), ""),
@@ -7693,9 +7695,10 @@ static bool runner_ver_le_1_22_0(const char *s) {
 static int run_verify_replay(cli_opts *o, cli_run *rt, cli_verify *vr, const char *load_path) {
     jv *vm = jv_get(vr->rec, "model"), *va = jv_get(vr->rec, "adapter");
     jv *vprof = jv_get(vr->rec, "profile");
-    int expected_ctx = (int)jv_num(jv_get(vprof, "ctx"), -1);
-    int expected_batch = (int)jv_num(jv_get(vprof, "batch"), -1);
-    int expected_threads = (int)jv_num(jv_get(vprof, "threads"), -1);
+    int expected_ctx = -1, expected_batch = -1, expected_threads = -1;
+    jv_int(jv_get(vprof, "ctx"), &expected_ctx);
+    jv_int(jv_get(vprof, "batch"), &expected_batch);
+    jv_int(jv_get(vprof, "threads"), &expected_threads);
     bool expected_gpu = jv_bool(jv_get(vprof, "gpu"), false);
     bool expected_q8 = strcmp(jv_str(jv_get(vprof, "kv"), ""), "q8") == 0;
     bool expected_fp4 = strcmp(jv_str(jv_get(vprof, "kv"), ""), "fp4") == 0;
@@ -7707,12 +7710,15 @@ static int run_verify_replay(cli_opts *o, cli_run *rt, cli_verify *vr, const cha
         !expected_f32 && runner_ver_le_1_22_0(jv_str(jv_get(vr->rec, "runner"), NULL)))
         expected_f32 = true;
     jv *expected_layers_v = jv_get(vprof, "gpu_layers");
-    int expected_layers = (int)jv_num(expected_layers_v, -1);
+    int expected_layers = -1;
+    jv_int(expected_layers_v, &expected_layers);
     // a CUDA replay must run at the record's prompt window (64 for a record
     // that predates the field); other backends have no such window and replay
     // a CUDA record at the token tier, so they do not check it
     jv *expected_window_v = jv_get(vprof, "gpu_window");
-    int expected_window = expected_window_v ? (int)jv_num(expected_window_v, -1) : 64;
+    int expected_window = 64;
+    if (expected_window_v && !jv_int(expected_window_v, &expected_window))
+        expected_window = -1;
     int got_window = gpu_prompt_window(&rt->m);
     if (rt->m.n_ctx != expected_ctx || rt->m.n_batch != expected_batch ||
         tpool_size(rt->m.tp) != expected_threads || rt->m.kv_q8 != expected_q8 ||
@@ -7966,11 +7972,14 @@ static int run_verify_replay(cli_opts *o, cli_run *rt, cli_verify *vr, const cha
         jv *rtr = jv_get(rroute, "tok_repair"), *ntr = jv_get(now, "tok_repair");
         jv *rtt = jv_get(rroute, "tok_repair_total"), *ntt = jv_get(now, "tok_repair_total");
         bool tokrep_match = (!rtr && !ntr);
+        int rtt_v = 0, ntt_v = 0;
         if (rtr && ntr && rtr->type == J_ARR && ntr->type == J_ARR && rtr->n == ntr->n &&
-            (!rtt == !ntt) && (!rtt || (int)rtt->num == (int)ntt->num)) {
+            (!rtt == !ntt) &&
+            (!rtt || (jv_int(rtt, &rtt_v) && jv_int(ntt, &ntt_v) && rtt_v == ntt_v))) {
             tokrep_match = true;
             for (int i = 0; i < rtr->n; i++) {
-                if ((int)rtr->items[i]->num != (int)ntr->items[i]->num) {
+                int ri = 0, ni = 0;
+                if (!jv_int(rtr->items[i], &ri) || !jv_int(ntr->items[i], &ni) || ri != ni) {
                     tokrep_match = false;
                     break;
                 }
@@ -8039,11 +8048,13 @@ static int run_verify_replay(cli_opts *o, cli_run *rt, cli_verify *vr, const cha
     const char *tier = (bsha[0] && strcmp(bsha, rbsha) == 0) ? "T1" : "T2";
     int cmp_n = n_gen < jo->n ? n_gen : jo->n;
     int div_at = -1;
-    for (int i = 0; i < cmp_n; i++)
-        if ((int32_t)jv_num(jo->items[i], -1) != rt->e.hist[jp->n + i]) {
+    for (int i = 0; i < cmp_n; i++) {
+        int rec_tok = -1;
+        if (!jv_int(jo->items[i], &rec_tok) || (int32_t)rec_tok != rt->e.hist[jp->n + i]) {
             div_at = i;
             break;
         }
+    }
     if (div_at < 0 && n_gen != jo->n) div_at = cmp_n;
     size_t byte_div_at = SIZE_MAX;
     if (div_at < 0 && has_exact_bytes) {
@@ -8074,8 +8085,8 @@ static int run_verify_replay(cli_opts *o, cli_run *rt, cli_verify *vr, const cha
                                         : "token-replay", n_gen, route_state);
         rc = 0;
     } else if (div_at >= 0) {
-        int want = div_at < jo->n ? (int)jv_num(jo->items[div_at], -1)
-                                  : -1;
+        int want = -1;
+        if (div_at < jo->n) jv_int(jo->items[div_at], &want);
         int got = div_at < n_gen ? (int)rt->e.hist[jp->n + div_at] : -1;
         printf("{\"schema_version\":\"xyntetik.runner.verify.v1\","
                "\"verdict\":\"DIVERGED\",\"unit\":\"token\","

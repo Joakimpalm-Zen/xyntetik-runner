@@ -428,3 +428,34 @@ def test_an_image_from_before_the_mark_still_resumes_its_rows_for_itself(runner_
     assert rc == 0, err
     assert _header(out)[1].get("scored_from", "absent") == 0, _header(out)[1].get("scored_from", "absent")
 
+
+@pytest.mark.parametrize(
+    "label,flags",
+    [
+        ("temp_min", ["--temp", "0"]),
+        ("temp_max", ["--temp", "3.4028234663852886e+38", "-s", "7"]),
+        ("top_k_min", ["--temp", "0.8", "-s", "7", "--top-k", "0"]),
+        ("top_k_max", ["--temp", "0.8", "-s", "7", "--top-k", "2147483647"]),
+        ("top_p_min", ["--temp", "0.8", "-s", "7", "--top-p", "0"]),
+        ("top_p_max", ["--temp", "0.8", "-s", "7", "--top-p", "1"]),
+        ("min_p_min", ["--temp", "0.8", "-s", "7", "--min-p", "0"]),
+        ("min_p_max", ["--temp", "0.8", "-s", "7", "--min-p", "1"]),
+        ("repeat_penalty_cli_min", ["--temp", "0.8", "-s", "7", "--repeat-penalty", "1.1754943508222875e-38"]),
+        ("repeat_penalty_cli_max", ["--temp", "0.8", "-s", "7", "--repeat-penalty", "3.4028234663852886e+38"]),
+    ],
+)
+def test_accepted_sampler_extremes_write_and_resume(runner_bin, fx, tmp_path, label, flags):
+    """R6.161.18: every sampler boundary accepted by the CLI writer (including
+    FLT_MAX formatted with %.9g as 3.40282347e+38 and top_k INT_MAX) writes a
+    session image that --resume reads back and continues byte-identically."""
+    straight = tmp_path / f"{label}-straight.img"
+    part = tmp_path / f"{label}-part.img"
+    resumed = tmp_path / f"{label}-resumed.img"
+    common = ["-m", fx["model"], "-p", "hello", "--ignore-eos", "-n", 6, *flags]
+    rc_a, _, err_a = _run(runner_bin, *common, "--session-out", straight)
+    assert rc_a == 0, (label, err_a)
+    rc_b1, _, err_b1 = _run(runner_bin, *common, "--suspend-after", 3, "--session-out", part)
+    assert rc_b1 == 0, (label, err_b1)
+    rc_b2, _, err_b2 = _run(runner_bin, "-m", fx["model"], "--resume", part, "--session-out", resumed)
+    assert rc_b2 == 0, (label, err_b2)
+    assert straight.read_bytes() == resumed.read_bytes(), label

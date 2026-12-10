@@ -6,6 +6,7 @@
 
 #include <assert.h>
 #include <fenv.h>
+#include <float.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -4952,6 +4953,68 @@ static void test_free_key_order_discriminated_and_kill_switch(void) {
     puts("ok: discriminated key order and RUNNER_SCHEMA_ORDERED kill switch hold");
 }
 
+static void test_jv_int_and_float_range_helpers(void) {
+    const char *doc =
+        "{\"z\":0,\"imin\":-2147483648,\"imax\":2147483647,"
+        "\"under\":-2147483649,\"over\":2147483648,\"topk_ub\":4.095e10,"
+        "\"frac\":3.5,\"exp_int\":1e2,\"huge_int\":99999999999999999999,"
+        "\"fmax\":3.4028234663852886e+38,\"nfmax\":-3.4028234663852886e+38,"
+        "\"fmax_g9\":3.40282347e+38,\"nfmax_g9\":-3.40282347e+38,"
+        "\"fmax_inf\":3.4028235677973366e+38,\"nfmax_inf\":-3.4028235677973366e+38,"
+        "\"fover\":1e100,\"nfover\":-1e100,"
+        "\"s\":\"42\",\"b\":true,\"n\":null}";
+    jv *r = json_parse(doc, strlen(doc));
+    assert(r != NULL);
+
+    int iv = -999;
+    assert(jv_int(jv_get(r, "z"), &iv) && iv == 0);
+    assert(jv_int(jv_get(r, "imin"), &iv) && iv == INT_MIN);
+    assert(jv_int(jv_get(r, "imax"), &iv) && iv == INT_MAX);
+    assert(jv_int(jv_get(r, "exp_int"), &iv) && iv == 100);
+    assert(jv_int_range(jv_get(r, "exp_int"), 0, 100, &iv) && iv == 100);
+    assert(!jv_int_range(jv_get(r, "exp_int"), 0, 99, &iv));
+    assert(!jv_int_range(jv_get(r, "exp_int"), 101, 200, &iv));
+    assert(!jv_int_range(jv_get(r, "z"), 5, 2, &iv));
+
+    const char *bad[] = {
+        "under", "over", "topk_ub", "frac", "huge_int",
+        "fover", "s", "b", "n", "absent",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+        iv = 77;
+        assert(!jv_int(jv_get(r, bad[i]), &iv) && iv == 77);
+    }
+
+    float fv = -999.0f;
+    assert(jv_float(jv_get(r, "z"), &fv) && fv == 0.0f);
+    assert(jv_float(jv_get(r, "fmax"), &fv) && fv == FLT_MAX);
+    assert(jv_float(jv_get(r, "nfmax"), &fv) && fv == -FLT_MAX);
+    assert(jv_float(jv_get(r, "fmax_g9"), &fv) && fv == FLT_MAX);
+    assert(jv_float(jv_get(r, "nfmax_g9"), &fv) && fv == -FLT_MAX);
+    assert(jv_float_range(jv_get(r, "fmax_g9"), 0.0, (double)FLT_MAX, &fv) && fv == FLT_MAX);
+    assert(!jv_float_range(jv_get(r, "fmax_g9"), 0.0, 10.0, &fv));
+    assert(!jv_float(jv_get(r, "fmax_inf"), &fv));
+    assert(!jv_float(jv_get(r, "nfmax_inf"), &fv));
+    assert(jv_float_range(jv_get(r, "frac"), 0.0, 10.0, &fv) && fv == 3.5f);
+    assert(!jv_float_range(jv_get(r, "frac"), 4.0, 10.0, &fv));
+    assert(!jv_float(jv_get(r, "fover"), &fv));
+    assert(!jv_float(jv_get(r, "nfover"), &fv));
+    assert(!jv_float_range(jv_get(r, "fover"), -1e200, 1e200, &fv));
+    assert(!jv_float(jv_get(r, "s"), &fv));
+    assert(!jv_float(jv_get(r, "n"), &fv));
+    assert(!jv_float(NULL, &fv));
+
+    // Synthetic non-finite jv node under -ffast-math.
+    union { uint64_t u; double d; } inf_u = { 0x7ff0000000000000ull },
+                                    nan_u = { 0x7ff8000000000000ull };
+    jv fake = { .type = J_NUM, .num = inf_u.d };
+    assert(!jv_int(&fake, &iv) && !jv_float(&fake, &fv));
+    fake.num = nan_u.d;
+    assert(!jv_int(&fake, &iv) && !jv_float(&fake, &fv));
+
+    jv_free(r);
+}
+
 int main(void) {
     test_schema_sibling_constraints_are_not_dropped();
     test_strict_bounded_numbers();
@@ -5057,6 +5120,7 @@ int main(void) {
     test_free_key_order_claim1_schemas();
     test_free_key_order_close_and_prefix();
     test_free_key_order_discriminated_and_kill_switch();
+    test_jv_int_and_float_range_helpers();
     puts("json/schema tests ok");
     return 0;
 }

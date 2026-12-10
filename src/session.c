@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
 #include <stdio.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -181,6 +182,24 @@ static inline bool image_holds(size_t off, size_t k, size_t n) {
     return off + k <= n - 32;
 }
 
+static bool sess_int(jv *obj, const char *key, const char *field,
+                     int lo, int hi, int *out,
+                     char *why_buf, size_t cap, const char **why) {
+    if (jv_int_range(jv_get(obj, key), lo, hi, out)) return true;
+    snprintf(why_buf, cap, "invalid or out-of-range field %s", field);
+    *why = why_buf;
+    return false;
+}
+
+static bool sess_float(jv *obj, const char *key, const char *field,
+                       double lo, double hi, float *out,
+                       char *why_buf, size_t cap, const char **why) {
+    if (jv_float_range(jv_get(obj, key), lo, hi, out)) return true;
+    snprintf(why_buf, cap, "invalid or out-of-range field %s", field);
+    *why = why_buf;
+    return false;
+}
+
 bool session_read(const char *path, session_image *img) {
     memset(img, 0, sizeof *img);
     FILE *f = plat_fopen(path, "rb");
@@ -201,6 +220,7 @@ bool session_read(const char *path, session_image *img) {
     }
     fclose(f);
     const char *why = NULL;
+    char why_buf[128] = "";
     jv *h = NULL;
     size_t off = 0;
     int version = n < 16 ? 0 : !memcmp(b, SESS_MAGIC, 16) ? 2 : !memcmp(b, SESS_MAGIC_V1, 16) ? 1 : 0;
@@ -237,22 +257,46 @@ bool session_read(const char *path, session_image *img) {
     snprintf(m->schema_sha256, sizeof m->schema_sha256, "%s", ssha);
     snprintf(m->binary_sha256, sizeof m->binary_sha256, "%s",
              jv_str(jv_get(h, "binary_sha256"), ""));
-    m->n_ctx = (int)jv_num(jv_get(h, "n_ctx"), -1);
-    m->n_prompt = (int)jv_num(jv_get(h, "n_prompt"), -1);
-    m->n_tokens = (int)jv_num(jv_get(h, "n_tokens"), -1);
-    m->max_new = (int)jv_num(jv_get(h, "max_new"), -1);
-    m->generated = (int)jv_num(jv_get(h, "generated"), -1);
+    if (!sess_int(h, "n_ctx", "n_ctx", INT_MIN, INT_MAX, &m->n_ctx,
+                  why_buf, sizeof why_buf, &why) ||
+        !sess_int(h, "n_prompt", "n_prompt", INT_MIN, INT_MAX, &m->n_prompt,
+                  why_buf, sizeof why_buf, &why) ||
+        !sess_int(h, "n_tokens", "n_tokens", INT_MIN, INT_MAX, &m->n_tokens,
+                  why_buf, sizeof why_buf, &why) ||
+        !sess_int(h, "max_new", "max_new", INT_MIN, INT_MAX, &m->max_new,
+                  why_buf, sizeof why_buf, &why) ||
+        !sess_int(h, "generated", "generated", INT_MIN, INT_MAX, &m->generated,
+                  why_buf, sizeof why_buf, &why))
+        goto out;
     // R3.60: only a version 2 image vouches for its rows (route and mark)
     jv *sf = jv_get(h, "scored_from");
     const char *route = jv_str(jv_get(h, "route"), "");
     m->route = version == 2 && strlen(route) == 16 ? strtoull(route, NULL, 16) : 0;
-    m->mark_known = version == 2 && m->route && sf != NULL && (sf->type == J_NULL || sf->type == J_NUM);
-    m->scored_from = !m->mark_known || sf->type == J_NULL ? INT_MAX : (int)jv_num(sf, 0);
-    m->temp = (float)jv_num(jv_get(smp, "temp"), 0);
-    m->top_k = (int)jv_num(jv_get(smp, "top_k"), 0);
-    m->top_p = (float)jv_num(jv_get(smp, "top_p"), 1);
-    m->min_p = (float)jv_num(jv_get(smp, "min_p"), 0);
-    m->repeat_penalty = (float)jv_num(jv_get(smp, "repeat_penalty"), 1);
+    int sf_val = INT_MAX;
+    if (sf != NULL && sf->type != J_NULL) {
+        if (!jv_int_range(sf, 0, INT_MAX, &sf_val)) {
+            snprintf(why_buf, sizeof why_buf, "invalid or out-of-range field scored_from");
+            why = why_buf;
+            goto out;
+        }
+    }
+    m->mark_known = version == 2 && m->route && sf != NULL;
+    m->scored_from = !m->mark_known || sf->type == J_NULL ? INT_MAX : sf_val;
+    if (!smp || smp->type != J_OBJ) {
+        why = "invalid or out-of-range field sampler";
+        goto out;
+    }
+    if (!sess_float(smp, "temp", "sampler.temp", 0.0, (double)FLT_MAX, &m->temp,
+                    why_buf, sizeof why_buf, &why) ||
+        !sess_int(smp, "top_k", "sampler.top_k", 0, INT_MAX, &m->top_k,
+                  why_buf, sizeof why_buf, &why) ||
+        !sess_float(smp, "top_p", "sampler.top_p", 0.0, 1.0, &m->top_p,
+                    why_buf, sizeof why_buf, &why) ||
+        !sess_float(smp, "min_p", "sampler.min_p", 0.0, 1.0, &m->min_p,
+                    why_buf, sizeof why_buf, &why) ||
+        !sess_float(smp, "repeat_penalty", "sampler.repeat_penalty", 0.0, (double)FLT_MAX,
+                    &m->repeat_penalty, why_buf, sizeof why_buf, &why))
+        goto out;
     jv *jm = jv_get(con, "json_mode"), *ie = jv_get(h, "ignore_eos");
     m->json_mode = jm && jm->type == J_BOOL && jm->b;
     m->ignore_eos = ie && ie->type == J_BOOL && ie->b;
