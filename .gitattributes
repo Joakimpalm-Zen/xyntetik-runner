@@ -42,3 +42,9 @@ tests/fixtures/quant-golden/*.bin -text
 # commit's; a Windows checkout with core.autocrlf turned their LF into CRLF and changed both hashes, though the PTX
 # they embed (the string literals the compiler reads) was the commit's to the byte (R4.48.64.22.6, 2026-12-04).
 src/kernels_ptx*.h -text
+
+# Google's gemma-4 mainline chat template, kept byte for byte as golden-pass evidence:
+# tests/test_gemma4_template_fixtures.py::test_the_mainline_evidence_file_is_googles_template
+# holds it to the template's sha256 (ae53464b), and a CRLF checkout made it 8375280d on the
+# Windows suite (R6.147.1.1, 2026-12-10).
+docs/golden-pass-evidence/embedded-templates/gemma-4-12B-it-Q4_K_M.jinja -text
