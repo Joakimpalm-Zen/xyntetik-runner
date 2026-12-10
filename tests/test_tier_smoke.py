@@ -234,13 +234,16 @@ def test_record_writes_the_cell_and_the_lora_answer(world):
 
 def test_a_recorded_cell_names_the_build_that_wrote_it(world):
     """A partial split's CPU layers move with the compiler, so the cell
-    carries the serving binary's sha256 and compiler (R6.46)."""
+    carries the serving binary's sha256, compiler, flags, and provenance
+    (R6.46, R6.147.3)."""
     assert smoke(world, "--backend", "metal", "--pin").returncode == 0
     r = smoke(world, "--backend", "metal", "--record")
     assert r.returncode == 0, r.stdout
     cell = mt.load(world["roster"])["rows"][0]["backends"]["metal"]
     assert cell["build"] == {"binary_sha256": "ab" * 32, "compiler": "13.3.0",
-                             "commit": CLEAN, "dirty": False}
+                             "commit": CLEAN, "dirty": False,
+                             "flags": "-O3 -mcpu=apple-m1",
+                             "release_asset": False, "provenance": "local build"}
     assert result(world)["build"] == cell["build"]
 
 
@@ -313,9 +316,12 @@ def test_the_pin_manifest_records_what_was_pinned(world):
     assert pin["sha256"] == hashlib.sha256(data).hexdigest()
     assert pin["bytes"] == len(data)
     assert pin["pinned"]["runner_version"] == "9.8.7"
-    # the binary that wrote the pin, as it states itself (R6.46)
+    # the binary that wrote the pin, as it states itself (R6.46, R6.147.3)
     assert pin["pinned"]["build"] == {"binary_sha256": "ab" * 32, "compiler": "13.3.0",
-                                      "commit": CLEAN, "dirty": False}
+                                      "commit": CLEAN, "dirty": False,
+                                      "flags": "-O3 -mcpu=apple-m1",
+                                      "release_asset": False, "provenance": "local build"}
+    assert pin["pinned"]["provenance"] == "local build"
 
 
 def manifest_of(world):
@@ -806,4 +812,129 @@ def test_models_dir_missing_file_names_the_file_and_dir(world, tmp_path):
     r = _run_smoke_raw(world, "--row", "toy-q8_0", "--models", str(empty), "--pin")
     assert r.returncode != 0
     assert f"toy-Q8_0.gguf: no such file in {empty}" in r.stdout, r.stdout
+
+
+# --- R6.147.3: mandatory, measured build provenance on new pins ---------------
+
+@pytest.mark.parametrize("env,substr", [
+    ({"FAKE_RUNNER_NO_BUILD_SHA": "1"}, "binary_sha256"),
+    ({"FAKE_RUNNER_NO_COMPILER": "1"}, "compiler"),
+    ({"FAKE_RUNNER_NO_FLAGS": "1"}, "build flags"),
+])
+def test_pin_refuses_incomplete_build_provenance(world, env, substr):
+    """R6.147.3: every new pin must record binary_sha256, compiler, flags, and
+    measured provenance."""
+    p = smoke(world, "--backend", "metal", "--pin", env=env)
+    assert p.returncode != 0, p.stdout
+    assert "not pinned" in p.stdout and substr in p.stdout, p.stdout
+    assert "macos-arm64-metal/metal" not in _pins(world)
+
+
+def test_pin_verifies_release_and_candidate_provenance_from_sums_and_compiler(world, tmp_path):
+    """R6.147.3: 'release binary' and 'release-recipe build' are recorded ONLY
+    when the binary's sha256 appears in SHA256SUMS beside BUILD-INFO.txt,
+    commits agree, and compilers agree. Anything else stays 'local build', and
+    --build-origin may only lower provenance, never raise it."""
+    fake_sha = "ab" * 32
+    env = {"FAKE_RUNNER_NO_FLAGS": "1"}
+
+    # 1. Verified release binary (BUILD-INFO.txt + matching SHA256SUMS + matching compiler)
+    rel_dir = tmp_path / "rel"
+    rel_dir.mkdir()
+    bi_rel = rel_dir / "BUILD-INFO.txt"
+    bi_rel.write_text(
+        f"runner 1.24.0\n"
+        f"tag:        v1.24.0\n"
+        f"commit:     {CLEAN}\n"
+        f"runner-os:  ubuntu-24.04\n"
+        f"compiler:   gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0\n"
+        f"cflags:     -O3 -ffast-math -march=x86-64-v3\n",
+        encoding="utf-8",
+    )
+    (rel_dir / "SHA256SUMS").write_text(
+        f"{fake_sha}  runner-linux-x86_64\n", encoding="utf-8")
+    r = smoke(world, "--backend", "metal", "--pin", "--build-info", str(bi_rel), env=env)
+    assert r.returncode == 0, r.stdout
+    pin = _pins(world)["macos-arm64-metal/metal"]["pinned"]
+    assert pin["provenance"] == "release binary"
+    assert pin["build"]["release_asset"] is True
+    assert pin["build"]["release_tag"] == "v1.24.0"
+    assert pin["build"]["flags"] == "-O3 -ffast-math -march=x86-64-v3"
+    assert pin["build"]["build_info"]["arch_flags"] == "-march=x86-64-v3"
+
+    # 2. Verified candidate (release-recipe build)
+    cand_dir = tmp_path / "cand"
+    cand_dir.mkdir()
+    bi_cand = cand_dir / "BUILD-INFO.txt"
+    bi_cand.write_text(
+        f"runner 1.24.0\n"
+        f"candidate:  not published\n"
+        f"commit:     {CLEAN}\n"
+        f"runner-os:  ubuntu-24.04\n"
+        f"compiler:   gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0\n"
+        f"cflags:     -O3 -ffast-math -march=x86-64-v3\n",
+        encoding="utf-8",
+    )
+    (cand_dir / "SHA256SUMS").write_text(
+        f"{fake_sha}  runner-linux-x86_64\n", encoding="utf-8")
+    r2 = smoke(world, "--backend", "cpu", "--pin", "--build-info", str(bi_cand), env=env)
+    assert r2.returncode == 0, r2.stdout
+    pin2 = _pins(world)["macos-arm64-metal/cpu"]["pinned"]
+    assert pin2["provenance"] == "release-recipe build"
+    assert pin2["build"]["release_asset"] is False
+    assert "release_tag" not in pin2["build"]
+
+    # 3. RED PROOF: local build (different sha256) beside a real BUILD-INFO.txt + SHA256SUMS
+    #    is refused the higher label and recorded as 'local build' (and cannot be raised by flag).
+    local_env = {"FAKE_RUNNER_BUILD_SHA": "cd" * 32, "FAKE_RUNNER_FLAGS": "-O3 -march=native"}
+    r3 = smoke(world, "--backend", "cpu", "--build-info", str(bi_cand), env=local_env)
+    assert r3.returncode == 0, r3.stdout
+    assert "not listed in" in r3.stdout, r3.stdout
+    assert result(world)["build"]["provenance"] == "local build"
+    assert result(world)["build"]["release_asset"] is False
+    assert "build_info" not in result(world)["build"]
+
+    # 4. RED PROOF: compiler mismatch (binary says 15.2.0 beside gcc 13.3.0 BUILD-INFO) -> 'local build'
+    comp_env = {"FAKE_RUNNER_COMPILER": "15.2.0", "FAKE_RUNNER_FLAGS": "-O3 -march=native"}
+    r4 = smoke(world, "--backend", "cpu", "--build-info", str(bi_rel), env=comp_env)
+    assert r4.returncode == 0, r4.stdout
+    assert "disagrees with binary compiler" in r4.stdout, r4.stdout
+    assert result(world)["build"]["provenance"] == "local build"
+    assert result(world)["build"]["release_asset"] is False
+
+    # 5. RED PROOF: ELF .comment vendor mismatch beside BUILD-INFO -> 'local build'
+    comment_env = {"FAKE_RUNNER_COMMENT": "GCC: (Debian 13.3.0-1) 13.3.0", "FAKE_RUNNER_FLAGS": "-O3"}
+    r5 = smoke(world, "--backend", "cpu", "--build-info", str(bi_rel), env=comment_env)
+    assert r5.returncode == 0, r5.stdout
+    assert result(world)["build"]["provenance"] == "local build"
+
+    # 6. RED PROOF: --build-origin claiming 'release binary' or 'release-recipe build' without sums -> REFUSED
+    for claimed in ("release binary", "release-recipe build"):
+        r_raise = smoke(world, "--backend", "cpu", "--build-origin", claimed)
+        assert r_raise.returncode != 0, r_raise.stdout
+        assert "may only lower provenance, never raise it" in r_raise.stdout, r_raise.stdout
+
+    # 7. --build-origin MAY lower a verified release binary to 'local build'
+    r_lower = smoke(world, "--backend", "cpu", "--build-info", str(bi_rel),
+                    "--build-origin", "local build", env=env)
+    assert r_lower.returncode == 0, r_lower.stdout
+    assert result(world)["build"]["provenance"] == "local build"
+    assert result(world)["build"]["release_asset"] is False
+
+    # 8. Stale BUILD-INFO.txt with another commit -> refused
+    stale_dir = tmp_path / "stale"
+    stale_dir.mkdir()
+    bi_stale = stale_dir / "BUILD-INFO.txt"
+    bi_stale.write_text(
+        f"runner 1.24.0\n"
+        f"tag:        v1.24.0\n"
+        f"commit:     {'e' * 40}\n"
+        f"compiler:   gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0\n"
+        f"cflags:     -O3 -march=x86-64-v3\n",
+        encoding="utf-8",
+    )
+    (stale_dir / "SHA256SUMS").write_text(f"{fake_sha}  runner-linux-x86_64\n", encoding="utf-8")
+    r_stale = smoke(world, "--backend", "cpu", "--build-info", str(bi_stale), env=env)
+    assert r_stale.returncode != 0
+    assert "disagrees" in r_stale.stdout, r_stale.stdout
 

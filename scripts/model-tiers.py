@@ -73,6 +73,12 @@ import urllib.parse
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MANIFEST = os.path.join(ROOT, "tests", "compatibility", "tier-smoke.json")
+PIN_BUILD_MANDATORY_FROM = "2026-12-10"
+PIN_FULL_BUILD_FROM = "2026-12-11"
+PIN_PROVENANCE = ("release binary", "release-recipe build", "local build", "unknown")
+NEW_PIN_PROVENANCE = ("release binary", "release-recipe build", "local build")
+
 ROSTER = os.path.join(ROOT, "docs", "model-tiers.json")
 DEVICE_EVIDENCE = os.path.join(ROOT, "docs", "device-evidence.json")
 # runner recommend's snapshot of this roster (R10.25), embedded in the binary
@@ -191,6 +197,43 @@ def _repo_path_exists(p):
     return os.path.exists(os.path.join(ROOT, p.split("#", 1)[0]))
 
 
+def _build_errors(where, build, require_block=False, require_full=False):
+    """Validate a build provenance block on a gate cell or manifest pin (R6.147.3)."""
+    if build is None:
+        if require_block or require_full:
+            return [f"{where}: build block is mandatory (binary_sha256, compiler, flags, release_asset)"]
+        return []
+    if (not isinstance(build, dict)
+            or not SHA256_RE.match(str(build.get("binary_sha256", "")))
+            or not _text(build.get("compiler"))):
+        return [f"{where}: build is the binary's sha256 and compiler, not {build!r}"]
+    errs = []
+    for k in ("flags", "math", "os", "arch", "flavor", "release_tag"):
+        if k in build and not _text(build.get(k)):
+            errs.append(f"{where}: build.{k} must be a non-empty string")
+    if "release_asset" in build and not isinstance(build.get("release_asset"), bool):
+        errs.append(f"{where}: build.release_asset must be true or false")
+    if "provenance" in build and build.get("provenance") not in NEW_PIN_PROVENANCE:
+        errs.append(f"{where}: build.provenance must be one of {list(NEW_PIN_PROVENANCE)}")
+    if "release_asset" in build and "provenance" in build:
+        if isinstance(build["release_asset"], bool) and build["provenance"] in NEW_PIN_PROVENANCE:
+            if build["release_asset"] != (build["provenance"] == "release binary"):
+                errs.append(f"{where}: build.release_asset ({build['release_asset']}) "
+                            f"disagrees with build.provenance ({build['provenance']!r})")
+    if require_full:
+        if not _text(build.get("flags")):
+            errs.append(f"{where}: build.flags is mandatory for new pins")
+        if not isinstance(build.get("release_asset"), bool):
+            errs.append(f"{where}: build.release_asset (true/false) is mandatory for new pins")
+        if build.get("provenance") not in NEW_PIN_PROVENANCE:
+            errs.append(f"{where}: build.provenance is mandatory for new pins")
+    bi = build.get("build_info")
+    if bi is not None and (not isinstance(bi, dict)
+                           or any(not _text(k) or not _text(v) for k, v in bi.items())):
+        errs.append(f"{where}: build.build_info must be a map of non-empty strings")
+    return errs
+
+
 def _cell_errors(where, cell, classes):
     if cell is None:
         return []
@@ -224,11 +267,47 @@ def _cell_errors(where, cell, classes):
         errs.append(f"{where}: ran")
     if not _text(cell.get("evidence")) or not _repo_path_exists(cell["evidence"]):
         errs.append(f"{where}: evidence {cell.get('evidence')!r} does not exist")
-    build = cell.get("build")
-    if build is not None and (not isinstance(build, dict)
-                              or not SHA256_RE.match(str(build.get("binary_sha256", "")))
-                              or not _text(build.get("compiler"))):
-        errs.append(f"{where}: build is the binary's sha256 and compiler, not {build!r}")
+    errs += _build_errors(where, cell.get("build"), require_full=False)
+    return errs
+
+
+def validate_manifest(manifest, build_from=PIN_BUILD_MANDATORY_FROM,
+                      full_from=PIN_FULL_BUILD_FROM):
+    """Validate pin build provenance across tests/compatibility/tier-smoke.json (R6.147.3).
+
+    Every new pin (date >= build_from) must carry a build block (binary_sha256,
+    compiler). Every pin from full_from onward must also carry flags,
+    release_asset (true for a published release asset, false for a build of a
+    commit), and provenance. Any pin carrying a provenance field is validated
+    for consistency with its build block."""
+    errs = []
+    for rid, body in sorted((manifest.get("rows") or {}).items()):
+        for cell_key, pin in sorted((body.get("pins") or {}).items()):
+            where = f"pin {rid} {cell_key}"
+            pinned = pin.get("pinned") or {}
+            day = pinned.get("date")
+            if not _date(day):
+                errs.append(f"{where}: pinned.date {day!r}")
+                continue
+            need_block = day >= build_from
+            need_full = day >= full_from
+            build = pinned.get("build")
+            errs += _build_errors(where, build, require_block=need_block,
+                                  require_full=need_full)
+            prov = pinned.get("provenance")
+            if need_full or prov is not None:
+                if prov not in PIN_PROVENANCE:
+                    errs.append(f"{where}: pinned.provenance must be one of {list(PIN_PROVENANCE)}, got {prov!r}")
+                elif prov == "unknown":
+                    if need_block:
+                        errs.append(f"{where}: new pin from {build_from} cannot have provenance 'unknown'")
+                    if build is not None:
+                        errs.append(f"{where}: provenance 'unknown' conflicts with a recorded build block")
+                else:
+                    if not isinstance(build, dict) or not SHA256_RE.match(str(build.get("binary_sha256", ""))):
+                        errs.append(f"{where}: provenance {prov!r} requires build.binary_sha256")
+                    elif "provenance" in build and build["provenance"] != prov:
+                        errs.append(f"{where}: pinned.provenance ({prov!r}) disagrees with build.provenance ({build['provenance']!r})")
     return errs
 
 
@@ -508,6 +587,98 @@ def validate(doc, devices):
             errs.append(f"model {model!r}: its rows name the families {sorted(fams)}; "
                         f"a model is listed under one family")
     return errs
+
+
+RELEASE_RECIPE_PROVENANCE = ("release binary", "release-recipe build")
+
+
+def cell_provenance(cell):
+    """(provenance_category, maker_description) for a recorded gate cell (R6.147.3)."""
+    b = (cell or {}).get("build")
+    if not isinstance(b, dict) or not b.get("binary_sha256"):
+        return ("unknown",
+                f"unknown (no build block; {cell.get('runner_version')} on {cell.get('date')})")
+    prov = b.get("provenance")
+    sha12 = str(b["binary_sha256"])[:12]
+    comp = b.get("compiler") or "unknown"
+    if prov in RELEASE_RECIPE_PROVENANCE:
+        tag = f" {b['release_tag']}" if b.get("release_tag") else ""
+        return (prov, f"{prov}{tag}, compiler {comp}, binary {sha12}")
+    label = prov or "local build (unverified)"
+    return ("local build", f"{label}, compiler {comp}, binary {sha12}")
+
+
+def unverified_linux_tier1_cells(doc):
+    """Return [(row_id, backend, maker_description), ...] for every Tier 1 row's
+    recorded Linux gate cell whose provenance is not 'release binary' or
+    'release-recipe build' (R6.147.3, Decision 1)."""
+    out = []
+    for row in doc.get("rows") or []:
+        if row.get("tier") != "tier1":
+            continue
+        cells = row.get("backends") or {}
+        for b in BACKENDS:
+            cell = cells.get(b)
+            if not isinstance(cell, dict) or cell.get("kind") != "gate":
+                continue
+            if not str(cell.get("device_class") or "").startswith("linux-"):
+                continue
+            prov, maker = cell_provenance(cell)
+            if prov not in RELEASE_RECIPE_PROVENANCE:
+                out.append((row["id"], b, maker))
+    return out
+
+
+def gate(doc, now, out=None, borrowed=None):
+    """Report every Tier 1 row; return the ids of those the release gate
+    refuses: no recorded pass on the backend the row's smoke names (owned
+    hardware), a recorded failure on any backend, or a recorded pass on a Linux
+    class whose provenance is not 'release binary' or 'release-recipe build'
+    (R6.147.3, Decision 1).
+
+    A record's age is printed for the paper trail and never refuses (policy
+    decision 2026-10-28). A missing record on borrowed hardware never refuses;
+    a recorded failure or an unverified Linux cell refuses on any class."""
+    out = out or sys.stdout
+    if borrowed is None:
+        borrowed = borrowed_classes()
+    rows = [r for r in doc["rows"] if r["tier"] == "tier1"]
+    width = max((len(r["id"]) for r in rows), default=0)
+    bad = []
+    for row in rows:
+        smoke = row["smoke"]
+        where = f"{smoke['device_class']} {smoke['backend']}"
+        cells = row.get("backends") or {}
+        cell = cells.get(smoke["backend"])
+        failing = sorted(b for b, c in cells.items()
+                         if (c or {}).get("kind") == "gate" and c.get("result") != "pass")
+        unverified = []
+        for b in BACKENDS:
+            c = cells.get(b)
+            if (isinstance(c, dict) and c.get("kind") == "gate"
+                    and str(c.get("device_class") or "").startswith("linux-")):
+                prov, maker = cell_provenance(c)
+                if prov not in RELEASE_RECIPE_PROVENANCE:
+                    unverified.append(f"{b}: {maker}")
+        if failing:
+            state, detail = "FAILING", "recorded failure on " + ", ".join(failing)
+        elif unverified:
+            state, detail = "LOCAL", "Linux cell(s) not from a release-recipe binary: " + "; ".join(unverified)
+        elif (cell or {}).get("kind") != "gate":
+            state, detail = "NEVER", f"no validation run recorded for {smoke['backend']} (the row names {where})"
+        else:
+            days = (now - datetime.date.fromisoformat(cell["date"])).days
+            detail = "%s on %s, %s on %s, %d day%s ago" % (
+                smoke["backend"], cell["device_class"], cell["runner_version"],
+                cell["date"], days, "" if days == 1 else "s")
+            state = "ok"
+        lent = smoke["device_class"] in borrowed
+        if lent and state not in ("FAILING", "LOCAL"):
+            detail += ", borrowed hardware: dated evidence, its absence does not gate"
+        print(f"{state:<7} {row['id']:<{width}}  {detail}", file=out)
+        if state in ("FAILING", "LOCAL") or (state != "ok" and not lent):
+            bad.append(row["id"])
+    return bad
 
 
 def record(doc, row_id, res, devices):
@@ -1189,8 +1360,16 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--json", default=ROSTER)
     ap.add_argument("--device-evidence", default=DEVICE_EVIDENCE)
+    ap.add_argument("--manifest", default=None,
+                    help="tier-smoke manifest to check pin build provenance against "
+                         "(default: tests/compatibility/tier-smoke.json when checking the committed roster)")
     ap.add_argument("--check", action="store_true",
-                    help="validate the roster's structure (no clock involved)")
+                    help="validate the roster's structure and pin build provenance (no clock involved)")
+    ap.add_argument("--gate", action="store_true",
+                    help="release gate: fail while a Tier 1 row lacks a pass on its smoke backend "
+                         "(owned hardware) or carries a failure on any backend")
+    ap.add_argument("--today", default=None,
+                    help="UTC date (YYYY-MM-DD) for --gate's age reporting (default: today)")
     ap.add_argument("--check-hub", action="store_true",
                     help="HEAD every file's resolve URL (needs the network)")
     ap.add_argument("--record", metavar="ROW",
@@ -1242,11 +1421,22 @@ def main():
               f"{cell['runner_version']} on {cell['date']} ({cell['device_class']})")
         return 0
     errs = validate(doc, devices)
+    manifest_path = args.manifest
+    if manifest_path is None and is_committed_roster(args.json) and os.path.isfile(MANIFEST):
+        manifest_path = MANIFEST
+    if manifest_path and (args.check or not (args.gate or args.write_docs or args.docs_check or args.check_hub)):
+        with open(manifest_path, encoding="utf-8") as f:
+            errs += validate_manifest(json.load(f))
     for e in errs:
         print(e, file=sys.stderr)
     if errs:
         print(f"\n{args.json}: {len(errs)} error(s)", file=sys.stderr)
         return 1
+    if args.gate:
+        now = (datetime.date.fromisoformat(args.today) if args.today
+               else datetime.datetime.now(datetime.timezone.utc).date())
+        bad = gate(doc, now, borrowed=borrowed_classes(devices))
+        return 1 if bad else 0
     if args.write_docs or args.docs_check:
         errs = validate(doc, devices)
         if errs:
@@ -1270,6 +1460,12 @@ def main():
     rows = doc["rows"]
     counts = {t: sum(1 for r in rows if r["tier"] == t) for t in TIERS}
     print("roster ok: " + ", ".join(f"{counts[t]} {t}" for t in TIERS))
+    unverified = unverified_linux_tier1_cells(doc)
+    if unverified:
+        print(f"note: {len(unverified)} Linux Tier 1 cell(s) lack release-recipe provenance "
+              f"(reported only by --check; --gate / check-release.py refuses a tag until re-made):")
+        for rid, b, maker in unverified:
+            print(f"  - {rid} {b}: {maker}")
     return 0
 
 

@@ -407,6 +407,13 @@ CUDA_VISIBLE_DEVICES=-1 XR_RELEASE_1_24_0_BIN=<tmp dir>/runner-linux-x86_64 \
 The run must end `1 passed` with 0 skipped and 0 failed (R6.152.5). Quote the
 pytest summary line and the `sha256sum -c` check in the gate record.
 
+**Tier 1 Linux tier-smoke cells (release-recipe binary, R6.147.3).**
+Re-make or verify the Linux Tier 1 `scripts/tier-smoke.py` cells using the
+release-recipe binary from `.github/workflows/linux-candidate.yml` (Ubuntu 24.04,
+gcc 13.3, `-march=x86-64-v3`) with its `BUILD-INFO.txt` beside it, so no Tier 1
+cell rests on a local build or an unrecorded binary. Record the binary sha256
+and cell results in the gate record.
+
 ## 5. The PR (worker)
 
 - Open the PR from `release/X.Y.Z` to main as non-draft. The body lists the
