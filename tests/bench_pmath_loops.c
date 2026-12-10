@@ -105,7 +105,9 @@ static void bench(const char *name, double (*block)(int, long)) {
            "lowest %.2fx, highest %.2fx)\n", name, mo, mn, mr, ROUNDS, lo, hi);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     for (int i = 0; i < NS; i++) g_row[i] = uni(-12.0f, 4.0f);
     for (int i = 0; i < NF; i++) { g_g[i] = uni(-6.0f, 6.0f); g_u[i] = uni(-1.0f, 1.0f); }
 #ifdef __FAST_MATH__

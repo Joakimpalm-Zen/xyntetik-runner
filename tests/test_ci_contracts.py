@@ -2106,3 +2106,29 @@ class EveryPytestRunRefusesAFixtureNotGenerated(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestStdoutByLine(unittest.TestCase):
+    """R6.152.8: every test main sets its stdout's buffering first, through tests/test_stdout.h, so a gate
+    log captured with 2>&1 has each stdout line whole: block-buffered into a pipe, test-populate's stdout
+    was cut mid-line by a stderr report, the same way on every run, and the release gate's scan of the log
+    could not match the report."""
+
+    def test_every_test_main_calls_the_helper_first(self):
+        files = sorted(list((ROOT / "tests").glob("*.c")) + list((ROOT / "tests").glob("*.m"))
+                       + [ROOT / "scripts" / "template-conformance-render.c"])
+        mains, bad = 0, []
+        for f in files:
+            src = f.read_text(encoding="utf-8")
+            for m in re.finditer(r"^int main\s*\([^{]*\{", src, re.M | re.S):
+                mains += 1
+                if not re.match(r"\s*test_stdout_by_line\(\);", src[m.end():]):
+                    bad.append(f"{f.relative_to(ROOT)}:{src.count(chr(10), 0, m.start()) + 1}")
+        self.assertGreaterEqual(mains, 150, "the test mains were not found")
+        self.assertEqual(bad, [], "a test main that does not call test_stdout_by_line() first")
+
+    def test_the_helper_is_line_buffered_and_unbuffered_on_windows(self):
+        h = (ROOT / "tests" / "test_stdout.h").read_text(encoding="utf-8")
+        # Windows' C runtime treats _IOLBF as full buffering, so line buffering there is no buffering
+        self.assertRegex(h, r"#ifdef _WIN32\s+setvbuf\(stdout, NULL, _IONBF, 0\);\s+#else\s+"
+                            r"setvbuf\(stdout, NULL, _IOLBF, 0\);")

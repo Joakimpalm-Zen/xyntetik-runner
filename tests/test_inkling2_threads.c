@@ -138,7 +138,9 @@ static void *run_one_overlap(void *arg) {
     return NULL;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc < 2) { fprintf(stderr, "usage: %s TINY.gguf\n", argv[0]); return 2; }
     plat_setenv("INK2_PAR_MIN", "1");
     plat_setenv("INK2_THREADS", "4");

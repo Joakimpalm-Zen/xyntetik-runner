@@ -489,7 +489,9 @@ static int traced(const char *dir, int H, int D, int R, int gb, const char *laye
     return 1;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *trace = NULL, *layers = "3", *positions = NULL;
     int H = 0, D = 0, R = 0, gb = 0, every = 1;
     for (int i = 1; i < argc; i++) {

@@ -234,7 +234,9 @@ static int check_i8_flag_needs_a_kernel(void) {
     return 0;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     f16_init();
     if (check_i8_flag_needs_a_kernel()) return 1;
     // lengths: multiples of 32, the f16 16-step, and ragged tails

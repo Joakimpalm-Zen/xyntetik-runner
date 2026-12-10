@@ -1335,7 +1335,9 @@ static void gate_b_run(const ink2_shape *s, const ink2_weights *w, int T, const 
     free(lg); free(ap); ink2_cache_free(&c);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc < 2) { fprintf(stderr, "usage: %s FIXTURE_DIR [--allow-red a,b]\n", argv[0]); return 2; }
     const char *dir = argv[1], *allow = argc > 3 && !strcmp(argv[2], "--allow-red") ? argv[3] : "";
     char path[1024], why[256] = "";

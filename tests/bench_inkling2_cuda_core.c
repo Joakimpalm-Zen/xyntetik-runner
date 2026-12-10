@@ -15,7 +15,9 @@
 
 static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec * 1e-6; }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     enum { NH = 24, NKV = 8, HD = 128, EXT = 1024, P = 639, STEPS = 64, R = 1100 };
     const int C = NKV * HD, Q = NH * HD, NP = P + STEPS;
     const float scale = 1.0f / sqrtf((float)HD);

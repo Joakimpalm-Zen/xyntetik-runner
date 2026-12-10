@@ -98,7 +98,9 @@ static long unjson(const char *src, char *dst, size_t cap) {
     return (long)n;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     bool parse_special = true;
     bool decode_all = false;
     int argi = 1;

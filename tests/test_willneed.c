@@ -31,7 +31,9 @@ static double resident(const uint8_t *base, size_t off, size_t len, long ps) {
     return (double)r / n;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *path = argc > 1 ? argv[1] : "test-willneed.bin";
     long ps = sysconf(_SC_PAGESIZE);
     size_t sz = 12u << 20;
@@ -83,7 +85,9 @@ int main(int argc, char **argv) {
     return fail;
 }
 #else
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     printf("willneed: Linux only (macOS and Windows keep their own hint)\n");
     return 0;
 }

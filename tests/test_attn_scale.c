@@ -50,7 +50,9 @@ static void check_scale(const char *path, double want, const char *what) {
     model_free(&m);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *g27 = argc > 1 ? argv[1] : "test-gemma3-62.gguf";
     const char *g1  = argc > 2 ? argv[2] : "test-gemma3-26.gguf";
     // 62 blocks: the 27B's rule, 1 / sqrt(n_embd / n_head) = 1 / sqrt(16)

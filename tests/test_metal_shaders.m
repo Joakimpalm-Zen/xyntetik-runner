@@ -62,7 +62,9 @@ static int scan_pipelines(const char *path, char names[][NAME_CAP]) {
     return n;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *backend = argc > 1 ? argv[1] : "src/metal.m";
     static char kernels[MAX_KERNELS][NAME_CAP];
     int n_kernels = scan_pipelines(backend, kernels);

@@ -136,7 +136,9 @@ static void test_tiled_ok_and_equal(void) {
     CHECK(!micro_sched_equal(&a, &b), "a truncated schedule is equal");
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     test_recorder_runs();
     test_json_round_trip();
     test_parse_refusals();

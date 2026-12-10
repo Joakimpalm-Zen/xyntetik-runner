@@ -121,7 +121,9 @@ static int check(tpool *tp, int n_in, int n_out, int r, int nb, int xs_pad) {
     return bad;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     tpool *tp = tpool_create(3);
     // every rank to 17 (each mix of 8, 4, 2 and 1 blocks), wider ranks, and
     // the cap; widths around every block edge

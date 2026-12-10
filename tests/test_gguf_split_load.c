@@ -4,7 +4,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc != 3) {
         fprintf(stderr, "usage: %s WHOLE FIRST-SHARD\n", argv[0]);
         return 2;

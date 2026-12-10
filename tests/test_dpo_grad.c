@@ -61,7 +61,9 @@ static void collect(model_t *m) {
             }
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *base = argc > 1 ? argv[1] : "test.gguf";
     const char *adapter = argc > 2 ? argv[2] : "test-lora.full.gguf";
     const double beta = 0.1;

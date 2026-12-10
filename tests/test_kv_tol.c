@@ -448,7 +448,9 @@ static void top1_stats(const config *a, const config *b, int n_vocab,
     top1_stats_n(a, b, n_vocab, g_npos, n_diff, worst_frac);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     // [MODEL] [VRAM_PCT], and --windows N anywhere (WINDOWS above)
     const char *arg[2] = { NULL, NULL };
     int n_arg = 0;

@@ -204,7 +204,9 @@ static void check_cb_error_reporting(void) {
     [cb release];
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     printf("test-metal-ownership: check_layer_tables_freed\n");
     fflush(stdout);
     check_layer_tables_freed();

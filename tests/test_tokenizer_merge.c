@@ -129,7 +129,9 @@ static void run_fixture(const char *path) {
     gguf_close(&g);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     f16_init();
     static const char *const FIXTURES[] = {
         "tests/fixtures/vocab-spm.gguf",

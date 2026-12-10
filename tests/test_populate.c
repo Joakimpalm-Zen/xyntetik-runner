@@ -717,7 +717,9 @@ static void test_linux_smaps(const char *path) {
 }
 #endif
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     const char *path = "test-populate-tmp.gguf";
     int n_ff = 8192;
 #ifdef __linux__

@@ -71,7 +71,9 @@ static bool run(model_batch *mb, model_t *m, int w, int nv, float *cap, const fl
     return true;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc < 3) { fprintf(stderr, "usage: test-batch-columns-cuda FILE CTX\n"); return 2; }
     const char *path = argv[1];
     int ctx = atoi(argv[2]);

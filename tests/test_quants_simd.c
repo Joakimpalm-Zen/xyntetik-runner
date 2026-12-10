@@ -1367,7 +1367,9 @@ static void test_multi(void) {
     free(w); free(x);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     f16_init();
 
     // layout drift between this file's copies and quants.c would invalidate

@@ -139,7 +139,9 @@ static int check(model_t *m, int ti, int n_in, int n_out, int nb, float scale) {
     return bad;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     f16_init();   // without it every f16 block scale decodes to 0
     static model_t m;
     memset(&m, 0, sizeof m);

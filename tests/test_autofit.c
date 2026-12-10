@@ -907,7 +907,9 @@ static void test_gpu_inst_rows(void) {
        "the gate batch: MVB logit rows, positions and KV row offsets");
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     gpu_tables_rows_are_whole();
     test_qwen4_checked_geometry();
     moe_host_default_table();

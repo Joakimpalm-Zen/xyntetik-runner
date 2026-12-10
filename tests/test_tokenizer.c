@@ -1129,7 +1129,9 @@ static void test_r45013_control_merge_repair(void) {
     remove(path);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     test_special_matching_across_first_bytes();
     test_stops_follow_type_and_declaration();
     test_bos_default_follows_the_family();

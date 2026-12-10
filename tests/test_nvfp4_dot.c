@@ -151,7 +151,9 @@ static long check_multi_corners(const uint8_t *all_scales, double *worst_rel) {
     return diff;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     f16_init();
     CHECK(vec_dot_simd(T_NVFP4), "1. vec_dot for NVFP4 is a SIMD kernel on this build");
 

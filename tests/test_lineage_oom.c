@@ -101,7 +101,9 @@ static bool write_receipt(const char *dir, int i, const char *prev, const char *
     return fclose(f) == 0;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc != 2) { fprintf(stderr, "usage: test-lineage-oom WORKDIR\n"); return 2; }
     char dir[1024];
     snprintf(dir, sizeof dir, "%s/lineage-oom-receipts", argv[1]);

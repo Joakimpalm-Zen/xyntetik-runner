@@ -421,7 +421,9 @@ static void top1_stats(const config *a, const config *b, int n_vocab,
     }
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     // `--types`: the weight types this backend carries a batched GEMM for,
     // straight from its kernel table, so a test can hold the list to what
     // the promotion story claims (Q6_K went missing from the gate's own

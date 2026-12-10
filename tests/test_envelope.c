@@ -188,7 +188,9 @@ static void test_safe_escape(void) {
     printf("safe escape: 255 single bytes and 65025 pairs round-trip, every cut is whole\n");
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     test_safe_escape();
     char out[256];
     init_paths();

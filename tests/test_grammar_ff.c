@@ -208,7 +208,9 @@ static void test_exclusions(void) {
     slot_close(&s);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc > 1) g_path = argv[1];
     f16_init();
     // IEEE 754 binary16 1.0 is an outside anchor for the table the model's

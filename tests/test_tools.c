@@ -5308,7 +5308,9 @@ static void test_inkling2_t3_edge_cases(void) {
     jv_free(tools);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     test_whitespace_after_a_native_number_is_protocol();
     test_coder_constrained_turn();
     test_coder_raw_string_closes_on_the_tag();

@@ -20,7 +20,9 @@ static int fail(const char *what) {
     return 1;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     uint8_t seed[32], pk_want[32], sig_want[64], pk[32], sk[64], sig[64];
     // vector 1: empty message
     unhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", seed, 32);

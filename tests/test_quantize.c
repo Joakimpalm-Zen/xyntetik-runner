@@ -1374,7 +1374,9 @@ static void check_device_writers(void) {
     }
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     f16_init();   // dequant_row's scale lookup table (unused by the quantizer
                   // itself, but the round-trip check below dequantizes)
     const char *in = "q_in.gguf", *out = "q_out.gguf";

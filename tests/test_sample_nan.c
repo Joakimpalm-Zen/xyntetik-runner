@@ -86,7 +86,9 @@ static float uni(float lo, float hi) {
 
 static uint64_t control_digest(void);
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     // --digest-only: the control alone, for main's sampler (which the NaN cases
     // can crash, R6.91's review)
     if (argc > 1 && !strcmp(argv[1], "--digest-only")) { control_digest(); return 0; }

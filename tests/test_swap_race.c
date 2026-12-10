@@ -130,7 +130,9 @@ static void *churn_thread(void *arg) {
     return NULL;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc > 1) g_model = argv[1];
     if (argc > 2) g_port = atoi(argv[2]);
     if (argc > 3) g_seconds = atof(argv[3]);

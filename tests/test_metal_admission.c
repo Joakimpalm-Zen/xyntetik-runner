@@ -4,7 +4,9 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     const uint64_t GB = 1000000000ull;
     metal_weight_limits reported_16gb_mac = {
         .working_set = 127ull * GB / 10,

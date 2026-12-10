@@ -762,7 +762,9 @@ static void test_seed_is_mixed_before_it_seeds_the_sampler(void) {
            bucket[0], bucket[K - 1], minority);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     test_nan_logits_rank_last();
     test_template_outranks_the_model_name();
     test_preset_selection();

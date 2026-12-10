@@ -58,7 +58,9 @@ static bool make_big(const char *path) {
 #endif
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     const char *path = "test-file-identity.tmp";
 
     if (!make_big(path)) {

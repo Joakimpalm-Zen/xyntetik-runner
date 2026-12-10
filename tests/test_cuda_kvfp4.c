@@ -126,7 +126,9 @@ static int run_case(CUfunction f, const float *k, const float *v, int kv_dim, in
     return bad;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     cu.lib = dl_open();
     if (!cu.lib) { printf("cuda kv fp4 store: skipped (no CUDA driver)\n"); return 0; }
     cu.Init = dl_sym(cu.lib, "cuInit"); cu.DeviceGet = dl_sym(cu.lib, "cuDeviceGet");

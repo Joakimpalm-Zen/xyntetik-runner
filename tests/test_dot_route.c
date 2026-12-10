@@ -380,7 +380,9 @@ static void decode_ratio_mxfp4(void) {
 }
 #endif
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     dispatch(argc > 1 ? argv[1] : "test-q8.gguf");
     ratio(T_Q8_0, "Q8_0");
     ratio(T_Q4_K, "Q4_K");

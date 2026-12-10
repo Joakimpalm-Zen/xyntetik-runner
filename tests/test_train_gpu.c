@@ -2163,7 +2163,9 @@ static int r829_lr_schedule_checks(void) {
     return bad;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     f16_init();
     model_t m;
     memset(&m, 0, sizeof(m));

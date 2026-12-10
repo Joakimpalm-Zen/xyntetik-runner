@@ -127,7 +127,9 @@ static void check_cuda_slow_note_wording(void) {
     free(cuda);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     check_cuda_slow_note_wording();
 
     const char *line = "gpu: loading the GPU kernels is taking longer than 2 s; still waiting on the CUDA driver";

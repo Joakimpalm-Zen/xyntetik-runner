@@ -271,7 +271,9 @@ static double attn_ratio(int fast, int hd, int nk, int nk_run, double spread) {
     return worst;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     printf("form: %s\n", ink2_test_vmath_form());
     float wx;
     int nan_bad;

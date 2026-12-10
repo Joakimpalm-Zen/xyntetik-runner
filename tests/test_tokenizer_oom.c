@@ -195,7 +195,9 @@ static void test_encode_survives_allocation_failure(void) {
     }
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     test_init_survives_allocation_failure();
     test_encode_survives_allocation_failure();
     puts("tokenizer oom tests ok");

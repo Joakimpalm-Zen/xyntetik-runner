@@ -64,7 +64,9 @@ static void run(tpool *tp, int T, int H, int kv_mul, int hd, int swa, uint64_t s
     free(kc); free(vc); free(q); free(dao);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     f16_init();
     tpool *tp = tpool_create(3);
     run(tp, 77, 4, 2, 64, 0, 0x2545F4914F6CDD1Dull);

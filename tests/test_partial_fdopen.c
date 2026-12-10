@@ -73,7 +73,9 @@ static bool file_exists(const char *path) {
     return true;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     const char *base = "test-partial-fdopen-target.bin";
     const char *fixed = "test-partial-fdopen-target.bin.partial-fixed";
     char tmp[256];

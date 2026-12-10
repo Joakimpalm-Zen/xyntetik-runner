@@ -42,7 +42,9 @@ static int count_entries(const char *path) {
     return lines;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
 #ifdef _WIN32
     char dir[128];
     snprintf(dir, sizeof(dir), "vramrb-test-%ld", (long)_getpid());

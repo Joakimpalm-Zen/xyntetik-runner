@@ -212,7 +212,9 @@ static void test_builder_does_not_truncate(void) {
     assert(alloc_live == 0);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     test_parse_survives_allocation_failure();
     test_parse_ex_reports_allocation_failure();
     test_builder_survives_allocation_failure();

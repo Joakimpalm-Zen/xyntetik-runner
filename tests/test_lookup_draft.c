@@ -23,7 +23,9 @@ static int same(const int32_t *a, const int32_t *b, int n) {
     return memcmp(a, b, sizeof(int32_t) * (size_t)n) == 0;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     int32_t out[16];
 
     // 1. Plain repeat. Context "1 2 3 4 5 6 | 1 2 3" ends with the 3-gram
