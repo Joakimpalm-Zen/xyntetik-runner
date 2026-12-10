@@ -85,6 +85,11 @@ def test_selection_keeps_the_budget_and_ties_to_the_lower_group(runner_bin, spar
     assert traced["logprobs"] == plain["logprobs"]   # tracing changes nothing
     sel, gap, cut = rows(tmp_path / "t"), gaps(tmp_path / "t"), cuts(tmp_path / "t")
     assert len(sel) == plain["n_tokens"] - 1 and len(cut) == len(gap)
+    # the scores' own inputs (R22.11 PR 3c): a query a position (2 heads of 8 on the toy) and a key a complete group
+    q = (tmp_path / "t" / "q-03.f32").read_bytes()
+    keys = (tmp_path / "t" / "group-keys-03.f32").read_bytes()
+    assert len(q) == len(gap) * 2 * 8 * 4 and len(keys) == (len(gap) // 4) * 8 * 4
+    assert all(v == v for v in struct.unpack(f"<{len(q) // 4}f", q))
     for p, r in enumerate(sel):
         complete = (p + 1) // 4
         if complete <= GB:   # every complete group, -1 after them; no cut, so no gap

@@ -10608,3 +10608,145 @@ extern "C" __global__ void k_ink2_dense_group(ink2_dense_group group) {
         case 14: k_gemv_q6_K_row(w, x, y, a, nullptr); break;
     }
 }
+
+// ---------------------------------------------------------------- Qwen4 indexer (QSA) scores and selection
+// R22.11 PR 3c: the device's twin of src/qsa_score.c, in the one arithmetic src/qsa_score.h writes down (its "FOR A
+// DEVICE KERNEL" rule: one fused multiply-add for every fmaf step of the tree, a single unfused IEEE operation for
+// everything else). tests/test_cuda_qsa.c holds both kernels bit for bit to qsa_select_row on identical inputs (G1a).
+
+// k_qsa_score: sc[row * G + g] for g < cg[row], one CANON_LANES-lane subgroup per (row, group). Each head's dot is
+// k_mvcanon_f32's body with the group key as the matrix row and the head's query as the vector (fmaf's product is
+// commutative, so this is qsa_dot's tree exactly); lane 0 adds the tail past the last 32-wide step with
+// __fmul_rn/__fadd_rn, then the head's positive part to the row's sum in head order, and divides by the correctly
+// rounded root. Every lane runs every loop: a subgroup past its row's groups computes on row 0, group 0 and writes
+// nothing, so canon_tree8_warp's full-mask shuffles always see the whole warp.
+extern "C" __global__ void k_qsa_score(const float *q, const float *keys, float *sc, const int *cg,
+                                       int n_rows, int H, int D, int G) {
+    int lane = (int)(threadIdx.x & (CANON_LANES - 1));
+    long long sub = ((long long)blockIdx.x * blockDim.x + threadIdx.x) / CANON_LANES;
+    int row = (int)(sub / G), g = (int)(sub % G);
+    bool live = row < n_rows && g < cg[row < n_rows ? row : 0];
+    if (!live) { row = 0; g = 0; }
+    const float *k = keys + (size_t)g * (size_t)D;
+    const float *qr = q + (size_t)row * (size_t)H * (size_t)D;
+    float s = 0.0f;
+    for (int h = 0; h < H; h++) {
+        const float *x = qr + (size_t)h * (size_t)D;
+        float a = 0.0f, b = 0.0f, c = 0.0f, d = 0.0f;
+        int i = 0;
+        for (; i + 32 <= D; i += 32) {
+            a = fmaf(k[i + lane],      x[i + lane],      a);
+            b = fmaf(k[i + 8 + lane],  x[i + 8 + lane],  b);
+            c = fmaf(k[i + 16 + lane], x[i + 16 + lane], c);
+            d = fmaf(k[i + 24 + lane], x[i + 24 + lane], d);
+        }
+        float t = canon_tree8_warp(__fadd_rn(__fadd_rn(a, b), __fadd_rn(c, d)));
+        if (lane == 0) {
+            for (int j = i; j < D; j++) t = __fadd_rn(t, __fmul_rn(x[j], k[j]));
+            s = __fadd_rn(s, t > 0.0f ? t : 0.0f);
+        }
+    }
+    if (live && lane == 0) sc[(size_t)row * (size_t)G + (size_t)g] = __fdiv_rn(s, __fsqrt_rn((float)D));
+}
+
+// k_qsa_select: one block per row (blockDim a multiple of 32, at most 1024), qsa_select_row's rule on the row's
+// scores. gb >= 1 is the caller's to hold, as it is qsa_select_row's: with no budget there is no gb-th score for the
+// radix select to find. A row with cg <= gb attends everything: masked 0 and nothing else written. Otherwise:
+//   - a score below +0 (its sign bit set) or NaN cannot come from the tree (relu parts summed, over a positive root):
+//     the row's fault flag is set and nothing is selected, so the host reports an error, never a guess;
+//   - the cut is the gb-th largest score, found by a radix select on the bit patterns a byte at a time from the top
+//     (a score is >= +0, where unsigned order is float order);
+//   - a score above the cut is kept, and of those equal to it the lowest indices until gb are (a block scan in index
+//     order counts each tie's rank);
+//   - the gap is the cut less the largest score not kept (__fsub_rn); cut_out holds the cut.
+extern "C" __global__ void k_qsa_select(const float *sc, const int *cg_rows, int gb, int G, unsigned char *keep,
+                                        float *cut_out, float *gap_out, int *masked, int *fault) {
+    __shared__ unsigned hist[256];
+    __shared__ int warp_sums[32];
+    __shared__ unsigned sh_prefix, sh_k, sh_bad, sh_drop;
+    __shared__ int sh_above, sh_base;
+    const int row = blockIdx.x, tid = threadIdx.x, nt = blockDim.x, nw = nt >> 5;
+    const int cg = cg_rows[row];
+    const float *s = sc + (size_t)row * (size_t)G;
+    unsigned char *kp = keep + (size_t)row * (size_t)G;
+    if (cg <= gb) {   // the same for the whole block
+        if (tid == 0) { masked[row] = 0; fault[row] = 0; }
+        return;
+    }
+    if (tid == 0) { sh_bad = 0u; sh_prefix = 0u; sh_k = (unsigned)gb; sh_above = 0; sh_drop = 0u; sh_base = 0; }
+    __syncthreads();
+    for (int g = tid; g < cg; g += nt) {
+        unsigned u = __float_as_uint(s[g]);
+        if ((u & 0x80000000u) || (u & 0x7fffffffu) > 0x7f800000u) atomicOr(&sh_bad, 1u);
+    }
+    __syncthreads();
+    if (sh_bad) {
+        if (tid == 0) { masked[row] = 1; fault[row] = 1; }
+        return;
+    }
+    unsigned mask = 0u;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = tid; i < 256; i += nt) hist[i] = 0u;
+        __syncthreads();
+        const unsigned prefix = sh_prefix;
+        for (int g = tid; g < cg; g += nt) {
+            unsigned u = __float_as_uint(s[g]);
+            if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            unsigned k = sh_k;
+            int b = 255;
+            for (; b > 0; b--) {
+                if (hist[b] >= k) break;
+                k -= hist[b];
+            }
+            sh_k = k;
+            sh_prefix = prefix | ((unsigned)b << shift);
+        }
+        __syncthreads();
+        mask |= 255u << shift;
+    }
+    const float cut = __uint_as_float(sh_prefix);
+    int above = 0;
+    for (int g = tid; g < cg; g += nt) above += s[g] > cut;
+    atomicAdd(&sh_above, above);
+    __syncthreads();
+    const int at_cut = gb - sh_above;
+    for (int base = 0; base < cg; base += nt) {
+        const int g = base + tid;
+        const float v = g < cg ? s[g] : 0.0f;
+        const int tie = g < cg && v == cut;
+        int x = tie;   // inclusive scan within the warp
+        for (int o = 1; o < 32; o <<= 1) {
+            int y = __shfl_up_sync(0xffffffffu, x, o);
+            if ((tid & 31) >= o) x += y;
+        }
+        if ((tid & 31) == 31) warp_sums[tid >> 5] = x;
+        __syncthreads();
+        if (tid < 32) {   // inclusive scan over the warps' totals
+            int w = tid < nw ? warp_sums[tid] : 0;
+            for (int o = 1; o < 32; o <<= 1) {
+                int y = __shfl_up_sync(0xffffffffu, w, o);
+                if (tid >= o) w += y;
+            }
+            if (tid < nw) warp_sums[tid] = w;
+        }
+        __syncthreads();
+        const int rank = sh_base + (tid >> 5 ? warp_sums[(tid >> 5) - 1] : 0) + x - tie;   // ties before this one
+        if (g < cg) {
+            const int kept = v > cut || (tie && rank < at_cut);
+            kp[g] = (unsigned char)kept;
+            if (!kept) atomicMax(&sh_drop, __float_as_uint(v));
+        }
+        __syncthreads();
+        if (tid == 0) sh_base += warp_sums[nw - 1];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        cut_out[row] = cut;
+        gap_out[row] = __fsub_rn(cut, __uint_as_float(sh_drop));
+        masked[row] = 1;
+        fault[row] = 0;
+    }
+}

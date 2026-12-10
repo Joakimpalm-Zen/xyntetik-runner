@@ -383,6 +383,8 @@
 #define KPARAMS_k_q8x_iq3_s_x8          6
 #define KPARAMS_k_qknorm                5
 #define KPARAMS_k_qknorm_full           5
+#define KPARAMS_k_qsa_score             8
+#define KPARAMS_k_qsa_select            9
 #define KPARAMS_k_quant_i8              7
 #define KPARAMS_k_quant_q8x             6
 #define KPARAMS_k_relu2                 2

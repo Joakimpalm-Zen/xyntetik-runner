@@ -1245,6 +1245,22 @@ $(TEST_CUDA_QKNORM_FULL): tests/test_cuda_qknorm_full.c src/kernels_ptx.h src/ke
 test-cuda-qknorm-full: $(TEST_CUDA_QKNORM_FULL)
 	./$(TEST_CUDA_QKNORM_FULL)
 
+# G1a (R22.11 PR 3c): Qwen4's indexer kernels, k_qsa_score and k_qsa_select, bit for bit against the strict CPU
+# function (qsa_score.o) on identical inputs: generated rows (the admitted geometry, ties at the cut, ties across
+# the selection's scan blocks, the zero plateau, a tail, 8,304 groups, injected faults) and the toy's own traced
+# queries and group keys, which must first give the forward's own traced selection. Standalone driver-API test, as
+# test-cuda-qknorm-full: builds without a CUDA toolkit and skips without a driver.
+TEST_CUDA_QSA = $(TEST_BATCH:test-batch%=test-cuda-qsa%)
+$(TEST_CUDA_QSA): tests/test_cuda_qsa.c src/kernels_ptx.h src/kernels_params.h src/qsa_score.h $(QSA_SCORE_OBJ)
+	$(CC) $(CFLAGS) -I src tests/test_cuda_qsa.c $(QSA_SCORE_OBJ) -o $@ $(LDFLAGS) -lm
+test-cuda-qwen4: runner $(TEST_CUDA_QSA)
+	@rm -rf .build/qsa-trace && mkdir -p .build/qsa-trace
+	QWEN4EXP_TEST_FUSED=1 QWEN4EXP_TEST_TOPK=8 $(PYTHON) scripts/make-test-qwen4exp.py .build/qsa-trace/q4.gguf > /dev/null
+	CUDA_VISIBLE_DEVICES= RUNNER_ALLOW_UNVERIFIED_QWEN4=1 RUNNER_QSA_TRACE=.build/qsa-trace/t ./$(RUNNER_EXE) \
+	  -m .build/qsa-trace/q4.gguf --score --gpu off -c 256 \
+	  -p "hello world one two three four five six seven eight nine ten hello world one two three four five six seven eight nine ten" > /dev/null
+	./$(TEST_CUDA_QSA) --trace .build/qsa-trace/t --heads 2 --dim 8 --ratio 4 --budget 2 --layers 3
+
 # S2 (R18.12.2): lazy host KV copy-back on CUDA prefill (dirty span tracking,
 # ASan poisoning net, per-slot isolation/eviction/prefix-restore, sync failure
 # handling, and named scope guards); skips cleanly when no CUDA device is present
@@ -5554,7 +5570,7 @@ test-anchors: runner test.gguf $(TEST_LORA_GRAD) $(DIFFTOK)
 	    --allow-skip 'this OS refuses a deliberate self-connect' .build/ci/anchors.xml
 
 .PHONY: test-anchors
-.PHONY: test-gpu-stub test-cuda-nvfp4 test-cuda-hybrids test-cuda-olmo2 test-cuda-qknorm-full test-cuda-kv-lazy test-cuda-kv-lazy-asan test-cuda-qwen4exp test-cuda-qwen35moe test-ts-client test-cuda-gated test-cuda-batch-identity test-cuda-spec-identity test-cuda-longrope test-cuda-batch-columns test-cuda-batch-q35
+.PHONY: test-gpu-stub test-cuda-nvfp4 test-cuda-hybrids test-cuda-olmo2 test-cuda-qknorm-full test-cuda-qwen4 test-cuda-kv-lazy test-cuda-kv-lazy-asan test-cuda-qwen4exp test-cuda-qwen35moe test-ts-client test-cuda-gated test-cuda-batch-identity test-cuda-spec-identity test-cuda-longrope test-cuda-batch-columns test-cuda-batch-q35
 .PHONY: test-gates test-gates-core test-gates-batch test-python
 .PHONY: test-deepseek2 test-metal-kv-fp4 test-metal-olmo2 FORCE makefile-noop test-python-deps test-makefile-sane test-cuda-iquants test-tc-overflow fixture-scale-note clean debug ptx test test-bare-invocation test-help-interface test-shader-embed test-metal-shader-gate test-apertus test-moe test-prune-experts test-metal-fallback test-metal-prefill test-metal-kquant test-metal-decode-only test-metal-split test-metal-bind-failure test-metal-kv-q8 test-metal-moe test-metal-gptoss-moe test-metal-gemma4-moe test-metal-gemma4-hetero test-metal-bigmodel test-metal-bigmodel-multibuf test-metal-moe-mm test-metal-fuse test-metal-gelu-overflow test-metal-eseries test-metal-swa smoke release-check test-truncation fuzz fuzz-build fuzz-run test-shared-asan test-shared-noid test-split-guard test-swap-race
 
