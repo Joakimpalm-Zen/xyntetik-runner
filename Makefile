@@ -2441,6 +2441,11 @@ test-gpu-stub: $(CPU_STUB_SRC) $(HDR)
 test.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-model.py test.gguf
 
+# R6.161.9: the gemma4 heterogeneous fixture tests/test_hostile_geometry.py names, as a file target (a Metal gate
+# writes it inline too, and no other target did on Linux or Windows)
+test-g4h.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --gemma4-hetero test-g4h.gguf
+
 # tiny qwen35 recurrent (SSM) fixture — 3 recurrent + 1 attention layer — for
 # the recurrent-state cache-seam gate (make-test-model.py cannot emit an SSM arch)
 test-ornith.gguf: scripts/make-test-ornith.py $(GGUF_FIXTURE_LIB)
@@ -5132,11 +5137,30 @@ ROOT_PYTEST_EXCLUDE = \
     tests/test_moe.py \
     tests/test_prune_experts.py \
     tests/test_weight_io_bench.py
-test-python: test-python-deps runner runner-turn-guard test.gguf $(TMPL_CONF_RENDER) $(DIFFTOK) $(TEST_TC_TOL) $(TEST_QSA_SCORE) $(TEST_GPU_ID) $(TEST_LORA_GRAD) $(RUNNER_NO_MANIFEST) \
-             test.gguf test-lora.full.gguf test-moe-train.moe4-train.gguf test-es.gguf
+# R6.161.9: what the root pytest covers must not depend on what an earlier target left in the tree. test-python builds
+# every fixture a root test opens from the tree root by name (ROOT_PYTEST_FIXTURES: test_canon_gaps, test_prefix_scored,
+# test_train, test_train_replay, test_merge, test_moe_lora and test_hostile_geometry's sanitizer list; test-lora.full.gguf
+# and test-moe-train.moe4-train.gguf also write the test-lora.* and test-moe-train.* files those tests read), and every
+# fixture tests/test_fit_matches_load.py declares (FIT_FIXTURE_TARGETS, those with a target of their own; the rest are
+# the test-moe-fixture.* run below and the files the targets above write beside theirs). A root test that skips because
+# its fixture was "not generated" fails the run (check-junit.py at the end).
+ROOT_PYTEST_FIXTURES = test.gguf test-q8.gguf test-q4k.gguf test-bf16.gguf test-es.gguf test-g4h.gguf test-lora.full.gguf \
+                       test-moe-train.moe4-train.gguf
+FIT_FIXTURE_TARGETS = test-apertus-train.gguf test-apertus-wide.gguf test-clef.gguf test-es-mlock.gguf test-es8.gguf \
+                      test-g4v.gguf test-gemma3-26.gguf test-gemma3-62.gguf test-gemma3.gguf test-gemma4.gguf \
+                      test-granite.gguf test-iq4nl-prefill.gguf test-lfm2-moe.gguf test-lfm2.gguf \
+                      test-moe-train.moe4-train-nonorm.gguf test-muse.gguf test-mxfp4-prefill.gguf test-nope.gguf \
+                      test-nvfp4-prefill.gguf test-oddff-f16.gguf test-oddff.gguf test-olmo2-plain.gguf test-olmo2.gguf \
+                      test-ornith-draft.gguf test-ornith.gguf test-phi3-longrope.gguf test-prope-neox.gguf test-prope.gguf \
+                      test-q3k-prefill.gguf test-q40.gguf test-q4e-splitk-1024.gguf test-q4e-splitk-lr512.gguf \
+                      test-q4e-splitk.gguf test-q50-prefill.gguf test-q51-prefill.gguf test-q5k.gguf test-q6k.gguf \
+                      test-qk.gguf test-qwen4exp.gguf test-rope-local.gguf test-yarn.gguf
+test-python: test-python-deps runner runner-turn-guard $(TMPL_CONF_RENDER) $(DIFFTOK) $(TEST_TC_TOL) $(TEST_QSA_SCORE) $(TEST_GPU_ID) $(TEST_LORA_GRAD) $(RUNNER_NO_MANIFEST) \
+             $(ROOT_PYTEST_FIXTURES) $(FIT_FIXTURE_TARGETS)
 	@[ -f test-moe-fixture.moe4.gguf ] || $(PYTHON) scripts/make-test-moe.py test-moe-fixture > /dev/null
 	PYTHONPATH=python/src $(PYTHON) -m pytest python/tests/
 	RUNNER_REQUIRE_TURN_GUARD=1 $(ROOT_PYTEST_ENV) $(PYTHON) scripts/ci-run.py --timeout $(ROOT_PYTEST_TIMEOUT) root-pytest -- $(PYTHON) -m pytest $(PYTEST_XDIST) $(ROOT_PYTEST_ARGS) --durations=25 -ra --junitxml=.build/ci/root.xml -q $(ROOT_PYTEST_TESTS)
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/root.xml
 
 # The python half again, against the ASan+UBSan build (R6.68.21): `make
 # debug`, copied over ./runner for the run (RUNNER_COPY_FROM, so the
