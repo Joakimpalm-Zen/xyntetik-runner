@@ -1350,6 +1350,46 @@ class PmathOneCopyContract(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("unfolded Cody-Waite reductions", r.stdout)
 
+    @staticmethod
+    def _fake_objdump(td, name, text, rc=0):
+        """A stand-in disassembler that prints `text` and exits `rc`: a Python script run by this
+        interpreter, so it runs on Windows as on Linux and macOS (a #!/bin/sh file does not)."""
+        out = pathlib.Path(td) / (name + ".txt")
+        out.write_text(text)
+        fake = pathlib.Path(td) / (name + ".py")
+        fake.write_text("import sys\nsys.stdout.write(open(%r).read())\nsys.exit(%d)\n" % (str(out), rc))
+        return [sys.executable, str(fake)]
+
+    def test_a_blind_disassembler_is_an_error_not_an_empty_result(self):
+        """The object decides whether its disassembly is needed: an AArch64 object (here a bare Mach-O
+        arm64 header and an ELF aarch64 one, no toolchain needed) whose disassembler exits non-zero,
+        prints nothing or is not on PATH FAILS the constant search with a line naming the object,
+        where an empty set would have read as "no constant built here" (R6.164.1). An x86-64 object
+        is read by its bytes alone and needs no disassembler."""
+        mod = self._checker()
+        with tempfile.TemporaryDirectory() as td:
+            macho = pathlib.Path(td) / "arm64-macho.o"
+            macho.write_bytes(b"\xcf\xfa\xed\xfe" + (0x0100000C).to_bytes(4, "little") + bytes(56))
+            elf = pathlib.Path(td) / "aarch64-elf.o"
+            elf.write_bytes(b"\x7fELF\x02\x01\x01" + bytes(11) + (183).to_bytes(2, "little") + bytes(44))
+            cases = {
+                "exits 1": self._fake_objdump(td, "fails", "", rc=1),
+                "prints nothing": self._fake_objdump(td, "silent", ""),
+                "not on PATH": [str(pathlib.Path(td) / "no-such-objdump")],
+            }
+            for obj in (macho, elf):
+                self.assertEqual(mod.object_machine(obj), "aarch64", obj.name)
+                for what, cmd in cases.items():
+                    consts, how, err = mod.read_constants(obj, cmd)
+                    self.assertEqual((consts, how), (set(), "disassembly"), what)
+                    self.assertTrue(err and str(obj) in err and "could not read" in err, f"{obj.name}, {what}: {err}")
+            x86 = pathlib.Path(td) / "x86-64-macho.o"
+            x86.write_bytes(b"\xcf\xfa\xed\xfe" + (0x01000007).to_bytes(4, "little") + bytes(56))
+            self.assertEqual(mod.read_constants(x86, cases["not on PATH"]), (set(), "bytes", None))
+            other = pathlib.Path(td) / "unknown.o"
+            other.write_bytes(bytes(64))
+            self.assertIn("no machine this check knows", mod.read_constants(other, cases["exits 1"])[2])
+
     def test_aarch64_immediates_are_read_as_the_doubles_they_build(self):
         """The constant search reads a register's MOVZ/MOVN/MOVK run back into its 64-bit value, in both
         disassemblers' spelling, on any host (the disassembly is canned, so an x86-64 CI job checks the
@@ -1378,11 +1418,8 @@ class PmathOneCopyContract(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as td:
             seen = []
-            for text in (llvm, gnu):
-                fake = pathlib.Path(td) / "objdump"
-                fake.write_text("#!/bin/sh\ncat <<'EOF'\n" + text + "EOF\n")
-                fake.chmod(0o755)
-                values, err = mod.immediate_doubles([str(fake)], fake)
+            for i, text in enumerate((llvm, gnu)):
+                values, err = mod.immediate_doubles(self._fake_objdump(td, "d%d" % i, text), pathlib.Path(td) / "x.o")
                 self.assertIsNone(err)
                 seen.append(values)
         llvm_values, gnu_values = seen
