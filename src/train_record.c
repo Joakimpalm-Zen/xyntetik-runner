@@ -490,6 +490,102 @@ static jv *read_bounded_record(const char *path, bool nofollow, char *err, size_
     return rec;
 }
 
+// R6.161.8: the form of the record's hashes and build fields is checked once, when the record is read and before
+// anything branches on its determinism class, in every build. Until then the T3 branch read the build's flavor,
+// commit and dirty but never binary_sha256, so a T3 build replayed a record whose binary_sha256 was not a hash and
+// printed VERIFIED, while a default build refused it. Which class reads a field for EQUALITY is unchanged:
+// binary_sha256 is this binary's own for cpu-same-binary; flavor, commit and dirty name a clean T3 build of this
+// commit for cpu-t3-exact. math, compiler, os and arch are read by neither class (math only for the cause line
+// beside a verdict), and are held to the form the writer gives them.
+
+// A hash field is a key named sha256 or ending in _sha256, at any depth (an input's own record nests one), and the
+// checkpoint chain's h0 and head.
+static bool record_hash_key(const char *parent, const char *k) {
+    size_t n = strlen(k);
+    if (!strcmp(k, "sha256") || (n > 7 && !strcmp(k + n - 7, "_sha256"))) return true;
+    return !strcmp(parent, "checkpoint_chain") && (!strcmp(k, "h0") || !strcmp(k, "head"));
+}
+
+// Every hash field the record carries is 64 hex digits; the refusal names it by its path (evals[0].rows.sha256).
+static bool replay_hash_forms(jv *v, char *path, size_t len, size_t cap, int depth, int *rc) {
+    if (depth > 16) return !replay_fail(rc, path, "fields nested 16 deep or less", "deeper");
+    bool obj = v && v->type == J_OBJ;
+    if (!obj && !(v && v->type == J_ARR)) return true;
+    for (int i = 0; i < v->n; i++) {
+        int w = obj ? snprintf(path + len, cap - len, "%s%s", len ? "." : "", v->keys[i])
+                    : snprintf(path + len, cap - len, "[%d]", i);
+        if (w < 0 || (size_t)w >= cap - len) {
+            path[len] = '\0';
+            return !replay_fail(rc, len ? path : "record", "field names of 255 bytes or less", "longer");
+        }
+        jv *it = v->items[i];
+        if (obj) {
+            char parent[64];
+            snprintf(parent, sizeof parent, "%.*s", (int)len, path);
+            if (record_hash_key(parent, v->keys[i]) && !envelope_is_sha256_hex(jv_str(it, NULL)))
+                return !replay_fail(rc, path, "64-hex sha256",
+                                    it && it->type == J_STR ? it->str : it && it->type == J_NULL ? "null" : "not a string");
+        }
+        if (!replay_hash_forms(it, path, len + (size_t)w, cap, depth + 1, rc)) return false;
+        path[len] = '\0';
+    }
+    return true;
+}
+
+static bool record_one_of(const char *s, const char *const *set) {
+    for (; s && *set; set++)
+        if (!strcmp(s, *set)) return true;
+    return false;
+}
+
+static bool record_hex_len(const char *s, size_t n) {
+    size_t i = 0;
+    for (; s && s[i]; i++)
+        if (hex_digit_value((unsigned char)s[i]) < 0) return false;
+    return s && i == n;
+}
+
+// The build block's fields, each to the form the writer gives it. binary_sha256 is always written, so it must be
+// present (its hex form is the walker's); the others are checked when the record carries them.
+static bool replay_build_forms(jv *bld, int *rc) {
+    if (!bld || bld->type != J_OBJ) return !replay_fail(rc, "build", "build object", "invalid");
+    if (!jv_get(bld, "binary_sha256"))
+        return !replay_fail(rc, "build.binary_sha256", "64-hex sha256", "missing");
+    static const char *const flavors[] = {"default", "t3", NULL};
+    static const char *const maths[] = {"portable", "libc", NULL};
+    static const char *const oses[] = {"linux", "macos", "windows", NULL};
+    static const char *const arches[] = {"x86_64", "arm64", "riscv64", "other", NULL};
+    static const struct { const char *field, *key, *want; const char *const *set; } words[] = {
+        {"build.flavor", "flavor", "default or t3", flavors},
+        {"build.math", "math", "portable or libc", maths},
+        {"build.os", "os", "linux, macos or windows", oses},
+        {"build.arch", "arch", "x86_64, arm64, riscv64 or other", arches},
+    };
+    for (size_t i = 0; i < sizeof words / sizeof words[0]; i++) {
+        jv *x = jv_get(bld, words[i].key);
+        if (x && !record_one_of(jv_str(x, NULL), words[i].set))
+            return !replay_fail(rc, words[i].field, words[i].want, x->type == J_STR ? x->str : "not a string");
+    }
+    jv *cc = jv_get(bld, "compiler");
+    if (cc) {
+        const char *s = jv_str(cc, NULL);
+        size_t n = s ? strlen(s) : 0;
+        bool ok = n >= 1 && n <= 256;
+        for (size_t i = 0; ok && i < n; i++) ok = s[i] >= 0x20 && s[i] <= 0x7e;
+        if (!ok) return !replay_fail(rc, "build.compiler", "1 to 256 printable ASCII bytes", s ? s : "not a string");
+    }
+    jv *cm = jv_get(bld, "commit");
+    bool commit_null = !cm || cm->type == J_NULL;
+    if (!commit_null && !record_hex_len(jv_str(cm, NULL), 40) && !record_hex_len(jv_str(cm, NULL), 64))
+        return !replay_fail(rc, "build.commit", "a 40- or 64-hex commit, or null",
+                            cm->type == J_STR ? cm->str : "not a string");
+    jv *dy = jv_get(bld, "dirty");
+    if (dy && dy->type != J_BOOL && !(dy->type == J_NULL && commit_null))
+        return !replay_fail(rc, "build.dirty", "true or false (null only beside a null commit)",
+                            dy->type == J_NULL ? "null" : "not a bool");
+    return true;
+}
+
 static bool replay_check_compat(const train_record_host *host, const train_record_opts *o,
                                 jv *rec, const char *rec_buf, size_t rec_len,
                                 bool *want_t3_exact, int *rc) {
@@ -503,6 +599,10 @@ static bool replay_check_compat(const train_record_host *host, const train_recor
     if (sig == 2) return !replay_fail(rc, "signature", "valid signature", "bad, malformed or untrusted");
     if (sig == 1 && o->trust_key)
         return !replay_fail(rc, "signature", "signed record (--trust-key)", "unsigned");
+    // R6.161.8: the forms, in every build and for both classes, before the class decides anything
+    char path[256] = "";
+    if (!replay_build_forms(jv_get(rec, "build"), rc) || !replay_hash_forms(rec, path, 0, sizeof path, 0, rc))
+        return false;
     const char *det = jv_str(jv_get(rec, "determinism"), "");
     jv *products = jv_get(rec, "products");
     if ((products && strcmp(jv_str(jv_get(products, "device"), ""), "cpu") != 0)
@@ -546,9 +646,8 @@ static bool replay_check_compat(const train_record_host *host, const train_recor
         char cur_sha[65] = "";
         bool xok = exe && envelope_file_sha256(exe, cur_sha);
         free(exe);
+        // its form was checked before the class branch (replay_build_forms, replay_hash_forms)
         const char *want_sha = jv_str(jv_get(bld, "binary_sha256"), "");
-        if (!envelope_is_sha256_hex(want_sha))
-            return !replay_fail(rc, "build.binary_sha256", "64-hex sha256", want_sha);
         if (!xok || strcmp(cur_sha, want_sha) != 0)
             return !replay_fail(rc, "build.binary_sha256", want_sha, xok ? cur_sha : "unreadable");
     }

@@ -1,4 +1,5 @@
 """Build/gate contracts that must not silently turn a red run green."""
+import ast
 import os
 import re
 import pathlib
@@ -10,6 +11,8 @@ import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+from _nested_make import nested_make_env  # noqa: E402
 
 # The classes below read the Makefile through `make` itself. A Windows shell
 # outside MSYS2 (plain Git Bash, cmd) has no make on PATH, where these used to
@@ -22,12 +25,8 @@ needs_make = unittest.skipUnless(
 @needs_make
 class WarningPolicy(unittest.TestCase):
     def environment(self, mode):
-        env = {k: v for k, v in os.environ.items()
-               if k not in {"CI", "STRICT", "MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES",
-                            "GNUMAKEFLAGS"}}
-        if mode == "ci":
-            env["CI"] = "true"
-        return env
+        # R6.161.8: tests/_nested_make.py's environment (no make flags, no build configuration), CI on top in ci mode
+        return nested_make_env(**({"CI": "true"} if mode == "ci" else {}))
 
     def probe(self, command, mode):
         compiler = next((c for c in ("cc", "gcc", "clang") if shutil.which(c)), None)
@@ -96,7 +95,7 @@ class WarningPolicy(unittest.TestCase):
 @needs_make
 class SanitizerBuild(unittest.TestCase):
     def test_debug_instruments_transformations_and_aborts_on_ub(self):
-        p = subprocess.run(["make", "-Bn", "debug"], cwd=ROOT,
+        p = subprocess.run(["make", "-Bn", "debug"], cwd=ROOT, env=nested_make_env(),
                            capture_output=True, text=True, check=True)
         line = next(x for x in p.stdout.replace("\\\n", " ").splitlines() if " -o runner-debug " in x)
         self.assertIn("-fno-sanitize-recover=undefined", line)
@@ -558,6 +557,176 @@ class DeviceHarnessPins(unittest.TestCase):
                          "a second runtime release site must go through gpu_runtime_failure")
 
 
+class NestedMakeEnvironment(unittest.TestCase):
+    """R6.161.8: a make a test runs takes its environment from tests/_nested_make.py. `make T3=1 test-python` handed
+    T3=1 to every make a test started (in MAKEFLAGS, and as an environment variable, since make exports a variable
+    given on its command line), and a test whose environment kept either planned or built the T3 configuration where
+    it meant another: the t3 job's whole root pytest failed on PlatformDetection's Windows build with
+    PORTABLE_MATH=0."""
+
+    CALLS = {"run", "call", "check_call", "check_output", "Popen"}
+
+    @staticmethod
+    def _runs_make(call, values):
+        """A command whose first word is make: a list literal, its left side when lists are added, or a name
+        assigned one of those in the same scope."""
+        cmd = call.args[0] if call.args else None
+        for _ in range(8):
+            if isinstance(cmd, ast.Name) and cmd.id in values:
+                cmd = values[cmd.id]
+            elif isinstance(cmd, ast.BinOp):
+                cmd = cmd.left
+            else:
+                break
+        if not isinstance(cmd, (ast.List, ast.Tuple)) or not cmd.elts:
+            return False
+        head = cmd.elts[0]
+        if isinstance(head, ast.Constant) and isinstance(head.value, str):
+            return os.path.basename(head.value) in ("make", "gmake", "make.exe")
+        name = head.id if isinstance(head, ast.Name) else head.attr if isinstance(head, ast.Attribute) else ""
+        return "make" in name.lower()
+
+    @staticmethod
+    def _string_runs_make(node, values):
+        """A shell command string (a literal, an f-string or a sum of strings, or a name assigned one) that runs make:
+        make or gmake as a word at the start or after ; & | ( or a space."""
+        for _ in range(8):
+            if isinstance(node, ast.Name) and node.id in values:
+                node = values[node.id]
+            else:
+                break
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            text = node.value
+        elif isinstance(node, (ast.JoinedStr, ast.BinOp)):
+            text = ast.unparse(node)
+        else:
+            return False
+        return re.search(r"(^|[;&|(\s'\"])g?make(\s|$)", text.strip()) is not None
+
+    def offenders(self, root):
+        """Every call under root that runs make with an environment not from nested_make_env(): a subprocess call
+        (a list command, or a string with shell=True) with no env=, or one that is neither a call of it, a name
+        assigned from one in the same function, nor a call of a function in the same file that returns one; and every
+        os.system or os.popen that runs make, which cannot be given an environment at all."""
+        found = set()
+        for path in sorted(root.rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            funcs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            exempt = [(f.lineno, f.end_lineno) for f in funcs if f.name == "raw_make_live_control"
+                      and path.name == "test_ci_contracts.py"]
+            helpers = {f.name for f in funcs if any(isinstance(r, ast.Return) and r.value is not None
+                                                    and "nested_make_env(" in ast.unparse(r.value)
+                                                    for r in ast.walk(f))}
+            for scope in [tree, *funcs]:
+                named = {t.id for a in ast.walk(scope) if isinstance(a, ast.Assign)
+                         and "nested_make_env(" in ast.unparse(a.value) for t in a.targets if isinstance(t, ast.Name)}
+                values = {t.id: a.value for a in ast.walk(scope) if isinstance(a, ast.Assign)
+                          for t in a.targets if isinstance(t, ast.Name)}
+                for call in (n for n in ast.walk(scope) if isinstance(n, ast.Call)):
+                    f = call.func
+                    mod = f.value.id if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) else None
+                    if mod == "os" and f.attr in ("system", "popen") and call.args \
+                            and self._string_runs_make(call.args[0], values):
+                        found.add(f"{path.relative_to(root.parent).as_posix()}:{call.lineno}")
+                        continue
+                    is_sub = mod == "subprocess" and f.attr in self.CALLS
+                    runs = is_sub and call.args and (self._runs_make(call, values)
+                                                     or self._string_runs_make(call.args[0], values))
+                    if not runs:
+                        continue
+                    if any(a <= call.lineno <= b for a, b in exempt):
+                        continue
+                    env = next((k.value for k in call.keywords if k.arg == "env"), None)
+                    ok = env is not None and (
+                        "nested_make_env(" in ast.unparse(env)
+                        or (isinstance(env, ast.Name) and env.id in named)
+                        or (isinstance(env, ast.Call) and (getattr(env.func, "attr", None) in helpers
+                                                           or getattr(env.func, "id", None) in helpers)))
+                    if not ok:
+                        found.add(f"{path.relative_to(root.parent).as_posix()}:{call.lineno}")
+        return sorted(found)
+
+    @staticmethod
+    def raw_make_live_control(env):
+        """The one make a test runs with a raw environment, on purpose: the live control that shows the leak. The
+        check passes over this function by name and nothing else."""
+        return subprocess.run(["make", "-Bn", "--no-print-directory", "runner"], cwd=ROOT, env=env,
+                              capture_output=True, text=True)
+
+    def test_every_make_a_test_runs_takes_the_nested_make_environment(self):
+        self.assertEqual(self.offenders(ROOT / "tests"), [])
+
+    def test_the_check_sees_a_raw_environment(self):
+        """The live control: the shapes it must refuse (the ones today's tests had: env omitted, os.environ minus one
+        name; and the string forms, shell=True, os.system and os.popen, which no test uses today) and the ones it must
+        accept, a make-test script and cmake included."""
+        with tempfile.TemporaryDirectory() as td:
+            t = pathlib.Path(td) / "tests"
+            t.mkdir()
+            shapes = [
+                "import os, subprocess",
+                "from _nested_make import nested_make_env",
+                "def omitted():",
+                "    subprocess.run(['make', '-n'])  # refused",
+                "def minus_os():",
+                "    env = {k: v for k, v in os.environ.items() if k != 'OS'}",
+                "    subprocess.run(['make', '-Bn', 'runner'], env=env)  # refused",
+                "def variable(make_cmd):",
+                "    subprocess.run([make_cmd, '-n'], env=os.environ)  # refused",
+                "def added(mode):",
+                "    subprocess.run(['make', '-s'] + (['STRICT=1'] if mode else []), env=dict(os.environ))  # refused",
+                "def held():",
+                "    cmd = ['make', '-n']",
+                "    subprocess.run(cmd)  # refused",
+                "def shell_string():",
+                "    subprocess.run('make -n runner', shell=True)  # refused",
+                "def shell_fstring(t):",
+                "    subprocess.check_output(f'cd {t} && make -s', shell=True, env=os.environ)  # refused",
+                "def system():",
+                "    os.system('make -Bn runner')  # refused",
+                "def popen():",
+                "    os.popen('gmake -n').read()  # refused",
+                "def direct():",
+                "    subprocess.run(['make', '-n'], env=nested_make_env())",
+                "def assigned():",
+                "    env = nested_make_env(CI='true')",
+                "    env['PATH'] = '/x'",
+                "    subprocess.run(['make', '-n'], env=env)",
+                "def helper():",
+                "    return nested_make_env(drop=('OS',))",
+                "def through_helper():",
+                "    subprocess.run(['make', '-n'], env=helper())",
+                "def shell_ok():",
+                "    subprocess.run('make -n', shell=True, env=nested_make_env())",
+                "def not_make():",
+                "    subprocess.run(['cc', '--version'])",
+                "    subprocess.run('python3 scripts/make-test-model.py x.gguf', shell=True)",
+                "    os.system('cmake --version')",
+            ]
+            (t / "test_shapes.py").write_text("\n".join(shapes) + "\n", encoding="utf-8")
+            want = sorted(f"tests/test_shapes.py:{i}" for i, line in enumerate(shapes, 1) if line.endswith("# refused"))
+            self.assertEqual(len(want), 9)
+            self.assertEqual(self.offenders(t), want)
+
+    @unittest.skipIf(os.name == "nt", "the Windows job's make plans the Windows build; the leak is the same")
+    def test_a_leaked_configuration_does_not_reach_a_nested_make(self):
+        """What make T3=1 hands a recipe (T3=1 exported, and in MAKEFLAGS) plans a T3 build in a nested make that
+        keeps it, and the default build through nested_make_env()."""
+        leaked = {**os.environ, "T3": "1", "MAKEFLAGS": " -- T3=1", "MAKEOVERRIDES": "${-*-command-variables-*-}",
+                  "MAKELEVEL": "1"}
+
+        def model_line(p):
+            self.assertEqual(p.returncode, 0, p.stderr[-800:])
+            return next(x for x in p.stdout.replace("\\\n", " ").splitlines() if " -c src/model.c " in x).split()
+        self.assertIn("-DRUNNER_T3_BUILD", model_line(self.raw_make_live_control(leaked)))
+        self.assertNotIn("-DRUNNER_T3_BUILD", model_line(subprocess.run(
+            ["make", "-Bn", "--no-print-directory", "runner"], cwd=ROOT, env=nested_make_env(leaked),
+            capture_output=True, text=True)))
+        self.assertNotIn("T3", nested_make_env(leaked))
+        self.assertNotIn("MAKEFLAGS", nested_make_env(leaked))
+        self.assertEqual(nested_make_env(leaked, CI="true")["CI"], "true")
+
+
 class HostedT3Skips(unittest.TestCase):
     """The t3 job runs its test files with --no-skips on hosted runners, which
     have no CUDA device, so every case there that skips for want of one must
@@ -595,6 +764,14 @@ class HostedT3Skips(unittest.TestCase):
                      "tests/test_train_replay.py"):
             self.assertIn(path, wf)
         self.assertIn("check-junit.py --no-skips .build/ci/t3.xml", wf)
+
+    def test_t3_runs_the_whole_root_pytest(self):
+        """R6.161.8: the t3 job runs the whole root pytest in its own T3 build, so a T3-only failure in any file is
+        seen on a pull request: tests/test_hostile_records.py's non-hex binary_sha256 case failed on T3 builds only,
+        and no file the job ran held it."""
+        wf = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        job = wf.split("\n  t3:\n", 1)[1].split("\n  # ", 1)[0]
+        self.assertIn("make T3=1 test-python PYTHON=.venv/bin/python PYTEST_WORKERS=auto", job)
 
 
 # The bash on PATH, which is the one the scheduled task runs the nightly
@@ -987,7 +1164,7 @@ class NoLlamaCppInGates(unittest.TestCase):
 
     def test_gate_targets_never_invoke_llama_cpp(self):
         p = subprocess.run(["make", "-n", "--no-print-directory", *self.GATE_TARGETS],
-                           cwd=ROOT, capture_output=True, text=True, check=True)
+                           cwd=ROOT, env=nested_make_env(), capture_output=True, text=True, check=True)
         for token in (*self.FORBIDDEN, "not exercised"):
             self.assertNotIn(token, p.stdout)
 
@@ -1020,7 +1197,8 @@ class PlatformDetection(unittest.TestCase):
                       "Windows_NT")
 
     def make_n(self, target, uname=None, args=()):
-        env = {k: v for k, v in os.environ.items() if k.upper() != "OS"}
+        # R6.161.8: no make flags and no build configuration from the caller, and no OS: the stubbed uname is the platform
+        env = nested_make_env(drop=("OS",))
         with tempfile.TemporaryDirectory() as td:
             if uname is not None:
                 stub = pathlib.Path(td) / "uname"
@@ -1095,7 +1273,7 @@ class PlatformDetection(unittest.TestCase):
         failed every Windows run. Run here with PORTABLE_MATH=1, as a Windows default is built; the plain run (the
         default build named "default") is make test's own."""
         p = subprocess.run(["make", "test-sample-nan", "PORTABLE_MATH=1", "PYTHON=" + sys.executable], cwd=ROOT,
-                           capture_output=True, text=True, timeout=900)
+                           env=nested_make_env(), capture_output=True, text=True, timeout=900)
         self.assertEqual(p.returncode, 0, (p.stdout + p.stderr)[-800:])
         self.assertIn("sample-nan: ok", p.stdout)
 
@@ -1123,7 +1301,7 @@ class PlatformDetection(unittest.TestCase):
         uname = self.WINDOWS_UNAMES[0]
         obj = next(w for x in self.make_n("runner", uname) for w in x.split()
                    if w.endswith("/win_manifest.o"))
-        env = {k: v for k, v in os.environ.items() if k.upper() != "OS"}
+        env = nested_make_env(drop=("OS",))
         with tempfile.TemporaryDirectory() as td:
             stub = pathlib.Path(td) / "uname"
             stub.write_text("#!/bin/sh\necho '%s'\n" % uname)

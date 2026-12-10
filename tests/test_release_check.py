@@ -11,6 +11,8 @@ import pytest
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+from _nested_make import nested_make_env  # noqa: E402
 
 
 def _git_checkout(root):
@@ -1299,7 +1301,7 @@ def test_release_make_puts_the_recipe_cflags_on_makes_command_line(tmp_path):
                      (ROOT / ".github/workflows/release.yml").read_text()).group(1)
     want = recipe.replace("${{ matrix.arch_flags }}", arch)
     write(tmp_path / "Makefile", 'CFLAGS += -DAPPENDED\nall:\n\t@echo "$(CFLAGS)"\n')
-    env = {**os.environ, "PATH": f"{ROOT / 'tools' / 'release-make'}{os.pathsep}{os.environ['PATH']}"}
+    env = nested_make_env(PATH=f"{ROOT / 'tools' / 'release-make'}{os.pathsep}{os.environ['PATH']}")
     env.pop("CFLAGS", None)
     out = subprocess.run(["make", "-s", "-C", str(tmp_path)], env=env, capture_output=True, text=True,
                          timeout=60)
@@ -1322,7 +1324,7 @@ def test_two_copies_of_release_make_on_path_still_reach_the_real_make(tmp_path):
     shutil.copytree(ROOT / "tools" / "release-make", other)
     write(tmp_path / "Makefile", 'all:\n\t@echo "$(CFLAGS)"\n')
     path = os.pathsep.join([str(ROOT / "tools" / "release-make"), str(other), os.environ["PATH"]])
-    env = {**os.environ, "PATH": path}
+    env = nested_make_env(PATH=path)
     env.pop("CFLAGS", None)
     out = subprocess.run(["make", "-s", "-C", str(tmp_path)], env=env, capture_output=True,
                          text=True, timeout=30)

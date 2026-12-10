@@ -1071,7 +1071,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.engine == 'true' && needs.changes.outputs.tested != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 60  # the strict build's C gates (R6.161.5) and the whole root pytest (R6.161.8) run here
     steps:
       - uses: actions/checkout@v7
       - name: build actual T3 binary and fixture
@@ -1103,6 +1103,15 @@ jobs:
             -k "not gpu_training_matches_cpu_bytes and not test_cuda_ and not train_gpu_matches_cpu_within_rounding and not train_gpu_budget_decides and not train_gpu_failed_moment_pull and not test_replay_across_the_1_24_0_boundary_is_unchanged" \
             --junitxml=.build/ci/t3.xml
           .venv/bin/python scripts/check-junit.py --no-skips .build/ci/t3.xml
+      # R6.161.8: the whole root pytest in this T3 build, with the list and
+      # deselections `make test-python` gives the other hosted suites (none: a
+      # CUDA- or Metal-only case skips itself here, so this step takes no
+      # --no-skips; the step above keeps it for its files). Before it, only
+      # those files ran in T3, and a T3-only failure in any other file went
+      # unseen until a device run: tests/test_hostile_records.py's non-hex
+      # binary_sha256 case failed on every T3 build and passed on the default.
+      - name: the whole root pytest in the T3 build
+        run: make T3=1 test-python PYTHON=.venv/bin/python PYTEST_WORKERS=auto
       - uses: actions/upload-artifact@v7
         if: always()
         with:
