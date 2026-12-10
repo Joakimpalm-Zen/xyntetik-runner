@@ -146,6 +146,12 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
                         const char *sole_tool, turnbuf *t,
                         char *err, int errcap) {
     jv *content = jv_get(msg, "content");
+    if (!strcmp(role, "assistant") &&
+        (!content || content->type == J_NULL ||
+         (content->type == J_ARR && content->n == 0))) {
+        turn_add(t, role, strdup(""));            // NULL sets t->failed
+        return true;
+    }
     if (content && content->type == J_STR) {
         char *c = strdup(content->str);           // NULL sets t->failed
         // the qwen35-family references trim every message's content (`|trim`)

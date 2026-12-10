@@ -926,3 +926,61 @@ def test_replayed_reasoning_costs_nothing(client):
             "the control failed: that much text should cost tokens, so the "
             "test above proves nothing about thinking blocks",
             plain=plain, as_text=as_text)
+
+
+@pytest.mark.parametrize("assistant_msg,label", [
+    ({"role": "assistant"}, "absent"),
+    ({"role": "assistant", "content": None}, "null"),
+    ({"role": "assistant", "content": []}, "empty-array"),
+])
+def test_empty_assistant_content_forms_match_empty_string(client, assistant_msg, label):
+    """R10.35: on /v1/messages and /v1/messages/count_tokens, an assistant
+    message with absent, null, or [] content is read as \"\" (including a client
+    that strips a thinking-only turn down to content: [])."""
+    base_msgs = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": ""},
+        {"role": "user", "content": "continue"},
+    ]
+    alt_msgs = [
+        {"role": "user", "content": "hi"},
+        assistant_msg,
+        {"role": "user", "content": "continue"},
+    ]
+    c_base = client.count_tokens({"model": "local", "messages": base_msgs},
+                                 name=f"count-empty-assistant-base-{label}").expect_status(200)
+    c_alt = client.count_tokens({"model": "local", "messages": alt_msgs},
+                                name=f"count-empty-assistant-{label}").expect_status(200)
+    if c_alt.json["input_tokens"] != c_base.json["input_tokens"]:
+        raise ProtocolError("empty assistant form counted differently from \"\"",
+                            base=c_base.json, alt=c_alt.json)
+    r_base = client.messages({"messages": base_msgs, "max_tokens": 4, "temperature": 0},
+                             name=f"messages-empty-assistant-base-{label}").expect_status(200)
+    r_alt = client.messages({"messages": alt_msgs, "max_tokens": 4, "temperature": 0},
+                            name=f"messages-empty-assistant-{label}").expect_status(200)
+    if r_alt.json["content"] != r_base.json["content"]:
+        raise ProtocolError("empty assistant form changed reply content",
+                            base=r_base.json["content"], alt=r_alt.json["content"])
+
+
+@pytest.mark.parametrize("extra,label", [
+    ({}, "absent"),
+    ({"content": None}, "null"),
+])
+def test_user_absent_or_null_content_stays_rejected(client, extra, label):
+    client.expect_400(
+        {"messages": [dict(extra, role="user")], "max_tokens": 4},
+        name=f"messages-user-empty-{label}", contains="content",
+        path="/v1/messages")
+
+
+def test_malformed_assistant_content_stays_rejected(client):
+    client.expect_400(
+        {"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": 7},
+            {"role": "user", "content": "continue"},
+        ], "max_tokens": 4},
+        name="messages-bad-assistant-content", contains="content",
+        path="/v1/messages")
+

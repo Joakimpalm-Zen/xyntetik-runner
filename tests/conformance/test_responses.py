@@ -654,3 +654,60 @@ def test_usage_and_telemetry_are_preserved(client):
     if t["prompt_cached_tokens"] != cached:
         raise ProtocolError("cached tokens disagree between usage and telemetry",
                             usage=cached, telemetry=t["prompt_cached_tokens"])
+
+
+@pytest.mark.parametrize("assistant_item,label", [
+    ({"type": "message", "role": "assistant"}, "absent"),
+    ({"type": "message", "role": "assistant", "content": None}, "null"),
+    ({"type": "message", "role": "assistant", "content": []}, "empty-array"),
+])
+def test_empty_assistant_message_content_forms_match_empty_string(client, assistant_item, label):
+    """R10.35: on /v1/responses, an assistant message item with absent, null, or
+    [] content is read as \"\"."""
+    r_base = client.responses(
+        {"input": [
+            {"type": "message", "role": "user", "content": "hi"},
+            {"type": "message", "role": "assistant", "content": ""},
+            {"type": "message", "role": "user", "content": "continue"},
+        ], "max_output_tokens": 4, "temperature": 0},
+        name=f"responses-empty-assistant-base-{label}").expect_status(200)
+    r_alt = client.responses(
+        {"input": [
+            {"type": "message", "role": "user", "content": "hi"},
+            assistant_item,
+            {"type": "message", "role": "user", "content": "continue"},
+        ], "max_output_tokens": 4, "temperature": 0},
+        name=f"responses-empty-assistant-{label}").expect_status(200)
+    if r_alt.json["usage"]["input_tokens"] != r_base.json["usage"]["input_tokens"]:
+        raise ProtocolError("empty assistant form tokenized differently from \"\"",
+                            base=r_base.json["usage"], alt=r_alt.json["usage"])
+    if r_alt.json["output_text"] != r_base.json["output_text"]:
+        raise ProtocolError("empty assistant form changed output_text",
+                            base=r_base.json["output_text"], alt=r_alt.json["output_text"])
+
+
+@pytest.mark.parametrize("role", ["user", "system", "developer"])
+@pytest.mark.parametrize("extra,label", [
+    ({}, "absent"),
+    ({"content": None}, "null"),
+    ({"content": []}, "empty-array"),
+])
+def test_non_assistant_empty_message_content_stays_rejected(client, role, extra, label):
+    item = dict(extra, type="message", role=role)
+    client.expect_400(
+        {"input": [item, {"type": "message", "role": "user", "content": "hi"}],
+         "max_output_tokens": 4, "temperature": 0},
+        name=f"responses-non-assistant-{role}-{label}", contains="content",
+        path="/v1/responses")
+
+
+def test_malformed_assistant_message_content_stays_rejected(client):
+    client.expect_400(
+        {"input": [
+            {"type": "message", "role": "user", "content": "hi"},
+            {"type": "message", "role": "assistant", "content": 7},
+            {"type": "message", "role": "user", "content": "continue"},
+        ], "max_output_tokens": 4, "temperature": 0},
+        name="responses-bad-assistant-content", contains="content",
+        path="/v1/responses")
+
