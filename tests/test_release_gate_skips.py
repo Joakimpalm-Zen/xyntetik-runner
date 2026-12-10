@@ -252,8 +252,10 @@ def test_the_record_holds_every_skip_the_gate_judged(tmp_path):
     assert ("test_sample.py::test_unlisted", "nobody argued for this", False) in got, got
     assert ("test_sample.py::test_passes", "deselected", False) in got, got
     assert any(s == "test_modskip.py" and t.startswith("could not import") and not l for s, t, l in got), got
-    assert {r["platform"] for r in map(json.loads, rec.read_text().splitlines())} == {gate.platform_note(
-        gate.platform_os(), gate.platform_device()).split(" ")[0]}
+    # the record's platform is the key `<os>:<device>`, on a release platform or not (platform_note is
+    # display text: its first word kept a comma on a host that is not one, "linux:none,", the hosted CI's)
+    assert {r["platform"] for r in map(json.loads, rec.read_text().splitlines())} == {
+        f"{gate.platform_os()}:{gate.platform_device()}"}
 
 
 def test_the_c_scan_leaves_pytest_failure_output_to_the_pytest_hook():
