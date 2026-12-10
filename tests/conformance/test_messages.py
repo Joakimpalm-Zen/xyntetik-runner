@@ -933,13 +933,19 @@ def test_replayed_reasoning_costs_nothing(client):
     ({"role": "assistant", "content": None}, "null"),
     ({"role": "assistant", "content": []}, "empty-array"),
 ])
-def test_empty_assistant_content_forms_match_empty_string(client, assistant_msg, label):
-    """R10.35: on /v1/messages and /v1/messages/count_tokens, an assistant
-    message with absent, null, or [] content is read as \"\" (including a client
-    that strips a thinking-only turn down to content: [])."""
-    base_msgs = [
+def test_empty_assistant_content_forms_match_thinking_only_echo(client, assistant_msg, label):
+    """R10.35: on /v1/messages and /v1/messages/count_tokens, absent and null
+    assistant content read as [] already does (contributing no turn), matching
+    Runner's own thinking-only empty turn once thinking is stripped so no
+    previously-accepted request changes."""
+    think_msgs = [
         {"role": "user", "content": "hi"},
-        {"role": "assistant", "content": ""},
+        {"role": "assistant", "content": [{"type": "thinking", "thinking": "scratch", "signature": ""}]},
+        {"role": "user", "content": "continue"},
+    ]
+    empty_arr_msgs = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": []},
         {"role": "user", "content": "continue"},
     ]
     alt_msgs = [
@@ -947,20 +953,35 @@ def test_empty_assistant_content_forms_match_empty_string(client, assistant_msg,
         assistant_msg,
         {"role": "user", "content": "continue"},
     ]
-    c_base = client.count_tokens({"model": "local", "messages": base_msgs},
-                                 name=f"count-empty-assistant-base-{label}").expect_status(200)
+    c_think = client.count_tokens({"model": "local", "messages": think_msgs},
+                                  name=f"count-empty-assistant-think-{label}").expect_status(200)
+    c_arr = client.count_tokens({"model": "local", "messages": empty_arr_msgs},
+                                name=f"count-empty-assistant-arr-{label}").expect_status(200)
     c_alt = client.count_tokens({"model": "local", "messages": alt_msgs},
                                 name=f"count-empty-assistant-{label}").expect_status(200)
-    if c_alt.json["input_tokens"] != c_base.json["input_tokens"]:
-        raise ProtocolError("empty assistant form counted differently from \"\"",
-                            base=c_base.json, alt=c_alt.json)
-    r_base = client.messages({"messages": base_msgs, "max_tokens": 4, "temperature": 0},
-                             name=f"messages-empty-assistant-base-{label}").expect_status(200)
+    c_str = client.count_tokens(
+        {"model": "local", "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": "continue"},
+        ]},
+        name=f"count-empty-assistant-str-{label}").expect_status(200)
+    if not (c_alt.json["input_tokens"] == c_arr.json["input_tokens"] == c_think.json["input_tokens"]):
+        raise ProtocolError("empty assistant form counted differently from [] / thinking-only echo",
+                            think=c_think.json, empty_arr=c_arr.json, alt=c_alt.json)
+    if c_alt.json["input_tokens"] >= c_str.json["input_tokens"]:
+        raise ProtocolError("empty assistant form should drop the turn like [] / thinking-only, not emit content \"\"",
+                            alt=c_alt.json, empty_str=c_str.json)
+    r_think = client.messages({"messages": think_msgs, "max_tokens": 4, "temperature": 0},
+                              name=f"messages-empty-assistant-think-{label}").expect_status(200)
+    r_arr = client.messages({"messages": empty_arr_msgs, "max_tokens": 4, "temperature": 0},
+                            name=f"messages-empty-assistant-arr-{label}").expect_status(200)
     r_alt = client.messages({"messages": alt_msgs, "max_tokens": 4, "temperature": 0},
                             name=f"messages-empty-assistant-{label}").expect_status(200)
-    if r_alt.json["content"] != r_base.json["content"]:
-        raise ProtocolError("empty assistant form changed reply content",
-                            base=r_base.json["content"], alt=r_alt.json["content"])
+    if not (r_alt.json["content"] == r_arr.json["content"] == r_think.json["content"]):
+        raise ProtocolError("empty assistant form changed reply content relative to [] / thinking-only echo",
+                            think=r_think.json["content"], empty_arr=r_arr.json["content"],
+                            alt=r_alt.json["content"])
 
 
 @pytest.mark.parametrize("extra,label", [

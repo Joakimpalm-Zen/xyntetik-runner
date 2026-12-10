@@ -5445,8 +5445,11 @@ and 648 thinking tokens without ever terminating, and closing a turn forever
 is not a guard, it is a slower loop. When such a turn (or one that spends
 `max_tokens` inside reasoning) finishes with no visible content and no tool
 calls, a client may either omit that assistant turn and retry, or replay it
-with `content` as `""`, absent, `null`, or `[]`, which Runner renders as an
-empty assistant turn.
+with `content` as `""`, absent, `null`, or `[]`: `/v1/chat/completions` and
+`/v1/responses` render absent, `null`, or `[]` as an empty assistant turn
+(matching `content: ""`), while `/v1/messages` reads absent and `null` as `[]`
+(contributing no turn, matching a thinking-only array once thinking is
+stripped).
 
 `runner_telemetry.loop_guard` reports the thresholds, the cap, how many times
 it fired and whether it ended the turn. This is the detect-and-close half; rewinding
