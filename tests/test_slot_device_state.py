@@ -17,7 +17,9 @@ no request is ever answered, since the port is bound only after the last slot
 loads (src/server.c), so every connection is refused until the process is gone.
 The edges: a one-slot load whose device init fails runs on the CPU as before;
 slot 0 refused with a later slot placed is the same mismatch reversed; every
-slot on the CPU by choice is one route and serves.
+slot on the CPU by choice is one route and serves. A slot on the device on
+another placement (another split, other experts on the host) is another route
+and ends the start too: the route compared is the receipt's (model_route_text).
 
 The stub backend (src/gpu_none.c) has no device, so no instance of it can be
 refused: these cases need a CUDA device and run in the CUDA gate.
@@ -51,6 +53,14 @@ def cuda_runner(runner_bin):
 
 
 @pytest.fixture(scope="module")
+def moe_model(tmp_path_factory):
+    base = tmp_path_factory.mktemp("slotsmoe") / "m"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-moe.py", str(base)],
+                   check=True, cwd=ROOT, stdout=subprocess.DEVNULL)
+    return pathlib.Path(str(base) + ".moe4.gguf")
+
+
+@pytest.fixture(scope="module")
 def model(tmp_path_factory):
     out = tmp_path_factory.mktemp("slots") / "m.gguf"
     subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", str(out)],
@@ -72,23 +82,25 @@ def _connects(port):
         return False
 
 
-def _serve(exe, model, port, parallel, oom=None, extra=()):
+def _serve(exe, model, port, parallel, oom=None, extra=(), env_extra=None):
     env = dict(os.environ)
     env.pop("RUNNER_TEST_GPU_INSTANCE_OOM", None)
+    env.pop("RUNNER_TEST_NO_FILE_ID", None)
     if oom is not None:
         env["RUNNER_TEST_GPU_INSTANCE_OOM"] = str(oom)
+    env.update(env_extra or {})
     args = [exe, "-m", str(model), "--serve", "--port", str(port), "-t", "2",
             "--parallel", str(parallel), "-c", "256", *extra]
     return subprocess.Popen(args, env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True)
 
 
-def _refused_start(exe, model, parallel, oom):
+def _refused_start(exe, model, parallel, oom, extra=(), env_extra=None):
     """Start a server whose instance `oom` is refused; return (rc, seconds, stdout,
     stderr, connections seen) once it exits, failing if it outlives EXIT_LIMIT_S."""
     port = _free_port()
     t0 = time.monotonic()
-    p = _serve(exe, model, port, parallel, oom=oom)
+    p = _serve(exe, model, port, parallel, oom=oom, extra=extra, env_extra=env_extra)
     seen = 0
     while p.poll() is None and time.monotonic() - t0 < EXIT_LIMIT_S:
         seen += _connects(port)
@@ -112,10 +124,10 @@ def _completes(port, deadline_s=120):
         return r.status
 
 
-def _served(exe, model, parallel, oom=None, extra=()):
+def _served(exe, model, parallel, oom=None, extra=(), env_extra=None):
     """Start a server that must come up; return (status of one completion, stderr)."""
     port = _free_port()
-    p = _serve(exe, model, port, parallel, oom=oom, extra=extra)
+    p = _serve(exe, model, port, parallel, oom=oom, extra=extra, env_extra=env_extra)
     try:
         t0 = time.monotonic()
         while not _connects(port):
@@ -175,3 +187,28 @@ def test_every_slot_on_the_device_serves(cuda_runner, model):
     assert status == 200
     assert "error: slot" not in err and "device buffers need" not in err
     assert "CUDA backend on" in err, err[-4000:]
+
+
+# A slot on the device but on ANOTHER PLACEMENT is another route too. Slots of a
+# file with an identity share one upload, so one placement, by construction; a
+# slot without one (RUNNER_TEST_NO_FILE_ID) builds its own. Under --cpu-moe auto
+# an init that fails retries with one more expert bank on the host (model.c), so
+# refusing slot 1's first instance places it with its experts split differently
+# from slot 0's, on the device.
+NO_ID = {"RUNNER_TEST_NO_FILE_ID": "1"}
+
+
+def test_a_slot_on_another_placement_ends_the_start(cuda_runner, moe_model):
+    rc, secs, out, err, seen = _refused_start(cuda_runner, moe_model, parallel=2, oom=2,
+                                              extra=("--cpu-moe", "auto"), env_extra=NO_ID)
+    assert rc == 1, err[-4000:]
+    assert "error: slot 1 does not run the route slot 0 runs (layers on the device/layers/MoE layers/" \
+           "MoE layers with experts on the host/hot expert slots: slot 0 '" in err, err[-4000:]
+    assert seen == 0 and "server listening" not in out + err
+
+
+def test_slots_without_an_identity_on_one_placement_serve(cuda_runner, moe_model):
+    # the control: each slot builds its own upload and they land alike
+    status, err = _served(cuda_runner, moe_model, parallel=2, extra=("--cpu-moe", "auto"), env_extra=NO_ID)
+    assert status == 200
+    assert "error: slot" not in err, err[-4000:]
