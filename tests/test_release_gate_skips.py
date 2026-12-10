@@ -434,3 +434,326 @@ def test_the_plugin_ends_the_run_when_there_is_no_runner_to_read(tmp_path, monke
     monkeypatch.setattr(plugin, "_STATE", dict(plugin._STATE))
     with pytest.raises(pytest.UsageError, match=r"^release gate: .*no runner binary there to read the device from"):
         plugin.pytest_configure(None)
+
+
+# ---------------------------------------------------------------- R6.152.10
+
+
+def test_python_tests_loads_the_release_gate_plugin(tmp_path):
+    """Advisor #4: python/tests/ runs inside `make test-python`, so its conftest loads
+    release_gate_plugin and anchors nodeids to `python/tests/...`."""
+    allow = tmp_path / "allow.txt"
+    allow.write_text("", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RUNNER_RELEASE_GATE")}
+    env["PYTHONPATH"] = str(ROOT / "python" / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    env["RUNNER_RELEASE_GATE"] = "1"
+    env["RUNNER_RELEASE_GATE_ALLOWLIST"] = str(allow)
+    # Deselect one case in python/tests/test_update_check.py (works on every OS):
+    # before R6.152.10, python/tests never loaded the plugin and exited 0.
+    p = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+         "python/tests/test_update_check.py", "-k", "not test_update_check_does_not_exist_sentinel_x"],
+        cwd=ROOT, env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "release gate on " in p.stdout, p.stdout
+
+    # Deselect every case in python/tests/test_update_check.py via -k:
+    # before R6.152.10, python/tests never loaded the plugin and exited without gate failure.
+    p3 = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+         "python/tests/test_update_check.py", "-k", "nonexistent_filter_r6152_10"],
+        cwd=ROOT, env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert p3.returncode == 1, p3.stdout + p3.stderr
+    assert "release gate: python/tests/test_update_check.py::" in p3.stderr, p3.stderr
+
+
+def test_check_list_joins_wildcards_hierarchy_deselections_and_c_entries():
+    """Advisor #6: check_list joins pytest subjects by pattern/hierarchy coverage, verifies
+    deselections' `runs on` target does not also skip the test, catches cross-line C skips
+    across all release platforms, and checks C `; test-<name>` references against Makefile."""
+    # Wildcard + exact across all three release platforms
+    e_wild = gate.parse(textwrap.dedent("""\
+        pytest | linux:cuda, win32:cuda | tests/test_x.py::* | why | platform: not cuda
+        pytest | darwin:metal | tests/test_x.py::test_y | why | platform: not metal
+    """))
+    p_wild = gate.check_list(e_wild)
+    assert any("tests/test_x.py::test_y" in p and "[1, 2]" in p for p in p_wild), p_wild
+
+    # Module-level + item-level across all three release platforms
+    e_mod = gate.parse(textwrap.dedent("""\
+        pytest | linux:cuda, win32:cuda | tests/test_x.py | no mod | platform: not cuda
+        pytest | darwin:metal | tests/test_x.py::test_y | why | platform: not metal
+    """))
+    p_mod = gate.check_list(e_mod)
+    assert any("tests/test_x.py::test_y" in p and "[1, 2]" in p for p in p_mod), p_mod
+
+    # Class-level + method-level across all three release platforms
+    e_cls = gate.parse(textwrap.dedent("""\
+        pytest | linux:cuda, win32:cuda | tests/test_x.py::TestC | no cls | platform: not cuda
+        pytest | darwin:metal | tests/test_x.py::TestC::test_m | why | platform: not metal
+    """))
+    p_cls = gate.check_list(e_cls)
+    assert any("tests/test_x.py::TestC::test_m" in p and "[1, 2]" in p for p in p_cls), p_cls
+
+    # Deselection claiming `runs on darwin:metal` while darwin:metal skips it via wildcard
+    e_des = gate.parse(textwrap.dedent("""\
+        pytest | linux:cuda | tests/test_x.py::test_y | deselected | platform: not linux; runs on darwin:metal
+        pytest | darwin:metal | tests/test_x.py::* | why | platform: not metal
+    """))
+    p_des = gate.check_list(e_des)
+    assert any("claims" in p or "claiming `runs on darwin:metal`" in p for p in p_des), p_des
+
+    # C gate split across 2 lines covering all 3 release platforms without `; test-<name> runs`
+    e_csplit = gate.parse(textwrap.dedent("""\
+        c | linux:cuda, win32:cuda | ./test-foo | skipped | platform: not cuda
+        c | darwin:metal | ./test-foo | skipped | platform: not metal
+    """))
+    p_csplit = gate.check_list(e_csplit)
+    assert any("C gate ./test-foo" in p and "[1, 2]" in p for p in p_csplit), p_csplit
+
+    # C gate on all 3 release platforms citing a nonexistent target/fixture
+    e_cbad = gate.parse(
+        "c | linux:cuda, win32:cuda, darwin:metal | ./test-foo | skipped | "
+        "design: skipped here; test-nonexistent runs it\n"
+    )
+    p_cbad = gate.check_list(e_cbad)
+    assert any("test-nonexistent" in p for p in p_cbad), p_cbad
+
+    # C gate citing a real Makefile fixture passes
+    e_cok = gate.parse(
+        "c | linux:cuda, win32:cuda, darwin:metal | ./test-kv-tol | skipped | "
+        "design: test.gguf heads are 16 wide; test-q4k runs it\n"
+    )
+    assert gate.check_list(e_cok) == []
+
+
+def test_expected_suite_files_and_check_collected_catch_missing_files(tmp_path):
+    """Advisor #7: RUNNER_RELEASE_GATE_EXPECT_FILES / SUITE fails when any expected test file
+    was never collected, and `release_gate_skips.py --check-collected` verifies full suite
+    collection across sessions."""
+    (tmp_path / "test_a.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    (tmp_path / "test_b.py").write_text("def test_ok2():\n    assert True\n", encoding="utf-8")
+    (tmp_path / "allow.txt").write_text("", encoding="utf-8")
+    col = tmp_path / "collected.txt"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RUNNER_RELEASE_GATE")}
+    env["PYTHONPATH"] = str(ROOT / "tests") + os.pathsep + env.get("PYTHONPATH", "")
+    env.update(
+        RUNNER_RELEASE_GATE="1",
+        RUNNER_RELEASE_GATE_ALLOWLIST=str(tmp_path / "allow.txt"),
+        RUNNER_RELEASE_GATE_EXPECT_FILES="test_a.py,test_b.py",
+        RUNNER_RELEASE_GATE_COLLECTED=str(col),
+    )
+    p_miss = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "release_gate_plugin", "-p", "no:cacheprovider",
+         "test_a.py"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert p_miss.returncode == 1, p_miss.stdout + p_miss.stderr
+    assert "expected test file was never collected" in p_miss.stderr and "test_b.py" in p_miss.stderr, p_miss.stderr
+    assert col.read_text(encoding="utf-8").splitlines() == ["test_a.py"]
+
+    p_ok = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "release_gate_plugin", "-p", "no:cacheprovider",
+         "test_a.py", "test_b.py"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert p_ok.returncode == 0, p_ok.stdout + p_ok.stderr
+
+    # check_collected catches both uncollected expected files and allowlist entries for uncollected files
+    entries = gate.parse(f"pytest | {HERE} | test_b.py::test_skip | why | design: example\n")
+    probs = gate.check_collected({"test_a.py"}, entries, HERE, "cuda", expected_files={"test_a.py", "test_b.py"})
+    assert any("expected test file was never collected" in p and "test_b.py" in p for p in probs), probs
+    assert any("uncollected file" in p and "test_b.py::test_skip" in p for p in probs), probs
+    assert gate.check_collected({"test_a.py", "test_b.py"}, entries, HERE, "cuda",
+                                expected_files={"test_a.py", "test_b.py"}) == []
+
+    # Real Makefile suite parsing finds both root and python suites
+    root_files = gate.expected_suite_files("root")
+    py_files = gate.expected_suite_files("python")
+    assert "tests/test_release_gate_skips.py" in root_files and len(root_files) > 200
+    assert "python/tests/test_client.py" in py_files
+
+
+def test_never_run_xfails_are_judged_as_skips(tmp_path):
+    """Advisor #9: `@pytest.mark.xfail(run=False)` and imperative `pytest.xfail(...)` never run
+    assertions and are failed under RUNNER_RELEASE_GATE=1 unless allowlisted; an executed
+    `@pytest.mark.xfail` whose body fails an assertion stays xfailed."""
+    (tmp_path / "test_xf.py").write_text(textwrap.dedent("""\
+        import pytest
+
+        @pytest.mark.xfail(run=False, reason="not run")
+        def test_notrun():
+            assert True
+
+        def test_imperative():
+            pytest.xfail("imperative xfail")
+
+        @pytest.mark.xfail(reason="executed xfail")
+        def test_ran_and_failed():
+            assert False
+    """), encoding="utf-8")
+    (tmp_path / "allow.txt").write_text("", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RUNNER_RELEASE_GATE")}
+    env["PYTHONPATH"] = str(ROOT / "tests") + os.pathsep + env.get("PYTHONPATH", "")
+    env.update(RUNNER_RELEASE_GATE="1", RUNNER_RELEASE_GATE_ALLOWLIST=str(tmp_path / "allow.txt"))
+    p = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "release_gate_plugin", "-p", "no:cacheprovider",
+         "test_xf.py"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "1 failed" in p.stdout and "1 error" in p.stdout and "1 xfailed" in p.stdout, p.stdout
+    assert re.search(r"release gate on \S+.*: 0 passed, 0 skipped-listed, 2 skipped-unlisted", p.stdout), p.stdout
+
+
+def test_package_level_collection_skip_is_judged(tmp_path):
+    """Advisor #9: a `pytest.Package` (Directory subclass, not Module) skipped during collection
+    is judged like a module-level collection skip."""
+    (tmp_path / "allow.txt").write_text("", encoding="utf-8")
+    (tmp_path / "test_ok.py").write_text("def test_ok():\n    pass\n", encoding="utf-8")
+    pkg = tmp_path / "subpkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "test_sub.py").write_text("def test_sub():\n    assert False\n", encoding="utf-8")
+    (tmp_path / "conftest.py").write_text(textwrap.dedent("""\
+        import pytest
+
+        def pytest_collect_file(file_path, parent):
+            if file_path.name == "test_sub.py":
+                pytest.skip("package-level collect skip")
+    """), encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RUNNER_RELEASE_GATE")}
+    env["PYTHONPATH"] = str(ROOT / "tests") + os.pathsep + env.get("PYTHONPATH", "")
+    env.update(RUNNER_RELEASE_GATE="1", RUNNER_RELEASE_GATE_ALLOWLIST=str(tmp_path / "allow.txt"))
+    p = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "release_gate_plugin", "-p", "no:cacheprovider",
+         "test_ok.py", "subpkg"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "release gate: subpkg was skipped while it was collected" in p.stderr, p.stderr
+    assert re.search(r"release gate on \S+.*: 1 passed, 0 skipped-listed, 1 skipped-unlisted", p.stdout), p.stdout
+
+
+def test_four_early_return_sites_use_skip_not_return():
+    """Advisor #9: the four precondition-return test sites now call pytest.skip instead of
+    silently returning and reporting pass."""
+    import ast
+    targets = [
+        ("tests/test_metal_memory.py", "test_this_process_returns_its_memory_across_unload"),
+        ("tests/test_kv_ring.py", "test_ring_gpu_contract_matches_the_backend"),
+        ("tests/test_caps.py", "test_gpu_quant_report_matches_backend_support"),
+        ("tests/test_server_banner.py", "test_startup_banner_lists_every_public_route"),
+    ]
+    for rel, fn_name in targets:
+        tree = ast.parse((ROOT / rel).read_text(encoding="utf-8"), filename=rel)
+        fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == fn_name)
+        bare_returns = [
+            n.lineno for n in ast.walk(fn)
+            if isinstance(n, ast.Return) and n.value is None
+        ]
+        assert not bare_returns, f"{rel}::{fn_name} still has bare return at lines {bare_returns}"
+
+
+def test_xdist_worker_state_reaches_controller(tmp_path, monkeypatch):
+    """Advisor #14: worker gate state (collection skips, deselections, stale entries, expected
+    files, counts, and records) transfers via workeroutput -> pytest_testnodedown to the
+    controller. Exercises the hook transfer directly everywhere, and also runs live
+    `pytest -n 2 --dist loadfile` when pytest-xdist is installed."""
+    import importlib.util
+    import types
+
+    sys.path.insert(0, str(ROOT / "tests"))
+    import release_gate_plugin as plugin
+
+    # 1. Direct worker -> controller merge test (runs even without pytest-xdist installed)
+    rec = tmp_path / "rec.jsonl"
+    monkeypatch.setenv("RUNNER_RELEASE_GATE", "1")
+    monkeypatch.setenv("RUNNER_RELEASE_GATE_RECORD", str(rec))
+    state = plugin._empty_state()
+    state.update(
+        on=True, enforce=True, is_controller=True, os=HERE, device="cuda",
+        entries=gate.parse(f"pytest | {HERE} | test_a.py::test_gone | gone | design: removed\n"
+                           f"pytest | {HERE} | test_a.py::test_s | ok | design: listed\n"),
+        expected_files={"test_a.py", "test_b.py"},
+    )
+    monkeypatch.setattr(plugin, "_STATE", state)
+
+    # Simulate two workers that both saw the same collection skip & deselection, split tests,
+    # and neither collected test_b.py.
+    w1 = types.SimpleNamespace(workeroutput={"release_gate": {
+        "collected": ["test_a.py::test_ok", "test_a.py::test_s", "test_modskip.py"],
+        "collected_files": ["test_a.py", "test_modskip.py"],
+        "used": [2],
+        "passed": 1,
+        "test_listed": 1,
+        "test_unlisted": 0,
+        "collect_listed": [],
+        "unlisted_files": [["test_modskip.py", "missing mod"]],
+        "test_records": [{"platform": f"{HERE}:cuda", "subject": "test_a.py::test_s", "text": "ok", "listed": True}],
+        "collect_records": [{"platform": f"{HERE}:cuda", "subject": "test_modskip.py", "text": "missing mod", "listed": False}],
+    }})
+    w2 = types.SimpleNamespace(workeroutput={"release_gate": {
+        "collected": ["test_a.py::test_ok", "test_a.py::test_s", "test_modskip.py"],
+        "collected_files": ["test_a.py", "test_modskip.py"],
+        "used": [],
+        "passed": 1,
+        "test_listed": 0,
+        "test_unlisted": 0,
+        "collect_listed": [],
+        "unlisted_files": [["test_modskip.py", "missing mod"]],
+        "test_records": [],
+        "collect_records": [{"platform": f"{HERE}:cuda", "subject": "test_modskip.py", "text": "missing mod", "listed": False}],
+    }})
+    plugin.pytest_testnodedown(w1, None)
+    plugin.pytest_testnodedown(w2, None)
+    session = types.SimpleNamespace(exitstatus=0, config=types.SimpleNamespace())
+    plugin.pytest_sessionfinish(session, 0)
+    assert session.exitstatus == 1
+    assert state["passed"] == 2 and state["test_listed"] == 1
+    assert state["unlisted_files"] == [("test_modskip.py", "missing mod")]
+    # Collect record deduplicated across both workers (1 test record + 1 collect record)
+    assert len(rec.read_text(encoding="utf-8").splitlines()) == 2
+
+    # 2. Live pytest-xdist subprocess proof when pytest-xdist is installed (CI & xdist envs)
+    if importlib.util.find_spec("xdist") is not None:
+        (tmp_path / "allow.txt").write_text("", encoding="utf-8")
+        (tmp_path / "test_pass.py").write_text("def test_one(): pass\ndef test_two(): pass\n", encoding="utf-8")
+        (tmp_path / "test_modskip.py").write_text(
+            'import pytest\npytest.importorskip("no_such_module_xdist_r6152_10")\ndef test_x(): pass\n',
+            encoding="utf-8",
+        )
+        env = {k: v for k, v in os.environ.items() if not k.startswith("RUNNER_RELEASE_GATE")}
+        env["PYTHONPATH"] = str(ROOT / "tests") + os.pathsep + env.get("PYTHONPATH", "")
+        env.update(RUNNER_RELEASE_GATE="1", RUNNER_RELEASE_GATE_ALLOWLIST=str(tmp_path / "allow.txt"))
+        p_mod = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-n", "2", "--dist", "loadfile",
+             "-p", "release_gate_plugin", "-p", "no:cacheprovider", "test_pass.py", "test_modskip.py"],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120,
+        )
+        assert p_mod.returncode == 1, p_mod.stdout + p_mod.stderr
+        assert "2 passed, 0 skipped-listed, 1 skipped-unlisted" in p_mod.stdout, p_mod.stdout
+        assert "test_modskip.py was skipped while it was collected" in p_mod.stderr, p_mod.stderr
+
+        p_des = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-n", "2", "--dist", "loadfile",
+             "-p", "release_gate_plugin", "-p", "no:cacheprovider",
+             "test_pass.py", "--deselect", "test_pass.py::test_two"],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120,
+        )
+        assert p_des.returncode == 1, p_des.stdout + p_des.stderr
+        assert "1 passed, 0 skipped-listed, 1 skipped-unlisted" in p_des.stdout, p_des.stdout
+
+        (tmp_path / "allow_stale.txt").write_text(
+            f"pytest | {HERE} | test_pass.py::test_gone | gone | design: removed\n", encoding="utf-8",
+        )
+        env["RUNNER_RELEASE_GATE_ALLOWLIST"] = str(tmp_path / "allow_stale.txt")
+        p_stale = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-n", "2", "--dist", "loadfile",
+             "-p", "release_gate_plugin", "-p", "no:cacheprovider", "test_pass.py"],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120,
+        )
+        assert p_stale.returncode == 1, p_stale.stdout + p_stale.stderr
+        assert "matches no collected test" in p_stale.stderr and "test_pass.py::test_gone" in p_stale.stderr, p_stale.stderr

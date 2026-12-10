@@ -11,6 +11,9 @@ import urllib.error
 import urllib.request
 
 
+import pytest
+
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PUBLIC_ROUTES = {
     ("POST", "/v1/chat/completions"),
@@ -47,7 +50,7 @@ def _free_port():
 def test_startup_banner_lists_every_public_route(tmp_path):
     runner = ROOT / ("runner.exe" if sys.platform == "win32" else "runner")
     if not runner.exists():
-        return
+        pytest.skip("runner binary not built")
     model = tmp_path / "test.gguf"
     subprocess.run(
         [sys.executable, ROOT / "scripts/make-test-model.py", model],

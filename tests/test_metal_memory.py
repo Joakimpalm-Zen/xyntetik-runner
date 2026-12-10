@@ -177,10 +177,13 @@ def test_this_process_returns_its_memory_across_unload(tmp_path):
               "(every process on the machine counts there; not asserted)")
     if paravirtual:
         # the driver keeps memory for each pipeline we release (docstring): a note
-        # with the figures, and the assertions above, which are ours, stand
-        print(f"note: {sorted(devices)}: the device figure grew {held[-1] - held[0]} B and the footprint "
-              f"{footprint[-1] - footprint[0]} B across {CYCLES} unloads, the driver's (not asserted here)")
-        return
+        # with the figures, and skip rather than silently passing without running the
+        # HELD_GROWTH / FOOTPRINT_GROWTH assertions (R6.152.10)
+        pytest.skip(
+            f"paravirtual Metal device ({', '.join(sorted(devices))}): driver keeps released "
+            f"pipeline memory (device grew {held[-1] - held[0]} B, footprint grew "
+            f"{footprint[-1] - footprint[0]} B across {CYCLES} unloads)"
+        )
     assert held[-1] - held[0] < HELD_GROWTH, \
         f"this process's Metal device holds {held[-1] - held[0]} more bytes after {CYCLES} unloads: {held}"
     assert footprint[-1] - footprint[0] < FOOTPRINT_GROWTH, \

@@ -59,7 +59,7 @@ CUDA_QUANTS = {
 def test_gpu_quant_report_matches_backend_support():
     runner = ROOT / ("runner.exe" if sys.platform == "win32" else "runner")
     if not runner.exists():
-        return
+        pytest.skip("runner binary not built")
 
     caps = json.loads(subprocess.run(
         [runner, "--caps"], cwd=ROOT, stdout=subprocess.PIPE, check=True,
