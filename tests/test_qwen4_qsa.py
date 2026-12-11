@@ -59,7 +59,7 @@ def sparse(tmp_path_factory):
 
 def run(runner_bin, model, *args, **env):
     e = {k: v for k, v in os.environ.items() if not k.startswith(("RUNNER_QSA", "RUNNER_MOE", "RUNNER_SCORE",
-                                                                   "RUNNER_REPLAY"))}
+                                                                   "RUNNER_REPLAY", "RUNNER_TEST_SCORE_EXACT"))}
     e["RUNNER_ALLOW_UNVERIFIED_QWEN4"] = "1"   # the toy's geometry is not a checked one (R22.11)
     e.update({k: str(v) for k, v in env.items()})
     p = subprocess.run([str(runner_bin), "-m", str(model), *args], cwd=ROOT, stdout=subprocess.PIPE,
@@ -590,3 +590,74 @@ def test_cuda_qsa_paged_matches_resident(runner_bin, sparse, tmp_path):
             f"head_dim=256 dense(>128)+sparse paged vs resident differed under --kv {kv}: "
             f"max |dlp|={max(abs(a - b) for a, b in zip(pag_w['logprobs'], res_w['logprobs']))}"
         )
+
+
+def test_exact_prefill_then_solo_score_matches_solo_byte_for_byte(runner_bin, sparse):
+    """R22 G4 Gate 2 (Tier A): chunked exact prefill (RUNNER_TEST_SCORE_EXACT_PREFILL=1)
+    to N=64 and N=67 (past top_k=8) followed by solo decode matches plain --score 8
+    byte for byte across all scored fields, with anti-vacuity path counts and a live
+    negative control proving plain tiled prefill differs on the same fixture.
+    """
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import score_record  # noqa: E402
+
+    long_text = (
+        "hello world one two three four five six seven eight nine ten "
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa "
+        "hello world one two three four five six seven eight"
+    )
+    common = ("--score", "8", "-p", long_text, "--gpu", "off", "-c", "256", "-t", "2")
+
+    # Arm 0 (anchor): plain solo --score 8
+    rc0, out0, err0 = run(runner_bin, sparse, *common)
+    assert rc0 == 0, err0[-600:]
+    arm0 = json.loads(out0)
+    n_tokens = arm0["n_tokens"]
+    n_scored = n_tokens - 1
+    assert n_tokens >= 186, f"expected >= 186 tokens, got {n_tokens}"
+    assert arm0["score_route"]["paths"] == {"solo": {"forwards": n_scored, "rows_max": 1}}
+
+    # Arm 1a (N=64, complete QSA group boundary) and Arm 1b (N=67, mid-group 3-token tail)
+    for split, want_keep_fwd in ((64, 4), (67, 5)):
+        rc, out, err = run(
+            runner_bin, sparse, *common,
+            RUNNER_SCORE_CHUNKED=1,
+            RUNNER_TEST_SCORE_EXACT_PREFILL=1,
+            RUNNER_SCORE_SOLO_FROM=split,
+        )
+        assert rc == 0, f"split={split}: {err[-600:]}"
+        rec = json.loads(out)
+        assert rec["score_route"]["paths"] == {
+            "keep": {"forwards": want_keep_fwd, "rows_max": 16},
+            "solo": {"forwards": n_scored - split, "rows_max": 1},
+        }, f"split={split}: unexpected paths {rec['score_route']['paths']}"
+        assert score_record.body_bytes(out) == score_record.body_bytes(out0), (
+            f"split={split}: exact prefill -> solo score differed from plain solo"
+        )
+
+    # Arm 2 (live negative control): without RUNNER_TEST_SCORE_EXACT_PREFILL=1,
+    # CPU tiled prefill separates from the reference route on this fixture.
+    rc2, out2, err2 = run(
+        runner_bin, sparse, *common,
+        RUNNER_SCORE_CHUNKED=1,
+        RUNNER_SCORE_SOLO_FROM=64,
+    )
+    assert rc2 == 0, err2[-600:]
+    arm2 = json.loads(out2)
+    assert arm2["logprobs"] != arm0["logprobs"], (
+        "negative control failed: plain tiled prefill did not separate from solo reference"
+    )
+
+
+def test_exact_prefill_refuses_misconfigured_switches(runner_bin, sparse):
+    """RUNNER_TEST_SCORE_EXACT_PREFILL must refuse loudly without RUNNER_SCORE_CHUNKED=1
+    or when combined with RUNNER_SCORE_ROWS.
+    """
+    common = ("--score", "8", "-p", TEXT, "--gpu", "off", "-c", "256", "-t", "2")
+    rc1, _, err1 = run(runner_bin, sparse, *common, RUNNER_TEST_SCORE_EXACT_PREFILL=1)
+    assert rc1 != 0 and "RUNNER_TEST_SCORE_EXACT_PREFILL" in err1, err1[-400:]
+    rc2, _, err2 = run(
+        runner_bin, sparse, *common,
+        RUNNER_SCORE_CHUNKED=1, RUNNER_SCORE_ROWS=64, RUNNER_TEST_SCORE_EXACT_PREFILL=1,
+    )
+    assert rc2 != 0 and "RUNNER_TEST_SCORE_EXACT_PREFILL" in err2, err2[-400:]

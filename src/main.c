@@ -8492,6 +8492,20 @@ static int run_score(cli_opts *o, cli_run *rt, const char *load_path) {
                 "RUNNER_SCORE_MICRO\n");
         return 1;
     }
+    // Test-only (RUNNER_TEST_SCORE_EXACT_PREFILL): drives chunked --score
+    // (--gpu off) through model_forward_verify (prefill_pass = false,
+    // t_mv_exact = true) to gate CPU reference-route prefill-then-decode byte
+    // identity (tests/test_qwen4_qsa.py, R22 G4 Gate 2); remove if
+    // tests/test_qwen4_qsa.py's score-level check is retired or folded into a
+    // C-only verify gate after R22 admission.
+    const char *ep_env = getenv("RUNNER_TEST_SCORE_EXACT_PREFILL");
+    const bool exact_prefill = ep_env && ep_env[0] && strcmp(ep_env, "0") != 0;
+    if (exact_prefill && (solo || micro || wide || rt->m.gpu)) {
+        fprintf(stderr, "error: RUNNER_TEST_SCORE_EXACT_PREFILL needs "
+                "RUNNER_SCORE_CHUNKED=1 on the host route (--gpu off), without "
+                "RUNNER_SCORE_ROWS or RUNNER_SCORE_MICRO\n");
+        return 1;
+    }
     // RUNNER_SCORE_SOLO_FROM=N (R22.11): with RUNNER_SCORE_CHUNKED=1, the
     // positions from N on are scored one token a forward, the decode step's
     // own route, after a chunked prefill of the first N (a long context, then
@@ -8513,12 +8527,15 @@ static int run_score(cli_opts *o, cli_run *rt, const char *load_path) {
         // positions RUNNER_SCORE_SOLO_FROM hands to the decode step stay its
         // own route (one row, not a prefill pass).
         const bool solo_here = solo_from > 0 && pos >= solo_from;
-        const bool prefill = !solo_here && model_batch_is_prefill(&rt->m);
+        const bool prefill = !solo_here && !exact_prefill && model_batch_is_prefill(&rt->m);
         rt->m.prefill_pass = prefill;
-        bool ran = !solo && (k > 1 || prefill) &&
-            (wide ? (model_forward_batch(&rt->m, rt->toks + pos, k, pos, false),
-                     !rt->m.kv_sync_failed)
-                  : model_forward_batch_keep(&rt->m, rt->toks + pos, k, pos));
+        bool ran = !solo &&
+            (exact_prefill
+                ? (!solo_here && model_forward_verify(&rt->m, rt->toks + pos, k, pos))
+                : ((k > 1 || prefill) &&
+                   (wide ? (model_forward_batch(&rt->m, rt->toks + pos, k, pos, false),
+                            !rt->m.kv_sync_failed)
+                         : model_forward_batch_keep(&rt->m, rt->toks + pos, k, pos))));
         rt->m.prefill_pass = false;
         if (ran) {
             for (int b = 0; b < k; b++) {
