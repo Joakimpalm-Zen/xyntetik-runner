@@ -200,6 +200,19 @@ int main(void) {
         m[0].lora_borrowed = false;
         m[0].lora = NULL;
 
+        // Even a dense-only adapter must not be dropped on an MoE model.
+        m[0].lora = (struct lora_w *)&dummy_lora;
+        m[0].n_expert = 4;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) &&
+           strstr(why, "LoRA adapter on MoE") != NULL,
+           "adapted sparse MoE declines by name");
+        m[0].moe_gemma = true;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) &&
+           strstr(why, "LoRA adapter on MoE") != NULL,
+           "adapted Gemma-4 MoE declines by name");
+        m[0].moe_gemma = false;
+        m[0].lora = NULL;
+
         m[0].n_expert = 4;
         ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) &&
            strstr(why, "MoE") != NULL && strstr(why, "4 experts") != NULL,
@@ -209,8 +222,33 @@ int main(void) {
         m[0].moe_gemma = true;
         ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) &&
            strstr(why, "MoE") != NULL && strstr(why, "Gemma-4") != NULL,
-           "Gemma-4 dual-branch decline names MoE and Gemma-4");
+           "Gemma-4 MoE without a fused device route declines explicitly");
+        m[0].cpu_moe = true;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) &&
+           strstr(why, "host-spilled experts") != NULL,
+           "Gemma-4 host-spilled experts decline explicitly");
+        m[0].cpu_moe = false;
+        m[0].n_embd_ple = 8;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) &&
+           strstr(why, "per-layer embeddings") != NULL,
+           "Gemma-4 MoE PLE declines explicitly");
+        m[0].n_embd_ple = 0;
         m[0].moe_gemma = false;
+
+        // The existing 64-column scratch handles real Gemma's 8 picks and
+        // width 8 in one pass. Larger top-k splits on whole token boundaries.
+        int map[65];
+        map[64] = -1;
+        moe_micro_slot_map(map, 8, 8);
+        bool slot_map_ok = map[64] == -1;
+        for (int c = 0; c < 64; c++) slot_map_ok &= map[c] == c / 8;
+        ck(slot_map_ok && moe_micro_token_chunk(64, 8) == 8,
+           "eight streams times eight experts fill exactly 64 scratch rows");
+        ck(moe_micro_token_chunk(64, 13) == 4 &&
+           moe_micro_token_chunk(64, 64) == 1 &&
+           moe_micro_token_chunk(64, 65) == 0 &&
+           moe_micro_token_chunk(64, 0) == 0,
+           "larger or invalid top-k respects the window scratch bound");
 
         // Missing twin types across multiple layers + duplicate in output: must
         // collect ALL distinct missing types (Q2_K and IQ1_M) once each.

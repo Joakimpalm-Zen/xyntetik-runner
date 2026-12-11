@@ -187,12 +187,130 @@ static int lora_identity(const char *path, int ctx, const char *adapter, bool en
     return g_fail;
 }
 
+// The MoE decode identity gate: every row is compared with the same
+// fully-offloaded model decoding alone, not with another batch. This
+// is a route-equivalence gate (the existing CUDA/CPU MoE gates anchor
+// the solo kernels). Distinct prompt lengths cross the sliding window
+// at different times; columns move on each round, including graph replay.
+static int moe_identity(const char *path, int ctx, int steps, const char *kv) {
+    if (steps < 1 || steps > 256 || ctx < steps + 6 ||
+        (strcmp(kv, "f16") && strcmp(kv, "q8") &&
+         strcmp(kv, "k8v4") && strcmp(kv, "fp4"))) return 2;
+    static model_t m[NS];
+    model_t *seqs[NS];
+    for (int i = 0; i < NS; i++) {
+        model_params p = {0};
+        p.gpu_mode = GPU_AUTO;
+        p.n_ctx = ctx;
+        p.n_batch = 64;
+        p.n_seq = NS;
+        p.kv_q8 = !strcmp(kv, "q8");
+        p.kv_split = !strcmp(kv, "k8v4");
+        p.kv_fp4 = !strcmp(kv, "fp4");
+        if (!model_load(&m[i], path, &p) || !m[i].gpu ||
+            m[i].gpu_layers != m[i].n_layer || !m[i].moe_gemma ||
+            strcmp(model_kv_name(&m[i]), kv)) {
+            fprintf(stderr, "Gemma-4 MoE identity requires fully offloaded dual-branch slots\n");
+            return 1;
+        }
+        seqs[i] = &m[i];
+    }
+    int nv = m[0].n_vocab;
+    size_t row_bytes = sizeof(float) * (size_t)nv;
+    float *ref = malloc(row_bytes * (size_t)steps * NS);
+    if (!ref) return 1;
+    model_batch *mb = model_batch_create(seqs, NS);
+    ck(mb && model_batch_engaged(mb), "Gemma-4 MoE microbatch engages");
+    if (g_fail) {
+        if (mb) fprintf(stderr, "decline: %s\n", model_batch_decline_reason(mb));
+        goto done;
+    }
+    if (!prefill(m, nv)) { g_fail = 1; goto done; }
+    int32_t first[NS], next[NS];
+    for (int i = 0; i < NS; i++) first[i] = next[i] = (i * 5 + 3) % nv;
+    // Store the actual logits, not only sampled tokens or a hash.
+    // The real 256-step gate needs host memory, never extra device scratch.
+    for (int i = 0; i < NS; i++)
+        for (int t = 0; t < steps; t++) {
+            float *lg = model_forward(&m[i], next[i], PLEN[i] + t);
+            if (!lg || !m[i].gpu) { g_fail = 1; goto done; }
+            memcpy(ref + ((size_t)t * NS + i) * nv, lg, row_bytes);
+            int best = 0;
+            for (int j = 1; j < nv; j++) if (lg[j] > lg[best]) best = j;
+            next[i] = best;
+        }
+    unsigned long grouped_before = gpu_moe_twin_tiles();
+    const int widths[] = {1, 2, 4, 6, 7, 8};
+    // The large real-file gate compares all 8 sequences for 256 steps;
+    // the synthetic runs also hold every narrower width to that contract.
+    size_t wi0 = steps == 256 ? 5 : 0;
+    for (size_t wi = wi0; wi < sizeof widths / sizeof widths[0]; wi++) {
+        int w = widths[wi];
+        if (!prefill(m, nv)) { g_fail = 1; break; }
+        memcpy(next, first, sizeof next);
+        for (int t = 0; t < steps; t++) {
+            int idx[NS], pos[NS];
+            int32_t tok[NS];
+            float *out[NS] = { NULL };
+            for (int c = 0; c < w; c++) {
+                idx[c] = (c + t) % w;
+                pos[c] = PLEN[idx[c]] + t;
+                tok[c] = next[idx[c]];
+            }
+            if (!model_batch_decode(mb, idx, tok, pos, w, out)) { g_fail = 1; break; }
+            unsigned long long nstep, nseq, solo;
+            model_batch_last_counts(mb, &nstep, &nseq, &solo);
+            if (nstep != (w > 1 ? 1u : 0u) ||
+                nseq != (w > 1 ? (unsigned long long)w : 0u) ||
+                solo != (w == 1 ? 1u : 0u)) {
+                fprintf(stderr, "width %d step %d: batch/sequence/solo = %llu/%llu/%llu\n",
+                        w, t, nstep, nseq, solo);
+                g_fail = 1; break;
+            }
+            for (int c = 0; c < w; c++) {
+                int i = idx[c];
+                const float *want = ref + ((size_t)t * NS + i) * nv;
+                if (!out[c] || memcmp(want, out[c], row_bytes)) {
+                    int j = 0;
+                    while (out[c] && j < nv &&
+                           !memcmp(want + j, out[c] + j, sizeof(float))) j++;
+                    fprintf(stderr, "Gemma-4 MoE differs: width %d step %d slot %d logit %d\n",
+                            w, t, i, j);
+                    g_fail = 1; break;
+                }
+                int best = 0;
+                for (int j = 1; j < nv; j++) if (out[c][j] > out[c][best]) best = j;
+                next[i] = best;
+            }
+            if (g_fail) break;
+        }
+        fprintf(stderr, "Gemma-4 MoE width %d, %d decode steps: %s\n",
+                w, steps, g_fail ? "FAIL" : "all logits and greedy tokens identical");
+        if (g_fail) break;
+    }
+    if (!g_fail && steps != 256) {
+        const char *twin = getenv("RUNNER_MOE_TWIN");
+        int type = m[0].layers[0].ffn_gate_up_exps->type;
+        bool grouped = (type == T_Q4_0 || type == T_Q8_0) &&
+                       !(twin && !strcmp(twin, "0"));
+        ck((gpu_moe_twin_tiles() > grouped_before) == grouped,
+           "quantized high-reuse fixtures exercise grouped experts; other runs use indirect slots");
+    }
+done:
+    model_batch_free(mb);
+    free(ref);
+    for (int i = 0; i < NS; i++) model_free(&m[i]);
+    return g_fail;
+}
+
 #include "test_stdout.h"
 int main(int argc, char **argv) {
     test_stdout_by_line();
-    if (argc < 3) { fprintf(stderr, "usage: test-batch-columns-cuda FILE CTX [ADAPTER [decline]]\n"); return 2; }
+    if (argc < 3) { fprintf(stderr, "usage: test-batch-columns-cuda FILE CTX [ADAPTER [decline] | moe STEPS [f16|q8|k8v4|fp4]]\n"); return 2; }
     const char *path = argv[1];
     int ctx = atoi(argv[2]);
+    if ((argc == 5 || argc == 6) && !strcmp(argv[3], "moe"))
+        return moe_identity(path, ctx, atoi(argv[4]), argc == 6 ? argv[5] : "f16");
     if (argc >= 4) return lora_identity(path, ctx, argv[3], argc != 5 || strcmp(argv[4], "decline"));
     env_unset("RUNNER_TEST_BATCH_REVERSE");
     model_t m[NS];
