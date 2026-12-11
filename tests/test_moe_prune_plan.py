@@ -120,3 +120,52 @@ def test_prune_plan_output_is_valid_prune_experts_input(trace, tmp_path):
     assert all(k.startswith("layer_") for k in plan)
     assert all(isinstance(v, list) and all(isinstance(x, int) for x in v)
                for v in plan.values())
+
+
+GEOMETRY = ("--trunk-layers", "2", "--experts", "4", "--experts-used", "2", "--keep-mtp")
+
+
+def test_complete_trunk_geometry_ignores_nextn_and_breaks_ties_by_id(tmp_path):
+    out, p = tmp_path / "plan.json", tmp_path / "trace.jsonl"
+    records = RECORDS + [{"pos": 0, "layer": 2, "experts": [3], "gates": [100]}]
+    # Reverse trace order: tied experts in layer 1 must still rank by ID.
+    p.write_text("\n".join(json.dumps(r) for r in reversed(records)))
+    proc = _run(str(p), "--keep-n", "2", "--out", str(out), *GEOMETRY)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(out.read_text()) == {"layer_0": [0, 1], "layer_1": [0, 1]}
+    proc = _run(str(p), "--coverage", "0.1", "--out", str(out), *GEOMETRY)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(out.read_text()) == {"layer_0": [0, 1], "layer_1": [0, 1]}
+
+
+@pytest.mark.parametrize("damage,reason", [
+    ("missing", "layer 1 has fewer than 2 observed experts"),
+    ("short", "layer 1 has fewer than 2 observed experts"),
+    ("id", "invalid or repeated expert ID"),
+    ("duplicate", "invalid or repeated expert ID"),
+    ("layer", "invalid layer"),
+    ("gate", "invalid saliency values"),
+    ("count", "--keep-n must be between"),
+])
+def test_complete_geometry_rejects_invalid_traces(tmp_path, damage, reason):
+    out, p = tmp_path / "plan.json", tmp_path / "trace.jsonl"
+    records = [dict(r) for r in RECORDS]
+    keep = "2"
+    if damage == "missing":
+        records = [r for r in records if r["layer"] == 0]
+    elif damage == "short":
+        records = records[:5]
+    elif damage == "id":
+        records[0]["experts"] = [4]
+    elif damage == "duplicate":
+        records[0].update(experts=[0, 0], gates=[1, 1])
+    elif damage == "layer":
+        records[0]["layer"] = 3
+    elif damage == "gate":
+        records[0]["gates"] = [float("nan")]
+    else:
+        keep = "1"
+    p.write_text("\n".join(json.dumps(r) for r in records))
+    proc = _run(str(p), "--keep-n", keep, "--out", str(out), *GEOMETRY)
+    assert proc.returncode != 0 and reason in proc.stderr
+    assert not out.exists()

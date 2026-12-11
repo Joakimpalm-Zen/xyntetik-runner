@@ -3290,6 +3290,9 @@ static bool quantize_job_check_prune(quantize_job *J, const char *in_path) {
     J->n_blocks = gguf_get_u32(&J->g, bc_key, 0);
     J->layer_counts = calloc(J->n_blocks ? J->n_blocks : 1, sizeof(uint32_t));
     if (!J->layer_counts) return false;
+    char used_key[128];
+    snprintf(used_key, sizeof used_key, "%s.expert_used_count", parch);
+    uint32_t used = gguf_get_u32(&J->g, used_key, 0);
     int n_moe_layers = 0, n_moe_seen = 0;
     bool any_pruned = false, all_equal = true;
     int first_count = -1;
@@ -3309,6 +3312,11 @@ static bool quantize_job_check_prune(quantize_job *J, const char *in_path) {
         int final_count = (int)orig_n;
         if (pl) {
             n_moe_seen++;
+            if ((uint32_t)pl->n_ids < used) {
+                fprintf(stderr, "error: prune-plan layer_%d keeps %d experts, "
+                        "fewer than expert_used_count=%u\n", layer, pl->n_ids, used);
+                return false;
+            }
             for (int j = 0; j < pl->n_ids; j++)
                 if (pl->ids[j] >= orig_n) {
                     fprintf(stderr, "error: prune-plan layer_%d lists "

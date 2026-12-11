@@ -28,6 +28,11 @@ coverage arithmetic either way, prints per-layer and overall realized
 coverage to stderr so a --keep-n run can be sanity-checked against a
 target coverage number without switching modes.
 
+With --trunk-layers, --experts and --experts-used together, require complete
+trunk coverage and enough distinct observed experts for every keep count.
+--keep-mtp explicitly excludes a single NextN block just after the trunk.
+Equal saliency scores are ordered by expert ID.
+
 --precision-out additionally writes a hot/cold split (globally, pooled
 across every layer) for a later selective-precision quantize pass: the
 top --hot-fraction of (layer, expert) pairs by saliency are "hot" (stay at
@@ -35,11 +40,12 @@ higher precision), the rest "cold" (candidates for a lower-bit tier).
 """
 import argparse
 import json
+import math
 import sys
 from collections import defaultdict
 
 
-def load_saliency(paths, use_norms):
+def load_saliency(paths, use_norms, trunk_layers=None, experts_count=None, keep_mtp=False):
     """-> {layer: {expert: score}}"""
     mass = defaultdict(lambda: defaultdict(float))
     for path in paths:
@@ -53,6 +59,21 @@ def load_saliency(paths, use_norms):
                 experts = rec["experts"]
                 gates = rec["gates"]
                 norms = rec.get("norms") if use_norms else None
+                if trunk_layers is not None:
+                    if type(layer) is not int or not 0 <= layer < trunk_layers + int(keep_mtp):
+                        raise ValueError(f"invalid layer {layer!r} in {path}")
+                    if (not isinstance(experts, list) or not experts
+                            or any(type(e) is not int or not 0 <= e < experts_count
+                                          for e in experts) or len(set(experts)) != len(experts)):
+                        raise ValueError(f"invalid or repeated expert ID in layer {layer}")
+                    values = [gates] + ([norms] if use_norms else [])
+                    for v in values:
+                        if (not isinstance(v, list) or len(v) != len(experts)
+                                or any(type(x) not in (int, float) or not math.isfinite(x)
+                                       or x < 0 for x in v)):
+                            raise ValueError(f"invalid saliency values in layer {layer}")
+                    if layer == trunk_layers:
+                        continue  # explicitly leave the single NextN block alone
                 for i, e in enumerate(experts):
                     w = gates[i]
                     if use_norms:
@@ -64,10 +85,8 @@ def load_saliency(paths, use_norms):
 
 
 def _ranked(scores):
-    # sorted() is stable: equal-score experts keep the order they were
-    # first seen in the trace, so a synthetic test's tie-breaking is
-    # reproducible rather than dict-hash-order-dependent.
-    return sorted(scores.items(), key=lambda kv: -kv[1])
+    # Equal scores use the original expert ID, independent of trace order.
+    return sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
 
 
 def plan_keep_n(mass, n):
@@ -81,7 +100,7 @@ def plan_keep_n(mass, n):
     return plan, coverage
 
 
-def plan_coverage(mass, threshold):
+def plan_coverage(mass, threshold, min_keep=1):
     plan, coverage = {}, {}
     for layer, scores in mass.items():
         ranked = _ranked(scores)
@@ -89,7 +108,7 @@ def plan_coverage(mass, threshold):
         target = threshold * total
         acc, kept = 0.0, []
         for e, v in ranked:
-            if acc >= target and kept:
+            if acc >= target and len(kept) >= min_keep:
                 break
             kept.append(e)
             acc += v
@@ -103,7 +122,7 @@ def hot_cold(mass, hot_fraction):
     for layer, scores in mass.items():
         for e, v in scores.items():
             pairs.append((v, layer, e))
-    pairs.sort(key=lambda x: -x[0])
+    pairs.sort(key=lambda x: (-x[0], x[1], x[2]))
     n_hot = int(round(len(pairs) * hot_fraction))
     hot = [[layer, e] for _, layer, e in pairs[:n_hot]]
     cold = [[layer, e] for _, layer, e in pairs[n_hot:]]
@@ -116,6 +135,11 @@ def main(argv):
     ap.add_argument("traces", nargs="+", help="RUNNER_MOE_TRACE JSONL file(s)")
     ap.add_argument("--keep-n", type=int, help="uniform per-layer expert count to keep")
     ap.add_argument("--coverage", type=float, help="per-layer saliency-mass coverage target (0-1)")
+    ap.add_argument("--trunk-layers", type=int, help="require this many trunk layers (IDs 0..N-1)")
+    ap.add_argument("--experts", type=int, help="original expert count in every trunk layer")
+    ap.add_argument("--experts-used", type=int, help="minimum experts retained per layer")
+    ap.add_argument("--keep-mtp", action="store_true",
+                    help="exclude the single NextN layer (ID --trunk-layers) from the plan")
     ap.add_argument("--use-norms", action="store_true",
                      help="weight saliency by gate*norm instead of gate mass alone")
     ap.add_argument("--out", required=True, help="--prune-experts JSON output path")
@@ -127,14 +151,38 @@ def main(argv):
     if (args.keep_n is None) == (args.coverage is None):
         ap.error("exactly one of --keep-n or --coverage is required")
 
-    mass = load_saliency(args.traces, args.use_norms)
+    geometry = (args.trunk_layers, args.experts, args.experts_used)
+    strict = any(v is not None for v in geometry)
+    if strict and (not all(v is not None and v > 0 for v in geometry)
+                   or args.experts_used > args.experts):
+        ap.error("--trunk-layers, --experts and --experts-used need a valid geometry together")
+    if args.keep_mtp and not strict:
+        ap.error("--keep-mtp needs trunk geometry")
+    minimum = args.experts_used if strict else 1
+    if args.keep_n is not None and (args.keep_n < minimum or
+                                    (strict and args.keep_n > args.experts)):
+        ap.error("--keep-n must be between experts used and expert count")
+    if args.coverage is not None and not 0 < args.coverage <= 1:
+        ap.error("--coverage must be in (0,1]")
+    if not 0 <= args.hot_fraction <= 1:
+        ap.error("--hot-fraction must be in [0,1]")
+    try:
+        mass = load_saliency(args.traces, args.use_norms, args.trunk_layers,
+                             args.experts, args.keep_mtp)
+    except (ValueError, KeyError, TypeError, OSError, OverflowError) as exc:
+        ap.error(str(exc))
     if not mass:
         ap.error(f"no MoE routing records found in {args.traces}")
 
+    layers = range(args.trunk_layers) if strict else sorted(mass)
+    need = args.keep_n if args.keep_n is not None else minimum
+    for layer in layers:
+        if len(mass.get(layer, {})) < need:
+            ap.error(f"layer {layer} has fewer than {need} observed experts")
     if args.keep_n is not None:
         plan, coverage = plan_keep_n(mass, args.keep_n)
     else:
-        plan, coverage = plan_coverage(mass, args.coverage)
+        plan, coverage = plan_coverage(mass, args.coverage, minimum)
 
     out_plan = {f"layer_{l}": plan[l] for l in sorted(plan)}
     with open(args.out, "w") as f:

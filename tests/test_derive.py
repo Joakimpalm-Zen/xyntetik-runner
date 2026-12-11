@@ -1275,3 +1275,30 @@ def test_a_failed_interval_for_a_compared_file_writes_no_card(runner_bin, tmp_pa
                        env={**os.environ, "RUNNER_TEST_DERIVE_INTERVAL_FAIL": "1"})
     assert p.returncode != 0 and "--compare other file" in p.stderr and "no verdict is given without it" in p.stderr
     assert not bad.exists()
+
+
+def test_derive_strict_type_plan_forwards_and_records_written_types(runner_bin, tmp_path):
+    parent = make_parent(tmp_path)
+    plan, out = tmp_path / "plan.json", tmp_path / "strict.gguf"
+    plan.write_text(json.dumps({"default": "keep", "rules": [
+        {"name": "blk.0.attn_q.weight", "type": "q8_0"}
+    ]}))
+    rc, _, err = derive(runner_bin, parent, out, "--type-plan", str(plan), "--type-plan-strict")
+    assert rc == 0, err
+    rec = json.loads(pathlib.Path(str(out) + ".derive.json").read_text())
+    assert rec["recipe"]["type_plan_strict"] is True
+    assert "--type-plan-strict" in rec["command"]
+    assert rec["file"]["tensor_types"]["blk.0.attn_q.weight"].lower() == "q8_0"
+    assert rec["file"]["tensor_types"]["token_embd.weight"].lower() == "f32"
+
+
+@pytest.mark.parametrize("typ", ["q4_k", "iq2_s"])
+def test_derive_strict_type_plan_decline_leaves_no_output(runner_bin, tmp_path, typ):
+    parent = make_parent(tmp_path)
+    plan, out = tmp_path / "plan.json", tmp_path / "bad.gguf"
+    plan.write_text(json.dumps({"default": "keep", "rules": [
+        {"name": "blk.0.attn_q.weight", "type": typ}
+    ]}))
+    rc, _, err = derive(runner_bin, parent, out, "--type-plan", str(plan), "--type-plan-strict")
+    assert rc != 0 and "the rewrite failed" in err, err
+    assert not list(tmp_path.glob("bad.gguf*"))

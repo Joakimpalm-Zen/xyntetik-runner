@@ -1,0 +1,1 @@
+- Qwen4 expert pruning now validates every block's expert counts and banks, including the optional NextN head, and distinguishes pruned geometry from the checked model. Derive accepts strict type plans and records the types actually written, and the pruning-plan tool can require complete trunk coverage while preserving NextN.

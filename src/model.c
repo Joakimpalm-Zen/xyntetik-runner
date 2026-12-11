@@ -3802,7 +3802,7 @@ static bool qwen4_geometry_equal(const model_t *m, const qwen4_geometry *q) {
 }
 
 const char *qwen4_checked_geometry(const model_t *m) {
-    if (!m || !m->qwen4_text_export || !m->qsa) return NULL;
+    if (!m || !m->qwen4_text_export || !m->qsa || m->qwen4_pruned_experts) return NULL;
     for (size_t i = 0; i < sizeof QWEN4_CHECKED / sizeof QWEN4_CHECKED[0]; i++)
         if (qwen4_geometry_equal(m, &QWEN4_CHECKED[i])) return QWEN4_CHECKED[i].name;
     const char *seam = getenv("RUNNER_TEST_QWEN4_CHECKED_TOY");
@@ -4964,6 +4964,24 @@ static bool bind_mtp_layers(model_t *m, gguf_file *g, const char *arch, const mo
                         : ex_n != 1 ? "the companion must declare exactly one predictor block"
                         : ex_blk - ex_n != m->n_layer ? "the companion's depth differs from the trunk"
                         : NULL;
+        // Attachment keeps the trunk's metadata. Check an explicit count
+        // declaration in the companion against its own predictor router
+        // before losing access to that metadata.
+        if (!why && m->ad->id == ARCH_QWEN4EXP) {
+            gguf_kv *pl = gguf_get(&ex, AK("expert_count_per_layer"));
+            if (pl) {
+                gguf_tensor *r = opt_tensor(&ex, "blk.%d.ffn_gate_inp.weight", m->n_layer);
+                if (pl->type != GGUF_T_ARR || pl->arr_type != GGUF_T_U32 ||
+                    pl->arr_n != (uint64_t)ex_blk || !pl->arr_raw) {
+                    why = "companion expert_count_per_layer must have one u32 per block";
+                } else {
+                    uint32_t count;
+                    memcpy(&count, (const uint8_t *)pl->arr_raw + 4u * (uint64_t)m->n_layer, 4);
+                    if (!r || r->n_dims != 2 || r->ne[1] != count)
+                        why = "companion expert_count_per_layer disagrees with predictor router";
+                }
+            }
+        }
         if (why || !(m->plan_only ? gguf_attach_header(g, &ex) : gguf_attach(g, &ex))) {
             bind_err(m, "error: --mtp-file: %s\n", why ? why : "out of memory");
             gguf_close(&ex);
@@ -6127,10 +6145,15 @@ static bool bind_meta_moe(model_t *m, gguf_file *g, const char *arch) {
     m->n_expert = (int)n_expert_raw;
     {
         gguf_kv *pl = gguf_get(g, AK("expert_count_per_layer"));
+        // Qwen4's rewrite describes every declared block, including the
+        // embedded NextN predictor even when it is not consumed.
+        int blocks = m->n_layer;
+        if (m->ad->id == ARCH_QWEN4EXP && !m->mtp_external)
+            blocks += m->mtp_layers;
         if (pl && (pl->type != GGUF_T_ARR || pl->arr_type != GGUF_T_U32 ||
-                   pl->arr_n != (uint64_t)m->n_layer)) {
+                   pl->arr_n != (uint64_t)blocks || !pl->arr_raw)) {
             bind_err(m, "error: %s must be a u32 array with one entry per "
-                    "block (%d), got %llu\n", key, m->n_layer,
+                    "block (%d), got %llu\n", key, blocks,
                     (unsigned long long)(pl->type == GGUF_T_ARR ? pl->arr_n : 0));
             return false;
         }
@@ -6865,7 +6888,8 @@ static bool bind_layer_moe(model_t *m, gguf_file *g, layer_t *l, int i, bool *ok
         return false;
     }
     l->n_expert = (int)l->ffn_gate_inp->ne[1];
-    if (!declared_layer_experts_ok(g, i, l->n_expert)) return false;
+    if (!(m->ad->id == ARCH_QWEN4EXP && m->mtp_external && i >= m->n_layer) &&
+        !declared_layer_experts_ok(g, i, l->n_expert)) return false;
     if (l->n_expert < m->n_expert_used || l->n_expert > m->n_expert) {
         bind_err(m, "error: blk.%d declares %d experts via "
                  "ffn_gate_inp, outside [n_expert_used=%d, "
@@ -7435,9 +7459,49 @@ static bool model_plan(model_t *m, gguf_file *g, const model_params *p) {
 // names, found, typed and shape-checked against it and its f32 vectors
 // converted, block by block (bind_layer), then the NextN/MTP head when p->mtp
 // asks for one, the Clef head and the ids a checkpoint must never emit.
+// Validate the expert geometry of even an inactive NextN block. Fit's dry
+// tensor bind and a load use this same header-only check; the global count
+// is a ceiling, not evidence that each layer still has the checked count.
+static bool bind_qwen4_expert_geometry(model_t *m, gguf_file *g) {
+    if (m->ad->id != ARCH_QWEN4EXP || !m->n_expert) return true;
+    for (int i = 0; i < m->n_layer + m->mtp_layers; i++) {
+        bool ok = true;
+        gguf_tensor *r = need_tensor(g, "blk.%d.ffn_gate_inp.weight", i, &ok);
+        if (!ok) return false;
+        if (r->n_dims != 2 || r->ne[0] != (uint64_t)m->n_embd ||
+            r->ne[1] < (uint64_t)m->n_expert_used || r->ne[1] > (uint64_t)m->n_expert) {
+            bind_err(m, "error: blk.%d ffn_gate_inp must have shape [%d,K] "
+                     "with K in [n_expert_used=%d, expert_count=%d]\n",
+                     i, m->n_embd, m->n_expert_used, m->n_expert);
+            return false;
+        }
+        int n = (int)r->ne[1];
+        if (!check_type(r, "ffn_gate_inp", i) ||
+            ((!m->mtp_external || i < m->n_layer) &&
+             !declared_layer_experts_ok(g, i, n))) return false;
+        const char *const names[] = {
+            "blk.%d.ffn_gate_exps.weight", "blk.%d.ffn_up_exps.weight",
+            "blk.%d.ffn_down_exps.weight",
+        };
+        for (int b = 0; b < 3; b++) {
+            gguf_tensor *t = need_tensor(g, names[b], i, &ok);
+            if (!ok) return false;
+            if (t->n_dims != 3) {
+                bind_err(m, "error: %s must be a 3D expert bank\n", t->name);
+                return false;
+            }
+            if (!check_shape3(t, b == 2 ? m->n_ff_exp : m->n_embd,
+                              b == 2 ? m->n_embd : m->n_ff_exp, n, t->name, i))
+                return false;
+        }
+        if (n != m->n_expert) m->qwen4_pruned_experts = true;
+    }
+    return true;
+}
+
 static bool bind_tensors(model_t *m, gguf_file *g, const model_params *p) {
     const char *arch = gguf_get_str(g, "general.architecture", "?");
-    if (!bind_global_tensors(m, g)) return false;
+    if (!bind_qwen4_expert_geometry(m, g) || !bind_global_tensors(m, g)) return false;
 
     // one spare slot: block n_layer is the NextN/MTP head when consumed
     m->layers = calloc(m->n_layer + 1, sizeof(layer_t));
