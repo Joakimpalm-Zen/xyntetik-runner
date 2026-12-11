@@ -7559,7 +7559,7 @@ static bool moe_twin_groups(gpu_t *g, int tn, int used, int ne,
 }
 
 static bool gpu_moe_ffn_twin(gpu_t *g, model_t *m, const layer_t *ly, int tn,
-                             int xdim) {
+                             int xdim, bool micro) {
     int n_embd = m->n_embd, ne = ly->n_expert, used = m->n_expert_used;
     int nff = m->n_ff_exp;
     int l = (int)(ly - m->layers);
@@ -7568,9 +7568,12 @@ static bool gpu_moe_ffn_twin(gpu_t *g, model_t *m, const layer_t *ly, int tn,
     // routing as the fused path does it: the router with each column's
     // batch-1 bits (the gpt-oss router bias riding it), then the routing
     // kernel for the tile
-    if (!enc_router(g, m, ly->ffn_gate_inp, g->xb, xdim, g->moe_logits, n_embd, ne,
-                    g->sw->gib[l], tn))
-        return false;
+    bool routed = micro
+        ? enc_mv_batch(g, m, ly->ffn_gate_inp, g->xb, g->moe_logits, n_embd, ne,
+                       g->sw->gib[l], tn, xdim, ne)
+        : enc_router(g, m, ly->ffn_gate_inp, g->xb, xdim, g->moe_logits, n_embd, ne,
+                     g->sw->gib[l], tn);
+    if (!routed) return false;
     if (!enc_moe_route(g, g->moe_logits, g->moe_sel, g->moe_selw, ne, used,
                        tn, ne, l, 0))
         return false;
@@ -7618,7 +7621,7 @@ static bool gpu_moe_ffn_path(gpu_t *g, model_t *m, const layer_t *ly, int tn,
         // twins, so it keeps the fused path)
         if (tn > 8 && g->moe_twin_ok && moe_twin_on(m) && !gpu_q8x_on() &&
             (long)tn * m->n_expert_used >= 4L * ly->n_expert)
-            return gpu_moe_ffn_twin(g, m, ly, tn, xdim);
+            return gpu_moe_ffn_twin(g, m, ly, tn, xdim, false);
         return gpu_moe_ffn_fused(g, m, ly, tn, xdim);
     }
     return gpu_moe_ffn_eager(g, m, ly, tn, xdim);
@@ -9615,20 +9618,25 @@ static bool tile_branch_out(gpu_t *g, model_t *m, CUdeviceptr post_norm, int tn,
 
 // The shared expert, the device twin of shexp_add, added into the routed
 // experts' output.
-static bool tile_shexp(gpu_t *g, model_t *m, layer_t *ly, int tn, int xdim) {
+static bool tile_shexp(gpu_t *g, model_t *m, layer_t *ly, int tn, int xdim,
+                        bool micro) {
     int n_embd = m->n_embd;
     bool ok = true;
+    // A microbatch uses the decode projections, not the tolerance-oriented
+    // prefill GEMM, for the same shared FFN and its optional sigmoid gate.
+    bool (*project)(gpu_t *, model_t *, gguf_tensor *, CUdeviceptr, CUdeviceptr,
+                    int, int, CUdeviceptr, int, int, int) = micro ? enc_mv_batch : enc_mv;
     // the device twin of shexp_add:
     // out += sigmoid(gate_inp_shexp . in) * down(act(gate(in)) * up(in)),
     // or without the sigmoid where the file has no gate_inp_shexp
     int nf = m->n_ff_shexp;
-    ok = ok && enc_mv(g, m, ly->w_up_shexp, g->shexp_in, g->shexp_u, n_embd, nf, 0, tn, xdim, nf)
-            && enc_mv(g, m, ly->w_gate_shexp, g->shexp_in, g->shexp_g, n_embd, nf, 0, tn, xdim, nf)
+    ok = ok && project(g, m, ly->w_up_shexp, g->shexp_in, g->shexp_u, n_embd, nf, 0, tn, xdim, nf)
+            && project(g, m, ly->w_gate_shexp, g->shexp_in, g->shexp_g, n_embd, nf, 0, tn, xdim, nf)
             && enc_actmul(g, m, g->shexp_g, g->shexp_u, tn * nf)
-            && enc_mv(g, m, ly->w_down_shexp, g->shexp_g, g->shexp_o, nf, n_embd, 0, tn, nf, n_embd);
+            && project(g, m, ly->w_down_shexp, g->shexp_g, g->shexp_o, nf, n_embd, 0, tn, nf, n_embd);
     if (!ly->ffn_gate_inp_shexp)    // DeepSeek-style, ungated (R4.4.5 c0b)
         return ok && enc_add(g, g->xb, g->shexp_o, n_embd, tn, xdim, n_embd);
-    ok = ok && enc_mv(g, m, ly->ffn_gate_inp_shexp, g->shexp_in, g->shexp_gate, n_embd, 1, 0, tn, xdim, 1);
+    ok = ok && project(g, m, ly->ffn_gate_inp_shexp, g->shexp_in, g->shexp_gate, n_embd, 1, 0, tn, xdim, 1);
     if (ok) {
         int vs = n_embd;
         void *pa[] = { &g->xb, &g->shexp_o, &g->shexp_gate, &n_embd, &xdim, &vs };
@@ -9838,7 +9846,7 @@ static bool fwd_tile(gpu_t *g, model_t *m, const int32_t *tokens, int tn,
                               : cu.MemcpyDtoD(g->shexp_in, g->xb, shexp_bytes)) != 0)
                 return false;
             ok = ok && gpu_moe_ffn(g, m, ly, tn, xdim);  // writes FFN output into g->xb
-            if (ok && shexp) ok = tile_shexp(g, m, ly, tn, xdim);
+            if (ok && shexp) ok = tile_shexp(g, m, ly, tn, xdim, false);
             prof_mark(g, PH_MATVEC);
         } else {
             ok = ok && tile_ffn_in(g, m, ly, l, tn, xdim);
@@ -10155,39 +10163,78 @@ static const char *batch_moe_check(const gpu_t *g, const model_t *m) {
     if (m->cpu_moe || m->moe_hot_n)
         return "MoE host-spilled experts (--cpu-moe) have no CUDA microbatch path";
     if (m->n_embd_ple > 0)
-        return "Gemma-4 MoE per-layer embeddings have no CUDA microbatch path";
+        return "MoE per-layer embeddings have no CUDA microbatch path";
     if (m->n_removed > 0)
-        return "Gemma-4 MoE removed sublayers have no CUDA microbatch path";
+        return "MoE removed sublayers have no CUDA microbatch path";
+    if (m->qwen35 || m->lfm2 || m->granite_hybrid || m->nemotron_h)
+        return "MoE hybrid token mixer has no CUDA sparse microbatch path";
+    if (m->moe_latent > 0)
+        return "latent MoE expert projections have no CUDA microbatch path";
+    if (!model_moe_router_is_plain_any_norm(m)) {
+        if (m->expert_gating != EXPERT_GATE_SOFTMAX)
+            return "MoE router activation is not softmax (requires host gating)";
+        if (m->n_expert_groups > 1)
+            return "MoE router expert groups require host gating";
+        return "MoE router weight scaling requires host gating";
+    }
     if (!g->moe_fused_ok || !g->sw->f_moe_route || !g->sw->f_moe_actmul ||
         !g->sw->f_moe_gather || !g->sw->f_moe_sum_tile)
-        return "Gemma-4 MoE requires fused device expert routing for microbatch";
+        return "MoE requires fused device expert routing (no eager or split-layout microbatch)";
     if (g->route_trace || g->replay_tab)
         return "MoE trace or replay requires sequential GPU forwards";
     if (m->n_expert < 1 || m->n_expert > MOE_ROUTE_MAX ||
         m->n_expert_used < 1 || m->n_expert_used > MOE_MAX_USED ||
+        m->n_expert_used > m->n_expert || m->n_ff_exp < 1 ||
         g->win < MODEL_BATCH_MAX || !moe_micro_token_chunk(g->win, m->n_expert_used) ||
         !g->moe_gidx || !g->h_moe_gidx ||
         !g->moe_gath || !g->moe_hb || !g->moe_eout || !g->moe_sel ||
-        !g->moe_selw || !g->moe_logits || !g->g_scr)
-        return "Gemma-4 MoE expert geometry or device scratch has no microbatch path";
+        !g->moe_selw || !g->moe_logits || (m->moe_gemma && !g->g_scr))
+        return "MoE expert geometry or device scratch has no microbatch path";
     if (g->moe_limb_ok && (g->moe_lcols < g->win || !g->sw->f_moe_limb_quant ||
                            !g->sw->f_moe_limb_q4_0))
-        return "Gemma-4 MoE limb scratch or kernels unavailable for microbatch";
+        return "MoE limb scratch or kernels unavailable for microbatch";
     for (int l = 0; l < m->n_layer; l++) {
         const layer_t *ly = &m->layers[l];
+        if (ly->skip_mixer || ly->skip_ffn || (m->l_no_attn && m->l_no_attn[l]))
+            return "MoE layer with omitted attention or FFN has no microbatch path";
         if (!ly->is_moe && !ly->moe_gemma) continue;
-        if (!ly->is_moe || !ly->moe_gemma || ly->moe_split ||
-            !g->sw->g_pn1 || !g->sw->g_prn2 || !g->sw->g_pn2 ||
-            !g->sw->g_gis || !g->sw->g_dsc || !g->sw->g_pn1[l] ||
-            !g->sw->g_prn2[l] || !g->sw->g_pn2[l] ||
-            !g->sw->g_gis[l] || !g->sw->g_dsc[l] ||
-            !ly->ffn_gate_inp || !ly->ffn_gate_up_exps || !ly->ffn_down_exps ||
-            ly->n_expert < m->n_expert_used || ly->n_expert > m->n_expert)
-            return "Gemma-4 MoE layer layout has no CUDA microbatch path";
-        const gguf_tensor *w[] = {ly->ffn_gate_up_exps, ly->ffn_down_exps};
+        if (!ly->is_moe || ly->moe_split ||
+            !ly->ffn_gate_inp || !ly->ffn_down_exps || ly->exp_probs_b ||
+            ly->n_expert < m->n_expert_used || ly->n_expert > m->n_expert ||
+            (ly->n_ff_exp > 0 && ly->n_ff_exp != m->n_ff_exp))
+            return "MoE layer layout or selection bias has no CUDA microbatch path";
+        if (ly->moe_gemma) {
+            if (!ly->ffn_gate_up_exps ||
+                !g->sw->g_pn1 || !g->sw->g_prn2 || !g->sw->g_pn2 ||
+                !g->sw->g_gis || !g->sw->g_dsc || !g->sw->g_pn1[l] ||
+                !g->sw->g_prn2[l] || !g->sw->g_pn2[l] ||
+                !g->sw->g_gis[l] || !g->sw->g_dsc[l])
+                return "Gemma-4 MoE fused gate/up or branch norms unavailable for microbatch";
+        } else {
+            if (!ly->ffn_gate_exps || !ly->ffn_up_exps || !g->moe_hb2 ||
+                !g->sw->moe_ones || !g->sw->gib || !g->sw->geb ||
+                !g->sw->ueb || !g->sw->deb ||
+                (ly->ffn_gate_inp_b && !g->sw->gib[l]) ||
+                (ly->ffn_gate_exps_b && !g->sw->geb[l]) ||
+                (ly->ffn_up_exps_b && !g->sw->ueb[l]) ||
+                (ly->ffn_down_exps_b && !g->sw->deb[l]))
+                return "MoE separate expert projection or bias binding unavailable for microbatch";
+            if (ly->w_up_shexp || ly->w_gate_shexp || ly->w_down_shexp ||
+                ly->ffn_gate_inp_shexp) {
+                if (m->n_ff_shexp < 1 || !ly->w_up_shexp ||
+                    !ly->w_gate_shexp || !ly->w_down_shexp ||
+                    !g->shexp_in || !g->shexp_g || !g->shexp_u || !g->shexp_o ||
+                    (ly->ffn_gate_inp_shexp && (!g->shexp_gate || !g->sw->f_axpy_sigmoid)))
+                    return "MoE shared expert layout or scratch unavailable for microbatch";
+            }
+        }
+        const gguf_tensor *w[] = {
+            ly->moe_gemma ? ly->ffn_gate_up_exps : ly->ffn_gate_exps,
+            ly->moe_gemma ? NULL : ly->ffn_up_exps, ly->ffn_down_exps,
+        };
         for (size_t j = 0; j < sizeof(w)/sizeof(*w); j++)
-            if (!moe_indirect_type_ok(w[j]->type) || !g->sw->f_moe_mv[w[j]->type])
-                return "Gemma-4 MoE expert type lacks the solo indirect kernel";
+            if (w[j] && (!moe_indirect_type_ok(w[j]->type) || !g->sw->f_moe_mv[w[j]->type]))
+                return "MoE expert type lacks the solo indirect kernel";
     }
     return NULL;
 }
@@ -10197,7 +10244,7 @@ static const char *batch_moe_check(const gpu_t *g, const model_t *m) {
 // banks use the existing by-expert GEMM twins instead. Decide at creation
 // because the grouped path reads routing back and cannot capture a graph.
 static bool batch_moe_groups(const gpu_t *g, const model_t *m) {
-    return m->moe_gemma && g->moe_twin_ok && moe_twin_on(m) && !gpu_q8x_on() &&
+    return m->n_expert > 0 && g->moe_twin_ok && moe_twin_on(m) && !gpu_q8x_on() &&
            g->moe_slots && g->moe_gpos && g->moe_gsel &&
            g->h_moe_gsel && g->h_moe_gpos && g->h_moe_sel && g->h_moe_selw &&
            g->h_moe_gw && g->moe_gw && g->moe_dout && g->sw->f_moe_place &&
@@ -10248,8 +10295,8 @@ static bool batch_eligible(model_t **seqs, int n, gpu_t **lead_out,
                 snprintf(why, why_cap, "LoRA adapter on MoE model has no CUDA microbatch path");
             return false;
         }
-        // fwd_batch covers dense FFNs and the gemma-4 dual branch; other
-        // sparse expert layouts still decline. It neither projects the
+        // fwd_batch covers dense FFNs, Gemma-4's dual branch and standard
+        // separate gate/up/down expert banks. It neither projects the
         // attention output gate nor skips rope on nope_on_full layers:
         // keep all of those on fwd_tile. qwen35 has a mixer path since R3.82
         // (fwd_batch_q35_mixer: each column the solo step's kernels on its
@@ -10261,18 +10308,12 @@ static bool batch_eligible(model_t **seqs, int n, gpu_t **lead_out,
         // attention temperature (mistral3's scales every layer's Q by a
         // per-position factor fwd_batch does not apply); the same check in
         // gpu_batch_decode stays as the runtime backstop.
-        if (m->moe_gemma) {
+        if (m->n_expert > 0 || m->moe_gemma) {
             const char *moe_why = batch_moe_check(g, m);
             if (moe_why) {
                 if (why && why_cap) snprintf(why, why_cap, "%s", moe_why);
                 return false;
             }
-        }
-        if (m->n_expert > 0 && !m->moe_gemma) {
-            if (why && why_cap)
-                snprintf(why, why_cap, "MoE model (%d experts; sparse experts have no microbatch path yet)",
-                         m->n_expert);
-            return false;
         }
         if (m->qwen35 && !batch_q35_on()) {
             if (why && why_cap) snprintf(why, why_cap, "disabled by RUNNER_BATCH_QWEN35=0");
@@ -10324,7 +10365,7 @@ static bool batch_eligible(model_t **seqs, int n, gpu_t **lead_out,
             if (why && why_cap) snprintf(why, why_cap, "%s", lora_why);
             return false;
         }
-        if (m->moe_gemma && (g->moe_limb_ok != lead->moe_limb_ok ||
+        if (m->n_expert > 0 && (g->moe_limb_ok != lead->moe_limb_ok ||
                              g->moe_renorm != lead->moe_renorm)) {
             if (why && why_cap) snprintf(why, why_cap, "MoE slots use different expert arithmetic routes");
             return false;
@@ -10361,21 +10402,24 @@ static bool batch_eligible(model_t **seqs, int n, gpu_t **lead_out,
                     snprintf(why, why_cap, "qwen35 attention gate kernels not available");
                 return false;
             }
-            // fwd_batch implements the gated dense transformer loop only.
-            // Apertus is dense but deliberately has no w_gate (its FFN is
-            // up -> xIELU -> down); admitting it would hand NULL to
-            // enc_mv_batch below. Keep it on the bit-identical sequential GPU
-            // path until the batched loop has an explicit ungated branch.
-            if (!ly->wq || !ly->wo || !ly->w_gate ||
-                !ly->w_up || !ly->w_down ||
+            // A standard routed FFN has no dense gate/up/down tensors; its
+            // expert stack was checked above. The dense and Gemma branches
+            // still require all three (Apertus has no dense gate).
+            bool routed = ly->is_moe && !ly->moe_gemma;
+            if (!ly->wq || !ly->wo ||
+                (!routed && (!ly->w_gate || !ly->w_up || !ly->w_down)) ||
                 (model_kv_owner(m, l) == l && !ly->wk)) {
                 if (why && why_cap)
                     snprintf(why, why_cap, "ungated or non-standard transformer layer has no microbatch path");
                 return false;
             }
             const gguf_tensor *ws[] = { ly->wq, ly->wk, ly->wv, ly->wo,
-                                        ly->w_gate, ly->w_up, ly->w_down,
-                                        ly->moe_gemma ? ly->ffn_gate_inp : NULL };
+                                        routed ? NULL : ly->w_gate,
+                                        routed ? NULL : ly->w_up,
+                                        routed ? NULL : ly->w_down,
+                                        ly->is_moe ? ly->ffn_gate_inp : NULL,
+                                        ly->w_gate_shexp, ly->w_up_shexp,
+                                        ly->w_down_shexp, ly->ffn_gate_inp_shexp };
             for (size_t k = 0; k < sizeof(ws) / sizeof(*ws); k++)
                 batch_check_tensor(g, ws[k], &miss);
         }
@@ -13173,6 +13217,10 @@ gpu_batch *gpu_batch_create(model_t **seqs, int n, char *why, size_t why_cap) {
             if (!b->graph_why)
                 b->graph_why = "a layer without a V projection that is not built on the stream (a synchronous memset)";
         }
+    if (m0->n_ff_shexp > 0 && !cu.MemcpyDtoDAsync) {
+        b->graph_bad = true;
+        if (!b->graph_why) b->graph_why = "shared expert input requires a synchronous device copy";
+    }
     b->moe_limb = lead->moe_limb_ok;
     b->moe_renorm = lead->moe_renorm;
     b->moe_grouped = batch_moe_groups(lead, m0);
@@ -13416,6 +13464,33 @@ static bool fwd_batch_q35_mixer(gpu_batch *B, model_t *m, const layer_t *ly, int
         && enc_lora(g, l, LW_SSMO, g->xb2, g->xb, inner, m->n_embd, tn, xdim, xdim);
 }
 
+// Standard sparse FFN (Mellum, Qwen3-MoE, Mixtral layouts). The caller
+// has normalized g->xb as in fwd_tile. Preserve that input for an always-on
+// shared expert before the routed branch overwrites it. The grouped and
+// flattened dispatches both use the fused solo slot arithmetic.
+static bool batch_sparse_ffn(gpu_t *g, model_t *m, layer_t *ly, int l,
+                              int tn, int xdim, bool grouped) {
+    bool shared = ly->w_up_shexp != NULL;
+    if (shared) {
+        size_t bytes = sizeof(float) * (size_t)tn * xdim;
+        if ((cu.MemcpyDtoDAsync
+                ? cu.MemcpyDtoDAsync(g->shexp_in, g->xb, bytes, g->stream)
+                : cu.MemcpyDtoD(g->shexp_in, g->xb, bytes)) != 0)
+            return false;
+    }
+    bool ok;
+    if (grouped) ok = gpu_moe_ffn_twin(g, m, ly, tn, xdim, true);
+    else {
+        int n = m->n_embd, ne = ly->n_expert, used = m->n_expert_used;
+        ok = enc_mv_batch(g, m, ly->ffn_gate_inp, g->xb, g->moe_logits,
+                          n, ne, g->sw->gib[l], tn, xdim, ne)
+          && enc_moe_route(g, g->moe_logits, g->moe_sel, g->moe_selw,
+                           ne, used, tn, ne, l, 0)
+          && moe_micro_experts(g, m, ly, l, g->xb, xdim, g->xb, xdim, tn);
+    }
+    return ok && (!shared || tile_shexp(g, m, ly, tn, xdim, true));
+}
+
 // The layer loop, structurally fwd_tile with tn = the microbatch width. Only
 // the position-bearing and KV-bearing kernels differ; every other launch is
 // the same call with a wider batch, and each already treats its columns
@@ -13537,6 +13612,12 @@ static bool fwd_batch(gpu_batch *B, model_t *m, int tn) {
             goto batch_ffn_done;
         }
         ok = ok && enc_branch_in(g, m, g->sw->ffn_norm[l], n_embd, tn, xdim);
+        if (ly->is_moe) {
+            bool grouped = B->moe_grouped &&
+                           (long)tn * m->n_expert_used >= 4L * m->n_expert;
+            ok = ok && batch_sparse_ffn(g, m, ly, l, tn, xdim, grouped);
+            goto batch_ffn_done;
+        }
         ok = ok && enc_mv_batch(g, m, ly->w_gate, g->xb, g->hb,  n_embd, ly->n_ff, 0, tn, xdim, m->n_ff)
                 && enc_lora(g, l, LW_GATE, g->xb, g->hb, n_embd, ly->n_ff, tn, xdim, m->n_ff);
         ok = ok && enc_mv_batch(g, m, ly->w_up,   g->xb, g->hb2, n_embd, ly->n_ff, 0, tn, xdim, m->n_ff)
@@ -13759,7 +13840,7 @@ static bool batch_decode_cols_run(gpu_batch *b, const int *idx, const int32_t *t
         }
         return false;
     }
-    if (m0->moe_gemma && (!g->moe_fused_ok || g->moe_limb_ok != b->moe_limb ||
+    if (m0->n_expert > 0 && (!g->moe_fused_ok || g->moe_limb_ok != b->moe_limb ||
                            g->moe_renorm != b->moe_renorm ||
                            m0->cpu_moe || g->route_trace || g->replay_tab))
         return false;
@@ -13774,7 +13855,7 @@ static bool batch_decode_cols_run(gpu_batch *b, const int *idx, const int32_t *t
         model_t *m = b->seqs[idx[i]];
         gpu_t   *gi = m->gpu;
         if (!gi || gi->sw != b->sw || m->gpu_layers < m->n_layer) return false;
-        if (m0->moe_gemma && (!gi->moe_fused_ok || gi->moe_limb_ok != b->moe_limb ||
+        if (m0->n_expert > 0 && (!gi->moe_fused_ok || gi->moe_limb_ok != b->moe_limb ||
                               gi->moe_renorm != b->moe_renorm || m->cpu_moe ||
                               gi->route_trace || gi->replay_tab))
             return false;
@@ -13815,7 +13896,7 @@ static bool batch_decode_cols_run(gpu_batch *b, const int *idx, const int32_t *t
     // The indirect expert path uses a constant slot-to-column map, uploaded
     // again before every step (the lead's prefill can reuse this scratch).
     // Neither it nor the captured graph depends on a host expert choice.
-    if (m0->moe_gemma && !(b->moe_grouped &&
+    if (m0->n_expert > 0 && !(b->moe_grouped &&
                            (long)n * m0->n_expert_used >= 4L * m0->n_expert)) {
         int used = m0->n_expert_used;
         moe_micro_slot_map(g->h_moe_gidx, n, used);

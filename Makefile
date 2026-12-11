@@ -1247,6 +1247,14 @@ test-cuda-batch-columns: runner $(TEST_CUDA_BATCH_COLS) test.gguf test-q8.gguf t
 	  RUNNER_REQUIRE_GRAPH_CAPTURE=1 ./$(TEST_CUDA_BATCH_COLS) $$f 64 moe 32; done
 	RUNNER_MOE_TWIN=0 RUNNER_REQUIRE_GRAPH_CAPTURE=1 ./$(TEST_CUDA_BATCH_COLS) test-batch-moe-q40.gguf 64 moe 32
 	RUNNER_MOE_LIMB=0 RUNNER_REQUIRE_GRAPH_CAPTURE=1 ./$(TEST_CUDA_BATCH_COLS) test-batch-moe-q40.gguf 64 moe 32
+	$(PYTHON) scripts/make-test-mellum.py test-batch-mellum
+	./$(RUNNER_EXE) --gpu off -m test-batch-mellum.gguf --quantize test-batch-mellum-q4k.gguf --quant q4_k > /dev/null 2>&1
+	./$(RUNNER_EXE) --gpu off -m test-batch-mellum.gguf --quantize test-batch-mellum-q8.gguf --quant q8_0 > /dev/null 2>&1
+	@set -e; \
+	for f in test-batch-mellum.gguf test-batch-mellum-mixed.gguf test-batch-mellum-q4k.gguf test-batch-mellum-q8.gguf \
+	         test-batch-moe.moe4.gguf test-batch-moe.gnonorm.gguf test-batch-moe.shexp.gguf test-batch-moe.shexpg.gguf test-batch-moe.gptoss-mxfp4.gguf; do \
+	  RUNNER_MOE_TWIN=1 RUNNER_REQUIRE_GRAPH_CAPTURE=1 ./$(TEST_CUDA_BATCH_COLS) $$f 64 moe 32; done
+	RUNNER_MOE_TWIN=0 RUNNER_REQUIRE_GRAPH_CAPTURE=1 ./$(TEST_CUDA_BATCH_COLS) test-batch-mellum-q4k.gguf 64 moe 32
 
 # Request cancellation at the engine's prefill/decode poll boundaries.  The
 # scheduler is included so its private batched loop is exercised without

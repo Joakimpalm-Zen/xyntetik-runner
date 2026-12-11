@@ -214,14 +214,19 @@ int main(void) {
         m[0].lora = NULL;
 
         m[0].n_expert = 4;
+        m[0].expert_gating = EXPERT_GATE_SIGMOID;
         ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) &&
-           strstr(why, "MoE") != NULL && strstr(why, "4 experts") != NULL,
-           "sparse MoE decline names MoE and expert count");
+           strstr(why, "MoE router") != NULL,
+           "sigmoid/group/scale sparse routing is not admitted to the softmax kernels");
+        m[0].expert_gating = EXPERT_GATE_SOFTMAX;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) &&
+           strstr(why, "fused device expert routing") != NULL,
+           "sparse eager or split expert route declines explicitly");
         m[0].n_expert = 0;
 
         m[0].moe_gemma = true;
         ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) &&
-           strstr(why, "MoE") != NULL && strstr(why, "Gemma-4") != NULL,
+           strstr(why, "fused device expert routing") != NULL,
            "Gemma-4 MoE without a fused device route declines explicitly");
         m[0].cpu_moe = true;
         ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) &&
@@ -234,6 +239,58 @@ int main(void) {
            "Gemma-4 MoE PLE declines explicitly");
         m[0].n_embd_ple = 0;
         m[0].moe_gemma = false;
+
+        // Driver-free admission with the separate-bank layout: ordinary
+        // attention, no dense FFN tensors, all required expert kernels and
+        // window scratch. Dummy handles are only tested for presence here.
+        CUdeviceptr bs[2] = {0, 0};
+        int index[16];
+        ew->f_moe_route = ew->f_moe_actmul = ew->f_moe_gather = ew->f_moe_sum_tile = &dummy_fn;
+        ew->f_moe_mv[T_Q4_K] = &dummy_fn;
+        ew->gib = ew->geb = ew->ueb = ew->deb = bs;
+        ew->moe_ones = 1;
+        for (int i = 0; i < 2; i++) {
+            g[i].moe_fused_ok = true;
+            g[i].win = 64;
+            g[i].h_moe_gidx = index;
+            g[i].moe_gidx = g[i].moe_gath = g[i].moe_hb = g[i].moe_hb2 = 1;
+            g[i].moe_eout = g[i].moe_sel = g[i].moe_selw = g[i].moe_logits = 1;
+            m[i].n_expert = 4; m[i].n_expert_used = 2; m[i].n_ff_exp = 256;
+            m[i].expert_gating = EXPERT_GATE_SOFTMAX;
+            ly[i].is_moe = true; ly[i].n_expert = 4;
+            ly[i].ffn_gate_inp = ly[i].ffn_gate_exps = ly[i].ffn_up_exps = ly[i].ffn_down_exps = &t_q4k;
+            ly[i].w_gate = ly[i].w_up = ly[i].w_down = NULL;
+        }
+        ck(batch_eligible(seqs, 2, &lead, why, sizeof why),
+           "standard fused sparse FFN admits without a dense gate/up/down");
+        m[1].lora = (struct lora_w *)&dummy_lora;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) &&
+           strstr(why, "LoRA adapter on MoE") != NULL,
+           "otherwise eligible standard MoE declines an adapted member by name");
+        m[1].lora = NULL;
+        g[1].moe_renorm = 1;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) &&
+           strstr(why, "different expert arithmetic routes"),
+           "different router normalization across slots declines");
+        g[1].moe_renorm = 0;
+        ly[0].ffn_down_exps = &t_q2k;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) &&
+           strstr(why, "expert type lacks the solo indirect kernel"),
+           "unsupported expert tensor type declines explicitly");
+        ly[0].ffn_down_exps = &t_q4k;
+        ly[0].w_up_shexp = &t_q4k;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) &&
+           strstr(why, "shared expert layout or scratch"),
+           "incomplete shared expert declines before the batch can launch");
+        ly[0].w_up_shexp = NULL;
+        for (int i = 0; i < 2; i++) {
+            m[i].n_expert = 0;
+            ly[i].is_moe = false; ly[i].n_expert = 0;
+            ly[i].w_gate = ly[i].w_up = ly[i].w_down = &t_q4k;
+            ly[i].ffn_gate_inp = ly[i].ffn_gate_exps = ly[i].ffn_up_exps = ly[i].ffn_down_exps = NULL;
+        }
+        ew->gib = ew->geb = ew->ueb = ew->deb = NULL;
+        ew->moe_ones = 0;
 
         // The existing 64-column scratch handles real Gemma's 8 picks and
         // width 8 in one pass. Larger top-k splits on whole token boundaries.
