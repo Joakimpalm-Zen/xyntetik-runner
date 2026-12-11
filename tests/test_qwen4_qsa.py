@@ -24,6 +24,7 @@ the byte gate, not by a reference.
 The model's arithmetic against the publisher's is the fixture-scale anchor's (the R22.11 receipt), not this test's.
 """
 import json
+import math
 import os
 import pathlib
 import struct
@@ -484,3 +485,108 @@ def test_cuda_qsa_matches_cpu_with_replay_and_trace(runner_bin, sparse, tmp_path
     rc, spec, err = run(runner_bin, mtp_model, *gargs, "--mtp")
     assert rc == 0 and "gpu: CUDA" in err, err[-600:]
     assert spec == greedy
+    # Runtime device failure fallback from full-offload CUDA restores host PLE4
+    # conv history, allocates CPU QSA scratch at gpu_release_to_cpu, and matches
+    # pure CPU sparse logprobs and selected groups bit for bit.
+    fb_tr = tmp_path / "fb-tr"
+    rc, out, err = run(runner_bin, sparse, "--score", "-p", TEXT, "--gpu", "auto", "--kv", "f32",
+                       "-c", "256", RUNNER_CUDA_INJECT_FAILURE="1", RUNNER_QSA_TRACE=fb_tr)
+    assert rc == 0 and "continuing on CPU" in err, err[-600:]
+    fb = json.loads(out)
+    assert fb["tokens"] == cpu_out["tokens"] and fb["logprobs"] == cpu_out["logprobs"]
+    assert (fb_tr / "groups-03.i32").read_bytes() == (cpu_tr / "groups-03.i32").read_bytes()
+    # Runtime failure on the first decode step (RUNNER_CUDA_INJECT_FAILURE=2)
+    # with non-zero PLE4 history and live sparse QSA state past top_k: greedy
+    # -n 8 must match the CPU route byte for byte under both resident and paged QSA.
+    fb2_args = ("-p", TEXT[:60], "-n", "8", "--temp", "0", "--kv", "f32", "-c", "256")
+    rc, cpu_fb2, err = run(runner_bin, sparse, *fb2_args, "--gpu", "off")
+    assert rc == 0, err[-400:]
+    for paged_flag in ("0", "1"):
+        rc, gpu_fb2, err = run(runner_bin, sparse, *fb2_args, "--gpu", "auto",
+                               RUNNER_TEST_QSA_PAGED=paged_flag, RUNNER_CUDA_INJECT_FAILURE="2")
+        assert rc == 0 and "continuing on CPU" in err, (paged_flag, err[-600:])
+        assert gpu_fb2 == cpu_fb2, (
+            f"decode-step fallback (paged={paged_flag}) diverged:\n"
+            f"  fb2={gpu_fb2!r}\n  cpu={cpu_fb2!r}"
+        )
+
+
+def test_qsa_kraw_ring_wrap_cpu(runner_bin, sparse, tmp_path):
+    """R22.16 PR 4: bounded qsa_kraw ring wraps cleanly past 576 rows on CPU."""
+    base, _ = score(runner_bin, sparse)
+    toks = (base["tokens"] * 20)[:640]
+    ids = tmp_path / "ring-ids.json"
+    ids.write_text(json.dumps(toks))
+    rc, out_solo, err_solo = run(runner_bin, sparse, "--score", "--score-ids", str(ids),
+                                 "--gpu", "off", "-c", "700", "-t", "2")
+    assert rc == 0, err_solo[-400:]
+    solo = json.loads(out_solo)
+    assert len(solo["logprobs"]) == len(toks) - 1 and all(math.isfinite(x) for x in solo["logprobs"])
+    rc, out_ch, err_ch = run(runner_bin, sparse, "--score", "--score-ids", str(ids),
+                             "--gpu", "off", "-c", "700", "-b", "64", "-t", "2",
+                             RUNNER_SCORE_CHUNKED=1, RUNNER_SPEC_BATCH=64)
+    assert rc == 0, err_ch[-400:]
+    chunked = json.loads(out_ch)
+    max_dlp = max(abs(a - b) for a, b in zip(solo["logprobs"], chunked["logprobs"]))
+    assert max_dlp < 1e-4, f"CPU QSA ring wrap solo vs chunked-64 diverged: max |dlp| = {max_dlp}"
+
+
+def test_cuda_qsa_paged_matches_resident(runner_bin, sparse, tmp_path):
+    """R22.16 PR 4: paged QSA K/V matches resident QSA bit for bit across all offered KV formats."""
+    if not _cuda_visible(runner_bin):
+        pytest.skip("needs a CUDA device")
+    for kv in ("f32", "f16", "q8", "k8v4", "fp4"):
+        rc_r, out_r, err_r = run(runner_bin, sparse, "--score", "-p", TEXT, "--gpu", "auto",
+                                 "--kv", kv, "-c", "256", RUNNER_TEST_QSA_PAGED="0")
+        assert rc_r == 0 and "QSA K/V resident" in err_r, (kv, err_r[-600:])
+        rc_p, out_p, err_p = run(runner_bin, sparse, "--score", "-p", TEXT, "--gpu", "auto",
+                                 "--kv", kv, "-c", "256", RUNNER_TEST_QSA_PAGED="1")
+        assert rc_p == 0 and "QSA K/V paged" in err_p, (kv, err_p[-600:])
+        res = json.loads(out_r)
+        pag = json.loads(out_p)
+        assert pag["tokens"] == res["tokens"], kv
+        assert pag["logprobs"] == res["logprobs"], (
+            f"paged vs resident QSA differed under --kv {kv}: "
+            f"max |dlp|={max(abs(a - b) for a, b in zip(pag['logprobs'], res['logprobs']))}"
+        )
+    # chunked-64 prefill + replay + trace under paged mode
+    cpu_tr = tmp_path / "cpu-tr-p"
+    cpu_out, _ = score(runner_bin, sparse, "--kv", "f32", RUNNER_QSA_TRACE=cpu_tr)
+    rc, out, err = run(runner_bin, sparse, "--score", "-p", TEXT, "--gpu", "auto", "--kv", "f32",
+                       "-c", "256", "-b", "64", RUNNER_SCORE_CHUNKED=1, RUNNER_SPEC_BATCH=64,
+                       RUNNER_TEST_QSA_PAGED="1", RUNNER_QSA_REPLAY=cpu_tr)
+    assert rc == 0 and "QSA K/V paged" in err and "qsa-replay:" in err, err[-600:]
+    pag_ch = json.loads(out)
+    max_dlp = max(abs(a - b) for a, b in zip(pag_ch["logprobs"], cpu_out["logprobs"]))
+    assert max_dlp < 1e-4, f"paged chunked-64 QSA under CPU replay diverged: max |dlp| = {max_dlp}"
+    # MTP speculative decode under paged QSA matches resident greedy byte for byte
+    mtp_model = make(tmp_path / "q4mtp-paged.gguf", QWEN4EXP_TEST_MTP="1")
+    gargs = ("-p", TEXT[:60], "-n", "24", "--temp", "0", "--gpu", "auto", "--kv", "f16", "-c", "160")
+    rc, res_g, err = run(runner_bin, mtp_model, *gargs, RUNNER_TEST_QSA_PAGED="0")
+    assert rc == 0 and "QSA K/V resident" in err, err[-600:]
+    rc, pag_g, err = run(runner_bin, mtp_model, *gargs, RUNNER_TEST_QSA_PAGED="1")
+    assert rc == 0 and "QSA K/V paged" in err, err[-600:]
+    rc, pag_s, err = run(runner_bin, mtp_model, *gargs, "--mtp", RUNNER_TEST_QSA_PAGED="1")
+    assert rc == 0 and "QSA K/V paged" in err, err[-600:]
+    assert pag_g == res_g and pag_s == pag_g
+    # Real head width (256) with dense spans past 128 positions (0..163) and sparse rows
+    # (164..199): catches any 128-vs-256 thread softmax bucket or V nchunk (1 vs 2) mismatch.
+    wide = make(tmp_path / "q4wide.gguf", QWEN4EXP_TEST_HEAD_DIM="256", QWEN4EXP_TEST_TOPK="160")
+    base_w, _ = score(runner_bin, wide, "-c", "256")
+    toks_w = (base_w["tokens"] * 10)[:200]
+    ids_w = tmp_path / "wide-ids.json"
+    ids_w.write_text(json.dumps(toks_w))
+    for kv in ("f32", "q8"):
+        rc_r, out_r, err_r = run(runner_bin, wide, "--score", "--score-ids", str(ids_w),
+                                 "--gpu", "auto", "--kv", kv, "-c", "256", RUNNER_TEST_QSA_PAGED="0")
+        assert rc_r == 0 and "QSA K/V resident" in err_r, (kv, err_r[-600:])
+        rc_p, out_p, err_p = run(runner_bin, wide, "--score", "--score-ids", str(ids_w),
+                                 "--gpu", "auto", "--kv", kv, "-c", "256", RUNNER_TEST_QSA_PAGED="1")
+        assert rc_p == 0 and "QSA K/V paged" in err_p, (kv, err_p[-600:])
+        res_w = json.loads(out_r)
+        pag_w = json.loads(out_p)
+        assert pag_w["tokens"] == res_w["tokens"], kv
+        assert pag_w["logprobs"] == res_w["logprobs"], (
+            f"head_dim=256 dense(>128)+sparse paged vs resident differed under --kv {kv}: "
+            f"max |dlp|={max(abs(a - b) for a, b in zip(pag_w['logprobs'], res_w['logprobs']))}"
+        )

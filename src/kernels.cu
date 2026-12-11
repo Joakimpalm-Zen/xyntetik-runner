@@ -10751,17 +10751,19 @@ extern "C" __global__ void k_qsa_select(const float *sc, const int *cg_rows, int
     }
 }
 
-// QSA (R22.13 PR 3d): build the completed group keys for groups [g0, g0 + gridDim.x).
+// QSA (R22.13 PR 3d, R22.16 PR 4): build the completed group keys for groups [g0, g0 + gridDim.x).
 // LAUNCH INVARIANT: blockDim.x must be a power of two <= 128 (red[]'s size; host uses 64).
+// kraw is a ring of kraw_cap rows (a multiple of R, so each group's R rows are contiguous).
 // Each block owns one group g = g0 + blockIdx.x: average R consecutive raw keys from
-// kraw[g*R .. g*R+R-1], RMSNorm with knorm, and RoPE at pos = g * R (matching model.c attn_qsa).
+// kraw[(g*R) % kraw_cap .. +R-1], RMSNorm with knorm, and RoPE at pos = g * R (matching model.c attn_qsa).
 extern "C" __global__ void k_qsa_kgroup(const float *kraw, float *kgrp, const float *knorm,
                                         const float *fr, rope_args a, float eps,
-                                        int g0, int R, int D) {
+                                        int g0, int R, int D, int kraw_cap) {
     __shared__ float red[128];
     const int g = g0 + (int)blockIdx.x;
     const int tid = (int)threadIdx.x, tpg = (int)blockDim.x;
-    const float *r0 = kraw + (ulong64)g * (ulong64)R * (ulong64)D;
+    const int rbase = (int)(((ulong64)g * (ulong64)R) % (ulong64)kraw_cap);
+    const float *r0 = kraw + (ulong64)rbase * (ulong64)D;
     float *kg = kgrp + (ulong64)g * (ulong64)D;
     float ss = 0.0f;
     for (int i = tid; i < D; i += tpg) {
@@ -10896,6 +10898,121 @@ extern "C" __global__ void k_attn_qsa(const float *q, const unsigned char *kc,
                 float2 vf = kv_pair(vc + base_v + kv_slot(t, a.ring) * row_v, i2, a.vq8);
                 o0 += ah[t] * vf.x;
                 o1 += ah[t] * vf.y;
+            }
+            out[(ulong64)tk * a.os + h * hd + 2 * i2]     = o0 / sum;
+            out[(ulong64)tk * a.os + h * hd + 2 * i2 + 1] = o1 / sum;
+        }
+    }
+}
+
+// QSA paged attention (R22.16 PR 4): bit-identical twin of k_attn_qsa reading
+// compacted staged K/V rows through per-row (row_map, row_pos, row_len).
+// LAUNCH INVARIANT: blockDim.x must be a power of two <= 256 (red[]/vpart[] size; host uses 256).
+// Each block owns (head h = blockIdx.x, row tk = blockIdx.y) with M = row_len[tk] kept
+// positions in ascending logical order (M <= att_stride <= budget + ratio).
+// Pass 1 computes exact scores and max; Pass 2 computes expf and accumulates sum in
+// k_attn_qsa's exact (row_pos[j] - t0) % tpg == tid bucket order; Pass 3 accumulates V
+// in k_attn_qsa's exact (row_pos[j] - t0) % nchunk == vchunk bucket order. Every score,
+// max, exp, softmax sum, V sum, and output float is bit-identical to resident k_attn_qsa.
+extern "C" __global__ void k_attn_qsa_paged(
+    const float *q, const unsigned char *stage_k, const unsigned char *stage_v,
+    float *att, float *out, attn_args a, const int *posp, const float *sinks,
+    const int *row_map, const int *row_pos, const int *row_len,
+    int map_stride, int att_stride) {
+    __shared__ float red[256];
+    __shared__ float vpart[256 * 2];
+    int h = blockIdx.x, tid = threadIdx.x, tpg = blockDim.x;
+    int tk = blockIdx.y;
+    int pos = *posp + tk;
+    int hd = a.head_dim;
+    int kvh = h / (a.n_head / a.n_head_kv);
+    int kv_dim = a.n_head_kv * hd;
+    ulong64 row_b  = KV_ROW_BYTES(kv_dim, a.q8);
+    ulong64 base   = kv_head_off(kvh, hd, a.q8);
+    ulong64 row_v  = KV_ROW_BYTES(kv_dim, a.vq8);
+    ulong64 base_v = kv_head_off(kvh, hd, a.vq8);
+    int t0 = 0;
+    if (a.window > 0 && pos - a.window + 1 > 0) t0 = pos - a.window + 1;
+    const float *qh = q + (ulong64)tk * a.qs + h * hd;
+    float *ah = att + ((ulong64)tk * a.n_head + h) * (ulong64)att_stride;
+    const int M = row_len[tk];
+    const int *rm = row_map + (ulong64)tk * (ulong64)map_stride;
+    const int *rp = row_pos + (ulong64)tk * (ulong64)map_stride;
+
+    // pass 1: scores and max over the M staged positions
+    float mx = -3.402823466e+38f;
+    for (int j = tid; j < M; j += tpg) {
+        int st = rm[j];
+        float s = kv_dot(stage_k + base + (ulong64)st * row_b, qh, hd, a.q8) * a.scale;
+        ah[j] = s;
+        mx = fmaxf(mx, s);
+    }
+    red[tid] = mx;
+    __syncthreads();
+    for (int off = tpg / 2; off > 0; off >>= 1) {
+        if (tid < off) red[tid] = fmaxf(red[tid], red[tid + off]);
+        __syncthreads();
+    }
+    mx = red[0];
+    if (sinks && sinks[h] > mx) mx = sinks[h];
+    __syncthreads();
+
+    // pass 2: exp in parallel, then sum in k_attn_qsa's exact (t - t0) % tpg bucket order
+    for (int j = tid; j < M; j += tpg) ah[j] = expf(ah[j] - mx);
+    __syncthreads();
+    float sum = 0.0f;
+    for (int j = 0; j < M; j++) {
+        if ((rp[j] - t0) % tpg == tid) sum += ah[j];
+    }
+    red[tid] = sum;
+    __syncthreads();
+    for (int off = tpg / 2; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        __syncthreads();
+    }
+    sum = red[0];
+    if (sinks) sum += expf(sinks[h] - mx);
+    __syncthreads();
+
+    // pass 3: V accumulation in k_attn_qsa's exact (t - t0) % nchunk bucket order
+    const int lanes  = hd / 2;
+    int nchunk = lanes > 0 ? tpg / lanes : 1;
+    if (nchunk < 1) nchunk = 1;
+    if (nchunk > ATTN_VMAX) nchunk = ATTN_VMAX;
+    const int vlane  = lanes > 0 ? tid % lanes : 0;
+    const int vchunk = lanes > 0 ? tid / lanes : 0;
+
+    if (lanes > 0 && lanes <= tpg) {
+        if (vchunk < nchunk && vlane < lanes) {
+            float o0 = 0.0f, o1 = 0.0f;
+            for (int j = 0; j < M; j++) {
+                if ((rp[j] - t0) % nchunk != vchunk) continue;
+                int st = rm[j];
+                float2 vf = kv_pair(stage_v + base_v + (ulong64)st * row_v, vlane, a.vq8);
+                o0 += ah[j] * vf.x;
+                o1 += ah[j] * vf.y;
+            }
+            vpart[(vchunk * lanes + vlane) * 2 + 0] = o0;
+            vpart[(vchunk * lanes + vlane) * 2 + 1] = o1;
+        }
+        __syncthreads();
+        for (int i2 = tid; i2 < lanes; i2 += tpg) {
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int c = 0; c < nchunk; c++) {
+                s0 += vpart[(c * lanes + i2) * 2 + 0];
+                s1 += vpart[(c * lanes + i2) * 2 + 1];
+            }
+            out[(ulong64)tk * a.os + h * hd + 2 * i2]     = s0 / sum;
+            out[(ulong64)tk * a.os + h * hd + 2 * i2 + 1] = s1 / sum;
+        }
+    } else {
+        for (int i2 = tid; i2 < lanes; i2 += tpg) {
+            float o0 = 0.0f, o1 = 0.0f;
+            for (int j = 0; j < M; j++) {
+                int st = rm[j];
+                float2 vf = kv_pair(stage_v + base_v + (ulong64)st * row_v, i2, a.vq8);
+                o0 += ah[j] * vf.x;
+                o1 += ah[j] * vf.y;
             }
             out[(ulong64)tk * a.os + h * hd + 2 * i2]     = o0 / sum;
             out[(ulong64)tk * a.os + h * hd + 2 * i2 + 1] = o1 / sum;

@@ -70,8 +70,11 @@ FAMILIES = [
     ("deepseek2-v2-lite-attention", "make-test-model.py", ["--arch", "deepseek2", "--mla-wide"], {}),
 ]
 # the environment the fit and the load run under, per case
-RUNTIME = {"deepseek2-naive": ("deepseek2", {"RUNNER_MLA_NAIVE": "1"})}
-EXTRA_ENV = {"qwen4exp-qsa": {"RUNNER_ALLOW_UNVERIFIED_QWEN4": "1"}}
+RUNTIME = {
+    "deepseek2-naive": ("deepseek2", {"RUNNER_MLA_NAIVE": "1"}),
+    "qwen4exp-qsa-paged": ("qwen4exp-qsa", {"RUNNER_ALLOW_UNVERIFIED_QWEN4": "1", "RUNNER_TEST_QSA_PAGED": "1"}),
+}
+EXTRA_ENV = {"qwen4exp-qsa": {"RUNNER_ALLOW_UNVERIFIED_QWEN4": "1", "RUNNER_TEST_QSA_PAGED": "0"}}
 # the context the fit and the load ask, per family (4096 when absent). qwen4exp admits at most its
 # indexer top_k (2048) without RUNNER_ALLOW_UNVERIFIED_QWEN4=1, while qwen4exp-qsa exercises live
 # sparse attention past top_k (8) at ctx 256 under the developer switch.
@@ -140,7 +143,10 @@ def test_the_fit_charges_the_instance_the_loader_plans(runner_bin, models, name)
     _assert_shape_parity(name, fit.stderr, load.stderr)
     if name == "qwen4exp-qsa":
         fit_fields = _parse_shape(FIT_SHAPE.search(fit.stderr).group(1))
-        assert fit_fields.get("qsa") == "1/8/2/65", fit_fields
+        assert fit_fields.get("qsa") == "1/8/2/65/256/0/0", fit_fields
+    elif name == "qwen4exp-qsa-paged":
+        fit_fields = _parse_shape(FIT_SHAPE.search(fit.stderr).group(1))
+        assert fit_fields.get("qsa") == "1/8/2/65/256/1/256", fit_fields
     # R10.32: the JSON form's placement is the same plan, read against the load directly
     place = _json_placement(runner_bin, model, ["-c", ctx], extra)
     assert place["scratch_and_headroom_bytes"] - place["headroom_bytes"] == plan_fixed - plan_head, (name, place)

@@ -28,7 +28,7 @@ OUT = sys.argv[1] if len(sys.argv) > 1 else "test-qwen4exp.gguf"
 # be taken as a file name prefix and wrote a set of "--help.*" files
 if str(OUT).startswith("-"):
     sys.exit(f"usage: {sys.argv[0]} [OUTPUT]: writes test fixtures to OUTPUT (got {str(OUT)!r})")
-E, HEADS, KV, HD = 32, 4, 2, 8            # HD must be a multiple of 4 for the rope sections below
+E, HEADS, KV, HD = 32, 4, 2, int(os.environ.get("QWEN4EXP_TEST_HEAD_DIM", "8"))  # HD multiple of 4
 # QWEN4EXP_TEST_EMBD widens the residual and QWEN4EXP_TEST_HC_BF16=1 stores the
 # hyper-connection mixers in BF16, as the release file does. At 512 a mixer's
 # input is 4 * 512 = 2,048 wide: the shape CUDA's BF16 split-K decode kernel
@@ -48,7 +48,7 @@ N_EXP, N_USED, FF_EXP, FF_SHEXP = int(os.environ.get("QWEN4EXP_TEST_EXPERTS", "8
 # QWEN4EXP_TEST_TOPK: the indexer's token budget. With QWEN4EXP_TEST_FUSED=1
 # (compress ratio 4, a text export) a budget of 8 makes rows from position
 # 11 on select 2 of their complete groups: the sparse attention at toy size.
-IDX_HEADS, IDX_DIM = 2, 8
+IDX_HEADS, IDX_DIM = 2, (128 if HD >= 64 else 8)
 IDX_TOPK = int(os.environ.get("QWEN4EXP_TEST_TOPK", "2048"))
 PLE_LAYER, PLE_NGRAM, PLE_PER, PLE_K, PLE_DIM = 1, 3, 2, 4, 8
 PLE_HEADS = (PLE_NGRAM - 1) * PLE_PER
@@ -211,12 +211,12 @@ kvs = [
     ku(f"{A}.embedding_length", E),
     ku(f"{A}.attention.head_count", HEADS), ku(f"{A}.attention.head_count_kv", KV),
     ku(f"{A}.attention.key_length", HD), ku(f"{A}.attention.value_length", HD),
-    ku(f"{A}.rope.dimension_count", HD), # [t, h, w, extra] must give every rotary pair a live section: llama.cpp's
+    ku(f"{A}.rope.dimension_count", 64 if HD >= 64 else HD), # [t, h, w, extra] must give every rotary pair a live section: llama.cpp's
     # interleaved M-RoPE sends pair p to section p % 3 and a pair whose section
     # is empty falls to the 4th position, which is 0 for text (unrotated).
     # [2, 2, 0, 0] left pair 2 unrotated there; the release file's
     # [11, 11, 10, 0] has no such pair.
-    kau(f"{A}.rope.dimension_sections", [2, 1, 1, 0]),
+    kau(f"{A}.rope.dimension_sections", [11, 11, 10, 0] if HD >= 64 else [HD // 4, HD // 8, HD // 2 - HD // 4 - HD // 8, 0]),
     kf(f"{A}.rope.freq_base", float(os.environ.get("QWEN4EXP_TEST_FREQ_BASE", "10000"))), kf(f"{A}.attention.layer_norm_rms_epsilon", 1e-6),
     ku(f"{A}.expert_count", N_EXP), ku(f"{A}.expert_used_count", N_USED),
     ku(f"{A}.expert_feed_forward_length", FF_EXP),
