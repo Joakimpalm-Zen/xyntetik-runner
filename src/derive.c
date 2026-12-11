@@ -61,6 +61,7 @@ typedef struct {
     const char *recipe[N_RECIPE];   // by RECIPE index; NULL = not given
     int start, stride, count;
     bool corpus_given;
+    bool type_plan_strict;
     // --target-size: a plan ranked from --quant-error (sized_plan)
     long long target_size;
     const char *high, *low, *match;
@@ -116,6 +117,7 @@ static void derive_usage(FILE *f) {
         "OUT.README.md (a Hugging Face card).\n\n"
         "recipe (at least one; each is the --rewrite flag of the same name):\n"
         "  --quant TYPE  --type-plan PLAN  --imatrix FILE  --prune-experts PLAN\n"
+        "  --type-plan-strict  reject declined rules or fallbacks before writing\n"
         "  --remove-sublayer LIST  --merge-lora ADAPTER\n"
         "  --target-size BYTES --high T --low T [--mid T] [--match S] [--group block|tensor]\n"
         "  --target-size BYTES --ladder T1,T2,...,Tn [--match S] [--group block|tensor]\n"
@@ -201,6 +203,7 @@ static int parse_args(int argc, char **argv, derive_opts *o) {
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "-h") || !strcmp(a, "--help")) { derive_usage(stdout); return 0; }
+        if (!strcmp(a, "--type-plan-strict")) { o->type_plan_strict = true; continue; }
         if (i + 1 >= argc) {
             fprintf(stderr, "error: runner derive: %s needs a value (runner derive --help)\n", a);
             return 1;
@@ -351,6 +354,10 @@ static int parse_args(int argc, char **argv, derive_opts *o) {
     } else if (o->high || o->low || o->mid || o->ladder || o->match || o->group_tensor) {
         fprintf(stderr, "error: --high, --low, --mid, --ladder, --match and --group shape "
                 "--target-size's plan and need --target-size\n");
+        return 1;
+    }
+    if (o->type_plan_strict && !o->recipe[1] && !o->target_size) {
+        fprintf(stderr, "error: --type-plan-strict needs --type-plan or --target-size\n");
         return 1;
     }
     bool any = o->target_size > 0;
@@ -2033,6 +2040,7 @@ static void put_command(sbuf *b, const derive_opts *o) {
     sb_fmt(b, "runner derive -m %s -o %s", plat_path_base(o->parent), plat_path_base(o->out));
     for (int k = 0; k < N_RECIPE; k++)
         if (o->recipe[k]) sb_fmt(b, " %s %s", RECIPE[k].flag, plat_path_base(o->recipe[k]));
+    if (o->type_plan_strict) sb_lit(b, " --type-plan-strict");
     if (o->target_size) {
         if (o->n_rungs > 2) {
             sb_fmt(b, " --target-size %lld --ladder ", o->target_size);
@@ -2215,6 +2223,7 @@ static bool derive_make(derive_run *d) {
     for (int k = 0; k < N_RECIPE; k++)
         if (d->o.recipe[k]) { a[n++] = RECIPE[k].flag; a[n++] = d->o.recipe[k]; }
     if (d->o.target_size) { a[n++] = "--type-plan"; a[n++] = d->sz.plan; }
+    if (d->o.type_plan_strict) a[n++] = "--type-plan-strict";
     if (d->o.threads) { a[n++] = "-t"; a[n++] = d->o.threads; }
     a[n] = NULL;
     int rc = run_self(d->self, a);
@@ -2339,6 +2348,10 @@ static bool derive_record(derive_run *d) {
         }
         first = false;
     }
+    if (d->o.type_plan_strict) {
+        sb_fmt(&d->r, "%s\"type_plan_strict\":true", first ? "" : ",");
+        first = false;
+    }
     if (d->o.target_size) {
         sb_fmt(&d->r, "%s\"target_size\":%lld,\"high\":", first ? "" : ",", d->o.target_size);
         sb_str(&d->r, d->o.high);
@@ -2414,6 +2427,19 @@ static bool derive_record(derive_run *d) {
     sb_lit(&d->r, "},\"file\":{\"path\":"); sb_str(&d->r, plat_path_base(d->o.out));
     sb_fmt(&d->r, ",\"sha256\":\"%s\",\"bytes\":%lld", fsha, fbytes);
     put_file(&d->r, "record", d->quant_rec, true);
+    // The written file, not the requested plan, is the source of truth.
+    gguf_file written;
+    if (!gguf_open_header(&written, d->o.out)) return false;
+    sb_lit(&d->r, ",\"tensor_types\":{");
+    for (uint64_t i = 0; i < written.n_tensors; i++) {
+        const gguf_tensor *t = &written.tensors[i];
+        if (i) sb_lit(&d->r, ",");
+        sb_str(&d->r, t->name);
+        sb_lit(&d->r, ":");
+        sb_str(&d->r, ggml_type_name(t->type));
+    }
+    sb_lit(&d->r, "}");
+    gguf_close(&written);
     sb_lit(&d->r, "},\"measurement\":{");
     put_file(&d->r, "corpus", d->o.corpus, false);
     sb_fmt(&d->r, ",\"positions\":%d,\"window\":{\"start\":%d,\"stride\":%d,\"count\":%d}",

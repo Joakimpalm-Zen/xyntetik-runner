@@ -10,7 +10,8 @@ block 1 with a hashed table sized to its head ranges, and the indexer tensors
 on the attention blocks with compress_ratios 0 (dense attention in both
 engines). Environment: QWEN4EXP_TEST_LAYERS (default 4), QWEN4EXP_TEST_SEED,
 QWEN4EXP_TEST_EXPERTS (default 8; 512 is the release file's count),
-QWEN4EXP_TEST_EMBD (default 32) and QWEN4EXP_TEST_HC_BF16=1 (below).
+QWEN4EXP_TEST_EMBD (default 32), QWEN4EXP_TEST_FF_EXP (default 16),
+and QWEN4EXP_TEST_HC_BF16=1 (below).
 QWEN4EXP_TEST_FUSED=1 writes the published projection layout.
 QWEN4EXP_TEST_TOPK sets the indexer's top_k (default 2048).
 QWEN4EXP_TEST_PLE_SCALE=1 stores half-size table values and a scale of two.
@@ -44,7 +45,8 @@ STATE, GROUPS, VHEADS, CONV = 8, 2, 4, 4
 HC, HC_LR = 4, int(os.environ.get("QWEN4EXP_TEST_HC_LOWRANK", "16"))
 # QWEN4EXP_TEST_EXPERTS raises the expert count (the release file has 512; a
 # device path that clamped its router to 256 passed every 8-expert fixture)
-N_EXP, N_USED, FF_EXP, FF_SHEXP = int(os.environ.get("QWEN4EXP_TEST_EXPERTS", "8")), 2, 16, 16
+N_EXP, N_USED, FF_SHEXP = int(os.environ.get("QWEN4EXP_TEST_EXPERTS", "8")), 2, 16
+FF_EXP = int(os.environ.get("QWEN4EXP_TEST_FF_EXP", "16"))
 # QWEN4EXP_TEST_TOPK: the indexer's token budget. With QWEN4EXP_TEST_FUSED=1
 # (compress ratio 4, a text export) a budget of 8 makes rows from position
 # 11 on select 2 of their complete groups: the sparse attention at toy size.

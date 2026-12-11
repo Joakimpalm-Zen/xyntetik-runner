@@ -28,6 +28,7 @@ from collections import defaultdict
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
 PROMPT, N_GEN = "hello world", 8
 
 
@@ -577,3 +578,279 @@ def test_plain_requant_of_a_pruned_file_keeps_the_declaration(runner_bin, prunep
     with open(twice, "rb") as f:
         head = f.read(200000)
     assert head.count(b"llama.expert_count_per_layer") == 1
+
+
+# The Qwen4 fixture declares four trunk blocks plus its optional predictor.
+# Read and compact the fixture independently of Runner's rewrite implementation.
+@pytest.fixture(scope="module")
+def qwen4_mtp_model(tmp_path_factory):
+    from test_qwen4_qsa import make
+    return make(tmp_path_factory.mktemp("qwen4-prune") / "q4.gguf",
+                QWEN4EXP_TEST_MTP="1", QWEN4EXP_TEST_HC_BF16="1")
+
+
+def _q4_file(path):
+    import io
+    import math
+    from gguf_fixture import read_header
+    raw = path.read_bytes()
+    kv, ts, end = read_header(io.BytesIO(raw))
+    meta_end = end - sum(8 + len(n.encode()) + 4 + 8 * len(d) + 4 + 8
+                         for n, d, t, o in ts)
+    data = (end + 31) // 32 * 32
+    tensors = {}
+    for name, dims, typ, off in ts:
+        block, nbytes = {0: (1, 4), 30: (1, 2), 8: (32, 34), 12: (256, 144)}[typ]
+        size = math.prod(dims) // block * nbytes
+        tensors[name] = (dims, raw[data + off:data + off + size], typ)
+    return kv, raw[24:meta_end], tensors
+
+
+def _q4_write(path, meta, count, tensors):
+    from gguf_fixture import write_gguf
+    write_gguf(path, [(name, *tensor) for name, tensor in tensors.items()],
+               [meta], announce=False)
+    # The existing metadata entries were preserved as one opaque byte span.
+    with path.open("r+b") as f:
+        f.seek(16)
+        f.write(struct.pack("<Q", count))
+
+
+def _compact_q4(tensors, plan):
+    out = {}
+    for name, (dims, data, typ) in tensors.items():
+        ids = plan.get(int(name.split(".")[1])) if name.startswith("blk.") else None
+        if ids is not None and (name.endswith(".ffn_gate_inp.weight") or
+                                name.endswith((".ffn_gate_exps.weight", ".ffn_up_exps.weight",
+                                               ".ffn_down_exps.weight"))):
+            width = len(data) // dims[-1]
+            data = b"".join(data[i * width:(i + 1) * width] for i in ids)
+            dims = [*dims[:-1], len(ids)]
+        out[name] = (dims, data, typ)
+    return out
+
+
+def _q4_run(runner_bin, model, *args, allow=True, trace=None):
+    env = {**os.environ, "RUNNER_TEST_QWEN4_CHECKED_TOY": "1",
+           "RUNNER_ALLOW_UNVERIFIED_QWEN4": str(int(allow))}
+    if trace is not None:
+        env["RUNNER_QSA_TRACE"] = str(trace)
+    return subprocess.run([runner_bin, "-m", str(model), "--gpu", "off", "-c", "160",
+                           "-t", "2", *args], env=env, cwd=ROOT,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+
+
+def _q4_fit(runner_bin, model, *args, allow=True):
+    p = _q4_run(runner_bin, model, "--info", "fit", "--format", "json", *args, allow=allow)
+    return p, json.loads(p.stdout)
+
+
+def _q4_greedy(runner_bin, model, *args, allow=True, trace=None):
+    return _q4_run(runner_bin, model, "-p", "hello world one two three four five six seven",
+                   "-n", "24", "--temp", "0", *args, allow=allow, trace=trace)
+
+
+@pytest.mark.parametrize("uniform", [False, True])
+def test_qwen4_prune_nextn_contract_and_independent_oracle(runner_bin, qwen4_mtp_model,
+                                                        tmp_path, uniform):
+    ids = [0, 2, 4, 7]
+    plan = {i: ids for i in range(5 if uniform else 4)}
+    pp, out = tmp_path / "plan.json", tmp_path / "pruned.gguf"
+    _write_plan(pp, plan)
+    p = _prune(runner_bin, qwen4_mtp_model, out, pp)
+    assert p.returncode == 0, p.stderr.decode()
+    kv, meta, src = _q4_file(qwen4_mtp_model)
+    expected = _compact_q4(src, plan)
+    dst_kv, _, dst = _q4_file(out)
+    assert src.keys() == dst.keys()
+    # Bytes, tensor type and shape must all agree, including untouched PLE,
+    # shared expert, HC, indexer, SSM and (trunk-only case) entire NextN.
+    assert dst == expected
+    assert dst_kv["qwen4exp.expert_count_per_layer"] == [4] * 4 + [4 if uniform else 8]
+    assert dst_kv["qwen4exp.expert_count"] == (4 if uniform else 8)
+
+    # Independent compacted file has no count array (legacy layout); its
+    # geometry must still be unverified even when the global ceiling is 8.
+    from gguf_fixture import ku
+    oracle = tmp_path / "oracle.gguf"
+    if uniform:
+        meta = meta.replace(ku("qwen4exp.expert_count", 8), ku("qwen4exp.expert_count", 4))
+    _q4_write(oracle, meta, len(kv), expected)
+    for model in (out, oracle):
+        for mtp in ((), ("--mtp",)):
+            p, report = _q4_fit(runner_bin, model, *mtp, allow=False)
+            assert p.returncode == 0 and report["verdict"]["code"] == "fits", report
+            assert any(g["code"] == "qwen4_unverified" for g in report["gates"])
+            denied = _q4_greedy(runner_bin, model, *mtp, allow=False)
+            assert denied.returncode != 0 and b"geometry is not one checked" in denied.stderr
+
+    # Prompt exceeds top_k=8. Compare the independent compacted file and
+    # the rewrite, including speculative decoding at depth 1 and 2.
+    greedy = _q4_greedy(runner_bin, oracle)
+    assert greedy.returncode == 0, greedy.stderr.decode()
+    for model in (out, oracle):
+        for mtp in ((), ("--mtp", "--draft-k", "1"), ("--mtp", "--draft-k", "2")):
+            p, report = _q4_fit(runner_bin, model, *mtp)
+            assert p.returncode == 0 and report["verdict"]["code"] == "fits"
+            trace = tmp_path / f"{model.stem}-depth{mtp[-1]}" if mtp else None
+            r = _q4_greedy(runner_bin, model, *mtp, trace=trace)
+            assert r.returncode == 0, r.stderr.decode()
+            assert r.stdout == greedy.stdout
+            if trace:
+                from test_qwen4_qsa import rows
+                assert sum(1 for row in rows(trace, 4) if -1 not in row) > 10
+
+
+def test_qwen4_all_keep_and_metadata_only_split(runner_bin, qwen4_mtp_model, tmp_path):
+    from test_qwen4_qsa import make
+    prefix = make(tmp_path / "split", QWEN4EXP_TEST_MTP="1",
+                  QWEN4EXP_TEST_HC_BF16="1", QWEN4EXP_TEST_METADATA_SPLIT="1")
+    first = pathlib.Path(f"{prefix}-00001-of-00003.gguf")
+    assert not _q4_file(first)[2]  # metadata-only first shard
+    _, _, src = _q4_file(qwen4_mtp_model)
+    assert any(t[2] == 30 for t in src.values())
+    pp, out = tmp_path / "keep.json", tmp_path / "keep.gguf"
+    _write_plan(pp, {i: list(range(8)) for i in range(5)})
+    p = _prune(runner_bin, first, out, pp)
+    assert p.returncode == 0, p.stderr.decode()
+    kv, _, dst = _q4_file(out)
+    assert src == dst
+    assert kv["qwen4exp.expert_count_per_layer"] == [8] * 5
+    for mtp in ((), ("--mtp",)):
+        p, report = _q4_fit(runner_bin, out, *mtp, allow=False)
+        assert p.returncode == 0 and report["verdict"]["code"] == "fits" and not report["gates"]
+        a, b = [_q4_greedy(runner_bin, model, *mtp, allow=False)
+                for model in (qwen4_mtp_model, out)]
+        assert a.returncode == b.returncode == 0 and a.stdout == b.stdout
+
+
+@pytest.mark.parametrize("damage,reason", [
+    ("length", "one entry per block"),
+    ("head_count", "declares 4 experts for blk.4"),
+    ("head_below_used", "n_expert_used=2"),
+    ("head_above_ceiling", "expert_count=8"),
+    ("head_bank", "expected [32,16,8]"),
+    ("trunk_bank", "expected [16,32,8]"),
+    ("head_router_rank", "ffn_gate_inp must have shape"),
+])
+def test_qwen4_malformed_experts_refused_even_with_inactive_nextn(
+        runner_bin, qwen4_mtp_model, tmp_path, damage, reason):
+    from gguf_fixture import kau
+    kv, meta, tensors = _q4_file(qwen4_mtp_model)
+    counts = [8] * 5
+    if damage == "length":
+        counts.pop()
+    elif damage == "head_count":
+        counts[4] = 4
+    elif damage in ("head_below_used", "head_above_ceiling"):
+        ids = [0] if damage == "head_below_used" else [*range(8), 0]
+        counts[4] = len(ids)
+        tensors = _compact_q4(tensors, {4: ids})
+    elif damage in ("head_bank", "trunk_bank"):
+        name = "blk.4.ffn_gate_exps.weight" if damage == "head_bank" else "blk.0.ffn_down_exps.weight"
+        dims, data, typ = tensors[name]
+        tensors[name] = ([*dims[:-1], 7], data[:len(data) * 7 // 8], typ)
+    elif damage == "head_router_rank":
+        name = "blk.4.ffn_gate_inp.weight"
+        dims, data, typ = tensors[name]
+        tensors[name] = ([*dims, 1], data, typ)
+    bad = tmp_path / "bad.gguf"
+    _q4_write(bad, meta + kau("qwen4exp.expert_count_per_layer", counts), len(kv) + 1, tensors)
+    for mtp in ((), ("--mtp",)):
+        p, report = _q4_fit(runner_bin, bad, *mtp)
+        assert p.returncode != 0 and report["verdict"]["code"] == "will_not_load", report
+        assert reason in json.dumps(report), report
+        r = _q4_greedy(runner_bin, bad, *mtp)
+        assert r.returncode != 0 and reason in r.stderr.decode(), r.stderr.decode()
+
+
+@pytest.mark.parametrize("ids,reason", [([0], "fewer than expert_used_count"),
+                                         ([0, 8], "only has 8 experts")])
+def test_qwen4_prune_invalid_ids_refused_before_write(runner_bin, qwen4_mtp_model,
+                                                        tmp_path, ids, reason):
+    pp, out = tmp_path / "plan.json", tmp_path / "bad.gguf"
+    _write_plan(pp, {4: ids})
+    r = _prune(runner_bin, qwen4_mtp_model, out, pp)
+    assert r.returncode != 0 and reason in r.stderr.decode()
+    assert not out.exists()
+
+
+def test_qwen4_strict_derive_protects_trunk_and_preserves_nextn(runner_bin, tmp_path):
+    from test_qwen4_qsa import make
+    # Both axes of the routed banks are whole Q4_K blocks, unlike the small
+    # byte-copy fixture. Keep the input's BF16 HC mixers and F32 routers.
+    parent = make(tmp_path / "wide.gguf", QWEN4EXP_TEST_MTP="1", QWEN4EXP_TEST_EMBD="256",
+                  QWEN4EXP_TEST_FF_EXP="256", QWEN4EXP_TEST_HC_BF16="1")
+    plan, prune, out = (tmp_path / "types.json", tmp_path / "prune.json",
+                        tmp_path / "derived.gguf")
+    plan.write_text(json.dumps({"default": "q8_0", "rules": [
+        {"name": "per_layer_token_embd.weight", "type": "keep"},
+        {"match": "blk.4.", "type": "keep"},
+        {"match": "ffn_gate_inp", "type": "keep"},
+        {"match": "_exps.weight", "type": "q4_k"},
+    ]}))
+    _write_plan(prune, {i: [0, 2, 4, 7] for i in range(4)})
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text("hello world one two three four five six seven eight nine ten")
+    proc = subprocess.run(
+        [runner_bin, "derive", "-m", str(parent), "-o", str(out),
+         "--type-plan", str(plan), "--type-plan-strict", "--prune-experts", str(prune),
+         "--license", "apache-2.0", "--corpus", str(corpus), "--window", "8:2:8",
+         "--gpu", "off", "-c", "128", "-t", "2"], cwd=ROOT,
+        env={**os.environ, "RUNNER_ALLOW_UNVERIFIED_QWEN4": "1"},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+    assert proc.returncode == 0, proc.stderr.decode()
+    _, _, src = _q4_file(parent)
+    kv, _, dst = _q4_file(out)
+    assert kv["qwen4exp.expert_count_per_layer"] == [4, 4, 4, 4, 8]
+    assert set(src) == set(dst)
+    for name, tensor in dst.items():
+        if name.startswith("blk.4.") or name == "per_layer_token_embd.weight":
+            assert tensor == src[name], name
+        elif name.endswith(".ffn_gate_inp.weight"):
+            old = src[name]
+            width = len(old[1]) // 8
+            assert tensor == ([256, 4], b"".join(old[1][i * width:(i + 1) * width]
+                                                   for i in [0, 2, 4, 7]), 0)
+        elif name.endswith("_exps.weight"):
+            assert tensor[0][-1] == 4 and tensor[2] == 12, name
+    assert dst["output.weight"][2] == 8
+    assert dst["blk.0.attn_qkv_gate.weight"][2] == 8
+    rec = json.loads(pathlib.Path(str(out) + ".derive.json").read_text())
+    types = {0: "f32", 30: "bf16", 8: "q8_0", 12: "q4_k"}
+    assert {n: t.lower() for n, t in rec["file"]["tensor_types"].items()} == {
+        n: types[t[2]] for n, t in dst.items()}
+    p, fit = _q4_fit(runner_bin, out, "--mtp")
+    assert p.returncode == 0 and fit["verdict"]["code"] == "fits"
+    greedy = _q4_greedy(runner_bin, out)
+    spec = _q4_greedy(runner_bin, out, "--mtp", "--draft-k", "2")
+    assert greedy.returncode == spec.returncode == 0
+    assert greedy.stdout == spec.stdout
+
+
+def test_qwen4_external_nextn_uses_each_files_count_declaration(
+        runner_bin, qwen4_mtp_model, tmp_path):
+    from test_qwen4_qsa import make
+    from gguf_fixture import kau
+    parent = make(tmp_path / "trunk-src.gguf", QWEN4EXP_TEST_HC_BF16="1")
+    kv, meta, tensors = _q4_file(parent)
+    trunk = tmp_path / "trunk.gguf"
+    _q4_write(trunk, meta + kau("qwen4exp.expert_count_per_layer", [4] * 4),
+              len(kv) + 1, _compact_q4(tensors, {i: [0, 2, 4, 7] for i in range(4)}))
+    kv, meta, tensors = _q4_file(qwen4_mtp_model)
+    tensors = {n: t for n, t in tensors.items() if n.startswith("blk.4.")}
+    head, bad = tmp_path / "head.gguf", tmp_path / "bad-head.gguf"
+    _q4_write(head, meta + kau("qwen4exp.expert_count_per_layer", [8] * 5),
+              len(kv) + 1, tensors)
+    _q4_write(bad, meta + kau("qwen4exp.expert_count_per_layer", [8] * 4 + [4]),
+              len(kv) + 1, tensors)
+    p, report = _q4_fit(runner_bin, trunk, "--mtp-file", str(head))
+    assert p.returncode == 0 and report["verdict"]["code"] == "fits", report
+    assert any(g["code"] == "qwen4_unverified" for g in report["gates"])
+    a = _q4_greedy(runner_bin, trunk)
+    b = _q4_greedy(runner_bin, trunk, "--mtp-file", str(head))
+    assert a.returncode == b.returncode == 0 and a.stdout == b.stdout
+    p, report = _q4_fit(runner_bin, trunk, "--mtp-file", str(bad))
+    assert p.returncode != 0 and "companion expert_count_per_layer" in json.dumps(report)
+    r = _q4_greedy(runner_bin, trunk, "--mtp-file", str(bad))
+    assert r.returncode != 0 and b"companion expert_count_per_layer" in r.stderr

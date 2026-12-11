@@ -685,6 +685,7 @@ typedef struct {
     int    hc_count, hc_low_rank;
     int    qwen4_index_heads, qwen4_index_dim;
     bool   qwen4_text_export;                  // Qwen4 layout or tokenizer marker
+    bool   qwen4_pruned_experts;               // at least one block below the declared ceiling
     // QSA on the CPU route (R22.11): the indexer scores groups of qsa_ratio
     // tokens and a query attends the top qsa_budget / qsa_ratio complete groups
     // plus its own incomplete group's tokens (model.c, attn_qsa). The state is
