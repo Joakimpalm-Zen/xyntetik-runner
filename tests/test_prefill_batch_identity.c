@@ -567,12 +567,133 @@ static void check_file(const char *path) {
     slot_close(&s2);
 }
 
+// R22 G4 Gate 2 (Tier A): exact batched prefill (model_forward_verify,
+// prefill_pass=false, 16-row chunks) -> solo decode (model_forward) on a
+// QSA-live Qwen4 fixture past its sparse budget (N=64 complete group boundary
+// and N=67 mid-group 3-token tail) must match N + post solo model_forward
+// steps byte for byte (memcmp == 0) across DeltaNet recurrent state, PLE conv
+// history and token history, QSA raw and group index keys, attention KV rows,
+// and all >= 64 post-N solo decode float32 logit vectors.
+static void check_qsa_verify_state(const char *path) {
+    static const int SPLITS[2] = { 64, 67 };
+    enum { SEQ_LEN = 192, CHUNK = 16, POST_MIN = 64 };
+    slot ver, ref;
+    if (!slot_open(&ver, path, 64) || !slot_open(&ref, path, 64)) {
+        fprintf(stderr, "FAIL: %s did not load for QSA verify state check\n", path);
+        g_fail = 1;
+        return;
+    }
+    const model_t *m = &ver.m;
+    const size_t ple_bytes = (m->hyper_conn && m->ple4_layer >= 0 && m->ple4_conv_hist)
+        ? sizeof(float) * (size_t)(m->ple4_conv_kernel - 1) * (size_t)m->ple4_ngram *
+          (size_t)m->hc_count * (size_t)m->n_embd
+        : 0;
+    ck(m->qsa && model_qsa_state_live(m) && m->qsa_n_slots > 0 && m->qsa_ratio > 0 &&
+       m->qsa_budget > 0 && m->qwen4_index_dim > 0, path, 0,
+       "qsa verify state: QSA index is live on fixture");
+    ck(model_qsa_state_live(&ref.m) && m->qsa_kraw_cap > 0 && m->qsa_kraw_cap == ref.m.qsa_kraw_cap,
+       path, 0, "qsa verify state: raw-key ring capacities match and are positive");
+    ck(m->ssm_state_floats > 0 && m->ssm_conv_floats > 0 && ple_bytes > 0 && m->ple4_prev != NULL,
+       path, 0, "qsa verify state: DeltaNet and PLE4 recurrent state are live on fixture");
+    if (g_fail) { slot_close(&ver); slot_close(&ref); return; }
+
+    int32_t t[SEQ_LEN];
+    prompt_tokens(m, t, SEQ_LEN);
+    const int V = m->n_vocab;
+    const int D = m->qwen4_index_dim;
+    const int cap = m->qsa_kraw_cap;
+
+    for (int si = 0; si < 2; si++) {
+        const int N = SPLITS[si];
+        const int post = SEQ_LEN - N;
+        ck(N > m->qsa_budget + m->qsa_ratio && post >= POST_MIN, path, N,
+           "qsa verify state: split is past sparse budget with >= 64 post-N decode steps");
+        engine_reset(&ver.e);
+        engine_reset(&ref.e);
+        ver.m.prefill_pass = false;
+        ref.m.prefill_pass = false;
+
+        int chunks = 0;
+        for (int pos = 0; pos < N; ) {
+            int k = N - pos < CHUNK ? N - pos : CHUNK;
+            ck(model_forward_verify(&ver.m, t + pos, k, pos), path, N,
+               "qsa verify state: model_forward_verify chunk succeeded");
+            for (int r = 0; r < k; r++) {
+                const float *lv = model_spec_row_logits(&ver.m, r);
+                const float *lr = model_forward(&ref.m, t[pos + r], pos + r);
+                if (!lv || !lr || memcmp(lv, lr, sizeof(float) * (size_t)V) != 0) {
+                    ck(0, path, N, "qsa verify state: pre-N verify logits match solo byte for byte");
+                    break;
+                }
+            }
+            pos += k;
+            chunks++;
+        }
+        ck(chunks == (N + CHUNK - 1) / CHUNK, path, N,
+           "qsa verify state: expected chunk count ran");
+
+        // Compare internal state bytes at position N before post-N solo decode
+        ck(memcmp(ver.m.ssm_state_mem, ref.m.ssm_state_mem,
+                  sizeof(float) * ver.m.ssm_state_floats) == 0,
+           path, N, "qsa verify state: ssm_state_mem memcmp == 0");
+        ck(memcmp(ver.m.ssm_conv_state, ref.m.ssm_conv_state,
+                  sizeof(float) * ver.m.ssm_conv_floats) == 0,
+           path, N, "qsa verify state: ssm_conv_state memcmp == 0");
+        ck(memcmp(ver.m.ple4_conv_hist, ref.m.ple4_conv_hist, ple_bytes) == 0,
+           path, N, "qsa verify state: ple4_conv_hist memcmp == 0");
+        ck(memcmp(ver.m.ple4_prev, ref.m.ple4_prev, sizeof(int32_t) * (size_t)N) == 0,
+           path, N, "qsa verify state: ple4_prev[0..N) memcmp == 0");
+
+        int qsa_raw_diff = 0, qsa_grp_diff = 0;
+        // Raw keys are written at pos % cap: before the first wrap the
+        // occupied slots are [0, N), afterwards every ring slot is occupied.
+        // Complete group keys still use the absolute group index.
+        const int n_raw = N < cap ? N : cap;
+        const int n_grp = N / m->qsa_ratio;
+        for (int s = 0; s < m->qsa_n_slots; s++) {
+            const float *ra = ver.m.qsa_kraw + (size_t)s * (size_t)cap * (size_t)D;
+            const float *rb = ref.m.qsa_kraw + (size_t)s * (size_t)cap * (size_t)D;
+            if (memcmp(ra, rb, sizeof(float) * (size_t)n_raw * (size_t)D) != 0) qsa_raw_diff++;
+            const float *ga = ver.m.qsa_kgrp + (size_t)s * (size_t)ver.m.qsa_groups * (size_t)D;
+            const float *gb = ref.m.qsa_kgrp + (size_t)s * (size_t)ref.m.qsa_groups * (size_t)D;
+            if (n_grp > 0 && memcmp(ga, gb, sizeof(float) * (size_t)n_grp * (size_t)D) != 0)
+                qsa_grp_diff++;
+        }
+        ck(qsa_raw_diff == 0 && qsa_grp_diff == 0, path, N,
+           "qsa verify state: qsa_kraw ring slots and qsa_kgrp[0..N/4) memcmp == 0");
+        ck(kv_diff(&ver.m, &ref.m, N) == 0, path, N,
+           "qsa verify state: attention KV rows [0..N) memcmp == 0");
+
+        int logit_diffs = 0;
+        for (int r = 0; r < post; r++) {
+            const float *lv = model_forward(&ver.m, t[N + r], N + r);
+            const float *lr = model_forward(&ref.m, t[N + r], N + r);
+            if (!lv || !lr || memcmp(lv, lr, sizeof(float) * (size_t)V) != 0) logit_diffs++;
+        }
+        ck(logit_diffs == 0, path, N,
+           "qsa verify state: all post-N solo decode float32 logit vectors memcmp == 0");
+    }
+
+    slot_close(&ver);
+    slot_close(&ref);
+}
+
 #include "test_stdout.h"
 int main(int argc, char **argv) {
     test_stdout_by_line();
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <fixture.gguf>...\n", argv[0]);
+        fprintf(stderr, "usage: %s [--qsa-verify-state] <fixture.gguf>...\n", argv[0]);
         return 2;
+    }
+    if (strcmp(argv[1], "--qsa-verify-state") == 0) {
+        if (argc < 3) {
+            fprintf(stderr, "usage: %s --qsa-verify-state <fixture.gguf>...\n", argv[0]);
+            return 2;
+        }
+        for (int i = 2; i < argc; i++) check_qsa_verify_state(argv[i]);
+        if (g_fail) return 1;
+        printf("qsa verify state: all gates pass\n");
+        return 0;
     }
     for (int i = 1; i < argc; i++) {
         check_file(argv[i]);
