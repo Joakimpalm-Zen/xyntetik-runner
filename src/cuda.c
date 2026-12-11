@@ -104,6 +104,7 @@ static struct {
     CUresult (*MemAlloc)(CUdeviceptr *, size_t);
     CUresult (*MemFree)(CUdeviceptr);
     CUresult (*MemcpyHtoD)(CUdeviceptr, const void *, size_t);
+    CUresult (*MemcpyHtoDAsync)(CUdeviceptr, const void *, size_t, CUstream);
     CUresult (*MemcpyDtoH)(void *, CUdeviceptr, size_t);
     CUresult (*MemcpyDtoD)(CUdeviceptr, CUdeviceptr, size_t);
     CUresult (*MemcpyDtoDAsync)(CUdeviceptr, CUdeviceptr, size_t, CUstream);
@@ -233,6 +234,7 @@ static bool cu_load_now(void) {
     cu.MemcpyHtoD        = sym2("cuMemcpyHtoD");
     cu.MemcpyDtoH        = sym2("cuMemcpyDtoH");
     cu.MemcpyDtoD        = sym2("cuMemcpyDtoD");
+    cu.MemcpyHtoDAsync   = sym2("cuMemcpyHtoDAsync");
     cu.MemcpyDtoDAsync   = sym2("cuMemcpyDtoDAsync");
     cu.Memcpy2D          = sym2("cuMemcpy2D");
     cu.MemsetD8          = sym2("cuMemsetD8");
@@ -623,6 +625,8 @@ typedef struct gpu_weights {
     bool        qsa_all_attn;           // every offloaded attention layer is QSA (compacts g->att)
     CUdeviceptr mtp_enorm, mtp_hnorm, mtp_head_norm;
     CUfunction  f_rmsnorm_grouped, f_hc_gate_mean, f_hc_combine, f_silu_scale, f_mtp_cat;
+    CUfunction  f_ple4_project, f_ple4_apply;
+    CUdeviceptr ple4_weights;
     CUfunction  f_mv_bf16_splitk, f_splitk_reduce, f_mv_bf16_splitk_b, f_splitk_reduce_b, f_axpy_sigmoid;
     CUdeviceptr *pan, *pfn;             // gemma3 sandwich norms, may be 0
     CUdeviceptr *bq, *bk, *bv, *bo;     // per layer, may be 0
@@ -828,6 +832,14 @@ typedef struct {
     // double-buffered recurrent state (mamba_db) needs one per buffer parity,
     // the captured scan kernels baking in which half they read and write
     CUstream     stream;
+    model_ple4_cuda ple4;
+    CUdeviceptr  ple4_work, ple4_hist;
+    void        *ple4_frame;
+    float       *ple4_ref, *ple4_actual;
+    void        *ple4_copied;
+    bool         ple4_pending, ple4_live, ple4_step;
+    int          ple4_half;
+    uint64_t     ple4_device_rows, ple4_host_rows, ple4_barriers, ple4_checked;
     CUgraph      graph[2];
     CUgraphExec  gexec[2];
     float        graph_temp[2];         // the attention temperature each graph holds
@@ -1972,7 +1984,7 @@ static void shared_destroy(gpu_weights *w) {
                            w->inv_freq_long, w->inv_freq_local_long,
                            w->out_norm, w->dummy, w->ones, w->moe_ones,
                            w->hc_head_norm, w->mtp_enorm, w->mtp_hnorm,
-                           w->mtp_head_norm };
+                           w->mtp_head_norm, w->ple4_weights };
     for (size_t i = 0; i < sizeof(bufs) / sizeof(*bufs); i++)
         if (bufs[i]) cu.MemFree(bufs[i]);
     if (w->mod80) cu.ModuleUnload(w->mod80);
@@ -2319,6 +2331,7 @@ typedef struct {
     bool tc2_on, i8_on, q8x_on, kvg_on, twin_on, shexp_on, replay_on, eager;
     uint64_t replay_cells;
     uint64_t inst_c0, batch_charge;
+    uint64_t ple4_weights;
     model_gpu_inst_shape shape_min;   // chosen split's shape at GPU_WINDOW_MIN
     qsa_kv_plan qsa_plan;             // unified QSA K/V placement (model_qsa_kv_plan)
     bool qsa_all_attn;                // every attention layer, including a bound predictor, is QSA
@@ -2715,13 +2728,16 @@ static bool shared_plan_split(gpu_weights *w, model_t *m, shared_plan *P) {
     bool limb_chosen = !P->eager && moe_limb_plan_takes(m, full ? m->n_layer : G);
     cuda_plan_shape_at(m, P, full ? m->n_layer : G, GPU_WINDOW_MIN,
                        limb_chosen, full && P->mtp_dev, &P->shape_min);
+    if (full && final_used < vram_budget)
+        final_used += model_gpu_ple4_fit(m, &P->shape_min, P->instances,
+                                         vram_budget - final_used, &P->ple4_weights);
     free(c_inst);
     fprintf(stderr, "gpu-split: budget=%.2fGB fixed=%.2fGB G=%d/%d full=%d used=%.2fGB\n",
             vram_budget/1e9, fixed/1e9, G, m->n_layer, (int)full, final_used/1e9);
     if (getenv("RUNNER_DEBUG_VRAM"))
         fprintf(stderr, "gpu-split: (bytes: fixed %zu, headroom %zu)\n", fixed, P->headroom);
     if (getenv("RUNNER_DEBUG_VRAM")) {
-        size_t wsum = full ? plan_output_weights(m) + plan_mtp_weights(m, P) : 0;
+        size_t wsum = full ? plan_output_weights(m) + plan_mtp_weights(m, P) + P->ple4_weights : 0;
         for (int l = 0; l < G; l++)
             wsum += layer_weight_bytes(m, l, moe_on_host(m, l), m->cpu_moe);
         fprintf(stderr, "gpu-split: (bytes: used %llu, weights %zu, layers %d)\n",
@@ -3015,6 +3031,7 @@ static bool shared_load_module(gpu_weights *w) {
         { &w->f_qknorm_full, "k_qknorm_full" },
         { &w->f_rmsnorm_grouped, "k_rmsnorm_grouped" }, { &w->f_mtp_cat, "k_mtp_cat" },
         { &w->f_hc_gate_mean, "k_hc_gate_mean" }, { &w->f_hc_combine, "k_hc_combine" },
+        { &w->f_ple4_project, "k_ple4_project" }, { &w->f_ple4_apply, "k_ple4_apply" },
         { &w->f_silu_scale, "k_silu_scale" },
         { &w->f_mv_bf16_splitk, "k_mv_bf16_splitk" }, { &w->f_splitk_reduce, "k_splitk_reduce" },
         { &w->f_mv_bf16_splitk_b, "k_mv_bf16_splitk_b" }, { &w->f_splitk_reduce_b, "k_splitk_reduce_b" },
@@ -3440,8 +3457,28 @@ fail:
 
 // The small model-wide constants: rope tables, output and head norms, the
 // NextN/MTP norms, the weightless V norm.
-static bool shared_upload_constants(gpu_weights *w, model_t *m, int max_hd) {
+static bool shared_upload_ple4(gpu_weights *w, const model_t *m) {
+    model_ple4_cuda p = model_ple4_cuda_plan(m);
+    if (!p.weights) return false;
+    const layer_t *ly = &m->layers[1];
+    const size_t hcb = sizeof(float) * 4 * (size_t)m->n_embd;
+    const void *sources[] = {ly->ple4_key->data, ly->ple4_value->data, ly->ple4_norm_key,
+                            ly->ple4_norm_query, ly->ple4_norm_conv, ly->ple4_conv_w};
+    const size_t bytes[] = {ly->ple4_key->nbytes, ly->ple4_value->nbytes, hcb, hcb, hcb, 4 * hcb};
+    CK(cu.MemAlloc(&w->ple4_weights, p.weights));
+    size_t off = 0;
+    for (size_t i = 0; i < sizeof(bytes) / sizeof(bytes[0]); i++) {
+        CK(cu.MemcpyHtoD(w->ple4_weights + off, sources[i], bytes[i]));
+        off += bytes[i];
+    }
+    return true;
+fail:
+    return false;
+}
+
+static bool shared_upload_constants(gpu_weights *w, model_t *m, int max_hd, bool device_ple4) {
     CK(cu.MemAlloc(&w->dummy, 4));
+    if (device_ple4 && !shared_upload_ple4(w, m)) return false;
 
     w->inv_freq = f32_dbuf(rope_short_table(m), m->rope_dim / 2,
                            "global rope table", -1);
@@ -3744,7 +3781,7 @@ static gpu_weights *shared_build(model_t *m, int max_hd,
     bool uploaded = shared_upload_weights(w, m, &P);
     if (uploaded) {
         vram_probe("upload: after the weights");
-        uploaded = shared_upload_constants(w, m, max_hd);
+        uploaded = shared_upload_constants(w, m, max_hd, P.ple4_weights != 0);
     }
     if (uploaded) {
         vram_probe("upload: after the constants");
@@ -4113,6 +4150,7 @@ static const size_t MGB_OFF[MGB_BATCH_LOGITS] = {
     MGB_F(MGB_QSA_KV_NEW_K, qsa_kv_new_k), MGB_F(MGB_QSA_KV_NEW_V, qsa_kv_new_v),
     MGB_F(MGB_QSA_ROW_MAP, qsa_row_map), MGB_F(MGB_QSA_ROW_POS, qsa_row_pos),
     MGB_F(MGB_QSA_ROW_LEN, qsa_row_len), MGB_F(MGB_QSA_POS0, qsa_pos0),
+    MGB_F(MGB_PLE4_WORK, ple4_work), MGB_F(MGB_PLE4_HIST, ple4_hist),
 };
 #undef MGB_F
 static inline CUdeviceptr *mgb_field(gpu_t *g, model_gpu_buf id) {
@@ -4261,6 +4299,10 @@ static bool cuda_instance_shape(model_t *m, gpu_t *g, const cuda_dims *D,
                          replay_on, replay_cells,
                          k_bytes, v_bytes, (uint64_t)m->gpu_layers, kvg_row,
                          g->qsa_plan.live ? &g->qsa_plan : NULL, S);
+    if (g->sw->ple4_weights) {
+        uint64_t shared;
+        model_gpu_ple4_fit(m, S, 1, UINT64_MAX, &shared);
+    }
     // Mirror shape widths back into gpu_t runtime fields.
     if (S->moe_hot) g->hot_xdim = (int)S->xdim;
     if (S->mtp_snap) g->snap_rows = (int)S->snap_rows;
@@ -4475,7 +4517,8 @@ static bool v_from_k_capturable(const model_t *m, int l) {
 
 // The stream graphs are captured on, and whether this model can be captured.
 static void cuda_plan_graphs(model_t *m, gpu_t *g) {
-    if (cu_graphs_ok() && cu.StreamCreate(&g->stream, 0) != 0)
+    if ((cu_graphs_ok() || (g->ple4_work && cu.StreamCreate && cu.StreamDestroy && cu.StreamSynchronize)) &&
+        cu.StreamCreate(&g->stream, 0) != 0)
         g->stream = NULL;
     if (m->hyper_conn) {
         g->hc_pair = !getenv("RUNNER_TEST_QWEN4_SPEED_SPLIT_HC");
@@ -4524,6 +4567,7 @@ static void cuda_plan_graphs(model_t *m, gpu_t *g) {
     // RUNNER_MOE_REPLAY / RUNNER_MOE_TRACE: each routing takes its position
     // from the host, and a trace reads it back, so neither is captured
     if (!why && (g->replay_tab || g->route_trace)) why = "RUNNER_MOE_REPLAY or RUNNER_MOE_TRACE";
+    if (!why && g->ple4_work) why = "Qwen4 PLE history advances outside graph capture";
     if (!why && m->qsa) why = "Qwen4 sparse attention (dynamic group boundary and keep-mask launches)";
     if (why) { g->graph_bad = true; g->graph_why = why; }
 }
@@ -4702,6 +4746,20 @@ bool gpu_init(model_t *m) {
         if (!ok) goto fail;
     }
     cuda_plan_graphs(m, g);
+    if (g->ple4_work && g->sw->ple4_weights && g->stream && cu.MemcpyHtoDAsync &&
+        cu.EventCreate && cu.EventRecord && cu.EventSynchronize && cu.EventDestroy &&
+        cu.MemAllocHost && cu.MemFreeHost) {
+        model_ple4_cuda p = model_ple4_cuda_plan(m);
+        if (cu.EventCreate(&g->ple4_copied, 2) == 0 &&
+            cu.MemAllocHost(&g->ple4_frame, p.frame) == 0) {
+            g->ple4 = p;
+            if (p.trace) {
+                g->ple4_ref = malloc(p.trace);
+                g->ple4_actual = malloc(p.history > p.trace ? p.history : p.trace);
+                if (!g->ple4_ref || !g->ple4_actual) goto fail;
+            }
+        }
+    }
     if (!cuda_alloc_host_staging(m, g)) goto fail;
     if (m->kv_tap && m->kv_tap->buf) {
         size_t tb = (size_t)m->n_layer * (size_t)m->kv_tap->n_pos * 2u * (size_t)m->kv_tap->stride * sizeof(float);
@@ -5889,6 +5947,18 @@ static void gpu_ctx_free(model_t *m, gpu_t *g) {
                 g->hc_pair_count, g->hc_checked, gpu_splitk_dispatches());
     if (g->sw && g->sw->ctx) cu.CtxSetCurrent(g->sw->ctx);
     route_replay_flush(g);
+    if (g->ple4_pending && g->stream) cu.StreamSynchronize(g->stream);
+    if (g->ple4_frame) cu.MemFreeHost(g->ple4_frame);
+    if (g->ple4_copied) cu.EventDestroy(g->ple4_copied);
+    free(g->ple4_ref);
+    free(g->ple4_actual);
+    if ((g->ple4_host_rows || g->ple4_device_rows) && getenv("RUNNER_DEBUG_VRAM"))
+        fprintf(stderr, "ple4: device_rows=%llu host_rows=%llu input_bytes=%llu middle_bytes=%llu barriers=%llu checked=%llu\n",
+                (unsigned long long)g->ple4_device_rows, (unsigned long long)g->ple4_host_rows,
+                (unsigned long long)(g->ple4_device_rows * g->ple4.frame),
+                (unsigned long long)(g->ple4_host_rows * 8 * m->hc_count * m->n_embd),
+                (unsigned long long)g->ple4_barriers,
+                (unsigned long long)g->ple4_checked);
     lora_dev_release(g);
     for (int i = 0; i < 2; i++) {
         if (g->gexec[i] && cu.GraphExecDestroy) cu.GraphExecDestroy(g->gexec[i]);
@@ -6082,6 +6152,16 @@ static CUdeviceptr mamba_half(const gpu_t *g, const model_t *m, int h) {
            (CUdeviceptr)h * sizeof(float) * model_rec_count(m) * m->ssm.inner * m->ssm.state;
 }
 
+static CUdeviceptr ple4_half(const gpu_t *g, int half) {
+    return g->ple4_hist + (size_t)half * g->ple4.history;
+}
+
+static bool ple4_download(gpu_t *g, model_t *m) {
+    return !g->ple4_live ||
+           (cu.StreamSynchronize(g->stream) == 0 &&
+            cu.MemcpyDtoH(m->ple4_conv_hist, ple4_half(g, g->ple4_half), g->ple4.history) == 0);
+}
+
 static bool recurrent_xfer(gpu_t *g, model_t *m, bool to_host, bool prev) {
     CUdeviceptr dconv, dstate;
     size_t conv_layer, state_layer;
@@ -6129,12 +6209,13 @@ bool gpu_recurrent_download(model_t *m) {
     gpu_t *g = m ? m->gpu : NULL;
     if (!g) return true;
     if (!g->sw || !g->sw->ctx || cu.CtxSetCurrent(g->sw->ctx) != 0) return false;
-    return recurrent_xfer(g, m, true, false);
+    return recurrent_xfer(g, m, true, false) && ple4_download(g, m);
 }
 
 bool gpu_recurrent_upload(model_t *m) {
     gpu_t *g = m ? m->gpu : NULL;
     if (!g) return true;
+    g->ple4_live = false;
     if (!g->sw || !g->sw->ctx || cu.CtxSetCurrent(g->sw->ctx) != 0) return false;
     return recurrent_xfer(g, m, false, false);
 }
@@ -6288,6 +6369,7 @@ bool gpu_mtp_run(model_t *m, bool chained, int slot0, const int32_t *tok, int n,
 bool gpu_recurrent_rollback_mark(model_t *m) {
     gpu_t *g = m ? m->gpu : NULL;
     if (!g) return false;
+    if (g->ple4_live && (cu.CtxSetCurrent(g->sw->ctx) != 0 || !ple4_download(g, m))) return false;
     g->fwd_snap = g->fwd_count;
     return true;
 }
@@ -6333,6 +6415,7 @@ bool gpu_recurrent_restore_row(model_t *m, int r) {
         cu.MemcpyDtoD(g->q35_state, g->snap_state + (size_t)r * sb, sb) != 0)
         return false;
     g->snap_valid = 0;
+    g->ple4_live = false;
     return true;
 }
 
@@ -6356,7 +6439,9 @@ bool gpu_recurrent_rollback(model_t *m) {
     }
     // the restored state is now also the pre-forward state of the next forward
     g->fwd_snap = g->fwd_count;
-    return cu.CtxSynchronize() == 0;
+    if (cu.CtxSynchronize() != 0) return false;
+    g->ple4_live = false;
+    return true;
 }
 
 // R3.68: this backend allocates its KV cache whole, so every row is ready
@@ -6394,6 +6479,8 @@ void gpu_disable(model_t *m) {
     // (gpu_recurrent_rescue): a second, unchecked copy is not taken.
     if (g && !g->prev_rescued && g->sw && g->sw->ctx && cu.CtxSetCurrent(g->sw->ctx) == 0)
         recurrent_xfer(g, m, true, true);
+    if (g && g->ple4_live && (cu.CtxSetCurrent(g->sw->ctx) != 0 || !ple4_download(g, m)))
+        m->kv_sync_failed = true;
     gpu_free(m);
 }
 
@@ -6587,6 +6674,76 @@ static bool stage_ple(gpu_t *g, model_t *m, const int32_t *tokens, int tn) {
     if (m->cpu_mv_failed) return false;
     return cu.MemcpyHtoD(g->ple, g->h_ple,
                          sizeof(float) * (size_t)tn * per_tok) == 0;
+}
+
+static bool ple4_prepare(gpu_t *g, model_t *m, int n) {
+    g->ple4_step = g->ple4_frame && n == 1 && !m->prefill_pass && m->spec_want_all == 0;
+    if (!g->ple4_step) {
+        if (!g->ple4_live) return true;
+        if (!ple4_download(g, m)) return false;
+        memcpy(m->ple4_fwd_snap, m->ple4_conv_hist, g->ple4.history);
+        g->ple4_live = false;
+        return true;
+    }
+    if (g->ple4_live) return true;
+    if (cu.MemcpyHtoD(ple4_half(g, g->ple4_half), m->ple4_conv_hist, g->ple4.history) != 0)
+        return false;
+    g->ple4_live = true;
+    return true;
+}
+
+static bool ple4_stage(gpu_t *g, model_t *m, int32_t token, int pos) {
+    if (g->ple4_pending && cu.EventSynchronize(g->ple4_copied) != 0) return false;
+    model_ple4_stage(m, token, pos, g->ple4_frame);
+    if (cu.MemcpyHtoDAsync(g->ple4_work, g->ple4_frame, g->ple4.frame, g->stream) != 0) return false;
+    g->ple4_pending = true;
+    if (cu.EventRecord(g->ple4_copied, g->stream) != 0) return false;
+    CUdeviceptr no_weights = 0, unused = 0;
+    int e = m->n_embd, ed = 0, lanes = 0;
+    void *args[] = {&g->ple4_work, &g->x, &g->x_hc, &no_weights, &unused, &e, &ed, &lanes};
+    KPARAMS_CHECK(k_ple4_project, args);
+    return launch(g, g->sw->f_ple4_project, (unsigned)(4 * e + 255) / 256, 1, 1, 256, args);
+}
+
+static bool ple4_compare(gpu_t *g, CUdeviceptr actual, const float *expected,
+                         size_t bytes, const char *stage) {
+    if (cu.MemcpyDtoH(g->ple4_actual, actual, bytes) != 0) return false;
+    if (memcmp(g->ple4_actual, expected, bytes) == 0) return true;
+    size_t i = 0;
+    while (memcmp(g->ple4_actual + i, expected + i, sizeof(float)) == 0) i++;
+    fprintf(stderr, "gpu: PLE parity failure at %s element %zu: CPU %a CUDA %a\n",
+            stage, i, expected[i], g->ple4_actual[i]);
+    return false;
+}
+
+static bool ple4_apply(gpu_t *g, model_t *m, int32_t token, int pos) {
+    const layer_t *ly = &m->layers[1];
+    int e = m->n_embd, ed = m->ple4_n_heads * m->ple4_head_dim;
+    CUdeviceptr result = g->ple4_work + g->ple4.frame;
+    CUdeviceptr norms = g->sw->ple4_weights + ly->ple4_key->nbytes + ly->ple4_value->nbytes;
+    size_t wide_bytes = sizeof(float) * 4 * (size_t)e;
+    CUdeviceptr trace = 0;
+    if (g->ple4_ref) {
+        if (!ple4_download(g, m) || cu.MemcpyDtoH(m->x_hc, g->x_hc, wide_bytes) != 0 ||
+            !model_ple4_block_host(m, 1, &token, 1, pos, g->ple4_ref)) return false;
+        trace = result + g->ple4.scratch;
+    }
+    void *project[] = {&g->ple4_work, &g->x, &g->x_hc, &g->sw->ple4_weights, &result,
+                       &e, &ed, &g->ple4.bf16_lanes};
+    KPARAMS_CHECK(k_ple4_project, project);
+    if (!launch(g, g->sw->f_ple4_project, (unsigned)(5 * e + 7) / 8, 1, 1, 256, project)) return false;
+    CUdeviceptr history = ple4_half(g, g->ple4_half), next = ple4_half(g, 1 - g->ple4_half);
+    void *apply[] = {&g->x_hc, &result, &norms, &history, &next, &e, &m->rms_eps, &trace};
+    KPARAMS_CHECK(k_ple4_apply, apply);
+    if (!launch(g, g->sw->f_ple4_apply, 4, 1, 1, 256, apply)) return false;
+    if (trace) {
+        if (cu.StreamSynchronize(g->stream) != 0 ||
+            !ple4_compare(g, trace, g->ple4_ref, g->ple4.trace, "intermediate") ||
+            !ple4_compare(g, g->x_hc, m->x_hc, wide_bytes, "residual") ||
+            !ple4_compare(g, next, m->ple4_conv_hist, g->ple4.history, "history")) return false;
+        g->ple4_checked++;
+    }
+    return true;
 }
 
 static bool stage_x(gpu_t *g, model_t *m, const int32_t *tokens, int tn) {
@@ -9811,13 +9968,17 @@ static bool fwd_tile(gpu_t *g, model_t *m, const int32_t *tokens, int tn,
         if (m->hyper_conn) {
             size_t hcd = (size_t)m->hc_count * n_embd;
             if (ly->ple4) {
-                // the n-gram PLE block runs on the host over the wide
-                // residual rows (one layer; its table is host-resident)
-                if (cu.StreamSynchronize(g->stream) != 0 ||
-                    cu.MemcpyDtoH(m->x_hc, g->x_hc, sizeof(float) * tn * hcd) != 0 ||
-                    !model_ple4_block_host(m, l, tokens, tn, pos) ||
-                    cu.MemcpyHtoD(g->x_hc, m->x_hc, sizeof(float) * tn * hcd) != 0)
-                    return false;
+                if (g->ple4_step) {
+                    if (!ple4_apply(g, m, tokens[0], pos)) return false;
+                } else {
+                    if (cu.StreamSynchronize(g->stream) != 0 ||
+                        cu.MemcpyDtoH(m->x_hc, g->x_hc, sizeof(float) * tn * hcd) != 0 ||
+                        !model_ple4_block_host(m, l, tokens, tn, pos, NULL) ||
+                        cu.MemcpyHtoD(g->x_hc, m->x_hc, sizeof(float) * tn * hcd) != 0)
+                        return false;
+                    g->ple4_host_rows += (uint64_t)tn;
+                    g->ple4_barriers++;
+                }
             }
             ok = ok && gpu_hc_mix(g, m, g->sw->hc_an[l], ly->hc_attn_down, ly->hc_attn_up,
                                   ly->hc_attn_inject, g->x_hc, g->xb, xdim, tn);
@@ -14383,8 +14544,9 @@ static bool cuda_fwd_tiles_run(gpu_t *g, model_t *m, const int32_t *tokens, int 
         // device runs layers [0, gpu_layers); logits only when it owns the whole
         // model (partial hands the boundary activation back to the CPU)
         double ts0 = prof.on ? prof_now() : 0;
-        bool sok = stage_x(g, m, tokens + i, tn) && set_pos(g, p, tn) &&
-                   (!g->exact_rows || set_rows(g, p, tn));
+        bool sok = g->ple4_step ? set_pos(g, p, tn) && ple4_stage(g, m, tokens[i], p)
+                                : stage_x(g, m, tokens + i, tn) && set_pos(g, p, tn) &&
+                                  (!g->exact_rows || set_rows(g, p, tn));
         if (sok && g->exact_rows) g_exact_verify_tiles++;
         if (prof.on) { prof.t_stage[m_] += prof_now() - ts0; prof.n_tiles[m_] += 1;
                        prof.n_tokens[m_] += tn; }
@@ -14479,6 +14641,11 @@ static bool cuda_fwd_finish(gpu_t *g, model_t *m, int n, int pos, bool want_logi
             return false;
     }
     if (prof.on) prof.wall_ms[m_] += prof_now() - t_fwd0;
+    if (g->ple4_step) {
+        g->ple4_half = 1 - g->ple4_half;
+        g->ple4_device_rows++;
+        g->ple4_step = false;
+    }
     return true;
 }
 
@@ -14492,7 +14659,8 @@ bool gpu_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
     // batch path re-checks m0->gpu for the same reason).
     if (!g) return false;
 
-    if (!cuda_fwd_prepare(g, m, n, pos)) return false;
+    if (pos == 0) g->ple4_live = false;
+    if (!cuda_fwd_prepare(g, m, n, pos) || !ple4_prepare(g, m, n)) return false;
     if (prof.on && !prof.inited) prof_init();
     prof.cur_mode = (n == 1) ? M_SINGLE : M_BATCH;
     int m_ = prof.cur_mode;

@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include "ple4_trace.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -1475,6 +1476,7 @@ static const char *const MGB_NAMES[MGB_COUNT] = {
     "qsa_cg", "qsa_cut", "qsa_gap", "qsa_masked", "qsa_fault",
     "qsa_stage_k", "qsa_stage_v", "qsa_kv_new_k", "qsa_kv_new_v",
     "qsa_row_map", "qsa_row_pos", "qsa_row_len", "qsa_pos0",
+    "ple4_work", "ple4_hist",
     "batch_logits", "batch_pos", "batch_kcp", "batch_vcp",
 };
 
@@ -1659,6 +1661,10 @@ int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out) {
     }
     // gemma-4 MoE's dual-branch scratch, five window columns of n_embd
     if (S->moe_gemma) ROW(MGB_G_SCR, F * 5 * W * S->n_embd);
+    if (S->ple4_work) {
+        ROW(MGB_PLE4_WORK, S->ple4_work);
+        ROW(MGB_PLE4_HIST, 2 * S->ple4_hist);
+    }
 #undef ROW
     return n;
 }
@@ -1861,6 +1867,59 @@ bool model_moe_limb_scope_ok(const model_t *m) {
     return true;
 }
 
+// Match the native BF16 dot in quants.c and the portable PLE nonlinearities.
+// Other CPU profiles and projection types retain the existing host block.
+model_ple4_cuda model_ple4_cuda_plan(const model_t *m) {
+    model_ple4_cuda p = {0};
+#if defined(RUNNER_GPU_CUDA) && defined(RUNNER_T3_BUILD) && !defined(__FAST_MATH__) && \
+    defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    if (!m->hyper_conn || m->n_embd_ple || m->ple4_layer != 1 || m->hc_count != 4 || m->n_layer < 2 ||
+        m->ple4_ngram != 3 || m->ple4_conv_kernel != 4 || m->n_embd < 1 || m->n_embd > 2048 ||
+        !m->layers || (m->l_no_attn && m->l_no_attn[1])) return p;
+    const layer_t *ly = &m->layers[1];
+    const int ed = m->ple4_n_heads * m->ple4_head_dim;
+    if (ed < 32 || ed > 2048 || ed % 32 || ly->skip_mixer || !ly->ple4_key || !ly->ple4_value ||
+        ly->ple4_key->type != T_BF16 || ly->ple4_value->type != T_BF16 ||
+        ly->ple4_key->scale != 1.0f || ly->ple4_value->scale != 1.0f) return p;
+    const char *enabled = getenv("RUNNER_TEST_CUDA_PLE");
+    if (enabled && !strcmp(enabled, "0")) return p;
+    const size_t e = (size_t)m->n_embd, wide = 4 * e;
+    p.frame = sizeof(float) * (e + ed);
+    p.scratch = sizeof(float) * (wide + e);
+    p.history = sizeof(float) * 9 * wide;
+    p.weights = ly->ple4_key->nbytes + ly->ple4_value->nbytes + sizeof(float) * 7 * wide;
+    const char *check = getenv("RUNNER_TEST_CUDA_PLE_CHECK");
+    if (check && !strcmp(check, "1"))
+        p.trace = sizeof(float) * (PLE4_TRACE_ROWS * wide + 3 * m->hc_count);
+#ifdef __AVX512F__
+    p.bf16_lanes = 32;
+#else
+    p.bf16_lanes = 8;
+#endif
+#else
+    (void)m;
+#endif
+    return p;
+}
+
+uint64_t model_gpu_ple4_fit(const model_t *m, model_gpu_inst_shape *shape,
+                            uint64_t slots, uint64_t spare, uint64_t *shared) {
+    *shared = 0;
+    model_ple4_cuda p = model_ple4_cuda_plan(m);
+    if (!p.weights) return 0;
+    model_gpu_inst_shape candidate = *shape;
+    candidate.ple4_work = p.frame + p.scratch + p.trace;
+    candidate.ple4_hist = p.history;
+    uint64_t weights = gpu_plan_binding_bytes(p.weights, true);
+    uint64_t delta = model_gpu_inst_charge(&candidate, NULL, NULL) -
+                     model_gpu_inst_charge(shape, NULL, NULL);
+    uint64_t need = weights + slots * delta;
+    if (need > spare) return 0;
+    *shape = candidate;
+    *shared = weights;
+    return need;
+}
+
 void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64_t n_ctx,
                           uint64_t n_batch, bool mtp, bool mtp_snap, bool shexp,
                           bool tc2, bool i8, bool q8x, bool kvg, bool twin, bool limb,
@@ -2025,6 +2084,9 @@ void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64
 }
 
 void model_gpu_shape_print(const char *tag, const model_gpu_inst_shape *S) {
+    if (S->ple4_work)
+        fprintf(stderr, "%s: (ple4 allocation: work=%llu history=%llu)\n", tag,
+                (unsigned long long)S->ple4_work, (unsigned long long)(2 * S->ple4_hist));
     if (S->qsa_dev_slots)
         fprintf(stderr, "%s: (qsa allocation: slots=%llu kb=%llu vb=%llu att=%llu stage=%llu all=%d)\n",
                 tag, (unsigned long long)S->qsa_dev_slots,
@@ -2594,6 +2656,10 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
                                     &gave_back)) {
                 is_full = true;
                 used += full_extra; dev_w += out + mtp_w;
+                uint64_t ple_weights;
+                used += model_gpu_ple4_fit(&pm, &Sfull, slots, budget - used, &ple_weights);
+                dev_w += ple_weights;
+                if (ple_weights) model_gpu_inst_charge(&Sfull, &raw_full, &allow_full);
             } else if (gave_back) {
                 dev_w -= lb[G];
             }
@@ -13074,16 +13140,18 @@ static void moe_ffn(model_t *m, const layer_t *ly, int n, int xdim) {
     moe_ffn_grouped(m, ly, n, xdim);
 }
 
-static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens, int n, int pos);
+static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens, int n, int pos,
+                       float *trace);
 
 // qwen4exp device boundary: the PLE block on the host, over the wide
 // residual rows the device copied into m->x_hc (n rows of hc * n_embd).
-bool model_ple4_block_host(model_t *m, int layer, const int32_t *tokens, int n, int pos) {
+bool model_ple4_block_host(model_t *m, int layer, const int32_t *tokens, int n, int pos,
+                           float *trace) {
     if (!m || !m->hyper_conn || layer < 0 || layer >= m->n_layer || !tokens) return false;
     layer_t *ly = &m->layers[layer];
     if (!ly->ple4) return true;
     if (!mv_begin(m)) return false;
-    ple4_block(m, ly, tokens, n, pos);
+    ple4_block(m, ly, tokens, n, pos, trace);
     return mv_end(m);
 }
 
@@ -18415,25 +18483,32 @@ static void ple4_rows(const model_t *m, int32_t tok, int pos, int32_t *rows) {
     }
 }
 
-static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens,
-                       int n, int pos) {
-    const int E = m->n_embd, hc = m->hc_count, hcd = hc * E;
-    const int H = m->ple4_n_heads, D = m->ple4_head_dim, ed = H * D;
-    const int K = m->ple4_conv_kernel, dil = m->ple4_ngram, hist = (K - 1) * dil;
-    // 1. gather
-    for (int b = 0; b < n; b++) {
-        m->ple4_prev[pos + b] = tokens[b];
-        int32_t rows[64];
-        ple4_rows(m, tokens[b], pos + b, rows);
-        size_t ers = ggml_row_size(m->ple4_table->type, D);
-        for (int h = 0; h < H; h++) {
-            float *row = m->ple4_emb + (size_t)b * ed + (size_t)h * D;
-            dequant_row(m->ple4_table->type,
-                        (const uint8_t *)m->ple4_table->data + (size_t)rows[h] * ers, row, D);
-            if (m->ple4_table->scale != 1.0f)
-                for (int j = 0; j < D; j++) row[j] *= m->ple4_table->scale;
-        }
+static void ple4_gather(model_t *m, int32_t token, int pos, float *out) {
+    const int D = m->ple4_head_dim;
+    int32_t rows[64];
+    m->ple4_prev[pos] = token;
+    ple4_rows(m, token, pos, rows);
+    size_t ers = ggml_row_size(m->ple4_table->type, D);
+    for (int h = 0; h < m->ple4_n_heads; h++) {
+        float *row = out + (size_t)h * D;
+        dequant_row(m->ple4_table->type,
+                    (const uint8_t *)m->ple4_table->data + (size_t)rows[h] * ers, row, D);
+        if (m->ple4_table->scale != 1.0f)
+            for (int j = 0; j < D; j++) row[j] *= m->ple4_table->scale;
     }
+}
+
+static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens,
+                       int n, int pos, float *trace) {
+#ifndef RUNNER_T3_BUILD
+    trace = NULL;
+#endif
+    if (n != 1) trace = NULL;
+    const int E = m->n_embd, hc = m->hc_count, hcd = hc * E;
+    const int ed = m->ple4_n_heads * m->ple4_head_dim;
+    const int K = m->ple4_conv_kernel, dil = m->ple4_ngram, hist = (K - 1) * dil;
+    for (int b = 0; b < n; b++)
+        ple4_gather(m, tokens[b], pos + b, m->ple4_emb + (size_t)b * ed);
     float *key   = m->ple4_tmp;                          // [n][hcd]
     float *query = key + (size_t)n * hcd;                // [n][hcd]
     float *gated = query + (size_t)n * hcd;              // [n][hcd]
@@ -18442,6 +18517,11 @@ static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens,
     // 2. projections and grouped norms
     matvec_b(m->tp, key, hcd, ly->ple4_key, m->ple4_emb, ed, ed, hcd, NULL, n);
     matvec_b(m->tp, value, E, ly->ple4_value, m->ple4_emb, ed, ed, E, NULL, n);
+    if (trace) {
+        memcpy(trace + PLE4_RAW_KEY * hcd, key, sizeof(float) * hcd);
+        for (int c = 0; c < hc; c++)
+            memcpy(trace + PLE4_RAW_VALUE * hcd + c * E, value, sizeof(float) * E);
+    }
     for (int b = 0; b < n; b++)
         for (int c = 0; c < hc; c++) {
             rmsnorm(key + (size_t)b * hcd + (size_t)c * E, key + (size_t)b * hcd + (size_t)c * E,
@@ -18449,6 +18529,10 @@ static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens,
             rmsnorm(query + (size_t)b * hcd + (size_t)c * E, m->x_hc + (size_t)b * hcd + (size_t)c * E,
                     ly->ple4_norm_query + (size_t)c * E, E, m->rms_eps);
         }
+    if (trace) {
+        memcpy(trace + PLE4_NORM_KEY * hcd, key, sizeof(float) * hcd);
+        memcpy(trace + PLE4_NORM_QUERY * hcd, query, sizeof(float) * hcd);
+    }
     // 3. per-stream gate: signed sqrt of the scaled dot, then sigmoid
     const float inv_sqrt_e = 1.0f / sqrtf((float)E);
     for (int b = 0; b < n; b++)
@@ -18461,6 +18545,12 @@ static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens,
             float mag = sqrtf(fabsf(dot) < 1e-6f ? 1e-6f : fabsf(dot));
             float sgn = dot > 0 ? 1.0f : dot < 0 ? -1.0f : 0.0f;
             gate[(size_t)b * hc + c] = sigmoid_f(sgn * mag);
+            if (trace) {
+                float *row = trace + PLE4_TRACE_ROWS * hcd + 3 * c;
+                row[0] = dot;
+                row[1] = sgn * mag;
+                row[2] = gate[c];
+            }
         }
     // 4. gated value broadcast across the streams, then the conv norm
     for (int b = 0; b < n; b++)
@@ -18477,6 +18567,10 @@ static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens,
             rmsnorm(histbuf + (size_t)(hist + b) * hcd + (size_t)c * E,
                     gated + (size_t)b * hcd + (size_t)c * E,
                     ly->ple4_norm_conv + (size_t)c * E, E, m->rms_eps);
+    if (trace) {
+        memcpy(trace + PLE4_GATED * hcd, gated, sizeof(float) * hcd);
+        memcpy(trace + PLE4_NORM_CONV * hcd, histbuf + (size_t)hist * hcd, sizeof(float) * hcd);
+    }
     // 5. dilated depthwise causal conv: out[c,t] = sum_k w[k,c] * x[c, t - (K-1-k)*dil]
     //    tap k is column k of the [K, hcd] kernel, one weight per channel
     const float *wk = ly->ple4_conv_w;                   // [hcd][K], dequantized at load
@@ -18489,6 +18583,10 @@ static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens,
                 acc += wk[(size_t)ch * K + k] * histbuf[(size_t)t * hcd + ch];
             }
             dst[ch] = silu_f(acc);
+            if (trace) {
+                trace[PLE4_CONV * hcd + ch] = acc;
+                trace[PLE4_SILU * hcd + ch] = dst[ch];
+            }
         }
     }
     // 6. residual += gated + conv_out
@@ -18643,7 +18741,7 @@ NUM_STAGE void layer_mixer_input(model_t *m, fwd_layer *c) {
     if (m->hyper_conn) {
         // qwen4exp: the PLE block folds its n-gram rows into the wide
         // residual first, then the first mixer replaces the pre-norm
-        if (ly->ple4) ple4_block(m, ly, m->fwd_tokens, n, pos);
+        if (ly->ple4) ple4_block(m, ly, m->fwd_tokens, n, pos, NULL);
         DT_MARK_AT(c->dt_t0, DT_PLE);
         hc_mix(m, ly->hc_attn_norm, ly->hc_attn_down, ly->hc_attn_up,
                ly->hc_attn_inject, m->xb, xdim, n);
@@ -19701,6 +19799,12 @@ static void embed_row(const model_t *m, const gguf_tensor *t, int32_t id,
                 out, E);
     if (t->scale != 1.0f)
         for (int i = 0; i < E; i++) out[i] *= t->scale;
+}
+
+void model_ple4_stage(model_t *m, int32_t token, int pos, float *frame) {
+    embed_row(m, m->tok_embd, token, frame, m->n_embd);
+    model_embd_transform(m, frame);
+    ple4_gather(m, token, pos, frame + m->n_embd);
 }
 
 // The backbone's input rows in m->x: the token embeddings, transformed as the

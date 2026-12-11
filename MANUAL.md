@@ -1544,6 +1544,11 @@ merely dense matvec/matmul support.
   CUDA up to 33,215 tokens without any setting. Any other Qwen4 text export is refused on every route with a message
   saying its geometry is not a checked one, and any device backend without checked QSA stays behind the switch.
   `RUNNER_ALLOW_UNVERIFIED_QWEN4=1` runs either for developer tests.
+- **Device PLE.** Portable `T3=1` CUDA builds on x86 with the supported BF16
+  projection kernels can run Layer 1 PLE on the device during single-token
+  decode. Runner stages the token and host Engram rows together. Prefill and
+  speculative verification use host PLE. Fit reserves the device PLE buffers
+  only when they fit after the full model has been placed.
 - **Fit accounting.** With `--mtp`, the host estimate includes the predictor's own sparse index
   in addition to the trunk's. CUDA placement prices both HC output projections and the distinct
   predictor projections once, with the separately uploaded norm tables. Device placement remains

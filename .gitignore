@@ -362,6 +362,7 @@ test-metal-kquants
 test-metal-kquants.exe
 test-autofit
 test-autofit.exe
+test-qwen4-ple
 test-gpu-identity
 test-gpu-identity.exe
 test-cuda-teardown
