@@ -4174,7 +4174,11 @@ static bool quantize_job_write_rows_pool(quantize_job *J, uint64_t i, const prun
     if (batch > SIZE_MAX / out_rs) return false;
     uint8_t *out = malloc((size_t)batch * out_rs);
     unsigned char *weighted = malloc((size_t)batch);
-    if (!out || !weighted) { free(out); free(weighted); return false; }
+    if (!out || !weighted) {
+        fprintf(stderr, "quantize: %s: batch buffer unavailable, writing rows serially\n", t->name);
+        free(out); free(weighted);
+        return false;
+    }
     uint64_t mats = t->n_dims > 2 && t->ne[2] > 1 ? t->ne[2] : 1;
     const syn_scale_t *syn = (J->nvfp4_syn && J->nvfp4_syn[i] >= 0) ? &J->syn[J->nvfp4_syn[i]] : NULL;
     wrow_job job = { .t = t, .prune = pl, .fac = J->fac ? J->fac[i] : NULL, .syn = syn,
