@@ -194,3 +194,17 @@ def test_inkling2_refuses_a_pin_its_prefix_tier_would_not_serve(runner_bin, tmp_
         assert st == 404 and b["error"]["code"] == "context_not_found", (st, b)
         st, lst = _req(srv, "GET", "/v1/runner/contexts")
         assert st == 200 and lst["data"] == [], lst
+
+
+def test_qwen4_refuses_a_pin_when_its_sparse_attention_index_is_live(runner_bin, tmp_path):
+    # Compress ratio 4 and top_k 8 make the index live at the server's context of 256 tokens.
+    m = tmp_path / "qwen4exp.gguf"
+    env = {**os.environ, "QWEN4EXP_TEST_FUSED": "1", "QWEN4EXP_TEST_TOPK": "8"}
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-qwen4exp.py", str(m)],
+                   check=True, cwd=ROOT, stdout=subprocess.DEVNULL, env=env)
+    # Count the toy as checked so it takes the released CPU route without the developer switch.
+    with _serve(runner_bin, m, {"RUNNER_ALLOW_UNVERIFIED_QWEN4": "0",
+                                "RUNNER_TEST_QWEN4_CHECKED_TOY": "1"}) as srv:
+        st, b = _req(srv, "POST", "/v1/runner/contexts", {"id": "qwen4-sys", "prompt": SYS})
+        assert st == 409 and b["error"]["code"] == "context_unsupported", (st, b)
+        assert "sparse-attention index" in b["error"]["message"], b
