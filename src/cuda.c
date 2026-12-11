@@ -597,7 +597,10 @@ typedef struct gpu_weights {
     size_t      bound_bytes;            // bytes the bindings hold (the banner's number when bound)
     int         gpu_layers;             // split decided by the first loader
     int         n_tab;                  // per-layer table length: n_layer, +1 with a bound MTP block
-    int         win;                    // prompt window every instance is built for (model_gpu_window)
+    int         win;                    // prompt window every instance is built for (model_gpu_window_for_shape)
+    uint64_t    inst_raw;               // per-instance table bytes at `win` (R3.82.6 PR-B)
+    uint64_t    inst_allow;             // per-instance driver overhead allowance at `win`
+    uint64_t    batch_charge;           // gate-batch charge when instances > 1 (0 otherwise)
     bool        no_id;                  // identity unavailable: listed so the
                                         // split guard can see it, never matched
     CUdeviceptr inv_freq, inv_freq_local, out_norm, dummy;
@@ -837,6 +840,8 @@ _Static_assert(MVB == MODEL_GPU_MVB, "model.h's MODEL_GPU_MVB is the plan's copy
 // not by the prompt window: a window of W tokens runs k_attn W/ATT_COLS
 // times over the same scratch. Its kernel and arithmetic are unchanged.
 #define ATT_COLS 64
+_Static_assert(ATT_COLS == 64 && KVG_ROWS == 16 && SPLITK_PARTIALS == 65536,
+               "model_gpu_base_shape in model.c shares these constants");
 // TC2 (kernels.cu G2_*): 128-row x 64-column blocks, 256 threads, K in
 // stages of 64, two stages of padded fp16 tiles in dynamic shared memory
 #define G2_BM 128
@@ -1561,18 +1566,6 @@ static bool gpu_kv_gather_on(void);
 #define CK(call) do { CUresult _r = (call); if (_r != 0) { \
     fprintf(stderr, "gpu: %s failed: %s\n", #call, cu_err(_r)); goto fail; } } while (0)
 
-// deepseek2's per-column MLA scratch (mla_buf), in floats: kv_a [kv_lora +
-// rope], the normed latent [kv_lora], then kv_b's output [heads x (nope + v)]
-// in the naive form or the raw Q [heads x key_length] in the absorbed one,
-// and the packed V [heads x v]; 0 for every other architecture
-static size_t mla_cols(const model_t *m) {
-    if (!m->deepseek2) return 0;
-    size_t r = (size_t)m->mla_kv_lora, rd = (size_t)m->rope_dim, H = (size_t)m->n_head;
-    size_t nope = (size_t)(m->mla_qk - m->rope_dim), vd = (size_t)m->mla_v_dim;
-    size_t mid = m->mla_absorb ? H * (size_t)m->mla_qk : H * (nope + vd);
-    return (r + rd) + r + mid + H * vd;
-}
-
 static CUdeviceptr f32_dbuf(const float *src, size_t n, const char *what,
                            int layer) {
     if (!src) return 0;
@@ -2085,7 +2078,7 @@ static bool vram_debug_on(void) {
 static void vram_probe(const char *stage) {
     size_t f = 0, t = 0;
     if (vram_debug_on() && cu.MemGetInfo && cu.MemGetInfo(&f, &t) == 0)
-        fprintf(stderr, "vram: %-28s free %.3f GB\n", stage, f / 1e9);
+        fprintf(stderr, "vram: %-28s free %.3f GB (%zu bytes)\n", stage, f / 1e9, f);
 }
 
 // RUNNER_DEBUG_VRAM: what the weight upload actually takes (under WDDM a
@@ -2289,6 +2282,11 @@ typedef struct {
     int G;                // leading layers on the device
     bool full;            // every layer, the output projection too
     size_t used;          // what the split spends of vram_budget
+    // R3.82.6 PR-B: route flags & table-derived instance shape (no apart-charge)
+    bool tc2_on, i8_on, q8x_on, kvg_on, twin_on, shexp_on, replay_on, eager;
+    uint64_t replay_cells;
+    uint64_t inst_c0, batch_charge;
+    model_gpu_inst_shape shape_min;   // chosen split's shape at GPU_WINDOW_MIN
 } shared_plan;
 
 // The file identity and the model facts a later match compares against,
@@ -2358,20 +2356,38 @@ fail:
     return false;
 }
 
+static bool sm80_module_wanted(const gpu_weights *w);
+static bool tc2_forced(void);
+
+// R3.82.6 PR-B: build the candidate instance shape for G leading device layers
+// at window `win` from the one pure builder model_gpu_base_shape().
+static void cuda_plan_shape_at(const model_t *m, const shared_plan *P, int G, int win,
+                               bool limb, bool mtp, model_gpu_inst_shape *S) {
+    int n_kv = G + (mtp ? 1 : 0);
+    uint64_t k_bytes = model_k_boundary_bytes(m, n_kv);
+    uint64_t v_bytes = model_v_boundary_bytes(m, n_kv);
+    uint64_t kvg_row = 0;
+    for (int l = 0; l < G; l++)
+        kvg_row += model_k_row_bytes(m, l) + model_v_row_bytes_own(m, l);
+    model_gpu_base_shape(m, (uint64_t)model_rec_count(m), (uint64_t)win,
+                         (uint64_t)m->n_ctx, (uint64_t)m->n_batch,
+                         mtp, mtp && m->qwen35 && cu.MemcpyDtoDAsync != NULL,
+                         P->shexp_on, P->tc2_on, P->i8_on, P->q8x_on,
+                         P->kvg_on && G >= 1, P->twin_on, limb, m->moe_hot_n != NULL,
+                         P->replay_on, P->replay_cells,
+                         k_bytes, v_bytes, (uint64_t)G, kvg_row, S);
+}
+
 // The device budget this upload may spend, and what it spends whatever the
-// split: activation scratch, the embeddings, the headroom, the recurrent
-// fold, a bound NextN/MTP block.
-static bool shared_plan_budget(gpu_weights *w, model_t *m, size_t act_bytes,
-                               shared_plan *P) {
+// split: headroom, layer tables, the gate batch (--parallel > 1), and each
+// instance's non-KV buffers at GPU_WINDOW_MIN (from model_gpu_inst_rows + driver
+// allowance). Per-layer KV, KV gather, limb and MTP are charged by the split
+// being judged in shared_plan_split.
+static bool shared_plan_budget(gpu_weights *w, model_t *m, shared_plan *P) {
     size_t vram_free = 0, vram_total = 0;
     CK(cu.MemGetInfo(&vram_free, &vram_total));
     vram_probe("plan (budget source)");
     size_t vram_budget = vram_free;
-    // Unified memory (integrated device): the "VRAM" the driver reports
-    // IS system RAM, so the upload budget must also respect what the OS
-    // says is actually free plus reclaimable — the two numbers are views
-    // of one pool, and taking the CUDA view alone over-promises when
-    // the OS is holding memory the driver cannot see committed.
     if (cu_dev_integrated(w->dev)) {
         vram_budget = (size_t)gpu_plan_unified_cap(vram_budget,
                                                    plat_ram_available_bytes());
@@ -2379,10 +2395,6 @@ static bool shared_plan_budget(gpu_weights *w, model_t *m, size_t act_bytes,
                 "pool; offload budget capped at available RAM "
                 "(%.1f GiB)\n", (double)vram_budget / (1u << 30));
     }
-    // The OS video-memory budget for this process, where the OS keeps one:
-    // WDDM pages a process past its budget over PCIe, and the driver's free
-    // count does not know it. Matched by LUID (two adapters). model_gpu_budget
-    // bounds the driver's view by it and sizes the headroom.
     uint64_t os_budget = 0, os_usage = 0;
     bool os_known = cu_os_budget(w->dev, &os_budget, &os_usage);
     model_gpu_budget_info bi;
@@ -2400,67 +2412,75 @@ static bool shared_plan_budget(gpu_weights *w, model_t *m, size_t act_bytes,
                         "this device; offload budget %.2f GB from the "
                         "driver's free view, headroom %.2f GB\n",
                 vram_budget / 1e9, headroom / 1e9);
-    // Fixed device overhead whatever the split: the headroom (CUDA context,
-    // PTX JIT, allocator slack, the OS reserve) once, and per instance its
-    // activation scratch and state (`inst`). The token embedding is not
-    // charged: rows are staged from the host, and a tied head is the full
-    // split's.
-    size_t fixed = (size_t)headroom;
-    // act_bytes already carries the recurrent state and scratch
-    // (cuda_instance_dims, model_gpu_recurrent_cost): no second charge here.
-    size_t inst = act_bytes;
-    // the NextN/MTP block rides along with a full split: its attention,
-    // mixers and head projections (its experts stay on the host under
-    // --cpu-moe, like any bank the plan leaves there), plus its KV rows
-    const bool mtp_dev = m->mtp_ready;
-    if (mtp_dev) {
-        fixed += layer_weight_bytes(m, m->n_layer, moe_on_host(m, m->n_layer), m->cpu_moe);
-        if (m->mtp_eh_proj) fixed += m->mtp_eh_proj->nbytes;
-        if (m->mtp_head && m->mtp_head != m->output) fixed += m->mtp_head->nbytes;
-        if (m->mtp_hc_head_down) fixed += m->mtp_hc_head_down->nbytes;
-        if (m->mtp_hc_head_up) fixed += m->mtp_hc_head_up->nbytes;
-        inst += model_kv_boundary_bytes_sum(m, m->n_layer + 1) -
-                model_kv_boundary_bytes_sum(m, m->n_layer);
-        if (m->qwen35) {   // per-row recurrent checkpoints of a verify tile
-            int convdim = 2 * m->ssm.state * m->ssm.groups + m->ssm.inner;
-            size_t per_row = sizeof(float) * model_rec_count(m) *
-                ((size_t)(m->ssm.conv_kernel - 1) * convdim + (size_t)m->ssm.v_heads * m->ssm.state * m->ssm.state);
-            inst += per_row * (size_t)(m->spec_batch < 8 ? m->spec_batch : 8);
+    P->instances = m->gpu_instances > 1 ? (size_t)m->gpu_instances : 1;
+    P->tc2_on = tc2_forced() || sm80_module_wanted(w);
+    P->i8_on  = gpu_i8_on();
+    P->q8x_on = gpu_q8x_on();
+    P->kvg_on = gpu_kv_gather_on();
+    int eager_f = g_moe_eager_force;
+    P->eager = eager_f >= 0 ? (eager_f != 0) : (getenv("RUNNER_MOE_EAGER") != NULL);
+    P->twin_on = m->n_expert > 0 && !P->eager && moe_fused_eligible(m) &&
+                 model_moe_twin_eligible_plan(m, false);
+    P->shexp_on = m->n_ff_shexp > 0 &&
+                  (moe_any_on_device(m) || (m->cpu_moe && m->cpu_moe_layers == CPU_MOE_AUTO));
+    P->replay_on = false;
+    P->replay_cells = 0;
+    if (m->n_expert > 0 && model_moe_replay_on()) {
+        int np = 0;
+        int *tab = model_moe_replay_table(m->n_layer, m->n_expert_used, &np);
+        if (tab) {
+            P->replay_on = true;
+            P->replay_cells = (uint64_t)np * (uint64_t)m->n_layer * (uint64_t)m->n_expert_used;
+            free(tab);
         }
     }
-    // --parallel N: the first slot decides the split and later slots reuse the
-    // upload with their own scratch, state and KV. A plan for one slot let it
-    // fill the card and the next was refused or served from the CPU with
-    // different logits, so each instance is charged here and its KV below.
-    P->instances = m->gpu_instances > 1 ? (size_t)m->gpu_instances : 1;
-    fixed += inst * P->instances;
-    // Tables are shared by slots, and shared_upload_layer_tables builds
-    // them for the whole backbone, including layers whose mixer stays host.
-    // Auto expert placement can use any bank: reserve its possible bias
-    // tables here so the run-based weight refinement cannot erase them.
+    bool limb_partial = (moe_limb_request() == 1) && !P->eager && model_moe_limb_scope_ok(m);
+    model_gpu_inst_shape S0;
+    cuda_plan_shape_at(m, P, 0, GPU_WINDOW_MIN, limb_partial, false, &S0);
+    P->inst_c0 = model_gpu_inst_charge(&S0, NULL, NULL);
+    P->batch_charge = P->instances > 1
+                    ? model_gpu_batch_charge(MVB, (uint64_t)m->n_vocab, NULL, NULL) : 0;
+
+    size_t fixed = (size_t)headroom;
+    fixed += (size_t)P->inst_c0 * P->instances + (size_t)P->batch_charge;
     for (int l = 0; l < m->n_layer + (m->mtp_ready ? 1 : 0); l++) {
         bool host = moe_on_host(m, l) && m->cpu_moe_layers != CPU_MOE_AUTO;
         gpu_layer_charge c = model_cuda_layer_charge(&m->gf, l, host);
         if (c.tables > SIZE_MAX - fixed) { fprintf(stderr, "gpu: layer table charge overflow\n"); goto fail; }
         fixed += (size_t)c.tables;
     }
-    // and the once-made all-ones expert scale table (moe_ones, n_expert f32)
     if (moe_any_on_device(m)) fixed += sizeof(float) * (size_t)m->n_expert;
-    fixed += moe_hot_bytes(m);   // RUNNER_MOE_HOT's banks and their routers
+    fixed += moe_hot_bytes(m);
     P->vram_budget = vram_budget;
     P->fixed = fixed;
     P->headroom = (size_t)headroom;
-    P->mtp_dev = mtp_dev;
+    P->mtp_dev = m->mtp_ready;
     return true;
 fail:
     return false;
 }
 
-// What a full split adds to the plan: the output head, once (a tied head is
-// the embedding table, which nothing else puts on the device).
-static size_t plan_full_extra(const model_t *m, const shared_plan *P) {
-    (void)P;
-    return m->output->nbytes;
+static size_t plan_mtp_weights(model_t *m, const shared_plan *P) {
+    if (!P->mtp_dev) return 0;
+    size_t mw = layer_weight_bytes(m, m->n_layer, moe_on_host(m, m->n_layer), m->cpu_moe);
+    if (m->mtp_eh_proj) mw += m->mtp_eh_proj->nbytes;
+    if (m->mtp_head && m->mtp_head != m->output) mw += m->mtp_head->nbytes;
+    if (m->mtp_hc_head_down) mw += m->mtp_hc_head_down->nbytes;
+    if (m->mtp_hc_head_up) mw += m->mtp_hc_head_up->nbytes;
+    return mw;
+}
+
+// What a full split adds to the plan beyond the partial prefix at G = n_layer:
+// the output head, any bound MTP block's weights, and the instance delta for
+// limb (when full offload takes it) + MTP buffers/KV rows.
+static size_t plan_full_extra(model_t *m, const shared_plan *P, uint64_t c_nl_partial) {
+    size_t extra = m->output->nbytes + plan_mtp_weights(m, P);
+    bool limb_full = !P->eager && moe_limb_plan_takes(m, m->n_layer);
+    model_gpu_inst_shape Sfull;
+    cuda_plan_shape_at(m, P, m->n_layer, GPU_WINDOW_MIN, limb_full, P->mtp_dev, &Sfull);
+    uint64_t c_full = model_gpu_inst_charge(&Sfull, NULL, NULL);
+    if (c_full > c_nl_partial) extra += (size_t)((c_full - c_nl_partial) * P->instances);
+    return extra;
 }
 
 static uint64_t plan_runs_bytes(model_t *m, int G, int *runs_out);
@@ -2469,66 +2489,38 @@ static uint64_t plan_runs_bytes(model_t *m, int G, int *runs_out);
 static bool shared_plan_split(gpu_weights *w, model_t *m, shared_plan *P) {
     size_t vram_budget = P->vram_budget;
     size_t fixed = P->fixed;
-    // --cpu-moe auto plans from all-host every time: a retry after a
-    // failed init (model.c) must not inherit the last attempt's banks
     if (m->cpu_moe && m->cpu_moe_layers == CPU_MOE_AUTO) model_moe_place_host(m, -1);
-    // decide how many *leading* layers fit — accumulate each layer's weight
-    // bytes plus its KV bytes until the budget runs out; the CPU runs the
-    // rest (partial offload)
-    // The decisions are model.c's gpu_plan_* (the same ones --fit makes
-    // from a header); this measures what each layer costs on this device.
     uint64_t *cost = calloc((size_t)m->n_layer, sizeof(uint64_t));
     uint64_t *bank = calloc((size_t)m->n_layer, sizeof(uint64_t));
+    uint64_t *c_inst = calloc((size_t)(m->n_layer + 1), sizeof(uint64_t));
     bool *is_moe = calloc((size_t)m->n_layer, sizeof(bool));
-    if (!cost || !bank || !is_moe) {
-        free(cost); free(bank); free(is_moe);
+    if (!cost || !bank || !c_inst || !is_moe) {
+        free(cost); free(bank); free(c_inst); free(is_moe);
         fprintf(stderr, "gpu: CUDA split plan allocation failed — using CPU\n");
         return false;
     }
+    bool limb_partial = (moe_limb_request() == 1) && !P->eager && model_moe_limb_scope_ok(m);
+    c_inst[0] = P->inst_c0;
     for (int l = 0; l < m->n_layer; l++) {
         layer_t *ly = &m->layers[l];
         size_t wb = layer_weight_bytes(m, l, moe_on_host(m, l), m->cpu_moe);
-        // KV bytes mirror the allocation (model_kv_boundary_bytes): a ringed
-        // sliding layer costs its ring rows, a shared-KV layer nothing beyond
-        // its owner's rows, and q8_0 rows about 53% of fp16.
-        size_t kv = model_kv_boundary_bytes_sum(m, l + 1) -
-                    model_kv_boundary_bytes_sum(m, l);
-        cost[l] = wb + kv * P->instances;
-        // a bank the device cannot run is no candidate for the auto fit
+        model_gpu_inst_shape Sl;
+        cuda_plan_shape_at(m, P, l + 1, GPU_WINDOW_MIN, limb_partial, false, &Sl);
+        c_inst[l + 1] = model_gpu_inst_charge(&Sl, NULL, NULL);
+        uint64_t idelta = c_inst[l + 1] > c_inst[l] ? c_inst[l + 1] - c_inst[l] : 0;
+        cost[l] = wb + idelta * P->instances;
         is_moe[l] = ly->is_moe && moe_bank_device_ok(m, l);
         bank[l] = ly->is_moe ? expert_plan_bytes(ly, ly->n_expert, true) : 0;
     }
     uint64_t used = fixed;
     int G = gpu_plan_prefix(cost, m->n_layer, 0, vram_budget, &used);
-    // Partial expert offload: the pass above placed attention (and any dense
-    // FFN) for the layers that fit; what budget survives buys whole expert
-    // banks, shallowest first. Explicit counts are honoured as given and were
-    // accounted above.
     if (m->cpu_moe && m->cpu_moe_layers == CPU_MOE_AUTO) {
-        // Hold back what a full split still owes. The forward computes logits
-        // on the device from the layer count alone, so a bank that ate the
-        // last of the budget would leave every layer on the device and
-        // output.weight never uploaded. The head also runs every token, a bank
-        // only when routed.
-        size_t owed = G == m->n_layer ? plan_full_extra(m, P) : 0;
-        // A retry after an out-of-memory init holds back the deepest
-        // banks: the plan is an estimate (on a 24 GB MIG slice it
-        // undercounted the device by ~2 GB, so a smaller KV that bought a
-        // 20th bank failed its recurrent-state allocation and the whole
-        // run fell back to the CPU at half speed, 2026-10-08).
+        size_t owed = G == m->n_layer ? plan_full_extra(m, P, c_inst[m->n_layer]) : 0;
         int placed = gpu_plan_expert_banks(is_moe, bank, G, owed, vram_budget,
                                            &used, m->moe_host, m->moe_auto_trim,
                                            m->moe_auto_placed);
-        // The greedy pass costs every tensor as its own rounded allocation, but
-        // the upload joins tensors into runs and rounds once a run. Re-cost the
-        // weights by the runs this placement makes and keep placing banks while
-        // that figure and the head fit. A retry after a failed init keeps the
-        // greedy plan.
         if (m->moe_auto_trim == 0) {
-            uint64_t kvsum = 0;
-            for (int l = 0; l < G; l++)
-                kvsum += (uint64_t)(model_kv_boundary_bytes_sum(m, l + 1) -
-                                    model_kv_boundary_bytes_sum(m, l)) * P->instances;
+            uint64_t kvsum = (c_inst[G] > c_inst[0] ? c_inst[G] - c_inst[0] : 0) * P->instances;
             uint64_t greedy_w = used > fixed + kvsum ? used - fixed - kvsum : 0;
             int runs = 0;
             uint64_t exact_w = plan_runs_bytes(m, G, &runs);
@@ -2540,11 +2532,12 @@ static bool shared_plan_split(gpu_weights *w, model_t *m, shared_plan *P) {
                     int r2 = 0;
                     uint64_t w2 = plan_runs_bytes(m, G, &r2);
                     uint64_t u2 = used - exact_w + w2;
-                    if (!w2 || u2 > vram_budget || owed > vram_budget - u2) {
+                    size_t owed2 = G == m->n_layer ? plan_full_extra(m, P, c_inst[m->n_layer]) : 0;
+                    if (!w2 || u2 > vram_budget || owed2 > vram_budget - u2) {
                         m->moe_host[l] = true;
                         break;
                     }
-                    used = u2; exact_w = w2; runs = r2; placed++;
+                    used = u2; exact_w = w2; runs = r2; owed = owed2; placed++;
                 }
             }
             if (vram_debug_on())
@@ -2557,31 +2550,20 @@ static bool shared_plan_split(gpu_weights *w, model_t *m, shared_plan *P) {
         }
     }
     free(bank); free(is_moe);
-    // A full split also needs token_embd and the output weights resident. "The
-    // device owns every layer" and "the device owns the output projection"
-    // must agree (the forward reads the first, the upload honours the second):
-    // if the reserve cannot be met the last layer goes back to the CPU.
     bool gave_back = false;
-    bool full = gpu_plan_full_split(&G, m->n_layer, &used, cost, plan_full_extra(m, P),
+    size_t fextra = plan_full_extra(m, P, c_inst[m->n_layer]);
+    bool full = gpu_plan_full_split(&G, m->n_layer, &used, cost, fextra,
                                     vram_budget, &gave_back);
     if (gave_back) {
         fprintf(stderr, "gpu: output weights do not fit alongside the "
                         "layer split — running the last layer on the CPU "
                         "so the boundary is consistent\n");
     }
-    // An explicit --gpu-layers overrides the fit, below or above it. Above it,
-    // say so: a discrete card cannot hold the excess, so the allocation fails
-    // or a Windows driver pages it to system memory and runs several times
-    // slower without an error (2.9 to 3.6 tok/s against 5.6 on one 8 GB card).
     int natural_G = G;
     if (m->gpu_layers_override > 0) {
         G = m->gpu_layers_override;
         if (G > m->n_layer) G = m->n_layer;
         full = (G == m->n_layer);
-        // Past the fitted split, charge the forced layers: otherwise the split
-        // line and P->used (which sizes the prompt window) keep the fitted
-        // plan's bytes and the window takes memory a forced layer holds. Below
-        // the fitted split the fitted figure stands, as an upper bound.
         for (int l = natural_G; l < G; l++) used += cost[l];
         if (G > natural_G)
             fprintf(stderr, "gpu: --gpu-layers %d places %d layers past the %d the "
@@ -2592,10 +2574,6 @@ static bool shared_plan_split(gpu_weights *w, model_t *m, shared_plan *P) {
                     (double)vram_budget / 1e9);
     }
     free(cost);
-    // Composition warning. Under tensor-role placement the expert banks fill
-    // VRAM, so capping the attention split below what fits moves attention to
-    // the CPU and frees almost nothing (10.3 tok/s against 14.6 for the layer
-    // split alone on a 12 GB card). Said, not refused: the pair stays legal.
     if (m->cpu_moe && m->gpu_layers_override > 0 && G < natural_G)
         fprintf(stderr,
                 "gpu: --gpu-layers %d caps the attention split below the "
@@ -2603,11 +2581,7 @@ static bool shared_plan_split(gpu_weights *w, model_t *m, shared_plan *P) {
                 "attention to the CPU without freeing useful VRAM. Prefer "
                 "--cpu-moe N (or auto) to spend the headroom on expert "
                 "banks.\n", G, natural_G);
-    // The discovery the first outside install could not make: all-host
-    // placement left 8.8 GB of a 12 GB card idle and nothing said so.
     if (m->cpu_moe && m->cpu_moe_layers == CPU_MOE_ALL) {
-        // Count what the auto fit would actually place, by the same greedy
-        // rule, so the advice cannot promise more than it can deliver.
         size_t would_use = used;
         int would_place = 0, moe_layers = 0;
         for (int l = 0; l < G; l++) {
@@ -2626,6 +2600,7 @@ static bool shared_plan_split(gpu_weights *w, model_t *m, shared_plan *P) {
                     (vram_budget - used) / 1e9, would_place, moe_layers);
     }
     if (G == 0) {
+        free(c_inst);
         fprintf(stderr,
                 "gpu: not even one layer fits %.1f GB %s VRAM — using CPU\n",
                 vram_budget / 1e9, m->reserve_vram_pct > 0 ? "reserved" : "free");
@@ -2637,21 +2612,32 @@ static bool shared_plan_split(gpu_weights *w, model_t *m, shared_plan *P) {
         moe_tot++;
         if (!moe_on_host(m, l)) moe_dev++;
     }
-    fprintf(stderr, "gpu-split: budget=%.2fGB fixed=%.2fGB G=%d/%d full=%d used=%.2fGB\n", vram_budget/1e9, fixed/1e9, G, m->n_layer, (int)full, used/1e9);
-    // the figures --fit predicts, exactly (tests/test_cuda_fit_hybrid.py)
+    uint64_t final_used = used + (full ? fextra : 0);
+    // Re-evaluate final route flags for the chosen split G (e.g. CPU_MOE_AUTO
+    // may have placed or withheld banks, and limb depends on G).
+    P->shexp_on = m->n_ff_shexp > 0 && moe_any_on_device(m);
+    P->twin_on = m->n_expert > 0 && !P->eager && moe_fused_eligible(m) &&
+                 model_moe_twin_eligible_plan(m, false);
+    bool limb_chosen = !P->eager && moe_limb_plan_takes(m, full ? m->n_layer : G);
+    cuda_plan_shape_at(m, P, full ? m->n_layer : G, GPU_WINDOW_MIN,
+                       limb_chosen, full && P->mtp_dev, &P->shape_min);
+    free(c_inst);
+    fprintf(stderr, "gpu-split: budget=%.2fGB fixed=%.2fGB G=%d/%d full=%d used=%.2fGB\n",
+            vram_budget/1e9, fixed/1e9, G, m->n_layer, (int)full, final_used/1e9);
     if (getenv("RUNNER_DEBUG_VRAM"))
         fprintf(stderr, "gpu-split: (bytes: fixed %zu, headroom %zu)\n", fixed, P->headroom);
-    // and the device bytes the chosen split holds (R3.58), beside --fit's
     if (getenv("RUNNER_DEBUG_VRAM")) {
-        size_t wsum = full ? m->output->nbytes : 0;
+        size_t wsum = full ? m->output->nbytes + plan_mtp_weights(m, P) : 0;
         for (int l = 0; l < G; l++)
             wsum += layer_weight_bytes(m, l, moe_on_host(m, l), m->cpu_moe);
         fprintf(stderr, "gpu-split: (bytes: used %llu, weights %zu, layers %d)\n",
-                (unsigned long long)used, wsum, G);
+                (unsigned long long)final_used, wsum, G);
+        model_gpu_shape_print("gpu-split", &P->shape_min);
     }
     if (P->instances > 1)
         fprintf(stderr, "gpu-split: planned for %zu slots sharing the weights, "
-                "each with its own KV cache and scratch\n", P->instances);
+                "each with its own KV cache and scratch (gate batch %.2f MB)\n",
+                P->instances, P->batch_charge / 1e6);
     if (m->cpu_moe && moe_tot)
         fprintf(stderr, "gpu-split: experts %d/%d layers on GPU, %d on host%s\n",
                 moe_dev, moe_tot, moe_tot - moe_dev,
@@ -2659,8 +2645,7 @@ static bool shared_plan_split(gpu_weights *w, model_t *m, shared_plan *P) {
     w->gpu_layers = full ? m->n_layer : G;
     P->G = G;
     P->full = full;
-    // the full-split test's own charge
-    P->used = used + (full ? plan_full_extra(m, P) : 0);
+    P->used = (size_t)final_used;
     return true;
 }
 
@@ -3618,8 +3603,7 @@ static bool os_vidmem_now(const gpu_weights *w, uint64_t *budget, uint64_t *usag
            plat_gpu_os_budget((const unsigned char *)luid, budget, usage);
 }
 
-static gpu_weights *shared_build(model_t *m, size_t act_bytes, size_t per_col,
-                                 size_t tc2_per_col, size_t limb_per_col, int max_hd,
+static gpu_weights *shared_build(model_t *m, int max_hd,
                                  uint64_t fsize, uint64_t fino, int64_t fmtime) {
     gpu_weights *w = calloc(1, sizeof(gpu_weights));
     if (!w) {
@@ -3630,29 +3614,28 @@ static gpu_weights *shared_build(model_t *m, size_t act_bytes, size_t per_col,
     shared_plan P = {0};
     if (!shared_record_identity(w, m, fsize, fino, fmtime) ||
         !shared_open_context(w) ||
-        !shared_plan_budget(w, m, act_bytes, &P) ||
+        !shared_plan_budget(w, m, &P) ||
         !shared_plan_split(w, m, &P))
         goto fail;
-    // TC2's fp16 activations take window columns only where TC2 will run:
-    // forced, or in auto mode where the compute_80 module is to load
-    bool tc2_charged = tc2_forced() || sm80_module_wanted(w);
-    if (tc2_charged) per_col += tc2_per_col;
-    // moe-limb's scratch (R3.83) likewise only where the route will run: asked
-    // for, or by default where this split holds every routed expert on the
-    // device. A partial offload the default declines pays nothing for it. The
-    // split itself never carried it (act_bytes is the narrowest window's
-    // generic charge), so the route can cost window columns, never a layer.
-    if (limb_per_col && moe_limb_plan_takes(m, w->gpu_layers)) per_col += limb_per_col;
-    // The prompt window: wider columns only from what the split left spare,
-    // so it can never cost a layer (model_gpu_window). Decided once here and
-    // shared by every instance of the upload, like the split itself.
-    w->win = model_gpu_window(P.vram_budget > P.used ? P.vram_budget - P.used : 0,
-                              per_col, (int)P.instances, m->n_batch,
-                              cuda_window_force(m));
+    // R3.82.6 PR-B: the prompt window spends only what the split left spare,
+    // priced directly from the full instance table + driver allowance (no
+    // separate per_col / tc2_per_col / limb_per_col apart-charge).
+    uint64_t spare = P.vram_budget > P.used ? (uint64_t)(P.vram_budget - P.used) : 0;
+    w->win = model_gpu_window_for_shape(&P.shape_min, spare, (int)P.instances,
+                                        m->n_batch, cuda_window_force(m));
+    model_gpu_inst_shape Sfinal = P.shape_min;
+    Sfinal.win = (uint64_t)w->win;
+    model_gpu_inst_charge(&Sfinal, &w->inst_raw, &w->inst_allow);
+    w->batch_charge = P.batch_charge;
+    model_gpu_inst_shape S128 = P.shape_min;
+    S128.win = GPU_WINDOW_MIN * 2;
+    uint64_t b64 = model_gpu_inst_bytes(&P.shape_min), b128 = model_gpu_inst_bytes(&S128);
+    size_t col_bytes = b128 > b64 ? (size_t)((b128 - b64) / GPU_WINDOW_MIN) : 0;
     fprintf(stderr, "gpu-split: prompt window %d columns (batch %d, %.2f GB spare, "
-            "%zu bytes a column%s)\n", w->win, m->n_batch,
-            (P.vram_budget > P.used ? P.vram_budget - P.used : 0) / 1e9, per_col,
-            tc2_charged ? " with TC2's activations" : "");
+            "%zu bytes a column%s; instance %.2f MB + %.2f MB driver allowance)\n",
+            w->win, m->n_batch, spare / 1e9, col_bytes,
+            P.tc2_on ? " with TC2's activations" : "",
+            w->inst_raw / 1e6, w->inst_allow / 1e6);
     shared_plan_upload(w, m, &P);
     if (!shared_load_module(w)) goto fail;
     upload_vram_begin();   // RUNNER_DEBUG_VRAM only; a no-op otherwise
@@ -3695,8 +3678,7 @@ fail:
     return NULL;
 }
 
-static gpu_weights *shared_acquire(model_t *m, size_t act_bytes, size_t per_col,
-                                   size_t tc2_per_col, size_t limb_per_col, int max_hd) {
+static gpu_weights *shared_acquire(model_t *m, int max_hd) {
     uint64_t fsize = 0, fino = 0;
     int64_t  fmtime = 0;
     // Every file gets an identity: part 1's (size, inode, mtime) plus, in
@@ -3714,7 +3696,7 @@ static gpu_weights *shared_acquire(model_t *m, size_t act_bytes, size_t per_col,
                 "%d instances)\n",
                 (w->bound ? w->bound_bytes : w->weights_len) / 1e9, w->refs);
     } else {
-        w = shared_build(m, act_bytes, per_col, tc2_per_col, limb_per_col, max_hd, fsize, fino, fmtime);
+        w = shared_build(m, max_hd, fsize, fino, fmtime);
         // an entry with no file identity stays private — shared_matches never
         // returns it — but it is listed anyway so the split guard can compare
         // splits across it; shared_release unlinks it normally at refs 0
@@ -3729,14 +3711,10 @@ static gpu_weights *shared_acquire(model_t *m, size_t act_bytes, size_t per_col,
     return w;
 }
 
-// One instance's activation widths and the scratch the plan budgets.
+// One instance's per-layer maximum widths (for constants upload and staging).
 typedef struct {
     int q_dim, kv_dim, max_hd, xdim;
     int q35_convdim, q35_mixdim;   // DeltaNet conv and mix widths
-    size_t act_bytes;              // the plan's charge, at GPU_WINDOW_MIN columns
-    size_t act_per_col;            // what each further window column allocates
-    size_t tc2_per_col;            // TC2's fp16 activations per column, where it runs
-    size_t limb_per_col;           // moe-limb's scratch per column, where the route runs
 } cuda_dims;
 
 // Every refusal that needs no driver: router shapes, per-layer expert counts,
@@ -3957,23 +3935,7 @@ static bool cuda_open_driver(void) {
     return true;
 }
 
-// The instance's activation widths (per-layer maxima on heterogeneous
-// architectures) and the scratch bytes the split plan budgets for.
-// TC2's activation width: the widest matvec input it can receive, in
-// halves per window column (the Q8X buffer's sizing). Charged and allocated
-// only where TC2 can run, so a device that never runs it holds no TC2 scratch.
-static size_t tc2_xh_width(const model_t *m, int xdim, int q35_mixdim) {
-    size_t mi = (size_t)xdim;
-    if ((size_t)m->n_ff > mi) mi = (size_t)m->n_ff;
-    if ((size_t)q35_mixdim > mi) mi = (size_t)q35_mixdim;
-    if (2 * (size_t)m->n_embd > mi) mi = 2 * (size_t)m->n_embd;
-    if ((size_t)m->ssm.inner > mi) mi = (size_t)m->ssm.inner;
-    if ((size_t)m->n_ff_shexp > mi) mi = (size_t)m->n_ff_shexp;
-    return mi;
-}
-
 static void cuda_instance_dims(const model_t *m, cuda_dims *D) {
-    D->limb_per_col = 0;
     // heterogeneous archs (gemma4) vary q/kv widths per layer: size the
     // shared activation buffers to the maxima
     int q_dim = 0, kv_dim = 0, max_hd = 0;
@@ -3986,75 +3948,12 @@ static void cuda_instance_dims(const model_t *m, cuda_dims *D) {
     int q35_convdim = m->qwen35
                     ? 2 * m->ssm.state * m->ssm.groups + m->ssm.inner : 0;
     int q35_mixdim = q35_convdim > 2 * q_dim ? q35_convdim : 2 * q_dim;
-    gpu_act_cost ac = model_gpu_act_cost(m->n_embd, xdim, q_dim, kv_dim, m->n_ff,
-                                         m->n_head, m->n_ctx, m->n_vocab);
-    size_t act_bytes = ac.fixed + GPU_WINDOW_MIN * ac.per_col;
-    // A window column also carries the buffers below that the plan at the
-    // narrowest window never charged (each sized in cuda_alloc_*): MoE
-    // routing and grouping staging, the shared expert, the hyper-connection
-    // streams, the per-layer embeddings and the NextN/MTP rows. A wider
-    // window spends only spare budget, so these are counted in full there.
-    size_t per_col = ac.per_col;
-    // the column maxima (xsc); TC2's fp16 activations (xh) are charged by
-    // shared_build, which knows the device
-    per_col += sizeof(float);
-    D->tc2_per_col = 2 * tc2_xh_width(m, xdim, q35_mixdim);
-    if (m->n_expert > 0) {
-        size_t used = m->n_expert_used > 0 ? (size_t)m->n_expert_used : 1;
-        size_t gw = (size_t)m->n_ff_exp * (m->moe_gemma ? 2 : 1);
-        per_col += sizeof(float) * ((size_t)m->n_expert + 4 * used +
-                                    3 * (size_t)m->n_embd + 2 * gw +
-                                    (m->moe_gemma ? 5 * (size_t)m->n_embd : 0));
-        if (m->n_ff_shexp > 0)
-            per_col += sizeof(float) * ((size_t)xdim + 2 * (size_t)m->n_ff_shexp +
-                                        m->n_embd + 1);
-        // the by-expert prefill's slot outputs and pair tables (moe_twin)
-        per_col += used * (sizeof(float) * (size_t)m->n_embd + 2 * sizeof(int));
-        // moe-limb's scratch (R3.81): a column's limbs, block scales, flag
-        // and zero expert entry at the wider expert input. Kept apart: the
-        // window takes it only where the split leaves the route to run
-        // (shared_build, moe_limb_plan_takes)
-        if (moe_limb_wanted(m)) {
-            size_t lin = (size_t)(m->n_embd > m->n_ff_exp ? m->n_embd : m->n_ff_exp);
-            D->limb_per_col = 3 * lin + sizeof(float) * (lin / 32) + 2 * sizeof(int);
-        }
-    }
-    if (m->hyper_conn)
-        per_col += sizeof(float) * (3 * (size_t)m->hc_count * m->n_embd +
-                                    m->hc_low_rank + m->hc_count);
-    per_col += sizeof(float) * mla_cols(m);   // deepseek2's mla_buf
-    if (m->n_embd_ple > 0)
-        per_col += 2 * sizeof(float) * ((size_t)m->n_layer + 1) * m->n_embd_ple;
-    if (m->mtp_ready) {
-        size_t hcd = (size_t)mtp_streams(m) * m->n_embd;
-        per_col += sizeof(float) * (3 * hcd + m->n_embd);
-    }
-    // the recurrent state and the mixer scratch at the narrowest window, the
-    // figure --fit charges too (model_gpu_recurrent_cost); a wider window's
-    // scratch columns are per_col's
-    int rec = m->qwen35 ? MODEL_GPU_REC_DELTANET
-            : (m->granite_hybrid || m->nemotron_h) ? MODEL_GPU_REC_MAMBA2 : MODEL_GPU_REC_NONE;
-    act_bytes += (size_t)model_gpu_recurrent_cost(rec, (uint64_t)model_rec_count(m),
-        (uint64_t)m->ssm.conv_kernel, (uint64_t)m->ssm.inner, (uint64_t)m->ssm.state,
-        (uint64_t)m->ssm.groups, (uint64_t)m->ssm.v_heads, (uint64_t)q_dim);
-    if (m->qwen35)
-        per_col += sizeof(float) * ((size_t)q35_mixdim + q35_convdim +
-                                    m->ssm.inner + 2 * m->ssm.v_heads + q_dim);
-    if (m->granite_hybrid || m->nemotron_h) {
-        int cd = m->ssm.inner + 2 * m->ssm.groups * m->ssm.state;
-        int dip = 2 * m->ssm.inner + 2 * m->ssm.groups * m->ssm.state +
-                  m->ssm.v_heads;
-        per_col += sizeof(float) * ((size_t)dip + cd + m->ssm.inner);
-    }
-    if (m->attn_out_gate && !m->qwen35) per_col += sizeof(float) * (size_t)q_dim;
     D->q_dim = q_dim;
     D->kv_dim = kv_dim;
     D->max_hd = max_hd;
     D->xdim = xdim;
     D->q35_convdim = q35_convdim;
     D->q35_mixdim = q35_mixdim;
-    D->act_bytes = act_bytes;
-    D->act_per_col = per_col;
 }
 
 // R3.82.6: where each row of model_gpu_inst_rows (model.c) lands in an
@@ -4124,77 +4023,25 @@ static kvg_entry *kv_gather_table(model_t *m, int n, size_t *row_bytes) {
 // here too; a replay table that cannot be made fails the instance, as before.
 static bool cuda_instance_shape(model_t *m, gpu_t *g, const cuda_dims *D,
                                 model_gpu_inst_shape *S, int **replay_tab) {
-    memset(S, 0, sizeof *S);
+    (void)D;
     *replay_tab = NULL;
-    S->mvb = MVB; S->att_cols = ATT_COLS; S->tc_n = TC_N; S->attn_splits = ATTN_SPLITS;
-    S->splitk_partials = SPLITK_PARTIALS; S->kvg_rows = KVG_ROWS; S->kvg_entry = sizeof(kvg_entry);
-    S->win = (uint64_t)g->win;
-    S->n_layer = (uint64_t)m->n_layer;
-    S->n_embd = (uint64_t)m->n_embd;
-    S->xdim = (uint64_t)D->xdim;
-    S->q_dim = (uint64_t)D->q_dim;
-    S->kv_dim = (uint64_t)D->kv_dim;
-    S->max_hd = (uint64_t)D->max_hd;
-    S->n_ff = (uint64_t)m->n_ff;
-    S->n_head = (uint64_t)m->n_head;
-    S->n_ctx = (uint64_t)m->n_ctx;
-    S->n_vocab = (uint64_t)m->n_vocab;
-    // spec_batch rows: the speculative verify reads every row's head
-    S->logit_rows = (uint64_t)(m->spec_batch > 0 ? m->spec_batch : 1);
-    S->n_batch = (uint64_t)m->n_batch;
-    // the KV cache holds only the offloaded layers [0, gpu_layers) -- the raw
-    // cumulative boundary, not layer gpu_layers's own (possibly redirected)
-    // storage location (model_kv_boundary_bytes) -- and a bound NextN/MTP
-    // block's. K and V are sized apart: under --kv k8v4 their rows differ.
     const bool mtp_dev = m->mtp_ready && m->gpu_layers == m->n_layer;
-    S->k_bytes = model_k_boundary_bytes(m, m->gpu_layers + (mtp_dev ? 1 : 0));
-    S->v_bytes = model_v_boundary_bytes(m, m->gpu_layers + (mtp_dev ? 1 : 0));
-    S->v_shared = model_kv_v_shared(m);   // the absorbed MLA form's V is its K row
-    // the KV gather: no switch, no kernel or nothing offloaded leaves it unused
+    uint64_t k_bytes = model_k_boundary_bytes(m, m->gpu_layers + (mtp_dev ? 1 : 0));
+    uint64_t v_bytes = model_v_boundary_bytes(m, m->gpu_layers + (mtp_dev ? 1 : 0));
+    bool kvg_on = false;
+    uint64_t kvg_row = 0;
     if (gpu_kv_gather_on() && g->sw->f_kv_gather && m->gpu_layers >= 1) {
         size_t at = 0;
         kvg_entry *t = kv_gather_table(m, m->gpu_layers, &at);
         if (t) {
             g->h_kvg_tab = t;
             g->kvg_bytes = at;
-            S->kvg = true;
-            S->kvg_layers = (uint64_t)m->gpu_layers;
-            S->kvg_row = at;
+            kvg_on = true;
+            kvg_row = at;
         }
     }
-    // gemma-3n's per-layer embeddings: [token][layer][n_embd_ple] for a whole
-    // tile, plus the per-layer gate scratch. The pre-pass runs on the host
-    // (model_ple_prepass), so only its result crosses the bus.
-    S->n_embd_ple = m->n_embd_ple > 0 ? (uint64_t)m->n_embd_ple : 0;
-    if (m->qwen35) {   // the Gated DeltaNet's conv history and state, in floats
-        S->qwen35 = true;
-        S->q35_mixdim = (uint64_t)D->q35_mixdim;
-        S->q35_convdim = (uint64_t)D->q35_convdim;
-        S->ssm_inner = (uint64_t)m->ssm.inner;
-        S->ssm_v_heads = (uint64_t)m->ssm.v_heads;
-        size_t hist_elems = model_rec_count(m) * (m->ssm.conv_kernel - 1) * D->q35_convdim;
-        size_t state_elems = model_rec_count(m) * m->ssm.v_heads * m->ssm.state * m->ssm.state;
-        S->q35_hist = hist_elems;
-        S->q35_state = state_elems;
-    }
-    if (mtp_dev) {
-        S->mtp = true;
-        S->mtp_hcd = (uint64_t)mtp_streams(m) * (uint64_t)m->n_embd;
-        if (m->qwen35 && cu.MemcpyDtoDAsync) {   // a verify tile's recurrent checkpoints
-            g->snap_rows = m->spec_batch < 8 ? m->spec_batch : 8;
-            S->mtp_snap = true;
-            S->snap_rows = (uint64_t)g->snap_rows;
-        }
-    }
-    if (m->hyper_conn) {
-        S->hyper_conn = true;
-        S->hc_count = (uint64_t)m->hc_count;
-        S->hc_low_rank = (uint64_t)m->hc_low_rank;
-    }
-    if (m->deepseek2) { S->mla = true; S->mla_cols = (uint64_t)mla_cols(m); }
-    S->moe_gemma = m->moe_gemma;
-    S->n_ff_exp = (uint64_t)m->n_ff_exp;
-    if (gpu_q8x_on()) {
+    bool q8x_on = gpu_q8x_on();
+    if (q8x_on) {
         // R3.84: RUNNER_CUDA_Q8X is narrowed to IQ3_S only (+22% decode).
         // Print one notice when set on a model holding any retired Q8X type.
         bool has_q4k = false, has_q80 = false, has_iq3xxs = false, has_iq4xs = false;
@@ -4223,63 +4070,14 @@ static bool cuda_instance_shape(model_t *m, gpu_t *g, const cuda_dims *D,
                     "RUNNER_CUDA_Q8X applies to IQ3_S only (this model has %s, which run the default route)\n",
                     types);
         }
-        // the widest matvec input: FFN down (n_ff), the attention/recurrent
-        // projections (xdim, the DeltaNet mix), the MTP concat (2 n_embd)
-        int mi = D->xdim;
-        if (m->n_ff > mi) mi = m->n_ff;
-        if (D->q35_mixdim > mi) mi = D->q35_mixdim;
-        if (2 * m->n_embd > mi) mi = 2 * m->n_embd;
-        if (m->ssm.inner > mi) mi = m->ssm.inner;
-        g->q8x_cap = mi;
-        S->q8x = true;
-        S->q8x_cap = (uint64_t)mi;
     }
-    if (m->n_ff_shexp > 0 && moe_any_on_device(m)) {
-        S->shexp = true;
-        S->n_ff_shexp = (uint64_t)m->n_ff_shexp;
-    }
-    if (g->sw->f_x_half && tc2_can_run(g)) {
-        // TC2's activations, in half for every window column
-        g->xh_cap = (int)tc2_xh_width(m, D->xdim, D->q35_mixdim);
-        S->tc2 = true;
-        S->xh_cap = (uint64_t)g->xh_cap;
-        if (gpu_i8_on() && g->xh_cap % 32 == 0) {
-            g->i8_cap = g->xh_cap;
-            S->i8 = true;
-        }
-    }
-    if (m->granite_hybrid || m->nemotron_h) {
-        int cd = m->ssm.inner + 2 * m->ssm.groups * m->ssm.state;
-        int dip = 2 * m->ssm.inner + 2 * m->ssm.groups * m->ssm.state +
-                  m->ssm.v_heads;
-        size_t conv_elems = model_rec_count(m) * (m->ssm.conv_kernel - 1) * cd;
-        size_t state_elems = model_rec_count(m) * m->ssm.inner * m->ssm.state;
-        S->mamba = true;
-        S->mamba_dip = (uint64_t)dip;
-        S->mamba_cd = (uint64_t)cd;
-        S->ssm_inner = (uint64_t)m->ssm.inner;
-        S->mamba_conv = conv_elems;
-        S->mamba_state = state_elems;
-    }
-    // gated attention without the rest of qwen35 (afmoe, muse-glimmer):
-    // only the gate scratch is needed
-    S->attn_gate = m->attn_out_gate && !m->qwen35;
+    bool shexp_on = m->n_ff_shexp > 0 && moe_any_on_device(m);
+    bool tc2_on = g->sw->f_x_half && tc2_can_run(g);
+    bool i8_on = tc2_on && gpu_i8_on();
+    bool replay_on = false;
+    uint64_t replay_cells = 0;
+    bool twin_on = false, limb_on = false;
     if (m->n_expert > 0) {
-        // sparse-MoE buffers, sized for both the fused indirect path (device
-        // routing for a whole tile, per-slot expert scratch) and the eager
-        // fallback (which uses column/slot 0 only)
-        int used_c = m->n_expert_used;
-        if (used_c < 1) used_c = 1;
-        if (used_c > MOE_MAX_USED) used_c = MOE_MAX_USED;
-        S->n_expert = (uint64_t)m->n_expert;
-        S->moe_used = (uint64_t)used_c;
-        if (m->moe_hot_n) {
-            int hx = m->n_embd;
-            for (int l = 0; l < m->n_layer; l++)
-                if (model_q_dim(m, l) > hx) hx = model_q_dim(m, l);
-            g->hot_xdim = hx;
-            S->moe_hot = true;
-        }
         g->moe_renorm = m->expert_norm_w ? 1 : 0;
         if (model_moe_replay_on()) {
             int np = 0;
@@ -4288,14 +4086,11 @@ static bool cuda_instance_shape(model_t *m, gpu_t *g, const cuda_dims *D,
             g->replay_npos = np;
             g->replay_nlayer = m->n_layer;
             *replay_tab = tab;
-            S->replay = true;
-            S->replay_cells = (uint64_t)np * (uint64_t)m->n_layer * (uint64_t)m->n_expert_used;
+            replay_on = true;
+            replay_cells = (uint64_t)np * (uint64_t)m->n_layer * (uint64_t)m->n_expert_used;
         }
         g->route_trace = model_moe_trace_on();
         g->moe_fused_ok = moe_fused_eligible(m);
-        // RUNNER_MOE_EAGER: debug escape to the v0.1.4 host-routing
-        // path — the reference side of the RUNNER_DEBUG_MOE bit
-        // comparison, and the fused-vs-eager A/B instrument.
         int eager = g_moe_eager_force;   // one read: a test may set it meanwhile
         if (eager >= 0) {
             if (eager) g->moe_fused_ok = false;
@@ -4304,21 +4099,32 @@ static bool cuda_instance_shape(model_t *m, gpu_t *g, const cuda_dims *D,
         }
         g->moe_grouped_ok = moe_grouped_eligible(m);
         g->moe_twin_ok = g->moe_fused_ok && moe_twin_eligible(m, g->sw);
-        S->twin = g->moe_twin_ok;
-        // moe-limb (R3.81, the default since R3.83): scratch for
-        // max(window, slots) columns of the wider expert input; a gemma-4 MoE
-        // file that does not take it says why, once
+        twin_on = g->moe_twin_ok;
         char lwhy[192];
         const char *lno = moe_limb_decline(m, g, lwhy, sizeof lwhy);
         g->moe_limb_avail = !lno;
         if (lno && m->moe_gemma) moe_limb_say(lno);
-        if (g->moe_limb_avail) {
-            g->moe_lin = m->n_embd > m->n_ff_exp ? m->n_embd : m->n_ff_exp;
-            g->moe_lcols = g->win > used_c ? g->win : used_c;
-            S->limb = true;
-        }
+        limb_on = g->moe_limb_avail;
         g->moe_limb_ok = g->moe_limb_avail;
     }
+    model_gpu_base_shape(m, (uint64_t)model_rec_count(m), (uint64_t)g->win,
+                         (uint64_t)m->n_ctx, (uint64_t)m->n_batch,
+                         mtp_dev, mtp_dev && m->qwen35 && cu.MemcpyDtoDAsync != NULL,
+                         shexp_on, tc2_on, i8_on, q8x_on,
+                         kvg_on, twin_on, limb_on, m->moe_hot_n != NULL,
+                         replay_on, replay_cells,
+                         k_bytes, v_bytes, (uint64_t)m->gpu_layers, kvg_row, S);
+    // Mirror shape widths back into gpu_t runtime fields.
+    if (S->moe_hot) g->hot_xdim = (int)S->xdim;
+    if (S->mtp_snap) g->snap_rows = (int)S->snap_rows;
+    if (S->q8x) g->q8x_cap = (int)S->q8x_cap;
+    if (S->tc2) g->xh_cap = (int)S->xh_cap;
+    if (S->i8)  g->i8_cap = (int)S->xh_cap;
+    if (S->limb) {
+        g->moe_lin = (int)(S->n_embd > S->n_ff_exp ? S->n_embd : S->n_ff_exp);
+        g->moe_lcols = (int)(S->win > S->moe_used ? S->win : S->moe_used);
+    }
+    if (getenv("RUNNER_DEBUG_VRAM")) model_gpu_shape_print("gpu-init", S);
     return true;
 }
 
@@ -4339,6 +4145,23 @@ bool gpu_instance_shortfall(uint64_t *need, uint64_t *free_bytes,
     if (what) *what = model_gpu_buf_name(g_shortfall.what);
     if (what_bytes) *what_bytes = g_shortfall.refused;
     return true;
+}
+
+void gpu_cuda_plan_switches(bool *tc2_forced_out, bool *tc2_off_out,
+                            bool *sm80_on_out, bool *i8_on_out,
+                            bool *q8x_on_out, bool *kvg_on_out,
+                            bool *eager_out, int *limb_req_out) {
+    if (tc2_forced_out) *tc2_forced_out = tc2_forced();
+    if (tc2_off_out)    *tc2_off_out = !gpu_tc2_on();
+    if (sm80_on_out)    *sm80_on_out = gpu_sm80_on();
+    if (i8_on_out)      *i8_on_out = gpu_i8_on();
+    if (q8x_on_out)     *q8x_on_out = gpu_q8x_on();
+    if (kvg_on_out)     *kvg_on_out = gpu_kv_gather_on();
+    if (eager_out) {
+        int ef = g_moe_eager_force;
+        *eager_out = ef >= 0 ? (ef != 0) : (getenv("RUNNER_MOE_EAGER") != NULL);
+    }
+    if (limb_req_out)   *limb_req_out = moe_limb_request();
 }
 
 // Every row of the table, in its order. A refusal says what this instance
@@ -4545,7 +4368,7 @@ fail:
     return false;
 }
 
-static void cuda_report_init(model_t *m, gpu_t *g, size_t act_bytes) {
+static void cuda_report_init(model_t *m, gpu_t *g) {
     char name[128] = "CUDA GPU";
     cu.DeviceGetName(name, sizeof(name), g->sw->dev);
     if (m->cpu_moe) {
@@ -4573,10 +4396,11 @@ static void cuda_report_init(model_t *m, gpu_t *g, size_t act_bytes) {
     size_t vfree = 0, vtotal = 0;
     if (cu.MemGetInfo(&vfree, &vtotal) == 0)
         fprintf(stderr, "gpu: VRAM %.2f GB free of %.2f GB after init "
-                "(kv %.2f GB + scratch %.2f GB this instance)\n",
+                "(charge %.2f GB: %.2f GB table + %.2f MB driver allowance this instance)\n",
                 vfree / 1e9, vtotal / 1e9,
-                (double)model_kv_boundary_bytes_sum(m, m->gpu_layers) / 1e9,
-                act_bytes / 1e9);
+                (double)(g->sw->inst_raw + g->sw->inst_allow) / 1e9,
+                (double)g->sw->inst_raw / 1e9,
+                (double)g->sw->inst_allow / 1e6);
 }
 
 // Release the host pages of what the device now holds. An upload copies its
@@ -4656,7 +4480,7 @@ bool gpu_init(model_t *m) {
     cuda_instance_dims(m, &D);
     // the weights (and the CPU/GPU split they imply) come from the registry:
     // a second instance of the same file reuses the first one's upload
-    g->sw = shared_acquire(m, D.act_bytes, D.act_per_col, D.tc2_per_col, D.limb_per_col, D.max_hd);
+    g->sw = shared_acquire(m, D.max_hd);
     if (!g->sw) goto fail;
     g->rope_set = rope_set_of(g, m);    // a load starts on the short set (R4.40)
     if (g->rope_set < 0) goto fail;
@@ -4688,7 +4512,7 @@ bool gpu_init(model_t *m) {
             goto fail;
         }
     }
-    cuda_report_init(m, g, D.act_bytes);
+    cuda_report_init(m, g);
 
     vram_probe("after instance buffers");
     {   // R3.51, RUNNER_DEBUG_VRAM only: usage against the OS budget once
@@ -7627,6 +7451,8 @@ static bool gpu_moe_ffn_hot(gpu_t *g, model_t *m, const layer_t *ly, int tn, int
     CUdeviceptr bank = w->hot_bank[l];
     hot_prof_init(m);
     double t0 = hotp.on ? hot_now() : 0;
+    // h_hot_x is allocated at start to S->xdim (the widest activation width across
+    // all layers), so xdim > g->hot_xdim is a defensive guard only — no lazy alloc.
     if (xdim > g->hot_xdim) return false;
     if (!enc_router(g, m, ly->ffn_gate_inp, g->xb, xdim, g->moe_logits, n_embd, ne,
                     w->gib[l], tn) ||
@@ -9710,7 +9536,10 @@ bool gpu_lora_bind(model_t *m) {
             size_t na = sizeof(float) * (size_t)r * (size_t)n_in;
             size_t nb = sizeof(float) * (size_t)n_out * (size_t)r;
             size_t idx = (size_t)l * LW_SLOTS + (size_t)sl;
-            if (cu.MemAlloc(&g->lora_a[idx], na) != 0 ||
+            const char *lora_oom = getenv("RUNNER_TEST_GPU_LORA_OOM");
+            bool inject_oom = lora_oom && *lora_oom && strcmp(lora_oom, "0") != 0;
+            if (inject_oom ||
+                cu.MemAlloc(&g->lora_a[idx], na) != 0 ||
                 cu.MemcpyHtoD(g->lora_a[idx], a, na) != 0 ||
                 cu.MemAlloc(&g->lora_b[idx], nb) != 0 ||
                 cu.MemcpyHtoD(g->lora_b[idx], b, nb) != 0) {
@@ -13163,7 +12992,9 @@ static bool mamba_snap_ready(gpu_t *g, model_t *m, int n) {
                 "partially accepted speculative round re-folds its kept rows\n");
         return false;
     }
-    if (!g->snap_ord || !nrec ||
+    const char *snap_oom = getenv("RUNNER_TEST_GPU_MAMBA_SNAP_OOM");
+    bool inject_snap_oom = snap_oom && *snap_oom && strcmp(snap_oom, "0") != 0;
+    if (!g->snap_ord || !nrec || inject_snap_oom ||
         cu.MemAlloc(&g->snap_state, sizeof(float) * sl * slots) != 0 ||
         cu.MemAlloc(&g->snap_hist, sizeof(float) * (hl ? hl : 1) * slots) != 0) {
         if (g->snap_state) cu.MemFree(g->snap_state);

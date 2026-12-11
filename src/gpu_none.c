@@ -126,6 +126,19 @@ bool gpu_instance_shortfall(uint64_t *need, uint64_t *free_bytes,
     (void)need; (void)free_bytes; (void)what; (void)what_bytes;
     return false;
 }
+void gpu_cuda_plan_switches(bool *tc2_forced_out, bool *tc2_off_out,
+                            bool *sm80_on_out, bool *i8_on_out,
+                            bool *q8x_on_out, bool *kvg_on_out,
+                            bool *eager_out, int *limb_req_out) {
+    if (tc2_forced_out) *tc2_forced_out = false;
+    if (tc2_off_out)    *tc2_off_out = false;
+    if (sm80_on_out)    *sm80_on_out = true;
+    if (i8_on_out)      *i8_on_out = false;
+    if (q8x_on_out)     *q8x_on_out = false;
+    if (kvg_on_out)     *kvg_on_out = true;
+    if (eager_out)      *eager_out = false;
+    if (limb_req_out)   *limb_req_out = -1;
+}
 unsigned long gpu_splitk_dispatches(void) { return 0; }
 unsigned long gpu_splitk_twin_dispatches(void) { return 0; }
 long gpu_live_buffers(void) { return -1; }
