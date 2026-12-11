@@ -174,8 +174,11 @@
               "binary_sha256": "3e0d296ad851d65aa52096031ae8a00f5ff6459d5832dbabd3882a911fb5ce3d",
               "compiler": "13.3.0",
               "commit": "7b0d9e4cd938ec20866e14544dadeae237d9d546",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         }
       }
@@ -255,7 +258,8 @@
           "pinned": {
             "date": "2026-10-23",
             "runner_version": "1.5.1",
-            "commit": "50c5c94555759c50639c3870d16c367358da5f2c"
+            "commit": "50c5c94555759c50639c3870d16c367358da5f2c",
+            "provenance": "unknown"
           }
         },
         "macos-arm64-metal/metal": {
@@ -355,7 +359,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "50c5c94555759c50639c3870d16c367358da5f2c"
+            "commit": "50c5c94555759c50639c3870d16c367358da5f2c",
+            "provenance": "unknown"
           }
         }
       }
@@ -383,7 +388,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "50c5c94555759c50639c3870d16c367358da5f2c"
+            "commit": "50c5c94555759c50639c3870d16c367358da5f2c",
+            "provenance": "unknown"
           }
         }
       }
@@ -411,7 +417,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243"
+            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243",
+            "provenance": "unknown"
           }
         }
       }
@@ -439,7 +446,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243"
+            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243",
+            "provenance": "unknown"
           }
         },
         "windows-x86_64-cuda/cpu": {
@@ -525,7 +533,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243"
+            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243",
+            "provenance": "unknown"
           }
         },
         "windows-x86_64-cuda/cpu": {
@@ -615,7 +624,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243"
+            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243",
+            "provenance": "unknown"
           }
         },
         "windows-x86_64-cuda/cpu": {
@@ -705,7 +715,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243"
+            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243",
+            "provenance": "unknown"
           }
         },
         "windows-x86_64-cuda/cpu": {
@@ -795,7 +806,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243"
+            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243",
+            "provenance": "unknown"
           }
         },
         "windows-x86_64-cuda/cpu": {
@@ -885,7 +897,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243"
+            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243",
+            "provenance": "unknown"
           }
         },
         "windows-x86_64-cuda/cuda": {
@@ -951,7 +964,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243"
+            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243",
+            "provenance": "unknown"
           }
         },
         "windows-x86_64-cuda/cuda": {
@@ -1007,7 +1021,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243"
+            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243",
+            "provenance": "unknown"
           }
         }
       }
@@ -1035,7 +1050,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243"
+            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243",
+            "provenance": "unknown"
           }
         }
       }
@@ -1063,7 +1079,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243"
+            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243",
+            "provenance": "unknown"
           }
         }
       }
@@ -1091,7 +1108,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243"
+            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243",
+            "provenance": "unknown"
           }
         }
       }
@@ -1119,7 +1137,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243"
+            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243",
+            "provenance": "unknown"
           }
         }
       }
@@ -1147,7 +1166,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243"
+            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243",
+            "provenance": "unknown"
           }
         }
       }
@@ -1175,7 +1195,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243"
+            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243",
+            "provenance": "unknown"
           }
         }
       }
@@ -1203,7 +1224,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243"
+            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243",
+            "provenance": "unknown"
           }
         }
       }
@@ -1231,7 +1253,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243"
+            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243",
+            "provenance": "unknown"
           }
         }
       }
@@ -1259,7 +1282,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243"
+            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243",
+            "provenance": "unknown"
           }
         }
       }
@@ -1287,7 +1311,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243"
+            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243",
+            "provenance": "unknown"
           }
         }
       }
@@ -1315,7 +1340,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243"
+            "commit": "f960e470e9cbada2eb63170ffa453fa64deb2243",
+            "provenance": "unknown"
           }
         }
       }
@@ -1343,7 +1369,8 @@
           "pinned": {
             "date": "2026-10-24",
             "runner_version": "1.5.1",
-            "commit": "a3a741236eb0208e9e6e2101d883bcc8d203b525"
+            "commit": "a3a741236eb0208e9e6e2101d883bcc8d203b525",
+            "provenance": "unknown"
           }
         }
       }
@@ -1448,8 +1475,12 @@
               "binary_sha256": "16340f21080120af2674056f81fec73bb44aecf722fac6e2dd1cbbd5fa82b905",
               "compiler": "13.3.0",
               "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": true,
+              "release_tag": "v1.24.0",
+              "provenance": "release binary"
+            },
+            "provenance": "release binary"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -1478,8 +1509,12 @@
               "binary_sha256": "16340f21080120af2674056f81fec73bb44aecf722fac6e2dd1cbbd5fa82b905",
               "compiler": "13.3.0",
               "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": true,
+              "release_tag": "v1.24.0",
+              "provenance": "release binary"
+            },
+            "provenance": "release binary"
           }
         }
       }
@@ -2632,7 +2667,8 @@
           "pinned": {
             "date": "2026-10-30",
             "runner_version": "1.7.1",
-            "commit": "809257d7e57c88625691fe5fc65c53ee315f6aae"
+            "commit": "809257d7e57c88625691fe5fc65c53ee315f6aae",
+            "provenance": "unknown"
           }
         },
         "windows-x86_64-cuda/cpu": {
@@ -2684,7 +2720,8 @@
           "pinned": {
             "date": "2026-10-30",
             "runner_version": "1.7.1",
-            "commit": "809257d7e57c88625691fe5fc65c53ee315f6aae"
+            "commit": "809257d7e57c88625691fe5fc65c53ee315f6aae",
+            "provenance": "unknown"
           }
         },
         "windows-x86_64-cuda/cpu": {
@@ -2739,7 +2776,8 @@
           "pinned": {
             "date": "2026-10-30",
             "runner_version": "1.7.1",
-            "commit": "f5f61a2e8d25689b6e9d3c68ae35395f78fe9627"
+            "commit": "f5f61a2e8d25689b6e9d3c68ae35395f78fe9627",
+            "provenance": "unknown"
           }
         }
       }
@@ -2853,7 +2891,8 @@
           "pinned": {
             "date": "2026-10-30",
             "runner_version": "1.7.1",
-            "commit": "686a31da93e8d682af907123037f6e87373a0e0c"
+            "commit": "686a31da93e8d682af907123037f6e87373a0e0c",
+            "provenance": "unknown"
           }
         }
       }
@@ -2915,7 +2954,8 @@
           "pinned": {
             "date": "2026-10-30",
             "runner_version": "1.8.0",
-            "commit": "025fd5ce6efc85dbf9081fae96aa211e7b5bc778"
+            "commit": "025fd5ce6efc85dbf9081fae96aa211e7b5bc778",
+            "provenance": "unknown"
           }
         }
       }
@@ -2943,7 +2983,8 @@
           "pinned": {
             "date": "2026-10-30",
             "runner_version": "1.9.0",
-            "commit": "0dcbc6d8037c0b332af6c699c72d9956043cb62e"
+            "commit": "0dcbc6d8037c0b332af6c699c72d9956043cb62e",
+            "provenance": "unknown"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -2967,7 +3008,8 @@
           "pinned": {
             "date": "2026-11-05",
             "runner_version": "1.13.0",
-            "commit": "88dd8f7963bab7c0a7524e6b347b9b87555d48f4"
+            "commit": "88dd8f7963bab7c0a7524e6b347b9b87555d48f4",
+            "provenance": "unknown"
           }
         }
       }
@@ -2995,7 +3037,8 @@
           "pinned": {
             "date": "2026-11-01",
             "runner_version": "1.10.0",
-            "commit": "84cba62f71208a29671a4abd64fb89f9bcd4771a"
+            "commit": "84cba62f71208a29671a4abd64fb89f9bcd4771a",
+            "provenance": "unknown"
           }
         }
       }
@@ -3023,7 +3066,8 @@
           "pinned": {
             "date": "2026-11-01",
             "runner_version": "1.10.0",
-            "commit": "84cba62f71208a29671a4abd64fb89f9bcd4771a"
+            "commit": "84cba62f71208a29671a4abd64fb89f9bcd4771a",
+            "provenance": "unknown"
           }
         }
       }
@@ -3051,7 +3095,8 @@
           "pinned": {
             "date": "2026-11-01",
             "runner_version": "1.10.0",
-            "commit": "84cba62f71208a29671a4abd64fb89f9bcd4771a"
+            "commit": "84cba62f71208a29671a4abd64fb89f9bcd4771a",
+            "provenance": "unknown"
           }
         }
       }
@@ -3080,7 +3125,8 @@
           "pinned": {
             "date": "2026-11-01",
             "runner_version": "1.10.0",
-            "commit": null
+            "commit": null,
+            "provenance": "unknown"
           }
         }
       }
@@ -3109,7 +3155,8 @@
           "pinned": {
             "date": "2026-11-01",
             "runner_version": "1.10.0",
-            "commit": null
+            "commit": null,
+            "provenance": "unknown"
           }
         }
       }
@@ -3139,7 +3186,8 @@
           "pinned": {
             "date": "2026-11-01",
             "runner_version": "1.10.0",
-            "commit": "84cba62f71208a29671a4abd64fb89f9bcd4771a"
+            "commit": "84cba62f71208a29671a4abd64fb89f9bcd4771a",
+            "provenance": "unknown"
           }
         }
       }
@@ -3167,7 +3215,8 @@
           "pinned": {
             "date": "2026-11-02",
             "runner_version": "1.11.0",
-            "commit": "92a3a6b1ad59664c583412658facf92c284028b2"
+            "commit": "92a3a6b1ad59664c583412658facf92c284028b2",
+            "provenance": "unknown"
           }
         }
       }
@@ -3195,7 +3244,8 @@
           "pinned": {
             "date": "2026-11-02",
             "runner_version": "1.11.0",
-            "commit": "92a3a6b1ad59664c583412658facf92c284028b2"
+            "commit": "92a3a6b1ad59664c583412658facf92c284028b2",
+            "provenance": "unknown"
           }
         }
       }
@@ -3225,7 +3275,8 @@
           "pinned": {
             "date": "2026-11-03",
             "runner_version": "1.12.0",
-            "commit": "590bab5b9ee693263fd5998a8ce133f457a1bb21"
+            "commit": "590bab5b9ee693263fd5998a8ce133f457a1bb21",
+            "provenance": "unknown"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -3252,8 +3303,11 @@
             "commit": "2b360e03a56cb8591bf48c35a0376cd7de5c7110",
             "build": {
               "binary_sha256": "7f4e4a3e5a9c7e3396be49b7c4f46368bfcca498d5d7c92e32cccfe849bf3612",
-              "compiler": "13.3.0"
-            }
+              "compiler": "13.3.0",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         }
       }
@@ -3281,7 +3335,8 @@
           "pinned": {
             "date": "2026-11-04",
             "runner_version": "1.12.0",
-            "commit": "7567c9486df7f14ffd5211d426514a3357bc8c22"
+            "commit": "7567c9486df7f14ffd5211d426514a3357bc8c22",
+            "provenance": "unknown"
           }
         }
       }
@@ -3309,7 +3364,8 @@
           "pinned": {
             "date": "2026-11-04",
             "runner_version": "1.12.0",
-            "commit": "7567c9486df7f14ffd5211d426514a3357bc8c22"
+            "commit": "7567c9486df7f14ffd5211d426514a3357bc8c22",
+            "provenance": "unknown"
           }
         }
       }
@@ -3337,7 +3393,8 @@
           "pinned": {
             "date": "2026-11-04",
             "runner_version": "1.12.0",
-            "commit": "9d300d6af98b54a8ba7d518c18d1a72e6840f20f"
+            "commit": "9d300d6af98b54a8ba7d518c18d1a72e6840f20f",
+            "provenance": "unknown"
           }
         },
         "linux-x86_64-cuda/cpu": {
@@ -3361,7 +3418,8 @@
           "pinned": {
             "date": "2026-11-04",
             "runner_version": "1.12.0",
-            "commit": "ce95171bde4067468c91ed1a5f33e559a04cafb4"
+            "commit": "ce95171bde4067468c91ed1a5f33e559a04cafb4",
+            "provenance": "unknown"
           }
         }
       }
@@ -3389,7 +3447,8 @@
           "pinned": {
             "date": "2026-11-03",
             "runner_version": "1.12.0",
-            "commit": "8b2729f82aecc39ced70583fd0dc28134c68a329"
+            "commit": "8b2729f82aecc39ced70583fd0dc28134c68a329",
+            "provenance": "unknown"
           }
         }
       }
@@ -3417,7 +3476,8 @@
           "pinned": {
             "date": "2026-11-04",
             "runner_version": "1.12.0",
-            "commit": "8b2729f82aecc39ced70583fd0dc28134c68a329"
+            "commit": "8b2729f82aecc39ced70583fd0dc28134c68a329",
+            "provenance": "unknown"
           }
         }
       }
@@ -3448,8 +3508,11 @@
             "commit": "d30ae1f825afc84e77a014fd1d32d2857b58ede2",
             "build": {
               "binary_sha256": "34bfcad2833665d9325f7076e8d54a5dd4d75c05adce9146761f7c77a47aba0a",
-              "compiler": "13.3.0"
-            }
+              "compiler": "13.3.0",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "linux-x86_64-cuda/cpu": {
@@ -3478,8 +3541,12 @@
               "binary_sha256": "6b2ae86acc7e71c5606506daa8ed6b359ba8936e9b72b34759f9b07a17d66a9a",
               "compiler": "13.3.0",
               "commit": "51ecab93d32dff123679500eb72365368568c5af",
-              "dirty": false
-            }
+              "dirty": false,
+              "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "release_asset": false,
+              "provenance": "release-recipe build"
+            },
+            "provenance": "release-recipe build"
           }
         }
       }
@@ -3510,8 +3577,11 @@
             "commit": "d30ae1f825afc84e77a014fd1d32d2857b58ede2",
             "build": {
               "binary_sha256": "34bfcad2833665d9325f7076e8d54a5dd4d75c05adce9146761f7c77a47aba0a",
-              "compiler": "13.3.0"
-            }
+              "compiler": "13.3.0",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "linux-x86_64-cuda/cpu": {
@@ -3540,8 +3610,12 @@
               "binary_sha256": "7ec04aeda394e7d703e68aa1a62af9a690fc481c55acfa01fe0372d03982a15f",
               "compiler": "13.3.0",
               "commit": "68fe6894186f56acf06c1741f66fc3c682b47141",
-              "dirty": false
-            }
+              "dirty": false,
+              "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "release_asset": false,
+              "provenance": "release-recipe build"
+            },
+            "provenance": "release-recipe build"
           }
         }
       }
@@ -3569,7 +3643,8 @@
           "pinned": {
             "date": "2026-11-05",
             "runner_version": "1.13.0",
-            "commit": "b3e877035c6c57f664e9bd6164bd58ad56ca01a1"
+            "commit": "b3e877035c6c57f664e9bd6164bd58ad56ca01a1",
+            "provenance": "unknown"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -3593,7 +3668,8 @@
           "pinned": {
             "date": "2026-11-05",
             "runner_version": "1.13.0",
-            "commit": "b3e877035c6c57f664e9bd6164bd58ad56ca01a1"
+            "commit": "b3e877035c6c57f664e9bd6164bd58ad56ca01a1",
+            "provenance": "unknown"
           }
         }
       }
@@ -3621,7 +3697,8 @@
           "pinned": {
             "date": "2026-11-05",
             "runner_version": "1.13.0",
-            "commit": "05c140d8dd59e1aeafd0adb00b307ace5e3c4062"
+            "commit": "05c140d8dd59e1aeafd0adb00b307ace5e3c4062",
+            "provenance": "unknown"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -3648,8 +3725,11 @@
             "commit": "2b360e03a56cb8591bf48c35a0376cd7de5c7110",
             "build": {
               "binary_sha256": "7f4e4a3e5a9c7e3396be49b7c4f46368bfcca498d5d7c92e32cccfe849bf3612",
-              "compiler": "13.3.0"
-            }
+              "compiler": "13.3.0",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         }
       }
@@ -3677,7 +3757,8 @@
           "pinned": {
             "date": "2026-11-06",
             "runner_version": "1.13.0",
-            "commit": "0abf82f1063aadd7cf4e9b43c4488e02a5a5a14f"
+            "commit": "0abf82f1063aadd7cf4e9b43c4488e02a5a5a14f",
+            "provenance": "unknown"
           }
         },
         "linux-x86_64-cuda/cpu": {
@@ -3701,7 +3782,8 @@
           "pinned": {
             "date": "2026-11-06",
             "runner_version": "1.13.0",
-            "commit": "0abf82f1063aadd7cf4e9b43c4488e02a5a5a14f"
+            "commit": "0abf82f1063aadd7cf4e9b43c4488e02a5a5a14f",
+            "provenance": "unknown"
           }
         }
       }
@@ -3734,8 +3816,11 @@
               "binary_sha256": "3e0d296ad851d65aa52096031ae8a00f5ff6459d5832dbabd3882a911fb5ce3d",
               "compiler": "13.3.0",
               "commit": "7b0d9e4cd938ec20866e14544dadeae237d9d546",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -3764,8 +3849,11 @@
               "binary_sha256": "3e0d296ad851d65aa52096031ae8a00f5ff6459d5832dbabd3882a911fb5ce3d",
               "compiler": "13.3.0",
               "commit": "7b0d9e4cd938ec20866e14544dadeae237d9d546",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         }
       }
@@ -3793,7 +3881,8 @@
           "pinned": {
             "date": "2026-11-06",
             "runner_version": "1.14.0",
-            "commit": "eb145de05e829681f183bfd966b50e1b8ce963f8"
+            "commit": "eb145de05e829681f183bfd966b50e1b8ce963f8",
+            "provenance": "unknown"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -3817,7 +3906,8 @@
           "pinned": {
             "date": "2026-11-06",
             "runner_version": "1.14.0",
-            "commit": "eb145de05e829681f183bfd966b50e1b8ce963f8"
+            "commit": "eb145de05e829681f183bfd966b50e1b8ce963f8",
+            "provenance": "unknown"
           }
         }
       }
@@ -3845,7 +3935,8 @@
           "pinned": {
             "date": "2026-11-06",
             "runner_version": "1.14.0",
-            "commit": "e11ffcaddcb46bb95bdc02e1dfcd13dfc5f15a2a"
+            "commit": "e11ffcaddcb46bb95bdc02e1dfcd13dfc5f15a2a",
+            "provenance": "unknown"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -3869,7 +3960,8 @@
           "pinned": {
             "date": "2026-11-06",
             "runner_version": "1.14.0",
-            "commit": "e11ffcaddcb46bb95bdc02e1dfcd13dfc5f15a2a"
+            "commit": "e11ffcaddcb46bb95bdc02e1dfcd13dfc5f15a2a",
+            "provenance": "unknown"
           }
         }
       }
@@ -3897,7 +3989,8 @@
           "pinned": {
             "date": "2026-11-10",
             "runner_version": "1.16.0",
-            "commit": "d6cd7413a56a5832e99760a74f0a85f7a041163a"
+            "commit": "d6cd7413a56a5832e99760a74f0a85f7a041163a",
+            "provenance": "unknown"
           }
         }
       }
@@ -3928,8 +4021,11 @@
             "commit": "f2e40988b13a294960d659b5dd0fdb983e979740",
             "build": {
               "binary_sha256": "42639519abec38c9b29b3bf0fbbcd973023c42265b7c68e206bb0542ae029bf3",
-              "compiler": "13.3.0"
-            }
+              "compiler": "13.3.0",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         }
       }
@@ -3960,8 +4056,11 @@
             "commit": "d431c97848fd7877e338ed07eb77508a9c386c88",
             "build": {
               "binary_sha256": "63a9af5d231bedeb3717cd483b563933f651e3634dd966aaf9b51de4915fcfed",
-              "compiler": "13.3.0"
-            }
+              "compiler": "13.3.0",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -3988,8 +4087,11 @@
             "commit": "d431c97848fd7877e338ed07eb77508a9c386c88",
             "build": {
               "binary_sha256": "63a9af5d231bedeb3717cd483b563933f651e3634dd966aaf9b51de4915fcfed",
-              "compiler": "13.3.0"
-            }
+              "compiler": "13.3.0",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "windows-x86_64-cuda/cuda": {
@@ -4080,8 +4182,11 @@
             "commit": "d431c97848fd7877e338ed07eb77508a9c386c88",
             "build": {
               "binary_sha256": "63a9af5d231bedeb3717cd483b563933f651e3634dd966aaf9b51de4915fcfed",
-              "compiler": "13.3.0"
-            }
+              "compiler": "13.3.0",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -4108,8 +4213,11 @@
             "commit": "d431c97848fd7877e338ed07eb77508a9c386c88",
             "build": {
               "binary_sha256": "63a9af5d231bedeb3717cd483b563933f651e3634dd966aaf9b51de4915fcfed",
-              "compiler": "13.3.0"
-            }
+              "compiler": "13.3.0",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "windows-x86_64-cuda/cuda": {
@@ -4202,8 +4310,11 @@
               "binary_sha256": "a7ba0fe1dd82d636c7fe8fa0cfd27b3fdf28ac159b9321dc8ed5b88d379fb06e",
               "compiler": "13.3.0",
               "commit": "a11f45ee2c67c9b4fee51b6d9a1b2beede5e00d4",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -4232,8 +4343,11 @@
               "binary_sha256": "a7ba0fe1dd82d636c7fe8fa0cfd27b3fdf28ac159b9321dc8ed5b88d379fb06e",
               "compiler": "13.3.0",
               "commit": "a11f45ee2c67c9b4fee51b6d9a1b2beede5e00d4",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "windows-x86_64-cuda/cuda": {
@@ -4326,8 +4440,11 @@
               "binary_sha256": "3eddc1c0c18be4b76dd9d2d4bfbe5b0142c97d833a6ccf634987e3ace06f303f",
               "compiler": "13.3.0",
               "commit": "4934c3590189c771c73723a2aac6ff9f5cb2d06e",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -4356,8 +4473,11 @@
               "binary_sha256": "3eddc1c0c18be4b76dd9d2d4bfbe5b0142c97d833a6ccf634987e3ace06f303f",
               "compiler": "13.3.0",
               "commit": "4934c3590189c771c73723a2aac6ff9f5cb2d06e",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "macos-arm64-metal/metal": {
@@ -4420,8 +4540,11 @@
               "binary_sha256": "3eddc1c0c18be4b76dd9d2d4bfbe5b0142c97d833a6ccf634987e3ace06f303f",
               "compiler": "13.3.0",
               "commit": "4934c3590189c771c73723a2aac6ff9f5cb2d06e",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -4450,8 +4573,11 @@
               "binary_sha256": "3eddc1c0c18be4b76dd9d2d4bfbe5b0142c97d833a6ccf634987e3ace06f303f",
               "compiler": "13.3.0",
               "commit": "4934c3590189c771c73723a2aac6ff9f5cb2d06e",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "macos-arm64-metal/metal": {
@@ -4514,8 +4640,11 @@
               "binary_sha256": "3eddc1c0c18be4b76dd9d2d4bfbe5b0142c97d833a6ccf634987e3ace06f303f",
               "compiler": "13.3.0",
               "commit": "4934c3590189c771c73723a2aac6ff9f5cb2d06e",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -4544,8 +4673,11 @@
               "binary_sha256": "3eddc1c0c18be4b76dd9d2d4bfbe5b0142c97d833a6ccf634987e3ace06f303f",
               "compiler": "13.3.0",
               "commit": "4934c3590189c771c73723a2aac6ff9f5cb2d06e",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "macos-arm64-metal/metal": {
@@ -4610,8 +4742,12 @@
               "binary_sha256": "9600cd1b06513e372d5da6b19a508eb1cb277c29408973fd1b7a2ba4fec31b8e",
               "compiler": "13.3.0",
               "commit": "c00c19c496da99678bd3ea4614300d160569fa23",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": true,
+              "release_tag": "v1.18.0",
+              "provenance": "release binary"
+            },
+            "provenance": "release binary"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -4640,8 +4776,12 @@
               "binary_sha256": "9600cd1b06513e372d5da6b19a508eb1cb277c29408973fd1b7a2ba4fec31b8e",
               "compiler": "13.3.0",
               "commit": "c00c19c496da99678bd3ea4614300d160569fa23",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": true,
+              "release_tag": "v1.18.0",
+              "provenance": "release binary"
+            },
+            "provenance": "release binary"
           }
         },
         "macos-arm64-metal/metal": {
@@ -4706,8 +4846,12 @@
               "binary_sha256": "9600cd1b06513e372d5da6b19a508eb1cb277c29408973fd1b7a2ba4fec31b8e",
               "compiler": "13.3.0",
               "commit": "c00c19c496da99678bd3ea4614300d160569fa23",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": true,
+              "release_tag": "v1.18.0",
+              "provenance": "release binary"
+            },
+            "provenance": "release binary"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -4736,8 +4880,12 @@
               "binary_sha256": "9600cd1b06513e372d5da6b19a508eb1cb277c29408973fd1b7a2ba4fec31b8e",
               "compiler": "13.3.0",
               "commit": "c00c19c496da99678bd3ea4614300d160569fa23",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": true,
+              "release_tag": "v1.18.0",
+              "provenance": "release binary"
+            },
+            "provenance": "release binary"
           }
         },
         "macos-arm64-metal/metal": {
@@ -4800,8 +4948,11 @@
               "binary_sha256": "1d8d27cd8648074e78ddc0039e86340cfbd48d902f2e38d67b76889b2e43fe86",
               "compiler": "13.3.0",
               "commit": "dacf399efb1fcc988fe13d687a381d6ae1fb28b8",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         }
       }
@@ -4834,8 +4985,11 @@
               "binary_sha256": "e7fa5f48faf9ee568c081cced2efc3d9992ac9f6cb6b794cca1dd7296f791ec9",
               "compiler": "13.3.0",
               "commit": "e39220e6c6560fe82ab6a1daeb53516784ad85ec",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -4864,8 +5018,11 @@
               "binary_sha256": "e7fa5f48faf9ee568c081cced2efc3d9992ac9f6cb6b794cca1dd7296f791ec9",
               "compiler": "13.3.0",
               "commit": "e39220e6c6560fe82ab6a1daeb53516784ad85ec",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "macos-arm64-metal/metal": {
@@ -4928,8 +5085,11 @@
               "binary_sha256": "e7fa5f48faf9ee568c081cced2efc3d9992ac9f6cb6b794cca1dd7296f791ec9",
               "compiler": "13.3.0",
               "commit": "e39220e6c6560fe82ab6a1daeb53516784ad85ec",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -4958,8 +5118,11 @@
               "binary_sha256": "e7fa5f48faf9ee568c081cced2efc3d9992ac9f6cb6b794cca1dd7296f791ec9",
               "compiler": "13.3.0",
               "commit": "e39220e6c6560fe82ab6a1daeb53516784ad85ec",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "macos-arm64-metal/metal": {
@@ -5022,8 +5185,11 @@
               "binary_sha256": "4a475478000cbbbbf5ccece70232a16c512d2f1b15688099b3e2f034c0497264",
               "compiler": "13.3.0",
               "commit": "c408c9575039ef1d03aa80b6f6eaab4e64f4b094",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -5052,8 +5218,11 @@
               "binary_sha256": "4a475478000cbbbbf5ccece70232a16c512d2f1b15688099b3e2f034c0497264",
               "compiler": "13.3.0",
               "commit": "c408c9575039ef1d03aa80b6f6eaab4e64f4b094",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "macos-arm64-metal/metal": {
@@ -5116,8 +5285,11 @@
               "binary_sha256": "4a475478000cbbbbf5ccece70232a16c512d2f1b15688099b3e2f034c0497264",
               "compiler": "13.3.0",
               "commit": "c408c9575039ef1d03aa80b6f6eaab4e64f4b094",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -5146,8 +5318,11 @@
               "binary_sha256": "4a475478000cbbbbf5ccece70232a16c512d2f1b15688099b3e2f034c0497264",
               "compiler": "13.3.0",
               "commit": "c408c9575039ef1d03aa80b6f6eaab4e64f4b094",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "macos-arm64-metal/metal": {
@@ -5210,8 +5385,11 @@
               "binary_sha256": "1bcf39863a2a8b57d1950b58f65961942c3238c747e20f18dbde2de73dd7f9f3",
               "compiler": "13.3.0",
               "commit": "5ac478c6e1111bbcca89ee1bd8e4ee55ed34e336",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -5240,8 +5418,11 @@
               "binary_sha256": "1bcf39863a2a8b57d1950b58f65961942c3238c747e20f18dbde2de73dd7f9f3",
               "compiler": "13.3.0",
               "commit": "5ac478c6e1111bbcca89ee1bd8e4ee55ed34e336",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         }
       }
@@ -5274,8 +5455,11 @@
               "binary_sha256": "1bcf39863a2a8b57d1950b58f65961942c3238c747e20f18dbde2de73dd7f9f3",
               "compiler": "13.3.0",
               "commit": "5ac478c6e1111bbcca89ee1bd8e4ee55ed34e336",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -5304,8 +5488,11 @@
               "binary_sha256": "1bcf39863a2a8b57d1950b58f65961942c3238c747e20f18dbde2de73dd7f9f3",
               "compiler": "13.3.0",
               "commit": "5ac478c6e1111bbcca89ee1bd8e4ee55ed34e336",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "macos-arm64-metal/metal": {
@@ -5375,8 +5562,11 @@
               "binary_sha256": "299cadbf31a4bbc7ad425b2a81e8c721668c493a38aa47fc6115c6a3bf9f33b6",
               "compiler": "13.3.0",
               "commit": "00da854091535cdb5af239ed70eabc23a0addd70",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -5409,8 +5599,11 @@
               "binary_sha256": "1aa500656c02c18fe3c451c5fd0c8744633cf03473aa936c4a9b50b9693c28fb",
               "compiler": "13.3.0",
               "commit": "948646b4bdabe57c61739083f8efeeee3113f242",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         }
       },
@@ -5455,8 +5648,11 @@
               "binary_sha256": "299cadbf31a4bbc7ad425b2a81e8c721668c493a38aa47fc6115c6a3bf9f33b6",
               "compiler": "13.3.0",
               "commit": "00da854091535cdb5af239ed70eabc23a0addd70",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -5489,8 +5685,11 @@
               "binary_sha256": "1aa500656c02c18fe3c451c5fd0c8744633cf03473aa936c4a9b50b9693c28fb",
               "compiler": "13.3.0",
               "commit": "948646b4bdabe57c61739083f8efeeee3113f242",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         }
       },
@@ -5528,8 +5727,11 @@
               "binary_sha256": "c024d9b4b04118d7b8be416a2c991e8d1193eb82de771de109900882a8d9e785",
               "compiler": "13.3.0",
               "commit": "0bbdda0a582426e6f7b325cfa7adcdc5f1dd4a1a",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -5556,8 +5758,11 @@
               "binary_sha256": "c024d9b4b04118d7b8be416a2c991e8d1193eb82de771de109900882a8d9e785",
               "compiler": "13.3.0",
               "commit": "0bbdda0a582426e6f7b325cfa7adcdc5f1dd4a1a",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "windows-x86_64-cuda/cuda": {
@@ -5675,8 +5880,11 @@
               "binary_sha256": "c024d9b4b04118d7b8be416a2c991e8d1193eb82de771de109900882a8d9e785",
               "compiler": "13.3.0",
               "commit": "0bbdda0a582426e6f7b325cfa7adcdc5f1dd4a1a",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -5703,8 +5911,11 @@
               "binary_sha256": "c024d9b4b04118d7b8be416a2c991e8d1193eb82de771de109900882a8d9e785",
               "compiler": "13.3.0",
               "commit": "0bbdda0a582426e6f7b325cfa7adcdc5f1dd4a1a",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
           }
         },
         "windows-x86_64-cuda/cuda": {
@@ -5773,8 +5984,12 @@
               "binary_sha256": "6c6c090bc16e3a2e31ee2bc92f7edea9de0354de3e6643c6632ffddab353311a",
               "compiler": "13.3.0",
               "commit": "13df766032f9f1f51cbea877d89eefb8874ef737",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": true,
+              "release_tag": "v1.23.0",
+              "provenance": "release binary"
+            },
+            "provenance": "release binary"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -5807,8 +6022,12 @@
               "binary_sha256": "6c6c090bc16e3a2e31ee2bc92f7edea9de0354de3e6643c6632ffddab353311a",
               "compiler": "13.3.0",
               "commit": "13df766032f9f1f51cbea877d89eefb8874ef737",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": true,
+              "release_tag": "v1.23.0",
+              "provenance": "release binary"
+            },
+            "provenance": "release binary"
           }
         }
       },
@@ -5853,8 +6072,12 @@
               "binary_sha256": "16340f21080120af2674056f81fec73bb44aecf722fac6e2dd1cbbd5fa82b905",
               "compiler": "13.3.0",
               "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": true,
+              "release_tag": "v1.24.0",
+              "provenance": "release binary"
+            },
+            "provenance": "release binary"
           }
         },
         "linux-x86_64-cuda/cuda": {
@@ -5887,8 +6110,12 @@
               "binary_sha256": "16340f21080120af2674056f81fec73bb44aecf722fac6e2dd1cbbd5fa82b905",
               "compiler": "13.3.0",
               "commit": "3dfd32223a2aa398c3af2c8b1a1e1a34b0583ee0",
-              "dirty": false
-            }
+              "dirty": false,
+              "release_asset": true,
+              "release_tag": "v1.24.0",
+              "provenance": "release binary"
+            },
+            "provenance": "release binary"
           }
         }
       },

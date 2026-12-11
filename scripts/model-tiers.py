@@ -295,7 +295,7 @@ def validate_manifest(manifest, build_from=PIN_BUILD_MANDATORY_FROM,
             errs += _build_errors(where, build, require_block=need_block,
                                   require_full=need_full)
             prov = pinned.get("provenance")
-            if need_full or prov is not None:
+            if cell_key.startswith("linux-") or need_full or prov is not None:
                 if prov not in PIN_PROVENANCE:
                     errs.append(f"{where}: pinned.provenance must be one of {list(PIN_PROVENANCE)}, got {prov!r}")
                 elif prov == "unknown":

@@ -938,3 +938,29 @@ def test_pin_verifies_release_and_candidate_provenance_from_sums_and_compiler(wo
     assert r_stale.returncode != 0
     assert "disagrees" in r_stale.stdout, r_stale.stdout
 
+
+def test_every_committed_linux_pin_carries_a_provenance_mark():
+    """R6.147.3: every Linux pin in tests/compatibility/tier-smoke.json carries
+    an explicit provenance mark ('release binary', 'release-recipe build',
+    'local build', or 'unknown' for pre-R6.46 records without a binary hash),
+    validated by model-tiers.py."""
+    man = json.loads((ROOT / "tests" / "compatibility" / "tier-smoke.json").read_text(encoding="utf-8"))
+    assert mt.validate_manifest(man) == []
+    linux_pins = [
+        (rid, key, pin["pinned"])
+        for rid, body in man["rows"].items()
+        for key, pin in (body.get("pins") or {}).items()
+        if key.startswith("linux-")
+    ]
+    assert len(linux_pins) > 0
+    for rid, key, pinned in linux_pins:
+        prov = pinned.get("provenance")
+        assert prov in mt.PIN_PROVENANCE, (rid, key, prov)
+        if prov == "unknown":
+            assert "build" not in pinned, (rid, key)
+        else:
+            b = pinned["build"]
+            assert b.get("binary_sha256") and b.get("compiler"), (rid, key, b)
+            assert isinstance(b.get("release_asset"), bool), (rid, key, b)
+            assert b["release_asset"] == (prov == "release binary"), (rid, key, b)
+
