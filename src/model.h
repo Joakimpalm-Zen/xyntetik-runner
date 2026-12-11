@@ -725,6 +725,7 @@ typedef struct {
     float  *ple4_emb, *ple4_tmp, *ple4_conv_hist; // scratch; conv_hist's first
                                                   // (K-1)*ngram rows are recurrent STATE
     float  *ple4_hist_snap, *ple4_hist_mark;      // its rollback snapshot and turn mark
+    float  *ple4_fwd_snap;                        // pre-forward copy for GPU->CPU fallback rollback
     float  *ple4_hist_keep;  // [(hist + spec_batch)][hcd]: the pre-slide window of a keep-forward
     int     ple4_keep_n;     // rows that keep-forward had (0: none)
     int    kv_from_start;

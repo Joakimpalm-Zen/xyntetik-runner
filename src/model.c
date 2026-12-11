@@ -2976,6 +2976,7 @@ static const size_t MODEL_RUNTIME_OWNED[] = {
     offsetof(model_t, ple4_tmp), offsetof(model_t, ple4_conv_hist),
     offsetof(model_t, ple4_prev), offsetof(model_t, ple4_hist_snap),
     offsetof(model_t, ple4_hist_mark), offsetof(model_t, ple4_hist_keep),
+    offsetof(model_t, ple4_fwd_snap),
     offsetof(model_t, ssm_conv_keep), offsetof(model_t, ssm_state_keep),
     offsetof(model_t, k_tmp), offsetof(model_t, v_tmp), offsetof(model_t, q_gate),
     offsetof(model_t, ssm_qkv), offsetof(model_t, ssm_z), offsetof(model_t, ssm_aux),
@@ -7720,8 +7721,9 @@ static bool runtime_buffers(model_t *m, int n_ctx, int B, int q_dim, int kv_dim,
             m->ple4_emb  = malloc(sizeof(float) * (size_t)B * ed);
             m->ple4_tmp  = malloc(sizeof(float) * (size_t)B * (3 * hcd + m->n_embd + m->hc_count));
             m->ple4_conv_hist = calloc((size_t)(hist + B) * hcd, sizeof(float));
+            m->ple4_fwd_snap  = calloc((size_t)hist * hcd, sizeof(float));
             m->ple4_prev = malloc(sizeof(int32_t) * (size_t)(m->n_ctx + B));
-            if (!m->ple4_emb || !m->ple4_tmp || !m->ple4_conv_hist || !m->ple4_prev) return false;
+            if (!m->ple4_emb || !m->ple4_tmp || !m->ple4_conv_hist || !m->ple4_fwd_snap || !m->ple4_prev) return false;
             for (int i = 0; i < m->n_ctx + B; i++) m->ple4_prev[i] = -1;
         }
     }
@@ -18902,6 +18904,12 @@ static float *forward_gpu_leading(model_t *m, const int32_t *tokens, int n,
         }
     }
     if (m->gpu) {
+        // Save the host-side PLE4 dilated-conv history before a device forward:
+        // model_ple4_block_host advances m->ple4_conv_hist in place mid-tile, so
+        // if gpu_forward_batch fails after the PLE layer and falls back to CPU,
+        // the retry must see the pre-forward history rather than advancing it twice.
+        size_t ple_pb = recurrent_ple_bytes(m);
+        if (ple_pb && m->ple4_fwd_snap) memcpy(m->ple4_fwd_snap, m->ple4_conv_hist, ple_pb);
         if (m->gpu_layers >= m->n_layer) {
             float *lg = NULL;
             if (gpu_forward_batch(m, tokens, n, pos, want_logits, &lg)) {
@@ -18909,10 +18917,12 @@ static float *forward_gpu_leading(model_t *m, const int32_t *tokens, int n,
                 *done = true;
                 return lg;
             }
+            if (ple_pb && m->ple4_fwd_snap) memcpy(m->ple4_conv_hist, m->ple4_fwd_snap, ple_pb);
             gpu_runtime_failure(m);
         } else if (gpu_forward_batch(m, tokens, n, pos, false, NULL)) {
             *start = m->gpu_layers;
         } else {
+            if (ple_pb && m->ple4_fwd_snap) memcpy(m->ple4_conv_hist, m->ple4_fwd_snap, ple_pb);
             gpu_runtime_failure(m);
         }
     }
