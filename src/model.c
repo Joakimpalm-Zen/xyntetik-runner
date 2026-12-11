@@ -1589,10 +1589,12 @@ int model_gpu_batch_rows(uint64_t mvb, uint64_t n_vocab, model_gpu_row *out) {
     return 4;
 }
 
-// R3.82.6 PR-B: a driver allocation-rounding allowance: an upper bound measured
-// on Linux driver 595 over six shapes; Windows uses the same form until
-// measured. Large allocations (>= 1 MiB) round up to 2 MiB physical pages and
-// small ones (< 1 MiB, 512 B aligned) pack into 2 MiB sub-allocator pages.
+// R3.82.6 PR-B: an allowance for the driver's 2 MiB allocation rounding; on
+// Linux driver 595 it matched the measured take to within the 2 MiB step the
+// driver reports free memory in, over seven instances, with the load's
+// headroom covering the rest; Windows uses the same form until measured.
+// Large allocations (>= 1 MiB) round up to 2 MiB physical pages and small ones
+// (< 1 MiB, 512 B aligned) pack into 2 MiB sub-allocator pages.
 uint64_t model_gpu_inst_allowance(const model_gpu_row *rows, int n_rows) {
     if (!rows || n_rows <= 0) return 0;
     const uint64_t G2M = 2ull << 20;

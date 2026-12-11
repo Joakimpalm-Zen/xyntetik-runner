@@ -924,12 +924,11 @@ static void test_gpu_inst_charge_and_window(const char *fixture) {
     model_gpu_inst_shape S = gemma4_26b_shape();
     uint64_t raw = 0, allow = 0;
     uint64_t total = model_gpu_inst_charge(&S, &raw, &allow);
-    // Pure 2 MiB granule allocation-rounding allowance (upper bound measured on
-    // Linux driver 595 over six shapes): large rows round to 2 MiB, small rows
-    // pack into 2 MiB pages.
+    // Pure 2 MiB granule allocation-rounding allowance (large rows round to
+    // 2 MiB, small rows pack into 2 MiB pages): exact value for gemma-4-26B.
     ck(raw == 176044516ull && total == raw + allow, "inst charge: raw + allowance sum");
-    ck(allow >= 3500000ull && allow <= 6000000ull,
-       "inst charge: gemma-4-26B granule allowance stays tight without bloat");
+    ck(allow == 4310556ull,
+       "inst charge: gemma-4-26B 2 MiB granule allowance equals 4310556 bytes");
     // Monotonicity across KV growth crossing the 1 MiB large-row threshold
     model_gpu_inst_shape A = S;
     A.k_bytes = (1ull << 20) - 512; A.v_bytes = A.k_bytes;

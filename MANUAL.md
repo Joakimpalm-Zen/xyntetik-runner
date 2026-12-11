@@ -3819,9 +3819,11 @@ device buffers) once per slot, which is how the server's load bills them. On a
 CUDA GPU the per-instance charge is summed from the same buffer table the loader
 allocates (activations, attention and MoE staging, recurrent state, TC2/Q8X
 scratch, per-layer KV and KV gather, and `moe-limb` scratch on full-offload
-candidates that take it) plus a driver allocation-rounding allowance (an upper
-bound measured on Linux driver 595 over six shapes; Windows uses the same form
-until measured), and when `--parallel` is
+candidates that take it) plus an allowance for the driver's 2 MiB allocation
+rounding (on Linux driver 595 it matched the measured take to within the 2 MiB
+step the driver reports free memory in, over seven instances, with the load's
+headroom covering the rest; Windows uses the same form until measured), and
+when `--parallel` is
 greater than 1 the shared decode microbatch buffers are charged once. Training
 (`--train-gpu`) is a separate mode with its own buffers and is not part of
 serving's instance table. On a

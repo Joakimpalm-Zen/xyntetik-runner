@@ -2021,9 +2021,10 @@ typedef struct {
 // The rows, in allocation order, into out[MGB_COUNT]; returns how many.
 int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out);
 uint64_t model_gpu_inst_bytes(const model_gpu_inst_shape *S);
-// R3.82.6 PR-B: a driver allocation-rounding allowance: an upper bound measured
-// on Linux driver 595 over six shapes; Windows uses the same form until
-// measured.
+// R3.82.6 PR-B: an allowance for the driver's 2 MiB allocation rounding; on
+// Linux driver 595 it matched the measured take to within the 2 MiB step the
+// driver reports free memory in, over seven instances, with the load's
+// headroom covering the rest; Windows uses the same form until measured.
 uint64_t model_gpu_inst_allowance(const model_gpu_row *rows, int n_rows);
 // Total per-instance device charge (raw table sum + driver allowance).
 uint64_t model_gpu_inst_charge(const model_gpu_inst_shape *S, uint64_t *raw_out,
