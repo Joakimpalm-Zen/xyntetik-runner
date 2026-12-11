@@ -811,6 +811,7 @@ typedef struct {
     float       *lora_scale;            // per-slot (alpha/r) * user scale
     CUdeviceptr  lora_t;
     int          lora_r;                // widest rank bound, 0 = no adapter
+    uint64_t     lora_generation;       // changes before adapter device buffers are released
     float       *h_x, *h_logits, *h_moe_logits; // host staging
     float       *h_ple, *h_ple_tmp;             // E-series pre-pass staging
     // The leading KV rows [0, kv_rows) the device holds as the host does. A
@@ -5667,9 +5668,10 @@ static bool enc_mv(gpu_t *g, model_t *m, gguf_tensor *w, CUdeviceptr x,
 // and B. Returns true unchanged when this (layer, slot) carries no adapter,
 // which is every site of an unadapted model and the whole cost of the check.
 //
-// Capture-safe: the only host-side branch is on the rank, which is fixed for
-// the model's lifetime, so a decode graph captured with an adapter replays
-// with the same launches.
+// Capture-safe: the only host-side branch is on the bound rank. Solo graphs
+// are dropped on bind/unbind; a microbatch checks its binding generations
+// before replay. In both cases the [win][max_rank] scratch is reused, with
+// one independent row per token or sequence.
 static bool enc_lora(gpu_t *g, int l, int slot, CUdeviceptr x, CUdeviceptr y,
                      int n_in, int n_out, int batch, int xs, int ys) {
     if (!g->lora_a) return true;
@@ -5848,6 +5850,7 @@ static bool enc_xielu(gpu_t *g, CUdeviceptr x, int n,
 // dropped from a live model) and context teardown (the model going away, where
 // m->gpu is already NULL and the public entry point cannot reach it).
 static void lora_dev_release(gpu_t *g) {
+    g->lora_generation++;
     for (int i = 0; i < g->lora_n; i++) {
         if (g->lora_a && g->lora_a[i]) cu.MemFree(g->lora_a[i]);
         if (g->lora_b && g->lora_b[i]) cu.MemFree(g->lora_b[i]);
@@ -9809,7 +9812,17 @@ static bool fwd_tile(gpu_t *g, model_t *m, const int32_t *tokens, int tn,
 // Sequences are named per call, so membership can change every step
 // (continuous batching): positions and KV pointers live in device memory, so
 // changing them does not invalidate a graph, captured per microbatch width.
+// The lead's adapter weights are shared across columns, not across model
+// lifetimes. An identical reload may allocate new device addresses, so the
+// generation (and the owning backend) matters even if the adapter ID is unchanged.
+typedef struct {
+    gpu_t *gpu;
+    uint64_t generation, id;
+} batch_lora_member;
+
 struct gpu_batch {
+    batch_lora_member *lora_members;
+    bool        lora_changed_said;
     model_t   **seqs;              // borrowed: the caller owns these
     int         n;                 // sequences enrolled at create time
     gpu_t      *lead;              // whose scratch/stream/KV machinery is used
@@ -9991,6 +10004,61 @@ static bool batch_q35_mixer_check(const gpu_t *g, const model_t *m, const layer_
     return true;
 }
 
+// Adapter weights live per sequence. At batch creation compare the actual
+// hooked tensors and effective scale, not the prefix-cache ID (which rounds
+// the user scale and hashes the file). The lead's one copy is then sufficient
+// for every column. Per-request borrowed adapters remain a host-only feature.
+static const char *batch_lora_check(const model_t *m, const model_t *lead) {
+    const gpu_t *g = m->gpu;
+    if (m->lora_borrowed)
+        return "borrowed LoRA adapter has no CUDA microbatch path";
+    if (!!m->lora != !!lead->lora)
+        return "slots have different LoRA adapters";
+    if (!m->lora)
+        return g->lora_a ? "LoRA device binding differs from the model" : NULL;
+    if (!g->lora_a || !g->lora_b || !g->lora_r_of || !g->lora_scale ||
+        !g->lora_t || g->win < BATCH_MAX_COLS ||
+        g->lora_n != m->n_layer * LW_SLOTS ||
+        !g->sw->f_lora_a || !g->sw->f_lora_b)
+        return "LoRA device binding or scratch unavailable for microbatch";
+
+    for (int l = 0; l < m->n_layer; l++) {
+        bool recurrent = m->qwen35 && m->layers[l].recurrent;
+        for (int sl = 0; sl < LW_SLOTS; sl++) {
+            const float *a = NULL, *b = NULL, *la = NULL, *lb = NULL;
+            int r = 0, ni = 0, no = 0, lr = 0, li = 0, lo = 0;
+            float scale = 0.0f, ls = 0.0f;
+            bool has = model_lora_slot(m, l, sl, &a, &b, &r, &scale, &ni, &no);
+            size_t idx = (size_t)l * LW_SLOTS + (size_t)sl;
+            if (!has) {
+                if (g->lora_a[idx] || g->lora_b[idx])
+                    return "LoRA device binding differs from the model";
+            } else {
+                // Exactly the sites of fwd_batch and fwd_batch_q35_mixer.
+                bool covered = sl >= LW_GATE && sl <= LW_DOWN;
+                if (recurrent) covered |= sl >= LW_QKV && sl <= LW_SSMO;
+                else covered |= sl >= LW_Q && sl <= LW_O &&
+                    ((sl != LW_K && sl != LW_V) || model_kv_owner(m, l) == l);
+                if (!covered)
+                    return "LoRA target has no CUDA microbatch projection";
+                if (!g->lora_a[idx] || !g->lora_b[idx] || r > g->lora_r ||
+                    r != g->lora_r_of[idx] ||
+                    memcmp(&scale, &g->lora_scale[idx], sizeof scale))
+                    return "LoRA device binding differs from the model";
+            }
+            if (m == lead) continue;
+            bool lead_has = model_lora_slot(lead, l, sl, &la, &lb, &lr, &ls, &li, &lo);
+            if (has != lead_has ||
+                (has && (r != lr || ni != li || no != lo ||
+                         memcmp(&scale, &ls, sizeof scale) ||
+                         memcmp(a, la, sizeof(float) * (size_t)r * ni) ||
+                         memcmp(b, lb, sizeof(float) * (size_t)r * no))))
+                return "slots have different LoRA adapters or effective scales";
+        }
+    }
+    return NULL;
+}
+
 static bool batch_eligible(model_t **seqs, int n, gpu_t **lead_out,
                            char *why, size_t why_cap) {
     if (why && why_cap) why[0] = '\0';
@@ -10026,15 +10094,6 @@ static bool batch_eligible(model_t **seqs, int n, gpu_t **lead_out,
                 snprintf(why, why_cap,
                          "partial GPU offload (%d/%d layers on GPU; microbatch requires full offload)",
                          m->gpu_layers, m->n_layer);
-            return false;
-        }
-        // fwd_batch has its own projection sites and does not carry the
-        // adapter hooks (R8.7.2 wired fwd_tile only), so an adapted model
-        // declines the multi-sequence batch and decodes sequentially rather
-        // than losing its adapter on the batched path.
-        if (m->lora) {
-            if (why && why_cap)
-                snprintf(why, why_cap, "LoRA adapter loaded (microbatch does not apply adapters yet)");
             return false;
         }
         // fwd_batch runs a dense FFN unconditionally; MoE (sparse experts or
@@ -10104,6 +10163,11 @@ static bool batch_eligible(model_t **seqs, int n, gpu_t **lead_out,
         else if (g->sw != lead->sw) {
             if (why && why_cap)
                 snprintf(why, why_cap, "slots do not share one device weight upload");
+            return false;
+        }
+        const char *lora_why = batch_lora_check(m, seqs[0]);
+        if (lora_why) {
+            if (why && why_cap) snprintf(why, why_cap, "%s", lora_why);
             return false;
         }
         if (!g->sw->f_rope_seq || !g->sw->f_store_seq || !g->sw->f_attn_dec_seq) {
@@ -10199,6 +10263,7 @@ bool gpu_lora_bind(model_t *m) {
         return false;
     }
     if (cu.CtxSetCurrent(g->sw->ctx) != 0) return false;
+    g->lora_generation++;
     size_t n = (size_t)m->n_layer * LW_SLOTS;
     g->lora_n = (int)n;
     g->lora_a = calloc(n, sizeof(*g->lora_a));
@@ -12883,7 +12948,19 @@ static gpu_batch *batch_host_new(model_t **seqs, int n, gpu_t *lead) {
         free(b);
         return NULL;
     }
+    b->lora_members = calloc((size_t)n, sizeof(*b->lora_members));
+    if (!b->lora_members) {
+        free(b->seqs);
+        free(b);
+        return NULL;
+    }
     memcpy(b->seqs, seqs, sizeof(model_t *) * (size_t)n);
+    for (int i = 0; i < n; i++) {
+        gpu_t *g = seqs[i]->gpu;
+        b->lora_members[i] = (batch_lora_member){
+            g, g ? g->lora_generation : 0, seqs[i]->lora_id
+        };
+    }
     b->n = n;
     b->lead = lead;
     b->sw = lead->sw;
@@ -12979,6 +13056,7 @@ void gpu_batch_free(gpu_batch *b) {
     if (!b) return;
     batch_release_device(b);
     free(b->h_logits);
+    free(b->lora_members);
     free(b->seqs);
     free(b);
 }
@@ -13103,9 +13181,13 @@ static bool fwd_batch_q35_mixer(gpu_batch *B, model_t *m, const layer_t *ly, int
         return false;
     CUdeviceptr conv_w = weight_base + weight_off;
     bool ok = enc_mv_batch(g, m, ly->wqkv, g->xb, g->q35_mix, m->n_embd, convdim, 0, tn, xdim, convdim)
+           && enc_lora(g, l, LW_QKV, g->xb, g->q35_mix, m->n_embd, convdim, tn, xdim, convdim)
            && enc_mv_batch(g, m, ly->wq_gate, g->xb, g->q35_z, m->n_embd, inner, 0, tn, xdim, inner)
+           && enc_lora(g, l, LW_ZGATE, g->xb, g->q35_z, m->n_embd, inner, tn, xdim, inner)
            && enc_mv_batch(g, m, ly->ssm_beta, g->xb, g->q35_beta, m->n_embd, nh, 0, tn, xdim, nh)
-           && enc_mv_batch(g, m, ly->ssm_alpha, g->xb, g->q35_alpha, m->n_embd, nh, 0, tn, xdim, nh);
+           && enc_lora(g, l, LW_BETA, g->xb, g->q35_beta, m->n_embd, nh, tn, xdim, nh)
+           && enc_mv_batch(g, m, ly->ssm_alpha, g->xb, g->q35_alpha, m->n_embd, nh, 0, tn, xdim, nh)
+           && enc_lora(g, l, LW_ALPHA, g->xb, g->q35_alpha, m->n_embd, nh, tn, xdim, nh);
     if (!ok) return false;
     size_t hist_layer = (size_t)histn * convdim;
     size_t state_layer = (size_t)nh * sk * sk;
@@ -13163,7 +13245,8 @@ static bool fwd_batch_q35_mixer(gpu_batch *B, model_t *m, const layer_t *ly, int
             if (!launch(g, g->sw->f_q35_delta, nh, 1, 1, Q35D_COLS, pd)) return false;
         }
     }
-    return enc_mv_batch(g, m, ly->ssm_out, g->xb2, g->xb, inner, m->n_embd, 0, tn, xdim, xdim);
+    return enc_mv_batch(g, m, ly->ssm_out, g->xb2, g->xb, inner, m->n_embd, 0, tn, xdim, xdim)
+        && enc_lora(g, l, LW_SSMO, g->xb2, g->xb, inner, m->n_embd, tn, xdim, xdim);
 }
 
 // The layer loop, structurally fwd_tile with tn = the microbatch width. Only
@@ -13198,14 +13281,18 @@ static bool fwd_batch(gpu_batch *B, model_t *m, int tn) {
             KPARAMS_CHECK(k_q35_split_q, ps);
             ok = ok && enc_mv_batch(g, m, ly->wq, g->xb, g->q35_mix, n_embd, 2 * q_dim,
                                     g->sw->bq[l], tn, xdim, 2 * q_dim)
+                    && enc_lora(g, l, LW_Q, g->xb, g->q35_mix, n_embd, 2 * q_dim, tn, xdim, 2 * q_dim)
                     && launch(g, g->sw->f_q35_split, (q_dim + 255) / 256, tn, 1, 256, ps);
         } else
-        ok = ok && enc_mv_batch(g, m, ly->wq, g->xb, g->q,  n_embd, q_dim,  g->sw->bq[l], tn, xdim, q_dim);
+        ok = ok && enc_mv_batch(g, m, ly->wq, g->xb, g->q,  n_embd, q_dim,  g->sw->bq[l], tn, xdim, q_dim)
+                && enc_lora(g, l, LW_Q, g->xb, g->q, n_embd, q_dim, tn, xdim, q_dim);
         // shared-KV layers: Q only, then attend over the owning layer's rows
         if (model_kv_owner(m, l) == l) {
-        ok = ok && enc_mv_batch(g, m, ly->wk, g->xb, g->kt, n_embd, kv_dim, g->sw->bk[l], tn, xdim, kv_dim);
+        ok = ok && enc_mv_batch(g, m, ly->wk, g->xb, g->kt, n_embd, kv_dim, g->sw->bk[l], tn, xdim, kv_dim)
+                && enc_lora(g, l, LW_K, g->xb, g->kt, n_embd, kv_dim, tn, xdim, kv_dim);
         if (ly->wv) {
-            ok = ok && enc_mv_batch(g, m, ly->wv, g->xb, g->vt, n_embd, kv_dim, g->sw->bv[l], tn, xdim, kv_dim);
+            ok = ok && enc_mv_batch(g, m, ly->wv, g->xb, g->vt, n_embd, kv_dim, g->sw->bv[l], tn, xdim, kv_dim)
+                    && enc_lora(g, l, LW_V, g->xb, g->vt, n_embd, kv_dim, tn, xdim, kv_dim);
         } else {
             ok = ok && enc_zero(g, g->vt, sizeof(float) * (size_t)tn * kv_dim);
             ok = ok && enc_add(g, g->vt, g->kt, kv_dim, tn, kv_dim, kv_dim);
@@ -13267,7 +13354,8 @@ static bool fwd_batch(gpu_batch *B, model_t *m, int tn) {
             KPARAMS_CHECK(k_q35_attn_gate, pg);
             ok = ok && launch(g, g->sw->f_q35_gate, (q_dim + 255) / 256, tn, 1, 256, pg);
         }
-        ok = ok && enc_mv_batch(g, m, ly->wo, g->xb2, g->xb, q_dim, n_embd, g->sw->bo[l], tn, xdim, xdim);
+        ok = ok && enc_mv_batch(g, m, ly->wo, g->xb2, g->xb, q_dim, n_embd, g->sw->bo[l], tn, xdim, xdim)
+                && enc_lora(g, l, LW_O, g->xb2, g->xb, q_dim, n_embd, tn, xdim, xdim);
     mixer_done:
         if (g->sw->pan[l])
             ok = ok && enc_rmsnorm(g, g->xb, g->xb, g->sw->pan[l], n_embd, m->post_norm_eps, tn, xdim, xdim);
@@ -13276,10 +13364,13 @@ static bool fwd_batch(gpu_batch *B, model_t *m, int tn) {
         ok = ok && enc_add(g, g->x, g->xb, n_embd, tn, n_embd, xdim);
 
         ok = ok && enc_branch_in(g, m, g->sw->ffn_norm[l], n_embd, tn, xdim);
-        ok = ok && enc_mv_batch(g, m, ly->w_gate, g->xb, g->hb,  n_embd, ly->n_ff, 0, tn, xdim, m->n_ff);
-        ok = ok && enc_mv_batch(g, m, ly->w_up,   g->xb, g->hb2, n_embd, ly->n_ff, 0, tn, xdim, m->n_ff);
+        ok = ok && enc_mv_batch(g, m, ly->w_gate, g->xb, g->hb,  n_embd, ly->n_ff, 0, tn, xdim, m->n_ff)
+                && enc_lora(g, l, LW_GATE, g->xb, g->hb, n_embd, ly->n_ff, tn, xdim, m->n_ff);
+        ok = ok && enc_mv_batch(g, m, ly->w_up,   g->xb, g->hb2, n_embd, ly->n_ff, 0, tn, xdim, m->n_ff)
+                && enc_lora(g, l, LW_UP, g->xb, g->hb2, n_embd, ly->n_ff, tn, xdim, m->n_ff);
         ok = ok && enc_actmul(g, m, g->hb, g->hb2, tn * m->n_ff);
-        ok = ok && enc_mv_batch(g, m, ly->w_down, g->hb, g->xb, ly->n_ff, n_embd, 0, tn, m->n_ff, xdim);
+        ok = ok && enc_mv_batch(g, m, ly->w_down, g->hb, g->xb, ly->n_ff, n_embd, 0, tn, m->n_ff, xdim)
+                && enc_lora(g, l, LW_DOWN, g->hb, g->xb, ly->n_ff, n_embd, tn, m->n_ff, xdim);
         if (g->sw->pfn[l])
             ok = ok && enc_rmsnorm(g, g->xb, g->xb, g->sw->pfn[l], n_embd, m->post_norm_eps, tn, xdim, xdim);
         if (m->resid_scale != 1.0f)
@@ -13428,6 +13519,19 @@ static bool batch_decode_cols(gpu_batch *b, const int *idx, const int32_t *tok,
     return false;
 }
 
+// Check before touching any KV or launching a graph. A changed lead makes
+// every captured graph stale, even if the new adapter has the same ID. Keep
+// the old graph handles for destruction with the batch's own context, but
+// never replay them. A changed non-lead member only declines steps that use
+// it. Width one always uses the current slot's solo path.
+static bool batch_lora_unchanged(const gpu_batch *b, int i) {
+    const model_t *m = b->seqs[i];
+    const batch_lora_member *old = &b->lora_members[i];
+    const gpu_t *g = m->gpu;
+    return g && g == old->gpu && g->lora_generation == old->generation &&
+           m->lora_id == old->id;
+}
+
 static bool batch_decode_cols_run(gpu_batch *b, const int *idx, const int32_t *tok,
                                   const int *pos, int n, float **out) {
     if (!b || n < 1 || n > BATCH_MAX_COLS) return false;
@@ -13470,6 +13574,17 @@ static bool batch_decode_cols_run(gpu_batch *b, const int *idx, const int32_t *t
     // decline rather than launch against freed memory — the caller then decodes
     // sequentially, which is where that sequence already is.
     if (m0->gpu != g) return false;
+    bool adapters_unchanged = batch_lora_unchanged(b, 0);
+    for (int i = 0; adapters_unchanged && i < n; i++)
+        adapters_unchanged = batch_lora_unchanged(b, idx[i]);
+    if (!adapters_unchanged) {
+        if (!b->lora_changed_said) {
+            fprintf(stderr, "gpu: LoRA binding changed after microbatch creation; "
+                    "using sequential forwards for affected steps\n");
+            b->lora_changed_said = true;
+        }
+        return false;
+    }
     if (cu.CtxSetCurrent(b->sw->ctx) != 0) return false;
 
     // Bring each sequence's device KV in line with its host cache. This is the

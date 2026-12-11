@@ -4406,8 +4406,15 @@ model whose weights use a quantization the batched path has no bitwise-identical
 kernel for - a batched step must return, per sequence, the bits a lone step
 would have, so such a model decodes its sequences one at a time rather than
 batching them into different numbers. The current CUDA
-microbatch loop covers gated dense transformer layers; recurrent, MoE, NoPE,
-attention-gated, and ungated xIELU models use sequential GPU forwards. Within
+microbatch loop covers gated dense transformer layers and supported Qwen3.5
+mixer layers; other recurrent, MoE, NoPE, attention-gated, and ungated xIELU
+models use sequential GPU forwards. Fully offloaded CUDA slots with the same
+startup `--lora` adapter and effective scales can share a decode microbatch.
+The batched projections apply the same adapter deltas as solo decoding,
+including the supported Qwen3.5 mixer projections. Slots with different
+adapter bindings or scales decline batching; a binding changed after batch
+creation uses sequential forwards for affected steps. Per-request adapters
+remain CPU-only. Metal's LoRA route still uses sequential forwards. Within
 the covered family F32, F16, BF16, Q8_0, Q4_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS,
 MXFP4 and the codebook i-quants (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S)
 batch; the rest (Q2_K, Q2_0, Q4_1, Q5_0, Q5_1, IQ4_NL, the IQ1 types, NVFP4) do

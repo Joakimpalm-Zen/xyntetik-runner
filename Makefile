@@ -1222,7 +1222,7 @@ test-batch-owner-asan: $(PMATH_ASAN_OBJ) $(TEST_BATCH_OWNER_SRC) src/cuda.c $(HD
 # The K-quant twins the measured Phi-3.5-mini Q4_K_M runs (GEMVB_KQ) are sampled
 # on the wide fixture's Q4_K and Q6_K files, made as test-cuda-batch-identity
 # makes them.
-test-cuda-batch-columns: runner $(TEST_CUDA_BATCH_COLS) test.gguf test-q8.gguf test-phi3-longrope.gguf
+test-cuda-batch-columns: runner $(TEST_CUDA_BATCH_COLS) test.gguf test-q8.gguf test-phi3-longrope.gguf test-ornith.gguf
 	@set -e; \
 	$(PYTHON) scripts/make-test-model.py --wide test-batch-wide.gguf > /dev/null; \
 	for q in q4_k q6_k; do \
@@ -1231,6 +1231,14 @@ test-cuda-batch-columns: runner $(TEST_CUDA_BATCH_COLS) test.gguf test-q8.gguf t
 	for f in "test.gguf 64" "test-q8.gguf 64" "test-phi3-longrope.gguf 32" \
 	         "test-batch-wide-q4_k.gguf 64" "test-batch-wide-q6_k.gguf 64"; do \
 	  RUNNER_REQUIRE_GRAPH_CAPTURE=1 ./$(TEST_CUDA_BATCH_COLS) $$f; done
+	@set -e; \
+	for f in test.gguf test-q8.gguf test-batch-wide-q4_k.gguf; do \
+	  LORA_TARGETS=all LORA_ONLY= $(PYTHON) scripts/make-test-lora.py $$f test-batch-lora > /dev/null; \
+	  RUNNER_REQUIRE_GRAPH_CAPTURE=1 ./$(TEST_CUDA_BATCH_COLS) $$f 64 test-batch-lora.adapter.gguf; \
+	done
+	LORA_TARGETS=qwen35 LORA_ONLY= $(PYTHON) scripts/make-test-lora.py test-ornith.gguf test-batch-lora-q35 > /dev/null
+	./$(TEST_CUDA_BATCH_COLS) test-ornith.gguf 64 test-batch-lora-q35.adapter.gguf
+	RUNNER_BATCH_QWEN35=0 ./$(TEST_CUDA_BATCH_COLS) test-ornith.gguf 64 test-batch-lora-q35.adapter.gguf decline
 
 # Request cancellation at the engine's prefill/decode poll boundaries.  The
 # scheduler is included so its private batched loop is exercised without

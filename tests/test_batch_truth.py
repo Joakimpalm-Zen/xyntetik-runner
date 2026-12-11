@@ -459,12 +459,16 @@ def test_gpu_eligible_dense_engages_and_counts_real_batched_steps(runner_bin, fi
     "backend_kill_switch",
     "backend_specific_decline",
 ])
-def test_gpu_flat_rows_decline_truthfully_and_count_solo_fallbacks(runner_bin, fixtures, case):
+def test_gpu_flat_rows_report_route_and_counts_truthfully(runner_bin, fixtures, case):
     backend = _require_gpu(runner_bin)
     env = None
     speculative = False
     if case == "lora":
-        model, args, conc, expected = fixtures["dense"], ["--lora", str(fixtures["lora"])], True, ["LoRA"]
+        model, args = fixtures["dense"], ["--lora", str(fixtures["lora"])]
+        if backend == "cuda":
+            _assert_engaged(runner_bin, model, args)
+            return
+        conc, expected = True, ["LoRA"]
     elif case == "moe":
         model, args, conc, expected = fixtures["moe"], [], True, ["MoE"]
     elif case == "ink2":
