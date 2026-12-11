@@ -216,8 +216,14 @@ Nothing here gates a merge; these are how a claim gets a number behind it.
   grow the tensor). A plan's rules are first-match substrings, so
   `{"match":"output.weight"}` also claims every `attn_output.weight`; this
   answers that before an hour of quantizing a 30B parent does.
-- **`gguf-split.py`** - split a GGUF into llama.cpp-compatible shards, for
-  testing multi-part loads; layout follows upstream `gguf-split` verbatim.
+- **`gguf-split.py`** - split a single GGUF into llama.cpp-compatible shards.
+  The positional shard count and `--sparse-metadata` still work. For large
+  model packaging, use `--max-shard-gb 50 --isolate-tensor per_layer_token_embd.weight
+  --manifest parts.json` instead of a count. The decimal GB limit includes
+  headers and alignment; a tensor must fit intact. The tool streams 8 MiB
+  chunks, validates the staged shard directories and sizes before publishing,
+  and optionally records each shard's SHA-256. Unrecognized tensor layouts
+  are refused rather than guessing their byte lengths.
 - **`gguf-depth-slice.py`** - drop whole transformer layers and keep everything
   else: surviving layers keep their on-disk bytes, `blk.N` is renumbered
   densely, and per-layer metadata arrays are filtered to the survivors.

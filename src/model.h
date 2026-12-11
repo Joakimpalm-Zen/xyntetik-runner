@@ -1956,6 +1956,11 @@ int         model_kv_swa_layers(const model_t *m);
 // expert bias tables; norms and Gemma defaults still upload for host layers.
 typedef struct { uint64_t file, tables; } gpu_layer_charge;
 gpu_layer_charge model_cuda_layer_charge(gguf_file *g, int layer, bool host_experts);
+// Qwen4 projection and norm charges shared by the header fit and CUDA plan.
+uint64_t model_cuda_qwen4_output_bytes(const model_t *m, bool bound);
+uint64_t model_cuda_qwen4_mtp_bytes(const model_t *m, bool host_experts, bool bound);
+uint64_t model_cuda_qwen4_head_tables(const model_t *m);
+
 
 // R22.11: the checked Qwen4 geometry a text export's structure equals, or NULL
 const char *qwen4_checked_geometry(const model_t *m);

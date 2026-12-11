@@ -362,3 +362,257 @@ def test_a_single_file_with_an_mtp_companion_is_not_a_split_set(runner_bin, whol
     assert "mtp: 1 predictor block(s) declared" in error, error   # the companion did attach
     loaded = [ln for ln in error.splitlines() if ln.startswith("loaded ")]
     assert loaded and loaded[0].startswith(f"loaded {whole} | ") and "split set" not in loaded[0], loaded
+
+
+def _split(src, prefix, *args):
+    return subprocess.run([sys.executable, ROOT / "scripts/gguf-split.py", str(src),
+                           str(prefix), *map(str, args)], cwd=ROOT,
+                          capture_output=True, text=True, timeout=120)
+
+
+def _tensor_hashes(path):
+    import hashlib
+    import math
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from gguf_fixture import read_header
+    result = {}
+    with path.open("rb") as f:
+        kv, tensors, end = read_header(f)
+        align = kv.get("general.alignment", 32)
+        data = (end + align - 1) // align * align
+        for name, dims, typ, off in tensors:
+            n = math.prod(dims) * {0: 4, 30: 2}[typ]
+            f.seek(data + off)
+            digest = hashlib.sha256()
+            while n:
+                b = f.read(min(n, 1024 * 1024))
+                assert b
+                digest.update(b)
+                n -= len(b)
+            result[name] = (dims, typ, digest.hexdigest())
+    return kv, result
+
+
+@pytest.mark.parametrize("sparse_metadata", [False, True])
+def test_qwen4_stream_split_isolated_engram_exact_tensors_and_scores(
+        runner_bin, tmp_path, sparse_metadata):
+    import hashlib
+    import json
+    import os
+    from test_qwen4_qsa import make, TEXT
+    model = make(tmp_path / "q4.gguf", QWEN4EXP_TEST_MTP="1", QWEN4EXP_TEST_HC_BF16="1")
+    manifest = tmp_path / "parts.json"
+    flags = ["--sparse-metadata"] if sparse_metadata else []
+    p = _split(model, tmp_path / "q4part", "--max-shard-gb", ".001",
+               "--isolate-tensor", "per_layer_token_embd.weight",
+               "--manifest", manifest, *flags)
+    assert p.returncode == 0, p.stderr
+    parts = sorted(tmp_path.glob("q4part-*-of-*.gguf"))
+    assert len(parts) == 2
+    meta, expected = _tensor_hashes(model)
+    seen = {}
+    receipt = json.loads(manifest.read_text())["shards"]
+    for i, part in enumerate(parts):
+        assert receipt[i] == {"file": part.name, "bytes": part.stat().st_size,
+                              "sha256": hashlib.sha256(part.read_bytes()).hexdigest()}
+        assert part.stat().st_size <= 1_000_000
+        kv, tensors = _tensor_hashes(part)
+        assert (kv["split.no"], kv["split.count"], kv["split.tensors.count"]) == (i, 2, len(expected))
+        assert not set(tensors) & set(seen)
+        seen.update(tensors)
+        if i == 1:
+            assert set(tensors) == {"per_layer_token_embd.weight"}
+            if sparse_metadata:
+                assert set(kv) == {"split.no", "split.count", "split.tensors.count"}
+        if not i or not sparse_metadata:
+            assert all(kv[k] == v for k, v in meta.items())
+    assert seen == expected
+
+    def run(path, *args, **env):
+        return subprocess.run([runner_bin, "-m", str(path), "-c", "256", "-b", "64",
+                               "-t", "2", "--gpu", "off", *args], cwd=ROOT,
+                              env={**os.environ, "RUNNER_ALLOW_UNVERIFIED_QWEN4": "1", **env},
+                              capture_output=True, timeout=120)
+
+    scores, traces, drafts = [], [], []
+    for i, path in enumerate([model, *parts]):
+        trace = tmp_path / f"act-{i}.jsonl"
+        scored = run(path, "--score", "--score-top", "256", "-p", TEXT,
+                     RUNNER_ACT_TRACE=str(trace), RUNNER_ACT_TRACE_POS="16,32,48",
+                     RUNNER_ACT_TRACE_VALUES="1")
+        assert scored.returncode == 0, scored.stderr.decode(errors="replace")
+        report = json.loads(scored.stdout)
+        # Only the intentional file identity/size provenance differs.
+        assert report["score_route"]["model"]["file"] != ""
+        del report["score_route"]["model"]
+        scores.append(report)
+        records = [json.loads(line) for line in trace.read_text().splitlines()]
+        assert {r["pos"] for r in records if r["point"] == "logits"} == {16, 32, 48}
+        # Hash of the full float32 logits row, plus all its roundtrip values.
+        traces.append(trace.read_bytes())
+        drafted = run(path, "-p", TEXT[:60], "-n", "24", "--temp", "0", "--mtp")
+        assert drafted.returncode == 0, drafted.stderr.decode(errors="replace")
+        drafts.append(drafted.stdout)
+    assert scores[0] == scores[1] == scores[2]
+    assert traces[0] == traces[1] == traces[2]
+    assert drafts[0] == drafts[1] == drafts[2]
+
+    parked = parts[1].with_suffix(".missing")
+    parts[1].rename(parked)
+    try:
+        result = run(parts[0], "-p", "hi", "-n", "1")
+        assert result.returncode != 0 and b"missing or unreadable split GGUF part" in result.stderr
+    finally:
+        parked.rename(parts[1])
+    original = parts[1].read_bytes()
+    parts[1].write_bytes(original[:len(original) // 2])
+    try:
+        result = run(parts[0], "-p", "hi", "-n", "1")
+        assert result.returncode != 0 and b"split GGUF part" in result.stderr
+    finally:
+        parts[1].write_bytes(original)
+
+
+def _sparse_fixture(path, size, align=32, reverse=False):
+    """Two F32 tensors, a sparse large one and a small nonzero sentinel."""
+    import struct
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from gguf_fixture import ku, s
+    def info(name, rows, off):
+        return s(name) + struct.pack("<IQQIQ", 2, 32, rows, 0, off)
+    ts = [info("large.weight", size // 128, 0), info("small.weight", 1, size)]
+    if reverse:
+        ts.reverse()
+    h = b"GGUF" + struct.pack("<IQQ", 3, 2, 1) + ku("general.alignment", align) + b"".join(ts)
+    with path.open("wb") as f:
+        f.write(h + b"\0" * (-len(h) % align))
+        f.seek(size, 1)
+        f.write(struct.pack("<32f", *range(32)))
+    return path
+
+
+def test_split_keeps_alignment_in_sparse_metadata_and_handles_directory_order(tmp_path):
+    src = _sparse_fixture(tmp_path / "input.gguf", 512, 128, reverse=True)
+    p = _split(src, tmp_path / "out", 2, "--sparse-metadata")
+    assert p.returncode == 0, p.stderr
+    got = {}
+    for part in sorted(tmp_path.glob("out-*-of-*.gguf")):
+        kv, ts = _tensor_hashes(part)
+        assert kv["general.alignment"] == 128
+        got.update(ts)
+    assert got == _tensor_hashes(src)[1]
+
+
+def test_split_max_shard_size_includes_headers(whole, tmp_path):
+    p = _split(whole, tmp_path / "out", "--max-shard-gb", ".00015")
+    assert p.returncode == 0, p.stderr
+    parts = sorted(tmp_path.glob("out-*-of-*.gguf"))
+    assert len(parts) > 2
+    assert all(p.stat().st_size <= 150_000 for p in parts)
+    got = {}
+    for p in parts:
+        _, ts = _tensor_hashes(p)
+        assert not got.keys() & ts.keys()
+        got.update(ts)
+    assert got == _tensor_hashes(whole)[1]
+
+
+@pytest.mark.parametrize("failure", ["oversize", "missing-isolate", "truncated", "manifest-directory"])
+def test_failed_split_never_publishes_partial_shards(tmp_path, failure):
+    src = _sparse_fixture(tmp_path / "input.gguf", 4096)
+    old = tmp_path / "part-00001-of-00002.gguf"
+    old.write_bytes(b"old shard")
+    args = ["2"]
+    if failure == "oversize":
+        args = ["--max-shard-gb", ".000001"]
+    elif failure == "missing-isolate":
+        args += ["--isolate-tensor", "absent.weight"]
+    elif failure == "truncated":
+        with src.open("r+b") as f:
+            f.truncate(src.stat().st_size - 1)
+    else:
+        args += ["--manifest", str(tmp_path / "missing" / "parts.json")]
+    p = _split(src, tmp_path / "part", *args)
+    assert p.returncode != 0, p.stdout
+    assert old.read_bytes() == b"old shard"
+    assert sorted(tmp_path.glob("part-*.gguf")) == [old]
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_streaming_split_rss_bounded_for_large_sparse_tensor(tmp_path):
+    import json
+    # A fresh interpreter avoids the parent's pytest RSS high-water mark.
+    # tracemalloc on every platform, and OS peak RSS on POSIX.
+    code = """
+import json, runpy, sys, tracemalloc
+from pathlib import Path
+script = sys.argv[1]
+sys.argv = sys.argv[1:]
+sys.path.insert(0, str(Path(script).parent))
+tracemalloc.start()
+runpy.run_path(script, run_name='__main__')
+peak = tracemalloc.get_traced_memory()[1]
+rss = None
+if sys.platform != 'win32':
+    import resource
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if sys.platform != 'darwin':
+        rss *= 1024
+print(json.dumps({'heap': peak, 'rss': rss}))
+"""
+    peaks = []
+    for mib in (16, 128):
+        src = _sparse_fixture(tmp_path / f"sparse-{mib}.gguf", mib * 1024 * 1024)
+        prefix = tmp_path / f"out-{mib}"
+        p = subprocess.run([sys.executable, "-c", code, str(ROOT / "scripts/gguf-split.py"),
+                            str(src), str(prefix), "2"], cwd=ROOT,
+                           capture_output=True, text=True, timeout=120)
+        assert p.returncode == 0, p.stderr
+        peak = json.loads(p.stdout.splitlines()[-1])
+        assert peak["heap"] < 32 * 1024 * 1024
+        if peak["rss"] is not None:
+            assert peak["rss"] < 128 * 1024 * 1024
+        peaks.append(peak)
+        got = {}
+        for part in sorted(tmp_path.glob(f"out-{mib}-*.gguf")):
+            got.update(_tensor_hashes(part)[1])
+        assert got == _tensor_hashes(src)[1]
+    # Increasing the payload by 112 MiB cannot increase live heap by that
+    # amount; the two chunks and header directory dominate both runs.
+    assert abs(peaks[1]["heap"] - peaks[0]["heap"]) < 8 * 1024 * 1024
+
+
+def test_split_publish_error_restores_existing_shards(tmp_path, monkeypatch):
+    import os
+    import runpy
+    sys.path.insert(0, str(ROOT / "scripts"))
+    publish = runpy.run_path(str(ROOT / "scripts/gguf-split.py"))["publish"]
+    a, b = tmp_path / "a.gguf", tmp_path / "b.gguf"
+    new_a, new_b = tmp_path / "new-a", tmp_path / "new-b"
+    for p, data in ((a, b"old-a"), (b, b"old-b"), (new_a, b"new-a"), (new_b, b"new-b")):
+        p.write_bytes(data)
+    replace = os.replace
+
+    def fail_one(src, dst):
+        if pathlib.Path(src) == new_b and pathlib.Path(dst) == b:
+            raise OSError("injected publication failure")
+        return replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_one)
+    with pytest.raises(OSError, match="injected publication failure"):
+        publish([(new_a, a), (new_b, b)])
+    assert a.read_bytes() == b"old-a" and b.read_bytes() == b"old-b"
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_split_refuses_incompatible_nvfp4_block_layout(tmp_path):
+    import struct
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from gguf_fixture import s
+    src = tmp_path / "variant.gguf"
+    h = b"GGUF" + struct.pack("<IQQ", 3, 1, 0)
+    h += s("variant.weight") + struct.pack("<IQQIQ", 2, 64, 100, 40, 0)
+    src.write_bytes(h + b"\0" * (-len(h) % 32) + b"\0" * 4000)
+    p = _split(src, tmp_path / "out", 1)
+    assert p.returncode != 0 and "unsupported 40-byte NVFP4 layout" in p.stderr
+    assert not list(tmp_path.glob("out-*.gguf"))

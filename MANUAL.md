@@ -1535,6 +1535,10 @@ merely dense matvec/matmul support.
   CUDA up to 33,215 tokens without any setting. Any other Qwen4 text export is refused on every route with a message
   saying its geometry is not a checked one, and any device backend without checked QSA stays behind the switch.
   `RUNNER_ALLOW_UNVERIFIED_QWEN4=1` runs either for developer tests.
+- **Fit accounting.** With `--mtp`, the host estimate includes the predictor's own sparse index
+  in addition to the trunk's. CUDA placement prices both HC output projections and the distinct
+  predictor projections once, with the separately uploaded norm tables. Device placement remains
+  an estimate, not an allocation or a long-context admission guarantee.
 - **Sparse attention.** Every fourth block is gated attention with Qwen4's indexer. A query attends the
   top_k / 4 highest-scoring complete groups of 4 tokens (512 of them on Qwen4-35B-A3B), plus every token of its own
   incomplete group. Below that many groups it attends everything, which is why a context up to top_k is dense.

@@ -1923,7 +1923,7 @@ $(TEST_PAGING_WARN): $(TEST_PAGING_WARN_SRC) $(HDR)
 # numbers directly. See the header of tests/test_autofit.c.
 TEST_AUTOFIT_SRC = tests/test_autofit.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
                   $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
-$(TEST_AUTOFIT): $(TEST_AUTOFIT_SRC) $(HDR) test-fit-mtp.gguf
+$(TEST_AUTOFIT): $(TEST_AUTOFIT_SRC) $(HDR) test-fit-mtp.gguf test-fit-qwen4mtp.gguf
 	$(CC) $(CFLAGS) -I src $(TEST_AUTOFIT_SRC) -o $@ $(LDFLAGS)
 # the Responses framing state machine, driven directly over a socketpair.
 # Includes completion.c (the framer is static there) and links the engine
@@ -2518,6 +2518,9 @@ test.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 
 test-fit-mtp.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-model.py --mtp-layers 1 test-fit-mtp.gguf
+
+test-fit-qwen4mtp.gguf: scripts/make-test-qwen4exp.py $(GGUF_FIXTURE_LIB)
+	QWEN4EXP_TEST_FUSED=1 QWEN4EXP_TEST_TOPK=8 QWEN4EXP_TEST_MTP=1 $(PYTHON) scripts/make-test-qwen4exp.py test-fit-qwen4mtp.gguf
 
 # R6.161.9: the gemma4 heterogeneous fixture tests/test_hostile_geometry.py names, as a file target (a Metal gate
 # writes it inline too, and no other target did on Linux or Windows)

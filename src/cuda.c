@@ -2526,6 +2526,7 @@ static bool shared_plan_budget(gpu_weights *w, model_t *m, shared_plan *P) {
 
     size_t fixed = (size_t)headroom;
     fixed += (size_t)P->inst_c0 * P->instances + (size_t)P->batch_charge;
+    if (m->ad->id == ARCH_QWEN4EXP) fixed += (size_t)model_cuda_qwen4_head_tables(m);
     for (int l = 0; l < m->n_layer + (m->mtp_ready ? 1 : 0); l++) {
         bool host = moe_on_host(m, l) && m->cpu_moe_layers != CPU_MOE_AUTO;
         gpu_layer_charge c = model_cuda_layer_charge(&m->gf, l, host);
@@ -2545,6 +2546,8 @@ fail:
 
 static size_t plan_mtp_weights(model_t *m, const shared_plan *P) {
     if (!P->mtp_dev) return 0;
+    if (m->ad->id == ARCH_QWEN4EXP)
+        return (size_t)model_cuda_qwen4_mtp_bytes(m, moe_on_host(m, m->n_layer), m->cpu_moe);
     size_t mw = layer_weight_bytes(m, m->n_layer, moe_on_host(m, m->n_layer), m->cpu_moe);
     if (m->mtp_eh_proj) mw += m->mtp_eh_proj->nbytes;
     if (m->mtp_head && m->mtp_head != m->output) mw += m->mtp_head->nbytes;
@@ -2553,11 +2556,16 @@ static size_t plan_mtp_weights(model_t *m, const shared_plan *P) {
     return mw;
 }
 
+static size_t plan_output_weights(const model_t *m) {
+    return m->ad->id == ARCH_QWEN4EXP
+         ? (size_t)model_cuda_qwen4_output_bytes(m, m->cpu_moe) : m->output->nbytes;
+}
+
 // What a full split adds to the plan beyond the partial prefix at G = n_layer:
 // the output head, any bound MTP block's weights, and the instance delta for
 // limb (when full offload takes it) + MTP buffers/KV rows.
 static size_t plan_full_extra(model_t *m, const shared_plan *P, uint64_t c_nl_partial) {
-    size_t extra = m->output->nbytes + plan_mtp_weights(m, P);
+    size_t extra = plan_output_weights(m) + plan_mtp_weights(m, P);
     bool limb_full = !P->eager && moe_limb_plan_takes(m, m->n_layer);
     model_gpu_inst_shape Sfull;
     cuda_plan_shape_at(m, P, m->n_layer, GPU_WINDOW_MIN, limb_full, P->mtp_dev, &Sfull);
@@ -2710,7 +2718,7 @@ static bool shared_plan_split(gpu_weights *w, model_t *m, shared_plan *P) {
     if (getenv("RUNNER_DEBUG_VRAM"))
         fprintf(stderr, "gpu-split: (bytes: fixed %zu, headroom %zu)\n", fixed, P->headroom);
     if (getenv("RUNNER_DEBUG_VRAM")) {
-        size_t wsum = full ? m->output->nbytes + plan_mtp_weights(m, P) : 0;
+        size_t wsum = full ? plan_output_weights(m) + plan_mtp_weights(m, P) : 0;
         for (int l = 0; l < G; l++)
             wsum += layer_weight_bytes(m, l, moe_on_host(m, l), m->cpu_moe);
         fprintf(stderr, "gpu-split: (bytes: used %llu, weights %zu, layers %d)\n",
