@@ -4565,6 +4565,15 @@ per layer, the selections imposed, how many differed from this run's own, the gr
 sparse rows that found no recorded row. A file that is not whole rows of this model's selection, a
 group outside a row's complete groups, or a group recorded twice is refused. Both see the host
 forward; a row is written at its position's offset, so they read and write one sequence.
+With `--mtp` the head's block selects as the trunk's layers do (the publisher's configuration makes
+the MTP layer indexed, with the trunk's budget and ratio) and is traced as its own layer, numbered
+after the trunk's; a draft step's row is written at its position's offset and overwritten when that
+position's known pair runs. The replay pins the trunk's layers only: the publisher ships no MTP
+forward, so a reference trace has no layer for the head, and the head's selection is always its own.
+`RUNNER_MTP_QSA_REUSE=1`, a developer switch measured beside the default and never the default, has
+each draft step after the first attend step 0's selection (the groups the head's last known row kept,
+and every position from that row's own incomplete group on) in place of its own. Output does not
+depend on it: every draft is verified against the target's own sample.
 
 `RUNNER_REPLAY_DIFFS=path` writes one JSONL line for every routing or selection a replay changed from
 this run's own choice, before the pin is applied: `kind` (`experts` or `groups`), `pos`, `layer`,

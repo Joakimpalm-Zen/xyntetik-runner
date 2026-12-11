@@ -697,13 +697,20 @@ typedef struct {
     // the context was held to qsa_budget for a device route (runtime_context); if the device then does not
     // start, model_alloc_runtime decides the context again for the CPU route (R22.11 PR 3a)
     bool   qsa_device_held;
-    int   *qsa_slot;                         // [n_layer]
+    int   *qsa_slot;                         // [n_layer + 1]: the trunk's, then the MTP head's block (R22.15)
     float *qsa_kraw, *qsa_kgrp;              // [slots][n_ctx][dim], [slots][qsa_groups][dim]
     float *qsa_q, *qsa_k;                    // scratch [B][heads * dim], [B][dim]
     float *qsa_score;                        // scratch [B][2 * qsa_groups]
     float *qsa_gap;                          // [B]: last kept minus first dropped score
     uint8_t *qsa_keep;                       // [B][qsa_groups]: the complete groups row b attends
     uint8_t *qsa_masked;                     // [B]: row b attends a selection, not every position
+    // R22.15: the MTP head's block selects as the trunk's layers do. RUNNER_MTP_QSA_REUSE=1, a developer
+    // switch measured beside the default and never the default, has a draft step's row attend step 0's
+    // selection instead: the groups the head's last true row kept (qsa_head_keep0, its own incomplete group's
+    // start qsa_head_from0) while mtp_stepping, with qsa_head_from the start in force (-1: the row's own)
+    uint8_t *qsa_head_keep0;                 // [qsa_groups]
+    int    qsa_head_from0, qsa_head_from;
+    bool   qsa_head_masked0, mtp_stepping;
     float       *hc_head_norm;                  // [hc * n_embd]
     gguf_tensor *hc_head_down, *hc_head_up;
     float       *x_hc, *hc_inject, *hc_mix_lo;  // scratch
