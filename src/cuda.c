@@ -678,6 +678,9 @@ typedef struct {
     CUdeviceptr q8x_q, q8x_d;   // RUNNER_CUDA_Q8X: int8 x [MVB][q8x_cap] and its per-32 scales
     int q8x_cap;
     CUdeviceptr x_hc, hc_xn, hc_lo, hc_gate, hc_inject;  // qwen4exp wide residual + mixer scratch
+    CUdeviceptr hc_mix_inject;  // inject output of the current branch
+    bool        hc_pair, hc_check, hc_checked;
+    unsigned    hc_pair_count;     // test-only observation
     CUdeviceptr splitk;                                   // split-K partials, SPLITK_PARTIALS floats
     CUdeviceptr shexp_in, shexp_g, shexp_u, shexp_o, shexp_gate;  // shared expert on the device
     CUdeviceptr mla_buf;   // deepseek2: kv_a, the normed latent, kv_b's output, the packed V
@@ -4474,6 +4477,10 @@ static bool v_from_k_capturable(const model_t *m, int l) {
 static void cuda_plan_graphs(model_t *m, gpu_t *g) {
     if (cu_graphs_ok() && cu.StreamCreate(&g->stream, 0) != 0)
         g->stream = NULL;
+    if (m->hyper_conn) {
+        g->hc_pair = !getenv("RUNNER_TEST_QWEN4_SPEED_SPLIT_HC");
+        g->hc_check = getenv("RUNNER_TEST_QWEN4_SPEED_CHECK") != NULL;
+    }
     // What keeps a decode graph off. gemma4's V copy without an async memset
     // is synchronous. MoE with device routing (moe_fused_ok) captures; the
     // eager fallback reads router logits back mid-forward and cannot.
@@ -5877,6 +5884,9 @@ static void lora_dev_release(gpu_t *g) {
 static void gpu_ctx_free(model_t *m, gpu_t *g) {
     (void)m;
     if (!g) return;
+    if (g->hc_check)
+        fprintf(stderr, "gpu: Qwen4 speed test hc_pairs=%u hc_checked=%d splitk=%lu\n",
+                g->hc_pair_count, g->hc_checked, gpu_splitk_dispatches());
     if (g->sw && g->sw->ctx) cu.CtxSetCurrent(g->sw->ctx);
     route_replay_flush(g);
     lora_dev_release(g);
@@ -8470,8 +8480,32 @@ static bool gpu_mamba2_recurrent(gpu_t *g, model_t *m, const layer_t *ly,
 
 // ---- qwen4exp hyper-connections on the device (twins of model.c hc_mix /
 // hc_combine; the same ops in the same order, the reductions per stream)
+
+// Test-only check of the actual branch buffers before the activation changes
+// the down values. The separate inject output uses its own scratch.
+static bool hc_check_pair(gpu_t *g, model_t *m, gguf_tensor *down, gguf_tensor *inject,
+                          int hcd, int lr, int hc) {
+    size_t low_bytes = (size_t)lr * sizeof(float), inj_bytes = (size_t)hc * sizeof(float);
+    size_t bytes = low_bytes + inj_bytes;
+    uint8_t *packed = malloc(bytes), *separate = malloc(bytes);
+    bool ok = packed && separate &&
+              cu.StreamSynchronize(g->stream) == 0 &&
+              cu.MemcpyDtoH(packed, g->hc_lo, bytes) == 0 &&
+              enc_mv(g, m, down, g->hc_xn, g->hc_lo, hcd, lr, 0, 1, hcd, lr) &&
+              enc_mv(g, m, inject, g->hc_xn, g->hc_inject, hcd, hc, 0, 1, hcd, hc) &&
+              cu.StreamSynchronize(g->stream) == 0 &&
+              cu.MemcpyDtoH(separate, g->hc_lo, low_bytes) == 0 &&
+              cu.MemcpyDtoH(separate + low_bytes, g->hc_inject, inj_bytes) == 0 &&
+              memcmp(packed, separate, bytes) == 0;
+    free(packed);
+    free(separate);
+    if (!ok) gpu_first_error("Qwen4 HC pair test: could not verify identical down and inject bytes");
+    g->hc_checked = ok;
+    return ok;
+}
+
 // mixed (n_embd, stride ys) = mean_c xn_c * sigmoid(W_up silu(W_down xn / hc));
-// the inject logits (hc per row) are left in g->hc_inject for hc_combine.
+// hc_mix_inject names the inject logits for hc_combine.
 static bool gpu_hc_mix(gpu_t *g, model_t *m, CUdeviceptr w_norm,
                        gguf_tensor *w_down, gguf_tensor *w_up, gguf_tensor *w_inject,
                        CUdeviceptr x_hc_rows, CUdeviceptr y, int ys, int tn) {
@@ -8481,7 +8515,35 @@ static bool gpu_hc_mix(gpu_t *g, model_t *m, CUdeviceptr w_norm,
     void *pn[] = { &x_hc_rows, &g->hc_xn, &w_norm, &E, &hc, &eps, &xs, &xs };
     KPARAMS_CHECK(k_rmsnorm_grouped, pn);
     if (!launch(g, g->sw->f_rmsnorm_grouped, hc, tn, 1, 256, pn)) return false;
-    if (!enc_mv(g, m, w_down, g->hc_xn, g->hc_lo, hcd, lr, 0, tn, hcd, lr)) return false;
+    // Q8_0's GEMV uses four independent output rows per block. The fused
+    // views can therefore use one GEMV with the existing row reduction.
+    // For one column the inject output fits past the live rows of hc_lo.
+    bool paired = false;
+    g->hc_mix_inject = g->hc_inject;
+    if (g->hc_pair && tn == 1 && w_inject && w_down->type == T_Q8_0 &&
+        w_inject->type == T_Q8_0 && w_down->scale == 1.0f && w_inject->scale == 1.0f &&
+        (size_t)g->win * lr >= (size_t)lr + hc &&
+        (const uint8_t *)w_down->data + w_down->nbytes == w_inject->data) {
+        gguf_tensor both = *w_down;
+        both.nbytes += w_inject->nbytes;
+        both.ne[1] += hc;
+        CUdeviceptr weights;
+        uint64_t off;
+        // Separate device bindings stay on the separate projections.
+        if (binding_find(g->sw, m, &both, &weights, &off)) {
+            if (!enc_mv(g, m, &both, g->hc_xn, g->hc_lo, hcd, lr + hc, 0, 1, hcd, lr + hc))
+                return false;
+            paired = true;
+            g->hc_mix_inject = g->hc_lo + (size_t)lr * sizeof(float);
+            if (g->hc_check) {
+                g->hc_pair_count++;
+                if (!g->hc_checked && !hc_check_pair(g, m, w_down, w_inject, hcd, lr, hc))
+                    return false;
+            }
+        }
+    }
+    if (!paired && !enc_mv(g, m, w_down, g->hc_xn, g->hc_lo, hcd, lr, 0, tn, hcd, lr))
+        return false;
     {
         float inv_hc = 1.0f / (float)hc;
         int n = lr;
@@ -8495,14 +8557,14 @@ static bool gpu_hc_mix(gpu_t *g, model_t *m, CUdeviceptr w_norm,
         KPARAMS_CHECK(k_hc_gate_mean, pm);
         if (!launch(g, g->sw->f_hc_gate_mean, (E + 255) / 256, tn, 1, 256, pm)) return false;
     }
-    if (w_inject &&
+    if (w_inject && !paired &&
         !enc_mv(g, m, w_inject, g->hc_xn, g->hc_inject, hcd, hc, 0, tn, hcd, hc)) return false;
     return true;
 }
 
 static bool gpu_hc_combine(gpu_t *g, model_t *m, CUdeviceptr block_out, int os, int tn) {
     int E = m->n_embd, hc = m->hc_count, hcd = hc * E;
-    void *pc[] = { &g->x_hc, &block_out, &g->hc_inject, &E, &hc, &hcd, &os };
+    void *pc[] = { &g->x_hc, &block_out, &g->hc_mix_inject, &E, &hc, &hcd, &os };
     KPARAMS_CHECK(k_hc_combine, pc);
     return launch(g, g->sw->f_hc_combine, (E + 255) / 256, tn, 1, 256, pc);
 }

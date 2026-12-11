@@ -106,6 +106,8 @@ test-batch-identity
 test-batch-identity.exe
 test-spec-identity
 test-spec-identity.exe
+test-qwen4-speed
+test-qwen4-speed.exe
 test-batch.exe
 test-prefix
 test-prefix.exe
