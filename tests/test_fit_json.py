@@ -12,6 +12,7 @@ three ways here:
 """
 import errno
 import json
+import math
 import os
 import pathlib
 import re
@@ -29,11 +30,11 @@ TOP = {"schema_version", "runner_version", "path", "model", "context", "estimate
        "refusal", "gates", "notes", "detail"}
 VERDICTS = {"fits", "fits_with_kv", "pages", "does_not_fit", "unknown", "will_not_load"}
 REFUSALS = {"no_model", "unreadable", "invalid_split", "missing_part", "inconsistent_part", "no_memory",
-            "loader_refuses", "no_geometry", "invalid_setting"}
+            "loader_refuses", "no_geometry", "invalid_setting", "mtp_partial_split"}
 NOTES = {"runs_on_cpu", "available_ram_unknown", "cpu_moe_partial", "sparse_hot_set", "row_gathered_excluded",
          "kv_ring_charged", "kv_ring_cannot_form", "kv_ring_possible", "kv_format_fallback", "kv_ring_always",
-         "qsa_kv_paged", "device_not_requested", "device_route_cpu_only", "device_unknown"}
-GATES = {"qwen4_unverified"}
+         "qsa_kv_paged", "device_not_requested", "device_route_cpu_only", "device_unknown", "mtp_kv_unmodelled"}
+GATES = {"qwen4_unverified", "mtp_partial_split"}
 KV = {"f16", "q8", "k8v4", "fp4", "f32", "f32_round_trip"}
 TEXT_KV = {"FITS": ("fits", "f16"), "FITS WITH --kv q8": ("fits_with_kv", "q8"),
            "FITS WITH --kv k8v4": ("fits_with_kv", "k8v4"), "FITS WITH --kv fp4": ("fits_with_kv", "fp4")}
@@ -173,6 +174,52 @@ def test_the_golden_on_the_tiny_fixture(runner_bin, fixture, tmp_path):
                   "device": None},
         "refusal": None, "gates": [], "notes": [], "detail": None,
     }, json.dumps(obj, indent=1)
+
+
+def test_external_mtp_fit_charges_only_companion_tensors_without_tensor_data(runner_bin, tmp_path):
+    trunk = tmp_path / "trunk.gguf"
+    head = tmp_path / "head.gguf"
+    for path, extra in ((trunk, []), (head, ["--mtp-layers", "1"])):
+        subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", *extra, str(path)],
+                       check=True, cwd=ROOT, stdout=subprocess.DEVNULL)
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from gguf_fixture import read_header
+    with trunk.open("rb") as f:
+        _, trunk_tensors, _ = read_header(f)
+    with head.open("rb") as f:
+        head_meta, head_tensors, end = read_header(f)
+    names = {t[0] for t in trunk_tensors}
+    extra = [(dims, ty) for name, dims, ty, _ in head_tensors if name not in names]
+    assert extra and len(extra) < len(head_tensors) and all(ty == 0 for _, ty in extra)
+    head_bytes = sum(math.prod(dims) * 4 for dims, _ in extra)  # F32 fixture, no duplicate tensors
+    # The companion's data need not even be downloaded for a fit check.
+    align = head_meta.get("general.alignment", 32)
+    with head.open("r+b") as f:
+        f.truncate((end + align - 1) // align * align)
+    args = ["--info", "fit", "-m", str(trunk), "--mtp-file", str(head), "--gpu", "off",
+            "--parallel", "4", "-c", "512", "-b", "64"]
+    budget = _budget(tmp_path, 512 << 20)
+    p, obj = _json(runner_bin, args, budget)
+    assert p.returncode == 0, (p.stderr, obj)
+    assert obj["model"]["nextn_blocks_declared"] == 1
+    assert obj["model"]["nextn_blocks_charged"] is True
+    assert obj["model"]["split_parts"] == 1
+    assert obj["estimate"]["weights_bytes"] == trunk.stat().st_size + head_bytes
+    # 2 trunk layers + 1 MTP layer, 2 KV heads of width 16, K and V, F16.
+    assert obj["estimate"]["kv_flat_bytes"]["f16"] == 4 * 512 * 3 * 2 * 16 * 2 * 2
+    assert obj["verdict"]["code"] == "fits" and obj["verdict"]["plan"] == "host"
+    assert obj["refusal"] is None and not obj["gates"]
+    text = _run(runner_bin, args, budget)
+    assert text.returncode == 0 and "1 NextN/MTP block charged" in text.stdout
+    _parity(text, obj)
+    # The ordinary loader must still demand the predictor's data section.
+    p = _run(runner_bin, ["-m", str(trunk), "--mtp-file", str(head), "--gpu", "off", "-p", "hi", "-n", "1"])
+    assert p.returncode != 0 and "--mtp-file: cannot open" in p.stderr
+    bad = args.copy()
+    bad[bad.index("--mtp-file") + 1] = str(trunk)
+    p, refused = _json(runner_bin, bad, budget)
+    assert p.returncode == 1 and refused["refusal"]["code"] == "loader_refuses"
+    assert "the companion must declare exactly one predictor block" in refused["refusal"]["message"]
 
 
 @pytest.mark.parametrize("available,ctx,slots", [

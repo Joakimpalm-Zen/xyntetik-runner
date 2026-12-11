@@ -1762,6 +1762,7 @@ static const char *fit_verdict_code(model_fit_verdict_code c) {
     case FIT_FITS:         return "fits";
     case FIT_FITS_WITH_KV: return "fits_with_kv";
     case FIT_PAGES:        return "pages";
+    case FIT_MTP_PARTIAL_SPLIT: return "will_not_load";
     case FIT_UNKNOWN:      break;
     }
     return "unknown";
@@ -1769,9 +1770,9 @@ static const char *fit_verdict_code(model_fit_verdict_code c) {
 
 // one plan's decision: the host RAM it needs against the host RAM available
 static void fit_json_decision(fj *w, model_fit_decision d) {
-    const bool sized = d.code != FIT_UNKNOWN && d.kv_format >= 0;
+    const bool sized = d.code != FIT_UNKNOWN && d.code != FIT_MTP_PARTIAL_SPLIT && d.kv_format >= 0;
     fj_str(w, "code", fit_verdict_code(d.code));
-    fj_str(w, "kv_format", sized ? fit_kv_code[d.kv_format] : NULL);
+    fj_str(w, "kv_format", d.kv_format >= 0 ? fit_kv_code[d.kv_format] : NULL);
     fj_u64_or_null(w, "required_host_bytes", sized, d.required_bytes);
     fj_u64_or_null(w, "available_host_bytes", d.budget_bytes > 0, d.budget_bytes);
     fj_i64_or_null(w, "spare_host_bytes", sized, fj_spare(d.budget_bytes, d.required_bytes));
@@ -1861,6 +1862,14 @@ static const char *fit_qsa_note(const model_fit *f, char *msg, size_t n) {
                           "scratch and other processes"
 #define FIT_NOTE_QWEN4 "Qwen4 inference on the device route is gated in this build; the CPU route (--gpu off) is checked against the publisher's reference"
 #define FIT_NOTE_QWEN4_GEOMETRY "Qwen4 inference is gated for this file: its geometry is not one checked against the publisher's reference"
+#define FIT_NOTE_MTP_F32 "the CUDA MTP plan for --kv f32 is not modelled; the split estimates are for other cache formats"
+
+static void fit_mtp_partial_reason(const model_fit *f, model_fit_decision d, char *msg, size_t n) {
+    snprintf(msg, n, "MTP on CUDA requires full offload, but --kv %s fits only %d of %d layers "
+             "on the GPU. Try fewer --parallel slots, a smaller -c, --gpu off, "
+             "or omit --mtp (or --mtp-file).",
+             fit_kv_code[d.kv_format], f->gpu_layers[d.kv_format], f->n_layer);
+}
 
 static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_ctx_want,
                             const model_params *mp) {
@@ -1902,13 +1911,24 @@ static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_
     const model_fit_decision host = model_fit_decide(f, false);
     const model_fit_decision dev = model_fit_decide(f, true);
     const model_fit_decision used = f->gpu ? dev : host;
-    const bool sized = used.code != FIT_UNKNOWN && used.kv_format >= 0;
+    const bool mtp_refused = used.code == FIT_MTP_PARTIAL_SPLIT;
+    const bool sized = used.code != FIT_UNKNOWN && !mtp_refused && used.kv_format >= 0;
+    char mtp_reason[240];
+    if (mtp_refused) fit_mtp_partial_reason(f, used, mtp_reason, sizeof mtp_reason);
     fj_obj(w, "verdict");
     fj_str(w, "code", fit_verdict_code(used.code));
     fj_str(w, "plan", f->gpu ? "device" : "host");
-    fj_str(w, "kv_format", sized ? fit_kv_code[used.kv_format] : NULL);
+    fj_str(w, "kv_format", used.kv_format >= 0 ? fit_kv_code[used.kv_format] : NULL);
     fj_i64_or_null(w, "spare_bytes", sized, fj_spare(used.budget_bytes, used.required_bytes));
     fj_end(w);
+    if (mtp_refused) {
+        fj_obj(w, "refusal");
+        fj_str(w, "code", "mtp_partial_split");
+        fj_str(w, "message", mtp_reason);
+        fj_null(w, "part");
+        fj_null(w, "part_count");
+        fj_end(w);
+    }
 
     fj_obj(w, "plans");
     fj_obj(w, "host");
@@ -1949,6 +1969,12 @@ static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_
     fj_end(w);
 
     fj_arr(w, "gates");
+    if (mtp_refused) {
+        fj_obj(w, NULL);
+        fj_str(w, "code", "mtp_partial_split");
+        fj_str(w, "message", mtp_reason);
+        fj_end(w);
+    }
     if (f->inference_gated) {
         fj_obj(w, NULL);
         fj_str(w, "code", "qwen4_unverified");
@@ -1960,6 +1986,7 @@ static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_
     fj_end_arr(w);
 
     fj_arr(w, "notes");
+    if (f->gpu && f->mtp && f->requested_kv < 0) fj_note(w, "mtp_kv_unmodelled", FIT_NOTE_MTP_F32);
     if (v->cpu_why && v->gpu_name) fj_note(w, "runs_on_cpu", v->cpu_why);
     if (!f->available) fj_note(w, "available_ram_unknown", "available RAM could not be read, so this is sizes only");
     if (f->gpu && f->sparse && mp->cpu_moe && mp->cpu_moe_layers != CPU_MOE_ALL)
@@ -2018,7 +2045,7 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     }
 
     model_fit f;
-    if (!model_fit_report(&g, n_ctx_want, mp->n_batch, mp->mtp, mp->gpu_mode, &f)) {
+    if (!model_fit_report(&g, n_ctx_want, mp->n_batch, mp->mtp, mp->mtp_path, mp->gpu_mode, &f)) {
         // the loader's plan refused the header: that is the answer (R6.68.29),
         // exit 1 as for any file the fit cannot clear for a load
         if (f.refused[0] && w) {
@@ -2038,6 +2065,8 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     // --parallel N: every slot pays its own KV cache (and device scratch),
     // the weights are shared, the same bill the server's load makes
     f.n_seq = n_seq > 1 ? n_seq : 1;
+    f.requested_kv = mp->kv_f32 ? -1 : mp->kv_fp4 ? FIT_KV_FP4 : mp->kv_split ? FIT_KV_K8V4
+                                  : mp->kv_q8 ? FIT_KV_Q8 : FIT_KV_F16;
     // A discrete GPU holds the leading layers, so RAM only has to hold the
     // rest: answering from RAM alone told an RTX 3070 box that an 8B model
     // it serves with 35 of 40 layers on the card would page every token.
@@ -2115,7 +2144,7 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
         };
         fit_json_report(w, &f, &v, n_ctx_want, mp);
         gguf_close(&g);
-        return 0;
+        return model_fit_decide(&f, f.gpu).code == FIT_MTP_PARTIAL_SPLIT ? 1 : 0;
     }
     char wb[32], h[32], kf[32], kq[32], av[32];
     const uint64_t slots = (uint64_t)f.n_seq;
@@ -2217,7 +2246,13 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     const char *fewer = f.n_seq > 1 ? ", fewer --parallel slots" : "";
     model_fit_decision decision = model_fit_decide(&f, f.gpu);
     printf("  verdict       %s", model_fit_verdict_text(decision));
-    if (f.gpu && f.available) {
+    if (decision.code == FIT_MTP_PARTIAL_SPLIT) {
+        char reason[240];
+        fit_mtp_partial_reason(&f, decision, reason, sizeof reason);
+        printf(" - %s\n", reason);
+    } else if (f.gpu && f.mtp && f.requested_kv < 0) {
+        printf(" - %s\n", FIT_NOTE_MTP_F32);
+    } else if (f.gpu && f.available) {
         if (decision.code == FIT_FITS || decision.code == FIT_FITS_WITH_KV) {
             char slack[32];
             fit_gib(slack, sizeof slack, decision.budget_bytes - decision.required_bytes);
@@ -2277,7 +2312,7 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
         printf("  note          %s\n", qn);
 
     gguf_close(&g);
-    return 0;
+    return decision.code == FIT_MTP_PARTIAL_SPLIT ? 1 : 0;
 }
 
 // --info recommend: the listed model files that fit this machine, by Dojo's rule

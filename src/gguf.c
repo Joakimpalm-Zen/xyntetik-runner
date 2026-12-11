@@ -867,6 +867,30 @@ bool gguf_attach(gguf_file *g, gguf_file *extra) {
     return true;
 }
 
+bool gguf_attach_header(gguf_file *g, gguf_file *extra) {
+    if (!g || !extra || g == extra || !g->header_only || !extra->header_only) return false;
+    uint64_t keep = 0, total = g->mapped_size;
+    for (uint64_t i = 0; i < extra->n_tensors; i++) {
+        const gguf_tensor *t = &extra->tensors[i];
+        if (gguf_find_tensor(g, t->name)) continue;
+        if (!checked_u64_add(total, t->nbytes, &total)) return false;
+        keep++;
+    }
+    if (g->n_tensors > SIZE_MAX / sizeof(gguf_tensor) ||
+        keep > SIZE_MAX / sizeof(gguf_tensor) - g->n_tensors) return false;
+    if (keep) {
+        gguf_tensor *merged = realloc(g->tensors, (size_t)(g->n_tensors + keep) * sizeof(*merged));
+        if (!merged) return false;
+        g->tensors = merged;
+        for (uint64_t i = 0; i < extra->n_tensors; i++)
+            if (!gguf_find_tensor(g, extra->tensors[i].name))
+                g->tensors[g->n_tensors++] = extra->tensors[i];
+    }
+    g->mapped_size = total;
+    gguf_close(extra);
+    return true;
+}
+
 void gguf_close(gguf_file *g) {
     for (uint64_t i = 0; g->kv && i < g->n_kv; i++) {
         gguf_kv *kv = &g->kv[i];

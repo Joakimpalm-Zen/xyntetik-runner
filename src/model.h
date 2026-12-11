@@ -1863,6 +1863,7 @@ typedef struct {
     // only when `mtp` (--mtp) would bind them
     int      n_mtp;
     bool     mtp;
+    bool     mtp_external;       // companion descriptors attached to the fit header
     bool     inference_gated;    // Qwen4 held by a switch: the estimate stands (an unchecked geometry, or a possible device route)
     bool     inference_gated_geometry;   // ... because the file's geometry is not a checked one
     // a GPU load with no placement named keeps the expert banks and their
@@ -1882,6 +1883,7 @@ typedef struct {
     // the kv_* totals above are for ONE slot, the split and the verdict
     // charge n_seq of them.
     int      n_seq;
+    int      requested_kv;       // FIT_KV_* for MTP admission, -1 for unmodelled f32
     // Discrete GPU (model_fit_gpu). With gpu set, the verdict compares RAM
     // against what stays on the HOST once the leading layers that fit the
     // device budget are offloaded, which is how a CUDA load splits. Per KV
@@ -1932,7 +1934,7 @@ typedef struct {
 enum { FIT_KV_F16 = 0, FIT_KV_Q8, FIT_KV_K8V4, FIT_KV_FP4 };
 
 typedef enum {
-    FIT_UNKNOWN, FIT_FITS, FIT_FITS_WITH_KV, FIT_PAGES,
+    FIT_UNKNOWN, FIT_FITS, FIT_FITS_WITH_KV, FIT_PAGES, FIT_MTP_PARTIAL_SPLIT,
 } model_fit_verdict_code;
 
 typedef struct {
@@ -1955,8 +1957,10 @@ gpu_layer_charge model_cuda_layer_charge(gguf_file *g, int layer, bool host_expe
 
 // R22.11: the checked Qwen4 geometry a text export's structure equals, or NULL
 const char *qwen4_checked_geometry(const model_t *m);
+// An external MTP companion is attached to g's header by this call. Keep
+// the same header handle for subsequent model_fit_gpu calls using the report.
 bool        model_fit_report(gguf_file *g, int n_ctx_want, int n_batch_want,
-                             bool mtp, int gpu_mode, model_fit *out);
+                             bool mtp, const char *mtp_path, int gpu_mode, model_fit *out);
 // RUNNER_DEBUG_VRAM: the fit's geometry line, the shape of a load's own
 void        model_fit_print_geometry(gguf_file *g, const model_fit *f);
 model_fit_decision model_fit_decide(const model_fit *f, bool device);

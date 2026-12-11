@@ -51,7 +51,7 @@ typedef struct {
     size_t     *map_sizes;
     size_t     *map_data_offsets; // per-part tensor data offset; NULL for single file
     uint32_t    n_maps;
-    uint64_t    mapped_size; // sum of every mapped part
+    uint64_t    mapped_size; // mapped bytes, or estimated bytes for header-only handles
     uint32_t    version;
     uint64_t    n_tensors, n_kv;
     gguf_kv    *kv;
@@ -131,5 +131,9 @@ bool         gguf_set_name(const char *path, char *first, size_t cap, uint32_t *
 // NextN/MTP head of a trunk exported without one). Returns false with
 // `extra` still open on allocation failure.
 bool         gguf_attach(gguf_file *g, gguf_file *extra);
+// The header-only equivalent: retain g's metadata, copy only new tensor
+// descriptors, and charge their declared bytes (not duplicated weights).
+// No tensor data is mapped; extra is closed on success.
+bool         gguf_attach_header(gguf_file *g, gguf_file *extra);
 
 #endif // RUNNER_GGUF_H
