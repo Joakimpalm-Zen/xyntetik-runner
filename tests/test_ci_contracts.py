@@ -1749,6 +1749,83 @@ class PmathOneCopyContract(unittest.TestCase):
             )
 
 
+@needs_make
+class GateShellKeepsGoing(unittest.TestCase):
+    """R6.161.6: a gate target built as one chained recipe ran nothing after its first red line, even
+    under `make -k`. Through scripts/gate-shell.sh, make -k runs every gate after a failure and the
+    target still fails, naming each failed gate; a plain make still stops at the first one."""
+
+    RECIPE = (
+        "SHELL := {shell}\n"
+        "export GATE_FAILURES := {failures}\n"
+        "gates:\n"
+        "\t@: > \"$$GATE_FAILURES\"\n"
+        "\techo first >> {ran}\n"
+        "\techo second >> {ran}; exit 3\n"
+        "\techo third >> {ran}\n"
+        "\t@sh {summary} \"$$GATE_FAILURES\" gates\n"
+    )
+
+    def run_make(self, extra):
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            ran = td / "ran.txt"
+            mk = td / "gates.mk"
+            mk.write_text(self.RECIPE.format(shell=ROOT / "scripts/gate-shell.sh", failures=td / "failures",
+                                             ran=ran, summary=ROOT / "scripts/gate-summary.sh"))
+            # a nested make takes only the flags this test gives it, never the calling make's (R6.161.8)
+            p = subprocess.run(["make", "-f", str(mk), *extra, "gates"], cwd=td, env=nested_make_env(),
+                               capture_output=True, text=True)
+            return p, (ran.read_text().split() if ran.exists() else [])
+
+    def test_make_k_runs_every_gate_after_a_failure_and_still_fails(self):
+        p, ran = self.run_make(["-k"])
+        self.assertEqual(ran, ["first", "second", "third"], p.stdout + p.stderr)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("gate summary: 1 gate(s) failed in gates under make -k:", p.stdout)
+        self.assertIn("FAILED (exit 3): echo second", p.stdout)
+
+    def test_a_plain_make_still_stops_at_the_first_failure(self):
+        p, ran = self.run_make([])
+        self.assertEqual(ran, ["first", "second"], p.stdout + p.stderr)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertNotIn("gate summary", p.stdout)
+
+    # MAKEFLAGS as GNU make spells it (3.81 is macOS's, 4.4 Linux's and MSYS2's), at the top level and
+    # in a sub-make started with --no-print-directory, and whether it holds -k. A `k` in an option's
+    # argument (an include directory, -I/some/kit) is not -k.
+    KEEP_GOING = [
+        ("k", True), (" --no-print-directory -k", True), ("k --no-print-directory", True),      # 3.81, 4.4
+        ("kI /some/kit", True), (" --no-print-directory -kI /some/kit", True),                 # 3.81
+        ("k -I/some/kit --no-print-directory", True), ("ks -j2 --jobserver-auth=fifo:/tmp/x", True),
+        ("sk --jobserver-fds=3,4 -j", True),
+        ("I /some/kit", False), (" --no-print-directory -I /some/kit", False),                 # 3.81
+        ("I /some/kit -i", False), ("sI kit", False), ("I kit", False),
+        (" -I/some/kit", False), (" -Ikit --no-print-directory", False), ("s -Ikit", False),   # 4.4
+        ("i -I/some/kit", False), ("", False), ("n", False), ("ks -S", False),
+        ("-- KIT=1", False), ("k -- KIT=1", True),
+    ]
+
+    def test_only_the_option_clusters_say_keep_going(self):
+        """Oracle's case: a word of MAKEFLAGS that is an option's argument (`-I/some/kit`) is not -k.
+        A plain make started with one would have recorded a failing gate and run on."""
+        with tempfile.TemporaryDirectory() as tmp:
+            failures = pathlib.Path(tmp) / "failures"
+            for flags, keep in self.KEEP_GOING:
+                failures.write_text("")
+                env = dict(os.environ, MAKEFLAGS=flags, GATE_FAILURES=str(failures))
+                p = subprocess.run(["sh", str(ROOT / "scripts/gate-shell.sh"), "-c", "exit 3"], env=env,
+                                   capture_output=True, text=True)
+                self.assertEqual((p.returncode, bool(failures.read_text())), (0, True) if keep else (3, False),
+                                 f"MAKEFLAGS={flags!r}: keep-going is {keep}")
+
+    def test_the_chained_gate_targets_use_the_gate_shell(self):
+        make = (ROOT / "Makefile").read_text(encoding="utf-8")
+        for target in ("test-gates-core-run", "test-gates-batch-run", "test-gates", "test-metal", "test"):
+            self.assertIn("%s: SHELL := $(GATE_SHELL)" % target, make)
+            self.assertIn('sh scripts/gate-summary.sh "$$GATE_FAILURES" %s' % target.replace("-run", ""), make)
+
+
 class RootBinariesRelinkOnAConfigurationSwitch(unittest.TestCase):
     """R6.161.7: every test binary a rule compiles and links into the repository root (`$(CC) ... -o $@`)
     is in ROOT_TEST_BINS, the list that depends on the configuration stamp. One left out keeps a binary
