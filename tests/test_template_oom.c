@@ -190,7 +190,9 @@ static void test_a_failed_allocation_is_reported_or_changes_nothing(void) {
     assert(bad == 0);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     test_render_never_formats_a_failed_buffer();
     test_a_failed_allocation_is_reported_or_changes_nothing();
     fail_at = -1;

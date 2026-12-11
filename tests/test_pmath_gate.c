@@ -667,7 +667,9 @@ static void run_powf(int all, int nthreads, int skip_nan) {
     }
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     int all = 0, nthreads = 1, skip_nan = 0;
     const char *only = NULL;
     for (int i = 1; i < argc; i++) {

@@ -209,7 +209,9 @@ static void outlive_the_last_deadline(int n) {
     ck(1, msg);   // reached only if the old watchdog did not exit the process
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc > 1) g_model = argv[1];
     if (argc > 2) g_port = atoi(argv[2]);
     char bound[16];

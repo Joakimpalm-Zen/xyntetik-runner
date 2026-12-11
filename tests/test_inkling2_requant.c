@@ -15,7 +15,9 @@ static float ue4m3(unsigned x) {
     return e ? ldexpf(1.0f + (float)m / 8.0f, (int)e - 7) : ldexpf((float)m, -9);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc < 2) { fprintf(stderr, "usage: %s TINY.gguf\n", argv[0]); return 2; }
     f16_init();
     ink2_shape s;

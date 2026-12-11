@@ -5015,7 +5015,9 @@ static void test_jv_int_and_float_range_helpers(void) {
     jv_free(r);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     test_schema_sibling_constraints_are_not_dropped();
     test_strict_bounded_numbers();
     test_json_rejects_unpaired_utf16_surrogates();

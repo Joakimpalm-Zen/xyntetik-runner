@@ -158,16 +158,65 @@ host straight away, so the CUDA gate runs in parallel with the macOS gates
   a rebuild of the pin commit, whose sha256 must be the gate's, and the record names
   the commit a later script came from.
 
+## The real files the gates need
+
+A test run never goes to the network: a gate whose real file is missing skips with a
+"not present" line, and under `RUNNER_RELEASE_GATE=1` that skip FAILS (an environment
+gap is never listed). Each release host holds these files before its gates, fetched
+with Runner's own download (`--pull` verifies each file against the Hub's LFS sha256
+and prints it; check it against this table). `--pull` fetches the repository's current
+revision: the revision below is the one each sha256 was read at, and a file whose
+sha256 differs is not the gate's file.
+
+| File (in `models/`) | Repository @ revision | sha256 | Bytes | Needed by | Fetch |
+|---|---|---|---|---|---|
+| `SmolLM2-135M-Instruct-Q8_0.gguf` | `bartowski/SmolLM2-135M-Instruct-GGUF` @ `09816acd5d99df7be770d85ea30822623dab342c` | `5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83` | 144,811,360 | root pytest (five tests), `test-metal-kv-q8` and `-fp4`, the Metal tolerance gates (macOS step 6) | `runner --pull bartowski/SmolLM2-135M-Instruct-GGUF:Q8_0 --json` |
+| `gemma-4-E4B_q4_0-it.gguf` | `google/gemma-4-E4B-it-qat-q4_0-gguf` @ `4b4a2c1d584be7264f87aac328a1bc739ce81b6c` | `676c35070db6dbe52f93e9c864ee0fba4eddea94b9c875d9cb10daff453fbaee` | 5,154,941,280 | the compat matrix (macOS step 3) | `runner --pull google/gemma-4-E4B-it-qat-q4_0-gguf:q4_0 --json` |
+| `Qwen3-0.6B-Q8_0.gguf` (the CUDA gate's `GATE_MODEL`) | `Qwen/Qwen3-0.6B-GGUF` @ `23749fefcc72300e3a2ad315e1317431b06b590a` | `9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031` | 639,446,688 | `scripts/cuda-gate.sh`'s cpu-cuda step (CUDA hosts) | `runner --pull Qwen/Qwen3-0.6B-GGUF:Q8_0 --json` |
+| `SmolLM2-360M-Instruct-IQ3_XS.gguf` | `bartowski/SmolLM2-360M-Instruct-GGUF` @ `7be6f65f1db715fe5dc5a4634c0d459b4eed42ec` | `c8182ac657e26aa2d7d2ab93fad4f38c7c28c5436e9c69cfdf8dbe1a902ef2c0` | 218,674,080 | `test-metal-kquant` (the Metal quant parity on a real file; it prints and asserts the file's tensor types: F32, IQ3_S, IQ4_NL, Q8_0) | `runner --pull bartowski/SmolLM2-360M-Instruct-GGUF:IQ3_XS --json` |
+
+`--pull` puts a file in Runner's cache and prints its path; link it into `models/` as a
+hard link (`ln <path> models/<file>`), as the compat step asks.
+
+Where each quantized type's Metal parity runs, since the real-file check moved to that
+one published file (R6.152.4; the three files it named before had no recorded origin and
+covered Q2_K, IQ3_S and IQ1_M on real checkpoints):
+
+| Type | Metal parity against the CPU |
+|---|---|
+| IQ3_S | the real file above (`test-metal-kquant`), and generated blocks (`test-metal-kquants`) |
+| IQ4_NL | the real file above |
+| Q8_0 | the real file above, and generated blocks |
+| Q2_K | generated blocks only (`test-metal-kquants`) |
+| IQ1_M | generated blocks only (`test-metal-kquants`) |
+
 ## 3. macOS gates (worker), in this order, one at a time
 
 Run them on Apple Silicon, in the release worktree, with a Python that has pytest (a
 project venv, not the system python3).
 
-1. **make test**, under a swap guard:
+1. **make test**, under a swap guard and the release gate:
 
    ```sh
-   make STRICT=1 test PYTHON=<venv>/bin/python
+   set -o pipefail   # the pipeline's status is make's, not tee's
+   RUNNER_RELEASE_GATE=1 make STRICT=1 test PYTHON=<venv>/bin/python 2>&1 | tee ../gates-macos.log
+   echo "make exit status: $?"
+   python3 scripts/release_gate_skips.py --c-log ../gates-macos.log
    ```
+
+   Both must exit 0: make's status is the first line's (without `pipefail` it was
+   tee's, 0 whatever make did), and the C check fails a log that shows a failed
+   step (make's `***` line, a pytest failure or error, a step's nonzero exit).
+
+   Under `RUNNER_RELEASE_GATE=1` a root pytest skip is a failure unless
+   `tests/release-gate-skips.txt` lists it for this platform (`darwin:metal`) with
+   its reason (a file skipped while it is collected and a deselected test count
+   too), and an entry for this platform that matches nothing it collected fails.
+   The second line holds the C gates' skip lines to the same list. Quote both
+   summaries (passed, skipped-listed, skipped-unlisted) in the gate record. A
+   skip that is not this platform's or by design is never listed: the host gets
+   what the case needs (a package, a tool, a build, a fixture), or the case is
+   fixed.
 
    The [compiler-warning rule](../AGENTS.md#3-gates-and-evidence) covers
    every test binary built here, including specialized compile recipes.
@@ -321,8 +370,21 @@ python scripts/release-cuda-gate.py --binary ./runner \
     MTP check was red from 2026-11-04 to 2026-11-10, through 1.14.0 and 1.15.0, and no
     release gate ran it (R3.56).
   - 1.16.0: 23 of 23 steps, about 14 minutes on the lab's CUDA MIG slice.
-- Run `make test-gates-core` with CUDA visible on the same host and pin. Record
-  its result alongside the named device targets from `scripts/cuda-gate.sh`.
+- Run `make test-gates-core` and root pytest with CUDA visible on the same host and
+  pin, under the release gate, and record them alongside the named device targets
+  from `scripts/cuda-gate.sh`. Both CUDA release platforms (`linux:cuda`,
+  `win32:cuda`) run this, with the same rules as the macOS step:
+
+  ```sh
+  set -o pipefail   # the pipeline's status is make's, not tee's
+  RUNNER_RELEASE_GATE=1 make test-gates-core test-python 2>&1 | tee ../gates-cuda.log
+  echo "make exit status: $?"
+  python3 scripts/release_gate_skips.py --c-log ../gates-cuda.log
+  ```
+
+  Both must exit 0, as on macOS. On Windows, run the check with the Windows Python
+  (`sys.platform` `win32`), not MSYS2's or Cygwin's: the gate refuses an OS it does
+  not know.
 - **`tools/release-make` first on PATH:** every make a gate step runs gets the release
   recipe's CFLAGS on its command line.
   - Without it a step relinks a different runner. A CFLAGS from the environment is

@@ -82,7 +82,9 @@ static void check_fp_state(void) {
 }
 #endif
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
 #ifdef FP_FLUSH_BITS
     check_fp_state();
 #endif

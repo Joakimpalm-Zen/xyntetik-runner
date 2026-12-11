@@ -83,7 +83,9 @@ static sampler setting(int k, uint64_t seed) {
     return s;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     float *base = malloc(sizeof(float) * 200058), *x = malloc(sizeof(float) * 200058);
     if (!base || !x) return 2;
     // 1. the overflow case must not sort the whole vocabulary

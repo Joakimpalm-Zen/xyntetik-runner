@@ -83,7 +83,9 @@ static bool r4_moments_set(model_t *m, const char *path) {
     return ok;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *base = argc > 1 ? argv[1] : "test.gguf";
     const char *adapter = argc > 2 ? argv[2] : "test-lora.full.gguf";
     // "stiff" (R8.9.6): a fixture whose loss the f16 KV staircase makes

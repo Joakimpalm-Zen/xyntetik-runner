@@ -24,7 +24,9 @@ __attribute__((noinline)) static void run_plain(void) {
     for (int i = 0; i < N; i++) naive[i] = 1.0f / (1.0f + expf(-xs[i]));
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     for (int i = 0; i < N; i++) xs[i] = -300.0f + 0.25f * (float)i;
     xs[0] = -269.7f; xs[1] = -166.3f; xs[2] = -89.0f; xs[3] = -88.5f;
     run_helpers();

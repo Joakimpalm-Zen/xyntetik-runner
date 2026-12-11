@@ -53,7 +53,9 @@ static void sweep(const char *name, f1 pf, f1 lf, float lo, float hi, int64_t ma
 }
 static int same(float a, float b) { return (isnan(a) && isnan(b)) || (a == b && signbit(a) == signbit(b)); }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     // IEEE binary32 anchors for the oracle itself, including a distance
     // larger than a 32-bit long can hold (Windows uses LLP64).
     CHECK(ulp_diff(1.0f, nextafterf(1.0f, INFINITY)) == 1, "adjacent positive floats differ by one ulp");

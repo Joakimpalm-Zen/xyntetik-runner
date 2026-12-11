@@ -269,7 +269,9 @@ out:
 }
 #endif
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     test_plan();
     if (g_fail) return 1;   // the plan is arithmetic: a failure there is never the machine's
 #ifndef _WIN32

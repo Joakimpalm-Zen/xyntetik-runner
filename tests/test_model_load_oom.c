@@ -347,7 +347,9 @@ static void dry_flag_refuses_a_load(const char *path, const model_params *p) {
     model_free(&m);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc < 2) {
         fprintf(stderr, "usage: test-model-load-oom FIXTURE.gguf...\n");
         return 2;

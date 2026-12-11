@@ -62,7 +62,9 @@ static void brute(int m, int n, const double *p, const uint64_t *g, double *win)
     }
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     // SipHash-2-4 reference vectors, key 00 01 .. 0f
     uint64_t k[2] = { 0x0706050403020100ULL, 0x0f0e0d0c0b0a0908ULL };
     uint8_t msg[16];

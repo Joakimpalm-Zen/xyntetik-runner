@@ -124,15 +124,22 @@ def test_cuda_runtime_absence_is_loud(runner_bin, tmp_path):
         check=True).stdout)
     if (caps.get("gpu") or {}).get("backend") == "metal":
         pytest.skip("CUDA-only diagnostic")
+    env = None
     if caps.get("gpu") is not None:
-        pytest.skip("CUDA runtime is available")
+        # a CUDA host runs the case with its device hidden (an invalid ordinal,
+        # the second way below); it used to skip here, and the hosts without a
+        # driver are not release platforms, so no release platform ran it
+        env = {**os.environ, "CUDA_VISIBLE_DEVICES": "-1"}
+        hidden = json.loads(subprocess.run([runner_bin, "--caps"], cwd=ROOT, stdout=subprocess.PIPE,
+                                           check=True, env=env).stdout)
+        assert hidden.get("gpu") is None, f"CUDA_VISIBLE_DEVICES=-1 left a device: {hidden.get('gpu')}"
 
     model = tmp_path / "dense.gguf"
     subprocess.run(
         [sys.executable, ROOT / "scripts/make-test-model.py", str(model)],
         check=True, cwd=ROOT, stdout=subprocess.DEVNULL)
-    cpu = _run(runner_bin, model, "off")
-    auto = _run(runner_bin, model, "auto")
+    cpu = _run(runner_bin, model, "off", env=env)
+    auto = _run(runner_bin, model, "auto", env=env)
     assert cpu.returncode == 0, cpu.stderr.decode(errors="replace")
     assert auto.returncode == 0, auto.stderr.decode(errors="replace")
     assert cpu.stdout == auto.stdout

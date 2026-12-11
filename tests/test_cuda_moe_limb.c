@@ -175,9 +175,10 @@ static long widths_check(model_t *m, int l, int proj, int e, int route, const fl
     return diff;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc < 2) { fprintf(stderr, "usage: %s MODEL.gguf [all|0,15,29]\n", argv[0]); return 2; }
-    setvbuf(stdout, NULL, _IOLBF, 0);
 #ifndef RUNNER_GPU_CUDA
     // the route and its test hook are CUDA's; a Metal build's device would
     // take the file and refuse every call

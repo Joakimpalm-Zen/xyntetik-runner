@@ -14,7 +14,9 @@ static int fail(const char *what) {
     return 1;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     uint8_t pk[MLDSA44_PUBLICKEYBYTES], sk[MLDSA44_SECRETKEYBYTES], sig[MLDSA44_BYTES];
 
     // ACVP keyGen: seed -> (pk, sk), byte for byte

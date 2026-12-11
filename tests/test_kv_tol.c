@@ -258,16 +258,24 @@ static void window_tokens(const int32_t *base, int n_text, int w, int32_t *out) 
         out[i] = shift ? base[1 + ((i - 1 + shift) % per)] : base[i];
 }
 
+// A configuration that could not run as asked on this host is a skip (the
+// asked/got check below); one that loaded and then failed is a FAILURE. Until
+// R6.152.8 both read "skipped" in the checks below, so a load or forward that
+// failed passed the gate (named in R6.156's read).
+static bool config_failed(config *c, model_t *m, const char *what) {
+    fprintf(stderr, "FAIL: %s: %s\n", c->name, what);
+    g_fail = 1;
+    if (m) model_free(m);
+    return false;
+}
+
 // One window (win) of a configuration: its STEPS rows land at win * STEPS.
 static bool run_config(config *c, const char *path, const int32_t *toks,
                        int n_tok, int n_vocab, int win) {
     model_t m;
     memset(&m, 0, sizeof(m));
     model_params p = params_for(c, n_tok + 8);
-    if (!model_load(&m, path, &p)) {
-        fprintf(stderr, "  %-12s load failed\n", c->name);
-        return false;
-    }
+    if (!model_load(&m, path, &p)) return config_failed(c, NULL, "the load failed");
     // Did we get the configuration we asked for? q8 silently falls back to
     // f16 when head_dim is not block-aligned or the backend lacks kernels,
     // and asking for a GPU on a CPU-only build is not an error either.
@@ -316,7 +324,7 @@ static bool run_config(config *c, const char *path, const int32_t *toks,
         c->logits = malloc(sizeof(float) * (size_t)g_npos * (size_t)n_vocab);
         c->top1   = malloc(sizeof(int32_t) * (size_t)g_npos);
     }
-    if (!c->logits || !c->top1) { model_free(&m); return false; }
+    if (!c->logits || !c->top1) return config_failed(c, &m, "out of memory for its logits");
     float   *wl  = c->logits + (size_t)win * STEPS * (size_t)n_vocab;   // this window's rows
     int32_t *wt1 = c->top1 + (size_t)win * STEPS;
 
@@ -329,16 +337,16 @@ static bool run_config(config *c, const char *path, const int32_t *toks,
     for (int off = 0; off < prefill; off += c->n_batch) {
         int n = prefill - off < c->n_batch ? prefill - off : c->n_batch;
         lg = model_forward_batch(&m, toks + off, n, off, off + n == prefill);
-        if (off + n == prefill && !lg) { model_free(&m); return false; }
+        if (off + n == prefill && !lg) return config_failed(c, &m, "the prefill returned no logits");
     }
-    if (!lg) { model_free(&m); return false; }
+    if (!lg) return config_failed(c, &m, "the prefill returned no logits");
     memcpy(wl, lg, sizeof(float) * (size_t)n_vocab);
     wt1[0] = (int32_t)argmax(lg, n_vocab);
 
     for (int s = 1; s < STEPS; s++) {
         // feed the REAL token at prefill+s-1, not our own argmax
         lg = model_forward(&m, toks[prefill + s - 1], prefill + s - 1);
-        if (!lg) { model_free(&m); return false; }
+        if (!lg) return config_failed(c, &m, "a decode step returned no logits");
         memcpy(wl + (size_t)s * n_vocab, lg,
                sizeof(float) * (size_t)n_vocab);
         wt1[s] = (int32_t)argmax(lg, n_vocab);
@@ -440,7 +448,9 @@ static void top1_stats(const config *a, const config *b, int n_vocab,
     top1_stats_n(a, b, n_vocab, g_npos, n_diff, worst_frac);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     // [MODEL] [VRAM_PCT], and --windows N anywhere (WINDOWS above)
     const char *arg[2] = { NULL, NULL };
     int n_arg = 0;

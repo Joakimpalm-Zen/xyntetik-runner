@@ -94,7 +94,9 @@ static int *ids_load(const char *path, int *n) {
     return v;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const int real = argc == 8 && !strcmp(argv[1], "real"), gg = argc == 6 && !strcmp(argv[1], "gguf");
     if (!real && !gg) {
         fprintf(stderr, "usage: %s real CKPT.safetensors MAP SHAPES IDS OUT N\n       %s gguf FILE.gguf IDS OUT N\n", argv[0], argv[0]);

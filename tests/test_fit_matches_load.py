@@ -335,7 +335,9 @@ def test_the_fit_predicts_the_load(runner_bin, name):
     assert (ROOT / name).exists(), f"{name} is a declared fixture and is missing: make test-python builds it"
     ctx = 256
     rc, fit = _fit(runner_bin, name, ctx)
-    assert rc == 0 and fit is not None, f"the fit gives no geometry line for the declared fixture {name}"
+    # a declared fixture is a model the load takes, so the fit owes it an answer: an assertion, not a skip
+    # (R6.152.2: this read as a skip, on 9 to 22 files a platform, none of them models)
+    assert rc == 0 and fit is not None, f"the fit gives no geometry line for the declared fixture {name} (exit {rc})"
     per_tok = dict(zip(FORMATS, (int(fit.group(i)) for i in range(3, 7))))
     checked = 0
     for kv in FORMATS:

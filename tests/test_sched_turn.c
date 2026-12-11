@@ -82,7 +82,9 @@ static int test_ts_in_deadlines(void) {
     return 0;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     if (test_ts_in_deadlines()) return 1;
     if (pthread_mutex_init(&SCH.dev_mu, NULL) != 0) return 77;
     if (pthread_cond_init(&SCH.dev_cv, NULL) != 0) return 77;

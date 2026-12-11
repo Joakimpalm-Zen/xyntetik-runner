@@ -69,7 +69,9 @@ static float *copy_logits(const float *src, int n) {
     return dst;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc > 1) g_path = argv[1];
     g_gpu_off = getenv("RUNNER_TEST_GPU_OFF") != NULL;
     f16_init();

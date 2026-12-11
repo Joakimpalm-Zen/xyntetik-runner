@@ -274,7 +274,9 @@ static void test_misaligned_tensor_offset_refused(void) {
     printf("ok: a tensor offset that breaks the alignment is refused\n");
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     test_getter_validation();
     test_u32_idx_getter();
     test_duplicate_keys_rejected();

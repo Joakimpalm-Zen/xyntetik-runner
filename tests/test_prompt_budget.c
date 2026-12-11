@@ -261,7 +261,9 @@ static void test_messages_big_tool_declaration(void) {
     free(body);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     test_chat_big_tool_declaration();
     test_chat_replayed_reasoning();
     test_qwen3_replayed_reasoning_is_not_replaced_by_empty_thought();

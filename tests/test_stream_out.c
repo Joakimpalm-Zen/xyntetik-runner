@@ -261,7 +261,9 @@ static void test_a_full_socket_does_not_wait_out_the_write_timeout(void) {
     sock_close(r);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     sock_init();
     test_a_stalled_peer_never_blocks_and_stops_at_the_cap();
     test_the_cap_is_exact();

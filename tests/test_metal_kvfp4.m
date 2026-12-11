@@ -98,7 +98,9 @@ static int run_store(id<MTLDevice> dev, id<MTLComputePipelineState> pso, id<MTLC
     return bad;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) { printf("metal kv store: skipped (no Metal device)\n"); return 0; }

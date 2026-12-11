@@ -452,7 +452,9 @@ static void run_rel_branch_probe(model_t *m, double plain_loss) {
     set_ctrl(NULL);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     plat_setenv("INK2_PAR_MIN", "1");
     const char *mpath = argc > 1 ? argv[1] : "test-inkling2-train.gguf";
 

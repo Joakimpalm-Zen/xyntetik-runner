@@ -24,7 +24,9 @@ static void ck(int cond, const char *what) {
     else        printf("ok: %s\n", what);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *path = argc > 1 ? argv[1] : "test.gguf";
 
     size_t size = 0;

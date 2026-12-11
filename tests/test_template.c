@@ -3994,7 +3994,9 @@ static void test_the_generation_prompt_is_a_suffix_or_the_family_is_listed(void)
     }
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     test_the_generation_prompt_is_a_suffix_or_the_family_is_listed();
     test_the_control_token_split_is_for_unconstrained_chat_alone();
     test_detect_qwen3_coder();

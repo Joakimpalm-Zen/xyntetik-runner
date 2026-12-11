@@ -34,7 +34,9 @@ static int drive(size_t total, double rate, char *first, size_t cap, double *end
     return lines;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     char first[192];
     // 1. A warm load says nothing: 8 GB at 10 GB/s is under the quiet time.
     assert(drive(8 * GB, 10e9, first, sizeof first, NULL) == 0);

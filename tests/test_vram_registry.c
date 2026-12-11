@@ -1105,7 +1105,9 @@ static void test_the_seam_keeps_a_real_devices_ledger(void) {
     printf("ok: the VRAM seam claims in the real device's ledger, where it has one\n");
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     test_the_seam_keeps_a_real_devices_ledger();
     test_torn_ledger_keeps_live_rows();
 #ifndef _WIN32

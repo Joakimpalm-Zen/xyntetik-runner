@@ -189,7 +189,9 @@ static bool device_table_is(const model_t *m, const float *want, int half) {
     return ok;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc > 1) g_path = argv[1];
     env_unset("RUNNER_TEST_ROPE_GRAPH_STALE");
     env_unset("RUNNER_CUDA_GRAPH_OFF");

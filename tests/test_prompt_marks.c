@@ -154,7 +154,9 @@ static bool templates_mark_their_own_control_spellings(void) {
     return ok;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *path = argc > 1 ? argv[1] : "test.gguf";
     gguf_file g;
     tokenizer t;

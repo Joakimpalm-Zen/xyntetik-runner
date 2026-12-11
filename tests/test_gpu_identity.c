@@ -477,7 +477,9 @@ static int kv_straddle_stage(const char *path, const int32_t *toks, int n_tok, i
     return fail;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     (void)gpu_dev_limit(GPU_DEV_FRAC);   // a bad GPU_ID_LIMIT stops before any run
     if (argc > 1 && strcmp(argv[1], "--self-test") == 0) return self_test();
     const char *path = argc > 1 ? argv[1] : "test.gguf";

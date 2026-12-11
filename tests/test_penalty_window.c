@@ -26,7 +26,9 @@ static void ck(int cond, const char *what) {
 
 static int sink(void *ud, const char *bytes, int n) { (void)ud; (void)bytes; (void)n; return 0; }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *path = argc > 1 ? argv[1] : "test.gguf";
     model_params p; memset(&p, 0, sizeof p);
     p.gpu_mode = GPU_OFF; p.n_threads = 1; p.n_ctx = 64; p.n_batch = 4;

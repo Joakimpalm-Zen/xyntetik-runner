@@ -633,7 +633,9 @@ static void test_warm_second_thread(void) {
     printf("warm second thread: a cached promotion from another thread is refused\n");
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     test_stack();
     test_kept_limit();
     test_huge_bounds();

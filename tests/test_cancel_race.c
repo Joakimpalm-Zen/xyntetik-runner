@@ -124,7 +124,9 @@ static bool generating(void) {
     jv_free(v); free(r); return yes;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc > 1) model = argv[1];
     if (argc > 2) port = atoi(argv[2]);
     env_set("RUNNER_TEST_STEP_DELAY_MS", "5");

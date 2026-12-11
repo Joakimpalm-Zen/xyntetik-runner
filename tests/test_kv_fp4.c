@@ -18,7 +18,9 @@ static int fails;
 static uint32_t st = 0x2545F491u;
 static float rnd(void) { st ^= st << 13; st ^= st >> 17; st ^= st << 5; return (float)(int32_t)st / 2147483648.0f; }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     // 1. the scale encoder is a true ceiling: value(code) >= s and the code
     //    below it is < s, for every representable value and points between
     for (int c = 0; c < 0x7F; c++) {

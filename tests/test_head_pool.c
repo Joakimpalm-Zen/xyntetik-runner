@@ -107,7 +107,9 @@ static bool compare_rows(const char *path, float scale) {
     return ok;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc != 2) return 1;
     f16_init();
     if (!compare_rows(argv[1], 1.0f) || !compare_rows(argv[1], 1.5f)) return 1;

@@ -144,7 +144,9 @@ static void probe_oom_run(const ink2_shape *s, const ink2_weights *w, int app, i
     free(x); free(o1); free(d);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc < 4) { fprintf(stderr, "usage: %s TINY_F32.gguf TINY_BF16.gguf TINY_Q8_0.gguf\n", argv[0]); return 2; }
     plat_setenv("INK2_PAR_MIN", "1");
 

@@ -363,7 +363,9 @@ static void state_matches_the_prompt(int t, const jv *tools) {
     conv_free(&c);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     test_inkling_source_contract();
     test_inkling_edge_parts();
     CHECK(N_FAMILY == TMPL_MISTRAL_SYS + 2,

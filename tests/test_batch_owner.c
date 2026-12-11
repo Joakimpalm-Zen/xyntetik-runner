@@ -33,8 +33,9 @@ static gpu_weights *upload(void) {
     return w;
 }
 
+#include "test_stdout.h"
 int main(void) {
-    setvbuf(stdout, NULL, _IOLBF, 0);   // the lines before a sanitizer's abort reach the log
+    test_stdout_by_line();
     model_t *m = calloc(2, sizeof *m);
     gpu_t *g = calloc(2, sizeof *g);
     if (!m || !g) return 2;

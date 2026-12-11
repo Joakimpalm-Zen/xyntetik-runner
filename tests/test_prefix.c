@@ -647,7 +647,9 @@ static void test_eviction(void) {
     slot_close(&s);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc > 1) g_path = argv[1];
     if (argc > 2) g_batch = atoi(argv[2]);
     if (g_batch < 1 || g_batch > BATCH_MAX) {

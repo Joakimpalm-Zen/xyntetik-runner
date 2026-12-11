@@ -187,7 +187,9 @@ done:
     return g_fail;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *path = argc > 1 ? argv[1] : "test.gguf";
     // Required before any CPU forward pass: it builds the fp16 -> fp32 table
     // that f16_to_f32 reads. Without it the whole CPU path evaluates to zeros

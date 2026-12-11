@@ -153,7 +153,9 @@ static void check_platform_cause(void) {
     printf("platform_cause cut line ends with ...: ok\n");
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     check_json("glibc+version", "glibc", "2.43");
     check_json("glibc, no version", "glibc", "");
     check_json("unknown, no version", "unknown", "");

@@ -45,7 +45,9 @@ static void *worker(void *arg) {
     return NULL;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *path = argc > 1 ? argv[1] : "test.gguf";
     gguf_file g;
     if (!gguf_open(&g, path) || !tokenizer_init(&g_tok, &g)) {

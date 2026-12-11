@@ -49,7 +49,9 @@ static int forkable(engine *e) {
     return r.forked;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc > 1) g_model = argv[1];
     f16_init();
     for (int i = 0; i < NTOK; i++) TOKS[i] = 3 + (i % 17);

@@ -188,7 +188,9 @@ static int bench_bf16_matvec(const int *nts, int n_nts, int rounds, int iters) {
     return 0;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const int nts[4] = { 1, 4, 8, 16 };
     int rounds = argc > 1 ? atoi(argv[1]) : 25;
     int empty_iters = argc > 2 ? atoi(argv[2]) : 1000;

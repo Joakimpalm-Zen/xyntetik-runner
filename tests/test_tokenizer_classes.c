@@ -298,7 +298,9 @@ static void test_boundaries_match_the_references(void) {
     expect_split("deepseek-llm", deepseek_llm_split_next, "\x09-|x");   // ['\t-', 'x']
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc == 2) test_inkling_header(argv[1]);
     test_inkling_pre();
     test_classes_match_unicode();

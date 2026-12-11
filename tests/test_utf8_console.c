@@ -143,7 +143,9 @@ static unsigned run_child(HANDLE out, HANDLE err) {
     return cp;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc > 1 && strcmp(argv[1], "--child") == 0) return child(argc, argv);
 
     // a console of our own, so the test neither depends on nor disturbs the
@@ -196,7 +198,9 @@ int main(int argc, char **argv) {
 }
 #else
 #include <stdio.h>
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     puts("skip: test-utf8-console (Windows console code page)");
     return 0;
 }

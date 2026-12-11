@@ -30,7 +30,9 @@ static model_params base_params(void) {
 }
 #endif
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc > 1) g_path = argv[1];
     if (getenv("RUNNER_TEST_GPU_OFF")) {
         printf("skip: test-split-guard (RUNNER_TEST_GPU_OFF; the guard lives "

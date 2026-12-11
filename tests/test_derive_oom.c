@@ -107,7 +107,9 @@ static void result_free(sized_result *r) {
     memset(r, 0, sizeof *r);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc != 4) { fprintf(stderr, "usage: test-derive-oom WORKDIR RUNNER PARENT.gguf\n"); return 2; }
     char out[1024];
     snprintf(out, sizeof out, "%s/derive-oom.gguf", argv[1]);

@@ -447,7 +447,9 @@ static int fault_batch(const char *path, int ctx, const char *mode, const char *
 }
 #endif // RUNNER_GPU_CUDA
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
 #ifndef RUNNER_GPU_CUDA
     (void)argc; (void)argv;
     fprintf(stderr, "test-cuda-batch-q35: skipped (not a CUDA build)\n");

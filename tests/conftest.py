@@ -20,3 +20,8 @@ def runner_bin():
     if not exe.exists():
         pytest.skip("runner binary not built")
     return exe
+
+
+# the release gate (R6.152.8): tests/release_gate_plugin.py; nothing changes without RUNNER_RELEASE_GATE=1
+sys.path.insert(0, str(ROOT / "tests"))
+pytest_plugins = ["release_gate_plugin"]

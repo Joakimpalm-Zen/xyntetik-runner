@@ -48,7 +48,9 @@ static float *rows(model_t *m, const int32_t *tok) {
 }
 static void drop(model_t *m) { if (m) { model_free(m); free(m); } }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc < 2) { fprintf(stderr, "usage: %s TINY_F32.gguf\n", argv[0]); return 2; }
     // R4.48.8.5.2: --info fit's device line names the slots' K/V rings with this one rule: "1 slot's", "2 slots'".
     // One slot once printed "1 slot' K/V rings".

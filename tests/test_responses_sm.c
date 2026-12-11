@@ -793,7 +793,9 @@ static void test_anthropic_omitted_thinking_hides_streamed_deltas(void) {
     free(g.item_text.s);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc > 1) g_model_path = argv[1];
     test_every_tool_call_reaches_the_typed_surfaces();
     test_anthropic_omitted_thinking_hides_buffered_text();

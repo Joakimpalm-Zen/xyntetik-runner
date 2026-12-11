@@ -97,7 +97,9 @@ static void host_echoed(const plat_capacity *c, int cpus, uint64_t ram,
        c->host_ram_available_bytes == avail, m);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     snprintf(g_base, sizeof g_base, "%s/runner-test-capacity-%ld",
              plat_runtime_dir(), test_pid());
     if (test_mkdir(g_base) == 0) remember(g_base, 1);
