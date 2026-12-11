@@ -135,7 +135,9 @@ static void check(const char *kernel, const float *xs, const float *got, const f
     if (!ok) failures++;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     @autoreleasepool {
         dev = MTLCreateSystemDefaultDevice();
         if (!dev) { printf("metal act: SKIP (no Metal device)\n"); return 0; }
