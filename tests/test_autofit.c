@@ -1099,20 +1099,22 @@ static void test_gpu_qsa_inst_rows(void) {
        "qsa inst rows: paged QSA compacts MGB_ATT to score_sub * n_head * max_attend");
     (void)b0;
 
-    // Verify model_gpu_base_shape counts only trunk indexed layers below dev_layers,
+    // Verify model_gpu_base_shape counts trunk indexed layers below dev_layers,
+    // adds the MTP head indexed layer (layers[n_layer]) when mtp is true,
     // leaves QSA off below budget + ratio, and carries paged plan fields into the shape.
     model_t *m = calloc(1, sizeof *m);
-    layer_t layers[4];
+    layer_t layers[5];
     memset(layers, 0, sizeof layers);
     gguf_tensor dummy = {0};
     layers[1].idx_wq = &dummy;
     layers[3].idx_wq = &dummy;
+    layers[4].idx_wq = &dummy; // MTP head block at index n_layer
     m->n_layer = 4; m->layers = layers;
     m->n_embd = 64; m->n_head = 4; m->n_head_kv = 2; m->head_dim = 16;
     m->n_ff = 128; m->n_vocab = 256;
     m->qsa = true; m->qsa_ratio = 4; m->qsa_budget = 2048;
     m->qwen4_index_heads = 4; m->qwen4_index_dim = 128;
-    model_gpu_inst_shape Sd, Sp, Sf, Spg;
+    model_gpu_inst_shape Sd, Sp, Sf, Smtp, Spg;
     model_gpu_base_shape(m, 0, 64, 2048, 64, false, false, false, false, false, false,
                          false, false, false, false, false, 0, 0, 0, 4, 0, NULL, &Sd);
     ck(Sd.qsa_dev_slots == 0 && Sd.qsa_groups == 0 && Sd.qsa_kraw_cap == 0,
@@ -1126,7 +1128,12 @@ static void test_gpu_qsa_inst_rows(void) {
                          false, false, false, false, false, 0, 0, 0, 4, 0, NULL, &Sf);
     ck(Sf.qsa_dev_slots == 2 && Sf.qsa_dim == 128 && Sf.qsa_heads == 4 && Sf.qsa_groups == 8304 &&
        Sf.qsa_kraw_cap == (uint64_t)model_qsa_kraw_cap(33215, 64, 4) && !Sf.qsa_paged,
-       "qsa base shape: full split (dev_layers=4) counts both indexed trunk layers");
+       "qsa base shape: full split (dev_layers=4, mtp=false) counts trunk indexed layers only");
+    model_gpu_base_shape(m, 0, 64, 33215, 64, true, false, false, false, false, false,
+                         false, false, false, false, false, 0, 0, 0, 4, 0, NULL, &Smtp);
+    ck(Smtp.qsa_dev_slots == 3 && Smtp.qsa_dim == 128 && Smtp.qsa_heads == 4 && Smtp.qsa_groups == 8304 &&
+       Smtp.qsa_kraw_cap == (uint64_t)model_qsa_kraw_cap(33215, 64, 4) && !Smtp.qsa_paged,
+       "qsa base shape: full split with mtp=true includes MTP head QSA slot (2 + 1 = 3)");
     qsa_kv_plan qp = model_qsa_kv_plan(2, 131072, 64, 4, 4, 2048, 4, 128,
                                        1024, 1024, 2ull * 131072ull * 2048ull,
                                        1024ull * 1024ull * 1024ull, 1);

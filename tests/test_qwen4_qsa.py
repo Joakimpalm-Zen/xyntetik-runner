@@ -661,3 +661,69 @@ def test_exact_prefill_refuses_misconfigured_switches(runner_bin, sparse):
         RUNNER_SCORE_CHUNKED=1, RUNNER_SCORE_ROWS=64, RUNNER_TEST_SCORE_EXACT_PREFILL=1,
     )
     assert rc2 != 0 and "RUNNER_TEST_SCORE_EXACT_PREFILL" in err2, err2[-400:]
+
+
+def test_cuda_mtp_head_runs_sparse_qsa_and_matches_cpu(runner_bin, tmp_path):
+    """R22.13 MTP CUDA QSA: on an MTP-enabled Qwen4 toy past the sparse budget
+    (top_k=8), the MTP head (layer HEAD=4) on CUDA runs sparse indexed attention
+    (not dense) and matches R22.15's CPU MTP head draft selections, logits, and
+    greedy output under both resident and paged QSA, with --draft-k 1 and 2
+    (exercising draft chains and speculative rewind across group boundaries).
+    """
+    if not _cuda_visible(runner_bin):
+        pytest.skip("needs a CUDA device")
+    mtp_model = make(tmp_path / "q4mtp-cuda-qsa.gguf", QWEN4EXP_TEST_MTP="1")
+    prompt = TEXT[:60]
+
+    # CPU greedy anchor
+    rc_cg, cpu_greedy, err_cg = run(
+        runner_bin, mtp_model, "-p", prompt, "-n", "48", "--temp", "0",
+        "--gpu", "off", "--kv", "f32", "-c", "160", "-t", "2",
+    )
+    assert rc_cg == 0, err_cg[-600:]
+
+    for draft_k in (1, 2):
+        cpu_tr = tmp_path / f"cpu-tr-k{draft_k}"
+        cpu_dump = tmp_path / f"cpu-mtp-k{draft_k}.dump"
+        rc_c, cpu_spec, err_c = run(
+            runner_bin, mtp_model, "-p", prompt, "-n", "48", "--temp", "0",
+            "--gpu", "off", "--kv", "f32", "-c", "160", "-t", "2",
+            "--mtp", "--draft-k", str(draft_k),
+            RUNNER_QSA_TRACE=cpu_tr, RUNNER_MTP_DUMP=cpu_dump,
+        )
+        assert rc_c == 0 and cpu_spec == cpu_greedy, err_c[-600:]
+        assert (cpu_tr / f"groups-{HEAD:02}.i32").exists(), "CPU MTP head did not trace sparse selection"
+        cpu_sel = rows(cpu_tr, HEAD)
+        cpu_steps = [l.split() for l in cpu_dump.read_text().splitlines() if l.strip()]
+        assert len(cpu_steps) > 10
+
+        for paged in ("0", "1"):
+            tag = f"k{draft_k}-p{paged}"
+            gpu_tr = tmp_path / f"gpu-tr-{tag}"
+            gpu_dump = tmp_path / f"gpu-mtp-{tag}.dump"
+            rc_g, gpu_spec, err_g = run(
+                runner_bin, mtp_model, "-p", prompt, "-n", "48", "--temp", "0",
+                "--gpu", "auto", "--kv", "f32", "-c", "160", "-t", "2",
+                "--mtp", "--draft-k", str(draft_k),
+                RUNNER_TEST_QSA_PAGED=paged,
+                RUNNER_QSA_TRACE=gpu_tr, RUNNER_MTP_DUMP=gpu_dump,
+            )
+            want_mode = "QSA K/V paged" if paged == "1" else "QSA K/V resident"
+            assert rc_g == 0 and "gpu: CUDA" in err_g and want_mode in err_g, (tag, err_g[-600:])
+            assert gpu_spec == cpu_greedy, f"{tag}: CUDA MTP text differed from CPU greedy"
+            assert (gpu_tr / f"groups-{HEAD:02}.i32").exists(), (
+                f"{tag}: CUDA MTP head (layer {HEAD}) did not trace sparse QSA selection (ran dense)"
+            )
+            gpu_sel = rows(gpu_tr, HEAD)
+            assert gpu_sel == cpu_sel, f"{tag}: CUDA MTP head group selections differed from CPU"
+            assert sum(1 for p in range(len(gpu_sel)) if (p + 1) // 4 > GB) > 20, tag
+
+            gpu_steps = [l.split() for l in gpu_dump.read_text().splitlines() if l.strip()]
+            assert len(gpu_steps) == len(cpu_steps), (tag, len(gpu_steps), len(cpu_steps))
+            bad = [
+                (x, y) for x, y in zip(cpu_steps, gpu_steps)
+                if x[:3] != y[:3] or x[4] != y[4]
+                or abs(float(x[5]) - float(y[5])) > 1e-4
+                or abs(float(x[7]) - float(y[7])) > 1e-4
+            ]
+            assert not bad, f"{tag}: CUDA MTP head draft logits differed from sparse CPU: {bad[:3]}"

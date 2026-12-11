@@ -1078,11 +1078,12 @@ static void model_free_weights(model_t *m);
 // Quiet (plan_only), with the first refusal in pm->plan_why. On false it is
 // already released and zeroed but for plan_why, so releasing it again is
 // harmless.
-static bool fit_plan(gguf_file *g, model_t *pm) {
+static bool fit_plan_ex(gguf_file *g, bool mtp, model_t *pm) {
     memset(pm, 0, sizeof *pm);
     pm->plan_only = true;
     model_params pp;
     memset(&pp, 0, sizeof pp);
+    pp.mtp = mtp;
     if (model_plan(pm, g, &pp)) {
         t_bind_dry = pm;
         bool bound = bind_tensors(pm, g, &pp);
@@ -1096,6 +1097,8 @@ static bool fit_plan(gguf_file *g, model_t *pm) {
     memcpy(pm->plan_why, why, sizeof why);
     return false;
 }
+
+static bool fit_plan(gguf_file *g, model_t *pm) { return fit_plan_ex(g, false, pm); }
 
 // Whether block i carries recurrent state, as its binder types it from the
 // metadata: a qwen35-family layer off the full-attention interval, a
@@ -1986,6 +1989,10 @@ void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64
         int ns_dev = 0;
         for (int l = 0; l < lim; l++)
             if (m->layers && m->layers[l].idx_wq) ns_dev++;
+        // R22.13 MTP CUDA QSA: when the MTP head (layer n_layer) is bound on
+        // the device and carries its own indexer, give it its own device QSA
+        // slot (slot m->qsa_slot[m->n_layer] == ns_trunk).
+        if (mtp && m->layers && m->layers[m->n_layer].idx_wq) ns_dev++;
         if (ns_dev > 0) {
             S->qsa_dev_slots = (uint64_t)ns_dev;
             S->qsa_dim       = (uint64_t)m->qwen4_index_dim;
@@ -2268,7 +2275,7 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
                    uint64_t headroom, int max_layers, bool host_experts) {
     if (f->n_layer <= 0) return false;
     model_t pm;
-    if (!fit_plan(g, &pm)) return false;
+    if (!fit_plan_ex(g, f->mtp, &pm) && (!f->mtp || !fit_plan(g, &pm))) return false;
     int rec;
     uint64_t rec_n = fit_rec_layers(g, f->n_layer, &rec);
     fit_geom geo;

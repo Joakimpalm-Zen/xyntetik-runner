@@ -2759,7 +2759,8 @@ static bool device_tensors_each(model_t *m, int G, bool full, bool mtp_dev,
         if (head[i] && !fn(head[i], ctx)) return false;
     if (!mtp_dev) return true;
     layer_t *ly = &m->layers[m->n_layer];
-    gguf_tensor *mt[] = { ly->wq, ly->wk, ly->wv, ly->wo, ly->hc_attn_down, ly->hc_attn_up,
+    gguf_tensor *mt[] = { ly->wq, ly->wk, ly->wv, ly->wo, ly->idx_wq, ly->idx_wk,
+                          ly->hc_attn_down, ly->hc_attn_up,
                           ly->hc_attn_inject, ly->hc_ffn_down, ly->hc_ffn_up,
                           ly->hc_ffn_inject, m->mtp_eh_proj, m->mtp_hc_head_down,
                           m->mtp_hc_head_up, ly->wqkv, ly->wq_gate, m->mtp_head };
@@ -8989,7 +8990,8 @@ static bool attn_dump(gpu_t *g, model_t *m, int l, int tn, int hd, int n_kv,
 // compute group keys into g->qsa_kgrp for every group completed by [pos, pos+tn).
 static bool tile_qsa_prep(gpu_t *g, model_t *m, layer_t *ly, int l, int tn, int pos,
                           int n_embd, int xdim) {
-    if (!g->qsa_kraw || l >= m->n_layer || !ly->idx_wq) return true;
+    if (!g->qsa_kraw || (l >= m->n_layer && !(l == m->n_layer && m->mtp_ready)) || !ly->idx_wq)
+        return true;
     int H = m->qwen4_index_heads, D = m->qwen4_index_dim;
     int R = m->qsa_ratio, G = m->qsa_groups, slot = m->qsa_slot[l];
     if (slot < 0) return true;
@@ -9076,6 +9078,8 @@ static bool tile_attn_qsa(gpu_t *g, model_t *m, int l, int tn, int pos,
     const int H = m->qwen4_index_heads, D = m->qwen4_index_dim;
     const int R = m->qsa_ratio, gb = m->qsa_budget / R, G = m->qsa_groups;
     const int slot = m->qsa_slot[l];
+    const int sub = (g->qsa_plan.score_sub > 0 && g->qsa_plan.score_sub < ATT_COLS)
+                  ? g->qsa_plan.score_sub : ATT_COLS;
     const bool replay = model_qsa_replay_on();
     const bool trace  = model_qsa_trace_on();
     CUdeviceptr kgrp_slot = g->qsa_kgrp + (size_t)slot * (size_t)G * (size_t)D * sizeof(float);
@@ -9083,23 +9087,36 @@ static bool tile_attn_qsa(gpu_t *g, model_t *m, int l, int tn, int pos,
     uint8_t *h_keep = NULL;
     float *h_sc = NULL, *h_q = NULL;
     if (replay || trace) {
-        h_keep = malloc((size_t)ATT_COLS * (size_t)G);
-        h_sc   = malloc(sizeof(float) * (size_t)ATT_COLS * (size_t)G);
-        if (trace) h_q = malloc(sizeof(float) * (size_t)ATT_COLS * (size_t)(H * D));
+        h_keep = malloc((size_t)sub * (size_t)G);
+        h_sc   = malloc(sizeof(float) * (size_t)sub * (size_t)G);
+        if (trace) h_q = malloc(sizeof(float) * (size_t)sub * (size_t)(H * D));
         if (!h_keep || !h_sc || (trace && !h_q)) {
             free(h_keep); free(h_sc); free(h_q);
             return false;
         }
     }
     bool ok = true;
-    for (int s = 0; s < tn && ok; s += ATT_COLS) {
-        int sn = tn - s < ATT_COLS ? tn - s : ATT_COLS;
+    for (int s = 0; s < tn && ok; s += sub) {
+        int sn = tn - s < sub ? tn - s : sub;
         int h_cg[ATT_COLS];
         for (int i = 0; i < sn; i++) h_cg[i] = (pos + s + i + 1) / R;
         int stride = h_cg[sn - 1];
         CUdeviceptr qs = g->q + (size_t)s * (size_t)q_dim * sizeof(float);
         CUdeviceptr os = g->xb2 + (size_t)s * (size_t)xdim * sizeof(float);
-        CUdeviceptr ps = g->pos_dev + (size_t)(s / ATT_COLS) * sizeof(int);
+        CUdeviceptr ps;
+        if (sub < ATT_COLS) {
+            // Resident MTP head when trunk is paged (score_sub < ATT_COLS):
+            // stage this sub-tile's starting position in g->qsa_pos0[1].
+            int b_pos = pos + s;
+            if ((g->stream && cu.StreamSynchronize(g->stream) != 0) ||
+                cu.MemcpyHtoD(g->qsa_pos0 + sizeof(int), &b_pos, sizeof(int)) != 0) {
+                ok = false;
+                break;
+            }
+            ps = g->qsa_pos0 + sizeof(int);
+        } else {
+            ps = g->pos_dev + (size_t)(s / ATT_COLS) * sizeof(int);
+        }
         if (stride <= gb) {
             // Every row in this sub-tile is dense: run k_attn_qsa with masked=0 so
             // resident and paged QSA share the exact 256-thread reduction order on
@@ -9396,9 +9413,10 @@ static bool tile_attn(gpu_t *g, model_t *m, int l, int tn, int pos, int hd, int 
         // partials carry no normalization, so k_attn_dec is untouched)
         CUdeviceptr sinks = g->sw->sinks[l];
         unsigned long tcw0 = g_attn_tcw_dispatches;
-        bool qsa_layer = l < m->n_layer && m->layers[l].idx_wq != NULL;
+        bool qsa_layer = (l < m->n_layer || (l == m->n_layer && m->mtp_ready)) &&
+                         m->layers[l].idx_wq != NULL;
         if (qsa_layer && g->qsa_kraw) {
-            ok = g->qsa_paged
+            ok = dev_kv_paged(g, m, l)
                ? tile_attn_qsa_paged(g, m, l, tn, pos, q_dim, xdim, &aa, sinks)
                : tile_attn_qsa(g, m, l, tn, pos, q_dim, xdim, &aa, sinks);
         } else {
@@ -9642,7 +9660,7 @@ static bool fwd_tile(gpu_t *g, model_t *m, const int32_t *tokens, int tn,
                                     pos, enc_rope);
         prof_mark(g, PH_ROPE);
 
-        if (l < m->n_layer && ly->idx_wq)
+        if ((l < m->n_layer || (l == m->n_layer && m->mtp_ready)) && ly->idx_wq)
             ok = ok && tile_qsa_prep(g, m, ly, l, tn, pos, n_embd, xdim);
 
         ok = ok && tile_attn(g, m, l, tn, pos, hd, n_kv, q_dim, xdim, local);
