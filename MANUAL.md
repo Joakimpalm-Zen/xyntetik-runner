@@ -3116,7 +3116,12 @@ and the CPU or complete CUDA route; adapters, other draft sources,
 non-greedy sampling, constraints, sessions, transcript replay, interactive
 and server batching are not supported. The width is seven. Use
 `--info fit --draft PATH` to include the companion's host and device
-reservations. There is no companion allocation or feature capture without
+reservations. On CUDA, committed resident target taps stay on the device,
+and host-origin taps from a host target forward are uploaded when received.
+The draft's intermediate activations, F16 cache and Markov chain remain
+resident. The host-resident target embedding supplies one anchor input row
+by asynchronous upload; the completed draft returns seven token IDs in one
+read. There is no companion allocation or feature capture without
 an explicit draft. Real decode throughput is subject to the measured card
 gates; binding alone does not establish a speedup.
 

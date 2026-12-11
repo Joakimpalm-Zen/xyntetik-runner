@@ -11019,3 +11019,84 @@ extern "C" __global__ void k_attn_qsa_paged(
         }
     }
 }
+
+// DSpark's glue not expressible by the general norm/RoPE/matvec kernels.
+// The tap queue is [4][64][H]. It contains only committed target rows.
+extern "C" __global__ void k_dspark_mix(const float *taps, const float *coef, float *out,
+                                         int H, int stride, int first, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i >= H || t >= n) return;
+    float v = 0;
+    for (int k = 0; k < 4; k++)
+        v = __fadd_rn(v, __fmul_rn(coef[k], taps[((ulong64)k * stride + first + t) * H + i]));
+    out[(ulong64)t * H + i] = v;
+}
+// Both the mask and the Markov token embedding admit only F32 and Q8_0.
+// Q8_0's f16 scale and signed byte are the stored row's exact values.
+static __device__ __forceinline__ float dspark_row_value(const uchar *w, int row, int width, int i, int q8) {
+    if (!q8) return ((const float *)w)[(ulong64)row * width + i];
+    const uchar *b = w + ((ulong64)row * (width / 32) + i / 32) * 34;
+    return f16f(b) * (float)((const signed char *)(b + 2))[i % 32];
+}
+extern "C" __global__ void k_dspark_mask(const uchar *w, float *x, float *state, int H, int R, int q8) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < 7 * H) x[H + i] = dspark_row_value(w, i / H, H, i % H, q8);
+    if (i < R) state[i] = 0;
+}
+extern "C" __global__ void k_dspark_markov_in(const uchar *w, const float *state, const float *x,
+                                              const float *rnn, const int *ids, float *z,
+                                              int H, int R, int V, int anchor, int step, int q8) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int prev = step == 0 ? anchor : ids[step - 1];
+    // An invalid preceding argmax must never index the embedding. The
+    // final seven-ID read refuses the round if any lane was invalid.
+    if (prev < 0 || prev >= V) prev = 0;
+    if (i < R) z[i] = state[i];
+    else if (i < 2 * R) z[i] = dspark_row_value(w, prev, R, i - R, q8);
+    else if (i < 2 * R + H) z[i] = x[i - 2 * R];
+    else if (i < 2 * R + 2 * H) z[i] = rnn[i - 2 * R - H];
+}
+extern "C" __global__ void k_dspark_markov_state(const float *joint, const float *bias,
+                                                 float *state, float *z, int R) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= R) return;
+    float g = 1.0f / (1.0f + expf(-(joint[i] + bias[i])));
+    float c = tanhf(joint[R + i] + bias[R + i]);
+    state[i] = __fadd_rn(c, __fmul_rn(g, __fsub_rn(state[i], c)));
+    z[i] = tanhf(joint[2 * R + i] + bias[2 * R + i]);
+}
+// Apply softcap BEFORE comparison, including ties on its rounded plateau.
+// The smaller actual vocabulary id wins. An infinite positive raw maximum
+// is a failed proposal, just as in the host Markov selection.
+static __device__ __forceinline__ void dspark_best(float &a, int &ai, float b, int bi) {
+    if (b > a || (b == a && bi < ai)) { a = b; ai = bi; }
+}
+static __device__ __forceinline__ void dspark_reduce(float *s, int *ix, float a, int ai) {
+    int tid = threadIdx.x;
+    s[tid] = a; ix[tid] = ai;
+    __syncthreads();
+    for (int off = 128; off; off >>= 1) {
+        if (tid < off) dspark_best(s[tid], ix[tid], s[tid + off], ix[tid + off]);
+        __syncthreads();
+    }
+}
+extern "C" __global__ void k_dspark_argmax(const float *base, const float *markov, const float *bias,
+                                           float *scores, int *indices, int V, float cap) {
+    __shared__ float s[256];
+    __shared__ int ix[256];
+    float a = -INFINITY; int ai = 0x7fffffff;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += blockDim.x * gridDim.x) {
+        float raw = __fadd_rn(__fadd_rn(base[i], markov[i]), bias[i]);
+        if (raw == INFINITY) dspark_best(a, ai, INFINITY, -1);
+        else if (isfinite(raw)) dspark_best(a, ai, cap * tanhf(raw / cap), i);
+    }
+    dspark_reduce(s, ix, a, ai);
+    if (threadIdx.x == 0) { scores[blockIdx.x] = s[0]; indices[blockIdx.x] = ix[0]; }
+}
+extern "C" __global__ void k_dspark_argmax_finish(const float *scores, const int *indices, int *out) {
+    __shared__ float s[256];
+    __shared__ int ix[256];
+    int t = threadIdx.x;
+    dspark_reduce(s, ix, scores[t], indices[t]);
+    if (t == 0) *out = ix[0] == 0x7fffffff ? -1 : ix[0];
+}

@@ -16,6 +16,9 @@ bool dspark_faulted(const dspark *d);
 // C gate allocation injection for the companion-owned load arena only.
 void dspark_test_alloc_fail_at(int ordinal);
 int dspark_test_alloc_count(void);
+// Completed draft reads, device-to-host bytes, committed queue H2D and D2D bytes.
+void dspark_test_transfers(const dspark *d, uint64_t counts[4]);
+bool dspark_test_device_argmax(dspark *d);
 // Time-based rolling acceptance breaker, independent of model state.
 typedef struct {
     double t1, d, v, worst, debt, costs[8];

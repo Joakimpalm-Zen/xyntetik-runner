@@ -31,7 +31,7 @@ typedef struct {
     void *tap_ud;
     float *tap_slab, *verify_taps;
     int tap_verify_pos, tap_verify_n;
-    bool tap_defer, tap_owned, tap_prev_verify;
+    bool tap_defer, tap_owned, tap_prev_verify, tap_device;
     bool verify_enabled;
     bool verify_broken;
     int verify_pos, verify_n;
@@ -1152,9 +1152,9 @@ static int dev_step(void *dev, int p0, const float *emb_row, float *logits) {
     }
     r->seq_block = true;
     const bool inj = r->n_step_try++ == r->step_fail_at;   // TEST-ONLY: an injected failure, as the other device ops'
-    if (r->c.dspark_taps) gpu_ink2_taps_set(r->kv, r->c.dspark_taps, 1, 0);
+    if (r->c.dspark_taps) gpu_ink2_taps_set(r->kv, true, 1, 0);
     bool took = !inj && gpu_ink2_step(r->gpu, r->kv, p0, emb_row, logits);
-    if (r->c.dspark_taps) gpu_ink2_taps_set(r->kv, NULL, 0, 0);
+    if (r->c.dspark_taps) gpu_ink2_taps_set(r->kv, false, 0, 0);
     if (!took) {
         if (!r->gpu_err) fprintf(stderr, "error: inkling2_loop: the decode step at position %d failed on the device\n", p0);
         r->gpu_err = true;
@@ -1187,10 +1187,10 @@ static int dev_prompt(void *dev, int p0, int T, const float *emb_rows, float *lo
         // RUNNER_INKLING2_CUDA_TEST_EXP_FAIL=k fails the call that holds the k-th (a device failure, as dev_moe's)
         const bool inj = r->exp_fail_at >= r->n_exp && r->exp_fail_at < r->n_exp + r->s.n_app;
         r->n_exp += r->s.n_app;
-        if (r->c.dspark_taps) gpu_ink2_taps_set(r->kv, r->c.dspark_taps, T, done);
+        if (r->c.dspark_taps) gpu_ink2_taps_set(r->kv, true, T, done);
         bool took = !inj && gpu_ink2_prompt(r->gpu, r->kv, p0 + done, n,
                                              emb_rows + (size_t)done * (size_t)H, lg, last_only);
-        if (r->c.dspark_taps) gpu_ink2_taps_set(r->kv, NULL, 0, 0);
+        if (r->c.dspark_taps) gpu_ink2_taps_set(r->kv, false, 0, 0);
         if (!took) {
             if (!r->gpu_err) fprintf(stderr, "error: inkling2_loop: the prompt at positions %d..%d failed on the device\n",
                                      p0 + done, p0 + done + n - 1);
@@ -1897,13 +1897,17 @@ float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos,
             return NULL;
         }
         if (r->tap_sink) {
+            const float *host = r->tap_device && r->last_was_step ? NULL : r->tap_slab;
             if (r->tap_defer) {
                 size_t H = (size_t)r->s.hidden;
                 int at = pos + done - r->tap_verify_pos;
-                for (int k = 0; k < 4; k++)
+                if(r->tap_device) {
+                    if(!gpu_ink2_taps_defer(r->kv,host,T,at,r->tap_verify_n))
+                        r->tap_sink(r->tap_ud,pos+done,0,NULL,false);
+                } else for (int k = 0; k < 4; k++)
                     memcpy(r->verify_taps + ((size_t)k * r->tap_verify_n + at) * H,
                            r->tap_slab + (size_t)k * T * H, (size_t)T * H * sizeof(float));
-            } else r->tap_sink(r->tap_ud, pos + done, T, r->tap_slab);
+            } else r->tap_sink(r->tap_ud, pos + done, T, host, false);
         }
         if (dump_on) {
             FILE *f = plat_fopen(dump, "ab");
@@ -2020,10 +2024,11 @@ bool model_inkling2_taps_bind(model_t *m, ink2_tap_sink sink, void *ud) {
         m->lora || r->gpu_err) return false;
     r->tap_owned = true; r->tap_prev_verify = r->verify_enabled;
     size_t row = 4 * (size_t)r->s.hidden * sizeof(float);
+    r->tap_device = r->step_on || r->prompt_on;
     r->tap_slab = malloc(row * r->rows_cap);
-    r->verify_taps = malloc(row * 8);
-    if (!r->tap_slab || !r->verify_taps ||
-        ((r->step_on || r->prompt_on) && !gpu_ink2_taps_reserve(r->kv, r->s.hidden, r->rows_cap)) ||
+    r->verify_taps = r->tap_device ? NULL : malloc(row * 8);
+    if (!r->tap_slab || (!r->tap_device && !r->verify_taps) ||
+        (r->tap_device && !gpu_ink2_taps_reserve(r->kv, r->s.hidden, r->rows_cap)) ||
         !model_inkling2_verify_enable(m)) {
         model_inkling2_taps_unbind(m);
         return false;
@@ -2038,16 +2043,16 @@ void model_inkling2_taps_unbind(model_t *m) {
     free(r->tap_slab); r->tap_slab = NULL;
     free(r->verify_taps); r->verify_taps = NULL;
     if (r->kv) gpu_ink2_taps_free(r->kv);
-    r->tap_defer = false;
+    r->tap_defer = r->tap_device = false;
     if (r->tap_owned) r->verify_enabled = r->tap_prev_verify;
     r->tap_owned = false;
 }
-struct gpu_ink2 *model_inkling2_draft_device(model_t *m, int *head_index) {
+struct gpu_ink2 *model_inkling2_draft_device(model_t *m, int *head_index, struct gpu_ink2_kv **kv) {
     ink2_rt *r = m ? rt_of(m) : NULL;
-    if (!r || !r->gpu || !head_index) return NULL;
+    if (!r || !r->gpu || !head_index || !kv || !r->kv) return NULL;
     const ink2_tensor *head = r->w.get(r->w.ctx, "lm_head.weight");
     if (!head || !head->q || !head->dev) return NULL;
-    *head_index = head->dev_i;
+    *head_index = head->dev_i; *kv = r->kv;
     return r->gpu;
 }
 bool model_inkling2_verify_poisoned(const model_t *m) {
@@ -2149,7 +2154,7 @@ bool model_inkling2_verify_commit(model_t *m, int accepted) {
     r->verify_n = 0;
     r->kept_n = 0;
     if (accepted == n) {
-        if (r->tap_sink) r->tap_sink(r->tap_ud, pos, n, r->verify_taps);
+        if (r->tap_sink) r->tap_sink(r->tap_ud, pos, n, r->verify_taps, true);
         return true;
     }
     // Restore the pre-round state (including rejected tail bytes), then
@@ -2176,7 +2181,7 @@ bool model_inkling2_fit(model_t *m, inkling2_fit *f) {
     f->dense_f32 = r->dense_bytes;
     f->small_f32 = r->small_bytes;
     f->cache = host_cache_bytes(r) + r->verify_bytes;   // lazy host-only C gate journal
-    if (r->tap_slab) f->cache += 4 * (size_t)r->s.hidden * (r->rows_cap + 8) * sizeof(float);
+    if (r->tap_slab) f->cache += 4 * (size_t)r->s.hidden * (r->rows_cap + (r->verify_taps ? 8 : 0)) * sizeof(float);
     f->expert_cache = expert_cache_held(&r->s, r->ec_budget);
     f->mapped = gguf_mapped_size(&m->gf);
     f->logits = sizeof(float) * (uint64_t)m->n_vocab * (uint64_t)((r->rows ? r->rows_cap : 0) + 1);

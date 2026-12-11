@@ -104,6 +104,7 @@ static struct {
     CUresult (*MemAlloc)(CUdeviceptr *, size_t);
     CUresult (*MemFree)(CUdeviceptr);
     CUresult (*MemcpyHtoD)(CUdeviceptr, const void *, size_t);
+    CUresult (*MemcpyHtoDAsync)(CUdeviceptr, const void *, size_t, CUstream);
     CUresult (*MemcpyDtoH)(void *, CUdeviceptr, size_t);
     CUresult (*MemcpyDtoD)(CUdeviceptr, CUdeviceptr, size_t);
     CUresult (*MemcpyDtoDAsync)(CUdeviceptr, CUdeviceptr, size_t, CUstream);
@@ -231,6 +232,7 @@ static bool cu_load_now(void) {
     cu.MemAlloc          = sym2("cuMemAlloc");
     cu.MemFree           = sym2("cuMemFree");
     cu.MemcpyHtoD        = sym2("cuMemcpyHtoD");
+    cu.MemcpyHtoDAsync   = sym2("cuMemcpyHtoDAsync");
     cu.MemcpyDtoH        = sym2("cuMemcpyDtoH");
     cu.MemcpyDtoD        = sym2("cuMemcpyDtoD");
     cu.MemcpyDtoDAsync   = sym2("cuMemcpyDtoDAsync");
@@ -14636,10 +14638,15 @@ static bool ink2_mv_cols(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_off, i
 // cannot alias any committed row in that window; the next context write
 // overwrites them with projected target features, never adopts them.
 struct gpu_dspark_cache {
-    gpu_ink2 *h;
-    int ctx, window, nh, nk, hd, rows[3];
-    CUfunction attn, merge;
-    CUdeviceptr k[3], v[3], q, out, scores, part, kcp, vcp, pos;
+    gpu_ink2 *h, *target;
+    gpu_dspark_plan p;
+    int rows[3];
+    CUfunction attn, merge, rope, store, silu, mix_fn, mask_fn, joint_fn, state_fn, argmax, finish;
+    CUdeviceptr k[3], v[3], arena, kcp, vcp, positions, ids;
+    CUdeviceptr queue, mix, nk, nv, rnn, x, xn, q, att, gate, up, tmp, logits;
+    CUdeviceptr state, joint_in, joint_out, markov, fr, scores, part, arg_scores, arg_ids;
+    float *anchor_host;
+    uint64_t transfers[4];
 };
 void gpu_dspark_cache_free(gpu_dspark_cache *d) {
     if (!d) return;
@@ -14648,77 +14655,228 @@ void gpu_dspark_cache_free(gpu_dspark_cache *d) {
             if(d->k[l])cu.MemFree(d->k[l]);
             if(d->v[l])cu.MemFree(d->v[l]);
         }
-        CUdeviceptr p[]={d->q,d->out,d->scores,d->part,d->kcp,d->vcp,d->pos};
-        for(size_t i=0;i<sizeof p/sizeof *p;i++)if(p[i])cu.MemFree(p[i]);
+        CUdeviceptr ptrs[]={d->arena,d->kcp,d->vcp,d->positions,d->ids};
+        for(size_t i=0;i<sizeof ptrs/sizeof *ptrs;i++)if(ptrs[i])cu.MemFree(ptrs[i]);
+        if(d->anchor_host)cu.MemFreeHost(d->anchor_host);
     }
     free(d);
 }
-gpu_dspark_cache *gpu_dspark_cache_new(gpu_ink2 *h,int ctx,int window,int nh,int nk,int hd) {
-    if(!h||ctx<8||window<2||nh<1||nk<1||hd<2||hd>256||nh%nk||cu.CtxSetCurrent(h->ctx)!=0)return NULL;
+gpu_dspark_cache *gpu_dspark_cache_new(gpu_ink2 *h,gpu_ink2 *target,const gpu_dspark_plan *p) {
+    if(!h||!target||h->ctx!=target->ctx||!p||p->ctx<8||p->window<2||p->nh<1||p->nk<1||
+       p->hd<2||p->hd>256||p->nh%p->nk||!h->f_rms||!h->f_add||
+       !cu.MemAllocHost||!cu.MemFreeHost||!cu.MemcpyHtoDAsync||!cu.MemcpyDtoDAsync||
+       cu.CtxSetCurrent(h->ctx)!=0)return NULL;
     gpu_dspark_cache *d=calloc(1,sizeof *d);
     if(!d)return NULL;
-    d->h=h;d->ctx=ctx;d->window=window;d->nh=nh;d->nk=nk;d->hd=hd;
-    bool ok=cu.ModuleGetFunction(&d->attn,h->mod,"k_attn_dec_seq")==0&&
-            cu.ModuleGetFunction(&d->merge,h->mod,"k_attn_merge")==0;
+    d->h=h;d->target=target;d->p=*p;
+    int H=p->H,F=p->F,R=p->R,V=p->V,nh=p->nh,hd=p->hd,C=p->nk*hd,Q=nh*hd;
+#define FN(field,name) (cu.ModuleGetFunction(&d->field,h->mod,name)==0)
+    bool ok=FN(attn,"k_attn_dec_seq")&&FN(merge,"k_attn_merge")&&FN(rope,"k_rope")&&FN(store,"k_store_kv")&&
+            FN(silu,"k_silu_mul")&&FN(mix_fn,"k_dspark_mix")&&FN(mask_fn,"k_dspark_mask")&&
+            FN(joint_fn,"k_dspark_markov_in")&&FN(state_fn,"k_dspark_markov_state")&&
+            FN(argmax,"k_dspark_argmax")&&FN(finish,"k_dspark_argmax_finish");
+#undef FN
+    CUdeviceptr kp[3][8],vp[3][8];
     for(int l=0;ok&&l<3;l++) {
-        d->rows[l]=l==1||window>=ctx-7?ctx:window+7;
-        size_t bytes=sizeof(uint16_t)*(size_t)d->rows[l]*nk*hd;
+        d->rows[l]=l==1||p->window>=p->ctx-7?p->ctx:p->window+7;
+        size_t bytes=sizeof(uint16_t)*(size_t)d->rows[l]*C;
         ok=ink2_mem_alloc(&d->k[l],bytes)==0&&ink2_mem_alloc(&d->v[l],bytes)==0;
+        for(int t=0;t<8;t++){kp[l][t]=d->k[l];vp[l][t]=d->v[l];}
     }
-    size_t q=sizeof(float)*(size_t)8*nh*hd;
-    ok=ok&&ink2_mem_alloc(&d->q,q)==0&&ink2_mem_alloc(&d->out,q)==0&&
-       ink2_mem_alloc(&d->scores,sizeof(float)*(size_t)8*nh*ctx)==0&&
-       ink2_mem_alloc(&d->part,sizeof(float)*(size_t)8*nh*ATTN_SPLITS*(hd+2))==0&&
-       ink2_mem_alloc(&d->kcp,8*sizeof(CUdeviceptr))==0&&
-       ink2_mem_alloc(&d->vcp,8*sizeof(CUdeviceptr))==0&&ink2_mem_alloc(&d->pos,8*sizeof(int))==0;
+    _Static_assert(DSPARK_PAD==INK2_XPAD && ATTN_SPLITS==8,"DSpark arena padding");
+    const size_t bytes=sizeof(float)*gpu_dspark_work_floats(H,F,Q,C,R,V,nh,hd,p->ctx);
+    ok=ok&&ink2_mem_alloc(&d->arena,bytes)==0&&cu.MemsetD8(d->arena,0,bytes)==0&&
+       ink2_mem_alloc(&d->kcp,sizeof kp)==0&&ink2_mem_alloc(&d->vcp,sizeof vp)==0&&
+       ink2_mem_alloc(&d->positions,8*(size_t)p->ctx*sizeof(int))==0&&
+       ink2_mem_alloc(&d->ids,7*sizeof(int))==0&&
+       cu.MemAllocHost((void **)&d->anchor_host,(size_t)H*sizeof(float))==0;
+    if(!ok){gpu_dspark_cache_free(d);return NULL;}
+    size_t at=0;
+#define TAKE(name,n) do {d->name=d->arena+at*sizeof(float);at+=gpu_dspark_align_floats(n);}while(0)
+    TAKE(queue,DSPARK_QUEUE*4*(size_t)H);TAKE(mix,(DSPARK_QUEUE+DSPARK_PAD)*(size_t)H);
+    TAKE(nk,DSPARK_QUEUE*(size_t)C);TAKE(nv,DSPARK_QUEUE*(size_t)C);TAKE(rnn,H);
+    TAKE(x,8*(size_t)H);TAKE(xn,(8+DSPARK_PAD)*(size_t)H);
+    TAKE(q,8*(size_t)Q);TAKE(att,(8+DSPARK_PAD)*(size_t)Q);
+    TAKE(gate,(8+DSPARK_PAD)*(size_t)F);TAKE(up,8*(size_t)F);TAKE(tmp,8*(size_t)H);
+    TAKE(logits,7*(size_t)V);TAKE(state,R);TAKE(joint_in,(1+DSPARK_PAD)*(size_t)(2*H+2*R));
+    TAKE(joint_out,3*(size_t)R);TAKE(markov,V);TAKE(fr,hd/2);
+    TAKE(scores,8*(size_t)nh*p->ctx);TAKE(part,8*(size_t)nh*ATTN_SPLITS*(hd+2));
+    TAKE(arg_scores,DSPARK_REDUCE);TAKE(arg_ids,DSPARK_REDUCE);
+#undef TAKE
+    if(at*sizeof(float)!=bytes){gpu_dspark_cache_free(d);return NULL;}
+    // Positions and the eight identical ring pointers are tables, not
+    // per-draft uploads. RoPE/store read the first element of a position row;
+    // attention reads all eight elements of the final noise position's row.
+    int *pos=malloc(8*(size_t)p->ctx*sizeof(int));
+    if(!pos){gpu_dspark_cache_free(d);return NULL;}
+    for(int i=0;i<p->ctx;i++)for(int t=0;t<8;t++)pos[8*(size_t)i+t]=i;
+    ok=cu.MemcpyHtoD(d->positions,pos,8*(size_t)p->ctx*sizeof(int))==0&&
+       cu.MemcpyHtoD(d->kcp,kp,sizeof kp)==0&&cu.MemcpyHtoD(d->vcp,vp,sizeof vp)==0&&
+       cu.MemcpyHtoD(d->fr,p->rope_freq,(size_t)(hd/2)*sizeof(float))==0;
+    free(pos);
     if(!ok){gpu_dspark_cache_free(d);return NULL;}
     return d;
 }
-static bool dspark_store_locked(gpu_dspark_cache *d,int layer,int pos,int n,const uint16_t *k,const uint16_t *v) {
-    int rows=d->rows[layer], C=d->nk*d->hd;
-    // A prompt chunk may exceed a small local ring. Retain its final rows.
-    if(n>rows){int skip=n-rows;pos+=skip;k+=(size_t)skip*C;v+=(size_t)skip*C;n=rows;}
-    for(int done=0;done<n;){
-        int at=(pos+done)%rows, count=n-done;
-        if(count>rows-at)count=rows-at;
-        size_t bytes=sizeof(uint16_t)*(size_t)count*C, off=sizeof(uint16_t)*(size_t)at*C;
-        if(cu.MemcpyHtoD(d->k[layer]+off,k+(size_t)done*C,bytes)!=0||
-           cu.MemcpyHtoD(d->v[layer]+off,v+(size_t)done*C,bytes)!=0)return false;
-        done+=count;
+static CUdeviceptr dsp_w(const gpu_dspark_cache *d,gpu_dspark_weight w) {
+    return d->h->t[w.i].rows;
+}
+static CUdeviceptr dsp_pos(const gpu_dspark_cache *d,int pos) {
+    return d->positions+8*(size_t)pos*sizeof(int);
+}
+static bool dsp_mv(gpu_dspark_cache *d,gpu_dspark_weight w,CUdeviceptr x,CUdeviceptr y,int in,int out,int n) {
+    return ink2_mv_cols(d->h,w.type,dsp_w(d,w),0,in,out,n,x,y,1);
+}
+static bool dsp_norm(gpu_dspark_cache *d,CUdeviceptr x,CUdeviceptr y,gpu_dspark_weight w,int n,int width) {
+    CUdeviceptr wt=dsp_w(d,w);float eps=d->p.eps;
+    void *args[]={&x,&wt,&y,&n,&width,&eps};
+    KPARAMS_CHECK(k_ink2_rms_rows,args);
+    return cu.LaunchKernel(d->h->f_rms,n,1,1,256,1,1,0,NULL,args,NULL)==0;
+}
+static bool dsp_rope(gpu_dspark_cache *d,CUdeviceptr x,int pos,int n,int heads) {
+    int hd=d->p.hd,vs=heads*hd;rope_args ra={hd,heads,hd/2,1,1};
+    CUdeviceptr pp=dsp_pos(d,pos);
+    void *args[]={&x,&d->fr,&ra,&pp,&vs};
+    KPARAMS_CHECK(k_rope,args);
+    return cu.LaunchKernel(d->rope,(hd/2+31)/32,heads,n,32,1,1,0,NULL,args,NULL)==0;
+}
+static bool dsp_norm_rope(gpu_dspark_cache *d,CUdeviceptr x,gpu_dspark_weight w,int pos,int n,int heads) {
+    return dsp_norm(d,x,x,w,n*heads,d->p.hd)&&dsp_rope(d,x,pos,n,heads);
+}
+static bool dsp_mix(gpu_dspark_cache *d,gpu_dspark_weight mix,gpu_dspark_weight norm,
+                    CUdeviceptr out,int first,int n) {
+    int H=d->p.H,stride=DSPARK_QUEUE;CUdeviceptr coef=dsp_w(d,mix);
+    void *args[]={&d->queue,&coef,&out,&H,&stride,&first,&n};
+    KPARAMS_CHECK(k_dspark_mix,args);
+    return cu.LaunchKernel(d->mix_fn,(H+255)/256,n,1,256,1,1,0,NULL,args,NULL)==0&&
+           dsp_norm(d,out,out,norm,n,H);
+}
+static bool dsp_store(gpu_dspark_cache *d,int l,int pos,int n,CUdeviceptr k,CUdeviceptr v) {
+    int C=d->p.nk*d->p.hd,ring=d->rows[l],q8=0,vq8=0,zero=0;
+    uint64_t off=0;CUdeviceptr tap=0;
+    // No two concurrent writers may alias a local ring slot.
+    if(n>ring){int drop=n-ring;pos+=drop;n=ring;k+=(size_t)drop*C*sizeof(float);v+=(size_t)drop*C*sizeof(float);}
+    CUdeviceptr pp=dsp_pos(d,pos);
+    void *args[]={&k,&v,&d->k[l],&d->v[l],&C,&off,&pp,&q8,&ring,&off,&vq8,&tap,&zero,&zero,&off};
+    KPARAMS_CHECK(k_store_kv,args);
+    return cu.LaunchKernel(d->store,(C+255)/256,n,1,256,1,1,0,NULL,args,NULL)==0;
+}
+bool gpu_dspark_cache_inject(gpu_dspark_cache *d,int pos,int n) {
+    if(!d||pos<0||n<1||n>DSPARK_QUEUE||n>d->p.ctx-pos)return false;
+    pthread_mutex_lock(&d->h->mu);
+    bool ok=cu.CtxSetCurrent(d->h->ctx)==0;
+    int H=d->p.H,C=d->p.nk*d->p.hd;
+    for(int a=0;ok&&a<3;a++) {
+        const gpu_dspark_layer *l=&d->p.l[a];
+        ok=dsp_mix(d,l->mix,l->cn,d->mix,0,n)&&dsp_mv(d,l->kc,d->mix,d->nk,H,C,n)&&
+           dsp_mv(d,l->vc,d->mix,d->nv,H,C,n)&&dsp_norm_rope(d,d->nk,l->kcn,pos,n,d->p.nk)&&
+           dsp_store(d,a,pos,n,d->nk,d->nv);
     }
-    return true;
-}
-bool gpu_dspark_cache_store(gpu_dspark_cache *d,int layer,int pos,int n,const uint16_t *k,const uint16_t *v) {
-    if(!d||layer<0||layer>=3||pos<0||n<1||n>d->ctx-pos||!k||!v)return false;
-    pthread_mutex_lock(&d->h->mu);
-    bool ok=cu.CtxSetCurrent(d->h->ctx)==0&&dspark_store_locked(d,layer,pos,n,k,v);
+    ok=ok&&dsp_mix(d,d->p.rmix,d->p.rn,d->rnn,n-1,1);
     pthread_mutex_unlock(&d->h->mu);
     return ok;
 }
-bool gpu_dspark_attention(gpu_dspark_cache *d,int layer,int pos,const float *q,
-                          const uint16_t *k,const uint16_t *v,float *out) {
-    if(!d||layer<0||layer>=3||pos<0||pos>d->ctx-8||!q||!k||!v||!out)return false;
+static bool dsp_attention(gpu_dspark_cache *d,int l,int pos) {
+    int nh=d->p.nh,hd=d->p.hd,Q=nh*hd;
+    CUdeviceptr kp=d->kcp+(size_t)l*8*sizeof(CUdeviceptr),vp=d->vcp+(size_t)l*8*sizeof(CUdeviceptr);
+    CUdeviceptr pp=dsp_pos(d,pos+7),sinks=0;
+    attn_args aa={.head_dim=hd,.n_head=nh,.n_head_kv=d->p.nk,.n_ctx=d->p.ctx,
+        .scale=1.0f/sqrtf((float)hd),.qs=Q,.os=Q,.window=l==1?0:d->p.window+7,.ring=d->rows[l]};
+    void *pd[]={&d->q,&kp,&vp,&d->scores,&d->part,&aa,&pp};
+    void *pm[]={&d->att,&d->part,&aa,&pp,&sinks};
+    KPARAMS_CHECK(k_attn_dec_seq,pd);KPARAMS_CHECK(k_attn_merge,pm);
+    return cu.LaunchKernel(d->attn,nh,ATTN_SPLITS,8,128,1,1,0,NULL,pd,NULL)==0&&
+           cu.LaunchKernel(d->merge,nh,8,1,128,1,1,0,NULL,pm,NULL)==0;
+}
+static bool dsp_add(gpu_dspark_cache *d,CUdeviceptr x,CUdeviceptr y,int n) {
+    void *args[]={&x,&y,&x,&n};
+    KPARAMS_CHECK(k_ink2_add,args);
+    return cu.LaunchKernel(d->h->f_add,(n+255)/256,1,1,256,1,1,0,NULL,args,NULL)==0;
+}
+static bool dsp_silu(gpu_dspark_cache *d,int n) {
+    void *args[]={&d->gate,&d->up,&n};
+    KPARAMS_CHECK(k_silu_mul,args);
+    return cu.LaunchKernel(d->silu,(n+255)/256,1,1,256,1,1,0,NULL,args,NULL)==0;
+}
+static bool dsp_pick(gpu_dspark_cache *d,CUdeviceptr base,CUdeviceptr markov,CUdeviceptr bias,
+                     int V,float cap,CUdeviceptr id) {
+    void *ar[]={&base,&markov,&bias,&d->arg_scores,&d->arg_ids,&V,&cap};
+    void *af[]={&d->arg_scores,&d->arg_ids,&id};
+    KPARAMS_CHECK(k_dspark_argmax,ar);KPARAMS_CHECK(k_dspark_argmax_finish,af);
+    return cu.LaunchKernel(d->argmax,DSPARK_REDUCE,1,1,256,1,1,0,NULL,ar,NULL)==0&&
+           cu.LaunchKernel(d->finish,1,1,1,256,1,1,0,NULL,af,NULL)==0;
+}
+// TEST-ONLY: exercise the actual two-stage device selection before a draft.
+// The first plateau winner is not the raw maximum and sits in another grid
+// block. An infinite raw maximum and no finite candidates must both refuse.
+bool gpu_dspark_cache_test_argmax(gpu_dspark_cache *d) {
+    enum { N=260 };
+    if(!d||d->p.V<N)return false;
+    float base[N],zero[N]={0};
     pthread_mutex_lock(&d->h->mu);
-    CUdeviceptr kp[8],vp[8],sinks=0;
-    int p[8];
-    for(int i=0;i<8;i++){kp[i]=d->k[layer];vp[i]=d->v[layer];p[i]=pos+7;}
-    int Q=d->nh*d->hd;
-    size_t bytes=sizeof(float)*(size_t)8*Q;
-    attn_args aa={.head_dim=d->hd,.n_head=d->nh,.n_head_kv=d->nk,.n_ctx=d->ctx,
-        .scale=1.0f/sqrtf((float)d->hd),.qs=Q,.os=Q,.window=layer==1?0:d->window+7,
-        .ring=d->rows[layer]};
-    void *pd[]={&d->q,&d->kcp,&d->vcp,&d->scores,&d->part,&aa,&d->pos};
-    void *pm[]={&d->out,&d->part,&aa,&d->pos,&sinks};
-    KPARAMS_CHECK(k_attn_dec_seq,pd);
-    KPARAMS_CHECK(k_attn_merge,pm);
-    bool ok=cu.CtxSetCurrent(d->h->ctx)==0&&dspark_store_locked(d,layer,pos,8,k,v)&&
-        cu.MemcpyHtoD(d->q,q,bytes)==0&&cu.MemcpyHtoD(d->kcp,kp,sizeof kp)==0&&
-        cu.MemcpyHtoD(d->vcp,vp,sizeof vp)==0&&cu.MemcpyHtoD(d->pos,p,sizeof p)==0&&
-        cu.LaunchKernel(d->attn,d->nh,ATTN_SPLITS,8,128,1,1,0,NULL,pd,NULL)==0&&
-        cu.LaunchKernel(d->merge,d->nh,8,1,128,1,1,0,NULL,pm,NULL)==0&&
-        cu.MemcpyDtoH(out,d->out,bytes)==0;
+    bool ok=cu.CtxSetCurrent(d->h->ctx)==0&&
+            cu.MemcpyHtoD(d->markov,zero,sizeof zero)==0&&cu.MemcpyHtoD(d->tmp,zero,sizeof zero)==0;
+    for(int trial=0;ok&&trial<3;trial++) {
+        for(int i=0;i<N;i++)base[i]=trial==2?-INFINITY:-1000.0f;
+        if(trial!=2){base[1]=100000.0f;base[N-2]=trial==1?INFINITY:1000000.0f;}
+        int got=-2;
+        ok=cu.MemcpyHtoD(d->logits,base,sizeof base)==0&&
+           dsp_pick(d,d->logits,d->markov,d->tmp,N,30.0f,d->ids)&&
+           cu.MemcpyDtoH(&got,d->ids,sizeof got)==0&&got==(trial==0?1:-1);
+    }
     pthread_mutex_unlock(&d->h->mu);
     return ok;
+}
+bool gpu_dspark_cache_propose(gpu_dspark_cache *d,int anchor,int pos,const float *anchor_row,int32_t out[7]) {
+    if(!d||!out||!anchor_row||anchor<0||anchor>=d->p.V||pos<=0||pos>d->p.ctx-8)return false;
+    pthread_mutex_lock(&d->h->mu);
+    int H=d->p.H,F=d->p.F,R=d->p.R,V=d->p.V,Q=d->p.nh*d->p.hd,C=d->p.nk*d->p.hd;
+    const size_t fb=sizeof(float);
+    bool ok=cu.CtxSetCurrent(d->h->ctx)==0;
+    // The anchor row is input, not an intermediate bounce. Its source table
+    // remains on the host; pinned staging makes this one upload asynchronous.
+    memcpy(d->anchor_host,anchor_row,(size_t)H*fb);
+    CUdeviceptr mask=dsp_w(d,d->p.mask);int q8=d->p.mask.type==T_Q8_0;
+    void *mask_args[]={&mask,&d->x,&d->state,&H,&R,&q8};
+    KPARAMS_CHECK(k_dspark_mask,mask_args);
+    ok=ok&&cu.MemcpyHtoDAsync(d->x,d->anchor_host,(size_t)H*fb,NULL)==0&&
+        dsp_norm(d,d->x,d->x,d->p.en,1,H)&&
+        cu.LaunchKernel(d->mask_fn,(7*H+255)/256,1,1,256,1,1,0,NULL,mask_args,NULL)==0;
+    for(int a=0;ok&&a<3;a++) {
+        const gpu_dspark_layer *l=&d->p.l[a];
+        ok=dsp_norm(d,d->x,d->xn,l->an,8,H)&&dsp_mv(d,l->q,d->xn,d->q,H,Q,8)&&
+           dsp_mv(d,l->k,d->xn,d->nk,H,C,8)&&dsp_mv(d,l->v,d->xn,d->nv,H,C,8)&&
+           dsp_norm_rope(d,d->q,l->qn,pos,8,d->p.nh)&&dsp_norm_rope(d,d->nk,l->kn,pos,8,d->p.nk)&&
+           dsp_store(d,a,pos,8,d->nk,d->nv)&&dsp_attention(d,a,pos)&&
+           dsp_mv(d,l->o,d->att,d->tmp,Q,H,8)&&dsp_add(d,d->x,d->tmp,8*H)&&
+           dsp_norm(d,d->x,d->xn,l->fn,8,H)&&dsp_mv(d,l->gate,d->xn,d->gate,H,F,8)&&
+           dsp_mv(d,l->up,d->xn,d->up,H,F,8)&&dsp_silu(d,8*F)&&
+           dsp_mv(d,l->down,d->gate,d->tmp,F,H,8)&&dsp_add(d,d->x,d->tmp,8*H);
+    }
+    CUdeviceptr xn=d->xn+(size_t)H*fb, x=d->x+(size_t)H*fb;
+    ok=ok&&dsp_norm(d,x,xn,d->p.norm,7,H)&&
+       ink2_mv_cols(d->h,d->p.head.type,d->target->t[d->p.head.i].rows,0,H,V,7,xn,d->logits,1);
+    CUdeviceptr w1=dsp_w(d,d->p.w1),jb=dsp_w(d,d->p.jb),b2=dsp_w(d,d->p.b2);
+    int wq8=d->p.w1.type==T_Q8_0;float cap=d->p.cap;
+    for(int t=0;ok&&t<7;t++) {
+        CUdeviceptr h=xn+(size_t)t*H*fb,base=d->logits+(size_t)t*V*fb,id=d->ids+(size_t)t*sizeof(int);
+        void *ji[]={&w1,&d->state,&h,&d->rnn,&d->ids,&d->joint_in,&H,&R,&V,&anchor,&t,&wq8};
+        void *js[]={&d->joint_out,&jb,&d->state,&d->joint_in,&R};
+        KPARAMS_CHECK(k_dspark_markov_in,ji);KPARAMS_CHECK(k_dspark_markov_state,js);
+        ok=cu.LaunchKernel(d->joint_fn,(2*H+2*R+255)/256,1,1,256,1,1,0,NULL,ji,NULL)==0&&
+           dsp_mv(d,d->p.joint,d->joint_in,d->joint_out,2*H+2*R,3*R,1)&&
+           cu.LaunchKernel(d->state_fn,(R+255)/256,1,1,256,1,1,0,NULL,js,NULL)==0&&
+           dsp_mv(d,d->p.w2,d->joint_in,d->markov,R,V,1)&&
+           dsp_pick(d,base,d->markov,b2,V,cap,id);
+    }
+    if(ok&&cu.MemcpyDtoH(out,d->ids,7*sizeof(int32_t))==0) {
+        d->transfers[0]++;d->transfers[1]+=7*sizeof(int32_t);
+        for(int i=0;i<7;i++)if(out[i]<0||out[i]>=V)ok=false;
+    } else {ok=false;cu.CtxSynchronize();}
+    pthread_mutex_unlock(&d->h->mu);
+    return ok;
+}
+void gpu_dspark_cache_transfers(const gpu_dspark_cache *d,uint64_t counts[4]) {
+    if(d)memcpy(counts,d->transfers,sizeof d->transfers);else memset(counts,0,4*sizeof *counts);
 }
 bool gpu_ink2_lin(gpu_ink2 *h, int i, int type, size_t row_bytes, int64_t row0, int n_out, int n_in, int T,
                   const float *x, float *y, float scale) {
@@ -15749,50 +15907,75 @@ struct gpu_ink2_kv { gpu_ink2 *h; int n_app; int *rows, *C; CUdeviceptr *k, *v, 
                      // D1d.3b: the post convolutions' device copies, [n_app][2][post_rows][post_H] (0 until
                      // gpu_ink2_kv_post_init)
                      CUdeviceptr post; int post_rows, post_H; size_t post_bytes;
-                     CUdeviceptr tap_dev; float *tap_stage, *tap_host;
+                     CUdeviceptr tap_dev, tap_verify; bool tap_capture;
                      int tap_H, tap_rows, tap_stride, tap_offset; size_t tap_bytes; };
 bool gpu_ink2_taps_reserve(gpu_ink2_kv *kv, int H, int rows) {
-    if (!kv || H <= 0 || rows <= 0 || kv->tap_dev ||
-        cu.CtxSetCurrent(kv->h->ctx) != 0) return false;
-    size_t bytes = sizeof(float) * 4 * (size_t)H * rows;
-    kv->tap_stage = malloc(bytes);
-    if (!kv->tap_stage || ink2_mem_alloc(&kv->tap_dev, bytes) != 0) {
-        free(kv->tap_stage); kv->tap_stage = NULL; kv->tap_dev = 0;
+    if(!kv||H<=0||rows<8||kv->tap_dev||!cu.MemcpyDtoDAsync||
+       cu.CtxSetCurrent(kv->h->ctx)!=0)return false;
+    size_t bytes=sizeof(float)*4*(size_t)H*rows,verify=sizeof(float)*4*(size_t)H*8;
+    if(ink2_mem_alloc(&kv->tap_dev,bytes)!=0||ink2_mem_alloc(&kv->tap_verify,verify)!=0) {
+        if(kv->tap_dev)cu.MemFree(kv->tap_dev);
+        if(kv->tap_verify)cu.MemFree(kv->tap_verify);
+        kv->tap_dev=kv->tap_verify=0;
         return false;
     }
-    kv->tap_H = H; kv->tap_rows = rows; kv->tap_bytes = bytes; kv->bytes += bytes;
+    kv->tap_H=H;kv->tap_rows=rows;kv->tap_bytes=bytes+verify;kv->bytes+=kv->tap_bytes;
     return true;
 }
-void gpu_ink2_taps_set(gpu_ink2_kv *kv, float *host, int stride, int offset) {
-    if (!kv) return;
-    kv->tap_host = host; kv->tap_stride = stride; kv->tap_offset = offset;
+void gpu_ink2_taps_set(gpu_ink2_kv *kv,bool capture,int stride,int offset) {
+    if(!kv)return;
+    kv->tap_capture=capture;kv->tap_stride=stride;kv->tap_offset=offset;
 }
 void gpu_ink2_taps_free(gpu_ink2_kv *kv) {
-    if (!kv) return;
-    if (kv->tap_dev && cu.CtxSetCurrent(kv->h->ctx) == 0) cu.MemFree(kv->tap_dev);
-    kv->tap_dev = 0; kv->tap_host = NULL;
-    free(kv->tap_stage); kv->tap_stage = NULL;
-    kv->bytes -= kv->tap_bytes; kv->tap_bytes = 0;
+    if(!kv)return;
+    if(kv->tap_dev&&cu.CtxSetCurrent(kv->h->ctx)==0) {
+        cu.MemFree(kv->tap_dev);cu.MemFree(kv->tap_verify);
+    }
+    kv->tap_dev=kv->tap_verify=0;kv->tap_capture=false;
+    kv->bytes-=kv->tap_bytes;kv->tap_bytes=0;
 }
-static bool ink2_tap_put(gpu_ink2_kv *kv, int a, CUdeviceptr x, int T, int H) {
-    if (!kv->tap_host) return true;
-    int tap = a == 5 ? 0 : a == 23 ? 1 : a == 41 ? 2 : a == 48 ? 3 : -1;
-    if (tap < 0) return true;
-    if (!kv->tap_dev || H != kv->tap_H || T > kv->tap_rows) return false;
-    size_t bytes = sizeof(float) * (size_t)T * H;
-    CUdeviceptr dst = kv->tap_dev + (size_t)tap * bytes;
-    return (cu.MemcpyDtoDAsync ? cu.MemcpyDtoDAsync(dst, x, bytes, NULL) :
-                                 cu.MemcpyDtoD(dst, x, bytes)) == 0;
+static bool ink2_tap_put(gpu_ink2_kv *kv,int a,CUdeviceptr x,int T,int H) {
+    if(!kv->tap_capture)return true;
+    int tap=a==5?0:a==23?1:a==41?2:a==48?3:-1;
+    if(tap<0)return true;
+    if(!kv->tap_dev||H!=kv->tap_H||kv->tap_stride>kv->tap_rows||kv->tap_offset<0||
+       T>kv->tap_stride-kv->tap_offset)return false;
+    size_t bytes=sizeof(float)*(size_t)T*H;
+    CUdeviceptr dst=kv->tap_dev+sizeof(float)*((size_t)tap*kv->tap_stride+kv->tap_offset)*H;
+    return cu.MemcpyDtoDAsync(dst,x,bytes,NULL)==0;
 }
-static bool ink2_taps_finish(gpu_ink2_kv *kv, int T, int H) {
-    if (!kv->tap_host) return true;
-    size_t TH = (size_t)T * H, bytes = TH * sizeof(float);
-    if (kv->tap_offset < 0 || T > kv->tap_stride - kv->tap_offset ||
-        cu.MemcpyDtoH(kv->tap_stage, kv->tap_dev, 4 * bytes) != 0) return false;
-    for (int k = 0; k < 4; k++)
-        memcpy(kv->tap_host + ((size_t)k * kv->tap_stride + kv->tap_offset) * H,
-               kv->tap_stage + (size_t)k * TH, bytes);
-    return true;
+// Preserve the candidate taps in a disjoint eight-row journal. Host rows
+// originate in a genuine host target forward; resident rows never leave CUDA.
+bool gpu_ink2_taps_defer(gpu_ink2_kv *kv,const float *host,int n,int at,int total) {
+    if(!kv||!kv->tap_verify||n<=0||at<0||total>8||n>total-at)return false;
+    pthread_mutex_lock(&kv->h->mu);
+    bool ok=cu.CtxSetCurrent(kv->h->ctx)==0;
+    size_t H=kv->tap_H,bytes=(size_t)n*H*sizeof(float);
+    for(int k=0;ok&&k<4;k++) {
+        CUdeviceptr dst=kv->tap_verify+((size_t)k*total+at)*H*sizeof(float);
+        ok=host?cu.MemcpyHtoD(dst,host+(size_t)k*n*H,bytes)==0:
+                cu.MemcpyDtoDAsync(dst,kv->tap_dev+(size_t)k*n*H*sizeof(float),bytes,NULL)==0;
+    }
+    pthread_mutex_unlock(&kv->h->mu);
+    return ok;
+}
+bool gpu_dspark_cache_taps(gpu_dspark_cache *d,gpu_ink2_kv *kv,const float *host,
+                           bool verified,int stride,int from,int to,int n) {
+    if(!d||!kv||kv->h->ctx!=d->h->ctx||kv->tap_H!=d->p.H||n<=0||from<0||to<0||
+       n>stride-from||n>DSPARK_QUEUE-to||(!host&&(!kv->tap_dev||stride>(verified?8:kv->tap_rows))))return false;
+    pthread_mutex_lock(&d->h->mu);
+    bool ok=cu.CtxSetCurrent(d->h->ctx)==0;
+    size_t H=d->p.H,bytes=(size_t)n*H*sizeof(float);
+    CUdeviceptr src=verified?kv->tap_verify:kv->tap_dev;
+    for(int k=0;ok&&k<4;k++) {
+        CUdeviceptr dst=d->queue+((size_t)k*DSPARK_QUEUE+to)*H*sizeof(float);
+        size_t off=((size_t)k*stride+from)*H;
+        ok=host?cu.MemcpyHtoD(dst,host+off,bytes)==0:
+                cu.MemcpyDtoDAsync(dst,src+off*sizeof(float),bytes,NULL)==0;
+    }
+    if(ok)d->transfers[host?2:3]+=4*bytes;
+    pthread_mutex_unlock(&d->h->mu);
+    return ok;
 }
 // D1d.3b: application app's post convolution k (0 post_attention, 1 post_mlp) history on the device
 static CUdeviceptr ink2_kv_post(const gpu_ink2_kv *kv, int app, int k) {
@@ -16841,7 +17024,7 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
             ok = st_read(h, S, TEN(P->i_msg_q) + fb * (size_t)(A->block - P->loop_start) * 4 * H, 4, RAW(ST_LAST),
                          Q->msg_off, Q->msg_n, S->msgs);
         const CUdeviceptr x = RAW(Q->x), y = RAW(Q->y);
-        if (ok && kv->tap_host) ok = ink2_tap_put(kv, a, x, 1, H);
+        if (ok && kv->tap_capture) ok = ink2_tap_put(kv, a, x, 1, H);
         // 1. the attention inputs: attention_input (1 or 3 queries), or at layer 0 x itself (q = k = v = x)
         if (ok && A->block > 0) ok = st_read(h, S, TEN(A->i_read_q), A->n_read, x, Q->attn_off, Q->attn_n, S->rd);
         else for (int r = 0; ok && r < A->n_read; r++) ok = st_copy(S->rd + fb * (size_t)r * H, x, (size_t)H);
@@ -16878,7 +17061,7 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
     // final_input over the block states and the last hidden state, model.norm, the head, the softcap; the row down
     ok = ok && st_read(h, S, TEN(P->i_final_q), 1, RAW(S->final_x), S->final_off, S->final_n, S->fin) &&
          st_rms(h, S->fin, TEN(P->i_norm), S->hn, H, P->eps) &&
-         (!kv->tap_host || ink2_tap_put(kv, 48, S->hn, 1, H)) &&
+         (!kv->tap_capture || ink2_tap_put(kv, 48, S->hn, 1, H)) &&
          ink2_mv_cols(h, P->t_head, TEN(P->i_head), 0, H, P->V, 1, S->hn, S->logits, 1.0f);
     if (ok) {
         int V = P->V;
@@ -16889,7 +17072,6 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
         ok = cu.LaunchKernel(h->f_softcap, (unsigned)((V + 255) / 256), 1, 1, 256, 1, 1, 0, NULL, p, NULL) == 0 &&
              st_dtoh(h, logits, S->logits, fb * (size_t)P->V, false);   // the null stream: after every launch above
     }
-    if (ok && kv->tap_host) ok = ink2_taps_finish(kv, 1, H);
     if (ok) h->n_steps++;
     pthread_mutex_unlock(&h->mu);
 #undef RAW
@@ -17092,7 +17274,7 @@ bool gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *e
                  pr_attend(h, S, T, q + fb * 3 * (size_t)H, 1, Q->msg_n, m3, (int)TH);
         }
         const CUdeviceptr x = PRAW(Q->x), y = PRAW(Q->y), rd = h->mx;
-        if (ok && kv->tap_host) ok = ink2_tap_put(kv, a, x, T, H);
+        if (ok && kv->tap_capture) ok = ink2_tap_put(kv, a, x, T, H);
         // 1. the attention inputs: attention_input (1 or 3 queries), or at layer 0 x itself
         if (ok && A->block > 0)
             ok = pr_pack(h, S, T, x, Q->attn_off, Q->attn_n) &&
@@ -17132,7 +17314,7 @@ bool gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *e
     const CUdeviceptr fin = S->act, hn = S->act + fb * slab, lg = S->act + fb * (2 * slab + xp * (size_t)H);
     ok = ok && pr_pack(h, S, T, PRAW(S->fin[2]), S->fin[0], S->fin[1]) &&
          pr_attend(h, S, T, PTEN(P->i_final_q), 1, S->fin[1], fin, (int)TH);
-    if (ok && kv->tap_host)
+    if (ok && kv->tap_capture)
         ok = pr_rms(h, fin, PTEN(P->i_norm), hn, T, H, P->eps) &&
              ink2_tap_put(kv, 48, hn, T, H);
     if (ok && logits) {
@@ -17152,7 +17334,6 @@ bool gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *e
                  cu.MemcpyDtoH(logits + (size_t)c0 * V, lg, fb * (size_t)nv) == 0;   // the null stream: after its launches
         }
     }
-    if (ok && kv->tap_host) ok = ink2_taps_finish(kv, T, H);
     if (ok) h->n_prompts++;
     pthread_mutex_unlock(&h->mu);
     free(pos);

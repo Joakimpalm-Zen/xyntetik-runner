@@ -34,11 +34,14 @@ bool   model_inkling2_verify_enable(model_t *m);
 bool   model_inkling2_verify_enabled(const model_t *m);
 bool   model_inkling2_verify_begin(model_t *m, const int32_t *tokens, int n, int pos);
 // Tap sink receives committed logical visits [4][n][hidden]; never speculative tail rows.
-typedef void (*ink2_tap_sink)(void *ud, int pos, int n, const float *taps);
+// NULL taps on CUDA name the device slab; verified selects its journal.
+// n == 0 reports a tap-copy failure without invalidating the target.
+typedef void (*ink2_tap_sink)(void *ud, int pos, int n, const float *taps, bool verified);
 bool   model_inkling2_taps_bind(model_t *m, ink2_tap_sink sink, void *ud);
 void   model_inkling2_taps_unbind(model_t *m);
 struct gpu_ink2;
-struct gpu_ink2 *model_inkling2_draft_device(model_t *m, int *head_index);
+struct gpu_ink2_kv;
+struct gpu_ink2 *model_inkling2_draft_device(model_t *m, int *head_index, struct gpu_ink2_kv **kv);
 bool   model_inkling2_verify_poisoned(const model_t *m);
 bool   model_inkling2_verify_commit(model_t *m, int accepted);
 size_t model_inkling2_verify_journal_bytes(const model_t *m);

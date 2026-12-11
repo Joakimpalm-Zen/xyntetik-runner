@@ -75,7 +75,7 @@ static bool identity(model_t *m,const char *path) {
     if(!model_inkling2_test_state(m,gold_state,state,false)||
        !model_inkling2_test_state(m,warm,state,true))goto done;
     d=dspark_load(path,m);
-    if(!d)goto done;
+    if(!d||!dspark_test_device_argmax(d))goto done;
     lg=model_forward_batch(m,prompt,P,0,true);
     if(!lg||best(lg,m->n_vocab)!=gold[0]||
        !model_inkling2_test_state(m,actual,state,false)||memcmp(warm,actual,state))goto done;
@@ -132,6 +132,14 @@ static bool identity(model_t *m,const char *path) {
     if(!model_inkling2_test_state(m,actual,state,false)||memcmp(actual,gold_state,state))goto done;
     printf("DSpark %d greedy tokens, state %zu bytes exact; full=%d partial=%d reject=%d actual=%d\n",
            N,state,full,partial,reject,actual_rounds);
+    uint64_t transfers[4];
+    dspark_test_transfers(d,transfers);
+    if(model_inkling2_cuda(m)) {
+        if(!transfers[0]||transfers[1]!=28*transfers[0]||!transfers[3])goto done;
+        printf("DSpark resident: %llu draft reads, %llu D2H bytes, %llu queue H2D bytes, %llu queue D2D bytes\n",
+               (unsigned long long)transfers[0],(unsigned long long)transfers[1],
+               (unsigned long long)transfers[2],(unsigned long long)transfers[3]);
+    } else if(transfers[0]||transfers[1]||transfers[2]||transfers[3])goto done;
     ok=full&&partial&&reject&&actual_rounds;
 done:
     dspark_free(d);free(warm);free(gold_state);free(actual);free(zero);free(logits);

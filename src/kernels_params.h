@@ -39,6 +39,12 @@
 #define KPARAMS_k_attn_tile8            10
 #define KPARAMS_k_axpy_sigmoid          6
 #define KPARAMS_k_colabsmax             5
+#define KPARAMS_k_dspark_argmax         7
+#define KPARAMS_k_dspark_argmax_finish  3
+#define KPARAMS_k_dspark_markov_in      12
+#define KPARAMS_k_dspark_markov_state   5
+#define KPARAMS_k_dspark_mask           6
+#define KPARAMS_k_dspark_mix            7
 #define KPARAMS_k_gelu_erf_mul          3
 #define KPARAMS_k_gelu_mul              3
 #define KPARAMS_k_gemm2_80_iq1_m        6

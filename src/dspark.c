@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <limits.h>
 
 enum { BLOCK = 8, TAPS = 4, LAYERS = 3, QUEUE = 64 };
 typedef struct {
@@ -32,11 +33,11 @@ struct dspark {
     float *state, *joint_in, *joint_out, *markov;
     gpu_ink2 *dev, *target_dev;
     gpu_dspark_cache *dev_cache;
+    gpu_ink2_kv *target_kv;
     uint16_t *cache_k, *cache_v;
     int head_i, dev_i[58];
     bool bound, failed, muted;
 };
-static size_t max2(size_t a, size_t b) { return a > b ? a : b; }
 static uint64_t round_alloc(uint64_t n) {
     uint64_t a = n >= 1024*1024 ? 2*1024*1024 : 512;
     return ((n + a - 1) / a) * a;
@@ -61,8 +62,8 @@ uint64_t dspark_fit_bytes(const char *path, int ctx, int batch, uint64_t *host) 
         uint64_t win = gguf_get_u32(&g,"dflash.attention.sliding_window",0);
         uint64_t V = gguf_get(&g,"tokenizer.ggml.tokens") ? gguf_get(&g,"tokenizer.ggml.tokens")->arr_n : 0;
         // Bounds also used by the loader. Conservative charge for the
-        // companion's resident tensors, both product reservations, target tap
-        // staging and allocator rounding. Draft K/V is on the host.
+        // companion's resident tensors, workspace, independent F16 K/V,
+        // target tap slabs and allocator rounding.
         if (H && H <= 8192 && F && F <= 32768 && V && V <= 400000 && C && C<=16384 && Q && Q<=16384 && g.n_tensors == 58) {
             for (uint64_t i = 0; i < g.n_tensors; i++) {
                 if(g.tensors[i].nbytes > 512ull*1024*1024) {
@@ -72,19 +73,20 @@ uint64_t dspark_fit_bytes(const char *path, int ctx, int batch, uint64_t *host) 
             }
             uint64_t B = batch > 0 ? (uint64_t)batch : 256;
             if (ctx > 0 && B > (uint64_t)ctx) B = ctx;
-            uint64_t W = max2(max2(H,F),max2(Q,2*H+512));
             uint64_t N = ctx>0?(uint64_t)ctx:4096;
             if(win>N)win=N;
             if(host) *host=gguf_mapped_size(&g)+4*C*(N+2*win)
                   + 4*(QUEUE*(5*H+3*C)+8*B*H+32*H+8*(3*H+2*Q+2*C+2*F)+8*V+H+2048);
-            total += round_alloc((QUEUE+16)*W*4) + round_alloc(max2(QUEUE*W,V)*4)
-                   + round_alloc(7*V*4) + round_alloc(7*H*4+16*H*4)
-                   + round_alloc(B*4*H*4);
+            const gguf_tensor *w1=gguf_find_tensor(&g,"markov_w1.weight");
+            uint64_t R=w1?w1->ne[0]:256;
+            uint64_t hd=gguf_get_u32(&g,"dflash.attention.key_length",1);
+            if(!hd || hd>256 || R>256 || N>INT_MAX) {gguf_close(&g);return 0;}
             uint64_t local=win+7<N?win+7:N;
-            total += 4*round_alloc(2*local*C)+2*round_alloc(2*N*C)
-                   + 2*round_alloc(8*Q*4)+round_alloc(8*(Q/(gguf_get_u32(&g,"dflash.attention.key_length",1)))*N*4)
-                   + round_alloc(8*(Q/(gguf_get_u32(&g,"dflash.attention.key_length",1)))*8*
-                                 (gguf_get_u32(&g,"dflash.attention.key_length",1)+2)*4)+1536;
+            total += round_alloc(gpu_dspark_work_floats((int)H,(int)F,(int)Q,(int)C,(int)R,(int)V,
+                                                        (int)(Q/hd),(int)hd,(int)N)*sizeof(float))
+                   + 4*round_alloc(2*local*C)+2*round_alloc(2*N*C)
+                   + round_alloc(8*N*sizeof(int)) + 2*round_alloc(3*8*sizeof(uint64_t))
+                   + round_alloc(7*sizeof(int)) + round_alloc(B*4*H*4) + round_alloc(8*4*H*4);
         }
     }
     gguf_close(&g);
@@ -158,11 +160,6 @@ static void dot_rows(void *ctx,int i0,int i1) {
 }
 static bool product(dspark *d,const gguf_tensor *w,int n,const float *x,float *y,int out) {
     int in=(int)w->ne[0];
-    if(d->dev) {
-        if(w==d->head) return gpu_ink2_lin(d->target_dev,d->head_i,w->type,ggml_row_size(w->type,in),0,out,in,n,x,y,1);
-        size_t i=(size_t)(w-d->gf.tensors);
-        return i<58 && d->dev_i[i]>=0 && gpu_ink2_lin(d->dev,d->dev_i[i],w->type,ggml_row_size(w->type,in),0,out,in,n,x,y,1);
-    }
     dot_job j={w,x,y,n,in,out}; tpool_run(d->target->tp,dot_rows,&j,out);
     return true;
 }
@@ -198,6 +195,11 @@ static bool inject(dspark *d) {
     int n=d->nq,H=d->H,C=d->C;
     if(!n) return true;
     if(d->pos+n>d->ctx) return false;
+    if(d->dev_cache) {
+        if(!gpu_dspark_cache_inject(d->dev_cache,d->pos,n))return false;
+        d->pos+=n;d->nq=0;
+        return true;
+    }
     for(int a=0;a<LAYERS;a++) {
         draft_layer *l=&d->l[a];
         for(int t=0;t<n;t++) mix_features(d,d->mix+(size_t)t*H,d->queue+(size_t)t*4*H,l->mix,l->cn);
@@ -206,17 +208,16 @@ static bool inject(dspark *d) {
             float *k=d->nkbuf+(size_t)t*C,*v=d->nvbuf+(size_t)t*C;
             for(int h=0;h<d->nk;h++) norm(k+(size_t)h*d->hd,k+(size_t)h*d->hd,l->kcn,d->hd,d->eps);
             rope(d,k,d->pos+t,d->nk);
-            size_t at=d->dev_cache ? (size_t)t*C : (size_t)((d->pos+t)%l->rows)*C;
-            uint16_t *keys=d->dev_cache?d->cache_k:l->keys,*vals=d->dev_cache?d->cache_v:l->vals;
+            size_t at=(size_t)((d->pos+t)%l->rows)*C;
+            uint16_t *keys=l->keys,*vals=l->vals;
             for(int i=0;i<C;i++) {keys[at+i]=f32_to_f16(k[i]);vals[at+i]=f32_to_f16(v[i]);}
         }
-        if(d->dev_cache&&!gpu_dspark_cache_store(d->dev_cache,a,d->pos,n,d->cache_k,d->cache_v))return false;
     }
     mix_features(d,d->rnn,d->queue+(size_t)(n-1)*4*H,d->rmix,d->rn);
     d->pos+=n;d->nq=0;
     return true;
 }
-static void receive_taps(void *ud,int pos,int n,const float *taps);
+static void receive_taps(void *ud,int pos,int n,const float *taps,bool verified);
 void dspark_reset(dspark *d) {
     if(!d)return;
     d->pos=d->nq=0;
@@ -241,11 +242,24 @@ void dspark_mute(dspark *d) {
 }
 bool dspark_available(const dspark *d) { return d&&!d->failed&&!d->muted; }
 bool dspark_faulted(const dspark *d) { return !d||d->failed; }
-static void receive_taps(void *ud,int pos,int n,const float *taps) {
+static void receive_taps(void *ud,int pos,int n,const float *taps,bool verified) {
     dspark *d=ud; int H=d->H;
+    if(n<=0){dspark_disable(d);return;}
     if(pos==0) dspark_reset(d);
     if(d->failed||d->muted) return;
     if(pos!=d->pos+d->nq || pos+n>d->ctx) {dspark_disable(d);return;}
+    if(d->dev_cache) {
+        for(int at=0;at<n;) {
+            int take=n-at<QUEUE-d->nq?n-at:QUEUE-d->nq;
+            if(!gpu_dspark_cache_taps(d->dev_cache,d->target_kv,taps,verified,n,at,d->nq,take)) {
+                dspark_disable(d);return;
+            }
+            at+=take;d->nq+=take;
+            if(d->nq==QUEUE&&!inject(d)){dspark_disable(d);return;}
+        }
+        return;
+    }
+    if(!taps){dspark_disable(d);return;}
     for(int t=0;t<n;t++) {
         for(int k=0;k<4;k++)
             memcpy(d->queue+((size_t)d->nq*4+k)*H,taps+((size_t)k*n+t)*H,(size_t)H*sizeof(float));
@@ -313,6 +327,13 @@ bool dspark_propose(dspark *d,int anchor,int pos,int32_t out[7]) {
     if(!dspark_available(d)||anchor<0||anchor>=d->V||pos<=0||pos>d->ctx-BLOCK||
         pos!=d->pos+d->nq||!inject(d)) goto fail;
     int H=d->H,C=d->C,Q=d->Q,F=d->F,R=d->R,V=d->V;
+    if(d->dev_cache) {
+        // The target embedding table is deliberately host-resident. This one
+        // input row is staged once; every draft intermediate stays on CUDA.
+        row(d->emb,anchor,d->x);
+        if(!gpu_dspark_cache_propose(d->dev_cache,anchor,pos,d->x,out))goto fail;
+        return true;
+    }
     row(d->emb,anchor,d->x);norm(d->x,d->x,d->en,H,d->eps);
     for(int t=1;t<BLOCK;t++) row(d->mask,t-1,d->x+(size_t)t*H);
     for(int a=0;a<LAYERS;a++) {
@@ -328,16 +349,10 @@ bool dspark_propose(dspark *d,int anchor,int pos,int32_t out[7]) {
         }
         for(int i=0;i<BLOCK*C;i++) {
             d->cache_k[i]=f32_to_f16(d->k[i]);d->cache_v[i]=f32_to_f16(d->v[i]);
-            if(!d->dev_cache) {
-                d->k[i]=f16_to_f32(d->cache_k[i]);d->v[i]=f16_to_f32(d->cache_v[i]);
-            }
+            d->k[i]=f16_to_f32(d->cache_k[i]);d->v[i]=f16_to_f32(d->cache_v[i]);
         }
-        if(d->dev_cache) {
-            if(!gpu_dspark_attention(d->dev_cache,a,pos,d->q,d->cache_k,d->cache_v,d->att))goto fail;
-        } else {
-            int start=a!=1&&pos>=d->window?pos-d->window+1:0;
-            att_job j={d,l,start,pos};tpool_run(d->target->tp,attention,&j,BLOCK*d->nh);
-        }
+        int start=a!=1&&pos>=d->window?pos-d->window+1:0;
+        att_job j={d,l,start,pos};tpool_run(d->target->tp,attention,&j,BLOCK*d->nh);
         if(!product(d,l->o,BLOCK,d->att,d->tmp,H)) goto fail;
         for(int i=0;i<BLOCK*H;i++)d->x[i]+=d->tmp[i];
         for(int t=0;t<BLOCK;t++) norm(d->xn+(size_t)t*H,d->x+(size_t)t*H,l->fn,H,d->eps);
@@ -373,6 +388,12 @@ bool dspark_propose(dspark *d,int anchor,int pos,int32_t out[7]) {
     return true;
 fail:
     dspark_disable(d);return false;
+}
+bool dspark_test_device_argmax(dspark *d) {
+    return d&&(!d->dev_cache||gpu_dspark_cache_test_argmax(d->dev_cache));
+}
+void dspark_test_transfers(const dspark *d,uint64_t counts[4]) {
+    gpu_dspark_cache_transfers(d?d->dev_cache:NULL,counts);
 }
 void dspark_free(dspark *d) {
     if(!d)return;
@@ -462,17 +483,29 @@ dspark *dspark_load(const char *path,model_t *m) {
             fprintf(stderr,"error: DSpark CUDA requires resident experts and an eight-row prompt program\n");
             goto fail;
         }
-        d->target_dev=model_inkling2_draft_device(m,&d->head_i);
+        d->target_dev=model_inkling2_draft_device(m,&d->head_i,&d->target_kv);
         if(!d->target_dev||!(d->dev=gpu_ink2_bind()))goto fail;
         for(int i=0;i<58;i++) {
             gguf_tensor *w=&g->tensors[i];d->dev_i[i]=-1;
-            if(w->n_dims!=2||w==d->w1||w==d->mask)continue;
-            if(!gpu_ink2_runs(d->dev,w->type)||(d->dev_i[i]=gpu_ink2_put(d->dev,w->data,w->nbytes,NULL,0))<0)goto fail;
+            if((w->n_dims==2&&!gpu_ink2_runs(d->dev,w->type))||
+               (d->dev_i[i]=gpu_ink2_put(d->dev,w->data,w->nbytes,NULL,0))<0)goto fail;
         }
-        size_t width=max2(max2(H,F),max2(Q,2*H+2*R));
-        if(!gpu_ink2_reserve(d->dev,(QUEUE+16)*width*sizeof(float),max2((size_t)QUEUE*width,V)*sizeof(float))||
-            !gpu_ink2_reserve(d->target_dev,(7+16)*(size_t)H*sizeof(float),7*(size_t)V*sizeof(float)))goto fail;
-        d->dev_cache=gpu_dspark_cache_new(d->dev,d->ctx,d->window,d->nh,d->nk,d->hd);
+        gpu_dspark_plan plan={.H=H,.F=F,.nh=d->nh,.nk=d->nk,.hd=d->hd,.R=R,.V=V,
+            .ctx=d->ctx,.window=d->window,.eps=d->eps,.cap=d->cap,
+            .head={d->head_i,d->head->type}};
+        for(int j=0;j<d->hd/2;j++)plan.rope_freq[j]=powf(d->rope,-2.0f*j/d->hd);
+#define DW(w) ((gpu_dspark_weight){d->dev_i[(w)-g->tensors],(w)->type})
+#define LP(field) plan.l[a].field=DW(d->l[a].field)
+        for(int a=0;a<LAYERS;a++) {
+            LP(mix);LP(cn);LP(an);LP(fn);LP(qn);LP(kn);LP(kcn);LP(q);LP(k);LP(v);
+            LP(kc);LP(vc);LP(o);LP(gate);LP(up);LP(down);
+        }
+#undef LP
+#define DP(field) plan.field=DW(d->field)
+        DP(rmix);DP(rn);DP(w1);DP(w2);DP(b2);DP(joint);DP(jb);DP(mask);DP(norm);DP(en);
+#undef DP
+#undef DW
+        d->dev_cache=gpu_dspark_cache_new(d->dev,d->target_dev,&plan);
         if(!d->dev_cache)goto fail;
     } else for(int a=0;a<LAYERS;a++) {
         draft_layer *l=&d->l[a];l->rows=a==1||d->window>d->ctx?d->ctx:d->window;

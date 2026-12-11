@@ -793,15 +793,48 @@ bool       gpu_batch_tiles_used(const gpu_batch *b);
 // gpu_ink2_get copies tensor i back (rows: the bytes put; scale: the factors put, or NULL). The test-only readback
 // (model_inkling2_cuda_readback) decodes both sides with dequant_row and compares them bit for bit.
 typedef struct gpu_ink2 gpu_ink2;
-// A companion's independent F16 context/cache and noncausal width-eight
-// attention. Noise rows only occupy positions beyond the committed cursor.
+// The companion owns its independent F16 context and resident draft workspace.
+typedef struct gpu_ink2_kv gpu_ink2_kv;
 typedef struct gpu_dspark_cache gpu_dspark_cache;
-gpu_dspark_cache *gpu_dspark_cache_new(gpu_ink2 *h, int ctx, int window, int nh, int nk, int hd);
+typedef struct { int i, type; } gpu_dspark_weight;
+typedef struct {
+    gpu_dspark_weight mix, cn, an, fn, qn, kn, kcn;
+    gpu_dspark_weight q, k, v, kc, vc, o, gate, up, down;
+} gpu_dspark_layer;
+typedef struct {
+    int H, F, nh, nk, hd, R, V, ctx, window;
+    float eps, cap, rope_freq[128];
+    gpu_dspark_layer l[3];
+    gpu_dspark_weight rmix, rn, w1, w2, b2, joint, jb, mask, norm, en, head;
+} gpu_dspark_plan;
+enum { DSPARK_QUEUE = 64, DSPARK_BLOCK = 8, DSPARK_PAD = 16, DSPARK_REDUCE = 256 };
+// The arena layout below is shared by the fit and the CUDA reservation.
+// Preserve the CUDA allocation's 256-byte alignment for every subspan,
+// even when the real vocabulary (200058) is not vector aligned.
+static inline size_t gpu_dspark_align_floats(size_t n) { return (n+63)&~(size_t)63; }
+static inline size_t gpu_dspark_work_floats(int H, int F, int Q, int C, int R, int V,
+                                          int nh, int hd, int ctx) {
+#define A(n) gpu_dspark_align_floats(n)
+    return A((size_t)DSPARK_QUEUE*4*H) + A((DSPARK_QUEUE+DSPARK_PAD)*(size_t)H)
+         + 2*A((size_t)DSPARK_QUEUE*C) + A(H)
+         + A(DSPARK_BLOCK*(size_t)H) + A((DSPARK_BLOCK+DSPARK_PAD)*(size_t)H)
+         + A(DSPARK_BLOCK*(size_t)Q) + A((DSPARK_BLOCK+DSPARK_PAD)*(size_t)Q)
+         + A((DSPARK_BLOCK+DSPARK_PAD)*(size_t)F) + A(DSPARK_BLOCK*(size_t)F)
+         + A(DSPARK_BLOCK*(size_t)H) + A(7*(size_t)V) + A(R)
+         + A((1+DSPARK_PAD)*(size_t)(2*H+2*R)) + A(3*(size_t)R) + A(V)
+         + A(hd/2) + A(8*(size_t)nh*ctx) + A(8*(size_t)nh*8*(hd+2))
+         + 2*A(DSPARK_REDUCE);
+#undef A
+}
+gpu_dspark_cache *gpu_dspark_cache_new(gpu_ink2 *h, gpu_ink2 *target, const gpu_dspark_plan *plan);
 void gpu_dspark_cache_free(gpu_dspark_cache *d);
-bool gpu_dspark_cache_store(gpu_dspark_cache *d, int layer, int pos, int n,
-                             const uint16_t *k, const uint16_t *v);
-bool gpu_dspark_attention(gpu_dspark_cache *d, int layer, int pos, const float *q,
-                          const uint16_t *k, const uint16_t *v, float *out);
+// Taps are either a real host-origin row, or a borrowed committed CUDA slab.
+bool gpu_dspark_cache_taps(gpu_dspark_cache *d, gpu_ink2_kv *kv, const float *host,
+                          bool verified, int stride, int from, int to, int n);
+bool gpu_dspark_cache_inject(gpu_dspark_cache *d, int pos, int n);
+bool gpu_dspark_cache_propose(gpu_dspark_cache *d, int anchor, int pos, const float *anchor_row, int32_t out[7]);
+void gpu_dspark_cache_transfers(const gpu_dspark_cache *d, uint64_t counts[4]);
+bool gpu_dspark_cache_test_argmax(gpu_dspark_cache *d);
 
 gpu_ink2  *gpu_ink2_bind(void);
 int        gpu_ink2_put(gpu_ink2 *h, const void *rows, size_t bytes, const float *scale, int n_scale);
@@ -938,7 +971,6 @@ void       gpu_ink2_release_experts(gpu_ink2 *h);   // those buffers freed (a fi
 // and head, over the keys its mask admits (0 <= d = pos - key, d < window unless global), softmax with the sink
 // (sk [T][nh]) of (q . k) * scale + rl[t][h][d] (d < ext), att [T][nh hd] = sum p v. q [T][nh hd], rl [T][nh][ext].
 // Head h reads K/V head h / (nh / nkv). False: a device failure or arguments it does not take.
-typedef struct gpu_ink2_kv gpu_ink2_kv;
 // R4.48.8.5: kind 0 float32 rings, 1 q8 (the house's q8_0 row: C/32 blocks of 34 bytes, written with q8_quant_row's
 // arithmetic, read as (float)q * d; NULL without the module's q8 kernels, gpu_ink2_kvq8_ok); pack[a] nonzero puts
 // application a's ring in the slot's one shared allocation per side, at GPU_INK2_RING_ALIGN-byte offsets (the sliding
@@ -972,7 +1004,8 @@ bool       gpu_ink2_kv_journal(gpu_ink2_kv *kv, int pos, int n, void *buf, bool 
 bool       gpu_ink2_kv_post_init(gpu_ink2_kv *kv, int H, int hist_rows);
 bool       gpu_ink2_kv_post_sync(gpu_ink2_kv *kv, float *host, int up);
 bool       gpu_ink2_taps_reserve(gpu_ink2_kv *kv, int H, int rows);
-void       gpu_ink2_taps_set(gpu_ink2_kv *kv, float *host, int stride, int offset);
+void       gpu_ink2_taps_set(gpu_ink2_kv *kv, bool capture, int stride, int offset);
+bool       gpu_ink2_taps_defer(gpu_ink2_kv *kv, const float *host, int n, int at, int total);
 void       gpu_ink2_taps_free(gpu_ink2_kv *kv);
 size_t     gpu_ink2_kv_post_bytes(const gpu_ink2_kv *kv);
 bool       gpu_ink2_attn_ok(const gpu_ink2 *h);
