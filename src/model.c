@@ -1235,9 +1235,9 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, int n_batch_want,
     out->ctx_cap = geo.ctx_cap;
     out->moe_host_default = geo.moe_host_default;
     // the load's own rule (qwen4_execution_allowed): an unchecked geometry on any
-    // route, a checked one where a device route is possible
-    out->inference_gated = geo.inference_gated &&
-                           (geo.geometry_unchecked || qsa_device_route_possible(gpu_mode, geo.device_admits));
+    // route, or a checked one on a device route without a checked QSA path
+    bool dev_unchecked = qsa_device_route_possible(gpu_mode, geo.device_admits) && !gpu_qsa_ok();
+    out->inference_gated = geo.inference_gated && (geo.geometry_unchecked || dev_unchecked);
     out->inference_gated_geometry = geo.inference_gated && geo.geometry_unchecked;
     snprintf(out->head_why, sizeof out->head_why, "%s", geo.head_why);
     // the device's router caps, as the load applies them (R6.68.67)
@@ -1249,10 +1249,9 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, int n_batch_want,
     }
     out->n_ctx = n_ctx_want > 0 ? n_ctx_want : model_ctx_default(geo.n_ctx_train);
     // the load's own rule (runtime_context): QSA holds the context to top_k
-    // on a device route while unchecked; RUNNER_ALLOW_UNVERIFIED_QWEN4=1 lifts
-    // the hold on a backend with a QSA path for developer/G3 runs
-    bool fit_dev = geo.qsa && qsa_device_route_possible(gpu_mode, geo.device_admits) &&
-                   !(gpu_qsa_ok() && qwen4_dev_switch_on());
+    // only on a device backend without a checked QSA path (CUDA runs QSA up
+    // to ctx_cap, the same 33,215 cap as CPU; R22.13)
+    bool fit_dev = geo.qsa && dev_unchecked;
     int fit_cap = fit_dev ? geo.qsa_budget : geo.ctx_cap;
     int fit_qsa = !geo.qsa ? 0 : fit_dev ? -1 : 1;
     if (!model_ctx_admit(fit_cap, out->arch, n_ctx_want, &out->n_ctx,
@@ -3779,22 +3778,25 @@ const char *qwen4_checked_geometry(const model_t *m) {
     return NULL;
 }
 
-// R22.11: a Qwen4 text export of a checked geometry runs on the CPU route
-// unasked. Its device route is not checked yet, and neither is any other
-// geometry on any route: those loads are refused, short of the developer switch
+// R22.11, R22.13: a Qwen4 text export of a checked geometry runs unasked
+// on the CPU route and on a device backend with checked QSA (CUDA). Any other
+// geometry, or a device backend without checked QSA, is refused short of the
+// developer switch.
 static bool qwen4_execution_allowed(const model_t *m, const model_params *p) {
     if (!m->qwen4_text_export) return true;
     const bool checked = qwen4_checked_geometry(m) != NULL;
-    if (checked && !qsa_device_route_for(m, p->gpu_mode)) return true;
+    if (checked && (!qsa_device_route_for(m, p->gpu_mode) || gpu_qsa_ok())) return true;
     if (qwen4_dev_switch_on()) return true;
+    int cap = m->ctx_cap > 0 ? m->ctx_cap : 33215;
     if (!checked)
         fprintf(stderr, "error: Qwen4 text export: this file's geometry is not one checked "
-                "against the publisher's reference (checked: %s); "
-                "RUNNER_ALLOW_UNVERIFIED_QWEN4=1 runs it for developer tests\n", QWEN4_CHECKED[0].name);
+                "against the publisher's reference (checked: %s, up to %d tokens on CPU and CUDA); "
+                "RUNNER_ALLOW_UNVERIFIED_QWEN4=1 runs it for developer tests\n",
+                QWEN4_CHECKED[0].name, cap);
     else
-        fprintf(stderr, "error: Qwen4 text export: the CPU route is checked against the "
-                "publisher's reference, the device route not yet; run it with --gpu off "
-                "(RUNNER_ALLOW_UNVERIFIED_QWEN4=1 opens the device route for developer tests)\n");
+        fprintf(stderr, "error: Qwen4 text export: checked exports run unasked up to %d tokens "
+                "on CPU and CUDA, this device route not yet; run it with --gpu off "
+                "(RUNNER_ALLOW_UNVERIFIED_QWEN4=1 opens the device route for developer tests)\n", cap);
     return false;
 }
 
@@ -7490,7 +7492,7 @@ static bool model_bind_weights(model_t *m, const char *path, const model_params 
     if (m->qwen4_text_export && !qwen4_checked_geometry(m))
         bind_note(m, "warning: RUNNER_ALLOW_UNVERIFIED_QWEN4=1 runs a Qwen4 text export whose "
                   "geometry is not checked against the publisher's reference\n");
-    else if (m->qwen4_text_export && qsa_device_route_for(m, p->gpu_mode))
+    else if (m->qwen4_text_export && qsa_device_route_for(m, p->gpu_mode) && !gpu_qsa_ok())
         bind_note(m, "warning: RUNNER_ALLOW_UNVERIFIED_QWEN4=1 opens Qwen4's device "
                   "route, which is not yet checked against the publisher's reference\n");
 
@@ -7997,8 +7999,8 @@ static bool model_ctx_admit(int cap, const char *arch, int asked, int *n_ctx,
     if (cap <= 0 || *n_ctx <= cap) return true;
     if (asked > 0) {
         if (qsa_cpu > 0)
-            snprintf(why, why_n, "%s sparse attention runs on the CPU route up to %d "
-                     "tokens, the longest context checked against the publisher's "
+            snprintf(why, why_n, "%s sparse attention runs up to %d "
+                     "tokens on CPU and CUDA, the longest context checked against the publisher's "
                      "reference so far (asked %d)", arch, cap, asked);
         else if (qsa_cpu < 0)
             snprintf(why, why_n, "%s sparse attention runs on the CPU route only in "
@@ -8075,10 +8077,9 @@ static bool runtime_context(model_t *m, const model_params *p) {
     if (n_ctx <= 0) n_ctx = model_ctx_default(m->n_ctx_train);
     char why[256];
     int chosen = n_ctx;
-    // QSA holds the context to top_k on a device route while unchecked;
-    // RUNNER_ALLOW_UNVERIFIED_QWEN4=1 lifts the hold on a backend with a QSA path
-    bool dev = m->qsa && qsa_device_route_for(m, p->gpu_mode) &&
-               !(gpu_qsa_ok() && qwen4_dev_switch_on());
+    // QSA holds the context to top_k only on a device backend without checked
+    // QSA (CUDA admits up to ctx_cap, the same 33,215 cap as CPU; R22.13)
+    bool dev = m->qsa && qsa_device_route_for(m, p->gpu_mode) && !gpu_qsa_ok();
     m->qsa_device_held = dev;   // model_alloc_runtime decides again if the device then does not start
     int cap = dev ? m->qsa_budget : m->ctx_cap;
     int qsa_cpu = !m->qsa ? 0 : dev ? -1 : 1;
@@ -8091,7 +8092,7 @@ static bool runtime_context(model_t *m, const model_params *p) {
                 "dense, which is exact up to it)\n", m->arch, n_ctx);
     else if (n_ctx < chosen)
         fprintf(stderr, "%s: context %d, %s\n", m->arch, n_ctx, qsa_cpu > 0
-                ? "the longest context its sparse attention is checked to on the CPU route"
+                ? "the longest context its sparse attention is checked to on CPU and CUDA"
                 : "the indexer's top_k: the device route has no sparse attention yet "
                   "(--gpu off admits more)");
     m->n_ctx = n_ctx;

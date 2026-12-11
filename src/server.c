@@ -1145,7 +1145,7 @@ static void context_pin_prompt(slot_t *s, sock_t fd, const char *prompt,
     }
     if (rc == PFX_CTX_UNSUPPORTED && model_qsa_state_live(s->m)) {
         send_error_detail(fd, 409, "this model cannot fork a pinned prefix: its sparse-attention index "
-                          "(Qwen4 on the CPU route, at a context past the indexer's budget) lives beside "
+                          "(Qwen4 at a context past the indexer's budget) lives beside "
                           "the KV rows, and a snapshot does not carry it (a request repeating a prefix "
                           "re-prefills it)", NULL, "context_unsupported");
         return;

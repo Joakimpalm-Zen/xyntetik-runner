@@ -190,17 +190,13 @@ def test_wide_route_needs_the_chunked_host_score(runner_bin, sparse):
     assert rc != 0 and "RUNNER_SCORE_ROWS" in err
 
 
-def test_context_past_top_k_is_admitted_on_cuda_with_dev_switch_and_on_cpu(runner_bin, sparse):
-    # before G3 lifts the device hold, --info fit without RUNNER_ALLOW_UNVERIFIED_QWEN4=1 still holds
-    # a CUDA device route to top_k (8 on this toy), while RUNNER_ALLOW_UNVERIFIED_QWEN4=1 lifts the
-    # hold on CUDA for developer/G3 runs; a Metal build declines qwen4exp and runs on CPU at its cap
+def test_context_past_top_k_is_admitted_on_cuda_and_on_cpu(runner_bin, sparse):
+    # R22.13: CUDA admits QSA up to the checked cap (33,215, same as CPU), with no top_k hold
+    # in --info fit or at load; a Metal build declines qwen4exp and runs on CPU at its cap.
     rc, out, err = run(runner_bin, sparse, "--info", "fit", "-c", "64", **NO_DEVICE,
                        RUNNER_TEST_QWEN4_DEVICE_ROUTE=1, RUNNER_ALLOW_UNVERIFIED_QWEN4=0)
     fit_out = out.decode("utf-8", "replace")
-    if BACKEND_TAKES_QWEN4:
-        assert rc != 0 and "--gpu off admits more" in fit_out, (fit_out[-400:], err[-400:])
-    else:
-        assert rc == 0 and "--gpu off admits more" not in fit_out, (fit_out[-400:], err[-400:])
+    assert rc == 0 and "--gpu off admits more" not in fit_out, (fit_out[-400:], err[-400:])
     rc, _, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "64", **NO_DEVICE,
                      RUNNER_TEST_QWEN4_DEVICE_ROUTE=1, RUNNER_ALLOW_UNVERIFIED_QWEN4=1)
     assert rc == 0 and "--gpu off admits more" not in err, err[-400:]
@@ -235,20 +231,15 @@ def test_a_device_start_that_fails_leaves_the_cpu_cap(runner_bin, sparse):
     assert rc == 0 and out, err[-600:]
 
 
-def test_a_checked_geometry_loads_on_the_cpu_route_unasked(runner_bin, sparse):
-    # the LOAD path with a geometry counted as checked (RUNNER_TEST_QWEN4_CHECKED_TOY=1 counts the toy's): the
-    # guard runs after the binding, which sets the vocabulary, so every field it compares is set when it reads them
+def test_a_checked_geometry_loads_on_the_cpu_and_cuda_routes_unasked(runner_bin, sparse):
+    # the LOAD path with a geometry counted as checked (RUNNER_TEST_QWEN4_CHECKED_TOY=1 counts the toy's):
+    # both CPU (--gpu off) and CUDA (device route) run unasked without RUNNER_ALLOW_UNVERIFIED_QWEN4=1
     rc, out, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "16", "--gpu", "off",
                        RUNNER_ALLOW_UNVERIFIED_QWEN4=0, RUNNER_TEST_QWEN4_CHECKED_TOY=1)
     assert rc == 0 and out and "RUNNER_ALLOW_UNVERIFIED_QWEN4" not in err, err[-400:]
-    # its device route is still refused, with the device message, where the backend takes the model; a Metal
-    # build declines qwen4exp, so the same load runs on the CPU route unasked
     rc, out, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "16",
                        RUNNER_ALLOW_UNVERIFIED_QWEN4=0, RUNNER_TEST_QWEN4_CHECKED_TOY=1, RUNNER_TEST_QWEN4_DEVICE_ROUTE=1)
-    if BACKEND_TAKES_QWEN4:
-        assert rc != 0 and not out and "the device route not yet; run it with --gpu off" in err, err[-400:]
-    else:
-        assert rc == 0 and out and "the device route not yet" not in err, err[-400:]
+    assert rc == 0 and out and "the device route not yet" not in err and "RUNNER_ALLOW_UNVERIFIED_QWEN4" not in err, err[-400:]
 
 
 def test_a_geometry_not_checked_needs_the_switch_on_every_route(runner_bin, sparse):
@@ -256,6 +247,7 @@ def test_a_geometry_not_checked_needs_the_switch_on_every_route(runner_bin, spar
     rc, out, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "16", "--gpu", "off",
                        RUNNER_ALLOW_UNVERIFIED_QWEN4=0)
     assert rc != 0 and not out and "this file's geometry is not one checked" in err, err[-400:]
+    assert "33215 tokens on CPU and CUDA" in err, err[-400:]
     rc, _, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "16", "--gpu", "off")
     assert rc == 0 and "geometry is not checked" in err, err[-400:]
 

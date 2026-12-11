@@ -289,11 +289,9 @@ def test_the_gated_family_names_the_switch_and_the_cap(runner_bin, tmp_path):
     assert p.returncode == text.returncode == 0, p.stderr
     assert obj["refusal"] is None and obj["gates"] == gate, obj
     _parity(text, obj)
-    # past the cap the loader refuses, which is a refusal and not the gate: on the device route the
-    # context is held to top_k (2048), on the CPU route to the longest context checked
-    # (a Metal build declines qwen4exp, so there the device route is the CPU's, R22.11 PR 3a); and a backend
-    # that declines the model (the decline seam on a CUDA build) leaves the CPU's cap with no --gpu off
-    dev_cap = "2048" if sys.platform != "darwin" else "33215"
+    # past the cap the loader refuses, which is a refusal and not the gate: CUDA now admits QSA up to
+    # the checked cap (33,215, R22.13), matching CPU (and Metal declines qwen4exp to CPU)
+    dev_cap = "33215"
     declined = {**dev, "RUNNER_TEST_GPU_DECLINE": "1"}
     for a, env, cap in ((dargs, dev, dev_cap), (list(dargs), declined, "33215"), (args, budget, "33215")):
         a[-1] = str(int(cap) + 1)
