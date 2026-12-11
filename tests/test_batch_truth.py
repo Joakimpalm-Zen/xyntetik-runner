@@ -286,6 +286,7 @@ def fixtures(tmp_path_factory):
         "dense": dense,
         "lora": d / "lora.adapter.gguf",
         "moe": d / "moe.moe4.gguf",
+        "moe_split": d / "moe.moe3.gguf",
         "gemma4_moe": d / "moe.gemma4-moe.gguf",
         "mtp": mtp,
         "ornith": ornith,
@@ -472,7 +473,17 @@ def test_gpu_flat_rows_report_route_and_counts_truthfully(runner_bin, fixtures, 
             return
         conc, expected = True, ["LoRA"]
     elif case == "moe":
-        model, args, conc, expected = fixtures["moe"], [], True, ["MoE"]
+        model = fixtures["moe"]
+        if backend == "cuda":
+            _assert_engaged(runner_bin, model)
+            _assert_declined(runner_bin, model, ["--cpu-moe"], ["host-spilled experts"])
+            _assert_declined(runner_bin, model, ["--gpu-layers", "1"], ["partial GPU offload (1/2"])
+            _assert_declined(runner_bin, model, [], ["fused device expert routing"],
+                             env={"RUNNER_MOE_EAGER": "1"})
+            _assert_declined(runner_bin, fixtures["moe_split"], [],
+                             ["fused device expert routing"])
+            return
+        args, conc, expected = [], True, ["MoE"]
     elif case == "gemma4_moe":
         model = fixtures["gemma4_moe"]
         if backend == "cuda":

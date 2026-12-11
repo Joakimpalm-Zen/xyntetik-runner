@@ -208,9 +208,10 @@ static int moe_identity(const char *path, int ctx, int steps, const char *kv) {
         p.kv_split = !strcmp(kv, "k8v4");
         p.kv_fp4 = !strcmp(kv, "fp4");
         if (!model_load(&m[i], path, &p) || !m[i].gpu ||
-            m[i].gpu_layers != m[i].n_layer || !m[i].moe_gemma ||
+            m[i].gpu_layers != m[i].n_layer || m[i].n_expert <= 0 ||
+            m[i].n_ctx != ctx || m[i].n_batch != 64 ||
             strcmp(model_kv_name(&m[i]), kv)) {
-            fprintf(stderr, "Gemma-4 MoE identity requires fully offloaded dual-branch slots\n");
+            fprintf(stderr, "MoE identity requires fully offloaded sparse slots\n");
             return 1;
         }
         seqs[i] = &m[i];
@@ -220,7 +221,7 @@ static int moe_identity(const char *path, int ctx, int steps, const char *kv) {
     float *ref = malloc(row_bytes * (size_t)steps * NS);
     if (!ref) return 1;
     model_batch *mb = model_batch_create(seqs, NS);
-    ck(mb && model_batch_engaged(mb), "Gemma-4 MoE microbatch engages");
+    ck(mb && model_batch_engaged(mb), "MoE microbatch engages");
     if (g_fail) {
         if (mb) fprintf(stderr, "decline: %s\n", model_batch_decline_reason(mb));
         goto done;
@@ -274,7 +275,7 @@ static int moe_identity(const char *path, int ctx, int steps, const char *kv) {
                     int j = 0;
                     while (out[c] && j < nv &&
                            !memcmp(want + j, out[c] + j, sizeof(float))) j++;
-                    fprintf(stderr, "Gemma-4 MoE differs: width %d step %d slot %d logit %d\n",
+                    fprintf(stderr, "MoE differs: width %d step %d slot %d logit %d\n",
                             w, t, i, j);
                     g_fail = 1; break;
                 }
@@ -284,15 +285,30 @@ static int moe_identity(const char *path, int ctx, int steps, const char *kv) {
             }
             if (g_fail) break;
         }
-        fprintf(stderr, "Gemma-4 MoE width %d, %d decode steps: %s\n",
+        fprintf(stderr, "MoE width %d, %d decode steps: %s\n",
                 w, steps, g_fail ? "FAIL" : "all logits and greedy tokens identical");
         if (g_fail) break;
     }
     if (!g_fail && steps != 256) {
         const char *twin = getenv("RUNNER_MOE_TWIN");
-        int type = m[0].layers[0].ffn_gate_up_exps->type;
-        bool grouped = (type == T_Q4_0 || type == T_Q8_0) &&
-                       !(twin && !strcmp(twin, "0"));
+        bool grouped = (twin && *twin ? strcmp(twin, "0") != 0 :
+                         m[0].moe_gemma || !strcmp(m[0].arch, "gpt-oss")) &&
+                       NS * m[0].n_expert_used >= 4 * m[0].n_expert;
+        for (int l = 0; l < m[0].n_layer; l++) {
+            const layer_t *ly = &m[0].layers[l];
+            if (!ly->is_moe) continue;
+            const gguf_tensor *weights[] = {
+                ly->moe_gemma ? ly->ffn_gate_up_exps : ly->ffn_gate_exps,
+                ly->moe_gemma ? NULL : ly->ffn_up_exps, ly->ffn_down_exps,
+            };
+            for (size_t k = 0; k < sizeof(weights)/sizeof(*weights); k++) {
+                if (!weights[k]) continue;
+                int type = weights[k]->type;
+                grouped &= type == T_Q4_0 || type == T_Q8_0 ||
+                           type == T_Q4_K || type == T_Q5_K || type == T_Q6_K ||
+                           type == T_MXFP4;
+            }
+        }
         ck((gpu_moe_twin_tiles() > grouped_before) == grouped,
            "quantized high-reuse fixtures exercise grouped experts; other runs use indirect slots");
     }

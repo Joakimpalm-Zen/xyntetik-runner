@@ -4407,14 +4407,19 @@ kernel for - a batched step must return, per sequence, the bits a lone step
 would have, so such a model decodes its sequences one at a time rather than
 batching them into different numbers. The current CUDA
 microbatch loop covers gated dense transformer layers, supported Qwen3.5
-mixer layers and fully offloaded Gemma-4 dual-branch MoE layers. Gemma-4
-batches its dense branch and router with the original decode arithmetic;
-sparse expert dispatch retains the solo expert kernels and slot-order sum.
-Banks requiring host experts, eager routing, route trace or replay, or
-unsupported per-layer embeddings use sequential forwards. Other sparse MoE,
-unsupported recurrent, NoPE, attention-gated and ungated xIELU models continue
-to use sequential GPU forwards. Fully offloaded CUDA slots with the same
-startup `--lora` adapter and effective scales can share a decode microbatch.
+mixer layers, fully offloaded Gemma-4 dual-branch MoE layers, and compatible
+separate gate/up/down sparse experts such as Mellum 2.1. Gemma-4 batches its
+dense branch and the standard sparse path batches the router and any
+compatible shared expert. Sparse expert dispatch retains the solo expert
+kernels and slot-order sum, including the mixed Q5_0 and Q8_0 down banks
+in Mellum. The device router supports softmax with or without selected-weight
+renormalization; routers requiring sigmoid, selection bias, expert groups
+or weight scaling stay on their existing host path. Banks requiring host
+experts, eager or split routing, route trace or replay, or unsupported
+per-layer embeddings use sequential forwards. Other incompatible MoE,
+unsupported recurrent, NoPE, attention-gated and ungated xIELU models
+continue to use sequential GPU forwards. Fully offloaded CUDA slots with
+the same startup `--lora` adapter and effective scales can share a decode microbatch.
 The batched projections apply the same adapter deltas as solo decoding,
 including the supported Qwen3.5 mixer projections. Slots with different
 adapter bindings or scales decline batching; a binding changed after batch
