@@ -484,8 +484,8 @@ $(QUANTS_OBJ): src/quants.c $(HDR)
 # claim is a serial, uncontracted float32 order (bit for bit against the publisher's reference), so these build with
 # fast-math off and contraction off, as the engine's own test targets do; the rest of the binary keeps -ffast-math.
 INKLING2_CFLAGS = $(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES
-INKLING2_SRC = src/inkling2.c src/inkling2_bwd.c src/inkling2_gguf.c src/inkling2_ecache.c src/inkling2_model.c
-INKLING2_OBJS = $(OBJDIR)/inkling2.o $(OBJDIR)/inkling2_bwd.o $(OBJDIR)/inkling2_gguf.o $(OBJDIR)/inkling2_ecache.o $(OBJDIR)/inkling2_model.o
+INKLING2_SRC = src/inkling2.c src/inkling2_bwd.c src/inkling2_gguf.c src/inkling2_ecache.c src/inkling2_model.c src/dspark.c
+INKLING2_OBJS = $(OBJDIR)/inkling2.o $(OBJDIR)/inkling2_bwd.o $(OBJDIR)/inkling2_gguf.o $(OBJDIR)/inkling2_ecache.o $(OBJDIR)/inkling2_model.o $(OBJDIR)/dspark.o
 $(OBJDIR)/inkling2.o: src/inkling2.c $(HDR)
 	mkdir -p $(dir $@)
 	$(CC) $(INKLING2_CFLAGS) -I src -c src/inkling2.c -o $@
@@ -501,6 +501,10 @@ $(OBJDIR)/inkling2_ecache.o: src/inkling2_ecache.c $(HDR)
 $(OBJDIR)/inkling2_model.o: src/inkling2_model.c $(HDR)
 	mkdir -p $(dir $@)
 	$(CC) $(INKLING2_CFLAGS) -I src -c src/inkling2_model.c -o $@
+
+$(OBJDIR)/dspark.o: src/dspark.c $(HDR)
+	mkdir -p $(dir $@)
+	$(CC) $(INKLING2_CFLAGS) -I src -c src/dspark.c -o $@
 
 $(QUANTIZE_OBJ): src/quantize.c $(HDR) Makefile
 	mkdir -p $(dir $@)
@@ -1834,6 +1838,16 @@ TEST_INKLING2_VERIFY_SRC = $(TEST_SPEC_ID_SRC:tests/test_spec_identity.c=tests/t
 $(TEST_INKLING2_VERIFY): $(TEST_INKLING2_VERIFY_SRC) $(HDR)
 	$(CC) $(CFLAGS) -I src $(TEST_INKLING2_VERIFY_SRC) -o $@ $(LDFLAGS)
 INKLING2_VERIFY_FIXTURE = test-inkling2-verify.gguf
+TEST_DSPARK = $(TEST_BATCH:test-batch%=test-dspark%)
+TEST_DSPARK_SRC = $(TEST_PREFIX_SRC:tests/test_prefix.c=tests/test_dspark.c)
+$(TEST_DSPARK): $(TEST_DSPARK_SRC) $(HDR)
+	$(CC) $(CFLAGS) -I src $(TEST_DSPARK_SRC) -o $@ $(LDFLAGS)
+test-dspark.gguf: tests/dspark_tiny.py tests/inkling2_tiny.py
+	$(PYTHON) tests/dspark_tiny.py $@
+.PHONY: test-dspark-cpu
+test-dspark-cpu: $(TEST_DSPARK) test-dspark.gguf $(INKLING2_VERIFY_FIXTURE)
+	./$(TEST_DSPARK) $(INKLING2_VERIFY_FIXTURE) test-dspark.gguf cpu
+
 $(INKLING2_VERIFY_FIXTURE): tests/inkling2_tiny.py
 	$(PYTHON) tests/inkling2_tiny.py $@ --dense q8_0 --verify
 
@@ -4448,7 +4462,7 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-deepse
       $(TEST_QUANTS_SIMD) $(TEST_IQ_DECODE) $(TEST_KQ_STAGE) $(TEST_QUANT_KAT) $(TEST_NVFP4_SEGT) $(TEST_METAL_ADMISSION) $(TEST_UTF8_CONSOLE_DEP) $(RUNNER_NO_MANIFEST) \
       $(TEST_QUANTIZE) $(TEST_QUANTIZE_OOM) $(TEST_LINEAGE_OOM) $(TEST_DERIVE_OOM) test-lora.full.gguf \
       $(TEST_VRAM_ROLLBACK) $(TEST_GGUF_GETTERS) $(TEST_HFHUB) $(TEST_GGUF_SPLIT) $(TEST_PARSE) $(TEST_ENVELOPE) $(TEST_TRAIN_RECORD) $(TEST_SHA256) $(TEST_ED25519) $(TEST_MLDSA) $(TEST_PMATH) $(TEST_PMATH_EXPF) $(TEST_PMATH_EXPF_DEFAULT) $(TEST_PMATH_SOFTMAX) $(TEST_PMATH_GATE) $(TEST_FPCLASS) $(TEST_ACT) $(TEST_ECDSA) $(TEST_WATERMARK) $(TEST_CANON_KERNELS) \
-      $(TEST_THREAD_DEFAULT) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) $(TEST_INKLING2_FAST) $(INKLING2_TINY_DENSE) $(TEST_INKLING2_REQUANT) $(INKLING2_TINY_VARIED) $(TEST_INKLING2_KVQ8) $(TEST_INKLING2_VERIFY) $(INKLING2_VERIFY_FIXTURE) $(TEST_NVFP4_DOT) $(TEST_INKLING2_VMATH) $(TEST_SEND_ERROR) \
+      $(TEST_THREAD_DEFAULT) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) $(TEST_INKLING2_FAST) $(INKLING2_TINY_DENSE) $(TEST_INKLING2_REQUANT) $(INKLING2_TINY_VARIED) $(TEST_INKLING2_KVQ8) $(TEST_INKLING2_VERIFY) $(INKLING2_VERIFY_FIXTURE) $(TEST_DSPARK) test-dspark.gguf $(TEST_NVFP4_DOT) $(TEST_INKLING2_VMATH) $(TEST_SEND_ERROR) \
       $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) \
       $(TEST_MODEL_LOAD_FAILURE) $(TEST_MODEL_LOAD_OOM) $(TEST_MOE_HOST_BRIDGE) $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_RESTART) $(TEST_PFX_PERSIST) $(TEST_KVSNAP_REPLACE) $(TEST_PARTIAL_FDOPEN) \
       $(TEST_SCHED_TURN) $(TEST_STREAM_OUT) $(TEST_RESIDENCY) $(TEST_CAPACITY) $(TEST_BUDGET) $(TEST_ATTRIB_DEP) \
@@ -4868,6 +4882,7 @@ test-gates-core-run:
 	./$(TEST_INKLING2_KVQ8) test-inkling2-tiny-f32.gguf > test-inkling2-kvq8.out 2>&1 || { cat test-inkling2-kvq8.out; exit 1; }
 	./$(TEST_INKLING2_VERIFY) $(INKLING2_VERIFY_FIXTURE) cpu f32
 	./$(TEST_INKLING2_VERIFY) $(INKLING2_VERIFY_FIXTURE) cpu q8
+	./$(TEST_DSPARK) $(INKLING2_VERIFY_FIXTURE) test-dspark.gguf cpu
 	./$(TEST_MODEL_LOAD_FAILURE)
 	@# a model load with each of its allocations failed in turn, alone and
 	@# beside an instance holding the shared weights, over one fixture per
@@ -5070,6 +5085,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_draft_lookup.py \
     tests/test_draft_recurrent_refeed.py \
     tests/test_draft_required.py \
+    tests/test_dspark.py \
     tests/test_echo_logprobs.py \
     tests/test_embeddings_pooling.py \
     tests/test_envelope_gate.py \
@@ -5626,7 +5642,7 @@ clean:
 	      $(TEST_KV_TOL) $(TEST_PREFILL_BITS) $(TEST_KV_FP4) $(TEST_CUDA_KVFP4) $(TEST_CUDA_QKNORM_FULL) $(TEST_CUDA_KV_LAZY) $(TEST_TC_TOL) $(TEST_MV_TOL) $(TEST_ATTN_TOL) $(TEST_GPU_ID) $(TEST_MOE_TOL) $(TEST_MOE_ROUTER) $(TEST_PAGING_WARN) $(TEST_AUTOFIT) $(TEST_RESP_SM) $(TEST_PREFIX) $(TEST_GRAMMAR_FF) $(TEST_CHOICE_MASS) $(TEST_TOOLS) $(DIFFTOK) \
 	      $(TEST_QUANTS_SIMD) $(TEST_IQ_DECODE) $(TEST_KQ_STAGE) $(TEST_QUANT_KAT) $(TEST_METAL_ADMISSION) \
 	      $(TEST_QUANTIZE) $(TEST_KVSNAP_REPLACE) $(TEST_PARTIAL_FDOPEN) $(TEST_VRAM_ROLLBACK) $(TEST_GGUF_GETTERS) $(TEST_HFHUB) \
-	      $(TEST_PARSE) $(TEST_PMATH_GATE) $(TEST_THREAD_DEFAULT) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) test-inkling2-threads.out $(TEST_INKLING2_FAST) test-inkling2-fast.out $(TEST_INKLING2_REQUANT) test-inkling2-requant.out $(TEST_INKLING2_KVQ8) test-inkling2-kvq8.out $(TEST_INKLING2_VERIFY) $(INKLING2_VERIFY_FIXTURE) $(TEST_INKLING2_VMATH) test-inkling2-vmath.out $(INKLING2_TINY_DENSE) $(INKLING2_TINY_CTX4K) $(INKLING2_WIDE) $(INKLING2_WIDE_Q6K) $(INKLING2_WIDE_Q6K).quant.json $(TEST_INK2_POOL_BENCH_BIN) test-inkling2-tiny-f16.gguf test-inkling2-tiny-lora.gguf $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_NVFP4_DOT) test-nvfp4-dot.out $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_CAPACITY) $(TEST_METAL_OWNERSHIP) $(TEST_METAL_SHADERS) $(TEST_METAL_ACT) $(TEST_METAL_KQUANTS) $(TEST_MODEL_LOAD_FAILURE) $(TEST_MODEL_LOAD_OOM) test-load-oom-* test-model-load-oom.err $(TEST_QUANTIZE_OOM) test-quantize-oom* $(TEST_MOE_HOST_BRIDGE) test-bridge-nemo* test-moe-host-bridge.err $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) \
+	      $(TEST_PARSE) $(TEST_PMATH_GATE) $(TEST_THREAD_DEFAULT) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) test-inkling2-threads.out $(TEST_INKLING2_FAST) test-inkling2-fast.out $(TEST_INKLING2_REQUANT) test-inkling2-requant.out $(TEST_INKLING2_KVQ8) test-inkling2-kvq8.out $(TEST_INKLING2_VERIFY) $(INKLING2_VERIFY_FIXTURE) $(TEST_DSPARK) test-dspark.gguf $(TEST_INKLING2_VMATH) test-inkling2-vmath.out $(INKLING2_TINY_DENSE) $(INKLING2_TINY_CTX4K) $(INKLING2_WIDE) $(INKLING2_WIDE_Q6K) $(INKLING2_WIDE_Q6K).quant.json $(TEST_INK2_POOL_BENCH_BIN) test-inkling2-tiny-f16.gguf test-inkling2-tiny-lora.gguf $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_NVFP4_DOT) test-nvfp4-dot.out $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_CAPACITY) $(TEST_METAL_OWNERSHIP) $(TEST_METAL_SHADERS) $(TEST_METAL_ACT) $(TEST_METAL_KQUANTS) $(TEST_MODEL_LOAD_FAILURE) $(TEST_MODEL_LOAD_OOM) test-load-oom-* test-model-load-oom.err $(TEST_QUANTIZE_OOM) test-quantize-oom* $(TEST_MOE_HOST_BRIDGE) test-bridge-nemo* test-moe-host-bridge.err $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) \
 	      $(TEST_FILE_ID) test-file-identity.tmp \
 	      $(TEST_BUDGET) $(TEST_ATTRIB) $(TEST_MSG_OOM) $(TEST_SESSION_DF) $(TEST_STOP_CONSTRAINT) $(TEST_ROPE_YARN) $(TEST_LONGROPE) $(TEST_PREFILL_BATCH) $(TEST_CUDA_LONGROPE) $(TEST_CUDA_BATCH_COLS) $(TEST_CUDA_BATCH_Q35) $(TEST_ATTN_SCALE) $(TEST_DOT_ROUTE) \
 	      $(TMPL_CONF_RENDER) \
@@ -6058,7 +6074,7 @@ ROOT_TEST_BINS = $(RUNNER_NO_MANIFEST) runner-no-write-timeout runner-sigpipe-de
     $(TEST_PMATH) $(TEST_PMATH_EXPF) $(TEST_PMATH_EXPF_DEFAULT) $(TEST_PMATH_GATE) $(TEST_PMATH_CALLERS_D) \
     $(TEST_PMATH_CALLERS_P) $(TEST_PMATH_SOFTMAX) $(BENCH_PMATH_LOOPS) $(TEST_MLDSA) $(TEST_WATERMARK) \
     $(TEST_ECDSA) $(TEST_THREAD_DEFAULT) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) $(TEST_INKLING2_FAST) \
-    $(TEST_INKLING2_REQUANT) $(TEST_INKLING2_KVQ8) $(TEST_INKLING2_VERIFY) $(TEST_INKLING2_VMATH) $(TEST_NVFP4_DOT) \
+    $(TEST_INKLING2_REQUANT) $(TEST_INKLING2_KVQ8) $(TEST_INKLING2_VERIFY) $(TEST_DSPARK) $(TEST_INKLING2_VMATH) $(TEST_NVFP4_DOT) \
     $(TEST_INK2_POOL_BENCH_BIN) $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_MODEL_LOAD_FAILURE) \
     $(TEST_MODEL_LOAD_OOM) $(TEST_MOE_HOST_BRIDGE) $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) \
     $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_METAL_SHADERS) $(TEST_METAL_ACT) $(TEST_METAL_KVFP4) $(TEST_METAL_KQUANTS) \

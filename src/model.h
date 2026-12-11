@@ -1266,6 +1266,7 @@ enum { CPU_MOE_ALL = -1, CPU_MOE_AUTO = -2 };
 typedef struct {
     int   gpu_mode;    // GPU_AUTO | GPU_OFF
     int   n_threads;   // worker threads for this instance (0 = 1)
+    uint64_t dspark_reserve, dspark_host_bytes; // optional dflash companion fit charges
     // When the count above came from the small "GPU does the math" default
     // and the architecture turns out to be CPU-forced (the recurrent qwen3.5
     // path has no GPU kernels), model_load raises the pool to this cap

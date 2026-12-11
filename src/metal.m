@@ -6428,6 +6428,18 @@ bool gpu_batch_decode(gpu_batch *b, const int *idx, const int32_t *tok,
 // R4.48.9: Inkling 2 Mini's device route is CUDA's alone for now (gpu.h); on Metal no handle binds, so a load says so
 // and runs on the CPU
 gpu_ink2 *gpu_ink2_bind(void) { return NULL; }
+gpu_dspark_cache *gpu_dspark_cache_new(gpu_ink2 *h, int ctx, int window, int nh, int nk, int hd) {
+    (void)h; (void)ctx; (void)window; (void)nh; (void)nk; (void)hd; return NULL;
+}
+void gpu_dspark_cache_free(gpu_dspark_cache *d) { (void)d; }
+bool gpu_dspark_cache_store(gpu_dspark_cache *d, int layer, int pos, int n, const uint16_t *k, const uint16_t *v) {
+    (void)d; (void)layer; (void)pos; (void)n; (void)k; (void)v; return false;
+}
+bool gpu_dspark_attention(gpu_dspark_cache *d, int layer, int pos, const float *q,
+                          const uint16_t *k, const uint16_t *v, float *out) {
+    (void)d; (void)layer; (void)pos; (void)q; (void)k; (void)v; (void)out; return false;
+}
+
 int gpu_ink2_put(gpu_ink2 *h, const void *rows, size_t bytes, const float *scale, int n_scale) {
     (void)h; (void)rows; (void)bytes; (void)scale; (void)n_scale;
     return -1;
@@ -6550,6 +6562,9 @@ bool gpu_ink2_kv_journal(gpu_ink2_kv *kv, int pos, int n, void *buf, bool restor
 
 bool gpu_ink2_kv_post_init(gpu_ink2_kv *kv, int H, int hist_rows) { (void)kv; (void)H; (void)hist_rows; return false; }
 bool gpu_ink2_kv_post_sync(gpu_ink2_kv *kv, float *host, int up) { (void)kv; (void)host; (void)up; return false; }
+bool gpu_ink2_taps_reserve(gpu_ink2_kv *kv, int H, int rows) { (void)kv; (void)H; (void)rows; return false; }
+void gpu_ink2_taps_set(gpu_ink2_kv *kv, float *host, int stride, int offset) { (void)kv; (void)host; (void)stride; (void)offset; }
+void gpu_ink2_taps_free(gpu_ink2_kv *kv) { (void)kv; }
 size_t gpu_ink2_kv_post_bytes(const gpu_ink2_kv *kv) { (void)kv; return 0; }
 bool gpu_ink2_step_set(gpu_ink2 *h, const gpu_ink2_step_plan *plan) { (void)h; (void)plan; return false; }
 bool gpu_ink2_step_ready(const gpu_ink2 *h) { (void)h; return false; }

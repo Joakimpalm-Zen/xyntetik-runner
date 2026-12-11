@@ -793,6 +793,16 @@ bool       gpu_batch_tiles_used(const gpu_batch *b);
 // gpu_ink2_get copies tensor i back (rows: the bytes put; scale: the factors put, or NULL). The test-only readback
 // (model_inkling2_cuda_readback) decodes both sides with dequant_row and compares them bit for bit.
 typedef struct gpu_ink2 gpu_ink2;
+// A companion's independent F16 context/cache and noncausal width-eight
+// attention. Noise rows only occupy positions beyond the committed cursor.
+typedef struct gpu_dspark_cache gpu_dspark_cache;
+gpu_dspark_cache *gpu_dspark_cache_new(gpu_ink2 *h, int ctx, int window, int nh, int nk, int hd);
+void gpu_dspark_cache_free(gpu_dspark_cache *d);
+bool gpu_dspark_cache_store(gpu_dspark_cache *d, int layer, int pos, int n,
+                             const uint16_t *k, const uint16_t *v);
+bool gpu_dspark_attention(gpu_dspark_cache *d, int layer, int pos, const float *q,
+                          const uint16_t *k, const uint16_t *v, float *out);
+
 gpu_ink2  *gpu_ink2_bind(void);
 int        gpu_ink2_put(gpu_ink2 *h, const void *rows, size_t bytes, const float *scale, int n_scale);
 bool       gpu_ink2_get(gpu_ink2 *h, int i, void *rows, size_t bytes, float *scale, int n_scale);
@@ -961,6 +971,9 @@ bool       gpu_ink2_kv_journal(gpu_ink2_kv *kv, int pos, int n, void *buf, bool 
 // (host -> device, up 1) or down. A resident decode step updates the device copy; the model keeps the newer side.
 bool       gpu_ink2_kv_post_init(gpu_ink2_kv *kv, int H, int hist_rows);
 bool       gpu_ink2_kv_post_sync(gpu_ink2_kv *kv, float *host, int up);
+bool       gpu_ink2_taps_reserve(gpu_ink2_kv *kv, int H, int rows);
+void       gpu_ink2_taps_set(gpu_ink2_kv *kv, float *host, int stride, int offset);
+void       gpu_ink2_taps_free(gpu_ink2_kv *kv);
 size_t     gpu_ink2_kv_post_bytes(const gpu_ink2_kv *kv);
 bool       gpu_ink2_attn_ok(const gpu_ink2 *h);
 // (nk_max: the most keys a query admits, -c: the stored logits' buffer, at most 16 MiB, is reserved with the rest)

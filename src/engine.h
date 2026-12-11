@@ -286,6 +286,8 @@ typedef struct {
     // speculative decoding: a small draft model proposes draft_k tokens per
     // round, the target verifies them in one batched forward
     model_t *dm;           // draft model (NULL = off)
+    struct dspark *dspark; // bound Inkling companion, CLI only
+    struct { double t1, draft, verify, fold; int rounds, pauses, probes, solos; } dspark_metrics;
     int      dpos;         // draft KV position (may trail pos)
     int      dsnap;        // a recurrent draft's fold snapshot position, -1 none
                            // (R3.3.8: a rejection restores it, not position 0)

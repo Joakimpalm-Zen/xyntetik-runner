@@ -3092,6 +3092,34 @@ for benchmarks and scripted chat; it needs `--draft`, and it is refused in serve
 rather than accepted with no effect, because `GET /v1/capabilities` already reports
 whether the draft is `active` there.
 
+#### Inkling 2 Mini DSpark companion
+
+For experimental single-sequence greedy decoding, the Inkling 2 Mini
+`dflash` DSpark Q8_0 companion can be selected with the existing draft option:
+
+```sh
+runner -m Inkling-2-Mini.gguf --draft dspark-Inkling-2-Mini-Q8_0.gguf --draft-required --temp 0 -p "Write a binary search." -n 256
+```
+
+The companion proposes seven tokens at a time from committed target
+features. The target verifies all eight rows and commits only the consumed
+prefix, using its ordinary sampling and stop decisions. The rolling breaker
+measures acceptance and elapsed cost, pauses for 32 solo steps after a losing
+round, and may stop drafting for the rest of the sequence when the remaining
+exploration budget cannot cover a probe. A pause is not a change to the
+target's token selection. `RUNNER_SPEC_PROF=1` reports draft and verify times,
+acceptance and pauses; the breaker is not a wall-time guarantee.
+
+The companion must match the target vocabulary, block layout and logical
+hidden-state taps. Supported here are the Q8_0 companion for Inkling 2 Mini
+and the CPU or complete CUDA route; adapters, other draft sources,
+non-greedy sampling, constraints, sessions, transcript replay, interactive
+and server batching are not supported. The width is seven. Use
+`--info fit --draft PATH` to include the companion's host and device
+reservations. There is no companion allocation or feature capture without
+an explicit draft. Real decode throughput is subject to the measured card
+gates; binding alone does not establish a speedup.
+
 ### Conversion, diagnostics, and integration
 
 | Option | Purpose |

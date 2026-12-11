@@ -4,6 +4,7 @@
 #include "decide.h"
 #include "clef.h"
 #include "inkling2_model.h"
+#include "dspark.h"
 #include "fpclass.h"
 #include "dpo.h"
 #include "hfhub.h"
@@ -2044,6 +2045,13 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
         return rc;
     }
 
+    if (mp->dspark_reserve) {
+        const char *why = "DSpark requires an inkling2_loop target";
+        if (w) fj_refusal(w, "will_not_load", "loader_refuses", why, 0, 0);
+        else fprintf(stderr, "error: %s\n", why);
+        gguf_close(&g);
+        return 1;
+    }
     model_fit f;
     if (!model_fit_report(&g, n_ctx_want, mp->n_batch, mp->mtp, mp->mtp_path, mp->gpu_mode, &f)) {
         // the loader's plan refused the header: that is the answer (R6.68.29),
@@ -2709,7 +2717,7 @@ typedef struct {
     int n_adapters;
     // speculation and reasoning controls
     const char *draft_path;
-    bool draft_required, mtp_on, draft_lookup, loop_guard;
+    bool draft_required, mtp_on, draft_lookup, loop_guard, dspark_draft;
     // A replay preserves the receipt's default-source marker for either draft.
     bool draft_off, mtp_default, lookup_default;
     int draft_k;
@@ -5596,7 +5604,15 @@ static bool cli_engine_setup(cli_opts *o, cli_run *rt, bool wm_on, wm_state *cli
         rt->e.wm_prepare = wm_prepare;
         rt->e.wm_ud = cli_wm;
     }
-    if (o->draft_path) {
+    if (o->dspark_draft) {
+        if (o->smp.temp != 0 || rt->e.gram_ff) {
+            fprintf(stderr, "error: DSpark requires greedy --temp 0 without grammar fast-forward\n");
+            return false;
+        }
+        rt->e.dspark = dspark_load(o->draft_path, &rt->m);
+        if (!rt->e.dspark) return false;
+        fprintf(stderr, "draft: DSpark %s (7 tokens per round, rolling breaker)\n", o->draft_path);
+    } else if (o->draft_path) {
         rt->e.dm = spec_draft_load(o->draft_path, &rt->m, &o->mp);
         if (rt->e.dm) {
             rt->e.draft_k = o->draft_k;
@@ -9324,7 +9340,7 @@ static int run_oneshot(cli_opts *o, cli_run *rt, const char *load_path, bool wm_
             .hit_stop = rt->e.hit_stop,
             .prev_hash = prev_hash[0] ? prev_hash : NULL,
             .sign_key_path = o->sign_key,
-            .spec_source = rt->e.dm ? "model" : rt->e.mtp_on ? "mtp"
+            .spec_source = rt->e.dspark || rt->e.dm ? "model" : rt->e.mtp_on ? "mtp"
                          : rt->e.lookup_on ? "lookup" : NULL,
             .spec_default = rt->e.draft_default,
             .spec_rounds = rt->e.spec_st.rounds,
@@ -9756,6 +9772,21 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
     char *detect_text = NULL;
     if (cli_watermark_setup(o, &wmk, &wm_on, &detect_text, &rc)) return rc;
     if (o->keygen_path) return run_keygen(o);
+    o->dspark_draft = dspark_file(o->draft_path);
+    if (o->dspark_draft) {
+        if (o->serve || o->interactive || o->parallel > 1 || o->mtp_on || o->draft_lookup || o->lora_path ||
+            o->json_mode || o->schema_file || wm_on || o->verify_path || o->score ||
+            o->session_out || o->resume_path || o->transcript_path || o->reasoning_temp >= 0 ||
+            o->reasoning_budget > 0 || (o->draft_k && o->draft_k != 7)) {
+            fprintf(stderr, "error: DSpark needs single-sequence greedy CLI decode, no adapters, constraints, other drafts or sessions; draft width is 7\n");
+            return 1;
+        }
+        o->mp.dspark_reserve = dspark_fit_bytes(o->draft_path, o->mp.n_ctx, o->mp.n_batch,
+                                                &o->mp.dspark_host_bytes);
+        if (!o->mp.dspark_reserve) {
+            fprintf(stderr, "error: DSpark dflash companion has an invalid header\n"); return 1;
+        }
+    }
     if (!cli_draft_flags_ok(o)) return 1;
     plat_parent_watch(o->parent_pid);
     if (o->n_threads <= 0 && o->reserve_cpu_pct > 0) {

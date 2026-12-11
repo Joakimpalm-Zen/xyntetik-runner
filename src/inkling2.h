@@ -285,6 +285,7 @@ typedef struct {
     int max_chunk;           // 0: any T up to n_ctx; else the widest call the sliding buffers take
     int test_drop_key;       // TEST-ONLY (the cap's control, which must change the rows): the windowed path also
                              // drops the first key the mask admits; 0 in use
+    float *dspark_taps;  // optional [4][T][H], call-local, committed by the binder
     float *work_fwd, *work_dl, *work_op;            // reusable forward/layer/op scratch; grown lazily, freed in ink2_cache_free
     size_t work_fwd_cap, work_dl_cap, work_op_cap;
     float *work_route;       // the MoE layer's routing tables over T positions (R4.48.20.4); as work_op

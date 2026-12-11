@@ -2478,6 +2478,10 @@ ink2_status ink2_forward_chunk_lora(const ink2_shape *s, const ink2_weights *w, 
                 nb = pre_nb;
             }
         }
+        if (c->dspark_taps) {
+            int tap = a == 5 ? 0 : a == 23 ? 1 : a == 41 ? 2 : -1;
+            if (tap >= 0) memcpy(c->dspark_taps + (size_t)tap * TH, h, TH * sizeof(float));
+        }
         const float *m = NULL;
         if (loop && p > 0) {
             if (flags & INK2_MISWIRE_OWN_PASS) {   // control: this pass's own states so far, not the previous pass's
@@ -2507,7 +2511,15 @@ ink2_status ink2_forward_chunk_lora(const ink2_shape *s, const ink2_weights *w, 
         ink2_pack_states(cur, nb, T, H, packed);
         INK2_TRY(ink2_block_read_c(s, w, "model.final_input", T, nb, packed, h, fin, &nq, c));
         if (nq != 1) { st = INK2_NO_TENSOR; goto done; }
-        if (logits) {
+        if (c->dspark_taps) {
+            INK2_TRY(ink2_norm_rows(s, w, "model.norm.weight", T, fin, hn));
+            memcpy(c->dspark_taps + 3 * TH, hn, TH * sizeof(float));
+            if (logits) {
+                const int last = (flags & INK2_LOGITS_LAST) != 0;
+                INK2_TRY(ink2_head(s, w, last ? 1 : T,
+                                  last ? hn + (size_t)(T - 1) * H : hn, logits));
+            }
+        } else if (logits) {
             const int last = (flags & INK2_LOGITS_LAST) != 0;
             const int lt = last ? 1 : T;
             const float *lfin = last ? fin + (size_t)(T - 1) * H : fin;

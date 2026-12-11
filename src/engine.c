@@ -1,6 +1,8 @@
 // Generation engine shared by the CLI and the server: prompt feeding,
 // stop-token handling, optional JSON-constrained sampling.
 #include "engine.h"
+#include "dspark.h"
+#include "inkling2_model.h"
 #include "micro_sched.h"   // R3.72: a tiled turn's decode schedule
 #include "fpclass.h"   // cl_capture: a probed row that is not finite
 #include "compat.h"
@@ -47,6 +49,7 @@ _Static_assert(sizeof(((sampler *)0)->no_penalty) / sizeof(int32_t) >= TOK_STOP_
 // inside or after a constrained document then left allocated (R6.68.38).
 void engine_release(engine *e) {
     if (!e) return;
+    dspark_free(e->dspark); e->dspark = NULL;
     free(e->hist);
     free(e->cdoc);
     e->hist = NULL;
@@ -152,6 +155,7 @@ void engine_reset(engine *e) {
     cdoc_release(e);
     e->dpos = 0;
     e->dsnap = -1;
+    if (e->dspark) dspark_reset(e->dspark);
     if (e->mtp_on) model_mtp_reset(e->m, 0);
 }
 
@@ -3073,7 +3077,7 @@ typedef struct { bool on; double t0, tp, draft, verify, logits, sync, tail; } sp
 // it"; three early returns on a completed constrained document once skipped
 // it (R3.3.10), which is what one exit prevents.
 static void spec_report(const engine *e, const spec_prof *pf) {
-    if (e->dm || e->mtp_on || e->lookup_on || getenv("RUNNER_SPEC_STATS"))
+    if (e->dspark || e->dm || e->mtp_on || e->lookup_on || getenv("RUNNER_SPEC_STATS"))
         fprintf(stderr,
                 "spec: %d rounds, %d drafted, %d accepted (%.2f tok/round)"
                 ", grammar %d/%d, lookup %d/%d, draft catch-up %d\n",
@@ -3088,6 +3092,102 @@ static void spec_report(const engine *e, const spec_prof *pf) {
                 pf->tail * 1e3, (now_s() - pf->t0) * 1e3);
 }
 
+// Inkling's transaction is deliberately separate from the generic recurrent
+// snapshot path. The normal generation step consumes each verified logit
+// row, preserving the solo sampler/stop/cancel/pending-token contract.
+static int engine_generate_dspark(engine *e, float *logits, int max_new,
+                                  gen_cb cb, void *ud, double *gen_time) {
+    engine_gen_begin(e, max_new);
+    memset(&e->spec_st, 0, sizeof e->spec_st);
+    model_t *m = e->m;
+    dspark_breaker br = { .budget_tokens = max_new > 0 && max_new < 256 ? max_new : 256 };
+    const char *off = getenv("RUNNER_TEST_DSPARK_BREAKER_OFF");
+    bool breaker = !(off && !strcmp(off, "1"));
+    bool prof = getenv("RUNNER_SPEC_PROF") != NULL;
+    double draft_sum = 0, verify_sum = 0, sync_sum = 0;
+    int n_draft = 0, solo = 0;
+    int32_t cur;
+    int pos;
+    int step = engine_gen_step(e, logits, cb, ud, &cur, &pos);
+    while (step == ENGINE_STEP_MORE) {
+        if (e->stop && e->stop(e->stop_ud)) break;
+        int remaining = max_new < 0 ? INT_MAX : max_new - e->gen_count;
+        if (remaining > m->n_ctx - pos - 1) remaining = m->n_ctx - pos - 1;
+        bool try_draft = dspark_available(e->dspark) && remaining >= 7 &&
+                         (breaker ? dspark_breaker_probe(&br, remaining+1) : br.solos >= 8);
+        double start = now_s(), draft_s = 0, verify_s = 0;
+        int32_t b[8] = {cur};
+        if (try_draft) {
+            try_draft = dspark_propose(e->dspark, cur, pos, b+1);
+            draft_s = now_s() - start;
+        }
+        if (try_draft) {
+            double tv = now_s();
+            bool ok = model_forward_verify(m, b, 8, pos);
+            verify_s = now_s() - tv;
+            if (!ok) {
+                dspark_disable(e->dspark);
+                if (model_inkling2_verify_poisoned(m)) {
+                    e->fwd_failed = true;
+                    break;
+                }
+                try_draft = false;  // journal restored; safe solo retry
+            }
+        }
+        e->spec_st.rounds++;
+        if (!try_draft) {
+            if (br.disabled || dspark_faulted(e->dspark)) dspark_mute(e->dspark);
+            float *row = model_forward(m, cur, pos);
+            double elapsed = now_s() - start;
+            if (row) dspark_breaker_solo(&br, elapsed, br.solos < 8);
+            solo++;
+            step = engine_gen_step(e, row, cb, ud, &cur, &pos);
+            continue;
+        }
+        e->spec_st.drafted += 7;
+        int kept = 0;
+        for (int i = 0; i < 8; i++) {
+            kept = i+1;   // b[i] has now been logically consumed
+            float *row = model_spec_row_logits(m, i);
+            step = engine_gen_step(e, row, cb, ud, &cur, &pos);
+            if (step != ENGINE_STEP_MORE || (e->stop && e->stop(e->stop_ud))) break;
+            if (i == 7 || cur != b[i+1]) break;
+            // The next row was accepted, but becomes committed only after
+            // it is logically consumed, just as on the ordinary solo loop.
+        }
+        double sync = now_s();
+        if (!model_inkling2_verify_commit(m, kept)) {
+            e->fwd_failed = true;
+            break;
+        }
+        sync_sum += now_s()-sync;
+        int accepted = kept-1;
+        e->spec_st.accepted += accepted;
+        draft_sum += draft_s; verify_sum += verify_s; n_draft++;
+        if (breaker)
+            dspark_breaker_round(&br, accepted, kept, draft_s, verify_s, now_s()-start);
+        if (prof) fprintf(stderr, "dspark-round: D_ms=%.6f V8_ms=%.6f kept=%d accepted=%d pause=%d debt_ms=%.6f\n",
+                          draft_s*1e3, verify_s*1e3, kept, accepted, br.pause, br.debt*1e3);
+    }
+    int n = engine_gen_end(e, cb, ud, gen_time);
+    e->dspark_metrics.t1 = br.t1;
+    e->dspark_metrics.draft = n_draft ? draft_sum/n_draft : 0;
+    e->dspark_metrics.verify = n_draft ? verify_sum/n_draft : 0;
+    e->dspark_metrics.fold = sync_sum;
+    e->dspark_metrics.rounds = n_draft;
+    e->dspark_metrics.pauses = br.pauses;
+    e->dspark_metrics.probes = br.probes;
+    e->dspark_metrics.solos = solo;
+    if (prof) fprintf(stderr,
+        "dspark-prof: T1_ms=%.6f D_ms=%.6f V8_ms=%.6f fold_ms=%.6f rounds=%d drafted=%d accepted=%d pauses=%d probes=%d solos=%d disabled=%d\n",
+        br.t1*1e3, n_draft ? draft_sum*1e3/n_draft : 0, n_draft ? verify_sum*1e3/n_draft : 0,
+        sync_sum*1e3, n_draft, e->spec_st.drafted, e->spec_st.accepted, br.pauses, br.probes, solo,
+        !dspark_available(e->dspark) || br.disabled);
+    spec_prof pf = {0};
+    spec_report(e, &pf);
+    return n;
+}
+
 // The speculative walk. One round: the pending token `cur` (emitted, sitting
 // at hist[pos], not yet forwarded) rides as row 0 of a batched verify whose
 // rows 1..nd are the drafts; the walk samples row by row against the target's
@@ -3100,6 +3200,7 @@ static void spec_report(const engine *e, const spec_prof *pf) {
 // covers hist[0..pos) exactly as the solo path leaves it.
 static int engine_generate_spec(engine *e, float *logits, int max_new,
                                 gen_cb cb, void *ud, double *gen_time) {
+    if (e->dspark) return engine_generate_dspark(e, logits, max_new, cb, ud, gen_time);
     // the same per-generation state the step path starts from; the count of
     // generated tokens is the engine's (gen_count), as there
     engine_gen_begin(e, max_new);
@@ -3616,7 +3717,7 @@ void engine_gen_resume(engine *e, int max_new, int n_prompt, int n_generated) {
 // logprob/choice-logprob capture (both hook the solo step path).
 bool engine_wants_spec(const engine *e) {
     if (e->lp_cap || e->cl_cap) return false;
-    if (e->dm || e->mtp_on || e->lookup_on) return true;
+    if (e->dspark || e->dm || e->mtp_on || e->lookup_on) return true;
     return e->gram_ff && (e->schema || e->json_mode);
 }
 
@@ -3628,6 +3729,7 @@ bool engine_wants_spec(const engine *e) {
 // verify row costs 0.45 to 0.78 of a step, and a partial offload keeps CPU
 // layers that pay that per row. An adaptive width was measured and lost.
 int engine_draft_k(const engine *e) {
+    if (e->dspark) return 7;
     if (e->draft_k > 0) return e->draft_k;
     if (engine_cuda_full(e) && !e->dm) {
         if (e->mtp_on) return 2;
@@ -3642,7 +3744,7 @@ bool engine_cuda_full(const engine *e) {
 }
 
 void engine_note_draft_route(engine *e) {
-    const char *src = e->dm ? "model" : e->mtp_on ? "mtp" : e->lookup_on ? "lookup" : NULL;
+    const char *src = e->dspark || e->dm ? "model" : e->mtp_on ? "mtp" : e->lookup_on ? "lookup" : NULL;
     if (e->m) model_route_draft(e->m, src, src && e->draft_default);
 }
 

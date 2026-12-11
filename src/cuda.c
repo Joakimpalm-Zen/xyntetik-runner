@@ -14630,6 +14630,96 @@ static bool ink2_mv_cols(gpu_ink2 *h, int type, CUdeviceptr w, uint64_t w_off, i
                          CUdeviceptr x, CUdeviceptr y, float scale) {
     return ink2_mv_cols_xs(h, type, w, w_off, n_in, n_out, n, x, n_in, y, scale);
 }
+// Reuse the exact decode attention kernels with all eight query lanes
+// naming the same final position. The local window grows by seven to
+// expose the whole block and the anchor's preceding window. Noise slots
+// cannot alias any committed row in that window; the next context write
+// overwrites them with projected target features, never adopts them.
+struct gpu_dspark_cache {
+    gpu_ink2 *h;
+    int ctx, window, nh, nk, hd, rows[3];
+    CUfunction attn, merge;
+    CUdeviceptr k[3], v[3], q, out, scores, part, kcp, vcp, pos;
+};
+void gpu_dspark_cache_free(gpu_dspark_cache *d) {
+    if (!d) return;
+    if (cu.CtxSetCurrent(d->h->ctx)==0) {
+        for (int l=0;l<3;l++) {
+            if(d->k[l])cu.MemFree(d->k[l]);
+            if(d->v[l])cu.MemFree(d->v[l]);
+        }
+        CUdeviceptr p[]={d->q,d->out,d->scores,d->part,d->kcp,d->vcp,d->pos};
+        for(size_t i=0;i<sizeof p/sizeof *p;i++)if(p[i])cu.MemFree(p[i]);
+    }
+    free(d);
+}
+gpu_dspark_cache *gpu_dspark_cache_new(gpu_ink2 *h,int ctx,int window,int nh,int nk,int hd) {
+    if(!h||ctx<8||window<2||nh<1||nk<1||hd<2||hd>256||nh%nk||cu.CtxSetCurrent(h->ctx)!=0)return NULL;
+    gpu_dspark_cache *d=calloc(1,sizeof *d);
+    if(!d)return NULL;
+    d->h=h;d->ctx=ctx;d->window=window;d->nh=nh;d->nk=nk;d->hd=hd;
+    bool ok=cu.ModuleGetFunction(&d->attn,h->mod,"k_attn_dec_seq")==0&&
+            cu.ModuleGetFunction(&d->merge,h->mod,"k_attn_merge")==0;
+    for(int l=0;ok&&l<3;l++) {
+        d->rows[l]=l==1||window>=ctx-7?ctx:window+7;
+        size_t bytes=sizeof(uint16_t)*(size_t)d->rows[l]*nk*hd;
+        ok=ink2_mem_alloc(&d->k[l],bytes)==0&&ink2_mem_alloc(&d->v[l],bytes)==0;
+    }
+    size_t q=sizeof(float)*(size_t)8*nh*hd;
+    ok=ok&&ink2_mem_alloc(&d->q,q)==0&&ink2_mem_alloc(&d->out,q)==0&&
+       ink2_mem_alloc(&d->scores,sizeof(float)*(size_t)8*nh*ctx)==0&&
+       ink2_mem_alloc(&d->part,sizeof(float)*(size_t)8*nh*ATTN_SPLITS*(hd+2))==0&&
+       ink2_mem_alloc(&d->kcp,8*sizeof(CUdeviceptr))==0&&
+       ink2_mem_alloc(&d->vcp,8*sizeof(CUdeviceptr))==0&&ink2_mem_alloc(&d->pos,8*sizeof(int))==0;
+    if(!ok){gpu_dspark_cache_free(d);return NULL;}
+    return d;
+}
+static bool dspark_store_locked(gpu_dspark_cache *d,int layer,int pos,int n,const uint16_t *k,const uint16_t *v) {
+    int rows=d->rows[layer], C=d->nk*d->hd;
+    // A prompt chunk may exceed a small local ring. Retain its final rows.
+    if(n>rows){int skip=n-rows;pos+=skip;k+=(size_t)skip*C;v+=(size_t)skip*C;n=rows;}
+    for(int done=0;done<n;){
+        int at=(pos+done)%rows, count=n-done;
+        if(count>rows-at)count=rows-at;
+        size_t bytes=sizeof(uint16_t)*(size_t)count*C, off=sizeof(uint16_t)*(size_t)at*C;
+        if(cu.MemcpyHtoD(d->k[layer]+off,k+(size_t)done*C,bytes)!=0||
+           cu.MemcpyHtoD(d->v[layer]+off,v+(size_t)done*C,bytes)!=0)return false;
+        done+=count;
+    }
+    return true;
+}
+bool gpu_dspark_cache_store(gpu_dspark_cache *d,int layer,int pos,int n,const uint16_t *k,const uint16_t *v) {
+    if(!d||layer<0||layer>=3||pos<0||n<1||n>d->ctx-pos||!k||!v)return false;
+    pthread_mutex_lock(&d->h->mu);
+    bool ok=cu.CtxSetCurrent(d->h->ctx)==0&&dspark_store_locked(d,layer,pos,n,k,v);
+    pthread_mutex_unlock(&d->h->mu);
+    return ok;
+}
+bool gpu_dspark_attention(gpu_dspark_cache *d,int layer,int pos,const float *q,
+                          const uint16_t *k,const uint16_t *v,float *out) {
+    if(!d||layer<0||layer>=3||pos<0||pos>d->ctx-8||!q||!k||!v||!out)return false;
+    pthread_mutex_lock(&d->h->mu);
+    CUdeviceptr kp[8],vp[8],sinks=0;
+    int p[8];
+    for(int i=0;i<8;i++){kp[i]=d->k[layer];vp[i]=d->v[layer];p[i]=pos+7;}
+    int Q=d->nh*d->hd;
+    size_t bytes=sizeof(float)*(size_t)8*Q;
+    attn_args aa={.head_dim=d->hd,.n_head=d->nh,.n_head_kv=d->nk,.n_ctx=d->ctx,
+        .scale=1.0f/sqrtf((float)d->hd),.qs=Q,.os=Q,.window=layer==1?0:d->window+7,
+        .ring=d->rows[layer]};
+    void *pd[]={&d->q,&d->kcp,&d->vcp,&d->scores,&d->part,&aa,&d->pos};
+    void *pm[]={&d->out,&d->part,&aa,&d->pos,&sinks};
+    KPARAMS_CHECK(k_attn_dec_seq,pd);
+    KPARAMS_CHECK(k_attn_merge,pm);
+    bool ok=cu.CtxSetCurrent(d->h->ctx)==0&&dspark_store_locked(d,layer,pos,8,k,v)&&
+        cu.MemcpyHtoD(d->q,q,bytes)==0&&cu.MemcpyHtoD(d->kcp,kp,sizeof kp)==0&&
+        cu.MemcpyHtoD(d->vcp,vp,sizeof vp)==0&&cu.MemcpyHtoD(d->pos,p,sizeof p)==0&&
+        cu.LaunchKernel(d->attn,d->nh,ATTN_SPLITS,8,128,1,1,0,NULL,pd,NULL)==0&&
+        cu.LaunchKernel(d->merge,d->nh,8,1,128,1,1,0,NULL,pm,NULL)==0&&
+        cu.MemcpyDtoH(out,d->out,bytes)==0;
+    pthread_mutex_unlock(&d->h->mu);
+    return ok;
+}
 bool gpu_ink2_lin(gpu_ink2 *h, int i, int type, size_t row_bytes, int64_t row0, int n_out, int n_in, int T,
                   const float *x, float *y, float scale) {
     if (!h || i < 0 || i >= h->n || type < 0 || type >= KT_N || !gpu_ink2_runs(h, type) || T <= 0 || n_out <= 0 ||
@@ -15658,7 +15748,52 @@ struct gpu_ink2_kv { gpu_ink2 *h; int n_app; int *rows, *C; CUdeviceptr *k, *v, 
                      int kind; CUdeviceptr kpack, vpack; unsigned char *packed;
                      // D1d.3b: the post convolutions' device copies, [n_app][2][post_rows][post_H] (0 until
                      // gpu_ink2_kv_post_init)
-                     CUdeviceptr post; int post_rows, post_H; size_t post_bytes; };
+                     CUdeviceptr post; int post_rows, post_H; size_t post_bytes;
+                     CUdeviceptr tap_dev; float *tap_stage, *tap_host;
+                     int tap_H, tap_rows, tap_stride, tap_offset; size_t tap_bytes; };
+bool gpu_ink2_taps_reserve(gpu_ink2_kv *kv, int H, int rows) {
+    if (!kv || H <= 0 || rows <= 0 || kv->tap_dev ||
+        cu.CtxSetCurrent(kv->h->ctx) != 0) return false;
+    size_t bytes = sizeof(float) * 4 * (size_t)H * rows;
+    kv->tap_stage = malloc(bytes);
+    if (!kv->tap_stage || ink2_mem_alloc(&kv->tap_dev, bytes) != 0) {
+        free(kv->tap_stage); kv->tap_stage = NULL; kv->tap_dev = 0;
+        return false;
+    }
+    kv->tap_H = H; kv->tap_rows = rows; kv->tap_bytes = bytes; kv->bytes += bytes;
+    return true;
+}
+void gpu_ink2_taps_set(gpu_ink2_kv *kv, float *host, int stride, int offset) {
+    if (!kv) return;
+    kv->tap_host = host; kv->tap_stride = stride; kv->tap_offset = offset;
+}
+void gpu_ink2_taps_free(gpu_ink2_kv *kv) {
+    if (!kv) return;
+    if (kv->tap_dev && cu.CtxSetCurrent(kv->h->ctx) == 0) cu.MemFree(kv->tap_dev);
+    kv->tap_dev = 0; kv->tap_host = NULL;
+    free(kv->tap_stage); kv->tap_stage = NULL;
+    kv->bytes -= kv->tap_bytes; kv->tap_bytes = 0;
+}
+static bool ink2_tap_put(gpu_ink2_kv *kv, int a, CUdeviceptr x, int T, int H) {
+    if (!kv->tap_host) return true;
+    int tap = a == 5 ? 0 : a == 23 ? 1 : a == 41 ? 2 : a == 48 ? 3 : -1;
+    if (tap < 0) return true;
+    if (!kv->tap_dev || H != kv->tap_H || T > kv->tap_rows) return false;
+    size_t bytes = sizeof(float) * (size_t)T * H;
+    CUdeviceptr dst = kv->tap_dev + (size_t)tap * bytes;
+    return (cu.MemcpyDtoDAsync ? cu.MemcpyDtoDAsync(dst, x, bytes, NULL) :
+                                 cu.MemcpyDtoD(dst, x, bytes)) == 0;
+}
+static bool ink2_taps_finish(gpu_ink2_kv *kv, int T, int H) {
+    if (!kv->tap_host) return true;
+    size_t TH = (size_t)T * H, bytes = TH * sizeof(float);
+    if (kv->tap_offset < 0 || T > kv->tap_stride - kv->tap_offset ||
+        cu.MemcpyDtoH(kv->tap_stage, kv->tap_dev, 4 * bytes) != 0) return false;
+    for (int k = 0; k < 4; k++)
+        memcpy(kv->tap_host + ((size_t)k * kv->tap_stride + kv->tap_offset) * H,
+               kv->tap_stage + (size_t)k * TH, bytes);
+    return true;
+}
 // D1d.3b: application app's post convolution k (0 post_attention, 1 post_mlp) history on the device
 static CUdeviceptr ink2_kv_post(const gpu_ink2_kv *kv, int app, int k) {
     return kv->post + sizeof(float) * ((size_t)app * 2 + (size_t)k) * (size_t)kv->post_rows * (size_t)kv->post_H;
@@ -15803,6 +15938,7 @@ gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int 
 size_t gpu_ink2_kv_bytes(const gpu_ink2_kv *kv) { return kv ? kv->bytes : 0; }
 void gpu_ink2_kv_free(gpu_ink2_kv *kv) {
     if (!kv) return;
+    gpu_ink2_taps_free(kv);
     if (kv->h && cu.CtxSetCurrent(kv->h->ctx) == 0)
         for (int a = 0; a < kv->n_app; a++) {
             const bool own = !(kv->packed && kv->packed[a]);   // a packed ring is freed with its allocation, below
@@ -16705,6 +16841,7 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
             ok = st_read(h, S, TEN(P->i_msg_q) + fb * (size_t)(A->block - P->loop_start) * 4 * H, 4, RAW(ST_LAST),
                          Q->msg_off, Q->msg_n, S->msgs);
         const CUdeviceptr x = RAW(Q->x), y = RAW(Q->y);
+        if (ok && kv->tap_host) ok = ink2_tap_put(kv, a, x, 1, H);
         // 1. the attention inputs: attention_input (1 or 3 queries), or at layer 0 x itself (q = k = v = x)
         if (ok && A->block > 0) ok = st_read(h, S, TEN(A->i_read_q), A->n_read, x, Q->attn_off, Q->attn_n, S->rd);
         else for (int r = 0; ok && r < A->n_read; r++) ok = st_copy(S->rd + fb * (size_t)r * H, x, (size_t)H);
@@ -16741,6 +16878,7 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
     // final_input over the block states and the last hidden state, model.norm, the head, the softcap; the row down
     ok = ok && st_read(h, S, TEN(P->i_final_q), 1, RAW(S->final_x), S->final_off, S->final_n, S->fin) &&
          st_rms(h, S->fin, TEN(P->i_norm), S->hn, H, P->eps) &&
+         (!kv->tap_host || ink2_tap_put(kv, 48, S->hn, 1, H)) &&
          ink2_mv_cols(h, P->t_head, TEN(P->i_head), 0, H, P->V, 1, S->hn, S->logits, 1.0f);
     if (ok) {
         int V = P->V;
@@ -16751,6 +16889,7 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
         ok = cu.LaunchKernel(h->f_softcap, (unsigned)((V + 255) / 256), 1, 1, 256, 1, 1, 0, NULL, p, NULL) == 0 &&
              st_dtoh(h, logits, S->logits, fb * (size_t)P->V, false);   // the null stream: after every launch above
     }
+    if (ok && kv->tap_host) ok = ink2_taps_finish(kv, 1, H);
     if (ok) h->n_steps++;
     pthread_mutex_unlock(&h->mu);
 #undef RAW
@@ -16953,6 +17092,7 @@ bool gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *e
                  pr_attend(h, S, T, q + fb * 3 * (size_t)H, 1, Q->msg_n, m3, (int)TH);
         }
         const CUdeviceptr x = PRAW(Q->x), y = PRAW(Q->y), rd = h->mx;
+        if (ok && kv->tap_host) ok = ink2_tap_put(kv, a, x, T, H);
         // 1. the attention inputs: attention_input (1 or 3 queries), or at layer 0 x itself
         if (ok && A->block > 0)
             ok = pr_pack(h, S, T, x, Q->attn_off, Q->attn_n) &&
@@ -16992,6 +17132,9 @@ bool gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *e
     const CUdeviceptr fin = S->act, hn = S->act + fb * slab, lg = S->act + fb * (2 * slab + xp * (size_t)H);
     ok = ok && pr_pack(h, S, T, PRAW(S->fin[2]), S->fin[0], S->fin[1]) &&
          pr_attend(h, S, T, PTEN(P->i_final_q), 1, S->fin[1], fin, (int)TH);
+    if (ok && kv->tap_host)
+        ok = pr_rms(h, fin, PTEN(P->i_norm), hn, T, H, P->eps) &&
+             ink2_tap_put(kv, 48, hn, T, H);
     if (ok && logits) {
         const int rows = last_only ? 1 : T;
         int V = P->V;
@@ -17009,6 +17152,7 @@ bool gpu_ink2_prompt(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, int T, const float *e
                  cu.MemcpyDtoH(logits + (size_t)c0 * V, lg, fb * (size_t)nv) == 0;   // the null stream: after its launches
         }
     }
+    if (ok && kv->tap_host) ok = ink2_taps_finish(kv, T, H);
     if (ok) h->n_prompts++;
     pthread_mutex_unlock(&h->mu);
     free(pos);

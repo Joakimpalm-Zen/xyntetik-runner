@@ -27,6 +27,11 @@ typedef struct {
     int kept_n;         // rows kept by the last keep_all forward
     // Stage 2a only. A bounded host journal, lazy and never allocated on a
     // public decode route. No extra VRAM in the device slot's fit table.
+    ink2_tap_sink tap_sink;
+    void *tap_ud;
+    float *tap_slab, *verify_taps;
+    int tap_verify_pos, tap_verify_n;
+    bool tap_defer, tap_owned, tap_prev_verify;
     bool verify_enabled;
     bool verify_broken;
     int verify_pos, verify_n;
@@ -749,12 +754,12 @@ static void warn_retired_logits_switch(void) {
                     "more queries, and the stored-logits buffer is the one-query floor\n");
 }
 static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batch, int n_ctx, int n_slots,
-                        const char *dev, bool step_req, bool prompt_req, int reserve_pct, ink2_dev_terms *dry) {
+                        const char *dev, bool step_req, bool prompt_req, int reserve_pct, size_t draft_reserve, ink2_dev_terms *dry) {
     sh->placed = 'C';
     gpu_ink2 *h = gpu_ink2_bind();
     if (!h) { snprintf(sh->why, sizeof sh->why, "no CUDA device for inkling2_loop"); return; }
     r->gpu = h;   // dev_wanted asks the handle which types its products take
-    const size_t T = n_batch > 0 ? (size_t)n_batch : 1, RES = model_inkling2_cuda_kept();
+    const size_t T = n_batch > 0 ? (size_t)n_batch : 1, RES = model_inkling2_cuda_kept() + draft_reserve;
     // step 2a: the attention core on the device when the module has it (TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_ATTN=1
     // keeps it on the host, a baseline); then every slot holds its own K/V rings, counted N times
     const char *na = getenv("RUNNER_INKLING2_CUDA_TEST_NO_ATTN");
@@ -1147,7 +1152,10 @@ static int dev_step(void *dev, int p0, const float *emb_row, float *logits) {
     }
     r->seq_block = true;
     const bool inj = r->n_step_try++ == r->step_fail_at;   // TEST-ONLY: an injected failure, as the other device ops'
-    if (inj || !gpu_ink2_step(r->gpu, r->kv, p0, emb_row, logits)) {
+    if (r->c.dspark_taps) gpu_ink2_taps_set(r->kv, r->c.dspark_taps, 1, 0);
+    bool took = !inj && gpu_ink2_step(r->gpu, r->kv, p0, emb_row, logits);
+    if (r->c.dspark_taps) gpu_ink2_taps_set(r->kv, NULL, 0, 0);
+    if (!took) {
         if (!r->gpu_err) fprintf(stderr, "error: inkling2_loop: the decode step at position %d failed on the device\n", p0);
         r->gpu_err = true;
         return -1;
@@ -1179,7 +1187,11 @@ static int dev_prompt(void *dev, int p0, int T, const float *emb_rows, float *lo
         // RUNNER_INKLING2_CUDA_TEST_EXP_FAIL=k fails the call that holds the k-th (a device failure, as dev_moe's)
         const bool inj = r->exp_fail_at >= r->n_exp && r->exp_fail_at < r->n_exp + r->s.n_app;
         r->n_exp += r->s.n_app;
-        if (inj || !gpu_ink2_prompt(r->gpu, r->kv, p0 + done, n, emb_rows + (size_t)done * (size_t)H, lg, last_only)) {
+        if (r->c.dspark_taps) gpu_ink2_taps_set(r->kv, r->c.dspark_taps, T, done);
+        bool took = !inj && gpu_ink2_prompt(r->gpu, r->kv, p0 + done, n,
+                                             emb_rows + (size_t)done * (size_t)H, lg, last_only);
+        if (r->c.dspark_taps) gpu_ink2_taps_set(r->kv, NULL, 0, 0);
+        if (!took) {
             if (!r->gpu_err) fprintf(stderr, "error: inkling2_loop: the prompt at positions %d..%d failed on the device\n",
                                      p0 + done, p0 + done + n - 1);
             r->gpu_err = true;
@@ -1270,7 +1282,7 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
             return 0;
         }
         snprintf(sh->key, sizeof sh->key, "%s", key);
-        share_place(sh, r, p->cpu_moe, m->n_batch, m->n_ctx, n_slots, dev, step_req, prompt_req, p->reserve_vram_pct, NULL);
+        share_place(sh, r, p->cpu_moe, m->n_batch, m->n_ctx, n_slots, dev, step_req, prompt_req, p->reserve_vram_pct, (size_t)p->dspark_reserve, NULL);
         // D1d.3b: the step's small tensors after the block's, while the copy is new (no instance reads it yet)
         sh->step_base = -1;
         // R4.48.47 stage A: and when the resident prompt's program was fitted (it reads the same small tensors)
@@ -1861,9 +1873,11 @@ float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos,
                          : NULL;
         const int chunk_flags = (!need_all && want_logits && last_chunk) ? INK2_LOGITS_LAST : 0;
         r->last_was_step = false;   // D1d.3b: dev_step sets it when the engine hands it this chunk
+        r->c.dspark_taps = r->tap_sink ? r->tap_slab : NULL;
         ink2_status st = ink2_forward_chunk_lora(&r->s, &r->w, lora, &r->c, pos + done, T,
                                                  (const int *)(tokens + done), chunk_out, chunk_flags,
                                                  NULL, NULL);   // int32_t is int on every target Runner builds for
+        r->c.dspark_taps = NULL;
         // D1d.3b: a chunk the step did not take ran on the host's post-convolution histories: the device copies follow
         // R4.48.47 stage A: with only the resident prompt on, the copies go up when a program is about to read them
         // (dev_prompt), not after every chunk: a per-op decode token would pay a transfer no device op reads
@@ -1881,6 +1895,15 @@ float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos,
             fprintf(stderr, "error: inkling2_loop: the forward at position %d refused (status %d%s)\n", pos + done, (int)st,
                     st == INK2_REWIND ? ": not where the sequence ends, and this model does not rewind" : "");
             return NULL;
+        }
+        if (r->tap_sink) {
+            if (r->tap_defer) {
+                size_t H = (size_t)r->s.hidden;
+                int at = pos + done - r->tap_verify_pos;
+                for (int k = 0; k < 4; k++)
+                    memcpy(r->verify_taps + ((size_t)k * r->tap_verify_n + at) * H,
+                           r->tap_slab + (size_t)k * T * H, (size_t)T * H * sizeof(float));
+            } else r->tap_sink(r->tap_ud, pos + done, T, r->tap_slab);
         }
         if (dump_on) {
             FILE *f = plat_fopen(dump, "ab");
@@ -1991,6 +2014,46 @@ bool model_inkling2_verify_enable(model_t *m) {
     return true;
 }
 
+bool model_inkling2_taps_bind(model_t *m, ink2_tap_sink sink, void *ud) {
+    ink2_rt *r = m ? rt_of(m) : NULL;
+    if (!r || !sink || r->tap_sink || r->s.n_app != 48 || r->rows_cap < 8 ||
+        m->lora || r->gpu_err) return false;
+    r->tap_owned = true; r->tap_prev_verify = r->verify_enabled;
+    size_t row = 4 * (size_t)r->s.hidden * sizeof(float);
+    r->tap_slab = malloc(row * r->rows_cap);
+    r->verify_taps = malloc(row * 8);
+    if (!r->tap_slab || !r->verify_taps ||
+        ((r->step_on || r->prompt_on) && !gpu_ink2_taps_reserve(r->kv, r->s.hidden, r->rows_cap)) ||
+        !model_inkling2_verify_enable(m)) {
+        model_inkling2_taps_unbind(m);
+        return false;
+    }
+    r->tap_sink = sink; r->tap_ud = ud;
+    return true;
+}
+void model_inkling2_taps_unbind(model_t *m) {
+    ink2_rt *r = m ? rt_of(m) : NULL;
+    if (!r) return;
+    r->tap_sink = NULL; r->tap_ud = NULL; r->c.dspark_taps = NULL;
+    free(r->tap_slab); r->tap_slab = NULL;
+    free(r->verify_taps); r->verify_taps = NULL;
+    if (r->kv) gpu_ink2_taps_free(r->kv);
+    r->tap_defer = false;
+    if (r->tap_owned) r->verify_enabled = r->tap_prev_verify;
+    r->tap_owned = false;
+}
+struct gpu_ink2 *model_inkling2_draft_device(model_t *m, int *head_index) {
+    ink2_rt *r = m ? rt_of(m) : NULL;
+    if (!r || !r->gpu || !head_index) return NULL;
+    const ink2_tensor *head = r->w.get(r->w.ctx, "lm_head.weight");
+    if (!head || !head->q || !head->dev) return NULL;
+    *head_index = head->dev_i;
+    return r->gpu;
+}
+bool model_inkling2_verify_poisoned(const model_t *m) {
+    const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
+    return r && (r->verify_broken || r->gpu_err);
+}
 size_t model_inkling2_verify_journal_bytes(const model_t *m) {
     return model_inkling2_verify_enabled(m) ? ((const ink2_rt *)m->ink2)->verify_bytes : 0;
 }
@@ -2034,6 +2097,8 @@ bool model_inkling2_verify_begin(model_t *m, const int32_t *tokens, int n, int p
         if (!r->rows) return false;
     }
     memcpy(r->verify_ids, tokens, (size_t)n * sizeof *tokens);
+    r->tap_defer = r->tap_sink != NULL;
+    r->tap_verify_pos = pos; r->tap_verify_n = n;
     bool ok = true;
     // CPU compacted windows need the solo slide schedule to preserve every
     // physical byte, even if a multi-row chunk's logits agree. CUDA's
@@ -2063,6 +2128,7 @@ bool model_inkling2_verify_begin(model_t *m, const int32_t *tokens, int n, int p
             if (ok) memcpy(r->rows + (size_t)k * m->n_vocab, lg, sizeof(float) * (size_t)m->n_vocab);
         }
     }
+    r->tap_defer = false;
     if (!ok) {
         if (ink2_state(m, pos, n, r->verify_save, true) != bytes) r->verify_broken = true;
         r->kept_n = 0;
@@ -2082,7 +2148,10 @@ bool model_inkling2_verify_commit(model_t *m, int accepted) {
     if (!n || accepted < 0 || accepted > n || r->verify_broken || r->gpu_err) return false;
     r->verify_n = 0;
     r->kept_n = 0;
-    if (accepted == n) return true;
+    if (accepted == n) {
+        if (r->tap_sink) r->tap_sink(r->tap_ud, pos, n, r->verify_taps);
+        return true;
+    }
     // Restore the pre-round state (including rejected tail bytes), then
     // refold only the accepted rows with ordinary solo arithmetic. Never
     // advance a cursor without restoring the associated histories and rows.
@@ -2107,6 +2176,7 @@ bool model_inkling2_fit(model_t *m, inkling2_fit *f) {
     f->dense_f32 = r->dense_bytes;
     f->small_f32 = r->small_bytes;
     f->cache = host_cache_bytes(r) + r->verify_bytes;   // lazy host-only C gate journal
+    if (r->tap_slab) f->cache += 4 * (size_t)r->s.hidden * (r->rows_cap + 8) * sizeof(float);
     f->expert_cache = expert_cache_held(&r->s, r->ec_budget);
     f->mapped = gguf_mapped_size(&m->gf);
     f->logits = sizeof(float) * (uint64_t)m->n_vocab * (uint64_t)((r->rows ? r->rows_cap : 0) + 1);
@@ -2116,6 +2186,7 @@ bool model_inkling2_fit(model_t *m, inkling2_fit *f) {
 void model_inkling2_free(model_t *m) {
     ink2_rt *r = rt_of(m);
     if (!r) return;
+    model_inkling2_taps_unbind(m);
     if (r->cache_ok) ink2_cache_free(&r->c);
     if (r->ec) ink2_ec_free(r->ec);
     gpu_ink2_kv_free(r->kv);   // this instance's rings, before the copy whose context they live in
@@ -2177,7 +2248,7 @@ static bool fit_device(const char *path, int n_ctx, int n_batch, int slots, cons
         ink2_share sh;
         memset(&sh, 0, sizeof sh);
         share_place(&sh, r, mp->cpu_moe, n_batch, n_ctx, slots, dev, step_requested(), prompt_dev_requested(),
-                    mp->reserve_vram_pct, t);
+                    mp->reserve_vram_pct, (size_t)mp->dspark_reserve, t);
         if (t->placed == 'C') snprintf(why, wn, "%s", sh.why[0] ? sh.why : "no placement fits");
     }
     if (r && r->g) ink2g_close(r->g);
@@ -2198,6 +2269,7 @@ typedef struct {
     uint64_t mapped, dense, small, cache, ec, logits, total, avail;
     const char *kv_note;   // kv_kind_pick's sentence, "" for none
     bool ring_note;        // --kv-ring off, which this engine does not honour
+    uint64_t dspark, dspark_device;
 } ink2_json_host;
 
 static const char *kv_kind_code(int kind) {
@@ -2251,6 +2323,10 @@ static void ink2_json_tail(fj *w, const ink2_json_host *h, const ink2_dev_terms 
     const char *dev_kv = t ? nodev_msg_or_kv : NULL;
     fj_obj(w, "detail");
     fj_obj(w, "inkling2_loop");
+    if (h->dspark) {
+        fj_u64(w, "dspark_host_bytes", h->dspark);
+        fj_u64(w, "dspark_device_reservation_bytes", h->dspark_device);
+    }
     fj_i64(w, "applications", h->n_app);
     fj_str(w, "route", h->route == 'F' ? "fast" : "reference");
     fj_i64(w, "batch", h->n_batch);
@@ -2386,13 +2462,13 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     uint64_t logits = 4ull * (uint64_t)s.vocab_used * (uint64_t)(n_batch + 1);
     uint64_t mapped = gguf_mapped_size(g);
     if (!mapped) for (uint64_t i = 0; i < g->n_tensors; i++) mapped += g->tensors[i].nbytes;
-    uint64_t total = dense + small + cache + ec + logits + mapped;
+    uint64_t total = dense + small + cache + ec + logits + mapped + mp->dspark_host_bytes;
     uint64_t avail = plat_ram_available_bytes();
     // R10.32: the JSON fit's figures are these, the text's own
     const ink2_json_host jh = {
         .route = route, .n_app = s.n_app, .n_batch = n_batch, .n_sliding = n_sliding, .window = s.window,
         .kind = kind, .mapped = mapped, .dense = dense, .small = small, .cache = cache, .ec = ec, .logits = logits,
-        .total = total, .avail = avail, .kv_note = note, .ring_note = mp->kv_ring == KV_RING_OFF,
+        .total = total, .avail = avail, .dspark = mp->dspark_host_bytes, .dspark_device = mp->dspark_reserve, .kv_note = note, .ring_note = mp->kv_ring == KV_RING_OFF,
     };
     if (w) ink2_json_head(w, g, &s, n_ctx_want, n_ctx, train, slots, &jh);
     TXT("fit: %s\n", path);
@@ -2413,6 +2489,9 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     if (mp->kv_ring == KV_RING_OFF) TXT("  note          %s\n", RING_NOTE);
     if (route == 'R') TXT("  expert cache  up to %.2f GiB (the budget, RUNNER_INKLING2_EXPERT_CACHE)\n", ec / 1073741824.0);
     TXT("  logits        %.2f GiB\n", logits / 1073741824.0);
+    if (mp->dspark_host_bytes)
+        TXT("  DSpark       %.3f GiB host, %.3f GiB device reservation\n",
+            mp->dspark_host_bytes / 1073741824.0, mp->dspark_reserve / 1073741824.0);
     TXT("  total         %.2f GiB of RAM (%.2f GB)\n", total / 1073741824.0, total / 1e9);
     if (avail)
         TXT("  verdict       %s (%.2f GiB available)\n", total <= avail ? "FITS" : "DOES NOT FIT", avail / 1073741824.0);

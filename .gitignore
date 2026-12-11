@@ -220,6 +220,9 @@ test-inkling2-vmath.out
 test-inkling2-verify
 test-inkling2-verify.exe
 test-inkling2-verify.gguf
+test-dspark
+test-dspark.exe
+test-dspark.gguf
 test-send-error
 test-send-error.exe
 test-metal-ownership
