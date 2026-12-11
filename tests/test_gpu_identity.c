@@ -333,7 +333,11 @@ static int compare_logits(const float *cpu, const float *gpu, int nv, int steps,
                "not a rounding difference\ngpu-identity: FAILED\n");
         return 1;
     }
-    if (last) printf("gpu-identity: ok\n");
+    // The figure goes on the pass line too (R6.123): the make targets print
+    // only the last line of a passing run, and a gate that shows its number
+    // only when it fails cannot show a drift toward its limit.
+    if (last) printf("gpu-identity: ok (mean|dlogit| %.3g = %.3g of mean range, limit %g, worst %.3g)\n",
+                     mean_dev, frac, limit, worst);
     return 0;
 }
 
