@@ -1736,8 +1736,8 @@ void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64
     S->logit_rows = (uint64_t)sb;
     S->n_batch = n_batch;
     S->k_bytes = k_bytes;
-    S->v_bytes = v_bytes;
     S->v_shared = model_kv_v_shared(m);
+    S->v_bytes = S->v_shared ? 0 : v_bytes;
     if (kvg && kvg_layers >= 1) {
         S->kvg = true;
         S->kvg_layers = kvg_layers;
