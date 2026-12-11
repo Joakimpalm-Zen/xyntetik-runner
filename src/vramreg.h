@@ -73,6 +73,15 @@ vram_lease *vram_claim(const char *gpu_id, const char *model_path,
                        vram_free_fn free_fn, void *free_ud,
                        int wait_secs, const vram_cancel *cancel,
                        vram_status *st, char *err, size_t err_cap);
+// Same as vram_claim, except entries owned by this process's own PID are not
+// counted as holders worth waiting for: if only our own PID (or outside memory)
+// is present and the ask does not fit, return NULL at once instead of sitting
+// out wait_secs waiting for startup slots that cannot release themselves.
+vram_lease *vram_claim_no_self_wait(const char *gpu_id, const char *model_path,
+                                    uint64_t need_bytes, int priority,
+                                    vram_free_fn free_fn, void *free_ud,
+                                    int wait_secs, const vram_cancel *cancel,
+                                    vram_status *st, char *err, size_t err_cap);
 
 // The allocation happened: `actual_bytes` is now real device memory, visible to
 // the driver's free figure, and stops being subtracted from it.

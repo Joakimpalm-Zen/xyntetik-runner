@@ -901,6 +901,106 @@ static void test_wait_behind_own_slot_still_waits(void) {
     vram_release(mine);
 }
 
+// R3.82.6 PR-C: startup sibling slots load synchronously on one thread while
+// slots 0..i-1 of this same PID are already registered in the ledger.
+// vram_claim_no_self_wait must return at once when only our own PID holds
+// entries (no 300s self-deadlock, no phantom waiter marker), while still
+// queueing behind any OTHER runner process and stopping promptly once that
+// other process releases.
+static void test_no_self_wait_skips_own_pid_but_waits_for_other_pid(void) {
+    const char *dir = scratch_dir();
+    const char *gpu = "no-self-wait-test";
+    char path[600];
+    reg_file(dir, gpu, path, sizeof(path));
+    uint64_t free_all = 24 * GB;
+
+    // (a) Only our own PID's committed slot in the ledger, shortfall from outside memory:
+    // returns immediately instead of waiting out 30 s.
+    vram_lease *mine = vram_claim(gpu, "/models/slot-0.gguf", 10 * GB, 0,
+                                  fixed_free, &free_all, 0, NULL, NULL, NULL, 0);
+    assert(mine);
+    vram_commit(mine, 10 * GB);
+    uint64_t free_tight = 400 * 1024 * 1024ull;
+    vram_status st = {0};
+    char err[1024] = {0};
+    double t0 = plat_now();
+    assert(!vram_claim_no_self_wait(gpu, "/models/slot-1.gguf", 600 * 1024 * 1024ull, 0,
+                                    fixed_free, &free_tight, 30, NULL, &st, err, sizeof(err)));
+    double waited = plat_now() - t0;
+    assert(waited < 2.0 && "no-self-wait must not wait out 30s behind our own PID");
+    assert(st.holders == 0 && st.available == free_tight);
+    assert(!strstr(err, "outside runner's accounting") &&
+           "refusal message still lists our own PID rather than contradicting itself");
+
+    // (b) Another PID holds VRAM alongside our own PID: must wait until the other
+    // PID releases, then either succeed (if enough room) or stop promptly right
+    // after the other PID exits (without waiting out the remaining budget on our own PID).
+    int ready[2];
+    assert(pipe(ready) == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        close(ready[0]);
+        vram_lease *cl = vram_claim(gpu, "/models/other-runner.gguf", 20 * GB, 0,
+                                    fixed_free, &free_all, 0, NULL, NULL, NULL, 0);
+        char c = cl ? 'y' : 'n';
+        ssize_t w = write(ready[1], &c, 1); (void)w;
+        sleep(2);
+        vram_release(cl);
+        _exit(0);
+    }
+    close(ready[1]);
+    char c = 0;
+    assert(read(ready[0], &c, 1) == 1 && c == 'y');
+    close(ready[0]);
+
+    // While child holds 20 GB pending (avail = 4 GB), ask for 10 GB: waits ~2s for child,
+    // then admits once child releases.
+    t0 = plat_now();
+    vram_lease *got = vram_claim_no_self_wait(gpu, "/models/slot-2.gguf", 10 * GB, 0,
+                                              fixed_free, &free_all, 30, NULL, NULL, NULL, 0);
+    waited = plat_now() - t0;
+    assert(got && "no-self-wait must still wait for another PID and succeed when it releases");
+    assert(waited >= 1.0 && waited < 15.0);
+    vram_release(got);
+    int wst = 0;
+    waitpid(child, &wst, 0);
+
+    // (c) Another PID holds VRAM, then exits while our own PID remains and free_tight
+    // still cannot satisfy the ask: must stop promptly once the other PID exits (~2s),
+    // never sitting out the remaining 28s behind our own PID.
+    assert(pipe(ready) == 0);
+    child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        close(ready[0]);
+        vram_lease *cl = vram_claim(gpu, "/models/other-runner-2.gguf", 1 * GB, 0,
+                                    fixed_free, &free_all, 0, NULL, NULL, NULL, 0);
+        char cc = cl ? 'y' : 'n';
+        ssize_t w = write(ready[1], &cc, 1); (void)w;
+        sleep(2);
+        vram_release(cl);
+        _exit(0);
+    }
+    close(ready[1]);
+    c = 0;
+    assert(read(ready[0], &c, 1) == 1 && c == 'y');
+    close(ready[0]);
+
+    t0 = plat_now();
+    memset(&st, 0, sizeof st);
+    assert(!vram_claim_no_self_wait(gpu, "/models/slot-3.gguf", 600 * 1024 * 1024ull, 0,
+                                    fixed_free, &free_tight, 30, NULL, &st, NULL, 0));
+    waited = plat_now() - t0;
+    assert(waited >= 1.0 && waited < 10.0 &&
+           "once the other PID exits, no-self-wait must stop instead of waiting 28s on our own PID");
+    assert(st.holders == 0 && st.available == free_tight);
+    waitpid(child, &wst, 0);
+
+    vram_release(mine);
+    assert(file_size(path) == 0 && "no phantom waiter markers left behind");
+}
+
 // A wait that runs out still has to explain itself: the timeout path produces
 // the same named-holder message the immediate refusal does, not a bare timeout.
 static void test_wait_timeout_still_names_the_holder(void) {
@@ -1137,6 +1237,7 @@ int main(void) {
     test_wait_timeout_leaves_no_phantom_waiter();
     test_wait_with_nobody_registered_returns_at_once();
     test_wait_behind_own_slot_still_waits();
+    test_no_self_wait_skips_own_pid_but_waits_for_other_pid();
     test_higher_priority_waiter_acquires_first();
 #else
     puts("vram registry: cross-process reaping tests need fork(); skipped on Windows");

@@ -2829,10 +2829,14 @@ static bool model_vram_claim(model_t *m, const model_params *p, size_t kv_claim)
     // An estimate is the right resolution here — it decides fit, and the exact
     // figure replaces it at commit time.
     // A second instance of a file already on the device (another slot of
-    // this server) shares that upload, so it claims no weights of its own.
-    uint64_t weights = gpu_shared_weights_resident(m)
-                     ? 0 : model_cuda_weight_estimate(m, p);
-    uint64_t need = weights + (uint64_t)kv_claim + (512ull << 20);
+    // this server) shares that upload and slot 0's CUDA context, JIT and
+    // server-wide 512 MiB headroom margin, so it claims only its own KV
+    // cache here; model_vram_commit replaces the estimate with the measured
+    // device delta right after gpu_init.
+    bool shared = gpu_shared_weights_resident(m);
+    uint64_t weights = shared ? 0 : model_cuda_weight_estimate(m, p);
+    uint64_t margin  = shared ? 0 : (512ull << 20);
+    uint64_t need = weights + (uint64_t)kv_claim + margin;
     if (p->reserve_vram_pct > 0) {
         uint64_t cap = (uint64_t)vtotal / 100 * (uint64_t)p->reserve_vram_pct;
         if (cap < need) need = cap;   // --reserve-vram already caps the ask
@@ -2840,9 +2844,19 @@ static bool model_vram_claim(model_t *m, const model_params *p, size_t kv_claim)
 
     char err[1024];
     vram_status st = {0};
-    m->vram = vram_claim(gpu_id, m->path, need, p->vram_priority,
+    // Synchronously loaded startup sibling slots still queue behind other
+    // runner processes when vram_wait_secs > 0, but never wait for this same
+    // PID's already-loaded startup slots to release VRAM. Shared weights
+    // alone do not imply a startup sibling load.
+    m->vram = p->vram_sibling_slot
+            ? vram_claim_no_self_wait(gpu_id, m->path, need, p->vram_priority,
+                                      vram_free_now, NULL,
+                                      p->vram_wait_secs, p->load_cancel,
+                                      &st, err, sizeof(err))
+            : vram_claim(gpu_id, m->path, need, p->vram_priority,
                          vram_free_now, NULL,
-                         p->vram_wait_secs, p->load_cancel, &st, err, sizeof(err));
+                         p->vram_wait_secs, p->load_cancel,
+                         &st, err, sizeof(err));
     if (m->vram) {
         // the moment after admission held open, for a test (RUNNER_TEST_STEP_DELAY_MS's role)
         const char *delay = getenv("RUNNER_TEST_LOAD_DELAY_MS");
