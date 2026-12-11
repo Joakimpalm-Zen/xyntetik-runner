@@ -553,7 +553,12 @@ tracemalloc.start()
 runpy.run_path(script, run_name='__main__')
 peak = tracemalloc.get_traced_memory()[1]
 rss = None
-if sys.platform != 'win32':
+if sys.platform.startswith('linux'):
+    for line in Path('/proc/self/status').read_text().splitlines():
+        if line.startswith('VmHWM:'):
+            rss = int(line.split()[1]) * 1024
+            break
+elif sys.platform != 'win32':
     import resource
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     if sys.platform != 'darwin':
