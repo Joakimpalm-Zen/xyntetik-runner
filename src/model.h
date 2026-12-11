@@ -704,13 +704,6 @@ typedef struct {
     float *qsa_gap;                          // [B]: last kept minus first dropped score
     uint8_t *qsa_keep;                       // [B][qsa_groups]: the complete groups row b attends
     uint8_t *qsa_masked;                     // [B]: row b attends a selection, not every position
-    // R22.15: the MTP head's block selects as the trunk's layers do. RUNNER_MTP_QSA_REUSE=1, a developer
-    // switch measured beside the default and never the default, has a draft step's row attend step 0's
-    // selection instead: the groups the head's last true row kept (qsa_head_keep0, its own incomplete group's
-    // start qsa_head_from0) while mtp_stepping, with qsa_head_from the start in force (-1: the row's own)
-    uint8_t *qsa_head_keep0;                 // [qsa_groups]
-    int    qsa_head_from0, qsa_head_from;
-    bool   qsa_head_masked0, mtp_stepping;
     float       *hc_head_norm;                  // [hc * n_embd]
     gguf_tensor *hc_head_down, *hc_head_up;
     float       *x_hc, *hc_inject, *hc_mix_lo;  // scratch
