@@ -1078,7 +1078,7 @@ static void model_free_weights(model_t *m);
 // Quiet (plan_only), with the first refusal in pm->plan_why. On false it is
 // already released and zeroed but for plan_why, so releasing it again is
 // harmless.
-static bool fit_plan(gguf_file *g, bool mtp, model_t *pm) {
+static bool fit_plan_ex(gguf_file *g, bool mtp, model_t *pm) {
     memset(pm, 0, sizeof *pm);
     pm->plan_only = true;
     model_params pp;
@@ -1097,6 +1097,8 @@ static bool fit_plan(gguf_file *g, bool mtp, model_t *pm) {
     memcpy(pm->plan_why, why, sizeof why);
     return false;
 }
+
+static bool fit_plan(gguf_file *g, model_t *pm) { return fit_plan_ex(g, false, pm); }
 
 // Whether block i carries recurrent state, as its binder types it from the
 // metadata: a qwen35-family layer off the full-attention interval, a
@@ -1128,7 +1130,7 @@ static bool fit_geometry(gguf_file *g, int n_layer, bool mtp, fit_geom *o,
     memset(o, 0, sizeof *o);
     if (why && why_n) why[0] = 0;
     model_t pm;
-    if (!fit_plan(g, false, &pm) || n_layer <= 0) {
+    if (!fit_plan(g, &pm) || n_layer <= 0) {
         if (why && why_n)
             snprintf(why, why_n, "%s", pm.plan_why[0] ? pm.plan_why
                                        : "its header does not describe a model the loader can plan");
@@ -2096,7 +2098,7 @@ int model_gpu_window(uint64_t spare, uint64_t per_col, int instances,
 static int fit_swa_layers(gguf_file *g, int n_layer, bool *is_swa) {
     for (int i = 0; i < n_layer; i++) is_swa[i] = false;
     model_t pm;
-    if (!fit_plan(g, false, &pm)) return 0;
+    if (!fit_plan(g, &pm)) return 0;
     int n = 0;
     for (int i = 0; i < n_layer && i < pm.n_layer; i++) {
         is_swa[i] = pm.swa_window > 0 && pm.l_is_swa && pm.l_is_swa[i];
@@ -2230,7 +2232,7 @@ static uint64_t fit_layer_host_expert_bytes(gguf_file *g, int l) {
 static uint64_t fit_rec_layers(gguf_file *g, int n_layer, int *kind) {
     *kind = MODEL_GPU_REC_NONE;
     model_t pm;
-    if (!fit_plan(g, false, &pm)) return 0;
+    if (!fit_plan(g, &pm)) return 0;
     int rec = pm.ad->rec == ARCH_REC_DELTANET ? MODEL_GPU_REC_DELTANET
             : pm.ad->rec == ARCH_REC_MAMBA2 ? MODEL_GPU_REC_MAMBA2
             : MODEL_GPU_REC_NONE;
@@ -2273,7 +2275,7 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
                    uint64_t headroom, int max_layers, bool host_experts) {
     if (f->n_layer <= 0) return false;
     model_t pm;
-    if (!fit_plan(g, f->mtp, &pm) && (!f->mtp || !fit_plan(g, false, &pm))) return false;
+    if (!fit_plan_ex(g, f->mtp, &pm) && (!f->mtp || !fit_plan(g, &pm))) return false;
     int rec;
     uint64_t rec_n = fit_rec_layers(g, f->n_layer, &rec);
     fit_geom geo;
