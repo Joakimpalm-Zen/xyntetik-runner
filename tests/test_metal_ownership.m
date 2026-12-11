@@ -66,6 +66,11 @@ void model_embd_transform(const model_t *m, float *row) {
     abort();
 }
 
+float model_attn_scale(const model_t *m, int l) {
+    (void)m; (void)l;
+    abort();   // the fixture has no layers, so attention is never reached
+}
+
 bool model_moe_replay_on(void) {
     return false;   // no RUNNER_MOE_REPLAY in this fixture
 }

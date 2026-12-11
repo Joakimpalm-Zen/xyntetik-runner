@@ -319,19 +319,20 @@ vector `powf`. Every build now computes that table as a strict build does
 (R8.30), and on this recipe a libc-math Linux default build gives the strict
 build's adapter after 5 and after 20 steps (gcc 13.3). That is one model,
 Qwen3-4B, whose head dimension is a power of two. It is not every model: on
-Phi-3.5 mini (head dimension 96, LongRoPE) a portable-math build trains an
-adapter of its own. Each build repeats its own adapter byte for byte, run
-after run, and gave the same file on two compilers, two cards and three
-revisions of the code. The cause on the default path is one scalar: the
-attention scale 1/sqrt(96), which the host computes and hands to the device
-kernels, comes out one bit high in a portable build as measured with GCC
-on x86-64, whose fast math takes the reciprocal square root from an
-approximation. At the power-of-two
-widths 64, 128 and 256 the approximation is exact. A portable build with
-that one scale computed as a strict build computes it trains the strict
-build's adapter, byte for byte. With the training forward's activations on
-the host (`RUNNER_TRAIN_RESIDENT=0`) the strict build gives the same adapter
-as on the device and a portable build does not: there a portable build
+Phi-3.5 mini (head dimension 96, LongRoPE) a portable-math build trained an
+adapter of its own until R8.34. Each build repeated its own adapter byte for
+byte, run after run, and gave the same file on two compilers, two cards and
+three revisions of the code. The cause on the default path was one scalar:
+the attention scale 1/sqrt(96), which the host computes and hands to the
+device kernels, came out one bit high in a portable build as measured with
+GCC on x86-64, whose fast math took the reciprocal square root from an
+approximation (at the power-of-two widths 64, 128 and 256 the approximation
+is exact). Every build now computes the attention scale as a strict build
+does (R8.34), and on this recipe a portable build gives the strict build's
+adapter, byte for byte, as the strict build does. With the training
+forward's activations on the host (`RUNNER_TRAIN_RESIDENT=0`) the strict
+build gives the same adapter as on the device and a portable build still
+does not: there a portable build
 keeps fast math in its own float loops, so its bits follow the compiler's
 vectorisation and approximations, first in the input RMSNorm (its sum of
 squares taken in vector lanes, its reciprocal square root approximated),
