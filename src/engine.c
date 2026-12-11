@@ -3289,6 +3289,11 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
             if (pf.on) pf.tp = now_s();
             float *ti = (i == 0 && row0) ? row0 : model_spec_row_logits(m, i);
             if (pf.on) pf.logits += now_s() - pf.tp;
+            if (!ti) {
+                if (model_forward_failed(m)) e->fwd_failed = true;
+                else e->oom = true;
+                goto out;
+            }
             // b[i] is consumed: its hidden is the head's h for the next pair
             if (e->mtp_on) model_mtp_note_row(m, i);
             int tok = gen_choose(e, ti, ok, e->pos + i + 1);

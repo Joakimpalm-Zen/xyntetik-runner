@@ -6072,6 +6072,9 @@ struct tpool {
     pthread_mutex_t run_mu;   // one run at a time: shared pools serialize their holders
     fpenv_t fpenv;            // the creator's FP control state, for the workers (fpenv.h)
     _Atomic int refs;         // holders (tpool_retain / tpool_destroy)
+    void *scratch;
+    size_t scratch_stride;
+    void (*scratch_release)(void *);
     int prof;                 // this run is profiled (RUNNER_CPU_PROF)
     double busy[TP_MAX];      // each thread's seconds inside fn, this run
 };
@@ -6117,6 +6120,31 @@ static void tp_slice(int idx, int n_threads, int n_items, int *i0, int *i1) {
     if (*i1 > n_items) *i1 = n_items;
 }
 
+// The callback's participant ID is stable even when a fused matvec splits
+// its local row interval into several tensors. A caller must not infer its
+// slot from the tensor-local row number. The caller restores TLS on return
+// (including a synchronous nested dispatch on another pool).
+static _Thread_local tpool *tp_current;
+static _Thread_local int tp_current_idx;
+void tpool_set_scratch(tpool *tp, void *memory, size_t stride, void (*release)(void *)) {
+    if (!tp) return;
+    tp->scratch = memory; tp->scratch_stride = stride; tp->scratch_release = release;
+}
+size_t tpool_scratch_bytes(const tpool *tp) {
+    return tp && tp->scratch ? tp->scratch_stride * (size_t)tp->n_threads : 0;
+}
+void *tpool_worker_scratch(size_t bytes) {
+    tpool *tp = tp_current;
+    if (!tp || !tp->scratch || bytes > tp->scratch_stride) return NULL;
+    return (unsigned char *)tp->scratch + (size_t)tp_current_idx * tp->scratch_stride;
+}
+static void tp_call(tpool *tp, int idx, tp_fn fn, void *ctx, int i0, int i1) {
+    tpool *old = tp_current; int old_idx = tp_current_idx;
+    tp_current = tp; tp_current_idx = idx;
+    fn(ctx, i0, i1);
+    tp_current = old; tp_current_idx = old_idx;
+}
+
 static void *tp_worker(void *argp) {
     tp_arg *a = argp;
     tpool *tp = a->tp;
@@ -6156,9 +6184,9 @@ static void *tp_worker(void *argp) {
         tp_slice(idx, tp->n_threads, n, &i0, &i1);
         if (tp->prof) {
             double t0 = tprof_now();
-            if (i0 < i1) fn(ctx, i0, i1);
+            if (i0 < i1) tp_call(tp, idx, fn, ctx, i0, i1);
             tp->busy[idx] = tprof_now() - t0;
-        } else if (i0 < i1) fn(ctx, i0, i1);
+        } else if (i0 < i1) tp_call(tp, idx, fn, ctx, i0, i1);
 
         if (atomic_fetch_add(&tp->n_done, 1) + 1 == tp->n_threads - 1 &&
             atomic_load(&tp->caller_parked)) {
@@ -6258,6 +6286,7 @@ void tpool_destroy(tpool *tp) {
     pthread_cond_destroy(&tp->cv_work);
     pthread_cond_destroy(&tp->cv_done);
     pthread_mutex_destroy(&tp->run_mu);
+    if (tp->scratch && tp->scratch_release) tp->scratch_release(tp->scratch);
     free(tp);
 }
 
@@ -6266,7 +6295,11 @@ static void tpool_run_locked(tpool *tp, tp_fn fn, void *ctx, int n_items);
 void tpool_run(tpool *tp, tp_fn fn, void *ctx, int n_items) {
     if (n_items <= 0) return;
     if (!tp || tp->n_threads <= 1 || n_items < 2) {
-        fn(ctx, 0, n_items);
+        // Participant zero now has pool-owned scratch, too. Synchronous
+        // jobs on a shared pool must serialize with its other dispatches.
+        if (tp && tp->scratch) pthread_mutex_lock(&tp->run_mu);
+        tp_call(tp, 0, fn, ctx, 0, n_items);
+        if (tp && tp->scratch) pthread_mutex_unlock(&tp->run_mu);
         return;
     }
     // Serialized: a pool shared by several slots (server --parallel) runs one
@@ -6304,9 +6337,9 @@ static void tpool_run_locked(tpool *tp, tp_fn fn, void *ctx, int n_items) {
     tp_slice(0, tp->n_threads, n_items, &i0, &i1);
     if (tp->prof) {
         double t0 = tprof_now();
-        if (i0 < i1) fn(ctx, i0, i1);
+        if (i0 < i1) tp_call(tp, 0, fn, ctx, i0, i1);
         tp->busy[0] = tprof_now() - t0;
-    } else if (i0 < i1) fn(ctx, i0, i1);
+    } else if (i0 < i1) tp_call(tp, 0, fn, ctx, i0, i1);
 
     int target = tp->n_threads - 1;
     for (int spins = 0;; spins++) {

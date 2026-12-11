@@ -508,6 +508,7 @@ typedef struct {
     bool         rope_long;
     // ---- per-sequence: mutable state, one set per decoding stream ----
     tpool *tp;               // worker pool used by this instance
+    bool cpu_mv_failed;       // a failed CPU projection poisoned this forward
     int    n_ctx, n_batch;
     int    spec_want_all;    // >0: the NEXT forward emits logits for every
                              // column (speculative verify), not just the last
@@ -1723,6 +1724,10 @@ bool   model_file_identity(const char *path, const char *registry,
                            uint64_t *size, uint64_t *ino,
                            int64_t *mtime, int64_t *ctime);
 
+// The model-aware pool factory also reserves the worker matvec arena. A
+// server replacing a one-thread load pool must use this same factory.
+tpool *model_tpool_create(const model_t *m, int threads);
+uint64_t model_mv_scratch_bytes(const gguf_file *g, int threads);
 void   model_free(model_t *m); // frees everything incl. GPU context and mmap
 // process n tokens starting at position pos; returns logits of the last
 // token if want_logits, else NULL
@@ -1730,15 +1735,11 @@ float *model_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
                            bool want_logits);
 // single-token convenience wrapper
 float *model_forward(model_t *m, int token, int pos);
-// The device failed under this instance: its last forward returned no row,
-// and it computes no more. Only an inkling2_loop forward on CUDA can (a device
-// op failed; the instance refuses later forwards rather than produce CPU
-// rows). Every other route falls back to the CPU instead
-// (gpu_runtime_failure), so this is false.
+// The instance cannot publish another row from its current state: a CPU
+// matvec failed, a KV state could not be synchronized, or Inkling 2's device
+// failed. Ordinary GPU failures that recover on the CPU do not set this.
 bool   model_forward_failed(const model_t *m);
-// The last forward failed for any reason (the device, an allocation, a
-// refusal) and returned no row. Only inkling2_loop forwards return no row, so
-// this is false for every other model.
+// The last forward returned no row due to a failed operation or refusal.
 bool   model_forward_errored(const model_t *m);
 
 // ---- recurrent-state cache seam (SSM tracer 4) -------------------------
@@ -1874,6 +1875,7 @@ typedef struct {
     uint64_t weights;            // whole file, per the header
     uint64_t gathered;           // E-series token table: only selected rows are read
     uint64_t hot;                // streamed per token, excluding gathered/unrouted rows
+    uint64_t cpu_mv_bytes;       // one pool shared by all server slots
     uint64_t kv_f16_per_tok, kv_q8_per_tok, kv_fp4_per_tok, kv_k8v4_per_tok;
     uint64_t kv_f16, kv_q8, kv_fp4, kv_k8v4; // at n_ctx; 0 when that KV format is illegal
     uint64_t available;          // RAM available now, 0 = could not tell

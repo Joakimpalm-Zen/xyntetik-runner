@@ -228,6 +228,8 @@ test-model-load-failure
 test-model-load-failure.exe
 test-model-load-oom
 test-model-load-oom.exe
+test-mv-scratch
+test-mv-scratch.exe
 test-model-load-oom.err
 test-quantize-oom
 test-quantize-oom.exe

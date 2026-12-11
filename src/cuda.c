@@ -6563,6 +6563,7 @@ static bool stage_ple(gpu_t *g, model_t *m, const int32_t *tokens, int tn) {
     if (m->n_embd_ple <= 0) return true;
     size_t per_tok = (size_t)m->n_layer * m->n_embd_ple;
     model_ple_prepass(m, tokens, tn, g->h_x, g->h_ple, g->h_ple_tmp);
+    if (m->cpu_mv_failed) return false;
     return cu.MemcpyHtoD(g->ple, g->h_ple,
                          sizeof(float) * (size_t)tn * per_tok) == 0;
 }

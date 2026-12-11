@@ -5,6 +5,13 @@
 
 typedef void (*tp_fn)(void *ctx, int i0, int i1); // process items [i0, i1)
 typedef struct tpool tpool;
+#include <stddef.h>
+// A pool may own one equal, disjoint scratch span per participant. Attach
+// before publishing the pool or dispatching any jobs; release is called
+// exactly once by the last holder, after every worker has joined.
+void tpool_set_scratch(tpool *tp, void *memory, size_t stride, void (*release)(void *));
+void *tpool_worker_scratch(size_t bytes); // only inside the current callback
+size_t tpool_scratch_bytes(const tpool *tp);
 tpool *tpool_create(int n_threads);
 void   tpool_run(tpool *tp, tp_fn fn, void *ctx, int n_items);
 void   tpool_destroy(tpool *tp);
