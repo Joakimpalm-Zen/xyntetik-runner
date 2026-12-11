@@ -298,3 +298,48 @@ def test_lazy_mamba_snap_oom_refolds_same_route(cuda_runner, tmp_path):
     assert "no room for the verify checkpoints" in p_oom.stderr, p_oom.stderr[-2000:]
     assert "re-folds its kept rows" in p_oom.stderr, p_oom.stderr[-2000:]
     assert p_oom.stdout == p_ok.stdout
+
+
+@pytest.mark.parametrize("free_mb", [400, 1], ids=["below-512m-margin", "below-kv-claim"])
+def test_parallel_startup_does_not_self_wait_on_vram_claim(runner_bin, model, tmp_path, free_mb):
+    """R3.82.6 PR-C: --serve --parallel N startup slots must not wait out the
+    300 s default --wait-for-vram behind this same server's earlier startup
+    slots when free VRAM is below (kv_claim + 512 MiB) or below kv_claim.
+    """
+    reg_dir = tmp_path / f"vram-{free_mb}"
+    reg_dir.mkdir()
+    port = _free_port()
+    env_extra = {
+        "RUNNER_TEST_VRAM_FREE_MB": str(free_mb),
+        "RUNNER_VRAM_REGISTRY_DIR": str(reg_dir),
+    }
+    t0 = time.monotonic()
+    p = _serve(runner_bin, model, port, parallel=2, extra=("-c", "4096"), env_extra=env_extra)
+    try:
+        deadline = t0 + 10.0
+        ready = False
+        while time.monotonic() < deadline and p.poll() is None:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=0.5) as r:
+                    if r.status == 200 and '"status":"ok"' in r.read().decode():
+                        ready = True
+                        break
+            except Exception:
+                time.sleep(0.05)
+        elapsed = time.monotonic() - t0
+        if not ready:
+            p.kill()
+            _, err = p.communicate(timeout=10)
+            pytest.fail(
+                f"free_mb={free_mb}: --serve --parallel 2 did not reach /health within 10s "
+                f"(elapsed={elapsed:.2f}s, rc={p.returncode}; likely 300s vram_claim self-wait):\n"
+                f"{err[-2500:]}"
+            )
+    finally:
+        if p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(timeout=5)

@@ -4343,6 +4343,9 @@ int server_run(model_t *base, tokenizer *tok, const char *model_path,
         // a reservation is a budget for the server, and every slot pays its
         // own KV cache out of it -- see the auto-fit in model_alloc_runtime
         slot_mp.n_seq = parallel;
+        // sibling slots and per-slot drafts load synchronously on the startup
+        // thread while slots 0..i-1 are already held; never self-wait on them
+        slot_mp.vram_sibling_slot = true;
         // each slot gets its share of the CPU-forced fallback cap too
         slot_mp.cpu_fallback_threads = 0;   // the shared pool below is sized once, from the server's count
         tpool *shared_pool = NULL;

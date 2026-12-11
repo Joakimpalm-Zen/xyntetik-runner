@@ -240,6 +240,8 @@ typedef struct {
     bool         waiting;   // true iff this call queues (wait_secs > 0):
                             // only then does a 'W' marker get written/removed
                             // and only then does the priority gate apply.
+    bool         wait_own_pid; // true: wait behind own PID's entries too (vram_claim);
+                               // false: only wait behind other PIDs (vram_claim_no_self_wait).
     vram_free_fn free_fn;
     void        *free_ud;
     long         pid;
@@ -342,10 +344,13 @@ static char *claim_rmw(const char *in, size_t in_len, void *ud) {
     // back, however long we queue. An ask that FITS but was deferred to a
     // higher-priority waiter is not that case: that waiter is about to be
     // admitted and will release in its own time, so the queue stays.
-    int listed = 0;
-    for (int i = 0; i < n; i++)
-        if (e[i].state != 'W') listed++;
-    c->nobody_registered = listed == 0 && c->need > avail;
+    int listed = 0, waitable = 0;
+    for (int i = 0; i < n; i++) {
+        if (e[i].state == 'W') continue;
+        listed++;
+        if (c->wait_own_pid || e[i].pid != c->pid) waitable++;
+    }
+    c->nobody_registered = waitable == 0 && c->need > avail;
 
     // A queueing caller leaves a fresh waiter marker so others polling right
     // now can see our priority and need.
@@ -413,11 +418,12 @@ static char *claim_rmw(const char *in, size_t in_len, void *ud) {
 // the shared edit_rmw in the commit/release section below.
 static void registry_rollback(const char *path, long pid, long seq);
 
-vram_lease *vram_claim(const char *gpu_id, const char *model_path,
-                       uint64_t need_bytes, int priority,
-                       vram_free_fn free_fn, void *free_ud,
-                       int wait_secs, const vram_cancel *cancel,
-                       vram_status *st, char *err, size_t err_cap) {
+static vram_lease *vram_claim_impl(const char *gpu_id, const char *model_path,
+                                   uint64_t need_bytes, int priority,
+                                   vram_free_fn free_fn, void *free_ud,
+                                   int wait_secs, const vram_cancel *cancel,
+                                   bool wait_own_pid,
+                                   vram_status *st, char *err, size_t err_cap) {
     // atomic: two slots claiming concurrently must not mint one seq, or
     // vram_release later removes the wrong entry
     static atomic_long next_seq = 1;
@@ -426,6 +432,7 @@ vram_lease *vram_claim(const char *gpu_id, const char *model_path,
     bool waiting = wait_secs > 0;
     claim_ctx c = { .gpu_id = gpu_id, .model = model_path, .need = need_bytes,
                     .priority = priority, .waiting = waiting,
+                    .wait_own_pid = wait_own_pid,
                     .free_fn = free_fn, .free_ud = free_ud,
                     .pid = plat_pid_self(),
                     // One seq for the whole wait, not one per poll: a queueing
@@ -500,6 +507,26 @@ vram_lease *vram_claim(const char *gpu_id, const char *model_path,
     l->seq = c.seq;
     l->bytes = need_bytes;
     return l;
+}
+
+vram_lease *vram_claim(const char *gpu_id, const char *model_path,
+                       uint64_t need_bytes, int priority,
+                       vram_free_fn free_fn, void *free_ud,
+                       int wait_secs, const vram_cancel *cancel,
+                       vram_status *st, char *err, size_t err_cap) {
+    return vram_claim_impl(gpu_id, model_path, need_bytes, priority,
+                           free_fn, free_ud, wait_secs, cancel, true,
+                           st, err, err_cap);
+}
+
+vram_lease *vram_claim_no_self_wait(const char *gpu_id, const char *model_path,
+                                    uint64_t need_bytes, int priority,
+                                    vram_free_fn free_fn, void *free_ud,
+                                    int wait_secs, const vram_cancel *cancel,
+                                    vram_status *st, char *err, size_t err_cap) {
+    return vram_claim_impl(gpu_id, model_path, need_bytes, priority,
+                           free_fn, free_ud, wait_secs, cancel, false,
+                           st, err, err_cap);
 }
 
 // ---------------------------------------------------------------- commit/release

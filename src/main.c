@@ -7643,8 +7643,10 @@ static bool replay_micro_open(replay_micro *r, const micro_sched *s, cli_run *rt
     // KV geometry (a smaller context is declined), so a stand-in holds the
     // turn's context although it only ever decodes position 0
     model_t *seqs[MODEL_BATCH_MAX] = { &rt->m };
+    model_params sib_mp = o->mp;
+    sib_mp.vram_sibling_slot = true;
     for (int i = 0; i < w - 1; i++) {
-        if (!model_load(&r->sx[i], load_path, &o->mp)) {
+        if (!model_load(&r->sx[i], load_path, &sib_mp)) {
             snprintf(why, cap, "cannot load stand-in %d of %d for the %d-wide microbatch", i + 1, w - 1, w);
             return false;
         }
@@ -8341,8 +8343,10 @@ static int run_score(cli_opts *o, cli_run *rt, const char *load_path) {
         model_t *seqs[MODEL_BATCH_MAX] = { &rt->m };
         int loaded = 0;
         bool ok = mx != NULL;
+        model_params sib_mp = o->mp;
+        sib_mp.vram_sibling_slot = true;
         for (int i = 0; ok && i < micro - 1; i++) {
-            ok = model_load(&mx[i], load_path, &o->mp);
+            ok = model_load(&mx[i], load_path, &sib_mp);
             if (ok) seqs[1 + loaded++] = &mx[i];
         }
         if (ok) mb = model_batch_create(seqs, micro);

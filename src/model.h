@@ -1314,6 +1314,12 @@ typedef struct {
     // --wait-for-vram: seconds to queue behind other registered runners rather
     // than refusing outright. 0 = refuse immediately (the default).
     int   vram_wait_secs;
+    // Sibling slot loaded synchronously on the startup thread while this
+    // process already holds earlier slots (server_run's i >= 1 loop, per-slot
+    // drafts, microbatch companion instances): queue behind other runner
+    // processes when wait_secs > 0, but never self-wait behind our own PID's
+    // startup slots.
+    bool  vram_sibling_slot;
     // --vram-priority / RUNNER_VRAM_PRIORITY: advisory small-integer tag on
     // this claim, default 0. Shown in the refusal listing; among several
     // --wait-for-vram waiters on one GPU, decides who is admitted first once
