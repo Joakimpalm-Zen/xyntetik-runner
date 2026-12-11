@@ -286,6 +286,7 @@ def fixtures(tmp_path_factory):
         "dense": dense,
         "lora": d / "lora.adapter.gguf",
         "moe": d / "moe.moe4.gguf",
+        "gemma4_moe": d / "moe.gemma4-moe.gguf",
         "mtp": mtp,
         "ornith": ornith,
         "ink2": ink2,
@@ -453,6 +454,7 @@ def test_gpu_eligible_dense_engages_and_counts_real_batched_steps(runner_bin, fi
 @pytest.mark.parametrize("case", [
     "lora",
     "moe",
+    "gemma4_moe",
     "ink2",
     "mtp",
     "partial_offload",
@@ -471,6 +473,14 @@ def test_gpu_flat_rows_report_route_and_counts_truthfully(runner_bin, fixtures, 
         conc, expected = True, ["LoRA"]
     elif case == "moe":
         model, args, conc, expected = fixtures["moe"], [], True, ["MoE"]
+    elif case == "gemma4_moe":
+        model = fixtures["gemma4_moe"]
+        if backend == "cuda":
+            _assert_engaged(runner_bin, model)
+            _assert_declined(runner_bin, model, ["--cpu-moe"], ["host-spilled experts"])
+            _assert_declined(runner_bin, model, ["--gpu-layers", "1"], ["partial GPU offload (1/2"])
+            return
+        args, conc, expected = [], True, ["MoE"]
     elif case == "ink2":
         model, args, conc, expected = fixtures["ink2"], [], False, ["Inkling 2"]
     elif case == "mtp":
