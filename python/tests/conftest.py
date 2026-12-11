@@ -9,9 +9,18 @@
 # for the whole session, which is what `Path.home()` and `expanduser`
 # resolve through, and a test that means to read the real one must say so.
 import os
+import pathlib
+import sys
 import tempfile
 
 import pytest
+
+# the release gate (R6.152.10): python/tests runs inside `make test-python`, so it loads
+# tests/release_gate_plugin.py just like tests/conftest.py; inert without RUNNER_RELEASE_GATE=1
+_ROOT = pathlib.Path(__file__).resolve().parents[2]
+if str(_ROOT / "tests") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "tests"))
+pytest_plugins = ["release_gate_plugin"]
 
 
 @pytest.fixture(scope="session", autouse=True)

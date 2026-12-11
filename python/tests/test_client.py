@@ -36,8 +36,12 @@ from xyntetik_runner.lease import lease_holder
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RUNNER_BIN = REPO_ROOT / ("runner.exe" if os.name == "nt" else "runner")
 # smallest first: the integration test only needs a model runner will begin
-# loading, and the smallest one starts serving soonest
-MODELS = sorted((REPO_ROOT / "models").glob("*.gguf"), key=lambda p: p.stat().st_size)
+# loading, and the smallest one starts serving soonest; include the tree-root
+# test.gguf that `make test-python` builds so the test runs in fresh checkouts
+_MODEL_CANDIDATES = list((REPO_ROOT / "models").glob("*.gguf"))
+if (REPO_ROOT / "test.gguf").is_file():
+    _MODEL_CANDIDATES.append(REPO_ROOT / "test.gguf")
+MODELS = sorted(_MODEL_CANDIDATES, key=lambda p: p.stat().st_size)
 
 
 def free_port() -> int:

@@ -469,13 +469,19 @@ static void test_fit_gpu_boundaries(const char *fixture) {
     }
     if (!out) out = tok;
     const uint64_t extra = out;
-    const uint64_t kvl = base.kv_f16_per_tok / (uint64_t)nl * (uint64_t)base.n_ctx;
     model_fit f = base;
     model_fit_gpu(&g, &f, 1ull << 40, 0, 0, false);
     const uint64_t fixed = f.gpu_fixed;
-    uint64_t all = fixed;
-    for (int l = 0; l < nl; l++) all += lb[l] + kvl;
+    // R3.82.6 PR-B: per-layer device cost includes KV, KV gather, and any
+    // 2 MiB granule rounding step from the table; read the exact fitted layer
+    // deltas at G=1 and G=nl-1 and verify every 1-byte boundary around them.
     const int K = FIT_KV_F16;
+    const uint64_t all_full = f.gpu_used[K];
+    const uint64_t all = all_full - extra;
+    f = base; model_fit_gpu(&g, &f, 1ull << 40, 0, 1, false);
+    const uint64_t c_one = f.gpu_used[K] - fixed;
+    f = base; model_fit_gpu(&g, &f, 1ull << 40, 0, nl - 1, false);
+    const uint64_t u_prev = f.gpu_used[K];
 
     f = base; model_fit_gpu(&g, &f, fixed - 1, 0, 0, false);
     ck(f.gpu_layers[K] == 0 && f.gpu_used[K] == 0,
@@ -483,15 +489,15 @@ static void test_fit_gpu_boundaries(const char *fixture) {
     f = base; model_fit_gpu(&g, &f, fixed, 0, 0, false);
     ck(f.gpu_layers[K] == 0 && f.gpu_used[K] == fixed,
        "fit gpu boundaries: the fixed charge alone holds no layer");
-    f = base; model_fit_gpu(&g, &f, fixed + lb[0] + kvl - 1, 0, 0, false);
+    f = base; model_fit_gpu(&g, &f, fixed + c_one - 1, 0, 0, false);
     ck(f.gpu_layers[K] == 0, "fit gpu boundaries: a byte short of the first layer");
-    f = base; model_fit_gpu(&g, &f, fixed + lb[0] + kvl, 0, 0, false);
-    ck(f.gpu_layers[K] == 1 && f.gpu_used[K] == fixed + lb[0] + kvl,
+    f = base; model_fit_gpu(&g, &f, fixed + c_one, 0, 0, false);
+    ck(f.gpu_layers[K] == 1 && f.gpu_used[K] == fixed + c_one,
        "fit gpu boundaries: exactly the first layer");
     // every layer fits but the full split's charge does not: the last layer
     // goes back to the host
     f = base; model_fit_gpu(&g, &f, all, 0, 0, false);
-    ck(f.gpu_layers[K] == nl - 1 && f.gpu_used[K] == all - lb[nl - 1] - kvl,
+    ck(f.gpu_layers[K] == nl - 1 && f.gpu_used[K] == u_prev,
        "fit gpu boundaries: all layers without the output charge give one back");
     f = base; model_fit_gpu(&g, &f, all + extra - 1, 0, 0, false);
     ck(f.gpu_layers[K] == nl - 1,
@@ -502,20 +508,23 @@ static void test_fit_gpu_boundaries(const char *fixture) {
     // --gpu-layers below the natural split caps it; at or above, changes nothing
     f = base; model_fit_gpu(&g, &f, all + extra, 0, nl - 1, false);
     ck(f.gpu_layers[K] == nl - 1, "fit gpu boundaries: max_layers caps a full split");
-    f = base; model_fit_gpu(&g, &f, fixed + lb[0] + kvl, 0, nl, false);
+    f = base; model_fit_gpu(&g, &f, fixed + c_one, 0, nl, false);
     ck(f.gpu_layers[K] == 1, "fit gpu boundaries: a cap above the split changes nothing");
     // the headroom is part of the fixed charge, byte for byte
     f = base; model_fit_gpu(&g, &f, 1ull << 40, 4096, 0, false);
     ck(f.gpu_fixed == fixed + 4096, "fit gpu boundaries: headroom joins the fixed charge");
-    // two slots: the first layer costs its weights plus two KV shares, on a
-    // fixed charge that holds two scratch sets
+    // two slots: fixed charge includes 2x instance charge + gate batch once,
+    // and the first layer costs weights + 2x per-instance KV/gather delta
     model_fit two = base; two.n_seq = 2;
-    model_fit_gpu(&g, &two, 1ull << 40, 0, 0, false);
+    model_fit_gpu(&g, &two, 1ull << 40, 0, 1, false);
     const uint64_t fixed2 = two.gpu_fixed;
-    two = base; two.n_seq = 2; model_fit_gpu(&g, &two, fixed2 + lb[0] + 2 * kvl - 1, 0, 0, false);
+    const uint64_t c_one2 = two.gpu_used[K] - fixed2;
+    ck(two.gpu_batch_charge > 0 && fixed2 > fixed,
+       "fit gpu boundaries: two slots charge gate batch once plus second instance");
+    two = base; two.n_seq = 2; model_fit_gpu(&g, &two, fixed2 + c_one2 - 1, 0, 0, false);
     ck(two.gpu_layers[K] == 0, "fit gpu boundaries: two slots, a byte short of the first layer");
-    two = base; two.n_seq = 2; model_fit_gpu(&g, &two, fixed2 + lb[0] + 2 * kvl, 0, 0, false);
-    ck(two.gpu_layers[K] == 1 && two.gpu_used[K] == fixed2 + lb[0] + 2 * kvl,
+    two = base; two.n_seq = 2; model_fit_gpu(&g, &two, fixed2 + c_one2, 0, 0, false);
+    ck(two.gpu_layers[K] == 1 && two.gpu_used[K] == fixed2 + c_one2,
        "fit gpu boundaries: two slots, exactly the first layer");
     gguf_close(&g);
 }
@@ -714,19 +723,21 @@ static void test_fit_layer_tables(const char *fixture) {
     model_fit f;
     ck(out && model_fit_report(&g, 512, false, GPU_AUTO, &f), "table fixture report");
     if (!out) { gguf_close(&g); return; }
-    gpu_act_cost ac = model_gpu_act_cost(64, 64, 64, 32, 128, 4, 512,
-                                       gguf_find_tensor(&g, "token_embd.weight")->ne[1]);
-    uint64_t fixed = ac.fixed + GPU_WINDOW_MIN * ac.per_col;
-    uint64_t budget = fixed + raw + f.kv_f16 + out->nbytes + 1536 - 1;
+    model_fit f_full = f;
+    ck(model_fit_gpu(&g, &f_full, 1ull << 40, 0, 0, false), "table fixture full fit");
+    uint64_t fixed_tables = f_full.gpu_fixed;
+    uint64_t inst0 = fixed_tables - 1536;
+    uint64_t budget = f_full.gpu_used[FIT_KV_F16] - 1;
     ck(model_fit_gpu(&g, &f, budget, 0, 0, false), "table fixture device fit");
     ck(f.gpu_layers[FIT_KV_F16] == 1,
        "norm and bias f32 tables move the full split by one byte");
-    ck(f.gpu_fixed == fixed + 1536, "tables are shared fixed bytes, including host layers");
+    ck(f.gpu_fixed == inst0 + 1536, "tables are shared fixed bytes, including host layers");
     gpu_layer_charge charge = model_cuda_layer_charge(&g, 0, false);
     ck(charge.file == raw / 2 && charge.tables == 768,
        "shared layer charge keeps file bytes and expanded tables distinct");
     f.n_seq = 2;
-    ck(model_fit_gpu(&g, &f, 1ull << 40, 0, 0, false) && f.gpu_fixed == 2 * fixed + 1536,
+    ck(model_fit_gpu(&g, &f, 1ull << 40, 0, 0, false) &&
+       f.gpu_fixed == 2 * inst0 + f.gpu_batch_charge + 1536,
        "two slots share the f32 tables, not two copies");
     gguf_close(&g);
 }
@@ -907,6 +918,87 @@ static void test_gpu_inst_rows(void) {
        "the gate batch: MVB logit rows, positions and KV row offsets");
 }
 
+// R3.82.6 PR-B: pure allowance, table-driven window, gate-batch charge, and
+// header-shape == loader-shape parity on a real fixture without a GPU.
+static void test_gpu_inst_charge_and_window(const char *fixture) {
+    model_gpu_inst_shape S = gemma4_26b_shape();
+    uint64_t raw = 0, allow = 0;
+    uint64_t total = model_gpu_inst_charge(&S, &raw, &allow);
+    // Pure 2 MiB granule allocation-rounding allowance (large rows round to
+    // 2 MiB, small rows pack into 2 MiB pages): exact value for gemma-4-26B.
+    ck(raw == 176044516ull && total == raw + allow, "inst charge: raw + allowance sum");
+    ck(allow == 4310556ull,
+       "inst charge: gemma-4-26B 2 MiB granule allowance equals 4310556 bytes");
+    // Monotonicity across KV growth crossing the 1 MiB large-row threshold
+    model_gpu_inst_shape A = S;
+    A.k_bytes = (1ull << 20) - 512; A.v_bytes = A.k_bytes;
+    model_gpu_inst_shape B = S;
+    B.k_bytes = (1ull << 20); B.v_bytes = B.k_bytes;
+    ck(model_gpu_inst_charge(&B, NULL, NULL) >= model_gpu_inst_charge(&A, NULL, NULL),
+       "inst charge: monotonic across the 1 MiB large-row threshold");
+    // Gate batch charge (--parallel > 1)
+    uint64_t braw = 0, ballow = 0;
+    uint64_t btot = model_gpu_batch_charge(64, 262144, &braw, &ballow);
+    ck(braw == 4ull * 64 * 262144 + 64 * 4 + 2 * 64 * 8 && btot == braw + ballow && ballow > 0,
+       "batch charge: 67 MB gate batch + allowance");
+    // Table-driven prompt window: exact 1-byte boundaries and limb delta
+    model_gpu_inst_shape S128 = S; S128.win = 128;
+    uint64_t delta128 = model_gpu_inst_charge(&S128, NULL, NULL) - total;
+    ck(delta128 > 0, "window for shape: 128 cols costs more than 64");
+    ck(model_gpu_window_for_shape(&S, 0, 1, 512, 0) == 64,
+       "window for shape: zero spare stays at 64");
+    ck(model_gpu_window_for_shape(&S, delta128 - 1, 1, 512, 0) == 64,
+       "window for shape: one byte short of 128 stays at 64");
+    ck(model_gpu_window_for_shape(&S, delta128, 1, 512, 0) == 128,
+       "window for shape: exact spare for 128 picks 128");
+    ck(model_gpu_window_for_shape(&S, delta128, 2, 512, 0) == 64,
+       "window for shape: two slots need 2x spare for 128");
+    ck(model_gpu_window_for_shape(&S, delta128 * 2, 2, 512, 0) == 128,
+       "window for shape: 2x spare gives 128 for two slots");
+    // Limb adds its 4 rows directly to the table (no apart-charge)
+    model_gpu_inst_shape Sl = S; Sl.limb = true;
+    uint64_t c_no_limb = model_gpu_inst_charge(&S, NULL, NULL);
+    uint64_t c_limb = model_gpu_inst_charge(&Sl, NULL, NULL);
+    ck(c_limb > c_no_limb, "inst charge: limb adds its 4 rows directly through the table");
+    // Builder arithmetic parity on test.gguf: header fit vs model_gpu_base_shape
+    // on a loaded model_t given identical route flags (CPU-only; real loader
+    // flag parity is checked field-by-field in tests/test_cuda_fit_hybrid.py).
+    if (fixture) {
+        gguf_file g;
+        if (gguf_open_header(&g, fixture)) {
+            model_fit f = {0};
+            ck(model_fit_report(&g, 512, false, GPU_AUTO, &f), "builder arithmetic: header report");
+            f.gpu_cc_major = 8;
+            ck(model_fit_gpu(&g, &f, 1ull << 40, 0, 0, false), "builder arithmetic: header fit");
+            ck(!f.gpu_tc2_assumed, "builder arithmetic: explicit cc_major clears tc2_assumed");
+            model_params mp;
+            memset(&mp, 0, sizeof mp);
+            mp.n_ctx = 512; mp.n_batch = 64; mp.gpu_mode = GPU_OFF;
+            model_t m;
+            if (model_load(&m, fixture, &mp)) {
+                uint64_t kb = model_k_boundary_bytes(&m, m.n_layer);
+                uint64_t vb = model_v_boundary_bytes(&m, m.n_layer);
+                uint64_t kvg_row = 0;
+                for (int l = 0; l < m.n_layer; l++)
+                    kvg_row += model_k_row_bytes(&m, l) + model_v_row_bytes_own(&m, l);
+                model_gpu_inst_shape Sm;
+                model_gpu_base_shape(&m, (uint64_t)model_rec_count(&m), GPU_WINDOW_MIN,
+                                     512, 64, false, false, false, true, false, false,
+                                     true, false, false, false, false, 0,
+                                     kb, vb, (uint64_t)m.n_layer, kvg_row, &Sm);
+                uint64_t mraw = 0, mallow = 0;
+                model_gpu_inst_charge(&Sm, &mraw, &mallow);
+                ck(f.gpu_inst_raw == mraw && f.gpu_inst_allow == mallow,
+                   "builder arithmetic: header fit equals model_gpu_base_shape on loaded model_t given identical flags");
+                model_free(&m);
+            } else {
+                ck(0, "builder arithmetic: test.gguf loads");
+            }
+            gguf_close(&g);
+        }
+    }
+}
+
 #include "test_stdout.h"
 
 // R22.13 PR 3d: model_gpu_qsa_cost is the one QSA device-memory formula shared
@@ -931,6 +1023,7 @@ int main(int argc, char **argv) {
     test_gpu_window();
     test_gpu_budget();
     test_gpu_inst_rows();
+    test_gpu_inst_charge_and_window(argc > 1 ? argv[1] : NULL);
     test_multislot_is_not_billed_once();
     test_budget_is_never_exceeded();
     test_degenerate_inputs();

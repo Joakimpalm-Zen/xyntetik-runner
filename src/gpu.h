@@ -337,6 +337,12 @@ long gpu_live_buffers(void);
 // false when none was refused (and on a backend that does not count them).
 bool gpu_instance_shortfall(uint64_t *need, uint64_t *free_bytes,
                             const char **what, uint64_t *what_bytes);
+// R3.82.6 PR-B: pure read of the CUDA route switches that affect per-instance
+// buffer allocation (no driver call), shared by --info fit and cuda.c.
+void gpu_cuda_plan_switches(bool *tc2_forced_out, bool *tc2_off_out,
+                            bool *sm80_on_out, bool *i8_on_out,
+                            bool *q8x_on_out, bool *kvg_on_out,
+                            bool *eager_out, int *limb_req_out);
 // R6.90: NULL, or the first kernel module that did not load on a device that
 // was up, with the CUDA error and the driver's JIT log. A gate that finds no
 // engaged device asks this before it skips (tests/gate_gpu.h): a module the
