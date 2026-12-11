@@ -1036,6 +1036,7 @@ int model_kv_ring_resolve(int mode, const char **src) {
 // R6.68.112: head_why, an odd attention head width's CPU reason on a CUDA
 // build, or "" (model_gpu_odd_head_why, the load's own rule).
 typedef struct { uint64_t *kv_dim; bool *is_qsa; uint64_t n_head, head_dim_max, kv_dim_max; int trunk; bool v_shared;
+                 int n_mtp; bool mtp_external;
                  unsigned kv_formats; uint64_t routed; int n_expert, n_expert_used;
                  int ctx_cap, n_ctx_train, qsa_budget, qsa_ratio, qsa_heads, qsa_dim, qsa_slots;
                  bool qsa, qsa_all_attn;
@@ -1078,12 +1079,14 @@ static void model_free_weights(model_t *m);
 // Quiet (plan_only), with the first refusal in pm->plan_why. On false it is
 // already released and zeroed but for plan_why, so releasing it again is
 // harmless.
-static bool fit_plan_ex(gguf_file *g, bool mtp, model_t *pm) {
+static bool fit_plan_ex(gguf_file *g, model_t *pm, bool mtp, const char *mtp_path, bool mtp_external) {
     memset(pm, 0, sizeof *pm);
     pm->plan_only = true;
+    pm->mtp_external = mtp_external;
     model_params pp;
     memset(&pp, 0, sizeof pp);
     pp.mtp = mtp;
+    pp.mtp_path = mtp_path;
     if (model_plan(pm, g, &pp)) {
         t_bind_dry = pm;
         bool bound = bind_tensors(pm, g, &pp);
@@ -1098,7 +1101,7 @@ static bool fit_plan_ex(gguf_file *g, bool mtp, model_t *pm) {
     return false;
 }
 
-static bool fit_plan(gguf_file *g, model_t *pm) { return fit_plan_ex(g, false, pm); }
+static bool fit_plan(gguf_file *g, model_t *pm) { return fit_plan_ex(g, pm, false, NULL, false); }
 
 // Whether block i carries recurrent state, as its binder types it from the
 // metadata: a qwen35-family layer off the full-attention interval, a
@@ -1125,24 +1128,28 @@ static bool layer_is_recurrent(const model_t *m, gguf_file *g, int i) {
 // KV formats the heads take. A header the loader would refuse plans nothing:
 // false, with the loader's reason in `why`. `mtp` charges the declared
 // NextN/MTP blocks past the trunk the attention shape a bound block has.
-static bool fit_geometry(gguf_file *g, int n_layer, bool mtp, fit_geom *o,
+static bool fit_geometry(gguf_file *g, bool mtp, const char *mtp_path, bool mtp_external, fit_geom *o,
                          char *why, size_t why_n) {
     memset(o, 0, sizeof *o);
     if (why && why_n) why[0] = 0;
     model_t pm;
-    if (!fit_plan(g, &pm) || n_layer <= 0) {
+    if (!fit_plan_ex(g, &pm, mtp, mtp_path, mtp_external)) {
         if (why && why_n)
             snprintf(why, why_n, "%s", pm.plan_why[0] ? pm.plan_why
                                        : "its header does not describe a model the loader can plan");
-        if (n_layer <= 0) model_free_weights(&pm);
         return false;
     }
+    int n_layer = pm.n_layer + pm.mtp_layers;
+    if (n_layer <= 0) { model_free_weights(&pm); return false; }
     o->kv_dim = calloc((size_t)n_layer, sizeof(uint64_t));
     o->is_qsa = calloc((size_t)n_layer, sizeof(bool));
     if (!o->kv_dim || !o->is_qsa) { free(o->kv_dim); free(o->is_qsa); o->kv_dim = NULL; o->is_qsa = NULL; model_free_weights(&pm); return false; }
     o->trunk = pm.n_layer;
+    o->n_mtp = pm.mtp_layers;
+    o->mtp_external = pm.mtp_external;
     o->n_head = (uint64_t)pm.n_head;
     for (int l = 0; l < n_layer; l++) {
+        if (l >= o->trunk && !mtp) continue;
         // a trunk layer owns rows unless it reads another's (gemma4 shared
         // KV) or its binder typed it without (a DeltaNet layer, R3.44); a
         // block past the trunk owns the attention shape when --mtp binds it
@@ -1207,7 +1214,7 @@ static uint64_t fit_kv_row(uint64_t d, int kind, bool v_shared) {
 }
 
 bool model_fit_report(gguf_file *g, int n_ctx_want, int n_batch_want,
-                      bool mtp, int gpu_mode, model_fit *out) {
+                      bool mtp, const char *mtp_path, int gpu_mode, model_fit *out) {
     memset(out, 0, sizeof(*out));
     char key[128];
     const char *arch = gguf_get_str(g, "general.architecture", "");
@@ -1220,12 +1227,14 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, int n_batch_want,
     out->n_expert_used = (int)gguf_get_u32(g, AK("expert_used_count"), 0);
 
     fit_geom geo;
-    if (!fit_geometry(g, out->n_layer, mtp, &geo, out->refused, sizeof out->refused))
+    mtp = mtp || mtp_path != NULL;
+    if (!fit_geometry(g, mtp, mtp_path, false, &geo, out->refused, sizeof out->refused))
         return false;
-    int blocks = out->n_layer;
     out->n_layer = geo.trunk;
-    out->n_mtp = blocks - geo.trunk;
+    out->n_mtp = geo.n_mtp;
     out->mtp = mtp && out->n_mtp > 0;
+    out->mtp_external = geo.mtp_external;
+    int blocks = out->n_layer + out->n_mtp;
 
     // Context: what the caller asked for, else the loader's own default, both
     // held to the file's admitted cap as a load holds them (R6.68.55). The
@@ -2275,12 +2284,12 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
                    uint64_t headroom, int max_layers, bool host_experts) {
     if (f->n_layer <= 0) return false;
     model_t pm;
-    if (!fit_plan_ex(g, f->mtp, &pm) && (!f->mtp || !fit_plan(g, &pm))) return false;
+    if (!fit_plan_ex(g, &pm, f->mtp, NULL, f->mtp_external)) return false;
     int rec;
     uint64_t rec_n = fit_rec_layers(g, f->n_layer, &rec);
     fit_geom geo;
     const int blocks = f->n_layer + f->n_mtp;   // the trunk, then the declared NextN/MTP blocks
-    if (!fit_geometry(g, blocks, f->mtp, &geo, NULL, 0)) {
+    if (!fit_geometry(g, f->mtp, NULL, f->mtp_external, &geo, NULL, 0)) {
         model_free_weights(&pm);
         return false;
     }
@@ -2394,6 +2403,11 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
             uint64_t row = fit_kv_row(geo.kv_dim[l], k, geo.v_shared);
             flat_kv += row * (uint64_t)f->n_ctx;
             ring_kv += row * (uint64_t)(is_swa[l] ? rows : f->n_ctx);
+        }
+        for (int l = f->n_layer; f->mtp && l < blocks; l++) {
+            uint64_t head_kv = fit_kv_row(geo.kv_dim[l], k, geo.v_shared) * (uint64_t)f->n_ctx;
+            flat_kv += head_kv;
+            ring_kv += head_kv;
         }
         flat_kv *= slots; ring_kv *= slots;
         bool ring = f->kv_ring_rows > 0 &&
@@ -2549,13 +2563,31 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
 
 model_fit_decision model_fit_decide(const model_fit *f, bool device) {
     model_fit_decision d = { .code = FIT_UNKNOWN, .kv_format = -1, .budget_bytes = f->available };
-    if (!f->available || (device && !f->gpu)) return d;
+    if (device && !f->gpu) return d;
+
+    // A partial CUDA trunk cannot feed the MTP head, even with RAM to spare.
+    // G == 0 falls back to the CPU, where a bound head can draft. Check the
+    // requested cache before offering any smaller formats as sizing advice.
+    int first = FIT_KV_F16;
+    if (device && f->mtp) {
+        if (f->requested_kv < FIT_KV_F16 || f->requested_kv > FIT_KV_FP4) return d;
+        if (f->gpu_layers[f->requested_kv] >= 0) first = f->requested_kv;
+        int G = f->gpu_layers[first];
+        if (G > 0 && G < f->n_layer) {
+            d.code = FIT_MTP_PARTIAL_SPLIT;
+            d.kv_format = first;
+            d.required_bytes = f->host_need[first];
+            return d;
+        }
+    }
+    if (!f->available) return d;
 
     uint64_t slots = f->n_seq > 1 ? (uint64_t)f->n_seq : 1;
     const uint64_t kv[] = { f->kv_f16, f->kv_q8, f->kv_k8v4, f->kv_fp4 };
     d.code = FIT_PAGES;
-    for (int k = FIT_KV_F16; k <= FIT_KV_FP4; k++) {
+    for (int k = first; k <= FIT_KV_FP4; k++) {
         if (device ? f->gpu_layers[k] < 0 : k != FIT_KV_F16 && !kv[k]) continue;
+        if (device && f->mtp && f->gpu_layers[k] > 0 && f->gpu_layers[k] < f->n_layer) continue;
         uint64_t need = device ? f->host_need[k] : f->hot + (kv[k] + f->qsa_index_bytes) * slots;
         if (need <= d.budget_bytes) {
             d.code = k == FIT_KV_F16 ? FIT_FITS : FIT_FITS_WITH_KV;
@@ -2579,6 +2611,7 @@ const char *model_fit_verdict_text(model_fit_decision d) {
     case FIT_FITS:
     case FIT_FITS_WITH_KV: return words[d.kv_format];
     case FIT_PAGES:        return "PAGES";
+    case FIT_MTP_PARTIAL_SPLIT: return "WILL NOT LOAD";
     case FIT_UNKNOWN:      return "UNKNOWN";
     }
     return "UNKNOWN";
@@ -4900,6 +4933,16 @@ static bool bind_mtp_layers(model_t *m, gguf_file *g, const char *arch, const mo
         return false;
     }
     m->n_layer -= m->mtp_layers;
+    // A fit reuses the companion descriptors attached by its first header
+    // plan. The trunk metadata is unchanged, just as for a real attachment.
+    if (m->plan_only && m->mtp_external) {
+        if (m->mtp_layers || !g->header_only) {
+            bind_err(m, "error: --mtp-file: inconsistent companion header plan\n");
+            return false;
+        }
+        m->mtp_layers = 1;
+        return true;
+    }
     // --mtp-file: the predictor block lives in a companion file (llama.cpp's
     // MTP-only export: block_count counts the block, nextn_predict_layers 1,
     // tensors at index n_layer). Checked against the trunk before its
@@ -4907,7 +4950,7 @@ static bool bind_mtp_layers(model_t *m, gguf_file *g, const char *arch, const mo
     // (embeddings, LM head) is the one bound.
     if (p->mtp_path) {
         gguf_file ex;
-        if (!gguf_open(&ex, p->mtp_path)) {
+        if (!(m->plan_only ? gguf_open_header(&ex, p->mtp_path) : gguf_open(&ex, p->mtp_path))) {
             bind_err(m, "error: --mtp-file: cannot open %s\n", p->mtp_path);
             return false;
         }
@@ -4919,7 +4962,7 @@ static bool bind_mtp_layers(model_t *m, gguf_file *g, const char *arch, const mo
                         : ex_n != 1 ? "the companion must declare exactly one predictor block"
                         : ex_blk - ex_n != m->n_layer ? "the companion's depth differs from the trunk"
                         : NULL;
-        if (why || !gguf_attach(g, &ex)) {
+        if (why || !(m->plan_only ? gguf_attach_header(g, &ex) : gguf_attach(g, &ex))) {
             bind_err(m, "error: --mtp-file: %s\n", why ? why : "out of memory");
             gguf_close(&ex);
             return false;

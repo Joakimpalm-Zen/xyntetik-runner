@@ -3769,6 +3769,17 @@ reports the CPU, with the reason, where it used to predict a device split the lo
 made. On CUDA `--info fit` and the loader charge the same bytes, the small per-layer
 tensors and the f32 tables made from them included.
 
+Pass `--mtp` for a built-in predictor or `--mtp-file HEAD.gguf` for a companion
+predictor, just as for a load. The fit reads only the headers, charges the
+companion's additional tensors (shared tensor names use the trunk's copy), and
+includes the head's cache and device buffers. MTP can draft on the CPU or with
+a full CUDA offload, not a partial CUDA split. If the requested cache format
+and slot count leave only some CUDA layers on the card, the fit says
+`WILL NOT LOAD` and exits 1, even when host RAM is sufficient. Try fewer
+`--parallel` slots, a smaller `-c`, `--gpu off`, or omit MTP. A split with no
+device layers can still draft on the CPU. The CUDA MTP verdict is `UNKNOWN`
+with `--kv f32`, which the split estimate does not model.
+
 For Gemma 4 E-series, `weights` remains the whole file size, while `hot set`
 excludes `per_layer_token_embd.weight`. That table is reported as `row-gathered`:
 the CPU reads only the selected token rows, and Metal leaves it outside its
@@ -3886,13 +3897,13 @@ reached because the fit refused, is `null` (an empty list for `gates` and `notes
 | `schema_version` | string | `"xyntetik.runner.fit.v1"` |
 | `runner_version` | string | this build's version |
 | `path` | string or null | the path as given on the command line, not resolved; `null` when `-m` was not given |
-| `model` | object or null | the file: `architecture`, `layers` (the trunk), `experts` and `experts_used` (null for a dense model), `sparse` (a routed MoE whose verdict uses the hot set), `nextn_blocks_declared`, `nextn_blocks_charged` (true under `--mtp`), `split_parts` (1 for a single file) |
+| `model` | object or null | the file: `architecture`, `layers` (the trunk), `experts` and `experts_used` (null for a dense model), `sparse` (a routed MoE whose verdict uses the hot set), `nextn_blocks_declared`, `nextn_blocks_charged` (true when a head is bound by `--mtp` or `--mtp-file`), `split_parts` (1 for a single trunk file) |
 | `context` | object or null | `requested` (`-c`, null when not given), `effective` (the context the estimate is for), `trained` (the file's), `cap` (the largest context the loader admits for this file, null when it sets none) |
-| `estimate` | object or null | `weights_bytes` (the whole file's tensors), `hot_set_bytes` (what a token streams; null where the planner prices none), `row_gathered_bytes` (Gemma E-series, null otherwise), `slots` (`--parallel`), `kv_flat_bytes` (each KV format's flat cache across every slot, keyed by format; null for a format this file cannot use) |
+| `estimate` | object or null | `weights_bytes` (the whole file plus any additional companion tensors), `hot_set_bytes` (what a token streams; null where the planner prices none), `row_gathered_bytes` (Gemma E-series, null otherwise), `slots` (`--parallel`), `kv_flat_bytes` (each KV format's flat cache across every slot, keyed by format; null for a format this file cannot use) |
 | `machine` | object or null | `available_ram_bytes` (null when it could not be read), `gpu` (the GPU's name when the fit saw one, else null; always null with `--gpu off`) |
 | `verdict` | object | `code`, `plan` (`host` or `device`: which plan the verdict is), `kv_format` (the cache that plan needs; for `pages`, the smallest it tried), `spare_bytes` (the plan's spare host RAM, negative for a shortfall, null when unknown or not stated) |
 | `plans` | object or null | `host` and `device`, below |
-| `refusal` | object or null | why there is no answer: `code`, `message`, and `part` and `part_count` for a split part (else null) |
+| `refusal` | object or null | why the requested load is refused or the input is missing: `code`, `message`, and `part` and `part_count` for a split part (else null) |
 | `gates` | list | inference gates that hold this file even when it fits; each with `code` and `message` |
 | `notes` | list | qualifications of the estimate; each with `code` and `message` (the text report's words) |
 | `detail` | object or null | a planner's own breakdown, keyed by architecture; null for the common planner |
@@ -3919,16 +3930,18 @@ value as it reads an unknown key.
 - `refusal.code`: `no_model` (no `-m`; the verdict is `unknown`), `unreadable`, `invalid_split`, `missing_part`,
   `inconsistent_part`, `no_memory`, `loader_refuses` (the loader's own reason as `message`), `no_geometry` (the
   header lacks the architecture, block count or head counts), `invalid_setting` (an environment setting the
-  planner cannot use).
+  planner cannot use), `mtp_partial_split` (the requested CUDA split cannot draft with MTP).
 - `gates[].code`: `qwen4_unverified`, with `switch` (the setting that lifts it, `RUNNER_ALLOW_UNVERIFIED_QWEN4=1`)
   and `context_cap` (the file's cap). It appears for a Qwen4 text export whose geometry is not a checked one (on
   every route), and for a checked one where a device route is possible; its `message` says which. A checked
-  geometry on the CPU route (`--gpu off`) has no gate. A gate is not a refusal: the file can fit, and the load is held
-  until the switch is set.
+  geometry on the CPU route (`--gpu off`) has no gate. The Qwen4 gate does not change the memory verdict.
+  `mtp_partial_split` names the MTP refusal for a requested partial CUDA split, with the same `message` in
+  `refusal` and the text report. Its verdict is `will_not_load`; the estimates and alternative placements are
+  still reported, and the command exits 1.
 - `notes[].code`: `runs_on_cpu`, `available_ram_unknown`, `cpu_moe_partial` (R3.58: under `--cpu-moe N` or `auto`
   the device plan sizes a full offload), `sparse_hot_set`, `row_gathered_excluded`, `kv_ring_charged`,
   `kv_ring_cannot_form`, `kv_ring_possible` (R3.50: the cache figures are the flat cache; a load may ring the
-  sliding layers), and for `inkling2_loop`: `kv_format_fallback` (the asked `--kv` is not one of its formats, so
+  sliding layers), `mtp_kv_unmodelled` (a CUDA MTP estimate with `--kv f32`), and for `inkling2_loop`: `kv_format_fallback` (the asked `--kv` is not one of its formats, so
   it kept the one named), `kv_ring_always`, `device_not_requested`, `device_route_cpu_only`, `device_unknown`.
 
 **`inkling2_loop`.** Its own planner answers: `detail.inkling2_loop` holds `applications`, `route` (`fast` or

@@ -281,7 +281,7 @@ static void test_fit_full_offload(const char *fixture) {
     }
     // a long context, so the cache is what decides the split of a toy model
     model_fit base;
-    ck(model_fit_report(&g, 65536, 0, false, GPU_AUTO, &base), "full offload: report from the header");
+    ck(model_fit_report(&g, 65536, 0, false, NULL, GPU_AUTO, &base), "full offload: report from the header");
     int nl = base.n_layer;
     model_fit f = base;
     model_fit_gpu(&g, &f, 1ull << 40, 0, 0, false);
@@ -333,7 +333,7 @@ static void test_fit_gpu(const char *fixture) {
         return;
     }
     model_fit base;
-    ck(model_fit_report(&g, 512, 0, false, GPU_AUTO, &base), "fit gpu: report from the header");
+    ck(model_fit_report(&g, 512, 0, false, NULL, GPU_AUTO, &base), "fit gpu: report from the header");
     int nl = base.n_layer;
 
     // A budget far beyond the file: every layer and the output on the device,
@@ -454,7 +454,7 @@ static void test_fit_gpu_boundaries(const char *fixture) {
         return;
     }
     model_fit base;
-    ck(model_fit_report(&g, 512, 0, false, GPU_AUTO, &base), "fit gpu boundaries: report");
+    ck(model_fit_report(&g, 512, 0, false, NULL, GPU_AUTO, &base), "fit gpu boundaries: report");
     int nl = base.n_layer;
     uint64_t lb[64] = {0}, tok = 0, out = 0;
     ck(nl > 1 && nl <= 64, "fit gpu boundaries: a multi-layer fixture");
@@ -721,7 +721,7 @@ static void test_fit_layer_tables(const char *fixture) {
     const gguf_tensor *out = gguf_find_tensor(&g, "output.weight");
     if (!out) out = gguf_find_tensor(&g, "token_embd.weight");
     model_fit f;
-    ck(out && model_fit_report(&g, 512, 0, false, GPU_AUTO, &f), "table fixture report");
+    ck(out && model_fit_report(&g, 512, 0, false, NULL, GPU_AUTO, &f), "table fixture report");
     if (!out) { gguf_close(&g); return; }
     model_fit f_full = f;
     ck(model_fit_gpu(&g, &f_full, 1ull << 40, 0, 0, false), "table fixture full fit");
@@ -967,7 +967,7 @@ static void test_gpu_inst_charge_and_window(const char *fixture) {
         gguf_file g;
         if (gguf_open_header(&g, fixture)) {
             model_fit f = {0};
-            ck(model_fit_report(&g, 512, 0, false, GPU_AUTO, &f), "builder arithmetic: header report");
+            ck(model_fit_report(&g, 512, 0, false, NULL, GPU_AUTO, &f), "builder arithmetic: header report");
             f.gpu_cc_major = 8;
             ck(model_fit_gpu(&g, &f, 1ull << 40, 0, 0, false), "builder arithmetic: header fit");
             ck(!f.gpu_tc2_assumed, "builder arithmetic: explicit cc_major clears tc2_assumed");
@@ -1249,6 +1249,101 @@ static void test_qsa_handover_scratch(void) {
        "qsa handover: invalid geometry refuses cleanly with NULL pointers");
     free(m);
 }
+// R3.82.2: a companion is charged once from its header, and only a full
+// CUDA split (or no device layers at all) can draft with its MTP head.
+static void test_fit_external_mtp(const char *fixture) {
+    gguf_file g, ex;
+    if (!fixture || !gguf_open_header(&g, fixture)) {
+        ck(0, "MTP fit: trunk header opens");
+        return;
+    }
+    if (!gguf_open_header(&ex, "test-fit-mtp.gguf")) {
+        ck(0, "MTP fit: companion header opens");
+        gguf_close(&g);
+        return;
+    }
+    uint64_t weights = gguf_mapped_size(&g), added = 0;
+    for (uint64_t i = 0; i < ex.n_tensors; i++)
+        if (!gguf_find_tensor(&g, ex.tensors[i].name)) added += ex.tensors[i].nbytes;
+    gguf_close(&ex);
+    model_fit plain;
+    if (!model_fit_report(&g, 16384, 64, false, NULL, GPU_OFF, &plain)) {
+        ck(0, "MTP fit: plain trunk plans");
+        gguf_close(&g);
+        return;
+    }
+    plain.n_seq = 4;
+    ck(model_fit_gpu(&g, &plain, 1ull << 40, 0, 0, false), "MTP fit: plain trunk fits a large device");
+    model_fit base;
+    if (!model_fit_report(&g, 16384, 64, true, "test-fit-mtp.gguf", GPU_OFF, &base)) {
+        ck(0, "MTP fit: companion binds from the header only");
+        gguf_close(&g);
+        return;
+    }
+    ck(added > 0 && base.mtp && base.n_mtp == 1 && base.weights == weights + added,
+       "MTP fit: the companion is charged without duplicate trunk tensors");
+    ck(base.kv_f16_per_tok == 3 * 2 * 16 * 2 * 2,
+       "MTP fit: three 2-head, width-16 f16 KV layers");
+    base.n_seq = 4;
+    base.available = 1ull << 40;
+    ck(model_fit_decide(&base, false).code == FIT_FITS, "MTP fit: host-only drafts allowed");
+    model_fit full = base;
+    ck(model_fit_gpu(&g, &full, 1ull << 40, 0, 0, false) &&
+       full.gpu_layers[FIT_KV_F16] == base.n_layer &&
+       full.gpu_weights[FIT_KV_F16] >= plain.gpu_weights[FIT_KV_F16] + added &&
+       model_fit_decide(&full, true).code == FIT_FITS,
+       "MTP fit: full CUDA split holds the head and permits drafts");
+    model_fit partial = base;
+    ck(full.gpu_used[FIT_KV_F16] > 1 &&
+       model_fit_gpu(&g, &partial, full.gpu_used[FIT_KV_F16] - 1, 0, 0, false) &&
+       partial.gpu_layers[FIT_KV_F16] > 0 && partial.gpu_layers[FIT_KV_F16] < base.n_layer &&
+       model_fit_decide(&partial, true).code == FIT_MTP_PARTIAL_SPLIT,
+       "MTP fit: one byte short of the full CUDA split refuses drafts");
+    ck(!strcmp(model_fit_verdict_text(model_fit_decide(&partial, true)), "WILL NOT LOAD"),
+       "MTP fit: the partial split has a refusal verdict, not a RAM fit");
+    partial.available = 0;
+    ck(model_fit_decide(&partial, true).code == FIT_MTP_PARTIAL_SPLIT,
+       "MTP fit: partial split refuses even when RAM is unknown");
+    model_fit compressed = partial;
+    compressed.available = base.available;
+    compressed.requested_kv = FIT_KV_FP4;
+    ck(compressed.gpu_layers[FIT_KV_F16] > 0 && compressed.gpu_layers[FIT_KV_F16] < base.n_layer &&
+       compressed.gpu_layers[FIT_KV_FP4] == base.n_layer &&
+       model_fit_decide(&compressed, true).code == FIT_FITS_WITH_KV,
+       "MTP fit: requested fp4 can hold the head when f16 only gives a partial split");
+    compressed.requested_kv = FIT_KV_F16;
+    ck(model_fit_decide(&compressed, true).code == FIT_MTP_PARTIAL_SPLIT,
+       "MTP fit: an alternative cache that fits must not hide a refused requested cache");
+    compressed.requested_kv = -1;
+    ck(model_fit_decide(&compressed, true).code == FIT_UNKNOWN,
+       "MTP fit: an unmodelled f32 device cache does not claim to fit");
+    model_fit zero = base;
+    ck(model_fit_gpu(&g, &zero, 1, 0, 0, false) && zero.gpu_layers[FIT_KV_F16] == 0 &&
+       model_fit_decide(&zero, true).code == FIT_FITS &&
+       zero.host_need[FIT_KV_F16] == base.weights + base.kv_f16 * (uint64_t)base.n_seq,
+       "MTP fit: no device layers, CPU fallback can draft");
+    gguf_close(&g);
+
+    // The companion fixture contains the same predictor inline. Its device
+    // plan must price the same tensors, and the same partial budget refuses.
+    if (!gguf_open_header(&ex, "test-fit-mtp.gguf")) {
+        ck(0, "MTP fit: inline head header opens");
+        return;
+    }
+    model_fit inline_head;
+    if (model_fit_report(&ex, 16384, 64, true, NULL, GPU_OFF, &inline_head)) {
+        inline_head.n_seq = base.n_seq;
+        inline_head.available = base.available;
+        ck(model_fit_gpu(&ex, &inline_head, 1ull << 40, 0, 0, false) &&
+           inline_head.gpu_used[FIT_KV_F16] == full.gpu_used[FIT_KV_F16],
+           "MTP fit: inline and external predictor have the same full device charge");
+        ck(model_fit_gpu(&ex, &inline_head, full.gpu_used[FIT_KV_F16] - 1, 0, 0, false) &&
+           model_fit_decide(&inline_head, true).code == FIT_MTP_PARTIAL_SPLIT,
+           "MTP fit: an inline head also refuses partial CUDA");
+    } else ck(0, "MTP fit: inline head binds from the header");
+    gguf_close(&ex);
+}
+
 int main(int argc, char **argv) {
     test_stdout_by_line();
     gpu_tables_rows_are_whole();
@@ -1272,6 +1367,7 @@ int main(int argc, char **argv) {
     test_fit_gpu_boundaries(argc > 1 ? argv[1] : NULL);
     test_gpu_plan();
     test_fit_layer_tables(argc > 1 ? argv[1] : NULL);
+    test_fit_external_mtp(argc > 1 ? argv[1] : NULL);
     if (g_fail) { fprintf(stderr, "test-autofit FAILED\n"); return 1; }
     fprintf(stderr, "test-autofit: all checks passed\n");
     return 0;
