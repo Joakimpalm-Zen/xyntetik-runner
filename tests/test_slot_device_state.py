@@ -222,6 +222,7 @@ _AFTER_INST_RE = re.compile(r"vram: after instance buffers\s+free [0-9.]+ GB \((
 _CHARGE_RE = re.compile(
     r"gpu-split: prompt window \d+ columns \([^)]*?; instance ([0-9.]+) MB \+ ([0-9.]+) MB driver allowance\)"
 )
+_INIT_RAW_ALLOW_RE = re.compile(r"gpu-init: \(shape: [^)]*\braw=(\d+)\s+allow=(\d+)\)")
 
 
 @pytest.mark.parametrize("shape_id,extra", [
@@ -236,23 +237,34 @@ def test_per_slot_charge_holds_driver_take_across_shapes(cuda_runner, model, moe
     assert status == 200
     cm = _CHARGE_RE.search(err)
     assert cm, f"{shape_id}: missing instance charge/allowance line:\n{err[-3000:]}"
-    charge_b = (float(cm.group(1)) + float(cm.group(2))) * 1e6
+    rm = _INIT_RAW_ALLOW_RE.search(err)
+    assert rm, f"{shape_id}: missing gpu-init shape raw/allow bytes:\n{err[-3000:]}"
+    charge_b = int(rm.group(1)) + int(rm.group(2))
     frees = [int(m.group(1)) for m in _AFTER_INST_RE.finditer(err)]
     assert len(frees) == 4, f"{shape_id}: expected 4 slot probes, got {len(frees)}:\n{err[-3000:]}"
-    # Slots 1..3 share the resident weights, so free[i-1] - free[i] is one slot's
-    # pure driver allocation take. One-sided first (epsilon = 4 MiB for driver
-    # pool granularity noise), plus upper bound (16 MiB) against bloated charges.
+    # Slots 1..3 share the resident weights, so free[0] - free[-1] is the pure
+    # driver allocation take across the 3 added slots (driver sub-allocator
+    # grabs 2 MiB chunks unevenly per slot, e.g. [4, 0, 0] or [2, 2, 0] MiB).
+    # Assert strictly (eps = 0) across all added slots: total_take <= 3 * charge,
+    # and per-slot within one driver pool quantum (eps = 4 MiB), plus an upper
+    # bound (16 MiB) against bloated charges.
+    total_take_b = frees[0] - frees[-1]
+    n_added = len(frees) - 1
+    assert total_take_b <= n_added * charge_b, (
+        f"{shape_id}: total take across {n_added} added slots ({total_take_b} B) "
+        f"exceeded {n_added} * charge ({n_added * charge_b} B); frees={frees}"
+    )
     eps_b = 4 * 1024 * 1024
     max_over_b = 16 * 1024 * 1024
     for i in range(1, len(frees)):
         take_b = frees[i - 1] - frees[i]
         assert take_b <= charge_b + eps_b, (
-            f"{shape_id} slot {i}: driver take {take_b/1e6:.2f} MB exceeded charge "
-            f"{charge_b/1e6:.2f} MB + {eps_b/1e6:.2f} MB"
+            f"{shape_id} slot {i}: driver take {take_b} B exceeded charge "
+            f"{charge_b} B + {eps_b} B"
         )
         assert charge_b - take_b <= max_over_b, (
-            f"{shape_id} slot {i}: charge {charge_b/1e6:.2f} MB exceeded driver take "
-            f"{take_b/1e6:.2f} MB by more than {max_over_b/1e6:.2f} MB"
+            f"{shape_id} slot {i}: charge {charge_b} B exceeded driver take "
+            f"{take_b} B by more than {max_over_b} B"
         )
 
 

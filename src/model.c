@@ -1589,20 +1589,15 @@ int model_gpu_batch_rows(uint64_t mvb, uint64_t n_vocab, model_gpu_row *out) {
     return 4;
 }
 
-// R3.82.6 PR-B: driver allocation overhead above raw row bytes (Linux CUDA 595).
-// Large allocations (>= 1 MiB) round up to 2 MiB physical pages and small ones
-// (< 1 MiB, 512 B aligned) pack into 2 MiB sub-allocator pages (granule = an
-// upper bound that held on all six measured shapes on Linux driver 595, where
-// measured overhead minus granule was -0.70 to -3.50 MB). SLOT_FIXED (+ 1 MiB)
-// is an unmeasured margin (not supported by the six-shape data; kept here as
-// Variant A pending owner choice vs dropping it). Windows uses this Linux form
-// until measured.
+// R3.82.6 PR-B: a driver allocation-rounding allowance: an upper bound measured
+// on Linux driver 595 over six shapes; Windows uses the same form until
+// measured. Large allocations (>= 1 MiB) round up to 2 MiB physical pages and
+// small ones (< 1 MiB, 512 B aligned) pack into 2 MiB sub-allocator pages.
 uint64_t model_gpu_inst_allowance(const model_gpu_row *rows, int n_rows) {
     if (!rows || n_rows <= 0) return 0;
     const uint64_t G2M = 2ull << 20;
     const uint64_t LARGE = 1ull << 20;
     const uint64_t SMALL_ALIGN = 512ull;
-    const uint64_t SLOT_FIXED = 1ull << 20;
     uint64_t raw = 0, large_rounded = 0, small_sum = 0;
     for (int i = 0; i < n_rows; i++) {
         uint64_t b = rows[i].bytes;
@@ -1614,7 +1609,7 @@ uint64_t model_gpu_inst_allowance(const model_gpu_row *rows, int n_rows) {
         }
     }
     uint64_t small_pages = small_sum ? ((small_sum + G2M - 1) / G2M) * G2M : 0;
-    uint64_t total = large_rounded + small_pages + SLOT_FIXED;
+    uint64_t total = large_rounded + small_pages;
     return total > raw ? total - raw : 0;
 }
 
