@@ -1546,8 +1546,10 @@ merely dense matvec/matmul support.
     correct runs can differ at late positions. Measured on a 32,768-token text: with the same choices imposed, two
     implementations' deep-layer activations differed by up to a few percent late in the text, while their output
     distributions stayed within a KL divergence of 1.3e-7 at every position on CPU; on CUDA at 33K context, deep
-    layers (23..39) show roughly 2x wider float32 warp-reduction routing and group amplification than CPU (4.6x mean
-    output KLD, still 400x below 1e-7 with zero top-1 flips across 76,217 scored positions). The publisher's own
+    layers (23..39) show a directly measured 1.95x median (2.32x mean across 74 measured group-score cases) wider
+    float32 score spread against the publisher's reference than CPU (4.6x mean replay output KLD, still 400x below
+    1e-7 with zero top-1 flips across 76,217 scored positions; unimposed 33K runs read 1.74x-1.76x CPU's mean KLD
+    with 99.85%-99.99% top-1 agreement where the reference margin is at least 0.5 nat). The publisher's own
     reference code, run three times on one machine, differed between runs by a mean KL divergence of up to 2.3e-5,
     with the same top token at 99.98% of positions.
   - On CUDA, checked exports run up to the same 33,215-token cap as CPU. Where a device backend takes the model
