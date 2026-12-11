@@ -384,19 +384,24 @@ def test_below_the_budget_the_heads_logits_do_not_move(runner_bin, tmp_path):
     assert dumps[0] and dumps[0] == dumps[1]
 
 
-def _cuda_visible(runner_bin, model):
-    p = subprocess.run([str(runner_bin), "--fit", str(model)],
-                       capture_output=True, text=True, cwd=ROOT)
-    return "gpu           NVIDIA" in p.stdout or "CUDA" in (p.stdout + p.stderr)
+def _cuda_visible(runner_bin):
+    p = subprocess.run([str(runner_bin), "--caps"], capture_output=True, text=True, cwd=ROOT)
+    if p.returncode != 0:
+        return False
+    try:
+        gpu = json.loads(p.stdout).get("gpu") or {}
+    except json.JSONDecodeError:
+        return False
+    return gpu.get("backend") == "cuda"
 
 
 @pytest.mark.parametrize("gpu_args", [("--gpu", "auto"), ("--gpu-layers", "2")],
                          ids=["full-offload", "partial-split"])
 def test_cuda_fallback_pos0_restores_ple4_conv_history(runner_bin, tmp_path, gpu_args):
     """R6.161.20: CUDA fallback at pos 0 (RUNNER_CUDA_INJECT_FAILURE=1) must restore host ple4_conv_hist."""
+    if not _cuda_visible(runner_bin):
+        pytest.skip("needs a CUDA device")
     model = make(tmp_path / "q4ple.gguf", QWEN4EXP_TEST_TOPK="2048")
-    if not _cuda_visible(runner_bin, model):
-        pytest.skip("no CUDA GPU visible")
     rc, cpu_s, err = run(runner_bin, model, "--score", "-p", TEXT, "--gpu", "off", "--kv", "f32", "-c", "256")
     assert rc == 0, err[-400:]
     cpu_sc = json.loads(cpu_s)
@@ -415,9 +420,9 @@ def test_cuda_fallback_pos0_restores_ple4_conv_history(runner_bin, tmp_path, gpu
                          ids=["full-offload", "partial-split"])
 def test_cuda_fallback_decode_restores_nonzero_ple4_conv_history(runner_bin, tmp_path, gpu_args):
     """R6.161.20: CUDA fallback at first decode step (RUNNER_CUDA_INJECT_FAILURE=2, non-zero PLE4 history)."""
+    if not _cuda_visible(runner_bin):
+        pytest.skip("needs a CUDA device")
     model = make(tmp_path / "q4ple2.gguf", QWEN4EXP_TEST_TOPK="2048")
-    if not _cuda_visible(runner_bin, model):
-        pytest.skip("no CUDA GPU visible")
     gargs = ("-p", TEXT[:60], "-n", "8", "--temp", "0", "--kv", "f32", "-c", "256")
     rc, cpu_g, err = run(runner_bin, model, *gargs, "--gpu", "off")
     assert rc == 0, err[-400:]
