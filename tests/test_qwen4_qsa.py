@@ -9,7 +9,7 @@ RUNNER_QSA_REPLAY:
   - a run's own selection replayed gives the same bytes and counts every imposed selection, none differing;
   - one changed group changes that row's output only, is counted, and is written by RUNNER_REPLAY_DIFFS;
   - the chunked score and the wide route select what the solo score selects;
-  - the context past top_k is admitted on CUDA as on CPU (R22.13 PR 3d); a Metal build declines qwen4exp and runs on CPU;
+  - the context past top_k stays held on CUDA unless RUNNER_ALLOW_UNVERIFIED_QWEN4=1 is set; a Metal build declines qwen4exp and runs on CPU;
   - the toy's geometry is not a checked one, so every route needs the developer switch, and says why;
   - counted as checked (RUNNER_TEST_QWEN4_CHECKED_TOY=1), it loads on the CPU route unasked, through the load path;
   - session images refuse a model whose index lives beside its KV rows;
