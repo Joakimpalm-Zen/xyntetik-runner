@@ -473,3 +473,23 @@ def test_a_file_that_loads_under_a_name_that_is_not_utf8(runner_bin, fixture, tm
     obj = json.loads(lines[0])
     _shape(obj)
     assert obj["path"] == str(tmp_path) + '/q"b\\s\tt\ufffd.gguf', obj["path"]
+
+
+@pytest.mark.parametrize("ctx,batch,one", [(8, 8, 0), (256, 64, 10272),
+                                         (2048, 64, 34848)])
+def test_qwen4_host_index_includes_nextn(runner_bin, tmp_path, ctx, batch, one):
+    from test_qwen4_qsa import make
+    # D=8, ratio=4, top_k=8. At ctx2048 raw ring cap is 576 and there
+    # are 513 group rows: 4*(576+513)*8 = 34848 bytes per index slot.
+    model = make(tmp_path / "mtp.gguf", QWEN4EXP_TEST_MTP="1",
+                 QWEN4EXP_TEST_CTX=str(max(256, ctx)))
+    for mtp in (False, True):
+        args = ["-m", str(model), "--info", "fit", "--gpu", "off", "-c", str(ctx), "-b", str(batch)]
+        if mtp:
+            args.append("--mtp")
+        proc, obj = _json(runner_bin, args, {"RUNNER_ALLOW_UNVERIFIED_QWEN4": "1"})
+        assert proc.returncode == 0 and obj["plans"]["host"]["kv_format"] == "f16", obj
+        est = obj["estimate"]
+        charged = (obj["plans"]["host"]["required_host_bytes"] - est["hot_set_bytes"]
+                   - est["kv_flat_bytes"]["f16"] - est["cpu_matvec_scratch_bytes"])
+        assert charged == one * (1 + mtp)

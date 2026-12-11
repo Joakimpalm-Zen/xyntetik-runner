@@ -1344,10 +1344,57 @@ static void test_fit_external_mtp(const char *fixture) {
     gguf_close(&ex);
 }
 
+// Four trunk blocks (one QSA), one NextN (another QSA), D=8, ratio=4,
+// top_k=8. For ctx256/b64, raw ring cap=256, groups=65. Each slot
+// allocates 4*8*(256+65)=10272 bytes (Kraw and Kgrp, not score scratch).
+static void test_qwen4_mtp_fit(void) {
+    gguf_file g;
+    if (!gguf_open_header(&g, "test-fit-qwen4mtp.gguf")) {
+        ck(0, "Qwen4 MTP fit: fixture header opens");
+        return;
+    }
+    for (int mtp = 0; mtp <= 1; mtp++) {
+        model_fit f;
+        if (!model_fit_report(&g, 256, 64, mtp != 0, NULL, GPU_OFF, &f)) {
+            ck(0, "Qwen4 MTP fit: header binds");
+            continue;
+        }
+        uint64_t index = 10272ull * (1 + mtp);
+        ck(f.qsa_index_bytes == index, "Qwen4 MTP fit: exact host index ring and groups");
+        f.n_seq = 2;
+        // These are header payload prices, not measured VRAM. The default
+        // trunk bill is all blk.0..3 tensor bytes (476480). The output and
+        // both HC projections are 33152 + 2*8192 = 49536. The predictor's
+        // 137344 projection bytes exclude the norms and include its own
+        // eh/HC matrices once; the shared output is not duplicated.
+        ck(model_fit_gpu(&g, &f, 1ull << 40, 0, 0, false) &&
+           f.gpu_layers[FIT_KV_F16] == 4 &&
+           f.gpu_weights[FIT_KV_F16] == 476480ull + 49536ull + 137344ull * mtp,
+           "Qwen4 MTP fit: output HC and distinct predictor projection bytes");
+        ck(f.qsa_index_bytes == index, "Qwen4 MTP fit: device plan retains all host slots");
+        uint64_t host_w = f.weights - f.gpu_weights[FIT_KV_F16];
+        if (f.sparse) host_w = (uint64_t)((double)host_w * (double)f.hot / (double)f.weights);
+        ck(f.host_need[FIT_KV_F16] == host_w + 2 * (f.kv_f16 + index) + f.cpu_mv_bytes,
+           "Qwen4 MTP fit: two slots pay the whole host index");
+        // --cpu-moe's bound charge prices actual fused mixer views: 12
+        // per trunk block, 3 output bindings and 17 head bindings (the
+        // two routers still upload), rounded separately to 2 MiB.
+        ck(model_fit_gpu(&g, &f, 1ull << 40, 0, 0, true) &&
+           f.gpu_layers[FIT_KV_F16] == 4 &&
+           f.gpu_weights[FIT_KV_F16] == (48ull + 3 + 17ull * mtp) * GPU_PLAN_GRAN,
+           "Qwen4 MTP fit: bound mixer, output and predictor charges");
+    }
+    model_fit dense;
+    ck(model_fit_report(&g, 8, 8, true, NULL, GPU_OFF, &dense) &&
+       dense.qsa_index_bytes == 0, "Qwen4 MTP fit: no index below sparse threshold");
+    gguf_close(&g);
+}
+
 int main(int argc, char **argv) {
     test_stdout_by_line();
     gpu_tables_rows_are_whole();
     test_qwen4_checked_geometry();
+    test_qwen4_mtp_fit();
     test_gpu_qsa_inst_rows();
     test_qsa_kv_plan();
     test_qsa_handover_scratch();

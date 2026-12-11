@@ -1038,7 +1038,7 @@ int model_kv_ring_resolve(int mode, const char **src) {
 typedef struct { uint64_t *kv_dim; bool *is_qsa; uint64_t n_head, head_dim_max, kv_dim_max; int trunk; bool v_shared;
                  int n_mtp; bool mtp_external;
                  unsigned kv_formats; uint64_t routed; int n_expert, n_expert_used;
-                 int ctx_cap, n_ctx_train, qsa_budget, qsa_ratio, qsa_heads, qsa_dim, qsa_slots;
+                 int ctx_cap, n_ctx_train, qsa_budget, qsa_ratio, qsa_heads, qsa_dim, qsa_slots, qsa_host_slots;
                  bool qsa, qsa_all_attn;
                  bool moe_host_default, inference_gated, geometry_unchecked, device_admits; char head_why[200]; } fit_geom;
 
@@ -1181,6 +1181,9 @@ static bool fit_geometry(gguf_file *g, bool mtp, const char *mtp_path, bool mtp_
             o->qsa_all_attn = false;
         }
     }
+    // Host allocations include the predictor's index even when its device
+    // KV stays resident. Paging placement still uses the trunk alone.
+    o->qsa_host_slots = o->qsa_slots + (mtp && pm.layers[pm.n_layer].idx_wq ? 1 : 0);
     o->n_ctx_train = pm.n_ctx_train;
     o->moe_host_default = model_moe_router_host_default(&pm);
     o->inference_gated = pm.qwen4_text_export;
@@ -1323,7 +1326,7 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, int n_batch_want,
                  : model_batch_default(gpu_mode, plat_ram_bytes());
     if (out->n_batch > out->n_ctx) out->n_batch = out->n_ctx;
     if (geo.qsa) {
-        qsa_kv_plan qp = model_qsa_kv_plan((uint64_t)geo.qsa_slots, (uint64_t)out->n_ctx,
+        qsa_kv_plan qp = model_qsa_kv_plan((uint64_t)geo.qsa_host_slots, (uint64_t)out->n_ctx,
                                            (uint64_t)out->n_batch, 0,
                                            (uint64_t)geo.qsa_ratio, (uint64_t)geo.qsa_budget,
                                            (uint64_t)geo.qsa_heads, (uint64_t)geo.qsa_dim,
@@ -2204,6 +2207,67 @@ gpu_layer_charge model_cuda_layer_charge(gguf_file *g, int layer, bool host_expe
     return c;
 }
 
+// Qwen4's bound mixer views include slices of fused projections, whose
+// exported tensor names are not the unfused spelling in the table.
+static uint64_t fit_qwen4_host_layer_bytes(const layer_t *ly) {
+    uint64_t bytes = 0;
+    const gpu_mixer_desc *rows = gpu_mixer_rows();
+    for (int i = 0; i < GT_N_MIXER; i++) {
+        const gguf_tensor *t = *(gguf_tensor *const *)((const char *)ly + rows[i].field);
+        if (t) cuda_charge_add(&bytes, gpu_plan_binding_bytes(t->nbytes, true));
+    }
+    if (!ly->is_moe) {
+        gguf_tensor *dense[] = {ly->w_gate, ly->w_up, ly->w_down};
+        for (size_t i = 0; i < sizeof dense / sizeof *dense; i++)
+            if (dense[i]) cuda_charge_add(&bytes, gpu_plan_binding_bytes(dense[i]->nbytes, true));
+    }
+    return bytes;
+}
+
+static uint64_t qwen4_binding_sum(gguf_tensor *const *ts, size_t n, bool bound) {
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < n; i++)
+        if (ts[i]) cuda_charge_add(&bytes, gpu_plan_binding_bytes(ts[i]->nbytes, bound));
+    return bytes;
+}
+
+// The output bindings outside every blk.N, and the predictor's own
+// payload, mirror cuda.c device_tensors_each. Norms are separate f32
+// uploads, and a predictor sharing the trunk output owes it only once.
+uint64_t model_cuda_qwen4_output_bytes(const model_t *m, bool bound) {
+    gguf_tensor *ts[] = {m->output, m->hc_head_down, m->hc_head_up};
+    return qwen4_binding_sum(ts, sizeof ts / sizeof *ts, bound);
+}
+
+uint64_t model_cuda_qwen4_mtp_bytes(const model_t *m, bool host_experts, bool bound) {
+    if (!m->mtp_ready) return 0;
+    const layer_t *l = &m->layers[m->n_layer];
+    gguf_tensor *ts[] = {
+        l->wq, l->wk, l->wv, l->wo, l->idx_wq, l->idx_wk,
+        l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject,
+        l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject,
+        m->mtp_eh_proj, m->mtp_hc_head_down, m->mtp_hc_head_up,
+        l->wqkv, l->wq_gate, m->mtp_head != m->output ? m->mtp_head : NULL,
+        l->ffn_gate_inp, l->ffn_gate_inp_shexp,
+        host_experts ? NULL : l->ffn_gate_exps,
+        host_experts ? NULL : l->ffn_up_exps,
+        host_experts ? NULL : l->ffn_down_exps,
+        host_experts ? NULL : l->w_gate_shexp,
+        host_experts ? NULL : l->w_up_shexp,
+        host_experts ? NULL : l->w_down_shexp,
+        l->is_moe ? NULL : l->w_gate, l->is_moe ? NULL : l->w_up,
+        l->is_moe ? NULL : l->w_down,
+    };
+    return qwen4_binding_sum(ts, sizeof ts / sizeof *ts, bound);
+}
+
+// shared_upload_constants uploads the HC output norm and the three NextN
+// norms at f32 width, independently of the projection bindings.
+uint64_t model_cuda_qwen4_head_tables(const model_t *m) {
+    uint64_t hcd = (uint64_t)m->hc_count * m->n_embd;
+    return 4 * (hcd + (m->mtp_ready ? m->n_embd + 2 * hcd : 0));
+}
+
 // R3.58: what cuda.c's layer_weight_bytes(bound) uploads for block l of a load
 // that keeps every expert bank on the host (--cpu-moe, or nemotron_h_moe's
 // CUDA default): the mixer tensors (layer_mixer_tensors) and, on a block with
@@ -2300,10 +2364,13 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
         model_free_weights(&pm);
         return false;
     }
-    uint64_t tables = 0;
+    const bool qwen4 = pm.ad->id == ARCH_QWEN4EXP;
+    uint64_t tables = qwen4 ? model_cuda_qwen4_head_tables(&pm) : 0;
     for (int l = 0; l < blocks; l++) {
         gpu_layer_charge c = model_cuda_layer_charge(g, l, host_experts);
-        lb[l] = host_experts ? fit_layer_host_expert_bytes(g, l) : c.file;
+        lb[l] = host_experts && qwen4 && l < f->n_layer
+              ? fit_qwen4_host_layer_bytes(&pm.layers[l])
+              : host_experts ? fit_layer_host_expert_bytes(g, l) : c.file;
         if (l < f->n_layer || f->mtp) cuda_charge_add(&tables, c.tables);
     }
     // the once-made all-ones expert scale table (cuda.c moe_ones), made only
@@ -2319,6 +2386,7 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
             out = t->nbytes;
     }
     if (!out) out = tok;
+    if (qwen4) out = model_cuda_qwen4_output_bytes(&pm, host_experts);
     if (!pm.n_vocab) pm.n_vocab = (int)n_vocab;
     // R3.82.6 PR-B: read the route switches from the backend's own authoritative
     // readers (no duplicate getenv); without a queried card, assume CC >= 8.0 for TC2.
@@ -2369,7 +2437,9 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
     // R3.45: a block --mtp binds rides with a full split: its tensors (plus
     // MTP projections), its KV rows, and its device buffers.
     uint64_t mtp_w = 0;
-    if (f->mtp) {
+    if (f->mtp && qwen4) {
+        mtp_w = model_cuda_qwen4_mtp_bytes(&pm, host_experts, host_experts);
+    } else if (f->mtp) {
         for (int l = f->n_layer; l < blocks; l++) mtp_w += lb[l];
         if (pm.mtp_eh_proj) mtp_w += pm.mtp_eh_proj->nbytes;
         if (pm.mtp_head && pm.mtp_head != pm.output) mtp_w += pm.mtp_head->nbytes;
@@ -2388,7 +2458,10 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
     for (int l = 0; window > 0 && l < f->n_layer; l++) f->n_swa_layers += is_swa[l];
     f->kv_ring_rows = rows < f->n_ctx ? rows : 0;
     const uint64_t weights_est = f->weights > f->gathered ? f->weights - f->gathered : f->weights;
-    f->qsa_index_bytes = 0;
+    f->qsa_index_bytes = geo.qsa ? model_qsa_kv_plan((uint64_t)geo.qsa_host_slots,
+        (uint64_t)f->n_ctx, (uint64_t)batch, 0, (uint64_t)geo.qsa_ratio,
+        (uint64_t)geo.qsa_budget, (uint64_t)geo.qsa_heads, (uint64_t)geo.qsa_dim,
+        0, 0, 0, 0, 1).host_qsa_bytes : 0;
     for (int k = 0; k < 4; k++) {
         f->gpu_layers[k] = -1;
         f->kv_ring[k] = false;
@@ -2434,7 +2507,6 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
                 f->qsa_paged[k] = (qp.mode == QSA_KV_PAGED);
                 f->qsa_stage_rows[k] = qp.stage_rows;
                 f->qsa_stage_bytes[k] = qp.stage_kv_bytes;
-                f->qsa_index_bytes = qp.host_qsa_bytes;
             }
         }
         const qsa_kv_plan *qpp = qp.live ? &qp : NULL;
@@ -2548,7 +2620,7 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
         f->gpu_used[k] = used;
         f->gpu_weights[k] = dev_w;
         f->host_need[k] = host_w + (ring ? ring_kv : per_tok[k] * (uint64_t)f->n_ctx * slots)
-                        + (qp.live ? qp.host_qsa_bytes * slots : 0) + f->cpu_mv_bytes;
+                        + f->qsa_index_bytes * slots + f->cpu_mv_bytes;
     }
     free(is_swa);
     free(lb);
