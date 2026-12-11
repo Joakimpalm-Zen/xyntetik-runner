@@ -1001,24 +1001,94 @@ static void test_gpu_inst_charge_and_window(const char *fixture) {
 
 #include "test_stdout.h"
 
-// R22.13 PR 3d: model_gpu_qsa_cost is the one QSA device-memory formula shared
-// by cuda.c (cuda_instance_dims) and --info fit (model_fit_gpu).
-static void test_gpu_qsa_cost(void) {
-    gpu_act_cost dense = model_gpu_qsa_cost(10, 2048, 4, 2048, 4, 128);
-    ck(dense.fixed == 0 && dense.per_col == 0, "qsa cost: zero below budget + ratio");
-    gpu_act_cost live = model_gpu_qsa_cost(10, 33215, 4, 2048, 4, 128);
-    uint64_t G = 33215ull / 4ull + 1ull;   // 8304
-    uint64_t want_fixed = 4ull * 10ull * (33215ull + G) * 128ull +
-                          5ull * 64ull * G + 20ull * 64ull;
-    uint64_t want_col   = 4ull * (4ull + 1ull) * 128ull;
-    ck(live.fixed == want_fixed, "qsa cost: fixed matches raw+group keys and ATT_COLS scratch at 33215");
-    ck(live.per_col == want_col, "qsa cost: per_col matches (H+1)*D floats");
+// R22.13 PR 3d + R3.82.6 PR-B: pin the 11 QSA device rows in model_gpu_inst_rows
+// and verify model_gpu_base_shape populates qsa_dev_slots/dim/heads/groups for
+// dense, partial-split, and full-offload shapes (sum equals the old
+// model_gpu_qsa_cost formula at full offload).
+static void test_gpu_qsa_inst_rows(void) {
+    model_gpu_inst_shape S = gemma4_26b_shape();
+    model_gpu_row r0[MGB_COUNT];
+    int n0 = model_gpu_inst_rows(&S, r0);
+    uint64_t b0 = model_gpu_inst_bytes(&S);
+
+    const uint64_t slots = 10, n_ctx = 33215, ratio = 4, D = 128, H = 4;
+    const uint64_t G = n_ctx / ratio + 1;   // 8304
+    model_gpu_inst_shape T = S;
+    T.n_ctx = n_ctx;
+    uint64_t base_at_ctx = model_gpu_inst_bytes(&T);
+    T.qsa_dev_slots = slots;
+    T.qsa_dim = D;
+    T.qsa_heads = H;
+    T.qsa_groups = G;
+
+    model_gpu_row r1[MGB_COUNT];
+    int n1 = model_gpu_inst_rows(&T, r1);
+    ck(n1 == n0 + 11, "qsa inst rows: live QSA adds exactly 11 rows to the buffer table");
+    static const struct { const char *name; uint64_t bytes; } want[11] = {
+        { "qsa_kraw",   4ull * 10ull * 33215ull * 128ull },
+        { "qsa_kgrp",   4ull * 10ull * 8304ull  * 128ull },
+        { "qsa_q",      4ull * 64ull * 4ull     * 128ull },
+        { "qsa_k",      4ull * 64ull * 128ull            },
+        { "qsa_sc",     4ull * 64ull * 8304ull           },
+        { "qsa_keep",   1ull * 64ull * 8304ull           },
+        { "qsa_cg",     4ull * 64ull                     },
+        { "qsa_cut",    4ull * 64ull                     },
+        { "qsa_gap",    4ull * 64ull                     },
+        { "qsa_masked", 4ull * 64ull                     },
+        { "qsa_fault",  4ull * 64ull                     },
+    };
+    int k0 = -1;
+    for (int i = 0; i < n1; i++) if (r1[i].id == MGB_QSA_KRAW) { k0 = i; break; }
+    ck(k0 >= 0 && k0 + 11 <= n1, "qsa inst rows: MGB_QSA_KRAW present with 11 contiguous rows");
+    int same = (k0 >= 0 && k0 + 11 <= n1);
+    uint64_t qsa_sum = 0;
+    for (int i = 0; same && i < 11; i++) {
+        same = !strcmp(model_gpu_buf_name(r1[k0 + i].id), want[i].name) &&
+               r1[k0 + i].bytes == want[i].bytes;
+        qsa_sum += r1[k0 + i].bytes;
+    }
+    ck(same, "qsa inst rows: all 11 row names and byte sizes match in order");
+    uint64_t old_qsa_total = 4ull * slots * (n_ctx + G) * D +
+                             5ull * 64ull * G + 20ull * 64ull +
+                             64ull * 4ull * (H + 1ull) * D;
+    ck(qsa_sum == old_qsa_total, "qsa inst rows: 11-row byte sum equals old model_gpu_qsa_cost total at full offload");
+    ck(model_gpu_inst_bytes(&T) - base_at_ctx == old_qsa_total,
+       "qsa inst rows: full-table delta equals the 11 QSA rows exactly");
+    (void)b0;
+
+    // Verify model_gpu_base_shape counts only trunk indexed layers below dev_layers
+    // and leaves QSA off below budget + ratio.
+    model_t *m = calloc(1, sizeof *m);
+    layer_t layers[4];
+    memset(layers, 0, sizeof layers);
+    gguf_tensor dummy = {0};
+    layers[1].idx_wq = &dummy;
+    layers[3].idx_wq = &dummy;
+    m->n_layer = 4; m->layers = layers;
+    m->n_embd = 64; m->n_head = 4; m->n_head_kv = 2; m->head_dim = 16;
+    m->n_ff = 128; m->n_vocab = 256;
+    m->qsa = true; m->qsa_ratio = 4; m->qsa_budget = 2048;
+    m->qwen4_index_heads = 4; m->qwen4_index_dim = 128;
+    model_gpu_inst_shape Sd, Sp, Sf;
+    model_gpu_base_shape(m, 0, 64, 2048, 64, false, false, false, false, false, false,
+                         false, false, false, false, false, 0, 0, 0, 4, 0, &Sd);
+    ck(Sd.qsa_dev_slots == 0 && Sd.qsa_groups == 0,
+       "qsa base shape: dense context (< budget + ratio) leaves QSA off");
+    model_gpu_base_shape(m, 0, 64, 33215, 64, false, false, false, false, false, false,
+                         false, false, false, false, false, 0, 0, 0, 2, 0, &Sp);
+    ck(Sp.qsa_dev_slots == 1 && Sp.qsa_dim == 128 && Sp.qsa_heads == 4 && Sp.qsa_groups == 8304,
+       "qsa base shape: partial split (dev_layers=2) counts only indexed layers < 2");
+    model_gpu_base_shape(m, 0, 64, 33215, 64, false, false, false, false, false, false,
+                         false, false, false, false, false, 0, 0, 0, 4, 0, &Sf);
+    ck(Sf.qsa_dev_slots == 2 && Sf.qsa_dim == 128 && Sf.qsa_heads == 4 && Sf.qsa_groups == 8304,
+       "qsa base shape: full split (dev_layers=4) counts both indexed trunk layers");
+    free(m);
 }
 int main(int argc, char **argv) {
     test_stdout_by_line();
     gpu_tables_rows_are_whole();
     test_qwen4_checked_geometry();
-    test_gpu_qsa_cost();
+    test_gpu_qsa_inst_rows();
     moe_host_default_table();
     test_gpu_window();
     test_gpu_budget();

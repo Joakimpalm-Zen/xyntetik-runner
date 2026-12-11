@@ -1037,7 +1037,7 @@ int model_kv_ring_resolve(int mode, const char **src) {
 // build, or "" (model_gpu_odd_head_why, the load's own rule).
 typedef struct { uint64_t *kv_dim; uint64_t n_head, head_dim_max, kv_dim_max; int trunk; bool v_shared;
                  unsigned kv_formats; uint64_t routed; int n_expert, n_expert_used;
-                 int ctx_cap, n_ctx_train, qsa_budget, qsa_ratio, qsa_heads, qsa_dim, qsa_slots; bool qsa;
+                 int ctx_cap, n_ctx_train, qsa_budget, qsa_ratio; bool qsa;
                  bool moe_host_default, inference_gated, geometry_unchecked, device_admits; char head_why[200]; } fit_geom;
 
 static bool qwen4_dev_switch_on(void) {
@@ -1157,11 +1157,6 @@ static bool fit_geometry(gguf_file *g, int n_layer, bool mtp, fit_geom *o,
     o->qsa = pm.qsa;
     o->qsa_budget = pm.qsa_budget;
     o->qsa_ratio = pm.qsa_ratio;
-    o->qsa_heads = pm.qwen4_index_heads;
-    o->qsa_dim = pm.qwen4_index_dim;
-    o->qsa_slots = 0;
-    for (int l = 0; l < pm.n_layer; l++)
-        if (pm.layers[l].idx_wq) o->qsa_slots++;
     o->n_ctx_train = pm.n_ctx_train;
     o->moe_host_default = model_moe_router_host_default(&pm);
     o->inference_gated = pm.qwen4_text_export;
@@ -1618,20 +1613,6 @@ int model_gpu_batch_rows(uint64_t mvb, uint64_t n_vocab, model_gpu_row *out) {
     return 4;
 }
 
-gpu_act_cost model_gpu_qsa_cost(uint64_t n_slots, uint64_t n_ctx, uint64_t ratio,
-                                uint64_t budget, uint64_t n_heads, uint64_t dim) {
-    gpu_act_cost c = { 0, 0 };
-    if (!n_slots || !ratio || !dim || n_ctx < budget + ratio) return c;
-    uint64_t G = n_ctx / ratio + 1;
-    // persistent raw + group keys across n_slots QSA layers, plus ATT_COLS (64)
-    // sub-tile score (f32), keep (u8), cg/masked/fault (i32) and cut/gap (f32)
-    c.fixed   = 4ull * n_slots * (n_ctx + G) * dim +
-                (4ull + 1ull) * (uint64_t)MODEL_GPU_MVB * G +
-                (3ull * 4ull + 2ull * 4ull) * (uint64_t)MODEL_GPU_MVB;
-    c.per_col = 4ull * (n_heads + 1ull) * dim;
-    return c;
-}
-
 // R3.82.6 PR-B: an allowance for the driver's 2 MiB allocation rounding; on
 // Linux driver 595 it matched the measured take to within the 2 MiB step the
 // driver reports free memory in, over seven instances, with the load's
@@ -1742,7 +1723,7 @@ void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64
                           bool tc2, bool i8, bool q8x, bool kvg, bool twin, bool limb,
                           bool moe_hot, bool replay, uint64_t replay_cells,
                           uint64_t k_bytes, uint64_t v_bytes,
-                          uint64_t kvg_layers, uint64_t kvg_row,
+                          uint64_t dev_layers, uint64_t kvg_row,
                           model_gpu_inst_shape *S) {
     memset(S, 0, sizeof *S);
     S->mvb = MODEL_GPU_MVB;
@@ -1779,9 +1760,9 @@ void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64
     S->k_bytes = k_bytes;
     S->v_shared = model_kv_v_shared(m);
     S->v_bytes = S->v_shared ? 0 : v_bytes;
-    if (kvg && kvg_layers >= 1) {
+    if (kvg && dev_layers >= 1) {
         S->kvg = true;
-        S->kvg_layers = kvg_layers;
+        S->kvg_layers = dev_layers;
         S->kvg_row = kvg_row;
     }
     S->n_embd_ple = m->n_embd_ple > 0 ? (uint64_t)m->n_embd_ple : 0;
@@ -1865,6 +1846,20 @@ void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64
         S->twin = twin;
         S->limb = limb;
     }
+    if (m->qsa && m->qsa_ratio > 0 && m->qwen4_index_dim > 0 &&
+        n_ctx >= (uint64_t)(m->qsa_budget + m->qsa_ratio)) {
+        int lim = (int)dev_layers;
+        if (lim > m->n_layer) lim = m->n_layer;
+        int ns_dev = 0;
+        for (int l = 0; l < lim; l++)
+            if (m->layers && m->layers[l].idx_wq) ns_dev++;
+        if (ns_dev > 0) {
+            S->qsa_dev_slots = (uint64_t)ns_dev;
+            S->qsa_dim       = (uint64_t)m->qwen4_index_dim;
+            S->qsa_heads     = (uint64_t)m->qwen4_index_heads;
+            S->qsa_groups    = n_ctx / (uint64_t)m->qsa_ratio + 1ull;
+        }
+    }
 }
 
 void model_gpu_shape_print(const char *tag, const model_gpu_inst_shape *S) {
@@ -1875,7 +1870,7 @@ void model_gpu_shape_print(const char *tag, const model_gpu_inst_shape *S) {
             "nh=%llu ctx=%llu vocab=%llu lrows=%llu batch=%llu kb=%llu vb=%llu vsh=%d "
             "kvg=%d/%llu/%llu ple=%llu mtp=%d/%llu/%d/%llu hc=%d/%llu/%llu mla=%d/%llu "
             "mg=%d/%llu q8x=%d/%llu sh=%d/%llu tc2=%d/%llu/%d q35=%d/%llu/%llu mb=%d/%llu/%llu "
-            "ag=%d ne=%llu/%llu hot=%d rep=%d/%llu tw=%d lb=%d raw=%llu allow=%llu)\n",
+            "ag=%d ne=%llu/%llu hot=%d rep=%d/%llu tw=%d lb=%d qsa=%llu/%llu/%llu/%llu raw=%llu allow=%llu)\n",
             tag,
             (unsigned long long)S->win, (unsigned long long)S->n_layer,
             (unsigned long long)S->n_embd, (unsigned long long)S->xdim,
@@ -1899,6 +1894,8 @@ void model_gpu_shape_print(const char *tag, const model_gpu_inst_shape *S) {
             (int)S->attn_gate, (unsigned long long)S->n_expert, (unsigned long long)S->moe_used,
             (int)S->moe_hot, (int)S->replay, (unsigned long long)S->replay_cells,
             (int)S->twin, (int)S->limb,
+            (unsigned long long)S->qsa_dev_slots, (unsigned long long)S->qsa_dim,
+            (unsigned long long)S->qsa_heads, (unsigned long long)S->qsa_groups,
             (unsigned long long)raw, (unsigned long long)allow);
 }
 

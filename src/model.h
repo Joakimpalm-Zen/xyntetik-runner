@@ -1970,13 +1970,6 @@ typedef struct { uint64_t per_col, fixed; } gpu_act_cost;
 gpu_act_cost model_gpu_act_cost(uint64_t n_embd, uint64_t xdim, uint64_t q_dim,
                                 uint64_t kv_dim, uint64_t n_ff, uint64_t n_head,
                                 uint64_t n_ctx, uint64_t n_vocab);
-// R22.13 PR 3d: what Qwen4 sparse attention (QSA) adds to one CUDA instance
-// when live (n_ctx >= budget + ratio): n_slots * (n_ctx + G) * dim floats for
-// raw and group keys, ATT_COLS (64) sub-tile score/keep/metadata scratch, and
-// (n_heads + 1) * dim floats per window column for index Q/K. Both cuda.c
-// (cuda_instance_dims) and --info fit (model_fit_gpu) call this one function.
-gpu_act_cost model_gpu_qsa_cost(uint64_t n_slots, uint64_t n_ctx, uint64_t ratio,
-                                uint64_t budget, uint64_t n_heads, uint64_t dim);
 // R3.46: what a hybrid's recurrent layers add to one device instance beyond
 // the attention activations, as cuda_alloc_recurrent allocates it at the
 // narrowest window: the fold (qwen35's Gated DeltaNet) or the conv window
@@ -2078,7 +2071,7 @@ void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64
                           bool tc2, bool i8, bool q8x, bool kvg, bool twin, bool limb,
                           bool moe_hot, bool replay, uint64_t replay_cells,
                           uint64_t k_bytes, uint64_t v_bytes,
-                          uint64_t kvg_layers, uint64_t kvg_row,
+                          uint64_t dev_layers, uint64_t kvg_row,
                           model_gpu_inst_shape *S);
 void model_gpu_shape_print(const char *tag, const model_gpu_inst_shape *S);
 // Table-driven prompt window: widest multiple of GPU_WINDOW_MIN up to

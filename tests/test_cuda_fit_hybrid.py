@@ -59,6 +59,9 @@ FAMILIES = [
     ("qwen35moe", "make-test-ornith.py", [], {"ORNITH_TEST_MOE": "1"}),
     ("clef", "make-test-clef.py", [], {}),
     ("qwen4exp", "make-test-qwen4exp.py", [], {}),
+    # R22.13 PR 3d: live sparse QSA (n_ctx 256 >= top_k 8 + ratio 4 -> qsa_dev_slots=1)
+    ("qwen4exp-qsa", "make-test-qwen4exp.py", [],
+     {"QWEN4EXP_TEST_FUSED": "1", "QWEN4EXP_TEST_TOPK": "8", "QWEN4EXP_TEST_CTX": "256"}),
     ("granitehybrid", "make-test-hybrid.py", ["--dense"], {}),
     ("nemotron_h", "make-test-nemotron.py", [], {}),
     ("dense-control", "make-test-model.py", [], {}),
@@ -68,10 +71,11 @@ FAMILIES = [
 ]
 # the environment the fit and the load run under, per case
 RUNTIME = {"deepseek2-naive": ("deepseek2", {"RUNNER_MLA_NAIVE": "1"})}
+EXTRA_ENV = {"qwen4exp-qsa": {"RUNNER_ALLOW_UNVERIFIED_QWEN4": "1"}}
 # the context the fit and the load ask, per family (4096 when absent). qwen4exp admits at most its
-# indexer top_k (2048) until its sparse attention is implemented (R6.68.55), and an asked context past
-# that cap is refused: 2048 here is the cap, not a choice to raise back to 4096 (R6.68.120).
-CTX = {"qwen4exp": "2048"}
+# indexer top_k (2048) without RUNNER_ALLOW_UNVERIFIED_QWEN4=1, while qwen4exp-qsa exercises live
+# sparse attention past top_k (8) at ctx 256 under the developer switch.
+CTX = {"qwen4exp": "2048", "qwen4exp-qsa": "256"}
 
 
 def _cuda(runner_bin):
@@ -115,7 +119,7 @@ def _env(extra=None):
 
 @pytest.mark.parametrize("name", [f[0] for f in FAMILIES] + sorted(RUNTIME))
 def test_the_fit_charges_the_instance_the_loader_plans(runner_bin, models, name):
-    base, extra = RUNTIME.get(name, (name, {}))
+    base, extra = RUNTIME.get(name, (name, EXTRA_ENV.get(name, {})))
     model = models[base]
     ctx = CTX.get(base, "4096")
     fit = subprocess.run([str(runner_bin), "--fit", str(model), "-c", ctx], cwd=ROOT, capture_output=True,
@@ -134,6 +138,9 @@ def test_the_fit_charges_the_instance_the_loader_plans(runner_bin, models, name)
     # R3.82.6 PR-B: field-by-field shape parity between --info fit, the split planner's
     # minimum-window shape, and the loader's actual cuda_instance_shape.
     _assert_shape_parity(name, fit.stderr, load.stderr)
+    if name == "qwen4exp-qsa":
+        fit_fields = _parse_shape(FIT_SHAPE.search(fit.stderr).group(1))
+        assert fit_fields.get("qsa") == "1/8/2/65", fit_fields
     # R10.32: the JSON form's placement is the same plan, read against the load directly
     place = _json_placement(runner_bin, model, ["-c", ctx], extra)
     assert place["scratch_and_headroom_bytes"] - place["headroom_bytes"] == plan_fixed - plan_head, (name, place)

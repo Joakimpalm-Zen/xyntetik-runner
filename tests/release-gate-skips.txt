@@ -200,6 +200,7 @@ pytest | darwin:metal | tests/test_cuda_fit_hybrid.py::test_the_fit_charges_the_
 pytest | darwin:metal | tests/test_cuda_fit_hybrid.py::test_the_fit_charges_the_instance_the_loader_plans[[]qwen35moe] | needs a CUDA device | platform: the case is a CUDA host's; this host runs Metal
 pytest | darwin:metal | tests/test_cuda_fit_hybrid.py::test_the_fit_charges_the_instance_the_loader_plans[[]clef] | needs a CUDA device | platform: the case is a CUDA host's; this host runs Metal
 pytest | darwin:metal | tests/test_cuda_fit_hybrid.py::test_the_fit_charges_the_instance_the_loader_plans[[]qwen4exp] | needs a CUDA device | platform: the case is a CUDA host's; this host runs Metal
+pytest | darwin:metal | tests/test_cuda_fit_hybrid.py::test_the_fit_charges_the_instance_the_loader_plans[[]qwen4exp-qsa] | needs a CUDA device | platform: the case is a CUDA host's; this host runs Metal
 pytest | darwin:metal | tests/test_cuda_fit_hybrid.py::test_the_fit_charges_the_instance_the_loader_plans[[]granitehybrid] | needs a CUDA device | platform: the case is a CUDA host's; this host runs Metal
 pytest | darwin:metal | tests/test_cuda_fit_hybrid.py::test_the_fit_charges_the_instance_the_loader_plans[[]nemotron_h] | needs a CUDA device | platform: the case is a CUDA host's; this host runs Metal
 pytest | darwin:metal | tests/test_cuda_fit_hybrid.py::test_the_fit_charges_the_instance_the_loader_plans[[]dense-control] | needs a CUDA device | platform: the case is a CUDA host's; this host runs Metal

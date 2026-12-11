@@ -4141,6 +4141,7 @@ static bool cuda_instance_shape(model_t *m, gpu_t *g, const cuda_dims *D,
     if (S->q8x) g->q8x_cap = (int)S->q8x_cap;
     if (S->tc2) g->xh_cap = (int)S->xh_cap;
     if (S->i8)  g->i8_cap = (int)S->xh_cap;
+    g->qsa_dev_slots = (int)S->qsa_dev_slots;
     if (S->limb) {
         g->moe_lin = (int)(S->n_embd > S->n_ff_exp ? S->n_embd : S->n_ff_exp);
         g->moe_lcols = (int)(S->win > S->moe_used ? S->win : S->moe_used);
