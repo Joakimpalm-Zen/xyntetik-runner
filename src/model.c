@@ -5269,6 +5269,12 @@ static bool bind_meta_qwen4exp(model_t *m, gguf_file *g, const char *arch) {
         bind_err(m, "error: invalid qwen4exp attention.indexer geometry\n");
         return false;
     }
+    if (m->qwen4_index_dim > 0 && m->rope_dim > m->qwen4_index_dim) {
+        bind_err(m, "error: qwen4exp rope.dimension_count (%d) exceeds "
+                 "attention.indexer.key_length (%d)\n",
+                 m->rope_dim, m->qwen4_index_dim);
+        return false;
+    }
     if (!check_qwen4_layer_keys(m, g, arch, topk)) return false;
     // R22.11: a text export's indexer runs on the CPU route (qsa_select), so its
     // context is admitted past top_k, up to the longest context checked against

@@ -3412,7 +3412,23 @@ test-cuda-spec-identity: runner $(TEST_SPEC_ID) test.gguf test-q8.gguf test-bf16
 	env=default; for f in $$files; do $(SPEC_ID_RUN); done; \
 	env=RUNNER_MOE_GROUPED=1; f=test-spec-moe-q8.gguf; export RUNNER_MOE_GROUPED=1; $(SPEC_ID_RUN); unset RUNNER_MOE_GROUPED; \
 	export RUNNER_CUDA_ATTN_DEC=0; env=RUNNER_CUDA_ATTN_DEC=0; \
-	for f in test-q8.gguf test-spec-moe.gptoss-mxfp4.gguf; do $(SPEC_ID_RUN); done
+	for f in test-q8.gguf test-spec-moe.gptoss-mxfp4.gguf; do $(SPEC_ID_RUN); done; \
+	unset RUNNER_CUDA_ATTN_DEC; \
+	QWEN4EXP_TEST_FUSED=1 QWEN4EXP_TEST_PLE_SCALE=1 QWEN4EXP_TEST_TOPK=8 QWEN4EXP_TEST_MTP=1 \
+	  QWEN4EXP_TEST_CTX=256 QWEN4EXP_TEST_HEAD_DIM=32 \
+	  $(PYTHON) scripts/make-test-qwen4exp.py test-spec-qwen4-mtp.gguf > /dev/null; \
+	export RUNNER_ALLOW_UNVERIFIED_QWEN4=1 RUNNER_GPU_FALLBACK=fail; \
+	for spec in "mtp:" "mtp:1" "mtp-cpumoe:" "mtp-cpumoe:1" "mtp:1:q8" "mtp:1:fp4"; do \
+	  m=$${spec%%:*}; rest=$${spec#*:}; p=$${rest%%:*}; kv=$${rest#*:}; \
+	  [ "$$rest" = "$$p" ] && kv=""; \
+	  if [ -n "$$p" ]; then export RUNNER_TEST_QSA_PAGED=$$p; else unset RUNNER_TEST_QSA_PAGED; fi; \
+	  ./$(TEST_SPEC_ID) test-spec-qwen4-mtp.gguf $$m $$kv > test-cuda-spec-identity.out 2>&1 || { cat test-cuda-spec-identity.out; exit 1; }; \
+	  if grep -q 'cpu,\|skipped' test-cuda-spec-identity.out; then \
+	    cat test-cuda-spec-identity.out; echo "test-cuda-spec-identity: skipped (no CUDA device for qwen4-mtp)"; exit 1; fi; \
+	  echo "test-spec-qwen4-mtp.gguf $$spec: $$(tail -1 test-cuda-spec-identity.out)"; \
+	done; \
+	unset RUNNER_ALLOW_UNVERIFIED_QWEN4 RUNNER_GPU_FALLBACK RUNNER_TEST_QSA_PAGED; \
+	rm -f test-spec-qwen4-mtp.gguf
 
 # Per-layer FFN widths on CUDA (the gemma-4 E2B export shape: widths that
 # alternate between layers, an ARRAY-typed feed_forward_length): the device

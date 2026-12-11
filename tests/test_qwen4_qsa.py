@@ -859,3 +859,75 @@ def test_cuda_paged_mtp_wrap_accept_reject(runner_bin, tmp_path):
             case = tmp_path / f"{kv}-k{depth}"
             case.mkdir()
             _wrap_mtp_parity(runner_bin, case, "auto", kv, depth)
+
+
+def test_cuda_mtp_drafting_matches_plain_greedy_depth_1_and_2(runner_bin, tmp_path):
+    """R22 PR 5 (Stage A4): on CUDA, Qwen4 MTP drafting at depths 1 and 2 produces
+    byte-identical greedy output to plain decoding (--mtp off) across full offload
+    and --cpu-moe, resident and paged QSA, f16/f32/q8 KV caches, crossing the
+    sparse budget (top_k=8) mid-generation and past the budget at all four group
+    tail lengths (0..3).
+    """
+    if not _cuda_visible(runner_bin):
+        pytest.skip("needs a CUDA device")
+    mtp_model = make(
+        tmp_path / "q4mtp-pr5-hd32.gguf",
+        QWEN4EXP_TEST_MTP="1",
+        QWEN4EXP_TEST_HEAD_DIM="32",
+    )
+    prompts = [
+        ("cross-budget", "hi there"),
+        ("tail0", "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu"),
+        ("tail1", "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu x"),
+        ("tail2", "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu xy"),
+        ("tail3", "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu xyz"),
+    ]
+    configs = [
+        ("full-res-f16",   ["--gpu", "auto"], {}),
+        ("full-res-f32",   ["--gpu", "auto", "--kv", "f32"], {}),
+        ("full-pag-f16",   ["--gpu", "auto"], {"RUNNER_TEST_QSA_PAGED": "1"}),
+        ("full-pag-q8",    ["--gpu", "auto", "--kv", "q8"], {"RUNNER_TEST_QSA_PAGED": "1"}),
+        ("cpumoe-res-f16", ["--gpu", "auto", "--cpu-moe"], {}),
+        ("cpumoe-pag-f16", ["--gpu", "auto", "--cpu-moe"], {"RUNNER_TEST_QSA_PAGED": "1"}),
+    ]
+    for cname, cargs, cenv in configs:
+        for pname, prompt in prompts:
+            rc0, base, err0 = run(
+                runner_bin, mtp_model, "-p", prompt, "-n", "24", "--temp", "0",
+                "-c", "256", *cargs, RUNNER_GPU_FALLBACK="fail", **cenv,
+            )
+            assert rc0 == 0 and "gpu: CUDA" in err0, (cname, pname, err0[-500:])
+            for dk in (1, 2):
+                rc1, out1, err1 = run(
+                    runner_bin, mtp_model, "-p", prompt, "-n", "24", "--temp", "0",
+                    "-c", "256", *cargs, "--mtp", "--draft-k", str(dk),
+                    RUNNER_GPU_FALLBACK="fail", **cenv,
+                )
+                assert rc1 == 0 and "gpu: CUDA" in err1, (cname, pname, dk, err1[-500:])
+                assert f"mtp: drafting from the model's NextN head ({dk} tokens per round)" in err1, (
+                    cname, pname, dk, err1[-500:]
+                )
+                assert "spec:" in err1 and "drafted" in err1, (cname, pname, dk, err1[-500:])
+                assert out1 == base, f"{cname} {pname} dk={dk}: --mtp output differed from plain greedy"
+
+
+def test_qwen4_rope_dim_exceeding_indexer_dim_is_refused(runner_bin, tmp_path):
+    """bind_meta_qwen4exp refuses a GGUF whose rope.dimension_count exceeds
+    attention.indexer.key_length so neither CPU rope_head nor CUDA k_rope can
+    rotate past the indexer head width in qsa_q / qsa_kgrp.
+    """
+    src = make(tmp_path / "q4-rope-ok.gguf", QWEN4EXP_TEST_HEAD_DIM="32")
+    raw = bytearray(src.read_bytes())
+    # Patch qwen4exp.attention.indexer.key_length (uint32 = 32) down to 8 while
+    # qwen4exp.rope.dimension_count remains 32.
+    needle = b"qwen4exp.attention.indexer.key_length" + struct.pack("<II", 4, 32)
+    idx = raw.find(needle)
+    assert idx >= 0, "expected indexer.key_length uint32=32 key in fixture header"
+    bad = tmp_path / "q4-rope-gt-idx.gguf"
+    raw[idx + len(needle) - 4 : idx + len(needle)] = struct.pack("<I", 8)
+    bad.write_bytes(raw)
+    want = "exceeds attention.indexer.key_length"
+    rc_fit, out_fit, err_fit = run(runner_bin, bad, "--info", "fit", "--gpu", "off", "-c", "64")
+    assert rc_fit != 0 and want in (out_fit.decode("utf-8", "replace") + err_fit), (out_fit, err_fit)
+    rc_ld, _, err_ld = run(runner_bin, bad, "-p", "hi", "-n", "1", "--gpu", "off", "-c", "64")
+    assert rc_ld != 0 and want in err_ld, err_ld
