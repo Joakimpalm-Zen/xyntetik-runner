@@ -724,7 +724,7 @@ static bool rope_setup(model_t *m, gguf_file *g, const char *arch,
         if (m->deepseek2) {
             float mla_ms = 1.0f + log_mul * logf(factor);
             m->rope_mscale = 1.0f;
-            m->attn_scale  = mla_ms * mla_ms / sqrtf((float)m->mla_qk);
+            m->attn_scale  = model_scale_mla(mla_ms, m->mla_qk);
         }
     }
     // The local table above was built from the raw base, BEFORE the block that
@@ -3338,6 +3338,7 @@ static const size_t MODEL_RUNTIME_OWNED[] = {
     offsetof(model_t, ple4_tmp), offsetof(model_t, ple4_conv_hist),
     offsetof(model_t, ple4_prev), offsetof(model_t, ple4_hist_snap),
     offsetof(model_t, ple4_hist_mark), offsetof(model_t, ple4_hist_keep),
+    offsetof(model_t, ple4_fwd_snap),
     offsetof(model_t, ssm_conv_keep), offsetof(model_t, ssm_state_keep),
     offsetof(model_t, k_tmp), offsetof(model_t, v_tmp), offsetof(model_t, q_gate),
     offsetof(model_t, ssm_qkv), offsetof(model_t, ssm_z), offsetof(model_t, ssm_aux),
@@ -3360,7 +3361,7 @@ static const size_t MODEL_RUNTIME_OWNED[] = {
     offsetof(model_t, moe_probe_hist), offsetof(model_t, qsa_slot),
     offsetof(model_t, qsa_kraw), offsetof(model_t, qsa_kgrp), offsetof(model_t, qsa_q),
     offsetof(model_t, qsa_k), offsetof(model_t, qsa_score), offsetof(model_t, qsa_gap),
-    offsetof(model_t, qsa_keep), offsetof(model_t, qsa_masked), offsetof(model_t, qsa_head_keep0),
+    offsetof(model_t, qsa_keep), offsetof(model_t, qsa_masked),
 };
 
 // Frees each row's pointer in `base` and clears it. The rows are fields of
@@ -4270,7 +4271,7 @@ static bool bind_meta_gemma3(model_t *m, gguf_file *g, const char *arch) {
     // The GGUF does not carry it; the 27B is the 62-block size, which is
     // how llama.cpp recovers the same rule (gemma_pytorch config.py).
     if (m->n_layer == 62 && m->n_head > 0)
-        m->attn_scale = 1.0f / sqrtf((float)(m->n_embd / m->n_head));
+        m->attn_scale = model_scale_inv_sqrt(m->n_embd / m->n_head);
     return true;
 }
 
@@ -4462,7 +4463,7 @@ static bool bind_meta_deepseek2(model_t *m, gguf_file *g, const char *arch) {
     const char *naive = getenv("RUNNER_MLA_NAIVE");
     m->mla_absorb = !(naive && *naive && strcmp(naive, "0") != 0);
     m->mla_qk = m->head_dim;
-    m->attn_scale = 1.0f / sqrtf((float)m->mla_qk);   // rope_setup adds YaRN's mscale^2
+    m->attn_scale = model_scale_inv_sqrt(m->mla_qk);   // rope_setup adds YaRN's mscale^2
     if (m->mla_absorb) {
         m->head_dim  = m->mla_kv_lora + m->rope_dim;
         m->n_head_kv = 1;
@@ -8082,8 +8083,9 @@ static bool runtime_buffers(model_t *m, int n_ctx, int B, int q_dim, int kv_dim,
             m->ple4_emb  = malloc(sizeof(float) * (size_t)B * ed);
             m->ple4_tmp  = malloc(sizeof(float) * (size_t)B * (3 * hcd + m->n_embd + m->hc_count));
             m->ple4_conv_hist = calloc((size_t)(hist + B) * hcd, sizeof(float));
+            m->ple4_fwd_snap  = calloc((size_t)hist * hcd, sizeof(float));
             m->ple4_prev = malloc(sizeof(int32_t) * (size_t)(m->n_ctx + B));
-            if (!m->ple4_emb || !m->ple4_tmp || !m->ple4_conv_hist || !m->ple4_prev) return false;
+            if (!m->ple4_emb || !m->ple4_tmp || !m->ple4_conv_hist || !m->ple4_fwd_snap || !m->ple4_prev) return false;
             for (int i = 0; i < m->n_ctx + B; i++) m->ple4_prev[i] = -1;
         }
     }
@@ -8111,8 +8113,6 @@ static bool runtime_buffers(model_t *m, int n_ctx, int B, int q_dim, int kv_dim,
         if (!ns || !m->qsa_kraw || !m->qsa_kgrp || !m->qsa_q || !m->qsa_k || !m->qsa_score ||
             !m->qsa_gap || !m->qsa_keep || !m->qsa_masked)
             return false;
-        m->qsa_head_from0 = m->qsa_head_from = -1;
-        if (m->qsa_slot[m->n_layer] >= 0 && !(m->qsa_head_keep0 = calloc(G, 1))) return false;
     }
     m->xb     = malloc(sizeof(float) * (size_t)B * xdim);
     m->xb2    = malloc(sizeof(float) * (size_t)B * xdim);
@@ -16795,6 +16795,23 @@ int model_lora_rank(const model_t *m) {
 #define TRAIN_BC_SCOPE
 #endif
 
+// R8.34: the attention scale, and MLA's, as a strict build computes them, in
+// every build (model.h)
+TRAIN_BC_ATTR
+float model_scale_inv_sqrt(int width) {
+    TRAIN_BC_SCOPE
+    return 1.0f / sqrtf((float)width);
+}
+TRAIN_BC_ATTR
+float model_scale_mla(float mscale, int qk) {
+    TRAIN_BC_SCOPE
+    return mscale * mscale / sqrtf((float)qk);
+}
+// layer l's attention scale (model.h): the model's own, or the strict 1 / sqrt(head width)
+float model_attn_scale(const model_t *m, int l) {
+    return m->attn_scale > 0 ? m->attn_scale : model_scale_inv_sqrt(model_head_dim(m, l));
+}
+
 // a fresh adapter's two scales: A's init range 1 / sqrt(n_in), and alpha / rank
 TRAIN_BC_ATTR
 float model_lora_init_scale(int64_t n_in) {
@@ -18335,42 +18352,6 @@ static void qsa_select_rows(void *ctx, int b0, int b1) {
     }
 }
 
-// R22.15: RUNNER_MTP_QSA_REUSE=1, the measured alternative to the default for the head's draft steps
-static bool qsa_head_reuse_on(void) {
-    static _Atomic int on = -1;
-    if (on < 0) {
-        const char *v = getenv("RUNNER_MTP_QSA_REUSE");
-        on = v && !strcmp(v, "1");
-    }
-    return on > 0;
-}
-
-// The MTP head's block (R22.15), after its rows have selected. By default every
-// row keeps its own selection: a draft step is one forward of an indexed layer,
-// the only rule the publisher's code states (its configuration makes the MTP
-// layer indexed_attention; it ships no MTP forward). Under the reuse switch, a
-// true row (the drain's, whose pair is known) leaves its last row's selection
-// as step 0's, and a draft step's row attends that instead: step 0's kept
-// groups, and every position from step 0's own incomplete group on.
-NUM_STAGE void qsa_head_rows(model_t *m, const fwd_layer *c) {
-    if (!qsa_head_reuse_on() || !m->qsa_head_keep0) return;
-    const int R = m->qsa_ratio, G = m->qsa_groups, n = c->n;
-    if (!m->mtp_stepping) {
-        const int b = n - 1, p = c->pos + b, cg = (p + 1) / R;
-        m->qsa_head_masked0 = m->qsa_masked[b];
-        m->qsa_head_from0 = cg * R;
-        memcpy(m->qsa_head_keep0, m->qsa_keep + (size_t)b * (size_t)G, (size_t)cg);
-        memset(m->qsa_head_keep0 + cg, 0, (size_t)(G - cg));
-        return;
-    }
-    if (m->qsa_head_from0 < 0) return;   // no true row since the last reset: the rows keep their own
-    for (int b = 0; b < n; b++) {
-        m->qsa_masked[b] = m->qsa_head_masked0;
-        memcpy(m->qsa_keep + (size_t)b * (size_t)G, m->qsa_head_keep0, (size_t)G);
-    }
-    m->qsa_head_from = m->qsa_head_from0;
-}
-
 // The indexer on a layer that carries one, after attn_rope_store and before
 // attn_rows: the rows' index queries and raw keys, the keys of the groups this
 // batch completes, then every row's selection (attn_row_job reads it). The
@@ -18414,7 +18395,6 @@ NUM_STAGE void attn_qsa(model_t *m, const fwd_layer *c) {
         }
         qsa_job qj = { m, c, slot };
         tpool_run(m->tp, qsa_select_rows, &qj, n);
-        if (l == m->n_layer) qsa_head_rows(m, c);
     }
     // the replay pins the trunk's layers to a reference's traces; the publisher ships no MTP forward, so there is
     // no reference for the head's block, and its selection is always its own (R22.15)
@@ -18546,7 +18526,6 @@ static attn_job attn_row_job(model_t *m, const fwd_layer *c, int b) {
         aj.gkeep  = m->qsa_keep + (size_t)b * (size_t)m->qsa_groups;
         aj.gratio = m->qsa_ratio;
         aj.gfull  = (p + 1) / m->qsa_ratio * m->qsa_ratio;
-        if (c->l == m->n_layer && m->qsa_head_from >= 0) aj.gfull = m->qsa_head_from;   // R22.15, the reuse
     }
     return aj;
 }
@@ -19264,6 +19243,12 @@ static float *forward_gpu_leading(model_t *m, const int32_t *tokens, int n,
         }
     }
     if (m->gpu) {
+        // Save the host-side PLE4 dilated-conv history before a device forward:
+        // model_ple4_block_host advances m->ple4_conv_hist in place mid-tile, so
+        // if gpu_forward_batch fails after the PLE layer and falls back to CPU,
+        // the retry must see the pre-forward history rather than advancing it twice.
+        size_t ple_pb = recurrent_ple_bytes(m);
+        if (ple_pb && m->ple4_fwd_snap) memcpy(m->ple4_fwd_snap, m->ple4_conv_hist, ple_pb);
         if (m->gpu_layers >= m->n_layer) {
             float *lg = NULL;
             if (gpu_forward_batch(m, tokens, n, pos, want_logits, &lg)) {
@@ -19271,10 +19256,12 @@ static float *forward_gpu_leading(model_t *m, const int32_t *tokens, int n,
                 *done = true;
                 return lg;
             }
+            if (ple_pb && m->ple4_fwd_snap) memcpy(m->ple4_conv_hist, m->ple4_fwd_snap, ple_pb);
             gpu_runtime_failure(m);
         } else if (gpu_forward_batch(m, tokens, n, pos, false, NULL)) {
             *start = m->gpu_layers;
         } else {
+            if (ple_pb && m->ple4_fwd_snap) memcpy(m->ple4_conv_hist, m->ple4_fwd_snap, ple_pb);
             gpu_runtime_failure(m);
         }
     }
@@ -19849,7 +19836,6 @@ void model_mtp_reset(model_t *m, int pos) {
     m->mtp_qn = 0;
     m->mtp_pos = pos;
     m->mtp_logits_pos = -1;
-    m->qsa_head_from0 = -1;   // R22.15: step 0's selection went with the rows it came from
     // pos == 0: the first pair has no earlier position; its h is zero, as in
     // the reference driver. pos > 0 (a rewind onto a kept prefix): the
     // residual that produced position pos-1 went away with the forward that
@@ -20018,10 +20004,7 @@ static float *mtp_step_run(model_t *m, const float *h, int32_t tok, int pos) {
         mtp_dump(m, m->mtp_logits, pos + 1, "step");
         return m->mtp_logits;
     }
-    m->mtp_stepping = true;   // the head's selection under RUNNER_MTP_QSA_REUSE (qsa_head_rows)
     bool ran = mtp_run(m, h, 0, &tok, 1, pos, true);
-    m->mtp_stepping = false;
-    m->qsa_head_from = -1;
     if (!ran) return NULL;
     mtp_dump(m, m->mtp_logits, pos + 1, "step");
     return m->mtp_logits;

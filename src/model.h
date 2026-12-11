@@ -704,13 +704,6 @@ typedef struct {
     float *qsa_gap;                          // [B]: last kept minus first dropped score
     uint8_t *qsa_keep;                       // [B][qsa_groups]: the complete groups row b attends
     uint8_t *qsa_masked;                     // [B]: row b attends a selection, not every position
-    // R22.15: the MTP head's block selects as the trunk's layers do. RUNNER_MTP_QSA_REUSE=1, a developer
-    // switch measured beside the default and never the default, has a draft step's row attend step 0's
-    // selection instead: the groups the head's last true row kept (qsa_head_keep0, its own incomplete group's
-    // start qsa_head_from0) while mtp_stepping, with qsa_head_from the start in force (-1: the row's own)
-    uint8_t *qsa_head_keep0;                 // [qsa_groups]
-    int    qsa_head_from0, qsa_head_from;
-    bool   qsa_head_masked0, mtp_stepping;
     float       *hc_head_norm;                  // [hc * n_embd]
     gguf_tensor *hc_head_down, *hc_head_up;
     float       *x_hc, *hc_inject, *hc_mix_lo;  // scratch
@@ -725,6 +718,7 @@ typedef struct {
     float  *ple4_emb, *ple4_tmp, *ple4_conv_hist; // scratch; conv_hist's first
                                                   // (K-1)*ngram rows are recurrent STATE
     float  *ple4_hist_snap, *ple4_hist_mark;      // its rollback snapshot and turn mark
+    float  *ple4_fwd_snap;                        // pre-forward copy for GPU->CPU fallback rollback
     float  *ple4_hist_keep;  // [(hist + spec_batch)][hcd]: the pre-slide window of a keep-forward
     int     ple4_keep_n;     // rows that keep-forward had (0: none)
     int    kv_from_start;
@@ -1019,10 +1013,17 @@ static inline bool model_kv_ring_resumes(const model_t *m, int keep) {
     int need = keep - m->swa_window + 1;
     return (need > 0 ? need : 0) >= m->kv_ring_lo;
 }
-static inline float model_attn_scale(const model_t *m, int l) {
-    return m->attn_scale > 0 ? m->attn_scale
-                             : 1.0f / sqrtf((float)model_head_dim(m, l));
-}
+// R8.34: the attention scale 1 / sqrt(width) as a strict build computes it
+// (the square root, then the divide, each rounded), in every build. Under
+// -ffast-math GCC on x86 took it from an approximate reciprocal square root,
+// a bit off at widths such as 24, 96 and 168; Apple clang kept the divide.
+float  model_scale_inv_sqrt(int width);
+// R8.34: MLA's scale mscale^2 / sqrt(qk), as a strict build computes it
+float  model_scale_mla(float mscale, int qk);
+// Layer l's attention scale: the model's own, or 1 / sqrt(its head width) as above. Defined in model.c beside the
+// two helpers, not inline here: an inline in this header must not need a symbol that only some includers link
+// (tests/test_metal_ownership.m compiles metal.m without model.c), and the scale's one strict copy stays in model.c.
+float  model_attn_scale(const model_t *m, int l);
 // bytes per cached KV row / per layer start, honoring the storage format.
 // q8_0 packs each 32 values into a 34-byte block; kv_dim is always a
 // multiple of 32 when kv_q8 is enabled (checked at load)

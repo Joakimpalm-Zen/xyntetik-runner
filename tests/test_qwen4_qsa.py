@@ -17,7 +17,7 @@ RUNNER_QSA_REPLAY:
 R22.15, the MTP head's block (layer 4 on the toy, after the trunk's four) on the CPU route:
   - past the budget it selects as the trunk's layers do: each row's kept groups are the canonical score's top
     budget, a tie at the cut kept by the lower group index, recomputed here from the trace's own query and keys;
-  - the byte gate holds past the budget at draft depth 1 and 2, under the default and the reuse switch;
+  - the byte gate holds past the budget at draft depth 1 and 2;
   - below the budget nothing moves: the head's logits there do not depend on whether its index is live.
 The publisher ships no MTP forward (transformers 5.27.0 drops the head's weights on load), so the head is gated by
 the byte gate, not by a reference.
@@ -357,13 +357,12 @@ def test_the_mtp_heads_block_selects_past_the_budget_as_the_trunk_does(runner_bi
     assert ties, "the head's rows hold no tie at a cut"
 
 
-@pytest.mark.parametrize("reuse", ["0", "1"])
 @pytest.mark.parametrize("depth", [1, 2])
-def test_speculative_decoding_past_the_budget_keeps_the_greedy_output(runner_bin, tmp_path, depth, reuse):
+def test_speculative_decoding_past_the_budget_keeps_the_greedy_output(runner_bin, tmp_path, depth):
     model = make(tmp_path / "q4mtp.gguf", QWEN4EXP_TEST_MTP="1")
     rc, greedy, err = run(runner_bin, model, "-p", TEXT[:60], "-n", "48", *MTP_ARGS)
     assert rc == 0, err[-400:]
-    t, spec = head_trace(runner_bin, model, tmp_path, "--draft-k", str(depth), RUNNER_MTP_QSA_REUSE=reuse)
+    t, spec = head_trace(runner_bin, model, tmp_path, "--draft-k", str(depth))
     assert spec == greedy
     assert (t / f"groups-{HEAD:02}.i32").exists(), "the head's block selected nothing (it ran dense)"
     assert sum(1 for r in rows(t, HEAD) if -1 not in r) > 10   # the head's rows did select
@@ -382,3 +381,51 @@ def test_below_the_budget_the_heads_logits_do_not_move(runner_bin, tmp_path):
         assert rc == 0, err[-400:]
         dumps.append([ln for ln in d.read_text().splitlines() if int(ln.split()[2]) <= 11])
     assert dumps[0] and dumps[0] == dumps[1]
+
+
+def _cuda_visible(runner_bin):
+    p = subprocess.run([str(runner_bin), "--caps"], capture_output=True, text=True, cwd=ROOT)
+    if p.returncode != 0:
+        return False
+    try:
+        gpu = json.loads(p.stdout).get("gpu") or {}
+    except json.JSONDecodeError:
+        return False
+    return gpu.get("backend") == "cuda"
+
+
+@pytest.mark.parametrize("gpu_args", [("--gpu", "auto"), ("--gpu-layers", "2")],
+                         ids=["full-offload", "partial-split"])
+def test_cuda_fallback_pos0_restores_ple4_conv_history(runner_bin, tmp_path, gpu_args):
+    """R6.161.20: CUDA fallback at pos 0 (RUNNER_CUDA_INJECT_FAILURE=1) must restore host ple4_conv_hist."""
+    if not _cuda_visible(runner_bin):
+        pytest.skip("needs a CUDA device")
+    model = make(tmp_path / "q4ple.gguf", QWEN4EXP_TEST_TOPK="2048")
+    rc, cpu_s, err = run(runner_bin, model, "--score", "-p", TEXT, "--gpu", "off", "--kv", "f32", "-c", "256")
+    assert rc == 0, err[-400:]
+    cpu_sc = json.loads(cpu_s)
+    rc, fb1_s, err = run(runner_bin, model, "--score", "-p", TEXT, *gpu_args, "--kv", "f32", "-c", "256",
+                         RUNNER_CUDA_INJECT_FAILURE="1")
+    assert rc == 0 and "continuing on CPU" in err, err[-600:]
+    fb1_sc = json.loads(fb1_s)
+    assert fb1_sc["tokens"] == cpu_sc["tokens"]
+    assert fb1_sc["logprobs"] == cpu_sc["logprobs"], (
+        f"pos-0 fallback diverged: max |dlp|="
+        f"{max(abs(a - b) for a, b in zip(fb1_sc['logprobs'], cpu_sc['logprobs'])):.3e}"
+    )
+
+
+@pytest.mark.parametrize("gpu_args", [("--gpu", "auto"), ("--gpu-layers", "2")],
+                         ids=["full-offload", "partial-split"])
+def test_cuda_fallback_decode_restores_nonzero_ple4_conv_history(runner_bin, tmp_path, gpu_args):
+    """R6.161.20: CUDA fallback at first decode step (RUNNER_CUDA_INJECT_FAILURE=2, non-zero PLE4 history)."""
+    if not _cuda_visible(runner_bin):
+        pytest.skip("needs a CUDA device")
+    model = make(tmp_path / "q4ple2.gguf", QWEN4EXP_TEST_TOPK="2048")
+    gargs = ("-p", TEXT[:60], "-n", "8", "--temp", "0", "--kv", "f32", "-c", "256")
+    rc, cpu_g, err = run(runner_bin, model, *gargs, "--gpu", "off")
+    assert rc == 0, err[-400:]
+    rc, fb2_g, err = run(runner_bin, model, *gargs, *gpu_args, RUNNER_CUDA_INJECT_FAILURE="2")
+    assert rc == 0 and "continuing on CPU" in err, err[-600:]
+    assert fb2_g == cpu_g, f"decode-step fallback diverged:\n  fb2={fb2_g!r}\n  cpu={cpu_g!r}"
+
