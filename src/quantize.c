@@ -2985,8 +2985,7 @@ typedef struct {
     float *rowf, *basef, *deqm, *deqb;
     uint8_t *rowq, *rowqb;
     uint64_t quantized, kept; // tensors converted, tensors copied
-    tpool *tp;        // rows of a plain rewrite, when more than one thread is set
-    size_t max_row;   // the widest row, for the workers' scratch
+    tpool *tp;        // rows of a rewrite, when more than one thread is set
 } quantize_job;
 
 // Everything that reads the source, released before the output is installed.
@@ -4051,6 +4050,8 @@ static const float *imatrix_row_checked(quantize_job *J, const gguf_tensor *t,
     return w;
 }
 
+static bool quantize_job_write_rows_pool(quantize_job *J, uint64_t i, const prune_layer_t *pl);
+
 static void quantize_job_write_pruned(quantize_job *J, uint64_t i,
                                       const prune_layer_t *pl) {
     gguf_tensor *t = &J->g.tensors[i];
@@ -4073,6 +4074,7 @@ static void quantize_job_write_pruned(quantize_job *J, uint64_t i,
         J->kept++;
         return;
     }
+    if (t->n_dims == 3 && quantize_job_write_rows_pool(J, i, pl)) return;
     size_t out_rs = ggml_row_size(J->out_type[i], row_len);
     const imatrix_entry *ie = imatrix_for_tensor(t, J->out_type[i]);
     const syn_scale_t *syn = (J->nvfp4_syn && J->nvfp4_syn[i] >= 0) ? &J->syn[J->nvfp4_syn[i]] : NULL;
@@ -4102,11 +4104,12 @@ static void quantize_job_write_pruned(quantize_job *J, uint64_t i,
 // the file is byte for byte the one-thread file.
 typedef struct {
     const gguf_tensor *t;
+    const prune_layer_t *prune;
     const float *fac;        // the per-expert factors folded into each row, or NULL
     const syn_scale_t *syn;  // synthesized NVFP4 scales, or NULL
     const imatrix_entry *ie;
     int out_type, n0;
-    size_t in_rs, out_rs, max_row;
+    size_t out_rs;
     uint64_t r0, per, mats;
     uint8_t *out;            // batch rows x out_rs
     unsigned char *weighted; // per batch row: an imatrix weight applied
@@ -4115,8 +4118,8 @@ typedef struct {
 
 static void wrow_rows(void *ctx, int i0, int i1) {
     wrow_job *j = ctx;
-    float *rowf = malloc(sizeof(float) * j->max_row);
-    uint8_t *rowq = malloc(ggml_row_size(T_F32, j->max_row) + 64);
+    float *rowf = malloc(sizeof(float) * (size_t)j->n0);
+    uint8_t *rowq = malloc(ggml_row_size(T_F32, j->n0) + 64);
     if (!rowf || !rowq) {
         atomic_store(&j->oom, 1);
         free(rowf); free(rowq);
@@ -4126,16 +4129,24 @@ static void wrow_rows(void *ctx, int i0, int i1) {
     fp_denormal_state fps = fp_denormals_disable();
     const gguf_tensor *t = j->t;
     for (int b = i0; b < i1; b++) {
-        uint64_t r = j->r0 + (uint64_t)b;
-        expert_row_dequant(t, j->fac, r, rowf);
+        uint64_t dst = j->r0 + (uint64_t)b;
+        uint64_t src = dst;
+        if (j->prune) {
+            uint64_t expert_rows = t->ne[1];
+            uint64_t expert = j->prune->ids[dst / expert_rows];
+            src = expert * expert_rows + dst % expert_rows;
+        }
+        expert_row_dequant(t, j->fac, src, rowf);
         if (j->syn && !j->fac && t->scale != 1.0f)
             for (int c = 0; c < j->n0; c++) rowf[c] *= t->scale;
         bool bad = false;
-        const float *w = j->ie ? imatrix_row(j->ie, (int64_t)t->ne[0], r, j->per, j->mats, &bad) : NULL;
+        // Importance weights address the original expert. Synthesized scales
+        // follow the kept experts in output order.
+        const float *w = j->ie ? imatrix_row(j->ie, (int64_t)t->ne[0], src, j->per, j->mats, &bad) : NULL;
         if (bad) { atomic_store(&j->bad, 1); break; }
         j->weighted[b] = w != NULL;
         if (j->syn) {
-            float f_nv = j->syn->vals[j->syn->n_scales > 1 ? (r / j->per) : 0];
+            float f_nv = j->syn->vals[j->syn->n_scales > 1 ? (dst / j->per) : 0];
             quantize_row_nvfp4_scaled(rowf, rowq, j->n0, f_nv);
         } else {
             quantize_row_any_w(j->out_type, rowf, rowq, j->n0, w);
@@ -4148,9 +4159,10 @@ static void wrow_rows(void *ctx, int i0, int i1) {
 
 // The plain rows of tensor i (no merge) on g_q_threads. False when it did not run (the caller then
 // writes them on one thread); a failure sets J->w.ok false and returns true.
-static bool quantize_job_write_rows_pool(quantize_job *J, uint64_t i, tpool *tp, size_t max_row) {
+static bool quantize_job_write_rows_pool(quantize_job *J, uint64_t i, const prune_layer_t *pl) {
+    tpool *tp = J->tp;
     gguf_tensor *t = &J->g.tensors[i];
-    uint64_t rows = t->ne[1] * t->ne[2] * t->ne[3];
+    uint64_t rows = pl ? t->ne[1] * (uint64_t)pl->n_ids : t->ne[1] * t->ne[2] * t->ne[3];
     size_t out_rs = ggml_row_size(J->out_type[i], t->ne[0]);
     if (!tp || rows < 2 || out_rs == 0) return false;
     // about 64 MiB of output a batch, and never fewer rows than would keep the pool busy
@@ -4159,16 +4171,21 @@ static bool quantize_job_write_rows_pool(quantize_job *J, uint64_t i, tpool *tp,
     if (batch < least) batch = least;
     if (batch > rows) batch = rows;
     if (batch > INT_MAX) batch = INT_MAX;
+    if (batch > SIZE_MAX / out_rs) return false;
     uint8_t *out = malloc((size_t)batch * out_rs);
     unsigned char *weighted = malloc((size_t)batch);
-    if (!out || !weighted) { free(out); free(weighted); return false; }
+    if (!out || !weighted) {
+        fprintf(stderr, "quantize: %s: batch buffer unavailable, writing rows serially\n", t->name);
+        free(out); free(weighted);
+        return false;
+    }
     uint64_t mats = t->n_dims > 2 && t->ne[2] > 1 ? t->ne[2] : 1;
     const syn_scale_t *syn = (J->nvfp4_syn && J->nvfp4_syn[i] >= 0) ? &J->syn[J->nvfp4_syn[i]] : NULL;
-    wrow_job job = { .t = t, .fac = J->fac ? J->fac[i] : NULL, .syn = syn,
+    wrow_job job = { .t = t, .prune = pl, .fac = J->fac ? J->fac[i] : NULL, .syn = syn,
                      .ie = imatrix_for_tensor(t, J->out_type[i]),
                      .out_type = J->out_type[i],
-                     .n0 = (int)t->ne[0], .in_rs = ggml_row_size(t->type, t->ne[0]), .out_rs = out_rs,
-                     .max_row = max_row, .per = mats > 1 ? t->ne[1] : rows, .mats = mats,
+                     .n0 = (int)t->ne[0], .out_rs = out_rs,
+                     .per = mats > 1 ? t->ne[1] : rows, .mats = mats,
                      .out = out, .weighted = weighted };
     for (uint64_t r0 = 0; J->w.ok && r0 < rows; r0 += batch) {
         uint64_t n = rows - r0 < batch ? rows - r0 : batch;
@@ -4230,7 +4247,7 @@ static void quantize_job_write_rows(quantize_job *J, uint64_t i, merge_set_t *ms
         J->w.ok = false;
         return;
     }
-    if (!mp && J->tp && quantize_job_write_rows_pool(J, i, J->tp, J->max_row)) return;
+    if (!mp && quantize_job_write_rows_pool(J, i, NULL)) return;
     int n0 = (int)t->ne[0];
     const imatrix_entry *ie = imatrix_for_tensor(t, J->out_type[i]);
     const syn_scale_t *syn = (J->nvfp4_syn && J->nvfp4_syn[i] >= 0) ? &J->syn[J->nvfp4_syn[i]] : NULL;
@@ -4283,8 +4300,7 @@ static void quantize_job_write_tensors(quantize_job *J, merge_set_t *ms) {
     J->rowf = malloc(sizeof(float) * max_row);
     J->rowq = malloc(ggml_row_size(T_F32, max_row) + 64);
     if (!J->rowf || !J->rowq) J->w.ok = false;
-    J->max_row = max_row ? max_row : 1;
-    // rows of a plain rewrite on the pool; a merge and a prune stay on this thread
+    // Rewrite rows on the pool. Rows with merge deltas stay on this thread.
     J->tp = g_q_threads > 1 ? tpool_create(g_q_threads) : NULL;
     // the survival measurement's second write of each adapted row
     if (ms) {

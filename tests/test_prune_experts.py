@@ -17,9 +17,11 @@ end to end (both halves of gate (b) already exercise this).
 Gate (c) (make test green + a dedicated target) is the Makefile's
 test-prune-experts target, not this file.
 """
+import hashlib
 import json
 import os
 import pathlib
+import re
 import struct
 import subprocess
 import sys
@@ -599,8 +601,10 @@ def _q4_file(path):
                          for n, d, t, o in ts)
     data = (end + 31) // 32 * 32
     tensors = {}
+    sizes = {0: (1, 4), 30: (1, 2), 8: (32, 34), 11: (256, 110), 12: (256, 144),
+             14: (256, 210), 18: (256, 98), 20: (32, 18)}
     for name, dims, typ, off in ts:
-        block, nbytes = {0: (1, 4), 30: (1, 2), 8: (32, 34), 12: (256, 144)}[typ]
+        block, nbytes = sizes[typ]
         size = math.prod(dims) // block * nbytes
         tensors[name] = (dims, raw[data + off:data + off + size], typ)
     return kv, raw[24:meta_end], tensors
@@ -628,6 +632,92 @@ def _compact_q4(tensors, plan):
             dims = [*dims[:-1], len(ids)]
         out[name] = (dims, data, typ)
     return out
+
+
+@pytest.fixture(scope="module")
+def qwen4_wide_prune_model(tmp_path_factory):
+    from test_qwen4_qsa import make
+    root = tmp_path_factory.mktemp("wide-qwen4-prune")
+    raw = make(root / "raw.gguf", QWEN4EXP_TEST_MTP="1", QWEN4EXP_TEST_EMBD="256",
+               QWEN4EXP_TEST_FF_EXP="256")
+    kv, meta, tensors = _q4_file(raw)
+    name = "blk.0.ffn_gate_exps.weight"
+    dims, data, typ = tensors[name]
+    zero = bytes(256 * 4)
+    extremes = struct.pack("<256f", *([-1.0, 1.0] * 128))
+    tensors[name] = (dims, zero + extremes + data[len(zero) + len(extremes):], typ)
+    parent = root / "wide.gguf"
+    _q4_write(parent, meta, len(kv), tensors)
+    return parent
+
+
+@pytest.mark.parametrize("uniform", [True, False], ids=["uniform", "varying"])
+@pytest.mark.parametrize("weighted", [False, True], ids=["plain", "imatrix"])
+def test_qwen4_pruned_quantize_thread_determinism(
+        runner_bin, qwen4_wide_prune_model, tmp_path, uniform, weighted):
+    from gguf_fixture import write_gguf
+
+    parent = qwen4_wide_prune_model
+    kv, meta, tensors = _q4_file(parent)
+    ids = {i: [0, 2, 4, 7] for i in range(5)}
+    if not uniform:
+        ids[1] = [1, 3, 5]
+        del ids[4]
+    prune = tmp_path / "prune.json"
+    _write_plan(prune, ids)
+    selected = _compact_q4(tensors, ids)
+    oracle = tmp_path / "compacted.gguf"
+    _q4_write(oracle, meta, len(kv), selected)
+
+    formats = [("iq3_xxs", 18), ("q3_k", 11), ("q4_k", 12), ("q6_k", 14),
+               ("iq4_nl", 20), ("q8_0", 8)]
+    banks = [name for name in tensors if name.endswith("_exps.weight")]
+    tensor_types = {name: formats[i % len(formats)] for i, name in enumerate(banks)}
+    plan = tmp_path / "types.json"
+    plan.write_text(json.dumps({"default": "keep", "rules": [
+        {"name": name, "type": quant} for name, (quant, _) in tensor_types.items()]}))
+    flags = ["--gpu", "off", "--type-plan", str(plan), "--type-plan-strict"]
+
+    imx_flags, oracle_imx_flags = [], []
+    if weighted:
+        entries, oracle_entries = [], []
+        for name in banks:
+            cols, _, experts = tensors[name][0]
+            kept = ids.get(int(name.split(".")[1]), range(experts))
+            weights = [struct.pack(f"<{cols}f", *[
+                0.0 if expert == 2 else 100.0 if (col + 7 * expert) % 29 < 6 else 1.0
+                for col in range(cols)]) for expert in range(experts)]
+            for dest, keep in ((entries, range(experts)), (oracle_entries, kept)):
+                dest.append((name + ".in_sum2", [cols, len(keep)], b"".join(weights[e] for e in keep)))
+                dest.append((name + ".counts", [1, len(keep)], struct.pack(f"<{len(keep)}f", *([1.0] * len(keep)))))
+        imx, oracle_imx = tmp_path / "imatrix.gguf", tmp_path / "compacted-imatrix.gguf"
+        write_gguf(imx, entries, [], announce=False)
+        write_gguf(oracle_imx, oracle_entries, [], announce=False)
+        imx_flags = ["--imatrix", str(imx)]
+        oracle_imx_flags = ["--imatrix", str(oracle_imx)]
+
+    digests = []
+    for threads in ("1", "4"):
+        out = tmp_path / f"pruned-t{threads}.gguf"
+        result = _prune(runner_bin, parent, out, prune, [*flags, *imx_flags, "-t", threads])
+        assert result.returncode == 0, result.stderr.decode()
+        if weighted:
+            assert re.search(rb"\b[1-9]\d* rows without calibration data", result.stderr)
+        digests.append(hashlib.sha256(out.read_bytes()).hexdigest())
+    assert digests[0] == digests[1]
+
+    # Quantize an independently compacted source with correspondingly
+    # compacted importance weights. This checks kept row order and weighting.
+    ref = tmp_path / "oracle.gguf"
+    result = subprocess.run([runner_bin, "-m", oracle, "--rewrite", ref, "-t", "1",
+                             *flags, *oracle_imx_flags], capture_output=True, timeout=60)
+    assert result.returncode == 0, result.stderr.decode()
+    _, _, actual = _q4_file(out)
+    assert actual == _q4_file(ref)[2]
+    for name in banks:
+        assert actual[name][0] == selected[name][0]
+        assert actual[name][2] == tensor_types[name][1]
+    assert actual["blk.0.ffn_gate_exps.weight"][1][:2] == b"\0\0"  # zero IQ3_XXS block scale
 
 
 def _q4_run(runner_bin, model, *args, allow=True, trace=None):
