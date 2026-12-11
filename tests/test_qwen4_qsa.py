@@ -382,3 +382,46 @@ def test_below_the_budget_the_heads_logits_do_not_move(runner_bin, tmp_path):
         assert rc == 0, err[-400:]
         dumps.append([ln for ln in d.read_text().splitlines() if int(ln.split()[2]) <= 11])
     assert dumps[0] and dumps[0] == dumps[1]
+
+
+def _cuda_visible(runner_bin, model):
+    p = subprocess.run([str(runner_bin), "--fit", str(model)],
+                       capture_output=True, text=True, cwd=ROOT)
+    return "gpu           NVIDIA" in p.stdout or "CUDA" in (p.stdout + p.stderr)
+
+
+@pytest.mark.parametrize("gpu_args", [("--gpu", "auto"), ("--gpu-layers", "2")],
+                         ids=["full-offload", "partial-split"])
+def test_cuda_fallback_pos0_restores_ple4_conv_history(runner_bin, tmp_path, gpu_args):
+    """R6.161.20: CUDA fallback at pos 0 (RUNNER_CUDA_INJECT_FAILURE=1) must restore host ple4_conv_hist."""
+    model = make(tmp_path / "q4ple.gguf", QWEN4EXP_TEST_TOPK="2048")
+    if not _cuda_visible(runner_bin, model):
+        pytest.skip("no CUDA GPU visible")
+    rc, cpu_s, err = run(runner_bin, model, "--score", "-p", TEXT, "--gpu", "off", "--kv", "f32", "-c", "256")
+    assert rc == 0, err[-400:]
+    cpu_sc = json.loads(cpu_s)
+    rc, fb1_s, err = run(runner_bin, model, "--score", "-p", TEXT, *gpu_args, "--kv", "f32", "-c", "256",
+                         RUNNER_CUDA_INJECT_FAILURE="1")
+    assert rc == 0 and "continuing on CPU" in err, err[-600:]
+    fb1_sc = json.loads(fb1_s)
+    assert fb1_sc["tokens"] == cpu_sc["tokens"]
+    assert fb1_sc["logprobs"] == cpu_sc["logprobs"], (
+        f"pos-0 fallback diverged: max |dlp|="
+        f"{max(abs(a - b) for a, b in zip(fb1_sc['logprobs'], cpu_sc['logprobs'])):.3e}"
+    )
+
+
+@pytest.mark.parametrize("gpu_args", [("--gpu", "auto"), ("--gpu-layers", "2")],
+                         ids=["full-offload", "partial-split"])
+def test_cuda_fallback_decode_restores_nonzero_ple4_conv_history(runner_bin, tmp_path, gpu_args):
+    """R6.161.20: CUDA fallback at first decode step (RUNNER_CUDA_INJECT_FAILURE=2, non-zero PLE4 history)."""
+    model = make(tmp_path / "q4ple2.gguf", QWEN4EXP_TEST_TOPK="2048")
+    if not _cuda_visible(runner_bin, model):
+        pytest.skip("no CUDA GPU visible")
+    gargs = ("-p", TEXT[:60], "-n", "8", "--temp", "0", "--kv", "f32", "-c", "256")
+    rc, cpu_g, err = run(runner_bin, model, *gargs, "--gpu", "off")
+    assert rc == 0, err[-400:]
+    rc, fb2_g, err = run(runner_bin, model, *gargs, *gpu_args, RUNNER_CUDA_INJECT_FAILURE="2")
+    assert rc == 0 and "continuing on CPU" in err, err[-600:]
+    assert fb2_g == cpu_g, f"decode-step fallback diverged:\n  fb2={fb2_g!r}\n  cpu={cpu_g!r}"
+
