@@ -94,6 +94,34 @@ int main(void) {
     ck(w->refs == 1, "a batch freed on the partial-create path gives its reference back");
     shared_release(w);
 
+    // Adapter generation is part of the graph's lifetime, even when the
+    // model's logical adapter ID stays the same. No driver or device needed.
+    w = upload();
+    if (!w) return 2;
+    w->refs = 2;
+    g[0].sw = g[1].sw = w;
+    m[0].gpu = &g[0]; m[1].gpu = &g[1];
+    m[0].lora_id = m[1].lora_id = 42;
+    b = batch_host_new(seqs, 2, &g[0]);
+    if (!b) return 2;
+    ck(batch_lora_unchanged(b, 0) && batch_lora_unchanged(b, 1),
+       "the original adapter bindings are valid");
+    lora_dev_release(&g[1]);
+    ck(batch_lora_unchanged(b, 0) && !batch_lora_unchanged(b, 1),
+       "a member's adapter release invalidates its enrollment");
+    lora_dev_release(&g[0]);
+    ck(!batch_lora_unchanged(b, 0),
+       "lead adapter release invalidates graphs even with unchanged adapter ID");
+    {
+        int idx[2] = { 0, 1 }, pos[2] = { 3, 3 };
+        int32_t tok[2] = { 1, 2 };
+        float *out[2] = { NULL, NULL };
+        ck(!batch_decode_cols_run(b, idx, tok, pos, 2, out),
+           "stale adapter binding declines before any driver call");
+    }
+    gpu_batch_free(b);
+    shared_release(w); shared_release(w);
+
     // 4. model_batch_create_declined carries an explicit reason (e.g. spec/MTP)
     {
         model_batch *db = model_batch_create_declined(seqs, 2, "speculative decoding (mtp) runs each stream alone");
@@ -164,7 +192,12 @@ int main(void) {
         int dummy_lora = 1;
         m[0].lora = (struct lora_w *)&dummy_lora;
         ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) && strstr(why, "LoRA") != NULL,
-           "LoRA decline names LoRA adapter");
+           "LoRA decline names missing device binding");
+        m[0].lora_borrowed = true;
+        ck(!batch_eligible(seqs, 2, &lead, why, sizeof why) &&
+           strstr(why, "borrowed LoRA") != NULL,
+           "borrowed LoRA decline names unsupported binding");
+        m[0].lora_borrowed = false;
         m[0].lora = NULL;
 
         m[0].n_expert = 4;

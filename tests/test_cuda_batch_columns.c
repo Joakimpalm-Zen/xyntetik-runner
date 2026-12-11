@@ -16,6 +16,7 @@
 #include "runner.h"
 #include "gate_gpu.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -71,12 +72,128 @@ static bool run(model_batch *mb, model_t *m, int w, int nv, float *cap, const fl
     return true;
 }
 
+// Hold the adapter on every projection to the same identity contract as the
+// base kernels. Compare actual decode steps, including the width-one shortcut,
+// rather than accepting a batch context that falls back at every step.
+static bool lora_walk(model_batch *mb, model_t *m, int w, int nv,
+                      float *cap, bool compare, bool batched) {
+    if (!prefill(m, nv)) return false;
+    int32_t tok[NS];
+    for (int i = 0; i < w; i++) tok[i] = (int32_t)(3 + i);
+    for (int s = 0; s < STEPS; s++) {
+        int idx[NS], pos[NS];
+        float *out[NS] = { NULL };
+        // Change membership order even when a graph of this width is warm.
+        for (int i = 0; i < w; i++) {
+            idx[i] = (i + s) % w;
+            pos[i] = PLEN[idx[i]] + s;
+        }
+        int32_t input[NS];
+        for (int i = 0; i < w; i++) input[i] = tok[idx[i]];
+        if (mb) {
+            if (!model_batch_decode(mb, idx, input, pos, w, out)) return false;
+            unsigned long long steps, seqs, solo;
+            model_batch_last_counts(mb, &steps, &seqs, &solo);
+            if (steps != (batched && w > 1 ? 1u : 0u) ||
+                seqs != (batched && w > 1 ? (unsigned long long)w : 0u) ||
+                solo != (batched && w > 1 ? 0u : (unsigned long long)w)) {
+                fprintf(stderr, "unexpected step counts at width %d: %llu/%llu/%llu\n",
+                        w, steps, seqs, solo);
+                return false;
+            }
+        } else {
+            for (int i = 0; i < w; i++)
+                out[i] = model_forward(&m[idx[i]], input[i], pos[i]);
+        }
+        for (int i = 0; i < w; i++) {
+            if (!out[i]) return false;
+            float *row = cap + ((size_t)s * NS + idx[i]) * nv;
+            if (compare && memcmp(row, out[i], sizeof(float) * (size_t)nv)) {
+                fprintf(stderr, "LoRA logits differ at width %d step %d slot %d\n",
+                        w, s, idx[i]);
+                return false;
+            }
+            if (!compare) memcpy(row, out[i], sizeof(float) * (size_t)nv);
+            int best = 0;
+            for (int j = 1; j < nv; j++)
+                if (out[i][j] > out[i][best]) best = j;
+            tok[idx[i]] = best;
+        }
+    }
+    return true;
+}
+
+static int lora_identity(const char *path, int ctx, const char *adapter, bool engage) {
+    static model_t m[NS];
+    model_t *seqs[NS];
+    for (int i = 0; i < NS; i++) {
+        model_params p = {0};
+        p.gpu_mode = GPU_AUTO;
+        p.n_ctx = ctx;
+        p.lora_path = adapter;
+        p.lora_scale = 1.25f;
+        if (!model_load(&m[i], path, &p) || !m[i].gpu || !m[i].lora) {
+            fprintf(stderr, "LoRA identity requires fully offloaded adapted slots\n");
+            return 1;
+        }
+        seqs[i] = &m[i];
+    }
+    int nv = m[0].n_vocab;
+    size_t row_bytes = sizeof(float) * (size_t)nv;
+    float *ref = malloc(row_bytes * STEPS * NS);
+    if (!ref) return 1;
+    model_batch *mb = model_batch_create(seqs, NS);
+    ck(mb && model_batch_engaged(mb) == engage, "expected LoRA batch admission");
+    if (!engage)
+        ck(mb && strstr(model_batch_decline_reason(mb), "disabled by RUNNER_BATCH_QWEN35=0"),
+           "adapted Qwen3.5 kill switch declines explicitly");
+    for (int w = 1; mb && !g_fail && w <= NS; w *= 2) {
+        ck(lora_walk(NULL, m, w, nv, ref, false, false), "adapted solo reference");
+        ck(lora_walk(mb, m, w, nv, ref, true, engage), "adapted decode exact logits and step counts");
+        fprintf(stderr, "LoRA width %d: %s\n", w, g_fail ? "FAIL" : "ok");
+    }
+    // A one-ULP scale change can share the prefix-cache adapter ID. The
+    // batch must compare effective scales exactly, not just that ID.
+    if (engage && !g_fail) {
+        ck(model_lora_load(&m[1], adapter, nextafterf(1.25f, 2.0f)), "reload with different scale");
+        model_batch *mixed = model_batch_create(seqs, NS);
+        ck(mixed && !model_batch_engaged(mixed) &&
+           strstr(model_batch_decline_reason(mixed), "LoRA"),
+           "different LoRA scales decline explicitly");
+        model_batch_free(mixed);
+        ck(lora_walk(NULL, m, 2, nv, ref, false, false), "mixed-scale solo reference");
+        ck(lora_walk(mb, m, 2, nv, ref, true, false), "changed member falls back exactly");
+        ck(model_lora_load(&m[1], adapter, 1.25f), "restore member adapter");
+    }
+    if (engage && !g_fail) {
+        // A captured graph names the original adapter device buffers. Even
+        // an identical rebind must not replay that old graph.
+        model_batch_free(mb);
+        mb = model_batch_create(seqs, NS);
+        ck(mb && model_batch_engaged(mb), "recreate batch");
+        ck(lora_walk(NULL, m, 2, nv, ref, false, false), "solo before lead rebind");
+        ck(lora_walk(mb, m, 2, nv, ref, true, true), "warm adapted batch");
+        ck(model_lora_load(&m[0], adapter, 1.25f), "rebind lead to identical adapter");
+        ck(lora_walk(mb, m, 2, nv, ref, true, false), "lead rebind does not replay stale graph");
+        // A fresh unadapted row must differ from the adapted reference.
+        model_lora_free(&m[0]);
+        ck(prefill(m, nv), "unadapted negative control prefill");
+        float *row = model_forward(&m[0], 3, PLEN[0]);
+        ck(row && memcmp(row, ref, row_bytes), "adapter changed the logits");
+    }
+    model_batch_free(mb);
+    free(ref);
+    for (int i = 0; i < NS; i++) model_free(&m[i]);
+    return g_fail;
+}
+
 #include "test_stdout.h"
 int main(int argc, char **argv) {
     test_stdout_by_line();
-    if (argc < 3) { fprintf(stderr, "usage: test-batch-columns-cuda FILE CTX\n"); return 2; }
+    if (argc < 3) { fprintf(stderr, "usage: test-batch-columns-cuda FILE CTX [ADAPTER [decline]]\n"); return 2; }
     const char *path = argv[1];
     int ctx = atoi(argv[2]);
+    if (argc >= 4) return lora_identity(path, ctx, argv[3], argc != 5 || strcmp(argv[4], "decline"));
     env_unset("RUNNER_TEST_BATCH_REVERSE");
     model_t m[NS];
     for (int i = 0; i < NS; i++) {
