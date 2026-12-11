@@ -16,7 +16,7 @@
 // as it always was.
 typedef enum {
     GT_ATTN_NORM, GT_HC_ATTN_NORM, GT_HC_FFN_NORM, GT_FFN_NORM,
-    GT_BQ, GT_BK, GT_BV, GT_BO, GT_QNORM, GT_KNORM, GT_MLA_KV_NORM, GT_MLA_KVB,
+    GT_BQ, GT_BK, GT_BV, GT_BO, GT_QNORM, GT_KNORM, GT_IDX_QNORM, GT_IDX_KNORM, GT_MLA_KV_NORM, GT_MLA_KVB,
     GT_POST_ATTN_NORM, GT_POST_FFN_NORM, GT_PLE_POST_NORM, GT_SINKS,
     GT_MOE_ROUTER_B, GT_MOE_GATE_B, GT_MOE_UP_B, GT_MOE_DOWN_B,
     GT_SSM_DT, GT_SSM_A, GT_SSM_NORM, GT_SSM_GNORM, GT_SSM_D, GT_SSM_CONV_B,
@@ -70,6 +70,10 @@ static inline const gpu_table_desc *gpu_table_rows(void) {
                "attn_output.bias"),
         [GT_QNORM] = GT_ROW(GT_QNORM, "attn_q_norm", "Q norm", GT_NEED_HOST, qnorm_w, "attn_q_norm.weight"),
         [GT_KNORM] = GT_ROW(GT_KNORM, "attn_k_norm", "K norm", GT_NEED_HOST, knorm_w, "attn_k_norm.weight"),
+        [GT_IDX_QNORM] = GT_ROW(GT_IDX_QNORM, "indexer.q_norm", "QSA index Q norm", GT_NEED_HOST, idx_qnorm,
+                "indexer.q_norm.weight"),
+        [GT_IDX_KNORM] = GT_ROW(GT_IDX_KNORM, "indexer.k_norm", "QSA index K norm", GT_NEED_HOST, idx_knorm,
+                "indexer.k_norm.weight"),
         [GT_MLA_KV_NORM] = GT_ROW(GT_MLA_KV_NORM, "attn_kv_a_norm", "latent norm", GT_NEED_HOST, kv_a_norm_w,
                "attn_kv_a_norm.weight"),
         [GT_MLA_KVB] = GT_ROW(GT_MLA_KVB, "attn_kv_b f32", "attn_kv_b f32", GT_NEED_HOST, mla_kvb,
@@ -121,7 +125,7 @@ static inline const gpu_table_desc *gpu_table_rows(void) {
 #define GT_MIXER_NAMES 2
 typedef struct { size_t field; const char *names[GT_MIXER_NAMES]; } gpu_mixer_desc;
 #define GT_MIXER(f, a, b) { offsetof(layer_t, f), { a, b } }
-#define GT_N_MIXER 22
+#define GT_N_MIXER 24
 
 static inline const gpu_mixer_desc *gpu_mixer_rows(void) {
     static const gpu_mixer_desc rows[] = {
@@ -143,6 +147,9 @@ static inline const gpu_mixer_desc *gpu_mixer_rows(void) {
         // and the latent pair; attn_q and attn_output ride wq and wo
         GT_MIXER(wq_a, "attn_q_a.weight", NULL), GT_MIXER(wkv_a, "attn_kv_a_mqa.weight", NULL),
         GT_MIXER(wkv_b, "attn_kv_b.weight", NULL),
+        // Qwen4 sparse-attention indexer projections (R22.13 PR 3d)
+        GT_MIXER(idx_wq, "indexer.q_proj.weight", NULL),
+        GT_MIXER(idx_wk, "indexer.k_proj.weight", NULL),
     };
     // cuda.c sizes its mixer list by GT_N_MIXER (LAYER_MIXER_MAX)
     _Static_assert(sizeof rows / sizeof rows[0] == GT_N_MIXER,

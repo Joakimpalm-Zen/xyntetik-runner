@@ -1037,8 +1037,13 @@ int model_kv_ring_resolve(int mode, const char **src) {
 // build, or "" (model_gpu_odd_head_why, the load's own rule).
 typedef struct { uint64_t *kv_dim; uint64_t n_head, head_dim_max, kv_dim_max; int trunk; bool v_shared;
                  unsigned kv_formats; uint64_t routed; int n_expert, n_expert_used;
-                 int ctx_cap, n_ctx_train, qsa_budget; bool qsa;
+                 int ctx_cap, n_ctx_train, qsa_budget, qsa_ratio; bool qsa;
                  bool moe_host_default, inference_gated, geometry_unchecked, device_admits; char head_why[200]; } fit_geom;
+
+static bool qwen4_dev_switch_on(void) {
+    const char *allow = getenv("RUNNER_ALLOW_UNVERIFIED_QWEN4");
+    return allow && strcmp(allow, "1") == 0;
+}
 
 // R3.44: the qwen35 family's Gated DeltaNet layers own no KV rows
 // (bind_meta_qwen35) unless RUNNER_KV_RECURRENT_ROWS=1 keeps the layout that
@@ -1151,6 +1156,7 @@ static bool fit_geometry(gguf_file *g, int n_layer, bool mtp, fit_geom *o,
     o->ctx_cap = pm.ctx_cap;
     o->qsa = pm.qsa;
     o->qsa_budget = pm.qsa_budget;
+    o->qsa_ratio = pm.qsa_ratio;
     o->n_ctx_train = pm.n_ctx_train;
     o->moe_host_default = model_moe_router_host_default(&pm);
     o->inference_gated = pm.qwen4_text_export;
@@ -1224,8 +1230,11 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, int gpu_mode, mode
                                 out->route_why, sizeof out->route_why);
     }
     out->n_ctx = n_ctx_want > 0 ? n_ctx_want : model_ctx_default(geo.n_ctx_train);
-    // the load's own rule (runtime_context): QSA runs past top_k on the CPU route only
-    bool fit_dev = geo.qsa && qsa_device_route_possible(gpu_mode, geo.device_admits);
+    // the load's own rule (runtime_context): QSA holds the context to top_k
+    // on a device route while unchecked; RUNNER_ALLOW_UNVERIFIED_QWEN4=1 lifts
+    // the hold on a backend with a QSA path for developer/G3 runs
+    bool fit_dev = geo.qsa && qsa_device_route_possible(gpu_mode, geo.device_admits) &&
+                   !(gpu_qsa_ok() && qwen4_dev_switch_on());
     int fit_cap = fit_dev ? geo.qsa_budget : geo.ctx_cap;
     int fit_qsa = !geo.qsa ? 0 : fit_dev ? -1 : 1;
     if (!model_ctx_admit(fit_cap, out->arch, n_ctx_want, &out->n_ctx,
@@ -1419,6 +1428,8 @@ static const char *const MGB_NAMES[MGB_COUNT] = {
     "moe_gath", "moe_dout", "moe_gidx", "moe_gw", "moe_hot_sel",
     "replay_tab", "replay_cnt", "moe_gpos", "moe_gsel", "moe_slots",
     "moe_lq", "moe_lsc", "moe_lflag", "moe_lsel0", "g_scr",
+    "qsa_kraw", "qsa_kgrp", "qsa_q", "qsa_k", "qsa_sc", "qsa_keep",
+    "qsa_cg", "qsa_cut", "qsa_gap", "qsa_masked", "qsa_fault",
     "batch_logits", "batch_pos", "batch_kcp", "batch_vcp",
 };
 
@@ -1508,6 +1519,19 @@ int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out) {
         }
     }
     ROW(MGB_POS_DEV, I * ((W + S->att_cols - 1) / S->att_cols));
+    if (S->qsa_dev_slots > 0) {
+        ROW(MGB_QSA_KRAW,   F * S->qsa_dev_slots * S->n_ctx * S->qsa_dim);
+        ROW(MGB_QSA_KGRP,   F * S->qsa_dev_slots * S->qsa_groups * S->qsa_dim);
+        ROW(MGB_QSA_Q,      F * W * S->qsa_heads * S->qsa_dim);
+        ROW(MGB_QSA_K,      F * W * S->qsa_dim);
+        ROW(MGB_QSA_SC,     F * S->att_cols * S->qsa_groups);
+        ROW(MGB_QSA_KEEP,   S->att_cols * S->qsa_groups);
+        ROW(MGB_QSA_CG,     I * S->att_cols);
+        ROW(MGB_QSA_CUT,    F * S->att_cols);
+        ROW(MGB_QSA_GAP,    F * S->att_cols);
+        ROW(MGB_QSA_MASKED, I * S->att_cols);
+        ROW(MGB_QSA_FAULT,  I * S->att_cols);
+    }
     // the recurrent state and scratch (cuda_alloc_recurrent)
     if (S->qwen35) {
         const uint64_t hist = S->q35_hist ? S->q35_hist : 1;
@@ -1699,7 +1723,7 @@ void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64
                           bool tc2, bool i8, bool q8x, bool kvg, bool twin, bool limb,
                           bool moe_hot, bool replay, uint64_t replay_cells,
                           uint64_t k_bytes, uint64_t v_bytes,
-                          uint64_t kvg_layers, uint64_t kvg_row,
+                          uint64_t dev_layers, uint64_t kvg_row,
                           model_gpu_inst_shape *S) {
     memset(S, 0, sizeof *S);
     S->mvb = MODEL_GPU_MVB;
@@ -1736,9 +1760,9 @@ void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64
     S->k_bytes = k_bytes;
     S->v_shared = model_kv_v_shared(m);
     S->v_bytes = S->v_shared ? 0 : v_bytes;
-    if (kvg && kvg_layers >= 1) {
+    if (kvg && dev_layers >= 1) {
         S->kvg = true;
-        S->kvg_layers = kvg_layers;
+        S->kvg_layers = dev_layers;
         S->kvg_row = kvg_row;
     }
     S->n_embd_ple = m->n_embd_ple > 0 ? (uint64_t)m->n_embd_ple : 0;
@@ -1822,6 +1846,20 @@ void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64
         S->twin = twin;
         S->limb = limb;
     }
+    if (m->qsa && m->qsa_ratio > 0 && m->qwen4_index_dim > 0 &&
+        n_ctx >= (uint64_t)(m->qsa_budget + m->qsa_ratio)) {
+        int lim = (int)dev_layers;
+        if (lim > m->n_layer) lim = m->n_layer;
+        int ns_dev = 0;
+        for (int l = 0; l < lim; l++)
+            if (m->layers && m->layers[l].idx_wq) ns_dev++;
+        if (ns_dev > 0) {
+            S->qsa_dev_slots = (uint64_t)ns_dev;
+            S->qsa_dim       = (uint64_t)m->qwen4_index_dim;
+            S->qsa_heads     = (uint64_t)m->qwen4_index_heads;
+            S->qsa_groups    = n_ctx / (uint64_t)m->qsa_ratio + 1ull;
+        }
+    }
 }
 
 void model_gpu_shape_print(const char *tag, const model_gpu_inst_shape *S) {
@@ -1832,7 +1870,7 @@ void model_gpu_shape_print(const char *tag, const model_gpu_inst_shape *S) {
             "nh=%llu ctx=%llu vocab=%llu lrows=%llu batch=%llu kb=%llu vb=%llu vsh=%d "
             "kvg=%d/%llu/%llu ple=%llu mtp=%d/%llu/%d/%llu hc=%d/%llu/%llu mla=%d/%llu "
             "mg=%d/%llu q8x=%d/%llu sh=%d/%llu tc2=%d/%llu/%d q35=%d/%llu/%llu mb=%d/%llu/%llu "
-            "ag=%d ne=%llu/%llu hot=%d rep=%d/%llu tw=%d lb=%d raw=%llu allow=%llu)\n",
+            "ag=%d ne=%llu/%llu hot=%d rep=%d/%llu tw=%d lb=%d qsa=%llu/%llu/%llu/%llu raw=%llu allow=%llu)\n",
             tag,
             (unsigned long long)S->win, (unsigned long long)S->n_layer,
             (unsigned long long)S->n_embd, (unsigned long long)S->xdim,
@@ -1856,6 +1894,8 @@ void model_gpu_shape_print(const char *tag, const model_gpu_inst_shape *S) {
             (int)S->attn_gate, (unsigned long long)S->n_expert, (unsigned long long)S->moe_used,
             (int)S->moe_hot, (int)S->replay, (unsigned long long)S->replay_cells,
             (int)S->twin, (int)S->limb,
+            (unsigned long long)S->qsa_dev_slots, (unsigned long long)S->qsa_dim,
+            (unsigned long long)S->qsa_heads, (unsigned long long)S->qsa_groups,
             (unsigned long long)raw, (unsigned long long)allow);
 }
 
@@ -3532,8 +3572,7 @@ static bool qwen4_execution_allowed(const model_t *m, const model_params *p) {
     if (!m->qwen4_text_export) return true;
     const bool checked = qwen4_checked_geometry(m) != NULL;
     if (checked && !qsa_device_route_for(m, p->gpu_mode)) return true;
-    const char *allow = getenv("RUNNER_ALLOW_UNVERIFIED_QWEN4");
-    if (allow && strcmp(allow, "1") == 0) return true;
+    if (qwen4_dev_switch_on()) return true;
     if (!checked)
         fprintf(stderr, "error: Qwen4 text export: this file's geometry is not one checked "
                 "against the publisher's reference (checked: %s); "
@@ -7822,8 +7861,10 @@ static bool runtime_context(model_t *m, const model_params *p) {
     if (n_ctx <= 0) n_ctx = model_ctx_default(m->n_ctx_train);
     char why[256];
     int chosen = n_ctx;
-    // QSA has no device path yet: with a GPU route possible, top_k holds
-    bool dev = m->qsa && qsa_device_route_for(m, p->gpu_mode);
+    // QSA holds the context to top_k on a device route while unchecked;
+    // RUNNER_ALLOW_UNVERIFIED_QWEN4=1 lifts the hold on a backend with a QSA path
+    bool dev = m->qsa && qsa_device_route_for(m, p->gpu_mode) &&
+               !(gpu_qsa_ok() && qwen4_dev_switch_on());
     m->qsa_device_held = dev;   // model_alloc_runtime decides again if the device then does not start
     int cap = dev ? m->qsa_budget : m->ctx_cap;
     int qsa_cpu = !m->qsa ? 0 : dev ? -1 : 1;
@@ -18352,60 +18393,35 @@ static void qsa_select_rows(void *ctx, int b0, int b1) {
     }
 }
 
-// The indexer on a layer that carries one, after attn_rope_store and before
-// attn_rows: the rows' index queries and raw keys, the keys of the groups this
-// batch completes, then every row's selection (attn_row_job reads it). The
-// replay and the trace follow in row order.
-NUM_STAGE void attn_qsa(model_t *m, const fwd_layer *c) {
-    const layer_t *ly = c->ly;
-    const int l = c->l, n = c->n, pos = c->pos;
+bool model_qsa_replay_on(void) { return qsa_replay_on(); }
+bool model_qsa_trace_on(void) { return qsa_trace_on(); }
+void model_qsa_trace_key(int l, int g, const float *k, int D) { qsa_trace_key(l, g, k, D); }
+
+void model_qsa_replay_and_trace(const model_t *m, int l, int pos, int n,
+                                bool live, int keep_stride, int sc_stride,
+                                const uint8_t *masked, uint8_t *keep_base,
+                                const float *sc_base, const float *gap,
+                                const float *cut_in, const float *q_base,
+                                bool *any_imposed) {
     const int R = m->qsa_ratio, gb = m->qsa_budget / R;
-    const bool live = m->qsa_kraw != NULL, trace = qsa_trace_on();
-    if (!live && !trace) return;
-    if (live) {
-        const int H = m->qwen4_index_heads, D = m->qwen4_index_dim, G = m->qsa_groups;
-        const int slot = m->qsa_slot[l];
-        mv_part pr[2] = {
-            { m->qsa_q, H * D, ly->idx_wq, H * D, NULL },
-            { m->qsa_k, D, ly->idx_wk, D, NULL },
-        };
-        matvec_b_parts(m->tp, pr, 2, m->xb, c->xdim, c->n_embd, n);
-        float *kraw = m->qsa_kraw + (size_t)slot * (size_t)m->n_ctx * (size_t)D;
-        float *kgrp = m->qsa_kgrp + (size_t)slot * (size_t)G * (size_t)D;
-        for (int b = 0; b < n; b++) {
-            int p = pos + b;
-            float *q = m->qsa_q + (size_t)b * (size_t)(H * D);
-            qk_norm(q, ly->idx_qnorm, H, D, m->rms_eps);
-            for (int h = 0; h < H; h++) rope_head(m, q + (size_t)h * (size_t)D, l, p);
-            memcpy(kraw + (size_t)p * (size_t)D, m->qsa_k + (size_t)b * (size_t)D,
-                   sizeof(float) * (size_t)D);
-            if ((p + 1) % R) continue;
-            // p completes group g: its key, from the raw keys of its R positions
-            int g = p / R;
-            float *kg = kgrp + (size_t)g * (size_t)D;
-            const float *r0 = kraw + (size_t)g * (size_t)R * (size_t)D;
-            for (int i = 0; i < D; i++) {
-                float sum = r0[i];
-                for (int r = 1; r < R; r++) sum += r0[(size_t)r * (size_t)D + i];
-                kg[i] = sum / (float)R;
-            }
-            rmsnorm(kg, kg, ly->idx_knorm, D, m->rms_eps);
-            rope_head(m, kg, l, g * R);
-            if (trace) qsa_trace_key(l, g, kg, D);
-        }
-        qsa_job qj = { m, c, slot };
-        tpool_run(m->tp, qsa_select_rows, &qj, n);
-    }
     // the replay pins the trunk's layers to a reference's traces; the publisher ships no MTP forward, so there is
     // no reference for the head's block, and its selection is always its own (R22.15)
     const bool replay = live && l < m->n_layer && qsa_replay_on();
+    const bool trace = qsa_trace_on();
+    if (any_imposed) *any_imposed = false;
     if (!replay && !trace) return;
     int32_t *ids = malloc(sizeof(int32_t) * (size_t)gb);
-    if (!ids) { fprintf(stderr, "error: out of memory in the QSA trace\n"); exit(1); }
+    float *work = keep_stride > 0 ? malloc(sizeof(float) * (size_t)keep_stride) : NULL;
+    if (!ids || (keep_stride > 0 && !work)) {
+        fprintf(stderr, "error: out of memory in the QSA trace\n");
+        exit(1);
+    }
+    const size_t qdim = (size_t)m->qwen4_index_heads * (size_t)m->qwen4_index_dim;
     for (int b = 0; b < n; b++) {
         int p = pos + b, cg = (p + 1) / R;
-        bool sparse = live && m->qsa_masked[b];
-        uint8_t *keep = sparse ? m->qsa_keep + (size_t)b * (size_t)m->qsa_groups : NULL;
+        bool sparse = live && masked && masked[b];
+        uint8_t *keep = sparse ? keep_base + (size_t)b * (size_t)keep_stride : NULL;
+        const float *sc = sparse && sc_base ? sc_base + (size_t)b * (size_t)sc_stride : NULL;
         if (sparse && replay) {
             if (qsa_replay_row(l, p, gb, ids)) {
                 int same = 0;
@@ -18419,12 +18435,10 @@ NUM_STAGE void attn_qsa(model_t *m, const fwd_layer *c) {
                     same += keep[ids[k]];
                 }
                 FILE *df = same != gb ? replay_diffs_file() : NULL;
-                if (df) {
+                if (df && sc) {
                     // Before the pin: this run's own choice against the
                     // recorded one, with its own scores at the cut
-                    const float *sc = m->qsa_score + (size_t)b * 2 * (size_t)m->qsa_groups;
-                    uint8_t *imp = (uint8_t *)(m->qsa_score + (size_t)b * 2 * (size_t)m->qsa_groups +
-                                               (size_t)m->qsa_groups);   // the row's free half
+                    uint8_t *imp = (uint8_t *)work;
                     memset(imp, 0, (size_t)cg);
                     for (int k = 0; k < gb; k++) imp[ids[k]] = 1;
                     float last = FLT_MAX;
@@ -18443,7 +18457,7 @@ NUM_STAGE void attn_qsa(model_t *m, const fwd_layer *c) {
                         if (keep[g] != imp[g])
                             fprintf(df, "%s\"%d\":%s", w++ ? "," : "", g, json_numg(nb, 9, sc[g]));
                     fprintf(df, "},\"own_last_kept\":%s,", json_numg(nb, 9, last));
-                    fprintf(df, "\"own_gap\":%s}\n", json_numg(nb, 9, m->qsa_gap[b]));
+                    fprintf(df, "\"own_gap\":%s}\n", json_numg(nb, 9, gap ? gap[b] : 0.0f));
                     fflush(df);
                     pthread_mutex_unlock(&g_diffs_mu);
                 }
@@ -18456,6 +18470,7 @@ NUM_STAGE void attn_qsa(model_t *m, const fwd_layer *c) {
                     }
                     keep[ids[k]] = 1;
                 }
+                if (any_imposed) *any_imposed = true;
                 if (l < QSA_LAYERS_MAX) {
                     g_qsa_replay.imposed[l]++;
                     if (same != gb) {
@@ -18472,16 +18487,68 @@ NUM_STAGE void attn_qsa(model_t *m, const fwd_layer *c) {
             if (sparse) { for (int g = 0; g < cg; g++) if (keep[g]) ids[k++] = g; }
             else        { for (int g = 0; g < cg && k < gb; g++) ids[k++] = g; }
             for (; k < gb; k++) ids[k] = -1;
-            // this run's own cut, from its own scores (a replay may have imposed another keep set); the row's
-            // scratch half of the score buffer is free once its selection is made
-            float *sc = sparse ? m->qsa_score + (size_t)b * 2 * (size_t)m->qsa_groups : NULL;
-            float cut = sparse ? qsa_cut(sc, cg, gb, sc + m->qsa_groups) : 0.0f;
-            qsa_trace_row(l, p, gb, ids, sparse ? m->qsa_gap[b] : 0.0f, cut, sparse,
-                          live ? m->qsa_q + (size_t)b * (size_t)(m->qwen4_index_heads * m->qwen4_index_dim) : NULL,
+            // this run's own cut, from its own scores (a replay may have imposed another keep set)
+            float cut = !sparse ? 0.0f
+                      : cut_in ? cut_in[b]
+                      : qsa_cut(sc, cg, gb, work);
+            qsa_trace_row(l, p, gb, ids, sparse && gap ? gap[b] : 0.0f, cut, sparse,
+                          live && q_base ? q_base + (size_t)b * qdim : NULL,
                           m->qwen4_index_heads * m->qwen4_index_dim);
         }
     }
+    free(work);
     free(ids);
+}
+
+// The indexer on a layer that carries one, after attn_rope_store and before
+// attn_rows: the rows' index queries and raw keys, the keys of the groups this
+// batch completes, then every row's selection (attn_row_job reads it). The
+// replay and the trace follow in row order.
+NUM_STAGE void attn_qsa(model_t *m, const fwd_layer *c) {
+    const layer_t *ly = c->ly;
+    const int l = c->l, n = c->n, pos = c->pos;
+    const int R = m->qsa_ratio;
+    const bool live = m->qsa_kraw != NULL, trace = qsa_trace_on();
+    if (!live && !trace) return;
+    if (live) {
+        const int H = m->qwen4_index_heads, D = m->qwen4_index_dim, G = m->qsa_groups;
+        const int slot = m->qsa_slot[l];
+        mv_part pr[2] = {
+            { m->qsa_q, H * D, ly->idx_wq, H * D, NULL },
+            { m->qsa_k, D, ly->idx_wk, D, NULL },
+        };
+        matvec_b_parts(m->tp, pr, 2, m->xb, c->xdim, c->n_embd, n);
+        float *kraw = m->qsa_kraw + (size_t)slot * (size_t)m->n_ctx * (size_t)D;
+        float *kgrp = m->qsa_kgrp + (size_t)slot * (size_t)G * (size_t)D;
+        const int rd = model_qsa_rope_dim(m, l);
+        for (int b = 0; b < n; b++) {
+            int p = pos + b;
+            float *q = m->qsa_q + (size_t)b * (size_t)(H * D);
+            qk_norm(q, ly->idx_qnorm, H, D, m->rms_eps);
+            if (rd > 0)
+                for (int h = 0; h < H; h++) rope_head(m, q + (size_t)h * (size_t)D, l, p);
+            memcpy(kraw + (size_t)p * (size_t)D, m->qsa_k + (size_t)b * (size_t)D,
+                   sizeof(float) * (size_t)D);
+            if ((p + 1) % R) continue;
+            // p completes group g: its key, from the raw keys of its R positions
+            int g = p / R;
+            float *kg = kgrp + (size_t)g * (size_t)D;
+            const float *r0 = kraw + (size_t)g * (size_t)R * (size_t)D;
+            for (int i = 0; i < D; i++) {
+                float sum = r0[i];
+                for (int r = 1; r < R; r++) sum += r0[(size_t)r * (size_t)D + i];
+                kg[i] = sum / (float)R;
+            }
+            rmsnorm(kg, kg, ly->idx_knorm, D, m->rms_eps);
+            if (rd > 0) rope_head(m, kg, l, g * R);
+            if (trace) qsa_trace_key(l, g, kg, D);
+        }
+        qsa_job qj = { m, c, slot };
+        tpool_run(m->tp, qsa_select_rows, &qj, n);
+    }
+    model_qsa_replay_and_trace(m, l, pos, n, live, m->qsa_groups, 2 * m->qsa_groups,
+                               m->qsa_masked, m->qsa_keep, m->qsa_score, m->qsa_gap,
+                               NULL, m->qsa_q, NULL);
 }
 
 // R3.27: a batch's attention in ONE pool pass, one item a head.

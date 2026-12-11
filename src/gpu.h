@@ -112,6 +112,9 @@ bool   gpu_moe_route_caps(int *max_experts, int *max_used);
 // all; where it does not, the whole model, adapters included, runs on the
 // CPU (--adapt-info reports no device kernels for it).
 bool   gpu_qwen35_ok(void);
+// R22.13: whether this backend runs Qwen4 sparse attention (the indexer and
+// masked attention) on the device past top_k.
+bool   gpu_qsa_ok(void);
 // True when gpu_init would reuse device weights already uploaded for this file
 // and configuration (CUDA's shared-weight registry); false elsewhere.
 bool   gpu_shared_weights_resident(const model_t *m);

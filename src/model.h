@@ -954,6 +954,15 @@ static inline bool model_layer_ropes(const model_t *m, int l) {
     return !(m->no_rope_layer_step > 0 &&
              (l + 1) % m->no_rope_layer_step == 0);
 }
+// R22.13 PR 3d: rotary width for Qwen4's sparse-attention indexer on layer l.
+// Matches transformers 5.27.0 modeling_qwen4.py: Qwen4TextQSAIndexer.forward
+// (lines 313, 327-329) applies apply_rotary_pos_emb to both index Q and group K
+// using the same position_embeddings that Qwen4TextAttention.forward (429-441)
+// applies to attention Q/K. Both CPU (attn_qsa) and CUDA (tile_qsa_prep) read
+// this one helper so they always agree on whether and how many dims to rotate.
+static inline int model_qsa_rope_dim(const model_t *m, int l) {
+    return model_layer_ropes(m, l) ? model_rope_dim(m, l) : 0;
+}
 // The per-token Q scale of the attention temperature, from llama.cpp's
 // llm_graph_input_attn_temp::set_input. Returns 1 when the knob is off.
 static inline float model_attn_temp(const model_t *m, int pos) {
@@ -1743,10 +1752,22 @@ bool   model_forward_errored(const model_t *m);
 bool model_has_recurrent(const model_t *m);
 // R4.48.57: whether --resume could load this model's session image (model.c); ENGINE_STATE_UNRESUMABLE says why not
 bool model_state_resumable(const model_t *m);
-// R22.11: whether the CPU route keeps a sparse-attention index (QSA) beside
+// R22.11: whether the route keeps a sparse-attention index (QSA) beside
 // the KV rows. Session images and the prefix cache copy KV rows only, so
 // both refuse such a model rather than restore rows without their index.
 bool model_qsa_state_live(const model_t *m);
+// R22.13 PR 3d: shared QSA replay and trace helpers used by both the CPU and
+// CUDA attention paths so RUNNER_QSA_REPLAY, RUNNER_REPLAY_DIFFS and
+// RUNNER_QSA_TRACE keep one implementation and one counter set.
+bool model_qsa_replay_on(void);
+bool model_qsa_trace_on(void);
+void model_qsa_trace_key(int l, int g, const float *k, int D);
+void model_qsa_replay_and_trace(const model_t *m, int l, int pos, int n,
+                                bool live, int keep_stride, int sc_stride,
+                                const uint8_t *masked, uint8_t *keep,
+                                const float *sc, const float *gap,
+                                const float *cut, const float *q,
+                                bool *any_imposed);
 // R4.48.41: how many of a model's expert stacks run on the host, and in *total how many it has, as its backend counts
 // them. -1 when the backend does not count them; the caller's generic rule (m->gpu) then applies.
 int model_experts_on_host(const model_t *m, int *total);
@@ -1983,6 +2004,8 @@ typedef enum {
     MGB_MOE_GATH, MGB_MOE_DOUT, MGB_MOE_GIDX, MGB_MOE_GW, MGB_MOE_HOT_SEL,
     MGB_REPLAY_TAB, MGB_REPLAY_CNT, MGB_MOE_GPOS, MGB_MOE_GSEL, MGB_MOE_SLOTS,
     MGB_MOE_LQ, MGB_MOE_LSC, MGB_MOE_LFLAG, MGB_MOE_LSEL0, MGB_G_SCR,
+    MGB_QSA_KRAW, MGB_QSA_KGRP, MGB_QSA_Q, MGB_QSA_K, MGB_QSA_SC, MGB_QSA_KEEP,
+    MGB_QSA_CG, MGB_QSA_CUT, MGB_QSA_GAP, MGB_QSA_MASKED, MGB_QSA_FAULT,
     // the gate batch (gpu_batch_create), once per batch of slots
     MGB_BATCH_LOGITS, MGB_BATCH_POS, MGB_BATCH_KCP, MGB_BATCH_VCP,
     MGB_COUNT
@@ -2018,6 +2041,8 @@ typedef struct {
     // sparse MoE: experts, picks a token (clamped), and the routes taken
     uint64_t n_expert, moe_used; bool moe_hot, replay; uint64_t replay_cells;
     bool twin, limb;
+    // Qwen4 sparse attention (QSA): offloaded QSA layers, indexer geometry, and group count
+    uint64_t qsa_dev_slots, qsa_dim, qsa_heads, qsa_groups;
 } model_gpu_inst_shape;
 // The rows, in allocation order, into out[MGB_COUNT]; returns how many.
 int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out);
@@ -2046,7 +2071,7 @@ void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64
                           bool tc2, bool i8, bool q8x, bool kvg, bool twin, bool limb,
                           bool moe_hot, bool replay, uint64_t replay_cells,
                           uint64_t k_bytes, uint64_t v_bytes,
-                          uint64_t kvg_layers, uint64_t kvg_row,
+                          uint64_t dev_layers, uint64_t kvg_row,
                           model_gpu_inst_shape *S);
 void model_gpu_shape_print(const char *tag, const model_gpu_inst_shape *S);
 // Table-driven prompt window: widest multiple of GPU_WINDOW_MIN up to
