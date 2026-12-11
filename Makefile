@@ -5330,9 +5330,9 @@ FIT_FIXTURE_TARGETS = attn-split-g4h.gguf attn-split-hd32.gguf attn-split-hd48.g
 test-python: test-python-deps runner runner-turn-guard $(TMPL_CONF_RENDER) $(DIFFTOK) $(TEST_TC_TOL) $(TEST_QSA_SCORE) $(TEST_GPU_ID) $(TEST_LORA_GRAD) $(RUNNER_NO_MANIFEST) \
              $(ROOT_PYTEST_FIXTURES) $(FIT_FIXTURE_TARGETS) $(ATTN_SPLIT_MOE_SIBLINGS) $(TEST_LOAD_OOM_MOE_SIBLINGS)
 	@[ -f test-moe-fixture.moe4.gguf ] || $(PYTHON) scripts/make-test-moe.py test-moe-fixture > /dev/null
-	PYTHONPATH=python/src $(PYTHON) -m pytest -rs --junitxml=.build/ci/client-python.xml python/tests/
+	RUNNER_RELEASE_GATE_SUITE=python PYTHONPATH=python/src $(PYTHON) -m pytest -rs --junitxml=.build/ci/client-python.xml python/tests/
 	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/client-python.xml
-	RUNNER_REQUIRE_TURN_GUARD=1 $(ROOT_PYTEST_ENV) $(PYTHON) scripts/ci-run.py --timeout $(ROOT_PYTEST_TIMEOUT) root-pytest -- $(PYTHON) -m pytest $(PYTEST_XDIST) $(ROOT_PYTEST_ARGS) --durations=25 -ra --junitxml=.build/ci/root.xml -q $(ROOT_PYTEST_TESTS)
+	RUNNER_RELEASE_GATE_SUITE=root RUNNER_REQUIRE_TURN_GUARD=1 $(ROOT_PYTEST_ENV) $(PYTHON) scripts/ci-run.py --timeout $(ROOT_PYTEST_TIMEOUT) root-pytest -- $(PYTHON) -m pytest $(PYTEST_XDIST) $(ROOT_PYTEST_ARGS) --durations=25 -ra --junitxml=.build/ci/root.xml -q $(ROOT_PYTEST_TESTS)
 	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/root.xml
 
 # The python half again, against the ASan+UBSan build (R6.68.21): `make

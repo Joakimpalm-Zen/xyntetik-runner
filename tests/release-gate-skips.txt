@@ -3,6 +3,8 @@
 # then reviewed by group. Environment gaps (a tool, package, build or fixture the release host lacks) are not listed:
 # the gate fails on them until the host provides them.
 
+pytest | linux:cuda, win32:cuda | python/tests/test_client.py::StartupLeaseTests::test_start_time_identity_is_not_rendered_for_the_caller | this identity does not come from ps on this platform | platform: macOS reads process start times from ps; Linux uses /proc/self/stat and Windows uses Win32
+pytest | win32:cuda | python/tests/test_client.py::StartupLeaseTests::test_zombie_owner_does_not_keep_the_lease | POSIX zombie-state regression | platform: POSIX zombie processes; Windows has none
 pytest | linux:cuda, win32:cuda | tests/test_metal_twin_refuse.py::test_a_refused_twin_serves_the_base_kernels_bits | the load-time twin admission is Metal's | platform: the load-time twin admission is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_attn_knobs.py::test_metal_matches_cpu_on_attn_knobs[[]k_nope] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_attn_knobs.py::test_metal_matches_cpu_on_attn_knobs[[]k_half] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA

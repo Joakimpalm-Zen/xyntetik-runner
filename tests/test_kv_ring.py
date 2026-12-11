@@ -170,7 +170,7 @@ def test_ring_gpu_contract_matches_the_backend(runner_bin, swa_model,
 
     assert engaged and not refused, err
     if backend not in ("cuda", "metal"):
-        return
+        pytest.skip("no GPU backend: device ring parity requires CUDA or Metal")
 
     # Absolute anchor: the shipped flat allocation is the reference, and the
     # long prompt wraps this fixture's ring many times. The device path must

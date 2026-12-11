@@ -124,13 +124,23 @@ def parse(text, source="tests/release-gate-skips.txt"):
         # a C skip on every release platform is a design entry for one file or case, and it names the
         # file or command that does run the arm (`test-<name> ... run`), or the arm may run nowhere
         everywhere = all(any(w == rp or w == rp.partition(":")[0] for w in places) for rp in RELEASE_PLATFORMS)
-        if kind == "c" and everywhere and not (re.search(r"\btest-[\w.*-]+", reason.split(";", 1)[-1])
-                                               and re.search(r"\bruns?\b", reason)):
+        if kind == "c" and everywhere and not _c_reason_has_runner(reason):
             raise AllowlistError(f"{source}:{n}: a C entry on every release platform names where its arm runs "
                                  f"(the test-<name> file or command that runs it), after the reason's `;`")
         entries.append({"kind": kind, "where": places, "subject": subject, "text": text, "reason": reason,
                         "line": n})
     return entries
+
+
+def _c_reason_refs(reason):
+    """The `test-<name>` references named after `;` in a C entry's reason."""
+    if ";" not in reason:
+        return []
+    return re.findall(r"\btest-[\w.*-]+", reason.split(";", 1)[-1])
+
+
+def _c_reason_has_runner(reason):
+    return bool(_c_reason_refs(reason) and re.search(r"\bruns?\b", reason))
 
 
 def load(path=ALLOWLIST):
@@ -218,27 +228,218 @@ def match(entries, subject, text):
     return None
 
 
+def _unescape_fnmatch(pattern):
+    """Undo the allowlist's `[[]` escape for literal `[` in parametrized nodeids."""
+    return pattern.replace("[[]", "[")
+
+
+def _pytest_covers(pattern, target):
+    """True when an allowlist pytest subject `pattern` covers `target`, via exact match,
+    fnmatch wildcard (`tests/x.py::*`), or module/class hierarchy (`tests/x.py` covering
+    `tests/x.py::test_y` or `tests/x.py::Cls::test_m`)."""
+    if pattern == target:
+        return True
+    lit = _unescape_fnmatch(target)
+    if fnmatch.fnmatchcase(lit, pattern):
+        return True
+    parts = lit.split("::")
+    for k in range(1, len(parts)):
+        prefix = "::".join(parts[:k])
+        if fnmatch.fnmatchcase(prefix, pattern):
+            return True
+    return False
+
+
+def _c_covers(pattern, target):
+    return pattern == target or fnmatch.fnmatchcase(_unescape_fnmatch(target), pattern)
+
+
+def _entry_release_platforms(entry):
+    out = set()
+    for rp in RELEASE_PLATFORMS:
+        o, _, d = rp.partition(":")
+        if applies(entry, o, d):
+            out.add(rp)
+    return out
+
+
 def skipped_everywhere(entries):
-    """pytest subjects the list skips on every release platform: (subject,
-    text, [lines]). Entries are joined by their exact subject; a subject that
-    no release platform runs is not a test."""
-    by = {}
-    for e in entries:
-        if e["kind"] != "pytest":
+    """pytest subjects the list skips on every release platform: (subject, [lines]).
+    Joins entries by coverage (exact match, fnmatch wildcard, and module/class hierarchy),
+    so a wildcard or module skip on two platforms plus a narrower skip on the third is
+    caught."""
+    py_entries = [e for e in entries if e["kind"] == "pytest"]
+    seen = set()
+    out = []
+    for e in py_entries:
+        plats = set()
+        lines = []
+        for other in py_entries:
+            if _pytest_covers(other["subject"], e["subject"]):
+                other_plats = _entry_release_platforms(other)
+                if other_plats:
+                    plats |= other_plats
+                    lines.append(other["line"])
+        if plats == set(RELEASE_PLATFORMS):
+            key = (e["subject"], tuple(sorted(set(lines))))
+            if key not in seen:
+                seen.add(key)
+                out.append((e["subject"], list(key[1])))
+    return out
+
+
+def bad_deselections(entries):
+    """Deselection entries whose `runs on OS:device` release platform also skips the test."""
+    py_entries = [e for e in entries if e["kind"] == "pytest"]
+    problems = []
+    for e in py_entries:
+        if e["text"] != DESELECTED:
             continue
-        cover = by.setdefault(e["subject"], {"plats": set(), "lines": []})
-        cover["lines"].append(e["line"])
-        for rp in RELEASE_PLATFORMS:
-            o, _, d = rp.partition(":")
-            if applies(e, o, d):
-                cover["plats"].add(rp)
-    return [(s, v["lines"]) for s, v in by.items() if v["plats"] == set(RELEASE_PLATFORMS)]
+        runs = re.search(r"\bruns on (\S+:\S+?)[.;,)]?(\s|$)", e["reason"])
+        if not runs:
+            continue
+        rp = runs.group(1)
+        ro, _, rd = rp.partition(":")
+        for other in py_entries:
+            if other["line"] == e["line"]:
+                continue
+            if not applies(other, ro, rd):
+                continue
+            if _pytest_covers(other["subject"], e["subject"]) or _pytest_covers(e["subject"], other["subject"]):
+                problems.append(
+                    f"line {e['line']} deselects {e['subject']} claiming `runs on {rp}`, "
+                    f"but line {other['line']} skips {other['subject']} on {rp}"
+                )
+                break
+    return problems
 
 
-def check_list(entries):
-    return [f"the list skips {s} on every release platform ({', '.join(RELEASE_PLATFORMS)}), "
-            f"lines {lines}: a test no release platform runs is not a test"
-            for s, lines in skipped_everywhere(entries)]
+def _makefile_test_tokens(makefile_text=None, root=ROOT):
+    if makefile_text is None:
+        mk = pathlib.Path(root) / "Makefile"
+        if not mk.is_file():
+            return None
+        makefile_text = mk.read_text(encoding="utf-8", errors="replace")
+    return set(re.findall(r"\btest-[\w.-]+", makefile_text))
+
+
+def bad_c_everywhere(entries, makefile_text=None, root=ROOT):
+    """C entries that together skip a command+line across every release platform must name
+    an existing Makefile target or fixture (`test-<name>`) after `;` with `run(s)`."""
+    c_entries = [e for e in entries if e["kind"] == "c"]
+    tokens = _makefile_test_tokens(makefile_text, root=root)
+    problems = []
+    seen_missing_reason = set()
+    seen_bad_ref = set()
+    for e in c_entries:
+        plats = set()
+        group = []
+        for other in c_entries:
+            if _c_covers(other["subject"], e["subject"]) and (
+                _c_covers(other["text"], e["text"]) or _c_covers(e["text"], other["text"])
+            ):
+                other_plats = _entry_release_platforms(other)
+                if other_plats:
+                    plats |= other_plats
+                    group.append(other)
+        if plats != set(RELEASE_PLATFORMS):
+            continue
+        lines = tuple(sorted({g["line"] for g in group}))
+        if not all(_c_reason_has_runner(g["reason"]) for g in group):
+            key = (e["subject"], lines)
+            if key not in seen_missing_reason:
+                seen_missing_reason.add(key)
+                problems.append(
+                    f"the list skips C gate {e['subject']} on every release platform "
+                    f"({', '.join(RELEASE_PLATFORMS)}), lines {list(lines)}, without naming "
+                    f"the test-<name> target or fixture that runs the arm after `;`"
+                )
+        if tokens is not None:
+            for g in group:
+                for ref in _c_reason_refs(g["reason"]):
+                    if not any(fnmatch.fnmatchcase(t, ref) or fnmatch.fnmatchcase(t, ref + ".gguf")
+                               for t in tokens):
+                        key = (g["line"], ref)
+                        if key not in seen_bad_ref:
+                            seen_bad_ref.add(key)
+                            problems.append(
+                                f"line {g['line']} cites `{ref}` as the arm that runs, "
+                                f"but `{ref}` matches no test-* target or fixture in Makefile"
+                            )
+    return problems
+
+
+def check_list(entries, makefile_text=None, root=ROOT):
+    problems = [f"the list skips {s} on every release platform ({', '.join(RELEASE_PLATFORMS)}), "
+                f"lines {lines}: a test no release platform runs is not a test"
+                for s, lines in skipped_everywhere(entries)]
+    problems += bad_deselections(entries)
+    problems += bad_c_everywhere(entries, makefile_text=makefile_text, root=root)
+    return problems
+
+
+def _makefile_var_list(makefile_text, var_name):
+    """Read a backslash-continued Makefile variable assignment into a list of tokens."""
+    lines = makefile_text.splitlines()
+    items = []
+    collecting = False
+    pat = re.compile(rf"^{re.escape(var_name)}\s*:?=\s*(.*)$")
+    for line in lines:
+        if not collecting:
+            m = pat.match(line)
+            if not m:
+                continue
+            val = m.group(1)
+            collecting = val.rstrip().endswith("\\")
+            items.extend(val.rstrip().rstrip("\\").split())
+        else:
+            collecting = line.rstrip().endswith("\\")
+            items.extend(line.rstrip().rstrip("\\").split())
+    return items
+
+
+def expected_suite_files(suite, root=ROOT):
+    """Expected pytest files (POSIX relative paths) for a release-gate suite:
+    `root` (ROOT_PYTEST_TESTS in Makefile), `python` (python/tests/test_*.py), or `all`."""
+    root = pathlib.Path(root)
+    out = set()
+    if suite in ("root", "all"):
+        mk = (root / "Makefile").read_text(encoding="utf-8", errors="replace")
+        for tok in _makefile_var_list(mk, "ROOT_PYTEST_TESTS"):
+            if tok.endswith(".py"):
+                out.add(tok.replace("\\", "/"))
+    if suite in ("python", "all"):
+        py_dir = root / "python" / "tests"
+        if py_dir.is_dir():
+            for p in sorted(py_dir.glob("test_*.py")):
+                out.add(p.relative_to(root).as_posix())
+    if suite not in ("root", "python", "all"):
+        raise ValueError(f"unknown release-gate suite {suite!r}; expected root, python, or all")
+    return out
+
+
+def check_collected(collected_files, entries, os_, device, expected_files=None):
+    """Verify every expected suite file was collected, and every platform pytest allowlist
+    entry within scope belongs to a file that was collected."""
+    collected = {f.replace("\\", "/") for f in collected_files}
+    problems = []
+    if expected_files is not None:
+        exp = {f.replace("\\", "/") for f in expected_files}
+        for missing in sorted(exp - collected):
+            problems.append(f"expected test file was never collected on {os_}:{device}: {missing}")
+    mine = for_platform(entries, "pytest", os_, device)
+    for e in mine:
+        subj_file = e["subject"].split("::", 1)[0].replace("\\", "/")
+        if expected_files is not None:
+            exp = {f.replace("\\", "/") for f in expected_files}
+            if not any(fnmatch.fnmatchcase(f, subj_file) for f in exp):
+                continue
+        if not any(fnmatch.fnmatchcase(f, subj_file) for f in collected):
+            problems.append(
+                f"allowlist entry (line {e['line']}) is for an uncollected file on {os_}:{device}: "
+                f"{e['subject']}"
+            )
+    return problems
 
 
 def platform_note(os_, device):
@@ -327,6 +528,9 @@ def check_c_log(log_text, entries, os_, device):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="the release gate's check of C gate skip lines")
     ap.add_argument("--c-log", help="a make log of the C gates (test-gates-core and the like)")
+    ap.add_argument("--check-collected", help="file of collected pytest file paths (from RUNNER_RELEASE_GATE_COLLECTED)")
+    ap.add_argument("--suite", choices=("root", "python", "all"), default="all",
+                    help="suite whose files --check-collected requires (default: all)")
     ap.add_argument("--check-list", action="store_true", help="check the list alone: format, and no test "
                     "skipped on every release platform")
     ap.add_argument("--runner", help="the runner binary whose --caps names the device (default ./runner)")
@@ -334,21 +538,38 @@ def main(argv=None):
     args = ap.parse_args(argv)
     entries = load(args.allowlist)
     problems = check_list(entries)
-    if args.c_log:
+    if args.c_log or args.check_collected:
         try:
             os_, device = platform_os(), platform_device(args.runner)
         except PlatformUnreadable as e:
             print(f"release gate: ERROR: {e}", file=sys.stderr)
             return 2
-        text = pathlib.Path(args.c_log).read_text(encoding="utf-8", errors="replace")
-        problems += check_c_log(text, entries, os_, device)
-        skips = c_skips(text)
-        mine = for_platform(entries, "c", os_, device)
-        listed = sum(match(mine, c, l) is not None for c, l in skips)
-        print(f"release gate (C) on {platform_note(os_, device)}: {len(skips)} skip line(s), "
-              f"{listed} listed, {len(skips) - listed} unlisted")
+        if args.c_log:
+            text = pathlib.Path(args.c_log).read_text(encoding="utf-8", errors="replace")
+            problems += check_c_log(text, entries, os_, device)
+            skips = c_skips(text)
+            mine = for_platform(entries, "c", os_, device)
+            listed = sum(match(mine, c, l) is not None for c, l in skips)
+            print(f"release gate (C) on {platform_note(os_, device)}: {len(skips)} skip line(s), "
+                  f"{listed} listed, {len(skips) - listed} unlisted")
+        if args.check_collected:
+            raw_lines = pathlib.Path(args.check_collected).read_text(encoding="utf-8").splitlines()
+            collected = set()
+            for raw in raw_lines:
+                line = raw.strip()
+                if not line:
+                    continue
+                if line.startswith("{"):
+                    collected.add(json.loads(line)["file"])
+                else:
+                    collected.add(line)
+            exp = expected_suite_files(args.suite)
+            col_problems = check_collected(collected, entries, os_, device, expected_files=exp)
+            problems += col_problems
+            print(f"release gate (collected {args.suite}) on {platform_note(os_, device)}: "
+                  f"{len(collected & exp)}/{len(exp)} expected files collected, {len(col_problems)} problem(s)")
     elif not args.check_list:
-        ap.error("give --c-log LOG or --check-list")
+        ap.error("give --c-log LOG, --check-collected FILE, or --check-list")
     for p in problems:
         print(f"release gate: {p}", file=sys.stderr)
     print(f"release gate: {len(entries)} list entries, {len(problems)} problem(s)")
