@@ -471,8 +471,13 @@ def test_pruned_mixed_inkling_with_nvfp4_and_iq3_xxs_loads(runner_bin, mixed_ink
         ("blk.3.ffn_gate_up_exps.weight", "nvfp4"),
     ])
     out = d / "pruned-mixed.gguf"
-    r = _run(runner_bin, "-m", src, "--quantize", out, "--prune-experts", prune, "--type-plan", plan)
+    one_thread = d / "pruned-mixed-t1.gguf"
+    args = ["-m", src, "--gpu", "off", "--prune-experts", prune, "--type-plan", plan]
+    r = _run(runner_bin, *args, "--quantize", out, "-t", "4")
     assert r.returncode == 0, r.stderr
+    r = _run(runner_bin, *args, "--quantize", one_thread, "-t", "1")
+    assert r.returncode == 0, r.stderr
+    assert out.read_bytes() == one_thread.read_bytes()
 
     kv, got = _gguf(out)
     assert kv["inkling2_loop.expert_count"] == 2
