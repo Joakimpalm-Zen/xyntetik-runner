@@ -14,6 +14,13 @@ RUNNER_QSA_REPLAY:
   - counted as checked (RUNNER_TEST_QWEN4_CHECKED_TOY=1), it loads on the CPU route unasked, through the load path;
   - session images refuse a model whose index lives beside its KV rows;
   - speculative decoding (an MTP head, which rewinds across group boundaries) gives the greedy output.
+R22.15, the MTP head's block (layer 4 on the toy, after the trunk's four) on the CPU route:
+  - past the budget it selects as the trunk's layers do: each row's kept groups are the canonical score's top
+    budget, a tie at the cut kept by the lower group index, recomputed here from the trace's own query and keys;
+  - the byte gate holds past the budget at draft depth 1 and 2, under the default and the reuse switch;
+  - below the budget nothing moves: the head's logits there do not depend on whether its index is live.
+The publisher ships no MTP forward (transformers 5.27.0 drops the head's weights on load), so the head is gated by
+the byte gate, not by a reference.
 The model's arithmetic against the publisher's is the fixture-scale anchor's (the R22.11 receipt), not this test's.
 """
 import json
@@ -38,7 +45,7 @@ GB = 2   # the budget in groups: top_k 8 / ratio 4
 
 
 def make(path, **env):
-    e = dict(os.environ, QWEN4EXP_TEST_FUSED="1", QWEN4EXP_TEST_TOPK="8", **env)
+    e = {**os.environ, "QWEN4EXP_TEST_FUSED": "1", "QWEN4EXP_TEST_TOPK": "8", **env}   # env may override either
     subprocess.run([sys.executable, ROOT / "scripts/make-test-qwen4exp.py", str(path)],
                    check=True, cwd=ROOT, stdout=subprocess.DEVNULL, env=e)
     return path
@@ -288,3 +295,90 @@ def test_speculative_decoding_keeps_the_greedy_output(runner_bin, tmp_path):
     rc, spec, err = run(runner_bin, model, *args, "--mtp")
     assert rc == 0, err[-400:]
     assert spec == greedy
+
+
+# R22.15: the MTP head's block on the toy is layer LAYERS (4), traced as its own layer
+HEAD = 4
+MTP_ARGS = ("--temp", "0", "--gpu", "off", "-c", "160", "-t", "2")
+
+
+def f32(x):
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+def canonical_scores(q, keys, cg, heads=2, dim=8):
+    """src/qsa_score.h's scores at the toy's dim (8: no 32-wide step, the tail only), in float32 steps."""
+    root = f32(dim ** 0.5)
+    out = []
+    for g in range(cg):
+        k = keys[g * dim:(g + 1) * dim]
+        s = 0.0
+        for h in range(heads):
+            qh = q[h * dim:(h + 1) * dim]
+            d = 0.0
+            for i in range(dim):
+                d = f32(d + f32(qh[i] * k[i]))
+            s = f32(s + (d if d > 0 else 0.0))
+        out.append(f32(s / root))
+    return out
+
+
+def head_trace(runner_bin, model, tmp_path, *args, **env):
+    t = tmp_path / "t"
+    rc, out, err = run(runner_bin, model, "-p", TEXT[:60], "-n", "48", *MTP_ARGS, "--mtp", *args,
+                       RUNNER_QSA_TRACE=t, **env)
+    assert rc == 0, err[-400:]
+    return t, out
+
+
+def test_the_mtp_heads_block_selects_past_the_budget_as_the_trunk_does(runner_bin, tmp_path):
+    model = make(tmp_path / "q4mtp.gguf", QWEN4EXP_TEST_MTP="1")
+    t, _ = head_trace(runner_bin, model, tmp_path)
+    assert (t / f"groups-{HEAD:02}.i32").exists(), "the head's block selected nothing (it ran dense)"
+    sel, gap = rows(t, HEAD), gaps(t, HEAD)
+    q = struct.unpack_from(f"<{len(sel) * 16}f", (t / f"q-{HEAD:02}.f32").read_bytes())
+    kb = (t / f"group-keys-{HEAD:02}.f32").read_bytes()
+    keys = struct.unpack(f"<{len(kb) // 4}f", kb)
+    sparse = ties = 0
+    for p, r in enumerate(sel):
+        complete = (p + 1) // 4
+        if complete <= GB:
+            assert list(r) == list(range(complete)) + [-1] * (GB - complete)
+            continue
+        sparse += 1
+        sc = canonical_scores(q[p * 16:(p + 1) * 16], keys, complete)
+        want = sorted(sorted(range(complete), key=lambda g: (-sc[g], g))[:GB])
+        assert list(r) == want, (p, r, want, sc)
+        kept_min = min(sc[g] for g in want)
+        if any(sc[g] == kept_min for g in range(complete) if g not in want):
+            ties += 1   # a tie at the cut: the lower group was kept (want orders equal scores by index)
+            assert gap[p] == 0
+    assert sparse > 10, "the head's rows never passed the budget"
+    assert ties, "the head's rows hold no tie at a cut"
+
+
+@pytest.mark.parametrize("reuse", ["0", "1"])
+@pytest.mark.parametrize("depth", [1, 2])
+def test_speculative_decoding_past_the_budget_keeps_the_greedy_output(runner_bin, tmp_path, depth, reuse):
+    model = make(tmp_path / "q4mtp.gguf", QWEN4EXP_TEST_MTP="1")
+    rc, greedy, err = run(runner_bin, model, "-p", TEXT[:60], "-n", "48", *MTP_ARGS)
+    assert rc == 0, err[-400:]
+    t, spec = head_trace(runner_bin, model, tmp_path, "--draft-k", str(depth), RUNNER_MTP_QSA_REUSE=reuse)
+    assert spec == greedy
+    assert (t / f"groups-{HEAD:02}.i32").exists(), "the head's block selected nothing (it ran dense)"
+    assert sum(1 for r in rows(t, HEAD) if -1 not in r) > 10   # the head's rows did select
+
+
+def test_below_the_budget_the_heads_logits_do_not_move(runner_bin, tmp_path):
+    # the same weights with a budget no row reaches (top_k 2048): the head never selects. Its drafts for positions
+    # whose row has no more complete groups than the toy's budget (pos <= 11) are the same bytes either way.
+    live = make(tmp_path / "live.gguf", QWEN4EXP_TEST_MTP="1")
+    dense = make(tmp_path / "dense.gguf", QWEN4EXP_TEST_MTP="1", QWEN4EXP_TEST_TOPK="2048")
+    dumps = []
+    for m in (live, dense):
+        d = tmp_path / f"{m.stem}.dump"
+        rc, _, err = run(runner_bin, m, "-p", "hi", "-n", "24", *MTP_ARGS, "--mtp",
+                         RUNNER_MTP_DUMP=d)
+        assert rc == 0, err[-400:]
+        dumps.append([ln for ln in d.read_text().splitlines() if int(ln.split()[2]) <= 11])
+    assert dumps[0] and dumps[0] == dumps[1]

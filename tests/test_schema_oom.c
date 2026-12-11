@@ -543,7 +543,9 @@ static void test_native_compilers_survive_allocation_failure(void) {
     }
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     test_schema_automata_cap();
     test_pattern_classes_survive_allocation_failure();
     test_pattern_feed_survives_allocation_failure();

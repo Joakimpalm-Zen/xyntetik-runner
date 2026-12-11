@@ -232,7 +232,9 @@ static int fill_sweep(const char *src) {
     return wrong;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     int bad = 0;
     static const char *const FILLS[] = {
         "{\"type\":\"number\",\"minimum\":10}",

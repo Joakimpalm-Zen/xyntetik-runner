@@ -256,11 +256,21 @@ static char *message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
     // Flatten the visible content into one string first: the shared assembler
     // and the result wrapper both take flat text, and this is the single place
     // the AI-SDK part-array's text parts are joined (with '\n' between two text
-    // parts, never in front of the first).
+    // parts, never in front of the first). An assistant turn with no other
+    // payload whose content is absent, null or [] reads as "" (R10.35); turns
+    // that DO carry tool_calls or reasoning_content keep their existing NULL
+    // text path so no previously-accepted conversation changes bytes.
     sbuf txt = {0};
+    bool assistant_empty = !strcmp(role, "assistant") &&
+        !(calls && calls->type == J_ARR && calls->n > 0) &&
+        !(reason && reason[0]) &&
+        !(tmpl == TMPL_OLMO3 && jv_str(jv_get(msg, "function_calls"), NULL)) &&
+        (!content || content->type == J_NULL ||
+         (content->type == J_ARR && content->n == 0));
     if (content && content->type == J_STR) {
         sb_put(&txt, content->str, strlen(content->str));
     } else if (content && content->type == J_ARR) {
+        if (assistant_empty) sb_put(&txt, "", 0);
         int parts = 0;
         for (int i = 0; i < content->n; i++) {
             const char *type = jv_str(jv_get(content->items[i], "type"), "");
@@ -270,6 +280,8 @@ static char *message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
             if (parts++ && !tmpl_lfm2(tmpl)) sb_lit(&txt, "\n");
             sb_put(&txt, text, strlen(text));
         }
+    } else if (assistant_empty) {
+        sb_put(&txt, "", 0);
     }
     // The qwen35-family references trim every message's content and its
     // reasoning_content (`|trim`, python's str.strip()) before they frame it.
@@ -493,24 +505,19 @@ static bool validate_chat_messages(const jv *msgs, int tmpl, char *err, size_t e
                      "messages[%d].reasoning_content must be a string", i);
             return false;
         }
-        const char *reason = jv_str(reasoning, NULL);
-        bool assistant_payload = !strcmp(role, "assistant") &&
-            ((calls && calls->type == J_ARR && calls->n > 0) ||
-             (reason && reason[0]) ||
-             // OLMo 3's turn may be only its calls (the template's `content is not none` guard)
-             (tmpl == TMPL_OLMO3 && jv_str(jv_get(msg, "function_calls"), NULL)));
+        bool is_assistant = !strcmp(role, "assistant");
         jv *content = jv_get(msg, "content");
         bool content_shape = content &&
                              (content->type == J_STR || content->type == J_ARR);
         bool content_absent = !content || content->type == J_NULL;
         if ((!content_shape && !content_absent) ||
-            (content_absent && !assistant_payload)) {
+            (content_absent && !is_assistant)) {
             snprintf(err, err_cap,
                      "messages[%d].content must be a string or an array", i);
             return false;
         }
         if (content && content->type == J_ARR) {
-            if (content->n == 0 && !assistant_payload) {
+            if (content->n == 0 && !is_assistant) {
                 snprintf(err, err_cap,
                          "messages[%d].content must not be an empty array", i);
                 return false;
@@ -1393,15 +1400,12 @@ static bool session_int(sock_t fd, jv *req, const char *key, int lo, int hi,
         send_error_detail(fd, 400, msg, key, "invalid_value");
         return false;
     }
-    // the range first: (long long) of a double outside its range is undefined
-    if (v->type != J_NUM || v->num < lo || v->num > hi ||
-        v->num != (double)(long long)v->num) {
+    if (!jv_int_range(v, lo, hi, out)) {
         char msg[128];
         snprintf(msg, sizeof msg, "%s must be an integer in [%d, %d]", key, lo, hi);
         send_error_detail(fd, 400, msg, key, "invalid_value");
         return false;
     }
-    *out = (int)v->num;
     return true;
 }
 
@@ -1413,13 +1417,12 @@ static bool session_float(sock_t fd, jv *req, const char *key, double lo,
                           double hi, float *out) {
     jv *v = jv_get(req, key);
     if (!v || v->type == J_NULL) return true;
-    if (v->type != J_NUM || !fp_isfinite(v->num) || v->num < lo || v->num > hi) {
+    if (!jv_float_range(v, lo, hi, out)) {
         char msg[128];
         snprintf(msg, sizeof msg, "%s must be a number in [%g, %g]", key, lo, hi);
         send_error_detail(fd, 400, msg, key, "invalid_value");
         return false;
     }
-    *out = (float)v->num;
     return true;
 }
 
@@ -1846,15 +1849,14 @@ static char *prompt_ids_text(slot_t *s, const jv *a, char *why, size_t cap) {
             free(t.s);
             return NULL;
         }
-        if (v->num != (double)(int32_t)v->num || v->num < 0 ||
-            v->num >= s->tok->n_vocab) {
+        int id = 0;
+        if (!jv_int_range(v, 0, s->tok->n_vocab - 1, &id)) {
             snprintf(why, cap, "prompt[%d] is not a token id of this model "
                      "(an integer in 0..%d)", i, s->tok->n_vocab - 1);
             free(t.s);
             return NULL;
         }
         char buf[512];
-        int id = (int)v->num;
         int n = tok_decode(s->tok, id, buf, sizeof buf);
         if (n > 0) sb_put(&t, buf, (size_t)n);
         else if (tok_is_control(s->tok, id) && tok_raw(s->tok, id))
@@ -2441,7 +2443,7 @@ static bool handle_cancel(sock_t fd, const char *path, bool may_detach) {
 }
 
 static void send_health(sock_t fd) {
-    char b[2304];
+    char b[2432];
     int n, res = resident_load();
     // Inference requests in flight. "A model is loaded" and "the model is
     // working" look identical from outside the process, and a controller needs
@@ -2465,8 +2467,8 @@ static void send_health(sock_t fd) {
     // this box. Reported as the same kind of raw monotonic pair as the token
     // totals, for the same reason: the averaging window belongs to whoever is
     // asking. Both stay 0 on a server that never started the scheduler.
-    unsigned long long bs = 0, bq = 0;
-    sched_batch_totals(&bs, &bq);
+    unsigned long long bs = 0, bq = 0, bsf = 0;
+    sched_batch_totals(&bs, &bq, &bsf);
     // The two readings come from different kernel counters on Linux (statm
     // for current, ru_maxrss for peak) whose split-RSS accounting can lag
     // each other, so a raw pair can report current above peak — observed
@@ -2486,17 +2488,18 @@ static void send_health(sock_t fd) {
     char fp[48] = "";
     if (plat_proc_phys_footprint_bytes(&footprint))
         snprintf(fp, sizeof fp, ",\"phys_footprint_bytes\":%llu", (unsigned long long)footprint);
-    char m[496];
+    char m[576];
     snprintf(m, sizeof(m),
              ",\"load_generation\":%llu"
              ",\"rss_bytes\":%llu,\"peak_rss_bytes\":%llu%s,"
              "\"tokens_prompt\":%llu,\"tokens_generated\":%llu,"
              "\"generate_seconds\":%.6f,"
-             "\"batch_steps\":%llu,\"batch_sequences\":%llu",
+             "\"batch_steps\":%llu,\"batch_sequences\":%llu,"
+             "\"batch_solo_fallbacks\":%llu",
              (unsigned long long)provenance_load_generation(NULL),
              (unsigned long long)cur_rss,
              (unsigned long long)peak_rss, fp,
-             wt.prompt_tokens, wt.gen_tokens, wt.gen_seconds, bs, bq);
+             wt.prompt_tokens, wt.gen_tokens, wt.gen_seconds, bs, bq, bsf);
 
     // What each busy slot is doing (R10.12.7): a client waiting on a long
     // prefill can tell it from a hang, and one that closed its connection can
@@ -2663,8 +2666,18 @@ static void metric_f64(mbuf *b, const char *name, const char *type,
 static void send_metrics(sock_t fd) {
     work_totals wt;
     server_work_totals(&wt);
-    unsigned long long bs = 0, bq = 0;
-    sched_batch_totals(&bs, &bq);
+    unsigned long long bs = 0, bq = 0, bsf = 0;
+    sched_batch_totals(&bs, &bq, &bsf);
+    bool batch_on = sched_batch_engaged();
+    const char *batch_why = sched_batch_decline_reason();
+    char batch_help[320];
+    if (batch_on)
+        snprintf(batch_help, sizeof(batch_help),
+                 "Decode microbatch active (1) or declined (0): active.");
+    else
+        snprintf(batch_help, sizeof(batch_help),
+                 "Decode microbatch active (1) or declined (0): %s.",
+                 (batch_why && batch_why[0]) ? batch_why : "off");
     prefix_cache_stats st;
     prefix_cache_stats_get(&st);
     // Same self-consistency fix /health applies, and for the same reason: the
@@ -2705,9 +2718,12 @@ static void send_metrics(sock_t fd) {
                "Seconds spent in generation, for differencing against "
                "runner_generated_tokens_total.", wt.gen_seconds);
     metric_u64(&b, "runner_batch_steps_total", "counter",
-               "Scheduler microbatch steps.", bs);
+               "Decode microbatch steps that ran batched (width >= 2).", bs);
     metric_u64(&b, "runner_batch_sequences_total", "counter",
-               "Sequences cut into those microbatch steps.", bq);
+               "Sequences evaluated inside those batched microbatch steps.", bq);
+    metric_u64(&b, "runner_batch_solo_fallbacks_total", "counter",
+               "Solo sequence decode steps (width-1 rounds, declined microbatch "
+               "fallbacks, runtime GPU fallbacks, and speculative verify rounds).", bsf);
     metric_u64(&b, "runner_prefix_cache_hits_total", "counter",
                "Shared prefix-cache lookups that forked a snapshot.", st.hits);
     metric_u64(&b, "runner_prefix_cache_misses_total", "counter",
@@ -2730,6 +2746,8 @@ static void send_metrics(sock_t fd) {
                "Tokens proposed by a draft source.", wt.spec_drafted);
     metric_u64(&b, "runner_speculation_accepted_tokens_total", "counter",
                "Proposed tokens the target model accepted.", wt.spec_accepted);
+    metric_u64(&b, "runner_batch_engaged", "gauge",
+               batch_help, batch_on ? 1ULL : 0ULL);
     metric_u64(&b, "runner_active_requests", "gauge",
                "Inference requests in flight right now.",
                (unsigned long long)(long long)atomic_load(&SV.active_requests));
@@ -2931,6 +2949,17 @@ static void send_capabilities(sock_t fd) {
         sb_lit(&r, "\"");
     }
     sb_lit(&r, "}");
+    {
+        bool batch_on = sched_batch_engaged();
+        const char *batch_why = sched_batch_decline_reason();
+        sb_fmt(&r, ",\"batching\":{\"engaged\":%s", batch_on ? "true" : "false");
+        if (!batch_on && batch_why && batch_why[0]) {
+            sb_lit(&r, ",\"reason\":\"");
+            sb_esc(&r, batch_why, strlen(batch_why));
+            sb_lit(&r, "\"");
+        }
+        sb_lit(&r, "}");
+    }
     // The reasoning channel's own serving defaults, when the operator set
     // any. Without this an eval can only learn which sampler produced a
     // trace by reading the server's source (the lab, 2026-09-26): the
@@ -3890,6 +3919,89 @@ static bool load_adapters(const model_t *base) {
 // tokenizer, adapters, queue, slots), released alike for a normal shutdown and
 // every refusal before the serving loop, so it reads the state as it is: slots
 // not made yet, a model never loaded, a swap runtime never started.
+// R3.82.6: whether a slot's model holds device state. Inkling's engine keeps
+// its own CUDA handle and leaves m->gpu NULL, and counts its stacks instead.
+static bool slot_on_device(const model_t *m) {
+    int total = 0;
+    return m && (m->gpu != NULL || model_experts_on_host(m, &total) >= 0);
+}
+
+// R3.82.6: two slots on the same side of the device can still run two routes:
+// another split, other experts on the host, another KV form. The route is the
+// receipt's (model_route_text: backend, device, the split and the experts on
+// the host, Inkling's stacks included, KV, the backend's detail, the build),
+// and slot 0's is every slot's. They share it by construction where the slots
+// share one placement: CUDA slots of a file with an identity reuse one upload
+// (cuda.c shared_acquire, shared_matches), and Inkling's join one placement by
+// key (inkling2_model.c, r->placed = sh->placed). A CUDA slot without a file
+// identity builds its own upload and re-decides its split (split_guard said so
+// and served on), and an init that fails under --cpu-moe auto retries with
+// fewer expert banks on the device (model.c): either can place a slot apart.
+// This compares, so no slot serves on a route slot 0 does not.
+static bool slot_same_route(const model_t *m0, const model_t *mi, int i) {
+    char a[1024], b[1024];
+    model_route_text(m0, a, sizeof a);
+    model_route_text(mi, b, sizeof b);
+    if (!strcmp(a, b)) return true;
+    // name the fields that differ (model_route_text's order)
+    static const char *const field[] = {
+        "backend", "device",
+        "layers on the device/layers/MoE layers/MoE layers with experts on the host/hot expert slots",
+        "KV", "backend detail", "build", "codegen", "CPU activation", "weights", "compiler",
+        "source and binary", "device routes" };
+    const int nf = (int)(sizeof field / sizeof *field);
+    char said[1536] = "";
+    size_t n = 0;
+    const char *p = a, *q = b;
+    for (int f = 0; f < nf && n < sizeof said; f++) {
+        const size_t la = strcspn(p, "|"), lb = strcspn(q, "|");
+        if (la != lb || strncmp(p, q, la) != 0) {
+            int w = snprintf(said + n, sizeof said - n, "%s%s: slot 0 '%.*s', slot %d '%.*s'", n ? "; " : "",
+                             field[f], (int)la, p, i, (int)lb, q);
+            if (w > 0) n += (size_t)w;
+        }
+        p += la + (p[la] == '|');
+        q += lb + (q[lb] == '|');
+    }
+    fprintf(stderr, "error: slot %d does not run the route slot 0 runs (%s); two routes would answer the "
+                    "same request differently, so the start ends here\n", i, n ? said : "the route records differ");
+    return false;
+}
+
+// R3.82.6: a slot that does not run where slot 0 runs ends the start. Each
+// slot after the first loads its own device instance (its KV, scratch and
+// state beside the shared weights); one whose instance could not be allocated
+// fell back to the CPU, and up to 1.24.0 the server kept it, said only the
+// driver's "out of memory" line at the start, and served every request that
+// slot took on the CPU: one request in N at another route's speed, and on a
+// file whose two routes differ in the last bits, another route's bytes. It
+// ends the start now, naming the slot and, where the backend counts them,
+// what its buffers needed and what was free. Both directions are a mismatch
+// (slot 0 refused and a later slot placed is the same fault reversed); every
+// slot on the CPU, by choice or because slot 0's load fell back as a
+// one-slot load does, is one route and serves.
+static bool slot_route_matches(const model_t *m0, const model_t *mi, int i) {
+    const bool d0 = slot_on_device(m0), di = slot_on_device(mi);
+    if (d0 == di) return slot_same_route(m0, mi, i);
+    uint64_t need = 0, avail = 0, refused = 0;
+    const char *what = NULL;
+    if (d0 && gpu_instance_shortfall(&need, &avail, &what, &refused))
+        fprintf(stderr, "error: slot %d could not get its device state: its buffers need %.1f MB on the device "
+                        "and %.1f MB was free (%s, %.2f MB, was refused). Slot 0 runs on the device, and a slot "
+                        "on the CPU would answer its share of the requests on another route; the start ends "
+                        "here (fewer slots with --parallel, or a smaller -c, may fit)\n",
+                i, need / 1e6, avail / 1e6, what ? what : "?", refused / 1e6);
+    else if (d0)
+        fprintf(stderr, "error: slot %d could not get its device state (see the gpu: lines above). Slot 0 "
+                        "runs on the device, and a slot on the CPU would answer its share of the requests on "
+                        "another route; the start ends here\n", i);
+    else
+        fprintf(stderr, "error: slot %d runs on the device but slot 0 could not get its device state (see the "
+                        "gpu: lines above); slots on two routes would answer the same request differently, "
+                        "so the start ends here\n", i);
+    return false;
+}
+
 static void serve_release(model_t *base, tokenizer *tok) {
     int n = SV.slots ? SV.n_slots : 0;
     // the caller's model sits in slot 0 once startup placed it there
@@ -4291,6 +4403,9 @@ int server_run(model_t *base, tokenizer *tok, const char *model_path,
                 tpool_destroy(s->m->tp);    // the single-thread load pool
                 tpool_retain(shared_pool);
                 s->m->tp = shared_pool;
+                // R3.82.6: every slot runs where slot 0 runs, or the start ends
+                if (!slot_route_matches(SV.slots[0].m, s->m, i))
+                    return serve_start_end(base, tok, 1);
             }
             template_bind_think_tags(tmpl, &s->m->think_open, &s->m->think_close);
             template_bind_tokenizer(tmpl, s->tok);
@@ -4416,7 +4531,7 @@ int server_run(model_t *base, tokenizer *tok, const char *model_path,
     // has. Declining is not an error: sched_generate then runs the untouched
     // solo path, which is what a single slot, swap mode, or a backend without
     // batched kernels all get.
-    bool batched = sched_start();
+    sched_start();
 
     slot_fpenv = fpenv_get();
     for (int i = 0; i < parallel; i++) {
@@ -4447,11 +4562,20 @@ int server_run(model_t *base, tokenizer *tok, const char *model_path,
                 "server listening on http://127.0.0.1:%d — %d models, swap on demand"
                 " (ttl %ds)\n",
                 port, SV.n_reg, SV.ttl);
+    else if (parallel > 1 && sched_batch_engaged())
+        fprintf(stderr,
+                "server listening on http://127.0.0.1:%d — %d slots sharing %d threads, "
+                "continuous batching\n",
+                port, parallel, shared_pool_threads);
+    else if (parallel > 1)
+        fprintf(stderr,
+                "server listening on http://127.0.0.1:%d — %d slots sharing %d threads, "
+                "batching off (%s)\n",
+                port, parallel, shared_pool_threads, sched_batch_decline_reason());
     else
         fprintf(stderr,
-                "server listening on http://127.0.0.1:%d — %d slot%s sharing %d threads%s\n",
-                port, parallel, parallel > 1 ? "s" : "", shared_pool_threads,
-                batched ? ", continuous batching" : "");
+                "server listening on http://127.0.0.1:%d — 1 slot sharing %d threads\n",
+                port, shared_pool_threads);
     fputs("  POST /v1/chat/completions | POST /v1/responses | POST /v1/completions\n"
           "  POST /v1/embeddings | POST /v1/rerank | POST /v1/messages"
           " | POST /v1/messages/count_tokens\n"

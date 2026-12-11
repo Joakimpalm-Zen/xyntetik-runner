@@ -1029,4 +1029,78 @@ def test_diagnostic_sanitizers_escape_c1_bidi_and_raw_high_bytes(runner_bin, fx,
     assert b"\\xff" not in r_ff.stderr and b"y%41" not in r_ff.stderr, r_ff.stderr
 
 
+def test_hostile_session_image_and_sidecar_numeric_overflow_refused_without_ub(runner_bin, fx, tmp_path):
+    """R6.161.18: out-of-range JSON numbers (such as top_k 4.095e10 or temp 1e100)
+    in a session image must never trigger UBSan float-cast-overflow; each field is
+    refused cleanly with exit 1 naming the offending field."""
+    import struct
 
+    d = tmp_path / "sess_ub"
+    d.mkdir()
+    base = fx / "base.gguf"
+    good = d / "good.session"
+    r0 = _run(
+        runner_bin,
+        ["-m", base, "--gpu", "off", "-t", "1", "-p", "the runner", "-n", "4",
+         "--suspend-after", "2", "--temp", "0", "--ignore-eos", "--session-out", good],
+        env=_clean_env(),
+    )
+    _assert_no_sanitizer_or_crash(r0)
+    assert r0.returncode == 0 and good.exists(), r0.stderr
+
+    raw = good.read_bytes()
+    (hl,) = struct.unpack_from("<I", raw, 16)
+    hdr = json.loads(raw[20:20 + hl])
+    tail = raw[20 + hl:-32]
+
+    cases = [
+        ("sampler.top_k", lambda h: h["sampler"].update({"top_k": 4.095e10})),
+        ("sampler.top_k", lambda h: h["sampler"].update({"top_k": -1})),
+        ("sampler.top_k", lambda h: h["sampler"].update({"top_k": 1.5})),
+        ("sampler.top_k", lambda h: h["sampler"].update({"top_k": "40"})),
+        ("sampler.temp", lambda h: h["sampler"].update({"temp": 1e100})),
+        ("sampler.temp", lambda h: h["sampler"].update({"temp": -0.5})),
+        ("sampler.top_p", lambda h: h["sampler"].update({"top_p": 1e100})),
+        ("sampler.min_p", lambda h: h["sampler"].update({"min_p": -1e100})),
+        ("sampler.repeat_penalty", lambda h: h["sampler"].update({"repeat_penalty": 1e100})),
+        ("n_ctx", lambda h: h.update({"n_ctx": 4.095e10})),
+        ("n_prompt", lambda h: h.update({"n_prompt": 4.095e10})),
+        ("n_tokens", lambda h: h.update({"n_tokens": 4.095e10})),
+        ("max_new", lambda h: h.update({"max_new": -9e12})),
+        ("generated", lambda h: h.update({"generated": 4.095e10})),
+        ("scored_from", lambda h: h.update({"scored_from": 4.095e10})),
+    ]
+    for idx, (field, mutate) in enumerate(cases):
+        mut = json.loads(json.dumps(hdr))
+        mutate(mut)
+        hb = json.dumps(mut, separators=(",", ":")).encode("utf-8")
+        body = raw[:16] + struct.pack("<I", len(hb)) + hb + tail
+        bad = d / f"bad_{idx}.session"
+        bad.write_bytes(body + hashlib.sha256(body).digest())
+        res = _run(runner_bin, ["-m", base, "--gpu", "off", "--resume", bad], env=_clean_env())
+        _assert_no_sanitizer_or_crash(res)
+        assert res.returncode == 1, (field, idx, res.returncode, res.stderr)
+        assert f"field {field}" in res.stderr, (field, idx, res.stderr)
+
+    # Hostile .envelope.json truncation_recovery counts and --roster bytes > 2^64.
+    env_mdl = d / "env_num.gguf"
+    shutil.copyfile(base, env_mdl)
+    (d / "env_num.gguf.envelope.json").write_text(json.dumps({
+        "schema_version": "xyntetik.runner.envelope.v1",
+        "model": {"sha256": _sha(env_mdl)},
+        "tool_calling": {"truncation_recovery": {"rungs_passed": 4.095e10, "rungs_total": 1e18}},
+    }), encoding="utf-8")
+    r_env = _run(runner_bin, ["-m", env_mdl, "-p", "hi", "-n", "1", "--gpu", "off"], env=_clean_env())
+    _assert_no_sanitizer_or_crash(r_env)
+
+    bad_roster = d / "roster.json"
+    bad_roster.write_text(json.dumps({
+        "rows": [{
+            "id": "huge-row", "tier": "tier1",
+            "envelope": {"features": ["text"], "fp32_reference": "measured", "anchor": "ref"},
+            "files": [{"repo": "o/r", "name": "m.gguf", "bytes": 1e30, "resident_bytes": 1e30}],
+        }],
+    }), encoding="utf-8")
+    r_rec = _run(runner_bin, ["recommend", "--memory", "16", "--roster", bad_roster], env=_clean_env())
+    _assert_no_sanitizer_or_crash(r_rec)
+    assert r_rec.returncode == 0, r_rec.stderr

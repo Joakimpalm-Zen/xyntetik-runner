@@ -50,7 +50,9 @@ static float frnd(void) {
     return (float)(int32_t)(uint32_t)(rng >> 32) / 2147483648.0f;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *path = argc > 1 ? argv[1] : "test.gguf";
     const char *want = argc > 2 ? argv[2] : "";
 #ifdef __APPLE__

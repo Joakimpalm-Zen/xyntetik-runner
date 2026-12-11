@@ -204,6 +204,65 @@ static void test_gpu_budget(void) {
     // a 24 GB card)
     b = model_gpu_budget(24 * G, 24 * G, true, 20 * G, 0, 0, &headroom);
     ck(b == 20 * G && headroom == 20 * G / 32, "headroom is taken from the effective budget");
+
+    // R6.141: model_gpu_budget_plan — one pure budget function for every
+    // placement and fit path, including inkling2_loop's already_held buffers
+    model_gpu_budget_info bi;
+    b = model_gpu_budget_plan(14 * G, 16 * G, false, 0, 0, 0, 256 * M, &bi);
+    ck(b == 14 * G && bi.budget == 14 * G && !bi.os_known && !bi.os_bound && !bi.reserve_bound &&
+       bi.driver_free == 14 * G && bi.driver_total == 16 * G && bi.reserve_cap == 0,
+       "no OS budget, no reserve: already_held does not double-subtract from driver_free");
+
+    // OS budget below driver free: os_bound is true and exact os_avail wins
+    b = model_gpu_budget_plan(14 * G, 16 * G, true, 11 * G, 1 * G, 0, 256 * M, &bi);
+    ck(b == 10 * G && bi.os_known && bi.os_bound && !bi.reserve_bound &&
+       bi.os_budget == 11 * G && bi.os_usage == 1 * G && bi.os_avail == 10 * G,
+       "OS budget below driver_free binds and reports os_avail = os_budget - os_usage");
+
+    // OS budget above driver free: driver_free stays, os_bound is false
+    b = model_gpu_budget_plan(10 * G, 16 * G, true, 14 * G, 1 * G, 0, 0, &bi);
+    ck(b == 10 * G && bi.os_known && !bi.os_bound && !bi.reserve_bound && bi.os_avail == 13 * G,
+       "OS budget above driver_free does not raise budget or claim os_bound");
+
+    // Exhausted OS budget (usage >= budget): clamps to 0 without wrap and binds
+    b = model_gpu_budget_plan(10 * G, 16 * G, true, 2 * G, 3 * G, 0, 0, &bi);
+    ck(b == 0 && bi.os_known && bi.os_bound && bi.os_avail == 0 && bi.headroom == 512 * M,
+       "exhausted OS budget clamps to 0 with os_bound=true");
+
+    // --reserve vram=P deducts already_held (Inkling's reserved buffers)
+    b = model_gpu_budget_plan(14 * G, 16 * G, false, 0, 0, 50, 512 * M, &bi);
+    uint64_t cap50 = 16 * G / 100 * 50;
+    ck(b == cap50 - 512 * M && bi.reserve_cap == cap50 && bi.reserve_bound && !bi.os_bound,
+       "--reserve vram=P deducts already_held buffers cleanly");
+
+    // already_held >= reserve_cap saturates at 0 without unsigned underflow
+    b = model_gpu_budget_plan(14 * G, 16 * G, false, 0, 0, 1, 1 * G, &bi);
+    ck(b == 0 && bi.reserve_bound && !bi.os_bound,
+       "already_held past reserve_cap saturates at 0");
+
+    // Interaction: OS budget tighter than --reserve -> os_bound wins
+    b = model_gpu_budget_plan(14 * G, 16 * G, true, 7 * G, 1 * G, 50, 512 * M, &bi);
+    ck(b == 6 * G && bi.os_bound && !bi.reserve_bound,
+       "OS budget tighter than --reserve sets os_bound=true, reserve_bound=false");
+
+    // Interaction: --reserve tighter than OS budget -> reserve_bound wins
+    b = model_gpu_budget_plan(14 * G, 16 * G, true, 12 * G, 1 * G, 50, 512 * M, &bi);
+    ck(b == cap50 - 512 * M && !bi.os_bound && bi.reserve_bound,
+       "--reserve tighter than OS budget sets reserve_bound=true, os_bound=false");
+
+    // RUNNER_TEST_GPU_OS_BUDGET seam parser: exact valid and invalid cases
+    uint64_t sb = 99, su = 99;
+    ck(model_parse_os_budget_seam("10737418240", &sb, &su) && sb == 10 * G && su == 0,
+       "seam parser: single integer sets usage=0");
+    ck(model_parse_os_budget_seam("10737418240,1073741824", &sb, &su) && sb == 10 * G && su == 1 * G,
+       "seam parser: budget,usage pair");
+    ck(model_parse_os_budget_seam("0,0", &sb, &su) && sb == 0 && su == 0,
+       "seam parser: zero pair");
+    ck(!model_parse_os_budget_seam(NULL, &sb, &su) && !model_parse_os_budget_seam("", &sb, &su) &&
+       !model_parse_os_budget_seam("-1", &sb, &su) && !model_parse_os_budget_seam("100,", &sb, &su) &&
+       !model_parse_os_budget_seam(",100", &sb, &su) && !model_parse_os_budget_seam("100,200,300", &sb, &su) &&
+       !model_parse_os_budget_seam("100MB", &sb, &su) && !model_parse_os_budget_seam("999999999999999999999999", &sb, &su),
+       "seam parser rejects empty, negative, trailing, extra fields, and overflow");
 }
 
 
@@ -766,12 +825,97 @@ static void test_qwen4_checked_geometry(void) {
     free(m);
 }
 
+// R3.82.6: the buffers one CUDA instance allocates (model_gpu_inst_rows), the
+// one list cuda.c allocates from. Pinned on a measured instance: every
+// cuMemAlloc the allocator made for a second slot of gemma-4-26B-A4B-it Q4_0
+// (29 of 30 layers on the device, -c 512, -b 64, window 64) on an RTX 5060 Ti
+// before the table existed, in order: 36 allocations, 176,044,516 bytes. The
+// widths are the file's (q_dim 8192 = 16 heads of the global layers' 512;
+// kv_dim 2048; n_ff 2112; 128 experts, 8 a token, 704 wide); the device's
+// decisions are that run's (KV gather on over 29 layers, TC2 on, twin on,
+// moe-limb declined, no switch set).
+static model_gpu_inst_shape gemma4_26b_shape(void) {
+    model_gpu_inst_shape S;
+    memset(&S, 0, sizeof S);
+    S.mvb = 64; S.att_cols = 64; S.tc_n = 64; S.attn_splits = 8;
+    S.splitk_partials = 65536; S.kvg_rows = 16; S.kvg_entry = 32;
+    S.win = 64; S.n_layer = 30; S.n_embd = 2816; S.xdim = 8192; S.q_dim = 8192;
+    S.kv_dim = 2048; S.max_hd = 512; S.n_ff = 2112; S.n_head = 16; S.n_ctx = 512;
+    S.n_vocab = 262144; S.logit_rows = 16; S.n_batch = 64;
+    S.k_bytes = S.v_bytes = 56623104;
+    S.kvg = true; S.kvg_layers = 29; S.kvg_row = 221184;
+    S.moe_gemma = true; S.n_ff_exp = 704;
+    S.tc2 = true; S.xh_cap = 16384;
+    S.n_expert = 128; S.moe_used = 8; S.twin = true;
+    return S;
+}
+
+static void test_gpu_inst_rows(void) {
+    static const struct { const char *name; uint64_t bytes; } want[] = {
+        { "kc", 56623104 }, { "vc", 56623104 }, { "kvg_tab", 928 }, { "kvg_dev", 3538944 },
+        { "kvg_pos", 64 }, { "x", 720896 }, { "xb", 2097152 }, { "xb2", 2097152 },
+        { "q", 2097152 }, { "kt", 524288 }, { "vt", 524288 }, { "hb", 540672 },
+        { "hb2", 540672 }, { "att", 2097152 }, { "vcol_pos", 256 }, { "vcol_kcp", 512 },
+        { "vcol_vcp", 512 }, { "attn_part", 16842752 }, { "logits", 16777216 }, { "xsc", 256 },
+        { "xh", 2097152 }, { "pos_dev", 4 }, { "moe_logits", 32768 }, { "moe_eout", 720896 },
+        { "moe_sel", 2048 }, { "moe_selw", 2048 }, { "moe_hb", 360448 }, { "moe_hb2", 360448 },
+        { "moe_gath", 720896 }, { "moe_dout", 720896 }, { "moe_gidx", 2048 }, { "moe_gw", 2048 },
+        { "moe_gpos", 2048 }, { "moe_gsel", 2048 }, { "moe_slots", 5767168 }, { "g_scr", 3604480 },
+    };
+    const int nw = (int)(sizeof want / sizeof *want);
+    model_gpu_inst_shape S = gemma4_26b_shape();
+    model_gpu_row r[MGB_COUNT];
+    int n = model_gpu_inst_rows(&S, r);
+    ck(n == nw, "gemma-4-26B's second slot: the table has the 36 allocations measured before it existed");
+    int same = n == nw;
+    for (int i = 0; same && i < n; i++)
+        same = !strcmp(model_gpu_buf_name(r[i].id), want[i].name) && r[i].bytes == want[i].bytes;
+    ck(same, "... each one's name and bytes, in the measured order");
+    ck(model_gpu_inst_bytes(&S) == 176044516ull, "... 176,044,516 bytes in all");
+    // the conditional rows, each on its own condition
+    model_gpu_inst_shape T = S;
+    T.v_shared = true;
+    n = model_gpu_inst_rows(&T, r);
+    ck(n == nw - 1 && r[1].id == MGB_KVG_TAB, "an absorbed-MLA cache (V is K's rows) allocates no vc");
+    T = S; T.k_bytes = 0; T.v_bytes = 0;
+    n = model_gpu_inst_rows(&T, r);
+    ck(r[0].bytes == 256 && r[1].bytes == 256, "a device split with no KV rows allocates the 256-byte stand-ins");
+    T = S; T.kvg = false;
+    ck(model_gpu_inst_rows(&T, r) == nw - 3, "the KV gather off: its three rows go");
+    T = S; T.twin = false; T.limb = true;
+    n = model_gpu_inst_rows(&T, r);
+    int lq = -1;
+    for (int i = 0; i < n; i++) if (r[i].id == MGB_MOE_LQ) lq = i;
+    ck(n == nw - 3 + 4 && lq >= 0 && r[lq].bytes == 64ull * 2816 * 3 && r[lq + 1].bytes == 4ull * 64 * 88,
+       "moe-limb: four rows at the wider expert input (n_embd here), max(window, picks) columns");
+    T = S; T.qwen35 = true; T.q35_mixdim = 16384; T.q35_convdim = 8192; T.ssm_inner = 4096;
+    T.ssm_v_heads = 32; T.q35_hist = 0; T.q35_state = 1000;
+    n = model_gpu_inst_rows(&T, r);
+    int hist = -1;
+    for (int i = 0; i < n; i++) if (r[i].id == MGB_Q35_HIST) hist = i;
+    ck(n == nw + 10 && hist >= 0 && r[hist].bytes == 4 && r[hist + 1].bytes == 4000,
+       "qwen35: ten recurrent rows; an empty conv history still allocates one float");
+    T = S; T.n_expert = 0; T.moe_gemma = false; T.twin = false;
+    ck(model_gpu_inst_rows(&T, r) == 22, "a dense model: no MoE rows and no gemma-4 scratch");
+    T = S; T.mtp = true; T.mtp_hcd = 2816; T.mtp_snap = true; T.snap_rows = 8; T.q35_state = 10; T.q35_hist = 0;
+    n = model_gpu_inst_rows(&T, r);
+    ck(n == nw + 9 && r[8].id == MGB_MTP_H && r[8].bytes == 4ull * 64 * 2816 &&
+       r[15].id == MGB_SNAP_STATE && r[15].bytes == 4ull * 10 * 8 && r[16].bytes == 4ull * 8,
+       "a NextN/MTP block on the device: seven rows after xb2, and a qwen35 verify's two snapshot rows");
+    model_gpu_row b[4];
+    ck(model_gpu_batch_rows(64, 262144, b) == 4 && b[0].bytes == 4ull * 64 * 262144 && b[3].bytes == 512,
+       "the gate batch: MVB logit rows, positions and KV row offsets");
+}
+
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     gpu_tables_rows_are_whole();
     test_qwen4_checked_geometry();
     moe_host_default_table();
     test_gpu_window();
     test_gpu_budget();
+    test_gpu_inst_rows();
     test_multislot_is_not_billed_once();
     test_budget_is_never_exceeded();
     test_degenerate_inputs();

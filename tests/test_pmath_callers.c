@@ -46,7 +46,9 @@ static const char *out(float f, char *buf) {
 static const uint32_t NANS[] = { 0x7fc00000u, 0xffc00000u, 0x7fc12345u, 0xffd2468au, 0x7f800001u };
 enum { NNAN = (int)(sizeof(NANS) / sizeof(NANS[0])) };
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     for (int k = 0; k < NNAN; k++) {
         float q = flt(NANS[k]);
         printf("NaN %08" PRIx32 ": sample_pick [0, NaN] top_k 2:", NANS[k]);

@@ -360,7 +360,9 @@ static void iq2xxs_known_block(void) {
     stage_block_matches(T_IQ2_XXS, blk, stage_iq2xxs, "IQ2_XXS known block");
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     f16_init();
     // 1. the 7-bit sign index expands to the table entry, all 128
     for (unsigned i = 0; i < 128; i++)

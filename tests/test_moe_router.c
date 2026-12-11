@@ -81,7 +81,9 @@ static float *run_logits(const char *path, int *n_vocab_out,
     return out;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *stem = argc > 1 ? argv[1] : "test-moe";
     char path[512];
 

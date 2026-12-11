@@ -6,7 +6,9 @@
 #include <string.h>
 
 #ifdef _WIN32
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     printf("spawn-eintr: skip (POSIX EINTR waitpid test)\n");
     return 0;
 }
@@ -21,7 +23,9 @@ static void on_alarm(int sig) {
     alarm_hits++;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     struct sigaction sa = {0}, old = {0};
     sa.sa_handler = on_alarm;
     sigemptyset(&sa.sa_mask);

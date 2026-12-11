@@ -62,7 +62,9 @@ static void write_bad_arch_gguf(const char *path) {
     free(w.b);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     const char *path = "bad-arch-load.gguf";
     write_bad_arch_gguf(path);
 

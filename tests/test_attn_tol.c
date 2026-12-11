@@ -246,7 +246,9 @@ static void top1_stats(const config *a, const config *b, int n_vocab,
     }
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *path = argc > 1 ? argv[1] : "test.gguf";
     // argv[2]: GPU layers, or "q8" to store the KV cache quantized. The q8
     // cache is not a variant of the same code -- kv_dot_coop has a separate

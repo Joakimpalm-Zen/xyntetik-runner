@@ -316,7 +316,9 @@ static long diff16(const unsigned char *a, const unsigned char *b, size_t bytes,
     return n;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     f16_init();
     // the scalar route: the tensor-core GEMM's bits are its own tolerance
     // class (test-tc-tol), so it is pinned off here as kv-tol pins it

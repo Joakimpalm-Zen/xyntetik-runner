@@ -62,7 +62,9 @@ static void expect_false(const char *what, const uint8_t *b, size_t size) {
     }
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     uint8_t b[SIZE], c[SIZE];
     valid(b);
     char out[96] = "";

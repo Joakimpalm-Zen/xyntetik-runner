@@ -304,7 +304,9 @@ static const char MSG_BODY[] =
     "\"tool_use_id\":\"toolu_1\",\"content\":\"" RES_MARK "\"}]}],"
     "\"tools\":[{\"name\":\"get_time\",\"input_schema\":{\"type\":\"object\"}}]}";
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     sweep("chat/chatml",     handle_chat,      TMPL_CHATML,  CHAT_BODY);
     sweep("chat/harmony",    handle_chat,      TMPL_HARMONY, CHAT_BODY);
     sweep("responses/chatml", handle_responses, TMPL_CHATML,  RESP_BODY);

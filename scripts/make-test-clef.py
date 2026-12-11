@@ -15,7 +15,7 @@ import os
 import struct
 import sys
 
-from gguf_fixture import s, ku, kf, ks, kb, kas, kaf, kai, kau, ones
+from gguf_fixture import s, ku, kf, ks, kb, kas, kaf, kai, kau, ones, write_atomic
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else "test-clef.gguf"
 if str(OUT).startswith("-"):
@@ -140,9 +140,12 @@ for name, dims, payload in t:
     info += struct.pack("<IQ", 0, off)
     off = (off + len(payload) + 31) & ~31
 head = struct.pack("<IIQQ", 0x46554747, 3, len(t), len(kvs)) + meta + info
-with open(OUT, "wb") as f:
+def _write_clef(f):
     f.write(head + b"\0" * ((-len(head)) % 32))
     for _, _, payload in t:
         f.write(payload)
         f.write(b"\0" * ((-len(payload)) % 32))
+
+
+write_atomic(OUT, _write_clef)
 print(f"wrote {OUT}")

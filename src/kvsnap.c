@@ -3,6 +3,7 @@
 #include "kvsnap.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -414,8 +415,14 @@ static bool load_one(engine *e, const char *id, const char *name, bool slot, sbu
                  "this server's cache is %s (--kv)", name, kt, kv_type_of(e->m));
             break;
         }
-        int snap_n = (int)jv_num(jv_get(man, "tokens"), 0);
-        int snap_ctx = (int)jv_num(jv_get(man, "n_ctx"), 0);
+        int snap_n = 0, snap_ctx = 0;
+        jv *nctx_v = jv_get(man, "n_ctx");
+        if (!jv_int_range(jv_get(man, "tokens"), 0, INT_MAX, &snap_n) ||
+            (nctx_v && nctx_v->type != J_NULL && !jv_int_range(nctx_v, 1, INT_MAX, &snap_ctx))) {
+            fail(err, 409, "snapshot_record_invalid", "the manifest of %s has an "
+                 "invalid tokens or n_ctx field", name);
+            break;
+        }
         if (snap_n >= e->m->n_ctx) {
             fail(err, 409, "snapshot_model_mismatch",
                  "snapshot %s holds %d tokens (saved at context %d), which does not fit "

@@ -309,7 +309,9 @@ static void top1_stats(const config *a, const config *b, int n_vocab,
     }
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *path = argc > 1 ? argv[1] : "test.gguf";
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--kernel") && i + 1 < argc) g_kernel = argv[++i];

@@ -38,7 +38,9 @@ static bool load(model_t *m, const char *path) {
     return false;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *prefix = argc > 1 ? argv[1] : "test-moe-fixture";
     char dense_path[512], moe_path[512];
     snprintf(dense_path, sizeof(dense_path), "%s.dense.gguf", prefix);

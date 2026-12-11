@@ -227,7 +227,9 @@ static void sign_directional(model_t *m, const int32_t *toks, float **g, int onl
     CHECK(best <= 0.01, "%s: the directional derivative's best agreement %.3g is outside 1%%", what, best);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *base = argc > 1 ? argv[1] : "test.gguf";
     const char *q8 = argc > 2 ? argv[2] : "test-q8.gguf";
     f16_init();

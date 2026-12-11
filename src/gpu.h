@@ -30,12 +30,20 @@ bool   gpu_unified_memory(void);
 // itself. false without a loaded device or where the OS publishes none.
 bool   gpu_os_vidmem(const model_t *m, uint64_t *budget, uint64_t *usage,
                      uint64_t *nonlocal);
-// The offload budget a load would split against right now, computed the way
-// the CUDA loader computes it (driver free view, bounded by the OS video
-// memory budget and --reserve-vram) with the loader's headroom beside it.
-// For `--fit`, which has no model to load. false when there is no discrete
-// device: Metal and integrated CUDA share one pool with the CPU, where the
-// RAM figure already is the answer.
+// Effective device placement budget, computed in one place for every placement
+// and fit path (generic CUDA loader, --fit, --kv-ring auto, auto-fit context,
+// and inkling2_loop's CUDA route). Reads driver free/total memory and the OS
+// video-memory budget (WDDM QueryVideoMemoryInfo, or RUNNER_TEST_GPU_OS_BUDGET)
+// and feeds them through model_gpu_budget_plan().
+// `already_held` is bytes already allocated by this placement before the query
+// (0 for the generic loader; fit_reserved_bytes() for inkling2_loop), deducted
+// from --reserve vram=P. On an integrated CUDA device, returns false unless
+// `allow_integrated` is true (generic --fit / --kv-ring treat unified memory
+// through the RAM budget; inkling2_loop and explicit reserve sizing read it).
+bool   gpu_device_budget(int reserve_vram_pct, uint64_t already_held,
+                         bool allow_integrated, model_gpu_budget_info *out);
+// Convenience wrapper over gpu_device_budget(..., 0, false, &bi) for callers
+// that only need the discrete-GPU offload budget and headroom.
 bool   gpu_offload_budget(int reserve_vram_pct, uint64_t *budget,
                           uint64_t *headroom);
 // The GPU-side fit ceiling, which is NOT the same number as free RAM: on
@@ -321,6 +329,11 @@ unsigned long gpu_splitk_twin_dispatches(void);
 // and has not freed), or -1 where the backend does not count them. A model
 // loaded and freed must leave it where it was (tests/test_cuda_teardown.c).
 long gpu_live_buffers(void);
+// R3.82.6: the last device instance this process could not allocate: what its
+// buffers needed in all, what was free when it began, and the buffer refused.
+// false when none was refused (and on a backend that does not count them).
+bool gpu_instance_shortfall(uint64_t *need, uint64_t *free_bytes,
+                            const char **what, uint64_t *what_bytes);
 // R6.90: NULL, or the first kernel module that did not load on a device that
 // was up, with the CUDA error and the driver's JIT log. A gate that finds no
 // engaged device asks this before it skips (tests/gate_gpu.h): a module the
@@ -733,7 +746,10 @@ float     *gpu_spec_logits(model_t *m, int row);
 // decode fusion is on; "" when the backend has none to add.
 const char *gpu_route_detail(const model_t *m);
 
-gpu_batch *gpu_batch_create(model_t **seqs, int n);
+// Group n sequences loaded from one file into a reusable microbatch context.
+// NULL = this backend/model cannot batch, and the caller decodes one by one;
+// when why is non-NULL and why_cap > 0, writes a human-readable decline reason.
+gpu_batch *gpu_batch_create(model_t **seqs, int n, char *why, size_t why_cap);
 void       gpu_batch_free(gpu_batch *b);
 // Evaluate one token for each of the n sequences named by idx (indices into
 // the create() array). tok[i]/pos[i] are that sequence's token and KV write
@@ -756,6 +772,8 @@ bool       gpu_recurrent_rescue(model_t *m);
 // them, and that reference, once the batch can no longer step (its lead gave
 // up its backend). The batch then declines every step. No-op otherwise.
 void       gpu_batch_release_orphaned(gpu_batch *b);
+// True once the batch's device side has been released (orphaned) or b is NULL.
+bool       gpu_batch_is_orphaned(const gpu_batch *b);
 // Did the last successful decode use non-identity Metal GEMM tiles for any
 // weight product? A policy switch alone is not evidence that a tile ran.
 bool       gpu_batch_tiles_used(const gpu_batch *b);

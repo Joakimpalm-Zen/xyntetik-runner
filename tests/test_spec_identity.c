@@ -77,7 +77,9 @@ static bool load(model_t *m, const char *path, bool cpu) {
     return true;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *path = argc > 1 ? argv[1] : "test.gguf";
     bool cpu = argc > 2 && strcmp(argv[2], "cpu") == 0;
     bool lazy = argc > 2 && strcmp(argv[2], "lazy") == 0;

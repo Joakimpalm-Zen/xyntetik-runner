@@ -469,7 +469,9 @@ static void test_kv_dump_refuses_cuda(const char *path) {
     slot_close(&s);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *path = argc > 1 ? argv[1] : "test.gguf";
     bool kv_dump_mode = argc > 2 && strcmp(argv[2], "--kv-dump") == 0;
     // Probe whether a usable CUDA device is available.

@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <float.h>
 #include <stdint.h>
 #include <errno.h>
 
@@ -467,6 +468,38 @@ bool jv_str_ok(jv *v) {
 }
 double jv_num(jv *v, double dflt) {
     return (v && v->type == J_NUM) ? v->num : dflt;
+}
+bool jv_int_range(const jv *v, int lo, int hi, int *out) {
+    if (!v || v->type != J_NUM || v->num_text || lo > hi) return false;
+    double d = v->num;
+    if (!fp_finite_f64(d) || d < (double)lo || d > (double)hi) return false;
+    int iv = (int)d;
+    if ((double)iv != d) return false;
+    *out = iv;
+    return true;
+}
+bool jv_int(const jv *v, int *out) {
+    return jv_int_range(v, INT_MIN, INT_MAX, out);
+}
+bool jv_float_range(const jv *v, double lo, double hi, float *out) {
+    // Any finite double with |d| < 2^128 - 2^103 (0x1.ffffffp+127) rounds to a
+    // finite binary32 in [-FLT_MAX, FLT_MAX] (for example, "%.9g" serializes
+    // FLT_MAX as 3.40282347e+38). Clamp that half-ULP tail in double before
+    // narrowing so the double-to-float cast stays inside [-FLT_MAX, FLT_MAX].
+    static const double f32_lim = 0x1.ffffffp+127;
+    if (!v || v->type != J_NUM || lo > hi) return false;
+    double d = v->num;
+    if (!fp_finite_f64(d) || d <= -f32_lim || d >= f32_lim) return false;
+    if (d > (double)FLT_MAX) d = (double)FLT_MAX;
+    if (d < -(double)FLT_MAX) d = -(double)FLT_MAX;
+    if (d < lo || d > hi) return false;
+    float f = (float)d;
+    if (!fp_finite_f32(f)) return false;
+    *out = f;
+    return true;
+}
+bool jv_float(const jv *v, float *out) {
+    return jv_float_range(v, -(double)FLT_MAX, (double)FLT_MAX, out);
 }
 bool jv_bool(jv *v, bool dflt) {
     return (v && v->type == J_BOOL) ? v->b : dflt;

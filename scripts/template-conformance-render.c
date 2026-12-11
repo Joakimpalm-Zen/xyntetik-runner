@@ -523,7 +523,9 @@ static int do_detect(jv *jobs, sbuf *out) {
     return 0;
 }
 
+#include "../tests/test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     // Winsock must be started before any socket call; on POSIX this is the
     // no-op the same function already is for runner's own main.
     sock_init();

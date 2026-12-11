@@ -92,7 +92,9 @@ static void check_backend(int backend, const char *name, const uint8_t *buf, con
     }
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     size_t big = (size_t)1 << 21;
     uint8_t *buf = malloc(big), *as = malloc(1000000);
     if (!buf || !as) return 2;

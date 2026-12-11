@@ -91,7 +91,9 @@ static void check_bits(void) {
     if (!bad) ck(1, "the attention scale's bits are the strict computation's at widths 24 to 256, and MLA's at qk 192");
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *g27 = argc > 1 ? argv[1] : "test-gemma3-62.gguf";
     const char *g1  = argc > 2 ? argv[2] : "test-gemma3-26.gguf";
     // 62 blocks: the 27B's rule, 1 / sqrt(n_embd / n_head) = 1 / sqrt(16)

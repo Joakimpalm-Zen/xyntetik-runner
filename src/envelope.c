@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdarg.h>
@@ -1182,11 +1183,13 @@ static void append_tool_calling(jv *m, char *out, int cap) {
 
     jv *tr = jv_get(tc, "truncation_recovery");
     if (tr && tr->type == J_OBJ) {
-        int passed = (int)jv_num(jv_get(tr, "rungs_passed"), 0);
-        int total  = (int)jv_num(jv_get(tr, "rungs_total"), 0);
-        summary_add(parts, sizeof parts, &p, "%struncation %d/%d",
-                    sep, passed, total);
-        sep = ", ";
+        int passed = 0, total = 0;
+        if (jv_int_range(jv_get(tr, "rungs_passed"), 0, INT_MAX, &passed) &&
+            jv_int_range(jv_get(tr, "rungs_total"), 0, INT_MAX, &total)) {
+            summary_add(parts, sizeof parts, &p, "%struncation %d/%d",
+                        sep, passed, total);
+            sep = ", ";
+        }
     }
     jv *ss = jv_get(tc, "schema_shape");
     if (ss && ss->type == J_OBJ) {

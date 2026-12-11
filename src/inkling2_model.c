@@ -553,6 +553,7 @@ typedef struct ink2_share {
     int host_exp_layers;     // R4.48.52: the layers whose expert body runs on the host (a stack of theirs is there)
     size_t fit_buffers;      // R4.48.54: the 'dev buffers' term the placement counted (fit_reserved_bytes at its fit)
     int reserve_pct; size_t reserve_b;   // R6.139: --reserve vram=P and the bytes it caps the placement at (0: none)
+    bool os_known, os_bound; size_t os_budget, os_usage, os_avail;   // R6.141: OS video-memory budget (WDDM / seam)
     uint64_t lad[2][4]; int lad_n;   // R4.48.59: the ladder's stacks on the host (ink2_rt.lad) and their count,
     size_t lad_b, lad_short;         // their raw bytes, and how many bytes short the whole placement was
     int refs;
@@ -674,6 +675,7 @@ typedef struct {
     int prompt_T; size_t prompt_b; const char *prompt_why;
     int lad_n; size_t lad_b, lad_short;   // R4.48.59: the ladder's stacks on the host, their raw bytes, the shortfall
     int reserve_pct; size_t reserve_b;   // R6.139: --reserve vram=P and P% of the device's total (0: none)
+    bool os_known, os_bound; size_t os_budget, os_usage, os_avail;   // R6.141: OS video-memory budget (WDDM / seam)
 } ink2_dev_terms;
 // R4.48.59: give up the least. When the whole placement does not fit, the expert stacks go to the host one at a time
 // in a fixed order (oracle's O1) until the rest fits, and --cpu-moe's placement only when every stack would have to
@@ -786,8 +788,7 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
     const char *capv = getenv("RUNNER_INKLING2_CUDA_TEST_FREE");   // TEST-ONLY: the free figure the fit reads, capped
     const char *pf = getenv("RUNNER_INKLING2_CUDA_TEST_PUT_FAIL");
     size_t need_w = 0, fr = 0, lad_short = 0;
-    char rw[40] = "";   // R6.139: the sentences below name the reservation their free figure stayed within
-    if (reserve_pct > 0) snprintf(rw, sizeof rw, " within --reserve vram=%d", reserve_pct);
+    char rw[96] = "";   // R6.139 / R6.141: name the binding cap (OS video-memory budget or --reserve vram=P)
     memset(r->lad, 0, sizeof r->lad);
     r->lad_n = 0;
     bool lad_ok = false;
@@ -802,6 +803,7 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
         const bool exp_dev = !cm && gpu_ink2_experts_ok(h) && !(ne && !strcmp(ne, "1"));
         dev_walk c = { r, cm, 0, 0, -1, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, { 0 }, 0, 0, 0 };
         size_t tot = 0;
+        model_gpu_budget_info bi;
         // the output buffer holds T rows of every product but the head, and at least one head row: a forward asks for
         // its last row only (INK2_LOGITS_LAST); a keep-all forward's head runs its columns in groups (gpu_ink2_lin)
         size_t y_rows = 0;
@@ -819,18 +821,26 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
             (gpu_ink2_msg_ok(h) && sp->loop_gate_rank > 0 && !gpu_ink2_reserve_msg(h, (int)T, sp->hidden, sp->loop_gate_rank)) ||
             (block_dev && !gpu_ink2_reserve_block(h, (int)T, sp->hidden, c_max, nkv_max * sp->conv_k,
                                                   nh_max * sp->d_rel, q_max)) ||
-            !gpu_mem_info(&fr, &tot)) {
+            !gpu_device_budget(reserve_pct, fit_reserved_bytes(h), true, &bi)) {
             snprintf(sh->why, sizeof sh->why, "inkling2_loop has no weights the device computes, or no room for its "
                      "products' buffers, on %s", dev);
             break;
         }
+        // R6.139 / R6.141: one budget function (gpu_device_budget -> model_gpu_budget_plan) bounds the driver's free
+        // figure by the OS video-memory budget (WDDM / RUNNER_TEST_GPU_OS_BUDGET) and --reserve vram=P less buffers.
+        tot = (size_t)bi.driver_total;
+        fr = (size_t)bi.budget;
         if (capv && *capv) { const size_t cv = (size_t)strtoull(capv, NULL, 10); if (cv < fr) fr = cv; }
-        // R6.139: --reserve vram=P caps this route's placement as it caps the generic route's budget
-        // (model_gpu_budget): everything the fit counts stays within P% of the device's total, so the free figure is
-        // at most that less the buffers reserved above (this process's too)
-        const size_t rsv = reserve_pct > 0 ? tot / 100 * (size_t)reserve_pct : 0;
-        if (rsv) { const size_t held = fit_reserved_bytes(h), left = rsv > held ? rsv - held : 0; if (left < fr) fr = left; }
+        const size_t rsv = (size_t)bi.reserve_cap;
         sh->reserve_pct = reserve_pct; sh->reserve_b = rsv;
+        sh->os_known = bi.os_known; sh->os_bound = bi.os_bound;
+        sh->os_budget = (size_t)bi.os_budget; sh->os_usage = (size_t)bi.os_usage; sh->os_avail = (size_t)bi.os_avail;
+        if (bi.os_bound)
+            snprintf(rw, sizeof rw, " within the OS video-memory budget (%.2f GB)", bi.os_avail / 1e9);
+        else if (reserve_pct > 0)
+            snprintf(rw, sizeof rw, " within --reserve vram=%d", reserve_pct);
+        else
+            rw[0] = 0;
         if (k == 0) need_w = c.need;
         sh->fit_free = fr;
         if (dry) {   // field by field: a later placement's terms must not wipe the whole placement's
@@ -843,6 +853,8 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
             dry->host_types = c.host_types; dry->host_exp_types = c.host_exp_types; dry->host_scaled = c.host_scaled;
             dry->lad_n = c.lad_n; dry->lad_b = c.lad_b; dry->lad_short = lad_short;
             dry->reserve_pct = reserve_pct; dry->reserve_b = rsv;
+            dry->os_known = bi.os_known; dry->os_bound = bi.os_bound;
+            dry->os_budget = (size_t)bi.os_budget; dry->os_usage = (size_t)bi.os_usage; dry->os_avail = (size_t)bi.os_avail;
             if (k == 0) { dry->whole = true; dry->w_weights = c.need; dry->w_small = small; dry->w_slots = inst; dry->w_reserved = dry->reserved;
                        dry->w_host_n = c.host_n; }
         }
@@ -1215,7 +1227,7 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     }
     const char *pf = getenv("RUNNER_INKLING2_CUDA_TEST_PUT_FAIL"), *ne = getenv("RUNNER_INKLING2_CUDA_TEST_NO_EXP");
     const char *capv = getenv("RUNNER_INKLING2_CUDA_TEST_FREE"), *nav = getenv("RUNNER_INKLING2_CUDA_TEST_NO_ATTN");
-    const char *nbv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_BLOCK");
+    const char *nbv = getenv("RUNNER_INKLING2_CUDA_TEST_NO_BLOCK"), *osbv = getenv("RUNNER_TEST_GPU_OS_BUDGET");
     // The test request changes the device allocations, so it is part of the share key.
     const bool step_req = step_requested();
     // R4.48.47 stage A (condition 2): the resident prompt's request, in the key beside the step's, read on its own
@@ -1231,9 +1243,9 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
                *umv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_UPLOAD_MERGE")),
                *rbv = ink2_switch_state(getenv("RUNNER_INKLING2_CUDA_DENSE_RB"));
     char key[1280];
-    snprintf(key, sizeof key, "%s|%llu|%llu|%lld|moe %d|%s|c %d|b %d|slots %d|pf %s|ne %s|cap %s|na %s|nb %s|st %d|pd %d|pt %d|ph %s|pp %s|at %s|dc %s|dw %s|dg %s|um %s|rb %s",
+    snprintf(key, sizeof key, "%s|%llu|%llu|%lld|moe %d|%s|c %d|b %d|slots %d|rsv %d|osb %s|pf %s|ne %s|cap %s|na %s|nb %s|st %d|pd %d|pt %d|ph %s|pp %s|at %s|dc %s|dw %s|dg %s|um %s|rb %s",
              m->path, (unsigned long long)fsize, (unsigned long long)fino, (long long)fmt, p->cpu_moe ? 1 : 0, dev,
-             m->n_ctx, m->n_batch, n_slots, pf ? pf : "", ne ? ne : "", capv ? capv : "", nav ? nav : "", nbv ? nbv : "",
+             m->n_ctx, m->n_batch, n_slots, p->reserve_vram_pct, osbv ? osbv : "", pf ? pf : "", ne ? ne : "", capv ? capv : "", nav ? nav : "", nbv ? nbv : "",
              step_req ? 1 : 0, prompt_req ? 1 : 0, prompt_t_cap(), phv ? phv : "", ppv ? ppv : "", atv ? atv : "",
              dcv ? dcv : "", dwv, dgv, umv, rbv);
     pthread_mutex_lock(&g_share_mu);
@@ -1420,9 +1432,15 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
                  "first, the larger first: every weight on the device is %.0f MiB short; a smaller -c or -b that frees as "
                  "much puts them on the device)", sh->lad_n, sh->lad_short / 1048576.0);
     }
-    char rsv_note[96] = "";   // R6.139: the reservation the placement stayed within, beside what it keeps free
+    char rsv_note[224] = "";   // R6.139 / R6.141: reservation and/or binding OS budget, beside what it keeps free
     if (sh->reserve_pct > 0)
         snprintf(rsv_note, sizeof rsv_note, "; within --reserve vram=%d (%.2f GB)", sh->reserve_pct, sh->reserve_b / 1e9);
+    if (sh->os_bound) {
+        const size_t o = strlen(rsv_note);
+        snprintf(rsv_note + o, sizeof rsv_note - o,
+                 "; bounded by OS video-memory budget (%.2f GB of %.2f GB in use, %.2f GB available)",
+                 sh->os_usage / 1e9, sh->os_budget / 1e9, sh->os_avail / 1e9);
+    }
     fprintf(stderr, "inkling2_loop: the weights on CUDA (%s): %d tensors, %.3f GB, their stored rows%s; their products "
                     "on the device%s; attention blocks and resident decode when enabled%s%s%s; %zu MiB of the device "
                     "kept free%s\n", dev, r->n_dev,
@@ -2078,6 +2096,9 @@ static void ink2_json_tail(fj *w, const ink2_json_host *h, const ink2_dev_terms 
         fj_u64(w, "non_weight_bytes", rest);
         fj_u64(w, "free_bytes", t->free_b);
         fj_u64(w, "total_bytes", t->total_b);
+        fj_u64_or_null(w, "os_budget_bytes", t->os_known, t->os_budget);
+        fj_u64_or_null(w, "os_usage_bytes", t->os_known, t->os_usage);
+        fj_bool(w, "os_budget_bound", t->os_bound);
         fj_end(w);
     }
     fj_end(w);
@@ -2106,7 +2127,7 @@ static void ink2_json_tail(fj *w, const ink2_json_host *h, const ink2_dev_terms 
             fj_obj(w, "placement");
             fj_str(w, "backend", "cuda");
             fj_null(w, "device");
-            fj_u64(w, "budget_bytes", t->total_b);
+            fj_u64(w, "budget_bytes", t->free_b);
             fj_null(w, "scratch_and_headroom_bytes");
             fj_null(w, "headroom_bytes");
             fj_null(w, "per_kv_format");
@@ -2286,6 +2307,10 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
         TXT("  dev reserve   %.2f GiB (%zu bytes: --reserve vram=%d, %d%% of the device's %zu bytes; the placement, its "
                "buffers included, stays within it)\n", t.reserve_b / 1073741824.0, t.reserve_b, t.reserve_pct, t.reserve_pct,
                t.total_b);
+    if (t.os_known)
+        TXT("  dev os budget %.2f GiB (%zu bytes: OS video memory budget %.2f GiB, %.2f GiB in use%s)\n",
+            t.os_avail / 1073741824.0, t.os_avail, t.os_budget / 1073741824.0,
+            t.os_usage / 1073741824.0, t.os_bound ? "; bounds the fit" : "");
     TXT("  non-weight    %.2f GiB (%zu bytes: everything above but the weights)\n", rest / 1073741824.0, rest);
     if (t.whole) {
         const size_t wrest = t.w_reserved + t.w_small + t.w_slots + t.kept;
@@ -2294,8 +2319,10 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
                t.w_host_n > 0 ? "every weight the CUDA products run on the device" : "every weight on the device",
                t.placed == 'W' && !t.lad_n ? "the placement above" : "what a device holding it would need");
     }
+    const char *cap_note = t.os_bound ? "; bounded by the OS video-memory budget"
+                         : t.reserve_pct > 0 ? "; at most the reserve less the buffers" : "";
     TXT("  dev free      %.2f GiB of %.2f GiB (after the context, the module and the buffers%s)\n",
-           t.free_b / 1073741824.0, t.total_b / 1073741824.0, t.reserve_pct > 0 ? "; at most the reserve less the buffers" : "");
+        t.free_b / 1073741824.0, t.total_b / 1073741824.0, cap_note);
     const char *dv = t.placed == 'W' ? "FITS" : "DOES NOT FIT";
     int dv_kind = kind;   // the cache the device verdict names
     // the generic vocabulary: FITS WITH --kv q8 when the f32 cache leaves the weights off the device and q8 does not

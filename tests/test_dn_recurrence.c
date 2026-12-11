@@ -89,7 +89,9 @@ static void run(int nh, int ng, int hv, int T, uint64_t seed) {
     free(nw);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     run(4, 2, 128, 77, 0x2545F4914F6CDD1Dull);
     run(3, 3, 64, 40, 0x9E3779B97F4A7C15ull);
     run(4, 2, 40, 33, 0xD1B54A32D192ED03ull);

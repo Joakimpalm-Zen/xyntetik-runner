@@ -288,7 +288,9 @@ static void fd_checks(model_t *m, const int32_t *toks, const float *w,
            "directional best rel %.5f over %ld coords\n", what, base, worst, best, n_sel);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *base = argc > 1 ? argv[1] : "test.gguf";
     const char *adapter = argc > 2 ? argv[2] : "test-lora.full.gguf";
     f16_init();

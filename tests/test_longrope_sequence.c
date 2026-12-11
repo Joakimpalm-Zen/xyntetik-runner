@@ -85,7 +85,9 @@ static float *whole(slot *s, const int32_t *t, int n) {
     return snap(&s->m, engine_feed(&s->e, t, n));
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc > 1) g_path = argv[1];
     slot at_orig, wide, cold, one;
     if (!slot_open(&at_orig, ORIG) || !slot_open(&wide, CTX) || !slot_open(&cold, CTX) ||

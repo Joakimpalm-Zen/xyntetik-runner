@@ -697,13 +697,20 @@ typedef struct {
     // the context was held to qsa_budget for a device route (runtime_context); if the device then does not
     // start, model_alloc_runtime decides the context again for the CPU route (R22.11 PR 3a)
     bool   qsa_device_held;
-    int   *qsa_slot;                         // [n_layer]
+    int   *qsa_slot;                         // [n_layer + 1]: the trunk's, then the MTP head's block (R22.15)
     float *qsa_kraw, *qsa_kgrp;              // [slots][n_ctx][dim], [slots][qsa_groups][dim]
     float *qsa_q, *qsa_k;                    // scratch [B][heads * dim], [B][dim]
     float *qsa_score;                        // scratch [B][2 * qsa_groups]
     float *qsa_gap;                          // [B]: last kept minus first dropped score
     uint8_t *qsa_keep;                       // [B][qsa_groups]: the complete groups row b attends
     uint8_t *qsa_masked;                     // [B]: row b attends a selection, not every position
+    // R22.15: the MTP head's block selects as the trunk's layers do. RUNNER_MTP_QSA_REUSE=1, a developer
+    // switch measured beside the default and never the default, has a draft step's row attend step 0's
+    // selection instead: the groups the head's last true row kept (qsa_head_keep0, its own incomplete group's
+    // start qsa_head_from0) while mtp_stepping, with qsa_head_from the start in force (-1: the row's own)
+    uint8_t *qsa_head_keep0;                 // [qsa_groups]
+    int    qsa_head_from0, qsa_head_from;
+    bool   qsa_head_masked0, mtp_stepping;
     float       *hc_head_norm;                  // [hc * n_embd]
     gguf_tensor *hc_head_down, *hc_head_up;
     float       *x_hc, *hc_inject, *hc_mix_lo;  // scratch
@@ -1135,6 +1142,35 @@ int       gpu_plan_expert_banks(const bool *is_moe, const uint64_t *bank,
 // sixteenth of the budget, since a flat 512 MiB let a 12 GB card fill to
 // 11.7 GB and page, and a 16 GB slice run its last allocation into the
 // wall. Public so the arithmetic is gated without a card.
+// R6.141: ONE pure budget calculation feeding every CUDA placement and fit
+// path (generic loader, --fit, --kv-ring auto, auto-fit context, and
+// inkling2_loop). `already_held` is bytes already allocated by this placement
+// before the query (0 for the generic loader; fit_reserved_bytes() for
+// inkling2_loop) and is deducted from --reserve vram=P's share of total VRAM;
+// `driver_free` and `os_budget - os_usage` already reflect it.
+typedef struct {
+    uint64_t budget;        // effective remaining device budget (bytes)
+    uint64_t headroom;      // generic loader headroom: max(512 MiB, budget / 32)
+    uint64_t driver_free;   // driver's free view (bytes)
+    uint64_t driver_total;  // device's total memory (bytes)
+    uint64_t os_budget;     // OS video-memory budget for this process (0 if !os_known)
+    uint64_t os_usage;      // OS video-memory usage for this process (0 if !os_known)
+    uint64_t os_avail;      // os_budget > os_usage ? os_budget - os_usage : 0
+    uint64_t reserve_cap;   // driver_total / 100 * reserve_pct (0 if reserve_pct <= 0)
+    bool     os_known;      // true when an OS budget (or test seam) was supplied
+    bool     os_bound;      // true when os_avail strictly narrowed the effective budget
+    bool     reserve_bound; // true when --reserve vram=P strictly narrowed the effective budget
+} model_gpu_budget_info;
+
+uint64_t  model_gpu_budget_plan(uint64_t driver_free, uint64_t driver_total,
+                                bool os_known, uint64_t os_budget, uint64_t os_usage,
+                                int reserve_pct, uint64_t already_held,
+                                model_gpu_budget_info *out);
+// Parse RUNNER_TEST_GPU_OS_BUDGET="<budget_bytes>[,<usage_bytes>]". Pure,
+// strict decimal parsing (rejects empty, negative, overflow, trailing junk).
+bool      model_parse_os_budget_seam(const char *s, uint64_t *budget,
+                                     uint64_t *usage);
+
 uint64_t  model_gpu_budget(uint64_t driver_free, uint64_t driver_total,
                            bool os_known, uint64_t os_budget, uint64_t os_usage,
                            int reserve_pct, uint64_t *headroom);
@@ -1920,6 +1956,73 @@ gpu_act_cost model_gpu_act_cost(uint64_t n_embd, uint64_t xdim, uint64_t q_dim,
 // (cuda.c cuda_instance_dims) and --fit both charge this one figure.
 enum { MODEL_GPU_REC_NONE, MODEL_GPU_REC_DELTANET, MODEL_GPU_REC_MAMBA2 };
 #define MODEL_GPU_MVB 64   // cuda.c MVB, the activation rows of a scratch buffer
+// R3.82.6: the device buffers one CUDA instance allocates (every --parallel
+// slot, and a draft model), by name and bytes, in the order cuda.c allocates
+// them. cuda.c builds the shape (the model's widths, the window, and the route
+// decisions the device and the switches make) and allocates exactly these
+// rows, so a list and an allocation cannot disagree; the gate batch's rows
+// (gpu_batch_create) are model_gpu_batch_rows'. Pure: a host test holds the
+// rows for known dimensions. The fills and copies a row needs (the KV and
+// recurrent zeros, the gather and replay tables) are cuda.c's, after the rows.
+typedef enum {
+    MGB_KC, MGB_VC, MGB_KVG_TAB, MGB_KVG_DEV, MGB_KVG_POS,
+    MGB_PLE, MGB_PLE_G, MGB_X, MGB_XB, MGB_XB2,
+    MGB_MTP_H, MGB_MTP_PENDING, MGB_MTP_CAT, MGB_MTP_HID, MGB_MTP_EN, MGB_MTP_HN, MGB_MTP_ROWS,
+    MGB_SNAP_STATE, MGB_SNAP_HIST,
+    MGB_X_HC, MGB_HC_XN, MGB_HC_GATE, MGB_HC_LO, MGB_HC_INJECT, MGB_SPLITK,
+    MGB_Q, MGB_KT, MGB_VT, MGB_MLA_BUF, MGB_HB, MGB_HB2, MGB_Q8X_Q, MGB_Q8X_D,
+    MGB_SHEXP_IN, MGB_SHEXP_G, MGB_SHEXP_U, MGB_SHEXP_O, MGB_SHEXP_GATE,
+    MGB_ATT, MGB_VCOL_POS, MGB_VCOL_KCP, MGB_VCOL_VCP, MGB_ATTN_PART, MGB_LOGITS, MGB_XSC,
+    MGB_XH, MGB_I8_XQ, MGB_I8_XD, MGB_I8_XS, MGB_POS_DEV,
+    MGB_Q35_MIX, MGB_Q35_CV, MGB_Q35_Z, MGB_Q35_BETA, MGB_Q35_ALPHA, MGB_Q35_GATE,
+    MGB_Q35_HIST, MGB_Q35_STATE, MGB_Q35_HIST_PREV, MGB_Q35_STATE_PREV,
+    MGB_MAMBA_PROJ, MGB_MAMBA_XBC, MGB_MAMBA_Y, MGB_MAMBA_CONV, MGB_MAMBA_STATE, MGB_MAMBA_CONV_PREV,
+    MGB_MOE_LOGITS, MGB_MOE_EOUT, MGB_MOE_SEL, MGB_MOE_SELW, MGB_MOE_HB, MGB_MOE_HB2,
+    MGB_MOE_GATH, MGB_MOE_DOUT, MGB_MOE_GIDX, MGB_MOE_GW, MGB_MOE_HOT_SEL,
+    MGB_REPLAY_TAB, MGB_REPLAY_CNT, MGB_MOE_GPOS, MGB_MOE_GSEL, MGB_MOE_SLOTS,
+    MGB_MOE_LQ, MGB_MOE_LSC, MGB_MOE_LFLAG, MGB_MOE_LSEL0, MGB_G_SCR,
+    // the gate batch (gpu_batch_create), once per batch of slots
+    MGB_BATCH_LOGITS, MGB_BATCH_POS, MGB_BATCH_KCP, MGB_BATCH_VCP,
+    MGB_COUNT
+} model_gpu_buf;
+typedef struct { model_gpu_buf id; uint64_t bytes; } model_gpu_row;
+typedef struct {
+    // cuda.c's kernel constants: MVB, ATT_COLS, TC_N, ATTN_SPLITS,
+    // SPLITK_PARTIALS, KVG_ROWS and sizeof(kvg_entry)
+    uint64_t mvb, att_cols, tc_n, attn_splits, splitk_partials, kvg_rows, kvg_entry;
+    // the window, the widths (per-layer maxima), the context and the logit rows
+    uint64_t win, n_layer, n_embd, xdim, q_dim, kv_dim, max_hd, n_ff, n_head, n_ctx,
+             n_vocab, logit_rows, n_batch;
+    // the device layers' K and V bytes (0: none; a 256-byte stand-in is
+    // allocated), and whether V is K's rows (the absorbed MLA form: no V row)
+    uint64_t k_bytes, v_bytes; bool v_shared;
+    // the KV gather: on, over kvg_layers layers, kvg_row bytes a row
+    bool kvg; uint64_t kvg_layers, kvg_row;
+    uint64_t n_embd_ple;                      // gemma-3n's per-layer embeddings (0: none)
+    // a NextN/MTP block on the device: its streams' width, and a qwen35
+    // verify's recurrent snapshots (snap_rows rows of q35_state + q35_hist)
+    bool mtp; uint64_t mtp_hcd; bool mtp_snap; uint64_t snap_rows;
+    bool hyper_conn; uint64_t hc_count, hc_low_rank;
+    bool mla; uint64_t mla_cols;              // deepseek2's absorbed attention columns
+    bool moe_gemma; uint64_t n_ff_exp;
+    bool q8x; uint64_t q8x_cap;               // RUNNER_CUDA_Q8X's input staging
+    bool shexp; uint64_t n_ff_shexp;          // a shared expert on the device
+    bool tc2; uint64_t xh_cap; bool i8;       // TC2's fp16 activations; the int8 route's
+    // qwen35's Gated DeltaNet (elements: the conv history and the state)
+    bool qwen35; uint64_t q35_mixdim, q35_convdim, ssm_inner, ssm_v_heads, q35_hist, q35_state;
+    // Mamba-2 (granite hybrid, nemotron-h): widths and elements
+    bool mamba; uint64_t mamba_dip, mamba_cd, mamba_conv, mamba_state;
+    bool attn_gate;                           // gated attention outside qwen35
+    // sparse MoE: experts, picks a token (clamped), and the routes taken
+    uint64_t n_expert, moe_used; bool moe_hot, replay; uint64_t replay_cells;
+    bool twin, limb;
+} model_gpu_inst_shape;
+// The rows, in allocation order, into out[MGB_COUNT]; returns how many.
+int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out);
+uint64_t model_gpu_inst_bytes(const model_gpu_inst_shape *S);
+// The gate batch's rows: MVB logit rows and positions, and the KV row offsets.
+int model_gpu_batch_rows(uint64_t mvb, uint64_t n_vocab, model_gpu_row *out);
+const char *model_gpu_buf_name(model_gpu_buf id);
 // Why a family runs on the CPU though a GPU is present (LayerNorm, lfm2,
 // grouped norms, flint, deepseek2 off CUDA), or NULL: the loader's decline
 // and --fit's answer for the same file.
@@ -2178,6 +2281,10 @@ int model_batch_max(void);
 // backend the context still works and decodes sequentially, so the scheduler
 // above it needs no backend-specific branch.
 model_batch *model_batch_create(model_t **seqs, int n);
+// Create a sequential-only batch context with an explicit caller-supplied
+// decline reason (e.g. server-wide speculative decoding / MTP) without
+// allocating a backend microbatch.
+model_batch *model_batch_create_declined(model_t **seqs, int n, const char *why);
 void         model_batch_free(model_batch *b);
 
 // Advance the n sequences named by idx (indices into the create() array) by
@@ -2195,10 +2302,22 @@ void         model_batch_free(model_batch *b);
 // whose own forward returned no row (an inkling2_loop instance the device
 // failed under, model_forward_errored) gets out[i] == NULL; the others still
 // get their rows.
-// Did this batch get a backend microbatch? False means every decode falls
+// Did this batch get a live backend microbatch? False means every decode falls
 // through to the sequential path — the identity gate uses this to refuse a
-// vacuous self-comparison.
+// vacuous self-comparison, and the server banner / capabilities / metrics read
+// this alongside model_batch_decline_reason().
 bool model_batch_engaged(const model_batch *b);
+// Human-readable reason why the microbatch did not engage (or was orphaned),
+// or "" when engaged.
+const char *model_batch_decline_reason(const model_batch *b);
+// Step counts from the most recent model_batch_decode() call:
+//   batched_steps: chunks that actually ran batched on the device (width >= 2)
+//   batched_seqs:  sequences evaluated inside those batched chunks
+//   solo_steps:    chunks run solo (declined microbatch, runtime fallback, or width == 1)
+void model_batch_last_counts(const model_batch *b,
+                             unsigned long long *batched_steps,
+                             unsigned long long *batched_seqs,
+                             unsigned long long *solo_steps);
 bool model_batch_decode(model_batch *b, const int *idx, const int32_t *tok,
                         const int *pos, int n, float **out);
 

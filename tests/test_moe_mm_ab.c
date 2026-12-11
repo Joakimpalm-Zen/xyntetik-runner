@@ -104,7 +104,9 @@ static int log_softmax(const float *logits, double *lp, int nv) {
     return best;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *path = argc > 1 ? argv[1] : "test.gguf";
     const char *arm  = argc > 2 ? argv[2] : "1";
 

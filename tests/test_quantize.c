@@ -1374,7 +1374,9 @@ static void check_device_writers(void) {
     }
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     f16_init();   // dequant_row's scale lookup table (unused by the quantizer
                   // itself, but the round-trip check below dequantizes)
     const char *in = "q_in.gguf", *out = "q_out.gguf";
@@ -1398,6 +1400,7 @@ int main(void) {
     check_file_type(q40, 2);
     assert(quantize_gguf(q40, q80back, T_Q8_0, NULL) == 0);
     check_file_type(q80back, 2);
+    remove(q40); remove(q80back);   // left in the root, the fit test read them as models
     printf("ok: general.file_type follows the output histogram\n");
 
     // QAT grid-exact repack: a source already on the q4_0 grid must survive

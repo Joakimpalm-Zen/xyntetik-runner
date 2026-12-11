@@ -176,7 +176,9 @@ static __attribute__((noinline)) float copy_expf(float x, double ln2_lo) {
 // the sample's i-th input: bit pattern i * 256, its low byte varied
 static uint32_t sample_bits(uint32_t i) { return (i << 8) | ((i * 151u) & 0xffu); }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     int all = argc > 1 && strcmp(argv[1], "--all") == 0;
 #if defined(__FAST_MATH__)
     printf("pmath-expf: built with -ffast-math (the engine's default flags), %s\n", __VERSION__);

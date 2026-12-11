@@ -243,25 +243,267 @@ def chat(port, body, timeout):
             msg.get("reasoning_content") or "")
 
 
-def build_of(port, timeout):
-    """The serving binary's own statement of its build: its sha256 and the
-    compiler that made it, from GET /v1/runner/provenance. A partial split's
-    CPU layers depend on the compiler's codegen, so a pin says which build
-    wrote it (R6.46). None from a runner that has no such route."""
+BUILD_INFO_KEYS = {
+    "tag": "tag",
+    "candidate": "candidate",
+    "runner-os": "runner_os",
+    "image": "image",
+    "compiler": "compiler",
+    "libc": "libc",
+    "arch": "arch_flags",
+    "cflags": "cflags",
+}
+ARCH_FLAG_RE = re.compile(r"-(?:march|mcpu)=[^\s]+")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def read_build_info(path, expected_commit=None):
+    """Parse a release or candidate BUILD-INFO.txt into safe provenance fields.
+
+    Refuses a BUILD-INFO.txt whose commit line disagrees with the serving
+    binary's own build commit, so a stale sibling file can never attach
+    another binary's flags to a pin (R6.147.3)."""
+    info = {}
+    file_commit = None
+    with open(path, encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or ":" not in line:
+                continue
+            k, _, v = line.partition(":")
+            key = k.strip().lower()
+            val = v.strip()
+            if not val:
+                continue
+            if key == "commit":
+                file_commit = val
+                continue
+            dest = BUILD_INFO_KEYS.get(key)
+            if dest:
+                info[dest] = val
+    if expected_commit and file_commit and file_commit != expected_commit:
+        raise SystemExit(f"{path}: commit {file_commit} disagrees with the serving "
+                         f"binary's commit {expected_commit}; refusing stale BUILD-INFO.txt")
+    if "arch_flags" not in info and "cflags" in info:
+        m = ARCH_FLAG_RE.search(info["cflags"])
+        if m:
+            info["arch_flags"] = m.group(0)
+    return info or None
+
+
+VALID_PROVENANCE = ("release binary", "release-recipe build", "local build")
+PROVENANCE_RANK = {"local build": 0, "release-recipe build": 1, "release binary": 2}
+ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".zip", ".txt", ".sha256", ".md", ".json")
+
+
+def read_sha256sums(sums_path):
+    """Return the set of 64-hex binary digests listed in a release/candidate
+    SHA256SUMS file (ignoring archives and notice/text files)."""
+    digests = set()
+    with open(sums_path, encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line:
+                continue
+            parts = line.split(None, 1)
+            if len(parts) != 2:
+                continue
+            digest, name = parts[0].lower(), parts[1].lstrip("*").strip()
+            if not SHA256_RE.match(digest):
+                continue
+            if name.lower().endswith(ARCHIVE_SUFFIXES):
+                continue
+            digests.add(digest)
+    return digests
+
+
+def elf_comment_compiler(runner_path):
+    """Read the ELF .comment section of a real Linux binary (via readelf if
+    available), returning its compiler string(s) or None."""
+    if not runner_path or str(runner_path).endswith(".py") or not os.path.isfile(runner_path):
+        return None
+    try:
+        with open(runner_path, "rb") as f:
+            if f.read(4) != b"\x7fELF":
+                return None
+    except OSError:
+        return None
+    try:
+        p = subprocess.run(["readelf", "-p", ".comment", runner_path],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if p.returncode != 0:
+        return None
+    lines = []
+    for raw in p.stdout.splitlines():
+        m = re.search(r"\]\s+(.+)$", raw)
+        if m:
+            lines.append(m.group(1).strip())
+    return "\n".join(lines) or None
+
+
+def compilers_agree(bi_compiler, prov_compiler, comment_text=None):
+    """True iff BUILD-INFO.txt's compiler line agrees with the compiler the
+    binary itself reports (/v1/runner/provenance and, on ELF binaries, .comment)."""
+    if not isinstance(bi_compiler, str) or not bi_compiler.strip():
+        return False
+    if not isinstance(prov_compiler, str) or not prov_compiler.strip():
+        return False
+    pat = re.compile(rf"(?<![0-9.]){re.escape(prov_compiler.strip())}(?![0-9.])")
+    if not pat.search(bi_compiler):
+        return False
+    if comment_text:
+        if not pat.search(comment_text):
+            return False
+        for vendor in re.findall(r"\([^)]+\)", bi_compiler):
+            if vendor not in comment_text:
+                return False
+    return True
+
+
+def build_of(port, timeout, runner_path=None, build_info_path=None,
+             build_flags=None, build_origin=None, release_tag=None):
+    """The serving binary's own statement of its build: its sha256, compiler,
+    flags, and MEASURED provenance (R6.46, R6.147.3).
+
+    'release binary' and 'release-recipe build' are recorded ONLY when verified:
+    the binary's sha256 appears in the SHA256SUMS file in BUILD-INFO.txt's
+    folder, BUILD-INFO's commit matches the binary's commit, and BUILD-INFO's
+    compiler agrees with the compiler the binary itself reports (provenance and
+    ELF .comment). Anything else is 'local build'. --build-origin may only lower
+    the label, never raise it.
+
+    Returns None from a stand-in runner that has no provenance route."""
+    doc = None
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/runner/provenance",
                                     timeout=timeout) as r:
             doc = json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        if e.code == 404:
+        if e.code != 404:
+            raise
+    is_real_bin = bool(runner_path) and not str(runner_path).endswith(".py")
+    file_sha = sha256_file(runner_path) if is_real_bin and os.path.isfile(runner_path) else None
+    b = (doc or {}).get("build") or {}
+    if doc is None:
+        if not file_sha:
             return None
-        raise
-    b = doc.get("build") or {}
-    out = {"binary_sha256": b.get("binary_sha256"), "compiler": b.get("compiler")}
-    # the source it was built from, where the build stamped it (R6.67)
-    if "commit" in b:
-        out["commit"], out["dirty"] = b.get("commit"), b.get("dirty")
+        out = {"binary_sha256": file_sha, "compiler": None}
+    else:
+        prov_sha = b.get("binary_sha256")
+        if file_sha and prov_sha and prov_sha != file_sha:
+            raise SystemExit(f"{runner_path}: file sha256 {file_sha} disagrees with "
+                             f"/v1/runner/provenance binary_sha256 {prov_sha}")
+        out = {"binary_sha256": prov_sha or file_sha, "compiler": b.get("compiler")}
+        # the source it was built from, where the build stamped it (R6.67)
+        if "commit" in b:
+            out["commit"], out["dirty"] = b.get("commit"), b.get("dirty")
+        for key in ("os", "arch", "flavor"):
+            if b.get(key):
+                out[key] = b[key]
+        if doc.get("math"):
+            out["math"] = doc["math"]
+        if not out.get("flavor") and doc.get("build_flavor"):
+            out["flavor"] = doc["build_flavor"]
+
+    bi_path = build_info_path
+    if not bi_path and is_real_bin:
+        sibling = os.path.join(os.path.dirname(os.path.abspath(runner_path)), "BUILD-INFO.txt")
+        if os.path.isfile(sibling):
+            bi_path = sibling
+    verified_bi = None
+    verified_origin = "local build"
+    verified_tag = None
+    verify_why = None
+    if bi_path:
+        if not os.path.isfile(bi_path):
+            raise SystemExit(f"{bi_path}: no such BUILD-INFO file")
+        bi = read_build_info(bi_path, expected_commit=out.get("commit"))
+        bi_dir = os.path.dirname(os.path.abspath(bi_path))
+        sums_path = os.path.join(bi_dir, "SHA256SUMS")
+        sha = out.get("binary_sha256")
+        comment = elf_comment_compiler(runner_path) if is_real_bin else b.get("comment")
+        if not bi:
+            verify_why = f"{bi_path} carried no recognized build fields"
+        elif not os.path.isfile(sums_path):
+            verify_why = f"no SHA256SUMS beside {bi_path}"
+        elif not sha or sha not in read_sha256sums(sums_path):
+            verify_why = (f"binary sha256 {(sha or 'none')[:16]} is not listed in "
+                          f"{sums_path}")
+        elif not compilers_agree(bi.get("compiler"), out.get("compiler"), comment):
+            verify_why = (f"BUILD-INFO compiler ({bi.get('compiler')!r}) disagrees "
+                          f"with binary compiler ({out.get('compiler')!r})")
+        elif bi.get("tag"):
+            verified_bi = bi
+            verified_origin = "release binary"
+            verified_tag = bi["tag"]
+        elif "candidate" in bi:
+            verified_bi = bi
+            verified_origin = "release-recipe build"
+        else:
+            verify_why = f"{bi_path} names neither a release tag nor a candidate build"
+        if verify_why:
+            print(f"warning: {bi_path} did not verify this binary ({verify_why}); "
+                  f"recording provenance as 'local build'", file=sys.stderr)
+    if verified_bi:
+        out["build_info"] = verified_bi
+
+    # Build flags: explicit --build-flags, else verified BUILD-INFO.txt, else provenance
+    flags = (build_flags or (verified_bi or {}).get("cflags")
+             or (verified_bi or {}).get("arch_flags") or b.get("flags"))
+    if isinstance(flags, str) and flags.strip():
+        out["flags"] = flags.strip()
+
+    # Provenance is measured, never raised by a flag (R6.147.3).
+    origin = verified_origin
+    if build_origin is not None:
+        if build_origin not in VALID_PROVENANCE:
+            raise SystemExit(f"invalid build provenance {build_origin!r}; expected one of {VALID_PROVENANCE}")
+        if PROVENANCE_RANK[build_origin] > PROVENANCE_RANK[verified_origin]:
+            why = verify_why or "no verified BUILD-INFO.txt + SHA256SUMS for this binary"
+            raise SystemExit(f"refusing --build-origin {build_origin!r}: binary provenance "
+                             f"verified only as {verified_origin!r} ({why}); --build-origin "
+                             f"may only lower provenance, never raise it")
+        origin = build_origin
+    if release_tag is not None:
+        if origin != "release binary" or (verified_tag and release_tag != verified_tag):
+            why = verify_why or f"verified provenance is {origin!r} (tag {verified_tag!r})"
+            raise SystemExit(f"refusing --release-tag {release_tag!r}: {why}")
+    rel_asset = (origin == "release binary")
+    out["release_asset"] = rel_asset
+    out["provenance"] = origin
+    if rel_asset and verified_tag:
+        out["release_tag"] = verified_tag
     return out
+
+
+def build_missing_reason(build):
+    """Why a build dict is insufficient to identify a pin's maker binary, or None.
+
+    Every new pin must record binary_sha256, compiler, flags, and release_asset
+    (whether the binary is a published release asset or a build of a later
+    commit), per R6.147.3."""
+    if not isinstance(build, dict):
+        return "the --runner binary reported no build provenance"
+    sha = build.get("binary_sha256")
+    if not isinstance(sha, str) or not SHA256_RE.match(sha):
+        return f"the --runner binary reported invalid binary_sha256 ({sha!r})"
+    comp = build.get("compiler")
+    if not isinstance(comp, str) or not comp.strip():
+        return "the --runner binary reported no compiler"
+    flags = build.get("flags")
+    if not isinstance(flags, str) or not flags.strip():
+        return ("no build flags recorded (verify with BUILD-INFO.txt + SHA256SUMS "
+                "via --build-info PATH, or pass --build-flags FLAGS for a local build)")
+    rel_asset = build.get("release_asset")
+    prov = build.get("provenance")
+    if not isinstance(rel_asset, bool) or prov not in VALID_PROVENANCE:
+        return ("binary release-asset provenance not recorded")
+    if rel_asset != (prov == "release binary"):
+        return f"build release_asset ({rel_asset}) disagrees with provenance ({prov!r})"
+    return None
 
 
 def retire(row_id, backend, dc, roster_path, manifest, manifest_path, pins_dir, devices):
@@ -344,7 +586,9 @@ COMPANION_FLAG = {"mtp-file": "--mtp-file", "lora": "--lora"}
 
 
 def smoke_one(row, backend, dc, model_paths, runner, caps, manifest, pins_dir,
-              pin, timeout, with_row=None, with_paths=None, allow_unknown_commit=False):
+              pin, timeout, with_row=None, with_paths=None, allow_unknown_commit=False,
+              runner_path=None, build_info_path=None, build_flags=None,
+              build_origin=None, release_tag=None):
     """One gate run; returns the result document (schema tier-smoke-result.v1).
 
     A companion row (runs_with) is run as the model it names plus this file:
@@ -406,7 +650,11 @@ def smoke_one(row, backend, dc, model_paths, runner, caps, manifest, pins_dir,
                               start_timeout=timeout, log_path=log,
                               env=dict(os.environ, **backend_env) if backend_env else None) as srv:
                 out, finish, ctoks, reasoning = chat(srv.port, body, timeout)
-                build = build_of(srv.port, timeout)
+                build = build_of(srv.port, timeout, runner_path=runner_path,
+                                 build_info_path=build_info_path,
+                                 build_flags=build_flags,
+                                 build_origin=build_origin,
+                                 release_tag=release_tag)
         except SystemExit:
             raise
         except Exception as e:  # TransportError, HTTP errors: the gate did not run
@@ -458,6 +706,13 @@ def smoke_one(row, backend, dc, model_paths, runner, caps, manifest, pins_dir,
                              f"runner from a clean checkout of a commit (git status "
                              f"clean, then make) and pin again, or pass "
                              f"--allow-unknown-commit to write it with commit null")
+        # Every new pin must name the binary (sha256 and compiler) that made it
+        # (R6.147.3), unless --allow-unknown-commit was given for a legacy binary
+        # that lacks the provenance route altogether.
+        build_why = build_missing_reason(build)
+        if build_why and not (allow_unknown_commit and build is None):
+            raise SystemExit(f"{row['id']} {key}: not pinned: {build_why}, so the pin "
+                             f"would not identify the binary that produced its bytes")
         shown = out.decode("utf-8", "replace")
         if not found:
             raise SystemExit(f"{row['id']} {key}: the reply does not name {expect!r}, so "
@@ -486,6 +741,8 @@ def smoke_one(row, backend, dc, model_paths, runner, caps, manifest, pins_dir,
                   f"(--allow-unknown-commit)", file=sys.stderr)
         if build:
             entry[key]["pinned"]["build"] = build
+            if build.get("provenance"):
+                entry[key]["pinned"]["provenance"] = build["provenance"]
         status = "pinned"
     else:
         if not os.path.exists(pin_path) or key not in entry:
@@ -544,6 +801,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--runner", default=os.path.join(ROOT, "runner"))
+    ap.add_argument("--build-info",
+                    help="BUILD-INFO.txt describing --runner (default: sibling BUILD-INFO.txt beside --runner if present)")
+    ap.add_argument("--build-flags",
+                    help="compile/target flags that built --runner when no BUILD-INFO.txt is beside it")
+    ap.add_argument("--build-origin", choices=list(VALID_PROVENANCE),
+                    help="whether --runner is a published release binary, release-recipe build, or local build")
+    ap.add_argument("--release-tag",
+                    help="published release tag (e.g. v1.24.0) when --runner is a release asset")
     ap.add_argument("--roster", default=mt.ROSTER)
     ap.add_argument("--device-evidence", default=mt.DEVICE_EVIDENCE)
     ap.add_argument("--manifest", default=MANIFEST)
@@ -626,7 +891,10 @@ def main():
             continue
         res = smoke_one(row, backend, dc, paths, runner, caps, manifest, args.pins,
                         args.pin, args.timeout, with_row, with_paths,
-                        args.allow_unknown_commit)
+                        args.allow_unknown_commit,
+                        runner_path=args.runner, build_info_path=args.build_info,
+                        build_flags=args.build_flags, build_origin=args.build_origin,
+                        release_tag=args.release_tag)
         if args.pin:
             write_json(manifest, args.manifest)
         if args.out:

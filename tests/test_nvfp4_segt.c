@@ -126,7 +126,9 @@ static void fill_cols(float *x, int n_in) {
         }
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     // the leaf order: a permutation of the 32 lanes, the 5-bit reversal (0, 16, 8, 24, 4, ...)
     {
         int seen[32] = { 0 }, ok = 1;

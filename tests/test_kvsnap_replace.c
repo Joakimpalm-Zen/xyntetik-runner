@@ -138,7 +138,9 @@ static bool has_partial(const char *prefix) {
     return found;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     const char *man = "test-kvsnap-replace.kv.json";
     const char *pfx = "test-kvsnap-replace.kv.json.partial";
     remove(man);

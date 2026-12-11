@@ -113,7 +113,9 @@ static int cmp_u64(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc > 1) g_model = argv[1];
     if (argc > 2 && !strcmp(argv[2], "gpu")) g_gpu_mode = GPU_AUTO;
     f16_init();

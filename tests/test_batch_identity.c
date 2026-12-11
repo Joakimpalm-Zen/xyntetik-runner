@@ -244,7 +244,9 @@ done:
 }
 #endif
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *path = argc > 1 ? argv[1] : "test.gguf";
     // the opt-in tiled microbatch is tolerance-class (test_metal_batch_tiles.py);
     // this gate holds the default route, whatever the caller's environment

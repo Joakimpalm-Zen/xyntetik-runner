@@ -230,7 +230,9 @@ static void deep_nesting_closes_into_something_parseable(void) {
     printf("sval nesting: %d depths close into parseable documents\n", checked);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     const char *env = getenv("RUNNER_SVAL_WALK_SEEDS");
     int n_seeds = env ? atoi(env) : DEFAULT_SEEDS;
     if (n_seeds < 1) n_seeds = DEFAULT_SEEDS;

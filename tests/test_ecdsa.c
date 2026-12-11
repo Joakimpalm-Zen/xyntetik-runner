@@ -253,7 +253,9 @@ static int test_signing(void) {
     return 0;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     if (test_signing()) return 1;
     uint8_t hash[32];
     unhex(SAMPLE_SHA256, hash, 32);

@@ -125,12 +125,14 @@ static size_t render_inkling(const chat_msg *msgs, int n_msgs, const jv *tools,
             sb_put(&b, reason, strlen(reason)); pl_lit(&b, "<|end_message|>");
         }
         const jv *content = raw ? jv_get((jv *)raw, "content") : NULL;
+        bool has_payload = (calls && calls->n) || (reason && reason[0]);
         if (!raw) inkling_text(&b, m->role, name, m->content);
         else if (content && content->type == J_STR) {
-            if (content->str[0] || strcmp(m->role, "assistant") ||
-                !((calls && calls->n) || (reason && reason[0])))
+            if (content->str[0] || strcmp(m->role, "assistant") || !has_payload)
                 inkling_text(&b, m->role, name, content->str);
         } else if (content && content->type == J_ARR) {
+            if (content->n == 0 && !strcmp(m->role, "assistant") && !has_payload)
+                inkling_text(&b, m->role, name, "");
             for (int k = 0; k < content->n; k++) {
                 jv *part = content->items[k];
                 const char *type = jv_str(jv_get(part, "type"), "text");
@@ -146,6 +148,9 @@ static size_t render_inkling(const chat_msg *msgs, int n_msgs, const jv *tools,
                     pl_lit(&b, "<|unused_200054|><|end_message|>");
                 } else { free(b.s); return SIZE_MAX; }
             }
+        } else if ((!content || content->type == J_NULL) &&
+                   !strcmp(m->role, "assistant") && !has_payload) {
+            inkling_text(&b, m->role, name, "");
         }
         if (!strcmp(m->role, "assistant")) {
             for (int k = 0; calls && calls->type == J_ARR && k < calls->n; k++) {

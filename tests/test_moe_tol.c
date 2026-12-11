@@ -193,7 +193,9 @@ static bool run_config(config *c, const char *path, const int32_t *toks,
     return true;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *path = argc > 1 ? argv[1] : "test.gguf";
     if (argc > 2) g_reserve_vram_pct = atoi(argv[2]);
 

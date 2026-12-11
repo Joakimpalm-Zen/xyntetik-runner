@@ -279,7 +279,9 @@ static void test_binary_rejects_a_host_option(void) {
     }
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     test_bind_address_is_a_literal_loopback_constant();
     test_no_option_reaches_the_bind_address();
     test_windows_socket_handles_are_not_truncated();

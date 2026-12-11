@@ -16,7 +16,9 @@
 #include <string.h>
 
 #ifdef _WIN32
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     printf("skip: test_send_error uses socketpair (POSIX); the sink is the same code on Windows\n");
     return 0;
 }
@@ -53,7 +55,9 @@ static char *round_trip(int code, const char *msg, const char *param, const char
     return buf;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     // whole copies of each pattern, so no UTF-8 sequence is split
     static const char mp[] = "the whole reason, \"quoted\" \\ \n\t\x01 caf\xc3\xa9; ";
     static const char pp[] = "messages[3].content \"x\" ";

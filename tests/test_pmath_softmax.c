@@ -161,7 +161,9 @@ static void row(int n, int shape) {
     check("softmax_sink", a, b, n);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     static const int more[] = { 383, 384, 385, 511, 512, 513, 767, 768, 769, 1000, 1023, 1024, 1025,
                                 2047, 2048, 2049, 3000, 4095, 4096 };
     for (int n = 1; n <= 300; n++)

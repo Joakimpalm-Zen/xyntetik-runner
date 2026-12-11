@@ -14,7 +14,9 @@
 
 static double num(const char *s) { return strtod(s, NULL); }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     const double inf = num("1e999"), ninf = num("-1e999"), nan = num("nan");
     const double big = num("1.7976931348623157e308"), tiny = num("4.9e-324");
     assert(!fp_isfinite(inf) && !fp_isfinite(ninf) && !fp_isfinite(nan));

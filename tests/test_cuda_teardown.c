@@ -33,7 +33,9 @@ static bool load(model_t *m, const char *path) {
     return model_load(m, path, &p);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc < 3) {
         fprintf(stderr, "usage: %s RESIDENT.gguf CYCLED.gguf [cycles]\n", argv[0]);
         return 2;

@@ -55,25 +55,34 @@ LOG_ALARMS = ("AddressSanitizer", "ThreadSanitizer", "runtime error:",
 
 
 def parse_smi_table(text, pid=None):
-    """MiB in use from nvidia-smi's plain table: the process row of `pid`
-    when it is there (`|  0  N/A  N/A  4242  C  ./runner  118MiB |`), else
-    the device rows' "81MiB / 24192MiB" summed; None when neither parses.
-    A device row starts with its index; the row under it, which starts with
-    no number, is the BAR1 mapping and is not memory in use."""
-    devices = []
+    """MiB in use by `pid` from nvidia-smi's plain process table
+    (`|  0  N/A  N/A  4242  C  ./runner  118MiB |`, or the older
+    `|  0  4242  C  ./runner  118MiB |`); None when `pid` is absent,
+    unmeasured (`N/A`), or not given. Never falls back to device totals."""
+    if not pid:
+        return None
+    pid = str(pid)
+    total = 0
+    found = False
     for line in text.splitlines():
         cells = line.replace("|", " ").split()
-        if pid and pid in cells and cells and cells[-1].endswith("MiB") and "/" not in cells:
-            if cells[-1][:-3].isdigit():
-                return int(cells[-1][:-3])
-        for i, c in enumerate(cells):
-            if not cells[0].isdigit():
+        if len(cells) < 5 or "/" in cells:
+            continue
+        if not (cells[-1].endswith("MiB") and cells[-1][:-3].isdigit()):
+            continue
+        # Process rows place the type (C, G, or C+G) right after the PID,
+        # preceded only by numeric GPU/GI/CI columns (or N/A).
+        type_idx = None
+        for i in range(2, min(len(cells) - 1, 6)):
+            if cells[i] in ("C", "G", "C+G") and all(
+                c.isdigit() or c == "N/A" for c in cells[:i]
+            ):
+                type_idx = i
                 break
-            if c == "/" and 0 < i < len(cells) - 1 and cells[i - 1].endswith("MiB") \
-                    and cells[i + 1].endswith("MiB") and cells[i - 1][:-3].isdigit():
-                devices.append(int(cells[i - 1][:-3]))
-                break
-    return sum(devices) if devices else None
+        if type_idx is not None and cells[type_idx - 1] == pid:
+            total += int(cells[-1][:-3])
+            found = True
+    return total if found else None
 
 
 class Reference:
@@ -97,6 +106,11 @@ class Soak:
         self.report = {"phases": {}, "findings": self.findings}
         self.proc = None
         self.log_path = None
+        self._capabilities_pid = None
+        self._server_gpu = None
+        self._server_device = None
+        self._last_gpu_reason = None
+        self._gpu_unmeasured_phases = {}
 
     # ---- plumbing ---------------------------------------------------------
 
@@ -164,34 +178,130 @@ class Soak:
             time.sleep(0.01)
         return False
 
+    def server_env_map(self):
+        env = dict(os.environ)
+        for kv in getattr(self.a, "server_env", ()):
+            k, _, v = kv.partition("=")
+            env[k] = v
+        return env
+
+    def probe_server(self):
+        """Read server PID and active execution profile once a model is resident."""
+        try:
+            s, j, _ = self.call("GET", "/v1/capabilities", timeout=10)
+            if s == 200 and isinstance(j, dict) and isinstance(j.get("pid"), int):
+                self._capabilities_pid = str(j["pid"])
+        except (OSError, http.client.HTTPException):
+            pass
+        try:
+            s, j, _ = self.call("GET", "/v1/runner/provenance", timeout=10)
+            if s == 200 and isinstance(j, dict) and isinstance(j.get("profile"), dict):
+                prof = j["profile"]
+                if "gpu" in prof:
+                    self._server_gpu = bool(prof["gpu"])
+                self._server_device = prof.get("device")
+        except (OSError, http.client.HTTPException):
+            pass
+
+    def server_pid(self):
+        if self.proc is not None:
+            return str(self.proc.pid)
+        return self._capabilities_pid
+
+    def gpu_disabled_reason(self):
+        """Return a non-empty reason when this soak is CPU-only or has no visible
+        CUDA device, so nvidia-smi must not be called; None otherwise."""
+        args = list(getattr(self.a, "server_args", ()))
+        for i, arg in enumerate(args):
+            low = arg.lower()
+            if low in ("--gpu=off", "--gpu=0", "-ngl=0"):
+                return f"CPU-only ({arg})"
+            if low in ("--gpu", "-ngl") and i + 1 < len(args):
+                nxt = args[i + 1].lower()
+                if (low == "--gpu" and nxt in ("off", "0")) or (low == "-ngl" and nxt == "0"):
+                    return f"CPU-only ({arg} {args[i + 1]})"
+        # In managed mode the server inherits server_env_map(); in --attach mode
+        # /v1/runner/provenance is authoritative for whether the server uses a GPU.
+        if not getattr(self.a, "attach", False) or self._server_gpu is None:
+            env = self.server_env_map()
+            if "CUDA_VISIBLE_DEVICES" in env:
+                cvd = env["CUDA_VISIBLE_DEVICES"].strip().lower()
+                # On Windows an empty CUDA_VISIBLE_DEVICES still exposes the GPU;
+                # "-1" hides it on both Linux and Windows (tests/_no_device.py).
+                if cvd in ("-1", "none", "nodevfiles") or (os.name != "nt" and cvd == ""):
+                    return f"no CUDA device visible (CUDA_VISIBLE_DEVICES={env['CUDA_VISIBLE_DEVICES']!r})"
+            if env.get("RUNNER_TEST_GPU_OFF", "").strip() not in ("", "0"):
+                return "CPU-only (RUNNER_TEST_GPU_OFF)"
+        if self._server_gpu is False:
+            dev = self._server_device or "cpu"
+            return f"CPU-only (server profile reports {dev})"
+        return None
+
     def gpu_mem_mb(self):
-        """Device memory of the server process where nvidia-smi can say it,
-        else the device's total in use; None without nvidia-smi or when it
-        gives no number. A query can answer "[Insufficient Permissions]" (a
-        MIG slice does), so the plain table is read as well: its process row
-        for the server's pid, else its device row."""
+        """Device memory (MiB) of ONLY the server process, or None when
+        CPU-only or unmeasured. Never falls back to device-wide memory or 0."""
+        disabled = self.gpu_disabled_reason()
+        if disabled:
+            self._last_gpu_reason = disabled
+            return None
         smi = shutil.which("nvidia-smi")
         if not smi:
+            self._last_gpu_reason = "nvidia-smi not found on PATH"
+            return None
+        pid = self.server_pid()
+        if not pid:
+            self._last_gpu_reason = "server pid unknown"
             return None
 
-        def out(*args):
+        def run_smi(*args):
             try:
-                return subprocess.run([smi, *args], capture_output=True, text=True,
-                                      timeout=20).stdout
+                p = subprocess.run([smi, *args], capture_output=True, text=True,
+                                   timeout=20)
+                return p.returncode, p.stdout
             except (OSError, subprocess.SubprocessError):
-                return ""
-        pid = str(self.proc.pid) if self.proc is not None else None
-        if pid:
-            for line in out("--query-compute-apps=pid,used_memory",
-                            "--format=csv,noheader,nounits").splitlines():
+                return -1, ""
+
+        rc, csv_out = run_smi("--query-compute-apps=pid,used_memory",
+                              "--format=csv,noheader,nounits")
+        vals = []
+        raw_non_digit = None
+        if rc == 0:
+            for line in csv_out.splitlines():
                 parts = [x.strip() for x in line.split(",")]
-                if len(parts) == 2 and parts[0] == pid and parts[1].isdigit():
-                    return int(parts[1])
-        vals = [int(v) for v in out("--query-gpu=memory.used",
-                                    "--format=csv,noheader,nounits").split() if v.isdigit()]
+                if len(parts) == 2 and parts[0] == pid:
+                    if parts[1].isdigit():
+                        vals.append(int(parts[1]))
+                    else:
+                        raw_non_digit = parts[1]
         if vals:
+            self._last_gpu_reason = "per-process (nvidia-smi)"
             return sum(vals)
-        return parse_smi_table(out(), pid)
+        if raw_non_digit is not None:
+            self._last_gpu_reason = f"nvidia-smi reported {raw_non_digit} for server pid {pid}"
+            return None
+        # A MIG slice can refuse the CSV query with "[Insufficient Permissions]"
+        # while still listing the server's own row in the plain table.
+        _, table_out = run_smi()
+        table_val = parse_smi_table(table_out, pid)
+        if table_val is not None:
+            self._last_gpu_reason = "per-process (nvidia-smi table)"
+            return table_val
+        self._last_gpu_reason = f"no nvidia-smi process row for server pid {pid}"
+        return None
+
+    def _gpu_memory_summary(self, start, end=None):
+        disabled = self.gpu_disabled_reason()
+        if disabled:
+            return f"skipped ({disabled})"
+        if "footprint_mb" in start and (end is None or "footprint_mb" in end):
+            return "measured (phys_footprint)"
+        if self._gpu_unmeasured_phases:
+            reason = next(iter(self._gpu_unmeasured_phases.values()))
+            return f"not measured ({reason})"
+        if start.get("gpu_mb") is not None and (end is None or end.get("gpu_mb") is not None):
+            return "measured (per-process)"
+        reason = self._last_gpu_reason or "no per-process device memory reading"
+        return f"not measured ({reason})"
 
     def memory(self):
         """rss_mb is the process's resident set. On macOS the server also
@@ -209,14 +319,27 @@ class Soak:
         """Growth past the warm reading by more than the tolerance."""
         # where the footprint is reported it replaces the resident set, which
         # there falls as pages are compressed and never sees device memory
-        keys = ("footprint_mb", "gpu_mb") if "footprint_mb" in warm else ("rss_mb", "gpu_mb")
-        for key in keys:
-            w, e = warm.get(key), end.get(key)
-            if not w or not e:
-                continue
+        host_key = "footprint_mb" if ("footprint_mb" in warm and "footprint_mb" in end) else "rss_mb"
+        w, e = warm.get(host_key), end.get(host_key)
+        if w is not None and e is not None and w > 0:
             if e - w > max(self.a.growth_mb, w * self.a.growth_frac):
-                self.finding(phase, f"{key} kept growing {label}",
+                self.finding(phase, f"{host_key} kept growing {label}",
                              warm=w, end=e, grew_mb=round(e - w, 1))
+
+        if self.gpu_disabled_reason() or host_key == "footprint_mb":
+            return
+        gw, ge = warm.get("gpu_mb"), end.get("gpu_mb")
+        if gw is None or ge is None:
+            reason = self._last_gpu_reason or "no per-process device memory reading"
+            self._gpu_unmeasured_phases[phase] = reason
+            print(f"soak [{phase}]: device memory was not measured ({reason})", flush=True)
+            if getattr(self.a, "require_gpu_memory", False):
+                self.finding(phase, "device memory was not measured",
+                             reason=reason, warm=gw, end=ge)
+            return
+        if ge - gw > max(self.a.growth_mb, gw * self.a.growth_frac):
+            self.finding(phase, f"gpu_mb kept growing {label}",
+                         warm=gw, end=ge, grew_mb=round(ge - gw, 1))
 
     # ---- the server -------------------------------------------------------
 
@@ -225,10 +348,7 @@ class Soak:
         cmd = [self.a.runner, "--serve", "--port", str(self.port), "-m", model_spec]
         cmd += self.a.server_args
         log = open(self.log_path, "wb")
-        env = dict(os.environ)
-        for kv in self.a.server_env:
-            k, _, v = kv.partition("=")
-            env[k] = v
+        env = self.server_env_map()
         self.proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env)
         log.close()
         end = time.time() + self.a.load_timeout
@@ -409,8 +529,11 @@ class Soak:
             ks = sorted(mem)
             warm = mem[ks[1]] if len(ks) > 2 else mem[ks[0]]
             self.grew("identity", warm, mem[ks[-1]], f"between cycle {ks[1] if len(ks) > 2 else ks[0]} and {ks[-1]}")
-        self.report["phases"]["identity"] = {"cycles": n, "mismatches": bad, "memory": mem,
-                                             "seconds": round(time.time() - t0, 1)}
+        phase_rep = {"cycles": n, "mismatches": bad, "memory": mem,
+                     "seconds": round(time.time() - t0, 1)}
+        if "identity" in self._gpu_unmeasured_phases:
+            phase_rep["gpu_memory"] = f"not measured ({self._gpu_unmeasured_phases['identity']})"
+        self.report["phases"]["identity"] = phase_rep
 
     def phase_cancel(self, ref):
         n, ctx = self.a.cancels, self.ctx
@@ -504,7 +627,10 @@ class Soak:
         if n and counts["id_prefill"] == 0:
             self.finding("cancel", "no cancel by id landed mid-prefill: the phase measured nothing "
                          "(raise --cancel-prompt-tokens or lower --cancel-delay)", counts=counts)
-        self.report["phases"]["cancel"] = {"counts": counts, "warm": warm, "end": end}
+        phase_rep = {"counts": counts, "warm": warm, "end": end}
+        if "cancel" in self._gpu_unmeasured_phases:
+            phase_rep["gpu_memory"] = f"not measured ({self._gpu_unmeasured_phases['cancel']})"
+        self.report["phases"]["cancel"] = phase_rep
 
     def phase_swap(self, refs):
         # Memory is compared between two readings that hold the SAME model:
@@ -526,7 +652,10 @@ class Soak:
                 warm = ks[len(ks) // 4]            # past the first loads of each model
                 self.grew("swap", mem[name][warm], mem[name][ks[-1]],
                           f"with model {name} resident, between swap {warm} and {ks[-1]}")
-        self.report["phases"]["swap"] = {"swaps": self.a.swaps, "memory": mem}
+        phase_rep = {"swaps": self.a.swaps, "memory": mem}
+        if "swap" in self._gpu_unmeasured_phases:
+            phase_rep["gpu_memory"] = f"not measured ({self._gpu_unmeasured_phases['swap']})"
+        self.report["phases"]["swap"] = phase_rep
 
     def phase_limit(self, ref):
         ctx, rows = self.ctx, []
@@ -693,9 +822,9 @@ class Soak:
                 if e.get("context_window")]
         self.ctx = a.ctx or (min(ctxs) if ctxs else 0)
         self.report["context_window"] = self.ctx
+        self.probe_server()
         self.report["start"] = self.memory()
-        self.report["gpu_memory"] = ("measured" if self.report["start"]["gpu_mb"] is not None
-                                     else "unmeasured: nvidia-smi is absent or gave no number")
+        self.report["gpu_memory"] = self._gpu_memory_summary(self.report["start"])
         print(f"soak: reference reply {ref[:160]}", flush=True)
         try:
             if "identity" not in a.skip:
@@ -713,6 +842,12 @@ class Soak:
             if not h or h.get("status") != "ok":
                 self.finding("end", "the server is not healthy at the end", health=h)
             self.report["end"] = self.memory()
+            self.report["gpu_memory"] = self._gpu_memory_summary(
+                self.report["start"], self.report["end"])
+            if a.require_gpu_memory and not self.report["gpu_memory"].startswith("measured"):
+                if not any(f.get("what") == "device memory was not measured" for f in self.findings):
+                    self.finding("device_memory", "device memory was not measured",
+                                 status=self.report["gpu_memory"])
         finally:
             if own:
                 self.stop("end")
@@ -755,6 +890,8 @@ def main():
     ap.add_argument("--growth-mb", type=float, default=64,
                     help="memory growth after warm-up that counts as a finding")
     ap.add_argument("--growth-frac", type=float, default=0.03)
+    ap.add_argument("--require-gpu-memory", action="store_true",
+                    help="fail if per-process device memory could not be measured (use on card release soaks)")
     ap.add_argument("--timeout", type=float, default=900, help="per-request timeout, seconds")
     ap.add_argument("--idle-timeout", type=float, default=120)
     ap.add_argument("--load-timeout", type=float, default=900)
@@ -777,7 +914,7 @@ def main():
     out = Path(a.out) if a.out else Path(a.workdir) / "report.json"
     out.write_text(json.dumps(soak.report, indent=1, allow_nan=False) + "\n")
     print(f"soak: {len(soak.findings)} finding(s) in {soak.report['seconds']} s; "
-          f"device memory {soak.report.get('gpu_memory', 'unmeasured')}; report {out}")
+          f"device memory {soak.report.get('gpu_memory', 'not measured')}; report {out}")
     return rc
 
 

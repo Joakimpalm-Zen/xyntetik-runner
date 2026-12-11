@@ -146,6 +146,14 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
                         const char *sole_tool, turnbuf *t,
                         char *err, int errcap) {
     jv *content = jv_get(msg, "content");
+    if (!strcmp(role, "assistant") &&
+        (!content || content->type == J_NULL ||
+         (content->type == J_ARR && content->n == 0))) {
+        // R10.35: absent and null read as [] already does here (contribute no
+        // turn), matching Runner's own thinking-only empty turn once thinking
+        // is dropped and keeping every previously-accepted request unchanged.
+        return true;
+    }
     if (content && content->type == J_STR) {
         char *c = strdup(content->str);           // NULL sets t->failed
         // the qwen35-family references trim every message's content (`|trim`)

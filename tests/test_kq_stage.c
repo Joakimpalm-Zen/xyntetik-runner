@@ -138,7 +138,9 @@ static int row_tail_ok(const kq_format *f) {
     return 1;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     f16_init();
     static const unsigned corners[] = { 0x0000, 0x0001, 0x7bff, 0x8001, 0xfbff };
     int checked = 0;

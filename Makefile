@@ -260,6 +260,14 @@ ifneq ($(shell cat $(CONFIG_STAMP) 2>/dev/null),$(BUILD_ID))
 CONFIG_SWITCH = FORCE
 endif
 
+# The gate targets built as one chained recipe run each line through
+# scripts/gate-shell.sh (R6.161.6): /bin/sh, the status unchanged, so a plain
+# make stops at the first failing gate as before; under make -k a failing gate
+# is recorded in GATE_FAILURES and the recipe goes on, and its last line
+# (scripts/gate-summary.sh) names every failed gate and fails the target.
+GATE_SHELL = $(CURDIR)/scripts/gate-shell.sh
+GATE_FAILURES_DIR = $(CURDIR)/.build
+
 # same .exe suffix rule as every other test binary, without repeating the
 # three-way platform branch above
 TEST_PREFIX = $(TEST_BATCH:test-batch%=test-prefix%)
@@ -377,6 +385,7 @@ TEST_ECDSA = $(TEST_BATCH:test-batch%=test-ecdsa%)
 TEST_WATERMARK = $(TEST_BATCH:test-batch%=test-watermark%)
 TEST_METAL_OWNERSHIP = $(TEST_BATCH:test-batch%=test-metal-ownership%)
 TEST_METAL_SHADERS = $(TEST_BATCH:test-batch%=test-metal-shaders%)
+TEST_METAL_ACT = $(TEST_BATCH:test-batch%=test-metal-act%)
 TEST_METAL_KQUANTS = $(TEST_BATCH:test-batch%=test-metal-kquants%)
 TEST_MODEL_LOAD_FAILURE = $(TEST_BATCH:test-batch%=test-model-load-failure%)
 TEST_MODEL_LOAD_OOM = $(TEST_BATCH:test-batch%=test-model-load-oom%)
@@ -1835,13 +1844,10 @@ ATTN_SPLIT_CASES = test.gguf test.gguf:fp4 attn-split-hd32.gguf \
 	attn-split-hd64.gguf:k8v4 attn-split-hd48.gguf attn-split-hd48.gguf:fp4 \
 	attn-split-swa.gguf:ring attn-split-g4h.gguf \
 	attn-split-moe.gptoss-top1.gguf
-test-attn-split: $(TEST_ATTN_SPLIT) test.gguf test-muse.gguf attn-split-hd32.gguf
+test-attn-split: $(TEST_ATTN_SPLIT) test.gguf test-muse.gguf attn-split-hd32.gguf \
+                 attn-split-hd64.gguf attn-split-hd48.gguf attn-split-swa.gguf \
+                 attn-split-g4h.gguf attn-split-moe.gptoss-top1.gguf
 	@set -e; \
-	$(PYTHON) scripts/make-test-model.py --head-dim 64 attn-split-hd64.gguf > /dev/null; \
-	$(PYTHON) scripts/make-test-model.py --head-dim 48 attn-split-hd48.gguf > /dev/null; \
-	$(PYTHON) scripts/make-test-model.py --swa 32,2 attn-split-swa.gguf > /dev/null; \
-	$(PYTHON) scripts/make-test-model.py --gemma4-hetero attn-split-g4h.gguf > /dev/null; \
-	$(PYTHON) scripts/make-test-moe.py attn-split-moe > /dev/null; \
 	printf '%s\n' $(ATTN_SPLIT_CASES) > attn-split.list; \
 	./$(TEST_ATTN_SPLIT) @attn-split.list 2> attn-split.err || { \
 		tail -40 attn-split.err; exit 1; }; \
@@ -2049,7 +2055,8 @@ $(TEST_STREAM_OUT): tests/test_stream_out.c $(OBJDIR)/http.o $(OBJDIR)/json.o $(
 
 # no blocking client write under the device turn, on a CPU server
 test-turn-guard: runner-turn-guard test.gguf
-	RUNNER_REQUIRE_TURN_GUARD=1 $(PYTHON) -m pytest -q tests/test_turn_write_guard.py
+	RUNNER_REQUIRE_TURN_GUARD=1 $(PYTHON) -m pytest -q -rs --junitxml=.build/ci/turn-guard.xml tests/test_turn_write_guard.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/turn-guard.xml
 
 # snapshot persistence: the round trip, and the refusals that matter more
 TEST_PFX_PERSIST = $(TEST_BATCH:test-batch%=test-prefix-persist%)
@@ -2482,6 +2489,64 @@ test-bridge-nemo.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
 test-spark.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-model.py --spark2-5 test-spark.gguf > /dev/null
 
+# R6.161.10: the remaining inline gate fixtures promoted to file targets so
+# tests/test_fit_matches_load.py declares every model fixture built by the
+# gates and test-python builds the exact same set in a fresh tree:
+# attn-split variants, test-load-oom-*, test-deepseek2-wide, SSM-hybrid
+# variants, test-spark-swa, test-apertus-batch, test-noisy-norms, test-fp16ovf.
+attn-split-hd64.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --head-dim 64 attn-split-hd64.gguf > /dev/null
+attn-split-hd48.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --head-dim 48 attn-split-hd48.gguf > /dev/null
+attn-split-swa.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --swa 32,2 attn-split-swa.gguf > /dev/null
+attn-split-g4h.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --gemma4-hetero attn-split-g4h.gguf > /dev/null
+MOE_FIXTURE_VARIANTS = afmoe-plain dense gemma4-moe-hetero gemma4-moe ggroup gnonorm gprobsb \
+                       gptoss-mxfp4 gptoss-top1 gptoss-yarn gscale gsigmoid gsmw gsqrtsp \
+                       moe1 moe2 moe3 moe4-train-nonorm moe4-train moe4 pruneprobe-bias \
+                       pruneprobe rsigmoid rsmw rsoft rsoftnn rsqrtsp shexp shexpg
+ATTN_SPLIT_MOE_SIBLINGS = $(addprefix attn-split-moe.,$(addsuffix .gguf,$(filter-out gptoss-top1,$(MOE_FIXTURE_VARIANTS))))
+TEST_LOAD_OOM_MOE_SIBLINGS = $(addprefix test-load-oom-moe.,$(addsuffix .gguf,$(filter-out moe4,$(MOE_FIXTURE_VARIANTS))))
+attn-split-moe.gptoss-top1.gguf: scripts/make-test-moe.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-moe.py attn-split-moe > /dev/null
+$(ATTN_SPLIT_MOE_SIBLINGS): attn-split-moe.gptoss-top1.gguf
+	@if [ ! -f "$@" ] || [ "$@" -ot scripts/make-test-moe.py ] || [ "$@" -ot $(GGUF_FIXTURE_LIB) ]; then \
+		$(PYTHON) scripts/make-test-moe.py attn-split-moe > /dev/null; \
+	fi
+test-noisy-norms.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --noisy-norms --qk-norm test-noisy-norms.gguf > /dev/null
+test-deepseek2-wide.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --arch deepseek2 --mla-wide test-deepseek2-wide.gguf > /dev/null
+test-spark-swa.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --spark2-5 --spark-all-swa test-spark-swa.gguf > /dev/null
+test-load-oom-g4h.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --gemma4-hetero test-load-oom-g4h.gguf > /dev/null
+test-load-oom-mtp.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --mtp-layers 1 test-load-oom-mtp.gguf > /dev/null
+test-load-oom-ffw.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --ffn-widths 128,96 test-load-oom-ffw.gguf > /dev/null
+test-load-oom-moe.moe4.gguf: scripts/make-test-moe.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-moe.py test-load-oom-moe > /dev/null
+$(TEST_LOAD_OOM_MOE_SIBLINGS): test-load-oom-moe.moe4.gguf
+	@if [ ! -f "$@" ] || [ "$@" -ot scripts/make-test-moe.py ] || [ "$@" -ot $(GGUF_FIXTURE_LIB) ]; then \
+		$(PYTHON) scripts/make-test-moe.py test-load-oom-moe > /dev/null; \
+	fi
+test-load-oom-hybrid.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-hybrid.py test-load-oom-hybrid > /dev/null
+test-load-oom-nemotron.gguf: scripts/make-test-nemotron.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-nemotron.py test-load-oom-nemotron > /dev/null
+test-load-oom-cut.gguf: test.gguf runner
+	./$(RUNNER_EXE) -m test.gguf --quantize test-load-oom-cut.gguf --remove-sublayer attn:1 > /dev/null 2>&1
+test-spec-cpu-granite-dense.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-hybrid.py test-spec-cpu-granite-dense --dense --rope > /dev/null
+test-hybrid-batch.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-hybrid.py test-hybrid-batch --dense --rope
+test-apertus-batch.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --apertus REAL test-apertus-batch.gguf
+test-fp16ovf.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py --wide --quant q8_0 --act-fp16-overflow test-fp16ovf.gguf > /dev/null
+
 # tiny qwen35 recurrent (SSM) fixture — 3 recurrent + 1 attention layer — for
 # the recurrent-state cache-seam gate (make-test-model.py cannot emit an SSM arch)
 test-ornith.gguf: scripts/make-test-ornith.py $(GGUF_FIXTURE_LIB)
@@ -2634,29 +2699,41 @@ test-bf16.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 # Ornith/Qwen3.5 CPU tracer: a committed generator builds a tiny hybrid model
 # with three recurrent DeltaNet blocks and one full-attention block.
 test-ornith-cpu: runner
-	$(PYTHON) -m pytest -q tests/test_ornith_cpu.py
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/ornith-cpu.xml tests/test_ornith_cpu.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/ornith-cpu.xml
 
 test-apertus: runner
-	$(PYTHON) -m pytest -q tests/test_apertus.py
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/apertus.xml tests/test_apertus.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/apertus.xml
 
 test-moe: runner
-	$(PYTHON) -m pytest -q tests/test_moe.py
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/moe.xml tests/test_moe.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/moe.xml
 
 # deepseek2 (R4.4.5): the CPU multi-head latent attention against a plain-Python
 # forward of the publisher's math on a two-layer fixture, and the family's refusals
 test-deepseek2: runner
-	$(PYTHON) -m pytest -q tests/test_deepseek2.py
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/deepseek2.xml tests/test_deepseek2.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/deepseek2.xml
 
 # --prune-experts: stacked-layout MoE expert pruning in the quantize path.
 test-prune-experts: runner
-	$(PYTHON) -m pytest -q tests/test_prune_experts.py
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/prune-experts.xml tests/test_prune_experts.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/prune-experts.xml
 
 test-weight-io-bench:
-	$(PYTHON) -m pytest -q tests/test_weight_io_bench.py
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/weight-io-bench.xml tests/test_weight_io_bench.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/weight-io-bench.xml
 
 $(TEST_METAL_SHADERS): tests/test_metal_shaders.m src/kernels_metal.h
 	$(CC) -std=gnu11 -Wall -Wextra -Wno-unused-parameter -I src \
 	    tests/test_metal_shaders.m -o $@ -framework Metal -framework Foundation
+
+# R6.123: the activation kernels' SiLU and sigmoid against a correctly rounded
+# reference, on whatever Apple GPU runs it (tests/test_metal_act.m).
+$(TEST_METAL_ACT): tests/test_metal_act.m src/kernels_metal.h
+	$(CC) -std=gnu11 -Wall -Wextra -Wno-unused-parameter -I src \
+	    tests/test_metal_act.m -o $@ -lm -framework Metal -framework Foundation
 
 $(TEST_METAL_KVFP4): tests/test_metal_kvfp4.m src/kernels_metal.h $(QUANTS_OBJ) $(HDR)
 	$(CC) -std=gnu11 -Wall -Wextra -Wno-unused-parameter -I src \
@@ -2679,8 +2756,9 @@ $(TEST_METAL_OWNERSHIP): tests/test_metal_ownership.m src/metal.m src/compat.c $
 # run fall back to the CPU silently, which no correctness gate can see.
 test-metal-shader-gate:
 ifeq ($(BUILD_OS),Darwin)
-	@$(MAKE) --no-print-directory $(TEST_METAL_SHADERS) $(TEST_METAL_KQUANTS) $(TEST_METAL_KVFP4) >/dev/null
+	@$(MAKE) --no-print-directory $(TEST_METAL_SHADERS) $(TEST_METAL_KQUANTS) $(TEST_METAL_KVFP4) $(TEST_METAL_ACT) >/dev/null
 	@./$(TEST_METAL_SHADERS)
+	@./$(TEST_METAL_ACT)
 	@./$(TEST_METAL_KQUANTS)
 	@./$(TEST_METAL_KVFP4)
 else
@@ -2739,19 +2817,32 @@ endif
 # Metal arm fall back to CPU, a routed MoE may legitimately answer to a
 # sensitivity floor rather than byte identity, and a 235B checkpoint turns a
 # focused kernel smoke into an unbounded multi-hour gate. The small pinned
-# filename is the automatic fixture; operators can still opt a specific
-# standalone dense artifact in with KQUANT_MODELS=/path/model.gguf.
-KQUANT_MODELS ?= $(wildcard models/tinyllama-q2k.gguf \
-    models/SmolLM2-360M-Instruct-IQ3_S.gguf models/SmolLM2-360M-Instruct-IQ1_M.gguf)
+# file is the automatic fixture; operators can still opt a specific
+# standalone dense artifact in with KQUANT_MODELS=/path/model.gguf, and must
+# then name the tensor types it holds too (KQUANT_TYPES="..."): every file's
+# types are asserted, so a file cannot stand in for another unnoticed.
+# R6.152.4: ONE published file, pinned in the release checklist's real-file
+# table (bartowski's SmolLM2-360M-Instruct IQ3_XS, which holds IQ3_S, IQ4_NL,
+# Q8_0 and F32 tensors). Its tensor types are printed and asserted, so the
+# record says what the real-file parity covered and another file cannot stand
+# in unnoticed. The three files named here before had no recorded origin;
+# their Q2_K and IQ1_M parity is test-metal-kquants' (generated blocks).
+KQUANT_PINNED = SmolLM2-360M-Instruct-IQ3_XS.gguf
+KQUANT_TYPES ?= F32 IQ3_S IQ4_NL Q8_0
+KQUANT_MODELS ?= $(wildcard models/$(KQUANT_PINNED))
 test-metal-kquant: runner
 ifeq ($(BUILD_OS),Darwin)
 	@set -e; \
 	if [ -z "$(KQUANT_MODELS)" ]; then \
-	  echo "metal quant parity: SKIP (no q2_K/q3_K/iq4_xs/f16/bf16 checkpoint in models/)"; \
+	  echo "metal quant parity: SKIP (models/$(KQUANT_PINNED) not present; the release checklist's real-file table fetches it)"; \
 	  exit 0; fi; \
 	if ./$(RUNNER_EXE) --caps | $(PYTHON) -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if (d.get('gpu') or {}).get('backend') == 'metal' else 1)"; then \
 	  long=$$($(PYTHON) -c "print(' '.join(['the quick brown fox jumps over the lazy dog']*40))"); \
 	  for m in $(KQUANT_MODELS); do \
+	    types=$$($(PYTHON) scripts/gguf-inspect.py $$m | $(PYTHON) -c "import ast,sys; l=[x for x in sys.stdin if x.startswith('tensor type histogram')][0]; print(' '.join(sorted(ast.literal_eval(l.split(': ',1)[1]))))"); \
+	    echo "  metal quant parity: $$m holds $$types"; \
+	    if [ "$$types" != "$(KQUANT_TYPES)" ]; then \
+	      echo "FAIL: $$m holds $$types, not the asserted $(KQUANT_TYPES) (set KQUANT_TYPES with KQUANT_MODELS)"; exit 1; fi; \
 	    for which in short long; do \
 	      if [ $$which = short ]; then prompt="The capital of France is"; \
 	      else prompt="$$long"; fi; \
@@ -3017,7 +3108,8 @@ endif
 # test-tc-tol the forced-TC leg skipped its 9 cases while the target read green
 # (R6.65; cuda-gate.sh only ran them because its tc-overflow step builds it first).
 test-cuda-iquants: runner $(TEST_GPU_ID) $(TEST_TC_TOL)
-	RUNNER_REQUIRE_IQ_GATES=gpu,tc $(PYTHON) -m pytest -q tests/test_iquants.py
+	RUNNER_REQUIRE_IQ_GATES=gpu,tc $(PYTHON) -m pytest -q -rs --junitxml=.build/ci/cuda-iquants.xml tests/test_iquants.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/cuda-iquants.xml
 
 # CUDA Q3_K decode (k_gemv_q3_K): a fixture quantized to Q3_K, the device
 # against the CPU at logit precision. Q3_K's 110-byte blocks put three of
@@ -3295,7 +3387,8 @@ test-metal-iquants: runner $(TEST_GPU_ID)
 ifeq ($(BUILD_OS),Darwin)
 	@set -e; \
 	if ./$(RUNNER_EXE) --caps | $(PYTHON) -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if (d.get('gpu') or {}).get('backend') == 'metal' else 1)"; then \
-	  RUNNER_REQUIRE_IQ_GATES=gpu $(PYTHON) -m pytest -q tests/test_iquants.py; \
+	  RUNNER_REQUIRE_IQ_GATES=gpu $(PYTHON) -m pytest -q -rs --junitxml=.build/ci/metal-iquants.xml tests/test_iquants.py; \
+	  $(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/metal-iquants.xml; \
 	else \
 	  echo "metal i-quant gate skipped: no Metal device reported by --caps"; \
 	fi
@@ -3312,9 +3405,8 @@ endif
 # passes, where there is no device). Metal's tiled path stages activations
 # the same way and was the last unscaled one until 2026-09-17 (k_colabsmax
 # + the scaled MM_BODY in kernels.metal), so the gate runs on Darwin too.
-test-tc-overflow: runner $(TEST_TC_TOL)
+test-tc-overflow: runner $(TEST_TC_TOL) test-fp16ovf.gguf
 	@set -e; \
-	$(PYTHON) scripts/make-test-model.py --wide --quant q8_0 --act-fp16-overflow test-fp16ovf.gguf > /dev/null; \
 	./$(TEST_TC_TOL) test-fp16ovf.gguf > tc-overflow.out 2>&1 || { cat tc-overflow.out; exit 1; }; \
 	grep -q "tc-tol: ok" tc-overflow.out || { cat tc-overflow.out; exit 1; }; \
 	grep -q "ok (skipped)" tc-overflow.out && echo "tc overflow gate: skipped (no CUDA device)" || \
@@ -3998,6 +4090,7 @@ endif
 DEVICE_OPT_IN = test-metal-bigmodel test-metal-bigmodel-multibuf test-cuda-moe-limb
 .PHONY: test-metal
 test-metal:
+	@mkdir -p $(GATE_FAILURES_DIR) && : > "$$GATE_FAILURES"
 	@[ -f test-moe-fixture.moe1.gguf ] || $(PYTHON) scripts/make-test-moe.py test-moe-fixture
 	$(MAKE) --no-print-directory test-metal-shader-gate
 	$(MAKE) --no-print-directory test-metal-fallback PYTHON="$(PYTHON)"
@@ -4025,6 +4118,9 @@ test-metal:
 	$(MAKE) --no-print-directory test-metal-lfm2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-olmo2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-iquants PYTHON="$(PYTHON)"
+	@sh scripts/gate-summary.sh "$$GATE_FAILURES" test-metal
+test-metal: SHELL := $(GATE_SHELL)
+test-metal: export GATE_FAILURES := $(GATE_FAILURES_DIR)/gate-failures-test-metal
 
 # olmo2 (OLMo 2 / OLMo 3) on Metal (R4.50.4): post-norm-only blocks (no pre-norms,
 # residual stream fed directly to Q/K/V and SwiGLU), full-width QK-norm over
@@ -4232,12 +4328,21 @@ endif
 # same order and load as the one recipe this used to be; CI runs the three as
 # parallel jobs on macOS and Windows (R6.13 step 2), where the root pytest
 # also runs under pytest-xdist when PYTEST_WORKERS is set.
-test: test-gates
+test:
+	@mkdir -p $(GATE_FAILURES_DIR) && : > "$$GATE_FAILURES"
+	$(MAKE) --no-print-directory test-gates PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-python PYTHON="$(PYTHON)"
+	@sh scripts/gate-summary.sh "$$GATE_FAILURES" test
+test: SHELL := $(GATE_SHELL)
+test: export GATE_FAILURES := $(GATE_FAILURES_DIR)/gate-failures-test
 
 test-gates:
+	@mkdir -p $(GATE_FAILURES_DIR) && : > "$$GATE_FAILURES"
 	$(MAKE) --no-print-directory test-gates-core PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-gates-batch PYTHON="$(PYTHON)"
+	@sh scripts/gate-summary.sh "$$GATE_FAILURES" test-gates
+test-gates: SHELL := $(GATE_SHELL)
+test-gates: export GATE_FAILURES := $(GATE_FAILURES_DIR)/gate-failures-test-gates
 
 # R6.68.15: in the gates a CUDA decode graph that does not capture or launch
 # ends the run (RUNNER_REQUIRE_GRAPH_CAPTURE, src/cuda.c) instead of falling
@@ -4258,9 +4363,10 @@ test-gates-core test-gates-batch test-cuda-%: export RUNNER_REQUIRE_GRAPH_CAPTUR
 .PHONY: test-metal-kv-grow
 test-metal-kv-grow: runner test.gguf test-python-deps
 ifeq ($(UNAME_S),Darwin)
-	RUNNER_TEST_METAL_KV_STEP=16 $(PYTHON) -m pytest -q -p no:cacheprovider \
+	RUNNER_TEST_METAL_KV_STEP=16 $(PYTHON) -m pytest -q -rs -p no:cacheprovider --junitxml=.build/ci/metal-kv-grow.xml \
 	  tests/test_kv_snapshots.py tests/test_prefix_budget.py tests/test_named_contexts.py \
 	  tests/test_server_sessions.py tests/test_metal_kv_grow.py tests/test_metal_kv_restores.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/metal-kv-grow.xml
 else
 	@echo "test-metal-kv-grow: NOT RUN, the Metal backend's growing KV cache (this host has no Metal)"
 endif
@@ -4294,8 +4400,14 @@ test-sample-nan: tests/test_sample_nan.c src/sample.c scripts/check-sample-nan.s
 	$(CC) $(SN_STRICT) -I src tests/test_sample_nan.c src/sample.c $(PMATH_OBJ) -o test-sample-nan-strict$(SN_EXT) $(LDFLAGS)
 	sh scripts/check-sample-nan.sh "$(SN_EXT)" $(SN_BASE) $(CC) $(CFLAGS) -- $(PMATH_OBJ) $(LDFLAGS)
 
-test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-cpu-granite.gguf test-spec-cpu-nemotron.gguf \
-                 test-bridge-nemo.gguf test-spark.gguf test-head-pool test-python-deps test-sample-nan test-pe-buildid $(TEST_SAMPLE_ORDER) $(TEST_JSON_SCHEMA) $(TEST_SVAL_WALK) $(TEST_JSRE) $(TEST_JSON_OOM) $(TEST_MICRO_SCHED) $(TEST_SCHEMA_OOM) $(TEST_SAMPLER) $(TEST_LORA_GRAD) $(TEST_INKLING2_GRAD) $(TEST_FULL_GRAD) $(TEST_DPO_GRAD) $(TEST_KD_GRAD) $(TEST_MVT) $(TEST_TRAIN_GPU) $(TEST_MVCANON) \
+test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-deepseek2-wide.gguf test-spec-cpu-granite.gguf \
+                 test-spec-cpu-granite-dense.gguf test-spec-cpu-nemotron.gguf test-bridge-nemo.gguf test-spark.gguf \
+                 test-spark-swa.gguf test-noisy-norms.gguf test-load-oom-g4h.gguf test-load-oom-mtp.gguf \
+                 test-load-oom-ffw.gguf test-load-oom-moe.afmoe-plain.gguf test-load-oom-moe.gemma4-moe.gguf \
+                 test-load-oom-moe.ggroup.gguf test-load-oom-moe.gptoss-mxfp4.gguf test-load-oom-moe.moe4.gguf \
+                 test-load-oom-moe.rsigmoid.gguf test-load-oom-moe.shexp.gguf test-load-oom-moe.shexpg.gguf \
+                 test-load-oom-hybrid.gguf test-load-oom-nemotron.gguf \
+                 test-load-oom-cut.gguf test-head-pool test-python-deps test-sample-nan test-pe-buildid $(TEST_SAMPLE_ORDER) $(TEST_JSON_SCHEMA) $(TEST_SVAL_WALK) $(TEST_JSRE) $(TEST_JSON_OOM) $(TEST_MICRO_SCHED) $(TEST_SCHEMA_OOM) $(TEST_SAMPLER) $(TEST_LORA_GRAD) $(TEST_INKLING2_GRAD) $(TEST_FULL_GRAD) $(TEST_DPO_GRAD) $(TEST_KD_GRAD) $(TEST_MVT) $(TEST_TRAIN_GPU) $(TEST_MVCANON) \
       $(TEST_TOKENIZER) $(TEST_TOK_MERGE) $(TEST_TOKENIZER_OOM) $(TEST_TOK_CLASSES) $(TEST_TEMPLATE) $(TEST_PROMPT_MARKS) \
       $(TEST_TEMPLATE_OOM) $(TEST_ATEM_OOM) $(TEST_TEMPLATE_FAMILIES) \
       $(OBJDIR)/test-kv-lazy-h32.gguf \
@@ -4312,6 +4424,15 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-c
       runner test.gguf test-q8.gguf test-bf16.gguf test-q4k.gguf test-q5k.gguf test-q6k.gguf test-q40.gguf test-q3k-prefill.gguf $(PREFILL_IQ_FIXTURES) $(PREFILL_SPLITK_FIXTURES) test-mxfp4-prefill.gguf $(PREFILL_PERCOL_FIXTURES) test-oddff.gguf test-oddff-f16.gguf test-ornith.gguf test-clef.gguf test-ornith-draft.gguf test-yarn.gguf test-rope-local.gguf \
       test-qk.gguf test-gemma3.gguf test-gemma4.gguf test-es.gguf test-muse.gguf test-granite.gguf \
       test-gemma3-62.gguf test-gemma3-26.gguf test-qwen4exp.gguf test-lfm2.gguf test-lfm2-moe.gguf
+	$(MAKE) --no-print-directory test-gates-core-run PYTHON="$(PYTHON)"
+# test-gates-core's gates, in their order, under the gate shell (R6.161.6): its prerequisites
+# above are built by the ordinary shell, this target has none, so the shell is
+# never inherited by a compile.
+.PHONY: test-gates-core-run
+test-gates-core-run: SHELL := $(GATE_SHELL)
+test-gates-core-run: export GATE_FAILURES := $(GATE_FAILURES_DIR)/gate-failures-test-gates-core-run
+test-gates-core-run:
+	@mkdir -p $(GATE_FAILURES_DIR) && : > "$$GATE_FAILURES"
 	./$(TEST_RECURRENT)
 	RECURRENT_FIXTURE=test-lfm2.gguf ./$(TEST_RECURRENT)
 	RECURRENT_FIXTURE=test-lfm2-moe.gguf ./$(TEST_RECURRENT)
@@ -4328,6 +4449,7 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-c
 	$(PYTHON) scripts/make-test-ornith.py test-prefill-rec-ornith.gguf > /dev/null; \
 	$(PYTHON) scripts/make-test-qwen4exp.py test-prefill-rec-qwen4exp.gguf > /dev/null; \
 	$(PYTHON) scripts/make-test-model.py --eseries 0,16 test-prefill-eseries-ple.gguf > /dev/null; \
+	echo "./$(TEST_PREFILL_BATCH) test-prefill-*.gguf"; \
 	./$(TEST_PREFILL_BATCH) test-prefill-wide-q4_k.gguf test-prefill-wide-q6_k.gguf \
 	  test-prefill-moe-q8.gguf test-prefill-moe.gptoss-mxfp4.gguf \
 	  test-prefill-rec-nemotron.gguf test-prefill-rec-hybrid.gguf test-prefill-rec-ornith.gguf \
@@ -4574,14 +4696,14 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-c
 	RUNNER_METAL_MVG=0 ./$(TEST_MV_TOL) test-q4k.gguf --kernel k_mvf_q4_K --require-abs
 	./$(TEST_MV_TOL) test-q6k.gguf --kernel k_mvg_q6_K --require-abs
 	RUNNER_METAL_MVG=0 ./$(TEST_MV_TOL) test-q4k.gguf --batch 2 --kernel k_mvfc_q4_K --require-abs
-	$(PYTHON) -m pytest -q tests/test_metal_twin_refuse.py
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/metal-twin-refuse.xml tests/test_metal_twin_refuse.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/metal-twin-refuse.xml
 	./$(TEST_ATTN_TOL) test-q4k.gguf --arm coop --require-abs
 	./$(TEST_ATTN_TOL) test-q4k.gguf --arm coop q8 --require-abs
 	./$(TEST_ATTN_TOL) test-q4k.gguf --arm chunk --require-abs
 	./$(TEST_ATTN_TOL) test-q4k.gguf --arm gqa --require-abs
 	./$(TEST_GPU_ID) --self-test
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID)
-	$(PYTHON) scripts/make-test-model.py --noisy-norms --qk-norm test-noisy-norms.gguf > /dev/null
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-noisy-norms.gguf
 	./$(TEST_QUANTS_SIMD)
 	./$(TEST_IQ_DECODE)
@@ -4630,7 +4752,6 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-c
 	@# the absorbed MLA decode (R3.31): DeepSeek-V2-Lite's geometry, 16 heads
 	@# on one 576-wide row, the shape k_attn_dec_mla's fast tile takes, at the
 	@# fp16 cache and at q8 (the toy's 24-wide row keeps f16), 512 tokens
-	$(PYTHON) scripts/make-test-model.py --arch deepseek2 --mla-wide test-deepseek2-wide.gguf > /dev/null
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2-wide.gguf 99 32 512
 	GPU_ID_KV=q8 $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2-wide.gguf 99 32 512
 	RUNNER_MLA_NAIVE=1 $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2-wide.gguf 99 32 512
@@ -4656,7 +4777,8 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-c
 	@# exactly 1.0 for every position a test prompt reaches, so the knob's
 	@# arithmetic is never actually exercised. This fixture makes it live.
 	$(PYTHON) scripts/make-test-model.py --attn-knobs 1,5.0,4 test-attn/k_temp_live.gguf
-	$(PYTHON) -m pytest -q tests/test_attn_knobs.py
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/attn-knobs.xml tests/test_attn_knobs.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/attn-knobs.xml
 	@# CPU/GPU agreement at logit precision on each knob. Token identity (the
 	@# text gates) is blind at fixture scale -- see the test's header.
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-attn/k_off.gguf
@@ -4672,7 +4794,6 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-c
 	@# fused tensor, the per-head output gate, the exact-erf GELU and two rope
 	@# widths and bases, against the CPU at logit precision, batched and one
 	@# token at a time, and with every layer sliding
-	$(PYTHON) scripts/make-test-model.py --spark2-5 --spark-all-swa test-spark-swa.gguf > /dev/null
 	$(GPU_ID_TIGHT_SPARK) ./$(TEST_GPU_ID) test-spark.gguf
 	$(GPU_ID_TIGHT_SPARK) ./$(TEST_GPU_ID) test-spark.gguf 0 1
 	$(GPU_ID_TIGHT_SPARK) ./$(TEST_GPU_ID) test-spark-swa.gguf
@@ -4717,13 +4838,6 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-c
 	@# binding shape: dense, qk-norm, sliding, Gemma 4 (plain, mixed heads,
 	@# E-series), Muse, Granite, the recurrent hybrids, PLE/MTP, three MoE
 	@# routings, a trunk MTP head, a removed sublayer, per-layer FFN widths
-	$(PYTHON) scripts/make-test-model.py --gemma4-hetero test-load-oom-g4h.gguf > /dev/null
-	$(PYTHON) scripts/make-test-model.py --mtp-layers 1 test-load-oom-mtp.gguf > /dev/null
-	$(PYTHON) scripts/make-test-model.py --ffn-widths 128,96 test-load-oom-ffw.gguf > /dev/null
-	$(PYTHON) scripts/make-test-moe.py test-load-oom-moe > /dev/null
-	$(PYTHON) scripts/make-test-hybrid.py test-load-oom-hybrid > /dev/null
-	$(PYTHON) scripts/make-test-nemotron.py test-load-oom-nemotron > /dev/null
-	./runner -m test.gguf --quantize test-load-oom-cut.gguf --remove-sublayer attn:1 > /dev/null 2>&1
 	./$(TEST_MODEL_LOAD_OOM) test.gguf test-qk.gguf test-gemma3.gguf test-gemma4.gguf \
 	    test-load-oom-g4h.gguf test-es.gguf test-muse.gguf test-granite.gguf \
 	    test-ornith.gguf test-clef.gguf test-qwen4exp.gguf test-load-oom-moe.gptoss-mxfp4.gguf \
@@ -4771,7 +4885,6 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-c
 	@# row, and the next round's rows must still be the plain path's bits;
 	@# qwen4exp (R4.48.22.1): a fold reloaded with no tokens named is refused,
 	@# and the reference's reloads, naming them, stay the verify rows' bits
-	$(PYTHON) scripts/make-test-hybrid.py test-spec-cpu-granite-dense --dense --rope > /dev/null
 	@for f in test-ornith.gguf test-spec-cpu-granite.gguf test-spec-cpu-granite-dense.gguf \
 	  test-spec-cpu-nemotron.gguf test-qwen4exp.gguf; do ./$(TEST_SPEC_ID) $$f cpu || exit 1; done
 	@# R4.51: the verify round under each quantized cache on the CPU is the solo step's bits, on OLMo-2 at head_dim
@@ -4784,6 +4897,7 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-c
 	$(MAKE) --no-print-directory test-moe PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-deepseek2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-prune-experts PYTHON="$(PYTHON)"
+	@sh scripts/gate-summary.sh "$$GATE_FAILURES" test-gates-core
 
 # The microbatch gates: byte identity of the batched forward against the
 # sequential one on the F32, Q8_0, BF16, Q4_K, Q5_K and Q6_K fixtures (plus
@@ -4791,7 +4905,16 @@ test-gates-core: $(OBJDIR)/test-kv-lazy-h32.gguf test-deepseek2.gguf test-spec-c
 # attention split.
 # They are the longest gates and share nothing with the rest, so CI runs them
 # as their own job.
-test-gates-batch: runner $(TEST_BATCH) $(TEST_BATCH_ID) $(TEST_ATTN_SPLIT) test.gguf test-q8.gguf test-bf16.gguf test-q4k.gguf test-q5k.gguf test-q6k.gguf test-muse.gguf
+test-gates-batch: runner $(TEST_BATCH) $(TEST_BATCH_ID) $(TEST_ATTN_SPLIT) test.gguf test-q8.gguf test-bf16.gguf test-q4k.gguf test-q5k.gguf test-q6k.gguf test-muse.gguf test-hybrid-batch.gguf test-apertus-batch.gguf
+	$(MAKE) --no-print-directory test-gates-batch-run PYTHON="$(PYTHON)"
+# test-gates-batch's gates, in their order, under the gate shell (R6.161.6): its prerequisites
+# above are built by the ordinary shell, this target has none, so the shell is
+# never inherited by a compile.
+.PHONY: test-gates-batch-run
+test-gates-batch-run: SHELL := $(GATE_SHELL)
+test-gates-batch-run: export GATE_FAILURES := $(GATE_FAILURES_DIR)/gate-failures-test-gates-batch-run
+test-gates-batch-run:
+	@mkdir -p $(GATE_FAILURES_DIR) && : > "$$GATE_FAILURES"
 	./$(TEST_BATCH)
 	@# and again on a QUANTIZED fixture: the F32 run above cannot reach a
 	@# quantized matvec at all, so on its own it gates nothing real
@@ -4808,17 +4931,16 @@ test-gates-batch: runner $(TEST_BATCH) $(TEST_BATCH_ID) $(TEST_ATTN_SPLIT) test.
 	@# fwd_batch has no recurrent/skip-layer path and would treat its NULL
 	@# attention projections as dense weights. The sequential fallback remains
 	@# the byte-identity reference until a real recurrent batch loop exists.
-	$(PYTHON) scripts/make-test-hybrid.py test-hybrid-batch --dense --rope
 	./$(TEST_BATCH) test-hybrid-batch.gguf 2
 	@# Apertus is dense but ungated: fwd_batch's gated FFN would pass its NULL
 	@# w_gate to enc_mv_batch. It must use the sequential GPU fallback until
 	@# that loop grows an explicit xIELU branch.
-	$(PYTHON) scripts/make-test-model.py --apertus REAL test-apertus-batch.gguf
 	./$(TEST_BATCH) test-apertus-batch.gguf 2
 	./$(TEST_BATCH_ID) test.gguf
 	./$(TEST_BATCH_ID) test-q4k.gguf
 	./$(TEST_BATCH_ID) test-q6k.gguf
 	$(MAKE) --no-print-directory test-attn-split
+	@sh scripts/gate-summary.sh "$$GATE_FAILURES" test-gates-batch
 
 # The python half: the client tests and the root pytest. Its prerequisites
 # are the fixtures and gate binaries the root tests read by name: they skip,
@@ -4849,6 +4971,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_batch_bench.py \
     tests/test_batch_default_widths.py \
     tests/test_batch_rows_match_cpu.py \
+    tests/test_batch_truth.py \
     tests/test_bench_corpus.py \
     tests/test_bench_json.py \
     tests/test_build_math.py \
@@ -5059,6 +5182,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_recurrent_device_contexts.py \
     tests/test_recurrent_prefix_pick.py \
     tests/test_release_check.py \
+    tests/test_release_gate_skips.py \
     tests/test_remove_sublayer.py \
     tests/test_repeat_count.py \
     tests/test_repeated_tool_calls.py \
@@ -5087,6 +5211,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_session_images.py \
     tests/test_sign_model.py \
     tests/test_site_tiers.py \
+    tests/test_slot_device_state.py \
     tests/test_soak_serve.py \
     tests/test_spark2_5.py \
     tests/test_spec_gpu.py \
@@ -5144,6 +5269,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_verify_gguf.py \
     tests/test_verify_tc_compat.py \
     tests/test_watermark.py \
+    tests/test_weight_io_bench.py \
     tests/test_worktree_identity_hook.py \
     tests/test_write_stall_experiment.py \
     tests/test_xml_schema_fallback.py \
@@ -5158,7 +5284,6 @@ ROOT_PYTEST_TESTS = \
 #   tests/test_metal_twin_refuse.py test-gates-core, and CI's macos-suite metal-pytest part (needs test-mv-tol)
 #   tests/test_moe.py            test-moe / test-cuda-gated
 #   tests/test_prune_experts.py  test-prune-experts
-#   tests/test_weight_io_bench.py test-weight-io-bench
 ROOT_PYTEST_EXCLUDE = \
     tests/test_attn_knobs.py \
     tests/test_deepseek2.py \
@@ -5167,8 +5292,13 @@ ROOT_PYTEST_EXCLUDE = \
     tests/test_inkling2_prompt_core.py \
     tests/test_metal_twin_refuse.py \
     tests/test_moe.py \
-    tests/test_prune_experts.py \
-    tests/test_weight_io_bench.py
+    tests/test_prune_experts.py
+# R6.161.17: targets that run root-collected pytest files on their own, for a quick local run. Nothing calls them:
+# the root suite (test-python) runs their files, with the same environment. scripts/check-ci-roster.py holds that
+# every make target with a pytest run is reached from a workflow step or a CUDA gate step, or is listed here with
+# every file it runs collected by the root suite. (tests/test_weight_io_bench.py sat in ROOT_PYTEST_EXCLUDE from
+# R6.96 on as run under test-weight-io-bench, which nothing called: nothing ran it.)
+PYTEST_SHORTCUTS = test-apertus test-ornith-cpu test-turn-guard test-weight-io-bench
 # R6.161.9: what the root pytest covers must not depend on what an earlier target left in the tree. test-python builds
 # every fixture a root test opens from the tree root by name (ROOT_PYTEST_FIXTURES: test_canon_gaps, test_prefix_scored,
 # test_train, test_train_replay, test_merge, test_moe_lora and test_hostile_geometry's sanitizer list; test-lora.full.gguf
@@ -5178,22 +5308,30 @@ ROOT_PYTEST_EXCLUDE = \
 # its fixture was "not generated" fails the run (check-junit.py at the end).
 ROOT_PYTEST_FIXTURES = test.gguf test-q8.gguf test-q4k.gguf test-bf16.gguf test-es.gguf test-g4h.gguf test-lora.full.gguf \
                        test-moe-train.moe4-train.gguf
-FIT_FIXTURE_TARGETS = attn-split-hd32.gguf test-apertus-train.gguf test-apertus-wide.gguf test-bridge-nemo.gguf \
-                      test-clef.gguf test-deepseek2.gguf test-es-mlock.gguf test-es8.gguf test-g4v.gguf \
+FIT_FIXTURE_TARGETS = attn-split-g4h.gguf attn-split-hd32.gguf attn-split-hd48.gguf attn-split-hd64.gguf \
+                      attn-split-moe.gptoss-top1.gguf attn-split-swa.gguf test-apertus-batch.gguf test-apertus-train.gguf \
+                      test-apertus-wide.gguf test-bridge-nemo.gguf test-clef.gguf test-deepseek2-wide.gguf \
+                      test-deepseek2.gguf test-es-mlock.gguf test-es8.gguf test-fp16ovf.gguf test-g4v.gguf \
                       test-gemma3-26.gguf test-gemma3-62.gguf test-gemma3.gguf test-gemma4.gguf test-granite.gguf \
-                      test-inkling2-tiny-f32.gguf test-iq2s-prefill.gguf test-iq2xs-prefill.gguf test-iq2xxs-prefill.gguf \
-                      test-iq3s-prefill.gguf test-iq3xxs-prefill.gguf test-iq4nl-prefill.gguf test-lfm2-moe.gguf \
-                      test-lfm2.gguf test-moe-train.moe4-train-nonorm.gguf test-muse.gguf test-mxfp4-prefill.gguf \
+                      test-hybrid-batch.gguf test-inkling2-tiny-bf16.gguf test-inkling2-tiny-f32.gguf \
+                      test-inkling2-tiny-q8_0.gguf test-inkling2-train.gguf test-inkling2-varied.gguf \
+                      test-iq2s-prefill.gguf test-iq2xs-prefill.gguf test-iq2xxs-prefill.gguf test-iq3s-prefill.gguf \
+                      test-iq3xxs-prefill.gguf test-iq4nl-prefill.gguf test-lfm2-moe.gguf test-lfm2.gguf \
+                      test-load-oom-cut.gguf test-load-oom-ffw.gguf test-load-oom-g4h.gguf test-load-oom-hybrid.gguf \
+                      test-load-oom-moe.moe4.gguf test-load-oom-mtp.gguf test-load-oom-nemotron.gguf \
+                      test-moe-train.moe4-train-nonorm.gguf test-muse.gguf test-mxfp4-prefill.gguf test-noisy-norms.gguf \
                       test-nope.gguf test-nvfp4-prefill.gguf test-oddff-f16.gguf test-oddff.gguf test-olmo2-plain.gguf \
                       test-olmo2.gguf test-ornith-draft.gguf test-ornith.gguf test-phi3-longrope.gguf test-prope-neox.gguf \
                       test-prope.gguf test-q3k-prefill.gguf test-q40.gguf test-q4e-splitk-1024.gguf \
                       test-q4e-splitk-lr512.gguf test-q4e-splitk.gguf test-q50-prefill.gguf test-q51-prefill.gguf \
-                      test-q5k.gguf test-q6k.gguf test-qk.gguf test-qwen4exp.gguf test-rope-local.gguf test-spark.gguf \
-                      test-spec-cpu-granite.gguf test-spec-cpu-nemotron.gguf test-yarn.gguf
+                      test-q5k.gguf test-q6k.gguf test-qk.gguf test-qwen4exp.gguf test-rope-local.gguf \
+                      test-spark-swa.gguf test-spark.gguf test-spec-cpu-granite-dense.gguf test-spec-cpu-granite.gguf \
+                      test-spec-cpu-nemotron.gguf test-yarn.gguf
 test-python: test-python-deps runner runner-turn-guard $(TMPL_CONF_RENDER) $(DIFFTOK) $(TEST_TC_TOL) $(TEST_QSA_SCORE) $(TEST_GPU_ID) $(TEST_LORA_GRAD) $(RUNNER_NO_MANIFEST) \
-             $(ROOT_PYTEST_FIXTURES) $(FIT_FIXTURE_TARGETS)
+             $(ROOT_PYTEST_FIXTURES) $(FIT_FIXTURE_TARGETS) $(ATTN_SPLIT_MOE_SIBLINGS) $(TEST_LOAD_OOM_MOE_SIBLINGS)
 	@[ -f test-moe-fixture.moe4.gguf ] || $(PYTHON) scripts/make-test-moe.py test-moe-fixture > /dev/null
-	PYTHONPATH=python/src $(PYTHON) -m pytest python/tests/
+	PYTHONPATH=python/src $(PYTHON) -m pytest -rs --junitxml=.build/ci/client-python.xml python/tests/
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/client-python.xml
 	RUNNER_REQUIRE_TURN_GUARD=1 $(ROOT_PYTEST_ENV) $(PYTHON) scripts/ci-run.py --timeout $(ROOT_PYTEST_TIMEOUT) root-pytest -- $(PYTHON) -m pytest $(PYTEST_XDIST) $(ROOT_PYTEST_ARGS) --durations=25 -ra --junitxml=.build/ci/root.xml -q $(ROOT_PYTEST_TESTS)
 	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/root.xml
 
@@ -5452,7 +5590,7 @@ clean:
 	      $(TEST_KV_TOL) $(TEST_PREFILL_BITS) $(TEST_KV_FP4) $(TEST_CUDA_KVFP4) $(TEST_CUDA_QKNORM_FULL) $(TEST_CUDA_KV_LAZY) $(TEST_TC_TOL) $(TEST_MV_TOL) $(TEST_ATTN_TOL) $(TEST_GPU_ID) $(TEST_MOE_TOL) $(TEST_MOE_ROUTER) $(TEST_PAGING_WARN) $(TEST_AUTOFIT) $(TEST_RESP_SM) $(TEST_PREFIX) $(TEST_GRAMMAR_FF) $(TEST_CHOICE_MASS) $(TEST_TOOLS) $(DIFFTOK) \
 	      $(TEST_QUANTS_SIMD) $(TEST_IQ_DECODE) $(TEST_KQ_STAGE) $(TEST_QUANT_KAT) $(TEST_METAL_ADMISSION) \
 	      $(TEST_QUANTIZE) $(TEST_KVSNAP_REPLACE) $(TEST_PARTIAL_FDOPEN) $(TEST_VRAM_ROLLBACK) $(TEST_GGUF_GETTERS) $(TEST_HFHUB) \
-	      $(TEST_PARSE) $(TEST_PMATH_GATE) $(TEST_THREAD_DEFAULT) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) test-inkling2-threads.out $(TEST_INKLING2_FAST) test-inkling2-fast.out $(TEST_INKLING2_REQUANT) test-inkling2-requant.out $(TEST_INKLING2_KVQ8) test-inkling2-kvq8.out $(TEST_INKLING2_VMATH) test-inkling2-vmath.out $(INKLING2_TINY_DENSE) $(INKLING2_TINY_CTX4K) $(INKLING2_WIDE) $(INKLING2_WIDE_Q6K) $(INKLING2_WIDE_Q6K).quant.json $(TEST_INK2_POOL_BENCH_BIN) test-inkling2-tiny-f16.gguf test-inkling2-tiny-lora.gguf $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_NVFP4_DOT) test-nvfp4-dot.out $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_CAPACITY) $(TEST_METAL_OWNERSHIP) $(TEST_METAL_SHADERS) $(TEST_METAL_KQUANTS) $(TEST_MODEL_LOAD_FAILURE) $(TEST_MODEL_LOAD_OOM) test-load-oom-* test-model-load-oom.err $(TEST_QUANTIZE_OOM) test-quantize-oom* $(TEST_MOE_HOST_BRIDGE) test-bridge-nemo* test-moe-host-bridge.err $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) \
+	      $(TEST_PARSE) $(TEST_PMATH_GATE) $(TEST_THREAD_DEFAULT) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) test-inkling2-threads.out $(TEST_INKLING2_FAST) test-inkling2-fast.out $(TEST_INKLING2_REQUANT) test-inkling2-requant.out $(TEST_INKLING2_KVQ8) test-inkling2-kvq8.out $(TEST_INKLING2_VMATH) test-inkling2-vmath.out $(INKLING2_TINY_DENSE) $(INKLING2_TINY_CTX4K) $(INKLING2_WIDE) $(INKLING2_WIDE_Q6K) $(INKLING2_WIDE_Q6K).quant.json $(TEST_INK2_POOL_BENCH_BIN) test-inkling2-tiny-f16.gguf test-inkling2-tiny-lora.gguf $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_NVFP4_DOT) test-nvfp4-dot.out $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_CAPACITY) $(TEST_METAL_OWNERSHIP) $(TEST_METAL_SHADERS) $(TEST_METAL_ACT) $(TEST_METAL_KQUANTS) $(TEST_MODEL_LOAD_FAILURE) $(TEST_MODEL_LOAD_OOM) test-load-oom-* test-model-load-oom.err $(TEST_QUANTIZE_OOM) test-quantize-oom* $(TEST_MOE_HOST_BRIDGE) test-bridge-nemo* test-moe-host-bridge.err $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) \
 	      $(TEST_FILE_ID) test-file-identity.tmp \
 	      $(TEST_BUDGET) $(TEST_ATTRIB) $(TEST_MSG_OOM) $(TEST_SESSION_DF) $(TEST_STOP_CONSTRAINT) $(TEST_ROPE_YARN) $(TEST_LONGROPE) $(TEST_PREFILL_BATCH) $(TEST_CUDA_LONGROPE) $(TEST_CUDA_BATCH_COLS) $(TEST_CUDA_BATCH_Q35) $(TEST_ATTN_SCALE) $(TEST_DOT_ROUTE) \
 	      $(TMPL_CONF_RENDER) \
@@ -5474,6 +5612,12 @@ clean:
 	rm -f metal-gemma4-moe-cpu.out metal-gemma4-moe-gpu.out metal-gemma4-moe-gpu.err
 	rm -f metal-swa-cpu.out metal-swa-gpu.out metal-swa-gpu.err test-swa.gguf
 	rm -f test-spark.gguf test-spark-swa.gguf test-spark-q8.gguf test-spark-q40.gguf test-deepseek2.gguf test-deepseek2-wide.gguf
+	rm -f attn-split-hd32.gguf attn-split-hd48.gguf attn-split-hd64.gguf attn-split-swa.gguf attn-split-g4h.gguf attn-split-moe.*.gguf \
+	      test-g4h.gguf test-noisy-norms.gguf test-apertus-batch.gguf test-fp16ovf.gguf \
+	      test-spec-cpu-granite.gguf test-spec-cpu-granite.missing-ssm_d.gguf \
+	      test-spec-cpu-granite-dense.gguf test-spec-cpu-granite-dense.missing-ssm_d.gguf \
+	      test-spec-cpu-nemotron.gguf test-spec-cpu-nemotron.missing-ssm_d.gguf \
+	      test-hybrid-batch.gguf test-hybrid-batch.missing-ssm_d.gguf
 	rm -f metal-es-cpu.out metal-es-gpu.out metal-es-gpu.err test-es.gguf test-es-cfg.gguf
 	rm -f $(addprefix fuzz-,$(FUZZ_TARGETS))
 	rm -rf fuzz-corpus
@@ -5625,7 +5769,16 @@ CUDA_GATED_TESTS = tests/test_apertus.py tests/test_gpu_declines.py tests/test_a
                    tests/test_server_sessions.py tests/test_draft_k_defaults.py \
                    tests/test_draft_defaults.py tests/test_tc_spark_promotion.py tests/test_tc_clef_promotion.py tests/test_tc_olmo2_promotion.py tests/test_tc_route_label.py tests/test_verify_tc_compat.py tests/test_cuda_plan_runs.py tests/test_cuda_fit_hybrid.py tests/test_cuda_fit_ring.py tests/test_cuda_fit_full_offload.py tests/test_cuda_rec_slots.py tests/test_attn_dec_repeat.py tests/test_qwen35_kv_rows.py \
                    tests/test_phi3_rope.py tests/test_moe_limb_default.py tests/test_recurrent_device_contexts.py \
-                   tests/test_ple_fork_history.py tests/test_recurrent_prefix_pick.py
+                   tests/test_ple_fork_history.py tests/test_recurrent_prefix_pick.py \
+                   tests/test_slot_device_state.py tests/test_batch_truth.py
+# test_slot_device_state.py refuses one --parallel slot's device instance
+# (RUNNER_TEST_GPU_INSTANCE_OOM) and holds that the start ends, in time, and
+# answers nothing (R3.82.6); the stub backend cannot refuse an instance, so
+# every case needs a CUDA device and must not skip here.
+# test_batch_truth.py verifies truthful decode-microbatch banners, decline reasons
+# and honest batch vs solo-fallback counters across eligible and declined fixtures
+# (R3.82.1): its 9 GPU cases (the dense engage, 7 declines, the backend-specific
+# engage) must run on a CUDA host without skipping.
 # test_recurrent_prefix_pick.py's CUDA cases fork a recurrent model's named
 # context and automatic tier on the device (R4.48.22.4); they must not skip here.
 # test_ple_fork_history.py's CUDA case forks qwen4exp's automatic prefix tier
@@ -5645,14 +5798,18 @@ CUDA_GATED_TESTS = tests/test_apertus.py tests/test_gpu_declines.py tests/test_a
 # gpu-identity cannot (R3.31).
 # test_draft_defaults.py takes its CUDA branch there (a hinted request takes
 # the lookup by default, the next one decodes plain); it skips nothing.
-# test_spec_gpu.py, test_draft_k_defaults.py and test_draft_defaults.py read test.gguf from the tree
-# root (the others build their fixtures in a temporary directory), so the
-# target builds it: on a fresh
-# tree the gate's first run otherwise fails the three spec cases.
-test-cuda-gated: runner test.gguf
+# The gate builds every fixture its tests open from the tree root by name (CUDA_GATED_FIXTURES; the others
+# build theirs in a temporary directory), so what it runs does not depend on what an earlier target left in
+# the tree: test_spec_gpu.py, test_draft_k_defaults.py and test_draft_defaults.py read test.gguf (on a fresh
+# tree the three spec cases failed), and test_train.py reads test.gguf, test-q8.gguf and test-bf16.gguf. Four
+# test_train.py cases skipped as "not generated" on a fresh tree, and the lane let them pass (R6.161.12): a
+# skip for a fixture "not generated" now fails the lane like a skip for want of the device.
+# tests/test_ci_contracts.py holds both.
+CUDA_GATED_FIXTURES = test.gguf test-q8.gguf test-bf16.gguf
+test-cuda-gated: runner $(CUDA_GATED_FIXTURES)
 	@mkdir -p .build/ci
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/cuda-gated.xml $(CUDA_GATED_TESTS)
-	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' \
+	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu|not generated' \
 	    --allow-skip 'CUDA runtime is available' .build/ci/cuda-gated.xml
 
 # R6.144 (b): the Inkling 2 pytest files that run only on a CUDA host (each skips itself without a device, so CPU CI
@@ -5664,7 +5821,7 @@ INK2_CUDA_PYTEST = tests/test_inkling2_device_fail.py tests/test_inkling2_iq4nl_
 test-cuda-ink2-pytest: runner
 	@mkdir -p .build/ci
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/ink2-pytest.xml $(INK2_CUDA_PYTEST)
-	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' .build/ci/ink2-pytest.xml
+	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu|not generated' .build/ci/ink2-pytest.xml
 
 # R4.48.64.20: Inkling 2 Mini's decode attention by K/V head against the pair it replaced (TEST-ONLY
 # RUNNER_INKLING2_CUDA_TEST_NO_DECODE_CORE=1): the CLI's rows byte for byte on the tiny inkling2_loop file, float32 and
@@ -5673,7 +5830,7 @@ test-cuda-ink2-pytest: runner
 test-cuda-ink2-decode-core: runner
 	@mkdir -p .build/ci
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/ink2-decode-core.xml tests/test_inkling2_decode_core.py
-	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' .build/ci/ink2-decode-core.xml
+	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu|not generated' .build/ci/ink2-decode-core.xml
 
 # R4.48.64.21: Inkling 2 Mini's prompt attention in two passes against the pair it replaced (TEST-ONLY
 # RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE=1): the CLI's rows byte for byte on the tiny inkling2_loop file written at
@@ -5682,13 +5839,13 @@ test-cuda-ink2-decode-core: runner
 test-cuda-ink2-prompt-core: runner
 	@mkdir -p .build/ci
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/ink2-prompt-core.xml tests/test_inkling2_prompt_core.py
-	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' .build/ci/ink2-prompt-core.xml
+	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu|not generated' .build/ci/ink2-prompt-core.xml
 
 # The grouped attention products preserve the solo launches' rows and reduce their count.
 test-cuda-ink2-dense-group: runner
 	@mkdir -p .build/ci
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/ink2-dense-group.xml tests/test_inkling2_dense_group.py
-	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu' .build/ci/ink2-dense-group.xml
+	$(PYTHON) scripts/check-junit.py --no-skips-matching '(?i)cuda|device|gpu|not generated' .build/ci/ink2-dense-group.xml
 
 # The tests anchored outside this repository (R6.68.11): torch's float32
 # forward and autograd, transformers' activations, Hugging Face tokenizers,
@@ -5868,7 +6025,7 @@ ROOT_TEST_BINS = $(RUNNER_NO_MANIFEST) runner-no-write-timeout runner-sigpipe-de
     $(TEST_INKLING2_REQUANT) $(TEST_INKLING2_KVQ8) $(TEST_INKLING2_VMATH) $(TEST_NVFP4_DOT) \
     $(TEST_INK2_POOL_BENCH_BIN) $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_MODEL_LOAD_FAILURE) \
     $(TEST_MODEL_LOAD_OOM) $(TEST_MOE_HOST_BRIDGE) $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) \
-    $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_METAL_SHADERS) $(TEST_METAL_KVFP4) $(TEST_METAL_KQUANTS) \
+    $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_METAL_SHADERS) $(TEST_METAL_ACT) $(TEST_METAL_KVFP4) $(TEST_METAL_KQUANTS) \
     $(TEST_METAL_OWNERSHIP) $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ)
 # The wait: make compares whole seconds, so a root binary of the old
 # configuration linked in the second the stamp is written (and not rebuilt by

@@ -89,7 +89,9 @@ static int check_fixture(const char *path) {
     return bad;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc < 2) {
         fprintf(stderr, "usage: test-moe-host-bridge FIXTURE.gguf...\n");
         return 2;

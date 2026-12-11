@@ -239,7 +239,9 @@ jobs:
       - name: Metal gates (make test-metal)
         run: .venv/bin/python scripts/ci-run.py --timeout 1500 metal -- make test-metal PYTHON=.venv/bin/python
       - name: agent-protocol conformance harness on the Metal path
-        run: PYTHON=.venv/bin/python ./scripts/conformance.sh --junitxml=.build/ci/conformance.xml
+        run: |
+          PYTHON=.venv/bin/python ./scripts/conformance.sh --junitxml=.build/ci/conformance.xml
+          .venv/bin/python scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/conformance.xml
       - name: release build stamp (macOS release flags)
         run: |
           cmd=$(.venv/bin/python scripts/check-build-stamp.py --extract-release-build macos-latest)
@@ -449,7 +451,9 @@ jobs:
         # reads the same on every runner
         env:
           PYTHONUTF8: "1"
-        run: PYTHONPATH=python/src python3 -m pytest python/tests/
+        run: |
+          PYTHONPATH=python/src python3 -m pytest -rs --junitxml=.build/ci/client-python.xml python/tests/
+          python3 scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/client-python.xml
       # The server suite on Windows, on every pull request: until 2026-10-13
       # the only Windows server coverage was a hand-copied list of curl smokes
       # that had drifted from the unix one. The whole engine suite (`make
@@ -458,7 +462,9 @@ jobs:
       - name: agent-protocol conformance harness
         env:
           PYTHONUTF8: "1"
-        run: PYTHON=python3 ./scripts/conformance.sh --junitxml=.build/ci/conformance.xml
+        run: |
+          PYTHON=python3 ./scripts/conformance.sh --junitxml=.build/ci/conformance.xml
+          python3 scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/conformance.xml
       - name: smoke test (server, backslash model path)
         # regression: a C:\...\model.gguf -m path used to land unescaped in the
         # response's "model" field, making every completion body invalid JSON
@@ -555,7 +561,9 @@ jobs:
           python3 -m venv .venv
           .venv/bin/python -m pip install --quiet -r tests/ci/requirements.txt
       - name: agent-protocol conformance harness
-        run: PYTHON=.venv/bin/python ./scripts/conformance.sh --junitxml=.build/ci/conformance.xml
+        run: |
+          PYTHON=.venv/bin/python ./scripts/conformance.sh --junitxml=.build/ci/conformance.xml
+          .venv/bin/python scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/conformance.xml
       - name: conformance report
         if: always()
         run: |
@@ -638,7 +646,9 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
           RUNNER_EXE: ./runner-debug
           RUNNER_CONFORMANCE_OUT: tests/conformance/out-sanitized
-        run: PYTHON=.venv/bin/python ./scripts/conformance.sh --junitxml=.build/ci/conformance.xml
+        run: |
+          PYTHON=.venv/bin/python ./scripts/conformance.sh --junitxml=.build/ci/conformance.xml
+          .venv/bin/python scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/conformance.xml
       - name: sanitizer instrumentation negative controls
         run: python3 scripts/check-sanitizers.py
       - name: sanitized sharing and load cleanup
@@ -1081,6 +1091,15 @@ jobs:
           # no object of the T3 build imports the C library's expf, logf,
           # sinf, cosf, tanhf or powf (R6.86)
           make T3=1 test-portable-imports
+      # R6.161.11: the Inkling 2 fixture harness, built here strictly (CI=true
+      # turns -Werror on) and not run, since its reference record store is not
+      # in the repository. No job built it before, so a warning its compiler
+      # raises went unseen: gcc 15.2's -Wstringop-overflow named an
+      # out-of-bounds write in it. The compiler's version is printed once.
+      - name: the Inkling 2 fixture harness builds strictly (built, not run)
+        run: |
+          cc --version | head -1
+          make T3=1 test-inkling2-fixture-bin
       - name: install pytest
         run: |
           python3 -m venv .venv
@@ -1173,7 +1192,9 @@ jobs:
           make test-mv-tol test-q4k.gguf
       - name: Metal pytest files
         if: matrix.part == 'metal-pytest'
-        run: .venv/bin/python scripts/ci-run.py --timeout 1800 metal-pytest -- .venv/bin/python -m pytest -n auto --dist loadfile -q -ra --junitxml=.build/ci/metal-pytest.xml tests/test_metal_*.py
+        run: |
+          .venv/bin/python scripts/ci-run.py --timeout 1800 metal-pytest -- .venv/bin/python -m pytest -n auto --dist loadfile -q -ra --junitxml=.build/ci/metal-pytest.xml tests/test_metal_*.py
+          .venv/bin/python scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/metal-pytest.xml
       - uses: actions/upload-artifact@v7
         if: always()
         with:

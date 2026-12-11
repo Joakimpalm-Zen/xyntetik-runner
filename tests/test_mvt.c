@@ -61,7 +61,9 @@ static void cpu_mvt(const gguf_tensor *w, const float *dy, float *dx,
     free(rowbuf);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *path = argc > 1 ? argv[1] : "test.gguf";
     f16_init();
     model_params p;

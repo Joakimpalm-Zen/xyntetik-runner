@@ -107,6 +107,18 @@ if "--serve" in argv:
             elif (self.path == "/v1/runner/provenance"
                   and os.environ.get("FAKE_RUNNER_NO_PROVENANCE") != "1"):
                 build = dict(BUILD)
+                if os.environ.get("FAKE_RUNNER_NO_BUILD_SHA") == "1":
+                    build["binary_sha256"] = None
+                elif os.environ.get("FAKE_RUNNER_BUILD_SHA"):
+                    build["binary_sha256"] = os.environ["FAKE_RUNNER_BUILD_SHA"]
+                if os.environ.get("FAKE_RUNNER_NO_COMPILER") == "1":
+                    build["compiler"] = ""
+                elif os.environ.get("FAKE_RUNNER_COMPILER"):
+                    build["compiler"] = os.environ["FAKE_RUNNER_COMPILER"]
+                if os.environ.get("FAKE_RUNNER_COMMENT"):
+                    build["comment"] = os.environ["FAKE_RUNNER_COMMENT"]
+                if os.environ.get("FAKE_RUNNER_NO_FLAGS") != "1":
+                    build["flags"] = os.environ.get("FAKE_RUNNER_FLAGS", "-O3 -mcpu=apple-m1")
                 # the commit the binary was built from, as a stamped build
                 # reports it (R6.67): FAKE_RUNNER_COMMIT, and FAKE_RUNNER_DIRTY=1
                 # for a build whose tracked files differed from that commit

@@ -4326,6 +4326,30 @@ kernel void k_attn_combine(device const float *acc_all [[buffer(0)]],
 
 // ---------------------------------------------------------------- elementwise
 
+// The SiLU and the sigmoid, as the CPU route computes them (act.h's silu_f and
+// sigmoid_f): the same -80 and 80 cut points, an exp within an ulp of the
+// host's libm expf, and an IEEE divide (R6.123). The library is compiled with
+// default options, so a bare exp() is the device's FAST exp, and its error
+// differs between Apple GPU generations: on one generation it reached 16 ulp
+// in [-20, 20] and 64 near +-87 against a correctly rounded exp, where
+// precise::exp stays within 1 of libm. The SiLU inherited that, and
+// test-kv-tol's k8v4 arm on test-q40.gguf read 5.48x its floor there (0.01x on
+// an older generation). Without the cut points a -inf input gave NaN where the
+// CPU gives 0. The divide is precise:: so the result is the order act.h and a
+// strict build write, (x / (1 + e)) * up, on every input: with a bare / the
+// compiler is free to reassociate the caller's multiply into the division.
+// Every activation kernel below calls these two; gpt-oss's swiglu_oai keeps its
+// own -50 cut and alpha, as model.c's gated_act does, with the same exp and
+// divide. tests/test_metal_act.m holds each of them to the CPU's functions on
+// boundary inputs.
+static inline float act_sigmoid(float x) {
+    return x < -80.0f ? 0.0f : x > 80.0f ? 1.0f : precise::divide(1.0f, 1.0f + precise::exp(-x));
+}
+
+static inline float act_silu(float x) {
+    return x < -80.0f ? 0.0f : precise::divide(x, 1.0f + precise::exp(-x));
+}
+
 // The elementwise family takes the prompt batch in grid.y: thread (i, col)
 // touches element i of column col, at gs/us elements per column. Each element
 // was always independent, so this is BIT-IDENTICAL -- only the encoding
@@ -4343,7 +4367,7 @@ kernel void k_silu_mul(device float       *g [[buffer(0)]],
         device float *gp = g + (ulong)gid.y * gs;
         device const float *up = u + (ulong)gid.y * us;
         float x = gp[gid.x];
-        gp[gid.x] = (x / (1.0f + exp(-x))) * up[gid.x];
+        gp[gid.x] = act_silu(x) * up[gid.x];
     }
 }
 
@@ -4360,7 +4384,7 @@ kernel void k_head_sigmoid_mul(device float       *x [[buffer(0)]],
     if ((int)gid.x < n) {
         device float *xp = x + (ulong)gid.y * xs;
         device const float *gp = g + (ulong)gid.y * gs;
-        xp[gid.x] *= 1.0f / (1.0f + exp(-gp[(int)gid.x / hd]));
+        xp[gid.x] *= act_sigmoid(gp[(int)gid.x / hd]);
     }
 }
 
@@ -4377,7 +4401,7 @@ kernel void k_sigmoid_mul(device float       *x [[buffer(0)]],
     if ((int)gid.x < n) {
         device float *xp = x + (ulong)gid.y * xs;
         device const float *gp = g + (ulong)gid.y * gs;
-        xp[gid.x] *= 1.0f / (1.0f + exp(-gp[gid.x]));
+        xp[gid.x] *= act_sigmoid(gp[gid.x]);
     }
 }
 
@@ -5337,7 +5361,7 @@ static inline float swiglu_oai(float g, float u) {
     const float alpha = 1.702f, limit = 7.0f;
     float x = g < limit ? g : limit;
     float y = clamp(u, -limit, limit);
-    float gl = x < -50.0f ? 0.0f : x / (1.0f + exp(alpha * -x));
+    float gl = x < -50.0f ? 0.0f : precise::divide(x, 1.0f + precise::exp(alpha * -x));   // as act_silu (R6.123)
     return gl * (y + 1.0f);
 }
 
@@ -5365,7 +5389,7 @@ kernel void k_moe_actmul(device float       *gbuf [[buffer(0)]],
                              -16.0f, 16.0f));
         g[i] = 0.5f * x * (1.0f + t) * u[i];
     } else {
-        g[i] = (x / (1.0f + exp(-x))) * u[i];
+        g[i] = act_silu(x) * u[i];
     }
 }
 
@@ -5419,7 +5443,7 @@ kernel void NAME(device const uchar *wb    [[buffer(0)]], \
                              -16.0f, 16.0f)); \
         out = 0.5f * sg * (1.0f + t) * su; \
     } else { \
-        out = (sg / (1.0f + exp(-sg))) * su; \
+        out = act_silu(sg) * su; \
     } \
     y[(ulong)slot * a.ys + row] = out; \
 }
@@ -5509,7 +5533,7 @@ kernel void k_dn_conv(device const float *in   [[buffer(0)]],
                               : in[(ulong)(e - a.histn) * a.in_stride + c];
         sum += wc[k] * v;
     }
-    out[(ulong)b * a.convdim + c] = sum < -80.0f ? 0.0f : sum / (1.0f + exp(-sum));
+    out[(ulong)b * a.convdim + c] = act_silu(sum);
 }
 
 // thread c: the window after the n columns, the last histn rows of the
@@ -5580,7 +5604,7 @@ kernel void k_dn_recur(device const float *cv    [[buffer(0)]],
         device const float *k = c + a.keydim + group * a.sk;
         float v = c[2 * a.keydim + h * hv + j];
         float bt = braw[(ulong)b * a.nh + h];
-        float beta = bt < -80.0f ? 0.0f : bt > 80.0f ? 1.0f : 1.0f / (1.0f + exp(-bt));
+        float beta = act_sigmoid(bt);
         float decay = exp(A[h] * dn_softplus(araw[(ulong)b * a.nh + h] + dt[h]));
         float pred = 0.0f;
         for (int t = 0; t < 8; t++) {
@@ -5620,7 +5644,7 @@ kernel void k_dn_gnorm(device float       *y [[buffer(0)]],
     float r = 1.0f / sqrt(s / a.hv + a.rms_eps);
     for (int j = lane; j < a.hv; j += 32) {
         float zz = zh[j];
-        float g = zz < -80.0f ? 0.0f : zz / (1.0f + exp(-zz));
+        float g = act_silu(zz);
         yh[j] = yh[j] * r * w[j] * g;
     }
 }
@@ -5680,7 +5704,7 @@ kernel void k_m2_conv(device const float *proj [[buffer(0)]],
                               : in[(ulong)(e - a.histn) * a.d_in_proj + c];
         sum += wc[k] * v;
     }
-    out[(ulong)b * a.conv_dim + c] = sum / (1.0f + exp(-sum));
+    out[(ulong)b * a.conv_dim + c] = act_silu(sum);
 }
 
 // R3.42: LFM2's short convolution (model.c lfm2_shortconv), a FIR over the
@@ -5806,7 +5830,7 @@ kernel void k_m2_gnorm(device float       *y    [[buffer(0)]],
     float s = 0.0f;
     for (int i = tid; i < per_g; i += 256) {
         float zz = zg[i];
-        float v = yg[i] * (zz < -80.0f ? 0.0f : zz / (1.0f + exp(-zz)));
+        float v = yg[i] * act_silu(zz);
         yg[i] = v;
         s += v * v;
     }

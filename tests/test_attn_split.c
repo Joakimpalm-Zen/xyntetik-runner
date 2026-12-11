@@ -300,7 +300,9 @@ static int context_reaches_the_logits(const char *path) {
     return 0;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     int rc = context_reaches_the_logits("test.gguf");
     rc |= batch_switch("test.gguf");
     if (argc < 2) rc |= check("test.gguf");

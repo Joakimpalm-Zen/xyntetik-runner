@@ -10,7 +10,7 @@ import struct
 import sys
 
 from gguf_fixture import (
-    s, ku, ki, kf, ks, kb, kas, kaf, kai, kau, kab, ones,
+    s, ku, ki, kf, ks, kb, kas, kaf, kai, kau, kab, ones, write_atomic,
     T_Q4_1, T_Q5_0, T_Q2_K, T_IQ1_S, T_IQ4_XS, T_IQ1_M,
     q4_1_row, q5_0_row, q2_k_row, iq4_xs_row, iq1_s_row, iq1_m_row,
 )
@@ -109,6 +109,7 @@ POOLING = None     # --pooling N: {arch}.pooling_type (llama.cpp's enum)
 ADD_EOS = False    # --add-eos: tokenizer.ggml.add_eos_token = true
 BPE_PRE = None     # --bpe-pre NAME: a GPT-2 byte-level BPE vocabulary declaring that split
 LAYERS = None      # --layers N: block count (a family's size tells some rules)
+CTX_LEN = 256      # --ctx N: declared {arch}.context_length (default 256)
 HEAD_DIM = None    # --head-dim N: decouple head_dim from N_EMBD / N_HEAD
 OMIT_HEAD_KEYS = False  # --omit-head-keys: no attention.key_length / value_length / key_length_swa
 ROPE_DIM = None    # --rope-dim N: rotate only the first N dims of each head
@@ -460,6 +461,9 @@ while i < len(args):
         # attention by n_embd / n_head where the smaller sizes use head_dim.
         i += 1
         LAYERS = int(args[i])
+    elif a == "--ctx":
+        i += 1
+        CTX_LEN = int(args[i])
     elif a == "--omit-head-keys":
         # a header that leaves the head width to the loader's default (gemma4
         # takes 512; R6.68.29's fit asks the loader's plan, which knows that)
@@ -813,7 +817,7 @@ if ARCH == "phi3":
 meta_kvs = [
     ks("general.architecture", ARCH),
     ku(f"{ARCH}.block_count", N_LAYER + MTP_LAYERS),
-    ku(f"{ARCH}.context_length", 256),
+    ku(f"{ARCH}.context_length", CTX_LEN),
     ku(f"{ARCH}.embedding_length", N_EMBD),
     (kau(f"{ARCH}.feed_forward_length",
                 [0 if ("mlp", l) in DECLARE_REMOVED else N_FF
@@ -1307,10 +1311,13 @@ for index, (name, ne, data, ttype) in enumerate(tensors):
 head = header + meta + info
 pad = (-len(head)) % 32
 
-with open(OUT, "wb") as f:
+def _write_model(f):
     f.write(head + b"\0" * pad)
     for _, _, data, _ in tensors:
         f.write(data)
         f.write(b"\0" * ((-len(data)) % 32))
+
+
+write_atomic(OUT, _write_model)
 
 print(f"wrote {OUT}")

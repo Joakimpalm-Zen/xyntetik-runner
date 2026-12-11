@@ -1,6 +1,7 @@
 // GPU backend stub for platforms without one.
 // CUDA (cuda.c) and Metal (metal.m) implement this same interface.
 #include "gpu.h"
+#include <stdio.h>
 
 bool gpu_available(char *name, int cap) {
     (void)name; (void)cap;
@@ -13,6 +14,12 @@ bool gpu_device_id(char *id, int cap) {
 }
 
 bool gpu_unified_memory(void) { return false; }
+
+bool gpu_device_budget(int reserve_vram_pct, uint64_t already_held,
+                       bool allow_integrated, model_gpu_budget_info *out) {
+    (void)reserve_vram_pct; (void)already_held; (void)allow_integrated; (void)out;
+    return false;
+}
 
 bool gpu_offload_budget(int reserve_vram_pct, uint64_t *budget,
                         uint64_t *headroom) {
@@ -113,6 +120,12 @@ unsigned long gpu_attn_gqa_dispatches(void) { return 0; }
 unsigned long gpu_kernel_dispatches(const char *kernel) { (void)kernel; return 0; }   // Metal's per-kernel count
 int gpu_twin_refusals(void) { return 0; }   // Metal's load-time twin admission
 unsigned long gpu_driver_load_attempts(void) { return 0; }   // no backend, no driver
+// R3.82.6: this backend does not count an instance's buffers
+bool gpu_instance_shortfall(uint64_t *need, uint64_t *free_bytes,
+                            const char **what, uint64_t *what_bytes) {
+    (void)need; (void)free_bytes; (void)what; (void)what_bytes;
+    return false;
+}
 unsigned long gpu_splitk_dispatches(void) { return 0; }
 unsigned long gpu_splitk_twin_dispatches(void) { return 0; }
 long gpu_live_buffers(void) { return -1; }
@@ -456,8 +469,10 @@ bool gpu_hidden_rows_ok(const model_t *m) { (void)m; return false; }
 const char *gpu_route_detail(const model_t *m) { (void)m; return ""; }
 float *gpu_spec_logits(model_t *m, int row) { (void)m; (void)row; return NULL; }
 
-gpu_batch *gpu_batch_create(model_t **seqs, int n) {
+gpu_batch *gpu_batch_create(model_t **seqs, int n, char *why, size_t why_cap) {
     (void)seqs; (void)n;
+    if (why && why_cap)
+        snprintf(why, why_cap, "no GPU backend (CPU build)");
     return NULL;
 }
 
@@ -470,6 +485,7 @@ void gpu_batch_free(gpu_batch *b) {
 bool gpu_batch_failed_stepped(const gpu_batch *b) { (void)b; return false; }
 bool gpu_recurrent_rescue(model_t *m) { (void)m; return true; }
 void gpu_batch_release_orphaned(gpu_batch *b) { (void)b; }
+bool gpu_batch_is_orphaned(const gpu_batch *b) { (void)b; return true; }
 bool gpu_batch_tiles_used(const gpu_batch *b) { (void)b; return false; }
 
 bool gpu_batch_decode(gpu_batch *b, const int *idx, const int32_t *tok,

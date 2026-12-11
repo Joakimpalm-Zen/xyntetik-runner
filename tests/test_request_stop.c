@@ -269,7 +269,9 @@ static void test_socket_stop_and_reuse(void) {
 #endif
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     if (!slots_open()) {
         fprintf(stderr, "FAIL: could not open scheduler slots\n");
         slots_close();

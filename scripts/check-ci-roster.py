@@ -78,6 +78,7 @@ def main():
         named |= test_set
     elif re.search(r"\$\(ROOT_PYTEST_TESTS\)", recipes):
         raise SystemExit("Makefile executes $(ROOT_PYTEST_TESTS) without defining ROOT_PYTEST_TESTS")
+    named |= set(NOT_RUN)   # R6.161.17: run by nothing, with the reason
     missing = sorted(actual - named)
     if missing:
         raise SystemExit("root tests have no Makefile/workflow entry: " + ", ".join(missing))
@@ -96,9 +97,129 @@ def main():
         raise SystemExit("CI fuzz groups omit or duplicate a registered target")
     devices = device_roster(make, flat)
     cuda_only = cuda_pytest_roster(make, flat)
+    reached, shortcuts = run_roster(make, flat, workflows, actual, set(root_tests or ()))
     print(f"CI roster: {len(actual)} root test files, {len(targets)} fuzz targets, "
-          f"{devices} device targets accounted for, {cuda_only} CUDA-only Inkling 2 pytest files in a CUDA gate step")
+          f"{devices} device targets accounted for, {cuda_only} CUDA-only Inkling 2 pytest files in a CUDA gate step, "
+          f"{reached} make targets reached from a workflow or the CUDA gate, {shortcuts} pytest shortcuts")
     return 0
+
+
+# R6.161.17: a file named in some target's recipe is not thereby run. tests/test_weight_io_bench.py sat in
+# ROOT_PYTEST_EXCLUDE from R6.96 on as "run under a dedicated target", and that target (test-weight-io-bench) was
+# called by nothing, so nothing ran the file. What runs is what is REACHED: a make target a workflow step names, or a
+# step of scripts/cuda-gate.sh, and from those every prerequisite and every target a recipe calls through $(MAKE),
+# the Makefile's variables expanded and every branch of a conditional read (this check runs on one host and holds
+# them all). Then:
+#   (a) every tests/test_*.py is collected by the root suite (ROOT_PYTEST_TESTS, run by a reached target), or named in
+#       the recipe of a reached target, or named by a workflow step's own pytest run, or in NOT_RUN with its reason;
+#   (b) every make target whose recipe runs pytest is reached, or is in PYTEST_SHORTCUTS: a target that runs files
+#       the root suite collects, on their own, for a quick local run.
+NOT_RUN = {}   # tests/test_*.py that nothing runs, each with the reason: none today
+
+
+def make_rules(flat):
+    """{target: (prerequisites, recipe lines)} from the Makefile's text, continuations joined, variables expanded.
+    A recipe runs to the next line that is not a recipe line, a conditional, a comment or blank."""
+    rules, cur = {}, None
+    for line in flat.split("\n"):
+        if line.startswith("\t"):
+            if cur is not None:
+                for t in cur:
+                    rules[t][1].append(line[1:])
+            continue
+        if not line.strip() or line.lstrip().startswith("#") or re.match(r"^\s*(ifeq|ifneq|ifdef|ifndef|else|endif)\b", line):
+            continue
+        m = re.match(r"^([^\s#=:][^=:]*?)\s*::?(?![=])\s*(.*)$", line)
+        if not m or "=" in m[1] or re.match(r"^[\w.-]+\s*[:+?!]?=", line):
+            cur = None
+            continue
+        head = make_expand(m[1], flat).split()
+        rest = m[2]
+        if re.search(r"(^|\s)[\w.-]+\s*[:+?!]?=", rest.split("|")[0]):   # a target-specific variable
+            for t in head:
+                rules.setdefault(t, (set(), []))
+            cur = head
+            continue
+        prereqs = set(make_expand(rest.replace("|", " ").split(";")[0], flat).split())
+        for t in head:
+            rules.setdefault(t, (set(), []))[0].update(prereqs)
+        cur = head
+    return rules
+
+
+def make_calls(recipe, flat):
+    """The targets a recipe's $(MAKE) calls name (flags, assignments and quoted words left out)."""
+    out = set()
+    for m in re.finditer(r"\$\(MAKE\)([^;&|\n]*)", recipe):
+        for tok in make_expand(m[1], flat).split():
+            if tok.startswith("-") or "=" in tok or tok.startswith(("'", '"')) or "$" in tok:
+                continue
+            out.add(tok)
+    return out
+
+
+def run_roster(make, flat, workflows, actual, root_tests):
+    rules = make_rules(flat)
+    roots = set()
+    for line in workflows.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        for m in re.finditer(r"(?:^|[\s;&|(])(?:[\w./-]*/)?make\s+([^;&|\n]*)", line):
+            roots |= {t for t in m[1].split() if re.match(r"^[\w./-]+$", t) and not t.startswith("-")}
+    gate = ROOT / "scripts/cuda-gate.sh"
+    if gate.exists():
+        steps = re.search(r'^DEVICE_STEPS="([^"]*)"', gate.read_text(), re.M)
+        if steps:
+            roots |= {pair.split(":", 1)[1] for pair in steps[1].split()}
+    seen, todo = set(), sorted(roots)
+    while todo:
+        t = todo.pop()
+        if t in seen or t not in rules:
+            seen.add(t)
+            continue
+        seen.add(t)
+        prereqs, recipe = rules[t]
+        todo += sorted(prereqs | make_calls("\n".join(recipe), flat))
+    reached = seen & set(rules)
+    m = re.search(r"^PYTEST_SHORTCUTS\s*=\s*(.*)$", flat, re.M)
+    shortcuts = set(m[1].split()) if m else set()
+    pytest_targets = {t: "\n".join(r) for t, (_, r) in rules.items() if re.search(r"-m pytest\b", "\n".join(r))}
+    problems = []
+    for t in sorted(shortcuts - set(rules)):
+        problems.append(f"PYTEST_SHORTCUTS names {t}, which the Makefile does not define")
+    run_files = set()
+    for t, recipe in sorted(pytest_targets.items()):
+        files = set(re.findall(r"tests/test_[\w]+\.py", make_expand(recipe, flat)))
+        if t in reached:
+            run_files |= files
+            if "$(ROOT_PYTEST_TESTS)" in recipe:
+                run_files |= root_tests
+        elif t in shortcuts:
+            outside = sorted(files - root_tests)
+            if outside or not files:
+                problems.append(f"{t} is a pytest shortcut, but the root suite does not collect "
+                                + (", ".join(outside) if outside else "the files it runs"))
+        else:
+            problems.append(f"{t} runs pytest and no workflow step, CUDA gate step or reached target calls it; "
+                            "call it from one, or list it in PYTEST_SHORTCUTS if the root suite collects its files")
+    if root_tests and not any("$(ROOT_PYTEST_TESTS)" in r for t, r in pytest_targets.items() if t in reached):
+        problems.append("no reached target runs $(ROOT_PYTEST_TESTS)")
+    wf_lines = [l for l in workflows.splitlines() if not l.lstrip().startswith("#") and re.search(r"-m pytest\b", l)]
+    import fnmatch
+    wf_named = {g for l in wf_lines for g in re.findall(r"tests/test_[\w*]+\.py", l)}
+    for f in sorted(actual):
+        if f in run_files or any(fnmatch.fnmatch(f, g) for g in wf_named):
+            continue
+        if NOT_RUN.get(f):
+            continue
+        problems.append(f"{f} is run by nothing: no reached target's recipe or workflow step runs it and the root "
+                        "suite does not collect it (or list it in NOT_RUN with the reason)")
+    for f, why in NOT_RUN.items():
+        if not why.strip():
+            problems.append(f"NOT_RUN lists {f} without a reason")
+    if problems:
+        raise SystemExit("tests or targets nothing runs (R6.161.17):\n  " + "\n  ".join(problems))
+    return len(reached), len(shortcuts)
 
 
 # R6.144: a CUDA-only pytest file skips itself on every host without the device, CPU CI included, so only a CUDA

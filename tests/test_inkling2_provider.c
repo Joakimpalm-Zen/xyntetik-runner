@@ -143,7 +143,9 @@ static int ecache_real(int argc, char **argv) {
 }
 
 // ---------------------------------------------------------------- main
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc >= 5 && !strcmp(argv[1], "--ecache")) return ecache_real(argc, argv);
     if (argc < 6) { fprintf(stderr, "usage: %s CKPT MAP REAL_SHAPES CKPT_DIR WORKDIR [NVFP4_LAYER MXFP8_LAYER]\n", argv[0]); return 2; }
     const char *ckpt = argv[1], *mapf = argv[2], *shapes = argv[3], *ckdir = argv[4], *work = argv[5];

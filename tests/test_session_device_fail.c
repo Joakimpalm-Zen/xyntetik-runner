@@ -132,7 +132,9 @@ static int count_files(const char *dir, const char *suffix) {
     return n;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     char dir[] = "/tmp/test-session-device-fail-XXXXXX";
     if (!mkdtemp(dir)) { fprintf(stderr, "FAIL: mkdtemp\n"); return 1; }
     char sdir[sizeof dir + 16];

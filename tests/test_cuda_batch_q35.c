@@ -408,6 +408,13 @@ static int fault_batch(const char *path, int ctx, const char *mode, const char *
             snprintf(what, sizeof what, "%s: the injected failure released %s to the CPU, as the solo protocol does",
                      mode, one ? "member 0" : "both members");
             ck(m[0].gpu == NULL && (one || m[1].gpu == NULL), what);
+            // R3.82.1 (#965 third look): when the lead loses its backend inside
+            // a 1-member solo fallback (fault-one) as well as a multi-member
+            // step (fault-multi), model_batch_decode releases the orphaned
+            // batch right away rather than holding its upload until the next
+            // decode or model_batch_free.
+            snprintf(what, sizeof what, "%s: lead loss releases the orphaned batch immediately", mode);
+            ck(!model_batch_engaged(mb), what);
             if (!one) {
                 // R3.82 (PR 965's re-read): the batch outlives its members'
                 // backends here. It holds its own reference to their upload,
@@ -440,7 +447,9 @@ static int fault_batch(const char *path, int ctx, const char *mode, const char *
 }
 #endif // RUNNER_GPU_CUDA
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
 #ifndef RUNNER_GPU_CUDA
     (void)argc; (void)argv;
     fprintf(stderr, "test-cuda-batch-q35: skipped (not a CUDA build)\n");

@@ -951,31 +951,97 @@ bool gpu_mem_info(size_t *free_bytes, size_t *total_bytes) {
 
 static bool cu_dev_integrated(CUdevice dev);
 
-bool gpu_offload_budget(int reserve_vram_pct, uint64_t *budget,
-                        uint64_t *headroom) {
+static pthread_mutex_t g_os_budget_seam_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_os_budget_seam_last[128] = "";
+
+// R6.141: one OS video-memory budget query for every CUDA placement/fit path.
+// Reads WDDM QueryVideoMemoryInfo via plat_gpu_os_budget() when available, and
+// applies the RUNNER_TEST_GPU_OS_BUDGET="<budget_bytes>[,<usage_bytes>]" test
+// seam (which names itself once per value and only lowers a real OS limit).
+static bool cu_os_budget(CUdevice dev, uint64_t *budget, uint64_t *usage) {
+    uint64_t real_b = 0, real_u = 0;
+    bool real_ok = false;
+    if (cu.DeviceGetLuid) {
+        char luid[8]; unsigned mask = 0;
+        if (cu.DeviceGetLuid(luid, &mask, dev) == 0)
+            real_ok = plat_gpu_os_budget((const unsigned char *)luid,
+                                         &real_b, &real_u);
+    }
+    const char *v = getenv("RUNNER_TEST_GPU_OS_BUDGET");
+    uint64_t sb = 0, su = 0;
+    if (v && *v && model_parse_os_budget_seam(v, &sb, &su)) {
+        uint64_t seam_avail = sb > su ? sb - su : 0;
+        uint64_t real_avail = real_ok && real_b > real_u ? real_b - real_u : 0;
+        bool kept_real = real_ok && real_avail < seam_avail;
+        bool say = false;
+        pthread_mutex_lock(&g_os_budget_seam_mu);
+        if (strcmp(g_os_budget_seam_last, v) != 0) {
+            snprintf(g_os_budget_seam_last, sizeof g_os_budget_seam_last, "%s", v);
+            say = true;
+        }
+        pthread_mutex_unlock(&g_os_budget_seam_mu);
+        if (say) {
+            if (!real_ok)
+                fprintf(stderr, "test seam: RUNNER_TEST_GPU_OS_BUDGET=%s stands in for "
+                        "an OS video-memory budget (this host publishes none)\n", v);
+            else if (kept_real)
+                fprintf(stderr, "test seam: RUNNER_TEST_GPU_OS_BUDGET=%s is above the "
+                        "measured OS video-memory budget (%llu bytes available), so the "
+                        "measured value is kept: a seam only lowers a limit\n",
+                        v, (unsigned long long)real_avail);
+            else
+                fprintf(stderr, "test seam: RUNNER_TEST_GPU_OS_BUDGET=%s in place of the "
+                        "measured OS video-memory budget (%llu bytes available)\n",
+                        v, (unsigned long long)real_avail);
+        }
+        if (kept_real) {
+            if (budget) *budget = real_b;
+            if (usage) *usage = real_u;
+            return true;
+        }
+        if (budget) *budget = sb;
+        if (usage) *usage = su;
+        return true;
+    }
+    if (real_ok) {
+        if (budget) *budget = real_b;
+        if (usage) *usage = real_u;
+    }
+    return real_ok;
+}
+
+bool gpu_device_budget(int reserve_vram_pct, uint64_t already_held,
+                       bool allow_integrated, model_gpu_budget_info *out) {
     if (!cu_load() || cu.Init(0) != 0) return false;
     int n = 0;
     if (cu.DeviceGetCount(&n) != 0 || n < 1) return false;
     CUdevice dev;
     CUcontext ctx;
     if (cu.DeviceGet(&dev, 0) != 0) return false;
-    if (cu_dev_integrated(dev)) return false;   // one pool: RAM is the answer
+    bool integrated = cu_dev_integrated(dev);
+    if (integrated && !allow_integrated) return false;   // one pool: RAM is the answer
     if (cu.PrimaryCtxRetain(&ctx, dev) != 0) return false;
     size_t f = 0, t = 0;
     bool ok = cu.CtxSetCurrent(ctx) == 0 && cu.MemGetInfo(&f, &t) == 0;
     cu.PrimaryCtxRelease(dev);
     if (!ok) return false;
+    uint64_t eff_free = (uint64_t)f;
+    if (integrated)
+        eff_free = gpu_plan_unified_cap(eff_free, plat_ram_available_bytes());
     // the same OS budget lookup and arithmetic as the loader (shared_build)
     uint64_t os_budget = 0, os_usage = 0;
-    bool os_known = false;
-    if (cu.DeviceGetLuid) {
-        char luid[8]; unsigned mask = 0;
-        if (cu.DeviceGetLuid(luid, &mask, dev) == 0)
-            os_known = plat_gpu_os_budget((const unsigned char *)luid,
-                                          &os_budget, &os_usage);
-    }
-    *budget = model_gpu_budget(f, t, os_known, os_budget, os_usage,
-                               reserve_vram_pct, headroom);
+    bool os_known = cu_os_budget(dev, &os_budget, &os_usage);
+    model_gpu_budget_plan(eff_free, (uint64_t)t, os_known, os_budget, os_usage,
+                          reserve_vram_pct, already_held, out);
+    return true;
+}
+
+bool gpu_offload_budget(int reserve_vram_pct, uint64_t *budget,
+                        uint64_t *headroom) {
+    model_gpu_budget_info bi;
+    if (!gpu_device_budget(reserve_vram_pct, 0, false, &bi)) return false;
+    if (budget) *budget = bi.budget;
+    if (headroom) *headroom = bi.headroom;
     return true;
 }
 
@@ -1490,6 +1556,7 @@ static void gpu_ctx_free(model_t *m, gpu_t *g);
 static void route_replay_flush(gpu_t *g);
 static bool gpu_i8_on(void);
 static bool gpu_q8x_on(void);
+static bool gpu_kv_gather_on(void);
 
 #define CK(call) do { CUresult _r = (call); if (_r != 0) { \
     fprintf(stderr, "gpu: %s failed: %s\n", #call, cu_err(_r)); goto fail; } } while (0)
@@ -2316,17 +2383,13 @@ static bool shared_plan_budget(gpu_weights *w, model_t *m, size_t act_bytes,
     // WDDM pages a process past its budget over PCIe, and the driver's free
     // count does not know it. Matched by LUID (two adapters). model_gpu_budget
     // bounds the driver's view by it and sizes the headroom.
-    uint64_t os_budget = 0, os_usage = 0, headroom = 0;
-    bool os_known = false;
-    if (cu.DeviceGetLuid) {
-        char luid[8]; unsigned mask = 0;
-        if (cu.DeviceGetLuid(luid, &mask, w->dev) == 0)
-            os_known = plat_gpu_os_budget((const unsigned char *)luid,
-                                          &os_budget, &os_usage);
-    }
-    vram_budget = (size_t)model_gpu_budget(vram_budget, vram_total, os_known,
-                                           os_budget, os_usage,
-                                           m->reserve_vram_pct, &headroom);
+    uint64_t os_budget = 0, os_usage = 0;
+    bool os_known = cu_os_budget(w->dev, &os_budget, &os_usage);
+    model_gpu_budget_info bi;
+    vram_budget = (size_t)model_gpu_budget_plan(vram_budget, vram_total, os_known,
+                                                os_budget, os_usage,
+                                                m->reserve_vram_pct, 0, &bi);
+    uint64_t headroom = bi.headroom;
     if (os_known)
         fprintf(stderr, "gpu: OS video memory budget %.2f GB for this "
                         "process, %.2f GB in use; offload budget %.2f GB, "
@@ -3994,98 +4057,143 @@ static void cuda_instance_dims(const model_t *m, cuda_dims *D) {
     D->act_per_col = per_col;
 }
 
-// The KV cache for the offloaded layers (and a bound NextN/MTP block).
-static bool cuda_alloc_kv(model_t *m, gpu_t *g) {
-    // device KV holds only the offloaded layers [0, gpu_layers) -- the
-    // raw cumulative boundary, not layer gpu_layers's own (possibly
-    // redirected) storage location. See model_kv_boundary_bytes().
-    // K and V are sized separately: under --kv k8v4 the two caches
-    // have different row formats (K q8_0, V fp4).
-    const bool mtp_dev = m->mtp_ready && m->gpu_layers == m->n_layer;
-    size_t k_bytes = model_k_boundary_bytes(m, m->gpu_layers + (mtp_dev ? 1 : 0));
-    size_t v_bytes = model_v_boundary_bytes(m, m->gpu_layers + (mtp_dev ? 1 : 0));
-    // A hybrid's stateful layers own no KV rows, so a split whose device
-    // layers are all stateful has 0 bytes to hold, and cuMemAlloc refuses 0.
-    // The pointers still go to launches and 0-byte copies, so the cache is a
-    // small allocation filled with 0xFF (NaN in every KV format).
-    enum { KV_EMPTY_BYTES = 256 };
-    size_t k_alloc = k_bytes ? k_bytes : KV_EMPTY_BYTES, v_alloc = v_bytes ? v_bytes : KV_EMPTY_BYTES;
-    CK(cu.MemAlloc(&g->kc, k_alloc));
-    CK(cu.MemsetD8(g->kc, k_bytes ? 0 : 0xFF, k_alloc));
-    if (model_kv_v_shared(m)) {   // the absorbed MLA form's V is its K row
-        g->vc = g->kc;
-        return true;
-    }
-    CK(cu.MemAlloc(&g->vc, v_alloc));
-    CK(cu.MemsetD8(g->vc, v_bytes ? 0 : 0xFF, v_alloc));
-    return true;
-fail:
-    return false;
+// R3.82.6: where each row of model_gpu_inst_rows (model.c) lands in an
+// instance. The allocation, a refusal's report and the release all read this
+// one table, so a buffer cannot be allocated and left off the free list (the
+// hyper-connection streams were, until 2026-10-20).
+#define MGB_F(ID, FIELD) [ID] = offsetof(gpu_t, FIELD)
+static const size_t MGB_OFF[MGB_BATCH_LOGITS] = {
+    MGB_F(MGB_KC, kc), MGB_F(MGB_VC, vc), MGB_F(MGB_KVG_TAB, kvg_tab), MGB_F(MGB_KVG_DEV, kvg_dev),
+    MGB_F(MGB_KVG_POS, kvg_pos), MGB_F(MGB_PLE, ple), MGB_F(MGB_PLE_G, ple_g), MGB_F(MGB_X, x),
+    MGB_F(MGB_XB, xb), MGB_F(MGB_XB2, xb2), MGB_F(MGB_MTP_H, mtp_h), MGB_F(MGB_MTP_PENDING, mtp_pending),
+    MGB_F(MGB_MTP_CAT, mtp_cat), MGB_F(MGB_MTP_HID, mtp_hid), MGB_F(MGB_MTP_EN, mtp_en),
+    MGB_F(MGB_MTP_HN, mtp_hn), MGB_F(MGB_MTP_ROWS, mtp_rows), MGB_F(MGB_SNAP_STATE, snap_state),
+    MGB_F(MGB_SNAP_HIST, snap_hist), MGB_F(MGB_X_HC, x_hc), MGB_F(MGB_HC_XN, hc_xn),
+    MGB_F(MGB_HC_GATE, hc_gate), MGB_F(MGB_HC_LO, hc_lo), MGB_F(MGB_HC_INJECT, hc_inject),
+    MGB_F(MGB_SPLITK, splitk), MGB_F(MGB_Q, q), MGB_F(MGB_KT, kt), MGB_F(MGB_VT, vt),
+    MGB_F(MGB_MLA_BUF, mla_buf), MGB_F(MGB_HB, hb), MGB_F(MGB_HB2, hb2), MGB_F(MGB_Q8X_Q, q8x_q),
+    MGB_F(MGB_Q8X_D, q8x_d), MGB_F(MGB_SHEXP_IN, shexp_in), MGB_F(MGB_SHEXP_G, shexp_g),
+    MGB_F(MGB_SHEXP_U, shexp_u), MGB_F(MGB_SHEXP_O, shexp_o), MGB_F(MGB_SHEXP_GATE, shexp_gate),
+    MGB_F(MGB_ATT, att), MGB_F(MGB_VCOL_POS, vcol_pos), MGB_F(MGB_VCOL_KCP, vcol_kcp),
+    MGB_F(MGB_VCOL_VCP, vcol_vcp), MGB_F(MGB_ATTN_PART, attn_part), MGB_F(MGB_LOGITS, logits),
+    MGB_F(MGB_XSC, xsc), MGB_F(MGB_XH, xh), MGB_F(MGB_I8_XQ, i8_xq), MGB_F(MGB_I8_XD, i8_xd),
+    MGB_F(MGB_I8_XS, i8_xs), MGB_F(MGB_POS_DEV, pos_dev), MGB_F(MGB_Q35_MIX, q35_mix),
+    MGB_F(MGB_Q35_CV, q35_cv), MGB_F(MGB_Q35_Z, q35_z), MGB_F(MGB_Q35_BETA, q35_beta),
+    MGB_F(MGB_Q35_ALPHA, q35_alpha), MGB_F(MGB_Q35_GATE, q35_gate), MGB_F(MGB_Q35_HIST, q35_hist),
+    MGB_F(MGB_Q35_STATE, q35_state), MGB_F(MGB_Q35_HIST_PREV, q35_hist_prev),
+    MGB_F(MGB_Q35_STATE_PREV, q35_state_prev), MGB_F(MGB_MAMBA_PROJ, mamba_proj),
+    MGB_F(MGB_MAMBA_XBC, mamba_xBC), MGB_F(MGB_MAMBA_Y, mamba_y), MGB_F(MGB_MAMBA_CONV, mamba_conv),
+    MGB_F(MGB_MAMBA_STATE, mamba_state), MGB_F(MGB_MAMBA_CONV_PREV, mamba_conv_prev),
+    MGB_F(MGB_MOE_LOGITS, moe_logits), MGB_F(MGB_MOE_EOUT, moe_eout), MGB_F(MGB_MOE_SEL, moe_sel),
+    MGB_F(MGB_MOE_SELW, moe_selw), MGB_F(MGB_MOE_HB, moe_hb), MGB_F(MGB_MOE_HB2, moe_hb2),
+    MGB_F(MGB_MOE_GATH, moe_gath), MGB_F(MGB_MOE_DOUT, moe_dout), MGB_F(MGB_MOE_GIDX, moe_gidx),
+    MGB_F(MGB_MOE_GW, moe_gw), MGB_F(MGB_MOE_HOT_SEL, moe_hot_sel), MGB_F(MGB_REPLAY_TAB, replay_tab),
+    MGB_F(MGB_REPLAY_CNT, replay_cnt), MGB_F(MGB_MOE_GPOS, moe_gpos), MGB_F(MGB_MOE_GSEL, moe_gsel),
+    MGB_F(MGB_MOE_SLOTS, moe_slots), MGB_F(MGB_MOE_LQ, moe_lq), MGB_F(MGB_MOE_LSC, moe_lsc),
+    MGB_F(MGB_MOE_LFLAG, moe_lflag), MGB_F(MGB_MOE_LSEL0, moe_lsel0), MGB_F(MGB_G_SCR, g_scr),
+};
+#undef MGB_F
+static inline CUdeviceptr *mgb_field(gpu_t *g, model_gpu_buf id) {
+    return (CUdeviceptr *)((char *)g + MGB_OFF[id]);
 }
 
-// Per-column activation scratch, the hyper-connection and NextN/MTP
-// buffers, attention partials and the logits.
-static bool cuda_alloc_activations(model_t *m, gpu_t *g, const cuda_dims *D) {
-    int q_dim = D->q_dim;
-    int kv_dim = D->kv_dim;
-    int max_hd = D->max_hd;
-    int xdim = D->xdim;
-    int q35_mixdim = D->q35_mixdim;
-    const bool mtp_dev = m->mtp_ready && m->gpu_layers == m->n_layer;
-    if (m->n_embd_ple > 0) {
-        // [token][layer][n_embd_ple] for a whole tile, plus the per-layer
-        // gate scratch. The pre-pass itself runs on the host (its
-        // per-token row gather+dequant from the quantized token table has
-        // no device kernel; see model_ple_prepass), so only its result
-        // crosses the bus — once per forward, not once per layer.
-        size_t per_tok = (size_t)m->n_layer * m->n_embd_ple;
-        CK(cu.MemAlloc(&g->ple,   sizeof(float) * (size_t)g->win * per_tok));
-        CK(cu.MemAlloc(&g->ple_g, sizeof(float) * (size_t)g->win * m->n_embd_ple));
+// The KV gather's per-layer table (R3.4.1), host side: each device layer's
+// K and V offsets and row bytes, and where its slice lands in a gathered row
+// (*row_bytes, the whole row). NULL leaves the gather off, as it always did.
+static kvg_entry *kv_gather_table(model_t *m, int n, size_t *row_bytes) {
+    kvg_entry *t = calloc((size_t)n, sizeof(kvg_entry));
+    if (!t) return NULL;
+    size_t at = 0;
+    for (int l = 0; l < n; l++) {
+        t[l].koff = model_k_byte_off(m, l);
+        t[l].voff = model_v_byte_off(m, l);
+        t[l].krow = (unsigned)model_k_row_bytes(m, l);
+        t[l].vrow = (unsigned)model_v_row_bytes_own(m, l);   // 0: V is K's table
+        t[l].ring = model_kv_is_ring(m, l) ? m->kv_ring : 0;
+        t[l].stage = (unsigned)at;
+        at += t[l].krow + t[l].vrow;
     }
-    CK(cu.MemAlloc(&g->x,      sizeof(float) * (size_t)g->win * m->n_embd));
-    CK(cu.MemAlloc(&g->xb,     sizeof(float) * (size_t)g->win * xdim));
-    CK(cu.MemAlloc(&g->xb2,    sizeof(float) * (size_t)g->win * xdim));
+    *row_bytes = at;
+    return t;
+}
+
+// R3.82.6: this instance's shape for model_gpu_inst_rows: its widths, its
+// window and every decision a row depends on (the device, the switches, the
+// routes it takes), made once, here, before anything is allocated. The host
+// tables two rows are copied from (the KV gather's, the MoE replay's) are made
+// here too; a replay table that cannot be made fails the instance, as before.
+static bool cuda_instance_shape(model_t *m, gpu_t *g, const cuda_dims *D,
+                                model_gpu_inst_shape *S, int **replay_tab) {
+    memset(S, 0, sizeof *S);
+    *replay_tab = NULL;
+    S->mvb = MVB; S->att_cols = ATT_COLS; S->tc_n = TC_N; S->attn_splits = ATTN_SPLITS;
+    S->splitk_partials = SPLITK_PARTIALS; S->kvg_rows = KVG_ROWS; S->kvg_entry = sizeof(kvg_entry);
+    S->win = (uint64_t)g->win;
+    S->n_layer = (uint64_t)m->n_layer;
+    S->n_embd = (uint64_t)m->n_embd;
+    S->xdim = (uint64_t)D->xdim;
+    S->q_dim = (uint64_t)D->q_dim;
+    S->kv_dim = (uint64_t)D->kv_dim;
+    S->max_hd = (uint64_t)D->max_hd;
+    S->n_ff = (uint64_t)m->n_ff;
+    S->n_head = (uint64_t)m->n_head;
+    S->n_ctx = (uint64_t)m->n_ctx;
+    S->n_vocab = (uint64_t)m->n_vocab;
+    // spec_batch rows: the speculative verify reads every row's head
+    S->logit_rows = (uint64_t)(m->spec_batch > 0 ? m->spec_batch : 1);
+    S->n_batch = (uint64_t)m->n_batch;
+    // the KV cache holds only the offloaded layers [0, gpu_layers) -- the raw
+    // cumulative boundary, not layer gpu_layers's own (possibly redirected)
+    // storage location (model_kv_boundary_bytes) -- and a bound NextN/MTP
+    // block's. K and V are sized apart: under --kv k8v4 their rows differ.
+    const bool mtp_dev = m->mtp_ready && m->gpu_layers == m->n_layer;
+    S->k_bytes = model_k_boundary_bytes(m, m->gpu_layers + (mtp_dev ? 1 : 0));
+    S->v_bytes = model_v_boundary_bytes(m, m->gpu_layers + (mtp_dev ? 1 : 0));
+    S->v_shared = model_kv_v_shared(m);   // the absorbed MLA form's V is its K row
+    // the KV gather: no switch, no kernel or nothing offloaded leaves it unused
+    if (gpu_kv_gather_on() && g->sw->f_kv_gather && m->gpu_layers >= 1) {
+        size_t at = 0;
+        kvg_entry *t = kv_gather_table(m, m->gpu_layers, &at);
+        if (t) {
+            g->h_kvg_tab = t;
+            g->kvg_bytes = at;
+            S->kvg = true;
+            S->kvg_layers = (uint64_t)m->gpu_layers;
+            S->kvg_row = at;
+        }
+    }
+    // gemma-3n's per-layer embeddings: [token][layer][n_embd_ple] for a whole
+    // tile, plus the per-layer gate scratch. The pre-pass runs on the host
+    // (model_ple_prepass), so only its result crosses the bus.
+    S->n_embd_ple = m->n_embd_ple > 0 ? (uint64_t)m->n_embd_ple : 0;
+    if (m->qwen35) {   // the Gated DeltaNet's conv history and state, in floats
+        S->qwen35 = true;
+        S->q35_mixdim = (uint64_t)D->q35_mixdim;
+        S->q35_convdim = (uint64_t)D->q35_convdim;
+        S->ssm_inner = (uint64_t)m->ssm.inner;
+        S->ssm_v_heads = (uint64_t)m->ssm.v_heads;
+        size_t hist_elems = model_rec_count(m) * (m->ssm.conv_kernel - 1) * D->q35_convdim;
+        size_t state_elems = model_rec_count(m) * m->ssm.v_heads * m->ssm.state * m->ssm.state;
+        S->q35_hist = hist_elems;
+        S->q35_state = state_elems;
+    }
     if (mtp_dev) {
-        size_t hcd = (size_t)mtp_streams(m) * m->n_embd;
-        CK(cu.MemAlloc(&g->mtp_h,       sizeof(float) * (size_t)m->n_batch * hcd));
-        CK(cu.MemAlloc(&g->mtp_pending, sizeof(float) * hcd));
-        CK(cu.MemAlloc(&g->mtp_cat,     sizeof(float) * (size_t)g->win * hcd * 2));
-        CK(cu.MemAlloc(&g->mtp_hid,     sizeof(float) * hcd));
-        CK(cu.MemAlloc(&g->mtp_en,      sizeof(float) * (size_t)g->win * m->n_embd));
-        CK(cu.MemAlloc(&g->mtp_hn,      sizeof(float) * (size_t)g->win * hcd));
-        CK(cu.MemAlloc(&g->mtp_rows,    sizeof(float) * (size_t)m->n_batch * hcd));
-        CK(cu.MemsetD8(g->mtp_pending, 0, sizeof(float) * hcd));
-        if (m->qwen35 && cu.MemcpyDtoDAsync) {
-            int convdim = 2 * m->ssm.state * m->ssm.groups + m->ssm.inner;
-            size_t hist_l = model_rec_count(m) * (m->ssm.conv_kernel - 1) * convdim;
-            size_t state_l = model_rec_count(m) * m->ssm.v_heads * m->ssm.state * m->ssm.state;
+        S->mtp = true;
+        S->mtp_hcd = (uint64_t)mtp_streams(m) * (uint64_t)m->n_embd;
+        if (m->qwen35 && cu.MemcpyDtoDAsync) {   // a verify tile's recurrent checkpoints
             g->snap_rows = m->spec_batch < 8 ? m->spec_batch : 8;
-            CK(cu.MemAlloc(&g->snap_state, sizeof(float) * state_l * g->snap_rows));
-            CK(cu.MemAlloc(&g->snap_hist,  sizeof(float) * (hist_l ? hist_l : 1) * g->snap_rows));
+            S->mtp_snap = true;
+            S->snap_rows = (uint64_t)g->snap_rows;
         }
     }
     if (m->hyper_conn) {
-        size_t hcd = (size_t)m->hc_count * m->n_embd;
-        CK(cu.MemAlloc(&g->x_hc,      sizeof(float) * (size_t)g->win * hcd));
-        CK(cu.MemAlloc(&g->hc_xn,     sizeof(float) * (size_t)g->win * hcd));
-        CK(cu.MemAlloc(&g->hc_gate,   sizeof(float) * (size_t)g->win * hcd));
-        CK(cu.MemAlloc(&g->hc_lo,     sizeof(float) * (size_t)g->win * m->hc_low_rank));
-        CK(cu.MemAlloc(&g->hc_inject, sizeof(float) * (size_t)g->win * m->hc_count));
-        CK(cu.MemAlloc(&g->splitk,    sizeof(float) * SPLITK_PARTIALS));
+        S->hyper_conn = true;
+        S->hc_count = (uint64_t)m->hc_count;
+        S->hc_low_rank = (uint64_t)m->hc_low_rank;
     }
-    CK(cu.MemAlloc(&g->q,      sizeof(float) * (size_t)g->win * q_dim));
-    CK(cu.MemAlloc(&g->kt,     sizeof(float) * (size_t)g->win * kv_dim));
-    CK(cu.MemAlloc(&g->vt,     sizeof(float) * (size_t)g->win * kv_dim));
-    if (m->deepseek2)
-        CK(cu.MemAlloc(&g->mla_buf, sizeof(float) * (size_t)g->win * mla_cols(m)));
-    // hb/hb2 also hold gemma-4 MoE's fused gate_up (2*n_ff_exp) for one
-    // token; win*n_ff dwarfs that for real models, but size for the max so a
-    // pathological n_ff_exp can never overrun the buffer.
-    size_t hb_elems = (size_t)g->win * m->n_ff;
-    if (m->moe_gemma && 2 * (size_t)m->n_ff_exp > hb_elems)
-        hb_elems = 2 * (size_t)m->n_ff_exp;
-    CK(cu.MemAlloc(&g->hb,     sizeof(float) * hb_elems));
-    CK(cu.MemAlloc(&g->hb2,    sizeof(float) * hb_elems));
+    if (m->deepseek2) { S->mla = true; S->mla_cols = (uint64_t)mla_cols(m); }
+    S->moe_gemma = m->moe_gemma;
+    S->n_ff_exp = (uint64_t)m->n_ff_exp;
     if (gpu_q8x_on()) {
         // R3.84: RUNNER_CUDA_Q8X is narrowed to IQ3_S only (+22% decode).
         // Print one notice when set on a model holding any retired Q8X type.
@@ -4117,169 +4225,71 @@ static bool cuda_alloc_activations(model_t *m, gpu_t *g, const cuda_dims *D) {
         }
         // the widest matvec input: FFN down (n_ff), the attention/recurrent
         // projections (xdim, the DeltaNet mix), the MTP concat (2 n_embd)
-        int mi = xdim;
+        int mi = D->xdim;
         if (m->n_ff > mi) mi = m->n_ff;
-        if (q35_mixdim > mi) mi = q35_mixdim;
+        if (D->q35_mixdim > mi) mi = D->q35_mixdim;
         if (2 * m->n_embd > mi) mi = 2 * m->n_embd;
         if (m->ssm.inner > mi) mi = m->ssm.inner;
         g->q8x_cap = mi;
-        CK(cu.MemAlloc(&g->q8x_q, (size_t)MVB * mi));
-        CK(cu.MemAlloc(&g->q8x_d, sizeof(float) * (size_t)MVB * (mi / 32 + 1)));
+        S->q8x = true;
+        S->q8x_cap = (uint64_t)mi;
     }
     if (m->n_ff_shexp > 0 && moe_any_on_device(m)) {
-        CK(cu.MemAlloc(&g->shexp_in,   sizeof(float) * (size_t)g->win * xdim));
-        CK(cu.MemAlloc(&g->shexp_g,    sizeof(float) * (size_t)g->win * m->n_ff_shexp));
-        CK(cu.MemAlloc(&g->shexp_u,    sizeof(float) * (size_t)g->win * m->n_ff_shexp));
-        CK(cu.MemAlloc(&g->shexp_o,    sizeof(float) * (size_t)g->win * m->n_embd));
-        CK(cu.MemAlloc(&g->shexp_gate, sizeof(float) * (size_t)g->win));
+        S->shexp = true;
+        S->n_ff_shexp = (uint64_t)m->n_ff_shexp;
     }
-    CK(cu.MemAlloc(&g->att,    sizeof(float) * ATT_COLS * (size_t)m->n_head * m->n_ctx));
-    CK(cu.MemAlloc(&g->vcol_pos, sizeof(int) * MVB));
-    CK(cu.MemAlloc(&g->vcol_kcp, sizeof(uint64_t) * MVB));
-    CK(cu.MemAlloc(&g->vcol_vcp, sizeof(uint64_t) * MVB));
-    // flash-decoding partials: per (token, head, split) -> hd weighted-V + max + sum
-    CK(cu.MemAlloc(&g->attn_part, sizeof(float) * MVB * (size_t)m->n_head *
-                                  ATTN_SPLITS * (max_hd + 2)));
-    // spec_batch rows: the speculative verify reads every row's head
-    CK(cu.MemAlloc(&g->logits, sizeof(float) * (size_t)(m->spec_batch > 0 ? m->spec_batch : 1) * m->n_vocab));
-    CK(cu.MemAlloc(&g->xsc,    sizeof(float) * (size_t)(g->win > TC_N ? g->win : TC_N)));
     if (g->sw->f_x_half && tc2_can_run(g)) {
         // TC2's activations, in half for every window column
-        g->xh_cap = (int)tc2_xh_width(m, xdim, q35_mixdim);
-        CK(cu.MemAlloc(&g->xh, 2 * (size_t)g->win * (size_t)g->xh_cap));
+        g->xh_cap = (int)tc2_xh_width(m, D->xdim, D->q35_mixdim);
+        S->tc2 = true;
+        S->xh_cap = (uint64_t)g->xh_cap;
         if (gpu_i8_on() && g->xh_cap % 32 == 0) {
             g->i8_cap = g->xh_cap;
-            size_t nb = (size_t)g->win * (size_t)(g->i8_cap / 32);
-            CK(cu.MemAlloc(&g->i8_xq, (size_t)g->win * (size_t)g->i8_cap));
-            CK(cu.MemAlloc(&g->i8_xd, sizeof(float) * nb));
-            CK(cu.MemAlloc(&g->i8_xs, sizeof(float) * nb));
+            S->i8 = true;
         }
-    }
-    CK(cu.MemAlloc(&g->pos_dev, sizeof(int) * (size_t)((g->win + ATT_COLS - 1) / ATT_COLS)));
-    return true;
-fail:
-    return false;
-}
-
-// The recurrent state (DeltaNet, Mamba-2) and the attention gate scratch.
-static bool cuda_alloc_recurrent(model_t *m, gpu_t *g, const cuda_dims *D) {
-    int q_dim = D->q_dim;
-    int q35_convdim = D->q35_convdim;
-    int q35_mixdim = D->q35_mixdim;
-    if (m->qwen35) {
-        size_t hist_elems = model_rec_count(m) * (m->ssm.conv_kernel - 1) *
-                            q35_convdim;
-        size_t hist_alloc = hist_elems ? hist_elems : 1;
-        size_t state_elems = model_rec_count(m) * m->ssm.v_heads *
-                             m->ssm.state * m->ssm.state;
-        CK(cu.MemAlloc(&g->q35_mix, sizeof(float) * (size_t)g->win * q35_mixdim));
-        CK(cu.MemAlloc(&g->q35_cv, sizeof(float) * (size_t)g->win * q35_convdim));
-        CK(cu.MemAlloc(&g->q35_z, sizeof(float) * (size_t)g->win * m->ssm.inner));
-        CK(cu.MemAlloc(&g->q35_beta, sizeof(float) * (size_t)g->win * m->ssm.v_heads));
-        CK(cu.MemAlloc(&g->q35_alpha, sizeof(float) * (size_t)g->win * m->ssm.v_heads));
-        CK(cu.MemAlloc(&g->q35_gate, sizeof(float) * (size_t)g->win * q_dim));
-        CK(cu.MemAlloc(&g->q35_hist, sizeof(float) * hist_alloc));
-        CK(cu.MemAlloc(&g->q35_state, sizeof(float) * state_elems));
-        CK(cu.MemAlloc(&g->q35_hist_prev, sizeof(float) * hist_alloc));
-        CK(cu.MemAlloc(&g->q35_state_prev, sizeof(float) * state_elems));
-        CK(cu.MemsetD8(g->q35_hist, 0, sizeof(float) * hist_alloc));
-        CK(cu.MemsetD8(g->q35_state, 0, sizeof(float) * state_elems));
-        CK(cu.MemsetD8(g->q35_hist_prev, 0, sizeof(float) * hist_alloc));
-        CK(cu.MemsetD8(g->q35_state_prev, 0, sizeof(float) * state_elems));
     }
     if (m->granite_hybrid || m->nemotron_h) {
         int cd = m->ssm.inner + 2 * m->ssm.groups * m->ssm.state;
         int dip = 2 * m->ssm.inner + 2 * m->ssm.groups * m->ssm.state +
                   m->ssm.v_heads;
         size_t conv_elems = model_rec_count(m) * (m->ssm.conv_kernel - 1) * cd;
-        size_t conv_alloc = conv_elems ? conv_elems : 1;
         size_t state_elems = model_rec_count(m) * m->ssm.inner * m->ssm.state;
-        CK(cu.MemAlloc(&g->mamba_proj,  sizeof(float) * (size_t)g->win * dip));
-        CK(cu.MemAlloc(&g->mamba_xBC,   sizeof(float) * (size_t)g->win * cd));
-        CK(cu.MemAlloc(&g->mamba_y,     sizeof(float) * (size_t)g->win * m->ssm.inner));
-        CK(cu.MemAlloc(&g->mamba_conv,       sizeof(float) * conv_alloc));
-        CK(cu.MemAlloc(&g->mamba_state,      2 * sizeof(float) * state_elems));
-        CK(cu.MemAlloc(&g->mamba_conv_prev,  sizeof(float) * conv_alloc));
-        CK(cu.MemsetD8(g->mamba_conv, 0, sizeof(float) * conv_alloc));
-        CK(cu.MemsetD8(g->mamba_state, 0, 2 * sizeof(float) * state_elems));
-        CK(cu.MemsetD8(g->mamba_conv_prev, 0, sizeof(float) * conv_alloc));
-        g->rec_cur = g->rec_prev = 0;
+        S->mamba = true;
+        S->mamba_dip = (uint64_t)dip;
+        S->mamba_cd = (uint64_t)cd;
+        S->ssm_inner = (uint64_t)m->ssm.inner;
+        S->mamba_conv = conv_elems;
+        S->mamba_state = state_elems;
     }
     // gated attention without the rest of qwen35 (afmoe, muse-glimmer):
     // only the gate scratch is needed
-    if (m->attn_out_gate && !m->qwen35)
-        CK(cu.MemAlloc(&g->q35_gate, sizeof(float) * (size_t)g->win * q_dim));
-    return true;
-fail:
-    return false;
-}
-
-// Sparse-MoE scratch, device and host, and which MoE paths apply.
-static bool cuda_alloc_moe(model_t *m, gpu_t *g) {
+    S->attn_gate = m->attn_out_gate && !m->qwen35;
     if (m->n_expert > 0) {
-        // sparse-MoE buffers, sized for both the fused indirect path
-        // (device routing for a whole tile, per-slot expert scratch) and
-        // the eager fallback (which uses column/slot 0 only)
+        // sparse-MoE buffers, sized for both the fused indirect path (device
+        // routing for a whole tile, per-slot expert scratch) and the eager
+        // fallback (which uses column/slot 0 only)
         int used_c = m->n_expert_used;
         if (used_c < 1) used_c = 1;
         if (used_c > MOE_MAX_USED) used_c = MOE_MAX_USED;
-        int rows = used_c > g->win ? used_c : g->win;
-        size_t gw = (size_t)m->n_ff_exp * (m->moe_gemma ? 2 : 1);
-        if (gw < 1) gw = 1;
-        CK(cu.MemAlloc(&g->moe_logits,
-                       sizeof(float) * (size_t)g->win * m->n_expert));
-        CK(cu.MemAlloc(&g->moe_eout,
-                       sizeof(float) * (size_t)rows * m->n_embd));
-        CK(cu.MemAlloc(&g->moe_sel,  sizeof(int)   * (size_t)g->win * used_c));
-        CK(cu.MemAlloc(&g->moe_selw, sizeof(float) * (size_t)g->win * used_c));
-        CK(cu.MemAlloc(&g->moe_hb,   sizeof(float) * (size_t)rows * gw));
-        CK(cu.MemAlloc(&g->moe_hb2,  sizeof(float) * (size_t)rows * gw));
-        // expert-grouped prefill staging (device + host mirrors)
-        CK(cu.MemAlloc(&g->moe_gath, sizeof(float) * (size_t)g->win * m->n_embd));
-        CK(cu.MemAlloc(&g->moe_dout, sizeof(float) * (size_t)g->win * m->n_embd));
-        CK(cu.MemAlloc(&g->moe_gidx, sizeof(int)   * (size_t)g->win * used_c));
-        CK(cu.MemAlloc(&g->moe_gw,   sizeof(float) * (size_t)g->win * used_c));
-        g->h_moe_sel  = malloc(sizeof(int)   * (size_t)g->win * used_c);
-        g->h_moe_selw = malloc(sizeof(float) * (size_t)g->win * used_c);
-        g->h_moe_gidx = malloc(sizeof(int)   * (size_t)g->win * used_c);
-        g->h_moe_gw   = malloc(sizeof(float) * (size_t)g->win * used_c);
-        if (!g->h_moe_sel || !g->h_moe_selw || !g->h_moe_gidx ||
-            !g->h_moe_gw) {
-            fprintf(stderr, "gpu: CUDA MoE host staging allocation failed "
-                    "— using CPU\n");
-            goto fail;
-        }
+        S->n_expert = (uint64_t)m->n_expert;
+        S->moe_used = (uint64_t)used_c;
         if (m->moe_hot_n) {
             int hx = m->n_embd;
             for (int l = 0; l < m->n_layer; l++)
                 if (model_q_dim(m, l) > hx) hx = model_q_dim(m, l);
             g->hot_xdim = hx;
-            CK(cu.MemAlloc(&g->moe_hot_sel, sizeof(int) * (size_t)g->win * used_c));
-            g->h_hot_sel   = malloc(sizeof(int)   * (size_t)g->win * used_c);
-            g->h_hot_x     = malloc(sizeof(float) * (size_t)g->win * hx);
-            g->h_hot_terms = malloc(sizeof(float) * (size_t)g->win * used_c * m->n_embd);
-            if (!g->h_hot_sel || !g->h_hot_x || !g->h_hot_terms) {
-                fprintf(stderr, "gpu: CUDA RUNNER_MOE_HOT host staging allocation "
-                        "failed — using CPU\n");
-                goto fail;
-            }
+            S->moe_hot = true;
         }
         g->moe_renorm = m->expert_norm_w ? 1 : 0;
         if (model_moe_replay_on()) {
             int np = 0;
             int *tab = model_moe_replay_table(m->n_layer, m->n_expert_used, &np);
-            size_t cells = (size_t)np * m->n_layer * m->n_expert_used;
-            if (!tab) goto fail;
+            if (!tab) return false;
             g->replay_npos = np;
             g->replay_nlayer = m->n_layer;
-            if (cu.MemAlloc(&g->replay_tab, sizeof(int) * (cells ? cells : 1)) != 0 ||
-                cu.MemAlloc(&g->replay_cnt, sizeof(unsigned) * 3) != 0 ||
-                (cells && cu.MemcpyHtoD(g->replay_tab, tab, sizeof(int) * cells) != 0) ||
-                cu.MemsetD8(g->replay_cnt, 0, sizeof(unsigned) * 3) != 0) {
-                free(tab);
-                goto fail;
-            }
-            free(tab);
+            *replay_tab = tab;
+            S->replay = true;
+            S->replay_cells = (uint64_t)np * (uint64_t)m->n_layer * (uint64_t)m->n_expert_used;
         }
         g->route_trace = model_moe_trace_on();
         g->moe_fused_ok = moe_fused_eligible(m);
@@ -4294,15 +4304,7 @@ static bool cuda_alloc_moe(model_t *m, gpu_t *g) {
         }
         g->moe_grouped_ok = moe_grouped_eligible(m);
         g->moe_twin_ok = g->moe_fused_ok && moe_twin_eligible(m, g->sw);
-        if (g->moe_twin_ok) {
-            CK(cu.MemAlloc(&g->moe_gpos,  sizeof(int) * (size_t)g->win * used_c));
-            CK(cu.MemAlloc(&g->moe_gsel,  sizeof(int) * (size_t)g->win * used_c));
-            CK(cu.MemAlloc(&g->moe_slots,
-                           sizeof(float) * (size_t)g->win * used_c * m->n_embd));
-            g->h_moe_gpos = malloc(sizeof(int) * (size_t)g->win * used_c);
-            g->h_moe_gsel = malloc(sizeof(int) * (size_t)g->win * used_c);
-            if (!g->h_moe_gpos || !g->h_moe_gsel) g->moe_twin_ok = false;
-        }
+        S->twin = g->moe_twin_ok;
         // moe-limb (R3.81, the default since R3.83): scratch for
         // max(window, slots) columns of the wider expert input; a gemma-4 MoE
         // file that does not take it says why, once
@@ -4311,23 +4313,137 @@ static bool cuda_alloc_moe(model_t *m, gpu_t *g) {
         g->moe_limb_avail = !lno;
         if (lno && m->moe_gemma) moe_limb_say(lno);
         if (g->moe_limb_avail) {
-            int lin = m->n_embd > m->n_ff_exp ? m->n_embd : m->n_ff_exp;
-            int lcols = g->win > (int)used_c ? g->win : (int)used_c;
-            CK(cu.MemAlloc(&g->moe_lq, (size_t)lcols * lin * 3));
-            CK(cu.MemAlloc(&g->moe_lsc, sizeof(float) * (size_t)lcols * (lin / 32)));
-            CK(cu.MemAlloc(&g->moe_lflag, sizeof(int) * (size_t)lcols));
-            CK(cu.MemAlloc(&g->moe_lsel0, sizeof(int) * (size_t)lcols));
-            CK(cu.MemsetD8(g->moe_lsel0, 0, sizeof(int) * (size_t)lcols));
-            g->moe_lcols = lcols;
-            g->moe_lin = lin;
+            g->moe_lin = m->n_embd > m->n_ff_exp ? m->n_embd : m->n_ff_exp;
+            g->moe_lcols = g->win > used_c ? g->win : used_c;
+            S->limb = true;
         }
         g->moe_limb_ok = g->moe_limb_avail;
     }
-    if (m->moe_gemma)
-        // gemma-4-MoE dual-branch scratch: xn, xn2, rin, mout — window
-        // columns each so the grouped prefill can batch the whole tile
-        CK(cu.MemAlloc(&g->g_scr,
-                       sizeof(float) * 5 * (size_t)g->win * m->n_embd));
+    return true;
+}
+
+// R3.82.6: the last instance this process could not allocate, for the caller
+// that has to say so (a server slot, gpu_instance_shortfall)
+static struct {
+    _Atomic bool set;
+    uint64_t need, free_bytes, refused;
+    model_gpu_buf what;
+} g_shortfall;
+static _Atomic int g_inst_seq;   // instances begun (RUNNER_TEST_GPU_INSTANCE_OOM counts them)
+
+bool gpu_instance_shortfall(uint64_t *need, uint64_t *free_bytes,
+                            const char **what, uint64_t *what_bytes) {
+    if (!g_shortfall.set) return false;
+    if (need) *need = g_shortfall.need;
+    if (free_bytes) *free_bytes = g_shortfall.free_bytes;
+    if (what) *what = model_gpu_buf_name(g_shortfall.what);
+    if (what_bytes) *what_bytes = g_shortfall.refused;
+    return true;
+}
+
+// Every row of the table, in its order. A refusal says what this instance
+// needed in all and what was free when it began; its rows so far are freed
+// with the instance (gpu_ctx_free reads the same table). The test seam
+// RUNNER_TEST_GPU_INSTANCE_OOM=K refuses the K-th instance this process begins
+// at its last row, as out of memory, without allocating it.
+static bool cuda_alloc_instance(gpu_t *g, const model_gpu_inst_shape *S) {
+    model_gpu_row r[MGB_COUNT];
+    const int n = model_gpu_inst_rows(S, r);
+    uint64_t need = 0;
+    for (int i = 0; i < n; i++) need += r[i].bytes;
+    size_t free0 = 0, total0 = 0;
+    if (cu.MemGetInfo(&free0, &total0) != 0) free0 = 0;
+    const int seq = ++g_inst_seq;
+    const char *oom = getenv("RUNNER_TEST_GPU_INSTANCE_OOM");
+    const int oom_at = oom && *oom ? atoi(oom) : 0;
+    for (int i = 0; i < n; i++) {
+        CUresult rc = oom_at == seq && i == n - 1
+                    ? (CUresult)2   // CUDA_ERROR_OUT_OF_MEMORY
+                    : cu.MemAlloc(mgb_field(g, r[i].id), (size_t)r[i].bytes);
+        if (rc != 0) {
+            g_shortfall.need = need;
+            g_shortfall.free_bytes = free0;
+            g_shortfall.refused = r[i].bytes;
+            g_shortfall.what = r[i].id;
+            g_shortfall.set = true;
+            fprintf(stderr, "gpu: this instance's device buffers need %.1f MB and %.1f MB was free when it "
+                            "began; %s (%.2f MB) was refused: %s\n", need / 1e6, free0 / 1e6,
+                    model_gpu_buf_name(r[i].id), r[i].bytes / 1e6, cu_err(rc));
+            return false;
+        }
+    }
+    return true;
+}
+
+// What the rows need once they exist: the KV and recurrent zeros (a stateful
+// split's stand-in KV is 0xFF, NaN in every format), the gather and replay
+// tables, the host staging, and the V-is-K alias.
+static bool cuda_fill_instance(model_t *m, gpu_t *g, const model_gpu_inst_shape *S,
+                               int *replay_tab) {
+    const size_t k_alloc = S->k_bytes ? S->k_bytes : 256, v_alloc = S->v_bytes ? S->v_bytes : 256;
+    CK(cu.MemsetD8(g->kc, S->k_bytes ? 0 : 0xFF, k_alloc));
+    if (S->v_shared) g->vc = g->kc;
+    else CK(cu.MemsetD8(g->vc, S->v_bytes ? 0 : 0xFF, v_alloc));
+    if (S->kvg) {
+        // KVG_ROWS rows of staging: a forward of up to that many rows (a
+        // verify round, a short prompt) gathers each row's slice into its own
+        const size_t st = (size_t)(S->kvg_row * S->kvg_rows);
+        CK(cu.MemcpyHtoD(g->kvg_tab, g->h_kvg_tab, sizeof(kvg_entry) * (size_t)S->kvg_layers));
+        if (cu.MemAllocHost && cu.MemAllocHost(&g->kvg_host, st ? st : 1) == 0) g->kvg_pinned = true;
+        else g->kvg_host = malloc(st ? st : 1);
+        if (!g->kvg_host) goto fail;
+    }
+    if (S->mtp) CK(cu.MemsetD8(g->mtp_pending, 0, sizeof(float) * (size_t)S->mtp_hcd));
+    if (S->qwen35) {
+        const size_t hist = sizeof(float) * (size_t)(S->q35_hist ? S->q35_hist : 1);
+        const size_t state = sizeof(float) * (size_t)S->q35_state;
+        CK(cu.MemsetD8(g->q35_hist, 0, hist));
+        CK(cu.MemsetD8(g->q35_state, 0, state));
+        CK(cu.MemsetD8(g->q35_hist_prev, 0, hist));
+        CK(cu.MemsetD8(g->q35_state_prev, 0, state));
+    }
+    if (S->mamba) {
+        const size_t conv = sizeof(float) * (size_t)(S->mamba_conv ? S->mamba_conv : 1);
+        CK(cu.MemsetD8(g->mamba_conv, 0, conv));
+        CK(cu.MemsetD8(g->mamba_state, 0, 2 * sizeof(float) * (size_t)S->mamba_state));
+        CK(cu.MemsetD8(g->mamba_conv_prev, 0, conv));
+        g->rec_cur = g->rec_prev = 0;
+    }
+    if (S->n_expert > 0) {
+        const size_t wu = (size_t)S->win * (size_t)S->moe_used;
+        // expert-grouped prefill staging, host mirrors
+        g->h_moe_sel  = malloc(sizeof(int)   * wu);
+        g->h_moe_selw = malloc(sizeof(float) * wu);
+        g->h_moe_gidx = malloc(sizeof(int)   * wu);
+        g->h_moe_gw   = malloc(sizeof(float) * wu);
+        if (!g->h_moe_sel || !g->h_moe_selw || !g->h_moe_gidx || !g->h_moe_gw) {
+            fprintf(stderr, "gpu: CUDA MoE host staging allocation failed "
+                    "— using CPU\n");
+            goto fail;
+        }
+        if (S->moe_hot) {
+            g->h_hot_sel   = malloc(sizeof(int)   * wu);
+            g->h_hot_x     = malloc(sizeof(float) * (size_t)S->win * g->hot_xdim);
+            g->h_hot_terms = malloc(sizeof(float) * wu * m->n_embd);
+            if (!g->h_hot_sel || !g->h_hot_x || !g->h_hot_terms) {
+                fprintf(stderr, "gpu: CUDA RUNNER_MOE_HOT host staging allocation "
+                        "failed — using CPU\n");
+                goto fail;
+            }
+        }
+        if (S->replay) {
+            const size_t cells = (size_t)S->replay_cells;
+            if ((cells && cu.MemcpyHtoD(g->replay_tab, replay_tab, sizeof(int) * cells) != 0) ||
+                cu.MemsetD8(g->replay_cnt, 0, sizeof(unsigned) * 3) != 0)
+                goto fail;
+        }
+        if (S->twin) {
+            g->h_moe_gpos = malloc(sizeof(int) * wu);
+            g->h_moe_gsel = malloc(sizeof(int) * wu);
+            if (!g->h_moe_gpos || !g->h_moe_gsel) g->moe_twin_ok = false;
+        }
+        if (S->limb) CK(cu.MemsetD8(g->moe_lsel0, 0, sizeof(int) * (size_t)g->moe_lcols));
+    }
     return true;
 fail:
     return false;
@@ -4516,7 +4632,6 @@ static void cuda_release_host_weights(model_t *m) {
         fprintf(stderr, "gpu-split: RUNNER_MOE_HOT gave back the host copies of %d experts\n", hot);
 }
 
-static bool kv_gather_init(gpu_t *g, model_t *m);
 
 // R22.11 PR 3a: the backend's answer to "would you take this model", from the admission gpu_init itself makes
 // (cuda_admit, every refusal that needs no driver), loading no driver; quiet unless `say`
@@ -4548,12 +4663,15 @@ bool gpu_init(model_t *m) {
     m->gpu_layers = g->sw->gpu_layers;
     g->win = g->sw->win;
     CK(cu.CtxSetCurrent(g->sw->ctx));
-    if (!cuda_alloc_kv(m, g) ||
-        !kv_gather_init(g, m) ||
-        !cuda_alloc_activations(m, g, &D) ||
-        !cuda_alloc_recurrent(m, g, &D) ||
-        !cuda_alloc_moe(m, g))
-        goto fail;
+    {   // R3.82.6: the instance's buffers, from the one table (model_gpu_inst_rows)
+        model_gpu_inst_shape S;
+        int *replay_tab = NULL;
+        bool ok = cuda_instance_shape(m, g, &D, &S, &replay_tab) &&
+                  cuda_alloc_instance(g, &S) &&
+                  cuda_fill_instance(m, g, &S, replay_tab);
+        free(replay_tab);
+        if (!ok) goto fail;
+    }
     cuda_plan_graphs(m, g);
     if (!cuda_alloc_host_staging(m, g)) goto fail;
     if (m->kv_tap && m->kv_tap->buf) {
@@ -5744,34 +5862,14 @@ static void gpu_ctx_free(model_t *m, gpu_t *g) {
     }
     if (g->stream && cu.StreamDestroy) cu.StreamDestroy(g->stream);
     if (g->tap_host && cu.MemHostUnregister) cu.MemHostUnregister(g->tap_host);
-    CUdeviceptr bufs[] = { g->kc, g->vc == g->kc ? 0 : g->vc, g->x, g->xb, g->xb2,
-                           g->q, g->kt, g->vt, g->hb, g->hb2, g->att,
-                           g->attn_part, g->logits, g->xsc, g->xh, g->pos_dev, g->q8x_q, g->q8x_d,
-                           g->moe_logits, g->moe_eout, g->moe_sel,
-                           g->moe_selw, g->moe_hb, g->moe_hb2, g->moe_hot_sel,
-                           g->moe_gath, g->moe_dout, g->moe_gidx, g->moe_gw,
-                           g->moe_gpos, g->moe_gsel, g->moe_slots,
-                           g->moe_lq, g->moe_lsc, g->moe_lflag, g->moe_lsel0,
-                           g->g_scr, g->ple, g->ple_g,
-                           g->q35_mix, g->q35_cv, g->q35_z, g->q35_beta,
-                           g->q35_alpha, g->q35_gate, g->q35_hist,
-                           g->q35_state, g->q35_hist_prev, g->q35_state_prev,
-                           g->mtp_h, g->mtp_pending, g->mtp_cat, g->mtp_hid,
-                           g->mtp_en, g->mtp_hn, g->mtp_rows, g->snap_state, g->snap_hist,
-                           g->mamba_proj, g->mamba_xBC, g->mamba_y,
-                           g->mamba_conv, g->mamba_state,
-                           g->mamba_conv_prev,
-                           // the hyper-connection streams, the split-K partials
-                           // and the shared expert: missing from this list until
-                           // 2026-10-20, so every such instance leaked them into
-                           // the shared context (tests/test_cuda_teardown.c)
-                           g->x_hc, g->hc_xn, g->hc_gate, g->hc_lo, g->hc_inject,
-                           g->splitk, g->shexp_in, g->shexp_g, g->shexp_u,
-                           g->shexp_o, g->shexp_gate, g->mla_buf, g->kvg_tab, g->kvg_dev, g->kvg_pos,
-                           g->vcol_pos, g->vcol_kcp, g->vcol_vcp,
-                           g->replay_tab, g->replay_cnt, g->i8_xq, g->i8_xd, g->i8_xs };
-    for (size_t i = 0; i < sizeof(bufs) / sizeof(*bufs); i++)
-        if (bufs[i]) cu.MemFree(bufs[i]);
+    // every row of the instance table (MGB_OFF), so nothing allocated is left
+    // off this list; a V that is K's rows is freed once. The hyper-connection
+    // streams, the split-K partials and the shared expert were missing from the
+    // hand-kept list until 2026-10-20 (tests/test_cuda_teardown.c).
+    for (int id = 0; id < MGB_BATCH_LOGITS; id++) {
+        const CUdeviceptr p = *mgb_field(g, (model_gpu_buf)id);
+        if (p && !(id == MGB_VC && p == g->kc)) cu.MemFree(p);
+    }
     free(g->h_x); free(g->h_logits); free(g->h_moe_logits);
     free(g->h_ple); free(g->h_ple_tmp);
     free(g->h_moe_sel); free(g->h_moe_selw);
@@ -6271,38 +6369,6 @@ static bool gpu_kv_gather_on(void) {
 }
 static _Atomic unsigned long g_kvg_tokens;
 unsigned long gpu_kv_gather_tokens(void) { return g_kvg_tokens; }
-
-// The per-layer table and the two staging buffers, at load; false only on a
-// CUDA error (no switch, no kernel or nothing offloaded leaves it unused).
-static bool kv_gather_init(gpu_t *g, model_t *m) {
-    if (!gpu_kv_gather_on() || !g->sw->f_kv_gather || m->gpu_layers < 1) return true;
-    int n = m->gpu_layers;
-    kvg_entry *t = calloc((size_t)n, sizeof(kvg_entry));
-    if (!t) return true;
-    size_t at = 0;
-    for (int l = 0; l < n; l++) {
-        t[l].koff = model_k_byte_off(m, l);
-        t[l].voff = model_v_byte_off(m, l);
-        t[l].krow = (unsigned)model_k_row_bytes(m, l);
-        t[l].vrow = (unsigned)model_v_row_bytes_own(m, l);   // 0: V is K's table
-        t[l].ring = model_kv_is_ring(m, l) ? m->kv_ring : 0;
-        t[l].stage = (unsigned)at;
-        at += t[l].krow + t[l].vrow;
-    }
-    g->h_kvg_tab = t;
-    g->kvg_bytes = at;
-    // KVG_ROWS rows of staging: a forward of up to that many rows (a verify
-    // round, a short prompt) gathers each row's slice into its own row
-    size_t st = at * KVG_ROWS;
-    if (cu.MemAlloc(&g->kvg_tab, sizeof(kvg_entry) * (size_t)n) != 0 ||
-        cu.MemcpyHtoD(g->kvg_tab, t, sizeof(kvg_entry) * (size_t)n) != 0 ||
-        cu.MemAlloc(&g->kvg_dev, st ? st : 1) != 0 ||
-        cu.MemAlloc(&g->kvg_pos, sizeof(int) * KVG_ROWS) != 0)
-        return false;
-    if (cu.MemAllocHost && cu.MemAllocHost(&g->kvg_host, st ? st : 1) == 0) g->kvg_pinned = true;
-    else g->kvg_host = malloc(st ? st : 1);
-    return g->kvg_host != NULL;
-}
 
 static bool kv_gather_launch(gpu_t *g, model_t *m) {
     void *p[] = { &g->kc, &g->vc, &g->kvg_tab, &g->pos_dev, &g->kvg_dev };
@@ -9326,36 +9392,134 @@ static bool batch_q35_on(void) {
     return on == 1;
 }
 
+// R3.82.1: collect every distinct tensor type whose matvec lacks a width-classed
+// batched kernel (or whose route is not twin-eligible) across the whole model so
+// the decline reason names all missing types (e.g. "Q2_K, IQ1_M") at once.
+typedef struct {
+    int  no_kernel[KT_N];
+    int  n_no_kernel;
+    int  no_route[KT_N];
+    int  n_no_route;
+    bool unknown_type;
+} batch_type_miss;
+
+static void batch_miss_add(int *arr, int *cnt, int type) {
+    for (int i = 0; i < *cnt; i++)
+        if (arr[i] == type) return;
+    if (*cnt < KT_N) arr[(*cnt)++] = type;
+}
+
+static void batch_check_tensor(const gpu_t *g, const gguf_tensor *t,
+                               batch_type_miss *miss) {
+    if (!t) return;
+    int type = t->type;
+    if (type < 0 || type >= KT_N) {
+        miss->unknown_type = true;
+        return;
+    }
+    const gpu_weights *sw = g->sw;
+    bool has_kernel = (sw->f_gemvb[BW_4][type] && sw->f_gemvb[BW_8][type]) ||
+                      (!sw->f_gemv[type] && mvb_is_mv_twin(type) && sw->f_mvb[type]);
+    if (!has_kernel) {
+        batch_miss_add(miss->no_kernel, &miss->n_no_kernel, type);
+        return;
+    }
+    if (!mv_twin_route(g, t, (int)t->ne[0], (int)t->ne[1]))
+        batch_miss_add(miss->no_route, &miss->n_no_route, type);
+}
+
+static bool batch_miss_any(const batch_type_miss *miss) {
+    return miss->n_no_kernel > 0 || miss->n_no_route > 0 || miss->unknown_type;
+}
+
+static void batch_format_miss(const batch_type_miss *miss, char *why, size_t cap) {
+    if (!why || !cap) return;
+    bool missing_k = miss->n_no_kernel > 0 || miss->unknown_type;
+    const char *prefix = missing_k
+        ? "tensor types lack batched kernels: "
+        : "tensor routes lack batched twins: ";
+    const int *arr = missing_k ? miss->no_kernel : miss->no_route;
+    int cnt = missing_k ? miss->n_no_kernel : miss->n_no_route;
+    size_t pos = 0;
+    int w = snprintf(why, cap, "%s", prefix);
+    if (w > 0) pos = (size_t)w < cap ? (size_t)w : cap - 1;
+    for (int i = 0; i < cnt && pos + 1 < cap; i++) {
+        w = snprintf(why + pos, cap - pos, "%s%s", i ? ", " : "", ggml_type_name(arr[i]));
+        if (w > 0) pos += (size_t)w < cap - pos ? (size_t)w : cap - pos - 1;
+    }
+    if (miss->unknown_type && pos + 1 < cap)
+        snprintf(why + pos, cap - pos, "%sunknown", cnt ? ", " : "");
+}
+
 // A qwen35 recurrent layer in the microbatch: its four input projections, its
 // output projection and the FFN take the width-classed twins, and the mixer
 // itself is the solo step's kernels launched once per column
 // (fwd_batch_q35_mixer), so it needs those kernels and nothing new.
-static bool batch_q35_mixer_ok(const gpu_t *g, const model_t *m, const layer_t *ly) {
+static bool batch_q35_mixer_check(const gpu_t *g, const model_t *m, const layer_t *ly,
+                                  batch_type_miss *miss, char *why, size_t why_cap) {
     if (!ly->wqkv || !ly->wq_gate || !ly->ssm_beta || !ly->ssm_alpha || !ly->ssm_out ||
-        !ly->ssm_conv || !ly->w_gate || !ly->w_up || !ly->w_down)
+        !ly->ssm_conv || !ly->w_gate || !ly->w_up || !ly->w_down) {
+        if (why && why_cap)
+            snprintf(why, why_cap, "qwen35 recurrent layer missing required projections");
         return false;
+    }
     // the question the step asks (fwd_batch_q35_mixer, as gpu_q35_recurrent):
     // the whole-tile pair where recur_seq_admits takes it (RUNNER_CUDA_RECUR_SEQ,
     // the shape limits, both kernels loaded; the column-split delta1 only where
     // its own check passes, else the pair's delta), else the legacy pair
-    if (!recur_seq_admits(g, m) && !(g->sw->f_q35_conv && g->sw->f_q35_delta))
+    if (!recur_seq_admits(g, m) && !(g->sw->f_q35_conv && g->sw->f_q35_delta)) {
+        if (why && why_cap)
+            snprintf(why, why_cap, "qwen35 recurrent mixer kernels not available");
         return false;
+    }
     const gguf_tensor *ws[] = { ly->wqkv, ly->wq_gate, ly->ssm_beta, ly->ssm_alpha,
                                 ly->ssm_out, ly->w_gate, ly->w_up, ly->w_down };
     for (size_t k = 0; k < sizeof(ws) / sizeof(*ws); k++)
-        if (!batch_mv_twin_ok(g, ws[k])) return false;
+        batch_check_tensor(g, ws[k], miss);
     return true;
 }
 
-static bool batch_eligible(model_t **seqs, int n, gpu_t **lead_out) {
-    if (n < 1) return false;
-    if (seqs[0] && seqs[0]->hyper_conn) return false;   // qwen4exp: no microbatch path yet
+static bool batch_eligible(model_t **seqs, int n, gpu_t **lead_out,
+                           char *why, size_t why_cap) {
+    if (why && why_cap) why[0] = '\0';
+    if (n < 1) {
+        if (why && why_cap) snprintf(why, why_cap, "fewer than 1 slot");
+        return false;
+    }
+    if (seqs[0] && seqs[0]->ink2) {
+        if (why && why_cap)
+            snprintf(why, why_cap, "Inkling 2 runs one stream at a time (no decode microbatch)");
+        return false;
+    }
+    if (seqs[0] && seqs[0]->hyper_conn) {
+        if (why && why_cap)
+            snprintf(why, why_cap, "qwen4exp hyper-connections have no microbatch path");
+        return false;
+    }
     gpu_t *lead = NULL;
     for (int i = 0; i < n; i++) {
         model_t *m = seqs[i];
-        if (!m || !m->gpu) return false;
+        if (!m || !m->gpu) {
+            if (why && why_cap) snprintf(why, why_cap, "no GPU offload (CPU route)");
+            return false;
+        }
         gpu_t *g = m->gpu;
-        if (m->gpu_layers < m->n_layer) return false;
+        if (m->gpu_layers < m->n_layer) {
+            if (why && why_cap)
+                snprintf(why, why_cap,
+                         "partial GPU offload (%d/%d layers on GPU; microbatch requires full offload)",
+                         m->gpu_layers, m->n_layer);
+            return false;
+        }
+        // fwd_batch has its own projection sites and does not carry the
+        // adapter hooks (R8.7.2 wired fwd_tile only), so an adapted model
+        // declines the multi-sequence batch and decodes sequentially rather
+        // than losing its adapter on the batched path.
+        if (m->lora) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "LoRA adapter loaded (microbatch does not apply adapters yet)");
+            return false;
+        }
         // fwd_batch runs a dense FFN unconditionally; MoE (sparse experts or
         // the gemma-4 dual-branch) has no path there, and it neither projects
         // the attention output gate nor skips rope on nope_on_full layers —
@@ -9369,38 +9533,94 @@ static bool batch_eligible(model_t **seqs, int n, gpu_t **lead_out) {
         // attention temperature (mistral3's scales every layer's Q by a
         // per-position factor fwd_batch does not apply); the same check in
         // gpu_batch_decode stays as the runtime backstop.
-        if (m->n_expert > 0 || m->moe_gemma || (m->qwen35 && !batch_q35_on()) || m->deepseek2 ||
-            m->granite_hybrid || m->nemotron_h ||
-            m->attn_out_gate || m->nope_on_full ||
-            m->no_rope_layer_step > 0 || m->attn_temp_scale != 0.0f) return false;
-        // fwd_batch has its own projection sites and does not carry the
-        // adapter hooks (R8.7.2 wired fwd_tile only), so an adapted model
-        // declines the multi-sequence batch and decodes sequentially rather
-        // than losing its adapter on the batched path.
-        if (m->lora) return false;
+        if (m->moe_gemma) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "MoE model (Gemma-4 dual-branch FFN has no microbatch path yet)");
+            return false;
+        }
+        if (m->n_expert > 0) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "MoE model (%d experts; sparse experts have no microbatch path yet)",
+                         m->n_expert);
+            return false;
+        }
+        if (m->qwen35 && !batch_q35_on()) {
+            if (why && why_cap) snprintf(why, why_cap, "disabled by RUNNER_BATCH_QWEN35=0");
+            return false;
+        }
+        if (m->deepseek2) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "DeepSeek-2 MLA architecture has no microbatch path");
+            return false;
+        }
+        if (m->granite_hybrid || m->nemotron_h) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "Mamba-2 hybrid architecture has no microbatch path");
+            return false;
+        }
+        if (m->attn_out_gate) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "attention output gate has no microbatch path");
+            return false;
+        }
+        if (m->nope_on_full || m->no_rope_layer_step > 0) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "NoPE layers have no microbatch path");
+            return false;
+        }
+        if (m->attn_temp_scale != 0.0f) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "per-position attention temperature has no microbatch path");
+            return false;
+        }
         // Each column rotates from its own set's table (enc_rope_batch,
         // R4.40.3). This runs once, when the batch is made: the members' sets
         // can change after it, so gpu_batch_decode reads them on every step
         // (the split, and a refusal of a table the device does not hold).
-        if (g->rope_set < 0) return false;
-        if (!g->sw->f_rope_seq || !g->sw->f_store_seq || !g->sw->f_attn_dec_seq)
+        if (g->rope_set < 0) {
+            if (why && why_cap) snprintf(why, why_cap, "RoPE table not resident on device");
             return false;
-        // every tensor fwd_batch hands to enc_mv_batch must have a real twin
-        if (!batch_mv_twin_ok(g, m->output)) return false;
+        }
+        if (!lead) lead = g;
+        // one upload, one geometry: a member from a different registry entry
+        // would index a different weight blob with this one's offsets
+        else if (g->sw != lead->sw) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "slots do not share one device weight upload");
+            return false;
+        }
+        if (!g->sw->f_rope_seq || !g->sw->f_store_seq || !g->sw->f_attn_dec_seq) {
+            if (why && why_cap)
+                snprintf(why, why_cap, "microbatch CUDA kernels not available in this build");
+            return false;
+        }
+        // Scan all layers and the output head so every tensor type lacking a
+        // batched twin is reported together (R3.82.1(e)).
+        batch_type_miss miss = {0};
+        batch_check_tensor(g, m->output, &miss);
         for (int l = 0; l < m->n_layer; l++) {
             const layer_t *ly = &m->layers[l];
             if (m->qwen35 && ly->recurrent) {
                 // R3.82: the mixer steps each column with the solo step's
                 // kernels (fwd_batch_q35_mixer); its projections and the
                 // FFN take the width-classed twins
-                if (!batch_q35_mixer_ok(g, m, ly)) return false;
+                if (!batch_q35_mixer_check(g, m, ly, &miss, why, why_cap)) return false;
                 continue;
             }
             // the decode attention the layer runs alone needs its twin here
-            if (batch_attn_gqa(g, m, model_head_dim(m, l), model_n_head_kv(m, l)) < 0)
+            if (batch_attn_gqa(g, m, model_head_dim(m, l), model_n_head_kv(m, l)) < 0) {
+                if (why && why_cap)
+                    snprintf(why, why_cap,
+                             "attention head geometry (head_dim=%d, n_head_kv=%d) has no microbatch kernel",
+                             model_head_dim(m, l), model_n_head_kv(m, l));
                 return false;
+            }
             // qwen35's Q carries the output gate interleaved per head
-            if (m->qwen35 && (!g->sw->f_q35_split || !g->sw->f_q35_gate)) return false;
+            if (m->qwen35 && (!g->sw->f_q35_split || !g->sw->f_q35_gate)) {
+                if (why && why_cap)
+                    snprintf(why, why_cap, "qwen35 attention gate kernels not available");
+                return false;
+            }
             // fwd_batch implements the gated dense transformer loop only.
             // Apertus is dense but deliberately has no w_gate (its FFN is
             // up -> xIELU -> down); admitting it would hand NULL to
@@ -9408,17 +9628,20 @@ static bool batch_eligible(model_t **seqs, int n, gpu_t **lead_out) {
             // path until the batched loop has an explicit ungated branch.
             if (!ly->wq || !ly->wo || !ly->w_gate ||
                 !ly->w_up || !ly->w_down ||
-                (model_kv_owner(m, l) == l && !ly->wk))
+                (model_kv_owner(m, l) == l && !ly->wk)) {
+                if (why && why_cap)
+                    snprintf(why, why_cap, "ungated or non-standard transformer layer has no microbatch path");
                 return false;
+            }
             const gguf_tensor *ws[] = { ly->wq, ly->wk, ly->wv, ly->wo,
                                         ly->w_gate, ly->w_up, ly->w_down };
             for (size_t k = 0; k < sizeof(ws) / sizeof(*ws); k++)
-                if (!batch_mv_twin_ok(g, ws[k])) return false;
+                batch_check_tensor(g, ws[k], &miss);
         }
-        if (!lead) lead = g;
-        // one upload, one geometry: a member from a different registry entry
-        // would index a different weight blob with this one's offsets
-        else if (g->sw != lead->sw) return false;
+        if (batch_miss_any(&miss)) {
+            batch_format_miss(&miss, why, why_cap);
+            return false;
+        }
     }
     *lead_out = lead;
     return true;
@@ -12154,17 +12377,21 @@ static gpu_batch *batch_host_new(model_t **seqs, int n, gpu_t *lead) {
     return b;
 }
 
-gpu_batch *gpu_batch_create(model_t **seqs, int n) {
+gpu_batch *gpu_batch_create(model_t **seqs, int n, char *why, size_t why_cap) {
     gpu_t *lead = NULL;
-    if (!batch_eligible(seqs, n, &lead)) return NULL;
+    if (!batch_eligible(seqs, n, &lead, why, why_cap)) return NULL;
     model_t *m0 = seqs[0];
     gpu_batch *b = batch_host_new(seqs, n, lead);
-    if (!b) return NULL;
+    if (!b) {
+        if (why && why_cap) snprintf(why, why_cap, "CUDA batch host allocation failed");
+        return NULL;
+    }
 
     CUresult ctx_rc = cu.CtxSetCurrent(b->sw->ctx);
     if (ctx_rc != 0) {
         fprintf(stderr, "gpu: CUDA batch context selection failed: %s — "
                 "using sequential GPU forwards\n", cu_err(ctx_rc));
+        if (why && why_cap) snprintf(why, why_cap, "CUDA batch context selection failed");
         goto fail;
     }
     CK(cu.MemAlloc(&b->logits_n, sizeof(float) * (size_t)MVB * b->n_vocab));
@@ -12175,6 +12402,7 @@ gpu_batch *gpu_batch_create(model_t **seqs, int n) {
     if (!b->h_logits) {
         fprintf(stderr, "gpu: CUDA batch host-logit allocation failed — using "
                 "sequential GPU forwards\n");
+        if (why && why_cap) snprintf(why, why_cap, "CUDA batch host-logit allocation failed");
         goto fail;
     }
     // no stream means no graphs; plain launches still work, just slower.
@@ -12198,6 +12426,8 @@ gpu_batch *gpu_batch_create(model_t **seqs, int n) {
     return b;
 
 fail:
+    if (why && why_cap && !why[0])
+        snprintf(why, why_cap, "CUDA batch device allocation failed");
     gpu_batch_free(b);
     return NULL;
 }
@@ -12240,6 +12470,10 @@ void gpu_batch_free(gpu_batch *b) {
 // every member released it.
 void gpu_batch_release_orphaned(gpu_batch *b) {
     if (b && b->sw && b->n > 0 && b->seqs[0]->gpu != b->lead) batch_release_device(b);
+}
+
+bool gpu_batch_is_orphaned(const gpu_batch *b) {
+    return !b || !b->sw;
 }
 
 // Matvec for a decode microbatch. The selection rule is the whole correctness

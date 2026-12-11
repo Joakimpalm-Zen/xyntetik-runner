@@ -14,6 +14,7 @@ not. Needs a CUDA device; skips without. The arithmetic that picks the format
 is held on every platform by tests/test_autofit.c.
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -103,3 +104,44 @@ def test_no_line_when_the_default_cache_holds_every_layer_or_the_split_is_set(ru
     assert "full offload" not in out, out                     # nothing is short at the whole card
     _, _, hint, out = _fit(runner_bin, model, ["--reserve-vram", str(pct), "--gpu-layers", str(max(1, g))])
     assert "full offload" not in out, out                     # the split is the user's
+
+
+def test_autofit_context_respects_os_video_memory_budget(runner_bin, tmp_path):
+    """R6.141: `-c 0 --reserve vram=P --gpu auto` sizes the automatic context
+    from the smaller of driver free memory, the OS video-memory budget, and P%
+    of total VRAM (through gpu_device_budget), not P% of total VRAM alone."""
+    if not _cuda(runner_bin):
+        pytest.skip("needs a CUDA device")
+    path = tmp_path / "autofit-ctx.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts" / "make-test-model.py", "--layers", "8",
+                    "--heads", "8:8", "--head-dim", "64", "--ctx", "16384", str(path)],
+                   check=True, cwd=ROOT, stdout=subprocess.DEVNULL)
+
+    def pick_ctx(seam=None):
+        env = {k: v for k, v in os.environ.items() if k != "RUNNER_TEST_GPU_OS_BUDGET"}
+        if seam is not None:
+            env["RUNNER_TEST_GPU_OS_BUDGET"] = seam
+        p = subprocess.run([str(runner_bin), "-m", str(path), "--gpu", "auto", "-c", "0",
+                            "--reserve", "vram=80", "-p", "hi", "-n", "1", "--temp", "0"],
+                           cwd=ROOT, env=env, capture_output=True, text=True,
+                           errors="replace", timeout=180)
+        assert p.returncode == 0, p.stderr[-2000:]
+        m = re.search(r"reservation: auto-fit context (\d+) \(train (\d+)\)", p.stderr)
+        assert m, p.stderr[-2000:]
+        return int(m.group(1)), int(m.group(2)), p.stderr
+
+    base_ctx, train_ctx, _ = pick_ctx()
+    assert train_ctx == 16384 and base_ctx == 16384, (base_ctx, train_ctx)
+
+    # 320 MiB available (448 MiB budget, 128 MiB in use): below 80% of the card,
+    # leaving ~50 MiB above the 256 MiB per-slot head + weights for f16 KV (~16 KiB/tok).
+    usage = 128 << 20
+    seam_mid = f"{(320 << 20) + usage},{usage}"
+    mid_ctx, _, mid_err = pick_ctx(seam_mid)
+    assert f"test seam: RUNNER_TEST_GPU_OS_BUDGET={seam_mid}" in mid_err, mid_err[-1000:]
+    assert 512 <= mid_ctx < base_ctx, (mid_ctx, base_ctx, mid_err[-1000:])
+
+    # Tighter OS budget (280 MiB available) shrinks the auto-fit context further.
+    seam_tight = f"{(280 << 20) + usage},{usage}"
+    tight_ctx, _, tight_err = pick_ctx(seam_tight)
+    assert 512 <= tight_ctx < mid_ctx, (tight_ctx, mid_ctx, tight_err[-1000:])

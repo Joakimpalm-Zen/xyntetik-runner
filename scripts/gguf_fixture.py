@@ -23,7 +23,9 @@ read_header_typed(f) keeps each value's metadata type, and get_u32 reads a
 u32 key the way Runner's gguf_get_u32 does.
 """
 import math
+import os
 import struct
+import tempfile
 
 GGUF_MAGIC = 0x46554747
 GGUF_VERSION = 3
@@ -215,6 +217,28 @@ def ones(n):
     return pack([1.0] * n)
 
 
+def write_atomic(path, write_fn):
+    """Write via a same-directory temp file and atomic os.replace so concurrent
+    make -j writers never expose a truncated or half-written fixture."""
+    path = os.fspath(path)
+    parent = os.path.dirname(path) or "."
+    base = os.path.basename(path)
+    fd, tmp = tempfile.mkstemp(prefix=f".{base}.tmp.", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            write_fn(f)
+        mask = os.umask(0o022)
+        os.umask(mask)
+        os.chmod(tmp, 0o666 & ~mask)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def write_gguf(path, tensors, kvs, *, announce=True):
     """Write a GGUF v3 file: `kvs` are encoded metadata entries, `tensors`
     are (name, dims, payload) or (name, dims, payload, ggml_type) with the
@@ -228,11 +252,14 @@ def write_gguf(path, tensors, kvs, *, announce=True):
         info += struct.pack("<IQ", rest[0] if rest else T_F32, off)
         off = (off + len(payload) + ALIGN - 1) & ~(ALIGN - 1)
     head = struct.pack("<IIQQ", GGUF_MAGIC, GGUF_VERSION, len(tensors), len(kvs)) + meta + info
-    with open(path, "wb") as f:
+
+    def _write(f):
         f.write(head + b"\0" * ((-len(head)) % ALIGN))
         for _, _, payload, *_ in tensors:
             f.write(payload)
             f.write(b"\0" * ((-len(payload)) % ALIGN))
+
+    write_atomic(path, _write)
     if announce:
         print(f"wrote {path}")
 

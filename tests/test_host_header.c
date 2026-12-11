@@ -12,7 +12,9 @@ static bool valid(const char *text) {
     return validate_request_authority(buf, end);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     assert(strcmp(reason_phrase(405), "Method Not Allowed") == 0);
     assert(valid("Host: 127.0.0.1:8080\r\n\r\n"));
     assert(valid("host: localhost\r\n\r\n"));

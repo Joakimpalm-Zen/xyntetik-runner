@@ -585,7 +585,9 @@ static void test_turn_mark_resumes_at_the_prompt_boundary(void) {
     slot_close(&warm); slot_close(&cold);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     // the same gates on another recurrent family's fixture (lfm2: the
     // short-convolution ring is its whole state)
     const char *fixture = getenv("RECURRENT_FIXTURE");

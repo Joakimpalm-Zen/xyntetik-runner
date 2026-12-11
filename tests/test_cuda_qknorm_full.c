@@ -270,7 +270,9 @@ static int run_case(CUfunction f_ref, CUfunction f_full, const qknorm_case_t *c)
     return bad;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     cu.lib = dl_open();
     if (!cu.lib) { printf("cuda qknorm_full: skipped (no CUDA driver)\n"); return 0; }
     cu.Init = dl_sym(cu.lib, "cuInit");

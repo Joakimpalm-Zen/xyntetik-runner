@@ -567,7 +567,9 @@ static void check_file(const char *path) {
     slot_close(&s2);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc < 2) {
         fprintf(stderr, "usage: %s <fixture.gguf>...\n", argv[0]);
         return 2;

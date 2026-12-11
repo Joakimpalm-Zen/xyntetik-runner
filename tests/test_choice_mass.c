@@ -43,7 +43,9 @@ static int one_token(tokenizer *t, const char *s) {
     return n == 1 ? ids[0] : -1;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc > 1) g_path = argv[1];
     model_params p;
     memset(&p, 0, sizeof(p));

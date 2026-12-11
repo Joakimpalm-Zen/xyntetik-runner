@@ -51,7 +51,9 @@ static void check_table(const char *what, const float *got, const double *want,
     }
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     const char *gptoss = argc > 1 ? argv[1] : "test-moe-fixture.gptoss-yarn.gguf";
     const char *llama  = argc > 2 ? argv[2] : "test-yarn.gguf";
     const char *local  = argc > 3 ? argv[3] : "test-rope-local.gguf";

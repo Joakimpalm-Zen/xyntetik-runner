@@ -56,7 +56,9 @@ static void test_f64(void) {
     printf("ok: parse_f64\n");
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     test_i64();
     test_u64();
     test_f64();

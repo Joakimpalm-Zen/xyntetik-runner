@@ -1,0 +1,436 @@
+"""The release gate's skip allowlist (R6.152.8): its format, the C log scan and the root pytest hook.
+
+Under the release gate a skip fails unless tests/release-gate-skips.txt names it for this platform with its
+reason, and an entry for this platform that matches nothing fails too. These tests run the mechanism on
+throwaway inputs: a hand-written allowlist, a synthetic make log, and a test file run under the hook through
+its allowlist seam (RUNNER_RELEASE_GATE_ALLOWLIST). The committed allowlist itself is checked to parse.
+"""
+import os
+import pathlib
+import json
+import re
+import subprocess
+import sys
+import textwrap
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import release_gate_skips as gate  # noqa: E402
+
+
+def test_the_committed_allowlist_parses():
+    entries = gate.load()
+    assert all(e["reason"].startswith(("platform:", "design:")) for e in entries)
+
+
+@pytest.mark.parametrize("line, words", [
+    ("pytest | linux | tests/x.py::t | no device", "kind \\| where"),
+    ("unit | linux | tests/x.py::t | no device | design: why", "kind"),
+    ("pytest | any | tests/x.py::t | no device | design: why", "platform"),
+    ("pytest | plan9 | tests/x.py::t | no device | design: why", "platform"),
+    ("pytest | linux:tpu | tests/x.py::t | no device | design: why", "platform"),
+    ("pytest | linux | tests/x.py::t | no device | because", "reason starts with"),
+    ("pytest | linux | tests/x.py::t | no device | design:", "reason starts with"),
+    ("pytest | linux | tests/x.py::t |  | design: why", "empty subject or skip text"),
+])
+def test_a_malformed_entry_names_its_line(line, words):
+    with pytest.raises(gate.AllowlistError, match=r"x:1: .*" + words):
+        gate.parse(line, "x")
+
+
+def test_where_reads_os_and_device():
+    e = gate.parse("pytest | linux:cuda, darwin | t | why | platform: why")[0]
+    assert gate.applies(e, "linux", "cuda") and gate.applies(e, "darwin", "metal")
+    assert not gate.applies(e, "linux", "none") and not gate.applies(e, "win32", "cuda")
+
+
+def test_an_entry_matches_the_test_and_its_skip_text():
+    entries = gate.parse("pytest | linux | tests/t_metal.py::* | no Metal device | platform: Metal is macOS's")
+    assert gate.match(entries, "tests/t_metal.py::test_a", "no Metal device")
+    # a new case in the listed file that skips for another reason is not covered
+    assert gate.match(entries, "tests/t_metal.py::test_new", "fixture missing") is None
+
+
+def test_a_test_skipped_on_every_release_platform_cannot_be_listed():
+    entries = gate.parse(textwrap.dedent("""\
+        pytest | linux:cuda, win32:cuda | tests/t.py::test_a | why | platform: not here
+        pytest | darwin:metal | tests/t.py::test_a | why | platform: nor here
+        pytest | linux:cuda | tests/t.py::test_b | why | platform: runs on the other two
+        """))
+    problems = gate.check_list(entries)
+    assert len(problems) == 1 and "tests/t.py::test_a" in problems[0], problems
+    assert "darwin:metal (a release platform)" == gate.platform_note("darwin", "metal")
+    assert "NOT a release platform" in gate.platform_note("linux", "none")
+
+
+# this host's OS, every device: the hook's own device reading is not what these tests are about
+HERE = gate.platform_os()
+
+LOG = textwrap.dedent("""\
+    ./test-kv-tol test.gguf
+      q8-cpu       skipped (asked kv_q8=1, got kv_q8=0)
+    kv-tol: test.gguf | 192 tokens
+      q8 cpu gate        : skipped (q8 unavailable)
+    kv-tol: ok
+    ./test-kv-tol .build\\617602834\\test-kv-lazy-h32.gguf
+    kv-tol: ok
+    RUNNER_METAL_MVG=0 ./test-mv-tol.exe test-q4k.gguf --batch 2
+    mv-tol: ok (skipped)
+    python -m pytest -q tests/test_x.py
+    3 passed, 2 skipped in 0.1s
+    SKIPPED [1] tests/test_x.py:4: no device
+    """)
+
+
+def test_a_skip_line_is_keyed_by_the_command_above_it():
+    assert gate.c_skips(LOG) == [
+        ("./test-kv-tol test.gguf", "q8-cpu skipped (asked kv_q8=1, got kv_q8=0)"),
+        ("./test-kv-tol test.gguf", "q8 cpu gate : skipped (q8 unavailable)"),
+        # the build hash and .exe normalised away, pytest's own lines left to the pytest hook
+        ("RUNNER_METAL_MVG=0 ./test-mv-tol test-q4k.gguf --batch 2", "mv-tol: ok (skipped)"),
+    ]
+
+
+def test_the_c_check_fails_an_unlisted_line_and_an_unmatched_entry():
+    entries = gate.parse(textwrap.dedent("""\
+        c | darwin | ./test-kv-tol test.gguf | q8* | design: test.gguf's heads are 16 wide
+        c | linux | *test-mv-tol* | mv-tol: ok (skipped) | platform: the fast route is Metal's
+        c | darwin | ./test-tc-tol test.gguf | * | design: an entry nothing matches
+        """))
+    problems = gate.check_c_log(LOG, entries, "darwin", "metal")
+    assert any("no allowlist entry" in p and "mv-tol: ok (skipped)" in p for p in problems), problems
+    assert any("matched no skip line" in p and "test-tc-tol" in p for p in problems), problems
+    assert not any("q8" in p for p in problems), problems   # both q8 lines are listed
+    linux = gate.check_c_log(LOG, entries, "linux", "cuda")
+    assert sum("no allowlist entry" in p for p in linux) == 2 and not any("matched no" in p for p in linux), linux
+
+
+SAMPLE = textwrap.dedent("""\
+    import pytest
+
+    def test_listed():
+        pytest.skip("listed reason")
+
+    def test_unlisted():
+        pytest.skip("nobody argued for this")
+
+    @pytest.mark.xfail(reason="known")
+    def test_xfail():
+        assert False
+
+    def test_passes():
+        pass
+    """)
+
+
+def _run(tmp_path, allowlist, gate_on=True):
+    (tmp_path / "test_sample.py").write_text(SAMPLE, encoding="utf-8")
+    (tmp_path / "allow.txt").write_text(allowlist, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RUNNER_RELEASE_GATE")}
+    env["PYTHONPATH"] = str(ROOT / "tests") + os.pathsep + env.get("PYTHONPATH", "")
+    if gate_on:
+        env["RUNNER_RELEASE_GATE"] = "1"
+        env["RUNNER_RELEASE_GATE_ALLOWLIST"] = str(tmp_path / "allow.txt")
+    return subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "release_gate_plugin", "-p", "no:cacheprovider",
+                           "test_sample.py"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+
+
+def test_the_hook_fails_an_unlisted_skip_and_keeps_a_listed_one(tmp_path):
+    p = _run(tmp_path, f"pytest | {HERE} | test_sample.py::test_listed | listed reason | design: the listed case\n"
+                       # the right test with another skip text: not covered
+                       f"pytest | {HERE} | test_sample.py::test_unlisted | another reason | design: not this skip\n")
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "1 failed" in p.stdout and "1 skipped" in p.stdout and "1 xfailed" in p.stdout, p.stdout
+    assert "release gate: skipped on" in p.stdout and "nobody argued for this" in p.stdout, p.stdout
+    assert re.search(r"release gate on \S+.*: 1 passed, 1 skipped-listed, 1 skipped-unlisted", p.stdout), p.stdout
+
+
+def test_without_the_gate_a_skip_is_a_skip(tmp_path):
+    p = _run(tmp_path, "", gate_on=False)
+    assert p.returncode == 0 and "2 skipped" in p.stdout, p.stdout + p.stderr
+
+
+def test_an_entry_that_matches_no_test_of_a_collected_file_fails(tmp_path):
+    p = _run(tmp_path, f"pytest | {HERE} | test_sample.py::test_listed | listed reason | design: the listed case\n"
+                       f"pytest | {HERE} | test_sample.py::test_unlisted | nobody argued for this | design: listed too\n"
+                       f"pytest | {HERE} | test_sample.py::test_gone | gone | design: a test that was removed\n"
+                       f"pytest | {HERE} | test_other.py::test_elsewhere | elsewhere | design: a file not collected\n")
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "matches no collected test" in p.stderr and "test_gone" in p.stderr, p.stderr
+    assert "test_elsewhere" not in p.stderr, p.stderr
+    assert not re.search(r"\b\d+ failed", p.stdout.splitlines()[-1]), p.stdout   # the two listed skips stay skips
+
+
+MODSKIP = 'import pytest\n\npytest.importorskip("no_such_module_r6152_8")\n\n\ndef test_never_runs():\n    pass\n'
+
+
+def _run_modskip(tmp_path, allowlist):
+    (tmp_path / "test_modskip.py").write_text(MODSKIP, encoding="utf-8")
+    (tmp_path / "allow.txt").write_text(allowlist, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RUNNER_RELEASE_GATE")}
+    env["PYTHONPATH"] = str(ROOT / "tests") + os.pathsep + env.get("PYTHONPATH", "")
+    env["RUNNER_RELEASE_GATE"] = "1"
+    env["RUNNER_RELEASE_GATE_ALLOWLIST"] = str(tmp_path / "allow.txt")
+    return subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "release_gate_plugin", "-p", "no:cacheprovider",
+                           "test_modskip.py"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+
+
+def test_a_module_skipped_at_collection_is_held_to_the_list(tmp_path):
+    """A whole file skipped while it is collected (importorskip, a module-level skip) never reaches a
+    test's report; it is a skip all the same, and the gate fails it unless the list names the file."""
+    p = _run_modskip(tmp_path, "")
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "release gate: test_modskip.py was skipped while it was collected" in p.stderr, p.stderr
+    assert re.search(r"release gate on \S+.*: 0 passed, 0 skipped-listed, 1 skipped-unlisted", p.stdout), p.stdout
+    p = _run_modskip(tmp_path, f"pytest | {HERE} | test_modskip.py | could not import 'no_such_module_r6152_8'* | "
+                               "design: a module the test needs\n")
+    assert p.returncode == 5, p.stdout + p.stderr   # pytest's own "no test ran", not the gate's 1
+    assert re.search(r"release gate on \S+.*: 0 passed, 1 skipped-listed, 0 skipped-unlisted", p.stdout), p.stdout
+
+
+@pytest.mark.parametrize("reason, ok", [
+    ("platform: the case is a CUDA host's; runs on linux:cuda", True),
+    ("platform: the case is a CUDA host's", False),                 # no platform named that runs it
+    ("platform: runs on darwin:metal", False),                      # the entry's own platform
+    ("platform: runs on freebsd:none", False),                      # not a release platform
+])
+def test_a_deselection_names_the_platform_that_runs_the_test(reason, ok):
+    """A test this platform deselects (-k, --deselect) is listed like a skip, with the
+    skip text `deselected`, and its reason names the release platform that does run it."""
+    line = f"pytest | darwin:metal | tests/test_x.py::test_y | deselected | {reason}\n"
+    if ok:
+        assert gate.parse(line)[0]["text"] == "deselected"
+    else:
+        with pytest.raises(gate.AllowlistError, match="deselect"):
+            gate.parse(line)
+
+
+def _run_deselect(tmp_path, allowlist):
+    (tmp_path / "test_sample.py").write_text(SAMPLE, encoding="utf-8")
+    (tmp_path / "allow.txt").write_text(allowlist, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RUNNER_RELEASE_GATE")}
+    env["PYTHONPATH"] = str(ROOT / "tests") + os.pathsep + env.get("PYTHONPATH", "")
+    env["RUNNER_RELEASE_GATE"] = "1"
+    env["RUNNER_RELEASE_GATE_ALLOWLIST"] = str(tmp_path / "allow.txt")
+    return subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "release_gate_plugin", "-p", "no:cacheprovider",
+                           "test_sample.py", "--deselect", "test_sample.py::test_passes"],
+                          cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+
+
+def test_a_deselected_test_is_held_to_the_list(tmp_path):
+    listed = (f"pytest | {HERE} | test_sample.py::test_listed | listed reason | design: the listed case\n"
+              f"pytest | {HERE} | test_sample.py::test_unlisted | nobody argued for this | design: listed too\n")
+    p = _run_deselect(tmp_path, listed)
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "release gate: test_sample.py::test_passes was deselected" in p.stderr, p.stderr
+    other = next(rp for rp in gate.RELEASE_PLATFORMS if not rp.startswith(HERE))
+    p = _run_deselect(tmp_path, listed + f"pytest | {HERE} | test_sample.py::test_passes | deselected | "
+                                          f"design: a sample; runs on {other}\n")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert re.search(r"release gate on \S+.*: 0 passed, 3 skipped-listed, 0 skipped-unlisted", p.stdout), p.stdout
+
+
+def test_the_record_holds_every_skip_the_gate_judged(tmp_path):
+    """RUNNER_RELEASE_GATE_RECORD=FILE appends one JSON line per skip the gate judged, in every pytest
+    session of a run (make's own pytest steps too), so a platform's list can be built from one run."""
+    rec = tmp_path / "record.jsonl"
+    (tmp_path / "test_sample.py").write_text(SAMPLE, encoding="utf-8")
+    (tmp_path / "test_modskip.py").write_text(MODSKIP, encoding="utf-8")
+    (tmp_path / "allow.txt").write_text(f"pytest | {HERE} | test_sample.py::test_listed | listed reason | "
+                                        "design: the listed case\n", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RUNNER_RELEASE_GATE")}
+    env["PYTHONPATH"] = str(ROOT / "tests") + os.pathsep + env.get("PYTHONPATH", "")
+    env.update(RUNNER_RELEASE_GATE="1", RUNNER_RELEASE_GATE_ALLOWLIST=str(tmp_path / "allow.txt"),
+               RUNNER_RELEASE_GATE_RECORD=str(rec))
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "release_gate_plugin", "-p", "no:cacheprovider",
+                    "test_sample.py", "test_modskip.py", "--deselect", "test_sample.py::test_passes"],
+                   cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+    got = {(r["subject"], r["text"], r["listed"]) for r in map(json.loads, rec.read_text().splitlines())}
+    assert ("test_sample.py::test_listed", "listed reason", True) in got, got
+    assert ("test_sample.py::test_unlisted", "nobody argued for this", False) in got, got
+    assert ("test_sample.py::test_passes", "deselected", False) in got, got
+    assert any(s == "test_modskip.py" and t.startswith("could not import") and not l for s, t, l in got), got
+    # the record's platform is the key `<os>:<device>`, on a release platform or not (platform_note is
+    # display text: its first word kept a comma on a host that is not one, "linux:none,", the hosted CI's)
+    assert {r["platform"] for r in map(json.loads, rec.read_text().splitlines())} == {
+        f"{gate.platform_os()}:{gate.platform_device()}"}
+
+
+def test_the_c_scan_leaves_pytest_failure_output_to_the_pytest_hook():
+    """A gated pytest step inside a C target fails with the hook's own words ("release gate: skipped
+    on ...", pytest's FAILED/E lines); the C scan read them as skip lines of the command above."""
+    log = ("./test-metal-ownership\n"
+           "FAILED tests/test_moe.py::test_partial_expert_counts_are_reported - release gate: skipped on\n"
+           "E   release gate: skipped on darwin:metal without an entry in tests/release-gate-skips.txt (x)\n"
+           "release gate: skipped on darwin:metal without an entry in tests/release-gate-skips.txt (x)\n"
+           "skip: a real skip line\n")
+    assert [line for _, line in gate.c_skips(log)] == ["skip: a real skip line"]
+
+
+def test_the_record_mode_records_and_changes_no_result(tmp_path):
+    """RUNNER_RELEASE_GATE=record is the collection pass a platform's list is built from: every skip is
+    recorded, and nothing fails for it (a gated make stops at its first failing step)."""
+    rec = tmp_path / "record.jsonl"
+    (tmp_path / "test_sample.py").write_text(SAMPLE, encoding="utf-8")
+    (tmp_path / "allow.txt").write_text("", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RUNNER_RELEASE_GATE")}
+    env["PYTHONPATH"] = str(ROOT / "tests") + os.pathsep + env.get("PYTHONPATH", "")
+    env.update(RUNNER_RELEASE_GATE="record", RUNNER_RELEASE_GATE_ALLOWLIST=str(tmp_path / "allow.txt"),
+               RUNNER_RELEASE_GATE_RECORD=str(rec))
+    p = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "release_gate_plugin", "-p", "no:cacheprovider",
+                        "test_sample.py"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+    assert p.returncode == 0 and "2 skipped" in p.stdout, p.stdout + p.stderr
+    assert len(rec.read_text().splitlines()) == 2
+
+
+@pytest.mark.parametrize("reason, ok", [
+    ("design: test.gguf's heads are 16 wide; test-q4k, test-q40 and the head-32 line run this arm", True),
+    ("design: gate 17 compares a recurrent state, and this file has none; the test-prefill-rec-* files run it", True),
+    ("design: gate 17 compares a recurrent state, and this file has none", False),   # where does it run?
+])
+def test_a_c_entry_on_every_release_platform_names_where_the_arm_runs(reason, ok):
+    """A C skip on every release platform is a design entry for one file or case; it must say which
+    file or command does run that arm (`... test-<name> ... run(s) ...`), or the arm may run nowhere."""
+    where = ", ".join(gate.RELEASE_PLATFORMS)
+    line = f"c | {where} | ./test-kv-tol test.gguf | q8 tolerance gate : skipped | {reason}\n"
+    if ok:
+        assert gate.parse(line)[0]["kind"] == "c"
+    else:
+        with pytest.raises(gate.AllowlistError, match="every release platform"):
+            gate.parse(line)
+    # on fewer platforms the reason is free
+    gate.parse(f"c | darwin:metal | ./test-kv-tol test.gguf | q8 tolerance gate : skipped | {reason}\n")
+
+
+def test_an_unreadable_runner_is_an_error_not_no_device(tmp_path, monkeypatch):
+    """R6.152.8: an explicit --runner that does not exist, cannot be run, or whose --caps cannot be read
+    is an error; "none" is only what the binary itself reports. It returned "none" for each, and a
+    relative `--runner ./runner` graded a CUDA host as linux:none: every one of its 66 skip lines was
+    then held to no entry of its own."""
+    monkeypatch.chdir(tmp_path)
+    text = tmp_path / "not-a-runner.txt"
+    text.write_text("not a program\n")
+    for runner in ("./no-such-runner", str(text), sys.executable):   # missing, not runnable, --caps fails
+        with pytest.raises(gate.RunnerUnreadable):
+            gate.platform_device(runner)
+    log = tmp_path / "gates.log"
+    log.write_text("./test-x\nskipped: something\n")
+    assert gate.main(["--c-log", str(log), "--runner", "./no-such-runner"]) == 2
+
+
+def test_a_relative_runner_is_the_file_it_names(monkeypatch):
+    """`--runner ./runner` reads that file's --caps, whatever the PATH holds: the device it reports,
+    or "none" only when it reports none."""
+    exe = ROOT / ("runner.exe" if sys.platform == "win32" else "runner")
+    if not exe.is_file():
+        pytest.skip("needs the runner binary (make runner)")
+    caps = json.loads(subprocess.run([str(exe), "--caps"], capture_output=True, timeout=60).stdout)
+    want = (caps.get("gpu") or {}).get("backend") or "none"
+    monkeypatch.chdir(ROOT)
+    assert gate.platform_device("./" + exe.name) == want
+    assert gate.platform_device(exe.name) == want
+
+
+FAILED_TAILS = [
+    # make stopped (or, under -k, went on) after a failed recipe: test-python-deps, root-pytest
+    "make: *** [test-python-deps] Error 1",
+    "make[1]: *** [Makefile:5212: test-python] Error 2",
+    "/usr/bin/make: *** [test] Error 2",
+    # ci-run.py's status line for a pytest step that failed or timed out
+    "root-pytest: 412.07s, exit 1, timeout=False",
+    "root-pytest: 2400.00s, exit -9, timeout=True",
+    # pytest's own words: a failed or errored test, the hook's usage error, a crash, an interrupted run
+    "FAILED tests/test_moe.py::test_counts - release gate: skipped on linux:cuda without an entry",
+    "ERROR tests/test_x.py - ModuleNotFoundError: No module named 'pytest_timeout'",
+    "ERROR: release gate: ./runner: no runner binary there to read the device from",
+    "INTERNALERROR> Traceback (most recent call last):",
+    "Interrupted: 1 error during collection",
+    "==== 1 failed, 3923 passed, 254 skipped in 889.60s (0:14:49) ====",
+    "2 errors in 0.31s",
+]
+
+
+@pytest.mark.parametrize("tail", FAILED_TAILS)
+def test_the_c_check_fails_a_log_that_shows_a_failed_step(tail, monkeypatch, tmp_path):
+    """R6.152.8, an independent review: test-gates-core ran to its end, every C skip line listed, and then
+    test-python failed. The checklist's `make ... | tee` returned tee's 0 and the C check, which
+    left pytest's failure lines to the pytest hook, passed too. The C check now fails a log that
+    shows a failed step."""
+    monkeypatch.setattr(gate, "platform_os", lambda: "darwin")
+    monkeypatch.setattr(gate, "platform_device", lambda runner=None: "metal")
+    allow = tmp_path / "allow.txt"
+    allow.write_text("c | darwin:metal | ./test-kv-tol test.gguf | q8 cpu gate : skipped (q8 unavailable) "
+                     "| platform: q8 is off here\n", encoding="utf-8")
+    head = "./test-kv-tol test.gguf\nq8 cpu gate : skipped (q8 unavailable)\nkv-tol: ok\n"
+    log = tmp_path / "gates.log"
+    log.write_text(head, encoding="utf-8")
+    assert gate.main(["--c-log", str(log), "--allowlist", str(allow)]) == 0     # the step that passed
+    log.write_text(head + tail + "\n", encoding="utf-8")
+    assert gate.main(["--c-log", str(log), "--allowlist", str(allow)]) == 1, tail
+    assert any(tail in p for p in gate.check_c_log(log.read_text(), gate.load(allow), "darwin", "metal"))
+
+
+@pytest.mark.parametrize("line", [
+    "make: *** [test-x] Error 1 (ignored)",               # a `-` recipe line: make goes on, by design
+    "root-pytest: 876.69s, exit 0, timeout=False",
+    "3958 passed, 254 skipped, 44 subtests passed in 889.60s (0:14:49)",
+    "check-fuzz: 0 failed, 12 ok",
+])
+def test_a_passing_step_is_not_a_failed_one(line):
+    assert gate.c_failures(line + "\n") == []
+
+
+def test_the_checklist_gate_pipelines_keep_makes_exit_status():
+    """R6.152.8, an independent review: without pipefail, `make ... | tee LOG` exits with tee's status, 0 whatever make
+    did. Every gate pipeline in the release checklist sets pipefail first, in the same block."""
+    doc = (ROOT / "docs" / "release-checklist.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```(?:sh|bash)?\n(.*?)```", doc, re.S)
+    gated = [b for b in blocks if re.search(r"RUNNER_RELEASE_GATE=1 make\b.*\| *tee\b", b)]
+    assert len(gated) == 2, gated     # the macOS step and the CUDA step
+    for b in gated:
+        tee = re.search(r"RUNNER_RELEASE_GATE=1 make\b.*\| *tee\b", b).start()
+        assert "set -o pipefail" in b[:tee], b
+
+
+@pytest.mark.parametrize("platform", ["msys", "cygwin", "freebsd14", "aix"])
+def test_an_unknown_os_is_an_error_not_linux(platform, monkeypatch, tmp_path):
+    """R6.152.8, an independent review: MSYS2's /usr/bin/python3 reports sys.platform "msys" on a Windows host, and
+    platform_os() read every platform it did not know as linux: a Windows host was then judged by
+    linux:cuda's entries. An OS the gate does not know is an error."""
+    monkeypatch.setattr(sys, "platform", platform)
+    with pytest.raises(gate.PlatformUnknown, match=platform):
+        gate.platform_os()
+    log = tmp_path / "gates.log"
+    log.write_text("./test-x\nkv-tol: ok\n")
+    assert gate.main(["--c-log", str(log)]) == 2
+
+
+@pytest.mark.parametrize("platform, want", [("linux", "linux"), ("darwin", "darwin"), ("win32", "win32")])
+def test_the_known_oses(platform, want, monkeypatch):
+    monkeypatch.setattr(sys, "platform", platform)
+    assert gate.platform_os() == want
+
+
+def test_the_plugin_ends_the_run_on_an_unknown_os(monkeypatch):
+    sys.path.insert(0, str(ROOT / "tests"))
+    import release_gate_plugin as plugin
+    monkeypatch.setenv("RUNNER_RELEASE_GATE", "1")
+    monkeypatch.setattr(sys, "platform", "msys")
+    monkeypatch.setattr(plugin, "_STATE", dict(plugin._STATE))
+    with pytest.raises(pytest.UsageError, match=r"^release gate: .*msys"):
+        plugin.pytest_configure(None)
+
+
+def test_the_plugin_ends_the_run_when_there_is_no_runner_to_read(tmp_path, monkeypatch):
+    """The pytest hook's other caller of platform_device: with no runner binary it raised inside the
+    hook. It ends the session with the reason (pytest.UsageError, no traceback), never judging the run
+    by the "none" platform's entries as it used to."""
+    sys.path.insert(0, str(ROOT / "tests"))
+    import release_gate_plugin as plugin
+    monkeypatch.setenv("RUNNER_RELEASE_GATE", "1")
+    monkeypatch.setattr(plugin.gate, "ROOT", tmp_path)          # a tree with no runner binary
+    monkeypatch.setattr(plugin, "_STATE", dict(plugin._STATE))
+    with pytest.raises(pytest.UsageError, match=r"^release gate: .*no runner binary there to read the device from"):
+        plugin.pytest_configure(None)

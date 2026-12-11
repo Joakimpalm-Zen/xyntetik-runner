@@ -14,7 +14,9 @@
 
 static int read_all(void *p, size_t n) { return fread(p, 1, n, stdin) == n; }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);

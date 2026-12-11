@@ -447,9 +447,11 @@ static bool bind_hc_block(model_t *m, gguf_file *g, layer_t *l, int i) {
               !check_shape(w[2], m->qwen4_index_dim, 1, w[2]->name, i) ||
               !check_shape(w[3], m->qwen4_index_dim, 1, w[3]->name, i))))
             return false;
-        // the indexer runs on the trunk of a text export (qsa_select); its
-        // norms are read whole per row, so they are kept as F32
-        if (m->qwen4_text_export && m->qwen4_index_dim && i < m->n_layer) {
+        // the indexer runs on a text export's trunk (qsa_select) and on its
+        // MTP head's block (R22.15: the publisher's configuration makes every
+        // MTP layer indexed_attention, with the trunk's one budget and ratio);
+        // its norms are read whole per row, so they are kept as F32
+        if (m->qwen4_text_export && m->qwen4_index_dim) {
             l->idx_wq = w[0];
             l->idx_wk = w[1];
             l->idx_qnorm = tensor_to_f32(w[2], m->qwen4_index_dim, &ok);
@@ -1393,6 +1395,198 @@ gpu_act_cost model_gpu_act_cost(uint64_t n_embd, uint64_t xdim, uint64_t q_dim,
     // the score sub-tile (cuda.c ATT_COLS) and one logits row
     c.fixed = 4ull * (64ull * n_head * n_ctx + n_vocab);
     return c;
+}
+
+// R3.82.6: the buffers one CUDA instance allocates, in cuda.c's order (see
+// model.h). Every size is the expression the allocator used before the table
+// existed, so the ordered list (name and bytes) is unchanged by construction
+// of the same arithmetic; the fixtures behind each condition are named in the
+// change that made it.
+static const char *const MGB_NAMES[MGB_COUNT] = {
+    "kc", "vc", "kvg_tab", "kvg_dev", "kvg_pos",
+    "ple", "ple_g", "x", "xb", "xb2",
+    "mtp_h", "mtp_pending", "mtp_cat", "mtp_hid", "mtp_en", "mtp_hn", "mtp_rows",
+    "snap_state", "snap_hist",
+    "x_hc", "hc_xn", "hc_gate", "hc_lo", "hc_inject", "splitk",
+    "q", "kt", "vt", "mla_buf", "hb", "hb2", "q8x_q", "q8x_d",
+    "shexp_in", "shexp_g", "shexp_u", "shexp_o", "shexp_gate",
+    "att", "vcol_pos", "vcol_kcp", "vcol_vcp", "attn_part", "logits", "xsc",
+    "xh", "i8_xq", "i8_xd", "i8_xs", "pos_dev",
+    "q35_mix", "q35_cv", "q35_z", "q35_beta", "q35_alpha", "q35_gate",
+    "q35_hist", "q35_state", "q35_hist_prev", "q35_state_prev",
+    "mamba_proj", "mamba_xBC", "mamba_y", "mamba_conv", "mamba_state", "mamba_conv_prev",
+    "moe_logits", "moe_eout", "moe_sel", "moe_selw", "moe_hb", "moe_hb2",
+    "moe_gath", "moe_dout", "moe_gidx", "moe_gw", "moe_hot_sel",
+    "replay_tab", "replay_cnt", "moe_gpos", "moe_gsel", "moe_slots",
+    "moe_lq", "moe_lsc", "moe_lflag", "moe_lsel0", "g_scr",
+    "batch_logits", "batch_pos", "batch_kcp", "batch_vcp",
+};
+
+const char *model_gpu_buf_name(model_gpu_buf id) {
+    return (unsigned)id < MGB_COUNT ? MGB_NAMES[id] : "?";
+}
+
+int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out) {
+    int n = 0;
+#define ROW(ID, BYTES) do { out[n].id = (ID); out[n].bytes = (uint64_t)(BYTES); n++; } while (0)
+    const uint64_t F = sizeof(float), I = sizeof(int), W = S->win;
+    // the KV cache (cuda_alloc_kv): a hybrid whose device layers all hold
+    // state owns no rows, and cuMemAlloc refuses 0, so 256 bytes stand in
+    ROW(MGB_KC, S->k_bytes ? S->k_bytes : 256);
+    if (!S->v_shared) ROW(MGB_VC, S->v_bytes ? S->v_bytes : 256);
+    if (S->kvg) {   // kv_gather_init: the table and kvg_rows rows of staging
+        const uint64_t st = S->kvg_row * S->kvg_rows;
+        ROW(MGB_KVG_TAB, S->kvg_entry * S->kvg_layers);
+        ROW(MGB_KVG_DEV, st ? st : 1);
+        ROW(MGB_KVG_POS, I * S->kvg_rows);
+    }
+    // the activations (cuda_alloc_activations)
+    if (S->n_embd_ple > 0) {
+        ROW(MGB_PLE,   F * W * (S->n_layer * S->n_embd_ple));
+        ROW(MGB_PLE_G, F * W * S->n_embd_ple);
+    }
+    ROW(MGB_X,   F * W * S->n_embd);
+    ROW(MGB_XB,  F * W * S->xdim);
+    ROW(MGB_XB2, F * W * S->xdim);
+    if (S->mtp) {
+        const uint64_t hcd = S->mtp_hcd;
+        ROW(MGB_MTP_H,       F * S->n_batch * hcd);
+        ROW(MGB_MTP_PENDING, F * hcd);
+        ROW(MGB_MTP_CAT,     F * W * hcd * 2);
+        ROW(MGB_MTP_HID,     F * hcd);
+        ROW(MGB_MTP_EN,      F * W * S->n_embd);
+        ROW(MGB_MTP_HN,      F * W * hcd);
+        ROW(MGB_MTP_ROWS,    F * S->n_batch * hcd);
+        if (S->mtp_snap) {
+            ROW(MGB_SNAP_STATE, F * S->q35_state * S->snap_rows);
+            ROW(MGB_SNAP_HIST,  F * (S->q35_hist ? S->q35_hist : 1) * S->snap_rows);
+        }
+    }
+    if (S->hyper_conn) {
+        const uint64_t hcd = S->hc_count * S->n_embd;
+        ROW(MGB_X_HC,      F * W * hcd);
+        ROW(MGB_HC_XN,     F * W * hcd);
+        ROW(MGB_HC_GATE,   F * W * hcd);
+        ROW(MGB_HC_LO,     F * W * S->hc_low_rank);
+        ROW(MGB_HC_INJECT, F * W * S->hc_count);
+        ROW(MGB_SPLITK,    F * S->splitk_partials);
+    }
+    ROW(MGB_Q,  F * W * S->q_dim);
+    ROW(MGB_KT, F * W * S->kv_dim);
+    ROW(MGB_VT, F * W * S->kv_dim);
+    if (S->mla) ROW(MGB_MLA_BUF, F * W * S->mla_cols);
+    // hb/hb2 also hold gemma-4 MoE's fused gate_up for one token
+    uint64_t hb = W * S->n_ff;
+    if (S->moe_gemma && 2 * S->n_ff_exp > hb) hb = 2 * S->n_ff_exp;
+    ROW(MGB_HB,  F * hb);
+    ROW(MGB_HB2, F * hb);
+    if (S->q8x) {
+        ROW(MGB_Q8X_Q, S->mvb * S->q8x_cap);
+        ROW(MGB_Q8X_D, F * S->mvb * (S->q8x_cap / 32 + 1));
+    }
+    if (S->shexp) {
+        ROW(MGB_SHEXP_IN,   F * W * S->xdim);
+        ROW(MGB_SHEXP_G,    F * W * S->n_ff_shexp);
+        ROW(MGB_SHEXP_U,    F * W * S->n_ff_shexp);
+        ROW(MGB_SHEXP_O,    F * W * S->n_embd);
+        ROW(MGB_SHEXP_GATE, F * W);
+    }
+    ROW(MGB_ATT,       F * S->att_cols * S->n_head * S->n_ctx);
+    ROW(MGB_VCOL_POS,  I * S->mvb);
+    ROW(MGB_VCOL_KCP,  sizeof(uint64_t) * S->mvb);
+    ROW(MGB_VCOL_VCP,  sizeof(uint64_t) * S->mvb);
+    ROW(MGB_ATTN_PART, F * S->mvb * S->n_head * S->attn_splits * (S->max_hd + 2));
+    ROW(MGB_LOGITS,    F * S->logit_rows * S->n_vocab);
+    ROW(MGB_XSC,       F * (W > S->tc_n ? W : S->tc_n));
+    if (S->tc2) {
+        ROW(MGB_XH, 2 * W * S->xh_cap);
+        if (S->i8) {
+            const uint64_t nb = W * (S->xh_cap / 32);
+            ROW(MGB_I8_XQ, W * S->xh_cap);
+            ROW(MGB_I8_XD, F * nb);
+            ROW(MGB_I8_XS, F * nb);
+        }
+    }
+    ROW(MGB_POS_DEV, I * ((W + S->att_cols - 1) / S->att_cols));
+    // the recurrent state and scratch (cuda_alloc_recurrent)
+    if (S->qwen35) {
+        const uint64_t hist = S->q35_hist ? S->q35_hist : 1;
+        ROW(MGB_Q35_MIX,        F * W * S->q35_mixdim);
+        ROW(MGB_Q35_CV,         F * W * S->q35_convdim);
+        ROW(MGB_Q35_Z,          F * W * S->ssm_inner);
+        ROW(MGB_Q35_BETA,       F * W * S->ssm_v_heads);
+        ROW(MGB_Q35_ALPHA,      F * W * S->ssm_v_heads);
+        ROW(MGB_Q35_GATE,       F * W * S->q_dim);
+        ROW(MGB_Q35_HIST,       F * hist);
+        ROW(MGB_Q35_STATE,      F * S->q35_state);
+        ROW(MGB_Q35_HIST_PREV,  F * hist);
+        ROW(MGB_Q35_STATE_PREV, F * S->q35_state);
+    }
+    if (S->mamba) {
+        const uint64_t conv = S->mamba_conv ? S->mamba_conv : 1;
+        ROW(MGB_MAMBA_PROJ,      F * W * S->mamba_dip);
+        ROW(MGB_MAMBA_XBC,       F * W * S->mamba_cd);
+        ROW(MGB_MAMBA_Y,         F * W * S->ssm_inner);
+        ROW(MGB_MAMBA_CONV,      F * conv);
+        ROW(MGB_MAMBA_STATE,     2 * F * S->mamba_state);
+        ROW(MGB_MAMBA_CONV_PREV, F * conv);
+    }
+    if (S->attn_gate) ROW(MGB_Q35_GATE, F * W * S->q_dim);
+    // sparse MoE (cuda_alloc_moe): both the fused indirect path and the eager
+    // fallback's, then the routes this instance takes
+    if (S->n_expert > 0) {
+        const uint64_t used = S->moe_used, rows = used > W ? used : W;
+        uint64_t gw = S->n_ff_exp * (S->moe_gemma ? 2 : 1);
+        if (gw < 1) gw = 1;
+        ROW(MGB_MOE_LOGITS, F * W * S->n_expert);
+        ROW(MGB_MOE_EOUT,   F * rows * S->n_embd);
+        ROW(MGB_MOE_SEL,    I * W * used);
+        ROW(MGB_MOE_SELW,   F * W * used);
+        ROW(MGB_MOE_HB,     F * rows * gw);
+        ROW(MGB_MOE_HB2,    F * rows * gw);
+        ROW(MGB_MOE_GATH,   F * W * S->n_embd);
+        ROW(MGB_MOE_DOUT,   F * W * S->n_embd);
+        ROW(MGB_MOE_GIDX,   I * W * used);
+        ROW(MGB_MOE_GW,     F * W * used);
+        if (S->moe_hot) ROW(MGB_MOE_HOT_SEL, I * W * used);
+        if (S->replay) {
+            ROW(MGB_REPLAY_TAB, I * (S->replay_cells ? S->replay_cells : 1));
+            ROW(MGB_REPLAY_CNT, sizeof(unsigned) * 3);
+        }
+        if (S->twin) {
+            ROW(MGB_MOE_GPOS,  I * W * used);
+            ROW(MGB_MOE_GSEL,  I * W * used);
+            ROW(MGB_MOE_SLOTS, F * W * used * S->n_embd);
+        }
+        if (S->limb) {
+            const uint64_t lin = S->n_embd > S->n_ff_exp ? S->n_embd : S->n_ff_exp;
+            const uint64_t lcols = W > used ? W : used;
+            ROW(MGB_MOE_LQ,    lcols * lin * 3);
+            ROW(MGB_MOE_LSC,   F * lcols * (lin / 32));
+            ROW(MGB_MOE_LFLAG, I * lcols);
+            ROW(MGB_MOE_LSEL0, I * lcols);
+        }
+    }
+    // gemma-4 MoE's dual-branch scratch, five window columns of n_embd
+    if (S->moe_gemma) ROW(MGB_G_SCR, F * 5 * W * S->n_embd);
+#undef ROW
+    return n;
+}
+
+uint64_t model_gpu_inst_bytes(const model_gpu_inst_shape *S) {
+    model_gpu_row r[MGB_COUNT];
+    const int n = model_gpu_inst_rows(S, r);
+    uint64_t sum = 0;
+    for (int i = 0; i < n; i++) sum += r[i].bytes;
+    return sum;
+}
+
+int model_gpu_batch_rows(uint64_t mvb, uint64_t n_vocab, model_gpu_row *out) {
+    out[0] = (model_gpu_row){ MGB_BATCH_LOGITS, sizeof(float) * mvb * n_vocab };
+    out[1] = (model_gpu_row){ MGB_BATCH_POS,    sizeof(int) * mvb };
+    out[2] = (model_gpu_row){ MGB_BATCH_KCP,    sizeof(uint64_t) * mvb };
+    out[3] = (model_gpu_row){ MGB_BATCH_VCP,    sizeof(uint64_t) * mvb };
+    return 4;
 }
 
 int model_gpu_window(uint64_t spare, uint64_t per_col, int instances,
@@ -2804,7 +2998,7 @@ static const size_t MODEL_RUNTIME_OWNED[] = {
     offsetof(model_t, moe_probe_hist), offsetof(model_t, qsa_slot),
     offsetof(model_t, qsa_kraw), offsetof(model_t, qsa_kgrp), offsetof(model_t, qsa_q),
     offsetof(model_t, qsa_k), offsetof(model_t, qsa_score), offsetof(model_t, qsa_gap),
-    offsetof(model_t, qsa_keep), offsetof(model_t, qsa_masked),
+    offsetof(model_t, qsa_keep), offsetof(model_t, qsa_masked), offsetof(model_t, qsa_head_keep0),
 };
 
 // Frees each row's pointer in `base` and clears it. The rows are fields of
@@ -6732,21 +6926,64 @@ bool model_kv_trade_note(int gpu_layers, int n_layer, uint64_t kv_dev,
     return kv_dev * 4 > weights;
 }
 
-uint64_t model_gpu_budget(uint64_t driver_free, uint64_t driver_total,
-                          bool os_known, uint64_t os_budget, uint64_t os_usage,
-                          int reserve_pct, uint64_t *headroom) {
+static bool parse_u64_dec(const char *s, const char *end, uint64_t *out) {
+    if (!s || s >= end) return false;
+    uint64_t v = 0;
+    for (const char *p = s; p < end; p++) {
+        if (*p < '0' || *p > '9') return false;
+        uint64_t d = (uint64_t)(*p - '0');
+        if (v > (UINT64_MAX - d) / 10) return false;
+        v = v * 10 + d;
+    }
+    *out = v;
+    return true;
+}
+
+bool model_parse_os_budget_seam(const char *s, uint64_t *budget,
+                                uint64_t *usage) {
+    if (!s || !*s) return false;
+    const char *comma = strchr(s, ',');
+    uint64_t b = 0, u = 0;
+    if (!comma) {
+        if (!parse_u64_dec(s, s + strlen(s), &b)) return false;
+    } else {
+        if (!parse_u64_dec(s, comma, &b)) return false;
+        const char *u_start = comma + 1;
+        if (!parse_u64_dec(u_start, u_start + strlen(u_start), &u)) return false;
+    }
+    if (budget) *budget = b;
+    if (usage) *usage = u;
+    return true;
+}
+
+uint64_t model_gpu_budget_plan(uint64_t driver_free, uint64_t driver_total,
+                               bool os_known, uint64_t os_budget, uint64_t os_usage,
+                               int reserve_pct, uint64_t already_held,
+                               model_gpu_budget_info *out) {
     uint64_t budget = driver_free;
+    uint64_t os_avail = 0;
+    bool os_bound = false;
     // The OS budget is what this process may keep resident before the OS
     // pages it (WDDM's QueryVideoMemoryInfo Budget); what it already holds
     // is counted against it. The driver's free view knows nothing of that
     // and over-promises on a card shared with the desktop.
     if (os_known) {
-        uint64_t os_avail = os_budget > os_usage ? os_budget - os_usage : 0;
-        if (os_avail < budget) budget = os_avail;
+        os_avail = os_budget > os_usage ? os_budget - os_usage : 0;
+        if (os_avail < budget) {
+            budget = os_avail;
+            os_bound = true;
+        }
     }
+    uint64_t rsv_cap = 0;
+    bool reserve_bound = false;
     if (reserve_pct > 0) {
-        uint64_t cap = driver_total / 100 * (uint64_t)reserve_pct;
-        if (cap < budget) budget = cap;
+        rsv_cap = driver_total / 100 * (uint64_t)reserve_pct;
+        uint64_t rsv_avail = rsv_cap > already_held ? rsv_cap - already_held : 0;
+        if (rsv_avail < budget) {
+            budget = rsv_avail;
+            os_bound = false;
+            reserve_bound = true;
+        }
     }
     // A thirty-second of the budget, 512 MiB at least. It was a sixteenth
     // while the placement plan undercounted the device: on a 24 GB MIG slice
@@ -6758,8 +6995,32 @@ uint64_t model_gpu_budget(uint64_t driver_free, uint64_t driver_total,
     // margin: a pinned --cpu-moe 30 on Qwen3.8-Flash-Next lost its full split.
     uint64_t hr = budget / 32;
     if (hr < (512ull << 20)) hr = 512ull << 20;
-    if (headroom) *headroom = hr;
+    if (out) {
+        *out = (model_gpu_budget_info){
+            .budget = budget,
+            .headroom = hr,
+            .driver_free = driver_free,
+            .driver_total = driver_total,
+            .os_budget = os_known ? os_budget : 0,
+            .os_usage = os_known ? os_usage : 0,
+            .os_avail = os_avail,
+            .reserve_cap = rsv_cap,
+            .os_known = os_known,
+            .os_bound = os_bound,
+            .reserve_bound = reserve_bound,
+        };
+    }
     return budget;
+}
+
+uint64_t model_gpu_budget(uint64_t driver_free, uint64_t driver_total,
+                          bool os_known, uint64_t os_budget, uint64_t os_usage,
+                          int reserve_pct, uint64_t *headroom) {
+    model_gpu_budget_info bi;
+    model_gpu_budget_plan(driver_free, driver_total, os_known, os_budget,
+                          os_usage, reserve_pct, 0, &bi);
+    if (headroom) *headroom = bi.headroom;
+    return bi.budget;
 }
 
 // The leading-layer fit every GPU backend makes, and the header estimate
@@ -7174,12 +7435,12 @@ static bool runtime_context(model_t *m, const model_params *p) {
                                         MODEL_AUTOFIT_HEAD, kv_per_tok, n_seq);
         }
         if (p->reserve_vram_pct > 0 && p->gpu_mode == GPU_AUTO) {
-            size_t vfree = 0, vtotal = 0;
-            if (gpu_mem_info(&vfree, &vtotal)) {
-                // device budget covers one weights copy plus every slot's KV
-                size_t budget = vtotal / 100 * p->reserve_vram_pct;
+            model_gpu_budget_info bi;
+            if (gpu_device_budget(p->reserve_vram_pct, 0, true, &bi)) {
+                // device budget covers one weights copy plus every slot's KV,
+                // bounded by driver free, the OS video-memory budget, and --reserve vram=P
                 long long fit = model_autofit_tokens(
-                    budget, model_cuda_weight_estimate(m, p),
+                    (size_t)bi.budget, model_cuda_weight_estimate(m, p),
                     MODEL_AUTOFIT_HEAD, kv_per_tok, n_seq);
                 if (best < 0 || fit < best) best = fit;
             }
@@ -7469,9 +7730,10 @@ static bool runtime_buffers(model_t *m, int n_ctx, int B, int q_dim, int kv_dim,
         // groups than the budget (below that every row attends every position
         // and the selection is the whole causal span)
         int ns = 0;
-        m->qsa_slot = malloc(sizeof(int) * (size_t)m->n_layer);
+        // the trunk's layers, then the MTP head's block at n_layer when it is bound (R22.15)
+        m->qsa_slot = malloc(sizeof(int) * (size_t)(m->n_layer + 1));
         if (!m->qsa_slot) return false;
-        for (int l = 0; l < m->n_layer; l++) m->qsa_slot[l] = m->layers[l].idx_wq ? ns++ : -1;
+        for (int l = 0; l <= m->n_layer; l++) m->qsa_slot[l] = m->layers[l].idx_wq ? ns++ : -1;
         size_t D = (size_t)m->qwen4_index_dim, H = (size_t)m->qwen4_index_heads;
         m->qsa_n_slots = ns;
         m->qsa_groups  = n_ctx / m->qsa_ratio + 1;
@@ -7487,6 +7749,8 @@ static bool runtime_buffers(model_t *m, int n_ctx, int B, int q_dim, int kv_dim,
         if (!ns || !m->qsa_kraw || !m->qsa_kgrp || !m->qsa_q || !m->qsa_k || !m->qsa_score ||
             !m->qsa_gap || !m->qsa_keep || !m->qsa_masked)
             return false;
+        m->qsa_head_from0 = m->qsa_head_from = -1;
+        if (m->qsa_slot[m->n_layer] >= 0 && !(m->qsa_head_keep0 = calloc(G, 1))) return false;
     }
     m->xb     = malloc(sizeof(float) * (size_t)B * xdim);
     m->xb2    = malloc(sizeof(float) * (size_t)B * xdim);
@@ -17726,6 +17990,42 @@ static void qsa_select_rows(void *ctx, int b0, int b1) {
     }
 }
 
+// R22.15: RUNNER_MTP_QSA_REUSE=1, the measured alternative to the default for the head's draft steps
+static bool qsa_head_reuse_on(void) {
+    static _Atomic int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RUNNER_MTP_QSA_REUSE");
+        on = v && !strcmp(v, "1");
+    }
+    return on > 0;
+}
+
+// The MTP head's block (R22.15), after its rows have selected. By default every
+// row keeps its own selection: a draft step is one forward of an indexed layer,
+// the only rule the publisher's code states (its configuration makes the MTP
+// layer indexed_attention; it ships no MTP forward). Under the reuse switch, a
+// true row (the drain's, whose pair is known) leaves its last row's selection
+// as step 0's, and a draft step's row attends that instead: step 0's kept
+// groups, and every position from step 0's own incomplete group on.
+NUM_STAGE void qsa_head_rows(model_t *m, const fwd_layer *c) {
+    if (!qsa_head_reuse_on() || !m->qsa_head_keep0) return;
+    const int R = m->qsa_ratio, G = m->qsa_groups, n = c->n;
+    if (!m->mtp_stepping) {
+        const int b = n - 1, p = c->pos + b, cg = (p + 1) / R;
+        m->qsa_head_masked0 = m->qsa_masked[b];
+        m->qsa_head_from0 = cg * R;
+        memcpy(m->qsa_head_keep0, m->qsa_keep + (size_t)b * (size_t)G, (size_t)cg);
+        memset(m->qsa_head_keep0 + cg, 0, (size_t)(G - cg));
+        return;
+    }
+    if (m->qsa_head_from0 < 0) return;   // no true row since the last reset: the rows keep their own
+    for (int b = 0; b < n; b++) {
+        m->qsa_masked[b] = m->qsa_head_masked0;
+        memcpy(m->qsa_keep + (size_t)b * (size_t)G, m->qsa_head_keep0, (size_t)G);
+    }
+    m->qsa_head_from = m->qsa_head_from0;
+}
+
 // The indexer on a layer that carries one, after attn_rope_store and before
 // attn_rows: the rows' index queries and raw keys, the keys of the groups this
 // batch completes, then every row's selection (attn_row_job reads it). The
@@ -17769,8 +18069,11 @@ NUM_STAGE void attn_qsa(model_t *m, const fwd_layer *c) {
         }
         qsa_job qj = { m, c, slot };
         tpool_run(m->tp, qsa_select_rows, &qj, n);
+        if (l == m->n_layer) qsa_head_rows(m, c);
     }
-    const bool replay = live && qsa_replay_on();
+    // the replay pins the trunk's layers to a reference's traces; the publisher ships no MTP forward, so there is
+    // no reference for the head's block, and its selection is always its own (R22.15)
+    const bool replay = live && l < m->n_layer && qsa_replay_on();
     if (!replay && !trace) return;
     int32_t *ids = malloc(sizeof(int32_t) * (size_t)gb);
     if (!ids) { fprintf(stderr, "error: out of memory in the QSA trace\n"); exit(1); }
@@ -17898,6 +18201,7 @@ static attn_job attn_row_job(model_t *m, const fwd_layer *c, int b) {
         aj.gkeep  = m->qsa_keep + (size_t)b * (size_t)m->qsa_groups;
         aj.gratio = m->qsa_ratio;
         aj.gfull  = (p + 1) / m->qsa_ratio * m->qsa_ratio;
+        if (c->l == m->n_layer && m->qsa_head_from >= 0) aj.gfull = m->qsa_head_from;   // R22.15, the reuse
     }
     return aj;
 }
@@ -19200,6 +19504,7 @@ void model_mtp_reset(model_t *m, int pos) {
     m->mtp_qn = 0;
     m->mtp_pos = pos;
     m->mtp_logits_pos = -1;
+    m->qsa_head_from0 = -1;   // R22.15: step 0's selection went with the rows it came from
     // pos == 0: the first pair has no earlier position; its h is zero, as in
     // the reference driver. pos > 0 (a rewind onto a kept prefix): the
     // residual that produced position pos-1 went away with the forward that
@@ -19368,7 +19673,11 @@ static float *mtp_step_run(model_t *m, const float *h, int32_t tok, int pos) {
         mtp_dump(m, m->mtp_logits, pos + 1, "step");
         return m->mtp_logits;
     }
-    if (!mtp_run(m, h, 0, &tok, 1, pos, true)) return NULL;
+    m->mtp_stepping = true;   // the head's selection under RUNNER_MTP_QSA_REUSE (qsa_head_rows)
+    bool ran = mtp_run(m, h, 0, &tok, 1, pos, true);
+    m->mtp_stepping = false;
+    m->qsa_head_from = -1;
+    if (!ran) return NULL;
     mtp_dump(m, m->mtp_logits, pos + 1, "step");
     return m->mtp_logits;
 }
@@ -19417,13 +19726,17 @@ struct model_batch {
     int       n;
     gpu_batch *gb;      // NULL = decode sequentially
     float    *hold;     // [n][n_vocab]: rows of every microbatch but the last
+    char      decline_why[256];
+    unsigned long long last_batched_steps;
+    unsigned long long last_batched_seqs;
+    unsigned long long last_solo_steps;
 };
 
 int model_batch_max(void) {
     return MODEL_BATCH_MAX;
 }
 
-model_batch *model_batch_create(model_t **seqs, int n) {
+static model_batch *model_batch_alloc(model_t **seqs, int n) {
     if (n < 1) return NULL;
     model_batch *b = calloc(1, sizeof(model_batch));
     if (!b) return NULL;
@@ -19431,18 +19744,65 @@ model_batch *model_batch_create(model_t **seqs, int n) {
     if (!b->seqs) { free(b); return NULL; }
     memcpy(b->seqs, seqs, sizeof(model_t *) * (size_t)n);
     b->n = n;
-    // A NULL here is not a failure: it means this build, backend or model has
+    return b;
+}
+
+model_batch *model_batch_create_declined(model_t **seqs, int n, const char *why) {
+    model_batch *b = model_batch_alloc(seqs, n);
+    if (!b) return NULL;
+    snprintf(b->decline_why, sizeof(b->decline_why), "%s",
+             (why && why[0]) ? why : "microbatch declined");
+    return b;
+}
+
+model_batch *model_batch_create(model_t **seqs, int n) {
+    model_batch *b = model_batch_alloc(seqs, n);
+    if (!b) return NULL;
+    // A NULL gb is not a failure: it means this build, backend or model has
     // no microbatch, and every decode falls through to the sequential path.
+    // Inkling 2 owns its own engine (leaving m->gpu NULL even on CUDA), so
+    // name it before asking the generic GPU backend.
+    if (seqs[0] && seqs[0]->ink2) {
+        snprintf(b->decline_why, sizeof(b->decline_why),
+                 "Inkling 2 runs one stream at a time (no decode microbatch)");
+        return b;
+    }
     // R4.40: two LongRoPE sequences can be on different factor sets. A
     // backend whose microbatch rotates every column from one table decodes
     // such a model's sequences one by one, the same bits; CUDA's rotates each
     // column with its own set's table (R4.40.3, gpu_batch_rope_sets_ok).
-    b->gb = seqs[0]->rope_long_from > 0 && !gpu_batch_rope_sets_ok() ? NULL : gpu_batch_create(seqs, n);
+    if (seqs[0] && seqs[0]->rope_long_from > 0 && !gpu_batch_rope_sets_ok()) {
+        snprintf(b->decline_why, sizeof(b->decline_why),
+                 "LongRoPE dual factor sets not supported in this backend's microbatch");
+        return b;
+    }
+    b->gb = gpu_batch_create(seqs, n, b->decline_why, sizeof(b->decline_why));
+    if (!b->gb && !b->decline_why[0])
+        snprintf(b->decline_why, sizeof(b->decline_why), "backend declined microbatch");
     return b;
 }
 
 bool model_batch_engaged(const model_batch *b) {
-    return b && b->gb;
+    return b && b->gb && !gpu_batch_is_orphaned(b->gb);
+}
+
+const char *model_batch_decline_reason(const model_batch *b) {
+    if (!b) return "no batch context";
+    if (b->gb) {
+        if (gpu_batch_is_orphaned(b->gb))
+            return "device batch orphaned after runtime GPU failure";
+        return "";
+    }
+    return b->decline_why[0] ? b->decline_why : "microbatch declined";
+}
+
+void model_batch_last_counts(const model_batch *b,
+                             unsigned long long *batched_steps,
+                             unsigned long long *batched_seqs,
+                             unsigned long long *solo_steps) {
+    if (batched_steps) *batched_steps = b ? b->last_batched_steps : 0;
+    if (batched_seqs)  *batched_seqs  = b ? b->last_batched_seqs  : 0;
+    if (solo_steps)    *solo_steps    = b ? b->last_solo_steps    : 0;
 }
 
 void model_batch_free(model_batch *b) {
@@ -19456,6 +19816,9 @@ void model_batch_free(model_batch *b) {
 bool model_batch_decode(model_batch *b, const int *idx, const int32_t *tok,
                         const int *pos, int n, float **out) {
     if (!b || n < 1) return false;
+    b->last_batched_steps = 0;
+    b->last_batched_seqs  = 0;
+    b->last_solo_steps    = 0;
     for (int i = 0; i < n; i++)
         if (idx[i] < 0 || idx[i] >= b->n) return false;
 
@@ -19547,6 +19910,14 @@ bool model_batch_decode(model_batch *b, const int *idx, const int32_t *tok,
                     out[i] = dst;
                 }
             }
+            if (take >= 2) {
+                b->last_batched_steps += 1;
+                b->last_batched_seqs  += (unsigned long long)take;
+            } else {
+                // Single-sequence shortcut (e.g. CUDA gpu_forward_batch at n=1)
+                // did not run a multi-sequence microbatch.
+                b->last_solo_steps += 1;
+            }
         }
         if (!ok) {
             // Sequential fallback. Also the recovery path: a backend that
@@ -19558,6 +19929,12 @@ bool model_batch_decode(model_batch *b, const int *idx, const int32_t *tok,
             // the whole step there ended every co-batched request with it.
             for (int i = done; i < done + take; i++)
                 out[i] = model_forward(b->seqs[idx[i]], tok[i], pos[i]);
+            // R3.82.1 (#965 third look): if the lead lost its backend inside
+            // the solo fallback loop (e.g. a 1-member round on the last token
+            // of the last request), release the batch's device side and upload
+            // reference now rather than holding them until the next decode.
+            gpu_batch_release_orphaned(b->gb);
+            b->last_solo_steps += (unsigned long long)take;
         }
         done += take;
     }

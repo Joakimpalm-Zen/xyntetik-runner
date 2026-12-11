@@ -1652,7 +1652,9 @@ static void test_muse_response_format_both_surfaces(void) {
     ta_tmpl = TMPL_HARMONY;
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     test_inkling_protocol_surface_limits();
     test_history_serialization_contract();
     test_declaration_rendering_contract();

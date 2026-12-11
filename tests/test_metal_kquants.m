@@ -380,7 +380,9 @@ done:
     free(weights); free(x); free(decoded);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     @autoreleasepool {
         f16_init();
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();

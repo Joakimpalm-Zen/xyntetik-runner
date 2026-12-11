@@ -44,7 +44,9 @@ static const char *kat_path(void) {
     return (env && *env) ? env : "tests/fixtures/quant-golden/ggml-b12642-dequant-kat.bin";
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     f16_init();
 
     const char *path = kat_path();

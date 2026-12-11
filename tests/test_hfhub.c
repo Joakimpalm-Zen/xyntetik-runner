@@ -12,7 +12,9 @@ static int pick(const char *const *names, int n, const char *tag, char *err, siz
     return hf_select_file(names, n, tag, err, cap);
 }
 
+#include "test_stdout.h"
 int main(void) {
+    test_stdout_by_line();
     char err[512];
 
     // one GGUF, no tag: that one, and the card's README is not a candidate

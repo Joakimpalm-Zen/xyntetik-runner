@@ -76,7 +76,9 @@ static void report(const char *tag, const tally *t) {
            t->first[0] ? "; first: " : "", t->first);
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc != 5) { fprintf(stderr, "usage: %s FILE.gguf CKPT.safetensors MAP SHAPES\n", argv[0]); return 2; }
     char why[512];
     ink2_shape sg, sr;

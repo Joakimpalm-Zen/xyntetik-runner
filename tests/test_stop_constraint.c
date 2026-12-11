@@ -472,7 +472,9 @@ static void test_closure_provenance_on_xml_calls(void) {
 }
 #undef CL_CHECK
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     test_closure_provenance_on_xml_calls();
     if (argc > 1) g_path = argv[1];
     test_stop_under_schema();

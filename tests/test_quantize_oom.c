@@ -232,7 +232,9 @@ static void refusal(const qcase *c, const char *out) {
     g_fail |= failed0;
 }
 
+#include "test_stdout.h"
 int main(int argc, char **argv) {
+    test_stdout_by_line();
     if (argc < 7) {
         fprintf(stderr, "usage: test-quantize-oom WORKDIR DENSE.gguf MOE.gguf YARN.gguf ADAPTER.gguf INKLING.gguf\n");
         return 2;
