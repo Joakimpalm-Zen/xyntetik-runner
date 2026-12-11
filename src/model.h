@@ -955,6 +955,14 @@ static inline bool model_layer_ropes(const model_t *m, int l) {
     return !(m->no_rope_layer_step > 0 &&
              (l + 1) % m->no_rope_layer_step == 0);
 }
+// A bound predictor is one additional indexed attention block. Keep the
+// fit and the device's placement/offset walks on the same layer boundary.
+static inline bool model_qsa_indexed_layer(const model_t *m, int l, bool mtp) {
+    return m->layers && l >= 0 &&
+           (l < m->n_layer || (mtp && l == m->n_layer)) &&
+           m->layers[l].idx_wq != NULL;
+}
+
 // R22.13 PR 3d: rotary width for Qwen4's sparse-attention indexer on layer l.
 // Matches transformers 5.27.0 modeling_qwen4.py: Qwen4TextQSAIndexer.forward
 // (lines 313, 327-329) applies apply_rotary_pos_emb to both index Q and group K

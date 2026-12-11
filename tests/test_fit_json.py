@@ -493,3 +493,23 @@ def test_qwen4_host_index_includes_nextn(runner_bin, tmp_path, ctx, batch, one):
         charged = (obj["plans"]["host"]["required_host_bytes"] - est["hot_set_bytes"]
                    - est["kv_flat_bytes"]["f16"] - est["cpu_matvec_scratch_bytes"])
         assert charged == one * (1 + mtp)
+
+
+@pytest.mark.parametrize("ctx,slot", [(8, 0), (256, 164352), (2048, 557568)])
+def test_qwen4_mtp_host_slots_independent_of_paging_mode(runner_bin, tmp_path, ctx, slot):
+    from test_qwen4_qsa import make
+    # Head width64 and index128 are a valid rotary geometry. With b64 the
+    # raw ring is 256/576 rows, with 65/513 complete-group table rows.
+    model = make(tmp_path / "mtp.gguf", QWEN4EXP_TEST_MTP="1",
+                 QWEN4EXP_TEST_HEAD_DIM="64", QWEN4EXP_TEST_CTX=str(max(256, ctx)))
+    for mode in ("0", "1", "small"):
+        for mtp in (False, True):
+            args = ["-m", str(model), "--info", "fit", "--gpu", "off", "-c", str(ctx), "-b", "64"]
+            if mtp:
+                args.append("--mtp")
+            proc, obj = _json(runner_bin, args, {"RUNNER_TEST_QSA_PAGED": mode})
+            assert proc.returncode == 0 and obj["plans"]["host"]["kv_format"] == "f16", obj
+            e = obj["estimate"]
+            charge = (obj["plans"]["host"]["required_host_bytes"] - e["hot_set_bytes"]
+                      - e["kv_flat_bytes"]["f16"] - e["cpu_matvec_scratch_bytes"])
+            assert charge == slot * (1 + mtp)

@@ -1038,7 +1038,7 @@ int model_kv_ring_resolve(int mode, const char **src) {
 typedef struct { uint64_t *kv_dim; bool *is_qsa; uint64_t n_head, head_dim_max, kv_dim_max; int trunk; bool v_shared;
                  int n_mtp; bool mtp_external;
                  unsigned kv_formats; uint64_t routed; int n_expert, n_expert_used;
-                 int ctx_cap, n_ctx_train, qsa_budget, qsa_ratio, qsa_heads, qsa_dim, qsa_slots, qsa_host_slots;
+                 int ctx_cap, n_ctx_train, qsa_budget, qsa_ratio, qsa_heads, qsa_dim, qsa_slots;
                  bool qsa, qsa_all_attn;
                  bool moe_host_default, inference_gated, geometry_unchecked, device_admits; char head_why[200]; } fit_geom;
 
@@ -1171,19 +1171,19 @@ static bool fit_geometry(gguf_file *g, bool mtp, const char *mtp_path, bool mtp_
     o->qsa_ratio = pm.qsa_ratio;
     o->qsa_heads = pm.qwen4_index_heads;
     o->qsa_dim = pm.qwen4_index_dim;
+    // One slot count for host index storage and device placement.
     o->qsa_slots = 0;
     o->qsa_all_attn = pm.qsa;
-    for (int l = 0; l < pm.n_layer; l++) {
-        if (pm.layers[l].idx_wq) {
+    for (int l = 0; l < pm.n_layer + (mtp ? pm.mtp_layers : 0); l++) {
+        if (model_qsa_indexed_layer(&pm, l, mtp)) {
             o->is_qsa[l] = true;
             o->qsa_slots++;
-        } else if (o->kv_dim[l] > 0) {
+        } else if (!pm.layers[l].recurrent && !pm.layers[l].skip_mixer &&
+                   !(pm.l_no_attn && l < pm.n_layer && pm.l_no_attn[l]) &&
+                   o->kv_dim[l] > 0) {
             o->qsa_all_attn = false;
         }
     }
-    // Host allocations include the predictor's index even when its device
-    // KV stays resident. Paging placement still uses the trunk alone.
-    o->qsa_host_slots = o->qsa_slots + (mtp && pm.layers[pm.n_layer].idx_wq ? 1 : 0);
     o->n_ctx_train = pm.n_ctx_train;
     o->moe_host_default = model_moe_router_host_default(&pm);
     o->inference_gated = pm.qwen4_text_export;
@@ -1326,7 +1326,7 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, int n_batch_want,
                  : model_batch_default(gpu_mode, plat_ram_bytes());
     if (out->n_batch > out->n_ctx) out->n_batch = out->n_ctx;
     if (geo.qsa) {
-        qsa_kv_plan qp = model_qsa_kv_plan((uint64_t)geo.qsa_host_slots, (uint64_t)out->n_ctx,
+        qsa_kv_plan qp = model_qsa_kv_plan((uint64_t)geo.qsa_slots, (uint64_t)out->n_ctx,
                                            (uint64_t)out->n_batch, 0,
                                            (uint64_t)geo.qsa_ratio, (uint64_t)geo.qsa_budget,
                                            (uint64_t)geo.qsa_heads, (uint64_t)geo.qsa_dim,
@@ -1482,6 +1482,11 @@ const char *model_gpu_buf_name(model_gpu_buf id) {
     return (unsigned)id < MGB_COUNT ? MGB_NAMES[id] : "?";
 }
 
+static uint64_t model_gpu_attention_bytes(const model_gpu_inst_shape *S) {
+    return S->qsa_paged && S->qsa_all_attn && S->qsa_dev_att_bytes > 0
+         ? S->qsa_dev_att_bytes : 4ull * S->att_cols * S->n_head * S->n_ctx;
+}
+
 int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out) {
     int n = 0;
 #define ROW(ID, BYTES) do { out[n].id = (ID); out[n].bytes = (uint64_t)(BYTES); n++; } while (0)
@@ -1547,9 +1552,7 @@ int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out) {
         ROW(MGB_SHEXP_O,    F * W * S->n_embd);
         ROW(MGB_SHEXP_GATE, F * W);
     }
-    ROW(MGB_ATT,       (S->qsa_paged && S->qsa_all_attn && S->qsa_dev_att_bytes > 0)
-                       ? S->qsa_dev_att_bytes
-                       : F * S->att_cols * S->n_head * S->n_ctx);
+    ROW(MGB_ATT, model_gpu_attention_bytes(S));
     ROW(MGB_VCOL_POS,  I * S->mvb);
     ROW(MGB_VCOL_KCP,  sizeof(uint64_t) * S->mvb);
     ROW(MGB_VCOL_VCP,  sizeof(uint64_t) * S->mvb);
@@ -1679,9 +1682,11 @@ int model_gpu_batch_rows(uint64_t mvb, uint64_t n_vocab, model_gpu_row *out) {
 int model_qsa_paged_env(void) {
     // Test-only switch (RUNNER_TEST_QSA_PAGED): forces resident (0) or paged (1)
     // QSA K/V placement; auto (-1) uses the 25% VRAM threshold.
+    // "small" (2) also forces one query's worth of staging for wrap tests.
     const char *e = getenv("RUNNER_TEST_QSA_PAGED");
     if (!e || !*e || strcmp(e, "auto") == 0) return -1;
     if (strcmp(e, "0") == 0 || strcmp(e, "off") == 0 || strcmp(e, "resident") == 0) return 0;
+    if (strcmp(e, "small") == 0) return 2;
     return 1;
 }
 
@@ -1713,10 +1718,11 @@ qsa_kv_plan model_qsa_kv_plan(uint64_t n_slots, uint64_t n_ctx, uint64_t n_batch
     uint64_t att_resident = 4ull * (uint64_t)MODEL_GPU_MVB * n_head * n_ctx;
 
     int env = model_qsa_paged_env();
-    if (env == 1) {
+    if (env > 0) {
         p.mode = QSA_KV_PAGED;
         p.forced = true;
-        p.why = "forced by RUNNER_TEST_QSA_PAGED=1";
+        p.why = env == 2 ? "forced by RUNNER_TEST_QSA_PAGED=small"
+                         : "forced by RUNNER_TEST_QSA_PAGED=1";
     } else if (env == 0) {
         p.mode = QSA_KV_RESIDENT;
         p.forced = true;
@@ -1733,7 +1739,7 @@ qsa_kv_plan model_qsa_kv_plan(uint64_t n_slots, uint64_t n_ctx, uint64_t n_batch
 
     if (p.mode == QSA_KV_PAGED) {
         uint64_t sr = n_ctx < (uint64_t)QSA_STAGE_ROWS_MAX ? n_ctx : (uint64_t)QSA_STAGE_ROWS_MAX;
-        if (sr < max_attend) sr = max_attend;
+        if (sr < max_attend || env == 2) sr = max_attend;
         p.stage_rows = (int)sr;
         p.score_sub = QSA_PAGED_SCORE_SUB;
         p.att_ctx = (int)max_attend;
@@ -1999,11 +2005,11 @@ void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64
         if (lim > m->n_layer) lim = m->n_layer;
         int ns_dev = 0;
         for (int l = 0; l < lim; l++)
-            if (m->layers && m->layers[l].idx_wq) ns_dev++;
+            if (model_qsa_indexed_layer(m, l, false)) ns_dev++;
         // R22.13 MTP CUDA QSA: when the MTP head (layer n_layer) is bound on
         // the device and carries its own indexer, give it its own device QSA
         // slot (slot m->qsa_slot[m->n_layer] == ns_trunk).
-        if (mtp && m->layers && m->layers[m->n_layer].idx_wq) ns_dev++;
+        if (mtp && model_qsa_indexed_layer(m, m->n_layer, true)) ns_dev++;
         if (ns_dev > 0) {
             S->qsa_dev_slots = (uint64_t)ns_dev;
             S->qsa_dim       = (uint64_t)m->qwen4_index_dim;
@@ -2019,6 +2025,12 @@ void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64
 }
 
 void model_gpu_shape_print(const char *tag, const model_gpu_inst_shape *S) {
+    if (S->qsa_dev_slots)
+        fprintf(stderr, "%s: (qsa allocation: slots=%llu kb=%llu vb=%llu att=%llu stage=%llu all=%d)\n",
+                tag, (unsigned long long)S->qsa_dev_slots,
+                (unsigned long long)S->k_bytes, (unsigned long long)S->v_bytes,
+                (unsigned long long)model_gpu_attention_bytes(S),
+                (unsigned long long)S->qsa_stage_rows, (int)S->qsa_all_attn);
     uint64_t raw = 0, allow = 0;
     model_gpu_inst_charge(S, &raw, &allow);
     fprintf(stderr,
@@ -2458,7 +2470,7 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
     for (int l = 0; window > 0 && l < f->n_layer; l++) f->n_swa_layers += is_swa[l];
     f->kv_ring_rows = rows < f->n_ctx ? rows : 0;
     const uint64_t weights_est = f->weights > f->gathered ? f->weights - f->gathered : f->weights;
-    f->qsa_index_bytes = geo.qsa ? model_qsa_kv_plan((uint64_t)geo.qsa_host_slots,
+    f->qsa_index_bytes = geo.qsa ? model_qsa_kv_plan((uint64_t)geo.qsa_slots,
         (uint64_t)f->n_ctx, (uint64_t)batch, 0, (uint64_t)geo.qsa_ratio,
         (uint64_t)geo.qsa_budget, (uint64_t)geo.qsa_heads, (uint64_t)geo.qsa_dim,
         0, 0, 0, 0, 1).host_qsa_bytes : 0;
@@ -2490,7 +2502,7 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
         qsa_kv_plan qp = {0};
         if (geo.qsa) {
             uint64_t qsa_flat_one = 0, max_kr = 0, max_vr = 0;
-            for (int l = 0; l < f->n_layer; l++) {
+            for (int l = 0; l < blocks; l++) {
                 if (!geo.is_qsa[l]) continue;
                 uint64_t kr = 0, vr = 0;
                 fit_kv_row_pair(geo.kv_dim[l], k, geo.v_shared, &kr, &vr);
@@ -2502,7 +2514,7 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
                                    geo.n_head, (uint64_t)geo.qsa_ratio, (uint64_t)geo.qsa_budget,
                                    (uint64_t)geo.qsa_heads, (uint64_t)geo.qsa_dim,
                                    max_kr, max_vr, qsa_flat_one, budget, slots);
-            qp.all_attn = geo.qsa_all_attn && !f->mtp;
+            qp.all_attn = geo.qsa_all_attn;
             if (qp.live) {
                 f->qsa_paged[k] = (qp.mode == QSA_KV_PAGED);
                 f->qsa_stage_rows[k] = qp.stage_rows;
@@ -2551,6 +2563,7 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
         // and any bound MTP block's KV rows and scratch.
         uint64_t mtp_k = 0, mtp_v = 0;
         for (int l = f->n_layer; f->mtp && l < blocks; l++) {
+            if (qsa_paged && geo.is_qsa[l]) continue;
             uint64_t kr = 0, vr = 0;
             fit_kv_row_pair(geo.kv_dim[l], k, geo.v_shared, &kr, &vr);
             mtp_k += kr * (uint64_t)f->n_ctx;
@@ -20551,7 +20564,7 @@ void model_mtp_note_hidden(model_t *m, const float *h) {
 }
 
 // RUNNER_MTP_DUMP=path: one line per head logits vector (position, argmax,
-// its logit, the top-2 gap and a checksum), the same on every backend, so
+// its logit, the top-2 gap, a sum and the hash of the full float32 row), so
 // the device head can be compared against the CPU head on a fixture whose
 // drafts are never accepted. Off by default, one cached getenv.
 static void mtp_dump(const model_t *m, const float *lg, int pos, const char *how) {
@@ -20559,11 +20572,19 @@ static void mtp_dump(const model_t *m, const float *lg, int pos, const char *how
     FILE *fp = plat_env_file_get(&f, "RUNNER_MTP_DUMP");
     if (!fp || !lg) return;
     int a = 0, b = -1; double sum = 0;
+    uint64_t hash = 0xcbf29ce484222325ull;
     for (int i = 0; i < m->n_vocab; i++) {
         sum += lg[i];
+        uint32_t bits;
+        memcpy(&bits, lg + i, sizeof bits);
+        for (int k = 0; k < 4; k++) {
+            hash ^= (bits >> (8 * k)) & 0xffu;
+            hash *= 0x100000001b3ull;
+        }
         if (lg[i] > lg[a]) { b = a; a = i; } else if (b < 0 || lg[i] > lg[b]) b = i;
     }
-    fprintf(fp, "%s pos %d argmax %d %.6f gap %.6f sum %.4f\n", how, pos, a, lg[a], b >= 0 ? lg[a] - lg[b] : 0.0f, sum);
+    fprintf(fp, "%s pos %d argmax %d %.6f gap %.6f sum %.4f hash %016llx\n",
+            how, pos, a, lg[a], b >= 0 ? lg[a] - lg[b] : 0.0f, sum, (unsigned long long)hash);
     fflush(fp);
 }
 

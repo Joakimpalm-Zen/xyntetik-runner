@@ -1390,6 +1390,97 @@ static void test_qwen4_mtp_fit(void) {
     gguf_close(&g);
 }
 
+// Real geometry anchor, not a GPU run: ten indexed trunk layers and
+// one indexed head, QSA ratio4/budget2048, HD256, D128 at 1M. The existing
+// allocation table must contain the compact 16-column score, not 64 dense
+// columns across context, and only sentinel resident KV buffers.
+static void test_qsa_paged_mtp_fit(void) {
+    model_t *m = calloc(1, sizeof *m);
+    layer_t layers[41] = {0};
+    gguf_tensor dummy = {0};
+    for (int l = 3; l < 40; l += 4) layers[l].idx_wq = &dummy;
+    layers[40].idx_wq = &dummy;
+    ck(m != NULL, "paged MTP: real-geometry shape allocation");
+    if (!m) return;
+    m->n_layer = 40; m->layers = layers; m->n_head = 16;
+    m->n_head_kv = 2; m->head_dim = 256; m->n_embd = 2048;
+    m->n_ff = 512; m->n_vocab = 248320;
+    m->qsa = true; m->qsa_ratio = 4; m->qsa_budget = 2048;
+    m->qwen4_index_heads = 4; m->qwen4_index_dim = 128;
+    const uint64_t ctx = 1048576;
+    plat_setenv("RUNNER_TEST_QSA_PAGED", "1");
+    qsa_kv_plan qp = model_qsa_kv_plan(11, ctx, 64, 16, 4, 2048, 4, 128,
+                                      544, 544, 11 * ctx * 1088, 15800000000ull, 1);
+    qp.all_attn = true;
+    model_gpu_inst_shape S;
+    model_gpu_base_shape(m, 0, 64, ctx, 64, true, false, false, false,
+                         false, false, false, false, false, false, false, 0,
+                         0, 0, 40, 0, &qp, &S);
+    model_gpu_row rows[MGB_COUNT];
+    int n = model_gpu_inst_rows(&S, rows);
+    uint64_t att = 0, kc = 0, vc = 0, raw = 0, grp = 0;
+    for (int i = 0; i < n; i++) {
+        if (rows[i].id == MGB_ATT) att = rows[i].bytes;
+        if (rows[i].id == MGB_KC) kc = rows[i].bytes;
+        if (rows[i].id == MGB_VC) vc = rows[i].bytes;
+        if (rows[i].id == MGB_QSA_KRAW) raw = rows[i].bytes;
+        if (rows[i].id == MGB_QSA_KGRP) grp = rows[i].bytes;
+    }
+    ck(S.qsa_dev_slots == 11 && S.qsa_paged && S.qsa_all_attn && att == 2101248ull,
+       "paged MTP: 1M compact attention 2101248 bytes, 11 slots");
+    ck(kc == 256 && vc == 256 && raw == 3244032ull && grp == 1476400640ull,
+       "paged MTP: sentinel KV and 11 raw ring/group slots");
+    ck(qp.host_qsa_bytes == 1479644672ull && qp.stage_rows == 16384,
+       "paged MTP: 11 host index slots, one shared staging pool");
+    // If a head is not indexed it must still get its dense scratch.
+    layers[40].idx_wq = NULL;
+    qp.all_attn = false;
+    model_gpu_base_shape(m, 0, 64, ctx, 64, true, false, false, false,
+                         false, false, false, false, false, false, false, 0,
+                         ctx * 544, ctx * 544, 40, 0, &qp, &S);
+    n = model_gpu_inst_rows(&S, rows);
+    for (int i = 0; i < n; i++) if (rows[i].id == MGB_ATT) att = rows[i].bytes;
+    ck(att == 4294967296ull && S.qsa_dev_slots == 10 && !S.qsa_all_attn,
+       "paged MTP: dense non-indexed head retains full scratch");
+    free(m);
+
+    // Actual GGUF header binding and both fit routes: no allocator/device
+    // query. The wide toy is rotary-valid (HD64, index128) with q8 and fp4.
+    gguf_file g;
+    if (!gguf_open_header(&g, "test-fit-qwen4mtp-paged.gguf")) {
+        ck(0, "paged MTP: fixture header opens");
+        return;
+    }
+    plat_setenv("RUNNER_QWEN4_CTX_CAP", "1048576");
+    for (int mtp = 0; mtp < 2; mtp++) {
+        model_fit f;
+        plat_setenv("RUNNER_TEST_QSA_PAGED", "1");
+        if (!model_fit_report(&g, 1048576, 64, mtp != 0, NULL, GPU_OFF, &f)) {
+            ck(0, "paged MTP: 1M header fits for arithmetic only");
+            continue;
+        }
+        uint64_t index = 134513152ull * (1 + mtp);
+        ck(f.qsa_index_bytes == index, "paged MTP: host fit counts all bound index slots");
+        ck(model_fit_gpu(&g, &f, 1ull << 40, 0, 0, false) &&
+           f.qsa_index_bytes == index && f.gpu_layers[FIT_KV_Q8] == 4 &&
+           f.gpu_layers[FIT_KV_FP4] == 4 && f.qsa_paged[FIT_KV_Q8] && f.qsa_paged[FIT_KV_FP4],
+           "paged MTP: both compressed device fits page all indexed layers");
+        ck(f.gpu_inst_raw < 400000000ull && f.qsa_stage_rows[FIT_KV_FP4] == 16384,
+           "paged MTP: 1M toy instance has no dense attention or resident head cliff");
+        plat_setenv("RUNNER_TEST_QSA_PAGED", "small");
+        ck(model_fit_gpu(&g, &f, 1ull << 40, 0, 0, false) &&
+           f.qsa_stage_rows[FIT_KV_Q8] == 12 && f.qsa_stage_rows[FIT_KV_FP4] == 12,
+           "paged MTP: force one query of staging");
+        plat_setenv("RUNNER_TEST_QSA_PAGED", "0");
+        ck(model_fit_gpu(&g, &f, 1ull << 40, 0, 0, false) &&
+           !f.qsa_paged[FIT_KV_Q8] && f.gpu_inst_raw > 1000000000ull,
+           "paged MTP: resident plan retains full-context scratch");
+    }
+    plat_setenv("RUNNER_QWEN4_CTX_CAP", "33215");
+    plat_setenv("RUNNER_TEST_QSA_PAGED", "auto");
+    gguf_close(&g);
+}
+
 int main(int argc, char **argv) {
     test_stdout_by_line();
     gpu_tables_rows_are_whole();
@@ -1397,6 +1488,7 @@ int main(int argc, char **argv) {
     test_qwen4_mtp_fit();
     test_gpu_qsa_inst_rows();
     test_qsa_kv_plan();
+    test_qsa_paged_mtp_fit();
     test_qsa_handover_scratch();
     moe_host_default_table();
     test_gpu_window();

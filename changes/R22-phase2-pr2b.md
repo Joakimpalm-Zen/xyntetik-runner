@@ -1,0 +1,1 @@
+- Qwen4 paged sparse attention now includes the optional indexed NextN MTP head, keeping its KV rows on the host and removing the head's full-context attention scratch when every attention block is paged. The existing checked context limit is unchanged.
