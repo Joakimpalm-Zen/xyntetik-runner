@@ -1860,7 +1860,7 @@ static const char *fit_qsa_note(const model_fit *f, char *msg, size_t n) {
 #define FIT_NOTE_SPARSE "the verdict uses the hot set; a sparse MoE runs usefully while the file exceeds RAM"
 #define FIT_NOTE_GATHERED "the verdict excludes the full row-gathered table; allow extra RAM for touched rows, " \
                           "scratch and other processes"
-#define FIT_NOTE_QWEN4 "Qwen4 inference on the device route is gated in this build; the CPU route (--gpu off) is checked against the publisher's reference"
+#define FIT_NOTE_QWEN4 "Qwen4 inference on this device route is gated in this build; checked exports run up to 33,215 tokens on CPU (--gpu off) and CUDA"
 #define FIT_NOTE_QWEN4_GEOMETRY "Qwen4 inference is gated for this file: its geometry is not one checked against the publisher's reference"
 #define FIT_NOTE_MTP_F32 "the CUDA MTP plan for --kv f32 is not modelled; the split estimates are for other cache formats"
 
