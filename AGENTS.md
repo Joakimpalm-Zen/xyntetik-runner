@@ -106,6 +106,11 @@ the same change.
 - Every feature, fix, flag, API, default, environment variable, platform or
   release change gets an explicit README impact decision, made in the same
   commit.
+- Every new `RUNNER_*` switch says when it will be removed (for example, when
+  the route it guards is admitted), in the comment where `src/` reads it and
+  in its MANUAL line; `src/runner_switches.h` is generated and holds names
+  only. A switch only tests set is named `RUNNER_TEST_*`, which keeps it out
+  of the documentation rule (`tests/test_switches_documented.py`).
 - Keep claims tied to executable behaviour, committed evidence or current
   source; never present plans or historical results as current facts. A
   measurement quoted in the README says what Runner does and against what,

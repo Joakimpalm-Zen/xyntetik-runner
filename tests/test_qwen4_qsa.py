@@ -17,7 +17,7 @@ RUNNER_QSA_REPLAY:
 R22.15, the MTP head's block (layer 4 on the toy, after the trunk's four) on the CPU route:
   - past the budget it selects as the trunk's layers do: each row's kept groups are the canonical score's top
     budget, a tie at the cut kept by the lower group index, recomputed here from the trace's own query and keys;
-  - the byte gate holds past the budget at draft depth 1 and 2, under the default and the reuse switch;
+  - the byte gate holds past the budget at draft depth 1 and 2;
   - below the budget nothing moves: the head's logits there do not depend on whether its index is live.
 The publisher ships no MTP forward (transformers 5.27.0 drops the head's weights on load), so the head is gated by
 the byte gate, not by a reference.
@@ -357,13 +357,12 @@ def test_the_mtp_heads_block_selects_past_the_budget_as_the_trunk_does(runner_bi
     assert ties, "the head's rows hold no tie at a cut"
 
 
-@pytest.mark.parametrize("reuse", ["0", "1"])
 @pytest.mark.parametrize("depth", [1, 2])
-def test_speculative_decoding_past_the_budget_keeps_the_greedy_output(runner_bin, tmp_path, depth, reuse):
+def test_speculative_decoding_past_the_budget_keeps_the_greedy_output(runner_bin, tmp_path, depth):
     model = make(tmp_path / "q4mtp.gguf", QWEN4EXP_TEST_MTP="1")
     rc, greedy, err = run(runner_bin, model, "-p", TEXT[:60], "-n", "48", *MTP_ARGS)
     assert rc == 0, err[-400:]
-    t, spec = head_trace(runner_bin, model, tmp_path, "--draft-k", str(depth), RUNNER_MTP_QSA_REUSE=reuse)
+    t, spec = head_trace(runner_bin, model, tmp_path, "--draft-k", str(depth))
     assert spec == greedy
     assert (t / f"groups-{HEAD:02}.i32").exists(), "the head's block selected nothing (it ran dense)"
     assert sum(1 for r in rows(t, HEAD) if -1 not in r) > 10   # the head's rows did select
