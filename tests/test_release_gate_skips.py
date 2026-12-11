@@ -757,3 +757,33 @@ def test_xdist_worker_state_reaches_controller(tmp_path, monkeypatch):
         )
         assert p_stale.returncode == 1, p_stale.stdout + p_stale.stderr
         assert "matches no collected test" in p_stale.stderr and "test_pass.py::test_gone" in p_stale.stderr, p_stale.stderr
+
+
+def test_norm_preserves_escaped_backslash_in_param_id(tmp_path):
+    """R6.152.10: _norm() must normalize path separators before '::' only, preserving
+    escaped backslashes (e.g. '\\n') inside parametrized test IDs."""
+    (tmp_path / "test_param_bs.py").write_text(
+        'import pytest\n'
+        '@pytest.mark.parametrize("spec", ["0 0\\n0 1\\n1 2\\n"])\n'
+        'def test_with_newline_param(spec):\n'
+        '    pytest.skip("needs a CUDA device")\n',
+        encoding="utf-8",
+    )
+    # fnmatch escapes '[' as '[[]', and the param ID carries literal '\n' as pytest formats it
+    (tmp_path / "allow.txt").write_text(
+        f"pytest | {HERE} | test_param_bs.py::test_with_newline_param[[]0 0\\n0 1\\n1 2\\n] | "
+        f"needs a CUDA device | platform: synthetic escaped-backslash param ID case\n",
+        encoding="utf-8",
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RUNNER_RELEASE_GATE")}
+    env["PYTHONPATH"] = str(ROOT / "tests") + os.pathsep + env.get("PYTHONPATH", "")
+    env.update(RUNNER_RELEASE_GATE="1", RUNNER_RELEASE_GATE_ALLOWLIST=str(tmp_path / "allow.txt"))
+    p = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "release_gate_plugin", "-p", "no:cacheprovider",
+         "test_param_bs.py"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "0 passed, 1 skipped-listed, 0 skipped-unlisted" in p.stdout, p.stdout
+    assert "matches no collected test" not in p.stderr, p.stderr
+

@@ -1,8 +1,8 @@
 """The release gate for pytest (R6.152.8, R6.152.10), loaded by tests/conftest.py and
 python/tests/conftest.py.
 
-Under RUNNER_RELEASE_GATE=1 a skip (a test's, a collector's — module, package, directory or
-class — while it is collected, a deselection, or a never-run xfail such as
+Under RUNNER_RELEASE_GATE=1 a skip (a test's, a collector's (module, package, directory or
+class) while it is collected, a deselection, or a never-run xfail such as
 `@pytest.mark.xfail(run=False)` or `pytest.xfail(...)`) is a failure unless
 tests/release-gate-skips.txt names it for this platform (OS, and the device `runner --caps`
 reports) with its reason; scripts/release_gate_skips.py holds the format. An entry for this
@@ -68,6 +68,9 @@ _STATE = _empty_state()
 
 
 def _norm(nodeid):
+    if "::" in nodeid:
+        head, tail = nodeid.split("::", 1)
+        return head.replace("\\", "/") + "::" + tail
     return nodeid.replace("\\", "/")
 
 
