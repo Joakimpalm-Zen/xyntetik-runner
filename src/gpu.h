@@ -881,6 +881,12 @@ bool       gpu_ink2_nvfp4_words_ok(const gpu_ink2 *h, int i);
 void       gpu_ink2_release_view(gpu_ink2 *h, int i);
 // TEST-ONLY (R4.48.47.4): the next puts' rows off bytes past their allocation's start
 void       gpu_ink2_test_put_offset(gpu_ink2 *h, int off);
+// TEST-ONLY (R4.48.71, Metal): the Inkling library's contraction check. Runs k_ink2_contract_probe over n elements
+// (y0 = a*b + c, y1 = a*b - c*d as written, y2 = fma(a, b, c)) through the Inkling library, or with control through one
+// built from the same source without its `#pragma METAL fp contract(off)` line. The caller compares with its own
+// strictly compiled unfused y0, y1 and fmaf y2. False: no handle, or not this backend's (CUDA, none).
+bool       gpu_ink2_test_contract(gpu_ink2 *h, bool control, const float *a, const float *b, const float *c,
+                                  const float *d, float *y0, float *y1, float *y2, int n);
 // TEST-ONLY (R4.48.47.4): whether the sized expert body tiles a stack of this type, scaled or not
 bool       gpu_ink2_test_tiles(const gpu_ink2 *h, int type, bool scaled);
 bool       gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_out, int E, const float *esc,

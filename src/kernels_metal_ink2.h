@@ -1,0 +1,30 @@
+// Generated from kernels_ink2.metal by scripts/embed-metal-ink2.py — do not edit.
+static const char *k_metal_ink2_src =
+    "#pragma METAL fp contract(off)\n"
+    "// Inkling 2 Mini's Metal library (R4.48.71), its own library beside metal.m's main one. The line above must stay the\n"
+    "// source's FIRST line: under it the compiler fuses no product into a following add (a fused multiply-add happens only\n"
+    "// where a kernel writes fma()). metal.m compiles this source with MTLMathModeSafe, precise math functions and Metal\n"
+    "// 3.2 (ink2_library); MTLMathModeSafe alone does fuse a*b + c, measured on two Apple GPU generations. The pragma and\n"
+    "// those options belong to this library alone: metal.m's main library (kernels.metal, options:nil) is untouched, so no\n"
+    "// other model's kernels change. gpu_ink2_test_contract checks it every run, against a control built from this same\n"
+    "// source without its first line, which must differ.\n"
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "\n"
+    "// The contraction check's probe (gpu_ink2_test_contract): per element y0 = a*b + c and y1 = a*b - c*d as written, and\n"
+    "// y2 = fma(a, b, c) explicitly. The host's unfused arithmetic is y0's and y1's reference, fmaf y2's.\n"
+    "kernel void k_ink2_contract_probe(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]],\n"
+    "                                  device const float *c [[buffer(2)]], device const float *d [[buffer(3)]],\n"
+    "                                  device float *y0 [[buffer(4)]], device float *y1 [[buffer(5)]],\n"
+    "                                  device float *y2 [[buffer(6)]], constant uint &n [[buffer(7)]],\n"
+    "                                  uint i [[thread_position_in_grid]]) {\n"
+    "    if (i >= n) return;\n"
+    "    const float x = a[i], w = b[i], z = c[i], v = d[i];\n"
+    "    y0[i] = x * w + z;\n"
+    "    y1[i] = x * w - z * v;\n"
+    "    y2[i] = fma(x, w, z);\n"
+    "}\n"
+    "\n"
+;
+// SHA-256 of kernels_ink2.metal as embedded above.
+static const char *k_metal_ink2_sha = "d1b9f03b1f02be2a39a7863c1782fa138d96dd86b266ca03dbfab7c13dcd7412";

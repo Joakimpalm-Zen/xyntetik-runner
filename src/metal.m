@@ -5,6 +5,7 @@
 #include "runner.h"
 #include "fpclass.h"
 #include "kernels_metal.h"
+#include "kernels_metal_ink2.h"   // R4.48.71: Inkling 2's own library (kernels_ink2.metal)
 #include "compat.h"   // plat_ram_available_bytes: the residency guard below
 #include "metal_admission.h"
 #include "dn_eps.h"
@@ -6425,25 +6426,171 @@ bool gpu_batch_decode(gpu_batch *b, const int *idx, const int32_t *tok,
     }
 }
 
-// R4.48.9: Inkling 2 Mini's device route is CUDA's alone for now (gpu.h); on Metal no handle binds, so a load says so
-// and runs on the CPU
-gpu_ink2 *gpu_ink2_bind(void) { return NULL; }
+// R4.48.71 (S2 step 1): Inkling 2 Mini's weights on the Apple GPU (gpu.h). The handle owns the device, a queue, the
+// Inkling library (ink2_library) and its tensors, each in a shared MTLBuffer: put copies the rows, and an expert stack's
+// per-expert factors, in as the file stores them; get copies them back. No product runs on the device yet (step 2
+// brings the first kernels), so gpu_ink2_runs is false for every type: a load keeps every view on the host, the
+// placement finds no weights the device computes, and the model runs on the CPU.
+typedef struct { id<MTLBuffer> rows, scale; size_t bytes, off; int n_scale; } ink2_mtl_tensor;
+struct gpu_ink2 {
+    id<MTLDevice> dev;
+    id<MTLCommandQueue> q;
+    id<MTLLibrary> lib;            // the Inkling library (ink2_library)
+    ink2_mtl_tensor *t;            // off: TEST-ONLY, the rows that many bytes into their buffer (gpu_ink2_test_put_offset)
+    int n, cap;
+    size_t bytes;
+    int test_put_off;
+};
+
+// The Inkling library: kernels_ink2.metal (k_metal_ink2_src), compiled with MTLMathModeSafe, precise math functions and
+// Metal 3.2. Its source opens with `#pragma METAL fp contract(off)`: Safe alone fuses a*b + c (measured on two Apple
+// GPU generations), the pragma stops it. These options and the pragma are this library's ALONE: the main library
+// (k_metal_src, compiled with options:nil in gpu_available and metal_open) is untouched, so no other model changes.
+// control (TEST-ONLY, gpu_ink2_test_contract): the same source without its first line, the contraction check's control.
+static const char INK2_PRAGMA[] = "#pragma METAL fp contract(off)\n";
+static id<MTLLibrary> ink2_library(id<MTLDevice> dev, bool control, char *why, size_t why_cap) {
+    if (@available(macOS 15.0, *)) {
+        MTLCompileOptions *o = [[MTLCompileOptions alloc] init];
+        o.mathMode = MTLMathModeSafe;
+        o.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        o.languageVersion = MTLLanguageVersion3_2;
+        const char *src = k_metal_ink2_src + (control ? strlen(INK2_PRAGMA) : 0);
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:o error:&err];
+        [o release];
+        if (!lib && why)
+            snprintf(why, why_cap, "%s", err ? err.localizedDescription.UTF8String : "(no diagnostic)");
+        return lib;
+    }
+    if (why) snprintf(why, why_cap, "the Inkling library's math mode needs macOS 15 or later");
+    return nil;
+}
+
+gpu_ink2 *gpu_ink2_bind(void) {
+    @autoreleasepool {
+    // the pragma must be the source's first line (kernels_ink2.metal's own comment says why): a source that lost it
+    // binds no handle
+    if (strncmp(k_metal_ink2_src, INK2_PRAGMA, strlen(INK2_PRAGMA)) != 0) {
+        fprintf(stderr, "gpu: kernels_ink2.metal does not open with #pragma METAL fp contract(off); no Inkling 2 "
+                "device route\n");
+        return NULL;
+    }
+    id<MTLDevice> dev = metal_device_create();
+    if (!dev) return NULL;
+    char why[512] = "";
+    id<MTLLibrary> lib = ink2_library(dev, false, why, sizeof why);
+    if (!lib) {
+        fprintf(stderr, "gpu: the Inkling 2 Metal library does not compile: %s\n", why);
+        [dev release];
+        return NULL;
+    }
+    gpu_ink2 *h = calloc(1, sizeof *h);
+    if (!h) { [lib release]; [dev release]; return NULL; }
+    h->dev = dev;
+    h->lib = lib;
+    h->q = [dev newCommandQueue];
+    if (!h->q) { gpu_ink2_free(h); return NULL; }
+    return h;
+    }
+}
+
 int gpu_ink2_put(gpu_ink2 *h, const void *rows, size_t bytes, const float *scale, int n_scale) {
-    (void)h; (void)rows; (void)bytes; (void)scale; (void)n_scale;
-    return -1;
+    if (!h || !rows || !bytes || n_scale < 0 || (n_scale && !scale)) return -1;
+    @autoreleasepool {
+    if (h->n == h->cap) {
+        const int cap = h->cap ? 2 * h->cap : 256;
+        ink2_mtl_tensor *nt = realloc(h->t, sizeof *nt * (size_t)cap);
+        if (!nt) return -1;
+        h->t = nt;
+        h->cap = cap;
+    }
+    ink2_mtl_tensor d = { nil, nil, bytes, h->test_put_off > 0 ? (size_t)h->test_put_off : 0, n_scale };
+    d.rows = [h->dev newBufferWithLength:bytes + d.off options:MTLResourceStorageModeShared];
+    if (!d.rows) return -1;
+    memcpy((char *)d.rows.contents + d.off, rows, bytes);
+    if (n_scale) {
+        d.scale = [h->dev newBufferWithBytes:scale length:sizeof(float) * (size_t)n_scale
+                                     options:MTLResourceStorageModeShared];
+        if (!d.scale) { [d.rows release]; return -1; }
+    }
+    h->t[h->n] = d;
+    h->bytes += bytes + sizeof(float) * (size_t)n_scale;
+    return h->n++;
+    }
 }
 bool gpu_ink2_get(gpu_ink2 *h, int i, void *rows, size_t bytes, float *scale, int n_scale) {
-    (void)h; (void)i; (void)rows; (void)bytes; (void)scale; (void)n_scale;
-    return false;
+    if (!h || i < 0 || i >= h->n || !h->t[i].rows || !rows || bytes != h->t[i].bytes ||
+        (scale && n_scale != h->t[i].n_scale))
+        return false;
+    memcpy(rows, (const char *)h->t[i].rows.contents + h->t[i].off, bytes);
+    if (scale && n_scale) memcpy(scale, h->t[i].scale.contents, sizeof(float) * (size_t)n_scale);
+    return true;
 }
-size_t gpu_ink2_bytes(const gpu_ink2 *h) { (void)h; return 0; }
-int gpu_ink2_count(const gpu_ink2 *h) { (void)h; return 0; }
+size_t gpu_ink2_bytes(const gpu_ink2 *h) { return h ? h->bytes : 0; }
+int gpu_ink2_count(const gpu_ink2 *h) { return h ? h->n : 0; }
+// no product kernel yet (S2 step 2 brings them): every view stays on the host
 bool gpu_ink2_runs(const gpu_ink2 *h, int type) { (void)h; (void)type; return false; }
 bool gpu_ink2_seg_runs(const gpu_ink2 *h, int type) { (void)h; (void)type; return false; }
 bool gpu_ink2_seg_scaled(const gpu_ink2 *h, int type) { (void)h; (void)type; return false; }
+// TEST-ONLY (R4.48.71): the contraction check's probe, k_ink2_contract_probe, through the Inkling library, or with
+// control through a library built from the same source without its first line (the pragma). The caller computes the
+// host's references (unfused y0, y1; fmaf y2) in a strictly compiled file; this file is built with fast math.
+bool gpu_ink2_test_contract(gpu_ink2 *h, bool control, const float *a, const float *b, const float *c, const float *d,
+                            float *y0, float *y1, float *y2, int n) {
+    if (!h || n <= 0) return false;
+    @autoreleasepool {
+    char why[512] = "";
+    id<MTLLibrary> lib = control ? ink2_library(h->dev, true, why, sizeof why) : [h->lib retain];
+    if (!lib) { fprintf(stderr, "gpu: the contraction check's control library does not compile: %s\n", why); return false; }
+    NSError *err = nil;
+    id<MTLFunction> fn = [lib newFunctionWithName:@"k_ink2_contract_probe"];
+    id<MTLComputePipelineState> ps = fn ? [h->dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+    const size_t B = sizeof(float) * (size_t)n;
+    const float *in[4] = { a, b, c, d };
+    float *out[3] = { y0, y1, y2 };
+    id<MTLBuffer> buf[7] = { nil };
+    bool ok = ps != nil;
+    for (int k = 0; ok && k < 4; k++)
+        ok = (buf[k] = [h->dev newBufferWithBytes:in[k] length:B options:MTLResourceStorageModeShared]) != nil;
+    for (int k = 4; ok && k < 7; k++)
+        ok = (buf[k] = [h->dev newBufferWithLength:B options:MTLResourceStorageModeShared]) != nil;
+    if (ok) {
+        const uint32_t un = (uint32_t)n;
+        id<MTLCommandBuffer> cb = [h->q commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:ps];
+        for (int k = 0; k < 7; k++) [ce setBuffer:buf[k] offset:0 atIndex:k];
+        [ce setBytes:&un length:sizeof un atIndex:7];
+        [ce dispatchThreads:MTLSizeMake((NSUInteger)n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [ce endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        ok = cb.status == MTLCommandBufferStatusCompleted;
+        for (int k = 0; ok && k < 3; k++) memcpy(out[k], buf[4 + k].contents, B);
+    }
+    for (int k = 0; k < 7; k++) [buf[k] release];
+    [ps release];
+    [fn release];
+    [lib release];
+    return ok;
+    }
+}
 bool gpu_ink2_reserve(gpu_ink2 *h, size_t x_bytes, size_t y_bytes) { (void)h; (void)x_bytes; (void)y_bytes; return false; }
 size_t gpu_ink2_lin_out_bytes(gpu_ink2 *h) { (void)h; return 0; }
-void gpu_ink2_free(gpu_ink2 *h) { (void)h; }
+void gpu_ink2_free(gpu_ink2 *h) {
+    if (!h) return;
+    @autoreleasepool {
+    for (int i = 0; i < h->n; i++) {
+        [h->t[i].rows release];
+        [h->t[i].scale release];
+    }
+    free(h->t);
+    [h->q release];
+    [h->lib release];
+    [h->dev release];
+    free(h);
+    }
+}
 bool gpu_ink2_lin(gpu_ink2 *h, int i, int type, size_t row_bytes, int64_t row0, int n_out, int n_in, int T,
                   const float *x, float *y, float scale) {
     (void)h; (void)i; (void)type; (void)row_bytes; (void)row0; (void)n_out; (void)n_in; (void)T; (void)x; (void)y;
@@ -6496,10 +6643,43 @@ bool gpu_ink2_test_route(gpu_ink2 *h, int ir, const float *br, float scale, int 
 }
 bool gpu_ink2_test_pexpf(gpu_ink2 *h, const float *x, float *y, int n) { (void)h; (void)x; (void)y; (void)n; return false; }
 // R4.48.47.4: no Inkling device handle on Metal; these answer for the CUDA route's
-bool gpu_ink2_even(const gpu_ink2 *h, int i) { (void)h; (void)i; return false; }
-bool gpu_ink2_nvfp4_words_ok(const gpu_ink2 *h, int i) { (void)h; (void)i; return false; }
-void gpu_ink2_release_view(gpu_ink2 *h, int i) { (void)h; (void)i; }
-void gpu_ink2_test_put_offset(gpu_ink2 *h, int off) { (void)h; (void)off; }
+// R4.48.71: a tensor's buffer starts page-aligned, so its rows' alignment is their offset's (TEST-ONLY offsets only)
+bool gpu_ink2_even(const gpu_ink2 *h, int i) {
+    return h && i >= 0 && i < h->n && h->t[i].rows && h->t[i].off % 2 == 0;   // a released tensor (nil) is not
+}
+bool gpu_ink2_nvfp4_words_ok(const gpu_ink2 *h, int i) {
+    return h && i >= 0 && i < h->n && h->t[i].rows && h->t[i].off % 4 == 0;   // no byte kernel on Metal: 4-aligned only
+}
+// device tensor i's memory released at load (its index stays, holding nothing), as on CUDA
+void gpu_ink2_release_view(gpu_ink2 *h, int i) {
+    if (!h || i < 0 || i >= h->n || !h->t[i].rows) return;
+    [h->t[i].rows release];
+    [h->t[i].scale release];
+    h->t[i].rows = h->t[i].scale = nil;
+    h->t[i].bytes = 0;
+}
+void gpu_ink2_test_put_offset(gpu_ink2 *h, int off) { if (h) h->test_put_off = off; }
+// R4.48.71: test hooks gpu.h declares that had no Metal definition (the suite never linked on Metal before): each
+// answers "not run here" as gpu_none.c does, and the suite's checks that need them SKIP
+bool gpu_ink2_test_seg_misaligned(gpu_ink2 *h, const void *w, int n_in, int n_out, int E, const float *esc,
+                                  const int *cnt, const float *x, int off, float *y_route, float *y_shipped) {
+    (void)h; (void)w; (void)n_in; (void)n_out; (void)E; (void)esc; (void)cnt; (void)x; (void)off; (void)y_route;
+    (void)y_shipped;
+    return false;
+}
+bool gpu_ink2_test_scaled_clip(gpu_ink2 *h, float *y, const float *scale, int T, int n, int d, int rs,
+                               float thr, int full, float alpha, float floor_, const int *pos) {
+    (void)h; (void)y; (void)scale; (void)T; (void)n; (void)d; (void)rs; (void)thr; (void)full; (void)alpha;
+    (void)floor_; (void)pos;
+    return false;
+}
+bool gpu_ink2_test_seg_vs_shipped(gpu_ink2 *h, const void *w, int n_in, int n_out, int E, const float *esc,
+                                  const int *cnt, const float *x, float *y_route, float *y_shipped) {
+    (void)h; (void)w; (void)n_in; (void)n_out; (void)E; (void)esc; (void)cnt; (void)x; (void)y_route; (void)y_shipped;
+    return false;
+}
+long gpu_ink2_test_attn_pcores(gpu_ink2 *h) { (void)h; return -1; }
+long gpu_ink2_test_dense_rb(gpu_ink2 *h, int on) { (void)h; (void)on; return -1; }
 bool gpu_ink2_test_tiles(const gpu_ink2 *h, int type, bool scaled) { (void)h; (void)type; (void)scaled; return false; }
 // R4.48.53.1: no Inkling device handle on Metal; the CUDA route's TEST-ONLY allocation refusal has nothing to arm
 void gpu_ink2_test_refuse_alloc(int mode) { (void)mode; }

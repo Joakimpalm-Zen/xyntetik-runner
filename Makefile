@@ -637,7 +637,7 @@ $(OBJDIR)/mldsa_%.o: src/mldsa/%.c $(wildcard src/mldsa/*.h) src/mldsa.h
 $(OBJDIR)/cuda.o: src/cuda.c $(HDR) src/kernels_ptx.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I src -c $< -o $@
-$(OBJDIR)/metal.o: src/metal.m $(HDR) src/kernels_metal.h
+$(OBJDIR)/metal.o: src/metal.m $(HDR) src/kernels_metal.h src/kernels_metal_ink2.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I src -c $< -o $@
 
@@ -2444,8 +2444,11 @@ INKLING2_TINY_CUDA = $(INKLING2_TINY_DENSE) test-inkling2-tiny-f16.gguf test-ink
 # the tiny model's LoRA adapter (an explicit rule: it is not a --dense variant)
 test-inkling2-tiny-lora.gguf: tests/inkling2_tiny.py
 	$(PYTHON) tests/inkling2_tiny.py $@ --lora
+# R4.48.71: on a Metal build the suite compiles without fast math (Apple clang rejects its NaN and infinity constants
+# under fast math, -Wnan-infinity-disabled); a CUDA build's flags are unchanged
+TEST_INKLING2_CUDA_CFLAGS = $(if $(filter -DRUNNER_GPU_METAL,$(GPU_BACKEND_DEF)),$(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contract=off,$(CFLAGS))
 $(TEST_INKLING2_CUDA): $(TEST_INKLING2_CUDA_SRC) $(HDR)
-	$(CC) $(CFLAGS) -I src $(TEST_INKLING2_CUDA_SRC) -o $@ $(LDFLAGS)
+	$(CC) $(TEST_INKLING2_CUDA_CFLAGS) -I src $(TEST_INKLING2_CUDA_SRC) -o $@ $(LDFLAGS)
 .PHONY: test-inkling2-cuda
 test-inkling2-cuda: $(TEST_INKLING2_CUDA) $(INKLING2_TINY_CUDA)
 	@awk '{printf "memory.current %.2f GiB\n", $$1 / 1073741824}' /sys/fs/cgroup/memory.current 2>/dev/null || true
@@ -2453,6 +2456,16 @@ ifeq ($(GPU_BACKEND_DEF),-DRUNNER_GPU_CUDA)
 	flock $${RUNNER_GPU_LOCK:-/tmp/runner-gpu.lock} ./$(TEST_INKLING2_CUDA) $(INKLING2_TINY_CUDA)
 else
 	@echo "inkling2 cuda: SKIP (CUDA-only backend)"
+endif
+# R4.48.71: the same suite (one source, tests/test_inkling2_cuda.c) on the Metal backend: the checks whose pieces the
+# Metal handle runs, the rest SKIP, counted apart from pass (S2 step 1: the handle's own surface and the Inkling
+# library's contraction check; the model-level checks once the products run, step 2 onward)
+.PHONY: test-inkling2-metal
+test-inkling2-metal: $(TEST_INKLING2_CUDA) $(INKLING2_TINY_CUDA)
+ifeq ($(GPU_BACKEND_DEF),-DRUNNER_GPU_METAL)
+	./$(TEST_INKLING2_CUDA) $(INKLING2_TINY_CUDA)
+else
+	@echo "inkling2 metal: SKIP (Metal-only backend)"
 endif
 # R4.48.9: a BENCH, not a test (not in make test): the device attention core at a decode step on Inkling 2 Mini's
 # attention shape, the production pair against the TEST-ONLY reference kernel (tests/bench_inkling2_cuda_core.c)
