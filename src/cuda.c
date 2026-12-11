@@ -15685,6 +15685,50 @@ bool gpu_ink2_kv_post_sync(gpu_ink2_kv *kv, float *host, int up) {
 size_t gpu_ink2_kv_post_bytes(const gpu_ink2_kv *kv) { return kv ? kv->post_bytes : 0; }
 // a ring row's bytes in a kind
 static size_t ink2_ring_rb(int C, int kind) { return kind == 1 ? (size_t)(C / 32) * 34 : sizeof(float) * (size_t)C; }
+// Capture only distinct physical rows the round can overwrite. The history
+// rings are small and copied whole, including the post-convolution device
+// copy. A full-state gate uses n == 0, in physical rather than logical order.
+size_t gpu_ink2_kv_journal_bytes(const gpu_ink2_kv *kv, int n) {
+    if (!kv || n < 0) return 0;
+    size_t bytes = kv->post_bytes;
+    for (int a = 0; a < kv->n_app; a++) {
+        int count = n == 0 || n > kv->rows[a] ? kv->rows[a] : n;
+        bytes += 2 * ((size_t)count * ink2_ring_rb(kv->C[a], kv->kind) +
+                     sizeof(float) * (size_t)kv->hist_rows * (size_t)kv->C[a]);
+    }
+    return bytes;
+}
+
+static bool ink2_journal_copy(CUdeviceptr d, unsigned char **host, size_t bytes, bool restore) {
+    if (!bytes) return true;
+    bool ok = (restore ? cu.MemcpyHtoD(d, *host, bytes) : cu.MemcpyDtoH(*host, d, bytes)) == 0;
+    *host += bytes;
+    return ok;
+}
+
+bool gpu_ink2_kv_journal(gpu_ink2_kv *kv, int pos, int n, void *buf, bool restore) {
+    if (!kv || !buf || pos < 0 || n < 0) return false;
+    gpu_ink2 *h = kv->h;
+    unsigned char *host = buf;
+    pthread_mutex_lock(&h->mu);
+    bool ok = cu.CtxSetCurrent(h->ctx) == 0;
+    for (int a = 0; ok && a < kv->n_app; a++) {
+        const int R = kv->rows[a], count = n == 0 || n > R ? R : n;
+        const int first = n == 0 ? 0 : pos % R, lead = count < R - first ? count : R - first;
+        const size_t rb = ink2_ring_rb(kv->C[a], kv->kind);
+        for (int side = 0; ok && side < 2; side++) {
+            CUdeviceptr d = side ? kv->v[a] : kv->k[a];
+            ok = ink2_journal_copy(d + (size_t)first * rb, &host, (size_t)lead * rb, restore) &&
+                 ink2_journal_copy(d, &host, (size_t)(count - lead) * rb, restore);
+        }
+        const size_t hb = sizeof(float) * (size_t)kv->hist_rows * (size_t)kv->C[a];
+        ok = ok && ink2_journal_copy(kv->hk[a], &host, hb, restore) &&
+                   ink2_journal_copy(kv->hv[a], &host, hb, restore);
+    }
+    ok = ok && ink2_journal_copy(kv->post, &host, kv->post_bytes, restore);
+    pthread_mutex_unlock(&h->mu);
+    return ok;
+}
 // TEST-ONLY (R4.48.8.5): T rows x [T][C] through k_ink2_kv_store_q8 into a zeroed q8 ring of R rows from ring row s0
 // (the wrap in the kernel), the whole ring back into ring_out (R rows of C/32 * 34 bytes)
 bool gpu_ink2_test_kv_store_q8(gpu_ink2 *h, const float *x, int T, int C, int R, int s0, unsigned char *ring_out) {

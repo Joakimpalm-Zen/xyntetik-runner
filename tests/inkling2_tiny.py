@@ -286,7 +286,13 @@ if __name__ == "__main__":
                     help="R4.48.64.22.6.1: H 256 and 2 K/V heads of 64 (a K/V row of 128), so the dense projections can "
                          "hold Q6_K's 256-value blocks and the q8 ring takes the wide decode core; the Makefile writes "
                          "its Q6_K twin from it with Runner's own --rewrite")
+    ap.add_argument("--verify", action="store_true",
+                    help="three passes over 14 of 20 blocks (48 applications), with SWA and dynamic full attention")
     a = ap.parse_args()
+    if a.verify:
+        N_BLOCK, LOOP_START, LOOP_END, PASSES = 20, 3, 17, 3
+        NH, NKV, HD = 6, 2, 128
+        FULL = [b % 6 == 5 for b in range(N_BLOCK)]
     if a.wide:
         H, NKV, HD = 256, 2, 64
     if a.lora:

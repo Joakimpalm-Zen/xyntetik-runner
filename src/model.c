@@ -19774,7 +19774,7 @@ float *model_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
 // is usable only while every recurrent layer remains on the host: the public
 // round snapshot/restore seam checkpoints the host fold, not CUDA's live fold.
 bool model_spec_verify_ok(const model_t *m) {
-    if (m->ink2) return false;   // no speculative decoding on inkling2_loop (its keep path serves --score only)
+    if (m->ink2) return model_inkling2_verify_enabled(m);   // internal C feasibility gate only
     if (!m->gpu) return true;
     // Full offload: only a backend whose hidden states and per-row logits
     // are host-readable (unified memory) can serve the verify walk.
@@ -19821,6 +19821,12 @@ bool model_forward_batch_keep(model_t *m, const int32_t *tokens, int n, int pos)
 }
 
 bool model_forward_verify(model_t *m, const int32_t *tokens, int n, int pos) {
+    // An unarmed Inkling instance retains the existing exact-score keep path.
+    if (m->ink2 && model_inkling2_verify_enabled(m)) {
+        if (!model_inkling2_verify_begin(m, tokens, n, pos)) return false;
+        route_ran(m, RP_KEEP, n);
+        return true;
+    }
     m->spec_exact = true;
     t_mv_exact = true;
     bool ok = model_forward_batch_keep(m, tokens, n, pos);
