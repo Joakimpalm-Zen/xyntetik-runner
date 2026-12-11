@@ -25,6 +25,14 @@ typedef struct {
     int rows_cap;       // rows the buffer holds
     int kept_from;      // the first position the buffer's row 0 is, for model_inkling2_row
     int kept_n;         // rows kept by the last keep_all forward
+    // Stage 2a only. A bounded host journal, lazy and never allocated on a
+    // public decode route. No extra VRAM in the device slot's fit table.
+    bool verify_enabled;
+    bool verify_broken;
+    int verify_pos, verify_n;
+    int32_t verify_ids[8];
+    unsigned char *verify_save;
+    size_t verify_bytes, verify_used;
     int *last_sel;      // [n_app][T][n_used] expert selections from last backward
     int last_sel_n;     // element count of last_sel
     int n_threads;      // thread count configured at runtime init (when m->tp is NULL)
@@ -1801,6 +1809,7 @@ static void alloc_fail_arm(void) {
 }
 float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos, bool want_logits, bool keep_all) {
     ink2_rt *r = rt_of(m);
+    if (r && (r->verify_n || r->verify_broken)) return NULL;
     if (r) r->last_ok = false;
     pthread_once(&alloc_fail_once, alloc_fail_arm);
     // TEST-ONLY: RUNNER_INKLING2_TEST_FWD_FAIL=k refuses this instance's k-th forward (from 0) on ANY route, as an
@@ -1913,13 +1922,191 @@ float *model_inkling2_row(model_t *m, int b) {
     return r->rows + (size_t)b * (size_t)m->n_vocab;
 }
 
+// Cross-pass gates/messages hold token-local activations in the forward
+// scratch (work_fwd/work_dl/work_op or the resident program). They are
+// rebuilt on every call, not a temporal fold. The only persistent inputs to
+// subsequent calls are the physical KV rows, short convolution histories,
+// application cursors and the host/device history ownership flags.
+typedef struct {
+    unsigned char *buf;
+    size_t bytes;
+    bool restore;
+} ink2_journal;
+
+static void journal_span(ink2_journal *j, void *data, size_t bytes) {
+    if (j->buf && bytes) {
+        if (j->restore) memcpy(data, j->buf + j->bytes, bytes);
+        else memcpy(j->buf + j->bytes, data, bytes);
+    }
+    j->bytes += bytes;
+}
+
+// n == 0 is the complete physical state used only by the test gate. CPU
+// sliding buffers compact via memmove instead of modulo writes: journal
+// their whole bounded window only when a compact can happen. Otherwise just
+// copy the written interval. Restore reads the saved k0 before these spans.
+static size_t ink2_state(model_t *m, int pos, int n, void *buf, bool restore) {
+    ink2_rt *r = rt_of(m);
+    ink2_cache *c = &r->c;
+    ink2_journal j = {buf, 0, restore};
+    journal_span(&j, c->n_past, sizeof(int) * (size_t)c->n_app);
+    journal_span(&j, c->k0, sizeof(int) * (size_t)c->n_app);
+    journal_span(&j, &r->seq_block, sizeof r->seq_block);
+    journal_span(&j, &r->post_host_newer, sizeof r->post_host_newer);
+    journal_span(&j, &r->post_dev_newer, sizeof r->post_dev_newer);
+    journal_span(&j, &r->last_was_step, sizeof r->last_was_step);
+    journal_span(&j, m->logits, sizeof(float) * (size_t)m->n_vocab);
+    for (int a = 0; a < c->n_app; a++) {
+        journal_span(&j, c->conv[a], sizeof(float) * c->conv_floats[a]);
+        if (c->k[a]) {
+            const int first = pos - c->k0[a];
+            const bool whole = !n || first + n > c->rows[a];
+            const size_t off = whole ? 0 : (size_t)first * c->rb[a];
+            const size_t bytes = (size_t)(whole ? c->rows[a] : n) * c->rb[a];
+            journal_span(&j, c->k[a] + off, bytes);
+            journal_span(&j, c->v[a] + off, bytes);
+        }
+    }
+    if (r->kv) {
+        const size_t bytes = gpu_ink2_kv_journal_bytes(r->kv, n);
+        if (!bytes || (buf && !gpu_ink2_kv_journal(r->kv, pos, n, j.buf + j.bytes, restore))) return 0;
+        j.bytes += bytes;
+    }
+    return j.bytes;
+}
+
+bool model_inkling2_verify_enabled(const model_t *m) {
+    const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
+    return r && r->verify_enabled;
+}
+
+bool model_inkling2_verify_enable(model_t *m) {
+    ink2_rt *r = m ? rt_of(m) : NULL;
+    if (!r || !r->cache_ok || r->gpu_err || r->verify_broken || m->lora) return false;
+    // The older row-dump instrument owns the keep buffer on every forward,
+    // including solo rows. The C gate reads those rows itself.
+    pthread_once(&rows_dump_once, rows_dump_read);
+    if (rows_dump && *rows_dump) return false;
+    r->verify_enabled = true;
+    return true;
+}
+
+size_t model_inkling2_verify_journal_bytes(const model_t *m) {
+    return model_inkling2_verify_enabled(m) ? ((const ink2_rt *)m->ink2)->verify_bytes : 0;
+}
+
+size_t model_inkling2_test_state_bytes(model_t *m) {
+    return model_inkling2_verify_enabled(m) ? ink2_state(m, 0, 0, NULL, false) : 0;
+}
+
+bool model_inkling2_test_state(model_t *m, void *buf, size_t bytes, bool restore) {
+    if (!model_inkling2_verify_enabled(m) || !buf || !bytes || bytes != model_inkling2_test_state_bytes(m)) return false;
+    ink2_rt *r = rt_of(m);
+    if (r->verify_n || r->gpu_err || r->verify_broken) return false;
+    bool ok = ink2_state(m, 0, 0, buf, restore) == bytes;
+    if (restore) {
+        r->kept_n = 0;
+        r->last_ok = ok;
+        if (!ok) r->verify_broken = true;
+    }
+    return ok;
+}
+
+bool model_inkling2_verify_begin(model_t *m, const int32_t *tokens, int n, int pos) {
+    if (!model_inkling2_verify_enabled(m)) return false;
+    ink2_rt *r = rt_of(m);
+    if (r->verify_n || r->verify_broken || r->gpu_err || m->lora || !tokens ||
+        n < 1 || n > 8 || n > r->rows_cap || pos < 0 || pos > m->n_ctx - n) return false;
+    for (int a = 0; a < r->c.n_app; a++) if (r->c.n_past[a] != pos) return false;
+    for (int k = 0; k < n; k++) if (tokens[k] < 0 || tokens[k] >= r->s.vocab_used) return false;
+    const size_t bytes = ink2_state(m, pos, n, NULL, false);
+    if (!bytes) return false;
+    if (r->verify_bytes < bytes) {
+        unsigned char *save = realloc(r->verify_save, bytes);
+        if (!save) return false;
+        r->verify_save = save;
+        r->verify_bytes = bytes;
+    }
+    if (ink2_state(m, pos, n, r->verify_save, false) != bytes) return false;
+    r->verify_used = bytes;
+    if (!r->rows) {
+        r->rows = malloc(sizeof(float) * (size_t)r->rows_cap * (size_t)m->n_vocab);
+        if (!r->rows) return false;
+    }
+    memcpy(r->verify_ids, tokens, (size_t)n * sizeof *tokens);
+    bool ok = true;
+    // CPU compacted windows need the solo slide schedule to preserve every
+    // physical byte, even if a multi-row chunk's logits agree. CUDA's
+    // resident prompt has modulo rings and the same operation order at T>1.
+    // Gate its row/state identity on the actual card before Stage 2b.
+    if (n > 1 && pos > 0 && r->prompt_on && r->seq_block) {
+        ok = model_inkling2_forward(m, tokens, n, pos, true, true) != NULL;
+        if (ok && !r->step_on) {
+            // Some resident expert formats have a prompt program but no
+            // resident T1 program. Their solo per-op path updates the host
+            // post histories and leaves the device's old copy untouched.
+            // Canonicalize both copies and ownership to that exact image.
+            // Device post histories are the last span of the journal.
+            const size_t post = gpu_ink2_kv_post_bytes(r->kv);
+            ok = post && post <= bytes && r->last_was_step && post_sync(r, 0) &&
+                 gpu_ink2_kv_post_sync(r->kv, (float *)(r->verify_save + bytes - post), 1);
+            if (ok) {
+                r->post_host_newer = true;
+                r->post_dev_newer = false;
+                r->last_was_step = false;
+            }
+        }
+    } else {
+        for (int k = 0; ok && k < n; k++) {
+            float *lg = model_inkling2_forward(m, tokens + k, 1, pos + k, true, false);
+            ok = lg != NULL;
+            if (ok) memcpy(r->rows + (size_t)k * m->n_vocab, lg, sizeof(float) * (size_t)m->n_vocab);
+        }
+    }
+    if (!ok) {
+        if (ink2_state(m, pos, n, r->verify_save, true) != bytes) r->verify_broken = true;
+        r->kept_n = 0;
+        return false;
+    }
+    r->kept_from = pos;
+    r->kept_n = n;
+    r->verify_pos = pos;
+    r->verify_n = n;
+    return true;
+}
+
+bool model_inkling2_verify_commit(model_t *m, int accepted) {
+    if (!model_inkling2_verify_enabled(m)) return false;
+    ink2_rt *r = rt_of(m);
+    const int n = r->verify_n, pos = r->verify_pos;
+    if (!n || accepted < 0 || accepted > n || r->verify_broken || r->gpu_err) return false;
+    r->verify_n = 0;
+    r->kept_n = 0;
+    if (accepted == n) return true;
+    // Restore the pre-round state (including rejected tail bytes), then
+    // refold only the accepted rows with ordinary solo arithmetic. Never
+    // advance a cursor without restoring the associated histories and rows.
+    if (ink2_state(m, pos, n, r->verify_save, true) != r->verify_used) {
+        r->verify_broken = true;
+        return false;
+    }
+    for (int k = 0; k < accepted; k++) {
+        if (!model_inkling2_forward(m, r->verify_ids + k, 1, pos + k, true, false)) {
+            r->verify_broken = true;
+            return false;
+        }
+    }
+    r->last_ok = true;
+    return true;
+}
+
 bool model_inkling2_fit(model_t *m, inkling2_fit *f) {
     ink2_rt *r = rt_of(m);
     memset(f, 0, sizeof *f);
     if (!r) return false;
     f->dense_f32 = r->dense_bytes;
     f->small_f32 = r->small_bytes;
-    f->cache = host_cache_bytes(r);
+    f->cache = host_cache_bytes(r) + r->verify_bytes;   // lazy host-only C gate journal
     f->expert_cache = expert_cache_held(&r->s, r->ec_budget);
     f->mapped = gguf_mapped_size(&m->gf);
     f->logits = sizeof(float) * (uint64_t)m->n_vocab * (uint64_t)((r->rows ? r->rows_cap : 0) + 1);
@@ -1939,6 +2126,7 @@ void model_inkling2_free(model_t *m) {
     if (r->g) ink2g_close(r->g);
     free(r->last_sel);
     free(r->rows);
+    free(r->verify_save);
     free(r);
     m->ink2 = NULL;
 }

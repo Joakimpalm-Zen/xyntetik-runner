@@ -27,6 +27,19 @@ bool   model_inkling2_runtime(model_t *m, const model_params *p);
 // for model_inkling2_row.
 float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos, bool want_logits, bool keep_all);
 float *model_inkling2_row(model_t *m, int b);   // row b of the last keep_all forward
+// Internal feasibility gate, not an engine/CLI drafting capability. Arm only
+// from a focused C caller. Every successful verify must be committed exactly
+// once, with the number of accepted rows (including the pending token).
+bool   model_inkling2_verify_enable(model_t *m);
+bool   model_inkling2_verify_enabled(const model_t *m);
+bool   model_inkling2_verify_begin(model_t *m, const int32_t *tokens, int n, int pos);
+bool   model_inkling2_verify_commit(model_t *m, int accepted);
+size_t model_inkling2_verify_journal_bytes(const model_t *m);
+// TEST-ONLY: the complete physical cache, cursors, histories and latest
+// logits, including unused ring rows. Used by the identity and oracle gate.
+size_t model_inkling2_test_state_bytes(model_t *m);
+bool   model_inkling2_test_state(model_t *m, void *buf, size_t bytes, bool restore);
+
 void   model_inkling2_free(model_t *m);
 // What the engine holds, for --info fit and the load line (bytes): the decoded float32 tensors, the K/V and
 // convolution cache at n_ctx, the most the expert cache can hold (the reference route: its budget, capped at every

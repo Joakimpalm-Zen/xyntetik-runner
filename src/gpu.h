@@ -949,6 +949,13 @@ void gpu_ink2_test_refuse_alloc(int mode);
 bool       gpu_ink2_test_kv_store_q8(gpu_ink2 *h, const float *x, int T, int C, int R, int s0, unsigned char *ring_out);
 size_t     gpu_ink2_kv_bytes(const gpu_ink2_kv *kv);
 void       gpu_ink2_kv_free(gpu_ink2_kv *kv);
+// Verify journal: physical rows at pos..pos+n-1 (wrapping), plus every device
+// convolution history. n == 0 reads/writes the complete state for the C gate.
+// The device post histories are the last span, for per-op T1 reconciliation.
+// All storage belongs to the caller on the host; no device allocation.
+size_t     gpu_ink2_kv_journal_bytes(const gpu_ink2_kv *kv, int n);
+bool       gpu_ink2_kv_journal(gpu_ink2_kv *kv, int pos, int n, void *buf, bool restore);
+
 // R4.48.9 D1d.3b: the post convolutions' device copies of one instance, [n_app][2][hist_rows][H] floats in the host's
 // order (ink2_cache_post_hist: k 0 post_attention, 1 post_mlp), zeroed at init; sync moves all of them at once, up
 // (host -> device, up 1) or down. A resident decode step updates the device copy; the model keeps the newer side.

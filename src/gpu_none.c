@@ -638,6 +638,11 @@ bool gpu_ink2_attn_block(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink2_b
 }
 size_t gpu_ink2_kv_bytes(const gpu_ink2_kv *kv) { (void)kv; return 0; }
 void gpu_ink2_kv_free(gpu_ink2_kv *kv) { (void)kv; }
+size_t gpu_ink2_kv_journal_bytes(const gpu_ink2_kv *kv, int n) { (void)kv; (void)n; return 0; }
+bool gpu_ink2_kv_journal(gpu_ink2_kv *kv, int pos, int n, void *buf, bool restore) {
+    (void)kv; (void)pos; (void)n; (void)buf; (void)restore; return false;
+}
+
 bool gpu_ink2_kv_post_init(gpu_ink2_kv *kv, int H, int hist_rows) { (void)kv; (void)H; (void)hist_rows; return false; }
 bool gpu_ink2_kv_post_sync(gpu_ink2_kv *kv, float *host, int up) { (void)kv; (void)host; (void)up; return false; }
 size_t gpu_ink2_kv_post_bytes(const gpu_ink2_kv *kv) { (void)kv; return 0; }
