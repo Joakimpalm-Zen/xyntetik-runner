@@ -13,6 +13,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+// R4.48.71: the device the notes name. A CUDA build's text is unchanged; on a Metal build the developer switch
+// RUNNER_INKLING2_METAL=1 opts the fast route into the Apple GPU (S2, its own branch: no product runs there yet, so
+// every view stays on the host and the model runs on the CPU)
+#ifdef RUNNER_GPU_METAL
+#define INK2_DEV "Metal"
+#else
+#define INK2_DEV "CUDA"
+#endif
+
 typedef struct {
     ink2_dev_hdr hdr;   // FIRST: the device functions the engine calls through this instance (its views' and cache's dev)
     ink2g *g;
@@ -752,7 +761,7 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
                         const char *dev, bool step_req, bool prompt_req, int reserve_pct, ink2_dev_terms *dry) {
     sh->placed = 'C';
     gpu_ink2 *h = gpu_ink2_bind();
-    if (!h) { snprintf(sh->why, sizeof sh->why, "no CUDA device for inkling2_loop"); return; }
+    if (!h) { snprintf(sh->why, sizeof sh->why, "no " INK2_DEV " device for inkling2_loop"); return; }
     r->gpu = h;   // dev_wanted asks the handle which types its products take
     const size_t T = n_batch > 0 ? (size_t)n_batch : 1, RES = model_inkling2_cuda_kept();
     // step 2a: the attention core on the device when the module has it (TEST-ONLY RUNNER_INKLING2_CUDA_TEST_NO_ATTN=1
@@ -1201,6 +1210,20 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     // The fast CUDA route remains opt-in;
     // a default GPU-allowed load still uses the CPU.
     const char *on = getenv("RUNNER_INKLING2_CUDA");
+#ifdef RUNNER_GPU_METAL
+    // R4.48.71: RUNNER_INKLING2_CUDA is CUDA's: on a Metal build alone it finds no CUDA device, as it always has, and
+    // binds no Metal handle. RUNNER_INKLING2_METAL=1, a developer switch for now, opts the fast route into Metal.
+    const char *mon = getenv("RUNNER_INKLING2_METAL");
+    if (!(mon && !strcmp(mon, "1"))) {
+        if (on && !strcmp(on, "1")) {
+            snprintf(m->route_fallback, sizeof m->route_fallback, "no CUDA device for inkling2_loop");
+            fprintf(stderr, "note: no CUDA device for inkling2_loop; running on the CPU\n");
+            return 0;
+        }
+    } else {
+        on = mon;
+    }
+#endif
     if (!on || strcmp(on, "1")) {
         fprintf(stderr, "note: inkling2_loop runs on the CPU by default; RUNNER_INKLING2_CUDA=1 opts the fast route "
                         "into CUDA\n");
@@ -1220,8 +1243,8 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     }
     char dev[160] = "";
     if (!gpu_available(dev, sizeof dev)) {
-        snprintf(m->route_fallback, sizeof m->route_fallback, "no CUDA device for inkling2_loop");
-        fprintf(stderr, "note: no CUDA device for inkling2_loop; running on the CPU\n");
+        snprintf(m->route_fallback, sizeof m->route_fallback, "no " INK2_DEV " device for inkling2_loop");
+        fprintf(stderr, "note: no " INK2_DEV " device for inkling2_loop; running on the CPU\n");
         return 0;
     }
     const int n_slots = p->n_seq > 1 ? p->n_seq : 1;
@@ -1449,7 +1472,7 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
                  "; bounded by OS video-memory budget (%.2f GB of %.2f GB in use, %.2f GB available)",
                  sh->os_usage / 1e9, sh->os_budget / 1e9, sh->os_avail / 1e9);
     }
-    fprintf(stderr, "inkling2_loop: the weights on CUDA (%s): %d tensors, %.3f GB, their stored rows%s; their products "
+    fprintf(stderr, "inkling2_loop: the weights on " INK2_DEV " (%s): %d tensors, %.3f GB, their stored rows%s; their products "
                     "on the device%s; attention blocks and resident decode when enabled%s%s%s; %zu MiB of the device "
                     "kept free%s\n", dev, r->n_dev,
             gpu_ink2_bytes(r->gpu) / 1e9, made ? "" : ", shared with this file's other instances",
