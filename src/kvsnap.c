@@ -167,6 +167,9 @@ static bool save_one(const engine *e, const char *ctx, int slot_n, jv *req, sbuf
     if (!KS.on)
         return fail(err, 400, "snapshots_off", "KV snapshots are off: start the "
                     "server with --kv-snapshots DIR");
+    if (e && e->m && model_qsa_state_live(e->m))
+        return fail(err, 409, "context_unsupported", "KV snapshots are refused while "
+                    "a Qwen4 sparse-attention index lives beside the KV rows");
     const char *name = jv_str(jv_get(req, "name"), ctx);
     if (!name_ok(name))
         return fail(err, 400, "invalid_value", "a snapshot name is 1 to 64 "
@@ -342,6 +345,9 @@ static bool load_one(engine *e, const char *id, const char *name, bool slot, sbu
     if (!KS.on)
         return fail(err, 400, "snapshots_off", "KV snapshots are off: start the "
                     "server with --kv-snapshots DIR");
+    if (e && e->m && model_qsa_state_live(e->m))
+        return fail(err, 409, "context_unsupported", "KV snapshots are refused while "
+                    "a Qwen4 sparse-attention index lives beside the KV rows");
     if (!name_ok(name))
         return fail(err, 400, "invalid_value", "snapshot must name a snapshot in "
                     "the --kv-snapshots directory ([A-Za-z0-9._-], 1 to 64)");

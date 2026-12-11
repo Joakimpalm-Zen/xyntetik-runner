@@ -1035,9 +1035,10 @@ int model_kv_ring_resolve(int mode, const char **src) {
 // and expert counts (model_routed_expert_bytes, the load's hot-set rule).
 // R6.68.112: head_why, an odd attention head width's CPU reason on a CUDA
 // build, or "" (model_gpu_odd_head_why, the load's own rule).
-typedef struct { uint64_t *kv_dim; uint64_t n_head, head_dim_max, kv_dim_max; int trunk; bool v_shared;
+typedef struct { uint64_t *kv_dim; bool *is_qsa; uint64_t n_head, head_dim_max, kv_dim_max; int trunk; bool v_shared;
                  unsigned kv_formats; uint64_t routed; int n_expert, n_expert_used;
-                 int ctx_cap, n_ctx_train, qsa_budget, qsa_ratio; bool qsa;
+                 int ctx_cap, n_ctx_train, qsa_budget, qsa_ratio, qsa_heads, qsa_dim, qsa_slots;
+                 bool qsa, qsa_all_attn;
                  bool moe_host_default, inference_gated, geometry_unchecked, device_admits; char head_why[200]; } fit_geom;
 
 static bool qwen4_dev_switch_on(void) {
@@ -1134,7 +1135,8 @@ static bool fit_geometry(gguf_file *g, int n_layer, bool mtp, fit_geom *o,
         return false;
     }
     o->kv_dim = calloc((size_t)n_layer, sizeof(uint64_t));
-    if (!o->kv_dim) { model_free_weights(&pm); return false; }
+    o->is_qsa = calloc((size_t)n_layer, sizeof(bool));
+    if (!o->kv_dim || !o->is_qsa) { free(o->kv_dim); free(o->is_qsa); o->kv_dim = NULL; o->is_qsa = NULL; model_free_weights(&pm); return false; }
     o->trunk = pm.n_layer;
     o->n_head = (uint64_t)pm.n_head;
     for (int l = 0; l < n_layer; l++) {
@@ -1157,6 +1159,18 @@ static bool fit_geometry(gguf_file *g, int n_layer, bool mtp, fit_geom *o,
     o->qsa = pm.qsa;
     o->qsa_budget = pm.qsa_budget;
     o->qsa_ratio = pm.qsa_ratio;
+    o->qsa_heads = pm.qwen4_index_heads;
+    o->qsa_dim = pm.qwen4_index_dim;
+    o->qsa_slots = 0;
+    o->qsa_all_attn = pm.qsa;
+    for (int l = 0; l < pm.n_layer; l++) {
+        if (pm.layers[l].idx_wq) {
+            o->is_qsa[l] = true;
+            o->qsa_slots++;
+        } else if (o->kv_dim[l] > 0) {
+            o->qsa_all_attn = false;
+        }
+    }
     o->n_ctx_train = pm.n_ctx_train;
     o->moe_host_default = model_moe_router_host_default(&pm);
     o->inference_gated = pm.qwen4_text_export;
@@ -1189,7 +1203,8 @@ static uint64_t fit_kv_row(uint64_t d, int kind, bool v_shared) {
     }
 }
 
-bool model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, int gpu_mode, model_fit *out) {
+bool model_fit_report(gguf_file *g, int n_ctx_want, int n_batch_want,
+                      bool mtp, int gpu_mode, model_fit *out) {
     memset(out, 0, sizeof(*out));
     char key[128];
     const char *arch = gguf_get_str(g, "general.architecture", "");
@@ -1240,6 +1255,7 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, int gpu_mode, mode
     if (!model_ctx_admit(fit_cap, out->arch, n_ctx_want, &out->n_ctx,
                          out->refused, sizeof out->refused, fit_qsa)) {
         free(geo.kv_dim);
+        free(geo.is_qsa);
         return false;
     }
 
@@ -1283,6 +1299,7 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, int gpu_mode, mode
         out->kv_fp4_per_tok  += fit_kv_row(d, 3, geo.v_shared);
     }
     free(geo.kv_dim);
+    free(geo.is_qsa);
     if (!(geo.kv_formats & MODEL_KV_FMT_Q8)) out->kv_q8_per_tok = 0;
     if (!(geo.kv_formats & MODEL_KV_FMT_K8V4)) out->kv_k8v4_per_tok = 0;
     if (!(geo.kv_formats & MODEL_KV_FMT_FP4)) out->kv_fp4_per_tok = 0;
@@ -1290,6 +1307,18 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, int gpu_mode, mode
     out->kv_q8  = out->kv_q8_per_tok  * (uint64_t)out->n_ctx;
     out->kv_fp4 = out->kv_fp4_per_tok * (uint64_t)out->n_ctx;
     out->kv_k8v4 = out->kv_k8v4_per_tok * (uint64_t)out->n_ctx;
+    out->qsa = geo.qsa;
+    out->n_batch = n_batch_want > 0 ? n_batch_want
+                 : model_batch_default(gpu_mode, plat_ram_bytes());
+    if (out->n_batch > out->n_ctx) out->n_batch = out->n_ctx;
+    if (geo.qsa) {
+        qsa_kv_plan qp = model_qsa_kv_plan((uint64_t)geo.qsa_slots, (uint64_t)out->n_ctx,
+                                           (uint64_t)out->n_batch, 0,
+                                           (uint64_t)geo.qsa_ratio, (uint64_t)geo.qsa_budget,
+                                           (uint64_t)geo.qsa_heads, (uint64_t)geo.qsa_dim,
+                                           0, 0, 0, 0, 1);
+        out->qsa_index_bytes = qp.host_qsa_bytes;
+    }
 
     out->available = plat_ram_available_bytes();
     out->n_seq = 1;
@@ -1430,6 +1459,8 @@ static const char *const MGB_NAMES[MGB_COUNT] = {
     "moe_lq", "moe_lsc", "moe_lflag", "moe_lsel0", "g_scr",
     "qsa_kraw", "qsa_kgrp", "qsa_q", "qsa_k", "qsa_sc", "qsa_keep",
     "qsa_cg", "qsa_cut", "qsa_gap", "qsa_masked", "qsa_fault",
+    "qsa_stage_k", "qsa_stage_v", "qsa_kv_new_k", "qsa_kv_new_v",
+    "qsa_row_map", "qsa_row_pos", "qsa_row_len", "qsa_pos0",
     "batch_logits", "batch_pos", "batch_kcp", "batch_vcp",
 };
 
@@ -1502,7 +1533,9 @@ int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out) {
         ROW(MGB_SHEXP_O,    F * W * S->n_embd);
         ROW(MGB_SHEXP_GATE, F * W);
     }
-    ROW(MGB_ATT,       F * S->att_cols * S->n_head * S->n_ctx);
+    ROW(MGB_ATT,       (S->qsa_paged && S->qsa_all_attn && S->qsa_dev_att_bytes > 0)
+                       ? S->qsa_dev_att_bytes
+                       : F * S->att_cols * S->n_head * S->n_ctx);
     ROW(MGB_VCOL_POS,  I * S->mvb);
     ROW(MGB_VCOL_KCP,  sizeof(uint64_t) * S->mvb);
     ROW(MGB_VCOL_VCP,  sizeof(uint64_t) * S->mvb);
@@ -1520,17 +1553,33 @@ int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out) {
     }
     ROW(MGB_POS_DEV, I * ((W + S->att_cols - 1) / S->att_cols));
     if (S->qsa_dev_slots > 0) {
-        ROW(MGB_QSA_KRAW,   F * S->qsa_dev_slots * S->n_ctx * S->qsa_dim);
+        const uint64_t kcap = S->qsa_kraw_cap ? S->qsa_kraw_cap : S->n_ctx;
+        const uint64_t ssub = S->qsa_score_sub ? S->qsa_score_sub : S->att_cols;
+        ROW(MGB_QSA_KRAW,   F * S->qsa_dev_slots * kcap * S->qsa_dim);
         ROW(MGB_QSA_KGRP,   F * S->qsa_dev_slots * S->qsa_groups * S->qsa_dim);
         ROW(MGB_QSA_Q,      F * W * S->qsa_heads * S->qsa_dim);
         ROW(MGB_QSA_K,      F * W * S->qsa_dim);
-        ROW(MGB_QSA_SC,     F * S->att_cols * S->qsa_groups);
-        ROW(MGB_QSA_KEEP,   S->att_cols * S->qsa_groups);
-        ROW(MGB_QSA_CG,     I * S->att_cols);
-        ROW(MGB_QSA_CUT,    F * S->att_cols);
-        ROW(MGB_QSA_GAP,    F * S->att_cols);
-        ROW(MGB_QSA_MASKED, I * S->att_cols);
-        ROW(MGB_QSA_FAULT,  I * S->att_cols);
+        ROW(MGB_QSA_SC,     F * ssub * S->qsa_groups);
+        ROW(MGB_QSA_KEEP,   ssub * S->qsa_groups);
+        ROW(MGB_QSA_CG,     I * ssub);
+        ROW(MGB_QSA_CUT,    F * ssub);
+        ROW(MGB_QSA_GAP,    F * ssub);
+        ROW(MGB_QSA_MASKED, I * ssub);
+        ROW(MGB_QSA_FAULT,  I * ssub);
+        if (S->qsa_paged) {
+            const uint64_t st_kb = S->qsa_stage_rows * S->qsa_stage_k_row;
+            const uint64_t st_vb = S->qsa_stage_rows * S->qsa_stage_v_row;
+            const uint64_t nw_kb = W * S->qsa_stage_k_row;
+            const uint64_t nw_vb = W * S->qsa_stage_v_row;
+            ROW(MGB_QSA_STAGE_K,  st_kb ? st_kb : 1);
+            ROW(MGB_QSA_STAGE_V,  st_vb ? st_vb : 1);
+            ROW(MGB_QSA_KV_NEW_K, nw_kb ? nw_kb : 1);
+            ROW(MGB_QSA_KV_NEW_V, nw_vb ? nw_vb : 1);
+            ROW(MGB_QSA_ROW_MAP,  I * ssub * S->qsa_max_attend);
+            ROW(MGB_QSA_ROW_POS,  I * ssub * S->qsa_max_attend);
+            ROW(MGB_QSA_ROW_LEN,  I * ssub);
+            ROW(MGB_QSA_POS0,     I * 2);
+        }
     }
     // the recurrent state and scratch (cuda_alloc_recurrent)
     if (S->qwen35) {
@@ -1611,6 +1660,80 @@ int model_gpu_batch_rows(uint64_t mvb, uint64_t n_vocab, model_gpu_row *out) {
     out[2] = (model_gpu_row){ MGB_BATCH_KCP,    sizeof(uint64_t) * mvb };
     out[3] = (model_gpu_row){ MGB_BATCH_VCP,    sizeof(uint64_t) * mvb };
     return 4;
+}
+
+int model_qsa_paged_env(void) {
+    // Test-only switch (RUNNER_TEST_QSA_PAGED): forces resident (0) or paged (1)
+    // QSA K/V placement; auto (-1) uses the 25% VRAM threshold.
+    const char *e = getenv("RUNNER_TEST_QSA_PAGED");
+    if (!e || !*e || strcmp(e, "auto") == 0) return -1;
+    if (strcmp(e, "0") == 0 || strcmp(e, "off") == 0 || strcmp(e, "resident") == 0) return 0;
+    return 1;
+}
+
+qsa_kv_plan model_qsa_kv_plan(uint64_t n_slots, uint64_t n_ctx, uint64_t n_batch,
+                              uint64_t n_head, uint64_t ratio, uint64_t budget,
+                              uint64_t idx_heads, uint64_t idx_dim,
+                              uint64_t k_row_b, uint64_t v_row_b,
+                              uint64_t flat_kv_all, uint64_t vram_budget,
+                              uint64_t slots) {
+    qsa_kv_plan p;
+    memset(&p, 0, sizeof p);
+    if (slots < 1) slots = 1;
+    p.mode = QSA_KV_RESIDENT;
+    p.score_sub = MODEL_GPU_MVB;
+    p.att_ctx = (int)n_ctx;
+    p.k_row_b = k_row_b;
+    p.v_row_b = v_row_b;
+    p.max_attend = budget + ratio;
+    p.vram_budget = vram_budget;
+    p.dev_att_bytes = 4ull * (uint64_t)MODEL_GPU_MVB * n_head * n_ctx;
+    p.why = "dense (context within top_k)";
+    if (!n_slots || !ratio || !idx_dim || n_ctx < budget + ratio) return p;
+
+    p.live = true;
+    int kraw_cap = model_qsa_kraw_cap((int)n_ctx, (int)n_batch, (int)ratio);
+    p.kraw_cap = kraw_cap;
+    uint64_t G = n_ctx / ratio + 1;
+    uint64_t max_attend = budget + ratio;
+    uint64_t att_resident = 4ull * (uint64_t)MODEL_GPU_MVB * n_head * n_ctx;
+
+    int env = model_qsa_paged_env();
+    if (env == 1) {
+        p.mode = QSA_KV_PAGED;
+        p.forced = true;
+        p.why = "forced by RUNNER_TEST_QSA_PAGED=1";
+    } else if (env == 0) {
+        p.mode = QSA_KV_RESIDENT;
+        p.forced = true;
+        p.why = "forced by RUNNER_TEST_QSA_PAGED=0";
+    } else if (vram_budget > 0 && (flat_kv_all + att_resident) * slots > vram_budget / 4) {
+        // Unmeasured 25% threshold picked to keep 128K resident on 16 GB; its
+        // effect on expert offload and prompt activations is not measured.
+        p.mode = QSA_KV_PAGED;
+        p.why = "resident QSA KV + att exceeds 25% of VRAM budget";
+    } else {
+        p.mode = QSA_KV_RESIDENT;
+        p.why = "fits resident in VRAM budget";
+    }
+
+    if (p.mode == QSA_KV_PAGED) {
+        uint64_t sr = n_ctx < (uint64_t)QSA_STAGE_ROWS_MAX ? n_ctx : (uint64_t)QSA_STAGE_ROWS_MAX;
+        if (sr < max_attend) sr = max_attend;
+        p.stage_rows = (int)sr;
+        p.score_sub = QSA_PAGED_SCORE_SUB;
+        p.att_ctx = (int)max_attend;
+        p.dev_att_bytes = 4ull * (uint64_t)p.score_sub * n_head * max_attend;
+        p.stage_kv_bytes = (sr + (uint64_t)GPU_WINDOW_MAX) * (k_row_b + v_row_b) +
+                           2ull * 4ull * (uint64_t)p.score_sub * max_attend +
+                           4ull * (uint64_t)p.score_sub + 8ull;
+    }
+    p.dev_qsa_fixed = 4ull * n_slots * ((uint64_t)kraw_cap + G) * idx_dim +
+                      (4ull + 1ull) * (uint64_t)p.score_sub * G +
+                      (3ull * 4ull + 2ull * 4ull) * (uint64_t)p.score_sub;
+    p.dev_qsa_per_col = 4ull * (idx_heads + 1ull) * idx_dim;
+    p.host_qsa_bytes  = 4ull * n_slots * ((uint64_t)kraw_cap + G) * idx_dim;
+    return p;
 }
 
 // R3.82.6 PR-B: an allowance for the driver's 2 MiB allocation rounding; on
@@ -1724,6 +1847,7 @@ void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64
                           bool moe_hot, bool replay, uint64_t replay_cells,
                           uint64_t k_bytes, uint64_t v_bytes,
                           uint64_t dev_layers, uint64_t kvg_row,
+                          const qsa_kv_plan *qsa_plan,
                           model_gpu_inst_shape *S) {
     memset(S, 0, sizeof *S);
     S->mvb = MODEL_GPU_MVB;
@@ -1846,6 +1970,15 @@ void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64
         S->twin = twin;
         S->limb = limb;
     }
+    if (qsa_plan && qsa_plan->live && qsa_plan->mode == QSA_KV_PAGED) {
+        S->qsa_paged         = true;
+        S->qsa_all_attn      = qsa_plan->all_attn;
+        S->qsa_dev_att_bytes = qsa_plan->dev_att_bytes;
+        S->qsa_stage_rows    = (uint64_t)qsa_plan->stage_rows;
+        S->qsa_stage_k_row   = qsa_plan->k_row_b;
+        S->qsa_stage_v_row   = qsa_plan->v_row_b;
+        S->qsa_max_attend    = qsa_plan->max_attend;
+    }
     if (m->qsa && m->qsa_ratio > 0 && m->qwen4_index_dim > 0 &&
         n_ctx >= (uint64_t)(m->qsa_budget + m->qsa_ratio)) {
         int lim = (int)dev_layers;
@@ -1858,6 +1991,11 @@ void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64
             S->qsa_dim       = (uint64_t)m->qwen4_index_dim;
             S->qsa_heads     = (uint64_t)m->qwen4_index_heads;
             S->qsa_groups    = n_ctx / (uint64_t)m->qsa_ratio + 1ull;
+            S->qsa_kraw_cap  = (uint64_t)(qsa_plan && qsa_plan->kraw_cap > 0
+                                          ? qsa_plan->kraw_cap
+                                          : model_qsa_kraw_cap((int)n_ctx, (int)n_batch, m->qsa_ratio));
+            S->qsa_score_sub = (qsa_plan && qsa_plan->score_sub > 0)
+                             ? (uint64_t)qsa_plan->score_sub : S->att_cols;
         }
     }
 }
@@ -1870,7 +2008,8 @@ void model_gpu_shape_print(const char *tag, const model_gpu_inst_shape *S) {
             "nh=%llu ctx=%llu vocab=%llu lrows=%llu batch=%llu kb=%llu vb=%llu vsh=%d "
             "kvg=%d/%llu/%llu ple=%llu mtp=%d/%llu/%d/%llu hc=%d/%llu/%llu mla=%d/%llu "
             "mg=%d/%llu q8x=%d/%llu sh=%d/%llu tc2=%d/%llu/%d q35=%d/%llu/%llu mb=%d/%llu/%llu "
-            "ag=%d ne=%llu/%llu hot=%d rep=%d/%llu tw=%d lb=%d qsa=%llu/%llu/%llu/%llu raw=%llu allow=%llu)\n",
+            "ag=%d ne=%llu/%llu hot=%d rep=%d/%llu tw=%d lb=%d qsa=%llu/%llu/%llu/%llu/%llu/%d/%llu "
+            "raw=%llu allow=%llu)\n",
             tag,
             (unsigned long long)S->win, (unsigned long long)S->n_layer,
             (unsigned long long)S->n_embd, (unsigned long long)S->xdim,
@@ -1896,6 +2035,8 @@ void model_gpu_shape_print(const char *tag, const model_gpu_inst_shape *S) {
             (int)S->twin, (int)S->limb,
             (unsigned long long)S->qsa_dev_slots, (unsigned long long)S->qsa_dim,
             (unsigned long long)S->qsa_heads, (unsigned long long)S->qsa_groups,
+            (unsigned long long)S->qsa_kraw_cap, (int)S->qsa_paged,
+            (unsigned long long)S->qsa_stage_rows,
             (unsigned long long)raw, (unsigned long long)allow);
 }
 
@@ -2140,7 +2281,7 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
     uint64_t *cost = calloc((size_t)blocks, sizeof(uint64_t));
     uint64_t *c_inst = calloc((size_t)(f->n_layer + 1), sizeof(uint64_t));
     if (!lb || !cost || !c_inst) {
-        free(lb); free(cost); free(c_inst); free(geo.kv_dim);
+        free(lb); free(cost); free(c_inst); free(geo.kv_dim); free(geo.is_qsa);
         model_free_weights(&pm);
         return false;
     }
@@ -2198,7 +2339,7 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
     model_gpu_base_shape(&pm, rec_n, GPU_WINDOW_MIN, (uint64_t)f->n_ctx, (uint64_t)batch,
                          false, false, shexp_on, tc2_on, i8_on, q8x_on,
                          false, twin_on, limb_partial, false, replay_on, replay_cells,
-                         0, 0, 0, 0, &S0);
+                         0, 0, 0, 0, NULL, &S0);
     uint64_t raw0 = 0, allow0 = 0;
     uint64_t C0 = model_gpu_inst_charge(&S0, &raw0, &allow0);
     f->gpu = true;
@@ -2222,7 +2363,7 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
     }
     bool *is_swa = calloc((size_t)f->n_layer, sizeof(bool));
     if (!is_swa) {
-        free(lb); free(cost); free(c_inst); free(geo.kv_dim);
+        free(lb); free(cost); free(c_inst); free(geo.kv_dim); free(geo.is_qsa);
         model_free_weights(&pm);
         return false;
     }
@@ -2232,9 +2373,14 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
     for (int l = 0; window > 0 && l < f->n_layer; l++) f->n_swa_layers += is_swa[l];
     f->kv_ring_rows = rows < f->n_ctx ? rows : 0;
     const uint64_t weights_est = f->weights > f->gathered ? f->weights - f->gathered : f->weights;
+    f->qsa_index_bytes = 0;
     for (int k = 0; k < 4; k++) {
         f->gpu_layers[k] = -1;
         f->kv_ring[k] = false;
+        f->qsa_paged[k] = false;
+        f->qsa_stage_rows[k] = 0;
+        f->qsa_stage_bytes[k] = 0;
+        f->gpu_fixed_k[k] = 0;
         if (!per_tok[k]) continue;
         uint64_t flat_kv = 0, ring_kv = 0;
         for (int l = 0; l < f->n_layer; l++) {
@@ -2246,23 +2392,67 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
         bool ring = f->kv_ring_rows > 0 &&
                     fit_kv_ring_on(f->kv_ring_mode, weights_est, flat_kv, ring_kv, budget, headroom);
         f->kv_ring[k] = ring;
+        // R22.16 PR 4: unified QSA K/V placement (resident vs paged), shared
+        // with cuda.c via model_qsa_kv_plan + model_gpu_base_shape.
+        qsa_kv_plan qp = {0};
+        if (geo.qsa) {
+            uint64_t qsa_flat_one = 0, max_kr = 0, max_vr = 0;
+            for (int l = 0; l < f->n_layer; l++) {
+                if (!geo.is_qsa[l]) continue;
+                uint64_t kr = 0, vr = 0;
+                fit_kv_row_pair(geo.kv_dim[l], k, geo.v_shared, &kr, &vr);
+                qsa_flat_one += (kr + vr) * (uint64_t)f->n_ctx;
+                if (kr > max_kr) max_kr = kr;
+                if (vr > max_vr) max_vr = vr;
+            }
+            qp = model_qsa_kv_plan((uint64_t)geo.qsa_slots, (uint64_t)f->n_ctx, (uint64_t)batch,
+                                   geo.n_head, (uint64_t)geo.qsa_ratio, (uint64_t)geo.qsa_budget,
+                                   (uint64_t)geo.qsa_heads, (uint64_t)geo.qsa_dim,
+                                   max_kr, max_vr, qsa_flat_one, budget, slots);
+            qp.all_attn = geo.qsa_all_attn && !f->mtp;
+            if (qp.live) {
+                f->qsa_paged[k] = (qp.mode == QSA_KV_PAGED);
+                f->qsa_stage_rows[k] = qp.stage_rows;
+                f->qsa_stage_bytes[k] = qp.stage_kv_bytes;
+                f->qsa_index_bytes = qp.host_qsa_bytes;
+            }
+        }
+        const qsa_kv_plan *qpp = qp.live ? &qp : NULL;
+        bool qsa_paged = qp.live && qp.mode == QSA_KV_PAGED;
+        model_gpu_inst_shape S0k;
+        model_gpu_base_shape(&pm, rec_n, GPU_WINDOW_MIN, (uint64_t)f->n_ctx, (uint64_t)batch,
+                             false, false, shexp_on, tc2_on, i8_on, q8x_on,
+                             false, twin_on, limb_partial, false, replay_on, replay_cells,
+                             0, 0, 0, 0, qpp, &S0k);
+        uint64_t raw0k = 0, allow0k = 0;
+        uint64_t C0k = model_gpu_inst_charge(&S0k, &raw0k, &allow0k);
+        uint64_t fixed_k = C0k * slots + batch_c + headroom;
+        cuda_charge_add(&fixed_k, tables);
+        f->gpu_fixed_k[k] = fixed_k;
+        if (k == 0) {
+            f->gpu_fixed = fixed_k;
+            f->gpu_inst_raw = raw0k;
+            f->gpu_inst_allow = allow0k;
+        }
         // Per-prefix instance charges C[0..n_layer] directly from the table,
-        // so KV, KV gather, and driver allowance telescope to the exact byte.
+        // so KV, KV gather, QSA staging, and driver allowance telescope to the exact byte.
         uint64_t k_acc = 0, v_acc = 0, kvg_acc = 0;
-        c_inst[0] = C0;
+        c_inst[0] = C0k;
         for (int l = 0; l < f->n_layer; l++) {
-            uint64_t kr = 0, vr = 0, gkr = 0, gvr = 0;
-            fit_kv_row_pair(geo.kv_dim[l], k, geo.v_shared, &kr, &vr);
-            uint64_t lrows = (uint64_t)(ring && is_swa[l] ? rows : f->n_ctx);
-            k_acc += kr * lrows;
-            v_acc += vr * lrows;
-            fit_kv_row_pair((uint64_t)model_kv_dim(&pm, l), k, geo.v_shared, &gkr, &gvr);
-            kvg_acc += gkr + gvr;
+            if (!(qsa_paged && geo.is_qsa[l])) {
+                uint64_t kr = 0, vr = 0, gkr = 0, gvr = 0;
+                fit_kv_row_pair(geo.kv_dim[l], k, geo.v_shared, &kr, &vr);
+                uint64_t lrows = (uint64_t)(ring && is_swa[l] ? rows : f->n_ctx);
+                k_acc += kr * lrows;
+                v_acc += vr * lrows;
+                fit_kv_row_pair((uint64_t)model_kv_dim(&pm, l), k, geo.v_shared, &gkr, &gvr);
+                kvg_acc += gkr + gvr;
+            }
             model_gpu_inst_shape Sl;
             model_gpu_base_shape(&pm, rec_n, GPU_WINDOW_MIN, (uint64_t)f->n_ctx, (uint64_t)batch,
                                  false, false, shexp_on, tc2_on, i8_on, q8x_on,
-                                 kvg_on, twin_on, limb_partial, false, replay_on, replay_cells,
-                                 k_acc, v_acc, (uint64_t)(l + 1), kvg_acc, &Sl);
+                                 kvg_on && !qsa_paged, twin_on, limb_partial, false, replay_on, replay_cells,
+                                 k_acc, v_acc, (uint64_t)(l + 1), kvg_acc, qpp, &Sl);
             c_inst[l + 1] = model_gpu_inst_charge(&Sl, NULL, NULL);
         }
         // Full-split candidate shape: includes limb (when full offload takes it)
@@ -2277,15 +2467,15 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
         model_gpu_inst_shape Sfull;
         model_gpu_base_shape(&pm, rec_n, GPU_WINDOW_MIN, (uint64_t)f->n_ctx, (uint64_t)batch,
                              f->mtp, f->mtp && pm.qwen35, shexp_on, tc2_on, i8_on, q8x_on,
-                             kvg_on, twin_on, limb_full, false, replay_on, replay_cells,
-                             k_acc + mtp_k, v_acc + mtp_v, (uint64_t)f->n_layer, kvg_acc, &Sfull);
+                             kvg_on && !qsa_paged, twin_on, limb_full, false, replay_on, replay_cells,
+                             k_acc + mtp_k, v_acc + mtp_v, (uint64_t)f->n_layer, kvg_acc, qpp, &Sfull);
         uint64_t raw_full = 0, allow_full = 0;
         uint64_t C_full = model_gpu_inst_charge(&Sfull, &raw_full, &allow_full);
         uint64_t full_extra = out + mtp_w +
                               (C_full > c_inst[f->n_layer] ? (C_full - c_inst[f->n_layer]) * slots : 0);
 
         int G = 0;
-        uint64_t used = f->gpu_fixed, dev_w = 0;
+        uint64_t used = fixed_k, dev_w = 0;
         bool is_full = false;
         if (used <= budget) {
             for (int l = 0; l < f->n_layer; l++) {
@@ -2313,6 +2503,7 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
             } else {
                 uint64_t kg = 0, vg = 0, kvgg = 0;
                 for (int l = 0; l < G; l++) {
+                    if (qsa_paged && geo.is_qsa[l]) continue;
                     uint64_t kr = 0, vr = 0, gkr = 0, gvr = 0;
                     fit_kv_row_pair(geo.kv_dim[l], k, geo.v_shared, &kr, &vr);
                     uint64_t lrows = (uint64_t)(ring && is_swa[l] ? rows : f->n_ctx);
@@ -2323,8 +2514,8 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
                 model_gpu_inst_shape Schosen;
                 model_gpu_base_shape(&pm, rec_n, GPU_WINDOW_MIN, (uint64_t)f->n_ctx, (uint64_t)batch,
                                      false, false, shexp_on, tc2_on, i8_on, q8x_on,
-                                     kvg_on && G >= 1, twin_on, limb_partial, false, replay_on, replay_cells,
-                                     kg, vg, (uint64_t)G, kvgg, &Schosen);
+                                     kvg_on && !qsa_paged && G >= 1, twin_on, limb_partial, false, replay_on, replay_cells,
+                                     kg, vg, (uint64_t)G, kvgg, qpp, &Schosen);
                 model_gpu_inst_charge(&Schosen, &f->gpu_inst_raw, &f->gpu_inst_allow);
                 if (getenv("RUNNER_DEBUG_VRAM")) model_gpu_shape_print("fit", &Schosen);
             }
@@ -2336,13 +2527,15 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
         f->gpu_layers[k] = G;
         f->gpu_used[k] = used;
         f->gpu_weights[k] = dev_w;
-        f->host_need[k] = host_w + (ring ? ring_kv : per_tok[k] * (uint64_t)f->n_ctx * slots);
+        f->host_need[k] = host_w + (ring ? ring_kv : per_tok[k] * (uint64_t)f->n_ctx * slots)
+                        + (qp.live ? qp.host_qsa_bytes * slots : 0);
     }
     free(is_swa);
     free(lb);
     free(cost);
     free(c_inst);
     free(geo.kv_dim);
+    free(geo.is_qsa);
     model_free_weights(&pm);
     return true;
 }
@@ -2356,7 +2549,7 @@ model_fit_decision model_fit_decide(const model_fit *f, bool device) {
     d.code = FIT_PAGES;
     for (int k = FIT_KV_F16; k <= FIT_KV_FP4; k++) {
         if (device ? f->gpu_layers[k] < 0 : k != FIT_KV_F16 && !kv[k]) continue;
-        uint64_t need = device ? f->host_need[k] : f->hot + kv[k] * slots;
+        uint64_t need = device ? f->host_need[k] : f->hot + (kv[k] + f->qsa_index_bytes) * slots;
         if (need <= d.budget_bytes) {
             d.code = k == FIT_KV_F16 ? FIT_FITS : FIT_FITS_WITH_KV;
             d.kv_format = k;
@@ -8131,28 +8324,30 @@ static bool runtime_buffers(model_t *m, int n_ctx, int B, int q_dim, int kv_dim,
         }
     }
     if (m->qsa && n_ctx >= m->qsa_budget + m->qsa_ratio) {
-        // R22.11: the indexer's state, only where a row can see more complete
-        // groups than the budget (below that every row attends every position
-        // and the selection is the whole causal span)
+        // R22.11, R22.16 PR 4: the indexer's state, only where a row can see
+        // more complete groups than the budget. Raw keys use a bounded ring of
+        // qsa_kraw_cap rows (multiple of qsa_ratio) so 1M context costs MiB
+        // instead of 5 GiB; CPU qsa_score/qsa_keep are allocated at load in
+        // model_alloc_runtime only when at least one QSA layer runs on the CPU
+        // (full-offload CUDA pays 0 host bytes for them).
         int ns = 0;
         // the trunk's layers, then the MTP head's block at n_layer when it is bound (R22.15)
         m->qsa_slot = malloc(sizeof(int) * (size_t)(m->n_layer + 1));
         if (!m->qsa_slot) return false;
         for (int l = 0; l <= m->n_layer; l++) m->qsa_slot[l] = m->layers[l].idx_wq ? ns++ : -1;
         size_t D = (size_t)m->qwen4_index_dim, H = (size_t)m->qwen4_index_heads;
-        m->qsa_n_slots = ns;
-        m->qsa_groups  = n_ctx / m->qsa_ratio + 1;
+        m->qsa_n_slots  = ns;
+        m->qsa_groups   = n_ctx / m->qsa_ratio + 1;
+        m->qsa_kraw_cap = model_qsa_kraw_cap(n_ctx, B, m->qsa_ratio);
         size_t G = (size_t)m->qsa_groups;
-        m->qsa_kraw   = malloc(sizeof(float) * (size_t)ns * (size_t)n_ctx * D);
-        m->qsa_kgrp   = malloc(sizeof(float) * (size_t)ns * G * D);
+        m->qsa_kraw   = calloc((size_t)ns * (size_t)m->qsa_kraw_cap * D, sizeof(float));
+        m->qsa_kgrp   = calloc((size_t)ns * G * D, sizeof(float));
         m->qsa_q      = malloc(sizeof(float) * (size_t)B * H * D);
         m->qsa_k      = malloc(sizeof(float) * (size_t)B * D);
-        m->qsa_score  = malloc(sizeof(float) * (size_t)B * 2 * G);
         m->qsa_gap    = calloc((size_t)B, sizeof(float));
-        m->qsa_keep   = calloc((size_t)B * G, 1);
         m->qsa_masked = calloc((size_t)B, 1);
-        if (!ns || !m->qsa_kraw || !m->qsa_kgrp || !m->qsa_q || !m->qsa_k || !m->qsa_score ||
-            !m->qsa_gap || !m->qsa_keep || !m->qsa_masked)
+        if (!ns || !m->qsa_kraw || !m->qsa_kgrp || !m->qsa_q || !m->qsa_k ||
+            !m->qsa_gap || !m->qsa_masked)
             return false;
     }
     m->xb     = malloc(sizeof(float) * (size_t)B * xdim);
@@ -8540,6 +8735,22 @@ static void runtime_report(const model_t *m, size_t kv_bytes, size_t k_bytes) {
     fprintf(stderr, "%-24s %.1f\n", "rope base", m->rope_base);
 }
 
+bool model_qsa_ensure_cpu_scratch(model_t *m) {
+    if (!m || !m->qsa_kraw || (m->qsa_score && m->qsa_keep)) return true;
+    if (m->n_batch <= 0 || m->qsa_groups <= 0) return false;
+    size_t B = (size_t)m->n_batch, G = (size_t)m->qsa_groups;
+    if (B > SIZE_MAX / (2 * sizeof(float)) || G > (SIZE_MAX / (2 * sizeof(float))) / B)
+        return false;
+    if (!m->qsa_score) m->qsa_score = malloc(sizeof(float) * B * 2 * G);
+    if (!m->qsa_keep)  m->qsa_keep  = calloc(B * G, 1);
+    if (!m->qsa_score || !m->qsa_keep) {
+        free(m->qsa_score); m->qsa_score = NULL;
+        free(m->qsa_keep);  m->qsa_keep  = NULL;
+        return false;
+    }
+    return true;
+}
+
 static bool model_alloc_runtime(model_t *m, const model_params *p) {
     // The gguf handle and the architecture name come off the model rather than
     // out of the bind function's locals, because on a shared-weights hit the
@@ -8590,6 +8801,21 @@ static bool model_alloc_runtime(model_t *m, const model_params *p) {
         model_params cpu = *p;
         cpu.gpu_mode = GPU_OFF;
         return model_alloc_runtime(m, &cpu);
+    }
+
+    // R22.16 PR 4: allocate CPU QSA selection scratch at load ONLY when the CPU
+    // route will run at least one QSA layer (--gpu off, GPU decline, a partial
+    // split leaving a QSA layer on the host, or a bound MTP head at n_layer).
+    // OOM is a load refusal, never a mid-request exit, and full-offload CUDA
+    // without an indexed MTP head pays 0 host bytes.
+    if (m->qsa_kraw && !m->qsa_score) {
+        bool cpu_qsa = !m->gpu;
+        if (m->gpu) {
+            const int top = m->n_layer + (m->mtp_ready ? 1 : 0);
+            for (int l = m->gpu_layers; l < top; l++)
+                if (m->layers[l].idx_wq) { cpu_qsa = true; break; }
+        }
+        if (cpu_qsa && !model_qsa_ensure_cpu_scratch(m)) return false;
     }
 
     if (p->verbose) runtime_report(m, kv_bytes, k_bytes);
@@ -18512,13 +18738,18 @@ NUM_STAGE void attn_qsa(model_t *m, const fwd_layer *c) {
     if (!live && !trace) return;
     if (live) {
         const int H = m->qwen4_index_heads, D = m->qwen4_index_dim, G = m->qsa_groups;
-        const int slot = m->qsa_slot[l];
+        const int slot = m->qsa_slot[l], cap = m->qsa_kraw_cap;
+        if (!m->qsa_score || !m->qsa_keep) {
+            fprintf(stderr, "fatal: CPU attn_qsa reached without QSA selection scratch "
+                    "(layer %d, pos %d)\n", l, pos);
+            abort();
+        }
         mv_part pr[2] = {
             { m->qsa_q, H * D, ly->idx_wq, H * D, NULL },
             { m->qsa_k, D, ly->idx_wk, D, NULL },
         };
         matvec_b_parts(m->tp, pr, 2, m->xb, c->xdim, c->n_embd, n);
-        float *kraw = m->qsa_kraw + (size_t)slot * (size_t)m->n_ctx * (size_t)D;
+        float *kraw = m->qsa_kraw + (size_t)slot * (size_t)cap * (size_t)D;
         float *kgrp = m->qsa_kgrp + (size_t)slot * (size_t)G * (size_t)D;
         const int rd = model_qsa_rope_dim(m, l);
         for (int b = 0; b < n; b++) {
@@ -18527,13 +18758,13 @@ NUM_STAGE void attn_qsa(model_t *m, const fwd_layer *c) {
             qk_norm(q, ly->idx_qnorm, H, D, m->rms_eps);
             if (rd > 0)
                 for (int h = 0; h < H; h++) rope_head(m, q + (size_t)h * (size_t)D, l, p);
-            memcpy(kraw + (size_t)p * (size_t)D, m->qsa_k + (size_t)b * (size_t)D,
+            memcpy(kraw + (size_t)(p % cap) * (size_t)D, m->qsa_k + (size_t)b * (size_t)D,
                    sizeof(float) * (size_t)D);
             if ((p + 1) % R) continue;
             // p completes group g: its key, from the raw keys of its R positions
             int g = p / R;
             float *kg = kgrp + (size_t)g * (size_t)D;
-            const float *r0 = kraw + (size_t)g * (size_t)R * (size_t)D;
+            const float *r0 = kraw + (size_t)(((size_t)g * (size_t)R) % (size_t)cap) * (size_t)D;
             for (int i = 0; i < D; i++) {
                 float sum = r0[i];
                 for (int r = 1; r < R; r++) sum += r0[(size_t)r * (size_t)D + i];
@@ -19232,6 +19463,11 @@ static void gpu_release_to_cpu(model_t *m, const char *why, const char *then, bo
     snprintf(m->route_fallback, sizeof m->route_fallback, "%s", why);
     if (lost) m->gpu_lost = true;
     gpu_disable(m);
+    if (!model_qsa_ensure_cpu_scratch(m)) {
+        fprintf(stderr, "gpu: out of memory allocating CPU QSA selection scratch on fallback; "
+                "ending the forward\n");
+        m->kv_sync_failed = true;
+    }
 }
 
 static void gpu_runtime_failure(model_t *m) {
@@ -20263,6 +20499,7 @@ bool model_batch_decode(model_batch *b, const int *idx, const int32_t *tok,
                     break;
                 }
                 gpu_runtime_failure(m);
+                if (m->kv_sync_failed) rescued = false;
             }
             gpu_batch_release_orphaned(b->gb);
             if (!rescued) return false;
@@ -20362,14 +20599,19 @@ const char *model_pooling_name(uint32_t pooling_type) {
 // aside so the forward runs on the CPU. Set aside only for this forward: no
 // device forward runs meanwhile, so nothing can release the backend under
 // the saved pointer.
-static void *hidden_rows_begin(model_t *m) {
-    void *save_gpu = NULL;
+static bool hidden_rows_begin(model_t *m, void **save_gpu) {
+    *save_gpu = NULL;
     if (m->gpu && m->gpu_layers >= m->n_layer && !gpu_hidden_rows_ok(m)) {
-        save_gpu = m->gpu;
+        if (!model_qsa_ensure_cpu_scratch(m)) {
+            fprintf(stderr, "error: out of memory allocating CPU QSA selection scratch "
+                    "for host hidden-state forward\n");
+            return false;
+        }
+        *save_gpu = m->gpu;
         m->gpu = NULL;
     }
     m->want_hidden = true;
-    return save_gpu;
+    return true;
 }
 
 static void hidden_rows_end(model_t *m, void *save_gpu) {
@@ -20387,7 +20629,8 @@ bool model_embed(model_t *m, const int32_t *toks, int n, float *out,
     memset(out, 0, sizeof(float) * m->n_embd);
     float *tmp = malloc(sizeof(float) * m->n_embd);
     if (!tmp) return false;
-    void *save_gpu = hidden_rows_begin(m);
+    void *save_gpu = NULL;
+    if (!hidden_rows_begin(m, &save_gpu)) { free(tmp); return false; }
     for (int i = 0; i < n; ) {
         if (stop && stop(stop_ud)) {
             free(tmp);
@@ -20396,6 +20639,11 @@ bool model_embed(model_t *m, const int32_t *toks, int n, float *out,
         }
         int chunk = n - i < m->n_batch ? n - i : m->n_batch;
         model_forward_batch(m, toks + i, chunk, i, false);
+        if (m->kv_sync_failed) {
+            free(tmp);
+            hidden_rows_end(m, save_gpu);
+            return false;
+        }
         // last-token pooling reads only the final position of the final
         // chunk; the earlier chunks still run, for the KV they leave behind
         for (int b = last ? (i + chunk == n ? chunk - 1 : chunk) : 0;
@@ -20425,10 +20673,15 @@ bool model_hidden_states(model_t *m, const int32_t *toks, int n, float *out) {
     if (m->ink2) return false;   // no hidden rows here (model_embed)
     if (n <= 0 || n > m->n_ctx || m->hyper_conn) return false;
     model_rope_for_len(m, n);   // R4.40: one sequence of n tokens
-    void *save_gpu = hidden_rows_begin(m);
+    void *save_gpu = NULL;
+    if (!hidden_rows_begin(m, &save_gpu)) return false;
     for (int i = 0; i < n; ) {
         int chunk = n - i < m->n_batch ? n - i : m->n_batch;
         model_forward_batch(m, toks + i, chunk, i, false);
+        if (m->kv_sync_failed) {
+            hidden_rows_end(m, save_gpu);
+            return false;
+        }
         for (int b = 0; b < chunk; b++)
             xnorm(m, out + (size_t)(i + b) * m->n_embd,
                   m->x + (size_t)b * m->n_embd, m->out_norm_w, m->out_norm_b,

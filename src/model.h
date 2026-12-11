@@ -693,12 +693,12 @@ typedef struct {
     // normed, rotated key, both indexed by position like the KV rows, so a
     // rewind and a re-feed rewrite them as they rewrite the cache.
     bool   qsa;
-    int    qsa_ratio, qsa_budget, qsa_n_slots, qsa_groups;  // qsa_groups: n_ctx / ratio + 1
+    int    qsa_ratio, qsa_budget, qsa_n_slots, qsa_groups, qsa_kraw_cap; // qsa_groups: n_ctx / ratio + 1
     // the context was held to qsa_budget for a device route (runtime_context); if the device then does not
     // start, model_alloc_runtime decides the context again for the CPU route (R22.11 PR 3a)
     bool   qsa_device_held;
     int   *qsa_slot;                         // [n_layer + 1]: the trunk's, then the MTP head's block (R22.15)
-    float *qsa_kraw, *qsa_kgrp;              // [slots][n_ctx][dim], [slots][qsa_groups][dim]
+    float *qsa_kraw, *qsa_kgrp;              // [slots][qsa_kraw_cap][dim], [slots][qsa_groups][dim]
     float *qsa_q, *qsa_k;                    // scratch [B][heads * dim], [B][dim]
     float *qsa_score;                        // scratch [B][2 * qsa_groups]
     float *qsa_gap;                          // [B]: last kept minus first dropped score
@@ -1895,6 +1895,14 @@ typedef struct {
     int      kv_ring_mode, n_batch;
     bool     kv_ring[4];
     int      kv_ring_rows, n_swa_layers;
+    // R22.16 PR 4: Qwen4 sparse-attention paged K/V placement per KV format
+    // (computed by model_qsa_kv_plan, shared with cuda.c).
+    bool     qsa;
+    bool     qsa_paged[4];
+    int      qsa_stage_rows[4];
+    uint64_t qsa_stage_bytes[4];
+    uint64_t qsa_index_bytes;
+    uint64_t gpu_fixed_k[4];     // per-KV-format fixed GPU charge (f16/q8/k8v4/fp4)
     // R6.68.29: why the loader would refuse this file, when model_fit_report
     // returns false because its plan did (the loader's own reason); "" else
     char     refused[240];
@@ -1941,8 +1949,8 @@ gpu_layer_charge model_cuda_layer_charge(gguf_file *g, int layer, bool host_expe
 
 // R22.11: the checked Qwen4 geometry a text export's structure equals, or NULL
 const char *qwen4_checked_geometry(const model_t *m);
-bool        model_fit_report(gguf_file *g, int n_ctx_want, bool mtp, int gpu_mode,
-                             model_fit *out);
+bool        model_fit_report(gguf_file *g, int n_ctx_want, int n_batch_want,
+                             bool mtp, int gpu_mode, model_fit *out);
 // RUNNER_DEBUG_VRAM: the fit's geometry line, the shape of a load's own
 void        model_fit_print_geometry(gguf_file *g, const model_fit *f);
 model_fit_decision model_fit_decide(const model_fit *f, bool device);
@@ -1970,6 +1978,64 @@ typedef struct { uint64_t per_col, fixed; } gpu_act_cost;
 gpu_act_cost model_gpu_act_cost(uint64_t n_embd, uint64_t xdim, uint64_t q_dim,
                                 uint64_t kv_dim, uint64_t n_ff, uint64_t n_head,
                                 uint64_t n_ctx, uint64_t n_vocab);
+// R22.16 PR 4: bounded ring capacity (in rows, rounded up to a multiple of
+// ratio so every group's R consecutive raw keys stay contiguous) for QSA raw
+// index keys. Caps raw keys to a few MiB even at 1M context while preserving
+// rollback slack across group boundaries. Takes the same (n_ctx, n_batch,
+// ratio) in model_fit_report, model_qsa_kv_plan, and model_load_internal.
+static inline int model_qsa_kraw_cap(int n_ctx, int n_batch, int ratio) {
+    if (ratio <= 0 || n_ctx <= 0) return 0;
+    int need = n_batch > GPU_WINDOW_MAX ? n_batch : GPU_WINDOW_MAX;
+    need += ratio * 16;
+    int cap = ((need + ratio - 1) / ratio) * ratio;
+    int n_ctx_r = ((n_ctx + ratio - 1) / ratio) * ratio;
+    return cap < n_ctx_r ? cap : n_ctx_r;
+}
+
+typedef enum {
+    QSA_KV_RESIDENT = 0,
+    QSA_KV_PAGED    = 1,
+} qsa_kv_mode;
+
+enum { QSA_PAGED_SCORE_SUB = 16, QSA_STAGE_ROWS_MAX = 16384 };
+
+// R22.16 PR 4: ONE placement calculation for Qwen4 sparse-attention K/V,
+// consumed by both --info fit (model_fit_gpu) and the CUDA loader (cuda.c).
+typedef struct {
+    qsa_kv_mode mode;
+    bool        live;            // n_ctx >= qsa_budget + qsa_ratio
+    bool        forced;          // set by RUNNER_TEST_QSA_PAGED=1|0
+    bool        all_attn;        // every device attention layer is paged QSA (compacts g->att)
+    int         stage_rows;      // 1-layer shared device staging rows (paged), else 0
+    int         score_sub;       // QSA score/keep sub-tile rows (16 paged, 64 resident)
+    int         att_ctx;         // g->att width per (col, head): budget+ratio (paged) or n_ctx
+    int         kraw_cap;        // bounded raw-key ring rows per QSA layer (multiple of ratio)
+    uint64_t    k_row_b;         // max K row bytes across QSA layers
+    uint64_t    v_row_b;         // max own V row bytes across QSA layers
+    uint64_t    max_attend;      // budget + ratio
+    uint64_t    vram_budget;     // VRAM budget consumed by the placement decision
+    uint64_t    stage_kv_bytes;  // device staging K+V + new-tile K+V + row_map/pos/len (per instance)
+    uint64_t    dev_att_bytes;   // g->att bytes (per instance)
+    uint64_t    dev_qsa_fixed;   // qsa_kraw + qsa_kgrp + score/keep/meta bytes (per instance)
+    uint64_t    dev_qsa_per_col; // (H + 1) * D * 4 bytes per window column
+    uint64_t    host_qsa_bytes;  // host qsa_kraw + qsa_kgrp bytes (per instance)
+    const char *why;
+} qsa_kv_plan;
+
+// Resolve RUNNER_TEST_QSA_PAGED: -1 auto, 0 resident, 1 paged.
+int model_qsa_paged_env(void);
+
+// Unified QSA placement calculation for one (KV format, VRAM budget, slots).
+qsa_kv_plan model_qsa_kv_plan(uint64_t n_slots, uint64_t n_ctx, uint64_t n_batch,
+                              uint64_t n_head, uint64_t ratio, uint64_t budget,
+                              uint64_t idx_heads, uint64_t idx_dim,
+                              uint64_t k_row_b, uint64_t v_row_b,
+                              uint64_t flat_kv_all, uint64_t vram_budget,
+                              uint64_t slots);
+// Ensure host QSA selection scratch (qsa_score, qsa_keep) is allocated when
+// QSA is live. Called at load for CPU/partial-split routes and at every
+// runtime GPU->CPU hand-over (gpu_release_to_cpu, hidden_rows_begin).
+bool model_qsa_ensure_cpu_scratch(model_t *m);
 // R3.46: what a hybrid's recurrent layers add to one device instance beyond
 // the attention activations, as cuda_alloc_recurrent allocates it at the
 // narrowest window: the fold (qwen35's Gated DeltaNet) or the conv window
@@ -2006,6 +2072,8 @@ typedef enum {
     MGB_MOE_LQ, MGB_MOE_LSC, MGB_MOE_LFLAG, MGB_MOE_LSEL0, MGB_G_SCR,
     MGB_QSA_KRAW, MGB_QSA_KGRP, MGB_QSA_Q, MGB_QSA_K, MGB_QSA_SC, MGB_QSA_KEEP,
     MGB_QSA_CG, MGB_QSA_CUT, MGB_QSA_GAP, MGB_QSA_MASKED, MGB_QSA_FAULT,
+    MGB_QSA_STAGE_K, MGB_QSA_STAGE_V, MGB_QSA_KV_NEW_K, MGB_QSA_KV_NEW_V,
+    MGB_QSA_ROW_MAP, MGB_QSA_ROW_POS, MGB_QSA_ROW_LEN, MGB_QSA_POS0,
     // the gate batch (gpu_batch_create), once per batch of slots
     MGB_BATCH_LOGITS, MGB_BATCH_POS, MGB_BATCH_KCP, MGB_BATCH_VCP,
     MGB_COUNT
@@ -2041,8 +2109,11 @@ typedef struct {
     // sparse MoE: experts, picks a token (clamped), and the routes taken
     uint64_t n_expert, moe_used; bool moe_hot, replay; uint64_t replay_cells;
     bool twin, limb;
-    // Qwen4 sparse attention (QSA): offloaded QSA layers, indexer geometry, and group count
-    uint64_t qsa_dev_slots, qsa_dim, qsa_heads, qsa_groups;
+    // Qwen4 sparse attention (QSA): offloaded QSA layers, indexer geometry,
+    // bounded raw-key ring capacity, and (when paged) 1-layer K/V staging.
+    uint64_t qsa_dev_slots, qsa_dim, qsa_heads, qsa_groups, qsa_kraw_cap, qsa_score_sub;
+    bool     qsa_paged, qsa_all_attn;
+    uint64_t qsa_dev_att_bytes, qsa_stage_rows, qsa_stage_k_row, qsa_stage_v_row, qsa_max_attend;
 } model_gpu_inst_shape;
 // The rows, in allocation order, into out[MGB_COUNT]; returns how many.
 int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out);
@@ -2072,6 +2143,7 @@ void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64
                           bool moe_hot, bool replay, uint64_t replay_cells,
                           uint64_t k_bytes, uint64_t v_bytes,
                           uint64_t dev_layers, uint64_t kvg_row,
+                          const qsa_kv_plan *qsa_plan,
                           model_gpu_inst_shape *S);
 void model_gpu_shape_print(const char *tag, const model_gpu_inst_shape *S);
 // Table-driven prompt window: widest multiple of GPU_WINDOW_MIN up to

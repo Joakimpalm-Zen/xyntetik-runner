@@ -1833,6 +1833,29 @@ static const char *fit_ring_note(const model_fit *f, char *msg, size_t n) {
     return "kv_ring_possible";
 }
 
+// R22.16 PR 4: QSA paged K/V note, shared between text and JSON fit reports.
+static const char *fit_qsa_note(const model_fit *f, char *msg, size_t n) {
+    if (!f->qsa) return NULL;
+    bool paged = false;
+    int sr = 0;
+    uint64_t sb = 0;
+    for (int k = 0; f->gpu && k < 4; k++) {
+        if (f->gpu_layers[k] >= 0 && f->qsa_paged[k]) {
+            paged = true;
+            if (!sr) { sr = f->qsa_stage_rows[k]; sb = f->qsa_stage_bytes[k]; }
+        }
+    }
+    if (!paged) return NULL;
+    char stgb[32], ibuf[32];
+    fit_gib(stgb, sizeof stgb, sb);
+    fit_gib(ibuf, sizeof ibuf, f->qsa_index_bytes);
+    snprintf(msg, n, "a split marked \"with paged QSA K/V\" holds the sparse-attention "
+             "K/V rows in host RAM and stages up to %d kept rows (%s) in VRAM per layer, "
+             "with %s of QSA index keys on device and host (VRAM budget %.2f GB)",
+             sr, stgb, ibuf, f->gpu_budget / 1e9);
+    return "qsa_kv_paged";
+}
+
 #define FIT_NOTE_SPARSE "the verdict uses the hot set; a sparse MoE runs usefully while the file exceeds RAM"
 #define FIT_NOTE_GATHERED "the verdict excludes the full row-gathered table; allow extra RAM for touched rows, " \
                           "scratch and other processes"
@@ -1909,6 +1932,7 @@ static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_
             fj_i64(w, "gpu_layers", f->gpu_layers[k]);
             fj_i64(w, "layers", f->n_layer);
             fj_bool(w, "kv_ring", f->kv_ring[k]);
+            if (f->qsa) fj_bool(w, "qsa_paged", f->qsa_paged[k]);
             fj_u64(w, "host_bytes", f->host_need[k]);
             fj_u64(w, "device_bytes", f->gpu_used[k]);
             fj_u64(w, "device_weight_bytes", f->gpu_weights[k]);
@@ -1949,6 +1973,9 @@ static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_
     char rn[400];
     const char *ring = fit_ring_note(f, rn, sizeof rn);
     if (ring) fj_note(w, ring, rn);
+    char qn[400];
+    const char *qsa = fit_qsa_note(f, qn, sizeof qn);
+    if (qsa) fj_note(w, qsa, qn);
     fj_end_arr(w);
 }
 
@@ -1991,7 +2018,7 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     }
 
     model_fit f;
-    if (!model_fit_report(&g, n_ctx_want, mp->mtp, mp->gpu_mode, &f)) {
+    if (!model_fit_report(&g, n_ctx_want, mp->n_batch, mp->mtp, mp->gpu_mode, &f)) {
         // the loader's plan refused the header: that is the answer (R6.68.29),
         // exit 1 as for any file the fit cannot clear for a load
         if (f.refused[0] && w) {
@@ -2031,11 +2058,9 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     if (!cpu_why && f.route_why[0] && !mp->cpu_moe) cpu_why = f.route_why;
     // an odd attention head width, in the load's words (R6.68.112)
     if (!cpu_why && f.head_why[0]) cpu_why = f.head_why;
-    // R3.50: the KV ring the load would turn on, sized by the batch the load
-    // would take (model.c: a GPU load's default batch follows total RAM)
+    // R3.50: the KV ring the load would turn on (f.n_batch was set in
+    // model_fit_report by the load's own batch rule)
     f.kv_ring_mode = mp->kv_ring;
-    f.n_batch = mp->n_batch > 0 ? mp->n_batch
-              : model_batch_default(mp->gpu_mode, plat_ram_bytes());
     // R3.58: a load that keeps every expert bank on the host (--cpu-moe, or
     // nemotron_h_moe's CUDA default, model.c model_default_placement) is
     // charged as that load charges it. --cpu-moe N and auto keep only some
@@ -2056,18 +2081,27 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     if (getenv("RUNNER_DEBUG_VRAM")) model_fit_print_geometry(&g, &f);
     // the loader's own line has the same two figures (cuda.c, gpu-split)
     if (f.gpu && getenv("RUNNER_DEBUG_VRAM")) {
-        fprintf(stderr, "fit: (bytes: fixed %llu, headroom %llu)\n",
-                (unsigned long long)f.gpu_fixed, (unsigned long long)gheadroom);
-        fprintf(stderr, "fit: (bytes: instance_raw %llu, allowance %llu, batch %llu)\n",
-                (unsigned long long)f.gpu_inst_raw, (unsigned long long)f.gpu_inst_allow,
-                (unsigned long long)f.gpu_batch_charge);
-        // the split's own figures, beside the loader's gpu-split line
-        fprintf(stderr, "fit: (bytes: used %llu, weights %llu, layers %d)\n",
-                (unsigned long long)f.gpu_used[0], (unsigned long long)f.gpu_weights[0],
-                f.gpu_layers[0]);
-        fprintf(stderr, "fit: f16 G=%d/%d used=%.3fGB budget=%.3fGB ring=%d (%d rows on %d layers)\n",
-                f.gpu_layers[0], f.n_layer, f.gpu_used[0] / 1e9, f.gpu_budget / 1e9,
-                (int)f.kv_ring[0], f.kv_ring_rows, f.n_swa_layers);
+        if (mp->kv_f32) {
+            fprintf(stderr, "fit: f32: not modelled\n");
+        } else {
+            int dk = mp->kv_fp4 ? 3 : mp->kv_split ? 2 : mp->kv_q8 ? 1 : 0;
+            static const char *const kname[4] = { "f16", "q8", "k8v4", "fp4" };
+            uint64_t dfix = f.gpu_fixed_k[dk] ? f.gpu_fixed_k[dk] : f.gpu_fixed;
+            fprintf(stderr, "fit: (bytes: fixed %llu, headroom %llu)\n",
+                    (unsigned long long)dfix, (unsigned long long)gheadroom);
+            fprintf(stderr, "fit: (bytes: instance_raw %llu, allowance %llu, batch %llu)\n",
+                    (unsigned long long)f.gpu_inst_raw, (unsigned long long)f.gpu_inst_allow,
+                    (unsigned long long)f.gpu_batch_charge);
+            // the split's own figures, beside the loader's gpu-split line
+            fprintf(stderr, "fit: (bytes: used %llu, weights %llu, layers %d)\n",
+                    (unsigned long long)f.gpu_used[dk], (unsigned long long)f.gpu_weights[dk],
+                    f.gpu_layers[dk]);
+            fprintf(stderr, "fit: %s G=%d/%d used=%.3fGB budget=%.3fGB ring=%d (%d rows on %d layers) "
+                            "qsa_paged=%d (stage %d rows)\n",
+                    kname[dk], f.gpu_layers[dk], f.n_layer, f.gpu_used[dk] / 1e9, f.gpu_budget / 1e9,
+                    (int)f.kv_ring[dk], f.kv_ring_rows, f.n_swa_layers,
+                    (int)f.qsa_paged[dk], f.qsa_stage_rows[dk]);
+        }
     }
 
     if (w) {
@@ -2146,9 +2180,10 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
             char hn[32];
             fit_gib(hn, sizeof hn, f.host_need[k]);
             // a sparse MoE's host figure is its hot set, not the bytes it maps
-            printf("%s %s: %d of %d layers on the GPU%s, %s %sin RAM",
+            printf("%s %s: %d of %d layers on the GPU%s%s, %s %sin RAM",
                    first ? "" : "  |", kvname[k], f.gpu_layers[k], f.n_layer,
-                   f.kv_ring[k] ? " with the KV ring" : "", hn,
+                   f.kv_ring[k] ? " with the KV ring" : "",
+                   f.qsa_paged[k] ? " with paged QSA K/V" : "", hn,
                    f.sparse ? "hot set " : "");
             first = 0;
         }
@@ -2175,9 +2210,10 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
                    host_default ? "the default for this router" : "--cpu-moe");
     }
 
-    // the RAM-only lines below price every slot's cache, as the verdict does
-    const uint64_t kv_f16_all = f.kv_f16 * slots, kv_q8_all = f.kv_q8 * slots,
-                   kv_fp4_all = f.kv_fp4 * slots;
+    // the RAM-only lines below price every slot's cache (and QSA index when live), as the verdict does
+    const uint64_t qsa_all = f.qsa_index_bytes * slots;
+    const uint64_t kv_f16_all = f.kv_f16 * slots + qsa_all, kv_q8_all = f.kv_q8 * slots + qsa_all,
+                   kv_fp4_all = f.kv_fp4 * slots + qsa_all;
     const char *fewer = f.n_seq > 1 ? ", fewer --parallel slots" : "";
     model_fit_decision decision = model_fit_decide(&f, f.gpu);
     printf("  verdict       %s", model_fit_verdict_text(decision));
@@ -2236,6 +2272,9 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     char rn[400];
     if (fit_ring_note(&f, rn, sizeof rn))
         printf("  note          %s\n", rn);
+    char qn[400];
+    if (fit_qsa_note(&f, qn, sizeof qn))
+        printf("  note          %s\n", qn);
 
     gguf_close(&g);
     return 0;

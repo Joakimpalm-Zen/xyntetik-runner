@@ -32,7 +32,7 @@ REFUSALS = {"no_model", "unreadable", "invalid_split", "missing_part", "inconsis
             "loader_refuses", "no_geometry", "invalid_setting"}
 NOTES = {"runs_on_cpu", "available_ram_unknown", "cpu_moe_partial", "sparse_hot_set", "row_gathered_excluded",
          "kv_ring_charged", "kv_ring_cannot_form", "kv_ring_possible", "kv_format_fallback", "kv_ring_always",
-         "device_not_requested", "device_route_cpu_only", "device_unknown"}
+         "qsa_kv_paged", "device_not_requested", "device_route_cpu_only", "device_unknown"}
 GATES = {"qwen4_unverified"}
 KV = {"f16", "q8", "k8v4", "fp4", "f32", "f32_round_trip"}
 TEXT_KV = {"FITS": ("fits", "f16"), "FITS WITH --kv q8": ("fits_with_kv", "q8"),
