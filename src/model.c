@@ -2651,11 +2651,11 @@ static bool model_vram_claim(model_t *m, const model_params *p, size_t kv_claim)
 
     char err[1024];
     vram_status st = {0};
-    // Startup sibling slots (and shared-weight slots loaded synchronously
-    // alongside slot 0) still queue behind OTHER runner processes when
-    // vram_wait_secs > 0, but never sit out 300 s waiting for this same PID's
-    // already-loaded startup slots to release VRAM.
-    m->vram = (shared || p->vram_sibling_slot)
+    // Synchronously loaded startup sibling slots still queue behind other
+    // runner processes when vram_wait_secs > 0, but never wait for this same
+    // PID's already-loaded startup slots to release VRAM. Shared weights
+    // alone do not imply a startup sibling load.
+    m->vram = p->vram_sibling_slot
             ? vram_claim_no_self_wait(gpu_id, m->path, need, p->vram_priority,
                                       vram_free_now, NULL,
                                       p->vram_wait_secs, p->load_cancel,
