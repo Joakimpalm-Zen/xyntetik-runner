@@ -62,6 +62,10 @@ FAMILIES = [
     # R22.13 PR 3d: live sparse QSA (n_ctx 256 >= top_k 8 + ratio 4 -> qsa_dev_slots=1)
     ("qwen4exp-qsa", "make-test-qwen4exp.py", [],
      {"QWEN4EXP_TEST_FUSED": "1", "QWEN4EXP_TEST_TOPK": "8", "QWEN4EXP_TEST_CTX": "256"}),
+    # R22.13 MTP CUDA QSA: MTP head adds a second device QSA slot (qsa_dev_slots=2)
+    ("qwen4exp-qsa-mtp", "make-test-qwen4exp.py", [],
+     {"QWEN4EXP_TEST_FUSED": "1", "QWEN4EXP_TEST_TOPK": "8", "QWEN4EXP_TEST_CTX": "256",
+      "QWEN4EXP_TEST_MTP": "1"}),
     ("granitehybrid", "make-test-hybrid.py", ["--dense"], {}),
     ("nemotron_h", "make-test-nemotron.py", [], {}),
     ("dense-control", "make-test-model.py", [], {}),
@@ -73,12 +77,17 @@ FAMILIES = [
 RUNTIME = {
     "deepseek2-naive": ("deepseek2", {"RUNNER_MLA_NAIVE": "1"}),
     "qwen4exp-qsa-paged": ("qwen4exp-qsa", {"RUNNER_ALLOW_UNVERIFIED_QWEN4": "1", "RUNNER_TEST_QSA_PAGED": "1"}),
+    "qwen4exp-qsa-mtp-paged": ("qwen4exp-qsa-mtp", {"RUNNER_ALLOW_UNVERIFIED_QWEN4": "1", "RUNNER_TEST_QSA_PAGED": "1"}),
 }
-EXTRA_ENV = {"qwen4exp-qsa": {"RUNNER_ALLOW_UNVERIFIED_QWEN4": "1", "RUNNER_TEST_QSA_PAGED": "0"}}
+EXTRA_ENV = {
+    "qwen4exp-qsa": {"RUNNER_ALLOW_UNVERIFIED_QWEN4": "1", "RUNNER_TEST_QSA_PAGED": "0"},
+    "qwen4exp-qsa-mtp": {"RUNNER_ALLOW_UNVERIFIED_QWEN4": "1", "RUNNER_TEST_QSA_PAGED": "0"},
+}
+EXTRA_ARGS = {"qwen4exp-qsa-mtp": ["--mtp"]}
 # the context the fit and the load ask, per family (4096 when absent). qwen4exp admits at most its
 # indexer top_k (2048) without RUNNER_ALLOW_UNVERIFIED_QWEN4=1, while qwen4exp-qsa exercises live
 # sparse attention past top_k (8) at ctx 256 under the developer switch.
-CTX = {"qwen4exp": "2048", "qwen4exp-qsa": "256"}
+CTX = {"qwen4exp": "2048", "qwen4exp-qsa": "256", "qwen4exp-qsa-mtp": "256"}
 
 
 def _cuda(runner_bin):
@@ -125,10 +134,11 @@ def test_the_fit_charges_the_instance_the_loader_plans(runner_bin, models, name)
     base, extra = RUNTIME.get(name, (name, EXTRA_ENV.get(name, {})))
     model = models[base]
     ctx = CTX.get(base, "4096")
-    fit = subprocess.run([str(runner_bin), "--fit", str(model), "-c", ctx], cwd=ROOT, capture_output=True,
+    eargs = EXTRA_ARGS.get(base, [])
+    fit = subprocess.run([str(runner_bin), "--fit", str(model), "-c", ctx, *eargs], cwd=ROOT, capture_output=True,
                          text=True, errors="replace", timeout=120, env=_env(extra))
     assert fit.returncode == 0, fit.stderr[-1500:]
-    load = subprocess.run([str(runner_bin), "-m", str(model), "-p", "hi", "-n", "1", "-c", ctx, "--gpu", "99",
+    load = subprocess.run([str(runner_bin), "-m", str(model), "-p", "hi", "-n", "1", "-c", ctx, *eargs, "--gpu", "99",
                            "-t", "2"], cwd=ROOT, capture_output=True, text=True, errors="replace",
                           timeout=300, env=_env(extra))
     assert load.returncode == 0, load.stderr[-1500:]
@@ -147,8 +157,14 @@ def test_the_fit_charges_the_instance_the_loader_plans(runner_bin, models, name)
     elif name == "qwen4exp-qsa-paged":
         fit_fields = _parse_shape(FIT_SHAPE.search(fit.stderr).group(1))
         assert fit_fields.get("qsa") == "1/8/2/65/256/1/256", fit_fields
+    elif name == "qwen4exp-qsa-mtp":
+        fit_fields = _parse_shape(FIT_SHAPE.search(fit.stderr).group(1))
+        assert fit_fields.get("qsa") == "2/8/2/65/256/0/0", fit_fields
+    elif name == "qwen4exp-qsa-mtp-paged":
+        fit_fields = _parse_shape(FIT_SHAPE.search(fit.stderr).group(1))
+        assert fit_fields.get("qsa") == "2/8/2/65/256/1/256", fit_fields
     # R10.32: the JSON form's placement is the same plan, read against the load directly
-    place = _json_placement(runner_bin, model, ["-c", ctx], extra)
+    place = _json_placement(runner_bin, model, ["-c", ctx, *eargs], extra)
     assert place["scratch_and_headroom_bytes"] - place["headroom_bytes"] == plan_fixed - plan_head, (name, place)
 
 
