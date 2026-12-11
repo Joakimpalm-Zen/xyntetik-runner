@@ -1896,6 +1896,7 @@ static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_
     fj_obj(w, "estimate");
     fj_u64(w, "weights_bytes", f->weights);
     fj_u64(w, "hot_set_bytes", f->hot);
+    fj_u64(w, "cpu_matvec_scratch_bytes", f->cpu_mv_bytes);
     fj_u64_or_null(w, "row_gathered_bytes", f->gathered > 0, f->gathered);
     fj_u64(w, "slots", slots);
     fj_obj(w, "kv_flat_bytes");
@@ -2065,6 +2066,12 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     // --parallel N: every slot pays its own KV cache (and device scratch),
     // the weights are shared, the same bill the server's load makes
     f.n_seq = n_seq > 1 ? n_seq : 1;
+    int pool_threads = mp->n_threads;
+    if (f.n_seq > 1)
+        pool_threads = tpool_shared_threads(pool_threads, f.n_seq, plat_cpu_count(), 0);
+    else if (mp->cpu_fallback_threads > 0 && f.sparse && pool_threads > 32)
+        pool_threads = 32;
+    f.cpu_mv_bytes = model_mv_scratch_bytes(&g, pool_threads);
     f.requested_kv = mp->kv_f32 ? -1 : mp->kv_fp4 ? FIT_KV_FP4 : mp->kv_split ? FIT_KV_K8V4
                                   : mp->kv_q8 ? FIT_KV_Q8 : FIT_KV_F16;
     // A discrete GPU holds the leading layers, so RAM only has to hold the
@@ -2172,6 +2179,7 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     if (split > 1)
         printf("  parts         %u files; the sizes below are the whole set's\n", split);
     printf("  weights       %s\n", wb);
+    printf("  CPU matvec scratch %.2f MiB (one worker pool)\n", f.cpu_mv_bytes / 1048576.0);
     if (f.n_seq > 1)
         printf("  slots         %d (--parallel): the weights once, a KV cache "
                "per slot; the cache below is all of them\n", f.n_seq);
@@ -2276,19 +2284,19 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
         printf(" — %s to spare at ctx %d\n", slack, f.n_ctx);
     } else if (decision.code == FIT_FITS_WITH_KV && decision.kv_format == FIT_KV_Q8) {
         char over[32];
-        fit_gib(over, sizeof over, f.hot + kv_f16_all - f.available);
+        fit_gib(over, sizeof over, f.hot + f.cpu_mv_bytes + kv_f16_all - f.available);
         printf(" — an f16 cache is %s over; q8 halves it\n", over);
     } else if (decision.code == FIT_FITS_WITH_KV && decision.kv_format == FIT_KV_K8V4) {
         char over[32];
-        fit_gib(over, sizeof over, f.hot + kv_q8_all - f.available);
+        fit_gib(over, sizeof over, f.hot + f.cpu_mv_bytes + kv_q8_all - f.available);
         printf(" — a q8 cache is %s over; k8v4 (fp4 V) takes a quarter off it\n", over);
     } else if (decision.code == FIT_FITS_WITH_KV && decision.kv_format == FIT_KV_FP4) {
         char over[32];
-        fit_gib(over, sizeof over, f.hot + (kv_q8_all ? kv_q8_all : kv_f16_all) - f.available);
+        fit_gib(over, sizeof over, f.hot + f.cpu_mv_bytes + (kv_q8_all ? kv_q8_all : kv_f16_all) - f.available);
         printf(" — a q8 cache is %s over; fp4 halves it again\n", over);
     } else {
         char over[32];
-        fit_gib(over, sizeof over, f.hot + (kv_fp4_all ? kv_fp4_all : kv_q8_all ? kv_q8_all : kv_f16_all)
+        fit_gib(over, sizeof over, f.hot + f.cpu_mv_bytes + (kv_fp4_all ? kv_fp4_all : kv_q8_all ? kv_q8_all : kv_f16_all)
                                    - f.available);
         printf(" — %s over even with the smallest cache. Every token would "
                "page from disk.\n", over);
@@ -9762,8 +9770,11 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
         o->n_threads = plat_cpu_count() * o->reserve_cpu_pct / 100;
         if (o->n_threads < 1) o->n_threads = 1;
     }
-    if (o->fit_path || o->fit_no_model)
+    if (o->fit_path || o->fit_no_model) {
+        cli_resolve_threads(o);
+        o->mp.n_threads = o->n_threads;
         return run_fit_check(o->fit_path, o->mp.n_ctx, &o->mp, o->parallel, o->fit_json);
+    }
     if (o->recommend)
         return run_recommend(o->roster_path, o->memory_gib,
                              o->ram_share > 0 ? o->ram_share : 0.5);

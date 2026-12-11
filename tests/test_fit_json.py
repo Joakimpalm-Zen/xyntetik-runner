@@ -153,11 +153,13 @@ def fixture():
 
 def test_the_golden_on_the_tiny_fixture(runner_bin, fixture, tmp_path):
     budget = _budget(tmp_path, 512 << 20)
-    p, obj = _json(runner_bin, ["--info", "fit", "-m", "test.gguf", "--gpu", "off", "-c", "512"], budget)
+    p, obj = _json(runner_bin, ["--info", "fit", "-m", "test.gguf", "--gpu", "off", "-c", "512", "-t", "1"], budget)
     assert p.returncode == 0, p.stderr
     kv_f16 = 2 * 2 * 16 * 2 * 2 * 512          # test_fit_matches_load's anchor row, at ctx 512
     weights = 370080                            # make-test-model.py's tensors, as the header lists them
-    need = weights + kv_f16
+    scratch = obj["estimate"]["cpu_matvec_scratch_bytes"]
+    assert scratch > 0 and scratch % 64 == 0
+    need = weights + kv_f16 + scratch
     assert obj == {
         "schema_version": "xyntetik.runner.fit.v1",
         "runner_version": _version(),
@@ -165,7 +167,8 @@ def test_the_golden_on_the_tiny_fixture(runner_bin, fixture, tmp_path):
         "model": {"architecture": "llama", "layers": 2, "experts": None, "experts_used": None, "sparse": False,
                   "nextn_blocks_declared": 0, "nextn_blocks_charged": False, "split_parts": 1},
         "context": {"requested": 512, "effective": 512, "trained": 256, "cap": None},
-        "estimate": {"weights_bytes": weights, "hot_set_bytes": weights, "row_gathered_bytes": None, "slots": 1,
+        "estimate": {"weights_bytes": weights, "hot_set_bytes": weights, "cpu_matvec_scratch_bytes": scratch,
+                     "row_gathered_bytes": None, "slots": 1,
                      "kv_flat_bytes": {"f16": kv_f16, "q8": None, "k8v4": None, "fp4": kv_f16 * 9 // 32}},
         "machine": {"available_ram_bytes": 512 << 20, "gpu": None},
         "verdict": {"code": "fits", "plan": "host", "kv_format": "f16", "spare_bytes": (512 << 20) - need},
@@ -174,6 +177,21 @@ def test_the_golden_on_the_tiny_fixture(runner_bin, fixture, tmp_path):
                   "device": None},
         "refusal": None, "gates": [], "notes": [], "detail": None,
     }, json.dumps(obj, indent=1)
+
+
+def test_cpu_matvec_scratch_is_charged_once_for_the_pool(runner_bin, fixture, tmp_path):
+    budget = _budget(tmp_path, 512 << 20)
+    args = ["--info", "fit", "-m", "test.gguf", "--gpu", "off", "-c", "512"]
+    for threads, slots in ((1, 1), (1, 3), (2, 1)):
+        p, obj = _json(runner_bin, args + ["-t", str(threads), "--parallel", str(slots)], budget)
+        assert p.returncode == 0, p.stderr
+        est = obj["estimate"]
+        scratch = est["cpu_matvec_scratch_bytes"]
+        if threads == slots == 1:
+            per_worker = scratch
+        assert scratch == per_worker * threads
+        assert obj["plans"]["host"]["required_host_bytes"] == (
+            est["hot_set_bytes"] + est["kv_flat_bytes"]["f16"] + scratch)
 
 
 def test_external_mtp_fit_charges_only_companion_tensors_without_tensor_data(runner_bin, tmp_path):

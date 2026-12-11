@@ -2549,7 +2549,7 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
         f->gpu_used[k] = used;
         f->gpu_weights[k] = dev_w;
         f->host_need[k] = host_w + (ring ? ring_kv : per_tok[k] * (uint64_t)f->n_ctx * slots)
-                        + (qp.live ? qp.host_qsa_bytes * slots : 0);
+                        + (qp.live ? qp.host_qsa_bytes * slots : 0) + f->cpu_mv_bytes;
     }
     free(is_swa);
     free(lb);
@@ -2588,7 +2588,7 @@ model_fit_decision model_fit_decide(const model_fit *f, bool device) {
     for (int k = first; k <= FIT_KV_FP4; k++) {
         if (device ? f->gpu_layers[k] < 0 : k != FIT_KV_F16 && !kv[k]) continue;
         if (device && f->mtp && f->gpu_layers[k] > 0 && f->gpu_layers[k] < f->n_layer) continue;
-        uint64_t need = device ? f->host_need[k] : f->hot + (kv[k] + f->qsa_index_bytes) * slots;
+        uint64_t need = device ? f->host_need[k] : f->hot + (kv[k] + f->qsa_index_bytes) * slots + f->cpu_mv_bytes;
         if (need <= d.budget_bytes) {
             d.code = k == FIT_KV_F16 ? FIT_FITS : FIT_FITS_WITH_KV;
             d.kv_format = k;
@@ -8090,7 +8090,8 @@ static bool runtime_context(model_t *m, const model_params *p) {
         if (p->reserve_ram_pct > 0) {
             // host budget covers the mmap'd weights plus the host KV copies
             size_t budget = plat_ram_bytes() / 100 * p->reserve_ram_pct;
-            best = model_autofit_tokens(budget, gguf_mapped_size(&m->gf),
+            best = model_autofit_tokens(budget, gguf_mapped_size(&m->gf) +
+                                        model_mv_scratch_bytes(&m->gf, p->n_threads),
                                         MODEL_AUTOFIT_HEAD, kv_per_tok, n_seq);
         }
         if (p->reserve_vram_pct > 0 && p->gpu_mode == GPU_AUTO) {
@@ -8616,6 +8617,51 @@ static bool runtime_buffers(model_t *m, int n_ctx, int B, int q_dim, int kv_dim,
     return true;
 }
 
+// The widest matrix input the bound directory can supply, including a
+// merged external NextN head. Biases and other 1-D tensors are not products.
+static int mv_max_width(const gguf_file *g) {
+    uint64_t width = 0;
+    for (uint64_t i = 0; i < g->n_tensors; i++) {
+        const gguf_tensor *w = &g->tensors[i];
+        if (w->n_dims >= 2 && w->ne[0] > width) width = w->ne[0];
+    }
+    return width && width <= INT_MAX ? (int)width : 0;
+}
+enum { MV_I8_GROUPS = 4, MV_I8_COLS = 32 };
+static size_t mv_scratch_stride(int width) {
+    if (width < 1 || (size_t)width > (SIZE_MAX - 64) / (4 * VEC_DOT_F32_TILE_ROWS))
+        return 0;
+    size_t f32 = sizeof(float) * (size_t)width * VEC_DOT_F32_TILE_ROWS;
+    size_t pack = i8_tile_size(width);
+    if (pack > (SIZE_MAX - 64) / MV_I8_GROUPS) return 0;
+    size_t i8 = pack * MV_I8_GROUPS;
+    size_t n = f32 > i8 ? f32 : i8;
+    return (n + 63) & ~(size_t)63;
+}
+uint64_t model_mv_scratch_bytes(const gguf_file *g, int threads) {
+    size_t stride = mv_scratch_stride(mv_max_width(g));
+    int count = threads < 1 ? 1 : threads > 64 ? 64 : threads;
+    return (uint64_t)stride * (unsigned)count;
+}
+static tpool *mv_pool_create(int threads, int width) {
+    tpool *tp = tpool_create(threads);
+    if (!tp) return NULL;
+    size_t stride = mv_scratch_stride(width);
+    size_t count = (size_t)tpool_size(tp);
+    void *memory = stride && count && stride <= SIZE_MAX / count ? malloc(stride * count) : NULL;
+    if (!memory) {
+        fprintf(stderr, "error: cannot reserve CPU matvec scratch for %zu workers (input width %d)\n", count, width);
+        tpool_destroy(tp);
+        return NULL;
+    }
+    tpool_set_scratch(tp, memory, stride, free);
+    return tp;
+}
+tpool *model_tpool_create(const model_t *m, int threads) {
+    if (m->ink2) return tpool_create(threads);  // its own dot path never calls mv_rows
+    return mv_pool_create(threads, mv_max_width(&m->gf));
+}
+
 // The worker pool, sized for the backend this model decodes on, and the
 // rope tables for this instance's context.
 static bool runtime_threads_rope(model_t *m, gguf_file *g, const char *arch,
@@ -8639,7 +8685,7 @@ static bool runtime_threads_rope(model_t *m, gguf_file *g, const char *arch,
     if (p->cpu_fallback_threads > 0 && m->n_expert > 0 &&
         m->n_expert_used < m->n_expert && pool_threads > 32)
         pool_threads = 32;
-    m->tp = tpool_create(pool_threads);
+    m->tp = model_tpool_create(m, pool_threads);
     if (!m->tp) {
         fprintf(stderr, "error: cannot create thread pool\n");
         return false;
@@ -8765,6 +8811,8 @@ static void runtime_report(const model_t *m, size_t kv_bytes, size_t k_bytes) {
     }
     fprintf(stderr, "%-24s %d\n", "vocab", m->n_vocab);
     fprintf(stderr, "%-24s %d (train %d)\n", "context", m->n_ctx, m->n_ctx_train);
+    fprintf(stderr, "%-24s %.1f MB (%d workers)\n", "CPU matvec scratch",
+            tpool_scratch_bytes(m->tp) / 1e6, tpool_size(m->tp));
     fprintf(stderr, "%-24s %.1f MB (%s)\n", "kv cache", (kv_bytes + k_bytes) / 1e6,
             m->kv_f32 ? "f32" : m->kv_fp4 ? "fp4" : m->kv_split ? "q8_0 K, fp4 V"
             : m->kv_q8 ? "q8_0" : "fp16");
@@ -9015,7 +9063,41 @@ typedef struct {
                       // VEC_DOT_MULTI_MAX wide (matvec_b, t_mv_exact)
     const void *xk;   // one column in 256-element int8 blocks (RUNNER_CPU_I8K)
     bool prefill;     // a CPU-only prompt's prefill (R3.60): the batch route at every width
+    _Atomic bool failed;
+    int expert;       // diagnostic context for a grouped expert, -1 otherwise
 } mv_job;
+
+// Only the caller's thread sets this after joining the workers. A forward
+// consuming a failed projection must not expose a logits row or continue
+// from its partially updated state. Worker errors live in the job itself,
+// not in a shared pool (which can serve many independent model instances).
+static _Thread_local bool t_mv_failed;
+static _Thread_local int t_mv_expert = -1;
+static void mv_zero(float *y, int stride, int n_batch, int i0, int i1) {
+    for (int c = 0; c < n_batch; c++)
+        memset(y + (size_t)c * stride + i0, 0, (size_t)(i1 - i0) * sizeof(float));
+}
+static void mv_fail_rows(mv_job *j, int i0, int i1, const char *why) {
+    if (!atomic_exchange(&j->failed, true))
+        fprintf(stderr, "error: CPU matvec %s: %s (expert %d, cnt=%d, input=%d, rows=%d..%d)\n",
+                j->w->name, why, j->expert, j->n_batch, j->n_in, i0, i1);
+    // No stale or uninitialized output reaches a later operation in this
+    // layer. Zero is NOT an alternative numerical result: the caller
+    // rejects the entire forward after the completion barrier.
+    mv_zero(j->y, j->y_stride, j->n_batch, i0, i1);
+}
+static void mv_result(mv_job *j) {
+    if (atomic_load(&j->failed)) t_mv_failed = true;
+}
+static bool mv_begin(model_t *m) {
+    if (m->cpu_mv_failed) return false;
+    t_mv_failed = false;
+    return true;
+}
+static bool mv_end(model_t *m) {
+    if (t_mv_failed) m->cpu_mv_failed = true;
+    return !m->cpu_mv_failed;
+}
 
 // Batches narrower than this take the per-column native dot (see mv_rows);
 // wider ones the dequantized f32 tile, whose row reuse only pays off there.
@@ -9094,62 +9176,47 @@ static void mv_rows(void *ctx, int i0, int i1) {
         return;
     }
     if (j->xq) {
-        // int8 prefill (RUNNER_CPU_I8_PREFILL, R3.1.5 B): I8T_GROUPS groups of
-        // I8_TILE_ROWS rows are repacked once (quants.c), then every chunk of
-        // I8T_COLS activation columns runs against them while both sit in L1
-        // (16 packed rows and 32 columns: about 24 + 48 KB at n_in 1,024). A
-        // short last group repeats its last row and drops the extra outputs.
-        enum { I8T_GROUPS = 4, I8T_COLS = 32 };
+        // Int8 tiles use the same preallocated worker span as the F32
+        // path; the two choices never overlap. A short last group repeats
+        // its last row, as before. No allocation-dependent F32 fallback.
         size_t psz = i8_tile_size(n_in);
-        uint8_t *packs = malloc(psz * I8T_GROUPS);
-        float *tout = malloc(sizeof(float) * I8_TILE_ROWS * I8T_COLS);
-        int tail = i1;   // first row the tiles did not write
-        if (packs && tout) {
-            for (int r0 = i0; r0 < i1; r0 += I8T_GROUPS * I8_TILE_ROWS) {
-                int ng = 0;
-                for (int g = 0; g < I8T_GROUPS; g++) {
-                    int rg = r0 + g * I8_TILE_ROWS;
-                    if (rg >= i1) break;
-                    const void *rows[I8_TILE_ROWS];
-                    for (int k = 0; k < I8_TILE_ROWS; k++)
-                        rows[k] = base + (size_t)(rg + k < i1 ? rg + k : i1 - 1) * j->rsz;
-                    // mv_takes_i8 admitted the type and length (i8_tile_ok,
-                    // the pack's only refusal), so this always packs
-                    if (!i8_tile_pack(type, rows, n_in, sc, packs + (size_t)g * psz)) break;
-                    ng++;
+        uint8_t *packs = tpool_worker_scratch(psz * MV_I8_GROUPS);
+        float tout[I8_TILE_ROWS * MV_I8_COLS];
+        if (!packs) {
+            mv_fail_rows(j, i0, i1, "int8 worker scratch unavailable");
+            return;
+        }
+        for (int r0 = i0; r0 < i1; r0 += MV_I8_GROUPS * I8_TILE_ROWS) {
+            int ng = 0;
+            for (int g = 0; g < MV_I8_GROUPS; g++) {
+                int rg = r0 + g * I8_TILE_ROWS;
+                if (rg >= i1) break;
+                const void *rows[I8_TILE_ROWS];
+                for (int k = 0; k < I8_TILE_ROWS; k++)
+                    rows[k] = base + (size_t)(rg + k < i1 ? rg + k : i1 - 1) * j->rsz;
+                if (!i8_tile_pack(type, rows, n_in, sc, packs + (size_t)g * psz)) {
+                    mv_fail_rows(j, i0, i1, "int8 worker pack refused");
+                    return;
                 }
-                for (int c0 = 0; c0 < j->n_batch; c0 += I8T_COLS) {
-                    int nc = j->n_batch - c0 < I8T_COLS ? j->n_batch - c0 : I8T_COLS;
-                    const uint8_t *xc = (const uint8_t *)j->xq + (size_t)c0 * j->xq_stride;
-                    for (int g = 0; g < ng; g++) {
-                        int rg = r0 + g * I8_TILE_ROWS;
-                        i8_tile_dot(packs + (size_t)g * psz, n_in, xc, j->xq_stride,
-                                    nc, tout, I8T_COLS);
-                        for (int k = 0; k < I8_TILE_ROWS && rg + k < i1; k++) {
-                            float b0 = j->bias ? j->bias[rg + k] : 0.0f;
-                            for (int c = 0; c < nc; c++)
-                                j->y[(size_t)(c0 + c) * j->y_stride + rg + k] =
-                                    tout[k * I8T_COLS + c] + b0;
-                        }
+                ng++;
+            }
+            for (int c0 = 0; c0 < j->n_batch; c0 += MV_I8_COLS) {
+                int nc = j->n_batch - c0 < MV_I8_COLS ? j->n_batch - c0 : MV_I8_COLS;
+                const uint8_t *xc = (const uint8_t *)j->xq + (size_t)c0 * j->xq_stride;
+                for (int g = 0; g < ng; g++) {
+                    int rg = r0 + g * I8_TILE_ROWS;
+                    i8_tile_dot(packs + (size_t)g * psz, n_in, xc, j->xq_stride,
+                                nc, tout, MV_I8_COLS);
+                    for (int k = 0; k < I8_TILE_ROWS && rg + k < i1; k++) {
+                        float b0 = j->bias ? j->bias[rg + k] : 0.0f;
+                        for (int c = 0; c < nc; c++)
+                            j->y[(size_t)(c0 + c) * j->y_stride + rg + k] =
+                                tout[k * MV_I8_COLS + c] + b0;
                     }
                 }
-                // unreachable (see above); were a pack refused, the f32
-                // route would take every row from its group on
-                if (r0 + ng * I8_TILE_ROWS < i1 && ng < I8T_GROUPS) {
-                    tail = r0 + ng * I8_TILE_ROWS;
-                    break;
-                }
             }
-            free(packs);
-            free(tout);
-            if (tail >= i1) return;
-            i0 = tail;
-        } else {
-            free(packs);
-            free(tout);
         }
-        // no scratch (or a pack refused): the columns' f32 activations are
-        // still here, so the f32 route below answers for the rows left
+        return;
     }
     // batched: dequantize weight rows once, reuse for every token, and run
     // them against a few activation columns per register tile (quants.c's
@@ -9161,8 +9228,13 @@ static void mv_rows(void *ctx, int i0, int i1) {
     enum { TROWS = VEC_DOT_F32_TILE_ROWS };
     float *tbuf = NULL;
     const float *trow[TROWS];
-    if ((j->n_batch >= 8 || j->prefill) && i1 - i0 >= 4)
-        tbuf = malloc(sizeof(float) * (size_t)n_in * TROWS);
+    if ((j->n_batch >= 8 || j->prefill) && i1 - i0 >= 4) {
+        tbuf = tpool_worker_scratch(sizeof(float) * (size_t)n_in * TROWS);
+        if (!tbuf) {
+            mv_fail_rows(j, i0, i1, "F32 tile worker scratch unavailable");
+            return;
+        }
+    }
     if (tbuf) {
         int r = i0;
         for (int g = TROWS; g >= 4; g /= 2)
@@ -9206,27 +9278,17 @@ static void mv_rows(void *ctx, int i0, int i1) {
                 }
             }
         i0 = r;   // tail rows fall through below
-        free(tbuf);
         if (i0 >= i1) return;
     }
-    float *buf = (type == T_F32 && sc == 1.0f) ? NULL : malloc(sizeof(float) * n_in);
-    // If that scratch could not be allocated (OOM mid-inference), fall back to
-    // the buffer-free fused dequant-and-dot used by the n_batch==1 path — one
-    // column at a time. Slower, but never a NULL write and never silently
-    // wrong output. This is the only in-band recovery a void thread-pool
-    // worker has.
-    bool no_scratch = (type != T_F32 || sc != 1.0f) && !buf;
+    float *buf = (type == T_F32 && sc == 1.0f) ? NULL :
+                 tpool_worker_scratch(sizeof(float) * (size_t)n_in);
+    if ((type != T_F32 || sc != 1.0f) && !buf) {
+        mv_fail_rows(j, i0, i1, "F32 row worker scratch unavailable");
+        return;
+    }
     float outs[64];
     for (int r = i0; r < i1; r++) {
         float b0 = j->bias ? j->bias[r] : 0.0f;
-        if (no_scratch) {
-            for (int c = 0; c < j->n_batch; c++) {
-                float v = vec_dot(type, base + (size_t)r * j->rsz,
-                                  j->x + (size_t)c * j->x_stride, n_in) * sc;
-                j->y[(size_t)c * j->y_stride + r] = v + b0;
-            }
-            continue;
-        }
         const float *wrow;
         if (type == T_F32 && sc == 1.0f) {
             wrow = (const float *)(base + (size_t)r * j->rsz);
@@ -9247,7 +9309,6 @@ static void mv_rows(void *ctx, int i0, int i1) {
                 j->y[(size_t)(c + b) * j->y_stride + r] = outs[b] + b0;
         }
     }
-    free(buf);
 }
 
 // Y[b] = W X[b] (+ bias) for b in [0, n_batch)
@@ -9322,21 +9383,26 @@ static void matvec_b(tpool *tp, float *y, int y_stride, const gguf_tensor *w,
         return;
     }
     mv_job j = { w, x, bias, y, n_in, n_batch, x_stride, y_stride,
-                 ggml_row_size(w->type, n_in), NULL, 0, NULL, t_mv_exact, NULL, t_mv_prefill };
+                 ggml_row_size(w->type, n_in), NULL, 0, NULL, t_mv_exact, NULL, t_mv_prefill, false, t_mv_expert };
     void *xq = NULL;
     float xs_stack[MV_XS_STACK], *xs_heap = NULL;
     double tq = tprof_enabled() ? tprof_now() : 0;
     void *xk = NULL;
-    if (n_batch == 1 && !t_mv_prefill && i8k_dot_enabled() && i8k_dot_ok(w->type, n_in) &&
-        (xk = malloc(i8k_act_size(n_in)))) {
+    if (n_batch == 1 && !t_mv_prefill && i8k_dot_enabled() && i8k_dot_ok(w->type, n_in)) {
+        xk = malloc(i8k_act_size(n_in));
+        if (!xk) { mv_fail_rows(&j, 0, n_out, "int8 activation allocation failed"); mv_result(&j); return; }
         i8k_quant_act(x, xk, n_in);
         j.xk = xk;
-    } else if (mv_takes_i8(w, n_in, n_batch) &&
-        (xq = mv_quant_act(x, x_stride, n_in, n_batch))) {
+    } else if (mv_takes_i8(w, n_in, n_batch)) {
+        xq = mv_quant_act(x, x_stride, n_in, n_batch);
+        if (!xq) { mv_fail_rows(&j, 0, n_out, "int8 activation allocation failed"); mv_result(&j); return; }
         j.xq = xq;
         j.xq_stride = i8_act_size(n_in);
     } else {
         j.xs = t_mv_prefill ? NULL : mv_xsums(w, x, n_in, n_batch, xs_stack, &xs_heap);
+        if (!t_mv_prefill && n_batch == 1 && vec_dot_xs_ok(w->type) && n_in % 32 == 0 && !j.xs) {
+            mv_fail_rows(&j, 0, n_out, "activation sums allocation failed"); mv_result(&j); return;
+        }
     }
     if (tq) {
         tprof_region(xq || xk ? "act-quant" : "xsums", tprof_now() - tq);
@@ -9344,6 +9410,7 @@ static void matvec_b(tpool *tp, float *y, int y_stride, const gguf_tensor *w,
                       (n_out >= 32768 ? 1ull << 61 : 0));
     }
     tpool_run(tp, mv_rows, &j, n_out);
+    mv_result(&j);
     if (tq) tprof_set_tag(0);
     free(xk);
     free(xq);
@@ -9450,11 +9517,15 @@ static void matvec_b_parts(tpool *tp, const mv_part *p, int np, const float *x,
         tag |= 1ull << (p[s].w->type < 60 ? p[s].w->type : 59);
         mv_job j = { p[s].w, x, p[s].bias, p[s].y, n_in, n_batch, x_stride,
                      p[s].y_stride, ggml_row_size(p[s].w->type, n_in), NULL, 0, NULL,
-                     t_mv_exact, NULL, t_mv_prefill };
+                     t_mv_exact, NULL, t_mv_prefill, false, t_mv_expert };
         if (n_batch == 1 && !t_mv_prefill && i8k_dot_enabled() && i8k_dot_ok(p[s].w->type, n_in)) {
             if (!xk_tried) {
                 xk_tried = true;
-                if ((xk = malloc(i8k_act_size(n_in)))) i8k_quant_act(x, xk, n_in);
+                if (!(xk = malloc(i8k_act_size(n_in)))) {
+                    mv_fail_rows(&j, 0, p[s].n_out, "int8 activation allocation failed");
+                    goto prepare_failed;
+                }
+                i8k_quant_act(x, xk, n_in);
             }
             j.xk = xk;
         }
@@ -9463,15 +9534,21 @@ static void matvec_b_parts(tpool *tp, const mv_part *p, int np, const float *x,
                 xq = mv_quant_act(x, x_stride, n_in, n_batch);
                 xq_tried = true;
             }
-            if (xq) {
-                j.xq = xq;
-                j.xq_stride = i8_act_size(n_in);
+            if (!xq) {
+                mv_fail_rows(&j, 0, p[s].n_out, "int8 activation allocation failed");
+                goto prepare_failed;
             }
+            j.xq = xq;
+            j.xq_stride = i8_act_size(n_in);
         }
-        if (!j.xq && n_batch == 1 && !t_mv_prefill && vec_dot_xs_ok(p[s].w->type)) {
+        if (!j.xk && !j.xq && n_batch == 1 && !t_mv_prefill && vec_dot_xs_ok(p[s].w->type)) {
             if (!xs_tried) {
                 xsum = mv_xsums(p[s].w, x, n_in, n_batch, xs_stack, &xs_heap);
                 xs_tried = true;
+            }
+            if (n_in % 32 == 0 && !xsum) {
+                mv_fail_rows(&j, 0, p[s].n_out, "activation sums allocation failed");
+                goto prepare_failed;
             }
             j.xs = xsum;
         }
@@ -9483,10 +9560,16 @@ static void matvec_b_parts(tpool *tp, const mv_part *p, int np, const float *x,
         tprof_set_tag(tag | (xq || xk ? 1ull << 63 : 0) | 1ull << 62);
     }
     tpool_run(tp, mv_multi_rows, &mm, mm.start[np]);
+    for (int s = 0; s < np; s++) mv_result(&mm.job[s]);
     if (tq) tprof_set_tag(0);
     free(xk);
     free(xq);
     free(xs_heap);
+    return;
+prepare_failed:
+    t_mv_failed = true;
+    for (int s = 0; s < np; s++) mv_zero(p[s].y, p[s].y_stride, n_batch, 0, p[s].n_out);
+    free(xk); free(xq); free(xs_heap);
 }
 
 // The same fusion for parts that each read their OWN input (the selected
@@ -9506,15 +9589,25 @@ static void matvec_b_parts_x(tpool *tp, const mv_part *p, const float *const *xs
     // each part's own group sums (vec_dot_xs), one block for all parts
     float *xsum = NULL;
     for (int s = 0; s < np && !xsum && !t_mv_prefill; s++)
-        if (vec_dot_xs_ok(p[s].w->type) && n_in % 32 == 0)
+        if (vec_dot_xs_ok(p[s].w->type) && n_in % 32 == 0) {
             xsum = malloc(sizeof(float) * (size_t)np * (size_t)(n_in / 32));
+            if (!xsum) {
+                fprintf(stderr, "error: CPU matvec %s: activation sums allocation failed (cnt=1, input=%d)\n",
+                        p[s].w->name, n_in);
+                goto parts_x_failed;
+            }
+        }
     for (int s = 0; s < np; s++) {
         mv_job j = { p[s].w, xs[s], p[s].bias, p[s].y, n_in, 1, n_in,
                      p[s].y_stride, ggml_row_size(p[s].w->type, n_in), NULL, 0, NULL,
-                     false, NULL, t_mv_prefill };
+                     false, NULL, t_mv_prefill, false, t_mv_expert };
         if (mv_takes_i8(p[s].w, n_in, 1)) {
             xq[s] = mv_quant_act(xs[s], n_in, n_in, 1);
-            if (xq[s]) { j.xq = xq[s]; j.xq_stride = i8_act_size(n_in); }
+            if (!xq[s]) {
+                mv_fail_rows(&j, 0, p[s].n_out, "int8 activation allocation failed");
+                goto parts_x_failed;
+            }
+            j.xq = xq[s]; j.xq_stride = i8_act_size(n_in);
         }
         if (!j.xq && xsum && vec_dot_xs_ok(p[s].w->type)) {
             float *own = xsum + (size_t)s * (size_t)(n_in / 32);
@@ -9525,7 +9618,16 @@ static void matvec_b_parts_x(tpool *tp, const mv_part *p, const float *const *xs
         mm.start[s + 1] = mm.start[s] + p[s].n_out;
     }
     tpool_run(tp, mv_multi_rows, &mm, mm.start[np]);
+    for (int s = 0; s < np; s++) mv_result(&mm.job[s]);
     for (int s = 0; s < np; s++) free(xq[s]);
+    free(xsum);
+    return;
+parts_x_failed:
+    t_mv_failed = true;
+    for (int s = 0; s < np; s++) {
+        mv_zero(p[s].y, p[s].y_stride, 1, 0, p[s].n_out);
+        free(xq[s]);
+    }
     free(xsum);
 }
 
@@ -12199,6 +12301,7 @@ static void moe_route_at(model_t *m, const layer_t *ly, const float *xin,
 // be worth the round trip), so it stays on the host for both backends.
 void model_ple_prepass(model_t *m, const int32_t *tokens, int n,
                        const float *x, float *out, float *scratch) {
+    if (!mv_begin(m)) return;
     int P = m->n_embd_ple, n_embd = m->n_embd;
     size_t per_tok = (size_t)m->n_layer * P;
     const float proj_scale = 1.0f / sqrtf((float)n_embd);
@@ -12207,6 +12310,7 @@ void model_ple_prepass(model_t *m, const int32_t *tokens, int n,
 
     matvec_b(m->tp, out, (int)per_tok, m->ple_model_proj, x, n_embd,
              n_embd, (int)per_tok, NULL, n);
+    if (!mv_end(m)) return;
     size_t ers = ggml_row_size(m->ple_tok_embd->type, (int)per_tok);
     for (int b = 0; b < n; b++) {
         float *dst = out + (size_t)b * per_tok;
@@ -12570,6 +12674,8 @@ NUM_STAGE void moe_grouped_expert(model_t *m, const layer_t *ly, int e, int n,
         }
     }
     if (cnt == 0) return;
+    int old_expert = t_mv_expert;
+    t_mv_expert = e;
     gguf_tensor uv = moe_expert_weight(ly, 1, e, n_embd, nff);
     gguf_tensor dv = moe_expert_weight(ly, 2, e, n_embd, nff);
     matvec_b(m->tp, m->moe_up_b,   nff, &uv, m->moe_gath,
@@ -12613,6 +12719,7 @@ NUM_STAGE void moe_grouped_expert(model_t *m, const layer_t *ly, int e, int n,
             else    memcpy(slot, dx, sizeof(float) * (size_t)n_embd);
         }
     }
+    t_mv_expert = old_expert;
 }
 
 NUM_STAGE void moe_grouped_sum(model_t *m, const layer_t *ly, int n, int xdim,
@@ -12662,9 +12769,11 @@ static void moe_ffn_grouped(model_t *m, const layer_t *ly, int n, int xdim) {
     bool probe = moe_probe_file() != NULL;
     bool trace = moe_trace_file() != NULL;
     moe_grouped_route(m, ly, n, xdim, probe);
+    if (t_mv_failed) return;
     moe_grouped_prefetch(m, ly, n);
-    for (int e = 0; e < ly->n_expert; e++)
+    for (int e = 0; e < ly->n_expert && !t_mv_failed; e++)
         moe_grouped_expert(m, ly, e, n, xdim, trace);
+    if (t_mv_failed) return;
     moe_grouped_sum(m, ly, n, xdim, trace);
 }
 
@@ -12817,8 +12926,9 @@ bool model_ple4_block_host(model_t *m, int layer, const int32_t *tokens, int n, 
     if (!m || !m->hyper_conn || layer < 0 || layer >= m->n_layer || !tokens) return false;
     layer_t *ly = &m->layers[layer];
     if (!ly->ple4) return true;
+    if (!mv_begin(m)) return false;
     ple4_block(m, ly, tokens, n, pos);
-    return true;
+    return mv_end(m);
 }
 
 // ---- recurrent-state cache seam (SSM tracer 4) -------------------------
@@ -16695,7 +16805,7 @@ NUM_STAGE bool lora_taped_forward(model_t *m, const int32_t *toks, int T,
             t_mv_exact = true;
             model_forward_batch(m, toks + t0, n, t0, false);
             t_mv_exact = ex;
-            if (m->train_res_failed) ok = false;
+            if (m->train_res_failed || m->cpu_mv_failed) ok = false;
             ok = ok && lbw_head_round(m, toks, T, t0, n, pos_w, &loss, rb, rl, tg, pw, lse, zt);
         }
         free(rb); free(rl); free(tg); free(pw); free(zt); free(lse);
@@ -16717,7 +16827,7 @@ NUM_STAGE bool lora_taped_forward(model_t *m, const int32_t *toks, int T,
         t_mv_exact = true;
         model_forward_batch(m, toks + t0, n, t0, false);
         t_mv_exact = ex;
-        if (m->train_res_failed) ok = false;
+        if (m->train_res_failed || m->cpu_mv_failed) ok = false;
         ok = ok && rows_logits(m, n, raw, false);
         int nc = 0;
         for (int b = 0; ok && b < n; b++) {
@@ -16751,6 +16861,7 @@ NUM_STAGE bool lora_taped_forward(model_t *m, const int32_t *toks, int T,
         }
         if (ok && nc)
             ok = head_rows_bw(m, toks, T, pos_w, tch, probs, thb, dhn, tmap, nc, dx);
+        if (!mv_end(m)) ok = false;
     }
     free(raw); free(probs); free(lgt); free(dhn); free(thb); free(tmap);
     if (ok) *loss_out = loss;
@@ -16780,7 +16891,10 @@ static bool lora_layers_bw(model_t *m, const int32_t *toks, int T, float *dx) {
         float *scratch = malloc(sizeof(float) * per_tok);
         m->bw_ple = malloc(sizeof(float) * (size_t)T * per_tok);
         if (!scratch || !m->bw_ple) ok = false;
-        else model_ple_prepass(m, toks, T, m->tape, m->bw_ple, scratch);
+        else {
+            model_ple_prepass(m, toks, T, m->tape, m->bw_ple, scratch);
+            if (m->cpu_mv_failed) ok = false;
+        }
         free(scratch);
     }
     // R8.24.1 B R2: a resident step's backward runs every layer on the
@@ -16980,6 +17094,7 @@ static bool lora_backward(model_t *m, const int32_t *toks, int T,
     double pt0 = prof ? plat_now() : 0, pt_fw = 0;
     double pd0 = prof ? gpu_train_dev_wall(m) : 0, pd_fw = 0;
     double loss = 0.0;
+    t_mv_failed = false;
     model_t *dev = t_mv_dev;
     t_mv_dev = m->train_dev ? m : NULL;
     bool dffn = lbw_dev_ffn_begin(m);
@@ -17023,6 +17138,7 @@ static bool lora_backward(model_t *m, const int32_t *toks, int T,
     m->train_res_head = false;
     if (dffn && !lbw_dev_ffn_end(m)) ok = false;
     t_mv_dev = dev;
+    if (t_mv_failed || m->cpu_mv_failed) ok = false;
     if (ok && loss_out) *loss_out = loss;
     return ok;
 }
@@ -19145,6 +19261,7 @@ NUM_STAGE void layer_moe_ffn(model_t *m, fwd_layer *c) {
                    m->xb + (size_t)b * xdim,
                    sizeof(float) * (size_t)n_embd);
     moe_ffn(m, ly, n, xdim);   // reads normed m->xb, writes FFN out to m->xb
+    if (t_mv_failed) return;
     DT_MARK_AT(c->dt_t0, DT_EXPERTS);
     shexp_add(m, ly, m->shexp_in, n, xdim);
     DT_MARK_AT(c->dt_t0, DT_SHEXP);
@@ -19343,14 +19460,15 @@ bool model_moe_ffn_cpu(model_t *m, int layer, int n) {
         n < 1 || n > m->n_batch || m->hyper_conn)
         return false;
     layer_t *ly = &m->layers[layer];
-    if (!ly->is_moe) return false;
+    if (!ly->is_moe || !mv_begin(m)) return false;
     fwd_layer c;
     fwd_layer_facts(m, layer, n, 0, 0, &c);
     c.dt_t0 = dbg_time_on() ? dt_start() : 0;
     layer_ffn(m, &c);
+    if (!mv_end(m)) return false;
     if (ly->ple_gate) layer_ple_branch(m, &c);
     layer_output(m, &c);
-    return true;
+    return mv_end(m);
 }
 
 // qwen4exp device boundary: the device has already run the hyper-connection
@@ -19362,6 +19480,7 @@ bool model_moe_hot_terms(model_t *m, int layer, int n, const float *x, int xs,
     if (!m || !m->moe_hot_slot || layer < 0 || layer >= m->n_layer ||
         n < 1 || n > m->n_batch || !m->layers[layer].is_moe)
         return false;
+    if (!mv_begin(m)) return false;
     const layer_t *ly = &m->layers[layer];
     int n_embd = m->n_embd, used = m->n_expert_used, ne = ly->n_expert;
     const int *slot = m->moe_hot_slot + (size_t)layer * m->n_expert;
@@ -19383,11 +19502,12 @@ bool model_moe_hot_terms(model_t *m, int layer, int n, const float *x, int xs,
     }
     model_moe_prefetch(m, ly, miss, nmiss);
     // ascending expert, as moe_ffn_grouped runs them
-    for (int e = 0; e < ne; e++) {
+    for (int e = 0; e < ne && !t_mv_failed; e++) {
         int k = 0;
         while (k < nmiss && miss[k] != e) k++;
         if (k < nmiss) moe_grouped_expert(m, ly, e, n, n_embd, false);
     }
+    if (!mv_end(m)) return false;
     for (int i = 0; i < n * used; i++) {
         int e = sel[i];
         if (e < 0 || e >= ne || slot[e] >= 0) continue;
@@ -19404,12 +19524,12 @@ bool model_moe_ffn_cpu_premixed(model_t *m, int layer, int n) {
         n < 1 || n > m->n_batch)
         return false;
     layer_t *ly = &m->layers[layer];
-    if (!ly->is_moe || ly->moe_gemma) return false;
+    if (!ly->is_moe || ly->moe_gemma || !mv_begin(m)) return false;
     fwd_layer c;
     fwd_layer_facts(m, layer, n, 0, 0, &c);
     c.dt_t0 = dbg_time_on() ? dt_start() : 0;
     layer_moe_ffn(m, &c);
-    return true;
+    return mv_end(m);
 }
 
 // One token's row of an embedding table: dequantized, at the table's scale.
@@ -19583,7 +19703,7 @@ static void forward_refold_lost(model_t *m, int pos) {
     }
     fprintf(stderr, "gpu: rebuilding the recurrent state on the CPU from the "
             "sequence's %d tokens\n", pos);
-    for (int p = 0; p < pos; p += m->n_batch) {
+    for (int p = 0; p < pos && !m->cpu_mv_failed; p += m->n_batch) {
         int c = pos - p < m->n_batch ? pos - p : m->n_batch;
         model_forward_batch(m, m->seq + p, c, p, false);
     }
@@ -19624,11 +19744,13 @@ static float *forward_gpu_leading(model_t *m, const int32_t *tokens, int n,
                 return lg;
             }
             if (ple_pb && m->ple4_fwd_snap) memcpy(m->ple4_conv_hist, m->ple4_fwd_snap, ple_pb);
+            if (m->cpu_mv_failed || t_mv_failed) { *done = true; return NULL; }
             gpu_runtime_failure(m);
         } else if (gpu_forward_batch(m, tokens, n, pos, false, NULL)) {
             *start = m->gpu_layers;
         } else {
             if (ple_pb && m->ple4_fwd_snap) memcpy(m->ple4_conv_hist, m->ple4_fwd_snap, ple_pb);
+            if (m->cpu_mv_failed || t_mv_failed) { *done = true; return NULL; }
             gpu_runtime_failure(m);
         }
     }
@@ -19679,19 +19801,21 @@ static float *forward_head(model_t *m, int n, int dbg) {
 
 static float *forward_batch_run(model_t *m, const int32_t *tokens, int n, int pos,
                                 bool want_logits) {
+    if (!mv_begin(m)) return NULL;
     int dbg = forward_begin(m, n, pos);
     if (m->kv_sync_failed) return NULL;
     // R3.60: every host product of a prompt's feed takes the batch route, the per-layer embeddings' projection
     // (forward_inputs, forward_ple_before_split) as well as the layers' (R4.48.34). The head clears it below.
     t_mv_prefill = m->prefill_pass;
     forward_ple_before_split(m, tokens, n);
+    if (!mv_end(m)) { t_mv_prefill = false; return NULL; }
     int start;
     bool done;
     forward_seq_note(m, tokens, n, pos);
     bool fold_shared = m->gpu && m->ssm_state_backend;
     float *lg = forward_gpu_leading(m, tokens, n, pos, want_logits, &start, &done);
-    if (done) { t_mv_prefill = false; return lg; }
-    if (m->kv_sync_failed) { t_mv_prefill = false; return NULL; }
+    if (done) { t_mv_prefill = false; return mv_end(m) ? lg : NULL; }
+    if (m->kv_sync_failed || !mv_end(m)) { t_mv_prefill = false; return NULL; }
     if (fold_shared && !m->gpu) {
         // the device failed with the fold in the host's memory: rebuild it,
         // then this batch again from the top, on the host
@@ -19699,6 +19823,7 @@ static float *forward_batch_run(model_t *m, const int32_t *tokens, int n, int po
         return forward_batch_run(m, tokens, n, pos, want_logits);
     }
     if (start == 0) forward_inputs(m, tokens, n, dbg);
+    if (!mv_end(m)) { t_mv_prefill = false; return NULL; }
     m->fwd_tokens = tokens;   // the PLE block hashes the batch's own ids
 
     double dt_f0 = dbg_time_on() ? dt_now() : 0;
@@ -19716,8 +19841,9 @@ static float *forward_batch_run(model_t *m, const int32_t *tokens, int n, int po
         res = false;
         fprintf(stderr, "error: --train-gpu: a resident forward round failed on the device\n");
     }
-    for (int l = start; !res && l < m->n_layer; l++)
+    for (int l = start; !res && !t_mv_failed && l < m->n_layer; l++)
         forward_layer(m, l, n, pos, dbg);
+    if (!mv_end(m)) { t_mv_prefill = false; return NULL; }
     if (dbg_time_on()) { int k = n > 1; dt_fwd_t[k] += dt_now() - dt_f0; dt_fwd_n[k]++; dt_fwd_rows[k] += n; }
 
     // the tape's last row: the final pre-norm hidden, every row
@@ -19726,7 +19852,8 @@ static float *forward_batch_run(model_t *m, const int32_t *tokens, int n, int po
                m->x + (size_t)b * m->n_embd, sizeof(float) * (size_t)m->n_embd);
     t_mv_prefill = false;   // the head is one row, the decode step's own route
     if (!want_logits) return NULL;
-    return forward_head(m, n, dbg);
+    lg = forward_head(m, n, dbg);
+    return mv_end(m) ? lg : NULL;
 }
 
 // The forward, then its route record: the path is the verify walk's keep
@@ -19741,6 +19868,7 @@ float *model_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
     }
     int path = n > 0 && m->spec_want_all >= n ? RP_KEEP : n == 1 ? RP_SOLO : RP_BATCH;
     float *lg = forward_batch_run(m, tokens, n, pos, want_logits);
+    if (m->cpu_mv_failed) return NULL;
     model_kv_ring_note(m, pos, n);
     route_ran(m, path, n);
     return lg;
@@ -19786,7 +19914,10 @@ bool model_spec_verify_ok(const model_t *m) {
 
 void model_kv_host_wrote(model_t *m, int lo) {
     if (!m) return;
-    if (lo <= 0) m->kv_sync_failed = false;
+    if (lo <= 0) {
+        m->kv_sync_failed = false;
+        m->cpu_mv_failed = false;
+    }
     if (m->gpu) gpu_kv_host_wrote(m, lo);
 }
 
@@ -19817,7 +19948,7 @@ bool model_forward_batch_keep(model_t *m, const int32_t *tokens, int n, int pos)
     m->spec_want_all = n;   // a full-offload backend emits every column's head
     model_forward_batch(m, tokens, n, pos, false); // leaves hidden states in x
     m->spec_want_all = 0;
-    return !m->kv_sync_failed;
+    return !m->kv_sync_failed && !m->cpu_mv_failed;
 }
 
 bool model_forward_verify(model_t *m, const int32_t *tokens, int n, int pos) {
@@ -19849,6 +19980,7 @@ void model_forward_refold(model_t *m, const int32_t *tokens, int n, int pos) {
 // the next forward.
 float *model_spec_row_logits(model_t *m, int b) {
     if (m->ink2) return model_inkling2_row(m, b);
+    if (!mv_begin(m)) return NULL;
     // Fully offloaded target on a unified-memory backend: the forward already
     // emitted this row's head into the backend's logits buffer (spec_want_all)
     // — apply the CPU-side head transforms and hand it back. Each row is read
@@ -19866,7 +19998,7 @@ float *model_spec_row_logits(model_t *m, int b) {
     matvec_b(m->tp, lg, m->n_vocab, m->output, m->xb, xdim, n_embd,
              m->n_vocab, NULL, 1);
     apply_head_transforms(m, lg);
-    return lg;
+    return mv_end(m) ? lg : NULL;
 }
 
 // R22.11: row b's logits after a plain model_forward_batch(.., false) on the
@@ -19876,13 +20008,13 @@ float *model_spec_row_logits(model_t *m, int b) {
 // hold (Qwen4's DeltaNet fold is 60 MB a row). Chunked --score's wide route
 // (RUNNER_SCORE_ROWS). NULL where the rows are not on the host.
 float *model_score_row_logits(model_t *m, int b) {
-    if (m->ink2 || m->gpu || b < 0 || b >= m->n_batch) return NULL;
+    if (m->ink2 || m->gpu || b < 0 || b >= m->n_batch || !mv_begin(m)) return NULL;
     int n_embd = m->n_embd, xdim = m->xdim;
     head_norm_row(m, b);
     matvec_b(m->tp, m->logits, m->n_vocab, m->output, m->xb, xdim, n_embd,
              m->n_vocab, NULL, 1);
     apply_head_transforms(m, m->logits);
-    return m->logits;
+    return mv_end(m) ? m->logits : NULL;
 }
 
 // The heads of a round's n rows (m->x) on the host in one product, into
@@ -19892,7 +20024,7 @@ float *model_score_row_logits(model_t *m, int b) {
 // transform, the head transforms after (raw logits without).
 static bool rows_logits(model_t *m, int n, float *out, bool transform) {
     int xdim = m->xdim, V = m->n_vocab;
-    if (m->gpu) return false;
+    if (m->gpu || !mv_begin(m)) return false;
     if (n < 1) return true;   // an empty round has no heads to compute
     float *hn = malloc(sizeof(float) * (size_t)n * xdim);
     if (!hn) return false;
@@ -19907,7 +20039,7 @@ static bool rows_logits(model_t *m, int n, float *out, bool transform) {
     for (int b = 0; transform && b < n; b++)
         apply_head_transforms(m, out + (size_t)b * V);
     free(hn);
-    return true;
+    return mv_end(m);
 }
 
 const float *model_hidden_row(const model_t *m, int b) {
@@ -20291,15 +20423,18 @@ NUM_STAGE void mtp_head(model_t *m, int n) {
 static bool mtp_run(model_t *m, const float *h, size_t h_stride,
                     const int32_t *tok, int n, int pos, bool want_logits) {
     if (n < 1 || n > m->n_batch || pos < 0 || pos + n > m->n_ctx) return false;
+    if (!mv_begin(m)) return false;
     double dt_m0 = dbg_time_on() ? dt_now() : 0;
     mtp_inputs(m, h, h_stride, tok, n);
+    if (!mv_end(m)) return false;
     mtp_block(m, n, pos);
+    if (!mv_end(m)) return false;
     if (want_logits) {
         mtp_head(m, n);
         m->mtp_logits_pos = pos + n;
     }
     if (dbg_time_on()) { dt_mtp_t += dt_now() - dt_m0; dt_mtp_n++; dt_mtp_rows += n; }
-    return true;
+    return mv_end(m);
 }
 
 static bool mtp_drain(model_t *m, bool want_logits) {
@@ -20402,11 +20537,11 @@ float *model_forward(model_t *m, int token, int pos) {
 }
 
 bool model_forward_failed(const model_t *m) {
-    return m && (m->kv_sync_failed || (m->ink2 && model_inkling2_device_failed(m)));
+    return m && (m->cpu_mv_failed || m->kv_sync_failed || (m->ink2 && model_inkling2_device_failed(m)));
 }
 
 bool model_forward_errored(const model_t *m) {
-    return m && (m->kv_sync_failed || (m->ink2 && !model_inkling2_last_ok(m)));
+    return m && (m->cpu_mv_failed || m->kv_sync_failed || (m->ink2 && !model_inkling2_last_ok(m)));
 }
 
 // ------------------------------------------------ continuous batching (Phase 6)
@@ -20541,7 +20676,7 @@ bool model_batch_decode(model_batch *b, const int *idx, const int32_t *tok,
         gpu_batch_release_orphaned(b->gb);
         bool on_device = b->gb != NULL;
         for (int i = done; on_device && i < done + take; i++)
-            if (!b->seqs[idx[i]]->gpu) on_device = false;
+            if (!b->seqs[idx[i]]->gpu || b->seqs[idx[i]]->cpu_mv_failed) on_device = false;
         bool ok = on_device && gpu_batch_decode(b->gb, idx + done, tok + done,
                                                 pos + done, take, out + done);
         if (!ok && on_device && gpu_batch_failed_stepped(b->gb)) {
@@ -20709,7 +20844,7 @@ bool model_embed(model_t *m, const int32_t *toks, int n, float *out,
         }
         int chunk = n - i < m->n_batch ? n - i : m->n_batch;
         model_forward_batch(m, toks + i, chunk, i, false);
-        if (m->kv_sync_failed) {
+        if (model_forward_failed(m)) {
             free(tmp);
             hidden_rows_end(m, save_gpu);
             return false;
@@ -20748,7 +20883,7 @@ bool model_hidden_states(model_t *m, const int32_t *toks, int n, float *out) {
     for (int i = 0; i < n; ) {
         int chunk = n - i < m->n_batch ? n - i : m->n_batch;
         model_forward_batch(m, toks + i, chunk, i, false);
-        if (m->kv_sync_failed) {
+        if (model_forward_failed(m)) {
             hidden_rows_end(m, save_gpu);
             return false;
         }

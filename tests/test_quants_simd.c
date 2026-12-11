@@ -1573,7 +1573,7 @@ int main(void) {
     // walking the row in one order, so every element must equal that column
     // computed alone.
     {
-        enum { MAXN = 300, MAXB = 19, MAXR = 16 };
+        enum { MAXN = 2055, MAXB = 19, MAXR = 16 };
         static float wrows[MAXR][MAXN], xv2[MAXB * MAXN], tout[MAXR * MAXB];
         const float *wp[MAXR];
         for (int r = 0; r < MAXR; r++) {
@@ -1581,8 +1581,8 @@ int main(void) {
             wp[r] = wrows[r];
         }
         for (int i = 0; i < MAXB * MAXN; i++) xv2[i] = frnd();
-        const int ns2[] = { 1, 4, 7, 8, 16, 33, 64, 300 };
-        const int bs2[] = { 1, 4, 7, 8, 9, 16, 19 };
+        const int ns2[] = { 1, 4, 7, 8, 16, 33, 64, 300, 512, 513, 2048, 2051 };
+        const int bs2[] = { 1, 4, 7, 8, 9, 10, 11, 14, 16, 19 };
         const int rs2[] = { 4, 8, 16 };
         for (size_t ri = 0; ri < sizeof(rs2) / sizeof(*rs2); ri++)
         for (size_t ni = 0; ni < sizeof(ns2) / sizeof(*ns2); ni++)
@@ -1595,7 +1595,7 @@ int main(void) {
                         float want = 4321.5f;
                         vec_dot_f32_multi(wrows[r], xv2 + (size_t)k * MAXN,
                                           MAXN, 1, n, &want);
-                        CHECK(tout[r * MAXB + k] == want,
+                        CHECK(memcmp(&tout[r * MAXB + k], &want, sizeof(float)) == 0,
                               "vec_dot_f32_tile rows=%d n=%d nb=%d row=%d col=%d: %.9g != %.9g",
                               NROW, n, nb, r, k, (double)tout[r * MAXB + k], (double)want);
                         float spec = ref_dot_f32_fixed(wrows[r], xv2 + (size_t)k * MAXN, n);
@@ -1625,7 +1625,7 @@ int main(void) {
         dequant_row(T_BF16, u, got_dq, 65536);
         CHECK(memcmp(got_dq, want_dq, sizeof(float) * 65536) == 0,
               "dequant_row(T_BF16) equals scalar bf16_to_f32 over all 65536 encodings");
-        static const int bf_lens[] = { 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 1003 };
+        static const int bf_lens[] = { 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 512, 513, 1003, 2048, 2051 };
         for (size_t li = 0; li < sizeof(bf_lens) / sizeof(*bf_lens); li++) {
             const int len = bf_lens[li];
             memset(got_dq, 0, sizeof(float) * (size_t)(len + 4));

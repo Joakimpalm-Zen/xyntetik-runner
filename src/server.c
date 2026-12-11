@@ -4379,7 +4379,7 @@ int server_run(model_t *base, tokenizer *tok, const char *model_path,
                     n_threads, parallel, plat_cpu_count(),
                     base->qwen35 ? mp->cpu_fallback_threads : 0);
                 shared_pool_threads = pool_threads;
-                shared_pool = tpool_create(pool_threads);
+                shared_pool = model_tpool_create(base, pool_threads);
                 if (!shared_pool) {
                     fprintf(stderr, "error: cannot create the slots' thread pool\n");
                     return serve_start_end(base, tok, 1);
