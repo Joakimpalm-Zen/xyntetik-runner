@@ -4967,6 +4967,7 @@ test-gates-core-run:
 	@# and the reference's reloads, naming them, stay the verify rows' bits
 	@for f in test-ornith.gguf test-spec-cpu-granite.gguf test-spec-cpu-granite-dense.gguf \
 	  test-spec-cpu-nemotron.gguf test-qwen4exp.gguf; do ./$(TEST_SPEC_ID) $$f cpu || exit 1; done
+	RUNNER_ALLOW_UNVERIFIED_QWEN4=1 ./$(TEST_SPEC_ID) test-fit-qwen4mtp.gguf cpu-mtp-hnorm
 	@# R4.51: the verify round under each quantized cache on the CPU is the solo step's bits, on OLMo-2 at head_dim
 	@# 32 (where q8 and k8v4 engage). A chunked score's narrow chunks no longer hold this (they are prefill passes),
 	@# so this is where a decode-route batch under a quantized cache stays pinned to the solo step.

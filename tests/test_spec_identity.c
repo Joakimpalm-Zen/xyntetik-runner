@@ -39,7 +39,7 @@
 // On the host, a qwen35 or Mamba-2 model files them on every verify forward,
 // so it must have restored some partial rounds too.
 //
-//   test-spec-identity MODEL.gguf [cpu|lazy|gpu|mtp|cpumoe|mtp-cpumoe] [q8|k8v4|fp4]
+//   test-spec-identity MODEL.gguf [cpu|cpu-mtp|cpu-mtp-hnorm|lazy|gpu|mtp|cpumoe|mtp-cpumoe] [q8|k8v4|fp4]
 //
 // mtp / mtp-cpumoe: load with p.mtp = true (and optionally p.cpu_moe = true)
 // so a qwen35/qwen4exp model allocates its per-row verify checkpoints on CUDA
@@ -51,6 +51,7 @@
 #include "runner.h"
 #include "gate_gpu.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -86,14 +87,61 @@ static bool load(model_t *m, const char *path, bool cpu) {
     return true;
 }
 
+// Two deliberately different wide rows go through the public MTP queue.
+// Check the concatenated hidden half against an independent float64 oracle.
+static bool check_mtp_hnorm(model_t *m) {
+    const int e = m->n_embd, hc = m->hc_count, width = m->mtp_hw;
+    if (!m->hyper_conn || hc != 4 || width != hc * e || m->n_batch < 2)
+        return false;
+    float *inputs = malloc(2 * (size_t)width * sizeof(float));
+    if (!inputs) return false;
+    for (int i = 0; i < width; i++)
+        m->mtp_hnorm_w[i] = (float)(8 + (i % 19)) / 16.0f;
+    model_mtp_reset(m, 0);
+    for (int b = 0; b < 2; b++) {
+        float *h = inputs + (size_t)b * width;
+        for (int i = 0; i < width; i++)
+            h[i] = (float)((i % 7) - 3) * (1 << (i / e + b));
+        model_mtp_note_hidden(m, h);
+        if (!model_mtp_feed(m, b + 1)) { free(inputs); return false; }
+    }
+    if (!model_mtp_draft_logits(m)) { free(inputs); return false; }
+    double global_error = 0.0, old_error = 0.0;
+    for (int b = 0; b < 2; b++) {
+        const float *h = inputs + (size_t)b * width;
+        double total = 0.0, sums[4] = {0};
+        for (int i = 0; i < width; i++) {
+            double square = (double)h[i] * h[i];
+            total += square;
+            sums[i / e] += square;
+        }
+        for (int i = 0; i < width; i++) {
+            size_t stream = (size_t)b * hc + i / e;
+            double actual = m->mtp_cat[stream * 2 * e + e + i % e];
+            double weighted = (double)h[i] * m->mtp_hnorm_w[i];
+            double global = weighted / sqrt(total / width + m->rms_eps);
+            double old = weighted / sqrt(sums[i / e] / e + m->rms_eps);
+            if (!isfinite(actual)) { free(inputs); return false; }
+            global_error = fmax(global_error, fabs(actual - global));
+            old_error = fmax(old_error, fabs(actual - old));
+        }
+    }
+    free(inputs);
+    printf("mtp-hnorm: 2 rows, %d streams, global error %.9g, per-stream error %.9g\n",
+           hc, global_error, old_error);
+    return global_error <= 2e-6 && old_error >= 0.1;
+}
+
 #include "test_stdout.h"
 int main(int argc, char **argv) {
     test_stdout_by_line();
     const char *path = argc > 1 ? argv[1] : "test.gguf";
     const char *mode = argc > 2 ? argv[2] : "";
-    bool cpu = strcmp(mode, "cpu") == 0;
+    bool hnorm = strcmp(mode, "cpu-mtp-hnorm") == 0;
+    bool cpu_mtp = strcmp(mode, "cpu-mtp") == 0;
+    bool cpu = hnorm || cpu_mtp || strcmp(mode, "cpu") == 0;
     bool lazy = strcmp(mode, "lazy") == 0;
-    g_mtp = strcmp(mode, "mtp") == 0 || strcmp(mode, "mtp-cpumoe") == 0;
+    g_mtp = hnorm || cpu_mtp || strcmp(mode, "mtp") == 0 || strcmp(mode, "mtp-cpumoe") == 0;
     g_cpu_moe = strcmp(mode, "cpumoe") == 0 || strcmp(mode, "mtp-cpumoe") == 0;
     g_kv = argc > 3 ? argv[3] : NULL;
     if (g_kv && strcmp(g_kv, "q8") && strcmp(g_kv, "k8v4") && strcmp(g_kv, "fp4")) {
@@ -103,7 +151,13 @@ int main(int argc, char **argv) {
     f16_init();
 
     model_t V, R;
-    if (!load(&V, path, cpu) || !load(&R, path, cpu)) return 1;
+    if (!load(&V, path, cpu)) return 1;
+    if (hnorm) {
+        bool ok = check_mtp_hnorm(&V);
+        model_free(&V);
+        return ok ? 0 : 1;
+    }
+    if (!load(&R, path, cpu)) { model_free(&V); return 1; }
     // a device run that fell back to the CPU for want of its kernel module
     // would compare the CPU against itself
     if (!cpu && !V.gpu && gate_no_device("spec-identity")) { model_free(&V); model_free(&R); return 1; }

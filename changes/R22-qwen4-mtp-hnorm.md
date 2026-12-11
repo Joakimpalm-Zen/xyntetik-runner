@@ -1,0 +1,1 @@
+- Qwen4 MTP now normalizes the full hidden input across all hyper-connection streams before predicting draft tokens on CPU and CUDA. Existing model files need no conversion.

@@ -6141,7 +6141,7 @@ static bool gpu_hc_mix(gpu_t *g, model_t *m, CUdeviceptr w_norm,
                        CUdeviceptr x_hc_rows, CUdeviceptr y, int ys, int tn);
 // ---- NextN/MTP head on the device ----------------------------------------
 // The CPU head's twin (model.c mtp_run): per queued pair (h, tok) the input
-// per stream is [enorm(embed(tok)) ; hnorm_c(h_c)], projected by eh_proj into
+// per stream is [enorm(embed(tok)) ; hnorm(h)_c], projected by eh_proj into
 // the block's wide residual, the block runs through fwd_tile at index
 // n_layer (its own KV region, its experts where --cpu-moe left them), the
 // next chained step reads the wide residual and the logits read it through
@@ -6218,12 +6218,9 @@ bool gpu_mtp_run(model_t *m, bool chained, int slot0, const int32_t *tok, int n,
     // read and write loops are not guaranteed ordered against each other)
     if (!enc_rmsnorm(g, g->mtp_en, g->xb, g->sw->mtp_enorm, E, m->rms_eps, n, E, E))
         return false;
-    {
-        float eps = m->rms_eps; int xs = hcd;
-        void *pn[] = { &hsrc, &g->mtp_hn, &g->sw->mtp_hnorm, &E, &hc, &eps, &xs, &xs };
-        KPARAMS_CHECK(k_rmsnorm_grouped, pn);
-        if (!launch(g, g->sw->f_rmsnorm_grouped, hc, n, 1, 256, pn)) return false;
-    }
+    // One wide norm per token, before k_mtp_cat splits the hidden streams.
+    if (!enc_rmsnorm(g, hsrc, g->mtp_hn, g->sw->mtp_hnorm, hcd, m->rms_eps, n, hcd, hcd))
+        return false;
     {
         void *pc[] = { &g->xb, &g->mtp_hn, &g->mtp_cat, &E, &hc };
         KPARAMS_CHECK(k_mtp_cat, pc);

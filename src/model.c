@@ -20227,7 +20227,7 @@ static bool model_mtp_bind(model_t *m, gguf_file *g) {
         return false;
     m->mtp_hw = m->hyper_conn ? m->hc_count * m->n_embd : m->n_embd;
     m->mtp_enorm_w = tensor_to_f32(en, m->n_embd, &ok);
-    m->mtp_hnorm_w = tensor_to_f32(hn, m->mtp_hw, &ok);   // per stream under hc
+    m->mtp_hnorm_w = tensor_to_f32(hn, m->mtp_hw, &ok);
     if (m->hyper_conn) {
         // qwen4exp (llama.cpp qwen4exp.cpp graph_mtp): the head norm is the
         // block's own stream mixer, nextn.hc_head_{norm,down,up}
@@ -20509,7 +20509,7 @@ void model_mtp_reset(model_t *m, int pos) {
 }
 
 // The head's input rows: per token, S rows (one, or one per hyper-connection
-// stream) of [enorm(embed(tok)) ; hnorm_c(h_c)], projected by the one
+// stream) of [enorm(embed(tok)) ; hnorm(h)_c], projected by the one
 // eh_proj into the block's own residual rows (mtp_res).
 NUM_STAGE void mtp_inputs(model_t *m, const float *h, size_t h_stride,
                           const int32_t *tok, int n) {
@@ -20522,9 +20522,16 @@ NUM_STAGE void mtp_inputs(model_t *m, const float *h, size_t h_stride,
         for (int c = 1; c < S; c++)
             memcpy(cat + (size_t)c * 2 * E, cat, sizeof(float) * (size_t)E);
         const float *hb = h + (size_t)b * h_stride;
-        for (int c = 0; c < S; c++)
-            rmsnorm(cat + (size_t)c * 2 * E + E, hb + (size_t)c * E,
-                    m->mtp_hnorm_w + (size_t)c * E, E, m->rms_eps);
+        // Qwen4 normalizes the entire hidden residual before slicing it
+        // into streams. The projection below can reuse this scratch.
+        if (S == 1) {
+            rmsnorm(cat + E, hb, m->mtp_hnorm_w, E, m->rms_eps);
+        } else {
+            rmsnorm(m->mtp_res, hb, m->mtp_hnorm_w, m->mtp_hw, m->rms_eps);
+            for (int c = 0; c < S; c++)
+                memcpy(cat + (size_t)c * 2 * E + E, m->mtp_res + (size_t)c * E,
+                       sizeof(float) * (size_t)E);
+        }
     }
     float *res = m->mtp_res;   // [n][S*E]
     matvec_b(m->tp, res, E, m->mtp_eh_proj, m->mtp_cat, 2 * E, 2 * E, E,
