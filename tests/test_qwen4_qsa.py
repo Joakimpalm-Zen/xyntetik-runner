@@ -719,3 +719,143 @@ def test_cuda_mtp_head_runs_sparse_qsa_and_matches_cpu(runner_bin, tmp_path):
                 or abs(float(x[7]) - float(y[7])) > 1e-4
             ]
             assert not bad, f"{tag}: CUDA MTP head draft logits differed from sparse CPU: {bad[:3]}"
+
+
+# Valid rotary geometry: head_dim64, index_dim128. The smaller HD32 fixture
+# would have index_dim8 and is not a valid Qwen4 rotary layout.
+def _wrap_mtp_models(tmp_path):
+    import io
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from gguf_fixture import read_header
+    random_model = make(tmp_path / "wrap-mtp.gguf", QWEN4EXP_TEST_MTP="1",
+                        QWEN4EXP_TEST_HEAD_DIM="64", QWEN4EXP_TEST_CTX="1024",
+                        QWEN4EXP_TEST_SEED="1")
+    # Absolute full-accept and tie anchor: both heads share a zero output
+    # matrix, so argmax is token 0. The head's all-zero index Q projection
+    # scores every group equally, hence selected IDs must be 0 and 1.
+    raw = bytearray(random_model.read_bytes())
+    kv, tensors, end = read_header(io.BytesIO(raw))
+    data = (end + 31) // 32 * 32
+    names = {"output.weight", f"blk.{HEAD}.indexer.q_proj.weight"}
+    found = set()
+    for name, dims, typ, off in tensors:
+        if name in names:
+            assert typ == 0
+            size = 4 * math.prod(dims)
+            raw[data + off:data + off + size] = b"\0" * size
+            found.add(name)
+    assert found == names
+    full_model = tmp_path / "wrap-ties.gguf"
+    full_model.write_bytes(raw)
+    return random_model, full_model
+
+
+def _mtp_round_outcomes(transcript, dump):
+    """Actual accepted prefix of each proposed chain, from token IDs rather
+    than a ratio that could hide an unexercised partial acceptance."""
+    hist = transcript["prompt"]["tokens"] + transcript["output"]["tokens"]
+    lines = [line.split() for line in dump.read_text().splitlines()]
+    counts = {"reject": 0, "partial": 0, "full": 0}
+    for i, line in enumerate(lines):
+        if line[0] != "draft":
+            continue
+        p = int(line[2])
+        chain = [line]
+        if i + 1 < len(lines) and lines[i + 1][0] == "step":
+            chain.append(lines[i + 1])
+        if p + len(chain) > len(hist):
+            continue  # last round may be truncated by the generation limit
+        acc = 0
+        for j, row in enumerate(chain):
+            assert int(row[2]) == p + j
+            if int(row[4]) != hist[p + j]:
+                break
+            acc += 1
+        counts["full" if acc == len(chain) else "partial" if acc else "reject"] += 1
+    return counts
+
+
+def _wrap_mtp_parity(runner_bin, tmp_path, gpu, kv, depth):
+    models = _wrap_mtp_models(tmp_path)
+    # This byte-token prompt is 804 tokens including the template/BOS,
+    # beyond the raw index ring cap (max(b64,512)+4*16 = 576).
+    prompt = "hello world " * 50
+    for model, full_accept in zip(models, (False, True)):
+        tag = f"{model.stem}-{kv}-k{depth}"
+        common = ("-p", prompt, "-n", "24" if full_accept else "96", "--ignore-eos",
+                  "--temp", "0", "--gpu", gpu, "--kv", kv,
+                  "-c", "1024", "-b", "64", "-t", "2")
+        greedy_file = tmp_path / f"{tag}-greedy.json"
+        rc, greedy, err = run(runner_bin, model, *common, "--transcript", str(greedy_file),
+                              RUNNER_TEST_QSA_PAGED="0", RUNNER_GPU_FALLBACK="fail")
+        assert rc == 0, err[-1000:]
+        greedy_ids = json.loads(greedy_file.read_text())["output"]["tokens"]
+        if full_accept:
+            assert greedy_ids == [0] * 24
+        resident = None
+        for mode in ("0", "1", "small"):
+            base = tmp_path / f"{tag}-{mode}"
+            tape = base.with_suffix(".json")
+            dump = base.with_suffix(".dump")
+            trace = base.with_suffix(".trace")
+            rc, spec, err = run(
+                runner_bin, model, *common, "--mtp", "--draft-k", str(depth),
+                "--transcript", str(tape), RUNNER_TEST_QSA_PAGED=mode,
+                RUNNER_QSA_TRACE=trace, RUNNER_MTP_DUMP=dump,
+                RUNNER_GPU_FALLBACK="fail", RUNNER_DEBUG_VRAM="1",
+            )
+            assert rc == 0, (tag, mode, err[-1200:])
+            transcript = json.loads(tape.read_text())
+            assert spec == greedy and transcript["output"]["tokens"] == greedy_ids
+            assert transcript["profile"]["kv"] == kv and len(transcript["prompt"]["tokens"]) > 576
+            assert transcript["speculation"]["source"] == "mtp" and transcript["speculation"]["drafted"] > 0
+            if gpu != "off":
+                assert "gpu: CUDA" in err and transcript["profile"]["gpu_layers"] == 4
+                if mode != "0":
+                    # All actual indexed attention is paged, including the
+                    # head. The 256-byte device KV sentinels are not cache rows.
+                    stage = 12 if mode == "small" else 1024
+                    assert (f"gpu-init: (qsa allocation: slots=2 kb=0 vb=0 att=3072 "
+                            f"stage={stage} all=1)") in err, err[-2500:]
+                else:
+                    assert "QSA K/V resident" in err
+            counts = _mtp_round_outcomes(transcript, dump)
+            if full_accept:
+                assert counts["full"] > 0 and counts["reject"] == counts["partial"] == 0, counts
+            else:
+                assert counts["reject"] > 0, counts
+                if depth == 2:
+                    assert counts["partial"] > 0, counts
+
+            selections = rows(trace, HEAD)
+            assert len(selections) > 576
+            assert sum(-1 not in row for row in selections[576:]) > 10
+            if full_accept:
+                assert all(list(row) == [0, 1] for row in selections[576:])
+            # The dump contains a hash of every float32 head logits row.
+            # Compare both the full bit hash and the published summary, as
+            # well as the actual index group selection in each attention block.
+            evidence = (dump.read_bytes(), (trace / f"groups-{HEAD:02}.i32").read_bytes(),
+                        (trace / "groups-03.i32").read_bytes(), counts)
+            assert b" hash " in evidence[0]
+            if resident is None:
+                resident = evidence
+            else:
+                assert evidence == resident, (tag, mode, "resident/paged MTP trace differs")
+
+
+@pytest.mark.parametrize("kv", ["q8", "fp4"])
+@pytest.mark.parametrize("depth", [1, 2])
+def test_mtp_wrap_modes_preserve_cpu_greedy_and_acceptance(runner_bin, tmp_path, kv, depth):
+    # CPU oracle only: the placement seam must not change CPU arithmetic.
+    _wrap_mtp_parity(runner_bin, tmp_path, "off", kv, depth)
+
+
+def test_cuda_paged_mtp_wrap_accept_reject(runner_bin, tmp_path):
+    if not _cuda_visible(runner_bin):
+        pytest.skip("needs a CUDA device")
+    for kv in ("q8", "fp4"):
+        for depth in (1, 2):
+            case = tmp_path / f"{kv}-k{depth}"
+            case.mkdir()
+            _wrap_mtp_parity(runner_bin, case, "auto", kv, depth)

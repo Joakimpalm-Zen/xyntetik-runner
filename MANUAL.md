@@ -1555,7 +1555,10 @@ merely dense matvec/matmul support.
     publisher's reference so far. On CUDA this includes automatic paged sparse-attention K/V when resident K/V would
     not leave enough VRAM (verified bit-identical to resident across all 40 layers and all 10 QSA layers through the
     full 33,215-token cap, past the 16,384-row staging-buffer wrap), and sparse attention on the MTP draft head
-    (`--mtp`) matching the CPU route. Longer contexts stay gated until their own paging and placement evidence exists.
+    (`--mtp`) matching the CPU route. Paged placement includes the bound indexed NextN head: its KV rows live on
+    the host and share the bounded staging pool. When every attention block is indexed, the attention scratch is
+    sized by the selected tokens rather than the full context. Longer contexts stay gated until their own paging
+    and placement evidence exists.
   - On long texts the deep layers amplify rounding differences even when every routing choice is the same, so two
     correct runs can differ at late positions. Measured on a 32,768-token text: with the same choices imposed, two
     implementations' deep-layer activations differed by up to a few percent late in the text, while their output
