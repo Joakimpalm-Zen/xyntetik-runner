@@ -1,5 +1,9 @@
 {
   "agent_profile": null,
+  "batching": {
+    "engaged": false,
+    "reason": "<redacted>"
+  },
   "context": "<number>",
   "decision_head": null,
   "draft": {

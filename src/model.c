@@ -19709,13 +19709,17 @@ struct model_batch {
     int       n;
     gpu_batch *gb;      // NULL = decode sequentially
     float    *hold;     // [n][n_vocab]: rows of every microbatch but the last
+    char      decline_why[256];
+    unsigned long long last_batched_steps;
+    unsigned long long last_batched_seqs;
+    unsigned long long last_solo_steps;
 };
 
 int model_batch_max(void) {
     return MODEL_BATCH_MAX;
 }
 
-model_batch *model_batch_create(model_t **seqs, int n) {
+static model_batch *model_batch_alloc(model_t **seqs, int n) {
     if (n < 1) return NULL;
     model_batch *b = calloc(1, sizeof(model_batch));
     if (!b) return NULL;
@@ -19723,18 +19727,65 @@ model_batch *model_batch_create(model_t **seqs, int n) {
     if (!b->seqs) { free(b); return NULL; }
     memcpy(b->seqs, seqs, sizeof(model_t *) * (size_t)n);
     b->n = n;
-    // A NULL here is not a failure: it means this build, backend or model has
+    return b;
+}
+
+model_batch *model_batch_create_declined(model_t **seqs, int n, const char *why) {
+    model_batch *b = model_batch_alloc(seqs, n);
+    if (!b) return NULL;
+    snprintf(b->decline_why, sizeof(b->decline_why), "%s",
+             (why && why[0]) ? why : "microbatch declined");
+    return b;
+}
+
+model_batch *model_batch_create(model_t **seqs, int n) {
+    model_batch *b = model_batch_alloc(seqs, n);
+    if (!b) return NULL;
+    // A NULL gb is not a failure: it means this build, backend or model has
     // no microbatch, and every decode falls through to the sequential path.
+    // Inkling 2 owns its own engine (leaving m->gpu NULL even on CUDA), so
+    // name it before asking the generic GPU backend.
+    if (seqs[0] && seqs[0]->ink2) {
+        snprintf(b->decline_why, sizeof(b->decline_why),
+                 "Inkling 2 runs one stream at a time (no decode microbatch)");
+        return b;
+    }
     // R4.40: two LongRoPE sequences can be on different factor sets. A
     // backend whose microbatch rotates every column from one table decodes
     // such a model's sequences one by one, the same bits; CUDA's rotates each
     // column with its own set's table (R4.40.3, gpu_batch_rope_sets_ok).
-    b->gb = seqs[0]->rope_long_from > 0 && !gpu_batch_rope_sets_ok() ? NULL : gpu_batch_create(seqs, n);
+    if (seqs[0] && seqs[0]->rope_long_from > 0 && !gpu_batch_rope_sets_ok()) {
+        snprintf(b->decline_why, sizeof(b->decline_why),
+                 "LongRoPE dual factor sets not supported in this backend's microbatch");
+        return b;
+    }
+    b->gb = gpu_batch_create(seqs, n, b->decline_why, sizeof(b->decline_why));
+    if (!b->gb && !b->decline_why[0])
+        snprintf(b->decline_why, sizeof(b->decline_why), "backend declined microbatch");
     return b;
 }
 
 bool model_batch_engaged(const model_batch *b) {
-    return b && b->gb;
+    return b && b->gb && !gpu_batch_is_orphaned(b->gb);
+}
+
+const char *model_batch_decline_reason(const model_batch *b) {
+    if (!b) return "no batch context";
+    if (b->gb) {
+        if (gpu_batch_is_orphaned(b->gb))
+            return "device batch orphaned after runtime GPU failure";
+        return "";
+    }
+    return b->decline_why[0] ? b->decline_why : "microbatch declined";
+}
+
+void model_batch_last_counts(const model_batch *b,
+                             unsigned long long *batched_steps,
+                             unsigned long long *batched_seqs,
+                             unsigned long long *solo_steps) {
+    if (batched_steps) *batched_steps = b ? b->last_batched_steps : 0;
+    if (batched_seqs)  *batched_seqs  = b ? b->last_batched_seqs  : 0;
+    if (solo_steps)    *solo_steps    = b ? b->last_solo_steps    : 0;
 }
 
 void model_batch_free(model_batch *b) {
@@ -19748,6 +19799,9 @@ void model_batch_free(model_batch *b) {
 bool model_batch_decode(model_batch *b, const int *idx, const int32_t *tok,
                         const int *pos, int n, float **out) {
     if (!b || n < 1) return false;
+    b->last_batched_steps = 0;
+    b->last_batched_seqs  = 0;
+    b->last_solo_steps    = 0;
     for (int i = 0; i < n; i++)
         if (idx[i] < 0 || idx[i] >= b->n) return false;
 
@@ -19839,6 +19893,14 @@ bool model_batch_decode(model_batch *b, const int *idx, const int32_t *tok,
                     out[i] = dst;
                 }
             }
+            if (take >= 2) {
+                b->last_batched_steps += 1;
+                b->last_batched_seqs  += (unsigned long long)take;
+            } else {
+                // Single-sequence shortcut (e.g. CUDA gpu_forward_batch at n=1)
+                // did not run a multi-sequence microbatch.
+                b->last_solo_steps += 1;
+            }
         }
         if (!ok) {
             // Sequential fallback. Also the recovery path: a backend that
@@ -19850,6 +19912,12 @@ bool model_batch_decode(model_batch *b, const int *idx, const int32_t *tok,
             // the whole step there ended every co-batched request with it.
             for (int i = done; i < done + take; i++)
                 out[i] = model_forward(b->seqs[idx[i]], tok[i], pos[i]);
+            // R3.82.1 (#965 third look): if the lead lost its backend inside
+            // the solo fallback loop (e.g. a 1-member round on the last token
+            // of the last request), release the batch's device side and upload
+            // reference now rather than holding them until the next decode.
+            gpu_batch_release_orphaned(b->gb);
+            b->last_solo_steps += (unsigned long long)take;
         }
         done += take;
     }

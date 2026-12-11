@@ -81,31 +81,55 @@ def test_health_does_not_count_itself(client):
 def test_batch_counters_report_the_work_the_scheduler_did(client):
     """How much batching actually happened, in the same raw-counter form.
 
-    The scheduler counts microbatch steps and the sequences cut into them. That
-    pair is the only wire-visible answer to "is continuous batching earning its
-    thread on this box": `batch_sequences / batch_steps` is the mean batch size
-    over any window a dashboard cares to difference, and a single-slot or
-    non-batched server reports a flat zero rather than a misleading one.
+    `batch_steps` and `batch_sequences` count only microbatch steps that really
+    ran batched (width >= 2 on a live device microbatch); solo fallbacks (a
+    declined model, CPU route, runtime fallback, speculative walk, or single
+    sequence round) increment `batch_solo_fallbacks` instead.
 
     Kept raw for the same reason `generate_seconds` is: the ratio needs a
     window, and the runner has no business choosing one.
     """
+    caps = json.loads(client.get("/v1/capabilities", name="batch-metrics-caps").body)
+    assert "batching" in caps, caps
+    assert isinstance(caps["batching"].get("engaged"), bool), caps["batching"]
+    if not caps["batching"]["engaged"]:
+        assert caps["batching"].get("reason"), caps["batching"]
+
     before = health(client)
-    for key in ("batch_steps", "batch_sequences"):
+    m_before = metrics(client)
+    for key in ("batch_steps", "batch_sequences", "batch_solo_fallbacks"):
         assert key in before, (key, before)
         assert before[key] >= 0, (key, before[key])
 
     body = {"model": "test",
             "messages": [{"role": "user", "content": "count to three"}],
             "temperature": 0, "max_tokens": 8, "cache_prompt": False}
-    client.chat(body, name="batch-metrics-chat").expect_status(200)
+    r = client.chat(body, name="batch-metrics-chat").expect_status(200)
     after = health(client)
+    m_after = metrics(client)
 
-    # this suite's server runs two slots, so batching is on (the banner says
-    # "continuous batching") and a generation must move the step counter
-    assert after["batch_steps"] > before["batch_steps"], (before, after)
-    # every step batches at least the one sequence that woke it
-    assert after["batch_sequences"] >= after["batch_steps"], after
+    # A single request (and any request on a declined / CPU server) runs solo
+    # and must move the solo-fallback counter by the exact number of solo
+    # decode steps (or speculative verify rounds), not batched steps or 1/request.
+    delta_solo = after["batch_solo_fallbacks"] - before["batch_solo_fallbacks"]
+    delta_solo_m = int(m_after["runner_batch_solo_fallbacks_total"][1]
+                       - m_before["runner_batch_solo_fallbacks_total"][1])
+    delta_spec = int(m_after["runner_speculation_rounds_total"][1]
+                     - m_before["runner_speculation_rounds_total"][1])
+    n_tok = r.usage["completion_tokens"]
+    # Every emitted token's KV row is forwarded through sched_forward (so a
+    # non-speculative generation of N tokens runs N solo decode steps); on the
+    # speculative path the unit is target verify rounds.
+    expected_solo = delta_spec if delta_spec > 0 else n_tok
+    assert expected_solo > 0, (r.usage, r.finish_reason, delta_spec)
+    assert delta_solo == expected_solo, (before, after, r.usage, r.finish_reason, delta_spec)
+    assert delta_solo_m == expected_solo, (delta_solo_m, expected_solo)
+    if not caps["batching"]["engaged"]:
+        assert after["batch_steps"] == before["batch_steps"] == 0, (before, after)
+        assert after["batch_sequences"] == before["batch_sequences"] == 0, (
+            before, after)
+    elif after["batch_steps"] > 0:
+        assert after["batch_sequences"] >= 2 * after["batch_steps"], after
 
 
 # --------------------------------------------------------------------- /metrics
@@ -132,6 +156,7 @@ EXPECTED_COUNTERS = {
     "runner_generate_seconds_total",
     "runner_batch_steps_total",
     "runner_batch_sequences_total",
+    "runner_batch_solo_fallbacks_total",
     "runner_prefix_cache_hits_total",
     "runner_prefix_cache_misses_total",
     "runner_prefix_cache_stores_total",
@@ -143,6 +168,7 @@ EXPECTED_COUNTERS = {
     "runner_speculation_accepted_tokens_total",
 }
 EXPECTED_GAUGES = {
+    "runner_batch_engaged",
     "runner_active_requests",
     "runner_resident_memory_bytes",
     "runner_peak_resident_memory_bytes",
@@ -274,6 +300,8 @@ def test_metrics_agrees_with_health_and_the_prefix_cache_route(client):
               h_before, h_after),
              ("runner_batch_steps_total", "batch_steps", h_before, h_after),
              ("runner_batch_sequences_total", "batch_sequences",
+              h_before, h_after),
+             ("runner_batch_solo_fallbacks_total", "batch_solo_fallbacks",
               h_before, h_after),
              ("runner_prefix_cache_hits_total", "hits", pfx_before, pfx_after),
              ("runner_prefix_cache_misses_total", "misses",

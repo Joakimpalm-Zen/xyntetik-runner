@@ -746,7 +746,10 @@ float     *gpu_spec_logits(model_t *m, int row);
 // decode fusion is on; "" when the backend has none to add.
 const char *gpu_route_detail(const model_t *m);
 
-gpu_batch *gpu_batch_create(model_t **seqs, int n);
+// Group n sequences loaded from one file into a reusable microbatch context.
+// NULL = this backend/model cannot batch, and the caller decodes one by one;
+// when why is non-NULL and why_cap > 0, writes a human-readable decline reason.
+gpu_batch *gpu_batch_create(model_t **seqs, int n, char *why, size_t why_cap);
 void       gpu_batch_free(gpu_batch *b);
 // Evaluate one token for each of the n sequences named by idx (indices into
 // the create() array). tok[i]/pos[i] are that sequence's token and KV write
@@ -769,6 +772,8 @@ bool       gpu_recurrent_rescue(model_t *m);
 // them, and that reference, once the batch can no longer step (its lead gave
 // up its backend). The batch then declines every step. No-op otherwise.
 void       gpu_batch_release_orphaned(gpu_batch *b);
+// True once the batch's device side has been released (orphaned) or b is NULL.
+bool       gpu_batch_is_orphaned(const gpu_batch *b);
 // Did the last successful decode use non-identity Metal GEMM tiles for any
 // weight product? A policy switch alone is not evidence that a tile ran.
 bool       gpu_batch_tiles_used(const gpu_batch *b);

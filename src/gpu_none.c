@@ -1,6 +1,7 @@
 // GPU backend stub for platforms without one.
 // CUDA (cuda.c) and Metal (metal.m) implement this same interface.
 #include "gpu.h"
+#include <stdio.h>
 
 bool gpu_available(char *name, int cap) {
     (void)name; (void)cap;
@@ -468,8 +469,10 @@ bool gpu_hidden_rows_ok(const model_t *m) { (void)m; return false; }
 const char *gpu_route_detail(const model_t *m) { (void)m; return ""; }
 float *gpu_spec_logits(model_t *m, int row) { (void)m; (void)row; return NULL; }
 
-gpu_batch *gpu_batch_create(model_t **seqs, int n) {
+gpu_batch *gpu_batch_create(model_t **seqs, int n, char *why, size_t why_cap) {
     (void)seqs; (void)n;
+    if (why && why_cap)
+        snprintf(why, why_cap, "no GPU backend (CPU build)");
     return NULL;
 }
 
@@ -482,6 +485,7 @@ void gpu_batch_free(gpu_batch *b) {
 bool gpu_batch_failed_stepped(const gpu_batch *b) { (void)b; return false; }
 bool gpu_recurrent_rescue(model_t *m) { (void)m; return true; }
 void gpu_batch_release_orphaned(gpu_batch *b) { (void)b; }
+bool gpu_batch_is_orphaned(const gpu_batch *b) { (void)b; return true; }
 bool gpu_batch_tiles_used(const gpu_batch *b) { (void)b; return false; }
 
 bool gpu_batch_decode(gpu_batch *b, const int *idx, const int32_t *tok,

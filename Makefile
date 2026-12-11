@@ -4916,6 +4916,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_batch_bench.py \
     tests/test_batch_default_widths.py \
     tests/test_batch_rows_match_cpu.py \
+    tests/test_batch_truth.py \
     tests/test_bench_corpus.py \
     tests/test_bench_json.py \
     tests/test_build_math.py \
@@ -5713,11 +5714,15 @@ CUDA_GATED_TESTS = tests/test_apertus.py tests/test_gpu_declines.py tests/test_a
                    tests/test_draft_defaults.py tests/test_tc_spark_promotion.py tests/test_tc_clef_promotion.py tests/test_tc_olmo2_promotion.py tests/test_tc_route_label.py tests/test_verify_tc_compat.py tests/test_cuda_plan_runs.py tests/test_cuda_fit_hybrid.py tests/test_cuda_fit_ring.py tests/test_cuda_fit_full_offload.py tests/test_cuda_rec_slots.py tests/test_attn_dec_repeat.py tests/test_qwen35_kv_rows.py \
                    tests/test_phi3_rope.py tests/test_moe_limb_default.py tests/test_recurrent_device_contexts.py \
                    tests/test_ple_fork_history.py tests/test_recurrent_prefix_pick.py \
-                   tests/test_slot_device_state.py
+                   tests/test_slot_device_state.py tests/test_batch_truth.py
 # test_slot_device_state.py refuses one --parallel slot's device instance
 # (RUNNER_TEST_GPU_INSTANCE_OOM) and holds that the start ends, in time, and
 # answers nothing (R3.82.6); the stub backend cannot refuse an instance, so
 # every case needs a CUDA device and must not skip here.
+# test_batch_truth.py verifies truthful decode-microbatch banners, decline reasons
+# and honest batch vs solo-fallback counters across eligible and declined fixtures
+# (R3.82.1): its 9 GPU cases (the dense engage, 7 declines, the backend-specific
+# engage) must run on a CUDA host without skipping.
 # test_recurrent_prefix_pick.py's CUDA cases fork a recurrent model's named
 # context and automatic tier on the device (R4.48.22.4); they must not skip here.
 # test_ple_fork_history.py's CUDA case forks qwen4exp's automatic prefix tier
