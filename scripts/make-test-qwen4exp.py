@@ -50,7 +50,7 @@ FF_EXP = int(os.environ.get("QWEN4EXP_TEST_FF_EXP", "16"))
 # QWEN4EXP_TEST_TOPK: the indexer's token budget. With QWEN4EXP_TEST_FUSED=1
 # (compress ratio 4, a text export) a budget of 8 makes rows from position
 # 11 on select 2 of their complete groups: the sparse attention at toy size.
-IDX_HEADS, IDX_DIM = 2, (128 if HD >= 64 else 8)
+IDX_HEADS, IDX_DIM = 2, (128 if HD >= 64 else max(8, HD))
 IDX_TOPK = int(os.environ.get("QWEN4EXP_TEST_TOPK", "2048"))
 PLE_LAYER, PLE_NGRAM, PLE_PER, PLE_K, PLE_DIM = 1, 3, 2, 4, 8
 PLE_HEADS = (PLE_NGRAM - 1) * PLE_PER

@@ -39,7 +39,11 @@
 // On the host, a qwen35 or Mamba-2 model files them on every verify forward,
 // so it must have restored some partial rounds too.
 //
-//   test-spec-identity MODEL.gguf [cpu|lazy]
+//   test-spec-identity MODEL.gguf [cpu|lazy|gpu|mtp|cpumoe|mtp-cpumoe] [q8|k8v4|fp4]
+//
+// mtp / mtp-cpumoe: load with p.mtp = true (and optionally p.cpu_moe = true)
+// so a qwen35/qwen4exp model allocates its per-row verify checkpoints on CUDA
+// and exercises gpu_recurrent_restore_row + PLE4 conv1d history restore.
 //
 // lazy (R18.12.2.1, the kv-lazy gate step): the reference's prefill must have
 // deferred its host copy-back (a dirty span after it, gpu_kv_dirty_range), so
@@ -62,11 +66,16 @@ static int argmax(const float *v, int n) {
 // the KV cache format, from an optional third argument (q8, k8v4 or fp4; f16 when absent): R4.51 pins the verify
 // round's solo bits under each quantized cache on the CPU, the property the chunked score route no longer has
 static const char *g_kv;
+static bool g_mtp;
+static bool g_cpu_moe;
 static bool load(model_t *m, const char *path, bool cpu) {
     model_params p;
     memset(&p, 0, sizeof(p));
     p.gpu_mode = cpu ? GPU_OFF : GPU_AUTO;
     p.n_ctx = 256;
+    p.mtp = g_mtp;
+    p.cpu_moe = g_cpu_moe;
+    p.cpu_moe_layers = g_cpu_moe ? -1 : 0;
     p.kv_q8 = g_kv && !strcmp(g_kv, "q8");
     p.kv_split = g_kv && !strcmp(g_kv, "k8v4");
     p.kv_fp4 = g_kv && !strcmp(g_kv, "fp4");
@@ -81,8 +90,11 @@ static bool load(model_t *m, const char *path, bool cpu) {
 int main(int argc, char **argv) {
     test_stdout_by_line();
     const char *path = argc > 1 ? argv[1] : "test.gguf";
-    bool cpu = argc > 2 && strcmp(argv[2], "cpu") == 0;
-    bool lazy = argc > 2 && strcmp(argv[2], "lazy") == 0;
+    const char *mode = argc > 2 ? argv[2] : "";
+    bool cpu = strcmp(mode, "cpu") == 0;
+    bool lazy = strcmp(mode, "lazy") == 0;
+    g_mtp = strcmp(mode, "mtp") == 0 || strcmp(mode, "mtp-cpumoe") == 0;
+    g_cpu_moe = strcmp(mode, "cpumoe") == 0 || strcmp(mode, "mtp-cpumoe") == 0;
     g_kv = argc > 3 ? argv[3] : NULL;
     if (g_kv && strcmp(g_kv, "q8") && strcmp(g_kv, "k8v4") && strcmp(g_kv, "fp4")) {
         fprintf(stderr, "spec-identity: unknown cache format %s (q8, k8v4 or fp4)\n", g_kv);
@@ -217,6 +229,9 @@ int main(int argc, char **argv) {
     }
     unsigned long tiles = gpu_exact_verify_tiles() - tiles0;
     const bool mamba2 = V.granite_hybrid || V.nemotron_h;
+#ifndef __APPLE__
+    const bool dev_snap = mamba2 || (V.qwen35 && V.mtp_ready);
+#endif
     // the host files a per-row checkpoint for these families on every
     // verify forward (model_recurrent_restore_row's CPU branch)
     const bool host_rows = V.qwen35 || mamba2;
@@ -246,7 +261,7 @@ int main(int argc, char **argv) {
                "another path\nspec-identity: FAILED\n");
         return 1;
     }
-    if (!cpu && strcmp(where, "gpu") == 0 && mamba2 && restored == 0) {
+    if (!cpu && strcmp(where, "gpu") == 0 && dev_snap && restored == 0) {
         printf("FAIL: no partial round restored a per-row checkpoint on the "
                "device: every rollback re-folded (the filing path did not run, "
                "or the slots did not fit: see a 'no room for the verify "
