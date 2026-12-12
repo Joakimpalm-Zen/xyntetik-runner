@@ -6124,6 +6124,398 @@
           "RUNNER_INKLING2_CUDA": "1"
         }
       }
+    },
+    "qwen4-35b-a3b-ud-iq2_s": {
+      "pins": {
+        "linux-x86_64-cuda/cpu": {
+          "path": "tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-iq2_s.linux-x86_64-cuda.cpu.txt",
+          "sha256": "7541daa7f1e31109568317060621b402fd9cec304d24e00cf2b194a24a25ec81",
+          "bytes": 203,
+          "finish_reason": "length",
+          "completion_tokens": 48,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 48,
+            "ctx": 512,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false
+            }
+          },
+          "pinned": {
+            "date": "2026-12-12",
+            "runner_version": "1.25.0",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+            "build": {
+              "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
+              "compiler": "13.3.0",
+              "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+              "dirty": false,
+              "os": "linux",
+              "arch": "x86_64",
+              "math": "libc",
+              "build_info": {
+                "tag": "v1.25.0",
+                "runner_os": "ubuntu-24.04",
+                "arch_flags": "-march=x86-64-v3",
+                "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+                "libc": "glibc 2.39",
+                "image": "ubuntu24 20261129.29.1",
+                "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              },
+              "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "release_asset": true,
+              "provenance": "release binary",
+              "release_tag": "v1.25.0"
+            },
+            "provenance": "release binary"
+          }
+        },
+        "linux-x86_64-cuda/cuda": {
+          "path": "tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-iq2_s.linux-x86_64-cuda.cuda.txt",
+          "sha256": "70d0f6f607240cd83d9d9037d1a94c1700d993ecd1ca8c06006ed8c5f3695426",
+          "bytes": 239,
+          "finish_reason": "length",
+          "completion_tokens": 48,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 48,
+            "ctx": 512,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false
+            }
+          },
+          "pinned": {
+            "date": "2026-12-12",
+            "runner_version": "1.25.0",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+            "build": {
+              "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
+              "compiler": "13.3.0",
+              "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+              "dirty": false,
+              "os": "linux",
+              "arch": "x86_64",
+              "math": "libc",
+              "build_info": {
+                "tag": "v1.25.0",
+                "runner_os": "ubuntu-24.04",
+                "arch_flags": "-march=x86-64-v3",
+                "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+                "libc": "glibc 2.39",
+                "image": "ubuntu24 20261129.29.1",
+                "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              },
+              "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "release_asset": true,
+              "provenance": "release binary",
+              "release_tag": "v1.25.0"
+            },
+            "provenance": "release binary"
+          }
+        }
+      }
+    },
+    "qwen4-35b-a3b-gsq-rco-q2_k_xl": {
+      "pins": {
+        "linux-x86_64-cuda/cpu": {
+          "path": "tests/compatibility/tier-smoke/qwen4-35b-a3b-gsq-rco-q2_k_xl.linux-x86_64-cuda.cpu.txt",
+          "sha256": "75c49fb50a052cc6d2442ce156908c871b22a8dab8100e69072c1bb3e9f49e9b",
+          "bytes": 234,
+          "finish_reason": "length",
+          "completion_tokens": 48,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 48,
+            "ctx": 512,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false
+            }
+          },
+          "pinned": {
+            "date": "2026-12-12",
+            "runner_version": "1.25.0",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+            "build": {
+              "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
+              "compiler": "13.3.0",
+              "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+              "dirty": false,
+              "os": "linux",
+              "arch": "x86_64",
+              "math": "libc",
+              "build_info": {
+                "tag": "v1.25.0",
+                "runner_os": "ubuntu-24.04",
+                "arch_flags": "-march=x86-64-v3",
+                "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+                "libc": "glibc 2.39",
+                "image": "ubuntu24 20261129.29.1",
+                "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              },
+              "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "release_asset": true,
+              "provenance": "release binary",
+              "release_tag": "v1.25.0"
+            },
+            "provenance": "release binary"
+          }
+        },
+        "linux-x86_64-cuda/cuda": {
+          "path": "tests/compatibility/tier-smoke/qwen4-35b-a3b-gsq-rco-q2_k_xl.linux-x86_64-cuda.cuda.txt",
+          "sha256": "75c49fb50a052cc6d2442ce156908c871b22a8dab8100e69072c1bb3e9f49e9b",
+          "bytes": 234,
+          "finish_reason": "length",
+          "completion_tokens": 48,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 48,
+            "ctx": 512,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false
+            }
+          },
+          "pinned": {
+            "date": "2026-12-12",
+            "runner_version": "1.25.0",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+            "build": {
+              "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
+              "compiler": "13.3.0",
+              "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+              "dirty": false,
+              "os": "linux",
+              "arch": "x86_64",
+              "math": "libc",
+              "build_info": {
+                "tag": "v1.25.0",
+                "runner_os": "ubuntu-24.04",
+                "arch_flags": "-march=x86-64-v3",
+                "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+                "libc": "glibc 2.39",
+                "image": "ubuntu24 20261129.29.1",
+                "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              },
+              "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "release_asset": true,
+              "provenance": "release binary",
+              "release_tag": "v1.25.0"
+            },
+            "provenance": "release binary"
+          }
+        }
+      }
+    },
+    "qwen4-35b-a3b-q2_k-bartowski": {
+      "pins": {
+        "linux-x86_64-cuda/cpu": {
+          "path": "tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.linux-x86_64-cuda.cpu.txt",
+          "sha256": "89e097d2a9cb27e938357eb2ceea5507d624adea07da4143d4321b0c15979207",
+          "bytes": 240,
+          "finish_reason": "length",
+          "completion_tokens": 48,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 48,
+            "ctx": 512,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false
+            }
+          },
+          "pinned": {
+            "date": "2026-12-12",
+            "runner_version": "1.25.0",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+            "build": {
+              "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
+              "compiler": "13.3.0",
+              "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+              "dirty": false,
+              "os": "linux",
+              "arch": "x86_64",
+              "math": "libc",
+              "build_info": {
+                "tag": "v1.25.0",
+                "runner_os": "ubuntu-24.04",
+                "arch_flags": "-march=x86-64-v3",
+                "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+                "libc": "glibc 2.39",
+                "image": "ubuntu24 20261129.29.1",
+                "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              },
+              "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "release_asset": true,
+              "provenance": "release binary",
+              "release_tag": "v1.25.0"
+            },
+            "provenance": "release binary"
+          }
+        },
+        "linux-x86_64-cuda/cuda": {
+          "path": "tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.linux-x86_64-cuda.cuda.txt",
+          "sha256": "6e14354eb14ab927044eff4614739c7e9927987fe5076b88c1425d504078b21d",
+          "bytes": 251,
+          "finish_reason": "length",
+          "completion_tokens": 48,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 48,
+            "ctx": 512,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false
+            }
+          },
+          "pinned": {
+            "date": "2026-12-12",
+            "runner_version": "1.25.0",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+            "build": {
+              "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
+              "compiler": "13.3.0",
+              "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+              "dirty": false,
+              "os": "linux",
+              "arch": "x86_64",
+              "math": "libc",
+              "build_info": {
+                "tag": "v1.25.0",
+                "runner_os": "ubuntu-24.04",
+                "arch_flags": "-march=x86-64-v3",
+                "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+                "libc": "glibc 2.39",
+                "image": "ubuntu24 20261129.29.1",
+                "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              },
+              "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "release_asset": true,
+              "provenance": "release binary",
+              "release_tag": "v1.25.0"
+            },
+            "provenance": "release binary"
+          }
+        }
+      }
+    },
+    "qwen4-35b-a3b-ud-q8_k_xl": {
+      "pins": {
+        "linux-x86_64-cuda/cpu": {
+          "path": "tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-q8_k_xl.linux-x86_64-cuda.cpu.txt",
+          "sha256": "5b3c0a149e68d310c07b2616f83745013be87fcc0812486d985cd4413c63276d",
+          "bytes": 142,
+          "finish_reason": "length",
+          "completion_tokens": 48,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 48,
+            "ctx": 512,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false
+            }
+          },
+          "pinned": {
+            "date": "2026-12-12",
+            "runner_version": "1.25.0",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+            "build": {
+              "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
+              "compiler": "13.3.0",
+              "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+              "dirty": false,
+              "os": "linux",
+              "arch": "x86_64",
+              "math": "libc",
+              "build_info": {
+                "tag": "v1.25.0",
+                "runner_os": "ubuntu-24.04",
+                "arch_flags": "-march=x86-64-v3",
+                "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+                "libc": "glibc 2.39",
+                "image": "ubuntu24 20261129.29.1",
+                "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              },
+              "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "release_asset": true,
+              "provenance": "release binary",
+              "release_tag": "v1.25.0"
+            },
+            "provenance": "release binary"
+          }
+        },
+        "linux-x86_64-cuda/cuda": {
+          "path": "tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-q8_k_xl.linux-x86_64-cuda.cuda.txt",
+          "sha256": "5b3c0a149e68d310c07b2616f83745013be87fcc0812486d985cd4413c63276d",
+          "bytes": 142,
+          "finish_reason": "length",
+          "completion_tokens": 48,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 48,
+            "ctx": 512,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false
+            }
+          },
+          "pinned": {
+            "date": "2026-12-12",
+            "runner_version": "1.25.0",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+            "build": {
+              "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
+              "compiler": "13.3.0",
+              "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+              "dirty": false,
+              "os": "linux",
+              "arch": "x86_64",
+              "math": "libc",
+              "build_info": {
+                "tag": "v1.25.0",
+                "runner_os": "ubuntu-24.04",
+                "arch_flags": "-march=x86-64-v3",
+                "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+                "libc": "glibc 2.39",
+                "image": "ubuntu24 20261129.29.1",
+                "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              },
+              "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "release_asset": true,
+              "provenance": "release binary",
+              "release_tag": "v1.25.0"
+            },
+            "provenance": "release binary"
+          }
+        }
+      }
     }
   }
 }
