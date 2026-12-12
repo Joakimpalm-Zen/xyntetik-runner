@@ -1332,6 +1332,53 @@ static void test_handle_api(void) {
     gpu_ink2_free(h);
 }
 
+#ifdef RUNNER_GPU_METAL
+static void test_metal_extended_quants(gpu_ink2 *h) {
+    unsigned char q2[18] = { 0x00, 0x3c, 0xe4 };  // fp16 1 and codes -1, 0, +1, +2
+    float x[64] = { 1, 2, 4, 8 }, out = 0;
+    int i = gpu_ink2_put(h, q2, sizeof q2, NULL, 0);
+    CHECK(i >= 0 && gpu_ink2_lin(h, i, T_Q2_0, sizeof q2, 0, 1, 64, 1, x, &out, 1) && out == 19,
+          "Metal Q2_0 projects the four signed codes with their fp16 scale");
+
+    unsigned char nv[36] = { 0x38, 0x7e, 0x01, 0x7f };  // UE4M3 scales 1, 448, 1/512, and zero
+    for (int sub = 0; sub < 4; sub++) nv[4 + sub * 8] = 0x7f;  // E2M1 low -6, high +6
+    memset(x, 0, sizeof x);
+    x[0] = 1; x[8] = 2; x[16] = 1; x[32] = -1; x[48] = 1;
+    const float want = (6 - 2688 + 6.0f / 512) * 0.5f;
+    i = gpu_ink2_put(h, nv, sizeof nv, NULL, 0);
+    CHECK(i >= 0 && gpu_ink2_lin(h, i, T_NVFP4, sizeof nv, 0, 1, 64, 1, x, &out, 0.5f) && out == want,
+          "Metal NVFP4 applies E2M1 extremes, UE4M3 scale extremes and the expert factor");
+}
+
+static void test_metal_attention(gpu_ink2 *h) {
+    const int width = 32, capacity = 3;
+    const unsigned char pack = 1;
+    const int p0[] = { 0, 1 }, p1[] = { 2, 3 };
+    float q[64] = {0}, k[64] = {0}, v[64] = {0};
+    float rel[2] = {0}, sink[2] = {0}, out[64] = {0};
+    for (int kind = 0; kind <= 1; kind++) {
+        gpu_ink2_kv *kv = gpu_ink2_kv_new(h, 1, &capacity, &width, 0, kind, &pack);
+        v[0] = 127; v[32] = 254;
+        bool ok = kv && gpu_ink2_reserve_attn(h, 2, width, 1, 1, capacity) &&
+                  gpu_ink2_attn(h, kv, 0, 2, p0, q, k, v, rel, sink, out, 1, 1, width, 2, 0, 1, 1);
+        CHECK(ok && out[0] == 63.5f && fabsf(out[32] - 127.0f) < 1e-4f,
+              "Metal %s attention includes a zero-valued sink and masks future tokens", kind ? "q8" : "f32");
+        size_t n = gpu_ink2_kv_journal_bytes(kv, 0);
+        unsigned char *snapshot = n ? malloc(n) : NULL, *replay = n ? malloc(n) : NULL;
+        v[0] = 381; v[32] = 508;
+        ok = ok && snapshot && replay && gpu_ink2_kv_journal(kv, 0, 0, snapshot, false) &&
+             gpu_ink2_attn(h, kv, 0, 2, p1, q, k, v, rel, sink, out, 1, 1, width, 2, 0, 1, 1);
+        CHECK(ok && fabsf(out[0] - 635.0f / 3) < 1e-4f && fabsf(out[32] - 889.0f / 3) < 1e-4f,
+              "Metal %s attention keeps the causal window across a ring wrap", kind ? "q8" : "f32");
+        CHECK(ok && gpu_ink2_kv_journal(kv, 0, 0, snapshot, true) &&
+              gpu_ink2_kv_journal(kv, 0, 0, replay, false) && !memcmp(snapshot, replay, n),
+              "Metal %s ring restores its saved state", kind ? "q8" : "f32");
+        free(snapshot); free(replay);
+        gpu_ink2_kv_free(kv);
+    }
+}
+#endif
+
 int main(int argc, char **argv) {
     test_stdout_by_line();
     if (argc < 6) {
@@ -1377,6 +1424,8 @@ int main(int argc, char **argv) {
               gpu_ink2_lin(h, i, T_F32, 3 * sizeof(float), 0, 2, 3, 2, x, got, 1) &&
               !memcmp(want, got, sizeof got),
               "Metal maps each basis vector to the corresponding matrix column, even when scratch holds one column");
+        test_metal_extended_quants(h);
+        test_metal_attention(h);
         gpu_ink2_free(h);
         plat_setenv("RUNNER_INKLING2_METAL", "1");
         for (int f = 1; f < argc; f++) {

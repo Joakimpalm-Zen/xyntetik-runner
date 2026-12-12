@@ -16,10 +16,12 @@
 #ifdef RUNNER_GPU_METAL
 #define INK2_DEV "Metal"
 #define INK2_BACKEND "metal"
+#define INK2_METAL 1
 #define INK2_DEVICE_HELP "RUNNER_INKLING2_METAL=1 opts the fast route into Metal"
 #else
 #define INK2_DEV "CUDA"
 #define INK2_BACKEND "cuda"
+#define INK2_METAL 0
 #define INK2_DEVICE_HELP "RUNNER_INKLING2_CUDA=1 opts the fast route into CUDA"
 #endif
 
@@ -1345,7 +1347,7 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
             free(r->dev_of); r->dev_of = NULL; r->n_dev = 0;
             pthread_mutex_unlock(&g_share_mu);
             fprintf(stderr, "error: inkling2_loop: this instance's views do not match the device copy its placement holds "
-                            "on %s; the load is refused (never a CPU instance beside CUDA ones)\n", dev);
+                            "on %s; the load is refused (never a CPU instance beside device ones)\n", dev);
             return -1;
         }
     }
@@ -1371,13 +1373,13 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
             rows[a] = r->c.rows[a]; cw[a] = app_c(&r->s, a); pack[a] = !ink2_app_global(&r->s, a);
         }
         if (r->c.kv == INK2_KV_Q8 && !gpu_ink2_kvq8_ok(r->gpu))
-            fprintf(stderr, "error: inkling2_loop --kv q8: this build's CUDA module has no q8 ring kernels\n");
+            fprintf(stderr, "error: inkling2_loop --kv q8: this build's " INK2_DEV " library has no q8 ring kernels\n");
         r->kv = rows && cw && pack ? gpu_ink2_kv_new(r->gpu, r->s.n_app, rows, cw, sh->block_dev ? r->s.conv_k - 1 : 0,
                                                      r->c.kv == INK2_KV_Q8 ? 1 : 0, pack) : NULL;
         free(rows); free(cw); free(pack);
         if (!r->kv) {
             fprintf(stderr, "error: inkling2_loop: this instance's K/V rings could not be put on %s after the fit "
-                            "counted them; the load is refused (never a CPU instance beside CUDA ones)\n", dev);
+                            "counted them; the load is refused (never a CPU instance beside device ones)\n", dev);
             return -1;
         }
         for (int a = 0; a < r->s.n_app; a++) {
@@ -1490,10 +1492,11 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
                  sh->os_usage / 1e9, sh->os_budget / 1e9, sh->os_avail / 1e9);
     }
     fprintf(stderr, "inkling2_loop: the weights on " INK2_DEV " (%s): %d tensors, %.3f GB, their stored rows%s; their products "
-                    "on the device%s; attention blocks and resident decode when enabled%s%s%s; %zu MiB of the device "
+                    "on the device%s; %s%s%s%s; %zu MiB of the device "
                     "kept free%s\n", dev, r->n_dev,
             gpu_ink2_bytes(r->gpu) / 1e9, made ? "" : ", shared with this file's other instances",
             sh->exp_dev ? " and each layer's expert body whole" : "",
+            r->block_on ? "device attention blocks" : r->attn_on ? "device attention core" : "host attention",
             sh->placed == 'M' ? "; the expert stacks on the host" : "", hosted,
             r->no_factor ? "; TEST-ONLY: the expert factor left out" : "", model_inkling2_cuda_kept() >> 20, rsv_note);
     if (made && p->cpu_moe && p->cpu_moe_layers != CPU_MOE_ALL) {
@@ -1512,8 +1515,9 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     // holds one query's row at this context (a deep prompt runs in groups of few queries), and the load says why
     if (made && sh->attn_dev) {
         const ink2_shape *sp_ = &r->s;
-        const bool shape_ok = sp_->head_dim == 128 && sp_->n_head == 3 * sp_->n_kv && sp_->swa_head_dim == 128 &&
-                              sp_->swa_n_head == 3 * sp_->swa_n_kv;
+        const bool shape_ok = INK2_METAL ||
+                              (sp_->head_dim == 128 && sp_->n_head == 3 * sp_->n_kv && sp_->swa_head_dim == 128 &&
+                               sp_->swa_n_head == 3 * sp_->swa_n_kv);
         const char *why = shape_ok ? gpu_ink2_prompt_core_why(r->gpu)
                                    : "this file's attention is not head_dim 128 with 3 heads a K/V head";
         if (why)

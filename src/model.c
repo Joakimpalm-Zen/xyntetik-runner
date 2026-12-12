@@ -7547,12 +7547,15 @@ static void bind_kv_layout(model_t *m, const model_params *p) {
     // --kv f32 (R6.32) and --train-kv-f32 (R8.25.2): K and V rows kept f32, so
     // the forward (and a training run's backward) reads the projections
     // unrounded; on the CPU, and on a GPU backend whose attention reads f32
-    // rows (CUDA since R6.33; Metal does not, and main.c refuses it there)
+    // rows (CUDA and the Qwen4 Metal route).
     if (p->kv_f32 && !m->kv_q8 && !m->kv_split && !m->kv_fp4) {
         char gname[128];
         bool gpu_path = p->gpu_mode == GPU_AUTO && gpu_available(gname, sizeof(gname));
-        if (!gpu_path || gpu_kv_f32_ok())
-            m->kv_f32 = true;
+        bool supports_f32 = !gpu_path || gpu_kv_f32_ok();
+#ifdef RUNNER_GPU_METAL
+        supports_f32 |= m->ad->id == ARCH_QWEN4EXP;
+#endif
+        if (supports_f32) m->kv_f32 = true;
     }
 }
 
@@ -10508,7 +10511,10 @@ static void route_collect(const model_t *m, route_facts *r) {
             }
         // RUNNER_MOE_HOT: the expert slots the device holds in host layers
         r->moe_hot = m->gpu && m->moe_hot_slot ? m->moe_hot_total : 0;
-        r->detail = m->gpu ? gpu_route_detail(m) : m->metal_products ? "host-graph,metal-projections,f32" : "";
+        r->detail = m->gpu ? gpu_route_detail(m) : "";
+#ifdef RUNNER_GPU_METAL
+        if (m->metal_products) r->detail = gpu_qwen4_metal_detail(m);
+#endif
         // the activation the CPU's matvecs dot against: f32 (a device path
         // names its own in detail)
         // RUNNER_CPU_I8_PREFILL adds "+int8-prefill": batches of 8 or more
@@ -10685,6 +10691,12 @@ static int route_kernels(char *out, int cap) {
     unsigned long projections = gpu_metal_product_dispatches();
     if (projections && n < cap)
         n += snprintf(out + n, (size_t)(cap - n), ",\"metal_projections\":%lu", projections);
+    unsigned long qwen_attn = gpu_metal_qwen4_attn_dispatches();
+    if (qwen_attn && n < cap)
+        n += snprintf(out + n, (size_t)(cap - n), ",\"metal_qwen4_attention\":%lu", qwen_attn);
+    unsigned long qwen_dn = gpu_metal_qwen4_dn_dispatches();
+    if (qwen_dn && n < cap)
+        n += snprintf(out + n, (size_t)(cap - n), ",\"metal_qwen4_deltanet\":%lu", qwen_dn);
 #endif
     if (n < cap) n += snprintf(out + n, (size_t)(cap - n), "}");
     return n;
@@ -12301,7 +12313,7 @@ static __attribute__((noinline)) void dn_gate_out(const model_t *m,
                                                   const float *z, float *o,
                                                   int hv) {
     rmsnorm(o, y, ly->ssm_norm_w, hv, m->rms_eps);
-    for (int j = 0; j < hv; j++) o[j] *= silu_f(z[j]);
+    for (int j = 0; j < hv; j++) o[j] *= m->hyper_conn ? sigmoid_f(z[j]) : silu_f(z[j]);
 }
 
 // dn_gate_out over n rows of every head on the pool, a head an item (each
@@ -12347,6 +12359,23 @@ static bool q35_dev_heads(model_t *m, const layer_t *ly, int n, int xdim,
     return ok;
 }
 
+#ifdef RUNNER_GPU_METAL
+static bool qwen4_metal_heads(model_t *m, const layer_t *ly, int layer, int first, int n,
+                             int xdim, const float *alpha) {
+    const float *y = gpu_qwen4_metal_dn(m, layer, first, n, alpha);
+    if (!y) {
+        fprintf(stderr, "error: Qwen4 Metal DeltaNet recurrence of layer %d failed\n", layer);
+        t_mv_failed = true;
+        return false;
+    }
+    const int inner = m->ssm.inner, nh = m->ssm.v_heads;
+    dn_gate_job job = { m, ly, y, m->ssm_z + (size_t)first * inner,
+                        m->xb2 + (size_t)first * xdim, n, inner / nh, inner, inner, xdim };
+    tpool_run(m->tp, dn_gate_worker, &job, nh);
+    return true;
+}
+#endif
+
 // LORA_HOOK for a site defined before the adapter table is (the hook and
 // struct lora_w come later in this file)
 static void lora_hook(model_t *m, int l, int slot, float *y, int ys,
@@ -12385,6 +12414,11 @@ static void qwen35_linear(model_t *m, layer_t *ly, int layer, int n, int xdim) {
     // heads need only their own row's values, in row order)
     tdn_args da = { n, 1, nh, ng, sk, hv, convdim, keydim, inner };
     bool dev = t_mv_dev == m && !keep && gpu_train_dn_ok(m, &da);
+#ifdef RUNNER_GPU_METAL
+    const bool metal_dn = gpu_qwen4_metal_dn_ready(m);
+#else
+    const bool metal_dn = false;
+#endif
     const int K = m->ssm.conv_kernel;
     for (int b = 0; b < n; b++) {
         float *mix = m->ssm_qkv + (size_t)b * convdim;
@@ -12418,13 +12452,16 @@ static void qwen35_linear(model_t *m, layer_t *ly, int layer, int n, int xdim) {
         // shared within a group, read only), so they run across the pool;
         // the token order stays sequential, which is what the recurrence
         // needs. Per head the math is unchanged.
-        if (!dev) {
+        if (!dev && !metal_dn) {
             q35_head_job hj = { m, ly, cv, cv + 2 * keydim,
                                 m->xb2 + (size_t)b * xdim, states, alphas, b,
                                 sk, ng, nh, hv, keydim, inner };
             tpool_run(m->tp, q35_heads_worker, &hj, nh);
         }
         if (keep) {
+#ifdef RUNNER_GPU_METAL
+            if (metal_dn && !qwen4_metal_heads(m, ly, layer, b, 1, xdim, alphas)) return;
+#endif
             // checkpoint this layer's window and state after row b
             size_t cb = (size_t)histn * convdim, sb = (size_t)nh * hv * hv;
             memcpy(m->ssm_conv_keep + ((size_t)b * model_rec_count(m) + model_rec_slot(m, layer)) * cb, hist,
@@ -12433,6 +12470,9 @@ static void qwen35_linear(model_t *m, layer_t *ly, int layer, int n, int xdim) {
                    sizeof(float) * sb);
         }
     }
+#ifdef RUNNER_GPU_METAL
+    if (metal_dn && !keep && !qwen4_metal_heads(m, ly, layer, 0, n, xdim, alphas)) return;
+#endif
     // a device call that failed (noted once) leaves the rows' heads to the
     // CPU, in row order, from the state the last good call left on the
     // device (brought back first; one that cannot be fails the step)
@@ -20012,6 +20052,10 @@ NUM_STAGE void attn_rows(model_t *m, const fwd_layer *c) {
     // backward reads it there); outside the twin's scope, or on a decline,
     // the host's passes below run whole
     bool dev = false;
+#ifdef RUNNER_GPU_METAL
+    if (m->metal_products && !dbg && !t_mv_failed)
+        dev = gpu_qwen4_metal_attn(m, l, c->pos, n, xdim, c->scale);
+#endif
     if (m->train_dev_ffn && t_mv_dev == m && !dbg) {
         const char *why = model_attn_dev_why(m, l, c->pos, n, hd, c->n_kv, q_dim, xdim);
         if (why) {

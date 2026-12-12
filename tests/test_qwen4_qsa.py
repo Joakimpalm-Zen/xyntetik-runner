@@ -389,6 +389,8 @@ def test_metal_qwen4_projections_keep_sparse_score_and_draft(runner_bin, tmp_pat
     prefix = "score: route "
     route = json.loads(next(line[len(prefix):] for line in err.splitlines() if line.startswith(prefix)))
     assert route["backend"] == "metal" and route["kernels"]["metal_projections"] > len(g["tokens"])
+    assert route["kernels"]["metal_qwen4_attention"] > 0
+    assert route["kernels"]["metal_qwen4_deltanet"] > 0
     assert g["logprobs"] == pytest.approx(c["logprobs"], abs=1e-4, rel=0)
     args = ("-p", TEXT[:46], "-n", "12", "--temp", "0", "-c", "128", "-b", "8", "-t", "2")
     rc, greedy, err = run(runner_bin, model, *args, **metal_env)
