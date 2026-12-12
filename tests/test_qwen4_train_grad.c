@@ -1,0 +1,202 @@
+#include "model.h"
+#include "gpu.h"
+#include "quants.h"
+#include "test_stdout.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { E = 32, HC = 4, HCD = HC * E, T = 13 };
+
+static float sample(int i, int seed) {
+    return (float)((i * (29 + 2 * seed) + 71 * seed) % 151 - 75) / 91.0f;
+}
+
+static double dot(const float *a, const float *b, int n) {
+    double sum = 0;
+    for (int i = 0; i < n; i++) sum += (double)a[i] * b[i];
+    return sum;
+}
+
+static bool near(const char *site, double got, double want, double abs_tol) {
+    if (fabs(got - want) <= abs_tol + 0.005 * fabs(want)) return true;
+    fprintf(stderr, "%s: adjoint %.10g, centered difference %.10g\n", site, got, want);
+    return false;
+}
+
+static bool combine_anchor(model_t *m) {
+    float inject[HC] = {0}, branch[E] = {2}, dy[HCD] = {0};
+    float dx[HCD], db[E], di[HC];
+    for (int c = 0; c < HC; c++) dy[c * E] = (float)(c + 1);
+    model_hc_combine_bw(m, inject, branch, dy, dx, db, di);
+    for (int c = 0; c < HC; c++)
+        if (di[c] != (float)(c + 1) / 4) return false;
+    // At inject = 0 the residual weight is 1, its slope is 1 / 8.
+    return !memcmp(dx, dy, sizeof dx) && db[0] == 10.0f && db[1] == 0.0f;
+}
+
+static double hc_loss(model_t *m, const model_hc_weights *w, const float *x,
+                      const float *dy) {
+    float mixed[E], branch[E];
+    memcpy(m->x_hc, x, sizeof(float) * HCD);
+    model_hc_mix(m, w, mixed, E, 1);
+    if (!w->inject) return dot(mixed, dy, E);
+    for (int j = 0; j < E; j++)
+        branch[j] = 0.25f * mixed[j] + 0.125f * mixed[(j + 1) % E] + sample(j, 6);
+    model_hc_combine(m, branch, E, 1);
+    return dot(m->x_hc, dy, HCD);
+}
+
+static bool hc_gradient(model_t *m, const model_hc_weights *base, const char *label) {
+    // Amplify the toy's gates so an omitted low-rank or injection adjoint
+    // moves the finite differences beyond the fp32 subtraction noise.
+    gguf_tensor down = *base->down, up_w = *base->up, inject;
+    down.scale *= 8.0f;
+    up_w.scale *= 8.0f;
+    if (base->inject) { inject = *base->inject; inject.scale *= 4.0f; }
+    const model_hc_weights weights = {base->norm, &down, &up_w, base->inject ? &inject : NULL};
+    const model_hc_weights *w = &weights;
+    float x[HCD], up[HCD], dx[HCD] = {0}, mixed[E], branch[E], dmix[E], db[E], di[HC];
+    for (int i = 0; i < HCD; i++) {
+        x[i] = sample(i, 2);
+        up[i] = sample(i, 5);
+    }
+    memcpy(m->x_hc, x, sizeof x);
+    model_hc_mix(m, w, mixed, E, 1);
+    if (w->inject) {
+        for (int j = 0; j < E; j++)
+            branch[j] = 0.25f * mixed[j] + 0.125f * mixed[(j + 1) % E] + sample(j, 6);
+        model_hc_combine_bw(m, m->hc_inject, branch, up, dx, db, di);
+        for (int j = 0; j < E; j++) dmix[j] = 0.25f * db[j] + 0.125f * db[(j + E - 1) % E];
+    } else memcpy(dmix, up, sizeof dmix);
+    if (!model_hc_mix_bw(m, w, x, dmix, w->inject ? di : NULL, dx)) return false;
+    for (int i = 0; i < HCD; i++) {
+        float s = x[i], hi = s + 0.006f, lo = s - 0.006f;
+        x[i] = hi;
+        double plus = hc_loss(m, w, x, up);
+        x[i] = lo;
+        double minus = hc_loss(m, w, x, up);
+        x[i] = s;
+        if (!near(label, dx[i], (plus - minus) / (hi - lo), 9e-5)) return false;
+    }
+    return true;
+}
+
+static bool ple_forward(model_t *m, const int32_t *tokens, const float *x,
+                        float *out, int rows) {
+    model_recurrent_reset(m);
+    for (int pos = 0; pos < T; pos += rows) {
+        int n = T - pos < rows ? T - pos : rows;
+        size_t bytes = sizeof(float) * (size_t)n * HCD;
+        memcpy(m->x_hc, x + (size_t)pos * HCD, bytes);
+        if (!model_ple4_block_host(m, m->ple4_layer, tokens + pos, n, pos, NULL)) return false;
+        memcpy(out + (size_t)pos * HCD, m->x_hc, bytes);
+    }
+    return true;
+}
+
+static bool ple_gradient(model_t *m, const int32_t *tokens) {
+    float x[T * HCD], dy[T * HCD], dx[T * HCD], out[T * HCD], solo[T * HCD];
+    for (int i = 0; i < T * HCD; i++) {
+        x[i] = sample(i, 1);
+        // The last row's convolution must contribute to earlier positions.
+        dy[i] = i / HCD == T - 1 ? sample(i, 7) : 0.0f;
+    }
+    layer_t *ly = &m->layers[m->ple4_layer];
+    for (int i = 0; i < HCD * m->ple4_conv_kernel; i++) ly->ple4_conv_w[i] *= 12.0f;
+    if (!model_lora_tape_begin(m, T)) return false;
+    float *entry = m->tape + (size_t)m->ple4_layer * T * HCD;
+    memcpy(entry, x, sizeof x);
+    memcpy(dx, dy, sizeof dy);
+    bool ok = ple_forward(m, tokens, x, out, 4) && model_ple4_bw(m, dx);
+    if (ok) {
+        float solo_dx[T * HCD];
+        memcpy(solo_dx, dy, sizeof dy);
+        ok = ple_forward(m, tokens, x, solo, 1) && model_ple4_bw(m, solo_dx) &&
+             !memcmp(out, solo, sizeof out) && !memcmp(dx, solo_dx, sizeof dx);
+    }
+    model_lora_tape_end(m);
+    if (!ok) return false;
+    // The t=12 loss reaches t=3 (offset 9) across three forward rounds.
+    for (int first = 0; first < T; first++) {
+        float direction[HCD];
+        for (int i = 0; i < HCD; i++) direction[i] = sample(i + first, 9);
+        const float h = 0.001f;
+        float *row = x + first * HCD;
+        float saved[HCD];
+        memcpy(saved, row, sizeof saved);
+        for (int i = 0; i < HCD; i++) row[i] = saved[i] + h * direction[i];
+        if (!ple_forward(m, tokens, x, out, 4)) return false;
+        double plus = dot(out, dy, T * HCD);
+        for (int i = 0; i < HCD; i++) row[i] = saved[i] - h * direction[i];
+        if (!ple_forward(m, tokens, x, out, 4)) return false;
+        double minus = dot(out, dy, T * HCD);
+        memcpy(row, saved, sizeof saved);
+        double analytic = dot(dx + first * HCD, direction, HCD);
+        if (!near("PLE4", analytic, (plus - minus) / (2 * h), 3e-4)) return false;
+    }
+    double early = dot(dx + 3 * HCD, dx + 3 * HCD, HCD);
+    if (!(early > 1e-6) || dot(dx + 4 * HCD, dx + 4 * HCD, HCD) != 0) return false;
+
+    // Keep every dot strictly inside the signed floor, then test exact
+    // zero too. Each forward gate is locally constant there, so the
+    // residual path must be the entire adjoint under the zero convention.
+    if (!model_lora_tape_begin(m, T)) return false;
+    entry = m->tape + (size_t)m->ple4_layer * T * HCD;
+    memcpy(entry, x, sizeof x);
+    for (int repeat = 0; ok && repeat < 2; repeat++) {
+        for (int i = 0; i < HCD; i++) ly->ple4_norm_key[i] = repeat ? 0.0f : 1e-9f;
+        memcpy(dx, dy, sizeof dy);
+        ok = ple_forward(m, tokens, x, out, 4) && model_ple4_bw(m, dx) && !memcmp(dx, dy, sizeof dx);
+    }
+    model_lora_tape_end(m);
+    return ok;
+}
+
+static bool wide_tape(model_t *m, const int32_t *tokens) {
+    if (!model_lora_tape_begin(m, T)) return false;
+    bool ok = model_lora_tape_width(m) == HCD;
+    for (int t = 0; ok && t < T; t += 4) {
+        const int n = T - t < 4 ? T - t : 4;
+        ok = model_forward_batch(m, tokens + t, n, t, true) != NULL;
+        for (int b = 0; ok && b < n; b++) {
+            const float *entry = m->tape + (size_t)(t + b) * HCD;
+            const float *last = m->tape + ((size_t)m->n_layer * T + t + b) * HCD;
+            for (int c = 1; c < HC; c++) ok = ok && !memcmp(entry, entry + c * E, sizeof(float) * E);
+            ok = ok && !memcmp(last, model_hidden_row(m, b), sizeof(float) * HCD) &&
+                 memcmp(last, last + E, sizeof(float) * E);
+        }
+    }
+    model_lora_tape_end(m);
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    test_stdout_by_line();
+    if (argc != 2) return 2;
+    f16_init();
+    model_params p = {.n_ctx = 64, .n_batch = 8, .n_threads = 2, .gpu_mode = GPU_OFF};
+    model_t m;
+    if (!model_load(&m, argv[1], &p)) return 1;
+    const int32_t tokens[T] = {3, 73, 81, 33, 2, 55, 17, 81, 9, 3, 65, 16, 97};
+    const layer_t *layer = &m.layers[1];
+    model_hc_weights attn = {layer->hc_attn_norm, layer->hc_attn_down, layer->hc_attn_up, layer->hc_attn_inject};
+    model_hc_weights ffn = {layer->hc_ffn_norm, layer->hc_ffn_down, layer->hc_ffn_up, layer->hc_ffn_inject};
+    model_hc_weights head = {m.hc_head_norm, m.hc_head_down, m.hc_head_up, NULL};
+    char why[128] = "";
+    bool ok = m.n_embd == E && m.hc_count == HC && m.ple4_layer == 1 &&
+              !model_lora_train_supported(&m, why, sizeof why) &&
+              !strcmp(why, "hyper-connections (qwen4exp)");
+    ok = ok && combine_anchor(&m) && hc_gradient(&m, &attn, "HC attention") &&
+         hc_gradient(&m, &ffn, "HC FFN") && hc_gradient(&m, &head, "HC head");
+    if (ok) puts("ok: HC combine anchor and 384 HC finite differences");
+    ok = ok && wide_tape(&m, tokens);
+    if (ok) puts("ok: four streams at layer entry and before the output mixer");
+    ok = ok && ple_gradient(&m, tokens);
+    if (ok) puts("ok: 13 PLE4 directions, dilated history, round identity and clamped gate");
+    model_free(&m);
+    if (!ok) fprintf(stderr, "Qwen4 gradient check failed\n");
+    return ok ? 0 : 1;
+}

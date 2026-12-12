@@ -597,10 +597,11 @@ typedef struct {
     // AdamW state, one per dense projection, in place of an adapter; the
     // projection tensors themselves are the read copy (NULL when off)
     struct full_w *full;
-    // D3 activation tape: [n_layer+1][tape_T][n_embd] layer-entry residual
-    // streams (+ the final pre-norm hidden), recorded by solo forwards when
-    // non-NULL. Owned by model_lora_backward for the duration of one call.
+    // D3 activation tape: [n_layer+1][tape_T][residual width] layer entries
+    // and the final pre-head residual. Qwen4 stores all HC streams per row.
+    // Both tapes belong to one backward call.
     float *tape;
+    float *ple4_tape;
     // backward-only scratch (R8.9.6): per-owner-layer dK/dV accumulated from
     // the layers that share its cache ([n_layer][T * bw_share_kvmax]), and
     // the per-layer-embedding slices for the window ([T][n_layer][n_embd_ple])
@@ -1651,6 +1652,26 @@ static inline bool model_lora_values_finite(const char *name, const float *v, in
 // the real operation runs, with the reason it would print.
 bool   model_lora_serve_supported(const model_t *m, char *why, size_t cap);
 bool   model_lora_train_supported(model_t *m, char *why, size_t cap);
+
+// CPU training tape and Qwen4's frozen residual operators. HC takes one
+// row in reverse. The combine starts dx with the identity contribution,
+// and the mix adds the branch and injection contributions. PLE4 adds its
+// window's contributions in place to the gradient of its output residual.
+typedef struct {
+    const float *norm;
+    const gguf_tensor *down, *up, *inject;
+} model_hc_weights;
+size_t model_lora_tape_width(const model_t *m);
+bool model_lora_tape_begin(model_t *m, int T);
+void model_lora_tape_end(model_t *m);
+void model_hc_mix(model_t *m, const model_hc_weights *w, float *out, int stride, int n);
+void model_hc_combine(model_t *m, const float *branch, int stride, int n);
+bool model_hc_mix_bw(model_t *m, const model_hc_weights *w, const float *x,
+                     const float *dy, const float *di, float *dx);
+void model_hc_combine_bw(const model_t *m, const float *inject, const float *branch,
+                         const float *dy, float *dx, float *db, float *di);
+bool model_ple4_bw(model_t *m, float *dx);
+
 bool   model_lora_slot(const model_t *m, int layer, int slot,
                        const float **a, const float **b, int *r, float *scale,
                        int *n_in, int *n_out);

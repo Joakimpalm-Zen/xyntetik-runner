@@ -16848,6 +16848,40 @@ static double kd_row_loss(const float *z, int V, const int32_t *ids,
 
 static bool rows_logits(model_t *m, int n, float *out, bool transform);
 
+size_t model_lora_tape_width(const model_t *m) {
+    return (size_t)m->n_embd * (m->hyper_conn ? m->hc_count : 1);
+}
+
+// For each PLE row: the normed key, gated value, pre-SiLU convolution,
+// shared value, and each stream's gate slope with respect to the scaled dot.
+static size_t ple4_tape_stride(const model_t *m) {
+    return 3 * model_lora_tape_width(m) + m->n_embd + m->hc_count;
+}
+
+bool model_lora_tape_begin(model_t *m, int T) {
+    size_t width = model_lora_tape_width(m), layers = (size_t)m->n_layer + 1;
+    if (m->tape || T < 1 || T > m->n_ctx || !width || layers == 0 ||
+        (size_t)T > SIZE_MAX / sizeof(float) / width / layers) return false;
+    float *tape = malloc(sizeof(float) * layers * T * width);
+    if (!tape) return false;
+    if (m->hyper_conn && m->ple4_layer >= 0) {
+        size_t stride = ple4_tape_stride(m);
+        if ((size_t)T <= SIZE_MAX / sizeof(float) / stride)
+            m->ple4_tape = malloc(sizeof(float) * (size_t)T * stride);
+        if (!m->ple4_tape) { free(tape); return false; }
+    }
+    m->tape = tape;
+    m->tape_T = T;
+    return true;
+}
+
+void model_lora_tape_end(model_t *m) {
+    free(m->ple4_tape);
+    free(m->tape);
+    m->ple4_tape = m->tape = NULL;
+    m->tape_T = 0;
+}
+
 // Rows a taped forward runs at once. A forward of n rows with t_mv_exact (every
 // product column the batch-1 dot's bits; norms, rope, attention and the
 // recurrence already run row by row) is n solo decode steps' bits, held by
@@ -16984,9 +17018,17 @@ NUM_STAGE bool head_rows_bw(model_t *m, const int32_t *toks, int T,
     if (!ok) return false;
     memset(dhn, 0, sizeof(float) * (size_t)nc * E);
     if (!matvec_t0(m, m->output, probs, dhn, E, V, nc)) return false;
-    for (int c = 0; c < nc; c++) {
-        const float *hc = m->tape + ((size_t)L * T + tmap[c]) * E;
-        rmsnorm_bw(hc, m->out_norm_w, dhn + (size_t)c * E,
+    if (m->hyper_conn) {
+        size_t width = model_lora_tape_width(m);
+        const model_hc_weights w = {m->hc_head_norm, m->hc_head_down, m->hc_head_up, NULL};
+        for (int c = 0; c < nc; c++) {
+            size_t t = (size_t)tmap[c];
+            if (!model_hc_mix_bw(m, &w, m->tape + ((size_t)L * T + t) * width,
+                                 dhn + (size_t)c * E, NULL, dx + t * width)) return false;
+        }
+    } else for (int c = 0; c < nc; c++) {
+        const float *x = m->tape + ((size_t)L * T + tmap[c]) * E;
+        rmsnorm_bw(x, m->out_norm_w, dhn + (size_t)c * E,
                    dx + (size_t)tmap[c] * E, E, m->rms_eps);
     }
     return true;
@@ -17039,14 +17081,12 @@ static bool lbw_head_round(model_t *m, const int32_t *toks, int T, int t0, int n
 NUM_STAGE bool lora_taped_forward(model_t *m, const int32_t *toks, int T,
                                const float *pos_w, const lora_teacher *tch,
                                float *dx, double *loss_out) {
-    int E = m->n_embd, V = m->n_vocab, L = m->n_layer;
+    int E = m->n_embd, V = m->n_vocab;
     double loss = 0.0;
     // R4.40: the window is one sequence of T tokens; the backward that
     // follows reads the same table
     model_rope_for_len(m, T);
-    m->tape_T = T;
-    m->tape = malloc(sizeof(float) * (size_t)(L + 1) * T * E);
-    if (!m->tape) { m->tape_T = 0; return false; }
+    if (!model_lora_tape_begin(m, T)) return false;
     int rows = lora_fw_rows(m);
     // R8.24.1 B R3: a resident step's head on the device, round by round,
     // unless a teacher's targets or a reader of every row's logits
@@ -17370,7 +17410,7 @@ static bool lora_backward(model_t *m, const int32_t *toks, int T,
     t_mv_dev = m->train_dev ? m : NULL;
     bool dffn = lbw_dev_ffn_begin(m);
     if (dffn) lbw_resident_begin(m, T);
-    float *dx = calloc((size_t)T * m->n_embd, sizeof(float));
+    float *dx = calloc((size_t)T * model_lora_tape_width(m), sizeof(float));
     bool ok = dx && lora_taped_forward(m, toks, T, pos_w, tch, dx, &loss);
     if (ok && prof) { pt_fw = plat_now(); pd_fw = gpu_train_dev_wall(m); }
     if (ok) ok = lora_layers_bw(m, toks, T, dx);
@@ -17402,7 +17442,7 @@ static bool lora_backward(model_t *m, const int32_t *toks, int T,
     memset(lbw_prof, 0, sizeof(lbw_prof));
     memset(lbw_dev, 0, sizeof(lbw_dev));
     free(dx);
-    free(m->tape); m->tape = NULL; m->tape_T = 0;
+    model_lora_tape_end(m);
     if (!lbw_dn_settle(m)) ok = false;
     if (m->train_resident && !lbw_resident_end(m)) ok = false;
     m->train_resident = false;
@@ -18422,9 +18462,8 @@ bool model_lora_save(model_t *m, const char *path) {
 //   mixed = mean_c( xn_c * sigmoid(gate_c) )          [n_embd]
 //   inject = W_inject . xn                            [hc]
 //   combine: x_c += 2 * sigmoid(inject_c / hc) * block_out
-static void hc_mix(model_t *m, const float *w_norm, const gguf_tensor *w_down,
-                   const gguf_tensor *w_up, const gguf_tensor *w_inject,
-                   float *out, int out_stride, int n) {
+static void hc_mix(model_t *m, const model_hc_weights *w, const float *x,
+                   float *out, int out_stride, int n, float *lo_pre) {
     const int E = m->n_embd, hc = m->hc_count, hcd = hc * E, lr = m->hc_low_rank;
     float *xn   = m->hc_mix_lo;                       // [n][hcd]
     float *lo   = xn + (size_t)n * hcd;               // [n][lr]
@@ -18432,20 +18471,21 @@ static void hc_mix(model_t *m, const float *w_norm, const gguf_tensor *w_down,
     for (int b = 0; b < n; b++)
         for (int c = 0; c < hc; c++)
             rmsnorm(xn + (size_t)b * hcd + (size_t)c * E,
-                    m->x_hc + (size_t)b * hcd + (size_t)c * E,
-                    w_norm + (size_t)c * E, E, m->rms_eps);
-    matvec_b(m->tp, lo, lr, w_down, xn, hcd, hcd, lr, NULL, n);
+                    x + (size_t)b * hcd + (size_t)c * E,
+                    w->norm + (size_t)c * E, E, m->rms_eps);
+    matvec_b(m->tp, lo, lr, w->down, xn, hcd, hcd, lr, NULL, n);
     const float inv_hc = 1.0f / (float)hc;
     const bool dbg = dbg_act_now();
     if (dbg) {
-        dbg_stat("hc-streams", -1, m->x_hc + (size_t)(n - 1) * hcd, hcd);
+        dbg_stat("hc-streams", -1, x + (size_t)(n - 1) * hcd, hcd);
         dbg_stat("hc-xn", -1, xn + (size_t)(n - 1) * hcd, hcd);
         dbg_stat("hc-lo-raw", -1, lo + (size_t)(n - 1) * lr, lr);
     }
+    if (lo_pre) memcpy(lo_pre, lo, sizeof(float) * (size_t)n * lr);
     for (size_t i = 0; i < (size_t)n * lr; i++) lo[i] = silu_f(lo[i] * inv_hc);
-    matvec_b(m->tp, gate, hcd, w_up, lo, lr, lr, hcd, NULL, n);
+    matvec_b(m->tp, gate, hcd, w->up, lo, lr, lr, hcd, NULL, n);
     if (dbg) dbg_stat("hc-gate", -1, gate + (size_t)(n - 1) * hcd, hcd);
-    for (int b = 0; b < n; b++) {
+    for (int b = 0; out && b < n; b++) {
         float *o = out + (size_t)b * out_stride;
         const float *xb = xn + (size_t)b * hcd, *gb = gate + (size_t)b * hcd;
         for (int i = 0; i < E; i++) {
@@ -18457,13 +18497,17 @@ static void hc_mix(model_t *m, const float *w_norm, const gguf_tensor *w_down,
             o[i] = acc * inv_hc;
         }
     }
-    if (w_inject) {
-        matvec_b(m->tp, m->hc_inject, hc, w_inject, xn, hcd, hcd, hc, NULL, n);
+    if (out && w->inject) {
+        matvec_b(m->tp, m->hc_inject, hc, w->inject, xn, hcd, hcd, hc, NULL, n);
         if (dbg) dbg_stat("hc-inject", -1, m->hc_inject + (size_t)(n - 1) * hc, hc);
     }
 }
 
-static void hc_combine(model_t *m, const float *block_out, int out_stride, int n) {
+void model_hc_mix(model_t *m, const model_hc_weights *w, float *out, int stride, int n) {
+    hc_mix(m, w, m->x_hc, out, stride, n, NULL);
+}
+
+void model_hc_combine(model_t *m, const float *block_out, int out_stride, int n) {
     const int E = m->n_embd, hc = m->hc_count, hcd = hc * E;
     const float inv_hc = 1.0f / (float)hc;
     for (int b = 0; b < n; b++) {
@@ -18477,6 +18521,51 @@ static void hc_combine(model_t *m, const float *block_out, int out_stride, int n
     }
 }
 
+void model_hc_combine_bw(const model_t *m, const float *inject, const float *branch,
+                         const float *dy, float *dx, float *db, float *di) {
+    const int E = m->n_embd, hc = m->hc_count;
+    const float inv_hc = 1.0f / (float)hc;
+    memset(db, 0, sizeof(float) * (size_t)E);
+    for (int c = 0; c < hc; c++) {
+        float s = sigmoid_f(inject[c] * inv_hc), inner = 0.0f;
+        for (int i = 0; i < E; i++) {
+            size_t j = (size_t)c * E + i;
+            dx[j] = dy[j];
+            db[i] += 2.0f * s * dy[j];
+            inner += dy[j] * branch[i];
+        }
+        di[c] = 2.0f * s * (1.0f - s) * inv_hc * inner;
+    }
+}
+
+bool model_hc_mix_bw(model_t *m, const model_hc_weights *w, const float *x,
+                     const float *dy, const float *di, float *dx) {
+    const int E = m->n_embd, hc = m->hc_count, hcd = hc * E, lr = m->hc_low_rank;
+    const float inv_hc = 1.0f / (float)hc;
+    float *scratch = calloc(2 * ((size_t)hcd + lr), sizeof(float));
+    if (!scratch) return false;
+    float *dxn = scratch, *dgate = dxn + hcd, *dlo = dgate + hcd, *lo_pre = dlo + lr;
+    hc_mix(m, w, x, NULL, 0, 1, lo_pre);
+    const float *xn = m->hc_mix_lo, *gate = xn + hcd + lr;
+    for (int c = 0; c < hc; c++)
+        for (int i = 0; i < E; i++) {
+            size_t j = (size_t)c * E + i;
+            float s = sigmoid_f(gate[j]), d = dy[i] * inv_hc;
+            dxn[j] = d * s;
+            dgate[j] = d * xn[j] * s * (1.0f - s);
+        }
+    bool ok = !t_mv_failed && matvec_t(m, w->up, dgate, dlo, lr, hcd, 1);
+    for (int i = 0; ok && i < lr; i++) dlo[i] *= silu_d(lo_pre[i] * inv_hc) * inv_hc;
+    ok = ok && matvec_t(m, w->down, dlo, dxn, hcd, lr, 1);
+    if (ok && w->inject && di) ok = matvec_t(m, w->inject, di, dxn, hcd, hc, 1);
+    for (int c = 0; ok && c < hc; c++) {
+        size_t j = (size_t)c * E;
+        rmsnorm_bw(x + j, w->norm + j, dxn + j, dx + j, E, m->rms_eps);
+    }
+    free(scratch);
+    return ok;
+}
+
 // The head's pre-norm for row b of the last forward, into m->xb. Under
 // hyper-connections the output norm IS the final stream mixer (no separate
 // output_norm tensor), so it reads row b of the wide residual x_hc; every
@@ -18486,11 +18575,8 @@ static void hc_combine(model_t *m, const float *block_out, int out_stride, int n
 static void head_norm_row(model_t *m, int b) {
     const int n_embd = m->n_embd;
     if (m->hyper_conn) {
-        float *save = m->x_hc;   // hc_mix walks x_hc from row 0
-        m->x_hc = save + (size_t)b * m->hc_count * n_embd;
-        hc_mix(m, m->hc_head_norm, m->hc_head_down, m->hc_head_up, NULL,
-               m->xb, m->xdim, 1);
-        m->x_hc = save;
+        const model_hc_weights w = {m->hc_head_norm, m->hc_head_down, m->hc_head_up, NULL};
+        hc_mix(m, &w, m->x_hc + (size_t)b * m->hc_count * n_embd, m->xb, m->xdim, 1, NULL);
         return;
     }
     xnorm(m, m->xb, m->x + (size_t)b * n_embd, m->out_norm_w,
@@ -18545,6 +18631,10 @@ static void ple4_gather(model_t *m, int32_t token, int pos, float *out) {
     }
 }
 
+static float *ple4_tape_row(const model_t *m, int pos) {
+    return m->ple4_tape && pos < m->tape_T ? m->ple4_tape + (size_t)pos * ple4_tape_stride(m) : NULL;
+}
+
 static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens,
                        int n, int pos, float *trace) {
 #ifndef RUNNER_T3_BUILD
@@ -18582,7 +18672,12 @@ static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens,
     }
     // 3. per-stream gate: signed sqrt of the scaled dot, then sigmoid
     const float inv_sqrt_e = 1.0f / sqrtf((float)E);
-    for (int b = 0; b < n; b++)
+    for (int b = 0; b < n; b++) {
+        float *saved = ple4_tape_row(m, pos + b);
+        if (saved) {
+            memcpy(saved, key + (size_t)b * hcd, sizeof(float) * (size_t)hcd);
+            memcpy(saved + 3 * hcd, value + (size_t)b * E, sizeof(float) * (size_t)E);
+        }
         for (int c = 0; c < hc; c++) {
             const float *k = key + (size_t)b * hcd + (size_t)c * E;
             const float *q = query + (size_t)b * hcd + (size_t)c * E;
@@ -18592,6 +18687,12 @@ static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens,
             float mag = sqrtf(fabsf(dot) < 1e-6f ? 1e-6f : fabsf(dot));
             float sgn = dot > 0 ? 1.0f : dot < 0 ? -1.0f : 0.0f;
             gate[(size_t)b * hc + c] = sigmoid_f(sgn * mag);
+            if (saved) {
+                // The signed clamp is locally constant on each side inside
+                // the floor. Use zero at its kinks and the jump at dot=0.
+                float g = gate[(size_t)b * hc + c];
+                saved[3 * hcd + E + c] = fabsf(dot) > 1e-6f ? g * (1.0f - g) / (2.0f * mag) : 0.0f;
+            }
             if (trace) {
                 float *row = trace + PLE4_TRACE_ROWS * hcd + 3 * c;
                 row[0] = dot;
@@ -18599,6 +18700,7 @@ static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens,
                 row[2] = gate[c];
             }
         }
+    }
     // 4. gated value broadcast across the streams, then the conv norm
     for (int b = 0; b < n; b++)
         for (int c = 0; c < hc; c++) {
@@ -18623,6 +18725,8 @@ static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens,
     const float *wk = ly->ple4_conv_w;                   // [hcd][K], dequantized at load
     for (int b = 0; b < n; b++) {
         float *dst = key + (size_t)b * hcd;              // reuse key as conv out
+        float *saved = ple4_tape_row(m, pos + b);
+        if (saved) memcpy(saved + hcd, gated + (size_t)b * hcd, sizeof(float) * (size_t)hcd);
         for (int ch = 0; ch < hcd; ch++) {
             float acc = 0.0f;
             for (int k = 0; k < K; k++) {
@@ -18630,6 +18734,7 @@ static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens,
                 acc += wk[(size_t)ch * K + k] * histbuf[(size_t)t * hcd + ch];
             }
             dst[ch] = silu_f(acc);
+            if (saved) saved[2 * hcd + ch] = acc;
             if (trace) {
                 trace[PLE4_CONV * hcd + ch] = acc;
                 trace[PLE4_SILU * hcd + ch] = dst[ch];
@@ -18656,6 +18761,51 @@ static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens,
     // 7. slide the history: the last `hist` rows of (history + this batch)
     //    become the next call's history
     memmove(histbuf, histbuf + (size_t)n * hcd, sizeof(float) * (size_t)hist * hcd);
+}
+
+bool model_ple4_bw(model_t *m, float *dx) {
+    if (!m->ple4_tape || !m->tape) return false;
+    const layer_t *ly = &m->layers[m->ple4_layer];
+    const int E = m->n_embd, hc = m->hc_count, hcd = hc * E, T = m->tape_T;
+    const int K = m->ple4_conv_kernel, dil = m->ple4_ngram;
+    const float inv_sqrt_e = 1.0f / sqrtf((float)E);
+    const float *x = m->tape + (size_t)m->ple4_layer * T * hcd;
+    size_t cells = (size_t)T * hcd;
+    float *work = calloc(cells + 2 * (size_t)E, sizeof(float));
+    if (!work) return false;
+    float *dg = work + cells, *dq = dg + E;
+    // Transpose the causal convolution across the full training window.
+    // Positions before the window were zero state. Round boundaries do not
+    // truncate the convolution, and EOS cuts only the n-gram lookup.
+    for (int t = 0; t < T; t++) {
+        const float *conv = ple4_tape_row(m, t) + 2 * hcd;
+        const float *dy = dx + (size_t)t * hcd;
+        for (int ch = 0; ch < hcd; ch++) {
+            float dconv = dy[ch] * silu_d(conv[ch]);
+            for (int k = 0; k < K; k++) {
+                int src = t - (K - 1 - k) * dil;
+                if (src >= 0)
+                    work[(size_t)src * hcd + ch] += ly->ple4_conv_w[(size_t)ch * K + k] * dconv;
+            }
+        }
+    }
+    for (int t = 0; t < T; t++) {
+        const float *key = ple4_tape_row(m, t), *gated = key + hcd;
+        const float *value = key + 3 * hcd, *slope = value + E;
+        for (int c = 0; c < hc; c++) {
+            size_t off = (size_t)c * E, row = (size_t)t * hcd + off;
+            // The gated value bypasses the normalized convolution branch.
+            memcpy(dg, dx + row, sizeof(float) * (size_t)E);
+            rmsnorm_bw(gated + off, ly->ple4_norm_conv + off, work + row, dg, E, m->rms_eps);
+            float ds = 0.0f;
+            for (int i = 0; i < E; i++) ds += dg[i] * value[i];
+            ds *= slope[c] * inv_sqrt_e;
+            for (int i = 0; i < E; i++) dq[i] = ds * key[off + i];
+            rmsnorm_bw(x + row, ly->ple4_norm_query + off, dq, dx + row, E, m->rms_eps);
+        }
+    }
+    free(work);
+    return true;
 }
 
 // One block's facts for a forward over n rows at positions pos..pos+n-1,
@@ -18706,10 +18856,12 @@ static void fwd_tape_record(model_t *m, int l, int n, int pos) {
     // every row of the forward (a solo step or a verify round of the taped
     // forward); the backward pass recomputes everything else from these
     // checkpoints plus the KV cache
-    if (!m->tape || l >= m->n_layer) return;
+    if (!m->tape || l > m->n_layer) return;
+    size_t width = model_lora_tape_width(m);
+    const float *x = m->hyper_conn ? m->x_hc : m->x;
     for (int b = 0; b < n && pos + b < m->tape_T; b++)
-        memcpy(m->tape + ((size_t)l * m->tape_T + pos + b) * m->n_embd,
-               m->x + (size_t)b * m->n_embd, sizeof(float) * (size_t)m->n_embd);
+        memcpy(m->tape + ((size_t)l * m->tape_T + pos + b) * width,
+               x + (size_t)b * width, sizeof(float) * width);
 }
 
 // RUNNER_LAYER_SIM: the layer's input rows, per thread. layer_sim_begin and
@@ -18790,8 +18942,9 @@ NUM_STAGE void layer_mixer_input(model_t *m, fwd_layer *c) {
         // residual first, then the first mixer replaces the pre-norm
         if (ly->ple4) ple4_block(m, ly, m->fwd_tokens, n, pos, NULL);
         DT_MARK_AT(c->dt_t0, DT_PLE);
-        hc_mix(m, ly->hc_attn_norm, ly->hc_attn_down, ly->hc_attn_up,
-               ly->hc_attn_inject, m->xb, xdim, n);
+        const model_hc_weights w = {ly->hc_attn_norm, ly->hc_attn_down,
+                                    ly->hc_attn_up, ly->hc_attn_inject};
+        model_hc_mix(m, &w, m->xb, xdim, n);
         DT_MARK_AT(c->dt_t0, DT_MIX);
     } else if (m->post_norm_only) {
         // olmo2: the attention reads the residual itself (a NULL weight in xnorm is the weightless norm, not none)
@@ -19543,7 +19696,7 @@ NUM_STAGE void layer_branch_out(model_t *m, fwd_layer *c, const float *post_norm
             for (int i = 0; i < n_embd; i++)
                 m->xb[(size_t)b * xdim + i] *= m->resid_scale;
     DT_MARK_AT(c->dt_t0, dt_branch);
-    if (m->hyper_conn) hc_combine(m, m->xb, xdim, n);   // scatter into every stream
+    if (m->hyper_conn) model_hc_combine(m, m->xb, xdim, n);   // scatter into every stream
     else
     for (int b = 0; b < n; b++)
         for (int i = 0; i < n_embd; i++)
@@ -19632,9 +19785,11 @@ NUM_STAGE void layer_ffn(model_t *m, fwd_layer *c) {
         // decline, keeps the host's norm and FFN below, whole.
         DT_MARK_AT(c->dt_t0, DT_DENSE_FFN);
     } else {
-        if (m->hyper_conn)
-            hc_mix(m, ly->hc_ffn_norm, ly->hc_ffn_down, ly->hc_ffn_up,
-                   ly->hc_ffn_inject, m->xb, xdim, n);
+        if (m->hyper_conn) {
+            const model_hc_weights w = {ly->hc_ffn_norm, ly->hc_ffn_down,
+                                        ly->hc_ffn_up, ly->hc_ffn_inject};
+            model_hc_mix(m, &w, m->xb, xdim, n);
+        }
         else if (m->post_norm_only)   // olmo2: the MLP reads the residual itself
             for (int b = 0; b < n; b++)
                 memcpy(m->xb + (size_t)b * xdim, m->x + (size_t)b * n_embd, sizeof(float) * (size_t)n_embd);
@@ -19716,7 +19871,7 @@ NUM_STAGE void layer_output(model_t *m, const fwd_layer *c) {
 // same code path. Per-layer tables are indexed through the model.h helpers,
 // which fall back to the model-wide value past n_layer.
 static void forward_layer(model_t *m, int l, int n, int pos, int dbg) {
-    fwd_tape_record(m, l, n, pos);
+    if (l < m->n_layer) fwd_tape_record(m, l, n, pos);
     fwd_layer c;
     fwd_layer_facts(m, l, n, pos, dbg, &c);
     const layer_t *ly = c.ly;
@@ -20154,9 +20309,7 @@ static float *forward_batch_run(model_t *m, const int32_t *tokens, int n, int po
     if (dbg_time_on()) { int k = n > 1; dt_fwd_t[k] += dt_now() - dt_f0; dt_fwd_n[k]++; dt_fwd_rows[k] += n; }
 
     // the tape's last row: the final pre-norm hidden, every row
-    for (int b = 0; m->tape && b < n && pos + b < m->tape_T; b++)
-        memcpy(m->tape + ((size_t)m->n_layer * m->tape_T + pos + b) * m->n_embd,
-               m->x + (size_t)b * m->n_embd, sizeof(float) * (size_t)m->n_embd);
+    fwd_tape_record(m, m->n_layer, n, pos);
     t_mv_prefill = false;   // the head is one row, the decode step's own route
     if (!want_logits) return NULL;
     lg = forward_head(m, n, dbg);
@@ -20708,11 +20861,8 @@ NUM_STAGE void mtp_head(model_t *m, int n) {
         // the next chained step reads the wide residual; the head reads it
         // through the block's own stream mixer
         memcpy(m->mtp_hid, last, sizeof(float) * (size_t)S * E);
-        float *save = m->x_hc;   // hc_mix walks x_hc from row 0
-        m->x_hc = (float *)last;
-        hc_mix(m, m->mtp_head_norm_w, m->mtp_hc_head_down, m->mtp_hc_head_up,
-               NULL, m->mtp_hmix, E, 1);
-        m->x_hc = save;
+        const model_hc_weights w = {m->mtp_head_norm_w, m->mtp_hc_head_down, m->mtp_hc_head_up, NULL};
+        hc_mix(m, &w, last, m->mtp_hmix, E, 1, NULL);
         matvec_b(m->tp, m->mtp_logits, m->n_vocab, m->mtp_head, m->mtp_hmix, E, E,
                  m->n_vocab, NULL, 1);
     } else {

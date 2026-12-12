@@ -74,6 +74,22 @@ def score(runner_bin, model, *extra, **env):
     return json.loads(out), err
 
 
+def test_cpu_adapter_training_still_refuses_hyper_connections(runner_bin, sparse, tmp_path):
+    env = dict(NO_DEVICE, RUNNER_ALLOW_UNVERIFIED_QWEN4=0, RUNNER_TEST_QWEN4_CHECKED_TOY=1)
+    why = "hyper-connections (qwen4exp)"
+    rc, out, err = run(runner_bin, sparse, "--gpu", "off", "--info", "adapter", **env)
+    assert rc == 0, err
+    assert json.loads(out)["training"] == {"supported": False, "reason": why, "host": "cpu"}
+
+    data = tmp_path / "train.txt"
+    data.write_text(TEXT, encoding="utf-8")
+    adapter = tmp_path / "adapter.gguf"
+    rc, _, err = run(runner_bin, sparse, "--gpu", "off", "--train", str(data),
+                     "--train-steps", "1", "--train-out", str(adapter), **env)
+    assert rc != 0 and f"training does not cover this model yet: {why}" in err
+    assert not adapter.exists()
+
+
 def rows(trace_dir, layer=3):
     b = (trace_dir / f"groups-{layer:02}.i32").read_bytes()
     return [struct.unpack_from(f"<{GB}i", b, i * 4 * GB) for i in range(len(b) // (4 * GB))]
