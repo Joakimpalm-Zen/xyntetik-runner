@@ -796,6 +796,14 @@ bool       gpu_batch_tiles_used(const gpu_batch *b);
 // gpu_ink2_get copies tensor i back (rows: the bytes put; scale: the factors put, or NULL). The test-only readback
 // (model_inkling2_cuda_readback) decodes both sides with dequant_row and compares them bit for bit.
 typedef struct gpu_ink2 gpu_ink2;
+#ifdef RUNNER_GPU_METAL
+unsigned long gpu_metal_product_dispatches(void);
+bool       gpu_qwen4_metal_requested(const model_t *m);
+bool       gpu_qwen4_metal_bind(model_t *m);
+int        gpu_qwen4_metal_mm(model_t *m, const gguf_tensor *w, const float *x, int xs, float *y, int ys,
+                             int ni, int no, const float *bias, int cols);
+#endif
+
 gpu_ink2  *gpu_ink2_bind(void);
 int        gpu_ink2_put(gpu_ink2 *h, const void *rows, size_t bytes, const float *scale, int n_scale);
 bool       gpu_ink2_get(gpu_ink2 *h, int i, void *rows, size_t bytes, float *scale, int n_scale);

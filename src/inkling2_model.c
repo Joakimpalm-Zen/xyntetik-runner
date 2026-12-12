@@ -13,14 +13,41 @@
 #include <stdlib.h>
 #include <string.h>
 
-// R4.48.71: the device the notes name. A CUDA build's text is unchanged; on a Metal build the developer switch
-// RUNNER_INKLING2_METAL=1 opts the fast route into the Apple GPU (S2, its own branch: no product runs there yet, so
-// every view stays on the host and the model runs on the CPU)
 #ifdef RUNNER_GPU_METAL
 #define INK2_DEV "Metal"
+#define INK2_BACKEND "metal"
+#define INK2_DEVICE_HELP "RUNNER_INKLING2_METAL=1 opts the fast route into Metal"
 #else
 #define INK2_DEV "CUDA"
+#define INK2_BACKEND "cuda"
+#define INK2_DEVICE_HELP "RUNNER_INKLING2_CUDA=1 opts the fast route into CUDA"
 #endif
+
+static bool ink2_device_requested(void) {
+#ifdef RUNNER_GPU_METAL
+    // Remove this switch when the Metal route is admitted by default.
+    const char *on = getenv("RUNNER_INKLING2_METAL");
+#else
+    const char *on = getenv("RUNNER_INKLING2_CUDA");
+#endif
+    return on && !strcmp(on, "1");
+}
+
+static bool ink2_device_budget(int reserve_pct, size_t held, model_gpu_budget_info *out) {
+#ifdef RUNNER_GPU_METAL
+    size_t working_set;
+    uint64_t ram = plat_ram_available_bytes();
+    if (!gpu_max_working_set(&working_set) || !ram) return false;
+    *out = (model_gpu_budget_info){0};
+    out->driver_total = working_set;
+    out->reserve_cap = (uint64_t)working_set * (100 - reserve_pct) / 100;
+    uint64_t usable = ram < out->reserve_cap ? ram : out->reserve_cap;
+    out->budget = usable > held ? usable - held : 0;
+    return true;
+#else
+    return gpu_device_budget(reserve_pct, held, true, out);
+#endif
+}
 
 typedef struct {
     ink2_dev_hdr hdr;   // FIRST: the device functions the engine calls through this instance (its views' and cache's dev)
@@ -838,7 +865,7 @@ static void share_place(ink2_share *sh, ink2_rt *r, bool cpu_moe_req, int n_batc
             (gpu_ink2_msg_ok(h) && sp->loop_gate_rank > 0 && !gpu_ink2_reserve_msg(h, (int)T, sp->hidden, sp->loop_gate_rank)) ||
             (block_dev && !gpu_ink2_reserve_block(h, (int)T, sp->hidden, c_max, nkv_max * sp->conv_k,
                                                   nh_max * sp->d_rel, q_max)) ||
-            !gpu_device_budget(reserve_pct, fit_reserved_bytes(h), true, &bi)) {
+            !ink2_device_budget(reserve_pct, fit_reserved_bytes(h), &bi)) {
             snprintf(sh->why, sizeof sh->why, "inkling2_loop has no weights the device computes, or no room for its "
                      "products' buffers, on %s", dev);
             break;
@@ -1207,31 +1234,21 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
         fprintf(stderr, "note: RUNNER_INKLING2_TEST_KV_RT is the CPU routes' alone; running on the CPU\n");
         return 0;
     }
-    // The fast CUDA route remains opt-in;
-    // a default GPU-allowed load still uses the CPU.
-    const char *on = getenv("RUNNER_INKLING2_CUDA");
+    if (!ink2_device_requested()) {
 #ifdef RUNNER_GPU_METAL
-    // R4.48.71: RUNNER_INKLING2_CUDA is CUDA's: on a Metal build alone it finds no CUDA device, as it always has, and
-    // binds no Metal handle. RUNNER_INKLING2_METAL=1, a developer switch for now, opts the fast route into Metal.
-    const char *mon = getenv("RUNNER_INKLING2_METAL");
-    if (!(mon && !strcmp(mon, "1"))) {
-        if (on && !strcmp(on, "1")) {
+        const char *cuda = getenv("RUNNER_INKLING2_CUDA");
+        if (cuda && !strcmp(cuda, "1")) {
             snprintf(m->route_fallback, sizeof m->route_fallback, "no CUDA device for inkling2_loop");
             fprintf(stderr, "note: no CUDA device for inkling2_loop; running on the CPU\n");
             return 0;
         }
-    } else {
-        on = mon;
-    }
 #endif
-    if (!on || strcmp(on, "1")) {
-        fprintf(stderr, "note: inkling2_loop runs on the CPU by default; RUNNER_INKLING2_CUDA=1 opts the fast route "
-                        "into CUDA\n");
+        fprintf(stderr, "note: inkling2_loop runs on the CPU by default; " INK2_DEVICE_HELP "\n");
         return 0;
     }
     if (r->route != 'F') {
         snprintf(m->route_fallback, sizeof m->route_fallback, "reference route runs on CPU");
-        fprintf(stderr, "note: inkling2_loop runs on CUDA from the fast route's stored rows only; the reference route "
+        fprintf(stderr, "note: inkling2_loop runs on " INK2_DEV " from the fast route's stored rows only; the reference route "
                         "runs on the CPU\n");
         return 0;
     }
@@ -2177,7 +2194,7 @@ static bool fit_device(const char *path, int n_ctx, int n_batch, int slots, cons
     memset(t, 0, sizeof *t);
     t->placed = 'C';
     char dev[160] = "";
-    if (!gpu_available(dev, sizeof dev)) { snprintf(why, wn, "no CUDA device for inkling2_loop"); return true; }
+    if (!gpu_available(dev, sizeof dev)) { snprintf(why, wn, "no " INK2_DEV " device for inkling2_loop"); return true; }
     gguf_file gf;
     if (!gguf_open(&gf, path)) { snprintf(why, wn, "the file could not be opened"); return false; }
     ink2_rt *r = calloc(1, sizeof *r);
@@ -2336,7 +2353,7 @@ static void ink2_json_tail(fj *w, const ink2_json_host *h, const ink2_dev_terms 
             fj_null(w, "placement");
         } else {
             fj_obj(w, "placement");
-            fj_str(w, "backend", "cuda");
+            fj_str(w, "backend", INK2_BACKEND);
             fj_null(w, "device");
             fj_u64(w, "budget_bytes", t->free_b);
             fj_null(w, "scratch_and_headroom_bytes");
@@ -2443,16 +2460,15 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
         TXT("  verdict       unknown (available RAM unreadable)\n");
     // R4.48.8.5: the CUDA route, as its load would place it (a dry run of share_place), with every term the load
     // checks; the non-weight line is everything on the device but the weights
-    const char *on = getenv("RUNNER_INKLING2_CUDA");
-    if (mp->gpu_mode == GPU_OFF || !on || strcmp(on, "1")) {
-        if (mp->gpu_mode != GPU_OFF) TXT("  device        the CPU (RUNNER_INKLING2_CUDA=1 opts the fast route into CUDA)\n");
+    if (mp->gpu_mode == GPU_OFF || !ink2_device_requested()) {
+        if (mp->gpu_mode != GPU_OFF) TXT("  device        the CPU (" INK2_DEVICE_HELP ")\n");
         if (w) ink2_json_tail(w, &jh, NULL, NULL, mp->gpu_mode != GPU_OFF ? "device_not_requested" : NULL,
-                              "RUNNER_INKLING2_CUDA=1 opts the fast route into CUDA");
+                              INK2_DEVICE_HELP);
         return avail && total > avail ? 1 : 0;
     }
     if (route != 'F') {
-        TXT("  device        the CPU (the CUDA route takes the fast route's rows only)\n");
-        if (w) ink2_json_tail(w, &jh, NULL, NULL, "device_route_cpu_only", "the CUDA route takes the fast route's rows only");
+        TXT("  device        the CPU (the " INK2_DEV " route takes the fast route's rows only)\n");
+        if (w) ink2_json_tail(w, &jh, NULL, NULL, "device_route_cpu_only", "the " INK2_DEV " route takes the fast route's rows only");
         return 0;
     }
     ink2_dev_terms t;
@@ -2480,19 +2496,19 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
         char hn[256] = "", ln[160] = "";   // hn holds tl (up to 199 bytes) and its 46 bytes of words
         if (t.host_n > 0) snprintf(hn, sizeof hn, "; %d tensors (types %s) run on the host", t.host_n, tl);
         if (t.lad_n > 0) snprintf(ln, sizeof ln, "; %d expert stacks on the host by the ladder", t.lad_n);
-        TXT("  device        CUDA route: %s%zu of %zu %s bytes on the device%s%s\n",
+        TXT("  device        " INK2_DEV " route: %s%zu of %zu %s bytes on the device%s%s\n",
                t.placed == 'M' ? "the expert stacks on the host (--cpu-moe); of the other product weights, " : "",
                t.dev_raw, t.dev_raw + t.host_b + t.lad_b, t.placed == 'M' ? "weight" : "product weight", hn, ln);
     } else {
-        TXT("  device        CUDA route: %s%s%s\n", placed_words(t.placed), t.placed == 'C' ? ": " : "", t.placed == 'C' ? dwhy : "");
+        TXT("  device        " INK2_DEV " route: %s%s%s\n", placed_words(t.placed), t.placed == 'C' ? ": " : "", t.placed == 'C' ? dwhy : "");
     }
     TXT("  dev weights   %.2f GiB (%zu bytes, as the driver allocates them)\n", t.weights / 1073741824.0, t.weights);
     if (t.placed != 'C' && t.host_n > 0 && t.host_scaled > 0)
-        TXT("  host weights  %.2f GiB (%zu bytes: %d tensors the CUDA products do not run (%s): %d for their type, %d "
+        TXT("  host weights  %.2f GiB (%zu bytes: %d tensors the " INK2_DEV " products do not run (%s): %d for their type, %d "
                "for a per-expert factor, which the device applies on NVFP4 stacks only; their products run on the "
                "CPU)\n", t.host_b / 1073741824.0, t.host_b, t.host_n, tl, t.host_n - t.host_scaled, t.host_scaled);
     else if (t.placed != 'C' && t.host_n > 0)
-        TXT("  host weights  %.2f GiB (%zu bytes: %d tensors whose types the CUDA products do not run (%s); their "
+        TXT("  host weights  %.2f GiB (%zu bytes: %d tensors whose types the " INK2_DEV " products do not run (%s); their "
                "products run on the CPU)\n", t.host_b / 1073741824.0, t.host_b, t.host_n, tl);
     if (t.placed != 'C' && t.lad_n > 0)   // R4.48.59: why, which rule, and what would bring them back
         TXT("  ladder        %.2f GiB (%zu bytes: %d expert stacks left on the host because every weight on the "
@@ -2527,7 +2543,7 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
         const size_t wrest = t.w_reserved + t.w_small + t.w_slots + t.kept;
         TXT("  whole         %.2f GiB of weights (%zu bytes) and %.2f GiB besides them (non-weight %zu bytes): %s, %s\n",
                t.w_weights / 1073741824.0, t.w_weights, wrest / 1073741824.0, wrest,
-               t.w_host_n > 0 ? "every weight the CUDA products run on the device" : "every weight on the device",
+               t.w_host_n > 0 ? "every weight the " INK2_DEV " products run on the device" : "every weight on the device",
                t.placed == 'W' && !t.lad_n ? "the placement above" : "what a device holding it would need");
     }
     const char *cap_note = t.os_bound ? "; bounded by the OS video-memory budget"

@@ -8966,6 +8966,16 @@ static bool runtime_threads_rope(model_t *m, gguf_file *g, const char *arch,
 // VRAM claim, the device upload with --cpu-moe auto's retries, and the note
 // when the KV cache is what pushed layers off the device.
 static bool runtime_gpu_admit(model_t *m, const model_params *p, size_t kv_claim) {
+#ifdef RUNNER_GPU_METAL
+    // Keep ownership of QSA, KV, DeltaNet, and rollback with the host graph.
+    if (!p->train && gpu_qwen4_metal_requested(m)) {
+        if (!gpu_qwen4_metal_bind(m)) {
+            snprintf(m->route_fallback, sizeof m->route_fallback, "Qwen4 Metal projections could not start");
+            fprintf(stderr, "gpu: %s; using CPU\n", m->route_fallback);
+        }
+        return true;
+    }
+#endif
     // Two kinds of model a GPU backend here would serve wrongly, so they
     // never reach one. A removed sublayer is omitted by the CPU forward
     // and the Metal walk, but the CUDA decode loops still drive every
@@ -9205,6 +9215,10 @@ static bool model_alloc_runtime(model_t *m, const model_params *p) {
 // its stages allocated and the ones the forward paths add lazily on first use
 // (all_logits, the MTP queue, the recurrent and PLE keep rows, the MoE probe).
 static void runtime_free(model_t *m) {
+#ifdef RUNNER_GPU_METAL
+    gpu_ink2_free(m->metal_products);
+    m->metal_products = NULL;
+#endif
     // ---- the per-instance half. Everything below belongs to this sequence
     // alone and is freed unconditionally; the shared weights are released by
     // model_free after this, refcounted. The rope tables are per-instance and not shared: YaRN
@@ -9632,6 +9646,12 @@ static const float *mv_xsums(const gguf_tensor *w, const float *x, int n_in,
 // rounds), the recompute (the whole window) and the head (16-position
 // chunks) see the same values.
 static _Thread_local model_t *t_mv_dev;
+static _Thread_local model_t *t_mv_metal;
+static model_t *mv_metal_scope(model_t *m) {
+    model_t *previous = t_mv_metal;
+    t_mv_metal = m && m->metal_products ? m : NULL;
+    return previous;
+}
 static int mv_exact_cols(void) { return VEC_DOT_MULTI_MAX; }
 
 static void matvec_b(tpool *tp, float *y, int y_stride, const gguf_tensor *w,
@@ -9640,6 +9660,19 @@ static void matvec_b(tpool *tp, float *y, int y_stride, const gguf_tensor *w,
     if (t_mv_dev && gpu_train_mm(t_mv_dev, w, x, x_stride, y, y_stride, n_in,
                                  n_out, bias, n_batch))
         return;
+#ifdef RUNNER_GPU_METAL
+    if (t_mv_metal && !(t_mv_metal->cpu_moe && strstr(w->name, "_exps."))) {
+        int result = gpu_qwen4_metal_mm(t_mv_metal, w, x, x_stride, y, y_stride,
+                                       n_in, n_out, bias, n_batch);
+        if (result > 0) return;
+        if (result < 0) {
+            if (!t_mv_failed) fprintf(stderr, "error: Qwen4 Metal projection of %s failed\n", w->name);
+            t_mv_failed = true;
+            mv_zero(y, y_stride, n_batch, 0, n_out);
+            return;
+        }
+    }
+#endif
     int ec = mv_exact_cols();
     if (t_mv_exact && n_batch > ec) {
         for (int c = 0; c < n_batch; c += ec) {
@@ -9731,6 +9764,12 @@ static bool mv_fuse_enabled(void) {
 
 static void matvec_b_parts(tpool *tp, const mv_part *p, int np, const float *x,
                            int x_stride, int n_in, int n_batch) {
+    if (t_mv_metal) {
+        for (int i = 0; i < np; i++)
+            matvec_b(tp, p[i].y, p[i].y_stride, p[i].w, x, x_stride, n_in,
+                     p[i].n_out, p[i].bias, n_batch);
+        return;
+    }
     if (t_mv_dev) {   // device mode: each part its own product
         // R8.24.1: in one round trip (the input sent once, one sync), each
         // part gpu_train_mm's bits; a part the device declines runs below
@@ -9845,7 +9884,7 @@ prepare_failed:
 // is done per part. Falls back to one dispatch per part under RUNNER_MV_FUSE=0.
 static void matvec_b_parts_x(tpool *tp, const mv_part *p, const float *const *xs,
                              int np, int n_in) {
-    if (np == 1 || !mv_fuse_enabled() || t_mv_dev) {
+    if (np == 1 || !mv_fuse_enabled() || t_mv_dev || t_mv_metal) {
         for (int s = 0; s < np; s++)
             matvec_b(tp, p[s].y, p[s].y_stride, p[s].w, xs[s], n_in, n_in,
                      p[s].n_out, p[s].bias, 1);
@@ -10285,8 +10324,7 @@ static bool route_enabled(void) {
 }
 
 static const char *route_backend(const model_t *m) {
-    if (m && m->ink2) return model_inkling2_cuda(m) ? "cuda" : "cpu";
-    if (!m || !m->gpu) return "cpu";
+    if (!model_uses_gpu(m)) return "cpu";
 #if defined(RUNNER_GPU_METAL)
     return "metal";
 #elif defined(RUNNER_GPU_CUDA)
@@ -10299,7 +10337,7 @@ static const char *route_backend(const model_t *m) {
 const char *model_backend_name(const model_t *m) { return route_backend(m); }
 
 bool model_uses_gpu(const model_t *m) {
-    return m && (m->gpu != NULL || model_inkling2_cuda(m));
+    return m && (m->gpu || m->metal_products || model_inkling2_cuda(m));
 }
 
 int model_layer_count(const model_t *m) {
@@ -10457,7 +10495,7 @@ static void route_collect(const model_t *m, route_facts *r) {
             }
         // RUNNER_MOE_HOT: the expert slots the device holds in host layers
         r->moe_hot = m->gpu && m->moe_hot_slot ? m->moe_hot_total : 0;
-        r->detail = m->gpu ? gpu_route_detail(m) : "";
+        r->detail = m->gpu ? gpu_route_detail(m) : m->metal_products ? "host-graph,metal-projections,f32" : "";
         // the activation the CPU's matvecs dot against: f32 (a device path
         // names its own in detail)
         // RUNNER_CPU_I8_PREFILL adds "+int8-prefill": batches of 8 or more
@@ -10622,7 +10660,7 @@ static int route_kernels(char *out, int cap) {
                       "},\"cuda_tc2\":%lu,\"cuda_tc2_reuse\":%lu,\"cuda_i8\":%lu,\"cuda_moe_twin\":%lu,\"cuda_splitk\":%lu,\"cuda_attn_tile\":%lu,"
                       "\"cuda_attn_tc\":%lu,\"cuda_attn_dec_gqa\":%lu,\"cuda_attn_dec_mla\":%lu,\"cuda_attn_tcw_mla\":%lu,\"cuda_kv_gather\":%lu,\"metal_fast_mv\":%lu,\"metal_mv2\":%lu,"
                       "\"metal_attn_coop\":%lu,\"metal_attn_tile\":%lu,\"metal_attn_gqa\":%lu,"
-                      "\"cpu_dot_multi\":%lu}",
+                      "\"cpu_dot_multi\":%lu",
                       gpu_tc2_dispatches(), gpu_tc2_reused(), gpu_i8_dispatches(), gpu_moe_twin_tiles(), gpu_splitk_dispatches(),
                       gpu_attn_tiled_dispatches(),
                       gpu_attn_tc_dispatches(), gpu_attn_dec_gqa_dispatches(), gpu_attn_dec_mla_dispatches(),
@@ -10630,6 +10668,12 @@ static int route_kernels(char *out, int cap) {
                       gpu_mv_dispatches(), gpu_mv2_dispatches(),
                       gpu_attn_coop_dispatches(), gpu_attn_tile_dispatches(),
                       gpu_attn_gqa_dispatches(), vec_dot_multi_calls());
+#ifdef RUNNER_GPU_METAL
+    unsigned long projections = gpu_metal_product_dispatches();
+    if (projections && n < cap)
+        n += snprintf(out + n, (size_t)(cap - n), ",\"metal_projections\":%lu", projections);
+#endif
+    if (n < cap) n += snprintf(out + n, (size_t)(cap - n), "}");
     return n;
 }
 
@@ -20174,7 +20218,9 @@ float *model_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
         return lg;
     }
     int path = n > 0 && m->spec_want_all >= n ? RP_KEEP : n == 1 ? RP_SOLO : RP_BATCH;
+    model_t *previous = mv_metal_scope(m);
     float *lg = forward_batch_run(m, tokens, n, pos, want_logits);
+    t_mv_metal = previous;
     if (m->cpu_mv_failed) return NULL;
     model_kv_ring_note(m, pos, n);
     route_ran(m, path, n);
@@ -20301,9 +20347,11 @@ float *model_spec_row_logits(model_t *m, int b) {
     }
     int n_embd = m->n_embd, xdim = m->xdim;   // cached at load (RNC-3)
     float *lg = m->all_logits + (size_t)b * m->n_vocab;
+    model_t *previous = mv_metal_scope(m);
     head_norm_row(m, b);
     matvec_b(m->tp, lg, m->n_vocab, m->output, m->xb, xdim, n_embd,
              m->n_vocab, NULL, 1);
+    t_mv_metal = previous;
     apply_head_transforms(m, lg);
     return mv_end(m) ? lg : NULL;
 }
@@ -20317,9 +20365,11 @@ float *model_spec_row_logits(model_t *m, int b) {
 float *model_score_row_logits(model_t *m, int b) {
     if (m->ink2 || m->gpu || b < 0 || b >= m->n_batch || !mv_begin(m)) return NULL;
     int n_embd = m->n_embd, xdim = m->xdim;
+    model_t *previous = mv_metal_scope(m);
     head_norm_row(m, b);
     matvec_b(m->tp, m->logits, m->n_vocab, m->output, m->xb, xdim, n_embd,
              m->n_vocab, NULL, 1);
+    t_mv_metal = previous;
     apply_head_transforms(m, m->logits);
     return mv_end(m) ? m->logits : NULL;
 }
@@ -20730,14 +20780,14 @@ static bool mtp_run(model_t *m, const float *h, size_t h_stride,
     if (n < 1 || n > m->n_batch || pos < 0 || pos + n > m->n_ctx) return false;
     if (!mv_begin(m)) return false;
     double dt_m0 = dbg_time_on() ? dt_now() : 0;
+    model_t *previous = mv_metal_scope(m);
     mtp_inputs(m, h, h_stride, tok, n);
-    if (!mv_end(m)) return false;
-    mtp_block(m, n, pos);
-    if (!mv_end(m)) return false;
-    if (want_logits) {
+    if (mv_end(m)) mtp_block(m, n, pos);
+    if (mv_end(m) && want_logits) {
         mtp_head(m, n);
         m->mtp_logits_pos = pos + n;
     }
+    t_mv_metal = previous;
     if (dbg_time_on()) { dt_mtp_t += dt_now() - dt_m0; dt_mtp_n++; dt_mtp_rows += n; }
     return mv_end(m);
 }

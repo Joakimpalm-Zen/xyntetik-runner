@@ -76,6 +76,12 @@ It takes about a minute to try: [quick start](#quick-start).
 
 > **Published release: 1.25.0.** This release adds Qwen4-35B-A3B MoE support on CPU and CUDA (hyper-connections, DeltaNet, Qwen Sparse Attention with paged host backing up to 1M context, Layer-1 per-layer embeddings, multi-token prediction, and control-tag thinking and tool-call parsing), adds CUDA decode microbatching for dense, MoE, and LoRA workloads, and hardens multi-slot VRAM accounting and release-gate verification. Qwen4 sparse attention paging and multi-token prediction require compatible quantized layouts and device memory headroom, and CUDA and CPU logits are compared within tolerance. See the [CHANGELOG](CHANGELOG.md) for all changes and known limits.
 
+On macOS 15 or later, a source build can run Inkling 2 Mini and Qwen4 text
+weight projections on Metal with `RUNNER_INKLING2_METAL=1` or
+`RUNNER_QWEN4_METAL=1`. Both routes keep attention state on the host.
+See [Inkling 2 Mini](MANUAL.md#inkling-2-mini) and
+[Qwen4](MANUAL.md#qwen4-qwen4exp-text-exports) for the scope of each route.
+
 > **Version `1.25.0`.** The command line, the HTTP API, the record formats and
 > the model files that load stay compatible across 1.x
 > ([versioning policy](docs/versioning.md)). This page is the short version;
