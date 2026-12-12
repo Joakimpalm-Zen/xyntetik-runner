@@ -1335,13 +1335,13 @@
         "cpu": null,
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.24.0",
+          "runner_version": "1.25.0",
           "date": "2026-12-12",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+          "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
           "caps": {
-            "version": "1.24.0",
+            "version": "1.25.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -1352,25 +1352,26 @@
           "ran": "runner -m Qwen3.8-27B-GSQ-RCO-IQ3_S-recovered.gguf --mtp-file Qwen3.8-27B-MTP-Q8_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen3.8-27b-mtp-q8_0.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "a57e54332685f76885428f5e97824912eab05b61e128f317436d119642c76c2f",
+            "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
             "compiler": "13.3.0",
-            "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "candidate": "not published",
+              "tag": "v1.25.0",
               "runner_os": "ubuntu-24.04",
-              "image": "ubuntu24 20261129.29.1",
-              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
               "libc": "glibc 2.39",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-              "arch_flags": "-march=x86-64-v3"
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": false,
-            "provenance": "release-recipe build"
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.0"
           }
         },
         "metal": {
@@ -1388,7 +1389,7 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.24.0",
+        "runner_version": "1.25.0",
         "date": "2026-12-12"
       },
       "transitions": [
@@ -2842,13 +2843,13 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.24.0",
+          "runner_version": "1.25.0",
           "date": "2026-12-12",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+          "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
           "caps": {
-            "version": "1.24.0",
+            "version": "1.25.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -2859,25 +2860,26 @@
           "ran": "runner -m Qwen_Qwen3-4B-Q4_K_M.gguf --lora Qwen3-4B-ToolUse-LoRA.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen3-4b-runner-tooluse-lora.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "a57e54332685f76885428f5e97824912eab05b61e128f317436d119642c76c2f",
+            "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
             "compiler": "13.3.0",
-            "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "candidate": "not published",
+              "tag": "v1.25.0",
               "runner_os": "ubuntu-24.04",
-              "image": "ubuntu24 20261129.29.1",
-              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
               "libc": "glibc 2.39",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-              "arch_flags": "-march=x86-64-v3"
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": false,
-            "provenance": "release-recipe build"
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.0"
           }
         },
         "cuda": {
@@ -2940,7 +2942,7 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.24.0",
+        "runner_version": "1.25.0",
         "date": "2026-12-12"
       },
       "transitions": [
@@ -3037,13 +3039,13 @@
         "cpu": null,
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.24.0",
+          "runner_version": "1.25.0",
           "date": "2026-12-12",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+          "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
           "caps": {
-            "version": "1.24.0",
+            "version": "1.25.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -3054,25 +3056,26 @@
           "ran": "runner -m Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "a57e54332685f76885428f5e97824912eab05b61e128f317436d119642c76c2f",
+            "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
             "compiler": "13.3.0",
-            "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "candidate": "not published",
+              "tag": "v1.25.0",
               "runner_os": "ubuntu-24.04",
-              "image": "ubuntu24 20261129.29.1",
-              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
               "libc": "glibc 2.39",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-              "arch_flags": "-march=x86-64-v3"
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": false,
-            "provenance": "release-recipe build"
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.0"
           }
         },
         "metal": {
@@ -3090,7 +3093,7 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.24.0",
+        "runner_version": "1.25.0",
         "date": "2026-12-12"
       },
       "transitions": [
@@ -3166,13 +3169,13 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.24.0",
+          "runner_version": "1.25.0",
           "date": "2026-12-12",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+          "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
           "caps": {
-            "version": "1.24.0",
+            "version": "1.25.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -3183,25 +3186,26 @@
           "ran": "runner -m Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf --mtp-file Qwen3.8-Flash-Next-MTP-Q8_0.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen3.8-flash-next-mtp-q8_0.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "a57e54332685f76885428f5e97824912eab05b61e128f317436d119642c76c2f",
+            "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
             "compiler": "13.3.0",
-            "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "candidate": "not published",
+              "tag": "v1.25.0",
               "runner_os": "ubuntu-24.04",
-              "image": "ubuntu24 20261129.29.1",
-              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
               "libc": "glibc 2.39",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-              "arch_flags": "-march=x86-64-v3"
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": false,
-            "provenance": "release-recipe build"
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.0"
           }
         },
         "cuda": {
@@ -3224,7 +3228,7 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.24.0",
+        "runner_version": "1.25.0",
         "date": "2026-12-12"
       },
       "transitions": [
@@ -3822,13 +3826,13 @@
         },
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.24.0",
+          "runner_version": "1.25.0",
           "date": "2026-12-12",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+          "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
           "caps": {
-            "version": "1.24.0",
+            "version": "1.25.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -3839,36 +3843,37 @@
           "ran": "runner -m SmolLM2-135M-Instruct-Q8_0.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/smollm2-135m-instruct-q8_0.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "a57e54332685f76885428f5e97824912eab05b61e128f317436d119642c76c2f",
+            "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
             "compiler": "13.3.0",
-            "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "candidate": "not published",
+              "tag": "v1.25.0",
               "runner_os": "ubuntu-24.04",
-              "image": "ubuntu24 20261129.29.1",
-              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
               "libc": "glibc 2.39",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-              "arch_flags": "-march=x86-64-v3"
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": false,
-            "provenance": "release-recipe build"
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.0"
           }
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.24.0",
+          "runner_version": "1.25.0",
           "date": "2026-12-12",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+          "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
           "caps": {
-            "version": "1.24.0",
+            "version": "1.25.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -3879,25 +3884,26 @@
           "ran": "runner -m SmolLM2-135M-Instruct-Q8_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/smollm2-135m-instruct-q8_0.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "a57e54332685f76885428f5e97824912eab05b61e128f317436d119642c76c2f",
+            "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
             "compiler": "13.3.0",
-            "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "candidate": "not published",
+              "tag": "v1.25.0",
               "runner_os": "ubuntu-24.04",
-              "image": "ubuntu24 20261129.29.1",
-              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
               "libc": "glibc 2.39",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-              "arch_flags": "-march=x86-64-v3"
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": false,
-            "provenance": "release-recipe build"
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.0"
           }
         }
       },
@@ -3924,7 +3930,7 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.24.0",
+        "runner_version": "1.25.0",
         "date": "2026-12-12"
       }
     },
@@ -10978,13 +10984,13 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.24.0",
+          "runner_version": "1.25.0",
           "date": "2026-12-12",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+          "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
           "caps": {
-            "version": "1.24.0",
+            "version": "1.25.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -10995,36 +11001,37 @@
           "ran": "runner -m Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf --serve -c 1024 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "a57e54332685f76885428f5e97824912eab05b61e128f317436d119642c76c2f",
+            "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
             "compiler": "13.3.0",
-            "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "candidate": "not published",
+              "tag": "v1.25.0",
               "runner_os": "ubuntu-24.04",
-              "image": "ubuntu24 20261129.29.1",
-              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
               "libc": "glibc 2.39",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-              "arch_flags": "-march=x86-64-v3"
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": false,
-            "provenance": "release-recipe build"
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.0"
           }
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.24.0",
+          "runner_version": "1.25.0",
           "date": "2026-12-12",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+          "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
           "caps": {
-            "version": "1.24.0",
+            "version": "1.25.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -11035,25 +11042,26 @@
           "ran": "env RUNNER_INKLING2_CUDA=1 runner -m Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "a57e54332685f76885428f5e97824912eab05b61e128f317436d119642c76c2f",
+            "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
             "compiler": "13.3.0",
-            "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "candidate": "not published",
+              "tag": "v1.25.0",
               "runner_os": "ubuntu-24.04",
-              "image": "ubuntu24 20261129.29.1",
-              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
               "libc": "glibc 2.39",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-              "arch_flags": "-march=x86-64-v3"
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": false,
-            "provenance": "release-recipe build"
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.0"
           }
         },
         "metal": {
@@ -11071,7 +11079,7 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.24.0",
+        "runner_version": "1.25.0",
         "date": "2026-12-12"
       },
       "transitions": [
@@ -11139,13 +11147,13 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.24.0",
+          "runner_version": "1.25.0",
           "date": "2026-12-12",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+          "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
           "caps": {
-            "version": "1.24.0",
+            "version": "1.25.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -11156,36 +11164,37 @@
           "ran": "runner -m Inkling-2-Mini-selective-q6_k-expiq3_xxs-mix.gguf --serve -c 1024 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "a57e54332685f76885428f5e97824912eab05b61e128f317436d119642c76c2f",
+            "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
             "compiler": "13.3.0",
-            "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "candidate": "not published",
+              "tag": "v1.25.0",
               "runner_os": "ubuntu-24.04",
-              "image": "ubuntu24 20261129.29.1",
-              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
               "libc": "glibc 2.39",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-              "arch_flags": "-march=x86-64-v3"
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": false,
-            "provenance": "release-recipe build"
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.0"
           }
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.24.0",
+          "runner_version": "1.25.0",
           "date": "2026-12-12",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+          "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
           "caps": {
-            "version": "1.24.0",
+            "version": "1.25.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -11196,25 +11205,26 @@
           "ran": "env RUNNER_INKLING2_CUDA=1 runner -m Inkling-2-Mini-selective-q6_k-expiq3_xxs-mix.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "a57e54332685f76885428f5e97824912eab05b61e128f317436d119642c76c2f",
+            "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
             "compiler": "13.3.0",
-            "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "candidate": "not published",
+              "tag": "v1.25.0",
               "runner_os": "ubuntu-24.04",
-              "image": "ubuntu24 20261129.29.1",
-              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
               "libc": "glibc 2.39",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-              "arch_flags": "-march=x86-64-v3"
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": false,
-            "provenance": "release-recipe build"
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.0"
           }
         },
         "metal": {
@@ -11232,7 +11242,7 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.24.0",
+        "runner_version": "1.25.0",
         "date": "2026-12-12"
       },
       "transitions": [
@@ -11448,13 +11458,13 @@
       "backends": {
         "cpu": {
           "kind": "gate",
-          "runner_version": "1.24.0",
+          "runner_version": "1.25.0",
           "date": "2026-12-12",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+          "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
           "caps": {
-            "version": "1.24.0",
+            "version": "1.25.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -11465,36 +11475,37 @@
           "ran": "runner -m Olmo-3-7B-Think-Q8_0.gguf --serve -c 4096 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=3072 stream=false",
           "evidence": "tests/compatibility/tier-smoke/olmo-3-7b-think-q8_0.linux-x86_64-cuda.cpu.txt",
           "build": {
-            "binary_sha256": "a57e54332685f76885428f5e97824912eab05b61e128f317436d119642c76c2f",
+            "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
             "compiler": "13.3.0",
-            "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "candidate": "not published",
+              "tag": "v1.25.0",
               "runner_os": "ubuntu-24.04",
-              "image": "ubuntu24 20261129.29.1",
-              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
               "libc": "glibc 2.39",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-              "arch_flags": "-march=x86-64-v3"
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": false,
-            "provenance": "release-recipe build"
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.0"
           }
         },
         "cuda": {
           "kind": "gate",
-          "runner_version": "1.24.0",
+          "runner_version": "1.25.0",
           "date": "2026-12-12",
           "device_class": "linux-x86_64-cuda",
           "result": "pass",
-          "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+          "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
           "caps": {
-            "version": "1.24.0",
+            "version": "1.25.0",
             "os": "linux",
             "arch": "x86_64",
             "cpu_cores": 24,
@@ -11505,25 +11516,26 @@
           "ran": "runner -m Olmo-3-7B-Think-Q8_0.gguf --serve -c 4096 -b 64; POST /v1/chat/completions temperature=0 max_tokens=3072 stream=false",
           "evidence": "tests/compatibility/tier-smoke/olmo-3-7b-think-q8_0.linux-x86_64-cuda.cuda.txt",
           "build": {
-            "binary_sha256": "a57e54332685f76885428f5e97824912eab05b61e128f317436d119642c76c2f",
+            "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
             "compiler": "13.3.0",
-            "commit": "8b99f400dec895ef893b7b93b51c79d5ff71192c",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
             "dirty": false,
             "os": "linux",
             "arch": "x86_64",
             "math": "libc",
             "build_info": {
-              "candidate": "not published",
+              "tag": "v1.25.0",
               "runner_os": "ubuntu-24.04",
-              "image": "ubuntu24 20261129.29.1",
-              "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
               "libc": "glibc 2.39",
-              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-              "arch_flags": "-march=x86-64-v3"
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
             },
             "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
-            "release_asset": false,
-            "provenance": "release-recipe build"
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.0"
           }
         },
         "metal": {
@@ -11541,7 +11553,7 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.24.0",
+        "runner_version": "1.25.0",
         "date": "2026-12-12"
       },
       "measurements": [
@@ -11561,6 +11573,660 @@
           "effective": "2026-12-09",
           "reason": "Owner decision 2026-12-08: in the Tier 1 roster for the next release. The pass that admits it: the linux-x86_64-cuda CPU and CUDA tier-smoke cells recorded at 1.24.0 on 2026-12-09.",
           "last_validated_release": null
+        }
+      ]
+    },
+    {
+      "id": "qwen4-35b-a3b-ud-iq2_s",
+      "model": "Qwen4-35B-A3B",
+      "family": "Qwen4",
+      "tier": "tier2",
+      "claim": "Reads 0.1286 mean KLD on raw text, 0.1238 on chat, and 0.0545 at 32K depth against Qwen's float32 reference (outside the 0.05 bar). Unsloth's dynamic UD-IQ2_S of Qwen4-35B-A3B (2 parts, IQ4_NL n-gram table), text path: fits 40/40 layers on 16 GB CUDA at 33,215 tokens (resident QSA) and 1M context (paged QSA).",
+      "architecture": "qwen4exp",
+      "upstream": {
+        "checkpoint": "Qwen/Qwen4-35B-A3B",
+        "revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"
+      },
+      "licence": {
+        "id": "apache-2.0",
+        "from": "Qwen/Qwen4-35B-A3B"
+      },
+      "files": [
+        {
+          "name": "Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
+          "path": "UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
+          "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+          "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+          "sha256": "b3564a9210e118b22a3062d741ab28a8e1038f6a94ae9b8e0ae3217cb368f8c4",
+          "bytes": 14020075616
+        },
+        {
+          "name": "Qwen4-35B-A3B-UD-IQ2_S-00002-of-00002.gguf",
+          "path": "UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00002-of-00002.gguf",
+          "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+          "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+          "bytes": 11520258240
+        }
+      ],
+      "quantization": "UD-IQ2_S (2 parts, IQ4_NL n-gram table)",
+      "published": false,
+      "envelope": {
+        "features": [
+          "text",
+          "reasoning",
+          "tools:qwen4"
+        ],
+        "fp32_reference": "measured",
+        "anchor": "Family: Qwen/Qwen4-35B-A3B@e45bb952 lossless BF16 GGUF against the publisher's float32 reference (Transformers 5.27.0): 9.3e-12 mean KLD on gold raw (1,999 rows, 100% top-1) and 3.7e-12 on gold chat (1,881 rows, 100% top-1) on CUDA; 5.2e-11 / 6.6e-11 on 33K depth; tokenizer 0/14,219, chat template 0/465. This file (40/40 CUDA, f16 KV, Runner 1.25.0): gold raw 0.1286 KLD (94.05% margin>=0.5 top-1), gold chat 0.1238 (92.74%), 32K depth 0.0545 (97.16%).",
+        "context": 33215,
+        "limitations": "Outside the fidelity bar against Qwen's float32 reference (0.1286 raw / 0.1238 chat / 0.0545 depth against a bar of 0.05; margin>=0.5 top-1 92.7-94.1% on gold vs 97%). Text path only; default context cap is 33,215 tokens (1M paged QSA requires RUNNER_QWEN4_CTX_CAP=1048576).",
+        "evidence": [
+          "MANUAL.md#support-matrix",
+          "CHANGELOG.md",
+          "tests/compatibility/coverage.json"
+        ],
+        "missing": "A Metal backend; fidelity within the 0.05 house bar (requires higher-precision quantization)."
+      },
+      "smoke": {
+        "device_class": "linux-x86_64-cuda",
+        "backend": "cuda"
+      },
+      "backends": {
+        "cpu": {
+          "kind": "gate",
+          "runner_version": "1.25.0",
+          "date": "2026-12-12",
+          "device_class": "linux-x86_64-cuda",
+          "result": "pass",
+          "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+          "caps": {
+            "version": "1.25.0",
+            "os": "linux",
+            "arch": "x86_64",
+            "cpu_cores": 24,
+            "gpu_backend": "cuda",
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
+          },
+          "output_sha256": "7541daa7f1e31109568317060621b402fd9cec304d24e00cf2b194a24a25ec81",
+          "ran": "runner -m Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-iq2_s.linux-x86_64-cuda.cpu.txt",
+          "build": {
+            "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
+            "compiler": "13.3.0",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+            "dirty": false,
+            "os": "linux",
+            "arch": "x86_64",
+            "math": "libc",
+            "build_info": {
+              "tag": "v1.25.0",
+              "runner_os": "ubuntu-24.04",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+            },
+            "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.0"
+          }
+        },
+        "cuda": {
+          "kind": "gate",
+          "runner_version": "1.25.0",
+          "date": "2026-12-12",
+          "device_class": "linux-x86_64-cuda",
+          "result": "pass",
+          "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+          "caps": {
+            "version": "1.25.0",
+            "os": "linux",
+            "arch": "x86_64",
+            "cpu_cores": 24,
+            "gpu_backend": "cuda",
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
+          },
+          "output_sha256": "70d0f6f607240cd83d9d9037d1a94c1700d993ecd1ca8c06006ed8c5f3695426",
+          "ran": "runner -m Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-iq2_s.linux-x86_64-cuda.cuda.txt",
+          "build": {
+            "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
+            "compiler": "13.3.0",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+            "dirty": false,
+            "os": "linux",
+            "arch": "x86_64",
+            "math": "libc",
+            "build_info": {
+              "tag": "v1.25.0",
+              "runner_os": "ubuntu-24.04",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+            },
+            "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.0"
+          }
+        },
+        "metal": {
+          "kind": "limit",
+          "reason": "qwen4exp's hyper-connections, n-gram PLE block and QSA have no Metal path; Metal refuses it and the file runs on the CPU.",
+          "matrix": "MANUAL.md#support-matrix"
+        }
+      },
+      "lora": {
+        "training": {
+          "supported": false,
+          "reason": "hyper-connections (qwen4exp)"
+        },
+        "adapter_serving": {
+          "supported": true,
+          "reason": null
+        },
+        "runner_version": "1.25.0",
+        "date": "2026-12-12"
+      },
+      "transitions": [
+        {
+          "tier": "tier2",
+          "effective": "2026-12-12",
+          "reason": "Added as Tier 2 with Runner 1.25.0 CPU and CUDA validation pins and measured float32 KLD disclosure (outside the 0.05 house bar).",
+          "last_validated_release": "1.25.0"
+        }
+      ]
+    },
+    {
+      "id": "qwen4-35b-a3b-gsq-rco-q2_k_xl",
+      "model": "Qwen4-35B-A3B",
+      "family": "Qwen4",
+      "tier": "tier2",
+      "claim": "Reads 0.1636 mean KLD on raw text, 0.1456 on chat, and 0.0642 at 32K depth against Qwen's float32 reference (outside the 0.05 bar). ISTA-DASLab's GSQ-RCO-Q2_K_XL of Qwen4-35B-A3B (2 parts, 40.96 GB BF16 n-gram table in host RAM), text path: fits 40/40 layers on 16 GB CUDA beside 48-64 GB host RAM.",
+      "architecture": "qwen4exp",
+      "upstream": {
+        "checkpoint": "Qwen/Qwen4-35B-A3B",
+        "revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"
+      },
+      "licence": {
+        "id": "apache-2.0",
+        "from": "Qwen/Qwen4-35B-A3B"
+      },
+      "files": [
+        {
+          "name": "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf",
+          "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+          "revision": "5ad37d0645bfce69cab202c1077fad1243e25bed",
+          "sha256": "a8b4b6a39d44fb17547b1fecf2882d59cd9b49de3c2c67ac666c2cbccfc28de8",
+          "bytes": 14462927136
+        },
+        {
+          "name": "Qwen4-35B-A3B-ngram-BF16.gguf",
+          "path": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+          "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+          "revision": "5ad37d0645bfce69cab202c1077fad1243e25bed",
+          "sha256": "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49",
+          "bytes": 40960917696
+        }
+      ],
+      "quantization": "GSQ-RCO-Q2_K_XL (2 parts, BF16 n-gram table)",
+      "published": false,
+      "envelope": {
+        "features": [
+          "text",
+          "reasoning",
+          "tools:qwen4"
+        ],
+        "fp32_reference": "measured",
+        "anchor": "Family: Qwen/Qwen4-35B-A3B@e45bb952 lossless BF16 GGUF against the publisher's float32 reference (Transformers 5.27.0): 9.3e-12 mean KLD on gold raw and 3.7e-12 on gold chat on CUDA; tokenizer 0/14,219, chat template 0/465. This file (40/40 CUDA, f16 KV): gold raw 0.1636 KLD (91.81% margin>=0.5 top-1), gold chat 0.1456 (92.87%), 32K depth 0.0642 (96.79%).",
+        "context": 33215,
+        "limitations": "Outside the fidelity bar against Qwen's float32 reference (0.1636 raw / 0.1456 chat / 0.0642 depth against 0.05). Its 40.96 GB BF16 n-gram table stays in host RAM (32.6 GiB hot set at 33K f16, 38.8 GiB at 1M fp4), requiring 48-64 GB system RAM beside a 16 GB GPU. Text path only.",
+        "evidence": [
+          "MANUAL.md#support-matrix",
+          "CHANGELOG.md",
+          "tests/compatibility/coverage.json"
+        ],
+        "missing": "A Metal backend; fidelity within the 0.05 house bar."
+      },
+      "smoke": {
+        "device_class": "linux-x86_64-cuda",
+        "backend": "cuda"
+      },
+      "backends": {
+        "cpu": {
+          "kind": "gate",
+          "runner_version": "1.25.0",
+          "date": "2026-12-12",
+          "device_class": "linux-x86_64-cuda",
+          "result": "pass",
+          "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+          "caps": {
+            "version": "1.25.0",
+            "os": "linux",
+            "arch": "x86_64",
+            "cpu_cores": 24,
+            "gpu_backend": "cuda",
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
+          },
+          "output_sha256": "75c49fb50a052cc6d2442ce156908c871b22a8dab8100e69072c1bb3e9f49e9b",
+          "ran": "runner -m Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-gsq-rco-q2_k_xl.linux-x86_64-cuda.cpu.txt",
+          "build": {
+            "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
+            "compiler": "13.3.0",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+            "dirty": false,
+            "os": "linux",
+            "arch": "x86_64",
+            "math": "libc",
+            "build_info": {
+              "tag": "v1.25.0",
+              "runner_os": "ubuntu-24.04",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+            },
+            "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.0"
+          }
+        },
+        "cuda": {
+          "kind": "gate",
+          "runner_version": "1.25.0",
+          "date": "2026-12-12",
+          "device_class": "linux-x86_64-cuda",
+          "result": "pass",
+          "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+          "caps": {
+            "version": "1.25.0",
+            "os": "linux",
+            "arch": "x86_64",
+            "cpu_cores": 24,
+            "gpu_backend": "cuda",
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
+          },
+          "output_sha256": "75c49fb50a052cc6d2442ce156908c871b22a8dab8100e69072c1bb3e9f49e9b",
+          "ran": "runner -m Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-gsq-rco-q2_k_xl.linux-x86_64-cuda.cuda.txt",
+          "build": {
+            "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
+            "compiler": "13.3.0",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+            "dirty": false,
+            "os": "linux",
+            "arch": "x86_64",
+            "math": "libc",
+            "build_info": {
+              "tag": "v1.25.0",
+              "runner_os": "ubuntu-24.04",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+            },
+            "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.0"
+          }
+        },
+        "metal": {
+          "kind": "limit",
+          "reason": "qwen4exp's hyper-connections, n-gram PLE block and QSA have no Metal path; Metal refuses it and the file runs on the CPU.",
+          "matrix": "MANUAL.md#support-matrix"
+        }
+      },
+      "lora": {
+        "training": {
+          "supported": false,
+          "reason": "hyper-connections (qwen4exp)"
+        },
+        "adapter_serving": {
+          "supported": true,
+          "reason": null
+        },
+        "runner_version": "1.25.0",
+        "date": "2026-12-12"
+      },
+      "transitions": [
+        {
+          "tier": "tier2",
+          "effective": "2026-12-12",
+          "reason": "Added as Tier 2 with Runner 1.25.0 CPU and CUDA validation pins and measured float32 KLD disclosure (outside the 0.05 house bar).",
+          "last_validated_release": "1.25.0"
+        }
+      ]
+    },
+    {
+      "id": "qwen4-35b-a3b-q2_k-bartowski",
+      "model": "Qwen4-35B-A3B",
+      "family": "Qwen4",
+      "tier": "tier2",
+      "claim": "Reads 0.2292 mean KLD on raw text, 0.2330 on chat, and 0.0870 at 32K depth against Qwen's float32 reference (outside the 0.05 bar). Bartowski's single-file Q2_K of Qwen4-35B-A3B (Q4_0 n-gram table), text path: fits 40/40 layers on 16 GB CUDA at 33,215 tokens and 1M paged context.",
+      "architecture": "qwen4exp",
+      "upstream": {
+        "checkpoint": "Qwen/Qwen4-35B-A3B",
+        "revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"
+      },
+      "licence": {
+        "id": "apache-2.0",
+        "from": "Qwen/Qwen4-35B-A3B"
+      },
+      "files": [
+        {
+          "name": "Qwen4-35B-A3B-Q2_K.gguf",
+          "repo": "bartowski/Qwen4-35B-A3B-GGUF",
+          "revision": "beca70cfdea28322e3ed11e224848936fb0ccfc6",
+          "sha256": "0a98f11243e76e070c462fd51d9abec300c39e03c13f0cb3010ae990b6d35bb9",
+          "bytes": 26324848928
+        }
+      ],
+      "quantization": "Q2_K (single file, Q4_0 n-gram table)",
+      "published": false,
+      "envelope": {
+        "features": [
+          "text",
+          "reasoning",
+          "tools:qwen4"
+        ],
+        "fp32_reference": "measured",
+        "anchor": "Family: Qwen/Qwen4-35B-A3B@e45bb952 lossless BF16 GGUF against the publisher's float32 reference (Transformers 5.27.0): 9.3e-12 mean KLD on gold raw and 3.7e-12 on gold chat on CUDA; tokenizer 0/14,219, chat template 0/465. This file (40/40 CUDA, f16 KV): gold raw 0.2292 KLD (89.45% margin>=0.5 top-1), gold chat 0.2330 (90.21%), 32K depth 0.0870 (95.87%).",
+        "context": 33215,
+        "limitations": "Outside the fidelity bar against Qwen's float32 reference (0.2292 raw / 0.2330 chat / 0.0870 depth against 0.05; margin>=0.5 top-1 89.5-90.2% on gold vs 97%). Text path only; default context cap is 33,215 tokens.",
+        "evidence": [
+          "MANUAL.md#support-matrix",
+          "CHANGELOG.md",
+          "tests/compatibility/coverage.json"
+        ],
+        "missing": "A Metal backend; fidelity within the 0.05 house bar."
+      },
+      "smoke": {
+        "device_class": "linux-x86_64-cuda",
+        "backend": "cuda"
+      },
+      "backends": {
+        "cpu": {
+          "kind": "gate",
+          "runner_version": "1.25.0",
+          "date": "2026-12-12",
+          "device_class": "linux-x86_64-cuda",
+          "result": "pass",
+          "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+          "caps": {
+            "version": "1.25.0",
+            "os": "linux",
+            "arch": "x86_64",
+            "cpu_cores": 24,
+            "gpu_backend": "cuda",
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
+          },
+          "output_sha256": "89e097d2a9cb27e938357eb2ceea5507d624adea07da4143d4321b0c15979207",
+          "ran": "runner -m Qwen4-35B-A3B-Q2_K.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.linux-x86_64-cuda.cpu.txt",
+          "build": {
+            "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
+            "compiler": "13.3.0",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+            "dirty": false,
+            "os": "linux",
+            "arch": "x86_64",
+            "math": "libc",
+            "build_info": {
+              "tag": "v1.25.0",
+              "runner_os": "ubuntu-24.04",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+            },
+            "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.0"
+          }
+        },
+        "cuda": {
+          "kind": "gate",
+          "runner_version": "1.25.0",
+          "date": "2026-12-12",
+          "device_class": "linux-x86_64-cuda",
+          "result": "pass",
+          "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+          "caps": {
+            "version": "1.25.0",
+            "os": "linux",
+            "arch": "x86_64",
+            "cpu_cores": 24,
+            "gpu_backend": "cuda",
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
+          },
+          "output_sha256": "6e14354eb14ab927044eff4614739c7e9927987fe5076b88c1425d504078b21d",
+          "ran": "runner -m Qwen4-35B-A3B-Q2_K.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.linux-x86_64-cuda.cuda.txt",
+          "build": {
+            "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
+            "compiler": "13.3.0",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+            "dirty": false,
+            "os": "linux",
+            "arch": "x86_64",
+            "math": "libc",
+            "build_info": {
+              "tag": "v1.25.0",
+              "runner_os": "ubuntu-24.04",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+            },
+            "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.0"
+          }
+        },
+        "metal": {
+          "kind": "limit",
+          "reason": "qwen4exp's hyper-connections, n-gram PLE block and QSA have no Metal path; Metal refuses it and the file runs on the CPU.",
+          "matrix": "MANUAL.md#support-matrix"
+        }
+      },
+      "lora": {
+        "training": {
+          "supported": false,
+          "reason": "hyper-connections (qwen4exp)"
+        },
+        "adapter_serving": {
+          "supported": true,
+          "reason": null
+        },
+        "runner_version": "1.25.0",
+        "date": "2026-12-12"
+      },
+      "transitions": [
+        {
+          "tier": "tier2",
+          "effective": "2026-12-12",
+          "reason": "Added as Tier 2 with Runner 1.25.0 CPU and CUDA validation pins and measured float32 KLD disclosure (outside the 0.05 house bar).",
+          "last_validated_release": "1.25.0"
+        }
+      ]
+    },
+    {
+      "id": "qwen4-35b-a3b-ud-q8_k_xl",
+      "model": "Qwen4-35B-A3B",
+      "family": "Qwen4",
+      "tier": "tier2",
+      "claim": "Unsloth's dynamic UD-Q8_K_XL of Qwen4-35B-A3B (2 parts, 62.29 GB), text path: passes the fidelity bar against Qwen's float32 reference on all three suites (gold raw 0.0212 KLD / 98.99% margin>=0.5 top-1, gold chat 0.0128 / 99.33%, 32K depth 0.0080 / 99.76%). Runs on CPU and hybrid CUDA (15/40 layers on 16 GB CUDA at 33,215 tokens).",
+      "architecture": "qwen4exp",
+      "upstream": {
+        "checkpoint": "Qwen/Qwen4-35B-A3B",
+        "revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"
+      },
+      "licence": {
+        "id": "apache-2.0",
+        "from": "Qwen/Qwen4-35B-A3B"
+      },
+      "files": [
+        {
+          "name": "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+          "path": "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+          "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+          "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+          "sha256": "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8",
+          "bytes": 40530169952
+        },
+        {
+          "name": "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf",
+          "path": "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf",
+          "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+          "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+          "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+          "bytes": 21760487616
+        }
+      ],
+      "quantization": "UD-Q8_K_XL (2 parts)",
+      "published": false,
+      "envelope": {
+        "features": [
+          "text",
+          "reasoning",
+          "tools:qwen4"
+        ],
+        "fp32_reference": "measured",
+        "anchor": "Family: Qwen/Qwen4-35B-A3B@e45bb952 lossless BF16 GGUF against the publisher's float32 reference (Transformers 5.27.0): 9.3e-12 mean KLD on gold raw (1,999 rows, 100% top-1) and 3.7e-12 on gold chat (1,881 rows, 100% top-1) on CUDA; 5.2e-11 / 6.6e-11 on 33K depth; tokenizer 0/14,219, chat template 0/465. This file (Runner 1.25.0, --gpu auto, f16 KV): gold raw 0.0212 KLD (98.99% margin>=0.5 top-1), gold chat 0.0128 (99.33%), 32K depth 0.0080 (99.76%).",
+        "context": 33215,
+        "limitations": "Text path only; default context cap is 33,215 tokens. On a 16 GB CUDA card, auto-split offloads 15/40 layers to VRAM with remaining layers in host RAM.",
+        "evidence": [
+          "MANUAL.md#support-matrix",
+          "CHANGELOG.md",
+          "tests/compatibility/coverage.json"
+        ],
+        "missing": "A Metal backend."
+      },
+      "smoke": {
+        "device_class": "linux-x86_64-cuda",
+        "backend": "cuda"
+      },
+      "backends": {
+        "cpu": {
+          "kind": "gate",
+          "runner_version": "1.25.0",
+          "date": "2026-12-12",
+          "device_class": "linux-x86_64-cuda",
+          "result": "pass",
+          "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+          "caps": {
+            "version": "1.25.0",
+            "os": "linux",
+            "arch": "x86_64",
+            "cpu_cores": 24,
+            "gpu_backend": "cuda",
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
+          },
+          "output_sha256": "5b3c0a149e68d310c07b2616f83745013be87fcc0812486d985cd4413c63276d",
+          "ran": "runner -m Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-q8_k_xl.linux-x86_64-cuda.cpu.txt",
+          "build": {
+            "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
+            "compiler": "13.3.0",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+            "dirty": false,
+            "os": "linux",
+            "arch": "x86_64",
+            "math": "libc",
+            "build_info": {
+              "tag": "v1.25.0",
+              "runner_os": "ubuntu-24.04",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+            },
+            "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.0"
+          }
+        },
+        "cuda": {
+          "kind": "gate",
+          "runner_version": "1.25.0",
+          "date": "2026-12-12",
+          "device_class": "linux-x86_64-cuda",
+          "result": "pass",
+          "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+          "caps": {
+            "version": "1.25.0",
+            "os": "linux",
+            "arch": "x86_64",
+            "cpu_cores": 24,
+            "gpu_backend": "cuda",
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
+          },
+          "output_sha256": "5b3c0a149e68d310c07b2616f83745013be87fcc0812486d985cd4413c63276d",
+          "ran": "runner -m Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-q8_k_xl.linux-x86_64-cuda.cuda.txt",
+          "build": {
+            "binary_sha256": "46d5f9f14065ceb018fc2a6e4c56a5dc9c6c8db7cab3861d3e4f6f05c73987bf",
+            "compiler": "13.3.0",
+            "commit": "1e784770ff35f25830985727efa4ffa3b67f6101",
+            "dirty": false,
+            "os": "linux",
+            "arch": "x86_64",
+            "math": "libc",
+            "build_info": {
+              "tag": "v1.25.0",
+              "runner_os": "ubuntu-24.04",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+            },
+            "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.0"
+          }
+        },
+        "metal": {
+          "kind": "limit",
+          "reason": "qwen4exp's hyper-connections, n-gram PLE block and QSA have no Metal path; Metal refuses it and the file runs on the CPU.",
+          "matrix": "MANUAL.md#support-matrix"
+        }
+      },
+      "lora": {
+        "training": {
+          "supported": false,
+          "reason": "hyper-connections (qwen4exp)"
+        },
+        "adapter_serving": {
+          "supported": true,
+          "reason": null
+        },
+        "runner_version": "1.25.0",
+        "date": "2026-12-12"
+      },
+      "transitions": [
+        {
+          "tier": "tier2",
+          "effective": "2026-12-12",
+          "reason": "Added as Tier 2 with Runner 1.25.0 CPU and CUDA validation pins: passes the float32 fidelity bar on all three suites (0.0212 raw / 0.0128 chat / 0.0080 depth).",
+          "last_validated_release": "1.25.0"
         }
       ]
     }

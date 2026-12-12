@@ -368,19 +368,30 @@ def test_check_hub_reports_an_unreachable_hub_as_a_failure():
 
 
 def test_the_records_in_a_folder_are_the_hubs():
-    """Read from the Hub's tree on 2026-11-06 at each row's pinned revision.
+    """Read from the Hub's tree at each row's pinned revision.
     The sha256 cannot stand in for this: the Hub holds the IQ3_S row's second
     part byte for byte under four folders."""
     want = {
         "qwen3-4b-runner-tooluse-merged-q8_0": "merged",
         "qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head": "trunk-with-head",
         "qwen3.8-flash-next-gsq-rco-iq3_s": "IQ3_S",
+        "qwen4-35b-a3b-ud-iq2_s": "UD-IQ2_S",
+        "qwen4-35b-a3b-ud-q8_k_xl": "UD-Q8_K_XL",
+    }
+    want_per_file = {
+        "qwen4-35b-a3b-gsq-rco-q2_k_xl": {
+            "Qwen4-35B-A3B-ngram-BF16.gguf": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+        },
     }
     rows = {r["id"]: r for r in json.loads(ROSTER.read_text(encoding="utf-8"))["rows"]}
     for row_id, folder in want.items():
         for f in rows[row_id]["files"]:
             assert f["path"] == f"{folder}/{f['name']}"
-    others = [r["id"] for r in rows.values() if r["id"] not in want
+    for row_id, file_paths in want_per_file.items():
+        got = {f["name"]: f["path"] for f in rows[row_id]["files"] if "path" in f}
+        assert got == file_paths
+    known = set(want) | set(want_per_file)
+    others = [r["id"] for r in rows.values() if r["id"] not in known
               and any("path" in f for f in r.get("files") or [])]
     assert others == []
 
