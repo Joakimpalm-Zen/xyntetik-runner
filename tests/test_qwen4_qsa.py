@@ -26,6 +26,7 @@ The model's arithmetic against the publisher's is the fixture-scale anchor's (th
 import json
 import math
 import os
+import platform
 import pathlib
 import struct
 import subprocess
@@ -375,10 +376,14 @@ def test_wide_route_needs_the_chunked_host_score(runner_bin, sparse):
     assert rc != 0 and "RUNNER_SCORE_ROWS" in err
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="requires Metal")
-def test_metal_qwen4_projections_keep_sparse_score_and_draft(runner_bin, tmp_path):
+@pytest.mark.skipif(
+    sys.platform != "darwin" or int(platform.mac_ver()[0].split(".")[0] or 0) < 15,
+    reason="the Qwen4 Metal library requires macOS 15 or later",
+)
+@pytest.mark.parametrize("kv", ["f16", "f32"])
+def test_metal_qwen4_projections_keep_sparse_score_and_draft(runner_bin, tmp_path, kv):
     model = make(tmp_path / "metal-qwen4.gguf", QWEN4EXP_TEST_MTP="1")
-    args = ("--score", "-p", TEXT[:46], "-c", "128", "-b", "8", "-t", "2")
+    args = ("--score", "-p", TEXT[:46], "-c", "128", "-b", "8", "-t", "2", "--kv", kv)
     rc, cpu, err = run(runner_bin, model, *args, "--gpu", "off")
     assert rc == 0, err
     metal_env = dict(RUNNER_QWEN4_METAL=1, RUNNER_DEBUG_ROUTE=1)
@@ -389,13 +394,14 @@ def test_metal_qwen4_projections_keep_sparse_score_and_draft(runner_bin, tmp_pat
     prefix = "score: route "
     route = json.loads(next(line[len(prefix):] for line in err.splitlines() if line.startswith(prefix)))
     assert route["backend"] == "metal" and route["kernels"]["metal_projections"] > len(g["tokens"])
+    assert route["kv"] == kv
     assert route["kernels"]["metal_qwen4_attention"] > 0
     assert route["kernels"]["metal_qwen4_deltanet"] > 0
     assert g["logprobs"] == pytest.approx(c["logprobs"], abs=1e-4, rel=0)
-    args = ("-p", TEXT[:46], "-n", "12", "--temp", "0", "-c", "128", "-b", "8", "-t", "2")
+    args = ("-p", TEXT[:46], "-n", "12", "--temp", "0", "-c", "128", "-b", "8", "-t", "2", "--kv", kv)
     rc, greedy, err = run(runner_bin, model, *args, **metal_env)
     assert rc == 0, err
-    rc, draft, err = run(runner_bin, model, *args, "--mtp", **metal_env)
+    rc, draft, err = run(runner_bin, model, *args, "--mtp", "--draft-k", "2", **metal_env)
     assert rc == 0 and draft == greedy, err
 
 

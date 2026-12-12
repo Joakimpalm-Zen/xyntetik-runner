@@ -26,6 +26,11 @@ void dequant_row(int type, const void *src, float *dst, int n) {
     abort();
 }
 
+void q8_quant_row(const float *src, void *dst, int n) {
+    (void)src; (void)dst; (void)n;
+    abort();
+}
+
 uint64_t gguf_mapped_size(const gguf_file *g) {
     (void)g;
     abort();

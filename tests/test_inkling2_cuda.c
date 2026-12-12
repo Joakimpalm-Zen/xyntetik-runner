@@ -1410,6 +1410,14 @@ int main(int argc, char **argv) {
     }
     char dev[160] = "";
     if (!gpu_available(dev, sizeof dev)) { printf("SKIP: no GPU device on this host (not a pass)\n"); return 77; }
+#ifdef RUNNER_GPU_METAL
+    if (__builtin_available(macOS 15.0, *)) {
+        // The strict Metal library is available.
+    } else {
+        printf("SKIP: the Inkling 2 Metal library requires macOS 15 or later\n");
+        return 0;
+    }
+#endif
     test_handle_api();   // R4.48.71: the handle's own surface, on either backend
 #ifdef RUNNER_GPU_METAL
     {

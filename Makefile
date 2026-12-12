@@ -4235,6 +4235,7 @@ test-metal:
 	$(MAKE) --no-print-directory test-metal-kv-q8
 	$(MAKE) --no-print-directory test-metal-qwen35 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-qwen35moe PYTHON="$(PYTHON)"
+	$(MAKE) --no-print-directory test-metal-qwen4 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-inkling2-metal PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-mamba2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-lfm2 PYTHON="$(PYTHON)"
@@ -4243,6 +4244,14 @@ test-metal:
 	@sh scripts/gate-summary.sh "$$GATE_FAILURES" test-metal
 test-metal: SHELL := $(GATE_SHELL)
 test-metal: export GATE_FAILURES := $(GATE_FAILURES_DIR)/gate-failures-test-metal
+
+.PHONY: test-metal-qwen4
+test-metal-qwen4: runner
+ifeq ($(GPU_BACKEND_DEF),-DRUNNER_GPU_METAL)
+	$(PYTHON) -m pytest -q tests/test_qwen4_qsa.py -k metal_qwen4
+else
+	@echo "qwen4 metal: SKIP (Metal-only backend)"
+endif
 
 # olmo2 (OLMo 2 / OLMo 3) on Metal (R4.50.4): post-norm-only blocks (no pre-norms,
 # residual stream fed directly to Q/K/V and SwiGLU), full-width QK-norm over

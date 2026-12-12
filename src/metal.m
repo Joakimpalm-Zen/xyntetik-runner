@@ -6831,11 +6831,23 @@ const float *gpu_qwen4_metal_dn(model_t *m, int layer, int first, int n, const f
     }
 }
 
+static bool qwen4_metal_host_expert(const model_t *m, const gguf_tensor *w) {
+    if (!m->moe_host) return false;
+    int layer = -1, suffix = 0;
+    if (sscanf(w->name, "blk.%d.%n", &layer, &suffix) != 1 || !suffix ||
+        layer < 0 || layer > m->n_layer || !m->moe_host[layer])
+        return false;
+    const char *name = w->name + suffix;
+    return strstr(name, "_exps.") || !strncmp(name, "ffn_gate.", 9) ||
+           !strncmp(name, "ffn_up.", 7) || !strncmp(name, "ffn_down.", 9);
+}
+
 int gpu_qwen4_metal_mm(model_t *m, const gguf_tensor *w, const float *x, int xs, float *y, int ys,
                        int ni, int no, const float *bias, int cols) {
     gpu_ink2 *h = m->metal_products;
     if (!gpu_ink2_runs(h, w->type) || !w->data || ni <= 0 || no <= 0 ||
-        ni % ggml_block_size(w->type) != 0 || w->ne[0] != (uint64_t)ni || metal_inject_no_kernel(w->type))
+        ni % ggml_block_size(w->type) != 0 || w->ne[0] != (uint64_t)ni ||
+        qwen4_metal_host_expert(m, w) || metal_inject_no_kernel(w->type))
         return 0;
     const size_t rb = ggml_row_size(w->type, ni);
     if ((size_t)no > w->nbytes / rb) return 0;

@@ -3080,7 +3080,7 @@
         },
         "metal": {
           "kind": "limit",
-          "reason": "Metal weight projections are available with RUNNER_QWEN4_METAL=1. This file has no released Metal validation mark.",
+          "reason": "Metal text inference is available with RUNNER_QWEN4_METAL=1. This file has no released Metal validation mark.",
           "matrix": "MANUAL.md#support-matrix"
         }
       },
@@ -10784,7 +10784,7 @@
         },
         "metal": {
           "kind": "limit",
-          "reason": "Metal weight projections are available with RUNNER_INKLING2_METAL=1. This file has no released Metal validation mark.",
+          "reason": "Metal text inference is available with RUNNER_INKLING2_METAL=1. This file has no released Metal validation mark.",
           "matrix": "MANUAL.md#support-matrix"
         }
       },
@@ -10909,7 +10909,7 @@
         },
         "metal": {
           "kind": "limit",
-          "reason": "Metal weight projections are available with RUNNER_INKLING2_METAL=1. This file has no released Metal validation mark.",
+          "reason": "Metal text inference is available with RUNNER_INKLING2_METAL=1. This file has no released Metal validation mark.",
           "matrix": "MANUAL.md#support-matrix"
         }
       },
@@ -11066,7 +11066,7 @@
         },
         "metal": {
           "kind": "limit",
-          "reason": "Metal weight projections are available with RUNNER_INKLING2_METAL=1. This file has no released Metal validation mark.",
+          "reason": "Metal text inference is available with RUNNER_INKLING2_METAL=1. This file has no released Metal validation mark.",
           "matrix": "MANUAL.md#support-matrix"
         }
       },
@@ -11229,7 +11229,7 @@
         },
         "metal": {
           "kind": "limit",
-          "reason": "Metal weight projections are available with RUNNER_INKLING2_METAL=1. This file has no released Metal validation mark.",
+          "reason": "Metal text inference is available with RUNNER_INKLING2_METAL=1. This file has no released Metal validation mark.",
           "matrix": "MANUAL.md#support-matrix"
         }
       },
