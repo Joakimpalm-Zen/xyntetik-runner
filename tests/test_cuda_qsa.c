@@ -101,6 +101,44 @@ static uint32_t rnd_u32(void) {
 static float rnd_unit(void) { return (float)(int32_t)rnd_u32() / 2147483648.0f; }
 static uint32_t bits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 
+static int scatter_case(CUfunction kernel, unsigned kb, unsigned vb) {
+    enum { CAP = 22, N = 10, MAX_ROW = 128 };
+    const int misses[] = {1, 3}, slots[] = {-1, 0, -1, 4};
+    const unsigned src[] = {4, 5, 6, 7, 12, 13, 14, 15, 20, 21};
+    const unsigned dst[] = {0, 1, 2, 3, 16, 17, 18, 19, 20, 21};
+    uint8_t k[CAP * MAX_ROW], v[CAP * MAX_ROW];
+    uint8_t want[CAP * MAX_ROW * 2], observed[sizeof(want)];
+    uint32_t frame[N * (1 + MAX_ROW / 2)];
+    size_t bytes = (size_t)CAP * (kb + vb);
+    for (size_t i = 0; i < sizeof(k); i++) {
+        k[i] = (uint8_t)(i + 1);
+        v[i] = (uint8_t)(255 - i);
+    }
+    memset(want, 0xA5, bytes);
+    CUdeviceptr d = 0, p = 0;
+    CK(cu.MemAlloc(&d, bytes));
+    size_t packed = qsa_stage_pack((uint8_t *)frame, k, v, kb, vb, 4, misses, 2, slots, 20, 20, 2);
+    CK(cu.MemAlloc(&p, packed));
+    CK(cu.MemcpyHtoD(d, want, bytes));
+    CK(cu.MemcpyHtoD(p, frame, packed));
+    for (int i = 0; i < N; i++) {
+        memcpy(want + dst[i] * kb, k + src[i] * kb, kb);
+        if (vb) memcpy(want + CAP * kb + dst[i] * vb, v + src[i] * vb, vb);
+    }
+    CUdeviceptr d_v = d + CAP * kb;
+    unsigned n = N;
+    void *args[] = { &d, &d_v, &p, &n, &kb, &vb };
+    KPARAMS_CHECK(k_qsa_stage_scatter, args);
+    CK(cu.LaunchKernel(kernel, (N + 3) / 4, 1, 1, 128, 1, 1, 0, NULL, args, NULL));
+    CK(cu.CtxSynchronize());
+    CK(cu.MemcpyDtoH(observed, d, bytes));
+    CK(cu.MemFree(p));
+    CK(cu.MemFree(d));
+    if (!memcmp(want, observed, bytes)) return 1;
+    fprintf(stderr, "FAIL: packed QSA scatter for K=%u V=%u\n", kb, vb);
+    return 0;
+}
+
 // A batch: n_rows rows sharing one set of G group keys, row r reading its first cg[r].
 typedef struct {
     const char *name;
@@ -540,11 +578,17 @@ int main(int argc, char **argv) {
     CUdevice dev;
     CUcontext ctx;
     CUmodule mod;
+    CUfunction scatter;
     if (!cu_ok(cu.DeviceGet(&dev, 0), "cuDeviceGet") || !cu_ok(cu.PrimaryCtxRetain(&ctx, dev), "retain") ||
         !cu_ok(cu.CtxSetCurrent(ctx), "set") || !cu_ok(cu.ModuleLoadData(&mod, k_ptx_src), "load PTX") ||
         !cu_ok(cu.ModuleGetFunction(&f_score, mod, "k_qsa_score"), "k_qsa_score") ||
-        !cu_ok(cu.ModuleGetFunction(&f_select, mod, "k_qsa_select"), "k_qsa_select"))
+        !cu_ok(cu.ModuleGetFunction(&f_select, mod, "k_qsa_select"), "k_qsa_select") ||
+        !cu_ok(cu.ModuleGetFunction(&scatter, mod, "k_qsa_stage_scatter"), "k_qsa_stage_scatter"))
         return 1;
+    const unsigned row_bytes[][2] = {{128, 128}, {68, 68}, {68, 36}, {36, 36}, {7, 3}, {6, 0}};
+    for (size_t i = 0; i < sizeof(row_bytes) / sizeof(*row_bytes); i++)
+        if (!scatter_case(scatter, row_bytes[i][0], row_bytes[i][1])) return 1;
+    printf("cuda qsa: packed scatter matches all six raw K/V byte layouts\n");
     if (!generated()) return 1;
     if (trace && !traced(trace, H, D, R, gb, layers, every)) return 1;
     printf("cuda qsa: %d rows (%d sparse) compared bit for bit with qsa_select_row, %d failure(s) (%d of them a traced "

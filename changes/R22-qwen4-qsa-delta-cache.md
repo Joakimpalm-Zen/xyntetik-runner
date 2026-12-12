@@ -1,0 +1,1 @@
+- CUDA paged sparse attention on Qwen4 reuses staged key and value blocks during single-token decode. Each indexed layer uploads misses and incomplete tails in one packed copy using the existing GPU staging budget.

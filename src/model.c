@@ -20606,10 +20606,8 @@ void model_mtp_reset(model_t *m, int pos) {
     // residual that produced position pos-1 went away with the forward that
     // made it, so the pending h is whatever the previous run left -- one
     // provisional-quality pair at position pos. Only acceptance can notice.
-    if (pos == 0) {
-        memset(m->mtp_pending, 0, sizeof(float) * (size_t)m->mtp_hw);
-        if (m->gpu && gpu_mtp_bound(m)) gpu_mtp_reset_pending(m);
-    }
+    if (pos == 0) memset(m->mtp_pending, 0, sizeof(float) * (size_t)m->mtp_hw);
+    if (m->gpu && gpu_mtp_bound(m)) gpu_mtp_reset(m, pos);
 }
 
 // The head's input rows: per token, S rows (one, or one per hyper-connection
