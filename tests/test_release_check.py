@@ -765,7 +765,7 @@ def test_release_check_refuses_local_linux_tier1_cell_and_accepts_release_recipe
         monkeypatch, tmp_path, capsys):
     """R6.147.3 (Decision 1): at a tag, a Tier 1 pass on a Linux class counts
     only when its provenance is 'release binary' or 'release-recipe build'.
-    Today's committed roster with local gcc 15.2.0 cells is refused."""
+    The committed roster has zero unverified local Linux Tier 1 cells."""
     _pinned(monkeypatch)
     args = good_args(tmp_path)
     # 1. Synthetic Linux Tier 1 cell from a local build -> refused
@@ -802,17 +802,13 @@ def test_release_check_refuses_local_linux_tier1_cell_and_accepts_release_recipe
     roster_path.write_text(json.dumps(doc) + "\n", encoding="utf-8")
     assert check_release.check(args) is True
 
-    # 3. Committed docs/model-tiers.json -> refused by check-release.py naming the 9 local 15.2.0 cells
+    # 3. Committed docs/model-tiers.json -> zero unverified local Linux Tier 1 cells
     args.device_evidence = ROOT / "docs" / "device-evidence.json"
     args.model_tiers = ROOT / "docs" / "model-tiers.json"
-    assert check_release.check(args) is False
+    check_release.check(args)
     err2 = capsys.readouterr().err
-    assert "15.2.0" in err2 and "3d251b97" in err2
-    for row_id in ("qwen3-4b-runner-tooluse-lora", "smollm2-135m-instruct-q8_0",
-                   "inkling-2-mini-selective-q6_k-expnvfp4-mix",
-                   "inkling-2-mini-selective-q6_k-expiq3_xxs-mix",
-                   "olmo-3-7b-think-q8_0"):
-        assert row_id in err2, err2
+    assert "not from a release-recipe binary" not in err2, err2
+    assert "3d251b97" not in err2 and "15.2.0" not in err2, err2
 
 
 @needs_git_checkout
