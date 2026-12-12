@@ -74,20 +74,189 @@ def score(runner_bin, model, *extra, **env):
     return json.loads(out), err
 
 
-def test_cpu_adapter_training_still_refuses_hyper_connections(runner_bin, sparse, tmp_path):
+@pytest.mark.parametrize("kv", ["f16", "f32"])
+def test_cpu_adapter_training_past_the_qsa_budget(runner_bin, sparse, tmp_path, kv):
     env = dict(NO_DEVICE, RUNNER_ALLOW_UNVERIFIED_QWEN4=0, RUNNER_TEST_QWEN4_CHECKED_TOY=1)
-    why = "hyper-connections (qwen4exp)"
-    rc, out, err = run(runner_bin, sparse, "--gpu", "off", "--info", "adapter", **env)
+    args = ("--gpu", "off", "--kv", kv, "-c", "32", "-t", "2")
+    rc, out, err = run(runner_bin, sparse, *args, "--info", "adapter", **env)
     assert rc == 0, err
-    assert json.loads(out)["training"] == {"supported": False, "reason": why, "host": "cpu"}
+    assert json.loads(out)["training"] == {"supported": True, "reason": None, "host": "cpu"}
 
     data = tmp_path / "train.txt"
     data.write_text(TEXT, encoding="utf-8")
     adapter = tmp_path / "adapter.gguf"
-    rc, _, err = run(runner_bin, sparse, "--gpu", "off", "--train", str(data),
-                     "--train-steps", "1", "--train-out", str(adapter), **env)
-    assert rc != 0 and f"training does not cover this model yet: {why}" in err
-    assert not adapter.exists()
+    rc, out, err = run(runner_bin, sparse, *args, "--train", str(data), "--train-ctx", "20",
+                       "--train-steps", "2", "--train-out", str(adapter), **env)
+    assert rc == 0, err
+    losses = [json.loads(line)["loss"] for line in out.splitlines()]
+    assert len(losses) == 2 and all(math.isfinite(loss) and loss > 0 for loss in losses)
+    assert adapter.exists()
+    train_report = err
+
+    rc, out, err = run(runner_bin, sparse, *args, "--info", "fit", "--format", "json",
+                       "--train-ctx", "20", **env)
+    assert rc == 0, err
+    training = json.loads(out)["estimate"]["training"]
+    assert training["window"] == 20
+    assert training["activation_tape_bytes"] == 5 * 20 * 4 * 32 * 4
+    assert training["ple4_tape_bytes"] == 20 * (4 * 4 * 32 + 32 + 4) * 4
+    assert training["qsa_tape_bytes"] == 20
+    assert training["workspace_bytes"] == sum(value for key, value in training.items()
+                                              if key.endswith("_bytes") and key != "workspace_bytes")
+    assert f"workspace {training['workspace_bytes']} bytes" in train_report
+    rc, out, err = run(runner_bin, sparse, *args, "--info", "fit", "--format", "json",
+                       "--train-ctx", "8", **env)
+    assert rc == 0, err
+    dense = json.loads(out)["estimate"]["training"]
+    assert dense["qsa_tape_bytes"] == 0 and dense["activation_tape_bytes"] == 5 * 8 * 4 * 32 * 4
+    assert dense["workspace_bytes"] < training["workspace_bytes"]
+
+
+@pytest.mark.parametrize("extra,reason", [
+    (("--train-gpu",), "CPU-only"),
+    (("--gpu", "auto"), "CPU-only"),
+    (("--train-full",), "full-weight"),
+    (("--train-teacher", "unused"), "cross-entropy only"),
+    (("--mtp",), "does not use MTP"),
+    ((), "CPU-only"),  # the transposed-product CUDA assist
+])
+def test_cpu_training_refuses_unsupported_modes(runner_bin, sparse, tmp_path, extra, reason):
+    env = dict(NO_DEVICE)
+    if not extra:
+        env["RUNNER_TRAIN_GPU"] = "1"
+    model = make(tmp_path / "mtp.gguf", QWEN4EXP_TEST_MTP="1") if extra == ("--mtp",) else sparse
+    rc, _, err = run(runner_bin, model, "--gpu", "off", "-c", "32", "-t", "2",
+                     "--train", str(tmp_path / "unused.txt"), *extra, **env)
+    assert rc == 1 and "Qwen4 LoRA training" in err and reason in err, err
+    if extra == ("--mtp",):
+        rc, out, err = run(runner_bin, model, "--gpu", "off", "-c", "32", "-t", "2",
+                           "--info", "adapter", "--mtp", **env)
+        assert rc == 0, err
+        training = json.loads(out)["training"]
+        assert training["supported"] is False and reason in training["reason"]
+
+
+def test_cpu_training_refuses_dpo(runner_bin, sparse, tmp_path):
+    rc, _, err = run(runner_bin, sparse, "--gpu", "off", "-c", "32", "-t", "2",
+                     "--train-dpo", str(tmp_path / "unused.jsonl"), **NO_DEVICE)
+    assert rc == 1 and "Qwen4 LoRA training supports cross-entropy only" in err, err
+
+
+@pytest.mark.parametrize("kv,head_dim", [("q8", 32), ("k8v4", 32), ("fp4", 32), ("q8", 8)])
+def test_cpu_training_and_adapter_info_refuse_compressed_kv(runner_bin, tmp_path, kv, head_dim):
+    # A narrow head would fall back to f16 for inference.
+    model = make(tmp_path / "kv.gguf", QWEN4EXP_TEST_HEAD_DIM=str(head_dim))
+    args = ("--gpu", "off", "--kv", kv, "-c", "32", "-t", "2")
+    rc, out, err = run(runner_bin, model, *args, "--info", "adapter", **NO_DEVICE)
+    assert rc == 0, err
+    assert json.loads(out)["training"] == {
+        "supported": False, "reason": "Qwen4 LoRA training requires f16 or f32 KV", "host": "cpu"
+    }
+    rc, _, err = run(runner_bin, model, *args, "--train", str(tmp_path / "unused.txt"), **NO_DEVICE)
+    assert rc == 1 and "Qwen4 LoRA training requires f16 or f32 KV" in err, err
+
+
+def test_cpu_training_refuses_an_adapter_on_a_frozen_hc_projection(runner_bin, sparse, tmp_path):
+    adapter = tmp_path / "hc.gguf"
+    subprocess.run([sys.executable, "-c", """
+import sys
+from gguf_fixture import kf, ks, write_gguf
+name = "blk.0.hc_attn_down.weight"
+weights = [(name + ".lora_a", [128, 4], bytes(128 * 4 * 4)),
+           (name + ".lora_b", [4, 16], bytes(16 * 4 * 4))]
+write_gguf(sys.argv[1], weights, [ks("general.type", "adapter"), ks("general.architecture", "qwen4exp"),
+           ks("adapter.type", "lora"), kf("adapter.lora.alpha", 8)])
+""", str(adapter)], cwd=ROOT / "scripts", check=True, stdout=subprocess.DEVNULL)
+    rc, _, err = run(runner_bin, sparse, "--gpu", "off", "-c", "32", "-t", "2", "--lora", str(adapter),
+                     "--train", str(tmp_path / "unused.txt"), **NO_DEVICE)
+    assert rc == 1 and "hc_attn_down.weight.lora_a" in err and "does not carry" in err, err
+
+
+def test_fused_and_split_mixers_share_a_trained_adapter(runner_bin, tmp_path):
+    # Same fixture weights and no sparse rows. The saved projection names
+    # must address the same logical slots when the base stores fused tensors.
+    split = make(tmp_path / "split.gguf", QWEN4EXP_TEST_FUSED="0", QWEN4EXP_TEST_TOPK="24")
+    fused = make(tmp_path / "fused.gguf", QWEN4EXP_TEST_TOPK="24")
+    data = tmp_path / "train.jsonl"
+    tokens = list(range(3, 23))
+    data.write_text(json.dumps({"prompt_tokens": tokens[:4], "completion_tokens": tokens[4:]}) + "\n",
+                    encoding="utf-8")
+    args = ("--gpu", "off", "--kv", "f32", "-c", "24", "-t", "2")
+    adapters = [tmp_path / "split-adapter.gguf", tmp_path / "fused-adapter.gguf"]
+    for model, adapter in zip((split, fused), adapters):
+        rc, _, err = run(runner_bin, model, *args, "--train", str(data), "--train-ctx", "20",
+                         "--train-steps", "2", "--train-out", str(adapter), **NO_DEVICE)
+        assert rc == 0, err
+    scores = []
+    ids = tmp_path / "ids.json"
+    ids.write_text(json.dumps(tokens), encoding="utf-8")
+    for model in (split, fused):
+        for adapter in adapters:
+            rc, out, err = run(runner_bin, model, *args, "--lora", str(adapter),
+                               "--score", "--score-ids", str(ids), **NO_DEVICE)
+            assert rc == 0 and "19 adapted projections" in err, err
+            scores.append(json.loads(out)["logprobs"])
+    rc, out, err = run(runner_bin, fused, *args, "--score", "--score-ids", str(ids), **NO_DEVICE)
+    assert rc == 0, err
+    assert len(scores[0]) == len(tokens) - 1 and scores[0] != json.loads(out)["logprobs"]
+    assert all(lp == scores[0] for lp in scores)
+
+
+def test_released_layout_cpu_training_smoke(runner_bin, tmp_path):
+    # Same block count, top-8 of 256 expert routing and fused projections
+    # as the release, at toy width with a separate PLE table part.
+    prefix = tmp_path / "q4"
+    make(prefix, QWEN4EXP_TEST_LAYERS="40", QWEN4EXP_TEST_EXPERTS="256",
+         QWEN4EXP_TEST_USED="8", QWEN4EXP_TEST_METADATA_SPLIT="1",
+         QWEN4EXP_TEST_HC_BF16="1", QWEN4EXP_TEST_PLE_BF16="1", QWEN4EXP_TEST_CTX="8192")
+    model = tmp_path / "q4-00001-of-00003.gguf"
+    data = tmp_path / "train.txt"
+    data.write_text(TEXT, encoding="utf-8")
+    adapter = tmp_path / "layout.gguf"
+    args = ("--gpu", "off", "-c", "32", "-t", "2")
+    rc, out, err = run(runner_bin, model, *args, "--train", str(data), "--train-ctx", "20",
+                       "--train-steps", "2", "--train-out", str(adapter), **NO_DEVICE)
+    assert rc == 0 and "40 layers" in err and "split set of 3 parts" in err, err
+    losses = [json.loads(line)["loss"] for line in out.splitlines()]
+    assert len(losses) == 2 and all(math.isfinite(loss) and loss > 0 for loss in losses)
+    ids = tmp_path / "ids.json"
+    ids.write_text(json.dumps(list(range(3, 23))), encoding="utf-8")
+    rc, out, err = run(runner_bin, model, *args, "--score", "--score-ids", str(ids), "--lora", str(adapter),
+                       **NO_DEVICE)
+    assert rc == 0 and "190 adapted projections" in err, err
+    assert json.loads(out)["logprobs"]
+    rc, out, err = run(runner_bin, model, "--gpu", "off", "-c", "8192", "--train-ctx", "8192",
+                       "--info", "fit", "--format", "json", **NO_DEVICE)
+    assert rc == 0, err
+    training = json.loads(out)["estimate"]["training"]
+    assert training["window"] == 8192
+    assert training["activation_tape_bytes"] == 41 * 8192 * 4 * 32 * 4
+    assert training["qsa_tape_bytes"] == 10 * 8192 * (8192 // 4 // 8)
+
+
+def test_cpu_training_resumes_and_replays_sparse_qsa_on_the_same_binary(runner_bin, tmp_path):
+    sparse = make(tmp_path / "q4.gguf")
+    env = dict(NO_DEVICE, RUNNER_ALLOW_UNVERIFIED_QWEN4="0", RUNNER_TEST_QWEN4_CHECKED_TOY="1")
+    data = tmp_path / "train.txt"
+    data.write_text(TEXT, encoding="utf-8")
+    args = ("--gpu", "off", "--train-kv-f32", "-c", "32", "--train-ctx", "20", "--train", str(data),
+            "--train-steps", "4", "--save-every", "1", "--lr", "3e-3")
+    whole, resumed = tmp_path / "whole.gguf", tmp_path / "resumed.gguf"
+    rc, _, err = run(runner_bin, sparse, *args, "-t", "2", "--train-out", str(whole), **env)
+    assert rc == 0, err
+    c2 = str(whole) + ".step-00002"
+    rc, _, err = run(runner_bin, sparse, *args, "-t", "3", "--train-resume", c2,
+                     "--train-out", str(resumed), **env)
+    assert rc == 0, err
+    for suffix in ("", ".optim", ".step-00003", ".step-00003.optim", ".step-00004", ".step-00004.optim"):
+        assert pathlib.Path(str(whole) + suffix).read_bytes() == pathlib.Path(str(resumed) + suffix).read_bytes()
+    assert pathlib.Path(c2).read_bytes() != whole.read_bytes()
+    record = str(whole) + ".train.json"
+    assert json.loads(pathlib.Path(record).read_text())["determinism"] == "cpu-same-binary"
+    cp = subprocess.run([str(runner_bin), "attest", "replay", record, "--segment", "2..4",
+                         "--allow-same-binary", "-t", "3"], cwd=ROOT, capture_output=True, text=True,
+                        timeout=180, env={**os.environ, **env})
+    assert cp.returncode == 0 and "VERIFIED segment 2..4" in cp.stdout, cp.stdout + cp.stderr
 
 
 def rows(trace_dir, layer=3):

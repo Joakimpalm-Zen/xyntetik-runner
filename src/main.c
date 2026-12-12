@@ -1872,7 +1872,7 @@ static void fit_mtp_partial_reason(const model_fit *f, model_fit_decision d, cha
 }
 
 static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_ctx_want,
-                            const model_params *mp) {
+                            const model_params *mp, const model_train_workspace *training) {
     const uint64_t slots = (uint64_t)f->n_seq;
     fj_obj(w, "model");
     fj_str(w, "architecture", f->arch);
@@ -1902,6 +1902,17 @@ static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_
     fj_obj(w, "kv_flat_bytes");
     for (int k = 0; k < 4; k++) fj_u64_or_null(w, fit_kv_code[k], k == FIT_KV_F16 || kv[k], kv[k] * slots);
     fj_end(w);
+    if (training->total) {
+        fj_obj(w, "training");
+        fj_i64(w, "window", training->window);
+        fj_u64(w, "activation_tape_bytes", training->activation_tape);
+        fj_u64(w, "ple4_tape_bytes", training->ple_tape);
+        fj_u64(w, "qsa_tape_bytes", training->qsa_tape);
+        fj_u64(w, "scratch_bytes", training->scratch);
+        fj_u64(w, "adapter_bytes", training->adapter);
+        fj_u64(w, "workspace_bytes", training->total);
+        fj_end(w);
+    }
     fj_end(w);
 
     fj_obj(w, "machine");
@@ -2007,13 +2018,14 @@ static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_
     fj_end_arr(w);
 }
 
-static int fit_check(const char *path, int n_ctx_want, const model_params *mp, int n_seq, fj *w);
+static int fit_check(const char *path, int n_ctx_want, const model_params *mp, int n_seq,
+                     int train_window, int rank, fj *w);
 
 // --info fit / --fit: the text report, or with `json` the one JSON object on
 // stdout; the exit status is the text report's either way
 static int run_fit_check(const char *path, int n_ctx_want,
-                         const model_params *mp, int n_seq, bool json) {
-    if (!json) return fit_check(path, n_ctx_want, mp, n_seq, NULL);
+                         const model_params *mp, int n_seq, int train_window, int rank, bool json) {
+    if (!json) return fit_check(path, n_ctx_want, mp, n_seq, train_window, rank, NULL);
     fj w;
     fj_begin(&w, path);
     int rc;
@@ -2021,7 +2033,7 @@ static int run_fit_check(const char *path, int n_ctx_want,
         fj_refusal(&w, "unknown", "no_model", "--info fit estimates whether -m fits; give -m PATH", 0, 0);
         rc = 1;
     } else {
-        rc = fit_check(path, n_ctx_want, mp, n_seq, &w);
+        rc = fit_check(path, n_ctx_want, mp, n_seq, train_window, rank, &w);
     }
     fj_finish(&w);
     if (!fj_emit(&w)) {
@@ -2031,7 +2043,8 @@ static int run_fit_check(const char *path, int n_ctx_want,
     return rc;
 }
 
-static int fit_check(const char *path, int n_ctx_want, const model_params *mp, int n_seq, fj *w) {
+static int fit_check(const char *path, int n_ctx_want, const model_params *mp, int n_seq,
+                     int train_window, int rank, fj *w) {
     gguf_file g;
     gguf_header_error herr;
     if (!gguf_open_header_with_error(&g, path, &herr)) {   // already reported why
@@ -2140,6 +2153,15 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
         }
     }
 
+    model_train_workspace training = {0};
+    if (!strcmp(f.arch, "qwen4exp") && !mp->mtp && !mp->mtp_path &&
+        !mp->kv_q8 && !mp->kv_split && !mp->kv_fp4) {
+        int window = train_window < f.n_ctx ? train_window : f.n_ctx;
+        int batch = mp->n_batch > 0 ? mp->n_batch : model_batch_default(GPU_OFF, plat_ram_bytes());
+        if (batch > f.n_ctx) batch = f.n_ctx;
+        if (!model_fit_qwen4_train(&g, window, batch, rank, &training))
+            training.total = 0;
+    }
     if (w) {
         // the text's own probe, for a load the CPU keeps (its gpu line)
         if (!gpu_seen && cpu_why && mp->gpu_mode != GPU_OFF) gpu_seen = gpu_available(gname, sizeof gname);
@@ -2149,7 +2171,7 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
             .full = mp->gpu_layers_override > 0 ? -1 : model_fit_full_offload(&f),
             .split = gguf_get_u32(&g, "split.count", 0),
         };
-        fit_json_report(w, &f, &v, n_ctx_want, mp);
+        fit_json_report(w, &f, &v, n_ctx_want, mp, &training);
         gguf_close(&g);
         return model_fit_decide(&f, f.gpu).code == FIT_MTP_PARTIAL_SPLIT ? 1 : 0;
     }
@@ -2180,6 +2202,9 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
         printf("  parts         %u files; the sizes below are the whole set's\n", split);
     printf("  weights       %s\n", wb);
     printf("  CPU matvec scratch %.2f MiB (one worker pool)\n", f.cpu_mv_bytes / 1048576.0);
+    if (training.total)
+        printf("  CPU LoRA training workspace %llu bytes at %d tokens, in addition to the model and KV\n",
+               (unsigned long long)training.total, training.window);
     if (f.n_seq > 1)
         printf("  slots         %d (--parallel): the weights once, a KV cache "
                "per slot; the cache below is all of them\n", f.n_seq);
@@ -2750,6 +2775,7 @@ typedef struct {
     const char *eval_spec[8];
     const char *recipe_flag;   // the first R8.17 flag given, for refusals
     bool train_gpu;            // R8.19 --train-gpu: every product on CUDA
+    bool gpu_requested;        // explicit --gpu auto or positive layer count
     bool train_full;           // R8.25.2 --train-full: every dense projection, no adapter
     bool train_kv_f32;         // R8.25.2 --train-kv-f32: an f32 KV cache for a training run
     bool kv_f32_cli;           // R6.32 --kv f32: the same cache for any run, CPU only
@@ -3207,8 +3233,8 @@ static bool cli_parse(cli_opts *o, int argc, char **argv, int *rc) {
         }
         else if (!strcmp(a, "--gpu")) {
             const char *v = cli_next(a, argc, argv, &i);
-            if (!strcmp(v, "auto")) o->mp.gpu_mode = GPU_AUTO;
-            else if (!strcmp(v, "off")) o->mp.gpu_mode = GPU_OFF;
+            if (!strcmp(v, "auto")) { o->mp.gpu_mode = GPU_AUTO; o->gpu_requested = true; }
+            else if (!strcmp(v, "off")) { o->mp.gpu_mode = GPU_OFF; o->gpu_requested = false; }
             else if (v[0] >= '0' && v[0] <= '9') {
                 // A layer count. An explicit 0 means what it says: no layers
                 // on the GPU. It used to be the "auto-fit" sentinel, which
@@ -3217,6 +3243,7 @@ static bool cli_parse(cli_opts *o, int argc, char **argv, int *rc) {
                 // compared with GPU). Auto-fit is the default; omit the
                 // count to get it.
                 int n = (int)int_arg(a, v, 0, 100000);
+                o->gpu_requested = n > 0;
                 if (n == 0) o->mp.gpu_mode = GPU_OFF;
                 else o->mp.gpu_layers_override = n;
             }
@@ -3333,6 +3360,7 @@ static bool cli_parse(cli_opts *o, int argc, char **argv, int *rc) {
         else if (!strcmp(a, "--gpu-layers")) {
             // the older spelling of --gpu N; the same 0-means-off rule
             int n = (int)int_arg(a, cli_next(a, argc, argv, &i), 0, 100000);
+            o->gpu_requested = n > 0;
             if (n == 0) o->mp.gpu_mode = GPU_OFF;
             else o->mp.gpu_layers_override = n;
         }
@@ -5365,10 +5393,21 @@ static int run_tool_info(const cli_opts *o, cli_run *rt, int tmpl_override) {
 // one are three capabilities with three admission lists. One JSON
 // line says which of the last two this file has and, when not, the
 // sentence the real operation would refuse with. stdout is JSON-only.
-static int run_adapt_info(cli_run *rt) {
+static const char *qwen4_train_kv_refusal(const model_params *p) {
+    return p->kv_q8 || p->kv_split || p->kv_fp4 ? "Qwen4 LoRA training requires f16 or f32 KV" : NULL;
+}
+
+static int run_adapt_info(const cli_opts *o, cli_run *rt) {
     char why_s[256] = "", why_t[256] = "";
     bool can_s = model_lora_serve_supported(&rt->m, why_s, sizeof why_s);
     bool can_t = model_lora_train_supported(&rt->m, why_t, sizeof why_t);
+    if (can_t && !strcmp(rt->m.arch, "qwen4exp")) {
+        const char *reason = qwen4_train_kv_refusal(&o->mp);
+        if (reason) {
+            can_t = false;
+            snprintf(why_t, sizeof why_t, "%s", reason);
+        }
+    }
     char gname[128] = "";
     bool gpu_there = gpu_available(gname, (int)sizeof gname);
     sbuf r = {0};
@@ -5487,7 +5526,7 @@ static bool cli_load_model(cli_opts *o, cli_run *rt, const char *load_path, bool
             return true;
         }
         if (o->adapt_info) {
-            *rc = run_adapt_info(rt);
+            *rc = run_adapt_info(o, rt);
             return true;
         }
         // Measured-envelope sidecar, if one sits next to the model: the
@@ -5732,6 +5771,52 @@ static const char train_inkling_cpu_reason[] =
     "inkling2_loop uses the serial float32 CPU reference route for training";
 
 static bool train_prepare(cli_opts *o, cli_run *rt) {
+    if (!strcmp(rt->m.arch, "qwen4exp")) {
+        const char *tg = getenv("RUNNER_TRAIN_GPU");
+        const char *refusal = NULL;
+        if (o->train_gpu || o->gpu_requested || (tg && *tg && strcmp(tg, "0")))
+            refusal = "is CPU-only (use --gpu off without --train-gpu or RUNNER_TRAIN_GPU)";
+        else if (o->mtp_on || rt->m.mtp_ready)
+            refusal = "does not use MTP (omit --mtp and --mtp-file)";
+        else if (o->train_full)
+            refusal = "does not support full-weight updates (omit --train-full)";
+        else if (o->train_teacher || o->dpo_path)
+            refusal = "supports cross-entropy only (omit --train-teacher and --train-dpo)";
+        if (refusal) {
+            fprintf(stderr, "error: Qwen4 LoRA training %s\n", refusal);
+            return false;
+        }
+        refusal = qwen4_train_kv_refusal(&o->mp);
+        if (refusal) {
+            fprintf(stderr, "error: %s\n", refusal);
+            return false;
+        }
+        char why[256];
+        if (!model_lora_train_supported(&rt->m, why, sizeof why)) {
+            fprintf(stderr, "error: %s\n", why);
+            return false;
+        }
+        int window = o->train_ctx < rt->m.n_ctx ? o->train_ctx : rt->m.n_ctx;
+        if (window < 2) {
+            fprintf(stderr, "error: Qwen4 LoRA training needs a context of at least two tokens\n");
+            return false;
+        }
+        model_train_workspace training;
+        if (!model_qwen4_train_workspace(&rt->m, window, rt->m.n_batch, o->lora_rank, &training)) {
+            fprintf(stderr, "error: Qwen4 LoRA workspace exceeds addressable memory; reduce --train-ctx\n");
+            return false;
+        }
+        plat_capacity capacity;
+        plat_capacity_get(&capacity);
+        uint64_t available = capacity.ram_available_bytes;
+        if ((available || capacity.memory_max_bytes) && training.total > available) {
+            fprintf(stderr, "error: Qwen4 LoRA workspace %llu bytes exceeds available RAM %llu bytes; "
+                    "reduce --train-ctx\n", (unsigned long long)training.total, (unsigned long long)available);
+            return false;
+        }
+        fprintf(stderr, "train: Qwen4 LoRA workspace %llu bytes at %d tokens\n",
+                (unsigned long long)training.total, training.window);
+    }
     if (rt->m.ink2 && o->train_teacher) {
         fprintf(stderr, "error: teacher distillation (KD) does not cover inkling2_loop yet\n");
         return false;
@@ -5759,8 +5844,8 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
         if (!model_lora_train_init(&rt->m, o->lora_rank,
                                    2.0f * (float)o->lora_rank, iseed))
             return false;
-        fprintf(stderr, "train: fresh rank-%d adapters on every "
-                "projection (alpha %g)\n", o->lora_rank,
+        fprintf(stderr, "train: fresh rank-%d adapters on every %sprojection (alpha %g)\n",
+                o->lora_rank, rt->m.hyper_conn ? "mixer " : "",
                 (double)(2.0f * o->lora_rank));
     }
     // Inkling's reference engine has no training device path.
@@ -9797,7 +9882,8 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
     if (o->fit_path || o->fit_no_model) {
         cli_resolve_threads(o);
         o->mp.n_threads = o->n_threads;
-        return run_fit_check(o->fit_path, o->mp.n_ctx, &o->mp, o->parallel, o->fit_json);
+        return run_fit_check(o->fit_path, o->mp.n_ctx, &o->mp, o->parallel,
+                             o->train_ctx, o->lora_rank, o->fit_json);
     }
     if (o->recommend)
         return run_recommend(o->roster_path, o->memory_gib,

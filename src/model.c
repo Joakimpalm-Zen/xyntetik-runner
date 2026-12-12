@@ -9973,6 +9973,25 @@ static inline bool attn_kept(const attn_job *j, int t) {
     return !j->gkeep || t >= j->gfull || j->gkeep[t / j->gratio];
 }
 
+static inline bool qsa_group_kept(const uint8_t *keep, int group, bool packed) {
+    return packed ? (keep[group / 8] >> (group % 8)) & 1 : keep[group] != 0;
+}
+
+static inline bool qsa_attends(const uint8_t *keep, int ratio, int full, int pos, bool packed) {
+    return !keep || pos >= full || qsa_group_kept(keep, pos / ratio, packed);
+}
+
+static inline void qsa_softmax(float *p, int lo, int hi, const uint8_t *keep,
+                               int ratio, int full, bool packed) {
+    float mx = -FLT_MAX, sum = 0.0f;
+    for (int s = lo; s <= hi; s++)
+        if (qsa_attends(keep, ratio, full, s, packed) && p[s] > mx) mx = p[s];
+    for (int s = lo; s <= hi; s++)
+        if (qsa_attends(keep, ratio, full, s, packed)) { p[s] = expf(p[s] - mx); sum += p[s]; PM_IN_ORDER(sum); }
+    for (int s = lo; s <= hi; s++)
+        if (qsa_attends(keep, ratio, full, s, packed)) p[s] /= sum;
+}
+
 // One head's scores att[t] = q.k_t * scale for t in [t_lo, t_hi]. Each score
 // is one dot computed whole, so which call computes it cannot change its bits.
 // noinline, like the two helpers below: the head-parallel path and the split
@@ -10018,13 +10037,7 @@ static __attribute__((noinline)) void attn_softmax(const attn_job *j, int h) {
     if (j->gkeep) {
         // a sparse row (QSA): softmax() over its selected positions only, in
         // position order; the others are never read (attn_values skips them)
-        float mx = -FLT_MAX, s = 0;
-        for (int t = j->t0; t <= j->pos; t++)
-            if (attn_kept(j, t) && att[t] > mx) mx = att[t];
-        for (int t = j->t0; t <= j->pos; t++)
-            if (attn_kept(j, t)) { att[t] = expf(att[t] - mx); s += att[t]; PM_IN_ORDER(s); }
-        for (int t = j->t0; t <= j->pos; t++)
-            if (attn_kept(j, t)) att[t] /= s;
+        qsa_softmax(att, j->t0, j->pos, j->gkeep, j->gratio, j->gfull, false);
         return;
     }
     if (j->sinks) softmax_sink(att + j->t0, j->pos + 1 - j->t0, j->sinks[h]);
@@ -14663,7 +14676,30 @@ static void lffn_pool(model_t *m, int kind, int T, int nff, const float *g,
               &j, T);
 }
 
+static const char *qwen4_lora_refusal(const model_t *m) {
+    if (m->gpu || m->train_gpu || m->train_dev) return "Qwen4 LoRA training is CPU-only (use --gpu off)";
+    if (m->mtp_ready) return "Qwen4 LoRA training does not use MTP (omit --mtp and --mtp-file)";
+    if (m->kv_q8 || m->kv_split || m->kv_fp4) return "Qwen4 LoRA training requires f16 or f32 KV";
+    if (m->hc_count != 4 || m->n_removed || m->ffn_act != ACT_SILU ||
+        m->expert_gating != EXPERT_GATE_SOFTMAX || m->n_expert_groups > 1)
+        return "Qwen4 LoRA training requires four streams and softmax-routed SwiGLU experts";
+    for (int l = 0; l < m->n_layer; l++) {
+        const layer_t *ly = &m->layers[l];
+        if (!ly->is_moe || ly->n_expert <= 0 || ly->ffn_latent_down || ly->exp_probs_b ||
+            ly->ffn_gate_inp_b || ly->ffn_gate_exps_b || ly->ffn_up_exps_b || ly->ffn_down_exps_b ||
+            !ly->w_gate_shexp || !ly->w_up_shexp || !ly->w_down_shexp || !ly->ffn_gate_inp_shexp)
+            return "Qwen4 LoRA training requires routed experts without biases and a gated shared expert";
+        if (!ly->recurrent && model_kv_is_ring(m, l)) return "Qwen4 LoRA training requires unrecycled KV rows";
+    }
+    return NULL;
+}
+
 static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
+    if (m->hyper_conn) {
+        const char *r = qwen4_lora_refusal(m);
+        if (r && why) snprintf(why, cap, "%s", r);
+        return r == NULL;
+    }
     if (m->ink2) {
         if (m->gpu) {
             if (why) snprintf(why, cap, "GPU-resident model (run --gpu off)");
@@ -14676,12 +14712,11 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
     else if (m->n_removed > 0) r = "removed sublayers (--remove-sublayer artifact)";
     // R8.16 (2026-10-23): the Gated DeltaNet layer (qwen35 and clef) trains:
     // the backward runs through the recurrence (lbw_deltanet_bw). The
-    // Mamba-2 hybrids and qwen4exp's hyper-connections do not yet.
+    // Mamba-2 hybrids do not yet.
     else if (m->granite_hybrid || m->nemotron_h)
         r = "recurrent architecture (Mamba-2)";
     else if (m->lfm2) r = "recurrent architecture (short convolution)";
     else if (m->deepseek2) r = "multi-head latent attention (deepseek2)";
-    else if (m->hyper_conn) r = "hyper-connections (qwen4exp)";
     else if (m->qwen35 && m->n_expert > 0) r = "MoE on a Gated DeltaNet model";
     // R17.3 (2026-10-08): an adapter on the ATTENTION of a sparse-MoE model
     // trains, with the backward running through the frozen router and
@@ -14911,6 +14946,36 @@ bool model_seq_nll(model_t *m, const int32_t *toks, int T,
     return true;
 }
 
+typedef struct {
+    const uint8_t *rows;
+    size_t stride;
+    int ratio, budget;
+} train_qsa;
+
+static size_t qsa_tape_stride(int T, int ratio) {
+    return ((size_t)(T / ratio) + 7) / 8;
+}
+
+static uint64_t qsa_tape_bytes(int slots, int T, int ratio, int budget) {
+    if (slots <= 0 || !ratio || T / ratio <= budget / ratio) return 0;
+    uint64_t row = qsa_tape_stride(T, ratio);
+    if ((uint64_t)slots > UINT64_MAX / (uint64_t)T / row) return UINT64_MAX;
+    return (uint64_t)slots * (uint64_t)T * row;
+}
+
+static train_qsa train_qsa_layer(const model_t *m, int l) {
+    if (!m->qsa_tape || l >= m->n_layer || m->qsa_slot[l] < 0) return (train_qsa){0};
+    size_t stride = qsa_tape_stride(m->tape_T, m->qsa_ratio);
+    return (train_qsa){ m->qsa_tape + (size_t)m->qsa_slot[l] * m->tape_T * stride, stride,
+                        m->qsa_ratio, m->qsa_budget / m->qsa_ratio };
+}
+
+static inline const uint8_t *train_qsa_row(train_qsa qsa, int t, int *full) {
+    if (!qsa.rows || (t + 1) / qsa.ratio <= qsa.budget) return NULL;
+    *full = ((t + 1) / qsa.ratio) * qsa.ratio;
+    return qsa.rows + (size_t)t * qsa.stride;
+}
+
 // attention score/softmax backward for a range of kv-head groups — the
 // tpool worker lora_layer_bw dispatches. See the call site for why the
 // partition is byte-exact.
@@ -14923,6 +14988,7 @@ typedef struct {
     float scale;
     int swa;               // window rows on a sliding layer, else 0
     bool f32;              // R8.25.2 --train-kv-f32: f32 rows, not f16
+    train_qsa qsa;
 } attn_bw_job;
 
 // one cached K or V element in the backward: f16, or f32 under --train-kv-f32
@@ -14964,16 +15030,21 @@ static void attn_bw_p1(void *ctx, int i0, int i1) {
         const float *daoh = jb->dao + (size_t)t * jb->q_dim + (size_t)h * hd;
         float *dqh = jb->dq + (size_t)t * jb->q_dim + (size_t)h * hd;
         int t0 = attn_window_start(jb->swa, t);
+        int full = 0;
+        const uint8_t *keep = train_qsa_row(jb->qsa, t, &full);
         for (int s = t0; s <= t; s++) {
+            if (!qsa_attends(keep, jb->qsa.ratio, full, s, true)) continue;
             const uint8_t *kh = jb->kc_l + (size_t)s * jb->k_row_b + hoff;
             float sc = 0;
             for (int i = 0; i < hd; i++)
                 sc += qh[i] * kvbw_at(jb, kh, i);
             p[s] = sc * jb->scale;
         }
-        softmax(p + t0, t - t0 + 1);
+        if (keep) qsa_softmax(p, t0, t, keep, jb->qsa.ratio, full, true);
+        else softmax(p + t0, t - t0 + 1);
         float sum_pd = 0.0f;
         for (int s = t0; s <= t; s++) {
+            if (!qsa_attends(keep, jb->qsa.ratio, full, s, true)) continue;
             const uint8_t *vh = jb->vc_l + (size_t)s * jb->v_row_b + hoff;
             float dp = 0.0f;
             for (int i = 0; i < hd; i++)
@@ -14982,6 +15053,7 @@ static void attn_bw_p1(void *ctx, int i0, int i1) {
             sum_pd = fmaf(p[s], dp, sum_pd);
         }
         for (int s = t0; s <= t; s++) {
+            if (!qsa_attends(keep, jb->qsa.ratio, full, s, true)) continue;
             const uint8_t *kh = jb->kc_l + (size_t)s * jb->k_row_b + hoff;
             float dsc = p[s] * (ds[s] - sum_pd) * jb->scale;
             ds[s] = dsc;
@@ -15003,6 +15075,9 @@ static void attn_bw_p2(void *ctx, int i0, int i1) {
         for (int tt = 0; tt < B->tbn; tt++) {
             int t = B->tb0 + tt;
             if (t < s || s < attn_window_start(jb->swa, t)) continue;
+            int full = 0;
+            const uint8_t *keep = train_qsa_row(jb->qsa, t, &full);
+            if (!qsa_attends(keep, jb->qsa.ratio, full, s, true)) continue;
             for (int h = kvh * kv_mul; h < (kvh + 1) * kv_mul; h++) {
                 const float *qh = jb->q + (size_t)t * jb->q_dim + (size_t)h * hd;
                 const float *daoh = jb->dao + (size_t)t * jb->q_dim + (size_t)h * hd;
@@ -15503,6 +15578,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
     float *aopre = s->aopre;
     float *opre = s->opre;
     bool ok = *okp;
+    const train_qsa qsa = wide ? train_qsa_layer(m, l) : (train_qsa){0};
     // ---- phase R: recompute forward internals from the tape. Staged so
     // every projection runs as ONE product over the window (R8.19): each
     // weight decoded once per exact-columns pass instead of once a
@@ -15618,6 +15694,15 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
                            attn_window_start(swa, t),
                            hd, kv_dim, k_row_b, v_row_b, 0,
                            model_kv_kind_k(m), model_kv_kind_v(m), scale, NULL, NULL, 0, 0 };
+            int full = 0;
+            const uint8_t *keep = train_qsa_row(qsa, t, &full);
+            if (keep) {
+                for (int group = 0; group < full / qsa.ratio; group++)
+                    m->qsa_keep[group] = qsa_group_kept(keep, group, true);
+                aj.gkeep = m->qsa_keep;
+                aj.gratio = qsa.ratio;
+                aj.gfull = full;
+            }
             attn_run(m, &aj, n_head);
         }
     }
@@ -16149,7 +16234,7 @@ NUM_STAGE void lbw_attention(model_t *m, int l, int T, float *dx, lbw_state *s, 
                 gpu_train_attn_bw(m, &ta, kc_l, vc_l, q, dao, dq, dk, dv))) {
         attn_bw_job aj = { kc_l, vc_l, q, dao, dq, dk, dv, T, n_head,
                            kv_mul, hd, q_dim, kv_dim, k_row_b, v_row_b, scale, swa,
-                           model_kv_kind_k(m) == 3 };
+                           model_kv_kind_k(m) == 3, train_qsa_layer(m, l) };
         ok = attn_bw_run(m->tp, &aj);
     }
     // Shared KV (R8.9.6): a sharing layer attended over its owner's cached
@@ -16426,9 +16511,9 @@ static bool lbw_dn_init(const model_t *m, int T, lbw_dn *d) {
     d->keydim = d->sk * d->ng; d->convdim = 2 * d->keydim + d->inner;
     d->K = m->ssm.conv_kernel;
     int C = 1;
-    while (C * C < T) C++;
+    while ((int64_t)C * C < T) C++;
     d->C = C;
-    d->nseg = (T + C - 1) / C;
+    d->nseg = 1 + (T - 1) / C;
     size_t Tz = (size_t)T;
     d->mix  = malloc(sizeof(float) * Tz * d->convdim);
     d->cpre = malloc(sizeof(float) * Tz * d->convdim);
@@ -17031,6 +17116,93 @@ static size_t ple4_tape_stride(const model_t *m) {
     return 4 * model_lora_tape_width(m) + m->n_embd + m->hc_count;
 }
 
+enum { TRAIN_FW_ROWS = 16, TRAIN_FW_ROWS_DEV = 64 };
+static int train_fw_rows(int batch, bool device) {
+    const char *e = getenv("RUNNER_TRAIN_ROWS");
+    int rows = e && *e ? atoi(e) : device ? TRAIN_FW_ROWS_DEV : TRAIN_FW_ROWS;
+    if (rows > batch) rows = batch;
+    return rows > 1 ? rows : 1;
+}
+
+static uint64_t train_bytes_mul(uint64_t a, uint64_t b) {
+    return b && a > UINT64_MAX / b ? UINT64_MAX : a * b;
+}
+
+static uint64_t train_bytes_add(uint64_t a, uint64_t b) {
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+
+// Bill the step's major allocations on top of the loaded model and its KV.
+// Independent phases are summed as an upper estimate, with the largest
+// one-layer projection, recurrence and attention workspace charged once.
+bool model_qwen4_train_workspace(const model_t *m, int window, int batch, int rank,
+                                 model_train_workspace *out) {
+    *out = (model_train_workspace){0};
+    if (!m->hyper_conn || window < 2 || rank < 1 || rank > LORA_R_MAX) return false;
+    uint64_t T = (uint64_t)window, E = (uint64_t)m->n_embd, W = model_lora_tape_width(m);
+    uint64_t V = (uint64_t)m->n_vocab, H = (uint64_t)m->n_head, Q = 0, KV = 0, experts = 0;
+    uint64_t slots = 0, params = 0, max_rank = 0, adapter_transpose = 0;
+    for (int l = 0; l < m->n_layer; l++) {
+        uint64_t q = (uint64_t)model_q_dim(m, l), kv = (uint64_t)model_kv_dim(m, l);
+        if (q > Q) Q = q;
+        if (kv > KV) KV = kv;
+        if ((uint64_t)m->layers[l].n_expert > experts) experts = (uint64_t)m->layers[l].n_expert;
+        slots += model_qsa_indexed_layer(m, l, false);
+        for (int s = 0; s < LW_SLOTS; s++) {
+            const gguf_tensor *w = lora_slot_base(m, l, s);
+            if (!w) continue;
+            int r = m->lora ? m->lora[(size_t)l * LW_SLOTS + s].r : rank;
+            uint64_t cells = train_bytes_mul((uint64_t)r, w->ne[0] + w->ne[1]);
+            params = train_bytes_add(params, cells);
+            if ((uint64_t)r > max_rank) max_rank = (uint64_t)r;
+            uint64_t transposed_a = train_bytes_mul((uint64_t)r, w->ne[0]);
+            if (transposed_a > adapter_transpose) adapter_transpose = transposed_a;
+        }
+    }
+    out->window = window;
+    out->activation_tape = train_bytes_mul(sizeof(float) * ((uint64_t)m->n_layer + 1) * W, T);
+    out->ple_tape = m->ple4_layer >= 0 ? train_bytes_mul(sizeof(float) * ple4_tape_stride(m), T) : 0;
+    out->qsa_tape = qsa_tape_bytes((int)slots, window, m->qsa_ratio, m->qsa_budget);
+    out->adapter = train_bytes_add(train_bytes_mul(4 * sizeof(float), params),
+                                   sizeof(struct lora_w) * (uint64_t)m->n_layer * LW_SLOTS);
+
+    // The head allocates a full round even if the window is shorter.
+    uint64_t B = (uint64_t)train_fw_rows(batch, false);
+    uint64_t used = (uint64_t)m->n_expert_used, N = (uint64_t)m->n_ff_exp;
+    uint64_t D = (uint64_t)m->ssm.inner, heads = (uint64_t)m->ssm.v_heads;
+    uint64_t key = (uint64_t)m->ssm.state, groups = (uint64_t)m->ssm.groups;
+    uint64_t conv = 2 * key * groups + D;
+    uint64_t transpose = conv > 2 * Q ? conv : 2 * Q;
+    if (E > transpose) transpose = E;
+    // Residual gradient, layer planes, selected experts, PLE reverse and
+    // one transposed projection. The rank term covers per-position LoRA work.
+    uint64_t layer = 3 * W + 24 * E + 11 * Q + 8 * KV + experts +
+                     2 * used * (N + 1) + transpose + 2 * max_rank + 2 * (uint64_t)m->hc_count;
+    // Per-token recurrence planes, then the saved and recomputed states.
+    uint64_t dn = 5 * conv + 2 * key * groups + 7 * D + 8 * heads + 2 * groups + 2 * heads * key;
+    uint64_t segment = 1;
+    while (segment * segment < T) segment++;
+    uint64_t states = train_bytes_mul(heads * key * key, (T + segment - 1) / segment + segment + 2);
+    uint64_t attn = train_bytes_mul(2 * (T < ATB ? T : ATB) * H, T);
+    uint64_t logits = (4 * B + 1) * V + B * (E + 1);
+    uint64_t scratch = train_bytes_add(train_bytes_mul(layer + dn, T), train_bytes_add(states, attn));
+    scratch = train_bytes_add(scratch, logits + 4 * E + 4 * N + experts + 3 * (uint64_t)m->n_ff_shexp);
+    scratch = train_bytes_add(scratch, adapter_transpose);
+    out->scratch = train_bytes_mul(sizeof(float), scratch);
+    out->total = train_bytes_add(train_bytes_add(out->activation_tape, out->ple_tape),
+                                  train_bytes_add(out->qsa_tape, train_bytes_add(out->scratch, out->adapter)));
+    return out->total != UINT64_MAX && out->total < SIZE_MAX;
+}
+
+bool model_fit_qwen4_train(gguf_file *g, int window, int batch, int rank,
+                           model_train_workspace *out) {
+    model_t pm;
+    if (!fit_plan(g, &pm)) return false;
+    bool ok = qwen4_lora_refusal(&pm) == NULL && model_qwen4_train_workspace(&pm, window, batch, rank, out);
+    model_free_weights(&pm);
+    return ok;
+}
+
 bool model_lora_tape_begin(model_t *m, int T) {
     size_t width = model_lora_tape_width(m), layers = (size_t)m->n_layer + 1;
     if (m->tape || T < 1 || T > m->n_ctx || !width || layers == 0 ||
@@ -17045,12 +17217,21 @@ bool model_lora_tape_begin(model_t *m, int T) {
     }
     m->tape = tape;
     m->tape_T = T;
+    if (m->qsa_kraw) {
+        uint64_t bytes = qsa_tape_bytes(m->qsa_n_slots, T, m->qsa_ratio, m->qsa_budget);
+        if (bytes && (bytes >= SIZE_MAX || !(m->qsa_tape = calloc((size_t)bytes, 1)))) {
+            model_lora_tape_end(m);
+            return false;
+        }
+    }
     return true;
 }
 
 void model_lora_tape_end(model_t *m) {
+    free(m->qsa_tape);
     free(m->ple4_tape);
     free(m->tape);
+    m->qsa_tape = NULL;
     m->ple4_tape = m->tape = NULL;
     m->tape_T = 0;
 }
@@ -17065,13 +17246,9 @@ void model_lora_tape_end(model_t *m) {
 // Device mode (--train-gpu) runs rounds of 64: a quarter of the device calls,
 // and its forward product (k_tmmw) decodes the weights once per 32 columns
 // of a round instead of once per 16.
-enum { TRAIN_FW_ROWS = 16, TRAIN_FW_ROWS_DEV = 64 };
 static int lora_fw_rows(const model_t *m) {
     if (m->gpu) return 1;
-    const char *e = getenv("RUNNER_TRAIN_ROWS");
-    int n = e && *e ? atoi(e) : m->train_dev ? TRAIN_FW_ROWS_DEV : TRAIN_FW_ROWS;
-    if (n > m->n_batch) n = m->n_batch;
-    return n > 1 ? n : 1;
+    return train_fw_rows(m->n_batch, m->train_dev);
 }
 
 // A window's logits position by position, the forward run in those rounds:
@@ -17633,23 +17810,6 @@ static bool lora_backward(model_t *m, const int32_t *toks, int T,
     return lora_backward_run(m, toks, T, pos_w, tch, loss_out);
 }
 
-// Internal finite-difference entry until the sparse attention adjoint can
-// cover complete Qwen4 training windows. Public training uses its own guard.
-bool model_qwen4_lora_dense_grad(model_t *m, const int32_t *toks, int T, double *loss_out) {
-    if (!m->hyper_conn || !m->lora || m->gpu || m->train_gpu || m->train_dev || T < 2 || T > m->n_ctx ||
-        m->kv_q8 || m->kv_split || m->kv_fp4 || m->hc_count != 4 || m->n_removed ||
-        m->ffn_act != ACT_SILU || m->expert_gating != EXPERT_GATE_SOFTMAX || m->n_expert_groups > 1 ||
-        (m->qsa_kraw && T / m->qsa_ratio > m->qsa_budget / m->qsa_ratio)) return false;
-    for (int l = 0; l < m->n_layer; l++) {
-        const layer_t *ly = &m->layers[l];
-        if (!ly->is_moe || ly->n_expert <= 0 || ly->ffn_latent_down || ly->exp_probs_b ||
-            ly->ffn_gate_inp_b || ly->ffn_gate_exps_b || ly->ffn_up_exps_b || ly->ffn_down_exps_b ||
-            !ly->w_gate_shexp || !ly->w_up_shexp || !ly->w_down_shexp || !ly->ffn_gate_inp_shexp ||
-            (!ly->recurrent && model_kv_is_ring(m, l))) return false;
-    }
-    return lora_backward_run(m, toks, T, NULL, NULL, loss_out);
-}
-
 bool model_lora_backward_w(model_t *m, const int32_t *toks, int T,
                            const float *pos_w, double *loss_out) {
     return lora_backward(m, toks, T, pos_w, NULL, loss_out);
@@ -17661,6 +17821,10 @@ bool model_lora_backward_w(model_t *m, const int32_t *toks, int T,
 bool model_lora_backward_kd(model_t *m, const int32_t *toks, int T,
                             const float *pos_w, const lora_teacher *tch,
                             double *loss_out) {
+    if (m && m->hyper_conn) {
+        fprintf(stderr, "error: Qwen4 LoRA training supports cross-entropy only, without teacher distillation\n");
+        return false;
+    }
     if (m && m->ink2) {
         fprintf(stderr, "error: teacher distillation (KD) does not cover inkling2_loop yet\n");
         return false;
@@ -19614,6 +19778,15 @@ NUM_STAGE void attn_qsa(model_t *m, const fwd_layer *c) {
     model_qsa_replay_and_trace(m, l, pos, n, live, m->qsa_groups, 2 * m->qsa_groups,
                                m->qsa_masked, m->qsa_keep, m->qsa_score, m->qsa_gap,
                                NULL, m->qsa_q, NULL);
+    train_qsa tape = train_qsa_layer(m, l);
+    for (int b = 0; tape.rows && b < n && pos + b < m->tape_T; b++) {
+        if (!m->qsa_masked[b]) continue;
+        uint8_t *dst = m->qsa_tape + ((size_t)m->qsa_slot[l] * m->tape_T + pos + b) * tape.stride;
+        const uint8_t *keep = m->qsa_keep + (size_t)b * m->qsa_groups;
+        memset(dst, 0, tape.stride);
+        for (int g = 0; g < (pos + b + 1) / R; g++)
+            if (keep[g]) dst[g / 8] |= (uint8_t)(1u << (g % 8));
+    }
 }
 
 // R3.27: a batch's attention in ONE pool pass, one item a head.

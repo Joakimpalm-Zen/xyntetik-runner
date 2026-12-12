@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { E = 32, HC = 4, HCD = HC * E, T = 13 };
+enum { E = 32, HC = 4, HCD = HC * E, T = 13, MIX_T = 38 };
 
 static float sample(int i, int seed) {
     return (float)((i * (29 + 2 * seed) + 71 * seed) % 151 - 75) / 91.0f;
@@ -175,8 +175,8 @@ static bool wide_tape(model_t *m, const int32_t *tokens) {
 
 static bool mixer_nll(model_t *m, const int32_t *tokens, double *out) {
     double loss = 0;
-    model_rope_for_len(m, T);
-    for (int t = 0; t < T - 1; t++) {
+    model_rope_for_len(m, MIX_T);
+    for (int t = 0; t < MIX_T - 1; t++) {
         const float *logits = model_forward(m, tokens[t], t);
         if (!logits) return false;
         double max = logits[0];
@@ -189,12 +189,20 @@ static bool mixer_nll(model_t *m, const int32_t *tokens, double *out) {
     return true;
 }
 
-static bool mixer_direction(model_t *m, const int32_t *tokens, int l, int slot, int side) {
+static bool mixer_direction(model_t *m, const int32_t *tokens, int l, int slot, int side, int part) {
     int n = 0, gn = 0;
     float *p = model_lora_param(m, l, slot, side, &n);
     const float *g = model_lora_gradbuf(m, l, slot, side, &gn);
     if (!p || !g || n < 1 || n != gn) return false;
-    double norm = sqrt(dot(g, g, n));
+    const float *a, *b;
+    float scale;
+    int rank = 0, ni, no;
+    if (part >= 0 && !model_lora_slot(m, l, slot, &a, &b, &rank, &scale, &ni, &no)) return false;
+    int rows = part >= 0 ? rank * model_head_dim(m, l) : n;
+    double norm = 0.0;
+    for (int i = 0; i < n; i += rows)
+        if (part < 0 || (i / rows) % 2 == part) norm += dot(g + i, g + i, rows);
+    norm = sqrt(norm);
     if (!(norm > 1e-5)) {
         fprintf(stderr, "mixer %d/%d/%d has no resolved gradient\n", l, slot, side);
         return false;
@@ -204,14 +212,17 @@ static bool mixer_direction(model_t *m, const int32_t *tokens, int l, int slot, 
     memcpy(save, p, sizeof(float) * (size_t)n);
     const float h = (float)fmin(0.02, 0.002 / sqrt(norm));
     double plus = 0.0, minus = 0.0;
-    for (int i = 0; i < n; i++) p[i] = save[i] + h * (float)(g[i] / norm);
+    for (int i = 0; i < n; i++)
+        if (part < 0 || (i / rows) % 2 == part) p[i] = save[i] + h * (float)(g[i] / norm);
     bool ok = mixer_nll(m, tokens, &plus);
-    for (int i = 0; i < n; i++) p[i] = save[i] - h * (float)(g[i] / norm);
+    for (int i = 0; i < n; i++)
+        if (part < 0 || (i / rows) % 2 == part) p[i] = save[i] - h * (float)(g[i] / norm);
     ok = ok && mixer_nll(m, tokens, &minus);
     memcpy(p, save, sizeof(float) * (size_t)n);
     free(save);
     char name[64];
-    snprintf(name, sizeof name, "mixer %d/%d/%d", l, slot, side);
+    snprintf(name, sizeof name, "mixer %d/%d/%d %s", l, slot, side,
+             part < 0 ? "whole projection" : part == 0 ? "Q rows" : "gate rows");
     return ok && near(name, norm, (plus - minus) / (2 * h), 1.8e-4);
 }
 
@@ -231,29 +242,34 @@ static bool mixer_gradient(model_t *m, const int32_t *tokens, const char *adapte
         ly->ffn_gate_inp_shexp->scale *= 8.0f;
     }
     double taped = 0.0, solo = 0.0;
-    bool ok = model_qwen4_lora_dense_grad(m, tokens, T, &taped) &&
-              model_seq_nll(m, tokens, T, NULL, &solo) && taped == solo;
+    bool ok = model_lora_backward(m, tokens, MIX_T, &taped) &&
+              model_seq_nll(m, tokens, MIX_T, NULL, &solo) && taped == solo;
     if (!ok) fprintf(stderr, "Qwen4 mixer tape loss %.10g, solo loss %.10g\n", taped, solo);
     int checks = 0;
     for (int l = 0; ok && l < m->n_layer; l++) {
         bool rec = m->layers[l].recurrent;
         for (int slot = rec ? LW_QKV : LW_Q; ok && slot <= (rec ? LW_SSMO : LW_O); slot++)
             for (int side = 0; ok && side < 2; side++) {
-                ok = mixer_direction(m, tokens, l, slot, side);
+                ok = mixer_direction(m, tokens, l, slot, side, -1);
                 checks++;
             }
+        for (int part = 0; ok && !rec && part < 2; part++) {
+            ok = mixer_direction(m, tokens, l, LW_Q, 1, part);
+            checks++;
+        }
     }
-    if (ok) printf("ok: %d mixer directions through 256-expert top-8 and gated shared experts\n", checks);
+    if (ok) printf("ok: %d %s mixer directions through 256-expert top-8 and gated shared experts\n",
+                   checks, m->qsa_kraw ? "sparse QSA" : "dense");
     model_lora_free(m);
-    return ok && checks == 38;
+    return ok && checks == 40;
 }
 
 int main(int argc, char **argv) {
     test_stdout_by_line();
-    if (argc != 2 && argc != 3) return 2;
+    if (argc < 2 || argc > 4 || (argc == 4 && strcmp(argv[3], "sparse"))) return 2;
     f16_init();
-    model_params p = {.n_ctx = argc == 3 ? 16 : 64, .n_batch = 8, .n_threads = 2,
-                      .kv_f32 = argc == 3, .gpu_mode = GPU_OFF};
+    model_params p = {.n_ctx = argc >= 3 ? 40 : 64, .n_batch = 8, .n_threads = 2,
+                      .kv_f32 = argc >= 3, .gpu_mode = GPU_OFF};
     model_t m;
     if (!model_load(&m, argv[1], &p)) return 1;
     const int32_t tokens[T] = {3, 73, 81, 33, 2, 55, 17, 81, 9, 3, 65, 16, 97};
@@ -263,14 +279,22 @@ int main(int argc, char **argv) {
     model_hc_weights head = {m.hc_head_norm, m.hc_head_down, m.hc_head_up, NULL};
     char why[128] = "";
     bool ok = m.n_embd == E && m.hc_count == HC && m.ple4_layer == 1 &&
-              !model_lora_train_supported(&m, why, sizeof why) &&
-              !strcmp(why, "hyper-connections (qwen4exp)");
+              model_lora_train_supported(&m, why, sizeof why);
     ok = ok && combine_anchor(&m) && hc_gradient(&m, &attn, "HC attention") &&
          hc_gradient(&m, &ffn, "HC FFN") && hc_gradient(&m, &head, "HC head");
     if (ok) puts("ok: HC combine anchor and 384 HC finite differences");
     ok = ok && wide_tape(&m, tokens);
     if (ok) puts("ok: four streams at layer entry and before the output mixer");
-    if (ok && argc == 3) ok = mixer_gradient(&m, tokens, argv[2]);
+    if (ok && argc >= 3) {
+        int32_t mix_tokens[MIX_T];
+        for (int t = 0; t < MIX_T; t++) mix_tokens[t] = tokens[t % T];
+        // The sparse fixture has two budget groups. Its replay drops
+        // complete groups while the incomplete tail still attends.
+        ok = (m.qsa_kraw != NULL) == (argc == 4);
+        if (argc == 4)
+            ok = ok && m.qsa_ratio == 4 && m.qsa_budget == 8 && m.qsa_slot[3] == 0;
+        if (ok) ok = mixer_gradient(&m, mix_tokens, argv[2]);
+    }
     ok = ok && ple_gradient(&m, tokens);
     if (ok) puts("ok: 13 PLE4 directions, dilated history, round identity and clamped gate");
     model_free(&m);

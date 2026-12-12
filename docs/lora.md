@@ -991,13 +991,21 @@ projections, and the backward runs through the frozen experts and the
 router's softmax weights. Under `--train-gpu` the experts' products run on
 the GPU too (see "Training on the GPU" above).
 
-It refuses by name: adapters on the experts themselves, other MoE routers
-(sigmoid, group-limited, biased), shared experts, attention sinks, the Mamba-2
-hybrids (Granite 4.0 H, Nemotron-H), qwen4exp's hyper-connections, MoE on a
-DeltaNet model, Gemma's dual-branch MoE, gpt-oss's clamped SwiGLU FFN,
-removed sublayers, LayerNorm (StableLM; the backward has the RMSNorm adjoint
-only), and the derived-K and ring KV caches. `--info adapter` gives the sentence
-for the model you have.
+On supported Qwen4 text exports (`qwen4exp`), CPU cross-entropy LoRA adapts
+the DeltaNet and full-attention mixer projections. The adjoints also pass
+through the four residual streams, Layer-1 PLE, the frozen experts and
+their router weights, and the gated shared expert. Each sparse attention
+row uses its forward selection, including its incomplete tail. Use f16
+or f32 KV. Check the estimated workspace in `--info fit` before increasing
+`--train-ctx`. Training uses the trunk and refuses MTP, full-weight updates,
+distillation, DPO and device training.
+
+The trainer refuses adapters on the experts themselves and architectures
+with unsupported MoE routers, shared experts or attention sinks. It also
+refuses Mamba-2 hybrids (Granite 4.0 H, Nemotron-H), Qwen3.5-family DeltaNet
+MoE, Gemma's dual-branch MoE, gpt-oss's clamped SwiGLU FFN, removed
+sublayers, LayerNorm (StableLM), and the derived-K and ring KV caches.
+`--info adapter` gives the reason for the model you have.
 Every covered shape is pinned by a finite-difference gate in `make test` on a
 fixture that carries it.
 

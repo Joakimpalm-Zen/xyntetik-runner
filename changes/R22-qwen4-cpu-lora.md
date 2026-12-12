@@ -1,0 +1,1 @@
+- Train Qwen4 mixer LoRA adapters on the CPU with next-token cross-entropy and f16 or f32 KV. Training keeps the forward pass's sparse attention selections, and `--info fit` reports the extra RAM needed for the training window.

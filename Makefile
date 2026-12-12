@@ -1939,17 +1939,23 @@ test-qwen4-ple: $(TEST_QWEN4_PLE_SRC) $(HDR)
 TEST_QWEN4_TRAIN_GRAD_SRC = $(TEST_AUTOFIT_SRC:tests/test_autofit.c=tests/test_qwen4_train_grad.c)
 QWEN4_TRAIN_TOY = $(OBJDIR)/test-qwen4-train
 $(QWEN4_TRAIN_TOY)-split.gguf: scripts/make-test-qwen4exp.py $(GGUF_FIXTURE_LIB) | $(OBJDIR)
-	QWEN4EXP_TEST_EXPERTS=256 QWEN4EXP_TEST_USED=8 QWEN4EXP_TEST_TOPK=16 $(PYTHON) $< $@
+	QWEN4EXP_TEST_EXPERTS=256 QWEN4EXP_TEST_USED=8 QWEN4EXP_TEST_TOPK=40 $(PYTHON) $< $@
 $(QWEN4_TRAIN_TOY)-fused.gguf: scripts/make-test-qwen4exp.py $(GGUF_FIXTURE_LIB) | $(OBJDIR)
-	QWEN4EXP_TEST_EXPERTS=256 QWEN4EXP_TEST_USED=8 QWEN4EXP_TEST_TOPK=16 QWEN4EXP_TEST_FUSED=1 $(PYTHON) $< $@
+	QWEN4EXP_TEST_EXPERTS=256 QWEN4EXP_TEST_USED=8 QWEN4EXP_TEST_TOPK=40 QWEN4EXP_TEST_FUSED=1 $(PYTHON) $< $@
+$(QWEN4_TRAIN_TOY)-sparse.gguf: scripts/make-test-qwen4exp.py $(GGUF_FIXTURE_LIB) | $(OBJDIR)
+	QWEN4EXP_TEST_EXPERTS=256 QWEN4EXP_TEST_USED=8 QWEN4EXP_TEST_TOPK=8 QWEN4EXP_TEST_FUSED=1 $(PYTHON) $< $@
 $(QWEN4_TRAIN_TOY)-adapter.full.gguf: $(QWEN4_TRAIN_TOY)-split.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
 	LORA_TARGETS=qwen35 $(PYTHON) scripts/make-test-lora.py $< $(QWEN4_TRAIN_TOY)-adapter
 # Finite differences stay within the same discrete selection while the
 # selected experts' mixture weights respond to the perturbed router input.
 $(QWEN4_TRAIN_TOY)-routes.jsonl: tests/test_qwen4_train_grad.c | $(OBJDIR)
-	$(PYTHON) -c 'import json; print("\n".join(json.dumps(dict(pos=p, layer=l, experts=[0, 31, 63, 95, 127, 159, 207, 255])) for p in range(13) for l in range(4)))' > $@
+	$(PYTHON) -c 'import json; print("\n".join(json.dumps(dict(pos=p, layer=l, experts=[0, 31, 63, 95, 127, 159, 207, 255])) for p in range(38) for l in range(4)))' > $@
+$(QWEN4_TRAIN_TOY)-qsa/groups-03.i32: tests/test_qwen4_train_grad.c | $(OBJDIR)
+	mkdir -p $(dir $@)
+	$(PYTHON) -c 'import pathlib, struct; pathlib.Path("$@").write_bytes(b"".join(struct.pack("<2i", 0, (p + 1) // 4 - 1) for p in range(38)))'
 $(TEST_QWEN4_TRAIN_GRAD): $(TEST_QWEN4_TRAIN_GRAD_SRC) $(HDR) test-fit-qwen4mtp.gguf \
-                         $(QWEN4_TRAIN_TOY)-fused.gguf $(QWEN4_TRAIN_TOY)-adapter.full.gguf $(QWEN4_TRAIN_TOY)-routes.jsonl
+                         $(QWEN4_TRAIN_TOY)-fused.gguf $(QWEN4_TRAIN_TOY)-adapter.full.gguf $(QWEN4_TRAIN_TOY)-routes.jsonl \
+                         $(QWEN4_TRAIN_TOY)-sparse.gguf $(QWEN4_TRAIN_TOY)-qsa/groups-03.i32
 	$(CC) $(CFLAGS) -I src $(TEST_QWEN4_TRAIN_GRAD_SRC) -o $@ $(LDFLAGS)
 $(TEST_AUTOFIT): $(TEST_AUTOFIT_SRC) $(HDR) test-fit-mtp.gguf test-fit-qwen4mtp.gguf test-fit-qwen4mtp-paged.gguf
 	$(CC) $(CFLAGS) -I src $(TEST_AUTOFIT_SRC) -o $@ $(LDFLAGS)
@@ -4662,6 +4668,9 @@ test-gates-core-run:
 	    ./$(TEST_QWEN4_TRAIN_GRAD) $(QWEN4_TRAIN_TOY)-split.gguf $(QWEN4_TRAIN_TOY)-adapter.full.gguf
 	RUNNER_ALLOW_UNVERIFIED_QWEN4=1 RUNNER_MOE_REPLAY=$(QWEN4_TRAIN_TOY)-routes.jsonl RUNNER_TRAIN_ROWS=5 \
 	    ./$(TEST_QWEN4_TRAIN_GRAD) $(QWEN4_TRAIN_TOY)-fused.gguf $(QWEN4_TRAIN_TOY)-adapter.full.gguf
+	RUNNER_ALLOW_UNVERIFIED_QWEN4=1 RUNNER_MOE_REPLAY=$(QWEN4_TRAIN_TOY)-routes.jsonl RUNNER_TRAIN_ROWS=5 \
+	    RUNNER_QSA_REPLAY=$(QWEN4_TRAIN_TOY)-qsa \
+	    ./$(TEST_QWEN4_TRAIN_GRAD) $(QWEN4_TRAIN_TOY)-sparse.gguf $(QWEN4_TRAIN_TOY)-adapter.full.gguf sparse
 	@# R8.19: the same gates in --train-gpu's device mode (every weight
 	@# product on the GPU, batch-invariant, not the CPU's bits): its own
 	@# central differences hold its gradient only if the taped forward and

@@ -599,9 +599,10 @@ typedef struct {
     struct full_w *full;
     // D3 activation tape: [n_layer+1][tape_T][residual width] layer entries
     // and the final pre-head residual. Qwen4 stores all HC streams per row.
-    // Both tapes belong to one backward call.
+    // The tapes belong to one backward call.
     float *tape;
     float *ple4_tape;
+    uint8_t *qsa_tape;   // [slot][tape_T][packed complete groups]
     // backward-only scratch (R8.9.6): per-owner-layer dK/dV accumulated from
     // the layers that share its cache ([n_layer][T * bw_share_kvmax]), and
     // the per-layer-embedding slices for the window ([T][n_layer][n_embd_ple])
@@ -1653,6 +1654,15 @@ static inline bool model_lora_values_finite(const char *name, const float *v, in
 bool   model_lora_serve_supported(const model_t *m, char *why, size_t cap);
 bool   model_lora_train_supported(model_t *m, char *why, size_t cap);
 
+typedef struct {
+    int window;
+    uint64_t activation_tape, ple_tape, qsa_tape, scratch, adapter, total;
+} model_train_workspace;
+bool model_qwen4_train_workspace(const model_t *m, int window, int batch, int rank,
+                                 model_train_workspace *out);
+bool model_fit_qwen4_train(gguf_file *g, int window, int batch, int rank,
+                           model_train_workspace *out);
+
 // CPU training tape and Qwen4's frozen residual operators. HC takes one
 // row in reverse. The combine starts dx with the identity contribution,
 // and the mix adds the branch and injection contributions. PLE4 adds its
@@ -1671,7 +1681,6 @@ bool model_hc_mix_bw(model_t *m, const model_hc_weights *w, const float *x,
 void model_hc_combine_bw(const model_t *m, const float *inject, const float *branch,
                          const float *dy, float *dx, float *db, float *di);
 bool model_ple4_bw(model_t *m, float *dx);
-bool model_qwen4_lora_dense_grad(model_t *m, const int32_t *toks, int T, double *loss_out);
 
 bool   model_lora_slot(const model_t *m, int layer, int slot,
                        const float **a, const float **b, int *r, float *scale,
