@@ -457,7 +457,9 @@ _SKIP = re.compile(r"\b(?:skip|skipped|SKIP|SKIPPED)\b")
 _NOT_A_SKIP = re.compile(r"^\s*(?:ok\b|GATE_RECIPE\b)")
 # pytest's own summary and -ra lines: its skips are the pytest hook's to judge
 # and its failure output, the hook's own words among it ("release gate: skipped on ...")
-_PYTEST_LINE = re.compile(r"\b\d+ skipped\b|^SKIPPED \[|^(?:FAILED|ERROR) \S|^E\s|^release gate")
+_PYTEST_LINE = re.compile(
+    r'\b\d+ skipped\b|^SKIPPED \[|^(?:FAILED|ERROR) \S|^E\s|^release gate|^\S+\.xml \{"tests":\s*\d+'
+)
 # a step that failed, in the log the C check reads (R6.152.8, from an independent review): make's own `***` line (not
 # a `-` recipe's, which make ignores by design), ci-run.py's status line with a nonzero exit or a
 # timeout, and pytest's failed and errored tests, its usage errors, crashes, interrupted runs and

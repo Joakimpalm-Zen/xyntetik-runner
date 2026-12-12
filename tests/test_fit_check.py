@@ -324,13 +324,16 @@ def test_eseries_fit_excludes_only_the_row_gathered_table(runner_bin, tmp_path):
     assert "per-layer token embedding" in out
     available = re.search(r"available RAM\s+([\d.]+) GiB", out)
     if available and float(available[1]) > 0.2:
-        # Each of 64 layers owns 1 KV head of 64 f16 channels on both sides.
+        # Each of 64 layers owns 1 KV head of 64 f16 channels on both sides,
+        # plus the CPU worker pool matvec scratch reported by --info fit.
         # Rounding the live available-RAM and printed slack costs <0.01 GiB.
         kv = 64 * 64 * 2 * 2 * 512
+        scratch = re.search(r"CPU matvec scratch\s+([\d.]+) MiB", out)
+        scratch_bytes = float(scratch[1]) * (2 ** 20) if scratch else 0.0
         slack = re.search(r"verdict\s+FITS[^\n]*?([\d.]+) GiB to spare", out)
         assert slack, out
         assert abs(float(available[1]) - float(slack[1])
-                   - (total - cold + kv) / gib) < 0.011, out
+                   - (total - cold + kv + scratch_bytes) / gib) < 0.011, out
 
 
 @pytest.mark.parametrize("arch,ple_width", [("llama", 512), ("gemma4", 0)])

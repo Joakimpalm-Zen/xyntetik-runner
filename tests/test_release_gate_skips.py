@@ -787,3 +787,11 @@ def test_norm_preserves_escaped_backslash_in_param_id(tmp_path):
     assert "0 passed, 1 skipped-listed, 0 skipped-unlisted" in p.stdout, p.stdout
     assert "matches no collected test" not in p.stderr, p.stderr
 
+
+def test_c_skips_ignores_junit_json_summary_lines():
+    log = (
+        "./test-attn-bw\n"
+        '.build/ci/client-python.xml {"tests": 56, "skipped": 1, "failed": 0}\n'
+        '.build/ci/moe.xml {"tests": 29, "skipped": 0, "failed": 0}\n'
+    )
+    assert gate.c_skips(log) == []
