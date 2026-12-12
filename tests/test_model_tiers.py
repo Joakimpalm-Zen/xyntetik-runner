@@ -1225,15 +1225,36 @@ def test_tier1_release_gate_enforces_policy_gate():
         buf = io.StringIO()
         assert mt.gate(lin_doc, now, out=buf, borrowed=frozenset({"linux-x86_64-cuda"})) == []
         assert "ok" in buf.getvalue()
-    # 7. RED PROOF on today's committed roster: --check PASSES (reports), --gate REFUSES naming local 15.2.0 cells
+    # 7. CLI subprocess proof: a synthetic local-build roster reports under --check
+    # and refuses under --gate; the committed roster has zero LOCAL Linux Tier 1 cells.
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        tmp_roster = pathlib.Path(td) / "model-tiers.json"
+        lin_local = gate("2026-12-09")
+        lin_local["device_class"] = "linux-x86_64-cuda"
+        lin_local["build"] = {"binary_sha256": "3d251b97" * 8, "compiler": "15.2.0",
+                              "flags": "-O3 -march=native", "release_asset": False,
+                              "provenance": "local build"}
+        syn_doc = gated(cpu=lin_local)
+        syn_doc["rows"][0]["smoke"] = {"device_class": "linux-x86_64-cuda", "backend": "cpu"}
+        tmp_roster.write_text(json.dumps(syn_doc) + "\n", encoding="utf-8")
+        chk_syn = subprocess.run([sys.executable, str(SCRIPT), "--json", str(tmp_roster), "--check"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert chk_syn.returncode == 0, chk_syn.stdout + chk_syn.stderr
+        assert "lack release-recipe provenance" in chk_syn.stdout and "15.2.0" in chk_syn.stdout
+        gt_syn = subprocess.run([sys.executable, str(SCRIPT), "--json", str(tmp_roster),
+                                 "--gate", "--today", "2026-12-10"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert gt_syn.returncode == 1, gt_syn.stdout + gt_syn.stderr
+        assert "LOCAL" in gt_syn.stdout and "15.2.0" in gt_syn.stdout and "3d251b97" in gt_syn.stdout
     chk = subprocess.run([sys.executable, str(SCRIPT), "--check"],
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     assert chk.returncode == 0, chk.stdout + chk.stderr
-    assert "lack release-recipe provenance" in chk.stdout and "15.2.0" in chk.stdout
-    gt = subprocess.run([sys.executable, str(SCRIPT), "--gate", "--today", "2026-12-10"],
+    assert "lack release-recipe provenance" not in chk.stdout
+    gt = subprocess.run([sys.executable, str(SCRIPT), "--gate", "--today", "2026-12-12"],
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    assert gt.returncode == 1, gt.stdout + gt.stderr
-    assert "LOCAL" in gt.stdout and "15.2.0" in gt.stdout and "3d251b97" in gt.stdout
+    assert gt.returncode == 0, gt.stdout + gt.stderr
+    assert "LOCAL" not in gt.stdout
 
 
 def test_validate_manifest_refuses_new_pin_without_build_block_or_release_asset():
