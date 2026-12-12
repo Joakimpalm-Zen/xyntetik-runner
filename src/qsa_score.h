@@ -26,6 +26,7 @@
 #ifndef QSA_SCORE_H
 #define QSA_SCORE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 // The tree above for one pair of D-float vectors.
@@ -41,5 +42,34 @@ float qsa_cut(const float *sc, int cg, int gb, float *work);
 // Writes sc[0, cg) (the scores) and keep[0, cg) (1 kept, 0 not); work holds cg floats of scratch. Returns the gap.
 float qsa_select_row(const float *q, const float *keys, int H, int D, int cg, int gb,
                      float *sc, float *work, uint8_t *keep);
+
+// Host-only placement of complete QSA groups in the existing device stage.
+// The final stage group is reserved for an uncached tail. Each layer owns
+// a stable slab and can use a shared spill region for the current query.
+typedef struct {
+    int first, count;
+    int spill, tail;
+} qsa_stage_slab;
+
+typedef struct {
+    int count, missed, spill_next;
+} qsa_stage_delta;
+
+int qsa_stage_quota(int stage_rows, int ratio, int layers, int selected_groups);
+void qsa_stage_invalidate(int *tags, int count, int first_group, int end_group);
+
+// group_slot starts at -1 for each selected group. On return, clear the
+// entries named by picked[0..result.count), including on failure. misses
+// names the newly assigned groups in increasing physical slot order.
+int qsa_stage_select(qsa_stage_slab slab, int *tags, const uint8_t *keep,
+                     int first, int complete, int selected_groups,
+                     int *group_slot, int *picked, int *misses, qsa_stage_delta *result);
+
+// Pack destinations, then K rows, then any V rows. The caller provides
+// aligned storage for (n_misses * ratio + tail_rows) * (4 + k_row + v_row) bytes.
+size_t qsa_stage_pack(uint8_t *frame, const uint8_t *k, const uint8_t *v,
+                      size_t k_row, size_t v_row, int ratio,
+                      const int *misses, int n_misses, const int *group_slot,
+                      int tail_pos, int tail_slot, int tail_rows);
 
 #endif

@@ -395,6 +395,7 @@
 #define KPARAMS_k_qsa_kgroup            10
 #define KPARAMS_k_qsa_score             8
 #define KPARAMS_k_qsa_select            9
+#define KPARAMS_k_qsa_stage_scatter     6
 #define KPARAMS_k_quant_i8              7
 #define KPARAMS_k_quant_q8x             6
 #define KPARAMS_k_relu2                 2

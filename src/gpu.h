@@ -704,7 +704,7 @@ bool   gpu_recurrent_restore_row(model_t *m, int r);   // after row r of the las
 bool   gpu_mtp_bound(const model_t *m);
 bool   gpu_mtp_note_row(model_t *m, int row);
 bool   gpu_mtp_queue_pending(model_t *m, int slot);
-bool   gpu_mtp_reset_pending(model_t *m);
+bool   gpu_mtp_reset(model_t *m, int pos);
 bool   gpu_mtp_run(model_t *m, bool chained, int slot0, const int32_t *tok, int n, int pos,
                    bool want_logits);   // n <= 64 rows per call
 

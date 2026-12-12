@@ -11021,3 +11021,30 @@ extern "C" __global__ void k_attn_qsa_paged(
 }
 
 #include "kernels_ple4.cuh"
+
+// A warp restores one packed row. Preserve all code and scale bytes, including
+// rows whose packed source or cache destination is not word-aligned.
+static __device__ __forceinline__ void qsa_scatter_row(unsigned char *dst, const unsigned char *src,
+                                                       unsigned bytes, unsigned lane) {
+    if ((((ulong64)dst | (ulong64)src) & 3) == 0) {
+        for (unsigned j = lane; j < bytes / 4; j += 32)
+            ((unsigned *)dst)[j] = ((const unsigned *)src)[j];
+        lane += bytes & ~3u;
+    }
+    for (unsigned j = lane; j < bytes; j += 32) dst[j] = src[j];
+}
+
+extern "C" __global__ void k_qsa_stage_scatter(unsigned char *k, unsigned char *v,
+                                                const unsigned *slots, unsigned rows,
+                                                unsigned k_bytes, unsigned v_bytes) {
+    unsigned i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (i >= rows) return;
+    unsigned lane = threadIdx.x & 31;
+    unsigned dst = slots[i];
+    const unsigned char *pk = (const unsigned char *)(slots + rows);
+    qsa_scatter_row(k + (ulong64)dst * k_bytes, pk + (ulong64)i * k_bytes, k_bytes, lane);
+    if (v_bytes) {
+        const unsigned char *pv = pk + (ulong64)rows * k_bytes;
+        qsa_scatter_row(v + (ulong64)dst * v_bytes, pv + (ulong64)i * v_bytes, v_bytes, lane);
+    }
+}

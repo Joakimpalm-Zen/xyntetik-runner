@@ -21,6 +21,7 @@
 #include <limits.h>
 #include <string.h>
 #include <stdlib.h>
+#include "qsa_score.h"
 #include "model.h"
 #include "gguf.h"
 #include "gpu_tables.h"
@@ -1223,6 +1224,88 @@ static void test_qsa_kv_plan(void) {
 #endif
 }
 
+// Host oracle for the device's byte addresses. A selected group survives
+// an earlier miss. Then a row in that group is written at the same position
+// with new bytes, as happens when a speculative token is rejected.
+static void test_qsa_stage_delta(void) {
+    // Two distant misses and a short tail. Check the packed wire layout
+    // against canonical byte addresses, including an independently sized V.
+    const int misses[] = {1, 3}, slots[] = {-1, 0, -1, 4};
+    const uint32_t dest[] = {0, 1, 2, 3, 16, 17, 18, 19, 20, 21};
+    enum { ROWS = 10, K = 6, V = 3 };
+    uint8_t keys[22 * K], values[22 * V];
+    uint32_t frame[(sizeof(dest) + ROWS * (K + V) + 3) / 4];
+    for (size_t i = 0; i < sizeof(keys); i++) keys[i] = (uint8_t)(i + 1);
+    for (size_t i = 0; i < sizeof(values); i++) values[i] = (uint8_t)(255 - i);
+    const int source[] = {4, 5, 6, 7, 12, 13, 14, 15, 20, 21};
+    uint8_t *wire = (uint8_t *)frame;
+    size_t bytes = qsa_stage_pack(wire, keys, values, K, V, 4, misses, 2, slots, 20, 20, 2);
+    bool packed = bytes == sizeof(dest) + ROWS * (K + V) && !memcmp(frame, dest, sizeof dest);
+    for (int i = 0; i < ROWS; i++) {
+        packed &= !memcmp(wire + sizeof(dest) + i * K, keys + source[i] * K, K);
+        packed &= !memcmp(wire + sizeof(dest) + ROWS * K + i * V, values + source[i] * V, V);
+    }
+    ck(packed, "qsa pack: exact index, K and V spans with disjoint misses and short tail");
+    bytes = qsa_stage_pack(wire, keys, NULL, K, 0, 4, NULL, 0, NULL, 20, 20, 2);
+    ck(bytes == 2 * (sizeof(uint32_t) + K) && frame[0] == 20 && frame[1] == 21 &&
+       !memcmp(wire + 2 * sizeof(uint32_t), keys + 20 * K, 2 * K),
+       "qsa pack: a tail-only upload omits the absent V plane");
+    ck(qsa_stage_pack(NULL, NULL, NULL, K, V, 4, NULL, 0, NULL, 0, 0, 0) == 0,
+       "qsa pack: all hits and no tail need no upload");
+
+    ck(qsa_stage_quota(16384, 4, 10, 512) == 398 &&
+       qsa_stage_quota(16384, 4, 11, 512) == 358 &&
+       qsa_stage_quota(2052, 4, 10, 512) == 0,
+       "qsa delta: 1M ten/eleven layer quotas and small staging fallback");
+
+    enum { R = 4, N = 8 };
+    qsa_stage_slab slab = {0, 2, 4, 5};
+    int tags[4] = { 2, 5, 2, 3 };
+    int index[N], pick[3], miss[3];
+    for (int i = 0; i < N; i++) index[i] = -1;
+    const uint8_t keep[N] = { 0, 1, 0, 0, 1, 1, 0, 0 };
+    uint8_t host[N * R], device[6 * R] = {0};
+    for (int i = 0; i < N * R; i++) host[i] = (uint8_t)(i + 1);
+    memcpy(device, host + 2 * R, R);
+    memcpy(device + R, host + 5 * R, R);
+    qsa_stage_delta d;
+    bool ok = qsa_stage_select(slab, tags, keep, 0, N, 3, index, pick, miss, &d);
+    ck(ok && d.count == 3 && d.missed == 2 && pick[0] == 1 && pick[1] == 4 && pick[2] == 5 &&
+       index[1] == 0 && index[4] == 4 && index[5] == 1 &&
+       tags[2] == 2 && tags[3] == 3,
+       "qsa delta: chronological map, late hit pinned, another layer untouched");
+    if (!ok) return;
+    for (int i = 0; i < d.missed; i++)
+        memcpy(device + index[miss[i]] * R, host + miss[i] * R, R);
+    bool identical = true;
+    for (int i = 0; i < d.count; i++) {
+        int g = pick[i];
+        if (memcmp(device + index[g] * R, host + g * R, R)) identical = false;
+        index[g] = -1;
+    }
+    ck(identical, "qsa delta: cached and staged group bytes match the host");
+
+    // Rewind into the middle of group 5 and overwrite its rejected row.
+    int pos = 5 * R + 1;
+    host[pos] ^= 0x80;
+    ok = qsa_stage_select(slab, tags, keep, 0, N, 3, index, pick, miss, &d);
+    ck(ok && d.missed == 1 && device[index[5] * R + pos % R] != host[pos],
+       "qsa delta negative: skipping invalidation serves stale bytes");
+    for (int i = 0; i < d.count; i++) index[pick[i]] = -1;
+    qsa_stage_invalidate(tags, slab.count, pos / R, pos / R + 1);
+    ok = qsa_stage_select(slab, tags, keep, 0, N, 3, index, pick, miss, &d);
+    ck(ok && d.missed == 2 && miss[0] == 4 && miss[1] == 5,
+       "qsa delta: overwrite invalidates the intersecting complete group");
+    if (!ok) return;
+    for (int i = 0; i < d.missed; i++)
+        memcpy(device + index[miss[i]] * R, host + miss[i] * R, R);
+    ck(device[index[5] * R + pos % R] == host[pos],
+       "qsa delta: rewound position reads the new byte");
+    qsa_stage_invalidate(tags, 4, 2, N);
+    ck(tags[0] == 1 && tags[1] == -1 && tags[2] == -1 && tags[3] == -1,
+       "qsa delta: a host rewrite drops the suffix across all layers");
+}
+
 static void test_qsa_handover_scratch(void) {
     model_t *m = calloc(1, sizeof *m);
     ck(m != NULL, "qsa handover: alloc");
@@ -1418,9 +1501,10 @@ static void test_qsa_paged_mtp_fit(void) {
                          0, 0, 40, 0, &qp, &S);
     model_gpu_row rows[MGB_COUNT];
     int n = model_gpu_inst_rows(&S, rows);
-    uint64_t att = 0, kc = 0, vc = 0, raw = 0, grp = 0;
+    uint64_t att = 0, partials = 0, kc = 0, vc = 0, raw = 0, grp = 0;
     for (int i = 0; i < n; i++) {
         if (rows[i].id == MGB_ATT) att = rows[i].bytes;
+        if (rows[i].id == MGB_ATTN_PART) partials = rows[i].bytes;
         if (rows[i].id == MGB_KC) kc = rows[i].bytes;
         if (rows[i].id == MGB_VC) vc = rows[i].bytes;
         if (rows[i].id == MGB_QSA_KRAW) raw = rows[i].bytes;
@@ -1432,6 +1516,19 @@ static void test_qsa_paged_mtp_fit(void) {
        "paged MTP: sentinel KV and 11 raw ring/group slots");
     ck(qp.host_qsa_bytes == 1479644672ull && qp.stage_rows == 16384,
        "paged MTP: 11 host index slots, one shared staging pool");
+    const uint64_t largest_frame = 2052ull * (2 * 512 * sizeof(f16_t) + sizeof(uint32_t));
+    ck(partials == 8454144ull && largest_frame == 4210704ull &&
+       largest_frame <= partials && largest_frame <= qp.stage_rows * (qp.k_row_b + qp.v_row_b),
+       "paged MTP: existing buffers fit even the largest packed F16 frame");
+    qsa_kv_plan two = model_qsa_kv_plan(11, ctx, 64, 16, 4, 2048, 4, 128,
+                                       544, 544, 11 * ctx * 1088, 15800000000ull, 2);
+    uint64_t stage = 0;
+    for (int i = 0; i < n; i++)
+        if (rows[i].id >= MGB_QSA_STAGE_K && rows[i].id <= MGB_QSA_POS0) stage += rows[i].bytes;
+    ck(stage == 18158152ull &&
+       two.stage_kv_bytes == qp.stage_kv_bytes && two.stage_rows == qp.stage_rows &&
+       2 * stage == 36316304ull,
+       "paged MTP: one unchanged staging allocation per server slot, even with 11 indexed layers");
     gguf_tensor key = {.type = T_BF16, .scale = 1.0f, .nbytes = 33554432};
     gguf_tensor value = {.type = T_BF16, .scale = 1.0f, .nbytes = 8388608};
     layers[1].ple4_key = &key;
@@ -1527,6 +1624,7 @@ int main(int argc, char **argv) {
     test_gpu_qsa_inst_rows();
     test_qsa_kv_plan();
     test_qsa_paged_mtp_fit();
+    test_qsa_stage_delta();
     test_qsa_handover_scratch();
     moe_host_default_table();
     test_gpu_window();

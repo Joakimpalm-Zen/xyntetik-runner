@@ -83,3 +83,84 @@ float qsa_select_row(const float *q, const float *keys, int H, int D, int cg, in
     }
     return cut - dropped;
 }
+
+// A query can use its own slab and all of the spill. Even a completely
+// different keep set fits, while the other layers' tags stay resident.
+int qsa_stage_quota(int stage_rows, int ratio, int layers, int selected_groups) {
+    // At ratio >= 3, the old stage_rows-entry touched array can hold one
+    // tag per group plus two selected_groups-entry lists during decode.
+    if (ratio < 3 || layers <= 0 || selected_groups <= 0) return 0;
+    int slots = stage_rows / ratio - 1;
+    if (slots < selected_groups) return 0;
+    if (layers == 1) return slots;
+    int quota = (slots - selected_groups) / (layers - 1);
+    int share = slots / layers;
+    return quota < share ? quota : share;
+}
+
+void qsa_stage_invalidate(int *tags, int count, int first_group, int end_group) {
+    for (int i = 0; i < count; i++)
+        if (tags[i] >= first_group && tags[i] < end_group) tags[i] = -1;
+}
+
+static int qsa_stage_wanted(const uint8_t *keep, int first, int complete, int group) {
+    return group >= first && group < complete && keep[group];
+}
+
+int qsa_stage_select(qsa_stage_slab slab, int *tags, const uint8_t *keep,
+                     int first, int complete, int selected_groups,
+                     int *group_slot, int *picked, int *misses, qsa_stage_delta *out) {
+    *out = (qsa_stage_delta){ .spill_next = slab.spill };
+    // Mark all hits before placing any miss. A late keep cannot lose its
+    // slot to an earlier miss, regardless of the order of the bitmap.
+    for (int i = 0; i < slab.count; i++) {
+        int group = tags[i];
+        if (qsa_stage_wanted(keep, first, complete, group)) group_slot[group] = slab.first + i;
+    }
+    int next = 0;
+    for (int group = first; group < complete; group++) {
+        if (!keep[group]) continue;
+        if (out->count >= selected_groups) goto bad;
+        picked[out->count++] = group;
+        if (group_slot[group] >= 0) continue;
+        while (next < slab.count && qsa_stage_wanted(keep, first, complete, tags[next])) next++;
+        if (next < slab.count) {
+            tags[next] = group;
+            group_slot[group] = slab.first + next++;
+        } else {
+            if (out->spill_next >= slab.tail) goto bad;
+            group_slot[group] = out->spill_next++;
+        }
+        misses[out->missed++] = group;
+    }
+    return 1;
+bad:
+    // Some original hits may not yet be in picked[].
+    for (int group = first; group < complete; group++)
+        if (keep[group]) group_slot[group] = -1;
+    out->count = 0;
+    return 0;
+}
+
+size_t qsa_stage_pack(uint8_t *frame, const uint8_t *k, const uint8_t *v,
+                      size_t k_row, size_t v_row, int ratio,
+                      const int *misses, int n_misses, const int *group_slot,
+                      int tail_pos, int tail_slot, int tail_rows) {
+    const int rows = n_misses * ratio + tail_rows;
+    if (!rows) return 0;
+    uint32_t *dst = (uint32_t *)frame;
+    uint8_t *pk = frame + (size_t)rows * sizeof(*dst);
+    uint8_t *pv = pk + (size_t)rows * k_row;
+    int next = 0;
+    for (int i = 0; i < n_misses + (tail_rows > 0); i++) {
+        int src = i < n_misses ? misses[i] * ratio : tail_pos;
+        int slot = i < n_misses ? group_slot[misses[i]] * ratio : tail_slot;
+        int nr = i < n_misses ? ratio : tail_rows;
+        for (int r = 0; r < nr; r++) dst[next + r] = (uint32_t)(slot + r);
+        memcpy(pk + (size_t)next * k_row, k + (size_t)src * k_row, (size_t)nr * k_row);
+        if (v_row)
+            memcpy(pv + (size_t)next * v_row, v + (size_t)src * v_row, (size_t)nr * v_row);
+        next += nr;
+    }
+    return (size_t)rows * (sizeof(*dst) + k_row + v_row);
+}

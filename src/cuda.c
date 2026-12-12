@@ -52,6 +52,7 @@ static void *dl_sym(dl_t h, const char *s) { return dlsym(h, s); }
 #include "kernels_ptx80.h"   // the compute_80 TC2 kernels (kernels_sm80.cu, E1)
 #include "kernels_params.h"  // each kernel's parameter count: KPARAMS_CHECK on every launch below (R6.161.3)
 #include "pm_order.h"   // PM_IN_ORDER: sums a portable build keeps in order (R6.86)
+#include "qsa_score.h"
 
 // ------------------------------------------------- driver API (what we use)
 
@@ -545,6 +546,7 @@ typedef struct gpu_weights {
     CUfunction  f_attn_tcw;                 // its wide-head twin, head_dim 256 to 512
     CUfunction  f_attn_tcw_mla;             // and the absorbed MLA row's (R3.32)
     CUfunction  f_qsa_score, f_qsa_select, f_qsa_kgroup, f_attn_qsa, f_attn_qsa_paged; // Qwen4 sparse attention (R22.13, R22.16)
+    CUfunction  f_qsa_stage_scatter;
     CUfunction  f_kv_gather;                // one-copy decode KV write-back (X3)
     // Kernel tables indexed by ggml type id, sized past the highest type the
     // loader admits: a CPU-only type must land on a NULL slot and decline,
@@ -772,6 +774,11 @@ typedef struct {
     int        *h_qsa_grp_slot, *h_qsa_touched;
     int         h_qsa_grp_cap;
     int         qsa_dev_slots;
+    int         qsa_delta_quota;
+    size_t      qsa_pack_dev_bytes;
+    bool        qsa_pack_pending;
+    uint64_t    qsa_decode_queries, qsa_decode_hits, qsa_decode_rows, qsa_decode_h2d;
+    uint64_t    qsa_decode_index_bytes, qsa_decode_runs, qsa_decode_scatters;
     CUdeviceptr q35_mix, q35_cv, q35_z, q35_beta, q35_alpha, q35_gate;
     CUdeviceptr q35_hist, q35_state;    // persistent recurrent state per sequence
     CUdeviceptr q35_hist_prev, q35_state_prev; // pre-forward rollback snapshot
@@ -3045,6 +3052,7 @@ static bool shared_load_module(gpu_weights *w) {
         { &w->f_qsa_score,  "k_qsa_score" }, { &w->f_qsa_select, "k_qsa_select" },
         { &w->f_qsa_kgroup, "k_qsa_kgroup" }, { &w->f_attn_qsa,  "k_attn_qsa" },
         { &w->f_attn_qsa_paged, "k_attn_qsa_paged" },
+        { &w->f_qsa_stage_scatter, "k_qsa_stage_scatter" },
         { &w->f_attn_dec,   "k_attn_dec" },  { &w->f_attn_merge, "k_attn_merge" },
         { &w->f_gelu,       "k_gelu_mul" },  { &w->f_add,    "k_add" },
         { &w->f_gelu_erf,   "k_gelu_erf_mul" },
@@ -4099,6 +4107,29 @@ static inline bool dev_kv_paged(const gpu_t *g, const model_t *m, int l) {
     return g && g->qsa_paged &&
            model_qsa_indexed_layer(m, l, m->mtp_ready && m->gpu_layers == m->n_layer);
 }
+// Bulk staging and the per-layer decode tags reuse both host and device
+// staging buffers. An untagged device row is never eligible for a hit.
+static void qsa_delta_reset(gpu_t *g) {
+    if (g->qsa_delta_quota)
+        memset(g->h_qsa_touched, 0xFF, sizeof(int) * (size_t)g->qsa_delta_quota * g->qsa_dev_slots);
+}
+
+static void qsa_delta_rewind(gpu_t *g, const model_t *m, int pos) {
+    if (!g->qsa_delta_quota) return;
+    if (pos <= 0) qsa_delta_reset(g);
+    else qsa_stage_invalidate(g->h_qsa_touched, g->qsa_delta_quota * g->qsa_dev_slots,
+                              pos / m->qsa_ratio, g->h_qsa_grp_cap);
+}
+
+static void qsa_delta_invalidate_layer(gpu_t *g, const model_t *m, int layer, int pos, int n) {
+    if (!g->qsa_delta_quota) return;
+    int slot = m->qsa_slot[layer];
+    if (slot < 0 || slot >= g->qsa_dev_slots) return;
+    qsa_stage_invalidate(g->h_qsa_touched + (size_t)slot * g->qsa_delta_quota,
+                         g->qsa_delta_quota, pos / m->qsa_ratio,
+                         n > 0 && pos > 0 ? (pos + n - 1) / m->qsa_ratio + 1 : g->h_qsa_grp_cap);
+}
+
 static inline size_t dev_k_byte_off(const gpu_t *g, const model_t *m, int l) {
     if (g && g->dev_koff) return g->dev_koff[l];
     return model_k_byte_off(m, l);
@@ -4388,6 +4419,8 @@ static bool cuda_alloc_instance(gpu_t *g, const model_gpu_inst_shape *S) {
                     model_gpu_buf_name(r[i].id), r[i].bytes / 1e6, cu_err(rc));
             return false;
         }
+        if (S->qsa_paged && r[i].id == MGB_ATTN_PART)
+            g->qsa_pack_dev_bytes = (size_t)r[i].bytes;
     }
     return true;
 }
@@ -4423,8 +4456,24 @@ static bool cuda_fill_instance(model_t *m, gpu_t *g, const model_gpu_inst_shape 
             const size_t max_att = (size_t)S->qsa_max_attend;
             const size_t Gq = (size_t)S->qsa_groups;
             CK(cu.MemsetD8(g->qsa_pos0, 0, sizeof(int) * 2));
-            g->h_qsa_stage_k = malloc(st_kb ? st_kb : 1);
-            g->h_qsa_stage_v = malloc(st_vb ? st_vb : 1);
+            // Reuse the host stage as the pinned frame and the idle split
+            // attention partials as its device destination. Both sizes come
+            // from the existing allocation shape, so the cache quota stays put.
+            const size_t stage_bytes = st_kb + st_vb;
+            const size_t pack_bytes = max_att * (sizeof(uint32_t) +
+                                                S->qsa_stage_k_row + S->qsa_stage_v_row);
+            const char *delta = getenv("RUNNER_TEST_QSA_DELTA_CACHE");
+            void *pinned = NULL;
+            if (!(delta && !strcmp(delta, "0")) && pack_bytes <= stage_bytes &&
+                pack_bytes <= g->qsa_pack_dev_bytes && cu.MemAllocHost && cu.MemFreeHost &&
+                cu.MemcpyHtoDAsync && cu.StreamSynchronize) {
+                int quota = qsa_stage_quota((int)sr, m->qsa_ratio, g->qsa_dev_slots,
+                                             m->qsa_budget / m->qsa_ratio);
+                if (quota && cu.MemAllocHost(&pinned, stage_bytes) == 0)
+                    g->qsa_delta_quota = quota;
+            }
+            g->h_qsa_stage_k = g->qsa_delta_quota ? pinned : malloc(stage_bytes ? stage_bytes : 1);
+            g->h_qsa_stage_v = g->h_qsa_stage_k ? g->h_qsa_stage_k + st_kb : NULL;
             g->h_qsa_keep    = malloc(ssub * Gq);
             g->h_qsa_row_map = malloc(sizeof(int) * ssub * max_att);
             g->h_qsa_row_pos = malloc(sizeof(int) * ssub * max_att);
@@ -4439,6 +4488,7 @@ static bool cuda_fill_instance(model_t *m, gpu_t *g, const model_gpu_inst_shape 
                 goto fail;
             }
             if (Gq) memset(g->h_qsa_grp_slot, 0xFF, sizeof(int) * Gq);
+            qsa_delta_reset(g);
         }
     }
     if (S->qwen35) {
@@ -5959,11 +6009,19 @@ static void gpu_ctx_free(model_t *m, gpu_t *g) {
                 (unsigned long long)(g->ple4_host_rows * 8 * m->hc_count * m->n_embd),
                 (unsigned long long)g->ple4_barriers,
                 (unsigned long long)g->ple4_checked);
+    if (g->qsa_decode_queries && getenv("RUNNER_DEBUG_VRAM"))
+        fprintf(stderr, "qsa-decode-stage: queries=%llu hit_rows=%llu uploaded_rows=%llu h2d_bytes=%llu "
+                        "index_bytes=%llu runs=%llu scatters=%llu quota_groups=%d\n",
+                (unsigned long long)g->qsa_decode_queries, (unsigned long long)g->qsa_decode_hits,
+                (unsigned long long)g->qsa_decode_rows, (unsigned long long)g->qsa_decode_h2d,
+                (unsigned long long)g->qsa_decode_index_bytes, (unsigned long long)g->qsa_decode_runs,
+                (unsigned long long)g->qsa_decode_scatters, g->qsa_delta_quota);
     lora_dev_release(g);
     for (int i = 0; i < 2; i++) {
         if (g->gexec[i] && cu.GraphExecDestroy) cu.GraphExecDestroy(g->gexec[i]);
         if (g->graph[i] && cu.GraphDestroy) cu.GraphDestroy(g->graph[i]);
     }
+    if (g->qsa_pack_pending) cu.StreamSynchronize(g->stream);
     if (g->stream && cu.StreamDestroy) cu.StreamDestroy(g->stream);
     if (g->tap_host && cu.MemHostUnregister) cu.MemHostUnregister(g->tap_host);
     // every row of the instance table (MGB_OFF), so nothing allocated is left
@@ -5975,7 +6033,9 @@ static void gpu_ctx_free(model_t *m, gpu_t *g) {
         if (p && !(id == MGB_VC && p == g->kc)) cu.MemFree(p);
     }
     free(g->dev_koff); free(g->dev_voff);
-    free(g->h_qsa_stage_k); free(g->h_qsa_stage_v); free(g->h_qsa_keep);
+    if (g->qsa_delta_quota) cu.MemFreeHost(g->h_qsa_stage_k);
+    else free(g->h_qsa_stage_k);
+    free(g->h_qsa_keep);
     free(g->h_qsa_row_map); free(g->h_qsa_row_pos); free(g->h_qsa_row_len);
     free(g->h_qsa_grp_slot); free(g->h_qsa_touched);
     free(g->h_x); free(g->h_logits); free(g->h_moe_logits);
@@ -6216,6 +6276,7 @@ bool gpu_recurrent_upload(model_t *m) {
     gpu_t *g = m ? m->gpu : NULL;
     if (!g) return true;
     g->ple4_live = false;
+    qsa_delta_reset(g);
     if (!g->sw || !g->sw->ctx || cu.CtxSetCurrent(g->sw->ctx) != 0) return false;
     return recurrent_xfer(g, m, false, false);
 }
@@ -6271,9 +6332,12 @@ bool gpu_mtp_queue_pending(model_t *m, int slot) {
     return cu.MemcpyDtoD(g->mtp_h + (size_t)slot * hcd, g->mtp_pending, hcd) == 0;
 }
 
-bool gpu_mtp_reset_pending(model_t *m) {
+bool gpu_mtp_reset(model_t *m, int pos) {
     gpu_t *g = m->gpu;
     if (!gpu_mtp_bound(m)) return false;
+    if (dev_kv_paged(g, m, m->n_layer))
+        qsa_delta_invalidate_layer(g, m, m->n_layer, pos, 0);
+    if (pos != 0) return true;
     size_t hcd = (size_t)mtp_streams(m) * m->n_embd * sizeof(float);
     if (cu.CtxSetCurrent(g->sw->ctx) != 0) return false;
     return cu.MemsetD8(g->mtp_pending, 0, hcd) == 0;
@@ -6381,6 +6445,7 @@ bool gpu_recurrent_restore_row(model_t *m, int r) {
     gpu_t *g = m ? m->gpu : NULL;
     if (!g || !g->snap_rows || r < 0 || r >= g->snap_valid) return false;
     if (cu.CtxSetCurrent(g->sw->ctx) != 0) return false;
+    qsa_delta_rewind(g, m, m->ssm_snap_pos < 0 ? 0 : m->ssm_snap_pos + r + 1);
     if ((m->granite_hybrid || m->nemotron_h) && g->mamba_state && g->snap_ord) {
         // the round's last row wrote the live half; an earlier row's state
         // and conv window come back from its slot into the half the next
@@ -6423,6 +6488,7 @@ bool gpu_recurrent_rollback(model_t *m) {
     gpu_t *g = m ? m->gpu : NULL;
     if (!g || g->fwd_count != g->fwd_snap + 1) return false;
     if (cu.CtxSetCurrent(g->sw->ctx) != 0) return false;
+    qsa_delta_rewind(g, m, m->ssm_snap_pos);
     if (m->qwen35) {
         int convdim = 2 * m->ssm.state * m->ssm.groups + m->ssm.inner;
         size_t hist_bytes = sizeof(float) * model_rec_count(m) * (m->ssm.conv_kernel - 1) * convdim;
@@ -8854,6 +8920,9 @@ static bool tile_kv_store(gpu_t *g, model_t *m, int l, int tn, int pos, int hd,
         // The optional KV tap is allocated for trunk layers only.
         CUdeviceptr tap = l < m->n_layer ? g->tapdev : 0;
         if (dev_kv_paged(g, m, l)) {
+            // Invalidate before the host store, including an overwrite that
+            // fails after writing only one of K/V.
+            qsa_delta_invalidate_layer(g, m, l, pos, tn);
             // R22.16 PR 4: quantize through the same k_store_kv into the tiny
             // per-tile staging buffer, then copy the bit-identical rows directly
             // into canonical host m->kcache / m->vcache.
@@ -9521,23 +9590,48 @@ static bool tile_attn_qsa(gpu_t *g, model_t *m, int l, int tn, int pos,
     return ok;
 }
 
-// R22.16 PR 4: upload one bounded staged K/V batch and launch k_attn_qsa_paged.
+static bool qsa_stage_upload(gpu_t *g, int count, size_t k_row, size_t v_row) {
+    return cu.MemcpyHtoD(g->qsa_stage_k, g->h_qsa_stage_k, (size_t)count * k_row) == 0 &&
+           (!v_row || cu.MemcpyHtoD(g->qsa_stage_v, g->h_qsa_stage_v, (size_t)count * v_row) == 0);
+}
+
+static void qsa_decode_stage_count(gpu_t *g, int hits, int rows, int runs, size_t row_bytes,
+                                   bool scattered) {
+    g->qsa_decode_queries++;
+    g->qsa_decode_hits += (uint64_t)hits;
+    g->qsa_decode_rows += (uint64_t)rows;
+    g->qsa_decode_h2d += (uint64_t)rows * row_bytes;
+    g->qsa_decode_runs += (uint64_t)runs;
+    if (scattered) {
+        g->qsa_decode_index_bytes += (uint64_t)rows * sizeof(uint32_t);
+        g->qsa_decode_scatters++;
+    }
+}
+
+static bool qsa_delta_scatter(gpu_t *g, unsigned rows, unsigned k_row, unsigned v_row) {
+    size_t bytes = (size_t)rows * (sizeof(uint32_t) + k_row + v_row);
+    if (cu.MemcpyHtoDAsync(g->attn_part, g->h_qsa_stage_k, bytes, g->stream) != 0) return false;
+    g->qsa_pack_pending = true;
+    void *args[] = { &g->qsa_stage_k, &g->qsa_stage_v, &g->attn_part, &rows, &k_row, &v_row };
+    KPARAMS_CHECK(k_qsa_stage_scatter, args);
+    return launch(g, g->sw->f_qsa_stage_scatter, (rows + 3) / 4, 1, 1, 128, args);
+}
+
+// Upload the compacted row map, then the packed misses when present. The
+// scatter and paged attention run in order on the same stream.
 static bool qsa_paged_flush_batch(gpu_t *g, model_t *m, int b_pos, int q_off, int bn,
-                                  int n_staged, int max_attend, size_t k_row, size_t v_row,
+                                  int n_staged, int packed_rows, int max_attend, size_t k_row, size_t v_row,
                                   int q_dim, int xdim, const attn_args *aa, CUdeviceptr sinks) {
     if (bn <= 0) return true;
-    if (g->stream && cu.StreamSynchronize(g->stream) != 0) return false;
-    if (n_staged > 0) {
-        if (cu.MemcpyHtoD(g->qsa_stage_k, g->h_qsa_stage_k, (size_t)n_staged * k_row) != 0)
-            return false;
-        if (v_row > 0 && cu.MemcpyHtoD(g->qsa_stage_v, g->h_qsa_stage_v, (size_t)n_staged * v_row) != 0)
-            return false;
-    }
+    if (!packed_rows && g->stream && cu.StreamSynchronize(g->stream) != 0) return false;
+    if (n_staged > 0 && !qsa_stage_upload(g, n_staged, k_row, v_row)) return false;
     size_t map_b = sizeof(int) * (size_t)bn * (size_t)max_attend;
     if (cu.MemcpyHtoD(g->qsa_row_map, g->h_qsa_row_map, map_b) != 0 ||
         cu.MemcpyHtoD(g->qsa_row_pos, g->h_qsa_row_pos, map_b) != 0 ||
         cu.MemcpyHtoD(g->qsa_row_len, g->h_qsa_row_len, sizeof(int) * (size_t)bn) != 0 ||
         cu.MemcpyHtoD(g->qsa_pos0 + sizeof(int), &b_pos, sizeof(int)) != 0)
+        return false;
+    if (packed_rows && !qsa_delta_scatter(g, (unsigned)packed_rows, (unsigned)k_row, (unsigned)v_row))
         return false;
     attn_args a = *aa;
     CUdeviceptr qs = g->q + (size_t)q_off * (size_t)q_dim * sizeof(float);
@@ -9550,6 +9644,52 @@ static bool qsa_paged_flush_batch(gpu_t *g, model_t *m, int b_pos, int q_off, in
                    &map_stride, &att_stride };
     KPARAMS_CHECK(k_attn_qsa_paged, pa);
     return launch(g, g->sw->f_attn_qsa_paged, (unsigned)m->n_head, (unsigned)bn, 1, 256, pa);
+}
+
+static bool qsa_paged_decode_delta(gpu_t *g, model_t *m, int slot, int pos, int t0,
+                                   int complete, const uint8_t *keep, const uint8_t *k, const uint8_t *v,
+                                   size_t k_row, size_t v_row, int q_dim, int xdim,
+                                   const attn_args *aa, CUdeviceptr sinks) {
+    const int ratio = m->qsa_ratio, quota = g->qsa_delta_quota;
+    const int max_groups = m->qsa_budget / ratio, max_attend = m->qsa_budget + ratio;
+    const qsa_stage_slab slab = {slot * quota, quota, g->qsa_dev_slots * quota,
+                                  g->qsa_plan.stage_rows / ratio - 1};
+    int *picked = g->h_qsa_touched + slab.spill;
+    int *misses = picked + max_groups;
+    qsa_stage_delta delta;
+    bool ok = qsa_stage_select(slab, g->h_qsa_touched + slab.first, keep, t0 / ratio,
+                               complete, max_groups, g->h_qsa_grp_slot, picked, misses, &delta);
+
+    int tail_pos = complete * ratio;
+    if (tail_pos < t0) tail_pos = t0;
+    int tail_rows = pos - tail_pos + 1;
+    int tail_slot = delta.spill_next * ratio;
+    int n = 0;
+    for (int i = 0; ok && i < delta.count; i++) {
+        int group = picked[i], row = group * ratio, base = g->h_qsa_grp_slot[group] * ratio;
+        for (int r = 0; r < ratio; r++) {
+            if (row + r < t0) continue;
+            g->h_qsa_row_map[n] = base + r;
+            g->h_qsa_row_pos[n++] = row + r;
+        }
+    }
+    for (int i = 0; ok && i < tail_rows; i++) {
+        g->h_qsa_row_map[n] = tail_slot + i;
+        g->h_qsa_row_pos[n++] = tail_pos + i;
+    }
+    g->h_qsa_row_len[0] = n;
+    int rows = delta.missed * ratio + tail_rows;
+    if (ok) {
+        qsa_stage_pack(g->h_qsa_stage_k, k, v, k_row, v_row, ratio, misses, delta.missed,
+                       g->h_qsa_grp_slot, tail_pos, tail_slot, tail_rows);
+        ok = qsa_paged_flush_batch(g, m, pos, 0, 1, 0, rows, max_attend, k_row, v_row,
+                                   q_dim, xdim, aa, sinks);
+    }
+    for (int i = 0; i < delta.count; i++) g->h_qsa_grp_slot[picked[i]] = -1;
+    if (ok) qsa_decode_stage_count(g, (delta.count - delta.missed) * ratio,
+                                    rows, rows > 0, k_row + v_row, rows > 0);
+    else qsa_delta_reset(g);
+    return ok;
 }
 
 // Paged QSA attention over [pos, pos + tn): runs k_qsa_score -> k_qsa_select on
@@ -9571,7 +9711,19 @@ static bool tile_attn_qsa_paged(gpu_t *g, model_t *m, int l, int tn, int pos,
         G != g->h_qsa_grp_cap || score_sub > ATT_COLS ||
         k_row > g->qsa_stage_k_row || v_row > g->qsa_stage_v_row) return false;
     const uint8_t *h_kc = (const uint8_t *)m->kcache + model_k_byte_off(m, l);
-    const uint8_t *h_vc = (const uint8_t *)m->vcache + model_v_byte_off(m, l);
+    const uint8_t *h_vc = v_row ? (const uint8_t *)m->vcache + model_v_byte_off(m, l) : NULL;
+    const bool sparse_decode = tn == 1 && (pos + 1) / R > gb;
+    // A cached group must use the common physical row stride. Other shapes
+    // and prefill use the original whole-stage batches and clear the tags.
+    const bool delta = sparse_decode && g->qsa_delta_quota > 0 && slot < g->qsa_dev_slots &&
+                       !model_kv_is_ring(m, l) &&
+                       k_row == g->qsa_stage_k_row && v_row == g->qsa_stage_v_row;
+    if (!delta) {
+        // Bulk staging can write the same host frame before its first flush.
+        if (g->qsa_pack_pending && cu.StreamSynchronize(g->stream) != 0) return false;
+        g->qsa_pack_pending = false;
+        qsa_delta_reset(g);
+    }
     const bool replay = model_qsa_replay_on();
     const bool trace  = model_qsa_trace_on();
     CUdeviceptr kgrp_slot = g->qsa_kgrp + (size_t)slot * (size_t)G * (size_t)D * sizeof(float);
@@ -9612,7 +9764,9 @@ static bool tile_attn_qsa_paged(gpu_t *g, model_t *m, int l, int tn, int pos,
             ok = ok && launch(g, g->sw->f_qsa_select, (unsigned)sn, 1, 1, 1024, p2);
             if (!ok) break;
 
-            if (g->stream && cu.StreamSynchronize(g->stream) != 0) { ok = false; break; }
+            if ((g->stream || g->qsa_pack_pending) &&
+                cu.StreamSynchronize(g->stream) != 0) { ok = false; break; }
+            g->qsa_pack_pending = false;
             int h_fault[ATT_COLS];
             if (cu.MemcpyDtoH(h_fault, g->qsa_fault, sizeof(int) * (size_t)sn) != 0) { ok = false; break; }
             for (int i = 0; i < sn; i++)
@@ -9648,10 +9802,17 @@ static bool tile_attn_qsa_paged(gpu_t *g, model_t *m, int l, int tn, int pos,
             }
         }
 
+        if (delta) {
+            int t0 = aa->window > 0 && pos >= aa->window ? pos - aa->window + 1 : 0;
+            ok = h_masked_i[0] && qsa_paged_decode_delta(g, m, slot, pos, t0, stride, g->h_qsa_keep,
+                                                        h_kc, h_vc, k_row, v_row, q_dim, xdim, aa, sinks);
+            break;
+        }
+
         int b0 = 0, n_staged = 0;
         for (int i = 0; i < sn && ok; i++) {
             if (i > b0 && n_staged + max_attend > stage_cap) {
-                ok = qsa_paged_flush_batch(g, m, pos + s + b0, s + b0, i - b0, n_staged,
+                ok = qsa_paged_flush_batch(g, m, pos + s + b0, s + b0, i - b0, n_staged, 0,
                                            max_attend, k_row, v_row, q_dim, xdim, aa, sinks);
                 for (int ti = 0; ti < n_touched; ti++)
                     g->h_qsa_grp_slot[g->h_qsa_touched[ti]] = -1;
@@ -9716,8 +9877,11 @@ static bool tile_attn_qsa_paged(gpu_t *g, model_t *m, int l, int tn, int pos,
             g->h_qsa_row_len[bi] = mlen;
         }
         if (ok && b0 < sn) {
-            ok = qsa_paged_flush_batch(g, m, pos + s + b0, s + b0, sn - b0, n_staged,
+            ok = qsa_paged_flush_batch(g, m, pos + s + b0, s + b0, sn - b0, n_staged, 0,
                                        max_attend, k_row, v_row, q_dim, xdim, aa, sinks);
+            if (ok && sparse_decode)
+                qsa_decode_stage_count(g, 0, n_staged, n_staged > 0 ? 1 + (v_row > 0) : 0,
+                                       k_row + v_row, false);
         }
         // Forget every staged group even on failure. The next call may be
         // another layer or the predictor at a rewound/provisional position.
@@ -9725,6 +9889,7 @@ static bool tile_attn_qsa_paged(gpu_t *g, model_t *m, int l, int tn, int pos,
             g->h_qsa_grp_slot[g->h_qsa_touched[ti]] = -1;
         n_touched = 0;
     }
+    if (!delta || !ok) qsa_delta_reset(g);
     free(h_sc);
     free(h_q);
     return ok;
@@ -13342,6 +13507,7 @@ void gpu_kv_host_wrote(model_t *m, int lo) {
     gpu_t *g = m ? m->gpu : NULL;
     if (!g) return;
     if (lo < 0) lo = 0;
+    qsa_delta_rewind(g, m, lo);
     kv_dirty_clamp_below(g, m, lo);
     if (lo < g->kv_rows) g->kv_rows = lo;
 }
@@ -14350,6 +14516,7 @@ static bool mamba_snap_ready(gpu_t *g, model_t *m, int n) {
 static bool cuda_fwd_prepare(gpu_t *g, model_t *m, int n, int pos) {
     if (g->rope_set < 0) return false;   // a table the device does not hold (gpu_rope_changed)
     if (cu.CtxSetCurrent(g->sw->ctx) != 0) return false;
+    if (pos < g->kv_rows) qsa_delta_rewind(g, m, pos);
     g->xh_src = 0;
     if (m->qwen35 && pos == 0) {
         int convdim = 2 * m->ssm.state * m->ssm.groups + m->ssm.inner;
