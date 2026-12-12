@@ -3403,6 +3403,24 @@ examples, one completion shared by more than half of them, `--lr` above twice th
 default, short completions without an end-of-turn token; see
 [Train the GGUF you actually serve](#train-the-gguf-you-actually-serve)).
 
+**Qwen4 CPU LoRA.** A checked `qwen4exp` text export can train with
+`runner train DATA -m MODEL --gpu off` using next-token cross-entropy.
+Adapters attach to the Gated DeltaNet projections and attention Q, K, V and
+output projections, including the gate rows interleaved with Q. The base
+weights, expert routers, PLE table and sparse attention indexer stay frozen.
+The backward uses each row's selected groups and the incomplete tail from
+the forward. KV defaults to f16. Use `--kv-f32` with `runner train` or
+`--train-kv-f32` with `--train` for f32 KV on the CPU. MTP, full-weight
+training, teacher distillation, DPO and device training are refused. Check
+the file with `--info adapter --gpu off`. Training records support exact
+checkpoint resume and segment replay on the same binary.
+
+`--info fit --gpu off --train-ctx N --lora-rank R` estimates the additional
+CPU training workspace, including the four-stream activation tape, PLE and
+sparse selection tapes, scratch and optimizer state. Choose a window that
+leaves this much RAM once the model and KV are loaded. The training command
+checks the estimate against available RAM before the first step.
+
 `--full` (`--train-full`) trains the weights themselves in place of an adapter: every
 dense projection (attention q/k/v/o, FFN gate/up/down) of an F32 file gets an f32 master
 with AdamW state, and `--out` is a variant, the `-m` file with the trained tensors
@@ -3944,6 +3962,11 @@ reached because the fit refused, is `null` (an empty list for `gates` and `notes
 | `gates` | list | inference gates that hold this file even when it fits; each with `code` and `message` |
 | `notes` | list | qualifications of the estimate; each with `code` and `message` (the text report's words) |
 | `detail` | object or null | a planner's own breakdown, keyed by architecture; null for the common planner |
+
+`estimate.training`, when present, gives the CPU LoRA workspace for Qwen4
+at `window` tokens. The `activation_tape_bytes`, `ple4_tape_bytes`,
+`qsa_tape_bytes`, `scratch_bytes` and `adapter_bytes` sum to
+`workspace_bytes`. This memory is additional to the inference estimate.
 
 **Plans.** `plans.host` is the plan with every layer on the host, and `plans.device` the plan a discrete GPU load
 would make (null when there is none: no GPU, `--gpu off`, or a file the load runs on the CPU, which a
