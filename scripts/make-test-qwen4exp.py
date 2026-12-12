@@ -15,6 +15,8 @@ and QWEN4EXP_TEST_HC_BF16=1 (below).
 QWEN4EXP_TEST_FUSED=1 writes the published projection layout.
 QWEN4EXP_TEST_TOPK sets the indexer's top_k (default 2048).
 QWEN4EXP_TEST_PLE_SCALE=1 stores half-size table values and a scale of two.
+QWEN4EXP_TEST_CONTROL_TAGS=1 adds the chat delimiters as control tokens and
+makes greedy chat emit R, the thinking close, A and EOS from the primed prompt.
 QWEN4EXP_TEST_METADATA_SPLIT=1 writes three parts at the output prefix,
 with metadata in part 1, trunk tensors in part 2 and the table in part 3.
 """
@@ -61,6 +63,11 @@ PLE_ROWS = PLE_OFF[-1] + PLE_VOCAB[-1]
 PLE_MULT = [23703573157769, 20109073645365, 8052911324071]   # the release file's
 VOCAB = ["<unk>", "<s>", "</s>"] + [f"<0x{i:02X}>" for i in range(256)]
 TTYPE = [2, 3, 3] + [6] * 256
+CONTROL_TAGS = os.environ.get("QWEN4EXP_TEST_CONTROL_TAGS") == "1"
+if CONTROL_TAGS:
+    tags = ["<tool_call>", "</tool_call>", "<think>", "</think>", "<|im_start|>", "<|im_end|>"]
+    VOCAB += tags
+    TTYPE += [3] * len(tags)  # GGUF_TOKEN_TYPE_CONTROL
 
 
 seed = int(os.environ.get("QWEN4EXP_TEST_SEED", "0x4e"), 0)
@@ -76,6 +83,8 @@ def vals(xs): return struct.pack(f"<{len(xs)}f", *xs)
 # mean/2, the combine weight 1), the expert and shared-expert down
 # projections, the attention output projection, the DeltaNet out projection.
 ZERO = set(filter(None, os.environ.get("QWEN4EXP_TEST_ZERO", "").split(",")))
+if CONTROL_TAGS:
+    ZERO.update(("ple", "hc", "moe", "attn", "lin"))
 # QWEN4EXP_TEST_MTP=1 appends the NextN/MTP block (a full-attention block at
 # index LAYERS plus the head's eh_proj/enorm/hnorm/hc_head mixer), declared
 # with nextn_predict_layers 1 as llama.cpp's converter does; block_count
@@ -114,8 +123,20 @@ def add(ts, name, dims, payload=None):
 
 HCD = HC * E
 t = []
-add(t, "token_embd.weight", [E, len(VOCAB)])
-add(t, "output.weight", [E, len(VOCAB)])
+if CONTROL_TAGS:
+    # Each input token has one distinct nonzero embedding coordinate. Only
+    # its successor reads that coordinate in the otherwise zero output head.
+    chain = [VOCAB.index("<think>"), ord("R") + 3, VOCAB.index("</think>"), ord("A") + 3, 2]
+    embd = [0.] * (E * len(VOCAB))
+    output = [0.] * len(embd)
+    for i, (token, successor) in enumerate(zip(chain, chain[1:])):
+        embd[E * token + i] = 1.
+        output[E * successor + i] = 1.
+    add(t, "token_embd.weight", [E, len(VOCAB)], vals(embd))
+    add(t, "output.weight", [E, len(VOCAB)], vals(output))
+else:
+    add(t, "token_embd.weight", [E, len(VOCAB)])
+    add(t, "output.weight", [E, len(VOCAB)])
 # the head mixer replaces output_norm; gammas are stored (1 + w) folded
 add(t, "output_hc_norm.weight", [HCD], ones(HCD))
 add(t, "output_hc_down.weight", [HCD, HC_LR])
@@ -247,6 +268,8 @@ kvs = [
 ]
 if FUSED:
     kvs.extend([kab(f"{A}.attention.recurrent_layers", recurrent), ks("tokenizer.ggml.pre", "qwen4")])
+if CONTROL_TAGS:
+    kvs.append(ks("tokenizer.chat_template", "{# Qwen4 Jinja chat template for compatibility only #}"))
 if os.environ.get("QWEN4EXP_TEST_METADATA_SPLIT") == "1":
     table = [tensor for tensor in t if tensor[0].startswith("per_layer_token_embd.")]
     trunk = [tensor for tensor in t if not tensor[0].startswith("per_layer_token_embd.")]

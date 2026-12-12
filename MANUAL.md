@@ -5361,6 +5361,10 @@ is the request-level form of `--think`/`--think off`. Omitting it is not the
 same as sending `false`: an absent field renders whatever the model family's
 own reference template renders, and that default differs per family, so
 collapsing "unspecified" onto one of them would misrender the other.
+Qwen4 chat separates reasoning, answer text and native tool calls when the
+GGUF marks the delimiters as control tokens. This applies to buffered and
+streamed API turns. Interactive chat also separates reasoning from answer
+text.
 Qwen3 history also retains the reference template's empty
 `<think>\n\n</think>` block before a trailing historical assistant answer;
 this is replay framing, independent of whether the new turn enables thinking.

@@ -74,8 +74,7 @@ typedef struct {
     // logprob tables instead of decoding to nothing. Never under a
     // constraint; the validator's byte stream stays the decoded one.
     bool render_special;
-    // Control ids a parse-only tool protocol reads by spelling: decoded to
-    // their vocabulary text although control (LFM2's two call markers).
+    // Control ids the active reasoning or tool parser reads by spelling.
     // Live for one request; engine_request_defaults clears them.
     int  spell_ids[8];
     int  n_spell;
@@ -144,6 +143,7 @@ typedef struct {
     int     constraint_tag_match, constraint_close_match;
     int     think_start_id;     // control-token reasoning open, e.g. Inkling <|content_thinking|>
     int     think_end_id;       // single control-token reasoning close (<|eom|>, <|end_message|>)
+    int     think_close_control; // a decoded-empty spelling of think_close for the constraint
     int     prelude_max, prelude_count;
     // R4.12.16 reasoning budget (budget forcing, s1-style). A distilled
     // student can state its answer in the first sentence of a reasoning turn
@@ -447,6 +447,7 @@ void engine_release(engine *e);
 bool   engine_init(engine *e, model_t *m, tokenizer *tok, sampler *smp);
 // Rebind control-token reasoning markers after template_bind_think_tags.
 void   engine_bind_think_tokens(engine *e);
+void   engine_spell_control(engine *e, const char *spelling);
 void   engine_reset(engine *e); // clear KV position + sampler + json state
 // Every option one REQUEST sets on the engine, back to its default: the
 // stops, the schema and JSON mode, ignore_eos, the reasoning budget and its

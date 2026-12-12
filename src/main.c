@@ -8003,7 +8003,26 @@ static int run_verify_replay(cli_opts *o, cli_run *rt, cli_verify *vr, const cha
     // replay decodes the same bytes, or every such turn would read MISMATCH
     rt->e.spell_think = vserve && think_split_is_control(rt->m.think_open, rt->m.split_open,
                                                          vchat, rt->e.schema || rt->e.json_mode);
-    if (vserve && vchat && vtmpl == TMPL_INKLING2 && !rt->e.schema && !rt->e.json_mode)
+    // The receipt carries only the ids that turn spelled for its parsers.
+    // Preserve the implicit Inkling rule for receipts that predate the field.
+    jv *spell_ids = jv_get(vserve, "spell_ids");
+    if (spell_ids) {
+        int cap = (int)(sizeof rt->e.spell_ids / sizeof *rt->e.spell_ids);
+        bool valid = vchat && !rt->e.schema && !rt->e.json_mode &&
+                     spell_ids->type == J_ARR && spell_ids->n <= cap;
+        for (int i = 0; valid && i < spell_ids->n; i++) {
+            int32_t id;
+            valid = record_token(spell_ids->items[i], rt->m.n_vocab, &id) &&
+                    tok_is_control(&rt->tok, id);
+            if (valid) rt->e.spell_ids[rt->e.n_spell++] = id;
+        }
+        if (!valid) {
+            fprintf(stderr, "UNVERIFIABLE: malformed serve.spell_ids\n");
+            think_free(&rs.ts);
+            jv_free(vr->rec);
+            return 3;
+        }
+    } else if (vserve && vchat && vtmpl == TMPL_INKLING2 && !rt->e.schema && !rt->e.json_mode)
         rt->e.n_spell = template_inkling_spell_ids(
             &rt->tok, rt->e.spell_ids,
             (int)(sizeof rt->e.spell_ids / sizeof *rt->e.spell_ids),
@@ -9457,6 +9476,11 @@ static int run_chat(cli_opts *o, cli_run *rt, int tmpl_override) {
         // spelled for the split, by the same rule (R2.15)
         rt->e.spell_think = think_split_is_control(rt->m.think_open, rt->m.split_open, true,
                                                    rt->e.schema || rt->e.json_mode);
+        rt->e.n_spell = 0;
+        if (!rt->e.schema && !rt->e.json_mode) {
+            engine_spell_control(&rt->e, rt->m.think_open);
+            engine_spell_control(&rt->e, rt->m.think_close);
+        }
         if (tmpl == TMPL_INKLING2 && !rt->e.schema && !rt->e.json_mode) {
             int hdr_stops[4];
             int nh = template_inkling_turn_header_stops(&rt->tok, hdr_stops, 4);

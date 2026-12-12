@@ -5256,6 +5256,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_qwen35moe.py \
     tests/test_qwen36_preserve_thinking.py \
     tests/test_qwen3_coder_tools.py \
+    tests/test_qwen4_control_tags.py \
     tests/test_qwen4_qsa.py \
     tests/test_qwen4_reference.py \
     tests/test_qwen4_reference_compare.py \
