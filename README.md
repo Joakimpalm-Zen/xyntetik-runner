@@ -74,9 +74,9 @@ It takes about a minute to try: [quick start](#quick-start).
   <a href="docs/community-results.md">Community results</a>
 </p>
 
-> **Published release: 1.24.0.** This release makes long-context prompt and decode faster on Inkling 2 Mini's opt-in CUDA route (`RUNNER_INKLING2_CUDA=1`). The two-pass prompt core and the one-query decode core preserve the previous arithmetic. Row-blocked dense prompt products, a wider q8 decode core, grouped decode projections and merged decode uploads now run by default where supported. The CPU remains the default backend for Inkling 2 Mini. CUDA still needs enough device memory for whole placement, and CPU and CUDA logits are compared within a tolerance. See the [CHANGELOG](CHANGELOG.md) for all changes and known limits.
+> **Published release: 1.25.0.** This release adds Qwen4-35B-A3B MoE support on CPU and CUDA (hyper-connections, DeltaNet, Qwen Sparse Attention with paged host backing up to 1M context, Layer-1 per-layer embeddings, multi-token prediction, and control-tag thinking and tool-call parsing), adds CUDA decode microbatching for dense, MoE, and LoRA workloads, and hardens multi-slot VRAM accounting and release-gate verification. Qwen4 sparse attention paging and multi-token prediction require compatible quantized layouts and device memory headroom, and CUDA and CPU logits are compared within tolerance. See the [CHANGELOG](CHANGELOG.md) for all changes and known limits.
 
-> **Version `1.24.0`.** The command line, the HTTP API, the record formats and
+> **Version `1.25.0`.** The command line, the HTTP API, the record formats and
 > the model files that load stay compatible across 1.x
 > ([versioning policy](docs/versioning.md)). This page is the short version;
 > every flag, endpoint, limit and measurement is in the [manual](MANUAL.md).
@@ -508,7 +508,7 @@ passing evaluation made for those exact bytes.
 git clone https://github.com/Joakimpalm-Zen/xyntetik-runner
 cd xyntetik-runner
 make
-./runner --version   # -> runner 1.24.0
+./runner --version   # -> runner 1.25.0
 ```
 
 Linux, macOS and Windows. NVIDIA GPUs need a driver with CUDA 13.0 support
