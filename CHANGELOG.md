@@ -11,6 +11,675 @@ file each, until the release folds them in below. Add a new entry there, not her
 
 ## Unreleased
 
+## v1.25.0 - 2026-12-12
+
+Runner 1.25.0 adds Qwen4-35B-A3B MoE support on CPU and CUDA (hyper-connections, DeltaNet, Qwen Sparse Attention with paged host backing up to 1M context, Layer-1 per-layer embeddings, multi-token prediction, and control-tag thinking and tool-call parsing), adds CUDA decode microbatching for dense, MoE, and LoRA workloads, and hardens multi-slot VRAM accounting and release-gate provenance.
+
+### What changed
+
+- CUDA by-expert prefill is enabled by default for fully offloaded Qwen4 when every routed bank is unscaled IQ3_XXS and the workspace fits. Qwen4 files with IQ2_S or IQ3_S routed banks keep fused prefill by default. Use `RUNNER_MOE_TWIN=1` to opt in on supported files or `RUNNER_MOE_TWIN=0` to use fused prefill.
+
+- CUDA paged sparse attention on Qwen4 reuses staged key and value blocks during single-token decode. Each indexed layer uploads misses and incomplete tails in one packed copy using the existing GPU staging budget.
+
+- Fix Qwen4 chat replies that kept the answer and tool calls inside reasoning when the GGUF stored the delimiters as control tokens. Chat Completions, Messages and Responses now return the separate channels in buffered and streamed replies. Interactive chat shows the answer after reasoning ends.
+
+- Portable x86 CUDA builds can stage token and Engram inputs together and run Qwen4 Layer 1 PLE on the device during single-token decode with supported BF16 projections. Fit reserves its device memory after full model placement.
+
+- Qwen4 CUDA uses one Q8_0 projection launch for contiguous hyper-connection
+  down and inject weights during single-token decode.
+
+- `--prune-experts` now quantizes kept rows in rank-3 expert banks across
+  the workers selected by `-t N`. The output GGUF is byte-identical to a
+  single-threaded rewrite.
+
+- **A `qwen4exp` file whose rope dimension exceeds its indexer key length is refused by name at load and in `--info fit` (R22).**
+  It would otherwise index past the indexer's buffer. No published file has that shape.
+
+- Qwen4 paged sparse attention now includes the optional indexed NextN MTP head, keeping its KV rows on the host and removing the head's full-context attention scratch when every attention block is paged. The existing checked context limit is unchanged.
+
+- Qwen4 expert pruning now validates every block's expert counts and banks, including the optional NextN head; a file with pruned experts is no longer treated as the checked Qwen4-35B-A3B and loads only with RUNNER_ALLOW_UNVERIFIED_QWEN4=1. Derive accepts strict type plans and records the types actually written, and the pruning-plan tool can require complete trunk coverage while preserving NextN.
+
+- The GGUF splitter now streams large files in bounded memory, supports a maximum shard size and intact tensor isolation, and can write a shard checksum manifest. Qwen4 fit estimates include the MTP index on the host and account for the HC output and predictor projections without counting them twice.
+
+- **Reserve CPU matvec scratch before inference (R6.161.21).** Batched CPU matrix products now reuse a bounded scratch area per worker, sized at model load and included in the memory fit estimate. If required scratch is unavailable, inference reports an error instead of silently changing floating-point summation order. The normal arithmetic is unchanged, including for routed experts.
+
+- **Qwen4-35B-A3B now runs unasked on CUDA up to 33,215 tokens (R22.13).**
+  - **What changes:** Checked Qwen4-35B-A3B text exports no longer require `RUNNER_ALLOW_UNVERIFIED_QWEN4=1` on CUDA and are no longer held to the 2,048-token dense window on CUDA. Both CPU and CUDA now run Qwen4's sparse attention (QSA) up to 33,215 tokens, including automatic paged sparse-attention K/V on CUDA when VRAM is tight and sparse attention on the MTP draft head (`--mtp`) matching the CPU route. Unchecked Qwen4 geometries and device backends without checked QSA remain behind `RUNNER_ALLOW_UNVERIFIED_QWEN4=1`.
+  - **Verification:** Verified unasked against the publisher's float32 reference on the lossless BF16 Qwen4-35B-A3B export:
+    - Default hybrid placement (`--gpu auto`, 8/40 layers with experts on CUDA, 32/40 layers on host): under replay at `--kv f32`, `gold raw` (1,999 positions) mean KLD `9.30e-12` (`1,999/1,999` top-1 equal, `15,992/15,992` exact GPU routing matches) and `gold chat` (1,881 positions) mean KLD `3.66e-12` (`1,881/1,881` top-1 equal, `15,048/15,048` exact GPU routing matches, `0` disallowed); at default `--kv f16`, `gold raw` mean KLD `2.66e-08` (`1,998/1,999` top-1 equal, matching CPU's `2.7e-08` f16 cache rounding); unimposed `--kv q8` `gold raw` mean KLD `0.0156` (`99.39%` top-1 at margin `>= 0.5` nat).
+    - Full attention offload (`--gpu auto --cpu-moe --kv f32`, 40/40 attention layers and all 10 QSA layers on CUDA, 40/40 expert layers on host): under replay, `gold raw` mean KLD `1.01e-11` (`1,999/1,999`), `gold chat` `6.59e-12` (`1,881/1,881`), `64-wide steps` `8.96e-12` (`4,352/4,352`), `depth` `2.51e-10` (`32,773/32,773`), and `depth chat` `1.78e-10` (`33,214/33,214`), with `0` top-1 flips across all `76,217` scored `--kv f32` positions; unimposed `--kv q8` `gold raw` mean KLD `0.0155` (`99.26%` top-1 at margin `>= 0.5` nat) and `gold chat` `0.0119` (`99.46%` at margin `>= 0.5` nat).
+    - Paged vs resident QSA K/V at 33,215 tokens (`depth chat`, `--gpu auto --kv f32`, `16,384`-row staging buffer): verified bit-for-bit identical across all 40 layers through the full `33,215`-token cap (`0` byte diffs across all `33,214` scored rows, all `50` QSA trace files over `31,163` sparse rows per layer including `16,831` rows past the staging-buffer wrap, and all `1,328,560` MoE trace lines on a 40/40 all-on-card quantized Qwen4-35B-A3B export, `UD-IQ2_S`, corroborated by BF16 `--cpu-moe` bit-identity through `25,546` across all 40 layers and through `33,214` across `L00..L16`).
+  - **Long-context note:** On 33K-token texts, deep layers (23..39) show a directly measured `1.95x` median (`2.32x` mean across 74 measured group-score cases) wider float32 score spread against the publisher's reference on CUDA than on CPU (`4.6x` mean replay output KLD, still `400x` below `1e-7` with `0/76,217` top-1 flips; unimposed 33K runs read `1.74x` CPU's mean KLD on `depth` and `1.76x` on `depth chat`, with `99.99%` and `99.85%` top-1 agreement at margin `>= 0.5` nat). Deep-layer above-`tau` group and router ties and multi-swap cut ties in the 33K replay check were classified using this measured after-result deep-layer `2D` band (using each layer's median measured `2D` as the chosen `tau` for the `83/99` group records without a same-position dump, where `38/99` exceed the layer minimum, and the `p20671` spike CPU router `2D` as a generous bound for the `9/14` quiet-position router swaps, which sit `14x` to `360x` below it).
+
+- **CUDA decode microbatching supports Mellum 2.1 and compatible sparse MoE models (R3.82.5).** Fully offloaded separate gate/up/down expert banks can batch decode requests using the solo router, expert projections and slot-order accumulation, including mixed Q5_0 and Q8_0 down banks and compatible shared experts. Unsupported routers, layouts and partial or host-expert placements continue to decode sequentially.
+
+- **CUDA decode microbatching supports Gemma-4 MoE (R3.82.4).** Fully offloaded Gemma-4 dual-branch models can batch the attention, dense FFN, router and expert work of multiple decode requests. The batched path retains the solo projection and expert accumulation arithmetic. Models with host-spilled experts, unsupported layouts or partial GPU offload continue to decode sequentially.
+
+- **CUDA decode microbatching supports LoRA adapters (R3.82.3).** Fully offloaded slots with identical startup adapters and effective scales can now batch decode steps, including supported Qwen3.5 mixer layers. Each projection applies the same adapter delta as solo decoding; incompatible or changed bindings use sequential forwards. Width-one decode still uses the solo path.
+
+- **MTP fit checks now account for a separate predictor file and refuse a partial CUDA split before loading (R3.82.2).**
+  `--info fit --mtp-file HEAD.gguf` counts the companion's additional weights and cache without reading tensor data. If the requested slots and cache leave some layers on the GPU and some on the CPU, the text and JSON reports say that MTP requires full offload and suggest how to make it fit. CPU-only MTP remains supported.
+
+- **Multi-slot `--serve --parallel N` startup no longer stalls for 300 seconds per slot waiting on its own earlier slots in the VRAM ledger (R3.82.6).**
+  - A server started with `--parallel N` no longer re-reserves the first slot's 512 MiB margin for each later slot, and its later slots no longer wait on the server's own earlier slots; they still wait for other runner processes under `--wait-for-vram`.
+  - Previously, whenever free VRAM fell below a slot's KV claim plus 512 MiB before the last startup slot was created, each remaining slot waited out `--wait-for-vram` (300 seconds by default under `--serve`) before proceeding.
+
+- **Provenance marks recorded on every Linux tier-smoke pin (R6.147.3).**
+  Generated `pinned.provenance` (`release binary`, `release-recipe build`, `local build`, or `unknown`) and `build.release_asset` across all 109 Linux pins in `tests/compatibility/tier-smoke.json` from what each record holds today, cross-checked against published GitHub release `SHA256SUMS` (10 `release binary`, 2 `release-recipe build`, 41 `local build` with compiler `13.3.0`, 56 `unknown` pre-R6.46 pins lacking a binary digest). `scripts/model-tiers.py --check` now enforces that every Linux pin carries a valid provenance mark consistent with its `build` block.
+
+- **CUDA split planner and `--info fit` now charge every per-instance buffer from the loader's buffer table (R3.82.6).**
+  - Each server slot's CUDA charge is now summed from the same buffer table the loader allocates (`model_gpu_inst_rows`), plus an allowance for the driver's 2 MiB allocation rounding (on Linux driver 595 it matched the measured take to within the 2 MiB step the driver reports free memory in, over seven instances, with the load's headroom covering the rest; Windows uses the same form until measured), and the shared decode microbatch buffers are charged once when `--parallel > 1`.
+  - Because per-slot buffers are no longer undercounted, some multi-slot and tight-VRAM placements drop by one offloaded layer compared to earlier builds; every tested model still fits, and published Inkling 2 placements are unchanged.
+  - The CUDA load line now reports the per-instance table charge and driver allowance, and `MANUAL.md`'s `--info fit` section documents the accounting.
+
+- **Hardened the pytest side of the release skip gate (R6.152.10).**
+  - `python/tests/conftest.py` now loads `tests/release_gate_plugin.py` with repository-anchored nodeids (`python/tests/...`), so skips in the Python client suite are judged under `RUNNER_RELEASE_GATE=1`; `python/tests/test_client.py` also includes `test.gguf` in its fixture list so its failed-start integration test runs in fresh checkouts rather than skipping.
+  - `tests/release_gate_plugin.py` now judges never-run xfails (`@pytest.mark.xfail(run=False)`, setup-phase xfails, and imperative `pytest.xfail(...)`) and non-Session collector skips (`pytest.Package`, `Directory`, `Class`, `Module`) as skips, transfers worker state to the controller under `pytest-xdist` via `workeroutput` / `pytest_testnodedown`, and enforces full suite collection via `RUNNER_RELEASE_GATE_SUITE` (`root`, `python`, `all`) and `RUNNER_RELEASE_GATE_COLLECTED` (`release_gate_skips.py --check-collected`).
+  - `scripts/release_gate_skips.py` (`--check-list`) now joins pytest subjects by pattern and module/class hierarchy rather than exact string equality, rejects deselections whose `runs on` release platform also skips the test, detects cross-line C skips across all release platforms, and checks C `; test-<name>` coverage references against `Makefile`.
+  - Replaced four precondition early-return tests (`tests/test_metal_memory.py`, `tests/test_kv_ring.py`, `tests/test_caps.py`, `tests/test_server_banner.py`) with real `pytest.skip(...)` calls.
+
+- **The attention scale has the same bits in every build (R8.34).**
+  - **What was wrong:** Runner computes each attention scale on the host (`1 / sqrt(head width)`, Gemma 3 27B's own `1 / sqrt(n_embd / n_head)`, and MLA's `mscale^2 / sqrt(qk)`) and hands it to the CPU forward and to the GPU kernels. In a build compiled with `-ffast-math`, GCC on x86-64 takes `1.0f / sqrtf(x)` from an approximate reciprocal square root, which is one bit off at widths 24, 96, 112, 160 and 168. So on models at those widths, the default and portable builds on Linux and Windows scored attention a last bit apart from a strict build (`make T3=1`) and from every macOS build. On Phi-3.5 mini (width 96), a portable build trained a different adapter from a strict build's on the GPU path.
+  - **What changes:** each attention scale is computed the way a strict build computes it, in every build: the square root, then the divide, each rounded once. That covers the default scale, Gemma 3 27B's own and MLA's with YaRN's factor. `tests/test_attn_scale.c`, compiled with each build's own flags, holds the scale's bits at eight widths and at DeepSeek-V2-Lite's MLA scale. Other host-computed constants of the same kind are not changed; the pull request lists them.
+  - **What moves:** in x86-64 Linux and Windows default and portable builds, the scale of a model at one of those widths moves in its last bit, and a greedy reply or a trained adapter may move with it. Among the rows Runner tests, that is Phi-3.5 mini and DeepSeek-V2-Lite (its MLA scale). On Phi-3.5 mini, a portable build now trains the strict build's adapter. macOS builds and strict builds do not move, and no Tier 1 row is at a moved width.
+  - **A pinned cell moved:** DeepSeek-V2-Lite Chat Q6_K's CPU tier-smoke cell on `linux-x86_64-cuda` moves under the release build, from `70827d50` to `eae8d81a`. Its greedy reply sits near a tie, and the last bit of MLA's scale flips it. It is pinned again from equal runs of the release-recipe binary (`docs/compat-reports/deepseek-v2-lite-chat-q6_k-cpu-release-recipe-2026-12-10.md`). The other Linux pins of the Phi-3.5 mini and DeepSeek-V2-Lite rows do not move.
+
+- **`make -k` runs every gate after a failing one, and names each failure (R6.161.6).**
+  - **Why:** `test-gates-core`, `test-gates-batch`, `test-gates`, `test-metal` and `test` each run
+    their gates as one chained recipe. The first failing line ended the recipe even under
+    `make -k`, so every gate after it went unrun and unreported. Twice on 2026-12-10, one red gate
+    hid the rest: the CUDA KV store test on a Linux card, and an NVFP4 check on a Windows host.
+  - **Now:** those recipes run each line through `scripts/gate-shell.sh`. Without `-k`, nothing
+    changes: make stops at the first failing gate. Under `make -k` a failing gate is recorded and
+    the gates after it run. The target's last line then prints
+    `gate summary: N gate(s) failed in <target> under make -k:`, followed by each failed command,
+    and the target exits non-zero. `make test` under `-k` also reaches its Python tests after a red
+    C gate. The order and commands of the gates are unchanged, as shown by `make -n` before and
+    after.
+
+- **The release gate fails a skip nobody argued for (R6.152.8, R6.152.6).**
+  - **The rule:** under `RUNNER_RELEASE_GATE=1` a root pytest skip fails unless
+    `tests/release-gate-skips.txt` lists it for this platform (OS and the device `--caps`
+    reports) with its reason, `platform:` or `design:`. A whole file skipped while it is
+    collected (`importorskip`) and a deselected test count too; before this, a missing `torch`
+    or `numpy` skipped whole files where no gate saw them. An entry matches the test and the
+    skip's own text, so a new skip in a listed file is not covered. An entry for this platform
+    that matches nothing it collected fails, and a test the list skips on every release platform
+    (`linux:cuda`, `win32:cuda`, `darwin:metal`) cannot be listed. The summary prints passed,
+    skipped-listed and skipped-unlisted, and whether the platform is a release one.
+    `scripts/release_gate_skips.py --c-log LOG` holds the C gates' skip lines to the same list,
+    and the release checklist runs both on all three release platforms. `RUNNER_RELEASE_GATE=record`
+    with `RUNNER_RELEASE_GATE_RECORD=FILE` is the collection pass a platform's entries are built
+    from: it records every skip, in make's own pytest steps too, and fails nothing.
+  - **The device is read, never assumed:** `--runner` is the file it names (a relative
+    `./runner` searched PATH and graded a CUDA host as having no device), and a runner that does
+    not exist, cannot be run, or whose `--caps` cannot be read is an error, not "no device".
+  - **A failed run is no gate record:** the checklist's gate pipelines set `pipefail`, so
+    `make ... | tee LOG` keeps make's status (it was tee's, 0 whatever make did), and
+    `--c-log` fails a log that shows a failed step (make's `***` line, a pytest failure or error,
+    a step's nonzero exit). A run whose C skip lines were all listed passed both commands even
+    when `test-python` failed after them.
+  - **The OS is read, never guessed:** a `sys.platform` other than linux, darwin or win32 is an
+    error. MSYS2's Python on a Windows host says `msys`, and the gate read that as Linux.
+  - **Each test's stdout line is whole in a gate log:** every test binary sets its stdout to line
+    buffering first (no buffering on Windows, whose C runtime treats line buffering as full
+    buffering). Block-buffered into a pipe, a test's stdout was cut mid-line by a stderr report,
+    and the gate's scan of the log could not match the report.
+  - **The list:** 490 platform and design entries, one per test or per command, from a complete
+    record-mode pass of `make test` on each release platform (Linux and Windows on CUDA, macOS on
+    Metal). Environment gaps (a tool, package, build or fixture the
+    host lacks) are not listed, so the gate fails on them until the host provides them.
+  - **Tests that only skipped:** the CUDA-absence case now runs on a CUDA host with the device
+    hidden (`CUDA_VISIBLE_DEVICES=-1`), where it used to skip, so no release platform ran it;
+    the cache scan's symlink case skipped on every Windows host, the hosted job too, though that
+    job can make links; it now skips only where making one fails with WinError 1314;
+    `test-quantize` removes the two files it left in the repository root.
+  - **A kv-tol configuration that loaded and then failed** (the load, a prefill or a decode step
+    returning no logits) is a FAIL; it used to read "skipped" in the checks after it, so the gate
+    passed. Only a configuration this host cannot run as asked is a skip.
+  - **The real files the gates need** (R6.152.4): the release checklist names each one with
+    its repository and revision, sha256, size, the gates that need it and the `runner --pull`
+    line that fetches it. A test run never fetches one; its absence fails the gate. The Metal
+    quant parity (`test-metal-kquant`) runs on one published file, bartowski's
+    SmolLM2-360M-Instruct IQ3_XS, and prints and asserts the tensor types it holds; the three
+    files it named before had no recorded origin, and the checklist says type by type where
+    each type's Metal parity now runs.
+  - **`RUNNER_RELEASE_GATE`, `RUNNER_RELEASE_GATE_ALLOWLIST` and `RUNNER_RELEASE_GATE_RECORD`**
+    are in the inert set, so a
+    gated run's binaries print no unknown-switch warning.
+
+- **Server reports truthful decode-microbatch status, decline reasons, and honest counters (R3.82.1).**
+  - **Truthful startup banner:** `runner --serve --parallel N` (`N > 1`) prints `, continuous batching` only when the model's decode microbatch actually engages; otherwise it prints `, batching off (<reason>)` stating why.
+  - **Structured decline reasons everywhere:** `batch_eligible` (CUDA and Metal), `model_batch_create`, and the scheduler report the exact decline reason, including LoRA adapters, MoE / Gemma-4 dual-branch models, Inkling 2 (one stream at a time), server-wide speculative decoding (MTP, draft model, explicit lookup), partial GPU offload, CPU route, and missing batched twin kernels (scanning all layers and the output head to name every distinct missing tensor type, e.g. `tensor types lack batched kernels: Q2_K, IQ1_M`). Exposed once in the startup banner, in `GET /v1/capabilities` (`batching.engaged`, `batching.reason`), and in `GET /metrics` (`runner_batch_engaged` gauge and `# HELP` line).
+  - **Honest batch vs solo-fallback counters:** `batch_steps` / `runner_batch_steps_total` and `batch_sequences` / `runner_batch_sequences_total` now count only microbatch steps that genuinely ran batched on the device (width >= 2); solo sequence decode steps (width-1 rounds, sequential fallbacks on declined models or after runtime GPU failure, and speculative verify rounds) increment `batch_solo_fallbacks` / `runner_batch_solo_fallbacks_total` instead (one per solo sequence decode step or verify round).
+  - **Immediate orphan release after solo fallback:** `model_batch_decode` now checks `gpu_batch_release_orphaned()` right after the sequential fallback loop too, releasing the batch's device buffers and upload reference immediately when the lead loses its backend during a one-member fallback rather than holding them until the next decode or teardown.
+
+- **Qwen4's MTP head selects past the indexer's budget, as the main layers do (R22.15, the CPU route).** The head's block checked the indexer's four tensors but bound them only on the trunk, so its attention ran dense; below the budget that is the same thing, past it the publisher's layer is indexed and Runner's was not. The block now binds its indexer and selects by the trunk's own rule with the trunk's budget and ratio: the budget's worth of complete groups by score, a tie at the cut keeping the lower group, plus its own incomplete group, and the whole causal span while a row has no more complete groups than the budget. Output cannot move: every draft is verified against the target's own sample. Only how many drafts are accepted can.
+  - **What the publisher states, and what it does not.** The publisher's configuration (transformers 5.27.0, `configuration_qwen4_moe.py`) makes every MTP layer `indexed_attention` and has one budget and one ratio. Its code ships no MTP forward: both Qwen4 model files drop the head's weights on load. So the head is held by the byte gate, not by a reference, and each draft step's row selects for itself, as one forward of an indexed layer does.
+  - **Trace and replay.** `RUNNER_QSA_TRACE` writes the head's block as its own layer, numbered after the trunk's. `RUNNER_QSA_REPLAY` pins the trunk's layers only: a reference has no head layer to replay.
+  - **Tests.** On the toy fixture (`tests/test_qwen4_qsa.py`): the head's rows past the budget keep exactly the canonical score's top groups, ties to the lower group, recomputed in the test from the trace's own query and keys; greedy output with `--mtp` equals greedy output without it at draft depth 1 and 2, with the head's rows selecting; and below the budget the head's logits are the same bytes whether or not its index is live.
+
+- **Metal's activation kernels compute the SiLU and the sigmoid as the CPU route does, with an exp within an ulp of the host's and an IEEE divide (R6.123).**
+  - **What was wrong:** the Metal library is compiled with default options, so a bare `exp()` in a shader is the device's fast exp, and its error differs between Apple GPU generations. On one Apple GPU generation it was up to 16 ulp from a correctly rounded exp in [-20, 20] and up to 64 ulp near ±87; libm's `expf`, which the CPU route's `silu_f` and `sigmoid_f` use, stays within 1. The SiLU in `k_silu_mul` inherited that error, and `test-kv-tol`'s k8v4 arm on `test-q40.gguf` read 5.48x its floor on that device (limit 3.0x) in every release back to 1.1.3, while an older generation read 0.01x. Five of the ten activation sites also lacked the CPU's -80 cut point, so a -inf input gave NaN where the CPU gives 0.
+  - **What changes:**
+    - Two device functions, `act_silu` and `act_sigmoid` in `src/kernels.metal`, mirror `act.h`: the same -80 and 80 cut points, `precise::exp`, which measured within 1 ulp of libm's `expf` on the newer generation, and `precise::divide`. The divide makes every kernel compute the order `act.h` and a strict build write, `(x / (1 + e)) * up`, on every input: with a bare `/` under default options the compiler may fold the caller's multiply into the division, and whether it does depends on the code around it (the cut point's select changes it), so the order differed between kernels and builds.
+    - All ten activation sites call them: `k_silu_mul`, `k_head_sigmoid_mul`, `k_sigmoid_mul`, `k_moe_actmul`, the fused MoE gate+up+act kernels (`MOE_GUA_KERNEL`), `k_dn_conv`, `k_dn_recur`'s beta, `k_dn_gnorm`, `k_m2_conv` and `k_m2_gnorm`. gpt-oss's `swiglu_oai` (used by `k_moe_actmul` and the fused MoE kernels) keeps its own -50 cut point and alpha, as `gated_act` does, and now uses `precise::exp` and `precise::divide` too. Softmax exps, tanh, log, rsqrt and sqrt are unchanged here.
+    - `tests/test_metal_act.m` (`make test-metal-act`, run by the Metal shader gate in `make test` on macOS) runs each of the ten kernels as the backend dispatches it, on boundary inputs (zero, the smallest normals, ±20, the cut points, the exp overflow edge near 88, ±infinity) and an even grid over [-90, 90], against the CPU's functions (`act.h`, and `gated_act`'s swiglu branch) with a stated bound of 8 ulp per element and of 0.5 ulp for each kernel's mean signed error over [-20, 20] (a same-sign error adds up through the layers even when every element is inside the first bound). On the newer generation every check reads at most 5 ulp and a mean signed error of at most 0.19 ulp; on the previous commit all twelve checks fail, the SiLU and sigmoid kernels at about 0.68 ulp mean signed.
+  - **Result:** on the newer generation `test-kv-tol`'s k8v4 arm reads 0.01x on `test-q40.gguf` and 0.03x on `test-q4k.gguf` (1.29x with the exp change and a bare divide), and 36 of the 37 macOS pinned replies that could be run match their pins byte for byte. The one that moves is MiniCPM5-2B Q4_K_M's Metal reply, at its fifth token, where " closest" and " smallest" are within 0.004 nats of each other on every route: the CPU keeps " closest" by 0.0032 nats, the previous Metal kernels kept it by 0.0017, and these choose " smallest" by 0.0035, which makes the reply byte for byte the Windows CUDA pin's. The fact the row checks is still found. That arm sits on one K/V quantiser tie on both generations (R6.161.1). Pinned Metal replies that move are re-recorded with `scripts/model-tiers.py --record` after merge.
+  - **Cost**, on the newer generation, Q4_K_M files, ten rotated rounds each, 95% bootstrap intervals:
+    - The exp and cut points: none resolved (prompt and decode within ±1%, every interval including 1.0, on SmolLM2-1.7B, Qwen3-4B and granite-4.0-h-micro).
+    - The divide: none resolved on SmolLM2-1.7B and Qwen3-4B; granite-4.0-h-micro's prompt processing reads 0.9966x (0.9952x to 0.9981x), 0.34% slower, and its decode none resolved. That cost is accepted: it buys the written order on every input on every generation.
+    - The MoE sites' cost was not measured: no Metal-routed MoE model has a macOS pin.
+
+- **All gate-built model fixtures are now file targets declared by `tests/test_fit_matches_load.py` (R6.161.10).**
+  Promoted the remaining 19 inline gate fixture generators (the `attn-split-*` head-width
+  and MoE variants, `test-load-oom-*`, `test-deepseek2-wide.gguf`,
+  `test-spec-cpu-granite-dense.gguf`, `test-hybrid-batch.gguf`, `test-apertus-batch.gguf`,
+  `test-spark-swa.gguf`, `test-noisy-norms.gguf`, and `test-fp16ovf.gguf`) to Makefile
+  file targets, wired `test-attn-split`, `test-gates-core`, `test-gates-batch`, and
+  `test-tc-overflow` to depend on them with one generator line per fixture, and added
+  them alongside `test-g4h.gguf` and the four remaining Inkling 2 gate fixtures to
+  `FIT_FIXTURE_TARGETS` and `tests/test_fit_matches_load.py` (`191` checked geometry
+  cases plus `5` listed Inkling 2 `FIT_NO_GEOMETRY` cases, identical in a fresh tree and
+  after the C gates).
+
+- **Empty assistant turns with absent, `null`, or `[]` content are accepted across all chat surfaces (R10.35).**
+  - **What was wrong:** a turn cut short by the loop guard or `max_tokens` inside reasoning can end with empty visible content and no tool calls. Clients that omit empty keys or strip thinking blocks send that assistant turn back with `content` absent, `null`, or `[]`, and Runner refused previously-unaccepted spellings with HTTP `400`.
+  - **What changes:** on `/v1/chat/completions` (and `POST /v1/runner/contexts`) and `/v1/responses`, an assistant message with no other payload whose `content` is absent, `null`, or `[]` is read as `""` and rendered as an empty assistant turn. On `/v1/messages` (and `/v1/messages/count_tokens`), an assistant message whose `content` is absent or `null` is read as `[]` (contributing no turn, matching a thinking-only array once thinking is dropped). No previously accepted request changes on any surface; non-assistant roles and non-string/non-array `content` values remain refused with HTTP `400`.
+  - **Manual:** corrected the loop-guard section in `MANUAL.md` to match the wire (`finish_reason` `length` with `runner_telemetry.finish_detail` `loop`, `incomplete`/`max_output_tokens` on Responses, `stop_reason` `max_tokens` on Messages) and documented how each surface handles a replayed empty assistant turn.
+
+- **A server slot that cannot get its device memory stops the start, instead of quietly running on the CPU (R3.82.6).**
+  - **What released versions did:** with `--parallel N` on a CUDA device, each slot after the first
+    allocates its own device buffers (its KV cache, scratch and state) beside the shared weights. When
+    one slot's buffers did not fit, that slot fell back to the CPU and the server kept it. The only
+    sign was a `gpu: ... failed: out of memory` line during startup. From then on, every request that
+    slot took was answered on the CPU, while the other slots answered on the device. Checked on
+    1.24.0: at `--parallel 8`, one request in eight ran on the CPU. If you saw one request in N run
+    at a different speed from the rest, or, on a model whose CPU and GPU results differ slightly,
+    give different text, this was the cause.
+  - **Now:** every slot must run where slot 0 runs, or the server does not start. It exits with
+    status 1 and an error that names the slot, how much device memory its buffers need, how much was
+    free, and which buffer was refused (`error: slot N could not get its device state: its buffers
+    need X MB on the device and Y MB was free (...)`). Fewer slots, or a smaller
+    `-c`, may fit. The reverse case also stops the start: slot 0 falls back to the CPU but a later
+    slot gets the device. A one-slot load whose device setup fails still runs on the CPU, as before.
+    Every slot on the CPU by choice (`--gpu off`) is not a mismatch.
+  - **The same route, not only the same device:** a slot on the device with another placement (another
+    split of the layers, other experts on the host) also stops the start, naming the fields that
+    differ. The route compared is the one the receipt hashes. Slots of one file normally share one
+    placement; a slot without a file identity plans its own, and under `--cpu-moe auto` a slot whose
+    first device setup fails retries with fewer expert banks on the device.
+  - **How:** a slot's device buffers are now listed once, by name and size, in one function
+    (`model_gpu_inst_rows`). The CUDA backend allocates from that list and frees from it, the same
+    buffers in the same order as before, byte for byte. A host test (`make test`) checks the list
+    against the 36 allocations measured for a second gemma-4-26B slot before the change. A CUDA-gate test
+    (`tests/test_slot_device_state.py`) uses a new test switch,
+    `RUNNER_TEST_GPU_INSTANCE_OOM=K`, to refuse the K-th device setup. It checks that the start
+    ends within a time limit and that no request is answered.
+
+- **Range-check JSON number reads into `int` and `float` fields across session images and file/request readers (R6.161.18).** Added `jv_int`, `jv_int_range`, `jv_float`, and `jv_float_range` in `src/json.c` / `src/json.h` so untrusted JSON numbers are verified finite and within bounds before casting, preventing undefined behaviour (`float-cast-overflow` under UBSan) on out-of-range values such as `top_k: 4.095e10` or `temp: 1e100`. `src/session.c` now validates every numeric header field through those helpers and refuses a malformed or out-of-range session image naming the offending field; swept `src/kvsnap.c`, `src/envelope.c`, `src/derive.c`, `src/server.c`, and `src/main.c` to eliminate remaining unchecked `(int)jv_num` and pre-range integer casts.
+
+- **DeepSeek-V2-Lite Chat Q8_0 Linux CPU tier-smoke pin re-made under the release recipe (R6.147.3).**
+  The old pin (`eae8d81a`) came from a local build, and no release ever gave it.
+  The cell (`deepseek-v2-lite-chat-q8_0`, `linux-x86_64-cuda`, `cpu`) is now pinned and recorded at `cedb5bd6` from equal runs of the `linux-compatibility-candidate` release-recipe build of `68fe6894` (`7ec04aed`, Ubuntu 24.04, gcc 13.3.0, `-march=x86-64-v3`), matching released `v1.13.0` and `v1.24.0`.
+
+- **The `linux-x86_64-cuda` device class is now owned hardware (R6.142, R6.147.3).** [docs/device-evidence.json](docs/device-evidence.json) marks `linux-x86_64-cuda` `"owned"`, hosted by an `RTX 5060 Ti 16 GB` (`last_verified` names the card a run executed on), with the lent `RTX PRO 6000 (MIG slice)` listed as extra evidence when present and never depended on. Both release gates (`scripts/device-evidence.py` and `scripts/model-tiers.py --gate` via `scripts/check-release.py`) now require current device evidence and a recorded Tier 1 validation pass on `linux-x86_64-cuda` before cutting a tag, as on `windows-x86_64-cuda` and `macos-arm64-metal`. Regenerated [docs/model-support.md](docs/model-support.md) so `linux-x86_64-cuda` rows and cells no longer carry the borrowed-hardware superscript (`<sup>b</sup>`) or `(borrowed hardware)` qualifiers.
+
+- **Measured build provenance on new tier-smoke pins and Linux release-recipe Tier 1 gate in `check-release.py` (R6.147.3).**
+  - `scripts/tier-smoke.py --pin` now requires and records `binary_sha256`, `compiler`, `flags`, and measured `release_asset` / `provenance`. `'release binary'` and `'release-recipe build'` are recorded only when verified: the binary's sha256 appears in `SHA256SUMS` beside `BUILD-INFO.txt`, commits agree, and `BUILD-INFO.txt`'s compiler agrees with the binary's own reported compiler (and ELF `.comment`). Anything else is recorded as `'local build'`; `--build-origin` may only lower provenance, never raise it.
+  - `scripts/model-tiers.py --check` validates `tests/compatibility/tier-smoke.json` (refusing new pins without a build block) and reports Linux Tier 1 cells lacking release-recipe provenance without failing everyday CI.
+  - `scripts/model-tiers.py --gate` and `scripts/check-release.py` (`--model-tiers`) now enforce `docs/model-tiers.json`'s `policy.gate` plus Decision 1 for Linux classes: a release tag is refused when a Tier 1 row lacks a pass on owned hardware, carries a failure on any backend, or has a recorded Linux cell whose provenance is not `'release binary'` or `'release-recipe build'` (naming the row and what made its record).
+  - Added the release-step note in `docs/release-checklist.md` to re-make Linux Tier 1 tier-smoke cells from a release-recipe binary.
+
+- **Serve soak device-memory measurement reads only the server process (R6.161.15).**
+  Previously, `scripts/soak-serve.py`'s `gpu_mem_mb()` fell back to device-wide
+  `nvidia-smi --query-gpu=memory.used` (and summed device rows in `parse_smi_table`)
+  whenever the server's PID had no row in `--query-compute-apps` (including `--attach`
+  mode, CPU-only runs under `--gpu off` or `CUDA_VISIBLE_DEVICES=""`, containers hiding
+  host PIDs, and Windows WDDM where per-process VRAM reads `[N/A]`). That caused a
+  concurrent GPU job on the same host to produce false memory-growth findings in an
+  unrelated soak, and caused missing-PID runs to report `"measured"` using the device
+  total instead of saying device memory was not measured.
+  Now `gpu_mem_mb()` and `parse_smi_table()` read only the server's own PID (using
+  `self.proc.pid` when managed or `GET /v1/capabilities` `"pid"` under `--attach`) and
+  return `None` (`not measured`) when no numeric row exists for that PID, never the
+  device total and never `0`. CPU-only soaks (`--gpu off`, `--gpu 0`, `-ngl 0`,
+  `CUDA_VISIBLE_DEVICES` disabled, `RUNNER_TEST_GPU_OFF`, or `profile.gpu == false` from
+  `GET /v1/runner/provenance`) skip `nvidia-smi` completely. When a GPU server's device
+  memory cannot be read, leak phases print `device memory was not measured`, record
+  `not measured (...)` in the report, and fail with exit 1 when `--require-gpu-memory`
+  is set.
+  Tested by `tests/test_soak_serve.py` with a stand-in `nvidia-smi` first on `PATH`
+  covering concurrent other-process growth, MIG plain-table fallback, server-own growth,
+  missing PID and Windows `[N/A]` rows with and without `--require-gpu-memory`, macOS
+  `phys_footprint_bytes`, and zero `nvidia-smi` calls on CPU-only soaks.
+
+- **Inkling 2 Mini on Windows CUDA now respects the OS video-memory budget (R6.141).**
+  Previously, Inkling 2 Mini's CUDA route sized its placement from the driver's raw
+  free-memory figure (`cuMemGetInfo`) alone, ignoring the per-process WDDM video-memory
+  budget (`QueryVideoMemoryInfo`). On Windows, when the OS budget sat below the driver's
+  free figure, the route could place weights past the OS budget, causing Windows to page
+  device memory over PCIe with severe slowdowns and no diagnostic message.
+  Now every CUDA placement and fit path (including Inkling 2 Mini's fit and load and
+  `--reserve vram=P` auto-fit context sizing) reads one shared budget function
+  (`gpu_device_budget` / `model_gpu_budget_plan`) bounded by `os_budget - os_usage`.
+  `-c 0` with `--reserve vram=P` now sizes the automatic context from the smaller of
+  driver free memory, the OS video-memory budget, and `P` percent of total VRAM rather
+  than `P` percent of total VRAM alone.
+  When the OS budget binds, Inkling 2 Mini places within it (stepping down through the
+  expert ladder, `--cpu-moe`, or CPU fallback with a reason when nothing fits), names the
+  binding OS budget in `--info fit` (`dev os budget`) and on the load line, and reports
+  the effective budget used in `--info fit --format json` (`plans.device.placement.budget_bytes`)
+  instead of the device total. On Linux, where no OS video-memory budget is published,
+  Inkling 2 Mini's placement is unchanged.
+  Tested by `test-autofit` (`model_gpu_budget_plan` and `RUNNER_TEST_GPU_OS_BUDGET` parser
+  unit tests), `tests/test_inkling2_kept.py::test_os_budget_seam_bounds_inkling2_fit_and_load`
+  (`make test-cuda-ink2-pytest` / `scripts/cuda-gate.sh` `ink2-pytest`), and
+  `tests/test_cuda_fit_full_offload.py::test_autofit_context_respects_os_video_memory_budget`
+  (`make test-cuda-gated` / `scripts/cuda-gate.sh` `cuda-gated`).
+
+- **`make test-python` covers the same cases in every tree (R6.161.9).**
+  - **What was wrong:** what the Python suite covered depended on what earlier targets had left in the tree.
+    - After `make test-python` alone in a fresh tree, five cases skipped because `test-bf16.gguf` and `test-q4k.gguf` were "not generated": only the C gates built them.
+    - `tests/test_fit_matches_load.py` took its cases from every `*.gguf` at the tree root, so a tree where the gates had run gave 126 more cases than a fresh one. A fixture that did not load was skipped.
+  - **What changes:**
+    - `make test-python` builds every fixture a test opens from the tree root by name, and every fixture the fit test declares. A test that skips because its fixture was "not generated" fails the run.
+    - The fit test's cases are a declared list of 115 fixtures, the same in every tree, with at least one fixture of every model family the test covered before. A declared fixture that is missing, that the fit gives no geometry line for, or that does not load fails.
+    - An Inkling 2 file is a listed case: its fit answers but prints no geometry line yet, so it cannot be compared with the load. The case fails once the fit prints one, until the file joins the checked list.
+
+- **A T3 build refuses a training record whose binary hash is malformed, as the default build does (R6.161.8).**
+  - **What was wrong:** `runner attest replay` checked a record's `build.binary_sha256` only for a `cpu-same-binary` record. A T3 build writes `cpu-t3-exact` records, and its replay read the build's flavor, commit and dirty flag but never the binary hash. So on a T3 build, a record whose `binary_sha256` was not a hash, or was missing, replayed and printed `VERIFIED`, where a default build refused it.
+  - **What changes:** the replay now checks the record's form when it reads the record, before anything depends on its determinism class:
+    - every hash field the record carries must be 64 hex digits;
+    - `build.binary_sha256` must be present;
+    - each other build field must have the form Runner writes.
+
+    A malformed field is refused, and the refusal names it. Which class compares a field with the replaying binary is unchanged: the binary hash for `cpu-same-binary`; the flavor, commit and dirty flag for `cpu-t3-exact`.
+  - **CI:** the T3 job now runs the whole Python suite in its T3 build.
+
+- **A build-configuration switch relinks the test binaries (R6.161.7).**
+  - **Why:** the build keeps its objects per configuration (`.build/<id>/`), but the test binaries
+    in the repository root were not. After a default build, `make T3=1 test-gates-core` called
+    them up to date: they were newer than the T3 configuration's older objects. So it ran the
+    default-built gates, which could pass for the wrong reason. The same held for any switch of
+    `PORTABLE_MATH`, `STRICT`, `CC` or `CFLAGS`. CI checks out fresh, so its jobs were not affected.
+  - **Now:** every root test binary depends on `.build/config.stamp`. That file names the
+    configuration last built and is rewritten only when the configuration changes, so a switch
+    relinks them and repeated runs in one configuration do not. A switch costs one second: the
+    stamp is written a second late, so it is newer than every binary linked before the switch
+    (make compares whole seconds). `make -n` plans exactly the same
+    relinks and writes nothing. `make test-makefile-sane` checks that a switch plans the relink,
+    and a contract test keeps the list of root binaries complete. The `runner` binary was already
+    safe: it is built in its configuration's directory and copied on every run.
+
+- **Template conformance keeps its cached references between runs (R6.166.1).**
+  - **Why:** since R6.166 the tool recorded a GGUF family's cached reference template under the
+    pinned published file it was read from, but compared that record with the family's shelf path
+    before reusing it. The two never matched, so on every run after the first all 22 GGUF families
+    printed `ORACLE CACHE INVALIDATED ... the family now names gguf:models/...` and read their
+    template again. Results were not affected, because the re-read came from the pinned file, but
+    the cache never worked and the message said a source had moved when none had.
+  - **Now:** one function names a reference's source for both the record and the check, so a second
+    run reuses every cached reference and the message appears only when a source really moves.
+
+- **The strict (T3) build's C gates run in CI, and pass (R6.161.5).**
+  - **Why:** `make T3=1 test` stopped in `test-gates-core` on every system from 1.24.0 on.
+    `test-nvfp4-dot`'s check 5 asserted that `vec_dot_multi` never takes its per-column fallback
+    for NVFP4, but a canon build compiles the per-type kernels out of `vec_dot_multi`, so every
+    column takes it: 35 over 2 to 8 columns. No CI job ran the T3 build's C gates, so nothing saw
+    it.
+  - **Now:** check 5 states what each build does. A canon build takes the fallback for exactly
+    35 columns, and the results stay byte-equal to `vec_dot` (check 4). Every other build takes
+    it for none. CI's `t3` job runs `make T3=1 test-gates-core`, with device steps skipping as in
+    the other hosted jobs.
+
+- **Nemotron 3.5 Bolt E4B's tool turns render as NVIDIA's template writes them (R6.147.1.1).**
+  - **Why:** NVIDIA's chat template for Nemotron 3.5 Bolt E4B is Google's Gemma 4 E-series template with one
+    change. When an assistant message carries text and tool calls, the text goes before the calls. Google's
+    template puts it after the tool results. Runner rendered every Gemma 4 E-series file Google's way, so a
+    Bolt conversation that replayed such a turn showed the model a turn its training never wrote.
+  - **Now:** a new form, `gemma4-bolt`, is picked from the template's own text (the construct that is that
+    change), never from the file name. Every other `<|turn>` template keeps its form: Google's 12B/26B-A4B/31B
+    template stays `gemma4-mainline`, Google's E2B/E4B and any template Runner does not know stay `gemma4`.
+    `--chat-template gemma4-bolt` forces it. In that form the text comes first, then the calls and their
+    results, and after a tool result the model's turn stays open for its answer.
+  - **The fix in the publisher's template:** NVIDIA's template before 2026-11-16 closed the model's turn after
+    a tool result when the turn had text, so the next answer opened a new turn. The publisher fixed this, and
+    its files uploaded on 2026-12-04 carry the fix. Runner renders the fixed form for the older Bolt files
+    too.
+  - **Measured:** the template-conformance matrix compares `gemma4-bolt` with the publisher's
+    `chat_template.jinja` at nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16@45cdd367, pinned by its sha256, the
+    template the current GGUFs embed byte for byte: 23 of 23 cases are identical, as text and as tokens. Every
+    other family's result is unchanged. Against Google's E-series template the only case that differs is
+    an assistant turn with text and a tool call; against NVIDIA's pre-fix template, the only difference is
+    the `<turn|>` the fix removed.
+  - **The limitation is gone:** the Bolt row no longer says that such histories are rendered Google's way
+    (R6.147.1 stated it until this change).
+  - **Not rendered:** `conversational_mode`, which NVIDIA's template uses to add a spoken-conversation
+    system line, is not a Runner request field.
+
+- **The one-copy check for the portable math reads AArch64 code too (R6.164.1).**
+  - **Why:** `test-pmath-one-copy` (R6.164) found pmath's Cody-Waite constants by looking for their eight
+    bytes in each object. AArch64 clang builds a double in a register from 16-bit immediates
+    (MOVZ, then MOVK into the other halves), so no eight-byte copy of it exists, and the check failed
+    every `make test` on Apple Silicon ("missing Cody-Waite constants" in a correct `pmath.o`). Its
+    other half, no reduction constant in a fast-math object, could never fire on AArch64 for the same
+    reason.
+  - **Now:** the check also replays each register's MOVZ/MOVN/MOVK run from the disassembly and looks for
+    the constants among the values built there, beside the byte search. On an Apple M1 the real
+    `pmath.o` passes; a fast-math body planted in a non-strict object fails as "outside strict objects:
+    inv_ln2"; and the gate now sees the inline bodies in two of the five strict Inkling objects (it saw
+    none on AArch64 before). On x86-64 objects the verdicts are the same as before.
+    Each object's own header decides how it is read: an AArch64 object needs its disassembly, and a
+    disassembler that is missing, fails or prints no instruction is an error naming the object; an
+    x86-64 object is read by its bytes alone. The summary line counts the objects read each way.
+
+- **Nemotron 3.5 Bolt E4B follows the publisher's replacement file (R6.147.1).** On 2026-12-04 the publisher replaced `Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf` and the history of `nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB`, and of its BF16 repository, so the revision the roster pinned (`1db54d5b`) is no longer served. The Tier 1 row now pins revision `f42033d1` (sha256 `813360d2`).
+  - **The weights are unchanged:** all 720 tensors are byte-identical to the earlier file's. Only the chat template differs, by the publisher's fix for tool-call turns. Runner renders this model with its built-in Gemma 4 template, so the template fix in the replacement file does not change what Runner sends the model.
+  - **Every cell recorded again on the replacement file** with Runner 1.24.0: Windows CPU and CUDA, Metal, and new Linux CPU and CUDA pins. Each gives the earlier reply byte for byte, and the CPU-against-CUDA check agrees on 9 of 9 prompts.
+  - **The tokenizer reference** moves to the BF16 repository's revision `45cdd367`. Its 721 reference tokenizations are unchanged.
+  - **A stale sentence removed:** the row claimed a 20-step `--train-gpu` LoRA smoke that is not on record. Its adapter block now states what 1.24.0 reports: training and adapter serving supported.
+  - **A limitation stated:** for an assistant turn that has both text and a tool call, the publisher's template differs from Runner's Gemma 4 rendering, so such histories are rendered Google's way.
+
+- **Portable math now runs in one strictly compiled object instead of inlining under fast math (R6.164).**
+  - **What was wrong:** in released Windows default builds and `PORTABLE_MATH=1` builds since they took the portable math, `src/pmath.h` inlined its transcendental bodies into fast-math files. Under `-ffast-math`, the compiler folded Cody-Waite range reductions, contracted Horner steps into FMAs, and elided NaN and infinity guards, so one binary could return different bits at different call sites for the same input: `sin` and `cos` differed from the strict function above about `10` (by up to `6e-2` above `1e7`); `logf` of a negative number returned `-inf` and `logf` of `+inf` returned `709.78`; `tanh` of `NaN` returned `-1` after a long loop; and a few `powf` pairs were wrong.
+  - **What changes:** every portable-math entry point (the four double helpers, six scalar float functions, and vectorized array loops for softmax and SiLU) is now compiled once in `src/pmath.c` with fast math and contraction off; non-strict files see declarations only, and a header guard rejects `-ffast-math` whenever inline bodies are requested. CPU results of Windows default and `PORTABLE_MATH=1` builds (generation and CPU training) can change once as they move to the strict functions. `T3`, Inkling (whose five strict objects remain byte-identical), and the Linux and macOS default builds (`libm`) do not move. The `--train-gpu` adapter of the published recipe is the same before and after.
+  - **Tests:** `test-pmath-gate` verifies the four double helpers on boundary and near-tie inputs and all six float functions (including magnitude bands for `sin` and `cos`, `p_expf_sub_arr`, and an exhaustive `2^32` `--all` mode) from a fast-math loop caller against the strict reference; `test-pmath-one-copy` checks symbol and Cody-Waite constant confinement, zero fused double operations in strict objects, and the `-ffast-math` header guard; `test-portable-imports` verifies zero `libm` transcendental imports in portable builds.
+
+- **The Tier 1 roster for the next release (R6.147).** The owner set it on 2026-12-08; [docs/model-support.md](docs/model-support.md) is rendered from it.
+  - **Into Tier 1:**
+    - the two Inkling 2 Mini selective files (`inkling-2-mini-selective-q6_k-expnvfp4-mix`, `inkling-2-mini-selective-q6_k-expiq3_xxs-mix`);
+    - the Qwen3-4B tool-use adapter (`qwen3-4b-runner-tooluse-lora`) with its base file (`qwen3-4b-q4_k_m-bartowski`);
+    - SmolLM2-135M-Instruct Q8_0;
+    - OLMo-3-7B-Think Q8_0.
+  - **Each new Tier 1 row carries the pass that admits it.** The Linux CPU and CUDA tier-smoke cells were recorded on 2026-12-09 against the committed pins (the adapter's CPU cell runs with its base file). The base file's pass is its Metal cell of 2026-11-26.
+  - **Staying in Tier 1:** Nemotron 3.5 Bolt E4B and Mellum 2.1. The Qwen3.8-27B MTP head stays until the download count at release decides it and its trunk; the two Qwen3.8-Flash-Next rows (the 4-part set with its MTP head, and the MTP head file) stay on the same terms.
+  - **Out of Tier 1:** the four Kvist-14B files move to Tier 2 and stay published.
+
+- **Qwen4's sparse attention: the indexer's scores and selection as CUDA kernels, held bit for bit to the CPU (R22.11 PR 3c).** No route uses them yet: the device route still holds Qwen4's context to the indexer's budget, and the kernels join the forward in a later change.
+  - **The kernels:** `k_qsa_score` computes each group's score in the one arithmetic `src/qsa_score.h` writes down: the canonical kernels' eight-lane tree with fused multiply-adds, and every other operation a single unfused rounding. `k_qsa_select` takes a row's cut by a radix select on the scores' bit patterns, then keeps every group above it and the lowest-indexed groups at it, as the CPU does. A score below zero or NaN, which the arithmetic cannot produce, comes back as the row's fault flag and is never ranked.
+  - **The gate:** `make test-cuda-qwen4`, a new step of the CUDA gate, compares both kernels with the CPU's strict function on identical inputs, bit for bit: every score, the cut, every kept group and the gap. Its rows are generated (the admitted geometry, exact ties at the cut, ties at the cut spread across the selection's scan blocks, the zero plateau, a width with a tail, rows up to 8,304 groups with a 512-group budget, dense rows) and traced from a CPU run of the toy model. A traced row counts only if the CPU function, given the traced query and keys, first reproduces the forward's own traced selection; a layer with no row compared, a trace too short for its rows, or a row whose traced query is missing (all zero bytes) fails. It also injects a NaN and a negative score, which must come back as faults.
+  - **The trace:** `RUNNER_QSA_TRACE` also writes the scores' own inputs, `q-LL.f32` (each position's index query) and `group-keys-LL.f32` (each complete group's key), so a device can be fed exactly what the CPU's selection read.
+
+- **Qwen4's sparse attention scores its groups in one fixed arithmetic on every build (R22.11 PR 3b).**
+  - **What was wrong:** the indexer's group score (each head's dot product of the query with a group key, the positive parts summed, divided by the square root of the width) was computed inside the model's fast-math code. There the compiler chooses the dot product's summation order and may replace the division with a multiply by a reciprocal. A native build and a release build could therefore give a score different last bits, and at a near-tie that decides which group is kept.
+  - **What changes:** the scores, the cut, the kept groups and the gap are computed by one function, `src/qsa_score.c`, built as its own object with fast math and contraction off on every build. It uses the canonical kernels' eight-lane tree with fused multiply-adds, the heads summed in order, then a true division. `make test-makefile-sane` checks its compile line on the default and T3 builds, and `tests/test_qsa_score.py` holds every output bit to an exact rational reference of the same tree, including exact ties at the cut, the zero plateau and a width with a tail.
+  - **The trace:** `RUNNER_QSA_TRACE` also writes `group-cut-LL.f32`, each row's own cut (the budget-th largest score, from the same function), so a near-tie's gap can be read in units of its cut's last place.
+  - **Effect:** the same queries and keys now select the same groups on every build. Scores can move in their last bits against earlier releases, so a row whose cut was a near-tie may keep a different group than before.
+
+- **The desktop tray is removed, with its flags and the instance registry (R25.1).**
+  - **What goes:**
+    - The macOS menu-bar, Windows notification-area and Linux StatusNotifierItem controller.
+    - Its raise on a bare `runner`, `--serve` or `-i` at a terminal.
+    - The flags `--tray`, `--tray off`, `--tray auto` and `--no-tray`, with no stubs left.
+    - The per-process discovery records under the state root's `instances` folder, the tray lock and their sweep.
+    - The C side of the startup lease, which only the tray used.
+  - **The variables that went with it:**
+    - `RUNNER_TRAY_TEST_HOST_GRACE_MS`;
+    - the engine's reading of `RUNNER_UNVERIFIED_LEASE_TTL` (the Python client still reads it for its own lease, so a runner started with it set does not warn that it is ignored; the same goes for `RUNNER_API_KEY`, which the manual's Codex setup exports beside the server);
+    - the test seams `RUNNER_TEST_INSTANCE_SWEEP_DELAY_MS`, `RUNNER_TEST_INSTANCE_SWEEP_MARKER`, `RUNNER_TEST_REGISTRY_READONLY`, `RUNNER_TEST_TRAY_CONFIG_INSTALL_FAIL`, `RUNNER_TEST_TRAY_OPENER` and `RUNNER_TEST_TRAY_SEND_CHUNK`.
+  - **Using a removed flag:** it is now refused as an unknown option, like any other.
+  - **A bare `runner`:** it prints the usage and exits 1 everywhere.
+  - **What stays:** the startup lease's file format and folder, which the Python client and the Suite take in their own code. The Python client no longer passes `--no-tray`; it launches Runner over pipes, where no tray was ever raised.
+  - **The Suite:** it launches Runner with `--no-tray`, so it must drop that flag and take this release as its minimum Runner. That Suite change merges before this release is cut.
+  - **Dojo:** its Runner start script passes `--tray off` under SSH or `DOJO_RUNNER_TRAY=off`, so Dojo needs its own change before a Runner with this release is installed there.
+
+- **Template conformance rests on files anyone can fetch (R6.166).**
+  - **Why:** the token check read whichever of a family's listed GGUFs was on the shelf, and most
+    had no recorded origin: renamed local files, a `tinyllama-q2k.gguf` stand-in, vocab-only files
+    with no recorded build, and same-named files that differ between uploaders (two recorded
+    files sat at a different repository from the one a name search finds first). An admission
+    resting on one could not be repeated.
+  - **Now:** every family with an oracle reads one vocab-only tokenizer file pinned in
+    `tests/compatibility/tokenizer-sources.json`: the KV metadata of a published GGUF (repository,
+    full revision, sha256 and size from the Hub's own record), with no tensors, made by
+    `scripts/derive-tokenizer-gguf.py` from range reads at that revision (a few megabytes where
+    the model is gigabytes). The record also pins the template GGUF of the 22 families whose
+    oracle is a GGUF's own template, and keeps two formerly recorded sha256s that are no longer
+    published. `--from-record` puts every pinned file on a shelf.
+  - **The tool** names on each family's line the file it used and its sha256, refuses a file that
+    is not the pinned one, and has one visible escape, `--allow-unpinned`: the line says
+    `UNPINNED`, the run exits 2 and is not an admission, and `--write-baseline` refuses it.
+  - **Measured:** the harness reads only the KV section, so the derived file tokenizes as the full
+    file does; ten families of five tokenizer kinds gave identical results line for line on the
+    full and the derived file. Every family re-run on the derived files: none moved against the
+    baseline (39 unchanged, 22 first records, and mistral-sys, itself a first record, with one
+    case the reference refuses, reported as not checked).
+
+- **A quantised KV cache's device gates judge the codes, and Metal's q8 store rounds ties as the CPU does (R6.161.1).**
+  - **The Metal fix:** the shader library builds under fast math, whose divide is not correctly
+    rounded: on an Apple M1 `1.0f / d` came out 2 ulp off, so a q8 element whose
+    `x * 127 / amax` is exactly `k + 0.5` in the CPU's arithmetic was stored one code toward zero,
+    where `q8_quant_row` rounds away. The q8 and fp4 store now divide with `precise::divide`, and
+    `test-metal-kvfp4` checks q8 too: 6,826 constructed exact ties plus two real blocks from
+    SmolLM2-135M's k8v4 cache, red on the old shader (29 of 128 rows) and byte-identical now.
+  - **The gates:** `test-gpu-identity` (its `GPU_ID_KV=q8|fp4|k8v4` cases) and `test-kv-tol` now
+    tap the floats each backend's KV store quantises (a test seam, `model_params.kv_tap`, off by
+    default and changing no arithmetic, on the CPU, Metal and CUDA) and compare the stored codes.
+    Each side's codes must be the CPU quantiser's on that side's own floats. Where the two differ
+    by a rounding straddle (adjacent codes or scales, the values within 4x the f16 arm's largest
+    difference in ulps of the block amax), a CPU replay takes the device's block; any other
+    difference fails, and the straddle counts have limits. The device's logits are then judged
+    against that replay; the direct figure is printed beside it. One element at 98.499992 on the
+    CPU and 98.500000 on an Apple GPU had moved olmo2's q8 identity case from 5.8e-08 to
+    3.96e-05 of range, and `make T3=1 test-metal-olmo2` was red on main for the same reason.
+  - **Bounds back to 1e-5:** `test-cuda-olmo2`'s h32 q8 and gqa fp4 arms, held at 1e-3 since
+    2026-11-24 because a straddle there moved the logits, now hold the house's 1e-5 against the
+    replay like every other compact-cache arm.
+  - **The release checklist** runs the Metal gates on the canonical (T3) build too:
+    `make T3=1 test-metal-olmo2` was red on main on an Apple M1, unseen, because only default
+    builds ran them.
+  - **The manual** states the rounding rule of `--kv q8` and `fp4` (a q8 tie rounds away from
+    zero) and that backends store the same codes for the same values.
+
+- **A Qwen4 load is held for a device only when the device backend takes the model (R22.11 PR 3a).**
+  - **What was wrong:** where a device route was possible, Qwen4's sparse attention context was held to the indexer's top_k (2,048 tokens), or the load refused without `--gpu off`. "Possible" meant only that a device exists. On a Mac, Metal declines Qwen4 and runs it on the CPU, so a load there was held, or refused, for a device it never gets. The same was true when a CUDA start declined the model or failed: the CPU run kept the device's hold.
+  - **The cause:** the route was decided before the backend had said whether it takes the model.
+  - **What changes:**
+    - The load asks the backend first, with the same admission the device start makes (each backend's `gpu_takes`). The question is quiet and loads no driver, and the device start asks it again aloud, so a reason prints once.
+    - A model the backend declines runs on the CPU route at the CPU's context cap, with no `--gpu off` needed. `runner --info fit` reports the same.
+    - The CUDA backend, which takes Qwen4, keeps the hold as before.
+    - A device that fails to start after the backend took the model (a driver or memory failure) no longer leaves its hold on the CPU run that follows: the context is decided again, as a `--gpu off` load decides it, and one stderr line says so.
+
+- **Release gates and i-quant tests stand alone without `llama.cpp` (R6.159, R6.152.1).**
+  - **Self-contained fixture generation:** `scripts/gguf_fixture.py`, `scripts/make-test-model.py`, and
+    `scripts/make-test-moe.py` now emit deterministic fixtures for `Q2_K`, `Q4_1`, `Q5_0`, `IQ1_S`,
+    `IQ1_M`, and `IQ4_XS` (including 257-row odd-output-row fixtures and quantized MoE experts), while
+    `Q5_K`, `Q5_1`, `IQ3_XXS`, and `IQ4_NL` fixtures are generated directly by Runner's own quantizer
+    (`runner --quantize`). Independent round-trip tests in `tests/test_iquants.py` check each Python
+    encoder's `decode(encode(x))` against its quantization step and scale packing.
+  - **Outside dequantizer anchor (`tests/test_quant_kat.c`):** committed known-answer vectors in
+    `tests/fixtures/quant-golden/ggml-b12642-dequant-kat.bin` (14 formats: all 9 IQ types plus `Q2_K`,
+    `Q4_1`, `Q5_0`, `Q5_K`, `Q5_1`; 8 blocks per format covering zero scale, largest finite fp16 scale,
+    negative/subnormal scales, all sign-pattern classes, first and last grid entries, and seeded random
+    blocks; generated once from unmodified `ggml-quants.c` at llama.cpp `b12642`) hold Runner's
+    `dequant_row()` bit for bit in `make test` with zero external binaries required at test time.
+  - **No `llama.cpp` requirement or silent narrowing in gates:** removed `LLAMA_QUANTIZE`,
+    `llama-quantize-path`, `RUNNER_LLAMA_CPP_BIN`, and `RUNNER_IQ_FIXTURES` from `Makefile`,
+    `scripts/cuda-gate.sh`, `docs/release-checklist.md`, and `tests/test_iquants.py`, along with all
+    `"not exercised"` fallback branches in `test-cuda-tc-kq`, `test-cuda-batch-identity`, and
+    `test-cuda-spec-identity`. `test-cuda-moe-legacy` builds its `Q5_0`, `Q4_1`, and `Q5_1` MoE
+    fixtures natively, and `test-metal-iquants` moves from `DEVICE_OPT_IN` into `test-metal`.
+  - **All 35 `tests/test_iquants.py` skips resolved (R6.152.1):** 26 device/TC/odd-row tests now run
+    directly under `make test-cuda-iquants` (and 17 under `make test-metal-iquants`) with zero external
+    tools; 9 new CPU tests (`test_iquant_cpu_scores_finite`) exercise all 9 IQ decoders on every
+    platform including CI; and the 9 `test_iquant_matches_llamacpp_logprobs` tests that compared against
+    `llama-server` are removed from pytest and preserved in the optional standalone script
+    `scripts/compare-iquants-llamacpp.py`.
+  - **CI contract:** `tests/test_ci_contracts.py` (`NoLlamaCppInGates`) enforces that no gate target,
+    `scripts/cuda-gate.sh`, `docs/release-checklist.md`, or `tests/test_iquants.py` references
+    `llama-quantize`, `llama-imatrix`, `RUNNER_LLAMA_CPP_BIN`, or `RUNNER_IQ_FIXTURES`.
+
+- **Shadow mode is removed (R25.2).**
+  - **What goes:**
+    - The flags `--shadow-mode` and `--yes` (its "skip the question" switch), with no stubs left. Either is now refused as an unknown option.
+    - The Python package `xyntetik_runner.shadow` (the bench, capture, replay, routing, delegation, tandem, install and receipt modules) and the `/shadow` entry points it installed into Claude Code and Codex.
+    - The `agent` record kind of `scripts/eval-record.py` (an agent-bank run from a shadow replay's `evidence.jsonl`), with `runner attest lineage`'s line for it. `--require-eval` names `fidelity` as the kind it checks.
+    - The page `site/pages/shadow.html`, the document `docs/shadow-boundaries.md`, the manual's shadow-mode section and flag row, the README entry, the Python README's section and the ownership page's shadow component.
+    - The tests of the package and of the flag, the frozen repair-task fixture, and the delegation-receipt round trip. Record signing keeps its tests, generic over predicate types.
+  - **What stays:** the Python client library (`xyntetik_runner`) and record signing (`runner attest sign`, `--sign-record`), generic over predicate types.
+  - **Moving off it:** Shade carries the learning side (`xyntetik_shade.shadow`). Nothing in Runner reads or writes shadow replay evidence any more.
+
+- **The CUDA gate's summary no longer names the login when HOME points away from the account's home (R6.165).**
+  - **What was wrong:** the summary is committed as device evidence, and it writes a temporary directory under HOME (or USERPROFILE) from `~`. A launch whose HOME pointed at another folder kept its TMPDIR under the account's own home folder, and the summary recorded that path in full, login name and all. `tests/test_ci_contracts.py`'s case for an empty USER that python resolves asserts that the record names no login, and failed on a test Mac launched that way, so the failure depended on where the suite ran.
+  - **What changes:** the gate's python also reports the account's home from the passwd database (empty on Windows and for a uid with no entry), and a temporary directory under it is written from `~` too. A new case gives the account a stand-in home through the passwd lookup, points HOME elsewhere and puts TMPDIR under the account's home: it failed on the unchanged gate and passes now, as does the case that found it. That case's no-login check now matches the login as a whole path segment of each recorded string rather than as a substring of the record, so a short login cannot pass or fail it by accident. The console notes keep the full path, as before.
+
+- **`scripts/tier-smoke.py`: separate part-count mismatches from missing files (`R6.163`).** Passing fewer (or more) `--model` or `--with-model` paths than a row's file count now prints `row <id> has <N> parts; <M> given with --model` (or `--with-model`) instead of `file not found`, and an explicit path that does not exist on disk prints `<path>: no such file` rather than crashing with a `FileNotFoundError` traceback.
+
+- **CI (`t3` job): run `tests/test_train_replay.py` under `make T3=1` (`R6.152.3`).** Added `tests/test_train_replay.py` (excluding only `test_replay_across_the_1_24_0_boundary_is_unchanged`, which requires `XR_RELEASE_1_24_0_BIN`) to the `t3` CI job in `.github/workflows/ci.yml` so `test_replay_of_an_exact_record_refuses_a_dirty_build_on_either_side` runs on every PR with `--no-skips`; fixed two `tests/test_train_replay.py` cases (`test_a_record_naming_a_variable_no_source_reads_is_refused`, `test_replay_cause_line_comes_from_the_record_math`) that mutated `cpu-t3-exact` records without marking `determinism` as `cpu-same-binary`; and added a deliberate T3 regression test (`test_replay_of_an_exact_record_refuses_an_environment_or_reason`) asserting that an exact record carrying an `environment` or `determinism_reasons` entry is refused before training on field `determinism`. The other 14 tests in `R6.152.3` already run with `--no-skips` in CI (`conformance-sanitized` `sanitized-geometry.xml` for the 9 `tests/test_hostile_geometry.py` cases; `t3` `t3.xml` for the 4 `tests/test_canon_gaps.py` cases and 1 `tests/test_train_segments.py` case).
+
+- **Tests & release checklist: close all 5 `R6.152.5` never-run cases.** Scoped the two Clef-only tests in `tests/test_lora_qwen35.py` (`test_a_qwen35_adapter_serves_on_clef`, `test_an_adapter_reaches_the_clef_decision`) to a dedicated `clef_fx` fixture so they no longer self-skip on `[qwen35]`; added `tests/test_oms.py` to `ANCHOR_TESTS` in `Makefile` beside `tests/test_sign_model.py` so both `model-signing` cross-implementation tests run with `--no-skips` in CI `anchors`; and added the Linux CPU release-checklist step in `docs/release-checklist.md` naming `XR_RELEASE_1_24_0_BIN` (verified against `v1.24.0`'s `SHA256SUMS`) for `tests/test_train_replay.py::test_replay_across_the_1_24_0_boundary_is_unchanged`.
+
+- **Gold-logits harness: pinned CPU environment and release-checklist step (`R6.152.7`).** Added [tests/compatibility/gold-logits-requirements.txt](tests/compatibility/gold-logits-requirements.txt) pinning `torch`, `transformers`, `accelerate`, `safetensors`, `tokenizers`, `kernels`, `numpy`, `pytest`, and all transitive dependencies at exact versions, and added step 3.7 to [docs/release-checklist.md](docs/release-checklist.md) to run `tests/test_gold_logits.py` offline on CPU with 0 skips. Verified in the pinned environment: all 6 previously failing tests (`transformers` 5.27.0 requiring `kernels==0.19.1`) now pass (25 passed, 0 skipped).
+
+- **Diagnostics print a backslash as typed; the escape is now `%XX` (R10.34).**
+  - **What changed:** the safe printer every diagnostic uses for text from a record, a data file or a path wrote a backslash as `\\` and every byte outside printable ASCII as `\xNN`. A Windows path such as `C:\Users\me\model.gguf` printed as `C:\\Users\\me\\model.gguf`. Now `%` is the escape introducer: every byte outside `0x20` to `0x7e` prints as `%XX` (two uppercase hex digits), a `%` prints as `%25`, and every other byte prints as typed, a backslash included. A Windows path reads as typed, and a non-ASCII file name shows in the percent form people already know (`caf%C3%A9.gguf`).
+  - **What stays:** the output is still printable ASCII only, so C1 controls, bidi overrides and invalid UTF-8 cannot reach a terminal. Two different inputs still never print the same. A truncated diagnostic still never ends inside an escape. `tests/test_envelope.c` holds all three over every byte and every two-byte input.
+  - **Who notices:** anything that matched the old `\xNN` form in Runner's stderr or stdout text. That text is for people, not parsers (`docs/versioning.md`); the JSON outputs are unchanged.
+
+- **A `--gpu off` run no longer loads the GPU driver (R4.48.70).**
+  - **What was wrong:** the route fingerprint, which every model load computes, looked the device up before it knew whether the model was on the GPU, and used the name only when it was. So a CPU-only run (`--gpu off`) loaded the CUDA driver library and opened the device nodes, or created a Metal device and compiled its shaders, for a field it then left empty.
+  - **What changes:** the device is looked up only for a model on the GPU. The route text and route identity do not change on any route, since the device field was already empty off the GPU, so no session image or prefix snapshot is invalidated. Generation, `--score`, training and a server start under `--gpu off` now make no attempt to load the driver. `--info caps`, `--info adapter` and `--doctor` still look the device up, because they are asked about it.
+
+- **A `RUNNER_` environment variable Runner does not read is named at startup and ignored (R6.162).**
+  - **What was wrong:** Runner took any `RUNNER_` name without a word. `RUNNER_GPU=off` was set beside `--gpu off` in four test and build lines, and nothing ever read it. Every `RUNNER_` name outside a short inert set also counted as a switch, so a name nothing reads still changed the route identity, which keys every persisted row (prefix snapshots, session images), and entered a training record's `environment`.
+  - **What changes:**
+    - At startup, each `RUNNER_` variable no source file reads prints one line: `warning: RUNNER_GPU is not a Runner switch; ignored`. Retired names keep their own notice. The names the test harness and CI runners set (the inert set) are not named.
+    - Such a name no longer counts: the route identity and a training record's `environment` are what they are without it. A replay refuses a record that names one, as it refuses an inert name: no run writes either.
+    - Rows persisted while such a name was set (prefix snapshots, session images) are not reused once after upgrading, because their route identity included the name: a miss, never a wrong hit.
+    - The names the test harness sets for a run (`RUNNER_REQUIRE_IQ_GATES`, `RUNNER_GPU_LOCK`, `RUNNER_TEST_MODEL`, `RUNNER_CONFORMANCE_UPDATE`, `RUNNER_TEST_LARGE`) join the inert set, so they are not named.
+    - The names Runner reads are compiled in from the capability inventory (`src/runner_switches.h`, written by `scripts/capability-inventory.py`). Its check fails when the header is stale, or when a `"RUNNER_..."` literal in `src/` is read through a helper it does not recognise. That check found three switches read through the test-seam helpers and missing from the inventory: `RUNNER_TEST_JSRE_KEPT_MAX`, `RUNNER_TEST_JSRE_POOL_BYTES` and `RUNNER_TEST_METAL_WORKING_SET_MB`. They are now listed.
+    - The four `RUNNER_GPU=off` uses are gone. Each site already had `--gpu off` or a `CUDA_VISIBLE_DEVICES` that hides the card, and `tests/test_fit_json.py` now hides CUDA cards for its device-route case (with `-1`: an empty value hides nothing on Windows, R6.152.8.1). No `RUNNER_GPU` switch is added.
+
+- **Metal checks its rewritten identity matvecs at every shape the loaded model uses, over every row (R6.160).**
+  - **What was wrong:** four Metal matvec kernels are rewrites of a simpler kernel and are used only on a device where they give that kernel's exact bits: `k_mvfc_q4_K`, `k_mvc_q8_0`, `k_mvc_q6_K` and `k_mv2_q6_K`. The load-time check compared them on fixed synthetic matrices of at most 37 rows, then let them serve matrices of thousands of rows. A kernel that went wrong only past row 37 would have passed the check: a test build with row 40 reading row 41 did. No released kernel is known to be wrong.
+  - **What changes:**
+    - After the weights are placed, each of these kernels is compared with its base kernel at every matrix shape the model has of that kernel's type. The comparison runs over every row of a real tensor of that shape, in every column slot of a full tile and in the next tile, with and without a bias. The base kernel's column walk, which is what serves on a refusal, is also checked against a one-column dispatch at that shape. Any differing bit refuses the kernel for that load. A tensor that is not on the device gives no verdict, and the next tensor of its shape is checked instead.
+    - The synthetic check stays and now also covers fixed boundary blocks: lowest and highest codes, the zero block, and the largest and smallest fp16 scales.
+    - A shape is checked once per process, so the slots of a multi-slot server do not repeat it.
+    - A refusal prints one line on stderr naming the kernel, the base kernel and the shape. The base kernel then serves with the same bits, so outputs, route text and route hash do not change. A check that could not run says so in its own line, and also refuses the kernel. `tests/test_metal_twin_refuse.py` forces a refusal through the test seam `RUNNER_TEST_TWIN_REFUSE` and holds the logits bit for bit.
+    - `test-mv-tol` fails when any of these kernels was refused at load, on the fixtures in `make test` and on the real file in the release device step.
+  - **Cost:** the check reads each distinct shape's tensor a few times at load. Warm loads on an Apple M1 measured about 0.25 s more on SmolLM2-1.7B Q4_K_M and 0.8 s more on Qwen3-4B Q4_K_M, most of it the Q6_K output head.
+
+- Inkling 2 Mini training reports its CPU reference route when asked for `--train-gpu`. The receipt records CPU placement and its reason, and CPU replay can verify the adapter.
+
+- **Route telemetry's `metal_attn_coop` no longer counts the grouped-head kernel (R6.149).** On a model with
+  grouped heads and a 16-bit KV cache, Metal decode attention takes `k_attn_chunk_gqa`, which was counted under
+  both `metal_attn_gqa` and `metal_attn_coop`. It is now counted under `metal_attn_gqa` alone, so
+  `metal_attn_coop` is the cooperative kernels' own count; a run record from before this change overstates it on
+  such models. Nothing else in the record or in the output changes.
+  - **The Metal tolerance gates** (`test-mv-tol`, `test-attn-tol`) now name the kernel each arm tests and assert
+    that it ran, from a new per-kernel dispatch count, and they reach every fast Metal decode kernel, the
+    grouped-head attention kernel and `k_mvg_q6_K` included. Beside the bound as a fraction of the logit range,
+    each arm carries an absolute bound of 100 times its measured clean maximum (10 on one arm), each proven by
+    scratch builds with a deliberate fault that the old bound let through on the committed fixtures.
+
+- **Qwen4 text exports run on the CPU route as the publisher's code runs them (R22.11).** The sparse attention's selection, the tokenizer and the chat encoder follow the publisher's own code, and the CPU route is checked against its float32 reference.
+  - **The checked geometry loads on the CPU route unasked.** A Qwen4 text export whose structure equals a checked model's (today Qwen4-35B-A3B; fine-tunes and quantized files of it share the geometry) runs on the CPU route (`--gpu off`, or a machine with no device this build can use) without `RUNNER_ALLOW_UNVERIFIED_QWEN4`. On code and chat texts up to 33,215 tokens, with the reference's routing replayed, its output distributions stay within a pooled top-256 KL divergence of 1.3e-7 at every position (a mean of 5.2e-11 on the code text and 6.6e-11 on the chat text), and its own free runs part from the reference only at near ties. Every other Qwen4 text export keeps the switch on every route, with a message saying its geometry is not a checked one; the device route stays refused for all until its own check, with a message that names `--gpu off`. `--info fit` reports the gate for either reason. `RUNNER_TEST_QWEN4_DEVICE_ROUTE=1` is a test seam that stands in for a device, and `RUNNER_TEST_QWEN4_CHECKED_TOY=1` one that counts the toy fixture's geometry as checked, so a suite reaches the checked route's load path.
+  - **Qwen4's sparse attention runs on the CPU route.** A Qwen4 text export's indexer now selects, for every query past its budget, the top_k / 4 highest-scoring complete groups of 4 tokens plus the query's own incomplete group, as the publisher's model does. With `--gpu off` the context is admitted up to 33,215 tokens, the longest checked against the publisher's reference so far; where a GPU route is possible it stays at the indexer's top_k (2,048), since the device route has no indexer yet. Ties at a cut go to the lower group index, and the router's to the lower expert index on its float32 softmax probabilities. Session images and the prefix cache refuse such a model while its index lives beside the KV rows, and say why.
+  - **Qwen4's tokenizer and chat template follow the publisher.** `tokenizer.ggml.pre = "qwen4"` is the publisher's tiktoken split (the qwen35 split with no NFC step, a vocabulary entry read whole); it was read as GPT-2's split before, with a warning. A control token's spelling in text stays text, in message content and in raw text (`--score`, raw prompts, raw completions, training text); control ids go in as ids. Chat requests render the publisher's own encoder (`encoding_qwen4.py`), segment by segment, with its reasoning effort turn, tight thought blocks, `preserve_thinking`, tool declarations, tool-call bodies and tool results ordered by `tool_call_id`; tool calls are parsed in its function-XML form. A message whose content is several text parts is tokenized part by part, as the encoder does.
+  - **Scoring against a reference.** `--score-ids F` scores a JSON array of token ids in place of a text. `RUNNER_SCORE_ROWS=N` (with `RUNNER_SCORE_CHUNKED=1`, host route) scores N rows a forward without the per-row recurrent snapshots the 64-row route keeps, and `RUNNER_SCORE_SOLO_FROM=N` scores the positions from N one token a forward after a chunked prefill. A `--score-ref` manifest of format `topk` (a reference that kept each row's K most likely ids) reports the pooled top-K KL, a lower bound on the full KL.
+  - **Replay and trace for the selection.** `RUNNER_QSA_TRACE=dir` and `RUNNER_QSA_REPLAY=dir` trace and pin Qwen4's group selection in the layout of the publisher-reference driver's traces; `RUNNER_REPLAY_DIFFS=path` writes every routing or selection a replay changed from the run's own choice, with the run's own values at the cut. The MoE replay's exit report adds per-layer counts of the routings it forced and the expert sets it changed.
+  - **A limit, stated:** Runner gates Qwen4's DeltaNet output with sigmoid, as the Qwen4 config states; a GGUF carries no key naming the gate its checkpoint used.
+
+- **`RUNNER_TIEDV` and the derived-K cache layout are removed (R25.5), with `RUNNER_TIEDV_CHECK`.**
+  - **What the switch did:** on gemma-4 layers that ship no `attn_v.weight`, it stored no K rows and derived K from the stored V at read time. That gave CPU-only, f16-only memory savings that were not byte-identical.
+  - **What a user loses:** that memory saving. On gemma-4-31B at `-c 32768` the K cache was measured at 14.76 GB without the switch and 13.42 GB with it (2026-11). Every gemma-4 file now stores its K rows, as it always did with the switch unset.
+  - **What changes:**
+    - Setting either variable changes nothing, and a run that sets one prints one notice on stderr saying so.
+    - The refusals that existed only for the layout are gone: with `--lora`, with session images, with the shared prefix cache, and in training.
+    - The session-image refusal now reads "this model's KV layout (inkling2_loop's own cache, or a ring with a gap below its span) cannot be resumed", naming the two cases left.
+  - **What stays:** with the switch unset, which is every recorded measurement, outputs are unchanged.
+
+- **A chunked score's rows no longer depend on the chunk width on the CPU (R4.51).** With
+  `RUNNER_SCORE_CHUNKED=1`, a short last chunk took the decode route's kernels: the per-column dot
+  under 8 rows, and the solo step for a single row (int8 activations on a quantized file). Its rows
+  then differed in the last bits from the same rows computed inside a wider chunk, so `-b 8` and
+  `-b 64` disagreed on a 159-position text, and so did `-b 2` on a quantized file. Each chunk is now
+  a prefill pass, as a prompt's feed is on a CPU-only run, with every product on the batch route at
+  every width. The rows are the same at every `-b` and `RUNNER_SPEC_BATCH`. A chunk under 8 rows therefore no longer gives the solo step's rows. It gives the wide route's, which on the test models differ from solo by at most 9.6e-7 with a float32 cache, 1.4e-6 with k8v4 or fp4, 1.1e-4 with f16 and 6.1e-4 with q8, the distances the wide route already had. Solo scores and generation are unchanged byte for byte. The prompt feed and the
+  score route now take that rule from one place (`model_batch_is_prefill`). A device's batch kernels
+  make no width claim and are unchanged.
+
+- **`--info fit` has a documented JSON form (R10.32).** `--format json`, with `--info fit` or `--fit PATH`, writes
+  the fit as one object on stdout, schema `xyntetik.runner.fit.v1`, so a client no longer parses the text report.
+  `--format text` is the report as before, and the default.
+  - **What it holds:** the file (architecture, layers, experts, NextN blocks, split parts), the context (asked,
+    effective, trained, the file's cap), the planner's estimate in bytes (weights, hot set, row-gathered table,
+    slots, each KV format's flat cache), this machine's available RAM and GPU, the verdict and the plan it belongs
+    to, the host plan and the device plan as separate objects (the device plan with its placement per KV format),
+    the refusal when there is no answer, the inference gates, and the notes that qualify the estimate (the KV ring,
+    partial `--cpu-moe`, the row-gathered table). `inkling2_loop` files add their planner's breakdown and CUDA
+    placement under `detail`.
+  - **What stays the same:** the exit status, and the text report, which is computed from the same plan. A refusal
+    is an object too: a missing split part names the part, a missing `-m` is `no_model`, and the diagnostics stay
+    on stderr. Every key is present in every object, `null` when not known, and the code lists are closed and
+    documented. `--json` keeps its generation meaning.
+  - **Compatibility:** additive within v1, as `runner_telemetry` is ([docs/versioning.md](docs/versioning.md)).
+    MANUAL, "Fit check as JSON", lists every field.
+
+- One-shot CLI runs with `--json` or `--json-schema` use plain decoding by
+  default. Select `--draft mtp` to use a NextN head. Server requests with
+  `draft_hints` default to lookup on full CUDA offload.
+
+- **A CPU float32 reference driver for Qwen4-35B-A3B** (`scripts/qwen4-reference.py`): it runs the publisher's own Transformers 5.27.0 model classes, unmodified, and swaps each module's weights in from the BF16 checkpoint only for that module's forward, so the 113 GB checkpoint gives float32 reference rows on a machine with far less memory. It writes the rows (the top 256 with the tail mass, or full rows), the routed experts and the selected sparse-attention groups per position, the router and group cut-off gaps, and a sidecar naming the checkpoint, the library pins, the dispatch and the environment. `--self-test` checks the driver against the publisher's stock forward on a tiny model, bit for bit. It is a developer instrument for the model's admission and changes nothing in Runner itself.
+
+- `runner --info fit` reads Qwen4-35B-A3B GGUF sets with fused projections
+  and a split Engram table. Inference is gated pending comparison with the
+  publisher's reference.
+
+- **The 4-part Qwen3.8-Flash-Next trunk-with-head set loads again** (`qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head`): releases 1.22.0 to 1.24.0 refused the set as first published, because its part 2 carried the trunk-only set's `general.name` and block count, and the split-set check added in 1.22.0 reads that as a part from another set. Part 2 is republished with metadata that agrees with part 1 and its tensor bytes unchanged. On Runner 1.24.0 the published set loads and gives the row's pinned output, with and without `--mtp`, byte-identical to the 2-part IQ3_S trunk with the standalone MTP head (`--mtp-file`). The roster row takes the new revision and part 2's new sha256 and is Tier 1; it was Tier 2 while the set was refused.
+
+- **Inkling 2 Mini selective Q6_K / IQ3_XXS mix admitted at Tier 2** (`inkling-2-mini-selective-q6_k-expiq3_xxs-mix`): adds the 12.22 GB selective-precision GGUF (`Joakimpalm-Zen/Inkling-2-Mini-selective-Q6_K-expIQ3_XXS-mix-GGUF`) made to run whole on a 16 GB Linux CUDA card at a 102,400-token context with `--kv q8 --kv-ring on`, with the float32 publisher anchor on the CPU route (float32 K/V) and the opt-in CUDA route (q8 ring), the tokenizer, vocabulary, template and tool-protocol gates, the admission record (`docs/compat-reports/inkling2-mini-selective-q6_k-expiq3_xxs-mix-2026-12-08/README.md`), and `linux-x86_64-cuda` CPU and CUDA tier-smoke cells recorded on the released 1.24.0 Linux binary.
+
+- **Training records name the C library, and replay says when it differs (R6.137).**
+  - **What the record gains:** a build field `math` beside `build.flavor` (the value `--caps`
+    reports, `libc` or `portable`), and a top-level `platform` object beside build identity:
+    `{"libc":"glibc","libc_version":"<gnu_get_libc_version()>"}` on glibc,
+    `{"libc":"unknown"}` elsewhere. No guessed version, and the JSON is always well formed.
+    The schema stays `xyntetik.runner.train.v1`.
+  - **What replay does with it:** nothing that refuses. Exit codes are unchanged; the C
+    library facts are only named beside the `MISMATCH` line as
+    `POSSIBLE CAUSE platform.libc: recorded <libc> <version>, this host <libc> <version>;
+    this build's math ...`, and as one stderr note on `VERIFIED` when the platforms differ.
+    The line's wording is read off the record's `build.math` (the binary's own build math
+    only for a record written before the field existed): the C library's build says
+    `this build's math is the C library's, so a same-binary replay need not be byte-exact
+    across C libraries`; a portable build says `this build's math is portable and the
+    record names no C-library call, so it is not expected to matter`, or, when the record's
+    determinism reasons name a C-library call, `this build's math is portable, but this
+    record's determinism reasons name C-library calls (<the reasons quoted>), so it can
+    still matter`. The line follows the `adapter.sha256` and `variant.sha256` verdicts.
+    `unknown` means not recorded, and a difference is inferred only when both identities
+    (and, for the version, both versions) are known: a record without `platform` (written by
+    1.24.0 or older) or with an `unknown` C library says `not recorded`, a host whose C
+    library is unknown says `this host not recorded`, and a version missing on one side is
+    not compared; these are said only on a mismatch. Text from the record is escaped in the
+    line, with the shared escaping of record text (a control or line-break byte prints as
+    `\xHH`).
+  - **Where:** the record writer (`src/main.c`), the platform probe, the platform JSON
+    helper and the cause line (`src/train_record.c`: one table of the reasons that name a
+    C-library call, keyed by an enum and used by train_determinism and the replay alike),
+    and the replay verdict path in `src/main.c`. Tests in `tests/test_train_replay.py` (the
+    glibc-version cases run on glibc hosts) and `tests/test_train_record.c` (every known and
+    unknown combination, with the host's facts injected, on any host).
+
+- **The Inkling 2 CUDA route says it ignores `--cpu-moe N` and `--cpu-moe auto`** (R4.48.67).
+  - On the Inkling 2 CUDA route, `--cpu-moe N` and `--cpu-moe auto` keep all expert stacks on the host, as with bare `--cpu-moe`. The load now reports that the count or auto modifier is ignored.
+  - Bare and CPU-only loads get no new line.
+
+- **Inkling 2 Mini on CUDA: the prompt's attention tiles store every logit as one fused multiply-add, the same bits** (R4.48.64.36).
+  - **What the fourth store was:** `k_ink2_attn_logits_t` and `k_ink2_attn_logits_q8_t` compute four logits a thread. The compiler fused the first three logits' scale and bias into one `fma.rn.f32`, the reference kernel's value. The fourth was a multiply then an add, so its bits rested on the driver fusing the pair.
+  - **What it is now:** the store is written as one `fmaf`, as R4.48.64.24 made the decode logits' epilogue. Every logit store of both kernels is one `fma.rn.f32`, and no other kernel's PTX changes.
+  - **The bytes:** the same before and after, on the two drivers we ran, Linux and Windows: the Inkling CUDA suite, the suite's fixtures' rows, and two real files forced onto the tiles.
+  - **Where the tiles run:** in a prompt's attention when the two-pass prompt core is not taken: the suite's small test files, the test switch `RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_CORE=1`, and a card that refuses the core's shared memory. Real Inkling 2 Mini files on current cards take the two-pass core, not this path.
+
+### Known limits
+
+- Qwen4 paged sparse attention and multi-token prediction require compatible quantized layouts and sufficient device memory headroom; files with pruned experts are refused unless `RUNNER_ALLOW_UNVERIFIED_QWEN4=1` is set.
+- CUDA and CPU logits are compared within tolerance rather than bit for bit across different hardware backends.
+- Full-offload multi-slot placements may drop by one layer on tight VRAM budgets compared to earlier builds because per-slot CUDA buffers are now charged from the loader's buffer table.
+
 ## v1.24.0 - 2026-12-04
 
 Runner 1.24.0 speeds up long-context prompt processing and decode on the Inkling 2 Mini CUDA route.

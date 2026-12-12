@@ -683,6 +683,8 @@ def test_replay_across_the_1_24_0_boundary_is_unchanged(runner_bin, fx, tmp_path
     ver = _run_env(shipped, ["--version"], _clean_env())
     assert ver.returncode == 0 and "1.24.0" in ver.stdout, (
         f"XR_RELEASE_1_24_0_BIN must be the released v1.24.0 binary; --version says: {ver.stdout.strip()!r}")
+    cur_ver = _run_env(runner_bin, ["--version"], _clean_env()).stdout.strip()
+    expected_mismatch = "MISMATCH build.binary_sha256" if "1.24.0" in cur_ver else "MISMATCH runner"
     rec = _trained(runner_bin, fx, tmp_path, "cross")[0]
     host_version = json.loads(rec.read_text(encoding="utf-8"))["platform"].get("libc_version", "")
 
@@ -692,7 +694,7 @@ def test_replay_across_the_1_24_0_boundary_is_unchanged(runner_bin, fx, tmp_path
     new_rec_file.write_text(new_rec, encoding="utf-8")
     a = _run_env(shipped, ["attest", "replay", new_rec_file, "--allow-same-binary", "-t", "1"], _clean_env())
     assert a.returncode == 2, a.stdout + a.stderr
-    assert "MISMATCH build.binary_sha256" in a.stdout, a.stdout
+    assert expected_mismatch in a.stdout, a.stdout
     assert "platform.libc" not in a.stdout and "not recorded" not in a.stdout
     assert "platform.libc" not in a.stderr
 
@@ -711,7 +713,7 @@ def test_replay_across_the_1_24_0_boundary_is_unchanged(runner_bin, fx, tmp_path
     assert "math" not in json.loads(old_rec.read_text(encoding="utf-8"))["build"]
     b = _run_env(runner_bin, ["attest", "replay", old_rec, "--allow-same-binary", "-t", "1"], _clean_env())
     assert b.returncode == 2, b.stdout + b.stderr
-    assert "MISMATCH build.binary_sha256" in b.stdout, b.stdout
+    assert expected_mismatch in b.stdout, b.stdout
     assert "platform.libc" not in b.stdout and "not recorded" not in b.stdout
     assert "platform.libc" not in b.stderr
 

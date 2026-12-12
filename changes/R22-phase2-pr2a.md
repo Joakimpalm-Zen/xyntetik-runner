@@ -1,1 +1,0 @@
-- The GGUF splitter now streams large files in bounded memory, supports a maximum shard size and intact tensor isolation, and can write a shard checksum manifest. Qwen4 fit estimates include the MTP index on the host and account for the HC output and predictor projections without counting them twice.
