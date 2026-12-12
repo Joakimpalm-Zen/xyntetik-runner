@@ -244,6 +244,7 @@ static bool gguf_open_one_x(gguf_file *g, const char *path, bool header_only) {
         for (uint32_t d = 0; d < t->n_dims; d++) t->ne[d] = rd_u64(&c);
         t->type = rd_u32(&c);
         t->scale = 1.0f;                  // bound after the data is mapped
+        t->has_scale_companion = false;
         uint64_t off = rd_u64(&c);
         t->data = (void *)(uintptr_t)off; // fixed up below
     }
@@ -461,7 +462,7 @@ static void gguf_bind_scale_companions(gguf_file *g) {
         size_t n = strlen(c->name);
         if (n <= sizeof(SUF) - 1 || strcmp(c->name + n - (sizeof(SUF) - 1), SUF) != 0)
             continue;
-        if (c->type != T_F32 || !c->data ||
+        if (c->type != T_F32 ||
             c->ne[0] * c->ne[1] * c->ne[2] * c->ne[3] != 1)
             continue;
         char wname[128];
@@ -470,6 +471,8 @@ static void gguf_bind_scale_companions(gguf_file *g) {
         snprintf(wname, sizeof(wname), "%.*s.weight", base, c->name);
         gguf_tensor *w = gguf_find_tensor(g, wname);
         if (!w) continue;
+        w->has_scale_companion = true;
+        if (!c->data) continue;   // headers record the companion without reading its value
         float v = *(const float *)c->data;
         if (!(v > 0.0f) || !fp_isfinite(v)) {
             fprintf(stderr, "warning: %s holds %g, which is not a usable "
@@ -653,8 +656,8 @@ bool gguf_open(gguf_file *g, const char *path) {
 
 // One file, or every part of a split set merged into one tensor table.
 // header_only reads no tensor data (gguf_open_one_x): the parts may be
-// partial downloads, each as long as its own header. The scale companions
-// are bound from tensor data, so only a full open binds them.
+// partial downloads, each as long as its own header. Both opens record
+// which weights have scale companions. Only a full open binds their values.
 static bool gguf_open_set(gguf_file *g, const char *path, bool header_only, gguf_header_error *error) {
     memset(g, 0, sizeof(*g));
     if (error) *error = (gguf_header_error){0};
@@ -666,7 +669,7 @@ static bool gguf_open_set(gguf_file *g, const char *path, bool header_only, gguf
     uint32_t count = gguf_get_u32(&probe, "split.count", 0);
     if (count <= 1) {
         *g = probe;
-        if (!header_only) gguf_bind_scale_companions(g);
+        gguf_bind_scale_companions(g);
         return true;
     }
     uint32_t current = gguf_get_u32(&probe, "split.no", UINT32_MAX);
@@ -825,7 +828,7 @@ static bool gguf_open_set(gguf_file *g, const char *path, bool header_only, gguf
             return false;
         }
     }
-    if (!header_only) gguf_bind_scale_companions(g);
+    gguf_bind_scale_companions(g);
     return true;
 }
 

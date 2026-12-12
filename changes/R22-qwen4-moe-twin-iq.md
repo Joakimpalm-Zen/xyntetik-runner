@@ -1,0 +1,1 @@
+- CUDA by-expert prefill is enabled by default for fully offloaded Qwen4 when every routed bank is unscaled IQ3_XXS and the workspace fits. Qwen4 files with IQ2_S or IQ3_S routed banks keep fused prefill by default. Use `RUNNER_MOE_TWIN=1` to opt in on supported files or `RUNNER_MOE_TWIN=0` to use fused prefill.

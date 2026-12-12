@@ -41,6 +41,7 @@ typedef struct {
                             // a graph-level operand some exports (NVIDIA
                             // ModelOpt NVFP4) ship beside the weight; the
                             // effective weight is stored * scale
+    bool     has_scale_companion;  // a scalar F32 companion exists, including header-only reads
 } gguf_tensor;
 
 typedef struct {

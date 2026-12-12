@@ -462,6 +462,8 @@ test-cuda-kvfp4
 test-cuda-kvfp4.exe
 test-cuda-qknorm-full-bin
 test-cuda-qknorm-full-bin.exe
+test-cuda-moe-twin-iq
+test-cuda-moe-twin-iq.exe
 test-cuda-kv-lazy-bin
 test-cuda-kv-lazy-bin.exe
 family-sweep-out/
