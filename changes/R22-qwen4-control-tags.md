@@ -1,0 +1,1 @@
+- Fix Qwen4 chat replies that kept the answer and tool calls inside reasoning when the GGUF stored the delimiters as control tokens. Chat Completions, Messages and Responses now return the separate channels in buffered and streamed replies. Interactive chat shows the answer after reasoning ends.

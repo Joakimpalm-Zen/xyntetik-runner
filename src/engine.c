@@ -96,18 +96,30 @@ bool engine_init(engine *e, model_t *m, tokenizer *tok, sampler *smp) {
     return true;
 }
 
+static int control_id(engine *e, const char *spelling) {
+    int id = spelling ? tok_find(e->tok, spelling) : -1;
+    return id >= 0 && tok_is_control(e->tok, id) ? id : -1;
+}
+
+void engine_spell_control(engine *e, const char *spelling) {
+    int id = control_id(e, spelling);
+    if (id < 0 || e->n_spell >= (int)(sizeof e->spell_ids / sizeof *e->spell_ids)) return;
+    for (int i = 0; i < e->n_spell; i++)
+        if (e->spell_ids[i] == id) return;
+    e->spell_ids[e->n_spell++] = id;
+}
+
 void engine_bind_think_tokens(engine *e) {
     if (!e || !e->tok || !e->m) return;
     e->think_start_id = -1;
     e->think_end_id = -1;
+    e->think_close_control = control_id(e, e->m->think_close);
     if (e->m->ad && e->m->ad->id == ARCH_MUSE_GLIMMER)
         e->think_end_id = tok_find(e->tok, "<|eom|>");
     if (e->think_end_id < 0 && e->m->think_open && e->m->think_close &&
         !strcmp(e->m->think_close, "<|end_message|>")) {
-        int s = tok_find(e->tok, e->m->think_open);
-        int c = tok_find(e->tok, e->m->think_close);
-        if (s >= 0 && tok_is_control(e->tok, s)) e->think_start_id = s;
-        if (c >= 0 && tok_is_control(e->tok, c)) e->think_end_id = c;
+        e->think_start_id = control_id(e, e->m->think_open);
+        e->think_end_id = e->think_close_control;
     }
 }
 
@@ -2361,7 +2373,8 @@ static bool constraint_token_ok(engine *e, int id, bool schema) {
     if (is_stop(e, id) || tok_is_control(e->tok, id))
         return e->constraint_phase == CP_THINK ||
                (e->constraint_phase == CP_AFTER_THINK && !is_stop(e, id) &&
-                (!e->prelude_exhausted || id == e->think_end_id)) ||
+                (!e->prelude_exhausted || id == e->think_end_id ||
+                 id == e->think_close_control)) ||
                constraint_done(e, schema) ||
                // A trailing raw value (Muse's to=user free-text answer) can
                // only ever end at the model's own stop token: its byte
@@ -2688,11 +2701,8 @@ static int constraint_accept(engine *e, bool schema, const char *bytes, int n,
              ? cb(ud, bytes + visible, n - visible) : 0;
 }
 
-// Muse's <|eom|> is a decoded-empty control token, so the byte matcher cannot
-// observe it. It is nevertheless the authoritative boundary between the
-// self-addressed reasoning turn and the next assistant recipient. Feed the
-// model's logical close marker to the channel splitter, reset the payload,
-// then permit decoded-empty start/role controls until the recipient arrives.
+// Close an open prelude and reset the payload validator. The close marker
+// goes only to a caller that opted in to the reasoning channel.
 static int constraint_finish_think(engine *e, bool schema,
                                    gen_cb cb, void *ud) {
     int rc = 0;
@@ -2717,7 +2727,7 @@ static int constraint_finish_think(engine *e, bool schema,
 
 static int constraint_control_accept(engine *e, int tok, bool schema,
                                      gen_cb cb, void *ud) {
-    if (tok != e->think_end_id) return 0;
+    if (tok != e->think_end_id && tok != e->think_close_control) return 0;
     if (e->constraint_phase == CP_AFTER_THINK && e->prelude_exhausted) {
         // the model's own close after the engine's: nothing is left to
         // close, and from here only the payload is admitted
@@ -2725,7 +2735,11 @@ static int constraint_control_accept(engine *e, int tok, bool schema,
         return 0;
     }
     if (e->constraint_phase != CP_THINK) return 0;
-    return constraint_finish_think(e, schema, cb, ud);
+    int rc = constraint_finish_think(e, schema, cb, ud);
+    // A normal think tag starts the payload immediately, just as when the
+    // text matcher sees it. Recipient protocols have their own handoff.
+    if (tok != e->think_end_id) e->constraint_phase = CP_OUTPUT;
+    return rc;
 }
 
 // logprob capture: raw-logit log-softmax stats taken BEFORE sample_pick

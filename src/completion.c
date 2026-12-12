@@ -3020,6 +3020,12 @@ static const char *serve_receipt(slot_t *s, engine *e, gen_ctx *g,
     for (int i = 0; i < shape->n && i < 10; i++)
         sb_fmt(&sj, "%s\"%s\"", i ? "," : "", shape->kinds[i]);
     sb_lit(&sj, "]");
+    if (e->n_spell > 0) {
+        sb_lit(&sj, ",\"spell_ids\":[");
+        for (int i = 0; i < e->n_spell; i++)
+            sb_fmt(&sj, "%s%d", i ? "," : "", e->spell_ids[i]);
+        sb_lit(&sj, "]");
+    }
     // R10.12.3.2: a turn the server cut from outside the model (a cancel, the
     // request's deadline, the drain) ends at a token the model did not
     // choose; --verify replays the recorded tokens and no further
@@ -4152,19 +4158,22 @@ static void completion_apply(slot_t *s, const completion_req *q, const char *pro
         e->wm_ud = NULL;
     }
     e->schema = q->schema;
-    // LFM2's call markers are control tokens, which decode to nothing; its
-    // parse-only demux reads them by spelling, so those two are spelled
-    // while its protocol is in force (the special_tokens rule, for two ids)
+    // Preserve decoded-empty markers for the active chat parsers.
     e->n_spell = 0;
-    if (env && proto_lfm2(env->proto)) {
-        int a = tok_find(e->tok, "<|tool_call_start|>");
-        int b = tok_find(e->tok, "<|tool_call_end|>");
-        if (a >= 0) e->spell_ids[e->n_spell++] = a;
-        if (b >= 0) e->spell_ids[e->n_spell++] = b;
-    } else if (chat && s->tmpl == TMPL_INKLING2 && !e->schema && !e->json_mode) {
-        e->n_spell = template_inkling_spell_ids(
-            e->tok, e->spell_ids,
-            (int)(sizeof e->spell_ids / sizeof *e->spell_ids), env != NULL);
+    if (chat && !e->schema && !e->json_mode) {
+        if (s->tmpl == TMPL_INKLING2)
+            e->n_spell = template_inkling_spell_ids(
+                e->tok, e->spell_ids,
+                (int)(sizeof e->spell_ids / sizeof *e->spell_ids), env != NULL);
+        else if (env && proto_lfm2(env->proto)) {
+            engine_spell_control(e, "<|tool_call_start|>");
+            engine_spell_control(e, "<|tool_call_end|>");
+        } else if (env && (env->proto == TP_QWEN_XML || env->proto == TP_QWEN)) {
+            engine_spell_control(e, "<tool_call>");
+            engine_spell_control(e, "</tool_call>");
+        }
+        engine_spell_control(e, m->think_open);
+        engine_spell_control(e, m->think_close);
     }
     e->constraint_includes_prelude = q->constrain && env &&
                                      (env->proto == TP_HARMONY ||
