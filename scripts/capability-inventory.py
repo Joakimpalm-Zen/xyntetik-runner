@@ -55,7 +55,7 @@ SOURCE_RULES = [
     ("execution", re.compile(r"^kernels")),
     ("execution", {"cuda", "metal", "gpu", "gpu_none", "engine", "scheduler", "quants",
                    "quants_iq_grids", "tpool", "act", "dn_eps", "fp16", "fpclass", "fpenv",
-                   "iq_decode", "kernel_args", "kq_stage", "metal_admission", "nvfp4_segt", "pmath",
+                   "iq_decode", "kernel_args", "kq_stage", "metal_admission", "metal_library", "nvfp4_segt", "pmath",
                    "pm_order", "softmax", "upload_report", "gpu_tables", "train_args", "qsa_score", "ple4_trace",
                    "inkling2", "inkling2_bwd", "inkling2_gguf", "inkling2_ecache", "inkling2_model"}),
     ("runtime", {"server", "server_int", "http", "api", "api_anthropic", "api_responses",
@@ -162,7 +162,7 @@ TYPESCRIPT_RULES = {
 # ---------------------------------------------------------------- reading the source
 
 SRC_SUFFIXES = {".c", ".h", ".m", ".cu", ".cuh", ".metal"}
-GENERATED = re.compile(r"^(kernels_(metal|params|ptx|ptx80|tensor_metal)|runner_switches)\.h$")
+GENERATED = re.compile(r"^(kernels_(metal|metal_ink2|params|ptx|ptx80|tensor_metal)|runner_switches)\.h$")
 # getenv and every helper that reads the environment for a caller: the env_*
 # readers and the test seams that lower a measured limit (lowering_seam,
 # metal_test_seam)

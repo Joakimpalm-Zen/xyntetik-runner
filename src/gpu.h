@@ -798,8 +798,14 @@ bool       gpu_batch_tiles_used(const gpu_batch *b);
 typedef struct gpu_ink2 gpu_ink2;
 #ifdef RUNNER_GPU_METAL
 unsigned long gpu_metal_product_dispatches(void);
+unsigned long gpu_metal_qwen4_attn_dispatches(void);
+unsigned long gpu_metal_qwen4_dn_dispatches(void);
 bool       gpu_qwen4_metal_requested(const model_t *m);
 bool       gpu_qwen4_metal_bind(model_t *m);
+bool       gpu_qwen4_metal_dn_ready(const model_t *m);
+const float *gpu_qwen4_metal_dn(model_t *m, int layer, int first, int n, const float *alpha);
+const char *gpu_qwen4_metal_detail(const model_t *m);
+bool       gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride, float scale);
 int        gpu_qwen4_metal_mm(model_t *m, const gguf_tensor *w, const float *x, int xs, float *y, int ys,
                              int ni, int no, const float *bias, int cols);
 #endif

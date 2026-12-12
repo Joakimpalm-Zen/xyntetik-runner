@@ -2808,7 +2808,7 @@ test-weight-io-bench:
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/weight-io-bench.xml tests/test_weight_io_bench.py
 	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/weight-io-bench.xml
 
-$(TEST_METAL_SHADERS): tests/test_metal_shaders.m src/kernels_metal.h
+$(TEST_METAL_SHADERS): tests/test_metal_shaders.m src/metal_library.h src/kernels_metal.h src/kernels_metal_ink2.h
 	$(CC) -std=gnu11 -Wall -Wextra -Wno-unused-parameter -I src \
 	    tests/test_metal_shaders.m -o $@ -framework Metal -framework Foundation
 

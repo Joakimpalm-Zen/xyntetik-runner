@@ -4,8 +4,7 @@
 
 #include "runner.h"
 #include "fpclass.h"
-#include "kernels_metal.h"
-#include "kernels_metal_ink2.h"   // R4.48.71: Inkling 2's own library (kernels_ink2.metal)
+#include "metal_library.h"
 #include "compat.h"   // plat_ram_available_bytes: the residency guard below
 #include "metal_admission.h"
 #include "dn_eps.h"
@@ -6449,32 +6448,14 @@ struct gpu_ink2 {
     id<MTLComputePipelineState> mv[T_Q2_0 + 1];
     id<MTLBuffer> x, y;
     gpu_t *wraps;                 // Qwen4's shared-memory views of the GGUF mappings
+    id<MTLComputePipelineState> attn_logits, attn_values;
+    id<MTLBuffer> attn_relative, attn_sink, attn_scores;
+    id<MTLComputePipelineState> qwen_attn;
+    id<MTLBuffer> qwen_k, qwen_v, qwen_rows;
+    id<MTLComputePipelineState> qwen_dn;
+    id<MTLBuffer> qwen_state;
 };
 
-// The Inkling library: kernels_ink2.metal (k_metal_ink2_src), compiled with MTLMathModeSafe, precise math functions and
-// Metal 3.2. Its source opens with `#pragma METAL fp contract(off)`: Safe alone fuses a*b + c (measured on two Apple
-// GPU generations), the pragma stops it. These options and the pragma are this library's ALONE: the main library
-// (k_metal_src, compiled with options:nil in gpu_available and metal_open) is untouched, so no other model changes.
-// control (TEST-ONLY, gpu_ink2_test_contract): the same source without its first line, the contraction check's control.
-static const char INK2_PRAGMA[] = "#pragma METAL fp contract(off)\n";
-static id<MTLLibrary> ink2_library(id<MTLDevice> dev, bool control, char *why, size_t why_cap) {
-    if (@available(macOS 15.0, *)) {
-        MTLCompileOptions *o = [[MTLCompileOptions alloc] init];
-        o.mathMode = MTLMathModeSafe;
-        o.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
-        o.languageVersion = MTLLanguageVersion3_2;
-        NSString *src = [NSString stringWithFormat:@"%s%s\n%s", control ? "" : INK2_PRAGMA,
-                          k_metal_src, k_metal_ink2_src + strlen(INK2_PRAGMA)];
-        NSError *err = nil;
-        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:o error:&err];
-        [o release];
-        if (!lib && why)
-            snprintf(why, why_cap, "%s", err ? err.localizedDescription.UTF8String : "(no diagnostic)");
-        return lib;
-    }
-    if (why) snprintf(why, why_cap, "the Inkling library's math mode needs macOS 15 or later");
-    return nil;
-}
 
 gpu_ink2 *gpu_ink2_bind(void) {
     @autoreleasepool {
@@ -6506,8 +6487,10 @@ gpu_ink2 *gpu_ink2_bind(void) {
     for (size_t i = 0; i < sizeof(MV_KERNELS) / sizeof(*MV_KERNELS); i++)
         h->mv[MV_KERNELS[i].type] =
             mk_pipeline(dev, lib, [NSString stringWithUTF8String:MV_KERNELS[i].name]);
-    h->mv[T_NVFP4] = mk_pipeline(dev, lib, @"k_mv_nvfp4");
-    h->mv[T_Q2_0] = mk_pipeline(dev, lib, @"k_mv_q2_0");
+    h->mv[T_NVFP4] = mk_pipeline(h->dev, h->lib, @"k_mv_nvfp4");
+    h->mv[T_Q2_0] = mk_pipeline(h->dev, h->lib, @"k_mv_q2_0");
+    h->attn_logits = mk_pipeline(h->dev, h->lib, @"k_ink2_logits");
+    h->attn_values = mk_pipeline(h->dev, h->lib, @"k_ink2_weighted_values");
     return h;
     }
 }
@@ -6630,6 +6613,17 @@ void gpu_ink2_free(gpu_ink2 *h) {
     for (size_t i = 0; i < sizeof h->mv / sizeof *h->mv; i++) [h->mv[i] release];
     [h->x release];
     [h->y release];
+    [h->attn_logits release];
+    [h->attn_values release];
+    [h->attn_relative release];
+    [h->attn_sink release];
+    [h->attn_scores release];
+    [h->qwen_attn release];
+    [h->qwen_k release];
+    [h->qwen_v release];
+    [h->qwen_rows release];
+    [h->qwen_dn release];
+    [h->qwen_state release];
     pthread_mutex_destroy(&h->lock);
     [h->q release];
     [h->lib release];
@@ -6639,9 +6633,10 @@ void gpu_ink2_free(gpu_ink2 *h) {
 }
 // Both hybrid graphs use the same projections. Scratch can be bounded to
 // one column, and larger batches preserve the single-column reduction.
-static _Atomic unsigned long metal_product_dispatches;
+static _Atomic unsigned long metal_product_dispatches, metal_qwen_attn_dispatches;
 
 unsigned long gpu_metal_product_dispatches(void) { return metal_product_dispatches; }
+unsigned long gpu_metal_qwen4_attn_dispatches(void) { return metal_qwen_attn_dispatches; }
 
 static bool metal_product(gpu_ink2 *h, id<MTLBuffer> weights, size_t off, int type,
                           const float *x, int xs, float *y, int ys,
@@ -6714,6 +6709,30 @@ bool gpu_qwen4_metal_requested(const model_t *m) {
     return on && !strcmp(on, "1");
 }
 
+// Keep the fold host-readable for prefix and speculative checkpoints. The
+// runtime still owns and frees the aligned allocation after the Metal view.
+static void qwen4_metal_bind_recurrence(model_t *m, gpu_ink2 *h) {
+    if (!m->ssm_state_floats || m->ssm.v_heads <= 0) return;
+    const int hv = m->ssm.inner / m->ssm.v_heads;
+    if (hv != m->ssm.state || hv <= 0 || hv > 256 || m->ssm.v_heads > 1024) return;
+    h->qwen_dn = mk_pipeline(h->dev, h->lib, @"k_dn_recur");
+    if (!h->qwen_dn || h->qwen_dn.threadExecutionWidth != 32) return;
+    const size_t page = (size_t)vm_page_size, bytes = sizeof(float) * m->ssm_state_floats;
+    const size_t rounded = (bytes + page - 1) / page * page;
+    const size_t inputs = (size_t)2 * m->ssm.state * m->ssm.groups + m->ssm.inner + 2 * m->ssm.v_heads;
+    if (!gpu_ink2_reserve(h, sizeof(float) * (size_t)m->n_batch * inputs,
+                         sizeof(float) * (size_t)m->n_batch * m->ssm.inner))
+        return;
+    void *state = NULL;
+    if (posix_memalign(&state, page, rounded) != 0) return;
+    h->qwen_state = [h->dev newBufferWithBytesNoCopy:state length:rounded
+                                           options:MTLResourceStorageModeShared deallocator:nil];
+    if (!h->qwen_state) { free(state); return; }
+    memcpy(state, m->ssm_state_mem, bytes);
+    free(m->ssm_state_mem);
+    m->ssm_state_mem = state;
+}
+
 bool gpu_qwen4_metal_bind(model_t *m) {
     if (metal_init_injected("device")) return false;
     gpu_ink2 *h = gpu_ink2_bind();
@@ -6731,9 +6750,85 @@ bool gpu_qwen4_metal_bind(model_t *m) {
         gpu_ink2_free(h);
         return false;
     }
+    h->qwen_attn = mk_pipeline(h->dev, h->lib, @"k_qwen4_sparse_attention");
+    if (h->qwen_attn && h->qwen_attn.threadExecutionWidth == 32 && !model_kv_v_shared(m)) {
+        const size_t kbytes = model_k_boundary_bytes(m, m->n_layer + 1);
+        const size_t vbytes = model_v_boundary_bytes(m, m->n_layer + 1);
+        h->qwen_k = [h->dev newBufferWithLength:kbytes options:MTLResourceStorageModeShared];
+        h->qwen_v = [h->dev newBufferWithLength:vbytes options:MTLResourceStorageModeShared];
+        if (h->qwen_k && h->qwen_v) {
+            // The host and Metal now address the same storage. Snapshot,
+            // rollback and cached-prefix operations still use host pointers.
+            free(m->kcache);
+            free(m->vcache);
+            m->kcache = h->qwen_k.contents;
+            m->vcache = h->qwen_v.contents;
+            m->kv_owner = KV_OWNER_GPU_BACKEND;
+        } else {
+            [h->qwen_k release]; h->qwen_k = nil;
+            [h->qwen_v release]; h->qwen_v = nil;
+        }
+    }
+    qwen4_metal_bind_recurrence(m, h);
     m->metal_products = h;
-    fprintf(stderr, "gpu: Qwen4 Metal projections active; attention and recurrent state on the host\n");
+    fprintf(stderr, "gpu: Qwen4 Metal projections active; %s attention and %s DeltaNet recurrence\n",
+            h->qwen_k ? "Metal" : "host", h->qwen_state ? "Metal" : "host");
     return true;
+}
+
+bool gpu_qwen4_metal_dn_ready(const model_t *m) {
+    return m->metal_products && m->metal_products->qwen_state;
+}
+
+const char *gpu_qwen4_metal_detail(const model_t *m) {
+    const gpu_ink2 *h = m->metal_products;
+    if (h->qwen_k && h->qwen_state) return "host-graph,metal-projections,metal-attention,metal-deltanet,f32";
+    if (h->qwen_k) return "host-graph,metal-projections,metal-attention,f32";
+    if (h->qwen_state) return "host-graph,metal-projections,metal-deltanet,f32";
+    return "host-graph,metal-projections,f32";
+}
+
+static _Atomic unsigned long metal_qwen_dn_dispatches;
+unsigned long gpu_metal_qwen4_dn_dispatches(void) { return metal_qwen_dn_dispatches; }
+
+// The inputs are already convolved and L2-normalized by the host. The
+// Qwen4-specific sigmoid output gate is applied by the host after readout.
+const float *gpu_qwen4_metal_dn(model_t *m, int layer, int first, int n, const float *alpha) {
+    gpu_ink2 *h = m->metal_products;
+    const layer_t *ly = &m->layers[layer];
+    const int sk = m->ssm.state, ng = m->ssm.groups, nh = m->ssm.v_heads;
+    const int inner = m->ssm.inner, hv = inner / nh, kd = sk * ng, cd = 2 * kd + inner;
+    const size_t cv_bytes = sizeof(float) * (size_t)n * cd;
+    const size_t gate_bytes = sizeof(float) * (size_t)n * nh;
+    const size_t state_off = sizeof(float) * (size_t)model_rec_slot(m, layer) * nh * hv * hv;
+    const dn_args args = { n, cd, 0, 0, cd, sk, ng, nh, hv, kd, inner, DN_L2_EPS, m->rms_eps };
+    if (h->x.length < cv_bytes + 2 * gate_bytes || h->y.length < sizeof(float) * (size_t)n * inner)
+        return NULL;
+    @autoreleasepool {
+    unsigned char *stage = h->x.contents;
+    memcpy(stage, m->ssm_aux + (size_t)first * cd, cv_bytes);
+    memcpy(stage + cv_bytes, m->q_gate + (size_t)first * nh, gate_bytes);
+    memcpy(stage + cv_bytes + gate_bytes, alpha + (size_t)first * nh, gate_bytes);
+    id<MTLCommandBuffer> cb = [h->q commandBuffer];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    if (!ce) return NULL;
+    [ce setComputePipelineState:h->qwen_dn];
+    [ce setBuffer:h->x offset:0 atIndex:0];
+    [ce setBuffer:h->x offset:cv_bytes atIndex:1];
+    [ce setBuffer:h->x offset:cv_bytes + gate_bytes atIndex:2];
+    [ce setBytes:ly->ssm_dt length:sizeof(float) * (size_t)nh atIndex:3];
+    [ce setBytes:ly->ssm_a length:sizeof(float) * (size_t)nh atIndex:4];
+    [ce setBuffer:h->qwen_state offset:state_off atIndex:5];
+    [ce setBuffer:h->y offset:0 atIndex:6];
+    [ce setBytes:&args length:sizeof args atIndex:7];
+    [ce dispatchThreadgroups:MTLSizeMake(hv, nh, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [ce endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) return NULL;
+    metal_qwen_dn_dispatches++;
+    return h->y.contents;
+    }
 }
 
 int gpu_qwen4_metal_mm(model_t *m, const gguf_tensor *w, const float *x, int xs, float *y, int ys,
@@ -6863,10 +6958,68 @@ bool gpu_ink2_test_add_softcap(gpu_ink2 *h, const float *a, const float *b, floa
     (void)h; (void)a; (void)b; (void)sum; (void)v; (void)n; (void)cap; return false;
 }
 void gpu_ink2_release_experts(gpu_ink2 *h) { (void)h; }
+typedef struct {
+    id<MTLBuffer> stores[2];
+    size_t off, rb;
+    int rows, width;
+} ink2_metal_ring;
+
+struct gpu_ink2_kv {
+    gpu_ink2 *owner;
+    size_t bytes;
+    int apps;
+    bool q8;
+    ink2_metal_ring ring[];
+};
+
+static size_t ink2_metal_ring_align(size_t bytes) {
+    return (bytes + GPU_INK2_RING_ALIGN - 1) / GPU_INK2_RING_ALIGN * GPU_INK2_RING_ALIGN;
+}
+
 gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int *C, int hist_rows, int kind,
                              const unsigned char *pack) {
-    (void)h; (void)n_app; (void)rows; (void)C; (void)hist_rows; (void)kind; (void)pack;
-    return NULL;
+    if (!gpu_ink2_attn_ok(h) || n_app <= 0 || !rows || !C || hist_rows || (kind != 0 && kind != 1))
+        return NULL;
+    gpu_ink2_kv *kv = calloc(1, sizeof(*kv) + (size_t)n_app * sizeof(kv->ring[0]));
+    if (!kv) return NULL;
+    kv->apps = n_app;
+    kv->owner = h;
+    kv->q8 = kind == 1;
+    size_t packed_bytes = 0;
+    for (int a = 0; a < n_app; a++) {
+        if (C[a] <= 0 || rows[a] <= 0 || (kv->q8 && C[a] % 32)) {
+            gpu_ink2_kv_free(kv);
+            return NULL;
+        }
+        ink2_metal_ring *r = &kv->ring[a];
+        r->rows = rows[a];
+        r->width = C[a];
+        r->rb = kv->q8 ? ggml_row_size(T_Q8_0, C[a]) : sizeof(float) * (size_t)C[a];
+        if (pack && pack[a]) {
+            r->off = ink2_metal_ring_align(packed_bytes);
+            packed_bytes = r->off + (size_t)r->rows * r->rb;
+        } else {
+            kv->bytes += 2 * (size_t)r->rows * r->rb;
+        }
+    }
+    kv->bytes += 2 * packed_bytes;
+    bool ok = true;
+    @autoreleasepool {
+    for (int side = 0; ok && side < 2; side++) {
+        id<MTLBuffer> packed = packed_bytes ? [h->dev newBufferWithLength:packed_bytes
+                                                   options:MTLResourceStorageModeShared] : nil;
+        ok = !packed_bytes || packed != nil;
+        for (int a = 0; ok && a < n_app; a++) {
+            ink2_metal_ring *r = &kv->ring[a];
+            r->stores[side] = pack && pack[a] ? [packed retain] :
+                [h->dev newBufferWithLength:(size_t)r->rows * r->rb options:MTLResourceStorageModeShared];
+            ok = r->stores[side] != nil;
+        }
+        [packed release];
+    }
+    }
+    if (!ok) { gpu_ink2_kv_free(kv); return NULL; }
+    return kv;
 }
 bool gpu_ink2_block_ok(const gpu_ink2 *h) { (void)h; return false; }
 bool gpu_ink2_attn_block(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink2_block *b, int T, const int *pos,
@@ -6874,11 +7027,44 @@ bool gpu_ink2_attn_block(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink2_b
     (void)h; (void)kv; (void)app; (void)b; (void)T; (void)pos; (void)xq; (void)xk; (void)xv; (void)out;
     return false;
 }
-size_t gpu_ink2_kv_bytes(const gpu_ink2_kv *kv) { (void)kv; return 0; }
-void gpu_ink2_kv_free(gpu_ink2_kv *kv) { (void)kv; }
-size_t gpu_ink2_kv_journal_bytes(const gpu_ink2_kv *kv, int n) { (void)kv; (void)n; return 0; }
+size_t gpu_ink2_kv_bytes(const gpu_ink2_kv *kv) { return kv ? kv->bytes : 0; }
+void gpu_ink2_kv_free(gpu_ink2_kv *kv) {
+    if (!kv) return;
+    for (int a = 0; a < kv->apps; a++)
+        for (int side = 0; side < 2; side++) [kv->ring[a].stores[side] release];
+    free(kv);
+}
+
+static int ink2_journal_rows(const ink2_metal_ring *r, int n) {
+    return n == 0 || n > r->rows ? r->rows : n;
+}
+size_t gpu_ink2_kv_journal_bytes(const gpu_ink2_kv *kv, int n) {
+    if (!kv || n < 0) return 0;
+    size_t bytes = 0;
+    for (int a = 0; a < kv->apps; a++)
+        bytes += 2 * (size_t)ink2_journal_rows(&kv->ring[a], n) * kv->ring[a].rb;
+    return bytes;
+}
 bool gpu_ink2_kv_journal(gpu_ink2_kv *kv, int pos, int n, void *buf, bool restore) {
-    (void)kv; (void)pos; (void)n; (void)buf; (void)restore; return false;
+    if (!kv || !buf || pos < 0 || n < 0) return false;
+    unsigned char *dst = buf;
+    pthread_mutex_lock(&kv->owner->lock);
+    for (int a = 0; a < kv->apps; a++) {
+        const ink2_metal_ring *r = &kv->ring[a];
+        const int first = n == 0 ? 0 : pos % r->rows;
+        int count = ink2_journal_rows(r, n);
+        for (int side = 0; side < 2; side++) {
+            unsigned char *base = (unsigned char *)r->stores[side].contents + r->off;
+            for (int j = 0; j < count; j++) {
+                unsigned char *row = base + (size_t)((first + j) % r->rows) * r->rb;
+                if (restore) memcpy(row, dst, r->rb);
+                else memcpy(dst, row, r->rb);
+                dst += r->rb;
+            }
+        }
+    }
+    pthread_mutex_unlock(&kv->owner->lock);
+    return true;
 }
 
 bool gpu_ink2_kv_post_init(gpu_ink2_kv *kv, int H, int hist_rows) { (void)kv; (void)H; (void)hist_rows; return false; }
@@ -6912,13 +7098,18 @@ bool gpu_ink2_step(gpu_ink2 *h, gpu_ink2_kv *kv, int p0, const float *emb_row, f
     (void)h; (void)kv; (void)p0; (void)emb_row; (void)logits; return false;
 }
 void gpu_ink2_test_step_stats(gpu_ink2 *h, long out[3]) { (void)h; if (out) out[0] = out[1] = out[2] = -1; }
-bool gpu_ink2_attn_ok(const gpu_ink2 *h) { (void)h; return false; }
-bool gpu_ink2_kvq8_ok(const gpu_ink2 *h) { (void)h; return false; }
+bool gpu_ink2_attn_ok(const gpu_ink2 *h) {
+    return h && h->attn_logits && h->attn_values && h->attn_values.threadExecutionWidth == 32;
+}
+bool gpu_ink2_kvq8_ok(const gpu_ink2 *h) { return gpu_ink2_attn_ok(h); }
 int gpu_ink2_reserved_caps(gpu_ink2 *h, size_t *caps, int max) {
-    if (!h || max < 2) return 0;
-    caps[0] = h->x.length;
-    caps[1] = h->y.length;
-    return 2;
+    if (!h || max <= 0) return 0;
+    const size_t lengths[] = { h->x.length, h->y.length, h->attn_relative.length,
+                               h->attn_sink.length, h->attn_scores.length };
+    int n = (int)(sizeof lengths / sizeof *lengths);
+    if (max < n) n = max;
+    memcpy(caps, lengths, (size_t)n * sizeof *caps);
+    return n;
 }
 unsigned long gpu_ink2_test_grow_count(void) { return 0; }
 bool gpu_ink2_reserve_msg(gpu_ink2 *h, int T, int H, int r) { (void)h; (void)T; (void)H; (void)r; return false; }
@@ -6930,18 +7121,196 @@ bool gpu_ink2_reserve_block(gpu_ink2 *h, int T, int H, int C, int R, int nhdr, i
     return false;
 }
 size_t gpu_ink2_block_bytes(gpu_ink2 *h) { (void)h; return 0; }
-bool gpu_ink2_reserve_attn(gpu_ink2 *h, int T, int Q, int nh, int ext, int nk_max) {
-    (void)h; (void)T; (void)Q; (void)nh; (void)ext; (void)nk_max;
-    return false;
+static bool metal_ink2_attn_buffer(gpu_ink2 *h, id<MTLBuffer> *dst, size_t bytes) {
+    if ((*dst).length >= bytes) return true;
+    id<MTLBuffer> buf = [h->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!buf) return false;
+    [*dst release];
+    *dst = buf;
+    return true;
 }
-const char *gpu_ink2_prompt_core_why(gpu_ink2 *h) { (void)h; return "no CUDA device"; }
+
+bool gpu_ink2_reserve_attn(gpu_ink2 *h, int T, int Q, int nh, int ext, int nk_max) {
+    if (!gpu_ink2_attn_ok(h) || T <= 0 || Q <= 0 || nh <= 0 || ext <= 0 || nk_max <= 0) return false;
+    const size_t states = sizeof(float) * (size_t)T * Q;
+    const size_t heads = sizeof(float) * (size_t)T * nh;
+    const size_t query_scores = sizeof(float) * (size_t)nh * nk_max;
+    const size_t budget = (size_t)16 << 20;
+    size_t cols = budget / query_scores;
+    if (cols == 0) cols = 1;
+    if (cols > (size_t)T) cols = (size_t)T;
+    return metal_product_reserve(h, states, states) &&
+           metal_ink2_attn_buffer(h, &h->attn_relative, heads * (size_t)ext) &&
+           metal_ink2_attn_buffer(h, &h->attn_sink, heads) &&
+           metal_ink2_attn_buffer(h, &h->attn_scores, query_scores * cols);
+}
+typedef struct {
+    uint32_t dim, heads, kv_heads, map_stride;
+    int k_kind, v_kind;
+    uint64_t k_offset, v_offset, k_stride, v_stride;
+    float scale;
+} qwen4_metal_attn_args;
+
+bool gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride, float scale) {
+    gpu_ink2 *h = m->metal_products;
+    const layer_t *ly = &m->layers[layer];
+    if (!h || !h->qwen_k || ly->attn_sinks || n <= 0 ||
+        model_kv_is_ring(m, layer))
+        return false;
+    const int dim = model_head_dim(m, layer), kv_heads = model_n_head_kv(m, layer);
+    const int heads = m->n_head, width = heads * dim;
+    if (dim <= 0 || kv_heads <= 0 || heads % kv_heads || out_stride < width) return false;
+    const int window = model_is_swa(m, layer) ? m->swa_window : 0;
+    const bool indexed = ly->idx_wq && m->qsa_kraw;
+    const int ratio = indexed ? m->qsa_ratio : 1;
+    int max_keys = 0;
+    for (int b = 0; b < n; b++) {
+        int keys = pos + b + 1;
+        if (indexed && m->qsa_masked[b]) keys = m->qsa_budget + ratio - 1;
+        if (window && keys > window) keys = window;
+        if (keys > max_keys) max_keys = keys;
+    }
+    if (!max_keys) return false;
+    const int stride = max_keys + 1;
+    const size_t map_bytes = sizeof(uint32_t) * (size_t)stride;
+    const size_t score_bytes = sizeof(float) * (size_t)heads * max_keys;
+    const size_t row_bytes = sizeof(float) * (size_t)width;
+    size_t cols = ((size_t)16 << 20) / score_bytes;
+    if (cols == 0) cols = 1;
+    if (cols > (size_t)n) cols = (size_t)n;
+    const qwen4_metal_attn_args args = { dim, heads, kv_heads, stride, model_kv_kind_k(m), model_kv_kind_v(m),
+        model_k_byte_off(m, layer), model_v_byte_off(m, layer), model_k_row_bytes(m, layer),
+        model_v_row_bytes(m, layer), scale };
+    bool ok = metal_product_reserve(h, row_bytes * cols, row_bytes * cols) &&
+              metal_ink2_attn_buffer(h, &h->attn_scores, score_bytes * cols) &&
+              metal_ink2_attn_buffer(h, &h->qwen_rows, map_bytes * cols);
+    @autoreleasepool {
+    for (int b0 = 0; ok && b0 < n;) {
+        const int rows = (size_t)(n - b0) < cols ? n - b0 : (int)cols;
+        memcpy(h->x.contents, m->q + (size_t)b0 * width, (size_t)rows * row_bytes);
+        for (int t = 0; t < rows; t++) {
+            const int b = b0 + t, at = pos + b + 1;
+            const int full = at / ratio * ratio;
+            const uint8_t *keep = indexed && m->qsa_masked[b] ?
+                m->qsa_keep + (size_t)b * m->qsa_groups : NULL;
+            uint32_t *map = (uint32_t *)h->qwen_rows.contents + (size_t)t * stride;
+            int first = window && at > window ? at - window : 0, count = 0;
+            for (int p = first; p < at; p++) {
+                if (keep && p < full && !keep[p / ratio]) continue;
+                if (count == max_keys) return false;
+                map[++count] = (uint32_t)p;
+            }
+            if (!count) return false;
+            map[0] = (uint32_t)count;
+        }
+        id<MTLCommandBuffer> cb = [h->q commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        if (!ce) return false;
+        [ce setComputePipelineState:h->qwen_attn];
+        [ce setBuffer:h->x offset:0 atIndex:0];
+        [ce setBuffer:h->qwen_k offset:0 atIndex:1];
+        [ce setBuffer:h->qwen_v offset:0 atIndex:2];
+        [ce setBuffer:h->qwen_rows offset:0 atIndex:3];
+        [ce setBuffer:h->attn_scores offset:0 atIndex:4];
+        [ce setBuffer:h->y offset:0 atIndex:5];
+        [ce setBytes:&args length:sizeof args atIndex:6];
+        [ce dispatchThreadgroups:MTLSizeMake(heads, rows, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [ce endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        ok = cb.status == MTLCommandBufferStatusCompleted;
+        if (ok) {
+            const float *result = h->y.contents;
+            for (int b = 0; b < rows; b++)
+                memcpy(m->xb2 + (size_t)(b0 + b) * out_stride, result + (size_t)b * width, row_bytes);
+            metal_qwen_attn_dispatches++;
+        }
+        b0 += rows;
+    }
+    }
+    return ok;
+}
+const char *gpu_ink2_prompt_core_why(gpu_ink2 *h) { (void)h; return "Metal uses the stored-logit attention kernels"; }
 void gpu_ink2_test_attn_ref(gpu_ink2 *h, int on) { (void)h; (void)on; }
 void gpu_ink2_test_attn_wide_dcore(gpu_ink2 *h, int on) { (void)h; (void)on; }
 void gpu_ink2_test_upload_merge(gpu_ink2 *h, int on) { (void)h; (void)on; }
+typedef struct {
+    uint32_t pos, heads, kv_heads, dim;
+    uint32_t capacity, row_bytes, window, extent, keys, q8;
+    float scale;
+} ink2_metal_attn_args;
+
 bool gpu_ink2_attn(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, const int *pos, const float *q, const float *k,
                    const float *v, const float *rl, const float *sk, float *att, int nh, int nkv, int hd, int window,
                    int global, int ext, float scale) {
-    (void)h; (void)kv; (void)app; (void)T; (void)pos; (void)q; (void)k; (void)v; (void)rl; (void)sk; (void)att;
-    (void)nh; (void)nkv; (void)hd; (void)window; (void)global; (void)ext; (void)scale;
-    return false;
+    if (!gpu_ink2_attn_ok(h) || !kv || kv->owner != h || app < 0 || app >= kv->apps ||
+        !pos || !q || !k || !v || !rl || !sk || !att || T <= 0 || nh <= 0 || nkv <= 0 || nh % nkv ||
+        hd <= 0 || hd > 256 || ext <= 0 || (!global && window <= 0) || pos[0] < 0 || pos[0] > INT_MAX - T)
+        return false;
+    const ink2_metal_ring *r = &kv->ring[app];
+    if (r->width != nkv * hd) return false;
+    for (int t = 0; t < T; t++)
+        if (pos[t] != pos[0] + t) return false;
+    const int first = !global && pos[0] >= window ? pos[0] - window + 1 : 0;
+    const int nk = pos[0] + T - first;
+    if (nk > r->rows) return false;
+
+    const int Q = nh * hd, last = pos[0] + T;
+    const int max_keys = !global && window < last ? window : last;
+    const size_t qrow = sizeof(float) * (size_t)Q, relrow = sizeof(float) * (size_t)nh * ext;
+    const size_t skrow = sizeof(float) * (size_t)nh;
+    pthread_mutex_lock(&h->lock);
+    bool ok = gpu_ink2_reserve_attn(h, T, Q, nh, ext, max_keys);
+    @autoreleasepool {
+    for (int side = 0; ok && side < 2; side++) {
+        unsigned char *dst = (unsigned char *)r->stores[side].contents + r->off;
+        const float *src = side ? v : k;
+        for (int t = 0; t < T; t++) {
+            unsigned char *row = dst + (size_t)(pos[t] % r->rows) * r->rb;
+            const float *input = src + (size_t)t * r->width;
+            if (kv->q8) q8_quant_row(input, row, r->width);
+            else memcpy(row, input, r->rb);
+        }
+    }
+    if (ok) {
+        memcpy(h->x.contents, q, (size_t)T * qrow);
+        memcpy(h->attn_relative.contents, rl, (size_t)T * relrow);
+        memcpy(h->attn_sink.contents, sk, (size_t)T * skrow);
+    }
+    const size_t cols = ok ? h->attn_scores.length / (sizeof(float) * (size_t)nh * max_keys) : 0;
+    id<MTLCommandBuffer> cb = ok ? [h->q commandBuffer] : nil;
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    ok = ce != nil;
+    for (int t = 0; ok && t < T;) {
+        const int n = (size_t)(T - t) < cols ? T - t : (int)cols;
+        const int keys = !global && window < pos[t] + n ? window : pos[t] + n;
+        const ink2_metal_attn_args args = { pos[t], nh, nkv, hd, r->rows, (uint32_t)r->rb,
+                                           global ? 0 : (uint32_t)window, ext, keys, kv->q8, scale };
+        [ce setComputePipelineState:h->attn_logits];
+        [ce setBuffer:h->x offset:(size_t)t * qrow atIndex:0];
+        [ce setBuffer:r->stores[0] offset:r->off atIndex:1];
+        [ce setBuffer:h->attn_relative offset:(size_t)t * relrow atIndex:2];
+        [ce setBuffer:h->attn_scores offset:0 atIndex:3];
+        [ce setBytes:&args length:sizeof args atIndex:4];
+        [ce dispatchThreads:MTLSizeMake(keys, nh, n) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [ce setComputePipelineState:h->attn_values];
+        [ce setBuffer:r->stores[1] offset:r->off atIndex:0];
+        [ce setBuffer:h->attn_sink offset:(size_t)t * skrow atIndex:1];
+        [ce setBuffer:h->attn_scores offset:0 atIndex:2];
+        [ce setBuffer:h->y offset:(size_t)t * qrow atIndex:3];
+        [ce dispatchThreadgroups:MTLSizeMake(nh, n, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        t += n;
+        if (t < T) [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+    if (ok) {
+        [ce endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        ok = cb.status == MTLCommandBufferStatusCompleted;
+        if (ok) memcpy(att, h->y.contents, (size_t)T * qrow);
+    }
+    }
+    pthread_mutex_unlock(&h->lock);
+    return ok;
 }
