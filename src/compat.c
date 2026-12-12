@@ -3343,6 +3343,7 @@ static const char *const RUNNER_SWITCH_INERT[] = {
     "RUNNER_RELEASE_GATE_RECORD",   // the release gate (R6.152.8)
     "RUNNER_RELEASE_GATE_SUITE", "RUNNER_RELEASE_GATE_EXPECT_FILES",
     "RUNNER_RELEASE_GATE_COLLECTED",   // suite-collection checks (R6.152.10)
+    "RUNNER_COPY_FROM",        // the sanitized suite selects its test binary in make
     // set by GitHub Actions' runner on every job, never read by this binary
     "RUNNER_NAME", "RUNNER_OS", "RUNNER_ARCH", "RUNNER_TEMP", "RUNNER_TOOL_CACHE", "RUNNER_WORKSPACE",
     "RUNNER_ENVIRONMENT", "RUNNER_TRACKING_ID", "RUNNER_DEBUG", "RUNNER_PERFLOG",

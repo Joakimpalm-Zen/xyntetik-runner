@@ -313,10 +313,13 @@ def test_parallel_startup_does_not_self_wait_on_vram_claim(runner_bin, model, tm
         "RUNNER_TEST_VRAM_FREE_MB": str(free_mb),
         "RUNNER_VRAM_REGISTRY_DIR": str(reg_dir),
     }
+    # Slots load in series. Allow slow device initialization while staying
+    # well below the 300 s claim wait this test guards against.
+    startup_limit_s = 30
     t0 = time.monotonic()
     p = _serve(runner_bin, model, port, parallel=2, extra=("-c", "4096"), env_extra=env_extra)
     try:
-        deadline = t0 + 10.0
+        deadline = t0 + startup_limit_s
         ready = False
         while time.monotonic() < deadline and p.poll() is None:
             try:
@@ -331,8 +334,8 @@ def test_parallel_startup_does_not_self_wait_on_vram_claim(runner_bin, model, tm
             p.kill()
             _, err = p.communicate(timeout=10)
             pytest.fail(
-                f"free_mb={free_mb}: --serve --parallel 2 did not reach /health within 10s "
-                f"(elapsed={elapsed:.2f}s, rc={p.returncode}; likely 300s vram_claim self-wait):\n"
+                f"free_mb={free_mb}: --serve --parallel 2 did not reach /health "
+                f"within {startup_limit_s}s (elapsed={elapsed:.2f}s, rc={p.returncode}):\n"
                 f"{err[-2500:]}"
             )
     finally:

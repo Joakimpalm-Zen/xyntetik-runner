@@ -98,6 +98,15 @@ def test_no_name_runner_knows_is_warned(runner_bin):
     assert warned == [MADE_UP], warned   # the made-up name is the live control
 
 
+def test_sanitized_suite_binary_override_does_not_warn(runner_bin):
+    # The sanitized suite's recursive make exports this binary selection.
+    p = subprocess.run([str(runner_bin), "--help"], cwd=ROOT,
+                       env=_clean_env(RUNNER_COPY_FROM="runner-debug"),
+                       capture_output=True, timeout=60)
+    assert p.returncode == 0 and p.stdout.startswith(b"usage:"), p
+    assert p.stderr == b"", p.stderr
+
+
 def _client_names():
     """Every RUNNER_ name a client reads, by a scan of their sources (the Python package and the TypeScript
     client), plus every one the manual or the README tells a user to export beside a running server (the
