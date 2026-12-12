@@ -838,6 +838,7 @@ typedef struct {
     bool        route_known;
     int         test_route_flip_at;   // RUNNER_TEST_ROUTE_FLIP_AT at load: a forced transition there, -1 none
     void  *gpu;              // active GPU backend context (NULL = CPU path).
+    struct gpu_ink2 *metal_products; // Qwen4 host state with Metal weight projections.
                              // Runtime fallback clears this without implying
                              // that backend-owned resources may be released.
     void  *train_gpu;        // D8 training context (cuda.c): device twin of

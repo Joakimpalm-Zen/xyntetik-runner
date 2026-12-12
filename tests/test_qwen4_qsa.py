@@ -375,6 +375,28 @@ def test_wide_route_needs_the_chunked_host_score(runner_bin, sparse):
     assert rc != 0 and "RUNNER_SCORE_ROWS" in err
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires Metal")
+def test_metal_qwen4_projections_keep_sparse_score_and_draft(runner_bin, tmp_path):
+    model = make(tmp_path / "metal-qwen4.gguf", QWEN4EXP_TEST_MTP="1")
+    args = ("--score", "-p", TEXT[:46], "-c", "128", "-b", "8", "-t", "2")
+    rc, cpu, err = run(runner_bin, model, *args, "--gpu", "off")
+    assert rc == 0, err
+    metal_env = dict(RUNNER_QWEN4_METAL=1, RUNNER_DEBUG_ROUTE=1)
+    rc, gpu, err = run(runner_bin, model, *args, **metal_env)
+    assert rc == 0 and "Qwen4 Metal projections active" in err, err
+    c, g = json.loads(cpu), json.loads(gpu)
+    assert c["tokens"] == g["tokens"] and len(g["tokens"]) > 8
+    prefix = "score: route "
+    route = json.loads(next(line[len(prefix):] for line in err.splitlines() if line.startswith(prefix)))
+    assert route["backend"] == "metal" and route["kernels"]["metal_projections"] > len(g["tokens"])
+    assert g["logprobs"] == pytest.approx(c["logprobs"], abs=1e-4, rel=0)
+    args = ("-p", TEXT[:46], "-n", "12", "--temp", "0", "-c", "128", "-b", "8", "-t", "2")
+    rc, greedy, err = run(runner_bin, model, *args, **metal_env)
+    assert rc == 0, err
+    rc, draft, err = run(runner_bin, model, *args, "--mtp", **metal_env)
+    assert rc == 0 and draft == greedy, err
+
+
 def test_context_past_top_k_is_admitted_on_cuda_and_on_cpu(runner_bin, sparse):
     # R22.13: CUDA admits QSA up to the checked cap (33,215, same as CPU), with no top_k hold
     # in --info fit or at load; a Metal build declines qwen4exp and runs on CPU at its cap.

@@ -2457,9 +2457,8 @@ ifeq ($(GPU_BACKEND_DEF),-DRUNNER_GPU_CUDA)
 else
 	@echo "inkling2 cuda: SKIP (CUDA-only backend)"
 endif
-# R4.48.71: the same suite (one source, tests/test_inkling2_cuda.c) on the Metal backend: the checks whose pieces the
-# Metal handle runs, the rest SKIP, counted apart from pass (S2 step 1: the handle's own surface and the Inkling
-# library's contraction check; the model-level checks once the products run, step 2 onward)
+# The shared harness tests the Metal handle, float32 contraction, and
+# prefill/decode parity for the formats exercised by the tiny Inkling files.
 .PHONY: test-inkling2-metal
 test-inkling2-metal: $(TEST_INKLING2_CUDA) $(INKLING2_TINY_CUDA)
 ifeq ($(GPU_BACKEND_DEF),-DRUNNER_GPU_METAL)
@@ -4236,6 +4235,7 @@ test-metal:
 	$(MAKE) --no-print-directory test-metal-kv-q8
 	$(MAKE) --no-print-directory test-metal-qwen35 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-qwen35moe PYTHON="$(PYTHON)"
+	$(MAKE) --no-print-directory test-inkling2-metal PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-mamba2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-lfm2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-olmo2 PYTHON="$(PYTHON)"

@@ -1364,20 +1364,40 @@ int main(int argc, char **argv) {
     char dev[160] = "";
     if (!gpu_available(dev, sizeof dev)) { printf("SKIP: no GPU device on this host (not a pass)\n"); return 77; }
     test_handle_api();   // R4.48.71: the handle's own surface, on either backend
-#ifndef RUNNER_GPU_CUDA
-    // R4.48.71: every check below needs the device's products (gpu_ink2_lin and after), which the Metal handle does not
-    // run yet (S2 step 2 onward): skipped as one block, counted apart, never a pass
+#ifdef RUNNER_GPU_METAL
     {
         gpu_ink2 *h = gpu_ink2_bind();
-        bool any = false;
-        for (int t = 0; t < 64 && h; t++) any = any || gpu_ink2_runs(h, t);
+        const float w[6] = { 2, -3, 5, 0, 7, -11 };
+        const float x[6] = { 1, 0, 0, 0, 1, 0 };
+        const float want[4] = { 2, 0, -3, 7 };
+        float got[4] = {0};
+        int i = gpu_ink2_put(h, w, sizeof w, NULL, 0);
+        CHECK(i >= 0 && gpu_ink2_runs(h, T_F32) &&
+              gpu_ink2_reserve(h, 3 * sizeof(float), 2 * sizeof(float)) &&
+              gpu_ink2_lin(h, i, T_F32, 3 * sizeof(float), 0, 2, 3, 2, x, got, 1) &&
+              !memcmp(want, got, sizeof got),
+              "Metal maps each basis vector to the corresponding matrix column, even when scratch holds one column");
         gpu_ink2_free(h);
-        if (!any) {
-            SKIPC("G1 (a) onward, every model-level check: the Metal handle runs no product yet (S2 step 2)");
-            if (fails) printf("FAIL %d (%d skipped)\n", fails, skips);
-            else printf("PASS (%d skipped, not passes)\n", skips);
-            return fails ? 1 : 0;
+        plat_setenv("RUNNER_INKLING2_METAL", "1");
+        for (int f = 1; f < argc; f++) {
+            if (f == 5 || f == 6) continue;  // adapter-only and duplicate context fixture
+            model_t *g = load_route(argv[f], true, false, 8, "fast");
+            model_t *c = load_route(argv[f], false, false, 8, "reference");
+            bool metal = g && !strcmp(model_backend_name(g), "metal");
+            unsigned long before = gpu_metal_product_dispatches();
+            float *batch = metal ? rows(g) : NULL;
+            float *solo = metal ? rows_steps(g) : NULL;
+            float *ref = c ? rows(c) : NULL;
+            const size_t n = g ? (size_t)N_TOK * g->n_vocab : 0;
+            const double delta = batch && ref ? rel_diff(batch, ref, n) : 1;
+            CHECK(batch && solo && ref && delta <= 1e-4 &&
+                  !memcmp(batch, solo, n * sizeof(float)) && gpu_metal_product_dispatches() > before,
+                  "%s: Metal prefill and decode agree, max scaled publisher-order delta %.3g", argv[f], delta);
+            free(batch); free(solo); free(ref);
+            drop(g); drop(c);
         }
+        if (!fails) printf("PASS (%d skipped)\n", skips);
+        return fails ? 1 : 0;
     }
 #endif
     size_t fr = 0, tot = 0;
