@@ -14,6 +14,7 @@ QWEN4EXP_TEST_EMBD (default 32), QWEN4EXP_TEST_FF_EXP (default 16),
 and QWEN4EXP_TEST_HC_BF16=1 (below).
 QWEN4EXP_TEST_FUSED=1 writes the published projection layout.
 QWEN4EXP_TEST_TOPK sets the indexer's top_k (default 2048).
+QWEN4EXP_TEST_USED sets the routed top-k (default 2).
 QWEN4EXP_TEST_PLE_SCALE=1 stores half-size table values and a scale of two.
 QWEN4EXP_TEST_CONTROL_TAGS=1 adds the chat delimiters as control tokens and
 makes greedy chat emit R, the thinking close, A and EOS from the primed prompt.
@@ -48,7 +49,8 @@ STATE, GROUPS, VHEADS, CONV = 8, 2, 4, 4
 HC, HC_LR = 4, int(os.environ.get("QWEN4EXP_TEST_HC_LOWRANK", "16"))
 # QWEN4EXP_TEST_EXPERTS raises the expert count (the release file has 512; a
 # device path that clamped its router to 256 passed every 8-expert fixture)
-N_EXP, N_USED, FF_SHEXP = int(os.environ.get("QWEN4EXP_TEST_EXPERTS", "8")), 2, 16
+N_EXP, N_USED, FF_SHEXP = (int(os.environ.get("QWEN4EXP_TEST_EXPERTS", "8")),
+                          int(os.environ.get("QWEN4EXP_TEST_USED", "2")), 16)
 FF_EXP = int(os.environ.get("QWEN4EXP_TEST_FF_EXP", "16"))
 # QWEN4EXP_TEST_TOPK: the indexer's token budget. With QWEN4EXP_TEST_FUSED=1
 # (compress ratio 4, a text export) a budget of 8 makes rows from position
