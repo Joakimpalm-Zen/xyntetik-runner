@@ -1671,6 +1671,7 @@ bool model_hc_mix_bw(model_t *m, const model_hc_weights *w, const float *x,
 void model_hc_combine_bw(const model_t *m, const float *inject, const float *branch,
                          const float *dy, float *dx, float *db, float *di);
 bool model_ple4_bw(model_t *m, float *dx);
+bool model_qwen4_lora_dense_grad(model_t *m, const int32_t *toks, int T, double *loss_out);
 
 bool   model_lora_slot(const model_t *m, int layer, int slot,
                        const float **a, const float **b, int *r, float *scale,

@@ -12673,9 +12673,8 @@ static inline void gated_act_arr(int act, float *dst, const float *g, const floa
 //
 // `in` is the normed input the routed path consumed, kept aside because
 // moe_ffn overwrites m->xb with its own output.
-static void shexp_add(model_t *m, const layer_t *ly, const float *in,
-                      int n, int xdim) {
-    if (!ly->w_up_shexp) return;
+static inline void shexp_project(model_t *m, const layer_t *ly, const float *in,
+                                 int n, float *raw_gate) {
     int ne = m->n_embd, nf = m->n_ff_shexp;
     matvec_b(m->tp, m->shexp_u, nf, ly->w_up_shexp,   in, ne, ne, nf, NULL, n);
     if (m->ffn_relu2 && !ly->w_gate_shexp) {
@@ -12686,18 +12685,27 @@ static void shexp_add(model_t *m, const layer_t *ly, const float *in,
             m->shexp_g[i] = r * r;
         }
     } else {
-        matvec_b(m->tp, m->shexp_g, nf, ly->w_gate_shexp, in, ne, ne, nf, NULL, n);
-        gated_act_arr(m->ffn_act, m->shexp_g, m->shexp_g, m->shexp_u, (size_t)n * nf);
+        matvec_b(m->tp, raw_gate, nf, ly->w_gate_shexp, in, ne, ne, nf, NULL, n);
+        gated_act_arr(m->ffn_act, m->shexp_g, raw_gate, m->shexp_u, (size_t)n * nf);
     }
     matvec_b(m->tp, m->shexp_o, ne, ly->w_down_shexp, m->shexp_g, nf, nf, ne, NULL, n);
+}
+
+static inline float shexp_weight(model_t *m, const layer_t *ly, const float *x) {
+    if (!ly->ffn_gate_inp_shexp) return 1.0f;
+    int E = m->n_embd;
+    float z = 0.0f;
+    matvec_b(m->tp, &z, 1, ly->ffn_gate_inp_shexp, x, E, E, 1, NULL, 1);
+    return sigmoid_f(z);
+}
+
+static void shexp_add(model_t *m, const layer_t *ly, const float *in,
+                      int n, int xdim) {
+    if (!ly->w_up_shexp) return;
+    int ne = m->n_embd;
+    shexp_project(m, ly, in, n, m->shexp_g);
     for (int b = 0; b < n; b++) {
-        float gate = 1.0f;
-        if (ly->ffn_gate_inp_shexp) {
-            float logit = 0.0f;
-            matvec_b(m->tp, &logit, 1, ly->ffn_gate_inp_shexp,
-                     in + (size_t)b * ne, ne, ne, 1, NULL, 1);
-            gate = sigmoid_f(logit);
-        }
+        float gate = shexp_weight(m, ly, in + (size_t)b * ne);
         float *out = m->xb + (size_t)b * xdim;
         const float *sh = m->shexp_o + (size_t)b * ne;
         for (int i = 0; i < ne; i++) out[i] += gate * sh[i];
@@ -15141,6 +15149,8 @@ typedef struct {
     float *mdr;
     float *dbr;
     float *dyb;
+    // Qwen4 recomputes one layer's post-mixer wide residual at a time.
+    float *hc_mid, *hc_mixer_out, *hc_mixer_i, *hc_ffn_i, *hc_dmid;
     // R8.16: a qwen35 full-attention layer projects Q and its output gate in
     // one matrix, interleaved per head ([q_h | gate_h], 2*q_dim rows); the
     // two gradients go back through it as one interleaved plane
@@ -15151,7 +15161,7 @@ typedef struct {
 
 // The sweep's shapes and buffers, and the layer output scale applied to dx;
 // false when an allocation failed (the phases then do nothing).
-NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s) {
+NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s, bool wide) {
     bool lprof = getenv("RUNNER_TRAIN_PROF") != NULL;
     double lt = lprof ? plat_now() : 0;
     layer_t *ly = &m->layers[l];
@@ -15176,7 +15186,8 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s)
     const uint8_t *kc_l = (const uint8_t *)m->kcache + model_k_byte_off(m, l);
     const uint8_t *vc_l = (const uint8_t *)m->vcache + model_v_byte_off(m, l);
     size_t k_row_b = model_k_row_bytes(m, l), v_row_b = model_v_row_bytes(m, l);
-    const float *tape_x = m->tape + (size_t)l * m->tape_T * E;
+    size_t width = wide ? model_lora_tape_width(m) : (size_t)E;
+    const float *tape_x = m->tape + (size_t)l * m->tape_T * width;
 
     int hd_l = hd;
     size_t szE = sizeof(float) * (size_t)T * E;
@@ -15271,6 +15282,8 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s)
     float *dqg   = q35 ? malloc(sizeof(float) * (size_t)T * 2 * q_dim) : NULL;
     float *dbr   = malloc(szE);   // a branch output's gradient, per window
     float *dyb   = malloc(sizeof(float) * (size_t)E);  // one scaled row
+    size_t hc_cells = (size_t)T * (width + E + 2 * m->hc_count) + width;
+    float *hc_mid = wide ? calloc(hc_cells, sizeof(float)) : NULL;
     bool ok = xn1 && xa && xn2 && q && ao && g && u && dxn1 && dxa && dq &&
               dk && dv && hact && dhact && dgu && dxn2 && dao && tmpE && tmpH &&
               dbr && dyb && (!gate || (gpre && aopre && dg && dxg)) &&
@@ -15279,12 +15292,13 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s)
               (!ly->qnorm_w || qpre) && (!need_kpre || kpre) &&
               (!vnorm || (vpre && dvn)) &&
               (!ple || (xpost && ptt && pga && puu && pdu && pdg && pdx)) &&
+              (!wide || hc_mid) &&
               (!moe || (used <= MOE_USED_MAX && msel && mselw && mprob && mg && mu && mh &&
                         mdh && mdg && mdu && md && mdr));
     // the per-layer output scale multiplies the whole residual stream after
     // the layer, so every gradient inside the layer carries it
     if (ok && os != 1.0f)
-        for (size_t i = 0; i < (size_t)T * E; i++) dx[i] *= os;
+        for (size_t i = 0; i < (size_t)T * width; i++) dx[i] *= os;
     s->lprof = lprof;
     s->lt = lt;
     s->dt = lprof ? gpu_train_dev_wall(m) : 0;
@@ -15367,16 +15381,91 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s)
     s->mdr = mdr;
     s->dbr = dbr;
     s->dyb = dyb;
+    s->hc_mid = hc_mid;
+    if (hc_mid) {
+        s->hc_mixer_out = hc_mid + (size_t)T * width;
+        s->hc_mixer_i = s->hc_mixer_out + (size_t)T * E;
+        s->hc_ffn_i = s->hc_mixer_i + (size_t)T * m->hc_count;
+        s->hc_dmid = s->hc_ffn_i + (size_t)T * m->hc_count;
+    }
     s->q35 = q35;
     s->dqg = dqg;
     s->ffn_pinned = ffn_pinned;
     return ok;
 }
 
+static void hc_mix(model_t *m, const model_hc_weights *w, const float *x,
+                   float *out, int out_stride, int n, float *lo_pre);
+static inline void hc_combine_row(int E, int hc, const float *inject, const float *out, float *x);
+static float *ple4_tape_row(const model_t *m, int pos);
+
+static const float *lbw_hc_input(const model_t *m, const lbw_state *s, int t) {
+    size_t width = model_lora_tape_width(m);
+    if (s->ly->ple4) return ple4_tape_row(m, t) + 3 * width + m->n_embd + m->hc_count;
+    return s->tape_x + (size_t)t * width;
+}
+
+static model_hc_weights lbw_hc_weights(const layer_t *ly, bool ffn) {
+    if (ffn) return (model_hc_weights){ly->hc_ffn_norm, ly->hc_ffn_down, ly->hc_ffn_up, ly->hc_ffn_inject};
+    return (model_hc_weights){ly->hc_attn_norm, ly->hc_attn_down, ly->hc_attn_up, ly->hc_attn_inject};
+}
+
+static void lbw_hc_mix_row(model_t *m, lbw_state *s, int t, bool ffn) {
+    const model_hc_weights w = lbw_hc_weights(s->ly, ffn);
+    const float *x = ffn ? s->hc_mid + (size_t)t * model_lora_tape_width(m) : lbw_hc_input(m, s, t);
+    float *xn = (ffn ? s->xn2 : s->xn1) + (size_t)t * s->E;
+    hc_mix(m, &w, x, xn, s->E, 1, NULL);
+    float *inject = (ffn ? s->hc_ffn_i : s->hc_mixer_i) + (size_t)t * m->hc_count;
+    memcpy(inject, m->hc_inject, sizeof(float) * (size_t)m->hc_count);
+}
+
+static void lbw_hc_after_mixer(model_t *m, lbw_state *s, int t, const float *out) {
+    size_t width = model_lora_tape_width(m);
+    float *mid = s->hc_mid + (size_t)t * width;
+    float *branch = s->hc_mixer_out + (size_t)t * s->E;
+    memcpy(mid, lbw_hc_input(m, s, t), sizeof(float) * width);
+    for (int i = 0; i < s->E; i++) branch[i] = out[i] * s->rs;
+    hc_combine_row(s->E, m->hc_count, s->hc_mixer_i + (size_t)t * m->hc_count, branch, mid);
+    lbw_hc_mix_row(m, s, t, true);
+}
+
 // Phase R: the layer's forward internals recomputed from the tape, attention
 // through the production worker.
 static void attn_dev_why_once(int slot, const char *why);   // below, beside attn_rows
-NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, bool *okp) {
+NUM_STAGE void lbw_moe_recompute(model_t *m, int T, lbw_state *s) {
+    const layer_t *ly = s->ly;
+    int E = s->E, used = s->used, nfe = s->nfe, ne_x = s->ne_x;
+    int *msel = s->msel;
+    float *xn2 = s->xn2, *mselw = s->mselw, *mprob = s->mprob, *mg = s->mg, *mu = s->mu;
+    for (int t = 0; t < T; t++) {
+        // the forward's own router (selection and weights), then the
+        // router's probabilities for the softmax-over-all adjoint, then
+        // each selected expert's gate and up
+        float *x2 = xn2 + (size_t)t * E;
+        int *sl = msel + (size_t)t * used;
+        float *sw = mselw + (size_t)t * used;
+        // row t sat at position t of the taped forward (it starts at 0)
+        moe_route_at(m, ly, x2, t, sl, sw, false);
+        float *pr = mprob + (size_t)t * ne_x;
+        matvec_b(m->tp, pr, ne_x, ly->ffn_gate_inp, x2, E, E, ne_x, NULL, 1);
+        if (m->expert_gating == EXPERT_GATE_SOFTMAX) {
+            float mx = pr[0], ssum = 0.0f;
+            for (int e = 1; e < ne_x; e++) if (pr[e] > mx) mx = pr[e];
+            for (int e = 0; e < ne_x; e++) { pr[e] = expf(pr[e] - mx); ssum += pr[e]; PM_IN_ORDER(ssum); }
+            for (int e = 0; e < ne_x; e++) pr[e] /= ssum;
+        }
+        for (int k = 0; k < used; k++) {
+            gguf_tensor gv = moe_expert_weight(ly, 0, sl[k], E, nfe);
+            gguf_tensor uv = moe_expert_weight(ly, 1, sl[k], E, nfe);
+            matvec_b(m->tp, mg + ((size_t)t * used + k) * nfe, nfe, &gv, x2,
+                     E, E, nfe, NULL, 1);
+            matvec_b(m->tp, mu + ((size_t)t * used + k) * nfe, nfe, &uv, x2,
+                     E, E, nfe, NULL, 1);
+        }
+    }
+}
+
+NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, bool *okp, bool wide) {
     bool lprof = s->lprof;
     double lt = s->lt;
     layer_t *ly = s->ly;
@@ -15387,9 +15476,6 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
     int kv_dim = s->kv_dim;
     int nff = s->nff;
     bool moe = s->moe;
-    int ne_x = s->ne_x;
-    int used = s->used;
-    int nfe = s->nfe;
     float scale = s->scale;
     const uint8_t *kc_l = s->kc_l;
     const uint8_t *vc_l = s->vc_l;
@@ -15416,11 +15502,6 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
     float *gpre = s->gpre;
     float *aopre = s->aopre;
     float *opre = s->opre;
-    int *msel = s->msel;
-    float *mselw = s->mselw;
-    float *mprob = s->mprob;
-    float *mg = s->mg;
-    float *mu = s->mu;
     bool ok = *okp;
     // ---- phase R: recompute forward internals from the tape. Staged so
     // every projection runs as ONE product over the window (R8.19): each
@@ -15432,7 +15513,8 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
     float *ob = ok ? malloc(sizeof(float) * (size_t)T * E) : NULL;
     if (!ob) ok = false;
     for (int t = 0; ok && t < T; t++) {
-        if (m->post_norm_only)   // olmo2 (R4.50.3): the attention reads the residual itself, as layer_mixer_input
+        if (wide) lbw_hc_mix_row(m, s, t, false);
+        else if (m->post_norm_only)   // olmo2 (R4.50.3): the attention reads the residual itself, as layer_mixer_input
             memcpy(xn1 + (size_t)t * E, tape_x + (size_t)t * E, sizeof(float) * (size_t)E);
         else
             xnorm(m, xn1 + (size_t)t * E, tape_x + (size_t)t * E, ly->attn_norm_w,
@@ -15575,6 +15657,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
             memcpy(opre + (size_t)t * E, ot, sizeof(float) * (size_t)E);
             rmsnorm(ot, ot, ly->post_attn_norm_w, E, m->post_norm_eps);
         }
+        if (wide) { lbw_hc_after_mixer(m, s, t, ot); continue; }
         float *xat = xa + (size_t)t * E;
         for (int i = 0; i < E; i++) xat[i] = xt[i] + rs * ot[i];
         if (m->post_norm_only)   // olmo2: the MLP reads the residual itself
@@ -15584,32 +15667,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
                   m->rms_eps);
     }
     free(ob);
-    for (int t = 0; ok && moe && t < T; t++) {
-        // the forward's own router (selection and weights), then the
-        // router's probabilities for the softmax-over-all adjoint, then
-        // each selected expert's gate and up
-        float *x2 = xn2 + (size_t)t * E;
-        int *sl = msel + (size_t)t * used;
-        float *sw = mselw + (size_t)t * used;
-        // row t sat at position t of the taped forward (it starts at 0)
-        moe_route_at(m, ly, x2, t, sl, sw, false);
-        float *pr = mprob + (size_t)t * ne_x;
-        matvec_b(m->tp, pr, ne_x, ly->ffn_gate_inp, x2, E, E, ne_x, NULL, 1);
-        if (m->expert_gating == EXPERT_GATE_SOFTMAX) {
-            float mx = pr[0], ssum = 0.0f;
-            for (int e = 1; e < ne_x; e++) if (pr[e] > mx) mx = pr[e];
-            for (int e = 0; e < ne_x; e++) { pr[e] = expf(pr[e] - mx); ssum += pr[e]; PM_IN_ORDER(ssum); }
-            for (int e = 0; e < ne_x; e++) pr[e] /= ssum;
-        }
-        for (int k = 0; k < used; k++) {
-            gguf_tensor gv = moe_expert_weight(ly, 0, sl[k], E, nfe);
-            gguf_tensor uv = moe_expert_weight(ly, 1, sl[k], E, nfe);
-            matvec_b(m->tp, mg + ((size_t)t * used + k) * nfe, nfe, &gv, x2,
-                     E, E, nfe, NULL, 1);
-            matvec_b(m->tp, mu + ((size_t)t * used + k) * nfe, nfe, &uv, x2,
-                     E, E, nfe, NULL, 1);
-        }
-    }
+    if (ok && moe) lbw_moe_recompute(m, T, s);
     // a gate-less FFN (Apertus) is up -> xIELU -> down, as serving's
     // layer_dense_ffn takes it; any other gate-less activation is not covered
     if (ok && !moe && !ly->w_gate && m->ffn_act != ACT_XIELU) ok = false;
@@ -15730,9 +15788,152 @@ NUM_STAGE void lbw_ple_branch(model_t *m, int l, int T, float *dx, lbw_state *s,
     *okp = ok;
 }
 
+NUM_STAGE void lbw_expert_down(model_t *m, const gguf_tensor *w,
+                               const float *g, const float *u, float *h, float *out,
+                               int nfe, int E) {
+    for (int j = 0; j < nfe; j++) h[j] = gated_act(m->ffn_act, g[j], u[j]);
+    matvec_b(m->tp, out, E, w, h, nfe, nfe, E, NULL, 1);
+}
+
+NUM_STAGE bool lbw_moe_row_bw(model_t *m, lbw_state *s, int t, const float *saved_down) {
+    const layer_t *ly = s->ly;
+    int E = s->E, nfe = s->nfe, used = s->used, ne_x = s->ne_x;
+    const float *dbr = s->dbr, *mselw = s->mselw, *mprob = s->mprob, *mg = s->mg, *mu = s->mu;
+    const int *msel = s->msel;
+    float *dxn2 = s->dxn2, *mh = s->mh, *md = s->md, *mdh = s->mdh;
+    float *mdg = s->mdg, *mdu = s->mdu, *mdr = s->mdr;
+    // y = sum_k w_k * expert_k(x2), w = c * q(router logits). Through the
+    // experts: dx2 += w_k * J_k^T dy. Through the router: with
+    // s_k = dy . expert_k(x2), dL/dw_k = s_k, and the logit adjoint is
+    // c*q_j*(s_j - sum_k q_k s_k) on the selected experts when q is a
+    // softmax over them (renormalized top-k, or SOFTMAX_WEIGHT), and
+    // c*p_j*(s_j[j selected] - sum_k p_k s_k) on every expert when q is
+    // the plain softmax over all of them; dx2 += W_router^T dr.
+    float c = m->expert_w_scale != 0.0f ? m->expert_w_scale : 1.0f;
+    bool over_selected = m->expert_gating == EXPERT_GATE_SOFTMAX_WEIGHT || m->expert_norm_w;
+    const float *dyt = dbr + (size_t)t * E;
+    float *dx2 = dxn2 + (size_t)t * E;
+    const int *sl = msel + (size_t)t * used;
+    const float *sw = mselw + (size_t)t * used;
+    float sk[MOE_USED_MAX];
+    for (int k = 0; k < used; k++) {
+        gguf_tensor gv = moe_expert_weight(ly, 0, sl[k], E, nfe);
+        gguf_tensor uv = moe_expert_weight(ly, 1, sl[k], E, nfe);
+        gguf_tensor dvw = moe_expert_weight(ly, 2, sl[k], E, nfe);
+        const float *gk = mg + ((size_t)t * used + k) * nfe;
+        const float *uk = mu + ((size_t)t * used + k) * nfe;
+        const float *down = saved_down ? saved_down + (size_t)k * E : md;
+        if (!saved_down) lbw_expert_down(m, &dvw, gk, uk, mh, md, nfe, E);
+        float acc = 0.0f;
+        for (int i = 0; i < E; i++) acc = fmaf(dyt[i], down[i], acc);
+        sk[k] = acc;
+        memset(mdh, 0, sizeof(float) * (size_t)nfe);
+        if (!matvec_t(m, &dvw, dyt, mdh, nfe, E, 1)) return false;
+        for (int j = 0; j < nfe; j++) {
+            float dh = sw[k] * mdh[j];
+            mdg[j] = dh * uk[j] * act_d(m->ffn_act, gk[j]);
+            mdu[j] = dh * act_f(m->ffn_act, gk[j]);
+        }
+        if (!matvec_t(m, &gv, mdg, dx2, E, nfe, 1) ||
+            !matvec_t(m, &uv, mdu, dx2, E, nfe, 1)) return false;
+    }
+    memset(mdr, 0, sizeof(float) * (size_t)ne_x);
+    if (over_selected) {
+        float sbar = 0.0f;
+        for (int k = 0; k < used; k++) sbar += (sw[k] / c) * sk[k];
+        for (int k = 0; k < used; k++)
+            mdr[sl[k]] = c * (sw[k] / c) * (sk[k] - sbar);
+    } else {
+        const float *pr = mprob + (size_t)t * ne_x;
+        float sbar = 0.0f;
+        for (int k = 0; k < used; k++) sbar += pr[sl[k]] * sk[k];
+        for (int e = 0; e < ne_x; e++) mdr[e] = -c * pr[e] * sbar;
+        for (int k = 0; k < used; k++) mdr[sl[k]] += c * pr[sl[k]] * sk[k];
+    }
+    return matvec_t(m, ly->ffn_gate_inp, mdr, dx2, E, ne_x, 1);
+}
+
+// Recompute the frozen shared FFN in shexp_add's order, keeping the raw
+// gate for the SwiGLU adjoint and the unweighted output for the scalar gate.
+static bool lbw_shexp_bw(model_t *m, const layer_t *ly, float gate, const float *g,
+                         const float *dy, float *dx, float *dh, float *dp) {
+    int E = m->n_embd, nf = m->n_ff_shexp;
+    float dw = 0.0f;
+    for (int i = 0; i < E; i++) dw += dy[i] * m->shexp_o[i];
+    float dz = dw * gate * (1.0f - gate);
+    memset(dh, 0, sizeof(float) * (size_t)nf);
+    if (!matvec_t(m, ly->w_down_shexp, dy, dh, nf, E, 1)) return false;
+    for (int i = 0; i < nf; i++) dp[i] = gate * dh[i] * m->shexp_u[i] * act_d(m->ffn_act, g[i]);
+    if (!matvec_t(m, ly->w_gate_shexp, dp, dx, E, nf, 1)) return false;
+    for (int i = 0; i < nf; i++) dp[i] = gate * dh[i] * act_f(m->ffn_act, g[i]);
+    return matvec_t(m, ly->w_up_shexp, dp, dx, E, nf, 1) &&
+           matvec_t(m, ly->ffn_gate_inp_shexp, &dz, dx, E, 1, 1);
+}
+
+// Reverse the FFN and both HC combines. dxa becomes the single-stream
+// mixer-output gradient and hc_mixer_i becomes the mixer injection adjoint.
+static bool lbw_hc_moe_bw(model_t *m, int T, float *dx, lbw_state *s) {
+    const layer_t *ly = s->ly;
+    const int E = s->E, hc = m->hc_count, nfe = s->nfe, nf = m->n_ff_shexp;
+    const size_t width = model_lora_tape_width(m);
+    const model_hc_weights w = lbw_hc_weights(ly, true);
+    float *work = malloc(sizeof(float) * ((size_t)3 * nf + hc));
+    if (!work) return false;
+    float *g = work, *dh = g + nf, *dp = dh + nf, *di = dp + nf;
+    bool ok = true;
+    for (int t = 0; ok && t < T; t++) {
+        float *branch = m->moe_out;
+        memset(branch, 0, sizeof(float) * (size_t)E);
+        for (int k = 0; k < s->used; k++) {
+            size_t slot = (size_t)t * s->used + k;
+            gguf_tensor down = moe_expert_weight(ly, 2, s->msel[slot], E, nfe);
+            float *out = m->moe_dexp + (size_t)k * E;
+            lbw_expert_down(m, &down, s->mg + slot * nfe, s->mu + slot * nfe, s->mh, out, nfe, E);
+            for (int i = 0; i < E; i++) branch[i] += s->mselw[slot] * out[i];
+        }
+        const float *x = s->xn2 + (size_t)t * E;
+        shexp_project(m, ly, x, 1, g);
+        float gate = shexp_weight(m, ly, x);
+        for (int i = 0; i < E; i++) branch[i] += gate * m->shexp_o[i];
+        if (ly->post_ffn_norm_w) {
+            memcpy(s->tmpE, branch, sizeof(float) * (size_t)E);
+            rmsnorm(branch, branch, ly->post_ffn_norm_w, E, m->post_norm_eps);
+        }
+        for (int i = 0; i < E; i++) branch[i] *= s->rs;
+        float *wide_dx = dx + (size_t)t * width;
+        float *db = s->dbr + (size_t)t * E;
+        float *dx2 = s->dxn2 + (size_t)t * E;
+        model_hc_combine_bw(m, s->hc_ffn_i + (size_t)t * hc, branch, wide_dx, s->hc_dmid, db, di);
+        for (int i = 0; i < E; i++) db[i] *= s->rs;
+        if (ly->post_ffn_norm_w) {
+            memset(s->dyb, 0, sizeof(float) * (size_t)E);
+            rmsnorm_bw(s->tmpE, ly->post_ffn_norm_w, db, s->dyb, E, m->post_norm_eps);
+            memcpy(db, s->dyb, sizeof(float) * (size_t)E);
+        }
+        ok = !t_mv_failed && lbw_moe_row_bw(m, s, t, m->moe_dexp) &&
+             lbw_shexp_bw(m, ly, gate, g, db, dx2, dh, dp) &&
+             model_hc_mix_bw(m, &w, s->hc_mid + (size_t)t * width, dx2, di, s->hc_dmid);
+        if (!ok) break;
+        float *mixer_i = s->hc_mixer_i + (size_t)t * hc;
+        model_hc_combine_bw(m, mixer_i, s->hc_mixer_out + (size_t)t * E,
+                             s->hc_dmid, wide_dx, s->dxa + (size_t)t * E, mixer_i);
+    }
+    free(work);
+    return ok;
+}
+
+static bool lbw_hc_finish(model_t *m, int T, float *dx, lbw_state *s) {
+    const model_hc_weights w = lbw_hc_weights(s->ly, false);
+    size_t width = model_lora_tape_width(m);
+    for (int t = 0; t < T; t++)
+        if (!model_hc_mix_bw(m, &w, lbw_hc_input(m, s, t), s->dxn1 + (size_t)t * s->E,
+                             s->hc_mixer_i + (size_t)t * m->hc_count, dx + (size_t)t * width)) return false;
+    return !s->ly->ple4 || model_ple4_bw(m, dx);
+}
+
 // Phase B1, first half: the FFN backward site by site across the window, then
 // the attention output projection and its gate.
-NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state *s, bool *okp) {
+NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state *s, bool *okp, bool wide) {
     bool lprof = s->lprof;
     double lt = s->lt;
     layer_t *ly = s->ly;
@@ -15740,9 +15941,6 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
     int q_dim = s->q_dim;
     int nff = s->nff;
     bool moe = s->moe;
-    int ne_x = s->ne_x;
-    int used = s->used;
-    int nfe = s->nfe;
     float *xa = s->xa;
     float *xn2 = s->xn2;
     float *ao = s->ao;
@@ -15763,20 +15961,15 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
     float *dxg = s->dxg;
     float *opre = s->opre;
     float *fpre = s->fpre;
-    int *msel = s->msel;
-    float *mselw = s->mselw;
-    float *mprob = s->mprob;
-    float *mg = s->mg;
-    float *mu = s->mu;
-    float *mh = s->mh;
-    float *mdh = s->mdh;
-    float *mdg = s->mdg;
-    float *mdu = s->mdu;
-    float *md = s->md;
-    float *mdr = s->mdr;
     float *dbr = s->dbr;
     float *dyb = s->dyb;
     bool ok = *okp;
+    if (wide) {
+        ok = ok && lbw_hc_moe_bw(m, T, dx, s);
+        // Keep the mixer adjoint in this numerical stage. Extracting it
+        // changes FP32 rounding in the legacy fast-math training path.
+        goto mixer_output;
+    }
     // ---- phase B1: FFN backward site-major across the window, then the
     // attention-internal backward per position. Positions are independent
     // through every step here except the dK/dV accumulation, which keeps
@@ -15806,58 +15999,7 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
         }
     }
     if (moe) {
-        // y = sum_k w_k * expert_k(x2), w = c * q(router logits). Through the
-        // experts: dx2 += w_k * J_k^T dy. Through the router: with
-        // s_k = dy . expert_k(x2), dL/dw_k = s_k, and the logit adjoint is
-        // c*q_j*(s_j - sum_k q_k s_k) on the selected experts when q is a
-        // softmax over them (renormalized top-k, or SOFTMAX_WEIGHT), and
-        // c*p_j*(s_j[j selected] - sum_k p_k s_k) on every expert when q is
-        // the plain softmax over all of them; dx2 += W_router^T dr.
-        float c = m->expert_w_scale != 0.0f ? m->expert_w_scale : 1.0f;
-        bool over_selected = m->expert_gating == EXPERT_GATE_SOFTMAX_WEIGHT ||
-                             m->expert_norm_w;
-        for (int t = 0; ok && t < T; t++) {
-            const float *dyt = dbr + (size_t)t * E;
-            float *dx2 = dxn2 + (size_t)t * E;
-            const int *sl = msel + (size_t)t * used;
-            const float *sw = mselw + (size_t)t * used;
-            float sk[MOE_USED_MAX];
-            for (int k = 0; ok && k < used; k++) {
-                gguf_tensor gv = moe_expert_weight(ly, 0, sl[k], E, nfe);
-                gguf_tensor uv = moe_expert_weight(ly, 1, sl[k], E, nfe);
-                gguf_tensor dvw = moe_expert_weight(ly, 2, sl[k], E, nfe);
-                const float *gk = mg + ((size_t)t * used + k) * nfe;
-                const float *uk = mu + ((size_t)t * used + k) * nfe;
-                for (int j = 0; j < nfe; j++) mh[j] = gated_act(m->ffn_act, gk[j], uk[j]);
-                matvec_b(m->tp, md, E, &dvw, mh, nfe, nfe, E, NULL, 1);
-                float acc = 0.0f;
-                for (int i = 0; i < E; i++) acc = fmaf(dyt[i], md[i], acc);
-                sk[k] = acc;
-                memset(mdh, 0, sizeof(float) * (size_t)nfe);
-                ok = matvec_t(m, &dvw, dyt, mdh, nfe, E, 1);
-                for (int j = 0; ok && j < nfe; j++) {
-                    float dh = sw[k] * mdh[j];
-                    mdg[j] = dh * uk[j] * act_d(m->ffn_act, gk[j]);
-                    mdu[j] = dh * act_f(m->ffn_act, gk[j]);
-                }
-                ok = ok && matvec_t(m, &gv, mdg, dx2, E, nfe, 1) &&
-                     matvec_t(m, &uv, mdu, dx2, E, nfe, 1);
-            }
-            memset(mdr, 0, sizeof(float) * (size_t)ne_x);
-            if (over_selected) {
-                float sbar = 0.0f;
-                for (int k = 0; k < used; k++) sbar += (sw[k] / c) * sk[k];
-                for (int k = 0; k < used; k++)
-                    mdr[sl[k]] = c * (sw[k] / c) * (sk[k] - sbar);
-            } else {
-                const float *pr = mprob + (size_t)t * ne_x;
-                float sbar = 0.0f;
-                for (int k = 0; k < used; k++) sbar += pr[sl[k]] * sk[k];
-                for (int e = 0; e < ne_x; e++) mdr[e] = -c * pr[e] * sbar;
-                for (int k = 0; k < used; k++) mdr[sl[k]] += c * pr[sl[k]] * sk[k];
-            }
-            ok = ok && matvec_t(m, ly->ffn_gate_inp, mdr, dx2, E, ne_x, 1);
-        }
+        for (int t = 0; ok && t < T; t++) ok = lbw_moe_row_bw(m, s, t, NULL);
     } else if (m->train_dev_ffn && ly->w_gate) {
         // R8.24.1 B: the three sites on the device in the order below (down,
         // the activation's adjoint, gate, up); dxn2 comes back
@@ -15922,6 +16064,7 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
             rmsnorm_bw(xa + (size_t)t * E, ly->ffn_norm_w, dxn2 + (size_t)t * E,
                        dxat, E, m->rms_eps);
     }
+mixer_output:
     // attention output projection, whole window at once, fed by the branch
     // gradient (residual scale, then the sandwich norm's adjoint); a
     // DeltaNet layer's mixer output is lbw_deltanet_bw's
@@ -16176,6 +16319,7 @@ NUM_STAGE void lbw_input_grad(model_t *m, int l, int T, float *dx, lbw_state *s,
 
 // Every buffer lbw_state_init allocated.
 static void lbw_state_free(lbw_state *s) {
+    free(s->hc_mid);
     // R8.24.1: the pinned planes belong to the training context
     if (s->ffn_pinned) s->g = s->u = s->dhact = s->dgu = NULL;
     float *qpre = s->qpre;
@@ -16351,7 +16495,7 @@ typedef struct {
 
 // Recompute, one head per item: its recurrence over the window (filing a
 // checkpoint at every segment start), then its gated output norm.
-static void dn_fw_worker(void *vp, int h0, int h1) {
+NUM_STAGE void dn_fw_heads(void *vp, int h0, int h1, bool wide) {
     dn_job *J = vp;
     lbw_dn *d = J->d;
     const int hv = d->hv, sk = d->sk, T = J->T;
@@ -16373,10 +16517,18 @@ static void dn_fw_worker(void *vp, int h0, int h1) {
             rmsnorm(o, d->y + (size_t)t * d->inner + h * hv, J->ly->ssm_norm_w, hv,
                     J->m->rms_eps);
             const float *z = d->z + (size_t)t * d->inner + h * hv;
-            for (int j = 0; j < hv; j++) o[j] *= silu_f(z[j]);
+            for (int j = 0; j < hv; j++) o[j] *= wide ? sigmoid_f(z[j]) : silu_f(z[j]);
         }
     }
     free(S);
+}
+
+static void dn_fw_worker(void *vp, int h0, int h1) {
+    dn_fw_heads(vp, h0, h1, false);
+}
+
+static void dn_fw_worker_qwen4(void *vp, int h0, int h1) {
+    dn_fw_heads(vp, h0, h1, true);
 }
 
 // The reverse sweep, one head per item. Per segment (last first): the states
@@ -16467,7 +16619,7 @@ static void dn_bw_worker(void *vp, int h0, int h1) {
 // window, its output into the residual, then the FFN's internals as the dense
 // recompute has them.
 NUM_STAGE void lbw_recompute_deltanet(model_t *m, int l, int T, lbw_state *s,
-                                   lbw_dn *d, bool *okp) {
+                                   lbw_dn *d, bool *okp, bool wide) {
     layer_t *ly = s->ly;
     const int E = s->E, nff = s->nff, cd = d->convdim, nh = d->nh, sk = d->sk;
     const int histn = d->K - 1;
@@ -16475,9 +16627,11 @@ NUM_STAGE void lbw_recompute_deltanet(model_t *m, int l, int T, lbw_state *s,
     // the four input projections, then the output and the FFN's, each ONE
     // exact-columns product over the window (as the dense recompute); the
     // adapter deltas per position, row t's before the conv reads it
-    for (int t = 0; ok && t < T; t++)
-        xnorm(m, s->xn1 + (size_t)t * E, s->tape_x + (size_t)t * E,
-              ly->attn_norm_w, ly->attn_norm_b, E, m->rms_eps);
+    for (int t = 0; ok && t < T; t++) {
+        if (wide) lbw_hc_mix_row(m, s, t, false);
+        else xnorm(m, s->xn1 + (size_t)t * E, s->tape_x + (size_t)t * E,
+                   ly->attn_norm_w, ly->attn_norm_b, E, m->rms_eps);
+    }
     bool ex = t_mv_exact;
     t_mv_exact = true;
     if (ok) {
@@ -16536,7 +16690,7 @@ NUM_STAGE void lbw_recompute_deltanet(model_t *m, int l, int T, lbw_state *s,
     // values; its checkpoints stay there for the reverse sweep
     tdn_args da = { T, d->C, nh, d->ng, sk, d->hv, cd, d->keydim, d->inner };
     double p0 = s->lprof ? plat_now() : 0;
-    d->dev_fw = ok && t_mv_dev == m && gpu_train_dn_ok(m, &da);
+    d->dev_fw = ok && !wide && t_mv_dev == m && gpu_train_dn_ok(m, &da);
     if (d->dev_fw) {
         for (int t = 0; t < T; t++)
             dn_gates(ly, d->bb + (size_t)t * nh, d->aa + (size_t)t * nh, nh,
@@ -16550,7 +16704,7 @@ NUM_STAGE void lbw_recompute_deltanet(model_t *m, int l, int T, lbw_state *s,
     }
     if (ok && !d->dev_fw) {
         dn_job J = { m, ly, d, T, true };
-        tpool_run(m->tp, dn_fw_worker, &J, nh);
+        tpool_run(m->tp, wide ? dn_fw_worker_qwen4 : dn_fw_worker, &J, nh);
         ok = J.ok;
     }
     if (s->lprof) lbw_sub[0] += plat_now() - p0;
@@ -16568,12 +16722,19 @@ NUM_STAGE void lbw_recompute_deltanet(model_t *m, int l, int T, lbw_state *s,
             memcpy(s->opre + (size_t)t * E, otE, sizeof(float) * (size_t)E);
             rmsnorm(otE, otE, ly->post_attn_norm_w, E, m->post_norm_eps);
         }
+        if (wide) { lbw_hc_after_mixer(m, s, t, otE); continue; }
         float *xat = s->xa + (size_t)t * E;
         for (int i = 0; i < E; i++) xat[i] = xt[i] + s->rs * otE[i];
         xnorm(m, s->xn2 + (size_t)t * E, xat, ly->ffn_norm_w, ly->ffn_norm_b, E,
               m->rms_eps);
     }
     free(ob);
+    if (wide) {
+        if (ok) lbw_moe_recompute(m, T, s);
+        if (s->lprof) lbw_tick(m, LBW_R, &s->lt, &s->dt);
+        *okp = ok;
+        return;
+    }
     if (ok && !ly->w_gate && m->ffn_act != ACT_XIELU) ok = false;
     t_mv_exact = true;
     if (ok) {
@@ -16605,7 +16766,7 @@ NUM_STAGE void lbw_recompute_deltanet(model_t *m, int l, int T, lbw_state *s,
 // the recurrence through time, the q/k norms, silu and the conv, and the
 // four input projections.
 NUM_STAGE void lbw_deltanet_bw(model_t *m, int l, int T, lbw_state *s, lbw_dn *d,
-                            bool *okp) {
+                            bool *okp, bool wide) {
     layer_t *ly = s->ly;
     const int E = s->E, cd = d->convdim, nh = d->nh, hv = d->hv, sk = d->sk;
     const int inner = d->inner, histn = d->K - 1;
@@ -16624,8 +16785,7 @@ NUM_STAGE void lbw_deltanet_bw(model_t *m, int l, int T, lbw_state *s, lbw_dn *d
     }
     ok = ok && lora_site_bw(m, l, LW_SSMO, ly->ssm_out, d->o, s->dbr, d->dout,
                             inner, E, T);
-    // o = rmsnorm(y) w silu(z): dz = do rn silu'(z), d rn = do silu(z), and
-    // the norm's adjoint into dy
+    // The output gate is sigmoid for Qwen4 and SiLU for Qwen3.5.
     for (int t = 0; ok && t < T; t++)
         for (int h = 0; h < nh; h++) {
             size_t off = (size_t)t * inner + (size_t)h * hv;
@@ -16634,8 +16794,9 @@ NUM_STAGE void lbw_deltanet_bw(model_t *m, int l, int T, lbw_state *s, lbw_dn *d
             rmsnorm(rn, d->y + off, ly->ssm_norm_w, hv, m->rms_eps);
             for (int j = 0; j < hv; j++) {
                 float z = d->z[off + j], dov = d->dout[off + j];
-                float gz = silu_f(z);
-                d->dz[off + j] = dov * rn[j] * silu_d(z);
+                float gz = wide ? sigmoid_f(z) : silu_f(z);
+                float dz = wide ? gz * (1.0f - gz) : silu_d(z);
+                d->dz[off + j] = dov * rn[j] * dz;
                 drn[j] = dov * gz;
             }
             rmsnorm_bw(d->y + off, ly->ssm_norm_w, drn, d->dy + off, hv, m->rms_eps);
@@ -16656,7 +16817,7 @@ NUM_STAGE void lbw_deltanet_bw(model_t *m, int l, int T, lbw_state *s, lbw_dn *d
                 size_t nq = (size_t)nh * T * sk;
                 memset(d->dqh, 0, sizeof(float) * nq);
                 memset(d->dkh, 0, sizeof(float) * nq);
-                tpool_run(m->tp, dn_fw_worker, &J, nh);
+                tpool_run(m->tp, wide ? dn_fw_worker_qwen4 : dn_fw_worker, &J, nh);
             }
             if (J.ok) tpool_run(m->tp, dn_bw_worker, &J, nh);
             ok = J.ok;
@@ -16725,31 +16886,43 @@ NUM_STAGE void lbw_deltanet_bw(model_t *m, int l, int T, lbw_state *s, lbw_dn *d
     *okp = ok;
 }
 
-static bool lora_layer_bw(model_t *m, int l, const int32_t *toks, int T,
-                          float *dx) {
+NUM_STAGE bool lora_layer_bw_impl(model_t *m, int l, const int32_t *toks, int T,
+                          float *dx, bool wide) {
     lbw_state s;
-    bool ok = lbw_state_init(m, l, T, dx, &s);
+    bool ok = lbw_state_init(m, l, T, dx, &s, wide);
     if (m->layers[l].recurrent) {
         lbw_dn d;
         ok = lbw_dn_init(m, T, &d) && ok;
-        lbw_recompute_deltanet(m, l, T, &s, &d, &ok);
-        lbw_ffn_and_output(m, l, T, dx, &s, &ok);
-        lbw_deltanet_bw(m, l, T, &s, &d, &ok);
-        lbw_input_grad(m, l, T, dx, &s, &ok);
+        lbw_recompute_deltanet(m, l, T, &s, &d, &ok, wide);
+        lbw_ffn_and_output(m, l, T, dx, &s, &ok, wide);
+        lbw_deltanet_bw(m, l, T, &s, &d, &ok, wide);
+        if (wide) ok = ok && lbw_hc_finish(m, T, dx, &s);
+        else lbw_input_grad(m, l, T, dx, &s, &ok);
         lbw_dn_free(&d);
         lbw_state_free(&s);
         return ok;
     }
-    lbw_recompute(m, l, T, dx, &s, &ok);
+    lbw_recompute(m, l, T, dx, &s, &ok, wide);
     lbw_ple_branch(m, l, T, dx, &s, &ok);
-    lbw_ffn_and_output(m, l, T, dx, &s, &ok);
+    lbw_ffn_and_output(m, l, T, dx, &s, &ok, wide);
     double p0 = s.lprof ? plat_now() : 0;
     lbw_attention(m, l, T, dx, &s, &ok);
     if (s.lprof) lbw_sub[3] += plat_now() - p0;
     lbw_projections(m, l, T, dx, &s, &ok);
-    lbw_input_grad(m, l, T, dx, &s, &ok);
+    if (wide) ok = ok && lbw_hc_finish(m, T, dx, &s);
+    else lbw_input_grad(m, l, T, dx, &s, &ok);
     lbw_state_free(&s);
     return ok;
+}
+
+// Specialize the numerical stages by residual layout so the legacy
+// backward has no per-element HC dispatch.
+static bool lora_layer_bw(model_t *m, int l, const int32_t *toks, int T, float *dx) {
+    return lora_layer_bw_impl(m, l, toks, T, dx, false);
+}
+
+static bool lora_layer_bw_qwen4(model_t *m, int l, const int32_t *toks, int T, float *dx) {
+    return lora_layer_bw_impl(m, l, toks, T, dx, true);
 }
 
 bool model_lora_backward(model_t *m, const int32_t *toks, int T,
@@ -16853,9 +17026,9 @@ size_t model_lora_tape_width(const model_t *m) {
 }
 
 // For each PLE row: the normed key, gated value, pre-SiLU convolution,
-// shared value, and each stream's gate slope with respect to the scaled dot.
+// shared value, each stream's gate slope, and the post-PLE residual.
 static size_t ple4_tape_stride(const model_t *m) {
-    return 3 * model_lora_tape_width(m) + m->n_embd + m->hc_count;
+    return 4 * model_lora_tape_width(m) + m->n_embd + m->hc_count;
 }
 
 bool model_lora_tape_begin(model_t *m, int T) {
@@ -17222,7 +17395,7 @@ static bool lora_layers_bw(model_t *m, const int32_t *toks, int T, float *dx) {
     }
     // layers in reverse
     for (int l = L - 1; ok && l >= 0; l--)
-        ok = lora_layer_bw(m, l, toks, T, dx);
+        ok = m->hyper_conn ? lora_layer_bw_qwen4(m, l, toks, T, dx) : lora_layer_bw(m, l, toks, T, dx);
     free(m->bw_dk_share); free(m->bw_dv_share); free(m->bw_ple);
     m->bw_dk_share = m->bw_dv_share = m->bw_ple = NULL;
     return ok;
@@ -17385,17 +17558,9 @@ static bool lbw_dev_ffn_end(model_t *m) {
     return ok;
 }
 
-static bool lora_backward(model_t *m, const int32_t *toks, int T,
-                          const float *pos_w, const lora_teacher *tch,
-                          double *loss_out) {
-    if (!lora_backward_admit(m, T)) return false;
-    if (m->ink2) {
-        if (tch) {
-            fprintf(stderr, "error: teacher distillation (KD) does not cover inkling2_loop yet\n");
-            return false;
-        }
-        return model_inkling2_lora_backward(m, toks, T, pos_w, loss_out);
-    }
+static bool lora_backward_run(model_t *m, const int32_t *toks, int T,
+                              const float *pos_w, const lora_teacher *tch,
+                              double *loss_out) {
     memset(m->train_xielu_pieces, 0, sizeof m->train_xielu_pieces);
     // RUNNER_TRAIN_PROF=1: per-step phase wall times on stderr — the dev
     // knob the slice-3 optimization ran on (guessing at the profile cost a
@@ -17452,6 +17617,37 @@ static bool lora_backward(model_t *m, const int32_t *toks, int T,
     if (t_mv_failed || m->cpu_mv_failed) ok = false;
     if (ok && loss_out) *loss_out = loss;
     return ok;
+}
+
+static bool lora_backward(model_t *m, const int32_t *toks, int T,
+                          const float *pos_w, const lora_teacher *tch,
+                          double *loss_out) {
+    if (!lora_backward_admit(m, T)) return false;
+    if (m->ink2) {
+        if (tch) {
+            fprintf(stderr, "error: teacher distillation (KD) does not cover inkling2_loop yet\n");
+            return false;
+        }
+        return model_inkling2_lora_backward(m, toks, T, pos_w, loss_out);
+    }
+    return lora_backward_run(m, toks, T, pos_w, tch, loss_out);
+}
+
+// Internal finite-difference entry until the sparse attention adjoint can
+// cover complete Qwen4 training windows. Public training uses its own guard.
+bool model_qwen4_lora_dense_grad(model_t *m, const int32_t *toks, int T, double *loss_out) {
+    if (!m->hyper_conn || !m->lora || m->gpu || m->train_gpu || m->train_dev || T < 2 || T > m->n_ctx ||
+        m->kv_q8 || m->kv_split || m->kv_fp4 || m->hc_count != 4 || m->n_removed ||
+        m->ffn_act != ACT_SILU || m->expert_gating != EXPERT_GATE_SOFTMAX || m->n_expert_groups > 1 ||
+        (m->qsa_kraw && T / m->qsa_ratio > m->qsa_budget / m->qsa_ratio)) return false;
+    for (int l = 0; l < m->n_layer; l++) {
+        const layer_t *ly = &m->layers[l];
+        if (!ly->is_moe || ly->n_expert <= 0 || ly->ffn_latent_down || ly->exp_probs_b ||
+            ly->ffn_gate_inp_b || ly->ffn_gate_exps_b || ly->ffn_up_exps_b || ly->ffn_down_exps_b ||
+            !ly->w_gate_shexp || !ly->w_up_shexp || !ly->w_down_shexp || !ly->ffn_gate_inp_shexp ||
+            (!ly->recurrent && model_kv_is_ring(m, l))) return false;
+    }
+    return lora_backward_run(m, toks, T, NULL, NULL, loss_out);
 }
 
 bool model_lora_backward_w(model_t *m, const int32_t *toks, int T,
@@ -18507,18 +18703,20 @@ void model_hc_mix(model_t *m, const model_hc_weights *w, float *out, int stride,
     hc_mix(m, w, m->x_hc, out, stride, n, NULL);
 }
 
+static inline void hc_combine_row(int E, int hc, const float *inject, const float *out, float *x) {
+    const float inv_hc = 1.0f / (float)hc;
+    for (int c = 0; c < hc; c++) {
+        float w = 2.0f * sigmoid_f(inject[c] * inv_hc);
+        float *xc = x + (size_t)c * E;
+        for (int i = 0; i < E; i++) xc[i] += w * out[i];
+    }
+}
+
 void model_hc_combine(model_t *m, const float *block_out, int out_stride, int n) {
     const int E = m->n_embd, hc = m->hc_count, hcd = hc * E;
-    const float inv_hc = 1.0f / (float)hc;
-    for (int b = 0; b < n; b++) {
-        const float *o = block_out + (size_t)b * out_stride;
-        float *x = m->x_hc + (size_t)b * hcd;
-        for (int c = 0; c < hc; c++) {
-            float w = 2.0f * sigmoid_f(m->hc_inject[(size_t)b * hc + c] * inv_hc);
-            float *xc = x + (size_t)c * E;
-            for (int i = 0; i < E; i++) xc[i] += w * o[i];
-        }
-    }
+    for (int b = 0; b < n; b++)
+        hc_combine_row(E, hc, m->hc_inject + (size_t)b * hc,
+                        block_out + (size_t)b * out_stride, m->x_hc + (size_t)b * hcd);
 }
 
 void model_hc_combine_bw(const model_t *m, const float *inject, const float *branch,
@@ -18746,6 +18944,8 @@ static void ple4_block(model_t *m, const layer_t *ly, const int32_t *tokens,
         float *x = m->x_hc + (size_t)b * hcd;
         const float *g = gated + (size_t)b * hcd, *co = key + (size_t)b * hcd;
         for (int i = 0; i < hcd; i++) x[i] += g[i] + co[i];
+        float *saved = ple4_tape_row(m, pos + b);
+        if (saved) memcpy(saved + 3 * hcd + E + hc, x, sizeof(float) * (size_t)hcd);
     }
     // a keep-forward (speculative verify) keeps the pre-slide window so the
     // state after any of its rows can be restored (model_recurrent_restore_row)

@@ -173,11 +173,87 @@ static bool wide_tape(model_t *m, const int32_t *tokens) {
     return ok;
 }
 
+static bool mixer_nll(model_t *m, const int32_t *tokens, double *out) {
+    double loss = 0;
+    model_rope_for_len(m, T);
+    for (int t = 0; t < T - 1; t++) {
+        const float *logits = model_forward(m, tokens[t], t);
+        if (!logits) return false;
+        double max = logits[0];
+        for (int i = 1; i < m->n_vocab; i++) if (logits[i] > max) max = logits[i];
+        double sum = 0;
+        for (int i = 0; i < m->n_vocab; i++) sum += exp((double)logits[i] - max);
+        loss += max + log(sum) - (double)logits[tokens[t + 1]];
+    }
+    *out = loss;
+    return true;
+}
+
+static bool mixer_direction(model_t *m, const int32_t *tokens, int l, int slot, int side) {
+    int n = 0, gn = 0;
+    float *p = model_lora_param(m, l, slot, side, &n);
+    const float *g = model_lora_gradbuf(m, l, slot, side, &gn);
+    if (!p || !g || n < 1 || n != gn) return false;
+    double norm = sqrt(dot(g, g, n));
+    if (!(norm > 1e-5)) {
+        fprintf(stderr, "mixer %d/%d/%d has no resolved gradient\n", l, slot, side);
+        return false;
+    }
+    float *save = malloc(sizeof(float) * (size_t)n);
+    if (!save) return false;
+    memcpy(save, p, sizeof(float) * (size_t)n);
+    const float h = (float)fmin(0.02, 0.002 / sqrt(norm));
+    double plus = 0.0, minus = 0.0;
+    for (int i = 0; i < n; i++) p[i] = save[i] + h * (float)(g[i] / norm);
+    bool ok = mixer_nll(m, tokens, &plus);
+    for (int i = 0; i < n; i++) p[i] = save[i] - h * (float)(g[i] / norm);
+    ok = ok && mixer_nll(m, tokens, &minus);
+    memcpy(p, save, sizeof(float) * (size_t)n);
+    free(save);
+    char name[64];
+    snprintf(name, sizeof name, "mixer %d/%d/%d", l, slot, side);
+    return ok && near(name, norm, (plus - minus) / (2 * h), 1.8e-4);
+}
+
+static bool mixer_gradient(model_t *m, const int32_t *tokens, const char *adapter) {
+    if (m->n_expert != 256 || m->n_expert_used != 8 || !model_lora_load(m, adapter, 1.0f)) return false;
+    // Strengthen both mixture derivatives on the small fixture. Keep each
+    // tensor's original codes and exercise the real per-tensor scale path.
+    for (int l = 0; l < m->n_layer; l++) {
+        layer_t *ly = &m->layers[l];
+        ly->ffn_gate_inp->scale *= 4.0f;
+        ly->ffn_gate_exps->scale *= 8.0f;
+        ly->ffn_up_exps->scale *= 8.0f;
+        ly->ffn_down_exps->scale *= 8.0f;
+        ly->w_gate_shexp->scale *= 8.0f;
+        ly->w_up_shexp->scale *= 8.0f;
+        ly->w_down_shexp->scale *= 8.0f;
+        ly->ffn_gate_inp_shexp->scale *= 8.0f;
+    }
+    double taped = 0.0, solo = 0.0;
+    bool ok = model_qwen4_lora_dense_grad(m, tokens, T, &taped) &&
+              model_seq_nll(m, tokens, T, NULL, &solo) && taped == solo;
+    if (!ok) fprintf(stderr, "Qwen4 mixer tape loss %.10g, solo loss %.10g\n", taped, solo);
+    int checks = 0;
+    for (int l = 0; ok && l < m->n_layer; l++) {
+        bool rec = m->layers[l].recurrent;
+        for (int slot = rec ? LW_QKV : LW_Q; ok && slot <= (rec ? LW_SSMO : LW_O); slot++)
+            for (int side = 0; ok && side < 2; side++) {
+                ok = mixer_direction(m, tokens, l, slot, side);
+                checks++;
+            }
+    }
+    if (ok) printf("ok: %d mixer directions through 256-expert top-8 and gated shared experts\n", checks);
+    model_lora_free(m);
+    return ok && checks == 38;
+}
+
 int main(int argc, char **argv) {
     test_stdout_by_line();
-    if (argc != 2) return 2;
+    if (argc != 2 && argc != 3) return 2;
     f16_init();
-    model_params p = {.n_ctx = 64, .n_batch = 8, .n_threads = 2, .gpu_mode = GPU_OFF};
+    model_params p = {.n_ctx = argc == 3 ? 16 : 64, .n_batch = 8, .n_threads = 2,
+                      .kv_f32 = argc == 3, .gpu_mode = GPU_OFF};
     model_t m;
     if (!model_load(&m, argv[1], &p)) return 1;
     const int32_t tokens[T] = {3, 73, 81, 33, 2, 55, 17, 81, 9, 3, 65, 16, 97};
@@ -194,6 +270,7 @@ int main(int argc, char **argv) {
     if (ok) puts("ok: HC combine anchor and 384 HC finite differences");
     ok = ok && wide_tape(&m, tokens);
     if (ok) puts("ok: four streams at layer entry and before the output mixer");
+    if (ok && argc == 3) ok = mixer_gradient(&m, tokens, argv[2]);
     ok = ok && ple_gradient(&m, tokens);
     if (ok) puts("ok: 13 PLE4 directions, dilated history, round identity and clamped gate");
     model_free(&m);
