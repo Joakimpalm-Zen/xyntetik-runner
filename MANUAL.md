@@ -3546,10 +3546,17 @@ counters say what ran.
 Kernels that only move bytes (the KV gather, the whole-tile recurrent
 prefill) are not routes in this sense: they cannot change a token, and they
 are on by default (`RUNNER_CUDA_KV_GATHER=0` and `RUNNER_CUDA_RECUR_SEQ=0`
-switch them off for a comparison). The by-expert MoE prefill gives the fused
-path's bytes and is not a route either: it is on for gemma-4 MoE and gpt-oss
-(`RUNNER_MOE_TWIN=1` on any family, `=0` on none). Other backends accept the
-flag and ignore it.
+switch them off for a comparison). CUDA by-expert MoE prefill produces
+the same bytes as fused prefill. It is enabled by default for Gemma-4 MoE,
+gpt-oss, and fully offloaded Qwen4 when every routed bank is IQ3_XXS without
+a per-tensor scale companion and the workspace fits. Fit includes that
+workspace for Qwen4 when it enables the default. Qwen4 files with IQ2_S or
+IQ3_S routed banks use fused prefill by default. Set `RUNNER_MOE_TWIN=1`
+to opt in on models with matching kernels, including Qwen4 with unscaled
+IQ2_S, IQ3_XXS, or IQ3_S routed banks. Set `RUNNER_MOE_TWIN=0` to use fused
+prefill wherever the by-expert path would apply. The prompt window and expert
+reuse determine which tiles use the by-expert path. Other backends ignore
+this switch.
 
 <a id="cli-transcript"></a>
 #### `--record FILE`

@@ -528,6 +528,7 @@ typedef struct gpu_weights {
     CUcontext   ctx;
     CUdevice    dev;
     CUmodule    mod;
+    bool        qwen4_twin_default;     // priced for this full split
     CUfunction  f_rmsnorm, f_qknorm, f_qknorm_full, f_rope, f_store, f_attn, f_silu, f_gelu,
                 f_swiglu, f_xielu, f_add, f_scale;
     CUfunction  f_gelu_erf, f_head_gate;   // spark2_5: exact GELU, per-head gate
@@ -1572,6 +1573,12 @@ static bool moe_twin_type_ok(const gpu_weights *w, int type) {
     // k_moe_mv_q4_0 is k_mv_q4_0's body, not the coalesced k_gemv_q4_0 the dense
     // dispatch picks, so moe_twin_gemm runs k_mv_q4_0 and its own twins.
     switch (type) {
+    case T_IQ2_S: case T_IQ3_XXS: case T_IQ3_S:
+        if (!w->f_moe_mv[type] || !w->f_mv[type] ||
+            !w->f_gemvb[BW_4][type] || !w->f_gemvb[BW_8][type]) return false;
+        for (int cols = 2; cols <= 8; cols++)
+            if (!w->f_gemvx[cols][type]) return false;
+        return true;
     case T_Q8_0: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_MXFP4:
         return w->f_gemvb[BW_4][type] && w->f_gemvb[BW_8][type] && w->f_moe_mv[type] &&
                (w->f_gemv[type] || w->f_mv[type]);
@@ -1582,8 +1589,23 @@ static bool moe_twin_type_ok(const gpu_weights *w, int type) {
         return false;
     }
 }
-static bool moe_twin_eligible(const model_t *m, const gpu_weights *w) {
+// CPU binding test: only presence is examined. No driver handles are called.
+bool gpu_test_moe_twin_iq_bindings(int type, int missing_tail) {
+    static char bound;
+    if (type != T_IQ2_S && type != T_IQ3_XXS && type != T_IQ3_S) return false;
+    gpu_weights *w = calloc(1, sizeof(*w));
     if (!w) return false;
+    w->f_mv[type] = w->f_moe_mv[type] = &bound;
+    w->f_gemvb[BW_4][type] = w->f_gemvb[BW_8][type] = &bound;
+    for (int cols = 2; cols <= 8; cols++)
+        if (cols != missing_tail) w->f_gemvx[cols][type] = &bound;
+    const bool ok = moe_twin_type_ok(w, type);
+    free(w);
+    return ok;
+}
+
+static bool moe_twin_eligible(const model_t *m, const gpu_weights *w) {
+    if (!w || (!w->qwen4_twin_default && !model_moe_twin_eligible_plan(m, false))) return false;
     for (int l = 0; l < m->n_layer; l++) {
         const layer_t *ly = &m->layers[l];
         if (!ly->is_moe || moe_on_host(m, l)) continue;
@@ -2738,6 +2760,10 @@ static bool shared_plan_split(gpu_weights *w, model_t *m, shared_plan *P) {
     if (full && final_used < vram_budget)
         final_used += model_gpu_ple4_fit(m, &P->shape_min, P->instances,
                                          vram_budget - final_used, &P->ple4_weights);
+    if (full && !P->eager && !P->shape_min.twin && moe_fused_eligible(m) && final_used <= vram_budget) {
+        final_used += model_gpu_qwen4_twin_fit(m, &P->shape_min, P->instances, vram_budget - final_used);
+        w->qwen4_twin_default = P->shape_min.twin;
+    }
     free(c_inst);
     fprintf(stderr, "gpu-split: budget=%.2fGB fixed=%.2fGB G=%d/%d full=%d used=%.2fGB\n",
             vram_budget/1e9, fixed/1e9, G, m->n_layer, (int)full, final_used/1e9);
@@ -7683,13 +7709,13 @@ static bool gpu_moe_ffn_eager(gpu_t *g, model_t *m, const layer_t *ly, int tn, i
 // the width-classed GEMV twins, eight at a time, each column the batch-1
 // kernel's bits. Activation, placement and the slot-order sum are the fused
 // path's, so every value and every addition's order is too.
-// On by default where it measured faster (gemma4 MoE and gpt-oss, +11 to
-// +14% prefill), not for qwen3moe (8 to 9% slower) or unmeasured families.
+// On by default for gemma4 MoE, gpt-oss, and fully offloaded Qwen4 with
+// unscaled IQ3_XXS routed banks when the workspace fits.
 // RUNNER_MOE_TWIN=1 takes it on any family, 0 keeps the fused path on all;
 // gpu_moe_twin_force overrides both for a test (-1 returns to the switch).
 static _Atomic int g_moe_twin_force = -1;
 void gpu_moe_twin_force(int on) { g_moe_twin_force = on < 0 ? -1 : on != 0; }
-static bool moe_twin_on(const model_t *m) {
+static bool moe_twin_on(const gpu_t *g, const model_t *m) {
     if (g_moe_twin_force >= 0) return g_moe_twin_force == 1;
     static _Atomic int env = -2;
     if (env == -2) {
@@ -7697,7 +7723,7 @@ static bool moe_twin_on(const model_t *m) {
         env = !(e && *e) ? -1 : strcmp(e, "0") != 0;
     }
     if (env >= 0) return env == 1;
-    return strcmp(m->arch, "gemma4") == 0 || strcmp(m->arch, "gpt-oss") == 0;
+    return g->sw->qwen4_twin_default || strcmp(m->arch, "gemma4") == 0 || strcmp(m->arch, "gpt-oss") == 0;
 }
 static _Atomic unsigned long g_moe_twin_tiles;
 unsigned long gpu_moe_twin_tiles(void) { return g_moe_twin_tiles; }
@@ -7864,7 +7890,7 @@ static bool gpu_moe_ffn_path(gpu_t *g, model_t *m, const layer_t *ly, int tn,
         // by expert once the tile averages four or more tokens an expert, the
         // fused path's own bits either way (the int8 activation route has no
         // twins, so it keeps the fused path)
-        if (tn > 8 && g->moe_twin_ok && moe_twin_on(m) && !gpu_q8x_on() &&
+        if (tn > 8 && g->moe_twin_ok && moe_twin_on(g, m) && !gpu_q8x_on() &&
             (long)tn * m->n_expert_used >= 4L * ly->n_expert)
             return gpu_moe_ffn_twin(g, m, ly, tn, xdim, false);
         return gpu_moe_ffn_fused(g, m, ly, tn, xdim);
@@ -8320,7 +8346,7 @@ static bool gpu_gemma_moe_ffn_path(gpu_t *g, model_t *m, const layer_t *ly, int 
         // moe-limb is an identity route: the grouped prefill's tiles are not
         if (tn > 1 && g->moe_grouped_ok && !g->moe_limb_ok && !g->exact_rows)
             return gpu_gemma_moe_ffn_grouped(g, m, ly, l, tn, xdim);
-        if (tn > 8 && g->moe_twin_ok && moe_twin_on(m) && !gpu_q8x_on() &&
+        if (tn > 8 && g->moe_twin_ok && moe_twin_on(g, m) && !gpu_q8x_on() &&
             (long)tn * m->n_expert_used >= 4L * ly->n_expert)
             return gpu_gemma_moe_ffn_twin(g, m, ly, l, tn, xdim, false);
         return gpu_gemma_moe_ffn_fused(g, m, ly, l, tn, xdim);
@@ -10661,7 +10687,7 @@ static const char *batch_moe_check(const gpu_t *g, const model_t *m) {
 // banks use the existing by-expert GEMM twins instead. Decide at creation
 // because the grouped path reads routing back and cannot capture a graph.
 static bool batch_moe_groups(const gpu_t *g, const model_t *m) {
-    return m->n_expert > 0 && g->moe_twin_ok && moe_twin_on(m) && !gpu_q8x_on() &&
+    return m->n_expert > 0 && g->moe_twin_ok && moe_twin_on(g, m) && !gpu_q8x_on() &&
            g->moe_slots && g->moe_gpos && g->moe_gsel &&
            g->h_moe_gsel && g->h_moe_gpos && g->h_moe_sel && g->h_moe_selw &&
            g->h_moe_gw && g->moe_gw && g->moe_dout && g->sw->f_moe_place &&
@@ -13499,7 +13525,7 @@ const char *gpu_route_detail(const model_t *m) {
              g->win, g->xh ? G2_BN : TC_N,
              m->n_expert > 0 ? " moe=" : "",
              m->n_expert > 0 ? (!g->moe_fused_ok ? "eager" : g->moe_grouped_ok ? "grouped"
-                                : g->moe_twin_ok && moe_twin_on(m) ? "by-expert" : "fused") : "",
+                                : g->moe_twin_ok && moe_twin_on(g, m) ? "by-expert" : "fused") : "",
              recur_seq_admits(g, m) ? " recur=tile" : "");
     return buf;
 }

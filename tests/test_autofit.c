@@ -921,6 +921,97 @@ static void test_gpu_inst_rows(void) {
 
 // R3.82.6 PR-B: pure allowance, table-driven window, gate-batch charge, and
 // header-shape == loader-shape parity on a real fixture without a GPU.
+// A resident, unpruned Qwen4's opt-in by-expert scratch must land in the
+// same instance table charged by fit and allocated by the CUDA loader.
+static void test_qwen4_iq_twin(void) {
+    model_t *m = calloc(1, sizeof *m);
+    ck(m != NULL, "IQ twin: allocate fit model");
+    if (!m) return;
+    gguf_tensor bank[3] = { { .type = T_IQ2_S, .scale = 1 }, { .type = T_IQ3_XXS, .scale = 1 },
+                            { .type = T_IQ3_S, .scale = 1 } };
+    layer_t layer = { .is_moe = true, .n_expert = 256,
+                      .ffn_gate_exps = &bank[0], .ffn_up_exps = &bank[1], .ffn_down_exps = &bank[2] };
+    m->qwen4_text_export = true;
+    m->n_layer = 1;
+    m->layers = &layer;
+    m->n_expert = 256;
+    m->n_expert_used = 8;
+    m->n_embd = 2048;
+    m->n_ff = 512;
+    m->n_ff_exp = 512;
+    m->n_vocab = 248320;
+    m->n_head = 16;
+    m->n_head_kv = 2;
+    m->head_dim = 256;
+    plat_setenv("RUNNER_MOE_TWIN", "0");
+    ck(!model_moe_twin_eligible_plan(m, false), "IQ twin: no opt-in leaves the original fit");
+    plat_setenv("RUNNER_MOE_TWIN", "1");
+    bool twin = model_moe_twin_eligible_plan(m, false);
+    ck(twin, "IQ twin: IQ2_S, IQ3_XXS and IQ3_S banks opt in together");
+    ck(!model_moe_twin_eligible_plan(m, true), "IQ twin: CPU experts do not allocate device twins");
+#ifdef RUNNER_GPU_CUDA
+    ck(gpu_test_moe_twin_iq_bindings(T_IQ3_S, 0), "IQ twin: complete module bindings admit the bank");
+    ck(!gpu_test_moe_twin_iq_bindings(T_IQ3_S, 7), "IQ twin: missing x7 binding excludes the bank");
+#endif
+    bank[2].scale = 0.5f;
+    ck(!model_moe_twin_eligible_plan(m, false), "IQ twin: a scaled bank keeps its existing path");
+    bank[2].scale = 1;
+    bank[2].type = T_Q3_K;
+    ck(!model_moe_twin_eligible_plan(m, false), "IQ twin: Q3_K bank excludes the model");
+    for (uint64_t w = 128; w <= 256; w *= 2) {
+        model_gpu_inst_shape shape;
+        model_gpu_base_shape(m, 0, w, 33215, w, false, false, false, false,
+                             false, false, false, twin, false, false, false,
+                             0, 0, 0, 1, 0, NULL, &shape);
+        uint64_t raw_on = 0, raw_off = 0;
+        uint64_t on = model_gpu_inst_charge(&shape, &raw_on, NULL);
+        shape.twin = false;
+        uint64_t off = model_gpu_inst_charge(&shape, &raw_off, NULL);
+        const uint64_t MiB = 1ull << 20;
+        uint64_t slot_bytes = w * 8 * 2048 * 4;
+        ck(raw_on - raw_off == slot_bytes + w * 8 * 2 * 4,
+           "IQ twin: exact slot and routing array bytes at W128/W256");
+        ck(on - off == slot_bytes || on - off == slot_bytes + 2 * MiB,
+           "IQ twin: exact driver rounding at W128/W256");
+    }
+    plat_setenv("RUNNER_MOE_TWIN", "");
+    model_gpu_inst_shape shape;
+    model_gpu_base_shape(m, 0, 128, 33215, 128, false, false, false, false,
+                         false, false, false, false, false, false, false,
+                         0, 0, 0, 1, 0, NULL, &shape);
+    bank[2].type = T_IQ3_S;
+    ck(!model_gpu_qwen4_twin_fit(m, &shape, 1, UINT64_MAX) && !shape.twin,
+       "IQ twin default: mixed IQ keeps fused scratch");
+    bank[0].type = bank[2].type = T_IQ3_XXS;
+    bank[1].has_scale_companion = true;
+    ck(!model_gpu_qwen4_twin_fit(m, &shape, 1, UINT64_MAX) && !shape.twin,
+       "IQ twin default: a header-only scale companion excludes the roster");
+    plat_setenv("RUNNER_MOE_TWIN", "1");
+    ck(!model_moe_twin_eligible_plan(m, false),
+       "IQ twin opt-in: a header-only scale companion also excludes the roster");
+    bank[1].has_scale_companion = false;
+    plat_setenv("RUNNER_MOE_TWIN", "0");
+    ck(!model_gpu_qwen4_twin_fit(m, &shape, 1, UINT64_MAX) && !shape.twin,
+       "IQ twin default: explicit 0 keeps fused scratch");
+    plat_setenv("RUNNER_MOE_TWIN", "");
+    m->cpu_moe = true;
+    ck(!model_gpu_qwen4_twin_fit(m, &shape, 1, UINT64_MAX) && !shape.twin,
+       "IQ twin default: host expert placement keeps fused scratch");
+    m->cpu_moe = false;
+    model_gpu_inst_shape with_twin = shape;
+    with_twin.twin = true;
+    uint64_t delta = model_gpu_inst_charge(&with_twin, NULL, NULL) -
+                     model_gpu_inst_charge(&shape, NULL, NULL);
+    ck(delta == 8 * (1ull << 20) || delta == 10 * (1ull << 20),
+       "IQ twin default: exact W128 driver-rounded scratch");
+    ck(!model_gpu_qwen4_twin_fit(m, &shape, 2, 2 * delta - 1) && !shape.twin,
+       "IQ twin default: one byte short keeps the original full shape");
+    ck(model_gpu_qwen4_twin_fit(m, &shape, 2, 2 * delta) == 2 * delta && shape.twin,
+       "IQ twin default: two slots charge the whole measured workspace");
+    plat_setenv("RUNNER_MOE_TWIN", "0");
+    free(m);
+}
+
 static void test_gpu_inst_charge_and_window(const char *fixture) {
     model_gpu_inst_shape S = gemma4_26b_shape();
     uint64_t raw = 0, allow = 0;
@@ -1630,6 +1721,7 @@ int main(int argc, char **argv) {
     test_gpu_window();
     test_gpu_budget();
     test_gpu_inst_rows();
+    test_qwen4_iq_twin();
     test_gpu_inst_charge_and_window(argc > 1 ? argv[1] : NULL);
     test_multislot_is_not_billed_once();
     test_budget_is_never_exceeded();

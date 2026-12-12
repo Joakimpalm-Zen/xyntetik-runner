@@ -1822,6 +1822,7 @@ int model_default_spec_batch(void) {
 
 bool model_moe_twin_type_ok(int type) {
     switch (type) {
+    case T_IQ2_S: case T_IQ3_XXS: case T_IQ3_S:
     case T_Q8_0: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_MXFP4: case T_Q4_0:
         return true;
     default:
@@ -1829,8 +1830,21 @@ bool model_moe_twin_type_ok(int type) {
     }
 }
 
+static bool moe_twin_plan_bank_ok(const gguf_tensor *bank, bool iq) {
+    if (!bank || !model_moe_twin_type_ok(bank->type)) return false;
+    switch (bank->type) {
+    case T_IQ2_S: case T_IQ3_XXS: case T_IQ3_S:
+        return iq && !bank->has_scale_companion && bank->scale == 1.0f;
+    default:
+        return true;
+    }
+}
+
 bool model_moe_twin_eligible_plan(const model_t *m, bool host_experts) {
     if (!m || m->n_expert <= 0 || m->n_expert > 512) return false;
+    // The full-offload Qwen4 default is fitted separately after placement.
+    const char *opt = getenv("RUNNER_MOE_TWIN");
+    bool iq = m->qwen4_text_export && opt && *opt && strcmp(opt, "0") != 0;
     bool any_dev = false;
     for (int l = 0; l < m->n_layer; l++) {
         const layer_t *ly = &m->layers[l];
@@ -1840,19 +1854,46 @@ bool model_moe_twin_eligible_plan(const model_t *m, bool host_experts) {
         any_dev = true;
         if (ly->moe_split) return false;
         if (ly->moe_gemma) {
-            if (!ly->ffn_gate_up_exps || !ly->ffn_down_exps ||
-                !model_moe_twin_type_ok(ly->ffn_gate_up_exps->type) ||
-                !model_moe_twin_type_ok(ly->ffn_down_exps->type))
+            if (!moe_twin_plan_bank_ok(ly->ffn_gate_up_exps, iq) ||
+                !moe_twin_plan_bank_ok(ly->ffn_down_exps, iq))
                 return false;
             continue;
         }
-        if (!ly->ffn_gate_exps || !ly->ffn_up_exps || !ly->ffn_down_exps ||
-            !model_moe_twin_type_ok(ly->ffn_gate_exps->type) ||
-            !model_moe_twin_type_ok(ly->ffn_up_exps->type) ||
-            !model_moe_twin_type_ok(ly->ffn_down_exps->type))
+        if (!moe_twin_plan_bank_ok(ly->ffn_gate_exps, iq) ||
+            !moe_twin_plan_bank_ok(ly->ffn_up_exps, iq) ||
+            !moe_twin_plan_bank_ok(ly->ffn_down_exps, iq))
             return false;
     }
     return any_dev;
+}
+
+static bool moe_twin_default_bank(const gguf_tensor *bank) {
+    return bank && bank->type == T_IQ3_XXS && moe_twin_plan_bank_ok(bank, true);
+}
+
+uint64_t model_gpu_qwen4_twin_fit(const model_t *m, model_gpu_inst_shape *shape,
+                                 uint64_t slots, uint64_t spare) {
+    if (!m->qwen4_text_export || m->cpu_moe || !shape->n_expert ||
+        shape->n_expert > 512 || shape->twin || shape->q8x) return 0;
+    const char *opt = getenv("RUNNER_MOE_TWIN");
+    if (opt && *opt) return 0;   // explicit switches are handled by the existing plan
+    bool routed = false;
+    for (int l = 0; l < m->n_layer; l++) {
+        const layer_t *ly = &m->layers[l];
+        if (!ly->is_moe) continue;
+        if ((m->moe_host && m->moe_host[l]) || ly->moe_split ||
+            !moe_twin_default_bank(ly->ffn_gate_exps) || !moe_twin_default_bank(ly->ffn_up_exps) ||
+            !moe_twin_default_bank(ly->ffn_down_exps)) return 0;
+        routed = true;
+    }
+    if (!routed) return 0;
+    uint64_t base = model_gpu_inst_charge(shape, NULL, NULL);
+    model_gpu_inst_shape twin = *shape;
+    twin.twin = true;
+    uint64_t charge = model_gpu_inst_charge(&twin, NULL, NULL) - base;
+    if (charge > spare / slots) return 0;
+    *shape = twin;
+    return charge * slots;
 }
 
 bool model_moe_limb_scope_ok(const model_t *m) {
@@ -2660,6 +2701,10 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
                 used += model_gpu_ple4_fit(&pm, &Sfull, slots, budget - used, &ple_weights);
                 dev_w += ple_weights;
                 if (ple_weights) model_gpu_inst_charge(&Sfull, &raw_full, &allow_full);
+                if (!host_experts && !eager && !Sfull.twin) {
+                    used += model_gpu_qwen4_twin_fit(&pm, &Sfull, slots, budget - used);
+                    if (k == 0 && Sfull.twin) model_gpu_inst_charge(&Sfull, &raw_full, &allow_full);
+                }
             } else if (gave_back) {
                 dev_w -= lb[G];
             }
@@ -10843,12 +10888,14 @@ static void moe_trace_emit(int pos, int layer, const int *sel, const float *selw
     // a NaN router's gates are null, so the line parses (R6.68.115); the
     // experts stay as picked, and RUNNER_MOE_REPLAY reads only those
     char nb[32];
+    // Parity gates need decimal values that round-trip to the original f32.
+    const int digits = getenv("RUNNER_TEST_MOE_TRACE_F32") ? 9 : 6;
     fprintf(fp, "],\"gates\":[");
-    for (int t = 0; t < used; t++) fprintf(fp, "%s%s", t ? "," : "", json_numg(nb, 6, selw[t]));
+    for (int t = 0; t < used; t++) fprintf(fp, "%s%s", t ? "," : "", json_numg(nb, digits, selw[t]));
     fprintf(fp, "],\"norms\":[");
     if (norms)
         for (int t = 0; t < used; t++)
-            fprintf(fp, "%s%s", t ? "," : "", json_numg(nb, 6, norms[t]));
+            fprintf(fp, "%s%s", t ? "," : "", json_numg(nb, digits, norms[t]));
     fprintf(fp, "]}\n");
     fflush(fp);   // durable across a killed server: --serve traces run for the
                    // process's whole lifetime, not to a matching fclose

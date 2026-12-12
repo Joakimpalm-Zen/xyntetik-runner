@@ -2155,6 +2155,10 @@ typedef struct {
 // updates the instance allocation table and reports its shared weight charge.
 uint64_t model_gpu_ple4_fit(const model_t *m, model_gpu_inst_shape *shape,
                             uint64_t slots, uint64_t spare, uint64_t *shared);
+// Admit the measured Qwen4 default after full placement. Charge all slots
+// from the remaining budget and update the instance shape only on admission.
+uint64_t model_gpu_qwen4_twin_fit(const model_t *m, model_gpu_inst_shape *shape,
+                                uint64_t slots, uint64_t spare);
 // The rows, in allocation order, into out[MGB_COUNT]; returns how many.
 int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out);
 uint64_t model_gpu_inst_bytes(const model_gpu_inst_shape *S);

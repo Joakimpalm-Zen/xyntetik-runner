@@ -162,6 +162,9 @@ unsigned long gpu_tc2_80_dispatches(void);
 // MoE prefill tiles run by expert (moe_twin), and the test override of its switch
 unsigned long gpu_moe_twin_tiles(void);
 void gpu_moe_twin_force(int on);
+#ifdef RUNNER_GPU_CUDA
+bool gpu_test_moe_twin_iq_bindings(int type, int missing_tail);
+#endif
 // TC2 GEMMs that ran the 128-column tile, and the test override of its switch
 unsigned long gpu_tc2_wide_dispatches(void);
 void gpu_tc2_wide_force(int on);
