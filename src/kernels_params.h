@@ -372,6 +372,8 @@
 #define KPARAMS_k_mvt_q4_K              5
 #define KPARAMS_k_mvt_q6_K              5
 #define KPARAMS_k_mvt_q8_0              5
+#define KPARAMS_k_ple4_apply            8
+#define KPARAMS_k_ple4_project          8
 #define KPARAMS_k_q35_attn_gate         5
 #define KPARAMS_k_q35_conv              6
 #define KPARAMS_k_q35_conv_seq          7

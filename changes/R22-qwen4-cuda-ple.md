@@ -1,0 +1,1 @@
+- Portable x86 CUDA builds can stage token and Engram inputs together and run Qwen4 Layer 1 PLE on the device during single-token decode with supported BF16 projections. Fit reserves its device memory after full model placement.

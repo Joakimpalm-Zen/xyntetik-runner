@@ -1847,7 +1847,9 @@ bool   model_moe_hot_parse(model_t *m, const char *text);
 bool   model_moe_hot_terms(model_t *m, int layer, int n, const float *x, int xs,
                            const int *sel, const float *selw, float *terms);
 // qwen4exp: the PLE block over m->x_hc rows (device boundary)
-bool   model_ple4_block_host(model_t *m, int layer, const int32_t *tokens, int n, int pos);
+bool   model_ple4_block_host(model_t *m, int layer, const int32_t *tokens, int n, int pos,
+                            float *trace);
+void   model_ple4_stage(model_t *m, int32_t token, int pos, float *frame);
 // byte cost of one layer's expert half (router + experts + gemma shared branch)
 uint64_t model_layer_expert_bytes(const layer_t *ly, int n_expert);
 // bytes a single token actually touches: the whole file for a dense model
@@ -1969,6 +1971,12 @@ gpu_layer_charge model_cuda_layer_charge(gguf_file *g, int layer, bool host_expe
 uint64_t model_cuda_qwen4_output_bytes(const model_t *m, bool bound);
 uint64_t model_cuda_qwen4_mtp_bytes(const model_t *m, bool host_experts, bool bound);
 uint64_t model_cuda_qwen4_head_tables(const model_t *m);
+
+typedef struct {
+    size_t frame, scratch, history, weights, trace;
+    int bf16_lanes;
+} model_ple4_cuda;
+model_ple4_cuda model_ple4_cuda_plan(const model_t *m);
 
 
 // R22.11: the checked Qwen4 geometry a text export's structure equals, or NULL
@@ -2101,6 +2109,7 @@ typedef enum {
     MGB_QSA_STAGE_K, MGB_QSA_STAGE_V, MGB_QSA_KV_NEW_K, MGB_QSA_KV_NEW_V,
     MGB_QSA_ROW_MAP, MGB_QSA_ROW_POS, MGB_QSA_ROW_LEN, MGB_QSA_POS0,
     // the gate batch (gpu_batch_create), once per batch of slots
+    MGB_PLE4_WORK, MGB_PLE4_HIST,
     MGB_BATCH_LOGITS, MGB_BATCH_POS, MGB_BATCH_KCP, MGB_BATCH_VCP,
     MGB_COUNT
 } model_gpu_buf;
@@ -2140,7 +2149,12 @@ typedef struct {
     uint64_t qsa_dev_slots, qsa_dim, qsa_heads, qsa_groups, qsa_kraw_cap, qsa_score_sub;
     bool     qsa_paged, qsa_all_attn;
     uint64_t qsa_dev_att_bytes, qsa_stage_rows, qsa_stage_k_row, qsa_stage_v_row, qsa_max_attend;
+    uint64_t ple4_work, ple4_hist;
 } model_gpu_inst_shape;
+// Price the option after the full trunk has fit. Only a successful plan
+// updates the instance allocation table and reports its shared weight charge.
+uint64_t model_gpu_ple4_fit(const model_t *m, model_gpu_inst_shape *shape,
+                            uint64_t slots, uint64_t spare, uint64_t *shared);
 // The rows, in allocation order, into out[MGB_COUNT]; returns how many.
 int model_gpu_inst_rows(const model_gpu_inst_shape *S, model_gpu_row *out);
 uint64_t model_gpu_inst_bytes(const model_gpu_inst_shape *S);

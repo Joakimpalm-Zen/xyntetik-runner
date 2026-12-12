@@ -1927,6 +1927,9 @@ $(TEST_PAGING_WARN): $(TEST_PAGING_WARN_SRC) $(HDR)
 # numbers directly. See the header of tests/test_autofit.c.
 TEST_AUTOFIT_SRC = tests/test_autofit.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
                   $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ)
+TEST_QWEN4_PLE_SRC = $(TEST_AUTOFIT_SRC:tests/test_autofit.c=tests/test_qwen4_ple.c)
+test-qwen4-ple: $(TEST_QWEN4_PLE_SRC) $(HDR)
+	$(CC) $(CFLAGS) -I src $(TEST_QWEN4_PLE_SRC) -o $@ $(LDFLAGS)
 $(TEST_AUTOFIT): $(TEST_AUTOFIT_SRC) $(HDR) test-fit-mtp.gguf test-fit-qwen4mtp.gguf test-fit-qwen4mtp-paged.gguf
 	$(CC) $(CFLAGS) -I src $(TEST_AUTOFIT_SRC) -o $@ $(LDFLAGS)
 # the Responses framing state machine, driven directly over a socketpair.
@@ -5671,7 +5674,7 @@ clean:
 	      $(TEST_SCHEMA_OOM) $(TEST_SAMPLER) $(TEST_TOKENIZER) \
 	      $(TEST_TOKENIZER_OOM) $(TEST_TOK_CLASSES) $(TEST_TEMPLATE) $(TEST_PROMPT_MARKS) $(TEST_SHARED) $(TEST_MLOCK) $(TEST_WILLNEED) $(TEST_POPULATE) $(TEST_SPAWN_EINTR) \
 	      $(TEST_BATCH) $(TEST_QWEN4_SPEED) $(TEST_BIND) $(TEST_HOST_HEADER) $(TEST_VRAMREG) $(TEST_UPLOAD_REPORT) $(TEST_TRAIN_GPU) $(TEST_TRAIN_RECORD) test-shared-asan-bin \
-	      $(TEST_KV_TOL) $(TEST_PREFILL_BITS) $(TEST_KV_FP4) $(TEST_CUDA_KVFP4) $(TEST_CUDA_QKNORM_FULL) $(TEST_CUDA_KV_LAZY) $(TEST_TC_TOL) $(TEST_MV_TOL) $(TEST_ATTN_TOL) $(TEST_GPU_ID) $(TEST_MOE_TOL) $(TEST_MOE_ROUTER) $(TEST_PAGING_WARN) $(TEST_AUTOFIT) $(TEST_RESP_SM) $(TEST_PREFIX) $(TEST_GRAMMAR_FF) $(TEST_CHOICE_MASS) $(TEST_TOOLS) $(DIFFTOK) \
+	      $(TEST_KV_TOL) $(TEST_PREFILL_BITS) $(TEST_KV_FP4) $(TEST_CUDA_KVFP4) $(TEST_CUDA_QKNORM_FULL) $(TEST_CUDA_KV_LAZY) $(TEST_TC_TOL) $(TEST_MV_TOL) $(TEST_ATTN_TOL) $(TEST_GPU_ID) $(TEST_MOE_TOL) $(TEST_MOE_ROUTER) $(TEST_PAGING_WARN) $(TEST_AUTOFIT) test-qwen4-ple $(TEST_RESP_SM) $(TEST_PREFIX) $(TEST_GRAMMAR_FF) $(TEST_CHOICE_MASS) $(TEST_TOOLS) $(DIFFTOK) \
 	      $(TEST_QUANTS_SIMD) $(TEST_IQ_DECODE) $(TEST_KQ_STAGE) $(TEST_QUANT_KAT) $(TEST_METAL_ADMISSION) \
 	      $(TEST_QUANTIZE) $(TEST_KVSNAP_REPLACE) $(TEST_PARTIAL_FDOPEN) $(TEST_VRAM_ROLLBACK) $(TEST_GGUF_GETTERS) $(TEST_HFHUB) \
 	      $(TEST_PARSE) $(TEST_PMATH_GATE) $(TEST_THREAD_DEFAULT) $(TEST_SLOW_NOTE) $(TEST_INKLING2_THREADS) test-inkling2-threads.out $(TEST_INKLING2_FAST) test-inkling2-fast.out $(TEST_INKLING2_REQUANT) test-inkling2-requant.out $(TEST_INKLING2_KVQ8) test-inkling2-kvq8.out $(TEST_INKLING2_VERIFY) $(INKLING2_VERIFY_FIXTURE) $(TEST_INKLING2_VMATH) test-inkling2-vmath.out $(INKLING2_TINY_DENSE) $(INKLING2_TINY_CTX4K) $(INKLING2_WIDE) $(INKLING2_WIDE_Q6K) $(INKLING2_WIDE_Q6K).quant.json $(TEST_INK2_POOL_BENCH_BIN) test-inkling2-tiny-f16.gguf test-inkling2-tiny-lora.gguf $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_NVFP4_DOT) test-nvfp4-dot.out $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_CAPACITY) $(TEST_METAL_OWNERSHIP) $(TEST_METAL_SHADERS) $(TEST_METAL_ACT) $(TEST_METAL_KQUANTS) $(TEST_MODEL_LOAD_FAILURE) $(TEST_MODEL_LOAD_OOM) $(TEST_MV_SCRATCH) test-load-oom-* test-model-load-oom.err $(TEST_QUANTIZE_OOM) test-quantize-oom* $(TEST_MOE_HOST_BRIDGE) test-bridge-nemo* test-moe-host-bridge.err $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) \
@@ -5716,7 +5719,7 @@ NVCC ?= nvcc
 NVCC_CCBIN ?=
 # the ptxas beside that nvcc (make ptx assembles the embedded strings with it)
 PTXAS ?= $(if $(findstring /,$(NVCC)),$(dir $(NVCC))ptxas,ptxas)
-ptx: src/kernels.cu src/kernels_sm80.cu src/kernels_tc2.cuh src/kernels_tc2_iq.cuh \
+ptx: src/kernels.cu src/kernels_ple4.cuh src/ple4_trace.h src/kernels_sm80.cu src/kernels_tc2.cuh src/kernels_tc2_iq.cuh \
      src/kernels_iq4_table.cuh src/kernels_iq_grids.cuh src/kernels_iq_stage.cuh src/iq_decode.h \
      src/kernels_kq_stage.cuh src/kernels_tc2_kq.cuh src/kq_stage.h src/nvfp4_segt.h src/kernels_train.cuh \
      src/kernel_args.h \
@@ -6097,7 +6100,7 @@ ROOT_TEST_BINS = $(RUNNER_NO_MANIFEST) runner-no-write-timeout runner-sigpipe-de
     $(TEST_FULL_GRAD) $(TEST_DPO_GRAD) $(TEST_KD_GRAD) $(TEST_HEAD_POOL) $(TEST_MVT) $(TEST_TRAIN_GPU) \
     $(TEST_MVCANON) $(TEST_MV_TOL) $(TEST_ATTN_TOL) $(TEST_CUDA_TEARDOWN) $(TEST_CUDA_MOE_LIMB) \
     $(TEST_GPU_ID) $(TEST_MOE_MM_AB) $(TEST_BATCH_ID) $(TEST_SPEC_ID) $(TEST_QWEN4_SPEED) $(TEST_ATTN_SPLIT) $(TEST_MOE_TOL) \
-    $(TEST_MOE_ROUTER) $(TEST_PAGING_WARN) $(TEST_AUTOFIT) $(TEST_RESP_SM) $(TEST_STOP_CONSTRAINT) \
+    $(TEST_MOE_ROUTER) $(TEST_PAGING_WARN) $(TEST_AUTOFIT) test-qwen4-ple $(TEST_RESP_SM) $(TEST_STOP_CONSTRAINT) \
     $(TEST_BUDGET) $(TEST_ATTRIB) $(TEST_MSG_OOM) $(TEST_SESSION_DF) $(TMPL_CONF_RENDER) $(TEST_RESTART) \
     $(TEST_RESIDENCY) $(TEST_CAPACITY) $(TEST_SCHED_TURN) $(TEST_STREAM_OUT) $(TEST_PFX_PERSIST) \
     $(TEST_KVSNAP_REPLACE) $(TEST_PARTIAL_FDOPEN) $(TEST_QUANTIZE) $(TEST_QUANTIZE_OOM) $(TEST_LINEAGE_OOM) \

@@ -1432,6 +1432,44 @@ static void test_qsa_paged_mtp_fit(void) {
        "paged MTP: sentinel KV and 11 raw ring/group slots");
     ck(qp.host_qsa_bytes == 1479644672ull && qp.stage_rows == 16384,
        "paged MTP: 11 host index slots, one shared staging pool");
+    gguf_tensor key = {.type = T_BF16, .scale = 1.0f, .nbytes = 33554432};
+    gguf_tensor value = {.type = T_BF16, .scale = 1.0f, .nbytes = 8388608};
+    layers[1].ple4_key = &key;
+    layers[1].ple4_value = &value;
+    m->hyper_conn = true;
+    m->hc_count = 4;
+    m->ple4_layer = 1;
+    m->ple4_ngram = 3;
+    m->ple4_conv_kernel = 4;
+    m->ple4_n_heads = 16;
+    m->ple4_head_dim = 128;
+    model_ple4_cuda p = model_ple4_cuda_plan(m);
+    model_gpu_base_shape(m, 0, 64, ctx, 64, true, false, false, false,
+                         false, false, false, false, false, false, false, 0,
+                         0, 0, 40, 0, &qp, &S);
+    model_gpu_inst_shape host = S;
+    uint64_t shared;
+    uint64_t charge = model_gpu_ple4_fit(m, &S, 2, UINT64_MAX, &shared);
+    uint64_t raw_delta = model_gpu_inst_bytes(&S) - model_gpu_inst_bytes(&host);
+#if defined(RUNNER_GPU_CUDA) && defined(RUNNER_T3_BUILD) && defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    ck(p.frame == 16384 && p.scratch == 40960 && p.history == 294912 && p.weights == 42172416,
+       "paged MTP: exact PLE frame, projection scratch, history and shared payload");
+    ck(raw_delta == 647168 && gpu_plan_binding_bytes(p.weights, true) == 44040192,
+       "paged MTP: fit and load price both rolling PLE history halves once per slot");
+    ck(2 * raw_delta + p.weights == 43466752 && shared == 44040192,
+       "paged MTP: two slots share the PLE weights");
+    S = host;
+    ck(charge && !model_gpu_ple4_fit(m, &S, 2, charge - 1, &shared) && !shared &&
+       S.ple4_work == 0 && S.ple4_hist == 0,
+       "paged MTP: a byte below the PLE charge preserves the original full split");
+    ck(model_gpu_ple4_fit(m, &S, 2, charge, &shared) == charge && S.ple4_work,
+       "paged MTP: the exact PLE charge admits the device route");
+#else
+    ck(!p.weights && !raw_delta && !charge && !shared,
+       "paged MTP: the unsupported CPU math build keeps PLE on host");
+#endif
+    m->hyper_conn = false;
+    m->ple4_layer = -1;
     // If a head is not indexed it must still get its dense scratch.
     layers[40].idx_wq = NULL;
     qp.all_attn = false;

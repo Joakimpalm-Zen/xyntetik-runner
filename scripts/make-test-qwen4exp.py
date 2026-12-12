@@ -37,6 +37,7 @@ E, HEADS, KV, HD = 32, 4, 2, int(os.environ.get("QWEN4EXP_TEST_HEAD_DIM", "8")) 
 # 128-wide default never reaches.
 E = int(os.environ.get("QWEN4EXP_TEST_EMBD", str(E)))
 HC_BF16 = os.environ.get("QWEN4EXP_TEST_HC_BF16", "") not in ("", "0")
+PLE_BF16 = os.environ.get("QWEN4EXP_TEST_PLE_BF16") == "1"
 LAYERS = int(os.environ.get("QWEN4EXP_TEST_LAYERS", "4"))
 STATE, GROUPS, VHEADS, CONV = 8, 2, 4, 4
 # QWEN4EXP_TEST_HC_LOWRANK sets the mixers' low rank (default 16): at 512 with
@@ -104,7 +105,8 @@ def add(ts, name, dims, payload=None):
         for z in ZERO:
             if any(k in name for k in ZERO_NAMES[z]):
                 payload = struct.pack(f"<{n}f", *([0.] * n))
-    if HC_BF16 and any(k in name for k in HC_MIXERS):
+    if (HC_BF16 and any(k in name for k in HC_MIXERS)) or (
+            PLE_BF16 and name.endswith((".ple_key.weight", ".ple_value.weight"))):
         ts.append((name, dims, bf16(payload), GGML_BF16))
     else:
         ts.append((name, dims, payload, GGML_F32))

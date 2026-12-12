@@ -11019,3 +11019,5 @@ extern "C" __global__ void k_attn_qsa_paged(
         }
     }
 }
+
+#include "kernels_ple4.cuh"
