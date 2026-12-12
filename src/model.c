@@ -9664,7 +9664,7 @@ static void matvec_b(tpool *tp, float *y, int y_stride, const gguf_tensor *w,
                                  n_out, bias, n_batch))
         return;
 #ifdef RUNNER_GPU_METAL
-    if (t_mv_metal && !(t_mv_metal->cpu_moe && strstr(w->name, "_exps."))) {
+    if (t_mv_metal) {
         int result = gpu_qwen4_metal_mm(t_mv_metal, w, x, x_stride, y, y_stride,
                                        n_in, n_out, bias, n_batch);
         if (result > 0) return;

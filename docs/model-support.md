@@ -1522,7 +1522,7 @@ Text path only. Selective-precision GGUF of the publisher's Inkling 2 Mini check
 - **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.24.0 on 2026-12-12.
 - **CPU:** ✅ v1.24.0 2026-12-12 on linux-x86_64-cuda at commit `8b99f400dec8`, output sha256 `334395d325053c42`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.24.0 2026-12-12 on linux-x86_64-cuda at commit `8b99f400dec8`, output sha256 `334395d325053c42`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.linux-x86_64-cuda.cuda.txt)
-- **Metal:** [n/a](../MANUAL.md#support-matrix): Metal weight projections are available with RUNNER_INKLING2_METAL=1. This file has no released Metal validation mark.
+- **Metal:** [n/a](../MANUAL.md#support-matrix): Metal text inference is available with RUNNER_INKLING2_METAL=1. This file has no released Metal validation mark.
 - **LoRA training:** supported (runner 1.24.0, 2026-12-12).
 - **LoRA adapter serving:** supported (runner 1.24.0, 2026-12-12).
 
@@ -1544,7 +1544,7 @@ Text path only. Selective-precision rewrite of the publisher's Inkling 2 Mini ch
 - **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.24.0 on 2026-12-12.
 - **CPU:** ✅ v1.24.0 2026-12-12 on linux-x86_64-cuda at commit `8b99f400dec8`, output sha256 `fe50eaa7d85e32c5`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.24.0 2026-12-12 on linux-x86_64-cuda at commit `8b99f400dec8`, output sha256 `fe50eaa7d85e32c5`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cuda.txt)
-- **Metal:** [n/a](../MANUAL.md#support-matrix): Metal weight projections are available with RUNNER_INKLING2_METAL=1. This file has no released Metal validation mark.
+- **Metal:** [n/a](../MANUAL.md#support-matrix): Metal text inference is available with RUNNER_INKLING2_METAL=1. This file has no released Metal validation mark.
 - **LoRA training:** supported (runner 1.24.0, 2026-12-12).
 - **LoRA adapter serving:** supported (runner 1.24.0, 2026-12-12).
 
@@ -1566,7 +1566,7 @@ Text path only. Inkling 2 Mini with the publisher's NVFP4 experts and Q8_0 elsew
 - **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.22.0 on 2026-11-26.
 - **CPU:** ✅ v1.22.0 2026-11-26 on linux-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `c713db472dde292f`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-ud-q4_k_xl.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.22.0 2026-11-26 on linux-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `c713db472dde292f`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-ud-q4_k_xl.linux-x86_64-cuda.cuda.txt)
-- **Metal:** [n/a](../MANUAL.md#support-matrix): Metal weight projections are available with RUNNER_INKLING2_METAL=1. This file has no released Metal validation mark.
+- **Metal:** [n/a](../MANUAL.md#support-matrix): Metal text inference is available with RUNNER_INKLING2_METAL=1. This file has no released Metal validation mark.
 - **LoRA training:** supported (runner 1.22.0, 2026-11-26).
 - **LoRA adapter serving:** supported (runner 1.22.0, 2026-11-26).
 
@@ -1588,7 +1588,7 @@ Text path only. The publisher's Inkling 2 Mini checkpoint bit for bit in llama.c
 - **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.22.0 on 2026-11-26.
 - **CPU:** ✅ v1.22.0 2026-11-26 on linux-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `45c2a9751c8cce53`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-ud-q8_k_xl.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.22.0 2026-11-26 on linux-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `45c2a9751c8cce53`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-ud-q8_k_xl.linux-x86_64-cuda.cuda.txt)
-- **Metal:** [n/a](../MANUAL.md#support-matrix): Metal weight projections are available with RUNNER_INKLING2_METAL=1. This file has no released Metal validation mark.
+- **Metal:** [n/a](../MANUAL.md#support-matrix): Metal text inference is available with RUNNER_INKLING2_METAL=1. This file has no released Metal validation mark.
 - **LoRA training:** supported (runner 1.22.0, 2026-11-26).
 - **LoRA adapter serving:** supported (runner 1.22.0, 2026-11-26).
 
@@ -2838,7 +2838,7 @@ Experimental: part 2 of this 4-part set was republished on 2026-12-08 with metad
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.24.0 on 2026-12-12.
 - **CPU:** ☐ not run
 - **CUDA:** ✅ v1.24.0 2026-12-12 on linux-x86_64-cuda at commit `8b99f400dec8`, output sha256 `d10ba25da7047454`, [pin](../tests/compatibility/tier-smoke/qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head.linux-x86_64-cuda.cuda.txt)
-- **Metal:** [n/a](../MANUAL.md#support-matrix): Metal weight projections are available with RUNNER_QWEN4_METAL=1. This file has no released Metal validation mark.
+- **Metal:** [n/a](../MANUAL.md#support-matrix): Metal text inference is available with RUNNER_QWEN4_METAL=1. This file has no released Metal validation mark.
 - **LoRA training:** no: hyper-connections (qwen4exp) (runner 1.24.0, 2026-12-12).
 - **LoRA adapter serving:** supported (runner 1.24.0, 2026-12-12).
 

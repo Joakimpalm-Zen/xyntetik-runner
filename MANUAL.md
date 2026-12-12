@@ -1553,6 +1553,8 @@ merely dense matvec/matmul support.
   geometry gates also apply. The fit report uses the unified-memory host
   estimate. `--cpu-moe` keeps routed expert products on the host. A device
   startup failure uses the CPU route.
+  [Metal validation](docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md)
+  records the files, context and comparison.
 - **Device PLE.** Portable `T3=1` CUDA builds on x86 with the supported BF16
   projection kernels can run Layer 1 PLE on the device during single-token
   decode. Runner stages the token and host Engram rows together. Prefill and
@@ -1725,7 +1727,8 @@ weight products to Metal, including routed expert projections and their
 scale factors. The attention core uses a Metal buffer for each application’s
 `f32` or `q8` ring. Convolution, routing, and LoRA terms use the host.
 Fit uses the Metal recommended working set and available unified memory,
-and reports when expert weights stay on the host. Speculative decoding and the shared
+and reports when expert weights stay on the host. [Metal validation](docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md)
+records the float32 and q8 comparisons. Speculative decoding and the shared
 prefix/named-context cache are unavailable. A rewind re-prefills. CUDA and CPU logits are not claimed byte-identical. The CPU fast
 route keeps scalar `ink2_swiglu`; the test-enabled resident step is checked byte for byte
 against non-resident CUDA execution. [Execution, the scoped real-file speed
