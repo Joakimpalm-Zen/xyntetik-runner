@@ -1729,8 +1729,10 @@ On macOS 15 or later, `--gpu auto` runs the fast route's weight
 products on Metal, including routed expert projections and their
 scale factors. The attention core uses a Metal buffer for each application’s
 `f32` or `q8` ring. Convolution, routing, and LoRA terms use the host.
-Fit uses the Metal recommended working set and available unified memory,
-and reports when expert weights stay on the host. [Metal validation](docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md)
+Fit uses the Metal recommended working set and available unified memory.
+It reports when expert weights stay on the host. If the device budget
+requires CPU fallback, the host fit determines the overall verdict.
+[Metal validation](docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md)
 records the float32 and q8 comparisons. The four published Inkling 2 Mini
 files in the roster passed the Metal chat smoke at context 1,024 with f32
 K/V. Speculative decoding and the shared

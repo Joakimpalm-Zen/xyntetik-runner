@@ -2301,6 +2301,9 @@ static void ink2_json_tail(fj *w, const ink2_json_host *h, const ink2_dev_terms 
     const bool sized = h->avail > 0;
     const char *host_code = !sized ? "unknown" : h->total <= h->avail ? "fits" : "does_not_fit";
     const bool dev = t || dev_code;
+    // A constrained Metal placement falls back to CPU in cuda_bind. Keep
+    // the device estimate as a diagnostic and report the host verdict.
+    const bool use_dev = dev && !(INK2_METAL && t && t->placed == 'C');
     const char *dev_kv = t ? nodev_msg_or_kv : NULL;
     fj_obj(w, "detail");
     fj_obj(w, "inkling2_loop");
@@ -2381,10 +2384,10 @@ static void ink2_json_tail(fj *w, const ink2_json_host *h, const ink2_dev_terms 
     fj_end(w);
 
     fj_obj(w, "verdict");
-    fj_str(w, "code", dev ? (t ? dev_code : "unknown") : host_code);
-    fj_str(w, "plan", dev ? "device" : "host");
-    fj_str(w, "kv_format", dev ? dev_kv : kv_kind_code(h->kind));
-    fj_i64_or_null(w, "spare_bytes", !dev && sized, fj_spare(h->avail, h->total));
+    fj_str(w, "code", use_dev ? (t ? dev_code : "unknown") : host_code);
+    fj_str(w, "plan", use_dev ? "device" : "host");
+    fj_str(w, "kv_format", use_dev ? dev_kv : kv_kind_code(h->kind));
+    fj_i64_or_null(w, "spare_bytes", !use_dev && sized, fj_spare(h->avail, h->total));
     fj_end(w);
 
     fj_arr(w, "notes");
@@ -2494,7 +2497,7 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     if (t.placed == 'C' && !t.total_b) {
         TXT("  device        the CPU: %s\n", dwhy);
         if (w) ink2_json_tail(w, &jh, NULL, NULL, "runs_on_cpu", dwhy);
-        return 0;
+        return INK2_METAL && avail && total > avail ? 1 : 0;
     }
     const size_t rest = t.reserved + t.small + t.slots + t.kept + t.prompt_b;
     char tl[200] = "";
@@ -2596,7 +2599,8 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     TXT("  dev verdict   %s%s\n", dv, dvx);
     if (w) ink2_json_tail(w, &jh, &t, !strcmp(dv, "FITS") ? "fits" : strcmp(dv, "DOES NOT FIT") ? "fits_with_kv" : "does_not_fit",
                           NULL, dv_kind == INK2_KV_Q8 ? "q8" : dv_kind == INK2_KV_RT ? "f32_round_trip" : "f32");
-    return (avail && total > avail) || t.placed == 'C' || (t.placed == 'M' && !mp->cpu_moe) ? 1 : 0;
+    return (avail && total > avail) || (!INK2_METAL && t.placed == 'C') ||
+           (t.placed == 'M' && !mp->cpu_moe) ? 1 : 0;
 }
 #undef TXT
 
