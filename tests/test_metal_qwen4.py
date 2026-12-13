@@ -46,8 +46,27 @@ def test_metal_qwen4_attention_failure_aborts_score(runner_bin, sparse, stage):
     rc, out, err = run(runner_bin, sparse, *args, RUNNER_QWEN4_METAL=1,
                        RUNNER_TEST_METAL_QWEN4_ATTN_FAILURE=stage)
     assert "Metal attention and" in err, err
-    assert rc != 0 and not out, (rc, out, err)
+    assert rc != 0 and json.loads(out)["logprobs"] == [], (rc, out, err)
     assert f"Qwen4 Metal attention failed at {stage}" in err, err
+
+
+def test_metal_qwen4_fit_charges_private_workspace_for_each_slot(runner_bin, sparse):
+    args = ("--info", "fit", "--format", "json", "-c", "128", "-b", "8", "-t", "2")
+    env = dict(RUNNER_QWEN4_METAL=1, RUNNER_DEBUG_VRAM=1)
+    rc, out, err = run(runner_bin, sparse, *args, "--gpu", "off", **env)
+    assert rc == 0, err
+    assert "qwen4_metal_workspace_bytes" not in json.loads(out)["estimate"]
+    rc, out, err = run(runner_bin, sparse, *args, "--gpu", "auto", **env)
+    assert rc == 0, err
+    single = json.loads(out)["estimate"]["qwen4_metal_workspace_bytes"]
+    # The score tile alone needs 8 rows x 128 keys x 4 query heads x f32.
+    assert single >= 8 * 128 * 4 * 4
+    rc, out, err = run(runner_bin, sparse, *args, "--gpu", "auto", "--parallel", "3", **env)
+    assert rc == 0, err
+    assert json.loads(out)["estimate"]["qwen4_metal_workspace_bytes"] == 3 * single
+    rc, _, err = run(runner_bin, sparse, "--score", "-p", TEXT[:46],
+                     "-c", "128", "-b", "8", "-t", "2", **env)
+    assert rc == 0 and f"Qwen4 Metal workspace: {single} bytes per slot" in err, err
 
 
 def test_metal_qwen4_server_reports_its_expert_route(runner_bin, sparse, tmp_path):

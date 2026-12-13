@@ -6629,6 +6629,9 @@ void gpu_ink2_free(gpu_ink2 *h) {
     pthread_mutex_destroy(&h->lock);
     [h->q release];
     [h->lib release];
+    if (getenv("RUNNER_TEST_METAL_HELD_AFTER_FREE"))
+        fprintf(stderr, "test: hybrid Metal device %s holds %llu bytes after release\n",
+                h->dev.name.UTF8String, (unsigned long long)h->dev.currentAllocatedSize);
     [h->dev release];
     free(h);
     }
@@ -6704,6 +6707,75 @@ bool gpu_ink2_lin(gpu_ink2 *h, int i, int type, size_t row_bytes, int64_t row0, 
     return metal_product(h, t->rows, t->off + (size_t)row0 * row_bytes, type, x, n_in, y, n_out,
                          n_in, n_out, T, NULL, scale);
 }
+static bool metal_ink2_attn_buffer(gpu_ink2 *h, id<MTLBuffer> *dst, size_t bytes) {
+    if ((*dst).length >= bytes) return true;
+    id<MTLBuffer> buf = [h->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!buf) return false;
+    [*dst release];
+    *dst = buf;
+    return true;
+}
+
+// Shared by the dry fit and the load. The mapped weights and the host-visible
+// KV and DeltaNet state are already billed by the host. These four buffers
+// are private to each Metal sequence.
+#define QWEN4_METAL_SCORE_TILE_BYTES ((size_t)16 << 20)
+typedef struct { size_t x, y, scores, rows; } qwen4_scratch;
+
+gpu_qwen4_scratch_shape gpu_qwen4_metal_scratch_shape(const model_t *m, const gguf_file *g) {
+    gpu_qwen4_scratch_shape s = {
+        .project_x = 16 * sizeof(float) * (size_t)m->n_embd,
+        .project_y = 16 * sizeof(float) * (size_t)m->n_vocab,
+        .heads = m->n_head,
+    };
+    for (uint64_t i = 0; i < g->n_tensors; i++) {
+        const gguf_tensor *t = &g->tensors[i];
+        if (t->n_dims < 2 || t->ne[0] > INT_MAX || t->ne[1] > INT_MAX) continue;
+        size_t in = sizeof(float) * (size_t)t->ne[0], out = sizeof(float) * (size_t)t->ne[1];
+        if (s.project_x < in) s.project_x = in;
+        if (s.project_y < out) s.project_y = out;
+    }
+    for (int l = 0; l < m->n_layer + m->mtp_ready; l++) {
+        const layer_t *ly = &m->layers[l];
+        if (ly->skip_mixer) continue;
+        if (ly->recurrent) {
+            s.dn_x = sizeof(float) * ((size_t)2 * m->ssm.state * m->ssm.groups +
+                                     m->ssm.inner + 2 * (size_t)m->ssm.v_heads);
+            s.dn_y = sizeof(float) * (size_t)m->ssm.inner;
+        } else if (!ly->attn_sinks && !model_kv_v_shared(m)) {
+            size_t row = sizeof(float) * (size_t)model_q_dim(m, l);
+            if (s.query_row < row) s.query_row = row;
+        }
+    }
+    return s;
+}
+
+static qwen4_scratch qwen4_metal_scratch(gpu_qwen4_scratch_shape s, int ctx, int batch) {
+    qwen4_scratch r = { .x = s.project_x, .y = s.project_y };
+    size_t x = s.dn_x * (size_t)batch, y = s.dn_y * (size_t)batch;
+    if (r.x < x) r.x = x;
+    if (r.y < y) r.y = y;
+    if (!s.query_row) return r;
+    size_t q = s.query_row * (size_t)batch;
+    if (r.x < q) r.x = q;
+    if (r.y < q) r.y = q;
+    size_t score_row = sizeof(float) * s.heads * (size_t)ctx;
+    r.scores = score_row * (size_t)batch;
+    if (r.scores > QWEN4_METAL_SCORE_TILE_BYTES)
+        r.scores = score_row > QWEN4_METAL_SCORE_TILE_BYTES ? score_row : QWEN4_METAL_SCORE_TILE_BYTES;
+    // The row map stores one index per scored key plus one count per query.
+    r.rows = r.scores / s.heads + sizeof(uint32_t) * (size_t)batch;
+    return r;
+}
+
+static size_t qwen4_metal_scratch_bytes(qwen4_scratch r) {
+    return r.x + r.y + r.scores + r.rows;
+}
+
+size_t gpu_qwen4_metal_scratch_bytes(gpu_qwen4_scratch_shape shape, int ctx, int batch) {
+    return qwen4_metal_scratch_bytes(qwen4_metal_scratch(shape, ctx, batch));
+}
+
 bool gpu_qwen4_metal_requested(const model_t *m) {
     if (!m->hyper_conn || !m->ad || m->ad->id != ARCH_QWEN4EXP) return false;
     // Remove this switch when the hybrid route is admitted by default.
@@ -6721,10 +6793,6 @@ static void qwen4_metal_bind_recurrence(model_t *m, gpu_ink2 *h) {
     if (!h->qwen_dn || h->qwen_dn.threadExecutionWidth != 32) return;
     const size_t page = (size_t)vm_page_size, bytes = sizeof(float) * m->ssm_state_floats;
     const size_t rounded = (bytes + page - 1) / page * page;
-    const size_t inputs = (size_t)2 * m->ssm.state * m->ssm.groups + m->ssm.inner + 2 * m->ssm.v_heads;
-    if (!gpu_ink2_reserve(h, sizeof(float) * (size_t)m->n_batch * inputs,
-                         sizeof(float) * (size_t)m->n_batch * m->ssm.inner))
-        return;
     void *state = NULL;
     if (posix_memalign(&state, page, rounded) != 0) return; // portability: ok (Darwin-only Metal source)
     h->qwen_state = [h->dev newBufferWithBytesNoCopy:state length:rounded
@@ -6738,6 +6806,11 @@ static void qwen4_metal_bind_recurrence(model_t *m, gpu_ink2 *h) {
 bool gpu_qwen4_metal_bind(model_t *m) {
     @autoreleasepool {
     if (metal_init_injected("device")) return false;
+    gpu_qwen4_scratch_shape shape = gpu_qwen4_metal_scratch_shape(m, &m->gf);
+    const qwen4_scratch scratch = qwen4_metal_scratch(shape, m->n_ctx, m->n_batch);
+    const size_t workspace = qwen4_metal_scratch_bytes(scratch);
+    const uint64_t ram = plat_ram_available_bytes();
+    if (ram && workspace > ram) return false;
     gpu_ink2 *h = gpu_ink2_bind();
     if (!h) return false;
     h->wraps = calloc(1, sizeof(*h->wraps));
@@ -6748,8 +6821,9 @@ bool gpu_qwen4_metal_bind(model_t *m) {
     uint64_t off;
     if (!gpu_ink2_runs(h, m->output->type) ||
         !metal_wbuf_for(h->wraps, (uint64_t)(uintptr_t)m->output->data, m->output->nbytes, &off) ||
-        !gpu_ink2_reserve(h, 16 * sizeof(float) * (size_t)m->n_embd,
-                         16 * sizeof(float) * (size_t)m->n_vocab)) {
+        !gpu_ink2_reserve(h, scratch.x, scratch.y) ||
+        !metal_ink2_attn_buffer(h, &h->attn_scores, scratch.scores) ||
+        !metal_ink2_attn_buffer(h, &h->qwen_rows, scratch.rows)) {
         gpu_ink2_free(h);
         return false;
     }
@@ -6774,6 +6848,8 @@ bool gpu_qwen4_metal_bind(model_t *m) {
     }
     qwen4_metal_bind_recurrence(m, h);
     m->metal_products = h;
+    if (getenv("RUNNER_DEBUG_VRAM"))
+        fprintf(stderr, "Qwen4 Metal workspace: %zu bytes per slot\n", workspace);
     fprintf(stderr, "gpu: Qwen4 Metal projections active; %s attention and %s DeltaNet recurrence\n",
             h->qwen_k ? "Metal" : "host", h->qwen_state ? "Metal" : "host");
     return true;
@@ -7139,15 +7215,6 @@ bool gpu_ink2_reserve_block(gpu_ink2 *h, int T, int H, int C, int R, int nhdr, i
     return false;
 }
 size_t gpu_ink2_block_bytes(gpu_ink2 *h) { (void)h; return 0; }
-static bool metal_ink2_attn_buffer(gpu_ink2 *h, id<MTLBuffer> *dst, size_t bytes) {
-    if ((*dst).length >= bytes) return true;
-    id<MTLBuffer> buf = [h->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-    if (!buf) return false;
-    [*dst release];
-    *dst = buf;
-    return true;
-}
-
 bool gpu_ink2_reserve_attn(gpu_ink2 *h, int T, int Q, int nh, int ext, int nk_max) {
     @autoreleasepool {
     if (!gpu_ink2_attn_ok(h) || T <= 0 || Q <= 0 || nh <= 0 || ext <= 0 || nk_max <= 0) return false;
@@ -7201,7 +7268,7 @@ int gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride, 
     const size_t map_bytes = sizeof(uint32_t) * (size_t)stride;
     const size_t score_bytes = sizeof(float) * (size_t)heads * max_keys;
     const size_t row_bytes = sizeof(float) * (size_t)width;
-    size_t cols = ((size_t)16 << 20) / score_bytes;
+    size_t cols = QWEN4_METAL_SCORE_TILE_BYTES / score_bytes;
     if (cols == 0) cols = 1;
     if (cols > (size_t)n) cols = (size_t)n;
     const qwen4_metal_attn_args args = { dim, heads, kv_heads, stride, model_kv_kind_k(m), model_kv_kind_v(m),
@@ -7210,9 +7277,8 @@ int gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride, 
     const char *fault = getenv("RUNNER_TEST_METAL_QWEN4_ATTN_FAILURE");
     if (!fault) fault = "";
     if (!strcmp(fault, "workspace") ||
-        !metal_product_reserve(h, row_bytes * cols, row_bytes * cols) ||
-        !metal_ink2_attn_buffer(h, &h->attn_scores, score_bytes * cols) ||
-        !metal_ink2_attn_buffer(h, &h->qwen_rows, map_bytes * cols))
+        h->x.length < row_bytes * cols || h->y.length < row_bytes * cols ||
+        h->attn_scores.length < score_bytes * cols || h->qwen_rows.length < map_bytes * cols)
         return qwen4_metal_attn_error(layer, "workspace");
     for (int b0 = 0; b0 < n;) {
         const int rows = (size_t)(n - b0) < cols ? n - b0 : (int)cols;

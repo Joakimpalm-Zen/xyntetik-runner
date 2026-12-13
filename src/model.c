@@ -1041,6 +1041,9 @@ typedef struct { uint64_t *kv_dim; bool *is_qsa; uint64_t n_head, head_dim_max, 
                  unsigned kv_formats; uint64_t routed; int n_expert, n_expert_used;
                  int ctx_cap, n_ctx_train, qsa_budget, qsa_ratio, qsa_heads, qsa_dim, qsa_slots;
                  bool qsa, qsa_all_attn;
+#ifdef RUNNER_GPU_METAL
+                 gpu_qwen4_scratch_shape metal_scratch;
+#endif
                  bool moe_host_default, inference_gated, geometry_unchecked, device_admits; char head_why[200]; } fit_geom;
 
 static bool qwen4_dev_switch_on(void) {
@@ -1193,6 +1196,9 @@ static bool fit_geometry(gguf_file *g, bool mtp, const char *mtp_path, bool mtp_
     o->device_admits = (pm.qsa || pm.qwen4_text_export) && model_device_admits(&pm);   // read only for these
     o->head_why[0] = 0;
     model_gpu_odd_head_why(&pm, o->head_why, sizeof o->head_why);
+#ifdef RUNNER_GPU_METAL
+    if (gpu_qwen4_metal_requested(&pm)) o->metal_scratch = gpu_qwen4_metal_scratch_shape(&pm, g);
+#endif
     model_free_weights(&pm);
     return true;
 }
@@ -1326,6 +1332,10 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, int n_batch_want,
     out->n_batch = n_batch_want > 0 ? n_batch_want
                  : model_batch_default(gpu_mode, plat_ram_bytes());
     if (out->n_batch > out->n_ctx) out->n_batch = out->n_ctx;
+#ifdef RUNNER_GPU_METAL
+    if (gpu_mode == GPU_AUTO)
+        out->qwen4_metal_workspace = gpu_qwen4_metal_scratch_bytes(geo.metal_scratch, out->n_ctx, out->n_batch);
+#endif
     if (geo.qsa) {
         qsa_kv_plan qp = model_qsa_kv_plan((uint64_t)geo.qsa_slots, (uint64_t)out->n_ctx,
                                            (uint64_t)out->n_batch, 0,
@@ -2783,7 +2793,8 @@ model_fit_decision model_fit_decide(const model_fit *f, bool device) {
     for (int k = first; k <= FIT_KV_FP4; k++) {
         if (device ? f->gpu_layers[k] < 0 : k != FIT_KV_F16 && !kv[k]) continue;
         if (device && f->mtp && f->gpu_layers[k] > 0 && f->gpu_layers[k] < f->n_layer) continue;
-        uint64_t need = device ? f->host_need[k] : f->hot + (kv[k] + f->qsa_index_bytes) * slots + f->cpu_mv_bytes;
+        uint64_t need = device ? f->host_need[k] :
+            f->hot + (kv[k] + f->qsa_index_bytes + f->qwen4_metal_workspace) * slots + f->cpu_mv_bytes;
         if (need <= d.budget_bytes) {
             d.code = k == FIT_KV_F16 ? FIT_FITS : FIT_FITS_WITH_KV;
             d.kv_format = k;

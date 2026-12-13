@@ -800,6 +800,11 @@ typedef struct gpu_ink2 gpu_ink2;
 unsigned long gpu_metal_product_dispatches(void);
 unsigned long gpu_metal_qwen4_attn_dispatches(void);
 unsigned long gpu_metal_qwen4_dn_dispatches(void);
+typedef struct {
+    size_t project_x, project_y, dn_x, dn_y, query_row, heads;
+} gpu_qwen4_scratch_shape;
+gpu_qwen4_scratch_shape gpu_qwen4_metal_scratch_shape(const model_t *m, const gguf_file *g);
+size_t     gpu_qwen4_metal_scratch_bytes(gpu_qwen4_scratch_shape shape, int ctx, int batch);
 bool       gpu_qwen4_metal_requested(const model_t *m);
 bool       gpu_qwen4_metal_bind(model_t *m);
 bool       gpu_qwen4_metal_dn_ready(const model_t *m);

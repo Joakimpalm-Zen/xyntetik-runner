@@ -1550,9 +1550,10 @@ merely dense matvec/matmul support.
   split trunks and companion heads. The host computes sparse selection, PLE
   lookup, convolution and normalization, and manages KV, recurrent state,
   and MTP verification through shared memory. The CPU route's context and
-  geometry gates also apply. The fit report uses the unified-memory host
-  estimate. `--cpu-moe` keeps routed expert products on the host. A device
-  startup failure uses the CPU route.
+  geometry gates also apply. The fit report charges Metal's private
+  workspace for each slot in the unified-memory host estimate. `--cpu-moe`
+  keeps routed expert products on the host. A device startup failure uses
+  the CPU route. A Metal attention execution failure stops the request.
   [Metal validation](docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md)
   records the files, context and comparison. All four Qwen4-35B-A3B entries
   in the [model roster](docs/model-support.md#qwen4-35b-a3b-ud-iq2_s) passed the
