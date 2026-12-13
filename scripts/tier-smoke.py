@@ -98,8 +98,10 @@ from file_digest import sha256_file  # noqa: E402
 BANNER_RE = re.compile(r"^gpu: (Metal|CUDA) backend on .*$", re.M)
 # Inkling has its own loader. This is its successful bind, not the note
 # that an unrequested or refused opt-in stayed on the CPU.
-INKLING_CUDA_BANNER_RE = re.compile(
-    r"^inkling2_loop: the weights on CUDA \([^\r\n]+\): [1-9][0-9]* tensors, .*$", re.M)
+INKLING_BANNER_RE = re.compile(
+    r"^inkling2_loop: the weights on (Metal|CUDA) \([^\r\n]+\): [1-9][0-9]* tensors, .*$", re.M)
+QWEN4_METAL_BANNER_RE = re.compile(
+    r"^gpu: Qwen4 (Metal) projections active; Metal attention and Metal DeltaNet recurrence$", re.M)
 THREADS_RE = re.compile(r"^loaded .*\| (\d+) threads\b", re.M)
 
 
@@ -669,9 +671,14 @@ def smoke_one(row, backend, dc, model_paths, runner, caps, manifest, pins_dir,
     # the backend's own statement that it took the model; a fallback line
     # means it did not, whatever printed before it
     m = BANNER_RE.search(server_log)
-    if (not m and backend == "cuda" and row.get("architecture") == "inkling2_loop"
-            and backend_env.get("RUNNER_INKLING2_CUDA") == "1"):
-        m = INKLING_CUDA_BANNER_RE.search(server_log)
+    if backend != "cpu" and row.get("architecture") == "inkling2_loop":
+        switch = f"RUNNER_INKLING2_{backend.upper()}"
+        m = INKLING_BANNER_RE.search(server_log) if backend_env.get(switch) == "1" else None
+    if (backend == "metal" and row.get("architecture") == "qwen4exp"
+            and backend_env.get("RUNNER_QWEN4_METAL") == "1"):
+        m = QWEN4_METAL_BANNER_RE.search(server_log)
+    if m and backend != "cpu" and m[1].lower() != backend:
+        m = None
     banner = m.group(0) if m and "using CPU" not in server_log else None
     t = THREADS_RE.search(server_log)
 

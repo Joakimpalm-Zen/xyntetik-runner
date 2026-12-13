@@ -5610,6 +5610,9 @@
       "backend_env": {
         "cuda": {
           "RUNNER_INKLING2_CUDA": "1"
+        },
+        "metal": {
+          "RUNNER_INKLING2_METAL": "1"
         }
       }
     },
@@ -5696,6 +5699,9 @@
       "backend_env": {
         "cuda": {
           "RUNNER_INKLING2_CUDA": "1"
+        },
+        "metal": {
+          "RUNNER_INKLING2_METAL": "1"
         }
       }
     },
@@ -6034,6 +6040,9 @@
       "backend_env": {
         "cuda": {
           "RUNNER_INKLING2_CUDA": "1"
+        },
+        "metal": {
+          "RUNNER_INKLING2_METAL": "1"
         }
       }
     },
@@ -6122,6 +6131,9 @@
       "backend_env": {
         "cuda": {
           "RUNNER_INKLING2_CUDA": "1"
+        },
+        "metal": {
+          "RUNNER_INKLING2_METAL": "1"
         }
       }
     },
@@ -6221,6 +6233,11 @@
             "provenance": "release binary"
           }
         }
+      },
+      "backend_env": {
+        "metal": {
+          "RUNNER_QWEN4_METAL": "1"
+        }
       }
     },
     "qwen4-35b-a3b-gsq-rco-q2_k_xl": {
@@ -6318,6 +6335,11 @@
             },
             "provenance": "release binary"
           }
+        }
+      },
+      "backend_env": {
+        "metal": {
+          "RUNNER_QWEN4_METAL": "1"
         }
       }
     },
@@ -6417,6 +6439,11 @@
             "provenance": "release binary"
           }
         }
+      },
+      "backend_env": {
+        "metal": {
+          "RUNNER_QWEN4_METAL": "1"
+        }
       }
     },
     "qwen4-35b-a3b-ud-q8_k_xl": {
@@ -6514,6 +6541,11 @@
             },
             "provenance": "release binary"
           }
+        }
+      },
+      "backend_env": {
+        "metal": {
+          "RUNNER_QWEN4_METAL": "1"
         }
       }
     }

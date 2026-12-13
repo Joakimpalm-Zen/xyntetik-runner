@@ -221,6 +221,40 @@ def test_cuda_environment_is_not_applied_to_the_cpu_backend(world):
     assert smoke(world, "--backend", "cpu", "--record", env=env).returncode == 0
 
 
+def set_metal_opt_in(world, architecture, switch):
+    roster = mt.load(world["roster"])
+    roster["rows"][0]["architecture"] = architecture
+    mt.save(roster, world["roster"])
+    manifest = json.loads(world["manifest"].read_text())
+    manifest["rows"]["toy-q8_0"] = {"backend_env": {"metal": {switch: "1"}}}
+    world["manifest"].write_text(json.dumps(manifest))
+
+
+def test_inkling_metal_records_the_opted_in_bind(world):
+    set_metal_opt_in(world, "inkling2_loop", "RUNNER_INKLING2_METAL")
+    env = {"FAKE_RUNNER_INKLING2": "1", "RUNNER_INKLING2_CUDA": None,
+           "RUNNER_INKLING2_METAL": None}
+    assert smoke(world, "--backend", "metal", "--pin", env=env).returncode == 0
+    run = smoke(world, "--backend", "metal", "--record", env=env)
+    assert run.returncode == 0, run.stdout
+    assert result(world)["banner"].startswith("inkling2_loop: the weights on Metal (")
+
+
+@pytest.mark.parametrize("recurrence,offloaded", [("Metal", True), ("host", False),
+                                                  (None, False)])
+def test_qwen4_metal_requires_projections_attention_and_recurrence(world, recurrence, offloaded):
+    set_metal_opt_in(world, "qwen4exp", "RUNNER_QWEN4_METAL")
+    env = {"FAKE_RUNNER_QWEN4": recurrence, "RUNNER_QWEN4_METAL": None}
+    assert smoke(world, "--backend", "metal", "--pin", env=env).returncode == 0
+    run = smoke(world, "--backend", "metal", "--record", env=env)
+    if offloaded:
+        assert run.returncode == 0, run.stdout
+        assert result(world)["banner"].endswith("Metal attention and Metal DeltaNet recurrence")
+    else:
+        assert run.returncode != 0 and "banner" in run.stdout, run.stdout
+        assert mt.load(world["roster"])["rows"][0]["backends"]["metal"] is None
+
+
 def test_record_writes_the_cell_and_the_lora_answer(world):
     assert smoke(world, "--backend", "metal", "--pin").returncode == 0
     r = smoke(world, "--backend", "metal", "--record")
