@@ -476,6 +476,11 @@ _EXE = re.compile(r"\.exe\b")
 # a make-echoed test command: env assignments, then a ./test-* program
 _COMMAND = re.compile(r"^(?:[A-Z_][A-Z0-9_]*=\S*\s+)*\./\S*test-[\w.-]+")
 _CHECK_GENERATED = re.compile(r"^\S*python[\d.]*(?:\.exe)?\s+scripts[/\\]check-generated\.py$")
+# These non-Metal recipes echo a status without running a test executable.
+_HYBRID_METAL_SKIPS = {
+    "qwen4 metal: SKIP (Metal-only backend)": "test-metal-qwen4",
+    "inkling2 metal: SKIP (Metal-only backend)": "test-inkling2-metal",
+}
 
 
 def c_norm(text):
@@ -502,7 +507,8 @@ def c_skips(log_text):
             command = c_norm(line)
             continue
         if _SKIP.search(line) and not _NOT_A_SKIP.search(line) and not _PYTEST_LINE.search(line):
-            out.append((command, c_norm(line)))
+            skip = c_norm(line)
+            out.append((_HYBRID_METAL_SKIPS.get(skip, command), skip))
     return out
 
 

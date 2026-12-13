@@ -479,6 +479,8 @@ c | linux:cuda, win32:cuda | ./test-attn-bw | metal fp4 KV smoke skipped: macOS-
 c | linux:cuda, win32:cuda | ./test-attn-bw | metal q8 KV smoke skipped: macOS-only backend | platform: the Metal suites are macOS's
 c | linux:cuda, win32:cuda | ./test-attn-bw | test-metal-qwen35 skipped: macOS-only backend | platform: the Metal suites are macOS's
 c | linux:cuda, win32:cuda | ./test-attn-bw | test-metal-qwen35moe skipped: macOS-only backend | platform: the Metal suites are macOS's
+c | linux:cuda, win32:cuda | test-metal-qwen4 | qwen4 metal: SKIP (Metal-only backend) | platform: the Qwen4 Metal suite runs on macOS
+c | linux:cuda, win32:cuda | test-inkling2-metal | inkling2 metal: SKIP (Metal-only backend) | platform: the Inkling 2 Metal suite runs on macOS
 c | linux:cuda, win32:cuda | ./test-attn-bw | test-metal-mamba2 skipped: macOS-only backend | platform: the Metal suites are macOS's
 c | linux:cuda, win32:cuda | ./test-attn-bw | test-metal-lfm2: skipped (not a Metal build) | platform: the Metal suites are macOS's
 c | linux:cuda, win32:cuda | ./test-attn-bw | test-metal-olmo2: skipped (not a Metal build) | platform: the Metal suites are macOS's
