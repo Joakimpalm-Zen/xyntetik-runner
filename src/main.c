@@ -2283,7 +2283,7 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
                    kv_fp4_all = f.kv_fp4 * slots + qsa_all;
     const char *fewer = f.n_seq > 1 ? ", fewer --parallel slots" : "";
     const uint64_t host_fixed = f.hot + f.cpu_mv_bytes +
-        (f.qsa_index_bytes + f.qwen4_metal_workspace) * f.n_seq;
+        f.qwen4_metal_workspace * f.n_seq;
     model_fit_decision decision = model_fit_decide(&f, f.gpu);
     printf("  verdict       %s", model_fit_verdict_text(decision));
     if (decision.code == FIT_MTP_PARTIAL_SPLIT) {

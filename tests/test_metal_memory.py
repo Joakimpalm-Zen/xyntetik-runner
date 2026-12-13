@@ -219,10 +219,13 @@ def test_hybrid_metal_returns_its_memory_across_unload(runner_bin, tmp_path, fam
     pattern = r"test: hybrid Metal device (.+) holds (\d+) bytes after release"
     body = json.dumps({"model": "a", "prompt": "hello world one two three four five six",
                        "max_tokens": 4, "temperature": 0}).encode()
+    # On a physical Apple GPU the driver settled after three hybrid loads,
+    # retaining one extra 256 KiB block across both healthy and failed runs.
+    warmup, measured = 3, 8
     held = []
     with RunnerServer(runner_bin, f"a={model},b={model}", ctx=512, env=env,
                       extra_args=["--gpu", "auto", "-b", "8", "-t", "2"], log_path=str(log)) as srv:
-        for _ in range(8):
+        for _ in range(warmup + measured):
             req = urllib.request.Request(srv.base_url + "/v1/completions", data=body,
                                          headers={"Content-Type": "application/json"})
             if fault:
@@ -247,4 +250,4 @@ def test_hybrid_metal_returns_its_memory_across_unload(runner_bin, tmp_path, fam
     if dev.startswith("Apple Paravirtual device"):
         print(f"note: the paravirtual driver retains released pipelines, device bytes after unload {held}")
     else:
-        assert max(held) - held[0] < HELD_GROWTH, held
+        assert max(held[warmup:]) - held[warmup] < HELD_GROWTH, held

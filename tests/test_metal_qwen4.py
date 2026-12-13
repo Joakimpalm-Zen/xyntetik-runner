@@ -55,10 +55,14 @@ def test_metal_qwen4_fit_charges_private_workspace_for_each_slot(runner_bin, spa
     env = dict(RUNNER_QWEN4_METAL=1, RUNNER_DEBUG_VRAM=1)
     rc, out, err = run(runner_bin, sparse, *args, "--gpu", "off", **env)
     assert rc == 0, err
-    assert "qwen4_metal_workspace_bytes" not in json.loads(out)["estimate"]
+    cpu = json.loads(out)
+    assert "qwen4_metal_workspace_bytes" not in cpu["estimate"]
     rc, out, err = run(runner_bin, sparse, *args, "--gpu", "auto", **env)
     assert rc == 0, err
-    single = json.loads(out)["estimate"]["qwen4_metal_workspace_bytes"]
+    metal = json.loads(out)
+    single = metal["estimate"]["qwen4_metal_workspace_bytes"]
+    assert (metal["plans"]["host"]["required_host_bytes"] -
+            cpu["plans"]["host"]["required_host_bytes"]) == single
     # The score tile alone needs 8 rows x 128 keys x 4 query heads x f32.
     assert single >= 8 * 128 * 4 * 4
     rc, out, err = run(runner_bin, sparse, *args, "--gpu", "auto", "--parallel", "3", **env)
