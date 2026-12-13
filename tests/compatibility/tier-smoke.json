@@ -6602,6 +6602,46 @@
             },
             "provenance": "release binary"
           }
+        },
+        "macos-arm64-metal/metal": {
+          "path": "tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.macos-arm64-metal.metal.txt",
+          "sha256": "89e097d2a9cb27e938357eb2ceea5507d624adea07da4143d4321b0c15979207",
+          "bytes": 240,
+          "finish_reason": "length",
+          "completion_tokens": 48,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 48,
+            "ctx": 512,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false
+            },
+            "backend_env": {
+              "RUNNER_QWEN4_METAL": "1"
+            }
+          },
+          "pinned": {
+            "date": "2026-12-13",
+            "runner_version": "1.25.0",
+            "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+            "build": {
+              "binary_sha256": "c8c5fef8f55a67a99b5e98c6eebc00e9efc820652462614ac71ff71a0e745a44",
+              "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+              "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+              "dirty": false,
+              "os": "macos",
+              "arch": "arm64",
+              "math": "libc",
+              "flags": "make STRICT=1 runner (Metal, Apple Clang)",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
+          }
         }
       },
       "backend_env": {
