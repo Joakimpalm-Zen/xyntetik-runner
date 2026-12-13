@@ -35,7 +35,14 @@ mixer LoRA adapters.
 
 ### Gates
 
-- The macOS Metal and Linux CUDA release gates are pending on this candidate.
+- macOS Metal on Apple M1 passed the full release gate with zero unlisted
+  skips, including conformance, the Gemma compatibility matrix, the Metal
+  soak, all five real-file tolerance cases, and the canonical T3 Metal
+  suite. [macOS gate record](docs/device-runs-2026-12-13/macos-arm64-metal/macos-gates.md)
+- Linux CUDA on the NVIDIA GeForce RTX 5060 Ti passed all 37 device-gate
+  steps, the release smoke and activation probe, and the root suite with zero
+  unlisted skips. Both Inkling memory-squeeze checks passed, and all 12 Linux
+  Tier 1 cells matched their pins. [Linux gate record](docs/device-runs-2026-12-13/linux-x86_64-cuda/release-1.25.1.md)
 
 ### Known limits
 
