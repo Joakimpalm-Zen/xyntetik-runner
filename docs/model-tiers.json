@@ -10789,7 +10789,7 @@
           "date": "2026-12-13",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+          "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
           "caps": {
             "version": "1.25.0",
             "os": "macos",
@@ -10802,9 +10802,9 @@
           "ran": "env RUNNER_INKLING2_METAL=1 runner -m Inkling-2-Mini-UD-Q8_K_XL.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-ud-q8_k_xl.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "c8c5fef8f55a67a99b5e98c6eebc00e9efc820652462614ac71ff71a0e745a44",
+            "binary_sha256": "cbe8a07340918d8163bb8bad283adb797bc3e31650467d15e0eb5185f4dd592e",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+            "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
@@ -10941,7 +10941,7 @@
           "date": "2026-12-13",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+          "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
           "caps": {
             "version": "1.25.0",
             "os": "macos",
@@ -10954,9 +10954,9 @@
           "ran": "env RUNNER_INKLING2_METAL=1 runner -m Inkling-2-Mini-UD-Q4_K_XL.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-ud-q4_k_xl.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "c8c5fef8f55a67a99b5e98c6eebc00e9efc820652462614ac71ff71a0e745a44",
+            "binary_sha256": "cbe8a07340918d8163bb8bad283adb797bc3e31650467d15e0eb5185f4dd592e",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+            "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
@@ -11125,7 +11125,7 @@
           "date": "2026-12-13",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+          "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
           "caps": {
             "version": "1.25.0",
             "os": "macos",
@@ -11138,9 +11138,9 @@
           "ran": "env RUNNER_INKLING2_METAL=1 runner -m Inkling-2-Mini-selective-q6_k-expnvfp4-mix.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "c8c5fef8f55a67a99b5e98c6eebc00e9efc820652462614ac71ff71a0e745a44",
+            "binary_sha256": "cbe8a07340918d8163bb8bad283adb797bc3e31650467d15e0eb5185f4dd592e",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+            "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
@@ -11315,7 +11315,7 @@
           "date": "2026-12-13",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+          "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
           "caps": {
             "version": "1.25.0",
             "os": "macos",
@@ -11328,9 +11328,9 @@
           "ran": "env RUNNER_INKLING2_METAL=1 runner -m Inkling-2-Mini-selective-q6_k-expiq3_xxs-mix.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "c8c5fef8f55a67a99b5e98c6eebc00e9efc820652462614ac71ff71a0e745a44",
+            "binary_sha256": "cbe8a07340918d8163bb8bad283adb797bc3e31650467d15e0eb5185f4dd592e",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+            "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
@@ -11830,7 +11830,7 @@
           "date": "2026-12-13",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+          "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
           "caps": {
             "version": "1.25.0",
             "os": "macos",
@@ -11843,9 +11843,9 @@
           "ran": "env RUNNER_QWEN4_METAL=1 runner -m Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-iq2_s.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "c8c5fef8f55a67a99b5e98c6eebc00e9efc820652462614ac71ff71a0e745a44",
+            "binary_sha256": "cbe8a07340918d8163bb8bad283adb797bc3e31650467d15e0eb5185f4dd592e",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+            "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
@@ -11920,13 +11920,14 @@
         "fp32_reference": "measured",
         "anchor": "Family: Qwen/Qwen4-35B-A3B@e45bb952 lossless BF16 GGUF against the publisher's float32 reference (Transformers 5.27.0): 9.3e-12 mean KLD on gold raw and 3.7e-12 on gold chat on CUDA; tokenizer 0/14,219, chat template 0/465. This file (40/40 CUDA, f16 KV): gold raw 0.1636 KLD (91.81% margin>=0.5 top-1), gold chat 0.1456 (92.87%), 32K depth 0.0642 (96.79%).",
         "context": 33215,
-        "limitations": "Outside the fidelity bar against Qwen's float32 reference (0.1636 raw / 0.1456 chat / 0.0642 depth against 0.05). Its 40.96 GB BF16 n-gram table stays in host RAM (32.6 GiB hot set at 33K f16, 38.8 GiB at 1M fp4), requiring 48-64 GB system RAM beside a 16 GB GPU. Text path only.",
+        "limitations": "Outside the fidelity bar against Qwen's float32 reference (0.1636 raw / 0.1456 chat / 0.0642 depth against 0.05). Its 40.96 GB BF16 n-gram table stays in host RAM (32.6 GiB hot set at 33K f16, 38.8 GiB at 1M fp4), requiring 48-64 GB system RAM beside a 16 GB GPU. Text path only. The Metal chat smoke used RUNNER_QWEN4_METAL=1 at 512 tokens on macOS ARM64. The published n-gram part must be accessible under the standard second-shard filename.",
         "evidence": [
           "MANUAL.md#support-matrix",
           "CHANGELOG.md",
-          "tests/compatibility/coverage.json"
+          "tests/compatibility/coverage.json",
+          "docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md"
         ],
-        "missing": "A Metal backend; fidelity within the 0.05 house bar."
+        "missing": "Fidelity within the 0.05 house bar."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -12016,22 +12017,48 @@
           }
         },
         "metal": {
-          "kind": "limit",
-          "reason": "qwen4exp's hyper-connections, n-gram PLE block and QSA have no Metal path; Metal refuses it and the file runs on the CPU.",
-          "matrix": "MANUAL.md#support-matrix"
+          "kind": "gate",
+          "runner_version": "1.25.0",
+          "date": "2026-12-13",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
+          "caps": {
+            "version": "1.25.0",
+            "os": "macos",
+            "arch": "arm64",
+            "cpu_cores": 18,
+            "gpu_backend": "metal",
+            "gpu_name": "Apple M5 Max"
+          },
+          "output_sha256": "75c49fb50a052cc6d2442ce156908c871b22a8dab8100e69072c1bb3e9f49e9b",
+          "ran": "env RUNNER_QWEN4_METAL=1 runner -m Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-gsq-rco-q2_k_xl.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "cbe8a07340918d8163bb8bad283adb797bc3e31650467d15e0eb5185f4dd592e",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "make STRICT=1 runner (Metal, Apple Clang)",
+            "release_asset": false,
+            "provenance": "local build"
+          }
         }
       },
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "hyper-connections (qwen4exp)"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
           "supported": true,
           "reason": null
         },
         "runner_version": "1.25.0",
-        "date": "2026-12-12"
+        "date": "2026-12-13"
       },
       "transitions": [
         {
@@ -12179,7 +12206,7 @@
           "date": "2026-12-13",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+          "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
           "caps": {
             "version": "1.25.0",
             "os": "macos",
@@ -12192,9 +12219,9 @@
           "ran": "env RUNNER_QWEN4_METAL=1 runner -m Qwen4-35B-A3B-Q2_K.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "c8c5fef8f55a67a99b5e98c6eebc00e9efc820652462614ac71ff71a0e745a44",
+            "binary_sha256": "cbe8a07340918d8163bb8bad283adb797bc3e31650467d15e0eb5185f4dd592e",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+            "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
@@ -12270,13 +12297,14 @@
         "fp32_reference": "measured",
         "anchor": "Family: Qwen/Qwen4-35B-A3B@e45bb952 lossless BF16 GGUF against the publisher's float32 reference (Transformers 5.27.0): 9.3e-12 mean KLD on gold raw (1,999 rows, 100% top-1) and 3.7e-12 on gold chat (1,881 rows, 100% top-1) on CUDA; 5.2e-11 / 6.6e-11 on 33K depth; tokenizer 0/14,219, chat template 0/465. This file (Runner 1.25.0, --gpu auto, f16 KV): gold raw 0.0212 KLD (98.99% margin>=0.5 top-1), gold chat 0.0128 (99.33%), 32K depth 0.0080 (99.76%).",
         "context": 33215,
-        "limitations": "Text path only; default context cap is 33,215 tokens. On a 16 GB CUDA card, auto-split offloads 15/40 layers to VRAM with remaining layers in host RAM.",
+        "limitations": "Text path only; default context cap is 33,215 tokens. On a 16 GB CUDA card, auto-split offloads 15/40 layers to VRAM with remaining layers in host RAM. The Metal chat smoke used RUNNER_QWEN4_METAL=1 at 512 tokens on macOS ARM64.",
         "evidence": [
           "MANUAL.md#support-matrix",
           "CHANGELOG.md",
-          "tests/compatibility/coverage.json"
+          "tests/compatibility/coverage.json",
+          "docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md"
         ],
-        "missing": "A Metal backend."
+        "missing": "Metal validation at the full context cap."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -12366,22 +12394,48 @@
           }
         },
         "metal": {
-          "kind": "limit",
-          "reason": "qwen4exp's hyper-connections, n-gram PLE block and QSA have no Metal path; Metal refuses it and the file runs on the CPU.",
-          "matrix": "MANUAL.md#support-matrix"
+          "kind": "gate",
+          "runner_version": "1.25.0",
+          "date": "2026-12-13",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
+          "caps": {
+            "version": "1.25.0",
+            "os": "macos",
+            "arch": "arm64",
+            "cpu_cores": 18,
+            "gpu_backend": "metal",
+            "gpu_name": "Apple M5 Max"
+          },
+          "output_sha256": "5b3c0a149e68d310c07b2616f83745013be87fcc0812486d985cd4413c63276d",
+          "ran": "env RUNNER_QWEN4_METAL=1 runner -m Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-q8_k_xl.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "cbe8a07340918d8163bb8bad283adb797bc3e31650467d15e0eb5185f4dd592e",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "make STRICT=1 runner (Metal, Apple Clang)",
+            "release_asset": false,
+            "provenance": "local build"
+          }
         }
       },
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "hyper-connections (qwen4exp)"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
           "supported": true,
           "reason": null
         },
         "runner_version": "1.25.0",
-        "date": "2026-12-12"
+        "date": "2026-12-13"
       },
       "transitions": [
         {

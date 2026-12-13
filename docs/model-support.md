@@ -702,15 +702,15 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Qwen4</b>, 1 model: CPU ✅ · CUDA ✅ · Metal 🟨 2 of 4 · Train 🟨 2 of 4</summary>
+<summary><b>Qwen4</b>, 1 model: CPU ✅ · CUDA ✅ · Metal ✅ · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Qwen4-35B-A3B</b></td></tr>
-<tr><td><a href="#qwen4-35b-a3b-gsq-rco-q2_k_xl"><code>Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td>no: hyper-connections (qwen4exp)</td></tr>
+<tr><td><a href="#qwen4-35b-a3b-gsq-rco-q2_k_xl"><code>Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-13</td><td nowrap>✅ 1.25.0<br>2026-12-13</td></tr>
 <tr><td><a href="#qwen4-35b-a3b-q2_k-bartowski"><code>Qwen4-35B-A3B-Q2_K.gguf</code></a></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-13</td><td nowrap>✅ 1.25.0<br>2026-12-13</td></tr>
 <tr><td><a href="#qwen4-35b-a3b-ud-iq2_s"><code>Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-13</td><td nowrap>✅ 1.25.0<br>2026-12-13</td></tr>
-<tr><td><a href="#qwen4-35b-a3b-ud-q8_k_xl"><code>Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td>no: hyper-connections (qwen4exp)</td></tr>
+<tr><td><a href="#qwen4-35b-a3b-ud-q8_k_xl"><code>Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-13</td><td nowrap>✅ 1.25.0<br>2026-12-13</td></tr>
 </tbody>
 </table>
 </details>
@@ -1536,7 +1536,7 @@ Text path only. Selective-precision GGUF of the publisher's Inkling 2 Mini check
 - **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.25.0 on 2026-12-12.
 - **CPU:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `334395d325053c42`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `334395d325053c42`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ✅ v1.25.0 2026-12-13 on macos-arm64-metal at commit `834b17acd59c`, output sha256 `334395d325053c42`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.macos-arm64-metal.metal.txt)
+- **Metal:** ✅ v1.25.0 2026-12-13 on macos-arm64-metal at commit `d8f6d2757234`, output sha256 `334395d325053c42`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.macos-arm64-metal.metal.txt)
 - **LoRA training:** supported (runner 1.25.0, 2026-12-13).
 - **LoRA adapter serving:** supported (runner 1.25.0, 2026-12-13).
 
@@ -1558,7 +1558,7 @@ Text path only. Selective-precision rewrite of the publisher's Inkling 2 Mini ch
 - **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.25.0 on 2026-12-12.
 - **CPU:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `fe50eaa7d85e32c5`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `fe50eaa7d85e32c5`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ✅ v1.25.0 2026-12-13 on macos-arm64-metal at commit `834b17acd59c`, output sha256 `fe50eaa7d85e32c5`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.macos-arm64-metal.metal.txt)
+- **Metal:** ✅ v1.25.0 2026-12-13 on macos-arm64-metal at commit `d8f6d2757234`, output sha256 `fe50eaa7d85e32c5`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.macos-arm64-metal.metal.txt)
 - **LoRA training:** supported (runner 1.25.0, 2026-12-13).
 - **LoRA adapter serving:** supported (runner 1.25.0, 2026-12-13).
 
@@ -1580,7 +1580,7 @@ Text path only. Inkling 2 Mini with the publisher's NVFP4 experts and Q8_0 elsew
 - **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.22.0 on 2026-11-26.
 - **CPU:** ✅ v1.22.0 2026-11-26 on linux-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `c713db472dde292f`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-ud-q4_k_xl.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.22.0 2026-11-26 on linux-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `c713db472dde292f`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-ud-q4_k_xl.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ✅ v1.25.0 2026-12-13 on macos-arm64-metal at commit `834b17acd59c`, output sha256 `c713db472dde292f`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-ud-q4_k_xl.macos-arm64-metal.metal.txt)
+- **Metal:** ✅ v1.25.0 2026-12-13 on macos-arm64-metal at commit `d8f6d2757234`, output sha256 `c713db472dde292f`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-ud-q4_k_xl.macos-arm64-metal.metal.txt)
 - **LoRA training:** supported (runner 1.25.0, 2026-12-13).
 - **LoRA adapter serving:** supported (runner 1.25.0, 2026-12-13).
 
@@ -1602,7 +1602,7 @@ Text path only. The publisher's Inkling 2 Mini checkpoint bit for bit in llama.c
 - **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.22.0 on 2026-11-26.
 - **CPU:** ✅ v1.22.0 2026-11-26 on linux-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `45c2a9751c8cce53`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-ud-q8_k_xl.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.22.0 2026-11-26 on linux-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `45c2a9751c8cce53`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-ud-q8_k_xl.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ✅ v1.25.0 2026-12-13 on macos-arm64-metal at commit `834b17acd59c`, output sha256 `45c2a9751c8cce53`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-ud-q8_k_xl.macos-arm64-metal.metal.txt)
+- **Metal:** ✅ v1.25.0 2026-12-13 on macos-arm64-metal at commit `d8f6d2757234`, output sha256 `45c2a9751c8cce53`, [pin](../tests/compatibility/tier-smoke/inkling-2-mini-ud-q8_k_xl.macos-arm64-metal.metal.txt)
 - **LoRA training:** supported (runner 1.25.0, 2026-12-13).
 - **LoRA adapter serving:** supported (runner 1.25.0, 2026-12-13).
 
@@ -2894,15 +2894,15 @@ Reads 0.1636 mean KLD on raw text, 0.1456 on chat, and 0.0642 at 32K depth again
 - **Features claimed:** text, reasoning, tools (qwen4). A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** Family: Qwen/Qwen4-35B-A3B@e45bb952 lossless BF16 GGUF against the publisher's float32 reference (Transformers 5.27.0): 9.3e-12 mean KLD on gold raw and 3.7e-12 on gold chat on CUDA; tokenizer 0/14,219, chat template 0/465. This file (40/40 CUDA, f16 KV): gold raw 0.1636 KLD (91.81% margin>=0.5 top-1), gold chat 0.1456 (92.87%), 32K depth 0.0642 (96.79%).
 - **Context tested:** 33215.
-- **Known limitations:** Outside the fidelity bar against Qwen's float32 reference (0.1636 raw / 0.1456 chat / 0.0642 depth against 0.05). Its 40.96 GB BF16 n-gram table stays in host RAM (32.6 GiB hot set at 33K f16, 38.8 GiB at 1M fp4), requiring 48-64 GB system RAM beside a 16 GB GPU. Text path only.
-- **Still missing:** A Metal backend; fidelity within the 0.05 house bar.
-- **Evidence:** [MANUAL.md#support-matrix](../MANUAL.md#support-matrix), [CHANGELOG.md](../CHANGELOG.md), [tests/compatibility/coverage.json](../tests/compatibility/coverage.json).
+- **Known limitations:** Outside the fidelity bar against Qwen's float32 reference (0.1636 raw / 0.1456 chat / 0.0642 depth against 0.05). Its 40.96 GB BF16 n-gram table stays in host RAM (32.6 GiB hot set at 33K f16, 38.8 GiB at 1M fp4), requiring 48-64 GB system RAM beside a 16 GB GPU. Text path only. The Metal chat smoke used RUNNER_QWEN4_METAL=1 at 512 tokens on macOS ARM64. The published n-gram part must be accessible under the standard second-shard filename.
+- **Still missing:** Fidelity within the 0.05 house bar.
+- **Evidence:** [MANUAL.md#support-matrix](../MANUAL.md#support-matrix), [CHANGELOG.md](../CHANGELOG.md), [tests/compatibility/coverage.json](../tests/compatibility/coverage.json), [docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md](compat-reports/inkling2-qwen4-metal-2026-12-12/README.md).
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.25.0 on 2026-12-12.
 - **CPU:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `75c49fb50a052cc6`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-gsq-rco-q2_k_xl.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `75c49fb50a052cc6`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-gsq-rco-q2_k_xl.linux-x86_64-cuda.cuda.txt)
-- **Metal:** [n/a](../MANUAL.md#support-matrix): qwen4exp's hyper-connections, n-gram PLE block and QSA have no Metal path; Metal refuses it and the file runs on the CPU.
-- **LoRA training:** no: hyper-connections (qwen4exp) (runner 1.25.0, 2026-12-12).
-- **LoRA adapter serving:** supported (runner 1.25.0, 2026-12-12).
+- **Metal:** ✅ v1.25.0 2026-12-13 on macos-arm64-metal at commit `d8f6d2757234`, output sha256 `75c49fb50a052cc6`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-gsq-rco-q2_k_xl.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.25.0, 2026-12-13).
+- **LoRA adapter serving:** supported (runner 1.25.0, 2026-12-13).
 
 <a id="qwen4-35b-a3b-q2_k-bartowski"></a>
 ##### `Qwen4-35B-A3B-Q2_K.gguf`
@@ -2922,7 +2922,7 @@ Reads 0.2292 mean KLD on raw text, 0.2330 on chat, and 0.0870 at 32K depth again
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.25.0 on 2026-12-12.
 - **CPU:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `89e097d2a9cb27e9`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `6e14354eb14ab927`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ✅ v1.25.0 2026-12-13 on macos-arm64-metal at commit `834b17acd59c`, output sha256 `89e097d2a9cb27e9`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.macos-arm64-metal.metal.txt)
+- **Metal:** ✅ v1.25.0 2026-12-13 on macos-arm64-metal at commit `d8f6d2757234`, output sha256 `89e097d2a9cb27e9`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.macos-arm64-metal.metal.txt)
 - **LoRA training:** supported (runner 1.25.0, 2026-12-13).
 - **LoRA adapter serving:** supported (runner 1.25.0, 2026-12-13).
 
@@ -2944,7 +2944,7 @@ Reads 0.1286 mean KLD on raw text, 0.1238 on chat, and 0.0545 at 32K depth again
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.25.0 on 2026-12-12.
 - **CPU:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `7541daa7f1e31109`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-iq2_s.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `70d0f6f607240cd8`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-iq2_s.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ✅ v1.25.0 2026-12-13 on macos-arm64-metal at commit `834b17acd59c`, output sha256 `7541daa7f1e31109`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-iq2_s.macos-arm64-metal.metal.txt)
+- **Metal:** ✅ v1.25.0 2026-12-13 on macos-arm64-metal at commit `d8f6d2757234`, output sha256 `7541daa7f1e31109`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-iq2_s.macos-arm64-metal.metal.txt)
 - **LoRA training:** supported (runner 1.25.0, 2026-12-13).
 - **LoRA adapter serving:** supported (runner 1.25.0, 2026-12-13).
 
@@ -2960,15 +2960,15 @@ Unsloth's dynamic UD-Q8_K_XL of Qwen4-35B-A3B (2 parts, 62.29 GB), text path: pa
 - **Features claimed:** text, reasoning, tools (qwen4). A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** Family: Qwen/Qwen4-35B-A3B@e45bb952 lossless BF16 GGUF against the publisher's float32 reference (Transformers 5.27.0): 9.3e-12 mean KLD on gold raw (1,999 rows, 100% top-1) and 3.7e-12 on gold chat (1,881 rows, 100% top-1) on CUDA; 5.2e-11 / 6.6e-11 on 33K depth; tokenizer 0/14,219, chat template 0/465. This file (Runner 1.25.0, --gpu auto, f16 KV): gold raw 0.0212 KLD (98.99% margin>=0.5 top-1), gold chat 0.0128 (99.33%), 32K depth 0.0080 (99.76%).
 - **Context tested:** 33215.
-- **Known limitations:** Text path only; default context cap is 33,215 tokens. On a 16 GB CUDA card, auto-split offloads 15/40 layers to VRAM with remaining layers in host RAM.
-- **Still missing:** A Metal backend.
-- **Evidence:** [MANUAL.md#support-matrix](../MANUAL.md#support-matrix), [CHANGELOG.md](../CHANGELOG.md), [tests/compatibility/coverage.json](../tests/compatibility/coverage.json).
+- **Known limitations:** Text path only; default context cap is 33,215 tokens. On a 16 GB CUDA card, auto-split offloads 15/40 layers to VRAM with remaining layers in host RAM. The Metal chat smoke used RUNNER_QWEN4_METAL=1 at 512 tokens on macOS ARM64.
+- **Still missing:** Metal validation at the full context cap.
+- **Evidence:** [MANUAL.md#support-matrix](../MANUAL.md#support-matrix), [CHANGELOG.md](../CHANGELOG.md), [tests/compatibility/coverage.json](../tests/compatibility/coverage.json), [docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md](compat-reports/inkling2-qwen4-metal-2026-12-12/README.md).
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.25.0 on 2026-12-12.
 - **CPU:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `5b3c0a149e68d310`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-q8_k_xl.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `5b3c0a149e68d310`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-q8_k_xl.linux-x86_64-cuda.cuda.txt)
-- **Metal:** [n/a](../MANUAL.md#support-matrix): qwen4exp's hyper-connections, n-gram PLE block and QSA have no Metal path; Metal refuses it and the file runs on the CPU.
-- **LoRA training:** no: hyper-connections (qwen4exp) (runner 1.25.0, 2026-12-12).
-- **LoRA adapter serving:** supported (runner 1.25.0, 2026-12-12).
+- **Metal:** ✅ v1.25.0 2026-12-13 on macos-arm64-metal at commit `d8f6d2757234`, output sha256 `5b3c0a149e68d310`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-q8_k_xl.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.25.0, 2026-12-13).
+- **LoRA adapter serving:** supported (runner 1.25.0, 2026-12-13).
 
 ### SmolLM
 
