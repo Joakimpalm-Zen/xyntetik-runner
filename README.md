@@ -78,8 +78,9 @@ It takes about a minute to try: [quick start](#quick-start).
 
 On macOS 15 or later, a source build can run Inkling 2 Mini and Qwen4 text
 inference with Metal acceleration. Set `RUNNER_INKLING2_METAL=1` or
-`RUNNER_QWEN4_METAL=1` to enable it. See [Inkling 2 Mini](MANUAL.md#inkling-2-mini)
-and [Qwen4](MANUAL.md#qwen4-qwen4exp-text-exports) for the placement and context limits.
+`RUNNER_QWEN4_METAL=1` to enable it. See the [model roster](docs/model-support.md#overview)
+for validated files and the [support matrix](MANUAL.md#support-matrix) for placement
+and context limits.
 
 > **Version `1.25.0`.** The command line, the HTTP API, the record formats and
 > the model files that load stay compatible across 1.x

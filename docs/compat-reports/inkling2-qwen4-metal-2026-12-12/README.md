@@ -61,6 +61,34 @@ types.
 The scored rows compare two Runner backends on the same GGUF. The published
 float32 reference and llama.cpp evidence remains in the family records
 for [Inkling 2 Mini](../inkling2-mini-selective-q6_k-expiq3_xxs-mix-2026-12-08/README.md)
-and [Qwen4](../../qwen4exp-admission-evidence/README.md). The Metal runs here
+and [Qwen4-35B-A3B](../../model-support.md#qwen4-35b-a3b-ud-q8_k_xl). The Metal runs here
 are scoped smoke tests. Publisher float32 fidelity, llama.cpp comparisons,
 and the full context limits have their own validation requirements.
+
+## Roster checks on the 1.25.0 baseline, 2026-12-13
+
+The Inkling 2 checks used a clean source build of `834b17a` with
+`make STRICT=1 runner`. The smoke hashed the published GGUF bytes, served
+one greedy chat turn at context 1,024 and batch size 64, and checked that
+the answer named Mercury. It captured the Metal weight bind and device
+attention core from the server log. The [roster](../../model-support.md#inkling-2-mini-ud-q8_k_xl)
+links each file to the exact output and build provenance.
+
+Each Inkling file was also compared with llama.cpp `b344b48` on all 16
+prompts in `scripts/token_divergence.py`, for eight greedy tokens per
+prompt. Runner used `--kv f32 -c 512 -b 16 -t 8` with Metal enabled.
+llama.cpp used `-c 512 -t 8 -ngl 99 -fa on -np 1` with its default f16 K/V.
+The prior float32 comparison used the publisher's eager CPU forward
+from Transformers PR 51050 at `6173a2f6`. The chat KLD column reproduces
+the recorded float32 comparisons from the linked reports.
+
+| Published Inkling 2 Mini GGUF | Publisher f32 chat mean KLD, prior CPU result | llama.cpp greedy match | Ties / other divergences | Max matched-token logprob delta |
+|---|---:|---:|---:|---:|
+| [UD-Q8_K_XL](../inkling2-mini-reference-2026-11-22/README.md) | 1.3e-6 | 16/16 | 0 / 0 | 0.00288 |
+| [UD-Q4_K_XL](../inkling2-mini-reference-2026-11-22/README.md) | 0.0042 | 16/16 | 0 / 0 | 0.01575 |
+| [Selective Q6_K / NVFP4](../inkling2-mini-selective-q6_k-expnvfp4-mix-2026-12-01/README.md) | 0.009192 | 16/16 | 0 / 0 | 0.03856 |
+| [Selective Q6_K / IQ3_XXS](../inkling2-mini-selective-q6_k-expiq3_xxs-mix-2026-12-08/README.md) | 0.01994 | 16/16 | 0 / 0 | 0.10998 |
+
+`scripts/template-conformance.py --family inkling2 --require-tokens`
+matched all 37 publisher cases token for token. All four GGUF headers had
+identical values and types for their 12 `tokenizer.*` metadata keys.

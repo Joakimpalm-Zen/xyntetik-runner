@@ -1728,7 +1728,9 @@ scale factors. The attention core uses a Metal buffer for each application’s
 `f32` or `q8` ring. Convolution, routing, and LoRA terms use the host.
 Fit uses the Metal recommended working set and available unified memory,
 and reports when expert weights stay on the host. [Metal validation](docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md)
-records the float32 and q8 comparisons. Speculative decoding and the shared
+records the float32 and q8 comparisons. The four published Inkling 2 Mini
+files in the roster passed the Metal chat smoke at context 1,024 with f32
+K/V. Speculative decoding and the shared
 prefix/named-context cache are unavailable. A rewind re-prefills. CUDA and CPU logits are not claimed byte-identical. The CPU fast
 route keeps scalar `ink2_swiglu`; the test-enabled resident step is checked byte for byte
 against non-resident CUDA execution. [Execution, the scoped real-file speed
