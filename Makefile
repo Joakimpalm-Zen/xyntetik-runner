@@ -2854,7 +2854,7 @@ $(TEST_METAL_KQUANTS): tests/test_metal_kquants.m src/kernels_metal.h $(QUANTS_O
 # metal.m calls plat_ram_available_bytes(): deciding whether a split pays
 # needs to know how much RAM the CPU tail would have to stream through.
 $(TEST_METAL_OWNERSHIP): tests/test_metal_ownership.m src/metal.m src/compat.c $(HDR)
-	$(CC) -std=gnu11 -Wall -Wextra -Wno-unused-parameter -I src \
+	$(CC) -std=gnu11 -Wall -Wextra -Wno-unused-parameter $(GPU_BACKEND_DEF) -I src \
 	    tests/test_metal_ownership.m src/compat.c -o $@ $(LDFLAGS)
 
 # Runs inside `make test` on macOS: a shader that does not compile makes every
