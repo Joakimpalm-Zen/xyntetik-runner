@@ -190,6 +190,27 @@ covered Q2_K, IQ3_S and IQ1_M on real checkpoints):
 | Q2_K | generated blocks only (`test-metal-kquants`) |
 | IQ1_M | generated blocks only (`test-metal-kquants`) |
 
+## Prepare the release suite's additional build flavors
+
+Before running the release-gated root pytest suite, build the sanitizer and
+T3 runners from the pin. The geometry tests use `runner-debug`. The canonical
+route and exact replay tests use the separate T3 executable. Keep the default
+runner in place for the rest of the release suite. On Linux, put
+`tools/release-make` first on `PATH` before these builds, as in section 4.
+
+```sh
+make STRICT=1 debug
+make STRICT=1 T3=1 runner
+cp runner .build/release-runner-t3
+export RUNNER_TEST_T3_BIN="$PWD/.build/release-runner-t3"
+make STRICT=1 runner
+```
+
+On Linux, export `XR_RELEASE_1_24_0_BIN` to the verified previous-release
+binary described in section 4 before the root suite starts. Prepare the Python
+environment with the gold-logits requirements and the reference-test packages
+used by the CI `anchors` job, so missing dependencies surface at setup.
+
 ## 3. macOS gates (worker), in this order, one at a time
 
 Run them on Apple Silicon, in the release worktree, with a Python that has pytest (a

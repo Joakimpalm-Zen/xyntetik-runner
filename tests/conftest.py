@@ -6,7 +6,9 @@ once instead of being pasted into each file. A module that needs a different
 binary (a parametrised set, or one that also wants a fixture model) defines
 its own and shadows this one.
 """
+import os
 import pathlib
+import subprocess
 import sys
 
 import pytest
@@ -19,6 +21,19 @@ def runner_bin():
     exe = ROOT / ("runner.exe" if sys.platform == "win32" else "runner")
     if not exe.exists():
         pytest.skip("runner binary not built")
+    return exe
+
+
+@pytest.fixture(scope="module")
+def t3_runner_bin(runner_bin):
+    """Use the separately built T3 runner when a release suite supplies it."""
+    configured = os.environ.get("RUNNER_TEST_T3_BIN")
+    exe = pathlib.Path(configured).resolve() if configured else runner_bin
+    version = subprocess.check_output([str(exe), "--version"], text=True, timeout=30)
+    if "(t3)" not in version:
+        if configured:
+            pytest.fail("RUNNER_TEST_T3_BIN must point to a canonical (T3) build")
+        pytest.skip("needs a canonical (T3) build: make T3=1 runner")
     return exe
 
 

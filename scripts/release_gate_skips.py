@@ -475,6 +475,7 @@ _BUILD = re.compile(r"\.build[/\\][0-9]+[/\\]")
 _EXE = re.compile(r"\.exe\b")
 # a make-echoed test command: env assignments, then a ./test-* program
 _COMMAND = re.compile(r"^(?:[A-Z_][A-Z0-9_]*=\S*\s+)*\./\S*test-[\w.-]+")
+_CHECK_GENERATED = re.compile(r"^\S*python[\d.]*(?:\.exe)?\s+scripts[/\\]check-generated\.py$")
 
 
 def c_norm(text):
@@ -494,6 +495,9 @@ def c_skips(log_text):
     out = []
     for raw in log_text.splitlines():
         line = raw.rstrip()
+        if _CHECK_GENERATED.match(line):
+            command = "scripts/check-generated.py"
+            continue
         if _COMMAND.match(line) and not line.startswith(" "):
             command = c_norm(line)
             continue
