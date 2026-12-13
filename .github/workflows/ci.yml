@@ -789,9 +789,14 @@ jobs:
   # and on dispatch: at -O0 it takes far longer than a pull request should
   # wait. A scheduled failure opens an issue (scheduled-alert.yml).
   suite-sanitized:
+    name: suite-sanitized-${{ matrix.shard }}
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v7
       - name: pip download cache
@@ -805,13 +810,13 @@ jobs:
           .venv/bin/python -m pip install --quiet -r tests/ci/requirements.txt
       - name: build sanitized runner
         run: make -j"$(nproc)" debug runner
-      - name: python suite under ASan+UBSan, any report fails
-        run: .venv/bin/python scripts/ci-run.py --timeout 8400 suite-sanitized -- make -j"$(nproc)" test-python-sanitized PYTHON=.venv/bin/python PYTEST_WORKERS=auto
+      - name: python suite under ASan+UBSan (shard ${{ matrix.shard }}/2), any report fails
+        run: .venv/bin/python scripts/ci-run.py --timeout 8400 suite-sanitized-${{ matrix.shard }} -- make -j"$(nproc)" test-python-sanitized PYTHON=.venv/bin/python PYTEST_WORKERS=auto SAN_PYTEST_SHARD=${{ matrix.shard }}/2
       - name: sanitizer reports and test reports
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: ci-reports-${{ github.job }}-${{ runner.os }}
+          name: ci-reports-${{ github.job }}-${{ matrix.shard }}-${{ runner.os }}
           path: .build/ci/
           if-no-files-found: ignore
 

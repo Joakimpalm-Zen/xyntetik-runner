@@ -127,8 +127,11 @@ combined with ASan.
 
 The `suite-sanitized` job (daily and on dispatch) runs the whole python half,
 the root pytest list and the client tests, against that build with leak
-detection on: `make test-python-sanitized` copies `runner-debug` over
-`./runner` for the run and puts the optimized one back afterwards.
+detection on in two parallel file-level shards (`SAN_PYTEST_SHARD=1/2` and
+`2/2`, keeping every test of each file together and every shard gated by
+`tests/sanitizer_reports.py`): `make test-python-sanitized` copies
+`runner-debug` over `./runner` for the run and puts the optimized one back
+afterwards.
 `tests/sanitizer_reports.py` sends each child's ASan and UBSan report to a
 file named after the test that started it (under
 `.build/ci/sanitizer-reports`, uploaded with the job), and fails the run on

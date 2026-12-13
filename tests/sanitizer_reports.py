@@ -21,6 +21,12 @@ SUMMARY line and the run fails, even when every test passed.
 
 The directory is SANITIZER_REPORTS_DIR, default .build/ci/sanitizer-reports;
 it is emptied at the start so a report always belongs to this run.
+
+Optional file-level sharding (`--sanitizer-shard K/N`, e.g. `1/2`, `2/2`)
+partitions collected test files deterministically by sorted path index
+(`idx % N == K - 1`), so every file runs intact on exactly one shard without
+duplicating module-scoped fixtures and with full sanitizer reporting on every
+shard.
 """
 import os
 import pathlib
@@ -29,7 +35,10 @@ import shutil
 import subprocess
 import sys
 
-import pytest
+try:
+    import pytest
+except ImportError:
+    pytest = None
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 _DIR = pathlib.Path(os.environ.get("SANITIZER_REPORTS_DIR",
@@ -83,7 +92,46 @@ def _require_sanitized_runner():
             "test-python-sanitized`, which puts runner-debug there")
 
 
+def parse_shard(spec):
+    """Parse a 1-based shard spec 'K/N' -> (K, N), raising ValueError if invalid."""
+    m = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", (spec or "").strip())
+    if not m:
+        raise ValueError(
+            f"--sanitizer-shard must be K/N with 1 <= K <= N, got {spec!r}")
+    index, total = int(m.group(1)), int(m.group(2))
+    if index > total:
+        raise ValueError(
+            f"--sanitizer-shard index {index} exceeds total {total}")
+    return index, total
+
+
+def shard_paths(paths, index, total):
+    """Select the file paths belonging to 1-based shard (index, total).
+
+    Sorts unique normalized paths and takes every total-th path starting at
+    index - 1, keeping all tests of each file together while balancing
+    alphabetical filename clusters evenly across shards.
+    """
+    ordered = sorted({str(p) for p in paths})
+    return {p for i, p in enumerate(ordered) if i % total == index - 1}
+
+
+def pytest_addoption(parser):
+    parser.addoption(
+        "--sanitizer-shard",
+        action="store",
+        default=None,
+        help="run 1-based file shard K/N (e.g. 1/2, 2/2) of collected tests",
+    )
+
+
 def pytest_configure(config):
+    spec = config.getoption("sanitizer_shard", default=None)
+    if spec is not None:
+        try:
+            parse_shard(spec)
+        except ValueError as e:
+            raise pytest.UsageError(str(e))
     _require_sanitized_runner()
     if not _is_worker(config):
         shutil.rmtree(_DIR, ignore_errors=True)
@@ -91,6 +139,26 @@ def pytest_configure(config):
     for key in _KEYS:
         _base[key] = _without_log_path(os.environ.get(key, ""))
     subprocess.Popen.__init__ = _init
+
+
+def pytest_collection_modifyitems(session, config, items):
+    spec = config.getoption("sanitizer_shard", default=None)
+    if not spec:
+        return
+    try:
+        index, total = parse_shard(spec)
+    except ValueError as e:
+        raise pytest.UsageError(str(e))
+    if total == 1:
+        return
+    key_of = lambda item: str(item.path.resolve())
+    keep_paths = shard_paths((key_of(it) for it in items), index, total)
+    kept, deselected = [], []
+    for item in items:
+        (kept if key_of(item) in keep_paths else deselected).append(item)
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = kept
 
 
 def _summary(path):
