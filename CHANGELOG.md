@@ -11,6 +11,40 @@ file each, until the release folds them in below. Add a new entry there, not her
 
 ## Unreleased
 
+## v1.25.1 - 2026-12-13
+
+Runner 1.25.1 enables Metal by default for supported Inkling 2 Mini and
+Qwen4 text inference on macOS 15 or later and adds CPU training for Qwen4
+mixer LoRA adapters.
+
+### What changed
+
+- Metal runs weight products and attention for both families and the
+  DeltaNet recurrence for Qwen4. The Qwen4 route accepts split trunks and
+  companion MTP heads. All four Inkling 2 Mini and all four Qwen4-35B-A3B
+  entries in the [model roster](docs/model-support.md#overview) passed the
+  macOS ARM64 chat smoke.
+
+- Train Qwen4 mixer LoRA adapters on the CPU with next-token cross-entropy and f16 or f32 KV. Training keeps the forward pass's sparse attention selections, and `--info fit` reports the extra RAM needed for the training window.
+
+### Behaviour changes
+
+- The default `--gpu auto` selects Metal for supported files on macOS 15
+  or later. Use `--gpu off` to select CPU inference. When Inkling 2 Mini
+  falls back to the CPU, `--info fit` reports the host memory verdict.
+
+### Gates
+
+- The macOS Metal and Linux CUDA release gates are pending on this candidate.
+
+### Known limits
+
+- Metal support covers the admitted text layouts. See the [support
+  matrix](MANUAL.md#support-matrix) for placement and context limits.
+  Qwen4 LoRA training is CPU-only.
+- Windows CUDA validation was not run for v1.25.1 because Windows CUDA
+  hardware was unavailable.
+
 ## v1.25.0 - 2026-12-12
 
 Runner 1.25.0 adds Qwen4-35B-A3B MoE support on CPU and CUDA (hyper-connections, DeltaNet, Qwen Sparse Attention with paged host backing up to 1M context, Layer-1 per-layer embeddings, multi-token prediction, and control-tag thinking and tool-call parsing), adds CUDA decode microbatching for dense, MoE, and LoRA workloads, and hardens multi-slot VRAM accounting and release-gate provenance.
