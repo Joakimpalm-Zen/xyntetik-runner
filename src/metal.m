@@ -6724,7 +6724,7 @@ static void qwen4_metal_bind_recurrence(model_t *m, gpu_ink2 *h) {
                          sizeof(float) * (size_t)m->n_batch * m->ssm.inner))
         return;
     void *state = NULL;
-    if (posix_memalign(&state, page, rounded) != 0) return;
+    if (posix_memalign(&state, page, rounded) != 0) return; // portability: ok (Darwin-only Metal source)
     h->qwen_state = [h->dev newBufferWithBytesNoCopy:state length:rounded
                                            options:MTLResourceStorageModeShared deallocator:nil];
     if (!h->qwen_state) { free(state); return; }
