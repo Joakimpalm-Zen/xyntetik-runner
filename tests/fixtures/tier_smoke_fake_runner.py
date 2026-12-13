@@ -89,8 +89,13 @@ if "--serve" in argv:
         elif os.environ.get("FAKE_RUNNER_QWEN4"):
             if os.environ.get("RUNNER_QWEN4_METAL") == "1":
                 recurrence = os.environ["FAKE_RUNNER_QWEN4"]
-                print("gpu: Qwen4 Metal projections active; Metal attention and "
-                      f"{recurrence} DeltaNet recurrence", file=sys.stderr, flush=True)
+                banner = ("gpu: Qwen4 Metal projections active; Metal attention and "
+                          f"{recurrence} DeltaNet recurrence")
+                if os.environ.get("FAKE_RUNNER_CRLF"):
+                    sys.stderr.buffer.write((banner + "\r\n").encode())
+                    sys.stderr.buffer.flush()
+                else:
+                    print(banner, file=sys.stderr, flush=True)
         else:
             print("gpu: Metal backend on Fake M (zero-copy weights)",
                   file=sys.stderr, flush=True)

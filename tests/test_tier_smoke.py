@@ -240,11 +240,12 @@ def test_inkling_metal_records_the_opted_in_bind(world):
     assert result(world)["banner"].startswith("inkling2_loop: the weights on Metal (")
 
 
-@pytest.mark.parametrize("recurrence,offloaded", [("Metal", True), ("host", False),
-                                                  (None, False)])
-def test_qwen4_metal_requires_projections_attention_and_recurrence(world, recurrence, offloaded):
+@pytest.mark.parametrize("recurrence,crlf,offloaded", [
+    ("Metal", None, True), ("Metal", "1", True), ("host", None, False), (None, None, False),
+])
+def test_qwen4_metal_requires_projections_attention_and_recurrence(world, recurrence, crlf, offloaded):
     set_metal_opt_in(world, "qwen4exp", "RUNNER_QWEN4_METAL")
-    env = {"FAKE_RUNNER_QWEN4": recurrence, "RUNNER_QWEN4_METAL": None}
+    env = {"FAKE_RUNNER_QWEN4": recurrence, "FAKE_RUNNER_CRLF": crlf, "RUNNER_QWEN4_METAL": None}
     assert smoke(world, "--backend", "metal", "--pin", env=env).returncode == 0
     run = smoke(world, "--backend", "metal", "--record", env=env)
     if offloaded:

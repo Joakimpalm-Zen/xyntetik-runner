@@ -664,8 +664,8 @@ def smoke_one(row, backend, dc, model_paths, runner, caps, manifest, pins_dir,
                 if os.path.exists(log) else ""
             raise SystemExit(f"{row['id']} {backend}: the server run failed: {e}\n{tail}")
         seconds = round(time.monotonic() - t0, 2)
-        with open(log, "rb") as f:
-            server_log = f.read().decode("utf-8", "replace")
+        with open(log, encoding="utf-8", errors="replace") as f:
+            server_log = f.read()
     commit, commit_why = build_commit(build)
 
     # the backend's own statement that it took the model; a fallback line
