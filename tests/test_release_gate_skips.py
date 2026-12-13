@@ -93,6 +93,36 @@ def test_a_skip_line_is_keyed_by_the_command_above_it():
     ]
 
 
+def test_generated_ptx_skip_is_keyed_by_its_script():
+    log = """./test-inkling2-cuda-bin
+ok: Inkling 2 CUDA check
+/path/to/venv/bin/python scripts/check-generated.py
+ok: src/kernels_metal.h matches its source
+skip: src/kernels.ptx is not present; src/kernels_ptx.h target is checked separately
+"""
+    assert gate.c_skips(log) == [
+        ("scripts/check-generated.py",
+         "skip: src/kernels.ptx is not present; src/kernels_ptx.h target is checked separately"),
+    ]
+
+
+def test_nested_hybrid_metal_skips_are_keyed_by_their_targets():
+    log = """./test-attn-bw
+/usr/bin/make --no-print-directory test-metal-qwen4 PYTHON="python3"
+qwen4 metal: SKIP (Metal-only backend)
+make.exe --no-print-directory test-inkling2-metal PYTHON="python3"
+quantize: test-inkling2-wide-f32.gguf -> test-inkling2-wide-q6k.gguf
+inkling2 metal: SKIP (Metal-only backend)
+make.exe --no-print-directory test-metal-mamba2 PYTHON="python3"
+test-metal-mamba2 skipped: macOS-only backend
+"""
+    assert gate.c_skips(log) == [
+        ("test-metal-qwen4", "qwen4 metal: SKIP (Metal-only backend)"),
+        ("test-inkling2-metal", "inkling2 metal: SKIP (Metal-only backend)"),
+        ("./test-attn-bw", "test-metal-mamba2 skipped: macOS-only backend"),
+    ]
+
+
 def test_the_c_check_fails_an_unlisted_line_and_an_unmatched_entry():
     entries = gate.parse(textwrap.dedent("""\
         c | darwin | ./test-kv-tol test.gguf | q8* | design: test.gguf's heads are 16 wide

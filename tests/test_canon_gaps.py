@@ -30,21 +30,13 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 CASES = [("test-bf16.gguf", "BF16"), ("test-q4k.gguf", ""), ("test-q8.gguf", ""), ("test.gguf", "")]
 
 
-@pytest.fixture(scope="module")
-def t3(runner_bin):
-    v = subprocess.run([str(runner_bin), "--version"], cwd=ROOT, capture_output=True, text=True, timeout=30)
-    if "(t3)" not in v.stdout:
-        pytest.skip("needs a canonical (T3) build: make T3=1 runner")
-    return runner_bin
-
-
 @pytest.mark.parametrize("fixture,gaps", CASES, ids=[c[0] for c in CASES])
-def test_the_route_and_the_receipt_name_the_types_without_a_canonical_kernel(t3, tmp_path, fixture, gaps):
+def test_the_route_and_the_receipt_name_the_types_without_a_canonical_kernel(t3_runner_bin, tmp_path, fixture, gaps):
     model = ROOT / fixture
     if not model.exists():
         pytest.skip(f"{fixture} not generated")
     rec = tmp_path / "r.json"
-    p = subprocess.run([str(t3), "-m", str(model), "-p", "hello", "-n", "4", "--temp", "0", "--gpu", "off",
+    p = subprocess.run([str(t3_runner_bin), "-m", str(model), "-p", "hello", "-n", "4", "--temp", "0", "--gpu", "off",
                         "-t", "2", "--record", str(rec)], cwd=ROOT, capture_output=True, text=True,
                        errors="replace", timeout=180)
     assert p.returncode == 0, p.stderr[-1500:]
@@ -52,7 +44,7 @@ def test_the_route_and_the_receipt_name_the_types_without_a_canonical_kernel(t3,
     assert (line.group(1) if line else "") == gaps, p.stderr[-1500:]
     assert json.loads(rec.read_text())["profile"]["route"]["canon_gaps"] == gaps
 
-    s = subprocess.run([str(t3), "-m", str(model), "-p", "hello there", "--score", "1", "--gpu", "off", "-t", "2"],
+    s = subprocess.run([str(t3_runner_bin), "-m", str(model), "-p", "hello there", "--score", "1", "--gpu", "off", "-t", "2"],
                        cwd=ROOT, capture_output=True, text=True, errors="replace", timeout=180)
     assert s.returncode == 0, s.stderr[-1500:]
     route = re.search(r'"canon_gaps":"([^"]*)"', s.stderr)

@@ -390,31 +390,27 @@ def test_a_record_naming_a_variable_no_source_reads_is_refused(runner_bin, fx, t
     assert r.returncode == 2 and "MISMATCH environment" in r.stdout, r.stdout + r.stderr
 
 
-def test_replay_of_an_exact_record_refuses_a_dirty_build_on_either_side(runner_bin, fx, tmp_path):
+def test_replay_of_an_exact_record_refuses_a_dirty_build_on_either_side(t3_runner_bin, fx, tmp_path):
     """A dirty build's source is not a commit: a record that says cpu-t3-exact and build.dirty true is not one a
     clean T3 run writes, and a dirty replaying binary is not the commit's. Both are refused before training."""
-    if _flavor(runner_bin) != "t3":
-        pytest.skip("a default build writes no cpu-t3-exact record")
-    rec, _ = _trained(runner_bin, fx, tmp_path, "exact")
+    rec, _ = _trained(t3_runner_bin, fx, tmp_path, "exact")
     raw = json.loads(rec.read_text(encoding="utf-8"))
     if raw["determinism"] != "cpu-t3-exact":
         pytest.skip("this T3 build is dirty or unstamped, so its records are not exact")
     raw["build"]["dirty"] = True
     edited = tmp_path / "dirty.train.json"
     edited.write_text(json.dumps(raw), encoding="utf-8")
-    r = _run_env(runner_bin, ["attest", "replay", edited, "-m", tmp_path / "base.gguf", "--data", tmp_path / "corpus.txt"],
+    r = _run_env(t3_runner_bin, ["attest", "replay", edited, "-m", tmp_path / "base.gguf", "--data", tmp_path / "corpus.txt"],
                  _clean_env())
     assert r.returncode == 2 and "MISMATCH build.dirty" in r.stdout, r.stdout + r.stderr
-    marked = _run_env(runner_bin, ["attest", "replay", rec], _clean_env(RUNNER_TEST_BUILD_DIRTY="1"))
+    marked = _run_env(t3_runner_bin, ["attest", "replay", rec], _clean_env(RUNNER_TEST_BUILD_DIRTY="1"))
     assert marked.returncode == 2 and "MISMATCH build.dirty" in marked.stdout, marked.stdout + marked.stderr
 
 
-def test_replay_of_an_exact_record_refuses_an_environment_or_reason(runner_bin, fx, tmp_path):
+def test_replay_of_an_exact_record_refuses_an_environment_or_reason(t3_runner_bin, fx, tmp_path):
     """R17.9: a cpu-t3-exact record carries neither a training switch nor a determinism reason. Adding either
     without relabelling determinism is refused before training on field determinism."""
-    if _flavor(runner_bin) != "t3":
-        pytest.skip("a default build writes no cpu-t3-exact record")
-    rec, _ = _trained(runner_bin, fx, tmp_path, "exact")
+    rec, _ = _trained(t3_runner_bin, fx, tmp_path, "exact")
     raw = json.loads(rec.read_text(encoding="utf-8"))
     if raw["determinism"] != "cpu-t3-exact":
         pytest.skip("this T3 build is dirty or unstamped, so its records are not exact")
@@ -423,7 +419,7 @@ def test_replay_of_an_exact_record_refuses_an_environment_or_reason(runner_bin, 
     with_env["environment"] = {sw: "1"}
     env_file = tmp_path / "exact-env.train.json"
     env_file.write_text(json.dumps(with_env), encoding="utf-8")
-    r = _run_env(runner_bin, ["attest", "replay", env_file, "-t", "1"], _clean_env(**{sw: "1"}))
+    r = _run_env(t3_runner_bin, ["attest", "replay", env_file, "-t", "1"], _clean_env(**{sw: "1"}))
     assert r.returncode == 2 and "MISMATCH determinism: expected cpu-t3-exact with no switch and no reason" in r.stdout, \
         r.stdout + r.stderr
     assert "train:" not in r.stderr, "refused only after training"
@@ -431,7 +427,7 @@ def test_replay_of_an_exact_record_refuses_an_environment_or_reason(runner_bin, 
     with_reason["determinism_reasons"] = ["--train-gpu: products ran on the GPU"]
     reason_file = tmp_path / "exact-reason.train.json"
     reason_file.write_text(json.dumps(with_reason), encoding="utf-8")
-    r = _run_env(runner_bin, ["attest", "replay", reason_file, "-t", "1"], _clean_env())
+    r = _run_env(t3_runner_bin, ["attest", "replay", reason_file, "-t", "1"], _clean_env())
     assert r.returncode == 2 and "MISMATCH determinism: expected cpu-t3-exact with no switch and no reason" in r.stdout, \
         r.stdout + r.stderr
     assert "train:" not in r.stderr, "refused only after training"
@@ -674,6 +670,8 @@ def test_replay_across_the_1_24_0_boundary_is_unchanged(runner_bin, fx, tmp_path
     # The released v1.24.0 binary, from the environment: XR_RELEASE_1_24_0_BIN names it (the
     # runner-linux-x86_64 asset of the v1.24.0 release). Not a RUNNER_ name, so it never counts
     # as a switch, and _clean_env keeps it from the binaries this test runs.
+    if not sys.platform.startswith("linux"):
+        pytest.skip("the released v1.24.0 replay boundary uses the Linux binary")
     released = os.environ.get("XR_RELEASE_1_24_0_BIN", "")
     if not released:
         pytest.skip("XR_RELEASE_1_24_0_BIN is unset (point it at the released v1.24.0 Linux binary)")

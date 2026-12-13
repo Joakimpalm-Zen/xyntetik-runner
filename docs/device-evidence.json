@@ -48,19 +48,19 @@
         "gpu_backend": "cuda"
       },
       "last_verified": {
-        "date": "2026-12-12",
-        "commit": "3db4f176fe9fbeca6200bb40f318784f140cdd0b",
+        "date": "2026-12-13",
+        "commit": "e9033499e22744260e2d948b90a721d7a60a34e9",
         "ran": "scripts/cuda-gate.sh: test-tc-overflow, test-cuda-iquants, test-cuda-gated, test-cuda-kv-fp4, test-cuda-kv-f32, test-cuda-nvfp4, test-cuda-qwen4exp, test-cuda-qwen35moe, test-cuda-q3k, test-cuda-tc-kq, test-cuda-i8, test-cuda-moe-legacy, test-cuda-varff, test-cuda-tc2-bytes, test-cuda-moe-twin, test-cuda-keepn, test-cuda-moe-replay, test-cuda-batch-identity, test-cuda-hybrids, test-cuda-olmo2, test-cuda-qknorm-full, test-cuda-qwen4, test-cuda-kv-lazy, test-cuda-kv-lazy-asan, test-cuda-attn-wide, test-cuda-spec-identity, test-cuda-longrope, test-cuda-batch-columns, test-cuda-batch-q35, test-cuda-moe-limb-fixture, test-cuda-ink2-decode-core, test-cuda-ink2-prompt-core, test-cuda-ink2-pytest, test-cuda-ink2-dense-group, cpu_cuda_check (Qwen3-0.6B-Q8_0.gguf, 64 tokens)",
         "result": "pass",
         "caps": {
-          "version": "1.25.0",
+          "version": "1.25.1",
           "os": "linux",
           "arch": "x86_64",
           "cpu_cores": 24,
           "gpu_backend": "cuda",
           "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
         },
-        "evidence": "docs/device-runs-2026-12-12/linux-x86_64-cuda/cuda-gate-20261212T125651Z.json"
+        "evidence": "docs/device-runs-2026-12-13/linux-x86_64-cuda/cuda-gate-20261213T125617Z.json"
       }
     },
     {
@@ -75,19 +75,19 @@
         "gpu_backend": "metal"
       },
       "last_verified": {
-        "date": "2026-12-12",
-        "commit": "3db4f176fe9fbeca6200bb40f318784f140cdd0b",
-        "ran": "make STRICT=1 test (4,265 root + 56 client-python passed, 0 engine/numerical failures; 17 unlisted flavor skips noted); scripts/conformance.sh 576/0; compat_matrix.py gemma-4-e4b-it-qat-q4_0 complete; soak-serve.py 0 findings; SmolLM2 Metal tol 5/5 ok (twin refusals 0); make STRICT=1 T3=1 test-metal pass",
+        "date": "2026-12-13",
+        "commit": "e9033499e22744260e2d948b90a721d7a60a34e9",
+        "ran": "Clean pin e9033499 binaries, harness 0f8cdcd4: full RUNNER_RELEASE_GATE=1 make STRICT=1 test PASS; root 4287 passed plus 44 subtests, 248 listed skips, 0 unlisted; client 56/0; C skips 64/64 listed. Conformance 576/0; Gemma CPU compat complete; Metal soak 0 findings; real-file tolerance 5/5, twin refusals 0; strict T3 test-metal PASS including Qwen4 native admission plus 7/0 skips or deselections. Pin default/T3/debug hashes preserved. Original failed run and focused 8c4f50c3 PASS retained separately.",
         "result": "pass",
         "caps": {
-          "version": "1.25.0",
+          "version": "1.25.1",
           "os": "macos",
           "arch": "arm64",
           "cpu_cores": 8,
           "gpu_backend": "metal",
           "gpu_name": "Apple M1"
         },
-        "evidence": "docs/compat-reports/1.25.0-2026-12-12-macos-gemma-4-e4b-qat.json"
+        "evidence": "docs/device-runs-2026-12-13/macos-arm64-metal/macos-gates.md"
       }
     }
   ]

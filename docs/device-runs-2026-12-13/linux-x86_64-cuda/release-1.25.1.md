@@ -1,0 +1,10 @@
+## Linux CUDA release verification
+
+- Engine pin `e9033499e22744260e2d948b90a721d7a60a34e9`. Test harness `0f8cdcd4b0b1ef1f8202cbfd1e0be643311d8016`. The strict Linux release-recipe build ran on an NVIDIA GeForce RTX 5060 Ti with driver 595.112.07. The pin binary SHA-256 stayed `4ca7d62a145c99d957ca4e0f263513f0b88cc2ff696f439fac961a7ee75b9437`.
+- All 37 device-gate steps passed. The release smoke passed 13 checks, and all activation probe values were finite and within float rounding.
+- The initial root run rejected 38 unlisted skips from dependencies, alternate build flavors, and launch prerequisites. The corrected root suite passed 4,425 tests and 44 subtests with 110 listed skips and zero unlisted. Client Python passed 55 tests with one listed skip. The corrected C checker found 69 listed skips and zero unlisted in the retained C log.
+- NVFP4 prefill processed 1,971 tokens at 1,624.76 tok/s with tensor cores and 91.67 tok/s with the route disabled. Both replies were byte-identical. Prompt SHA-256 `a25ab76dfd7ba46f22a8e2c94a7ee0ad91dcf997336bc77786ae23a825136f3d`.
+- The community Inkling 96K and admitted UD-Q8_K_XL memory-squeeze checks passed with two slots and 65,536 tokens. Both fit reports reserved exactly 268,435,456 bytes. Squeezed replies matched the plain replies, rewind and health checks passed, and serving held Runner device memory steady.
+- The independent Linux CPU gold-logits run passed all 25 tests using the requirements at `d550e5fd`. The cross-release replay against the checksum-verified v1.24.0 binary passed with zero skips.
+- All 12 Linux Tier 1 cells matched their existing pins on the Ubuntu 24.04 release-recipe candidate with GCC 13.3.0. Candidate binary SHA-256 `56c1a84a60edff9fea500153d786b1df61b9239ccd13b281fa92651afd9cdd52`.
+- The scope returned 1 because its original C checker lacked two non-Metal recipe entries. Rechecking the retained C and corrected Python logs with the updated checker exited 0 with all 69 C skips listed. The root pytest command itself exited 0. Kernel checks before and after the scope reported zero NVRM and Xid lines.

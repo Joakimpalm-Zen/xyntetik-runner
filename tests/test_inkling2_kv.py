@@ -490,14 +490,17 @@ def test_the_cuda_fit_places_the_file_as_its_load_does(runner_bin, tiny):
     (every weight on the device, or the expert stacks on the host, or the CPU), at --kv q8, and its non-weight line
     carries exact bytes."""
     import os
+    caps = json.loads(subprocess.check_output([str(runner_bin), "--caps"], timeout=30))
+    if (caps.get("gpu") or {}).get("backend") != "cuda":
+        pytest.skip("no CUDA device here: the device fit is a CUDA host's")
     env = dict(os.environ, RUNNER_INKLING2_CUDA="1")
     env.pop("RUNNER_INKLING2_ROUTE", None)
     common = [str(runner_bin), "-m", str(tiny), "--gpu", "auto", "-c", str(CTX), "-b", "8", "--kv", "q8"]
     fit = subprocess.run(common + ["--info", "fit"], capture_output=True, encoding="utf-8", errors="replace", env=env,
                          timeout=600)
+    assert fit.returncode == 0, fit.stdout + fit.stderr
     m = re.search(r"device\s+CUDA route: (.*)", fit.stdout)
-    if not m:
-        pytest.skip("no CUDA device here: the device fit is a CUDA host's (" + fit.stdout.strip().splitlines()[-1] + ")")
+    assert m, fit.stdout
     assert re.search(r"non-weight\s+[0-9.]+ GiB \(\d+ bytes", fit.stdout), fit.stdout
     # the whole placement's own non-weight bytes, whichever placement the device took
     assert re.search(r"whole\s+[0-9.]+ GiB of weights \(\d+ bytes\) and [0-9.]+ GiB besides them \(non-weight \d+ bytes\)",

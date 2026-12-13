@@ -11,6 +11,47 @@ file each, until the release folds them in below. Add a new entry there, not her
 
 ## Unreleased
 
+## v1.25.1 - 2026-12-13
+
+Runner 1.25.1 enables Metal by default for supported Inkling 2 Mini and
+Qwen4 text inference on macOS 15 or later and adds CPU training for Qwen4
+mixer LoRA adapters.
+
+### What changed
+
+- Metal runs weight products and attention for both families and the
+  DeltaNet recurrence for Qwen4. The Qwen4 route accepts split trunks and
+  companion MTP heads. All four Inkling 2 Mini and all four Qwen4-35B-A3B
+  entries in the [model roster](docs/model-support.md#overview) passed the
+  macOS ARM64 chat smoke.
+
+- Train Qwen4 mixer LoRA adapters on the CPU with next-token cross-entropy and f16 or f32 KV. Training keeps the forward pass's sparse attention selections, and `--info fit` reports the extra RAM needed for the training window.
+
+### Behaviour changes
+
+- The default `--gpu auto` selects Metal for supported files on macOS 15
+  or later. Use `--gpu off` to select CPU inference. When Inkling 2 Mini
+  falls back to the CPU, `--info fit` reports the host memory verdict.
+
+### Gates
+
+- macOS Metal on Apple M1 passed the full release gate with zero unlisted
+  skips, including conformance, the Gemma compatibility matrix, the Metal
+  soak, all five real-file tolerance cases, and the canonical T3 Metal
+  suite. [macOS gate record](docs/device-runs-2026-12-13/macos-arm64-metal/macos-gates.md)
+- Linux CUDA on the NVIDIA GeForce RTX 5060 Ti passed all 37 device-gate
+  steps, the release smoke and activation probe, and the root suite with zero
+  unlisted skips. Both Inkling memory-squeeze checks passed, and all 12 Linux
+  Tier 1 cells matched their pins. [Linux gate record](docs/device-runs-2026-12-13/linux-x86_64-cuda/release-1.25.1.md)
+
+### Known limits
+
+- Metal support covers the admitted text layouts. See the [support
+  matrix](MANUAL.md#support-matrix) for placement and context limits.
+  Qwen4 LoRA training is CPU-only.
+- Windows CUDA validation was not run for v1.25.1 because Windows CUDA
+  hardware was unavailable.
+
 ## v1.25.0 - 2026-12-12
 
 Runner 1.25.0 adds Qwen4-35B-A3B MoE support on CPU and CUDA (hyper-connections, DeltaNet, Qwen Sparse Attention with paged host backing up to 1M context, Layer-1 per-layer embeddings, multi-token prediction, and control-tag thinking and tool-call parsing), adds CUDA decode microbatching for dense, MoE, and LoRA workloads, and hardens multi-slot VRAM accounting and release-gate provenance.

@@ -99,25 +99,22 @@ def test_a_run_without_checkpoints_records_none(runner_bin, fixture):
     assert "checkpoints" not in rec and "checkpoint_chain" not in rec
 
 
-def test_resumed_runs_are_the_straight_run_byte_for_byte_in_a_t3_build(runner_bin, fixture):
+def test_resumed_runs_are_the_straight_run_byte_for_byte_in_a_t3_build(t3_runner_bin, fixture):
     """The kill switch of segment replay, as a gate: if a resumed run were not byte-exact, segments could not be
     chained. Straight at -t 2; resumed at -t 4 from steps 1, 3 and 6 of 8, with warmup and a cosine schedule."""
-    v = subprocess.run([str(runner_bin), "--version"], capture_output=True, text=True, timeout=20).stdout
-    if "(t3)" not in v:
-        pytest.skip("a T3 build's gate (make T3=1): a default build is exact on its own binary only")
     sched = ["--lr-warmup", 2, "--lr-schedule", "cosine", "--lr-floor", "0.1"]
     straight = fixture / "s.gguf"
-    _run(runner_bin, [*_recipe(fixture, 8, 1), *sched, "-t", 2, "--train-out", straight])
+    _run(t3_runner_bin, [*_recipe(fixture, 8, 1), *sched, "-t", 2, "--train-out", straight])
     for cut in (1, 3, 6):
         out = fixture / ("r%d.gguf" % cut)
-        _run(runner_bin, [*_recipe(fixture, 8, 1), *sched, "-t", 4, "--train-resume", _ck(straight, cut),
+        _run(t3_runner_bin, [*_recipe(fixture, 8, 1), *sched, "-t", 4, "--train-resume", _ck(straight, cut),
                           "--train-out", out])
         for k in range(cut + 1, 9):
             assert _sha(_ck(out, k)) == _sha(_ck(straight, k)), (cut, k, "adapter")
             assert _sha(str(_ck(out, k)) + ".optim") == _sha(str(_ck(straight, k)) + ".optim"), (cut, k, "optim")
         assert _sha(out) == _sha(straight), (cut, "final")
     ctl = fixture / "c.gguf"            # the live control: another lr is another adapter
-    _run(runner_bin, [*[x if x != "3e-3" else "2e-3" for x in _recipe(fixture, 8, 1)], *sched, "-t", 2,
+    _run(t3_runner_bin, [*[x if x != "3e-3" else "2e-3" for x in _recipe(fixture, 8, 1)], *sched, "-t", 2,
                       "--train-out", ctl])
     assert _sha(ctl) != _sha(straight)
 
