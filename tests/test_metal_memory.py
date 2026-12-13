@@ -196,22 +196,48 @@ def test_this_process_returns_its_memory_across_unload(tmp_path):
     sys.platform != "darwin" or int(platform.mac_ver()[0].split(".")[0] or 0) < 15,
     reason="the hybrid Metal libraries require macOS 15 or later",
 )
+def test_inkling2_metal_fit_reports_cpu_when_device_budget_is_too_small(runner_bin, tmp_path, monkeypatch):
+    from inkling2_tiny import _kvs, _tensors, _write
+
+    model = _write(tmp_path / "toy.gguf", _kvs(), _tensors(dense="bf16"))
+    for name in ("RUNNER_INKLING2_CUDA", "RUNNER_INKLING2_METAL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("RUNNER_INKLING2_CUDA_TEST_FREE", "1")
+    args = [runner_bin, "-m", model, "--gpu", "auto", "-c", "128", "-b", "8", "-t", "2", "--kv", "f32"]
+    fit = subprocess.run([*args, "--info", "fit", "--format", "json"], capture_output=True, timeout=60)
+    data = json.loads(fit.stdout)
+    assert data["detail"]["inkling2_loop"]["device"]["placed"] == "cpu"
+    assert data["plans"]["host"]["code"] == "fits"
+    assert data["plans"]["device"]["code"] == "does_not_fit"
+    assert (fit.returncode, data["verdict"]["code"], data["verdict"]["plan"]) == (0, "fits", "host")
+
+    score = subprocess.run([*args, "--score", "-p", "hello world one two three"],
+                           capture_output=True, timeout=60)
+    assert score.returncode == 0 and json.loads(score.stdout)["logprobs"], score.stderr
+    assert b"running on the CPU" in score.stderr, score.stderr
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or int(platform.mac_ver()[0].split(".")[0] or 0) < 15,
+    reason="the hybrid Metal libraries require macOS 15 or later",
+)
 @pytest.mark.parametrize("family", ["inkling2", "qwen4"])
 @pytest.mark.parametrize("fault", [False, True], ids=["healthy", "failed"])
-def test_hybrid_metal_returns_its_memory_across_unload(runner_bin, tmp_path, family, fault):
+def test_hybrid_metal_returns_its_memory_across_unload(runner_bin, tmp_path, monkeypatch, family, fault):
+    monkeypatch.delenv("RUNNER_INKLING2_METAL", raising=False)
+    monkeypatch.delenv("RUNNER_QWEN4_METAL", raising=False)
     model = tmp_path / "toy.gguf"
     env = {SEAM: "1"}
     if family == "inkling2":
         from inkling2_tiny import _kvs, _tensors, _write
         _write(model, _kvs(), _tensors(dense="bf16"))
-        env["RUNNER_INKLING2_METAL"] = "1"
         if fault:
             env["RUNNER_INKLING2_CUDA_TEST_ATTN_FAIL"] = "0"
         banner = "inkling2_loop: the weights on Metal"
     else:
         from test_qwen4_qsa import make
         make(model)
-        env.update(RUNNER_QWEN4_METAL="1", RUNNER_ALLOW_UNVERIFIED_QWEN4="1")
+        env["RUNNER_ALLOW_UNVERIFIED_QWEN4"] = "1"
         if fault:
             env["RUNNER_TEST_METAL_QWEN4_ATTN_FAILURE"] = "command"
         banner = "Qwen4 Metal projections active; Metal attention"

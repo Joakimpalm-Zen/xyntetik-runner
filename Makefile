@@ -4249,7 +4249,7 @@ test-metal: export GATE_FAILURES := $(GATE_FAILURES_DIR)/gate-failures-test-meta
 test-metal-qwen4: runner
 ifeq ($(GPU_BACKEND_DEF),-DRUNNER_GPU_METAL)
 test-metal-qwen4: $(TEST_QWEN4_TRAIN_GRAD)
-	RUNNER_ALLOW_UNVERIFIED_QWEN4=1 RUNNER_QWEN4_METAL=1 ./$(TEST_QWEN4_TRAIN_GRAD) $(QWEN4_TRAIN_TOY)-sparse.gguf metal-admission
+	env -u RUNNER_QWEN4_METAL RUNNER_ALLOW_UNVERIFIED_QWEN4=1 ./$(TEST_QWEN4_TRAIN_GRAD) $(QWEN4_TRAIN_TOY)-sparse.gguf metal-admission
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/metal-qwen4.xml tests/test_metal_qwen4.py
 	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/metal-qwen4.xml
 else

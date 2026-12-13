@@ -226,12 +226,13 @@ def set_metal_opt_in(world, architecture, switch):
     roster["rows"][0]["architecture"] = architecture
     mt.save(roster, world["roster"])
     manifest = json.loads(world["manifest"].read_text())
-    manifest["rows"]["toy-q8_0"] = {"backend_env": {"metal": {switch: "1"}}}
+    manifest["rows"]["toy-q8_0"] = {"backend_env": {"metal": {switch: "1"}}} if switch else {}
     world["manifest"].write_text(json.dumps(manifest))
 
 
-def test_inkling_metal_records_the_opted_in_bind(world):
-    set_metal_opt_in(world, "inkling2_loop", "RUNNER_INKLING2_METAL")
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_inkling_metal_records_the_bind(world, opt_in):
+    set_metal_opt_in(world, "inkling2_loop", "RUNNER_INKLING2_METAL" if opt_in else None)
     env = {"FAKE_RUNNER_INKLING2": "1", "RUNNER_INKLING2_CUDA": None,
            "RUNNER_INKLING2_METAL": None}
     assert smoke(world, "--backend", "metal", "--pin", env=env).returncode == 0
@@ -243,8 +244,9 @@ def test_inkling_metal_records_the_opted_in_bind(world):
 @pytest.mark.parametrize("recurrence,crlf,offloaded", [
     ("Metal", None, True), ("Metal", "1", True), ("host", None, False), (None, None, False),
 ])
-def test_qwen4_metal_requires_projections_attention_and_recurrence(world, recurrence, crlf, offloaded):
-    set_metal_opt_in(world, "qwen4exp", "RUNNER_QWEN4_METAL")
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_qwen4_metal_requires_projections_attention_and_recurrence(world, recurrence, crlf, offloaded, opt_in):
+    set_metal_opt_in(world, "qwen4exp", "RUNNER_QWEN4_METAL" if opt_in else None)
     env = {"FAKE_RUNNER_QWEN4": recurrence, "FAKE_RUNNER_CRLF": crlf, "RUNNER_QWEN4_METAL": None}
     assert smoke(world, "--backend", "metal", "--pin", env=env).returncode == 0
     run = smoke(world, "--backend", "metal", "--record", env=env)

@@ -8289,8 +8289,8 @@ static const char *model_gpu_decline_why(const model_t *m, char *buf, size_t n) 
 // R22.11 PR 3a: whether this build's device backend would take the model at all, by the checks the device start
 // itself makes that need no driver: the load's (model_gpu_decline_why) and the backend's own admission (gpu_takes,
 // the function gpu_init calls). Asked before the context is fixed, so a route held for a device is one the backend
-// takes: Metal declines qwen4exp and runs it on the CPU, and a load there is no longer held for a device it never
-// gets. Quiet: gpu_init and runtime_gpu_admit print the reason when the load reaches them.
+// takes. Qwen4's hybrid Metal graph uses the host's context cap. Quiet: gpu_init and
+// runtime_gpu_admit print the reason when the load reaches them.
 static bool model_device_admits(const model_t *m) {
     char why[sizeof m->route_fallback];
     return !model_gpu_decline_why(m, why, sizeof why) && gpu_takes(m, false);

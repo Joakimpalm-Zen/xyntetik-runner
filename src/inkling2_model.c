@@ -17,7 +17,7 @@
 #define INK2_DEV "Metal"
 #define INK2_BACKEND "metal"
 #define INK2_METAL 1
-#define INK2_DEVICE_HELP "RUNNER_INKLING2_METAL=1 opts the fast route into Metal"
+#define INK2_DEVICE_HELP "Metal requires macOS 15 or later; RUNNER_INKLING2_METAL=0 selects CPU"
 #else
 #define INK2_DEV "CUDA"
 #define INK2_BACKEND "cuda"
@@ -27,12 +27,19 @@
 
 static bool ink2_device_requested(void) {
 #ifdef RUNNER_GPU_METAL
-    // Remove this switch when the Metal route is admitted by default.
-    const char *on = getenv("RUNNER_INKLING2_METAL");
+    if (__builtin_available(macOS 15.0, *)) {
+        // Keep explicit settings during the transition to auto; retire the
+        // override once existing deployments have migrated to --gpu off.
+        const char *on = getenv("RUNNER_INKLING2_METAL");
+        if (on) return !strcmp(on, "1");
+        const char *cuda = getenv("RUNNER_INKLING2_CUDA");
+        return !cuda || strcmp(cuda, "1") != 0;
+    }
+    return false;
 #else
     const char *on = getenv("RUNNER_INKLING2_CUDA");
-#endif
     return on && !strcmp(on, "1");
+#endif
 }
 
 static bool ink2_device_budget(int reserve_pct, size_t held, model_gpu_budget_info *out) {
@@ -1244,8 +1251,10 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
             fprintf(stderr, "note: no CUDA device for inkling2_loop; running on the CPU\n");
             return 0;
         }
-#endif
+        fprintf(stderr, "note: inkling2_loop is running on the CPU; " INK2_DEVICE_HELP "\n");
+#else
         fprintf(stderr, "note: inkling2_loop runs on the CPU by default; " INK2_DEVICE_HELP "\n");
+#endif
         return 0;
     }
     if (r->route != 'F') {
@@ -2292,6 +2301,9 @@ static void ink2_json_tail(fj *w, const ink2_json_host *h, const ink2_dev_terms 
     const bool sized = h->avail > 0;
     const char *host_code = !sized ? "unknown" : h->total <= h->avail ? "fits" : "does_not_fit";
     const bool dev = t || dev_code;
+    // A constrained Metal placement falls back to CPU in cuda_bind. Keep
+    // the device estimate as a diagnostic and report the host verdict.
+    const bool use_dev = dev && !(INK2_METAL && t && t->placed == 'C');
     const char *dev_kv = t ? nodev_msg_or_kv : NULL;
     fj_obj(w, "detail");
     fj_obj(w, "inkling2_loop");
@@ -2372,10 +2384,10 @@ static void ink2_json_tail(fj *w, const ink2_json_host *h, const ink2_dev_terms 
     fj_end(w);
 
     fj_obj(w, "verdict");
-    fj_str(w, "code", dev ? (t ? dev_code : "unknown") : host_code);
-    fj_str(w, "plan", dev ? "device" : "host");
-    fj_str(w, "kv_format", dev ? dev_kv : kv_kind_code(h->kind));
-    fj_i64_or_null(w, "spare_bytes", !dev && sized, fj_spare(h->avail, h->total));
+    fj_str(w, "code", use_dev ? (t ? dev_code : "unknown") : host_code);
+    fj_str(w, "plan", use_dev ? "device" : "host");
+    fj_str(w, "kv_format", use_dev ? dev_kv : kv_kind_code(h->kind));
+    fj_i64_or_null(w, "spare_bytes", !use_dev && sized, fj_spare(h->avail, h->total));
     fj_end(w);
 
     fj_arr(w, "notes");
@@ -2485,7 +2497,7 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     if (t.placed == 'C' && !t.total_b) {
         TXT("  device        the CPU: %s\n", dwhy);
         if (w) ink2_json_tail(w, &jh, NULL, NULL, "runs_on_cpu", dwhy);
-        return 0;
+        return INK2_METAL && avail && total > avail ? 1 : 0;
     }
     const size_t rest = t.reserved + t.small + t.slots + t.kept + t.prompt_b;
     char tl[200] = "";
@@ -2587,7 +2599,8 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     TXT("  dev verdict   %s%s\n", dv, dvx);
     if (w) ink2_json_tail(w, &jh, &t, !strcmp(dv, "FITS") ? "fits" : strcmp(dv, "DOES NOT FIT") ? "fits_with_kv" : "does_not_fit",
                           NULL, dv_kind == INK2_KV_Q8 ? "q8" : dv_kind == INK2_KV_RT ? "f32_round_trip" : "f32");
-    return (avail && total > avail) || t.placed == 'C' || (t.placed == 'M' && !mp->cpu_moe) ? 1 : 0;
+    return (avail && total > avail) || (!INK2_METAL && t.placed == 'C') ||
+           (t.placed == 'M' && !mp->cpu_moe) ? 1 : 0;
 }
 #undef TXT
 

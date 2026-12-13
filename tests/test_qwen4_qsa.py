@@ -9,7 +9,7 @@ RUNNER_QSA_REPLAY:
   - a run's own selection replayed gives the same bytes and counts every imposed selection, none differing;
   - one changed group changes that row's output only, is counted, and is written by RUNNER_REPLAY_DIFFS;
   - the chunked score and the wide route select what the solo score selects;
-  - the context past top_k stays held on CUDA unless RUNNER_ALLOW_UNVERIFIED_QWEN4=1 is set; a Metal build declines qwen4exp and runs on CPU;
+  - the context past top_k stays held on CUDA unless RUNNER_ALLOW_UNVERIFIED_QWEN4=1 is set; Metal also keeps the host context cap;
   - the toy's geometry is not a checked one, so every route needs the developer switch, and says why;
   - counted as checked (RUNNER_TEST_QWEN4_CHECKED_TOY=1), it loads on the CPU route unasked, through the load path;
   - session images refuse a model whose index lives beside its KV rows;
@@ -37,9 +37,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 from _no_device import NO_DEVICE  # noqa: E402
 
-# whether this build's device backend takes qwen4exp: CUDA does; Metal declines it in its admission (metal.m) and
-# runs it on the CPU, so a Metal build has no device route to hold (R22.11 PR 3a)
-BACKEND_TAKES_QWEN4 = sys.platform != "darwin"
+# The CUDA admission and initialization seams are specific to its device route.
+HAS_CUDA_ROUTE = sys.platform != "darwin"
 TEXT = ("hello world one two three four five six seven eight nine ten hello world one two "
         "three four five six seven eight nine ten hello world")
 GB = 2   # the budget in groups: top_k 8 / ratio 4
@@ -377,7 +376,7 @@ def test_wide_route_needs_the_chunked_host_score(runner_bin, sparse):
 
 def test_context_past_top_k_is_admitted_on_cuda_and_on_cpu(runner_bin, sparse):
     # R22.13: CUDA admits QSA up to the checked cap (33,215, same as CPU), with no top_k hold
-    # in --info fit or at load; a Metal build declines qwen4exp and runs on CPU at its cap.
+    # in --info fit or at load; the hybrid Metal graph uses the same host context cap.
     rc, out, err = run(runner_bin, sparse, "--info", "fit", "-c", "64", **NO_DEVICE,
                        RUNNER_TEST_QWEN4_DEVICE_ROUTE=1, RUNNER_ALLOW_UNVERIFIED_QWEN4=0)
     fit_out = out.decode("utf-8", "replace")
@@ -392,22 +391,24 @@ def test_context_past_top_k_is_admitted_on_cuda_and_on_cpu(runner_bin, sparse):
 def test_a_backend_that_declines_the_model_leaves_the_cpu_cap(runner_bin, sparse):
     """R22.11 PR 3a: the route is decided after the backend has said whether it takes the model, by the same
     admission its device start makes (gpu_takes). A backend that declines it (by the decline seam on a CUDA build;
-    for real on a Metal build) runs it on the CPU at the CPU's cap with no --gpu off and no hold, and says why
+    by its route override on a Metal build) runs it on the CPU at the CPU's cap with no --gpu off and no hold, and says why
     once."""
     seams = dict(RUNNER_TEST_QWEN4_DEVICE_ROUTE=1, RUNNER_ALLOW_UNVERIFIED_QWEN4=1)
-    if BACKEND_TAKES_QWEN4:
+    if HAS_CUDA_ROUTE:
         seams["RUNNER_TEST_GPU_DECLINE"] = 1
+    else:
+        seams["RUNNER_QWEN4_METAL"] = 0
     rc, out, err = run(runner_bin, sparse, "-p", "hi", "-n", "1", "-c", "64", **seams)
     assert rc == 0 and out and "--gpu off admits more" not in err, err[-400:]
     # the reason prints EXACTLY once (the route's ask is quiet, the start's is aloud: a flag left set would
     # silence it, one never set would print it twice), and a declined model opens no device: no backend or
     # driver line beside it
     gpu_lines = [l for l in err.splitlines() if l.startswith("gpu:")]
-    reason = "declined by RUNNER_TEST_GPU_DECLINE" if BACKEND_TAKES_QWEN4 else "is not on the metal backend yet"
+    reason = "declined by RUNNER_TEST_GPU_DECLINE" if HAS_CUDA_ROUTE else "is not on the metal backend yet"
     assert len(gpu_lines) == 1 and reason in gpu_lines[0], gpu_lines
 
 
-@pytest.mark.skipif(not BACKEND_TAKES_QWEN4, reason="a Metal build declines qwen4exp: no device start to fail")
+@pytest.mark.skipif(not HAS_CUDA_ROUTE, reason="the CUDA device-start failure seam")
 def test_a_device_start_that_fails_leaves_the_cpu_cap(runner_bin, sparse):
     """When the device does not start (the seam stands in for a device, and none is visible), the CPU fallback
     still runs a prompt longer than top_k (8 tokens on this toy)."""

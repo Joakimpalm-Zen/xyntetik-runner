@@ -80,6 +80,9 @@ if "--serve" in argv:
         elif os.environ.get("FAKE_RUNNER_INKLING2"):
             inkling_backend = next((name for name in ("CUDA", "METAL")
                                     if os.environ.get(f"RUNNER_INKLING2_{name}") == "1"), None)
+            if not inkling_backend and not os.environ.get("FAKE_RUNNER_CAPS"):
+                if os.environ.get("RUNNER_INKLING2_METAL") is None:
+                    inkling_backend = "METAL"
             if inkling_backend:
                 name = inkling_backend.title() if inkling_backend == "METAL" else inkling_backend
                 print(f"inkling2_loop: the weights on {name} (Fake GPU): 12 tensors, 0.001 GB, their stored rows; "
@@ -87,7 +90,7 @@ if "--serve" in argv:
             else:
                 print("note: inkling2_loop runs on the CPU", file=sys.stderr, flush=True)
         elif os.environ.get("FAKE_RUNNER_QWEN4"):
-            if os.environ.get("RUNNER_QWEN4_METAL") == "1":
+            if os.environ.get("RUNNER_QWEN4_METAL", "1") == "1":
                 recurrence = os.environ["FAKE_RUNNER_QWEN4"]
                 banner = ("gpu: Qwen4 Metal projections active; Metal attention and "
                           f"{recurrence} DeltaNet recurrence")

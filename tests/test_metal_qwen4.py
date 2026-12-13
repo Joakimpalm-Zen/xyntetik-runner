@@ -15,13 +15,18 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True)
+def clear_metal_override(monkeypatch):
+    monkeypatch.delenv("RUNNER_QWEN4_METAL", raising=False)
+
+
 @pytest.mark.parametrize("kv", ["f16", "f32"])
 def test_metal_qwen4_projections_keep_sparse_score_and_draft(runner_bin, tmp_path, kv):
     model = make(tmp_path / "metal-qwen4.gguf", QWEN4EXP_TEST_MTP="1")
     args = ("--score", "-p", TEXT[:46], "-c", "128", "-b", "8", "-t", "2", "--kv", kv)
     rc, cpu, err = run(runner_bin, model, *args, "--gpu", "off")
     assert rc == 0, err
-    metal_env = dict(RUNNER_QWEN4_METAL=1, RUNNER_DEBUG_ROUTE=1)
+    metal_env = dict(RUNNER_DEBUG_ROUTE=1)
     rc, gpu, err = run(runner_bin, model, *args, **metal_env)
     assert rc == 0 and "Qwen4 Metal projections active" in err, err
     c, g = json.loads(cpu), json.loads(gpu)
@@ -43,8 +48,7 @@ def test_metal_qwen4_projections_keep_sparse_score_and_draft(runner_bin, tmp_pat
 @pytest.mark.parametrize("stage", ["workspace", "encoder", "command"])
 def test_metal_qwen4_attention_failure_aborts_score(runner_bin, sparse, stage):
     args = ("--score", "-p", TEXT[:46], "-c", "128", "-b", "8", "-t", "2")
-    rc, out, err = run(runner_bin, sparse, *args, RUNNER_QWEN4_METAL=1,
-                       RUNNER_TEST_METAL_QWEN4_ATTN_FAILURE=stage)
+    rc, out, err = run(runner_bin, sparse, *args, RUNNER_TEST_METAL_QWEN4_ATTN_FAILURE=stage)
     assert "Metal attention and" in err, err
     assert rc != 0 and json.loads(out)["logprobs"] == [], (rc, out, err)
     assert f"Qwen4 Metal attention failed at {stage}" in err, err
@@ -52,7 +56,7 @@ def test_metal_qwen4_attention_failure_aborts_score(runner_bin, sparse, stage):
 
 def test_metal_qwen4_fit_charges_private_workspace_for_each_slot(runner_bin, sparse):
     args = ("--info", "fit", "--format", "json", "-c", "128", "-b", "8", "-t", "2")
-    env = dict(RUNNER_QWEN4_METAL=1, RUNNER_DEBUG_VRAM=1)
+    env = dict(RUNNER_DEBUG_VRAM=1)
     rc, out, err = run(runner_bin, sparse, *args, "--gpu", "off", **env)
     assert rc == 0, err
     cpu = json.loads(out)
@@ -78,7 +82,7 @@ def test_metal_qwen4_server_reports_its_expert_route(runner_bin, sparse, tmp_pat
     from harness import RunnerServer
 
     cpu_note = "its experts are running on the CPU"
-    env = dict(os.environ, RUNNER_ALLOW_UNVERIFIED_QWEN4="1", RUNNER_QWEN4_METAL="1")
+    env = dict(os.environ, RUNNER_ALLOW_UNVERIFIED_QWEN4="1")
     for gpu in ("off", "auto"):
         log = tmp_path / f"server-{gpu}.log"
         with RunnerServer(runner_bin, str(sparse), ctx=64,
@@ -90,3 +94,20 @@ def test_metal_qwen4_server_reports_its_expert_route(runner_bin, sparse, tmp_pat
             assert cpu_note not in banner
         else:
             assert cpu_note in banner
+
+
+@pytest.mark.parametrize("control", ["disabled", "startup-failure"])
+def test_metal_qwen4_auto_can_use_cpu(runner_bin, sparse, control):
+    args = ("--score", "-p", TEXT[:46], "-c", "128", "-b", "8", "-t", "2")
+    rc, cpu, err = run(runner_bin, sparse, *args, "--gpu", "off")
+    assert rc == 0, err
+    env = ({"RUNNER_QWEN4_METAL": "0"} if control == "disabled"
+           else {"RUNNER_METAL_INIT_INJECT_FAILURE": "device"})
+    rc, out, err = run(runner_bin, sparse, *args, "--gpu", "auto", **env)
+    assert rc == 0, err
+    actual, expected = json.loads(out), json.loads(cpu)
+    assert actual["tokens"] == expected["tokens"]
+    assert actual["logprobs"] == expected["logprobs"]
+    assert "Qwen4 Metal projections active" not in err, err
+    if control == "startup-failure":
+        assert "Qwen4 Metal projections could not start; using CPU" in err, err
