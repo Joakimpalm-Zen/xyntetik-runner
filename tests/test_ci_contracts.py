@@ -2209,3 +2209,90 @@ class TestStdoutByLine(unittest.TestCase):
         # Windows' C runtime treats _IOLBF as full buffering, so line buffering there is no buffering
         self.assertRegex(h, r"#ifdef _WIN32\s+setvbuf\(stdout, NULL, _IONBF, 0\);\s+#else\s+"
                             r"setvbuf\(stdout, NULL, _IOLBF, 0\);")
+
+
+
+class TestSanitizedSharding(unittest.TestCase):
+    """Issue #1164: suite-sanitized shards the root pytest list across two parallel
+    jobs by file so each shard finishes comfortably within SAN_PYTEST_TIMEOUT while
+    running 100% of root+client tests under tests/sanitizer_reports.py."""
+
+    @staticmethod
+    def _load_plugin():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "sanitizer_reports_under_test", ROOT / "tests" / "sanitizer_reports.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_parse_shard_valid_and_invalid(self):
+        mod = self._load_plugin()
+        self.assertEqual(mod.parse_shard("1/2"), (1, 2))
+        self.assertEqual(mod.parse_shard("2/2"), (2, 2))
+        self.assertEqual(mod.parse_shard("1/1"), (1, 1))
+        for bad in ("", "0/2", "3/2", "1/0", "abc", "1/2/3", "-1/2"):
+            with self.assertRaises(ValueError, msg=bad):
+                mod.parse_shard(bad)
+
+    def test_shard_paths_partitions_every_root_test_file_once(self):
+        mod = self._load_plugin()
+        make = (ROOT / "Makefile").read_text(encoding="utf-8")
+        m = re.search(r"^ROOT_PYTEST_TESTS\s*=\s*\\\n((?:[ \t]+[^\n]+\n)+)", make, re.M)
+        self.assertIsNotNone(m)
+        files = [tok for line in m.group(1).splitlines()
+                 for tok in line.replace("\\", "").split() if tok]
+        self.assertGreater(len(files), 100)
+        s1 = mod.shard_paths(files, 1, 2)
+        s2 = mod.shard_paths(files, 2, 2)
+        self.assertEqual(s1 & s2, set())
+        self.assertEqual(s1 | s2, set(files))
+        self.assertLessEqual(abs(len(s1) - len(s2)), 1)
+
+    def test_collection_hook_keeps_files_whole_and_complete(self):
+        mod = self._load_plugin()
+        class FakeItem:
+            def __init__(self, path, name):
+                self.path = path
+                self.name = name
+        class FakeHook:
+            def __init__(self):
+                self.deselected = []
+            def pytest_deselected(self, items):
+                self.deselected.extend(items)
+        class FakeConfig:
+            def __init__(self, shard):
+                self._shard = shard
+                self.hook = FakeHook()
+            def getoption(self, name, default=None):
+                return self._shard if name == "sanitizer_shard" else default
+        base = [
+            FakeItem(ROOT / "tests" / "test_a.py", "a1"),
+            FakeItem(ROOT / "tests" / "test_a.py", "a2"),
+            FakeItem(ROOT / "tests" / "test_b.py", "b1"),
+            FakeItem(ROOT / "tests" / "test_c.py", "c1"),
+            FakeItem(ROOT / "tests" / "test_c.py", "c2"),
+            FakeItem(ROOT / "tests" / "test_d.py", "d1"),
+        ]
+        items1, cfg1 = list(base), FakeConfig("1/2")
+        items2, cfg2 = list(base), FakeConfig("2/2")
+        mod.pytest_collection_modifyitems(None, cfg1, items1)
+        mod.pytest_collection_modifyitems(None, cfg2, items2)
+        names1 = [x.name for x in items1]
+        names2 = [x.name for x in items2]
+        self.assertEqual(names1, ["a1", "a2", "c1", "c2"])
+        self.assertEqual(names2, ["b1", "d1"])
+        self.assertEqual([x.name for x in cfg1.hook.deselected], ["b1", "d1"])
+        self.assertEqual([x.name for x in cfg2.hook.deselected], ["a1", "a2", "c1", "c2"])
+
+    def test_workflow_shards_suite_sanitized_in_two_with_unique_artifacts(self):
+        wf = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        job = wf.split("\n  suite-sanitized:\n", 1)[1].split("\n  # ", 1)[0]
+        self.assertIn("name: suite-sanitized-${{ matrix.shard }}", job)
+        self.assertIn("fail-fast: false", job)
+        self.assertIn("shard: [1, 2]", job)
+        self.assertIn("SAN_PYTEST_SHARD=${{ matrix.shard }}/2", job)
+        self.assertIn("suite-sanitized-${{ matrix.shard }} -- make", job)
+        self.assertIn("name: ci-reports-${{ github.job }}-${{ matrix.shard }}-${{ runner.os }}", job)
+        make = (ROOT / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("-p sanitizer_reports $(SAN_PYTEST_SHARD_ARG)", make)

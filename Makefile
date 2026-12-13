@@ -5474,9 +5474,11 @@ test-python: test-python-deps runner runner-turn-guard $(TMPL_CONF_RENDER) $(DIF
 SAN_PYTEST_ENV = CUDA_VISIBLE_DEVICES=-1 RUNNER_TEST_TIMEOUT_SCALE=8 \
                  ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 \
                  LSAN_OPTIONS=suppressions=$(CURDIR)/tests/lsan.supp PYTHONPATH=tests
+SAN_PYTEST_SHARD ?=
+SAN_PYTEST_SHARD_ARG = $(if $(SAN_PYTEST_SHARD),--sanitizer-shard=$(SAN_PYTEST_SHARD),)
 test-python-sanitized: debug
 	@rc=0; $(MAKE) --no-print-directory test-python RUNNER_COPY_FROM=runner-debug \
-	    ROOT_PYTEST_ENV="$(SAN_PYTEST_ENV)" ROOT_PYTEST_ARGS="-p sanitizer_reports" \
+	    ROOT_PYTEST_ENV="$(SAN_PYTEST_ENV)" ROOT_PYTEST_ARGS="-p sanitizer_reports $(SAN_PYTEST_SHARD_ARG)" \
 	    ROOT_PYTEST_TIMEOUT=$(SAN_PYTEST_TIMEOUT) || rc=$$?; \
 	  $(MAKE) --no-print-directory runner; exit $$rc
 SAN_PYTEST_TIMEOUT ?= 7200
