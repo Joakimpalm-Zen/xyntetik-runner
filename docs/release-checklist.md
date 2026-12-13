@@ -202,7 +202,7 @@ runner in place for the rest of the release suite. On Linux, put
 make STRICT=1 debug
 make STRICT=1 T3=1 runner
 cp runner .build/release-runner-t3
-export RUNNER_TEST_T3_BIN="$PWD/.build/release-runner-t3"
+export XR_T3_TEST_BIN="$PWD/.build/release-runner-t3"
 make STRICT=1 runner
 ```
 

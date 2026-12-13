@@ -27,12 +27,12 @@ def runner_bin():
 @pytest.fixture(scope="module")
 def t3_runner_bin(runner_bin):
     """Use the separately built T3 runner when a release suite supplies it."""
-    configured = os.environ.get("RUNNER_TEST_T3_BIN")
+    configured = os.environ.get("XR_T3_TEST_BIN")
     exe = pathlib.Path(configured).resolve() if configured else runner_bin
     version = subprocess.check_output([str(exe), "--version"], text=True, timeout=30)
     if "(t3)" not in version:
         if configured:
-            pytest.fail("RUNNER_TEST_T3_BIN must point to a canonical (T3) build")
+            pytest.fail("XR_T3_TEST_BIN must point to a canonical (T3) build")
         pytest.skip("needs a canonical (T3) build: make T3=1 runner")
     return exe
 
