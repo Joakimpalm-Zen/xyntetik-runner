@@ -139,7 +139,9 @@ static void obs_fn(void *ctx, int block, int T, int E, const unsigned char *chos
 static model_t *load_route(const char *path, bool gpu, bool no_factor, int n_batch, const char *route) {
     plat_setenv("RUNNER_INKLING2_ROUTE", route);
     plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_FACTOR", no_factor ? "1" : "");
-    plat_setenv("RUNNER_INKLING2_CUDA", gpu ? "1" : "");   // opt-in until the CUDA forward is complete
+#ifdef RUNNER_GPU_CUDA
+    plat_setenv("RUNNER_INKLING2_CUDA", gpu ? "1" : "");
+#endif
     model_params p;
     memset(&p, 0, sizeof p);
     p.gpu_mode = gpu ? GPU_AUTO : GPU_OFF;
@@ -1435,7 +1437,8 @@ int main(int argc, char **argv) {
         test_metal_extended_quants(h);
         test_metal_attention(h);
         gpu_ink2_free(h);
-        unsetenv("RUNNER_INKLING2_METAL");
+        unsetenv("RUNNER_INKLING2_METAL");  // portability: ok (Metal builds are macOS-only)
+        unsetenv("RUNNER_INKLING2_CUDA");   // portability: ok (Metal builds are macOS-only)
         for (int f = 1; f < argc; f++) {
             if (f == 5 || f == 6) continue;  // adapter-only and duplicate context fixture
             model_t *g = load_route(argv[f], true, false, 8, "fast");
