@@ -813,7 +813,10 @@ def test_exact_prefill_then_solo_score_matches_solo_byte_for_byte(runner_bin, sp
         )
 
     # Arm 2 (live negative control): without RUNNER_TEST_SCORE_EXACT_PREFILL=1,
-    # CPU tiled prefill separates from the reference route on this fixture.
+    # CPU tiled prefill separates from the reference route on SIMD builds.
+    # An unoptimised scalar ASan build (`make debug`, -O0 without AVX2/NEON
+    # tiles) sums both routes in the same scalar order, so check its path
+    # counts unconditionally and require logprob separation on non-ASan builds.
     rc2, out2, err2 = run(
         runner_bin, sparse, *common,
         RUNNER_SCORE_CHUNKED=1,
@@ -821,9 +824,14 @@ def test_exact_prefill_then_solo_score_matches_solo_byte_for_byte(runner_bin, sp
     )
     assert rc2 == 0, err2[-600:]
     arm2 = json.loads(out2)
-    assert arm2["logprobs"] != arm0["logprobs"], (
-        "negative control failed: plain tiled prefill did not separate from solo reference"
-    )
+    assert arm2["score_route"]["paths"] == {
+        "keep": {"forwards": 4, "rows_max": 16},
+        "solo": {"forwards": n_scored - 64, "rows_max": 1},
+    }, arm2["score_route"]["paths"]
+    if b"__asan_init" not in runner_bin.read_bytes():
+        assert arm2["logprobs"] != arm0["logprobs"], (
+            "negative control failed: plain tiled prefill did not separate from solo reference"
+        )
 
 
 def test_exact_prefill_refuses_misconfigured_switches(runner_bin, sparse):

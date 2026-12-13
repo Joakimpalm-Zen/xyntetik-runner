@@ -8536,14 +8536,42 @@ static int run_score(cli_opts *o, cli_run *rt, const char *load_path) {
     // when the backend declines the microbatch: the score would be solo.
     int micro = (int)env_i64("RUNNER_SCORE_MICRO", 0, MODEL_BATCH_MAX, 0);
     if (micro == 1) micro = 0;
+    if (micro && !solo) {
+        fprintf(stderr, "error: RUNNER_SCORE_MICRO and RUNNER_SCORE_CHUNKED "
+                "name different routes; set one\n");
+        return 1;
+    }
+    // RUNNER_SCORE_ROWS=N (R22.11), with RUNNER_SCORE_CHUNKED=1: the wide
+    // route, N rows a forward (at most -b), each row's head after a plain
+    // batch forward (model_score_row_logits). The keep route's rows are capped
+    // at 64 because it also files every row's recurrent state for a verify
+    // rollback, which scoring never takes; a file larger than memory reads
+    // its experts once a forward, so the forward's width sets the run's time.
+    // Host route only.
+    int wide = (int)env_i64("RUNNER_SCORE_ROWS", 0, INT_MAX, 0);
+    if (wide && (solo || micro || rt->m.gpu)) {
+        fprintf(stderr, "error: RUNNER_SCORE_ROWS is chunked --score's wide route: it needs "
+                "RUNNER_SCORE_CHUNKED=1 on the host route (--gpu off), without "
+                "RUNNER_SCORE_MICRO\n");
+        return 1;
+    }
+    // Test-only (RUNNER_TEST_SCORE_EXACT_PREFILL): drives chunked --score
+    // (--gpu off) through model_forward_verify (prefill_pass = false,
+    // t_mv_exact = true) to gate CPU reference-route prefill-then-decode byte
+    // identity (tests/test_qwen4_qsa.py, R22 G4 Gate 2); remove if
+    // tests/test_qwen4_qsa.py's score-level check is retired or folded into a
+    // C-only verify gate after R22 admission.
+    const char *ep_env = getenv("RUNNER_TEST_SCORE_EXACT_PREFILL");
+    const bool exact_prefill = ep_env && ep_env[0] && strcmp(ep_env, "0") != 0;
+    if (exact_prefill && (solo || micro || wide || rt->m.gpu)) {
+        fprintf(stderr, "error: RUNNER_TEST_SCORE_EXACT_PREFILL needs "
+                "RUNNER_SCORE_CHUNKED=1 on the host route (--gpu off), without "
+                "RUNNER_SCORE_ROWS or RUNNER_SCORE_MICRO\n");
+        return 1;
+    }
     model_t *mx = NULL;
     model_batch *mb = NULL;
     if (micro) {
-        if (!solo) {
-            fprintf(stderr, "error: RUNNER_SCORE_MICRO and RUNNER_SCORE_CHUNKED "
-                    "name different routes; set one\n");
-            return 1;
-        }
         mx = calloc((size_t)micro - 1, sizeof(model_t));
         model_t *seqs[MODEL_BATCH_MAX] = { &rt->m };
         int loaded = 0;
@@ -8648,34 +8676,6 @@ static int run_score(cli_opts *o, cli_run *rt, const char *load_path) {
     // R4.40: the text is one sequence of n_prompt tokens, scored on the
     // LongRoPE set that length takes from its first position
     model_rope_for_len(&rt->m, n_prompt);
-    // RUNNER_SCORE_ROWS=N (R22.11), with RUNNER_SCORE_CHUNKED=1: the wide
-    // route, N rows a forward (at most -b), each row's head after a plain
-    // batch forward (model_score_row_logits). The keep route's rows are capped
-    // at 64 because it also files every row's recurrent state for a verify
-    // rollback, which scoring never takes; a file larger than memory reads
-    // its experts once a forward, so the forward's width sets the run's time.
-    // Host route only.
-    int wide = (int)env_i64("RUNNER_SCORE_ROWS", 0, INT_MAX, 0);
-    if (wide && (solo || micro || rt->m.gpu)) {
-        fprintf(stderr, "error: RUNNER_SCORE_ROWS is chunked --score's wide route: it needs "
-                "RUNNER_SCORE_CHUNKED=1 on the host route (--gpu off), without "
-                "RUNNER_SCORE_MICRO\n");
-        return 1;
-    }
-    // Test-only (RUNNER_TEST_SCORE_EXACT_PREFILL): drives chunked --score
-    // (--gpu off) through model_forward_verify (prefill_pass = false,
-    // t_mv_exact = true) to gate CPU reference-route prefill-then-decode byte
-    // identity (tests/test_qwen4_qsa.py, R22 G4 Gate 2); remove if
-    // tests/test_qwen4_qsa.py's score-level check is retired or folded into a
-    // C-only verify gate after R22 admission.
-    const char *ep_env = getenv("RUNNER_TEST_SCORE_EXACT_PREFILL");
-    const bool exact_prefill = ep_env && ep_env[0] && strcmp(ep_env, "0") != 0;
-    if (exact_prefill && (solo || micro || wide || rt->m.gpu)) {
-        fprintf(stderr, "error: RUNNER_TEST_SCORE_EXACT_PREFILL needs "
-                "RUNNER_SCORE_CHUNKED=1 on the host route (--gpu off), without "
-                "RUNNER_SCORE_ROWS or RUNNER_SCORE_MICRO\n");
-        return 1;
-    }
     // RUNNER_SCORE_SOLO_FROM=N (R22.11): with RUNNER_SCORE_CHUNKED=1, the
     // positions from N on are scored one token a forward, the decode step's
     // own route, after a chunked prefill of the first N (a long context, then
