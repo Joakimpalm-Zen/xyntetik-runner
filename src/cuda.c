@@ -16131,6 +16131,12 @@ void gpu_ink2_release_view(gpu_ink2 *h, int i) {
 }
 // TEST-ONLY (R4.48.47.4): the next puts' rows off bytes past their allocation's start (0: at it)
 void gpu_ink2_test_put_offset(gpu_ink2 *h, int off) { if (h) h->test_put_off = off; }
+// R4.48.71 (gpu.h): the contraction check is the Metal library's; CUDA's kernels are built without fast math
+bool gpu_ink2_test_contract(gpu_ink2 *h, bool control, const float *a, const float *b, const float *c, const float *d,
+                            float *y0, float *y1, float *y2, int n) {
+    (void)h; (void)control; (void)a; (void)b; (void)c; (void)d; (void)y0; (void)y1; (void)y2; (void)n;
+    return false;
+}
 bool gpu_ink2_test_tiles(const gpu_ink2 *h, int type, bool scaled) {
     return h && type >= 0 && type < KT_N && ink2_segt_fn_f(h, type, scaled) != NULL;
 }

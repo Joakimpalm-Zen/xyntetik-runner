@@ -796,6 +796,26 @@ bool       gpu_batch_tiles_used(const gpu_batch *b);
 // gpu_ink2_get copies tensor i back (rows: the bytes put; scale: the factors put, or NULL). The test-only readback
 // (model_inkling2_cuda_readback) decodes both sides with dequant_row and compares them bit for bit.
 typedef struct gpu_ink2 gpu_ink2;
+#ifdef RUNNER_GPU_METAL
+unsigned long gpu_metal_product_dispatches(void);
+unsigned long gpu_metal_qwen4_attn_dispatches(void);
+unsigned long gpu_metal_qwen4_dn_dispatches(void);
+typedef struct {
+    size_t project_x, project_y, dn_x, dn_y, query_row, heads;
+} gpu_qwen4_scratch_shape;
+gpu_qwen4_scratch_shape gpu_qwen4_metal_scratch_shape(const model_t *m, const gguf_file *g);
+size_t     gpu_qwen4_metal_scratch_bytes(gpu_qwen4_scratch_shape shape, int ctx, int batch);
+bool       gpu_qwen4_metal_requested(const model_t *m);
+bool       gpu_qwen4_metal_bind(model_t *m);
+bool       gpu_qwen4_metal_dn_ready(const model_t *m);
+const float *gpu_qwen4_metal_dn(model_t *m, int layer, int first, int n, const float *alpha);
+const char *gpu_qwen4_metal_detail(const model_t *m);
+// 1 computed, 0 declined before dispatch, -1 execution error.
+int        gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride, float scale);
+int        gpu_qwen4_metal_mm(model_t *m, const gguf_tensor *w, const float *x, int xs, float *y, int ys,
+                             int ni, int no, const float *bias, int cols);
+#endif
+
 gpu_ink2  *gpu_ink2_bind(void);
 int        gpu_ink2_put(gpu_ink2 *h, const void *rows, size_t bytes, const float *scale, int n_scale);
 bool       gpu_ink2_get(gpu_ink2 *h, int i, void *rows, size_t bytes, float *scale, int n_scale);
@@ -881,6 +901,12 @@ bool       gpu_ink2_nvfp4_words_ok(const gpu_ink2 *h, int i);
 void       gpu_ink2_release_view(gpu_ink2 *h, int i);
 // TEST-ONLY (R4.48.47.4): the next puts' rows off bytes past their allocation's start
 void       gpu_ink2_test_put_offset(gpu_ink2 *h, int off);
+// TEST-ONLY (R4.48.71, Metal): the Inkling library's contraction check. Runs k_ink2_contract_probe over n elements
+// (y0 = a*b + c, y1 = a*b - c*d as written, y2 = fma(a, b, c)) through the Inkling library, or with control through one
+// built from the same source without its `#pragma METAL fp contract(off)` line. The caller compares with its own
+// strictly compiled unfused y0, y1 and fmaf y2. False: no handle, or not this backend's (CUDA, none).
+bool       gpu_ink2_test_contract(gpu_ink2 *h, bool control, const float *a, const float *b, const float *c,
+                                  const float *d, float *y0, float *y1, float *y2, int n);
 // TEST-ONLY (R4.48.47.4): whether the sized expert body tiles a stack of this type, scaled or not
 bool       gpu_ink2_test_tiles(const gpu_ink2 *h, int type, bool scaled);
 bool       gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_out, int E, const float *esc,

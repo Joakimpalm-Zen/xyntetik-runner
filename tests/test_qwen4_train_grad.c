@@ -264,10 +264,36 @@ static bool mixer_gradient(model_t *m, const int32_t *tokens, const char *adapte
     return ok && checks == 40;
 }
 
+#ifdef RUNNER_GPU_METAL
+static bool metal_refuses_cpu_training(const char *path) {
+    model_t m;
+    model_params p = {.n_ctx = 40, .n_batch = 8, .n_threads = 2,
+                      .kv_f32 = true, .gpu_mode = GPU_OFF};
+    char why[128] = "";
+    if (!model_load(&m, path, &p)) return false;
+    bool cpu = !model_uses_gpu(&m) && model_lora_train_supported(&m, why, sizeof why);
+    model_free(&m);
+    p.gpu_mode = GPU_AUTO;
+    if (!model_load(&m, path, &p)) return false;
+    bool metal = !strcmp(model_backend_name(&m), "metal");
+    bool refused = !model_lora_train_supported(&m, why, sizeof why) &&
+                   strstr(why, "Qwen4 LoRA training is CPU-only");
+    model_free(&m);
+    if (!cpu || !metal || !refused)
+        fprintf(stderr, "Qwen4 LoRA admission: CPU supported %d, Metal active %d, refusal %d (%s)\n",
+                cpu, metal, refused, why);
+    return cpu && metal && refused;
+}
+#endif
+
 int main(int argc, char **argv) {
     test_stdout_by_line();
     if (argc < 2 || argc > 4 || (argc == 4 && strcmp(argv[3], "sparse"))) return 2;
     f16_init();
+#ifdef RUNNER_GPU_METAL
+    if (argc == 3 && !strcmp(argv[2], "metal-admission"))
+        return metal_refuses_cpu_training(argv[1]) ? 0 : 1;
+#endif
     model_params p = {.n_ctx = argc >= 3 ? 40 : 64, .n_batch = 8, .n_threads = 2,
                       .kv_f32 = argc >= 3, .gpu_mode = GPU_OFF};
     model_t m;

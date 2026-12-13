@@ -838,6 +838,7 @@ typedef struct {
     bool        route_known;
     int         test_route_flip_at;   // RUNNER_TEST_ROUTE_FLIP_AT at load: a forced transition there, -1 none
     void  *gpu;              // active GPU backend context (NULL = CPU path).
+    struct gpu_ink2 *metal_products; // Qwen4 host state with Metal weight projections.
                              // Runtime fallback clears this without implying
                              // that backend-owned resources may be released.
     void  *train_gpu;        // D8 training context (cuda.c): device twin of
@@ -1918,6 +1919,7 @@ typedef struct {
     uint64_t gathered;           // E-series token table: only selected rows are read
     uint64_t hot;                // streamed per token, excluding gathered/unrouted rows
     uint64_t cpu_mv_bytes;       // one pool shared by all server slots
+    uint64_t qwen4_metal_workspace; // private unified-memory buffers, per slot
     uint64_t kv_f16_per_tok, kv_q8_per_tok, kv_fp4_per_tok, kv_k8v4_per_tok;
     uint64_t kv_f16, kv_q8, kv_fp4, kv_k8v4; // at n_ctx; 0 when that KV format is illegal
     uint64_t available;          // RAM available now, 0 = could not tell

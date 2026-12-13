@@ -22,7 +22,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "../src/kernels_metal.h"   // k_metal_src
+#include "metal_library.h"
 
 // The roster is READ OUT OF src/metal.m, not restated here.
 //
@@ -35,27 +35,34 @@
 // file exists to catch, so its roster cannot be a second copy of the backend's.
 //
 // The scan is deliberately literal — the exact `mk_pipeline(dev, lib, @"name")`
-// spelling metal.m uses — so a lookup written some other way shows up as a
-// count that stopped growing rather than as a false pass. MIN_KERNELS below is
+// spelling metal.m uses. The hybrid handle's h->lib selects the strict
+// library. Tables of shared matvec/GEMM names are also read from metal.m. MIN_KERNELS below is
 // the guard against the scan itself failing open.
 enum { MAX_KERNELS = 256, NAME_CAP = 64, MIN_KERNELS = 50 };
 
-static int scan_pipelines(const char *path, char names[][NAME_CAP]) {
+static int scan_pipelines(const char *path, char names[][NAME_CAP], bool strict[]) {
     FILE *f = fopen(path, "r");
     if (!f) return -1;
     char line[1024];
     int n = 0;
+    bool table = false;
     while (fgets(line, sizeof line, f) && n < MAX_KERNELS) {
+        if (strstr(line, "MV_KERNELS[] = {") || strstr(line, "MM_KERNELS[] = {")) table = true;
+        if (table && !strncmp(line, "};", 2)) table = false;
         const char *p = line;
-        while ((p = strstr(p, "mk_pipeline(")) != NULL) {
-            const char *q = strstr(p, "@\"");
-            const char *end = q ? strchr(q + 2, '"') : NULL;
-            if (!q || !end || end - (q + 2) >= NAME_CAP) { p += 12; continue; }
-            size_t len = (size_t)(end - (q + 2));
-            memcpy(names[n], q + 2, len);
+        const char *prefix = table ? "\"k_" : "mk_pipeline(";
+        while (n < MAX_KERNELS && (p = strstr(p, prefix)) != NULL) {
+            const char *name = table ? p + 1 : strstr(p, "@\"");
+            if (name && !table) name += 2;
+            const char *end = name ? strchr(name, '"') : NULL;
+            if (!end || end - name >= NAME_CAP) { p += strlen(prefix); continue; }
+            const char *strict_lib = table ? NULL : strstr(p, "h->lib");
+            strict[n] = strict_lib && strict_lib < name;
+            size_t len = (size_t)(end - name);
+            memcpy(names[n], name, len);
             names[n][len] = 0;
             n++;
-            p = end;
+            p = end + 1;
         }
     }
     fclose(f);
@@ -67,7 +74,8 @@ int main(int argc, char **argv) {
     test_stdout_by_line();
     const char *backend = argc > 1 ? argv[1] : "src/metal.m";
     static char kernels[MAX_KERNELS][NAME_CAP];
-    int n_kernels = scan_pipelines(backend, kernels);
+    static bool strict[MAX_KERNELS];
+    int n_kernels = scan_pipelines(backend, kernels, strict);
     if (n_kernels < 0) {
         fprintf(stderr, "FAIL: cannot read %s — run this from the repo root, "
                 "or pass the backend source as argv[1]\n", backend);
@@ -100,9 +108,22 @@ int main(int argc, char **argv) {
             return 1;
         }
 
-        int missing = 0;
+        id<MTLLibrary> hybrid = nil;
+        if (@available(macOS 15.0, *)) {
+            char why[512] = "";
+            hybrid = ink2_library(dev, false, why, sizeof why);
+            if (!hybrid) {
+                fprintf(stderr, "FAIL: the strict Metal library does not compile: %s\n", why);
+                [lib release];
+                [dev release];
+                return 1;
+            }
+        }
+        int missing = 0, skipped = 0;
         for (int i = 0; i < n_kernels; i++) {
-            id<MTLFunction> fn = [lib newFunctionWithName:
+            id<MTLLibrary> selected = strict[i] ? hybrid : lib;
+            if (!selected) { skipped++; continue; }
+            id<MTLFunction> fn = [selected newFunctionWithName:
                                       [NSString stringWithUTF8String:kernels[i]]];
             if (!fn) {
                 fprintf(stderr, "FAIL: kernel %s is missing from the library "
@@ -125,11 +146,12 @@ int main(int argc, char **argv) {
             [p release];
             [fn release];
         }
+        [hybrid release];
         [lib release];
         [dev release];
         if (missing) return 1;
-        printf("metal shaders: library compiles, %d kernels present "
-               "(roster read from %s)\n", n_kernels, backend);
+        printf("metal shaders: %d kernels present, %d skipped "
+               "(roster read from %s)\n", n_kernels - skipped, skipped, backend);
     }
     return 0;
 }

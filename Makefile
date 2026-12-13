@@ -637,7 +637,7 @@ $(OBJDIR)/mldsa_%.o: src/mldsa/%.c $(wildcard src/mldsa/*.h) src/mldsa.h
 $(OBJDIR)/cuda.o: src/cuda.c $(HDR) src/kernels_ptx.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I src -c $< -o $@
-$(OBJDIR)/metal.o: src/metal.m $(HDR) src/kernels_metal.h
+$(OBJDIR)/metal.o: src/metal.m $(HDR) src/kernels_metal.h src/kernels_metal_ink2.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I src -c $< -o $@
 
@@ -2444,8 +2444,11 @@ INKLING2_TINY_CUDA = $(INKLING2_TINY_DENSE) test-inkling2-tiny-f16.gguf test-ink
 # the tiny model's LoRA adapter (an explicit rule: it is not a --dense variant)
 test-inkling2-tiny-lora.gguf: tests/inkling2_tiny.py
 	$(PYTHON) tests/inkling2_tiny.py $@ --lora
+# R4.48.71: on a Metal build the suite compiles without fast math (Apple clang rejects its NaN and infinity constants
+# under fast math, -Wnan-infinity-disabled); a CUDA build's flags are unchanged
+TEST_INKLING2_CUDA_CFLAGS = $(if $(filter -DRUNNER_GPU_METAL,$(GPU_BACKEND_DEF)),$(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contract=off,$(CFLAGS))
 $(TEST_INKLING2_CUDA): $(TEST_INKLING2_CUDA_SRC) $(HDR)
-	$(CC) $(CFLAGS) -I src $(TEST_INKLING2_CUDA_SRC) -o $@ $(LDFLAGS)
+	$(CC) $(TEST_INKLING2_CUDA_CFLAGS) -I src $(TEST_INKLING2_CUDA_SRC) -o $@ $(LDFLAGS)
 .PHONY: test-inkling2-cuda
 test-inkling2-cuda: $(TEST_INKLING2_CUDA) $(INKLING2_TINY_CUDA)
 	@awk '{printf "memory.current %.2f GiB\n", $$1 / 1073741824}' /sys/fs/cgroup/memory.current 2>/dev/null || true
@@ -2453,6 +2456,15 @@ ifeq ($(GPU_BACKEND_DEF),-DRUNNER_GPU_CUDA)
 	flock $${RUNNER_GPU_LOCK:-/tmp/runner-gpu.lock} ./$(TEST_INKLING2_CUDA) $(INKLING2_TINY_CUDA)
 else
 	@echo "inkling2 cuda: SKIP (CUDA-only backend)"
+endif
+# The shared harness tests the Metal handle, float32 contraction, and
+# prefill/decode parity for the formats exercised by the tiny Inkling files.
+.PHONY: test-inkling2-metal
+test-inkling2-metal: $(TEST_INKLING2_CUDA) $(INKLING2_TINY_CUDA)
+ifeq ($(GPU_BACKEND_DEF),-DRUNNER_GPU_METAL)
+	./$(TEST_INKLING2_CUDA) $(INKLING2_TINY_CUDA)
+else
+	@echo "inkling2 metal: SKIP (Metal-only backend)"
 endif
 # R4.48.9: a BENCH, not a test (not in make test): the device attention core at a decode step on Inkling 2 Mini's
 # attention shape, the production pair against the TEST-ONLY reference kernel (tests/bench_inkling2_cuda_core.c)
@@ -2818,7 +2830,7 @@ test-weight-io-bench:
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/weight-io-bench.xml tests/test_weight_io_bench.py
 	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/weight-io-bench.xml
 
-$(TEST_METAL_SHADERS): tests/test_metal_shaders.m src/kernels_metal.h
+$(TEST_METAL_SHADERS): tests/test_metal_shaders.m src/metal_library.h src/kernels_metal.h src/kernels_metal_ink2.h
 	$(CC) -std=gnu11 -Wall -Wextra -Wno-unused-parameter -I src \
 	    tests/test_metal_shaders.m -o $@ -framework Metal -framework Foundation
 
@@ -2842,7 +2854,7 @@ $(TEST_METAL_KQUANTS): tests/test_metal_kquants.m src/kernels_metal.h $(QUANTS_O
 # metal.m calls plat_ram_available_bytes(): deciding whether a split pays
 # needs to know how much RAM the CPU tail would have to stream through.
 $(TEST_METAL_OWNERSHIP): tests/test_metal_ownership.m src/metal.m src/compat.c $(HDR)
-	$(CC) -std=gnu11 -Wall -Wextra -Wno-unused-parameter -I src \
+	$(CC) -std=gnu11 -Wall -Wextra -Wno-unused-parameter $(GPU_BACKEND_DEF) -I src \
 	    tests/test_metal_ownership.m src/compat.c -o $@ $(LDFLAGS)
 
 # Runs inside `make test` on macOS: a shader that does not compile makes every
@@ -4223,6 +4235,8 @@ test-metal:
 	$(MAKE) --no-print-directory test-metal-kv-q8
 	$(MAKE) --no-print-directory test-metal-qwen35 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-qwen35moe PYTHON="$(PYTHON)"
+	$(MAKE) --no-print-directory test-metal-qwen4 PYTHON="$(PYTHON)"
+	$(MAKE) --no-print-directory test-inkling2-metal PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-mamba2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-lfm2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-olmo2 PYTHON="$(PYTHON)"
@@ -4230,6 +4244,17 @@ test-metal:
 	@sh scripts/gate-summary.sh "$$GATE_FAILURES" test-metal
 test-metal: SHELL := $(GATE_SHELL)
 test-metal: export GATE_FAILURES := $(GATE_FAILURES_DIR)/gate-failures-test-metal
+
+.PHONY: test-metal-qwen4
+test-metal-qwen4: runner
+ifeq ($(GPU_BACKEND_DEF),-DRUNNER_GPU_METAL)
+test-metal-qwen4: $(TEST_QWEN4_TRAIN_GRAD)
+	RUNNER_ALLOW_UNVERIFIED_QWEN4=1 RUNNER_QWEN4_METAL=1 ./$(TEST_QWEN4_TRAIN_GRAD) $(QWEN4_TRAIN_TOY)-sparse.gguf metal-admission
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/metal-qwen4.xml tests/test_metal_qwen4.py
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/metal-qwen4.xml
+else
+	@echo "qwen4 metal: SKIP (Metal-only backend)"
+endif
 
 # olmo2 (OLMo 2 / OLMo 3) on Metal (R4.50.4): post-norm-only blocks (no pre-norms,
 # residual stream fed directly to Q/K/V and SwiGLU), full-width QK-norm over
@@ -5238,6 +5263,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_metal_microbatch_profile.py \
     tests/test_metal_moe_batch.py \
     tests/test_metal_mv_default.py \
+    tests/test_metal_qwen4.py \
     tests/test_metal_split_budget.py \
     tests/test_metal_split_layout.py \
     tests/test_mistral3.py \

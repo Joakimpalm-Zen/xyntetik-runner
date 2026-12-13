@@ -1897,6 +1897,8 @@ static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_
     fj_u64(w, "weights_bytes", f->weights);
     fj_u64(w, "hot_set_bytes", f->hot);
     fj_u64(w, "cpu_matvec_scratch_bytes", f->cpu_mv_bytes);
+    if (f->qwen4_metal_workspace)
+        fj_u64(w, "qwen4_metal_workspace_bytes", f->qwen4_metal_workspace * slots);
     fj_u64_or_null(w, "row_gathered_bytes", f->gathered > 0, f->gathered);
     fj_u64(w, "slots", slots);
     fj_obj(w, "kv_flat_bytes");
@@ -2202,6 +2204,9 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
         printf("  parts         %u files; the sizes below are the whole set's\n", split);
     printf("  weights       %s\n", wb);
     printf("  CPU matvec scratch %.2f MiB (one worker pool)\n", f.cpu_mv_bytes / 1048576.0);
+    if (f.qwen4_metal_workspace)
+        printf("  Qwen4 Metal workspace %.2f MiB (%d slots)\n",
+               f.qwen4_metal_workspace * f.n_seq / 1048576.0, f.n_seq);
     if (training.total)
         printf("  CPU LoRA training workspace %llu bytes at %d tokens, in addition to the model and KV\n",
                (unsigned long long)training.total, training.window);
@@ -2277,6 +2282,8 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     const uint64_t kv_f16_all = f.kv_f16 * slots + qsa_all, kv_q8_all = f.kv_q8 * slots + qsa_all,
                    kv_fp4_all = f.kv_fp4 * slots + qsa_all;
     const char *fewer = f.n_seq > 1 ? ", fewer --parallel slots" : "";
+    const uint64_t host_fixed = f.hot + f.cpu_mv_bytes +
+        f.qwen4_metal_workspace * f.n_seq;
     model_fit_decision decision = model_fit_decide(&f, f.gpu);
     printf("  verdict       %s", model_fit_verdict_text(decision));
     if (decision.code == FIT_MTP_PARTIAL_SPLIT) {
@@ -2309,19 +2316,19 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
         printf(" — %s to spare at ctx %d\n", slack, f.n_ctx);
     } else if (decision.code == FIT_FITS_WITH_KV && decision.kv_format == FIT_KV_Q8) {
         char over[32];
-        fit_gib(over, sizeof over, f.hot + f.cpu_mv_bytes + kv_f16_all - f.available);
+        fit_gib(over, sizeof over, host_fixed + kv_f16_all - f.available);
         printf(" — an f16 cache is %s over; q8 halves it\n", over);
     } else if (decision.code == FIT_FITS_WITH_KV && decision.kv_format == FIT_KV_K8V4) {
         char over[32];
-        fit_gib(over, sizeof over, f.hot + f.cpu_mv_bytes + kv_q8_all - f.available);
+        fit_gib(over, sizeof over, host_fixed + kv_q8_all - f.available);
         printf(" — a q8 cache is %s over; k8v4 (fp4 V) takes a quarter off it\n", over);
     } else if (decision.code == FIT_FITS_WITH_KV && decision.kv_format == FIT_KV_FP4) {
         char over[32];
-        fit_gib(over, sizeof over, f.hot + f.cpu_mv_bytes + (kv_q8_all ? kv_q8_all : kv_f16_all) - f.available);
+        fit_gib(over, sizeof over, host_fixed + (kv_q8_all ? kv_q8_all : kv_f16_all) - f.available);
         printf(" — a q8 cache is %s over; fp4 halves it again\n", over);
     } else {
         char over[32];
-        fit_gib(over, sizeof over, f.hot + f.cpu_mv_bytes + (kv_fp4_all ? kv_fp4_all : kv_q8_all ? kv_q8_all : kv_f16_all)
+        fit_gib(over, sizeof over, host_fixed + (kv_fp4_all ? kv_fp4_all : kv_q8_all ? kv_q8_all : kv_f16_all)
                                    - f.available);
         printf(" — %s over even with the smallest cache. Every token would "
                "page from disk.\n", over);
@@ -4194,6 +4201,21 @@ static bool cli_draft_flags_ok(const cli_opts *o) {
     return true;
 }
 
+static bool cli_gpu_kv_f32_ok(const char *path) {
+    if (gpu_kv_f32_ok()) return true;
+#ifdef RUNNER_GPU_METAL
+    gguf_file g;
+    if (path && gguf_open_header(&g, path)) {
+        const arch_id arch = arch_find(gguf_get_str(&g, "general.architecture", ""))->id;
+        gguf_close(&g);
+        return arch == ARCH_INKLING2_LOOP || arch == ARCH_QWEN4EXP;
+    }
+#else
+    (void)path;
+#endif
+    return false;
+}
+
 // Where the model comes from (-m, or -hf fetched to a cached path), the
 // prompt (-p unescaped, then -f appended as written, into a buffer
 // *owned_prompt owns), whether there is anything to do at all, and the seed.
@@ -4358,12 +4380,9 @@ static bool cli_prepare_session(cli_opts *o, session_image *simg, int *rc) {
         o->mp.gpu_mode = GPU_OFF;
     }
     // --kv f32 (R6.32) keeps the KV cache in f32 for a measurement. CUDA's
-    // attention reads f32 rows (R6.33); a backend whose kernels read f16,
-    // q8_0 and fp4 rows only (Metal) refuses a run that could land on its
-    // device here rather than quietly giving it f16. Until R6.33 this refusal,
-    // and model_alloc's matching gate, were what kept a kind-3 cache away from
-    // the CUDA kernels and cuda.c's row-width sites, which read a 3 as q8_0
-    if (o->kv_f32_cli && o->mp.gpu_mode != GPU_OFF && !gpu_kv_f32_ok()) {
+    // attention reads f32 rows, as do the Inkling 2 and Qwen4 Metal routes.
+    // The generic Metal kernels need a format they can read.
+    if (o->kv_f32_cli && o->mp.gpu_mode != GPU_OFF && !cli_gpu_kv_f32_ok(o->model_path)) {
         fprintf(stderr, "error: --kv f32 runs on the CPU path only with this backend (its GPU "
                 "attention kernels read f16, q8_0 and fp4 rows): add --gpu off\n");
         *rc = 1;

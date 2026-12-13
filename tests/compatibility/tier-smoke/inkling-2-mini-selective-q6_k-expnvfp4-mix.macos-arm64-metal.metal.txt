@@ -1,0 +1,10 @@
+Mercury
+Venus
+Earth
+Mars
+Jupiter
+Saturn
+Uranus
+Neptune
+
+Mercury is the smallest and closest planet to the Sun, with extreme temperature swings and a cratered surface. Venus is a hot, thick-atmosphere world with a runaway greenhouse effect and a surface similar in size to Earth. Earth is the only known planet with liquid-water oceans and life. Mars is a cold, reddish desert world with evidence of past water and a thin atmosphere. Jupiter is the largest planet, a gas giant with a powerful magnetic field and many moons. Saturn is famous for its extensive ring system and is a low-density gas giant. Uranus is an ice giant with a nearly sideways axial tilt and a pale blue-green appearance. Neptune is the farthest planet from the Sun, a windy ice giant with deep blue color and strong storms.

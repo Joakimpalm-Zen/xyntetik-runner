@@ -5605,11 +5605,55 @@
             },
             "provenance": "local build"
           }
+        },
+        "macos-arm64-metal/metal": {
+          "path": "tests/compatibility/tier-smoke/inkling-2-mini-ud-q8_k_xl.macos-arm64-metal.metal.txt",
+          "sha256": "45c2a9751c8cce5332b4dd1664173349c8af384d86a56983e3144181a93d7c1e",
+          "bytes": 791,
+          "finish_reason": "stop",
+          "completion_tokens": 490,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 600,
+            "ctx": 1024,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false,
+              "reasoning_effort": "none"
+            },
+            "backend_env": {
+              "RUNNER_INKLING2_METAL": "1"
+            }
+          },
+          "pinned": {
+            "date": "2026-12-13",
+            "runner_version": "1.25.0",
+            "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+            "build": {
+              "binary_sha256": "c8c5fef8f55a67a99b5e98c6eebc00e9efc820652462614ac71ff71a0e745a44",
+              "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+              "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+              "dirty": false,
+              "os": "macos",
+              "arch": "arm64",
+              "math": "libc",
+              "flags": "make STRICT=1 runner (Metal, Apple Clang)",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
+          }
         }
       },
       "backend_env": {
         "cuda": {
           "RUNNER_INKLING2_CUDA": "1"
+        },
+        "metal": {
+          "RUNNER_INKLING2_METAL": "1"
         }
       }
     },
@@ -5691,11 +5735,55 @@
             },
             "provenance": "local build"
           }
+        },
+        "macos-arm64-metal/metal": {
+          "path": "tests/compatibility/tier-smoke/inkling-2-mini-ud-q4_k_xl.macos-arm64-metal.metal.txt",
+          "sha256": "c713db472dde292f68e1a0cf1b143d7a5d34b1048571abe3fa1d9aa2b1393744",
+          "bytes": 799,
+          "finish_reason": "stop",
+          "completion_tokens": 491,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 600,
+            "ctx": 1024,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false,
+              "reasoning_effort": "none"
+            },
+            "backend_env": {
+              "RUNNER_INKLING2_METAL": "1"
+            }
+          },
+          "pinned": {
+            "date": "2026-12-13",
+            "runner_version": "1.25.0",
+            "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+            "build": {
+              "binary_sha256": "c8c5fef8f55a67a99b5e98c6eebc00e9efc820652462614ac71ff71a0e745a44",
+              "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+              "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+              "dirty": false,
+              "os": "macos",
+              "arch": "arm64",
+              "math": "libc",
+              "flags": "make STRICT=1 runner (Metal, Apple Clang)",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
+          }
         }
       },
       "backend_env": {
         "cuda": {
           "RUNNER_INKLING2_CUDA": "1"
+        },
+        "metal": {
+          "RUNNER_INKLING2_METAL": "1"
         }
       }
     },
@@ -6029,11 +6117,55 @@
             },
             "provenance": "release binary"
           }
+        },
+        "macos-arm64-metal/metal": {
+          "path": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expnvfp4-mix.macos-arm64-metal.metal.txt",
+          "sha256": "fe50eaa7d85e32c5d3c1243f0e14e5b1a577f6b55bb246aaade90ac2294b0b26",
+          "bytes": 795,
+          "finish_reason": "stop",
+          "completion_tokens": 357,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 600,
+            "ctx": 1024,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false,
+              "reasoning_effort": "none"
+            },
+            "backend_env": {
+              "RUNNER_INKLING2_METAL": "1"
+            }
+          },
+          "pinned": {
+            "date": "2026-12-13",
+            "runner_version": "1.25.0",
+            "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+            "build": {
+              "binary_sha256": "c8c5fef8f55a67a99b5e98c6eebc00e9efc820652462614ac71ff71a0e745a44",
+              "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+              "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+              "dirty": false,
+              "os": "macos",
+              "arch": "arm64",
+              "math": "libc",
+              "flags": "make STRICT=1 runner (Metal, Apple Clang)",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
+          }
         }
       },
       "backend_env": {
         "cuda": {
           "RUNNER_INKLING2_CUDA": "1"
+        },
+        "metal": {
+          "RUNNER_INKLING2_METAL": "1"
         }
       }
     },
@@ -6117,11 +6249,55 @@
             },
             "provenance": "release binary"
           }
+        },
+        "macos-arm64-metal/metal": {
+          "path": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.macos-arm64-metal.metal.txt",
+          "sha256": "334395d325053c4286812a900754775881c9c38e6df5bf5cae4cb9b784acede0",
+          "bytes": 622,
+          "finish_reason": "stop",
+          "completion_tokens": 378,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 600,
+            "ctx": 1024,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false,
+              "reasoning_effort": "none"
+            },
+            "backend_env": {
+              "RUNNER_INKLING2_METAL": "1"
+            }
+          },
+          "pinned": {
+            "date": "2026-12-13",
+            "runner_version": "1.25.0",
+            "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+            "build": {
+              "binary_sha256": "c8c5fef8f55a67a99b5e98c6eebc00e9efc820652462614ac71ff71a0e745a44",
+              "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+              "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+              "dirty": false,
+              "os": "macos",
+              "arch": "arm64",
+              "math": "libc",
+              "flags": "make STRICT=1 runner (Metal, Apple Clang)",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
+          }
         }
       },
       "backend_env": {
         "cuda": {
           "RUNNER_INKLING2_CUDA": "1"
+        },
+        "metal": {
+          "RUNNER_INKLING2_METAL": "1"
         }
       }
     },
@@ -6220,6 +6396,51 @@
             },
             "provenance": "release binary"
           }
+        },
+        "macos-arm64-metal/metal": {
+          "path": "tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-iq2_s.macos-arm64-metal.metal.txt",
+          "sha256": "7541daa7f1e31109568317060621b402fd9cec304d24e00cf2b194a24a25ec81",
+          "bytes": 203,
+          "finish_reason": "length",
+          "completion_tokens": 48,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 48,
+            "ctx": 512,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false
+            },
+            "backend_env": {
+              "RUNNER_QWEN4_METAL": "1"
+            }
+          },
+          "pinned": {
+            "date": "2026-12-13",
+            "runner_version": "1.25.0",
+            "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+            "build": {
+              "binary_sha256": "c8c5fef8f55a67a99b5e98c6eebc00e9efc820652462614ac71ff71a0e745a44",
+              "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+              "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+              "dirty": false,
+              "os": "macos",
+              "arch": "arm64",
+              "math": "libc",
+              "flags": "make STRICT=1 runner (Metal, Apple Clang)",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
+          }
+        }
+      },
+      "backend_env": {
+        "metal": {
+          "RUNNER_QWEN4_METAL": "1"
         }
       }
     },
@@ -6318,6 +6539,51 @@
             },
             "provenance": "release binary"
           }
+        },
+        "macos-arm64-metal/metal": {
+          "path": "tests/compatibility/tier-smoke/qwen4-35b-a3b-gsq-rco-q2_k_xl.macos-arm64-metal.metal.txt",
+          "sha256": "75c49fb50a052cc6d2442ce156908c871b22a8dab8100e69072c1bb3e9f49e9b",
+          "bytes": 234,
+          "finish_reason": "length",
+          "completion_tokens": 48,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 48,
+            "ctx": 512,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false
+            },
+            "backend_env": {
+              "RUNNER_QWEN4_METAL": "1"
+            }
+          },
+          "pinned": {
+            "date": "2026-12-13",
+            "runner_version": "1.25.0",
+            "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+            "build": {
+              "binary_sha256": "c8c5fef8f55a67a99b5e98c6eebc00e9efc820652462614ac71ff71a0e745a44",
+              "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+              "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+              "dirty": false,
+              "os": "macos",
+              "arch": "arm64",
+              "math": "libc",
+              "flags": "make STRICT=1 runner (Metal, Apple Clang)",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
+          }
+        }
+      },
+      "backend_env": {
+        "metal": {
+          "RUNNER_QWEN4_METAL": "1"
         }
       }
     },
@@ -6416,6 +6682,51 @@
             },
             "provenance": "release binary"
           }
+        },
+        "macos-arm64-metal/metal": {
+          "path": "tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.macos-arm64-metal.metal.txt",
+          "sha256": "89e097d2a9cb27e938357eb2ceea5507d624adea07da4143d4321b0c15979207",
+          "bytes": 240,
+          "finish_reason": "length",
+          "completion_tokens": 48,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 48,
+            "ctx": 512,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false
+            },
+            "backend_env": {
+              "RUNNER_QWEN4_METAL": "1"
+            }
+          },
+          "pinned": {
+            "date": "2026-12-13",
+            "runner_version": "1.25.0",
+            "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+            "build": {
+              "binary_sha256": "c8c5fef8f55a67a99b5e98c6eebc00e9efc820652462614ac71ff71a0e745a44",
+              "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+              "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+              "dirty": false,
+              "os": "macos",
+              "arch": "arm64",
+              "math": "libc",
+              "flags": "make STRICT=1 runner (Metal, Apple Clang)",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
+          }
+        }
+      },
+      "backend_env": {
+        "metal": {
+          "RUNNER_QWEN4_METAL": "1"
         }
       }
     },
@@ -6514,6 +6825,51 @@
             },
             "provenance": "release binary"
           }
+        },
+        "macos-arm64-metal/metal": {
+          "path": "tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-q8_k_xl.macos-arm64-metal.metal.txt",
+          "sha256": "5b3c0a149e68d310c07b2616f83745013be87fcc0812486d985cd4413c63276d",
+          "bytes": 142,
+          "finish_reason": "length",
+          "completion_tokens": 48,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 48,
+            "ctx": 512,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false
+            },
+            "backend_env": {
+              "RUNNER_QWEN4_METAL": "1"
+            }
+          },
+          "pinned": {
+            "date": "2026-12-13",
+            "runner_version": "1.25.0",
+            "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+            "build": {
+              "binary_sha256": "c8c5fef8f55a67a99b5e98c6eebc00e9efc820652462614ac71ff71a0e745a44",
+              "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+              "commit": "834b17acd59c495f4ce3ceee27e88ef848c55799",
+              "dirty": false,
+              "os": "macos",
+              "arch": "arm64",
+              "math": "libc",
+              "flags": "make STRICT=1 runner (Metal, Apple Clang)",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
+          }
+        }
+      },
+      "backend_env": {
+        "metal": {
+          "RUNNER_QWEN4_METAL": "1"
         }
       }
     }

@@ -59,6 +59,7 @@ test_every_entry_point_drains_its_own_pool keeps R6.17 out at the source.
 import json
 import os
 import pathlib
+import platform
 import re
 import shutil
 import socket
@@ -97,7 +98,10 @@ SEAM = "RUNNER_TEST_METAL_HELD_AFTER_FREE"
 # a helper. Exported functions that send none need no pool.
 ENTRY_POINTS = ["gpu_available", "gpu_max_working_set", "gpu_init", "gpu_lora_bind", "gpu_lora_unbind",
                 "gpu_free", "gpu_forward_batch", "gpu_batch_create", "gpu_batch_free", "gpu_batch_decode",
-                "gpu_rope_changed", "gpu_kv_reserve", "gpu_kv_rows", "gpu_rope_table_in_use"]
+                "gpu_rope_changed", "gpu_kv_reserve", "gpu_kv_rows", "gpu_rope_table_in_use",
+                "gpu_ink2_bind", "gpu_ink2_put", "gpu_ink2_test_contract", "gpu_ink2_reserve",
+                "gpu_ink2_free", "gpu_ink2_kv_new", "gpu_ink2_kv_free", "gpu_ink2_reserve_attn",
+                "gpu_ink2_attn", "gpu_qwen4_metal_bind", "gpu_qwen4_metal_dn", "gpu_qwen4_metal_attn"]
 
 
 def _body(source, name):
@@ -186,3 +190,64 @@ def test_this_process_returns_its_memory_across_unload(tmp_path):
         f"this process's Metal device holds {held[-1] - held[0]} more bytes after {CYCLES} unloads: {held}"
     assert footprint[-1] - footprint[0] < FOOTPRINT_GROWTH, \
         f"this process's footprint grew {footprint[-1] - footprint[0]} bytes across {CYCLES} unloads: {footprint}"
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or int(platform.mac_ver()[0].split(".")[0] or 0) < 15,
+    reason="the hybrid Metal libraries require macOS 15 or later",
+)
+@pytest.mark.parametrize("family", ["inkling2", "qwen4"])
+@pytest.mark.parametrize("fault", [False, True], ids=["healthy", "failed"])
+def test_hybrid_metal_returns_its_memory_across_unload(runner_bin, tmp_path, family, fault):
+    model = tmp_path / "toy.gguf"
+    env = {SEAM: "1"}
+    if family == "inkling2":
+        from inkling2_tiny import _kvs, _tensors, _write
+        _write(model, _kvs(), _tensors(dense="bf16"))
+        env["RUNNER_INKLING2_METAL"] = "1"
+        if fault:
+            env["RUNNER_INKLING2_CUDA_TEST_ATTN_FAIL"] = "0"
+        banner = "inkling2_loop: the weights on Metal"
+    else:
+        from test_qwen4_qsa import make
+        make(model)
+        env.update(RUNNER_QWEN4_METAL="1", RUNNER_ALLOW_UNVERIFIED_QWEN4="1")
+        if fault:
+            env["RUNNER_TEST_METAL_QWEN4_ATTN_FAILURE"] = "command"
+        banner = "Qwen4 Metal projections active; Metal attention"
+    log = tmp_path / "server.log"
+    pattern = r"test: hybrid Metal device (.+) holds (\d+) bytes after release"
+    body = json.dumps({"model": "a", "prompt": "hello world one two three four five six",
+                       "max_tokens": 4, "temperature": 0}).encode()
+    # On a physical Apple GPU the driver settled after three hybrid loads,
+    # retaining one extra 256 KiB block across both healthy and failed runs.
+    warmup, measured = 3, 8
+    held = []
+    with RunnerServer(runner_bin, f"a={model},b={model}", ctx=512, env=env,
+                      extra_args=["--gpu", "auto", "-b", "8", "-t", "2"], log_path=str(log)) as srv:
+        for _ in range(warmup + measured):
+            req = urllib.request.Request(srv.base_url + "/v1/completions", data=body,
+                                         headers={"Content-Type": "application/json"})
+            if fault:
+                with pytest.raises(urllib.error.HTTPError) as error:
+                    urllib.request.urlopen(req, timeout=60).close()
+                assert error.value.code == 500
+                with error.value as response:
+                    assert json.load(response)["error"]["code"] == "device_failed"
+            else:
+                with urllib.request.urlopen(req, timeout=60) as response:
+                    assert json.load(response)["usage"]["completion_tokens"] > 0
+            before = len(re.findall(pattern, log.read_text(errors="replace")))
+            req = urllib.request.Request(srv.base_url + "/unload", data=b"")
+            with urllib.request.urlopen(req, timeout=10) as response:
+                assert json.load(response)["status"] == "ok"
+            text = log.read_text(errors="replace")
+            releases = re.findall(pattern, text)[before:]
+            assert releases, text
+            dev, size = releases[-1]
+            held.append(int(size))
+        assert text.count(banner) >= len(held), text
+    if dev.startswith("Apple Paravirtual device"):
+        print(f"note: the paravirtual driver retains released pipelines, device bytes after unload {held}")
+    else:
+        assert max(held[warmup:]) - held[warmup] < HELD_GROWTH, held

@@ -85,6 +85,10 @@ enum { N_TOK = 24 };
 static const int32_t PROMPT[N_TOK] = { 1, 5, 9, 2, 7, 3, 8, 4, 6, 0, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61 };
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL: " __VA_ARGS__); printf("\n"); fails++; } else { printf("ok: " __VA_ARGS__); printf("\n"); } } while (0)
+// R4.48.71: one source for the CUDA and the Metal backends. A check whose piece this backend does not run yet prints
+// SKIP and is counted apart: never a pass, never a fail
+static int skips;
+#define SKIPC(...) do { printf("SKIP: " __VA_ARGS__); printf("\n"); skips++; } while (0)
 
 // R4.48.64.22.6.1: a case that sets a switch for its own arms keeps the value it found, and puts it back when it ends
 // (empty when it was unset: since R4.48.64.22.6 unset and empty both give a switch's default, on; "0" turns it off),
@@ -1205,6 +1209,176 @@ static void test_dense_group(void) {
 #endif
 
 #include "test_stdout.h"
+
+// R4.48.71 (S2 step 1): the device handle's own surface on either backend, before any model loads. (hb) a handle binds;
+// (hp) each type Inkling's files store, put then got back: the rows byte for byte and, decoded by dequant_row on both
+// sides, bit for bit; the scaled stacks' per-expert factors byte for byte; (hc) the handle's count and bytes; (hr) a
+// put of no rows or no bytes is refused and changes neither; (hv) a released view holds nothing, its index kept; (ho)
+// a put at an odd offset reads back the same and is not even, at 0 it is; (hk) the Metal library's contraction check:
+// the Inkling library equals the host's unfused arithmetic on every element, fma equals fmaf, and the CONTROL (the
+// same source without its contract(off) pragma) must differ. CUDA's kernels are built without fast math: SKIP there.
+static float ink2_unfused_madd(float a, float b, float c) { volatile float p = a * b; return p + c; }   // one rounding each,
+static float ink2_unfused_msub(float a, float b, float c, float d) {                                  // under fast math too
+    volatile float p = a * b, q = c * d;
+    return p - q;
+}
+static void test_handle_api(void) {
+    gpu_ink2 *h = gpu_ink2_bind();
+    CHECK(h != NULL, "(hb) the device handle binds");
+    if (!h) return;
+    // the types the M5's first file stores (F32, BF16, Q6_K, IQ3_XXS, IQ4_NL, NVFP4), the last three also scaled
+    const int types[6] = { T_F32, T_BF16, T_Q6_K, T_IQ3_XXS, T_IQ4_NL, T_NVFP4 };
+    const char *tn[6] = { "F32", "BF16", "Q6_K", "IQ3_XXS", "IQ4_NL", "NVFP4" };
+    const int n = 256, rows = 3;
+    uint32_t seed = 0x4b1d;
+    size_t want_bytes = 0;
+    int want_n = 0;
+    for (int k = 0; k < 6; k++)
+        for (int sc = 0; sc < (k >= 3 ? 2 : 1); sc++) {
+            const int t = types[k];
+            const size_t rb = t == T_F32 ? sizeof(float) * (size_t)n : qs_row_bytes(t, n), bytes = rb * (size_t)rows;
+            unsigned char *w = malloc(bytes), *back = malloc(bytes);
+            float scale[4] = { 0.5f, 1.25f, -2.0f, 0x1p-20f }, sback[4] = { 0 };
+            float *dw = malloc(sizeof(float) * (size_t)n), *db = malloc(sizeof(float) * (size_t)n);
+            if (!w || !back || !dw || !db) { CHECK(0, "(hp) %s: memory", tn[k]); free(w); free(back); free(dw); free(db); continue; }
+            if (t == T_F32 || t == T_BF16)
+                for (size_t i = 0; i < bytes; i++) { seed = seed * 1664525u + 1013904223u; w[i] = (unsigned char)(seed >> 8); }
+            else
+                qs_fill(t, w, (size_t)rows, rb, &seed);
+            const int ns = sc ? 4 : 0;
+            const int i = gpu_ink2_put(h, w, bytes, sc ? scale : NULL, ns);
+            bool got = i >= 0 && gpu_ink2_get(h, i, back, bytes, sc ? sback : NULL, ns);
+            int dec_bad = 0;
+            for (int r = 0; got && r < rows; r++) {
+                dequant_row(t, w + (size_t)r * rb, dw, n);
+                dequant_row(t, back + (size_t)r * rb, db, n);
+                dec_bad += memcmp(dw, db, sizeof(float) * (size_t)n) != 0;
+            }
+            CHECK(got && !memcmp(w, back, bytes) && dec_bad == 0 && (!sc || !memcmp(scale, sback, sizeof scale)),
+                  "(hp) %s%s: %zu bytes put (index %d) and got back byte for byte, %d of %d rows decode differently%s",
+                  tn[k], sc ? " with 4 per-expert factors" : "", bytes, i, dec_bad, rows,
+                  sc ? (got && !memcmp(scale, sback, sizeof scale) ? ", the factors equal" : ", the factors DIFFER") : "");
+            if (i >= 0) { want_bytes += bytes + sizeof(float) * (size_t)ns; want_n++; }
+            free(w); free(back); free(dw); free(db);
+        }
+    CHECK(gpu_ink2_count(h) == want_n && gpu_ink2_bytes(h) == want_bytes,
+          "(hc) the handle counts %d tensors (want %d) and %zu bytes (want %zu)", gpu_ink2_count(h), want_n,
+          gpu_ink2_bytes(h), want_bytes);
+    {
+        unsigned char one = 7;
+        const int a = gpu_ink2_put(h, NULL, 64, NULL, 0), b = gpu_ink2_put(h, &one, 0, NULL, 0);
+        CHECK(a == -1 && b == -1 && gpu_ink2_count(h) == want_n && gpu_ink2_bytes(h) == want_bytes,
+              "(hr) a put of no rows (%d) or no bytes (%d) is refused, the count and bytes unchanged", a, b);
+    }
+    {
+        unsigned char v[64], back[64];
+        for (int i = 0; i < 64; i++) v[i] = (unsigned char)(i * 37 + 11);
+        gpu_ink2_test_put_offset(h, 1);
+        const int odd = gpu_ink2_put(h, v, sizeof v, NULL, 0);
+        gpu_ink2_test_put_offset(h, 0);
+        const int even = gpu_ink2_put(h, v, sizeof v, NULL, 0);
+        const bool odd_back = odd >= 0 && gpu_ink2_get(h, odd, back, sizeof back, NULL, 0) && !memcmp(v, back, sizeof v);
+        CHECK(odd >= 0 && even >= 0 && odd_back && !gpu_ink2_even(h, odd) && gpu_ink2_even(h, even),
+              "(ho) rows put 1 byte past their buffer's start read back the same (%d) and are not even (%d); at 0 they "
+              "are (%d)", odd_back, gpu_ink2_even(h, odd), gpu_ink2_even(h, even));
+        const int before = gpu_ink2_count(h);
+        gpu_ink2_release_view(h, even);
+        CHECK(!gpu_ink2_get(h, even, back, sizeof back, NULL, 0) && gpu_ink2_count(h) == before && !gpu_ink2_even(h, even),
+              "(hv) a released view gets nothing back and is not even, its index kept (%d tensors)", gpu_ink2_count(h));
+    }
+    {
+        // (hk) 2^16 elements, the first 1024 the crafted ties (a = b = 1 + 2^-12, b scaled by 2^k, c = -(1 + 2^-11) 2^k:
+        // unfused 0, fused 2^-24 2^k), the rest of either sign over a few binades
+        const int N = 1 << 16, NC = 1024;
+        float *a = malloc(sizeof(float) * 7 * (size_t)N);
+        if (!a) { CHECK(0, "(hk) memory"); gpu_ink2_free(h); return; }
+        float *b = a + N, *c = b + N, *d = c + N, *y0 = d + N, *y1 = y0 + N, *y2 = y1 + N;
+        uint32_t r = 0x12345678u;
+        for (int i = 0; i < N; i++) {
+            if (i < NC) {
+                const float s2 = ldexpf(1.0f, (i % 32) - 16);
+                a[i] = 1.0f + 0x1p-12f; b[i] = a[i] * s2; c[i] = -(1.0f + 0x1p-11f) * s2; d[i] = 1.0f;
+                if (i & 1) { c[i] = 1.0f + 0x1p-12f; d[i] = (1.0f + 0x1p-12f) * s2; }
+            } else {
+                float *v[4] = { a + i, b + i, c + i, d + i };
+                for (int k = 0; k < 4; k++) {
+                    r = r * 1664525u + 1013904223u;
+                    const uint32_t u = ((r & 1u) << 31) | ((120u + ((r >> 3) & 15u)) << 23) | (r >> 9);
+                    memcpy(v[k], &u, 4);
+                }
+            }
+        }
+        if (!gpu_ink2_test_contract(h, false, a, b, c, d, y0, y1, y2, N)) {
+            SKIPC("(hk) the contraction check is the Metal library's: this backend's kernels are built without fast math");
+        } else {
+            long d0 = 0, d1 = 0, d2 = 0;
+            for (int i = 0; i < N; i++) {
+                const float e0 = ink2_unfused_madd(a[i], b[i], c[i]), e1 = ink2_unfused_msub(a[i], b[i], c[i], d[i]);
+                const float e2 = fmaf(a[i], b[i], c[i]);
+                d0 += memcmp(&y0[i], &e0, 4) != 0; d1 += memcmp(&y1[i], &e1, 4) != 0; d2 += memcmp(&y2[i], &e2, 4) != 0;
+            }
+            CHECK(d0 == 0 && d1 == 0 && d2 == 0, "(hk) the Inkling library over %d elements: a*b+c differs from the host's "
+                  "unfused bits on %ld, a*b-c*d on %ld, fma from fmaf on %ld (want 0, 0, 0)", N, d0, d1, d2);
+            long c0 = -1;
+            if (gpu_ink2_test_contract(h, true, a, b, c, d, y0, y1, y2, N)) {
+                c0 = 0;
+                for (int i = 0; i < NC; i++) { const float e0 = ink2_unfused_madd(a[i], b[i], c[i]); c0 += memcmp(&y0[i], &e0, 4) != 0; }
+            }
+            CHECK(c0 > 0, "(hk) CONTROL: the same source without its contract(off) pragma fuses: a*b+c differs on %ld of the "
+                  "%d crafted ties (want > 0; -1: it did not run)", c0, NC);
+        }
+        free(a);
+    }
+    gpu_ink2_free(h);
+}
+
+#ifdef RUNNER_GPU_METAL
+static void test_metal_extended_quants(gpu_ink2 *h) {
+    unsigned char q2[18] = { 0x00, 0x3c, 0xe4 };  // fp16 1 and codes -1, 0, +1, +2
+    float x[64] = { 1, 2, 4, 8 }, out = 0;
+    int i = gpu_ink2_put(h, q2, sizeof q2, NULL, 0);
+    CHECK(i >= 0 && gpu_ink2_lin(h, i, T_Q2_0, sizeof q2, 0, 1, 64, 1, x, &out, 1) && out == 19,
+          "Metal Q2_0 projects the four signed codes with their fp16 scale");
+
+    unsigned char nv[36] = { 0x38, 0x7e, 0x01, 0x7f };  // UE4M3 scales 1, 448, 1/512, and zero
+    for (int sub = 0; sub < 4; sub++) nv[4 + sub * 8] = 0x7f;  // E2M1 low -6, high +6
+    memset(x, 0, sizeof x);
+    x[0] = 1; x[8] = 2; x[16] = 1; x[32] = -1; x[48] = 1;
+    const float want = (6 - 2688 + 6.0f / 512) * 0.5f;
+    i = gpu_ink2_put(h, nv, sizeof nv, NULL, 0);
+    CHECK(i >= 0 && gpu_ink2_lin(h, i, T_NVFP4, sizeof nv, 0, 1, 64, 1, x, &out, 0.5f) && out == want,
+          "Metal NVFP4 applies E2M1 extremes, UE4M3 scale extremes and the expert factor");
+}
+
+static void test_metal_attention(gpu_ink2 *h) {
+    const int width = 32, capacity = 3;
+    const unsigned char pack = 1;
+    const int p0[] = { 0, 1 }, p1[] = { 2, 3 };
+    float q[64] = {0}, k[64] = {0}, v[64] = {0};
+    float rel[2] = {0}, sink[2] = {0}, out[64] = {0};
+    for (int kind = 0; kind <= 1; kind++) {
+        gpu_ink2_kv *kv = gpu_ink2_kv_new(h, 1, &capacity, &width, 0, kind, &pack);
+        v[0] = 127; v[32] = 254;
+        bool ok = kv && gpu_ink2_reserve_attn(h, 2, width, 1, 1, capacity) &&
+                  gpu_ink2_attn(h, kv, 0, 2, p0, q, k, v, rel, sink, out, 1, 1, width, 2, 0, 1, 1);
+        CHECK(ok && out[0] == 63.5f && fabsf(out[32] - 127.0f) < 1e-4f,
+              "Metal %s attention includes a zero-valued sink and masks future tokens", kind ? "q8" : "f32");
+        size_t n = gpu_ink2_kv_journal_bytes(kv, 0);
+        unsigned char *snapshot = n ? malloc(n) : NULL, *replay = n ? malloc(n) : NULL;
+        v[0] = 381; v[32] = 508;
+        ok = ok && snapshot && replay && gpu_ink2_kv_journal(kv, 0, 0, snapshot, false) &&
+             gpu_ink2_attn(h, kv, 0, 2, p1, q, k, v, rel, sink, out, 1, 1, width, 2, 0, 1, 1);
+        CHECK(ok && fabsf(out[0] - 635.0f / 3) < 1e-4f && fabsf(out[32] - 889.0f / 3) < 1e-4f,
+              "Metal %s attention keeps the causal window across a ring wrap", kind ? "q8" : "f32");
+        CHECK(ok && gpu_ink2_kv_journal(kv, 0, 0, snapshot, true) &&
+              gpu_ink2_kv_journal(kv, 0, 0, replay, false) && !memcmp(snapshot, replay, n),
+              "Metal %s ring restores its saved state", kind ? "q8" : "f32");
+        free(snapshot); free(replay);
+        gpu_ink2_kv_free(kv);
+    }
+}
+#endif
+
 int main(int argc, char **argv) {
     test_stdout_by_line();
     if (argc < 6) {
@@ -1215,8 +1389,8 @@ int main(int argc, char **argv) {
     plat_setenv("RUNNER_INKLING2_CUDA_TEST_STEP", "0");
     // R4.48.47 stage A: the resident prompt likewise: off for the file, on for (an) to (as)'s own instances
     plat_setenv("RUNNER_INKLING2_CUDA_TEST_NO_PROMPT_DEV", "1");
-#ifndef RUNNER_GPU_CUDA
-    printf("SKIP: this build's GPU backend is not CUDA (not a pass)\n");
+#if !defined(RUNNER_GPU_CUDA) && !defined(RUNNER_GPU_METAL)
+    printf("SKIP: this build has neither the CUDA nor the Metal backend (not a pass)\n");
     return 77;
 #endif
 #ifdef RUNNER_GPU_CUDA
@@ -1235,7 +1409,54 @@ int main(int argc, char **argv) {
         CHECK(!(d1 <= 1e-4), "(0) the row checker scores a row with one NaN %.2e, not within 1e-4", d1);
     }
     char dev[160] = "";
-    if (!gpu_available(dev, sizeof dev)) { printf("SKIP: no CUDA device on this host (not a pass)\n"); return 77; }
+    if (!gpu_available(dev, sizeof dev)) { printf("SKIP: no GPU device on this host (not a pass)\n"); return 77; }
+#ifdef RUNNER_GPU_METAL
+    if (__builtin_available(macOS 15.0, *)) {
+        // The strict Metal library is available.
+    } else {
+        printf("SKIP: the Inkling 2 Metal library requires macOS 15 or later\n");
+        return 0;
+    }
+#endif
+    test_handle_api();   // R4.48.71: the handle's own surface, on either backend
+#ifdef RUNNER_GPU_METAL
+    {
+        gpu_ink2 *h = gpu_ink2_bind();
+        const float w[6] = { 2, -3, 5, 0, 7, -11 };
+        const float x[6] = { 1, 0, 0, 0, 1, 0 };
+        const float want[4] = { 2, 0, -3, 7 };
+        float got[4] = {0};
+        int i = gpu_ink2_put(h, w, sizeof w, NULL, 0);
+        CHECK(i >= 0 && gpu_ink2_runs(h, T_F32) &&
+              gpu_ink2_reserve(h, 3 * sizeof(float), 2 * sizeof(float)) &&
+              gpu_ink2_lin(h, i, T_F32, 3 * sizeof(float), 0, 2, 3, 2, x, got, 1) &&
+              !memcmp(want, got, sizeof got),
+              "Metal maps each basis vector to the corresponding matrix column, even when scratch holds one column");
+        test_metal_extended_quants(h);
+        test_metal_attention(h);
+        gpu_ink2_free(h);
+        plat_setenv("RUNNER_INKLING2_METAL", "1");
+        for (int f = 1; f < argc; f++) {
+            if (f == 5 || f == 6) continue;  // adapter-only and duplicate context fixture
+            model_t *g = load_route(argv[f], true, false, 8, "fast");
+            model_t *c = load_route(argv[f], false, false, 8, "reference");
+            bool metal = g && !strcmp(model_backend_name(g), "metal");
+            unsigned long before = gpu_metal_product_dispatches();
+            float *batch = metal ? rows(g) : NULL;
+            float *solo = metal ? rows_steps(g) : NULL;
+            float *ref = c ? rows(c) : NULL;
+            const size_t n = g ? (size_t)N_TOK * g->n_vocab : 0;
+            const double delta = batch && ref ? rel_diff(batch, ref, n) : 1;
+            CHECK(batch && solo && ref && delta <= 1e-4 &&
+                  !memcmp(batch, solo, n * sizeof(float)) && gpu_metal_product_dispatches() > before,
+                  "%s: Metal prefill and decode agree, max scaled publisher-order delta %.3g", argv[f], delta);
+            free(batch); free(solo); free(ref);
+            drop(g); drop(c);
+        }
+        if (!fails) printf("PASS (%d skipped)\n", skips);
+        return fails ? 1 : 0;
+    }
+#endif
     size_t fr = 0, tot = 0;
     gpu_mem_info(&fr, &tot);
     printf("device %s: %zu of %zu bytes free\n", dev, fr, tot);
@@ -4314,6 +4535,8 @@ int main(int argc, char **argv) {
                   cnt[2][2], cnt[3][0], cnt[3][1], cnt[3][2]);
         }
     }
-    printf(fails ? "FAIL %d\n" : "PASS\n", fails);
+    if (skips && fails) printf("FAIL %d (%d skipped)\n", fails, skips);
+    else if (skips) printf("PASS (%d skipped, not passes)\n", skips);
+    else printf(fails ? "FAIL %d\n" : "PASS\n", fails);
     return fails ? 1 : 0;
 }

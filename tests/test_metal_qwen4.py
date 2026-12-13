@@ -1,0 +1,92 @@
+"""The Qwen4 Metal inference gate on generated fixtures."""
+
+import json
+import os
+import platform
+import sys
+
+import pytest
+
+from test_qwen4_qsa import ROOT, TEXT, make, run, sparse  # noqa: F401 (fixture)
+
+pytestmark = pytest.mark.skipif(
+    sys.platform != "darwin" or int(platform.mac_ver()[0].split(".")[0] or 0) < 15,
+    reason="the Qwen4 Metal library requires macOS 15 or later",
+)
+
+
+@pytest.mark.parametrize("kv", ["f16", "f32"])
+def test_metal_qwen4_projections_keep_sparse_score_and_draft(runner_bin, tmp_path, kv):
+    model = make(tmp_path / "metal-qwen4.gguf", QWEN4EXP_TEST_MTP="1")
+    args = ("--score", "-p", TEXT[:46], "-c", "128", "-b", "8", "-t", "2", "--kv", kv)
+    rc, cpu, err = run(runner_bin, model, *args, "--gpu", "off")
+    assert rc == 0, err
+    metal_env = dict(RUNNER_QWEN4_METAL=1, RUNNER_DEBUG_ROUTE=1)
+    rc, gpu, err = run(runner_bin, model, *args, **metal_env)
+    assert rc == 0 and "Qwen4 Metal projections active" in err, err
+    c, g = json.loads(cpu), json.loads(gpu)
+    assert c["tokens"] == g["tokens"] and len(g["tokens"]) > 8
+    prefix = "score: route "
+    route = json.loads(next(line[len(prefix):] for line in err.splitlines() if line.startswith(prefix)))
+    assert route["backend"] == "metal" and route["kernels"]["metal_projections"] > len(g["tokens"])
+    assert route["kv"] == kv
+    assert route["kernels"]["metal_qwen4_attention"] > 0
+    assert route["kernels"]["metal_qwen4_deltanet"] > 0
+    assert g["logprobs"] == pytest.approx(c["logprobs"], abs=1e-4, rel=0)
+    args = ("-p", TEXT[:46], "-n", "12", "--temp", "0", "-c", "128", "-b", "8", "-t", "2", "--kv", kv)
+    rc, greedy, err = run(runner_bin, model, *args, **metal_env)
+    assert rc == 0, err
+    rc, draft, err = run(runner_bin, model, *args, "--mtp", "--draft-k", "2", **metal_env)
+    assert rc == 0 and draft == greedy, err
+
+
+@pytest.mark.parametrize("stage", ["workspace", "encoder", "command"])
+def test_metal_qwen4_attention_failure_aborts_score(runner_bin, sparse, stage):
+    args = ("--score", "-p", TEXT[:46], "-c", "128", "-b", "8", "-t", "2")
+    rc, out, err = run(runner_bin, sparse, *args, RUNNER_QWEN4_METAL=1,
+                       RUNNER_TEST_METAL_QWEN4_ATTN_FAILURE=stage)
+    assert "Metal attention and" in err, err
+    assert rc != 0 and json.loads(out)["logprobs"] == [], (rc, out, err)
+    assert f"Qwen4 Metal attention failed at {stage}" in err, err
+
+
+def test_metal_qwen4_fit_charges_private_workspace_for_each_slot(runner_bin, sparse):
+    args = ("--info", "fit", "--format", "json", "-c", "128", "-b", "8", "-t", "2")
+    env = dict(RUNNER_QWEN4_METAL=1, RUNNER_DEBUG_VRAM=1)
+    rc, out, err = run(runner_bin, sparse, *args, "--gpu", "off", **env)
+    assert rc == 0, err
+    cpu = json.loads(out)
+    assert "qwen4_metal_workspace_bytes" not in cpu["estimate"]
+    rc, out, err = run(runner_bin, sparse, *args, "--gpu", "auto", **env)
+    assert rc == 0, err
+    metal = json.loads(out)
+    single = metal["estimate"]["qwen4_metal_workspace_bytes"]
+    assert (metal["plans"]["host"]["required_host_bytes"] -
+            cpu["plans"]["host"]["required_host_bytes"]) == single
+    # The score tile alone needs 8 rows x 128 keys x 4 query heads x f32.
+    assert single >= 8 * 128 * 4 * 4
+    rc, out, err = run(runner_bin, sparse, *args, "--gpu", "auto", "--parallel", "3", **env)
+    assert rc == 0, err
+    assert json.loads(out)["estimate"]["qwen4_metal_workspace_bytes"] == 3 * single
+    rc, _, err = run(runner_bin, sparse, "--score", "-p", TEXT[:46],
+                     "-c", "128", "-b", "8", "-t", "2", **env)
+    assert rc == 0 and f"Qwen4 Metal workspace: {single} bytes per slot" in err, err
+
+
+def test_metal_qwen4_server_reports_its_expert_route(runner_bin, sparse, tmp_path):
+    sys.path.insert(0, str(ROOT / "tests" / "conformance"))
+    from harness import RunnerServer
+
+    cpu_note = "its experts are running on the CPU"
+    env = dict(os.environ, RUNNER_ALLOW_UNVERIFIED_QWEN4="1", RUNNER_QWEN4_METAL="1")
+    for gpu in ("off", "auto"):
+        log = tmp_path / f"server-{gpu}.log"
+        with RunnerServer(runner_bin, str(sparse), ctx=64,
+                          extra_args=["--gpu", gpu], env=env, log_path=str(log)):
+            pass
+        banner = log.read_text(encoding="utf-8")
+        if gpu == "auto":
+            assert "Qwen4 Metal projections active" in banner
+            assert cpu_note not in banner
+        else:
+            assert cpu_note in banner

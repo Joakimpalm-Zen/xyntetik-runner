@@ -597,6 +597,11 @@ void gpu_ink2_release_view(gpu_ink2 *h, int i) { (void)h; (void)i; }
 bool gpu_ink2_even(const gpu_ink2 *h, int i) { (void)h; (void)i; return false; }
 bool gpu_ink2_nvfp4_words_ok(const gpu_ink2 *h, int i) { (void)h; (void)i; return false; }
 void gpu_ink2_test_put_offset(gpu_ink2 *h, int off) { (void)h; (void)off; }
+bool gpu_ink2_test_contract(gpu_ink2 *h, bool control, const float *a, const float *b, const float *c, const float *d,
+                            float *y0, float *y1, float *y2, int n) {
+    (void)h; (void)control; (void)a; (void)b; (void)c; (void)d; (void)y0; (void)y1; (void)y2; (void)n;
+    return false;
+}
 bool gpu_ink2_test_tiles(const gpu_ink2 *h, int type, bool scaled) { (void)h; (void)type; (void)scaled; return false; }
 bool gpu_ink2_test_segt(gpu_ink2 *h, int type, const void *w, int n_in, int n_out, int E, const float *esc,
                         const int *cnt, const float *x, float *y_tile, float *y_ref, long *tile_cols) {
