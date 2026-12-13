@@ -41,6 +41,7 @@ from _no_device import NO_DEVICE  # noqa: E402
 # whether this build's device backend takes qwen4exp: CUDA does; Metal declines it in its admission (metal.m) and
 # runs it on the CPU, so a Metal build has no device route to hold (R22.11 PR 3a)
 BACKEND_TAKES_QWEN4 = sys.platform != "darwin"
+MACOS_HAS_QWEN4_METAL = sys.platform == "darwin" and int(platform.mac_ver()[0].split(".")[0] or 0) >= 15
 TEXT = ("hello world one two three four five six seven eight nine ten hello world one two "
         "three four five six seven eight nine ten hello world")
 GB = 2   # the budget in groups: top_k 8 / ratio 4
@@ -377,7 +378,7 @@ def test_wide_route_needs_the_chunked_host_score(runner_bin, sparse):
 
 
 @pytest.mark.skipif(
-    sys.platform != "darwin" or int(platform.mac_ver()[0].split(".")[0] or 0) < 15,
+    not MACOS_HAS_QWEN4_METAL,
     reason="the Qwen4 Metal library requires macOS 15 or later",
 )
 @pytest.mark.parametrize("kv", ["f16", "f32"])
@@ -403,6 +404,26 @@ def test_metal_qwen4_projections_keep_sparse_score_and_draft(runner_bin, tmp_pat
     assert rc == 0, err
     rc, draft, err = run(runner_bin, model, *args, "--mtp", "--draft-k", "2", **metal_env)
     assert rc == 0 and draft == greedy, err
+
+
+@pytest.mark.skipif(not MACOS_HAS_QWEN4_METAL, reason="the Qwen4 Metal library requires macOS 15 or later")
+def test_metal_qwen4_server_reports_its_expert_route(runner_bin, sparse, tmp_path):
+    sys.path.insert(0, str(ROOT / "tests" / "conformance"))
+    from harness import RunnerServer
+
+    cpu_note = "its experts are running on the CPU"
+    env = dict(os.environ, RUNNER_ALLOW_UNVERIFIED_QWEN4="1", RUNNER_QWEN4_METAL="1")
+    for gpu in ("off", "auto"):
+        log = tmp_path / f"server-{gpu}.log"
+        with RunnerServer(runner_bin, str(sparse), ctx=64,
+                          extra_args=["--gpu", gpu], env=env, log_path=str(log)):
+            pass
+        banner = log.read_text(encoding="utf-8")
+        if gpu == "auto":
+            assert "Qwen4 Metal projections active" in banner
+            assert cpu_note not in banner
+        else:
+            assert cpu_note in banner
 
 
 def test_context_past_top_k_is_admitted_on_cuda_and_on_cpu(runner_bin, sparse):
