@@ -74,7 +74,7 @@ It takes about a minute to try: [quick start](#quick-start).
   <a href="docs/community-results.md">Community results</a>
 </p>
 
-> **Published release: 1.25.0.** This release adds Qwen4-35B-A3B MoE support on CPU and CUDA (hyper-connections, DeltaNet, Qwen Sparse Attention with paged host backing up to 1M context, Layer-1 per-layer embeddings, multi-token prediction, and control-tag thinking and tool-call parsing), adds CUDA decode microbatching for dense, MoE, and LoRA workloads, and hardens multi-slot VRAM accounting and release-gate verification. Qwen4 sparse attention paging and multi-token prediction require compatible quantized layouts and device memory headroom, and CUDA and CPU logits are compared within tolerance. See the [CHANGELOG](CHANGELOG.md) for all changes and known limits.
+> **Published release: 1.25.1.** Runner selects Metal by default for supported Inkling 2 Mini and Qwen4 text inference on macOS 15 or later. It also adds CPU training for Qwen4 mixer LoRA adapters. Use `--gpu off` to select CPU inference. See the [CHANGELOG](CHANGELOG.md) for all changes and known limits.
 
 On macOS 15 or later, a source build selects Metal for supported Inkling 2
 Mini and Qwen4 text inference under the default `--gpu auto`. Use `--gpu off`
@@ -83,7 +83,7 @@ in the [model roster](docs/model-support.md#overview) passed the Metal chat
 smoke on macOS ARM64. See the [support matrix](MANUAL.md#support-matrix) for
 placement and context limits.
 
-> **Version `1.25.0`.** The command line, the HTTP API, the record formats and
+> **Version `1.25.1`.** The command line, the HTTP API, the record formats and
 > the model files that load stay compatible across 1.x
 > ([versioning policy](docs/versioning.md)). This page is the short version;
 > every flag, endpoint, limit and measurement is in the [manual](MANUAL.md).
@@ -515,7 +515,7 @@ passing evaluation made for those exact bytes.
 git clone https://github.com/Joakimpalm-Zen/xyntetik-runner
 cd xyntetik-runner
 make
-./runner --version   # -> runner 1.25.0
+./runner --version   # -> runner 1.25.1
 ```
 
 Linux, macOS and Windows. NVIDIA GPUs need a driver with CUDA 13.0 support
