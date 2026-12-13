@@ -805,7 +805,8 @@ bool       gpu_qwen4_metal_bind(model_t *m);
 bool       gpu_qwen4_metal_dn_ready(const model_t *m);
 const float *gpu_qwen4_metal_dn(model_t *m, int layer, int first, int n, const float *alpha);
 const char *gpu_qwen4_metal_detail(const model_t *m);
-bool       gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride, float scale);
+// 1 computed, 0 declined before dispatch, -1 execution error.
+int        gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride, float scale);
 int        gpu_qwen4_metal_mm(model_t *m, const gguf_tensor *w, const float *x, int xs, float *y, int ys,
                              int ni, int no, const float *bias, int cols);
 #endif

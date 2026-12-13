@@ -7171,16 +7171,21 @@ typedef struct {
     float scale;
 } qwen4_metal_attn_args;
 
-bool gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride, float scale) {
+static int qwen4_metal_attn_error(int layer, const char *stage) {
+    fprintf(stderr, "error: Qwen4 Metal attention failed at %s in layer %d\n", stage, layer);
+    return -1;
+}
+
+int gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride, float scale) {
     @autoreleasepool {
     gpu_ink2 *h = m->metal_products;
     const layer_t *ly = &m->layers[layer];
     if (!h || !h->qwen_k || ly->attn_sinks || n <= 0 ||
         model_kv_is_ring(m, layer))
-        return false;
+        return 0;
     const int dim = model_head_dim(m, layer), kv_heads = model_n_head_kv(m, layer);
     const int heads = m->n_head, width = heads * dim;
-    if (dim <= 0 || kv_heads <= 0 || heads % kv_heads || out_stride < width) return false;
+    if (dim <= 0 || kv_heads <= 0 || heads % kv_heads || out_stride < width) return 0;
     const int window = model_is_swa(m, layer) ? m->swa_window : 0;
     const bool indexed = ly->idx_wq && m->qsa_kraw;
     const int ratio = indexed ? m->qsa_ratio : 1;
@@ -7191,7 +7196,7 @@ bool gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride,
         if (window && keys > window) keys = window;
         if (keys > max_keys) max_keys = keys;
     }
-    if (!max_keys) return false;
+    if (!max_keys) return 0;
     const int stride = max_keys + 1;
     const size_t map_bytes = sizeof(uint32_t) * (size_t)stride;
     const size_t score_bytes = sizeof(float) * (size_t)heads * max_keys;
@@ -7202,10 +7207,14 @@ bool gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride,
     const qwen4_metal_attn_args args = { dim, heads, kv_heads, stride, model_kv_kind_k(m), model_kv_kind_v(m),
         model_k_byte_off(m, layer), model_v_byte_off(m, layer), model_k_row_bytes(m, layer),
         model_v_row_bytes(m, layer), scale };
-    bool ok = metal_product_reserve(h, row_bytes * cols, row_bytes * cols) &&
-              metal_ink2_attn_buffer(h, &h->attn_scores, score_bytes * cols) &&
-              metal_ink2_attn_buffer(h, &h->qwen_rows, map_bytes * cols);
-    for (int b0 = 0; ok && b0 < n;) {
+    const char *fault = getenv("RUNNER_TEST_METAL_QWEN4_ATTN_FAILURE");
+    if (!fault) fault = "";
+    if (!strcmp(fault, "workspace") ||
+        !metal_product_reserve(h, row_bytes * cols, row_bytes * cols) ||
+        !metal_ink2_attn_buffer(h, &h->attn_scores, score_bytes * cols) ||
+        !metal_ink2_attn_buffer(h, &h->qwen_rows, map_bytes * cols))
+        return qwen4_metal_attn_error(layer, "workspace");
+    for (int b0 = 0; b0 < n;) {
         const int rows = (size_t)(n - b0) < cols ? n - b0 : (int)cols;
         memcpy(h->x.contents, m->q + (size_t)b0 * width, (size_t)rows * row_bytes);
         for (int t = 0; t < rows; t++) {
@@ -7217,15 +7226,15 @@ bool gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride,
             int first = window && at > window ? at - window : 0, count = 0;
             for (int p = first; p < at; p++) {
                 if (keep && p < full && !keep[p / ratio]) continue;
-                if (count == max_keys) return false;
+                if (count == max_keys) return qwen4_metal_attn_error(layer, "row map");
                 map[++count] = (uint32_t)p;
             }
-            if (!count) return false;
+            if (!count) return qwen4_metal_attn_error(layer, "row map");
             map[0] = (uint32_t)count;
         }
         id<MTLCommandBuffer> cb = [h->q commandBuffer];
-        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-        if (!ce) return false;
+        id<MTLComputeCommandEncoder> ce = !strcmp(fault, "encoder") ? nil : [cb computeCommandEncoder];
+        if (!ce) return qwen4_metal_attn_error(layer, "encoder");
         [ce setComputePipelineState:h->qwen_attn];
         [ce setBuffer:h->x offset:0 atIndex:0];
         [ce setBuffer:h->qwen_k offset:0 atIndex:1];
@@ -7238,16 +7247,15 @@ bool gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride,
         [ce endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        ok = cb.status == MTLCommandBufferStatusCompleted;
-        if (ok) {
-            const float *result = h->y.contents;
-            for (int b = 0; b < rows; b++)
-                memcpy(m->xb2 + (size_t)(b0 + b) * out_stride, result + (size_t)b * width, row_bytes);
-            metal_qwen_attn_dispatches++;
-        }
+        if (cb.status != MTLCommandBufferStatusCompleted || !strcmp(fault, "command"))
+            return qwen4_metal_attn_error(layer, "command");
+        const float *result = h->y.contents;
+        for (int b = 0; b < rows; b++)
+            memcpy(m->xb2 + (size_t)(b0 + b) * out_stride, result + (size_t)b * width, row_bytes);
+        metal_qwen_attn_dispatches++;
         b0 += rows;
     }
-    return ok;
+    return 1;
     }
 }
 const char *gpu_ink2_prompt_core_why(gpu_ink2 *h) { (void)h; return "Metal uses the stored-logit attention kernels"; }

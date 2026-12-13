@@ -4248,7 +4248,9 @@ test-metal: export GATE_FAILURES := $(GATE_FAILURES_DIR)/gate-failures-test-meta
 .PHONY: test-metal-qwen4
 test-metal-qwen4: runner
 ifeq ($(GPU_BACKEND_DEF),-DRUNNER_GPU_METAL)
-	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/metal-qwen4.xml tests/test_qwen4_qsa.py -k metal_qwen4
+test-metal-qwen4: $(TEST_QWEN4_TRAIN_GRAD)
+	RUNNER_ALLOW_UNVERIFIED_QWEN4=1 RUNNER_QWEN4_METAL=1 ./$(TEST_QWEN4_TRAIN_GRAD) $(QWEN4_TRAIN_TOY)-sparse.gguf metal-admission
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/metal-qwen4.xml tests/test_metal_qwen4.py
 	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/metal-qwen4.xml
 else
 	@echo "qwen4 metal: SKIP (Metal-only backend)"
@@ -5261,6 +5263,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_metal_microbatch_profile.py \
     tests/test_metal_moe_batch.py \
     tests/test_metal_mv_default.py \
+    tests/test_metal_qwen4.py \
     tests/test_metal_split_budget.py \
     tests/test_metal_split_layout.py \
     tests/test_mistral3.py \

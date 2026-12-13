@@ -14761,7 +14761,7 @@ static void lffn_pool(model_t *m, int kind, int T, int nff, const float *g,
 }
 
 static const char *qwen4_lora_refusal(const model_t *m) {
-    if (m->gpu || m->train_gpu || m->train_dev) return "Qwen4 LoRA training is CPU-only (use --gpu off)";
+    if (model_uses_gpu(m) || m->train_gpu || m->train_dev) return "Qwen4 LoRA training is CPU-only (use --gpu off)";
     if (m->mtp_ready) return "Qwen4 LoRA training does not use MTP (omit --mtp and --mtp-file)";
     if (m->kv_q8 || m->kv_split || m->kv_fp4) return "Qwen4 LoRA training requires f16 or f32 KV";
     if (m->hc_count != 4 || m->n_removed || m->ffn_act != ACT_SILU ||
@@ -20053,8 +20053,15 @@ NUM_STAGE void attn_rows(model_t *m, const fwd_layer *c) {
     // the host's passes below run whole
     bool dev = false;
 #ifdef RUNNER_GPU_METAL
-    if (m->metal_products && !dbg && !t_mv_failed)
-        dev = gpu_qwen4_metal_attn(m, l, c->pos, n, xdim, c->scale);
+    if (m->metal_products && !dbg) {
+        if (t_mv_failed) return;
+        int result = gpu_qwen4_metal_attn(m, l, c->pos, n, xdim, c->scale);
+        if (result < 0) {
+            t_mv_failed = true;
+            return;
+        }
+        dev = result > 0;
+    }
 #endif
     if (m->train_dev_ffn && t_mv_dev == m && !dbg) {
         const char *why = model_attn_dev_why(m, l, c->pos, n, hd, c->n_kv, q_dim, xdim);
@@ -20351,6 +20358,7 @@ static void forward_layer(model_t *m, int l, int n, int pos, int dbg) {
             attn_rope_store(m, &c);
             if (c.ly->idx_wq) attn_qsa(m, &c);
             attn_rows(m, &c);
+            if (t_mv_failed) return;
             attn_output(m, &c);
         }
         if (dbg) dbg_stat("wo-out", l, m->xb + (size_t)(n - 1) * xdim, n_embd);
