@@ -1554,7 +1554,8 @@ merely dense matvec/matmul support.
   estimate. `--cpu-moe` keeps routed expert products on the host. A device
   startup failure uses the CPU route.
   [Metal validation](docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md)
-  records the files, context and comparison.
+  records the files, context and comparison. The [model roster](docs/model-support.md#qwen4-35b-a3b-ud-iq2_s)
+  lists the files that passed the 512-token Metal chat smoke.
 - **Device PLE.** Portable `T3=1` CUDA builds on x86 with the supported BF16
   projection kernels can run Layer 1 PLE on the device during single-token
   decode. Runner stages the token and host Engram rows together. Prefill and

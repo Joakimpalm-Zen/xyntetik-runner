@@ -92,3 +92,30 @@ the recorded float32 comparisons from the linked reports.
 `scripts/template-conformance.py --family inkling2 --require-tokens`
 matched all 37 publisher cases token for token. All four GGUF headers had
 identical values and types for their 12 `tokenizer.*` metadata keys.
+
+### Qwen4-35B-A3B
+
+The same build ran the Qwen4 chat smoke at context 512 and batch size 64
+with `RUNNER_QWEN4_METAL=1`. The smoke hashed every shard and checked the
+banner for Metal projections, attention and DeltaNet recurrence.
+The llama.cpp check used the same settings and tie classification as
+the Inkling comparison. The first column cites the existing publisher
+float32 comparisons from Transformers 5.27.0 on the corresponding GGUFs.
+The final column compares the CPU and Metal scores over the 24 token IDs
+above with f16 K/V. Both files agreed on the argmax at all 23 positions.
+
+| Published Qwen4-35B-A3B GGUF | Publisher f32 chat mean KLD, prior CUDA result | llama.cpp greedy match | Ties / other divergences | CPU / Metal max score delta |
+|---|---:|---:|---:|---:|
+| [Unsloth UD-IQ2_S](../../model-support.md#qwen4-35b-a3b-ud-iq2_s) | 0.1238 | 16/16 | 0 / 0 | 2.21e-4 |
+| [Bartowski Q2_K](../../model-support.md#qwen4-35b-a3b-q2_k-bartowski) | 0.2330 | 16/16 | 0 / 0 | 1.26e-4 |
+
+With the included MTP heads and draft depth two, UD-IQ2_S accepted 8 of 14
+drafted tokens and Q2_K accepted 7 of 18. Each 16-token greedy completion
+was byte-identical to its own completion with MTP disabled.
+
+The server-side renderer from `scripts/template-conformance-render.c`
+matched the publisher's `Qwen4ChatEncoder` and tokenizer at revision
+`e45bb9529f2e` on all 30 cases for each of the four roster tokenizer
+headers. The cases include system and user turns, split text parts,
+assistant continuation, tool calls and results, reasoning controls,
+and text containing literal control-token spellings.
