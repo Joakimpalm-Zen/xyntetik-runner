@@ -1435,7 +1435,7 @@ int main(int argc, char **argv) {
         test_metal_extended_quants(h);
         test_metal_attention(h);
         gpu_ink2_free(h);
-        plat_setenv("RUNNER_INKLING2_METAL", "1");
+        unsetenv("RUNNER_INKLING2_METAL");
         for (int f = 1; f < argc; f++) {
             if (f == 5 || f == 6) continue;  // adapter-only and duplicate context fixture
             model_t *g = load_route(argv[f], true, false, 8, "fast");

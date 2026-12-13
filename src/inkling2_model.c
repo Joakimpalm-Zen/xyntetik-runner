@@ -17,7 +17,7 @@
 #define INK2_DEV "Metal"
 #define INK2_BACKEND "metal"
 #define INK2_METAL 1
-#define INK2_DEVICE_HELP "RUNNER_INKLING2_METAL=1 opts the fast route into Metal"
+#define INK2_DEVICE_HELP "Metal requires macOS 15 or later; RUNNER_INKLING2_METAL=0 selects CPU"
 #else
 #define INK2_DEV "CUDA"
 #define INK2_BACKEND "cuda"
@@ -27,12 +27,19 @@
 
 static bool ink2_device_requested(void) {
 #ifdef RUNNER_GPU_METAL
-    // Remove this switch when the Metal route is admitted by default.
-    const char *on = getenv("RUNNER_INKLING2_METAL");
+    if (__builtin_available(macOS 15.0, *)) {
+        // Keep explicit settings during the transition to auto; retire the
+        // override once existing deployments have migrated to --gpu off.
+        const char *on = getenv("RUNNER_INKLING2_METAL");
+        if (on) return !strcmp(on, "1");
+        const char *cuda = getenv("RUNNER_INKLING2_CUDA");
+        return !cuda || strcmp(cuda, "1") != 0;
+    }
+    return false;
 #else
     const char *on = getenv("RUNNER_INKLING2_CUDA");
-#endif
     return on && !strcmp(on, "1");
+#endif
 }
 
 static bool ink2_device_budget(int reserve_pct, size_t held, model_gpu_budget_info *out) {
@@ -1244,8 +1251,10 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
             fprintf(stderr, "note: no CUDA device for inkling2_loop; running on the CPU\n");
             return 0;
         }
-#endif
+        fprintf(stderr, "note: inkling2_loop is running on the CPU; " INK2_DEVICE_HELP "\n");
+#else
         fprintf(stderr, "note: inkling2_loop runs on the CPU by default; " INK2_DEVICE_HELP "\n");
+#endif
         return 0;
     }
     if (r->route != 'F') {

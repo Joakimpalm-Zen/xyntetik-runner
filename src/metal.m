@@ -6778,9 +6778,13 @@ size_t gpu_qwen4_metal_scratch_bytes(gpu_qwen4_scratch_shape shape, int ctx, int
 
 bool gpu_qwen4_metal_requested(const model_t *m) {
     if (!m->hyper_conn || !m->ad || m->ad->id != ARCH_QWEN4EXP) return false;
-    // Remove this switch when the hybrid route is admitted by default.
-    const char *on = getenv("RUNNER_QWEN4_METAL");
-    return on && !strcmp(on, "1");
+    if (@available(macOS 15.0, *)) {
+        // Keep explicit settings during the transition to auto; retire the
+        // override once existing deployments have migrated to --gpu off.
+        const char *on = getenv("RUNNER_QWEN4_METAL");
+        return on ? !strcmp(on, "1") : m->qwen4_text_export;
+    }
+    return false;
 }
 
 // Keep the fold host-readable for prefix and speculative checkpoints. The

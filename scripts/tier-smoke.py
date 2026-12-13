@@ -671,11 +671,11 @@ def smoke_one(row, backend, dc, model_paths, runner, caps, manifest, pins_dir,
     # the backend's own statement that it took the model; a fallback line
     # means it did not, whatever printed before it
     m = BANNER_RE.search(server_log)
-    if backend != "cpu" and row.get("architecture") == "inkling2_loop":
-        switch = f"RUNNER_INKLING2_{backend.upper()}"
-        m = INKLING_BANNER_RE.search(server_log) if backend_env.get(switch) == "1" else None
-    if (backend == "metal" and row.get("architecture") == "qwen4exp"
-            and backend_env.get("RUNNER_QWEN4_METAL") == "1"):
+    if backend == "metal" and row.get("architecture") == "inkling2_loop":
+        m = INKLING_BANNER_RE.search(server_log)
+    if backend == "cuda" and row.get("architecture") == "inkling2_loop":
+        m = INKLING_BANNER_RE.search(server_log) if backend_env.get("RUNNER_INKLING2_CUDA") == "1" else None
+    if backend == "metal" and row.get("architecture") == "qwen4exp":
         m = QWEN4_METAL_BANNER_RE.search(server_log)
     if m and backend != "cpu" and m[1].lower() != backend:
         m = None

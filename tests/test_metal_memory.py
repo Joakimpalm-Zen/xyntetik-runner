@@ -198,20 +198,21 @@ def test_this_process_returns_its_memory_across_unload(tmp_path):
 )
 @pytest.mark.parametrize("family", ["inkling2", "qwen4"])
 @pytest.mark.parametrize("fault", [False, True], ids=["healthy", "failed"])
-def test_hybrid_metal_returns_its_memory_across_unload(runner_bin, tmp_path, family, fault):
+def test_hybrid_metal_returns_its_memory_across_unload(runner_bin, tmp_path, monkeypatch, family, fault):
+    monkeypatch.delenv("RUNNER_INKLING2_METAL", raising=False)
+    monkeypatch.delenv("RUNNER_QWEN4_METAL", raising=False)
     model = tmp_path / "toy.gguf"
     env = {SEAM: "1"}
     if family == "inkling2":
         from inkling2_tiny import _kvs, _tensors, _write
         _write(model, _kvs(), _tensors(dense="bf16"))
-        env["RUNNER_INKLING2_METAL"] = "1"
         if fault:
             env["RUNNER_INKLING2_CUDA_TEST_ATTN_FAIL"] = "0"
         banner = "inkling2_loop: the weights on Metal"
     else:
         from test_qwen4_qsa import make
         make(model)
-        env.update(RUNNER_QWEN4_METAL="1", RUNNER_ALLOW_UNVERIFIED_QWEN4="1")
+        env["RUNNER_ALLOW_UNVERIFIED_QWEN4"] = "1"
         if fault:
             env["RUNNER_TEST_METAL_QWEN4_ATTN_FAILURE"] = "command"
         banner = "Qwen4 Metal projections active; Metal attention"
