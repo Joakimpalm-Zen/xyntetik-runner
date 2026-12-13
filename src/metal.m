@@ -6496,8 +6496,8 @@ gpu_ink2 *gpu_ink2_bind(void) {
 }
 
 int gpu_ink2_put(gpu_ink2 *h, const void *rows, size_t bytes, const float *scale, int n_scale) {
-    if (!h || !rows || !bytes || n_scale < 0 || (n_scale && !scale)) return -1;
     @autoreleasepool {
+    if (!h || !rows || !bytes || n_scale < 0 || (n_scale && !scale)) return -1;
     if (h->n == h->cap) {
         const int cap = h->cap ? 2 * h->cap : 256;
         ink2_mtl_tensor *nt = realloc(h->t, sizeof *nt * (size_t)cap);
@@ -6539,8 +6539,8 @@ bool gpu_ink2_seg_scaled(const gpu_ink2 *h, int type) { return gpu_ink2_runs(h, 
 // host's references (unfused y0, y1; fmaf y2) in a strictly compiled file; this file is built with fast math.
 bool gpu_ink2_test_contract(gpu_ink2 *h, bool control, const float *a, const float *b, const float *c, const float *d,
                             float *y0, float *y1, float *y2, int n) {
-    if (!h || n <= 0) return false;
     @autoreleasepool {
+    if (!h || n <= 0) return false;
     char why[512] = "";
     id<MTLLibrary> lib = control ? ink2_library(h->dev, true, why, sizeof why) : [h->lib retain];
     if (!lib) { fprintf(stderr, "gpu: the contraction check's control library does not compile: %s\n", why); return false; }
@@ -6595,12 +6595,14 @@ static bool metal_product_reserve(gpu_ink2 *h, size_t x_bytes, size_t y_bytes) {
     return true;
 }
 bool gpu_ink2_reserve(gpu_ink2 *h, size_t x_bytes, size_t y_bytes) {
-    return h && x_bytes && y_bytes && metal_product_reserve(h, x_bytes, y_bytes);
+    @autoreleasepool {
+        return h && x_bytes && y_bytes && metal_product_reserve(h, x_bytes, y_bytes);
+    }
 }
 size_t gpu_ink2_lin_out_bytes(gpu_ink2 *h) { return h ? h->y.length : 0; }
 void gpu_ink2_free(gpu_ink2 *h) {
-    if (!h) return;
     @autoreleasepool {
+    if (!h) return;
     for (int i = 0; i < h->n; i++) {
         [h->t[i].rows release];
         [h->t[i].scale release];
@@ -6641,6 +6643,7 @@ unsigned long gpu_metal_qwen4_attn_dispatches(void) { return metal_qwen_attn_dis
 static bool metal_product(gpu_ink2 *h, id<MTLBuffer> weights, size_t off, int type,
                           const float *x, int xs, float *y, int ys,
                           int ni, int no, int cols, const float *bias, float scale) {
+    @autoreleasepool {
     if (!gpu_ink2_runs(h, type) || !weights || !x || !y || ni <= 0 || no <= 0 || cols <= 0 ||
         xs < ni || ys < no || h->mv[type].threadExecutionWidth != 32)
         return false;
@@ -6649,7 +6652,6 @@ static bool metal_product(gpu_ink2 *h, id<MTLBuffer> weights, size_t off, int ty
     bool ok = metal_product_reserve(h, xi, yi);
     size_t cap = ok ? (size_t)h->x.length / xi : 0;
     if (ok && cap > (size_t)h->y.length / yi) cap = (size_t)h->y.length / yi;
-    @autoreleasepool {
     for (int i = 0; ok && i < cols;) {
         const int n = (size_t)(cols - i) < cap ? cols - i : (int)cap;
         float *xb = h->x.contents;
@@ -6686,9 +6688,9 @@ static bool metal_product(gpu_ink2 *h, id<MTLBuffer> weights, size_t off, int ty
         }
         i += n;
     }
-    }
     pthread_mutex_unlock(&h->lock);
     return ok;
+    }
 }
 
 bool gpu_ink2_lin(gpu_ink2 *h, int i, int type, size_t row_bytes, int64_t row0, int n_out, int n_in, int T,
@@ -6734,6 +6736,7 @@ static void qwen4_metal_bind_recurrence(model_t *m, gpu_ink2 *h) {
 }
 
 bool gpu_qwen4_metal_bind(model_t *m) {
+    @autoreleasepool {
     if (metal_init_injected("device")) return false;
     gpu_ink2 *h = gpu_ink2_bind();
     if (!h) return false;
@@ -6774,6 +6777,7 @@ bool gpu_qwen4_metal_bind(model_t *m) {
     fprintf(stderr, "gpu: Qwen4 Metal projections active; %s attention and %s DeltaNet recurrence\n",
             h->qwen_k ? "Metal" : "host", h->qwen_state ? "Metal" : "host");
     return true;
+    }
 }
 
 bool gpu_qwen4_metal_dn_ready(const model_t *m) {
@@ -6794,6 +6798,7 @@ unsigned long gpu_metal_qwen4_dn_dispatches(void) { return metal_qwen_dn_dispatc
 // The inputs are already convolved and L2-normalized by the host. The
 // Qwen4-specific sigmoid output gate is applied by the host after readout.
 const float *gpu_qwen4_metal_dn(model_t *m, int layer, int first, int n, const float *alpha) {
+    @autoreleasepool {
     gpu_ink2 *h = m->metal_products;
     const layer_t *ly = &m->layers[layer];
     const int sk = m->ssm.state, ng = m->ssm.groups, nh = m->ssm.v_heads;
@@ -6804,7 +6809,6 @@ const float *gpu_qwen4_metal_dn(model_t *m, int layer, int first, int n, const f
     const dn_args args = { n, cd, 0, 0, cd, sk, ng, nh, hv, kd, inner, DN_L2_EPS, m->rms_eps };
     if (h->x.length < cv_bytes + 2 * gate_bytes || h->y.length < sizeof(float) * (size_t)n * inner)
         return NULL;
-    @autoreleasepool {
     unsigned char *stage = h->x.contents;
     memcpy(stage, m->ssm_aux + (size_t)first * cd, cv_bytes);
     memcpy(stage + cv_bytes, m->q_gate + (size_t)first * nh, gate_bytes);
@@ -6990,6 +6994,7 @@ static size_t ink2_metal_ring_align(size_t bytes) {
 
 gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int *C, int hist_rows, int kind,
                              const unsigned char *pack) {
+    @autoreleasepool {
     if (!gpu_ink2_attn_ok(h) || n_app <= 0 || !rows || !C || hist_rows || (kind != 0 && kind != 1))
         return NULL;
     gpu_ink2_kv *kv = calloc(1, sizeof(*kv) + (size_t)n_app * sizeof(kv->ring[0]));
@@ -7016,7 +7021,6 @@ gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int 
     }
     kv->bytes += 2 * packed_bytes;
     bool ok = true;
-    @autoreleasepool {
     for (int side = 0; ok && side < 2; side++) {
         id<MTLBuffer> packed = packed_bytes ? [h->dev newBufferWithLength:packed_bytes
                                                    options:MTLResourceStorageModeShared] : nil;
@@ -7029,9 +7033,9 @@ gpu_ink2_kv *gpu_ink2_kv_new(gpu_ink2 *h, int n_app, const int *rows, const int 
         }
         [packed release];
     }
-    }
     if (!ok) { gpu_ink2_kv_free(kv); return NULL; }
     return kv;
+    }
 }
 bool gpu_ink2_block_ok(const gpu_ink2 *h) { (void)h; return false; }
 bool gpu_ink2_attn_block(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink2_block *b, int T, const int *pos,
@@ -7041,10 +7045,12 @@ bool gpu_ink2_attn_block(gpu_ink2 *h, gpu_ink2_kv *kv, int app, const gpu_ink2_b
 }
 size_t gpu_ink2_kv_bytes(const gpu_ink2_kv *kv) { return kv ? kv->bytes : 0; }
 void gpu_ink2_kv_free(gpu_ink2_kv *kv) {
+    @autoreleasepool {
     if (!kv) return;
     for (int a = 0; a < kv->apps; a++)
         for (int side = 0; side < 2; side++) [kv->ring[a].stores[side] release];
     free(kv);
+    }
 }
 
 static int ink2_journal_rows(const ink2_metal_ring *r, int n) {
@@ -7143,6 +7149,7 @@ static bool metal_ink2_attn_buffer(gpu_ink2 *h, id<MTLBuffer> *dst, size_t bytes
 }
 
 bool gpu_ink2_reserve_attn(gpu_ink2 *h, int T, int Q, int nh, int ext, int nk_max) {
+    @autoreleasepool {
     if (!gpu_ink2_attn_ok(h) || T <= 0 || Q <= 0 || nh <= 0 || ext <= 0 || nk_max <= 0) return false;
     const size_t states = sizeof(float) * (size_t)T * Q;
     const size_t heads = sizeof(float) * (size_t)T * nh;
@@ -7155,6 +7162,7 @@ bool gpu_ink2_reserve_attn(gpu_ink2 *h, int T, int Q, int nh, int ext, int nk_ma
            metal_ink2_attn_buffer(h, &h->attn_relative, heads * (size_t)ext) &&
            metal_ink2_attn_buffer(h, &h->attn_sink, heads) &&
            metal_ink2_attn_buffer(h, &h->attn_scores, query_scores * cols);
+    }
 }
 typedef struct {
     uint32_t dim, heads, kv_heads, map_stride;
@@ -7164,6 +7172,7 @@ typedef struct {
 } qwen4_metal_attn_args;
 
 bool gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride, float scale) {
+    @autoreleasepool {
     gpu_ink2 *h = m->metal_products;
     const layer_t *ly = &m->layers[layer];
     if (!h || !h->qwen_k || ly->attn_sinks || n <= 0 ||
@@ -7196,7 +7205,6 @@ bool gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride,
     bool ok = metal_product_reserve(h, row_bytes * cols, row_bytes * cols) &&
               metal_ink2_attn_buffer(h, &h->attn_scores, score_bytes * cols) &&
               metal_ink2_attn_buffer(h, &h->qwen_rows, map_bytes * cols);
-    @autoreleasepool {
     for (int b0 = 0; ok && b0 < n;) {
         const int rows = (size_t)(n - b0) < cols ? n - b0 : (int)cols;
         memcpy(h->x.contents, m->q + (size_t)b0 * width, (size_t)rows * row_bytes);
@@ -7239,8 +7247,8 @@ bool gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride,
         }
         b0 += rows;
     }
-    }
     return ok;
+    }
 }
 const char *gpu_ink2_prompt_core_why(gpu_ink2 *h) { (void)h; return "Metal uses the stored-logit attention kernels"; }
 void gpu_ink2_test_attn_ref(gpu_ink2 *h, int on) { (void)h; (void)on; }
@@ -7255,6 +7263,7 @@ typedef struct {
 bool gpu_ink2_attn(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, const int *pos, const float *q, const float *k,
                    const float *v, const float *rl, const float *sk, float *att, int nh, int nkv, int hd, int window,
                    int global, int ext, float scale) {
+    @autoreleasepool {
     if (!gpu_ink2_attn_ok(h) || !kv || kv->owner != h || app < 0 || app >= kv->apps ||
         !pos || !q || !k || !v || !rl || !sk || !att || T <= 0 || nh <= 0 || nkv <= 0 || nh % nkv ||
         hd <= 0 || hd > 256 || ext <= 0 || (!global && window <= 0) || pos[0] < 0 || pos[0] > INT_MAX - T)
@@ -7273,7 +7282,6 @@ bool gpu_ink2_attn(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, const int *pos,
     const size_t skrow = sizeof(float) * (size_t)nh;
     pthread_mutex_lock(&h->lock);
     bool ok = gpu_ink2_reserve_attn(h, T, Q, nh, ext, max_keys);
-    @autoreleasepool {
     for (int side = 0; ok && side < 2; side++) {
         unsigned char *dst = (unsigned char *)r->stores[side].contents + r->off;
         const float *src = side ? v : k;
@@ -7322,7 +7330,7 @@ bool gpu_ink2_attn(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, const int *pos,
         ok = cb.status == MTLCommandBufferStatusCompleted;
         if (ok) memcpy(att, h->y.contents, (size_t)T * qrow);
     }
-    }
     pthread_mutex_unlock(&h->lock);
     return ok;
+    }
 }

@@ -97,7 +97,10 @@ SEAM = "RUNNER_TEST_METAL_HELD_AFTER_FREE"
 # a helper. Exported functions that send none need no pool.
 ENTRY_POINTS = ["gpu_available", "gpu_max_working_set", "gpu_init", "gpu_lora_bind", "gpu_lora_unbind",
                 "gpu_free", "gpu_forward_batch", "gpu_batch_create", "gpu_batch_free", "gpu_batch_decode",
-                "gpu_rope_changed", "gpu_kv_reserve", "gpu_kv_rows", "gpu_rope_table_in_use"]
+                "gpu_rope_changed", "gpu_kv_reserve", "gpu_kv_rows", "gpu_rope_table_in_use",
+                "gpu_ink2_bind", "gpu_ink2_put", "gpu_ink2_test_contract", "gpu_ink2_reserve",
+                "gpu_ink2_free", "gpu_ink2_kv_new", "gpu_ink2_kv_free", "gpu_ink2_reserve_attn",
+                "gpu_ink2_attn", "gpu_qwen4_metal_bind", "gpu_qwen4_metal_dn", "gpu_qwen4_metal_attn"]
 
 
 def _body(source, name):

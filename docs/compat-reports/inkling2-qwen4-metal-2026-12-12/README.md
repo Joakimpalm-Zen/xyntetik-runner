@@ -113,6 +113,11 @@ With the included MTP heads and draft depth two, UD-IQ2_S accepted 8 of 14
 drafted tokens and Q2_K accepted 7 of 18. Each 16-token greedy completion
 was byte-identical to its own completion with MTP disabled.
 
+UD-IQ2_S also ran the 2,703-token prompt described above at context 4,096
+and batch size 64. Its two greedy tokens matched CPU. All ten sparse
+attention layers recorded selected group index 675 with a budget of 512
+groups per query.
+
 The server-side renderer from `scripts/template-conformance-render.c`
 matched the publisher's `Qwen4ChatEncoder` and tokenizer at revision
 `e45bb9529f2e` on all 30 cases for each of the four roster tokenizer

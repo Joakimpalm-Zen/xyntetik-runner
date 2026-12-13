@@ -42,12 +42,18 @@ def test_metal_grids_match_host_grids():
 def test_every_codebook_type_has_both_metal_kernels():
     metal = (ROOT / "src" / "kernels.metal").read_text(encoding="utf-8")
     backend = (ROOT / "src" / "metal.m").read_text(encoding="utf-8")
+    tables = {}
+    for kind in ("mv", "mm"):
+        match = re.search(r"\b%s_KERNELS\[\] = \{(.*?)^\};" % kind.upper(), backend, re.M | re.S)
+        assert match, kind
+        tables[kind] = dict(re.findall(r'\{\s*(T_\w+),\s*"([^"]+)"\s*\}', match[1]))
     for t in TYPES:
         assert re.search(r"^IQ_MV\(k_mv_%s," % t, metal, re.M), t
         assert re.search(r"^IQ_MM\(k_mm_%s," % t, metal, re.M), t
-        assert f'@"k_mv_{t}"' in backend, t
-        assert f'"k_mm_{t}"' in backend, t
-        assert f"case T_{t.upper()}:" in backend, t
+        weight_type = f"T_{t.upper()}"
+        assert tables["mv"].get(weight_type) == f"k_mv_{t}", t
+        assert tables["mm"].get(weight_type) == f"k_mm_{t}", t
+        assert f"case {weight_type}:" in backend, t
 
 
 def test_embedded_metal_header_carries_the_kernels():
