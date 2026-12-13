@@ -4248,7 +4248,8 @@ test-metal: export GATE_FAILURES := $(GATE_FAILURES_DIR)/gate-failures-test-meta
 .PHONY: test-metal-qwen4
 test-metal-qwen4: runner
 ifeq ($(GPU_BACKEND_DEF),-DRUNNER_GPU_METAL)
-	$(PYTHON) -m pytest -q tests/test_qwen4_qsa.py -k metal_qwen4
+	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/metal-qwen4.xml tests/test_qwen4_qsa.py -k metal_qwen4
+	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/metal-qwen4.xml
 else
 	@echo "qwen4 metal: SKIP (Metal-only backend)"
 endif
