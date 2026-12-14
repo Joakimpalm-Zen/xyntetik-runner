@@ -1291,10 +1291,11 @@ Artifacts produced by this project are published only after their stated gate
 against the named parent. Read each repository's provenance before treating a
 derivative as equivalent to an original checkpoint.
 
-Every fidelity claim below is measured under the adopted dual-column bar
-(margin-qualified top-1 >= 97% AND mean KLD <= 0.05 vs the named parent,
-400 teacher-forced positions, zero point exact; plain top-1 always
-reported beside it).
+The standard fidelity check requires margin-qualified top-1 agreement
+of at least 97% and mean KLD at most 0.05 against the named parent
+over 400 teacher-forced positions, with an exact zero point. It also
+reports plain top-1. The recovered Qwen4 builds use the same numerical
+targets over longer windows, with [separate results for each input and KV format](docs/compat-reports/qwen4-recovered-2026-12-14/README.md).
 
 - [Xyntetik-Kvist-14B](https://huggingface.co/Joakimpalm-Zen/Xyntetik-Kvist-14B)
   ([GGUF](https://huggingface.co/Joakimpalm-Zen/Xyntetik-Kvist-14B-GGUF): BF16,
@@ -1374,6 +1375,30 @@ reported beside it).
   [surgery report](https://huggingface.co/datasets/Joakimpalm-Zen/Muse-Glimmer-30B-surgery-report),
   nine preregistered runs on one frozen 30B model; the cards say where the
   fidelity bar does and does not transfer to public benchmarks.
+- **Qwen4-35B-A3B with recovered scales.** [v7U](https://huggingface.co/Joakimpalm-Zen/Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-GGUF)
+  uses IQ2_S and IQ3 routed experts (36.58 GB on disk).
+  [v9A](https://huggingface.co/Joakimpalm-Zen/Qwen4-35B-A3B-IQ3-640K-recovered-GGUF)
+  uses IQ3 throughout the routed experts (37.08 GB). It spends 480 MiB more
+  on weights and lowers mean KL on all six [paired comparisons](docs/compat-reports/qwen4-recovered-2026-12-14/README.md).
+  Only v9A with F16 KV on 32K code met both fidelity targets. Both builds
+  are text-only. Download both parts of the chosen build into one directory.
+  The 21.77 GB Q8_0 embedding table stays on the host. Allow additional RAM
+  for the paged cache and runtime buffers.
+
+  Runner defaults to a 33,215-token cap. For the tested v9A configuration,
+  run from the download directory with `runner` on your path.
+
+  ```sh
+  MODEL=Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf
+  RUNNER_QWEN4_CTX_CAP=1048576 RUNNER_GPU_FALLBACK=fail \
+    runner -m "$MODEL" --gpu auto -b 64 -t 16 -c 640000 --kv fp4 --serve
+  ```
+
+  For v7U use `Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-v7U-00001-of-00002.gguf`
+  and `-c 1048576`. Check the log for `G=40/40 full=1` and `QSA K/V paged`.
+  Both configurations fit an RTX 5060 Ti 16 GB with less than 75 MiB to spare
+  in Runner's budget. Reduce `-c` if placement differs. These runs verified
+  capacity and short generation. Scoring covered up to 32,773 predictions.
 - [Qwen3.8-27B GSQ-RCO IQ3_S, recovered scales](https://huggingface.co/Joakimpalm-Zen/Qwen3.8-27B-GSQ-RCO-IQ3_S-recovered-GGUF)
   (11.77 GB): it reads 0.41 mean KLD against Qwen's float32 reference, 8x
   the bar, and is a learned derivative, not a faithful quantization. It is
@@ -1555,9 +1580,11 @@ merely dense matvec/matmul support.
   keeps routed expert products on the host. A device startup failure uses
   the CPU route. A Metal attention execution failure stops the request.
   [Metal validation](docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md)
-  records the files, context and comparison. All four Qwen4-35B-A3B entries
-  in the [model roster](docs/model-support.md#qwen4-35b-a3b-ud-iq2_s) passed the
-  Metal chat smoke at context 512.
+  records the files, context and comparison. The four Qwen4-35B-A3B files
+  in that report passed the Metal chat smoke at context 512. The recovered
+  [v7U](docs/model-support.md#qwen4-35b-a3b-iq2_s-iq3-mix-recovered) and
+  [v9A](docs/model-support.md#qwen4-35b-a3b-iq3-640k-recovered) files have
+  no Metal result yet.
 - **Device PLE.** Portable `T3=1` CUDA builds on x86 with the supported BF16
   projection kernels can run Layer 1 PLE on the device during single-token
   decode. Runner stages the token and host Engram rows together. Prefill and

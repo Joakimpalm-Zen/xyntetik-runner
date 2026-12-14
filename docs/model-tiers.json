@@ -11878,6 +11878,326 @@
       ]
     },
     {
+      "id": "qwen4-35b-a3b-iq2_s-iq3-mix-recovered",
+      "model": "Qwen4-35B-A3B",
+      "family": "Qwen4",
+      "tier": "tier2",
+      "claim": "v7U uses recovered scales with a mix of IQ2_S and IQ3 routed experts. Runner placed 40/40 layers on a 16 GB RTX 5060 Ti at 1,048,576 configured positions with paged FP4 KV. The longest scored stream had 32,773 predictions.",
+      "architecture": "qwen4exp",
+      "upstream": {
+        "checkpoint": "Qwen/Qwen4-35B-A3B",
+        "revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"
+      },
+      "licence": {
+        "id": "apache-2.0",
+        "from": "Qwen/Qwen4-35B-A3B"
+      },
+      "files": [
+        {
+          "name": "Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-v7U-00001-of-00002.gguf",
+          "repo": "Joakimpalm-Zen/Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-GGUF",
+          "revision": "f6d9c8b7d221bf3e3794467fbe357217bb7df5be",
+          "sha256": "fdfae3ee54a3d70be3dcdf737edb51c127ffef7b7ccfae964c5ffbed6c486a87",
+          "bytes": 14805024160
+        },
+        {
+          "name": "Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-v7U-00002-of-00002.gguf",
+          "repo": "Joakimpalm-Zen/Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-GGUF",
+          "revision": "f6d9c8b7d221bf3e3794467fbe357217bb7df5be",
+          "sha256": "7100755fc8dac119eb427c3e1be61f3bfb08b61ffe9dd835505dd7d0c93fc739",
+          "bytes": 21771435840
+        }
+      ],
+      "quantization": "v7U IQ2_S and IQ3 (2 parts, Q8_0 host embedding table)",
+      "published": true,
+      "envelope": {
+        "features": [
+          "text",
+          "reasoning",
+          "tools:qwen4"
+        ],
+        "fp32_reference": "measured",
+        "anchor": "Runner 1.25.0, CUDA, F16 KV against Qwen's float32 reference. Mean KLD on raw text, chat and 32K code was 0.12783, 0.12149 and 0.05344, respectively. The code comparison uses the reference top 256 plus a tail bucket.",
+        "context": 32774,
+        "limitations": "Text only. Keep both parts together. The default cap is 33,215 tokens. The 1,048,576 setting requires RUNNER_QWEN4_CTX_CAP=1048576. Full-window quality and Metal remain untested.",
+        "evidence": [
+          "docs/compat-reports/qwen4-recovered-2026-12-14/README.md",
+          "MANUAL.md#published-artifacts"
+        ],
+        "missing": "No scored window met both fidelity targets."
+      },
+      "smoke": {
+        "device_class": "linux-x86_64-cuda",
+        "backend": "cuda"
+      },
+      "backends": {
+        "cpu": {
+          "kind": "gate",
+          "runner_version": "1.25.1",
+          "date": "2026-12-14",
+          "device_class": "linux-x86_64-cuda",
+          "result": "pass",
+          "commit": "8f9a6a248722d25e63f902114da89539f2374321",
+          "caps": {
+            "version": "1.25.1",
+            "os": "linux",
+            "arch": "x86_64",
+            "cpu_cores": 24,
+            "gpu_backend": "cuda",
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
+          },
+          "output_sha256": "4eba743c59edf11f575d0c9ec990bcb0a1292b7bc7db66c32032e2e24adacf1d",
+          "ran": "runner -m Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-v7U-00001-of-00002.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-iq2_s-iq3-mix-recovered.linux-x86_64-cuda.cpu.txt",
+          "build": {
+            "binary_sha256": "1633ab2513f9f52d7806a19cc96ff2026a436cda4aac84949076950aae8f92d0",
+            "compiler": "13.3.0",
+            "commit": "8f9a6a248722d25e63f902114da89539f2374321",
+            "dirty": false,
+            "os": "linux",
+            "arch": "x86_64",
+            "math": "libc",
+            "build_info": {
+              "tag": "v1.25.1",
+              "runner_os": "ubuntu-24.04",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+            },
+            "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.1"
+          }
+        },
+        "cuda": {
+          "kind": "gate",
+          "runner_version": "1.25.1",
+          "date": "2026-12-14",
+          "device_class": "linux-x86_64-cuda",
+          "result": "pass",
+          "commit": "8f9a6a248722d25e63f902114da89539f2374321",
+          "caps": {
+            "version": "1.25.1",
+            "os": "linux",
+            "arch": "x86_64",
+            "cpu_cores": 24,
+            "gpu_backend": "cuda",
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
+          },
+          "output_sha256": "4eba743c59edf11f575d0c9ec990bcb0a1292b7bc7db66c32032e2e24adacf1d",
+          "ran": "runner -m Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-v7U-00001-of-00002.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-iq2_s-iq3-mix-recovered.linux-x86_64-cuda.cuda.txt",
+          "build": {
+            "binary_sha256": "1633ab2513f9f52d7806a19cc96ff2026a436cda4aac84949076950aae8f92d0",
+            "compiler": "13.3.0",
+            "commit": "8f9a6a248722d25e63f902114da89539f2374321",
+            "dirty": false,
+            "os": "linux",
+            "arch": "x86_64",
+            "math": "libc",
+            "build_info": {
+              "tag": "v1.25.1",
+              "runner_os": "ubuntu-24.04",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+            },
+            "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.1"
+          }
+        },
+        "metal": null
+      },
+      "lora": {
+        "training": {
+          "supported": true,
+          "reason": null
+        },
+        "adapter_serving": {
+          "supported": true,
+          "reason": null
+        },
+        "runner_version": "1.25.1",
+        "date": "2026-12-14"
+      },
+      "transitions": [
+        {
+          "tier": "tier2",
+          "effective": "2026-12-14",
+          "reason": "Added the two-part v7U research build with separate capacity and fidelity results.",
+          "last_validated_release": "1.25.1"
+        }
+      ],
+      "published_exception": "This new research build is outside the release roster selected on 2026-12-08. The card reports the shortfall against the publisher's float32 reference."
+    },
+    {
+      "id": "qwen4-35b-a3b-iq3-640k-recovered",
+      "model": "Qwen4-35B-A3B",
+      "family": "Qwen4",
+      "tier": "tier2",
+      "claim": "v9A uses recovered scales with IQ3_XXS and IQ3_S routed experts. Runner placed 40/40 layers on a 16 GB RTX 5060 Ti at 640,000 configured positions with paged FP4 KV. The longest scored stream had 32,773 predictions.",
+      "architecture": "qwen4exp",
+      "upstream": {
+        "checkpoint": "Qwen/Qwen4-35B-A3B",
+        "revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"
+      },
+      "licence": {
+        "id": "apache-2.0",
+        "from": "Qwen/Qwen4-35B-A3B"
+      },
+      "files": [
+        {
+          "name": "Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf",
+          "repo": "Joakimpalm-Zen/Qwen4-35B-A3B-IQ3-640K-recovered-GGUF",
+          "revision": "f39b0a945e15f39b59bb6c73f8c182befe5c236c",
+          "sha256": "87f5deaf395d6a09380e16627cb57ee4d9668d4f2ba01f3ec276ae2c47c7cf7a",
+          "bytes": 15308340640
+        },
+        {
+          "name": "Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00002-of-00002.gguf",
+          "repo": "Joakimpalm-Zen/Qwen4-35B-A3B-IQ3-640K-recovered-GGUF",
+          "revision": "f39b0a945e15f39b59bb6c73f8c182befe5c236c",
+          "sha256": "7100755fc8dac119eb427c3e1be61f3bfb08b61ffe9dd835505dd7d0c93fc739",
+          "bytes": 21771435840
+        }
+      ],
+      "quantization": "v9A IQ3_XXS and IQ3_S (2 parts, Q8_0 host embedding table)",
+      "published": true,
+      "envelope": {
+        "features": [
+          "text",
+          "reasoning",
+          "tools:qwen4"
+        ],
+        "fp32_reference": "measured",
+        "anchor": "Runner 1.25.0, CUDA, F16 KV against Qwen's float32 reference. Mean KLD on raw text, chat and 32K code was 0.11874, 0.11582 and 0.04844, respectively. The code comparison uses the reference top 256 plus a tail bucket.",
+        "context": 32774,
+        "limitations": "Text only. Keep both parts together. The default cap is 33,215 tokens. The 640,000 setting requires RUNNER_QWEN4_CTX_CAP=1048576. Full-window quality and Metal remain untested.",
+        "evidence": [
+          "docs/compat-reports/qwen4-recovered-2026-12-14/README.md",
+          "MANUAL.md#published-artifacts"
+        ],
+        "missing": "Only the 32K code window with F16 KV met both fidelity targets."
+      },
+      "smoke": {
+        "device_class": "linux-x86_64-cuda",
+        "backend": "cuda"
+      },
+      "backends": {
+        "cpu": {
+          "kind": "gate",
+          "runner_version": "1.25.1",
+          "date": "2026-12-14",
+          "device_class": "linux-x86_64-cuda",
+          "result": "pass",
+          "commit": "8f9a6a248722d25e63f902114da89539f2374321",
+          "caps": {
+            "version": "1.25.1",
+            "os": "linux",
+            "arch": "x86_64",
+            "cpu_cores": 24,
+            "gpu_backend": "cuda",
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
+          },
+          "output_sha256": "4adabaca0163deaf305d85d4825ca5fd940547b475939bd2d044dd1496ce1f87",
+          "ran": "runner -m Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf --serve -c 512 -b 64 --gpu off; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-iq3-640k-recovered.linux-x86_64-cuda.cpu.txt",
+          "build": {
+            "binary_sha256": "1633ab2513f9f52d7806a19cc96ff2026a436cda4aac84949076950aae8f92d0",
+            "compiler": "13.3.0",
+            "commit": "8f9a6a248722d25e63f902114da89539f2374321",
+            "dirty": false,
+            "os": "linux",
+            "arch": "x86_64",
+            "math": "libc",
+            "build_info": {
+              "tag": "v1.25.1",
+              "runner_os": "ubuntu-24.04",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+            },
+            "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.1"
+          }
+        },
+        "cuda": {
+          "kind": "gate",
+          "runner_version": "1.25.1",
+          "date": "2026-12-14",
+          "device_class": "linux-x86_64-cuda",
+          "result": "pass",
+          "commit": "8f9a6a248722d25e63f902114da89539f2374321",
+          "caps": {
+            "version": "1.25.1",
+            "os": "linux",
+            "arch": "x86_64",
+            "cpu_cores": 24,
+            "gpu_backend": "cuda",
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
+          },
+          "output_sha256": "4adabaca0163deaf305d85d4825ca5fd940547b475939bd2d044dd1496ce1f87",
+          "ran": "runner -m Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-iq3-640k-recovered.linux-x86_64-cuda.cuda.txt",
+          "build": {
+            "binary_sha256": "1633ab2513f9f52d7806a19cc96ff2026a436cda4aac84949076950aae8f92d0",
+            "compiler": "13.3.0",
+            "commit": "8f9a6a248722d25e63f902114da89539f2374321",
+            "dirty": false,
+            "os": "linux",
+            "arch": "x86_64",
+            "math": "libc",
+            "build_info": {
+              "tag": "v1.25.1",
+              "runner_os": "ubuntu-24.04",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+            },
+            "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.25.1"
+          }
+        },
+        "metal": null
+      },
+      "lora": {
+        "training": {
+          "supported": true,
+          "reason": null
+        },
+        "adapter_serving": {
+          "supported": true,
+          "reason": null
+        },
+        "runner_version": "1.25.1",
+        "date": "2026-12-14"
+      },
+      "transitions": [
+        {
+          "tier": "tier2",
+          "effective": "2026-12-14",
+          "reason": "Added the two-part v9A research build with separate capacity and fidelity results.",
+          "last_validated_release": "1.25.1"
+        }
+      ],
+      "published_exception": "This new research build is outside the release roster selected on 2026-12-08. The card reports the shortfall against the publisher's float32 reference."
+    },
+    {
       "id": "qwen4-35b-a3b-gsq-rco-q2_k_xl",
       "model": "Qwen4-35B-A3B",
       "family": "Qwen4",

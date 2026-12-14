@@ -12,9 +12,11 @@ The [golden reference comparison](golden-pass-2026-10-22.md) (first pass
 [evidence](golden-pass-evidence/) record the measured model/configuration
 rows. The [Granite 4.2/Qwen 3.8 admission](granite-42-qwen38-cert-2026-09-06.md)
 records the corresponding tokenizer/template/reference cases.
-[Qwen4 experimental admission](qwen4exp-admission-evidence/) records CPU and
-CUDA checks; its publisher float32 comparison is still unmeasured. No unmeasured
-configuration inherits a PASS from a neighboring row.
+[Qwen4 experimental admission](qwen4exp-admission-evidence/) records the
+Qwen3.8-Flash-Next CPU and CUDA checks. The [Qwen4-35B-A3B comparison](compat-reports/qwen4-recovered-2026-12-14/README.md)
+reports v7U, v9A and UD-IQ2_S against Qwen's float32 reference, with
+separate results for F16 and FP4 KV. No unmeasured configuration inherits
+a PASS from a neighboring row.
 
 ## AFMoE
 

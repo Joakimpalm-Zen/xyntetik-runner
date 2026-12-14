@@ -78,9 +78,10 @@ It takes about a minute to try: [quick start](#quick-start).
 
 On macOS 15 or later, a source build selects Metal for supported Inkling 2
 Mini and Qwen4 text inference under the default `--gpu auto`. Use `--gpu off`
-to select CPU inference. All eight Inkling 2 Mini and Qwen4-35B-A3B entries
-in the [model roster](docs/model-support.md#overview) passed the Metal chat
-smoke on macOS ARM64. See the [support matrix](MANUAL.md#support-matrix) for
+to select CPU inference. The [Metal chat tests](docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md)
+passed on macOS ARM64 for four Inkling 2 Mini and four Qwen4-35B-A3B files.
+See the [model roster](docs/model-support.md#overview) for results by file
+and the [support matrix](MANUAL.md#support-matrix) for
 placement and context limits.
 
 > **Version `1.25.1`.** The command line, the HTTP API, the record formats and
@@ -157,6 +158,12 @@ or follow one of these.
   Nine preregistered surgeries on one frozen Muse-Glimmer-30B. Two of the
   results run with up to 6% of the decoder gone and still pass the fidelity
   bar against the original.
+- **Qwen4-35B-A3B on a 16 GB GPU.** Choose [v7U](https://huggingface.co/Joakimpalm-Zen/Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-GGUF)
+  for 1,048,576 positions or [v9A](https://huggingface.co/Joakimpalm-Zen/Qwen4-35B-A3B-IQ3-640K-recovered-GGUF)
+  for 640,000 positions and higher expert precision. Runner placed all 40 layers
+  on an RTX 5060 Ti with paged FP4 KV and the embedding table in host RAM.
+  These are configured capacities. The [fidelity tests](docs/compat-reports/qwen4-recovered-2026-12-14/README.md)
+  went up to 32K and favored v9A on all six comparisons.
 - **[A 3-bit Qwen3.8-27B that fits a 16 GB card whole](https://huggingface.co/Joakimpalm-Zen/Qwen3.8-27B-GSQ-RCO-IQ3_S-recovered-GGUF)**
   Another lab's file with every block scale retrained against the original.
   It is the account's most downloaded file so far, and the card shows it side
