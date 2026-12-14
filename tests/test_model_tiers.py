@@ -423,6 +423,9 @@ PUBLISHED_REPOS = {
     "Xyntetik-Kvist-14B-GGUF", "Xyntetik-Kvist-14B-research-checkpoints",
     "Xyntetik-Blad-Genesis-0.7M", "Qwen3.8-Flash-Next-MTP-GGUF",
     "Cloudflare-clef-IQ3_S-recovered-GGUF",
+    # Separate two-part releases verified on the Hub on 2026-12-14.
+    "Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-GGUF",
+    "Qwen4-35B-A3B-IQ3-640K-recovered-GGUF",
 }
 
 

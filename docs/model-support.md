@@ -702,12 +702,14 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Qwen4</b>, 1 model: CPU ✅ · CUDA ✅ · Metal ✅ · Train ✅</summary>
+<summary><b>Qwen4</b>, 1 model: CPU 🟨 4 of 6 · CUDA 🟨 4 of 6 · Metal 🟨 4 of 6 · Train 🟨 4 of 6</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Qwen4-35B-A3B</b></td></tr>
 <tr><td><a href="#qwen4-35b-a3b-gsq-rco-q2_k_xl"><code>Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-13</td><td nowrap>✅ 1.25.0<br>2026-12-13</td></tr>
+<tr><td><a href="#qwen4-35b-a3b-iq2_s-iq3-mix-recovered"><code>Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-v7U-00001-of-00002.gguf</code></a> (2 parts)</td><td></td><td></td><td></td><td></td></tr>
+<tr><td><a href="#qwen4-35b-a3b-iq3-640k-recovered"><code>Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf</code></a> (2 parts)</td><td></td><td></td><td></td><td></td></tr>
 <tr><td><a href="#qwen4-35b-a3b-q2_k-bartowski"><code>Qwen4-35B-A3B-Q2_K.gguf</code></a></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-13</td><td nowrap>✅ 1.25.0<br>2026-12-13</td></tr>
 <tr><td><a href="#qwen4-35b-a3b-ud-iq2_s"><code>Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-13</td><td nowrap>✅ 1.25.0<br>2026-12-13</td></tr>
 <tr><td><a href="#qwen4-35b-a3b-ud-q8_k_xl"><code>Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-13</td><td nowrap>✅ 1.25.0<br>2026-12-13</td></tr>
@@ -2904,6 +2906,48 @@ Reads 0.1636 mean KLD on raw text, 0.1456 on chat, and 0.0642 at 32K depth again
 - **LoRA training:** supported (runner 1.25.0, 2026-12-13).
 - **LoRA adapter serving:** supported (runner 1.25.0, 2026-12-13).
 
+<a id="qwen4-35b-a3b-iq2_s-iq3-mix-recovered"></a>
+##### `Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-v7U-00001-of-00002.gguf` (2 parts)
+
+v7U uses recovered scales with a mix of IQ2_S and IQ3 routed experts. Runner placed 40/40 layers on a 16 GB RTX 5060 Ti at 1,048,576 configured positions with paged FP4 KV. The longest scored stream had 32,773 predictions.
+
+- **File:** `Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-v7U-00001-of-00002.gguf` (sha256 `fdfae3ee54a3d70be3dcdf737edb51c127ffef7b7ccfae964c5ffbed6c486a87`, 14,805,024,160 bytes, from [Joakimpalm-Zen/Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-GGUF](https://huggingface.co/Joakimpalm-Zen/Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-GGUF) at revision `f6d9c8b7d221`); `Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-v7U-00002-of-00002.gguf` (sha256 `7100755fc8dac119eb427c3e1be61f3bfb08b61ffe9dd835505dd7d0c93fc739`, 21,771,435,840 bytes, from [Joakimpalm-Zen/Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-GGUF](https://huggingface.co/Joakimpalm-Zen/Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-GGUF) at revision `f6d9c8b7d221`).
+- **Upstream checkpoint:** Qwen/Qwen4-35B-A3B at revision `e45bb9529f2e`.
+- **Quantization:** v7U IQ2_S and IQ3 (2 parts, Q8_0 host embedding table).
+- **Licence:** `apache-2.0`, as the Qwen/Qwen4-35B-A3B model card states it.
+- **Published, with a limit:** This new research build is outside the release roster selected on 2026-12-08. The card reports the shortfall against the publisher's float32 reference.
+- **Features claimed:** text, reasoning, tools (qwen4). A feature not listed is not claimed.
+- **Numerical anchor (a publisher float32 comparison exists):** Runner 1.25.0, CUDA, F16 KV against Qwen's float32 reference. Mean KLD on raw text, chat and 32K code was 0.12783, 0.12149 and 0.05344, respectively. The code comparison uses the reference top 256 plus a tail bucket.
+- **Context tested:** 32774.
+- **Known limitations:** Text only. Keep both parts together. The default cap is 33,215 tokens. The 1,048,576 setting requires RUNNER_QWEN4_CTX_CAP=1048576. Full-window quality and Metal remain untested.
+- **Still missing:** No scored window met both fidelity targets.
+- **Evidence:** [docs/compat-reports/qwen4-recovered-2026-12-14/README.md](compat-reports/qwen4-recovered-2026-12-14/README.md), [MANUAL.md#support-matrix](../MANUAL.md#support-matrix).
+- **Validation run:** on linux-x86_64-cuda, cuda backend; no run recorded yet.
+- **CPU:** ☐ not run
+- **CUDA:** ☐ not run
+- **Metal:** ☐ not run
+
+<a id="qwen4-35b-a3b-iq3-640k-recovered"></a>
+##### `Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf` (2 parts)
+
+v9A uses recovered scales with IQ3_XXS and IQ3_S routed experts. Runner placed 40/40 layers on a 16 GB RTX 5060 Ti at 640,000 configured positions with paged FP4 KV. The longest scored stream had 32,773 predictions.
+
+- **File:** `Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf` (sha256 `87f5deaf395d6a09380e16627cb57ee4d9668d4f2ba01f3ec276ae2c47c7cf7a`, 15,308,340,640 bytes, from [Joakimpalm-Zen/Qwen4-35B-A3B-IQ3-640K-recovered-GGUF](https://huggingface.co/Joakimpalm-Zen/Qwen4-35B-A3B-IQ3-640K-recovered-GGUF) at revision `f39b0a945e15`); `Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00002-of-00002.gguf` (sha256 `7100755fc8dac119eb427c3e1be61f3bfb08b61ffe9dd835505dd7d0c93fc739`, 21,771,435,840 bytes, from [Joakimpalm-Zen/Qwen4-35B-A3B-IQ3-640K-recovered-GGUF](https://huggingface.co/Joakimpalm-Zen/Qwen4-35B-A3B-IQ3-640K-recovered-GGUF) at revision `f39b0a945e15`).
+- **Upstream checkpoint:** Qwen/Qwen4-35B-A3B at revision `e45bb9529f2e`.
+- **Quantization:** v9A IQ3_XXS and IQ3_S (2 parts, Q8_0 host embedding table).
+- **Licence:** `apache-2.0`, as the Qwen/Qwen4-35B-A3B model card states it.
+- **Published, with a limit:** This new research build is outside the release roster selected on 2026-12-08. The card reports the shortfall against the publisher's float32 reference.
+- **Features claimed:** text, reasoning, tools (qwen4). A feature not listed is not claimed.
+- **Numerical anchor (a publisher float32 comparison exists):** Runner 1.25.0, CUDA, F16 KV against Qwen's float32 reference. Mean KLD on raw text, chat and 32K code was 0.11874, 0.11582 and 0.04844, respectively. The code comparison uses the reference top 256 plus a tail bucket.
+- **Context tested:** 32774.
+- **Known limitations:** Text only. Keep both parts together. The default cap is 33,215 tokens. The 640,000 setting requires RUNNER_QWEN4_CTX_CAP=1048576. Full-window quality and Metal remain untested.
+- **Still missing:** Only the 32K code window with F16 KV met both fidelity targets.
+- **Evidence:** [docs/compat-reports/qwen4-recovered-2026-12-14/README.md](compat-reports/qwen4-recovered-2026-12-14/README.md), [MANUAL.md#support-matrix](../MANUAL.md#support-matrix).
+- **Validation run:** on linux-x86_64-cuda, cuda backend; no run recorded yet.
+- **CPU:** ☐ not run
+- **CUDA:** ☐ not run
+- **Metal:** ☐ not run
+
 <a id="qwen4-35b-a3b-q2_k-bartowski"></a>
 ##### `Qwen4-35B-A3B-Q2_K.gguf`
 
@@ -3447,5 +3491,7 @@ The record from when tiers applied (retired 2026-11-07), oldest first. Last vali
 | 2026-12-12 | [Qwen4-35B-A3B, `Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf`](#qwen4-35b-a3b-gsq-rco-q2_k_xl) | Tier 2, maintained on report | Added as Tier 2 with Runner 1.25.0 CPU and CUDA validation pins and measured float32 KLD disclosure (outside the 0.05 house bar). | 1.25.0 |
 | 2026-12-12 | [Qwen4-35B-A3B, `Qwen4-35B-A3B-Q2_K.gguf`](#qwen4-35b-a3b-q2_k-bartowski) | Tier 2, maintained on report | Added as Tier 2 with Runner 1.25.0 CPU and CUDA validation pins and measured float32 KLD disclosure (outside the 0.05 house bar). | 1.25.0 |
 | 2026-12-12 | [Qwen4-35B-A3B, `Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf`](#qwen4-35b-a3b-ud-q8_k_xl) | Tier 2, maintained on report | Added as Tier 2 with Runner 1.25.0 CPU and CUDA validation pins: passes the float32 fidelity bar on all three suites (0.0212 raw / 0.0128 chat / 0.0080 depth). | 1.25.0 |
+| 2026-12-14 | [Qwen4-35B-A3B, `Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-v7U-00001-of-00002.gguf`](#qwen4-35b-a3b-iq2_s-iq3-mix-recovered) | Tier 2, maintained on report | Added the two-part v7U research build with separate capacity and fidelity results. | none recorded |
+| 2026-12-14 | [Qwen4-35B-A3B, `Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf`](#qwen4-35b-a3b-iq3-640k-recovered) | Tier 2, maintained on report | Added the two-part v9A research build with separate capacity and fidelity results. | none recorded |
 
 <!-- model-tiers:rows:end -->

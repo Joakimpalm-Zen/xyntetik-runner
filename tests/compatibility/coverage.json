@@ -1050,10 +1050,11 @@
     "note": "the qwen4 preset follows the publisher's generation config; no sampling anchor recorded"
    },
    "backends": {
-    "cpu": "NOT RUN",
-    "cuda": "NOT RUN",
-    "metal": "NOT RUN"
-   }
+    "cpu": "PASS",
+    "cuda": "PASS",
+    "metal": "PASS"
+   },
+   "note": "Text chat smoke only. See docs/compat-reports/qwen4-recovered-2026-12-14/README.md for CPU and CUDA and docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md for Metal on other files."
   }
  },
  "architectures": {
@@ -1486,7 +1487,8 @@
   },
   "qwen4exp": {
    "templates": [
-    "qwen38"
+    "qwen38",
+    "qwen4"
    ],
    "artifacts": [],
    "tool_protocol": {
@@ -1499,9 +1501,9 @@
    "backends": {
     "cpu": "PASS",
     "cuda": "PASS",
-    "metal": "UNSUPPORTED"
+    "metal": "PASS"
    },
-   "note": "EXPERIMENTAL. CPU and CUDA execution measured on the toy fixture and release file in docs/qwen4exp-admission-evidence/README.md (2026-10-06, scoped placement/context). Metal has no qwen35-family path. Publisher-float32 agreement and live tool/client loops remain unmeasured; backend execution does not certify those checks."
+   "note": "Qwen3.8-Flash-Next CPU and CUDA evidence is in docs/qwen4exp-admission-evidence/README.md. Four Qwen4-35B-A3B files passed the Metal chat smoke in docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md. The recovered v7U and v9A files have separate CPU and CUDA records and float32 comparisons in docs/compat-reports/qwen4-recovered-2026-12-14/README.md. Their Metal status is unmeasured."
   },
   "clef": {
    "templates": [
