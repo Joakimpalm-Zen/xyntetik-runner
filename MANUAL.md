@@ -1291,10 +1291,11 @@ Artifacts produced by this project are published only after their stated gate
 against the named parent. Read each repository's provenance before treating a
 derivative as equivalent to an original checkpoint.
 
-Every fidelity claim below is measured under the adopted dual-column bar
-(margin-qualified top-1 >= 97% AND mean KLD <= 0.05 vs the named parent,
-400 teacher-forced positions, zero point exact; plain top-1 always
-reported beside it).
+The standard fidelity check requires margin-qualified top-1 agreement
+of at least 97% and mean KLD at most 0.05 against the named parent
+over 400 teacher-forced positions, with an exact zero point. It also
+reports plain top-1. The recovered Qwen4 builds use the same numerical
+targets over longer windows, with [separate results for each input and KV format](docs/compat-reports/qwen4-recovered-2026-12-14/README.md).
 
 - [Xyntetik-Kvist-14B](https://huggingface.co/Joakimpalm-Zen/Xyntetik-Kvist-14B)
   ([GGUF](https://huggingface.co/Joakimpalm-Zen/Xyntetik-Kvist-14B-GGUF): BF16,
