@@ -31,6 +31,7 @@
 // does, so it uses the same measured-size renderer rather than a second one
 #include "api.h"
 #include "derive.h"
+#include "nemochonk.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -1286,9 +1287,10 @@ static void usage_to(FILE *f, const char *prog) {
         "                 the image's own (a reproducible fork)\n\n"
         "generation:\n"
         "  -n N           max tokens to generate (default 256, -1 = until EOS)\n"
-        "  -c N           context length (default: min(model max, 4096); under\n"
-        "                 --reserve the default is the auto-fit instead, the\n"
-        "                 context the reservation leaves after the weights)\n"
+        "  -c N, --context N  context length (default: min(model max, 4096),\n"
+        "                 or 262144 on nemochonk; under --reserve the default\n"
+        "                 is the auto-fit instead, the context the reservation\n"
+        "                 leaves after the weights)\n"
         "  -b N           prompt batch size (default by total RAM: 64 below 6 GB,\n"
         "                 256 below 12 GB, else 512; --gpu off, and an inkling2_loop\n"
         "                 file on every route, cap it at 256)\n"
@@ -1409,6 +1411,11 @@ static void usage_to(FILE *f, const char *prog) {
         "                 exceed available RAM, measured 1.26-1.43x decode\n"
         "                 there, and off elsewhere, where the same A/B\n"
         "                 measured nothing on fast storage\n"
+        "  --hot-experts N  nemochonk hybrid placement: number of hot routed\n"
+        "                 experts per trunk MoE sublayer held in GPU VRAM\n"
+        "                 (default: file's nemochonk.expert_hot_count, 60/512)\n"
+        "  --no-mtp       nemochonk: omit charging or binding the Depth-3 MTP\n"
+        "                 drafter block when sizing or loading\n"
         "  --draft SOURCE  speculative decoding from one source per run: PATH\n"
         "                 (a small same-vocab GGUF; one-shot, chat and\n"
         "                 single-model --serve), mtp (the model's own\n"
@@ -2053,9 +2060,14 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
         if (w) fit_json_header_refusal(w, &herr);
         return 1;
     }
-    // inkling2_loop: its own engine's parts, not the llama-style KV formats and split
+    // inkling2_loop and nemochonk: their own engines' parts, not the llama-style KV formats and split
     if (!strcmp(gguf_get_str(&g, "general.architecture", ""), "inkling2_loop")) {
         int rc = model_inkling2_fit_print(&g, path, n_ctx_want, mp, n_seq, w);
+        gguf_close(&g);
+        return rc;
+    }
+    if (!strcmp(gguf_get_str(&g, "general.architecture", ""), "nemochonk")) {
+        int rc = model_nemochonk_fit_print(&g, path, n_ctx_want, mp, n_seq, w);
         gguf_close(&g);
         return rc;
     }
@@ -2941,7 +2953,7 @@ static const cli_opt CLI_OPTS[] = {
     { "-p", NULL, OPT_STR, false, OPT_AT(const char *, prompt), OPT_NONE, 0, 0 },
     { "-f", NULL, OPT_STR, false, OPT_AT(const char *, prompt_file), OPT_NONE, 0, 0 },
     { "-n", NULL, OPT_INT, false, OPT_AT(int, n_predict), OPT_AT(bool, n_given), -1, INT_MAX },
-    { "-c", NULL, OPT_INT, false, OPT_AT(int, mp.n_ctx), OPT_NONE, 0, INT_MAX },
+    { "-c", "--context", OPT_INT, false, OPT_AT(int, mp.n_ctx), OPT_NONE, 0, INT_MAX },
     { "-b", NULL, OPT_INT, false, OPT_AT(int, mp.n_batch), OPT_NONE, 0, INT_MAX },
     { "-t", NULL, OPT_INT, false, OPT_AT(int, n_threads), OPT_NONE, 0, INT_MAX },
     { "-s", NULL, OPT_U64, false, OPT_AT(uint64_t, smp.rng), OPT_AT(bool, seed_given), 0, 0 },
@@ -3031,6 +3043,8 @@ static const cli_opt CLI_OPTS[] = {
     { "--no-bos", NULL, OPT_FLAG, false, OPT_AT(bool, no_bos), OPT_NONE, 0, 0 },
     { "--ignore-eos", NULL, OPT_FLAG, false, OPT_AT(bool, ignore_eos), OPT_NONE, 0, 0 },
     { "--mlock", NULL, OPT_FLAG, false, OPT_AT(bool, mp.mlock), OPT_NONE, 0, 0 },
+    { "--hot-experts", NULL, OPT_INT, false, OPT_AT(int, mp.hot_experts), OPT_AT(bool, mp.hot_experts_given), 0, NEMOCHONK_MAX_EXPERTS },
+    { "--no-mtp", NULL, OPT_FLAG, false, OPT_AT(bool, mp.no_mtp), OPT_NONE, 0, 0 },
     { "--draft-required", NULL, OPT_FLAG, false, OPT_AT(bool, draft_required), OPT_NONE, 0, 0 },
     { "--draft-k", NULL, OPT_INT, false, OPT_AT(int, draft_k), OPT_NONE, 1, 15 },
     { "--draft-lookup", NULL, OPT_FLAG, false, OPT_AT(bool, draft_lookup), OPT_NONE, 0, 0 },
@@ -3709,12 +3723,58 @@ static int cli_expand_subcommand(int *argc, char ***argv) {
         const char *mode = sub;
         char **out = malloc(sizeof *out * (size_t)(*argc + 2));
         if (!out) { fprintf(stderr, "error: out of memory\n"); return 1; }
+        cli_argv_owned = out;
         out[0] = (*argv)[0];
         out[1] = info;
         out[2] = (char *)mode;
         for (int k = 2; k < *argc; k++) out[k + 1] = (*argv)[k];
         out[*argc + 1] = NULL;
         *argc += 1;
+        *argv = out;
+        return -1;
+    }
+    if (!strcmp(sub, "fit")) {
+        static char info[] = "--info", fit_mode[] = "fit", mflag[] = "-m";
+        const bool pos_path = (*argc > 2 && (*argv)[2][0] != '-');
+        int extra = pos_path ? 3 : 2;
+        char **out = malloc(sizeof *out * (size_t)(*argc + extra + 1));
+        if (!out) { fprintf(stderr, "error: out of memory\n"); return 1; }
+        cli_argv_owned = out;
+        int w = 0;
+        out[w++] = (*argv)[0];
+        out[w++] = info;
+        out[w++] = fit_mode;
+        int k = 2;
+        if (pos_path) {
+            out[w++] = mflag;
+            out[w++] = (*argv)[k++];
+        }
+        for (; k < *argc; k++) out[w++] = (*argv)[k];
+        out[w] = NULL;
+        *argc = w;
+        *argv = out;
+        return -1;
+    }
+    if (!strcmp(sub, "serve")) {
+        static char sflag[] = "--serve";
+        char **out = malloc(sizeof *out * (size_t)(*argc + 1));
+        if (!out) { fprintf(stderr, "error: out of memory\n"); return 1; }
+        cli_argv_owned = out;
+        out[0] = (*argv)[0];
+        out[1] = sflag;
+        for (int k = 2; k < *argc; k++) out[k] = (*argv)[k];
+        out[*argc] = NULL;
+        *argv = out;
+        return -1;
+    }
+    if (!strcmp(sub, "run")) {
+        char **out = malloc(sizeof *out * (size_t)(*argc));
+        if (!out) { fprintf(stderr, "error: out of memory\n"); return 1; }
+        cli_argv_owned = out;
+        out[0] = (*argv)[0];
+        for (int k = 2; k < *argc; k++) out[k - 1] = (*argv)[k];
+        out[*argc - 1] = NULL;
+        *argc -= 1;
         *argv = out;
         return -1;
     }

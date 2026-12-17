@@ -24,7 +24,7 @@ typedef enum {
     ARCH_PHI3, ARCH_GPT_OSS, ARCH_APERTUS, ARCH_AFMOE, ARCH_MUSE_GLIMMER, ARCH_GRANITE,
     ARCH_GRANITEHYBRID, ARCH_NEMOTRON_H, ARCH_NEMOTRON_H_MOE, ARCH_CLEF, ARCH_MELLUM,
     ARCH_LFM2, ARCH_LFM2MOE, ARCH_SPARK2_5, ARCH_K2_HORIZON, ARCH_FLINT, ARCH_MISTRAL3,
-    ARCH_DEEPSEEK2, ARCH_INKLING2_LOOP, ARCH_OLMO2,
+    ARCH_DEEPSEEK2, ARCH_INKLING2_LOOP, ARCH_NEMOCHONK, ARCH_OLMO2,
     ARCH_GEMMA, ARCH_GEMMA2,   // refused: they load llama-style and compute wrong
     ARCH_COUNT
 } arch_id;
@@ -124,6 +124,7 @@ static inline const arch_desc *arch_rows(size_t *n) {
         { .name = "inkling2_loop", .id = ARCH_INKLING2_LOOP,
           .cpu_only = "Inkling 2 Mini runs on its own serial float32 engine "
                       "(src/inkling2.c), which has no GPU path" },
+        { .name = "nemochonk", .id = ARCH_NEMOCHONK, .hybrid_typed = true },
         { .name = "deepseek2", .id = ARCH_DEEPSEEK2, .rope_neox = true,
           .cpu_only_noncuda = "deepseek2 (multi-head latent attention) is validated on "
                               "the CPU only; its GPU path is not checked yet" },

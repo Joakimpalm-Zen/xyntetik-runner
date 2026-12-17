@@ -409,6 +409,7 @@ TEST_SEND_ERROR = $(TEST_BATCH:test-batch%=test-send-error%)
 TEST_INKLING2_CUDA = test-inkling2-cuda-bin
 BENCH_INKLING2_CUDA_CORE = bench-inkling2-cuda-core-bin
 TEST_SLOW_NOTE = $(TEST_BATCH:test-batch%=test-slow-note%)
+TEST_NEMOCHONK_M1 = $(TEST_BATCH:test-batch%=test-nemochonk-m1-bin%)
 
 # Every module header, so a change to any of them rebuilds. runner.h was one
 # file until 0.1.5; the split (RNR-018) would otherwise have quietly narrowed
@@ -507,6 +508,24 @@ $(OBJDIR)/inkling2_model.o: src/inkling2_model.c $(HDR)
 $(QUANTIZE_OBJ): src/quantize.c $(HDR) Makefile
 	mkdir -p $(dir $@)
 	$(CC) $(QUANTIZE_CFLAGS) -I src -c src/quantize.c -o $@
+
+$(OBJDIR)/nemochonk_derive.o: src/nemochonk_derive.c $(HDR) Makefile
+	mkdir -p $(dir $@)
+	$(CC) $(QUANTIZE_CFLAGS) -I src -c src/nemochonk_derive.c -o $@
+
+$(OBJDIR)/nemochonk_fit.o: src/nemochonk_fit.c $(HDR) Makefile
+	mkdir -p $(dir $@)
+	$(CC) $(QUANTIZE_CFLAGS) -I src -c src/nemochonk_fit.c -o $@
+
+TEST_NEMOCHONK_M1_SRC = tests/test_nemochonk_m1.c $(OBJDIR)/nemochonk_derive.o $(OBJDIR)/nemochonk_fit.o \
+                        $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(OBJDIR)/json.o $(OBJDIR)/envelope.o \
+                        $(OBJDIR)/ed25519.o $(MLDSA_OBJ) $(QUANTS_OBJ) $(PMATH_OBJ) src/gpu_none.c
+$(TEST_NEMOCHONK_M1): $(TEST_NEMOCHONK_M1_SRC) $(HDR)
+	$(CC) $(QUANTIZE_CFLAGS) -I src $(TEST_NEMOCHONK_M1_SRC) -o $@ $(LDFLAGS)
+
+.PHONY: test-nemochonk-m1
+test-nemochonk-m1: $(TEST_NEMOCHONK_M1)
+	./$(TEST_NEMOCHONK_M1)
 
 $(TRAIN_LR_OBJ): src/train_lr.c $(HDR) Makefile
 	mkdir -p $(dir $@)
@@ -644,7 +663,7 @@ $(OBJDIR)/metal.o: src/metal.m $(HDR) src/kernels_metal.h src/kernels_metal_ink2
 SRC = src/gguf.c src/compat.c $(QUANTS_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) src/tokenizer.c src/model.c src/sample.c src/dpo.c \
       src/vramreg.c src/npy.c src/ref_logits.c \
       src/template.c src/jsonmode.c $(SCHEMA_SRC) $(QUANTIZE_OBJ) $(TRAIN_LR_OBJ) src/engine.c src/decide.c src/clef.c src/json.c src/envelope.c src/ed25519.c $(MLDSA_SRC) src/ecdsa.c src/oms.c src/http.c src/registry.c src/provenance.c src/lineage.c src/train_record.c src/respstore.c src/receipts.c src/watermark.c src/kvsnap.c src/session.c src/scheduler.c src/completion.c src/api_responses.c src/api_anthropic.c src/server.c src/hfhub.c src/bundle.c \
-      src/derive.c src/main.c $(GPU_SRC)
+      src/nemochonk_derive.c src/nemochonk_fit.c src/derive.c src/main.c $(GPU_SRC)
 
 # Cross-compile a static riscv64 binary with zig (no toolchain install;
 # https://ziglang.org, `ZIG=path/to/zig`): the bit-exact configuration from
@@ -5746,7 +5765,7 @@ clean:
 	      $(TEST_BUDGET) $(TEST_ATTRIB) $(TEST_MSG_OOM) $(TEST_SESSION_DF) $(TEST_STOP_CONSTRAINT) $(TEST_ROPE_YARN) $(TEST_LONGROPE) $(TEST_PREFILL_BATCH) $(TEST_CUDA_LONGROPE) $(TEST_CUDA_BATCH_COLS) $(TEST_CUDA_BATCH_Q35) $(TEST_ATTN_SCALE) $(TEST_DOT_ROUTE) \
 	      $(TMPL_CONF_RENDER) \
 	      $(TEST_SPLIT_GUARD) split-guard.out test-swap-race-bin test-tokenizer-race-bin test-inkling2-threads-tsan-bin test-decide-race-bin test-decide-race-gpu-bin \
-	      runner-gpu-stub
+	      runner-gpu-stub $(TEST_NEMOCHONK_M1)
 	rm -rf test-attn
 	rm -rf .build
 	rm -f shared-noid.out
@@ -6177,7 +6196,7 @@ ROOT_TEST_BINS = $(RUNNER_NO_MANIFEST) runner-no-write-timeout runner-sigpipe-de
     $(TEST_INK2_POOL_BENCH_BIN) $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_MODEL_LOAD_FAILURE) \
     $(TEST_MODEL_LOAD_OOM) $(TEST_MV_SCRATCH) $(TEST_MOE_HOST_BRIDGE) $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) \
     $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_METAL_SHADERS) $(TEST_METAL_ACT) $(TEST_METAL_KVFP4) $(TEST_METAL_KQUANTS) \
-    $(TEST_METAL_OWNERSHIP) $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ)
+    $(TEST_METAL_OWNERSHIP) $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_NEMOCHONK_M1)
 # The wait: make compares whole seconds, so a root binary of the old
 # configuration linked in the second the stamp is written (and not rebuilt by
 # the run that switched) would be as new as the stamp and called up to date in

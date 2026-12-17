@@ -7616,8 +7616,8 @@ static bool bind_arch_meta(model_t *m, gguf_file *g, const char *arch, bool late
     case ARCH_LLAMA: case ARCH_QWEN2: case ARCH_STABLELM: case ARCH_PHI3:
     case ARCH_MISTRAL3: case ARCH_UNKNOWN:
         return true;
-    // inkling2_loop binds through its own source (model_inkling2_bind) before any plan, so it never reaches here
-    case ARCH_INKLING2_LOOP:
+    // inkling2_loop and nemochonk bind through their own sources before any plan, so they never reach here
+    case ARCH_INKLING2_LOOP: case ARCH_NEMOCHONK:
         return false;
     // refused at admission, never bound
     case ARCH_GEMMA: case ARCH_GEMMA2: case ARCH_COUNT:
