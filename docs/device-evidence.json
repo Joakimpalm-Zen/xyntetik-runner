@@ -75,19 +75,19 @@
         "gpu_backend": "metal"
       },
       "last_verified": {
-        "date": "2026-12-13",
-        "commit": "e9033499e22744260e2d948b90a721d7a60a34e9",
-        "ran": "Clean pin e9033499 binaries, harness 0f8cdcd4: full RUNNER_RELEASE_GATE=1 make STRICT=1 test PASS; root 4287 passed plus 44 subtests, 248 listed skips, 0 unlisted; client 56/0; C skips 64/64 listed. Conformance 576/0; Gemma CPU compat complete; Metal soak 0 findings; real-file tolerance 5/5, twin refusals 0; strict T3 test-metal PASS including Qwen4 native admission plus 7/0 skips or deselections. Pin default/T3/debug hashes preserved. Original failed run and focused 8c4f50c3 PASS retained separately.",
+        "date": "2026-12-18",
+        "commit": "75764505acfb08584cb588a246733c4cfae06150",
+        "ran": "Engine 75764505 (pin 980dd15e plus the NemoChonk sanitizer-flavor build fix): strict default, T3 and debug builds 0 warnings; full RUNNER_RELEASE_GATE=1 make STRICT=1 test PASS: root 4289 passed plus 44 subtests, 248 listed skips, 0 unlisted; client 56/0; C skips 64/64 listed. Conformance 576/0; Gemma CPU compat complete; release-check stale scan proven (CUDA receipt pending); Metal soak 0 findings; real-file tolerance 5/5, twin refusals 0; gold-logits 25/0; strict T3 test-metal PASS. First head bd83d05a stopped at the strict sanitizer build (sprintf deprecation), fixed in 75764505.",
         "result": "pass",
         "caps": {
-          "version": "1.25.1",
+          "version": "1.26.0",
           "os": "macos",
           "arch": "arm64",
           "cpu_cores": 8,
           "gpu_backend": "metal",
           "gpu_name": "Apple M1"
         },
-        "evidence": "docs/device-runs-2026-12-13/macos-arm64-metal/macos-gates.md"
+        "evidence": "docs/device-runs-2026-12-18/macos-arm64-metal/macos-gates.md"
       }
     }
   ]
