@@ -354,9 +354,10 @@
    },
    "backends": {
     "cpu": "NOT RUN",
-    "cuda": "NOT RUN",
+    "cuda": "PASS",
     "metal": "UNSUPPORTED"
-   }
+   },
+   "note": "Text chat smoke only, on CUDA with the published 1.26.0 binary. See docs/compat-reports/nemochonk-2026-12-18/README.md. The CPU cell was not run."
   },
   "mistral-nemo": {
    "artifact": "mistral-nemo-instruct-2407-q4_k_m",

@@ -210,6 +210,46 @@ def test_inkling_cuda_is_never_recorded_from_a_default_or_fallback(
     assert mt.load(world["roster"])["rows"][0]["backends"]["cuda"] is None
 
 
+def nemochonk_cuda(world, where, architecture="nemochonk"):
+    """The NemoChonk loader's own summary line. It prints no generic CUDA backend line."""
+    env = inkling_cuda(world, None, architecture)
+    del env["FAKE_RUNNER_INKLING2"]
+    env["FAKE_RUNNER_NEMOCHONK"] = where
+    return env
+
+
+def test_the_nemochonk_load_summary_records_a_cuda_cell(world):
+    env = nemochonk_cuda(world, "cuda(sm_120)+cpu(warm)")
+    assert smoke(world, "--backend", "cuda", "--pin", env=env).returncode == 0
+    r = smoke(world, "--backend", "cuda", "--record", env=env)
+    assert r.returncode == 0, r.stdout
+    assert mt.load(world["roster"])["rows"][0]["backends"]["cuda"]["result"] == "pass"
+    assert result(world)["banner"].startswith("nemochonk: 40 trunk blocks ")
+    assert "backend=cuda(sm_120)+cpu(warm)" in result(world)["banner"]
+
+
+@pytest.mark.parametrize("where,architecture,fallback", [
+    ("cpu", "nemochonk", False),                      # the family's host route says so itself
+    ("cuda(sm_120)+cpu(warm)", "llama", False),       # another architecture's line is not evidence
+    ("cuda(sm_120)+cpu(warm)", "nemochonk", True),    # a load that fell back, whatever printed
+])
+def test_nemochonk_cuda_is_never_recorded_from_the_host_route(world, where, architecture, fallback):
+    env = nemochonk_cuda(world, where, architecture)
+    env["FAKE_RUNNER_FALLBACK"] = "1" if fallback else None
+    assert smoke(world, "--backend", "cuda", "--pin", env=env).returncode == 0
+    r = smoke(world, "--backend", "cuda", "--record", env=env)
+    assert r.returncode != 0 and "banner" in r.stdout, r.stdout
+    assert mt.load(world["roster"])["rows"][0]["backends"]["cuda"] is None
+
+
+def test_the_nemochonk_host_route_records_a_cpu_cell(world):
+    env = nemochonk_cuda(world, "cpu")
+    assert smoke(world, "--backend", "cpu", "--pin", env=env).returncode == 0
+    r = smoke(world, "--backend", "cpu", "--record", env=env)
+    assert r.returncode == 0, r.stdout
+    assert result(world)["banner"] is None
+
+
 def test_cuda_environment_is_not_applied_to_the_cpu_backend(world):
     env = inkling_cuda(world)
     r = smoke(world, "--backend", "cpu", "--pin", env=env)

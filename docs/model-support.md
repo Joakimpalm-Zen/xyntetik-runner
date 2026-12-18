@@ -537,6 +537,17 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
+<summary><b>NemoChonk Nano</b>, 1 model: CPU - · CUDA ✅ · Metal - · Train n/a</summary>
+<table>
+<thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
+<tbody>
+<tr><td colspan="5"><b>NemoChonk Nano 95B A7B Preview (Mistral AI)</b></td></tr>
+<tr><td><a href="#nemochonk-nano-95b-a7b-preview-q8_0-mxfp4"><code>NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf</code></a></td><td></td><td nowrap>✅ 1.26.0<br>2026-12-18</td><td></td><td>no: MoE router gating other than softmax</td></tr>
+</tbody>
+</table>
+</details>
+
+<details>
 <summary><b>NVIDIA Nemotron 3.5 Bolt</b>, 1 model: CPU ✅ · CUDA n/a · Metal n/a · Train n/a</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
@@ -2205,6 +2216,33 @@ Text path only: Muse-Glimmer-30B with 6.34% of the decoder removed (the FFN subl
 - **LoRA training:** supported (runner 1.5.1, 2026-10-24).
 - **LoRA adapter serving:** supported (runner 1.5.1, 2026-10-24).
 
+### NemoChonk Nano
+
+#### NemoChonk Nano 95B A7B Preview (Mistral AI)
+
+<a id="nemochonk-nano-95b-a7b-preview-q8_0-mxfp4"></a>
+##### `NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf`
+
+Single-stream text generation on CPU and supported CUDA GPUs, with the routed experts split between the GPU and host memory. On a 16 GB RTX 5060 Ti with a 64 GB host, one session reached 262,144 tokens and retrieved three planted values.
+
+- **File:** `NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf` (sha256 `665402a6e147818dce7bf86423c3665c0b0d7bc9fbec5b9444882eabe08d953b`, 55,111,639,040 bytes, from [Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-GGUF](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-GGUF) at revision `c9f422c4295c`).
+- **Upstream checkpoint:** mistralai/NemoChonk-Nano-95B-A7B-Preview at revision `9cd610c3f4de`.
+- **Quantization:** Q8_0 matrices and MXFP4 routed experts.
+- **Licence:** `mistral-5-ecosystem-open-weight-license`, as the mistralai/NemoChonk-Nano-95B-A7B-Preview model card states it.
+- **Published, with a limit:** The 2026-10-27 download policy applies to this new release. Its card reports agreement with an independent float32 implementation. The publisher's float32 comparison is owed.
+- **Features claimed:** text, reasoning, mtp. A feature not listed is not claimed.
+- **Numerical anchor (a publisher float32 comparison is feasible and owed):** A development build before the 1.26.0 release against an independent CPU float32 PyTorch implementation that read the publisher's checkpoint shards: 1,976 of 2,047 top predictions agreed on a 2,048-token sample, with mean KLD 0.003425. This is agreement with an independent implementation and not the publisher's code. The publisher's float32 comparison is owed.
+- **Context tested:** 262144.
+- **Known limitations:** Text only: the conversion omits vision. One stream at a time. The tested placement needs roughly 40 GiB of host memory beside a 16 GB GPU. Drafting was slower on average on the eight prompts measured. Metal, Windows and a CPU-only run of the whole model are untested.
+- **Still missing:** The publisher's float32 comparison, a second engine, the publisher's chat formatter, and quality across the full context window.
+- **Evidence:** [docs/compat-reports/nemochonk-2026-12-18/README.md](compat-reports/nemochonk-2026-12-18/README.md), [MANUAL.md#support-matrix](../MANUAL.md#support-matrix).
+- **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.26.0 on 2026-12-18.
+- **CPU:** ☐ not run
+- **CUDA:** ✅ v1.26.0 2026-12-18 on linux-x86_64-cuda at commit `fe463dc72196`, output sha256 `731fb5792e53f4f7`, [pin](../tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.linux-x86_64-cuda.cuda.txt)
+- **Metal:** ☐ not run
+- **LoRA training:** no: MoE router gating other than softmax (runner 1.26.0, 2026-12-18).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-18).
+
 ### NVIDIA Nemotron 3.5 Bolt
 
 #### NVIDIA Nemotron 3.5 Bolt-74B-A9B (NVIDIA)
@@ -3497,5 +3535,6 @@ The record from when tiers applied (retired 2026-11-07), oldest first. Last vali
 | 2026-12-12 | [Qwen4-35B-A3B, `Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf`](#qwen4-35b-a3b-ud-q8_k_xl) | Tier 2, maintained on report | Added as Tier 2 with Runner 1.25.0 CPU and CUDA validation pins: passes the float32 fidelity bar on all three suites (0.0212 raw / 0.0128 chat / 0.0080 depth). | 1.25.0 |
 | 2026-12-14 | [Qwen4-35B-A3B, `Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-v7U-00001-of-00002.gguf`](#qwen4-35b-a3b-iq2_s-iq3-mix-recovered) | Tier 2, maintained on report | Added the two-part v7U research build with separate capacity and fidelity results. | 1.25.1 |
 | 2026-12-14 | [Qwen4-35B-A3B, `Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf`](#qwen4-35b-a3b-iq3-640k-recovered) | Tier 2, maintained on report | Added the two-part v9A research build with separate capacity and fidelity results. | 1.25.1 |
+| 2026-12-18 | [NemoChonk Nano 95B A7B Preview (Mistral AI), `NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf`](#nemochonk-nano-95b-a7b-preview-q8_0-mxfp4) | Tier 2, maintained on report | Added with Runner 1.26.0, the first release that loads the file. | none recorded |
 
 <!-- model-tiers:rows:end -->

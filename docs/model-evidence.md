@@ -15,8 +15,10 @@ records the corresponding tokenizer/template/reference cases.
 [Qwen4 experimental admission](qwen4exp-admission-evidence/) records the
 Qwen3.8-Flash-Next CPU and CUDA checks. The [Qwen4-35B-A3B comparison](compat-reports/qwen4-recovered-2026-12-14/README.md)
 reports v7U, v9A and UD-IQ2_S against Qwen's float32 reference, with
-separate results for F16 and FP4 KV. No unmeasured configuration inherits
-a PASS from a neighboring row.
+separate results for F16 and FP4 KV. The [NemoChonk Nano measurements](compat-reports/nemochonk-2026-12-18/README.md)
+report agreement with an independent float32 implementation of the source
+checkpoint; the publisher's own comparison is owed. No unmeasured
+configuration inherits a PASS from a neighboring row.
 
 ## AFMoE
 

@@ -1,0 +1,73 @@
+# NemoChonk Nano 95B A7B Preview: measurements and release pin
+
+This page summarizes what was measured for the
+[Q8_0 and MXFP4 file](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-GGUF/tree/c9f422c4295c5980382bf16da7179d6a467ac3a9)
+(`665402a6e147818dce7bf86423c3665c0b0d7bc9fbec5b9444882eabe08d953b`,
+55,111,639,040 bytes), converted from
+[mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/9cd610c3f4de49ebdaed5ca745acee74757713d6).
+The file's card has the full tables. Two kinds of result are kept apart
+here: measurements made before the release on builds of the development
+branch, and the pin made afterwards on the published 1.26.0 binary.
+
+Everything ran on Linux x86-64 with a GeForce RTX 5060 Ti 16 GB, driver
+595.112.07, an AMD Ryzen 9 9900X and 64 GB of DDR5. There is no Metal,
+Windows or second-engine result for this file.
+
+## Measured before the release
+
+The sparse attention, draft prediction and signed replay checks ran at
+[`020d98c0`](https://github.com/Joakimpalm-Zen/xyntetik-runner/commit/020d98c02d132d9f265e05af2471a3fa6b77d744),
+which has the same source tree as the merge into main. The long-context and
+coding measurements used earlier builds of the same branch.
+
+**Agreement with the source checkpoint.** The reference is an independent CPU
+float32 implementation in PyTorch that read the original checkpoint shards.
+It is not the publisher's code. On the first 2,048 tokens of
+`tests/fixtures/gold-corpus-2k.txt`, with 2,047 next-token predictions:
+
+| Positions included | Same top prediction as the reference | Agreement |
+|---|---:|---:|
+| All | 1,976 / 2,047 | 96.53% |
+| Margin at least 0.05 | 1,929 / 1,963 | 98.27% |
+| Margin at least 0.10 | 1,885 / 1,903 | 99.05% |
+
+Mean KL divergence was 0.003425, the median 0.001422 and the 99th percentile
+0.025567. At this length every causal key fits inside the 2,048-key attention
+limit, so this sample does not exercise sparse selection.
+
+**Sparse attention.** On a 2,304-token input, Runner and the reference with a
+simulated FP8 cache chose the same top token at all 16 positions from 2,288
+through 2,303. Mean KL divergence was 0.002696 and the maximum 0.006760.
+
+**Long context.** One session without drafting, with `-c 262144 -b 512 -t 24`,
+retrieved three values planted near the start, one each at 32,768, 131,072
+and 262,144 tokens. GPU memory use was 12.72 GiB at all three points. This
+checks retrieval on three short spans. It is not a quality measurement over
+the whole window.
+
+**Tokenizer.** Tekken v15 was byte-exact on 26 of 26 text vectors and 13 of 13
+chat vectors. The chat vectors use a community Jinja template. The
+publisher's chat formatter is untested.
+
+**Drafting.** The draft head matched all three reference predictions after a
+64-token prompt, with mean KL divergence 0.006105. On eight coding prompts
+with greedy decoding, plain and three-draft decoding produced the same 998
+tokens. Plain decoding averaged 27.43 tokens/s and drafting 25.77, with 616
+of 1,140 drafts accepted. Drafting was faster on three of the eight prompts.
+
+## Pinned on the published 1.26.0 binary
+
+The [roster row](../../model-support.md#nemochonk-nano-95b-a7b-preview-q8_0-mxfp4)
+carries the chat smoke made after the release with the published Linux
+binary: its command, the reply's digest, the date and the binary's build
+record. That run shows that the released binary loads the published file
+and answers one chat turn. It does not repeat the measurements above.
+
+## Not measured
+
+- The publisher's own float32 implementation, and any other engine.
+- The publisher's chat formatter.
+- Quality across the full 262,144-token window, and any context above it.
+- Metal, Windows, and a CPU-only run of the whole model.
+- The quality of generated code. The coding comparison measured speed and
+  token agreement only.

@@ -1,0 +1,8 @@
+1. **Mercury** — The smallest and closest planet to the Sun, with extreme temperature swings and almost no atmosphere.
+2. **Venus** — The hottest planet, with a thick carbon-dioxide atmosphere that traps heat.
+3. **Earth** — The only known planet to support life, with liquid water covering much of its surface.
+4. **Mars** — A cold, rocky planet whose reddish color comes from iron oxide on its surface.
+5. **Jupiter** — The largest planet, famous for its Great Red Spot, a giant storm.
+6. **Saturn** — A gas giant best known for its bright, extensive ring system.
+7. **Uranus** — An ice giant that rotates on its side, likely due to an extreme axial tilt.
+8. **Neptune** — The farthest planet from the Sun, known for its deep-blue appearance and powerful winds.

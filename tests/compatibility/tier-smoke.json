@@ -7068,6 +7068,63 @@
           }
         }
       }
+    },
+    "nemochonk-nano-95b-a7b-preview-q8_0-mxfp4": {
+      "n_predict": 400,
+      "request": {
+        "enable_thinking": false,
+        "reasoning_effort": "low"
+      },
+      "pins": {
+        "linux-x86_64-cuda/cuda": {
+          "path": "tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.linux-x86_64-cuda.cuda.txt",
+          "sha256": "731fb5792e53f4f718d714c36aac868bdf37942ecc2568e6c7ebad510b8e3739",
+          "bytes": 779,
+          "finish_reason": "stop",
+          "completion_tokens": 354,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 400,
+            "ctx": 512,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false,
+              "reasoning_effort": "low"
+            }
+          },
+          "pinned": {
+            "date": "2026-12-18",
+            "runner_version": "1.26.0",
+            "commit": "fe463dc72196d59c877c3c4fa07cfa4755031f76",
+            "build": {
+              "binary_sha256": "e807048ccf54bf4c20a268abdc29982b05aa26653dcc167782fe2bf4a3bf85bc",
+              "compiler": "13.3.0",
+              "commit": "fe463dc72196d59c877c3c4fa07cfa4755031f76",
+              "dirty": false,
+              "os": "linux",
+              "arch": "x86_64",
+              "math": "libc",
+              "build_info": {
+                "tag": "v1.26.0",
+                "runner_os": "ubuntu-24.04",
+                "arch_flags": "-march=x86-64-v3",
+                "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+                "libc": "glibc 2.39",
+                "image": "ubuntu24 20261129.29.1",
+                "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+              },
+              "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+              "release_asset": true,
+              "provenance": "release binary",
+              "release_tag": "v1.26.0"
+            },
+            "provenance": "release binary"
+          }
+        }
+      }
     }
   }
 }
