@@ -2324,7 +2324,9 @@ bool engine_constraint_complete(const engine *e) {
 // it while the machine consumes free content (a raw scalar, a JSON string).
 // Stop tokens are excluded: constraint_token_ok's raw-tail rule owns them.
 static bool constraint_spelling_ok(engine *e, int id, bool schema) {
-    if (!schema || e->constraint_phase != CP_OUTPUT) return false;
+    if (!schema || (e->constraint_phase != CP_OUTPUT &&
+                    !(e->constraint_phase == CP_PROBE && !e->constraint_payload_dead)))
+        return false;
     if (is_stop(e, id)) return false;
     const char *sp = tok_raw(e->tok, id);
     if (!sp || !*sp) return false;

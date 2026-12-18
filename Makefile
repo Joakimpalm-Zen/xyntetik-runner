@@ -410,6 +410,7 @@ TEST_INKLING2_CUDA = test-inkling2-cuda-bin
 BENCH_INKLING2_CUDA_CORE = bench-inkling2-cuda-core-bin
 TEST_SLOW_NOTE = $(TEST_BATCH:test-batch%=test-slow-note%)
 TEST_NEMOCHONK_M1 = $(TEST_BATCH:test-batch%=test-nemochonk-m1-bin%)
+TEST_NEMOCHONK_M2 = $(TEST_BATCH:test-batch%=test-nemochonk-m2-bin%)
 
 # Every module header, so a change to any of them rebuilds. runner.h was one
 # file until 0.1.5; the split (RNR-018) would otherwise have quietly narrowed
@@ -523,9 +524,18 @@ TEST_NEMOCHONK_M1_SRC = tests/test_nemochonk_m1.c $(OBJDIR)/nemochonk_derive.o $
 $(TEST_NEMOCHONK_M1): $(TEST_NEMOCHONK_M1_SRC) $(HDR)
 	$(CC) $(QUANTIZE_CFLAGS) -I src $(TEST_NEMOCHONK_M1_SRC) -o $@ $(LDFLAGS)
 
-.PHONY: test-nemochonk-m1
+.PHONY: test-nemochonk-m1 test-nemochonk-m2
 test-nemochonk-m1: $(TEST_NEMOCHONK_M1)
 	./$(TEST_NEMOCHONK_M1)
+
+TEST_NEMOCHONK_M2_SRC = tests/test_nemochonk_m2.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
+                        $(OBJDIR)/tokenizer.o $(OBJDIR)/template.o $(OBJDIR)/sample.o \
+                        $(OBJDIR)/jsonmode.o $(SCHEMA_OBJ) $(OBJDIR)/json.o $(QUANTS_OBJ) $(PMATH_OBJ)
+$(TEST_NEMOCHONK_M2): $(TEST_NEMOCHONK_M2_SRC) $(HDR)
+	$(CC) $(CFLAGS) -I src $(TEST_NEMOCHONK_M2_SRC) -o $@ $(LDFLAGS)
+
+test-nemochonk-m2: $(TEST_NEMOCHONK_M2)
+	./$(TEST_NEMOCHONK_M2) $(NEMOCHONK_GGUF) $(NEMOCHONK_M2_VECTORS)
 
 $(TRAIN_LR_OBJ): src/train_lr.c $(HDR) Makefile
 	mkdir -p $(dir $@)
@@ -5765,7 +5775,7 @@ clean:
 	      $(TEST_BUDGET) $(TEST_ATTRIB) $(TEST_MSG_OOM) $(TEST_SESSION_DF) $(TEST_STOP_CONSTRAINT) $(TEST_ROPE_YARN) $(TEST_LONGROPE) $(TEST_PREFILL_BATCH) $(TEST_CUDA_LONGROPE) $(TEST_CUDA_BATCH_COLS) $(TEST_CUDA_BATCH_Q35) $(TEST_ATTN_SCALE) $(TEST_DOT_ROUTE) \
 	      $(TMPL_CONF_RENDER) \
 	      $(TEST_SPLIT_GUARD) split-guard.out test-swap-race-bin test-tokenizer-race-bin test-inkling2-threads-tsan-bin test-decide-race-bin test-decide-race-gpu-bin \
-	      runner-gpu-stub $(TEST_NEMOCHONK_M1)
+	      runner-gpu-stub $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2)
 	rm -rf test-attn
 	rm -rf .build
 	rm -f shared-noid.out
@@ -6196,7 +6206,7 @@ ROOT_TEST_BINS = $(RUNNER_NO_MANIFEST) runner-no-write-timeout runner-sigpipe-de
     $(TEST_INK2_POOL_BENCH_BIN) $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_MODEL_LOAD_FAILURE) \
     $(TEST_MODEL_LOAD_OOM) $(TEST_MV_SCRATCH) $(TEST_MOE_HOST_BRIDGE) $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) \
     $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_METAL_SHADERS) $(TEST_METAL_ACT) $(TEST_METAL_KVFP4) $(TEST_METAL_KQUANTS) \
-    $(TEST_METAL_OWNERSHIP) $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_NEMOCHONK_M1)
+    $(TEST_METAL_OWNERSHIP) $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2)
 # The wait: make compares whole seconds, so a root binary of the old
 # configuration linked in the second the stamp is written (and not rebuilt by
 # the run that switched) would be as new as the stamp and called up to date in

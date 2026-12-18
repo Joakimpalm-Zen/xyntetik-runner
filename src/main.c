@@ -1318,7 +1318,7 @@ static void usage_to(FILE *f, const char *prog) {
         "                 automatically without any of this\n"
         "  --system TEXT  system prompt for interactive chat (-i) only\n"
         "  --chat-template chatml|chatml-think|llama2|llama3|mistral|mistral-v1|\n"
-        "                 mistral-nemo|zephyr|phi3|phi4|gemma|gemma4|gemma4-mainline|\n"
+        "                 mistral-nemo|mistral-sys|mistral-v15|zephyr|phi3|phi4|gemma|gemma4|gemma4-mainline|\n"
         "                 apertus|apertus15|ornith|qwen35|qwen35-nothink|qwen36|nemotron|\n"
         "                 nemotron35|hermes4|granite|granite4|granite42|\n"
         "                 qwen38|qwen3-coder|mellum|minicpmv|minicpmv-fixed|\n"
@@ -1327,6 +1327,10 @@ static void usage_to(FILE *f, const char *prog) {
         "                 valid with a multi-model -m swap set\n"
         "  --no-bos       do not add BOS token\n"
         "  --ignore-eos   keep generating past end-of-text tokens\n"
+        "  --reasoning-effort low|high|max  default Mistral v15 / NemoChonk\n"
+        "                 reasoning effort header (default: high, overriding\n"
+        "                 third-party templates that default to low). Per\n"
+        "                 request: reasoning_effort\n"
         "  --reasoning-budget N  close a reasoning turn once it has spent N\n"
         "                 tokens (budget forcing; 0 = off, the default). Per\n"
         "                 request: reasoning_max_tokens. Needs a model whose\n"
@@ -3311,6 +3315,16 @@ static bool cli_parse(cli_opts *o, int argc, char **argv, int *rc) {
         else if (!strcmp(a, "--mtp"))     { o->mp.mtp = true; o->mtp_on = true; }
         else if (!strcmp(a, "--mtp-file")) { o->mp.mtp_path = cli_next(a, argc, argv, &i); o->mp.mtp = true; o->mtp_on = true; }
         else if (!strcmp(a, "--bare-recipients")) template_set_bare_recipients(true);
+        else if (!strcmp(a, "--reasoning-effort")) {
+            const char *v = cli_next(a, argc, argv, &i);
+            int eff = template_parse_mistral_v15_effort(v);
+            if (eff < 0) {
+                fprintf(stderr, "error: --reasoning-effort must be low, high or max (got '%s')\n", v);
+                *rc = 1;
+                return false;
+            }
+            template_set_default_reasoning_effort(eff);
+        }
         else if (!strcmp(a, "--doctor-include-text")) o->doctor = o->doctor_text = true;
         else if (!strcmp(a, "--score")) {
             o->score = true;

@@ -2115,7 +2115,31 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
         }
     }
 
-    const char *lic = opts->license && *opts->license ? opts->license : "apache-2.0";
+    char detected_lic[128] = "";
+    if (!opts->license || !*opts->license) {
+        char rm_path[4096];
+        snprintf(rm_path, sizeof rm_path, "%s/README.md", st.dir);
+        FILE *rmf = plat_fopen(rm_path, "rb");
+        if (rmf) {
+            char line[256];
+            for (int ln = 0; ln < 40 && fgets(line, sizeof line, rmf); ln++) {
+                if (!strncmp(line, "license_name:", 13)) {
+                    const char *p = line + 13;
+                    while (*p == ' ' || *p == '\t') p++;
+                    size_t k = 0;
+                    while (p[k] && p[k] != '\r' && p[k] != '\n' && k < sizeof detected_lic - 1) {
+                        detected_lic[k] = p[k];
+                        k++;
+                    }
+                    detected_lic[k] = 0;
+                    break;
+                }
+            }
+            fclose(rmf);
+        }
+    }
+    const char *lic = (opts->license && *opts->license) ? opts->license
+                    : (detected_lic[0] ? detected_lic : "mistral-5-ecosystem-open-weight-license");
     const char *repo = opts->base_model && *opts->base_model
                      ? opts->base_model : "mistralai/NemoChonk-Nano-95B-A7B-Preview";
 
@@ -2515,10 +2539,18 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
             }
             FILE *cf = plat_fopen(card_path, "wb");
             if (cf) {
+                const bool custom_lic = !strcmp(lic, "mistral-5-ecosystem-open-weight-license");
+                fprintf(cf, "---\nbase_model: %s\n", repo);
+                if (custom_lic) {
+                    fprintf(cf,
+                            "license: other\n"
+                            "license_name: %s\n"
+                            "license_link: LICENSE.md\n",
+                            lic);
+                } else {
+                    fprintf(cf, "license: %s\n", lic);
+                }
                 fprintf(cf,
-                        "---\n"
-                        "base_model: %s\n"
-                        "license: %s\n"
                         "tags:\n"
                         "- gguf\n"
                         "- nemochonk\n"
@@ -2527,19 +2559,37 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
                         "---\n\n"
                         "# %s (NemoChonk Text-Only Foundry Build)\n\n"
                         "- Architecture: `nemochonk` (%d trunk blocks + %d MTP block from %d sublayers)\n"
+                        "- License: `%s`\n"
                         "- Vision tower stripped: %" PRIu64 " tensors (%.2f GiB)\n"
                         "- Companion MXFP8 `.qscale_weight` skipped on BF16 matrices: %" PRIu64 " tensors\n"
                         "- Shared/Dense matrices quantized to `%s`: %" PRIu64 "\n"
                         "- Routed experts preserved in native `MXFP4` (`4.25 bpw`): %" PRIu64 " trunk (`%d` `exps_hot` VRAM + `%d` `exps_warm` DDR5 per layer) + %" PRIu64 " MTP\n"
                         "- Output size: %.2f GiB (`%" PRIu64 "` bytes, SHA-256 `%s`)\n",
-                        repo, lic, plat_path_base(opts->out_path),
-                        hp.n_trunk, hp.n_mtp, hp.n_sublayers,
+                        plat_path_base(opts->out_path),
+                        hp.n_trunk, hp.n_mtp, hp.n_sublayers, lic,
                         n_vision_stripped, (double)bytes_vision_stripped / 1073741824.0,
                         n_qscale_skipped, ggml_type_name(dense_quant), n_q8_matrices,
                         n_mxfp4_experts_trunk, hot_trunk, hp.n_expert - hot_trunk,
                         n_mxfp4_experts_mtp,
                         (double)final_bytes / 1073741824.0, final_bytes, fsha);
                 fclose(cf);
+            }
+            char src_lic[4096];
+            snprintf(src_lic, sizeof src_lic, "%s/LICENSE.md", st.dir);
+            if (plat_file_readable(src_lic)) {
+                size_t lsz = 0;
+                char *ltxt = nc_read_small_file(src_lic, 1048576, &lsz);
+                char *lic_out = malloc(strlen(opts->out_path) + 16);
+                if (ltxt && lic_out) {
+                    sprintf(lic_out, "%s.LICENSE.md", opts->out_path);
+                    FILE *lf = plat_fopen(lic_out, "wb");
+                    if (lf) {
+                        (void)fwrite(ltxt, 1, lsz, lf);
+                        fclose(lf);
+                    }
+                }
+                free(ltxt);
+                free(lic_out);
             }
             printf("derive: %s (%" PRIu64 " bytes, %.2f GiB) in %.1fs; stripped %" PRIu64 " vision tensors, "
                    "skipped %" PRIu64 " companion qscale_weight tensors, wrote %d GGUF tensors "

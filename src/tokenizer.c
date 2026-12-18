@@ -717,6 +717,8 @@ bool tokenizer_init(tokenizer *t, gguf_file *g) {
     else if (strcmp(pre, "flint") == 0)  t->pre = TOK_PRE_FLINT;
     else if (strcmp(pre, "deepseek-llm") == 0) t->pre = TOK_PRE_DEEPSEEK_LLM;
     else if (strcmp(pre, "tekken") == 0) t->pre = TOK_PRE_TEKKEN;
+    else if (strcmp(pre, "tekken-num3") == 0 || strcmp(pre, "tekken-v15") == 0 ||
+             strcmp(pre, "nemochonk") == 0) t->pre = TOK_PRE_TEKKEN_NUM3;
     // pixtral: llama.cpp's name for the Tekken regex with its Unicode letter
     // classes, the one TOK_PRE_TEKKEN implements; NVIDIA's Nemotron 3.5
     // Lightning ships it (its tokenizer.json carries exactly that regex).
@@ -800,7 +802,7 @@ bool tokenizer_init(tokenizer *t, gguf_file *g) {
     t->ignore_merges = t->model == TOK_BPE &&
         (strcmp(pre, "llama-bpe") == 0 || strcmp(pre, "llama4") == 0 ||
          strcmp(pre, "gpt-4o") == 0 || strcmp(pre, "inkling2") == 0 ||
-         strcmp(pre, "tekken") == 0 ||
+         strcmp(pre, "tekken") == 0 || t->pre == TOK_PRE_TEKKEN_NUM3 ||
          strcmp(pre, "pixtral") == 0 || strcmp(pre, "lfm2") == 0 ||
          strcmp(pre, "qwen4") == 0);
     // Qwen4's content rule: its encoder reads a control spelling in text as
@@ -868,6 +870,7 @@ bool tokenizer_init(tokenizer *t, gguf_file *g) {
     bool bos_default = t->model == TOK_SPM ||
                        (t->model == TOK_BPE && (strcmp(pre, "llama-bpe") == 0 ||
                                                 strcmp(pre, "tekken") == 0 ||
+                                                t->pre == TOK_PRE_TEKKEN_NUM3 ||
                                                 strcmp(pre, "lfm2") == 0));
     t->add_bos = gguf_get_bool(g, "tokenizer.ggml.add_bos_token", bos_default);
     // minicpm5: the publisher's tokenizer.json prepends <s> to every encode
@@ -1313,6 +1316,7 @@ static int pre_split_next(const uint32_t *cp, int i, int ncp, int max_digits,
     }
 }
 
+
 // One pre-token of the original GPT-2 regex, bounded by end so a caller can
 // restrict it to a segment:
 //   's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
@@ -1461,6 +1465,22 @@ static int tekken_split_next(const uint32_t *cp, int i, int ncp) {
     }
 }
 
+// Tekken v15 / n4-v6 (NemoChonk): identical to tekken_split_next except digit
+// runs group from the right in threes (\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}),
+// so a run of length L takes L%3 (or 3 when L%3 == 0) digits at its front.
+static int tekken_num3_split_next(const uint32_t *cp, int i, int ncp) {
+    int adv = tekken_letters(cp, i, ncp);
+    if (adv > i) return adv;
+    if (cp_digit(cp[i])) {
+        int j = i + 1;
+        while (j < ncp && cp_digit(cp[j])) j++;
+        int rem = (j - i) % 3;
+        return i + (rem ? rem : 3);
+    }
+    return tekken_split_next(cp, i, ncp);
+}
+
+
 // One pre-token of the o200k-family regex (llama.cpp maps pre "llama4" onto
 // PRE_TYPE_GPT4O; Muse Glimmer ships this):
 //   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
@@ -1504,6 +1524,7 @@ static int llama4_split_next(const uint32_t *cp, int i, int ncp) {
         return j;
     }
 }
+
 
 // afmoe (Arcee Trinity) composes three passes (llama.cpp
 // unicode_regex_split_custom_afmoe + llama-vocab.cpp pre "afmoe"), folded
@@ -1613,6 +1634,7 @@ static int afmoe_match(const uint32_t *cp, int i, int ncp) {
         return j;
     }
 }
+
 static int afmoe_split_next(const uint32_t *cp, int i, int ncp) {
     int e = afmoe_match(cp, i, ncp);
     if (e > i) return e;
@@ -1677,6 +1699,7 @@ static int spark25_match(const uint32_t *cp, int i, int ncp) {
         return j;
     }
 }
+
 static int spark25_split_next(const uint32_t *cp, int i, int ncp) {
     int e = spark25_match(cp, i, ncp);
     if (e > i) return e;
@@ -2057,6 +2080,7 @@ static int bpe_encode_split(tokenizer *t, const char *text, size_t n,
     bool digit_ends = t->pre == TOK_PRE_MINICPM5;
     for (int i = 0; i < ncp; ) {
         int end = t->pre == TOK_PRE_TEKKEN    ? tekken_split_next(cp, i, ncp)
+                : t->pre == TOK_PRE_TEKKEN_NUM3 ? tekken_num3_split_next(cp, i, ncp)
                 : t->pre == TOK_PRE_LLAMA4    ? llama4_split_next(cp, i, ncp)
                 : max_digits                  ? pre_split_next(cp, i, ncp, max_digits, marks_join, digit_ends)
                 : t->pre == TOK_PRE_SMOLLM    ? smollm_split_next(cp, i, ncp)

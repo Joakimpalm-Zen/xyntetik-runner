@@ -2790,6 +2790,7 @@ the tiles were slower, so the identity route keeps those widths. The gain depend
 | `--chat-template NAME` | Override the chat template. See the complete list and family-specific thinking behavior below. [Details](#cli-chat-template). |
 | `--no-bos` | Do not add the beginning-of-sequence token (the file's `tokenizer.ggml.add_bos_token`, or without that key its family's default: SentencePiece, Llama 3 and Mistral Tekken add one). A raw prompt that already starts with the token gets it twice unless this is set. |
 | `--ignore-eos` | Continue generation past end-of-text tokens. With `--serve`, the default for every request; a request's own `ignore_eos` (true or false) wins for that request. |
+| `--reasoning-effort low\|high\|max` | Default Mistral v15 / NemoChonk `[MODEL_SETTINGS]` reasoning effort header (default `high`, overriding third-party templates that default to `low`). Per request: `reasoning_effort`. |
 | `--reasoning-budget N` | Close a reasoning turn once it has spent N tokens (budget forcing; `0` is off, the default). Per request: `reasoning_max_tokens`. Needs a model whose reasoning turn ends on a single token. |
 | `--reasoning-budget-message S` | The sentence the forced close writes before the close token (default: a short neutral one; `""` for a bare close). Per request: `reasoning_budget_message`. |
 | `--reasoning-temp F` | Temperature for reasoning turns only; calls and answers keep the request's own sampler (off by default). Measured on a Kvist-14B checkpoint, 0.6 passed 49 and 47 of 60 agent tasks over two seeds against 51 for greedy, and `--loop-guard` passed 54 (see [Reasoning-channel sampling](#reasoning-channel-sampling)). Per request: `reasoning_temperature`, with `reasoning_top_p`, `reasoning_min_p` and `reasoning_top_k`. |
@@ -2843,7 +2844,7 @@ least effort, not thinking off.
 #### `--chat-template NAME`
 
 Force `chatml`, `chatml-think`, `llama2`, `llama3`, `mistral`, `mistral-v1`,
-`mistral-nemo`, `mistral-sys`, `zephyr`, `phi3`, `phi4`, `gemma`, `gemma4`, `gemma4-mainline`, `gemma4-bolt`, `apertus`,
+`mistral-nemo`, `mistral-sys`, `mistral-v15`, `zephyr`, `phi3`, `phi4`, `gemma`, `gemma4`, `gemma4-mainline`, `gemma4-bolt`, `apertus`,
 `ornith`, `qwen35`, `qwen35-nothink`, `qwen36`, `nemotron`, `nemotron35`, `hermes4`, `granite`, `granite4`, `granite42`,
 `qwen38`, `qwen3-coder`, `mellum`, `minicpm5`, `trinity`, `lfm2`, `lfm2-8b`, `lfm2-24b`, `mimo`, `spark`, `spark25`,
 `k2-horizon`, `flint`, `muse`, `harmony`, `olmo3`, `olmo2`, `tulu3`, `tulu3-olmo2`, or `raw`; default is auto-detection. The three Mistral framings are not interchangeable: `mistral`

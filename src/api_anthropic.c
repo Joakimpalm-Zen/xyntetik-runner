@@ -331,7 +331,7 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
                 }
                 turn_add_native(t, "tool", result, name, NULL);
             } else if (tmpl == TMPL_MISTRAL || tmpl == TMPL_MISTRAL_NEMO ||
-                       tmpl == TMPL_MISTRAL_SYS) {
+                       tmpl == TMPL_MISTRAL_SYS || tmpl == TMPL_MISTRAL_V15) {
                 // Mistral's result block names the call it answers
                 sbuf w = {0};
                 tool_result_wrap_id(tmpl, result, id, &w);

@@ -3984,7 +3984,7 @@ static void test_the_generation_prompt_is_a_suffix_or_the_family_is_listed(void)
         // the renderer reports and the finder drops.
         bool listed = t == TMPL_LLAMA2 || t == TMPL_LLAMA2_FALLBACK || t == TMPL_MISTRAL ||
                       t == TMPL_MISTRAL_V1 || t == TMPL_MISTRAL_NEMO || t == TMPL_MISTRAL_SYS ||
-                      t == TMPL_RAW || t == TMPL_INKLING2;
+                      t == TMPL_MISTRAL_V15 || t == TMPL_RAW || t == TMPL_INKLING2;
         if ((listed ? with : without) != 0) {
             fprintf(stderr, "%s: the generation prompt is a suffix on %d of %d renders, and the "
                     "family is %s as having no message boundary\n", template_name(t), with,
