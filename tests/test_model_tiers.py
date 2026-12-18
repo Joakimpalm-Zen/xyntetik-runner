@@ -426,6 +426,8 @@ PUBLISHED_REPOS = {
     # Separate two-part releases verified on the Hub on 2026-12-14.
     "Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-GGUF",
     "Qwen4-35B-A3B-IQ3-640K-recovered-GGUF",
+    # The file's resolve URL at its pinned revision, verified on the Hub on 2026-12-18.
+    "NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-GGUF",
 }
 
 

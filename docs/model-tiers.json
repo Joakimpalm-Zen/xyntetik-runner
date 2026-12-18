@@ -8621,6 +8621,119 @@
       }
     },
     {
+      "id": "nemochonk-nano-95b-a7b-preview-q8_0-mxfp4",
+      "model": "NemoChonk Nano 95B A7B Preview (Mistral AI)",
+      "family": "NemoChonk Nano",
+      "tier": "tier2",
+      "claim": "Single-stream text generation on CPU and supported CUDA GPUs, with the routed experts split between the GPU and host memory. On a 16 GB RTX 5060 Ti with a 64 GB host, one session reached 262,144 tokens and retrieved three planted values.",
+      "architecture": "nemochonk",
+      "upstream": {
+        "checkpoint": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "revision": "9cd610c3f4de49ebdaed5ca745acee74757713d6"
+      },
+      "licence": {
+        "id": "mistral-5-ecosystem-open-weight-license",
+        "from": "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+      },
+      "files": [
+        {
+          "name": "NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf",
+          "repo": "Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-GGUF",
+          "revision": "c9f422c4295c5980382bf16da7179d6a467ac3a9",
+          "sha256": "665402a6e147818dce7bf86423c3665c0b0d7bc9fbec5b9444882eabe08d953b",
+          "bytes": 55111639040
+        }
+      ],
+      "quantization": "Q8_0 matrices and MXFP4 routed experts",
+      "published": true,
+      "published_exception": "The 2026-10-27 download policy applies to this new release. Its card reports agreement with an independent float32 implementation. The publisher's float32 comparison is owed.",
+      "envelope": {
+        "features": [
+          "text",
+          "reasoning",
+          "mtp"
+        ],
+        "fp32_reference": "owed",
+        "anchor": "A development build before the 1.26.0 release against an independent CPU float32 PyTorch implementation that read the publisher's checkpoint shards: 1,976 of 2,047 top predictions agreed on a 2,048-token sample, with mean KLD 0.003425. This is agreement with an independent implementation and not the publisher's code. The publisher's float32 comparison is owed.",
+        "context": 262144,
+        "limitations": "Text only: the conversion omits vision. One stream at a time. The tested placement needs roughly 40 GiB of host memory beside a 16 GB GPU. Drafting was slower on average on the eight prompts measured. Metal, Windows and a CPU-only run of the whole model are untested.",
+        "evidence": [
+          "docs/compat-reports/nemochonk-2026-12-18/README.md",
+          "MANUAL.md#support-matrix"
+        ],
+        "missing": "The publisher's float32 comparison, a second engine, the publisher's chat formatter, and quality across the full context window."
+      },
+      "smoke": {
+        "device_class": "linux-x86_64-cuda",
+        "backend": "cuda"
+      },
+      "backends": {
+        "cpu": null,
+        "cuda": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-18",
+          "device_class": "linux-x86_64-cuda",
+          "result": "pass",
+          "commit": "fe463dc72196d59c877c3c4fa07cfa4755031f76",
+          "caps": {
+            "version": "1.26.0",
+            "os": "linux",
+            "arch": "x86_64",
+            "cpu_cores": 24,
+            "gpu_backend": "cuda",
+            "gpu_name": "NVIDIA GeForce RTX 5060 Ti"
+          },
+          "output_sha256": "731fb5792e53f4f718d714c36aac868bdf37942ecc2568e6c7ebad510b8e3739",
+          "ran": "runner -m NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=400 stream=false enable_thinking=false reasoning_effort=\"low\"",
+          "evidence": "tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.linux-x86_64-cuda.cuda.txt",
+          "build": {
+            "binary_sha256": "e807048ccf54bf4c20a268abdc29982b05aa26653dcc167782fe2bf4a3bf85bc",
+            "compiler": "13.3.0",
+            "commit": "fe463dc72196d59c877c3c4fa07cfa4755031f76",
+            "dirty": false,
+            "os": "linux",
+            "arch": "x86_64",
+            "math": "libc",
+            "build_info": {
+              "tag": "v1.26.0",
+              "runner_os": "ubuntu-24.04",
+              "arch_flags": "-march=x86-64-v3",
+              "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+              "libc": "glibc 2.39",
+              "image": "ubuntu24 20261129.29.1",
+              "cflags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3"
+            },
+            "flags": "-O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -march=x86-64-v3",
+            "release_asset": true,
+            "provenance": "release binary",
+            "release_tag": "v1.26.0"
+          }
+        },
+        "metal": null
+      },
+      "lora": {
+        "training": {
+          "supported": false,
+          "reason": "MoE router gating other than softmax"
+        },
+        "adapter_serving": {
+          "supported": true,
+          "reason": null
+        },
+        "runner_version": "1.26.0",
+        "date": "2026-12-18"
+      },
+      "transitions": [
+        {
+          "tier": "tier2",
+          "effective": "2026-12-18",
+          "reason": "Added with Runner 1.26.0, the first release that loads the file.",
+          "last_validated_release": null
+        }
+      ]
+    },
+    {
       "id": "lfm2.5-1.2b-instruct-q8_0",
       "model": "LFM2.5-1.2B-Instruct (LiquidAI)",
       "family": "LFM2.5",
