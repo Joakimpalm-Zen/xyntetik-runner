@@ -21656,11 +21656,11 @@ model_batch *model_batch_create(model_t **seqs, int n) {
     if (!b) return NULL;
     // A NULL gb is not a failure: it means this build, backend or model has
     // no microbatch, and every decode falls through to the sequential path.
-    // Inkling 2 owns its own engine (leaving m->gpu NULL even on CUDA), so
-    // name it before asking the generic GPU backend.
+    // These engines own their device state even when m->gpu is NULL.
     if (seqs[0] && (seqs[0]->ink2 || seqs[0]->nemochonk)) {
         snprintf(b->decline_why, sizeof(b->decline_why),
-                 "standalone hybrid engine runs one stream at a time (no decode microbatch)");
+                 "%s runs one stream at a time (no decode microbatch)",
+                 seqs[0]->ink2 ? "Inkling 2" : "NemoChonk");
         return b;
     }
     // R4.40: two LongRoPE sequences can be on different factor sets. A
