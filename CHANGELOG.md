@@ -24,10 +24,25 @@ generation on CPU and supported CUDA GPUs.
 
 - Added the two-part Qwen4-35B-A3B recovered models to the [model roster](docs/model-support.md#overview). The [comparison](docs/compat-reports/qwen4-recovered-2026-12-14/README.md) shows the tradeoff between v7U at 1,048,576 configured positions and v9A at 640,000 on a 16 GB CUDA GPU, with fidelity measured through 32K.
 
+### Gates
+
+- macOS Metal on Apple M1 passed the full release gate with zero unlisted
+  skips, including conformance, the Gemma compatibility matrix, the Metal
+  soak, all five real-file tolerance cases, and the canonical T3 Metal
+  suite. [macOS gate record](docs/device-runs-2026-12-18/macos-arm64-metal/macos-gates.md)
+- Linux CUDA on the NVIDIA GeForce RTX 5060 Ti passed all 37 device-gate
+  steps, the release smoke and activation probe, and the root suite with zero
+  unlisted skips. The five NemoChonk test targets passed beside the device
+  gate, which does not list them yet. Both Inkling memory-squeeze checks
+  passed. Eleven of the 12 Linux Tier 1 cells were run again and matched
+  their pins; one was not run because its base file was not on the host.
+  [Linux gate record](docs/device-runs-2026-12-18/linux-x86_64-cuda/release-1.26.0.md)
+
 ### Known limits
 
 - NemoChonk support is text only and serves one stream at a time. The
-  conversion omits vision.
+  conversion omits vision. Its gates ran on Linux, on the CPU and CUDA. On
+  macOS only its derivation and tokenizer tests ran.
 - The NemoChonk figures above are from one machine and a small set of
   prompts. They do not establish accuracy or speed on other workloads.
   Drafting was slower on average on the eight prompts measured, so plain
@@ -35,6 +50,8 @@ generation on CPU and supported CUDA GPUs.
 - The NemoChonk reference is an independent CPU implementation of the
   publisher's architecture. A comparison with another engine and a check
   against the publisher's official template are outstanding.
+- Windows CUDA validation was not run for v1.26.0 because Windows CUDA
+  hardware was unavailable.
 
 ## v1.25.1 - 2026-12-13
 
