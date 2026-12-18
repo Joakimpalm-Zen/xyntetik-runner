@@ -1,0 +1,79 @@
+// NemoChonk-Nano-95B-A7B-Preview ("nemochonk") inference engine and model_t seam:
+// 3-stream Wide-Residual, Depth-3 Gated DeltaProduct (sm_120 register-fused +
+// chunkwise WY + C reference), Shortcut-MoE with canonical block-32 Q8
+// activations and bit-exact sm_120 CUDA + AVX2/AVX-512 MXFP4 execution, and
+// causal NoPE Multi-Query Attention.
+#ifndef RUNNER_NEMOCHONK_MODEL_H
+#define RUNNER_NEMOCHONK_MODEL_H
+
+#include "model.h"
+#include "nemochonk.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+// Canonical block-32 quantized MoE activation (40 bytes, 4-byte aligned)
+// consumed identically by sm_120 CUDA kernels (exps_hot) and CPU AVX2/AVX-512
+// workers (exps_warm) so moving experts between VRAM and DDR5 produces
+// bit-identical output logits and Ed25519 replay receipts.
+typedef struct {
+    float   d;
+    int32_t sum_q;
+    int8_t  qs[32];
+} nc_q8_block;
+
+bool        model_nemochonk_bind(model_t *m, const model_params *p);
+bool        model_nemochonk_runtime(model_t *m, const model_params *p);
+float      *model_nemochonk_forward(model_t *m, const int32_t *tokens, int n,
+                                    int pos, bool want_logits, bool keep_all);
+float      *model_nemochonk_row(model_t *m, int b);
+void        model_nemochonk_free(model_t *m);
+
+bool        model_nemochonk_cuda(const model_t *m);
+int         model_nemochonk_n_block(const model_t *m);
+int         model_nemochonk_moe_layers(const model_t *m);
+int         model_nemochonk_moe_host_layers(const model_t *m);
+int         model_nemochonk_moe_hot_total(const model_t *m);
+bool        model_nemochonk_last_ok(const model_t *m);
+bool        model_nemochonk_device_failed(const model_t *m);
+const char *model_nemochonk_route_detail(const model_t *m);
+void        model_nemochonk_each_host_range(const model_t *m,
+                                            void (*fn)(const void *addr, size_t len, void *ctx),
+                                            void *ctx);
+
+// Direct unit-test & parity verification entry points (Milestone 3 gate).
+void nc_quantize_q8_cpu(const float *x, nc_q8_block *out, int n_cols, int n_rows);
+
+void nc_mxfp4_expert_ref_cpu(const void *w1_mxfp4, const void *w2_mxfp4,
+                             const nc_q8_block *zq, float *out_lat,
+                             int moe_latent, int n_ff_exp);
+
+void nc_mxfp4_expert_simd_cpu(const void *w1_mxfp4, const void *w2_mxfp4,
+                              const nc_q8_block *zq, float *out_lat,
+                              int moe_latent, int n_ff_exp);
+
+bool nc_test_mxfp4_expert_cuda(const void *w1_mxfp4, const void *w2_mxfp4,
+                               const nc_q8_block *zq, float *out_lat,
+                               int moe_latent, int n_ff_exp);
+
+void nc_gdp_step_ref_cpu(const float *q, const float *k, const float *v,
+                         const float *decay, const float *beta,
+                         const float *gate_raw, const uint16_t *ssm_norm_bf16,
+                         float *S_state, float *gdp_out, float rms_eps,
+                         int H, int K_qk, int V_dim, int T, bool reset_state);
+
+void nc_gdp_chunkwise_wy_cpu(const float *q, const float *k, const float *v,
+                             const float *decay, const float *beta,
+                             const float *gate_raw, const uint16_t *ssm_norm_bf16,
+                             float *S_state, float *gdp_out, float rms_eps,
+                             int H, int K_qk, int V_dim, int T,
+                             int chunk_substeps, bool reset_state);
+
+bool nc_test_gdp_recur_cuda(const float *q, const float *k, const float *v,
+                            const float *decay, const float *beta,
+                            const float *gate_raw, const uint16_t *ssm_norm_bf16,
+                            float *S_state, float *gdp_out, float rms_eps,
+                            int H, int K_qk, int V_dim, int T, bool reset_state);
+
+#endif

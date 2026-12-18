@@ -411,6 +411,7 @@ BENCH_INKLING2_CUDA_CORE = bench-inkling2-cuda-core-bin
 TEST_SLOW_NOTE = $(TEST_BATCH:test-batch%=test-slow-note%)
 TEST_NEMOCHONK_M1 = $(TEST_BATCH:test-batch%=test-nemochonk-m1-bin%)
 TEST_NEMOCHONK_M2 = $(TEST_BATCH:test-batch%=test-nemochonk-m2-bin%)
+TEST_NEMOCHONK_M3 = $(TEST_BATCH:test-batch%=test-nemochonk-m3-bin%)
 
 # Every module header, so a change to any of them rebuilds. runner.h was one
 # file until 0.1.5; the split (RNR-018) would otherwise have quietly narrowed
@@ -488,8 +489,8 @@ $(QUANTS_OBJ): src/quants.c $(HDR)
 # claim is a serial, uncontracted float32 order (bit for bit against the publisher's reference), so these build with
 # fast-math off and contraction off, as the engine's own test targets do; the rest of the binary keeps -ffast-math.
 INKLING2_CFLAGS = $(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -ffp-contract=off -DRUNNER_PMATH_STRICT_BODIES
-INKLING2_SRC = src/inkling2.c src/inkling2_bwd.c src/inkling2_gguf.c src/inkling2_ecache.c src/inkling2_model.c
-INKLING2_OBJS = $(OBJDIR)/inkling2.o $(OBJDIR)/inkling2_bwd.o $(OBJDIR)/inkling2_gguf.o $(OBJDIR)/inkling2_ecache.o $(OBJDIR)/inkling2_model.o
+INKLING2_SRC = src/inkling2.c src/inkling2_bwd.c src/inkling2_gguf.c src/inkling2_ecache.c src/inkling2_model.c src/nemochonk_fit.c src/nemochonk_model.c
+INKLING2_OBJS = $(OBJDIR)/inkling2.o $(OBJDIR)/inkling2_bwd.o $(OBJDIR)/inkling2_gguf.o $(OBJDIR)/inkling2_ecache.o $(OBJDIR)/inkling2_model.o $(OBJDIR)/nemochonk_fit.o $(OBJDIR)/nemochonk_model.o
 $(OBJDIR)/inkling2.o: src/inkling2.c $(HDR)
 	mkdir -p $(dir $@)
 	$(CC) $(INKLING2_CFLAGS) -I src -c src/inkling2.c -o $@
@@ -516,26 +517,11 @@ $(OBJDIR)/nemochonk_derive.o: src/nemochonk_derive.c $(HDR) Makefile
 
 $(OBJDIR)/nemochonk_fit.o: src/nemochonk_fit.c $(HDR) Makefile
 	mkdir -p $(dir $@)
-	$(CC) $(QUANTIZE_CFLAGS) -I src -c src/nemochonk_fit.c -o $@
+	$(CC) $(INKLING2_CFLAGS) -I src -c src/nemochonk_fit.c -o $@
 
-TEST_NEMOCHONK_M1_SRC = tests/test_nemochonk_m1.c $(OBJDIR)/nemochonk_derive.o $(OBJDIR)/nemochonk_fit.o \
-                        $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(OBJDIR)/json.o $(OBJDIR)/envelope.o \
-                        $(OBJDIR)/ed25519.o $(MLDSA_OBJ) $(QUANTS_OBJ) $(PMATH_OBJ) src/gpu_none.c
-$(TEST_NEMOCHONK_M1): $(TEST_NEMOCHONK_M1_SRC) $(HDR)
-	$(CC) $(QUANTIZE_CFLAGS) -I src $(TEST_NEMOCHONK_M1_SRC) -o $@ $(LDFLAGS)
-
-.PHONY: test-nemochonk-m1 test-nemochonk-m2
-test-nemochonk-m1: $(TEST_NEMOCHONK_M1)
-	./$(TEST_NEMOCHONK_M1)
-
-TEST_NEMOCHONK_M2_SRC = tests/test_nemochonk_m2.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
-                        $(OBJDIR)/tokenizer.o $(OBJDIR)/template.o $(OBJDIR)/sample.o \
-                        $(OBJDIR)/jsonmode.o $(SCHEMA_OBJ) $(OBJDIR)/json.o $(QUANTS_OBJ) $(PMATH_OBJ)
-$(TEST_NEMOCHONK_M2): $(TEST_NEMOCHONK_M2_SRC) $(HDR)
-	$(CC) $(CFLAGS) -I src $(TEST_NEMOCHONK_M2_SRC) -o $@ $(LDFLAGS)
-
-test-nemochonk-m2: $(TEST_NEMOCHONK_M2)
-	./$(TEST_NEMOCHONK_M2) $(NEMOCHONK_GGUF) $(NEMOCHONK_M2_VECTORS)
+$(OBJDIR)/nemochonk_model.o: src/nemochonk_model.c $(HDR) Makefile
+	mkdir -p $(dir $@)
+	$(CC) $(INKLING2_CFLAGS) -I src -c src/nemochonk_model.c -o $@
 
 $(TRAIN_LR_OBJ): src/train_lr.c $(HDR) Makefile
 	mkdir -p $(dir $@)
@@ -597,6 +583,35 @@ GPU_OBJ = $(OBJDIR)/metal.o
 else
 GPU_OBJ = $(OBJDIR)/cuda.o
 endif
+
+TEST_NEMOCHONK_M1_SRC = tests/test_nemochonk_m1.c $(OBJDIR)/nemochonk_derive.o $(OBJDIR)/nemochonk_fit.o \
+                        $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(OBJDIR)/json.o $(OBJDIR)/envelope.o \
+                        $(OBJDIR)/ed25519.o $(MLDSA_OBJ) $(QUANTS_OBJ) $(PMATH_OBJ) src/gpu_none.c
+$(TEST_NEMOCHONK_M1): $(TEST_NEMOCHONK_M1_SRC) $(HDR)
+	$(CC) $(QUANTIZE_CFLAGS) -I src $(TEST_NEMOCHONK_M1_SRC) -o $@ $(LDFLAGS)
+
+.PHONY: test-nemochonk-m1 test-nemochonk-m2 test-nemochonk-m3
+test-nemochonk-m1: $(TEST_NEMOCHONK_M1)
+	./$(TEST_NEMOCHONK_M1)
+
+TEST_NEMOCHONK_M2_SRC = tests/test_nemochonk_m2.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
+                        $(OBJDIR)/tokenizer.o $(OBJDIR)/template.o $(OBJDIR)/sample.o \
+                        $(OBJDIR)/jsonmode.o $(SCHEMA_OBJ) $(OBJDIR)/json.o $(QUANTS_OBJ) $(PMATH_OBJ)
+$(TEST_NEMOCHONK_M2): $(TEST_NEMOCHONK_M2_SRC) $(HDR)
+	$(CC) $(CFLAGS) -I src $(TEST_NEMOCHONK_M2_SRC) -o $@ $(LDFLAGS)
+
+test-nemochonk-m2: $(TEST_NEMOCHONK_M2)
+	./$(TEST_NEMOCHONK_M2) $(NEMOCHONK_GGUF) $(NEMOCHONK_M2_VECTORS)
+
+TEST_NEMOCHONK_M3_SRC = tests/test_nemochonk_m3.c $(OBJDIR)/nemochonk_derive.o \
+                        $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o \
+                        $(OBJDIR)/sample.o $(OBJDIR)/vramreg.o $(OBJDIR)/json.o $(OBJDIR)/envelope.o \
+                        $(OBJDIR)/ed25519.o $(MLDSA_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(QUANTS_OBJ) $(PMATH_OBJ) $(GPU_OBJ)
+$(TEST_NEMOCHONK_M3): $(TEST_NEMOCHONK_M3_SRC) $(HDR)
+	$(CC) $(QUANTIZE_CFLAGS) -I src $(TEST_NEMOCHONK_M3_SRC) -o $@ $(LDFLAGS)
+
+test-nemochonk-m3: $(TEST_NEMOCHONK_M3)
+	./$(TEST_NEMOCHONK_M3)
 
 # R6.115: SSM_PRECISE in src/model.c uses float_control(precise, on) plus clang fp contract(off). Under -ffast-math
 # (which implies -ffp-contract=fast) clang ignores contraction pragmas unless -ffp-contract=fast-honor-pragmas is
@@ -673,7 +688,7 @@ $(OBJDIR)/metal.o: src/metal.m $(HDR) src/kernels_metal.h src/kernels_metal_ink2
 SRC = src/gguf.c src/compat.c $(QUANTS_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) src/tokenizer.c src/model.c src/sample.c src/dpo.c \
       src/vramreg.c src/npy.c src/ref_logits.c \
       src/template.c src/jsonmode.c $(SCHEMA_SRC) $(QUANTIZE_OBJ) $(TRAIN_LR_OBJ) src/engine.c src/decide.c src/clef.c src/json.c src/envelope.c src/ed25519.c $(MLDSA_SRC) src/ecdsa.c src/oms.c src/http.c src/registry.c src/provenance.c src/lineage.c src/train_record.c src/respstore.c src/receipts.c src/watermark.c src/kvsnap.c src/session.c src/scheduler.c src/completion.c src/api_responses.c src/api_anthropic.c src/server.c src/hfhub.c src/bundle.c \
-      src/nemochonk_derive.c src/nemochonk_fit.c src/derive.c src/main.c $(GPU_SRC)
+      src/nemochonk_derive.c src/derive.c src/main.c $(GPU_SRC)
 
 # Cross-compile a static riscv64 binary with zig (no toolchain install;
 # https://ziglang.org, `ZIG=path/to/zig`): the bit-exact configuration from
@@ -5775,7 +5790,7 @@ clean:
 	      $(TEST_BUDGET) $(TEST_ATTRIB) $(TEST_MSG_OOM) $(TEST_SESSION_DF) $(TEST_STOP_CONSTRAINT) $(TEST_ROPE_YARN) $(TEST_LONGROPE) $(TEST_PREFILL_BATCH) $(TEST_CUDA_LONGROPE) $(TEST_CUDA_BATCH_COLS) $(TEST_CUDA_BATCH_Q35) $(TEST_ATTN_SCALE) $(TEST_DOT_ROUTE) \
 	      $(TMPL_CONF_RENDER) \
 	      $(TEST_SPLIT_GUARD) split-guard.out test-swap-race-bin test-tokenizer-race-bin test-inkling2-threads-tsan-bin test-decide-race-bin test-decide-race-gpu-bin \
-	      runner-gpu-stub $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2)
+	      runner-gpu-stub $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3)
 	rm -rf test-attn
 	rm -rf .build
 	rm -f shared-noid.out
@@ -6206,7 +6221,7 @@ ROOT_TEST_BINS = $(RUNNER_NO_MANIFEST) runner-no-write-timeout runner-sigpipe-de
     $(TEST_INK2_POOL_BENCH_BIN) $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_MODEL_LOAD_FAILURE) \
     $(TEST_MODEL_LOAD_OOM) $(TEST_MV_SCRATCH) $(TEST_MOE_HOST_BRIDGE) $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) \
     $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_METAL_SHADERS) $(TEST_METAL_ACT) $(TEST_METAL_KVFP4) $(TEST_METAL_KQUANTS) \
-    $(TEST_METAL_OWNERSHIP) $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2)
+    $(TEST_METAL_OWNERSHIP) $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3)
 # The wait: make compares whole seconds, so a root binary of the old
 # configuration linked in the second the stamp is written (and not rebuilt by
 # the run that switched) would be as new as the stamp and called up to date in

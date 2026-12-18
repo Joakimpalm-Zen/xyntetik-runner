@@ -1119,4 +1119,47 @@ void       gpu_ink2_test_upload_merges(gpu_ink2 *h, long out[3]);
 long       gpu_ink2_test_attn_pcores(gpu_ink2 *h);
 void       gpu_ink2_free(gpu_ink2 *h);
 
+// NemoChonk ("nemochonk") sm_120 CUDA device interface (implemented in cuda.c,
+// stubbed on non-CUDA builds).
+typedef struct gpu_nc gpu_nc;
+enum {
+    GPU_NC_K_EMBED = 0,
+    GPU_NC_K_HC_READ,
+    GPU_NC_K_RMSNORM,
+    GPU_NC_K_HC_WRITE,
+    GPU_NC_K_ADD,
+    GPU_NC_K_CRELU2,
+    GPU_NC_K_MV_Q8,
+    GPU_NC_K_MV_BF16,
+    GPU_NC_K_GDP_CONV,
+    GPU_NC_K_GDP_PREP,
+    GPU_NC_K_GDP_RECUR,
+    GPU_NC_K_MQA_STORE,
+    GPU_NC_K_MQA_DENSE,
+    GPU_NC_K_MOE_ROUTE,
+    GPU_NC_K_QUANT_Q8,
+    GPU_NC_K_MXFP4_W1,
+    GPU_NC_K_MXFP4_W2,
+    GPU_NC_K_MOE_COMB,
+    GPU_NC_K_COUNT
+};
+
+gpu_nc *gpu_nc_open(void);
+void    gpu_nc_close(gpu_nc *g);
+bool    gpu_nc_activate(gpu_nc *g);
+bool    gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes);
+void    gpu_nc_free_ptr(gpu_nc *g, uint64_t dptr);
+void   *gpu_nc_host_alloc(gpu_nc *g, size_t nbytes, bool *pinned_out);
+void    gpu_nc_host_free(gpu_nc *g, void *ptr, bool pinned);
+bool    gpu_nc_htod(gpu_nc *g, uint64_t dst, const void *src, size_t nbytes);
+bool    gpu_nc_htod_async(gpu_nc *g, uint64_t dst, const void *src, size_t nbytes, int stream_id);
+bool    gpu_nc_dtoh(gpu_nc *g, void *dst, uint64_t src, size_t nbytes);
+bool    gpu_nc_dtoh_async(gpu_nc *g, void *dst, uint64_t src, size_t nbytes, int stream_id);
+bool    gpu_nc_memset_zero(gpu_nc *g, uint64_t dst, size_t nbytes);
+bool    gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
+                      unsigned bx, unsigned by, unsigned bz, unsigned smem,
+                      int stream_id, void **args);
+bool    gpu_nc_sync_stream(gpu_nc *g, int stream_id);
+bool    gpu_nc_sync(gpu_nc *g);
+
 #endif // RUNNER_GPU_H

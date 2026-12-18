@@ -1,0 +1,624 @@
+// Milestone 3 gate test: NemoChonk W=1 + batched prefill forward pass,
+// canonical block-32 Q8 activation + native MXFP4 0-ULP bit-exactness across
+// C-reference, CPU AVX2/AVX-512 SIMD, and sm_120 CUDA, Depth-3 Gated
+// DeltaProduct C-reference vs sm_120 register-fused CUDA vs Chunkwise WY
+// prefill parity, and end-to-end --hot-experts VRAM/DDR5 invariance +
+// CUDA buffer teardown check.
+#include "nemochonk_model.h"
+#include "test_stdout.h"
+#include "compat.h"
+#include "fp16.h"
+#include "gpu.h"
+#include "model.h"
+#include "pmath.h"
+#include "quants.h"
+
+#include <assert.h>
+#include <inttypes.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static uint16_t f32_to_bf16_t(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return (uint16_t)(u >> 16);
+}
+
+typedef struct {
+    char     name[192];
+    char     dtype[8];
+    int      n_dims;
+    int64_t  shape[4];
+    uint8_t *bytes;
+    size_t   nbytes;
+} st_item;
+
+typedef struct {
+    st_item *items;
+    int      n, cap;
+} st_bld;
+
+static void sb_add(st_bld *b, const char *name, const char *dtype,
+                   int n_dims, int64_t d0, int64_t d1, const void *src, size_t nbytes) {
+    if (b->n == b->cap) {
+        b->cap = b->cap ? b->cap * 2 : 256;
+        b->items = realloc(b->items, sizeof(*b->items) * (size_t)b->cap);
+        assert(b->items);
+    }
+    st_item *it = &b->items[b->n++];
+    memset(it, 0, sizeof *it);
+    snprintf(it->name, sizeof it->name, "%s", name);
+    snprintf(it->dtype, sizeof it->dtype, "%s", dtype);
+    it->n_dims = n_dims;
+    it->shape[0] = d0;
+    it->shape[1] = d1;
+    it->bytes = malloc(nbytes ? nbytes : 1);
+    assert(it->bytes);
+    if (nbytes) memcpy(it->bytes, src, nbytes);
+    it->nbytes = nbytes;
+}
+
+static void sb_add_bf16(st_bld *b, const char *name, int n_dims,
+                        int64_t d0, int64_t d1, uint32_t seed, float scale) {
+    size_t n = (size_t)d0 * (size_t)(n_dims >= 2 ? d1 : 1);
+    uint16_t *buf = malloc(n * 2);
+    assert(buf);
+    uint32_t st = seed;
+    for (size_t i = 0; i < n; i++) {
+        st = st * 1664525u + 1013904223u;
+        int32_t sv = (int32_t)(st >> 16) - 32768;
+        float v = ((float)sv / 32768.0f) * scale;
+        buf[i] = f32_to_bf16_t(v);
+    }
+    sb_add(b, name, "BF16", n_dims, d0, d1, buf, n * 2);
+    free(buf);
+}
+
+static void sb_add_mxfp4(st_bld *b, const char *base, int64_t rows, int64_t cols,
+                         int expert_id, int proj_id) {
+    size_t nb_w = (size_t)rows * (size_t)(cols / 2);
+    size_t nb_s = (size_t)rows * (size_t)(cols / 32);
+    uint8_t *w = malloc(nb_w);
+    uint8_t *sc = malloc(nb_s);
+    assert(w && sc);
+    static const uint8_t scales_ring[6] = { 121, 123, 125, 126, 127, 128 };
+    for (size_t i = 0; i < nb_w; i++) {
+        uint8_t c_even = (uint8_t)((i + (size_t)expert_id * 3u + (size_t)proj_id * 7u) & 0x0Fu);
+        uint8_t c_odd  = (uint8_t)((i * 5u + (size_t)expert_id + 1u) & 0x0Fu);
+        w[i] = (uint8_t)(c_even | (c_odd << 4));
+    }
+    for (size_t i = 0; i < nb_s; i++) {
+        sc[i] = scales_ring[(i + (size_t)expert_id + (size_t)proj_id) % 6];
+    }
+    char nm[256];
+    snprintf(nm, sizeof nm, "%s.weight", base);
+    sb_add(b, nm, "U8", 2, rows, cols / 2, w, nb_w);
+    snprintf(nm, sizeof nm, "%s.weight_scale", base);
+    sb_add(b, nm, "U8", 2, rows, cols / 32, sc, nb_s);
+    free(w);
+    free(sc);
+}
+
+static void sb_write(const st_bld *b, const char *path) {
+    size_t hcap = (size_t)b->n * 256 + 64;
+    char *hdr = malloc(hcap);
+    assert(hdr);
+    size_t pos = 0;
+    pos += (size_t)snprintf(hdr + pos, hcap - pos, "{");
+    uint64_t off = 0;
+    for (int i = 0; i < b->n; i++) {
+        const st_item *it = &b->items[i];
+        if (it->n_dims == 1) {
+            pos += (size_t)snprintf(hdr + pos, hcap - pos,
+                "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[%lld],\"data_offsets\":[%" PRIu64 ",%" PRIu64 "]}",
+                i ? "," : "", it->name, it->dtype, (long long)it->shape[0],
+                off, off + (uint64_t)it->nbytes);
+        } else {
+            pos += (size_t)snprintf(hdr + pos, hcap - pos,
+                "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[%lld,%lld],\"data_offsets\":[%" PRIu64 ",%" PRIu64 "]}",
+                i ? "," : "", it->name, it->dtype,
+                (long long)it->shape[0], (long long)it->shape[1],
+                off, off + (uint64_t)it->nbytes);
+        }
+        off += (uint64_t)it->nbytes;
+    }
+    pos += (size_t)snprintf(hdr + pos, hcap - pos, "}");
+    while (pos % 8 != 0) hdr[pos++] = ' ';
+
+    FILE *f = fopen(path, "wb");
+    assert(f);
+    uint64_t hlen = (uint64_t)pos;
+    assert(fwrite(&hlen, 1, 8, f) == 8);
+    assert(fwrite(hdr, 1, pos, f) == pos);
+    for (int i = 0; i < b->n; i++) {
+        assert(fwrite(b->items[i].bytes, 1, b->items[i].nbytes, f) == b->items[i].nbytes);
+    }
+    fclose(f);
+    free(hdr);
+}
+
+static void sb_free(st_bld *b) {
+    for (int i = 0; i < b->n; i++) free(b->items[i].bytes);
+    free(b->items);
+    memset(b, 0, sizeof *b);
+}
+
+// -----------------------------------------------------------------------------
+// 1. Full-dimension (768 -> 4096 -> 768) MXFP4 x Canonical-Q8 0-ULP parity test
+// -----------------------------------------------------------------------------
+static void test_mxfp4_canonical_zero_ulp(void) {
+    const int lat = 768;
+    const int n_ff = 4096;
+    const size_t w1_bytes = (size_t)n_ff * (size_t)(lat / 32) * 17u;
+    const size_t w2_bytes = (size_t)lat * (size_t)(n_ff / 32) * 17u;
+
+    uint8_t *w1 = malloc(w1_bytes);
+    uint8_t *w2 = malloc(w2_bytes);
+    float *z_in = malloc(sizeof(float) * (size_t)lat);
+    nc_q8_block *zq = malloc(sizeof(nc_q8_block) * (size_t)(lat / 32));
+    float *out_ref  = calloc((size_t)lat, sizeof(float));
+    float *out_simd = calloc((size_t)lat, sizeof(float));
+    float *out_cuda = calloc((size_t)lat, sizeof(float));
+    assert(w1 && w2 && z_in && zq && out_ref && out_simd && out_cuda);
+
+    // Include subnormal UE8M0 scales (0, 1) and realistic exponent range (119..129)
+    static const uint8_t e_ring[10] = { 0, 1, 119, 121, 123, 125, 126, 127, 128, 129 };
+    uint32_t rng = 0xC0FFEE11u;
+    for (int r = 0; r < n_ff; r++) {
+        for (int b = 0; b < lat / 32; b++) {
+            uint8_t *blk = w1 + ((size_t)r * (size_t)(lat / 32) + (size_t)b) * 17u;
+            blk[0] = e_ring[(r + b) % 10];
+            for (int j = 0; j < 16; j++) {
+                rng = rng * 1664525u + 1013904223u;
+                blk[1 + j] = (uint8_t)(rng >> 24);
+            }
+        }
+    }
+    for (int r = 0; r < lat; r++) {
+        for (int b = 0; b < n_ff / 32; b++) {
+            uint8_t *blk = w2 + ((size_t)r * (size_t)(n_ff / 32) + (size_t)b) * 17u;
+            blk[0] = e_ring[(r * 3 + b) % 10];
+            for (int j = 0; j < 16; j++) {
+                rng = rng * 1664525u + 1013904223u;
+                blk[1 + j] = (uint8_t)(rng >> 24);
+            }
+        }
+    }
+    for (int i = 0; i < lat; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        z_in[i] = ((float)((int32_t)(rng >> 16) - 32768) / 8192.0f);
+    }
+
+    nc_quantize_q8_cpu(z_in, zq, lat, 1);
+    nc_mxfp4_expert_ref_cpu(w1, w2, zq, out_ref, lat, n_ff);
+    nc_mxfp4_expert_simd_cpu(w1, w2, zq, out_simd, lat, n_ff);
+
+    // 0-ULP bit-exact match between C reference and AVX2 / AVX-512 SIMD!
+    for (int i = 0; i < lat; i++) {
+        uint32_t ur, us;
+        memcpy(&ur, &out_ref[i], 4);
+        memcpy(&us, &out_simd[i], 4);
+        if (ur != us) {
+            fprintf(stderr, "FAIL: MXFP4 ref vs SIMD mismatch at %d: ref=%08x (%g) simd=%08x (%g)\n",
+                    i, ur, out_ref[i], us, out_simd[i]);
+            assert(ur == us);
+        }
+    }
+
+    bool ran_cuda = nc_test_mxfp4_expert_cuda(w1, w2, zq, out_cuda, lat, n_ff);
+    if (ran_cuda) {
+        for (int i = 0; i < lat; i++) {
+            uint32_t ur, uc;
+            memcpy(&ur, &out_ref[i], 4);
+            memcpy(&uc, &out_cuda[i], 4);
+            if (ur != uc) {
+                fprintf(stderr, "FAIL: MXFP4 ref vs sm_120 CUDA mismatch at %d: ref=%08x (%g) cuda=%08x (%g)\n",
+                        i, ur, out_ref[i], uc, out_cuda[i]);
+                assert(ur == uc);
+            }
+        }
+    }
+    printf("ok: MXFP4 x canonical-Q8 768->4096->768 0-ULP parity (ref == SIMD%s)\n",
+           ran_cuda ? " == sm_120 CUDA" : ", no sm_120 device");
+
+    free(w1); free(w2); free(z_in); free(zq);
+    free(out_ref); free(out_simd); free(out_cuda);
+}
+
+// -----------------------------------------------------------------------------
+// 2. Full-head (H=24, K=128, V=64, T=24) Depth-3 GDP parity:
+//    C-reference vs sm_120 register-fused CUDA (0-ULP) vs Chunkwise WY prefill
+// -----------------------------------------------------------------------------
+static void test_gdp_recurrence_and_wy(void) {
+    const int H = 24, K = 128, V = 64, T = 24;
+    const size_t s_elems = (size_t)H * (size_t)V * (size_t)K;
+    const size_t o_elems = (size_t)T * (size_t)H * (size_t)V;
+
+    float *q    = malloc(sizeof(float) * (size_t)T * (size_t)H * (size_t)K);
+    float *k    = malloc(sizeof(float) * (size_t)T * 3u * (size_t)H * (size_t)K);
+    float *v    = malloc(sizeof(float) * (size_t)T * 3u * (size_t)H * (size_t)V);
+    float *dec  = malloc(sizeof(float) * (size_t)T * (size_t)H);
+    float *bet  = malloc(sizeof(float) * (size_t)T * 3u * (size_t)H);
+    float *gate = malloc(sizeof(float) * o_elems);
+    uint16_t *nrm = malloc(sizeof(uint16_t) * (size_t)H * (size_t)V);
+
+    float *S_ref  = calloc(s_elems, sizeof(float));
+    float *O_ref  = calloc(o_elems, sizeof(float));
+    float *S_wy   = calloc(s_elems, sizeof(float));
+    float *O_wy   = calloc(o_elems, sizeof(float));
+    float *S_cuda = calloc(s_elems, sizeof(float));
+    float *O_cuda = calloc(o_elems, sizeof(float));
+    assert(q && k && v && dec && bet && gate && nrm && S_ref && O_ref && S_wy && O_wy && S_cuda && O_cuda);
+
+    uint32_t rng = 0x5150BEEFu;
+    for (int t = 0; t < T; t++) {
+        for (int h = 0; h < H; h++) {
+            float *qh = q + ((size_t)t * (size_t)H + (size_t)h) * (size_t)K;
+            double qss = 0.0;
+            for (int p = 0; p < K; p++) {
+                rng = rng * 1664525u + 1013904223u;
+                qh[p] = ((float)((int32_t)(rng >> 16) - 32768) / 32768.0f);
+                qss += (double)qh[p] * (double)qh[p];
+            }
+            float qsc = 1.0f / (sqrtf((float)qss + 1e-6f) * sqrtf((float)K));
+            for (int p = 0; p < K; p++) qh[p] *= qsc;
+
+            rng = rng * 1664525u + 1013904223u;
+            dec[t * H + h] = 0.80f + 0.19f * ((float)(rng >> 16) / 65535.0f);
+
+            for (int u = 0; u < 3; u++) {
+                float *kh = k + (((size_t)t * 3u + (size_t)u) * (size_t)H + (size_t)h) * (size_t)K;
+                double kss = 0.0;
+                for (int p = 0; p < K; p++) {
+                    rng = rng * 1664525u + 1013904223u;
+                    kh[p] = ((float)((int32_t)(rng >> 16) - 32768) / 32768.0f);
+                    kss += (double)kh[p] * (double)kh[p];
+                }
+                float ksc = 1.0f / sqrtf((float)kss + 1e-6f);
+                for (int p = 0; p < K; p++) kh[p] *= ksc;
+
+                float *vh = v + (((size_t)t * 3u + (size_t)u) * (size_t)H + (size_t)h) * (size_t)V;
+                for (int p = 0; p < V; p++) {
+                    rng = rng * 1664525u + 1013904223u;
+                    vh[p] = ((float)((int32_t)(rng >> 16) - 32768) / 16384.0f);
+                }
+                rng = rng * 1664525u + 1013904223u;
+                bet[(t * 3 + u) * H + h] = 0.1f + 0.8f * ((float)(rng >> 16) / 65535.0f);
+            }
+
+            float *gh = gate + ((size_t)t * (size_t)H + (size_t)h) * (size_t)V;
+            for (int p = 0; p < V; p++) {
+                rng = rng * 1664525u + 1013904223u;
+                gh[p] = ((float)((int32_t)(rng >> 16) - 32768) / 16384.0f);
+            }
+        }
+    }
+    for (int i = 0; i < H * V; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        nrm[i] = f32_to_bf16_t(0.75f + 0.5f * ((float)(rng >> 16) / 65535.0f));
+    }
+
+    nc_gdp_step_ref_cpu(q, k, v, dec, bet, gate, nrm, S_ref, O_ref, 1e-5f, H, K, V, T, true);
+    nc_gdp_chunkwise_wy_cpu(q, k, v, dec, bet, gate, nrm, S_wy, O_wy, 1e-5f, H, K, V, T, 15, true);
+
+    float max_wy_o = 0.0f, max_wy_s = 0.0f;
+    for (size_t i = 0; i < o_elems; i++) {
+        float df = fabsf(O_ref[i] - O_wy[i]);
+        if (df > max_wy_o) max_wy_o = df;
+    }
+    for (size_t i = 0; i < s_elems; i++) {
+        float df = fabsf(S_ref[i] - S_wy[i]);
+        if (df > max_wy_s) max_wy_s = df;
+    }
+    assert(max_wy_o < 1e-5f && max_wy_s < 1e-5f);
+
+    // Test sm_120 register-fused CUDA kernel in two stateful halves (T=12 then T=12)
+    bool ran_cuda = nc_test_gdp_recur_cuda(q, k, v, dec, bet, gate, nrm, S_cuda, O_cuda, 1e-5f, H, K, V, 12, true);
+    if (ran_cuda) {
+        bool ok2 = nc_test_gdp_recur_cuda(
+            q + 12 * H * K,
+            k + 12 * 3 * H * K,
+            v + 12 * 3 * H * V,
+            dec + 12 * H,
+            bet + 12 * 3 * H,
+            gate + 12 * H * V,
+            nrm, S_cuda, O_cuda + 12 * H * V, 1e-5f, H, K, V, 12, false);
+        assert(ok2);
+
+        // Assert 0-ULP bit-exact identity between C reference and sm_120 register-fused CUDA!
+        for (size_t i = 0; i < o_elems; i++) {
+            uint32_t ur, uc;
+            memcpy(&ur, &O_ref[i], 4);
+            memcpy(&uc, &O_cuda[i], 4);
+            if (ur != uc) {
+                fprintf(stderr, "O mismatch at i=%zu (t=%zu,h=%zu,v=%zu): ref=%08x (%.9g) cuda=%08x (%.9g) diff=%.9g\n",
+                        i, i / (size_t)(H * V), (i / (size_t)V) % (size_t)H, i % (size_t)V,
+                        ur, O_ref[i], uc, O_cuda[i], O_ref[i] - O_cuda[i]);
+                break;
+            }
+        }
+        for (size_t i = 0; i < s_elems; i++) {
+            uint32_t ur, uc;
+            memcpy(&ur, &S_ref[i], 4);
+            memcpy(&uc, &S_cuda[i], 4);
+            if (ur != uc) {
+                fprintf(stderr, "S mismatch at i=%zu: ref=%08x (%.9g) cuda=%08x (%.9g) diff=%.9g\n",
+                        i, ur, S_ref[i], uc, S_cuda[i], S_ref[i] - S_cuda[i]);
+                break;
+            }
+        }
+        assert(memcmp(O_ref, O_cuda, sizeof(float) * o_elems) == 0);
+        assert(memcmp(S_ref, S_cuda, sizeof(float) * s_elems) == 0);
+    }
+    printf("ok: Depth-3 GDP H=24,K=128,V=64 parity (WY max_diff=%.2e%s)\n",
+           (double)(max_wy_o > max_wy_s ? max_wy_o : max_wy_s),
+           ran_cuda ? ", sm_120 register-fused CUDA == C-ref 0-ULP" : "");
+
+    free(q); free(k); free(v); free(dec); free(bet); free(gate); free(nrm);
+    free(S_ref); free(O_ref); free(S_wy); free(O_wy); free(S_cuda); free(O_cuda);
+}
+
+// -----------------------------------------------------------------------------
+// 3. End-to-end synthetic NemoChonk GGUF forward pass:
+//    W=1 solo decode == T=16 batched keep-forward == --hot-experts {0,3,6,12,16} == --gpu off
+// -----------------------------------------------------------------------------
+static void run_model_arm(const char *gguf_path, int hot_exp, bool gpu_off, bool solo_steps,
+                          const int32_t *toks, int n_toks, float *out_all, int n_vocab) {
+    model_t m;
+    memset(&m, 0, sizeof m);
+    model_params mp;
+    memset(&mp, 0, sizeof mp);
+    mp.n_ctx = 64;
+    mp.n_batch = 16;
+    mp.n_threads = 4;
+    mp.gpu_mode = gpu_off ? GPU_OFF : GPU_AUTO;
+    if (hot_exp >= 0) {
+        mp.hot_experts = hot_exp;
+        mp.hot_experts_given = true;
+    }
+
+    assert(model_load(&m, gguf_path, &mp));
+    if (solo_steps) {
+        for (int t = 0; t < n_toks; t++) {
+            float *lg = model_forward(&m, toks[t], t);
+            assert(lg != NULL);
+            memcpy(out_all + (size_t)t * (size_t)n_vocab, lg, sizeof(float) * (size_t)n_vocab);
+        }
+    } else {
+        assert(model_forward_batch_keep(&m, toks, n_toks, 0));
+        for (int t = 0; t < n_toks; t++) {
+            float *lg = model_spec_row_logits(&m, t);
+            assert(lg != NULL);
+            memcpy(out_all + (size_t)t * (size_t)n_vocab, lg, sizeof(float) * (size_t)n_vocab);
+        }
+    }
+    model_free(&m);
+}
+
+static void test_end_to_end_hot_warm_invariance(void) {
+    char dir_tmpl[] = "/tmp/test-nemochonk-m3-XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    assert(dir);
+
+    const int D = 64, FF = 128, V = 128;
+    const int H_mqa = 4, HKV = 1, HD = 32;
+    const int IDX_H = 2, IDX_D = 32;
+    const int GDP_H = 2, GDP_QK = 32, GDP_V = 32, GDP_K = 4;
+    const int E = 16, E_USED = 4, E_FF = 64, LAT = 32;
+
+    char params_path[512], st_path[512], out_path[512];
+    snprintf(params_path, sizeof params_path, "%s/params.json", dir);
+    snprintf(st_path, sizeof st_path, "%s/consolidated.safetensors", dir);
+    snprintf(out_path, sizeof out_path, "%s/m3-synth.gguf", dir);
+
+    FILE *pf = fopen(params_path, "wb");
+    assert(pf);
+    fprintf(pf,
+        "{\n"
+        "  \"dim\": %d, \"n_layers\": 7, \"hidden_dim\": %d, \"vocab_size\": %d,\n"
+        "  \"max_position_embeddings\": 2048, \"n_heads\": %d, \"n_kv_heads\": %d, \"head_dim\": %d,\n"
+        "  \"norm_eps\": 1e-5, \"rope_theta\": 10000.0, \"squared_relu_tanh_clamp_scale\": 16.0,\n"
+        "  \"hybrid_layer_pattern\": \"M-M*EME\",\n"
+        "  \"residual\": {\"wide_residual\": {\"num_residuals\": 3, \"retention\": {\"max_forget\": 0.1}}},\n"
+        "  \"moe\": {\"num_experts\": %d, \"num_experts_per_tok\": %d, \"num_shared_experts\": 1,\n"
+        "            \"expert_hidden_dim\": %d, \"expert_latent_dim\": %d, \"routed_scale\": 3.16,\n"
+        "            \"renorm_strategy\": \"NORMALIZED_SIGMOID\", \"router_bias_space\": \"score\", \"shortcut_moe_pos1\": true},\n"
+        "  \"gdp\": {\"n_qk_heads\": %d, \"n_v_heads\": %d, \"qk_head_dim\": %d, \"v_head_dim\": %d,\n"
+        "            \"conv_kernel_size\": %d, \"num_householder\": 3, \"decay\": {\"lower_bound\": null}},\n"
+        "  \"dsa\": {\"n_heads\": %d, \"head_dim\": %d, \"topk\": 64, \"norm_eps\": 1e-6, \"rope_head_dim\": 0},\n"
+        "  \"mtp\": {\"n_layers\": 1, \"depth\": 3, \"is_moe\": true, \"shortcut_moe\": true}\n"
+        "}\n",
+        D, FF, V, H_mqa, HKV, HD, E, E_USED, E_FF, LAT, GDP_H, GDP_H, GDP_QK, GDP_V, GDP_K, IDX_H, IDX_D);
+    fclose(pf);
+
+    st_bld b = { 0 };
+    sb_add_bf16(&b, "tok_embeddings.weight", 2, V, D, 100, 0.4f);
+    sb_add_bf16(&b, "output.weight", 2, V, D, 101, 0.4f);
+    sb_add_bf16(&b, "norm.weight", 1, D, 1, 102, 1.0f);
+    sb_add_bf16(&b, "wide_residual_readout.read_logit", 1, 3, 1, 103, 0.5f);
+
+    const int gdp_subs[3] = { 0, 2, 5 };
+    for (int gi = 0; gi < 3; gi++) {
+        int sub = gdp_subs[gi];
+        char nm[160];
+        uint32_t sd = 200u + (uint32_t)sub * 30u;
+        snprintf(nm, sizeof nm, "layers.%d.attention_norm.weight", sub); sb_add_bf16(&b, nm, 1, D, 1, sd+1, 1.0f);
+        snprintf(nm, sizeof nm, "layers.%d.attention_connection.reader.read_logit", sub); sb_add_bf16(&b, nm, 1, 3, 1, sd+2, 0.7f);
+        snprintf(nm, sizeof nm, "layers.%d.attention_connection.writer.write_logit", sub); sb_add_bf16(&b, nm, 1, 3, 1, sd+3, 0.7f);
+        snprintf(nm, sizeof nm, "layers.%d.attention_connection.writer.discount.retention_logit", sub); sb_add_bf16(&b, nm, 1, 3, 1, sd+4, 0.7f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.wq.weight", sub); sb_add_bf16(&b, nm, 2, GDP_H*GDP_QK, D, sd+5, 0.3f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.wk.weight", sub); sb_add_bf16(&b, nm, 2, GDP_H*GDP_QK*3, D, sd+6, 0.3f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.wv.weight", sub); sb_add_bf16(&b, nm, 2, GDP_H*GDP_V*3, D, sd+7, 0.3f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.wo_gate.weight", sub); sb_add_bf16(&b, nm, 2, GDP_H*GDP_V, D, sd+8, 0.3f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.wo.weight", sub); sb_add_bf16(&b, nm, 2, D, GDP_H*GDP_V, sd+9, 0.3f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.q_conv1d.weight", sub); sb_add_bf16(&b, nm, 2, GDP_H*GDP_QK, GDP_K, sd+10, 0.3f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.k_conv1d.weight", sub); sb_add_bf16(&b, nm, 2, GDP_H*GDP_QK*3, GDP_K, sd+11, 0.3f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.v_conv1d.weight", sub); sb_add_bf16(&b, nm, 2, GDP_H*GDP_V*3, GDP_K, sd+12, 0.3f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.w_decay.weight", sub); sb_add_bf16(&b, nm, 2, GDP_H, D, sd+13, 0.3f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.w_beta.weight", sub); sb_add_bf16(&b, nm, 2, GDP_H*3, D, sd+14, 0.3f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.decay.A_log", sub); sb_add_bf16(&b, nm, 1, GDP_H, 1, sd+15, 0.5f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.decay.dt_bias", sub); sb_add_bf16(&b, nm, 1, GDP_H, 1, sd+16, 0.2f);
+        snprintf(nm, sizeof nm, "layers.%d.attention.o_norm.weight", sub); sb_add_bf16(&b, nm, 1, GDP_H*GDP_V, 1, sd+17, 1.0f);
+    }
+
+    sb_add_bf16(&b, "layers.1.ffn_norm.weight", 1, D, 1, 501, 1.0f);
+    sb_add_bf16(&b, "layers.1.ffn_connection.reader.read_logit", 1, 3, 1, 502, 0.5f);
+    sb_add_bf16(&b, "layers.1.ffn_connection.writer.write_logit", 1, 3, 1, 503, 0.5f);
+    sb_add_bf16(&b, "layers.1.ffn_connection.writer.discount.retention_logit", 1, 3, 1, 504, 0.5f);
+    sb_add_bf16(&b, "layers.1.ffn.ffn.w1.weight", 2, FF, D, 505, 0.45f);
+    sb_add_bf16(&b, "layers.1.ffn.ffn.w2.weight", 2, D, FF, 506, 0.45f);
+
+    const char *mqa_pfxs[2] = { "layers.3", "mtp_layers.0" };
+    for (int mi = 0; mi < 2; mi++) {
+        const char *pfx = mqa_pfxs[mi];
+        char nm[192];
+        uint32_t sd = 700u + (uint32_t)mi * 50u;
+        snprintf(nm, sizeof nm, "%s.attention_norm.weight", pfx); sb_add_bf16(&b, nm, 1, D, 1, sd+1, 1.0f);
+        if (mi == 0) {
+            snprintf(nm, sizeof nm, "%s.attention_connection.reader.read_logit", pfx); sb_add_bf16(&b, nm, 1, 3, 1, sd+2, 0.5f);
+            snprintf(nm, sizeof nm, "%s.attention_connection.writer.write_logit", pfx); sb_add_bf16(&b, nm, 1, 3, 1, sd+3, 0.5f);
+            snprintf(nm, sizeof nm, "%s.attention_connection.writer.discount.retention_logit", pfx); sb_add_bf16(&b, nm, 1, 3, 1, sd+4, 0.5f);
+        }
+        snprintf(nm, sizeof nm, "%s.attention.wq.weight", pfx); sb_add_bf16(&b, nm, 2, H_mqa*HD, D, sd+5, 0.35f);
+        snprintf(nm, sizeof nm, "%s.attention.wk.weight", pfx); sb_add_bf16(&b, nm, 2, HKV*HD, D, sd+6, 0.35f);
+        snprintf(nm, sizeof nm, "%s.attention.wv.weight", pfx); sb_add_bf16(&b, nm, 2, HKV*HD, D, sd+7, 0.35f);
+        snprintf(nm, sizeof nm, "%s.attention.wo.weight", pfx); sb_add_bf16(&b, nm, 2, D, H_mqa*HD, sd+8, 0.35f);
+        snprintf(nm, sizeof nm, "%s.attention.indexer.q_input_norm.weight", pfx); sb_add_bf16(&b, nm, 1, D, 1, sd+9, 1.0f);
+        snprintf(nm, sizeof nm, "%s.attention.indexer.q_input_norm.bias", pfx); sb_add_bf16(&b, nm, 1, D, 1, sd+10, 0.1f);
+        snprintf(nm, sizeof nm, "%s.attention.indexer.k_norm.weight", pfx); sb_add_bf16(&b, nm, 1, IDX_D, 1, sd+11, 1.0f);
+        snprintf(nm, sizeof nm, "%s.attention.indexer.k_norm.bias", pfx); sb_add_bf16(&b, nm, 1, IDX_D, 1, sd+12, 0.1f);
+        snprintf(nm, sizeof nm, "%s.attention.indexer.wq_b.weight", pfx); sb_add_bf16(&b, nm, 2, IDX_H*IDX_D, D, sd+13, 0.3f);
+        snprintf(nm, sizeof nm, "%s.attention.indexer.wk.weight", pfx); sb_add_bf16(&b, nm, 2, IDX_D, D, sd+14, 0.3f);
+        snprintf(nm, sizeof nm, "%s.attention.indexer.weights_proj.weight", pfx); sb_add_bf16(&b, nm, 2, IDX_H, D, sd+15, 0.3f);
+    }
+
+    const char *moe_pfxs[3] = { "layers.3", "layers.5", "mtp_layers.0" };
+    for (int mi = 0; mi < 3; mi++) {
+        const char *pfx = moe_pfxs[mi];
+        char nm[192];
+        uint32_t sd = 900u + (uint32_t)mi * 100u;
+        snprintf(nm, sizeof nm, "%s.ffn_norm.weight", pfx); sb_add_bf16(&b, nm, 1, D, 1, sd+1, 1.0f);
+        if (mi < 2) {
+            snprintf(nm, sizeof nm, "%s.ffn_connection.reader.read_logit", pfx); sb_add_bf16(&b, nm, 1, 3, 1, sd+2, 0.5f);
+            snprintf(nm, sizeof nm, "%s.ffn_connection.writer.write_logit", pfx); sb_add_bf16(&b, nm, 1, 3, 1, sd+3, 0.5f);
+            snprintf(nm, sizeof nm, "%s.ffn_connection.writer.discount.retention_logit", pfx); sb_add_bf16(&b, nm, 1, 3, 1, sd+4, 0.5f);
+            snprintf(nm, sizeof nm, "%s.shortcut_moe_reader.read_logit", pfx); sb_add_bf16(&b, nm, 1, 3, 1, sd+5, 0.5f);
+        }
+        snprintf(nm, sizeof nm, "%s.shortcut_moe_pre_norm.weight", pfx); sb_add_bf16(&b, nm, 1, D, 1, sd+6, 1.0f);
+        snprintf(nm, sizeof nm, "%s.gate.weight", pfx); sb_add_bf16(&b, nm, 2, E, D, sd+7, 0.4f);
+
+        float rbias[16];
+        for (int e = 0; e < E; e++) rbias[e] = (float)(e * 0.15f) - 1.0f;
+        snprintf(nm, sizeof nm, "%s.router_biases", pfx);
+        sb_add(&b, nm, "F32", 1, E, 1, rbias, sizeof(rbias));
+
+        snprintf(nm, sizeof nm, "%s.routed_expert_down_proj.weight", pfx); sb_add_bf16(&b, nm, 2, LAT, D, sd+8, 0.35f);
+        snprintf(nm, sizeof nm, "%s.routed_expert_norm.weight", pfx); sb_add_bf16(&b, nm, 1, LAT, 1, sd+9, 1.0f);
+        snprintf(nm, sizeof nm, "%s.routed_expert_up_proj.weight", pfx); sb_add_bf16(&b, nm, 2, D, LAT, sd+10, 0.35f);
+        snprintf(nm, sizeof nm, "%s.shared_experts.w1.weight", pfx); sb_add_bf16(&b, nm, 2, E_FF, D, sd+11, 0.35f);
+        snprintf(nm, sizeof nm, "%s.shared_experts.w2.weight", pfx); sb_add_bf16(&b, nm, 2, D, E_FF, sd+12, 0.35f);
+        for (int e = 0; e < E; e++) {
+            snprintf(nm, sizeof nm, "%s.experts.%d.w1", pfx, e);
+            sb_add_mxfp4(&b, nm, E_FF, LAT, e + mi * 17, 1);
+            snprintf(nm, sizeof nm, "%s.experts.%d.w2", pfx, e);
+            sb_add_mxfp4(&b, nm, LAT, E_FF, e + mi * 17, 2);
+        }
+    }
+    sb_add_bf16(&b, "mtp_linear.weight", 2, D, 2 * D, 1300, 0.35f);
+    sb_add_bf16(&b, "mtp_norm_e.weight", 1, D, 1, 1301, 1.0f);
+    sb_add_bf16(&b, "mtp_norm_h.weight", 1, D, 1, 1302, 1.0f);
+    sb_add_bf16(&b, "mtp_norm.weight", 1, D, 1, 1303, 1.0f);
+
+    sb_write(&b, st_path);
+    sb_free(&b);
+
+    nemochonk_derive_opts dopts = {
+        .src_path = dir,
+        .out_path = out_path,
+        .dense_quant = T_Q8_0,
+        .gate_quant = T_BF16,
+        .hot_experts = 6,
+        .n_threads = 4,
+        .no_mtp = false,
+    };
+    assert(nemochonk_derive_ingest(&dopts) == 0);
+
+    const int n_toks = 12;
+    const int32_t toks[12] = { 1, 41, 52, 63, 74, 85, 96, 107, 118, 45, 58, 79 };
+    const size_t total_f = (size_t)n_toks * (size_t)V;
+
+    // Warm up driver once before recording baseline gpu_live_buffers()
+    {
+        gpu_nc *warm = gpu_nc_open();
+        if (warm) gpu_nc_close(warm);
+    }
+    long bufs_before = gpu_live_buffers();
+
+    float *lg_base = calloc(total_f, sizeof(float));
+    float *lg_arm  = calloc(total_f, sizeof(float));
+    assert(lg_base && lg_arm);
+
+    // Reference arm: default hot=6, W=1 solo decode steps
+    run_model_arm(out_path, 6, false, true, toks, n_toks, lg_base, V);
+    for (size_t i = 0; i < total_f; i++) assert(isfinite(lg_base[i]));
+
+    // Arm 2: default hot=6, T=12 batched keep-forward -> MUST be 0-ULP bit-identical to W=1 solo!
+    run_model_arm(out_path, 6, false, false, toks, n_toks, lg_arm, V);
+    assert(memcmp(lg_base, lg_arm, sizeof(float) * total_f) == 0);
+
+    // Arms 3..6: --hot-experts {0, 3, 12, 16} -> MUST all be 0-ULP bit-identical!
+    const int hot_splits[4] = { 0, 3, 12, 16 };
+    for (int s = 0; s < 4; s++) {
+        run_model_arm(out_path, hot_splits[s], false, (s & 1) != 0, toks, n_toks, lg_arm, V);
+        if (memcmp(lg_base, lg_arm, sizeof(float) * total_f) != 0) {
+            for (size_t i = 0; i < total_f; i++) {
+                if (memcmp(&lg_base[i], &lg_arm[i], 4) != 0) {
+                    fprintf(stderr, "FAIL: hot=%d split differed at idx %zu: base=%g arm=%g\n",
+                            hot_splits[s], i, lg_base[i], lg_arm[i]);
+                    break;
+                }
+            }
+            assert(memcmp(lg_base, lg_arm, sizeof(float) * total_f) == 0);
+        }
+    }
+
+    // Arm 7: --gpu off (100% CPU multi-threaded execution) -> ALSO 0-ULP bit-identical!
+    run_model_arm(out_path, 0, true, false, toks, n_toks, lg_arm, V);
+    assert(memcmp(lg_base, lg_arm, sizeof(float) * total_f) == 0);
+
+    long bufs_after = gpu_live_buffers();
+    assert(bufs_before == bufs_after);
+
+    printf("ok: end-to-end synthetic NemoChonk forward 0-ULP invariant across W=1, T=12 batch, "
+           "hot={0,3,6,12,16}, and --gpu off (live_buffers %ld -> %ld)\n",
+           bufs_before, bufs_after);
+
+    free(lg_base);
+    free(lg_arm);
+
+    char rm_path[600];
+    snprintf(rm_path, sizeof rm_path, "%s.derive.json", out_path); unlink(rm_path);
+    snprintf(rm_path, sizeof rm_path, "%s.README.md", out_path); unlink(rm_path);
+    unlink(out_path);
+    unlink(st_path);
+    unlink(params_path);
+    rmdir(dir);
+}
+
+int main(void) {
+    test_stdout_by_line();
+    f16_init();
+
+    test_mxfp4_canonical_zero_ulp();
+    test_gdp_recurrence_and_wy();
+    test_end_to_end_hot_warm_invariance();
+
+    printf("test-nemochonk-m3: ALL PASSED\n");
+    return 0;
+}

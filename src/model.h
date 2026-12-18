@@ -325,6 +325,7 @@ typedef struct {
     // when set, the forward, the logits rows and the recurrent seam answer from it and none of the llama-style
     // layer state below is allocated
     void     *ink2;
+    void     *nemochonk;
     // R6.68.29: a plan made for --info fit (model_plan): its binders keep the
     // first refusal here (bind_err) and print no informational line; a load
     // clears it before its own plan

@@ -1,0 +1,2350 @@
+// NemoChonk-Nano-95B-A7B-Preview ("nemochonk") inference engine and model_t seam.
+//
+// Compiled with INKLING2_CFLAGS (-fno-fast-math -ffp-contract=off
+// -DRUNNER_PMATH_STRICT_BODIES) so portable transcendental functions (p_expf,
+// p_tanhf) and 8-lane IEEE-754 reductions match sm_120 CUDA device kernels
+// bit-for-bit across every --hot-experts VRAM/DDR5 split.
+
+#include "nemochonk_model.h"
+
+#include "arch.h"
+#include "compat.h"
+#include "fp16.h"
+#include "gpu.h"
+#include "pmath.h"
+#include "quants.h"
+#include "tpool.h"
+
+#include <inttypes.h>
+#include <limits.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+static inline unsigned nc_mxcsr_strict_enter(void) {
+    unsigned csr = _mm_getcsr();
+    _mm_setcsr(csr & ~0x8040u);
+    return csr;
+}
+static inline void nc_mxcsr_strict_leave(unsigned csr) { _mm_setcsr(csr); }
+#else
+static inline unsigned nc_mxcsr_strict_enter(void) { return 0; }
+static inline void nc_mxcsr_strict_leave(unsigned csr) { (void)csr; }
+#endif
+
+// -----------------------------------------------------------------------------
+// Strict IEEE-754 scalar math helpers (identical to src/nemochonk_cuda.cu)
+// -----------------------------------------------------------------------------
+static inline float nc_e8m0_half_f32(uint8_t e) {
+    union { uint32_t u; float f; } v;
+    if (e == 0u)        v.u = 0x00200000u; // 2^-128
+    else if (e == 1u)   v.u = 0x00400000u; // 2^-127
+    else if (e == 255u) v.u = 0x7F800000u; // +inf (matches quants.c g_e8m0_half[255])
+    else                v.u = ((uint32_t)(e - 1u)) << 23;
+    return v.f;
+}
+
+static inline float nc_f16_bits_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t exp_b = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    union { uint32_t u; float f; } v;
+    if (exp_b == 0) {
+        if (mant == 0) { v.u = sign; return v.f; }
+        while ((mant & 0x0400u) == 0) { mant <<= 1; exp_b--; }
+        exp_b++;
+        mant &= ~0x0400u;
+        v.u = sign | ((exp_b + (127u - 15u)) << 23) | (mant << 13);
+        return v.f;
+    }
+    if (exp_b == 31u) {
+        v.u = mant ? (sign | 0x7FC00000u | (mant << 13)) : (sign | 0x7F800000u);
+        return v.f;
+    }
+    v.u = sign | ((exp_b + (127u - 15u)) << 23) | (mant << 13);
+    return v.f;
+}
+
+static inline float nc_silu_val(float x) {
+    return x / (1.0f + p_expf(-x));
+}
+
+static inline float nc_sigmoid_val(float x) {
+    return 1.0f / (1.0f + p_expf(-x));
+}
+
+static inline float nc_softplus_val(float x) {
+    if (x > 20.0f) return x;
+    double e = pm_exp_d((double)x);
+    double y = 1.0 + e;
+    union { double d; uint64_t u; } vb = { .d = y };
+    int k = (int)((vb.u >> 52) & 0x7FFu) - 1023;
+    vb.u = (vb.u & 0x000FFFFFFFFFFFFFULL) | 0x3FF0000000000000ULL;
+    double m = vb.d;
+    if (m > 1.4142135623730951) { m *= 0.5; k++; }
+    double f = (m - 1.0) / (m + 1.0);
+    double f2 = f * f;
+    double p = 2.0 / 15.0;
+    p = p * f2 + 2.0 / 13.0;
+    p = p * f2 + 2.0 / 11.0;
+    p = p * f2 + 2.0 / 9.0;
+    p = p * f2 + 2.0 / 7.0;
+    p = p * f2 + 2.0 / 5.0;
+    p = p * f2 + 2.0 / 3.0;
+    p = p * f2 + 2.0;
+    const double ln2 = 6.93147180559945309417e-01;
+    return (float)((double)k * ln2 + f * p);
+}
+
+static inline float nc_clamped_relu2_scalar(float x) {
+    if (!(x > 0.0f)) return 0.0f;
+    float t = p_tanhf(x * 0.0625f);
+    float c = 16.0f * t;
+    return c > 0.0f ? (c * c) : 0.0f;
+}
+
+static inline int8_t nc_round_i8_host(float v) {
+    float a = fabsf(v);
+    int iv = (int)(a + 0.5f);
+    if ((float)iv - a > 0.5f) iv--;
+    if (iv > 127) iv = 127;
+    return (int8_t)(v < 0.0f ? -iv : iv);
+}
+
+void nc_quantize_q8_cpu(const float *x, nc_q8_block *out, int n_cols, int n_rows) {
+    int n_blocks = n_cols >> 5;
+    int total = n_rows * n_blocks;
+    for (int idx = 0; idx < total; idx++) {
+        const float *xp = x + (size_t)idx * 32u;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; j++) {
+            float av = fabsf(xp[j]);
+            if (av > amax) amax = av;
+        }
+        float d = amax / 127.0f;
+        float id = d != 0.0f ? (1.0f / d) : 0.0f;
+        int32_t sq = 0;
+        for (int j = 0; j < 32; j++) {
+            int8_t q = nc_round_i8_host(xp[j] * id);
+            out[idx].qs[j] = q;
+            sq += (int32_t)q;
+        }
+        out[idx].d = d;
+        out[idx].sum_q = sq;
+    }
+}
+
+// Exact 8-lane reduction matching CUDA __shfl_down_sync(..., 4, 8), (..., 2, 8), (..., 1, 8)
+static inline float nc_reduce8_f32(const float acc[8]) {
+    float s0 = acc[0] + acc[4];
+    float s1 = acc[1] + acc[5];
+    float s2 = acc[2] + acc[6];
+    float s3 = acc[3] + acc[7];
+    float t0 = s0 + s2;
+    float t1 = s1 + s3;
+    return t0 + t1;
+}
+
+// -----------------------------------------------------------------------------
+// Native MXFP4 x Canonical-Q8 Dot-Product Kernels:
+// 1. Portable C reference
+// 2. AVX-512 VNNI (vpshufb + vpdpbusd) and AVX2 (vpshufb + vpmaddubsw)
+// Guaranteed 0-ULP bit-identical to each other and to sm_120 CUDA.
+// -----------------------------------------------------------------------------
+static const uint8_t g_nc_e2m1_u8[16] = {
+    12, 13, 14, 15, 16, 18, 20, 24,
+    12, 11, 10,  9,  8,  6,  4,  0
+};
+
+static void nc_mxfp4_matvec_q8_ref(const uint8_t *W, const nc_q8_block *xq,
+                                   float *y, int n_in, int n_out, bool apply_act) {
+    int n_blocks = n_in >> 5;
+    size_t row_bytes = (size_t)n_blocks * 17u;
+    for (int row_i = 0; row_i < n_out; row_i++) {
+        const uint8_t *wrow = W + (size_t)row_i * row_bytes;
+        float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        for (int b = 0; b < n_blocks; b++) {
+            const uint8_t *wb = wrow + (size_t)b * 17u;
+            const uint8_t *qs = wb + 1;
+            const nc_q8_block *xb = &xq[b];
+            int32_t ib = 0;
+            for (int j = 0; j < 16; j++) {
+                uint8_t byte = qs[j];
+                ib += (int32_t)g_nc_e2m1_u8[byte & 0xFu] * (int32_t)xb->qs[j];
+                ib += (int32_t)g_nc_e2m1_u8[byte >> 4]   * (int32_t)xb->qs[j + 16];
+            }
+            ib -= 12 * xb->sum_q;
+            float sc = nc_e8m0_half_f32(wb[0]) * xb->d;
+            int l = b & 7;
+            acc[l] = acc[l] + ((float)ib * sc);
+        }
+        float val = nc_reduce8_f32(acc);
+        y[row_i] = apply_act ? nc_clamped_relu2_scalar(val) : val;
+    }
+}
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+static inline __m128i nc_hsum4x4_epi32(__m512i p16) {
+    __m128i sa = _mm512_castsi512_si128(p16);
+    __m128i sb = _mm512_extracti32x4_epi32(p16, 1);
+    __m128i sc = _mm512_extracti32x4_epi32(p16, 2);
+    __m128i sd = _mm512_extracti32x4_epi32(p16, 3);
+    __m128i ab = _mm_hadd_epi32(sa, sb);
+    __m128i cd = _mm_hadd_epi32(sc, sd);
+    return _mm_hadd_epi32(ab, cd);
+}
+
+static void nc_mxfp4_matvec_q8_simd(const uint8_t *W, const nc_q8_block *xq,
+                                    float *y, int n_in, int n_out, bool apply_act) {
+    unsigned csr = nc_mxcsr_strict_enter();
+    const int n_blocks = n_in >> 5;
+    const size_t row_bytes = (size_t)n_blocks * 17u;
+    const __m128i tbl128 = _mm_loadu_si128((const __m128i *)g_nc_e2m1_u8);
+    const __m512i tbl512 = _mm512_broadcast_i32x4(tbl128);
+    const __m512i m0f512 = _mm512_set1_epi8(0x0F);
+
+    int row_i = 0;
+    // Process 4 rows simultaneously when n_blocks >= 8, reusing preloaded xq ZMM vectors
+    for (; n_blocks >= 8 && row_i + 4 <= n_out; row_i += 4) {
+        const uint8_t *wr0 = W + (size_t)(row_i + 0) * row_bytes;
+        const uint8_t *wr1 = W + (size_t)(row_i + 1) * row_bytes;
+        const uint8_t *wr2 = W + (size_t)(row_i + 2) * row_bytes;
+        const uint8_t *wr3 = W + (size_t)(row_i + 3) * row_bytes;
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        __m256 acc2 = _mm256_setzero_ps();
+        __m256 acc3 = _mm256_setzero_ps();
+
+        int b = 0;
+        for (; b + 8 <= n_blocks; b += 8) {
+            __m128i xl_a0 = _mm_loadu_si128((const __m128i *)xq[b + 0].qs);
+            __m128i xl_a1 = _mm_loadu_si128((const __m128i *)xq[b + 1].qs);
+            __m128i xl_a2 = _mm_loadu_si128((const __m128i *)xq[b + 2].qs);
+            __m128i xl_a3 = _mm_loadu_si128((const __m128i *)xq[b + 3].qs);
+            __m512i xlo_a = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(xl_a0), xl_a1, 1), xl_a2, 2), xl_a3, 3);
+
+            __m128i xh_a0 = _mm_loadu_si128((const __m128i *)(xq[b + 0].qs + 16));
+            __m128i xh_a1 = _mm_loadu_si128((const __m128i *)(xq[b + 1].qs + 16));
+            __m128i xh_a2 = _mm_loadu_si128((const __m128i *)(xq[b + 2].qs + 16));
+            __m128i xh_a3 = _mm_loadu_si128((const __m128i *)(xq[b + 3].qs + 16));
+            __m512i xhi_a = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(xh_a0), xh_a1, 1), xh_a2, 2), xh_a3, 3);
+
+            __m128i xl_b0 = _mm_loadu_si128((const __m128i *)xq[b + 4].qs);
+            __m128i xl_b1 = _mm_loadu_si128((const __m128i *)xq[b + 5].qs);
+            __m128i xl_b2 = _mm_loadu_si128((const __m128i *)xq[b + 6].qs);
+            __m128i xl_b3 = _mm_loadu_si128((const __m128i *)xq[b + 7].qs);
+            __m512i xlo_b = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(xl_b0), xl_b1, 1), xl_b2, 2), xl_b3, 3);
+
+            __m128i xh_b0 = _mm_loadu_si128((const __m128i *)(xq[b + 4].qs + 16));
+            __m128i xh_b1 = _mm_loadu_si128((const __m128i *)(xq[b + 5].qs + 16));
+            __m128i xh_b2 = _mm_loadu_si128((const __m128i *)(xq[b + 6].qs + 16));
+            __m128i xh_b3 = _mm_loadu_si128((const __m128i *)(xq[b + 7].qs + 16));
+            __m512i xhi_b = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(xh_b0), xh_b1, 1), xh_b2, 2), xh_b3, 3);
+
+            __m128i bias_a = _mm_setr_epi32(12 * xq[b + 0].sum_q, 12 * xq[b + 1].sum_q,
+                                            12 * xq[b + 2].sum_q, 12 * xq[b + 3].sum_q);
+            __m128i bias_b = _mm_setr_epi32(12 * xq[b + 4].sum_q, 12 * xq[b + 5].sum_q,
+                                            12 * xq[b + 6].sum_q, 12 * xq[b + 7].sum_q);
+            __m256 xd8 = _mm256_setr_ps(xq[b + 0].d, xq[b + 1].d, xq[b + 2].d, xq[b + 3].d,
+                                        xq[b + 4].d, xq[b + 5].d, xq[b + 6].d, xq[b + 7].d);
+
+            const uint8_t *wrs[4] = { wr0, wr1, wr2, wr3 };
+            __m256 *accs[4] = { &acc0, &acc1, &acc2, &acc3 };
+            for (int r = 0; r < 4; r++) {
+                const uint8_t *wb = wrs[r] + (size_t)b * 17u;
+                __m128i qa0 = _mm_loadu_si128((const __m128i *)(wb + 0 * 17 + 1));
+                __m128i qa1 = _mm_loadu_si128((const __m128i *)(wb + 1 * 17 + 1));
+                __m128i qa2 = _mm_loadu_si128((const __m128i *)(wb + 2 * 17 + 1));
+                __m128i qa3 = _mm_loadu_si128((const __m128i *)(wb + 3 * 17 + 1));
+                __m512i qa = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(qa0), qa1, 1), qa2, 2), qa3, 3);
+                __m512i pa = _mm512_dpbusd_epi32(_mm512_setzero_si512(),
+                                                 _mm512_shuffle_epi8(tbl512, _mm512_and_si512(qa, m0f512)), xlo_a);
+                pa = _mm512_dpbusd_epi32(pa, _mm512_shuffle_epi8(tbl512, _mm512_and_si512(_mm512_srli_epi16(qa, 4), m0f512)), xhi_a);
+                __m128i ia = _mm_sub_epi32(nc_hsum4x4_epi32(pa), bias_a);
+
+                __m128i qb0 = _mm_loadu_si128((const __m128i *)(wb + 4 * 17 + 1));
+                __m128i qb1 = _mm_loadu_si128((const __m128i *)(wb + 5 * 17 + 1));
+                __m128i qb2 = _mm_loadu_si128((const __m128i *)(wb + 6 * 17 + 1));
+                __m128i qb3 = _mm_loadu_si128((const __m128i *)(wb + 7 * 17 + 1));
+                __m512i qb = _mm512_inserti32x4(_mm512_inserti32x4(_mm512_inserti32x4(_mm512_castsi128_si512(qb0), qb1, 1), qb2, 2), qb3, 3);
+                __m512i pb = _mm512_dpbusd_epi32(_mm512_setzero_si512(),
+                                                 _mm512_shuffle_epi8(tbl512, _mm512_and_si512(qb, m0f512)), xlo_b);
+                pb = _mm512_dpbusd_epi32(pb, _mm512_shuffle_epi8(tbl512, _mm512_and_si512(_mm512_srli_epi16(qb, 4), m0f512)), xhi_b);
+                __m128i ib = _mm_sub_epi32(nc_hsum4x4_epi32(pb), bias_b);
+
+                __m256 f8 = _mm256_cvtepi32_ps(_mm256_set_m128i(ib, ia));
+                __m256 ws8 = _mm256_setr_ps(
+                    nc_e8m0_half_f32(wb[0 * 17]), nc_e8m0_half_f32(wb[1 * 17]),
+                    nc_e8m0_half_f32(wb[2 * 17]), nc_e8m0_half_f32(wb[3 * 17]),
+                    nc_e8m0_half_f32(wb[4 * 17]), nc_e8m0_half_f32(wb[5 * 17]),
+                    nc_e8m0_half_f32(wb[6 * 17]), nc_e8m0_half_f32(wb[7 * 17]));
+                __m256 sc8 = _mm256_mul_ps(ws8, xd8);
+                *accs[r] = _mm256_add_ps(*accs[r], _mm256_mul_ps(f8, sc8));
+            }
+        }
+
+        float lanes[4][8];
+        _mm256_storeu_ps(lanes[0], acc0);
+        _mm256_storeu_ps(lanes[1], acc1);
+        _mm256_storeu_ps(lanes[2], acc2);
+        _mm256_storeu_ps(lanes[3], acc3);
+
+        for (int b_rem = b; b_rem < n_blocks; b_rem++) {
+            const nc_q8_block *xb = &xq[b_rem];
+            const uint8_t *wrs[4] = { wr0, wr1, wr2, wr3 };
+            int l = b_rem & 7;
+            for (int r = 0; r < 4; r++) {
+                const uint8_t *wb = wrs[r] + (size_t)b_rem * 17u;
+                __m128i q = _mm_loadu_si128((const __m128i *)(wb + 1));
+                __m128i m0f = _mm_set1_epi8(0x0F);
+                __m128i p4 = _mm_dpbusd_epi32(_mm_setzero_si128(),
+                                              _mm_shuffle_epi8(tbl128, _mm_and_si128(q, m0f)),
+                                              _mm_loadu_si128((const __m128i *)xb->qs));
+                p4 = _mm_dpbusd_epi32(p4, _mm_shuffle_epi8(tbl128, _mm_and_si128(_mm_srli_epi16(q, 4), m0f)),
+                                      _mm_loadu_si128((const __m128i *)(xb->qs + 16)));
+                p4 = _mm_hadd_epi32(p4, p4);
+                p4 = _mm_hadd_epi32(p4, p4);
+                int32_t ib = _mm_cvtsi128_si32(p4) - 12 * xb->sum_q;
+                float sc = nc_e8m0_half_f32(wb[0]) * xb->d;
+                lanes[r][l] = lanes[r][l] + ((float)ib * sc);
+            }
+        }
+
+        for (int r = 0; r < 4; r++) {
+            float val = nc_reduce8_f32(lanes[r]);
+            y[row_i + r] = apply_act ? nc_clamped_relu2_scalar(val) : val;
+        }
+    }
+
+    if (row_i < n_out) {
+        nc_mxfp4_matvec_q8_ref(W + (size_t)row_i * row_bytes, xq, y + row_i,
+                               n_in, n_out - row_i, apply_act);
+    }
+    nc_mxcsr_strict_leave(csr);
+}
+#elif defined(__AVX2__)
+static void nc_mxfp4_matvec_q8_simd(const uint8_t *W, const nc_q8_block *xq,
+                                    float *y, int n_in, int n_out, bool apply_act) {
+    unsigned csr = nc_mxcsr_strict_enter();
+    const int n_blocks = n_in >> 5;
+    const size_t row_bytes = (size_t)n_blocks * 17u;
+    const __m128i tbl = _mm_loadu_si128((const __m128i *)g_nc_e2m1_u8);
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m128i ones16 = _mm_set1_epi16(1);
+
+    for (int row_i = 0; row_i < n_out; row_i++) {
+        const uint8_t *wrow = W + (size_t)row_i * row_bytes;
+        float lanes[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        for (int b = 0; b < n_blocks; b++) {
+            const uint8_t *wb = wrow + (size_t)b * 17u;
+            const nc_q8_block *xb = &xq[b];
+            __m128i q    = _mm_loadu_si128((const __m128i *)(wb + 1));
+            __m128i u_lo = _mm_shuffle_epi8(tbl, _mm_and_si128(q, m0f));
+            __m128i u_hi = _mm_shuffle_epi8(tbl, _mm_and_si128(_mm_srli_epi16(q, 4), m0f));
+            __m128i x_lo = _mm_loadu_si128((const __m128i *)(xb->qs));
+            __m128i x_hi = _mm_loadu_si128((const __m128i *)(xb->qs + 16));
+            __m128i p16_lo = _mm_maddubs_epi16(u_lo, x_lo);
+            __m128i p16_hi = _mm_maddubs_epi16(u_hi, x_hi);
+            // Max element of p16_lo + p16_hi is 4 * 24 * 127 = 12,192 < 32,767 (exact in int16!)
+            __m128i p32 = _mm_madd_epi16(_mm_add_epi16(p16_lo, p16_hi), ones16);
+            p32 = _mm_hadd_epi32(p32, p32);
+            p32 = _mm_hadd_epi32(p32, p32);
+            int32_t ib = _mm_cvtsi128_si32(p32) - 12 * xb->sum_q;
+            float sc = nc_e8m0_half_f32(wb[0]) * xb->d;
+            int l = b & 7;
+            lanes[l] = lanes[l] + ((float)ib * sc);
+        }
+        float val = nc_reduce8_f32(lanes);
+        y[row_i] = apply_act ? nc_clamped_relu2_scalar(val) : val;
+    }
+    nc_mxcsr_strict_leave(csr);
+}
+#else
+static void nc_mxfp4_matvec_q8_simd(const uint8_t *W, const nc_q8_block *xq,
+                                    float *y, int n_in, int n_out, bool apply_act) {
+    nc_mxfp4_matvec_q8_ref(W, xq, y, n_in, n_out, apply_act);
+}
+#endif
+
+void nc_mxfp4_expert_ref_cpu(const void *w1_mxfp4, const void *w2_mxfp4,
+                             const nc_q8_block *zq, float *out_lat,
+                             int moe_latent, int n_ff_exp) {
+    float *h = malloc(sizeof(float) * (size_t)n_ff_exp);
+    nc_q8_block *hq = malloc(sizeof(nc_q8_block) * (size_t)(n_ff_exp >> 5));
+    if (!h || !hq) { free(h); free(hq); return; }
+    nc_mxfp4_matvec_q8_ref((const uint8_t *)w1_mxfp4, zq, h, moe_latent, n_ff_exp, true);
+    nc_quantize_q8_cpu(h, hq, n_ff_exp, 1);
+    nc_mxfp4_matvec_q8_ref((const uint8_t *)w2_mxfp4, hq, out_lat, n_ff_exp, moe_latent, false);
+    free(hq);
+    free(h);
+}
+
+void nc_mxfp4_expert_simd_cpu(const void *w1_mxfp4, const void *w2_mxfp4,
+                              const nc_q8_block *zq, float *out_lat,
+                              int moe_latent, int n_ff_exp) {
+    float *h = malloc(sizeof(float) * (size_t)n_ff_exp);
+    nc_q8_block *hq = malloc(sizeof(nc_q8_block) * (size_t)(n_ff_exp >> 5));
+    if (!h || !hq) { free(h); free(hq); return; }
+    nc_mxfp4_matvec_q8_simd((const uint8_t *)w1_mxfp4, zq, h, moe_latent, n_ff_exp, true);
+    nc_quantize_q8_cpu(h, hq, n_ff_exp, 1);
+    nc_mxfp4_matvec_q8_simd((const uint8_t *)w2_mxfp4, hq, out_lat, n_ff_exp, moe_latent, false);
+    free(hq);
+    free(h);
+}
+
+// -----------------------------------------------------------------------------
+// Depth-3 Gated DeltaProduct (GDP) C Reference & Chunkwise WY Prefill
+// -----------------------------------------------------------------------------
+void nc_gdp_step_ref_cpu(const float *q, const float *k, const float *v,
+                         const float *decay, const float *beta,
+                         const float *gate_raw, const uint16_t *ssm_norm_bf16,
+                         float *S_state, float *gdp_out, float rms_eps,
+                         int H, int K_qk, int V_dim, int T, bool reset_state) {
+    if (reset_state) {
+        memset(S_state, 0, sizeof(float) * (size_t)H * (size_t)V_dim * (size_t)K_qk);
+    }
+    int ck = K_qk >> 5;
+    for (int h = 0; h < H; h++) {
+        float *Sh = S_state + (size_t)h * (size_t)V_dim * (size_t)K_qk;
+        for (int t = 0; t < T; t++) {
+            float dec = decay[(size_t)t * (size_t)H + (size_t)h];
+            for (int i = 0; i < V_dim * K_qk; i++) Sh[i] = Sh[i] * dec;
+
+            for (int u = 0; u < 3; u++) {
+                const float *ku = k + (((size_t)t * 3u + (size_t)u) * (size_t)H + (size_t)h) * (size_t)K_qk;
+                const float *vu = v + (((size_t)t * 3u + (size_t)u) * (size_t)H + (size_t)h) * (size_t)V_dim;
+                float bet = beta[((size_t)t * 3u + (size_t)u) * (size_t)H + (size_t)h];
+                for (int uv = 0; uv < V_dim; uv++) {
+                    float *srow = Sh + (size_t)uv * (size_t)K_qk;
+                    // Match 32-lane warp reduction tree used by sm_120 kernel
+                    float lane_sum[32];
+                    for (int l = 0; l < 32; l++) {
+                        float ps = 0.0f;
+                        for (int c = 0; c < ck; c++) ps = ps + (srow[c * 32 + l] * ku[c * 32 + l]);
+                        lane_sum[l] = ps;
+                    }
+                    for (int off = 16; off > 0; off >>= 1)
+                        for (int l = 0; l < off; l++)
+                            lane_sum[l] = lane_sum[l] + lane_sum[l + off];
+                    float proj = lane_sum[0];
+                    float err = (vu[uv] - proj) * bet;
+                    for (int col = 0; col < K_qk; col++)
+                        srow[col] = srow[col] + (err * ku[col]);
+                }
+            }
+
+            const float *qh = q + ((size_t)t * (size_t)H + (size_t)h) * (size_t)K_qk;
+            const float *gh = gate_raw + ((size_t)t * (size_t)H + (size_t)h) * (size_t)V_dim;
+            float oz[64];
+            double ss = 0.0;
+            for (int uv = 0; uv < V_dim; uv++) {
+                const float *srow = Sh + (size_t)uv * (size_t)K_qk;
+                float lane_sum[32];
+                for (int l = 0; l < 32; l++) {
+                    float ps = 0.0f;
+                    for (int c = 0; c < ck; c++) ps = ps + (srow[c * 32 + l] * qh[c * 32 + l]);
+                    lane_sum[l] = ps;
+                }
+                for (int off = 16; off > 0; off >>= 1)
+                    for (int l = 0; l < off; l++)
+                        lane_sum[l] = lane_sum[l] + lane_sum[l + off];
+                float val = lane_sum[0] * nc_silu_val(gh[uv]);
+                oz[uv] = val;
+                ss += (double)val * (double)val;
+            }
+            float inv_rms = 1.0f / sqrtf((float)(ss / (double)V_dim) + rms_eps);
+            float *odst = gdp_out + ((size_t)t * (size_t)H + (size_t)h) * (size_t)V_dim;
+            const uint16_t *nw = ssm_norm_bf16 + h * V_dim;
+            for (int uv = 0; uv < V_dim; uv++) {
+                odst[uv] = (oz[uv] * inv_rms) * bf16_to_f32(nw[uv]);
+            }
+        }
+    }
+}
+
+// Chunkwise WY prefill representation for Depth-3 Gated DeltaProduct:
+// Expands each token t into 3 virtual substeps (3t + u, u=0..2) with step decay
+// gamma_{3t} = decay_t and gamma_{3t+1} = gamma_{3t+2} = 1, solves the chunk
+// unit-lower-triangular WY system (I + L) U = diag(beta)(V - diag(Pi) K S_init^T),
+// reads out o_t at m = 3t + 2, and updates S_next in one chunk matrix product.
+void nc_gdp_chunkwise_wy_cpu(const float *q, const float *k, const float *v,
+                             const float *decay, const float *beta,
+                             const float *gate_raw, const uint16_t *ssm_norm_bf16,
+                             float *S_state, float *gdp_out, float rms_eps,
+                             int H, int K_qk, int V_dim, int T,
+                             int chunk_substeps, bool reset_state) {
+    if (reset_state) {
+        memset(S_state, 0, sizeof(float) * (size_t)H * (size_t)V_dim * (size_t)K_qk);
+    }
+    if (chunk_substeps < 3) chunk_substeps = 12;
+    chunk_substeps = (chunk_substeps / 3) * 3; // align to whole 3-Householder tokens
+    if (chunk_substeps > 96) chunk_substeps = 96;
+
+    const int tok_per_chunk = chunk_substeps / 3;
+    float gam[96], bet_c[96];
+    const float *kc[96], *vc[96];
+    float L[96][96];
+    float U[96][64];
+
+    for (int h = 0; h < H; h++) {
+        float *Sh = S_state + (size_t)h * (size_t)V_dim * (size_t)K_qk;
+        for (int t0 = 0; t0 < T; t0 += tok_per_chunk) {
+            int nt = (T - t0) < tok_per_chunk ? (T - t0) : tok_per_chunk;
+            int M = nt * 3;
+            for (int ti = 0; ti < nt; ti++) {
+                int t = t0 + ti;
+                gam[3 * ti + 0] = decay[(size_t)t * (size_t)H + (size_t)h];
+                gam[3 * ti + 1] = 1.0f;
+                gam[3 * ti + 2] = 1.0f;
+                for (int u = 0; u < 3; u++) {
+                    kc[3 * ti + u] = k + (((size_t)t * 3u + (size_t)u) * (size_t)H + (size_t)h) * (size_t)K_qk;
+                    vc[3 * ti + u] = v + (((size_t)t * 3u + (size_t)u) * (size_t)H + (size_t)h) * (size_t)V_dim;
+                    bet_c[3 * ti + u] = beta[((size_t)t * 3u + (size_t)u) * (size_t)H + (size_t)h];
+                }
+            }
+
+            // Build strict lower-triangular WY coupling matrix L_{m, r} (m > r)
+            for (int m = 0; m < M; m++) {
+                for (int r = 0; r < M; r++) L[m][r] = 0.0f;
+                double pi_rm = 1.0;
+                for (int r = m - 1; r >= 0; r--) {
+                    pi_rm *= (double)gam[r + 1];
+                    double kk = 0.0;
+                    for (int col = 0; col < K_qk; col++)
+                        kk += (double)kc[r][col] * (double)kc[m][col];
+                    L[m][r] = (float)((double)bet_c[m] * pi_rm * kk);
+                }
+            }
+
+            // Right-hand side B_m = beta_m * (v_m - Pi_{0->m} (S_init @ k_m))
+            // and forward-substitution solve of (I + L) U = B (WY factor solve)
+            double pi_0m = 1.0;
+            for (int m = 0; m < M; m++) {
+                pi_0m *= (double)gam[m];
+                for (int uv = 0; uv < V_dim; uv++) {
+                    const float *srow = Sh + (size_t)uv * (size_t)K_qk;
+                    double sk = 0.0;
+                    for (int col = 0; col < K_qk; col++)
+                        sk += (double)srow[col] * (double)kc[m][col];
+                    double rhs = (double)bet_c[m] * ((double)vc[m][uv] - pi_0m * sk);
+                    for (int r = 0; r < m; r++)
+                        rhs -= (double)L[m][r] * (double)U[r][uv];
+                    U[m][uv] = (float)rhs;
+                }
+            }
+
+            // Readout o_t at m = 3*ti + 2 for each token in the chunk
+            for (int ti = 0; ti < nt; ti++) {
+                int t = t0 + ti;
+                int m_end = 3 * ti + 2;
+                const float *qh = q + ((size_t)t * (size_t)H + (size_t)h) * (size_t)K_qk;
+                const float *gh = gate_raw + ((size_t)t * (size_t)H + (size_t)h) * (size_t)V_dim;
+
+                double pi_0_end = 1.0;
+                for (int r = 0; r <= m_end; r++) pi_0_end *= (double)gam[r];
+
+                double kq_scaled[96];
+                double pi_tail = 1.0;
+                for (int r = m_end; r >= 0; r--) {
+                    if (r < m_end) pi_tail *= (double)gam[r + 1];
+                    double kq = 0.0;
+                    for (int col = 0; col < K_qk; col++)
+                        kq += (double)kc[r][col] * (double)qh[col];
+                    kq_scaled[r] = pi_tail * kq;
+                }
+
+                float oz[64];
+                double ss = 0.0;
+                for (int uv = 0; uv < V_dim; uv++) {
+                    const float *srow = Sh + (size_t)uv * (size_t)K_qk;
+                    double sq = 0.0;
+                    for (int col = 0; col < K_qk; col++)
+                        sq += (double)srow[col] * (double)qh[col];
+                    double op = pi_0_end * sq;
+                    for (int r = 0; r <= m_end; r++)
+                        op += kq_scaled[r] * (double)U[r][uv];
+                    float val = (float)op * nc_silu_val(gh[uv]);
+                    oz[uv] = val;
+                    ss += (double)val * (double)val;
+                }
+                float inv_rms = 1.0f / sqrtf((float)(ss / (double)V_dim) + rms_eps);
+                float *odst = gdp_out + ((size_t)t * (size_t)H + (size_t)h) * (size_t)V_dim;
+                const uint16_t *nw = ssm_norm_bf16 + h * V_dim;
+                for (int uv = 0; uv < V_dim; uv++) {
+                    odst[uv] = (oz[uv] * inv_rms) * bf16_to_f32(nw[uv]);
+                }
+            }
+
+            // Advance chunk state S_init -> S_next in one outer-product sweep
+            double pi_chunk = 1.0;
+            for (int r = 0; r < M; r++) pi_chunk *= (double)gam[r];
+            double pi_r_end[96];
+            double pt = 1.0;
+            for (int r = M - 1; r >= 0; r--) {
+                if (r < M - 1) pt *= (double)gam[r + 1];
+                pi_r_end[r] = pt;
+            }
+            for (int uv = 0; uv < V_dim; uv++) {
+                float *srow = Sh + (size_t)uv * (size_t)K_qk;
+                for (int col = 0; col < K_qk; col++) {
+                    double acc = pi_chunk * (double)srow[col];
+                    for (int r = 0; r < M; r++)
+                        acc += (pi_r_end[r] * (double)U[r][uv]) * (double)kc[r][col];
+                    srow[col] = (float)acc;
+                }
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Direct CUDA unit-test wrappers for Milestone 3 parity gate
+// -----------------------------------------------------------------------------
+typedef struct {
+    int32_t tok_idx;
+    int32_t pick_k;
+    int32_t slot;
+    int32_t pad;
+} nc_hot_task;
+
+bool nc_test_mxfp4_expert_cuda(const void *w1_mxfp4, const void *w2_mxfp4,
+                               const nc_q8_block *zq, float *out_lat,
+                               int moe_latent, int n_ff_exp) {
+    gpu_nc *g = gpu_nc_open();
+    if (!g) return false;
+    size_t w1_b = (size_t)n_ff_exp * (size_t)(moe_latent >> 5) * 17u;
+    size_t w2_b = (size_t)moe_latent * (size_t)(n_ff_exp >> 5) * 17u;
+    size_t zq_b = sizeof(nc_q8_block) * (size_t)(moe_latent >> 5);
+    size_t hh_b = sizeof(float) * (size_t)n_ff_exp;
+    size_t hq_b = sizeof(nc_q8_block) * (size_t)(n_ff_exp >> 5);
+    size_t out_b = sizeof(float) * (size_t)moe_latent;
+    nc_hot_task tk = { 0, 0, 0, 0 };
+
+    uint64_t dw1 = 0, dw2 = 0, dzq = 0, dtk = 0, dhh = 0, dhq = 0, dout = 0;
+    bool ok = gpu_nc_alloc(g, &dw1, w1_b) &&
+              gpu_nc_alloc(g, &dw2, w2_b) &&
+              gpu_nc_alloc(g, &dzq, zq_b) &&
+              gpu_nc_alloc(g, &dtk, sizeof tk) &&
+              gpu_nc_alloc(g, &dhh, hh_b) &&
+              gpu_nc_alloc(g, &dhq, hq_b) &&
+              gpu_nc_alloc(g, &dout, out_b);
+    ok = ok && gpu_nc_htod(g, dw1, w1_mxfp4, w1_b)
+            && gpu_nc_htod(g, dw2, w2_mxfp4, w2_b)
+            && gpu_nc_htod(g, dzq, zq, zq_b)
+            && gpu_nc_htod(g, dtk, &tk, sizeof tk);
+
+    int n_tasks = 1, k_used = 1, n_rows_q = 1;
+    void *a1[] = { &dw1, &dzq, &dtk, &dhh, &moe_latent, &n_ff_exp, &n_tasks };
+    ok = ok && gpu_nc_launch(g, GPU_NC_K_MXFP4_W1, (unsigned)((n_ff_exp + 31) / 32), 1, 1, 256, 1, 1, 0, 0, a1);
+
+    int total_q_blks = n_ff_exp >> 5;
+    void *a2[] = { &dhh, &dhq, &n_ff_exp, &n_rows_q };
+    ok = ok && gpu_nc_launch(g, GPU_NC_K_QUANT_Q8, (unsigned)((total_q_blks + 63) / 64), 1, 1, 64, 1, 1, 0, 0, a2);
+
+    void *a3[] = { &dw2, &dhq, &dtk, &dout, &n_ff_exp, &moe_latent, &k_used, &n_tasks };
+    ok = ok && gpu_nc_launch(g, GPU_NC_K_MXFP4_W2, (unsigned)((moe_latent + 31) / 32), 1, 1, 256, 1, 1, 0, 0, a3);
+    ok = ok && gpu_nc_sync(g) && gpu_nc_dtoh(g, out_lat, dout, out_b);
+
+    gpu_nc_free_ptr(g, dout);
+    gpu_nc_free_ptr(g, dhq);
+    gpu_nc_free_ptr(g, dhh);
+    gpu_nc_free_ptr(g, dtk);
+    gpu_nc_free_ptr(g, dzq);
+    gpu_nc_free_ptr(g, dw2);
+    gpu_nc_free_ptr(g, dw1);
+    gpu_nc_close(g);
+    return ok;
+}
+
+bool nc_test_gdp_recur_cuda(const float *q, const float *k, const float *v,
+                            const float *decay, const float *beta,
+                            const float *gate_raw, const uint16_t *ssm_norm_bf16,
+                            float *S_state, float *gdp_out, float rms_eps,
+                            int H, int K_qk, int V_dim, int T, bool reset_state) {
+    gpu_nc *g = gpu_nc_open();
+    if (!g) return false;
+    size_t qb = sizeof(float) * (size_t)T * (size_t)H * (size_t)K_qk;
+    size_t kb = qb * 3u;
+    size_t vb = sizeof(float) * (size_t)T * 3u * (size_t)H * (size_t)V_dim;
+    size_t db = sizeof(float) * (size_t)T * (size_t)H;
+    size_t bb = db * 3u;
+    size_t gb = sizeof(float) * (size_t)T * (size_t)H * (size_t)V_dim;
+    size_t nb = sizeof(uint16_t) * (size_t)H * (size_t)V_dim;
+    size_t sb = sizeof(float) * (size_t)H * (size_t)V_dim * (size_t)K_qk;
+
+    uint64_t dq = 0, dk = 0, dv = 0, ddec = 0, dbet = 0, dgat = 0, dnrm = 0, dS = 0, dout = 0;
+    bool ok = gpu_nc_alloc(g, &dq, qb) && gpu_nc_alloc(g, &dk, kb) && gpu_nc_alloc(g, &dv, vb) &&
+              gpu_nc_alloc(g, &ddec, db) && gpu_nc_alloc(g, &dbet, bb) && gpu_nc_alloc(g, &dgat, gb) &&
+              gpu_nc_alloc(g, &dnrm, nb) && gpu_nc_alloc(g, &dS, sb) && gpu_nc_alloc(g, &dout, gb);
+    ok = ok && gpu_nc_htod(g, dq, q, qb) && gpu_nc_htod(g, dk, k, kb) && gpu_nc_htod(g, dv, v, vb) &&
+               gpu_nc_htod(g, ddec, decay, db) && gpu_nc_htod(g, dbet, beta, bb) &&
+               gpu_nc_htod(g, dgat, gate_raw, gb) && gpu_nc_htod(g, dnrm, ssm_norm_bf16, nb) &&
+               gpu_nc_htod(g, dS, S_state, sb);
+
+    int rst = reset_state ? 1 : 0;
+    void *args[] = { &dq, &dk, &dv, &ddec, &dbet, &dgat, &dnrm, &dS, &dout,
+                     &rms_eps, &H, &K_qk, &V_dim, &T, &rst };
+    ok = ok && gpu_nc_launch(g, GPU_NC_K_GDP_RECUR, (unsigned)H, 1, 1, 32, 8, 1, 0, 0, args);
+    ok = ok && gpu_nc_sync(g) && gpu_nc_dtoh(g, S_state, dS, sb) && gpu_nc_dtoh(g, gdp_out, dout, gb);
+
+    gpu_nc_free_ptr(g, dout);
+    gpu_nc_free_ptr(g, dS);
+    gpu_nc_free_ptr(g, dnrm);
+    gpu_nc_free_ptr(g, dgat);
+    gpu_nc_free_ptr(g, dbet);
+    gpu_nc_free_ptr(g, ddec);
+    gpu_nc_free_ptr(g, dv);
+    gpu_nc_free_ptr(g, dk);
+    gpu_nc_free_ptr(g, dq);
+    gpu_nc_close(g);
+    return ok;
+}
+
+// -----------------------------------------------------------------------------
+// Full NemoChonk Model Runtime Structures
+// -----------------------------------------------------------------------------
+typedef struct {
+    gguf_tensor *t;
+    uint64_t     dptr; // offset-resolved CUdeviceptr inside d_weights_arena
+} nc_wt;
+
+typedef struct {
+    char     mixer; // 'M' or '*'
+    char     ffn;   // 0, '-', 'E'
+    int      gdp_idx;
+    int      mqa_idx;
+
+    nc_wt    attn_norm;
+    nc_wt    hc_attn_read;
+    nc_wt    hc_attn_write;
+    nc_wt    hc_attn_mix;
+
+    // Mixer tensors
+    nc_wt    attn_q;
+    nc_wt    attn_k;
+    nc_wt    attn_v;
+    nc_wt    attn_gate;
+    nc_wt    attn_output;
+    nc_wt    ssm_conv1d;
+    nc_wt    ssm_alpha;
+    nc_wt    ssm_beta;
+    nc_wt    ssm_a;
+    nc_wt    ssm_dt;
+    nc_wt    ssm_norm;
+
+    // Indexer tensors (Milestone 4 Sparse-MQA)
+    nc_wt    idx_q_norm_w;
+    nc_wt    idx_q_norm_b;
+    nc_wt    idx_k_norm_w;
+    nc_wt    idx_k_norm_b;
+    nc_wt    idx_wq_b;
+    nc_wt    idx_wk;
+    nc_wt    idx_proj;
+
+    // FFN / Shortcut-MoE tensors
+    nc_wt    ffn_norm;
+    nc_wt    hc_ffn_read;
+    nc_wt    hc_ffn_write;
+    nc_wt    hc_ffn_mix;
+    nc_wt    ffn_up;
+    nc_wt    ffn_down;
+
+    nc_wt    hc_moe_read;
+    nc_wt    ffn_pre_exp_norm;
+    nc_wt    ffn_gate_inp;
+    nc_wt    exp_probs_b;
+    nc_wt    ffn_latent_down;
+    nc_wt    ffn_routed_norm;
+    nc_wt    ffn_latent_up;
+    nc_wt    ffn_up_shexp;
+    nc_wt    ffn_down_shexp;
+
+    gguf_tensor *exps_up_hot;
+    gguf_tensor *exps_down_hot;
+    gguf_tensor *exps_up_warm;
+    gguf_tensor *exps_down_warm;
+    gguf_tensor *exps_up_all;
+    gguf_tensor *exps_down_all;
+
+    uint64_t d_perm;     // uint16_t[E] on GPU
+    uint64_t d_w1_hot;   // eff_hot[b] MXFP4 w1 slices on GPU
+    uint64_t d_w2_hot;   // eff_hot[b] MXFP4 w2 slices on GPU
+} nc_block;
+
+typedef struct {
+    nemochonk_shape s;
+    nc_wt           tok_embd;
+    nc_wt           output;
+    nc_wt           output_norm;
+    nc_wt           hc_head_read;
+    nc_block        blks[NEMOCHONK_MAX_BLOCKS];
+
+    int             n_ctx;
+    int             n_batch;
+    int             n_threads;
+    int             cur_pos;
+    bool            on_cuda;
+    bool            last_ok;
+    bool            dev_err;
+    char            route_detail[128];
+
+    // Warm DDR5 mlock tracking
+    void           *locked_addr;
+    size_t          locked_len;
+    bool            warm_locked;
+
+    // Lazy multi-row keep buffer [rows_cap][n_vocab]
+    float          *rows;
+    int             rows_cap;
+    int             kept_n;
+
+    // CUDA device arenas (5 total allocations -> zero fragmentation, exact teardown)
+    gpu_nc         *gpu;
+    uint64_t        d_weights_arena;
+    uint64_t        d_hot_arena;
+    uint64_t        d_gdp_arena;    // 5-slot GDP S_ring + conv_ring across n_gdp_blocks
+    uint64_t        d_mqa_arena;    // MQA KV cache across n_mqa_blocks
+    uint64_t        d_scratch_arena;
+
+    // Sub-pointers inside d_gdp_arena (slot 0 committed in Milestone 3; 5 slots ready for Milestone 5)
+    size_t          gdp_s_layer_bytes;
+    size_t          gdp_conv_layer_bytes;
+    uint64_t        d_gdp_s_base;
+    uint64_t        d_gdp_conv_base;
+
+    // Sub-pointers inside d_mqa_arena
+    size_t          mqa_kv_layer_bytes;
+    uint64_t        d_mqa_k_base;
+    uint64_t        d_mqa_v_base;
+
+    // Sub-pointers inside d_scratch_arena (sized for max_chunk tokens)
+    int             max_chunk;
+    uint64_t        d_toks;
+    uint64_t        d_H;
+    uint64_t        d_x;
+    uint64_t        d_short;
+    uint64_t        d_delta;
+    uint64_t        d_delta2;
+    uint64_t        d_q;
+    uint64_t        d_k;
+    uint64_t        d_v;
+    uint64_t        d_gate;
+    uint64_t        d_alpha;
+    uint64_t        d_beta;
+    uint64_t        d_conv_out;
+    uint64_t        d_qn;
+    uint64_t        d_kn;
+    uint64_t        d_vn;
+    uint64_t        d_dec;
+    uint64_t        d_bet;
+    uint64_t        d_ff_mid;
+    uint64_t        d_moe_logits;
+    uint64_t        d_moe_z;
+    uint64_t        d_moe_slots;
+    uint64_t        d_moe_weights;
+    uint64_t        d_moe_zq;
+    uint64_t        d_hot_tasks;
+    uint64_t        d_hot_h;
+    uint64_t        d_hot_hq;
+    uint64_t        d_exp_out;
+    uint64_t        d_logits;
+
+    // Pinned host staging for GPU <-> CPU Shortcut-MoE handoff
+    uint16_t       *h_slots;        bool p_slots;
+    float          *h_weights;      bool p_weights;
+    nc_q8_block    *h_zq;           bool p_zq;
+    float          *h_exp_out;      bool p_exp_out;
+    nc_hot_task    *h_hot_tasks;    bool p_hot_tasks;
+
+    // Host fallback state & scratch (used when --gpu off or no sm_120 GPU)
+    float          *cpu_gdp_s;
+    float          *cpu_gdp_conv;
+    float          *cpu_mqa_k;
+    float          *cpu_mqa_v;
+    float          *cpu_H;
+    float          *cpu_scratch;
+
+    // Per-thread CPU worker scratch for AVX2/AVX-512 exps_warm
+    float          *worker_h;       // [n_threads][n_ff_exp]
+    nc_q8_block    *worker_hq;      // [n_threads][n_ff_exp / 32]
+} nc_rt;
+
+static nc_rt *nc_of(const model_t *m) {
+    return m ? (nc_rt *)m->nemochonk : NULL;
+}
+
+static size_t nc_align256(size_t x) {
+    return (x + 255u) & ~(size_t)255u;
+}
+
+static const uint8_t *nc_host_expert_ptr(const nc_rt *rt, int b, bool is_w2, int slot) {
+    const nc_block *blk = &rt->blks[b];
+    const nemochonk_shape *sh = &rt->s;
+    size_t slice_b = is_w2
+        ? (size_t)sh->moe_latent * ggml_row_size(T_MXFP4, sh->n_ff_exp)
+        : (size_t)sh->n_ff_exp   * ggml_row_size(T_MXFP4, sh->moe_latent);
+    int f_hot = (int)sh->file_hot[b];
+    if (f_hot == 0) {
+        gguf_tensor *all = is_w2 ? blk->exps_down_all : blk->exps_up_all;
+        return (const uint8_t *)all->data + (size_t)slot * slice_b;
+    }
+    if (slot < f_hot) {
+        gguf_tensor *hot = is_w2 ? blk->exps_down_hot : blk->exps_up_hot;
+        return (const uint8_t *)hot->data + (size_t)slot * slice_b;
+    }
+    gguf_tensor *warm = is_w2 ? blk->exps_down_warm : blk->exps_up_warm;
+    return (const uint8_t *)warm->data + (size_t)(slot - f_hot) * slice_b;
+}
+
+// -----------------------------------------------------------------------------
+// CPU Dense / Shared Helpers (for --gpu off fallback, bit-identical to CUDA)
+// -----------------------------------------------------------------------------
+typedef struct {
+    const uint8_t *W;
+    const float   *X;
+    float         *Y;
+    int            type;
+    int            n_in;
+    int            n_out;
+    int            T;
+} nc_cpu_mv_job;
+
+static void nc_cpu_mv_worker(void *ctx, int r0, int r1) {
+    const nc_cpu_mv_job *job = (const nc_cpu_mv_job *)ctx;
+    unsigned csr = nc_mxcsr_strict_enter();
+    const int n_in = job->n_in;
+    const int n_blocks = n_in >> 5;
+    if (job->type == T_Q8_0) {
+        size_t rb = (size_t)n_blocks * 34u;
+        for (int row_i = r0; row_i < r1; row_i++) {
+            const uint8_t *wrow = job->W + (size_t)row_i * rb;
+            for (int t = 0; t < job->T; t++) {
+                const float *xt = job->X + (size_t)t * (size_t)n_in;
+                float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+                for (int b = 0; b < n_blocks; b++) {
+                    const uint8_t *blk = wrow + (size_t)b * 34u;
+                    uint16_t dh = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+                    float wd = nc_f16_bits_to_f32(dh);
+                    const int8_t *qs = (const int8_t *)(blk + 2);
+                    const float *xb = xt + b * 32;
+                    float s = 0.0f;
+                    for (int j = 0; j < 32; j++) s = s + ((float)qs[j] * xb[j]);
+                    int l = b & 7;
+                    acc[l] = acc[l] + (wd * s);
+                }
+                job->Y[(size_t)t * (size_t)job->n_out + (size_t)row_i] = nc_reduce8_f32(acc);
+            }
+        }
+    } else { // T_BF16
+        for (int row_i = r0; row_i < r1; row_i++) {
+            const uint16_t *wrow = (const uint16_t *)job->W + (size_t)row_i * (size_t)n_in;
+            for (int t = 0; t < job->T; t++) {
+                const float *xt = job->X + (size_t)t * (size_t)n_in;
+                float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+                for (int b = 0; b < n_blocks; b++) {
+                    const uint16_t *wb = wrow + b * 32;
+                    const float *xb = xt + b * 32;
+                    float s = 0.0f;
+                    for (int j = 0; j < 32; j++) s = s + (bf16_to_f32(wb[j]) * xb[j]);
+                    int l = b & 7;
+                    acc[l] = acc[l] + s;
+                }
+                job->Y[(size_t)t * (size_t)job->n_out + (size_t)row_i] = nc_reduce8_f32(acc);
+            }
+        }
+    }
+    nc_mxcsr_strict_leave(csr);
+}
+
+static void nc_cpu_matvec(tpool *tp, const gguf_tensor *wt, const float *X, float *Y,
+                          int n_in, int n_out, int T) {
+    nc_cpu_mv_job job = {
+        .W = (const uint8_t *)wt->data, .X = X, .Y = Y,
+        .type = wt->type, .n_in = n_in, .n_out = n_out, .T = T
+    };
+    if (tp && n_out >= 32) tpool_run(tp, nc_cpu_mv_worker, &job, n_out);
+    else nc_cpu_mv_worker(&job, 0, n_out);
+}
+
+// -----------------------------------------------------------------------------
+// Parallel CPU Warm-Expert Worker Pool Dispatch (grouped by expert slot)
+// -----------------------------------------------------------------------------
+typedef struct {
+    int32_t slot;
+    int32_t tok_idx;
+    int32_t pick_k;
+} nc_warm_pick;
+
+static int nc_cmp_warm_pick(const void *a, const void *b) {
+    const nc_warm_pick *pa = (const nc_warm_pick *)a;
+    const nc_warm_pick *pb = (const nc_warm_pick *)b;
+    if (pa->slot != pb->slot) return (pa->slot > pb->slot) - (pa->slot < pb->slot);
+    if (pa->tok_idx != pb->tok_idx) return (pa->tok_idx > pb->tok_idx) - (pa->tok_idx < pb->tok_idx);
+    return (pa->pick_k > pb->pick_k) - (pa->pick_k < pb->pick_k);
+}
+
+typedef struct {
+    const nc_rt        *rt;
+    int                 blk_id;
+    const nc_warm_pick *picks;
+    const nc_q8_block  *zq_all;
+    float              *exp_out;
+} nc_warm_job;
+
+static void nc_warm_worker(void *ctx, int i0, int i1) {
+    const nc_warm_job *job = (const nc_warm_job *)ctx;
+    const nc_rt *rt = job->rt;
+    const nemochonk_shape *sh = &rt->s;
+    const int lat = sh->moe_latent;
+    const int n_ff = sh->n_ff_exp;
+    const int zq_stride = lat >> 5;
+    const int hq_stride = n_ff >> 5;
+
+    for (int i = i0; i < i1; i++) {
+        float *h_buf = rt->worker_h + (size_t)i * (size_t)n_ff;
+        nc_q8_block *hq_buf = rt->worker_hq + (size_t)i * (size_t)hq_stride;
+        nc_warm_pick pk = job->picks[i];
+        const uint8_t *w1 = nc_host_expert_ptr(rt, job->blk_id, false, pk.slot);
+        const uint8_t *w2 = nc_host_expert_ptr(rt, job->blk_id, true,  pk.slot);
+        const nc_q8_block *zq = job->zq_all + (size_t)pk.tok_idx * (size_t)zq_stride;
+        float *dst = job->exp_out + ((size_t)pk.tok_idx * (size_t)sh->n_expert_used + (size_t)pk.pick_k) * (size_t)lat;
+
+        nc_mxfp4_matvec_q8_simd(w1, zq, h_buf, lat, n_ff, true);
+        nc_quantize_q8_cpu(h_buf, hq_buf, n_ff, 1);
+        nc_mxfp4_matvec_q8_simd(w2, hq_buf, dst, n_ff, lat, false);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Bind & Runtime Setup
+// -----------------------------------------------------------------------------
+static bool nc_bind_tensor(gguf_file *g, const char *name, nc_wt *out) {
+    out->t = gguf_find_tensor(g, name);
+    out->dptr = 0;
+    return out->t != NULL && out->t->data != NULL;
+}
+
+bool model_nemochonk_bind(model_t *m, const model_params *p) {
+    char why[512] = "";
+    nc_rt *rt = calloc(1, sizeof *rt);
+    if (!rt) {
+        fprintf(stderr, "error: out of memory binding nemochonk model\n");
+        return false;
+    }
+
+    int hot_override = (p && p->hot_experts_given) ? p->hot_experts : -1;
+    bool charge_mtp = !(p && p->no_mtp);
+    if (nemochonk_validate_gguf_header(&m->gf, &rt->s, hot_override, charge_mtp, why, sizeof why) != 0) {
+        fprintf(stderr, "error: invalid nemochonk GGUF: %s\n", why);
+        free(rt);
+        return false;
+    }
+
+    gguf_file *g = &m->gf;
+    bool ok = nc_bind_tensor(g, "token_embd.weight", &rt->tok_embd) &&
+              nc_bind_tensor(g, "output.weight", &rt->output) &&
+              nc_bind_tensor(g, "output_norm.weight", &rt->output_norm) &&
+              nc_bind_tensor(g, "hc_head_read.weight", &rt->hc_head_read);
+
+    int gdp_i = 0, mqa_i = 0;
+    for (int b = 0; ok && b < rt->s.n_trunk; b++) {
+        nc_block *blk = &rt->blks[b];
+        blk->mixer = rt->s.block_mixer[b];
+        blk->ffn   = rt->s.block_ffn[b];
+        blk->gdp_idx = (blk->mixer == 'M') ? gdp_i++ : -1;
+        blk->mqa_idx = (blk->mixer == '*') ? mqa_i++ : -1;
+
+        char nm[128];
+        #define NC_REQ(field, suf) do { \
+            snprintf(nm, sizeof nm, "blk.%d." suf, b); \
+            if (!nc_bind_tensor(g, nm, &blk->field)) { ok = false; } \
+        } while (0)
+
+        NC_REQ(attn_norm,     "attn_norm.weight");
+        NC_REQ(hc_attn_read,  "hc_attn_read.weight");
+        NC_REQ(hc_attn_write, "hc_attn_write.weight");
+        NC_REQ(hc_attn_mix,   "hc_attn_mix.weight");
+
+        if (blk->mixer == 'M') {
+            NC_REQ(attn_q,      "attn_q.weight");
+            NC_REQ(attn_k,      "attn_k.weight");
+            NC_REQ(attn_v,      "attn_v.weight");
+            NC_REQ(attn_gate,   "attn_gate.weight");
+            NC_REQ(attn_output, "attn_output.weight");
+            NC_REQ(ssm_conv1d,  "ssm_conv1d.weight");
+            NC_REQ(ssm_alpha,   "ssm_alpha.weight");
+            NC_REQ(ssm_beta,    "ssm_beta.weight");
+            NC_REQ(ssm_a,       "ssm_a");
+            NC_REQ(ssm_dt,      "ssm_dt.bias");
+            NC_REQ(ssm_norm,    "ssm_norm.weight");
+        } else {
+            NC_REQ(attn_q,       "attn_q.weight");
+            NC_REQ(attn_k,       "attn_k.weight");
+            NC_REQ(attn_v,       "attn_v.weight");
+            NC_REQ(attn_output,  "attn_output.weight");
+            NC_REQ(idx_q_norm_w, "indexer.q_norm.weight");
+            NC_REQ(idx_q_norm_b, "indexer.q_norm.bias");
+            NC_REQ(idx_k_norm_w, "indexer.k_norm.weight");
+            NC_REQ(idx_k_norm_b, "indexer.k_norm.bias");
+            NC_REQ(idx_wq_b,     "indexer.attn_q_b.weight");
+            NC_REQ(idx_wk,       "indexer.attn_k.weight");
+            NC_REQ(idx_proj,     "indexer.proj.weight");
+        }
+
+        if (blk->ffn) {
+            NC_REQ(ffn_norm,     "ffn_norm.weight");
+            NC_REQ(hc_ffn_read,  "hc_ffn_read.weight");
+            NC_REQ(hc_ffn_write, "hc_ffn_write.weight");
+            NC_REQ(hc_ffn_mix,   "hc_ffn_mix.weight");
+            if (blk->ffn == '-') {
+                NC_REQ(ffn_up,   "ffn_up.weight");
+                NC_REQ(ffn_down, "ffn_down.weight");
+            } else if (blk->ffn == 'E') {
+                NC_REQ(hc_moe_read,      "hc_moe_read.weight");
+                NC_REQ(ffn_pre_exp_norm, "ffn_pre_exp_norm.weight");
+                NC_REQ(ffn_gate_inp,     "ffn_gate_inp.weight");
+                NC_REQ(exp_probs_b,      "exp_probs_b.bias");
+                NC_REQ(ffn_latent_down,  "ffn_latent_down.weight");
+                NC_REQ(ffn_routed_norm,  "ffn_routed_norm.weight");
+                NC_REQ(ffn_latent_up,    "ffn_latent_up.weight");
+                NC_REQ(ffn_up_shexp,     "ffn_up_shexp.weight");
+                NC_REQ(ffn_down_shexp,   "ffn_down_shexp.weight");
+
+                int f_hot = (int)rt->s.file_hot[b];
+                if (f_hot == 0) {
+                    snprintf(nm, sizeof nm, "blk.%d.ffn_up_exps.weight", b);
+                    blk->exps_up_all = gguf_find_tensor(g, nm);
+                    snprintf(nm, sizeof nm, "blk.%d.ffn_down_exps.weight", b);
+                    blk->exps_down_all = gguf_find_tensor(g, nm);
+                    ok = ok && blk->exps_up_all && blk->exps_down_all;
+                } else {
+                    snprintf(nm, sizeof nm, "blk.%d.ffn_up_exps_hot.weight", b);
+                    blk->exps_up_hot = gguf_find_tensor(g, nm);
+                    snprintf(nm, sizeof nm, "blk.%d.ffn_down_exps_hot.weight", b);
+                    blk->exps_down_hot = gguf_find_tensor(g, nm);
+                    ok = ok && blk->exps_up_hot && blk->exps_down_hot;
+                    if (f_hot < rt->s.n_expert) {
+                        snprintf(nm, sizeof nm, "blk.%d.ffn_up_exps_warm.weight", b);
+                        blk->exps_up_warm = gguf_find_tensor(g, nm);
+                        snprintf(nm, sizeof nm, "blk.%d.ffn_down_exps_warm.weight", b);
+                        blk->exps_down_warm = gguf_find_tensor(g, nm);
+                        ok = ok && blk->exps_up_warm && blk->exps_down_warm;
+                    }
+                }
+            }
+        }
+        #undef NC_REQ
+    }
+
+    if (!ok) {
+        fprintf(stderr, "error: failed to bind required nemochonk tensors\n");
+        free(rt);
+        return false;
+    }
+
+    m->nemochonk = rt;
+    snprintf(m->arch, sizeof m->arch, "nemochonk");
+    m->ad = arch_find("nemochonk");
+    m->n_layer = 0; // llama-style layer table stays unused; model_layer_count reports s.n_trunk
+    m->n_embd = rt->s.n_embd;
+    m->n_head = rt->s.n_head;
+    m->n_head_kv = rt->s.n_head_kv;
+    m->head_dim = rt->s.head_dim;
+    m->n_ff = rt->s.n_ff_dense;
+    m->n_vocab = rt->s.n_vocab;
+    m->n_ctx_train = rt->s.n_ctx_train > 0 ? rt->s.n_ctx_train : 1048576;
+    m->n_expert = rt->s.n_expert;
+    m->n_expert_used = rt->s.n_expert_used;
+    return true;
+}
+
+typedef struct {
+    gpu_nc  *gpu;
+    uint64_t base;
+    size_t   cur;
+    bool     upload;
+    bool     ok;
+} nc_arena_packer;
+
+static void nc_pack_wt(nc_arena_packer *pk, nc_wt *w) {
+    if (!w || !w->t || !pk->ok) return;
+    size_t nb = (size_t)w->t->nbytes;
+    size_t off = nc_align256(pk->cur);
+    pk->cur = off + nb;
+    if (pk->upload) {
+        w->dptr = pk->base + (uint64_t)off;
+        if (!gpu_nc_htod(pk->gpu, w->dptr, w->t->data, nb)) pk->ok = false;
+    }
+}
+
+static void nc_pack_all_dense(nc_rt *rt, nc_arena_packer *pk) {
+    nc_pack_wt(pk, &rt->tok_embd);
+    nc_pack_wt(pk, &rt->output);
+    nc_pack_wt(pk, &rt->output_norm);
+    nc_pack_wt(pk, &rt->hc_head_read);
+    for (int b = 0; b < rt->s.n_trunk && pk->ok; b++) {
+        nc_block *blk = &rt->blks[b];
+        nc_pack_wt(pk, &blk->attn_norm);
+        nc_pack_wt(pk, &blk->hc_attn_read);
+        nc_pack_wt(pk, &blk->hc_attn_write);
+        nc_pack_wt(pk, &blk->hc_attn_mix);
+        if (blk->mixer == 'M') {
+            nc_pack_wt(pk, &blk->attn_q);
+            nc_pack_wt(pk, &blk->attn_k);
+            nc_pack_wt(pk, &blk->attn_v);
+            nc_pack_wt(pk, &blk->attn_gate);
+            nc_pack_wt(pk, &blk->attn_output);
+            nc_pack_wt(pk, &blk->ssm_conv1d);
+            nc_pack_wt(pk, &blk->ssm_alpha);
+            nc_pack_wt(pk, &blk->ssm_beta);
+            nc_pack_wt(pk, &blk->ssm_a);
+            nc_pack_wt(pk, &blk->ssm_dt);
+            nc_pack_wt(pk, &blk->ssm_norm);
+        } else {
+            nc_pack_wt(pk, &blk->attn_q);
+            nc_pack_wt(pk, &blk->attn_k);
+            nc_pack_wt(pk, &blk->attn_v);
+            nc_pack_wt(pk, &blk->attn_output);
+            nc_pack_wt(pk, &blk->idx_q_norm_w);
+            nc_pack_wt(pk, &blk->idx_q_norm_b);
+            nc_pack_wt(pk, &blk->idx_k_norm_w);
+            nc_pack_wt(pk, &blk->idx_k_norm_b);
+            nc_pack_wt(pk, &blk->idx_wq_b);
+            nc_pack_wt(pk, &blk->idx_wk);
+            nc_pack_wt(pk, &blk->idx_proj);
+        }
+        if (blk->ffn) {
+            nc_pack_wt(pk, &blk->ffn_norm);
+            nc_pack_wt(pk, &blk->hc_ffn_read);
+            nc_pack_wt(pk, &blk->hc_ffn_write);
+            nc_pack_wt(pk, &blk->hc_ffn_mix);
+            if (blk->ffn == '-') {
+                nc_pack_wt(pk, &blk->ffn_up);
+                nc_pack_wt(pk, &blk->ffn_down);
+            } else if (blk->ffn == 'E') {
+                nc_pack_wt(pk, &blk->hc_moe_read);
+                nc_pack_wt(pk, &blk->ffn_pre_exp_norm);
+                nc_pack_wt(pk, &blk->ffn_gate_inp);
+                nc_pack_wt(pk, &blk->exp_probs_b);
+                nc_pack_wt(pk, &blk->ffn_latent_down);
+                nc_pack_wt(pk, &blk->ffn_routed_norm);
+                nc_pack_wt(pk, &blk->ffn_latent_up);
+                nc_pack_wt(pk, &blk->ffn_up_shexp);
+                nc_pack_wt(pk, &blk->ffn_down_shexp);
+
+                size_t perm_b = sizeof(uint16_t) * (size_t)rt->s.n_expert;
+                size_t off = nc_align256(pk->cur);
+                pk->cur = off + perm_b;
+                if (pk->upload) {
+                    blk->d_perm = pk->base + (uint64_t)off;
+                    const uint16_t *p_src = &rt->s.perm[b * NEMOCHONK_MAX_EXPERTS];
+                    if (!gpu_nc_htod(pk->gpu, blk->d_perm, p_src, perm_b)) pk->ok = false;
+                }
+            }
+        }
+    }
+}
+
+static bool nc_cuda_init(nc_rt *rt, model_t *m) {
+    gpu_nc *g = gpu_nc_open();
+    if (!g) return false;
+    rt->gpu = g;
+    const nemochonk_shape *sh = &rt->s;
+
+    // 1. Measure & upload dense + shared + router/norm arena
+    nc_arena_packer pk = { .gpu = g, .base = 0, .cur = 0, .upload = false, .ok = true };
+    nc_pack_all_dense(rt, &pk);
+    size_t dense_arena_b = nc_align256(pk.cur);
+    if (!gpu_nc_alloc(g, &rt->d_weights_arena, dense_arena_b)) return false;
+    pk.base = rt->d_weights_arena;
+    pk.cur = 0;
+    pk.upload = true;
+    nc_pack_all_dense(rt, &pk);
+    if (!pk.ok) return false;
+
+    // 2. Measure & upload exps_hot MXFP4 arena (supports ANY --hot-experts 0..E!)
+    size_t w1_slice_b = (size_t)sh->n_ff_exp * ggml_row_size(T_MXFP4, sh->moe_latent);
+    size_t w2_slice_b = (size_t)sh->moe_latent * ggml_row_size(T_MXFP4, sh->n_ff_exp);
+    size_t hot_total_b = 0;
+    for (int b = 0; b < sh->n_trunk; b++) {
+        if (sh->block_ffn[b] != 'E') continue;
+        int eh = (int)sh->eff_hot[b];
+        if (eh > 0) {
+            hot_total_b = nc_align256(hot_total_b) + (size_t)eh * w1_slice_b;
+            hot_total_b = nc_align256(hot_total_b) + (size_t)eh * w2_slice_b;
+        }
+    }
+    if (hot_total_b > 0) {
+        if (!gpu_nc_alloc(g, &rt->d_hot_arena, hot_total_b)) return false;
+        size_t hoff = 0;
+        for (int b = 0; b < sh->n_trunk; b++) {
+            if (sh->block_ffn[b] != 'E') continue;
+            int eh = (int)sh->eff_hot[b];
+            if (eh <= 0) continue;
+            nc_block *blk = &rt->blks[b];
+
+            hoff = nc_align256(hoff);
+            blk->d_w1_hot = rt->d_hot_arena + (uint64_t)hoff;
+            for (int sl = 0; sl < eh; sl++) {
+                const uint8_t *src = nc_host_expert_ptr(rt, b, false, sl);
+                if (!gpu_nc_htod(g, blk->d_w1_hot + (uint64_t)((size_t)sl * w1_slice_b), src, w1_slice_b))
+                    return false;
+            }
+            hoff += (size_t)eh * w1_slice_b;
+
+            hoff = nc_align256(hoff);
+            blk->d_w2_hot = rt->d_hot_arena + (uint64_t)hoff;
+            for (int sl = 0; sl < eh; sl++) {
+                const uint8_t *src = nc_host_expert_ptr(rt, b, true, sl);
+                if (!gpu_nc_htod(g, blk->d_w2_hot + (uint64_t)((size_t)sl * w2_slice_b), src, w2_slice_b))
+                    return false;
+            }
+            hoff += (size_t)eh * w2_slice_b;
+        }
+    }
+
+    // 3. Allocate 5-slot GDP recurrent rollback ring arena (Milestone 3 uses slot 0; 5 slots ready for Milestone 5)
+    int H_gdp = sh->gdp_qk_heads;
+    int K_gdp = sh->gdp_qk_dim;
+    int V_gdp = sh->gdp_v_dim;
+    int cdim  = H_gdp * K_gdp + 3 * H_gdp * (K_gdp + V_gdp);
+    rt->gdp_s_layer_bytes    = nc_align256(sizeof(float) * (size_t)H_gdp * (size_t)V_gdp * (size_t)K_gdp);
+    rt->gdp_conv_layer_bytes = nc_align256(sizeof(float) * 3u * (size_t)cdim);
+    size_t gdp_slot_b = (size_t)sh->n_gdp_blocks * (rt->gdp_s_layer_bytes + rt->gdp_conv_layer_bytes);
+    size_t gdp_arena_b = 5u * gdp_slot_b;
+    if (gdp_arena_b > 0) {
+        if (!gpu_nc_alloc(g, &rt->d_gdp_arena, gdp_arena_b) ||
+            !gpu_nc_memset_zero(g, rt->d_gdp_arena, gdp_arena_b))
+            return false;
+        rt->d_gdp_s_base    = rt->d_gdp_arena;
+        rt->d_gdp_conv_base = rt->d_gdp_arena + (uint64_t)((size_t)sh->n_gdp_blocks * rt->gdp_s_layer_bytes);
+    }
+
+    // 4. Allocate Dense MQA KV cache arena for Milestone 3 baseline
+    rt->mqa_kv_layer_bytes = nc_align256(sizeof(float) * (size_t)rt->n_ctx * (size_t)sh->head_dim);
+    size_t mqa_arena_b = 2u * (size_t)sh->n_mqa_blocks * rt->mqa_kv_layer_bytes;
+    if (mqa_arena_b > 0) {
+        if (!gpu_nc_alloc(g, &rt->d_mqa_arena, mqa_arena_b) ||
+            !gpu_nc_memset_zero(g, rt->d_mqa_arena, mqa_arena_b))
+            return false;
+        rt->d_mqa_k_base = rt->d_mqa_arena;
+        rt->d_mqa_v_base = rt->d_mqa_arena + (uint64_t)((size_t)sh->n_mqa_blocks * rt->mqa_kv_layer_bytes);
+    }
+
+    // 5. Allocate GPU activation & hot-expert scratch arena for max_chunk tokens
+    int mc = rt->max_chunk;
+    int D = sh->n_embd;
+    int qdim_mqa = sh->n_head * sh->head_dim;
+    int qdim_gdp = H_gdp * K_gdp;
+    int q_max = qdim_mqa > qdim_gdp ? qdim_mqa : qdim_gdp;
+    int k_max = (3 * qdim_gdp) > sh->head_dim ? (3 * qdim_gdp) : sh->head_dim;
+    int v_max = (3 * H_gdp * V_gdp) > sh->head_dim ? (3 * H_gdp * V_gdp) : sh->head_dim;
+    int ff_max = sh->n_ff_dense > sh->n_ff_exp ? sh->n_ff_dense : sh->n_ff_exp;
+    int max_picks = mc * sh->n_expert_used;
+    if (max_picks < 1) max_picks = 1;
+
+    size_t soff = 0;
+    #define NC_SCR(field, bytes) do { \
+        soff = nc_align256(soff); \
+        rt->field = soff; \
+        soff += (bytes); \
+    } while (0)
+
+    NC_SCR(d_toks,       sizeof(int32_t) * (size_t)mc);
+    NC_SCR(d_H,          sizeof(float) * (size_t)mc * 3u * (size_t)D);
+    NC_SCR(d_x,          sizeof(float) * (size_t)mc * (size_t)D);
+    NC_SCR(d_short,      sizeof(float) * (size_t)mc * (size_t)D);
+    NC_SCR(d_delta,      sizeof(float) * (size_t)mc * (size_t)D);
+    NC_SCR(d_delta2,     sizeof(float) * (size_t)mc * (size_t)D);
+    NC_SCR(d_q,          sizeof(float) * (size_t)mc * (size_t)(q_max > 0 ? q_max : D));
+    NC_SCR(d_k,          sizeof(float) * (size_t)mc * (size_t)(k_max > 0 ? k_max : D));
+    NC_SCR(d_v,          sizeof(float) * (size_t)mc * (size_t)(v_max > 0 ? v_max : D));
+    NC_SCR(d_gate,       sizeof(float) * (size_t)mc * (size_t)(H_gdp * V_gdp + 16));
+    NC_SCR(d_alpha,      sizeof(float) * (size_t)mc * (size_t)(H_gdp + 16));
+    NC_SCR(d_beta,       sizeof(float) * (size_t)mc * (size_t)(3 * H_gdp + 16));
+    NC_SCR(d_conv_out,   sizeof(float) * (size_t)mc * (size_t)(cdim + 16));
+    NC_SCR(d_qn,         sizeof(float) * (size_t)mc * (size_t)(qdim_gdp + 16));
+    NC_SCR(d_kn,         sizeof(float) * (size_t)mc * (size_t)(3 * qdim_gdp + 16));
+    NC_SCR(d_vn,         sizeof(float) * (size_t)mc * (size_t)(3 * H_gdp * V_gdp + 16));
+    NC_SCR(d_dec,        sizeof(float) * (size_t)mc * (size_t)(H_gdp + 16));
+    NC_SCR(d_bet,        sizeof(float) * (size_t)mc * (size_t)(3 * H_gdp + 16));
+    NC_SCR(d_ff_mid,     sizeof(float) * (size_t)mc * (size_t)(ff_max > 0 ? ff_max : D));
+    NC_SCR(d_moe_logits, sizeof(float) * (size_t)mc * (size_t)sh->n_expert);
+    NC_SCR(d_moe_z,      sizeof(float) * (size_t)mc * (size_t)sh->moe_latent);
+    NC_SCR(d_moe_slots,  sizeof(uint16_t) * (size_t)max_picks);
+    NC_SCR(d_moe_weights,sizeof(float) * (size_t)max_picks);
+    NC_SCR(d_moe_zq,     sizeof(nc_q8_block) * (size_t)mc * (size_t)(sh->moe_latent >> 5));
+    NC_SCR(d_hot_tasks,  sizeof(nc_hot_task) * (size_t)max_picks);
+    NC_SCR(d_hot_h,      sizeof(float) * (size_t)max_picks * (size_t)sh->n_ff_exp);
+    NC_SCR(d_hot_hq,     sizeof(nc_q8_block) * (size_t)max_picks * (size_t)(sh->n_ff_exp >> 5));
+    NC_SCR(d_exp_out,    sizeof(float) * (size_t)max_picks * (size_t)sh->moe_latent);
+    NC_SCR(d_logits,     sizeof(float) * (size_t)mc * (size_t)sh->n_vocab);
+    #undef NC_SCR
+
+    size_t scratch_b = nc_align256(soff);
+    if (!gpu_nc_alloc(g, &rt->d_scratch_arena, scratch_b)) return false;
+
+    #define NC_BASE(field) (rt->field += rt->d_scratch_arena)
+    NC_BASE(d_toks); NC_BASE(d_H); NC_BASE(d_x); NC_BASE(d_short);
+    NC_BASE(d_delta); NC_BASE(d_delta2); NC_BASE(d_q); NC_BASE(d_k); NC_BASE(d_v);
+    NC_BASE(d_gate); NC_BASE(d_alpha); NC_BASE(d_beta); NC_BASE(d_conv_out);
+    NC_BASE(d_qn); NC_BASE(d_kn); NC_BASE(d_vn); NC_BASE(d_dec); NC_BASE(d_bet);
+    NC_BASE(d_ff_mid); NC_BASE(d_moe_logits); NC_BASE(d_moe_z);
+    NC_BASE(d_moe_slots); NC_BASE(d_moe_weights); NC_BASE(d_moe_zq);
+    NC_BASE(d_hot_tasks); NC_BASE(d_hot_h); NC_BASE(d_hot_hq);
+    NC_BASE(d_exp_out); NC_BASE(d_logits);
+    #undef NC_BASE
+
+    // Release duplicate host page cache for Region 0 bytes already uploaded to VRAM
+    size_t map0_sz = 0;
+    void *map0 = gguf_map_part(&m->gf, 0, &map0_sz);
+    if (map0 && map0_sz > 0) {
+        bool all_file_hot_in_vram = true;
+        for (int b = 0; b < sh->n_trunk; b++) {
+            if (sh->block_ffn[b] == 'E' && sh->eff_hot[b] < sh->file_hot[b]) {
+                all_file_hot_in_vram = false;
+                break;
+            }
+        }
+        if (all_file_hot_in_vram && sh->warm_region_offset > 4096 &&
+            sh->warm_region_offset <= map0_sz) {
+            plat_release_pages(map0, (size_t)sh->warm_region_offset);
+        }
+    }
+    return true;
+}
+
+bool model_nemochonk_runtime(model_t *m, const model_params *p) {
+    nc_rt *rt = nc_of(m);
+    if (!rt) return false;
+    const nemochonk_shape *sh = &rt->s;
+
+    int n_ctx = (p && p->n_ctx > 0) ? p->n_ctx : (m->n_ctx_train < 4096 ? m->n_ctx_train : 4096);
+    if (n_ctx > m->n_ctx_train) {
+        fprintf(stderr, "error: -c %d exceeds nemochonk max context %d\n", n_ctx, m->n_ctx_train);
+        return false;
+    }
+    rt->n_ctx = n_ctx;
+    m->n_ctx = n_ctx;
+
+    int nb = (p && p->n_batch > 0) ? p->n_batch : 512;
+    if (nb > n_ctx) nb = n_ctx;
+    m->n_batch = nb;
+    rt->n_batch = nb;
+    rt->max_chunk = nb < 64 ? nb : 64;
+    if (rt->max_chunk < 1) rt->max_chunk = 1;
+    m->spec_batch = rt->max_chunk;
+
+    rt->n_threads = (p && p->n_threads > 0) ? p->n_threads : plat_default_thread_count();
+    if (rt->n_threads < 1) rt->n_threads = 1;
+    m->tp = tpool_create(rt->n_threads);
+    if (!m->tp) {
+        fprintf(stderr, "error: cannot create thread pool for nemochonk\n");
+        return false;
+    }
+
+    m->kv_f32 = true;
+    m->kv_q8 = false;
+    m->kv_fp4 = false;
+    m->kv_split = false;
+
+    m->logits = malloc(sizeof(float) * (size_t)m->n_vocab);
+    if (!m->logits) return false;
+
+    int max_picks = rt->max_chunk * (sh->n_expert_used > 0 ? sh->n_expert_used : 1);
+    int n_ff_w = sh->n_ff_exp > 0 ? sh->n_ff_exp : 32;
+    rt->worker_h  = malloc(sizeof(float) * (size_t)max_picks * (size_t)n_ff_w);
+    rt->worker_hq = malloc(sizeof(nc_q8_block) * (size_t)max_picks * (size_t)(n_ff_w >> 5));
+    if (!rt->worker_h || !rt->worker_hq) return false;
+
+    // Try sm_120 CUDA initialization unless --gpu off
+    if (!p || p->gpu_mode != GPU_OFF) {
+        if (nc_cuda_init(rt, m)) {
+            rt->on_cuda = true;
+        } else if (rt->gpu) {
+            gpu_nc_free_ptr(rt->gpu, rt->d_scratch_arena);
+            gpu_nc_free_ptr(rt->gpu, rt->d_mqa_arena);
+            gpu_nc_free_ptr(rt->gpu, rt->d_gdp_arena);
+            gpu_nc_free_ptr(rt->gpu, rt->d_hot_arena);
+            gpu_nc_free_ptr(rt->gpu, rt->d_weights_arena);
+            gpu_nc_close(rt->gpu);
+            rt->gpu = NULL;
+            rt->d_scratch_arena = rt->d_mqa_arena = rt->d_gdp_arena = 0;
+            rt->d_hot_arena = rt->d_weights_arena = 0;
+        }
+    }
+
+    int lat_blks = (sh->moe_latent > 0 ? sh->moe_latent : 32) >> 5;
+    rt->h_slots     = gpu_nc_host_alloc(rt->gpu, sizeof(uint16_t) * (size_t)max_picks, &rt->p_slots);
+    rt->h_weights   = gpu_nc_host_alloc(rt->gpu, sizeof(float) * (size_t)max_picks, &rt->p_weights);
+    rt->h_zq        = gpu_nc_host_alloc(rt->gpu, sizeof(nc_q8_block) * (size_t)rt->max_chunk * (size_t)lat_blks, &rt->p_zq);
+    rt->h_exp_out   = gpu_nc_host_alloc(rt->gpu, sizeof(float) * (size_t)max_picks * (size_t)(sh->moe_latent > 0 ? sh->moe_latent : 32), &rt->p_exp_out);
+    rt->h_hot_tasks = gpu_nc_host_alloc(rt->gpu, sizeof(nc_hot_task) * (size_t)max_picks, &rt->p_hot_tasks);
+    if (!rt->h_slots || !rt->h_weights || !rt->h_zq || !rt->h_exp_out || !rt->h_hot_tasks)
+        return false;
+
+    if (!rt->on_cuda) {
+        int H_gdp = sh->gdp_qk_heads;
+        int K_gdp = sh->gdp_qk_dim;
+        int V_gdp = sh->gdp_v_dim;
+        int cdim  = H_gdp * K_gdp + 3 * H_gdp * (K_gdp + V_gdp);
+        if (sh->n_gdp_blocks > 0) {
+            rt->cpu_gdp_s    = calloc((size_t)sh->n_gdp_blocks * (size_t)H_gdp * (size_t)V_gdp * (size_t)K_gdp, sizeof(float));
+            rt->cpu_gdp_conv = calloc((size_t)sh->n_gdp_blocks * 3u * (size_t)cdim, sizeof(float));
+            if (!rt->cpu_gdp_s || !rt->cpu_gdp_conv) return false;
+        }
+        if (sh->n_mqa_blocks > 0) {
+            rt->cpu_mqa_k = calloc((size_t)sh->n_mqa_blocks * (size_t)n_ctx * (size_t)sh->head_dim, sizeof(float));
+            rt->cpu_mqa_v = calloc((size_t)sh->n_mqa_blocks * (size_t)n_ctx * (size_t)sh->head_dim, sizeof(float));
+            if (!rt->cpu_mqa_k || !rt->cpu_mqa_v) return false;
+        }
+        int big_dim = sh->n_ff_dense > sh->n_ff_exp ? sh->n_ff_dense : sh->n_ff_exp;
+        if (cdim > big_dim) big_dim = cdim;
+        if (sh->n_head * sh->head_dim > big_dim) big_dim = sh->n_head * sh->head_dim;
+        if (sh->n_embd > big_dim) big_dim = sh->n_embd;
+        rt->cpu_H = malloc(sizeof(float) * (size_t)rt->max_chunk * 3u * (size_t)sh->n_embd);
+        rt->cpu_scratch = malloc(sizeof(float) * (size_t)rt->max_chunk * (size_t)big_dim * 8u);
+        if (!rt->cpu_H || !rt->cpu_scratch) return false;
+    }
+
+    // Pin/advise Region 1 (exps_warm in DDR5 RAM)
+    size_t map0_sz = 0;
+    void *map0 = gguf_map_part(&m->gf, 0, &map0_sz);
+    if (map0 && sh->warm_region_offset > 0 && sh->warm_region_offset < map0_sz) {
+        uint8_t *wptr = (uint8_t *)map0 + sh->warm_region_offset;
+        size_t wlen = map0_sz - (size_t)sh->warm_region_offset;
+        plat_willneed(wptr, wlen);
+        if (p && p->mlock) {
+            if (plat_mlock(wptr, wlen)) {
+                rt->locked_addr = wptr;
+                rt->locked_len = wlen;
+                rt->warm_locked = true;
+            } else {
+                fprintf(stderr, "note: nemochonk: mlock of %.2f GiB warm DDR5 region declined by OS RLIMIT_MEMLOCK; continuing with warm mapping\n",
+                        (double)wlen / 1073741824.0);
+            }
+        }
+    }
+
+    int hot_rep = 0;
+    for (int b = 0; b < sh->n_trunk; b++) {
+        if (sh->block_ffn[b] == 'E') { hot_rep = (int)sh->eff_hot[b]; break; }
+    }
+    snprintf(rt->route_detail, sizeof rt->route_detail,
+             "%s,mxfp4_q8_canon",
+             rt->on_cuda ? "sm_120" : "cpu");
+    fprintf(stderr, "nemochonk: %d trunk blocks (%d GDP, %d MQA, %d DenseFFN, %d Shortcut-MoE), "
+                    "backend=%s, hot=%d/%d experts, -c %d -b %d -t %d\n",
+            sh->n_trunk, sh->n_gdp_blocks, sh->n_mqa_blocks,
+            sh->n_dense_ffn_blocks, sh->n_moe_blocks,
+            rt->on_cuda ? "cuda(sm_120)+cpu(warm)" : "cpu",
+            hot_rep, sh->n_expert, rt->n_ctx, rt->n_batch, rt->n_threads);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// GPU Forward Chunk (T <= max_chunk)
+// -----------------------------------------------------------------------------
+static bool nc_gpu_matvec(nc_rt *rt, const nc_wt *wt, uint64_t d_x, uint64_t d_y,
+                          int n_in, int n_out, int T) {
+    uint64_t dw = wt->dptr;
+    void *args[] = { &dw, &d_x, &d_y, &n_in, &n_out, &T };
+    int kid = (wt->t->type == T_Q8_0) ? GPU_NC_K_MV_Q8 : GPU_NC_K_MV_BF16;
+    unsigned gx = (unsigned)((n_out + 31) / 32);
+    unsigned gy = (unsigned)((T + 3) / 4);
+    return gpu_nc_launch(rt->gpu, kid, gx, gy, 1, 256, 1, 1, 0, 0, args);
+}
+
+static bool nc_gpu_hc_read(nc_rt *rt, uint64_t d_H, const nc_wt *hc_read,
+                           const nc_wt *norm, uint64_t d_out, int D, int T) {
+    uint64_t dr = hc_read->dptr, dn = norm->dptr;
+    float eps = rt->s.rms_eps;
+    void *args[] = { &d_H, &dr, &dn, &d_out, &eps, &D, &T };
+    return gpu_nc_launch(rt->gpu, GPU_NC_K_HC_READ, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, args);
+}
+
+static bool nc_gpu_hc_write(nc_rt *rt, uint64_t d_H, uint64_t d_delta,
+                            const nc_wt *hc_mix, const nc_wt *hc_write, int D, int T) {
+    uint64_t dm = hc_mix->dptr, dw = hc_write->dptr;
+    int total = T * D;
+    void *args[] = { &d_H, &d_delta, &dm, &dw, &D, &T };
+    return gpu_nc_launch(rt->gpu, GPU_NC_K_HC_WRITE, (unsigned)((total + 255) / 256), 1, 1, 256, 1, 1, 0, 0, args);
+}
+
+static bool nc_gpu_run_mixer(nc_rt *rt, const nc_block *blk, int pos, int T) {
+    const nemochonk_shape *sh = &rt->s;
+    const int D = sh->n_embd;
+    if (!nc_gpu_hc_read(rt, rt->d_H, &blk->hc_attn_read, &blk->attn_norm, rt->d_x, D, T))
+        return false;
+
+    if (blk->mixer == 'M') {
+        int H_g = sh->gdp_qk_heads;
+        int K_g = sh->gdp_qk_dim;
+        int V_g = sh->gdp_v_dim;
+        int qdim = H_g * K_g;
+        int kdim = 3 * qdim;
+        int vdim = 3 * H_g * V_g;
+        int gdim = H_g * V_g;
+        int cdim = qdim + kdim + vdim;
+        int rst  = (pos == 0) ? 1 : 0;
+
+        if (!nc_gpu_matvec(rt, &blk->attn_q,    rt->d_x, rt->d_q,     D, qdim,  T) ||
+            !nc_gpu_matvec(rt, &blk->attn_k,    rt->d_x, rt->d_k,     D, kdim,  T) ||
+            !nc_gpu_matvec(rt, &blk->attn_v,    rt->d_x, rt->d_v,     D, vdim,  T) ||
+            !nc_gpu_matvec(rt, &blk->attn_gate, rt->d_x, rt->d_gate,  D, gdim,  T) ||
+            !nc_gpu_matvec(rt, &blk->ssm_alpha, rt->d_x, rt->d_alpha, D, H_g,   T) ||
+            !nc_gpu_matvec(rt, &blk->ssm_beta,  rt->d_x, rt->d_beta,  D, 3*H_g, T))
+            return false;
+
+        uint64_t d_conv_w = blk->ssm_conv1d.dptr;
+        uint64_t d_conv_s = rt->d_gdp_conv_base + (uint64_t)((size_t)blk->gdp_idx * rt->gdp_conv_layer_bytes);
+        void *ac[] = { &rt->d_q, &rt->d_k, &rt->d_v, &d_conv_w, &d_conv_s, &rt->d_conv_out,
+                       &qdim, &kdim, &vdim, &T, &rst };
+        if (!gpu_nc_launch(rt->gpu, GPU_NC_K_GDP_CONV, (unsigned)((cdim + 255) / 256), 1, 1, 256, 1, 1, 0, 0, ac))
+            return false;
+
+        uint64_t d_a  = blk->ssm_a.dptr;
+        uint64_t d_dt = blk->ssm_dt.dptr;
+        void *ap[] = { &rt->d_conv_out, &rt->d_alpha, &rt->d_beta, &d_a, &d_dt,
+                       &rt->d_qn, &rt->d_kn, &rt->d_vn, &rt->d_dec, &rt->d_bet,
+                       &H_g, &K_g, &V_g, &T };
+        if (!gpu_nc_launch(rt->gpu, GPU_NC_K_GDP_PREP, (unsigned)H_g, (unsigned)T, 1, 32, 1, 1, 0, 0, ap))
+            return false;
+
+        uint64_t d_on = blk->ssm_norm.dptr;
+        uint64_t d_S  = rt->d_gdp_s_base + (uint64_t)((size_t)blk->gdp_idx * rt->gdp_s_layer_bytes);
+        float eps = sh->rms_eps;
+        void *ar[] = { &rt->d_qn, &rt->d_kn, &rt->d_vn, &rt->d_dec, &rt->d_bet,
+                       &rt->d_gate, &d_on, &d_S, &rt->d_ff_mid, &eps,
+                       &H_g, &K_g, &V_g, &T, &rst };
+        if (!gpu_nc_launch(rt->gpu, GPU_NC_K_GDP_RECUR, (unsigned)H_g, 1, 1, 32, 8, 1, 0, 0, ar))
+            return false;
+
+        if (!nc_gpu_matvec(rt, &blk->attn_output, rt->d_ff_mid, rt->d_delta, gdim, D, T))
+            return false;
+    } else {
+        int nh = sh->n_head;
+        int hd = sh->head_dim;
+        int qdim = nh * hd;
+        if (!nc_gpu_matvec(rt, &blk->attn_q, rt->d_x, rt->d_q, D, qdim, T) ||
+            !nc_gpu_matvec(rt, &blk->attn_k, rt->d_x, rt->d_k, D, hd,   T) ||
+            !nc_gpu_matvec(rt, &blk->attn_v, rt->d_x, rt->d_v, D, hd,   T))
+            return false;
+
+        uint64_t dk_c = rt->d_mqa_k_base + (uint64_t)((size_t)blk->mqa_idx * rt->mqa_kv_layer_bytes);
+        uint64_t dv_c = rt->d_mqa_v_base + (uint64_t)((size_t)blk->mqa_idx * rt->mqa_kv_layer_bytes);
+        int kv_tot = T * hd;
+        void *as[] = { &rt->d_k, &rt->d_v, &dk_c, &dv_c, &hd, &pos, &T };
+        if (!gpu_nc_launch(rt->gpu, GPU_NC_K_MQA_STORE, (unsigned)((kv_tot + 255) / 256), 1, 1, 256, 1, 1, 0, 0, as))
+            return false;
+
+        unsigned smem_b = (unsigned)(sizeof(float) * (size_t)(pos + T + 8));
+        void *am[] = { &rt->d_q, &dk_c, &dv_c, &rt->d_ff_mid, &nh, &hd, &pos, &T };
+        if (!gpu_nc_launch(rt->gpu, GPU_NC_K_MQA_DENSE, (unsigned)nh, (unsigned)T, 1, 256, 1, 1, smem_b, 0, am))
+            return false;
+
+        if (!nc_gpu_matvec(rt, &blk->attn_output, rt->d_ff_mid, rt->d_delta, qdim, D, T))
+            return false;
+    }
+
+    return nc_gpu_hc_write(rt, rt->d_H, rt->d_delta, &blk->hc_attn_mix, &blk->hc_attn_write, D, T);
+}
+
+static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
+                                  int T, int pos, bool want_logits, bool keep_all,
+                                  float *logits_dst) {
+    const nemochonk_shape *sh = &rt->s;
+    int D = sh->n_embd;
+    gpu_nc *g = rt->gpu;
+
+    if (!gpu_nc_htod_async(g, rt->d_toks, tokens, sizeof(int32_t) * (size_t)T, 0))
+        return false;
+
+    uint64_t d_emb = rt->tok_embd.dptr;
+    int emb_type = rt->tok_embd.t->type;
+    void *ae[] = { &rt->d_toks, &d_emb, &emb_type, &rt->d_H, &D, &T };
+    if (!gpu_nc_launch(g, GPU_NC_K_EMBED, (unsigned)((D + 255) / 256), (unsigned)T, 1, 256, 1, 1, 0, 0, ae))
+        return false;
+
+    nc_warm_pick warm_picks[64 * 32]; // max_chunk (64) * K_used (<=32)
+
+    for (int b = 0; b < sh->n_trunk; b++) {
+        const nc_block *blk = &rt->blks[b];
+
+        if (blk->ffn != 'E') {
+            if (!nc_gpu_run_mixer(rt, blk, pos, T)) return false;
+            if (blk->ffn == '-') {
+                int n_ff = sh->n_ff_dense;
+                int tot_ff = T * n_ff;
+                if (!nc_gpu_hc_read(rt, rt->d_H, &blk->hc_ffn_read, &blk->ffn_norm, rt->d_x, D, T) ||
+                    !nc_gpu_matvec(rt, &blk->ffn_up, rt->d_x, rt->d_ff_mid, D, n_ff, T))
+                    return false;
+                void *aa[] = { &rt->d_ff_mid, &rt->d_ff_mid, &tot_ff };
+                if (!gpu_nc_launch(g, GPU_NC_K_CRELU2, (unsigned)((tot_ff + 255) / 256), 1, 1, 256, 1, 1, 0, 0, aa) ||
+                    !nc_gpu_matvec(rt, &blk->ffn_down, rt->d_ff_mid, rt->d_delta, n_ff, D, T) ||
+                    !nc_gpu_hc_write(rt, rt->d_H, rt->d_delta, &blk->hc_ffn_mix, &blk->hc_ffn_write, D, T))
+                    return false;
+            }
+            continue;
+        }
+
+        // Shortcut-MoE block:
+        // Step 1: Pre-mixer shortcut read + router + latent down + canonical Q8 quant
+        int E = sh->n_expert;
+        int K_u = sh->n_expert_used;
+        int lat = sh->moe_latent;
+        int n_ff_e = sh->n_ff_exp;
+        int eh = (int)sh->eff_hot[b];
+        int total_picks = T * K_u;
+        size_t zq_bytes = sizeof(nc_q8_block) * (size_t)T * (size_t)(lat >> 5);
+
+        if (!nc_gpu_hc_read(rt, rt->d_H, &blk->hc_moe_read, &blk->ffn_pre_exp_norm, rt->d_short, D, T) ||
+            !nc_gpu_matvec(rt, &blk->ffn_gate_inp, rt->d_short, rt->d_moe_logits, D, E, T) ||
+            !nc_gpu_matvec(rt, &blk->ffn_latent_down, rt->d_short, rt->d_moe_z, D, lat, T))
+            return false;
+
+        uint64_t d_rb = blk->exp_probs_b.dptr;
+        uint64_t d_pm = blk->d_perm;
+        float rscale = sh->routed_scale;
+        void *ar[] = { &rt->d_moe_logits, &d_rb, &d_pm, &rt->d_moe_z,
+                       &rt->d_moe_slots, &rt->d_moe_weights, &rt->d_moe_zq,
+                       &rscale, &E, &K_u, &lat, &T };
+        if (!gpu_nc_launch(g, GPU_NC_K_MOE_ROUTE, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, ar))
+            return false;
+
+        // Pull tiny routing table + canonical Q8 latent buffer to host
+        if (!gpu_nc_sync_stream(g, 0) ||
+            !gpu_nc_dtoh(g, rt->h_slots, rt->d_moe_slots, sizeof(uint16_t) * (size_t)total_picks) ||
+            !gpu_nc_dtoh(g, rt->h_zq, rt->d_moe_zq, zq_bytes))
+            return false;
+
+        int n_hot_tasks = 0;
+        int n_warm_picks = 0;
+        for (int t = 0; t < T; t++) {
+            for (int k = 0; k < K_u; k++) {
+                int sl = (int)rt->h_slots[t * K_u + k];
+                if (sl < eh) {
+                    rt->h_hot_tasks[n_hot_tasks++] = (nc_hot_task){ t, k, sl, 0 };
+                } else {
+                    warm_picks[n_warm_picks++] = (nc_warm_pick){ sl, t, k };
+                }
+            }
+        }
+
+        // Step 2A (ASYNC ON GPU stream 0): Queue paired sequence mixer (GDP/MQA),
+        // post-mixer shared expert, AND all hot MXFP4 experts BEFORE launching CPU pool!
+        if (n_hot_tasks > 0) {
+            if (!gpu_nc_htod_async(g, rt->d_hot_tasks, rt->h_hot_tasks,
+                                   sizeof(nc_hot_task) * (size_t)n_hot_tasks, 0))
+                return false;
+        }
+        if (!nc_gpu_run_mixer(rt, blk, pos, T))
+            return false;
+
+        int tot_sh = T * n_ff_e;
+        if (!nc_gpu_hc_read(rt, rt->d_H, &blk->hc_ffn_read, &blk->ffn_norm, rt->d_x, D, T) ||
+            !nc_gpu_matvec(rt, &blk->ffn_up_shexp, rt->d_x, rt->d_ff_mid, D, n_ff_e, T))
+            return false;
+        void *ash[] = { &rt->d_ff_mid, &rt->d_ff_mid, &tot_sh };
+        if (!gpu_nc_launch(g, GPU_NC_K_CRELU2, (unsigned)((tot_sh + 255) / 256), 1, 1, 256, 1, 1, 0, 0, ash) ||
+            !nc_gpu_matvec(rt, &blk->ffn_down_shexp, rt->d_ff_mid, rt->d_delta, n_ff_e, D, T))
+            return false;
+
+        if (n_hot_tasks > 0) {
+            uint64_t dw1 = blk->d_w1_hot, dw2 = blk->d_w2_hot;
+            void *ah1[] = { &dw1, &rt->d_moe_zq, &rt->d_hot_tasks, &rt->d_hot_h, &lat, &n_ff_e, &n_hot_tasks };
+            int qblks = n_hot_tasks * (n_ff_e >> 5);
+            void *ahq[] = { &rt->d_hot_h, &rt->d_hot_hq, &n_ff_e, &n_hot_tasks };
+            void *ah2[] = { &dw2, &rt->d_hot_hq, &rt->d_hot_tasks, &rt->d_exp_out, &n_ff_e, &lat, &K_u, &n_hot_tasks };
+            if (!gpu_nc_launch(g, GPU_NC_K_MXFP4_W1, (unsigned)((n_ff_e + 31) / 32), (unsigned)n_hot_tasks, 1, 256, 1, 1, 0, 0, ah1) ||
+                !gpu_nc_launch(g, GPU_NC_K_QUANT_Q8, (unsigned)((qblks + 63) / 64), 1, 1, 64, 1, 1, 0, 0, ahq) ||
+                !gpu_nc_launch(g, GPU_NC_K_MXFP4_W2, (unsigned)((lat + 31) / 32), (unsigned)n_hot_tasks, 1, 256, 1, 1, 0, 0, ah2))
+                return false;
+        }
+
+        // Step 2B (CONCURRENT ON CPU AVX-512/AVX2 WORKER THREADS):
+        // Sort warm picks by slot so identical warm experts share DDR5 cache lines,
+        // and evaluate concurrently while the GPU runs mixer + shared_expert + exps_hot!
+        if (n_warm_picks > 0) {
+            if (n_warm_picks > 1)
+                qsort(warm_picks, (size_t)n_warm_picks, sizeof(warm_picks[0]), nc_cmp_warm_pick);
+            nc_warm_job wjob = {
+                .rt = rt, .blk_id = b, .picks = warm_picks,
+                .zq_all = rt->h_zq, .exp_out = rt->h_exp_out
+            };
+            if (m->tp && n_warm_picks > 1)
+                tpool_run(m->tp, nc_warm_worker, &wjob, n_warm_picks);
+            else
+                nc_warm_worker(&wjob, 0, n_warm_picks);
+
+            // Upload only the warm picks into their disjoint (tok, pick_k) slots of d_exp_out
+            size_t row_b = sizeof(float) * (size_t)lat;
+            for (int i = 0; i < n_warm_picks; i++) {
+                size_t idx = (size_t)warm_picks[i].tok_idx * (size_t)K_u + (size_t)warm_picks[i].pick_k;
+                if (!gpu_nc_htod_async(g, rt->d_exp_out + (uint64_t)(idx * row_b),
+                                       rt->h_exp_out + idx * (size_t)lat, row_b, 0))
+                    return false;
+            }
+        }
+
+        // Step 3: Deterministic top-K combination in k = 0..K_u-1 order -> norm -> latent_up -> add -> hc_write
+        int tot_lat = T * lat;
+        void *acb[] = { &rt->d_exp_out, &rt->d_moe_weights, &rt->d_moe_z, &K_u, &lat, &T };
+        uint64_t drn = blk->ffn_routed_norm.dptr;
+        float eps = sh->rms_eps;
+        void *arn[] = { &rt->d_moe_z, &drn, &rt->d_moe_z, &eps, &lat, &T };
+        int tot_d = T * D;
+        void *aad[] = { &rt->d_delta, &rt->d_delta2, &tot_d };
+        if (!gpu_nc_launch(g, GPU_NC_K_MOE_COMB, (unsigned)((tot_lat + 255) / 256), 1, 1, 256, 1, 1, 0, 0, acb) ||
+            !gpu_nc_launch(g, GPU_NC_K_RMSNORM, (unsigned)T, 1, 1, 256, 1, 1, 0, 0, arn) ||
+            !nc_gpu_matvec(rt, &blk->ffn_latent_up, rt->d_moe_z, rt->d_delta2, lat, D, T) ||
+            !gpu_nc_launch(g, GPU_NC_K_ADD, (unsigned)((tot_d + 255) / 256), 1, 1, 256, 1, 1, 0, 0, aad) ||
+            !nc_gpu_hc_write(rt, rt->d_H, rt->d_delta, &blk->hc_ffn_mix, &blk->hc_ffn_write, D, T))
+            return false;
+    }
+
+    if (!want_logits && !keep_all) {
+        return gpu_nc_sync_stream(g, 0);
+    }
+
+    int n_emit = keep_all ? T : 1;
+    uint64_t d_H_src = keep_all
+        ? rt->d_H
+        : (rt->d_H + (uint64_t)(sizeof(float) * (size_t)(T - 1) * 3u * (size_t)D));
+    if (!nc_gpu_hc_read(rt, d_H_src, &rt->hc_head_read, &rt->output_norm, rt->d_x, D, n_emit) ||
+        !nc_gpu_matvec(rt, &rt->output, rt->d_x, rt->d_logits, D, sh->n_vocab, n_emit) ||
+        !gpu_nc_sync_stream(g, 0))
+        return false;
+
+    return gpu_nc_dtoh(g, logits_dst, rt->d_logits,
+                       sizeof(float) * (size_t)n_emit * (size_t)sh->n_vocab);
+}
+
+// -----------------------------------------------------------------------------
+// CPU Fallback Forward Chunk (--gpu off or host without sm_120 GPU)
+// -----------------------------------------------------------------------------
+static void nc_cpu_hc_read(const float *H, const uint16_t *r_bf16, const uint16_t *n_bf16,
+                           float *x_out, float eps, int D, int T) {
+    float r0 = bf16_to_f32(r_bf16[0]);
+    float r1 = bf16_to_f32(r_bf16[1]);
+    float r2 = bf16_to_f32(r_bf16[2]);
+    for (int t = 0; t < T; t++) {
+        const float *H0 = H + (size_t)t * 3u * (size_t)D;
+        const float *H1 = H0 + D;
+        const float *H2 = H1 + D;
+        float *xo = x_out + (size_t)t * (size_t)D;
+        double ss = 0.0;
+        for (int d = 0; d < D; d++) {
+            float u = ((r0 * H0[d]) + (r1 * H1[d])) + (r2 * H2[d]);
+            xo[d] = u;
+            ss += (double)u * (double)u;
+        }
+        float inv = 1.0f / sqrtf((float)(ss / (double)D) + eps);
+        for (int d = 0; d < D; d++) xo[d] = (xo[d] * inv) * bf16_to_f32(n_bf16[d]);
+    }
+}
+
+static void nc_cpu_rmsnorm(const float *x_in, const uint16_t *n_bf16, float *x_out,
+                           float eps, int C, int T) {
+    for (int t = 0; t < T; t++) {
+        const float *xi = x_in + (size_t)t * (size_t)C;
+        float *xo = x_out + (size_t)t * (size_t)C;
+        double ss = 0.0;
+        for (int c = 0; c < C; c++) ss += (double)xi[c] * (double)xi[c];
+        float inv = 1.0f / sqrtf((float)(ss / (double)C) + eps);
+        for (int c = 0; c < C; c++) xo[c] = (xi[c] * inv) * bf16_to_f32(n_bf16[c]);
+    }
+}
+
+static void nc_cpu_hc_write(float *H, const float *delta, const float *M,
+                            const uint16_t *w_bf16, int D, int T) {
+    float w0 = bf16_to_f32(w_bf16[0]);
+    float w1 = bf16_to_f32(w_bf16[1]);
+    float w2 = bf16_to_f32(w_bf16[2]);
+    for (int t = 0; t < T; t++) {
+        float *H0 = H + (size_t)t * 3u * (size_t)D;
+        float *H1 = H0 + D;
+        float *H2 = H1 + D;
+        const float *del = delta + (size_t)t * (size_t)D;
+        for (int d = 0; d < D; d++) {
+            float h0 = H0[d], h1 = H1[d], h2 = H2[d], dv = del[d];
+            H0[d] = (((M[0] * h0) + (M[1] * h1)) + (M[2] * h2)) + (w0 * dv);
+            H1[d] = (((M[3] * h0) + (M[4] * h1)) + (M[5] * h2)) + (w1 * dv);
+            H2[d] = (((M[6] * h0) + (M[7] * h1)) + (M[8] * h2)) + (w2 * dv);
+        }
+    }
+}
+
+static bool nc_forward_chunk_cpu(nc_rt *rt, model_t *m, const int32_t *tokens,
+                                 int T, int pos, bool want_logits, bool keep_all,
+                                 float *logits_dst) {
+    const nemochonk_shape *sh = &rt->s;
+    const int D = sh->n_embd;
+    float *H = rt->cpu_H;
+
+    // 1. Token embeddings -> 3 streams
+    size_t emb_rb = ggml_row_size(rt->tok_embd.t->type, D);
+    for (int t = 0; t < T; t++) {
+        float *H0 = H + (size_t)t * 3u * (size_t)D;
+        dequant_row(rt->tok_embd.t->type, (const uint8_t *)rt->tok_embd.t->data + (size_t)tokens[t] * emb_rb, H0, D);
+        memcpy(H0 + D,     H0, sizeof(float) * (size_t)D);
+        memcpy(H0 + 2 * D, H0, sizeof(float) * (size_t)D);
+    }
+
+    int H_g = sh->gdp_qk_heads, K_g = sh->gdp_qk_dim, V_g = sh->gdp_v_dim;
+    int qdim_g = H_g * K_g, kdim_g = 3 * qdim_g, vdim_g = 3 * H_g * V_g;
+    int cdim_g = qdim_g + kdim_g + vdim_g;
+    int qdim_m = sh->n_head * sh->head_dim;
+    int max_q = qdim_m > qdim_g ? qdim_m : (qdim_g > 0 ? qdim_g : D);
+    int max_ff = sh->n_ff_dense > sh->n_ff_exp ? sh->n_ff_dense : (sh->n_ff_exp > 0 ? sh->n_ff_exp : D);
+
+    float *x_buf     = malloc(sizeof(float) * (size_t)T * (size_t)D);
+    float *short_buf = malloc(sizeof(float) * (size_t)T * (size_t)D);
+    float *delta     = malloc(sizeof(float) * (size_t)T * (size_t)D);
+    float *delta2    = malloc(sizeof(float) * (size_t)T * (size_t)D);
+    float *q_buf     = malloc(sizeof(float) * (size_t)T * (size_t)max_q);
+    float *k_buf     = malloc(sizeof(float) * (size_t)T * (size_t)(kdim_g > sh->head_dim ? kdim_g : sh->head_dim + 16));
+    float *v_buf     = malloc(sizeof(float) * (size_t)T * (size_t)(vdim_g > sh->head_dim ? vdim_g : sh->head_dim + 16));
+    float *ff_buf    = malloc(sizeof(float) * (size_t)T * (size_t)(max_ff > max_q ? max_ff : max_q));
+    if (!x_buf || !short_buf || !delta || !delta2 || !q_buf || !k_buf || !v_buf || !ff_buf) {
+        free(x_buf); free(short_buf); free(delta); free(delta2);
+        free(q_buf); free(k_buf); free(v_buf); free(ff_buf);
+        return false;
+    }
+
+    nc_warm_pick warm_picks[64 * 32];
+
+    for (int b = 0; b < sh->n_trunk; b++) {
+        const nc_block *blk = &rt->blks[b];
+        if (blk->ffn == 'E') {
+            nc_cpu_hc_read(H, (const uint16_t *)blk->hc_moe_read.t->data,
+                           (const uint16_t *)blk->ffn_pre_exp_norm.t->data,
+                           short_buf, sh->rms_eps, D, T);
+        }
+
+        // Mixer
+        nc_cpu_hc_read(H, (const uint16_t *)blk->hc_attn_read.t->data,
+                       (const uint16_t *)blk->attn_norm.t->data,
+                       x_buf, sh->rms_eps, D, T);
+        if (blk->mixer == 'M') {
+            int gdim = H_g * V_g;
+            float *gate_b  = malloc(sizeof(float) * (size_t)T * (size_t)gdim);
+            float *alpha_b = malloc(sizeof(float) * (size_t)T * (size_t)H_g);
+            float *beta_b  = malloc(sizeof(float) * (size_t)T * 3u * (size_t)H_g);
+            float *conv_o  = malloc(sizeof(float) * (size_t)T * (size_t)cdim_g);
+            float *qn      = malloc(sizeof(float) * (size_t)T * (size_t)qdim_g);
+            float *kn      = malloc(sizeof(float) * (size_t)T * (size_t)kdim_g);
+            float *vn      = malloc(sizeof(float) * (size_t)T * (size_t)vdim_g);
+            float *dec     = malloc(sizeof(float) * (size_t)T * (size_t)H_g);
+            float *bet     = malloc(sizeof(float) * (size_t)T * 3u * (size_t)H_g);
+            if (!gate_b || !alpha_b || !beta_b || !conv_o || !qn || !kn || !vn || !dec || !bet) {
+                free(gate_b); free(alpha_b); free(beta_b); free(conv_o);
+                free(qn); free(kn); free(vn); free(dec); free(bet);
+                free(x_buf); free(short_buf); free(delta); free(delta2);
+                free(q_buf); free(k_buf); free(v_buf); free(ff_buf);
+                return false;
+            }
+            nc_cpu_matvec(m->tp, blk->attn_q.t,    x_buf, q_buf,   D, qdim_g,  T);
+            nc_cpu_matvec(m->tp, blk->attn_k.t,    x_buf, k_buf,   D, kdim_g,  T);
+            nc_cpu_matvec(m->tp, blk->attn_v.t,    x_buf, v_buf,   D, vdim_g,  T);
+            nc_cpu_matvec(m->tp, blk->attn_gate.t, x_buf, gate_b,  D, gdim,    T);
+            nc_cpu_matvec(m->tp, blk->ssm_alpha.t, x_buf, alpha_b, D, H_g,     T);
+            nc_cpu_matvec(m->tp, blk->ssm_beta.t,  x_buf, beta_b,  D, 3 * H_g, T);
+
+            float *cs = rt->cpu_gdp_conv + (size_t)blk->gdp_idx * 3u * (size_t)cdim_g;
+            if (pos == 0) memset(cs, 0, sizeof(float) * 3u * (size_t)cdim_g);
+            const uint16_t *cw = (const uint16_t *)blk->ssm_conv1d.t->data;
+            for (int c = 0; c < cdim_g; c++) {
+                float w0 = bf16_to_f32(cw[c * 4 + 0]), w1 = bf16_to_f32(cw[c * 4 + 1]);
+                float w2 = bf16_to_f32(cw[c * 4 + 2]), w3 = bf16_to_f32(cw[c * 4 + 3]);
+                float h0 = cs[c], h1 = cs[cdim_g + c], h2 = cs[2 * cdim_g + c];
+                for (int t = 0; t < T; t++) {
+                    float zt = (c < qdim_g) ? q_buf[t * qdim_g + c]
+                             : (c < qdim_g + kdim_g) ? k_buf[t * kdim_g + (c - qdim_g)]
+                             : v_buf[t * vdim_g + (c - qdim_g - kdim_g)];
+                    float acc = ((w0 * h0) + (w1 * h1)) + ((w2 * h2) + (w3 * zt));
+                    conv_o[t * cdim_g + c] = nc_silu_val(acc);
+                    h0 = h1; h1 = h2; h2 = zt;
+                }
+                cs[c] = h0; cs[cdim_g + c] = h1; cs[2 * cdim_g + c] = h2;
+            }
+
+            const float *sa = (const float *)blk->ssm_a.t->data;
+            const uint16_t *sdt = (const uint16_t *)blk->ssm_dt.t->data;
+            for (int t = 0; t < T; t++) {
+                const float *cr = conv_o + (size_t)t * (size_t)cdim_g;
+                for (int h = 0; h < H_g; h++) {
+                    const float *qs = cr + h * K_g;
+                    float *qd = qn + ((size_t)t * (size_t)H_g + (size_t)h) * (size_t)K_g;
+                    double qss = 0.0;
+                    for (int p = 0; p < K_g; p++) qss += (double)qs[p] * (double)qs[p];
+                    float qsc = 1.0f / (sqrtf((float)qss + 1e-6f) * sqrtf((float)K_g));
+                    for (int p = 0; p < K_g; p++) qd[p] = qs[p] * qsc;
+
+                    for (int u = 0; u < 3; u++) {
+                        const float *ks = cr + qdim_g + (u * H_g + h) * K_g;
+                        float *kd = kn + (((size_t)t * 3u + (size_t)u) * (size_t)H_g + (size_t)h) * (size_t)K_g;
+                        double kss = 0.0;
+                        for (int p = 0; p < K_g; p++) kss += (double)ks[p] * (double)ks[p];
+                        float ksc = 1.0f / sqrtf((float)kss + 1e-6f);
+                        for (int p = 0; p < K_g; p++) kd[p] = ks[p] * ksc;
+
+                        const float *vs = cr + qdim_g + kdim_g + (u * H_g + h) * V_g;
+                        float *vd = vn + (((size_t)t * 3u + (size_t)u) * (size_t)H_g + (size_t)h) * (size_t)V_g;
+                        memcpy(vd, vs, sizeof(float) * (size_t)V_g);
+                        bet[(t * 3 + u) * H_g + h] = nc_sigmoid_val(beta_b[t * 3 * H_g + u * H_g + h]);
+                    }
+                    float g_val = sa[h] * nc_softplus_val(alpha_b[t * H_g + h] + bf16_to_f32(sdt[h]));
+                    dec[t * H_g + h] = p_expf(g_val);
+                }
+            }
+
+            float *S_layer = rt->cpu_gdp_s + (size_t)blk->gdp_idx * (size_t)H_g * (size_t)V_g * (size_t)K_g;
+            nc_gdp_step_ref_cpu(qn, kn, vn, dec, bet, gate_b,
+                                (const uint16_t *)blk->ssm_norm.t->data,
+                                S_layer, ff_buf, sh->rms_eps, H_g, K_g, V_g, T, pos == 0);
+            nc_cpu_matvec(m->tp, blk->attn_output.t, ff_buf, delta, gdim, D, T);
+
+            free(gate_b); free(alpha_b); free(beta_b); free(conv_o);
+            free(qn); free(kn); free(vn); free(dec); free(bet);
+        } else {
+            int nh = sh->n_head, hd = sh->head_dim;
+            nc_cpu_matvec(m->tp, blk->attn_q.t, x_buf, q_buf, D, nh * hd, T);
+            nc_cpu_matvec(m->tp, blk->attn_k.t, x_buf, k_buf, D, hd,      T);
+            nc_cpu_matvec(m->tp, blk->attn_v.t, x_buf, v_buf, D, hd,      T);
+
+            float *kc = rt->cpu_mqa_k + (size_t)blk->mqa_idx * (size_t)rt->n_ctx * (size_t)hd;
+            float *vc = rt->cpu_mqa_v + (size_t)blk->mqa_idx * (size_t)rt->n_ctx * (size_t)hd;
+            memcpy(kc + (size_t)pos * (size_t)hd, k_buf, sizeof(float) * (size_t)T * (size_t)hd);
+            memcpy(vc + (size_t)pos * (size_t)hd, v_buf, sizeof(float) * (size_t)T * (size_t)hd);
+
+            float scale = 1.0f / sqrtf((float)hd);
+            float *scores = malloc(sizeof(float) * (size_t)(pos + T));
+            if (!scores) {
+                free(x_buf); free(short_buf); free(delta); free(delta2);
+                free(q_buf); free(k_buf); free(v_buf); free(ff_buf);
+                return false;
+            }
+            for (int t = 0; t < T; t++) {
+                int slen = pos + t + 1;
+                for (int h = 0; h < nh; h++) {
+                    const float *qh = q_buf + ((size_t)t * (size_t)nh + (size_t)h) * (size_t)hd;
+                    float gm = -1e38f;
+                    for (int tau = 0; tau < slen; tau++) {
+                        const float *kt = kc + (size_t)tau * (size_t)hd;
+                        float lane_s[32];
+                        for (int l = 0; l < 32; l++) {
+                            float ps = 0.0f;
+                            for (int d = l; d < hd; d += 32) ps = ps + (qh[d] * kt[d]);
+                            lane_s[l] = ps;
+                        }
+                        for (int off = 16; off > 0; off >>= 1)
+                            for (int l = 0; l < off; l++)
+                                lane_s[l] = lane_s[l] + lane_s[l + off];
+                        float sc = lane_s[0] * scale;
+                        scores[tau] = sc;
+                        if (sc > gm) gm = sc;
+                    }
+                    double zsum = 0.0;
+                    for (int tau = 0; tau < slen; tau++) {
+                        scores[tau] = p_expf(scores[tau] - gm);
+                        zsum += (double)scores[tau];
+                    }
+                    float inv_z = 1.0f / (float)zsum;
+                    float *odst = ff_buf + ((size_t)t * (size_t)nh + (size_t)h) * (size_t)hd;
+                    for (int d = 0; d < hd; d++) {
+                        float acc = 0.0f;
+                        for (int tau = 0; tau < slen; tau++)
+                            acc = acc + (scores[tau] * vc[(size_t)tau * (size_t)hd + (size_t)d]);
+                        odst[d] = acc * inv_z;
+                    }
+                }
+            }
+            free(scores);
+            nc_cpu_matvec(m->tp, blk->attn_output.t, ff_buf, delta, nh * hd, D, T);
+        }
+        nc_cpu_hc_write(H, delta, (const float *)blk->hc_attn_mix.t->data,
+                        (const uint16_t *)blk->hc_attn_write.t->data, D, T);
+
+        if (blk->ffn == '-') {
+            int n_ff = sh->n_ff_dense;
+            nc_cpu_hc_read(H, (const uint16_t *)blk->hc_ffn_read.t->data,
+                           (const uint16_t *)blk->ffn_norm.t->data,
+                           x_buf, sh->rms_eps, D, T);
+            nc_cpu_matvec(m->tp, blk->ffn_up.t, x_buf, ff_buf, D, n_ff, T);
+            for (int i = 0; i < T * n_ff; i++) ff_buf[i] = nc_clamped_relu2_scalar(ff_buf[i]);
+            nc_cpu_matvec(m->tp, blk->ffn_down.t, ff_buf, delta, n_ff, D, T);
+            nc_cpu_hc_write(H, delta, (const float *)blk->hc_ffn_mix.t->data,
+                            (const uint16_t *)blk->hc_ffn_write.t->data, D, T);
+        } else if (blk->ffn == 'E') {
+            int E = sh->n_expert, K_u = sh->n_expert_used, lat = sh->moe_latent, n_ff_e = sh->n_ff_exp;
+            nc_cpu_hc_read(H, (const uint16_t *)blk->hc_ffn_read.t->data,
+                           (const uint16_t *)blk->ffn_norm.t->data,
+                           x_buf, sh->rms_eps, D, T);
+            nc_cpu_matvec(m->tp, blk->ffn_up_shexp.t, x_buf, ff_buf, D, n_ff_e, T);
+            for (int i = 0; i < T * n_ff_e; i++) ff_buf[i] = nc_clamped_relu2_scalar(ff_buf[i]);
+            nc_cpu_matvec(m->tp, blk->ffn_down_shexp.t, ff_buf, delta, n_ff_e, D, T);
+
+            float *glogits = malloc(sizeof(float) * (size_t)T * (size_t)E);
+            float *z_lat   = malloc(sizeof(float) * (size_t)T * (size_t)lat);
+            if (!glogits || !z_lat) {
+                free(glogits); free(z_lat);
+                free(x_buf); free(short_buf); free(delta); free(delta2);
+                free(q_buf); free(k_buf); free(v_buf); free(ff_buf);
+                return false;
+            }
+            nc_cpu_matvec(m->tp, blk->ffn_gate_inp.t, short_buf, glogits, D, E, T);
+            nc_cpu_matvec(m->tp, blk->ffn_latent_down.t, short_buf, z_lat, D, lat, T);
+            nc_quantize_q8_cpu(z_lat, rt->h_zq, lat, T);
+
+            const float *rb = (const float *)blk->exp_probs_b.t->data;
+            const uint16_t *pm = &sh->perm[b * NEMOCHONK_MAX_EXPERTS];
+            int n_picks = 0;
+            for (int t = 0; t < T; t++) {
+                float sc[NEMOCHONK_MAX_EXPERTS], sel[NEMOCHONK_MAX_EXPERTS];
+                for (int e = 0; e < E; e++) {
+                    sc[e] = nc_sigmoid_val(glogits[t * E + e]);
+                    sel[e] = sc[e] + rb[e];
+                }
+                int win[32];
+                float rw[32], wsum = 0.0f;
+                for (int k = 0; k < K_u; k++) {
+                    int be = -1; float bv = -1e38f;
+                    for (int e = 0; e < E; e++) {
+                        if (sel[e] > bv) { bv = sel[e]; be = e; }
+                    }
+                    win[k] = be;
+                    sel[be] = -1e38f;
+                    rw[k] = sc[be];
+                    wsum = wsum + rw[k];
+                }
+                float inv_w = wsum > 0.0f ? (sh->routed_scale / wsum) : 0.0f;
+                for (int k = 0; k < K_u; k++) {
+                    int sl = (int)pm[win[k]];
+                    rt->h_weights[t * K_u + k] = rw[k] * inv_w;
+                    warm_picks[n_picks++] = (nc_warm_pick){ sl, t, k };
+                }
+            }
+            qsort(warm_picks, (size_t)n_picks, sizeof(warm_picks[0]), nc_cmp_warm_pick);
+            nc_warm_job wjob = {
+                .rt = rt, .blk_id = b, .picks = warm_picks,
+                .zq_all = rt->h_zq, .exp_out = rt->h_exp_out
+            };
+            if (m->tp && n_picks > 1)
+                tpool_run(m->tp, nc_warm_worker, &wjob, n_picks);
+            else
+                nc_warm_worker(&wjob, 0, n_picks);
+
+            for (int t = 0; t < T; t++) {
+                float *zl = z_lat + (size_t)t * (size_t)lat;
+                for (int d = 0; d < lat; d++) {
+                    float acc = 0.0f;
+                    for (int k = 0; k < K_u; k++) {
+                        acc = acc + (rt->h_weights[t * K_u + k] *
+                                     rt->h_exp_out[((size_t)t * (size_t)K_u + (size_t)k) * (size_t)lat + (size_t)d]);
+                    }
+                    zl[d] = acc;
+                }
+            }
+            nc_cpu_rmsnorm(z_lat, (const uint16_t *)blk->ffn_routed_norm.t->data,
+                           z_lat, sh->rms_eps, lat, T);
+            nc_cpu_matvec(m->tp, blk->ffn_latent_up.t, z_lat, delta2, lat, D, T);
+            for (int i = 0; i < T * D; i++) delta[i] = delta[i] + delta2[i];
+            nc_cpu_hc_write(H, delta, (const float *)blk->hc_ffn_mix.t->data,
+                            (const uint16_t *)blk->hc_ffn_write.t->data, D, T);
+            free(glogits);
+            free(z_lat);
+        }
+    }
+
+    if (want_logits || keep_all) {
+        int n_emit = keep_all ? T : 1;
+        const float *H_src = keep_all ? H : (H + (size_t)(T - 1) * 3u * (size_t)D);
+        nc_cpu_hc_read(H_src, (const uint16_t *)rt->hc_head_read.t->data,
+                       (const uint16_t *)rt->output_norm.t->data,
+                       x_buf, sh->rms_eps, D, n_emit);
+        nc_cpu_matvec(m->tp, rt->output.t, x_buf, logits_dst, D, sh->n_vocab, n_emit);
+    }
+
+    free(x_buf); free(short_buf); free(delta); free(delta2);
+    free(q_buf); free(k_buf); free(v_buf); free(ff_buf);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Public model_t Seam Hooks
+// -----------------------------------------------------------------------------
+float *model_nemochonk_forward(model_t *m, const int32_t *tokens, int n,
+                               int pos, bool want_logits, bool keep_all) {
+    nc_rt *rt = nc_of(m);
+    if (!rt || !tokens || n <= 0 || rt->dev_err) return NULL;
+    rt->last_ok = false;
+
+    if (pos < 0 || pos + n > rt->n_ctx) {
+        fprintf(stderr, "error: nemochonk forward pos=%d n=%d exceeds context %d\n",
+                pos, n, rt->n_ctx);
+        return NULL;
+    }
+    if (pos != 0 && pos != rt->cur_pos) {
+        fprintf(stderr, "error: nemochonk recurrent state cannot jump from pos %d to %d without reset at 0\n",
+                rt->cur_pos, pos);
+        return NULL;
+    }
+    for (int i = 0; i < n; i++) {
+        if (tokens[i] < 0 || tokens[i] >= rt->s.n_vocab) {
+            fprintf(stderr, "error: nemochonk token id %d out of [0, %d)\n", tokens[i], rt->s.n_vocab);
+            return NULL;
+        }
+    }
+
+    if (keep_all) {
+        if (n > rt->rows_cap) {
+            float *nr = realloc(rt->rows, sizeof(float) * (size_t)n * (size_t)rt->s.n_vocab);
+            if (!nr) return NULL;
+            rt->rows = nr;
+            rt->rows_cap = n;
+        }
+        rt->kept_n = n;
+    } else {
+        rt->kept_n = 0;
+    }
+
+    int done = 0;
+    while (done < n) {
+        int chunk = (n - done) < rt->max_chunk ? (n - done) : rt->max_chunk;
+        bool is_last = (done + chunk == n);
+        bool chunk_keep = keep_all;
+        bool chunk_want = !keep_all && want_logits && is_last;
+        float *dst = keep_all
+            ? (rt->rows + (size_t)done * (size_t)rt->s.n_vocab)
+            : m->logits;
+
+        bool ok = rt->on_cuda
+            ? nc_forward_chunk_cuda(rt, m, tokens + done, chunk, pos + done, chunk_want, chunk_keep, dst)
+            : nc_forward_chunk_cpu(rt, m, tokens + done, chunk, pos + done, chunk_want, chunk_keep, dst);
+        if (!ok) {
+            if (rt->on_cuda) rt->dev_err = true;
+            fprintf(stderr, "error: nemochonk forward failed at pos %d\n", pos + done);
+            return NULL;
+        }
+        done += chunk;
+    }
+
+    rt->cur_pos = pos + n;
+    rt->last_ok = true;
+    if (keep_all) {
+        memcpy(m->logits, rt->rows + (size_t)(n - 1) * (size_t)rt->s.n_vocab,
+               sizeof(float) * (size_t)rt->s.n_vocab);
+        return want_logits ? m->logits : NULL;
+    }
+    return want_logits ? m->logits : NULL;
+}
+
+float *model_nemochonk_row(model_t *m, int b) {
+    nc_rt *rt = nc_of(m);
+    if (!rt || !rt->rows || b < 0 || b >= rt->kept_n) return NULL;
+    return rt->rows + (size_t)b * (size_t)rt->s.n_vocab;
+}
+
+void model_nemochonk_free(model_t *m) {
+    nc_rt *rt = nc_of(m);
+    if (!rt) return;
+    if (rt->warm_locked && rt->locked_addr) {
+        plat_munlock(rt->locked_addr, rt->locked_len);
+    }
+    gpu_nc_host_free(rt->gpu, rt->h_slots, rt->p_slots);
+    gpu_nc_host_free(rt->gpu, rt->h_weights, rt->p_weights);
+    gpu_nc_host_free(rt->gpu, rt->h_zq, rt->p_zq);
+    gpu_nc_host_free(rt->gpu, rt->h_exp_out, rt->p_exp_out);
+    gpu_nc_host_free(rt->gpu, rt->h_hot_tasks, rt->p_hot_tasks);
+    if (rt->gpu) {
+        gpu_nc_free_ptr(rt->gpu, rt->d_scratch_arena);
+        gpu_nc_free_ptr(rt->gpu, rt->d_mqa_arena);
+        gpu_nc_free_ptr(rt->gpu, rt->d_gdp_arena);
+        gpu_nc_free_ptr(rt->gpu, rt->d_hot_arena);
+        gpu_nc_free_ptr(rt->gpu, rt->d_weights_arena);
+        gpu_nc_close(rt->gpu);
+    }
+    free(rt->rows);
+    free(rt->cpu_gdp_s);
+    free(rt->cpu_gdp_conv);
+    free(rt->cpu_mqa_k);
+    free(rt->cpu_mqa_v);
+    free(rt->cpu_H);
+    free(rt->cpu_scratch);
+    free(rt->worker_h);
+    free(rt->worker_hq);
+    free(rt);
+    m->nemochonk = NULL;
+}
+
+bool model_nemochonk_cuda(const model_t *m) {
+    const nc_rt *rt = nc_of(m);
+    return rt && rt->on_cuda;
+}
+
+int model_nemochonk_n_block(const model_t *m) {
+    const nc_rt *rt = nc_of(m);
+    return rt ? rt->s.n_trunk : 0;
+}
+
+int model_nemochonk_moe_layers(const model_t *m) {
+    const nc_rt *rt = nc_of(m);
+    return rt ? rt->s.n_moe_blocks : 0;
+}
+
+int model_nemochonk_moe_host_layers(const model_t *m) {
+    const nc_rt *rt = nc_of(m);
+    if (!rt) return 0;
+    int n = 0;
+    for (int b = 0; b < rt->s.n_trunk; b++) {
+        if (rt->s.block_ffn[b] == 'E' && rt->s.eff_hot[b] < rt->s.n_expert) n++;
+    }
+    return n;
+}
+
+int model_nemochonk_moe_hot_total(const model_t *m) {
+    const nc_rt *rt = nc_of(m);
+    if (!rt || !rt->on_cuda) return 0;
+    int tot = 0;
+    for (int b = 0; b < rt->s.n_trunk; b++) {
+        if (rt->s.block_ffn[b] == 'E') tot += (int)rt->s.eff_hot[b];
+    }
+    return tot;
+}
+
+bool model_nemochonk_last_ok(const model_t *m) {
+    const nc_rt *rt = nc_of(m);
+    return rt && rt->last_ok;
+}
+
+bool model_nemochonk_device_failed(const model_t *m) {
+    const nc_rt *rt = nc_of(m);
+    return rt && rt->dev_err;
+}
+
+const char *model_nemochonk_route_detail(const model_t *m) {
+    const nc_rt *rt = nc_of(m);
+    return rt ? rt->route_detail : "";
+}
+
+void model_nemochonk_each_host_range(const model_t *m,
+                                     void (*fn)(const void *addr, size_t len, void *ctx),
+                                     void *ctx) {
+    const nc_rt *rt = nc_of(m);
+    if (!rt || !fn) return;
+    size_t map0_sz = 0;
+    const void *map0 = gguf_map_part(&m->gf, 0, &map0_sz);
+    if (!map0 || !map0_sz) return;
+    if (!rt->on_cuda) {
+        fn(map0, map0_sz, ctx);
+        return;
+    }
+    if (rt->s.warm_region_offset > 0 && rt->s.warm_region_offset < map0_sz) {
+        fn((const uint8_t *)map0 + rt->s.warm_region_offset,
+           map0_sz - (size_t)rt->s.warm_region_offset, ctx);
+    }
+}

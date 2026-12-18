@@ -589,7 +589,7 @@ static uint64_t model_identity(const model_t *m, const tokenizer *tok, bool prio
 // Not while a sparse-attention index lives beside the KV rows (R22.11): a
 // snapshot copies the rows and not the index.
 static bool pfx_tier_serves(const model_t *m) {
-    return m && !m->ink2 && !model_qsa_state_live(m);
+    return m && !m->ink2 && !m->nemochonk && !model_qsa_state_live(m);
 }
 
 static int pfx_rows(const model_t *m, int l, int n) {
@@ -3659,7 +3659,7 @@ int engine_draft_k(const engine *e) {
 
 bool engine_cuda_full(const engine *e) {
     const model_t *m = e->m;
-    return m && !m->ink2 && !strcmp(model_backend_name(m), "cuda") && m->gpu_layers >= m->n_layer;
+    return m && !m->ink2 && !m->nemochonk && !strcmp(model_backend_name(m), "cuda") && m->gpu_layers >= m->n_layer;
 }
 
 void engine_note_draft_route(engine *e) {
