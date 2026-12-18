@@ -412,6 +412,7 @@ TEST_SLOW_NOTE = $(TEST_BATCH:test-batch%=test-slow-note%)
 TEST_NEMOCHONK_M1 = $(TEST_BATCH:test-batch%=test-nemochonk-m1-bin%)
 TEST_NEMOCHONK_M2 = $(TEST_BATCH:test-batch%=test-nemochonk-m2-bin%)
 TEST_NEMOCHONK_M3 = $(TEST_BATCH:test-batch%=test-nemochonk-m3-bin%)
+TEST_NEMOCHONK_M4 = $(TEST_BATCH:test-batch%=test-nemochonk-m4-bin%)
 
 # Every module header, so a change to any of them rebuilds. runner.h was one
 # file until 0.1.5; the split (RNR-018) would otherwise have quietly narrowed
@@ -590,7 +591,7 @@ TEST_NEMOCHONK_M1_SRC = tests/test_nemochonk_m1.c $(OBJDIR)/nemochonk_derive.o $
 $(TEST_NEMOCHONK_M1): $(TEST_NEMOCHONK_M1_SRC) $(HDR)
 	$(CC) $(QUANTIZE_CFLAGS) -I src $(TEST_NEMOCHONK_M1_SRC) -o $@ $(LDFLAGS)
 
-.PHONY: test-nemochonk-m1 test-nemochonk-m2 test-nemochonk-m3
+.PHONY: test-nemochonk-m1 test-nemochonk-m2 test-nemochonk-m3 test-nemochonk-m4
 test-nemochonk-m1: $(TEST_NEMOCHONK_M1)
 	./$(TEST_NEMOCHONK_M1)
 
@@ -612,6 +613,16 @@ $(TEST_NEMOCHONK_M3): $(TEST_NEMOCHONK_M3_SRC) $(HDR)
 
 test-nemochonk-m3: $(TEST_NEMOCHONK_M3)
 	./$(TEST_NEMOCHONK_M3)
+
+TEST_NEMOCHONK_M4_SRC = tests/test_nemochonk_m4.c $(OBJDIR)/nemochonk_derive.o \
+                        $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o \
+                        $(OBJDIR)/sample.o $(OBJDIR)/vramreg.o $(OBJDIR)/json.o $(OBJDIR)/envelope.o \
+                        $(OBJDIR)/ed25519.o $(MLDSA_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(QUANTS_OBJ) $(PMATH_OBJ) $(GPU_OBJ)
+$(TEST_NEMOCHONK_M4): $(TEST_NEMOCHONK_M4_SRC) $(HDR)
+	$(CC) $(QUANTIZE_CFLAGS) -I src $(TEST_NEMOCHONK_M4_SRC) -o $@ $(LDFLAGS)
+
+test-nemochonk-m4: $(TEST_NEMOCHONK_M4)
+	./$(TEST_NEMOCHONK_M4)
 
 # R6.115: SSM_PRECISE in src/model.c uses float_control(precise, on) plus clang fp contract(off). Under -ffast-math
 # (which implies -ffp-contract=fast) clang ignores contraction pragmas unless -ffp-contract=fast-honor-pragmas is
@@ -5790,7 +5801,7 @@ clean:
 	      $(TEST_BUDGET) $(TEST_ATTRIB) $(TEST_MSG_OOM) $(TEST_SESSION_DF) $(TEST_STOP_CONSTRAINT) $(TEST_ROPE_YARN) $(TEST_LONGROPE) $(TEST_PREFILL_BATCH) $(TEST_CUDA_LONGROPE) $(TEST_CUDA_BATCH_COLS) $(TEST_CUDA_BATCH_Q35) $(TEST_ATTN_SCALE) $(TEST_DOT_ROUTE) \
 	      $(TMPL_CONF_RENDER) \
 	      $(TEST_SPLIT_GUARD) split-guard.out test-swap-race-bin test-tokenizer-race-bin test-inkling2-threads-tsan-bin test-decide-race-bin test-decide-race-gpu-bin \
-	      runner-gpu-stub $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3)
+	      runner-gpu-stub $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4)
 	rm -rf test-attn
 	rm -rf .build
 	rm -f shared-noid.out
@@ -6221,7 +6232,7 @@ ROOT_TEST_BINS = $(RUNNER_NO_MANIFEST) runner-no-write-timeout runner-sigpipe-de
     $(TEST_INK2_POOL_BENCH_BIN) $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_MODEL_LOAD_FAILURE) \
     $(TEST_MODEL_LOAD_OOM) $(TEST_MV_SCRATCH) $(TEST_MOE_HOST_BRIDGE) $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) \
     $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_METAL_SHADERS) $(TEST_METAL_ACT) $(TEST_METAL_KVFP4) $(TEST_METAL_KQUANTS) \
-    $(TEST_METAL_OWNERSHIP) $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3)
+    $(TEST_METAL_OWNERSHIP) $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4)
 # The wait: make compares whole seconds, so a root binary of the old
 # configuration linked in the second the stamp is written (and not rebuilt by
 # the run that switched) would be as new as the stamp and called up to date in

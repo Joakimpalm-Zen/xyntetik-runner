@@ -17922,9 +17922,15 @@ gpu_nc *gpu_nc_open(void) {
         [GPU_NC_K_MQA_DENSE] = "nc_mqa_dense_causal",
         [GPU_NC_K_MOE_ROUTE] = "nc_moe_route_and_quant",
         [GPU_NC_K_QUANT_Q8]  = "nc_quantize_q8_rows",
-        [GPU_NC_K_MXFP4_W1]  = "nc_mxfp4_hot_w1_act",
-        [GPU_NC_K_MXFP4_W2]  = "nc_mxfp4_hot_w2",
-        [GPU_NC_K_MOE_COMB]  = "nc_moe_combine_topk",
+        [GPU_NC_K_MXFP4_W1]      = "nc_mxfp4_hot_w1_act",
+        [GPU_NC_K_MXFP4_W2]      = "nc_mxfp4_hot_w2",
+        [GPU_NC_K_MOE_COMB]      = "nc_moe_combine_topk",
+        [GPU_NC_K_LAYERNORM]     = "nc_layernorm_rows",
+        [GPU_NC_K_MQA_STORE_FP8] = "nc_mqa_store_fp8",
+        [GPU_NC_K_DSA_PREP_Q]    = "nc_dsa_prep_q_fp8",
+        [GPU_NC_K_DSA_SCORE]     = "nc_dsa_score_keys",
+        [GPU_NC_K_DSA_TOPK]      = "nc_dsa_topk_select",
+        [GPU_NC_K_MQA_SPARSE]    = "nc_mqa_sparse_attn",
     };
     for (int i = 0; i < GPU_NC_K_COUNT; i++) {
         if (cu.ModuleGetFunction(&g->fn[i], g->mod, k_names[i]) != 0 || !g->fn[i]) {

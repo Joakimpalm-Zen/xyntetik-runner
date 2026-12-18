@@ -76,4 +76,16 @@ bool nc_test_gdp_recur_cuda(const float *q, const float *k, const float *v,
                             float *S_state, float *gdp_out, float rms_eps,
                             int H, int K_qk, int V_dim, int T, bool reset_state);
 
+// Milestone 4 FP8 (E4M3FN) Sparse-MQA + DSA Indexer helpers & test hooks.
+float   nc_fp8_group_scale_cpu(float amax);
+uint8_t nc_f32_to_e4m3fn_cpu(float x);
+float   nc_e4m3fn_to_f32_cpu(uint8_t b);
+
+void nc_dsa_topk_select_cpu(const float *scores, int32_t *sel_out, int seq_len, int K_top);
+bool nc_test_dsa_topk_cuda(const float *scores, int32_t *sel_out, int seq_len, int K_top);
+
+void model_nemochonk_mqa_tap(model_t *m, bool enable, int mqa_idx, int target_pos,
+                             float *scores_out, int score_cap,
+                             int32_t *keys_out, int keys_cap);
+
 #endif
