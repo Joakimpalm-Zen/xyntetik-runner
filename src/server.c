@@ -296,7 +296,7 @@ static char *message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
         // a result is a <tool_response> block in a user turn, not a plain one
         tool_result_wrap(tmpl, txt.s ? txt.s : "", &b);
     } else if ((tmpl == TMPL_MISTRAL || tmpl == TMPL_MISTRAL_NEMO ||
-                tmpl == TMPL_MISTRAL_SYS) && !strcmp(role, "tool")) {
+                tmpl == TMPL_MISTRAL_SYS || tmpl == TMPL_MISTRAL_V15) && !strcmp(role, "tool")) {
         // Mistral's result block names the call it answers
         tool_result_wrap_id(tmpl, txt.s ? txt.s : "",
                             jv_str(jv_get(msg, "tool_call_id"), NULL), &b);
@@ -344,6 +344,11 @@ static char *message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
             free(txt.s);
             if (failed) { free(b.s); *oom = true; return NULL; }
             return b.s;
+        } else if (tmpl == TMPL_MISTRAL_V15 && !strcmp(role, "assistant") &&
+                   reason && *reason) {
+            prompt_lit(&b, "[THINK]");
+            sb_put(&b, reason, reason_n);
+            prompt_lit(&b, "[/THINK]");
         } else if (tmpl_granite42_like(tmpl) && !strcmp(role, "assistant") &&
                    reason && reason[strspn(reason, " \t\n\r\f\v")]) {
             // granite 4.2 folds a non-blank reasoning_content in as
@@ -489,7 +494,9 @@ static bool validate_chat_messages(const jv *msgs, int tmpl, char *err, size_t e
                 jv *parsed = args && args->type == J_STR
                     ? json_parse(args->str, strlen(args->str)) : NULL;
                 bool valid = (parsed && parsed->type == J_OBJ) ||
-                    (tmpl == TMPL_INKLING2 && args && args->type == J_STR && !args->str[0]);
+                    ((tmpl == TMPL_INKLING2 || tmpl == TMPL_MISTRAL_V15) &&
+                     args && args->type == J_STR && !args->str[0]) ||
+                    (tmpl == TMPL_MISTRAL_V15 && args && args->type == J_OBJ);
                 jv_free(parsed);
                 if (!valid) {
                     snprintf(err, err_cap,
@@ -531,6 +538,16 @@ static bool validate_chat_messages(const jv *msgs, int tmpl, char *err, size_t e
                              "messages[%d].content[%d] must be a typed object",
                              i, k);
                     return false;
+                }
+                if (tmpl == TMPL_MISTRAL_V15 && is_assistant && !strcmp(type, "thinking")) {
+                    jv *th = jv_get(part, "thinking");
+                    if (!th || th->type != J_STR) {
+                        snprintf(err, err_cap,
+                                 "messages[%d].content[%d].thinking must be a string",
+                                 i, k);
+                        return false;
+                    }
+                    continue;
                 }
                 if (strcmp(type, "text")) {
                     char te[ERR_ECHO_CAP];
@@ -922,6 +939,11 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
             cm[n_cm++] = (chat_msg){ .role = role, .content = "", .name = turn_name,
                                     .source = msgs->items[i],
                                     .effort = req_inkling_effort(req) };
+            continue;
+        }
+        if (s->tmpl == TMPL_MISTRAL_V15) {
+            cm[n_cm++] = (chat_msg){ .role = role, .content = "", .name = turn_name,
+                                    .source = msgs->items[i] };
             continue;
         }
         if (s->tmpl == TMPL_QWEN4) {

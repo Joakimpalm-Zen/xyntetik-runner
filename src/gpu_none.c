@@ -2,6 +2,7 @@
 // CUDA (cuda.c) and Metal (metal.m) implement this same interface.
 #include "gpu.h"
 #include <stdio.h>
+#include <stdlib.h>
 
 bool gpu_available(char *name, int cap) {
     (void)name; (void)cap;
@@ -709,3 +710,25 @@ bool gpu_ink2_attn(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, const int *pos,
     (void)nh; (void)nkv; (void)hd; (void)window; (void)global; (void)ext; (void)scale;
     return false;
 }
+
+gpu_nc *gpu_nc_open(void) { return NULL; }
+void    gpu_nc_close(gpu_nc *g) { (void)g; }
+bool    gpu_nc_activate(gpu_nc *g) { (void)g; return false; }
+bool    gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes) { (void)g; if (dptr) *dptr = 0; (void)nbytes; return false; }
+void    gpu_nc_free_ptr(gpu_nc *g, uint64_t dptr) { (void)g; (void)dptr; }
+void   *gpu_nc_host_alloc(gpu_nc *g, size_t nbytes, bool *pinned_out) { (void)g; if (pinned_out) *pinned_out = false; return nbytes ? malloc(nbytes) : NULL; }
+void    gpu_nc_host_free(gpu_nc *g, void *ptr, bool pinned) { (void)g; (void)pinned; free(ptr); }
+bool    gpu_nc_htod(gpu_nc *g, uint64_t dst, const void *src, size_t nbytes) { (void)g; (void)dst; (void)src; (void)nbytes; return false; }
+bool    gpu_nc_htod_async(gpu_nc *g, uint64_t dst, const void *src, size_t nbytes, int stream_id) { (void)g; (void)dst; (void)src; (void)nbytes; (void)stream_id; return false; }
+bool    gpu_nc_dtoh(gpu_nc *g, void *dst, uint64_t src, size_t nbytes) { (void)g; (void)dst; (void)src; (void)nbytes; return false; }
+bool    gpu_nc_dtoh_async(gpu_nc *g, void *dst, uint64_t src, size_t nbytes, int stream_id) { (void)g; (void)dst; (void)src; (void)nbytes; (void)stream_id; return false; }
+bool    gpu_nc_dtod_async(gpu_nc *g, uint64_t dst, uint64_t src, size_t nbytes, int stream_id) { (void)g; (void)dst; (void)src; (void)nbytes; (void)stream_id; return false; }
+bool    gpu_nc_memset_zero(gpu_nc *g, uint64_t dst, size_t nbytes) { (void)g; (void)dst; (void)nbytes; return false; }
+bool    gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
+                      unsigned bx, unsigned by, unsigned bz, unsigned smem,
+                      int stream_id, void **args) {
+    (void)g; (void)kid; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; (void)smem; (void)stream_id; (void)args;
+    return false;
+}
+bool    gpu_nc_sync_stream(gpu_nc *g, int stream_id) { (void)g; (void)stream_id; return false; }
+bool    gpu_nc_sync(gpu_nc *g) { (void)g; return false; }

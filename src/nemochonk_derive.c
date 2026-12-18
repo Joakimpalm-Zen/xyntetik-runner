@@ -1,0 +1,2628 @@
+// NemoChonk-Nano-95B-A7B-Preview ("nemochonk") native foundry ingestion:
+// multi-shard .safetensors + params.json + tekken.json -> .gguf / .xrgguf.
+//
+// Compiled with QUANTIZE_CFLAGS (-fno-fast-math -ffp-contract=off) so BF16->Q8_0
+// quantization, lossless MXFP4 nibble repacking, wide-residual transforms, and
+// deterministic uint16_t[E] router permutation computation are bit-identical
+// across hosts and compilers.
+#include "nemochonk.h"
+
+#include "compat.h"
+#include "envelope.h"
+#include "fp16.h"
+#include "json.h"
+#include "pmath.h"
+#include "quants.h"
+#include "runner.h"
+#include "tpool.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <math.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#if defined(__x86_64__) || defined(__i386__)
+#include <xmmintrin.h>
+static inline unsigned nc_ftz_clear(void) {
+    unsigned csr = _mm_getcsr();
+    _mm_setcsr(csr & ~0x8040u);
+    return csr;
+}
+static inline void nc_ftz_restore(unsigned csr) { _mm_setcsr(csr); }
+#else
+static inline unsigned nc_ftz_clear(void) { return 0; }
+static inline void nc_ftz_restore(unsigned csr) { (void)csr; }
+#endif
+
+// ------------------------------------------------------------------
+// Canonical Mistral Tekken v15 chat template (reasoning_effort default "high")
+// ------------------------------------------------------------------
+static const char NC_CHAT_TEMPLATE_V15[] =
+    "{%- if reasoning_effort is not defined or reasoning_effort is none %}\n"
+    "    {%- set reasoning_effort = 'high' %}\n"
+    "{%- endif %}\n"
+    "{%- if reasoning_effort not in ['low', 'high', 'max'] %}\n"
+    "    {{- raise_exception('reasoning_effort should be one of low, high, max, got ' + reasoning_effort|string + '.') }}\n"
+    "{%- endif %}\n"
+    "{{- bos_token }}\n"
+    "{%- if messages[0]['role'] == 'system' %}\n"
+    "    {{- '[SYSTEM_PROMPT]' + messages[0]['content'] + '[/SYSTEM_PROMPT]' }}\n"
+    "    {%- set loop_messages = messages[1:] %}\n"
+    "{%- else %}\n"
+    "    {%- set loop_messages = messages %}\n"
+    "{%- endif %}\n"
+    "{%- if tools is defined and tools is not none and tools|length > 0 %}\n"
+    "    {{- '[AVAILABLE_TOOLS]' + (tools|tojson) + '[/AVAILABLE_TOOLS]' }}\n"
+    "{%- endif %}\n"
+    "{{- '[MODEL_SETTINGS]{\"reasoning_effort\": \"' + reasoning_effort + '\"}[/MODEL_SETTINGS]' }}\n"
+    "{%- for message in loop_messages %}\n"
+    "    {%- if message['role'] == 'user' %}\n"
+    "        {{- '[INST]' + message['content'] + '[/INST]' }}\n"
+    "    {%- elif message['role'] == 'assistant' %}\n"
+    "        {%- if message['reasoning_content'] is defined and message['reasoning_content'] %}\n"
+    "            {{- '[THINK]' + message['reasoning_content'] + '[/THINK]' }}\n"
+    "        {%- endif %}\n"
+    "        {%- if message['content'] is defined and message['content'] %}\n"
+    "            {{- message['content'] }}\n"
+    "        {%- endif %}\n"
+    "        {%- if message['tool_calls'] is defined and message['tool_calls'] %}\n"
+    "            {%- for tool in message['tool_calls'] %}\n"
+    "                {{- '[TOOL_CALLS]' + tool['function']['name'] + '[ARGS]' + (tool['function']['arguments'] if tool['function']['arguments'] is string else (tool['function']['arguments']|tojson)) }}\n"
+    "            {%- endfor %}\n"
+    "        {%- endif %}\n"
+    "        {{- eos_token }}\n"
+    "    {%- elif message['role'] == 'tool' %}\n"
+    "        {{- '[TOOL_RESULTS]' + (message['content']|string) + '[/TOOL_RESULTS]' }}\n"
+    "    {%- endif %}\n"
+    "{%- endfor %}\n";
+
+// ------------------------------------------------------------------
+// Small helpers: BF16, FNV-1a-64, Q8_0, and lossless MXFP4 repacking
+// ------------------------------------------------------------------
+typedef struct { f16_t d; int8_t qs[32]; } nc_q8_0_block;
+typedef struct { uint8_t e; uint8_t qs[16]; } nc_mxfp4_block;
+
+static inline uint16_t nc_f32_to_bf16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return (uint16_t)(u >> 16);
+}
+
+static inline float nc_sigmoid(float x) {
+    return 1.0f / (1.0f + p_expf(-x));
+}
+
+static uint64_t nc_fnv1a64(uint64_t h, const void *buf, size_t n) {
+    const uint8_t *p = (const uint8_t *)buf;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void nc_quantize_bf16_row_q8_0(const uint16_t *src_bf16, uint8_t *dst, int n) {
+    nc_q8_0_block *b = (nc_q8_0_block *)dst;
+    for (int i = 0; i < n / 32; i++, b++) {
+        const uint16_t *sp = src_bf16 + i * 32;
+        float xp[32];
+        float amax = 0.0f;
+        for (int j = 0; j < 32; j++) {
+            float v = bf16_to_f32(sp[j]);
+            xp[j] = v;
+            float av = fabsf(v);
+            if (av > amax) amax = av;
+        }
+        float d = amax / 127.0f;
+        float id = d ? 1.0f / d : 0.0f;
+        b->d = f32_to_f16_soft(d);
+        for (int j = 0; j < 32; j++) b->qs[j] = (int8_t)roundf(xp[j] * id);
+    }
+}
+
+// Lossless MXFP4 block-32 nibble repack:
+// Safetensors packs adjacent weights (2*j in low nibble, 2*j+1 in high nibble)
+// in `packed` [rows, cols/2] with `scales` [rows, cols/32] UE8M0 bytes.
+// Runner/GGUF T_MXFP4 (`block_mxfp4`, 17 B / 32 weights) stores `e = scale`
+// followed by half-split nibbles `qs[j] = code[j] | (code[j + 16] << 4)`.
+static void nc_repack_mxfp4_matrix(const uint8_t *packed, const uint8_t *scales,
+                                   uint8_t *dst, int64_t rows, int64_t cols) {
+    const int64_t blocks_per_row = cols / 32;
+    for (int64_t r = 0; r < rows; r++) {
+        const uint8_t *rp = packed + r * (cols / 2);
+        const uint8_t *rs = scales + r * blocks_per_row;
+        nc_mxfp4_block *out = (nc_mxfp4_block *)(dst + r * blocks_per_row * 17);
+        for (int64_t b = 0; b < blocks_per_row; b++) {
+            const uint8_t *pb = rp + b * 16;
+            out[b].e = rs[b];
+            for (int j = 0; j < 8; j++) {
+                uint8_t lo_pair = pb[j];
+                uint8_t hi_pair = pb[j + 8];
+                uint8_t c_2j     = lo_pair & 0x0Fu;
+                uint8_t c_2j1    = (lo_pair >> 4) & 0x0Fu;
+                uint8_t c_2j_16  = hi_pair & 0x0Fu;
+                uint8_t c_2j1_16 = (hi_pair >> 4) & 0x0Fu;
+                out[b].qs[2 * j]     = (uint8_t)(c_2j  | (c_2j_16  << 4));
+                out[b].qs[2 * j + 1] = (uint8_t)(c_2j1 | (c_2j1_16 << 4));
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// Multi-shard .safetensors read-only mmap store
+// ------------------------------------------------------------------
+enum { NC_ST_BF16 = 0, NC_ST_F32 = 1, NC_ST_U8 = 2, NC_ST_F16 = 3, NC_ST_OTHER = 4 };
+
+typedef struct {
+    char          *name;
+    int            dtype;
+    int            n_dims;
+    int64_t        shape[4];
+    const uint8_t *data;
+    uint64_t       nbytes;
+} nc_st_tensor;
+
+typedef struct {
+    void  *map;
+    size_t size;
+} nc_st_shard;
+
+typedef struct {
+    char         dir[3584];
+    nc_st_shard  shards[32];
+    int          n_shards;
+    nc_st_tensor *tensors;
+    int          n_tensors;
+    int          cap_tensors;
+    int         *htab;       // open-addressed index into tensors[], -1 = empty
+    uint32_t     hmask;
+} nc_st_store;
+
+static void nc_st_close(nc_st_store *st) {
+    if (!st) return;
+    for (int i = 0; i < st->n_tensors; i++) free(st->tensors[i].name);
+    free(st->tensors);
+    free(st->htab);
+    for (int i = 0; i < st->n_shards; i++) {
+        if (st->shards[i].map) plat_munmap(st->shards[i].map, st->shards[i].size);
+    }
+    memset(st, 0, sizeof *st);
+}
+
+static char *nc_read_small_file(const char *path, size_t max_bytes, size_t *out_len) {
+    FILE *f = plat_fopen(path, "rb");
+    if (!f) return NULL;
+    uint64_t sz = 0;
+    if (!plat_file_size(f, &sz) || sz > max_bytes) { fclose(f); return NULL; }
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t rd = fread(buf, 1, (size_t)sz, f);
+    bool ok = rd == (size_t)sz && !ferror(f);
+    fclose(f);
+    if (!ok) { free(buf); return NULL; }
+    buf[rd] = 0;
+    if (out_len) *out_len = rd;
+    return buf;
+}
+
+bool nemochonk_derive_is_checkpoint(const char *path) {
+    if (!path || !*path) return false;
+    plat_stat_t st;
+    if (plat_stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        char p[4096];
+        snprintf(p, sizeof p, "%s/params.json", path);
+        return plat_file_readable(p);
+    }
+    size_t n = strlen(path);
+    if (n > 12 && !strcmp(path + n - 12, ".safetensors")) return true;
+    if (n >= 11 && !strcmp(path + n - 11, "params.json")) return true;
+    return false;
+}
+
+static const nc_st_tensor *nc_st_find(const nc_st_store *st, const char *name) {
+    if (!st->htab) return NULL;
+    uint64_t h = nc_fnv1a64(14695981039346656037ULL, name, strlen(name));
+    uint32_t slot = (uint32_t)h & st->hmask;
+    for (;;) {
+        int idx = st->htab[slot];
+        if (idx < 0) return NULL;
+        if (!strcmp(st->tensors[idx].name, name)) return &st->tensors[idx];
+        slot = (slot + 1u) & st->hmask;
+    }
+}
+
+static bool nc_st_index_rebuild(nc_st_store *st) {
+    uint32_t cap = 1024;
+    while ((int)cap < st->n_tensors * 2) cap <<= 1;
+    free(st->htab);
+    st->htab = malloc(sizeof(int) * cap);
+    if (!st->htab) return false;
+    for (uint32_t i = 0; i < cap; i++) st->htab[i] = -1;
+    st->hmask = cap - 1u;
+    for (int i = 0; i < st->n_tensors; i++) {
+        const char *nm = st->tensors[i].name;
+        uint64_t h = nc_fnv1a64(14695981039346656037ULL, nm, strlen(nm));
+        uint32_t slot = (uint32_t)h & st->hmask;
+        while (st->htab[slot] >= 0) {
+            if (!strcmp(st->tensors[st->htab[slot]].name, nm)) {
+                fprintf(stderr, "error: duplicate safetensors tensor '%s'\n", nm);
+                return false;
+            }
+            slot = (slot + 1u) & st->hmask;
+        }
+        st->htab[slot] = i;
+    }
+    return true;
+}
+
+static bool nc_st_add_shard(nc_st_store *st, const char *shard_path) {
+    if (st->n_shards >= (int)(sizeof st->shards / sizeof st->shards[0])) {
+        fprintf(stderr, "error: too many safetensors shards at %s\n", shard_path);
+        return false;
+    }
+    size_t sz = 0;
+    void *map = plat_mmap_ro(shard_path, &sz);
+    if (!map || sz < 16) {
+        if (map) plat_munmap(map, sz);
+        fprintf(stderr, "error: cannot mmap safetensors shard %s\n", shard_path);
+        return false;
+    }
+    st->shards[st->n_shards].map = map;
+    st->shards[st->n_shards].size = sz;
+    st->n_shards++;
+
+    uint64_t hlen = 0;
+    memcpy(&hlen, map, 8);
+    if (hlen > (128ULL << 20) || 8ULL + hlen > (uint64_t)sz) {
+        fprintf(stderr, "error: malformed safetensors header in %s\n", shard_path);
+        return false;
+    }
+    jv *hdr = json_parse((const char *)map + 8, (size_t)hlen);
+    if (!hdr || hdr->type != J_OBJ) {
+        jv_free(hdr);
+        fprintf(stderr, "error: invalid safetensors JSON header in %s\n", shard_path);
+        return false;
+    }
+    const uint8_t *data_base = (const uint8_t *)map + 8 + (size_t)hlen;
+    const uint64_t data_avail = (uint64_t)sz - 8ULL - hlen;
+
+    for (int i = 0; i < hdr->n; i++) {
+        const char *k = hdr->keys[i];
+        if (!strcmp(k, "__metadata__")) continue;
+        jv *e = hdr->items[i];
+        if (!e || e->type != J_OBJ) { jv_free(hdr); return false; }
+        const char *dt = jv_str(jv_get(e, "dtype"), "");
+        int dtype = !strcmp(dt, "BF16") ? NC_ST_BF16
+                  : !strcmp(dt, "F32")  ? NC_ST_F32
+                  : !strcmp(dt, "U8")   ? NC_ST_U8
+                  : !strcmp(dt, "F16")  ? NC_ST_F16 : NC_ST_OTHER;
+        uint64_t esz = (dtype == NC_ST_BF16 || dtype == NC_ST_F16) ? 2ULL
+                     : (dtype == NC_ST_F32) ? 4ULL
+                     : (dtype == NC_ST_U8)  ? 1ULL : 0ULL;
+        jv *sh = jv_get(e, "shape");
+        jv *off = jv_get(e, "data_offsets");
+        if (!sh || sh->type != J_ARR || sh->n < 1 || sh->n > 4 ||
+            !off || off->type != J_ARR || off->n != 2 || esz == 0) {
+            fprintf(stderr, "error: unsupported safetensors entry '%s' (dtype %s)\n", k, dt);
+            jv_free(hdr);
+            return false;
+        }
+        uint64_t a = (uint64_t)off->items[0]->num;
+        uint64_t b = (uint64_t)off->items[1]->num;
+        if (b < a || b > data_avail) {
+            fprintf(stderr, "error: out-of-bounds tensor '%s' in %s\n", k, shard_path);
+            jv_free(hdr);
+            return false;
+        }
+        uint64_t nelem = 1;
+        int64_t shape[4] = { 1, 1, 1, 1 };
+        for (int d = 0; d < sh->n; d++) {
+            int64_t dim = (int64_t)sh->items[d]->num;
+            if (dim <= 0) { jv_free(hdr); return false; }
+            shape[d] = dim;
+            nelem *= (uint64_t)dim;
+        }
+        if (nelem * esz != b - a) {
+            fprintf(stderr, "error: size mismatch on tensor '%s' in %s\n", k, shard_path);
+            jv_free(hdr);
+            return false;
+        }
+        if (st->n_tensors == st->cap_tensors) {
+            int ncap = st->cap_tensors ? st->cap_tensors * 2 : 1024;
+            nc_st_tensor *grown = realloc(st->tensors, sizeof(*grown) * (size_t)ncap);
+            if (!grown) { jv_free(hdr); return false; }
+            st->tensors = grown;
+            st->cap_tensors = ncap;
+        }
+        nc_st_tensor *t = &st->tensors[st->n_tensors];
+        t->name = strdup(k);
+        if (!t->name) { jv_free(hdr); return false; }
+        t->dtype = dtype;
+        t->n_dims = sh->n;
+        for (int d = 0; d < 4; d++) t->shape[d] = shape[d];
+        t->data = data_base + a;
+        t->nbytes = b - a;
+        st->n_tensors++;
+    }
+    jv_free(hdr);
+    return true;
+}
+
+static bool nc_st_open(nc_st_store *st, const char *src_path) {
+    memset(st, 0, sizeof *st);
+    plat_stat_t sb;
+    const char *explicit_shard = NULL;
+    if (plat_stat(src_path, &sb) == 0 && S_ISDIR(sb.st_mode)) {
+        snprintf(st->dir, sizeof st->dir, "%s", src_path);
+        size_t dl = strlen(st->dir);
+        while (dl > 1 && (st->dir[dl - 1] == '/' || st->dir[dl - 1] == '\\'))
+            st->dir[--dl] = 0;
+    } else {
+        const char *slash = strrchr(src_path, '/');
+        const char *bslash = strrchr(src_path, '\\');
+        if (bslash && (!slash || bslash > slash)) slash = bslash;
+        if (slash) {
+            size_t dl = (size_t)(slash - src_path);
+            if (dl >= sizeof st->dir) dl = sizeof st->dir - 1;
+            memcpy(st->dir, src_path, dl);
+            st->dir[dl] = 0;
+        } else {
+            snprintf(st->dir, sizeof st->dir, ".");
+        }
+        size_t pl = strlen(src_path);
+        if (pl > 12 && !strcmp(src_path + pl - 12, ".safetensors"))
+            explicit_shard = src_path;
+    }
+
+    if (explicit_shard) {
+        return nc_st_add_shard(st, explicit_shard) && nc_st_index_rebuild(st);
+    }
+
+    char idx_path[4096];
+    snprintf(idx_path, sizeof idx_path, "%s/consolidated.safetensors.index.json", st->dir);
+    if (!plat_file_readable(idx_path))
+        snprintf(idx_path, sizeof idx_path, "%s/model.safetensors.index.json", st->dir);
+
+    if (plat_file_readable(idx_path)) {
+        size_t ilen = 0;
+        char *ibuf = nc_read_small_file(idx_path, 32ULL << 20, &ilen);
+        if (!ibuf) {
+            fprintf(stderr, "error: cannot read %s\n", idx_path);
+            return false;
+        }
+        jv *idx = json_parse(ibuf, ilen);
+        free(ibuf);
+        jv *wmap = idx ? jv_get(idx, "weight_map") : NULL;
+        if (!wmap || wmap->type != J_OBJ) {
+            jv_free(idx);
+            fprintf(stderr, "error: missing weight_map in %s\n", idx_path);
+            return false;
+        }
+        char seen[32][256];
+        int n_seen = 0;
+        for (int i = 0; i < wmap->n; i++) {
+            const char *fn = jv_str(wmap->items[i], NULL);
+            if (!fn || !*fn) { jv_free(idx); return false; }
+            bool dup = false;
+            for (int j = 0; j < n_seen; j++) {
+                if (!strcmp(seen[j], fn)) { dup = true; break; }
+            }
+            if (!dup) {
+                if (n_seen >= 32) { jv_free(idx); return false; }
+                snprintf(seen[n_seen++], sizeof seen[0], "%s", fn);
+            }
+        }
+        jv_free(idx);
+        for (int j = 0; j < n_seen; j++) {
+            char sp[4096];
+            snprintf(sp, sizeof sp, "%s/%.255s", st->dir, seen[j]);
+            if (!nc_st_add_shard(st, sp)) return false;
+        }
+        return nc_st_index_rebuild(st);
+    }
+
+    static const char *const singles[] = {
+        "consolidated.safetensors",
+        "consolidated-00001-of-00001.safetensors",
+        "model.safetensors",
+    };
+    for (size_t i = 0; i < sizeof singles / sizeof singles[0]; i++) {
+        char sp[4096];
+        snprintf(sp, sizeof sp, "%s/%s", st->dir, singles[i]);
+        if (plat_file_readable(sp))
+            return nc_st_add_shard(st, sp) && nc_st_index_rebuild(st);
+    }
+    fprintf(stderr, "error: no consolidated*.safetensors or model.safetensors found in %s\n", st->dir);
+    return false;
+}
+
+// ------------------------------------------------------------------
+// Streaming tekken.json parser (handles \u0000 in vocab[0].token_str)
+// -> GPT-2 byte-level BPE tokens, token_type, and exact tiktoken merges
+// ------------------------------------------------------------------
+typedef struct {
+    int       n_vocab;
+    int       n_special;
+    int       n_bpe;
+    char    **tokens;      // [n_vocab] NUL-terminated UTF-8 GGUF token strings
+    int32_t  *token_type;  // [n_vocab] 1=NORMAL, 3=CONTROL, 4=USER_DEFINED
+    float    *scores;      // [n_vocab] 0.0f
+    char    **merges;      // [n_merges] "<left> <right>"
+    int       n_merges;
+    int       bos_id;
+    int       eos_id;
+    int       unk_id;
+    int       pad_id;
+} nc_vocab;
+
+static void nc_vocab_free(nc_vocab *v) {
+    if (!v) return;
+    for (int i = 0; i < v->n_vocab; i++) free(v->tokens ? v->tokens[i] : NULL);
+    for (int i = 0; i < v->n_merges; i++) free(v->merges ? v->merges[i] : NULL);
+    free(v->tokens);
+    free(v->token_type);
+    free(v->scores);
+    free(v->merges);
+    memset(v, 0, sizeof *v);
+}
+
+static void nc_b2u_init(uint16_t b2u[256]) {
+    int extra = 0;
+    for (int b = 0; b < 256; b++) {
+        int keep = (b >= '!' && b <= '~') || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE && b <= 0xFF);
+        b2u[b] = (uint16_t)(keep ? b : 256 + extra++);
+    }
+}
+
+static char *nc_bytes_to_gpt2_utf8(const uint8_t *raw, size_t n, const uint16_t b2u[256]) {
+    char *out = malloc(n * 3 + 1);
+    if (!out) return NULL;
+    size_t o = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned cp = b2u[raw[i]];
+        if (cp < 0x80u) {
+            out[o++] = (char)cp;
+        } else if (cp < 0x800u) {
+            out[o++] = (char)(0xC0u | (cp >> 6));
+            out[o++] = (char)(0x80u | (cp & 0x3Fu));
+        } else {
+            out[o++] = (char)(0xE0u | (cp >> 12));
+            out[o++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[o++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    }
+    out[o] = 0;
+    return out;
+}
+
+static int nc_b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static bool nc_b64_decode(const char *s, size_t slen, uint8_t **out, size_t *out_len) {
+    uint8_t *buf = malloc((slen / 4 + 1) * 3 + 1);
+    if (!buf) return false;
+    size_t o = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < slen; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '=') break;
+        int v = nc_b64_val(c);
+        if (v < 0) { free(buf); return false; }
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            buf[o++] = (uint8_t)((acc >> bits) & 0xFFu);
+        }
+    }
+    *out = buf;
+    *out_len = o;
+    return true;
+}
+
+typedef struct { const char *p, *end; } nc_jscan;
+
+static void nc_js_ws(nc_jscan *c) {
+    while (c->p < c->end && (*c->p == ' ' || *c->p == '\t' || *c->p == '\r' || *c->p == '\n'))
+        c->p++;
+}
+
+static bool nc_js_skip_string(nc_jscan *c) {
+    if (c->p >= c->end || *c->p != '"') return false;
+    c->p++;
+    while (c->p < c->end) {
+        char ch = *c->p++;
+        if (ch == '"') return true;
+        if (ch == '\\') {
+            if (c->p >= c->end) return false;
+            c->p++;
+        }
+    }
+    return false;
+}
+
+static char *nc_js_read_string(nc_jscan *c) {
+    if (c->p >= c->end || *c->p != '"') return NULL;
+    const char *start = c->p + 1;
+    if (!nc_js_skip_string(c)) return NULL;
+    size_t raw_len = (size_t)((c->p - 1) - start);
+    char *out = malloc(raw_len + 1);
+    if (!out) return NULL;
+    size_t o = 0;
+    for (size_t i = 0; i < raw_len; ) {
+        if (start[i] != '\\') {
+            out[o++] = start[i++];
+            continue;
+        }
+        if (i + 1 >= raw_len) { free(out); return NULL; }
+        char e = start[i + 1];
+        if (e == '"' || e == '\\' || e == '/') { out[o++] = e; i += 2; }
+        else if (e == 'b') { out[o++] = '\b'; i += 2; }
+        else if (e == 'f') { out[o++] = '\f'; i += 2; }
+        else if (e == 'n') { out[o++] = '\n'; i += 2; }
+        else if (e == 'r') { out[o++] = '\r'; i += 2; }
+        else if (e == 't') { out[o++] = '\t'; i += 2; }
+        else if (e == 'u' && i + 5 < raw_len) {
+            unsigned cp = 0;
+            for (int k = 0; k < 4; k++) {
+                char hc = start[i + 2 + k];
+                cp <<= 4;
+                if (hc >= '0' && hc <= '9') cp |= (unsigned)(hc - '0');
+                else if (hc >= 'a' && hc <= 'f') cp |= (unsigned)(hc - 'a' + 10);
+                else if (hc >= 'A' && hc <= 'F') cp |= (unsigned)(hc - 'A' + 10);
+            }
+            i += 6;
+            if (cp >= 0xD800u && cp <= 0xDBFFu && i + 5 < raw_len &&
+                start[i] == '\\' && start[i + 1] == 'u') {
+                unsigned lo = 0;
+                for (int k = 0; k < 4; k++) {
+                    char hc = start[i + 2 + k];
+                    lo <<= 4;
+                    if (hc >= '0' && hc <= '9') lo |= (unsigned)(hc - '0');
+                    else if (hc >= 'a' && hc <= 'f') lo |= (unsigned)(hc - 'a' + 10);
+                    else if (hc >= 'A' && hc <= 'F') lo |= (unsigned)(hc - 'A' + 10);
+                }
+                if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                    cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                    i += 6;
+                }
+            }
+            if (cp == 0) {
+                out[o++] = ' ';
+            } else if (cp < 0x80u) {
+                out[o++] = (char)cp;
+            } else if (cp < 0x800u) {
+                out[o++] = (char)(0xC0u | (cp >> 6));
+                out[o++] = (char)(0x80u | (cp & 0x3Fu));
+            } else if (cp < 0x10000u) {
+                out[o++] = (char)(0xE0u | (cp >> 12));
+                out[o++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                out[o++] = (char)(0x80u | (cp & 0x3Fu));
+            } else {
+                out[o++] = (char)(0xF0u | (cp >> 18));
+                out[o++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+                out[o++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                out[o++] = (char)(0x80u | (cp & 0x3Fu));
+            }
+        } else {
+            free(out);
+            return NULL;
+        }
+    }
+    out[o] = 0;
+    return out;
+}
+
+static bool nc_js_read_i64(nc_jscan *c, int64_t *out) {
+    nc_js_ws(c);
+    char *endp = NULL;
+    long long v = strtoll(c->p, &endp, 10);
+    if (!endp || endp == c->p) return false;
+    c->p = endp;
+    *out = (int64_t)v;
+    return true;
+}
+
+static bool nc_js_read_bool(nc_jscan *c, bool *out) {
+    nc_js_ws(c);
+    if (c->end - c->p >= 4 && !memcmp(c->p, "true", 4)) { c->p += 4; *out = true; return true; }
+    if (c->end - c->p >= 5 && !memcmp(c->p, "false", 5)) { c->p += 5; *out = false; return true; }
+    return false;
+}
+
+static bool nc_js_skip_value(nc_jscan *c) {
+    nc_js_ws(c);
+    if (c->p >= c->end) return false;
+    char ch = *c->p;
+    if (ch == '"') return nc_js_skip_string(c);
+    if (ch == '{' || ch == '[') {
+        int depth = 0;
+        while (c->p < c->end) {
+            char d = *c->p;
+            if (d == '"') {
+                if (!nc_js_skip_string(c)) return false;
+                continue;
+            }
+            c->p++;
+            if (d == '{' || d == '[') depth++;
+            else if (d == '}' || d == ']') {
+                if (--depth == 0) return true;
+            }
+        }
+        return false;
+    }
+    while (c->p < c->end && *c->p != ',' && *c->p != '}' && *c->p != ']' &&
+           *c->p != ' ' && *c->p != '\t' && *c->p != '\r' && *c->p != '\n')
+        c->p++;
+    return true;
+}
+
+typedef struct {
+    uint8_t *bytes;
+    uint32_t len;
+} nc_raw_piece;
+
+static int nc_raw_hash_lookup(const nc_raw_piece *pieces, const int *htab,
+                              uint32_t hmask, const uint8_t *b, uint32_t len) {
+    uint64_t h = nc_fnv1a64(14695981039346656037ULL, b, len);
+    uint32_t slot = (uint32_t)h & hmask;
+    for (;;) {
+        int idx = htab[slot];
+        if (idx < 0) return -1;
+        if (pieces[idx].len == len && !memcmp(pieces[idx].bytes, b, len))
+            return idx;
+        slot = (slot + 1u) & hmask;
+    }
+}
+
+static bool nc_load_tekken_vocab(const char *tekken_path, int expected_vocab, nc_vocab *v) {
+    memset(v, 0, sizeof *v);
+    v->bos_id = 1;
+    v->eos_id = 2;
+    v->unk_id = 0;
+    v->pad_id = 11;
+
+    size_t sz = 0;
+    void *map = plat_mmap_ro(tekken_path, &sz);
+    if (!map || sz < 16) {
+        if (map) plat_munmap(map, sz);
+        fprintf(stderr, "error: cannot mmap tekken.json at %s\n", tekken_path);
+        return false;
+    }
+
+    int def_vocab = expected_vocab > 0 ? expected_vocab : 262144;
+    int def_special = 1000;
+    nc_raw_piece *raw_bpe = NULL;
+    int raw_cap = 0, raw_max_rank = -1;
+    char **spec_str = NULL;
+    bool *spec_ctrl = NULL;
+    int spec_cap = 0, spec_max_rank = -1;
+    bool ok = true;
+
+    nc_jscan c = { (const char *)map, (const char *)map + sz };
+    nc_js_ws(&c);
+    if (c.p >= c.end || *c.p != '{') ok = false;
+    else c.p++;
+
+    while (ok) {
+        nc_js_ws(&c);
+        if (c.p >= c.end) { ok = false; break; }
+        if (*c.p == '}') { c.p++; break; }
+        char *top_key = nc_js_read_string(&c);
+        if (!top_key) { ok = false; break; }
+        nc_js_ws(&c);
+        if (c.p >= c.end || *c.p != ':') { free(top_key); ok = false; break; }
+        c.p++;
+        nc_js_ws(&c);
+
+        if (!strcmp(top_key, "config") && c.p < c.end && *c.p == '{') {
+            c.p++;
+            while (ok) {
+                nc_js_ws(&c);
+                if (c.p < c.end && *c.p == '}') { c.p++; break; }
+                char *ck = nc_js_read_string(&c);
+                if (!ck) { ok = false; break; }
+                nc_js_ws(&c);
+                if (c.p >= c.end || *c.p != ':') { free(ck); ok = false; break; }
+                c.p++;
+                int64_t iv = 0;
+                if (!strcmp(ck, "default_vocab_size") && nc_js_read_i64(&c, &iv)) def_vocab = (int)iv;
+                else if (!strcmp(ck, "default_num_special_tokens") && nc_js_read_i64(&c, &iv)) def_special = (int)iv;
+                else if (!nc_js_skip_value(&c)) ok = false;
+                free(ck);
+                nc_js_ws(&c);
+                if (c.p < c.end && *c.p == ',') c.p++;
+            }
+        } else if (!strcmp(top_key, "vocab") && c.p < c.end && *c.p == '[') {
+            c.p++;
+            while (ok) {
+                nc_js_ws(&c);
+                if (c.p < c.end && *c.p == ']') { c.p++; break; }
+                if (c.p >= c.end || *c.p != '{') { ok = false; break; }
+                c.p++;
+                int64_t rank = -1;
+                char *b64 = NULL;
+                while (ok) {
+                    nc_js_ws(&c);
+                    if (c.p < c.end && *c.p == '}') { c.p++; break; }
+                    char *ek = nc_js_read_string(&c);
+                    if (!ek) { ok = false; break; }
+                    nc_js_ws(&c);
+                    if (c.p >= c.end || *c.p != ':') { free(ek); ok = false; break; }
+                    c.p++;
+                    nc_js_ws(&c);
+                    if (!strcmp(ek, "rank")) {
+                        if (!nc_js_read_i64(&c, &rank)) ok = false;
+                    } else if (!strcmp(ek, "token_bytes")) {
+                        free(b64);
+                        b64 = nc_js_read_string(&c);
+                        if (!b64) ok = false;
+                    } else {
+                        if (!nc_js_skip_value(&c)) ok = false;
+                    }
+                    free(ek);
+                    nc_js_ws(&c);
+                    if (c.p < c.end && *c.p == ',') c.p++;
+                }
+                if (!ok || rank < 0 || !b64) { free(b64); ok = false; break; }
+                if (rank >= raw_cap) {
+                    int ncap = raw_cap ? raw_cap * 2 : 4096;
+                    while (ncap <= rank) ncap *= 2;
+                    nc_raw_piece *gr = realloc(raw_bpe, sizeof(*gr) * (size_t)ncap);
+                    if (!gr) { free(b64); ok = false; break; }
+                    memset(gr + raw_cap, 0, sizeof(*gr) * (size_t)(ncap - raw_cap));
+                    raw_bpe = gr;
+                    raw_cap = ncap;
+                }
+                uint8_t *dec = NULL;
+                size_t dlen = 0;
+                if (!nc_b64_decode(b64, strlen(b64), &dec, &dlen)) {
+                    free(b64);
+                    ok = false;
+                    break;
+                }
+                free(b64);
+                free(raw_bpe[rank].bytes);
+                raw_bpe[rank].bytes = dec;
+                raw_bpe[rank].len = (uint32_t)dlen;
+                if ((int)rank > raw_max_rank) raw_max_rank = (int)rank;
+                nc_js_ws(&c);
+                if (c.p < c.end && *c.p == ',') c.p++;
+            }
+        } else if (!strcmp(top_key, "special_tokens") && c.p < c.end && *c.p == '[') {
+            c.p++;
+            while (ok) {
+                nc_js_ws(&c);
+                if (c.p < c.end && *c.p == ']') { c.p++; break; }
+                if (c.p >= c.end || *c.p != '{') { ok = false; break; }
+                c.p++;
+                int64_t rank = -1;
+                char *tstr = NULL;
+                bool is_ctrl = true;
+                while (ok) {
+                    nc_js_ws(&c);
+                    if (c.p < c.end && *c.p == '}') { c.p++; break; }
+                    char *ek = nc_js_read_string(&c);
+                    if (!ek) { ok = false; break; }
+                    nc_js_ws(&c);
+                    if (c.p >= c.end || *c.p != ':') { free(ek); ok = false; break; }
+                    c.p++;
+                    nc_js_ws(&c);
+                    if (!strcmp(ek, "rank")) {
+                        if (!nc_js_read_i64(&c, &rank)) ok = false;
+                    } else if (!strcmp(ek, "token_str")) {
+                        free(tstr);
+                        tstr = nc_js_read_string(&c);
+                        if (!tstr) ok = false;
+                    } else if (!strcmp(ek, "is_control")) {
+                        if (!nc_js_read_bool(&c, &is_ctrl)) ok = false;
+                    } else {
+                        if (!nc_js_skip_value(&c)) ok = false;
+                    }
+                    free(ek);
+                    nc_js_ws(&c);
+                    if (c.p < c.end && *c.p == ',') c.p++;
+                }
+                if (!ok || rank < 0 || !tstr) { free(tstr); ok = false; break; }
+                if (rank >= spec_cap) {
+                    int ncap = spec_cap ? spec_cap * 2 : 1024;
+                    while (ncap <= rank) ncap *= 2;
+                    char **gs = realloc(spec_str, sizeof(*gs) * (size_t)ncap);
+                    bool *gc = realloc(spec_ctrl, sizeof(*gc) * (size_t)ncap);
+                    if (!gs || !gc) { free(gs); free(gc); free(tstr); ok = false; break; }
+                    memset(gs + spec_cap, 0, sizeof(*gs) * (size_t)(ncap - spec_cap));
+                    memset(gc + spec_cap, 0, sizeof(*gc) * (size_t)(ncap - spec_cap));
+                    spec_str = gs;
+                    spec_ctrl = gc;
+                    spec_cap = ncap;
+                }
+                free(spec_str[rank]);
+                spec_str[rank] = tstr;
+                spec_ctrl[rank] = is_ctrl;
+                if ((int)rank > spec_max_rank) spec_max_rank = (int)rank;
+                nc_js_ws(&c);
+                if (c.p < c.end && *c.p == ',') c.p++;
+            }
+        } else {
+            if (!nc_js_skip_value(&c)) ok = false;
+        }
+        free(top_key);
+        nc_js_ws(&c);
+        if (c.p < c.end && *c.p == ',') c.p++;
+    }
+    plat_munmap(map, sz);
+
+    int n_special = def_special;
+    int n_vocab = expected_vocab > 0 ? expected_vocab : def_vocab;
+    int n_bpe = n_vocab - n_special;
+    if (!ok || n_special < 0 || n_bpe <= 0 || raw_max_rank + 1 < n_bpe) {
+        fprintf(stderr, "error: invalid tekken.json at %s (vocab=%d special=%d raw=%d)\n",
+                tekken_path, n_vocab, n_special, raw_max_rank + 1);
+        ok = false;
+        goto cleanup;
+    }
+
+    v->n_vocab = n_vocab;
+    v->n_special = n_special;
+    v->n_bpe = n_bpe;
+    v->tokens = calloc((size_t)n_vocab, sizeof(char *));
+    v->token_type = calloc((size_t)n_vocab, sizeof(int32_t));
+    v->scores = calloc((size_t)n_vocab, sizeof(float));
+    if (!v->tokens || !v->token_type || !v->scores) { ok = false; goto cleanup; }
+
+    for (int i = 0; i < n_special; i++) {
+        if (i <= spec_max_rank && spec_str && spec_str[i]) {
+            v->tokens[i] = spec_str[i];
+            spec_str[i] = NULL;
+            v->token_type[i] = spec_ctrl[i] ? 3 : 4; // CONTROL or USER_DEFINED
+        } else {
+            char tmp[32];
+            snprintf(tmp, sizeof tmp, "<SPECIAL_%d>", i);
+            v->tokens[i] = strdup(tmp);
+            v->token_type[i] = 3;
+        }
+        if (!v->tokens[i]) { ok = false; goto cleanup; }
+        if (!strcmp(v->tokens[i], "<unk>")) v->unk_id = i;
+        else if (!strcmp(v->tokens[i], "<s>")) v->bos_id = i;
+        else if (!strcmp(v->tokens[i], "</s>")) v->eos_id = i;
+        else if (!strcmp(v->tokens[i], "<pad>")) v->pad_id = i;
+    }
+
+    uint16_t b2u[256];
+    nc_b2u_init(b2u);
+    for (int i = 0; i < n_bpe; i++) {
+        if (!raw_bpe[i].bytes && raw_bpe[i].len > 0) { ok = false; goto cleanup; }
+        v->tokens[n_special + i] = nc_bytes_to_gpt2_utf8(raw_bpe[i].bytes, raw_bpe[i].len, b2u);
+        if (!v->tokens[n_special + i]) { ok = false; goto cleanup; }
+        v->token_type[n_special + i] = 1; // NORMAL
+    }
+
+    // Build open-addressed raw byte piece table to derive all BPE merges
+    uint32_t hcap = 1024;
+    while ((int)hcap < n_bpe * 2) hcap <<= 1;
+    int *htab = malloc(sizeof(int) * hcap);
+    if (!htab) { ok = false; goto cleanup; }
+    for (uint32_t i = 0; i < hcap; i++) htab[i] = -1;
+    uint32_t hmask = hcap - 1u;
+    for (int i = 0; i < n_bpe; i++) {
+        uint64_t h = nc_fnv1a64(14695981039346656037ULL, raw_bpe[i].bytes, raw_bpe[i].len);
+        uint32_t slot = (uint32_t)h & hmask;
+        while (htab[slot] >= 0) slot = (slot + 1u) & hmask;
+        htab[slot] = i;
+    }
+
+    int mcap = n_bpe > 256 ? (n_bpe - 256) * 2 : 64;
+    v->merges = malloc(sizeof(char *) * (size_t)mcap);
+    if (!v->merges) { free(htab); ok = false; goto cleanup; }
+
+    for (int i = 0; i < n_bpe; i++) {
+        uint32_t blen = raw_bpe[i].len;
+        if (blen < 2) continue;
+        const uint8_t *bp = raw_bpe[i].bytes;
+        for (uint32_t k = 1; k < blen; k++) {
+            int r1 = nc_raw_hash_lookup(raw_bpe, htab, hmask, bp, k);
+            if (r1 < 0) continue;
+            int r2 = nc_raw_hash_lookup(raw_bpe, htab, hmask, bp + k, blen - k);
+            if (r2 < 0) continue;
+            const char *s1 = v->tokens[n_special + r1];
+            const char *s2 = v->tokens[n_special + r2];
+            size_t l1 = strlen(s1), l2 = strlen(s2);
+            char *ms = malloc(l1 + 1 + l2 + 1);
+            if (!ms) { free(htab); ok = false; goto cleanup; }
+            memcpy(ms, s1, l1);
+            ms[l1] = ' ';
+            memcpy(ms + l1 + 1, s2, l2 + 1);
+            if (v->n_merges == mcap) {
+                mcap *= 2;
+                char **gm = realloc(v->merges, sizeof(char *) * (size_t)mcap);
+                if (!gm) { free(ms); free(htab); ok = false; goto cleanup; }
+                v->merges = gm;
+            }
+            v->merges[v->n_merges++] = ms;
+        }
+    }
+    free(htab);
+
+cleanup:
+    if (raw_bpe) {
+        for (int i = 0; i <= raw_max_rank; i++) free(raw_bpe[i].bytes);
+        free(raw_bpe);
+    }
+    if (spec_str) {
+        for (int i = 0; i <= spec_max_rank; i++) free(spec_str[i]);
+        free(spec_str);
+    }
+    free(spec_ctrl);
+    if (!ok) nc_vocab_free(v);
+    return ok;
+}
+
+// Synthetic fallback vocabulary for unit-test fixtures without a 32 MB tekken.json
+static bool nc_build_synthetic_vocab(int n_vocab, nc_vocab *v) {
+    memset(v, 0, sizeof *v);
+    if (n_vocab < 64) return false;
+    int n_special = n_vocab >= 1024 ? 1000 : 38;
+    if (n_special >= n_vocab - 16) n_special = 4;
+    int n_bpe = n_vocab - n_special;
+
+    v->n_vocab = n_vocab;
+    v->n_special = n_special;
+    v->n_bpe = n_bpe;
+    v->bos_id = 1;
+    v->eos_id = 2;
+    v->unk_id = 0;
+    v->pad_id = n_special > 11 ? 11 : 0;
+    v->tokens = calloc((size_t)n_vocab, sizeof(char *));
+    v->token_type = calloc((size_t)n_vocab, sizeof(int32_t));
+    v->scores = calloc((size_t)n_vocab, sizeof(float));
+    if (!v->tokens || !v->token_type || !v->scores) { nc_vocab_free(v); return false; }
+
+    static const struct { int id; const char *s; int32_t tt; } defs[] = {
+        { 0, "<unk>", 3 }, { 1, "<s>", 3 }, { 2, "</s>", 3 },
+        { 3, "[INST]", 3 }, { 4, "[/INST]", 3 },
+        { 5, "[AVAILABLE_TOOLS]", 3 }, { 6, "[/AVAILABLE_TOOLS]", 3 },
+        { 7, "[TOOL_RESULTS]", 3 }, { 8, "[/TOOL_RESULTS]", 3 },
+        { 9, "[TOOL_CALLS]", 3 }, { 11, "<pad>", 3 },
+        { 17, "[SYSTEM_PROMPT]", 3 }, { 18, "[/SYSTEM_PROMPT]", 3 },
+        { 32, "[ARGS]", 3 }, { 33, "[CALL_ID]", 3 },
+        { 34, "[THINK]", 4 }, { 35, "[/THINK]", 4 },
+        { 36, "[MODEL_SETTINGS]", 3 }, { 37, "[/MODEL_SETTINGS]", 3 },
+    };
+    for (int i = 0; i < n_special; i++) {
+        const char *found = NULL;
+        int32_t tt = 3;
+        for (size_t k = 0; k < sizeof defs / sizeof defs[0]; k++) {
+            if (defs[k].id == i) { found = defs[k].s; tt = defs[k].tt; break; }
+        }
+        char buf[32];
+        if (!found) { snprintf(buf, sizeof buf, "<SPECIAL_%d>", i); found = buf; }
+        v->tokens[i] = strdup(found);
+        v->token_type[i] = tt;
+        if (!v->tokens[i]) { nc_vocab_free(v); return false; }
+    }
+    uint16_t b2u[256];
+    nc_b2u_init(b2u);
+    for (int i = 0; i < n_bpe; i++) {
+        if (i < 256) {
+            uint8_t b = (uint8_t)i;
+            v->tokens[n_special + i] = nc_bytes_to_gpt2_utf8(&b, 1, b2u);
+        } else {
+            char buf[32];
+            snprintf(buf, sizeof buf, "tok%d", i);
+            v->tokens[n_special + i] = strdup(buf);
+        }
+        v->token_type[n_special + i] = 1;
+        if (!v->tokens[n_special + i]) { nc_vocab_free(v); return false; }
+    }
+    v->n_merges = 1;
+    v->merges = calloc(1, sizeof(char *));
+    if (!v->merges) { nc_vocab_free(v); return false; }
+    v->merges[0] = strdup("t o");
+    if (!v->merges[0]) { nc_vocab_free(v); return false; }
+    return true;
+}
+
+// ------------------------------------------------------------------
+// params.json parser & 72-sublayer -> 40-block schedule builder
+// ------------------------------------------------------------------
+typedef struct {
+    int   dim;
+    int   n_sublayers;
+    int   n_trunk;
+    int   n_mtp;
+    int   n_blocks;
+    int   hidden_dim;
+    int   vocab_size;
+    int   max_pos;
+    int   n_heads;
+    int   n_kv_heads;
+    int   head_dim;
+    float norm_eps;
+    float rope_theta;
+    float relu_clamp;
+
+    int   hc_count;
+    float max_forget;
+
+    int   n_expert;
+    int   n_expert_used;
+    int   n_expert_shared;
+    int   expert_hidden_dim;
+    int   moe_latent_dim;
+    float routed_scale;
+    bool  expert_weights_norm;
+    char  router_bias_space[32];
+
+    int   gdp_qk_heads;
+    int   gdp_v_heads;
+    int   gdp_qk_dim;
+    int   gdp_v_dim;
+    int   gdp_conv_k;
+    int   gdp_householder;
+    bool  has_gdp_decay_min;
+    float gdp_decay_min;
+
+    int   dsa_heads;
+    int   dsa_dim;
+    int   dsa_topk;
+    float dsa_eps;
+
+    int   mtp_depth;
+    char  pattern[256];
+    char  block_mixer[NEMOCHONK_MAX_BLOCKS];
+    char  block_ffn[NEMOCHONK_MAX_BLOCKS];
+    int   sublayer_to_block[256];
+} nc_hparams;
+
+static bool nc_parse_params_json(const char *params_path, bool no_mtp, nc_hparams *hp) {
+    memset(hp, 0, sizeof *hp);
+    size_t plen = 0;
+    char *pbuf = nc_read_small_file(params_path, 4ULL << 20, &plen);
+    if (!pbuf) {
+        fprintf(stderr, "error: cannot read %s\n", params_path);
+        return false;
+    }
+    jv *root = json_parse(pbuf, plen);
+    free(pbuf);
+    if (!root || root->type != J_OBJ) {
+        jv_free(root);
+        fprintf(stderr, "error: invalid JSON in %s\n", params_path);
+        return false;
+    }
+
+    const char *pat = jv_str(jv_get(root, "hybrid_layer_pattern"), "");
+    jv *moe = jv_get(root, "moe");
+    jv *gdp = jv_get(root, "gdp");
+    jv *dsa = jv_get(root, "dsa");
+    jv *res = jv_get(root, "residual");
+    jv *wres = res ? jv_get(res, "wide_residual") : NULL;
+    jv *ret = wres ? jv_get(wres, "retention") : NULL;
+    jv *mtp = jv_get(root, "mtp");
+    if (!*pat || !moe || !gdp || !dsa || !wres) {
+        jv_free(root);
+        fprintf(stderr, "error: %s is not a NemoChonk params.json (missing hybrid_layer_pattern/moe/gdp/dsa)\n",
+                params_path);
+        return false;
+    }
+
+    hp->dim = (int)jv_num(jv_get(root, "dim"), 0);
+    hp->n_sublayers = (int)jv_num(jv_get(root, "n_layers"), 0);
+    hp->hidden_dim = (int)jv_num(jv_get(root, "hidden_dim"), 0);
+    hp->vocab_size = (int)jv_num(jv_get(root, "vocab_size"), 0);
+    hp->max_pos = (int)jv_num(jv_get(root, "max_position_embeddings"), 1048576);
+    hp->n_heads = (int)jv_num(jv_get(root, "n_heads"), 0);
+    hp->n_kv_heads = (int)jv_num(jv_get(root, "n_kv_heads"), 1);
+    hp->head_dim = (int)jv_num(jv_get(root, "head_dim"), 0);
+    hp->norm_eps = (float)jv_num(jv_get(root, "norm_eps"), 1e-5);
+    hp->rope_theta = (float)jv_num(jv_get(root, "rope_theta"), 10000.0);
+    hp->relu_clamp = (float)jv_num(jv_get(root, "squared_relu_tanh_clamp_scale"), 16.0);
+
+    hp->hc_count = (int)jv_num(jv_get(wres, "num_residuals"), 3);
+    hp->max_forget = (float)jv_num(ret ? jv_get(ret, "max_forget") : NULL, 0.1);
+
+    hp->n_expert = (int)jv_num(jv_get(moe, "num_experts"), 0);
+    hp->n_expert_used = (int)jv_num(jv_get(moe, "num_experts_per_tok"), 0);
+    hp->n_expert_shared = (int)jv_num(jv_get(moe, "num_shared_experts"), 1);
+    hp->expert_hidden_dim = (int)jv_num(jv_get(moe, "expert_hidden_dim"), 0);
+    hp->moe_latent_dim = (int)jv_num(jv_get(moe, "expert_latent_dim"), 0);
+    hp->routed_scale = (float)jv_num(jv_get(moe, "routed_scale"), 3.16);
+    const char *renorm = jv_str(jv_get(moe, "renorm_strategy"), "NORMALIZED_SIGMOID");
+    hp->expert_weights_norm = strcmp(renorm, "NORMALIZED_SIGMOID") == 0;
+    snprintf(hp->router_bias_space, sizeof hp->router_bias_space, "%s",
+             jv_str(jv_get(moe, "router_bias_space"), "score"));
+
+    hp->gdp_qk_heads = (int)jv_num(jv_get(gdp, "n_qk_heads"), 0);
+    hp->gdp_v_heads = (int)jv_num(jv_get(gdp, "n_v_heads"), 0);
+    hp->gdp_qk_dim = (int)jv_num(jv_get(gdp, "qk_head_dim"), 0);
+    hp->gdp_v_dim = (int)jv_num(jv_get(gdp, "v_head_dim"), 0);
+    hp->gdp_conv_k = (int)jv_num(jv_get(gdp, "conv_kernel_size"), 4);
+    hp->gdp_householder = (int)jv_num(jv_get(gdp, "num_householder"), 3);
+    jv *gdec = jv_get(gdp, "decay");
+    jv *glb = gdec ? jv_get(gdec, "lower_bound") : NULL;
+    if (glb && glb->type == J_NUM) {
+        hp->has_gdp_decay_min = true;
+        hp->gdp_decay_min = (float)glb->num;
+    }
+
+    hp->dsa_heads = (int)jv_num(jv_get(dsa, "n_heads"), 0);
+    hp->dsa_dim = (int)jv_num(jv_get(dsa, "head_dim"), 0);
+    hp->dsa_topk = (int)jv_num(jv_get(dsa, "topk"), 2048);
+    hp->dsa_eps = (float)jv_num(jv_get(dsa, "norm_eps"), 1e-6);
+
+    bool has_mtp = !no_mtp && mtp && mtp->type == J_OBJ &&
+                   (int)jv_num(jv_get(mtp, "n_layers"), 0) == 1;
+    hp->mtp_depth = has_mtp ? (int)jv_num(jv_get(mtp, "depth"), 3) : 0;
+
+    snprintf(hp->pattern, sizeof hp->pattern, "%s", pat);
+    jv_free(root);
+
+    size_t pat_len = strlen(hp->pattern);
+    if ((int)pat_len != hp->n_sublayers || hp->n_sublayers <= 0 || hp->n_sublayers > 250 ||
+        hp->dim <= 0 || hp->dim % 32 != 0 || hp->n_expert <= 0 ||
+        hp->n_expert > NEMOCHONK_MAX_EXPERTS || hp->moe_latent_dim <= 0 ||
+        hp->moe_latent_dim % 32 != 0 || hp->expert_hidden_dim <= 0 ||
+        hp->expert_hidden_dim % 32 != 0 || hp->gdp_householder != 3 ||
+        hp->gdp_qk_heads != hp->gdp_v_heads || hp->gdp_qk_heads <= 0) {
+        fprintf(stderr, "error: invalid NemoChonk geometry in %s\n", params_path);
+        return false;
+    }
+
+    int bid = 0;
+    for (int s = 0; s < hp->n_sublayers; ) {
+        char m = hp->pattern[s];
+        if ((m != 'M' && m != '*') || bid >= NEMOCHONK_MAX_BLOCKS - 2) {
+            fprintf(stderr, "error: invalid hybrid_layer_pattern '%s' at index %d\n",
+                    hp->pattern, s);
+            return false;
+        }
+        hp->block_mixer[bid] = m;
+        hp->sublayer_to_block[s] = bid;
+        s++;
+        if (s < hp->n_sublayers && (hp->pattern[s] == '-' || hp->pattern[s] == 'E')) {
+            hp->block_ffn[bid] = hp->pattern[s];
+            hp->sublayer_to_block[s] = bid;
+            s++;
+        } else {
+            hp->block_ffn[bid] = 0;
+        }
+        bid++;
+    }
+    hp->n_trunk = bid;
+    if (has_mtp) {
+        hp->block_mixer[bid] = '*';
+        hp->block_ffn[bid] = 'E';
+        hp->n_mtp = 1;
+        bid++;
+    }
+    hp->n_blocks = bid;
+    return true;
+}
+
+// ------------------------------------------------------------------
+// Deterministic uint16_t[E] router permutation per MoE sublayer
+// ------------------------------------------------------------------
+typedef struct { int e; double score; } nc_exp_rank;
+
+static int nc_cmp_exp_rank(const void *a, const void *b) {
+    const nc_exp_rank *ra = (const nc_exp_rank *)a;
+    const nc_exp_rank *rb = (const nc_exp_rank *)b;
+    if (ra->score > rb->score) return -1;
+    if (ra->score < rb->score) return 1;
+    return (ra->e > rb->e) - (ra->e < rb->e);
+}
+
+static bool nc_load_hot_profile(const char *profile_path, int n_blocks, int n_expert,
+                                double *profile_scores) {
+    size_t len = 0;
+    char *buf = nc_read_small_file(profile_path, 16ULL << 20, &len);
+    if (!buf) {
+        fprintf(stderr, "error: cannot read --hot-experts-profile %s\n", profile_path);
+        return false;
+    }
+    jv *root = json_parse(buf, len);
+    free(buf);
+    if (!root || root->type != J_OBJ) {
+        jv_free(root);
+        fprintf(stderr, "error: --hot-experts-profile %s must be a JSON object {\"blk.B\": [freq...]}\n",
+                profile_path);
+        return false;
+    }
+    for (int i = 0; i < root->n; i++) {
+        const char *k = root->keys[i];
+        int b = -1;
+        if (sscanf(k, "blk.%d", &b) != 1 && sscanf(k, "layer_%d", &b) != 1) {
+            jv_free(root);
+            fprintf(stderr, "error: unrecognized key '%s' in %s\n", k, profile_path);
+            return false;
+        }
+        if (b < 0 || b >= n_blocks) continue;
+        jv *arr = root->items[i];
+        if (!arr || arr->type != J_ARR || arr->n != n_expert) {
+            jv_free(root);
+            fprintf(stderr, "error: %s key '%s' must have %d entries\n", profile_path, k, n_expert);
+            return false;
+        }
+        for (int e = 0; e < n_expert; e++)
+            profile_scores[b * n_expert + e] = jv_num(arr->items[e], 0.0);
+    }
+    jv_free(root);
+    return true;
+}
+
+static void nc_compute_block_perm(const nc_hparams *hp,
+                                  const nc_st_tensor *tok_emb,
+                                  const nc_st_tensor *pre_norm,
+                                  const nc_st_tensor *gate,
+                                  const nc_st_tensor *rbias,
+                                  const double *profile_row,
+                                  uint16_t *perm_out,
+                                  uint16_t *order_out) {
+    const int E = hp->n_expert;
+    const int D = hp->dim;
+    const int K = hp->n_expert_used;
+    nc_exp_rank ranks[NEMOCHONK_MAX_EXPERTS];
+    for (int e = 0; e < E; e++) {
+        float b = 0.0f;
+        if (rbias && rbias->dtype == NC_ST_F32)
+            memcpy(&b, rbias->data + (size_t)e * 4, 4);
+        else if (rbias && rbias->dtype == NC_ST_BF16) {
+            uint16_t hb;
+            memcpy(&hb, rbias->data + (size_t)e * 2, 2);
+            b = bf16_to_f32(hb);
+        }
+        ranks[e].e = e;
+        ranks[e].score = profile_row ? profile_row[e] : (double)b;
+    }
+
+    // When no external profile overrides the layer, run 64 deterministic
+    // strided token-embedding probes through RMSNorm(shortcut_moe_pre_norm)
+    // and top-K biased sigmoid routing using portable p_expf.
+    if (!profile_row && tok_emb && pre_norm && gate &&
+        tok_emb->dtype == NC_ST_BF16 && pre_norm->dtype == NC_ST_BF16 &&
+        gate->dtype == NC_ST_BF16) {
+        const int n_vocab = (int)tok_emb->shape[0];
+        const int start = n_vocab > 2000 ? 1000 : 0;
+        const int n_probes = (n_vocab - start) >= 64 ? 64 : (n_vocab - start);
+        const int stride = n_probes > 1 ? ((n_vocab - start) / n_probes > 128 ? 128 : (n_vocab - start) / n_probes) : 1;
+        float *u = malloc(sizeof(float) * (size_t)D);
+        float *sc = malloc(sizeof(float) * (size_t)E);
+        if (u && sc) {
+            for (int p = 0; p < n_probes; p++) {
+                int row = start + p * (stride > 0 ? stride : 1);
+                if (row >= n_vocab) break;
+                const uint16_t *erow = (const uint16_t *)(tok_emb->data + (size_t)row * (size_t)D * 2);
+                const uint16_t *pn = (const uint16_t *)pre_norm->data;
+                double ss = 0.0;
+                for (int d = 0; d < D; d++) {
+                    float v = bf16_to_f32(erow[d]);
+                    u[d] = v;
+                    ss += (double)v * (double)v;
+                }
+                float inv_rms = 1.0f / sqrtf((float)(ss / (double)D) + hp->norm_eps);
+                for (int d = 0; d < D; d++)
+                    u[d] = u[d] * inv_rms * bf16_to_f32(pn[d]);
+
+                for (int e = 0; e < E; e++) {
+                    const uint16_t *grow = (const uint16_t *)(gate->data + (size_t)e * (size_t)D * 2);
+                    double dot = 0.0;
+                    for (int d = 0; d < D; d++)
+                        dot += (double)u[d] * (double)bf16_to_f32(grow[d]);
+                    float b = 0.0f;
+                    if (rbias && rbias->dtype == NC_ST_F32)
+                        memcpy(&b, rbias->data + (size_t)e * 4, 4);
+                    sc[e] = nc_sigmoid((float)dot) + b;
+                }
+                // Deterministic top-K selection
+                bool picked[NEMOCHONK_MAX_EXPERTS] = { false };
+                for (int k = 0; k < K && k < E; k++) {
+                    int best = -1;
+                    float best_v = -1e30f;
+                    for (int e = 0; e < E; e++) {
+                        if (!picked[e] && sc[e] > best_v) {
+                            best_v = sc[e];
+                            best = e;
+                        }
+                    }
+                    if (best >= 0) {
+                        picked[best] = true;
+                        ranks[best].score += 1.0;
+                    }
+                }
+            }
+        }
+        free(u);
+        free(sc);
+    }
+
+    qsort(ranks, (size_t)E, sizeof(ranks[0]), nc_cmp_exp_rank);
+    for (int slot = 0; slot < E; slot++) {
+        int logical_e = ranks[slot].e;
+        order_out[slot] = (uint16_t)logical_e;
+        perm_out[logical_e] = (uint16_t)slot;
+    }
+}
+
+// ------------------------------------------------------------------
+// Output tensor descriptor & conversion job execution
+// ------------------------------------------------------------------
+enum {
+    NC_OP_DIRECT_2D = 0,     // BF16 [rows, cols] -> T_Q8_0 or T_BF16
+    NC_OP_REORDER_GDP = 1,   // BF16 [(H, 3, D), cols] -> transpose(0,1) -> T_Q8_0 or T_BF16
+    NC_OP_SSM_CONV1D = 2,    // concat(q_conv1d, reorder(k_conv1d), reorder(v_conv1d)) -> T_BF16 [4, C]
+    NC_OP_COPY_1D = 3,       // BF16 or F32 1D -> T_BF16 or T_F32
+    NC_OP_SIGMOID_1D = 4,    // read_logit / write_logit -> scale * sigmoid(x) in T_BF16
+    NC_OP_RETENTION_2D = 5,  // retention_logit [S] -> diag(1 - max_forget * sigmoid(-x)) in T_F32 [S, S]
+    NC_OP_NEG_EXP_1D = 6,    // A_log [H] -> -exp(x) in T_F32 [H]
+    NC_OP_MXFP4_STACK = 7    // stack n_slice experts order[s0..s0+n_slice) -> T_MXFP4 [cols, rows, n_slice]
+};
+
+typedef struct {
+    char               name[128];
+    int                type;          // ggml_type
+    uint32_t           n_dims;
+    uint64_t           ne[4];
+    uint64_t           nbytes;
+    uint64_t           offset;        // relative to GGUF data_start
+    bool               warm_region;   // true -> placed in 4K-aligned Region 1 (mlock DDR5)
+    int                op;
+    float              op_scale;
+    int                block_idx;
+    bool               is_w2;         // for NC_OP_MXFP4_STACK: false=w1, true=w2
+    int                slot_start;
+    int                slot_count;
+    const nc_st_tensor *src0;
+    const nc_st_tensor *src1;
+    const nc_st_tensor *src2;
+    uint64_t           fnv1a64;
+} nc_out_tensor;
+
+typedef struct {
+    nc_out_tensor *list;
+    int            n;
+    int            cap;
+} nc_tensor_plan;
+
+static nc_out_tensor *nc_plan_push(nc_tensor_plan *p, const char *name, int type,
+                                   uint32_t n_dims, uint64_t ne0, uint64_t ne1, uint64_t ne2,
+                                   bool warm_region, int op) {
+    if (p->n == p->cap) {
+        int ncap = p->cap ? p->cap * 2 : 1280;
+        nc_out_tensor *g = realloc(p->list, sizeof(*g) * (size_t)ncap);
+        if (!g) return NULL;
+        p->list = g;
+        p->cap = ncap;
+    }
+    nc_out_tensor *t = &p->list[p->n++];
+    memset(t, 0, sizeof *t);
+    snprintf(t->name, sizeof t->name, "%s", name);
+    t->type = type;
+    t->n_dims = n_dims;
+    t->ne[0] = ne0;
+    t->ne[1] = n_dims >= 2 ? ne1 : 1;
+    t->ne[2] = n_dims >= 3 ? ne2 : 1;
+    t->ne[3] = 1;
+    uint64_t rows = t->ne[1] * t->ne[2] * t->ne[3];
+    t->nbytes = (uint64_t)ggml_row_size(type, (int64_t)ne0) * rows;
+    t->warm_region = warm_region;
+    t->op = op;
+    return t;
+}
+
+// Lookup raw safetensors tensor for block `b` (searching both s_mix and s_ffn for trunk, or mtp_layers.0)
+static const nc_st_tensor *nc_find_blk_src(const nc_st_store *st, const nc_hparams *hp,
+                                           int b, const char *suffix) {
+    char key[256];
+    if (b >= hp->n_trunk) {
+        snprintf(key, sizeof key, "mtp_layers.0.%s", suffix);
+        return nc_st_find(st, key);
+    }
+    for (int s = 0; s < hp->n_sublayers; s++) {
+        if (hp->sublayer_to_block[s] != b) continue;
+        snprintf(key, sizeof key, "layers.%d.%s", s, suffix);
+        const nc_st_tensor *t = nc_st_find(st, key);
+        if (t) return t;
+    }
+    return NULL;
+}
+
+static bool nc_check_src(const nc_st_tensor *t, const char *desc, int dtype,
+                         int n_dims, int64_t d0, int64_t d1) {
+    if (!t) {
+        fprintf(stderr, "error: missing required checkpoint tensor for %s\n", desc);
+        return false;
+    }
+    if (t->dtype != dtype || t->n_dims != n_dims || t->shape[0] != d0 ||
+        (n_dims >= 2 && t->shape[1] != d1)) {
+        fprintf(stderr, "error: shape/dtype mismatch on '%s' for %s (got dims=%d [%lld,%lld] dtype=%d, expected [%lld,%lld] dtype=%d)\n",
+                t->name, desc, t->n_dims, (long long)t->shape[0], (long long)t->shape[1],
+                t->dtype, (long long)d0, (long long)d1, dtype);
+        return false;
+    }
+    return true;
+}
+
+// Parallel row quantizer callback
+typedef struct {
+    const uint16_t *src_bf16;
+    uint8_t        *dst;
+    int             cols;
+    size_t          dst_row_bytes;
+    int             out_type;
+    bool            reorder_gdp;
+    int             gdp_heads;
+    int             gdp_r;
+    int             gdp_per;
+} nc_mat2d_job;
+
+static void nc_mat2d_worker(void *ctx, int r0, int r1) {
+    nc_mat2d_job *j = (nc_mat2d_job *)ctx;
+    unsigned csr = nc_ftz_clear();
+    for (int r = r0; r < r1; r++) {
+        int src_r = r;
+        if (j->reorder_gdp) {
+            // dst row r is (u, h, p) -> src row is (h, u, p)
+            int hp_span = j->gdp_heads * j->gdp_per;
+            int u = r / hp_span;
+            int rem = r % hp_span;
+            int h = rem / j->gdp_per;
+            int p = rem % j->gdp_per;
+            src_r = (h * j->gdp_r + u) * j->gdp_per + p;
+        }
+        const uint16_t *sp = j->src_bf16 + (size_t)src_r * (size_t)j->cols;
+        uint8_t *dp = j->dst + (size_t)r * j->dst_row_bytes;
+        if (j->out_type == T_Q8_0) {
+            nc_quantize_bf16_row_q8_0(sp, dp, j->cols);
+        } else {
+            memcpy(dp, sp, (size_t)j->cols * 2);
+        }
+    }
+    nc_ftz_restore(csr);
+}
+
+typedef struct {
+    const nc_st_tensor * const *w_src;
+    const nc_st_tensor * const *s_src;
+    uint8_t                    *dst;
+    int64_t                     rows;
+    int64_t                     cols;
+    size_t                      slice_bytes;
+} nc_mxfp4_job;
+
+static void nc_mxfp4_worker(void *ctx, int i0, int i1) {
+    nc_mxfp4_job *j = (nc_mxfp4_job *)ctx;
+    for (int i = i0; i < i1; i++) {
+        nc_repack_mxfp4_matrix(j->w_src[i]->data, j->s_src[i]->data,
+                               j->dst + (size_t)i * j->slice_bytes,
+                               j->rows, j->cols);
+    }
+}
+
+// ------------------------------------------------------------------
+// GGUF v3 binary header writer helpers
+// ------------------------------------------------------------------
+typedef struct {
+    FILE    *f;
+    uint64_t pos;
+    uint64_t n_kv;
+    bool     ok;
+} nc_gwriter;
+
+static void nc_gw_bytes(nc_gwriter *w, const void *p, size_t n) {
+    if (!w->ok || n == 0) return;
+    if (fwrite(p, 1, n, w->f) != n) { w->ok = false; return; }
+    w->pos += n;
+}
+static void nc_gw_u8 (nc_gwriter *w, uint8_t  v) { nc_gw_bytes(w, &v, 1); }
+static void nc_gw_u32(nc_gwriter *w, uint32_t v) { nc_gw_bytes(w, &v, 4); }
+static void nc_gw_i32(nc_gwriter *w, int32_t  v) { nc_gw_bytes(w, &v, 4); }
+static void nc_gw_u64(nc_gwriter *w, uint64_t v) { nc_gw_bytes(w, &v, 8); }
+static void nc_gw_f32(nc_gwriter *w, float    v) { nc_gw_bytes(w, &v, 4); }
+static void nc_gw_str(nc_gwriter *w, const char *s) {
+    uint64_t n = strlen(s);
+    nc_gw_u64(w, n);
+    nc_gw_bytes(w, s, (size_t)n);
+}
+static void nc_gw_kv_str(nc_gwriter *w, const char *k, const char *v) {
+    w->n_kv++; nc_gw_str(w, k); nc_gw_u32(w, GGUF_T_STR); nc_gw_str(w, v);
+}
+static void nc_gw_kv_u32(nc_gwriter *w, const char *k, uint32_t v) {
+    w->n_kv++; nc_gw_str(w, k); nc_gw_u32(w, GGUF_T_U32); nc_gw_u32(w, v);
+}
+static void nc_gw_kv_f32(nc_gwriter *w, const char *k, float v) {
+    w->n_kv++; nc_gw_str(w, k); nc_gw_u32(w, GGUF_T_F32); nc_gw_f32(w, v);
+}
+static void nc_gw_kv_bool(nc_gwriter *w, const char *k, bool v) {
+    w->n_kv++; nc_gw_str(w, k); nc_gw_u32(w, GGUF_T_BOOL); nc_gw_u8(w, v ? 1 : 0);
+}
+static void nc_gw_kv_arr_u32(nc_gwriter *w, const char *k, const uint32_t *a, uint64_t n) {
+    w->n_kv++; nc_gw_str(w, k); nc_gw_u32(w, GGUF_T_ARR); nc_gw_u32(w, GGUF_T_U32); nc_gw_u64(w, n);
+    nc_gw_bytes(w, a, (size_t)n * 4);
+}
+static void nc_gw_kv_arr_i32(nc_gwriter *w, const char *k, const int32_t *a, uint64_t n) {
+    w->n_kv++; nc_gw_str(w, k); nc_gw_u32(w, GGUF_T_ARR); nc_gw_u32(w, GGUF_T_I32); nc_gw_u64(w, n);
+    nc_gw_bytes(w, a, (size_t)n * 4);
+}
+static void nc_gw_kv_arr_u16(nc_gwriter *w, const char *k, const uint16_t *a, uint64_t n) {
+    w->n_kv++; nc_gw_str(w, k); nc_gw_u32(w, GGUF_T_ARR); nc_gw_u32(w, GGUF_T_U16); nc_gw_u64(w, n);
+    nc_gw_bytes(w, a, (size_t)n * 2);
+}
+static void nc_gw_kv_arr_f32(nc_gwriter *w, const char *k, const float *a, uint64_t n) {
+    w->n_kv++; nc_gw_str(w, k); nc_gw_u32(w, GGUF_T_ARR); nc_gw_u32(w, GGUF_T_F32); nc_gw_u64(w, n);
+    nc_gw_bytes(w, a, (size_t)n * 4);
+}
+static void nc_gw_kv_arr_str(nc_gwriter *w, const char *k, char *const *a, uint64_t n) {
+    w->n_kv++; nc_gw_str(w, k); nc_gw_u32(w, GGUF_T_ARR); nc_gw_u32(w, GGUF_T_STR); nc_gw_u64(w, n);
+    for (uint64_t i = 0; i < n; i++) nc_gw_str(w, a[i]);
+}
+static void nc_gw_pad(nc_gwriter *w, uint64_t target_pos) {
+    static const uint8_t z[4096] = { 0 };
+    while (w->ok && w->pos < target_pos) {
+        uint64_t rem = target_pos - w->pos;
+        size_t chunk = rem > sizeof z ? sizeof z : (size_t)rem;
+        nc_gw_bytes(w, z, chunk);
+    }
+}
+
+static bool nc_is_vision_tensor(const char *name) {
+    return !strncmp(name, "vision_encoder.", 15) ||
+           !strcmp(name, "pre_mm_projector_norm.weight") ||
+           !strcmp(name, "patch_merger.merging_layer.weight") ||
+           !strncmp(name, "vision_language_adapter.", 24);
+}
+
+static bool nc_ends_with(const char *s, const char *suf) {
+    size_t sl = strlen(s), fl = strlen(suf);
+    return sl >= fl && !strcmp(s + sl - fl, suf);
+}
+
+// ------------------------------------------------------------------
+// Main NemoChonk foundry ingestion entry point
+// ------------------------------------------------------------------
+int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
+    if (!opts || !opts->src_path || !opts->out_path) return 1;
+    int dense_quant = opts->dense_quant ? opts->dense_quant : T_Q8_0;
+    int gate_quant = opts->gate_quant ? opts->gate_quant : T_BF16;
+    if (dense_quant != T_Q8_0 && dense_quant != T_BF16) {
+        fprintf(stderr, "error: nemochonk bulk dense/shared quantization supports q8_0 or bf16 (got %s)\n",
+                ggml_type_name(dense_quant));
+        return 1;
+    }
+    if (gate_quant != T_BF16 && gate_quant != T_Q8_0) {
+        fprintf(stderr, "error: nemochonk GDP alpha/beta and indexer projections must stay >= 8-bit (bf16 or q8_0)\n");
+        return 1;
+    }
+
+    f16_init();
+    double t_start = plat_now();
+
+    nc_st_store st;
+    if (!nc_st_open(&st, opts->src_path)) {
+        nc_st_close(&st);
+        return 1;
+    }
+
+    char params_path[4096];
+    snprintf(params_path, sizeof params_path, "%s/params.json", st.dir);
+    nc_hparams hp;
+    if (!nc_parse_params_json(params_path, opts->no_mtp, &hp)) {
+        nc_st_close(&st);
+        return 1;
+    }
+
+    // Audit raw safetensors accounting: count vision stripped & companion qscale skipped
+    uint64_t n_vision_stripped = 0, bytes_vision_stripped = 0;
+    uint64_t n_qscale_skipped = 0;
+    uint64_t n_mtp_skipped = 0;
+    for (int i = 0; i < st.n_tensors; i++) {
+        const nc_st_tensor *t = &st.tensors[i];
+        if (nc_is_vision_tensor(t->name)) {
+            n_vision_stripped++;
+            bytes_vision_stripped += t->nbytes;
+        } else if (opts->no_mtp && (!strncmp(t->name, "mtp_", 4))) {
+            n_mtp_skipped++;
+        } else if (nc_ends_with(t->name, ".qscale_weight")) {
+            n_qscale_skipped++;
+        }
+    }
+
+    int hot_trunk = opts->hot_experts;
+    if (hot_trunk < 0) {
+        hot_trunk = hp.n_expert == 512 ? 60 : (hp.n_expert >= 8 ? hp.n_expert / 8 : 1);
+    }
+    if (hot_trunk < 0 || hot_trunk > hp.n_expert) {
+        fprintf(stderr, "error: --hot-experts %d is outside [0, %d]\n", hot_trunk, hp.n_expert);
+        nc_st_close(&st);
+        return 1;
+    }
+
+    // Load tekken.json vocabulary (or build synthetic vocab for lightweight unit-test fixtures)
+    nc_vocab vocab;
+    char tekken_path[4096];
+    snprintf(tekken_path, sizeof tekken_path, "%s/tekken.json", st.dir);
+    bool vocab_ok = plat_file_readable(tekken_path)
+                  ? nc_load_tekken_vocab(tekken_path, hp.vocab_size, &vocab)
+                  : nc_build_synthetic_vocab(hp.vocab_size, &vocab);
+    if (!vocab_ok) {
+        nc_st_close(&st);
+        return 1;
+    }
+
+    double *profile_scores = NULL;
+    if (opts->hot_profile_path) {
+        profile_scores = calloc((size_t)hp.n_blocks * (size_t)hp.n_expert, sizeof(double));
+        if (!profile_scores || !nc_load_hot_profile(opts->hot_profile_path, hp.n_blocks, hp.n_expert, profile_scores)) {
+            free(profile_scores);
+            nc_vocab_free(&vocab);
+            nc_st_close(&st);
+            return 1;
+        }
+    }
+
+    // Deterministic uint16_t[E] router permutation & physical slot ordering per block
+    uint16_t *perm_all  = calloc((size_t)hp.n_blocks * (size_t)hp.n_expert, sizeof(uint16_t));
+    uint16_t *order_all = calloc((size_t)hp.n_blocks * (size_t)hp.n_expert, sizeof(uint16_t));
+    uint16_t *hot_arr   = calloc((size_t)hp.n_blocks, sizeof(uint16_t));
+    const nc_st_tensor ***exp_w1_src = calloc((size_t)hp.n_blocks, sizeof(*exp_w1_src));
+    const nc_st_tensor ***exp_s1_src = calloc((size_t)hp.n_blocks, sizeof(*exp_s1_src));
+    const nc_st_tensor ***exp_w2_src = calloc((size_t)hp.n_blocks, sizeof(*exp_w2_src));
+    const nc_st_tensor ***exp_s2_src = calloc((size_t)hp.n_blocks, sizeof(*exp_s2_src));
+
+    nc_tensor_plan plan = { 0 };
+    bool ok = perm_all && order_all && hot_arr && exp_w1_src && exp_s1_src && exp_w2_src && exp_s2_src;
+
+    const nc_st_tensor *st_tok  = nc_st_find(&st, "tok_embeddings.weight");
+    const nc_st_tensor *st_out  = nc_st_find(&st, "output.weight");
+    const nc_st_tensor *st_norm = nc_st_find(&st, "norm.weight");
+    const nc_st_tensor *st_hcr  = nc_st_find(&st, "wide_residual_readout.read_logit");
+    ok = ok && nc_check_src(st_tok,  "token_embd.weight",  NC_ST_BF16, 2, hp.vocab_size, hp.dim)
+            && nc_check_src(st_out,  "output.weight",      NC_ST_BF16, 2, hp.vocab_size, hp.dim)
+            && nc_check_src(st_norm, "output_norm.weight", NC_ST_BF16, 1, hp.dim, 1)
+            && nc_check_src(st_hcr,  "hc_head_read.weight", NC_ST_BF16, 1, hp.hc_count, 1);
+
+    if (ok) {
+        nc_out_tensor *t;
+        t = nc_plan_push(&plan, "token_embd.weight", dense_quant, 2, (uint64_t)hp.dim, (uint64_t)hp.vocab_size, 1, false, NC_OP_DIRECT_2D);
+        if (t) t->src0 = st_tok; else ok = false;
+        t = nc_plan_push(&plan, "output.weight", dense_quant, 2, (uint64_t)hp.dim, (uint64_t)hp.vocab_size, 1, false, NC_OP_DIRECT_2D);
+        if (t) t->src0 = st_out; else ok = false;
+        t = nc_plan_push(&plan, "output_norm.weight", T_BF16, 1, (uint64_t)hp.dim, 1, 1, false, NC_OP_COPY_1D);
+        if (t) t->src0 = st_norm; else ok = false;
+        t = nc_plan_push(&plan, "hc_head_read.weight", T_BF16, 1, (uint64_t)hp.hc_count, 1, 1, false, NC_OP_SIGMOID_1D);
+        if (t) { t->src0 = st_hcr; t->op_scale = 1.0f; } else ok = false;
+    }
+
+    uint64_t n_q8_matrices = (dense_quant == T_Q8_0) ? 2 : 0;
+    uint64_t n_bf16_tensors = (dense_quant == T_BF16) ? 4 : 2;
+    uint64_t n_f32_tensors = 0;
+    uint64_t n_mxfp4_experts_trunk = 0, n_mxfp4_experts_mtp = 0;
+
+    for (int b = 0; ok && b < hp.n_blocks; b++) {
+        const bool is_mtp = b >= hp.n_trunk;
+        char nm[128];
+        nc_out_tensor *t;
+
+        const nc_st_tensor *an = nc_find_blk_src(&st, &hp, b, "attention_norm.weight");
+        if (!nc_check_src(an, "attn_norm.weight", NC_ST_BF16, 1, hp.dim, 1)) { ok = false; break; }
+        snprintf(nm, sizeof nm, "blk.%d.attn_norm.weight", b);
+        t = nc_plan_push(&plan, nm, T_BF16, 1, (uint64_t)hp.dim, 1, 1, false, NC_OP_COPY_1D);
+        if (t) { t->src0 = an; n_bf16_tensors++; } else { ok = false; break; }
+
+        if (!is_mtp) {
+            const nc_st_tensor *ar = nc_find_blk_src(&st, &hp, b, "attention_connection.reader.read_logit");
+            const nc_st_tensor *aw = nc_find_blk_src(&st, &hp, b, "attention_connection.writer.write_logit");
+            const nc_st_tensor *am = nc_find_blk_src(&st, &hp, b, "attention_connection.writer.discount.retention_logit");
+            if (!nc_check_src(ar, "hc_attn_read", NC_ST_BF16, 1, hp.hc_count, 1) ||
+                !nc_check_src(aw, "hc_attn_write", NC_ST_BF16, 1, hp.hc_count, 1) ||
+                !nc_check_src(am, "hc_attn_mix", NC_ST_BF16, 1, hp.hc_count, 1)) { ok = false; break; }
+            snprintf(nm, sizeof nm, "blk.%d.hc_attn_read.weight", b);
+            t = nc_plan_push(&plan, nm, T_BF16, 1, (uint64_t)hp.hc_count, 1, 1, false, NC_OP_SIGMOID_1D);
+            if (t) { t->src0 = ar; t->op_scale = 1.0f; n_bf16_tensors++; } else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.hc_attn_write.weight", b);
+            t = nc_plan_push(&plan, nm, T_BF16, 1, (uint64_t)hp.hc_count, 1, 1, false, NC_OP_SIGMOID_1D);
+            if (t) { t->src0 = aw; t->op_scale = 2.0f; n_bf16_tensors++; } else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.hc_attn_mix.weight", b);
+            t = nc_plan_push(&plan, nm, T_F32, 2, (uint64_t)hp.hc_count, (uint64_t)hp.hc_count, 1, false, NC_OP_RETENTION_2D);
+            if (t) { t->src0 = am; t->op_scale = hp.max_forget; n_f32_tensors++; } else ok = false;
+        } else {
+            const nc_st_tensor *eh = nc_st_find(&st, "mtp_linear.weight");
+            const nc_st_tensor *en = nc_st_find(&st, "mtp_norm_e.weight");
+            const nc_st_tensor *hn = nc_st_find(&st, "mtp_norm_h.weight");
+            const nc_st_tensor *sn = nc_st_find(&st, "mtp_norm.weight");
+            if (!nc_check_src(eh, "nextn.eh_proj.weight", NC_ST_BF16, 2, hp.dim, 2 * hp.dim) ||
+                !nc_check_src(en, "nextn.enorm.weight", NC_ST_BF16, 1, hp.dim, 1) ||
+                !nc_check_src(hn, "nextn.hnorm.weight", NC_ST_BF16, 1, hp.dim, 1) ||
+                !nc_check_src(sn, "nextn.shared_head.norm.weight", NC_ST_BF16, 1, hp.dim, 1)) { ok = false; break; }
+            snprintf(nm, sizeof nm, "blk.%d.nextn.eh_proj.weight", b);
+            t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)(2 * hp.dim), (uint64_t)hp.dim, 1, false, NC_OP_DIRECT_2D);
+            if (t) { t->src0 = eh; if (dense_quant == T_Q8_0) n_q8_matrices++; else n_bf16_tensors++; } else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.nextn.enorm.weight", b);
+            t = nc_plan_push(&plan, nm, T_BF16, 1, (uint64_t)hp.dim, 1, 1, false, NC_OP_COPY_1D);
+            if (t) { t->src0 = en; n_bf16_tensors++; } else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.nextn.hnorm.weight", b);
+            t = nc_plan_push(&plan, nm, T_BF16, 1, (uint64_t)hp.dim, 1, 1, false, NC_OP_COPY_1D);
+            if (t) { t->src0 = hn; n_bf16_tensors++; } else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.nextn.shared_head.norm.weight", b);
+            t = nc_plan_push(&plan, nm, T_BF16, 1, (uint64_t)hp.dim, 1, 1, false, NC_OP_COPY_1D);
+            if (t) { t->src0 = sn; n_bf16_tensors++; } else ok = false;
+        }
+        if (!ok) break;
+
+        if (hp.block_mixer[b] == 'M') {
+            const int H = hp.gdp_qk_heads;
+            const int R = hp.gdp_householder;
+            const int qdim = H * hp.gdp_qk_dim;
+            const int vdim = H * hp.gdp_v_dim;
+            const int cdim = qdim + R * (qdim + vdim);
+
+            const nc_st_tensor *wq  = nc_find_blk_src(&st, &hp, b, "attention.wq.weight");
+            const nc_st_tensor *wk  = nc_find_blk_src(&st, &hp, b, "attention.wk.weight");
+            const nc_st_tensor *wv  = nc_find_blk_src(&st, &hp, b, "attention.wv.weight");
+            const nc_st_tensor *wg  = nc_find_blk_src(&st, &hp, b, "attention.wo_gate.weight");
+            const nc_st_tensor *wo  = nc_find_blk_src(&st, &hp, b, "attention.wo.weight");
+            const nc_st_tensor *qc  = nc_find_blk_src(&st, &hp, b, "attention.q_conv1d.weight");
+            const nc_st_tensor *kc  = nc_find_blk_src(&st, &hp, b, "attention.k_conv1d.weight");
+            const nc_st_tensor *vc  = nc_find_blk_src(&st, &hp, b, "attention.v_conv1d.weight");
+            const nc_st_tensor *wd  = nc_find_blk_src(&st, &hp, b, "attention.w_decay.weight");
+            const nc_st_tensor *wb  = nc_find_blk_src(&st, &hp, b, "attention.w_beta.weight");
+            const nc_st_tensor *al  = nc_find_blk_src(&st, &hp, b, "attention.decay.A_log");
+            const nc_st_tensor *dtb = nc_find_blk_src(&st, &hp, b, "attention.decay.dt_bias");
+            const nc_st_tensor *on  = nc_find_blk_src(&st, &hp, b, "attention.o_norm.weight");
+
+            if (!nc_check_src(wq,  "gdp.wq", NC_ST_BF16, 2, qdim, hp.dim) ||
+                !nc_check_src(wk,  "gdp.wk", NC_ST_BF16, 2, qdim * R, hp.dim) ||
+                !nc_check_src(wv,  "gdp.wv", NC_ST_BF16, 2, vdim * R, hp.dim) ||
+                !nc_check_src(wg,  "gdp.wo_gate", NC_ST_BF16, 2, vdim, hp.dim) ||
+                !nc_check_src(wo,  "gdp.wo", NC_ST_BF16, 2, hp.dim, vdim) ||
+                !nc_check_src(qc,  "gdp.q_conv1d", NC_ST_BF16, 2, qdim, hp.gdp_conv_k) ||
+                !nc_check_src(kc,  "gdp.k_conv1d", NC_ST_BF16, 2, qdim * R, hp.gdp_conv_k) ||
+                !nc_check_src(vc,  "gdp.v_conv1d", NC_ST_BF16, 2, vdim * R, hp.gdp_conv_k) ||
+                !nc_check_src(wd,  "gdp.w_decay", NC_ST_BF16, 2, H, hp.dim) ||
+                !nc_check_src(wb,  "gdp.w_beta", NC_ST_BF16, 2, H * R, hp.dim) ||
+                !nc_check_src(al,  "gdp.A_log", NC_ST_BF16, 1, H, 1) ||
+                !nc_check_src(dtb, "gdp.dt_bias", NC_ST_BF16, 1, H, 1) ||
+                !nc_check_src(on,  "gdp.o_norm", NC_ST_BF16, 1, vdim, 1)) {
+                ok = false; break;
+            }
+
+            snprintf(nm, sizeof nm, "blk.%d.attn_q.weight", b);
+            t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)hp.dim, (uint64_t)qdim, 1, false, NC_OP_DIRECT_2D);
+            if (t) t->src0 = wq; else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.attn_k.weight", b);
+            t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)hp.dim, (uint64_t)(qdim * R), 1, false, NC_OP_REORDER_GDP);
+            if (t) t->src0 = wk; else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.attn_v.weight", b);
+            t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)hp.dim, (uint64_t)(vdim * R), 1, false, NC_OP_REORDER_GDP);
+            if (t) t->src0 = wv; else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.attn_gate.weight", b);
+            t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)hp.dim, (uint64_t)vdim, 1, false, NC_OP_DIRECT_2D);
+            if (t) t->src0 = wg; else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.attn_output.weight", b);
+            t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)vdim, (uint64_t)hp.dim, 1, false, NC_OP_DIRECT_2D);
+            if (t) t->src0 = wo; else ok = false;
+            if (dense_quant == T_Q8_0) n_q8_matrices += 5; else n_bf16_tensors += 5;
+
+            snprintf(nm, sizeof nm, "blk.%d.ssm_conv1d.weight", b);
+            t = nc_plan_push(&plan, nm, T_BF16, 2, (uint64_t)hp.gdp_conv_k, (uint64_t)cdim, 1, false, NC_OP_SSM_CONV1D);
+            if (t) { t->src0 = qc; t->src1 = kc; t->src2 = vc; n_bf16_tensors++; } else ok = false;
+
+            snprintf(nm, sizeof nm, "blk.%d.ssm_alpha.weight", b);
+            t = nc_plan_push(&plan, nm, gate_quant, 2, (uint64_t)hp.dim, (uint64_t)H, 1, false, NC_OP_DIRECT_2D);
+            if (t) t->src0 = wd; else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.ssm_beta.weight", b);
+            t = nc_plan_push(&plan, nm, gate_quant, 2, (uint64_t)hp.dim, (uint64_t)(H * R), 1, false, NC_OP_REORDER_GDP);
+            if (t) t->src0 = wb; else ok = false;
+            if (gate_quant == T_Q8_0) n_q8_matrices += 2; else n_bf16_tensors += 2;
+
+            snprintf(nm, sizeof nm, "blk.%d.ssm_a", b);
+            t = nc_plan_push(&plan, nm, T_F32, 1, (uint64_t)H, 1, 1, false, NC_OP_NEG_EXP_1D);
+            if (t) { t->src0 = al; n_f32_tensors++; } else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.ssm_dt.bias", b);
+            t = nc_plan_push(&plan, nm, T_BF16, 1, (uint64_t)H, 1, 1, false, NC_OP_COPY_1D);
+            if (t) { t->src0 = dtb; n_bf16_tensors++; } else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.ssm_norm.weight", b);
+            t = nc_plan_push(&plan, nm, T_BF16, 1, (uint64_t)vdim, 1, 1, false, NC_OP_COPY_1D);
+            if (t) { t->src0 = on; n_bf16_tensors++; } else ok = false;
+        } else {
+            const int qdim = hp.n_heads * hp.head_dim;
+            const int kvdim = hp.n_kv_heads * hp.head_dim;
+            const int iqdim = hp.dsa_heads * hp.dsa_dim;
+
+            const nc_st_tensor *wq  = nc_find_blk_src(&st, &hp, b, "attention.wq.weight");
+            const nc_st_tensor *wk  = nc_find_blk_src(&st, &hp, b, "attention.wk.weight");
+            const nc_st_tensor *wv  = nc_find_blk_src(&st, &hp, b, "attention.wv.weight");
+            const nc_st_tensor *wo  = nc_find_blk_src(&st, &hp, b, "attention.wo.weight");
+            const nc_st_tensor *iqn = nc_find_blk_src(&st, &hp, b, "attention.indexer.q_input_norm.weight");
+            const nc_st_tensor *iqb = nc_find_blk_src(&st, &hp, b, "attention.indexer.q_input_norm.bias");
+            const nc_st_tensor *ikn = nc_find_blk_src(&st, &hp, b, "attention.indexer.k_norm.weight");
+            const nc_st_tensor *ikb = nc_find_blk_src(&st, &hp, b, "attention.indexer.k_norm.bias");
+            const nc_st_tensor *wqb = nc_find_blk_src(&st, &hp, b, "attention.indexer.wq_b.weight");
+            const nc_st_tensor *iwk = nc_find_blk_src(&st, &hp, b, "attention.indexer.wk.weight");
+            const nc_st_tensor *iwp = nc_find_blk_src(&st, &hp, b, "attention.indexer.weights_proj.weight");
+
+            if (!nc_check_src(wq,  "mqa.wq", NC_ST_BF16, 2, qdim, hp.dim) ||
+                !nc_check_src(wk,  "mqa.wk", NC_ST_BF16, 2, kvdim, hp.dim) ||
+                !nc_check_src(wv,  "mqa.wv", NC_ST_BF16, 2, kvdim, hp.dim) ||
+                !nc_check_src(wo,  "mqa.wo", NC_ST_BF16, 2, hp.dim, qdim) ||
+                !nc_check_src(iqn, "indexer.q_norm.weight", NC_ST_BF16, 1, hp.dim, 1) ||
+                !nc_check_src(iqb, "indexer.q_norm.bias", NC_ST_BF16, 1, hp.dim, 1) ||
+                !nc_check_src(ikn, "indexer.k_norm.weight", NC_ST_BF16, 1, hp.dsa_dim, 1) ||
+                !nc_check_src(ikb, "indexer.k_norm.bias", NC_ST_BF16, 1, hp.dsa_dim, 1) ||
+                !nc_check_src(wqb, "indexer.wq_b.weight", NC_ST_BF16, 2, iqdim, hp.dim) ||
+                !nc_check_src(iwk, "indexer.wk.weight", NC_ST_BF16, 2, hp.dsa_dim, hp.dim) ||
+                !nc_check_src(iwp, "indexer.weights_proj.weight", NC_ST_BF16, 2, hp.dsa_heads, hp.dim)) {
+                ok = false; break;
+            }
+
+            snprintf(nm, sizeof nm, "blk.%d.attn_q.weight", b);
+            t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)hp.dim, (uint64_t)qdim, 1, false, NC_OP_DIRECT_2D);
+            if (t) t->src0 = wq; else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.attn_k.weight", b);
+            t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)hp.dim, (uint64_t)kvdim, 1, false, NC_OP_DIRECT_2D);
+            if (t) t->src0 = wk; else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.attn_v.weight", b);
+            t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)hp.dim, (uint64_t)kvdim, 1, false, NC_OP_DIRECT_2D);
+            if (t) t->src0 = wv; else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.attn_output.weight", b);
+            t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)qdim, (uint64_t)hp.dim, 1, false, NC_OP_DIRECT_2D);
+            if (t) t->src0 = wo; else ok = false;
+            if (dense_quant == T_Q8_0) n_q8_matrices += 4; else n_bf16_tensors += 4;
+
+            snprintf(nm, sizeof nm, "blk.%d.indexer.q_norm.weight", b);
+            t = nc_plan_push(&plan, nm, T_BF16, 1, (uint64_t)hp.dim, 1, 1, false, NC_OP_COPY_1D);
+            if (t) t->src0 = iqn; else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.indexer.q_norm.bias", b);
+            t = nc_plan_push(&plan, nm, T_BF16, 1, (uint64_t)hp.dim, 1, 1, false, NC_OP_COPY_1D);
+            if (t) t->src0 = iqb; else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.indexer.k_norm.weight", b);
+            t = nc_plan_push(&plan, nm, T_BF16, 1, (uint64_t)hp.dsa_dim, 1, 1, false, NC_OP_COPY_1D);
+            if (t) t->src0 = ikn; else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.indexer.k_norm.bias", b);
+            t = nc_plan_push(&plan, nm, T_BF16, 1, (uint64_t)hp.dsa_dim, 1, 1, false, NC_OP_COPY_1D);
+            if (t) t->src0 = ikb; else ok = false;
+            n_bf16_tensors += 4;
+
+            snprintf(nm, sizeof nm, "blk.%d.indexer.attn_q_b.weight", b);
+            t = nc_plan_push(&plan, nm, gate_quant, 2, (uint64_t)hp.dim, (uint64_t)iqdim, 1, false, NC_OP_DIRECT_2D);
+            if (t) t->src0 = wqb; else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.indexer.attn_k.weight", b);
+            t = nc_plan_push(&plan, nm, gate_quant, 2, (uint64_t)hp.dim, (uint64_t)hp.dsa_dim, 1, false, NC_OP_DIRECT_2D);
+            if (t) t->src0 = iwk; else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.indexer.proj.weight", b);
+            t = nc_plan_push(&plan, nm, gate_quant, 2, (uint64_t)hp.dim, (uint64_t)hp.dsa_heads, 1, false, NC_OP_DIRECT_2D);
+            if (t) t->src0 = iwp; else ok = false;
+            if (gate_quant == T_Q8_0) n_q8_matrices += 3; else n_bf16_tensors += 3;
+        }
+        if (!ok || !hp.block_ffn[b]) continue;
+
+        const nc_st_tensor *fn = nc_find_blk_src(&st, &hp, b, "ffn_norm.weight");
+        if (!nc_check_src(fn, "ffn_norm.weight", NC_ST_BF16, 1, hp.dim, 1)) { ok = false; break; }
+        snprintf(nm, sizeof nm, "blk.%d.ffn_norm.weight", b);
+        t = nc_plan_push(&plan, nm, T_BF16, 1, (uint64_t)hp.dim, 1, 1, false, NC_OP_COPY_1D);
+        if (t) { t->src0 = fn; n_bf16_tensors++; } else ok = false;
+
+        if (!is_mtp) {
+            const nc_st_tensor *fr = nc_find_blk_src(&st, &hp, b, "ffn_connection.reader.read_logit");
+            const nc_st_tensor *fw = nc_find_blk_src(&st, &hp, b, "ffn_connection.writer.write_logit");
+            const nc_st_tensor *fm = nc_find_blk_src(&st, &hp, b, "ffn_connection.writer.discount.retention_logit");
+            if (!nc_check_src(fr, "hc_ffn_read", NC_ST_BF16, 1, hp.hc_count, 1) ||
+                !nc_check_src(fw, "hc_ffn_write", NC_ST_BF16, 1, hp.hc_count, 1) ||
+                !nc_check_src(fm, "hc_ffn_mix", NC_ST_BF16, 1, hp.hc_count, 1)) { ok = false; break; }
+            snprintf(nm, sizeof nm, "blk.%d.hc_ffn_read.weight", b);
+            t = nc_plan_push(&plan, nm, T_BF16, 1, (uint64_t)hp.hc_count, 1, 1, false, NC_OP_SIGMOID_1D);
+            if (t) { t->src0 = fr; t->op_scale = 1.0f; n_bf16_tensors++; } else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.hc_ffn_write.weight", b);
+            t = nc_plan_push(&plan, nm, T_BF16, 1, (uint64_t)hp.hc_count, 1, 1, false, NC_OP_SIGMOID_1D);
+            if (t) { t->src0 = fw; t->op_scale = 2.0f; n_bf16_tensors++; } else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.hc_ffn_mix.weight", b);
+            t = nc_plan_push(&plan, nm, T_F32, 2, (uint64_t)hp.hc_count, (uint64_t)hp.hc_count, 1, false, NC_OP_RETENTION_2D);
+            if (t) { t->src0 = fm; t->op_scale = hp.max_forget; n_f32_tensors++; } else ok = false;
+        }
+
+        if (hp.block_ffn[b] == '-') {
+            const nc_st_tensor *w1 = nc_find_blk_src(&st, &hp, b, "ffn.ffn.w1.weight");
+            const nc_st_tensor *w2 = nc_find_blk_src(&st, &hp, b, "ffn.ffn.w2.weight");
+            if (!nc_check_src(w1, "ffn_up.weight", NC_ST_BF16, 2, hp.hidden_dim, hp.dim) ||
+                !nc_check_src(w2, "ffn_down.weight", NC_ST_BF16, 2, hp.dim, hp.hidden_dim)) {
+                ok = false; break;
+            }
+            snprintf(nm, sizeof nm, "blk.%d.ffn_up.weight", b);
+            t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)hp.dim, (uint64_t)hp.hidden_dim, 1, false, NC_OP_DIRECT_2D);
+            if (t) t->src0 = w1; else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.ffn_down.weight", b);
+            t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)hp.hidden_dim, (uint64_t)hp.dim, 1, false, NC_OP_DIRECT_2D);
+            if (t) t->src0 = w2; else ok = false;
+            if (dense_quant == T_Q8_0) n_q8_matrices += 2; else n_bf16_tensors += 2;
+        } else if (hp.block_ffn[b] == 'E') {
+            if (!is_mtp) {
+                const nc_st_tensor *mr = nc_find_blk_src(&st, &hp, b, "shortcut_moe_reader.read_logit");
+                if (!nc_check_src(mr, "hc_moe_read.weight", NC_ST_BF16, 1, hp.hc_count, 1)) { ok = false; break; }
+                snprintf(nm, sizeof nm, "blk.%d.hc_moe_read.weight", b);
+                t = nc_plan_push(&plan, nm, T_BF16, 1, (uint64_t)hp.hc_count, 1, 1, false, NC_OP_SIGMOID_1D);
+                if (t) { t->src0 = mr; t->op_scale = 1.0f; n_bf16_tensors++; } else ok = false;
+            }
+            const nc_st_tensor *pn  = nc_find_blk_src(&st, &hp, b, "shortcut_moe_pre_norm.weight");
+            const nc_st_tensor *gt  = nc_find_blk_src(&st, &hp, b, "gate.weight");
+            const nc_st_tensor *rb  = nc_find_blk_src(&st, &hp, b, "router_biases");
+            const nc_st_tensor *ld  = nc_find_blk_src(&st, &hp, b, "routed_expert_down_proj.weight");
+            const nc_st_tensor *rn  = nc_find_blk_src(&st, &hp, b, "routed_expert_norm.weight");
+            const nc_st_tensor *lu  = nc_find_blk_src(&st, &hp, b, "routed_expert_up_proj.weight");
+            const nc_st_tensor *sw1 = nc_find_blk_src(&st, &hp, b, "shared_experts.w1.weight");
+            const nc_st_tensor *sw2 = nc_find_blk_src(&st, &hp, b, "shared_experts.w2.weight");
+
+            if (!nc_check_src(pn,  "ffn_pre_exp_norm.weight", NC_ST_BF16, 1, hp.dim, 1) ||
+                !nc_check_src(gt,  "ffn_gate_inp.weight", NC_ST_BF16, 2, hp.n_expert, hp.dim) ||
+                !rb || rb->n_dims != 1 || rb->shape[0] != hp.n_expert ||
+                (rb->dtype != NC_ST_F32 && rb->dtype != NC_ST_BF16) ||
+                !nc_check_src(ld,  "ffn_latent_down.weight", NC_ST_BF16, 2, hp.moe_latent_dim, hp.dim) ||
+                !nc_check_src(rn,  "ffn_routed_norm.weight", NC_ST_BF16, 1, hp.moe_latent_dim, 1) ||
+                !nc_check_src(lu,  "ffn_latent_up.weight", NC_ST_BF16, 2, hp.dim, hp.moe_latent_dim) ||
+                !nc_check_src(sw1, "ffn_up_shexp.weight", NC_ST_BF16, 2, hp.expert_hidden_dim, hp.dim) ||
+                !nc_check_src(sw2, "ffn_down_shexp.weight", NC_ST_BF16, 2, hp.dim, hp.expert_hidden_dim)) {
+                fprintf(stderr, "error: invalid Shortcut-MoE non-expert tensors on block %d\n", b);
+                ok = false; break;
+            }
+
+            snprintf(nm, sizeof nm, "blk.%d.ffn_pre_exp_norm.weight", b);
+            t = nc_plan_push(&plan, nm, T_BF16, 1, (uint64_t)hp.dim, 1, 1, false, NC_OP_COPY_1D);
+            if (t) { t->src0 = pn; n_bf16_tensors++; } else ok = false;
+
+            // Router ALWAYS preserved in BF16
+            snprintf(nm, sizeof nm, "blk.%d.ffn_gate_inp.weight", b);
+            t = nc_plan_push(&plan, nm, T_BF16, 2, (uint64_t)hp.dim, (uint64_t)hp.n_expert, 1, false, NC_OP_DIRECT_2D);
+            if (t) { t->src0 = gt; n_bf16_tensors++; } else ok = false;
+
+            snprintf(nm, sizeof nm, "blk.%d.exp_probs_b.bias", b);
+            t = nc_plan_push(&plan, nm, T_F32, 1, (uint64_t)hp.n_expert, 1, 1, false, NC_OP_COPY_1D);
+            if (t) { t->src0 = rb; n_f32_tensors++; } else ok = false;
+
+            snprintf(nm, sizeof nm, "blk.%d.ffn_latent_down.weight", b);
+            t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)hp.dim, (uint64_t)hp.moe_latent_dim, 1, false, NC_OP_DIRECT_2D);
+            if (t) t->src0 = ld; else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.ffn_routed_norm.weight", b);
+            t = nc_plan_push(&plan, nm, T_BF16, 1, (uint64_t)hp.moe_latent_dim, 1, 1, false, NC_OP_COPY_1D);
+            if (t) { t->src0 = rn; n_bf16_tensors++; } else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.ffn_latent_up.weight", b);
+            t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)hp.moe_latent_dim, (uint64_t)hp.dim, 1, false, NC_OP_DIRECT_2D);
+            if (t) t->src0 = lu; else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.ffn_up_shexp.weight", b);
+            t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)hp.dim, (uint64_t)hp.expert_hidden_dim, 1, false, NC_OP_DIRECT_2D);
+            if (t) t->src0 = sw1; else ok = false;
+            snprintf(nm, sizeof nm, "blk.%d.ffn_down_shexp.weight", b);
+            t = nc_plan_push(&plan, nm, dense_quant, 2, (uint64_t)hp.expert_hidden_dim, (uint64_t)hp.dim, 1, false, NC_OP_DIRECT_2D);
+            if (t) t->src0 = sw2; else ok = false;
+            if (dense_quant == T_Q8_0) n_q8_matrices += 4; else n_bf16_tensors += 4;
+
+            // Compute deterministic uint16_t[E] router permutation for block b
+            uint16_t *bperm  = perm_all  + (size_t)b * (size_t)hp.n_expert;
+            uint16_t *border = order_all + (size_t)b * (size_t)hp.n_expert;
+            const double *prof_row = profile_scores ? profile_scores + (size_t)b * (size_t)hp.n_expert : NULL;
+            nc_compute_block_perm(&hp, st_tok, pn, gt, rb, prof_row, bperm, border);
+
+            // Bind all E routed expert MXFP4 weight + UE8M0 weight_scale tensors in physical slot order
+            exp_w1_src[b] = calloc((size_t)hp.n_expert, sizeof(nc_st_tensor *));
+            exp_s1_src[b] = calloc((size_t)hp.n_expert, sizeof(nc_st_tensor *));
+            exp_w2_src[b] = calloc((size_t)hp.n_expert, sizeof(nc_st_tensor *));
+            exp_s2_src[b] = calloc((size_t)hp.n_expert, sizeof(nc_st_tensor *));
+            if (!exp_w1_src[b] || !exp_s1_src[b] || !exp_w2_src[b] || !exp_s2_src[b]) { ok = false; break; }
+
+            for (int slot = 0; slot < hp.n_expert; slot++) {
+                int eid = border[slot];
+                char esuf[96];
+                snprintf(esuf, sizeof esuf, "experts.%d.w1.weight", eid);
+                const nc_st_tensor *ew1 = nc_find_blk_src(&st, &hp, b, esuf);
+                snprintf(esuf, sizeof esuf, "experts.%d.w1.weight_scale", eid);
+                const nc_st_tensor *es1 = nc_find_blk_src(&st, &hp, b, esuf);
+                snprintf(esuf, sizeof esuf, "experts.%d.w2.weight", eid);
+                const nc_st_tensor *ew2 = nc_find_blk_src(&st, &hp, b, esuf);
+                snprintf(esuf, sizeof esuf, "experts.%d.w2.weight_scale", eid);
+                const nc_st_tensor *es2 = nc_find_blk_src(&st, &hp, b, esuf);
+
+                if (!nc_check_src(ew1, "expert.w1.weight", NC_ST_U8, 2, hp.expert_hidden_dim, hp.moe_latent_dim / 2) ||
+                    !nc_check_src(es1, "expert.w1.weight_scale", NC_ST_U8, 2, hp.expert_hidden_dim, hp.moe_latent_dim / 32) ||
+                    !nc_check_src(ew2, "expert.w2.weight", NC_ST_U8, 2, hp.moe_latent_dim, hp.expert_hidden_dim / 2) ||
+                    !nc_check_src(es2, "expert.w2.weight_scale", NC_ST_U8, 2, hp.moe_latent_dim, hp.expert_hidden_dim / 32)) {
+                    ok = false; break;
+                }
+                exp_w1_src[b][slot] = ew1;
+                exp_s1_src[b][slot] = es1;
+                exp_w2_src[b][slot] = ew2;
+                exp_s2_src[b][slot] = es2;
+            }
+            if (!ok) break;
+
+            if (is_mtp) n_mxfp4_experts_mtp += (uint64_t)hp.n_expert;
+            else        n_mxfp4_experts_trunk += (uint64_t)hp.n_expert;
+
+            // MTP drafter experts stay 100% GPU-resident (`exps_hot = E`) so 3-token
+            // GPU MTP drafting has zero CPU/PCIe wait; trunk MoE splits `hot_trunk` / `E - hot_trunk`.
+            int b_hot = is_mtp ? hp.n_expert : hot_trunk;
+            int b_warm = hp.n_expert - b_hot;
+            hot_arr[b] = (uint16_t)b_hot;
+
+            if (b_hot == 0) {
+                // Unsplit GGUF-compatible tensor names in warm DDR5 region
+                snprintf(nm, sizeof nm, "blk.%d.ffn_up_exps.weight", b);
+                t = nc_plan_push(&plan, nm, T_MXFP4, 3, (uint64_t)hp.moe_latent_dim, (uint64_t)hp.expert_hidden_dim, (uint64_t)hp.n_expert, true, NC_OP_MXFP4_STACK);
+                if (t) { t->block_idx = b; t->is_w2 = false; t->slot_start = 0; t->slot_count = hp.n_expert; } else ok = false;
+                snprintf(nm, sizeof nm, "blk.%d.ffn_down_exps.weight", b);
+                t = nc_plan_push(&plan, nm, T_MXFP4, 3, (uint64_t)hp.expert_hidden_dim, (uint64_t)hp.moe_latent_dim, (uint64_t)hp.n_expert, true, NC_OP_MXFP4_STACK);
+                if (t) { t->block_idx = b; t->is_w2 = true; t->slot_start = 0; t->slot_count = hp.n_expert; } else ok = false;
+            } else {
+                snprintf(nm, sizeof nm, "blk.%d.ffn_up_exps_hot.weight", b);
+                t = nc_plan_push(&plan, nm, T_MXFP4, 3, (uint64_t)hp.moe_latent_dim, (uint64_t)hp.expert_hidden_dim, (uint64_t)b_hot, false, NC_OP_MXFP4_STACK);
+                if (t) { t->block_idx = b; t->is_w2 = false; t->slot_start = 0; t->slot_count = b_hot; } else ok = false;
+                snprintf(nm, sizeof nm, "blk.%d.ffn_down_exps_hot.weight", b);
+                t = nc_plan_push(&plan, nm, T_MXFP4, 3, (uint64_t)hp.expert_hidden_dim, (uint64_t)hp.moe_latent_dim, (uint64_t)b_hot, false, NC_OP_MXFP4_STACK);
+                if (t) { t->block_idx = b; t->is_w2 = true; t->slot_start = 0; t->slot_count = b_hot; } else ok = false;
+                if (b_warm > 0) {
+                    snprintf(nm, sizeof nm, "blk.%d.ffn_up_exps_warm.weight", b);
+                    t = nc_plan_push(&plan, nm, T_MXFP4, 3, (uint64_t)hp.moe_latent_dim, (uint64_t)hp.expert_hidden_dim, (uint64_t)b_warm, true, NC_OP_MXFP4_STACK);
+                    if (t) { t->block_idx = b; t->is_w2 = false; t->slot_start = b_hot; t->slot_count = b_warm; } else ok = false;
+                    snprintf(nm, sizeof nm, "blk.%d.ffn_down_exps_warm.weight", b);
+                    t = nc_plan_push(&plan, nm, T_MXFP4, 3, (uint64_t)hp.expert_hidden_dim, (uint64_t)hp.moe_latent_dim, (uint64_t)b_warm, true, NC_OP_MXFP4_STACK);
+                    if (t) { t->block_idx = b; t->is_w2 = true; t->slot_start = b_hot; t->slot_count = b_warm; } else ok = false;
+                }
+            }
+        }
+    }
+
+    // Partition planned tensors so ALL Region 0 (VRAM) tensors come first,
+    // followed by a 4096-byte page boundary, followed by ALL Region 1 (exps_warm DDR5 mlock) tensors!
+    nc_out_tensor *ordered = NULL;
+    if (ok) {
+        ordered = malloc(sizeof(*ordered) * (size_t)plan.n);
+        if (!ordered) ok = false;
+    }
+    if (ok) {
+        int wr = 0;
+        for (int i = 0; i < plan.n; i++)
+            if (!plan.list[i].warm_region) ordered[wr++] = plan.list[i];
+        for (int i = 0; i < plan.n; i++)
+            if (plan.list[i].warm_region) ordered[wr++] = plan.list[i];
+        free(plan.list);
+        plan.list = ordered;
+        ordered = NULL;
+    }
+
+    // Prepare GGUF KV arrays
+    uint32_t *kv_heads_arr = calloc((size_t)hp.n_blocks, sizeof(uint32_t));
+    uint32_t *ff_len_arr   = calloc((size_t)hp.n_blocks, sizeof(uint32_t));
+    uint32_t *exp_ff_arr   = calloc((size_t)hp.n_blocks, sizeof(uint32_t));
+    if (!kv_heads_arr || !ff_len_arr || !exp_ff_arr) ok = false;
+    if (ok) {
+        for (int b = 0; b < hp.n_blocks; b++) {
+            kv_heads_arr[b] = hp.block_mixer[b] == '*' ? (uint32_t)hp.n_kv_heads : 0u;
+            ff_len_arr[b]   = hp.block_ffn[b] == '-' ? (uint32_t)hp.hidden_dim : 0u;
+            exp_ff_arr[b]   = hp.block_ffn[b] == 'E' ? (uint32_t)hp.expert_hidden_dim : 0u;
+        }
+    }
+
+    char detected_lic[128] = "";
+    if (!opts->license || !*opts->license) {
+        char rm_path[4096];
+        snprintf(rm_path, sizeof rm_path, "%s/README.md", st.dir);
+        FILE *rmf = plat_fopen(rm_path, "rb");
+        if (rmf) {
+            char line[256];
+            for (int ln = 0; ln < 40 && fgets(line, sizeof line, rmf); ln++) {
+                if (!strncmp(line, "license_name:", 13)) {
+                    const char *p = line + 13;
+                    while (*p == ' ' || *p == '\t') p++;
+                    size_t k = 0;
+                    while (p[k] && p[k] != '\r' && p[k] != '\n' && k < sizeof detected_lic - 1) {
+                        detected_lic[k] = p[k];
+                        k++;
+                    }
+                    detected_lic[k] = 0;
+                    break;
+                }
+            }
+            fclose(rmf);
+        }
+    }
+    const char *lic = (opts->license && *opts->license) ? opts->license
+                    : (detected_lic[0] ? detected_lic : "mistral-5-ecosystem-open-weight-license");
+    const char *repo = opts->base_model && *opts->base_model
+                     ? opts->base_model : "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+
+    char *tmp_path = malloc(strlen(opts->out_path) + 16);
+    if (!tmp_path) ok = false;
+    else sprintf(tmp_path, "%s.partial", opts->out_path);
+
+    nc_gwriter gw = { 0 };
+    if (ok) {
+        gw.f = plat_fopen(tmp_path, "wb");
+        if (!gw.f) {
+            fprintf(stderr, "error: cannot open %s for writing: %s\n", tmp_path, strerror(errno));
+            ok = false;
+        } else {
+            gw.ok = true;
+        }
+    }
+
+    uint64_t n_kv_pos = 0;
+    uint64_t warm_file_offset_pos = 0;
+    uint64_t warm_file_offset = 0;
+    uint64_t data_start = 0;
+
+    if (ok) {
+        nc_gw_u32(&gw, 0x46554747u); // "GGUF"
+        nc_gw_u32(&gw, 3u);          // version 3
+        nc_gw_u64(&gw, (uint64_t)plan.n);
+        n_kv_pos = gw.pos;
+        nc_gw_u64(&gw, 0ULL);        // patched with exact gw.n_kv below
+
+        nc_gw_kv_str (&gw, "general.architecture", "nemochonk");
+        nc_gw_kv_str (&gw, "general.name", "NemoChonk-Nano-95B-A7B-Preview");
+        nc_gw_kv_str (&gw, "general.license", lic);
+        nc_gw_kv_str (&gw, "general.base_model.0.repo_url", repo);
+        nc_gw_kv_u32 (&gw, "general.alignment", 32u);
+        nc_gw_kv_u32 (&gw, "general.file_type", dense_quant == T_Q8_0 ? 7u : 32u);
+
+        nc_gw_kv_u32 (&gw, "nemochonk.block_count", (uint32_t)hp.n_blocks);
+        if (hp.n_mtp > 0)
+            nc_gw_kv_u32(&gw, "nemochonk.nextn_predict_layers", (uint32_t)hp.n_mtp);
+        nc_gw_kv_u32 (&gw, "nemochonk.context_length", (uint32_t)hp.max_pos);
+        nc_gw_kv_u32 (&gw, "nemochonk.embedding_length", (uint32_t)hp.dim);
+        nc_gw_kv_arr_u32(&gw, "nemochonk.feed_forward_length", ff_len_arr, (uint64_t)hp.n_blocks);
+        nc_gw_kv_u32 (&gw, "nemochonk.vocab_size", (uint32_t)hp.vocab_size);
+        nc_gw_kv_f32 (&gw, "nemochonk.rope.freq_base", hp.rope_theta);
+
+        nc_gw_kv_u32 (&gw, "nemochonk.attention.head_count", (uint32_t)hp.n_heads);
+        nc_gw_kv_arr_u32(&gw, "nemochonk.attention.head_count_kv", kv_heads_arr, (uint64_t)hp.n_blocks);
+        nc_gw_kv_u32 (&gw, "nemochonk.attention.key_length", (uint32_t)hp.head_dim);
+        nc_gw_kv_u32 (&gw, "nemochonk.attention.value_length", (uint32_t)hp.head_dim);
+        nc_gw_kv_f32 (&gw, "nemochonk.attention.layer_norm_rms_epsilon", hp.norm_eps);
+        nc_gw_kv_f32 (&gw, "nemochonk.attention.layer_norm_epsilon", hp.dsa_eps);
+        nc_gw_kv_u32 (&gw, "nemochonk.attention.indexer.head_count", (uint32_t)hp.dsa_heads);
+        nc_gw_kv_u32 (&gw, "nemochonk.attention.indexer.key_length", (uint32_t)hp.dsa_dim);
+        nc_gw_kv_u32 (&gw, "nemochonk.attention.indexer.top_k", (uint32_t)hp.dsa_topk);
+
+        nc_gw_kv_u32 (&gw, "nemochonk.ssm.conv_kernel", (uint32_t)hp.gdp_conv_k);
+        nc_gw_kv_u32 (&gw, "nemochonk.ssm.group_count", (uint32_t)hp.gdp_qk_heads);
+        nc_gw_kv_u32 (&gw, "nemochonk.ssm.state_size", (uint32_t)hp.gdp_qk_dim);
+        nc_gw_kv_u32 (&gw, "nemochonk.ssm.time_step_rank", (uint32_t)hp.gdp_v_heads);
+        nc_gw_kv_u32 (&gw, "nemochonk.ssm.inner_size", (uint32_t)(hp.gdp_v_heads * hp.gdp_v_dim));
+        if (hp.has_gdp_decay_min)
+            nc_gw_kv_f32(&gw, "nemochonk.ssm.decay_min", hp.gdp_decay_min);
+
+        nc_gw_kv_u32 (&gw, "nemochonk.hyper_connection.count", (uint32_t)hp.hc_count);
+        nc_gw_kv_u32 (&gw, "nemochonk.expert_count", (uint32_t)hp.n_expert);
+        nc_gw_kv_u32 (&gw, "nemochonk.expert_used_count", (uint32_t)hp.n_expert_used);
+        nc_gw_kv_u32 (&gw, "nemochonk.expert_shared_count", (uint32_t)hp.n_expert_shared);
+        nc_gw_kv_arr_u32(&gw, "nemochonk.expert_feed_forward_length", exp_ff_arr, (uint64_t)hp.n_blocks);
+        nc_gw_kv_f32 (&gw, "nemochonk.expert_weights_scale", hp.routed_scale);
+        nc_gw_kv_bool(&gw, "nemochonk.expert_weights_norm", hp.expert_weights_norm);
+        nc_gw_kv_u32 (&gw, "nemochonk.expert_gating_func", 2u); // SIGMOID
+        nc_gw_kv_u32 (&gw, "nemochonk.moe_latent_size", (uint32_t)hp.moe_latent_dim);
+        nc_gw_kv_str (&gw, "nemochonk.router_bias_space", hp.router_bias_space);
+
+        nc_gw_kv_arr_u16(&gw, "nemochonk.expert_hot_count", hot_arr, (uint64_t)hp.n_blocks);
+        nc_gw_kv_arr_u16(&gw, "nemochonk.expert_permutation", perm_all,
+                         (uint64_t)hp.n_blocks * (uint64_t)hp.n_expert);
+        // Reserve 8-byte slot for exact warm_region_offset once tensor directory size is known
+        gw.n_kv++;
+        nc_gw_str(&gw, "nemochonk.warm_region_offset");
+        nc_gw_u32(&gw, GGUF_T_U64);
+        warm_file_offset_pos = gw.pos;
+        nc_gw_u64(&gw, 0ULL);
+
+        // Tokenizer v15 ("tekken-num3")
+        nc_gw_kv_str (&gw, "tokenizer.ggml.model", "gpt2");
+        nc_gw_kv_str (&gw, "tokenizer.ggml.pre", "tekken-num3");
+        nc_gw_kv_arr_str(&gw, "tokenizer.ggml.tokens", vocab.tokens, (uint64_t)vocab.n_vocab);
+        nc_gw_kv_arr_f32(&gw, "tokenizer.ggml.scores", vocab.scores, (uint64_t)vocab.n_vocab);
+        nc_gw_kv_arr_i32(&gw, "tokenizer.ggml.token_type", vocab.token_type, (uint64_t)vocab.n_vocab);
+        nc_gw_kv_arr_str(&gw, "tokenizer.ggml.merges", vocab.merges, (uint64_t)vocab.n_merges);
+        nc_gw_kv_u32 (&gw, "tokenizer.ggml.bos_token_id", (uint32_t)vocab.bos_id);
+        nc_gw_kv_u32 (&gw, "tokenizer.ggml.eos_token_id", (uint32_t)vocab.eos_id);
+        nc_gw_kv_u32 (&gw, "tokenizer.ggml.unknown_token_id", (uint32_t)vocab.unk_id);
+        nc_gw_kv_u32 (&gw, "tokenizer.ggml.padding_token_id", (uint32_t)vocab.pad_id);
+        nc_gw_kv_bool(&gw, "tokenizer.ggml.add_bos_token", true);
+        nc_gw_kv_bool(&gw, "tokenizer.ggml.add_eos_token", false);
+        nc_gw_kv_str (&gw, "tokenizer.chat_template", NC_CHAT_TEMPLATE_V15);
+
+        // Compute tensor directory byte length to know exact `data_start` before writing offsets
+        uint64_t dir_bytes = 0;
+        for (int i = 0; i < plan.n; i++) {
+            const nc_out_tensor *t = &plan.list[i];
+            dir_bytes += 8ULL + strlen(t->name) + 4ULL + (uint64_t)t->n_dims * 8ULL + 4ULL + 8ULL;
+        }
+        data_start = (gw.pos + dir_bytes + 31ULL) & ~31ULL;
+
+        uint64_t cur_off = 0;
+        bool entered_warm = false;
+        for (int i = 0; i < plan.n; i++) {
+            nc_out_tensor *t = &plan.list[i];
+            if (t->warm_region && !entered_warm) {
+                // Align Region 1 (`exps_warm`) to a 4096-byte OS page boundary in the file!
+                uint64_t abs_pos = (data_start + cur_off + 4095ULL) & ~4095ULL;
+                cur_off = abs_pos - data_start;
+                warm_file_offset = abs_pos;
+                entered_warm = true;
+            } else {
+                cur_off = (cur_off + 31ULL) & ~31ULL;
+            }
+            t->offset = cur_off;
+            cur_off += t->nbytes;
+        }
+
+        // Write GGUF tensor directory
+        for (int i = 0; i < plan.n; i++) {
+            const nc_out_tensor *t = &plan.list[i];
+            nc_gw_str(&gw, t->name);
+            nc_gw_u32(&gw, t->n_dims);
+            for (uint32_t d = 0; d < t->n_dims; d++) nc_gw_u64(&gw, t->ne[d]);
+            nc_gw_i32(&gw, t->type);
+            nc_gw_u64(&gw, t->offset);
+        }
+        nc_gw_pad(&gw, data_start);
+        ok = gw.ok && gw.pos == data_start;
+    }
+
+    int nth = opts->n_threads > 0 ? opts->n_threads : plat_cpu_count();
+    if (nth < 1) nth = 1;
+    if (nth > 32) nth = 32;
+    tpool *tp = (ok && nth > 1) ? tpool_create(nth) : NULL;
+
+    uint8_t *work_buf = NULL;
+    size_t work_cap = 0;
+    double t_log = plat_now();
+
+    for (int i = 0; ok && i < plan.n; i++) {
+        nc_out_tensor *t = &plan.list[i];
+        nc_gw_pad(&gw, data_start + t->offset);
+        if (!gw.ok) { ok = false; break; }
+
+        if (t->nbytes > work_cap) {
+            uint8_t *nb = realloc(work_buf, (size_t)t->nbytes);
+            if (!nb) {
+                fprintf(stderr, "error: out of memory allocating %.1f MiB conversion buffer\n",
+                        (double)t->nbytes / 1048576.0);
+                ok = false;
+                break;
+            }
+            work_buf = nb;
+            work_cap = (size_t)t->nbytes;
+        }
+
+        switch (t->op) {
+        case NC_OP_DIRECT_2D:
+        case NC_OP_REORDER_GDP: {
+            int cols = (int)t->ne[0];
+            int rows = (int)t->ne[1];
+            int gdp_per = (hp.gdp_qk_heads * hp.gdp_householder) > 0
+                        ? rows / (hp.gdp_qk_heads * hp.gdp_householder) : 1;
+            nc_mat2d_job job = {
+                .src_bf16 = (const uint16_t *)t->src0->data,
+                .dst = work_buf,
+                .cols = cols,
+                .dst_row_bytes = ggml_row_size(t->type, cols),
+                .out_type = t->type,
+                .reorder_gdp = (t->op == NC_OP_REORDER_GDP),
+                .gdp_heads = hp.gdp_qk_heads,
+                .gdp_r = hp.gdp_householder,
+                .gdp_per = gdp_per,
+            };
+            if (tp && rows >= 32) tpool_run(tp, nc_mat2d_worker, &job, rows);
+            else nc_mat2d_worker(&job, 0, rows);
+            break;
+        }
+        case NC_OP_SSM_CONV1D: {
+            // Concat [q_conv1d; reorder(k_conv1d); reorder(v_conv1d)], each row K_c BF16 taps
+            const int K_c = hp.gdp_conv_k;
+            const int H = hp.gdp_qk_heads;
+            const int R = hp.gdp_householder;
+            const int qrows = (int)t->src0->shape[0];
+            const int krows = (int)t->src1->shape[0];
+            const int vrows = (int)t->src2->shape[0];
+            uint16_t *dst16 = (uint16_t *)work_buf;
+            memcpy(dst16, t->src0->data, (size_t)qrows * (size_t)K_c * 2);
+            dst16 += (size_t)qrows * (size_t)K_c;
+
+            int kper = krows / (H * R);
+            const uint16_t *ksrc = (const uint16_t *)t->src1->data;
+            for (int r = 0; r < krows; r++) {
+                int u = r / (H * kper);
+                int rem = r % (H * kper);
+                int h = rem / kper, p = rem % kper;
+                int sr = (h * R + u) * kper + p;
+                memcpy(dst16 + (size_t)r * (size_t)K_c, ksrc + (size_t)sr * (size_t)K_c, (size_t)K_c * 2);
+            }
+            dst16 += (size_t)krows * (size_t)K_c;
+
+            int vper = vrows / (H * R);
+            const uint16_t *vsrc = (const uint16_t *)t->src2->data;
+            for (int r = 0; r < vrows; r++) {
+                int u = r / (H * vper);
+                int rem = r % (H * vper);
+                int h = rem / vper, p = rem % vper;
+                int sr = (h * R + u) * vper + p;
+                memcpy(dst16 + (size_t)r * (size_t)K_c, vsrc + (size_t)sr * (size_t)K_c, (size_t)K_c * 2);
+            }
+            break;
+        }
+        case NC_OP_COPY_1D: {
+            int n = (int)t->ne[0];
+            if (t->type == T_BF16 && t->src0->dtype == NC_ST_BF16) {
+                memcpy(work_buf, t->src0->data, (size_t)n * 2);
+            } else if (t->type == T_F32 && t->src0->dtype == NC_ST_F32) {
+                memcpy(work_buf, t->src0->data, (size_t)n * 4);
+            } else if (t->type == T_F32 && t->src0->dtype == NC_ST_BF16) {
+                const uint16_t *sp = (const uint16_t *)t->src0->data;
+                float *dp = (float *)work_buf;
+                for (int j = 0; j < n; j++) dp[j] = bf16_to_f32(sp[j]);
+            } else {
+                ok = false;
+            }
+            break;
+        }
+        case NC_OP_SIGMOID_1D: {
+            int n = (int)t->ne[0];
+            const uint16_t *sp = (const uint16_t *)t->src0->data;
+            uint16_t *dp = (uint16_t *)work_buf;
+            for (int j = 0; j < n; j++) {
+                float v = t->op_scale * nc_sigmoid(bf16_to_f32(sp[j]));
+                dp[j] = nc_f32_to_bf16(v);
+            }
+            break;
+        }
+        case NC_OP_RETENTION_2D: {
+            int S = (int)t->ne[0];
+            const uint16_t *sp = (const uint16_t *)t->src0->data;
+            float *dp = (float *)work_buf;
+            memset(dp, 0, sizeof(float) * (size_t)S * (size_t)S);
+            for (int j = 0; j < S; j++) {
+                float rho = bf16_to_f32(sp[j]);
+                dp[j * S + j] = 1.0f - t->op_scale * nc_sigmoid(-rho);
+            }
+            break;
+        }
+        case NC_OP_NEG_EXP_1D: {
+            int n = (int)t->ne[0];
+            const uint16_t *sp = (const uint16_t *)t->src0->data;
+            float *dp = (float *)work_buf;
+            for (int j = 0; j < n; j++) dp[j] = -p_expf(bf16_to_f32(sp[j]));
+            break;
+        }
+        case NC_OP_MXFP4_STACK: {
+            int b = t->block_idx;
+            const nc_st_tensor * const *ws = (t->is_w2 ? exp_w2_src[b] : exp_w1_src[b]) + t->slot_start;
+            const nc_st_tensor * const *ss = (t->is_w2 ? exp_s2_src[b] : exp_s1_src[b]) + t->slot_start;
+            int64_t cols = (int64_t)t->ne[0];
+            int64_t rows = (int64_t)t->ne[1];
+            size_t slice_b = (size_t)rows * ggml_row_size(T_MXFP4, cols);
+            nc_mxfp4_job job = {
+                .w_src = ws, .s_src = ss, .dst = work_buf,
+                .rows = rows, .cols = cols, .slice_bytes = slice_b,
+            };
+            if (tp && t->slot_count > 1) tpool_run(tp, nc_mxfp4_worker, &job, t->slot_count);
+            else nc_mxfp4_worker(&job, 0, t->slot_count);
+            break;
+        }
+        default:
+            ok = false;
+            break;
+        }
+        if (!ok) break;
+
+        t->fnv1a64 = nc_fnv1a64(14695981039346656037ULL, work_buf, (size_t)t->nbytes);
+        nc_gw_bytes(&gw, work_buf, (size_t)t->nbytes);
+        ok = gw.ok;
+
+        if (plat_now() - t_log >= 5.0 || i + 1 == plan.n) {
+            fprintf(stderr, "derive(nemochonk): wrote %d/%d tensors (%.2f GiB)\n",
+                    i + 1, plan.n, (double)gw.pos / 1073741824.0);
+            t_log = plat_now();
+        }
+    }
+
+    if (tp) tpool_destroy(tp);
+    free(work_buf);
+
+    uint64_t final_bytes = gw.pos;
+    if (ok && n_kv_pos > 0) {
+        if (fseek(gw.f, (long)n_kv_pos, SEEK_SET) != 0 ||
+            fwrite(&gw.n_kv, 1, 8, gw.f) != 8) {
+            ok = false;
+        }
+    }
+    if (ok && warm_file_offset_pos > 0) {
+        if (fseek(gw.f, (long)warm_file_offset_pos, SEEK_SET) != 0 ||
+            fwrite(&warm_file_offset, 1, 8, gw.f) != 8) {
+            ok = false;
+        }
+    }
+    if (gw.f) {
+        if (fclose(gw.f) != 0) ok = false;
+        gw.f = NULL;
+    }
+
+    // Self-verify the complete written GGUF file before publishing!
+    nemochonk_shape verified_shape;
+    if (ok) {
+        gguf_file vg;
+        char vwhy[512] = "";
+        if (!gguf_open(&vg, tmp_path)) {
+            fprintf(stderr, "error: post-write gguf_open failed on %s\n", tmp_path);
+            ok = false;
+        } else {
+            if (nemochonk_validate_gguf_header(&vg, &verified_shape, -1, hp.n_mtp > 0,
+                                               vwhy, sizeof vwhy) != 0) {
+                fprintf(stderr, "error: post-write NemoChonk validation failed: %s\n", vwhy);
+                ok = false;
+            }
+            for (int i = 0; ok && i < plan.n; i++) {
+                gguf_tensor *gt = gguf_find_tensor(&vg, plan.list[i].name);
+                if (!gt || gt->nbytes != plan.list[i].nbytes || !gt->data) {
+                    fprintf(stderr, "error: post-write tensor mismatch on %s\n", plan.list[i].name);
+                    ok = false;
+                    break;
+                }
+                uint64_t chk = nc_fnv1a64(14695981039346656037ULL, gt->data, (size_t)gt->nbytes);
+                if (chk != plan.list[i].fnv1a64) {
+                    fprintf(stderr, "error: post-write FNV1a-64 checksum mismatch on %s\n", plan.list[i].name);
+                    ok = false;
+                    break;
+                }
+            }
+            gguf_close(&vg);
+        }
+    }
+
+    if (ok) {
+        if (plat_rename(tmp_path, opts->out_path) != 0) {
+            fprintf(stderr, "error: cannot rename %s to %s: %s\n",
+                    tmp_path, opts->out_path, strerror(errno));
+            ok = false;
+        }
+    }
+    if (!ok && tmp_path) plat_remove(tmp_path);
+
+    // Write OUT.derive.json provenance record & OUT.README.md model card
+    if (ok) {
+        char fsha[65] = "";
+        if (!envelope_file_sha256(opts->out_path, fsha)) snprintf(fsha, sizeof fsha, "unknown");
+        char *rec_path = malloc(strlen(opts->out_path) + 16);
+        char *card_path = malloc(strlen(opts->out_path) + 16);
+        if (rec_path && card_path) {
+            sprintf(rec_path, "%s.derive.json", opts->out_path);
+            sprintf(card_path, "%s.README.md", opts->out_path);
+            FILE *rf = plat_fopen(rec_path, "wb");
+            if (rf) {
+                fprintf(rf,
+                        "{\"schema_version\":\"xyntetik.runner.nemochonk-derive.v1\","
+                        "\"runner_version\":\"%s\","
+                        "\"architecture\":\"nemochonk\","
+                        "\"base_model\":\"%s\","
+                        "\"license\":\"%s\","
+                        "\"file\":{\"path\":\"%s\",\"sha256\":\"%s\",\"bytes\":%" PRIu64 "},"
+                        "\"counts\":{\"raw_safetensors\":%d,\"vision_stripped\":%" PRIu64 ","
+                        "\"companion_qscale_skipped\":%" PRIu64 ",\"mtp_skipped\":%" PRIu64 ","
+                        "\"output_tensors\":%d,\"q8_0_matrices\":%" PRIu64 ","
+                        "\"bf16_tensors\":%" PRIu64 ",\"f32_tensors\":%" PRIu64 ","
+                        "\"trunk_routed_experts\":%" PRIu64 ",\"mtp_routed_experts\":%" PRIu64 ","
+                        "\"hot_experts_per_trunk_layer\":%d,"
+                        "\"warm_experts_per_trunk_layer\":%d,"
+                        "\"warm_region_offset\":%" PRIu64 ",\"vocab_size\":%d,\"bpe_merges\":%d},"
+                        "\"tensor_fnv1a64\":{",
+                        RUNNER_VERSION, repo, lic, plat_path_base(opts->out_path), fsha, final_bytes,
+                        st.n_tensors, n_vision_stripped, n_qscale_skipped, n_mtp_skipped,
+                        plan.n, n_q8_matrices, n_bf16_tensors, n_f32_tensors,
+                        n_mxfp4_experts_trunk, n_mxfp4_experts_mtp,
+                        hot_trunk, hp.n_expert - hot_trunk, warm_file_offset,
+                        vocab.n_vocab, vocab.n_merges);
+                for (int i = 0; i < plan.n; i++) {
+                    fprintf(rf, "%s\"%s\":\"%016" PRIx64 "\"",
+                            i ? "," : "", plan.list[i].name, plan.list[i].fnv1a64);
+                }
+                fprintf(rf, "}}\n");
+                fclose(rf);
+            }
+            FILE *cf = plat_fopen(card_path, "wb");
+            if (cf) {
+                const bool custom_lic = !strcmp(lic, "mistral-5-ecosystem-open-weight-license");
+                fprintf(cf, "---\nbase_model: %s\n", repo);
+                if (custom_lic) {
+                    fprintf(cf,
+                            "license: other\n"
+                            "license_name: %s\n"
+                            "license_link: LICENSE.md\n",
+                            lic);
+                } else {
+                    fprintf(cf, "license: %s\n", lic);
+                }
+                fprintf(cf,
+                        "tags:\n"
+                        "- gguf\n"
+                        "- nemochonk\n"
+                        "- mxfp4\n"
+                        "- xyntetik-runner\n"
+                        "---\n\n"
+                        "# %s (NemoChonk Text-Only Foundry Build)\n\n"
+                        "- Architecture: `nemochonk` (%d trunk blocks + %d MTP block from %d sublayers)\n"
+                        "- License: `%s`\n"
+                        "- Vision tower stripped: %" PRIu64 " tensors (%.2f GiB)\n"
+                        "- Companion MXFP8 `.qscale_weight` skipped on BF16 matrices: %" PRIu64 " tensors\n"
+                        "- Shared/Dense matrices quantized to `%s`: %" PRIu64 "\n"
+                        "- Routed experts preserved in native `MXFP4` (`4.25 bpw`): %" PRIu64 " trunk (`%d` `exps_hot` VRAM + `%d` `exps_warm` DDR5 per layer) + %" PRIu64 " MTP\n"
+                        "- Output size: %.2f GiB (`%" PRIu64 "` bytes, SHA-256 `%s`)\n",
+                        plat_path_base(opts->out_path),
+                        hp.n_trunk, hp.n_mtp, hp.n_sublayers, lic,
+                        n_vision_stripped, (double)bytes_vision_stripped / 1073741824.0,
+                        n_qscale_skipped, ggml_type_name(dense_quant), n_q8_matrices,
+                        n_mxfp4_experts_trunk, hot_trunk, hp.n_expert - hot_trunk,
+                        n_mxfp4_experts_mtp,
+                        (double)final_bytes / 1073741824.0, final_bytes, fsha);
+                fclose(cf);
+            }
+            char src_lic[4096];
+            snprintf(src_lic, sizeof src_lic, "%s/LICENSE.md", st.dir);
+            if (plat_file_readable(src_lic)) {
+                size_t lsz = 0;
+                char *ltxt = nc_read_small_file(src_lic, 1048576, &lsz);
+                char *lic_out = malloc(strlen(opts->out_path) + 16);
+                if (ltxt && lic_out) {
+                    sprintf(lic_out, "%s.LICENSE.md", opts->out_path);
+                    FILE *lf = plat_fopen(lic_out, "wb");
+                    if (lf) {
+                        (void)fwrite(ltxt, 1, lsz, lf);
+                        fclose(lf);
+                    }
+                }
+                free(ltxt);
+                free(lic_out);
+            }
+            printf("derive: %s (%" PRIu64 " bytes, %.2f GiB) in %.1fs; stripped %" PRIu64 " vision tensors, "
+                   "skipped %" PRIu64 " companion qscale_weight tensors, wrote %d GGUF tensors "
+                   "(%" PRIu64 " Q8_0, %" PRIu64 " trunk + %" PRIu64 " MTP MXFP4 experts, hot=%d/warm=%d); "
+                   "record %s, card %s\n",
+                   opts->out_path, final_bytes, (double)final_bytes / 1073741824.0,
+                   plat_now() - t_start, n_vision_stripped, n_qscale_skipped,
+                   plan.n, n_q8_matrices, n_mxfp4_experts_trunk, n_mxfp4_experts_mtp,
+                   hot_trunk, hp.n_expert - hot_trunk, rec_path, card_path);
+        }
+        free(rec_path);
+        free(card_path);
+    }
+
+    for (int b = 0; b < hp.n_blocks; b++) {
+        free((void *)exp_w1_src[b]);
+        free((void *)exp_s1_src[b]);
+        free((void *)exp_w2_src[b]);
+        free((void *)exp_s2_src[b]);
+    }
+    free((void *)exp_w1_src);
+    free((void *)exp_s1_src);
+    free((void *)exp_w2_src);
+    free((void *)exp_s2_src);
+    free(kv_heads_arr);
+    free(ff_len_arr);
+    free(exp_ff_arr);
+    free(perm_all);
+    free(order_all);
+    free(hot_arr);
+    free(profile_scores);
+    free(plan.list);
+    free(tmp_path);
+    nc_vocab_free(&vocab);
+    nc_st_close(&st);
+    return ok ? 0 : 1;
+}

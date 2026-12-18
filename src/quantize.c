@@ -3722,6 +3722,16 @@ static bool quantize_job_decide_types(quantize_job *J, int target,
             if (only && *only) g_qrep.requant_only = only;
             if (only && *only && !strstr(t->name, only)) want = T_KEEP;
         }
+        const bool is_nemochonk = !strcmp(gguf_get_str(&J->g, "general.architecture", ""), "nemochonk");
+        if (is_nemochonk) {
+            // Preserve un-gutted MXFP4 routed experts and >= 8-bit GDP/indexer gates on nemochonk
+            if (t->type == T_MXFP4 && strstr(t->name, "_exps")) want = T_KEEP;
+            else if ((strstr(t->name, ".ssm_alpha.") || strstr(t->name, ".ssm_beta.") ||
+                      strstr(t->name, ".indexer.")) &&
+                     want != T_KEEP && want != T_BF16 && want != T_F16 && want != T_Q8_0) {
+                want = T_Q8_0;
+            }
+        }
         if (want == T_KEEP || keep_source_type(t)) {
             // "keep" means exactly that, for every tensor: a bf16 norm is not
             // pushed to F32 by a plan whose whole instruction was to convert
@@ -3729,7 +3739,8 @@ static bool quantize_job_decide_types(quantize_job *J, int target,
             J->out_type[i] = t->type;
             if (J->tp_how) J->tp_how[i] = want == T_KEEP ? TPH_KEEP : TPH_ROUTER;
         } else if (!should_quantize(t)) {
-            J->out_type[i] = t->type == T_F16 ? T_F16 : T_F32;
+            J->out_type[i] = (is_nemochonk && t->type == T_BF16) ? T_BF16
+                           : (t->type == T_F16 ? T_F16 : T_F32);
             if (J->tp_how) J->tp_how[i] = TPH_NOT_QUANTIZED;
         } else {
             type_decision how;

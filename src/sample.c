@@ -204,6 +204,22 @@ static int pick_scaled(sampler *s, cand_t *c, int k, float norm_sum,
     }
     if (norm_sum > 0) sum = norm_sum;
     for (int i = 0; i < k; i++) c[i].p /= sum;
+    // Pre-temperature / pre-renormalization min-p (Mistral 5 / NemoChonk):
+    // c[i].p / c[0].p = exp((z_i - z_0) / T) >= min_p^(1/T)  <=>  exp(z_i - z_0) >= min_p.
+    if (s->min_p_before_temp && s->min_p > 0.0f) {
+        float t_eff = s->temp > 0.0f ? s->temp : 1.0f;
+        float eff_min_p = t_eff == 1.0f ? s->min_p : expf(logf(s->min_p) / t_eff);
+        float floor_p = eff_min_p * c[0].p;
+        int cut = k;
+        for (int i = 1; i < k; i++)
+            if (c[i].p < floor_p) { cut = i; break; }
+        if (cut < k) {
+            k = cut;
+            float cum = 0;
+            for (int i = 0; i < k; i++) cum += c[i].p;
+            for (int i = 0; i < k; i++) c[i].p /= cum;
+        }
+    }
     // top-p
     if (s->top_p < 1.0f) {
         float cum = 0;
@@ -218,7 +234,7 @@ static int pick_scaled(sampler *s, cand_t *c, int k, float norm_sum,
         for (int i = 0; i < k; i++) c[i].p /= cum;
     }
     // min-p: drop candidates far less likely than the best one
-    if (s->min_p > 0.0f) {
+    if (!s->min_p_before_temp && s->min_p > 0.0f) {
         float floor_p = s->min_p * c[0].p;
         int cut = k;
         for (int i = 1; i < k; i++)
@@ -316,7 +332,11 @@ static int prefix_decide(sampler *s, cand_t *valid, int k, double top,
         return -3;
     }
     if (s->min_p > 0.0f) {
-        double floor_mass = (double)s->min_p * exp((double)valid[0].p - top);
+        double t_eff = s->temp > 0.0f ? (double)s->temp : 1.0;
+        double eff_mp = (s->min_p_before_temp && t_eff != 1.0)
+                      ? exp(log((double)s->min_p) / t_eff)
+                      : (double)s->min_p;
+        double floor_mass = eff_mp * exp((double)valid[0].p - top);
         if (exp((double)worst_ranked - top) < floor_mass * (1 - d))
             return pick_scaled(s, valid, k, 0, *r_pre, NULL);
         return -3;
@@ -526,9 +546,11 @@ int sample_pick(sampler *s, float *logits, int n_vocab, sample_ok_fn ok, void *u
                 else if (s->min_p > 0.0f)
                     // min-p keeps everything within min_p of the best token,
                     // which is a LOGIT threshold — so a head cut at or below
-                    // log(min_p) provably contains the whole surviving set,
-                    // whatever mass it happens to carry
-                    enough = t_log <= logf(s->min_p);
+                    // log(min_p) (or log(min_p)/temp when min_p applies prior
+                    // to temperature scaling) provably contains the whole
+                    // surviving set, whatever mass it happens to carry
+                    enough = t_log <= (s->min_p_before_temp ? logf(s->min_p) / temp
+                                                            : logf(s->min_p));
                 else
                     // nothing filters: the walk stops at the first token whose
                     // cumulative mass reaches r, so a head carrying more than
@@ -749,6 +771,12 @@ static const sampler_preset PRESETS[] = {
     { "ministral3", "Ministral 3 model card (temperature 0.1; no other params stated)",
       0.10f, 1.00f, 0.00f, 1.00f, 0 },
 
+    // mistralai/NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano Preview) model
+    // card: "Recommended sampling: temperature=1.0, top_p=1.0 and min_p=0.005",
+    // with min_p evaluated on raw pre-temperature probabilities before scaling.
+    { "nemochonk", "Mistral 5 Nano Preview / NemoChonk model card (temperature 1.0, top_p 1.0, min_p 0.005 pre-temp)",
+      1.00f, 1.00f, 0.005f, 1.00f, 0 },
+
     // google/gemma-3-4b-it generation_config.json: top_k 64, top_p 0.95,
     // do_sample, and NO temperature or repetition_penalty key (transformers'
     // defaults, 1.0 and 1.0); the Gemma team's stated optimum adds min_p 0.0
@@ -955,6 +983,7 @@ const sampler_preset *sampler_preset_for(const char *arch, const char *name,
         return by_name("gridcore");
 
     // Architectures that name exactly one family.
+    if (id == ARCH_NEMOCHONK) return by_name("nemochonk");
     if (id == ARCH_GPT_OSS) return by_name("gpt-oss");
     if (id == ARCH_QWEN3)   return by_name("qwen3");
     if (id == ARCH_QWEN2)   return by_name("qwen2.5");
@@ -986,6 +1015,7 @@ const sampler_preset *sampler_preset_for(const char *arch, const char *name,
     // calls out temperature 0.3 as a departure from other Mistral models, so a
     // Nemo export whose name lost either "mistral" or "nemo" got the plain
     // Mistral preset at 0.7 while being rendered with the Nemo template.
+    if (tmpl == TMPL_MISTRAL_V15) return by_name("nemochonk");
     if (tmpl == TMPL_MISTRAL_NEMO) return by_name("mistral-nemo");
     if (tmpl == TMPL_MISTRAL || tmpl == TMPL_MISTRAL_V1)
         return by_name("mistral");
@@ -1002,6 +1032,7 @@ const sampler_preset *sampler_preset_for(const char *arch, const char *name,
     // European families that declare `llama` and are separated by name only.
     // Nemo needs BOTH tokens: "nemotron" (NVIDIA) contains "nemo" and must
     // not land on Mistral's temperature recommendation.
+    if (has(lname, "nemochonk")) return by_name("nemochonk");
     if (has(lname, "mistral") && has(lname, "nemo"))
         return by_name("mistral-nemo");
     if (has(lname, "lucie"))      return by_name("lucie");
@@ -1043,6 +1074,7 @@ const sampler_preset *sampler_resolve_file(sampler *s, const char *arch,
     s->min_p          = p->min_p;
     s->repeat_penalty = p->repeat_penalty;
     s->top_k          = p->top_k;
+    s->min_p_before_temp = !strcmp(p->name, "nemochonk");
     if (file) {
         if (file->has_temp)  s->temp  = file->temp;
         if (file->has_top_p) s->top_p = file->top_p;

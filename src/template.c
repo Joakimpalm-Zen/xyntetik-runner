@@ -55,6 +55,8 @@
     "functions. <functions></functions>"
 
 static int mistral_variant(const char *meta_tmpl, tokenizer *tok) {
+    // Tekken v15 / NemoChonk embeds [MODEL_SETTINGS] alongside [SYSTEM_PROMPT]
+    if (strstr(meta_tmpl, "[MODEL_SETTINGS]")) return TMPL_MISTRAL_V15;
     // the [SYSTEM_PROMPT] form (mistral3's files) before the [INST] spacing
     // rules: its user turns are Nemo's `[INST]`, its frame is its own
     if (strstr(meta_tmpl, "[SYSTEM_PROMPT]")) return TMPL_MISTRAL_SYS;
@@ -251,6 +253,7 @@ int template_detect(const char *meta_tmpl, tokenizer *tok) {
             return TMPL_PHI4;
         if (strstr(meta_tmpl, "<|turn>"))             return gemma4_variant(meta_tmpl);
         if (strstr(meta_tmpl, "<start_of_turn>"))     return TMPL_GEMMA;
+        if (strstr(meta_tmpl, "[MODEL_SETTINGS]"))    return TMPL_MISTRAL_V15;
         if (strstr(meta_tmpl, "[INST]"))
             return strstr(meta_tmpl, "<<SYS>>") ? TMPL_LLAMA2
                                                 : mistral_variant(meta_tmpl, tok);
@@ -277,6 +280,7 @@ int template_detect(const char *meta_tmpl, tokenizer *tok) {
     // one that pre-seeds NOTHING, a no-op on both).
     if (tok_find(tok, "<|turn>") >= 0)             return TMPL_GEMMA4;
     if (tok_find(tok, "<start_of_turn>") >= 0)     return TMPL_GEMMA;
+    if (tok_find(tok, "[MODEL_SETTINGS]") >= 0)    return TMPL_MISTRAL_V15;
     }
 
     // Nothing matched. The fallback still renders llama2 — changing what
@@ -347,6 +351,7 @@ static const struct { int tmpl; const char *name; bool flag; } TEMPLATE_NAMES[] 
     { TMPL_MISTRAL_V1, "mistral-v1", true },
     { TMPL_MISTRAL_NEMO, "mistral-nemo", true },
     { TMPL_MISTRAL_SYS, "mistral-sys", true },
+    { TMPL_MISTRAL_V15, "mistral-v15", true },
     { TMPL_DEEPSEEK2, "deepseek2", true },
     { TMPL_PHI3, "phi3", true },
     { TMPL_PHI4, "phi4", true },
@@ -472,6 +477,7 @@ bool template_roles_valid(int tmpl, const char *const *roles, int n,
                                tmpl == TMPL_MISTRAL_V1 ||
                                tmpl == TMPL_MISTRAL_NEMO ||
                                tmpl == TMPL_MISTRAL_SYS ||
+                               tmpl == TMPL_MISTRAL_V15 ||
                                tmpl_apertus(tmpl) ||
                                tmpl_ornith_like(tmpl) ||
                                tmpl == TMPL_QWEN38;
@@ -491,7 +497,8 @@ bool template_roles_valid(int tmpl, const char *const *roles, int n,
                        tmpl == TMPL_MISTRAL ||
                        tmpl == TMPL_MISTRAL_V1 ||
                        tmpl == TMPL_MISTRAL_NEMO ||
-                       tmpl == TMPL_MISTRAL_SYS;
+                       tmpl == TMPL_MISTRAL_SYS ||
+                       tmpl == TMPL_MISTRAL_V15;
     if (!alternating) return true;
     int first = n > 0 && !strcmp(roles[0], "system") ? 1 : 0;
     int ordinary = 0;
@@ -810,7 +817,7 @@ static bool renderer_honours(int tmpl, int surface, const char *key) {
         "qwen38", "spark", "spark25", NULL };
     static const char *const preserve[] = { "lfm2", "lfm2-24b", "qwen36", "qwen38", NULL };
     static const char *const effort[] = {
-        "granite42", "inkling2", "k2-horizon", "muse", "qwen38", "spark", NULL };
+        "granite42", "inkling2", "k2-horizon", "mistral-v15", "muse", "qwen38", "spark", NULL };
     const char *name = template_name(tmpl);
     if (!strcmp(key, "enable_thinking")) return name_in(name, thinking);
     if (!strcmp(key, "preserve_thinking"))
@@ -917,6 +924,19 @@ int req_k2h_effort(struct jv *req, const char **why) {
 
 int req_template_effort(int tmpl, struct jv *req, const char **why) {
     *why = NULL;
+    if (tmpl == TMPL_MISTRAL_V15) {
+        jv *kw = req ? jv_get((jv *)req, "chat_template_kwargs") : NULL;
+        jv *v  = kw && kw->type == J_OBJ ? jv_get(kw, "reasoning_effort") : NULL;
+        if (!v || v->type == J_NULL) v = req ? jv_get((jv *)req, "reasoning_effort") : NULL;
+        if (!v || v->type == J_NULL) return template_default_reasoning_effort();
+        const char *s = jv_str(v, NULL);
+        int eff = s ? template_parse_mistral_v15_effort(s) : -1;
+        if (eff < 0) {
+            *why = "reasoning_effort must be one of low, high, max for this model's template";
+            return -1;
+        }
+        return eff;
+    }
     if (tmpl == TMPL_INKLING2) {
         double level;
         if (!inkling_effort(req_inkling_effort(req), &level)) {
@@ -1012,9 +1032,28 @@ int req_reasoning_strength(struct jv *req) {
 }
 
 static bool g_bare_recipients = false;
+static int  g_default_reasoning_effort = MISTRAL_V15_EFFORT_HIGH;
 
 void template_set_bare_recipients(bool bare) { g_bare_recipients = bare; }
 bool template_bare_recipients(void) { return g_bare_recipients; }
+
+int template_parse_mistral_v15_effort(const char *s) {
+    if (!s) return -1;
+    if (!strcmp(s, "low"))  return MISTRAL_V15_EFFORT_LOW;
+    if (!strcmp(s, "high")) return MISTRAL_V15_EFFORT_HIGH;
+    if (!strcmp(s, "max"))  return MISTRAL_V15_EFFORT_MAX;
+    return -1;
+}
+
+void template_set_default_reasoning_effort(int effort) {
+    if (effort == MISTRAL_V15_EFFORT_LOW || effort == MISTRAL_V15_EFFORT_HIGH ||
+        effort == MISTRAL_V15_EFFORT_MAX)
+        g_default_reasoning_effort = effort;
+}
+
+int template_default_reasoning_effort(void) {
+    return g_default_reasoning_effort;
+}
 
 int req_bare_recipients(struct jv *req) {
     if (!req) return 0;
@@ -1046,6 +1085,11 @@ bool template_think_tags(int tmpl, const char **open, const char **close) {
     if (tmpl == TMPL_INKLING2) {
         *open = "<|content_thinking|>";
         *close = "<|end_message|>";
+        return true;
+    }
+    if (tmpl == TMPL_MISTRAL_V15) {
+        *open = "[THINK]";
+        *close = "[/THINK]";
         return true;
     }
     if (tmpl == TMPL_OLMO3) {   // its generation prompt opens the block (render_olmo3)
@@ -4151,6 +4195,142 @@ static size_t render_mistral_sys(int tmpl, const chat_msg *msgs, int n_msgs,
     return off;
 }
 
+static bool msv15_msg_text(const chat_msg *m, sbuf *b) {
+    if (m->source) {
+        jv *c = jv_get((jv *)m->source, "content");
+        if (c && c->type == J_STR) {
+            sb_put(b, c->str, strlen(c->str));
+        } else if (c && c->type == J_ARR) {
+            for (int k = 0; k < c->n; k++) {
+                jv *part = c->items[k];
+                const char *tp = jv_str(jv_get(part, "type"), "");
+                const char *tx = jv_str(jv_get(part, "text"), NULL);
+                if (!strcmp(tp, "text") && tx) sb_put(b, tx, strlen(tx));
+            }
+        }
+    } else if (m->content) {
+        sb_put(b, m->content, strlen(m->content));
+    }
+    return !b->failed;
+}
+
+// TMPL_MISTRAL_V15 (Mistral Tekken v15 / NemoChonk-Nano-95B-A7B-Preview):
+//   [SYSTEM_PROMPT]system[/SYSTEM_PROMPT]                     when leading system exists
+//   [AVAILABLE_TOOLS]tools|tojson[/AVAILABLE_TOOLS]           when tools declared
+//   [MODEL_SETTINGS]{"reasoning_effort": "<level>"}[/MODEL_SETTINGS]
+//   [INST]user[/INST]
+//   ([THINK]thought[/THINK]) assistant text ([TOOL_CALLS]name[ARGS]args)* </s>
+//   [TOOL_RESULTS]result[/TOOL_RESULTS]
+// Default reasoning_effort is "high" (overriding third-party templates that
+// defaulted to "low"). No forced [THINK] opener is appended after [/INST] or
+// [/TOOL_RESULTS]; BOS is prepended once by the tokenizer.
+static size_t render_mistral_v15(int tmpl, const chat_msg *msgs, int n_msgs,
+                                 bool add_assistant, int thinking, const jv *tools,
+                                 char *out, size_t cap, render_state *st) {
+    (void)add_assistant; (void)st;
+    size_t off = 0;
+    int lead = 0;
+    while (lead < n_msgs && !strcmp(msgs[lead].role, "system")) lead++;
+    int i = 0;
+    if (lead > 0) {
+        sbuf sys = {0};
+        for (int k = 0; k < lead; k++) {
+            if (k > 0) sb_lit(&sys, "\n\n");
+            if (!msv15_msg_text(&msgs[k], &sys)) { free(sys.s); return SIZE_MAX; }
+        }
+        off = emit_raw(out, cap, off, "[SYSTEM_PROMPT]", NULL, NULL);
+        off = emit(out, cap, off, "%s", sys.s ? sys.s : "", NULL);
+        off = emit_raw(out, cap, off, "[/SYSTEM_PROMPT]", NULL, NULL);
+        free(sys.s);
+        i = lead;
+    }
+    if (tools && tools->type == J_ARR && tools->n > 0) {
+        sbuf decl = {0};
+        tools_render_for(tmpl, tools, &decl);
+        if (decl.failed) { free(decl.s); return SIZE_MAX; }
+        if (decl.s) off = emit(out, cap, off, "%s", decl.s, NULL);
+        free(decl.s);
+    }
+    int eff = thinking & THINK_EFFORT_MASK;
+    if (eff == MISTRAL_V15_EFFORT_DEFAULT) eff = template_default_reasoning_effort();
+    const char *lvl = eff == MISTRAL_V15_EFFORT_LOW ? "low"
+                    : eff == MISTRAL_V15_EFFORT_MAX ? "max" : "high";
+    off = emit_raw(out, cap, off, "[MODEL_SETTINGS]", NULL, NULL);
+    off = emit(out, cap, off, "{\"reasoning_effort\": \"%s\"}", lvl, NULL);
+    off = emit_raw(out, cap, off, "[/MODEL_SETTINGS]", NULL, NULL);
+
+    for (; i < n_msgs; i++) {
+        const chat_msg *m = &msgs[i];
+        if (!strcmp(m->role, "system")) continue;
+        if (!strcmp(m->role, "user")) {
+            sbuf ub = {0};
+            if (!msv15_msg_text(m, &ub)) { free(ub.s); return SIZE_MAX; }
+            off = emit_raw(out, cap, off, "[INST]", NULL, NULL);
+            off = emit(out, cap, off, "%s", ub.s ? ub.s : "", NULL);
+            off = emit_raw(out, cap, off, "[/INST]", NULL, NULL);
+            free(ub.s);
+        } else if (!strcmp(m->role, "assistant")) {
+            if (m->source) {
+                const char *rc = jv_str(jv_get((jv *)m->source, "reasoning_content"), NULL);
+                if (rc && rc[0]) {
+                    off = emit_raw(out, cap, off, "[THINK]", NULL, NULL);
+                    off = emit(out, cap, off, "%s", rc, NULL);
+                    off = emit_raw(out, cap, off, "[/THINK]", NULL, NULL);
+                }
+                jv *c = jv_get((jv *)m->source, "content");
+                if (c && c->type == J_STR && c->str[0]) {
+                    off = emit(out, cap, off, "%s", c->str, NULL);
+                } else if (c && c->type == J_ARR) {
+                    for (int k = 0; k < c->n; k++) {
+                        jv *part = c->items[k];
+                        const char *tp = jv_str(jv_get(part, "type"), "");
+                        if (!strcmp(tp, "thinking")) {
+                            const char *th = jv_str(jv_get(part, "thinking"), NULL);
+                            if (th) {
+                                off = emit_raw(out, cap, off, "[THINK]", NULL, NULL);
+                                off = emit(out, cap, off, "%s", th, NULL);
+                                off = emit_raw(out, cap, off, "[/THINK]", NULL, NULL);
+                            }
+                        } else if (!strcmp(tp, "text")) {
+                            const char *tx = jv_str(jv_get(part, "text"), NULL);
+                            if (tx) off = emit(out, cap, off, "%s", tx, NULL);
+                        }
+                    }
+                }
+                jv *calls = jv_get((jv *)m->source, "tool_calls");
+                if (calls && calls->type == J_ARR && calls->n > 0) {
+                    sbuf cb = {0};
+                    tool_history_render_for(TMPL_MISTRAL_V15, calls, false, &cb);
+                    if (cb.failed) { free(cb.s); return SIZE_MAX; }
+                    if (cb.s) off = emit(out, cap, off, "%s", cb.s, NULL);
+                    free(cb.s);
+                }
+            } else if (m->content) {
+                off = emit(out, cap, off, "%s", m->content, NULL);
+            }
+            off = emit_raw(out, cap, off, "</s>", NULL, NULL);
+        } else {
+            if (m->source) {
+                jv *c = jv_get((jv *)m->source, "content");
+                off = emit_raw(out, cap, off, "[TOOL_RESULTS]", NULL, NULL);
+                if (c && c->type == J_STR) {
+                    off = emit(out, cap, off, "%s", c->str, NULL);
+                } else if (c && c->type != J_NULL) {
+                    sbuf tb = {0};
+                    jv_dump_tojson(c, &tb);
+                    if (tb.failed) { free(tb.s); return SIZE_MAX; }
+                    if (tb.s) off = emit(out, cap, off, "%s", tb.s, NULL);
+                    free(tb.s);
+                }
+                off = emit_raw(out, cap, off, "[/TOOL_RESULTS]", NULL, NULL);
+            } else if (m->content) {
+                off = emit(out, cap, off, "%s", m->content, NULL);
+            }
+        }
+    }
+    return off;
+}
+
 // ------------------------------------------------------------- K2-Horizon
 //
 // IFM's K2-Horizon template, the one embedded in its K2-Horizon-0.9B-GGUF and
@@ -5411,6 +5591,8 @@ size_t render_messages_state_rf(int tmpl, const chat_msg *msgs, int n_msgs,
         return render_mistral(tmpl, msgs, n_msgs, add_assistant, thinking, tools, out, cap, st);
     case TMPL_MISTRAL_SYS:
         return render_mistral_sys(tmpl, msgs, n_msgs, add_assistant, thinking, tools, out, cap, st);
+    case TMPL_MISTRAL_V15:
+        return render_mistral_v15(tmpl, msgs, n_msgs, add_assistant, thinking, tools, out, cap, st);
     case TMPL_DEEPSEEK2:
         // the template drops any other role silently, as here
         for (int i = 0; i < n_msgs; i++) {
@@ -5647,7 +5829,7 @@ static void coder_declaration(jv *tool, bool nemotron, sbuf *out) {
 }
 
 void tools_render_for(int tmpl, const jv *tools, sbuf *out) {
-    if (tmpl == TMPL_MISTRAL_SYS) {
+    if (tmpl == TMPL_MISTRAL_SYS || tmpl == TMPL_MISTRAL_V15) {
         // the [SYSTEM_PROMPT] form: the caller's tools list as one tojson,
         // `[AVAILABLE_TOOLS]` + (tools|tojson) + `[/AVAILABLE_TOOLS]`; the
         // renderer puts the block right after the system prompt
@@ -6069,7 +6251,7 @@ void tool_history_render_for(int tmpl, const jv *calls,
     // The [SYSTEM_PROMPT] form, after the turn's text: `[TOOL_CALLS]` + name
     // + `[ARGS]` + arguments per call, a string as is ('' as `{}`), anything
     // else through tojson. The renderer adds the turn's `</s>`.
-    if (tmpl == TMPL_MISTRAL_SYS) {
+    if (tmpl == TMPL_MISTRAL_SYS || tmpl == TMPL_MISTRAL_V15) {
         for (int i = 0; i < calls->n; i++) {
             jv *fn = jv_get(calls->items[i], "function");
             const char *name = jv_str(jv_get(fn, "name"), "");
@@ -6539,7 +6721,7 @@ const char *tool_result_wrap(int tmpl, const char *result, sbuf *out) {
 // no space), the result text inserted as is (the reference's `|string`).
 const char *tool_result_wrap_id(int tmpl, const char *result, const char *call_id,
                                  sbuf *out) {
-    if (tmpl == TMPL_MISTRAL_SYS) {
+    if (tmpl == TMPL_MISTRAL_SYS || tmpl == TMPL_MISTRAL_V15) {
         // the [SYSTEM_PROMPT] form names no call: `[TOOL_RESULTS]` + the
         // result as is (the reference's |string) + `[/TOOL_RESULTS]`
         pl_lit(out, "[TOOL_RESULTS]");
@@ -7095,7 +7277,7 @@ const jv *tool_decl_native(int tmpl, bool strict, bool atem_tool_calling,
         // off to the list at the marker). Plain JSON arguments: no fallback.
         env->proto = TP_MISTRAL;
         env->tools = tools;
-    } else if (strict && tmpl == TMPL_MISTRAL_SYS) {
+    } else if (strict && (tmpl == TMPL_MISTRAL_SYS || tmpl == TMPL_MISTRAL_V15)) {
         // the [SYSTEM_PROMPT] form's `[TOOL_CALLS]name[ARGS]{...}`: control
         // tokens again, so every choice is constrained, auto included; plain
         // JSON arguments, no fallback
@@ -7158,7 +7340,8 @@ const jv *tool_decl_native(int tmpl, bool strict, bool atem_tool_calling,
     // native list rather than a second, untrained protocol.
     // Mistral v0.3 and Nemo likewise: their templates have no tool_choice.
     bool nemo_native = tmpl == TMPL_NEMOTRON || tmpl == TMPL_MISTRAL ||
-                       tmpl == TMPL_MISTRAL_NEMO || tmpl == TMPL_MISTRAL_SYS;
+                       tmpl == TMPL_MISTRAL_NEMO || tmpl == TMPL_MISTRAL_SYS ||
+                       tmpl == TMPL_MISTRAL_V15;
     // MiniCPM5 declares in its template like the qwen families: whenever
     // its own protocol is in force, and on a non-strict request (tool_choice
     // none) too, since its template has no notion of tool_choice. A strict

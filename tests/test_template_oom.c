@@ -158,7 +158,7 @@ static void test_a_failed_allocation_is_reported_or_changes_nothing(void) {
             char role_err[512];
             bool one_sys = !template_roles_valid(tmpl, (const char *const[]){ "system", "system" },
                                                  2, false, role_err, sizeof role_err) ||
-                           tmpl == TMPL_MISTRAL_SYS;
+                           tmpl == TMPL_MISTRAL_SYS || tmpl == TMPL_MISTRAL_V15;
             const chat_msg *msgs = one_sys ? MSGS : WITH_CALLS;
             int n = one_sys ? N_MSGS : (int)(sizeof WITH_CALLS / sizeof *WITH_CALLS);
             alloc_calls = 0;

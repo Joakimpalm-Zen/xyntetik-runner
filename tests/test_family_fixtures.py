@@ -107,6 +107,7 @@ def _status(srv, path, body):
 
 
 @pytest.mark.parametrize("family,field,value", [("muse", "reasoning_strength", "bogus"),
+                                                ("mistral-v15", "reasoning_effort", "medium"),
                                                 ("qwen38", "reasoning_effort", "bogus")])
 def test_an_effort_is_read_the_same_on_chat_and_responses(made, family, field, value):
     """/v1/responses read the effort only for Qwen 3.8 until 2026-10-30, so

@@ -365,6 +365,13 @@ enum { TMPL_CHATML, TMPL_LLAMA2, TMPL_LLAMA3, TMPL_ZEPHYR, TMPL_GEMMA,
        // TMPL_GEMMA4's every other behaviour. Detected from the template's own text (gemma4_variant).
        // Appended last.
        TMPL_GEMMA4_BOLT,
+       // Mistral Tekken v15 / n4-v6 (NemoChonk-Nano-95B-A7B-Preview):
+       // [SYSTEM_PROMPT]...[/SYSTEM_PROMPT][AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS]
+       // [MODEL_SETTINGS]{"reasoning_effort": "<low|high|max>"}[/MODEL_SETTINGS]
+       // [INST]...[/INST][THINK]...[/THINK]...[TOOL_CALLS]name[ARGS]{...}</s>
+       // [TOOL_RESULTS]...[/TOOL_RESULTS], defaulting reasoning_effort to "high".
+       // Appended last.
+       TMPL_MISTRAL_V15,
        // Not a family: how many there are, so a test can walk every one (R2.4.8).
        TMPL_COUNT };
 
@@ -556,6 +563,11 @@ enum { THINK_EFFORT_XHIGH = 0, THINK_EFFORT_MEDIUM = 0x10,
 // the default and 0; the mode nibble is not read for this family.
 enum { QWEN4_EFFORT_HIGH = 0, QWEN4_EFFORT_OFF = 0x10, QWEN4_EFFORT_LOW = 0x20,
        QWEN4_EFFORT_XHIGH = 0x30 };
+// TMPL_MISTRAL_V15 effective reasoning_effort in the THINK_EFFORT_MASK bits:
+// 0 uses the server/CLI default ("high" unless --reasoning-effort set low/max),
+// while explicit per-request "high"/"low"/"max" take 0x10/0x20/0x30.
+enum { MISTRAL_V15_EFFORT_DEFAULT = 0, MISTRAL_V15_EFFORT_HIGH = 0x10,
+       MISTRAL_V15_EFFORT_LOW = 0x20, MISTRAL_V15_EFFORT_MAX = 0x30 };
 // Muse only: how a BARE tool name (no dot) is written into the system turn's
 // "# Valid recipients" line. The reference template renders every name as a
 // namespace pattern, `"read.*"`, and Meta's Muse-Glimmer-30B discussion #60
@@ -778,6 +790,11 @@ int req_bare_recipients(struct jv *req);
 // `--bare-recipients` was given
 void template_set_bare_recipients(bool bare);
 bool template_bare_recipients(void);
+// Server/CLI default reasoning_effort for TMPL_MISTRAL_V15 ("high" by default,
+// overriding third-party templates that default to "low"): MISTRAL_V15_EFFORT_*.
+void template_set_default_reasoning_effort(int effort);
+int  template_default_reasoning_effort(void);
+int  template_parse_mistral_v15_effort(const char *s);
 // render OpenAI "tools" declarations as a system turn (no-op when absent)
 void tools_render(const struct jv *tools, struct sbuf *out);
 void tools_render_for(int tmpl, const struct jv *tools, struct sbuf *out);

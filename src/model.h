@@ -325,6 +325,8 @@ typedef struct {
     // when set, the forward, the logits rows and the recurrent seam answer from it and none of the llama-style
     // layer state below is allocated
     void     *ink2;
+    void     *nemochonk;
+    int       mtp_vocab;
     // R6.68.29: a plan made for --info fit (model_plan): its binders keep the
     // first refusal here (bind_err) and print no informational line; a load
     // clears it before its own plan
@@ -1389,6 +1391,11 @@ typedef struct {
     // outside this process can make it give memory back except this flag.
     bool  yield_on_request;
     bool  mtp;         // consume a declared NextN/MTP head (speculative drafts)
+    bool  no_mtp;      // --no-mtp: skip charging/binding a default NextN/MTP head (nemochonk)
+    int   hot_experts; // --hot-experts N: override VRAM hot routed experts/layer
+    bool  hot_experts_given;
+    float pcie_frac;   // --pcie-frac F: dual-bus async PCIe 5.0 x8 warm-expert stream fraction [0, 1]
+    int   mtp_vocab;   // --mtp-vocab N: optional draft LM-head vocabulary prefix trim (0 = full vocab)
     // --mtp-file: a companion GGUF carrying the NextN/MTP block the main file
     // was exported without (llama.cpp's MTP-only layout: the same arch and
     // depth, nextn_predict_layers 1, the block at index n_layer). Implies mtp.

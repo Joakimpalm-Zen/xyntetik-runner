@@ -129,6 +129,10 @@
       "fixture": "plain",
       "reasoning": "none"
     },
+    "mistral-v15": {
+      "fixture": "plain",
+      "reasoning": "tags"
+    },
     "mistral-v1": {
       "fixture": "plain",
       "reasoning": "none"

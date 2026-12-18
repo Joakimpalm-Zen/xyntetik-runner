@@ -31,6 +31,7 @@
 // does, so it uses the same measured-size renderer rather than a second one
 #include "api.h"
 #include "derive.h"
+#include "nemochonk.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -1286,9 +1287,10 @@ static void usage_to(FILE *f, const char *prog) {
         "                 the image's own (a reproducible fork)\n\n"
         "generation:\n"
         "  -n N           max tokens to generate (default 256, -1 = until EOS)\n"
-        "  -c N           context length (default: min(model max, 4096); under\n"
-        "                 --reserve the default is the auto-fit instead, the\n"
-        "                 context the reservation leaves after the weights)\n"
+        "  -c N, --context N  context length (default: min(model max, 4096),\n"
+        "                 or 262144 on nemochonk; under --reserve the default\n"
+        "                 is the auto-fit instead, the context the reservation\n"
+        "                 leaves after the weights)\n"
         "  -b N           prompt batch size (default by total RAM: 64 below 6 GB,\n"
         "                 256 below 12 GB, else 512; --gpu off, and an inkling2_loop\n"
         "                 file on every route, cap it at 256)\n"
@@ -1316,7 +1318,7 @@ static void usage_to(FILE *f, const char *prog) {
         "                 automatically without any of this\n"
         "  --system TEXT  system prompt for interactive chat (-i) only\n"
         "  --chat-template chatml|chatml-think|llama2|llama3|mistral|mistral-v1|\n"
-        "                 mistral-nemo|zephyr|phi3|phi4|gemma|gemma4|gemma4-mainline|\n"
+        "                 mistral-nemo|mistral-sys|mistral-v15|zephyr|phi3|phi4|gemma|gemma4|gemma4-mainline|\n"
         "                 apertus|apertus15|ornith|qwen35|qwen35-nothink|qwen36|nemotron|\n"
         "                 nemotron35|hermes4|granite|granite4|granite42|\n"
         "                 qwen38|qwen3-coder|mellum|minicpmv|minicpmv-fixed|\n"
@@ -1325,6 +1327,10 @@ static void usage_to(FILE *f, const char *prog) {
         "                 valid with a multi-model -m swap set\n"
         "  --no-bos       do not add BOS token\n"
         "  --ignore-eos   keep generating past end-of-text tokens\n"
+        "  --reasoning-effort low|high|max  default Mistral v15 / NemoChonk\n"
+        "                 reasoning effort header (default: high, overriding\n"
+        "                 third-party templates that default to low). Per\n"
+        "                 request: reasoning_effort\n"
         "  --reasoning-budget N  close a reasoning turn once it has spent N\n"
         "                 tokens (budget forcing; 0 = off, the default). Per\n"
         "                 request: reasoning_max_tokens. Needs a model whose\n"
@@ -1409,6 +1415,18 @@ static void usage_to(FILE *f, const char *prog) {
         "                 exceed available RAM, measured 1.26-1.43x decode\n"
         "                 there, and off elsewhere, where the same A/B\n"
         "                 measured nothing on fast storage\n"
+        "  --hot-experts N  nemochonk hybrid placement: number of hot routed\n"
+        "                 experts per trunk MoE sublayer held in GPU VRAM\n"
+        "                 (default: file's nemochonk.expert_hot_count, 60/512)\n"
+        "  --pcie-frac F  nemochonk dual-bus streaming: fraction [0.0..1.0] of\n"
+        "                 missed DDR5 warm-expert groups per MoE sublayer\n"
+        "                 streamed over async PCIe 5.0 x8 DMA to sm_120 CUDA\n"
+        "                 concurrently with CPU AVX2/AVX-512 workers (0 = off)\n"
+        "  --mtp-vocab N  nemochonk MTP drafter: optional vocabulary prefix\n"
+        "                 size evaluated by the draft LM head (0 = full vocab;\n"
+        "                 e.g. 32768 trims draft LM-head bandwidth 8x)\n"
+        "  --no-mtp       nemochonk: omit charging or binding the Depth-3 MTP\n"
+        "                 drafter block when sizing or loading\n"
         "  --draft SOURCE  speculative decoding from one source per run: PATH\n"
         "                 (a small same-vocab GGUF; one-shot, chat and\n"
         "                 single-model --serve), mtp (the model's own\n"
@@ -1420,8 +1438,9 @@ static void usage_to(FILE *f, const char *prog) {
         "                 or off (none, not even a default: on CUDA with every\n"
         "                 layer on the device a server request with\n"
         "                 draft_hints takes lookup)\n"
-        "  --draft-k N    draft tokens per round (default 4; on CUDA 7 for\n"
-        "                 lookup and 2 for the NextN head)\n"
+        "  --draft-k N    draft tokens per round (3 for nemochonk MTP,\n"
+        "                 otherwise 4, or on full CUDA 7 for lookup and 2\n"
+        "                 for the NextN head)\n"
         "  --draft-required  fail instead of decoding plain if --draft PATH is\n"
         "                 refused (local CLI only; serve mode reports\n"
         "                 draft.active from /v1/capabilities)\n\n"
@@ -2053,9 +2072,14 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
         if (w) fit_json_header_refusal(w, &herr);
         return 1;
     }
-    // inkling2_loop: its own engine's parts, not the llama-style KV formats and split
+    // inkling2_loop and nemochonk: their own engines' parts, not the llama-style KV formats and split
     if (!strcmp(gguf_get_str(&g, "general.architecture", ""), "inkling2_loop")) {
         int rc = model_inkling2_fit_print(&g, path, n_ctx_want, mp, n_seq, w);
+        gguf_close(&g);
+        return rc;
+    }
+    if (!strcmp(gguf_get_str(&g, "general.architecture", ""), "nemochonk")) {
+        int rc = model_nemochonk_fit_print(&g, path, n_ctx_want, mp, n_seq, w);
         gguf_close(&g);
         return rc;
     }
@@ -2941,7 +2965,7 @@ static const cli_opt CLI_OPTS[] = {
     { "-p", NULL, OPT_STR, false, OPT_AT(const char *, prompt), OPT_NONE, 0, 0 },
     { "-f", NULL, OPT_STR, false, OPT_AT(const char *, prompt_file), OPT_NONE, 0, 0 },
     { "-n", NULL, OPT_INT, false, OPT_AT(int, n_predict), OPT_AT(bool, n_given), -1, INT_MAX },
-    { "-c", NULL, OPT_INT, false, OPT_AT(int, mp.n_ctx), OPT_NONE, 0, INT_MAX },
+    { "-c", "--context", OPT_INT, false, OPT_AT(int, mp.n_ctx), OPT_NONE, 0, INT_MAX },
     { "-b", NULL, OPT_INT, false, OPT_AT(int, mp.n_batch), OPT_NONE, 0, INT_MAX },
     { "-t", NULL, OPT_INT, false, OPT_AT(int, n_threads), OPT_NONE, 0, INT_MAX },
     { "-s", NULL, OPT_U64, false, OPT_AT(uint64_t, smp.rng), OPT_AT(bool, seed_given), 0, 0 },
@@ -3031,6 +3055,10 @@ static const cli_opt CLI_OPTS[] = {
     { "--no-bos", NULL, OPT_FLAG, false, OPT_AT(bool, no_bos), OPT_NONE, 0, 0 },
     { "--ignore-eos", NULL, OPT_FLAG, false, OPT_AT(bool, ignore_eos), OPT_NONE, 0, 0 },
     { "--mlock", NULL, OPT_FLAG, false, OPT_AT(bool, mp.mlock), OPT_NONE, 0, 0 },
+    { "--hot-experts", NULL, OPT_INT, false, OPT_AT(int, mp.hot_experts), OPT_AT(bool, mp.hot_experts_given), 0, NEMOCHONK_MAX_EXPERTS },
+    { "--pcie-frac", NULL, OPT_FLOAT, false, OPT_AT(float, mp.pcie_frac), OPT_NONE, 0, 1 },
+    { "--mtp-vocab", NULL, OPT_INT, false, OPT_AT(int, mp.mtp_vocab), OPT_NONE, 0, INT_MAX },
+    { "--no-mtp", NULL, OPT_FLAG, false, OPT_AT(bool, mp.no_mtp), OPT_NONE, 0, 0 },
     { "--draft-required", NULL, OPT_FLAG, false, OPT_AT(bool, draft_required), OPT_NONE, 0, 0 },
     { "--draft-k", NULL, OPT_INT, false, OPT_AT(int, draft_k), OPT_NONE, 1, 15 },
     { "--draft-lookup", NULL, OPT_FLAG, false, OPT_AT(bool, draft_lookup), OPT_NONE, 0, 0 },
@@ -3297,6 +3325,16 @@ static bool cli_parse(cli_opts *o, int argc, char **argv, int *rc) {
         else if (!strcmp(a, "--mtp"))     { o->mp.mtp = true; o->mtp_on = true; }
         else if (!strcmp(a, "--mtp-file")) { o->mp.mtp_path = cli_next(a, argc, argv, &i); o->mp.mtp = true; o->mtp_on = true; }
         else if (!strcmp(a, "--bare-recipients")) template_set_bare_recipients(true);
+        else if (!strcmp(a, "--reasoning-effort")) {
+            const char *v = cli_next(a, argc, argv, &i);
+            int eff = template_parse_mistral_v15_effort(v);
+            if (eff < 0) {
+                fprintf(stderr, "error: --reasoning-effort must be low, high or max (got '%s')\n", v);
+                *rc = 1;
+                return false;
+            }
+            template_set_default_reasoning_effort(eff);
+        }
         else if (!strcmp(a, "--doctor-include-text")) o->doctor = o->doctor_text = true;
         else if (!strcmp(a, "--score")) {
             o->score = true;
@@ -3709,12 +3747,58 @@ static int cli_expand_subcommand(int *argc, char ***argv) {
         const char *mode = sub;
         char **out = malloc(sizeof *out * (size_t)(*argc + 2));
         if (!out) { fprintf(stderr, "error: out of memory\n"); return 1; }
+        cli_argv_owned = out;
         out[0] = (*argv)[0];
         out[1] = info;
         out[2] = (char *)mode;
         for (int k = 2; k < *argc; k++) out[k + 1] = (*argv)[k];
         out[*argc + 1] = NULL;
         *argc += 1;
+        *argv = out;
+        return -1;
+    }
+    if (!strcmp(sub, "fit")) {
+        static char info[] = "--info", fit_mode[] = "fit", mflag[] = "-m";
+        const bool pos_path = (*argc > 2 && (*argv)[2][0] != '-');
+        int extra = pos_path ? 3 : 2;
+        char **out = malloc(sizeof *out * (size_t)(*argc + extra + 1));
+        if (!out) { fprintf(stderr, "error: out of memory\n"); return 1; }
+        cli_argv_owned = out;
+        int w = 0;
+        out[w++] = (*argv)[0];
+        out[w++] = info;
+        out[w++] = fit_mode;
+        int k = 2;
+        if (pos_path) {
+            out[w++] = mflag;
+            out[w++] = (*argv)[k++];
+        }
+        for (; k < *argc; k++) out[w++] = (*argv)[k];
+        out[w] = NULL;
+        *argc = w;
+        *argv = out;
+        return -1;
+    }
+    if (!strcmp(sub, "serve")) {
+        static char sflag[] = "--serve";
+        char **out = malloc(sizeof *out * (size_t)(*argc + 1));
+        if (!out) { fprintf(stderr, "error: out of memory\n"); return 1; }
+        cli_argv_owned = out;
+        out[0] = (*argv)[0];
+        out[1] = sflag;
+        for (int k = 2; k < *argc; k++) out[k] = (*argv)[k];
+        out[*argc] = NULL;
+        *argv = out;
+        return -1;
+    }
+    if (!strcmp(sub, "run")) {
+        char **out = malloc(sizeof *out * (size_t)(*argc));
+        if (!out) { fprintf(stderr, "error: out of memory\n"); return 1; }
+        cli_argv_owned = out;
+        out[0] = (*argv)[0];
+        for (int k = 2; k < *argc; k++) out[k - 1] = (*argv)[k];
+        out[*argc - 1] = NULL;
+        *argc -= 1;
         *argv = out;
         return -1;
     }
@@ -4196,6 +4280,10 @@ static bool cli_draft_flags_ok(const cli_opts *o) {
     if (o->draft_off && (o->draft_path || o->mtp_on || o->draft_lookup)) {
         fprintf(stderr, "error: --draft off names no source; drop the other "
                         "--draft/--mtp/--draft-lookup\n");
+        return false;
+    }
+    if (o->mp.no_mtp && o->mtp_on) {
+        fprintf(stderr, "error: --no-mtp cannot be combined with --mtp or --draft mtp\n");
         return false;
     }
     return true;

@@ -16,6 +16,7 @@
 // above 0.5 nats. Position pos of the window is score row
 // n_special + pos - 1 (the row that predicts the token at pos).
 #include "derive.h"
+#include "nemochonk.h"
 #include <limits.h>
 #include "compat.h"
 #include "gguf.h"
@@ -70,6 +71,12 @@ typedef struct {
     int n_rungs;
     char ladder_buf[256];
     bool group_tensor;
+    // NemoChonk safetensors checkpoint foundry ingestion options
+    int hot_experts;
+    bool hot_experts_given;
+    bool no_mtp;
+    const char *hot_profile;
+    const char *gate_quant;
 } derive_opts;
 
 // what sized_plan decided, for the record
@@ -156,7 +163,12 @@ static void derive_usage(FILE *f) {
         "  --corpus FILE  the text (default tests/fixtures/gold-corpus-2k.txt)\n"
         "  --window S:T:N positions S + n*T for n < N (default 8:3:1500; the records\n"
         "                 before 1.20 used 8:15:300, the same text)\n"
-        "  -c N, -t N, --gpu X  passed to the score runs (--gpu default off)\n\n"
+        "  -c N, --context N, -t N, --gpu X  passed to the score runs (--gpu default off)\n\n"
+        "nemochonk safetensors foundry (-m CHECKPOINT_DIR -o OUT.gguf):\n"
+        "  --hot-experts N        hot routed experts/layer in GPU VRAM (default 60 of 512)\n"
+        "  --hot-experts-profile FILE  optional JSON expert frequency table for permutation\n"
+        "  --gate-quant bf16|q8_0 precision for GDP alpha/beta & Sparse-MQA indexers (bf16)\n"
+        "  --no-mtp               omit Depth-3 MTP block 40 from text-only build\n\n"
         "The parent must declare general.license: the card copies it.\n\n"
         "  runner derive --card-from OUT.derive.json [-o CARD.md]\n"
         "                 rewrite a card from its record alone (no measurement)\n\n"
@@ -204,6 +216,7 @@ static int parse_args(int argc, char **argv, derive_opts *o) {
         const char *a = argv[i];
         if (!strcmp(a, "-h") || !strcmp(a, "--help")) { derive_usage(stdout); return 0; }
         if (!strcmp(a, "--type-plan-strict")) { o->type_plan_strict = true; continue; }
+        if (!strcmp(a, "--no-mtp")) { o->no_mtp = true; continue; }
         if (i + 1 >= argc) {
             fprintf(stderr, "error: runner derive: %s needs a value (runner derive --help)\n", a);
             return 1;
@@ -232,9 +245,22 @@ static int parse_args(int argc, char **argv, derive_opts *o) {
             }
             o->ref_args[o->n_ref_args++] = v;
         }
-        else if (!strcmp(a, "-c")) o->ctx = v;
+        else if (!strcmp(a, "-c") || !strcmp(a, "--context")) o->ctx = v;
         else if (!strcmp(a, "-t")) o->threads = v;
         else if (!strcmp(a, "--gpu")) o->gpu = v;
+        else if (!strcmp(a, "--hot-experts")) {
+            char *endp = NULL;
+            long hv = strtol(v, &endp, 10);
+            if (!endp || *endp || hv < 0 || hv > NEMOCHONK_MAX_EXPERTS) {
+                fprintf(stderr, "error: --hot-experts expects an integer in 0..%d (got %s)\n",
+                        NEMOCHONK_MAX_EXPERTS, v);
+                return 1;
+            }
+            o->hot_experts = (int)hv;
+            o->hot_experts_given = true;
+        }
+        else if (!strcmp(a, "--hot-experts-profile")) o->hot_profile = v;
+        else if (!strcmp(a, "--gate-quant")) o->gate_quant = v;
         else if (!strcmp(a, "--high")) o->high = v;
         else if (!strcmp(a, "--low")) o->low = v;
         else if (!strcmp(a, "--mid")) o->mid = v;
@@ -360,7 +386,7 @@ static int parse_args(int argc, char **argv, derive_opts *o) {
         fprintf(stderr, "error: --type-plan-strict needs --type-plan or --target-size\n");
         return 1;
     }
-    bool any = o->target_size > 0;
+    bool any = o->target_size > 0 || nemochonk_derive_is_checkpoint(o->parent);
     for (int k = 0; k < N_RECIPE; k++) any |= o->recipe[k] != NULL;
     if (!any) {
         fprintf(stderr, "error: runner derive needs a recipe (--quant, --type-plan, --imatrix, "
@@ -2527,6 +2553,37 @@ int derive_main(int argc, char **argv) {
     memset(&d, 0, sizeof d);
     int rc = parse_args(argc, argv, &d.o);
     if (rc >= 0) return rc;
+    if (nemochonk_derive_is_checkpoint(d.o.parent)) {
+        int dq = T_Q8_0;
+        if (d.o.recipe[0]) {
+            dq = quantize_type_from_name(d.o.recipe[0]);
+            if (dq < 0) {
+                fprintf(stderr, "error: unknown --quant type '%s'\n", d.o.recipe[0]);
+                return 1;
+            }
+        }
+        int gq = T_BF16;
+        if (d.o.gate_quant) {
+            gq = quantize_type_from_name(d.o.gate_quant);
+            if (gq < 0) {
+                fprintf(stderr, "error: unknown --gate-quant type '%s'\n", d.o.gate_quant);
+                return 1;
+            }
+        }
+        nemochonk_derive_opts nco = {
+            .src_path = d.o.parent,
+            .out_path = d.o.out,
+            .hot_profile_path = d.o.hot_profile,
+            .license = d.o.license,
+            .base_model = d.o.base_model,
+            .dense_quant = dq,
+            .gate_quant = gq,
+            .hot_experts = d.o.hot_experts_given ? d.o.hot_experts : -1,
+            .n_threads = d.o.threads ? atoi(d.o.threads) : 0,
+            .no_mtp = d.o.no_mtp,
+        };
+        return nemochonk_derive_ingest(&nco);
+    }
     bool ok = derive_setup(&d) && derive_reference(&d) && derive_make(&d) &&
               derive_measure_file(&d) && derive_record(&d);
     derive_release(&d);

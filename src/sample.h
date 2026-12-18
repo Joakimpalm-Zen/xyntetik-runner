@@ -9,6 +9,10 @@
 typedef struct {
     float temp, top_p, min_p, repeat_penalty;
     int top_k;
+    // Apply min_p relative to the raw (pre-temperature, pre-top_p) top-token
+    // mass before temperature scaling and renormalization (Mistral 5 / NemoChonk
+    // calibration: min_p = 0.005 prior to temperature scaling/renormalization).
+    bool min_p_before_temp;
     uint64_t rng;
     int32_t recent[256];
     int n_recent, recent_head;

@@ -17873,3 +17873,210 @@ void gpu_ink2_free(gpu_ink2 *h) {
     free(h->hq);
     free(h);
 }
+
+// -----------------------------------------------------------------------------
+// NemoChonk ("nemochonk") sm_120 CUDA device context and kernel launcher
+// -----------------------------------------------------------------------------
+#include "nemochonk_ptx.h"
+
+struct gpu_nc {
+    CUdevice   dev;
+    CUcontext  ctx;
+    CUmodule   mod;
+    CUfunction fn[GPU_NC_K_COUNT];
+    CUstream   streams[2];
+    bool       has_stream[2];
+};
+
+gpu_nc *gpu_nc_open(void) {
+    int n = 0;
+    if (!cu_load() || cu.Init(0) != 0 || cu.DeviceGetCount(&n) != 0 || n < 1)
+        return NULL;
+    gpu_nc *g = calloc(1, sizeof *g);
+    if (!g) return NULL;
+    if (cu.DeviceGet(&g->dev, 0) != 0) { free(g); return NULL; }
+    if (!module_cc_ok(g->dev, 12, 0, "g_nemochonk_ptx_src (sm_120)")) {
+        free(g);
+        return NULL;
+    }
+    if (cu.PrimaryCtxRetain(&g->ctx, g->dev) != 0) { free(g); return NULL; }
+    if (cu.CtxSetCurrent(g->ctx) != 0 ||
+        module_load_noted(&g->mod, g_nemochonk_ptx_src, "g_nemochonk_ptx_src (sm_120)") != 0) {
+        cu.PrimaryCtxRelease(g->dev);
+        free(g);
+        return NULL;
+    }
+    static const char *const k_names[GPU_NC_K_COUNT] = {
+        [GPU_NC_K_EMBED]     = "nc_embed_init_streams",
+        [GPU_NC_K_HC_READ]   = "nc_hc_read_rmsnorm",
+        [GPU_NC_K_RMSNORM]   = "nc_rmsnorm_rows",
+        [GPU_NC_K_HC_WRITE]  = "nc_hc_write",
+        [GPU_NC_K_ADD]       = "nc_add_inplace",
+        [GPU_NC_K_CRELU2]    = "nc_clamped_relu2",
+        [GPU_NC_K_MV_Q8]     = "nc_matvec_q8_0",
+        [GPU_NC_K_MV_BF16]   = "nc_matvec_bf16",
+        [GPU_NC_K_GDP_CONV]  = "nc_gdp_conv_silu",
+        [GPU_NC_K_GDP_PREP]  = "nc_gdp_prep_qkv_gates",
+        [GPU_NC_K_GDP_RECUR] = "nc_gdp_recur_fused",
+        [GPU_NC_K_MQA_STORE] = "nc_mqa_store_kv",
+        [GPU_NC_K_MQA_DENSE] = "nc_mqa_dense_causal",
+        [GPU_NC_K_MOE_ROUTE] = "nc_moe_route_and_quant",
+        [GPU_NC_K_QUANT_Q8]  = "nc_quantize_q8_rows",
+        [GPU_NC_K_MXFP4_W1]      = "nc_mxfp4_hot_w1_act",
+        [GPU_NC_K_MXFP4_W2]      = "nc_mxfp4_hot_w2",
+        [GPU_NC_K_MOE_COMB]      = "nc_moe_combine_topk",
+        [GPU_NC_K_LAYERNORM]     = "nc_layernorm_rows",
+        [GPU_NC_K_MQA_STORE_FP8] = "nc_mqa_store_fp8",
+        [GPU_NC_K_DSA_PREP_Q]    = "nc_dsa_prep_q_fp8",
+        [GPU_NC_K_DSA_SCORE]      = "nc_dsa_score_keys",
+        [GPU_NC_K_DSA_TOPK]       = "nc_dsa_topk_select",
+        [GPU_NC_K_MQA_SPARSE]     = "nc_mqa_sparse_attn",
+        [GPU_NC_K_MTP_PREP]       = "nc_mtp_prep_concat",
+        [GPU_NC_K_MTP_STORE_BF16] = "nc_mtp_mqa_store_bf16",
+        [GPU_NC_K_MTP_ATTN_BF16]  = "nc_mtp_mqa_attn_bf16",
+    };
+    for (int i = 0; i < GPU_NC_K_COUNT; i++) {
+        if (cu.ModuleGetFunction(&g->fn[i], g->mod, k_names[i]) != 0 || !g->fn[i]) {
+            gpu_nc_close(g);
+            return NULL;
+        }
+    }
+    if (cu.FuncSetAttribute) {
+        // Allow up to 64 KiB dynamic shared memory on MQA dense kernel (>48 KiB default)
+        (void)cu.FuncSetAttribute(g->fn[GPU_NC_K_MQA_DENSE], 8 /* MAX_DYNAMIC_SHARED_SIZE_BYTES */, 65536);
+    }
+    if (cu.StreamCreate) {
+        for (int s = 0; s < 2; s++) {
+            unsigned sflags = (s == 0) ? 0u /* CU_STREAM_DEFAULT */ : 1u /* CU_STREAM_NON_BLOCKING */;
+            if (cu.StreamCreate(&g->streams[s], sflags) == 0)
+                g->has_stream[s] = true;
+        }
+    }
+    return g;
+}
+
+void gpu_nc_close(gpu_nc *g) {
+    if (!g) return;
+    if (cu.CtxSetCurrent(g->ctx) == 0) {
+        for (int s = 0; s < 2; s++) {
+            if (g->has_stream[s] && cu.StreamDestroy)
+                cu.StreamDestroy(g->streams[s]);
+        }
+        if (g->mod) cu.ModuleUnload(g->mod);
+    }
+    cu.PrimaryCtxRelease(g->dev);
+    free(g);
+}
+
+bool gpu_nc_activate(gpu_nc *g) {
+    return g && cu.CtxSetCurrent(g->ctx) == 0;
+}
+
+bool gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes) {
+    if (!dptr) return false;
+    *dptr = 0;
+    if (!g || nbytes == 0 || cu.CtxSetCurrent(g->ctx) != 0) return false;
+    CUdeviceptr p = 0;
+    if (cu.MemAlloc(&p, nbytes) != 0) return false;
+    *dptr = (uint64_t)p;
+    return true;
+}
+
+void gpu_nc_free_ptr(gpu_nc *g, uint64_t dptr) {
+    if (!g || !dptr) return;
+    if (cu.CtxSetCurrent(g->ctx) == 0)
+        cu.MemFree((CUdeviceptr)dptr);
+}
+
+void *gpu_nc_host_alloc(gpu_nc *g, size_t nbytes, bool *pinned_out) {
+    if (pinned_out) *pinned_out = false;
+    if (nbytes == 0) return NULL;
+    if (g && cu.MemAllocHost && cu.CtxSetCurrent(g->ctx) == 0) {
+        void *p = NULL;
+        if (cu.MemAllocHost(&p, nbytes) == 0 && p) {
+            if (pinned_out) *pinned_out = true;
+            return p;
+        }
+    }
+    return malloc(nbytes);
+}
+
+void gpu_nc_host_free(gpu_nc *g, void *ptr, bool pinned) {
+    if (!ptr) return;
+    if (pinned && g && cu.MemFreeHost && cu.CtxSetCurrent(g->ctx) == 0) {
+        cu.MemFreeHost(ptr);
+        return;
+    }
+    free(ptr);
+}
+
+bool gpu_nc_htod(gpu_nc *g, uint64_t dst, const void *src, size_t nbytes) {
+    if (!nbytes) return true;
+    return g && dst && src && cu.CtxSetCurrent(g->ctx) == 0 &&
+           cu.MemcpyHtoD((CUdeviceptr)dst, src, nbytes) == 0 &&
+           cu.CtxSynchronize() == 0;
+}
+
+bool gpu_nc_htod_async(gpu_nc *g, uint64_t dst, const void *src, size_t nbytes, int stream_id) {
+    if (!nbytes) return true;
+    if (!g || !dst || !src || cu.CtxSetCurrent(g->ctx) != 0) return false;
+    int sid = (stream_id == 1) ? 1 : 0;
+    if (cu.MemcpyHtoDAsync && g->has_stream[sid])
+        return cu.MemcpyHtoDAsync((CUdeviceptr)dst, src, nbytes, g->streams[sid]) == 0;
+    return cu.MemcpyHtoD((CUdeviceptr)dst, src, nbytes) == 0;
+}
+
+bool gpu_nc_dtoh(gpu_nc *g, void *dst, uint64_t src, size_t nbytes) {
+    if (!nbytes) return true;
+    return g && dst && src && cu.CtxSetCurrent(g->ctx) == 0 &&
+           cu.MemcpyDtoH(dst, (CUdeviceptr)src, nbytes) == 0;
+}
+
+bool gpu_nc_dtoh_async(gpu_nc *g, void *dst, uint64_t src, size_t nbytes, int stream_id) {
+    if (!nbytes) return true;
+    if (!g || !dst || !src || cu.CtxSetCurrent(g->ctx) != 0) return false;
+    int sid = (stream_id == 1) ? 1 : 0;
+    if (g->has_stream[sid] && cu.StreamSynchronize) {
+        if (cu.StreamSynchronize(g->streams[sid]) != 0) return false;
+    }
+    return cu.MemcpyDtoH(dst, (CUdeviceptr)src, nbytes) == 0;
+}
+
+bool gpu_nc_dtod_async(gpu_nc *g, uint64_t dst, uint64_t src, size_t nbytes, int stream_id) {
+    if (!nbytes) return true;
+    if (!g || !dst || !src || cu.CtxSetCurrent(g->ctx) != 0) return false;
+    int sid = (stream_id == 1) ? 1 : 0;
+    if (cu.MemcpyDtoDAsync && g->has_stream[sid])
+        return cu.MemcpyDtoDAsync((CUdeviceptr)dst, (CUdeviceptr)src, nbytes, g->streams[sid]) == 0;
+    return cu.MemcpyDtoD((CUdeviceptr)dst, (CUdeviceptr)src, nbytes) == 0;
+}
+
+bool gpu_nc_memset_zero(gpu_nc *g, uint64_t dst, size_t nbytes) {
+    if (!nbytes) return true;
+    return g && dst && cu.CtxSetCurrent(g->ctx) == 0 &&
+           cu.MemsetD8((CUdeviceptr)dst, 0, nbytes) == 0 &&
+           cu.CtxSynchronize() == 0;
+}
+
+bool gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
+                   unsigned bx, unsigned by, unsigned bz, unsigned smem,
+                   int stream_id, void **args) {
+    if (!g || kid < 0 || kid >= GPU_NC_K_COUNT || !g->fn[kid]) return false;
+    if (gx == 0 || gy == 0 || gz == 0) return true;
+    if (cu.CtxSetCurrent(g->ctx) != 0) return false;
+    int sid = (stream_id == 1) ? 1 : 0;
+    CUstream st = g->has_stream[sid] ? g->streams[sid] : NULL;
+    return cu.LaunchKernel(g->fn[kid], gx, gy, gz, bx, by, bz, smem, st, args, NULL) == 0;
+}
+
+bool gpu_nc_sync_stream(gpu_nc *g, int stream_id) {
+    if (!g || cu.CtxSetCurrent(g->ctx) != 0) return false;
+    int sid = (stream_id == 1) ? 1 : 0;
+    if (g->has_stream[sid] && cu.StreamSynchronize)
+        return cu.StreamSynchronize(g->streams[sid]) == 0;
+    return cu.CtxSynchronize() == 0;
+}
+
+bool gpu_nc_sync(gpu_nc *g) {
+    return g && cu.CtxSetCurrent(g->ctx) == 0 && cu.CtxSynchronize() == 0;
+}

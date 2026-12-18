@@ -1,6 +1,7 @@
 // Llama-family transformer: weight wiring + batched forward pass.
 #include "model.h"
 #include "inkling2_model.h"
+#include "nemochonk_model.h"
 #include "micro_sched.h"   // R3.72: a tiled turn's decode schedule
 
 #include <errno.h>
@@ -2879,6 +2880,9 @@ bool model_weights_on_device(const model_t *m) {
         char placed = 0;
         return model_inkling2_cuda_placement(m, &placed, NULL, NULL) && placed == 'W';
     }
+    if (m->nemochonk) {
+        return model_nemochonk_cuda(m) && model_nemochonk_moe_host_layers(m) == 0;
+    }
     if (!m->gpu || m->gpu_layers < m->n_layer) return false;
     if (m->cpu_moe && m->moe_host)
         for (int l = 0; l < m->n_layer; l++)
@@ -3323,6 +3327,23 @@ static void weights_unlock(const gguf_file *gf, const struct model_lock_span *s,
     }
 }
 
+struct nc_host_lock_ctx {
+    const uint8_t *base;
+    size_t         map_sz;
+    size_t         off;
+    size_t         len;
+};
+
+static void nc_host_lock_cb(const void *addr, size_t len, void *ctx) {
+    struct nc_host_lock_ctx *c = ctx;
+    const uint8_t *p = addr;
+    if (!c->base || !len || p < c->base || (size_t)(p - c->base) >= c->map_sz) return;
+    size_t off = (size_t)(p - c->base);
+    if (len > c->map_sz - off) len = c->map_sz - off;
+    c->off = off;
+    c->len = len;
+}
+
 // The hot spans of every mapping part. The row-gathered table is located by
 // its validated tensor pointer, never by a position in the file, and a split
 // GGUF may hold it in any part.
@@ -3334,6 +3355,25 @@ static struct model_lock_span *weights_lock_spans(const model_t *m, uint32_t *n_
     struct model_lock_span *s = calloc((size_t)parts * 2 + 1, sizeof *s);
     *n_out = 0; *hot = *cold = 0;
     if (!s || !page) { free(s); return NULL; }
+    if (m->nemochonk && model_nemochonk_cuda(m)) {
+        size_t size = 0;
+        uint8_t *map = gguf_map_part(&m->gf, 0, &size);
+        struct nc_host_lock_ctx hc = { map, size, 0, 0 };
+        model_nemochonk_each_host_range(m, nc_host_lock_cb, &hc);
+        if (hc.len > 0) {
+            size_t lo = (hc.off / page) * page;
+            size_t hi = hc.off + hc.len;
+            size_t rem = hi % page;
+            if (rem && hi + (page - rem) <= size) hi += page - rem;
+            if (hi > size) hi = size;
+            if (hi > lo) {
+                s[n++] = (struct model_lock_span){ 0, lo, hi - lo };
+                *hot = hi - lo;
+            }
+        }
+        *n_out = n;
+        return s;
+    }
     for (uint32_t i = 0; i < parts; i++) {
         size_t size;
         uint8_t *map = gguf_map_part(&m->gf, i, &size);
@@ -3490,6 +3530,10 @@ static void pop_each_range(const model_t *m, pop_range_fn fn, void *ctx) {
     if (!m || !fn || m->gf.header_only || !gguf_mapped_size(&m->gf)) return;
     if (m->ink2) {
         model_inkling2_each_host_range(m, fn, ctx);
+        return;
+    }
+    if (m->nemochonk) {
+        model_nemochonk_each_host_range(m, fn, ctx);
         return;
     }
     if (!m->gpu) {
@@ -4074,7 +4118,7 @@ static bool model_load_inner(model_t *m, const char *path, const model_params *p
         // Same if the record itself cannot be allocated: sharing is an
         // optimization and must never be the reason a load fails.
         // an inkling2_loop instance holds its engine's mutable caches: it is loaded per instance, never shared
-        if (id_ok && !m->ink2 && (w = calloc(1, sizeof(*w))) != NULL) {
+        if (id_ok && !m->ink2 && !m->nemochonk && (w = calloc(1, sizeof(*w))) != NULL) {
             w->refs       = 1;
             w->proto      = *m;   // the per-instance fields are all still zero
             w->fsize      = size;
@@ -4092,6 +4136,7 @@ static bool model_load_inner(model_t *m, const char *path, const model_params *p
     }
     pthread_mutex_unlock(&g_weights_mu);
     if (m->ink2) return model_inkling2_runtime(m, p);
+    if (m->nemochonk) return model_nemochonk_runtime(m, p);
     return model_alloc_runtime(m, model_default_placement(m, p));
 }
 
@@ -7616,8 +7661,8 @@ static bool bind_arch_meta(model_t *m, gguf_file *g, const char *arch, bool late
     case ARCH_LLAMA: case ARCH_QWEN2: case ARCH_STABLELM: case ARCH_PHI3:
     case ARCH_MISTRAL3: case ARCH_UNKNOWN:
         return true;
-    // inkling2_loop binds through its own source (model_inkling2_bind) before any plan, so it never reaches here
-    case ARCH_INKLING2_LOOP:
+    // inkling2_loop and nemochonk bind through their own sources before any plan, so they never reach here
+    case ARCH_INKLING2_LOOP: case ARCH_NEMOCHONK:
         return false;
     // refused at admission, never bound
     case ARCH_GEMMA: case ARCH_GEMMA2: case ARCH_COUNT:
@@ -7795,6 +7840,14 @@ static bool model_bind_weights(model_t *m, const char *path, const model_params 
         memcpy(m->path, path, n);
         model_record_file_id(m, path);
         return model_inkling2_bind(m, p);
+    }
+    if (!strcmp(gguf_get_str(g, "general.architecture", ""), "nemochonk")) {
+        size_t n = strlen(path) + 1;
+        m->path = malloc(n);
+        if (!m->path) return false;
+        memcpy(m->path, path, n);
+        model_record_file_id(m, path);
+        return model_nemochonk_bind(m, p);
     }
     m->plan_only = false;   // a load's plan always speaks (bind_err, bind_note)
     // the plan first, its agent-profile check first of all (R6.68.50): a file
@@ -8939,7 +8992,7 @@ static tpool *mv_pool_create(int threads, int width) {
     return tp;
 }
 tpool *model_tpool_create(const model_t *m, int threads) {
-    if (m->ink2) return tpool_create(threads);  // its own dot path never calls mv_rows
+    if (m->ink2 || m->nemochonk) return tpool_create(threads);  // its own dot path never calls mv_rows
     return mv_pool_create(threads, mv_max_width(&m->gf));
 }
 
@@ -9260,6 +9313,7 @@ void model_free(model_t *m) {
     model_full_free(m);
     model_lora_free(m);
     if (m && m->ink2) model_inkling2_free(m);
+    if (m && m->nemochonk) model_nemochonk_free(m);
     free(m->moe_host);
     m->moe_host = NULL;
     free(m->moe_hot_slot);
@@ -10364,16 +10418,18 @@ static const char *route_backend(const model_t *m) {
 const char *model_backend_name(const model_t *m) { return route_backend(m); }
 
 bool model_uses_gpu(const model_t *m) {
-    return m && (m->gpu || m->metal_products || model_inkling2_cuda(m));
+    return m && (m->gpu || m->metal_products || model_inkling2_cuda(m) || model_nemochonk_cuda(m));
 }
 
 int model_layer_count(const model_t *m) {
     if (!m) return 0;
+    if (m->nemochonk) return model_nemochonk_n_block(m);
     return m->ink2 ? model_inkling2_n_block(m) : m->n_layer;
 }
 
 int model_gpu_layer_count(const model_t *m) {
     if (!m) return 0;
+    if (m->nemochonk) return model_nemochonk_cuda(m) ? model_nemochonk_n_block(m) : 0;
     if (m->ink2) return model_inkling2_cuda(m) ? model_inkling2_n_block(m) : 0;
     return m->gpu ? m->gpu_layers : 0;
 }
@@ -10514,6 +10570,12 @@ static void route_collect(const model_t *m, route_facts *r) {
         r->moe_hot = 0;
         r->detail = ink_cuda ? model_inkling2_route_detail(m) : "";
         snprintf(r->act, sizeof r->act, "%s", model_inkling2_act8(m) ? "int8" : "f32");
+    } else if (m->nemochonk) {
+        r->moe_layers = model_nemochonk_moe_layers(m);
+        r->moe_host = model_nemochonk_moe_host_layers(m);
+        r->moe_hot = model_nemochonk_moe_hot_total(m);
+        r->detail = model_nemochonk_route_detail(m);
+        snprintf(r->act, sizeof r->act, "q8_canon");
     } else {
         for (int l = 0; l < m->n_layer; l++)
             if (m->layers[l].is_moe) {
@@ -13362,7 +13424,7 @@ int model_experts_on_host(const model_t *m, int *total) {
 bool model_has_recurrent(const model_t *m) {
     // inkling2_loop's short-convolution histories are a fold too; it declines every snapshot below, so a rewind
     // re-prefills from position 0
-    if (m && m->ink2) return true;
+    if (m && (m->ink2 || m->nemochonk)) return true;
     return m && (m->qwen35 || m->granite_hybrid || m->nemotron_h || m->lfm2) &&
            m->ssm_conv_state && m->ssm_state_mem;
 }
@@ -13371,7 +13433,7 @@ bool model_has_recurrent(const model_t *m) {
 // the way; its histories live in its own cache (ink2_cache), and it has no SSM heads to size a fold by (R4.48.21: the
 // blob save divided by them and a context pin on a served inkling2_loop file died of SIGFPE). One predicate, so a
 // fold function cannot forget the exclusion.
-static bool rec_fold(const model_t *m) { return model_has_recurrent(m) && !m->ink2; }
+static bool rec_fold(const model_t *m) { return model_has_recurrent(m) && !m->ink2 && !m->nemochonk; }
 // R4.48.57: whether a session image of this model can be resumed at all, the ONE predicate the image's reader
 // (engine_state_load) and every writer (engine_state_save, --session-out / --suspend-after at the start, the server's
 // POST /v1/runner/sessions) ask, so they cannot drift apart: no recurrent state the image does not carry (inkling2_loop's short-convolution histories live in its own cache: rec_fold). A ring with a gap
@@ -13383,6 +13445,7 @@ bool model_state_resumable(const model_t *m) {
 bool model_qsa_state_live(const model_t *m) { return m && m->qsa_kraw; }
 
 void model_recurrent_reset(model_t *m) {
+    if (m && m->nemochonk) { model_nemochonk_recurrent_reset(m); return; }
     if (!rec_fold(m)) return;   // inkling2: the next forward at 0 starts over
     memset(m->ssm_conv_state, 0, recurrent_conv_bytes(m));
     memset(m->ssm_state_mem, 0, recurrent_state_bytes(m));
@@ -13393,6 +13456,7 @@ void model_recurrent_reset(model_t *m) {
 }
 
 bool model_recurrent_snapshot(model_t *m, int pos) {
+    if (m && m->nemochonk) return model_nemochonk_recurrent_snapshot(m, pos);
     if (!rec_fold(m) || !m->ssm_conv_snap || !m->ssm_state_snap)
         return false;
     size_t pb = recurrent_ple_bytes(m);
@@ -13411,6 +13475,7 @@ bool model_recurrent_snapshot(model_t *m, int pos) {
 }
 
 bool model_recurrent_restore(model_t *m, int pos) {
+    if (m && m->nemochonk) return model_nemochonk_recurrent_restore(m, pos);
     if (!rec_fold(m) || !m->ssm_conv_snap || !m->ssm_state_snap)
         return false;
     if (pos < 0 || m->ssm_snap_pos != pos) return false;   // fold not sliceable
@@ -13426,6 +13491,7 @@ bool model_recurrent_restore(model_t *m, int pos) {
 }
 
 bool model_recurrent_restore_row(model_t *m, int r) {
+    if (m && m->nemochonk) return model_nemochonk_recurrent_restore_row(m, r);
     if (!rec_fold(m) || r < 0) return false;
     if (recurrent_ple_bytes(m) && (!m->ple4_hist_keep || r >= m->ple4_keep_n)) return false;
     if (m->gpu) {
@@ -20806,6 +20872,12 @@ float *model_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
             route_ran(m, n == 1 ? RP_SOLO : RP_BATCH, n);
         return lg;
     }
+    if (m->nemochonk) {
+        float *lg = model_nemochonk_forward(m, tokens, n, pos, want_logits, false);
+        if (lg || (!want_logits && model_nemochonk_last_ok(m)))
+            route_ran(m, n == 1 ? RP_SOLO : RP_BATCH, n);
+        return lg;
+    }
     int path = n > 0 && m->spec_want_all >= n ? RP_KEEP : n == 1 ? RP_SOLO : RP_BATCH;
     model_t *previous = mv_metal_scope(m);
     float *lg = forward_batch_run(m, tokens, n, pos, want_logits);
@@ -20845,6 +20917,7 @@ float *model_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
 // round snapshot/restore seam checkpoints the host fold, not CUDA's live fold.
 bool model_spec_verify_ok(const model_t *m) {
     if (m->ink2) return model_inkling2_verify_enabled(m);   // internal C feasibility gate only
+    if (m->nemochonk) return true;
     if (!m->gpu) return true;
     // Full offload: only a backend whose hidden states and per-row logits
     // are host-readable (unified memory) can serve the verify walk.
@@ -20879,6 +20952,13 @@ bool model_forward_batch_keep(model_t *m, const int32_t *tokens, int n, int pos)
         }
         return false;
     }
+    if (m->nemochonk) {
+        if (n <= m->n_batch && model_nemochonk_forward(m, tokens, n, pos, true, true) != NULL) {
+            route_ran(m, RP_KEEP, n);
+            return true;
+        }
+        return false;
+    }
     if (!model_spec_verify_ok(m)) return false;
     if (!m->all_logits)
         m->all_logits = malloc(sizeof(float) * (size_t)m->spec_batch * m->n_vocab);
@@ -20897,6 +20977,11 @@ bool model_forward_verify(model_t *m, const int32_t *tokens, int n, int pos) {
     // An unarmed Inkling instance retains the existing exact-score keep path.
     if (m->ink2 && model_inkling2_verify_enabled(m)) {
         if (!model_inkling2_verify_begin(m, tokens, n, pos)) return false;
+        route_ran(m, RP_KEEP, n);
+        return true;
+    }
+    if (m->nemochonk) {
+        if (!model_nemochonk_verify(m, tokens, n, pos)) return false;
         route_ran(m, RP_KEEP, n);
         return true;
     }
@@ -20922,6 +21007,7 @@ void model_forward_refold(model_t *m, const int32_t *tokens, int n, int pos) {
 // the next forward.
 float *model_spec_row_logits(model_t *m, int b) {
     if (m->ink2) return model_inkling2_row(m, b);
+    if (m->nemochonk) return model_nemochonk_row(m, b);
     if (!mv_begin(m)) return NULL;
     // Fully offloaded target on a unified-memory backend: the forward already
     // emitted this row's head into the backend's logits buffer (spec_want_all)
@@ -20952,7 +21038,7 @@ float *model_spec_row_logits(model_t *m, int b) {
 // hold (Qwen4's DeltaNet fold is 60 MB a row). Chunked --score's wide route
 // (RUNNER_SCORE_ROWS). NULL where the rows are not on the host.
 float *model_score_row_logits(model_t *m, int b) {
-    if (m->ink2 || m->gpu || b < 0 || b >= m->n_batch || !mv_begin(m)) return NULL;
+    if (m->ink2 || m->nemochonk || m->gpu || b < 0 || b >= m->n_batch || !mv_begin(m)) return NULL;
     int n_embd = m->n_embd, xdim = m->xdim;
     model_t *previous = mv_metal_scope(m);
     head_norm_row(m, b);
@@ -21264,6 +21350,7 @@ static bool mtp_alloc(model_t *m) {
 }
 
 bool model_mtp_ready(const model_t *m) {
+    if (m && m->nemochonk) return model_nemochonk_mtp_ready(m);
     // The head reads the backbone's residual rows: on the host out of m->x /
     // m->x_hc, on a CUDA backend out of the device's x_hc through the
     // device head (gpu_mtp_bound: a full split).
@@ -21273,6 +21360,7 @@ bool model_mtp_ready(const model_t *m) {
 // The hidden the head pairs with the next token is row `b` of the forward
 // that just ran: a host pointer on the CPU path, a device copy otherwise.
 void model_mtp_note_row(model_t *m, int b) {
+    if (m && m->nemochonk) { model_nemochonk_mtp_note_row(m, b); return; }
     if (!m->mtp_ready) return;
     if (m->gpu && gpu_mtp_bound(m)) {
         if (!mtp_alloc(m)) return;
@@ -21283,6 +21371,7 @@ void model_mtp_note_row(model_t *m, int b) {
 }
 
 void model_mtp_reset(model_t *m, int pos) {
+    if (m && m->nemochonk) { model_nemochonk_mtp_reset(m, pos); return; }
     if (!m->mtp_ready || !mtp_alloc(m)) return;
     m->mtp_qn = 0;
     m->mtp_pos = pos;
@@ -21400,6 +21489,7 @@ static bool mtp_drain(model_t *m, bool want_logits) {
 }
 
 bool model_mtp_feed(model_t *m, int32_t tok) {
+    if (m && m->nemochonk) return model_nemochonk_mtp_feed(m, tok);
     if (!m->mtp_ready || !mtp_alloc(m)) return false;
     if (m->mtp_qn == m->n_batch && !mtp_drain(m, false)) return false;
     if (m->mtp_pos + m->mtp_qn >= m->n_ctx) return false;
@@ -21414,6 +21504,7 @@ bool model_mtp_feed(model_t *m, int32_t tok) {
 }
 
 void model_mtp_note_hidden(model_t *m, const float *h) {
+    if (m && m->nemochonk) { model_nemochonk_mtp_note_hidden(m, h); return; }
     if (!m->mtp_ready || !h || !mtp_alloc(m)) return;
     memcpy(m->mtp_pending, h, sizeof(float) * (size_t)m->mtp_hw);
 }
@@ -21444,6 +21535,11 @@ static void mtp_dump(const model_t *m, const float *lg, int pos, const char *how
 }
 
 float *model_mtp_draft_logits(model_t *m) {
+    if (m && m->nemochonk) {
+        float *lg = model_nemochonk_mtp_draft_logits(m);
+        if (lg) route_ran(m, RP_MTP, 1);
+        return lg;
+    }
     if (!model_mtp_ready(m) || !mtp_alloc(m)) return NULL;
     if (m->mtp_qn > 0 && !mtp_drain(m, true)) return NULL;
     float *lg = m->mtp_logits_pos == m->mtp_pos ? m->mtp_logits : NULL;
@@ -21468,13 +21564,24 @@ static float *mtp_step_run(model_t *m, const float *h, int32_t tok, int pos) {
 }
 
 float *model_mtp_step(model_t *m, const float *h, int32_t tok, int pos) {
+    if (m && m->nemochonk) {
+        float *lg = model_nemochonk_mtp_step(m, h, tok, pos);
+        if (lg) route_ran(m, RP_MTP, 1);
+        return lg;
+    }
     float *lg = mtp_step_run(m, h, tok, pos);
     if (lg) route_ran(m, RP_MTP, 1);
     return lg;
 }
 
-const float *model_mtp_hidden(const model_t *m) { return m->mtp_hid; }
-int model_mtp_position(const model_t *m) { return m->mtp_pos + m->mtp_qn; }
+const float *model_mtp_hidden(const model_t *m) {
+    if (m && m->nemochonk) return model_nemochonk_mtp_hidden(m);
+    return m->mtp_hid;
+}
+int model_mtp_position(const model_t *m) {
+    if (m && m->nemochonk) return model_nemochonk_mtp_position(m);
+    return m->mtp_pos + m->mtp_qn;
+}
 
 float *model_forward(model_t *m, int token, int pos) {
     int32_t t = token;
@@ -21486,11 +21593,15 @@ float *model_forward(model_t *m, int token, int pos) {
 }
 
 bool model_forward_failed(const model_t *m) {
-    return m && (m->cpu_mv_failed || m->kv_sync_failed || (m->ink2 && model_inkling2_device_failed(m)));
+    return m && (m->cpu_mv_failed || m->kv_sync_failed ||
+                 (m->ink2 && model_inkling2_device_failed(m)) ||
+                 (m->nemochonk && model_nemochonk_device_failed(m)));
 }
 
 bool model_forward_errored(const model_t *m) {
-    return m && (m->cpu_mv_failed || m->kv_sync_failed || (m->ink2 && !model_inkling2_last_ok(m)));
+    return m && (m->cpu_mv_failed || m->kv_sync_failed ||
+                 (m->ink2 && !model_inkling2_last_ok(m)) ||
+                 (m->nemochonk && !model_nemochonk_last_ok(m)));
 }
 
 // ------------------------------------------------ continuous batching (Phase 6)
@@ -21545,11 +21656,11 @@ model_batch *model_batch_create(model_t **seqs, int n) {
     if (!b) return NULL;
     // A NULL gb is not a failure: it means this build, backend or model has
     // no microbatch, and every decode falls through to the sequential path.
-    // Inkling 2 owns its own engine (leaving m->gpu NULL even on CUDA), so
-    // name it before asking the generic GPU backend.
-    if (seqs[0] && seqs[0]->ink2) {
+    // These engines own their device state even when m->gpu is NULL.
+    if (seqs[0] && (seqs[0]->ink2 || seqs[0]->nemochonk)) {
         snprintf(b->decline_why, sizeof(b->decline_why),
-                 "Inkling 2 runs one stream at a time (no decode microbatch)");
+                 "%s runs one stream at a time (no decode microbatch)",
+                 seqs[0]->ink2 ? "Inkling 2" : "NemoChonk");
         return b;
     }
     // R4.40: two LongRoPE sequences can be on different factor sets. A
@@ -21777,7 +21888,7 @@ bool model_embed(model_t *m, const int32_t *toks, int n, float *out,
                  bool (*stop)(void *), void *stop_ud) {
     // inkling2_loop has no hidden rows here: its engine keeps its own, and
     // m->x is never written (the server refuses the request before this)
-    if (m->ink2 || n <= 0 || n > m->n_ctx || !model_pooling_supported(m)) return false;
+    if (m->ink2 || m->nemochonk || n <= 0 || n > m->n_ctx || !model_pooling_supported(m)) return false;
     model_rope_for_len(m, n);   // R4.40: one sequence of n tokens
     bool last = m->pooling_type == MODEL_POOL_LAST;
     memset(out, 0, sizeof(float) * m->n_embd);
@@ -21824,7 +21935,7 @@ bool model_embed(model_t *m, const int32_t *toks, int n, float *out,
 // layer, through the output norm, from the device or the CPU as
 // hidden_rows_begin decides.
 bool model_hidden_states(model_t *m, const int32_t *toks, int n, float *out) {
-    if (m->ink2) return false;   // no hidden rows here (model_embed)
+    if (m->ink2 || m->nemochonk) return false;   // no hidden rows here (model_embed)
     if (n <= 0 || n > m->n_ctx || m->hyper_conn) return false;
     model_rope_for_len(m, n);   // R4.40: one sequence of n tokens
     void *save_gpu = NULL;

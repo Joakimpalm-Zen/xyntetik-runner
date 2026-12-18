@@ -1,0 +1,1 @@
+- Add text generation for NemoChonk Nano with the Tekken v15 tokenizer, sparse attention and hybrid CUDA and host expert placement. Optional multi-token prediction drafts three tokens per round. Use `--pcie-frac` to tune expert transfers and `--mtp-vocab` to limit the draft vocabulary.
