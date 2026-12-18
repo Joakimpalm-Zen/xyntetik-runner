@@ -100,6 +100,12 @@ BANNER_RE = re.compile(r"^gpu: (Metal|CUDA) backend on .*$", re.M)
 # that an unrequested or refused opt-in stayed on the CPU.
 INKLING_BANNER_RE = re.compile(
     r"^inkling2_loop: the weights on (Metal|CUDA) \([^\r\n]+\): [1-9][0-9]* tensors, .*$", re.M)
+# NemoChonk has its own loader as well, and prints no generic backend line.
+# This is its load summary when the dense blocks and the hot experts are on
+# the card. On the host route the same line says backend=cpu, which is no
+# statement that a device took the model.
+NEMOCHONK_BANNER_RE = re.compile(
+    r"^nemochonk: [^\r\n]*, backend=(cuda)\(sm_120\)\+cpu\(warm\), [^\r\n]*$", re.M)
 QWEN4_METAL_BANNER_RE = re.compile(
     r"^gpu: Qwen4 (Metal) projections active; Metal attention and Metal DeltaNet recurrence$", re.M)
 THREADS_RE = re.compile(r"^loaded .*\| (\d+) threads\b", re.M)
@@ -677,6 +683,8 @@ def smoke_one(row, backend, dc, model_paths, runner, caps, manifest, pins_dir,
         m = INKLING_BANNER_RE.search(server_log) if backend_env.get("RUNNER_INKLING2_CUDA") == "1" else None
     if backend == "metal" and row.get("architecture") == "qwen4exp":
         m = QWEN4_METAL_BANNER_RE.search(server_log)
+    if backend == "cuda" and row.get("architecture") == "nemochonk":
+        m = NEMOCHONK_BANNER_RE.search(server_log)
     if m and backend != "cpu" and m[1].lower() != backend:
         m = None
     banner = m.group(0) if m and "using CPU" not in server_log else None

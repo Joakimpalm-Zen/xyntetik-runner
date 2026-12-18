@@ -73,6 +73,12 @@ if "--adapt-info" in argv:
 if "--serve" in argv:
     port = int(argv[argv.index("--port") + 1])
     gpu_off = "--gpu" in argv and argv[argv.index("--gpu") + 1] == "off"
+    if os.environ.get("FAKE_RUNNER_NEMOCHONK"):
+        # the family's own load summary: it names where the model runs, on the host route as well, and the
+        # family prints no generic backend line
+        where = "cpu" if gpu_off else os.environ["FAKE_RUNNER_NEMOCHONK"]
+        print("nemochonk: 40 trunk blocks (32 GDP, 8 MQA, 4 DenseFFN, 28 Shortcut-MoE), "
+              f"backend={where}, hot=60/512 experts, -c 512 -b 64 -t 12", file=sys.stderr, flush=True)
     if not gpu_off:
         if os.environ.get("FAKE_RUNNER_FALLBACK"):
             print("gpu: this model's MoE router has no Metal kernel - using CPU",
@@ -89,6 +95,8 @@ if "--serve" in argv:
                       "their products on the device", file=sys.stderr, flush=True)
             else:
                 print("note: inkling2_loop runs on the CPU", file=sys.stderr, flush=True)
+        elif os.environ.get("FAKE_RUNNER_NEMOCHONK"):
+            pass  # its one line is printed below, with --gpu off too
         elif os.environ.get("FAKE_RUNNER_QWEN4"):
             if os.environ.get("RUNNER_QWEN4_METAL", "1") == "1":
                 recurrence = os.environ["FAKE_RUNNER_QWEN4"]
