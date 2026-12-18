@@ -11,6 +11,31 @@ file each, until the release folds them in below. Add a new entry there, not her
 
 ## Unreleased
 
+## v1.26.0 - 2026-12-18
+
+Runner 1.26.0 adds NemoChonk Nano 95B A7B Preview for single-stream text
+generation on CPU and supported CUDA GPUs.
+
+### What changed
+
+- Added [NemoChonk Nano 95B A7B Preview](https://huggingface.co/Joakimpalm-Zen/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-GGUF) for single-stream text generation on CPU and supported CUDA GPUs. Runner can convert the source weights, estimate memory use and run the Q8_0/MXFP4 file with Tekken v15, reasoning effort controls and sparse attention. The conversion omits vision.
+  - On an RTX 5060 Ti with 16 GB of VRAM and a 64 GB host, hybrid expert placement retrieved all three planted values in a session reaching 262,144 tokens. Use `--hot-experts` and `--pcie-frac` to tune placement and transfers.
+  - Optional `--draft mtp` proposes three tokens per round. On eight coding prompts it reproduced all 998 greedy output tokens and averaged 25.77 tokens/s versus 27.43 without drafting. Plain decoding remains the default. `--mtp-vocab` limits the draft vocabulary.
+
+- Added the two-part Qwen4-35B-A3B recovered models to the [model roster](docs/model-support.md#overview). The [comparison](docs/compat-reports/qwen4-recovered-2026-12-14/README.md) shows the tradeoff between v7U at 1,048,576 configured positions and v9A at 640,000 on a 16 GB CUDA GPU, with fidelity measured through 32K.
+
+### Known limits
+
+- NemoChonk support is text only and serves one stream at a time. The
+  conversion omits vision.
+- The NemoChonk figures above are from one machine and a small set of
+  prompts. They do not establish accuracy or speed on other workloads.
+  Drafting was slower on average on the eight prompts measured, so plain
+  decoding stays the default.
+- The NemoChonk reference is an independent CPU implementation of the
+  publisher's architecture. A comparison with another engine and a check
+  against the publisher's official template are outstanding.
+
 ## v1.25.1 - 2026-12-13
 
 Runner 1.25.1 enables Metal by default for supported Inkling 2 Mini and

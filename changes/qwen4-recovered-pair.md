@@ -1,1 +1,0 @@
-- Added the two-part Qwen4-35B-A3B recovered models to the [model roster](docs/model-support.md#overview). The [comparison](docs/compat-reports/qwen4-recovered-2026-12-14/README.md) shows the tradeoff between v7U at 1,048,576 configured positions and v9A at 640,000 on a 16 GB CUDA GPU, with fidelity measured through 32K.
