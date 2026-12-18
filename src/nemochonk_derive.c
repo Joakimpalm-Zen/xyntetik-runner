@@ -1628,7 +1628,7 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
 
     // Audit raw safetensors accounting: count vision stripped & companion qscale skipped
     uint64_t n_vision_stripped = 0, bytes_vision_stripped = 0;
-    uint64_t n_qscale_skipped = 0, bytes_qscale_skipped = 0;
+    uint64_t n_qscale_skipped = 0;
     uint64_t n_mtp_skipped = 0;
     for (int i = 0; i < st.n_tensors; i++) {
         const nc_st_tensor *t = &st.tensors[i];
@@ -1639,7 +1639,6 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
             n_mtp_skipped++;
         } else if (nc_ends_with(t->name, ".qscale_weight")) {
             n_qscale_skipped++;
-            bytes_qscale_skipped += t->nbytes;
         }
     }
 
