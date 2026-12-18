@@ -2142,9 +2142,10 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
     const char *repo = opts->base_model && *opts->base_model
                      ? opts->base_model : "mistralai/NemoChonk-Nano-95B-A7B-Preview";
 
-    char *tmp_path = malloc(strlen(opts->out_path) + 16);
+    size_t tmp_size = strlen(opts->out_path) + 16;
+    char *tmp_path = malloc(tmp_size);
     if (!tmp_path) ok = false;
-    else sprintf(tmp_path, "%s.partial", opts->out_path);
+    else snprintf(tmp_path, tmp_size, "%s.partial", opts->out_path);
 
     nc_gwriter gw = { 0 };
     if (ok) {
@@ -2500,11 +2501,12 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
     if (ok) {
         char fsha[65] = "";
         if (!envelope_file_sha256(opts->out_path, fsha)) snprintf(fsha, sizeof fsha, "unknown");
-        char *rec_path = malloc(strlen(opts->out_path) + 16);
-        char *card_path = malloc(strlen(opts->out_path) + 16);
+        size_t side_size = strlen(opts->out_path) + 16;
+        char *rec_path = malloc(side_size);
+        char *card_path = malloc(side_size);
         if (rec_path && card_path) {
-            sprintf(rec_path, "%s.derive.json", opts->out_path);
-            sprintf(card_path, "%s.README.md", opts->out_path);
+            snprintf(rec_path, side_size, "%s.derive.json", opts->out_path);
+            snprintf(card_path, side_size, "%s.README.md", opts->out_path);
             FILE *rf = plat_fopen(rec_path, "wb");
             if (rf) {
                 fprintf(rf,
@@ -2578,9 +2580,10 @@ int nemochonk_derive_ingest(const nemochonk_derive_opts *opts) {
             if (plat_file_readable(src_lic)) {
                 size_t lsz = 0;
                 char *ltxt = nc_read_small_file(src_lic, 1048576, &lsz);
-                char *lic_out = malloc(strlen(opts->out_path) + 16);
+                size_t lic_size = strlen(opts->out_path) + 16;
+                char *lic_out = malloc(lic_size);
                 if (ltxt && lic_out) {
-                    sprintf(lic_out, "%s.LICENSE.md", opts->out_path);
+                    snprintf(lic_out, lic_size, "%s.LICENSE.md", opts->out_path);
                     FILE *lf = plat_fopen(lic_out, "wb");
                     if (lf) {
                         (void)fwrite(ltxt, 1, lsz, lf);
