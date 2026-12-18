@@ -453,7 +453,9 @@ class, date and Runner version; earlier class runs stay in the evidence.
 - **Draft decoding.** `--draft small.gguf`, `--draft mtp`, `--draft mtp:head.gguf`
   (a NextN/MTP head shipped as a companion file) or `--draft lookup`. On CUDA
   with every layer on the device, a server request with `draft_hints` uses
-  lookup by default.
+  lookup by default. NemoChonk can draft three tokens per round with
+  `--draft mtp`. Compare it with plain decoding on your workload, as low
+  acceptance can make drafting slower.
   `RUNNER_GRAMMAR_FF=1` also drafts grammar-pinned tokens under JSON constraints,
   with the plain path's tokens ([details](MANUAL.md#runtime-and-hardware)).
   [Details](MANUAL.md#draft-defaults)

@@ -17928,9 +17928,12 @@ gpu_nc *gpu_nc_open(void) {
         [GPU_NC_K_LAYERNORM]     = "nc_layernorm_rows",
         [GPU_NC_K_MQA_STORE_FP8] = "nc_mqa_store_fp8",
         [GPU_NC_K_DSA_PREP_Q]    = "nc_dsa_prep_q_fp8",
-        [GPU_NC_K_DSA_SCORE]     = "nc_dsa_score_keys",
-        [GPU_NC_K_DSA_TOPK]      = "nc_dsa_topk_select",
-        [GPU_NC_K_MQA_SPARSE]    = "nc_mqa_sparse_attn",
+        [GPU_NC_K_DSA_SCORE]      = "nc_dsa_score_keys",
+        [GPU_NC_K_DSA_TOPK]       = "nc_dsa_topk_select",
+        [GPU_NC_K_MQA_SPARSE]     = "nc_mqa_sparse_attn",
+        [GPU_NC_K_MTP_PREP]       = "nc_mtp_prep_concat",
+        [GPU_NC_K_MTP_STORE_BF16] = "nc_mtp_mqa_store_bf16",
+        [GPU_NC_K_MTP_ATTN_BF16]  = "nc_mtp_mqa_attn_bf16",
     };
     for (int i = 0; i < GPU_NC_K_COUNT; i++) {
         if (cu.ModuleGetFunction(&g->fn[i], g->mod, k_names[i]) != 0 || !g->fn[i]) {
@@ -18037,6 +18040,15 @@ bool gpu_nc_dtoh_async(gpu_nc *g, void *dst, uint64_t src, size_t nbytes, int st
         if (cu.StreamSynchronize(g->streams[sid]) != 0) return false;
     }
     return cu.MemcpyDtoH(dst, (CUdeviceptr)src, nbytes) == 0;
+}
+
+bool gpu_nc_dtod_async(gpu_nc *g, uint64_t dst, uint64_t src, size_t nbytes, int stream_id) {
+    if (!nbytes) return true;
+    if (!g || !dst || !src || cu.CtxSetCurrent(g->ctx) != 0) return false;
+    int sid = (stream_id == 1) ? 1 : 0;
+    if (cu.MemcpyDtoDAsync && g->has_stream[sid])
+        return cu.MemcpyDtoDAsync((CUdeviceptr)dst, (CUdeviceptr)src, nbytes, g->streams[sid]) == 0;
+    return cu.MemcpyDtoD((CUdeviceptr)dst, (CUdeviceptr)src, nbytes) == 0;
 }
 
 bool gpu_nc_memset_zero(gpu_nc *g, uint64_t dst, size_t nbytes) {

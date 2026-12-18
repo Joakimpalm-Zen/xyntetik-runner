@@ -3327,6 +3327,23 @@ static void weights_unlock(const gguf_file *gf, const struct model_lock_span *s,
     }
 }
 
+struct nc_host_lock_ctx {
+    const uint8_t *base;
+    size_t         map_sz;
+    size_t         off;
+    size_t         len;
+};
+
+static void nc_host_lock_cb(const void *addr, size_t len, void *ctx) {
+    struct nc_host_lock_ctx *c = ctx;
+    const uint8_t *p = addr;
+    if (!c->base || !len || p < c->base || (size_t)(p - c->base) >= c->map_sz) return;
+    size_t off = (size_t)(p - c->base);
+    if (len > c->map_sz - off) len = c->map_sz - off;
+    c->off = off;
+    c->len = len;
+}
+
 // The hot spans of every mapping part. The row-gathered table is located by
 // its validated tensor pointer, never by a position in the file, and a split
 // GGUF may hold it in any part.
@@ -3338,6 +3355,25 @@ static struct model_lock_span *weights_lock_spans(const model_t *m, uint32_t *n_
     struct model_lock_span *s = calloc((size_t)parts * 2 + 1, sizeof *s);
     *n_out = 0; *hot = *cold = 0;
     if (!s || !page) { free(s); return NULL; }
+    if (m->nemochonk && model_nemochonk_cuda(m)) {
+        size_t size = 0;
+        uint8_t *map = gguf_map_part(&m->gf, 0, &size);
+        struct nc_host_lock_ctx hc = { map, size, 0, 0 };
+        model_nemochonk_each_host_range(m, nc_host_lock_cb, &hc);
+        if (hc.len > 0) {
+            size_t lo = (hc.off / page) * page;
+            size_t hi = hc.off + hc.len;
+            size_t rem = hi % page;
+            if (rem && hi + (page - rem) <= size) hi += page - rem;
+            if (hi > size) hi = size;
+            if (hi > lo) {
+                s[n++] = (struct model_lock_span){ 0, lo, hi - lo };
+                *hot = hi - lo;
+            }
+        }
+        *n_out = n;
+        return s;
+    }
     for (uint32_t i = 0; i < parts; i++) {
         size_t size;
         uint8_t *map = gguf_map_part(&m->gf, i, &size);
@@ -13409,6 +13445,7 @@ bool model_state_resumable(const model_t *m) {
 bool model_qsa_state_live(const model_t *m) { return m && m->qsa_kraw; }
 
 void model_recurrent_reset(model_t *m) {
+    if (m && m->nemochonk) { model_nemochonk_recurrent_reset(m); return; }
     if (!rec_fold(m)) return;   // inkling2: the next forward at 0 starts over
     memset(m->ssm_conv_state, 0, recurrent_conv_bytes(m));
     memset(m->ssm_state_mem, 0, recurrent_state_bytes(m));
@@ -13419,6 +13456,7 @@ void model_recurrent_reset(model_t *m) {
 }
 
 bool model_recurrent_snapshot(model_t *m, int pos) {
+    if (m && m->nemochonk) return model_nemochonk_recurrent_snapshot(m, pos);
     if (!rec_fold(m) || !m->ssm_conv_snap || !m->ssm_state_snap)
         return false;
     size_t pb = recurrent_ple_bytes(m);
@@ -13437,6 +13475,7 @@ bool model_recurrent_snapshot(model_t *m, int pos) {
 }
 
 bool model_recurrent_restore(model_t *m, int pos) {
+    if (m && m->nemochonk) return model_nemochonk_recurrent_restore(m, pos);
     if (!rec_fold(m) || !m->ssm_conv_snap || !m->ssm_state_snap)
         return false;
     if (pos < 0 || m->ssm_snap_pos != pos) return false;   // fold not sliceable
@@ -13452,6 +13491,7 @@ bool model_recurrent_restore(model_t *m, int pos) {
 }
 
 bool model_recurrent_restore_row(model_t *m, int r) {
+    if (m && m->nemochonk) return model_nemochonk_recurrent_restore_row(m, r);
     if (!rec_fold(m) || r < 0) return false;
     if (recurrent_ple_bytes(m) && (!m->ple4_hist_keep || r >= m->ple4_keep_n)) return false;
     if (m->gpu) {
@@ -20877,7 +20917,7 @@ float *model_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
 // round snapshot/restore seam checkpoints the host fold, not CUDA's live fold.
 bool model_spec_verify_ok(const model_t *m) {
     if (m->ink2) return model_inkling2_verify_enabled(m);   // internal C feasibility gate only
-    if (m->nemochonk) return false;
+    if (m->nemochonk) return true;
     if (!m->gpu) return true;
     // Full offload: only a backend whose hidden states and per-row logits
     // are host-readable (unified memory) can serve the verify walk.
@@ -20937,6 +20977,11 @@ bool model_forward_verify(model_t *m, const int32_t *tokens, int n, int pos) {
     // An unarmed Inkling instance retains the existing exact-score keep path.
     if (m->ink2 && model_inkling2_verify_enabled(m)) {
         if (!model_inkling2_verify_begin(m, tokens, n, pos)) return false;
+        route_ran(m, RP_KEEP, n);
+        return true;
+    }
+    if (m->nemochonk) {
+        if (!model_nemochonk_verify(m, tokens, n, pos)) return false;
         route_ran(m, RP_KEEP, n);
         return true;
     }
@@ -21305,6 +21350,7 @@ static bool mtp_alloc(model_t *m) {
 }
 
 bool model_mtp_ready(const model_t *m) {
+    if (m && m->nemochonk) return model_nemochonk_mtp_ready(m);
     // The head reads the backbone's residual rows: on the host out of m->x /
     // m->x_hc, on a CUDA backend out of the device's x_hc through the
     // device head (gpu_mtp_bound: a full split).
@@ -21314,6 +21360,7 @@ bool model_mtp_ready(const model_t *m) {
 // The hidden the head pairs with the next token is row `b` of the forward
 // that just ran: a host pointer on the CPU path, a device copy otherwise.
 void model_mtp_note_row(model_t *m, int b) {
+    if (m && m->nemochonk) { model_nemochonk_mtp_note_row(m, b); return; }
     if (!m->mtp_ready) return;
     if (m->gpu && gpu_mtp_bound(m)) {
         if (!mtp_alloc(m)) return;
@@ -21324,6 +21371,7 @@ void model_mtp_note_row(model_t *m, int b) {
 }
 
 void model_mtp_reset(model_t *m, int pos) {
+    if (m && m->nemochonk) { model_nemochonk_mtp_reset(m, pos); return; }
     if (!m->mtp_ready || !mtp_alloc(m)) return;
     m->mtp_qn = 0;
     m->mtp_pos = pos;
@@ -21441,6 +21489,7 @@ static bool mtp_drain(model_t *m, bool want_logits) {
 }
 
 bool model_mtp_feed(model_t *m, int32_t tok) {
+    if (m && m->nemochonk) return model_nemochonk_mtp_feed(m, tok);
     if (!m->mtp_ready || !mtp_alloc(m)) return false;
     if (m->mtp_qn == m->n_batch && !mtp_drain(m, false)) return false;
     if (m->mtp_pos + m->mtp_qn >= m->n_ctx) return false;
@@ -21455,6 +21504,7 @@ bool model_mtp_feed(model_t *m, int32_t tok) {
 }
 
 void model_mtp_note_hidden(model_t *m, const float *h) {
+    if (m && m->nemochonk) { model_nemochonk_mtp_note_hidden(m, h); return; }
     if (!m->mtp_ready || !h || !mtp_alloc(m)) return;
     memcpy(m->mtp_pending, h, sizeof(float) * (size_t)m->mtp_hw);
 }
@@ -21485,6 +21535,11 @@ static void mtp_dump(const model_t *m, const float *lg, int pos, const char *how
 }
 
 float *model_mtp_draft_logits(model_t *m) {
+    if (m && m->nemochonk) {
+        float *lg = model_nemochonk_mtp_draft_logits(m);
+        if (lg) route_ran(m, RP_MTP, 1);
+        return lg;
+    }
     if (!model_mtp_ready(m) || !mtp_alloc(m)) return NULL;
     if (m->mtp_qn > 0 && !mtp_drain(m, true)) return NULL;
     float *lg = m->mtp_logits_pos == m->mtp_pos ? m->mtp_logits : NULL;
@@ -21509,13 +21564,24 @@ static float *mtp_step_run(model_t *m, const float *h, int32_t tok, int pos) {
 }
 
 float *model_mtp_step(model_t *m, const float *h, int32_t tok, int pos) {
+    if (m && m->nemochonk) {
+        float *lg = model_nemochonk_mtp_step(m, h, tok, pos);
+        if (lg) route_ran(m, RP_MTP, 1);
+        return lg;
+    }
     float *lg = mtp_step_run(m, h, tok, pos);
     if (lg) route_ran(m, RP_MTP, 1);
     return lg;
 }
 
-const float *model_mtp_hidden(const model_t *m) { return m->mtp_hid; }
-int model_mtp_position(const model_t *m) { return m->mtp_pos + m->mtp_qn; }
+const float *model_mtp_hidden(const model_t *m) {
+    if (m && m->nemochonk) return model_nemochonk_mtp_hidden(m);
+    return m->mtp_hid;
+}
+int model_mtp_position(const model_t *m) {
+    if (m && m->nemochonk) return model_nemochonk_mtp_position(m);
+    return m->mtp_pos + m->mtp_qn;
+}
 
 float *model_forward(model_t *m, int token, int pos) {
     int32_t t = token;

@@ -1418,6 +1418,13 @@ static void usage_to(FILE *f, const char *prog) {
         "  --hot-experts N  nemochonk hybrid placement: number of hot routed\n"
         "                 experts per trunk MoE sublayer held in GPU VRAM\n"
         "                 (default: file's nemochonk.expert_hot_count, 60/512)\n"
+        "  --pcie-frac F  nemochonk dual-bus streaming: fraction [0.0..1.0] of\n"
+        "                 missed DDR5 warm-expert groups per MoE sublayer\n"
+        "                 streamed over async PCIe 5.0 x8 DMA to sm_120 CUDA\n"
+        "                 concurrently with CPU AVX2/AVX-512 workers (0 = off)\n"
+        "  --mtp-vocab N  nemochonk MTP drafter: optional vocabulary prefix\n"
+        "                 size evaluated by the draft LM head (0 = full vocab;\n"
+        "                 e.g. 32768 trims draft LM-head bandwidth 8x)\n"
         "  --no-mtp       nemochonk: omit charging or binding the Depth-3 MTP\n"
         "                 drafter block when sizing or loading\n"
         "  --draft SOURCE  speculative decoding from one source per run: PATH\n"
@@ -1431,8 +1438,9 @@ static void usage_to(FILE *f, const char *prog) {
         "                 or off (none, not even a default: on CUDA with every\n"
         "                 layer on the device a server request with\n"
         "                 draft_hints takes lookup)\n"
-        "  --draft-k N    draft tokens per round (default 4; on CUDA 7 for\n"
-        "                 lookup and 2 for the NextN head)\n"
+        "  --draft-k N    draft tokens per round (3 for nemochonk MTP,\n"
+        "                 otherwise 4, or on full CUDA 7 for lookup and 2\n"
+        "                 for the NextN head)\n"
         "  --draft-required  fail instead of decoding plain if --draft PATH is\n"
         "                 refused (local CLI only; serve mode reports\n"
         "                 draft.active from /v1/capabilities)\n\n"
@@ -3048,6 +3056,8 @@ static const cli_opt CLI_OPTS[] = {
     { "--ignore-eos", NULL, OPT_FLAG, false, OPT_AT(bool, ignore_eos), OPT_NONE, 0, 0 },
     { "--mlock", NULL, OPT_FLAG, false, OPT_AT(bool, mp.mlock), OPT_NONE, 0, 0 },
     { "--hot-experts", NULL, OPT_INT, false, OPT_AT(int, mp.hot_experts), OPT_AT(bool, mp.hot_experts_given), 0, NEMOCHONK_MAX_EXPERTS },
+    { "--pcie-frac", NULL, OPT_FLOAT, false, OPT_AT(float, mp.pcie_frac), OPT_NONE, 0, 1 },
+    { "--mtp-vocab", NULL, OPT_INT, false, OPT_AT(int, mp.mtp_vocab), OPT_NONE, 0, INT_MAX },
     { "--no-mtp", NULL, OPT_FLAG, false, OPT_AT(bool, mp.no_mtp), OPT_NONE, 0, 0 },
     { "--draft-required", NULL, OPT_FLAG, false, OPT_AT(bool, draft_required), OPT_NONE, 0, 0 },
     { "--draft-k", NULL, OPT_INT, false, OPT_AT(int, draft_k), OPT_NONE, 1, 15 },
@@ -4270,6 +4280,10 @@ static bool cli_draft_flags_ok(const cli_opts *o) {
     if (o->draft_off && (o->draft_path || o->mtp_on || o->draft_lookup)) {
         fprintf(stderr, "error: --draft off names no source; drop the other "
                         "--draft/--mtp/--draft-lookup\n");
+        return false;
+    }
+    if (o->mp.no_mtp && o->mtp_on) {
+        fprintf(stderr, "error: --no-mtp cannot be combined with --mtp or --draft mtp\n");
         return false;
     }
     return true;

@@ -88,4 +88,22 @@ void model_nemochonk_mqa_tap(model_t *m, bool enable, int mqa_idx, int target_po
                              float *scores_out, int score_cap,
                              int32_t *keys_out, int keys_cap);
 
+// Milestone 5: 5-slot O(1) GDP recurrent rollback ring & Depth-3 MTP (W = 4 verify).
+bool         model_nemochonk_verify(model_t *m, const int32_t *tokens, int n, int pos);
+void         model_nemochonk_recurrent_reset(model_t *m);
+bool         model_nemochonk_recurrent_snapshot(model_t *m, int pos);
+bool         model_nemochonk_recurrent_restore(model_t *m, int pos);
+bool         model_nemochonk_recurrent_restore_row(model_t *m, int r);
+int          model_nemochonk_gdp_live_slot(const model_t *m);
+
+bool         model_nemochonk_mtp_ready(const model_t *m);
+int          model_nemochonk_mtp_position(const model_t *m);
+void         model_nemochonk_mtp_reset(model_t *m, int pos);
+bool         model_nemochonk_mtp_feed(model_t *m, int32_t tok);
+void         model_nemochonk_mtp_note_row(model_t *m, int b);
+void         model_nemochonk_mtp_note_hidden(model_t *m, const float *h);
+float       *model_nemochonk_mtp_draft_logits(model_t *m);
+float       *model_nemochonk_mtp_step(model_t *m, const float *h, int32_t tok, int pos);
+const float *model_nemochonk_mtp_hidden(const model_t *m);
+
 #endif

@@ -499,7 +499,10 @@ extern "C" __global__ void nc_gdp_conv_silu(
     const float *k_raw,
     const float *v_raw,
     const uint16_t *conv_w_bf16,
-    float *conv_state,
+    unsigned char *conv_ring_base,
+    uint64_t slot_stride_bytes,
+    int slot_in,
+    int verify_ring,
     float *conv_out,
     int qdim,
     int kdim,
@@ -517,9 +520,10 @@ extern "C" __global__ void nc_gdp_conv_silu(
     float w2 = nc_bf16_to_f32(kw[2]);
     float w3 = nc_bf16_to_f32(kw[3]);
 
-    float h0 = reset_state ? 0.0f : conv_state[c];
-    float h1 = reset_state ? 0.0f : conv_state[cdim + c];
-    float h2 = reset_state ? 0.0f : conv_state[2 * cdim + c];
+    float *conv_in = (float *)(conv_ring_base + (uint64_t)slot_in * slot_stride_bytes);
+    float h0 = reset_state ? 0.0f : conv_in[c];
+    float h1 = reset_state ? 0.0f : conv_in[cdim + c];
+    float h2 = reset_state ? 0.0f : conv_in[2 * cdim + c];
 
     for (int t = 0; t < T; t++) {
         float zt;
@@ -536,11 +540,20 @@ extern "C" __global__ void nc_gdp_conv_silu(
         h0 = h1;
         h1 = h2;
         h2 = zt;
+        if (verify_ring) {
+            int dst_slot = (slot_in + 1 + t) % 5;
+            float *conv_dst = (float *)(conv_ring_base + (uint64_t)dst_slot * slot_stride_bytes);
+            conv_dst[c]            = h0;
+            conv_dst[cdim + c]     = h1;
+            conv_dst[2 * cdim + c] = h2;
+        }
     }
 
-    conv_state[c]          = h0;
-    conv_state[cdim + c]   = h1;
-    conv_state[2 * cdim + c] = h2;
+    if (!verify_ring) {
+        conv_in[c]            = h0;
+        conv_in[cdim + c]     = h1;
+        conv_in[2 * cdim + c] = h2;
+    }
 }
 
 extern "C" __global__ void nc_gdp_prep_qkv_gates(
@@ -636,7 +649,10 @@ extern "C" __global__ void nc_gdp_recur_fused(
     const float *beta,
     const float *gate_raw,
     const uint16_t *ssm_norm_bf16,
-    float *S_state,
+    unsigned char *S_ring_base,
+    uint64_t slot_stride_bytes,
+    int slot_in,
+    int verify_ring,
     float *gdp_out,
     float rms_eps,
     int H,
@@ -654,7 +670,8 @@ extern "C" __global__ void nc_gdp_recur_fused(
     if (h >= H) return;
 
     int ck = K_qk >> 5; // 1..4 columns of 32 per lane
-    float *Sh = S_state + (size_t)h * (size_t)V_dim * (size_t)K_qk;
+    size_t head_off = (size_t)h * (size_t)V_dim * (size_t)K_qk;
+    float *Sh_in = (float *)(S_ring_base + (uint64_t)slot_in * slot_stride_bytes) + head_off;
 
     float s[8][4];
     #pragma unroll
@@ -664,7 +681,7 @@ extern "C" __global__ void nc_gdp_recur_fused(
         for (int c = 0; c < 4; c++) {
             int col = c * 32 + l;
             if (!reset_state && uv < V_dim && c < ck) {
-                s[r][c] = Sh[uv * K_qk + col];
+                s[r][c] = Sh_in[uv * K_qk + col];
             } else {
                 s[r][c] = 0.0f;
             }
@@ -765,17 +782,33 @@ extern "C" __global__ void nc_gdp_recur_fused(
                 odst[uv] = __fmul_rn(__fmul_rn(sm_oz[uv], inv), nc_bf16_to_f32(nw[uv]));
             }
         }
+        if (verify_ring) {
+            int dst_slot = (slot_in + 1 + t) % 5;
+            float *Sh_dst = (float *)(S_ring_base + (uint64_t)dst_slot * slot_stride_bytes) + head_off;
+            #pragma unroll
+            for (int r = 0; r < 8; r++) {
+                int uv = w * 8 + r;
+                if (uv < V_dim) {
+                    #pragma unroll
+                    for (int c = 0; c < 4; c++) {
+                        if (c < ck) Sh_dst[uv * K_qk + c * 32 + l] = s[r][c];
+                    }
+                }
+            }
+        }
         __syncthreads();
     }
 
-    // Write S_t^{(3)} back to GDDR7 once
-    #pragma unroll
-    for (int r = 0; r < 8; r++) {
-        int uv = w * 8 + r;
-        if (uv < V_dim) {
-            #pragma unroll
-            for (int c = 0; c < 4; c++) {
-                if (c < ck) Sh[uv * K_qk + c * 32 + l] = s[r][c];
+    // Write S_t^{(3)} back to GDDR7 once when not writing per-step verify ring slots
+    if (!verify_ring) {
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            int uv = w * 8 + r;
+            if (uv < V_dim) {
+                #pragma unroll
+                for (int c = 0; c < 4; c++) {
+                    if (c < ck) Sh_in[uv * K_qk + c * 32 + l] = s[r][c];
+                }
             }
         }
     }
@@ -1655,6 +1688,242 @@ extern "C" __global__ void nc_mqa_sparse_attn(
             int tau = is_sparse ? tkeys[i] : i;
             float vs = kv_scales_cache[(size_t)tau * 4u + (size_t)vg];
             float vv = __fmul_rn(nc_e4m3fn_to_f32(v_fp8_cache[(size_t)tau * (size_t)head_dim + (size_t)d]), vs);
+            acc = __fadd_rn(acc, __fmul_rn(sm_scores[i], vv));
+        }
+        odst[d] = __fmul_rn(acc, inv_z);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 8. Milestone 5: Depth-3 MTP Input Fusion & Unrounded BF16 KV + DSA Kernels
+// -----------------------------------------------------------------------------
+
+__device__ __forceinline__ uint16_t nc_f32_to_bf16_rne(float x) {
+    uint32_t u = __float_as_uint(x);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    u += 0x00007FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+__device__ __forceinline__ float nc_emb_elem_val(const unsigned char *emb, int emb_type, int32_t tok, int D, int d) {
+    if (emb_type == 8) { // T_Q8_0
+        size_t row_bytes = (size_t)(D / 32) * 34u;
+        const unsigned char *blk = emb + (size_t)tok * row_bytes + (size_t)(d >> 5) * 34u;
+        uint16_t dh = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+        int8_t q = (int8_t)blk[2 + (d & 31)];
+        return __fmul_rn(nc_f16_to_f32(dh), (float)q);
+    }
+    if (emb_type == 30) { // T_BF16
+        const uint16_t *row = (const uint16_t *)(emb + (size_t)tok * (size_t)D * 2u);
+        return nc_bf16_to_f32(row[d]);
+    }
+    const float *row = (const float *)(emb + (size_t)tok * (size_t)D * 4u);
+    return row[d];
+}
+
+// Fuses [RMSNorm(tok_embd[tok], enorm) ; RMSNorm(h_src, hnorm)] into cat_out[T, 2*D]
+// with embedding FIRST and hidden SECOND (Mistral NemoChonk mtp.py:104-117).
+extern "C" __global__ void nc_mtp_prep_concat(
+    const int32_t *toks,
+    const int32_t *h_rows,
+    const unsigned char *emb,
+    int emb_type,
+    const float *target_h,
+    const float *pend_h,
+    const float *chain_h,
+    const uint16_t *enorm_bf16,
+    const uint16_t *hnorm_bf16,
+    float *cat_out,
+    float eps,
+    int D,
+    int T)
+{
+    __shared__ double sm_part[256];
+    __shared__ float  sm_inv;
+    int t   = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    if (t >= T) return;
+
+    int32_t tok = toks[t];
+    float *co_e = cat_out + (size_t)t * 2u * (size_t)D;
+    float *co_h = co_e + D;
+
+    // 1. RMSNorm(tok_embd[tok], enorm) -> cat_out[t, 0..D-1]
+    double ss_e = 0.0;
+    for (int d = tid; d < D; d += 256) {
+        double vd = (double)nc_emb_elem_val(emb, emb_type, tok, D, d);
+        ss_e = __dadd_rn(ss_e, __dmul_rn(vd, vd));
+    }
+    sm_part[tid] = ss_e;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int i = 0; i < 256; i++) tot = __dadd_rn(tot, sm_part[i]);
+        float mean_sq = __double2float_rn(__ddiv_rn(tot, (double)D));
+        sm_inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(mean_sq, eps)));
+    }
+    __syncthreads();
+    float inv_e = sm_inv;
+    for (int d = tid; d < D; d += 256) {
+        float ev = nc_emb_elem_val(emb, emb_type, tok, D, d);
+        co_e[d] = __fmul_rn(__fmul_rn(ev, inv_e), nc_bf16_to_f32(enorm_bf16[d]));
+    }
+    __syncthreads();
+
+    // 2. RMSNorm(h_src, hnorm) -> cat_out[t, D..2*D-1]
+    int hr = h_rows[t];
+    const float *hs = (hr >= 0) ? (target_h + (size_t)hr * (size_t)D)
+                    : (hr == -1) ? pend_h : chain_h;
+    double ss_h = 0.0;
+    for (int d = tid; d < D; d += 256) {
+        double vd = (double)hs[d];
+        ss_h = __dadd_rn(ss_h, __dmul_rn(vd, vd));
+    }
+    sm_part[tid] = ss_h;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int i = 0; i < 256; i++) tot = __dadd_rn(tot, sm_part[i]);
+        float mean_sq = __double2float_rn(__ddiv_rn(tot, (double)D));
+        sm_inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(mean_sq, eps)));
+    }
+    __syncthreads();
+    float inv_h = sm_inv;
+    for (int d = tid; d < D; d += 256) {
+        co_h[d] = __fmul_rn(__fmul_rn(hs[d], inv_h), nc_bf16_to_f32(hnorm_bf16[d]));
+    }
+}
+
+// Stores unrounded BF16 main K/V (mtp.dsa.fp8_kv_cache = false) alongside
+// FP8 DSA Indexer key + scale so MTP operates at full 256K/1M context.
+extern "C" __global__ void nc_mtp_mqa_store_bf16(
+    const float *k_in,
+    const float *v_in,
+    const float *idx_k_ln,
+    uint16_t *k_bf16_cache,
+    uint16_t *v_bf16_cache,
+    unsigned char *idx_k_fp8_cache,
+    float *idx_k_scale_cache,
+    int head_dim,
+    int idx_dim,
+    int pos,
+    int T)
+{
+    __shared__ float sm_abs[256];
+    __shared__ float sm_inv_sc;
+    int t   = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    if (t >= T) return;
+
+    int p = pos + t;
+    const float *kr = k_in + (size_t)t * (size_t)head_dim;
+    const float *vr = v_in + (size_t)t * (size_t)head_dim;
+    uint16_t *kdst  = k_bf16_cache + (size_t)p * (size_t)head_dim;
+    uint16_t *vdst  = v_bf16_cache + (size_t)p * (size_t)head_dim;
+    for (int d = tid; d < head_dim; d += 256) {
+        kdst[d] = nc_f32_to_bf16_rne(kr[d]);
+        vdst[d] = nc_f32_to_bf16_rne(vr[d]);
+    }
+
+    const float *ikr = idx_k_ln + (size_t)t * (size_t)idx_dim;
+    sm_abs[tid] = (tid < idx_dim) ? fabsf(ikr[tid]) : 0.0f;
+    __syncthreads();
+    if (tid == 0) {
+        float am = 0.0f;
+        for (int i = 0; i < idx_dim; i++) if (sm_abs[i] > am) am = sm_abs[i];
+        float sc = nc_fp8_group_scale(am);
+        idx_k_scale_cache[p] = sc;
+        sm_inv_sc = (sc != 0.0f) ? __fdiv_rn(1.0f, sc) : 0.0f;
+    }
+    __syncthreads();
+    float isc = sm_inv_sc;
+    unsigned char *ik_dst = idx_k_fp8_cache + (size_t)p * (size_t)idx_dim;
+    for (int d = tid; d < idx_dim; d += 256) {
+        ik_dst[d] = nc_f32_to_e4m3fn(__fmul_rn(ikr[d], isc));
+    }
+}
+
+extern "C" __global__ void nc_mtp_mqa_attn_bf16(
+    const float *q_in,
+    const uint16_t *k_bf16_cache,
+    const uint16_t *v_bf16_cache,
+    const int32_t *sel_keys,
+    float *attn_out,
+    int n_head,
+    int head_dim,
+    int idx_topk,
+    int pos,
+    int T)
+{
+    extern __shared__ float sm_scores[];
+    __shared__ float sm_wmax[8];
+    __shared__ float sm_gmax;
+    __shared__ float sm_inv_sum;
+
+    int h    = (int)blockIdx.x;
+    int t    = (int)blockIdx.y;
+    int tid  = (int)threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    if (h >= n_head || t >= T) return;
+
+    int seq_len    = pos + t + 1;
+    bool is_sparse = (seq_len > idx_topk);
+    int n_keys     = is_sparse ? idx_topk : seq_len;
+    float scale    = __fdiv_rn(1.0f, __fsqrt_rn((float)head_dim));
+
+    const float *qh = q_in + ((size_t)t * (size_t)n_head + (size_t)h) * (size_t)head_dim;
+    const int32_t *tkeys = sel_keys + (size_t)t * (size_t)idx_topk;
+
+    float local_max = -1e38f;
+    for (int i = warp; i < n_keys; i += 8) {
+        int tau = is_sparse ? tkeys[i] : i;
+        const uint16_t *kt = k_bf16_cache + (size_t)tau * (size_t)head_dim;
+        float dot = 0.0f;
+        for (int d = lane; d < head_dim; d += 32) {
+            dot = __fadd_rn(dot, __fmul_rn(qh[d], nc_bf16_to_f32(kt[d])));
+        }
+        dot = __fadd_rn(dot, __shfl_down_sync(0xffffffffu, dot, 16));
+        dot = __fadd_rn(dot, __shfl_down_sync(0xffffffffu, dot, 8));
+        dot = __fadd_rn(dot, __shfl_down_sync(0xffffffffu, dot, 4));
+        dot = __fadd_rn(dot, __shfl_down_sync(0xffffffffu, dot, 2));
+        dot = __fadd_rn(dot, __shfl_down_sync(0xffffffffu, dot, 1));
+        if (lane == 0) {
+            float sc = __fmul_rn(dot, scale);
+            sm_scores[i] = sc;
+            if (sc > local_max) local_max = sc;
+        }
+    }
+    if (lane == 0) sm_wmax[warp] = local_max;
+    __syncthreads();
+
+    if (tid == 0) {
+        float gm = sm_wmax[0];
+        for (int w = 1; w < 8; w++) if (sm_wmax[w] > gm) gm = sm_wmax[w];
+        sm_gmax = gm;
+    }
+    __syncthreads();
+
+    float gm = sm_gmax;
+    for (int i = tid; i < n_keys; i += 256) {
+        sm_scores[i] = nc_p_expf(__fsub_rn(sm_scores[i], gm));
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        double zsum = 0.0;
+        for (int i = 0; i < n_keys; i++) zsum = __dadd_rn(zsum, (double)sm_scores[i]);
+        sm_inv_sum = __fdiv_rn(1.0f, __double2float_rn(zsum));
+    }
+    __syncthreads();
+
+    float inv_z = sm_inv_sum;
+    float *odst = attn_out + ((size_t)t * (size_t)n_head + (size_t)h) * (size_t)head_dim;
+    for (int d = tid; d < head_dim; d += 256) {
+        float acc = 0.0f;
+        for (int i = 0; i < n_keys; i++) {
+            int tau = is_sparse ? tkeys[i] : i;
+            float vv = nc_bf16_to_f32(v_bf16_cache[(size_t)tau * (size_t)head_dim + (size_t)d]);
             acc = __fadd_rn(acc, __fmul_rn(sm_scores[i], vv));
         }
         odst[d] = __fmul_rn(acc, inv_z);

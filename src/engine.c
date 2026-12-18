@@ -3219,8 +3219,9 @@ static int engine_generate_spec(engine *e, float *logits, int max_new,
                 model_mtp_reset(m, e->pos + 1); // desynced: no draft this round
             float *ml = model_mtp_draft_logits(m);
             const float *h = model_mtp_hidden(m);
+            int mv = (m->mtp_vocab > 0 && m->mtp_vocab < m->n_vocab) ? m->mtp_vocab : m->n_vocab;
             while (ml && nd < K && e->pos + nd + 1 < lim) {
-                int best = sample_argmax(ml, m->n_vocab);
+                int best = sample_argmax(ml, mv);
                 d[nd++] = best;
                 e->spec_st.drafted++;
                 if (nd >= K) break;
@@ -3650,6 +3651,7 @@ bool engine_wants_spec(const engine *e) {
 // layers that pay that per row. An adaptive width was measured and lost.
 int engine_draft_k(const engine *e) {
     if (e->draft_k > 0) return e->draft_k;
+    if (e->m && e->m->nemochonk && e->mtp_on) return 3; // Depth-3 MTP -> W = 4 (1 + 3) verify
     if (engine_cuda_full(e) && !e->dm) {
         if (e->mtp_on) return 2;
         if (e->lookup_on) return 7;

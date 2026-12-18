@@ -722,6 +722,7 @@ bool    gpu_nc_htod(gpu_nc *g, uint64_t dst, const void *src, size_t nbytes) { (
 bool    gpu_nc_htod_async(gpu_nc *g, uint64_t dst, const void *src, size_t nbytes, int stream_id) { (void)g; (void)dst; (void)src; (void)nbytes; (void)stream_id; return false; }
 bool    gpu_nc_dtoh(gpu_nc *g, void *dst, uint64_t src, size_t nbytes) { (void)g; (void)dst; (void)src; (void)nbytes; return false; }
 bool    gpu_nc_dtoh_async(gpu_nc *g, void *dst, uint64_t src, size_t nbytes, int stream_id) { (void)g; (void)dst; (void)src; (void)nbytes; (void)stream_id; return false; }
+bool    gpu_nc_dtod_async(gpu_nc *g, uint64_t dst, uint64_t src, size_t nbytes, int stream_id) { (void)g; (void)dst; (void)src; (void)nbytes; (void)stream_id; return false; }
 bool    gpu_nc_memset_zero(gpu_nc *g, uint64_t dst, size_t nbytes) { (void)g; (void)dst; (void)nbytes; return false; }
 bool    gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
                       unsigned bx, unsigned by, unsigned bz, unsigned smem,

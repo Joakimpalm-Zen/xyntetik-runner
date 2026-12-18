@@ -1147,6 +1147,9 @@ enum {
     GPU_NC_K_DSA_SCORE,
     GPU_NC_K_DSA_TOPK,
     GPU_NC_K_MQA_SPARSE,
+    GPU_NC_K_MTP_PREP,
+    GPU_NC_K_MTP_STORE_BF16,
+    GPU_NC_K_MTP_ATTN_BF16,
     GPU_NC_K_COUNT
 };
 
@@ -1161,6 +1164,7 @@ bool    gpu_nc_htod(gpu_nc *g, uint64_t dst, const void *src, size_t nbytes);
 bool    gpu_nc_htod_async(gpu_nc *g, uint64_t dst, const void *src, size_t nbytes, int stream_id);
 bool    gpu_nc_dtoh(gpu_nc *g, void *dst, uint64_t src, size_t nbytes);
 bool    gpu_nc_dtoh_async(gpu_nc *g, void *dst, uint64_t src, size_t nbytes, int stream_id);
+bool    gpu_nc_dtod_async(gpu_nc *g, uint64_t dst, uint64_t src, size_t nbytes, int stream_id);
 bool    gpu_nc_memset_zero(gpu_nc *g, uint64_t dst, size_t nbytes);
 bool    gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
                       unsigned bx, unsigned by, unsigned bz, unsigned smem,
