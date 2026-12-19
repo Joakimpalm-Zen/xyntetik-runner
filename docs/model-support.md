@@ -522,12 +522,12 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Muse-Glimmer-30B</b>, 2 models: CPU 🟨 1 of 4 · CUDA 🟨 3 of 4 · Metal - · Train ✅</summary>
+<summary><b>Muse-Glimmer-30B</b>, 2 models: CPU 🟨 1 of 4 · CUDA 🟨 3 of 4 · Metal 🟨 1 of 4 · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Muse-Glimmer-30B</b>, text path only</td></tr>
-<tr><td><a href="#muse-glimmer-30b-kquant"><code>Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td></tr>
+<tr><td><a href="#muse-glimmer-30b-kquant"><code>Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/muse-glimmer-30b-kquant.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td colspan="5"><b>Muse-Glimmer-30B surgical</b>, text path only</td></tr>
 <tr><td><a href="#muse-glimmer-30b-surgical-4p75-q4_k"><code>Muse-Glimmer-30B-surgical-4p75-Q4_K.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td></tr>
 <tr><td><a href="#muse-glimmer-30b-surgical-6p34-q4_k-recovered"><code>Muse-Glimmer-30B-surgical-6p34-Q4_K-recovered.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td></tr>
@@ -2144,15 +2144,15 @@ Text path only: Meta's own Q4_K_M, which passes the fidelity bar against the BF1
 - **Features claimed:** text. A feature not listed is not claimed.
 - **Numerical anchor (no publisher float32 reference is feasible):** anchor: agreement with another engine, not fidelity. The only member is 30B (120 GB in float32); the bar is measured against the BF16 parent (quant frontier report, 2026-08-20) and greedy against llama.cpp b10353.
 - **Context tested:** not recorded.
-- **Known limitations:** No vision encoder. Metal last validated 2026-08-11; no lab Metal device fits the file.
-- **Still missing:** A live tool-protocol run on one file; backend rows; pinned output; Metal re-gate hardware.
+- **Known limitations:** Text only. Runner omits the vision encoder. Metal ran all 52 layers. Mean absolute logit error was 8.7e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 1.8e-05). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 142/143 positions exactly and 143/143 within 0.5 nats on both sides. Over 2,176 batched predictions, 2,172 matched CPU exactly and 2,176 agreed within 0.5 nats. Beyond the 2,048-token local attention window, 128/128 matched exactly (mean top-20 KLD 1.53e-05). With default sampling, the live Metal server passed 4/6 native atem tool protocol checks (cases A, B and C in buffered and streaming mode). In case C, which asks for prose followed by a call, both modes stopped after the prose. At temperature zero, CPU and Metal returned identical calls without the requested prose. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 417 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.
+- **Still missing:** Tool task quality and a pinned chat response on CPU.
 - **Evidence:** [docs/model-evidence.md](model-evidence.md), [tests/compatibility/models.json](../tests/compatibility/models.json).
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.5.1 on 2026-10-24.
 - **CPU:** ☐ not run
 - **CUDA:** ✅ v1.5.1 2026-10-24 on linux-x86_64-cuda at commit `a3a741236eb0`, output sha256 `bfe1008c84ebfae4`, [pin](../tests/compatibility/tier-smoke/muse-glimmer-30b-kquant.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ☐ not run
-- **LoRA training:** supported (runner 1.5.1, 2026-10-24).
-- **LoRA adapter serving:** supported (runner 1.5.1, 2026-10-24).
+- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `b65b6983b38a`, output sha256 `bfe1008c84ebfae4`, [pin](../tests/compatibility/tier-smoke/muse-glimmer-30b-kquant.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-19).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
 
 #### Text path only: Muse-Glimmer-30B surgical
 

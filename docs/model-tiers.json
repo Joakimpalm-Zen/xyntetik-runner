@@ -891,12 +891,12 @@
         "fp32_reference": "infeasible",
         "anchor": "anchor: agreement with another engine, not fidelity. The only member is 30B (120 GB in float32); the bar is measured against the BF16 parent (quant frontier report, 2026-08-20) and greedy against llama.cpp b10353.",
         "context": null,
-        "limitations": "No vision encoder. Metal last validated 2026-08-11; no lab Metal device fits the file.",
+        "limitations": "Text only. Runner omits the vision encoder. Metal ran all 52 layers. Mean absolute logit error was 8.7e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 1.8e-05). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 142/143 positions exactly and 143/143 within 0.5 nats on both sides. Over 2,176 batched predictions, 2,172 matched CPU exactly and 2,176 agreed within 0.5 nats. Beyond the 2,048-token local attention window, 128/128 matched exactly (mean top-20 KLD 1.53e-05). With default sampling, the live Metal server passed 4/6 native atem tool protocol checks (cases A, B and C in buffered and streaming mode). In case C, which asks for prose followed by a call, both modes stopped after the prose. At temperature zero, CPU and Metal returned identical calls without the requested prose. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 417 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "docs/model-evidence.md",
           "tests/compatibility/models.json"
         ],
-        "missing": "A live tool-protocol run on one file; backend rows; pinned output; Metal re-gate hardware."
+        "missing": "Tool task quality and a pinned chat response on CPU."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -923,7 +923,35 @@
           "ran": "runner -m Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/muse-glimmer-30b-kquant.linux-x86_64-cuda.cuda.txt"
         },
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "b65b6983b38adbc4b1fb2c8a8f16b705437b4220",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "bfe1008c84ebfae4a3dad551216d0e9289f7d661eee41a07dfde428ccb50a2be",
+          "ran": "runner -m Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/muse-glimmer-30b-kquant.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "2207ad6b53e9ba5999d9a706edcc4ed3122a4f1d94c20574e5f2ca793b4b65be",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "b65b6983b38adbc4b1fb2c8a8f16b705437b4220",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "lora": {
         "training": {
@@ -934,8 +962,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.5.1",
-        "date": "2026-10-24"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
       },
       "transitions": [
         {
@@ -950,7 +978,12 @@
           "reason": "Policy decision 2026-10-27: Tier 1 follows pull; this is its publisher's file and the repository's downloads are the publisher's. Maintained on report; its records stay as dated evidence.",
           "last_validated_release": "1.5.1"
         }
-      ]
+      ],
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "granite-4.2-8b-q4_k_m",
