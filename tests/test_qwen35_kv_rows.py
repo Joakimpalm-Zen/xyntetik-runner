@@ -262,7 +262,7 @@ def test_metal_fit_and_load_agree_on_explicit_hybrid_splits(runner_bin, fx, fam)
     """The Metal recurrent state stays on one backend. A partial layer request uses CPU."""
     caps = json.loads(subprocess.check_output([runner_bin, "--caps"], timeout=30))
     if (caps.get("gpu") or {}).get("backend") != "metal":
-        pytest.skip("needs a Metal device")
+        pytest.skip("no Metal backend on this machine")
     if fam == "nemotron_h_moe":
         out = fx["d"] / fam
         subprocess.run([sys.executable, ROOT / "scripts/make-test-hybrid.py", out, "--arch", fam, "--latent", "16"],
