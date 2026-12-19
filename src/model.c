@@ -14754,6 +14754,18 @@ static bool lora_site_bw(model_t *m, int l, int slot, const gguf_tensor *w,
     return true;
 }
 
+// A separate engine's backward (nemochonk): one projection site's adjoint over nb rows, lora_site_bw itself (the
+// frozen base's transposed product into dxin, then, with an adapter on (l, slot), dA/dB accumulated and the adapter's
+// share of dxin); and a frozen projection's transposed product alone. Both add into dxin.
+bool model_lora_site_backward(model_t *m, int l, int slot, const gguf_tensor *w, const float *xin, const float *dy,
+                              float *dxin, int n_in, int n_out, int nb) {
+    return lora_site_bw(m, l, slot, w, xin, dy, dxin, n_in, n_out, nb);
+}
+
+bool model_matvec_t_add(model_t *m, const gguf_tensor *w, const float *dy, float *dx, int n_in, int n_out, int nb) {
+    return matvec_t(m, w, dy, dx, n_in, n_out, nb);
+}
+
 // R8.24.1 B6, for the kernel gate: one site's adapter through the host's own
 // code on caller arrays, serially (the pool's chains do not depend on it):
 // lora_apply (y += s B (A x)), then lora_site_bw's adapter half, the four lsb
@@ -14991,10 +15003,20 @@ static const char *qwen4_lora_refusal(const model_t *m) {
 }
 
 static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
-    // Check this engine before inspecting generic router or layer metadata.
+    // Check this engine before inspecting generic router or layer metadata: its own backward
+    // (model_nemochonk_lora_backward) runs on the CPU route, over the hooked trunk projections
     if (m->nemochonk) {
-        if (why) snprintf(why, cap, "LoRA training on nemochonk is not available yet: its engine has no backward");
-        return false;
+        if (model_nemochonk_cuda(m)) {
+            if (why) snprintf(why, cap, "LoRA training on nemochonk runs on the CPU route; this load runs on the "
+                              "device (load with --gpu off)");
+            return false;
+        }
+        if (m->train_gpu) {
+            if (why) snprintf(why, cap, "--train-gpu on nemochonk is not available yet; its CPU training runs "
+                              "without it");
+            return false;
+        }
+        return true;
     }
     if (m->hyper_conn) {
         const char *r = qwen4_lora_refusal(m);
@@ -18993,6 +19015,13 @@ static bool lora_backward(model_t *m, const int32_t *toks, int T,
                           const float *pos_w, const lora_teacher *tch,
                           double *loss_out) {
     if (!lora_backward_admit(m, T)) return false;
+    if (m->nemochonk) {
+        if (tch) {
+            fprintf(stderr, "error: teacher distillation (KD) does not cover nemochonk yet\n");
+            return false;
+        }
+        return model_nemochonk_lora_backward(m, toks, T, pos_w, loss_out);
+    }
     if (m->ink2) {
         if (tch) {
             fprintf(stderr, "error: teacher distillation (KD) does not cover inkling2_loop yet\n");

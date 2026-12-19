@@ -45,6 +45,14 @@ const char *model_nemochonk_route_detail(const model_t *m);
 gguf_tensor *model_nemochonk_slot_base(const model_t *m, int l, int s);
 bool         model_nemochonk_block_moe(const model_t *m, int l);
 uint64_t     model_nemochonk_device_bytes(const model_t *m);
+// LoRA training on the CPU route: one window from position 0, the summed weighted cross-entropy over transitions t
+// -> t+1 (pos_w[t], NULL: all 1) into *loss_out and its gradient added into the adapter's dA/dB (model_lora_gradbuf)
+bool         model_nemochonk_lora_backward(model_t *m, const int32_t *toks, int T, const float *pos_w,
+                                           double *loss_out);
+// test hooks: the training forward's logits for a window from position 0 (T x n_vocab), and forgetting the
+// selections and expert choices RUNNER_TEST_NC_BW_EXACT froze
+bool         model_nemochonk_train_logits(model_t *m, const int32_t *toks, int T, float *logits);
+void         model_nemochonk_bw_unfreeze(model_t *m);
 uint64_t     model_nemochonk_host_bytes(const model_t *m);
 void        model_nemochonk_each_host_range(const model_t *m,
                                             void (*fn)(const void *addr, size_t len, void *ctx),

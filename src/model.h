@@ -1603,6 +1603,11 @@ void   model_rope_inv_freq_fill_pub(float *out, int half, float base, int dim);
 // computes it, in every build), for the gate
 double model_strict_log_d(double x);
 bool   model_lora_save(model_t *m, const char *path);
+// a separate engine's backward (nemochonk): a projection site's adjoint (the frozen base's transposed product into
+// dxin, and with an adapter there dA/dB and its share of dxin), and a frozen projection's transposed product; both add
+bool   model_lora_site_backward(model_t *m, int l, int slot, const gguf_tensor *w, const float *xin, const float *dy,
+                                float *dxin, int n_in, int n_out, int nb);
+bool   model_matvec_t_add(model_t *m, const gguf_tensor *w, const float *dy, float *dx, int n_in, int n_out, int nb);
 // a separate engine's adapter hook (nemochonk): y[nb][ys] += scale * B (A x) on projection (layer, slot)
 void   model_lora_apply_slot(model_t *m, int layer, int slot, float *y, int ys, const float *x, int xs, int n_in,
                              int n_out, int nb);

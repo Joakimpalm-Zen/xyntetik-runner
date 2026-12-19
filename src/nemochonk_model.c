@@ -1111,6 +1111,9 @@ typedef struct {
 
     // Sub-pointers inside d_scratch_arena (sized for max_chunk tokens)
     int             max_chunk;
+    int32_t        *bw_keys[NEMOCHONK_MAX_BLOCKS];   // exact-mode training: each MQA block's frozen selections
+    int32_t        *bw_win[NEMOCHONK_MAX_BLOCKS];    // and each MoE block's frozen expert choices (T rows)
+    int             bw_T;
     uint64_t        dev_bytes;    // the device memory the layout asked for (nemochonk_layout_compute)
     uint64_t        host_bytes;   // the runtime's explicit host allocations, counted
     uint64_t        d_toks;
@@ -3867,6 +3870,7 @@ void model_nemochonk_free(model_t *m) {
     free(rt->cpu_idx_k_fp8);
     free(rt->cpu_idx_k_scale);
     free(rt->cpu_H);
+    for (int bwb = 0; bwb < NEMOCHONK_MAX_BLOCKS; bwb++) { free(rt->bw_keys[bwb]); free(rt->bw_win[bwb]); }
     free(rt->cpu_scratch);
     free(rt->cpu_mtp_k_bf16);
     free(rt->cpu_mtp_v_bf16);
@@ -3930,6 +3934,1081 @@ bool model_nemochonk_last_ok(const model_t *m) {
 bool model_nemochonk_device_failed(const model_t *m) {
     const nc_rt *rt = nc_of(m);
     return rt && rt->dev_err;
+}
+
+// =====================================================================================================================
+// LoRA training on the CPU route (model_nemochonk_lora_backward)
+//
+// One window from position 0. The forward is this engine's CPU forward block by block (nc_bw_block, the same
+// arithmetic as nc_forward_chunk_cpu, held to it bit for bit by the tests), keeping each block's input streams
+// (ckpt[b], 3 x D floats a row) and the final ones. The head then gives the loss: the summed weighted cross-entropy
+// over transitions t -> t+1 (pos_w[t]; NULL weighs each 1), in double as inkling2_loop's. The backward walks the
+// blocks in reverse: each is recomputed from its checkpoint (its output must equal the next checkpoint to the bit, or
+// the step fails), then its adjoint runs from the gradient on its output streams to the one on its input streams,
+// adding each hooked projection's dA/dB on the way (model_lora_site_backward: the dense families' lora_site_bw).
+//
+// Adjoints: the hyper-connection reads (stream mix + RMSNorm) and writes (3x3 mix + write weights); the dense FFN and
+// the shared expert (clamped ReLU^2); the latent MoE (routed norm, latent up/down, the renormalized sigmoid router
+// weights of the selected experts, and the frozen MXFP4 experts with their Q8 inputs straight through); the Gated
+// Delta Product (conv1d + SiLU, the q/k L2 norms, the decay and beta gates, the three Householder steps a token in
+// reverse time, the gated per-head RMSNorm); the Sparse-MQA attention over the indexer's selection held as selected,
+// its FP8 cache straight through. No gradient reaches the indexer (it only selects), the router's selection, the
+// embeddings or any frozen weight.
+//
+// RUNNER_TEST_NC_BW_EXACT=1 (test-only): the forward without its quantizers (the FP8 cache, the experts' Q8 inputs)
+// and with the attention selections and expert choices of the first call kept, so a finite difference sees the
+// smooth function the straight-through adjoint differentiates (tests/test_nemochonk_m3.c).
+// =====================================================================================================================
+static bool nc_bw_exact(void) {
+    const char *e = getenv("RUNNER_TEST_NC_BW_EXACT");
+    return e && !strcmp(e, "1");
+}
+
+// the hyper-connection read, nc_cpu_hc_read's arithmetic, keeping the stream combination u and its 1/rms
+static void nc_bw_hc_read(const float *H, const uint16_t *r_bf16, const uint16_t *n_bf16, float *x_out, float *u_out,
+                          float *inv_out, float eps, int D, int T) {
+    nc_cpu_hc_read(H, r_bf16, n_bf16, x_out, eps, D, T);
+    float r0 = bf16_to_f32(r_bf16[0]), r1 = bf16_to_f32(r_bf16[1]), r2 = bf16_to_f32(r_bf16[2]);
+    for (int t = 0; t < T; t++) {
+        const float *H0 = H + (size_t)t * 3u * (size_t)D, *H1 = H0 + D, *H2 = H1 + D;
+        float *u = u_out + (size_t)t * (size_t)D;
+        double ss = 0.0;
+        for (int d = 0; d < D; d++) {
+            u[d] = ((r0 * H0[d]) + (r1 * H1[d])) + (r2 * H2[d]);
+            ss += (double)u[d] * (double)u[d];
+        }
+        inv_out[t] = 1.0f / sqrtf((float)(ss / (double)D) + eps);
+    }
+}
+
+// y = (x * inv) * w (w BF16, NULL: 1): dx += inv * w * dy - x * inv^3 * sum(w * dy * x) / C
+static void nc_bw_rms_adj(const float *x, float inv, const uint16_t *w_bf16, const float *dy, float *dx, int C) {
+    double dot = 0.0;
+    for (int c = 0; c < C; c++) dot += (double)((w_bf16 ? bf16_to_f32(w_bf16[c]) : 1.0f) * dy[c]) * (double)x[c];
+    const double k = (double)inv * (double)inv * (double)inv * dot / (double)C;
+    for (int c = 0; c < C; c++)
+        dx[c] += (float)((double)inv * (double)(w_bf16 ? bf16_to_f32(w_bf16[c]) : 1.0f) * (double)dy[c] - k * (double)x[c]);
+}
+
+static void nc_bw_hc_read_adj(const float *u, const float *inv, const uint16_t *r_bf16, const uint16_t *n_bf16,
+                              const float *dx, float *dH, int D, int T, float *scratch) {
+    float r0 = bf16_to_f32(r_bf16[0]), r1 = bf16_to_f32(r_bf16[1]), r2 = bf16_to_f32(r_bf16[2]);
+    for (int t = 0; t < T; t++) {
+        memset(scratch, 0, sizeof(float) * (size_t)D);
+        nc_bw_rms_adj(u + (size_t)t * (size_t)D, inv[t], n_bf16, dx + (size_t)t * (size_t)D, scratch, D);
+        float *g0 = dH + (size_t)t * 3u * (size_t)D, *g1 = g0 + D, *g2 = g1 + D;
+        for (int d = 0; d < D; d++) {
+            g0[d] += r0 * scratch[d];
+            g1[d] += r1 * scratch[d];
+            g2[d] += r2 * scratch[d];
+        }
+    }
+}
+
+// H' = M H + w delta (nc_cpu_hc_write): dH (on H') becomes the gradient on H, and ddelta = w . dH'
+static void nc_bw_hc_write_adj(const float *M, const uint16_t *w_bf16, float *dH, float *ddelta, int D, int T) {
+    float w0 = bf16_to_f32(w_bf16[0]), w1 = bf16_to_f32(w_bf16[1]), w2 = bf16_to_f32(w_bf16[2]);
+    for (int t = 0; t < T; t++) {
+        float *g0 = dH + (size_t)t * 3u * (size_t)D, *g1 = g0 + D, *g2 = g1 + D;
+        float *dd = ddelta + (size_t)t * (size_t)D;
+        for (int d = 0; d < D; d++) {
+            float a = g0[d], b = g1[d], c = g2[d];
+            dd[d] = ((w0 * a) + (w1 * b)) + (w2 * c);
+            g0[d] = ((M[0] * a) + (M[3] * b)) + (M[6] * c);
+            g1[d] = ((M[1] * a) + (M[4] * b)) + (M[7] * c);
+            g2[d] = ((M[2] * a) + (M[5] * b)) + (M[8] * c);
+        }
+    }
+}
+
+static inline float nc_bw_relu2c_d(float x) {   // d/dx of nc_clamped_relu2_scalar: 32 tanh(x/16) (1 - tanh^2)
+    if (!(x > 0.0f)) return 0.0f;
+    float t = p_tanhf(x * 0.0625f);
+    return 32.0f * t * (1.0f - t * t);
+}
+static inline float nc_bw_silu_d(float x) {
+    float s = nc_sigmoid_val(x);
+    return s * (1.0f + x * (1.0f - s));
+}
+
+// a frozen MXFP4 slice as a tensor matvec_t can read ([n_out rows][n_in columns])
+static gguf_tensor nc_bw_view(const uint8_t *data, int n_in, int n_out) {
+    gguf_tensor t;
+    memset(&t, 0, sizeof t);
+    t.type = T_MXFP4;
+    t.n_dims = 2;
+    t.ne[0] = (uint64_t)n_in;
+    t.ne[1] = (uint64_t)n_out;
+    t.ne[2] = 1;
+    t.ne[3] = 1;
+    t.nbytes = (uint64_t)n_out * ggml_row_size(T_MXFP4, n_in);
+    t.data = (void *)data;
+    t.scale = 1.0f;
+    return t;
+}
+
+// y = W x on an MXFP4 slice in float (no activation quantization): the exact-mode experts
+static void nc_bw_mxfp4_mv_f32(const uint8_t *W, const float *x, float *y, int n_in, int n_out, float *row) {
+    size_t rb = ggml_row_size(T_MXFP4, n_in);
+    for (int o = 0; o < n_out; o++) {
+        dequant_row(T_MXFP4, W + (size_t)o * rb, row, n_in);
+        double a = 0.0;
+        for (int i = 0; i < n_in; i++) a += (double)row[i] * (double)x[i];
+        y[o] = (float)a;
+    }
+}
+
+#define NC_BW_TRY(x) do { if (!(x)) { ok = false; goto done; } } while (0)
+// Count the buffers actually requested, including the mixer and the FFN
+// that coexist during recomputation. Count early releases conservatively.
+static void *nc_bw_calloc(size_t count, size_t width, size_t *requested) {
+    if (!count) count = 1;
+    if (count > (SIZE_MAX - *requested) / width) return NULL;
+    *requested += count * width;
+    return calloc(count, width);
+}
+
+#define NC_BW_ALLOC(p, n) do { \
+    (p) = nc_bw_calloc((size_t)(n), sizeof *(p), &requested); \
+    NC_BW_TRY(p); \
+} while (0)
+
+// One trunk block from its input streams H (T rows of 3 x D, overwritten with its output streams): the forward of
+// nc_forward_chunk_cpu at position 0 for these T rows; then, when dH is given (the gradient on the block's output
+// streams), its adjoint, leaving in dH the gradient on the block's input streams and adding each hooked projection's
+// dA/dB. Exact mode: no FP8 cache, no Q8 expert inputs, and the selections and expert choices frozen at their first
+// call (rt->bw_keys / rt->bw_win).
+static bool nc_bw_block(nc_rt *rt, model_t *m, int b, int T, float *H, float *dH, size_t *largest) {
+    size_t requested = 0;
+    const nemochonk_shape *sh = &rt->s;
+    const nc_block *blk = &rt->blks[b];
+    const int D = sh->n_embd;
+    const bool exact = nc_bw_exact();
+    // Invalidate every block before changing the length shared by their cached selections.
+    if (exact && rt->bw_T != T) {
+        model_nemochonk_bw_unfreeze(m);
+        rt->bw_T = T;
+    }
+    const float eps = sh->rms_eps;
+    bool ok = true;
+    const size_t TD = (size_t)T * (size_t)D;
+
+    // the block's buffers (all NULL first, so every exit frees)
+    float *d_o = NULL, *dy = NULL, *d_at = NULL, *dkh = NULL, *dvh = NULL;
+    float *H_in = NULL, *x_a = NULL, *u_a = NULL, *inv_a = NULL, *delta = NULL, *dd = NULL, *dx = NULL, *scr = NULL;
+    float *short_b = NULL, *u_s = NULL, *inv_s = NULL, *H_mid = NULL;
+    float *x_f = NULL, *u_f = NULL, *inv_f = NULL, *ffp = NULL, *ffa = NULL, *dffa = NULL, *dffp = NULL;
+    // GDP
+    float *q_b = NULL, *k_b = NULL, *v_b = NULL, *g_b = NULL, *al_b = NULL, *be_b = NULL, *acc = NULL, *cvo = NULL;
+    float *qn = NULL, *kn = NULL, *vn = NULL, *dec = NULL, *bet = NULL, *qsc = NULL, *ksc = NULL;
+    float *S_all = NULL, *yq = NULL, *oz = NULL, *oinv = NULL, *o_b = NULL;
+    float *dq_b = NULL, *dk_b = NULL, *dv_b = NULL, *dg_b = NULL, *dal_b = NULL, *dbe_b = NULL;
+    float *dqn = NULL, *dkn = NULL, *dvn = NULL, *ddec = NULL, *dbet = NULL, *dcvo = NULL, *dacc = NULL;
+    float *dS = NULL, *Su = NULL, *ers = NULL, *prj = NULL;
+    // MQA
+    float *kh = NULL, *vh = NULL, *ik_raw = NULL, *ik_ln = NULL, *pr = NULL, *at_o = NULL, *scores = NULL;
+    uint8_t *ikc8 = NULL;
+    float *ikcs = NULL;
+    int32_t *skeys = NULL;
+    // MoE
+    float *gl = NULL, *zl = NULL, *zc = NULL, *zinv = NULL, *zn = NULL, *eo = NULL, *hp = NULL, *wts = NULL, *rws = NULL;
+    float *d2 = NULL, *dzn = NULL, *dzc = NULL, *dzl = NULL, *dgl = NULL, *dshort = NULL, *row = NULL, *tmpv = NULL;
+    int32_t *win = NULL;
+    nc_q8_block *zq = NULL, *hq = NULL;
+
+    const int H_g = sh->gdp_qk_heads, K_g = sh->gdp_qk_dim, V_g = sh->gdp_v_dim;
+    const int qdim_g = H_g * K_g, kdim_g = 3 * qdim_g, vdim_g = 3 * H_g * V_g, cdim_g = qdim_g + kdim_g + vdim_g;
+    const int gdim = H_g * V_g;
+    const int nh = sh->n_head, hd = sh->head_dim, ih = sh->idx_heads, id = sh->idx_dim, itop = sh->idx_topk;
+    const int gw = hd < 128 ? hd : 128;
+    const int E = sh->n_expert, K_u = sh->n_expert_used, lat = sh->moe_latent, n_ff_e = sh->n_ff_exp;
+    const int n_ff = sh->n_ff_dense;
+
+    NC_BW_ALLOC(H_in, 3u * TD);
+    memcpy(H_in, H, sizeof(float) * 3u * TD);
+    NC_BW_ALLOC(x_a, TD); NC_BW_ALLOC(u_a, TD); NC_BW_ALLOC(inv_a, T);
+    NC_BW_ALLOC(delta, TD); NC_BW_ALLOC(scr, D);
+    if (blk->ffn == 'E') {
+        NC_BW_ALLOC(short_b, TD); NC_BW_ALLOC(u_s, TD); NC_BW_ALLOC(inv_s, T);
+        nc_bw_hc_read(H, (const uint16_t *)blk->hc_moe_read.t->data, (const uint16_t *)blk->ffn_pre_exp_norm.t->data,
+                      short_b, u_s, inv_s, eps, D, T);
+    }
+    nc_bw_hc_read(H, (const uint16_t *)blk->hc_attn_read.t->data, (const uint16_t *)blk->attn_norm.t->data, x_a, u_a,
+                  inv_a, eps, D, T);
+
+    // ---------------------------------------------------------------- mixer forward
+    if (blk->mixer == 'M') {
+        NC_BW_ALLOC(q_b, (size_t)T * qdim_g); NC_BW_ALLOC(k_b, (size_t)T * kdim_g); NC_BW_ALLOC(v_b, (size_t)T * vdim_g);
+        NC_BW_ALLOC(g_b, (size_t)T * gdim); NC_BW_ALLOC(al_b, (size_t)T * H_g); NC_BW_ALLOC(be_b, (size_t)T * 3 * H_g);
+        nc_cpu_matvec(m->tp, blk->attn_q.t,    x_a, q_b,  D, qdim_g,  T);
+        nc_cpu_matvec(m->tp, blk->attn_k.t,    x_a, k_b,  D, kdim_g,  T);
+        nc_cpu_matvec(m->tp, blk->attn_v.t,    x_a, v_b,  D, vdim_g,  T);
+        nc_cpu_matvec(m->tp, blk->attn_gate.t, x_a, g_b,  D, gdim,    T);
+        nc_cpu_matvec(m->tp, blk->ssm_alpha.t, x_a, al_b, D, H_g,     T);
+        nc_cpu_matvec(m->tp, blk->ssm_beta.t,  x_a, be_b, D, 3 * H_g, T);
+        NC_LORA(b, LW_Q,     q_b,  qdim_g,  x_a, D, T);
+        NC_LORA(b, LW_K,     k_b,  kdim_g,  x_a, D, T);
+        NC_LORA(b, LW_V,     v_b,  vdim_g,  x_a, D, T);
+        NC_LORA(b, LW_ZGATE, g_b,  gdim,    x_a, D, T);
+        NC_LORA(b, LW_ALPHA, al_b, H_g,     x_a, D, T);
+        NC_LORA(b, LW_BETA,  be_b, 3 * H_g, x_a, D, T);
+
+        NC_BW_ALLOC(acc, (size_t)T * cdim_g); NC_BW_ALLOC(cvo, (size_t)T * cdim_g);
+        const uint16_t *cw = (const uint16_t *)blk->ssm_conv1d.t->data;
+        for (int c = 0; c < cdim_g; c++) {   // the causal depthwise conv from a zero history (position 0)
+            float w0 = bf16_to_f32(cw[c * 4 + 0]), w1 = bf16_to_f32(cw[c * 4 + 1]);
+            float w2 = bf16_to_f32(cw[c * 4 + 2]), w3 = bf16_to_f32(cw[c * 4 + 3]);
+            float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
+            for (int t = 0; t < T; t++) {
+                float zt = (c < qdim_g) ? q_b[(size_t)t * qdim_g + c]
+                         : (c < qdim_g + kdim_g) ? k_b[(size_t)t * kdim_g + (c - qdim_g)]
+                         : v_b[(size_t)t * vdim_g + (c - qdim_g - kdim_g)];
+                float a = ((w0 * h0) + (w1 * h1)) + ((w2 * h2) + (w3 * zt));
+                acc[(size_t)t * cdim_g + c] = a;
+                cvo[(size_t)t * cdim_g + c] = nc_silu_val(a);
+                h0 = h1; h1 = h2; h2 = zt;
+            }
+        }
+        NC_BW_ALLOC(qn, (size_t)T * qdim_g); NC_BW_ALLOC(kn, (size_t)T * kdim_g); NC_BW_ALLOC(vn, (size_t)T * vdim_g);
+        NC_BW_ALLOC(dec, (size_t)T * H_g); NC_BW_ALLOC(bet, (size_t)T * 3 * H_g);
+        NC_BW_ALLOC(qsc, (size_t)T * H_g); NC_BW_ALLOC(ksc, (size_t)T * 3 * H_g);
+        const float *sa = (const float *)blk->ssm_a.t->data;
+        const uint16_t *sdt = (const uint16_t *)blk->ssm_dt.t->data;
+        for (int t = 0; t < T; t++) {
+            const float *cr = cvo + (size_t)t * (size_t)cdim_g;
+            for (int h = 0; h < H_g; h++) {
+                const float *qs = cr + h * K_g;
+                float *qd = qn + ((size_t)t * (size_t)H_g + (size_t)h) * (size_t)K_g;
+                double qss = 0.0;
+                for (int p = 0; p < K_g; p++) qss += (double)qs[p] * (double)qs[p];
+                float qsc_v = 1.0f / (sqrtf((float)qss + 1e-6f) * sqrtf((float)K_g));
+                qsc[t * H_g + h] = qsc_v;
+                for (int p = 0; p < K_g; p++) qd[p] = qs[p] * qsc_v;
+                for (int u = 0; u < 3; u++) {
+                    const float *ks = cr + qdim_g + (u * H_g + h) * K_g;
+                    float *kd = kn + (((size_t)t * 3u + (size_t)u) * (size_t)H_g + (size_t)h) * (size_t)K_g;
+                    double kss = 0.0;
+                    for (int p = 0; p < K_g; p++) kss += (double)ks[p] * (double)ks[p];
+                    float ksc_v = 1.0f / sqrtf((float)kss + 1e-6f);
+                    ksc[(t * 3 + u) * H_g + h] = ksc_v;
+                    for (int p = 0; p < K_g; p++) kd[p] = ks[p] * ksc_v;
+                    const float *vs = cr + qdim_g + kdim_g + (u * H_g + h) * V_g;
+                    float *vd = vn + (((size_t)t * 3u + (size_t)u) * (size_t)H_g + (size_t)h) * (size_t)V_g;
+                    memcpy(vd, vs, sizeof(float) * (size_t)V_g);
+                    bet[(t * 3 + u) * H_g + h] = nc_sigmoid_val(be_b[t * 3 * H_g + u * H_g + h]);
+                }
+                float g_val = sa[h] * nc_softplus_val(al_b[t * H_g + h] + bf16_to_f32(sdt[h]));
+                dec[t * H_g + h] = p_expf(g_val);
+            }
+        }
+        // the recurrence a token at a time (nc_gdp_step_ref_cpu's arithmetic), keeping each token's state, S q, the
+        // gated output before its RMSNorm and that norm's 1/rms
+        const size_t SL = (size_t)V_g * (size_t)K_g;
+        NC_BW_ALLOC(S_all, (size_t)T * (size_t)H_g * SL);
+        NC_BW_ALLOC(yq, (size_t)T * gdim); NC_BW_ALLOC(oz, (size_t)T * gdim); NC_BW_ALLOC(oinv, (size_t)T * H_g);
+        NC_BW_ALLOC(o_b, (size_t)T * gdim);
+        {
+            float *S = NULL;
+            NC_BW_ALLOC(S, (size_t)H_g * SL);
+            const uint16_t *nw_all = (const uint16_t *)blk->ssm_norm.t->data;
+            const int ck = K_g >> 5;
+            for (int t = 0; t < T; t++) {
+                for (int h = 0; h < H_g; h++) {
+                    float *Sh = S + (size_t)h * SL;
+                    const float dv = dec[t * H_g + h];
+                    for (size_t i = 0; i < SL; i++) Sh[i] = Sh[i] * dv;
+                    for (int u = 0; u < 3; u++) {
+                        const float *ku = kn + (((size_t)t * 3u + (size_t)u) * (size_t)H_g + (size_t)h) * (size_t)K_g;
+                        const float *vu = vn + (((size_t)t * 3u + (size_t)u) * (size_t)H_g + (size_t)h) * (size_t)V_g;
+                        const float bv = bet[(t * 3 + u) * H_g + h];
+                        for (int uv = 0; uv < V_g; uv++) {
+                            float *srow = Sh + (size_t)uv * (size_t)K_g;
+                            float lane_sum[32];
+                            for (int l = 0; l < 32; l++) {
+                                float ps = 0.0f;
+                                for (int c = 0; c < ck; c++) ps = ps + (srow[c * 32 + l] * ku[c * 32 + l]);
+                                lane_sum[l] = ps;
+                            }
+                            for (int off = 16; off > 0; off >>= 1)
+                                for (int l = 0; l < off; l++) lane_sum[l] = lane_sum[l] + lane_sum[l + off];
+                            float err = (vu[uv] - lane_sum[0]) * bv;
+                            for (int col = 0; col < K_g; col++) srow[col] = srow[col] + (err * ku[col]);
+                        }
+                    }
+                    const float *qh = qn + ((size_t)t * (size_t)H_g + (size_t)h) * (size_t)K_g;
+                    const float *gh = g_b + ((size_t)t * (size_t)H_g + (size_t)h) * (size_t)V_g;
+                    float *ozh = oz + ((size_t)t * (size_t)H_g + (size_t)h) * (size_t)V_g;
+                    float *yh = yq + ((size_t)t * (size_t)H_g + (size_t)h) * (size_t)V_g;
+                    double ss = 0.0;
+                    for (int uv = 0; uv < V_g; uv++) {
+                        const float *srow = Sh + (size_t)uv * (size_t)K_g;
+                        float lane_sum[32];
+                        for (int l = 0; l < 32; l++) {
+                            float ps = 0.0f;
+                            for (int c = 0; c < ck; c++) ps = ps + (srow[c * 32 + l] * qh[c * 32 + l]);
+                            lane_sum[l] = ps;
+                        }
+                        for (int off = 16; off > 0; off >>= 1)
+                            for (int l = 0; l < off; l++) lane_sum[l] = lane_sum[l] + lane_sum[l + off];
+                        yh[uv] = lane_sum[0];
+                        float val = lane_sum[0] * nc_silu_val(gh[uv]);
+                        ozh[uv] = val;
+                        ss += (double)val * (double)val;
+                    }
+                    float inv_rms = 1.0f / sqrtf((float)(ss / (double)V_g) + eps);
+                    oinv[t * H_g + h] = inv_rms;
+                    float *odst = o_b + ((size_t)t * (size_t)H_g + (size_t)h) * (size_t)V_g;
+                    const uint16_t *nw = nw_all + h * V_g;
+                    for (int uv = 0; uv < V_g; uv++) odst[uv] = (ozh[uv] * inv_rms) * bf16_to_f32(nw[uv]);
+                    memcpy(S_all + ((size_t)t * (size_t)H_g + (size_t)h) * SL, Sh, sizeof(float) * SL);
+                }
+            }
+            free(S);
+        }
+        nc_cpu_matvec(m->tp, blk->attn_output.t, o_b, delta, gdim, D, T);
+        NC_LORA(b, LW_O, delta, D, o_b, gdim, T);
+    } else {
+        // Sparse-MQA: q/k/v, the indexer key, the window's FP8 caches, the indexer's selection, the attention
+        NC_BW_ALLOC(q_b, (size_t)T * nh * hd); NC_BW_ALLOC(k_b, (size_t)T * hd); NC_BW_ALLOC(v_b, (size_t)T * hd);
+        NC_BW_ALLOC(ik_raw, (size_t)T * id); NC_BW_ALLOC(ik_ln, (size_t)T * id);
+        nc_cpu_matvec(m->tp, blk->attn_q.t, x_a, q_b, D, nh * hd, T);
+        nc_cpu_matvec(m->tp, blk->attn_k.t, x_a, k_b, D, hd,      T);
+        nc_cpu_matvec(m->tp, blk->attn_v.t, x_a, v_b, D, hd,      T);
+        NC_LORA(b, LW_Q, q_b, nh * hd, x_a, D, T);
+        NC_LORA(b, LW_K, k_b, hd,      x_a, D, T);
+        NC_LORA(b, LW_V, v_b, hd,      x_a, D, T);
+        nc_cpu_matvec(m->tp, blk->idx_wk.t, x_a, ik_raw, D, id, T);
+        const uint16_t *kw_b = (const uint16_t *)blk->idx_k_norm_w.t->data;
+        const uint16_t *kb_b = (const uint16_t *)blk->idx_k_norm_b.t->data;
+        for (int t = 0; t < T; t++) {
+            const float *xi = ik_raw + (size_t)t * (size_t)id;
+            float *xo = ik_ln + (size_t)t * (size_t)id;
+            double p1[256] = {0}, tot1 = 0.0;
+            for (int c = 0; c < id; c++) p1[c & 255] += (double)xi[c];
+            for (int i = 0; i < 256; i++) tot1 += p1[i];
+            float mean = (float)(tot1 / (double)id);
+            double p2[256] = {0}, tot2 = 0.0;
+            for (int c = 0; c < id; c++) { double df = (double)(xi[c] - mean); p2[c & 255] += df * df; }
+            for (int i = 0; i < 256; i++) tot2 += p2[i];
+            float inv = 1.0f / sqrtf((float)(tot2 / (double)id) + sh->ln_eps);
+            for (int c = 0; c < id; c++) xo[c] = ((xi[c] - mean) * inv) * bf16_to_f32(kw_b[c]) + bf16_to_f32(kb_b[c]);
+        }
+        // k^ and v^: the cache's dequantized rows (FP8 with two group scales each; the attention reads these), or the
+        // rows themselves in exact mode; the indexer keys FP8 with one scale
+        NC_BW_ALLOC(kh, (size_t)T * hd); NC_BW_ALLOC(vh, (size_t)T * hd);
+        NC_BW_ALLOC(ikc8, (size_t)T * id); NC_BW_ALLOC(ikcs, T);
+        for (int t = 0; t < T; t++) {
+            const float *kt = k_b + (size_t)t * hd, *vt = v_b + (size_t)t * hd, *ikt = ik_ln + (size_t)t * id;
+            float ka0 = 0.0f, ka1 = 0.0f, va0 = 0.0f, va1 = 0.0f, ia = 0.0f;
+            for (int i = 0; i < gw; i++) {
+                if (fabsf(kt[i]) > ka0) ka0 = fabsf(kt[i]);
+                if (fabsf(vt[i]) > va0) va0 = fabsf(vt[i]);
+            }
+            for (int i = gw; i < hd; i++) {
+                if (fabsf(kt[i]) > ka1) ka1 = fabsf(kt[i]);
+                if (fabsf(vt[i]) > va1) va1 = fabsf(vt[i]);
+            }
+            for (int i = 0; i < id; i++) if (fabsf(ikt[i]) > ia) ia = fabsf(ikt[i]);
+            float sc0 = nc_fp8_group_scale_cpu(ka0), sc1 = (hd > gw) ? nc_fp8_group_scale_cpu(ka1) : 0.0f;
+            float sc2 = nc_fp8_group_scale_cpu(va0), sc3 = (hd > gw) ? nc_fp8_group_scale_cpu(va1) : 0.0f;
+            float sci = nc_fp8_group_scale_cpu(ia);
+            float isc0 = sc0 != 0.0f ? (1.0f / sc0) : 0.0f, isc1 = sc1 != 0.0f ? (1.0f / sc1) : 0.0f;
+            float isc2 = sc2 != 0.0f ? (1.0f / sc2) : 0.0f, isc3 = sc3 != 0.0f ? (1.0f / sc3) : 0.0f;
+            float isci = sci != 0.0f ? (1.0f / sci) : 0.0f;
+            for (int d = 0; d < hd; d++) {
+                uint8_t k8 = nc_f32_to_e4m3fn_cpu(kt[d] * (d >= gw ? isc1 : isc0));
+                uint8_t v8 = nc_f32_to_e4m3fn_cpu(vt[d] * (d >= gw ? isc3 : isc2));
+                kh[(size_t)t * hd + d] = exact ? kt[d] : nc_e4m3fn_to_f32_cpu(k8) * (d >= gw ? sc1 : sc0);
+                vh[(size_t)t * hd + d] = exact ? vt[d] : nc_e4m3fn_to_f32_cpu(v8) * (d >= gw ? sc3 : sc2);
+            }
+            ikcs[t] = sci;
+            for (int d = 0; d < id; d++) ikc8[(size_t)t * id + d] = nc_f32_to_e4m3fn_cpu(ikt[d] * isci);
+        }
+        NC_BW_ALLOC(skeys, (size_t)T * (itop > 0 ? itop : 1));
+        NC_BW_ALLOC(scores, T + 1);
+        const bool frozen = exact && rt->bw_keys[b] && rt->bw_T == T;
+        if (frozen) {
+            memcpy(skeys, rt->bw_keys[b], sizeof(int32_t) * (size_t)T * (size_t)itop);
+        } else if (itop < T) {   // positions past the indexer's window select their keys (as the forward does)
+            const int t_sp0 = itop, n_q = T - t_sp0;
+            float *u_ln = NULL, *q_raw = NULL, *w_raw = NULL;
+            u_ln = nc_bw_calloc((size_t)n_q * D, sizeof *u_ln, &requested);
+            q_raw = nc_bw_calloc((size_t)n_q * ih * id, sizeof *q_raw, &requested);
+            w_raw = nc_bw_calloc((size_t)n_q * ih, sizeof *w_raw, &requested);
+            if (!u_ln || !q_raw || !w_raw) { free(u_ln); free(q_raw); free(w_raw); ok = false; goto done; }
+            const uint16_t *qw_b = (const uint16_t *)blk->idx_q_norm_w.t->data;
+            const uint16_t *qb_b = (const uint16_t *)blk->idx_q_norm_b.t->data;
+            for (int qi = 0; qi < n_q; qi++) {
+                const float *xi = x_a + (size_t)(t_sp0 + qi) * (size_t)D;
+                float *xo = u_ln + (size_t)qi * (size_t)D;
+                double p1[256] = {0}, tot1 = 0.0;
+                for (int c = 0; c < D; c++) p1[c & 255] += (double)xi[c];
+                for (int i = 0; i < 256; i++) tot1 += p1[i];
+                float mean = (float)(tot1 / (double)D);
+                double p2[256] = {0}, tot2 = 0.0;
+                for (int c = 0; c < D; c++) { double df = (double)(xi[c] - mean); p2[c & 255] += df * df; }
+                for (int i = 0; i < 256; i++) tot2 += p2[i];
+                float inv = 1.0f / sqrtf((float)(tot2 / (double)D) + sh->ln_eps);
+                for (int c = 0; c < D; c++) xo[c] = ((xi[c] - mean) * inv) * bf16_to_f32(qw_b[c]) + bf16_to_f32(qb_b[c]);
+            }
+            nc_cpu_matvec(m->tp, blk->idx_wq_b.t, u_ln, q_raw, D, ih * id, n_q);
+            nc_cpu_matvec(m->tp, blk->idx_proj.t, x_a + (size_t)t_sp0 * (size_t)D, w_raw, D, ih, n_q);
+            float inv_sqrt = 1.0f / sqrtf((float)(ih * id));
+            for (int qi = 0; qi < n_q; qi++) {
+                int t = t_sp0 + qi, slen = t + 1;
+                float *w_sc = w_raw + (size_t)qi * ih;
+                for (int h = 0; h < ih; h++) {
+                    float *qh = q_raw + ((size_t)qi * (size_t)ih + (size_t)h) * (size_t)id;
+                    float am = 0.0f;
+                    for (int d = 0; d < id; d++) if (fabsf(qh[d]) > am) am = fabsf(qh[d]);
+                    float qs = nc_fp8_group_scale_cpu(am);
+                    float iqs = qs != 0.0f ? (1.0f / qs) : 0.0f;
+                    w_sc[h] = (w_sc[h] * inv_sqrt) * qs;
+                    for (int d = 0; d < id; d++) qh[d] = nc_e4m3fn_to_f32_cpu(nc_f32_to_e4m3fn_cpu(qh[d] * iqs));
+                }
+                for (int s = 0; s < slen; s++) {
+                    float ks = ikcs[s];
+                    if (ks == 0.0f) { scores[s] = 0.0f; continue; }
+                    const uint8_t *kr = ikc8 + (size_t)s * (size_t)id;
+                    float tot = 0.0f;
+                    for (int h = 0; h < ih; h++) {
+                        const float *qh = q_raw + ((size_t)qi * (size_t)ih + (size_t)h) * (size_t)id;
+                        float ls[32];
+                        for (int l = 0; l < 32; l++) {
+                            float ps = 0.0f;
+                            for (int d = l; d < id; d += 32) ps = ps + (qh[d] * nc_e4m3fn_to_f32_cpu(kr[d]));
+                            ls[l] = ps;
+                        }
+                        for (int off = 16; off > 0; off >>= 1)
+                            for (int l = 0; l < off; l++) ls[l] = ls[l] + ls[l + off];
+                        if (ls[0] > 0.0f) tot = tot + (w_sc[h] * ls[0]);
+                    }
+                    scores[s] = tot * ks;
+                }
+                nc_dsa_topk_select_cpu(scores, skeys + (size_t)t * (size_t)itop, slen, itop);
+            }
+            free(u_ln); free(q_raw); free(w_raw);
+        }
+        if (exact && !frozen) {   // keep this call's selections for the next (exact mode's finite differences)
+            free(rt->bw_keys[b]);
+            rt->bw_keys[b] = malloc(sizeof(int32_t) * (size_t)T * (size_t)itop);
+            if (!rt->bw_keys[b]) { ok = false; goto done; }
+            memcpy(rt->bw_keys[b], skeys, sizeof(int32_t) * (size_t)T * (size_t)itop);
+        }
+        // the attention, keeping each head's probabilities (p = e * inv_z, e = exp(score - max))
+        const int nk_max = T < itop ? T : itop;
+        NC_BW_ALLOC(pr, (size_t)T * nh * (nk_max > 0 ? nk_max : 1));
+        NC_BW_ALLOC(at_o, (size_t)T * nh * hd);
+        const float scale = 1.0f / sqrtf((float)hd);
+        for (int t = 0; t < T; t++) {
+            int slen = t + 1;
+            bool is_sp = slen > itop;
+            int n_keys = is_sp ? itop : slen;
+            const int32_t *tk = skeys + (size_t)t * (size_t)itop;
+            for (int h = 0; h < nh; h++) {
+                const float *qh = q_b + ((size_t)t * (size_t)nh + (size_t)h) * (size_t)hd;
+                float gm = -1e38f;
+                for (int i = 0; i < n_keys; i++) {
+                    int tau = is_sp ? tk[i] : i;
+                    const float *kt = kh + (size_t)tau * (size_t)hd;
+                    float lane_s[32];
+                    for (int l = 0; l < 32; l++) {
+                        float ps = 0.0f;
+                        for (int d = l; d < hd; d += 32) ps = ps + (qh[d] * kt[d]);
+                        lane_s[l] = ps;
+                    }
+                    for (int off = 16; off > 0; off >>= 1)
+                        for (int l = 0; l < off; l++) lane_s[l] = lane_s[l] + lane_s[l + off];
+                    float sc = lane_s[0] * scale;
+                    scores[i] = sc;
+                    if (sc > gm) gm = sc;
+                }
+                double zsum = 0.0;
+                for (int i = 0; i < n_keys; i++) {
+                    scores[i] = p_expf(scores[i] - gm);
+                    zsum += (double)scores[i];
+                }
+                float inv_z = 1.0f / (float)zsum;
+                float *ph = pr + ((size_t)t * (size_t)nh + (size_t)h) * (size_t)nk_max;
+                for (int i = 0; i < n_keys; i++) ph[i] = scores[i] * inv_z;
+                float *odst = at_o + ((size_t)t * (size_t)nh + (size_t)h) * (size_t)hd;
+                for (int d = 0; d < hd; d++) {
+                    float a = 0.0f;
+                    for (int i = 0; i < n_keys; i++) {
+                        int tau = is_sp ? tk[i] : i;
+                        a = a + (scores[i] * vh[(size_t)tau * (size_t)hd + (size_t)d]);
+                    }
+                    odst[d] = a * inv_z;
+                }
+            }
+        }
+        nc_cpu_matvec(m->tp, blk->attn_output.t, at_o, delta, nh * hd, D, T);
+        NC_LORA(b, LW_O, delta, D, at_o, nh * hd, T);
+    }
+    nc_cpu_hc_write(H, delta, (const float *)blk->hc_attn_mix.t->data, (const uint16_t *)blk->hc_attn_write.t->data,
+                    D, T);
+    NC_BW_ALLOC(H_mid, 3u * TD);
+    memcpy(H_mid, H, sizeof(float) * 3u * TD);
+    // ---------------------------------------------------------------- FFN forward
+    if (blk->ffn) {
+        NC_BW_ALLOC(x_f, TD); NC_BW_ALLOC(u_f, TD); NC_BW_ALLOC(inv_f, T);
+        nc_bw_hc_read(H, (const uint16_t *)blk->hc_ffn_read.t->data, (const uint16_t *)blk->ffn_norm.t->data, x_f, u_f,
+                      inv_f, eps, D, T);
+    }
+    if (blk->ffn == '-') {
+        NC_BW_ALLOC(ffp, (size_t)T * n_ff); NC_BW_ALLOC(ffa, (size_t)T * n_ff);
+        nc_cpu_matvec(m->tp, blk->ffn_up.t, x_f, ffp, D, n_ff, T);
+        NC_LORA(b, LW_UP, ffp, n_ff, x_f, D, T);
+        for (size_t i = 0; i < (size_t)T * n_ff; i++) ffa[i] = nc_clamped_relu2_scalar(ffp[i]);
+        nc_cpu_matvec(m->tp, blk->ffn_down.t, ffa, delta, n_ff, D, T);
+        NC_LORA(b, LW_DOWN, delta, D, ffa, n_ff, T);
+        nc_cpu_hc_write(H, delta, (const float *)blk->hc_ffn_mix.t->data, (const uint16_t *)blk->hc_ffn_write.t->data,
+                        D, T);
+    } else if (blk->ffn == 'E') {
+        NC_BW_ALLOC(ffp, (size_t)T * n_ff_e); NC_BW_ALLOC(ffa, (size_t)T * n_ff_e);
+        nc_cpu_matvec(m->tp, blk->ffn_up_shexp.t, x_f, ffp, D, n_ff_e, T);
+        NC_LORA(b, LW_UP, ffp, n_ff_e, x_f, D, T);
+        for (size_t i = 0; i < (size_t)T * n_ff_e; i++) ffa[i] = nc_clamped_relu2_scalar(ffp[i]);
+        nc_cpu_matvec(m->tp, blk->ffn_down_shexp.t, ffa, delta, n_ff_e, D, T);
+        NC_LORA(b, LW_DOWN, delta, D, ffa, n_ff_e, T);
+
+        NC_BW_ALLOC(gl, (size_t)T * E); NC_BW_ALLOC(zl, (size_t)T * lat);
+        nc_cpu_matvec(m->tp, blk->ffn_gate_inp.t, short_b, gl, D, E, T);
+        nc_cpu_matvec(m->tp, blk->ffn_latent_down.t, short_b, zl, D, lat, T);
+        NC_BW_ALLOC(zq, (size_t)T * (lat >> 5)); NC_BW_ALLOC(hq, (size_t)(n_ff_e >> 5));
+        nc_quantize_q8_cpu(zl, zq, lat, T);
+        // the selection (the bias-shifted sigmoid scores' top K, frozen in exact mode) and the renormalized weights
+        NC_BW_ALLOC(win, (size_t)T * K_u); NC_BW_ALLOC(wts, (size_t)T * K_u); NC_BW_ALLOC(rws, (size_t)T * K_u);
+        const float *rb = (const float *)blk->exp_probs_b.t->data;
+        const bool wfrozen = exact && rt->bw_win[b] && rt->bw_T == T;
+        for (int t = 0; t < T; t++) {
+            float sc[NEMOCHONK_MAX_EXPERTS], sel[NEMOCHONK_MAX_EXPERTS];
+            for (int e = 0; e < E; e++) {
+                sc[e] = nc_sigmoid_val(gl[t * E + e]);
+                sel[e] = sc[e] + rb[e];
+            }
+            float wsum = 0.0f;
+            for (int k = 0; k < K_u; k++) {
+                int be = -1;
+                if (wfrozen) {
+                    be = rt->bw_win[b][t * K_u + k];
+                } else {
+                    float bv = -1e38f;
+                    for (int e = 0; e < E; e++) if (sel[e] > bv) { bv = sel[e]; be = e; }
+                }
+                if (be < 0 || be >= E) {
+                    fprintf(stderr, "error: nemochonk backward could not select an expert in block %d\n", b);
+                    ok = false;
+                    goto done;
+                }
+                win[t * K_u + k] = be;
+                sel[be] = -1e38f;
+                rws[t * K_u + k] = sc[be];
+                wsum = wsum + rws[t * K_u + k];
+            }
+            float inv_w = wsum > 0.0f ? (sh->routed_scale / wsum) : 0.0f;
+            for (int k = 0; k < K_u; k++) wts[t * K_u + k] = rws[t * K_u + k] * inv_w;
+        }
+        if (exact && !wfrozen) {
+            free(rt->bw_win[b]);
+            rt->bw_win[b] = malloc(sizeof(int32_t) * (size_t)T * (size_t)K_u);
+            if (!rt->bw_win[b]) { ok = false; goto done; }
+            memcpy(rt->bw_win[b], win, sizeof(int32_t) * (size_t)T * (size_t)K_u);
+        }
+        // the experts (the warm workers' arithmetic: W1 on the canonical Q8 input with the activation, its output
+        // requantized, W2): keeping each pick's pre-activation and output
+        NC_BW_ALLOC(hp, (size_t)T * K_u * n_ff_e); NC_BW_ALLOC(eo, (size_t)T * K_u * lat);
+        NC_BW_ALLOC(row, (n_ff_e > lat ? n_ff_e : lat) + 32); NC_BW_ALLOC(tmpv, n_ff_e + 32);
+        const uint16_t *pm = &sh->perm[b * NEMOCHONK_MAX_EXPERTS];
+        for (int t = 0; t < T; t++)
+            for (int k = 0; k < K_u; k++) {
+                const int slot = (int)pm[win[t * K_u + k]];
+                const uint8_t *w1 = nc_host_expert_ptr(rt, b, false, slot), *w2 = nc_host_expert_ptr(rt, b, true, slot);
+                float *hpk = hp + ((size_t)t * K_u + k) * (size_t)n_ff_e;
+                float *eok = eo + ((size_t)t * K_u + k) * (size_t)lat;
+                if (exact) {
+                    nc_bw_mxfp4_mv_f32(w1, zl + (size_t)t * lat, hpk, lat, n_ff_e, row);
+                    for (int i = 0; i < n_ff_e; i++) tmpv[i] = nc_clamped_relu2_scalar(hpk[i]);
+                    nc_bw_mxfp4_mv_f32(w2, tmpv, eok, n_ff_e, lat, row);
+                } else {
+                    const nc_q8_block *zp = zq + (size_t)t * (size_t)(lat >> 5);
+                    float *hp_ptr = hpk, *h_ptr = tmpv;
+                    nc_mxfp4_matmm_q8_simd(w1, &zp, &hp_ptr, 1, lat, n_ff_e, false);
+                    nc_mxfp4_matmm_q8_simd(w1, &zp, &h_ptr, 1, lat, n_ff_e, true);
+                    nc_quantize_q8_cpu(tmpv, hq, n_ff_e, 1);
+                    const nc_q8_block *hqp = hq;
+                    nc_mxfp4_matmm_q8_simd(w2, &hqp, &eok, 1, n_ff_e, lat, false);
+                }
+            }
+        NC_BW_ALLOC(zc, (size_t)T * lat); NC_BW_ALLOC(zinv, T); NC_BW_ALLOC(zn, (size_t)T * lat);
+        for (int t = 0; t < T; t++) {
+            float *z = zc + (size_t)t * (size_t)lat;
+            for (int d = 0; d < lat; d++) {
+                float a = 0.0f;
+                for (int k = 0; k < K_u; k++) a = a + (wts[t * K_u + k] * eo[((size_t)t * K_u + k) * (size_t)lat + (size_t)d]);
+                z[d] = a;
+            }
+        }
+        nc_cpu_rmsnorm(zc, (const uint16_t *)blk->ffn_routed_norm.t->data, zn, eps, lat, T);
+        for (int t = 0; t < T; t++) {   // the routed norm's 1/rms, for its adjoint
+            const float *z = zc + (size_t)t * (size_t)lat;
+            double ss = 0.0;
+            for (int d = 0; d < lat; d++) ss += (double)z[d] * (double)z[d];
+            zinv[t] = 1.0f / sqrtf((float)(ss / (double)lat) + eps);
+        }
+        NC_BW_ALLOC(d2, TD);
+        nc_cpu_matvec(m->tp, blk->ffn_latent_up.t, zn, d2, lat, D, T);
+        for (size_t i = 0; i < TD; i++) delta[i] = delta[i] + d2[i];
+        nc_cpu_hc_write(H, delta, (const float *)blk->hc_ffn_mix.t->data, (const uint16_t *)blk->hc_ffn_write.t->data,
+                        D, T);
+    }
+    if (!dH) goto done;
+
+    // ================================================================ adjoint
+    NC_BW_ALLOC(dd, TD); NC_BW_ALLOC(dx, TD);
+    if (blk->ffn) {
+        nc_bw_hc_write_adj((const float *)blk->hc_ffn_mix.t->data, (const uint16_t *)blk->hc_ffn_write.t->data, dH, dd,
+                           D, T);   // dH: now on H_mid
+        if (blk->ffn == 'E') {
+            // routed: delta2 = latent_up(rmsnorm(sum_k w_k e_k)); e_k = W2 act(W1 z) on z = latent_down(short)
+            NC_BW_ALLOC(dzn, (size_t)T * lat); NC_BW_ALLOC(dzc, (size_t)T * lat); NC_BW_ALLOC(dzl, (size_t)T * lat);
+            NC_BW_ALLOC(dgl, (size_t)T * E); NC_BW_ALLOC(dshort, TD);
+            NC_BW_TRY(model_matvec_t_add(m, blk->ffn_latent_up.t, dd, dzn, lat, D, T));
+            for (int t = 0; t < T; t++)
+                nc_bw_rms_adj(zc + (size_t)t * lat, zinv[t], (const uint16_t *)blk->ffn_routed_norm.t->data,
+                              dzn + (size_t)t * lat, dzc + (size_t)t * lat, lat);
+            float *dek = NULL, *dhk = NULL;
+            dek = nc_bw_calloc((size_t)lat, sizeof *dek, &requested);
+            dhk = nc_bw_calloc((size_t)n_ff_e, sizeof *dhk, &requested);
+            if (!dek || !dhk) { free(dek); free(dhk); ok = false; goto done; }
+            const uint16_t *pm = &sh->perm[b * NEMOCHONK_MAX_EXPERTS];
+            for (int t = 0; t < T && ok; t++) {
+                float dw[NEMOCHONK_MAX_EXPERTS];
+                const float *dz = dzc + (size_t)t * lat;
+                for (int k = 0; k < K_u; k++) {
+                    const float *eok = eo + ((size_t)t * K_u + k) * (size_t)lat;
+                    double a = 0.0;
+                    for (int d = 0; d < lat; d++) a += (double)eok[d] * (double)dz[d];
+                    dw[k] = (float)a;
+                    // the expert: de = w_k dz; dh = act'(h_pre) * W2^T de; dz_lat += W1^T dh (Q8 straight through)
+                    for (int d = 0; d < lat; d++) dek[d] = wts[t * K_u + k] * dz[d];
+                    const int slot = (int)pm[win[t * K_u + k]];
+                    gguf_tensor v1 = nc_bw_view(nc_host_expert_ptr(rt, b, false, slot), lat, n_ff_e);
+                    gguf_tensor v2 = nc_bw_view(nc_host_expert_ptr(rt, b, true, slot), n_ff_e, lat);
+                    memset(dhk, 0, sizeof(float) * (size_t)n_ff_e);
+                    if (!model_matvec_t_add(m, &v2, dek, dhk, n_ff_e, lat, 1)) { ok = false; break; }
+                    const float *hpk = hp + ((size_t)t * K_u + k) * (size_t)n_ff_e;
+                    for (int i = 0; i < n_ff_e; i++) dhk[i] *= nc_bw_relu2c_d(hpk[i]);
+                    if (!model_matvec_t_add(m, &v1, dhk, dzl + (size_t)t * lat, lat, n_ff_e, 1)) { ok = false; break; }
+                }
+                if (!ok) break;
+                // w_k = rs * r_k / S (r = sigmoid of the selected logits, S their sum): dr_j = rs/S (dw_j - sum_k w_k dw_k / rs)
+                float S = 0.0f;
+                for (int k = 0; k < K_u; k++) S = S + rws[t * K_u + k];
+                if (S > 0.0f) {
+                    double wd = 0.0;
+                    for (int k = 0; k < K_u; k++) wd += (double)wts[t * K_u + k] * (double)dw[k];
+                    for (int k = 0; k < K_u; k++) {
+                        double dr = (double)sh->routed_scale / (double)S * (double)dw[k] - wd / (double)S;
+                        float r = rws[t * K_u + k];
+                        dgl[t * E + win[t * K_u + k]] += (float)(dr * (double)r * (1.0 - (double)r));
+                    }
+                }
+            }
+            free(dek); free(dhk);
+            if (!ok) goto done;
+            NC_BW_TRY(model_matvec_t_add(m, blk->ffn_gate_inp.t, dgl, dshort, D, E, T));
+            NC_BW_TRY(model_matvec_t_add(m, blk->ffn_latent_down.t, dzl, dshort, D, lat, T));
+            // the shared expert
+            NC_BW_ALLOC(dffa, (size_t)T * n_ff_e); NC_BW_ALLOC(dffp, (size_t)T * n_ff_e);
+            NC_BW_TRY(model_lora_site_backward(m, b, LW_DOWN, blk->ffn_down_shexp.t, ffa, dd, dffa, n_ff_e, D, T));
+            for (size_t i = 0; i < (size_t)T * n_ff_e; i++) dffp[i] = dffa[i] * nc_bw_relu2c_d(ffp[i]);
+            NC_BW_TRY(model_lora_site_backward(m, b, LW_UP, blk->ffn_up_shexp.t, x_f, dffp, dx, D, n_ff_e, T));
+        } else {
+            NC_BW_ALLOC(dffa, (size_t)T * n_ff); NC_BW_ALLOC(dffp, (size_t)T * n_ff);
+            NC_BW_TRY(model_lora_site_backward(m, b, LW_DOWN, blk->ffn_down.t, ffa, dd, dffa, n_ff, D, T));
+            for (size_t i = 0; i < (size_t)T * n_ff; i++) dffp[i] = dffa[i] * nc_bw_relu2c_d(ffp[i]);
+            NC_BW_TRY(model_lora_site_backward(m, b, LW_UP, blk->ffn_up.t, x_f, dffp, dx, D, n_ff, T));
+        }
+        nc_bw_hc_read_adj(u_f, inv_f, (const uint16_t *)blk->hc_ffn_read.t->data, (const uint16_t *)blk->ffn_norm.t->data,
+                          dx, dH, D, T, scr);
+    }
+
+    // mixer: H_mid = M H_in + w delta
+    nc_bw_hc_write_adj((const float *)blk->hc_attn_mix.t->data, (const uint16_t *)blk->hc_attn_write.t->data, dH, dd,
+                       D, T);   // dH: now on H_in
+    memset(dx, 0, sizeof(float) * TD);
+    if (blk->mixer == 'M') {
+        NC_BW_ALLOC(dqn, (size_t)T * qdim_g); NC_BW_ALLOC(dkn, (size_t)T * kdim_g); NC_BW_ALLOC(dvn, (size_t)T * vdim_g);
+        NC_BW_ALLOC(ddec, (size_t)T * H_g); NC_BW_ALLOC(dbet, (size_t)T * 3 * H_g); NC_BW_ALLOC(dg_b, (size_t)T * gdim);
+        NC_BW_ALLOC(d_o, (size_t)T * gdim);
+        NC_BW_ALLOC(dy, (size_t)T * gdim);
+        if (!model_lora_site_backward(m, b, LW_O, blk->attn_output.t, o_b, dd, d_o, gdim, D, T)) {
+            ok = false; goto done;
+        }
+        // the gated per-head RMSNorm: o = rmsnorm(y * silu(g)) * w
+        {
+            const uint16_t *nw_all = (const uint16_t *)blk->ssm_norm.t->data;
+            for (int t = 0; t < T; t++)
+                for (int h = 0; h < H_g; h++) {
+                    const size_t base = ((size_t)t * H_g + h) * (size_t)V_g;
+                    // The gate gradient can reuse its zeroed slice for the norm adjoint.
+                    float *doz = dg_b + base;
+                    nc_bw_rms_adj(oz + base, oinv[t * H_g + h], nw_all + h * V_g, d_o + base, doz, V_g);
+                    for (int uv = 0; uv < V_g; uv++) {
+                        const float g = g_b[base + uv];
+                        dy[base + uv] = doz[uv] * nc_silu_val(g);
+                        dg_b[base + uv] = doz[uv] * yq[base + uv] * nc_bw_silu_d(g);
+                    }
+                }
+        }
+        free(d_o); d_o = NULL;
+        // the recurrence in reverse time, a head at a time: dS carries the gradient on the state after each token
+        const size_t SL = (size_t)V_g * (size_t)K_g;
+        NC_BW_ALLOC(dS, SL); NC_BW_ALLOC(Su, 3u * SL); NC_BW_ALLOC(ers, 3u * (size_t)V_g); NC_BW_ALLOC(prj, 3u * (size_t)V_g);
+        for (int h = 0; h < H_g; h++) {
+            memset(dS, 0, sizeof(float) * SL);
+            for (int t = T - 1; t >= 0; t--) {
+                const float *St = S_all + ((size_t)t * H_g + h) * SL;
+                const float *Sp = t > 0 ? S_all + ((size_t)(t - 1) * H_g + h) * SL : NULL;
+                const float *qh = qn + ((size_t)t * H_g + h) * (size_t)K_g;
+                const float *dyh = dy + ((size_t)t * H_g + h) * (size_t)V_g;
+                float *dqh = dqn + ((size_t)t * H_g + h) * (size_t)K_g;
+                // y = S_t q
+                for (int uv = 0; uv < V_g; uv++)
+                    for (int col = 0; col < K_g; col++) {
+                        dS[(size_t)uv * K_g + col] += dyh[uv] * qh[col];
+                        dqh[col] += St[(size_t)uv * K_g + col] * dyh[uv];
+                    }
+                // the token again from S_{t-1}: the state before each Householder step, its projection and error
+                const float dv = dec[t * H_g + h];
+                for (size_t i = 0; i < SL; i++) Su[i] = Sp ? Sp[i] * dv : 0.0f;
+                for (int u = 0; u < 3; u++) {
+                    float *Scur = Su + (size_t)u * SL;
+                    const float *ku = kn + (((size_t)t * 3u + u) * H_g + h) * (size_t)K_g;
+                    const float *vu = vn + (((size_t)t * 3u + u) * H_g + h) * (size_t)V_g;
+                    const float bv = bet[(t * 3 + u) * H_g + h];
+                    for (int uv = 0; uv < V_g; uv++) {
+                        double p = 0.0;
+                        for (int col = 0; col < K_g; col++) p += (double)Scur[(size_t)uv * K_g + col] * (double)ku[col];
+                        prj[u * V_g + uv] = (float)p;
+                        ers[u * V_g + uv] = (vu[uv] - (float)p) * bv;
+                    }
+                    if (u < 2) {
+                        float *Snext = Su + (size_t)(u + 1) * SL;
+                        for (int uv = 0; uv < V_g; uv++)
+                            for (int col = 0; col < K_g; col++)
+                                Snext[(size_t)uv * K_g + col] = Scur[(size_t)uv * K_g + col] + ers[u * V_g + uv] * ku[col];
+                    }
+                }
+                for (int u = 2; u >= 0; u--) {
+                    const float *Scur = Su + (size_t)u * SL;
+                    const float *ku = kn + (((size_t)t * 3u + u) * H_g + h) * (size_t)K_g;
+                    const float *vu = vn + (((size_t)t * 3u + u) * H_g + h) * (size_t)V_g;
+                    float *dku = dkn + (((size_t)t * 3u + u) * H_g + h) * (size_t)K_g;
+                    float *dvu = dvn + (((size_t)t * 3u + u) * H_g + h) * (size_t)V_g;
+                    const float bv = bet[(t * 3 + u) * H_g + h];
+                    double dbv = 0.0;
+                    for (int uv = 0; uv < V_g; uv++) {
+                        float *dSr = dS + (size_t)uv * K_g;
+                        const float *Sr = Scur + (size_t)uv * K_g;
+                        double de = 0.0;
+                        for (int col = 0; col < K_g; col++) de += (double)dSr[col] * (double)ku[col];
+                        const float e = ers[u * V_g + uv];
+                        for (int col = 0; col < K_g; col++) dku[col] += dSr[col] * e;   // from err (x) k
+                        dvu[uv] += bv * (float)de;
+                        dbv += de * (double)(vu[uv] - prj[u * V_g + uv]);
+                        const float dp = -bv * (float)de;                               // from err = beta (v - S k)
+                        for (int col = 0; col < K_g; col++) {
+                            dku[col] += dp * Sr[col];
+                            dSr[col] += dp * ku[col];
+                        }
+                    }
+                    dbet[(t * 3 + u) * H_g + h] += (float)dbv;
+                }
+                // S_0' = dec S_{t-1}
+                double dd_ = 0.0;
+                if (Sp) for (size_t i = 0; i < SL; i++) dd_ += (double)dS[i] * (double)Sp[i];
+                ddec[t * H_g + h] += (float)dd_;
+                for (size_t i = 0; i < SL; i++) dS[i] *= dv;
+            }
+        }
+        free(dy); dy = NULL;
+        // gates and norms back to the conv outputs, then the conv to the projections
+        NC_BW_ALLOC(dal_b, (size_t)T * H_g); NC_BW_ALLOC(dbe_b, (size_t)T * 3 * H_g); NC_BW_ALLOC(dcvo, (size_t)T * cdim_g);
+        const float *sa = (const float *)blk->ssm_a.t->data;
+        const uint16_t *sdt = (const uint16_t *)blk->ssm_dt.t->data;
+        for (int t = 0; t < T; t++) {
+            float *dcr = dcvo + (size_t)t * cdim_g;
+            const float *cr = cvo + (size_t)t * cdim_g;
+            for (int h = 0; h < H_g; h++) {
+                // dec = exp(A softplus(alpha + dt)): d alpha = d dec * dec * A * sigmoid(alpha + dt)
+                const float a_in = al_b[t * H_g + h] + bf16_to_f32(sdt[h]);
+                const float sp_d = a_in > 20.0f ? 1.0f : nc_sigmoid_val(a_in);
+                dal_b[t * H_g + h] = ddec[t * H_g + h] * dec[t * H_g + h] * sa[h] * sp_d;
+                // q = qs * qsc with qsc = 1 / (|qs|_eps sqrt(K)): dqs = qsc (dq - qs (qs . dq) / (|qs|^2 + 1e-6))
+                const float *qs = cr + h * K_g, *dq = dqn + ((size_t)t * H_g + h) * (size_t)K_g;
+                double qss = 0.0, qd = 0.0;
+                for (int p = 0; p < K_g; p++) { qss += (double)qs[p] * qs[p]; qd += (double)qs[p] * dq[p]; }
+                const double rq = (double)((float)qss + 1e-6f);
+                for (int p = 0; p < K_g; p++)
+                    dcr[h * K_g + p] += (float)((double)qsc[t * H_g + h] * ((double)dq[p] - (double)qs[p] * qd / rq));
+                for (int u = 0; u < 3; u++) {
+                    const int bi = (t * 3 + u) * H_g + h;
+                    const float bv = bet[bi];
+                    dbe_b[t * 3 * H_g + u * H_g + h] = dbet[bi] * bv * (1.0f - bv);
+                    const float *ks = cr + qdim_g + (u * H_g + h) * K_g;
+                    const float *dk = dkn + ((size_t)bi) * (size_t)K_g;
+                    double kss = 0.0, kd = 0.0;
+                    for (int p = 0; p < K_g; p++) { kss += (double)ks[p] * ks[p]; kd += (double)ks[p] * dk[p]; }
+                    const double rk = (double)((float)kss + 1e-6f);
+                    for (int p = 0; p < K_g; p++)
+                        dcr[qdim_g + (u * H_g + h) * K_g + p] +=
+                            (float)((double)ksc[bi] * ((double)dk[p] - (double)ks[p] * kd / rk));
+                    const float *dvv = dvn + ((size_t)bi) * (size_t)V_g;
+                    for (int p = 0; p < V_g; p++) dcr[qdim_g + kdim_g + (u * H_g + h) * V_g + p] += dvv[p];
+                }
+            }
+        }
+        NC_BW_ALLOC(dacc, (size_t)T * cdim_g);
+        for (size_t i = 0; i < (size_t)T * cdim_g; i++) dacc[i] = dcvo[i] * nc_bw_silu_d(acc[i]);
+        NC_BW_ALLOC(dq_b, (size_t)T * qdim_g); NC_BW_ALLOC(dk_b, (size_t)T * kdim_g); NC_BW_ALLOC(dv_b, (size_t)T * vdim_g);
+        const uint16_t *cw = (const uint16_t *)blk->ssm_conv1d.t->data;
+        for (int c = 0; c < cdim_g; c++) {   // acc_t = w0 z_{t-3} + w1 z_{t-2} + w2 z_{t-1} + w3 z_t
+            float w[4];
+            for (int j = 0; j < 4; j++) w[j] = bf16_to_f32(cw[c * 4 + j]);
+            for (int t = 0; t < T; t++) {
+                float g = 0.0f;
+                for (int j = 0; j < 4; j++) {
+                    const int ta = t + (3 - j);
+                    if (ta < T) g += w[j] * dacc[(size_t)ta * cdim_g + c];
+                }
+                if (c < qdim_g) dq_b[(size_t)t * qdim_g + c] = g;
+                else if (c < qdim_g + kdim_g) dk_b[(size_t)t * kdim_g + (c - qdim_g)] = g;
+                else dv_b[(size_t)t * vdim_g + (c - qdim_g - kdim_g)] = g;
+            }
+        }
+        NC_BW_TRY(model_lora_site_backward(m, b, LW_Q, blk->attn_q.t, x_a, dq_b, dx, D, qdim_g, T));
+        NC_BW_TRY(model_lora_site_backward(m, b, LW_K, blk->attn_k.t, x_a, dk_b, dx, D, kdim_g, T));
+        NC_BW_TRY(model_lora_site_backward(m, b, LW_V, blk->attn_v.t, x_a, dv_b, dx, D, vdim_g, T));
+        NC_BW_TRY(model_lora_site_backward(m, b, LW_ZGATE, blk->attn_gate.t, x_a, dg_b, dx, D, gdim, T));
+        NC_BW_TRY(model_lora_site_backward(m, b, LW_ALPHA, blk->ssm_alpha.t, x_a, dal_b, dx, D, H_g, T));
+        NC_BW_TRY(model_lora_site_backward(m, b, LW_BETA, blk->ssm_beta.t, x_a, dbe_b, dx, D, 3 * H_g, T));
+    } else {
+        NC_BW_ALLOC(d_at, (size_t)T * nh * hd);
+        NC_BW_ALLOC(dkh, (size_t)T * hd);
+        NC_BW_ALLOC(dvh, (size_t)T * hd);
+        NC_BW_ALLOC(dq_b, (size_t)T * nh * hd);
+        if (!model_lora_site_backward(m, b, LW_O, blk->attn_output.t, at_o, dd, d_at, nh * hd, D, T)) {
+            ok = false; goto done;
+        }
+        const int nk_max = T < itop ? T : itop;
+        const float scale = 1.0f / sqrtf((float)hd);
+        for (int t = 0; t < T; t++) {
+            int slen = t + 1;
+            bool is_sp = slen > itop;
+            int n_keys = is_sp ? itop : slen;
+            const int32_t *tk = skeys + (size_t)t * (size_t)itop;
+            for (int h = 0; h < nh; h++) {
+                const float *ph = pr + ((size_t)t * nh + h) * (size_t)nk_max;
+                const float *dah = d_at + ((size_t)t * nh + h) * (size_t)hd;
+                const float *qh = q_b + ((size_t)t * nh + h) * (size_t)hd;
+                float *dqh = dq_b + ((size_t)t * nh + h) * (size_t)hd;
+                // o = sum_i p_i v_i: dv_i += p_i do; dp_i = do . v_i; ds_i = p_i (dp_i - sum_j p_j dp_j)
+                double pdp = 0.0;
+                for (int i = 0; i < n_keys; i++) {
+                    int tau = is_sp ? tk[i] : i;
+                    const float *vt = vh + (size_t)tau * hd;
+                    double dp = 0.0;
+                    for (int d = 0; d < hd; d++) dp += (double)dah[d] * (double)vt[d];
+                    scores[i] = (float)dp;
+                    pdp += (double)ph[i] * dp;
+                    float *dvt = dvh + (size_t)tau * hd;
+                    for (int d = 0; d < hd; d++) dvt[d] += ph[i] * dah[d];
+                }
+                for (int i = 0; i < n_keys; i++) {
+                    int tau = is_sp ? tk[i] : i;
+                    const float ds = (float)((double)ph[i] * ((double)scores[i] - pdp)) * scale;
+                    const float *kt = kh + (size_t)tau * hd;
+                    float *dkt = dkh + (size_t)tau * hd;
+                    for (int d = 0; d < hd; d++) {
+                        dqh[d] += ds * kt[d];
+                        dkt[d] += ds * qh[d];
+                    }
+                }
+            }
+        }
+        free(d_at); d_at = NULL;
+        // the cache's FP8 rounding straight through: dk^ and dv^ are the projections' gradients
+        bool sok = model_lora_site_backward(m, b, LW_Q, blk->attn_q.t, x_a, dq_b, dx, D, nh * hd, T) &&
+                   model_lora_site_backward(m, b, LW_K, blk->attn_k.t, x_a, dkh, dx, D, hd, T) &&
+                   model_lora_site_backward(m, b, LW_V, blk->attn_v.t, x_a, dvh, dx, D, hd, T);
+        if (!sok) { ok = false; goto done; }
+    }
+    nc_bw_hc_read_adj(u_a, inv_a, (const uint16_t *)blk->hc_attn_read.t->data, (const uint16_t *)blk->attn_norm.t->data,
+                      dx, dH, D, T, scr);
+    if (blk->ffn == 'E')   // the routed path reads the block's input streams (the shortcut)
+        nc_bw_hc_read_adj(u_s, inv_s, (const uint16_t *)blk->hc_moe_read.t->data,
+                          (const uint16_t *)blk->ffn_pre_exp_norm.t->data, dshort, dH, D, T, scr);
+
+done:
+    if (largest && requested > *largest) *largest = requested;
+    free(d_o); free(dy); free(d_at); free(dkh); free(dvh);
+    free(H_in); free(x_a); free(u_a); free(inv_a); free(delta); free(dd); free(dx); free(scr);
+    free(short_b); free(u_s); free(inv_s); free(H_mid); free(x_f); free(u_f); free(inv_f);
+    free(ffp); free(ffa); free(dffa); free(dffp);
+    free(q_b); free(k_b); free(v_b); free(g_b); free(al_b); free(be_b); free(acc); free(cvo);
+    free(qn); free(kn); free(vn); free(dec); free(bet); free(qsc); free(ksc);
+    free(S_all); free(yq); free(oz); free(oinv); free(o_b);
+    free(dq_b); free(dk_b); free(dv_b); free(dg_b); free(dal_b); free(dbe_b);
+    free(dqn); free(dkn); free(dvn); free(ddec); free(dbet); free(dcvo); free(dacc);
+    free(dS); free(Su); free(ers); free(prj);
+    free(kh); free(vh); free(ik_raw); free(ik_ln); free(pr); free(at_o); free(scores);
+    free(ikc8); free(ikcs); free(skeys);
+    free(gl); free(zl); free(zc); free(zinv); free(zn); free(eo); free(hp); free(wts); free(rws);
+    free(d2); free(dzn); free(dzc); free(dzl); free(dgl); free(dshort); free(row); free(tmpv);
+    free(win); free(zq); free(hq);
+    return ok;
+}
+bool model_nemochonk_lora_backward(model_t *m, const int32_t *toks, int T, const float *pos_w, double *loss_out) {
+    nc_rt *rt = nc_of(m);
+    if (!rt) return false;
+    const nemochonk_shape *sh = &rt->s;
+    if (rt->on_cuda) {
+        fprintf(stderr, "error: nemochonk training runs on the CPU route (load with --gpu off)\n");
+        return false;
+    }
+    if (!model_lora_grad_alloc(m)) {
+        fprintf(stderr, "error: nemochonk backward: out of memory for the adapter's gradients\n");
+        return false;
+    }
+    const int D = sh->n_embd, V = sh->n_vocab, NT = sh->n_trunk;
+    if (T < 2 || T > rt->n_ctx) {
+        fprintf(stderr, "error: nemochonk backward needs 2..%d tokens (got %d)\n", rt->n_ctx, T);
+        return false;
+    }
+    for (int t = 0; t < T; t++)
+        if (toks[t] < 0 || toks[t] >= V) {
+            fprintf(stderr, "error: nemochonk backward: token %d at %d is outside the vocabulary\n", (int)toks[t], t);
+            return false;
+        }
+    size_t requested = 0, largest = 0;
+    const size_t TD3 = (size_t)T * 3u * (size_t)D;
+    bool ok = true;
+    float **ckpt = nc_bw_calloc((size_t)NT + 1u, sizeof *ckpt, &requested);
+    float *H = NULL, *dH = NULL, *xh = NULL, *uh = NULL, *invh = NULL, *raw = NULL, *dlog = NULL, *dxh = NULL, *scr = NULL;
+    double total = 0.0;
+    if (!ckpt) return false;
+    for (int b = 0; b <= NT; b++) NC_BW_ALLOC(ckpt[b], TD3);
+    NC_BW_ALLOC(H, TD3); NC_BW_ALLOC(dH, TD3);
+    // the embeddings into the three streams, then every block forward, keeping each block's input
+    {
+        size_t emb_rb = ggml_row_size(rt->tok_embd.t->type, D);
+        for (int t = 0; t < T; t++) {
+            float *H0 = ckpt[0] + (size_t)t * 3u * (size_t)D;
+            dequant_row(rt->tok_embd.t->type, (const uint8_t *)rt->tok_embd.t->data + (size_t)toks[t] * emb_rb, H0, D);
+            memcpy(H0 + D, H0, sizeof(float) * (size_t)D);
+            memcpy(H0 + 2 * D, H0, sizeof(float) * (size_t)D);
+        }
+    }
+    for (int b = 0; b < NT; b++) {
+        memcpy(ckpt[b + 1], ckpt[b], sizeof(float) * TD3);
+        NC_BW_TRY(nc_bw_block(rt, m, b, T, ckpt[b + 1], NULL, &largest));
+    }
+    // the head and the loss, 64 rows at a time: logits = output(hc_read(H)); dx = output^T dlogits
+    NC_BW_ALLOC(xh, (size_t)T * D); NC_BW_ALLOC(uh, (size_t)T * D); NC_BW_ALLOC(invh, T); NC_BW_ALLOC(dxh, (size_t)T * D);
+    NC_BW_ALLOC(scr, D);
+    nc_bw_hc_read(ckpt[NT], (const uint16_t *)rt->hc_head_read.t->data, (const uint16_t *)rt->output_norm.t->data, xh,
+                  uh, invh, sh->rms_eps, D, T);
+    NC_BW_ALLOC(raw, (size_t)64 * V); NC_BW_ALLOC(dlog, (size_t)64 * V);
+    for (int t0 = 0; t0 < T; t0 += 64) {
+        const int nc = T - t0 < 64 ? T - t0 : 64;
+        nc_cpu_matvec(m->tp, rt->output.t, xh + (size_t)t0 * D, raw, D, V, nc);
+        if (m->tape_logits_cb)
+            for (int c = 0; c < nc; c++) m->tape_logits_cb(m->tape_logits_ud, t0 + c, raw + (size_t)c * V);
+        bool any = false;
+        for (int c = 0; c < nc; c++) {
+            const int t = t0 + c;
+            const float *lg = raw + (size_t)c * V;
+            float *dl = dlog + (size_t)c * V;
+            if (t < T - 1 && (!pos_w || pos_w[t] != 0.0f)) {
+                const int target = toks[t + 1];
+                const double wt = pos_w ? (double)pos_w[t] : 1.0;
+                float mx = lg[0];
+                for (int j = 1; j < V; j++) if (lg[j] > mx) mx = lg[j];
+                double sum = 0.0;
+                for (int j = 0; j < V; j++) sum += exp((double)lg[j] - (double)mx);
+                total += wt * (((double)mx + log(sum)) - (double)lg[target]);
+                for (int j = 0; j < V; j++) {
+                    double p = exp((double)lg[j] - (double)mx) / sum;
+                    dl[j] = (float)(wt * (p - (j == target ? 1.0 : 0.0)));
+                }
+                any = true;
+            } else {
+                memset(dl, 0, sizeof(float) * (size_t)V);
+            }
+        }
+        if (any) NC_BW_TRY(model_matvec_t_add(m, rt->output.t, dlog, dxh + (size_t)t0 * D, D, V, nc));
+    }
+    nc_bw_hc_read_adj(uh, invh, (const uint16_t *)rt->hc_head_read.t->data, (const uint16_t *)rt->output_norm.t->data,
+                      dxh, dH, D, T, scr);
+    // the blocks in reverse, each recomputed from its checkpoint and held to the next one bit for bit
+    for (int b = NT - 1; b >= 0; b--) {
+        memcpy(H, ckpt[b], sizeof(float) * TD3);
+        NC_BW_TRY(nc_bw_block(rt, m, b, T, H, dH, &largest));
+        if (memcmp(H, ckpt[b + 1], sizeof(float) * TD3) != 0) {
+            fprintf(stderr, "error: nemochonk backward: block %d's recompute differs from its forward\n", b);
+            ok = false;
+            goto done;
+        }
+    }
+done:
+    if (ok && getenv("RUNNER_TRAIN_PROF"))
+        fprintf(stderr, "train-prof: nemochonk window T=%d, workspace bytes %zu (window %zu, largest block %zu)\n",
+                T, requested + largest, requested, largest);
+    if (ok && loss_out) *loss_out = total;
+    for (int b = 0; b <= NT; b++) free(ckpt[b]);
+    free(ckpt);
+    free(H); free(dH); free(xh); free(uh); free(invh); free(raw); free(dlog); free(dxh); free(scr);
+    return ok;
+}
+
+// Test the training forward against inference and reset exact-mode selections.
+bool model_nemochonk_train_logits(model_t *m, const int32_t *toks, int T, float *logits) {
+    nc_rt *rt = nc_of(m);
+    if (!rt || rt->on_cuda || T < 1 || T > rt->n_ctx) return false;
+    const nemochonk_shape *sh = &rt->s;
+    const int D = sh->n_embd, NT = sh->n_trunk;
+    const size_t TD3 = (size_t)T * 3u * (size_t)D;
+    bool ok = true;
+    size_t requested = 0;
+    float *H = NULL, *x = NULL;
+    NC_BW_ALLOC(H, TD3);
+    NC_BW_ALLOC(x, (size_t)T * D);
+    size_t emb_rb = ggml_row_size(rt->tok_embd.t->type, D);
+    for (int t = 0; t < T; t++) {
+        float *H0 = H + (size_t)t * 3u * (size_t)D;
+        dequant_row(rt->tok_embd.t->type, (const uint8_t *)rt->tok_embd.t->data + (size_t)toks[t] * emb_rb, H0, D);
+        memcpy(H0 + D, H0, sizeof(float) * (size_t)D);
+        memcpy(H0 + 2 * D, H0, sizeof(float) * (size_t)D);
+    }
+    for (int b = 0; b < NT; b++) NC_BW_TRY(nc_bw_block(rt, m, b, T, H, NULL, NULL));
+    nc_cpu_hc_read(H, (const uint16_t *)rt->hc_head_read.t->data, (const uint16_t *)rt->output_norm.t->data, x,
+                   sh->rms_eps, D, T);
+    nc_cpu_matvec(m->tp, rt->output.t, x, logits, D, sh->n_vocab, T);
+done:
+    free(H); free(x);
+    return ok;
+}
+
+void model_nemochonk_bw_unfreeze(model_t *m) {
+    nc_rt *rt = nc_of(m);
+    if (!rt) return;
+    for (int b = 0; b < NEMOCHONK_MAX_BLOCKS; b++) {
+        free(rt->bw_keys[b]); rt->bw_keys[b] = NULL;
+        free(rt->bw_win[b]);  rt->bw_win[b] = NULL;
+    }
+    rt->bw_T = 0;
 }
 
 // The base tensor an adapter slot names on trunk block l (lora_slot_base for this engine): a GDP block's seven

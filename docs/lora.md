@@ -813,8 +813,20 @@ server.
   block do not accept adapters. A load with `--lora` runs on CPU and
   reports this choice even when a GPU is available. For per-request
   adapters, start the server with `--gpu off` and `--adapter`.
-  `--merge-lora` folds the same projections into the weights. Training
-  is not available yet.
+  `--merge-lora` folds the same projections into the weights.
+
+  `--train` updates the adapter on CPU using cross-entropy. Base weights
+  stay frozen. The backward pass keeps the selected keys and experts
+  fixed and passes gradients straight through FP8 cache rounding and
+  Q8 expert input rounding. This model does not yet support
+  `--train-gpu`, `--train-full`, teacher distillation or DPO.
+
+  The trainer saves the three input streams of each block, recomputes
+  one block at a time and checks its output against the next checkpoint.
+  `RUNNER_TRAIN_PROF=1` reports the requested bytes for the window
+  buffers plus the largest block, including temporary buffers freed
+  early. This count excludes weights, optimizer state, kernel scratch
+  space and allocator overhead.
 - **Load errors.** Runner rejects mismatched shapes or ranks, unknown
   targets and adapters on routed experts.
 - The adapter is part of the engine's model identity, so a cached prompt prefix

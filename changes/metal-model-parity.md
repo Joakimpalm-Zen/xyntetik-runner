@@ -58,3 +58,6 @@
   NemoChonk can serve LoRA adapters on CPU and merge them into the
   trunk projections, including the shared experts. With an adapter
   loaded at startup, the fit report shows the CPU plan.
+  NemoChonk can also train those adapters on CPU with cross-entropy.
+  The trainer recomputes each block from saved inputs and checks that
+  it reproduces the forward pass before accepting the gradients.

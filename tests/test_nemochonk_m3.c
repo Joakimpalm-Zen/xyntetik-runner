@@ -831,6 +831,148 @@ static void nc_m3_synth_clean(const char *dir) {
     rmdir(dir);
 }
 
+// LoRA training on the CPU route (model_nemochonk_lora_backward), on the synthetic model with an adapter on every
+// hooked projection (rank 4, B filled so every site acts):
+//  1. the training forward is the inference forward: its logits equal the batched inference logits bit for bit, at
+//     T = 14 (every attention dense) and T = 80 (past the indexer's top-64: the last 16 rows attend over a selection);
+//  2. the backward's loss is the summed cross-entropy of those logits (in double, as computed here);
+//  3. its gradient is the loss's: under RUNNER_TEST_NC_BW_EXACT (no FP8 cache, no Q8 expert inputs, the selections
+//     and expert choices of the first call kept) a central difference on chosen A and B entries matches dA/dB at one
+//     site of every kind: each GDP projection (the recurrence carries the early tokens' A entries across time), the
+//     MQA projections (at T = 80 their keys reach the selected rows), the dense FFN and the shared expert, within
+//     2e-2 of the gradient's scale; a dropped or mis-signed adjoint is off by its whole size.
+static double nc_ce_sum(const float *lg, const int32_t *toks, int T, int V) {
+    double tot = 0.0;
+    for (int t = 0; t + 1 < T; t++) {
+        const float *r = lg + (size_t)t * V;
+        float mx = r[0];
+        for (int j = 1; j < V; j++) if (r[j] > mx) mx = r[j];
+        double sum = 0.0;
+        for (int j = 0; j < V; j++) sum += exp((double)r[j] - (double)mx);
+        tot += ((double)mx + log(sum)) - (double)r[toks[t + 1]];
+    }
+    return tot;
+}
+
+static void test_lora_training(const char *path) {
+    enum { TMAX = 80, V = M3_VOCAB };
+    model_t m;
+    memset(&m, 0, sizeof m);
+    model_params mp;
+    memset(&mp, 0, sizeof mp);
+    mp.n_ctx = 128;
+    mp.n_batch = 128;
+    mp.n_threads = 4;
+    mp.gpu_mode = GPU_OFF;
+    assert(model_load(&m, path, &mp));
+    assert(model_lora_train_init(&m, 4, 8.0f, 7));
+    uint64_t st = 0x9E3779B97F4A7C15ull;
+    int sites = 0;
+    for (int l = 0; l < model_nemochonk_n_block(&m); l++)
+        for (int sl = 0; sl < LW_SLOTS; sl++) {
+            int cnt = 0;
+            float *bp = model_lora_param(&m, l, sl, 1, &cnt);
+            if (!bp) continue;
+            sites++;
+            for (int i = 0; i < cnt; i++) {
+                st ^= st << 13; st ^= st >> 7; st ^= st << 17;
+                bp[i] = ((float)(int32_t)(uint32_t)(st >> 32) / 2147483648.0f) * 0.05f;
+            }
+        }
+    assert(sites == 31);
+    int32_t toks[TMAX];
+    for (int t = 0; t < TMAX; t++) toks[t] = (int32_t)(t == 0 ? 1 : 1 + (t * 37 + 11) % (V - 1));
+    float *a = malloc(sizeof(float) * TMAX * V), *b = malloc(sizeof(float) * TMAX * V);
+    assert(a && b);
+    static const int Ts[2] = { 14, TMAX };
+    for (int ti = 0; ti < 2; ti++) {
+        const int T = Ts[ti];
+        assert(model_forward_batch_keep(&m, toks, T, 0));
+        for (int t = 0; t < T; t++) memcpy(a + (size_t)t * V, model_spec_row_logits(&m, t), sizeof(float) * V);
+        assert(model_nemochonk_train_logits(&m, toks, T, b));
+        if (memcmp(a, b, sizeof(float) * (size_t)T * V) != 0) {
+            fprintf(stderr, "FAIL: T=%d: the training forward's logits differ from the inference forward's\n", T);
+            assert(0);
+        }
+        double loss = 0.0;
+        model_lora_grad_zero(&m);
+        assert(model_lora_backward(&m, toks, T, &loss));
+        const double want = nc_ce_sum(a, toks, T, V);
+        if (loss != want) {
+            fprintf(stderr, "FAIL: T=%d: backward loss %.17g, cross-entropy of the logits %.17g\n", T, loss, want);
+            assert(0);
+        }
+    }
+    // the gradient against central differences, exact mode
+    plat_setenv("RUNNER_TEST_NC_BW_EXACT", "1");
+    // A longer window must discard all earlier choices before the first
+    // layer starts caching new ones. Compare to an explicit fresh window.
+    assert(model_nemochonk_train_logits(&m, toks, Ts[0], a));
+    assert(model_nemochonk_train_logits(&m, toks, TMAX, a));
+    model_nemochonk_bw_unfreeze(&m);
+    assert(model_nemochonk_train_logits(&m, toks, TMAX, b));
+    assert(memcmp(a, b, sizeof(float) * TMAX * V) == 0);
+    typedef struct { int l, slot; const char *name; } nc_fd_site;
+    static const nc_fd_site fd_sites[] = {
+        { 0, LW_Q, "GDP attn_q" }, { 0, LW_K, "GDP attn_k" }, { 0, LW_V, "GDP attn_v" }, { 1, LW_ZGATE, "GDP attn_gate" },
+        { 0, LW_ALPHA, "GDP ssm_alpha" }, { 3, LW_BETA, "GDP ssm_beta" }, { 1, LW_O, "GDP attn_output" },
+        { 2, LW_Q, "MQA attn_q" }, { 2, LW_K, "MQA attn_k" }, { 2, LW_V, "MQA attn_v" }, { 2, LW_O, "MQA attn_output" },
+        { 0, LW_UP, "dense ffn_up" }, { 0, LW_DOWN, "dense ffn_down" },
+        { 2, LW_UP, "shared ffn_up_shexp" }, { 3, LW_DOWN, "shared ffn_down_shexp" },
+    };
+    double worst = 0.0;
+    for (int ti = 0; ti < 2; ti++) {
+        const int T = Ts[ti];
+        model_nemochonk_bw_unfreeze(&m);
+        double l0 = 0.0;
+        model_lora_grad_zero(&m);
+        assert(model_lora_backward(&m, toks, T, &l0));   // freezes the selections and expert choices
+        for (size_t k = 0; k < sizeof fd_sites / sizeof *fd_sites; k++)
+            for (int which = 0; which < 2; which++) {
+                int cnt = 0, gcnt = 0;
+                float *pp = model_lora_param(&m, fd_sites[k].l, fd_sites[k].slot, which, &cnt);
+                // the gradient fresh (the differences' own calls below add into every site's buffers)
+                model_lora_grad_zero(&m);
+                assert(model_lora_backward(&m, toks, T, &l0));
+                const float *g = model_lora_gradbuf(&m, fd_sites[k].l, fd_sites[k].slot, which, &gcnt);
+                assert(pp && g && cnt == gcnt);
+                double gscale = 0.0;
+                for (int i = 0; i < cnt; i++) if (fabs(g[i]) > gscale) gscale = fabs(g[i]);
+                float *gsave = malloc(sizeof(float) * (size_t)cnt);
+                assert(gsave);
+                memcpy(gsave, g, sizeof(float) * (size_t)cnt);
+                for (int pick = 0; pick < 3; pick++) {
+                    int i = 0;   // the largest gradient entry, then two spread ones
+                    if (pick == 0) { for (int j = 1; j < cnt; j++) if (fabs(gsave[j]) > fabs(gsave[i])) i = j; }
+                    else i = (int)((uint64_t)(pick * 7919 + k * 131 + which * 17) % (uint64_t)cnt);
+                    const float keep = pp[i], h = 1e-2f;
+                    double lp = 0.0, lm = 0.0;
+                    pp[i] = keep + h;
+                    assert(model_lora_backward(&m, toks, T, &lp));
+                    pp[i] = keep - h;
+                    assert(model_lora_backward(&m, toks, T, &lm));
+                    pp[i] = keep;
+                    const double fd = (lp - lm) / (2.0 * (double)h), an = gsave[i];
+                    const double err = fabs(fd - an) / (gscale > 1e-6 ? gscale : 1e-6);
+                    if (err > worst) worst = err;
+                    if (err > 2e-2) {
+                        fprintf(stderr, "FAIL: T=%d %s %s[%d]: analytic %.6g, central difference %.6g (scale %.3g)\n", T,
+                                fd_sites[k].name, which ? "B" : "A", i, an, fd, gscale);
+                        assert(0);
+                    }
+                }
+                free(gsave);
+            }
+    }
+    plat_setenv("RUNNER_TEST_NC_BW_EXACT", "0");
+    model_nemochonk_bw_unfreeze(&m);
+    free(a); free(b);
+    model_free(&m);
+    printf("ok: nemochonk LoRA training (CPU): the training forward == the inference forward and the loss == its "
+           "cross-entropy at T=14 and T=80 (sparse past top-64); dA/dB == central differences at 15 sites (GDP x7, MQA "
+           "x4, dense up/down, shared up/down), worst %.2e of the gradient's scale\n", worst);
+}
+
 static void test_end_to_end_hot_warm_invariance(void) {
 #ifdef RUNNER_GPU_METAL
     test_metal_buffer_lifetime();
@@ -842,6 +984,7 @@ static void test_end_to_end_hot_warm_invariance(void) {
     snprintf(out_path, sizeof out_path, "%s/m3-synth.gguf", dir);
     nc_m3_synth(dir, out_path);
     const int V = M3_VOCAB;
+    test_lora_training(out_path);
 
     const int n_toks = 12;
     const int32_t toks[12] = { 1, 41, 52, 63, 74, 85, 96, 107, 118, 45, 58, 79 };
@@ -1012,9 +1155,53 @@ static int check_95b_logits(const char *backend, const char *path) {
     return 0;
 }
 
+// Expose both factors of each adapter gradient for the independent PyTorch
+// comparison. The longer window crosses the fixture's 64-key boundary.
+static int dump_adapter_grads(const char *base, const char *adapter, const char *window, const char *dest) {
+    bool masked = !strcmp(window, "80-masked");
+    int n = !strcmp(window, "14") ? 14 : (masked || !strcmp(window, "80")) ? 80 : 0;
+    if (!n) return 1;
+    model_params mp = { .gpu_mode = GPU_OFF, .n_threads = 2, .n_ctx = 128, .n_batch = 32, .lora_requests = true };
+    model_t m = {0};
+    if (!model_load(&m, base, &mp)) return 1;
+    bool ok = m.n_vocab == 128 && model_lora_load(&m, adapter, 1.0f);
+    if (ok && getenv("RUNNER_TEST_TRAIN_DEV")) {
+        ok = gpu_train_init(&m);
+        m.train_dev = ok;
+    }
+    int32_t tokens[80];
+    for (int i = 0; i < n; i++) tokens[i] = 3 + (i * 7) % 124;
+    double loss = 0;
+    if (ok) {
+        model_lora_grad_zero(&m);
+        // A masked prompt still contributes to later predictions through
+        // recurrent state and cached keys. Only sparse rows incur loss here.
+        float weights[80] = {0};
+        for (int i = 64; i < n - 1; i++) weights[i] = i % 2 ? 0.25f : 1.5f;
+        ok = model_lora_backward_w(&m, tokens, n, masked ? weights : NULL, &loss);
+    }
+    FILE *f = ok ? fopen(dest, "wb") : NULL;
+    ok = f && fwrite(&loss, sizeof loss, 1, f) == 1;
+    for (int l = 0; ok && l < model_layer_count(&m); l++)
+        for (int s = 0; ok && s < LW_SLOTS; s++)
+            for (int side = 0; ok && side < 2; side++) {
+                int count = 0;
+                float *grad = model_lora_gradbuf(&m, l, s, side, &count);
+                if (!grad) continue;
+                int32_t header[4] = { l, s, side, count };
+                ok = count > 0 && fwrite(header, sizeof header, 1, f) == 1 &&
+                     fwrite(grad, sizeof *grad, (size_t)count, f) == (size_t)count;
+            }
+    if (f && fclose(f)) ok = false;
+    model_free(&m);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     test_stdout_by_line();
     f16_init();
+    if (argc == 6 && !strcmp(argv[1], "--dump-lora-grad"))
+        return dump_adapter_grads(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 4 && !strcmp(argv[1], "--check-95b-logits")) return check_95b_logits(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "--write-fixture")) {
         char dir_tmpl[] = "test-nemochonk-fixture-XXXXXX";

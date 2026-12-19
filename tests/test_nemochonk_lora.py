@@ -15,6 +15,7 @@ load that took the device moves an adapter to the CPU route (said) or refuses it
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import urllib.request
@@ -104,40 +105,36 @@ def test_the_adapter_verdicts_name_the_engine(runner_bin, fx):
     serving, training = info["adapter_serving"], info["training"]
     assert serving["supported"] is True and serving["reason"] is None, info   # the CPU route's hooks
     assert serving["device_kernels"] is None, info  # the device routes apply no adapter delta yet
-    assert training["supported"] is False and "nemochonk" in training["reason"], info
-    assert "backward" in training["reason"], info  # the real reason, not the first generic check that failed
+    assert training["supported"] is True and training["reason"] is None, info   # the CPU route's backward
 
 
-def test_every_adapter_entry_refuses_with_the_verdict(runner_bin, fx):
-    info = _info(runner_bin, fx)
-    serve_why, train_why = info["adapter_serving"]["reason"], info["training"]["reason"]
-    a, z = str(fx["adapter"]), str(fx["zero"])
-    if not info["adapter_serving"][
-        "supported"
-    ]:  # (a served claim is held by test_a_served_claim_is_an_effect)
-        _refused(_run(runner_bin, fx, "--score", "-p", PROMPT, "--lora", a), serve_why)
-        _refused(
-            _run(runner_bin, fx, "--score", "-p", PROMPT, "--lora", z), serve_why
-        )  # even a no-op adapter
-        _refused(_run(runner_bin, fx, "--serve", "--port", "1", "--adapter", f"t={a}"), serve_why)
-    if not info["training"]["supported"]:
-        for extra in ([], ["--train-gpu"]):
-            target = fx["dir"] / "t.gguf"
-            _refused(
-                _run(
-                    runner_bin,
-                    fx,
-                    "--train",
-                    str(fx["rows"]),
-                    "--train-steps",
-                    "1",
-                    "--train-out",
-                    str(target),
-                    *extra,
-                ),
-                train_why,
-            )
-            assert not target.exists()
+def test_cpu_checkpoint_resume_matches_uninterrupted(runner_bin, fx, tmp_path):
+    data = tmp_path / "pairs.jsonl"
+    ids = [3 + (i * 7) % 124 for i in range(80)]
+    data.write_text(json.dumps({"prompt_tokens": ids[:65], "completion_tokens": ids[65:]}) + "\n")
+    full, resumed = tmp_path / "full.gguf", tmp_path / "resumed.gguf"
+
+    def train(out, *args):
+        p = subprocess.run(
+            [runner_bin, "train", data, "-m", fx["model"], "--steps", "4", "--ctx", "128",
+             "--lora-rank", "4", "-s", "19", "--out", out, *CPU, *args],
+            env=dict(os.environ, RUNNER_TRAIN_PROF="1"), capture_output=True, check=True, timeout=300,
+        )
+        steps = [json.loads(row) for row in p.stdout.splitlines() if row]
+        reports = re.findall(rb"window T=80, workspace bytes (\d+) \(window (\d+), largest block (\d+)\)", p.stderr)
+        assert len(reports) == len(steps)
+        for report in reports:
+            total, window, block = map(int, report)
+            assert total == window + block
+            # Five checkpoints plus working streams and the stream gradient.
+            assert window >= 7 * 80 * 3 * 64 * 4
+            assert block > 0
+        return [s["loss"] for s in steps]
+
+    losses = train(full, "--save-every", "2")
+    assert len(losses) == 4
+    assert train(resumed, "--resume", str(full) + ".step-00002") == losses[2:]
+    assert resumed.read_bytes() == full.read_bytes()
 
 
 def _scores(runner_bin, model, *extra):
@@ -254,6 +251,46 @@ def test_a_device_load_moves_or_refuses_the_adapter(runner_bin, fx):
         s = subprocess.run([runner_bin, "-m", str(fx["model"]), "--serve", "--port", "1", "-t", "2", "--adapter",
                             f"t={fx['all']}"], cwd=ROOT, capture_output=True, timeout=30, check=False)
         assert s.returncode > 0 and b"applies no adapter yet (load with --gpu off)" in s.stderr, s.stderr[-600:]
+
+
+def test_cpu_training_learns_saves_and_reloads(runner_bin, fx):
+    """--train on the CPU route: fresh rank-4 adapters on the 31 projections, the loss of one repeated example falls
+    by more than half in 12 steps, the saved file names every pair as the engine does (the shared experts' _shexp
+    names), and the reloaded adapter scores that example better than the base. Without --gpu off the load trains on
+    the CPU route as well."""
+    one = fx["dir"] / "one.jsonl"
+    one.write_text(json.dumps({"prompt": "the runner 0", "completion": " trains on the cpu route 0"}) + "\n")
+    out = fx["dir"] / "trained.gguf"
+    p = subprocess.run([runner_bin, "-m", str(fx["model"]), "--train", str(one), "--train-steps", "12", "--lora-rank",
+                        "4", "--lr", "0.01", "--train-out", str(out), "-t", "2"], cwd=ROOT, capture_output=True,
+                       timeout=600, check=False)
+    assert p.returncode == 0, p.stderr.decode(errors="replace")[-800:]
+    lines = (p.stdout + p.stderr).decode().splitlines()   # the step records, wherever the build prints them
+    losses = [json.loads(line)["loss"] for line in lines if line.startswith('{"step"')]
+    assert len(losses) == 12 and losses[-1] < 0.5 * losses[0], losses
+    with out.open("rb") as f:
+        _, tensors, _ = gf.read_header_typed(f)
+    names = [entry[0] for entry in tensors]
+    assert len(names) == 62
+    assert set(names) == {f"{site}.weight.lora_{side}" for site in SITES for side in "ab"}
+    text = "the runner 0 trains on the cpu route 0"
+    nll = lambda *a: json.loads(subprocess.run(  # noqa: E731
+        [runner_bin, "-m", str(fx["model"]), "--score", "-p", text, *a, *CPU], cwd=ROOT, capture_output=True,
+        timeout=300, check=True).stdout)["nll_total"]
+    assert nll("--lora", str(out)) < nll()
+
+
+def test_unsupported_training_modes_refuse_before_any_step(runner_bin, fx):
+    """--train-gpu (or RUNNER_TRAIN_GPU), --train-full: refused by name before a step, writing nothing."""
+    out = fx["dir"] / "refused.gguf"
+    for extra, env, needle in ((["--train-gpu"], {}, b"--train-gpu is not available"),
+                               ([], {"RUNNER_TRAIN_GPU": "1"}, b"--train-gpu is not available"),
+                               (["--train-full"], {}, b"trains adapters only")):
+        p = subprocess.run([runner_bin, "-m", str(fx["model"]), "--train", str(fx["rows"]), "--train-steps", "1",
+                            "--train-out", str(out), "-t", "2", *extra], cwd=ROOT, capture_output=True, timeout=300,
+                           check=False, env=dict(os.environ, **env))
+        assert p.returncode > 0 and needle in p.stderr, p.stderr.decode(errors="replace")[-600:]
+        assert b'"step"' not in p.stdout + p.stderr and not out.exists()
 
 
 def test_a_served_claim_is_an_effect(runner_bin, fx):

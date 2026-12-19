@@ -5912,6 +5912,22 @@ static const char train_inkling_cpu_reason[] =
     "inkling2_loop uses the serial float32 CPU reference route for training";
 
 static bool train_prepare(cli_opts *o, cli_run *rt) {
+    // nemochonk trains its adapters on its CPU route (model_nemochonk_lora_backward), cross-entropy only: the rest
+    // is refused here, before any step
+    if (rt->m.nemochonk) {
+        const char *tg = getenv("RUNNER_TRAIN_GPU");
+        const char *refusal = NULL;
+        if (o->train_gpu || (tg && *tg && strcmp(tg, "0")))
+            refusal = "runs on the CPU route; --train-gpu is not available for it yet";
+        else if (o->train_full)
+            refusal = "trains adapters only (omit --train-full)";
+        else if (o->train_teacher || o->dpo_path)
+            refusal = "supports cross-entropy only (omit --train-teacher and --train-dpo)";
+        if (refusal) {
+            fprintf(stderr, "error: nemochonk LoRA training %s\n", refusal);
+            return false;
+        }
+    }
     if (!strcmp(rt->m.arch, "qwen4exp")) {
         const char *tg = getenv("RUNNER_TRAIN_GPU");
         const char *refusal = NULL;

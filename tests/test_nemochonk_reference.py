@@ -10,6 +10,7 @@ rounding steps as straight-through in the differentiable reference.
 
 import json
 import math
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -236,3 +237,49 @@ def test_nemochonk_all_logprobs(runner_bin, tmp_path, adapted):
         for token, value in row:
             actual[index, token] = value
     torch.testing.assert_close(actual, expected, rtol=0, atol=1e-4)
+
+
+@pytest.mark.parametrize("window", ["14", "80", "80-masked"])
+def test_nemochonk_backward_against_autograd(runner_bin, tmp_path, window):
+    """Check all 62 buffers with dense attention and across the sparse boundary."""
+    from test_deltanet_autograd import SLOT_NAMES
+
+    helper = ROOT / ("test-nemochonk-m3-bin" + runner_bin.suffix)
+    base, adapter, dump = [tmp_path / f for f in ("base.gguf", "adapter.gguf", "grads.bin")]
+    subprocess.run([helper, "--write-fixture", base], cwd=tmp_path, check=True, timeout=60)
+    m, w = load(base)
+    assert m["attention.indexer.top_k"] == 64
+    updated, factors = with_adapter(adapter, w)
+    n = int(window.split("-")[0])
+    ids = torch.tensor([3 + (i * 7) % (m["vocab_size"] - 4) for i in range(n)])
+    terms = F.cross_entropy(forward(m, updated, ids)[:-1], ids[1:], reduction="none")
+    if window.endswith("-masked"):
+        positions = torch.arange(n - 1)
+        terms = terms * (positions >= 64) * torch.where(positions % 2 == 0, 1.5, 0.25)
+    loss = terms.sum()
+    loss.backward()
+    expected = {}
+    for name, value in factors.items():
+        _, layer, projection, _, side = name.split(".")
+        key = int(layer), SLOT_NAMES.index(projection.removesuffix("_shexp")), int(side == "lora_b")
+        assert key not in expected and value.grad.norm() > 0
+        expected[key] = name, value.grad.flatten()
+    assert len(expected) == 62
+
+    subprocess.run([helper, "--dump-lora-grad", base, adapter, window, dump], cwd=tmp_path, check=True, timeout=120)
+    data = dump.read_bytes()
+    actual_loss, = struct.unpack_from("<d", data)
+    assert actual_loss == pytest.approx(loss.item(), rel=1e-5)
+    offset = 8
+    errors = {}
+    while offset < len(data):
+        layer, slot, side, count = struct.unpack_from("<4i", data, offset)
+        offset += 16
+        name, grad = expected.pop((layer, slot, side))
+        assert count == grad.numel(), name
+        actual = torch.tensor(struct.unpack_from(f"<{count}f", data, offset), dtype=torch.float64)
+        offset += 4 * count
+        errors[name] = ((actual - grad).norm() / grad.norm()).item()
+        assert errors[name] < 1e-3, (name, errors[name])
+    assert not expected and offset == len(data)
+    print(f"{window} tokens, {len(errors)} gradients, worst relative L2 {max(errors.values()):.3g}")
