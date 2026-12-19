@@ -4208,6 +4208,52 @@ else
 	@echo "metal E-series smoke skipped: macOS-only backend"
 endif
 
+# Gemma 4 identity at the f16 codes (Metal parity). The heterogeneous MoE (the 26B-A4B's global and sliding
+# layers) and the E-series (per-layer embeddings, shared KV) read 1.2e-5 to 2.6e-5 of the logit range against
+# the CPU (limit 1e-5): f16 rounding straddles of the K and V rows (two backends' floats a few ulps apart either
+# side of an f16 rounding boundary), 25 to 35 of 9,120 to 18,240 stored values, which every later position of a
+# global layer reads. Metal holds no f32 rows (gpu_kv_f32_ok), so GPU_ID_KV=f32 cannot take the rounding away;
+# GPU_ID_F16_REPLAY=1 (an opt-in for these lines only) replays the CPU adopting the device's code at each
+# adjacent straddle under tests/kv_straddle.h's rules F1-F5 (pre-store floats within 64 ulps of the row amax on
+# every value, Poisson and 1-in-256 count caps, nothing nonfinite or non-adjacent adopted, every stored row
+# judged) and holds the 1e-5 limit against that replay, the direct arm at 1e-3. GPU_ID_LORA serves the
+# E-series adapter on both arms. Negative controls: each GPU_ID_F16_REPLAY_PERTURB kind must fail.
+test-metal-gemma4-identity: runner $(TEST_GPU_ID)
+ifeq ($(BUILD_OS),Darwin)
+	@set -e; \
+	if ./$(RUNNER_EXE) --caps | $(PYTHON) -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if (d.get('gpu') or {}).get('backend') == 'metal' else 1)"; then \
+		$(PYTHON) scripts/make-test-moe.py test-g4id-moe > /dev/null; \
+		cp test-g4id-moe.gemma4-moe-hetero.gguf test-g4id-moeh.gguf; \
+		$(PYTHON) scripts/make-test-model.py --eseries 3,8 --drop-kv shared test-g4id-eser.gguf > /dev/null; \
+		for x in moeh eser; do \
+		  ./$(RUNNER_EXE) --gpu off -m test-g4id-$$x.gguf --quantize test-g4id-$$x-q40.gguf --quant q4_0 > /dev/null 2>&1; \
+		done; \
+		$(PYTHON) scripts/make-test-lora.py test-g4id-eser.gguf test-g4id-ad > /dev/null; \
+		for arm in moeh moeh-q40 eser eser-q40 eser+lora eser-q40+lora; do \
+		  f=test-g4id-$${arm%+lora}.gguf; lora=; case $$arm in *+lora) lora=test-g4id-ad.full.gguf;; esac; \
+		  GPU_ID_LORA=$$lora GPU_ID_F16_REPLAY=1 GPU_ID_LIMIT=1e-5 ./$(TEST_GPU_ID) $$f > test-metal-g4id.out 2>&1 || \
+		    { cat test-metal-g4id.out; echo "test-metal-gemma4-identity: $$arm failed"; exit 1; }; \
+		  if grep -q 'skipped' test-metal-g4id.out || ! grep -q '^  f16 replay ' test-metal-g4id.out; then \
+		    cat test-metal-g4id.out; echo "test-metal-gemma4-identity: $$arm did not run the device and the f16 replay"; exit 1; fi; \
+		  if [ -n "$$lora" ] && ! grep -q 'adapter on device' test-metal-g4id.out; then \
+		    cat test-metal-g4id.out; echo "test-metal-gemma4-identity: $$arm did not serve the adapter on the device"; exit 1; fi; \
+		  echo "$$arm: direct $$(grep -m1 'mean|dlogit|' test-metal-g4id.out | sed 's/.* = //; s/ of mean range.*//'), $$(tail -1 test-metal-g4id.out)"; \
+		done; \
+		for pt in float code step nan nanfloat partial; do \
+		  if GPU_ID_F16_REPLAY=1 GPU_ID_F16_REPLAY_PERTURB=$$pt GPU_ID_LIMIT=1e-5 ./$(TEST_GPU_ID) test-g4id-moeh.gguf > test-metal-g4id.out 2>&1 || \
+		     ! grep -q "perturbation $$pt:" test-metal-g4id.out || ! grep -q '^gpu-identity: FAILED' test-metal-g4id.out || \
+		     ! grep -qE 'first failure|coverage \(F5\)' test-metal-g4id.out; then \
+		    cat test-metal-g4id.out; echo "test-metal-gemma4-identity: the $$pt perturbation was not caught"; exit 1; fi; \
+		  echo "perturbation $$pt: caught ($$(grep -m1 -E 'first failure|coverage \(F5\)' test-metal-g4id.out | sed 's/^ *//' | cut -c1-90))"; \
+		done; \
+		echo "metal gemma4 identity ok"; \
+	else \
+		echo "metal gemma4 identity skipped: no Metal device reported by --caps"; \
+	fi
+else
+	@echo "metal gemma4 identity skipped: macOS-only backend"
+endif
+
 # Multi-buffer weight wrap, forced. Every model this is developed on fits a
 # single MTLBuffer, so the split path would otherwise ship untested:
 # RUNNER_METAL_MAX_BUF shrinks the per-buffer ceiling until a fixture has to
@@ -4297,6 +4343,7 @@ test-metal:
 	$(MAKE) --no-print-directory test-metal-gemma4-moe
 	$(MAKE) --no-print-directory test-metal-gemma4-hetero
 	$(MAKE) --no-print-directory test-metal-eseries
+	$(MAKE) --no-print-directory test-metal-gemma4-identity
 	$(MAKE) --no-print-directory test-metal-swa
 	$(MAKE) --no-print-directory test-metal-gelu-overflow
 	$(MAKE) --no-print-directory test-metal-kv-fp4
@@ -5869,6 +5916,7 @@ clean:
 	      test-spec-cpu-granite-dense.gguf test-spec-cpu-granite-dense.missing-ssm_d.gguf \
 	      test-spec-cpu-nemotron.gguf test-spec-cpu-nemotron.missing-ssm_d.gguf \
 	      test-hybrid-batch.gguf test-hybrid-batch.missing-ssm_d.gguf
+	rm -f test-g4id-*.gguf test-metal-g4id.out
 	rm -f metal-es-cpu.out metal-es-gpu.out metal-es-gpu.err test-es.gguf test-es-cfg.gguf
 	rm -f $(addprefix fuzz-,$(FUZZ_TARGETS))
 	rm -rf fuzz-corpus
@@ -6120,7 +6168,7 @@ test-anchors: runner test.gguf $(TEST_LORA_GRAD) $(DIFFTOK)
 .PHONY: test-anchors
 .PHONY: test-gpu-stub test-cuda-nvfp4 test-cuda-hybrids test-cuda-olmo2 test-cuda-qknorm-full test-cuda-qwen4 test-cuda-kv-lazy test-cuda-kv-lazy-asan test-cuda-qwen4exp test-cuda-qwen35moe test-ts-client test-cuda-gated test-cuda-batch-identity test-cuda-spec-identity test-cuda-longrope test-cuda-batch-columns test-cuda-batch-q35
 .PHONY: test-gates test-gates-core test-gates-batch test-python
-.PHONY: test-deepseek2 test-metal-kv-fp4 test-metal-olmo2 FORCE makefile-noop test-python-deps test-makefile-sane test-cuda-iquants test-tc-overflow fixture-scale-note clean debug ptx test test-bare-invocation test-help-interface test-shader-embed test-metal-shader-gate test-apertus test-moe test-prune-experts test-metal-fallback test-metal-prefill test-metal-kquant test-metal-decode-only test-metal-split test-metal-bind-failure test-metal-kv-q8 test-metal-moe test-metal-gptoss-moe test-metal-gemma4-moe test-metal-gemma4-hetero test-metal-bigmodel test-metal-bigmodel-multibuf test-metal-moe-mm test-metal-fuse test-metal-gelu-overflow test-metal-eseries test-metal-swa smoke release-check test-truncation fuzz fuzz-build fuzz-run test-shared-asan test-shared-noid test-split-guard test-swap-race
+.PHONY: test-deepseek2 test-metal-kv-fp4 test-metal-olmo2 FORCE makefile-noop test-python-deps test-makefile-sane test-cuda-iquants test-tc-overflow fixture-scale-note clean debug ptx test test-bare-invocation test-help-interface test-shader-embed test-metal-shader-gate test-apertus test-moe test-prune-experts test-metal-fallback test-metal-prefill test-metal-kquant test-metal-decode-only test-metal-split test-metal-bind-failure test-metal-kv-q8 test-metal-moe test-metal-gptoss-moe test-metal-gemma4-moe test-metal-gemma4-hetero test-metal-bigmodel test-metal-bigmodel-multibuf test-metal-moe-mm test-metal-fuse test-metal-gelu-overflow test-metal-eseries test-metal-gemma4-identity test-metal-swa smoke release-check test-truncation fuzz fuzz-build fuzz-run test-shared-asan test-shared-noid test-split-guard test-swap-race
 
 # The TypeScript client (R10.7): type-checked with the pinned compiler and run
 # against a live runner on the CI fixture. Needs Node 18+ and npm (the pinned

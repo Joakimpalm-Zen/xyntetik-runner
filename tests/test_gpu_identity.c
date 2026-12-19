@@ -202,6 +202,14 @@ static float *run(const char *path, int gpu_mode, int *n_vocab_out,
         fprintf(stderr, "cannot load %s\n", path);
         return NULL;
     }
+    // GPU_ID_LORA=PATH: both arms serve that adapter (model_lora_load binds it to the device on a device load,
+    // and fails the load if the device cannot take it), so the bound covers adapter serving too
+    const char *lora = getenv("GPU_ID_LORA");
+    if (lora && *lora && !model_lora_load(&m, lora, 1.0f)) {
+        fprintf(stderr, "cannot load the adapter %s\n", lora);
+        model_free(&m);
+        return NULL;
+    }
     *used_gpu = m.gpu != NULL;
     *n_vocab_out = m.n_vocab;
     g_expert_used = m.n_expert > 0 ? m.n_expert_used : 0;
@@ -399,6 +407,110 @@ static int self_test(void) {
     return fail;
 }
 
+// GPU_ID_F16_REPLAY=1: the default f16 cache's device arm against the CPU, at the codes (kv_straddle.h, rules
+// F1-F5), for a backend that holds no f32 rows (gpu_kv_f32_ok false: Metal), where GPU_ID_KV=f32 cannot take
+// the f16 rounding away. Opt-in, for the fixture lines that name it (make test-metal-gemma4-identity); the CPU is run
+// again adopting the device's code at each adjacent f16 straddle, and the logits limit is taken against that
+// replay, the direct figure printed beside it.
+//
+// GPU_ID_F16_REPLAY_PERTURB (negative controls, each must FAIL): float (one device value moved 128 ulps of its
+// row's amax, its code re-rounded: F2), code (one device code two f16 steps off its float: F1, not adopted),
+// step (one device code ONE step off its float, an adjacent difference the device did not round: F1, not
+// adopted), nan (one device code a NaN: F1 and nonfinite), nanfloat (one device pre-store float a NaN, its code
+// kept: the bit test of fpclass.h, which -ffast-math cannot fold away), partial (the replay skips one position's
+// rows: F5).
+static bool kv_f16_perturb(kvs_capture *cd, const char *how) {
+    int l = -1;
+    for (int k = cd->n_layer / 2; k < cd->n_layer && l < 0; k++) if (cd->owns[k]) l = k;
+    for (int k = 0; k < cd->n_layer && l < 0; k++) if (cd->owns[k]) l = k;
+    if (l < 0) return false;
+    int p = cd->n_pos / 2, kd = cd->kv_dim[l];
+    float *x = (float *)kvs_cap_x(cd, l, p, 0);
+    uint16_t *c = (uint16_t *)kvs_cap_codes(cd, l, p, 0);
+    int j = 0;
+    float amax = 0;
+    for (int k = 0; k < kd; k++) {
+        if (fabsf(x[k]) > fabsf(x[j])) j = k;
+        amax = fmaxf(amax, fabsf(x[k]));
+    }
+    if (!strcmp(how, "float")) {
+        x[j] += (float)(128.0 * ((double)nextafterf(amax, FLT_MAX) - (double)amax)) * (x[j] < 0 ? -1.0f : 1.0f);
+        c[j] = f32_to_f16(x[j]);
+    } else if (!strcmp(how, "code")) {
+        c[j] = (uint16_t)(c[j] + 2);
+    } else if (!strcmp(how, "step")) {
+        c[j] = (uint16_t)(c[j] + 1);
+    } else if (!strcmp(how, "nan")) {
+        c[j] = 0x7e00;
+    } else if (!strcmp(how, "nanfloat")) {
+        uint32_t qnan = 0x7fc00000u;
+        memcpy(&x[j], &qnan, sizeof qnan);
+    } else {
+        printf("  perturbation %s: unknown (float, code, step, nan, nanfloat, partial)\n", how);
+        return false;
+    }
+    printf("  perturbation %s: device layer %d pos %d K[%d]\n", how, l, p, j);
+    return true;
+}
+
+static int kv_f16_stage(const char *path, const int32_t *toks, int n_tok, int nv,
+                        const kvs_capture *cc, kvs_capture *cd, float **replay) {
+    long rows, elems;
+    if (cc->kind_k != KVS_F16 || cc->kind_v != KVS_F16 || cd->kind_k != KVS_F16 || cd->kind_v != KVS_F16 ||
+        !kvs_f16_coverage(cc, cd, &rows, &elems) || rows == 0) {
+        printf("FAIL: the f16 replay needs two f16 captures of one geometry (kinds %d/%d against %d/%d)\n",
+               cc->kind_k, cc->kind_v, cd->kind_k, cd->kind_v);
+        return 1;
+    }
+    const char *how = getenv("GPU_ID_F16_REPLAY_PERTURB");
+    bool partial = how && !strcmp(how, "partial");
+    if (how && *how && !partial && !kv_f16_perturb(cd, how)) return 1;
+    int fail = 0;
+    kvs_f16_stats d;
+    kvs_f16_init(&d);
+    d.want_rows = rows;
+    d.want_elems = elems;
+    kvs_f16_compare(&d, cc, cd);
+    // direct: F1, the finite codes and the coverage gate here; the counts are printed (the replay judges them)
+    kvs_f16_report(&d, "direct", false);
+    if (d.rule1_cpu || d.rule1_dev || d.nonfinite || d.rows != rows || d.elems != elems) {
+        printf("FAIL: the direct comparison: stored codes not their own floats' f16 (CPU %ld, device %ld), "
+               "%ld nonfinite, or partial coverage\n", d.rule1_cpu, d.rule1_dev, d.nonfinite);
+        fail = 1;
+    }
+    kvs_f16_replay rp;
+    memset(&rp, 0, sizeof rp);
+    kvs_f16_init(&rp.st);
+    rp.st.want_rows = rows;
+    rp.st.want_elems = elems;
+    rp.dev = cd;
+    rp.drop_pos = partial ? cd->n_pos / 2 : -1;
+    if (partial) printf("  perturbation partial: the replay skips position %d\n", rp.drop_pos);
+    kvs_capture cr;
+    if (!kvs_capture_init(&cr, cc->n_layer, cc->n_pos, cc->tap.stride)) {
+        printf("FAIL: f16 replay tap allocation\n");
+        return 1;
+    }
+    cr.tap.hook = kvs_f16_replay_hook;
+    cr.tap.ctx = &rp;
+    g_cap = &cr;
+    int nvr = 0;
+    bool ur = false;
+    *replay = run(path, GPU_OFF, &nvr, &ur, toks, n_tok);
+    g_cap = NULL;
+    kvs_capture_free(&cr);
+    if (!*replay || nvr != nv) {
+        printf("FAIL: the f16 replay did not run\n");
+        return 1;
+    }
+    if (!kvs_f16_report(&rp.st, "replay", true)) {
+        printf("FAIL: the device's stored f16 rows differ from the CPU's by more than adjacent rounding straddles "
+               "within the bounds, or the replay did not judge every stored row (see the f16 replay line)\n");
+        fail = 1;
+    }
+    return fail;
+}
+
 // R6.161.1: a quantised cache's device arm against the CPU, at the codes.
 // A q8 or fp4 code is a rounding of a float; two backends whose floats differ
 // by an ulp put a value that sits on a rounding boundary on either side of it,
@@ -524,7 +636,23 @@ int main(int argc, char **argv) {
     bool cpu_used_gpu = false, gpu_used_gpu = false;
     // R6.161.1: a quantised cache's arms are tapped (kv_straddle_stage, below)
     const char *kvq = getenv("GPU_ID_KV");
-    bool straddles = kvq && (!strcmp(kvq, "q8") || !strcmp(kvq, "fp4") || !strcmp(kvq, "k8v4"));
+    const char *f16e = getenv("GPU_ID_F16_REPLAY");
+    bool f16rep = f16e && *f16e && strcmp(f16e, "0") != 0;
+    const char *perturb = getenv("GPU_ID_F16_REPLAY_PERTURB");
+    if (perturb && *perturb && !f16rep) {
+        printf("FAIL: an f16 perturbation requires GPU_ID_F16_REPLAY=1\ngpu-identity: FAILED\n");
+        return 1;
+    }
+    if (f16rep && kvq && *kvq) {
+        printf("FAIL: GPU_ID_F16_REPLAY replays the f16 cache; it takes no GPU_ID_KV (%s)\ngpu-identity: FAILED\n", kvq);
+        return 1;
+    }
+    if (f16rep && gpu_kv_f32_ok()) {
+        printf("FAIL: GPU_ID_F16_REPLAY is for a backend without f32 KV rows; this one holds them: use "
+               "GPU_ID_KV=f32, which takes the f16 rounding away\ngpu-identity: FAILED\n");
+        return 1;
+    }
+    bool straddles = f16rep || (kvq && (!strcmp(kvq, "q8") || !strcmp(kvq, "fp4") || !strcmp(kvq, "k8v4")));
     static kvs_capture cap_cpu, cap_dev;
     if (straddles) {
         // the geometry the taps are sized by, from a CPU load of the file
@@ -580,6 +708,13 @@ int main(int argc, char **argv) {
     const char *req = getenv("GPU_ID_REQUIRE_SPLITK");
     bool want_splitk = req && *req && strcmp(req, "0") != 0;
     if (!gpu_used_gpu) {
+        if (f16rep) {
+            printf("FAIL: f16 replay requires a device run\ngpu-identity: FAILED\n");
+            kvs_capture_free(&cap_cpu);
+            kvs_capture_free(&cap_dev);
+            free(cpu); free(gpu);
+            return 1;
+        }
         if (want_splitk) {
             printf("FAIL: GPU_ID_REQUIRE_SPLITK is set but the model ran on the CPU\n"
                    "gpu-identity: FAILED\n");
@@ -593,7 +728,19 @@ int main(int argc, char **argv) {
         free(cpu); free(gpu);
         return 0;
     }
-    if (straddles) {
+    if (f16rep) {
+        // Keep the normal device bound on the unmodified logits. The replay
+        // also has to meet the stricter fixture limit below.
+        printf("  before the replay: direct f16 logits\n");
+        float *replay = NULL;
+        int rc = nv_cpu != nv_gpu || compare_logits(cpu, gpu, nv_cpu, STEPS, GPU_DEV_FRAC, false, false) ||
+                 kv_f16_stage(path, toks, n_tok, nv_cpu, &cap_cpu, &cap_dev, &replay);
+        kvs_capture_free(&cap_cpu);
+        kvs_capture_free(&cap_dev);
+        free(cpu);
+        if (rc) { free(gpu); free(replay); printf("gpu-identity: FAILED\n"); return 1; }
+        cpu = replay;
+    } else if (straddles) {
         // the direct figure, before the replay (printed, not gated)
         double sum = 0, rsum = 0;
         for (size_t i = 0; i < (size_t)STEPS * (size_t)nv_cpu; i++) sum += fabs((double)cpu[i] - (double)gpu[i]);
