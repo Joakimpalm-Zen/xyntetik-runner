@@ -186,6 +186,29 @@ target rows and three draft rows matched across backends, covering
 row digests, in that order, was
 `88d405d77878feaacbe6d6c4cf7ddfaa2d8dd0c03d23316b830d7190c86866c2`.
 
+## Training the 95B adapter
+
+At `0479c3a`, CPU and Metal training produced the adapter above.
+The four losses were identical at the precision reported by the trainer
+(3.730372, 3.304477, 2.850328, 2.321631). Starting from the CPU checkpoint after step
+two and finishing on Metal produced the same adapter bytes again.
+
+The [training report](../metal-training/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.json)
+counts calls over all four steps, including recomputation. Metal handled
+all 3,087 distinct weight tensors and selected expert slices used by
+these products.
+
+| Weights | Forward calls on Metal | Transposed calls on Metal |
+|---|---:|---:|
+| Trunk and output head | 3,300 | 1,620 |
+| Routed experts | 20,140 | 15,866 |
+
+The optimizer, adapter deltas during training and expert activations
+ran on CPU. When serving the saved adapters, Metal applied all
+320 pairs. Both adapters changed the base scores and gave identical
+scores on reload. This short run checks placement and reproducibility.
+It cannot measure how well the adapter generalizes.
+
 ## Not measured
 
 - The publisher's own float32 implementation, and any other engine.

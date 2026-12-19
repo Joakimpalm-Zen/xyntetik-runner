@@ -537,12 +537,12 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>NemoChonk Nano</b>, 1 model: CPU - · CUDA ✅ · Metal - · Train n/a</summary>
+<summary><b>NemoChonk Nano</b>, 1 model: CPU - · CUDA ✅ · Metal ✅ · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>NemoChonk Nano 95B A7B Preview (Mistral AI)</b></td></tr>
-<tr><td><a href="#nemochonk-nano-95b-a7b-preview-q8_0-mxfp4"><code>NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf</code></a></td><td></td><td nowrap>✅ 1.26.0<br>2026-12-18</td><td></td><td>no: MoE router gating other than softmax</td></tr>
+<tr><td><a href="#nemochonk-nano-95b-a7b-preview-q8_0-mxfp4"><code>NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf</code></a></td><td></td><td nowrap>✅ 1.26.0<br>2026-12-18</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 </tbody>
 </table>
 </details>
@@ -2242,15 +2242,15 @@ Single-stream text generation on CPU and supported CUDA GPUs, with the routed ex
 - **Features claimed:** text, reasoning, mtp. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison is feasible and owed):** A development build before the 1.26.0 release against an independent CPU float32 PyTorch implementation that read the publisher's checkpoint shards: 1,976 of 2,047 top predictions agreed on a 2,048-token sample, with mean KLD 0.003425. This is agreement with an independent implementation and not the publisher's code. The publisher's float32 comparison is owed.
 - **Context tested:** 262144.
-- **Known limitations:** Text only: the conversion omits vision. One stream at a time. The tested placement needs roughly 40 GiB of host memory beside a 16 GB GPU. Drafting was slower on average on the eight prompts measured. Metal, Windows and a CPU-only run of the whole model are untested.
-- **Still missing:** The publisher's float32 comparison, a second engine, the publisher's chat formatter, and quality across the full context window.
+- **Known limitations:** Text only. The conversion omits vision. One stream at a time. The tested CUDA placement needs roughly 40 GiB of host memory beside a 16 GB GPU. Drafting was slower on average on the eight prompts measured. On Metal, the default places 60 of 512 routed experts per layer on the device. With `--hot-experts 512`, all 40 blocks and all 14,336 routed experts ran on Metal. All 603,979,776 logits across 2,304 positions matched CPU byte for byte, including 256 positions of sparse attention. With the built-in drafter, CPU and Metal reproduced the 354-token greedy response and accepted 203 of 453 proposed tokens. Four rank-8 LoRA steps used Metal for all 3,087 recorded weights. The losses and adapter bytes matched CPU. Resuming on Metal from the CPU checkpoint at step two reproduced the same adapter. Both adapters changed scores when reloaded on Metal.
+- **Still missing:** The publisher's float32 comparison, a second engine, Windows, and quality across the full context window.
 - **Evidence:** [docs/compat-reports/nemochonk-2026-12-18/README.md](compat-reports/nemochonk-2026-12-18/README.md), [MANUAL.md#support-matrix](../MANUAL.md#support-matrix).
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.26.0 on 2026-12-18.
 - **CPU:** ☐ not run
 - **CUDA:** ✅ v1.26.0 2026-12-18 on linux-x86_64-cuda at commit `fe463dc72196`, output sha256 `731fb5792e53f4f7`, [pin](../tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ☐ not run
-- **LoRA training:** no: MoE router gating other than softmax (runner 1.26.0, 2026-12-18).
-- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-18).
+- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `0479c3a2de2d`, output sha256 `731fb5792e53f4f7`, [pin](../tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-19).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
 
 ### NVIDIA Nemotron 3.5 Bolt
 

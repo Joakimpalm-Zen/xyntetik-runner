@@ -9710,12 +9710,12 @@
         "fp32_reference": "owed",
         "anchor": "A development build before the 1.26.0 release against an independent CPU float32 PyTorch implementation that read the publisher's checkpoint shards: 1,976 of 2,047 top predictions agreed on a 2,048-token sample, with mean KLD 0.003425. This is agreement with an independent implementation and not the publisher's code. The publisher's float32 comparison is owed.",
         "context": 262144,
-        "limitations": "Text only: the conversion omits vision. One stream at a time. The tested placement needs roughly 40 GiB of host memory beside a 16 GB GPU. Drafting was slower on average on the eight prompts measured. Metal, Windows and a CPU-only run of the whole model are untested.",
+        "limitations": "Text only. The conversion omits vision. One stream at a time. The tested CUDA placement needs roughly 40 GiB of host memory beside a 16 GB GPU. Drafting was slower on average on the eight prompts measured. On Metal, the default places 60 of 512 routed experts per layer on the device. With `--hot-experts 512`, all 40 blocks and all 14,336 routed experts ran on Metal. All 603,979,776 logits across 2,304 positions matched CPU byte for byte, including 256 positions of sparse attention. With the built-in drafter, CPU and Metal reproduced the 354-token greedy response and accepted 203 of 453 proposed tokens. Four rank-8 LoRA steps used Metal for all 3,087 recorded weights. The losses and adapter bytes matched CPU. Resuming on Metal from the CPU checkpoint at step two reproduced the same adapter. Both adapters changed scores when reloaded on Metal.",
         "evidence": [
           "docs/compat-reports/nemochonk-2026-12-18/README.md",
           "MANUAL.md#support-matrix"
         ],
-        "missing": "The publisher's float32 comparison, a second engine, the publisher's chat formatter, and quality across the full context window."
+        "missing": "The publisher's float32 comparison, a second engine, Windows, and quality across the full context window."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -9764,19 +9764,47 @@
             "release_tag": "v1.26.0"
           }
         },
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "0479c3a2de2d53a0c595e2b534f9accb37b82289",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "731fb5792e53f4f718d714c36aac868bdf37942ecc2568e6c7ebad510b8e3739",
+          "ran": "runner -m NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf --serve -c 512 -b 64 --hot-experts 512; POST /v1/chat/completions temperature=0 max_tokens=400 stream=false enable_thinking=false reasoning_effort=\"low\"",
+          "evidence": "tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "30389d1fd407f8a32c25c343d7b9b9eed63923c8dc68bf3828dd8d69a1130b14",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "0479c3a2de2d53a0c595e2b534f9accb37b82289",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "MoE router gating other than softmax"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
           "supported": true,
           "reason": null
         },
         "runner_version": "1.26.0",
-        "date": "2026-12-18"
+        "date": "2026-12-19"
       },
       "transitions": [
         {
@@ -9785,7 +9813,12 @@
           "reason": "Added with Runner 1.26.0, the first release that loads the file.",
           "last_validated_release": null
         }
-      ]
+      ],
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "lfm2.5-1.2b-instruct-q8_0",
