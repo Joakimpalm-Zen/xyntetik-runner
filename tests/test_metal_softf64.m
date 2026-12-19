@@ -1,0 +1,365 @@
+// Check NemoChonk's software binary64 against host IEEE arithmetic compiled
+// without fast math or contraction. Check every bit except NaN payloads.
+// Integer conversion has explicit saturation rules for out-of-range values.
+// Exercise signed zeros, subnormals, infinities, exact and near ties,
+// cancellation, kernel inputs and random finite bit patterns.
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <float.h>
+#include <limits.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "metal_library.h"
+
+static int failures;
+static uint64_t rng = 0x9E3779B97F4A7C15ull;
+static uint64_t r64(void) {
+    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+    return rng;
+}
+static double bd(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }
+static uint64_t db(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
+static float bf(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+static uint32_t fb(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static bool d_isnan(uint64_t u) { return (u & 0x7FFFFFFFFFFFFFFFull) > 0x7FF0000000000000ull; }
+static uint64_t random_finite(void) {
+    for (;;) {
+        uint64_t u = r64();
+        if (((u >> 52) & 0x7FF) != 0x7FF) return u;
+    }
+}
+static double ulp_of(double a) { return nextafter(fabs(a), INFINITY) - fabs(a); }
+
+typedef struct { uint64_t *a, *b; size_t n, cap; } cases;
+static void push(cases *c, uint64_t a, uint64_t b) {
+    if (c->n == c->cap) {
+        c->cap = c->cap ? c->cap * 2 : 4096;
+        c->a = realloc(c->a, sizeof(uint64_t) * c->cap);
+        c->b = realloc(c->b, sizeof(uint64_t) * c->cap);
+        if (!c->a || !c->b) { fprintf(stderr, "cannot allocate arithmetic cases\n"); exit(1); }
+    }
+    c->a[c->n] = a; c->b[c->n] = b; c->n++;
+}
+
+enum { OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_FROM_F32, OP_TO_F32, OP_FROM_I32, OP_TO_I32, OP_CMP };
+static const char *OPNAME[] = { "add", "sub", "mul", "div", "from_f32", "to_f32", "from_i32", "to_i32", "cmp" };
+
+// the host's answer, in the kernel's encoding
+static uint64_t host(int op, uint64_t ua, uint64_t ub) {
+    double a = bd(ua), b = bd(ub);
+    switch (op) {
+    case OP_ADD: return db(a + b);
+    case OP_SUB: return db(a - b);
+    case OP_MUL: return db(a * b);
+    case OP_DIV: return db(a / b);
+    case OP_FROM_F32: return db((double)bf((uint32_t)ua));
+    case OP_TO_F32: return fb((float)a);
+    case OP_FROM_I32: { int32_t i; uint32_t w = (uint32_t)ua; memcpy(&i, &w, 4); return db((double)i); }
+    case OP_TO_I32: {
+        // C's cast in range; the library's stated saturation (0 for a NaN) outside it
+        int32_t v;
+        if (a != a) v = 0;
+        else if (a >= 2147483648.0) v = INT32_MAX;
+        else if (a <= -2147483649.0) v = INT32_MIN;
+        else if (a > -2147483649.0 && a < -2147483648.0) v = INT32_MIN;   // truncates to INT32_MIN
+        else v = (int32_t)a;
+        uint32_t w; memcpy(&w, &v, 4); return w;
+    }
+    case OP_CMP:
+        return (uint64_t)(a < b) | ((uint64_t)(a > b) << 1) | ((uint64_t)(a <= b) << 2) | ((uint64_t)(a >= b) << 3) |
+               ((uint64_t)(a == b) << 4) | ((uint64_t)(a != b) << 5);
+    }
+    return 0;
+}
+
+static bool same(int op, uint64_t got, uint64_t want) {
+    if (op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV || op == OP_FROM_F32 || op == OP_FROM_I32)
+        return got == want || (d_isnan(got) && d_isnan(want));
+    if (op == OP_TO_F32) {
+        uint32_t g = (uint32_t)got, w = (uint32_t)want;
+        return g == w || ((g & 0x7FFFFFFFu) > 0x7F800000u && (w & 0x7FFFFFFFu) > 0x7F800000u);
+    }
+    return got == want;
+}
+
+static void run(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePipelineState> ps, int op, const char *set,
+                const cases *c) {
+    if (c->n == 0 || c->n > UINT32_MAX) { failures++; return; }
+    @autoreleasepool {
+        id<MTLBuffer> ba = [dev newBufferWithBytes:c->a length:8 * c->n options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bb = [dev newBufferWithBytes:c->b length:8 * c->n options:MTLResourceStorageModeShared];
+        id<MTLBuffer> by = [dev newBufferWithLength:8 * c->n options:MTLResourceStorageModeShared];
+        uint32_t uop = (uint32_t)op, un = (uint32_t)c->n;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        if (!ba || !bb || !by || !cb || !e) {
+            fprintf(stderr, "FAIL: cannot allocate Metal resources for %s/%s\n", OPNAME[op], set);
+            exit(1);
+        }
+        [e setComputePipelineState:ps];
+        [e setBuffer:ba offset:0 atIndex:0];
+        [e setBuffer:bb offset:0 atIndex:1];
+        [e setBuffer:by offset:0 atIndex:2];
+        [e setBytes:&uop length:4 atIndex:3];
+        [e setBytes:&un length:4 atIndex:4];
+        [e dispatchThreads:MTLSizeMake(c->n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "FAIL: %s/%s: the command buffer failed\n", OPNAME[op], set);
+            failures++;
+        } else {
+            const uint64_t *y = by.contents;
+            size_t bad = 0;
+            for (size_t i = 0; i < c->n; i++) {
+                uint64_t want = host(op, c->a[i], c->b[i]);
+                if (!same(op, y[i], want)) {
+                    if (bad < 5)
+                        fprintf(stderr, "FAIL: %s/%s case %zu: a %016llx b %016llx -> got %016llx want %016llx\n",
+                                OPNAME[op], set, i, (unsigned long long)c->a[i], (unsigned long long)c->b[i],
+                                (unsigned long long)y[i], (unsigned long long)want);
+                    bad++;
+                }
+            }
+            if (bad) failures++;
+            printf("%-9s %-14s %8zu cases, %zu differ\n", OPNAME[op], set, c->n, bad);
+        }
+        [ba release]; [bb release]; [by release];
+    }
+}
+
+static void edge_values(cases *v) {
+    static const uint64_t raw[] = {
+        0x0000000000000000ull, 0x0000000000000001ull, 0x0000000000000002ull, 0x0000000000000003ull,
+        0x000FFFFFFFFFFFFFull, 0x0008000000000000ull, 0x0010000000000000ull, 0x0010000000000001ull,
+        0x001FFFFFFFFFFFFFull, 0x3CA0000000000000ull, 0x3CB0000000000000ull, 0x3FE0000000000000ull,
+        0x3FEFFFFFFFFFFFFFull, 0x3FF0000000000000ull, 0x3FF0000000000001ull, 0x3FF8000000000000ull,
+        0x3FFFFFFFFFFFFFFFull, 0x4000000000000000ull, 0x4008000000000000ull, 0x4340000000000000ull,
+        0x4340000000000001ull, 0x4330000000000001ull, 0x7FE0000000000000ull, 0x7FEFFFFFFFFFFFFFull,
+        0x7FF0000000000000ull, 0x7FF8000000000000ull, 0x7FF4000000000001ull,
+    };
+    for (size_t i = 0; i < sizeof raw / sizeof *raw; i++) { push(v, raw[i], 0); push(v, raw[i] | (1ull << 63), 0); }
+    static const double k[] = {
+        6.93147180369123816490e-01, 1.90821492927058770002e-10, 1.44269504088896338700e+00, 1.0 / 6227020800.0,
+        1.0 / 6.0, 1.0 / 3.0, 2.0 / 15.0, 1.4142135623730951, 6.93147180559945309417e-01, 709.0, 745.0, 89.0,
+        104.0, 20.0, 1e-4, 1e300, 1e-300, 3.141592653589793, 0.0625, 16.0, 127.0, 1e308, 2.2250738585072014e-308,
+        4.9406564584124654e-324 * 7, 1000.0, 1023.0, 1074.0,
+    };
+    for (size_t i = 0; i < sizeof k / sizeof *k; i++) { push(v, db(k[i]), 0); push(v, db(-k[i]), 0); }
+}
+
+static void binary_sets(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePipelineState> ps, int op) {
+    cases v = {0}, c = {0};
+    edge_values(&v);
+    for (size_t i = 0; i < v.n; i++)
+        for (size_t j = 0; j < v.n; j++) push(&c, v.a[i], v.a[j]);
+    run(dev, q, ps, op, "edge pairs", &c);
+    c.n = 0;
+    if (op == OP_ADD || op == OP_SUB) {
+        // exact ties: b a half-integer number of a's ulps (both exactly representable), and near ties a b-ulp off
+        for (int i = 0; i < 200000; i++) {
+            double a = bd(random_finite());
+            if (fabs(a) > 1e300 || fabs(a) < 1e-290 || a != a) continue;
+            double u = ulp_of(a);
+            double k = (double)(r64() % 9) + 0.5;
+            double b = u * k;
+            if (op == OP_SUB) b = -b;
+            if (r64() & 1) b = -b;
+            push(&c, db(a), db(b));
+            push(&c, db(a), db(nextafter(b, INFINITY)));
+            push(&c, db(a), db(nextafter(b, -INFINITY)));
+        }
+        run(dev, q, ps, op, "ties", &c);
+        c.n = 0;
+        // cancellation: a and its neighbours a few ulps away, and a scaled by 1 +- 2^-k
+        for (int i = 0; i < 200000; i++) {
+            double a = bd(random_finite());
+            if (a != a || isinf(a)) continue;
+            double b = a;
+            int steps = (int)(r64() % 7);
+            for (int s = 0; s < steps; s++) b = nextafter(b, (r64() & 1) ? INFINITY : -INFINITY);
+            if (op == OP_ADD) b = -b;
+            push(&c, db(a), db(b));
+            double b2 = a * (1.0 + ldexp(1.0, -(int)(r64() % 60) - 1));
+            push(&c, db(a), db(op == OP_ADD ? -b2 : b2));
+        }
+        run(dev, q, ps, op, "cancellation", &c);
+        c.n = 0;
+    }
+    if (op == OP_MUL) {
+        // exact ties: two 27-bit odd significands whose product is 54 bits and odd (halfway at 53), and near ties
+        for (int i = 0; i < 300000; i++) {
+            uint64_t p = (1ull << 26) | (r64() & ((1ull << 26) - 1)) | 1ull;
+            uint64_t s = (1ull << 26) | (r64() & ((1ull << 26) - 1)) | 1ull;
+            int ea = (int)(r64() % 1200) - 600, eb = (int)(r64() % 1200) - 600;
+            double a = ldexp((double)p, ea), b = ldexp((double)s, eb);
+            if (r64() & 1) a = -a;
+            push(&c, db(a), db(b));
+            push(&c, db(a), db(nextafter(b, INFINITY)));
+            push(&c, db(nextafter(a, -INFINITY)), db(b));
+        }
+        run(dev, q, ps, op, "ties", &c);
+        c.n = 0;
+    }
+    if (op == OP_DIV) {
+        // subnormal ties: an odd multiple of 2^-1074 halved, and near it
+        for (int i = 0; i < 100000; i++) {
+            uint64_t k = (r64() % (1ull << 53)) | 1ull;
+            double a = bd(k);
+            push(&c, db(a), db(2.0));
+            push(&c, db(a), db(4.0));
+            push(&c, db(nextafter(a, INFINITY)), db(2.0));
+            push(&c, db(a), db(nextafter(2.0, 0.0)));
+        }
+        run(dev, q, ps, op, "subnormal ties", &c);
+        c.n = 0;
+    }
+    // results in and around the subnormal range
+    for (int i = 0; i < 300000; i++) {
+        double a = ldexp((double)(r64() % (1ull << 53)) + 1.0, -(int)(r64() % 600) - 560);
+        double b = ldexp((double)(r64() % (1ull << 53)) + 1.0, (op == OP_DIV ? 1 : -1) * ((int)(r64() % 600) - 20) - 53);
+        if (r64() & 1) b = -b;
+        push(&c, db(a), db(b));
+    }
+    run(dev, q, ps, op, "subnormal", &c);
+    c.n = 0;
+    // the kernels' domains: exp's reduced argument against its coefficients, k * ln2 splits, the clamped inputs of
+    // exp and softplus, tanh's (e - 1) / (e + 1)
+    for (int i = 0; i < 400000; i++) {
+        double r = ((double)(r64() >> 11) / 4503599627370496.0 - 1.0) * 0.36;
+        double coef = 1.0 / (double)(1 + r64() % 13);
+        double x = ((double)(r64() >> 11) / 9007199254740992.0) * 1454.0 - 745.0;
+        double k = (double)((int)(x * 1.44269504088896338700));
+        double e = exp(((double)(r64() >> 11) / 9007199254740992.0) * 80.0 - 40.0);
+        switch (i % 4) {
+        case 0: push(&c, db(r), db(coef)); break;
+        case 1: push(&c, db(x), db(k * 6.93147180369123816490e-01)); break;
+        case 2: push(&c, db(e - 1.0), db(e + 1.0)); break;
+        default: push(&c, db(x), db(1.44269504088896338700)); break;
+        }
+    }
+    run(dev, q, ps, op, "kernel domain", &c);
+    c.n = 0;
+    for (int i = 0; i < 1000000; i++) push(&c, random_finite(), random_finite());
+    run(dev, q, ps, op, "random", &c);
+    free(c.a); free(c.b); free(v.a); free(v.b);
+}
+
+static void conversion_sets(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePipelineState> ps) {
+    cases c = {0};
+    static const uint32_t fspec[] = { 0x00000000u, 0x00000001u, 0x007FFFFFu, 0x00800000u, 0x3F800000u, 0x3F800001u,
+                                      0x7F7FFFFFu, 0x7F800000u, 0x7FC00000u, 0x7FA00001u, 0x00400000u };
+    for (size_t i = 0; i < sizeof fspec / sizeof *fspec; i++) {
+        push(&c, fspec[i], 0);
+        push(&c, fspec[i] | 0x80000000u, 0);
+    }
+    for (int i = 0; i < 1000000; i++) {
+        uint32_t u = (uint32_t)r64();
+        if (((u >> 23) & 0xFF) == 0xFF) continue;
+        push(&c, u, 0);
+    }
+    run(dev, q, ps, OP_FROM_F32, "classes+random", &c);
+    c.n = 0;
+    // A tie that carries into each normal exponent, and its two neighbours.
+    // Include the boundary from the largest subnormal to the smallest normal.
+    for (uint32_t exp = 1; exp < 255; exp++) {
+        const uint32_t u = exp << 23;
+        const double mid = ((double)bf(u - 1) + (double)bf(u)) * 0.5;
+        for (int sign = -1; sign <= 1; sign += 2) {
+            push(&c, db(sign * nextafter(mid, 0.0)), 0);
+            push(&c, db(sign * mid), 0);
+            push(&c, db(sign * nextafter(mid, INFINITY)), 0);
+        }
+    }
+    run(dev, q, ps, OP_TO_F32, "exponent carry", &c);
+    c.n = 0;
+    // to float: ties halfway between neighbouring floats, near ties, overflow and underflow boundaries, random
+    for (int i = 0; i < 400000; i++) {
+        uint32_t u = (uint32_t)r64() & 0x7FFFFFFFu;
+        if (u >= 0x7F7FFFFFu) continue;
+        float f = bf(u), g = nextafterf(f, INFINITY);
+        if (isinf(g)) continue;
+        double mid = ((double)f + (double)g) * 0.5;   // exact: one bit past float precision
+        if (r64() & 1) mid = -mid;
+        push(&c, db(mid), 0);
+        push(&c, db(nextafter(mid, INFINITY)), 0);
+        push(&c, db(nextafter(mid, -INFINITY)), 0);
+    }
+    static const double dspec[] = {
+        3.4028234663852886e38, 3.4028235677973366e38, 3.4028235677973362e38, 3.4028235677973370e38, 1e39,
+        1.401298464324817e-45, 7.006492321624085e-46, 7.006492321624087e-46, 7.006492321624084e-46,
+        2.1019476964872256e-45, 1.1754943508222875e-38, 1.1754942106924411e-38, 1e-50, 1e-320, 0.0, 1.0,
+    };
+    for (size_t i = 0; i < sizeof dspec / sizeof *dspec; i++) { push(&c, db(dspec[i]), 0); push(&c, db(-dspec[i]), 0); }
+    for (int i = 0; i < 400000; i++) push(&c, random_finite(), 0);
+    run(dev, q, ps, OP_TO_F32, "ties+bounds+rnd", &c);
+    c.n = 0;
+    static const int32_t ispec[] = { 0, 1, -1, 2, -2, INT32_MAX, INT32_MIN, INT32_MAX - 1, INT32_MIN + 1, 1 << 30 };
+    for (size_t i = 0; i < sizeof ispec / sizeof *ispec; i++) { uint32_t w; memcpy(&w, &ispec[i], 4); push(&c, w, 0); }
+    for (int i = 0; i < 200000; i++) push(&c, (uint32_t)r64(), 0);
+    run(dev, q, ps, OP_FROM_I32, "extremes+random", &c);
+    c.n = 0;
+    static const double tspec[] = { 0.0, 0.5, 0.9999999999999999, 1.0, 1.5, 2.5, 2147483647.0, 2147483647.5,
+                                    2147483648.0, -2147483648.0, -2147483648.5, -2147483649.0, 1e10, 4.9e-324 };
+    for (size_t i = 0; i < sizeof tspec / sizeof *tspec; i++) { push(&c, db(tspec[i]), 0); push(&c, db(-tspec[i]), 0); }
+    push(&c, 0x7FF0000000000000ull, 0); push(&c, 0xFFF0000000000000ull, 0); push(&c, 0x7FF8000000000000ull, 0);
+    for (int i = 0; i < 300000; i++) {
+        double x = ((double)(r64() >> 11) / 4503599627370496.0 - 1.0) * 2200.0;   // exp's k range and beyond
+        double h = (double)((int64_t)r64() % 2147483647) + ((r64() & 1) ? 0.5 : 0.0);
+        push(&c, db(x), 0);
+        push(&c, db(h), 0);
+    }
+    run(dev, q, ps, OP_TO_I32, "trunc", &c);
+    c.n = 0;
+    cases v = {0};
+    edge_values(&v);
+    for (size_t i = 0; i < v.n; i++)
+        for (size_t j = 0; j < v.n; j++) push(&c, v.a[i], v.a[j]);
+    for (int i = 0; i < 300000; i++) {
+        uint64_t a = random_finite();
+        push(&c, a, (r64() & 3) == 0 ? a : random_finite());
+    }
+    run(dev, q, ps, OP_CMP, "edge+random", &c);
+    free(c.a); free(c.b); free(v.a); free(v.b);
+}
+
+#include "test_stdout.h"
+int main(void) {
+    test_stdout_by_line();
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) {
+            printf("metal softf64: skipped (no Metal device)\n");
+            return 0;
+        }
+        char why[512] = "";
+        id<MTLLibrary> lib = nc_library(dev, why, sizeof why);
+        if (!lib) {
+            fprintf(stderr, "FAIL: NemoChonk's library does not compile: %s\n", why);
+            return 1;
+        }
+        NSError *err = nil;
+        id<MTLFunction> fn = [lib newFunctionWithName:@"k_nc_f64_ops"];
+        id<MTLComputePipelineState> ps = fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+        if (!ps) {
+            fprintf(stderr, "FAIL: no pipeline for k_nc_f64_ops\n");
+            return 1;
+        }
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        for (int op = OP_ADD; op <= OP_DIV; op++) binary_sets(dev, q, ps, op);
+        conversion_sets(dev, q, ps);
+        [q release]; [ps release]; [fn release]; [lib release]; [dev release];
+    }
+    if (failures) {
+        fprintf(stderr, "metal softf64: %d sets differ from the host's binary64\n", failures);
+        return 1;
+    }
+    printf("metal softf64: add, sub, mul, div, conversions and comparisons bit-identical to the host's binary64 "
+           "(NaN as NaN) on every set\n");
+    return 0;
+}

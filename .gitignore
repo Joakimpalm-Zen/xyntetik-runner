@@ -371,6 +371,8 @@ test-metal-act
 test-metal-act.exe
 test-metal-kquants
 test-metal-kquants.exe
+test-metal-softf64
+test-metal-softf64.exe
 test-autofit
 test-autofit.exe
 test-qwen4-ple

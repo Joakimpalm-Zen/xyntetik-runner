@@ -27,12 +27,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TARGETS = [
     ("embed-metal.py", os.path.join("src", "kernels_metal.h")),
     ("embed-metal-ink2.py", os.path.join("src", "kernels_metal_ink2.h")),   # R4.48.71: Inkling 2's library
+    ("embed-metal-nc.py", os.path.join("src", "kernels_metal_nc.h")),       # NemoChonk's library
     ("embed-ptx.py", os.path.join("src", "kernels_ptx.h")),
 ]
 
 SOURCES = {
     "embed-metal.py": os.path.join("src", "kernels.metal"),
     "embed-metal-ink2.py": os.path.join("src", "kernels_ink2.metal"),
+    "embed-metal-nc.py": os.path.join("src", "kernels_nc.metal"),
     "embed-ptx.py": os.path.join("src", "kernels.ptx"),
 }
 
