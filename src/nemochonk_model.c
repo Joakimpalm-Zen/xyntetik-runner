@@ -1798,12 +1798,10 @@ static void nc_pack_all_dense(nc_rt *rt, nc_arena_packer *pk) {
 
 #ifdef RUNNER_GPU_METAL
 #define NC_DEV_ROUTE  "metal"
+#define NC_DEV_NAME   "metal"
 #define NC_DEV_BANNER "metal+cpu(warm)"
 
-// The device kernels this load runs: the trunk's always; the MXFP4 expert pair and the Q8 requantizer when hot
-// experts or PCIe-streamed groups are asked for; the MTP set when the drafter is bound (its experts are device-hot).
-// A device that lacks one declines the load, saying which (the Metal device path is partial: no expert or MTP
-// kernels yet, so --hot-experts 0 and no MTP keep the trunk there and the routed experts on the CPU).
+// Until the MTP kernels are available, a load that binds the drafter stays on the CPU.
 static bool nc_device_covers(nc_rt *rt, gpu_nc *g) {
     const nemochonk_shape *sh = &rt->s;
     bool hot_any = rt->pcie_frac > 0.0f || rt->mtp_bound;
@@ -1841,6 +1839,7 @@ static bool nc_device_covers(nc_rt *rt, gpu_nc *g) {
 
 #else
 #define NC_DEV_ROUTE  "sm_120"
+#define NC_DEV_NAME   "cuda(sm_120)"
 #define NC_DEV_BANNER "cuda(sm_120)+cpu(warm)"
 #endif
 
@@ -2234,15 +2233,30 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
     for (int b = 0; rt->on_cuda && b < sh->n_trunk; b++) {
         if (sh->block_ffn[b] == 'E') { hot_rep = (int)sh->eff_hot[b]; break; }
     }
+    // The whole expert placement: each trunk MoE layer's hot experts run on the device, the rest on the CPU workers
+    // (all of them after a fallback); the MTP block's experts run where the MTP block does. The backend names the CPU
+    // half only when some layer keeps experts there: an all-hot load is the device's alone.
+    long exp_dev = 0, exp_cpu = 0;
+    for (int b = 0; b < sh->n_trunk; b++) {
+        if (sh->block_ffn[b] != 'E') continue;
+        const long hot = rt->on_cuda ? (long)sh->eff_hot[b] : 0;
+        exp_dev += hot;
+        exp_cpu += (long)sh->n_expert - hot;
+    }
+    char mtp_place[64] = "";
+    if (rt->mtp_bound)
+        snprintf(mtp_place, sizeof mtp_place, "; MTP block: %d on the %s", sh->n_expert, rt->on_cuda ? "device" : "CPU");
     snprintf(rt->route_detail, sizeof rt->route_detail,
              "%s,mxfp4_q8_canon,fp8_dsa",
              rt->on_cuda ? NC_DEV_ROUTE : "cpu");
     fprintf(stderr, "nemochonk: %d trunk blocks (%d GDP, %d MQA, %d DenseFFN, %d Shortcut-MoE), "
-                    "backend=%s, hot=%d/%d experts, -c %d -b %d -t %d\n",
+                    "backend=%s, hot=%d/%d experts, -c %d -b %d -t %d, routed experts: %ld on the device, %ld on "
+                    "the CPU (%d MoE layers x %d)%s\n",
             sh->n_trunk, sh->n_gdp_blocks, sh->n_mqa_blocks,
             sh->n_dense_ffn_blocks, sh->n_moe_blocks,
-            rt->on_cuda ? NC_DEV_BANNER : "cpu",
-            hot_rep, sh->n_expert, rt->n_ctx, rt->n_batch, rt->n_threads);
+            rt->on_cuda ? (exp_cpu > 0 ? NC_DEV_BANNER : NC_DEV_NAME) : "cpu",
+            hot_rep, sh->n_expert, rt->n_ctx, rt->n_batch, rt->n_threads,
+            exp_dev, exp_cpu, sh->n_moe_blocks, sh->n_expert, mtp_place);
     return true;
 }
 

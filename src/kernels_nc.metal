@@ -1378,3 +1378,77 @@ kernel void nc_moe_combine_topk(device const float *exp_out [[buffer(0)]], devic
     for (int kk = 0; kk < K_used; kk++) acc = nc_fadd(acc, nc_fmul(wt[kk], et[ulong(kk) * ulong(moe_latent)]));
     routed_lat_out[idx] = acc;
 }
+
+// MXFP4 expert products (the device-hot experts): E2M1 codes doubled and biased (+12) in a byte table, the block's
+// integer dot with the canonical Q8 activation exact (dp4a's sum in plain integers: no product or sum rounds), less
+// 12 times the activation's code sum; then CUDA's 8-lane float chain and shuffle tree
+struct nc_hot_task { int tok_idx; int pick_k; int slot; int pad; };
+
+static inline uint nc_e2m1_u8(uint c) {
+    const ulong lut_lo = 0x181412100F0E0D0Cul, lut_hi = 0x00040608090A0B0Cul;
+    const ulong w = (c & 8u) ? lut_hi : lut_lo;
+    return uint((w >> ((c & 7u) * 8u)) & 0xFFul);
+}
+static inline float nc_e8m0_half_to_f32(uchar e) {
+    if (e == 0u) return as_type<float>(0x00200000u);
+    if (e == 1u) return as_type<float>(0x00400000u);
+    if (e == 255u) return as_type<float>(0x7F800000u);
+    return as_type<float>(uint(e - 1u) << 23);
+}
+static inline int nc_mxfp4_block_dot_i32(device const uchar *qs16, device const nc_q8_block *xb) {
+    int acc = 0;
+    for (int j = 0; j < 16; j++) {
+        acc += int(nc_e2m1_u8(uint(qs16[j]) & 0xFu)) * int(xb->qs[j]);
+        acc += int(nc_e2m1_u8(uint(qs16[j]) >> 4)) * int(xb->qs[j + 16]);
+    }
+    return acc - 12 * xb->sum_q;
+}
+
+kernel void nc_mxfp4_hot_w1_act(device const uchar *w1_hot [[buffer(0)]], device const nc_q8_block *zq [[buffer(1)]],
+                                device const nc_hot_task *tasks [[buffer(2)]], device float *hot_h_out [[buffer(3)]],
+                                constant int &moe_latent [[buffer(4)]], constant int &n_ff_exp [[buffer(5)]],
+                                constant int &n_tasks [[buffer(6)]], NC_IDS) {
+    const int lane8 = int(tpt.x & 7u), row = int(tgp.x) * 32 + int(tpt.x >> 3), task_id = int(tgp.y);
+    if (row >= n_ff_exp || task_id >= n_tasks) return;
+    const nc_hot_task tk = tasks[task_id];
+    const int n_blocks = moe_latent >> 5;
+    const ulong row_bytes = ulong(n_blocks) * 17ul, slice_bytes = ulong(n_ff_exp) * row_bytes;
+    device const uchar *wrow = w1_hot + ulong(tk.slot) * slice_bytes + ulong(row) * row_bytes;
+    device const nc_q8_block *xb_row = zq + ulong(tk.tok_idx) * ulong(n_blocks);
+    float acc = 0.0f;
+    for (int b = lane8; b < n_blocks; b += 8) {
+        device const uchar *wb = wrow + ulong(b) * 17ul;
+        const int ib = nc_mxfp4_block_dot_i32(wb + 1, &xb_row[b]);
+        const float sc = nc_fmul(nc_e8m0_half_to_f32(wb[0]), xb_row[b].d);
+        acc = nc_fadd(acc, nc_fmul(float(ib), sc));
+    }
+    acc = nc_fadd(acc, nc_shfl_down_f(acc, 4));
+    acc = nc_fadd(acc, nc_shfl_down_f(acc, 2));
+    acc = nc_fadd(acc, nc_shfl_down_f(acc, 1));
+    if (lane8 == 0) hot_h_out[ulong(task_id) * ulong(n_ff_exp) + ulong(row)] = nc_clamped_relu2_val(acc);
+}
+
+kernel void nc_mxfp4_hot_w2(device const uchar *w2_hot [[buffer(0)]], device const nc_q8_block *hot_hq [[buffer(1)]],
+                            device const nc_hot_task *tasks [[buffer(2)]], device float *exp_out [[buffer(3)]],
+                            constant int &n_ff_exp [[buffer(4)]], constant int &moe_latent [[buffer(5)]],
+                            constant int &K_used [[buffer(6)]], constant int &n_tasks [[buffer(7)]], NC_IDS) {
+    const int lane8 = int(tpt.x & 7u), row = int(tgp.x) * 32 + int(tpt.x >> 3), task_id = int(tgp.y);
+    if (row >= moe_latent || task_id >= n_tasks) return;
+    const nc_hot_task tk = tasks[task_id];
+    const int n_blocks = n_ff_exp >> 5;
+    const ulong row_bytes = ulong(n_blocks) * 17ul, slice_bytes = ulong(moe_latent) * row_bytes;
+    device const uchar *wrow = w2_hot + ulong(tk.slot) * slice_bytes + ulong(row) * row_bytes;
+    device const nc_q8_block *xb_row = hot_hq + ulong(task_id) * ulong(n_blocks);
+    float acc = 0.0f;
+    for (int b = lane8; b < n_blocks; b += 8) {
+        device const uchar *wb = wrow + ulong(b) * 17ul;
+        const int ib = nc_mxfp4_block_dot_i32(wb + 1, &xb_row[b]);
+        const float sc = nc_fmul(nc_e8m0_half_to_f32(wb[0]), xb_row[b].d);
+        acc = nc_fadd(acc, nc_fmul(float(ib), sc));
+    }
+    acc = nc_fadd(acc, nc_shfl_down_f(acc, 4));
+    acc = nc_fadd(acc, nc_shfl_down_f(acc, 2));
+    acc = nc_fadd(acc, nc_shfl_down_f(acc, 1));
+    if (lane8 == 0)
+        exp_out[(ulong(tk.tok_idx) * ulong(K_used) + ulong(tk.pick_k)) * ulong(moe_latent) + ulong(row)] = acc;
+}

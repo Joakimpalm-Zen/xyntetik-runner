@@ -105,7 +105,7 @@ INKLING_BANNER_RE = re.compile(
 # the card. On the host route the same line says backend=cpu, which is no
 # statement that a device took the model.
 NEMOCHONK_BANNER_RE = re.compile(
-    r"^nemochonk: [^\r\n]*, backend=(cuda)\(sm_120\)\+cpu\(warm\), [^\r\n]*$", re.M)
+    r"^nemochonk: [^\r\n]*, backend=(cuda)\(sm_120\)(?:\+cpu\(warm\))?, [^\r\n]*$", re.M)
 QWEN4_METAL_BANNER_RE = re.compile(
     r"^gpu: Qwen4 (Metal) projections active; Metal attention and Metal DeltaNet recurrence$", re.M)
 THREADS_RE = re.compile(r"^loaded .*\| (\d+) threads\b", re.M)

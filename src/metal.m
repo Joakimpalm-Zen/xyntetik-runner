@@ -8576,8 +8576,8 @@ static const struct { const char *name, *args; } NC_MTL_K[GPU_NC_K_COUNT] = {
     [GPU_NC_K_MQA_DENSE]      = { NULL, "ppppiiii" },
     [GPU_NC_K_MOE_ROUTE]      = { "nc_moe_route_and_quant", "pnppwwwfiiiie" },
     [GPU_NC_K_QUANT_Q8]       = { "nc_quantize_q8_rows", "pwii" },
-    [GPU_NC_K_MXFP4_W1]       = { NULL, "pppwiii" },
-    [GPU_NC_K_MXFP4_W2]       = { NULL, "pppwiiii" },
+    [GPU_NC_K_MXFP4_W1]       = { "nc_mxfp4_hot_w1_act", "pppwiii" },
+    [GPU_NC_K_MXFP4_W2]       = { "nc_mxfp4_hot_w2", "pppwiiii" },
     [GPU_NC_K_MOE_COMB]       = { "nc_moe_combine_topk", "ppwiii" },
     [GPU_NC_K_LAYERNORM]      = { "nc_layernorm_rows", "pppwfii" },
     [GPU_NC_K_MQA_STORE_FP8]  = { "nc_mqa_store_fp8", "pppwwwwwiiii" },
@@ -8830,12 +8830,11 @@ static bool nc_launch_contract(gpu_nc *g, int kid, void **args, unsigned gx, uns
     case GPU_NC_K_MXFP4_W1: case GPU_NC_K_MXFP4_W2: {
         // W1: w1, zq, tasks, h_out, lat, n_ff, n_tasks; W2: w2, hq, tasks, exp_out, n_ff, lat, K_used, n_tasks
         const bool w1 = kid == GPU_NC_K_MXFP4_W1;
-        const int64_t in_w = w1 ? NC_I(4) : NC_I(4), out_w = w1 ? NC_I(5) : NC_I(5), nt = w1 ? NC_I(6) : NC_I(7);
+        const int64_t width = NC_I(4), rows = NC_I(5), nt = w1 ? NC_I(6) : NC_I(7);
         const int64_t Ku = w1 ? 0 : NC_I(6);
-        NC_POS(in_w, out_w, nt);
+        NC_POS(width, rows, nt);
         if (!w1) NC_POS(Ku);
         // W1 reads lat-wide rows into n_ff outputs; W2 reads n_ff-wide rows into lat outputs
-        const int64_t rows = w1 ? out_w : out_w, width = w1 ? in_w : in_w;
         if (width % 32) nc_fail(&c, "the input width is not whole 32-blocks");
         if (c.bad) break;
         const uint64_t row_b = nc_m(&c, (uint64_t)width / 32, 17), slice_b = nc_m(&c, (uint64_t)rows, row_b);

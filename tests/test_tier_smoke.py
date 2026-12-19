@@ -218,20 +218,24 @@ def nemochonk_cuda(world, where, architecture="nemochonk"):
     return env
 
 
-def test_the_nemochonk_load_summary_records_a_cuda_cell(world):
-    env = nemochonk_cuda(world, "cuda(sm_120)+cpu(warm)")
+@pytest.mark.parametrize("where", ["cuda(sm_120)+cpu(warm)",   # hot experts on the device, warm on the CPU
+                                   "cuda(sm_120)"])            # every expert hot: the device's alone
+def test_the_nemochonk_load_summary_records_a_cuda_cell(world, where):
+    env = nemochonk_cuda(world, where)
     assert smoke(world, "--backend", "cuda", "--pin", env=env).returncode == 0
     r = smoke(world, "--backend", "cuda", "--record", env=env)
     assert r.returncode == 0, r.stdout
     assert mt.load(world["roster"])["rows"][0]["backends"]["cuda"]["result"] == "pass"
     assert result(world)["banner"].startswith("nemochonk: 40 trunk blocks ")
-    assert "backend=cuda(sm_120)+cpu(warm)" in result(world)["banner"]
+    assert f"backend={where}," in result(world)["banner"]
 
 
 @pytest.mark.parametrize("where,architecture,fallback", [
     ("cpu", "nemochonk", False),                      # the family's host route says so itself
     ("cuda(sm_120)+cpu(warm)", "llama", False),       # another architecture's line is not evidence
     ("cuda(sm_120)+cpu(warm)", "nemochonk", True),    # a load that fell back, whatever printed
+    ("metal+cpu(warm)", "nemochonk", False),          # the Metal route (test-only admission) is not a CUDA cell
+    ("metal", "nemochonk", False),
 ])
 def test_nemochonk_cuda_is_never_recorded_from_the_host_route(world, where, architecture, fallback):
     env = nemochonk_cuda(world, where, architecture)

@@ -395,6 +395,14 @@ static bool run_model_arm(const char *gguf_path, int hot_exp, bool gpu_off, bool
         assert(model_nemochonk_moe_layers(&m) == 2);
         assert(model_nemochonk_moe_host_layers(&m) == model_nemochonk_moe_layers(&m));
         assert(model_nemochonk_moe_hot_total(&m) == 0);
+    } else if (hot_exp >= 0) {
+        // on the device: each MoE layer's hot experts there, its warm ones on the CPU; all-hot leaves no host layer
+        // and puts the whole model on the device
+        const int nl = model_nemochonk_moe_layers(&m), hot = hot_exp < 16 ? hot_exp : 16;
+        assert(nl == 2);
+        assert(model_nemochonk_moe_hot_total(&m) == nl * hot);
+        assert(model_nemochonk_moe_host_layers(&m) == (hot < 16 ? nl : 0));
+        assert(model_weights_on_device(&m) == (hot == 16));
     }
     if (solo_steps) {
         for (int t = 0; t < n_toks; t++) {
@@ -497,6 +505,43 @@ static void test_metal_router(gpu_nc *g) {
 
 // Handles belong to one device context. An interior slice may reach the
 // last byte of a live allocation, but cannot cross it or survive its free.
+// The large expert comparison mixes normal and subnormal scales, so a flushed term can disappear
+// in the sum. Isolate all 16 codes in W2, with each scale contributing to the output by itself.
+static void test_metal_expert_scales(gpu_nc *g) {
+    enum { ROWS = 32 };
+    uint8_t w[ROWS][17] = {0};
+    nc_q8_block q = { .d = 1.0f, .sum_q = 128, .qs = { [0] = 1, [31] = 127 } };
+    int32_t task[4] = {0};
+    uint32_t got[ROWS];
+    const int twice[8] = {0, 1, 2, 3, 4, 6, 8, 12};
+    for (int i = 0; i < ROWS; ++i) {
+        w[i][0] = (uint8_t)(i / 16);
+        w[i][1] = (uint8_t)(i % 16);
+    }
+    uint64_t dw, dq, dt, dout;
+    assert(gpu_nc_alloc(g, &dw, sizeof w) && gpu_nc_alloc(g, &dq, sizeof q));
+    assert(gpu_nc_alloc(g, &dt, sizeof task) && gpu_nc_alloc(g, &dout, sizeof got));
+    assert(gpu_nc_htod(g, dw, w, sizeof w) && gpu_nc_htod(g, dq, &q, sizeof q));
+    assert(gpu_nc_htod(g, dt, task, sizeof task));
+    int width = 32, rows = ROWS, picks = 1, tasks = 1;
+    void *args[] = { &dw, &dq, &dt, &dout, &width, &rows, &picks, &tasks };
+    assert(gpu_nc_launch(g, GPU_NC_K_MXFP4_W2, 1, 1, 1, 256, 1, 1, 0, 0, args));
+    assert(gpu_nc_dtoh(g, got, dout, sizeof got));
+    for (int i = 0; i < ROWS; ++i) {
+        // E8M0 0 and 1 mean 2^-127 and 2^-126. The E2M1 grid above uses half units.
+        const int magnitude = twice[i & 7];
+        float want = (float)((i & 8) && magnitude ? -magnitude : magnitude) * (i < 16 ? 0x1p-128f : 0x1p-127f);
+        uint32_t bits;
+        memcpy(&bits, &want, sizeof bits);
+        assert(got[i] == bits);
+    }
+    gpu_nc_free_ptr(g, dw);
+    gpu_nc_free_ptr(g, dq);
+    gpu_nc_free_ptr(g, dt);
+    gpu_nc_free_ptr(g, dout);
+    puts("ok: Metal MXFP4 expert output preserves isolated E8M0 scales 0 and 1");
+}
+
 static void test_metal_buffer_lifetime(void) {
     const char *sw = getenv("RUNNER_TEST_NC_METAL");
     if (!sw || strcmp(sw, "1")) return;
@@ -504,6 +549,7 @@ static void test_metal_buffer_lifetime(void) {
     assert(a && b);
     test_metal_norm_order(a);
     test_metal_router(a);
+    test_metal_expert_scales(a);
     long start = gpu_live_buffers();
     uint64_t x = 0, y = 0, z = 1;
     assert(gpu_nc_alloc(a, &x, 16) && gpu_nc_alloc(b, &y, 16));
@@ -746,13 +792,16 @@ static void test_end_to_end_hot_warm_invariance(void) {
 
 #ifdef RUNNER_GPU_METAL
     // The Metal device path under its test-only admission (RUNNER_TEST_NC_METAL=1): the trunk on the device and the
-    // routed experts on the CPU (--hot-experts 0; it has no expert kernels yet), solo decode and batched prefill.
+    // routed experts on the CPU (--hot-experts 0), solo decode and batched prefill; then 3, 6 and 16 of the 16 experts
+    // hot on the device (MXFP4), the rest on the CPU.
     // Each must have run on the device and give the CPU's logits, 0 ULP.
     {
         const char *sw = getenv("RUNNER_TEST_NC_METAL");
         if (sw && !strcmp(sw, "1")) {
-            for (int solo = 0; solo < 2; solo++) {
-                const bool dev = run_model_arm(out_path, 0, false, solo != 0, toks, n_toks, lg_arm, V);
+            static const int dev_hot[] = { 0, 0, 3, 6, 16 };   // the trunk alone, then experts on the device too
+            for (int a = 0; a < 5; a++) {
+                const int solo = a == 1 || a == 3;
+                const bool dev = run_model_arm(out_path, dev_hot[a], false, solo != 0, toks, n_toks, lg_arm, V);
                 assert(dev);
                 if (memcmp(lg_base, lg_arm, sizeof(float) * total_f) != 0) {
                     size_t nd = 0;
@@ -760,12 +809,13 @@ static void test_end_to_end_hot_warm_invariance(void) {
                         if (memcmp(&lg_base[i], &lg_arm[i], 4) != 0 && nd++ < 5)
                             fprintf(stderr, "FAIL: metal %s idx %zu (token %zu): cpu=%a metal=%a\n",
                                     solo ? "solo" : "batched", i, i / (size_t)V, lg_base[i], lg_arm[i]);
-                    fprintf(stderr, "FAIL: metal %s: %zu of %zu logits differ from the CPU\n",
+                    fprintf(stderr, "FAIL: metal hot=%d %s: %zu of %zu logits differ from the CPU\n", dev_hot[a],
                             solo ? "solo" : "batched", nd, total_f);
                     assert(0);
                 }
             }
-            printf("ok: Metal device trunk (experts on the CPU) == CPU 0-ULP, solo and batched\n");
+            printf("ok: Metal device trunk (experts on the CPU) == CPU 0-ULP, solo and batched; hot experts on the "
+                   "device (MXFP4) at 3, 6 and 16 of 16 == CPU 0-ULP\n");
         }
     }
 #endif
