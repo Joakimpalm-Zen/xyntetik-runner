@@ -63,7 +63,7 @@ SOURCE_RULES = [
                  "schema", "schema_int", "schema_tools", "jsre", "jsonmode", "sample", "template",
                  "template_inkling", "registry", "session", "respstore", "kvsnap", "decide", "clef",
                  "nemochonk_fit", "vramreg", "hfhub", "model_roster", "fitjson"}),
-    ("substrate", {"gguf", "tokenizer", "unicode_classes", "unicode_nfc", "npy", "json",
+    ("substrate", {"gguf", "lora_internal", "tokenizer", "unicode_classes", "unicode_nfc", "npy", "json",
                    "compat", "arch", "pe_buildid"}),
     ("production", {"quantize", "derive", "nemochonk", "nemochonk_derive", "ref_logits", "dpo", "tdn_args", "train_lr"}),
     ("proof", {"receipts", "bundle", "provenance", "envelope", "lineage", "train_record", "oms", "ecdsa",
