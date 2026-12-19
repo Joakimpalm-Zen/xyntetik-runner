@@ -4569,6 +4569,7 @@ test-metal:
 	$(MAKE) --no-print-directory test-metal-lfm2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-mellum PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-mm-tol PYTHON="$(PYTHON)"
+	$(MAKE) --no-print-directory test-metal-muse PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-olmo2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-iquants PYTHON="$(PYTHON)"
 	@sh scripts/gate-summary.sh "$$GATE_FAILURES" test-metal
@@ -4755,6 +4756,36 @@ ifeq ($(BUILD_OS),Darwin)
 	done
 else
 	@echo "test-metal-mellum: skipped (not a Metal build)"
+endif
+
+# Muse Glimmer uses attention gates, sandwich norms, a scaled softcapped head and
+# three local layers per global layer. The wide fixture keeps the query narrower
+# than the embedding. Its 96-wide attention output uses Q5_0 in the Q4_K file.
+# Compare scalar logits with CPU, speculative verification with solo steps and
+# tiled prefill with scalar Metal. Each matrix type must actually run.
+.PHONY: test-metal-muse
+test-metal-muse: runner $(TEST_GPU_ID) $(TEST_SPEC_ID) $(TEST_TC_TOL)
+ifeq ($(BUILD_OS),Darwin)
+	@set -e; \
+	$(PYTHON) scripts/make-test-model.py --muse-glimmer --wide test-metal-muse.gguf > /dev/null; \
+	for q in q8_0 q4_k; do \
+	  ./$(RUNNER_EXE) -m test-metal-muse.gguf --quantize test-metal-muse-$$q.gguf --quant $$q > /dev/null 2>&1; done; \
+	for pair in "test-metal-muse.gguf:F32" "test-metal-muse-q8_0.gguf:Q8_0" "test-metal-muse-q4_k.gguf:Q4_K Q5_0"; do \
+	  f=$${pair%%:*}; want=$${pair#*:}; \
+	  $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) $$f > test-metal-muse.out 2>&1 || { cat test-metal-muse.out; exit 1; }; \
+	  ! grep -q 'skipped' test-metal-muse.out || { cat test-metal-muse.out; echo "test-metal-muse: $$f did not run on the device"; exit 1; }; \
+	  echo "$$f: $$(tail -1 test-metal-muse.out)"; \
+	  ./$(TEST_SPEC_ID) $$f | tail -1 | grep -q 'ok (gpu' || { ./$(TEST_SPEC_ID) $$f; exit 1; }; \
+	  ./$(TEST_TC_TOL) $$f > test-metal-muse.out 2>&1 || { cat test-metal-muse.out; exit 1; }; \
+	  grep -q "tc-tol: ok" test-metal-muse.out && ! grep -q "skipped" test-metal-muse.out || \
+	    { cat test-metal-muse.out; exit 1; }; \
+	  for t in $$want; do \
+	    grep -Eq "tc-b64 +TC dispatches:.* $$t=[1-9]" test-metal-muse.out || \
+	      { cat test-metal-muse.out; echo "test-metal-muse: no $$t dispatch on $$f"; exit 1; }; \
+	  done; \
+	done; echo "test-metal-muse: ok"
+else
+	@echo "test-metal-muse: skipped (not a Metal build)"
 endif
 
 # The Mamba-2 hybrids on Metal (R4.10, dense granitehybrid): the scan, the
