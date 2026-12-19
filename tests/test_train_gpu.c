@@ -2350,6 +2350,32 @@ static int metal_products_gate(model_t *m) {
             fw_same += ok && !fw_bad;
             CHECK(!MT[k].cpu_order || (ok && !fw_bad), "%s: the CPU-order forward differs from vec_dot in %d of %d "
                   "values", w.name, fw_bad, B * n_out);
+            // The embedding projection recomputed for the backward uses
+            // mv_rows' dequantized four-lane sum from eight columns on.
+            // Compare the same boundary blocks with that CPU product and
+            // with a double accumulation independent of the tile order.
+            if (B >= 8) {
+                bool tile_ok = gpu_train_ple_mm(m, &w, x, n_in, y, n_out, n_in, n_out, NULL, B);
+                int bad = 0;
+                for (int j = 0; tile_ok && j < n_out; j++) {
+                    float ref[MAXB];
+                    dequant_row(w.type, (const uint8_t *)w.data + (size_t)j * ggml_row_size(w.type, n_in), row, n_in);
+                    vec_dot_f32_multi(row, x, n_in, B, n_in, ref);
+                    for (int c = 0; c < B; c++) {
+                        float got = y[(size_t)c * n_out + j];
+                        double sum = 0, mag = 0;
+                        for (int i = 0; i < n_in; i++) {
+                            double term = (double)row[i] * x[(size_t)c * n_in + i];
+                            sum += term;
+                            mag += fabs(term);
+                        }
+                        bad += b_nonfin(got) || d_nonfin(sum) || memcmp(&ref[c], &got, sizeof got) ||
+                               fabs(got - sum) > mag / 65536;
+                    }
+                }
+                CHECK(tile_ok && !bad, "%s: PLE recompute declined or differed at %d of %d values", w.name,
+                      bad, B * n_out);
+            }
             m->train_dev = false;
             cases++;
         }

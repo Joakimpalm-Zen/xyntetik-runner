@@ -102,7 +102,7 @@ ENTRY_POINTS = ["gpu_available", "gpu_max_working_set", "gpu_init", "gpu_lora_bi
                 "gpu_ink2_bind", "gpu_ink2_put", "gpu_ink2_test_contract", "gpu_ink2_reserve",
                 "gpu_ink2_free", "gpu_ink2_kv_new", "gpu_ink2_kv_free", "gpu_ink2_reserve_attn",
                 "gpu_ink2_attn", "gpu_qwen4_metal_bind", "gpu_qwen4_metal_dn", "gpu_qwen4_metal_attn",
-                "gpu_train_init", "gpu_train_mm"]
+                "gpu_train_init", "gpu_train_mm", "gpu_train_ple_mm"]
 
 
 def _body(source, name):

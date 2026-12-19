@@ -418,6 +418,13 @@ bool   gpu_train_mvt0(model_t *m, const gguf_tensor *w, const float *dy,
 bool   gpu_train_mm(model_t *m, const gguf_tensor *w, const float *x,
                     int x_stride, float *y, int y_stride, int n_in, int n_out,
                     const float *bias, int nb);
+#ifdef RUNNER_GPU_METAL
+// Gemma 4's backward recomputes its per-layer embeddings over the whole
+// window. The CPU uses the dequantized float tile there for wide batches.
+bool   gpu_train_ple_mm(model_t *m, const gguf_tensor *w, const float *x,
+                        int x_stride, float *y, int y_stride, int n_in, int n_out,
+                        const float *bias, int nb);
+#endif
 // R8.24.1: up to GPU_MM_PARTS of those products of ONE input x in one round
 // trip (x sent once, one sync); each part is gpu_train_mm's product bit for
 // bit, the weights taken up in the parts' order. Returns the parts computed,

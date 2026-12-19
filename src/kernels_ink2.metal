@@ -317,6 +317,39 @@ static inline float4 tmm_c4(device const char *q) { return float4((float)q[0], (
 static inline float4 tmm_x4(device const float *x) { return float4(x[0], x[1], x[2], x[3]); }
 static inline float tmm_hsum(float4 a) { return (a.x + a.y) + (a.z + a.w); }
 
+// The backward projects the per-layer embedding inputs again. At eight or
+// more columns the CPU decodes each row before the dot, then accumulates a
+// single four-lane vector (vec_dot_f32_tile on arm64). Use the transposed
+// kernels' decoders and the same fused steps, including the scalar tail.
+#define TMM_PLE_KERNEL(NAME, WFN)                                                                             \
+kernel void NAME(device const uchar *wb [[buffer(0)]], device const float *x [[buffer(1)]],                   \
+                 device float *y [[buffer(2)]], constant tmm_args &a [[buffer(3)]],                           \
+                 uint2 gid [[thread_position_in_grid]]) {                                                     \
+    int j = (int)gid.x, t = (int)gid.y;                                                                       \
+    if (j >= a.n_out || t >= a.nb) return;                                                                    \
+    device const uchar *r = wb + a.w_off + (ulong)j * a.row_bytes;                                            \
+    device const float *xc = x + (ulong)t * a.n_in;                                                           \
+    float4 acc = float4(0.0f);                                                                                \
+    int i = 0;                                                                                                \
+    for (; i + 4 <= a.n_in; i += 4) {                                                                         \
+        float4 w = float4(WFN(r, i), WFN(r, i + 1), WFN(r, i + 2), WFN(r, i + 3));                            \
+        acc = fma(w, tmm_x4(xc + i), acc);                                                                    \
+    }                                                                                                         \
+    float s = tmm_hsum(acc);                                                                                  \
+    for (; i < a.n_in; i++) s = fma(WFN(r, i), xc[i], s);                                                     \
+    y[(ulong)t * a.n_out + j] = s;                                                                            \
+}
+TMM_PLE_KERNEL(k_tmm_ple_f32, tmvt_w_f32)
+TMM_PLE_KERNEL(k_tmm_ple_f16, tmvt_w_f16)
+TMM_PLE_KERNEL(k_tmm_ple_bf16, tmvt_w_bf16)
+TMM_PLE_KERNEL(k_tmm_ple_q8_0, tmvt_w_q8_0)
+TMM_PLE_KERNEL(k_tmm_ple_q4_0, tmvt_w_q4_0)
+TMM_PLE_KERNEL(k_tmm_ple_q4_K, tmvt_w_q4_K)
+TMM_PLE_KERNEL(k_tmm_ple_q5_K, tmvt_w_q5_K)
+TMM_PLE_KERNEL(k_tmm_ple_q6_K, tmvt_w_q6_K)
+TMM_PLE_KERNEL(k_tmm_ple_iq3_s, tmvt_w_iq3_s)
+#undef TMM_PLE_KERNEL
+
 kernel void k_tmm_neon_q8_0(device const uchar *wb [[buffer(0)]], device const float *x [[buffer(1)]],
                             device float *y [[buffer(2)]], constant tmm_args &a [[buffer(3)]],
                             uint2 gid [[thread_position_in_grid]]) {

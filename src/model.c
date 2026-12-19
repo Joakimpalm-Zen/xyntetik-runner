@@ -9725,9 +9725,16 @@ static int mv_exact_cols(void) { return VEC_DOT_MULTI_MAX; }
 static void matvec_b(tpool *tp, float *y, int y_stride, const gguf_tensor *w,
                      const float *x, int x_stride, int n_in, int n_out,
                      const float *bias, int n_batch) {
-    if (t_mv_dev && gpu_train_mm(t_mv_dev, w, x, x_stride, y, y_stride, n_in,
-                                 n_out, bias, n_batch))
-        return;
+    if (t_mv_dev) {
+#ifdef RUNNER_GPU_METAL
+        // Match mv_rows for the backward's PLE recompute. A taped forward
+        // always uses the exact per-column dot, including wide windows.
+        if (w == t_mv_dev->ple_model_proj && !t_mv_exact && n_batch >= MV_SMALL_BATCH) {
+            if (gpu_train_ple_mm(t_mv_dev, w, x, x_stride, y, y_stride, n_in, n_out, bias, n_batch)) return;
+        } else
+#endif
+        if (gpu_train_mm(t_mv_dev, w, x, x_stride, y, y_stride, n_in, n_out, bias, n_batch)) return;
+    }
 #ifdef RUNNER_GPU_METAL
     if (t_mv_metal) {
         int result = gpu_qwen4_metal_mm(t_mv_metal, w, x, x_stride, y, y_stride,

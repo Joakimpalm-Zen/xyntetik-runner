@@ -7145,11 +7145,16 @@ static const struct { int type; const char *name; } TMM_NEON_KERNELS[] = {
     { T_Q8_0, "k_tmm_neon_q8_0" }, { T_Q4_0, "k_tmm_neon_q4_0" },
     { T_Q4_K, "k_tmm_neon_q4_K" }, { T_Q6_K, "k_tmm_neon_q6_K" },
 };
-static const struct { int type; const char *name; } TMVT_KERNELS[] = {
-    { T_F32, "k_tmvt_f32" }, { T_F16, "k_tmvt_f16" }, { T_BF16, "k_tmvt_bf16" },
-    { T_Q5_K, "k_tmvt_q5_K" }, { T_IQ3_S, "k_tmvt_iq3_s" },
-    { T_Q8_0, "k_tmvt_q8_0" }, { T_Q4_0, "k_tmvt_q4_0" },
-    { T_Q4_K, "k_tmvt_q4_K" }, { T_Q6_K, "k_tmvt_q6_K" },
+static const struct { int type; const char *name, *ple; } TMVT_KERNELS[] = {
+    { T_F32, "k_tmvt_f32", "k_tmm_ple_f32" },
+    { T_F16, "k_tmvt_f16", "k_tmm_ple_f16" },
+    { T_BF16, "k_tmvt_bf16", "k_tmm_ple_bf16" },
+    { T_Q8_0, "k_tmvt_q8_0", "k_tmm_ple_q8_0" },
+    { T_Q4_0, "k_tmvt_q4_0", "k_tmm_ple_q4_0" },
+    { T_Q4_K, "k_tmvt_q4_K", "k_tmm_ple_q4_K" },
+    { T_Q5_K, "k_tmvt_q5_K", "k_tmm_ple_q5_K" },
+    { T_Q6_K, "k_tmvt_q6_K", "k_tmm_ple_q6_K" },
+    { T_IQ3_S, "k_tmvt_iq3_s", "k_tmm_ple_iq3_s" },
 };
 
 typedef struct {
@@ -7162,7 +7167,7 @@ typedef struct {
 
 typedef struct {
     gpu_ink2 *h;                  // device, queue, the Inkling library (strict math), the weight wraps
-    id<MTLComputePipelineState> mvt[T_Q2_0 + 1];
+    id<MTLComputePipelineState> mvt[T_Q2_0 + 1], ple[T_Q2_0 + 1];
     id<MTLComputePipelineState> mmn[T_Q2_0 + 1];   // the forward in the CPU's order, where there is one
     id<MTLBuffer> dy, dx;         // the transposed product's staging (and the CPU-order forward's x, y)
     pthread_mutex_t lock;
@@ -7195,7 +7200,9 @@ static void train_mtl_free(train_mtl *t) {
     for (int i = 0; i < t->n_seen; i++)
         if (t->seen[i].owned) [t->seen[i].buf release];
     free(t->seen);
-    for (size_t i = 0; i < sizeof t->mvt / sizeof *t->mvt; i++) { [t->mvt[i] release]; [t->mmn[i] release]; }
+    for (size_t i = 0; i < sizeof t->mvt / sizeof *t->mvt; i++) {
+        [t->mvt[i] release]; [t->mmn[i] release]; [t->ple[i] release];
+    }
     [t->dy release];
     [t->dx release];
     if (t->h) gpu_ink2_free(t->h);
@@ -7338,11 +7345,20 @@ static bool tm_grow(train_mtl *t, id<MTLBuffer> *b, size_t bytes);
 // The forward in the CPU's own order: x's columns staged packed, one thread a row and column, y scattered back with
 // the bias added on the host after the product, as mv_rows adds it (dot * scale + bias, the scale 1 here).
 static bool tm_mm_neon(train_mtl *t, id<MTLBuffer> w, uint64_t off, int type, const float *x, int xs, float *y, int ys,
-                       int n_in, int n_out, const float *bias, int nb, double *gpu_s) {
+                       int n_in, int n_out, const float *bias, int nb, bool ple, double *gpu_s) {
     @autoreleasepool {
     pthread_mutex_lock(&t->lock);   // the staging is the transposed product's, under the same lock
     const size_t nx = sizeof(float) * (size_t)nb * n_in, ny = sizeof(float) * (size_t)nb * n_out;
-    bool ok = tm_grow(t, &t->dx, nx) && tm_grow(t, &t->dy, ny);
+    // Only a model with a wide PLE recompute needs this extra pipeline.
+    if (ple && !t->ple[type]) {
+        for (size_t i = 0; i < sizeof TMVT_KERNELS / sizeof *TMVT_KERNELS; i++)
+            if (TMVT_KERNELS[i].type == type) {
+                t->ple[type] = mk_pipeline(t->h->dev, t->h->lib, [NSString stringWithUTF8String:TMVT_KERNELS[i].ple]);
+                break;
+            }
+    }
+    id<MTLComputePipelineState> pipeline = ple ? t->ple[type] : t->mmn[type];
+    bool ok = pipeline && tm_grow(t, &t->dx, nx) && tm_grow(t, &t->dy, ny);
     if (ok) {
         float *xb = t->dx.contents;
         for (int c = 0; c < nb; c++) memcpy(xb + (size_t)c * n_in, x + (size_t)c * xs, sizeof(float) * (size_t)n_in);
@@ -7351,7 +7367,7 @@ static bool tm_mm_neon(train_mtl *t, id<MTLBuffer> w, uint64_t off, int type, co
         id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
         ok = ce != nil;
         if (ok) {
-            [ce setComputePipelineState:t->mmn[type]];
+            [ce setComputePipelineState:pipeline];
             [ce setBuffer:w offset:0 atIndex:0];
             [ce setBuffer:t->dx offset:0 atIndex:1];
             [ce setBuffer:t->dy offset:0 atIndex:2];
@@ -7379,9 +7395,8 @@ static bool tm_mm_neon(train_mtl *t, id<MTLBuffer> w, uint64_t off, int type, co
     }
 }
 
-bool gpu_train_mm(model_t *m, const gguf_tensor *w, const float *x, int x_stride, float *y, int y_stride,
-                  int n_in, int n_out, const float *bias, int nb) {
-    @autoreleasepool {
+static bool tm_forward(model_t *m, const gguf_tensor *w, const float *x, int x_stride, float *y, int y_stride,
+                       int n_in, int n_out, const float *bias, int nb, bool ple) {
     train_mtl *t = m ? m->train_gpu : NULL;
     if (!t || !m->train_dev || !w || !x || !y || nb < 1 || x_stride < n_in || y_stride < n_out) return false;
     // the slot is copied under the lock (another call's tm_take may move t->seen) and its buffer held for the call
@@ -7393,9 +7408,9 @@ bool gpu_train_mm(model_t *m, const gguf_tensor *w, const float *x, int x_stride
     pthread_mutex_unlock(&t->lock);
     if (!dev) return false;
     double t0 = plat_now(), k = 0;
-    bool ok = t->mmn[w->type] ? tm_mm_neon(t, buf, off, w->type, x, x_stride, y, y_stride, n_in, n_out, bias, nb, &k)
-                              : metal_product_timed(t->h, buf, off, w->type, x, x_stride, y, y_stride, n_in, n_out,
-                                                    nb, bias, 1.0f, &k);
+    bool ok = (ple || t->mmn[w->type])
+        ? tm_mm_neon(t, buf, off, w->type, x, x_stride, y, y_stride, n_in, n_out, bias, nb, ple, &k)
+        : metal_product_timed(t->h, buf, off, w->type, x, x_stride, y, y_stride, n_in, n_out, nb, bias, 1.0f, &k);
     [buf release];
     pthread_mutex_lock(&t->lock);
     t->t_mm += plat_now() - t0;
@@ -7404,6 +7419,19 @@ bool gpu_train_mm(model_t *m, const gguf_tensor *w, const float *x, int x_stride
     tm_account(t);
     pthread_mutex_unlock(&t->lock);
     return ok;
+}
+
+bool gpu_train_mm(model_t *m, const gguf_tensor *w, const float *x, int xs, float *y, int ys,
+                  int n_in, int n_out, const float *bias, int nb) {
+    @autoreleasepool {
+        return tm_forward(m, w, x, xs, y, ys, n_in, n_out, bias, nb, false);
+    }
+}
+
+bool gpu_train_ple_mm(model_t *m, const gguf_tensor *w, const float *x, int xs, float *y, int ys,
+                      int n_in, int n_out, const float *bias, int nb) {
+    @autoreleasepool {
+        return tm_forward(m, w, x, xs, y, ys, n_in, n_out, bias, nb, true);
     }
 }
 

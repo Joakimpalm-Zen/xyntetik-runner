@@ -10,3 +10,6 @@
   each layer's expert count when the model has been pruned.
   LoRA training can also use Metal for Q4_0 weights, including the
   quantization-aware Gemma 4 files.
+  Gemma 4 E-series training uses the CPU's summation order for the
+  per-layer embedding projection on Metal, including windows of eight
+  or more tokens.
