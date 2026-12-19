@@ -498,13 +498,13 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Ministral 3</b>, 1 model: CPU ✅ · CUDA - · Metal 🟨 1 of 2 · Train ✅</summary>
+<summary><b>Ministral 3</b>, 1 model: CPU ✅ · CUDA - · Metal ✅ · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Ministral 3 3B Instruct 2512 (Mistral AI)</b></td></tr>
 <tr><td><a href="#ministral-3-3b-instruct-2512-q4_k_m"><code>Ministral-3-3B-Instruct-2512-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.10.0<br>2026-11-01</td><td></td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/ministral-3-3b-instruct-2512-q4_k_m.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
-<tr><td><a href="#ministral-3-3b-instruct-2512-q8_0"><code>Ministral-3-3B-Instruct-2512-Q8_0.gguf</code></a></td><td nowrap>✅ 1.10.0<br>2026-11-01</td><td></td><td></td><td nowrap>✅ 1.10.0<br>2026-11-01</td></tr>
+<tr><td><a href="#ministral-3-3b-instruct-2512-q8_0"><code>Ministral-3-3B-Instruct-2512-Q8_0.gguf</code></a></td><td nowrap>✅ 1.10.0<br>2026-11-01</td><td></td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/ministral-3-3b-instruct-2512-q8_0.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 </tbody>
 </table>
 </details>
@@ -2070,15 +2070,15 @@ Text path and native tool calls ([TOOL_CALLS]name[ARGS]{json}), the publisher's 
 - **Features claimed:** text, tools. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** Both files against Mistral AI's BF16 weights computed in float32 on the CPU (transformers' Mistral3ForConditionalGeneration driven with text only, gold-logits.py --upcast-at-use --force-bos, 300 positions at stride 15 over gold-corpus-2k, token-id keyed at every position, the Runner sides from chunked CPU score files): Q4_K_M 0.0623 mean KLD / 92.0% top-1 / 99.52% margin-qualified, Q8_0 0.0174 / 94.33% / 100%; the Q8_0 is the closer by the per-position KLD (Wilcoxon p 3e-50). Record: docs/compat-reports/ministral-3-3b-reference-2026-11-01/README.md. Long window on the Q8_0 (the corpus three times, 246 positions from 15,000 to 19,980 at stride 20, across 16,384 where the attention temperature first departs from 1): 0.0061 mean KLD, 100% top-1 (0.0157 below 16,384, 0.0026 above).
 - **Context tested:** 20002.
-- **Known limitations:** The vision tower is not loaded.
-- **Still missing:** A llama.cpp column; the Metal and CUDA cells; vision (the text path only); task quality.
+- **Known limitations:** The vision tower is not loaded. All 26 layers ran on Metal. In the device identity check, the mean absolute logit difference was 1.09e-05 of the logit range (limit 0.001). Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions on `tests/fixtures/gold-corpus-2k.txt` (batched mean top-20 KLD 4.55e-05). At the archived reference positions, Metal matched the top token by decoded spelling at 283/300 positions against the publisher's float32 reference and 300/300 against the archived CPU run. Against llama.cpp b344b48 on CPU, 140/143 Metal predictions matched exactly and 143/143 agreed within 0.5 nats on both sides. Tiled and scalar Metal prefill agreed at all 64 teacher-forced positions. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 183 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.
+- **Still missing:** A CUDA result, vision and task quality. The text path was tested.
 - **Evidence:** [docs/compat-reports/ministral-3-3b-reference-2026-11-01/README.md](compat-reports/ministral-3-3b-reference-2026-11-01/README.md).
 - **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.10.0 on 2026-11-01.
 - **CPU:** ✅ v1.10.0 2026-11-01 on linux-x86_64-cuda at commit `ec6d3cf7ea80`, output sha256 `475e3b127117e24f`, [pin](../tests/compatibility/tier-smoke/ministral-3-3b-instruct-2512-q8_0.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ☐ not run
-- **Metal:** ☐ not run
-- **LoRA training:** supported (runner 1.10.0, 2026-11-01).
-- **LoRA adapter serving:** supported (runner 1.10.0, 2026-11-01).
+- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `85064c4a167f`, output sha256 `475e3b127117e24f`, [pin](../tests/compatibility/tier-smoke/ministral-3-3b-instruct-2512-q8_0.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-19).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
 
 ### Mistral
 
