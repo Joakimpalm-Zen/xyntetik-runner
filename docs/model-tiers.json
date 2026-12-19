@@ -10764,7 +10764,7 @@
         "fp32_reference": "infeasible",
         "anchor": "anchor: agreement with another engine on the publisher's file, not fidelity: Runner against mainline llama.cpp 36a0e2f on this Q4_1, both on the CPU of the lab CPU lane, 0.028 mean KLD, 90.0% top-1, 99.0% margin-qualified, 0.924 top-8 overlap over 200 raw-completion positions. A float32 reference (about 160 GB) is not feasible on any machine this project runs; the architecture's arithmetic is checked against transformers' own flint in float32 on a converted random model. Tokenizer 0/721 against the publisher's tokenizer.json at 2a247be0, template conformance 23 of 23 in text and tokens against its chat_template.jinja. Record: docs/compat-reports/flint-2026-10-30/README.md.",
         "context": 4096,
-        "limitations": "CUDA builds run Flint on CPU. The model needs 26 GB for its weights. A required or named tool choice uses the generic JSON envelope. The sigmoid router has no LoRA backward pass. All 49 layers ran on Metal. All 47 expert layers ran on device. With CPU routing fixed, the mean absolute logit difference was 4.82e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 141/143 positions in single-row scoring (all differing picks within 0.5 nats of the CPU choice) and 524/543 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 0.0135). In a longer run, 1,264/1,279 picks were within 0.5 nats of the CPU choice (mean top-20 KLD 0.0205), including 753/766 beyond the 513-token window. The first 30 positions past the window fell below 97% (27 exact, 28 within 0.5 nats). With CPU expert choices fixed, all 30 matched exactly and all 1,279 were within 0.5 nats. CPU and Metal requests both refused LoRA training before writing an adapter.",
+        "limitations": "CUDA builds run Flint on CPU. The model needs 26 GB for its weights. A required or named tool choice uses the generic JSON envelope. All 49 layers ran on Metal. All 47 expert layers ran on device. With CPU routing fixed, the mean absolute logit difference was 4.82e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 141/143 positions in single-row scoring (all differing picks within 0.5 nats of the CPU choice) and 524/543 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 0.0135). In a longer run, 1,264/1,279 picks were within 0.5 nats of the CPU choice (mean top-20 KLD 0.0205), including 753/766 beyond the 513-token window. The first 30 positions past the window fell below 97% (27 exact, 28 within 0.5 nats). With CPU expert choices fixed, all 30 matched exactly and all 1,279 were within 0.5 nats. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 5920 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal.",
         "evidence": [
           "docs/compat-reports/1.7.1-2026-10-30-linux-x86_64-flint-int4-q4_1.json",
           "docs/compat-reports/flint-2026-10-30/README.md",
@@ -10803,7 +10803,7 @@
           "date": "2026-12-19",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "d7fd2e26379fad7565eeb2f49e54b039c428f9dd",
+          "commit": "645cd7d3c5c93513eec04801f29c0273b848f41e",
           "caps": {
             "version": "1.26.0",
             "os": "macos",
@@ -10814,9 +10814,9 @@
           "ran": "runner -m flint-int4-q4_1.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/flint-int4-q4_1.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "09594d040f400a4f73d60b691b27733b063f91cd355d774927b2374ce610ef80",
+            "binary_sha256": "1bf81d8219e8bcf72182c40e92b2eaa9b97df82b25b601d641c0c3d4307d51a3",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "d7fd2e26379fad7565eeb2f49e54b039c428f9dd",
+            "commit": "645cd7d3c5c93513eec04801f29c0273b848f41e",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
@@ -10842,14 +10842,14 @@
         }
       ],
       "metal_training": {
-        "status": "refused",
+        "status": "pass",
         "date": "2026-12-19",
         "runner_version": "1.26.0"
       },
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "MoE router gating other than softmax"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
           "supported": true,
