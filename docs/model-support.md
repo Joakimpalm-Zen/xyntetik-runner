@@ -422,7 +422,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>K2-Horizon-0.9B (IFM)</b></td></tr>
-<tr><td><a href="#k2-horizon-0.9b-q4_k_m"><code>K2-Horizon-1B-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td></tr>
+<tr><td><a href="#k2-horizon-0.9b-q4_k_m"><code>K2-Horizon-1B-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/k2-horizon-0.9b-q4_k_m.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td><a href="#k2-horizon-0.9b-q8_0"><code>K2-Horizon-1B-Q8_0.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td></tr>
 <tr><td colspan="5"><b>K2-Horizon-7B (IFM)</b></td></tr>
 <tr><td><a href="#k2-horizon-7b-q4_k_m"><code>K2-Horizon-7B-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td></td><td>no: grouped RMSNorm (k2-horizon) not in the backward</td></tr>
@@ -1641,15 +1641,15 @@ Text path, IFM's own Q4_K_M of K2-Horizon 0.9B, which fails the fidelity bar: ag
 - **Features claimed:** text. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** Both publisher files against IFM's BF16 parent computed in float32 on the CPU (the publisher's own modeling code, gold-logits.py, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, the Runner sides from Metal score files): Q8_0 0.0037 mean KLD / 97.3% top-1 / 100% margin-qualified, Q4_K_M 0.108 / 81.7% / 97.1%; Q4_K_M against Q8_0 from the same score files 0.098 / 83.3%. Tokenizer 0/721 against the publisher's tokenizer.json at d50881f4, template conformance 23/23 in text and tokens against the template the GGUF carries, its 44-case tool-schema torture set byte for byte. Record: docs/compat-reports/k2-horizon-0.9b-reference-2026-10-30/README.md. llama.cpp dde879bc on the CPU against the same reference (token ids): 0.1174 / 82.7% / 96.1%, Runner the closer (Wilcoxon p 0.0017).
 - **Context tested:** 4096.
-- **Known limitations:** reasoning_effort medium and low are refused (their think blocks are not split from the answer yet); high, the default, and thinking off are served. A tool without a parameters object is refused, as the template refuses it. A required or named tool choice takes the generic JSON envelope on this family.
+- **Known limitations:** reasoning_effort medium and low are refused (their think blocks are not split from the answer yet); high, the default, and thinking off are served. A tool without a parameters object is refused, as the template refuses it. A required or named tool choice takes the generic JSON envelope on this family. All 28 layers ran on Metal. In the device identity check, the mean absolute logit difference was 1.62e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 142/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 1.13e-05). Across the 300 archived reference positions, Metal matched the top token by decoded spelling at 300/300 positions against the prior Metal run and 245/300 against the publisher's float32 reference. This quantization still falls short of the published fidelity threshold. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 197 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal.
 - **Still missing:** task quality and the native tool protocol on the real checkpoint (the parser is pinned on fixtures only).
 - **Evidence:** [docs/compat-reports/1.7.1-2026-10-30-macos-arm64-k2-horizon-0.9b-q4_k_m.json](compat-reports/1.7.1-2026-10-30-macos-arm64-k2-horizon-0.9b-q4_k_m.json), [docs/compat-reports/k2-horizon-0.9b-reference-2026-10-30/README.md](compat-reports/k2-horizon-0.9b-reference-2026-10-30/README.md), [tests/compatibility/coverage.json](../tests/compatibility/coverage.json), [tests/fixtures/k2-horizon-tool-schemas.json](../tests/fixtures/k2-horizon-tool-schemas.json).
-- **Validation run:** on macos-arm64-metal, metal backend; last run 1.22.0 on 2026-11-26.
+- **Validation run:** on macos-arm64-metal, metal backend; last run 1.26.0 on 2026-12-19.
 - **CPU:** ✅ v1.22.0 2026-11-26 on windows-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `128cdfebbb63b10f`, [pin](../tests/compatibility/tier-smoke/k2-horizon-0.9b-q4_k_m.windows-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.22.0 2026-11-26 on windows-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `128cdfebbb63b10f`, [pin](../tests/compatibility/tier-smoke/k2-horizon-0.9b-q4_k_m.windows-x86_64-cuda.cuda.txt)
-- **Metal:** ✅ v1.22.0 2026-11-26 on macos-arm64-metal at commit `a616bb8ecbea`, output sha256 `128cdfebbb63b10f`, [pin](../tests/compatibility/tier-smoke/k2-horizon-0.9b-q4_k_m.macos-arm64-metal.metal.txt)
-- **LoRA training:** supported (runner 1.22.0, 2026-11-26).
-- **LoRA adapter serving:** supported (runner 1.22.0, 2026-11-26).
+- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `0197d6f87d4d`, output sha256 `128cdfebbb63b10f`, [pin](../tests/compatibility/tier-smoke/k2-horizon-0.9b-q4_k_m.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-19).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
 
 <a id="k2-horizon-0.9b-q8_0"></a>
 ##### `K2-Horizon-1B-Q8_0.gguf`
