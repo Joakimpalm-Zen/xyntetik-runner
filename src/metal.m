@@ -1063,6 +1063,7 @@ static bool metal_moe_type_ok(int type) {
         case T_Q5_0: case T_Q5_1:   // Mellum's down banks (k_moe_mv_q5_0 / _q5_1, their gate-up and GEMM twins)
         case T_Q2_K: case T_Q3_K: case T_Q4_K: case T_Q5_K: case T_Q6_K:
         case T_MXFP4:
+        case T_IQ2_XXS:   // Nemotron 3.5 Bolt (k_moe_mv_iq2_xxs; no grouped GEMM: its slots take the matvec)
             return true;
         default:
             return false;
@@ -2788,6 +2789,7 @@ static void metal_make_pipelines(gpu_t *g, id<MTLDevice> dev, id<MTLLibrary> lib
     g->p_moe_mv[T_Q5_K] = mk_pipeline(dev, lib, @"k_moe_mv_q5_K");
     g->p_moe_mv[T_Q6_K] = mk_pipeline(dev, lib, @"k_moe_mv_q6_K");
     g->p_moe_mv[T_MXFP4] = mk_pipeline(dev, lib, @"k_moe_mv_mxfp4");
+    g->p_moe_mv[T_IQ2_XXS] = mk_pipeline(dev, lib, @"k_moe_mv_iq2_xxs");   // Nemotron 3.5 Bolt's experts
     g->p_rope_store       = mk_pipeline(dev, lib, @"k_rope_store");
     g->p_attn_front_q8    = mk_pipeline(dev, lib, @"k_attn_front_q8_0");
     g->p_attn_front_q40   = mk_pipeline(dev, lib, @"k_attn_front_q4_0");
@@ -2808,6 +2810,7 @@ static void metal_make_pipelines(gpu_t *g, id<MTLDevice> dev, id<MTLLibrary> lib
     g->p_moe_gua[T_Q5_K]  = mk_pipeline(dev, lib, @"k_moe_gua_q5_K");
     g->p_moe_gua[T_Q6_K]  = mk_pipeline(dev, lib, @"k_moe_gua_q6_K");
     g->p_moe_gua[T_MXFP4] = mk_pipeline(dev, lib, @"k_moe_gua_mxfp4");
+    g->p_moe_gua[T_IQ2_XXS] = mk_pipeline(dev, lib, @"k_moe_gua_iq2_xxs");
     g->p_moe_group        = mk_pipeline(dev, lib, @"k_moe_group");
     g->p_moe_mm[T_Q8_0]   = mk_pipeline(dev, lib, @"k_moe_mm_q8_0");
     g->p_moe_mm[T_MXFP4]  = mk_pipeline(dev, lib, @"k_moe_mm_mxfp4");

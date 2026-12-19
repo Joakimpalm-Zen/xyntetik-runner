@@ -73,10 +73,11 @@ Usage:  make-test-hybrid.py <out-prefix> [--arch granitehybrid] [--dense] [--rop
 Writes <out>.gguf (valid) and <out>.missing-ssm_d.gguf (drops one SSM tensor).
 """
 import os
+import random
 import struct
 import sys
 
-from gguf_fixture import ku, kf, ks, kb, kas, kaf, kai, kau, pack, ones, write_gguf
+from gguf_fixture import ku, kf, ks, kb, kas, kaf, kai, kau, pack, ones, write_gguf, q5_0_row
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else "test-hybrid"
 # the first argument is the output path: an option there (`--help`) used to
@@ -103,7 +104,9 @@ if HETERO and (ARCH != "nemotron_h_moe" or PRUNE_FIXTURE or DENSE):
 # HYBRID_TEST_Q4=1 makes the input widths multiples of 32 for Q4_0 expert banks.
 # tiny geometry (structurally faithful to Mamba-2, not to any real size)
 Q4 = os.environ.get("HYBRID_TEST_Q4") == "1"
-E = 64 if Q4 else 32      # embedding_length
+# Block-256 formats require 256-wide expert rows.
+WIDE = os.environ.get("HYBRID_TEST_WIDE") == "1"
+E = 256 if WIDE else 64 if Q4 else 32      # embedding_length
 HEADS, KV = 4, 2          # attention head counts (attention layers only)
 HEAD_DIM = E // HEADS     # 8
 N_SSM_HEADS = 4           # ssm.time_step_rank
@@ -131,8 +134,13 @@ if os.environ.get("HYBRID_TEST_EXPERTS"):
     N_EXPERT, N_USED = (int(v) for v in os.environ["HYBRID_TEST_EXPERTS"].split(","))
 WSCALE = float(os.environ.get("HYBRID_TEST_WSCALE", "0"))
 SELB = os.environ.get("HYBRID_TEST_SELB", "")
-FF_EXP = 64 if Q4 else 16  # per-expert FFN width
-FF_SHEXP = 64 if Q4 else 16  # shared-expert FFN width
+FF_EXP = 256 if WIDE else 64 if Q4 else 16  # per-expert FFN width
+FF_SHEXP = FF_EXP  # shared-expert FFN width
+# Q5_0 for Nano, Q4_0 for Lightning and Super, IQ2_XXS for Bolt.
+# IQ2_XXS draws decodable blocks using each source block's magnitude.
+EXPERT_TYPE = os.environ.get("HYBRID_TEST_EXPERT_TYPE", "")
+if EXPERT_TYPE and EXPERT_TYPE not in ("q4_0", "q5_0", "iq2_xxs"):
+    sys.exit(f"HYBRID_TEST_EXPERT_TYPE={EXPERT_TYPE!r}: q4_0, q5_0 or iq2_xxs")
 # layer types. granitehybrid: recurrent (head_count_kv==0) + attention layers,
 # each ALSO carrying an MoE FFN. nemotron_h is three-way instead — each block is
 # EXACTLY one of SSM / attention / MoE-MLP, typed off per-layer head_count_kv (0)
@@ -141,7 +149,7 @@ if ARCH == "nemotron_h_moe" and HETERO:
     # SSM, attention, MoE (4 experts, 16 wide), SSM, MoE (6 experts, 24 wide)
     LAYER_KV = [0, KV, 0, 0, 0]
     LAYER_NE = [0, 0, 4, 0, 6]
-    LAYER_EFF = [0, 0, 16, 0, 24]
+    LAYER_EFF = [0, 0, 256, 0, 512] if WIDE else [0, 0, 16, 0, 24]
     LAYER_FF = LAYER_EFF
 elif ARCH == "nemotron_h_moe":
     LAYER_KV = [0, KV, 0, 0] if PRUNE_FIXTURE else [0, KV, 0]
@@ -451,15 +459,55 @@ def build(drop=None):
 
 COMPOSED = False
 PADDED = False
-write_gguf(f"{OUT}.gguf", build(), meta())
+def _q4_0_row(vals):
+    """One row of floats -> ggml Q4_0 blocks (f16 d, 16 nibble bytes per 32; a value is (q - 8) * d)."""
+    out = bytearray()
+    for b in range(0, len(vals), 32):
+        blk = vals[b:b + 32]
+        m = max(blk, key=abs)
+        d = struct.unpack("<e", struct.pack("<e", m / -8.0))[0]
+        inv = 1.0 / d if d else 0.0
+        q = [max(0, min(15, int(v * inv + 8.5))) for v in blk]
+        out += struct.pack("<e", d) + bytes(q[j] | (q[j + 16] << 4) for j in range(16))
+    return bytes(out)
+
+
+def _typed(tensors):
+    """The experts (routed and shared) in EXPERT_TYPE; every other tensor as it is."""
+    if not EXPERT_TYPE:
+        return tensors
+    blk, tid = {"q4_0": (32, 2), "q5_0": (32, 6), "iq2_xxs": (256, 16)}[EXPERT_TYPE]
+    out = []
+    for name, dims, payload, *rest in tensors:
+        if rest or not (name.endswith("_exps.weight") or name.endswith("_shexp.weight")):
+            out.append((name, dims, payload, *rest))
+            continue
+        n = dims[0]
+        if n % blk:
+            sys.exit(f"{name}: rows of {n} are not whole {EXPERT_TYPE} blocks (HYBRID_TEST_WIDE=1)")
+        vals = struct.unpack(f"<{len(payload) // 4}f", payload)
+        rows = [vals[r:r + n] for r in range(0, len(vals), n)]
+        if EXPERT_TYPE == "q4_0":
+            data = b"".join(_q4_0_row(r) for r in rows)
+        elif EXPERT_TYPE == "q5_0":
+            data = b"".join(q5_0_row(r) for r in rows)
+        else:
+            rng = random.Random(name)
+            data = b"".join(struct.pack("<e", max(abs(v) for v in r[b:b + 256]) / 128) + rng.randbytes(64)
+                            for r in rows for b in range(0, n, 256))
+        out.append((name, dims, data, tid))
+    return out
+
+
+write_gguf(f"{OUT}.gguf", _typed(build()), meta())
 write_gguf(f"{OUT}.missing-ssm_d.gguf", build(drop="ssm_d"), meta())
 if HETERO:
     # the same draws in the same order, padded to the widest width
     _seed = 0x5510
     PADDED = True
-    write_gguf(f"{OUT}.padded.gguf", build(), meta())
+    write_gguf(f"{OUT}.padded.gguf", _typed(build()), meta())
 elif LATENT:
     # the same draws in the same order: rebuild after resetting the stream
     _seed, _latent = 0x5510, {}
     COMPOSED = True
-    write_gguf(f"{OUT}.composed.gguf", build(), meta())
+    write_gguf(f"{OUT}.composed.gguf", _typed(build()), meta())

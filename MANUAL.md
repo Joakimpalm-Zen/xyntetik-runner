@@ -1520,8 +1520,10 @@ three to five times slower on an Apple M1. Metal supports the dense `qwen35` Gat
 hybrid, the dense Mamba-2 hybrids (`granitehybrid`, `nemotron_h`) and
 the gated shared expert in `qwen35moe`. For `nemotron_h_moe`, Metal
 runs both routed and shared squared-ReLU experts with up to 512 experts
-per layer. Metal also supports latent projections and expert widths
-that vary by layer. The loader checks the architecture and the weight type of
+per layer. Metal supports latent projections and expert widths
+that vary by layer. Q4_0 and Q5_0 experts can use grouped matrix
+multiplication during prefill. IQ2_XXS experts use matrix-vector
+products for prefill and decode. The loader checks the architecture and the weight type of
 each projection before placing a model on Metal.
 
 For Qwen3.5 and its MoE variants, Clef, Granite H, Nemotron-H and

@@ -18,7 +18,9 @@ BOUND = 1e-5
 # fixture at amplitude 0.9 reads 3.2e-5 on the path before these experts), so they take the latent suite's 1e-4, which
 # their controls still clear by more than 1000 times (0.18 and 0.19)
 AMP_BOUND = 1e-4
-AMP = {"latent", "latent-composed", "hetero", "hetero-padded", "latent-g4", "latent-r512"}
+AMP = {"latent", "latent-composed", "hetero", "hetero-padded", "latent-g4", "latent-r512",
+       # the 256-wide typed experts at amplitude 0.2: 1.2e-5 measured; zeroing them moves the scores by 0.6 to 0.9
+       "q4_0", "q5_0", "iq2_xxs", "q4_0-latent", "iq2_xxs-hetero"}
 
 
 def _bound(name):
@@ -73,6 +75,22 @@ def fx(tmp_path_factory):
     out["latent-g4"] = _gen(d / "latg4", "--arch", "nemotron_h_moe", "--latent", "16", HYBRID_TEST_GROUPS=4, **amp)
     out["latent-r512"] = _gen(d / "latr", "--arch", "nemotron_h_moe", "--latent", "16", HYBRID_TEST_EXPERTS="512,22",
                               HYBRID_TEST_GATING=2, HYBRID_TEST_WSCALE=5, HYBRID_TEST_GROUPS=2, **amp)
+    # the published expert types at 256-wide rows: Q5_0 (Nano), Q4_0 (Lightning, Super) and IQ2_XXS (Bolt, routed and
+    # shared), Q4_0 and IQ2_XXS also with the latent pair (256) and IQ2_XXS with per-layer widths (256 and 512); at
+    # amplitude 0.2, where the experts carry the scores (the default leaves them below the bound)
+    wide = dict(HYBRID_TEST_WIDE=1, HYBRID_TEST_AMP="0.2")
+    for t in ("q4_0", "q5_0", "iq2_xxs"):
+        out[t] = _gen(d / t, "--arch", "nemotron_h_moe", HYBRID_TEST_EXPERT_TYPE=t, **wide)
+    out["q4_0-latent"] = _gen(d / "q4l", "--arch", "nemotron_h_moe", "--latent", "256", HYBRID_TEST_EXPERT_TYPE="q4_0",
+                              **wide)
+    out["q4_0-latent-zero-experts"] = _gen(d / "q4lz", "--arch", "nemotron_h_moe", "--latent", "256",
+                                           HYBRID_TEST_EXPERT_TYPE="q4_0", HYBRID_TEST_LATENT_BREAK="zero-experts",
+                                           **wide)
+    out["iq2_xxs-hetero"] = _gen(d / "iq2h", "--arch", "nemotron_h_moe", "--hetero", "--latent", "256",
+                                 HYBRID_TEST_EXPERT_TYPE="iq2_xxs", **wide)
+    out["iq2_xxs-hetero-zero-narrow"] = _gen(d / "iq2hz", "--arch", "nemotron_h_moe", "--hetero", "--latent", "256",
+                                             HYBRID_TEST_EXPERT_TYPE="iq2_xxs", HYBRID_TEST_HETERO_BREAK="zero-narrow",
+                                             **wide)
     subprocess.run([sys.executable, str(ROOT / "scripts/make-test-nemotron.py"), str(d / "dense")], cwd=ROOT,
                    check=True, stdout=subprocess.DEVNULL,
                    env=dict(os.environ, NEMOTRON_TEST_AMP="0.9", NEMOTRON_TEST_STATE="8", NEMOTRON_TEST_GROUPS="2"))
@@ -80,9 +98,10 @@ def fx(tmp_path_factory):
     return out
 
 
-def _score(runner_bin, model, gpu):
-    p = subprocess.run([str(runner_bin), "-m", str(model), "-p", PROMPT, "--score", "8", "--gpu", gpu], cwd=ROOT,
-                       capture_output=True, timeout=300, check=False)
+def _score(runner_bin, model, gpu, prompt=PROMPT, **env):
+    p = subprocess.run([str(runner_bin), "-m", str(model), "-p", prompt, "--score", "8", "--gpu", gpu], cwd=ROOT,
+                       capture_output=True, timeout=300, check=False,
+                       env=dict(os.environ, **{k: str(v) for k, v in env.items()}))
     err = p.stderr.decode(errors="replace")
     assert p.returncode == 0, err[-800:]
     rec = json.loads(next(line for line in p.stdout.decode().splitlines() if line.startswith("{")))
@@ -96,7 +115,8 @@ def _gap(a, b):
 
 
 @pytest.mark.parametrize("name", ["moe", "grouped", "dense"] + [f"r{n}" for n, _ in ROUTERS] +
-                         ["latent", "latent-composed", "hetero", "hetero-padded", "latent-g4", "latent-r512"])
+                         ["latent", "latent-composed", "hetero", "hetero-padded", "latent-g4", "latent-r512"] +
+                         ["q4_0", "q5_0", "iq2_xxs", "q4_0-latent", "iq2_xxs-hetero"])
 def test_metal_runs_the_model_on_the_device_within_the_bound(metal, fx, name):
     """Every block on the device (no CPU fallback line), the experts with it, the scores the CPU's within the bound:
     the gate-less experts (relu(up)^2) routed and shared, the sigmoid router with its weight scale and selection bias
@@ -173,7 +193,9 @@ def test_the_twins_are_one_function_on_the_device(metal, fx, name, twin):
     assert _gap(a, b) < _bound(name), (name, _gap(a, b))
 
 
-@pytest.mark.parametrize("name,control", [("latent", "latent-zero-experts"), ("hetero", "hetero-zero-narrow")])
+@pytest.mark.parametrize("name,control", [("latent", "latent-zero-experts"), ("hetero", "hetero-zero-narrow"),
+                                          ("q4_0-latent", "q4_0-latent-zero-experts"),
+                                          ("iq2_xxs-hetero", "iq2_xxs-hetero-zero-narrow")])
 def test_the_controls_reach_the_logits_on_the_device(metal, fx, name, control):
     """The latent experts zeroed, and the narrower layer's experts zeroed, each move the device's scores by more than
     100 times the bound: the twins above can see what they gate."""
@@ -216,3 +238,35 @@ def test_metal_fit_keeps_cpu_note_when_the_scan_exceeds_the_device_limit(metal, 
     assert route["backend"] == "cpu" and "state wider than 256" in err, err
     report = json.loads(_fit(metal, large, "--format", "json"))
     assert any(note["code"] == "runs_on_cpu" for note in report["notes"]), report["notes"]
+
+
+LONG = "the runner trains the adapter on the device while the host keeps the cache warm for the next request"
+
+
+@pytest.mark.parametrize("name,grouped", [("q4_0", True), ("q4_0-latent", True), ("iq2_xxs", False),
+                                          ("iq2_xxs-hetero", False)])
+def test_batched_prefill_runs_the_experts_on_the_device(metal, fx, name, grouped):
+    """Chunked scoring (16-row prefill batches): Q4_0 experts take the grouped-MMA prefill route, the latent ones too,
+    and match the CPU's batched scores and the slot matvec's (RUNNER_METAL_MOE_MM=0); IQ2_XXS's slots take the
+    matvec. The dense projections are pinned to the identity prefill route (RUNNER_METAL_MM=0): the promoted
+    tolerance-class GEMM's differences, squared by these experts' ReLU, are that route's own bound, not the experts'."""
+    cpu, _, _ = _score(metal, fx[name], "off", LONG, RUNNER_SCORE_CHUNKED=1)
+    gpu, route, err = _score(metal, fx[name], "auto", LONG, RUNNER_SCORE_CHUNKED=1, RUNNER_METAL_MM=0)
+    mv, _, _ = _score(metal, fx[name], "auto", LONG, RUNNER_SCORE_CHUNKED=1, RUNNER_METAL_MM=0, RUNNER_METAL_MOE_MM=0)
+    assert route["backend"] == "metal" and route["experts_on_host"] == 0, route
+    assert max(v.get("rows_max", 1) for v in route["paths"].values()) > 1, route["paths"]   # batched rows
+    assert ("MoE grouped-MMA prefill kernels on" in err) == grouped, err[-600:]
+    assert _gap(cpu, gpu) < _bound(name) and _gap(gpu, mv) < _bound(name), (name, _gap(cpu, gpu), _gap(gpu, mv))
+
+
+def test_iq2_xxs_gated_experts_agree_with_unfused_decode(metal, tmp_path):
+    """Use a gated Granite hybrid to exercise the gate and up kernel that Nemotron skips."""
+    model = _gen(tmp_path / "gated", HYBRID_TEST_EXPERT_TYPE="iq2_xxs", HYBRID_TEST_WIDE=1, HYBRID_TEST_AMP=".1")
+    cpu, _, _ = _score(metal, model, "off", LONG)
+    plain, a, _ = _score(metal, model, "auto", LONG, RUNNER_METAL_FUSE=0, RUNNER_SCORE_CHUNKED=0)
+    fused, b, _ = _score(metal, model, "auto", LONG, RUNNER_METAL_FUSE=1, RUNNER_SCORE_CHUNKED=0)
+    for route in (a, b):
+        assert route["backend"] == "metal" and route["experts_on_host"] == 0
+        assert route["paths"]["solo"]["rows_max"] == 1
+    assert plain == fused
+    assert _gap(cpu, fused) < BOUND

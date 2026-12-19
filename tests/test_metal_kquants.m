@@ -366,7 +366,9 @@ static void run_moe_case(id<MTLDevice> dev, id<MTLCommandQueue> queue,
 
 static void run_moe_case_edges(id<MTLDevice> dev, id<MTLCommandQueue> queue,
                                id<MTLComputePipelineState> pipeline, int type, bool edges) {
-    const int n_in = 512, n_out = 13;
+    // Five IQ2_XXS blocks exercise a second lane iteration and alternate
+    // the row alignment by two bytes (66 bytes per block).
+    const int n_in = type == T_IQ2_XXS ? 5 * 256 : 512, n_out = 13;
     const size_t w_off = 32, row_size = ggml_row_size(type, n_in);
     const size_t expert_size = row_size * n_out;
     uint8_t *weights = calloc(1, w_off + 2 * expert_size);
@@ -501,7 +503,7 @@ int main(void) {
         }
         const moe_kind moe_kinds[] = {
             { T_Q2_K, "q2_K" }, { T_Q3_K, "q3_K" }, { T_Q4_1, "q4_1" },
-            { T_Q5_0, "q5_0" }, { T_Q5_1, "q5_1" },
+            { T_Q5_0, "q5_0" }, { T_Q5_1, "q5_1" }, { T_IQ2_XXS, "iq2_xxs" },
         };
         for (size_t i = 0; i < sizeof moe_kinds / sizeof *moe_kinds; i++) {
             const moe_kind *k = &moe_kinds[i];
@@ -520,7 +522,7 @@ int main(void) {
         return 1;
     }
     printf("metal kernels: q2_K/q3_K/q4_K/q5_K/q6_K/q4_0/q4_1/q5_0/q5_1/q8_0/f16/f32 "
-           "+ the seven codebook i-quants, mv+mm shape sweep; q2_K/q3_K/q4_1/q5_0/q5_1 MoE "
+           "+ the seven codebook i-quants, mv+mm shape sweep; q2_K/q3_K/q4_1/q5_0/q5_1/iq2_xxs MoE "
            "expert-offset parity (q4_1/q5_0/q5_1 with their boundary blocks) ok\n");
     return 0;
 }

@@ -5073,6 +5073,35 @@ kernel void k_moe_mv_mxfp4(MOE_MV_PARAMS) {
     MOE_MV_TAIL;
 }
 
+// IQ2_XXS (Nemotron 3.5 Bolt's routed and shared experts): 66-byte blocks of 256 (f16 d, 32 u16 grid indices and
+// signs), decoded 8 at a time by iq2xxs_dec8, the dense k_mv_iq2_xxs's decoder; one 32-weight sub-block a lane
+// iteration, the dense kernel's order
+static inline float moe_dot_iq2_xxs(device const uchar *wbase, uint row, int n_in,
+                                    device const float *xp0, uint tiisg) {
+    float s = 0;
+    int nb = n_in / 256;
+    device const uchar *rw = wbase + (ulong)row * nb * 66;
+    for (int u = (int)tiisg; u < nb * 8; u += 32) {
+        int b = u >> 3, ib = u & 7;
+        device const uchar *blk = rw + (ulong)b * 66;
+        device const float *xp = xp0 + b * 256 + ib * 32;
+        float t = 0;
+        for (int l = 0; l < 4; l++) {
+            float w[8];
+            iq2xxs_dec8(blk, ib, l, w);
+            for (int j = 0; j < 8; j++) t += w[j] * xp[8 * l + j];
+        }
+        s += t;
+    }
+    return s;
+}
+
+kernel void k_moe_mv_iq2_xxs(MOE_MV_PARAMS) {
+    MOE_MV_HEAD;
+    s += moe_dot_iq2_xxs(wbase, row, a.n_in, xp0, tiisg);
+    MOE_MV_TAIL;
+}
+
 // ---------------------------------------- grouped simdgroup-MMA MoE prefill
 //
 // The third grouping shape, and the one that mirrors what dense prefill
@@ -5626,6 +5655,7 @@ MOE_GUA_KERNEL(k_moe_gua_q4_K,  moe_dot_q4_K)
 MOE_GUA_KERNEL(k_moe_gua_q5_K,  moe_dot_q5_K)
 MOE_GUA_KERNEL(k_moe_gua_q6_K,  moe_dot_q6_K)
 MOE_GUA_KERNEL(k_moe_gua_mxfp4, moe_dot_mxfp4)
+MOE_GUA_KERNEL(k_moe_gua_iq2_xxs, moe_dot_iq2_xxs)
 
 kernel void k_moe_sum(device float       *out    [[buffer(0)]],
                       device const float *eout   [[buffer(1)]],
