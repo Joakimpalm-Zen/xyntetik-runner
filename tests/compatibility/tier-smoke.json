@@ -5116,6 +5116,43 @@
             },
             "provenance": "local build"
           }
+        },
+        "macos-arm64-metal/metal": {
+          "path": "tests/compatibility/tier-smoke/nemotron-3-nano-30b-a3b-q4_k_m.macos-arm64-metal.metal.txt",
+          "sha256": "3c6bc9926d90f3ce6c725239b36ad157a29adbada230adf8cb27c119deff107f",
+          "bytes": 214,
+          "finish_reason": "length",
+          "completion_tokens": 48,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 48,
+            "ctx": 512,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false
+            }
+          },
+          "pinned": {
+            "date": "2026-12-19",
+            "runner_version": "1.26.0",
+            "commit": "cf117e010fa1dd938310e7588726b9515467df69",
+            "build": {
+              "binary_sha256": "dc2d4ea2cda322b6a008db2d8d9f3403e496be750e8cad0f0ba3b6fe7a431b1f",
+              "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+              "commit": "cf117e010fa1dd938310e7588726b9515467df69",
+              "dirty": false,
+              "os": "macos",
+              "arch": "arm64",
+              "math": "libc",
+              "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
+          }
         }
       }
     },
