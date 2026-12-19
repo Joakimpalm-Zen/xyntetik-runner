@@ -1084,9 +1084,12 @@ static void model_free_weights(model_t *m);
 // Quiet (plan_only), with the first refusal in pm->plan_why. On false it is
 // already released and zeroed but for plan_why, so releasing it again is
 // harmless.
-static bool fit_plan_ex(gguf_file *g, model_t *pm, bool mtp, const char *mtp_path, bool mtp_external) {
+// mla_naive: plan the load deepseek2 takes for training (the naive MLA form), not the plain load's
+static bool fit_plan_ex(gguf_file *g, model_t *pm, bool mtp, const char *mtp_path, bool mtp_external,
+                        bool mla_naive) {
     memset(pm, 0, sizeof *pm);
     pm->plan_only = true;
+    pm->mla_naive_why = mla_naive ? "training" : NULL;
     pm->mtp_external = mtp_external;
     model_params pp;
     memset(&pp, 0, sizeof pp);
@@ -1106,7 +1109,7 @@ static bool fit_plan_ex(gguf_file *g, model_t *pm, bool mtp, const char *mtp_pat
     return false;
 }
 
-static bool fit_plan(gguf_file *g, model_t *pm) { return fit_plan_ex(g, pm, false, NULL, false); }
+static bool fit_plan(gguf_file *g, model_t *pm) { return fit_plan_ex(g, pm, false, NULL, false, false); }
 
 // Whether block i carries recurrent state, as its binder types it from the
 // metadata: a qwen35-family layer off the full-attention interval, a
@@ -1138,7 +1141,7 @@ static bool fit_geometry(gguf_file *g, bool mtp, const char *mtp_path, bool mtp_
     memset(o, 0, sizeof *o);
     if (why && why_n) why[0] = 0;
     model_t pm;
-    if (!fit_plan_ex(g, &pm, mtp, mtp_path, mtp_external)) {
+    if (!fit_plan_ex(g, &pm, mtp, mtp_path, mtp_external, false)) {
         if (why && why_n)
             snprintf(why, why_n, "%s", pm.plan_why[0] ? pm.plan_why
                                        : "its header does not describe a model the loader can plan");
@@ -2473,7 +2476,7 @@ bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
                    uint64_t headroom, int max_layers, bool host_experts) {
     if (f->n_layer <= 0) return false;
     model_t pm;
-    if (!fit_plan_ex(g, &pm, f->mtp, NULL, f->mtp_external)) return false;
+    if (!fit_plan_ex(g, &pm, f->mtp, NULL, f->mtp_external, false)) return false;
     int rec;
     uint64_t rec_n = fit_rec_layers(g, f->n_layer, &rec);
     fit_geom geo;
@@ -5017,7 +5020,7 @@ static bool bind_meta_deepseek2(model_t *m, gguf_file *g, const char *arch) {
     const char *naive = getenv("RUNNER_MLA_NAIVE");
     m->mla_absorb = !(naive && *naive && strcmp(naive, "0") != 0) && !m->mla_naive_why;
     // an adapter or training needs attn_kv_b unfolded: the absorbed form folds it into the query and the output
-    if (m->mla_naive_why)
+    if (m->mla_naive_why && !m->plan_only)
         fprintf(stderr, "deepseek2: the naive MLA form, for %s (an adapter on attn_kv_b needs it unfolded); "
                 "plain inference loads the absorbed form\n", m->mla_naive_why);
     m->mla_qk = m->head_dim;
@@ -17533,6 +17536,70 @@ bool model_qwen4_train_workspace(const model_t *m, int window, int batch, int ra
     out->total = train_bytes_add(train_bytes_add(out->activation_tape, out->ple_tape),
                                   train_bytes_add(out->qsa_tape, train_bytes_add(out->scratch, out->adapter)));
     return out->total != UINT64_MAX && out->total < SIZE_MAX;
+}
+
+// deepseek2 (naive MLA, lbw_state_init's planes): the tape, the adapter with its gradients and moments, the widest
+// layer's backward planes over the window (the MLA rows and the selected experts' included), the attention
+// scores, the head's logits, and the naive form's KV beyond the absorbed rows
+static bool mla_train_workspace(const model_t *m, int window, int batch, int rank, int n_ctx, bool kv_f32,
+                                model_train_workspace *out) {
+    *out = (model_train_workspace){0};
+    if (!m->deepseek2 || m->mla_absorb || window < 2 || rank < 1 || rank > LORA_R_MAX || n_ctx < 1) return false;
+    const uint64_t T = (uint64_t)window, E = (uint64_t)m->n_embd, V = (uint64_t)m->n_vocab, H = (uint64_t)m->n_head;
+    const uint64_t r = (uint64_t)m->mla_kv_lora, rd = (uint64_t)m->rope_dim, vd = (uint64_t)m->mla_v_dim;
+    uint64_t params = 0, max_rank = 0, layer_max = 0, kv_naive = 0;
+    for (int l = 0; l < m->n_layer; l++) {
+        const layer_t *ly = &m->layers[l];
+        const uint64_t q = (uint64_t)model_q_dim(m, l), kv = (uint64_t)model_kv_dim(m, l);
+        const uint64_t hd = (uint64_t)model_head_dim(m, l), nope = hd > rd ? hd - rd : 0;
+        for (int s = 0; s < LW_SLOTS; s++) {
+            const gguf_tensor *w = lora_slot_base(m, l, s);
+            if (!w) continue;
+            params = train_bytes_add(params, train_bytes_mul((uint64_t)rank, w->ne[0] + w->ne[1]));
+            max_rank = (uint64_t)rank;
+        }
+        const bool moe = ly->n_expert > 0;
+        const uint64_t nff = moe ? 1 : (uint64_t)ly->n_ff, used = moe ? (uint64_t)m->n_expert_used : 0;
+        const uint64_t nfe = moe ? (uint64_t)m->n_ff_exp : 0, ne = moe ? (uint64_t)ly->n_expert : 0;
+        // per token: the residual and norm planes and their gradients, Q/K/V and the attention output with
+        // theirs, the dense FFN's five planes, the routing and the selected experts, the MLA rows
+        uint64_t per = 8 * E + 4 * q + 2 * kv + 5 * nff + used * (2 * nfe + 2) + ne +
+                       2 * (r + rd) + 2 * r + 2 * H * vd + q + H * (nope + vd);
+        if (per > layer_max) layer_max = per;
+        kv_naive = train_bytes_add(kv_naive, 2 * kv);
+    }
+    out->window = window;
+    out->activation_tape = train_bytes_mul(sizeof(float) * ((uint64_t)m->n_layer + 1) * E, T);
+    out->adapter = train_bytes_add(train_bytes_mul(4 * sizeof(float), params),
+                                   sizeof(struct lora_w) * (uint64_t)m->n_layer * LW_SLOTS);
+    const uint64_t B = (uint64_t)train_fw_rows(batch, false);
+    const uint64_t attn = train_bytes_mul(2 * (T < ATB ? T : ATB) * H, T);
+    const uint64_t logits = (4 * B + 1) * V + B * (E + 1);
+    uint64_t scratch = train_bytes_add(train_bytes_mul(layer_max, T), attn);
+    scratch = train_bytes_add(scratch, logits + 4 * E + 3 * (uint64_t)m->n_ff_shexp + 2 * max_rank);
+    out->scratch = train_bytes_mul(sizeof(float), scratch);
+    // a naive layer's K and V, each [H * key_length], against the absorbed form's one shared [kv_lora + rope] row
+    // a layer, in the rows' own width (f16, or f32 under --kv f32 / --train-kv-f32); nothing where the plain
+    // load's fit is already naive (RUNNER_MLA_NAIVE=1), whose KV line holds these rows
+    const bool plain_naive = !mla_absorb_wanted(&(model_params){0});
+    const uint64_t absorbed = (uint64_t)m->n_layer * (r + rd), elem = kv_f32 ? 4 : 2;
+    out->kv_form = !plain_naive && kv_naive > absorbed
+                 ? train_bytes_mul(elem * (kv_naive - absorbed), (uint64_t)n_ctx) : 0;
+    out->total = train_bytes_add(train_bytes_add(out->activation_tape, out->scratch),
+                                 train_bytes_add(out->adapter, out->kv_form));
+    return out->total != UINT64_MAX && out->total < SIZE_MAX;
+}
+
+bool model_fit_mla_train(gguf_file *g, int window, int batch, int rank, int n_ctx, bool kv_f32,
+                         model_train_workspace *out) {
+    *out = (model_train_workspace){0};
+    model_t pm;
+    if (!fit_plan_ex(g, &pm, false, NULL, false, true)) return false;
+    char why[160];
+    bool ok = pm.deepseek2 && lora_bw_supported(&pm, why, sizeof why) &&
+              mla_train_workspace(&pm, window, batch, rank, n_ctx, kv_f32, out);
+    model_free_weights(&pm);
+    return ok;
 }
 
 bool model_fit_qwen4_train(gguf_file *g, int window, int batch, int rank,

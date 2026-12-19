@@ -1932,6 +1932,7 @@ static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_
         fj_u64(w, "qsa_tape_bytes", training->qsa_tape);
         fj_u64(w, "scratch_bytes", training->scratch);
         fj_u64(w, "adapter_bytes", training->adapter);
+        if (training->kv_form) fj_u64(w, "kv_naive_form_bytes", training->kv_form);
         fj_u64(w, "workspace_bytes", training->total);
         fj_end(w);
     }
@@ -2188,6 +2189,13 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
         if (batch > f.n_ctx) batch = f.n_ctx;
         if (!model_fit_qwen4_train(&g, window, batch, rank, &training))
             training.total = 0;
+    } else if (!strcmp(f.arch, "deepseek2") && !mp->kv_q8 && !mp->kv_split && !mp->kv_fp4) {
+        // a training load takes the naive MLA form: its workspace and the KV that form adds
+        int window = train_window < f.n_ctx ? train_window : f.n_ctx;
+        int batch = mp->n_batch > 0 ? mp->n_batch : model_batch_default(GPU_OFF, plat_ram_bytes());
+        if (batch > f.n_ctx) batch = f.n_ctx;
+        if (!model_fit_mla_train(&g, window, batch, rank, f.n_ctx, mp->kv_f32, &training))
+            training.total = 0;
     }
     if (w) {
         // the text's own probe, for a load the CPU keeps (its gpu line)
@@ -2232,7 +2240,11 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     if (f.qwen4_metal_workspace)
         printf("  Qwen4 Metal workspace %.2f MiB (%d slots)\n",
                f.qwen4_metal_workspace * f.n_seq / 1048576.0, f.n_seq);
-    if (training.total)
+    if (training.total && training.kv_form)
+        printf("  CPU LoRA training workspace %llu bytes at %d tokens, including %llu extra bytes "
+               "for expanded MLA at the requested KV precision\n",
+               (unsigned long long)training.total, training.window, (unsigned long long)training.kv_form);
+    else if (training.total)
         printf("  CPU LoRA training workspace %llu bytes at %d tokens, in addition to the model and KV\n",
                (unsigned long long)training.total, training.window);
     if (f.n_seq > 1)

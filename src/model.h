@@ -1659,9 +1659,15 @@ bool   model_lora_train_supported(model_t *m, char *why, size_t cap);
 typedef struct {
     int window;
     uint64_t activation_tape, ple_tape, qsa_tape, scratch, adapter, total;
+    // deepseek2: the KV a training load's naive MLA form holds beyond the absorbed rows a plain load's fit counts
+    uint64_t kv_form;
 } model_train_workspace;
 bool model_qwen4_train_workspace(const model_t *m, int window, int batch, int rank,
                                  model_train_workspace *out);
+// deepseek2's CPU LoRA training workspace, planned in the naive MLA form a training load takes, at a context of
+// n_ctx rows (the KV the form adds over the absorbed rows included)
+bool model_fit_mla_train(gguf_file *g, int window, int batch, int rank, int n_ctx, bool kv_f32,
+                         model_train_workspace *out);
 bool model_fit_qwen4_train(gguf_file *g, int window, int batch, int rank,
                            model_train_workspace *out);
 

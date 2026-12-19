@@ -234,3 +234,34 @@ def test_metal_trains_mla_on_the_device_as_the_cpu_does(fx, tmp_path, shape):
         else:
             assert set(route["paths"]) == {"solo"}
         assert _gap(c, g) < 1e-4, (route_name, _gap(c, g))
+
+
+@pytest.mark.parametrize("extra, env, elem", [((), {}, 2), (("--train-kv-f32",), {}, 4),
+                                              ((), {"RUNNER_MLA_NAIVE": "1"}, 0)],
+                         ids=["f16", "f32-rows", "plain-load-naive"])
+def test_fit_charges_the_naive_kv_a_training_load_takes(fx, extra, env, elem):
+    """--info fit's training estimate on deepseek2 includes the KV the naive form adds over the absorbed rows the
+    plain load's KV line counts. The anchor is the geometry by hand: per layer, the naive K and V are each
+    head_count * key_length wide, the absorbed row kv_lora_rank + rope wide, at the rows' width (f16, or f32 for
+    --train-kv-f32), times the context; nothing when the plain load is itself naive (RUNNER_MLA_NAIVE=1)."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from gguf_fixture import read_header
+    with open(fx["moe"], "rb") as f:
+        kv, _, _ = read_header(f)
+    a = "deepseek2."
+    L, H, qk = kv[a + "block_count"], kv[a + "attention.head_count"], kv[a + "attention.key_length"]
+    r, rd = kv[a + "attention.kv_lora_rank"], kv[a + "rope.dimension_count"]
+    n_ctx = 256
+    e = dict(RUNNER_MLA_NAIVE="0")
+    e.update(env)
+    p = subprocess.run([str(RUNNER), "--info", "fit", "--gpu", "off", "-m", str(fx["moe"]), "-c", str(n_ctx),
+                        "--train-ctx", "64", "--format", "json", *extra], cwd=ROOT, capture_output=True,
+                       timeout=120, env={**os.environ, **e})
+    assert p.returncode == 0, p.stderr.decode(errors="replace")[-600:]
+    tr = json.loads(p.stdout)["estimate"]["training"]
+    want = L * (2 * H * qk - (r + rd)) * elem * n_ctx
+    assert tr.get("kv_naive_form_bytes", 0) == want, (tr, want)
+    assert tr["window"] == 64
+    assert tr["activation_tape_bytes"] == 4 * (L + 1) * 64 * kv[a + "embedding_length"]
+    assert tr["workspace_bytes"] == sum(n for k, n in tr.items() if k.endswith("_bytes") and k != "workspace_bytes")
+    assert tr["scratch_bytes"] > 0 and tr["adapter_bytes"] > 0

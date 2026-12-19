@@ -4020,9 +4020,14 @@ reached because the fit refused, is `null` (an empty list for `gates` and `notes
 | `detail` | object or null | a planner's own breakdown, keyed by architecture; null for the common planner |
 
 `estimate.training`, when present, gives the CPU LoRA workspace for Qwen4
-at `window` tokens. The `activation_tape_bytes`, `ple4_tape_bytes`,
-`qsa_tape_bytes`, `scratch_bytes` and `adapter_bytes` sum to
-`workspace_bytes`. This memory is additional to the inference estimate.
+or DeepSeek-V2-Lite at `window` tokens. Add `activation_tape_bytes`,
+`ple4_tape_bytes`, `qsa_tape_bytes`, `scratch_bytes`, `adapter_bytes`
+and any `kv_naive_form_bytes` to get `workspace_bytes`. This memory
+is additional to the inference estimate. For DeepSeek2 the last field
+counts the extra K and V storage for expanded MLA over the full context
+at the requested precision. It is absent when plain inference already
+uses expanded MLA. For f32 KV, double the f16 cache figure before adding
+the workspace. The ordinary fit verdict does not model f32 KV.
 
 **Plans.** `plans.host` is the plan with every layer on the host, and `plans.device` the plan a discrete GPU load
 would make (null when there is none: no GPU, `--gpu off`, or a file the load runs on the CPU, which a
