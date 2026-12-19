@@ -26,6 +26,8 @@ import sys
 
 import pytest
 
+from _metal_score import check_prefill
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
@@ -139,6 +141,7 @@ def dev(runner_bin, tmp_path_factory):
 def _score(runner_bin, model, out, gpu, *extra):
     p = subprocess.run([str(runner_bin), "-m", str(model), "--gpu", gpu, "-t", "2", "-c", "512", *extra,
                         "--score", "-p", LONG, "--score-out", str(out)], cwd=ROOT,
+                       env={**os.environ, "RUNNER_SCORE_CHUNKED": "0"},
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
     err = p.stderr.decode(errors="replace")
     assert p.returncode == 0, err[-800:]
@@ -146,6 +149,7 @@ def _score(runner_bin, model, out, gpu, *extra):
     for line in err.splitlines():
         if line.startswith("score: route "):
             route = json.loads(line[len("score: route "):])
+    assert route and route["paths"]["solo"]["rows_max"] == 1, route
     result = json.loads(out.read_text())
     expected = "cpu" if gpu == "off" else "metal"
     assert result["n_scored"] == len(result["logprobs"]) == 312
@@ -164,13 +168,15 @@ def _gap(a, b):
 
 @pytest.mark.parametrize("qtype", DEV_TYPES)
 def test_metal_scores_match_cpu_with_the_temperature_live(runner_bin, dev, tmp_path, qtype):
-    """312 positions in one batched prefill, the temperature changing from position 8 on, every layer on the
-    Apple GPU: within 1e-4 of the CPU's log-probabilities (measured at most 2.4e-5 on an M5 Mac 128 GB). The CPU's
+    """312 positions in solo and batched scoring, the temperature changing from position 8 on, every layer on the
+    Apple GPU. Solo and matvec scores stay within 1e-4 of CPU. The optimized prefill uses the distribution
+    comparison in check_prefill. The CPU's
     temperature is anchored by the gates above; the control shows this one can see it: dropping the temperature
     (beta 0) moves the CPU's scores by more than 100 times the bound."""
     cpu, _ = _score(runner_bin, dev[qtype], tmp_path / "cpu.json", "off")
     gpu, err = _score(runner_bin, dev[qtype], tmp_path / "gpu.json", "99")
     assert _gap(cpu, gpu) < 1e-4, (qtype, _gap(cpu, gpu))
+    check_prefill(runner_bin, dev[qtype], LONG)
     if qtype == "f32":
         notemp, _ = _score(runner_bin, dev["notemp"], tmp_path / "notemp.json", "off")
         assert _gap(cpu, notemp) > 100 * 1e-4, _gap(cpu, notemp)
@@ -189,6 +195,7 @@ def test_metal_serves_a_lora_with_the_temperature_live(runner_bin, dev, tmp_path
     assert "gpu: adapter on device for 2 blocks" in err, err[-800:]
     assert _gap(cpu, gpu) < 1e-4, _gap(cpu, gpu)
     assert _gap(base, cpu) > 1e-2, _gap(base, cpu)
+    check_prefill(runner_bin, dev["f32"], LONG, *lora)
 
 
 @pytest.mark.parametrize("qtype", DEV_TYPES)
