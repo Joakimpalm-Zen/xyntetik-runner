@@ -11843,7 +11843,7 @@
         "fp32_reference": "measured",
         "anchor": "Against the same float32 reference (the R4.48 read's full rows, KL over all 200058 ids, 2000 positions): chat 0.0042 mean KL / 98.45% top-1 / 99.94% margin-qualified, raw 0.0055 / 96.80% / 99.87%, first light 64/64; llama.cpp 56eea9e4 on the same file 0.0042 / 98.40% and 0.0073 / 96.85%, first light 63/64. The 40 NVFP4 expert tensors are the publisher's (as in the exact file); the Q8_0 tensors decode through Runner's dequantizer, bit-equal to ggml's on 643074 sampled blocks. Its rows are the reference order on dequantized weights. Record: docs/compat-reports/inkling2-mini-reference-2026-11-22/README.md.",
         "context": 4096,
-        "limitations": "Text only. The fast CUDA route uses RUNNER_INKLING2_CUDA=1. This file passed its CUDA smoke on linux-x86_64-cuda, on an sm_120 GPU (a 24 GB MIG slice). The available windows-x86_64-cuda recording device has 12 GB of device memory and cannot hold either Inkling file; Windows CUDA is checked on generated fixtures, not these real files. Fit may keep expert stacks on the host or select CPU. Speculative decoding and the shared prefix cache are unavailable; a rewind re-prefills. LoRA attention terms run on the host, and training takes the CPU reference route; this switch does not enable GPU training. The vision tower is not loaded. The publisher fidelity figures are CPU reference measurements, not CUDA measurements. See MANUAL.md#inkling-2-mini and docs/inkling2-cuda.md. The Metal chat smoke used RUNNER_INKLING2_METAL=1 at 1,024 tokens with float32 K/V on macOS ARM64.",
+        "limitations": "Text only. The fast CUDA route uses RUNNER_INKLING2_CUDA=1. This file passed its CUDA smoke on linux-x86_64-cuda, on an sm_120 GPU (a 24 GB MIG slice). The available windows-x86_64-cuda recording device has 12 GB of device memory and cannot hold either Inkling file; Windows CUDA is checked on generated fixtures, not these real files. Fit may keep expert stacks on the host or select CPU. Speculative decoding and the shared prefix cache are unavailable; a rewind re-prefills. On CUDA builds, LoRA attention terms and training run on CPU. The vision tower is not loaded. The publisher fidelity figures are CPU reference measurements, not CUDA measurements. See MANUAL.md#inkling-2-mini and docs/inkling2-cuda.md. The Metal chat smoke used RUNNER_INKLING2_METAL=1 at 1,024 tokens with float32 K/V on macOS ARM64. All 24 layers used Metal for projections. The CPU handled expert routing. With independent expert routing, the mean absolute logit difference was 1.16e-07 of the logit range (limit 1e-5). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 143/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 1.24e-12). Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) placed 321 dense float32 matrices on Metal and 48 expert stacks on CPU. Metal ran all 38,304 expert products using a cache of decoded weights capped at 4 GiB. The CPU recomputed 0 of 280,063,808 outputs. All four losses matched CPU and the adapters were byte-identical. Both reloaded adapters applied all LoRA updates on Metal.",
         "evidence": [
           "docs/compat-reports/inkling2-mini-reference-2026-11-22/README.md",
           "tests/compatibility/coverage.json",
@@ -11909,31 +11909,29 @@
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.25.0",
-          "date": "2026-12-13",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
+          "commit": "57801880b605d19ac87331ba168e1216252a5927",
           "caps": {
-            "version": "1.25.0",
+            "version": "1.26.0",
             "os": "macos",
             "arch": "arm64",
-            "cpu_cores": 18,
-            "gpu_backend": "metal",
-            "gpu_name": "Apple M5 Max"
+            "gpu_backend": "metal"
           },
           "output_sha256": "c713db472dde292f68e1a0cf1b143d7a5d34b1048571abe3fa1d9aa2b1393744",
-          "ran": "env RUNNER_INKLING2_METAL=1 runner -m Inkling-2-Mini-UD-Q4_K_XL.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
+          "ran": "env RUNNER_INKLING2_METAL=1 runner -m Inkling-2-Mini-UD-Q4_K_XL.gguf_file --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-ud-q4_k_xl.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "cbe8a07340918d8163bb8bad283adb797bc3e31650467d15e0eb5185f4dd592e",
+            "binary_sha256": "cd34c89d774d81116d0198309683c0c36c41c56a9b0d3c06c354a7d73f2ab872",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
+            "commit": "57801880b605d19ac87331ba168e1216252a5927",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
             "math": "libc",
-            "flags": "make STRICT=1 runner (Metal, Apple Clang)",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
             "release_asset": false,
             "provenance": "local build"
           }
@@ -11948,8 +11946,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.25.0",
-        "date": "2026-12-13"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
       },
       "transitions": [
         {
@@ -11958,7 +11956,12 @@
           "reason": "Admitted with R4.48.6 on the owner's decision of 2026-11-22 to validate the community's exact file instead of building a converter: the fidelity anchor, the loader's gates and the smoke on linux-x86_64-cuda (CPU cell).",
           "last_validated_release": null
         }
-      ]
+      ],
+      "metal_training": {
+        "status": "mixed",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "inkling-2-mini-selective-q6_k-expnvfp4-mix",
