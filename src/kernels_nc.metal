@@ -275,6 +275,63 @@ static inline float nc_fdiv(float a, float b) {
         return nc_f64_to_f32(nc_f64_div(nc_f64_from_f32(a), nc_f64_from_f32(b)));
     return r;
 }
+// fmaf: a * b + c rounded once. The native fma where it is exact (normal operands, a result clear of the subnormal
+// range); otherwise the product exact in binary64 (24 x 24 bits), the sum rounded to odd there (53 >= 24 + 2 bits, so
+// the final rounding to binary32 is the correctly rounded one) and rounded once to binary32
+static inline nc_f64 nc_f64_round_pack_odd(ulong sign, int e, ulong m) {
+    if (m == 0) return sign;
+    const int L = nc_bitlen64(m);
+    const int s = max(L - 53, -1074 - e);
+    ulong q;
+    if (s <= 0) q = m << (-s);
+    else if (s >= 64) q = 1ul;   // nonzero below the smallest quantum: the odd one
+    else q = (m >> s) | (((m & ((1ul << s) - 1ul)) != 0) ? 1ul : 0ul);
+    const int E = e + s;
+    if (q >= (1ul << 52)) {
+        const int biased = E + 52 + 1023;
+        if (biased >= 2047) return sign | NC_F64_INF;
+        return sign | (ulong(biased) << 52) | (q & NC_F64_FRAC);
+    }
+    return sign | q;
+}
+static inline nc_f64 nc_f64_add_odd(nc_f64 a, nc_f64 b) {   // finite operands (nc_ffma's soft path)
+    ulong sa = a & NC_F64_SIGN, sb = b & NC_F64_SIGN;
+    const ulong aa = a & ~NC_F64_SIGN, ab = b & ~NC_F64_SIGN;
+    if (aa == 0) return ab == 0 ? (sa & sb) : b;
+    if (ab == 0) return a;
+    ulong ma, mb; int ea, eb;
+    nc_f64_unpack(a, ma, ea);
+    nc_f64_unpack(b, mb, eb);
+    int la = nc_bitlen64(ma), lb = nc_bitlen64(mb);
+    ma <<= (62 - la); ea -= (62 - la);
+    mb <<= (62 - lb); eb -= (62 - lb);
+    if (eb > ea || (eb == ea && mb > ma)) {
+        ulong tm = ma; ma = mb; mb = tm;
+        int te = ea; ea = eb; eb = te;
+        ulong ts = sa; sa = sb; sb = ts;
+    }
+    const int d = ea - eb;
+    ulong mbj;
+    if (d == 0) mbj = mb;
+    else if (d >= 64) mbj = 1ul;
+    else mbj = (mb >> d) | (((mb & ((1ul << d) - 1ul)) != 0) ? 1ul : 0ul);
+    if (sa == sb) return nc_f64_round_pack_odd(sa, ea, ma + mbj);   // both under 2^62: no carry out
+    const ulong diff = ma - mbj;
+    if (diff == 0) return 0ul;
+    return nc_f64_round_pack_odd(sa, ea, diff);
+}
+static inline float nc_ffma(float a, float b, float c) {
+    const uint ua = as_type<uint>(a), ub = as_type<uint>(b), uc = as_type<uint>(c);
+    const float r = fma(a, b, c);
+    if (nc_f32_subn(ua) || nc_f32_subn(ub) || nc_f32_subn(uc) || nc_f32_tiny(as_type<uint>(r))) {
+        const nc_f64 p = nc_f64_mul(nc_f64_from_f32(a), nc_f64_from_f32(b)), pc = nc_f64_from_f32(c);
+        if ((p & ~NC_F64_SIGN) >= NC_F64_INF || (pc & ~NC_F64_SIGN) >= NC_F64_INF)   // an infinity or NaN: exact
+            return nc_f64_to_f32(nc_f64_add(p, pc));
+        return nc_f64_to_f32(nc_f64_add_odd(p, pc));
+    }
+    return r;
+}
+
 // sqrt of a subnormal: m 2^-149 = M 2^E with E even and M under 2^62, so sqrt = isqrt(M) 2^(E/2), the remainder a
 // sticky bit; the 31-bit root and that bit make an exact binary64 that rounds once to the float
 static inline float nc_fsqrt(float a) {
@@ -349,6 +406,9 @@ kernel void k_nc_f64_ops(device const ulong *a [[buffer(0)]], device const ulong
         r = ulong(as_type<uint>(nc_fneg(f))) | (ulong(as_type<uint>(nc_fabs(f))) << 32);
         break;
     }
+    // fma: a in x's low half, c in its high half, b in z's low half; native (20) and guarded (21)
+    case 20: r = ulong(as_type<uint>(fma(as_type<float>(uint(x)), as_type<float>(uint(z)), as_type<float>(uint(x >> 32))))); break;
+    case 21: r = ulong(as_type<uint>(nc_ffma(as_type<float>(uint(x)), as_type<float>(uint(z)), as_type<float>(uint(x >> 32))))); break;
     default: break;
     }
     y[i] = r;
@@ -1627,4 +1687,32 @@ kernel void nc_mtp_mqa_attn_bf16(device const float *q_in [[buffer(0)]], device 
         }
         odst[d] = nc_fmul(acc, inv_z);
     }
+}
+
+// An adapter's delta on the device, y[T][n_out] += s * B (A x[T][n_in]) with model.c lora_apply's chains: t[k] a fmaf
+// chain over i ascending from 0 (nc_lora_t), then each output's chain over k ascending and one fmaf with s onto y
+// (nc_lora_y); A is [r][n_in], B [n_out][r], t [T][r], all float
+kernel void nc_lora_t(device const float *x [[buffer(0)]], device const float *A [[buffer(1)]], device float *tb [[buffer(2)]],
+                      constant int &n_in [[buffer(3)]], constant int &r [[buffer(4)]], constant int &T [[buffer(5)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    const int k = int(gid.x), t = int(gid.y);
+    if (k >= r || t >= T) return;
+    device const float *xr = x + ulong(t) * ulong(n_in);
+    device const float *ar = A + ulong(k) * ulong(n_in);
+    float acc = 0.0f;
+    for (int i = 0; i < n_in; i++) acc = nc_ffma(ar[i], xr[i], acc);
+    tb[ulong(t) * ulong(r) + ulong(k)] = acc;
+}
+
+kernel void nc_lora_y(device const float *tb [[buffer(0)]], device const float *B [[buffer(1)]], device float *y [[buffer(2)]],
+                      constant int &r [[buffer(3)]], constant int &n_out [[buffer(4)]], constant int &T [[buffer(5)]],
+                      constant float &s [[buffer(6)]], uint2 gid [[thread_position_in_grid]]) {
+    const int j = int(gid.x), t = int(gid.y);
+    if (j >= n_out || t >= T) return;
+    device const float *br = B + ulong(j) * ulong(r);
+    device const float *tr = tb + ulong(t) * ulong(r);
+    float acc = 0.0f;
+    for (int k = 0; k < r; k++) acc = nc_ffma(br[k], tr[k], acc);
+    device float *yo = y + ulong(t) * ulong(n_out) + ulong(j);
+    *yo = nc_ffma(s, acc, *yo);
 }

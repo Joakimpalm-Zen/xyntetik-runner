@@ -2,6 +2,7 @@
 #include "model.h"
 #include "inkling2_model.h"
 #include "nemochonk_model.h"
+#include "lora_internal.h"
 #include "micro_sched.h"   // R3.72: a tiled turn's decode schedule
 
 #include <errno.h>
@@ -13688,16 +13689,6 @@ void model_recurrent_mark_drop(model_t *m) {
 // projections as y += scale * B(Ax) right after each base matvec — the base
 // weights and their kernels are untouched, which is what keeps every existing
 // identity gate meaningful for adapted runs too.
-#define LORA_R_MAX 512
-struct lora_w {
-    float *a, *b;   // a: [r][n_in] row-major, b: [n_out][r] row-major
-    float *ga, *gb; // D3 gradient accumulators, same shapes (NULL until used)
-    float *ma, *va, *mb, *vb;  // D4 AdamW first/second moments (lazy)
-    int    r;       // 0 = no adapter on this slot
-    float  scale;   // (alpha / r) * user scale, folded at load
-    float  scale_saved;  // model_lora_bypass parks `scale` here
-};
-
 static const char *const lora_slot_name[LW_SLOTS] = {
     "attn_q", "attn_k", "attn_v", "attn_output",
     "ffn_gate", "ffn_up", "ffn_down",
@@ -13934,10 +13925,13 @@ static bool lora_slot_dims(const model_t *m, int l, int s, int64_t *n_in,
 // A separate engine's hook (nemochonk): the adapter's delta on projection (layer, slot) over nb rows, y[nb][ys] +=
 // scale * B (A x) with x[nb][xs], in lora_apply_tp's arithmetic (the dense families' own); nothing when no adapter
 // sits on the slot
-void model_lora_apply_slot(model_t *m, int layer, int slot, float *y, int ys, const float *x, int xs, int n_in,
+bool model_lora_apply_slot(model_t *m, int layer, int slot, float *y, int ys, const float *x, int xs, int n_in,
                            int n_out, int nb) {
-    if (!m->lora || layer < 0 || layer >= lora_n_layer(m) || slot < 0 || slot >= LW_SLOTS) return;
-    lora_apply_tp(m->tp, &m->lora[(size_t)layer * LW_SLOTS + slot], y, ys, x, xs, n_in, n_out, nb);
+    if (!m->lora || layer < 0 || layer >= lora_n_layer(m) || slot < 0 || slot >= LW_SLOTS) return false;
+    const struct lora_w *lw = &m->lora[(size_t)layer * LW_SLOTS + slot];
+    if (!lw->r) return false;
+    lora_apply_tp(m->tp, lw, y, ys, x, xs, n_in, n_out, nb);
+    return true;
 }
 
 bool model_lora_slot(const model_t *m, int layer, int slot,
@@ -13966,9 +13960,8 @@ bool model_lora_slot(const model_t *m, int layer, int slot,
 // checks each requested projection against its particular layer.
 bool model_lora_serve_supported(const model_t *m, char *why, size_t cap) {
     if (m->ink2) return true;
-    // nemochonk's engine applies the adapter on its CPU route (model_lora_apply_slot at each hooked projection); its
-    // device routes apply none yet, so a load that took the device refuses here rather than serve the base model
-    if (m->nemochonk && model_nemochonk_cuda(m)) {
+    // Only the Metal device route has hooks for NemoChonk adapters.
+    if (m->nemochonk && model_nemochonk_cuda(m) && !model_nemochonk_device_lora(m)) {
         snprintf(why, cap, "--lora on nemochonk is served on the CPU route; this load runs on the device, which "
                  "applies no adapter yet (load with --gpu off)");
         return false;

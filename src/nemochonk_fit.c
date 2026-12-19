@@ -4,6 +4,7 @@
 
 #include "compat.h"
 #include "fitjson.h"
+#include "lora_internal.h"
 #include "gpu.h"
 #include "quants.h"
 
@@ -651,6 +652,7 @@ void nemochonk_compute_fit_plan_ex(const nemochonk_shape *s, int n_ctx, int n_ba
 
     nemochonk_layout L;
     nemochonk_layout_compute(s, n_ctx, n_batch, use_gpu, mtp_on, pcie, &L);
+    p->max_chunk = L.max_chunk;
     if (use_gpu) {
         uint64_t trunk_hot = 0;   // the hot arena's trunk part (the MTP block's experts follow it)
         for (int b = 0; b < s->n_trunk; b++) {
@@ -685,6 +687,58 @@ void nemochonk_compute_fit_plan_ex(const nemochonk_shape *s, int n_ctx, int n_ba
 // `runner fit` / `runner --info fit` report for `nemochonk`
 // ------------------------------------------------------------------
 #define NC_TXT(...) do { if (!w) printf(__VA_ARGS__); } while (0)
+
+// Plan a load-time adapter from headers alone. Each valid pair has two
+// persistent F32 copies on Metal and one on CPU, even for F16/BF16 files.
+// The Metal temporary is reused across projections of different ranks.
+static bool nc_adapter_fit(gguf_file *g, const nemochonk_shape *s, const char *path,
+                           uint64_t *pairs, uint64_t *rank) {
+    gguf_file a;
+    if (!gguf_open_header(&a, path)) return false;
+    bool ok = false;
+    if (strcmp(gguf_get_str(&a, "general.type", ""), "adapter") ||
+        strcmp(gguf_get_str(&a, "adapter.type", ""), "lora") ||
+        !model_lora_arch_ok("nemochonk", gguf_get_str(&a, "general.architecture", "")) ||
+        !(gguf_get_f32(&a, "adapter.lora.alpha", 0) > 0) || !a.n_tensors ||
+        a.n_tensors > 2ULL * LW_SLOTS * (unsigned)s->n_trunk) goto done;
+    uint64_t matched = 0;
+    for (int l = 0; l < s->n_trunk; l++) {
+        const bool gdp = s->block_mixer[l] == 'M';
+        const char ffn = s->block_ffn[l];
+        const char *const names[] = {
+            "attn_q", "attn_k", "attn_v", "attn_output",
+            gdp ? "attn_gate" : NULL, gdp ? "ssm_alpha" : NULL, gdp ? "ssm_beta" : NULL,
+            ffn == '-' ? "ffn_up" : ffn == 'E' ? "ffn_up_shexp" : NULL,
+            ffn == '-' ? "ffn_down" : ffn == 'E' ? "ffn_down_shexp" : NULL,
+        };
+        for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+            if (!names[i]) continue;
+            char key[96];
+            int n = snprintf(key, sizeof key, "blk.%d.%s.weight", l, names[i]);
+            if (n <= 0 || (size_t)n + sizeof ".lora_a" > sizeof key) goto done;
+            memcpy(key + n, ".lora_a", sizeof ".lora_a");
+            const gguf_tensor *ta = gguf_find_tensor(&a, key);
+            memcpy(key + n, ".lora_b", sizeof ".lora_b");
+            const gguf_tensor *tb = gguf_find_tensor(&a, key);
+            if (!ta && !tb) continue;
+            key[n] = 0;
+            const gguf_tensor *w = gguf_find_tensor(g, key);
+            if (!ta || !tb || !w || ta->n_dims != 2 || tb->n_dims != 2 ||
+                (ta->type != T_F32 && ta->type != T_F16 && ta->type != T_BF16) ||
+                (tb->type != T_F32 && tb->type != T_F16 && tb->type != T_BF16) ||
+                ta->ne[0] != w->ne[0] || tb->ne[1] != w->ne[1] ||
+                ta->ne[1] != tb->ne[0] || !ta->ne[1] || ta->ne[1] > LORA_R_MAX) goto done;
+            const uint64_t r = ta->ne[1];
+            if (r > *rank) *rank = r;
+            *pairs += sizeof(float) * r * (w->ne[0] + w->ne[1]);
+            matched += 2;
+        }
+    }
+    ok = matched == a.n_tensors;
+done:
+    gguf_close(&a);
+    return ok;
+}
 
 int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
                               const model_params *mp, int n_seq, struct fj *w) {
@@ -752,18 +806,46 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
     nemochonk_compute_fit_plan_ex(&s, n_ctx, mp->n_batch, n_threads, slots, mtp_on, has_gpu, mp->pcie_frac > 0.0f,
                                   unified, &plan);
 
+    // Per-request sets coexist on the host. A change of adapter frees
+    // the previous device pairs before the next set is uploaded.
+    uint64_t host_adapter = 0, dev_pairs = 0, dev_temp = 0;
+    const char *reason = NULL;
+    if (mp->fit_adapter_count && mp->lora_path)
+        reason = "use either --lora or per-request --adapter";
+    else if (mp->fit_adapter_count && has_gpu && !unified)
+        reason = "per-request NemoChonk adapters on CUDA require --gpu off";
+    const int count = mp->lora_path ? 1 : mp->fit_adapter_count;
+    for (int i = 0; !reason && i < count; i++) {
+        const char *file = mp->lora_path ? mp->lora_path : mp->fit_adapter_paths[i];
+        uint64_t pairs = 0, rank = 0;
+        if (!nc_adapter_fit(g, &s, file, &pairs, &rank)) {
+            reason = "cannot read a compatible NemoChonk LoRA adapter header";
+            break;
+        }
+        host_adapter += pairs + (uint64_t)s.n_trunk * LW_SLOTS * sizeof(struct lora_w);
+        const uint64_t temp = sizeof(float) * (uint64_t)plan.max_chunk * rank;
+        if (has_gpu && pairs + temp > dev_pairs + dev_temp) {
+            dev_pairs = pairs;
+            dev_temp = temp;
+        }
+    }
+    if (reason) {
+        if (w) fj_refusal(w, "will_not_load", "loader_refuses", reason, 0, 0);
+        NC_TXT("fit: %s\n  verdict       WILL NOT LOAD - %s\n", path, reason);
+        return 1;
+    }
     const uint64_t vram_dense_shared = plan.vram_dense_shared;
     const uint64_t vram_mtp          = plan.vram_mtp;
     const uint64_t vram_mqa_arena    = plan.vram_mqa_arena;
     const uint64_t vram_gdp_rings    = plan.vram_gdp_rings;
     const uint64_t vram_ctx_arena    = plan.vram_ctx_arena;
     const uint64_t vram_exps_hot     = plan.vram_exps_hot;
-    const uint64_t vram_scratch_dma  = plan.vram_scratch_dma;
+    const uint64_t vram_scratch_dma  = plan.vram_scratch_dma + dev_temp;
     const uint64_t cuda_kept         = plan.cuda_kept;
-    const uint64_t vram_total        = plan.vram_total;
+    const uint64_t vram_total        = plan.vram_total + dev_pairs + dev_temp;
     const uint64_t ram_exps_warm     = plan.ram_exps_warm;
     const uint64_t ram_worker_scratch = plan.ram_worker_scratch;
-    const uint64_t ram_locked_total  = plan.ram_locked_total;
+    const uint64_t ram_locked_total  = plan.ram_locked_total + host_adapter;
     const int      hot_per_layer     = plan.hot_per_layer;
     const int      warm_per_layer    = plan.warm_per_layer;
 
@@ -829,6 +911,8 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
         fj_u64(w, "vram_gdp_rings_bytes", vram_gdp_rings);
         fj_u64(w, "vram_exps_hot_bytes", vram_exps_hot);
         fj_u64(w, "vram_scratch_dma_bytes", vram_scratch_dma);
+        fj_u64(w, "adapter_host_bytes", host_adapter);
+        fj_u64(w, "adapter_device_bytes", dev_pairs + dev_temp);
         fj_u64(w, "vram_total_bytes", vram_total);
         fj_u64(w, "vram_budget_bytes", vram_free_budget);
         fj_u64(w, "ram_exps_warm_mlock_bytes", ram_exps_warm);
@@ -847,7 +931,7 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
         if (has_gpu)
             nemochonk_compute_fit_plan_ex(&s, n_ctx, mp->n_batch, n_threads, slots, mtp_on, false, false,
                                           unified, &cpu);
-        const uint64_t cpu_need = cpu.ram_locked_total;
+        const uint64_t cpu_need = cpu.ram_locked_total + host_adapter;
         fj_obj(w, "plans");
         fj_obj(w, "host");
         fj_str(w, "code", !ram_budget || cpu_need <= ram_budget ? "fits" : "pages");
@@ -872,7 +956,7 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
             fj_u64(w, "scratch_and_headroom_bytes", vram_scratch_dma);
             fj_u64(w, "headroom_bytes", cuda_kept);
             fj_u64(w, "device_bytes", vram_total);
-            fj_u64(w, "device_weight_bytes", vram_dense_shared + vram_mtp + vram_exps_hot);
+            fj_u64(w, "device_weight_bytes", vram_dense_shared + vram_mtp + vram_exps_hot + dev_pairs);
             fj_null(w, "per_kv_format");
             fj_str(w, "full_offload_kv_format", "fp8");
             fj_str(w, "experts_on_host", warm_per_layer > 0 ? "exps_warm_mlock" : NULL);
@@ -945,6 +1029,8 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
         NC_TXT("    exps_hot    %.2f GiB (%d/%d = %.1f%% hot experts/layer in native MXFP4)\n",
                (double)vram_exps_hot / 1073741824.0, hot_per_layer, s.n_expert,
                100.0 * (double)hot_per_layer / (double)s.n_expert);
+        if (dev_pairs) NC_TXT("    adapter     %" PRIu64 " bytes for device pairs, %" PRIu64 " temporary bytes in scratch\n",
+                               dev_pairs, dev_temp);
         NC_TXT("    scratch     %.2f GiB (compute workspace%s%s)\n",
                (double)vram_scratch_dma / 1073741824.0, mp->pcie_frac > 0.0f ? ", --pcie-frac staging" : "",
                unified ? ", the device runtime's buffers" : ", CUDA allowance");
@@ -963,6 +1049,7 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
            (double)ram_worker_scratch / 1073741824.0, n_threads);
     NC_TXT("    runtime     %.2f GiB (the runtime's host buffers%s)\n", (double)plan.host_runtime / 1073741824.0,
            has_gpu ? "" : ", the context state on the host");
+    if (host_adapter) NC_TXT("    adapter     %" PRIu64 " bytes for host pairs and slots\n", host_adapter);
     NC_TXT("    RAM LOCKED  %.2f GiB (%" PRIu64 " bytes; %.2f GiB free for OS/tools)\n",
            (double)ram_locked_total / 1073741824.0, ram_locked_total,
            ram_total > host_need ? (double)(ram_total - host_need) / 1073741824.0 : 0.0);

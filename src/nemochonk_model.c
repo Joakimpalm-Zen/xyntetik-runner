@@ -1111,6 +1111,17 @@ typedef struct {
 
     // Sub-pointers inside d_scratch_arena (sized for max_chunk tokens)
     int             max_chunk;
+    // an adapter on the device route: each hooked projection's A and B uploaded for one adapter identity (lp_id,
+    // the model's lora_id when uploaded), the delta's scratch t (max_chunk x the largest rank), the deltas the device
+    // added and the host did so far
+    struct { uint64_t dA, dB; } lp[NEMOCHONK_MAX_BLOCKS][LW_SLOTS];
+    uint64_t        lp_id;
+    bool            lp_valid;
+    uint64_t        d_lora_t;
+    int             lp_pairs;
+    size_t          lp_bytes;
+    long            n_lora_dev, n_lora_host;
+    model_t        *fw_m;            // the model of the device forward in progress (its adapter)
     int32_t        *bw_keys[NEMOCHONK_MAX_BLOCKS];   // exact-mode training: each MQA block's frozen selections
     int32_t        *bw_win[NEMOCHONK_MAX_BLOCKS];    // and each MoE block's frozen expert choices (T rows)
     int             bw_T;
@@ -2202,7 +2213,79 @@ static bool nc_gpu_hc_write(nc_rt *rt, uint64_t d_H, uint64_t d_delta,
     return gpu_nc_launch(rt->gpu, GPU_NC_K_HC_WRITE, (unsigned)((total + 255) / 256), 1, 1, 256, 1, 1, 0, 0, args);
 }
 
+// the adapter's pairs on the device for the model's adapter identity: dropped and uploaded again when it changes (a new
+// adapter, a per-request one, a release); the scale is read from the host table at each delta (a bypass parks it)
+static void nc_dev_lora_drop(nc_rt *rt) {
+    for (int l = 0; l < NEMOCHONK_MAX_BLOCKS; l++)
+        for (int sl = 0; sl < LW_SLOTS; sl++) {
+            if (rt->lp[l][sl].dA) gpu_nc_free_ptr(rt->gpu, rt->lp[l][sl].dA);
+            if (rt->lp[l][sl].dB) gpu_nc_free_ptr(rt->gpu, rt->lp[l][sl].dB);
+            rt->lp[l][sl].dA = rt->lp[l][sl].dB = 0;
+        }
+    if (rt->d_lora_t) gpu_nc_free_ptr(rt->gpu, rt->d_lora_t);
+    rt->d_lora_t = 0;
+    rt->lp_valid = false;
+    rt->lp_pairs = 0;
+    rt->lp_bytes = 0;
+}
+
+static bool nc_dev_lora_sync(nc_rt *rt, model_t *m) {
+    if (!m->lora) {
+        if (rt->lp_valid) nc_dev_lora_drop(rt);
+        return true;
+    }
+    if (rt->lp_valid && rt->lp_id == m->lora_id) return true;
+    nc_dev_lora_drop(rt);
+    int rmax = 0;
+    for (int l = 0; l < rt->s.n_trunk; l++)
+        for (int sl = 0; sl < LW_SLOTS; sl++) {
+            const float *a = NULL, *b = NULL;
+            int r = 0, n_in = 0, n_out = 0;
+            float sc = 0.0f;
+            if (!model_lora_slot(m, l, sl, &a, &b, &r, &sc, &n_in, &n_out)) continue;
+            const size_t ab = sizeof(float) * (size_t)r * (size_t)n_in, bb = sizeof(float) * (size_t)n_out * (size_t)r;
+            if (!gpu_nc_alloc(rt->gpu, &rt->lp[l][sl].dA, ab) || !gpu_nc_htod(rt->gpu, rt->lp[l][sl].dA, a, ab) ||
+                !gpu_nc_alloc(rt->gpu, &rt->lp[l][sl].dB, bb) || !gpu_nc_htod(rt->gpu, rt->lp[l][sl].dB, b, bb)) {
+                fprintf(stderr, "nemochonk: the adapter's pairs could not be placed on the device\n");
+                nc_dev_lora_drop(rt);
+                return false;
+            }
+            rt->lp_pairs++;
+            rt->lp_bytes += ab + bb;
+            if (r > rmax) rmax = r;
+        }
+    if (rmax > 0) {
+        const size_t tb = sizeof(float) * (size_t)rt->max_chunk * (size_t)rmax;
+        if (!gpu_nc_alloc(rt->gpu, &rt->d_lora_t, tb)) { nc_dev_lora_drop(rt); return false; }
+        rt->lp_bytes += tb;
+    }
+    rt->lp_id = m->lora_id;
+    rt->lp_valid = true;
+    return true;
+}
+
+// block b's slot on the device route: its delta onto d_y (gpu_nc_lora_apply), counted; nothing without an adapter there
+static bool nc_dev_lora(nc_rt *rt, int b, int slot, uint64_t d_x, uint64_t d_y, int n_in, int n_out, int T) {
+    model_t *m = rt->fw_m;
+    if (!m || !m->lora) return true;
+    const float *a = NULL, *bm = NULL;
+    int r = 0, ni = 0, no = 0;
+    float sc = 0.0f;
+    if (!model_lora_slot(m, b, slot, &a, &bm, &r, &sc, &ni, &no)) return true;
+    if (!rt->lp[b][slot].dA || ni != n_in || no != n_out) {
+        fprintf(stderr, "nemochonk: block %d's adapter pair is not on the device\n", b);
+        return false;
+    }
+    if (!gpu_nc_lora_apply(rt->gpu, d_x, d_y, rt->lp[b][slot].dA, rt->lp[b][slot].dB, rt->d_lora_t, r, n_in, n_out, T,
+                           sc))
+        return false;
+    rt->n_lora_dev++;
+    return true;
+}
+#define NC_DLORA(b, slot, dX, dY, n_in, n_out, T) nc_dev_lora(rt, (b), (slot), (dX), (dY), (n_in), (n_out), (T))
+
 static bool nc_gpu_run_mixer(nc_rt *rt, const nc_block *blk, int pos, int T) {
+    const int bix = (int)(blk - rt->blks);
     const nemochonk_shape *sh = &rt->s;
     int D = sh->n_embd;
     if (!nc_gpu_hc_read(rt, rt->d_H, &blk->hc_attn_read, &blk->attn_norm, rt->d_x, D, T))
@@ -2224,7 +2307,13 @@ static bool nc_gpu_run_mixer(nc_rt *rt, const nc_block *blk, int pos, int T) {
             !nc_gpu_matvec(rt, &blk->attn_v,    rt->d_x, rt->d_v,     D, vdim,  T) ||
             !nc_gpu_matvec(rt, &blk->attn_gate, rt->d_x, rt->d_gate,  D, gdim,  T) ||
             !nc_gpu_matvec(rt, &blk->ssm_alpha, rt->d_x, rt->d_alpha, D, H_g,   T) ||
-            !nc_gpu_matvec(rt, &blk->ssm_beta,  rt->d_x, rt->d_beta,  D, 3*H_g, T))
+            !nc_gpu_matvec(rt, &blk->ssm_beta,  rt->d_x, rt->d_beta,  D, 3*H_g, T) ||
+            !NC_DLORA(bix, LW_Q,     rt->d_x, rt->d_q,     D, qdim,  T) ||
+            !NC_DLORA(bix, LW_K,     rt->d_x, rt->d_k,     D, kdim,  T) ||
+            !NC_DLORA(bix, LW_V,     rt->d_x, rt->d_v,     D, vdim,  T) ||
+            !NC_DLORA(bix, LW_ZGATE, rt->d_x, rt->d_gate,  D, gdim,  T) ||
+            !NC_DLORA(bix, LW_ALPHA, rt->d_x, rt->d_alpha, D, H_g,   T) ||
+            !NC_DLORA(bix, LW_BETA,  rt->d_x, rt->d_beta,  D, 3*H_g, T))
             return false;
 
         uint64_t d_conv_w = blk->ssm_conv1d.dptr;
@@ -2255,7 +2344,8 @@ static bool nc_gpu_run_mixer(nc_rt *rt, const nc_block *blk, int pos, int T) {
         if (!gpu_nc_launch(rt->gpu, GPU_NC_K_GDP_RECUR, (unsigned)H_g, 1, 1, 32, 8, 1, 0, 0, ar))
             return false;
 
-        if (!nc_gpu_matvec(rt, &blk->attn_output, rt->d_ff_mid, rt->d_delta, gdim, D, T))
+        if (!nc_gpu_matvec(rt, &blk->attn_output, rt->d_ff_mid, rt->d_delta, gdim, D, T) ||
+            !NC_DLORA(bix, LW_O, rt->d_ff_mid, rt->d_delta, gdim, D, T))
             return false;
     } else {
         int nh = sh->n_head;
@@ -2269,6 +2359,9 @@ static bool nc_gpu_run_mixer(nc_rt *rt, const nc_block *blk, int pos, int T) {
         if (!nc_gpu_matvec(rt, &blk->attn_q, rt->d_x, rt->d_q, D, qdim, T) ||
             !nc_gpu_matvec(rt, &blk->attn_k, rt->d_x, rt->d_k, D, hd,   T) ||
             !nc_gpu_matvec(rt, &blk->attn_v, rt->d_x, rt->d_v, D, hd,   T) ||
+            !NC_DLORA(bix, LW_Q, rt->d_x, rt->d_q, D, qdim, T) ||
+            !NC_DLORA(bix, LW_K, rt->d_x, rt->d_k, D, hd,   T) ||
+            !NC_DLORA(bix, LW_V, rt->d_x, rt->d_v, D, hd,   T) ||
             !nc_gpu_matvec(rt, &blk->idx_wk, rt->d_x, rt->d_idx_k_raw, D, id, T))
             return false;
 
@@ -2353,7 +2446,8 @@ static bool nc_gpu_run_mixer(nc_rt *rt, const nc_block *blk, int pos, int T) {
         if (!gpu_nc_launch(rt->gpu, GPU_NC_K_MQA_SPARSE, (unsigned)nh, (unsigned)T, 1, 256, 1, 1, smem_b, 0, am))
             return false;
 
-        if (!nc_gpu_matvec(rt, &blk->attn_output, rt->d_ff_mid, rt->d_delta, qdim, D, T))
+        if (!nc_gpu_matvec(rt, &blk->attn_output, rt->d_ff_mid, rt->d_delta, qdim, D, T) ||
+            !NC_DLORA(bix, LW_O, rt->d_ff_mid, rt->d_delta, qdim, D, T))
             return false;
     }
 
@@ -2368,6 +2462,8 @@ static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
     int D = sh->n_embd;
     gpu_nc *g = rt->gpu;
 
+    rt->fw_m = m;
+    if (!nc_dev_lora_sync(rt, m)) return false;
     if (!gpu_nc_htod_async(g, rt->d_toks, tokens, sizeof(int32_t) * (size_t)T, 0))
         return false;
 
@@ -2389,11 +2485,13 @@ static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
                 int n_ff = sh->n_ff_dense;
                 int tot_ff = T * n_ff;
                 if (!nc_gpu_hc_read(rt, rt->d_H, &blk->hc_ffn_read, &blk->ffn_norm, rt->d_x, D, T) ||
-                    !nc_gpu_matvec(rt, &blk->ffn_up, rt->d_x, rt->d_ff_mid, D, n_ff, T))
+                    !nc_gpu_matvec(rt, &blk->ffn_up, rt->d_x, rt->d_ff_mid, D, n_ff, T) ||
+                    !NC_DLORA(b, LW_UP, rt->d_x, rt->d_ff_mid, D, n_ff, T))
                     return false;
                 void *aa[] = { &rt->d_ff_mid, &rt->d_ff_mid, &tot_ff };
                 if (!gpu_nc_launch(g, GPU_NC_K_CRELU2, (unsigned)((tot_ff + 255) / 256), 1, 1, 256, 1, 1, 0, 0, aa) ||
                     !nc_gpu_matvec(rt, &blk->ffn_down, rt->d_ff_mid, rt->d_delta, n_ff, D, T) ||
+                    !NC_DLORA(b, LW_DOWN, rt->d_ff_mid, rt->d_delta, n_ff, D, T) ||
                     !nc_gpu_hc_write(rt, rt->d_H, rt->d_delta, &blk->hc_ffn_mix, &blk->hc_ffn_write, D, T))
                     return false;
             }
@@ -2455,11 +2553,13 @@ static bool nc_forward_chunk_cuda(nc_rt *rt, model_t *m, const int32_t *tokens,
 
         int tot_sh = T * n_ff_e;
         if (!nc_gpu_hc_read(rt, rt->d_H, &blk->hc_ffn_read, &blk->ffn_norm, rt->d_x, D, T) ||
-            !nc_gpu_matvec(rt, &blk->ffn_up_shexp, rt->d_x, rt->d_ff_mid, D, n_ff_e, T))
+            !nc_gpu_matvec(rt, &blk->ffn_up_shexp, rt->d_x, rt->d_ff_mid, D, n_ff_e, T) ||
+            !NC_DLORA(b, LW_UP, rt->d_x, rt->d_ff_mid, D, n_ff_e, T))
             return false;
         void *ash[] = { &rt->d_ff_mid, &rt->d_ff_mid, &tot_sh };
         if (!gpu_nc_launch(g, GPU_NC_K_CRELU2, (unsigned)((tot_sh + 255) / 256), 1, 1, 256, 1, 1, 0, 0, ash) ||
-            !nc_gpu_matvec(rt, &blk->ffn_down_shexp, rt->d_ff_mid, rt->d_delta, n_ff_e, D, T))
+            !nc_gpu_matvec(rt, &blk->ffn_down_shexp, rt->d_ff_mid, rt->d_delta, n_ff_e, D, T) ||
+            !NC_DLORA(b, LW_DOWN, rt->d_ff_mid, rt->d_delta, n_ff_e, D, T))
             return false;
 
         if (n_hot_tasks > 0) {
@@ -2689,7 +2789,8 @@ static void nc_cpu_hc_write(float *H, const float *delta, const float *M,
 // An adapter's delta right after a hooked projection's base product, on the CPU route (model_lora_apply_slot, the
 // dense families' arithmetic): block b's slot, Y[T][n_out] += scale * B (A X[T][n_in])
 #define NC_LORA(b, slot, Y, n_out, X, n_in, T) \
-    do { if (m->lora) model_lora_apply_slot(m, (b), (slot), (Y), (n_out), (X), (n_in), (n_in), (n_out), (T)); } while (0)
+    do { if (m->lora && model_lora_apply_slot(m, (b), (slot), (Y), (n_out), (X), (n_in), (n_in), (n_out), (T))) \
+             rt->n_lora_host++; } while (0)
 
 static bool nc_forward_chunk_cpu(nc_rt *rt, model_t *m, const int32_t *tokens,
                                  int T, int pos, int chunk_row_off,
@@ -3854,6 +3955,7 @@ void model_nemochonk_free(model_t *m) {
     gpu_nc_host_free(rt->gpu, rt->h_pcie_w2, rt->p_pcie_w2);
     gpu_nc_host_free(rt->gpu, rt->h_pcie_tasks, rt->p_pcie_tasks);
     if (rt->gpu) {
+        nc_dev_lora_drop(rt);
         gpu_nc_free_ptr(rt->gpu, rt->d_scratch_arena);
         gpu_nc_free_ptr(rt->gpu, rt->d_mqa_arena);
         gpu_nc_free_ptr(rt->gpu, rt->d_gdp_arena);
@@ -5042,7 +5144,7 @@ bool model_nemochonk_block_moe(const model_t *m, int l) {
 
 uint64_t model_nemochonk_device_bytes(const model_t *m) {
     const nc_rt *rt = nc_of(m);
-    return rt && rt->on_cuda ? rt->dev_bytes : 0;
+    return rt && rt->on_cuda ? rt->dev_bytes + rt->lp_bytes : 0;
 }
 
 uint64_t model_nemochonk_host_bytes(const model_t *m) {
@@ -5052,7 +5154,23 @@ uint64_t model_nemochonk_host_bytes(const model_t *m) {
 
 const char *model_nemochonk_route_detail(const model_t *m) {
     const nc_rt *rt = nc_of(m);
-    return rt ? rt->route_detail : "";
+    if (!rt) return "";
+    if (!m->lora) return rt->route_detail;
+    // a loaded adapter: the deltas the device added and the host did so far, the pairs on the device and their bytes
+    static _Thread_local char buf[256];
+    snprintf(buf, sizeof buf, "%s lora=dev:%ld,host:%ld,pairs:%d,bytes:%zu", rt->route_detail, rt->n_lora_dev,
+             rt->n_lora_host, rt->lp_pairs, rt->lp_bytes);
+    return buf;
+}
+
+bool model_nemochonk_device_lora(const model_t *m) {
+#ifdef RUNNER_GPU_METAL
+    const nc_rt *rt = nc_of(m);
+    return rt && rt->on_cuda;   // the Metal device route applies the adapter itself (gpu_nc_lora_apply)
+#else
+    (void)m;
+    return false;
+#endif
 }
 
 void model_nemochonk_each_host_range(const model_t *m,

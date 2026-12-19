@@ -810,9 +810,16 @@ server.
   feed-forward `ffn_up` and `ffn_down`, and each MoE block's shared expert
   under its own names, `ffn_up_shexp` and `ffn_down_shexp`. The routed
   experts, the router, the latent projections, the DSA indexer and the MTP
-  block do not accept adapters. A load with `--lora` runs on CPU and
-  reports this choice even when a GPU is available. For per-request
-  adapters, start the server with `--gpu off` and `--adapter`.
+  block do not accept adapters. Metal applies the deltas on the
+  device for both `--lora` and per-request `--adapter`. In `--score`,
+  `backend_detail` reports device and host projection calls, resident
+  pairs and device bytes in `lora=dev:N,host:N,pairs:P,bytes:B`.
+  With `--lora` or one or more `--adapter NAME=PATH` options, `--info fit`
+  counts all the host pairs and slots. Metal needs room for the largest
+  active adapter including temporary storage. The estimate uses the
+  adapter headers and assumes the weights pass load-time validation.
+  CUDA falls back to CPU for `--lora`. For per-request adapters on a
+  CUDA build, start the server with `--gpu off`.
   `--merge-lora` folds the same projections into the weights.
 
   `--train` updates the adapter on CPU using cross-entropy. Base weights

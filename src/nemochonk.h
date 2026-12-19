@@ -150,6 +150,7 @@ void nemochonk_layout_compute(const nemochonk_shape *s, int n_ctx, int n_batch, 
 // for `general.architecture == "nemochonk"`.
 typedef struct {
     int      n_ctx;
+    int      max_chunk;
     int      hot_per_layer;
     int      warm_per_layer;
     uint64_t mqa_row_bytes;
@@ -181,7 +182,12 @@ void nemochonk_compute_fit_plan_ex(const nemochonk_shape *s, int n_ctx, int n_ba
 
 // Keep the planner and the runtime on the same backend for a load-time adapter.
 static inline bool nemochonk_host_adapter(const model_params *p) {
+#ifdef RUNNER_GPU_METAL
+    (void)p;
+    return false;
+#else
     return p && p->lora_path;
+#endif
 }
 
 int  model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,

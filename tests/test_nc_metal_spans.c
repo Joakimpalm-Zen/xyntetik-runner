@@ -46,6 +46,40 @@ static bool mv(gpu_nc *g, uint64_t W, uint64_t X, uint64_t Y, int n_in, int n_ou
                          bx, 1, 1, 0, 0, a);
 }
 
+// A[k,i] = k + 1 and B[j,k] = 1 + j%3. With constant input row t+1
+// the sum over rank is triangular. All products and partial sums fit
+// exactly in binary32, even at rank 512, so no tolerance is needed.
+static bool adapter_ranks(gpu_nc *g) {
+    enum { IN = 11, OUT = 33, ROWS = 2, MAX_R = 512 };
+    const int ranks[] = { 1, 31, 32, 33, 511, MAX_R };
+    float x[ROWS * IN], y[ROWS * OUT], a[MAX_R * IN], b[MAX_R * OUT];
+    uint64_t X = 0, Y = 0, A = 0, B = 0, tmp = 0;
+    bool ok = false;
+    if (!gpu_nc_alloc(g, &X, sizeof x) || !gpu_nc_alloc(g, &Y, sizeof y) ||
+        !gpu_nc_alloc(g, &A, sizeof a) || !gpu_nc_alloc(g, &B, sizeof b) ||
+        !gpu_nc_alloc(g, &tmp, sizeof(float) * ROWS * MAX_R)) goto done;
+    for (int i = 0; i < ROWS * IN; i++) x[i] = (float)(1 + i / IN);
+    for (int i = 0; i < MAX_R * IN; i++) a[i] = (float)(1 + i / IN);
+    if (!gpu_nc_htod(g, X, x, sizeof x) || !gpu_nc_htod(g, A, a, sizeof a)) goto done;
+    for (size_t z = 0; z < sizeof ranks / sizeof *ranks; z++) {
+        const int r = ranks[z];
+        for (int i = 0; i < r * OUT; i++) b[i] = (float)(1 + (i / r) % 3);
+        for (int i = 0; i < ROWS * OUT; i++) y[i] = (float)i;
+        if (!gpu_nc_htod(g, B, b, sizeof(float) * (size_t)r * OUT) || !gpu_nc_htod(g, Y, y, sizeof y) ||
+            !gpu_nc_lora_apply(g, X, Y, A, B, tmp, r, IN, OUT, ROWS, -0.5f) ||
+            !gpu_nc_sync(g) || !gpu_nc_dtoh(g, y, Y, sizeof y)) goto done;
+        for (int i = 0; i < ROWS * OUT; i++) {
+            const int sum = IN * (1 + i / OUT) * (1 + (i % OUT) % 3) * r * (r + 1) / 2;
+            if (y[i] != (float)i - 0.5f * (float)sum) goto done;
+        }
+    }
+    ok = true;
+done:
+    gpu_nc_free_ptr(g, X); gpu_nc_free_ptr(g, Y); gpu_nc_free_ptr(g, A);
+    gpu_nc_free_ptr(g, B); gpu_nc_free_ptr(g, tmp);
+    return ok;
+}
+
 #endif
 
 int main(void) {
@@ -281,6 +315,25 @@ int main(void) {
         CHECK(!gpu_nc_launch(g, GPU_NC_K_MTP_STORE_BF16, 1, 1, 1, 256, 1, 1, 0, 0, b), "a 300-wide indexer key was taken");
         gpu_nc_free_ptr(g, k); gpu_nc_free_ptr(g, v); gpu_nc_free_ptr(g, ik); gpu_nc_free_ptr(g, kc);
         gpu_nc_free_ptr(g, vc); gpu_nc_free_ptr(g, i8); gpu_nc_free_ptr(g, isc);
+    }
+
+    CHECK(adapter_ranks(g), "adapter rank boundaries or partial output tile");
+
+    // Each adapter operand has its own extent, including the temporary.
+    {
+        enum { R = 3 };
+        uint64_t args[] = { X, Y, 0, 0, 0 };
+        CHECK(gpu_nc_alloc(g, &args[2], 4 * NI * R) && gpu_nc_alloc(g, &args[3], 4 * NO * R) &&
+              gpu_nc_alloc(g, &args[4], 4 * T * R), "adapter allocations");
+        for (int i = 0; i < 5; i++) {
+            args[i] += 4;
+            CHECK(!gpu_nc_lora_apply(g, args[0], args[1], args[2], args[3], args[4], R, NI, NO, T, 1.0f),
+                  "adapter operand %d one float short was accepted", i);
+            args[i] -= 4;
+        }
+        CHECK(gpu_nc_lora_apply(g, X, Y, args[2], args[3], args[4], R, NI, NO, T, 1.0f) &&
+              gpu_nc_sync(g), "fitting adapter operands");
+        for (int i = 2; i < 5; i++) gpu_nc_free_ptr(g, args[i]);
     }
 
     // the handle is still usable after every refusal: the fitting matvec runs again, to the same bits

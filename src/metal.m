@@ -8544,6 +8544,7 @@ struct gpu_nc {
     id<MTLCommandQueue> q;
     id<MTLLibrary> lib;
     id<MTLComputePipelineState> ps[GPU_NC_K_COUNT];
+    id<MTLComputePipelineState> ps_lora_t, ps_lora_y;   // an adapter's delta (gpu_nc_lora_apply)
     id<MTLBuffer> zero;                      // bound for a NULL nullable pointer argument
     id<MTLBuffer> err;                       // a kernel's report of data outside its range (read at each drain)
     bool runtime_counted;                    // zero and err are in g_nc_live_bytes
@@ -9120,6 +9121,17 @@ gpu_nc *gpu_nc_open(void) {
             ok = false;
         }
     }
+    for (int k = 0; ok && k < 2; k++) {
+        NSError *err = nil;
+        id<MTLFunction> fn = [lib newFunctionWithName:k ? @"nc_lora_y" : @"nc_lora_t"];
+        id<MTLComputePipelineState> pl = fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+        [fn release];
+        if (!pl) {
+            fprintf(stderr, "gpu: no Metal pipeline for NemoChonk's adapter delta\n");
+            ok = false;
+        }
+        if (k) g->ps_lora_y = pl; else g->ps_lora_t = pl;
+    }
     if (!ok) { gpu_nc_close(g); return NULL; }
     g_nc_tracked = true;
     g_nc_live_bytes += (long long)(GPU_NC_METAL_ZERO_BYTES + GPU_NC_METAL_ERR_BYTES);
@@ -9142,6 +9154,8 @@ void gpu_nc_close(gpu_nc *g) {
     free(g->bufs);
     free(g->dirty);
     for (int k = 0; k < GPU_NC_K_COUNT; k++) [g->ps[k] release];
+    [g->ps_lora_t release];
+    [g->ps_lora_y release];
     if (g->zero) { [g->zero release]; g_nc_live--; }
     if (g->err) { [g->err release]; g_nc_live--; }
     [g->q release];
@@ -9274,6 +9288,82 @@ bool gpu_nc_memset_zero(gpu_nc *g, uint64_t dst, size_t nbytes) {
     id<MTLBuffer> b = nil; size_t off = 0;
     bool ok = nc_flush(g) && nc_resolve(g, dst, nbytes, &b, &off);
     if (ok) memset((uint8_t *)b.contents + off, 0, nbytes);
+    pthread_mutex_unlock(&g->mu);
+    return ok;
+    }
+}
+
+// the span a queued kernel writes, until the next drain (nc_host_words reads past it only after one)
+static void nc_mark_written(gpu_nc *g, uint64_t h, uint64_t len) {
+    if (g->dirty_all) return;
+    if (g->n_dirty == g->cap_dirty) {
+        const int cap = g->cap_dirty ? g->cap_dirty * 2 : 64;
+        void *nd = cap <= 4096 ? realloc(g->dirty, sizeof *g->dirty * (size_t)cap) : NULL;
+        if (nd) { g->dirty = nd; g->cap_dirty = cap; }
+    }
+    if (g->n_dirty < g->cap_dirty) {
+        g->dirty[g->n_dirty].lo = h;
+        g->dirty[g->n_dirty].hi = h + (len ? len : 1);
+        g->n_dirty++;
+    } else {
+        g->dirty_all = true;
+    }
+}
+
+// An adapter's delta on the device: y[T][n_out] += s * B (A x[T][n_in]) through scratch t[T][r], model.c lora_apply's
+// fmaf chains (nc_lora_t, nc_lora_y), queued in order with the engine's kernels. Every span is checked against a live
+// buffer (x T*n_in, A r*n_in, B n_out*r, t T*r, y T*n_out floats, each product overflow-checked) before anything is
+// encoded; r within 1..512.
+bool gpu_nc_lora_apply(gpu_nc *g, uint64_t dx, uint64_t dy, uint64_t dA, uint64_t dB, uint64_t dt, int r, int n_in,
+                       int n_out, int T, float s) {
+    @autoreleasepool {
+    if (!g || r < 1 || r > 512 || n_in < 1 || n_out < 1 || T < 1) return false;
+    pthread_mutex_lock(&g->mu);
+    bool ok = !g->failed && g->ps_lora_t && g->ps_lora_y;
+    const uint64_t h[5] = { dx, dA, dt, dB, dy };
+    uint64_t len[5];
+    bool ovf = false;   // every product checked (all five evaluated)
+    ovf = __builtin_mul_overflow((uint64_t)T, (uint64_t)n_in * 4u, &len[0]) || ovf;
+    ovf = __builtin_mul_overflow((uint64_t)r, (uint64_t)n_in * 4u, &len[1]) || ovf;
+    ovf = __builtin_mul_overflow((uint64_t)T, (uint64_t)r * 4u, &len[2]) || ovf;
+    ovf = __builtin_mul_overflow((uint64_t)n_out, (uint64_t)r * 4u, &len[3]) || ovf;
+    ovf = __builtin_mul_overflow((uint64_t)T, (uint64_t)n_out * 4u, &len[4]) || ovf;
+    id<MTLBuffer> b[5] = { nil, nil, nil, nil, nil };
+    size_t off[5] = { 0, 0, 0, 0, 0 };
+    if (ovf) ok = false;
+    for (int i = 0; ok && i < 5; i++)
+        if (len[i] > SIZE_MAX || !nc_resolve(g, h[i], (size_t)len[i], &b[i], &off[i]) || (off[i] & 3u)) {
+            fprintf(stderr, "gpu: NemoChonk adapter delta: operand %d needs %llu bytes no live buffer holds\n", i,
+                    (unsigned long long)len[i]);
+            ok = false;
+        }
+    if (ok && !g->cb) {
+        g->cb = [[g->q commandBuffer] retain];
+        g->enc = [[g->cb computeCommandEncoder] retain];
+        ok = g->cb && g->enc;
+        if (!ok) { [g->cb release]; g->cb = nil; g->failed = true; }
+    }
+    if (ok) {
+        [g->enc setComputePipelineState:g->ps_lora_t];
+        [g->enc setBuffer:b[0] offset:off[0] atIndex:0];
+        [g->enc setBuffer:b[1] offset:off[1] atIndex:1];
+        [g->enc setBuffer:b[2] offset:off[2] atIndex:2];
+        [g->enc setBytes:&n_in length:4 atIndex:3];
+        [g->enc setBytes:&r length:4 atIndex:4];
+        [g->enc setBytes:&T length:4 atIndex:5];
+        [g->enc dispatchThreads:MTLSizeMake((NSUInteger)r, (NSUInteger)T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [g->enc setComputePipelineState:g->ps_lora_y];
+        [g->enc setBuffer:b[2] offset:off[2] atIndex:0];
+        [g->enc setBuffer:b[3] offset:off[3] atIndex:1];
+        [g->enc setBuffer:b[4] offset:off[4] atIndex:2];
+        [g->enc setBytes:&r length:4 atIndex:3];
+        [g->enc setBytes:&n_out length:4 atIndex:4];
+        [g->enc setBytes:&T length:4 atIndex:5];
+        [g->enc setBytes:&s length:4 atIndex:6];
+        [g->enc dispatchThreads:MTLSizeMake((NSUInteger)n_out, (NSUInteger)T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        nc_mark_written(g, dt, len[2]);
+        nc_mark_written(g, dy, len[4]);
+    }
     pthread_mutex_unlock(&g->mu);
     return ok;
     }

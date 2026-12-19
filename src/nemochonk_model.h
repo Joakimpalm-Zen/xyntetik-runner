@@ -44,6 +44,8 @@ const char *model_nemochonk_route_detail(const model_t *m);
 // (its up/down slots are the shared expert's)
 gguf_tensor *model_nemochonk_slot_base(const model_t *m, int l, int s);
 bool         model_nemochonk_block_moe(const model_t *m, int l);
+// whether this load's device route applies an adapter itself (the Metal route; CUDA serves adapters on the host)
+bool         model_nemochonk_device_lora(const model_t *m);
 uint64_t     model_nemochonk_device_bytes(const model_t *m);
 // LoRA training on the CPU route: one window from position 0, the summed weighted cross-entropy over transitions t
 // -> t+1 (pos_w[t], NULL: all 1) into *loss_out and its gradient added into the adapter's dA/dB (model_lora_gradbuf)

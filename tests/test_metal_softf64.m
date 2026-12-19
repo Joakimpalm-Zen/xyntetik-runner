@@ -46,9 +46,10 @@ static void push(cases *c, uint64_t a, uint64_t b) {
 }
 
 enum { OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_FROM_F32, OP_TO_F32, OP_FROM_I32, OP_TO_I32, OP_CMP, OP_FDIV, OP_FSQRT, OP_FADD,
-       OP_FMUL, OP_GDIV, OP_GSQRT, OP_GADD, OP_GMUL, OP_GSUB, OP_FCMP, OP_SIGN };
+       OP_FMUL, OP_GDIV, OP_GSQRT, OP_GADD, OP_GMUL, OP_GSUB, OP_FCMP, OP_SIGN, OP_FFMA, OP_GFMA };
 static const char *OPNAME[] = { "add", "sub", "mul", "div", "from_f32", "to_f32", "from_i32", "to_i32", "cmp", "fdiv",
-                                "fsqrt", "fadd", "fmul", "nc_fdiv", "nc_fsqrt", "nc_fadd", "nc_fmul", "nc_fsub", "fcmp", "sign" };
+                                "fsqrt", "fadd", "fmul", "nc_fdiv", "nc_fsqrt", "nc_fadd", "nc_fmul", "nc_fsub", "fcmp", "sign", "fma",
+                                "nc_ffma" };
 
 // the host's answer, in the kernel's encoding
 static uint64_t host(int op, uint64_t ua, uint64_t ub) {
@@ -76,6 +77,7 @@ static uint64_t host(int op, uint64_t ua, uint64_t ub) {
     case OP_FADD: case OP_GADD: return fb(bf((uint32_t)ua) + bf((uint32_t)ub));
     case OP_FMUL: case OP_GMUL: return fb(bf((uint32_t)ua) * bf((uint32_t)ub));
     case OP_GSUB: return fb(bf((uint32_t)ua) - bf((uint32_t)ub));
+    case OP_FFMA: case OP_GFMA: return fb(fmaf(bf((uint32_t)ua), bf((uint32_t)ub), bf((uint32_t)(ua >> 32))));
     case OP_SIGN:
         return (uint32_t)(ua ^ 0x80000000u) | ((ua & 0x7fffffffu) << 32);
     case OP_FCMP: {
@@ -93,7 +95,7 @@ static uint64_t host(int op, uint64_t ua, uint64_t ub) {
 static bool same(int op, uint64_t got, uint64_t want) {
     if (op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV || op == OP_FROM_F32 || op == OP_FROM_I32)
         return got == want || (d_isnan(got) && d_isnan(want));
-    if (op == OP_TO_F32 || (op >= OP_FDIV && op <= OP_GSUB)) {
+    if (op == OP_TO_F32 || (op >= OP_FDIV && op <= OP_GSUB) || op == OP_FFMA || op == OP_GFMA) {
         uint32_t g = (uint32_t)got, w = (uint32_t)want;
         return g == w || ((g & 0x7FFFFFFFu) > 0x7F800000u && (w & 0x7FFFFFFFu) > 0x7F800000u);
     }
@@ -108,6 +110,9 @@ static bool subnormal(uint32_t u) {
 // Classify the native control separately. No deviation in a guarded
 // operation is allowed, including the comparison in the upper byte.
 static bool native_flush(int op, uint32_t a, uint32_t b, uint64_t got, uint64_t want) {
+    if (op == OP_FFMA)   // a, b and c (a's high half, passed in through b's upper bits by run) or the result subnormal
+        return subnormal(a) || subnormal(b) || subnormal((uint32_t)(got >> 32)) || subnormal((uint32_t)want) ||
+               (((uint32_t)want & 0x7F800000u) <= 0x00800000u);
     if (op == OP_FCMP)
         return (got >> 8) == (want >> 8) && (subnormal(a) || subnormal(b));
     if (op < OP_FDIV || op > OP_FMUL) return false;
@@ -148,7 +153,8 @@ static void run(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePipelineS
             for (size_t i = 0; i < c->n; i++) {
                 uint64_t want = host(op, c->a[i], c->b[i]);
                 if (!same(op, y[i], want)) {
-                    if (native_flush(op, (uint32_t)c->a[i], (uint32_t)c->b[i], y[i], want)) {
+                    uint64_t gotc = op == OP_FFMA ? (y[i] & 0xFFFFFFFFull) | (c->a[i] & 0xFFFFFFFF00000000ull) : y[i];
+                    if (native_flush(op, (uint32_t)c->a[i], (uint32_t)c->b[i], gotc, want)) {
                         flushed++;
                         continue;
                     }
@@ -393,6 +399,94 @@ static void conversion_sets(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComp
     free(c.a); free(c.b); free(v.a); free(v.b);
 }
 
+// fmaf's sets, each case a, b, c with c riding in a's high half: every exponent class and sign, random bit patterns,
+// the normal domain (where the native fma must already be correctly rounded), cancellation to tiny and zero results,
+// constructed ties of the single rounding, subnormal results, and subnormal operands. The guarded nc_ffma must match
+// the host's fmaf on every case; the native fma only outside the subnormal cases
+static uint32_t f_sig(int bits, int e) {   // a float with a 'bits'-bit significand at exponent e
+    uint32_t m = (uint32_t)(r64() & ((1u << bits) - 1u)) | (1u << (bits - 1));
+    return fb(ldexpf((float)m, e - (bits - 1)));
+}
+static void fma_sets(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePipelineState> ps) {
+    static const uint32_t fspec[] = { 0x00000000u, 0x00000001u, 0x007FFFFFu, 0x00800000u, 0x00800001u, 0x3F800000u,
+                                      0x3F800001u, 0x3F7FFFFFu, 0x40000000u, 0x34000000u, 0x33800000u, 0x7F7FFFFFu,
+                                      0x7F800000u, 0x7FC00000u, 0x0C800000u, 0x73000000u };
+    const size_t nsp = sizeof fspec / sizeof *fspec;
+    cases c = { 0 };
+    for (int op = OP_FFMA; op <= OP_GFMA; op++) {
+        c.n = 0;
+        for (size_t i = 0; i < nsp; i++)
+            for (size_t j = 0; j < nsp; j++)
+                for (size_t k = 0; k < nsp; k++)
+                    for (uint32_t sg = 0; sg < 8; sg++)
+                        push(&c, (uint64_t)(fspec[i] | ((sg & 1u) << 31)) |
+                                     ((uint64_t)(fspec[k] | (((sg >> 2) & 1u) << 31)) << 32),
+                             fspec[j] | (((sg >> 1) & 1u) << 31));
+        for (int i = 0; i < 1000000; i++) push(&c, r64(), (uint32_t)r64());
+        run(dev, q, ps, op, "specials+random", &c);
+        c.n = 0;   // the normal domain: all three operands normal, the exact result normal and at least 2^-125
+        while (c.n < 1000000) {
+            uint64_t a = r64();
+            uint32_t b = (uint32_t)r64();
+            float fa = bf((uint32_t)a), fb_ = bf(b), fc = bf((uint32_t)(a >> 32));
+            if (!isnormal(fa) || !isnormal(fb_) || !isnormal(fc)) continue;
+            float want = fmaf(fa, fb_, fc);
+            if (!isnormal(want) || fabsf(want) < 0x1p-125f) continue;
+            push(&c, a, b);
+        }
+        run(dev, q, ps, op, "normal domain", &c);
+        c.n = 0;   // cancellation: c = -fl(a b) and its neighbours, the exact result a tiny remainder or zero
+        for (int i = 0; i < 500000; i++) {
+            float fa = bf(f_sig(24, (int)(r64() % 60) - 30)), fb_ = bf(f_sig(24, (int)(r64() % 60) - 30));
+            float pr = fa * fb_;
+            uint32_t pc = fb(-pr) + (uint32_t)((int)(r64() % 5) - 2);
+            push(&c, fb(fa) | ((uint64_t)pc << 32), fb(fb_));
+        }
+        run(dev, q, ps, op, "cancellation", &c);
+        c.n = 0;   // ties: short significands (an exact 24-bit product) and c a few bits at or below its last place
+        for (int i = 0; i < 500000; i++) {
+            int ea = (int)(r64() % 40) - 20, eb = (int)(r64() % 40) - 20;
+            float fa = bf(f_sig(12, ea)), fb_ = bf(f_sig(12, eb));
+            int ep = ilogbf(fa * fb_);
+            float fc = ldexpf((float)(1 + (int)(r64() % 7)), ep - 24 - (int)(r64() % 3));
+            if (r64() & 1) fc = -fc;
+            push(&c, fb(fa) | ((uint64_t)fb(fc) << 32), fb(fb_));
+        }
+        run(dev, q, ps, op, "ties", &c);
+        c.n = 0;   // subnormal results, and subnormal operands against large ones
+        for (int i = 0; i < 500000; i++) {
+            float fa = bf(f_sig(24, -60 - (int)(r64() % 20))), fb_ = bf(f_sig(24, -60 - (int)(r64() % 20)));
+            float fc = (r64() & 1) ? 0.0f : bf((uint32_t)(r64() & 0x00FFFFFFu));
+            push(&c, fb(fa) | ((uint64_t)fb(fc) << 32), fb(fb_));
+            uint32_t sa = (uint32_t)(r64() & 0x007FFFFFu) | 1u;
+            float big = bf(f_sig(24, 20 + (int)(r64() % 100)));
+            float fc2 = bf(f_sig(24, (int)(r64() % 40) - 130));
+            push(&c, sa | ((uint64_t)fb(fc2) << 32), fb(big));
+        }
+        run(dev, q, ps, op, "subnormal", &c);
+        // double-rounding traps: a subnormal (641 or 6700417 2^-149) times b = the other factor 2^e makes the exact
+        // product (2^32 + 1) 2^k, one bit then another 32 places below; beside c = +-2^m with the product's leading bit
+        // a binary32 half-ulp of c (above c, or below it where the ulp halves), the exact sum is a midpoint plus or minus
+        // that last bit: binary64 rounding to nearest would drop it onto the midpoint and the tie would go to even
+        c.n = 0;
+        for (int sw = 0; sw < 2; sw++)
+            for (int m = -100; m <= 100; m++)
+                for (int below = 0; below < 2; below++)
+                    for (uint32_t sg = 0; sg < 8; sg++) {
+                        const uint32_t A = sw ? 6700417u : 641u, B = sw ? 641u : 6700417u;
+                        const int eb = m + (below ? 92 : 93);   // (2^32 + 1) 2^(eb - 149) leads at 2^(m - 24 - below)
+                        if (eb + 24 > 127 || eb < -126) continue;
+                        float fb_ = ldexpf((float)B, eb), fc = ldexpf(1.0f, m);
+                        if (!isnormal(fb_) || !isnormal(fc)) continue;
+                        uint32_t ua = A | ((sg & 1u) << 31), ub = fb(fb_) | (((sg >> 1) & 1u) << 31);
+                        uint32_t uc = fb(fc) | (((sg >> 2) & 1u) << 31);
+                        push(&c, ua | ((uint64_t)uc << 32), ub);
+                    }
+        run(dev, q, ps, op, "double rounding", &c);
+    }
+    free(c.a); free(c.b);
+}
+
 #include "test_stdout.h"
 int main(void) {
     test_stdout_by_line();
@@ -418,6 +512,7 @@ int main(void) {
         id<MTLCommandQueue> q = [dev newCommandQueue];
         for (int op = OP_ADD; op <= OP_DIV; op++) binary_sets(dev, q, ps, op);
         conversion_sets(dev, q, ps);
+        fma_sets(dev, q, ps);
         [q release]; [ps release]; [fn release]; [lib release]; [dev release];
     }
     if (failures) {

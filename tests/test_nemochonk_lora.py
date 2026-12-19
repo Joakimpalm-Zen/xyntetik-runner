@@ -9,7 +9,7 @@ Serving is held three ways: a zero adapter and scale 0 leave the scores bit-equa
 each site served lands where the same pair folded into the weights by --merge-lora lands (the merge requantizes the
 folded weights, so within a stated share of the site's own effect; a hook on the wrong buffer lands near or past the
 whole effect). Solo and batched scoring agree to the bit, a server's per-request adapter is the --lora one, and a
-load that took the device moves an adapter to the CPU route (said) or refuses it (a server's per-request adapters).
+Metal load applies the adapter on the device.
 """
 
 import json
@@ -104,7 +104,9 @@ def test_the_adapter_verdicts_name_the_engine(runner_bin, fx):
     assert info["architecture"] == "nemochonk"
     serving, training = info["adapter_serving"], info["training"]
     assert serving["supported"] is True and serving["reason"] is None, info   # the CPU route's hooks
-    assert serving["device_kernels"] is None, info  # the device routes apply no adapter delta yet
+    # the Metal device route applies the adapter itself; CUDA's serves it on the host
+    want_dev = "metal" if _backend(runner_bin, fx) == "metal" else None
+    assert serving["device_kernels"] == want_dev, info
     assert training["supported"] is True and training["reason"] is None, info   # the CPU route's backward
 
 
@@ -232,11 +234,49 @@ def test_a_routed_adapter_is_the_owned_one(runner_bin, fx):
     assert routed == owned and again_bare == bare
 
 
-def test_a_device_load_moves_or_refuses_the_adapter(runner_bin, fx):
-    """Fit, scoring and the live server must agree on which device can apply the adapter."""
+def _backend(runner_bin, fx):
     probe = subprocess.run([runner_bin, "-m", str(fx["model"]), "--score", "-p", PROMPT, "-t", "2"], cwd=ROOT,
                            capture_output=True, timeout=300, check=True)
-    on_device = b"backend=cpu," not in probe.stderr
+    for name in (b"metal", b"cuda", b"cpu"):
+        if b"backend=" + name in probe.stderr:
+            return name.decode()
+    return "cpu"
+
+
+def _score_route(runner_bin, fx, *extra, env=None):
+    p = subprocess.run([runner_bin, "-m", str(fx["model"]), "--score", "-p", PROMPT + " and its batched prefill", "-t",
+                        "2", *extra], cwd=ROOT, capture_output=True, timeout=300, check=False,
+                       env=dict(os.environ, **(env or {})))
+    assert p.returncode == 0, p.stderr.decode(errors="replace")[-600:]
+    d = json.loads(p.stdout)
+    return d["logprobs"], d["score_route"].get("backend_detail", "")
+
+
+def _lora_counts(detail):
+    m = re.search(r"lora=dev:(\d+),host:(\d+),pairs:(\d+)", detail)
+    assert m, detail
+    return tuple(int(v) for v in m.groups())
+
+
+def test_a_device_load_serves_or_refuses_the_adapter(runner_bin, fx):
+    """Metal applies every delta on the device. CUDA falls back for --lora and refuses per-request adapters."""
+    backend = _backend(runner_bin, fx)
+    if backend == "metal":
+        for extra in ([], ["--hot-experts", "16"]):
+            for env in ({}, {"RUNNER_SCORE_CHUNKED": "1"}):
+                dev, ddet = _score_route(runner_bin, fx, "--lora", str(fx["all"]), *extra, env=env)
+                cpu, cdet = _score_route(runner_bin, fx, "--lora", str(fx["all"]), "--gpu", "off", *extra, env=env)
+                assert dev == cpu, (extra, env)
+                nd, nh, pairs = _lora_counts(ddet)
+                assert nd > 0 and nh == 0 and pairs == 31, ddet
+                cd, ch, cp = _lora_counts(cdet)
+                assert cd == 0 and ch == nd and cp == 0, cdet   # the same deltas, the host's
+        # the Depth-3 drafter (unadapted) proposing and the adapted trunk verifying, on the device: the CPU's text
+        gen = [subprocess.run([runner_bin, "-m", str(fx["model"]), "--lora", str(fx["all"]), "-p", PROMPT, "-n", "24",
+                               "--temp", "0", "--draft", "mtp", "-t", "2", *gpu], cwd=ROOT, capture_output=True,
+                              timeout=300, check=True).stdout for gpu in ([], ["--gpu", "off"])]
+        assert gen[0] == gen[1] and len(gen[0]) > len(PROMPT)
+        return
     p = subprocess.run([runner_bin, "-m", str(fx["model"]), "--score", "-p", PROMPT, "-t", "2", "--lora",
                         str(fx["all"])], cwd=ROOT, capture_output=True, timeout=300, check=True)
     assert json.loads(p.stdout)["logprobs"] == _scores(runner_bin, fx["model"], "--lora", str(fx["all"]))
@@ -245,12 +285,44 @@ def test_a_device_load_moves_or_refuses_the_adapter(runner_bin, fx):
     ))
     assert fit["plans"]["device"] is None and fit["detail"]["nemochonk"]["vram_total_bytes"] == 0
     assert b"backend=cpu," in p.stderr
-    if on_device:
+    if backend == "cuda":
         route = next(line for line in p.stderr.splitlines() if line.startswith(b"score: route "))
         assert "served on the CPU route" in json.loads(route[len(b"score: route "):])["fallback"]
         s = subprocess.run([runner_bin, "-m", str(fx["model"]), "--serve", "--port", "1", "-t", "2", "--adapter",
                             f"t={fx['all']}"], cwd=ROOT, capture_output=True, timeout=30, check=False)
         assert s.returncode > 0 and b"applies no adapter yet (load with --gpu off)" in s.stderr, s.stderr[-600:]
+
+
+def test_a_trained_adapter_runs_on_the_metal_device(runner_bin, fx):
+    """A trained adapter and a second adapter can alternate on the same server without changing the base."""
+    metal = _backend(runner_bin, fx) == "metal"
+    one = fx["dir"] / "one-dev.jsonl"
+    one.write_text(json.dumps({"prompt": "the runner 1", "completion": " trains for the device 1"}) + "\n")
+    out = fx["dir"] / "trained-dev.gguf"
+    p = subprocess.run([runner_bin, "-m", str(fx["model"]), "--train", str(one), "--train-steps", "12", "--lora-rank",
+                        "4", "--lr", "0.01", "--train-out", str(out), "-t", "2"], cwd=ROOT, capture_output=True,
+                       timeout=600, check=False)
+    assert p.returncode == 0, p.stderr.decode(errors="replace")[-800:]
+    if metal:
+        dev, ddet = _score_route(runner_bin, fx, "--lora", str(out))
+        cpu, _ = _score_route(runner_bin, fx, "--lora", str(out), "--gpu", "off")
+        assert dev == cpu
+        nd, nh, pairs = _lora_counts(ddet)
+        assert nd > 0 and nh == 0 and pairs == 31, ddet
+    args = ["-t", "2"]
+    expected = []
+    for adapter in (out, fx["all"], None):
+        extra = ["--lora", str(adapter)] if adapter else []
+        with RunnerServer(runner_bin, fx["model"], extra_args=[*args, "--gpu", "off", *extra]) as srv:
+            expected.append(_answer(srv))
+    assert expected[0] != expected[1] and expected[0] != expected[2]
+    gpu = [] if metal else ["--gpu", "off"]
+    with RunnerServer(runner_bin, fx["model"], extra_args=[
+        *args, *gpu, "--adapter", f"t={out}", "--adapter", f"u={fx['all']}"
+    ]) as srv:
+        for i in (0, 1, 0, 2, 1, 2, 0):
+            name = None if i == 2 else f"{fx['model'].name}:{'tu'[i]}"
+            assert _answer(srv, name) == expected[i]
 
 
 def test_cpu_training_learns_saves_and_reloads(runner_bin, fx):
@@ -327,3 +399,51 @@ def test_unserved_site_rejected_by_name(runner_bin, fx, tmp_path, site, width):
         p = _run(runner_bin, fx, "--lora", path, *args)
         _refused(p, site)
         assert not (tmp_path / "bad.gguf").exists()
+
+
+def test_fit_charges_the_live_adapter_buffers(runner_bin, fx, tmp_path):
+    """Two ranks and F16 storage. The host and Metal each keep F32 pairs. Metal also needs chunk x max rank."""
+    with fx["all"].open("rb") as f:
+        _, tensors, _ = gf.read_header_typed(f)
+    meta = [gf.ks("general.architecture", "nemochonk"), gf.ks("general.type", "adapter"),
+            gf.ks("adapter.type", "lora"), gf.kf("adapter.lora.alpha", 1.0)]
+    pairs = []
+    size = 0
+    for name, dims, _, _ in tensors:
+        shape = list(dims)
+        shape[1 if name.endswith("_a") else 0] = 7 if ".attn_q." in name else 3
+        elements = shape[0] * shape[1]
+        pairs.append((name, shape, bytes(2 * elements), gf.T_F16))
+        size += 4 * elements
+    path = tmp_path / "vary.gguf"
+    gf.write_gguf(str(path), pairs, meta, announce=False)
+    assert len(pairs) == 62
+    for batch in (1, 23):
+        def fit(*args):
+            return json.loads(subprocess.check_output(
+                [runner_bin, "-m", fx["model"], "--info", "fit", "--format", "json", "-c", "128",
+                 "-b", str(batch), "-t", "2", *args], timeout=60
+            ))["plans"]
+
+        off = fit("--gpu", "off", "--lora", path)
+        plain = fit()
+        active = fit("--lora", path)
+        assert off["device"] is None and off["host"]["required_host_bytes"] == active["host"]["required_host_bytes"]
+        host = active["host"]["required_host_bytes"] - plain["host"]["required_host_bytes"]
+        assert host >= size
+        if _backend(runner_bin, fx) != "metal":
+            assert active["device"] is None
+            continue
+        _, detail = _score_route(runner_bin, fx, "--lora", str(path), "-c", "128", "-b", str(batch))
+        expected = size + 4 * batch * 7
+        assert _lora_counts(detail)[2] == 31 and f"bytes:{expected}" in detail, detail
+        before, after = plain["device"], active["device"]
+        assert after["placement"]["device_bytes"] - before["placement"]["device_bytes"] == expected
+        assert after["placement"]["device_weight_bytes"] - before["placement"]["device_weight_bytes"] == size
+        assert after["required_host_bytes"] - before["required_host_bytes"] == host + expected
+        single = fit("--lora", fx["adapter"])
+        routed = fit("--adapter", f"wide={path}", "--adapter", f"small={fx['adapter']}")
+        small_host = single["host"]["required_host_bytes"] - plain["host"]["required_host_bytes"]
+        assert routed["host"]["required_host_bytes"] == active["host"]["required_host_bytes"] + small_host
+        assert routed["device"]["placement"]["device_bytes"] == after["placement"]["device_bytes"]
+        assert routed["device"]["required_host_bytes"] == after["required_host_bytes"] + small_host

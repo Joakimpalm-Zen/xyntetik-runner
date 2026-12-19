@@ -1397,6 +1397,9 @@ typedef struct {
     // per-request adapters will be served (--adapter NAME=PATH with --serve): an adapter can arrive after the
     // load, so a model whose cheapest form cannot carry one (deepseek2's absorbed MLA) loads the form that can
     bool  lora_requests;
+    // Borrowed only for --info fit with one or more --adapter options.
+    const char *const *fit_adapter_paths;
+    int   fit_adapter_count;
     const char *lora_sig;   // R1.2.3: explicit OMS bundle for lora_path (NULL: PATH.sig)
     float lora_scale;
     model_kv_tap *kv_tap;   // R6.161.1 test seam: see model_kv_tap; NULL in every real load
@@ -1609,8 +1612,8 @@ bool   model_lora_site_backward(model_t *m, int l, int slot, const gguf_tensor *
                                 float *dxin, int n_in, int n_out, int nb);
 bool   model_matvec_t_add(model_t *m, const gguf_tensor *w, const float *dy, float *dx, int n_in, int n_out, int nb);
 // a separate engine's adapter hook (nemochonk): y[nb][ys] += scale * B (A x) on projection (layer, slot)
-void   model_lora_apply_slot(model_t *m, int layer, int slot, float *y, int ys, const float *x, int xs, int n_in,
-                             int n_out, int nb);
+bool   model_lora_apply_slot(model_t *m, int layer, int slot, float *y, int ys, const float *x, int xs, int n_in,
+                             int n_out, int nb);   // true: an adapter sat on the slot and was applied
 // The largest rank among the adapter's projections; 0 without an adapter.
 int    model_lora_rank(const model_t *m);
 void   model_lora_grad_zero(model_t *m);

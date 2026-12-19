@@ -717,6 +717,13 @@ bool    gpu_nc_activate(gpu_nc *g) { (void)g; return false; }
 #ifdef RUNNER_GPU_METAL
 long long gpu_nc_live_bytes(void) { return -1; }
 #endif
+#ifndef RUNNER_GPU_CUDA
+bool gpu_nc_lora_apply(gpu_nc *g, uint64_t dx, uint64_t dy, uint64_t dA, uint64_t dB, uint64_t dt, int r,
+                       int n_in, int n_out, int T, float s) {
+    (void)g; (void)dx; (void)dy; (void)dA; (void)dB; (void)dt; (void)r; (void)n_in; (void)n_out; (void)T; (void)s;
+    return false;
+}
+#endif
 bool    gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes) { (void)g; if (dptr) *dptr = 0; (void)nbytes; return false; }
 void    gpu_nc_free_ptr(gpu_nc *g, uint64_t dptr) { (void)g; (void)dptr; }
 void   *gpu_nc_host_alloc(gpu_nc *g, size_t nbytes, bool *pinned_out) { (void)g; if (pinned_out) *pinned_out = false; return nbytes ? malloc(nbytes) : NULL; }

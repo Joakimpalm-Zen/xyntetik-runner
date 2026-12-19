@@ -1208,6 +1208,18 @@ long long gpu_nc_live_bytes(void);
 #else
 static inline long long gpu_nc_live_bytes(void) { return -1; }
 #endif
+#ifndef RUNNER_GPU_CUDA
+// an adapter's delta on the device, y[T][n_out] += s * B (A x) through scratch t[T][r] (model.c lora_apply's chains),
+// queued with the engine's kernels; every operand a live buffer's span. Metal only: elsewhere false (the host serves)
+bool gpu_nc_lora_apply(gpu_nc *g, uint64_t dx, uint64_t dy, uint64_t dA, uint64_t dB, uint64_t dt, int r, int n_in,
+                       int n_out, int T, float s);
+#else
+static inline bool gpu_nc_lora_apply(gpu_nc *g, uint64_t dx, uint64_t dy, uint64_t dA, uint64_t dB, uint64_t dt, int r,
+                                     int n_in, int n_out, int T, float s) {
+    (void)g; (void)dx; (void)dy; (void)dA; (void)dB; (void)dt; (void)r; (void)n_in; (void)n_out; (void)T; (void)s;
+    return false;
+}
+#endif
 bool    gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes);
 void    gpu_nc_free_ptr(gpu_nc *g, uint64_t dptr);
 void   *gpu_nc_host_alloc(gpu_nc *g, size_t nbytes, bool *pinned_out);
