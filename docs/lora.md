@@ -763,8 +763,13 @@ server.
 - **Removed sublayers.** An adapter may target any supported projection that
   remains in the model. The loader names the missing projection if an
   adapter targets a removed one.
+- **Mamba-2 hybrids.** Granite 4.0 H and dense Nemotron-H can serve
+  adapters on CPU and Metal. Use `ssm_in` and `ssm_out` for the
+  recurrent projections. Attention and dense feed-forward projections
+  keep their usual names. On CUDA builds, use `--gpu off` for these
+  adapters. Nemotron-H models with gate-less shared experts use the CPU.
 - **Load errors.** Runner rejects mismatched shapes or ranks, unknown
-  targets, Mamba-2 hybrids and adapters on routed experts.
+  targets and adapters on routed experts.
 - The adapter is part of the engine's model identity, so a cached prompt prefix
   never crosses from one adapter to another.
 - The adapter and scale apply to every serving slot and to every reload after

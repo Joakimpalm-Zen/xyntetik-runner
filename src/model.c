@@ -12282,13 +12282,16 @@ static void mamba2_ssd_core_chunked(model_t *m, layer_t *ly, int layer, int n) {
 
 // Dispatcher: in_proj (batched), the mixer core (chunked prefill or serial),
 // then out_proj (batched). Decode (n==1) and XR_SSM_SERIAL take the serial core.
+static void lora_hook(model_t *m, int l, int slot, float *y, int ys,
+                      const float *xin, int xs, int nin, int nout, int nb);   // defined with the adapter table
 static void mamba2_ssd_step(model_t *m, layer_t *ly, int layer, int n, int xdim) {
     int nh = m->ssm.v_heads, inner = m->ssm.inner, ng = m->ssm.groups;
     int d_in_proj = 2 * inner + 2 * ng * m->ssm.state + nh;
 
-    // in_proj: normed input (m->xb) -> zxBCdt (m->ssm_qkv)
+    // in_proj: normed input (m->xb) -> zxBCdt (m->ssm_qkv), and its adapter
     matvec_b(m->tp, m->ssm_qkv, d_in_proj, ly->ssm_in,
              m->xb, xdim, m->n_embd, d_in_proj, NULL, n);
+    lora_hook(m, layer, LW_SSMI, m->ssm_qkv, d_in_proj, m->xb, xdim, m->n_embd, d_in_proj, n);
 
     // a keep-forward files every row's state, which only the serial core
     // holds between rows (the chunked core is bit-identical to it)
@@ -12299,9 +12302,10 @@ static void mamba2_ssd_step(model_t *m, layer_t *ly, int layer, int n, int xdim)
     else
         mamba2_ssd_core_serial(m, ly, layer, n, keep);
 
-    // out_proj: y (m->ssm_z, stride inner) -> m->xb (stride xdim)
+    // out_proj: y (m->ssm_z, stride inner) -> m->xb (stride xdim), and its adapter
     matvec_b(m->tp, m->xb, xdim, ly->ssm_out, m->ssm_z, inner,
              inner, m->n_embd, NULL, n);
+    lora_hook(m, layer, LW_SSMO, m->xb, xdim, m->ssm_z, inner, inner, m->n_embd, n);
 }
 
 // One LFM2 short-convolution layer (transformers Lfm2ShortConv): in_proj
@@ -13684,6 +13688,7 @@ static const char *const lora_slot_name[LW_SLOTS] = {
     "ffn_gate", "ffn_up", "ffn_down",
     "attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha", "ssm_out",
     "attn_kv_a_mqa", "attn_kv_b",
+    "ssm_in",
 };
 
 
@@ -13839,6 +13844,8 @@ static gguf_tensor *lora_slot_base(const model_t *m, int l, int s) {
     // Qwen-G1 carry an attn_gate of their own (an attention output gate)
     // that no hook covers, so the name must not resolve there
     const bool dn = m->qwen35 && ly->recurrent;
+    // a Mamba-2 block (granitehybrid, nemotron_h): its in_proj (ssm_in) and out_proj (ssm_out), under their names
+    const bool m2 = (m->granite_hybrid || m->nemotron_h) && ly->recurrent;
     // deepseek2's attention is MLA's own projections, under their own names: attn_q only where the file has it
     // (a q-lora file's ly->wq is attn_q_b, which has no slot), never attn_k or attn_v
     if (m->deepseek2 && (s == LW_K || s == LW_V || (s == LW_Q && m->mla_q_lora > 0))) return NULL;
@@ -13854,9 +13861,10 @@ static gguf_tensor *lora_slot_base(const model_t *m, int l, int s) {
         case LW_ZGATE: return dn ? ly->wq_gate : NULL;
         case LW_BETA:  return dn ? ly->ssm_beta : NULL;
         case LW_ALPHA: return dn ? ly->ssm_alpha : NULL;
-        case LW_SSMO:  return dn ? ly->ssm_out : NULL;
+        case LW_SSMO:  return dn || m2 ? ly->ssm_out : NULL;
         case LW_KVA:   return m->deepseek2 ? ly->wkv_a : NULL;
         case LW_KVB:   return m->deepseek2 ? ly->wkv_b : NULL;
+        case LW_SSMI:  return m2 ? ly->ssm_in : NULL;
     }
     return NULL;
 }
@@ -13911,21 +13919,19 @@ bool model_lora_slot(const model_t *m, int layer, int slot,
 }
 
 // Whether an adapter can be SERVED on this model at all, as a property of the
-// model and its configuration, before any adapter file is opened. v1 scope,
-// refused by property rather than allowed by accident: the hooks live on the
-// dense-transformer projection sites. `why` receives the sentence the load
-// would print. Shared by the loader and by --adapt-info, so the two cannot
-// disagree.
+// model and its configuration, before any adapter file is opened.
+// The loader and --adapt-info share this check. lora_slot_base then
+// checks each requested projection against its particular layer.
 bool model_lora_serve_supported(const model_t *m, char *why, size_t cap) {
     if (m->ink2) return true;
-    // qwen35 (and clef on its backbone) carries hooks on the DeltaNet
-    // projections as well as on its attention and FFN; the Mamba-2 hybrids
-    // do not yet
-    if (m->granite_hybrid || m->nemotron_h) {
-        snprintf(why, cap, "--lora does not cover Mamba-2 hybrid "
-                 "architectures yet (%s)", m->arch);
+#ifdef RUNNER_GPU_CUDA
+    // the CUDA Mamba-2 kernels carry no adapter sites: never bind one there silently
+    if ((m->granite_hybrid || m->nemotron_h) && m->gpu) {
+        snprintf(why, cap, "--lora on the Mamba-2 hybrids is served on the CPU and on Metal; on this CUDA build "
+                 "run it with --gpu off");
         return false;
     }
+#endif
     if (m->lfm2) {
         snprintf(why, cap, "--lora does not cover the short-convolution "
                  "hybrid yet (%s)", m->arch);

@@ -5544,9 +5544,12 @@ static int run_adapt_info(const cli_opts *o, cli_run *rt) {
 #ifdef RUNNER_GPU_METAL
     // Metal can serve the direct query projection, but not the split q-lora pair.
     if (rt->m.deepseek2 && rt->m.mla_q_lora) can_device = false;
+    // Check the whole hybrid. Its mixer may have hooks even when the
+    // expert layers force the model onto the CPU.
+    if (rt->m.granite_hybrid || rt->m.nemotron_h) can_device = can_device && gpu_takes(&rt->m, false);
     const char *device = "metal";
 #else
-    if (rt->m.deepseek2 || rt->m.moe_gemma) can_device = false;
+    if (rt->m.deepseek2 || rt->m.moe_gemma || rt->m.granite_hybrid || rt->m.nemotron_h) can_device = false;
     const char *device = "cuda";
 #endif
     sb_lit(&r, ",\"device_kernels\":");

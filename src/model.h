@@ -1609,14 +1609,12 @@ void   model_lora_grad_zero(model_t *m);
 // The adapted projection sites, in the order every consumer walks them. A
 // backend applying the adapter itself (cuda.c) needs to name them, so the
 // enum is public rather than private to model.c.
-// The projections an adapter can sit on. The first seven are the dense
-// transformer's; the last five are a qwen35 (Gated DeltaNet) layer's input
-// and output projections, named as llama.cpp's converter writes PEFT's
-// in_proj_qkv / in_proj_z / in_proj_b / in_proj_a / out_proj, and resolve
-// only on those layers (lora_slot_base).
-// LW_KVA and LW_KVB: deepseek2's multi-head latent attention, attn_kv_a_mqa and attn_kv_b (no other arch)
+// The first seven are the dense transformer projections. LW_QKV through
+// LW_ALPHA belong to Gated DeltaNet. Both Gated DeltaNet and Mamba-2
+// have an ssm_out projection (LW_SSMO). Only Mamba-2 uses LW_SSMI.
+// LW_KVA and LW_KVB name DeepSeek2's attn_kv_a_mqa and attn_kv_b.
 enum { LW_Q, LW_K, LW_V, LW_O, LW_GATE, LW_UP, LW_DOWN,
-       LW_QKV, LW_ZGATE, LW_BETA, LW_ALPHA, LW_SSMO, LW_KVA, LW_KVB, LW_SLOTS };
+       LW_QKV, LW_ZGATE, LW_BETA, LW_ALPHA, LW_SSMO, LW_KVA, LW_KVB, LW_SSMI, LW_SLOTS };
 // Whether an adapter declaring adapter_arch may apply to a model of
 // model_arch: the same architecture, or a qwen35 adapter on clef, whose
 // backbone is qwen35 under its own key prefix (an adapter trained on the

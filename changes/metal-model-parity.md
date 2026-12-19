@@ -21,3 +21,5 @@
   of a mixture of experts and on projections that remain after sublayer
   removal. Metal counts only the selected slices of fused expert weights
   against the training budget.
+  Granite 4.0 H and dense Nemotron-H can serve LoRA adapters on CPU and
+  Metal, including the Mamba-2 input and output projections.

@@ -31,6 +31,8 @@ DeltaNet layer's five projections (attn_qkv, attn_gate, ssm_beta, ssm_alpha,
 ssm_out) and its FFN, and on the first full-attention layer's q/k/v/output.
 LORA_TARGETS=mla on a deepseek2 base puts it on block 0's multi-head latent attention projections under their
 own names (attn_q, attn_kv_a_mqa, attn_kv_b, attn_output) and its dense FFN.
+LORA_TARGETS=mamba2 on a granitehybrid or nemotron_h base puts it on every projection of every block that has
+it: the Mamba-2 blocks' ssm_in and ssm_out, the attention blocks' q/k/v/output, and the FFN.
 LORA_ARCH overrides the architecture the adapter declares (a qwen35 adapter
 for a clef base is what llama.cpp's converter writes from the backbone).
 """
@@ -101,6 +103,11 @@ if os.environ.get("LORA_TARGETS") == "mla":
     targets = {f"blk.0.{n}.weight": None
                for n in ("attn_q", "attn_kv_a_mqa", "attn_kv_b", "attn_output",
                          "ffn_gate", "ffn_up", "ffn_down")}
+if os.environ.get("LORA_TARGETS") == "mamba2":
+    present = {t[0] for t in tens}
+    targets = {n: None for n in sorted(present) if n.startswith("blk.") and n.rsplit(".", 2)[-2] in
+               ("ssm_in", "ssm_out", "attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down")
+               and n.endswith(".weight")}
 targets_f32 = True
 for name, dims, ttype, toff in tens:
     if name in targets:
@@ -118,7 +125,7 @@ if os.environ.get("LORA_ONLY"):
     targets = {only: next(((t[1], t[3]) for t in tens if t[0] == only), None)}
     assert targets[only], f"base lacks {only}"
     targets_f32 = next(t[2] for t in tens if t[0] == only) == T_F32
-if os.environ.get("LORA_TARGETS") in ("qwen35", "mla") or os.environ.get("LORA_ONLY"):
+if os.environ.get("LORA_TARGETS") in ("qwen35", "mla", "mamba2") or os.environ.get("LORA_ONLY"):
     missing = [k for k, v in targets.items() if not v]
     assert not missing, f"base lacks {missing}"
 else:
@@ -215,6 +222,9 @@ def all_target_dims():
     if BASE_ARCH == "deepseek2":
         # multi-head latent attention's own projections (it has no attn_k or attn_v)
         slots += ["attn_kv_a_mqa", "attn_kv_b"]
+    if BASE_ARCH in ("granitehybrid", "nemotron_h", "nemotron_h_moe"):
+        # the Mamba-2 blocks' in_proj and out_proj
+        slots += ["ssm_in", "ssm_out"]
     out = []
     for l in range(n_layers):
         for sname in slots:

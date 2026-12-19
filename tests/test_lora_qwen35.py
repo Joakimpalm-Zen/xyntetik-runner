@@ -18,7 +18,7 @@ which share one projection), and on every FFN. The gates are the dense ones
     a clef file as the clef-declared one does;
   * the merge folds the same projections, and refuses them where serving
     does (afmoe's own attn_gate is not a DeltaNet projection);
-  * the Mamba-2 hybrids still refuse an adapter.
+  * a Mamba-2 hybrid rejects a qwen35 adapter despite the shared ssm_out name.
 
 Metal runs qwen35 on the CPU, so the device arm is CUDA's; it self-skips
 elsewhere and is in CUDA_GATED_TESTS so a CUDA host cannot skip it.
@@ -181,12 +181,13 @@ def test_attn_gate_is_hooked_only_on_qwen35(runner_bin, tmp_path):
         assert "blk.0.attn_gate.weight.lora_a" in p.stderr.decode(errors="replace")
 
 
-def test_mamba2_hybrids_still_refuse_an_adapter(runner_bin, tmp_path):
+def test_mamba2_rejects_a_qwen35_adapter(runner_bin, tmp_path, qwen35_fx):
     _gen("make-test-hybrid.py", tmp_path / "hy")
-    p = subprocess.run([runner_bin, "-m", str(tmp_path / "hy.gguf"), "--adapt-info"],
-                       cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
-    info = json.loads(p.stdout)["adapter_serving"]
-    assert info["supported"] is False and "Mamba-2" in info["reason"]
+    p = subprocess.run([runner_bin, "-m", tmp_path / "hy.gguf", "--gpu", "off",
+                        "--lora", qwen35_fx["adapter"], "-p", "hi", "-n", "1"],
+                       cwd=ROOT, capture_output=True, timeout=120)
+    assert p.returncode != 0
+    assert b"adapter architecture 'qwen35'" in p.stderr and b"'granitehybrid'" in p.stderr, p.stderr
 
 
 # ------------------------------------------------------------- the device arm

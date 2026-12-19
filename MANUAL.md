@@ -3402,10 +3402,11 @@ bytes (RTX 5070). On Metal a block with an adapter decodes on the split path, wi
 front kernel, so decode slows: 117 to 44 tok/s on that 135M (still above the CPU's 37),
 and 9.8 to 8.3 tok/s on Llama-3.2-3B Q4_K_M with a rank-16 adapter on Q and V of every
 block (the CPU decodes it at 5.7). Prefill barely moves in either case. On Gemma 4 MoE, CPU and Metal
-apply adapters to attention and the dense feed-forward branch. Use
-`--gpu off` on CUDA builds for these adapters. Runner rejects mismatched
-shapes or ranks, unknown targets, Mamba-2 hybrids and adapters targeting
-routed experts. A zero adapter is gated byte-identical to the bare base; a real
+apply adapters to attention and the dense feed-forward branch. On Granite 4.0 H
+and dense Nemotron-H, CPU and Metal also apply adapters to the Mamba-2
+projections `ssm_in` and `ssm_out`. Use `--gpu off` on CUDA builds for
+these adapters. Runner rejects mismatched shapes or ranks, unknown targets
+and adapters targeting routed experts. A zero adapter is gated byte-identical to the bare base; a real
 adapter is gated against the merged-weights reference. The adapter id joins the engine's
 model identity, so cached prefixes never cross an adapter boundary. The adapter and
 scale apply to every serving slot and every reload after `/unload` or TTL expiry,

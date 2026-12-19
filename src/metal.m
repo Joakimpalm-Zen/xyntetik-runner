@@ -4028,10 +4028,10 @@ bool gpu_lora_bind(model_t *mm) {
     @autoreleasepool {
     gpu_t *g = mm->gpu;
     if (!g) return false;
-    if (metal_recurrent(mm)) {
-        // the recurrent mixers' deltas have no device path: the adapter runs
-        // on the host hooks, the whole model with it (the state stays where
-        // it is, gpu_disable keeps the host pointers valid)
+    if (metal_recurrent(mm) && !mm->granite_hybrid && !mm->nemotron_h) {
+        // the recurrent mixers' deltas have no device path (qwen35's DeltaNet, lfm2's short convolution): the
+        // adapter runs on the host hooks, the whole model with it (the state stays where it is, gpu_disable keeps
+        // the host pointers valid). The Mamba-2 blocks carry theirs on the device (metal_enc_m2: ssm_in, ssm_out).
         fprintf(stderr, "gpu: a '%s' adapter is not on the metal backend yet — using CPU\n",
                 mm->arch);
         gpu_disable(mm);
@@ -5495,9 +5495,11 @@ static bool metal_enc_ffn(metal_fwd *F, int l, const metal_layer_plan *P) {
         id<MTLBuffer> ffn_in = g->ffn_norm[l] ? g->xb : g->x;
         int ffn_stride = g->ffn_norm[l] ? xdim : n_embd;
         if (!ly->w_gate && m->ffn_relu2) {
-            // nemotron_h's gate-less MLP: down(relu(up(x))^2)
+            // nemotron_h's gate-less MLP: down(relu(up(x))^2), the up adapter on the up output as the CPU's
+            // LORA_HOOK puts it
             enc_mv_n(g, F->e, m, ly->w_up, ffn_in, 0, g->hb, 0,
                      n_embd, nff_l, nil, n, ffn_stride, nff_l);
+            enc_lora(g, F->e, l, LW_UP, ffn_in, g->hb, n_embd, nff_l, n, ffn_stride, nff_l);
             int cnt = n * nff_l;
             [F->e setComputePipelineState:g->p_relu2];
             [F->e setBuffer:g->hb offset:0 atIndex:0];
@@ -5696,7 +5698,8 @@ static bool metal_enc_m2(metal_fwd *F, int l, const metal_layer_plan *P) {
     model_t *m = F->m;
     layer_t *ly = &m->layers[l];
     int n = F->n, n_embd = F->n_embd, xdim = F->xdim;
-    if (g->lora_a) return false;
+    // an adapter's ssm_in and ssm_out deltas are encoded below (enc_lora); its other sites are the attention's
+    // and the FFN's own
     int nh = m->ssm.v_heads, inner = m->ssm.inner, ds = m->ssm.state, ng = m->ssm.groups;
     int conv_dim = inner + 2 * ng * ds, d_in_proj = 2 * inner + 2 * ng * ds + nh;
     int histn = m->ssm.conv_kernel - 1;
@@ -5709,6 +5712,7 @@ static bool metal_enc_m2(metal_fwd *F, int l, const metal_layer_plan *P) {
                       n_embd, m->rms_eps, n, n_embd, xdim);
     enc_mv_n(g, F->e, m, ly->ssm_in, g->xb, 0, g->dn_qkv, 0,
              n_embd, d_in_proj, nil, n, xdim, d_in_proj);
+    enc_lora(g, F->e, l, LW_SSMI, g->xb, g->dn_qkv, n_embd, d_in_proj, n, xdim, d_in_proj);
     m2_args a = { n, conv_dim, histn, m->ssm.conv_kernel, d_in_proj,
                   inner, ng, nh, inner / nh, ds, m->rms_eps };
     // k_dn_ring slides the window from the projection's xBC
@@ -5756,6 +5760,7 @@ static bool metal_enc_m2(metal_fwd *F, int l, const metal_layer_plan *P) {
     g_disp.rmsnorm += 2;
     enc_mv_n(g, e, m, ly->ssm_out, g->dn_y, 0, g->xb, 0,
              inner, n_embd, nil, n, inner, xdim);
+    enc_lora(g, e, l, LW_SSMO, g->dn_y, g->xb, inner, n_embd, n, inner, xdim);
     if (!metal_nan_probe(F, g->xb, (size_t)n * xdim, "m2-out", l)) return false;
     if (m->resid_scale != 1.0f)  // granite muP branch scale (F2a stands down for it)
         enc_scale_n(g, F->e, g->xb, 0, n_embd, m->resid_scale, n, xdim);
