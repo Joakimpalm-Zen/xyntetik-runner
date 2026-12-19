@@ -9,9 +9,9 @@ The file's card has the full tables. Two kinds of result are kept apart
 here: measurements made before the release on builds of the development
 branch, and the pin made afterwards on the published 1.26.0 binary.
 
-Everything ran on Linux x86-64 with a GeForce RTX 5060 Ti 16 GB, driver
-595.112.07, an AMD Ryzen 9 9900X and 64 GB of DDR5. There is no Metal,
-Windows or second-engine result for this file.
+The original measurements ran on Linux x86-64 with a GeForce RTX 5060 Ti 16 GB, driver
+595.112.07, an AMD Ryzen 9 9900X and 64 GB of DDR5. Those runs did not cover Metal,
+Windows or a second inference engine.
 
 ## Measured before the release
 
@@ -47,7 +47,7 @@ the whole window.
 
 **Tokenizer.** Tekken v15 was byte-exact on 26 of 26 text vectors and 13 of 13
 chat vectors. The chat vectors use a community Jinja template. The
-publisher's chat formatter is untested.
+publisher's formatter was checked separately below.
 
 **Drafting.** The draft head matched all three reference predictions after a
 64-token prompt, with mean KL divergence 0.006105. On eight coding prompts
@@ -63,10 +63,31 @@ binary: its command, the reply's digest, the date and the binary's build
 record. That run shows that the released binary loads the published file
 and answers one chat turn. It does not repeat the measurements above.
 
+## Tekken v15 and the publisher's chat formatter
+
+On 2026-12-19, Runner at `d557edb` matched Mistral's `mistral-common`
+1.13.1 on 28 raw text examples and 16 chat prompts. The raw checks
+compare token IDs and decoded bytes, including embedded zeros, long
+numbers and literal control markers. Four conversations ran with the
+default reasoning effort and with `low`, `high` and `max`. The chat gate
+checked the rendered text and all 484 token IDs. The server renderer
+in `template-conformance-render` also matched those IDs. This comparison
+covers text and chat formatting. It does not evaluate model predictions
+or tool calls.
+
+Use the publisher's [tekken.json](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/resolve/9cd610c3f4de49ebdaed5ca745acee74757713d6/tekken.json)
+and set `MODEL` to the GGUF above. The generator verifies the tokenizer
+digest and needs `mistral-common==1.13.1` with `tiktoken==0.14.0`.
+Run from the root of the repository.
+
+```sh
+python3 scripts/nemochonk-vectors.py tekken.json > vectors.json &&
+make STRICT=1 test-nemochonk-m2 NEMOCHONK_GGUF="$MODEL" NEMOCHONK_M2_VECTORS=vectors.json
+```
+
 ## Not measured
 
 - The publisher's own float32 implementation, and any other engine.
-- The publisher's chat formatter.
 - Quality across the full 262,144-token window, and any context above it.
 - Metal, Windows, and a CPU-only run of the whole model.
 - The quality of generated code. The coding comparison measured speed and
