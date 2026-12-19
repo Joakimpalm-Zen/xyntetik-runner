@@ -105,7 +105,7 @@ def _train(model, out, gpu, ctx=None):
     return p, losses
 
 
-@pytest.mark.parametrize("shape", ["dense-q4_0", "hetero-q4_0", "e-series-q4_0"])
+@pytest.mark.parametrize("shape", ["dense-q4_0", "hetero-q4_0", "e-series-q4_0", "moe-q4_0", "removed"])
 def test_metal_training(fx, tmp_path, shape):
     pc, lc = _train(fx[shape], tmp_path / "cpu.gguf", False)
     pg, lg = _train(fx[shape], tmp_path / "gpu.gguf", True)
@@ -133,17 +133,6 @@ def test_metal_eseries_training_at_tile_boundary(fx, tmp_path, ctx):
     assert (tmp_path / "cpu.gguf").read_bytes() == (tmp_path / "gpu.gguf").read_bytes()
 
 
-@pytest.mark.parametrize("shape, reason", [("moe-q4_0", "MoE FFN (gemma-4 dual-branch)"),
-                                           ("removed", "removed sublayers (--remove-sublayer artifact)")])
-def test_metal_training_refusals_are_the_cpus(fx, tmp_path, shape, reason):
-    for gpu in (False, True):
-        out = tmp_path / ("gpu.gguf" if gpu else "cpu.gguf")
-        p, _ = _train(fx[shape], out, gpu)
-        assert p.returncode != 0
-        assert f"training does not cover this model yet: {reason}" in p.stderr.decode(errors="replace")
-        assert not out.exists()
-
-
 @pytest.mark.parametrize("shape", ["dense", "hetero", "e-series"])
 def test_metal_serves_an_adapter_on_the_device(fx, tmp_path, shape):
     subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", str(fx[shape]), str(tmp_path / "ad")],
@@ -157,3 +146,28 @@ def test_metal_serves_an_adapter_on_the_device(fx, tmp_path, shape):
     assert re.search(r"gpu: adapter on device for \d+ blocks", err), err[-800:]
     assert _gap(cpu, gpu) < (1e-3 if shape == "e-series" else 1e-4), _gap(cpu, gpu)
     assert _gap(base, cpu) > 1e-2, _gap(base, cpu)
+
+
+def test_metal_counts_the_two_expert_slices_once(fx, tmp_path, monkeypatch):
+    # The fixture selects both experts on every token. Every matrix,
+    # including the tied head and both fused gate/up banks, is used.
+    import math
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from gguf_fixture import read_header, T_F32
+
+    with fx["moe"].open("rb") as f:
+        meta, tensors, _ = read_header(f)
+    assert meta["gemma4.expert_count"] == meta["gemma4.expert_used_count"] == 2
+    assert all(t == T_F32 for _, _, t, _ in tensors)
+    budget = sum(4 * math.prod(dims) for _, dims, _, _ in tensors if len(dims) > 1)
+    count = sum(dims[2] if len(dims) == 3 else 1 for _, dims, _, _ in tensors if len(dims) > 1)
+    data = tmp_path / "corpus.txt"
+    data.write_text(CORPUS)
+    out = tmp_path / "adapter.gguf"
+    p = _run(["train", data, "-m", fx["moe"], "--steps", "1", "--train-ctx", "8",
+              "--train-gpu", "--gpu-budget", budget, "--out", out])
+    assert p.returncode == 0, p.stderr.decode(errors="replace")[-800:]
+    products = json.loads(pathlib.Path(str(out) + ".train.json").read_text())["products"]
+    assert products["device"] == "metal" and products["budget_bytes"] == budget
+    assert products["tensors_on_cpu"] == 0, products
+    assert products["tensors_on_device"] == count and products["device_bytes"] == budget, products

@@ -1585,7 +1585,7 @@ $(TEST_QSA_SCORE): tests/test_qsa_score.c $(QSA_SCORE_OBJ) src/qsa_score.h
 TEST_LORA_GRAD_SRC = tests/test_lora_grad.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
                   $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o \
                   $(GPU_OBJ)
-$(TEST_LORA_GRAD): $(TEST_LORA_GRAD_SRC) $(HDR) test.gguf test-lora.full.gguf test-apertus-train.gguf test-lora-apertus.full.gguf test-apertus-wide.gguf test-lora-apertus-wide.full.gguf test-q8.gguf test-lora-q8.full.gguf test-qk.gguf test-lora-qk.full.gguf test-nope.gguf test-lora-nope.full.gguf test-prope.gguf test-lora-prope.full.gguf test-prope-neox.gguf test-lora-prope-neox.full.gguf test-ornith.gguf test-lora-ornith.full.gguf test-clef.gguf test-lora-clef.full.gguf test-granite.gguf test-lora-granite.full.gguf test-muse.gguf test-lora-muse.full.gguf test-gemma3.gguf test-lora-gemma3.full.gguf test-gemma4.gguf test-lora-gemma4.full.gguf test-g4v.gguf test-lora-g4v.full.gguf test-es8.gguf test-lora-es8.full.gguf test-moe-train.moe4-train.gguf test-lora-moe4.full.gguf test-moe-train.moe4-train-nonorm.gguf test-lora-moe4n.full.gguf test-deepseek2.gguf test-lora-ds2.full.gguf test-ds2moe.gguf test-lora-ds2moe.full.gguf test-lora-ds2moe-a4.full.gguf test-lora-shexp.full.gguf test-lora-shexpg.full.gguf test-flint-train.gguf test-lora-flint.full.gguf test-lora-flint-a4.full.gguf test-flint-train-sb.gguf test-lora-flint-sb.full.gguf test-flint-train-w82sb.gguf test-lora-flint-w82sb.full.gguf test-olmo2.gguf test-lora-olmo2.full.gguf test-olmo2-plain.gguf test-lora-olmo2-plain.full.gguf
+$(TEST_LORA_GRAD): $(TEST_LORA_GRAD_SRC) $(HDR) test.gguf test-lora.full.gguf test-apertus-train.gguf test-lora-apertus.full.gguf test-apertus-wide.gguf test-lora-apertus-wide.full.gguf test-q8.gguf test-lora-q8.full.gguf test-qk.gguf test-lora-qk.full.gguf test-nope.gguf test-lora-nope.full.gguf test-prope.gguf test-lora-prope.full.gguf test-prope-neox.gguf test-lora-prope-neox.full.gguf test-ornith.gguf test-lora-ornith.full.gguf test-clef.gguf test-lora-clef.full.gguf test-granite.gguf test-lora-granite.full.gguf test-muse.gguf test-lora-muse.full.gguf test-gemma3.gguf test-lora-gemma3.full.gguf test-gemma4.gguf test-lora-gemma4.full.gguf test-g4v.gguf test-lora-g4v.full.gguf test-es8.gguf test-lora-es8.full.gguf test-moe-train.moe4-train.gguf test-lora-moe4.full.gguf test-moe-train.moe4-train-nonorm.gguf test-lora-moe4n.full.gguf test-deepseek2.gguf test-lora-ds2.full.gguf test-ds2moe.gguf test-lora-ds2moe.full.gguf test-lora-ds2moe-a4.full.gguf test-lora-shexp.full.gguf test-lora-shexpg.full.gguf test-flint-train.gguf test-lora-flint.full.gguf test-lora-flint-a4.full.gguf test-flint-train-sb.gguf test-lora-flint-sb.full.gguf test-flint-train-w82sb.gguf test-lora-flint-w82sb.full.gguf test-lora-g4moe.full.gguf test-lora-g4moeh.full.gguf test-g4rm-attn1.gguf test-lora-g4rm-attn1.full.gguf test-g4rm-mlp1.gguf test-lora-g4rm-mlp1.full.gguf test-g4rm-attn1mlp0.gguf test-lora-g4rm-attn1mlp0.full.gguf test-g4rm-attn0.gguf test-lora-g4rm-attn0.full.gguf test-g4rm-both1.gguf test-lora-g4rm-both1.full.gguf test-olmo2.gguf test-lora-olmo2.full.gguf test-olmo2-plain.gguf test-lora-olmo2-plain.full.gguf
 	$(CC) $(CFLAGS) -I src $(TEST_LORA_GRAD_SRC) -o $@ $(LDFLAGS)
 
 # R4.48.10: finite-difference gradient, recompute bit-identity and control gate for inkling2_loop
@@ -2656,6 +2656,34 @@ test-g4h.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 # line.
 test-deepseek2.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-model.py --arch deepseek2 test-deepseek2.gguf > /dev/null
+# gemma-4's dual-branch FFN (make-test-moe.py writes test-moe-train.gemma4-moe{,-hetero}.gguf beside moe4-train), the
+# adapters at alpha 2 (at 8 the doubled expert weights curve a coordinate's finite difference past 0.5% at eps 1e-2)
+test-lora-g4moe.full.gguf: test-moe-train.moe4-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_ALPHA=2 $(PYTHON) scripts/make-test-lora.py test-moe-train.gemma4-moe.gguf test-lora-g4moe > /dev/null
+test-lora-g4moeh.full.gguf: test-moe-train.moe4-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_ALPHA=2 $(PYTHON) scripts/make-test-lora.py test-moe-train.gemma4-moe-hetero.gguf test-lora-g4moeh > /dev/null
+# gemma-4 with removed sublayers (--remove-sublayer): the last block's attention, its FFN, one of each across the
+# blocks, the first block's attention, and both of one block
+test-g4rm-attn1.gguf: runner test-gemma4.gguf
+	./$(RUNNER_EXE) --gpu off -m test-gemma4.gguf --quantize $@ --remove-sublayer attn:1 > /dev/null 2>&1
+test-lora-g4rm-attn1.full.gguf: test-g4rm-attn1.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-g4rm-attn1.gguf test-lora-g4rm-attn1 > /dev/null
+test-g4rm-mlp1.gguf: runner test-gemma4.gguf
+	./$(RUNNER_EXE) --gpu off -m test-gemma4.gguf --quantize $@ --remove-sublayer mlp:1 > /dev/null 2>&1
+test-lora-g4rm-mlp1.full.gguf: test-g4rm-mlp1.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-g4rm-mlp1.gguf test-lora-g4rm-mlp1 > /dev/null
+test-g4rm-attn1mlp0.gguf: runner test-gemma4.gguf
+	./$(RUNNER_EXE) --gpu off -m test-gemma4.gguf --quantize $@ --remove-sublayer attn:1,mlp:0 > /dev/null 2>&1
+test-lora-g4rm-attn1mlp0.full.gguf: test-g4rm-attn1mlp0.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-g4rm-attn1mlp0.gguf test-lora-g4rm-attn1mlp0 > /dev/null
+test-g4rm-attn0.gguf: runner test-gemma4.gguf
+	./$(RUNNER_EXE) --gpu off -m test-gemma4.gguf --quantize $@ --remove-sublayer attn:0 > /dev/null 2>&1
+test-lora-g4rm-attn0.full.gguf: test-g4rm-attn0.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-g4rm-attn0.gguf test-lora-g4rm-attn0 > /dev/null
+test-g4rm-both1.gguf: runner test-gemma4.gguf
+	./$(RUNNER_EXE) --gpu off -m test-gemma4.gguf --quantize $@ --remove-sublayer attn:1,mlp:1 > /dev/null 2>&1
+test-lora-g4rm-both1.full.gguf: test-g4rm-both1.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-g4rm-both1.gguf test-lora-g4rm-both1 > /dev/null
 test-flint-train.gguf: scripts/make-test-flint.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-flint.py test-flint-train.gguf > /dev/null
 test-flint-train-sb.gguf: scripts/make-test-flint.py $(GGUF_FIXTURE_LIB)
@@ -4846,6 +4874,17 @@ test-gates-core-run:
 	./$(TEST_LORA_GRAD) test-flint-train.gguf test-lora-flint-a4.full.gguf strict,kvf32,slots
 	./$(TEST_LORA_GRAD) test-flint-train-sb.gguf test-lora-flint-sb.full.gguf strict,kvf32,slots
 	./$(TEST_LORA_GRAD) test-flint-train-w82sb.gguf test-lora-flint-w82sb.full.gguf strict,kvf32,slots
+	@# gemma-4's dual-branch FFN: the dense branch's adapters through post_norm1, the routed branch through the frozen
+	@# experts (pre_norm2, fused gate_up, the down scale, post_norm2) and the router (a softmax over the selected
+	@# logits, its input the residual's weightless norm), plain and with the 31B's heterogeneous attention; and
+	@# removed sublayers, whose branches the backward omits as the forward does
+	./$(TEST_LORA_GRAD) test-moe-train.gemma4-moe.gguf test-lora-g4moe.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-moe-train.gemma4-moe-hetero.gguf test-lora-g4moeh.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-g4rm-attn1.gguf test-lora-g4rm-attn1.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-g4rm-mlp1.gguf test-lora-g4rm-mlp1.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-g4rm-attn1mlp0.gguf test-lora-g4rm-attn1mlp0.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-g4rm-attn0.gguf test-lora-g4rm-attn0.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-g4rm-both1.gguf test-lora-g4rm-both1.full.gguf strict,kvf32,slots
 	./$(TEST_LORA_GRAD) test-g4v.gguf test-lora-g4v.full.gguf
 	./$(TEST_LORA_GRAD) test-es8.gguf test-lora-es8.full.gguf stiff
 	@# and with qwen3-style per-head QK norms in the layer: the norm adjoint
@@ -5398,6 +5437,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_full_train.py \
     tests/test_gate_scripts.py \
     tests/test_gemma4_auto_toolchoice.py \
+    tests/test_gemma4_autograd.py \
     tests/test_gemma4_lora.py \
     tests/test_gemma4_metal.py \
     tests/test_gemma4_quant_error.py \
@@ -6207,7 +6247,7 @@ test-cuda-ink2-dense-group: runner
 # Each of them skips where its package or the file is missing, so `make test`
 # passes without ever running them; this target provides the file, requires
 # the packages and allows no skip but the one macOS-only refusal.
-ANCHOR_TESTS = tests/test_gold_logits.py tests/test_act_trace.py tests/test_deepseek2_autograd.py tests/test_deltanet_autograd.py tests/test_flint_autograd.py \
+ANCHOR_TESTS = tests/test_gold_logits.py tests/test_act_trace.py tests/test_deepseek2_autograd.py tests/test_deltanet_autograd.py tests/test_flint_autograd.py tests/test_gemma4_autograd.py \
                tests/test_kld_compare.py tests/test_draft_lookup.py \
                tests/test_difftok.py tests/test_receipts.py tests/test_sign_model.py \
                tests/test_oms.py

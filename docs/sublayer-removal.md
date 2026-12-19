@@ -103,8 +103,9 @@ Two readings a zero could also carry are refused, not guessed: an
   removed block through the nemotron_h jump, which lands on the dense FFN;
   a build with that jump fails those MoE cases.
 - `--lora` applies an adapter to the surviving projections. A missing
-  target causes a load error naming the projection. Training and MTP
-  remain unsupported on a file with removed sublayers.
+  target causes a load error naming the projection. LoRA training skips
+  each missing branch in both directions. The residual gradient passes
+  through unchanged. The MTP head remains unsupported on such a file.
 
 ## Gates (`tests/test_remove_sublayer.py`, in `make test`)
 
@@ -130,8 +131,11 @@ Two readings a zero could also carry are refused, not guessed: an
 - **Adapters.** Compare an adapter on a surviving block to the same adapter
   merged into the parent before removing the sublayer. Scale zero must
   reproduce the base model.
-- **Refusals.** MoE MLP, hybrid, bad specs, double removal, missing adapter
-  projections and `runner train`.
+- **Training.** Run two steps and reload the adapter on files with
+  attention removed, the MLP removed or both removed on different
+  blocks. The trained adapter must change the scores.
+- **Refusals.** MoE MLP, hybrid, bad specs, double removal and missing
+  adapter projections.
 
 The model-level counterpart of the anchor was measured before this
 feature existed: on the real Gemma 31B artifact, the masked and the zeroed

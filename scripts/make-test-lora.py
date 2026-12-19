@@ -74,7 +74,11 @@ def read_base(path):
 
 raw, tens, data0 = read_base(BASE)
 Q35_SLOTS = ("attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha", "ssm_out")
-targets = {"blk.0.attn_q.weight": None, "blk.0.ffn_down.weight": None}
+# A model with the first attention removed may still have the first FFN.
+# The full adapter below follows the individual projections in each block.
+first_q = min((int(name.split(".")[1]) for name, *_ in tens
+               if name.startswith("blk.") and name.endswith(".attn_q.weight")), default=0)
+targets = {f"blk.{first_q}.attn_q.weight": None, "blk.0.ffn_down.weight": None}
 # LORA_TARGETS=all puts the adapter (and so the merged reference) on every
 # projection a backend hooks in block 0, so a device path is held to the
 # definition at all seven sites and not only at the default two.
@@ -118,7 +122,7 @@ if os.environ.get("LORA_TARGETS") in ("qwen35", "mla") or os.environ.get("LORA_O
     missing = [k for k, v in targets.items() if not v]
     assert not missing, f"base lacks {missing}"
 else:
-    assert targets.get("blk.0.attn_q.weight"), "base lacks blk.0.attn_q.weight"
+    assert any(v for k, v in targets.items() if k.endswith(".attn_q.weight")), "base lacks an attn_q"
 targets = {k: v for k, v in targets.items() if v}
 ANCHOR = next(iter(targets))   # the hostile variants' tensor
 

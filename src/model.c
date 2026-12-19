@@ -13261,6 +13261,10 @@ static gguf_tensor gemma_gate_up_weight(const layer_t *ly, int e, int n_embd,
     size_t rs = ggml_row_size(base->type, n_embd);
     gguf_tensor v = *base;
     v.data = (uint8_t *)base->data + (size_t)e * (2 * (size_t)n_ff_exp) * rs;
+    // clamp to expert e's [2 n_ff_exp] rows, as moe_expert_weight does: a consumer that sizes or copies the view
+    // by nbytes (the training products' device placement and budget, a copy fallback) must see the slice, not
+    // the whole bank from e onwards
+    v.nbytes = (size_t)2 * (size_t)n_ff_exp * rs;
     return v;
 }
 
@@ -14916,7 +14920,9 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
     }
     const char *r = NULL;
     if (m->gpu) r = "GPU-resident model (run --gpu off)";
-    else if (m->n_removed > 0) r = "removed sublayers (--remove-sublayer artifact)";
+    // removed sublayers (--remove-sublayer) train: the backward omits a removed branch as the forward does,
+    // and the adapter has no slot on an absent projection; not on a hyper-connected residual
+    else if (m->n_removed > 0 && m->hyper_conn) r = "removed sublayers on a hyper-connected residual";
     // R8.16 (2026-10-23): the Gated DeltaNet layer (qwen35 and clef) trains:
     // the backward runs through the recurrence (lbw_deltanet_bw). The
     // Mamba-2 hybrids do not yet.
@@ -14934,7 +14940,8 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
     // experts (Qwen3-MoE / Mixtral routing: softmax router, top-k, optional
     // renormalization and weight scale). The shapes the backward does not
     // cover yet are refused by name.
-    else if (m->moe_gemma) r = "MoE FFN (gemma-4 dual-branch)";
+    // gemma-4's dual-branch FFN trains: adapters on its dense branch, its experts and router frozen
+    // (lbw_gemma_recompute, lbw_gemma_bw)
     // the sigmoid router (flint) is in the backward too, with or without renormalisation
     else if (m->n_expert > 0 && m->expert_gating != EXPERT_GATE_SOFTMAX &&
              m->expert_gating != EXPERT_GATE_SOFTMAX_WEIGHT && m->expert_gating != EXPERT_GATE_SIGMOID)
@@ -14982,8 +14989,9 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
         const layer_t *ly = &m->layers[l];
         bool owner = model_kv_owner(m, l) == l;
         // a DeltaNet layer has no attention: its mixer is lbw_deltanet_bw's,
-        // and only the FFN checks below apply to it
-        bool attn = !ly->recurrent;
+        // and only the FFN checks below apply to it; a removed attention or a removed FFN (--remove-sublayer)
+        // is omitted by the backward as by the forward, so its checks do not apply
+        bool attn = !ly->recurrent && !ly->skip_mixer, ffn = !ly->skip_ffn;
         if (attn && model_kv_is_ring(m, l)) r = "recycled KV rows (RUNNER_KV_RING)";
         // deepseek2's K and V come out of attn_kv_a_mqa and attn_kv_b (lbw_mla_*), which every MLA layer has
         else if (attn && owner && m->deepseek2 && (!ly->wkv_a || !ly->wkv_b || !ly->wq))
@@ -14992,18 +15000,18 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
         else if (attn && owner && !m->deepseek2 && !ly->wk) r = "absent K projection";
         // a selection bias (exp_probs_b) picks the experts and weighs none, so the backward, which takes the
         // forward's own selection, needs nothing of it; a router or expert bias is still out
-        else if (ly->n_expert > 0 &&
+        else if (ffn && ly->n_expert > 0 &&
                  (ly->ffn_gate_inp_b || ly->ffn_gate_exps_b || ly->ffn_up_exps_b || ly->ffn_down_exps_b))
             r = "MoE router or expert biases";
-        else if (ly->n_expert > 0 && ly->post_ffn_norm_w) r = "MoE with a post-FFN norm";
-        else if (ly->n_expert > 0 && ly->ple_gate) r = "MoE with per-layer embeddings";
+        else if (ffn && ly->n_expert > 0 && !ly->moe_gemma && ly->post_ffn_norm_w) r = "MoE with a post-FFN norm";
+        else if (ffn && ly->n_expert > 0 && ly->ple_gate) r = "MoE with per-layer embeddings";
         // a gated SiLU shared expert, with or without its scalar sigmoid gate, is in the backward (lbw_shexp_bw);
         // the gate-less squared-ReLU one (nemotron_h_moe) is not
-        else if (ly->n_expert > 0 && (ly->w_up_shexp || ly->w_down_shexp) &&
+        else if (ffn && ly->n_expert > 0 && (ly->w_up_shexp || ly->w_down_shexp) &&
                  !(ly->w_gate_shexp && ly->w_up_shexp && ly->w_down_shexp))
             r = "MoE shared expert without a gate projection";
         // R8.27: gate-less is in the backward for xIELU (Apertus) only
-        else if (ly->n_expert == 0 && (!ly->w_up || (!ly->w_gate && m->ffn_act != ACT_XIELU)))
+        else if (ffn && ly->n_expert == 0 && (!ly->w_up || (!ly->w_gate && m->ffn_act != ACT_XIELU)))
             r = "ungated FFN";
         // attention sinks (flint) are in the backward: one more logit in each softmax's denominator
     }
@@ -15459,6 +15467,9 @@ typedef struct {
     // backward reads, the packed per-head values attn_output takes, and the gradients of each (one allocation)
     bool mla;
     float *mla_buf, *mkva, *mdkva, *mlat, *mdlat, *maop, *mdaop, *mdq, *mdkvo;
+    // gemma-4's dual-branch FFN (gemma_moe_ffn): the dense branch's pre-norm output, the routed branch's input and
+    // per-expert outputs and pre-norm sum, the router's norm weights, and the gradients of each (one allocation)
+    float *gbuf, *gmlpraw, *gdmlp, *gxe, *gdxe, *gdrin, *gmoeraw, *gde, *gc, *gtmp;
 } lbw_state;
 
 // The sweep's shapes and buffers, and the layer output scale applied to dx;
@@ -15473,9 +15484,12 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s,
     // a DeltaNet layer owns no KV heads (R3.44) and its backward reads none
     // of the K/V buffers below; it keeps the attention shape it had, so the
     // GQA ratio stays defined and no buffer is a zero-size allocation
-    if (ly->recurrent && kv_dim == 0) kv_dim = m->n_head_kv * hd;
+    // A removed attention (--remove-sublayer) owns no KV rows either, and its backward reads none of them
+    if ((ly->recurrent || ly->skip_mixer) && kv_dim == 0) kv_dim = m->n_head_kv * hd;
     int n_kv = kv_dim / hd, kv_mul = n_head / n_kv;
     int nff = ly->n_ff;
+    // a removed FFN (--remove-sublayer) keeps no FFN planes either: one element, not a zero-size allocation
+    if (ly->skip_ffn && nff < 1) nff = 1;
     // R17.3: a sparse-MoE layer (attention-only adapter) recomputes its
     // routing and the selected experts instead of a dense FFN, and its
     // backward runs through the frozen experts and router; the dense FFN
@@ -15483,7 +15497,9 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s,
     bool moe = ly->n_expert > 0;
     int ne_x = moe ? ly->n_expert : 0, used = moe ? m->n_expert_used : 0;
     int nfe = moe ? m->n_ff_exp : 0;
-    if (moe) nff = 1;
+    // gemma-4's dual-branch FFN keeps its dense branch beside the experts: the dense planes are full width
+    const bool gem = moe && ly->moe_gemma;
+    if (moe && !gem) nff = 1;
     float scale = model_attn_scale(m, l);
     const uint8_t *kc_l = (const uint8_t *)m->kcache + model_k_byte_off(m, l);
     const uint8_t *vc_l = (const uint8_t *)m->vcache + model_v_byte_off(m, l);
@@ -15591,6 +15607,11 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s,
     const size_t mkw = (size_t)(mr + mrd), mhv = (size_t)n_head * mvd, mkvb = (size_t)n_head * (hd - mrd + mvd);
     float *mla_buf = mla ? calloc((size_t)T * (2 * mkw + 2 * (size_t)mr + 2 * mhv + (size_t)q_dim + mkvb),
                                   sizeof(float)) : NULL;
+    // gemma: [T][E] x 6 (mlpraw, dmlp, xe, dxe, drin, moeraw), [T][used][E] expert outputs, E router weights, and
+    // one row's scratch (2 nfe + 2 E + 2 ne)
+    const size_t gcells = gem ? (size_t)T * E * 6 + (size_t)T * used * E + (size_t)E +
+                                (size_t)2 * nfe + (size_t)2 * E + (size_t)2 * ne_x : 0;
+    float *gbuf = gem ? calloc(gcells, sizeof(float)) : NULL;
     size_t hc_cells = (size_t)T * (width + E + 2 * m->hc_count) + width;
     float *hc_mid = wide ? calloc(hc_cells, sizeof(float)) : NULL;
     bool ok = xn1 && xa && xn2 && q && ao && g && u && dxn1 && dxa && dq &&
@@ -15605,7 +15626,7 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s,
               (!moe || (used <= MOE_USED_MAX && msel && mselw && mprob && mg && mu && mh &&
                         mdh && mdg && mdu && md && mdr)) &&
               // the absorbed form never trains (a training load is naive: mla_naive_reason)
-              (!mla || (mla_buf && !m->mla_absorb && kv_dim == q_dim));
+              (!mla || (mla_buf && !m->mla_absorb && kv_dim == q_dim)) && (!gem || gbuf);
     // the per-layer output scale multiplies the whole residual stream after
     // the layer, so every gradient inside the layer carries it
     if (ok && os != 1.0f)
@@ -15702,6 +15723,19 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s,
     s->q35 = q35;
     s->dqg = dqg;
     s->ffn_pinned = ffn_pinned;
+    s->gbuf = gbuf;
+    if (gbuf) {
+        const size_t te = (size_t)T * E;
+        s->gmlpraw = gbuf;
+        s->gdmlp = s->gmlpraw + te;
+        s->gxe = s->gdmlp + te;
+        s->gdxe = s->gxe + te;
+        s->gdrin = s->gdxe + te;
+        s->gmoeraw = s->gdrin + te;
+        s->gde = s->gmoeraw + te;
+        s->gc = s->gde + (size_t)T * used * E;
+        s->gtmp = s->gc + E;
+    }
     s->mla = mla;
     s->mla_buf = mla_buf;
     if (mla_buf) {
@@ -15808,6 +15842,121 @@ static bool lbw_mla_projections_bw(model_t *m, int l, int T, lbw_state *s) {
     return ok && lora_site_bw(m, l, LW_KVA, ly->wkv_a, s->xn1, s->mdkva, s->dxn1, E, kw, T);
 }
 
+// gemma-4's dual-branch FFN (gemma_moe_ffn), recomputed after the dense branch's gate, up and act(g)*u (the
+// regular dense recompute, whose input xn2 is the branch's ffn_norm output): the dense down projection and its
+// adapter (post_norm1 is taken back from it), the routed branch's pre_norm2 input, the forward's own selection and
+// weights (gemma_route, replay included), each selected expert's gate, up and output, their weighted sum before
+// post_norm2, and the branch output before the post-FFN norm. Row t is position t.
+static void lbw_gemma_recompute(model_t *m, int l, int T, lbw_state *s) {
+    const layer_t *ly = s->ly;
+    const int E = s->E, nff = s->nff, used = s->used, nfe = s->nfe, ne = s->ne_x;
+    bool ex = t_mv_exact;
+    t_mv_exact = true;
+    matvec_b(m->tp, s->gmlpraw, E, ly->w_down, s->hact, nff, nff, E, NULL, T);
+    t_mv_exact = ex;
+    lora_site_fw(m, l, LW_DOWN, s->gmlpraw, s->hact, nff, E, T);
+    // the router's input is the weightless norm of the residual times these per-channel weights (gemma_route)
+    const float inv = 1.0f / sqrtf((float)E);
+    for (int i = 0; i < E; i++) s->gc[i] = inv * (ly->gate_inp_scale ? ly->gate_inp_scale[i] : 1.0f);
+    float *gu2 = s->gtmp, *mlp = gu2 + 2 * nfe, *act = s->mh;
+    for (int t = 0; t < T; t++) {
+        const float *xa = s->xa + (size_t)t * E;
+        rmsnorm(mlp, s->gmlpraw + (size_t)t * E, ly->ffn_post_norm1_w, E, m->rms_eps);
+        float *xe = s->gxe + (size_t)t * E;
+        rmsnorm(xe, xa, ly->ffn_pre_norm2_w, E, m->rms_eps);
+        int *sl = s->msel + (size_t)t * used;
+        float *sw = s->mselw + (size_t)t * used;
+        gemma_route(m, ly, xa, E, ne, used, sl, sw, false, route_replay_ids(t, l, used));
+        float *mr = s->gmoeraw + (size_t)t * E;
+        memset(mr, 0, sizeof(float) * (size_t)E);
+        for (int k = 0; k < used; k++) {
+            const int e = sl[k];
+            gguf_tensor guv = gemma_gate_up_weight(ly, e, E, nfe);
+            matvec_b(m->tp, gu2, 2 * nfe, &guv, xe, E, E, 2 * nfe, NULL, 1);
+            float *gk = s->mg + ((size_t)t * used + k) * nfe, *uk = s->mu + ((size_t)t * used + k) * nfe;
+            memcpy(gk, gu2, sizeof(float) * (size_t)nfe);
+            memcpy(uk, gu2 + nfe, sizeof(float) * (size_t)nfe);
+            for (int j = 0; j < nfe; j++) act[j] = gated_act(ACT_GELU, gk[j], uk[j]);
+            gguf_tensor dv = moe_expert_weight(ly, 2, e, E, nfe);
+            float *de = s->gde + ((size_t)t * used + k) * E;
+            matvec_b(m->tp, de, E, &dv, act, nfe, nfe, E, NULL, 1);
+            float sc = sw[k] * (ly->down_exps_scale ? ly->down_exps_scale[e] : 1.0f);
+            for (int i = 0; i < E; i++) mr[i] += sc * de[i];
+        }
+        // Only the optional outer norm's backward needs the combined output.
+        if (s->fpre) {
+            float *fp = s->fpre + (size_t)t * E;
+            rmsnorm(fp, mr, ly->ffn_post_norm2_w, E, m->rms_eps);
+            for (int i = 0; i < E; i++) fp[i] = mlp[i] + fp[i];
+        }
+    }
+}
+
+// The dual-branch FFN backward from the branch output's gradient dbr: the dense branch through post_norm1 and its
+// three adapter sites onto xn2 (dxn2); the routed branch through post_norm2, the frozen experts onto their input
+// (gdxe), and the router: selw_k = p_k / S, the softmax over every expert renormalised over the selected ones, is
+// the softmax over the selected logits alone, so the logit adjoint is selw_j (s_j - sum_k selw_k s_k) on the
+// selected (s_j = dL/dselw_j) and 0 elsewhere; W_router^T takes it onto the router's input (gdrin). lbw_ffn_and_output adds gdxe and gdrin to dxa through pre_norm2 and
+// the router's weightless norm.
+static bool lbw_gemma_bw(model_t *m, int l, int T, lbw_state *s) {
+    const layer_t *ly = s->ly;
+    const int E = s->E, nff = s->nff, used = s->used, nfe = s->nfe, ne = s->ne_x;
+    for (int t = 0; t < T; t++) {
+        float *dm = s->gdmlp + (size_t)t * E;
+        memset(dm, 0, sizeof(float) * (size_t)E);
+        rmsnorm_bw(s->gmlpraw + (size_t)t * E, ly->ffn_post_norm1_w, s->dbr + (size_t)t * E, dm, E, m->rms_eps);
+    }
+    bool ok = lora_site_bw0(m, l, LW_DOWN, ly->w_down, s->hact, s->gdmlp, s->dhact, nff, E, T);
+    for (int t = 0; ok && t < T; t++) {
+        const float *gt = s->g + (size_t)t * nff, *ut = s->u + (size_t)t * nff, *dht = s->dhact + (size_t)t * nff;
+        float *dgt = s->dgu + (size_t)t * nff;
+        for (int i = 0; i < nff; i++) dgt[i] = dht[i] * ut[i] * act_d(ACT_GELU, gt[i]);
+    }
+    ok = ok && lora_site_bw0(m, l, LW_GATE, ly->w_gate, s->xn2, s->dgu, s->dxn2, E, nff, T);
+    for (int t = 0; ok && t < T; t++) {
+        const float *gt = s->g + (size_t)t * nff, *dht = s->dhact + (size_t)t * nff;
+        float *dgt = s->dgu + (size_t)t * nff;
+        for (int i = 0; i < nff; i++) dgt[i] = dht[i] * act_f(ACT_GELU, gt[i]);
+    }
+    ok = ok && lora_site_bw(m, l, LW_UP, ly->w_up, s->xn2, s->dgu, s->dxn2, E, nff, T);
+    float *dgu2 = s->gtmp, *dmr = dgu2 + 2 * nfe, *dd = dmr + E, *dlogit = dd + E;
+    float *da = s->mdh;
+    for (int t = 0; ok && t < T; t++) {
+        const int *sl = s->msel + (size_t)t * used;
+        const float *sw = s->mselw + (size_t)t * used;
+        memset(dmr, 0, sizeof(float) * (size_t)E);
+        rmsnorm_bw(s->gmoeraw + (size_t)t * E, ly->ffn_post_norm2_w, s->dbr + (size_t)t * E, dmr, E, m->rms_eps);
+        float *dxe = s->gdxe + (size_t)t * E;
+        float sk[MOE_USED_MAX];
+        for (int k = 0; ok && k < used; k++) {
+            const int e = sl[k];
+            const float ds = ly->down_exps_scale ? ly->down_exps_scale[e] : 1.0f, sc = sw[k] * ds;
+            const float *de = s->gde + ((size_t)t * used + k) * E;
+            float acc = 0.0f;
+            for (int i = 0; i < E; i++) acc = fmaf(dmr[i], de[i], acc);
+            sk[k] = ds * acc;
+            for (int i = 0; i < E; i++) dd[i] = sc * dmr[i];
+            gguf_tensor dv = moe_expert_weight(ly, 2, e, E, nfe);
+            memset(da, 0, sizeof(float) * (size_t)nfe);
+            ok = matvec_t(m, &dv, dd, da, nfe, E, 1);
+            const float *gk = s->mg + ((size_t)t * used + k) * nfe, *uk = s->mu + ((size_t)t * used + k) * nfe;
+            for (int j = 0; j < nfe; j++) {
+                dgu2[j] = da[j] * uk[j] * act_d(ACT_GELU, gk[j]);
+                dgu2[nfe + j] = da[j] * act_f(ACT_GELU, gk[j]);
+            }
+            gguf_tensor guv = gemma_gate_up_weight(ly, e, E, nfe);
+            ok = ok && matvec_t(m, &guv, dgu2, dxe, E, 2 * nfe, 1);
+        }
+        if (!ok) return false;   // sk past a failed expert was never written
+        float sbar = 0.0f;
+        for (int k = 0; k < used; k++) sbar += sw[k] * sk[k];
+        memset(dlogit, 0, sizeof(float) * (size_t)ne);
+        for (int k = 0; k < used; k++) dlogit[sl[k]] = sw[k] * (sk[k] - sbar);
+        ok = matvec_t(m, ly->ffn_gate_inp, dlogit, s->gdrin + (size_t)t * E, E, ne, 1);
+    }
+    return ok;
+}
+
 // Phase R: the layer's forward internals recomputed from the tape, attention
 // through the production worker.
 static void attn_dev_why_once(int slot, const char *why);   // below, beside attn_rows
@@ -15894,6 +16043,21 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
     // values are the per-position recompute's byte for byte. The adapter
     // deltas, norms, rope and attention stay per position, in the forward's
     // order within each position.
+    bool ex = t_mv_exact;
+    if (ly->skip_mixer) {
+        // a removed attention (--remove-sublayer): forward_layer omits the branch, so the residual reaches the
+        // FFN's norm untouched
+        for (int t = 0; ok && t < T; t++) {
+            const float *xt = tape_x + (size_t)t * E;
+            float *xat = xa + (size_t)t * E;
+            memcpy(xat, xt, sizeof(float) * (size_t)E);
+            if (m->post_norm_only)
+                memcpy(xn2 + (size_t)t * E, xat, sizeof(float) * (size_t)E);
+            else
+                xnorm(m, xn2 + (size_t)t * E, xat, ly->ffn_norm_w, ly->ffn_norm_b, E, m->rms_eps);
+        }
+        goto ffn_recompute;
+    }
     float *ob = ok ? malloc(sizeof(float) * (size_t)T * E) : NULL;
     if (!ob) ok = false;
     for (int t = 0; ok && t < T; t++) {
@@ -15904,7 +16068,6 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
             xnorm(m, xn1 + (size_t)t * E, tape_x + (size_t)t * E, ly->attn_norm_w,
                   ly->attn_norm_b, E, m->rms_eps);
     }
-    bool ex = t_mv_exact;
     t_mv_exact = true;
     if (ok && s->mla) {
         lbw_mla_project(m, l, T, s);
@@ -16075,10 +16238,20 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
                   m->rms_eps);
     }
     free(ob);
-    if (ok && moe) lbw_moe_recompute(m, T, s);
+ffn_recompute:
+    if (ly->skip_ffn) {
+        // a removed FFN: nothing to recompute (lbw_ffn_and_output passes the residual's gradient through)
+        if (lprof) lbw_tick(m, LBW_R, &lt, &s->dt);
+        *okp = ok;
+        s->lt = lt;
+        return;
+    }
+    // gemma-4's dual-branch FFN recomputes its dense branch here as a dense layer, the routed one after it
+    const bool gem = moe && ly->moe_gemma, dense = !moe || gem;
+    if (ok && moe && !gem) lbw_moe_recompute(m, T, s);
     // a gate-less FFN (Apertus) is up -> xIELU -> down, as serving's
     // layer_dense_ffn takes it; any other gate-less activation is not covered
-    if (ok && !moe && !ly->w_gate && m->ffn_act != ACT_XIELU) ok = false;
+    if (ok && dense && !ly->w_gate && m->ffn_act != ACT_XIELU) ok = false;
     if (ok && !moe && ly->w_gate && m->train_dev_ffn) {
         // R8.24.1 B: gate, up, their adapters and act(g)*u on the device, kept
         // there for the sites (g, u and hact are not filled on the host)
@@ -16086,7 +16259,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
         if (!ok)
             fprintf(stderr, "error: --train-gpu: layer %d's FFN failed on the device\n", l);
     } else
-    if (ok && !moe && ly->w_gate && t_mv_dev == m) {
+    if (ok && dense && ly->w_gate && t_mv_dev == m) {
         // R8.24.1: gate and up of xn2 in one round trip under --train-gpu
         mv_part gu[2] = { { g, nff, ly->w_gate, nff, NULL },
                           { u, nff, ly->w_up,   nff, NULL } };
@@ -16096,7 +16269,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
         lora_site_fw(m, l, LW_GATE, g, xn2, E, nff, T);
         lora_site_fw(m, l, LW_UP, u, xn2, E, nff, T);
     } else
-    if (ok && !moe) {
+    if (ok && dense) {
         t_mv_exact = true;
         if (ly->w_gate) matvec_b(m->tp, g, nff, ly->w_gate, xn2, E, E, nff, NULL, T);
         matvec_b(m->tp, u, nff, ly->w_up, xn2, E, E, nff, NULL, T);
@@ -16108,10 +16281,10 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
     if (lprof) lbw_tick(m, LBW_R, &lt, &s->dt);
     if (ok && !moe && ly->w_gate && m->train_dev_ffn) {
         // R8.24.1 B: act(g)*u is on the device (gpu_train_ffn_recompute)
-    } else if (ok && !moe && ly->w_gate && m->train_dev)
+    } else if (ok && dense && ly->w_gate && m->train_dev)
         lffn_pool(m, LFFN_HACT, T, nff, g, u, NULL, hact);
     else
-    for (int t = 0; ok && !moe && t < T; t++) {
+    for (int t = 0; ok && dense && t < T; t++) {
         const float *gt = g + (size_t)t * nff, *ut = u + (size_t)t * nff;
         float *ht = hact + (size_t)t * nff;
         // gated_act and xielu themselves (not a re-transcription here), so
@@ -16124,6 +16297,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
             for (int i = 0; i < nff; i++) ht[i] = gated_act(m->ffn_act, gt[i], ut[i]);
         }
     }
+    if (ok && gem) lbw_gemma_recompute(m, l, T, s);
     *okp = ok;
     s->lt = lt;
 }
@@ -16397,6 +16571,12 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
         // changes FP32 rounding in the legacy fast-math training path.
         goto mixer_output;
     }
+    if (ly->skip_ffn) {
+        // a removed FFN (--remove-sublayer): the residual carries the whole gradient past the omitted branch
+        for (int t = 0; ok && t < T; t++)
+            memcpy(dxa + (size_t)t * E, dx + (size_t)t * E, sizeof(float) * (size_t)E);
+        goto mixer_output;
+    }
     // ---- phase B1: FFN backward site-major across the window, then the
     // attention-internal backward per position. Positions are independent
     // through every step here except the dK/dV accumulation, which keeps
@@ -16405,7 +16585,7 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
     // the reorganization is a scheduling change, not a numeric one.
     // the FFN branch's output gradient: the residual scale, then the
     // sandwich norm's adjoint against the recomputed pre-norm output
-    if (ok && ly->post_ffn_norm_w) {
+    if (ok && ly->post_ffn_norm_w && !ly->moe_gemma) {   // (the dual-branch FFN's is lbw_gemma_recompute's)
         // the pre-norm FFN output for the window, one exact-columns product
         bool ex = t_mv_exact;
         t_mv_exact = true;
@@ -16425,7 +16605,9 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
             for (int i = 0; i < E; i++) dbt[i] = rs * dxt[i];
         }
     }
-    if (moe) {
+    if (moe && ly->moe_gemma) {
+        ok = ok && lbw_gemma_bw(m, l, T, s);
+    } else if (moe) {
         // the routed experts, then the always-on shared expert beside them (frozen; its input gradient only),
         // recomputed a row at a time in shexp_add's order
         const int nfs = m->n_ff_shexp;
@@ -16505,12 +16687,17 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
         } else
             rmsnorm_bw(xa + (size_t)t * E, ly->ffn_norm_w, dxn2 + (size_t)t * E,
                        dxat, E, m->rms_eps);
+        if (moe && ly->moe_gemma) {
+            // the routed branch's input (pre_norm2) and the router's (its weightless norm, scaled per channel)
+            rmsnorm_bw(xa + (size_t)t * E, ly->ffn_pre_norm2_w, s->gdxe + (size_t)t * E, dxat, E, m->rms_eps);
+            rmsnorm_bw(xa + (size_t)t * E, s->gc, s->gdrin + (size_t)t * E, dxat, E, m->rms_eps);
+        }
     }
 mixer_output:
     // attention output projection, whole window at once, fed by the branch
     // gradient (residual scale, then the sandwich norm's adjoint); a
-    // DeltaNet layer's mixer output is lbw_deltanet_bw's
-    if (ly->recurrent) {
+    // DeltaNet layer's mixer output is lbw_deltanet_bw's, and a removed attention has none
+    if (ly->recurrent || ly->skip_mixer) {
         if (lprof) lbw_tick(m, LBW_SITES, &lt, &s->dt);
         *okp = ok;
         s->lt = lt;
@@ -16765,6 +16952,7 @@ NUM_STAGE void lbw_input_grad(model_t *m, int l, int T, float *dx, lbw_state *s,
     for (int t = 0; ok && t < T; t++) {
         float *out = dx + (size_t)t * E;
         memcpy(out, dxa + (size_t)t * E, sizeof(float) * (size_t)E);
+        if (ly->skip_mixer) continue;   // a removed attention: the residual alone reaches the layer input
         if (m->post_norm_only) {   // olmo2: no attention pre-norm, so its input's gradient adds straight through
             const float *dn = dxn1 + (size_t)t * E;
             for (int i = 0; i < E; i++) out[i] += dn[i];
@@ -16781,6 +16969,7 @@ NUM_STAGE void lbw_input_grad(model_t *m, int l, int T, float *dx, lbw_state *s,
 static void lbw_state_free(lbw_state *s) {
     free(s->hc_mid);
     free(s->mla_buf);
+    free(s->gbuf);
     // R8.24.1: the pinned planes belong to the training context
     if (s->ffn_pinned) s->g = s->u = s->dhact = s->dgu = NULL;
     float *qpre = s->qpre;
@@ -17367,9 +17556,10 @@ NUM_STAGE bool lora_layer_bw_impl(model_t *m, int l, const int32_t *toks, int T,
     lbw_ple_branch(m, l, T, dx, &s, &ok);
     lbw_ffn_and_output(m, l, T, dx, &s, &ok, wide);
     double p0 = s.lprof ? plat_now() : 0;
-    lbw_attention(m, l, T, dx, &s, &ok);
+    // a removed attention (--remove-sublayer) has no attention or projections to take back
+    if (!m->layers[l].skip_mixer) lbw_attention(m, l, T, dx, &s, &ok);
     if (s.lprof) lbw_sub[3] += plat_now() - p0;
-    lbw_projections(m, l, T, dx, &s, &ok);
+    if (!m->layers[l].skip_mixer) lbw_projections(m, l, T, dx, &s, &ok);
     if (wide) ok = ok && lbw_hc_finish(m, T, dx, &s);
     else lbw_input_grad(m, l, T, dx, &s, &ok);
     lbw_state_free(&s);

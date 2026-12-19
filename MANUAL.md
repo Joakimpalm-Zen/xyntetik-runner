@@ -449,6 +449,9 @@ top-k, with or without renormalization): there the adapter goes on the
 attention projections and the backward runs through the frozen experts and
 the router's softmax weights, held per coordinate to 0.5% by a strict
 finite-difference gate (a backward without the router term fails it).
+Gemma 4 MoE trains adapters on attention and the dense feed-forward
+branch. Gradients flow through both branches, including the selected
+experts and their routing weights. The routed experts stay frozen.
 The backward also supports Flint's sigmoid router, attention sinks
 and selection bias, and the gated shared experts in Flint and DeepSeek-V2-Lite.
 Weights in the router and experts stay frozen. Unsupported cases include
@@ -1286,7 +1289,8 @@ embeddings, fused-QKV exports and NextN heads are declined by name), one
 head width across the file (a non-zero entry that differs from the rest is
 heterogeneous geometry, not a removal). An adapter can target the
 projections that remain. Runner names any missing projection when loading
-an incompatible adapter. Training still refuses removed files.
+an incompatible adapter. LoRA training skips removed branches and
+creates adapter weights only for projections that remain.
 `docs/sublayer-removal.md` has the design and the gates.
 
 ### Published artifacts

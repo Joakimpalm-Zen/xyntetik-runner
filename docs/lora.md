@@ -1018,6 +1018,18 @@ goes on up and down, the activation's parameters stay frozen), and
 Gemma 4 in full (the weightless V norm, the V-less full-attention layers, the
 E-series shared KV and per-layer embeddings).
 
+On Gemma 4 MoE, LoRA adapts attention and the dense feed-forward
+branch. Gradients pass through the selected experts and their routing
+weights. The router and routed experts stay frozen. With `--train-gpu`,
+Metal counts each selected expert's slice against the weight budget.
+The [gradient tests](../tests/test_gemma4_autograd.py) compare the
+adapter gradients to PyTorch on models with uniform and varying head
+widths, tied key and value projections, and a top-two router.
+
+On files made with `--remove-sublayer`, both training passes skip the
+removed branches. The adapter contains only surviving projections.
+An adapter targeting a removed projection fails to load by name.
+
 On qwen35 (Qwen3.5/3.6) and Clef the backward runs through the Gated DeltaNet
 layers: backpropagation through time over each head's state, the causal
 convolution, the L2-normed queries and keys, the decay and update gates and
@@ -1066,8 +1078,8 @@ The trainer refuses adapters on the experts themselves and architectures
 with group-limited routing, router or expert biases other than the
 selection bias, or gate-less shared experts. It also
 refuses Mamba-2 hybrids (Granite 4.0 H, Nemotron-H), Qwen3.5-family DeltaNet
-MoE, Gemma's dual-branch MoE, gpt-oss's clamped SwiGLU FFN, removed
-sublayers, LayerNorm (StableLM), and the derived-K and ring KV caches.
+MoE, gpt-oss's clamped SwiGLU FFN, LayerNorm (StableLM), and the derived-K
+and ring KV caches.
 `--info adapter` gives the reason for the model you have.
 Every covered shape is pinned by a finite-difference gate in `make test` on a
 fixture that carries it.

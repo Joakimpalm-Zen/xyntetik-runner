@@ -751,6 +751,8 @@ write_gguf(f"{OUT}.gptoss-yarn.gguf", gptoss,
 # exercises the gemma-only FFN shape: dense GELU branch plus routed GELU experts
 # with fused gate_up_exps, router-input scale, down-expert scale, pre/post
 # branch norms, post-attention/post-FFN norms, embedding scale and logit softcap.
+# Exercise top-2 selection over a strict subset for the gradient tests.
+_ge = 4 if os.environ.get("MOE_TEST_GEMMA4_FOUR") else 2
 gemma4 = [
     ("token_embd.weight", [E, len(VOCAB)], pack(flist(E * len(VOCAB)))),
     ("output_norm.weight", [E], ones(E)),
@@ -770,21 +772,24 @@ for _i in range(LAYERS):
         (f"blk.{_i}.ffn_gate.weight", [E, FF], pack([v * 2 for v in flist(E * FF)])),
         (f"blk.{_i}.ffn_up.weight", [E, FF], pack([v * 2 for v in flist(E * FF)])),
         (f"blk.{_i}.ffn_down.weight", [FF, E], pack([v * 2 for v in flist(FF * E)])),
-        (f"blk.{_i}.ffn_gate_inp.weight", [E, 2], pack(flist(E * 2))),
+        (f"blk.{_i}.ffn_gate_inp.weight", [E, _ge], pack(flist(E * _ge))),
         (f"blk.{_i}.ffn_gate_inp.scale", [E],
          pack([0.9 + 0.01 * ((j + _i) % 5) for j in range(E)])),
-        (f"blk.{_i}.ffn_gate_up_exps.weight", [E, 2 * FF, 2],
-         pack([v * 2 for v in flist(E * 2 * FF * 2)])),
-        (f"blk.{_i}.ffn_down_exps.weight", [FF, E, 2],
-         pack([v * 2 for v in flist(FF * E * 2)])),
-        (f"blk.{_i}.ffn_down_exps.scale", [2], pack([0.85, 1.15])),
+        (f"blk.{_i}.ffn_gate_up_exps.weight", [E, 2 * FF, _ge],
+         pack([v * 2 for v in flist(E * 2 * FF * _ge)])),
+        (f"blk.{_i}.ffn_down_exps.weight", [FF, E, _ge],
+         pack([v * 2 for v in flist(FF * E * _ge)])),
+        (f"blk.{_i}.ffn_down_exps.scale", [_ge], pack([0.85, 1.15, 1.3, 0.6][:_ge])),
         (f"blk.{_i}.post_ffw_norm_1.weight", [E], ones(E)),
         (f"blk.{_i}.pre_ffw_norm_2.weight", [E], ones(E)),
         (f"blk.{_i}.post_ffw_norm_2.weight", [E], ones(E)),
         (f"blk.{_i}.layer_output_scale.weight", [1], pack([0.92 + 0.03 * _i])),
     ]
+if _ge == 4:
+    # The outer FFN norm is optional. Exercise both cases in one model.
+    gemma4 = [t for t in gemma4 if t[0] != "blk.1.post_ffw_norm.weight"]
 write_gguf(f"{OUT}.gemma4-moe.gguf", gemma4,
-      base_meta("gemma4", [ku("gemma4.expert_count", 2),
+      base_meta("gemma4", [ku("gemma4.expert_count", _ge),
                            ku("gemma4.expert_used_count", 2),
                            ku("gemma4.expert_feed_forward_length", FF),
                            ku("gemma4.attention.key_length", E // HEADS),
