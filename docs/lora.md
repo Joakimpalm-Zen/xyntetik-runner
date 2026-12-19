@@ -276,6 +276,11 @@ the backend that served the adapter. Both temporary adapters are removed.
 This check measures agreement on the sample. It cannot establish training
 quality on other data.
 
+If `--info adapter` reports that training is unsupported, add
+`--expect-refusal` to check that both requests fail with the advertised
+reason and leave no adapter or training record behind. A successful
+check of that restriction reports `"status": "refused"`.
+
 #### CUDA
 
 On NVIDIA GPUs, `--train-gpu` runs every weight product of a step on the device. It runs the

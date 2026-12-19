@@ -37,3 +37,24 @@ def test_apertus_updates_and_reloads_an_adapter(runner_bin, tmp_path):
     assert report["tensors_on_device"] > 0 and report["tensors_on_cpu"] == 0
     assert report["adapter_effect"] > 0
     assert not list(tmp_path.glob("*.train.json"))
+    wrong = subprocess.run([sys.executable, SCRIPT, "--model", model, "--runner", runner_bin,
+                            "--expect-refusal"], capture_output=True, timeout=180, cwd=tmp_path)
+    assert wrong.returncode and b"expected a training refusal" in wrong.stderr and not wrong.stdout
+
+
+def test_deepseek_refusal_is_distinct_from_a_training_pass(runner_bin, tmp_path):
+    caps = json.loads(subprocess.check_output([runner_bin, "--info", "caps"]))
+    if (caps.get("gpu") or {}).get("backend") != "metal":
+        pytest.skip("the Metal training smoke needs an Apple GPU")
+    model = tmp_path / "ds2.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts" / "make-test-model.py",
+                    "--arch", "deepseek2", model], check=True)
+    p = subprocess.run([sys.executable, SCRIPT, "--model", model, "--runner", runner_bin,
+                        "--expect-refusal"], capture_output=True, timeout=180, cwd=tmp_path)
+    assert p.returncode == 0, p.stderr.decode(errors="replace")
+    report = json.loads(p.stdout)
+    assert report["status"] == "refused"
+    assert report["reason"] == "multi-head latent attention (deepseek2)"
+    assert report["refused_requests"] == ["cpu", "metal"]
+    assert "tensors_on_device" not in report and "adapter_sha256" not in report
+    assert not list(tmp_path.glob("*.train.json"))

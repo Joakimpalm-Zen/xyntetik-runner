@@ -3,8 +3,9 @@
 
   python3 scripts/metal-train-smoke.py --model FILE --row ROW_ID
 
-For a standalone base GGUF. Omit --row on generated fixtures. The report
-names which training products ran on device and where the adapter served.
+For a standalone base GGUF. Omit --row on generated fixtures. With
+--expect-refusal, check both requests against the advertised reason.
+A training report names which products ran on device and where the adapter served.
 A pass with mixed placement means that both directions used Metal at every
 step but some weights stayed on CPU. The decision head, optimizer and
 other host work do not count as weight products. CPU agreement is a
@@ -89,10 +90,15 @@ def gap(a, b):
     return max(abs(x - y) for x, y in zip(a, b))
 
 
-def verify(args, base_sha, tmp):
+def write_data(tmp):
     data = tmp / "data.jsonl"
     data.write_text(json.dumps({"prompt_tokens": IDS[:3], "completion_tokens": IDS[3:]}) + "\n",
                     encoding="utf-8")
+    return data
+
+
+def verify(args, base_sha, tmp):
+    data = write_data(tmp)
     ids = tmp / "ids.json"
     ids.write_text(json.dumps(IDS), encoding="utf-8")
     runner, model = args.runner, args.model
@@ -124,14 +130,50 @@ def verify(args, base_sha, tmp):
                 adapter_backend=mb, adapter_effect=gap(m, base), adapter_score_delta=gap(c, m))
 
 
+def verify_refusal(args, sha, tmp, row):
+    caps = json.loads(run([args.runner, "--info", "caps"])[0])
+    require((caps.get("gpu") or {}).get("backend") == "metal", "expected a usable Metal device")
+    info = json.loads(run([args.runner, "--info", "adapter", "-m", args.model])[0])
+    training = info["training"]
+    reason = training["reason"]
+    require(training["supported"] is False and reason, "expected a training refusal")
+    if row and row.get("lora"):
+        recorded = row["lora"]["training"]
+        require(recorded["supported"] is False and recorded["reason"] == reason,
+                "refusal differs from the roster")
+    data = write_data(tmp)
+    requests = []
+    for arm in ("cpu", "metal"):
+        out = tmp / arm
+        out.mkdir()
+        cmd = [args.runner, "train", data, "-m", args.model, "--steps", "1",
+               "--ctx", "16", "--out", out / "adapter.gguf"]
+        if arm == "metal":
+            cmd.append("--train-gpu")
+        env = os.environ.copy()
+        env.pop("RUNNER_TRAIN_GPU", None)
+        p = subprocess.run(cmd, capture_output=True, env=env, timeout=3600)
+        err = p.stderr.decode("utf-8", "replace")
+        require(p.returncode > 0 and not p.stdout and not any(out.iterdir())
+                and any(line.startswith("error:") and reason in line for line in err.splitlines()),
+                f"{arm}: expected refusal without an adapter: {reason}")
+        requests.append(arm)
+    return dict(row=args.row, status="refused", runner=caps["version"],
+                binary_sha256=sha256_file(args.runner), model_sha256=sha,
+                refused_requests=requests, reason=reason)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--row", help="check the file against docs/model-tiers.json")
     parser.add_argument("--runner", type=Path, default=ROOT / ("runner.exe" if os.name == "nt" else "runner"))
+    parser.add_argument("--expect-refusal", action="store_true",
+                        help="verify that CPU and Metal requests both refuse this architecture")
     args = parser.parse_args()
     args.runner = args.runner.resolve()
     sha = sha256_file(args.model)
+    row = None
     if args.row:
         rows = json.loads((ROOT / "docs/model-tiers.json").read_bytes())["rows"]
         row = next((r for r in rows if r["id"] == args.row), None)
@@ -139,9 +181,12 @@ def main():
                 "expected one standalone base model row")
         require(sha == row["files"][0]["sha256"], "model sha256 differs from the roster")
     with tempfile.TemporaryDirectory() as tmp:
-        report = verify(args, sha, Path(tmp))
+        if args.expect_refusal:
+            report = verify_refusal(args, sha, Path(tmp), row)
+        else:
+            report = verify(args, sha, Path(tmp))
     print(json.dumps(report, indent=2, allow_nan=False))
-    return int(report["status"] != "pass")
+    return int(report["status"] != ("refused" if args.expect_refusal else "pass"))
 
 
 if __name__ == "__main__":
