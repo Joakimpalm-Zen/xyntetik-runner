@@ -1,0 +1,26 @@
+{
+  "default": "keep",
+  "rules": [
+    {"match": "blk.0.attn_qkv", "type": "q8_0"},
+    {"match": "attn_qkv", "type": "q4_k"},
+    {"match": "blk.1.attn_gate", "type": "q6_k"},
+    {"match": "blk.2.attn_gate", "type": "q8_0"},
+    {"match": "attn_gate", "type": "q4_k"},
+    {"match": "blk.1.ssm_out", "type": "q6_k"},
+    {"match": "ssm_out", "type": "q8_0"},
+    {"match": "ssm_", "type": "keep"},
+    {"match": "blk.0.ffn_down", "type": "q6_k"},
+    {"match": "blk.3.ffn_down", "type": "q8_0"},
+    {"match": "ffn_down", "type": "q4_k"},
+    {"match": "blk.1.ffn_gate", "type": "q6_k"},
+    {"match": "ffn_gate", "type": "q4_k"},
+    {"match": "blk.2.ffn_up", "type": "q6_k"},
+    {"match": "blk.3.ffn_up", "type": "q8_0"},
+    {"match": "ffn_up", "type": "q4_k"},
+    {"match": "attn_q.weight", "type": "q4_k"},
+    {"match": "attn_k.weight", "type": "q8_0"},
+    {"match": "attn_v.weight", "type": "q8_0"},
+    {"match": "attn_output", "type": "q8_0"},
+    {"match": "token_embd", "type": "q4_k"}
+  ]
+}

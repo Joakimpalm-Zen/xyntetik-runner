@@ -41,6 +41,18 @@ VOCAB = ["<unk>", "<s>", "</s>"] + [f"<0x{i:02X}>" for i in range(256)]
 TTYPE = [2, 3, 3] + [6] * 256
 
 
+# ORNITH_TEST_ROPE=N: rotate only the first N dims of each attention head (rope.dimension_count N), with MRoPE
+# sections in the published proportion (Qwen3.5-9B and MiMo-V2.6-Distill: 64 of a 256-wide head, [11, 11, 10, 0]);
+# unset, the whole head rotates with sections [2, 2, 0, 0], as before
+ROPE = int(os.environ["ORNITH_TEST_ROPE"]) if os.environ.get("ORNITH_TEST_ROPE") else None
+if ROPE is not None:
+    if ROPE < 2 or ROPE % 2 or ROPE > E // HEADS:
+        sys.exit(f"ORNITH_TEST_ROPE={ROPE}: an even count up to the head width {E // HEADS}")
+    _half = ROPE // 2
+    _s0 = round(_half * 11 / 32)
+    SECTIONS = [_s0, _s0, _half - 2 * _s0, 0]
+else:
+    SECTIONS = [2, 2, 0, 0]
 seed = int(os.environ.get("ORNITH_TEST_SEED", "0x35"), 0)
 def rnd():
     global seed
@@ -107,9 +119,9 @@ kvs = [
     ku(f"{ARCH}.context_length", 256), ku(f"{ARCH}.embedding_length", E),
     ku(f"{ARCH}.feed_forward_length", FF), ku(f"{ARCH}.attention.head_count", HEADS),
     ku(f"{ARCH}.attention.head_count_kv", KV), ku(f"{ARCH}.attention.key_length", E // HEADS),
-    ku(f"{ARCH}.rope.dimension_count", E // HEADS), kf(f"{ARCH}.attention.layer_norm_rms_epsilon", 1e-5),
+    ku(f"{ARCH}.rope.dimension_count", ROPE or E // HEADS), kf(f"{ARCH}.attention.layer_norm_rms_epsilon", 1e-5),
     kf(f"{ARCH}.rope.freq_base", 10000.), ku(f"{ARCH}.full_attention_interval", 4),
-    kau(f"{ARCH}.rope.dimension_sections", [2, 2, 0, 0]),
+    kau(f"{ARCH}.rope.dimension_sections", SECTIONS),
     ku(f"{ARCH}.ssm.conv_kernel", CONV), ku(f"{ARCH}.ssm.inner_size", E),
     ku(f"{ARCH}.ssm.state_size", STATE), ku(f"{ARCH}.ssm.time_step_rank", VHEADS),
     ku(f"{ARCH}.ssm.group_count", GROUPS), ks("tokenizer.ggml.model", "llama"),

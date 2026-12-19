@@ -93,7 +93,7 @@ def f16_st(x):
     return x + (x.to(torch.float16).to(torch.float64) - x).detach()
 
 
-def reference(base, adapter):
+def reference(base, adapter, *, kvf32=False):
     meta, W = read_gguf(base)
     ameta, A = read_gguf(adapter)
     arch = meta["general.architecture"]
@@ -188,7 +188,8 @@ def reference(base, adapter):
             qh = rms(qh, W[f"blk.{l}.attn_q_norm.weight"], eps)
             kk = rms(kk, W[f"blk.{l}.attn_k_norm.weight"], eps)
             qh, kk = rope(qh), rope(kk)
-            kk, vv = f16_st(kk), f16_st(vv)
+            if not kvf32:
+                kk, vv = f16_st(kk), f16_st(vv)
             mul = H // KV
             heads = []
             mask = torch.triu(torch.ones(T, T, dtype=torch.bool), 1)
@@ -236,17 +237,25 @@ def runner_grads(base, adapter, tmp, *modes):
     return loss, out
 
 
-@pytest.mark.parametrize("gen", ["make-test-ornith.py", "make-test-clef.py"])
+@pytest.mark.parametrize("gen", ["make-test-ornith.py", "make-test-clef.py", "mimo"])
 def test_qwen35_backward_matches_autograd(tmp_path, gen):
     base = tmp_path / "base.gguf"
-    subprocess.run([sys.executable, ROOT / "scripts" / gen, str(base)], check=True,
-                   cwd=ROOT, stdout=subprocess.DEVNULL)
+    env = os.environ.copy()
+    script = gen
+    if gen == "mimo":
+        script = "make-test-ornith.py"
+        env.update(ORNITH_TEST_STATE="64", ORNITH_TEST_FF="256", ORNITH_TEST_ROPE="16")
+    subprocess.run([sys.executable, ROOT / "scripts" / script, str(base)], check=True,
+                   cwd=ROOT, stdout=subprocess.DEVNULL, env=env)
     subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", str(base),
                     str(tmp_path / "fx")], check=True, cwd=ROOT, stdout=subprocess.DEVNULL,
                    env=dict(os.environ, LORA_TARGETS="qwen35"))
     adapter = tmp_path / "fx.full.gguf"
-    rloss, rg = runner_grads(base, adapter, tmp_path)
-    tloss, tg = reference(base, adapter)
+    # MiMo uses the same float32 cache as its finite difference test.
+    # Rounding the perturbed keys to half changes the numerical derivative.
+    modes = ("strict,kvf32,slots",) if gen == "mimo" else ()
+    rloss, rg = runner_grads(base, adapter, tmp_path, *modes)
+    tloss, tg = reference(base, adapter, kvf32=gen == "mimo")
     assert abs(rloss - tloss) <= 1e-4 * abs(tloss), (rloss, tloss)
     assert set(rg) == set(tg), sorted(set(rg) ^ set(tg))
     worst = 0.0
