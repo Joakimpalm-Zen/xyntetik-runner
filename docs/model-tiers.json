@@ -9809,7 +9809,7 @@
         "fp32_reference": "measured",
         "anchor": "This file: load, publisher tokenizer agreement (0 of 721 corpus strings differ from tokenizer.json at 1f09ddcc, read with the qwen2 split the publisher's tokenizer uses), template conformance 23 of 23 in text and tokens against the publisher's chat_template.jinja (the GGUF carries it byte for byte), and a chat answer at temperature 0 on the Metal laptop's CPU. Both bartowski files against XiaomiMiMo's BF16 checkpoint computed in float32 on the lab CPU lane (transformers 5.16.1, gold-logits.py at fcd461ef, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, the Runner sides from CPU score files at f5b25f0a): Q4_K_M 0.0717 mean KLD / 91.7% top-1 / 98.2% margin-qualified, FAIL on the mean; Q8_0 0.0075 / 99.0% / 100%. Quant bar against the Q8_0 from the same score files: 0.064 mean KLD (median 0.022), 92.0% top-1, 97.7% margin-qualified, FAIL on the mean. No cross-engine number. Record: docs/compat-reports/mimo-v2.6-distill-qwen-9b-2026-10-29/README.md.",
         "context": 4096,
-        "limitations": "No Metal cell: a qwen35 model runs on Metal only when it fits on the device whole, and this 5.84 GB file does not on an 8 GB Mac, so a Metal build runs it on the CPU there. 5.84 GB of weights page from disk on an 8 GB machine (the CPU smoke took 13 minutes there). No vision: the mmproj file is not loaded. A required or named tool choice takes the generic JSON envelope on this family.",
+        "limitations": "The 5.84 GB file needs room for all 32 layers on Metal. A machine with insufficient device memory uses CPU. No vision: the mmproj file is not loaded. A required or named tool choice takes the generic JSON envelope on this family. All 32 layers ran on Metal. In the device identity check, the mean absolute logit difference was 4.36e-06 of the logit range (limit 0.001). Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions on `tests/fixtures/gold-corpus-2k.txt` (batched mean top-20 KLD 5.73e-05). At the archived reference positions, Metal matched the top token by decoded spelling at 275/300 positions against the publisher's float32 reference and 300/300 against the archived CPU run. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 249 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "docs/compat-reports/1.7.1-2026-10-29-macos-arm64-mimo-v2.6-distill-qwen-9b-q4_k_m.json",
           "docs/compat-reports/mimo-v2.6-distill-qwen-9b-2026-10-29/README.md",
@@ -9872,7 +9872,35 @@
             "dirty": false
           }
         },
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "5d1e106a1e2840c82678e445076efb0c977742bb",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "eea4d971ebfaa42d3826837743677b60c0979634e9d50a516c884abc604c3291",
+          "ran": "runner -m MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/mimo-v2.6-distill-qwen-9b-q4_k_m.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "1ba05bc8e7df507154e074d476c0a0c58b6ab2bd0bd27f1a05689277509a0517",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "5d1e106a1e2840c82678e445076efb0c977742bb",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "lora": {
         "training": {
@@ -9883,8 +9911,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.22.0",
-        "date": "2026-11-26"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
       },
       "transitions": [
         {
@@ -9899,7 +9927,12 @@
           "reason": "Admitted 2026-10-29 at Tier 2 with the admitting CPU cell from the Metal laptop and a float32 reference measurement (policy 2026-10-27). Maintained on report.",
           "last_validated_release": null
         }
-      ]
+      ],
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "lfm2.5-350m-q8_0",
