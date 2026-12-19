@@ -510,13 +510,13 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Mistral</b>, 1 model: CPU ✅ · CUDA ✅ · Metal 🟨 1 of 2 · Train ✅</summary>
+<summary><b>Mistral</b>, 1 model: CPU ✅ · CUDA ✅ · Metal ✅ · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Mistral-7B-Instruct-v0.3 (Mistral AI)</b></td></tr>
 <tr><td><a href="#mistral-7b-instruct-v0.3-q4_k_m"><code>Mistral-7B-Instruct-v0.3-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.18.0<br>2026-11-13</td><td nowrap>✅ 1.18.0<br>2026-11-13</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/mistral-7b-instruct-v0.3-q4_k_m.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
-<tr><td><a href="#mistral-7b-instruct-v0.3-q8_0"><code>Mistral-7B-Instruct-v0.3-Q8_0.gguf</code></a></td><td nowrap>✅ 1.18.0<br>2026-11-13</td><td nowrap>✅ 1.18.0<br>2026-11-13</td><td></td><td nowrap>✅ 1.18.0<br>2026-11-13</td></tr>
+<tr><td><a href="#mistral-7b-instruct-v0.3-q8_0"><code>Mistral-7B-Instruct-v0.3-Q8_0.gguf</code></a></td><td nowrap>✅ 1.18.0<br>2026-11-13</td><td nowrap>✅ 1.18.0<br>2026-11-13</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/mistral-7b-instruct-v0.3-q8_0.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 </tbody>
 </table>
 </details>
@@ -2118,15 +2118,15 @@ bartowski's Q8_0 of Mistral AI's Mistral-7B-Instruct-v0.3, the fidelity file of 
 - **Features claimed:** text. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** Both of bartowski's files (revision 61fd4167, with bartowski's importance matrix) against Mistral AI's BF16 checkpoint at c170c708 computed in float32 on the CPU (transformers 5.16.1, the native MistralForCausalLM on the HF-format shards (no remote code), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows at stride 15 over gold-corpus-2k from 8 (272 positions) and from 15 (271: with the BOS the 4,096-token file ends one short), token-id keyed with 0 mismatches, Runner CPU score files of 4,096 tokens at -c 4096 from the batched prefill route): Q8_0 pooled 0.0011 ± 0.0002 mean KLD (SE, 543 positions; bootstrap 95% 0.0009 to 0.0014; windows 0.0015 and 0.0008) / 98.5% top-1 / 100% margin-qualified (391/391); Q4_K_M pooled 0.0219 ± 0.0013 (bootstrap 95% 0.0193 to 0.0245; windows 0.0222 and 0.0216) / 93.7% / 99.23% (388/391). lmstudio-community/Mistral-7B-Instruct-v0.3-GGUF carries byte-identical files (the same LFS sha256), so this measurement covers both repositories. Tokenizer: 0 of 721 corpus strings differ from Mistral AI's SentencePiece model at c170c708 (the gated reference); against the repository's tokenizer.json 44 of 721 differ, 40 of them strings that begin with whitespace, where tokenizer.json drops or shifts one leading space (informational, as R6.2.2 found). Template family mistral, conformance 18/18 in text and tokens against the publisher's current template (3 cases not expressible by the family); the file embeds an older v0.1-form template, which Runner does not serve (it detects v0.3 by the vocabulary). Record: docs/compat-reports/mistral-7b-instruct-v0.3-2026-11-13/README.md.
 - **Context tested:** 4096.
-- **Known limitations:** CPU and CUDA for this file (7.70 GB: on a CUDA MIG slice, 1g.24gb, sm_120, all 32 layers on the device). The file is 7.70 GB, over an 8 GB machine: there is no Metal cell for it. Fidelity is measured inside 4,096 tokens only (the trained context is 32,768). On load the file resolves to architecture llama, template mistral, the native mistral_json tool protocol ([AVAILABLE_TOOLS], [TOOL_CALLS]), and the mistral sampling preset. Licence: apache-2.0.
-- **Still missing:** the Windows CUDA host's cells, task quality, and a reference read above 4,096 tokens.
+- **Known limitations:** On a CUDA MIG slice (1g.24gb, sm_120), all 32 layers of the 7.70 GB file fit on the device. Fidelity is measured inside 4,096 tokens only (the trained context is 32,768). On load the file resolves to architecture llama, template mistral, the native mistral_json tool protocol ([AVAILABLE_TOOLS], [TOOL_CALLS]), and the mistral sampling preset. Licence: apache-2.0. All 32 layers ran on Metal. In the device identity check, the mean absolute logit difference was 1.13e-05 of the logit range (limit 0.001). Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions on `tests/fixtures/gold-corpus-2k.txt` (batched mean top-20 KLD 3.01e-05). In window 1, Metal matched the top token by decoded spelling at 267/272 positions against the publisher's float32 reference and 272/272 against the archived CPU run. In window 2, Metal matched the top token by decoded spelling at 268/271 positions against the publisher's float32 reference and 271/271 against the archived CPU run. Against llama.cpp b344b48 on CPU, 141/143 Metal predictions matched exactly and 143/143 agreed within 0.5 nats on both sides. After the leading BOS, all 4,095 input IDs matched the publisher's `tokenizer.json` at c170c708. In the corpus this tokenizer treats the literal `[INST]` as one token, while raw SentencePiece splits it into three. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 225 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.
+- **Still missing:** The Windows CUDA host's cells, task quality, and a reference read above 4,096 tokens.
 - **Evidence:** [docs/compat-reports/1.18.0-2026-11-13-linux-x86_64-mistral-7b-instruct-v0.3.json](compat-reports/1.18.0-2026-11-13-linux-x86_64-mistral-7b-instruct-v0.3.json), [docs/compat-reports/mistral-7b-instruct-v0.3-2026-11-13/README.md](compat-reports/mistral-7b-instruct-v0.3-2026-11-13/README.md), [tests/compatibility/coverage.json](../tests/compatibility/coverage.json).
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.18.0 on 2026-11-13.
 - **CPU:** ✅ v1.18.0 2026-11-13 on linux-x86_64-cuda at commit `5ac478c6e111`, output sha256 `e3c8beb867a29369`, [pin](../tests/compatibility/tier-smoke/mistral-7b-instruct-v0.3-q8_0.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.18.0 2026-11-13 on linux-x86_64-cuda at commit `5ac478c6e111`, output sha256 `e3c8beb867a29369`, [pin](../tests/compatibility/tier-smoke/mistral-7b-instruct-v0.3-q8_0.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ☐ not run
-- **LoRA training:** supported (runner 1.18.0, 2026-11-13).
-- **LoRA adapter serving:** supported (runner 1.18.0, 2026-11-13).
+- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `7401489d6cb9`, output sha256 `e3c8beb867a29369`, [pin](../tests/compatibility/tier-smoke/mistral-7b-instruct-v0.3-q8_0.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-19).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
 
 ### Muse-Glimmer-30B
 
