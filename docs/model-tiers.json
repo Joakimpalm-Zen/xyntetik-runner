@@ -3888,13 +3888,13 @@
         "fp32_reference": "measured",
         "anchor": "Both of bartowski's files (revision 61fd4167, with bartowski's importance matrix) against Mistral AI's BF16 checkpoint at c170c708 computed in float32 on the CPU (transformers 5.16.1, the native MistralForCausalLM on the HF-format shards (no remote code), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows at stride 15 over gold-corpus-2k from 8 (272 positions) and from 15 (271: with the BOS the 4,096-token file ends one short), token-id keyed with 0 mismatches, Runner CPU score files of 4,096 tokens at -c 4096 from the batched prefill route): Q8_0 pooled 0.0011 ± 0.0002 mean KLD (SE, 543 positions; bootstrap 95% 0.0009 to 0.0014; windows 0.0015 and 0.0008) / 98.5% top-1 / 100% margin-qualified (391/391); Q4_K_M pooled 0.0219 ± 0.0013 (bootstrap 95% 0.0193 to 0.0245; windows 0.0222 and 0.0216) / 93.7% / 99.23% (388/391). lmstudio-community/Mistral-7B-Instruct-v0.3-GGUF carries byte-identical files (the same LFS sha256), so this measurement covers both repositories. Tokenizer: 0 of 721 corpus strings differ from Mistral AI's SentencePiece model at c170c708 (the gated reference); against the repository's tokenizer.json 44 of 721 differ, 40 of them strings that begin with whitespace, where tokenizer.json drops or shifts one leading space (informational, as R6.2.2 found). Template family mistral, conformance 18/18 in text and tokens against the publisher's current template (3 cases not expressible by the family); the file embeds an older v0.1-form template, which Runner does not serve (it detects v0.3 by the vocabulary). Record: docs/compat-reports/mistral-7b-instruct-v0.3-2026-11-13/README.md.",
         "context": 4096,
-        "limitations": "CPU and CUDA for this file (4.37 GB: on a CUDA MIG slice, 1g.24gb, sm_120, all 32 layers on the device). Fidelity is measured inside 4,096 tokens only (the trained context is 32,768). On load the file resolves to architecture llama, template mistral, the native mistral_json tool protocol ([AVAILABLE_TOOLS], [TOOL_CALLS]), and the mistral sampling preset. Licence: apache-2.0.",
+        "limitations": "On a CUDA MIG slice (1g.24gb, sm_120), all 32 layers of the 4.37 GB file fit on the device. Fidelity is measured inside 4,096 tokens only (the trained context is 32,768). On load the file resolves to architecture llama, template mistral, the native mistral_json tool protocol ([AVAILABLE_TOOLS], [TOOL_CALLS]), and the mistral sampling preset. Licence: apache-2.0. All 32 layers ran on Metal. In the device identity check, the mean absolute logit difference was 1.16e-05 of the logit range (limit 0.001). Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions on `tests/fixtures/gold-corpus-2k.txt` (batched mean top-20 KLD 1.84e-06). In window 1, Metal matched the top token by decoded spelling at 253/272 positions against the publisher's float32 reference and 272/272 against the archived CPU run. In window 2, Metal matched the top token by decoded spelling at 255/271 positions against the publisher's float32 reference and 270/271 against the archived CPU run. Against llama.cpp b344b48 on CPU, 140/143 Metal predictions matched exactly and 143/143 agreed within 0.5 nats on both sides. After the leading BOS, all 4,095 input IDs matched the publisher's `tokenizer.json` at c170c708. In the corpus this tokenizer treats the literal `[INST]` as one token, while raw SentencePiece splits it into three. At position 210 in the second window, both current CPU and Metal preferred ` and` over the archived ` guide` by less than 0.001 nats. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 225 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "docs/compat-reports/1.18.0-2026-11-13-linux-x86_64-mistral-7b-instruct-v0.3.json",
           "docs/compat-reports/mistral-7b-instruct-v0.3-2026-11-13/README.md",
           "tests/compatibility/coverage.json"
         ],
-        "missing": "A Metal cell, the Windows CUDA host's cells, task quality, and a reference read above 4,096 tokens."
+        "missing": "The Windows CUDA host's cells, task quality, and a reference read above 4,096 tokens."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -3903,27 +3903,31 @@
       "backends": {
         "metal": {
           "kind": "gate",
-          "runner_version": "1.22.0",
-          "date": "2026-11-26",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
+          "commit": "813130c248669455fe0a883136fe8f70517d7dbb",
           "caps": {
-            "version": "1.22.0",
+            "version": "1.26.0",
             "os": "macos",
             "arch": "arm64",
-            "cpu_cores": 8,
-            "gpu_backend": "metal",
-            "gpu_name": "Apple M1"
+            "gpu_backend": "metal"
           },
           "output_sha256": "23d8e0c094691cbe8eee9d02235e403b0e163e4224c59f6958f4ff4e7e99c52e",
           "ran": "runner -m Mistral-7B-Instruct-v0.3-Q4_K_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/mistral-7b-instruct-v0.3-q4_k_m.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "fa9181654d43ef0ee2123ae0e782f7220eb302769a5e6773877964eb5de98cef",
-            "compiler": "Apple LLVM 21.0.0 (clang-2100.1.1.101)",
-            "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
-            "dirty": false
+            "binary_sha256": "f89bab14da908e8d2daaefe8b30e5d7bd9ff4ddf905a260dde9b0b3b42ff9ba7",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "813130c248669455fe0a883136fe8f70517d7dbb",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
           }
         },
         "cpu": {
@@ -3994,8 +3998,13 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.22.0",
-        "date": "2026-11-26"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
+      },
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
       }
     },
     {
