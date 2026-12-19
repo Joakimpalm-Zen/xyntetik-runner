@@ -6,6 +6,7 @@
 For a base GGUF, name the first part of a split set. Every part is checked.
 Omit --row on generated fixtures. With
 --expect-refusal, check both requests against the advertised reason.
+For NemoChonk each reload requests all routed experts on the device.
 A training report names which products ran on device and where the adapter served.
 A pass with mixed placement means that both directions used Metal at every
 step but some weights stayed on CPU. The decision head, optimizer and
@@ -70,9 +71,27 @@ def train(runner, model, base_sha, data, arm):
     return [s["loss"] for s in steps], adapter, rec, COUNTS.findall(err)
 
 
-def score(runner, model, ids, tokens, adapter, *, zero=False, layers=None):
+def check_nemochonk_adapter(route, adapter, chunk):
+    """Match the device counts to the saved factors and actual forward count."""
+    with adapter.open("rb") as f:
+        _, tensors, _ = read_header_typed(f)
+    ranks = [dims[1] for name, dims, *_ in tensors if name.endswith(".weight.lora_a")]
+    pairs = len(ranks)
+    require(pairs > 0 and len(tensors) == pairs * 2, "invalid NemoChonk adapter")
+    size = 4 * (sum(x * y for _, (x, y), *_ in tensors) + chunk * max(ranks))
+    forwards = sum(path["forwards"] for path in route["paths"].values())
+    match = re.search(r"\blora=dev:(\d+),host:(\d+),pairs:(\d+),bytes:(\d+)\b", route.get("backend_detail") or "")
+    require(forwards > 0 and match and tuple(map(int, match.groups())) == (pairs * forwards, 0, pairs, size),
+            "incomplete NemoChonk adapter placement or device calls")
+    return pairs
+
+
+def score(runner, model, ids, tokens, adapter, *, zero=False, layers=None, hot=None):
+    batch = 64
     cmd = [runner, "-m", model, "--gpu", str(layers) if layers else "auto", "--score", "5",
-           "--score-ids", ids, "-c", "512", "-b", "64"]
+           "--score-ids", ids, "-c", "512", "-b", str(batch)]
+    if hot is not None:
+        cmd.extend(["--hot-experts", str(hot)])
     cmd.extend(["--lora", adapter])
     if zero:
         cmd.extend(["--lora-scale", "0"])
@@ -82,14 +101,20 @@ def score(runner, model, ids, tokens, adapter, *, zero=False, layers=None):
     require(doc["tokens"] == tokens and len(lp) == len(tokens) - 1
             and all(math.isfinite(x) and x <= 0 for x in lp), "invalid score output")
     backend = doc["score_route"]["backend"]
-    if layers:
+    if layers or hot is not None:
         prefix = "score: route "
         routes = [json.loads(line[len(prefix):]) for line in err.splitlines() if line.startswith(prefix)]
         require(len(routes) == 1, "expected one detailed reload route")
         route = routes[0]
         require(backend == route["backend"] == "metal" and not route["fallback"]
                 and route["gpu_layers"] == route["layers"] > 0 and not route["experts_on_host"],
-                "explicit layer count requires a full Metal reload")
+                "explicit placement requires a full Metal reload")
+        if hot is not None:
+            require(route["moe_layers"] > 0 and route["moe_hot"] == hot * route["moe_layers"],
+                    "NemoChonk requires every routed expert on Metal")
+            require(route["backend_detail"] == doc["score_route"]["backend_detail"],
+                    "inconsistent NemoChonk adapter route")
+            check_nemochonk_adapter(route, adapter, batch)
     elif backend != "metal":
         require(backend == "cpu" and "adapter is not on the metal backend" in err,
                 "unexpected fallback during scoring")
@@ -155,22 +180,33 @@ def verify(args, base_sha, tmp, architecture):
     layers = args.reload_gpu_layers
     if layers:
         details["reload_gpu_layers"] = layers
-    cb, c, cpu_route = score(runner, model, ids, tokens, ca, layers=layers)
-    mb, m, metal_route = score(runner, model, ids, tokens, ma, layers=layers)
-    if architecture == "inkling2_loop":
+    hot = None
+    if architecture == "nemochonk":
+        with model.open("rb") as f:
+            kv, _, _ = read_header_typed(f)
+        hot = get_u32(kv, "nemochonk.expert_count", 0)
+        require(hot > 0, "missing NemoChonk expert count")
+        details["reload_hot_experts"] = hot
+    cb, c, cpu_route = score(runner, model, ids, tokens, ca, layers=layers, hot=hot)
+    mb, m, metal_route = score(runner, model, ids, tokens, ma, layers=layers, hot=hot)
+    if architecture in ("inkling2_loop", "nemochonk"):
         # A Metal backbone alone cannot identify where the low-rank updates ran.
-        # Inspect both live reloads. Scale zero deliberately skips these products.
+        # Inspect both live reloads. Inkling skips these products at scale zero.
         calls = []
         for backend, route in ((cb, cpu_route), (mb, metal_route)):
             match = re.search(r"\blora=dev:(\d+),host:(\d+)\b", route)
             require(backend == "metal" and match and int(match[1]) > 0 and int(match[2]) == 0,
-                    "Inkling 2 adapter deltas did not all run on Metal")
+                    f"{architecture} adapter deltas did not all run on Metal")
             calls.append(int(match[1]))
-        require(calls[0] == calls[1], "Inkling 2 adapter reload counts differ")
+        require(calls[0] == calls[1], f"{architecture} adapter reload counts differ")
         details.update(adapter_device_calls=calls[0], adapter_host_calls=0)
+    if architecture == "nemochonk":
+        require(cpu == metal and cr["adapter"]["sha256"] == mr["adapter"]["sha256"] and c == m,
+                "NemoChonk needs identical losses, adapter bytes and reloaded scores")
+        details["adapter_device_pairs"] = int(re.search(r"\bpairs:(\d+)", metal_route)[1])
     # Keep the adapter's load path, device and cache geometry in the control.
     # Plain deepseek2 inference uses absorbed MLA and changes scores even at zero delta.
-    bb, base, _ = score(runner, model, ids, tokens, ma, zero=True, layers=layers)
+    bb, base, _ = score(runner, model, ids, tokens, ma, zero=True, layers=layers, hot=hot)
     require(mb == cb == bb and gap(c, base) > 0 and gap(m, base) > 0,
             "adapter reload changed backend or had no effect")
     delta = max(abs(a - b) / max(abs(a), 1e-6) for a, b in zip(cpu, metal))

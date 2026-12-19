@@ -7306,6 +7306,7 @@ typedef struct {
 typedef struct {
     gpu_ink2 *h;                  // device, queue, the Inkling library (strict math), the weight wraps
     id<MTLComputePipelineState> mvt[T_Q2_0 + 1], ple[T_Q2_0 + 1];
+    bool nc;                      // NemoChonk has its own forward reduction order
     id<MTLComputePipelineState> mmn[T_Q2_0 + 1];   // the forward in the CPU's order, where there is one
     id<MTLBuffer> dy, dx;         // the transposed product's staging (and the CPU-order forward's x, y)
     pthread_mutex_t lock;
@@ -7381,12 +7382,36 @@ bool gpu_train_init(model_t *m) {
     train_mtl *t = calloc(1, sizeof *t);
     if (!t || pthread_mutex_init(&t->lock, NULL) != 0) { free(t); gpu_ink2_free(h); return false; }
     t->h = h;
-    for (size_t i = 0; i < sizeof TMVT_KERNELS / sizeof *TMVT_KERNELS; i++)
-        t->mvt[TMVT_KERNELS[i].type] =
-            mk_pipeline(h->dev, h->lib, [NSString stringWithUTF8String:TMVT_KERNELS[i].name]);
-    for (size_t i = 0; i < sizeof TMM_NEON_KERNELS / sizeof *TMM_NEON_KERNELS; i++)
-        t->mmn[TMM_NEON_KERNELS[i].type] =
-            mk_pipeline(h->dev, h->lib, [NSString stringWithUTF8String:TMM_NEON_KERNELS[i].name]);
+    t->nc = m->nemochonk != NULL;
+    if (t->nc) {
+        char why[256] = {0};
+        id<MTLLibrary> lib = nc_library(h->dev, why, sizeof why);
+        if (lib) {
+            t->mvt[T_Q8_0] = mk_pipeline(h->dev, lib, @"nc_grad_q8_0");
+            t->mvt[T_BF16] = mk_pipeline(h->dev, lib, @"nc_grad_bf16");
+            t->mmn[T_Q8_0] = mk_pipeline(h->dev, lib, @"nc_matvec_q8_0");
+            t->mmn[T_BF16] = mk_pipeline(h->dev, lib, @"nc_matvec_bf16");
+            [lib release];
+        }
+        const int types[] = { T_Q8_0, T_BF16 };
+        for (size_t i = 0; i < sizeof types / sizeof *types; i++) {
+            id<MTLComputePipelineState> ps = t->mmn[types[i]];
+            if (!ps || ps.threadExecutionWidth != 32 || ps.maxTotalThreadsPerThreadgroup < 256 ||
+                !t->mvt[types[i]] || t->mvt[types[i]].maxTotalThreadsPerThreadgroup < 64) {
+                fprintf(stderr, "train-gpu: cannot run NemoChonk %s products on Metal%s%s\n",
+                        ggml_type_name(types[i]), *why ? ": " : "", why);
+                train_mtl_free(t);
+                return false;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < sizeof TMVT_KERNELS / sizeof *TMVT_KERNELS; i++)
+            t->mvt[TMVT_KERNELS[i].type] =
+                mk_pipeline(h->dev, h->lib, [NSString stringWithUTF8String:TMVT_KERNELS[i].name]);
+        for (size_t i = 0; i < sizeof TMM_NEON_KERNELS / sizeof *TMM_NEON_KERNELS; i++)
+            t->mmn[TMM_NEON_KERNELS[i].type] =
+                mk_pipeline(h->dev, h->lib, [NSString stringWithUTF8String:TMM_NEON_KERNELS[i].name]);
+    }
     if (m->ink2) {   // Inkling 2 Mini's reference products (gpu_train_ink2_*)
         t->ink2_rows = mk_pipeline(h->dev, h->lib, @"k_ink2_tr_rows");
         t->ink2_mvT = mk_pipeline(h->dev, h->lib, @"k_ink2_tr_mvT");
@@ -7462,7 +7487,8 @@ static tm_slot *tm_take(train_mtl *t, const gguf_tensor *w, int n_in, int n_out)
         t->cap_seen = cap;
     }
     tm_slot s = { w->data, w->nbytes, nil, 0, false, false };
-    const bool kernels = gpu_ink2_runs(t->h, w->type) && t->mvt[w->type] && !metal_inject_no_kernel(w->type);
+    const bool forward = t->nc ? (n_in % 32 == 0 && t->mmn[w->type] != nil) : gpu_ink2_runs(t->h, w->type);
+    const bool kernels = forward && t->mvt[w->type] && !metal_inject_no_kernel(w->type);
     if (!kernels || w->scale != 1.0f) {
         if (!t->kernel_noted) {
             t->kernel_noted = true;
@@ -7524,6 +7550,7 @@ static bool tm_grow(train_mtl *t, id<MTLBuffer> *b, size_t bytes);
 static bool tm_mm_neon(train_mtl *t, id<MTLBuffer> w, uint64_t off, int type, const float *x, int xs, float *y, int ys,
                        int n_in, int n_out, const float *bias, int nb, bool ple, double *gpu_s) {
     @autoreleasepool {
+    if (t->nc && (ple || (off & 3u))) return false;
     pthread_mutex_lock(&t->lock);   // the staging is the transposed product's, under the same lock
     const size_t nx = sizeof(float) * (size_t)nb * n_in, ny = sizeof(float) * (size_t)nb * n_out;
     // Only a model with a wide PLE recompute needs this extra pipeline.
@@ -7545,12 +7572,21 @@ static bool tm_mm_neon(train_mtl *t, id<MTLBuffer> w, uint64_t off, int type, co
         ok = ce != nil;
         if (ok) {
             [ce setComputePipelineState:pipeline];
-            [ce setBuffer:w offset:0 atIndex:0];
+            [ce setBuffer:w offset:t->nc ? (NSUInteger)off : 0 atIndex:0];
             [ce setBuffer:t->dx offset:0 atIndex:1];
             [ce setBuffer:t->dy offset:0 atIndex:2];
-            [ce setBytes:&a length:sizeof a atIndex:3];
-            [ce dispatchThreads:MTLSizeMake((NSUInteger)n_out, (NSUInteger)nb, 1)
-              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            if (t->nc) {
+                // Same 32 rows x 8 columns and 8-lane reduction as the engine's forward.
+                [ce setBytes:&n_in length:sizeof n_in atIndex:3];
+                [ce setBytes:&n_out length:sizeof n_out atIndex:4];
+                [ce setBytes:&nb length:sizeof nb atIndex:5];
+                [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)n_out + 31) / 32, ((NSUInteger)nb + 7) / 8, 1)
+                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [ce setBytes:&a length:sizeof a atIndex:3];
+                [ce dispatchThreads:MTLSizeMake((NSUInteger)n_out, (NSUInteger)nb, 1)
+                  threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
             [ce endEncoding];
             [cb commit];
             [cb waitUntilCompleted];

@@ -188,3 +188,47 @@ def test_lfm2_moe_trains_and_reloads_with_explicit_placement(runner_bin, tmp_pat
     assert report["tensors_on_device"] > 0 and report["tensors_on_cpu"] == 0
     assert report["adapter_effect"] > 0 and report["loss_metal"] == report["loss_cpu"]
     assert report["adapter_sha256"] == report["cpu_adapter_sha256"]
+
+
+def test_nemochonk_reloads_every_expert_on_metal(runner_bin, tmp_path):
+    caps = json.loads(subprocess.check_output([runner_bin, "--info", "caps"]))
+    if (caps.get("gpu") or {}).get("backend") != "metal":
+        pytest.skip("the Metal training smoke needs an Apple GPU")
+    model = tmp_path / "nc.gguf"
+    writer = ROOT / ("test-nemochonk-m3-bin" + runner_bin.suffix)
+    subprocess.run([writer, "--write-fixture", model], cwd=tmp_path, check=True, timeout=60)
+    # The file default leaves some experts on CPU. Check the same full
+    # placement as the inference smoke, including the scale-zero control.
+    report = json.loads(subprocess.check_output(
+        [sys.executable, SCRIPT, "--model", model, "--runner", runner_bin],
+        cwd=tmp_path, timeout=300))
+    assert report["status"] == "pass" and report["adapter_backend"] == "metal"
+    assert report["reload_hot_experts"] == 16
+    assert report["adapter_device_calls"] > 0 and report["adapter_host_calls"] == 0
+    assert report["adapter_device_pairs"] == 31
+    assert report["loss_metal"] == report["loss_cpu"]
+    assert report["adapter_sha256"] == report["cpu_adapter_sha256"]
+    assert report["adapter_effect"] > 0
+    assert report["min_mm_calls"] > 0 and report["min_mvt_calls"] > 0
+
+
+def test_nemochonk_rejects_an_incomplete_device_route(tmp_path, monkeypatch):
+    """Two rank-three pairs over two forwards must issue four calls, with all four factors resident."""
+    import runpy
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    smoke = runpy.run_path(str(SCRIPT))
+    import gguf_fixture as gf
+    adapter = tmp_path / "adapter.gguf"
+    tensors = []
+    for layer in (0, 1):
+        for side, dims in (("a", [5, 3]), ("b", [3, 7])):
+            tensors.append((f"blk.{layer}.attn_q.weight.lora_{side}", dims, bytes(4 * dims[0] * dims[1])))
+    gf.write_gguf(str(adapter), tensors, [], announce=False)
+    # 2 x 3 x (5+7) float weights and a shared 64 x 3 float workspace.
+    route = dict(paths={"solo": {"forwards": 2}}, backend_detail="lora=dev:4,host:0,pairs:2,bytes:1056")
+    check = smoke["check_nemochonk_adapter"]
+    assert check(route, adapter, 64) == 2
+    for old, new in (("dev:4", "dev:3"), ("host:0", "host:1"), ("pairs:2", "pairs:1"), ("1056", "1052")):
+        bad = dict(route, backend_detail=route["backend_detail"].replace(old, new))
+        with pytest.raises(SystemExit, match="adapter"):
+            check(bad, adapter, 64)

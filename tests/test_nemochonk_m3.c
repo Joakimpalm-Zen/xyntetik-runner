@@ -1180,6 +1180,15 @@ static int dump_adapter_grads(const char *base, const char *adapter, const char 
         for (int i = 64; i < n - 1; i++) weights[i] = i % 2 ? 0.25f : 1.5f;
         ok = model_lora_backward_w(&m, tokens, n, masked ? weights : NULL, &loss);
     }
+    // A device request must have exercised both directions. Otherwise
+    // this comparison could silently check the CPU gradients twice.
+    if (ok && m.train_dev) {
+        double fw, bw, kfw, kbw;
+        long nfw, nbw;
+        gpu_train_prof(&m, &fw, &nfw, &bw, &nbw, &kfw, &kbw);
+        fprintf(stderr, "gradient dump: %ld forward and %ld transposed device products\n", nfw, nbw);
+        ok = nfw > 0 && nbw > 0;
+    }
     FILE *f = ok ? fopen(dest, "wb") : NULL;
     ok = f && fwrite(&loss, sizeof loss, 1, f) == 1;
     for (int l = 0; ok && l < model_layer_count(&m); l++)

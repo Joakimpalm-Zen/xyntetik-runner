@@ -10,6 +10,7 @@ rounding steps as straight-through in the differentiable reference.
 
 import json
 import math
+import os
 import struct
 import subprocess
 import sys
@@ -266,7 +267,12 @@ def test_nemochonk_backward_against_autograd(runner_bin, tmp_path, window):
         expected[key] = name, value.grad.flatten()
     assert len(expected) == 62
 
-    subprocess.run([helper, "--dump-lora-grad", base, adapter, window, dump], cwd=tmp_path, check=True, timeout=120)
+    # The helper reads the counters after the backward pass. Profiling
+    # would consume and reset them first.
+    env = os.environ.copy()
+    env.pop("RUNNER_TRAIN_PROF", None)
+    subprocess.run([helper, "--dump-lora-grad", base, adapter, window, dump], cwd=tmp_path,
+                   check=True, timeout=120, env=env)
     data = dump.read_bytes()
     actual_loss, = struct.unpack_from("<d", data)
     assert actual_loss == pytest.approx(loss.item(), rel=1e-5)

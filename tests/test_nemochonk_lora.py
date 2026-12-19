@@ -353,16 +353,55 @@ def test_cpu_training_learns_saves_and_reloads(runner_bin, fx):
 
 
 def test_unsupported_training_modes_refuse_before_any_step(runner_bin, fx):
-    """--train-gpu (or RUNNER_TRAIN_GPU), --train-full: refused by name before a step, writing nothing."""
+    """Full training must refuse before the first step, writing nothing."""
     out = fx["dir"] / "refused.gguf"
-    for extra, env, needle in ((["--train-gpu"], {}, b"--train-gpu is not available"),
-                               ([], {"RUNNER_TRAIN_GPU": "1"}, b"--train-gpu is not available"),
-                               (["--train-full"], {}, b"trains adapters only")):
-        p = subprocess.run([runner_bin, "-m", str(fx["model"]), "--train", str(fx["rows"]), "--train-steps", "1",
-                            "--train-out", str(out), "-t", "2", *extra], cwd=ROOT, capture_output=True, timeout=300,
-                           check=False, env=dict(os.environ, **env))
-        assert p.returncode > 0 and needle in p.stderr, p.stderr.decode(errors="replace")[-600:]
-        assert b'"step"' not in p.stdout + p.stderr and not out.exists()
+    p = subprocess.run([runner_bin, "-m", str(fx["model"]), "--train", str(fx["rows"]), "--train-steps", "1",
+                        "--train-out", str(out), "-t", "2", "--train-full"], cwd=ROOT, capture_output=True, timeout=300,
+                       check=False)
+    assert p.returncode > 0 and b"trains adapters only" in p.stderr, p.stderr.decode(errors="replace")[-600:]
+    assert b'"step"' not in p.stdout + p.stderr and not out.exists()
+
+
+def test_train_gpu_is_the_cpu_training_to_the_byte(runner_bin, fx):
+    """Check product placement with chunked rows, including a partial and an exhausted budget."""
+    caps = json.loads(subprocess.check_output([runner_bin, "--info", "caps"]))
+    if (caps.get("gpu") or {}).get("backend") != "metal":
+        out = fx["dir"] / "refused-device.gguf"
+        for extra, env in [(["--train-gpu"], {}), ([], {"RUNNER_TRAIN_GPU": "1"})]:
+            p = subprocess.run([runner_bin, "-m", str(fx["model"]), "--train", str(fx["rows"]), "--train-steps",
+                                "1", "--train-out", str(out), "-t", "2", *extra], cwd=ROOT, capture_output=True,
+                               timeout=300, env=dict(os.environ, **env))
+            assert p.returncode and b"requires Metal for --train-gpu" in p.stderr, p.stderr[-500:]
+            assert b'"step"' not in p.stdout + p.stderr and not out.exists()
+        return
+    outs = []
+    for extra in ([], ["--train-gpu"], ["--train-gpu", "--train-gpu-budget", "1"],
+                  ["--train-gpu", "--train-gpu-budget", "20000"]):
+        out = fx["dir"] / f"tg{len(outs)}.gguf"
+        p = subprocess.run([runner_bin, "-m", str(fx["model"]), "--train", str(fx["rows"]), "--train-steps", "4",
+                            "--lora-rank", "4", "--lr", "0.01", "--train-out", str(out), "-t", "2", *extra], cwd=ROOT,
+                           capture_output=True, timeout=600, check=False,
+                           env=dict(os.environ, RUNNER_TRAIN_PROF="1", RUNNER_TEST_NC_TRAIN_ROWS="8"))
+        assert p.returncode == 0, p.stderr.decode(errors="replace")[-800:]
+        outs.append(out)
+        if not extra:
+            continue
+        assert out.read_bytes() == outs[0].read_bytes()
+        prod = json.loads(out.with_suffix(".gguf.train.json").read_bytes())["products"]
+        recs = re.findall(rb"forward products device (\d+) host (\d+); transposed products on the device (\d+)",
+                          p.stderr)
+        assert len(recs) == 4, p.stderr[-800:]
+        for dev, host, trans in (map(int, row) for row in recs):
+            if len(extra) == 1:
+                assert dev > 0 and host == 0 and trans > 0
+                assert prod["tensors_on_device"] > 0
+            elif extra[-1] == "1":
+                assert dev == trans == prod["device_bytes"] == prod["tensors_on_device"] == 0
+                assert host > 0 and prod["tensors_on_cpu"] > 0
+            else:
+                assert dev > 0 and host > 0 and trans > 0
+                assert 0 < prod["device_bytes"] <= 20000 and prod["tensors_on_cpu"] > 0
+
 
 
 def test_a_served_claim_is_an_effect(runner_bin, fx):

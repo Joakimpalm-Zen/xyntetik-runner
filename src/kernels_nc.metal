@@ -1716,3 +1716,46 @@ kernel void nc_lora_y(device const float *tb [[buffer(0)]], device const float *
     device float *yo = y + ulong(t) * ulong(n_out) + ulong(j);
     *yo = nc_ffma(s, acc, *yo);
 }
+
+// Training uses the CPU's ascending row order with an incoming gradient. Metal's native
+// compare would skip a subnormal dy, and native fma can flush the product or running sum.
+// Match tmvt_args and TMVT_COLS in metal.m.
+struct nc_grad_args { int n_in, n_out, nb, row_bytes; ulong w_off; };
+
+template<bool q8>
+static inline void nc_grad_rows(device const uchar *wb, device const float *dy, device float *dx,
+                                constant nc_grad_args &a, uint2 gid) {
+    const int i = int(gid.x), t0 = int(gid.y) * 8;
+    if (i >= a.n_in || t0 >= a.nb) return;
+    const int n = min(8, a.nb - t0);
+    float acc[8];
+    for (int k = 0; k < n; k++) acc[k] = dx[ulong(t0 + k) * a.n_in + i];
+    device const uchar *row = wb + a.w_off;
+    for (int j = 0; j < a.n_out; j++, row += a.row_bytes) {
+        float w;
+        if (q8) {
+            device const uchar *b = row + (i / 32) * 34;
+            const float scale = nc_f16_to_f32(ushort(b[0]) | ushort(ushort(b[1]) << 8));
+            w = scale * float(as_type<char>(b[2 + i % 32]));
+        } else {
+            w = nc_bf16_to_f32(((device const ushort *)row)[i]);
+        }
+        for (int k = 0; k < n; k++) {
+            const float d = dy[ulong(t0 + k) * a.n_out + j];
+            if (nc_f32_nz(as_type<uint>(d))) acc[k] = nc_ffma(w, d, acc[k]);
+        }
+    }
+    for (int k = 0; k < n; k++) dx[ulong(t0 + k) * a.n_in + i] = acc[k];
+}
+
+kernel void nc_grad_q8_0(device const uchar *w [[buffer(0)]], device const float *dy [[buffer(1)]],
+                         device float *dx [[buffer(2)]], constant nc_grad_args &a [[buffer(3)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    nc_grad_rows<true>(w, dy, dx, a, gid);
+}
+
+kernel void nc_grad_bf16(device const uchar *w [[buffer(0)]], device const float *dy [[buffer(1)]],
+                         device float *dx [[buffer(2)]], constant nc_grad_args &a [[buffer(3)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    nc_grad_rows<false>(w, dy, dx, a, gid);
+}

@@ -58,6 +58,8 @@
   NemoChonk can serve LoRA adapters on CPU and Metal and merge them into
   the trunk projections, including the shared experts. The fit report
   counts the host and device buffers for startup and per-request adapters.
-  NemoChonk can also train those adapters on CPU with cross-entropy.
+  NemoChonk can also train those adapters with cross-entropy on CPU.
+  On Metal, `--train-gpu` moves Q8_0 and BF16 weight products to the GPU
+  within the training weight budget. MXFP4 experts stay on CPU.
   The trainer recomputes each block from saved inputs and checks that
   it reproduces the forward pass before accepting the gradients.

@@ -825,8 +825,10 @@ server.
   `--train` updates the adapter on CPU using cross-entropy. Base weights
   stay frozen. The backward pass keeps the selected keys and experts
   fixed and passes gradients straight through FP8 cache rounding and
-  Q8 expert input rounding. This model does not yet support
-  `--train-gpu`, `--train-full`, teacher distillation or DPO.
+  Q8 expert input rounding. On Metal, `--train-gpu` runs Q8_0 and BF16
+  forward and transposed products on the device. MXFP4 experts, adapter
+  updates and the optimizer run on CPU. Other builds refuse `--train-gpu`.
+  Full training, teacher distillation and DPO are unavailable.
 
   The trainer saves the three input streams of each block, recomputes
   one block at a time and checks its output against the next checkpoint.

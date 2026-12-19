@@ -15004,11 +15004,12 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
                               "device (load with --gpu off)");
             return false;
         }
+#ifndef RUNNER_GPU_METAL
         if (m->train_gpu) {
-            if (why) snprintf(why, cap, "--train-gpu on nemochonk is not available yet; its CPU training runs "
-                              "without it");
+            if (why) snprintf(why, cap, "nemochonk requires Metal for --train-gpu");
             return false;
         }
+#endif
         return true;
     }
     if (m->hyper_conn) {

@@ -2712,6 +2712,51 @@ static int ink2_train_gate(void) {
     for (int i = 0; i < n_held; i++) free(held[i]);
     return g_fail;
 }
+
+// The engine's forward keeps subnormal values. The same applies to the gradient,
+// including a nonzero incoming dx, dy below FLT_MIN, cancellation and a partial tile.
+static int nc_train_transpose_gate(void) {
+    model_t m = {0};
+    m.nemochonk = &m;
+    m.train_dev = true;
+    if (!gpu_train_init(&m)) return 1;
+    enum { NI = 32, NO = 3, N = 9 };
+    uint8_t q[NO][34];
+    uint16_t bf[NO][NI];
+    float dy[N][NO] = {
+        { 0x1p-149f, 0, 0 }, { 0, -0x1p-145f, 0 }, { 0x1p-126f, -0x1.000002p-126f, 0 },
+        { 0, 0, 0.25f }, { 0, 0, 1 }, { -0.0f, 0, 0 }, { 0x1p-126f, 0, 0 },
+        { 1, -1, 0 }, { 0x1p-129f, 0x1p-149f, 0 }
+    };
+    for (int j = 0; j < NO; j++) {
+        put16(q[j], j == 2 ? 0x0001 : 0x3c00);
+        for (int i = 0; i < NI; i++) {
+            q[j][i + 2] = (uint8_t)(i % 2 ? -1 : 1);
+            bf[j][i] = (uint16_t)((j == 2 ? i + 1 : 0x3f80) | (i % 2 ? 0x8000 : 0));
+        }
+    }
+    for (int k = 0; k < 2; k++) {
+        gguf_tensor w = {0};
+        w.type = k ? T_BF16 : T_Q8_0;
+        w.scale = 1.0f;
+        w.ne[0] = NI;
+        w.ne[1] = NO;
+        w.data = k ? (void *)bf : (void *)q;
+        w.nbytes = k ? sizeof bf : sizeof q;
+        float cpu[N][NI] = {0}, dev[N][NI];
+        for (int i = 0; i < NI; i++) cpu[6][i] = -0x1p-149f;
+        memcpy(dev, cpu, sizeof cpu);
+        cpu_mvt(&w, *dy, *cpu, NI, NO, N);
+        CHECK(cpu[0][0] == 0x1p-149f && cpu[2][0] == -0x1p-149f, "NemoChonk: CPU lost subnormals");
+        CHECK(gpu_train_mvt(&m, &w, *dy, *dev, NI, NO, N), "NemoChonk: missing device transpose");
+        for (int t = 0; t < N; t++)
+            CHECK(!memcmp(cpu[t], dev[t], sizeof cpu[t]), "NemoChonk %s: gradient mismatch at row %d",
+                  ggml_type_name(w.type), t);
+    }
+    gpu_train_free(&m);
+    return g_fail;
+}
+
 #endif
 
 int main(void) {
@@ -2732,6 +2777,7 @@ int main(void) {
         return 0;
     }
 #ifdef RUNNER_GPU_METAL
+    if (nc_train_transpose_gate()) return 1;
     if (ink2_train_gate()) { printf("train-gpu: FAILED\n"); return 1; }
     if (ink2_expert_gate()) { printf("train-gpu: FAILED\n"); return 1; }
     return metal_products_gate(&m);   // the Metal context's own arm (above); the rest is CUDA's

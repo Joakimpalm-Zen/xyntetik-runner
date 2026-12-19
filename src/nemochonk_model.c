@@ -1122,6 +1122,7 @@ typedef struct {
     size_t          lp_bytes;
     long            n_lora_dev, n_lora_host;
     model_t        *fw_m;            // the model of the device forward in progress (its adapter)
+    long            n_tr_dev, n_tr_host;
     int32_t        *bw_keys[NEMOCHONK_MAX_BLOCKS];   // exact-mode training: each MQA block's frozen selections
     int32_t        *bw_win[NEMOCHONK_MAX_BLOCKS];    // and each MoE block's frozen expert choices (T rows)
     int             bw_T;
@@ -4134,9 +4135,10 @@ static inline float nc_bw_silu_d(float x) {
 }
 
 // a frozen MXFP4 slice as a tensor matvec_t can read ([n_out rows][n_in columns])
-static gguf_tensor nc_bw_view(const uint8_t *data, int n_in, int n_out) {
+static gguf_tensor nc_bw_view(const uint8_t *data, int n_in, int n_out, int b, int slot, bool w2) {
     gguf_tensor t;
     memset(&t, 0, sizeof t);
+    snprintf(t.name, sizeof t.name, "blk.%d.ffn_%s_exps[%d]", b, w2 ? "down" : "up", slot);
     t.type = T_MXFP4;
     t.n_dims = 2;
     t.ne[0] = (uint64_t)n_in;
@@ -4174,6 +4176,31 @@ static void *nc_bw_calloc(size_t count, size_t width, size_t *requested) {
     (p) = nc_bw_calloc((size_t)(n), sizeof *(p), &requested); \
     NC_BW_TRY(p); \
 } while (0)
+
+// Use the trainer's placement, budget and staging for both directions. Bound staging for wide
+// projections and recompute a declined chunk with the same CPU reduction as a host-only step.
+static void nc_bw_mv(nc_rt *rt, model_t *m, const gguf_tensor *wt, const float *X, float *Y,
+                     int n_in, int n_out, int T) {
+    if (!m->train_dev) {
+        nc_cpu_matvec(m->tp, wt, X, Y, n_in, n_out, T);
+        return;
+    }
+    const char *limit = getenv("RUNNER_TEST_NC_TRAIN_ROWS");
+    const int cap = limit ? atoi(limit) : 0;
+    const int chunk = cap > 0 && cap < 256 ? cap : 256;
+    for (int t0 = 0; t0 < T; ) {
+        const int rows = T - t0 < chunk ? T - t0 : chunk;
+        const float *x = X + (size_t)t0 * n_in;
+        float *y = Y + (size_t)t0 * n_out;
+        if (gpu_train_mm(m, wt, x, n_in, y, n_out, n_in, n_out, NULL, rows)) {
+            rt->n_tr_dev++;
+        } else {
+            nc_cpu_matvec(m->tp, wt, x, y, n_in, n_out, rows);
+            rt->n_tr_host++;
+        }
+        t0 += rows;
+    }
+}
 
 // One trunk block from its input streams H (T rows of 3 x D, overwritten with its output streams): the forward of
 // nc_forward_chunk_cpu at position 0 for these T rows; then, when dH is given (the gradient on the block's output
@@ -4242,12 +4269,12 @@ static bool nc_bw_block(nc_rt *rt, model_t *m, int b, int T, float *H, float *dH
     if (blk->mixer == 'M') {
         NC_BW_ALLOC(q_b, (size_t)T * qdim_g); NC_BW_ALLOC(k_b, (size_t)T * kdim_g); NC_BW_ALLOC(v_b, (size_t)T * vdim_g);
         NC_BW_ALLOC(g_b, (size_t)T * gdim); NC_BW_ALLOC(al_b, (size_t)T * H_g); NC_BW_ALLOC(be_b, (size_t)T * 3 * H_g);
-        nc_cpu_matvec(m->tp, blk->attn_q.t,    x_a, q_b,  D, qdim_g,  T);
-        nc_cpu_matvec(m->tp, blk->attn_k.t,    x_a, k_b,  D, kdim_g,  T);
-        nc_cpu_matvec(m->tp, blk->attn_v.t,    x_a, v_b,  D, vdim_g,  T);
-        nc_cpu_matvec(m->tp, blk->attn_gate.t, x_a, g_b,  D, gdim,    T);
-        nc_cpu_matvec(m->tp, blk->ssm_alpha.t, x_a, al_b, D, H_g,     T);
-        nc_cpu_matvec(m->tp, blk->ssm_beta.t,  x_a, be_b, D, 3 * H_g, T);
+        nc_bw_mv(rt, m, blk->attn_q.t,    x_a, q_b,  D, qdim_g,  T);
+        nc_bw_mv(rt, m, blk->attn_k.t,    x_a, k_b,  D, kdim_g,  T);
+        nc_bw_mv(rt, m, blk->attn_v.t,    x_a, v_b,  D, vdim_g,  T);
+        nc_bw_mv(rt, m, blk->attn_gate.t, x_a, g_b,  D, gdim,    T);
+        nc_bw_mv(rt, m, blk->ssm_alpha.t, x_a, al_b, D, H_g,     T);
+        nc_bw_mv(rt, m, blk->ssm_beta.t,  x_a, be_b, D, 3 * H_g, T);
         NC_LORA(b, LW_Q,     q_b,  qdim_g,  x_a, D, T);
         NC_LORA(b, LW_K,     k_b,  kdim_g,  x_a, D, T);
         NC_LORA(b, LW_V,     v_b,  vdim_g,  x_a, D, T);
@@ -4367,19 +4394,19 @@ static bool nc_bw_block(nc_rt *rt, model_t *m, int b, int T, float *H, float *dH
             }
             free(S);
         }
-        nc_cpu_matvec(m->tp, blk->attn_output.t, o_b, delta, gdim, D, T);
+        nc_bw_mv(rt, m, blk->attn_output.t, o_b, delta, gdim, D, T);
         NC_LORA(b, LW_O, delta, D, o_b, gdim, T);
     } else {
         // Sparse-MQA: q/k/v, the indexer key, the window's FP8 caches, the indexer's selection, the attention
         NC_BW_ALLOC(q_b, (size_t)T * nh * hd); NC_BW_ALLOC(k_b, (size_t)T * hd); NC_BW_ALLOC(v_b, (size_t)T * hd);
         NC_BW_ALLOC(ik_raw, (size_t)T * id); NC_BW_ALLOC(ik_ln, (size_t)T * id);
-        nc_cpu_matvec(m->tp, blk->attn_q.t, x_a, q_b, D, nh * hd, T);
-        nc_cpu_matvec(m->tp, blk->attn_k.t, x_a, k_b, D, hd,      T);
-        nc_cpu_matvec(m->tp, blk->attn_v.t, x_a, v_b, D, hd,      T);
+        nc_bw_mv(rt, m, blk->attn_q.t, x_a, q_b, D, nh * hd, T);
+        nc_bw_mv(rt, m, blk->attn_k.t, x_a, k_b, D, hd,      T);
+        nc_bw_mv(rt, m, blk->attn_v.t, x_a, v_b, D, hd,      T);
         NC_LORA(b, LW_Q, q_b, nh * hd, x_a, D, T);
         NC_LORA(b, LW_K, k_b, hd,      x_a, D, T);
         NC_LORA(b, LW_V, v_b, hd,      x_a, D, T);
-        nc_cpu_matvec(m->tp, blk->idx_wk.t, x_a, ik_raw, D, id, T);
+        nc_bw_mv(rt, m, blk->idx_wk.t, x_a, ik_raw, D, id, T);
         const uint16_t *kw_b = (const uint16_t *)blk->idx_k_norm_w.t->data;
         const uint16_t *kb_b = (const uint16_t *)blk->idx_k_norm_b.t->data;
         for (int t = 0; t < T; t++) {
@@ -4453,8 +4480,8 @@ static bool nc_bw_block(nc_rt *rt, model_t *m, int b, int T, float *H, float *dH
                 float inv = 1.0f / sqrtf((float)(tot2 / (double)D) + sh->ln_eps);
                 for (int c = 0; c < D; c++) xo[c] = ((xi[c] - mean) * inv) * bf16_to_f32(qw_b[c]) + bf16_to_f32(qb_b[c]);
             }
-            nc_cpu_matvec(m->tp, blk->idx_wq_b.t, u_ln, q_raw, D, ih * id, n_q);
-            nc_cpu_matvec(m->tp, blk->idx_proj.t, x_a + (size_t)t_sp0 * (size_t)D, w_raw, D, ih, n_q);
+            nc_bw_mv(rt, m, blk->idx_wq_b.t, u_ln, q_raw, D, ih * id, n_q);
+            nc_bw_mv(rt, m, blk->idx_proj.t, x_a + (size_t)t_sp0 * (size_t)D, w_raw, D, ih, n_q);
             float inv_sqrt = 1.0f / sqrtf((float)(ih * id));
             for (int qi = 0; qi < n_q; qi++) {
                 int t = t_sp0 + qi, slen = t + 1;
@@ -4544,7 +4571,7 @@ static bool nc_bw_block(nc_rt *rt, model_t *m, int b, int T, float *H, float *dH
                 }
             }
         }
-        nc_cpu_matvec(m->tp, blk->attn_output.t, at_o, delta, nh * hd, D, T);
+        nc_bw_mv(rt, m, blk->attn_output.t, at_o, delta, nh * hd, D, T);
         NC_LORA(b, LW_O, delta, D, at_o, nh * hd, T);
     }
     nc_cpu_hc_write(H, delta, (const float *)blk->hc_attn_mix.t->data, (const uint16_t *)blk->hc_attn_write.t->data,
@@ -4559,24 +4586,24 @@ static bool nc_bw_block(nc_rt *rt, model_t *m, int b, int T, float *H, float *dH
     }
     if (blk->ffn == '-') {
         NC_BW_ALLOC(ffp, (size_t)T * n_ff); NC_BW_ALLOC(ffa, (size_t)T * n_ff);
-        nc_cpu_matvec(m->tp, blk->ffn_up.t, x_f, ffp, D, n_ff, T);
+        nc_bw_mv(rt, m, blk->ffn_up.t, x_f, ffp, D, n_ff, T);
         NC_LORA(b, LW_UP, ffp, n_ff, x_f, D, T);
         for (size_t i = 0; i < (size_t)T * n_ff; i++) ffa[i] = nc_clamped_relu2_scalar(ffp[i]);
-        nc_cpu_matvec(m->tp, blk->ffn_down.t, ffa, delta, n_ff, D, T);
+        nc_bw_mv(rt, m, blk->ffn_down.t, ffa, delta, n_ff, D, T);
         NC_LORA(b, LW_DOWN, delta, D, ffa, n_ff, T);
         nc_cpu_hc_write(H, delta, (const float *)blk->hc_ffn_mix.t->data, (const uint16_t *)blk->hc_ffn_write.t->data,
                         D, T);
     } else if (blk->ffn == 'E') {
         NC_BW_ALLOC(ffp, (size_t)T * n_ff_e); NC_BW_ALLOC(ffa, (size_t)T * n_ff_e);
-        nc_cpu_matvec(m->tp, blk->ffn_up_shexp.t, x_f, ffp, D, n_ff_e, T);
+        nc_bw_mv(rt, m, blk->ffn_up_shexp.t, x_f, ffp, D, n_ff_e, T);
         NC_LORA(b, LW_UP, ffp, n_ff_e, x_f, D, T);
         for (size_t i = 0; i < (size_t)T * n_ff_e; i++) ffa[i] = nc_clamped_relu2_scalar(ffp[i]);
-        nc_cpu_matvec(m->tp, blk->ffn_down_shexp.t, ffa, delta, n_ff_e, D, T);
+        nc_bw_mv(rt, m, blk->ffn_down_shexp.t, ffa, delta, n_ff_e, D, T);
         NC_LORA(b, LW_DOWN, delta, D, ffa, n_ff_e, T);
 
         NC_BW_ALLOC(gl, (size_t)T * E); NC_BW_ALLOC(zl, (size_t)T * lat);
-        nc_cpu_matvec(m->tp, blk->ffn_gate_inp.t, short_b, gl, D, E, T);
-        nc_cpu_matvec(m->tp, blk->ffn_latent_down.t, short_b, zl, D, lat, T);
+        nc_bw_mv(rt, m, blk->ffn_gate_inp.t, short_b, gl, D, E, T);
+        nc_bw_mv(rt, m, blk->ffn_latent_down.t, short_b, zl, D, lat, T);
         NC_BW_ALLOC(zq, (size_t)T * (lat >> 5)); NC_BW_ALLOC(hq, (size_t)(n_ff_e >> 5));
         nc_quantize_q8_cpu(zl, zq, lat, T);
         // the selection (the bias-shifted sigmoid scores' top K, frozen in exact mode) and the renormalized weights
@@ -4659,7 +4686,7 @@ static bool nc_bw_block(nc_rt *rt, model_t *m, int b, int T, float *H, float *dH
             zinv[t] = 1.0f / sqrtf((float)(ss / (double)lat) + eps);
         }
         NC_BW_ALLOC(d2, TD);
-        nc_cpu_matvec(m->tp, blk->ffn_latent_up.t, zn, d2, lat, D, T);
+        nc_bw_mv(rt, m, blk->ffn_latent_up.t, zn, d2, lat, D, T);
         for (size_t i = 0; i < TD; i++) delta[i] = delta[i] + d2[i];
         nc_cpu_hc_write(H, delta, (const float *)blk->hc_ffn_mix.t->data, (const uint16_t *)blk->hc_ffn_write.t->data,
                         D, T);
@@ -4695,8 +4722,8 @@ static bool nc_bw_block(nc_rt *rt, model_t *m, int b, int T, float *H, float *dH
                     // the expert: de = w_k dz; dh = act'(h_pre) * W2^T de; dz_lat += W1^T dh (Q8 straight through)
                     for (int d = 0; d < lat; d++) dek[d] = wts[t * K_u + k] * dz[d];
                     const int slot = (int)pm[win[t * K_u + k]];
-                    gguf_tensor v1 = nc_bw_view(nc_host_expert_ptr(rt, b, false, slot), lat, n_ff_e);
-                    gguf_tensor v2 = nc_bw_view(nc_host_expert_ptr(rt, b, true, slot), n_ff_e, lat);
+                    gguf_tensor v1 = nc_bw_view(nc_host_expert_ptr(rt, b, false, slot), lat, n_ff_e, b, slot, false);
+                    gguf_tensor v2 = nc_bw_view(nc_host_expert_ptr(rt, b, true, slot), n_ff_e, lat, b, slot, true);
                     memset(dhk, 0, sizeof(float) * (size_t)n_ff_e);
                     if (!model_matvec_t_add(m, &v2, dek, dhk, n_ff_e, lat, 1)) { ok = false; break; }
                     const float *hpk = hp + ((size_t)t * K_u + k) * (size_t)n_ff_e;
@@ -4995,6 +5022,7 @@ bool model_nemochonk_lora_backward(model_t *m, const int32_t *toks, int T, const
             return false;
         }
     size_t requested = 0, largest = 0;
+    const long tr_dev0 = rt->n_tr_dev, tr_host0 = rt->n_tr_host;
     const size_t TD3 = (size_t)T * 3u * (size_t)D;
     bool ok = true;
     float **ckpt = nc_bw_calloc((size_t)NT + 1u, sizeof *ckpt, &requested);
@@ -5025,7 +5053,7 @@ bool model_nemochonk_lora_backward(model_t *m, const int32_t *toks, int T, const
     NC_BW_ALLOC(raw, (size_t)64 * V); NC_BW_ALLOC(dlog, (size_t)64 * V);
     for (int t0 = 0; t0 < T; t0 += 64) {
         const int nc = T - t0 < 64 ? T - t0 : 64;
-        nc_cpu_matvec(m->tp, rt->output.t, xh + (size_t)t0 * D, raw, D, V, nc);
+        nc_bw_mv(rt, m, rt->output.t, xh + (size_t)t0 * D, raw, D, V, nc);
         if (m->tape_logits_cb)
             for (int c = 0; c < nc; c++) m->tape_logits_cb(m->tape_logits_ud, t0 + c, raw + (size_t)c * V);
         bool any = false;
@@ -5068,6 +5096,14 @@ done:
     if (ok && getenv("RUNNER_TRAIN_PROF"))
         fprintf(stderr, "train-prof: nemochonk window T=%d, workspace bytes %zu (window %zu, largest block %zu)\n",
                 T, requested + largest, requested, largest);
+    if (ok && m->train_dev && getenv("RUNNER_TRAIN_PROF")) {
+        double tmm, tmvt, kmm, kmvt;
+        long nmm = 0, nmvt = 0;
+        gpu_train_prof(m, &tmm, &nmm, &tmvt, &nmvt, &kmm, &kmvt);
+        fprintf(stderr, "train-prof: nemochonk forward products device %ld host %ld; transposed products "
+                        "on the device %ld; device: mm %.2fs/%ld (kernel %.2f) mvt %.2fs/%ld (kernel %.2f)\n",
+                rt->n_tr_dev - tr_dev0, rt->n_tr_host - tr_host0, nmvt, tmm, nmm, kmm, tmvt, nmvt, kmvt);
+    }
     if (ok && loss_out) *loss_out = total;
     for (int b = 0; b <= NT; b++) free(ckpt[b]);
     free(ckpt);
@@ -5097,7 +5133,7 @@ bool model_nemochonk_train_logits(model_t *m, const int32_t *toks, int T, float 
     for (int b = 0; b < NT; b++) NC_BW_TRY(nc_bw_block(rt, m, b, T, H, NULL, NULL));
     nc_cpu_hc_read(H, (const uint16_t *)rt->hc_head_read.t->data, (const uint16_t *)rt->output_norm.t->data, x,
                    sh->rms_eps, D, T);
-    nc_cpu_matvec(m->tp, rt->output.t, x, logits, D, sh->n_vocab, T);
+    nc_bw_mv(rt, m, rt->output.t, x, logits, D, sh->n_vocab, T);
 done:
     free(H); free(x);
     return ok;
