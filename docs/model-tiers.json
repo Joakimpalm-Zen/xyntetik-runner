@@ -625,13 +625,13 @@
         "fp32_reference": "measured",
         "anchor": "The publisher's float32 model (transformers, google/gemma-4-26B-A4B-it) on chat text, 2,000 positions (2026-11-10, measured again with the reference's embedding scale fixed: first published against a reference that scaled it by 53.0 where float32 gives 53.066): this file reads mean KL 0.2144, margin-qualified top-1 90.90% on CUDA (2026-11-20, on the default expert route since R3.83 over R8.30's rope table; 0.2140 before both, a paired ratio of 1.0018 with a 95% interval of 0.9979 to 1.0069, so no difference is shown); a fresh bf16 conversion of the checkpoint reads 0.0007 and 100.00% on the CPU (0.00003 with --kv f32), so the engine tracks the reference and the file's distance is its own (QAT retraining and Q4_0 together). Raw text: 1.4648 and 0.4279 (0.0055 with --kv f32).",
         "context": null,
-        "limitations": "Metal last validated 2026-09-01 on a 128 GB loaner; no Metal device in the lab can re-gate it.",
+        "limitations": "All 30 layers ran on Metal. All 30 expert layers ran on device. With CPU routing fixed, the mean absolute logit difference was 5.02e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 141/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 0.00354). CPU and Metal requests both refused LoRA training before writing an adapter.",
         "evidence": [
           "docs/gemma4-26b-reference-2026-11-10.md",
           "docs/model-evidence.md",
           "tests/compatibility/models.json"
         ],
-        "missing": "The tool gate on the file; pinned output; Metal re-gate hardware."
+        "missing": "The tool gate on the file."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -658,7 +658,35 @@
           "ran": "runner -m gemma-4-26B_q4_0-it.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/gemma-4-26b-a4b-it-qat-q4_0.linux-x86_64-cuda.cuda.txt"
         },
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "bb1d27dc575480285aaddcb122cf0058d6666871",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "c697fa9c64f4a37048a754d269ab4a72004a3a9a9fc0fd39157dcc746aa3f15b",
+          "ran": "runner -m gemma-4-26B_q4_0-it.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/gemma-4-26b-a4b-it-qat-q4_0.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "e6b5e1d459da679c21e985b8525e04f177c6a4db9f465d5e5416482474ddd0a2",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "bb1d27dc575480285aaddcb122cf0058d6666871",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "lora": {
         "training": {
@@ -669,8 +697,8 @@
           "supported": false,
           "reason": "--lora does not cover the gemma-4 dual-branch FFN yet"
         },
-        "runner_version": "1.5.1",
-        "date": "2026-10-24"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
       },
       "transitions": [
         {
@@ -685,7 +713,12 @@
           "reason": "Policy decision 2026-10-27: Tier 1 follows pull; this is its publisher's file and the repository's downloads are the publisher's. Maintained on report; its records stay as dated evidence.",
           "last_validated_release": "1.5.1"
         }
-      ]
+      ],
+      "metal_training": {
+        "status": "refused",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "gemma-4-31b-it-q4_0",

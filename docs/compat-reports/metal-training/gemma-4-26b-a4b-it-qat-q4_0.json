@@ -1,0 +1,13 @@
+{
+  "row": "gemma-4-26b-a4b-it-qat-q4_0",
+  "status": "refused",
+  "runner": "1.26.0",
+  "binary_sha256": "7c1f3486139fa84b2411129f868ef91d97ebb0fd40d116a4d9c03185863a9b50",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "refused_requests": [
+    "cpu",
+    "metal"
+  ],
+  "reason": "MoE FFN (gemma-4 dual-branch)",
+  "date": "2026-12-19"
+}

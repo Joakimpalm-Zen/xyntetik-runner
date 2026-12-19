@@ -318,14 +318,14 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Gemma 4</b>, 6 models: CPU 🟨 3 of 6 · CUDA ✅ · Metal 🟨 3 of 6 · Train 🟨 4 of 6</summary>
+<summary><b>Gemma 4</b>, 6 models: CPU 🟨 3 of 6 · CUDA ✅ · Metal 🟨 4 of 6 · Train 🟨 4 of 6</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Gemma 4 12B</b>, text path only</td></tr>
 <tr><td><a href="#gemma-4-12b-it-qat-q4_0"><code>gemma-4-12b-it-qat-q4_0.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/gemma-4-12b-it-qat-q4_0.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td colspan="5"><b>Gemma 4 26B-A4B</b>, text path only</td></tr>
-<tr><td><a href="#gemma-4-26b-a4b-it-qat-q4_0"><code>gemma-4-26B_q4_0-it.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td></td><td>no: MoE FFN (gemma-4 dual-branch)</td></tr>
+<tr><td><a href="#gemma-4-26b-a4b-it-qat-q4_0"><code>gemma-4-26B_q4_0-it.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td>no: MoE FFN (gemma-4 dual-branch)<br><a href="compat-reports/metal-training/gemma-4-26b-a4b-it-qat-q4_0.json">Metal refused</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td colspan="5"><b>Gemma 4 31B</b>, text path only</td></tr>
 <tr><td><a href="#gemma-4-31b-it-q4_0"><code>gemma-4-31B-it-Q4_0.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td></tr>
 <tr><td colspan="5"><b>Gemma 4 31B, attention block 48 removed</b>, text path only</td></tr>
@@ -1161,15 +1161,15 @@ Text path only: Google's quantization-aware Q4_0 release of the MoE model, its m
 - **Features claimed:** text. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** The publisher's float32 model (transformers, google/gemma-4-26B-A4B-it) on chat text, 2,000 positions (2026-11-10, measured again with the reference's embedding scale fixed: first published against a reference that scaled it by 53.0 where float32 gives 53.066): this file reads mean KL 0.2144, margin-qualified top-1 90.90% on CUDA (2026-11-20, on the default expert route since R3.83 over R8.30's rope table; 0.2140 before both, a paired ratio of 1.0018 with a 95% interval of 0.9979 to 1.0069, so no difference is shown); a fresh bf16 conversion of the checkpoint reads 0.0007 and 100.00% on the CPU (0.00003 with --kv f32), so the engine tracks the reference and the file's distance is its own (QAT retraining and Q4_0 together). Raw text: 1.4648 and 0.4279 (0.0055 with --kv f32).
 - **Context tested:** not recorded.
-- **Known limitations:** Metal last validated 2026-09-01 on a 128 GB loaner; no Metal device in the lab can re-gate it.
-- **Still missing:** The tool gate on the file; pinned output; Metal re-gate hardware.
+- **Known limitations:** All 30 layers ran on Metal. All 30 expert layers ran on device. With CPU routing fixed, the mean absolute logit difference was 5.02e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 141/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 0.00354). CPU and Metal requests both refused LoRA training before writing an adapter.
+- **Still missing:** The tool gate on the file.
 - **Evidence:** [docs/gemma4-26b-reference-2026-11-10.md](gemma4-26b-reference-2026-11-10.md), [docs/model-evidence.md](model-evidence.md), [tests/compatibility/models.json](../tests/compatibility/models.json).
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.5.1 on 2026-10-24.
 - **CPU:** ☐ not run
 - **CUDA:** ✅ v1.5.1 2026-10-24 on linux-x86_64-cuda at commit `a3a741236eb0`, output sha256 `c697fa9c64f4a370`, [pin](../tests/compatibility/tier-smoke/gemma-4-26b-a4b-it-qat-q4_0.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ☐ not run
-- **LoRA training:** no: MoE FFN (gemma-4 dual-branch) (runner 1.5.1, 2026-10-24).
-- **LoRA adapter serving:** no: --lora does not cover the gemma-4 dual-branch FFN yet (runner 1.5.1, 2026-10-24).
+- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `bb1d27dc5754`, output sha256 `c697fa9c64f4a370`, [pin](../tests/compatibility/tier-smoke/gemma-4-26b-a4b-it-qat-q4_0.macos-arm64-metal.metal.txt)
+- **LoRA training:** no: MoE FFN (gemma-4 dual-branch) (runner 1.26.0, 2026-12-19).
+- **LoRA adapter serving:** no: --lora does not cover the gemma-4 dual-branch FFN yet (runner 1.26.0, 2026-12-19).
 
 #### Text path only: Gemma 4 31B
 
