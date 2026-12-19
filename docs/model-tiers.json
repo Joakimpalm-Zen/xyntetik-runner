@@ -7822,12 +7822,12 @@
         "fp32_reference": "infeasible",
         "anchor": "anchor: agreement with another engine, not fidelity. Runner against llama.cpp 36a0e2f (llama-server, CPU, flash attention off) on the same held bytes, kld-compare-raw.py over gold-corpus-2k, 300 positions at stride 15, top-20: mean KLD 0.0072 (median 0.0026, p99 0.066, max 0.163) / 96.33% top-1 / 100.00% margin-qualified (the 11 picks that differ are inside the 0.5-nat tie band); one further position failed to score and is outside the 300. No float32 reference: NVIDIA's BF16 parent is 149.8 GB, about 300 GB in float32. Tokenizer 0/721 corpus strings and 0/128,635 vocabulary entries against its tokenizer.json at e09a4ced; template conformance 24/24 in text and tokens (the file's template is the repository's chat_template.jinja byte for byte). Record: docs/compat-reports/nemotron-3.5-bolt-74b-a9b-2026-11-11/README.md.",
         "context": 4096,
-        "limitations": "22.0 GB of weights, CPU only: LatentMoE, the per-layer expert widths and the sigmoid-plus-bias router have no device path, so CUDA and Metal refuse the file by name and it runs on the CPU. NVIDIA names the file for a 24 GB card; that use is not met. The CPU prompt pass is slow in this release: a cold 4,470-word prompt took 494.6 s where llama.cpp took 65.9 s on the same 40 shared CPUs (one request each, the K-agree timing probe; R3.57). Text only: the vision projector NVIDIA ships beside it is not loaded. LoRA: neither training nor serving (Mamba-2 hybrid). Licence: openmdw-1.1.",
+        "limitations": "22.0 GB of weights. The 24 GB CUDA placement in the file name is unavailable. CUDA falls back to CPU for LatentMoE. The CPU prompt pass is slow in this release: a cold 4,470-word prompt took 494.6 s where llama.cpp took 65.9 s on the same 40 shared CPUs (one request each, the K-agree timing probe; R3.57). Text only: the vision projector NVIDIA ships beside it is not loaded. Licence: openmdw-1.1. Metal ran all 88 blocks, including routing and the experts. Mean absolute logit error was 1.21e-06 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 0.000293). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 143/143 positions exactly and 143/143 within 0.5 nats on both sides. Across 4,509 batched predictions on the same IDs, Metal matched CPU on 4,457 exactly and 4,507 within 0.5 nats (mean top-20 KLD 0.00232). Against llama.cpp, Metal matched 4,366 exactly and 4,504 within 0.5 nats (mean KLD 0.00553). Runner on CPU matched 4,507 within that margin. With `RUNNER_METAL_MM=0 RUNNER_METAL_MOE_MM=0`, Metal matched CPU on 4,465 exactly and 4,509 within 0.5 nats. With the default kernels, replaying CPU expert choices changed 2,055 of 1,623,240 selections and gave 4,509 exact matches and 4,509/4,509 within 0.5 nats. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 3,795 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. The count includes two matrices for each of the 1,741 distinct layer and expert pairs selected across the four CPU steps. The adapter covered all 112 Mamba-2 and attention projections. The expert blocks stayed frozen. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "docs/compat-reports/nemotron-3.5-bolt-74b-a9b-2026-11-11/README.md",
           "tests/compatibility/coverage.json"
         ],
-        "missing": "A float32 reference (the parent does not fit on the lab host); the device paths for LatentMoE, per-layer expert widths and the router; a Metal cell; the tool protocol; task quality on the real checkpoint."
+        "missing": "A publisher float32 reference, CUDA offload, the tool protocol and task quality on the real checkpoint."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -7863,9 +7863,33 @@
           "matrix": "MANUAL.md#support-matrix"
         },
         "metal": {
-          "kind": "limit",
-          "reason": "Not measured: Metal refuses LatentMoE by name.",
-          "matrix": "MANUAL.md#support-matrix"
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "ea6b71d2a58388e55e63bdbfe79dcff9a531bc8a",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "79e9b26efc84e844716cdaa3ad23dc18f6262ed7ae110e6db0f036d1400ab7bc",
+          "ran": "runner -m NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/nemotron-3.5-bolt-74b-a9b-24gb.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "a19dc3c04ff817811bf81decde9db146640b249b192b7f156aaae3b0e924b4ef",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "ea6b71d2a58388e55e63bdbfe79dcff9a531bc8a",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
         }
       },
       "transitions": [
@@ -7884,15 +7908,20 @@
       ],
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "recurrent architecture (Mamba-2)"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
-          "supported": false,
-          "reason": "--lora does not cover Mamba-2 hybrid architectures yet (nemotron_h_moe)"
+          "supported": true,
+          "reason": null
         },
-        "runner_version": "1.16.0",
-        "date": "2026-11-11"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
+      },
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
       }
     },
     {
