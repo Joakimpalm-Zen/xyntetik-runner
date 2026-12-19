@@ -296,12 +296,12 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>flint</b>, 1 model: CPU ✅ · CUDA - · Metal - · Train -</summary>
+<summary><b>flint</b>, 1 model: CPU ✅ · CUDA - · Metal ✅ · Train n/a</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>flint (RecursiveSI)</b></td></tr>
-<tr><td><a href="#flint-int4-q4_1"><code>flint-int4-q4_1.gguf</code></a></td><td nowrap>✅ 1.7.1<br>2026-10-30</td><td></td><td></td><td></td></tr>
+<tr><td><a href="#flint-int4-q4_1"><code>flint-int4-q4_1.gguf</code></a></td><td nowrap>✅ 1.7.1<br>2026-10-30</td><td></td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td>no: MoE router gating other than softmax<br><a href="compat-reports/metal-training/flint-int4-q4_1.json">Metal refused</a> 1.26.0<br>2026-12-19</td></tr>
 </tbody>
 </table>
 </details>
@@ -1092,7 +1092,7 @@ Text and tools, a third party's Q8_0 of the FP8 checkpoint, the fidelity file of
 <a id="flint-int4-q4_1"></a>
 ##### `flint-int4-q4_1.gguf`
 
-Text path, RecursiveSI's own Q4_1 of flint (39.8B, mixture of experts): it loads, tokenizes as the publisher's tokenizer.json does, renders the publisher's own template token for token and answers through it on the CPU, and agrees with another engine on this file (0.028 mean KLD, 99.0% margin-qualified top-1, 200 positions). No float32 reference is feasible (about 160 GB), so that is agreement, not fidelity.
+Text path, RecursiveSI's own Q4_1 of flint (39.8B, mixture of experts): it loads, tokenizes as the publisher's tokenizer.json does, renders the publisher's own template token for token and answers through it on CPU and Metal, and on CPU agrees with another engine on this file (0.028 mean KLD, 99.0% margin-qualified top-1, 200 positions). No float32 reference is feasible (about 160 GB), so that is agreement, not fidelity.
 
 - **File:** `flint-int4-q4_1.gguf` (sha256 `43c07baccdba42eb7528a9630ee15699b1942c297291dc1b39a061f508ee1a4b`, 25,992,966,976 bytes, from [RecursiveSI/flint-int4-gguf](https://huggingface.co/RecursiveSI/flint-int4-gguf) at revision `9c47151036bc`).
 - **Upstream checkpoint:** RecursiveSI/flint at revision `2a247be0c0ae`.
@@ -1101,13 +1101,15 @@ Text path, RecursiveSI's own Q4_1 of flint (39.8B, mixture of experts): it loads
 - **Features claimed:** text. A feature not listed is not claimed.
 - **Numerical anchor (no publisher float32 reference is feasible):** anchor: agreement with another engine on the publisher's file, not fidelity: Runner against mainline llama.cpp 36a0e2f on this Q4_1, both on the CPU of the lab CPU lane, 0.028 mean KLD, 90.0% top-1, 99.0% margin-qualified, 0.924 top-8 overlap over 200 raw-completion positions. A float32 reference (about 160 GB) is not feasible on any machine this project runs; the architecture's arithmetic is checked against transformers' own flint in float32 on a converted random model. Tokenizer 0/721 against the publisher's tokenizer.json at 2a247be0, template conformance 23 of 23 in text and tokens against its chat_template.jinja. Record: docs/compat-reports/flint-2026-10-30/README.md.
 - **Context tested:** 4096.
-- **Known limitations:** CPU only: attention sinks with a sliding window, NoPE full layers and sigmoid routing with a shared expert have no CUDA or Metal path yet, so the GPU backends serve it on the CPU. LoRA training is refused (sigmoid router). 26 GB of weights: the lab CPU lane is the only machine here that holds the file in memory. A required or named tool choice takes the generic JSON envelope on this family.
+- **Known limitations:** CUDA builds run Flint on CPU. The model needs 26 GB for its weights. A required or named tool choice uses the generic JSON envelope. The sigmoid router has no LoRA backward pass. All 49 layers ran on Metal. All 47 expert layers ran on device. With CPU routing fixed, the mean absolute logit difference was 4.82e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 141/143 positions in single-row scoring (all differing picks within 0.5 nats of the CPU choice) and 524/543 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 0.0135). In a longer run, 1,264/1,279 picks were within 0.5 nats of the CPU choice (mean top-20 KLD 0.0205), including 753/766 beyond the 513-token window. The first 30 positions past the window fell below 97% (27 exact, 28 within 0.5 nats). With CPU expert choices fixed, all 30 matched exactly and all 1,279 were within 0.5 nats. CPU and Metal requests both refused LoRA training before writing an adapter.
 - **Still missing:** The CUDA path; task quality and the native tool protocol on the real checkpoint.
 - **Evidence:** [docs/compat-reports/1.7.1-2026-10-30-linux-x86_64-flint-int4-q4_1.json](compat-reports/1.7.1-2026-10-30-linux-x86_64-flint-int4-q4_1.json), [docs/compat-reports/flint-2026-10-30/README.md](compat-reports/flint-2026-10-30/README.md), [tests/compatibility/coverage.json](../tests/compatibility/coverage.json).
 - **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.7.1 on 2026-10-30.
 - **CPU:** ✅ v1.7.1 2026-10-30 on linux-x86_64-cuda at commit `f5f61a2e8d25`, output sha256 `8ce1eee2a9e1f4fc`, [pin](../tests/compatibility/tier-smoke/flint-int4-q4_1.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ☐ not run
-- **Metal:** ☐ not run
+- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `d7fd2e26379f`, output sha256 `8ce1eee2a9e1f4fc`, [pin](../tests/compatibility/tier-smoke/flint-int4-q4_1.macos-arm64-metal.metal.txt)
+- **LoRA training:** no: MoE router gating other than softmax (runner 1.26.0, 2026-12-19).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
 
 ### Gemma 3
 

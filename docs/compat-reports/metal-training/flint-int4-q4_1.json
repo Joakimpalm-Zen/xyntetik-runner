@@ -1,0 +1,13 @@
+{
+  "row": "flint-int4-q4_1",
+  "status": "refused",
+  "runner": "1.26.0",
+  "binary_sha256": "d27d4d7d1c5f3d1d620b195e16b920a32bf39b31b38369a1838b7e071c825486",
+  "model_sha256": "43c07baccdba42eb7528a9630ee15699b1942c297291dc1b39a061f508ee1a4b",
+  "refused_requests": [
+    "cpu",
+    "metal"
+  ],
+  "reason": "MoE router gating other than softmax",
+  "date": "2026-12-19"
+}
