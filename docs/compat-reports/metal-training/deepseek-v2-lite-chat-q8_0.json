@@ -1,0 +1,12 @@
+{
+  "row": "deepseek-v2-lite-chat-q8_0",
+  "status": "refused",
+  "runner": "1.26.0",
+  "binary_sha256": "cea63b630e7f8e114107f664b01614f29533b88352e23949c0f59f8d8d587a59",
+  "model_sha256": "78a1a180db56416782f71cd7e019ea3d7227cf11a918de9ca1d50f038caba0ec",
+  "refused_requests": [
+    "cpu",
+    "metal"
+  ],
+  "reason": "multi-head latent attention (deepseek2)"
+}
