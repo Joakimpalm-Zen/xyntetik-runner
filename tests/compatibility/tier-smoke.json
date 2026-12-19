@@ -3542,6 +3542,43 @@
             "commit": "84cba62f71208a29671a4abd64fb89f9bcd4771a",
             "provenance": "unknown"
           }
+        },
+        "macos-arm64-metal/metal": {
+          "path": "tests/compatibility/tier-smoke/hemmingway-1.5-q8_0.macos-arm64-metal.metal.txt",
+          "sha256": "2dc9516322c964f1172c2979e9646bbf57822c945be6c21610e3b97820b835c4",
+          "bytes": 146,
+          "finish_reason": "length",
+          "completion_tokens": 48,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 48,
+            "ctx": 512,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false
+            }
+          },
+          "pinned": {
+            "date": "2026-12-19",
+            "runner_version": "1.26.0",
+            "commit": "d6cbf929ad3434e8dd331a144d1ffbf994b33d7f",
+            "build": {
+              "binary_sha256": "037bba9de87221f9a03f6643a0327044e9597de312b557b78afce2fd370c19b4",
+              "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+              "commit": "d6cbf929ad3434e8dd331a144d1ffbf994b33d7f",
+              "dirty": false,
+              "os": "macos",
+              "arch": "arm64",
+              "math": "libc",
+              "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
+          }
         }
       }
     },
