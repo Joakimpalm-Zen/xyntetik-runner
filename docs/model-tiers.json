@@ -9944,13 +9944,13 @@
         "fp32_reference": "measured",
         "anchor": "Both publisher files against LiquidAI's BF16 parent computed in float32 on the CPU (transformers 5.22, gold-logits.py, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, the Runner sides from CPU score files at d66f0f7a, the pre-rebase form of 67e75e8e): Q8_0 0.0081 mean KLD / 95.3% top-1 / 100% margin-qualified, Q4_K_M 0.874 / 54.3% / 61.9%; llama.cpp (3bb63cb) on the same Q4_K_M against the same reference 0.924 / 53.0%. Tokenizer 0/721 against the publisher's tokenizer.json, template conformance 23/23 in text and tokens against the publisher's chat_template.jinja (the 350M's is byte-identical to the 1.2B-Instruct's). Record: docs/compat-reports/lfm2.5-reference-2026-10-30/README.md.",
         "context": 4096,
-        "limitations": "Runner 1.22.0 drops the tokens \"python\" (id 64014) and \"Mathias\" (id 64011) from this file's output, and JSON mode and JSON schemas cannot produce them: LiquidAI's GGUF types both as control tokens, where the publisher's tokenizer.json has them as ordinary tokens. Releases after 1.22.0 repair this at load (R4.50.13): Runner retypes both as user-defined tokens and names them in a load line; RUNNER_TOK_REPAIR=0 keeps the file's types. Asked for the planet closest to the Sun it answers Earth, where the Q8_0 answers Mercury: the quantization's error reaches facts. CPU only: the GPU backends refuse lfm2 by name and serve it on the CPU (its short-convolution layers are not checked there yet). A required or named tool choice takes the generic JSON envelope on this family. Licence: LFM Open License v1.0, which limits commercial use to entities with under US$10M annual revenue; the limit binds whoever runs the model.",
+        "limitations": "Runner 1.22.0 drops the tokens \"python\" (id 64014) and \"Mathias\" (id 64011) from this file's output, and JSON mode and JSON schemas cannot produce them: LiquidAI's GGUF types both as control tokens, where the publisher's tokenizer.json has them as ordinary tokens. Releases after 1.22.0 repair this at load (R4.50.13): Runner retypes both as user-defined tokens and names them in a load line; RUNNER_TOK_REPAIR=0 keeps the file's types. Asked for the planet closest to the Sun it answers Earth, where the Q8_0 answers Mercury: the quantization's error reaches facts. CUDA builds run this file on CPU. A required or named tool choice takes the generic JSON envelope on this family. Licence: LFM Open License v1.0, which limits commercial use to entities with under US$10M annual revenue; the limit binds whoever runs the model. Automatic placement uses Metal. All 16 layers ran on Metal with `--gpu 99`. In the device identity check, the mean absolute logit difference was 1.77e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 142/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 8.81e-05). Across the 300 archived reference positions, Metal matched the top token by decoded spelling at 300/300 positions against the prior CPU run and 163/300 against the publisher's float32 reference. This quantization still falls short of the published fidelity threshold. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 93 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal with `--gpu 99`.",
         "evidence": [
           "docs/compat-reports/1.7.1-2026-10-30-macos-arm64-lfm2.5-350m-q4_k_m.json",
           "docs/compat-reports/lfm2.5-reference-2026-10-30/README.md",
           "tests/compatibility/coverage.json"
         ],
-        "missing": "A GPU path; task quality and the native Python-call tool protocol on the real checkpoint (the parser is pinned on fixtures only). The publisher's QAD-Q4_0 fails the bar too (0.483) and is not a row."
+        "missing": "Task quality and the native Python-call tool protocol on the real checkpoint (the parser is pinned on fixtures only). The publisher's QAD-Q4_0 fails the bar too (0.483) and is not a row."
       },
       "smoke": {
         "device_class": "macos-arm64-metal",
@@ -9989,27 +9989,31 @@
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.22.0",
-          "date": "2026-11-26",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
+          "commit": "3673d39db4f26c4a682d5f8c042e1f8b48130b0d",
           "caps": {
-            "version": "1.22.0",
+            "version": "1.26.0",
             "os": "macos",
             "arch": "arm64",
-            "cpu_cores": 8,
-            "gpu_backend": "metal",
-            "gpu_name": "Apple M1"
+            "gpu_backend": "metal"
           },
           "output_sha256": "a3dd7b514a3e7cb8885a12451aa38a87e9bf3c662773efb2fba4f846b4e6bba0",
           "ran": "runner -m LFM2.5-350M-Q4_K_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=80 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/lfm2.5-350m-q4_k_m.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "fa9181654d43ef0ee2123ae0e782f7220eb302769a5e6773877964eb5de98cef",
-            "compiler": "Apple LLVM 21.0.0 (clang-2100.1.1.101)",
-            "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
-            "dirty": false
+            "binary_sha256": "aff34e7fdbb2a775d919a1b89bee6a84b0b7ff2bf884bfe6742ce57c6a5fd78f",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "3673d39db4f26c4a682d5f8c042e1f8b48130b0d",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
           }
         }
       },
@@ -10029,15 +10033,20 @@
       ],
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "recurrent architecture (short convolution)"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
-          "supported": false,
-          "reason": "--lora does not cover the short-convolution hybrid yet (lfm2)"
+          "supported": true,
+          "reason": null
         },
-        "runner_version": "1.22.0",
-        "date": "2026-11-26"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
+      },
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
       }
     },
     {
