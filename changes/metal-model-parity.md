@@ -43,6 +43,8 @@
   LFM2 and LFM2 MoE can run on Metal when `--gpu N` requests all
   layers. Automatic selection keeps its previous defaults. The fit
   report explains when a partial layer count requires CPU execution.
+  Qwen3.5, Clef, Granite H and Nemotron-H also honor explicit layer
+  limits on Metal even when the file stores tensors out of layer order.
   LFM2 adapters can target the input and output projections of the
   short convolution on CPU and Metal.
   Both dense and routed LFM2 models now train LoRA adapters on CPU

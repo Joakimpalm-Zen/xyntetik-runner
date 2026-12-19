@@ -1394,14 +1394,18 @@ const char *model_gpu_cpu_only_why(const char *arch, int norm_groups) {
 // An explicit request for all layers bypasses the automatic performance rule for dense and MoE models.
 const char *model_gpu_weights_why(const char *arch, const gguf_file *g, char *why, size_t cap, int requested, int layers) {
 #if defined(RUNNER_GPU_METAL)
-    if (!arch || !g || (strcmp(arch, "lfm2") && strcmp(arch, "lfm2moe"))) return NULL;
+    if (!arch || !g) return NULL;
+    const arch_desc *ad = arch_find(arch);
+    // Metal keeps recurrent state on one backend. Decide an explicit cap
+    // before inspecting tensor order, which could otherwise discard it.
+    // Qwen4's separate graph makes its own placement decision.
     if (requested > 0) {
-        if (requested >= layers) return NULL;
-        // A device prefix and CPU suffix would both update the convolution ring.
+        if (requested >= layers || ad->rec == ARCH_REC_NONE || ad->id == ARCH_QWEN4EXP) return NULL;
         snprintf(why, cap, "%s cannot use a partial split on Metal. Request all %d layers with --gpu %d",
                  arch, layers, layers);
         return why;
     }
+    if (ad->rec != ARCH_REC_SHORTCONV) return NULL;
     if (!strcmp(arch, "lfm2moe")) {
         snprintf(why, cap, "lfm2moe defaults to CPU. Use --gpu %d to run all layers on Metal", layers);
         return why;

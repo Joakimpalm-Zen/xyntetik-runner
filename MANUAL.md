@@ -1524,6 +1524,11 @@ per layer. Metal also supports latent projections and expert widths
 that vary by layer. The loader checks the architecture and the weight type of
 each projection before placing a model on Metal.
 
+For Qwen3.5 and its MoE variants, Clef, Granite H, Nemotron-H and
+LFM2, Metal keeps all recurrent layers on the same backend. A positive
+`--gpu N` below the model's layer count selects CPU execution.
+`--info fit` reports this and gives the layer count for full offload.
+
 A **sharded** GGUF takes a full Metal offload directly: each part's mapping
 gets its own tensor-boundary wraps, gated byte-identical to both the CPU path
 and the single merged file (`make test-metal-split`; measured on a real
