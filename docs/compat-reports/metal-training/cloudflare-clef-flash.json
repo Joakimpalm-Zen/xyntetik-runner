@@ -1,15 +1,25 @@
 {
   "row": "cloudflare-clef-flash",
+  "token_ids": [
+    21,
+    31,
+    41,
+    51,
+    61,
+    71,
+    81,
+    91
+  ],
   "status": "pass",
   "runner": "1.26.0",
   "build": {
-    "binary_sha256": "35b73252694630e0c82701d911c3cf5a395eb1a4f45600b4930fcfd263f37150",
+    "binary_sha256": "2989a3647a3a5175bb92009a7e1172356ef170ea9ac4ad82e1faac14386b0435",
     "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
     "os": "macos",
     "arch": "arm64",
     "flavor": "default",
     "math": "libc",
-    "commit": "b773f5c2776846768dba506e83bceff76bdafaf3",
+    "commit": "01ac12ad7e1b49f1f5b4f9d2cc852d29bfa30da7",
     "dirty": false
   },
   "model_sha256": "eef2968c238a80d49d340430f22410ea3db9934ad1c6fdb233a503cbf9a9b54e",
@@ -34,8 +44,8 @@
     6.431271
   ],
   "max_relative_loss_delta": 0.0,
-  "adapter_backend": "cpu",
-  "adapter_effect": 4.914374789999999,
+  "adapter_backend": "metal",
+  "adapter_effect": 4.914293250000001,
   "adapter_score_delta": 0.0,
   "date": "2026-12-19"
 }
