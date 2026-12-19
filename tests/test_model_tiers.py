@@ -297,16 +297,37 @@ def test_metal_training_links_have_the_evidence_they_claim():
         assert report["status"] == "pass" and report["device"] == "metal"
         assert report["build"]["dirty"] is False
         assert report["tensors_on_device"] > 0 and report["tensors_on_cpu"] >= 0
-        assert cell["status"] == ("mixed" if report["tensors_on_cpu"] else "pass")
+        mixed = report["tensors_on_cpu"] > 0
+        assert cell["status"] == ("mixed" if mixed else "pass")
+        assert report["weight_placement"] == ("mixed" if mixed else "metal")
+        # The first verifier used fixed IDs before it gained --corpus-tokens.
+        if "token_ids" in report:
+            assert len(report["token_ids"]) == 8 and all(type(t) is int and t >= 0 for t in report["token_ids"])
+        else:
+            assert report["build"]["commit"] == "b773f5c2776846768dba506e83bceff76bdafaf3"
+        for key in ("cpu_adapter_sha256", "adapter_sha256"):
+            assert re.fullmatch(r"[a-f0-9]{64}", report[key])
+        assert report["adapter_backend"] in ("cpu", "metal")
+        if "reload_gpu_layers" in report:
+            assert report["reload_gpu_layers"] > 0 and report["adapter_backend"] == "metal"
+        assert 0 <= report["adapter_score_delta"] < float("inf")
+        if report["cpu_adapter_sha256"] == report["adapter_sha256"]:
+            assert report["adapter_score_delta"] == 0
         assert report["min_mm_calls"] > 0 and report["min_mvt_calls"] > 0
         cpu, gpu = report["loss_cpu"], report["loss_metal"]
-        assert len(cpu) == len(gpu) == 4 and report["adapter_effect"] > 0
+        assert len(cpu) == len(gpu) == 4 and 0 < report["adapter_effect"] < float("inf")
         assert all(0 <= x < float("inf") for x in cpu + gpu)
         delta = max(abs(a - b) / max(abs(a), 1e-6) for a, b in zip(cpu, gpu))
         assert delta == report["max_relative_loss_delta"] <= 1e-4
         if row.get("architecture") == "inkling2_loop":
             ink = report["inkling2"]
-            assert ink["failed_calls"] == 0
+            assert ink["route"] == "reference" and ink["experts"] == "device"
+            assert ink["failed_calls"] == ink["expert_failed_calls"] == ink["expert_host_calls"] == 0
+            assert ink["expert_device_calls"] > 0 and ink["experts_device_off"] is False
+            assert 0 <= ink["expert_evictions"] < ink["expert_uploads"]
+            assert 0 < ink["expert_device_bytes_peak"] <= ink["expert_device_bytes_cap"]
+            assert ink["matrices_on_device"] == report["tensors_on_device"]
+            assert ink["expert_stacks_on_cpu"] + ink["matrices"] - ink["matrices_on_device"] == report["tensors_on_cpu"]
             assert 0 <= ink["guard_host_outputs"] < ink["device_outputs"]
             assert cpu == gpu and report["cpu_adapter_sha256"] == report["adapter_sha256"]
             assert report["adapter_backend"] == "metal"
