@@ -284,13 +284,13 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Devstral</b>, 1 model: CPU ✅ · CUDA - · Metal 🟨 1 of 2 · Train ✅</summary>
+<summary><b>Devstral</b>, 1 model: CPU ✅ · CUDA - · Metal ✅ · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Devstral Small 2 24B Instruct 2512 (Mistral AI)</b></td></tr>
 <tr><td><a href="#devstral-small-2-24b-instruct-2512-q4_k_m"><code>Devstral-Small-2-24B-Instruct-2512-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.11.0<br>2026-11-02</td><td></td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/devstral-small-2-24b-instruct-2512-q4_k_m.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
-<tr><td><a href="#devstral-small-2-24b-instruct-2512-q8_0"><code>Devstral-Small-2-24B-Instruct-2512-Q8_0.gguf</code></a></td><td nowrap>✅ 1.11.0<br>2026-11-02</td><td></td><td></td><td nowrap>✅ 1.11.0<br>2026-11-02</td></tr>
+<tr><td><a href="#devstral-small-2-24b-instruct-2512-q8_0"><code>Devstral-Small-2-24B-Instruct-2512-Q8_0.gguf</code></a></td><td nowrap>✅ 1.11.0<br>2026-11-02</td><td></td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/devstral-small-2-24b-instruct-2512-q8_0.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 </tbody>
 </table>
 </details>
@@ -1073,17 +1073,17 @@ Text and tools, a third party's Q8_0 of the FP8 checkpoint, the fidelity file of
 - **Quantization:** Q8_0 (unsloth).
 - **Licence:** `apache-2.0`, as the mistralai/Devstral-Small-2-24B-Instruct-2512 model card states it.
 - **Features claimed:** text, tools. A feature not listed is not claimed.
-- **Numerical anchor (a publisher float32 comparison exists):** Against Mistral AI's FP8 checkpoint dequantized exactly to float32 on the CPU (transformers' Mistral3ForConditionalGeneration driven with text only, gold-logits.py with float32_stragglers: 239 tensors the checkpoint stores in BF16 cast to float32 after the load, exact; --offload-dir; 300 positions at stride 15 over gold-corpus-2k, token-id keyed at every position, the Runner sides from chunked CPU score files): Q4_K_M 0.0223 mean KLD / 92.33% top-1 / 99.53% margin-qualified, Q8_0 0.00126 / 99.33% / 100%. ggml-org's Q8_0 scores byte-identically to unsloth's (the same tensors; the files differ in 8,800 bytes of metadata). Record: docs/compat-reports/devstral-small-2-reference-2026-11-02/README.md.
+- **Numerical anchor (a publisher float32 comparison exists):** Against Mistral AI's FP8 checkpoint dequantized exactly to float32 on the CPU (transformers' Mistral3ForConditionalGeneration driven with text only, gold-logits.py with float32_stragglers: 239 tensors the checkpoint stores in BF16 cast to float32 after the load, exact; --offload-dir; 300 positions at stride 15 over gold-corpus-2k, token-id keyed at every position, the Runner sides from chunked CPU score files): Q4_K_M 0.0223 mean KLD / 92.33% top-1 / 99.53% margin-qualified, Q8_0 0.00126 / 99.33% / 100%. ggml-org's Q8_0 scores byte-identically to unsloth's (the same tensors; the files differ in 8,800 bytes of metadata). Record: docs/compat-reports/devstral-small-2-reference-2026-11-02/README.md. On Metal, top token spellings matched the saved float32 reference at 298/300 positions, including 212/212 with a reference margin above 0.5. Metal matched the saved CPU spelling at 300/300. The publisher tokenizer matched the corpus token IDs after BOS (`--score-tokens 4496 -c 4608 -b 128`).
 - **Context tested:** 9216.
-- **Known limitations:** Every GGUF of this model requantizes the publisher's FP8 checkpoint, and the publisher serves it with static FP8 activations: the float32 dequantization is the reference arithmetic, not the publisher's serving arithmetic. 14 GB (Q4_K_M) and 25 GB (Q8_0) of weights; the vision tower is not loaded.
-- **Still missing:** The Metal and CUDA cells; vision (the text path only); task quality.
+- **Known limitations:** Every GGUF of this model requantizes the publisher's FP8 checkpoint, and the publisher serves it with static FP8 activations: the float32 dequantization is the reference arithmetic, not the publisher's serving arithmetic. 14 GB (Q4_K_M) and 25 GB (Q8_0) of weights; the vision tower is not loaded. Metal ran all 40 layers. Against CPU on the first 144 tokens of `tests/fixtures/gold-corpus-2k.txt`, Metal agreed on the top token at 143/143 positions. The maximum absolute log probability difference was 0.002168. Four rank-8 LoRA updates with `--train-gpu` on the first eight text tokens (`--corpus-tokens`) used Metal for all 281 recorded weights. The losses and adapter bytes matched CPU, and both adapters reloaded on Metal. In a separate batched run (`RUNNER_SCORE_CHUNKED=1`), Metal and CPU agreed at 143/143 positions with mean top-20 KLD 2.01e-05.
+- **Still missing:** The CUDA cell; vision (the text path only); task quality.
 - **Evidence:** [docs/compat-reports/devstral-small-2-reference-2026-11-02/README.md](compat-reports/devstral-small-2-reference-2026-11-02/README.md).
 - **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.11.0 on 2026-11-02.
 - **CPU:** ✅ v1.11.0 2026-11-02 on linux-x86_64-cuda at commit `537eb8c4842e`, output sha256 `f09eceb7648b6dd3`, [pin](../tests/compatibility/tier-smoke/devstral-small-2-24b-instruct-2512-q8_0.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ☐ not run
-- **Metal:** ☐ not run
-- **LoRA training:** supported (runner 1.11.0, 2026-11-02).
-- **LoRA adapter serving:** supported (runner 1.11.0, 2026-11-02).
+- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `e0300de5e253`, output sha256 `f09eceb7648b6dd3`, [pin](../tests/compatibility/tier-smoke/devstral-small-2-24b-instruct-2512-q8_0.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-19).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
 
 ### flint
 
