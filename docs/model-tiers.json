@@ -10856,12 +10856,12 @@
         "fp32_reference": "measured",
         "anchor": "Both publisher files against IFM's BF16 parent computed in float32 on the lab CPU lane (the publisher's own modeling code, gold-logits.py, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, BOS native, the Runner sides from CPU score files at 5cc154e2): Q8_0 0.0159 mean KLD / 95.0% top-1 / 100% margin-qualified, Q4_K_M 0.1225 / 84.3% / 95.8%. Tokenizer 0/721 against the publisher's tokenizer.json at 4622f94a, template conformance as the 0.9B's (the same template). Record: docs/compat-reports/k2-horizon-7b-reference-2026-10-30/README.md. llama.cpp dde879bc on the CPU against the same reference (token ids): 0.0176 / 93.7% / 100.0%, Runner the closer (Wilcoxon p 1.6e-05).",
         "context": 4096,
-        "limitations": "CPU only: the grouped RMSNorm (four groups) has no GPU kernel yet, so the GPU backends serve it on the CPU. reasoning_effort medium and low are refused (their think blocks are not split from the answer yet); high, the default, and thinking off are served. A tool without a parameters object is refused, as the template refuses it. A required or named tool choice takes the generic JSON envelope on this family.",
+        "limitations": "Metal supports all four RMSNorm groups. CUDA builds use CPU inference on this file. reasoning_effort medium and low are refused (their think blocks are not split from the answer yet); high, the default, and thinking off are served. A tool without a parameters object is refused, as the template refuses it. A required or named tool choice takes the generic JSON envelope on this family. All 36 layers ran on Metal. In the device identity check, the mean absolute logit difference was 2.05e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 143/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 0.00014). Across the 300 archived reference positions, Metal matched the top token by decoded spelling at 300/300 positions against the prior CPU run and 285/300 against the publisher's float32 reference. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 253 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal.",
         "evidence": [
           "docs/compat-reports/k2-horizon-7b-reference-2026-10-30/README.md",
           "tests/compatibility/coverage.json"
         ],
-        "missing": "A GPU path for the grouped norm; task quality and the native tool protocol on the real checkpoint."
+        "missing": "Task quality and the native tool protocol on the real checkpoint."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -10898,7 +10898,35 @@
           "reason": "The 7B's grouped RMSNorm (4 groups) has no GPU form (the GPU backends implement full-width RMSNorm only); the file runs on the CPU.",
           "matrix": "MANUAL.md#support-matrix"
         },
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "19ef70d4de0e2f142b07e3b2d3588228ed45f7a0",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "e9b3df046270dbf72909ee397bf99e7e1269069cb5cf8f3e80e2cfb6dd2562c1",
+          "ran": "runner -m K2-Horizon-7B-Q8_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/k2-horizon-7b-q8_0.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "2212250063ff7e34e64d2fc96ce563939a0604f984248ce991ef8837f0eaf699",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "19ef70d4de0e2f142b07e3b2d3588228ed45f7a0",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "transitions": [
         {
@@ -10916,15 +10944,20 @@
       ],
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "grouped RMSNorm (k2-horizon) not in the backward"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.22.0",
-        "date": "2026-11-26"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
+      },
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
       }
     },
     {
