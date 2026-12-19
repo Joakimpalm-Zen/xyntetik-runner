@@ -8402,13 +8402,13 @@
         "fp32_reference": "measured",
         "anchor": "Both publisher files against openbmb's BF16 parent computed in float32 on the CPU (transformers' own llama code, gold-logits.py, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, the Runner sides from Metal score files): Q8_0 0.0033 mean KLD / 98.0% top-1 / 100% margin-qualified, Q4_K_M 0.102 / 86.0% / 94.6%; Q4_K_M against Q8_0 from the same score files 0.098 / 85.3%. Tokenizer 0/721 against the publisher's tokenizer.json at f9740005, template conformance 23/23 in text and tokens. Record: docs/compat-reports/minicpm5-2b-reference-2026-10-29/README.md. llama.cpp dde879bc on the CPU against the same reference (token ids): 0.1079 / 84.7% / 93.7%, Runner the closer (Wilcoxon p 2.3e-06).",
         "context": 4096,
-        "limitations": "No fidelity claim: the file fails the 0.05 bar against its parent on Runner, and the gap is the file's quantization, not the arithmetic (the Q8_0 of the same parent reads 0.0033 on the same build). A required or named tool choice takes the generic JSON envelope on this family.",
+        "limitations": "No fidelity claim: the file fails the 0.05 bar against its parent on Runner, and the gap is the file's quantization, not the arithmetic (the Q8_0 of the same parent reads 0.0033 on the same build). A required or named tool choice takes the generic JSON envelope on this family. The default Metal chat reply matches the CUDA reference. At token five Metal favors `smallest` and CPU favors `closest`, each by less than 0.004 nats. With `RUNNER_METAL_MM=0`, Metal reproduces the CPU reply. All 42 layers ran on Metal. In the device identity check, the mean absolute logit difference was 2.54e-05 of the logit range (limit 0.001). Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions on `tests/fixtures/gold-corpus-2k.txt` (batched mean top-20 KLD 3.06e-05). At the archived reference positions, Metal matched the top token by decoded spelling at 258/300 positions against the publisher's float32 reference and 300/300 against the archived Metal run. For the cross-engine check, Runner's score input included a leading BOS token that llama.cpp omitted by default. Both engines received the same token IDs including BOS. Tiled and scalar Metal prefill agreed on all 64 teacher-forced top tokens. Against llama.cpp b344b48 on CPU, 136/143 Metal predictions matched exactly and 141/143 agreed within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 295 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "docs/compat-reports/1.7.1-2026-10-29-macos-arm64-minicpm5-2b-q4_k_m.json",
           "docs/compat-reports/minicpm5-2b-reference-2026-10-29/README.md",
           "tests/compatibility/coverage.json"
         ],
-        "missing": "The Windows CUDA host's CPU and CUDA cells and the CPU-vs-CUDA check; task quality and the native tool protocol on the real checkpoint (the parser is pinned on fixtures only)."
+        "missing": "A direct CPU versus CUDA score comparison, task quality and the native tool protocol on the real checkpoint."
       },
       "smoke": {
         "device_class": "macos-arm64-metal",
@@ -8465,7 +8465,35 @@
             "dirty": false
           }
         },
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "8f34f98dbe079e87b70c06caac626c8a60e52d0f",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "4ed9b06a2b3a14c9ddadca6bd1e3f16b9b5d582060a860bf3a72db043ec67e0a",
+          "ran": "runner -m MiniCPM5-2B-Q4_K_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/minicpm5-2b-q4_k_m.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "91350e05470018c1abf6189f02333af804f88ec09e6d5da19ea4ad6bc9048fbd",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "8f34f98dbe079e87b70c06caac626c8a60e52d0f",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "lora": {
         "training": {
@@ -8476,8 +8504,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.22.0",
-        "date": "2026-11-26"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
       },
       "transitions": [
         {
@@ -8492,7 +8520,12 @@
           "reason": "Admitted 2026-10-29 at Tier 2 with the admitting Metal and CPU cells and a float32 reference measurement (policy 2026-10-27: Tier 1 follows pull or the owner's call). Maintained on report.",
           "last_validated_release": null
         }
-      ]
+      ],
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "hemmingway-1-q4_k_m",
