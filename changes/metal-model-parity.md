@@ -17,3 +17,5 @@
   Gemma 4 E-series training uses the CPU's summation order for the
   per-layer embedding projection on Metal, including windows of eight
   or more tokens.
+  CPU and Metal can serve Gemma 4 adapters on the dense branch of a
+  mixture of experts and on projections that remain after sublayer removal.

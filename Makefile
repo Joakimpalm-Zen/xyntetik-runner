@@ -5398,6 +5398,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_full_train.py \
     tests/test_gate_scripts.py \
     tests/test_gemma4_auto_toolchoice.py \
+    tests/test_gemma4_lora.py \
     tests/test_gemma4_metal.py \
     tests/test_gemma4_quant_error.py \
     tests/test_gemma4_template_fixtures.py \

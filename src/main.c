@@ -5546,7 +5546,7 @@ static int run_adapt_info(const cli_opts *o, cli_run *rt) {
     if (rt->m.deepseek2 && rt->m.mla_q_lora) can_device = false;
     const char *device = "metal";
 #else
-    if (rt->m.deepseek2) can_device = false;
+    if (rt->m.deepseek2 || rt->m.moe_gemma) can_device = false;
     const char *device = "cuda";
 #endif
     sb_lit(&r, ",\"device_kernels\":");

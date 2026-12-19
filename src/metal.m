@@ -4064,7 +4064,8 @@ bool gpu_lora_bind(model_t *mm) {
                 continue;
             // The routed-expert FFN has no adapter site on the device: its
             // projections run inside the MoE kernels.
-            if (mm->layers[l].is_moe && sl >= LW_GATE && sl <= LW_DOWN) {
+            // (the gemma-4 dual-branch FFN's adapters sit on its dense branch: enc_gemma_moe_ffn_batch)
+            if (mm->layers[l].is_moe && !mm->layers[l].moe_gemma && sl >= LW_GATE && sl <= LW_DOWN) {
                 fprintf(stderr, "error: the adapter targets the FFN of block "
                         "%d, a routed-expert block the Metal path cannot "
                         "adapt; run with --gpu off\n", l);
@@ -4665,8 +4666,12 @@ static void enc_gemma_moe_ffn_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
                   n_embd, m->rms_eps, n, n_embd, xdim);
     enc_mv_decode_cols(g, e, ly->w_gate, g->xb2, g->hb, n_embd, dff, nil, n, xdim, dff);
     enc_mv_decode_cols(g, e, ly->w_up, g->xb2, g->hb2, n_embd, dff, nil, n, xdim, dff);
+    // the dense branch's adapters (model.c gemma_moe_ffn), the routed experts carrying none
+    enc_lora(g, e, l, LW_GATE, g->xb2, g->hb, n_embd, dff, n, xdim, dff);
+    enc_lora(g, e, l, LW_UP, g->xb2, g->hb2, n_embd, dff, n, xdim, dff);
     enc_elem_n(g, e, g->p_gelu, g->hb, 0, g->hb2, 0, dff, n, dff, dff);
     enc_mv_decode_cols(g, e, ly->w_down, g->hb, g->xb, dff, n_embd, nil, n, dff, xdim);
+    enc_lora(g, e, l, LW_DOWN, g->hb, g->xb, dff, n_embd, n, dff, xdim);
     e = metal_scan_point(g, e, cbp, ep, 3, l, g->xb, (size_t)n * xdim, "moe:dense-shared");
     enc_rmsnorm_n(g, e, g->xb, 0, g->xb, 0, g->gpn1[l],
                   n_embd, m->rms_eps, n, xdim, xdim);

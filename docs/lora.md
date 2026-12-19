@@ -757,11 +757,14 @@ server.
   which llama.cpp's converter writes from Clef's backbone, is accepted there.
   These models train adapters too, on the CPU
   ([section 15](#15-what-the-trainer-covers-and-what-it-refuses)).
-- **Fails closed.** A shape or rank mismatch, an unknown target, an
-  architecture the adapter path does not cover (the Mamba-2 hybrids, Gemma's
-  dual-branch MoE), or an adapter on a routed-expert FFN that the device path
-  cannot reach refuses the load by name, rather than serving a model that
-  ignored the adapter on some blocks.
+- **Gemma 4 MoE.** CPU and Metal can serve adapters on attention and the
+  dense branch of the feed-forward network. On CUDA builds, use `--gpu off`
+  for these adapters. The routed experts stay frozen.
+- **Removed sublayers.** An adapter may target any supported projection that
+  remains in the model. The loader names the missing projection if an
+  adapter targets a removed one.
+- **Load errors.** Runner rejects mismatched shapes or ranks, unknown
+  targets, Mamba-2 hybrids and adapters on routed experts.
 - The adapter is part of the engine's model identity, so a cached prompt prefix
   never crosses from one adapter to another.
 - The adapter and scale apply to every serving slot and to every reload after

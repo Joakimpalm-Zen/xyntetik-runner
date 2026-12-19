@@ -157,12 +157,3 @@ def test_metal_serves_an_adapter_on_the_device(fx, tmp_path, shape):
     assert re.search(r"gpu: adapter on device for \d+ blocks", err), err[-800:]
     assert _gap(cpu, gpu) < (1e-3 if shape == "e-series" else 1e-4), _gap(cpu, gpu)
     assert _gap(base, cpu) > 1e-2, _gap(base, cpu)
-
-
-def test_metal_refuses_an_adapter_on_the_dual_branch_ffn_as_the_cpu_does(fx, tmp_path):
-    subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", str(fx["moe"]), str(tmp_path / "ad")],
-                   check=True, cwd=ROOT, stdout=subprocess.DEVNULL)
-    for gpu in ("off", "99"):
-        p = _run(["-m", fx["moe"], "--gpu", gpu, "--lora", tmp_path / "ad.full.gguf", "-p", "hi", "-n", "1"])
-        assert p.returncode != 0
-        assert b"--lora does not cover the gemma-4 dual-branch FFN yet" in p.stderr

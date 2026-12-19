@@ -1284,8 +1284,10 @@ Limits, each refused rather than approximated: dense blocks only (MoE
 FFNs, the hybrid SSM families, gemma-4 E-series shared-KV/per-layer
 embeddings, fused-QKV exports and NextN heads are declined by name), one
 head width across the file (a non-zero entry that differs from the rest is
-heterogeneous geometry, not a removal), and no `--lora` or `runner train` on a
-removed file yet. `docs/sublayer-removal.md` has the design and the gates.
+heterogeneous geometry, not a removal). An adapter can target the
+projections that remain. Runner names any missing projection when loading
+an incompatible adapter. Training still refuses removed files.
+`docs/sublayer-removal.md` has the design and the gates.
 
 ### Published artifacts
 
@@ -3395,10 +3397,11 @@ decodes at 128 tok/s, against 90 before and 155 without the adapter, with the sa
 bytes (RTX 5070). On Metal a block with an adapter decodes on the split path, without the fused
 front kernel, so decode slows: 117 to 44 tok/s on that 135M (still above the CPU's 37),
 and 9.8 to 8.3 tok/s on Llama-3.2-3B Q4_K_M with a rank-16 adapter on Q and V of every
-block (the CPU decodes it at 5.7). Prefill barely moves in either case. Fails
-closed by name on shape/rank mismatches, unknown targets, the Mamba-2 hybrids and
-the gemma-4 MoE, and an adapter on a routed-expert FFN that the device path cannot reach,
-rather than serving a model that ignored the adapter on its offloaded blocks. A zero adapter is gated byte-identical to the bare base; a real
+block (the CPU decodes it at 5.7). Prefill barely moves in either case. On Gemma 4 MoE, CPU and Metal
+apply adapters to attention and the dense feed-forward branch. Use
+`--gpu off` on CUDA builds for these adapters. Runner rejects mismatched
+shapes or ranks, unknown targets, Mamba-2 hybrids and adapters targeting
+routed experts. A zero adapter is gated byte-identical to the bare base; a real
 adapter is gated against the merged-weights reference. The adapter id joins the engine's
 model identity, so cached prefixes never cross an adapter boundary. The adapter and
 scale apply to every serving slot and every reload after `/unload` or TTL expiry,

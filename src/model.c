@@ -13325,8 +13325,12 @@ static void gemma_moe_ffn(model_t *m, const layer_t *ly, int n, int xdim) {
         rmsnorm(xn, attn, ly->ffn_norm_w, n_embd, m->rms_eps);
         matvec_b(m->tp, m->hb,  dff, ly->w_gate, xn, n_embd, n_embd, dff, NULL, 1);
         matvec_b(m->tp, m->hb2, dff, ly->w_up,   xn, n_embd, n_embd, dff, NULL, 1);
+        // the dense branch's adapters (the routed experts carry none)
+        lora_hook(m, layer_idx, LW_GATE, m->hb, dff, xn, n_embd, n_embd, dff, 1);
+        lora_hook(m, layer_idx, LW_UP, m->hb2, dff, xn, n_embd, n_embd, dff, 1);
         for (int j = 0; j < dff; j++) m->hb[j] = gated_act(ACT_GELU, m->hb[j], m->hb2[j]);
         matvec_b(m->tp, mlp, n_embd, ly->w_down, m->hb, dff, dff, n_embd, NULL, 1);
+        lora_hook(m, layer_idx, LW_DOWN, mlp, n_embd, m->hb, dff, dff, n_embd, 1);
         rmsnorm(mlp, mlp, ly->ffn_post_norm1_w, n_embd, m->rms_eps);
         // --- routed experts: pre-norm the branch input (still needed as the
         //     expert FFN's own input — the router below uses a SEPARATE
@@ -13940,19 +13944,17 @@ bool model_lora_serve_supported(const model_t *m, char *why, size_t cap) {
                  "adapter: --lora PATH, or --serve with --adapter NAME=PATH");
         return false;
     }
-    if (m->n_removed > 0) {
-        // The hook sites assume every dense projection exists in every
-        // block; an adapter targeting a removed projection would bind to
-        // nothing. Refused until the hooks learn the per-block absence.
-        snprintf(why, cap, "--lora does not cover a model with removed "
-                 "sublayers yet (%d removed by --remove-sublayer)", m->n_removed);
+    // A removed sublayer's projections are absent from its block: lora_slot_base finds no base there, so the
+    // loader refuses an adapter naming one, and the block's skipped mixer or FFN reaches no hook. The gemma-4
+    // dual-branch FFN takes adapters on its dense branch (gemma_moe_ffn); the routed experts carry none.
+#ifdef RUNNER_GPU_CUDA
+    // the CUDA paths carry no hook on the dual-branch dense MLP: never bind one there silently
+    if (m->moe_gemma && m->gpu) {
+        snprintf(why, cap, "--lora on the gemma-4 dual-branch FFN is served on the CPU and on Metal; on this CUDA "
+                 "build run it with --gpu off");
         return false;
     }
-    if (m->moe_gemma) {
-        snprintf(why, cap, "--lora does not cover the gemma-4 dual-branch "
-                 "FFN yet");
-        return false;
-    }
+#endif
     return true;
 }
 

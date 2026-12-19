@@ -2,9 +2,7 @@
 
 Inference, serving an adapter and training one are three admission lists.
 The command reads the last two from the checks `--lora` and `--train` run, so
-the tests hold three shapes: a dense model that takes both, a routed-expert
-model that serves an adapter and cannot train one, and the gemma-4 dual-branch
-model that refuses both, each with its reason.
+the tests check the declared backend and compare a refusal with the loader.
 """
 import json
 import pathlib
@@ -63,14 +61,26 @@ def test_a_moe_router_outside_the_backward_does_not_train(fx):
     assert info["training"]["reason"] == "group-limited MoE routing"
 
 
+def test_dual_branch_adapters_report_the_serving_backend(fx):
+    exe, d = fx
+    info = _info(exe, d / "moe.gemma4-moe-hetero.gguf")
+    caps = json.loads(subprocess.check_output([exe, "--caps"]))
+    metal = (caps.get("gpu") or {}).get("backend") == "metal"
+    assert info["adapter_serving"]["supported"] is True
+    assert info["adapter_serving"]["reason"] is None
+    assert info["adapter_serving"]["device_kernels"] == ("metal" if metal else None)
+
+
 def test_the_refusal_is_the_loaders_own_sentence(fx):
     exe, d = fx
-    model = d / "moe.gemma4-moe-hetero.gguf"
+    model = d / "lfm2.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-lfm2.py", model],
+                   check=True, stdout=subprocess.DEVNULL)
     info = _info(exe, model)
     assert info["adapter_serving"]["supported"] is False
     assert info["adapter_serving"]["device_kernels"] is None
     reason = info["adapter_serving"]["reason"]
-    assert "gemma-4" in reason
+    assert "short-convolution" in reason
     # and --lora says the same thing when it is actually asked
     subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", str(d / "b.gguf")],
                    check=True, stdout=subprocess.DEVNULL)
