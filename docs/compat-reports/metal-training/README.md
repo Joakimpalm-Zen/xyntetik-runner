@@ -1,0 +1,77 @@
+# Repeating a Metal check
+
+Each report in this directory covers one GGUF or one ordered set of
+GGUF parts. The [support table](../../model-support.md#overview) links
+the chat and training results separately. The chat test compares one
+greedy answer to a saved answer. The training test compares four rank-8
+LoRA updates on the same weights and data, then reloads the adapters.
+Neither check measures task quality. See the file's numerical anchor in
+the support table for comparisons with publisher checkpoints and other
+engines.
+
+## Reproduce a standalone text run
+
+On a Mac with Metal, start at the repository root with a clean checkout.
+The training report gives the build commit for a successful training
+run. The Metal cell gives the commit for the chat comparison. When
+these differ, use the chat commit to include the saved response.
+
+```sh
+make -j6 STRICT=1 runner test-gpu-identity test-train-gpu
+./test-train-gpu
+row=gemma-4-12b-it-qat-q4_0
+model=models/gemma-4-12b-it-qat-q4_0.gguf
+./runner --info adapter -m "$model"
+python3 scripts/tier-smoke.py --row "$row" --model "$model" --backend metal
+./test-gpu-identity "$model" 99 32
+python3 scripts/metal-train-smoke.py --row "$row" --model "$model" --corpus-tokens
+```
+
+For a split GGUF keep all parts together, repeat `--model` in part order
+for the chat check and give the other commands the first part. The
+identity check skips a CPU fallback. A skip supplies no device evidence.
+For expert models, inspect both the free routing numbers and the
+arithmetic comparison using the CPU's expert choices.
+
+The training check uses the first eight text tokens from
+`tests/fixtures/gold-corpus-2k.txt` with `--corpus-tokens`. Omit that
+option to repeat a report with IDs 21, 31, 41, 51, 61, 71, 81 and 91.
+The script verifies the file hashes and recipe, checks every step for
+finite loss and a positive finite gradient norm, and requires Metal
+products in both directions on every step. The largest relative loss
+difference must be at most 0.0001. The script removes temporary adapters
+after checking that both change the scores.
+
+- `weight_placement` describes the recorded weight products. The host
+  handles the optimizer. A mixed run leaves some weights on CPU.
+- `adapter_backend` shows where the reloaded adapters ran. A model can
+  train with Metal and serve an adapter on CPU.
+- `adapter_score_delta` measures the largest absolute difference in
+  token log probability between the two adapters after reload.
+- For a row that refuses LoRA training, replace `--corpus-tokens` with
+  `--expect-refusal`. The two requests must report the reason from
+  `--info adapter` and leave both output directories empty.
+
+## Compare scoring routes
+
+For rows reporting the 143-position comparison, run both modes with
+the same input. Adjust the token and context counts for longer runs.
+
+```sh
+for mode in off auto
+do
+    ./runner -m "$model" --gpu "$mode" --score 5 --score-tokens 144 \
+        -f tests/fixtures/gold-corpus-2k.txt -c 512 -b 64 > "$mode-solo.json"
+    RUNNER_SCORE_CHUNKED=1 ./runner -m "$model" --gpu "$mode" \
+        --score 20 --score-tokens 144 -f tests/fixtures/gold-corpus-2k.txt \
+        -c 768 -b 64 > "$mode-batch.json"
+done
+```
+
+Check the route on stderr. The Metal arm must report Metal, every
+layer on device and no fallback for a full-device result. Check
+`paths.keep.rows_max` exceeds one in the batch run. Compare token IDs
+before comparing the picks. For each position, the
+[distribution comparison](../../../scripts/kld-compare-raw.py) uses the
+Metal distribution first and the CPU distribution second. A pick
+within 0.5 nats of the CPU's first choice counts toward margin agreement.

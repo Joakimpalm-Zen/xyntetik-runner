@@ -917,6 +917,7 @@ OVERVIEW_LEGEND = (
     "file's own `--info adapter` answer, where ✅ means the LoRA backward admits the file, "
     "not that training it gives good results. Links in Train show separate Metal checks. "
     "A pass covers four LoRA updates against CPU and an adapter reload. "
+    "[Repeat the checks](compat-reports/metal-training/README.md). "
     "Metal + CPU means some weight products stayed on CPU. Metal refused means both "
     "requests returned the expected error before writing an adapter. "
     "A family's line sums up every file of its "
