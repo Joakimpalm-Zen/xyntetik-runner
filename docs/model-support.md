@@ -388,12 +388,12 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Hemmingway</b>, 2 models: CPU ✅ · CUDA - · Metal - · Train ✅</summary>
+<summary><b>Hemmingway</b>, 2 models: CPU ✅ · CUDA - · Metal 🟨 1 of 4 · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Hemmingway-1 (HemmingwayAI)</b></td></tr>
-<tr><td><a href="#hemmingway-1-q4_k_m"><code>Hemmingway-1.Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.10.0<br>2026-11-01</td><td></td><td></td><td nowrap>✅ 1.10.0<br>2026-11-01</td></tr>
+<tr><td><a href="#hemmingway-1-q4_k_m"><code>Hemmingway-1.Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.10.0<br>2026-11-01</td><td></td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/hemmingway-1-q4_k_m.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td><a href="#hemmingway-1-q8_0"><code>Hemmingway-1.Q8_0.gguf</code></a></td><td nowrap>✅ 1.10.0<br>2026-11-01</td><td></td><td></td><td nowrap>✅ 1.10.0<br>2026-11-01</td></tr>
 <tr><td colspan="5"><b>Hemmingway-1.5 (HemmingwayAI)</b></td></tr>
 <tr><td><a href="#hemmingway-1.5-q4_k_m"><code>HemmingwayAI_Hemmingway-1.5-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.10.0<br>2026-11-01</td><td></td><td></td><td nowrap>✅ 1.10.0<br>2026-11-01</td></tr>
@@ -1455,15 +1455,15 @@ Text path, a third party's Q4_K_M, which fails the fidelity bar: against the pub
 - **Features claimed:** text. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** All four files against HemmingwayAI's BF16 weights computed in float32 on the CPU (transformers' Qwen3_5ForCausalLM, gold-logits.py --upcast-at-use, 2,000 positions at stride 1 over gold-corpus-2k, token-id keyed at every position, the Runner sides from chunked score files): Hemmingway-1 Q4_K_M 0.248 mean KLD / 84.5% top-1 / 91.6% margin-qualified (CUDA and CPU not distinguishable), Hemmingway-1 Q8_0 0.0106 / 98.15% / 99.54%, Hemmingway-1.5 Q4_K_M 0.0203 / 95.55% / 99.72% (CUDA and CPU not distinguishable), Hemmingway-1.5 Q8_0 0.0021 / 99.1% / 99.93%. Every template (two HF, four GGUF) is byte-identical to Qwen/Qwen3.8-27B's, the qwen38 conformance oracle. Record: docs/compat-reports/hemmingway-reference-2026-11-01/README.md.
 - **Context tested:** 2048.
-- **Known limitations:** No fidelity claim: the file fails the bar and the distance is in the file, not the arithmetic (CPU and CUDA score it alike). This conversion quantizes the Gated DeltaNet gates (ssm_alpha, ssm_beta) that Hemmingway-1.5's files keep in F32; consistent with the gap, not proven. No llama.cpp column.
-- **Still missing:** A llama.cpp column (not measured: validation only, non-commercial); the Metal cell; task quality.
+- **Known limitations:** No fidelity claim: the file fails the bar and the distance is in the file, not the arithmetic (CPU and CUDA score it alike). This conversion quantizes the Gated DeltaNet gates (ssm_alpha, ssm_beta) that Hemmingway-1.5's files keep in F32; consistent with the gap, not proven. No llama.cpp column. All 64 layers ran on Metal. In the device identity check, the mean absolute logit difference was 1.87e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 143/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 7.03e-06). Across the 2,000 archived reference positions, Metal matched the top token by decoded spelling at 1,995 positions against the saved CPU run and 1,692 against the publisher's float32 reference. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 497 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal.
+- **Still missing:** A llama.cpp column (not measured: validation only, non-commercial); task quality.
 - **Evidence:** [docs/compat-reports/hemmingway-reference-2026-11-01/README.md](compat-reports/hemmingway-reference-2026-11-01/README.md).
 - **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.10.0 on 2026-11-01.
 - **CPU:** ✅ v1.10.0 2026-11-01 on linux-x86_64-cuda at commit `b09cd0bee1b2`, output sha256 `4a058fe55ddc5228`, [pin](../tests/compatibility/tier-smoke/hemmingway-1-q4_k_m.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ☐ not run
-- **Metal:** ☐ not run
-- **LoRA training:** supported (runner 1.10.0, 2026-11-01).
-- **LoRA adapter serving:** supported (runner 1.10.0, 2026-11-01).
+- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `49ff9a2d90b7`, output sha256 `4a058fe55ddc5228`, [pin](../tests/compatibility/tier-smoke/hemmingway-1-q4_k_m.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-19).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
 
 <a id="hemmingway-1-q8_0"></a>
 ##### `Hemmingway-1.Q8_0.gguf`
