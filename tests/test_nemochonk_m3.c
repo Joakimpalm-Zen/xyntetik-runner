@@ -7,6 +7,8 @@
 #include "nemochonk_model.h"
 #include "test_stdout.h"
 #include "compat.h"
+#include "envelope.h"
+#include "tokenizer.h"
 #include "fp16.h"
 #include "gpu.h"
 #include "model.h"
@@ -841,9 +843,70 @@ static void test_end_to_end_hot_warm_invariance(void) {
     nc_m3_synth_clean(dir);
 }
 
+// Optional published-file check. Each digest covers the sequence of binary SHA-256 digests of
+// the raw float32 rows, which lets the test release each batch without a 2.4 GB output file.
+// The CPU baseline and the separate formatter check are in the NemoChonk compatibility report.
+static int check_95b_logits(const char *backend, const char *path) {
+    enum { DENSE = 2048, SPARSE = 256, N = DENSE + SPARSE, BATCH = 64, VOCAB = 262144 };
+    const bool cpu = !strcmp(backend, "cpu");
+    if (!cpu && strcmp(backend, "metal")) return 1;
+    char digest[65];
+    if (!envelope_file_sha256(path, digest) ||
+        strcmp(digest, "665402a6e147818dce7bf86423c3665c0b0d7bc9fbec5b9444882eabe08d953b")) {
+        fprintf(stderr, "expected the published NemoChonk 95B Q8_0 MXFP4 file\n");
+        return 1;
+    }
+
+    model_params mp = { .n_ctx = N, .n_batch = BATCH, .n_threads = 6, .no_mtp = true,
+                        .gpu_mode = cpu ? GPU_OFF : GPU_AUTO, .hot_experts_given = true, .hot_experts = 512 };
+    model_t m = {0};
+    assert(model_load(&m, path, &mp));
+    assert(!strcmp(model_backend_name(&m), backend) && model_layer_count(&m) == 40 && m.n_vocab == VOCAB);
+    assert(model_gpu_layer_count(&m) == (cpu ? 0 : 40));
+    assert(model_nemochonk_moe_host_layers(&m) == (cpu ? 28 : 0));
+    assert(model_nemochonk_moe_hot_total(&m) == (cpu ? 0 : 28 * 512));
+
+    FILE *f = fopen("tests/fixtures/gold-corpus-2k.txt", "rb");
+    assert(f);
+    char text[65536];
+    size_t bytes = fread(text, 1, sizeof text, f);
+    assert(bytes && feof(f) && !ferror(f));
+    fclose(f);
+    tokenizer tok;
+    assert(tokenizer_init(&tok, &m.gf));
+    int32_t ids[N];
+    assert(tok_encode_n(&tok, text, bytes, ids, N, true, false) == N);
+    tokenizer_free(&tok);
+    envelope_data_sha256(ids, sizeof ids, digest);
+    assert(!strcmp(digest, "02720d44fcf432bfca5c53e15c44b9398cc3a402ba9acb854dc74e9b97ff6bd2"));
+
+    uint8_t rows[N][32];
+    for (int pos = 0; pos < N; pos += BATCH) {
+        assert(model_forward_batch_keep(&m, ids + pos, BATCH, pos));
+        assert(model_nemochonk_last_ok(&m));
+        for (int j = 0; j < BATCH; j++) {
+            const float *logits = model_spec_row_logits(&m, j);
+            assert(logits);
+            envelope_data_sha256_raw(logits, VOCAB * sizeof(float), rows[pos + j]);
+        }
+        if (pos + BATCH == DENSE || pos + BATCH == N) {
+            const bool sparse = pos + BATCH == N;
+            int n = sparse ? SPARSE : DENSE;
+            envelope_data_sha256(rows + (sparse ? DENSE : 0), (size_t)n * sizeof rows[0], digest);
+            printf("%s %s: %d rows x %d logits, digest %s\n", backend, sparse ? "sparse" : "dense", n, VOCAB, digest);
+            assert(!strcmp(digest, sparse ? "bf2a2de29b9542980230d0d30c51eaa11eb75853140e7809f5ad1b5315cf8f92"
+                                          : "71df5799711b74325ce3ac3e10f9c4b3fbb156e9053401365449dfc8a2ddb799"));
+        }
+    }
+    model_free(&m);
+    if (!cpu) assert(gpu_live_buffers() == 0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     test_stdout_by_line();
     f16_init();
+    if (argc == 4 && !strcmp(argv[1], "--check-95b-logits")) return check_95b_logits(argv[2], argv[3]);
     if (argc == 3 && !strcmp(argv[1], "--write-fixture")) {
         char dir_tmpl[] = "test-nemochonk-fixture-XXXXXX";
         char *dir = mkdtemp(dir_tmpl);
@@ -854,6 +917,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (argc != 1) return 1;
     test_mxfp4_canonical_zero_ulp();
     test_gdp_recurrence_and_wy();
     test_end_to_end_hot_warm_invariance();

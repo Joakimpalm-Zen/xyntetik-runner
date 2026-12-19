@@ -85,10 +85,49 @@ python3 scripts/nemochonk-vectors.py tekken.json > vectors.json &&
 make STRICT=1 test-nemochonk-m2 NEMOCHONK_GGUF="$MODEL" NEMOCHONK_M2_VECTORS=vectors.json
 ```
 
+## Comparing the full vocabulary on CPU and Metal
+
+On 2026-12-19, the published text GGUF ran on an M5 Mac 128 GB with
+all 40 trunk blocks and all 14,336 routed experts on Metal. This was
+the test path from `4925a63`, with the drafter disabled. The reference
+was the CPU path from `d557edb`. This checks agreement between two
+executions of the same quantized file. The publisher's float32 model
+remains a separate comparison.
+
+The first 2,304 token IDs of `tests/fixtures/gold-corpus-2k.txt`,
+including BOS, matched Mistral's Tekken v15 formatter. With batches of
+64, every raw float32 logit matched CPU byte for byte. The digest below
+covers the raw bytes in position order, then vocabulary order, on a
+little-endian host.
+
+| Attention | Positions | Identical logits | SHA-256 of raw logits |
+|---|---:|---:|---|
+| Dense | 0–2,047 | 536,870,912 | `443302c16fea7b75da457d24f15c37415a9a5656be1317031f2fc9eb9a24713d` |
+| Sparse | 2,048–2,303 | 67,108,864 | `ef427dcf450c0529b34b06779f35368f04accd0c922257962c4d3f11b00ada75` |
+
+The optional check uses the same rows. It hashes each row individually,
+then hashes the binary digests in each range so it can discard every
+batch after checking it. It verifies the file digest, token IDs, backend,
+layer count and expert placement before comparing the two ranges.
+From the repository root with `MODEL` set to the published GGUF, run
+
+```sh
+make STRICT=1 test-nemochonk-m3-bin
+./test-nemochonk-m3-bin --check-95b-logits cpu "$MODEL"
+RUNNER_TEST_NC_METAL=1 ./test-nemochonk-m3-bin --check-95b-logits metal "$MODEL"
+```
+
+With 60 of 512 experts per layer on Metal, 1,680 were on the device
+and 12,656 stayed on CPU. Both this split and full device placement
+matched the CPU's top 20 and target log probabilities at all 143
+positions in single-row and batched scoring. Full device placement
+also reproduced the 354-token CPU chat response and the 779 bytes of
+answer text pinned on CUDA.
+
 ## Not measured
 
 - The publisher's own float32 implementation, and any other engine.
 - Quality across the full 262,144-token window, and any context above it.
-- Metal, Windows, and a CPU-only run of the whole model.
+- Windows and the full context window on Metal.
 - The quality of generated code. The coding comparison measured speed and
   token agreement only.
