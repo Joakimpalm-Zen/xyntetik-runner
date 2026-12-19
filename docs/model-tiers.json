@@ -2691,11 +2691,11 @@
         "fp32_reference": "infeasible",
         "anchor": "anchor: agreement with another engine, not fidelity. The family's only member is 30B (120 GB in float32). Against the unmodified BF16 parent: 97.74% / 0.04810 on a held-out split.",
         "context": null,
-        "limitations": null,
+        "limitations": "Text only. Runner omits the vision encoder. Metal ran all 52 layers. Mean absolute logit error was 4.61e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 7.12e-05). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 141/143 positions exactly and 143/143 within 0.5 nats on both sides. Over 2,176 batched predictions, 2,176 matched CPU exactly and 2,176 agreed within 0.5 nats. Beyond the 2,048-token local attention window, 128/128 matched exactly (mean top-20 KLD 6.54e-07). With default sampling, the live Metal server passed 4/6 native atem tool protocol checks (cases A, B and C in buffered and streaming mode). In case C, both modes made the call and omitted the requested introductory prose. At temperature zero, CPU and Metal returned identical calls without the requested prose. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 417 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "MANUAL.md#published-artifacts"
         ],
-        "missing": "Backend rows; pinned output; a live tool-protocol run."
+        "missing": "Tool task quality and a pinned chat response on CPU."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -2722,7 +2722,35 @@
           "ran": "runner -m Muse-Glimmer-30B-surgical-4p75-Q4_K.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/muse-glimmer-30b-surgical-4p75-q4_k.linux-x86_64-cuda.cuda.txt"
         },
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "6957bc543cdd3ab9d57bdab13c889d96ac12fb74",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "9d806b71f48e104936d76546368d29de2d4b4e73b9ad3c80becb20dc7af76231",
+          "ran": "runner -m Muse-Glimmer-30B-surgical-4p75-Q4_K.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/muse-glimmer-30b-surgical-4p75-q4_k.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "747cabecac86bc557463026554662d0ce9855182660d1aab9f5ff657a40fbe1d",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "6957bc543cdd3ab9d57bdab13c889d96ac12fb74",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "lora": {
         "training": {
@@ -2733,8 +2761,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.5.1",
-        "date": "2026-10-24"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
       },
       "transitions": [
         {
@@ -2750,7 +2778,12 @@
           "last_validated_release": "1.5.1"
         }
       ],
-      "published_exception": "Policy decision 2026-10-27: Tier 1 follows pull; 298 downloads in 30 days, under the 1,000 bar."
+      "published_exception": "Policy decision 2026-10-27: Tier 1 follows pull; 298 downloads in 30 days, under the 1,000 bar.",
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "muse-glimmer-30b-surgical-6p34-q8_0",
