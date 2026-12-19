@@ -18,7 +18,7 @@
 // R8.21 adds the DeltaNet recurrence's device calls (dn_check below).
 //
 // Skips (not passes) without a CUDA device. Prints each type's throughput. A Metal build runs its own arm instead
-// (metal_products_gate, below): the six types with Metal training kernels, both products the CPU's bytes.
+// (metal_products_gate, below): the supported types against double references and the CPU kernels.
 #include "runner.h"
 #include "pmath.h"
 #include "train_lr.h"
@@ -2194,11 +2194,18 @@ static void metal_edge_blocks(int type, uint8_t *w, uint64_t nbytes) {
             if (v == 3) memset(b + 2, 0, 32);                    // a zero block
             if (v == 4) put16(b, 0x7BFF);                        // the largest fp16 scale
             if (v == 5) put16(b, 0x0001);                        // the smallest
-        } else if (type == T_Q4_K) {
-            if (v == 1) { memset(b + 4, 0xFF, 140); }            // every scale and min 63, every code 15
-            if (v == 2) { memset(b + 4, 0x00, 140); }            // a zero block (scales, mins, codes 0)
+        } else if (type == T_Q4_K || type == T_Q5_K) {
+            if (v == 1) { memset(b + 4, 0xFF, ts - 4); }            // every scale and min 63, every code 15 or 31
+            if (v == 2) { memset(b + 4, 0x00, ts - 4); }            // a zero block (scales, mins, codes 0)
             if (v == 3) { put16(b, 0x7BFF); put16(b + 2, 0x7BFF); }
             if (v == 4) { put16(b, 0x0001); put16(b + 2, 0x0001); }
+        } else if (type == T_IQ3_S) {
+            // The first and last grid entries, all sign bits and both scale nibbles.
+            if (v == 1) memset(b + 2, 0xFF, ts - 2);
+            if (v == 2) memset(b + 2, 0, ts - 2);
+            if (v == 3) put16(b, 0);
+            if (v == 4) put16(b, 0x7BFF);
+            if (v == 5) put16(b, 0x0001);
         } else if (type == T_Q6_K) {
             if (v == 1) { memset(b, 0xFF, 192); memset(b + 192, 127, 16); }   // code 31, scale 127
             if (v == 2) { memset(b, 0x00, 192); memset(b + 192, 0x80, 16); }  // code -32, scale -128
@@ -2226,6 +2233,7 @@ static int metal_products_gate(model_t *m) {
     static const struct { int type; const char *name; int f16[2]; bool cpu_order; } MT[] = {
         { T_F32, "f32", {-1, -1}, true }, { T_F16, "f16", {-1, -1}, true }, { T_BF16, "bf16", {-1, -1}, true },
         { T_Q8_0, "q8_0", {0, -1}, true }, { T_Q4_K, "q4_K", {0, 2}, true }, { T_Q6_K, "q6_K", {208, -1}, true },
+        { T_Q5_K, "q5_K", {0, 2}, false }, { T_IQ3_S, "iq3_s", {0, -1}, false },
     };
     static const struct { int n_in, n_out, B; } SH[] = {
         { 256, 1, 1 }, { 256, 7, 8 }, { 256, 33, 9 }, { 768, 100, 16 }, { 512, 100, 77 },
@@ -2239,7 +2247,7 @@ static int metal_products_gate(model_t *m) {
     float *z0 = malloc(sizeof(float) * MAXB * MAXI), *zp = malloc(sizeof(float) * MAXB * MAXI);
     for (int i = 0; i < MAXB * MAXO; i++) dy[i] = i % 7 == 0 ? 0.0f : frnd();   // the chain's zero skip
     for (int i = 0; i < MAXB * MAXI; i++) { dx0[i] = frnd(); x[i] = frnd(); }
-    void *keep[64] = {0};
+    void *keep[(sizeof MT / sizeof *MT) * (sizeof SH / sizeof *SH) + 1] = {0};
     int nk = 0;
     for (size_t k = 0; k < sizeof MT / sizeof *MT; k++) {
         double worst_t = 0, worst_f = 0;

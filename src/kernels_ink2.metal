@@ -233,20 +233,27 @@ static inline float tmvt_w_q8_0(device const uchar *r, int i) {
     device const uchar *b = r + (i / 32) * 34;
     return (float)*(device const half *)b * (float)as_type<char>(b[2 + i % 32]);
 }
-// block_q4_K: fp16 d, fp16 dmin, 12 bytes of 6-bit scales and mins, 128 bytes of nibbles (144 bytes); dequant_row
-// (quants.c dq_q4_K): d1 * q - m1 with d1 = d * sc, m1 = dmin * mn, element 64c + l the low nibble of qs[32c + l]
-// and 64c + 32 + l its high one, sub-block 2c and 2c + 1
+// Q4_K and Q5_K share a scale/min pair per 32 weights. Q5_K inserts
+// 32 high-bit bytes before the nibbles, one bit per sub-block.
+static inline float tmvt_qk(device const uchar *b, int i, bool five) {
+    const int j = (i % 256) / 32, l = i % 32;
+    uchar sc, mn;
+    get_scale_min_k4(j, b + 4, &sc, &mn);
+    const uchar qb = b[(five ? 48 : 16) + 32 * (j / 2) + l];
+    uint q = (j & 1) ? qb >> 4 : qb & 15;
+    if (five) q |= ((b[16 + l] >> j) & 1) << 4;
+    return (iq_f16(b) * sc) * float(q) - iq_f16(b + 2) * mn;
+}
 static inline float tmvt_w_q4_K(device const uchar *r, int i) {
-    device const uchar *b = r + (i / 256) * 144;
-    const int e = i % 256, c = e / 64, hi = (e % 64) / 32, l = e % 32, j = 2 * c + hi;
-    device const uchar *s = b + 4;
-    uint sc, mn;
-    if (j < 4) { sc = s[j] & 63; mn = s[j + 4] & 63; }
-    else { sc = (s[j + 4] & 0xF) | ((s[j - 4] >> 6) << 4); mn = (s[j + 4] >> 4) | ((s[j] >> 6) << 4); }
-    const uchar qb = b[16 + 32 * c + l];
-    const float q = (float)(hi ? qb >> 4 : qb & 0xF);
-    const float d1 = (float)*(device const half *)b * (float)sc, m1 = (float)*(device const half *)(b + 2) * (float)mn;
-    return d1 * q - m1;
+    return tmvt_qk(r + (i / 256) * 144, i, false);
+}
+static inline float tmvt_w_q5_K(device const uchar *r, int i) {
+    return tmvt_qk(r + (i / 256) * 176, i, true);
+}
+static inline float tmvt_w_iq3_s(device const uchar *r, int i) {
+    float w[8];
+    iq3s_dec8(r + (i / 256) * 110, (i / 32) & 7, (i / 8) & 3, w);
+    return w[i & 7];
 }
 // block_q6_K: 128 bytes of low nibbles, 64 of high bit pairs, 16 int8 scales, fp16 d (210 bytes); dequant_row
 // (quants.c dq_q6_K): d * sc * q, in that order, for each 128-element half's four 32-element quarters
@@ -286,6 +293,8 @@ TMVT_KERNEL(k_tmvt_bf16, tmvt_w_bf16)
 TMVT_KERNEL(k_tmvt_q8_0, tmvt_w_q8_0)
 TMVT_KERNEL(k_tmvt_q4_K, tmvt_w_q4_K)
 TMVT_KERNEL(k_tmvt_q6_K, tmvt_w_q6_K)
+TMVT_KERNEL(k_tmvt_q5_K, tmvt_w_q5_K)
+TMVT_KERNEL(k_tmvt_iq3_s, tmvt_w_iq3_s)
 
 // --train-gpu's forward product in the CPU's own order (Metal training): y[t][j] = vec_dot(row j, x[t]) exactly as
 // quants.c's arm64 kernel computes it, the dot every column of the CPU trainer's products takes (t_mv_exact: one

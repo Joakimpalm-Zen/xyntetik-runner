@@ -1677,8 +1677,8 @@ $(TEST_MVT): $(TEST_MVT_SRC) $(HDR) test.gguf test-q8.gguf test-bf16.gguf
 
 # R8.19: the training context's products for every weight type on random
 # blocks: the transposed product the CPU chain's bytes, the forward product
-# batch-invariant; on a Metal build its Metal arm (the six types with Metal
-# training kernels, both products the CPU's bytes); skips without a device
+# batch-invariant; on a Metal build its Metal arm (the supported types against
+# double references and the CPU kernels); skips without a device
 TEST_TRAIN_GPU_SRC = tests/test_train_gpu.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
                   $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ) $(TRAIN_LR_OBJ)
 $(TEST_TRAIN_GPU): $(TEST_TRAIN_GPU_SRC) $(HDR) tests/dn_ref.h tests/attn_ref.h
