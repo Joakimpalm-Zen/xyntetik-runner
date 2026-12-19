@@ -120,14 +120,11 @@ static inline const arch_desc *arch_rows(size_t *n) {
         { .name = "mistral3", .id = ARCH_MISTRAL3 },
         // OLMo 2 / OLMo 3 (R4.50): CPU (R4.50.1), Metal (R4.50.4) and CUDA (R4.50.5)
         { .name = "olmo2", .id = ARCH_OLMO2, .rope_neox = true },
-        // CUDA runs both forms (R4.4.5 c1 naive, c2 absorbed)
         { .name = "inkling2_loop", .id = ARCH_INKLING2_LOOP,
           .cpu_only = "Inkling 2 Mini runs on its own serial float32 engine "
                       "(src/inkling2.c), which has no GPU path" },
         { .name = "nemochonk", .id = ARCH_NEMOCHONK, .hybrid_typed = true },
-        { .name = "deepseek2", .id = ARCH_DEEPSEEK2, .rope_neox = true,
-          .cpu_only_noncuda = "deepseek2 (multi-head latent attention) is validated on "
-                              "the CPU only; its GPU path is not checked yet" },
+        { .name = "deepseek2", .id = ARCH_DEEPSEEK2, .rope_neox = true },   // CUDA and Metal both forms (metal.m)
         // scalar multipliers and logit softcapping the generic math lacks
         { .name = "gemma", .id = ARCH_GEMMA, .rope_neox = true,
           .refused = "it would load but produce incorrect output without its "

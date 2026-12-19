@@ -4963,8 +4963,8 @@ endif
 	@# device, exact on the host against the dense oracle by construction
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-moe-fixture.shexp.gguf
 	@# deepseek2's multi-head latent attention on the device (R4.4.5 c1, c2),
-	@# CPU against CUDA on the toy fixture in both forms: the absorbed one
-	@# (the default) and the naive one (RUNNER_MLA_NAIVE=1)
+	@# CPU against the device (CUDA, or Metal) on the toy fixture in both
+	@# forms: the absorbed one (the default) and the naive one (RUNNER_MLA_NAIVE=1)
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2.gguf
 	RUNNER_MLA_NAIVE=1 $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2.gguf
 	@# the absorbed MLA decode (R3.31): DeepSeek-V2-Lite's geometry, 16 heads
@@ -4973,6 +4973,11 @@ endif
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2-wide.gguf 99 32 512
 	GPU_ID_KV=q8 $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2-wide.gguf 99 32 512
 	RUNNER_MLA_NAIVE=1 $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2-wide.gguf 99 32 512
+ifeq ($(GPU_SRC),src/metal.m)
+	@# The expanded cache repeats a rope key across heads. Compare both
+	@# sides of the split cache with the CPU, including the scale checks.
+	RUNNER_MLA_NAIVE=1 GPU_ID_KV=k8v4 $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2-wide.gguf 99 32 512
+endif
 	@# the same fixture at the default bounds: free routing answers to 2e-3,
 	@# the pinned run to 1e-3 (a min() against 1e-3 once held both to 1e-3,
 	@# and every fixture run sets GPU_ID_LIMIT, so only a real file showed it)

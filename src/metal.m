@@ -54,6 +54,7 @@ typedef struct {
     id<MTLComputePipelineState> p_head_sigmul, p_gelu_erf;   // spark2_5
     id<MTLComputePipelineState> p_moe_route, p_moe_actmul, p_moe_sum, p_trace_copy;
     id<MTLComputePipelineState> p_moe_route_replay;
+    int           moe_renorm;   // the router's renormalisation (expert_weights_norm), k_moe_route's flag
     id<MTLComputePipelineState> p_mv[METAL_TYPE_SLOTS];       // indexed by ggml type
     id<MTLComputePipelineState> p_mm[METAL_TYPE_SLOTS];       // tiled prefill GEMM
     id<MTLComputePipelineState> p_mvf[METAL_TYPE_SLOTS];      // fast decode matvec
@@ -88,6 +89,9 @@ typedef struct {
     // [0, kv_mapped) of that region, row 0 at byte kreg_in[l] / vreg_in[l].
     uint8_t      *kv_host_k, *kv_host_v;
     size_t        kv_host_k_len, kv_host_v_len;   // page-rounded
+    // the absorbed multi-head latent attention's one table (model_kv_v_shared): V reads the K row, so the V host
+    // allocation and every V region ARE K's (one allocation, one store, one free)
+    bool          kv_v_shared;
     id<MTLBuffer> *kreg, *vreg;
     uint64_t     *kreg_in, *vreg_in;
     int           kv_mapped;     // rows every region covers (clamped to its own rows)
@@ -117,6 +121,13 @@ typedef struct {
     id<MTLComputePipelineState> p_lf_conv, p_lf_ring;   // LFM2's short convolution (R3.42)
     id<MTLComputePipelineState> p_relu2;   // nemotron_h's gate-less MLP
     id<MTLComputePipelineState> p_xielu;   // Apertus's gate-less MLP
+    // deepseek2's multi-head latent attention (kernels.metal k_mla_*): the layout steps around the shared attention
+    // kernels, both forms; mla is their per-column scratch (metal_mla_cols), mla_kvn / mla_kvb per layer the latent's
+    // RMS norm and (the absorbed form) kv_b dequantized, as the CPU holds them
+    id<MTLComputePipelineState> p_mla_q_naive, p_mla_kv_naive, p_mla_pack, p_mla_q_absorb, p_mla_k_absorb,
+                                p_mla_out_absorb, p_mla_mv_f32;
+    id<MTLBuffer> mla;
+    id<MTLBuffer> *mla_kvn, *mla_kvb;   // per layer (METAL_LAYER_TABLES)
     id<MTLBuffer> dn_qkv, dn_z, dn_braw, dn_araw, dn_aux, dn_y;
     id<MTLBuffer> dn_conv, dn_state;
     id<MTLBuffer> *dn_cw, *dn_dt, *dn_A, *dn_nw;   // per layer, nil off recurrent layers
@@ -160,7 +171,8 @@ static void lora_dev_release(gpu_t *g);
     X(attn_norm) X(ffn_norm) X(bq) X(bk) X(bv) X(bo) X(qn) X(kn) X(sinks) \
     X(gib) X(geb) X(ueb) X(deb) X(ppn) X(pan) X(pfn)                      \
     X(gpn1) X(gprn2) X(gpn2) X(ggis) X(gdsc)                              \
-    X(dn_cw) X(dn_dt) X(dn_A) X(dn_nw) X(dn_cb) X(dn_D)
+    X(dn_cw) X(dn_dt) X(dn_A) X(dn_nw) X(dn_cb) X(dn_D)                   \
+    X(mla_kvn) X(mla_kvb)
 
 // mirrors struct mv_args in kernels.metal — keep the field order in step
 typedef struct { int n_in, n_out; uint64_t w_off; int has_bias;
@@ -208,6 +220,8 @@ typedef struct { int n_embd, n_head, n_kv, head_dim, half_dim, pos, neox;
 typedef struct { int n_in, n_out; uint64_t g_off, u_off, estride_g, estride_u;
                  int xs, has_bias, act, slots_per_token, ys; } moe_gua_args;
 typedef struct { int head_dim, n_heads, half_dim, pos, neox; float mscale; int stride; } rope_args;
+// mirrors struct mla_args in kernels.metal — keep the field order in step
+typedef struct { int n, H, r, rd, hd, qk, qn, vd, q_dim, kv_dim, xdim; } mla_args;
 typedef struct { int head_dim, n_head, n_head_kv, n_ctx, pos; uint64_t l_off; float scale; int q8, window, has_sinks;
                  int q_stride, att_stride, out_stride, kv_rows; uint64_t v_off; int vq8; } attn_args;
 typedef struct { int head_dim, n_head, n_head_kv, n_ctx, pos; uint64_t l_off; float scale;
@@ -314,7 +328,8 @@ static uint64_t metal_kv_bytes_at(const model_t *m, int layers, int rows) {
     for (int l = 0; l < layers && l < m->n_layer; l++) {
         if (model_kv_owner(m, l) != l) continue;
         size_t e = (size_t)metal_kv_region_rows(m, l, rows) * (size_t)model_kv_dim(m, l);
-        b += (uint64_t)model_k_bytes_of(m, e) + (uint64_t)model_v_bytes_of(m, e);
+        b += (uint64_t)model_k_bytes_of(m, e);
+        if (!model_kv_v_shared(m)) b += (uint64_t)model_v_bytes_of(m, e);
     }
     return b;
 }
@@ -365,7 +380,10 @@ static bool metal_kv_map(gpu_t *g, const model_t *m, int rows) {
                                   model_k_byte_off(m, l), klen, &ik[l]);
             ok = nk[l] != nil;
         }
-        if (ok && vlen) {
+        if (ok && g->kv_v_shared) {
+            nv[l] = [nk[l] retain];   // the same rows (model_v_byte_off is K's offset in the one table)
+            iv[l] = ik[l];
+        } else if (ok && vlen) {
             nv[l] = metal_kv_wrap(g->dev, g->kv_host_v, g->kv_host_v_len,
                                   model_v_byte_off(m, l), vlen, &iv[l]);
             ok = nv[l] != nil;
@@ -443,13 +461,16 @@ static void gpu_release_state(gpu_t *g, int n_layer) {
     [g->p_lf_conv release]; [g->p_lf_ring release];
     [g->p_relu2 release];
     [g->p_xielu release];
+    [g->p_mla_q_naive release]; [g->p_mla_kv_naive release]; [g->p_mla_pack release];
+    [g->p_mla_q_absorb release]; [g->p_mla_k_absorb release]; [g->p_mla_out_absorb release]; [g->p_mla_mv_f32 release];
+    [g->mla release];
     [g->p_lora_a release]; [g->p_lora_b release];
     metal_replay_flush(g);
     lora_dev_release(g);
     for (int i = 0; i < g->n_wbuf; i++) [g->wbuf[i] release];
     metal_kv_unmap(g, n_layer);
     metal_kv_host_free(g->kv_host_k, g->kv_host_k_len);
-    metal_kv_host_free(g->kv_host_v, g->kv_host_v_len);
+    if (!g->kv_v_shared) metal_kv_host_free(g->kv_host_v, g->kv_host_v_len);
     g->kv_host_k = g->kv_host_v = NULL;
     id<MTLBuffer> bufs[] = { g->x, g->xb, g->xb2,
                              g->q, g->kt, g->vt, g->hb, g->hb2, g->att,
@@ -714,6 +735,27 @@ static bool metal_dn_scratch(gpu_t *g, model_t *m, size_t nb) {
 // gpu_forward_batch for larger batches, so a buffer added here exists in both
 // (two lists once drifted and single-token sessions ran on nil bindings;
 // `make test-metal-decode-only` holds it).
+// deepseek2's per-column scratch (g->mla), region by region as mla_project lays the CPU's out: the kv_a output
+// [r + rd], the normed latent [r], kv_b's output [H * (qn + vd)], the raw Q of the absorbed form [H * qk], and the
+// heads' values packed for attn_output [H * vd]; each region starts on a 64-float boundary (metal_mla_off)
+static size_t metal_mla_pad(size_t f) { return (f + 63) & ~(size_t)63; }
+static size_t metal_mla_cols(const model_t *m) {
+    size_t r = (size_t)m->mla_kv_lora, rd = (size_t)m->rope_dim, H = (size_t)m->n_head;
+    size_t qk = (size_t)m->mla_qk, vd = (size_t)m->mla_v_dim, kvw = qk - rd + vd;
+    return metal_mla_pad(r + rd) + metal_mla_pad(r) + metal_mla_pad(H * kvw) +
+           metal_mla_pad(m->mla_absorb ? H * qk : 1) + metal_mla_pad(H * vd);
+}
+// region k's offset in floats for a forward of n columns (the regions in order, each n rows of its width)
+enum { MLA_KVA, MLA_LAT, MLA_KVO, MLA_QR, MLA_OUT };
+static size_t metal_mla_off(const model_t *m, int n, int region) {
+    size_t r = (size_t)m->mla_kv_lora, rd = (size_t)m->rope_dim, H = (size_t)m->n_head;
+    size_t qk = (size_t)m->mla_qk, vd = (size_t)m->mla_v_dim, kvw = qk - rd + vd;
+    size_t w[4] = { r + rd, r, H * kvw, m->mla_absorb ? H * qk : 1 };
+    size_t off = 0;
+    for (int k = 0; k < region; k++) off += metal_mla_pad((size_t)n * w[k]);
+    return off;
+}
+
 static bool metal_ensure_batch(gpu_t *g, model_t *m, int n) {
     if (!g || n <= g->batch_cap) return true;
     // eligibility keeps heterogeneous models off this path, but size off the
@@ -848,6 +890,12 @@ static bool metal_ensure_batch(gpu_t *g, model_t *m, int n) {
         g->moe_sh = moe_sh; g->moe_shl = moe_shl;
     }
     if (metal_recurrent(m) && !metal_dn_scratch(g, m, nb)) return false;
+    if (m->deepseek2) {
+        id<MTLBuffer> mla = new_f32_scratch(g->dev, nb * metal_mla_cols(m));
+        if (!metal_buffer_ok(mla)) { release_buf(mla); return false; }
+        release_buf(g->mla);
+        g->mla = mla;
+    }
     g->batch_cap = n;
     return true;
 }
@@ -1048,7 +1096,10 @@ static bool metal_moe_supported(const model_t *m) {
         ADMIT_SAY( "gpu: LatentMoE has no Metal path, using CPU\n");
         return false;
     }
-    if (!model_moe_router_is_plain(m)) {
+    // softmax and top-k, with the renormalisation either way (k_moe_route's renorm flag: expert_weights_norm
+    // false keeps the probabilities, deepseek2); another gating function, group-limited top-k or a weight scale
+    // routes on the host
+    if (!model_moe_router_is_plain_any_norm(m)) {
         ADMIT_SAY( "gpu: this model's MoE router has no Metal kernel — using CPU\n");
         return false;
     }
@@ -2522,6 +2573,20 @@ static bool metal_admit(model_t *m) {
         ADMIT_SAY( "gpu: gated attention with sparse MoE (afmoe) is not on the metal backend yet — using CPU\n");
         return false;
     }
+    // deepseek2 (both forms of the multi-head latent attention): the projections and the layout steps around the
+    // shared attention kernels (metal_enc_mla_project, metal_enc_attn_out); a q-lora (attn_q_a) is not encoded here
+    if (m->deepseek2) {
+        for (int l = 0; l < m->n_layer; l++) {
+            const layer_t *ly = &m->layers[l];
+            if (ly->wq_a || !ly->wq || !ly->wkv_a || !ly->wkv_b || !ly->kv_a_norm_w || !ly->wo ||
+                (m->mla_absorb && !ly->mla_kvb)) {
+                ADMIT_SAY("gpu: deepseek2 %s is not on the metal backend yet — using CPU\n",
+                          ly->wq_a ? "with a q-lora (attn_q_a)" : "with this attention layout");
+                return false;
+            }
+            if (!metal_tensor_type_ok(ly->wkv_a, false) || !metal_tensor_type_ok(ly->wkv_b, false)) return false;
+        }
+    }
     if (!metal_moe_supported(m))
         return false;
     if (m->ffn_act != ACT_SILU && m->ffn_act != ACT_GELU &&
@@ -2536,7 +2601,8 @@ static bool metal_admit(model_t *m) {
     if (!metal_tensor_type_ok(m->output, false)) return false;
     for (int l = 0; l < m->n_layer; l++) {
         layer_t *ly = &m->layers[l];
-        if (!ly->wv && !m->v_rmsnorm && !ly->skip_mixer && !(metal_recurrent(m) && ly->recurrent)) {
+        if (!ly->wv && !m->v_rmsnorm && !ly->skip_mixer && !(metal_recurrent(m) && ly->recurrent) &&
+            !m->deepseek2) {
             ADMIT_SAY( "gpu: '%s' layer layout is not on the metal backend yet — using CPU\n",
                     m->arch);
             return false;
@@ -2609,6 +2675,13 @@ static void metal_make_pipelines(gpu_t *g, id<MTLDevice> dev, id<MTLLibrary> lib
     g->p_lora_a       = mk_pipeline(dev, lib, @"k_lora_a");
     g->p_lora_b       = mk_pipeline(dev, lib, @"k_lora_b");
     g->p_attn_chunk_coop = mk_pipeline(dev, lib, @"k_attn_chunk_coop");
+    g->p_mla_q_naive  = mk_pipeline(dev, lib, @"k_mla_q_naive");
+    g->p_mla_kv_naive = mk_pipeline(dev, lib, @"k_mla_kv_naive");
+    g->p_mla_pack     = mk_pipeline(dev, lib, @"k_mla_pack");
+    g->p_mla_q_absorb = mk_pipeline(dev, lib, @"k_mla_q_absorb");
+    g->p_mla_k_absorb = mk_pipeline(dev, lib, @"k_mla_k_absorb");
+    g->p_mla_mv_f32 = mk_pipeline(dev, lib, @"k_mla_mv_f32");
+    g->p_mla_out_absorb = mk_pipeline(dev, lib, @"k_mla_out_absorb");
     g->p_attn_chunk_gqa = mk_pipeline(dev, lib, @"k_attn_chunk_gqa");
     g->p_attn_chunk   = mk_pipeline(dev, lib, @"k_attn_chunk");
     g->p_attn_comb    = mk_pipeline(dev, lib, @"k_attn_combine");
@@ -2736,6 +2809,9 @@ static bool metal_check_pipelines(model_t *m, gpu_t *g) {
         return gpu_init_fail(m, g, nil, "LFM2 short-convolution pipeline allocation");
     if (m->ffn_act == ACT_XIELU && !g->p_xielu)
         return gpu_init_fail(m, g, nil, "xIELU pipeline allocation");
+    if (m->deepseek2 && (!g->p_mla_q_naive || !g->p_mla_kv_naive || !g->p_mla_pack || !g->p_mla_q_absorb ||
+                         !g->p_mla_k_absorb || !g->p_mla_out_absorb))
+        return gpu_init_fail(m, g, nil, "multi-head latent attention pipeline allocation");
     // Admission and the pipeline tables agree BY CONSTRUCTION: enc_mv and
     // enc_moe_mv index them by type with no nil check, and a nil pipeline
     // state raises mid-forward. Checking from the loader's own predicates
@@ -2940,7 +3016,12 @@ static bool metal_alloc_state(model_t *m, gpu_t *g, id<MTLDevice> dev) {
     // R3.68: one host allocation per cache, as the CPU path has, and the first
     // step of rows mapped for the device; a forward grows the rest as it needs
     g->kv_host_k = metal_kv_host_alloc(k_bytes, &g->kv_host_k_len);
-    g->kv_host_v = metal_kv_host_alloc(v_bytes, &g->kv_host_v_len);
+    g->kv_v_shared = model_kv_v_shared(m);
+    if (g->kv_v_shared) {
+        g->kv_host_v = g->kv_host_k;
+        g->kv_host_v_len = g->kv_host_k_len;
+    } else
+        g->kv_host_v = metal_kv_host_alloc(v_bytes, &g->kv_host_v_len);
     if (!g->kv_host_k || !g->kv_host_v)
         return gpu_init_fail(m, g, nil, "KV host allocation");
     g->kv_step = metal_kv_step_rows();
@@ -2988,6 +3069,7 @@ static bool metal_upload_constants(model_t *m, gpu_t *g, id<MTLDevice> dev) {
     int q_dim = m->n_head * m->head_dim;
     for (int l = 0; l < m->n_layer; l++)
         if (model_q_dim(m, l) > q_dim) q_dim = model_q_dim(m, l);
+    g->moe_renorm = m->expert_norm_w ? 1 : 0;
     g->inv_freq = f32_buf(dev, m->rope_inv_freq, m->rope_dim / 2);
     g->inv_freq_local = f32_buf(dev, m->rope_inv_freq_local,
                                 m->rope_dim_local / 2);
@@ -3009,6 +3091,12 @@ static bool metal_upload_constants(model_t *m, gpu_t *g, id<MTLDevice> dev) {
 #define LC(t, src, n, need) layer_const(dev, &g->t[l], #t, src, n, need)
     for (int l = 0; l < m->n_layer; l++) {
         layer_t *ly = &m->layers[l];
+        if (m->deepseek2) {
+            const int r = m->mla_kv_lora, kvw = m->mla_qk - m->rope_dim + m->mla_v_dim;
+            if (!LC(mla_kvn, ly->kv_a_norm_w, (size_t)r, LC_REQUIRED) ||
+                (m->mla_absorb && !LC(mla_kvb, ly->mla_kvb, (size_t)m->n_head * kvw * r, LC_REQUIRED)))
+                return gpu_init_fail(m, g, nil, "multi-head latent attention constant allocation");
+        }
         if (m->qwen35 && ly->recurrent) {
             int nh = m->ssm.v_heads, hv = m->ssm.inner / nh;
             int convdim = 2 * m->ssm.state * m->ssm.groups + m->ssm.inner;
@@ -3094,7 +3182,9 @@ static void metal_publish(model_t *m, gpu_t *g, id<MTLDevice> dev, int gpu_K,
     // CPU batch prompt processing writes the same cache through these pointers,
     // but do not detach the malloc-owned cache until every Metal allocation has
     // succeeded. Any failure above falls back with the CPU KV still intact.
-    free(m->kcache); free(m->vcache);
+    // the one table's V is its K: the host freed (and now points) once
+    if (m->vcache != m->kcache) free(m->vcache);
+    free(m->kcache);
     m->kcache = (f16_t *)g->kv_host_k;
     m->vcache = (f16_t *)g->kv_host_v;
     g->kv_ws_limit = ws_limit;
@@ -3655,7 +3745,9 @@ static void enc_moe_route(gpu_t *g, id<MTLComputeCommandEncoder> e,
         [e setBytes:&g->replay_nlayer length:4 atIndex:10];
         [e setBytes:&pos0 length:4 atIndex:11];
         [e setBytes:&layer length:4 atIndex:12];
-    }
+        [e setBytes:&g->moe_renorm length:4 atIndex:13];
+    } else
+        [e setBytes:&g->moe_renorm length:4 atIndex:7];
     g_disp.moe++;
     [e dispatchThreads:MTLSizeMake(tokens, 1, 1)
       threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
@@ -4768,6 +4860,77 @@ static void metal_fwd_embed(model_t *m, gpu_t *g, const int32_t *tokens, int n) 
     }
 }
 
+static void enc_mla_mv(gpu_t *g, id<MTLComputeCommandEncoder> e, model_t *m,
+                       gguf_tensor *w, id<MTLBuffer> x, NSUInteger xo, id<MTLBuffer> y, NSUInteger yo,
+                       int ni, int no, int n, int xs, int ys) {
+    if (w->type != T_F32 || ni % 16 || xs % 4 || xo % 16 || (uintptr_t)w->data % 16 || !g->p_mla_mv_f32) {
+        enc_mv_n(g, e, m, w, x, xo, y, yo, ni, no, nil, n, xs, ys);
+        return;
+    }
+    [e setComputePipelineState:g->p_mla_mv_f32];
+    kd_count(g, g->p_mla_mv_f32);
+    mv_args a = { ni, no, metal_bind_weights(g, e, (uint64_t)(uintptr_t)w->data, w->nbytes), 0, n, xs, ys, 1 };
+    [e setBuffer:x offset:xo atIndex:1];
+    [e setBuffer:y offset:yo atIndex:2];
+    [e setBytes:&a length:sizeof a atIndex:3];
+    [e dispatchThreads:MTLSizeMake((NSUInteger)no, (NSUInteger)n, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    g_disp.mv++;
+}
+
+// deepseek2's Q, K and V for every column (model.c mla_project), into q, kt and vt as the CPU lays them out before
+// rope: the naive form's [pe | nope] Q and K and [v | 0] V in head_dim-wide heads, or the absorbed form's Q per head
+// [q_pe | k_b^T q_nope] and its one KV head [k_pe | latent] (V the same row). Admission refuses a q-lora.
+static void metal_enc_mla_project(metal_fwd *F, int l, id<MTLBuffer> attn_in, int attn_stride) {
+    gpu_t *g = F->g;
+    model_t *m = F->m;
+    layer_t *ly = &m->layers[l];
+    id<MTLComputeCommandEncoder> e = F->e;
+    const int n = F->n, n_embd = F->n_embd;
+    const int H = m->n_head, r = m->mla_kv_lora, rd = m->rope_dim, qk = m->mla_qk, qn = qk - rd;
+    const int vd = m->mla_v_dim, kvw = qn + vd, hd = model_head_dim(m, l);
+    const mla_args a = { n, H, r, rd, hd, qk, qn, vd, F->q_dim, F->kv_dim, F->xdim };
+    const NSUInteger o_kva = foff(metal_mla_off(m, n, MLA_KVA)), o_lat = foff(metal_mla_off(m, n, MLA_LAT));
+    const NSUInteger o_kvo = foff(metal_mla_off(m, n, MLA_KVO)), o_qr = foff(metal_mla_off(m, n, MLA_QR));
+    // the latent and the shared rope key, the latent normed
+    enc_mla_mv(g, e, m, ly->wkv_a, attn_in, 0, g->mla, o_kva, n_embd, r + rd, n, attn_stride, r + rd);
+    enc_rmsnorm_n(g, e, g->mla, o_kva, g->mla, o_lat, g->mla_kvn[l], r, m->rms_eps, n, r + rd, r);
+    if (m->mla_absorb) {
+        enc_mv_n(g, e, m, ly->wq, attn_in, 0, g->mla, o_qr, n_embd, H * qk, nil, n, attn_stride, H * qk);
+        [e setComputePipelineState:g->p_mla_q_absorb];
+        [e setBuffer:g->mla offset:o_qr atIndex:0];
+        [e setBuffer:g->mla_kvb[l] offset:0 atIndex:1];
+        [e setBuffer:g->q offset:0 atIndex:2];
+        [e setBytes:&a length:sizeof a atIndex:3];
+        [e dispatchThreads:MTLSizeMake((NSUInteger)H * hd, (NSUInteger)n, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [e setComputePipelineState:g->p_mla_k_absorb];
+        [e setBuffer:g->mla offset:o_kva atIndex:0];
+        [e setBuffer:g->mla offset:o_lat atIndex:1];
+        [e setBuffer:g->kt offset:0 atIndex:2];
+        [e setBuffer:g->vt offset:0 atIndex:3];
+        [e setBytes:&a length:sizeof a atIndex:4];
+        [e dispatchThreads:MTLSizeMake((NSUInteger)hd, (NSUInteger)n, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        g_disp.elem += 2;
+        return;
+    }
+    // the raw Q (each head [nope | pe]) into kt first, then laid out [pe | nope] into q (q_dim == kv_dim here)
+    enc_mv_n(g, e, m, ly->wq, attn_in, 0, g->kt, 0, n_embd, H * hd, nil, n, attn_stride, F->kv_dim);
+    [e setComputePipelineState:g->p_mla_q_naive];
+    [e setBuffer:g->kt offset:0 atIndex:0];
+    [e setBuffer:g->q offset:0 atIndex:1];
+    [e setBytes:&a length:sizeof a atIndex:2];
+    [e dispatchThreads:MTLSizeMake((NSUInteger)H * hd, (NSUInteger)n, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    // kv_b decompresses the latent per head into [k_nope | v]
+    enc_mla_mv(g, e, m, ly->wkv_b, g->mla, o_lat, g->mla, o_kvo, r, H * kvw, n, r, H * kvw);
+    [e setComputePipelineState:g->p_mla_kv_naive];
+    [e setBuffer:g->mla offset:o_kva atIndex:0];
+    [e setBuffer:g->mla offset:o_kvo atIndex:1];
+    [e setBuffer:g->kt offset:0 atIndex:2];
+    [e setBuffer:g->vt offset:0 atIndex:3];
+    [e setBytes:&a length:sizeof a atIndex:4];
+    [e dispatchThreads:MTLSizeMake((NSUInteger)H * hd, (NSUInteger)n, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    g_disp.elem += 2;
+}
+
 // The attention input: the norm (or the previous layer's deferred add), then
 // Q, K and V, through the megakernel or one projection at a time, with
 // any adapter's deltas, and the Q/K/V norms.
@@ -4805,6 +4968,10 @@ static void metal_enc_attn_in(metal_fwd *F, int l, const metal_layer_plan *P) {
                       n_embd, m->rms_eps, n, n_embd, xdim);
     id<MTLBuffer> attn_in = g->attn_norm[l] ? g->xb : g->x;
     int attn_stride = g->attn_norm[l] ? xdim : n_embd;
+    if (m->deepseek2) {   // no QK norms, no gate, no adapter (admission)
+        metal_enc_mla_project(F, l, attn_in, attn_stride);
+        return;
+    }
     if (front) {
         metal_fuse_announce();
         metal_front_announce(fpipe, g);
@@ -4939,8 +5106,9 @@ static void metal_enc_rope_store(metal_fwd *F, int l, const metal_layer_plan *P)
     // Decode fusion F1: rope(q)+rope(k)+f16 store in ONE dispatch
     // (budget: -2 dispatches x n_layer per token). q8 caches and
     // prefill keep the split path; byte identity is the gate.
+    // (not on the one table: the fused kernel stores V from vt, the unrotated row, over the rotated K)
     bool fused_rs = n == 1 && !q8 && !vq8 && owns_kv && metal_fuse_on() &&
-                    g->p_rope_store && model_layer_ropes(m, l) && !m->attn_temp_all;
+                    g->p_rope_store && model_layer_ropes(m, l) && !m->attn_temp_all && !g->kv_v_shared;
     if (fused_rs) {
         metal_fuse_announce();
         int half = model_rope_dim(m, l) / 2;
@@ -4996,7 +5164,9 @@ static void metal_enc_rope_store(metal_fwd *F, int l, const metal_layer_plan *P)
                           vq8, metal_voff(g, m, l), (uint64_t)vrow_b, METAL_TAP_FIELDS(g, m, l) };
         [F->e setComputePipelineState:g->p_store];
         [F->e setBuffer:g->kt offset:0 atIndex:0];
-        [F->e setBuffer:g->vt offset:0 atIndex:1];
+        // When V aliases K, store K once. The diagnostic tap still sees the rotated K in both slots.
+        if (g->kv_v_shared) sa.vrow_b = 0;
+        [F->e setBuffer:(g->kv_v_shared ? g->kt : g->vt) offset:0 atIndex:1];
         [F->e setBuffer:metal_kbuf(g, m, l) offset:0 atIndex:2];
         [F->e setBuffer:metal_vbuf(g, m, l) offset:0 atIndex:3];
         [F->e setBytes:&sa length:sizeof(sa) atIndex:4];
@@ -5211,9 +5381,33 @@ static bool metal_enc_attn_out(metal_fwd *F, int l, const metal_layer_plan *P) {
     else if ((m->attn_out_gate && ly->wq_gate) || m->qwen35)
         enc_elem_n(g, F->e, g->p_sigmul, g->xb2, 0, g->agate, 0,
                    q_dim_l, n, xdim, q_dim);
+    if (m->deepseek2) {
+        // the heads' values packed [H * vd] (model.c attn_output): the naive form's first vd of each head, or the
+        // absorbed form's latent slice through kv_b's v-rows; then attn_output
+        const int H = m->n_head, r = m->mla_kv_lora, rd = m->rope_dim, qk = m->mla_qk, vd = m->mla_v_dim;
+        const mla_args a = { n, H, r, rd, model_head_dim(m, l), qk, qk - rd, vd, q_dim, F->kv_dim, xdim };
+        const NSUInteger o_out = foff(metal_mla_off(m, n, MLA_OUT));
+        if (m->mla_absorb) {
+            [F->e setComputePipelineState:g->p_mla_out_absorb];
+            [F->e setBuffer:g->xb2 offset:0 atIndex:0];
+            [F->e setBuffer:g->mla_kvb[l] offset:0 atIndex:1];
+            [F->e setBuffer:g->mla offset:o_out atIndex:2];
+            [F->e setBytes:&a length:sizeof a atIndex:3];
+        } else {
+            [F->e setComputePipelineState:g->p_mla_pack];
+            [F->e setBuffer:g->xb2 offset:0 atIndex:0];
+            [F->e setBuffer:g->mla offset:o_out atIndex:1];
+            [F->e setBytes:&a length:sizeof a atIndex:2];
+        }
+        [F->e dispatchThreads:MTLSizeMake((NSUInteger)H * vd, (NSUInteger)n, 1)
+          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        g_disp.elem++;
+        enc_mv_n(g, F->e, m, ly->wo, g->mla, o_out, g->xb, 0, H * vd, n_embd, g->bo[l], n, H * vd, xdim);
+    } else {
     enc_mv_n(g, F->e, m, ly->wo, g->xb2, 0, g->xb, 0,
              q_dim_l, n_embd, g->bo[l], n, xdim, xdim);
     enc_lora(g, F->e, l, LW_O, g->xb2, g->xb, q_dim_l, n_embd, n, xdim, xdim);
+    }
     if (!metal_nan_probe(F, g->xb, (size_t)n * xdim, "attn-wo", l)) return false;
     if (g->pan[l])
         enc_rmsnorm_n(g, F->e, g->xb, 0, g->xb, 0, g->pan[l],
@@ -5611,7 +5805,7 @@ static bool metal_fwd_layer(metal_fwd *F, int l) {
     // mistral3's attention temperature scales Q after its rope, which
     // neither fused kernel carries: it keeps the split path too.
     id<MTLComputePipelineState> fpipe =
-        n == 1 && metal_fuse_on() && !g->lora_a && !ly->skip_mixer && !m->attn_temp_all
+        n == 1 && metal_fuse_on() && !g->lora_a && !ly->skip_mixer && !m->attn_temp_all && !m->deepseek2
             ? metal_front_pipe(g, m, l) : nil;
     bool front = fpipe != nil;
     uint64_t qw = 0, kw = 0, vw = 0;
@@ -5899,7 +6093,7 @@ static bool metal_batch_eligible(model_t **seqs, int n, gpu_t **lead_out,
                 metal_batch_miss_add(miss_types, &n_miss, 64, ws0[k]->type);
         for (int l = 0; l < m->n_layer; l++) {
             const layer_t *ly = &m->layers[l];
-            if (!ly->wq || !ly->wo || !ly->w_gate || !ly->w_up || !ly->w_down) {
+            if (m->deepseek2 || !ly->wq || !ly->wo || !ly->w_gate || !ly->w_up || !ly->w_down) {
                 if (why && why_cap)
                     snprintf(why, why_cap, "ungated or non-standard transformer layer has no microbatch path");
                 return false;

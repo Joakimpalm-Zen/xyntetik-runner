@@ -4,3 +4,5 @@
   [LoRA training](docs/lora.md#training-on-the-gpu---train-gpu) with `--train-gpu` now
   runs supported forward and backward weight products on Metal. The training
   record reports the split between Metal and CPU. AdamW stays on CPU.
+  Metal also runs DeepSeek-V2-Lite with either form of multi-head latent
+  attention. LoRA training and serving remain unavailable for this model.

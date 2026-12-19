@@ -227,6 +227,70 @@ def test_cuda_equals_the_cpu(fixture, cuda_scores, naive):
     assert cpu["tokens"] == got["tokens"]
     worst = max(abs(a - b) for a, b in zip(cpu["logprobs"], got["logprobs"]))
     assert worst < 1e-4, "max |cuda - cpu| logprob %.3g" % worst
+
+
+@pytest.fixture(scope="module")
+def metal_scores(fixture, tmp_path_factory):
+    # both forms on the Apple GPU: the whole model on the device (the route line's layers), so a backend that
+    # declined it and scored on the CPU would match trivially
+    exe = ROOT / ("runner.exe" if sys.platform == "win32" else "runner")
+    caps = json.loads(subprocess.run([str(exe), "--caps"], stdout=subprocess.PIPE).stdout)
+    if (caps.get("gpu") or {}).get("backend") != "metal":
+        pytest.skip("no Metal backend")
+    model, _ = fixture
+    d = tmp_path_factory.mktemp("ds2metal")
+    out = {}
+    for naive in (False, True):
+        score = _score(exe, model, d / ("metal-%s.json" % naive), naive, gpu="99", route=True)
+        route = score["route_line"]
+        assert route["backend"] == "metal" and route["gpu_layers"] == route["layers"], route
+        assert not route.get("fallback"), route
+        out[naive] = score
+    return out
+
+
+@pytest.mark.parametrize("naive", [False, True], ids=["absorbed", "naive"])
+def test_metal_matches_the_publishers_math(fixture, metal_scores, naive):
+    # the independent reference above is the anchor; the CPU's bound
+    model, _ = fixture
+    kv, w = load(model)
+    got = metal_scores[naive]
+    ref = reference_logprobs(kv, w, got["tokens"])
+    worst = max(abs(a - b) for a, b in zip(got["logprobs"], ref))
+    assert worst < 5e-4, "max |metal - reference| logprob %.3g" % worst
+
+
+@pytest.mark.parametrize("naive", [False, True], ids=["absorbed", "naive"])
+def test_metal_equals_the_cpu(fixture, metal_scores, naive):
+    _, scores = fixture
+    cpu, got = scores[naive], metal_scores[naive]
+    assert cpu["tokens"] == got["tokens"]
+    worst = max(abs(a - b) for a, b in zip(cpu["logprobs"], got["logprobs"]))
+    assert worst < 1e-4, "max |metal - cpu| logprob %.3g" % worst
+
+
+def test_metal_prefill_and_decode_in_both_forms(fixture):
+    # a prompt past a 64-row chunk (the device's batched prefill) and then decode steps, in both forms, on the Apple
+    # GPU: the greedy text is the CPU's, and the load names the device with every layer on it
+    exe = ROOT / ("runner.exe" if sys.platform == "win32" else "runner")
+    caps = json.loads(subprocess.run([str(exe), "--caps"], stdout=subprocess.PIPE).stdout)
+    if (caps.get("gpu") or {}).get("backend") != "metal":
+        pytest.skip("no Metal backend")
+    model, _ = fixture
+    for naive in (False, True):
+        env = dict(os.environ, RUNNER_MLA_NAIVE="1" if naive else "0", RUNNER_GPU_FALLBACK="fail")
+        text = {}
+        for gpu in ("off", "99"):
+            p = subprocess.run([str(exe), "-m", str(model), "--gpu", gpu, "-t", "2", "-c", "256", "-p", LONG,
+                                "-n", "12", "--temp", "0"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            err = p.stderr.decode(errors="replace")
+            assert p.returncode == 0, err[-2000:]
+            if gpu == "99":
+                assert "gpu: Metal backend on" in err and "using CPU" not in err, err[-2000:]
+            text[gpu] = p.stdout
+        assert text["99"] == text["off"], (naive, text)
+
+
 def test_a_full_batch_prefill_in_both_forms(fixture):
     # a prompt prefill feeds forwards of the scratch's full batch (n_batch
     # rows): the absorbed form once computed kv_b's width from its 576-wide
@@ -280,3 +344,61 @@ def test_the_absorbed_cache_is_one_table(fixture):
                       "one table: V reads the K row" in err)
     assert got[False] == ("%.1f" % (n_layer * ctx * (r + rd) * 2 / 1e6), True), got
     assert got[True] == ("%.1f" % (n_layer * ctx * n_head * qk * 2 * 2 / 1e6), False), got
+
+
+@pytest.fixture(scope="module")
+def metal_mla_wide(tmp_path_factory):
+    exe = ROOT / ("runner.exe" if sys.platform == "win32" else "runner")
+    caps = json.loads(subprocess.check_output([exe, "--caps"]))
+    if (caps.get("gpu") or {}).get("backend") != "metal":
+        pytest.skip("no Metal backend")
+    model = tmp_path_factory.mktemp("mla") / "wide.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts" / "make-test-model.py", "--arch", "deepseek2",
+                    "--mla-wide", model], check=True, stdout=subprocess.DEVNULL)
+    return exe, model
+
+
+@pytest.mark.parametrize("naive", [False, True], ids=["absorbed", "naive"])
+def test_metal_mla_grow_and_handoff(metal_mla_wide, naive):
+    """Cover 576-wide shared KV and 192-wide per-head KV, including a failed grow after prefill."""
+    exe, model = metal_mla_wide
+
+    def generate(gpu, step, fail_at=None):
+        env = dict(os.environ, RUNNER_MLA_NAIVE=str(int(naive)), RUNNER_TEST_METAL_KV_STEP=str(step))
+        if fail_at:
+            env["RUNNER_TEST_METAL_KV_GROW_FAILS_AT"] = str(fail_at)
+            env.pop("RUNNER_GPU_FALLBACK", None)
+        elif gpu != "off":
+            env["RUNNER_GPU_FALLBACK"] = "fail"
+        p = subprocess.run([exe, "-m", model, "--gpu", gpu, "-c", "256", "-b", "32", "-p", LONG,
+                            "-n", "24", "--temp", "0"], env=env, capture_output=True, timeout=180)
+        err = p.stderr.decode(errors="replace")
+        assert p.returncode == 0 and p.stdout, err[-1200:]
+        if gpu != "off":
+            assert "gpu: Metal backend" in err, err[-1200:]
+        return p.stdout, err
+
+    cpu, _ = generate("off", 256)
+    whole, _ = generate("99", 256)
+    grown, err = generate("99", 16)
+    assert whole == grown == cpu
+    assert "the KV cache grew" in err
+    prompt = int(re.search(r"prompt: (\d+) tok", err).group(1))
+    over = (prompt + 15) // 16 * 16 + 16
+    handoff, err = generate("99", 16, over)
+    assert "rows does not fit" in err and "continuing on the CPU" in err, err[-1200:]
+    assert handoff == cpu
+
+
+def test_metal_mla_charges_only_one_shared_table(metal_mla_wide):
+    # 256 more rows * 2 layers * 576 floats at f16 = 589824 bytes.
+    # This fits 1 MiB with the allocator's margin. Counting V twice fails.
+    exe, model = metal_mla_wide
+    env = dict(os.environ, RUNNER_MLA_NAIVE="0", RUNNER_TEST_METAL_KV_STEP="256",
+               RUNNER_TEST_RAM_AVAILABLE_MB="1", RUNNER_GPU_FALLBACK="fail")
+    p = subprocess.run([exe, "-m", model, "--gpu", "99", "-c", "512", "-b", "32",
+                        "-p", "the quick brown fox " * 12, "-n", "2", "--temp", "0"],
+                       env=env, capture_output=True, timeout=180)
+    err = p.stderr.decode(errors="replace")
+    assert p.returncode == 0 and "gpu: Metal backend" in err, err[-1200:]
+    assert "the KV cache grew 1 time, to 512 of 512 rows" in err, err[-1200:]

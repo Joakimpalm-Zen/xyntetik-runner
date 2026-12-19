@@ -3187,7 +3187,7 @@ kernel void k_store_kv(device const float *k_all [[buffer(0)]],
     if (a.kv_rows > 0) p %= a.kv_rows;
     if ((int)i < nk)
         kv_store_row(kc + a.off + (ulong)p * a.row_b, k_all + (ulong)col * a.stride, a.q8, i);
-    if ((int)i < nv)
+    if (a.vrow_b && (int)i < nv)   // zero stride when V reads the K table
         kv_store_row(vc + a.voff + (ulong)p * a.vrow_b, v_all + (ulong)col * a.stride, a.vq8, i);
 }
 
@@ -4479,7 +4479,9 @@ kernel void k_scale(device float       *x [[buffer(0)]],
 // -------------------------------------------------------------- sparse MoE
 // Plain router + fused-3D expert layout. This is the Metal twin of the first
 // CUDA MoE slice: softmax -> top-k -> renormalize on device, then one indirect
-// expert matvec launch per projection.
+// expert matvec launch per projection. renorm 0 (expert_weights_norm false,
+// deepseek2) keeps the top-k's softmax probabilities as they are, as the CPU's
+// router and CUDA's k_moe_route do.
 
 kernel void k_moe_route(device const float *logits [[buffer(0)]],
                         device int         *sel    [[buffer(1)]],
@@ -4488,6 +4490,7 @@ kernel void k_moe_route(device const float *logits [[buffer(0)]],
                         constant int       &used   [[buffer(4)]],
                         constant int       &tokens [[buffer(5)]],
                         constant int       &ls     [[buffer(6)]],
+                        constant int       &renorm [[buffer(7)]],
                         uint t [[thread_position_in_grid]]) {
     if ((int)t >= tokens) return;
     float lg[256];
@@ -4518,6 +4521,7 @@ kernel void k_moe_route(device const float *logits [[buffer(0)]],
         denom += bp;
         lg[best] = -1.0f;
     }
+    if (!renorm) return;
     if (denom < 6.103515625e-5f) denom = 6.103515625e-5f;
     for (int s = 0; s < used; s++) tw[s] /= denom;
 }
@@ -4543,6 +4547,7 @@ kernel void k_moe_route_replay(device const float *logits [[buffer(0)]],
                                constant int       &nlayer [[buffer(10)]],
                                constant int       &pos0   [[buffer(11)]],
                                constant int       &layer  [[buffer(12)]],
+                               constant int       &renorm [[buffer(13)]],
                                uint t [[thread_position_in_grid]]) {
     if ((int)t >= tokens) return;
     float lg[256];
@@ -4583,6 +4588,7 @@ kernel void k_moe_route_replay(device const float *logits [[buffer(0)]],
         denom += bp;
         lg[best] = -1.0f;
     }
+    if (!renorm) return;
     if (denom < 6.103515625e-5f) denom = 6.103515625e-5f;
     for (int s = 0; s < used; s++) tw[s] /= denom;
 }
@@ -5879,4 +5885,105 @@ kernel void k_xielu(device float *x [[buffer(0)]],
             x[gid] = (xielu_expm1(mn) - v) * p.x + p.z * v;
         }
     }
+}
+
+// ---- deepseek2's multi-head latent attention on the Apple GPU (model.c mla_project / attn_output): the layout
+// steps around the shared attention kernels. H heads, a latent of r, rope keys of rd, the publisher's head of qk
+// (qn = qk - rd nope dims), a value width of vd, the device head width hd (the naive form's qk, the absorbed
+// form's rd + r). Every element is the CPU's copy or its own short reduction, in the CPU loop's order.
+struct mla_args { int n, H, r, rd, hd, qk, qn, vd, q_dim, kv_dim, xdim; };
+
+// naive: the raw Q (src, rows kv_dim apart, each head [nope | pe]) laid out [pe | nope] into q
+kernel void k_mla_q_naive(device const float *src [[buffer(0)]], device float *q [[buffer(1)]],
+                          constant mla_args &a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    const int i = (int)gid.x, b = (int)gid.y;
+    if (i >= a.H * a.hd || b >= a.n) return;
+    const int h = i / a.hd, d = i % a.hd, nope = a.hd - a.rd;
+    device const float *s = src + (ulong)b * a.kv_dim + (ulong)h * a.hd;
+    q[(ulong)b * a.q_dim + i] = d < a.rd ? s[nope + d] : s[d - a.rd];
+}
+
+// naive: K = [pe | k_nope] and V = [v | 0] per head, from the rope key (kva's last rd) and kv_b's output
+kernel void k_mla_kv_naive(device const float *kva [[buffer(0)]], device const float *kvo [[buffer(1)]],
+                           device float *k [[buffer(2)]], device float *v [[buffer(3)]],
+                           constant mla_args &a [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    const int i = (int)gid.x, b = (int)gid.y;
+    if (i >= a.H * a.hd || b >= a.n) return;
+    const int h = i / a.hd, d = i % a.hd, nope = a.hd - a.rd, kvw = nope + a.vd;
+    device const float *kv = kvo + (ulong)b * a.H * kvw + (ulong)h * kvw;
+    k[(ulong)b * a.kv_dim + i] = d < a.rd ? kva[(ulong)b * (a.r + a.rd) + a.r + d] : kv[d - a.rd];
+    v[(ulong)b * a.kv_dim + i] = d < a.vd ? kv[nope + d] : 0.0f;
+}
+
+// naive: the first vd of each head's output (o, rows xdim apart, heads hd apart) packed [H * vd]
+kernel void k_mla_pack(device const float *o [[buffer(0)]], device float *out [[buffer(1)]],
+                       constant mla_args &a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    const int i = (int)gid.x, b = (int)gid.y;
+    if (i >= a.H * a.vd || b >= a.n) return;
+    const int h = i / a.vd, e = i % a.vd;
+    out[(ulong)b * a.H * a.vd + i] = o[(ulong)b * a.xdim + (ulong)h * a.hd + e];
+}
+
+// absorbed: Q per head [q_pe | k_b^T q_nope] from the raw Q (qr, [H * qk] a row, each head [nope | pe]) and kv_b's
+// k-rows dequantized (kvb, [H * (qn + vd)][r]), summed over the nope dims in ascending order
+kernel void k_mla_q_absorb(device const float *qr [[buffer(0)]], device const float *kvb [[buffer(1)]],
+                           device float *q [[buffer(2)]], constant mla_args &a [[buffer(3)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+    const int i = (int)gid.x, b = (int)gid.y;
+    if (i >= a.H * a.hd || b >= a.n) return;
+    const int h = i / a.hd, d = i % a.hd, kvw = a.qn + a.vd;
+    device const float *src = qr + (ulong)b * a.H * a.qk + (ulong)h * a.qk;
+    if (d < a.rd) { q[(ulong)b * a.q_dim + i] = src[a.qn + d]; return; }
+    const int j = d - a.rd;
+    float acc = 0.0f;
+    for (int dd = 0; dd < a.qn; dd++) acc += src[dd] * kvb[((ulong)h * kvw + dd) * a.r + j];
+    q[(ulong)b * a.q_dim + i] = acc;
+}
+
+// absorbed: the one KV head [k_pe | latent], the same row into V (V reads the K row)
+kernel void k_mla_k_absorb(device const float *kva [[buffer(0)]], device const float *lat [[buffer(1)]],
+                           device float *k [[buffer(2)]], device float *v [[buffer(3)]],
+                           constant mla_args &a [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    const int i = (int)gid.x, b = (int)gid.y;
+    if (i >= a.hd || b >= a.n) return;
+    const float x = i < a.rd ? kva[(ulong)b * (a.r + a.rd) + a.r + i] : lat[(ulong)b * a.r + i - a.rd];
+    k[(ulong)b * a.kv_dim + i] = x;
+    v[(ulong)b * a.kv_dim + i] = x;
+}
+
+// absorbed: each head's latent slice (o, heads hd apart, past the rd pe dims) through kv_b's v-rows, [H * vd] a row
+kernel void k_mla_out_absorb(device const float *o [[buffer(0)]], device const float *kvb [[buffer(1)]],
+                             device float *out [[buffer(2)]], constant mla_args &a [[buffer(3)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    const int i = (int)gid.x, b = (int)gid.y;
+    if (i >= a.H * a.vd || b >= a.n) return;
+    const int h = i / a.vd, e = i % a.vd, kvw = a.qn + a.vd;
+    device const float *lo = o + (ulong)b * a.xdim + (ulong)h * a.hd + a.rd;
+    device const float *row = kvb + ((ulong)h * kvw + a.qn + e) * a.r;
+    float acc = 0.0f;
+    for (int j = 0; j < a.r; j++) acc += row[j] * lo[j];
+    out[(ulong)b * a.H * a.vd + i] = acc;
+}
+
+// Accumulate each F32 latent projection in the same four groups of four
+// as dot_f32_row. Differences at a quantization boundary in the shared
+// rope key propagate to every head of the expanded cache.
+kernel void k_mla_mv_f32(device const uchar *wb [[buffer(0)]], device const float *x_all [[buffer(1)]],
+                         device float *y [[buffer(2)]], constant mv_args &a [[buffer(3)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    int j = (int)gid.x, c = (int)gid.y;
+    if (j >= a.n_out || c >= a.n_col) return;
+    device const float *w = (device const float *)(wb + a.w_off) + (ulong)j * a.n_in;
+    device const float *x = x_all + (ulong)c * a.x_stride;
+    float4 a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+    for (int i = 0; i < a.n_in; i += 16) {
+        device const float4 *wi = (device const float4 *)(w + i);
+        device const float4 *xi = (device const float4 *)(x + i);
+        a0 = fma(wi[0], xi[0], a0);
+        a1 = fma(wi[1], xi[1], a1);
+        a2 = fma(wi[2], xi[2], a2);
+        a3 = fma(wi[3], xi[3], a3);
+    }
+    float4 v = (a0 + a1) + (a2 + a3);
+    y[(ulong)c * a.y_stride + j] = (v.x + v.y) + (v.z + v.w);
 }

@@ -930,22 +930,9 @@ void model_rope_div_factors(float *dst, const float *num, const float *den, int 
 static inline int model_rope_dim(const model_t *m, int l) {
     return (m->l_rope_dim && l < m->n_layer) ? m->l_rope_dim[l] : m->rope_dim;
 }
-// The YaRN magnitude factor for this layer. One definition, because the CPU
-// and CUDA rope paths both need it and a disagreement between them would be
-// invisible in output that still looks fluent.
-// Does this model's routing need anything the device k_moe_route cannot do?
-// That kernel is hardcoded to softmax + top-k + renormalize and takes no bias,
-// so any other gating function, a selection-only bias, group-limited top-k, or
-// a weight scale must route on the host. The router bias is exempt: it rides
-// the matvec tail and never reaches the kernel.
-static inline bool model_moe_router_is_plain(const model_t *m) {
-    return m->expert_gating == EXPERT_GATE_SOFTMAX &&
-           m->n_expert_groups <= 1 && m->expert_norm_w &&
-           (m->expert_w_scale == 0.0f || m->expert_w_scale == 1.0f);
-}
-// The same router with the renormalisation either way. CUDA's k_moe_route
-// takes expert_weights_norm as its renorm flag (R4.4.5, deepseek2); Metal's
-// router has no such flag and keeps the predicate above.
+// CUDA and Metal both support a softmax router with optional renormalisation
+// after top-k. A router bias rides the matvec tail. Selection-only biases,
+// group-limited top-k and weight scaling require separate handling.
 static inline bool model_moe_router_is_plain_any_norm(const model_t *m) {
     return m->expert_gating == EXPERT_GATE_SOFTMAX &&
            m->n_expert_groups <= 1 &&
