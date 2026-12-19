@@ -70,7 +70,7 @@ def train(runner, model, base_sha, data, arm):
     return [s["loss"] for s in steps], adapter, rec, COUNTS.findall(err)
 
 
-def score(runner, model, ids, adapter=None, gpu="auto"):
+def score(runner, model, ids, tokens, adapter=None, gpu="auto"):
     cmd = [runner, "-m", model, "--gpu", gpu, "--score", "5",
            "--score-ids", ids, "-c", "512", "-b", "64"]
     if adapter:
@@ -78,7 +78,7 @@ def score(runner, model, ids, adapter=None, gpu="auto"):
     raw, err = run(cmd)
     doc = json.loads(raw)
     lp = doc["logprobs"]
-    require(doc["tokens"] == IDS and len(lp) == len(IDS) - 1
+    require(doc["tokens"] == tokens and len(lp) == len(tokens) - 1
             and all(math.isfinite(x) and x <= 0 for x in lp), "invalid score output")
     backend = doc["score_route"]["backend"]
     if gpu == "off":
@@ -93,19 +93,31 @@ def gap(a, b):
     return max(abs(x - y) for x, y in zip(a, b))
 
 
-def write_data(tmp):
+def corpus_tokens(runner, model):
+    """Use ordinary text when the fixed fixture IDs are reserved tokens."""
+    raw, _ = run([runner, "-m", model, "--score", "5", "--gpu", "off", "-c", "512",
+                  "--score-tokens", "16", "-f", ROOT / "tests" / "fixtures" / "gold-corpus-2k.txt"])
+    doc = json.loads(raw)
+    start = doc["n_special"]
+    tokens = doc["tokens"][start:start + 8]
+    require(len(tokens) == 8, "expected eight corpus tokens after the special prefix")
+    return tokens
+
+
+def write_data(tmp, tokens=IDS):
     data = tmp / "data.jsonl"
-    data.write_text(json.dumps({"prompt_tokens": IDS[:3], "completion_tokens": IDS[3:]}) + "\n",
+    data.write_text(json.dumps({"prompt_tokens": tokens[:3], "completion_tokens": tokens[3:]}) + "\n",
                     encoding="utf-8")
     return data
 
 
 def verify(args, base_sha, tmp):
-    data = write_data(tmp)
+    tokens = corpus_tokens(args.runner, args.model) if args.corpus_tokens else IDS
+    data = write_data(tmp, tokens)
     ids = tmp / "ids.json"
-    ids.write_text(json.dumps(IDS), encoding="utf-8")
+    ids.write_text(json.dumps(tokens), encoding="utf-8")
     runner, model = args.runner, args.model
-    _, base = score(runner, model, ids)
+    _, base = score(runner, model, ids, tokens)
     cpu, ca, cr, _ = train(runner, model, base_sha, data, "cpu")
     metal, ma, mr, counts = train(runner, model, base_sha, data, "metal")
     require(mr["determinism"] == "gpu-within-tolerance", "unexpected replay class")
@@ -115,14 +127,14 @@ def verify(args, base_sha, tmp):
             "missing Metal forward or backward products")
     require(cr["build"] == mr["build"] and cr["kv_cache"] == mr["kv_cache"],
             "build or KV cache changed between runs")
-    cb, c = score(runner, model, ids, ca)
-    mb, m = score(runner, model, ids, ma)
+    cb, c = score(runner, model, ids, tokens, ca)
+    mb, m = score(runner, model, ids, tokens, ma)
     if mb == "cpu":
-        _, base = score(runner, model, ids, gpu="off")
+        _, base = score(runner, model, ids, tokens, gpu="off")
     require(mb == cb and gap(c, base) > 0 and gap(m, base) > 0,
             "adapter reload changed backend or had no effect")
     delta = max(abs(a - b) / max(abs(a), 1e-6) for a, b in zip(cpu, metal))
-    return dict(row=args.row, status="pass" if delta <= 1e-4 else "mismatch",
+    return dict(row=args.row, token_ids=tokens, status="pass" if delta <= 1e-4 else "mismatch",
                 runner=mr["runner"], build=mr["build"], model_sha256=base_sha,
                 adapter_sha256=mr["adapter"]["sha256"],
                 cpu_adapter_sha256=cr["adapter"]["sha256"], device=prod["device"],
@@ -197,7 +209,10 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--row", help="check the file against docs/model-tiers.json")
     parser.add_argument("--runner", type=Path, default=ROOT / ("runner.exe" if os.name == "nt" else "runner"))
-    parser.add_argument("--expect-refusal", action="store_true",
+    recipe = parser.add_mutually_exclusive_group()
+    recipe.add_argument("--corpus-tokens", action="store_true",
+                        help="train on the first eight text tokens from gold-corpus-2k")
+    recipe.add_argument("--expect-refusal", action="store_true",
                         help="verify that CPU and Metal requests both refuse this architecture")
     args = parser.parse_args()
     args.runner = args.runner.resolve()

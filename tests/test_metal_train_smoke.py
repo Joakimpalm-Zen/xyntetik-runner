@@ -38,6 +38,19 @@ def test_apertus_updates_and_reloads_an_adapter(runner_bin, tmp_path):
     assert report["tensors_on_device"] > 0 and report["tensors_on_cpu"] == 0
     assert report["adapter_effect"] > 0
     assert not list(tmp_path.glob("*.train.json"))
+    # Reserved token IDs vary across families. The alternative data
+    # recipe takes ordinary text tokens after the tokenizer's prefix.
+    corpus = ROOT / "tests" / "fixtures" / "gold-corpus-2k.txt"
+    raw = subprocess.check_output([runner_bin, "-m", model, "--score", "5", "-f", corpus,
+                                   "--score-tokens", "16", "--gpu", "off", "-c", "512"])
+    ref = json.loads(raw)
+    first = ref["n_special"]
+    text = json.loads(subprocess.check_output([sys.executable, SCRIPT, "--model", model,
+                      "--runner", runner_bin, "--corpus-tokens"], timeout=180, cwd=tmp_path))
+    assert text["token_ids"] == ref["tokens"][first:first + 8]
+    assert text["token_ids"] != report["token_ids"]
+    assert text["loss_cpu"] != report["loss_cpu"] and text["status"] == "pass"
+
     # The loader discovers the second part by name. Both parts must be
     # covered by the smoke evidence even though the recipe names only part 1.
     subprocess.run([sys.executable, ROOT / "scripts" / "gguf-split.py",
