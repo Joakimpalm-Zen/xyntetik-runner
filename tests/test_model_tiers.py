@@ -286,6 +286,8 @@ def test_metal_training_links_have_the_evidence_they_claim():
         cell = row["metal_training"]
         report = json.loads((reports / (name + ".json")).read_bytes())
         assert report["row"] == name and report["model_sha256"] == row["files"][0]["sha256"]
+        if len(row["files"]) > 1:
+            assert report["part_sha256"] == [f["sha256"] for f in row["files"]]
         assert report["runner"] == cell["runner_version"] and report["date"] == cell["date"]
         if cell["status"] == "refused":
             assert report["status"] == "refused" and report["reason"]

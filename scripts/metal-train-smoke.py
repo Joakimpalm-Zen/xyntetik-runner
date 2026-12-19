@@ -3,7 +3,8 @@
 
   python3 scripts/metal-train-smoke.py --model FILE --row ROW_ID
 
-For a standalone base GGUF. Omit --row on generated fixtures. With
+For a base GGUF, name the first part of a split set. Every part is checked.
+Omit --row on generated fixtures. With
 --expect-refusal, check both requests against the advertised reason.
 A training report names which products ran on device and where the adapter served.
 A pass with mixed placement means that both directions used Metal at every
@@ -25,6 +26,7 @@ import sys
 import tempfile
 
 from file_digest import sha256_file
+from gguf_fixture import get_u32, read_header_typed
 
 ROOT = Path(__file__).resolve().parents[1]
 IDS = [21, 31, 41, 51, 61, 71, 81, 91]
@@ -164,6 +166,32 @@ def verify_refusal(args, sha, tmp, row):
                 refused_requests=requests, reason=reason)
 
 
+def model_digests(model, row):
+    """Hash the siblings Runner opens, including any symlinked sidecar."""
+    first = sha256_file(model)
+    if row:
+        require(first == row["files"][0]["sha256"], "model sha256 differs from the roster")
+    with model.open("rb") as f:
+        kv, _, _ = read_header_typed(f)
+    count = max(1, get_u32(kv, "split.count", 1))
+    require(count <= 10000 and (not row or count == len(row["files"])),
+            "invalid GGUF part count or part count differs from the roster")
+    hashes = [first]
+    if count > 1:
+        suffix = f"-00001-of-{count:05d}.gguf"
+        require(get_u32(kv, "split.no", -1) == 0 and model.name.endswith(suffix),
+                "name the first part of a split GGUF")
+        prefix = model.name[:-len(suffix)]
+        for i in range(2, count + 1):
+            part = model.with_name(f"{prefix}-{i:05d}-of-{count:05d}.gguf")
+            require(part.is_file(), f"missing GGUF part {i}")
+            hashes.append(sha256_file(part))
+            if row:
+                require(hashes[-1] == row["files"][i - 1]["sha256"],
+                        f"GGUF part {i} sha256 differs from the roster")
+    return hashes
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
@@ -173,19 +201,21 @@ def main():
                         help="verify that CPU and Metal requests both refuse this architecture")
     args = parser.parse_args()
     args.runner = args.runner.resolve()
-    sha = sha256_file(args.model)
     row = None
     if args.row:
         rows = json.loads((ROOT / "docs/model-tiers.json").read_bytes())["rows"]
         row = next((r for r in rows if r["id"] == args.row), None)
-        require(row and not row.get("runs_with") and len(row.get("files", [])) == 1,
+        require(row and not row.get("runs_with") and row.get("files"),
                 "expected one standalone base model row")
-        require(sha == row["files"][0]["sha256"], "model sha256 differs from the roster")
+    digests = model_digests(args.model, row)
+    sha = digests[0]
     with tempfile.TemporaryDirectory() as tmp:
         if args.expect_refusal:
             report = verify_refusal(args, sha, Path(tmp), row)
         else:
             report = verify(args, sha, Path(tmp))
+    if len(digests) > 1:
+        report["part_sha256"] = digests
     report["date"] = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
     print(json.dumps(report, indent=2, allow_nan=False))
     return int(report["status"] != ("refused" if args.expect_refusal else "pass"))

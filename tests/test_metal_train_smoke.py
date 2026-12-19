@@ -1,4 +1,5 @@
 """Public checks for the four-step Metal LoRA verification script."""
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -37,6 +38,21 @@ def test_apertus_updates_and_reloads_an_adapter(runner_bin, tmp_path):
     assert report["tensors_on_device"] > 0 and report["tensors_on_cpu"] == 0
     assert report["adapter_effect"] > 0
     assert not list(tmp_path.glob("*.train.json"))
+    # The loader discovers the second part by name. Both parts must be
+    # covered by the smoke evidence even though the recipe names only part 1.
+    subprocess.run([sys.executable, ROOT / "scripts" / "gguf-split.py",
+                    model, tmp_path / "parts", "2"], check=True)
+    parts = sorted(tmp_path.glob("parts-*.gguf"))
+    assert len(parts) == 2
+    cmd = [sys.executable, SCRIPT, "--model", parts[0], "--runner", runner_bin]
+    split = json.loads(subprocess.check_output(cmd, timeout=180, cwd=tmp_path))
+    assert split["part_sha256"] == [hashlib.sha256(f.read_bytes()).hexdigest() for f in parts]
+    assert split["model_sha256"] == split["part_sha256"][0]
+    assert split["loss_metal"] == report["loss_metal"]
+    parts[1].unlink()
+    missing = subprocess.run(cmd, capture_output=True, timeout=180, cwd=tmp_path)
+    assert missing.returncode and b"missing GGUF part 2" in missing.stderr and not missing.stdout
+
     wrong = subprocess.run([sys.executable, SCRIPT, "--model", model, "--runner", runner_bin,
                             "--expect-refusal"], capture_output=True, timeout=180, cwd=tmp_path)
     assert wrong.returncode and b"expected a training refusal" in wrong.stderr and not wrong.stdout
