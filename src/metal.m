@@ -7171,6 +7171,7 @@ static const struct { int type; const char *name; } TMM_NEON_KERNELS[] = {
     { T_F32, "k_tmm_neon_f32" }, { T_F16, "k_tmm_neon_f16" }, { T_BF16, "k_tmm_neon_bf16" },
     { T_Q8_0, "k_tmm_neon_q8_0" }, { T_Q4_0, "k_tmm_neon_q4_0" }, { T_Q4_1, "k_tmm_neon_q4_1" },
     { T_Q4_K, "k_tmm_neon_q4_K" }, { T_Q5_K, "k_tmm_neon_q5_K" }, { T_Q6_K, "k_tmm_neon_q6_K" },
+    { T_IQ3_S, "k_tmm_neon_iq3_s" },
 };
 static const struct { int type; const char *name, *ple; } TMVT_KERNELS[] = {
     { T_F32, "k_tmvt_f32", "k_tmm_ple_f32" },

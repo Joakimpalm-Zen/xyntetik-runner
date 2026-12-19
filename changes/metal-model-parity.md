@@ -5,8 +5,8 @@
   [LoRA training](docs/lora.md#training-on-the-gpu---train-gpu) with `--train-gpu` now
   runs supported forward and backward weight products on Metal. The training
   record reports the split between Metal and CPU. AdamW stays on CPU.
-  Metal training now uses the CPU summation order for Q5_K forward
-  products, including the two Q5_K projections in Hemmingway-1.5 Q4_K_M.
+  Metal training now uses the CPU summation order for Q5_K and IQ3_S
+  forward products in Hemmingway-1.5 Q4_K_M and Clef IQ3_M.
   Metal also runs DeepSeek-V2-Lite with either form of multi-head latent
   attention. LoRA training and fixed `--lora` adapters on CPU and Metal
   select the expanded attention cache automatically. The router and

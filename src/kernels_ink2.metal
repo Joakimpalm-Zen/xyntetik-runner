@@ -580,6 +580,51 @@ kernel void k_tmm_neon_q5_K(device const uchar *wb [[buffer(0)]], device const f
     y[(ulong)t * a.n_out + j] = tmm_qk_row<true>(wb + a.w_off + (ulong)j * a.row_bytes, x + (ulong)t * a.n_in, a.n_in);
 }
 
+// IQ3_S (dot_iq3_s_neon): per 32-weight sub-block, its eight 4-weight groups from the grid (neon_iq3s_w32: the grid
+// word qs[g] | bit g of the sub-block's qh byte << 8, its four bytes as floats, each sign bit of signs[...] flipping
+// the float's sign bit, so a zero magnitude becomes -0.0 as the CPU's XOR does; groups 0-3 in fa, 4-7 in fb) in
+// dot32f's shape (four products, four fused multiply-adds, (t0 + t1) + (t2 + t3)), fused into one accumulator by
+// db = d * (1 + 2 * scale nibble); at the end vaddvq_f32(acc). block_iq3_s: fp16 d, 64 qs, 8 qh, 32 signs, 4 scales.
+static inline float4 tmm_iq3s_w4(device const uchar *qs, uint h, int g, uchar s, int hi) {
+    const uint gw = kiq3s_grid[(uint)qs[g] | (((h >> g) & 1u) << 8)];
+    uint4 b = as_type<uint4>(float4((float)(gw & 0xFFu), (float)((gw >> 8) & 0xFFu), (float)((gw >> 16) & 0xFFu),
+                                    (float)(gw >> 24)));
+    for (int j = 0; j < 4; j++)
+        if ((s >> (4 * hi + j)) & 1) b[j] ^= 0x80000000u;
+    return as_type<float4>(b);
+}
+kernel void k_tmm_neon_iq3_s(device const uchar *wb [[buffer(0)]], device const float *x [[buffer(1)]],
+                             device float *y [[buffer(2)]], constant tmm_args &a [[buffer(3)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    const int j = (int)gid.x, t = (int)gid.y;
+    if (j >= a.n_out || t >= a.nb) return;
+    device const uchar *r = wb + a.w_off + (ulong)j * a.row_bytes;
+    device const float *xc = x + (ulong)t * a.n_in;
+    float4 acc = float4(0.0f);
+    for (int i = 0; i < a.n_in / 256; i++) {
+        device const uchar *b = r + (ulong)i * 110, *qs = b + 2, *qh = b + 66, *signs = b + 74, *scales = b + 106;
+        const float d = (float)*(device const half *)b;
+        device const float *xp = xc + i * 256;
+        for (int ib = 0; ib < 8; ib++) {
+            const float db = d * (float)(1 + 2 * ((scales[ib / 2] >> (4 * (ib & 1))) & 0xF));
+            const uint h = qh[ib];
+            device const float *xs = xp + 32 * ib;
+            float4 t0 = tmm_iq3s_w4(qs, h, 0, signs[0], 0) * tmm_x4(xs);
+            float4 t1 = tmm_iq3s_w4(qs, h, 1, signs[0], 1) * tmm_x4(xs + 4);
+            float4 t2 = tmm_iq3s_w4(qs, h, 2, signs[1], 0) * tmm_x4(xs + 8);
+            float4 t3 = tmm_iq3s_w4(qs, h, 3, signs[1], 1) * tmm_x4(xs + 12);
+            t0 = fma(tmm_iq3s_w4(qs, h, 4, signs[2], 0), tmm_x4(xs + 16), t0);
+            t1 = fma(tmm_iq3s_w4(qs, h, 5, signs[2], 1), tmm_x4(xs + 20), t1);
+            t2 = fma(tmm_iq3s_w4(qs, h, 6, signs[3], 0), tmm_x4(xs + 24), t2);
+            t3 = fma(tmm_iq3s_w4(qs, h, 7, signs[3], 1), tmm_x4(xs + 28), t3);
+            acc = fma((t0 + t1) + (t2 + t3), float4(db), acc);
+            qs += 8;
+            signs += 4;
+        }
+    }
+    y[(ulong)t * a.n_out + j] = tmm_hsum(acc);
+}
+
 // Q6_K (dot_q6_K_neon): per 128-element half and 16-element base, four sixteens of codes in dot16f's shape (two
 // products, two fused multiply-adds, summed), each fused into one accumulator by d * sc (rounded, then broadcast), in
 // the order q1 q2 q3 q4; at the end vaddvq_f32(acc).
