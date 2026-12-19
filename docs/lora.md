@@ -1031,6 +1031,15 @@ projections, and the backward runs through the frozen experts and the
 router's softmax weights. Under `--train-gpu` the experts' products run on
 the GPU too (see "Training on the GPU" above).
 
+Flint supports CPU LoRA training and Metal weight products with
+`--train-gpu`, including Q4_1. It adapts the attention projections and
+the leading dense blocks' feed-forward projections. During training the
+CPU includes each head's sink logit in the attention denominator. Gradients
+flow through the selected sigmoid weights, routed experts and shared
+expert. The selection bias only determines which experts run. The
+[gradient tests](../tests/test_flint_autograd.py) cover scaled and
+renormalized weights, including very small sums of router probabilities.
+
 DeepSeek-V2-Lite supports CPU LoRA training and Metal weight products
 with `--train-gpu`. The adapter covers `attn_q`, `attn_kv_a_mqa`,
 `attn_kv_b`, `attn_output` and the leading dense block's feed-forward
@@ -1051,7 +1060,8 @@ or f32 KV. Check the estimated workspace in `--info fit` before increasing
 distillation, DPO and device training.
 
 The trainer refuses adapters on the experts themselves and architectures
-with unsupported MoE routers, shared experts or attention sinks. It also
+with group-limited routing, router or expert biases other than the
+selection bias, or gate-less shared experts. It also
 refuses Mamba-2 hybrids (Granite 4.0 H, Nemotron-H), Qwen3.5-family DeltaNet
 MoE, Gemma's dual-branch MoE, gpt-oss's clamped SwiGLU FFN, removed
 sublayers, LayerNorm (StableLM), and the derived-K and ring KV caches.

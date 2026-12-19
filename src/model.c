@@ -14933,9 +14933,10 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
     // renormalization and weight scale). The shapes the backward does not
     // cover yet are refused by name.
     else if (m->moe_gemma) r = "MoE FFN (gemma-4 dual-branch)";
+    // the sigmoid router (flint) is in the backward too, with or without renormalisation
     else if (m->n_expert > 0 && m->expert_gating != EXPERT_GATE_SOFTMAX &&
-             m->expert_gating != EXPERT_GATE_SOFTMAX_WEIGHT)
-        r = "MoE router gating other than softmax";
+             m->expert_gating != EXPERT_GATE_SOFTMAX_WEIGHT && m->expert_gating != EXPERT_GATE_SIGMOID)
+        r = "MoE router gating other than softmax or sigmoid";
     else if (m->n_expert > 0 && m->n_expert_groups > 1) r = "group-limited MoE routing";
     else if (m->n_expert > 0 && m->ffn_relu2) r = "gate-less MoE experts";
     else if (m->kv_q8) r = "q8 KV cache (use --kv f16)";
@@ -14987,9 +14988,10 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
             r = "multi-head latent attention without attn_q, attn_kv_a_mqa or attn_kv_b";
         else if (attn && owner && !m->deepseek2 && !ly->wv && !m->v_rmsnorm) r = "absent V projection";
         else if (attn && owner && !m->deepseek2 && !ly->wk) r = "absent K projection";
+        // a selection bias (exp_probs_b) picks the experts and weighs none, so the backward, which takes the
+        // forward's own selection, needs nothing of it; a router or expert bias is still out
         else if (ly->n_expert > 0 &&
-                 (ly->exp_probs_b || ly->ffn_gate_inp_b || ly->ffn_gate_exps_b ||
-                  ly->ffn_up_exps_b || ly->ffn_down_exps_b))
+                 (ly->ffn_gate_inp_b || ly->ffn_gate_exps_b || ly->ffn_up_exps_b || ly->ffn_down_exps_b))
             r = "MoE router or expert biases";
         else if (ly->n_expert > 0 && ly->post_ffn_norm_w) r = "MoE with a post-FFN norm";
         else if (ly->n_expert > 0 && ly->ple_gate) r = "MoE with per-layer embeddings";
@@ -15001,7 +15003,7 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
         // R8.27: gate-less is in the backward for xIELU (Apertus) only
         else if (ly->n_expert == 0 && (!ly->w_up || (!ly->w_gate && m->ffn_act != ACT_XIELU)))
             r = "ungated FFN";
-        else if (attn && ly->attn_sinks) r = "attention sinks";
+        // attention sinks (flint) are in the backward: one more logit in each softmax's denominator
     }
     if (r && why) snprintf(why, cap, "%s", r);
     return r == NULL;
@@ -15204,6 +15206,7 @@ typedef struct {
     int swa;               // window rows on a sliding layer, else 0
     bool f32;              // R8.25.2 --train-kv-f32: f32 rows, not f16
     train_qsa qsa;
+    const float *sinks;    // per-head sink logits joining each softmax's denominator (flint), or NULL
 } attn_bw_job;
 
 // one cached K or V element in the backward: f16, or f32 under --train-kv-f32
@@ -15255,7 +15258,10 @@ static void attn_bw_p1(void *ctx, int i0, int i1) {
                 sc += qh[i] * kvbw_at(jb, kh, i);
             p[s] = sc * jb->scale;
         }
+        // the forward's own softmax (attn_softmax): a sink is one more logit in the denominator, with no value
+        // row, so with p normalised over it the score adjoint below is unchanged
         if (keep) qsa_softmax(p, t0, t, keep, jb->qsa.ratio, full, true);
+        else if (jb->sinks) softmax_sink(p + t0, t - t0 + 1, jb->sinks[h]);
         else softmax(p + t0, t - t0 + 1);
         float sum_pd = 0.0f;
         for (int s = t0; s <= t; s++) {
@@ -15824,6 +15830,10 @@ NUM_STAGE void lbw_moe_recompute(model_t *m, int T, lbw_state *s) {
             for (int e = 1; e < ne_x; e++) if (pr[e] > mx) mx = pr[e];
             for (int e = 0; e < ne_x; e++) { pr[e] = expf(pr[e] - mx); ssum += pr[e]; PM_IN_ORDER(ssum); }
             for (int e = 0; e < ne_x; e++) pr[e] /= ssum;
+        } else if (m->expert_gating == EXPERT_GATE_SIGMOID) {
+            // flint's router (moe_route): each expert's own sigmoid, unbiased (the selection bias, where the
+            // layer has one, picks the experts and weighs none)
+            for (int e = 0; e < ne_x; e++) pr[e] = sigmoid_f(pr[e]);
         }
         for (int k = 0; k < used; k++) {
             gguf_tensor gv = moe_expert_weight(ly, 0, sl[k], E, nfe);
@@ -15946,7 +15956,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
     // reads only its own q row and the cache, so the order is the same.
     int n_kv_h = hd > 0 ? kv_dim / hd : 0;
     bool dev_attn = false;
-    if (ok && m->train_dev_ffn && t_mv_dev == m) {
+    if (ok && m->train_dev_ffn && t_mv_dev == m && !ly->attn_sinks) {
         const char *why = model_attn_dev_why(m, l, 0, T, hd, n_kv_h, q_dim, q_dim);
         if (why) attn_dev_why_once(2, why);
         dev_attn = !why;
@@ -15991,7 +16001,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
             attn_job aj = { m, kc_l, vc_l, qt, ao + (size_t)t * q_dim, t,
                            attn_window_start(swa, t),
                            hd, kv_dim, k_row_b, v_row_b, 0,
-                           model_kv_kind_k(m), model_kv_kind_v(m), scale, NULL, NULL, 0, 0 };
+                           model_kv_kind_k(m), model_kv_kind_v(m), scale, ly->attn_sinks, NULL, 0, 0 };
             int full = 0;
             const uint8_t *keep = train_qsa_row(qsa, t, &full);
             if (keep) {
@@ -16013,7 +16023,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
                 attn_job aj = { m, kc_l, vc_l, q + (size_t)t * q_dim, ao + (size_t)t * q_dim, t,
                                attn_window_start(swa, t),
                                hd, kv_dim, k_row_b, v_row_b, 0,
-                               model_kv_kind_k(m), model_kv_kind_v(m), scale, NULL,
+                               model_kv_kind_k(m), model_kv_kind_v(m), scale, ly->attn_sinks,
                                NULL, 0, 0 };
                 attn_run(m, &aj, n_head);
             }
@@ -16234,7 +16244,25 @@ NUM_STAGE bool lbw_moe_row_bw(model_t *m, lbw_state *s, int t, const float *save
             !matvec_t(m, &uv, mdu, dx2, E, nfe, 1)) return false;
     }
     memset(mdr, 0, sizeof(float) * (size_t)ne_x);
-    if (over_selected) {
+    if (m->expert_gating == EXPERT_GATE_SIGMOID) {
+        // w_k = c * p_k / D over the selected experts (expert_norm_w; D their summed p, clamped below at the
+        // smallest normal fp16 as moe_route clamps it), or c * p_k; p_j = sigmoid(logit_j), so the logit adjoint
+        // is (c / D) (s_j - sum_k (p_k / D) s_k) p_j (1 - p_j) on the selected experts, c s_j p_j (1 - p_j)
+        // without renormalisation (or with D clamped, a constant), and 0 elsewhere
+        const float *pr = mprob + (size_t)t * ne_x;
+        float D = 0.0f;
+        for (int k = 0; k < used; k++) D += pr[sl[k]];
+        const bool norm = m->expert_norm_w, clamped = norm && D < 6.103515625e-5f;
+        const float Dn = clamped ? 6.103515625e-5f : D;
+        float sbar = 0.0f;
+        if (norm && !clamped)
+            for (int k = 0; k < used; k++) sbar += (pr[sl[k]] / Dn) * sk[k];
+        for (int k = 0; k < used; k++) {
+            float pj = pr[sl[k]];
+            float dw = norm ? (c / Dn) * (sk[k] - sbar) : c * sk[k];
+            mdr[sl[k]] = dw * pj * (1.0f - pj);
+        }
+    } else if (over_selected) {
         float sbar = 0.0f;
         for (int k = 0; k < used; k++) sbar += (sw[k] / c) * sk[k];
         for (int k = 0; k < used; k++)
@@ -16568,11 +16596,13 @@ NUM_STAGE void lbw_attention(model_t *m, int l, int T, float *dx, lbw_state *s, 
     // the CPU runs it when the device call fails, noted once)
     tab_args ta = { T, n_head, kv_mul, hd, q_dim, kv_dim, swa,
                     (unsigned long long)k_row_b, (unsigned long long)v_row_b, scale };
-    if (ok && !(t_mv_dev == m &&
+    // a layer with sinks keeps this backward on the host (the device's twin has no sink term)
+    const float *sinks = s->ly->attn_sinks;
+    if (ok && !(t_mv_dev == m && !sinks &&
                 gpu_train_attn_bw(m, &ta, kc_l, vc_l, q, dao, dq, dk, dv))) {
         attn_bw_job aj = { kc_l, vc_l, q, dao, dq, dk, dv, T, n_head,
                            kv_mul, hd, q_dim, kv_dim, k_row_b, v_row_b, scale, swa,
-                           model_kv_kind_k(m) == 3, train_qsa_layer(m, l) };
+                           model_kv_kind_k(m) == 3, train_qsa_layer(m, l), sinks };
         ok = attn_bw_run(m->tp, &aj);
     }
     // Shared KV (R8.9.6): a sharing layer attended over its owner's cached

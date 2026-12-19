@@ -7,7 +7,7 @@ The arithmetic is checked against transformers' own flint in float32 on a
 converted random model (docs/compat-reports/flint-2026-10-30/README.md);
 these fixtures pin the binding: the file loads and decodes deterministically,
 the sinks and the window take part, the two pattern arrays must agree, the
-Metal path agrees with CPU scores, and the backward refuses it by name.
+Metal path agrees with CPU scores, and the trainer advertises CPU support.
 """
 import json
 import math
@@ -85,16 +85,16 @@ def test_cuda_keeps_it_on_the_cpu(runner_bin, tmp_path):
         assert b"flint is validated on the CPU" in p.stderr
 
 
-def test_training_is_refused_by_name(runner_bin, tmp_path):
+def test_training_is_supported(runner_bin, tmp_path):
+    # the three pieces the backward once lacked (the sigmoid router, the shared expert, the attention sinks) are
+    # in it now: tests/test_flint_train.py trains, and make test-lora-grad checks the gradients
     m = _make(tmp_path, "flint")
     p = subprocess.run([runner_bin, "-m", m, "--adapt-info"],
                        cwd=ROOT, capture_output=True, timeout=60)
     assert p.returncode == 0, p.stderr.decode(errors="replace")
     info = json.loads(p.stdout)
-    assert info["training"]["supported"] is False
-    # the backward names the first piece it lacks; flint has three of them
-    assert info["training"]["reason"] in ("MoE router gating other than softmax",
-                                          "MoE shared experts", "attention sinks")
+    assert info["training"]["supported"] is True and info["training"]["host"] == "cpu", info
+    assert info["adapter_serving"]["supported"] is True
 
 
 # ---- flint on the Apple GPU (Metal parity). The published file is RecursiveSI's Q4_1: 256 experts, top 6 by
