@@ -91,6 +91,7 @@ QK_NORM = False    # --qk-norm: per-head attn_q_norm/attn_k_norm (qwen3-style)
 # (1 +- 0.5) instead of all ones. With ones, a kernel that ignores the norm
 # weight gives the same logits (R3.25's Metal audit, 2026-10-31).
 NOISY_NORMS = False
+PHI3_MINI = False  # --phi3-mini: equal Q and KV head counts, 96-wide heads, untied output
 WIDE = False       # 256-wide rows, large enough for an i-quant test block
 MLA_WIDE = False   # --mla-wide: deepseek2 at DeepSeek-V2-Lite's attention geometry (R3.31)
 DS2_MOE = False    # --ds2-moe: deepseek2 with DeepSeek-V2-Lite's FFN layout (a dense lead, routed + shared experts)
@@ -189,6 +190,9 @@ while i < len(args):
         # pattern, decides which layers it covers
         i += 1
         SWA_WINDOW_ONLY = int(args[i])
+    elif a == "--phi3-mini":
+        ARCH = "phi3"
+        PHI3_MINI = True
     elif a == "--longrope-orig":
         i += 1
         LONGROPE_ORIG = int(args[i])
@@ -544,6 +548,9 @@ if HEADS:
     N_HEAD, N_KV = HEADS
 if WIDE:
     N_EMBD, N_FF = 256, 512
+if PHI3_MINI:
+    # Quarter widths preserve Phi-3.5-mini's head size and FFN ratio and keep whole K-quant blocks.
+    N_EMBD, N_HEAD, N_KV, N_FF = 768, 8, 8, 2048
 if N_FF_SET is not None:
     N_FF = N_FF_SET
 if N_EMBD_SET is not None:
@@ -799,7 +806,7 @@ for i in range(N_LAYER + MTP_LAYERS):
             (f"blk.{i}.post_norm.weight", [N_EMBD], ones(N_EMBD)),
         ]
 
-if MUSE or GRANITE or SPARK or K2H_GROUPS:
+if MUSE or GRANITE or SPARK or K2H_GROUPS or PHI3_MINI:
     # muse: the real model's lm head is untied from the embeddings.
     # granite: the real models ARE tied, but a tied byte-vocab fixture locks
     # greedy argmax onto the input's last token (embedding self-similarity

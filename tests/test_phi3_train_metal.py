@@ -31,17 +31,36 @@ def fx(tmp_path_factory, runner_bin):
     if _caps(runner_bin) != "metal":
         pytest.skip("the Metal training smoke needs an Apple GPU")
     d = tmp_path_factory.mktemp("phi3-train")
-    base = d / "phi3.gguf"
-    subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", "--arch", "phi3", "--longrope-orig", "32",
-                    "--wide", str(base)], check=True, cwd=ROOT, stdout=subprocess.DEVNULL)
-    plan = d / "kq.json"
-    plan.write_text(json.dumps(KQ_PLAN))
+    from gguf_fixture import read_header
     out = {}
-    for name, args in (("q4_k_m", ["--type-plan", str(plan)]), ("q8_0", ["--quant", "q8_0"])):
-        dst = d / f"phi3-{name}.gguf"
-        subprocess.run([str(runner_bin), "-m", str(base), "--rewrite", str(dst), *args], check=True, cwd=ROOT,
-                       capture_output=True, timeout=300)
-        out[name] = dst
+    for mini in (False, True):
+        base = d / ("mini.gguf" if mini else "phi3.gguf")
+        shape = ["--phi3-mini"] if mini else ["--arch", "phi3", "--wide"]
+        subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", *shape,
+                        "--longrope-orig", "32", base], check=True, cwd=ROOT, stdout=subprocess.DEVNULL)
+        # One down projection of each type, plus a separate output head.
+        rules = [{"name": "output.weight", "type": "q6_k"}, {"name": "token_embd.weight", "type": "q4_k"},
+                 {"name": "blk.1.ffn_down.weight", "type": "q4_k"}] if mini else []
+        plan = d / "kq.json"
+        plan.write_text(json.dumps({**KQ_PLAN, "rules": rules + KQ_PLAN["rules"]}))
+        for name, args in (("q4_k_m", ["--type-plan", plan]), ("q8_0", ["--quant", "q8_0"])):
+            key = "mini-" + name if mini else name
+            dst = d / f"phi3-{key}.gguf"
+            subprocess.run([runner_bin, "-m", base, "--rewrite", dst, *args], check=True, cwd=ROOT,
+                           capture_output=True, timeout=300)
+            if mini:
+                with dst.open("rb") as f:
+                    meta, tensors, _ = read_header(f)
+                assert meta["phi3.attention.head_count"] == meta["phi3.attention.head_count_kv"] == 8
+                types = {k: t for k, shape, t, _ in tensors if len(shape) == 2}
+                assert len(types) == 10
+                expected = {"token_embd.weight": 12, "output.weight": 14}
+                for layer in (0, 1):
+                    for proj, dtype in (("attn_qkv", 13), ("attn_output", 12), ("ffn_up", 12),
+                                        ("ffn_down", 12 if layer else 14)):
+                        expected[f"blk.{layer}.{proj}.weight"] = dtype
+                assert types == (expected if name == "q4_k_m" else dict.fromkeys(expected, 8))
+            out[key] = dst
     return out
 
 
@@ -73,7 +92,7 @@ def _score(runner_bin, model, gpu, *extra):
     return doc["logprobs"]
 
 
-@pytest.mark.parametrize("name", ["q4_k_m", "q8_0"])
+@pytest.mark.parametrize("name", ["q4_k_m", "q8_0", "mini-q4_k_m", "mini-q8_0"])
 @pytest.mark.parametrize("ctx", [32, 128], ids=["short-factors", "long-factors"])
 def test_train_gpu_is_the_cpu_training_on_the_published_types(runner_bin, fx, tmp_path, name, ctx):
     from gguf_fixture import read_header
