@@ -256,6 +256,54 @@ def test_a_lora_answer_names_the_build_and_day_it_came_from():
     assert any("lora" in e for e in errors(roster(tier1_row(lora=answer))))
 
 
+def test_the_train_cell_separates_eligibility_from_an_actual_run():
+    row = tier1_row(lora=lora())
+    link = '<a href="compat-reports/metal-training/toy-q8_0.json">'
+    assert link not in mt.render_overview(roster(row))
+    row["metal_training"] = {"status": "pass", "runner_version": "1.5.2", "date": "2026-10-24"}
+    assert errors(roster(row)) == []
+    text = mt.render_overview(roster(row))
+    assert "✅ 1.5.1<br>2026-10-23" in text
+    assert link + "Metal passed</a> 1.5.2<br>2026-10-24" in text
+    row["metal_training"]["status"] = "mixed"
+    assert link + "Metal + CPU passed</a>" in mt.render_overview(roster(row))
+    row["metal_training"]["status"] = "refused"
+    row["lora"] = lora(train=(False, "MoE shared experts"))
+    assert errors(roster(row)) == []
+    assert "no: MoE shared experts<br>" + link + "Metal refused</a>" in mt.render_overview(roster(row))
+
+
+def test_a_metal_training_run_needs_a_result_version_and_day():
+    for bad in (True, {}, {"status": "pass"}, {"status": "ok", "date": "2026-10-23", "runner_version": "1.5.1"}):
+        assert any("metal_training" in e for e in errors(roster(tier1_row(lora=lora(), metal_training=bad))))
+
+
+def test_metal_training_links_have_the_evidence_they_claim():
+    reports = ROOT / "docs" / "compat-reports" / "metal-training"
+    linked = {r["id"]: r for r in json.loads(ROSTER.read_bytes())["rows"] if r.get("metal_training")}
+    assert linked and set(linked) == {p.stem for p in reports.glob("*.json")}
+    for name, row in linked.items():
+        cell = row["metal_training"]
+        report = json.loads((reports / (name + ".json")).read_bytes())
+        assert report["row"] == name and report["model_sha256"] == row["files"][0]["sha256"]
+        assert report["runner"] == cell["runner_version"] and report["date"] == cell["date"]
+        if cell["status"] == "refused":
+            assert report["status"] == "refused" and report["reason"]
+            assert report["refused_requests"] == ["cpu", "metal"]
+            assert "adapter_sha256" not in report
+            continue
+        assert report["status"] == "pass" and report["device"] == "metal"
+        assert report["build"]["dirty"] is False
+        assert report["tensors_on_device"] > 0 and report["tensors_on_cpu"] >= 0
+        assert cell["status"] == ("mixed" if report["tensors_on_cpu"] else "pass")
+        assert report["min_mm_calls"] > 0 and report["min_mvt_calls"] > 0
+        cpu, gpu = report["loss_cpu"], report["loss_metal"]
+        assert len(cpu) == len(gpu) == 4 and report["adapter_effect"] > 0
+        assert all(0 <= x < float("inf") for x in cpu + gpu)
+        delta = max(abs(a - b) / max(abs(a), 1e-6) for a, b in zip(cpu, gpu))
+        assert delta == report["max_relative_loss_delta"] <= 1e-4
+
+
 def head_row(**over):
     row = tier1_row(id="toy-head", file_kind="mtp-head",
                     runs_with={"row": "toy-q8_0", "as": "mtp-file"})

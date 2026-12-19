@@ -14,6 +14,7 @@ for the individual products and gradients live in test_train_gpu.c and
 test_lora_grad.c. This measures neither model quality nor training speed.
 """
 import argparse
+import datetime
 import json
 import math
 import os
@@ -185,6 +186,7 @@ def main():
             report = verify_refusal(args, sha, Path(tmp), row)
         else:
             report = verify(args, sha, Path(tmp))
+    report["date"] = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
     print(json.dumps(report, indent=2, allow_nan=False))
     return int(report["status"] != ("refused" if args.expect_refusal else "pass"))
 

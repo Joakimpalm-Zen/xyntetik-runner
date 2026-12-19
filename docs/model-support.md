@@ -236,7 +236,7 @@ instead of carrying a copy, so none can drift and nothing watches them:
 
 Policy decision 2026-12-08: for the next release the owner names the Tier 1 roster; pull (the 1,000-download bar) decides only the rows he left to it, read at that release.
 
-✅ *version date*: recorded gate · blank: nobody has run it yet · n/a: declared limit, linked to the manual · failed *version date*: recorded failure · Train: the file's own `--info adapter` answer, where ✅ means the LoRA backward admits the file, not that training it gives good results. A family's line sums up every file of its models, per backend and for Train: ✅ all recorded · 🟨 *k of n*: k of its n files recorded, a declared limit beside them counted as not run · a hyphen: none run · n/a: a declared limit on every file · failed: a recorded failure on any file. For Train, recorded means the LoRA backward admits the file, and a refusal counts as a declared limit. A mark with <sup>b</sup> was recorded on borrowed hardware: dated evidence the project may use and does not depend on. Each file name links to its envelope below.
+✅ *version date*: recorded gate · blank: nobody has run it yet · n/a: declared limit, linked to the manual · failed *version date*: recorded failure · Train: the file's own `--info adapter` answer, where ✅ means the LoRA backward admits the file, not that training it gives good results. Links in Train show separate Metal checks. A pass covers four LoRA updates against CPU and an adapter reload. Metal + CPU means some weight products stayed on CPU. Metal refused means both requests returned the expected error before writing an adapter. A family's line sums up every file of its models, per backend and for Train: ✅ all recorded · 🟨 *k of n*: k of its n files recorded, a declared limit beside them counted as not run · a hyphen: none run · n/a: a declared limit on every file · failed: a recorded failure on any file. For Train, recorded means the LoRA backward admits the file, and a refusal counts as a declared limit. A mark with <sup>b</sup> was recorded on borrowed hardware: dated evidence the project may use and does not depend on. Each file name links to its envelope below.
 
 <details>
 <summary><b>Apertus</b>, 2 models: CPU ✅ · CUDA ✅ · Metal ✅ · Train ✅</summary>
@@ -244,10 +244,10 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Apertus v1.5 8B (Swiss AI), a third party's text-only extraction</b></td></tr>
-<tr><td><a href="#apertus-v1.5-8b-text-q8_0"><code>apertus-v1.5-8b-text-q8_0.gguf</code></a></td><td nowrap>✅ 1.17.0<br>2026-11-13</td><td nowrap>✅ 1.17.0<br>2026-11-13</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19</td></tr>
+<tr><td><a href="#apertus-v1.5-8b-text-q8_0"><code>apertus-v1.5-8b-text-q8_0.gguf</code></a></td><td nowrap>✅ 1.17.0<br>2026-11-13</td><td nowrap>✅ 1.17.0<br>2026-11-13</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/apertus-v1.5-8b-text-q8_0.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td colspan="5"><b>Apertus-8B-Instruct-2509 (Swiss AI)</b></td></tr>
-<tr><td><a href="#apertus-8b-instruct-2509-q4_k_m"><code>swiss-ai_Apertus-8B-Instruct-2509-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.17.0<br>2026-11-12</td><td nowrap>✅ 1.17.0<br>2026-11-12</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19</td></tr>
-<tr><td><a href="#apertus-8b-instruct-2509-q8_0"><code>swiss-ai_Apertus-8B-Instruct-2509-Q8_0.gguf</code></a></td><td nowrap>✅ 1.17.0<br>2026-11-12</td><td nowrap>✅ 1.17.0<br>2026-11-12</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19</td></tr>
+<tr><td><a href="#apertus-8b-instruct-2509-q4_k_m"><code>swiss-ai_Apertus-8B-Instruct-2509-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.17.0<br>2026-11-12</td><td nowrap>✅ 1.17.0<br>2026-11-12</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/apertus-8b-instruct-2509-q4_k_m.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
+<tr><td><a href="#apertus-8b-instruct-2509-q8_0"><code>swiss-ai_Apertus-8B-Instruct-2509-Q8_0.gguf</code></a></td><td nowrap>✅ 1.17.0<br>2026-11-12</td><td nowrap>✅ 1.17.0<br>2026-11-12</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/apertus-8b-instruct-2509-q8_0.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 </tbody>
 </table>
 </details>
@@ -258,10 +258,10 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Cloudflare Clef (clef, on Qwen3.8-27B)</b>, text path only</td></tr>
-<tr><td><a href="#cloudflare-clef-iq3_m"><code>Cloudflare_clef-IQ3_M.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19</td></tr>
+<tr><td><a href="#cloudflare-clef-iq3_m"><code>Cloudflare_clef-IQ3_M.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/cloudflare-clef-iq3_m.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td colspan="5"><b>Cloudflare Clef Flash (clef, on Qwen3.5-9B)</b>, text path only</td></tr>
-<tr><td><a href="#cloudflare-clef-flash"><code>Clef-Flash-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19</td></tr>
-<tr><td><a href="#cloudflare-clef-flash-q8_0"><code>Clef-Flash-Q8_0.gguf</code></a></td><td nowrap>✅ 1.7.1<br>2026-10-30</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19</td></tr>
+<tr><td><a href="#cloudflare-clef-flash"><code>Clef-Flash-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/cloudflare-clef-flash.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
+<tr><td><a href="#cloudflare-clef-flash-q8_0"><code>Clef-Flash-Q8_0.gguf</code></a></td><td nowrap>✅ 1.7.1<br>2026-10-30</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/cloudflare-clef-flash-q8_0.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td colspan="5"><b>Cloudflare Clef IQ3_S recovered (clef, on Qwen3.8-27B)</b>, text path only</td></tr>
 <tr><td><a href="#cloudflare-clef-iq3_s-recovered"><code>Clef-backbone-IQ3_S.gguf</code></a></td><td></td><td></td><td></td><td></td></tr>
 <tr><td><a href="#cloudflare-clef-iq3_s-recovery-qr-001b-lora"><code>clef-IQ3_S-recovery-QR-001b.lora.F16.gguf</code></a></td><td></td><td></td><td></td><td></td></tr>
@@ -277,8 +277,8 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>DeepSeek-V2-Lite-Chat (DeepSeek)</b></td></tr>
-<tr><td><a href="#deepseek-v2-lite-chat-q6_k"><code>DeepSeek-V2-Lite-Chat.Q6_K.gguf</code></a></td><td nowrap>✅ 1.24.0<br>2026-12-10</td><td nowrap>✅ 1.16.0<br>2026-11-11</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td>no: multi-head latent attention (deepseek2)</td></tr>
-<tr><td><a href="#deepseek-v2-lite-chat-q8_0"><code>DeepSeek-V2-Lite-Chat.Q8_0.gguf</code></a></td><td nowrap>✅ 1.24.0<br>2026-12-10</td><td nowrap>✅ 1.16.0<br>2026-11-11</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td>no: multi-head latent attention (deepseek2)</td></tr>
+<tr><td><a href="#deepseek-v2-lite-chat-q6_k"><code>DeepSeek-V2-Lite-Chat.Q6_K.gguf</code></a></td><td nowrap>✅ 1.24.0<br>2026-12-10</td><td nowrap>✅ 1.16.0<br>2026-11-11</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td>no: multi-head latent attention (deepseek2)<br><a href="compat-reports/metal-training/deepseek-v2-lite-chat-q6_k.json">Metal refused</a> 1.26.0<br>2026-12-19</td></tr>
+<tr><td><a href="#deepseek-v2-lite-chat-q8_0"><code>DeepSeek-V2-Lite-Chat.Q8_0.gguf</code></a></td><td nowrap>✅ 1.24.0<br>2026-12-10</td><td nowrap>✅ 1.16.0<br>2026-11-11</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td>no: multi-head latent attention (deepseek2)<br><a href="compat-reports/metal-training/deepseek-v2-lite-chat-q8_0.json">Metal refused</a> 1.26.0<br>2026-12-19</td></tr>
 </tbody>
 </table>
 </details>

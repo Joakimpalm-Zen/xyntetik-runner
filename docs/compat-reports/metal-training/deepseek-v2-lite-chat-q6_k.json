@@ -8,5 +8,6 @@
     "cpu",
     "metal"
   ],
-  "reason": "multi-head latent attention (deepseek2)"
+  "reason": "multi-head latent attention (deepseek2)",
+  "date": "2026-12-19"
 }

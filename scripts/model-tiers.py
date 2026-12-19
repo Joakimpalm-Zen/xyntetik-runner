@@ -311,6 +311,20 @@ def validate_manifest(manifest, build_from=PIN_BUILD_MANDATORY_FROM,
     return errs
 
 
+METAL_TRAINING = {"pass": "Metal passed", "mixed": "Metal + CPU passed", "refused": "Metal refused"}
+
+
+def _metal_training_errors(where, run):
+    if run is None:
+        return []
+    if (not isinstance(run, dict) or not isinstance(run.get("status"), str)
+            or run["status"] not in METAL_TRAINING
+            or not VERSION_RE.match(str(run.get("runner_version", "")))
+            or not _date(run.get("date"))):
+        return [f"{where}: metal_training needs a result, runner_version and date"]
+    return []
+
+
 def _lora_errors(where, lora):
     if lora is None:
         return []
@@ -523,6 +537,7 @@ def validate(doc, devices):
                     errs.append(f"{where}: runs_with {target['id']} has a declared limit "
                                 f"on {b}, the backend this row's smoke runs on")
         errs += _lora_errors(where, row.get("lora"))
+        errs += _metal_training_errors(where, row.get("metal_training"))
         backends = row.get("backends")
         if backends is not None:
             if not isinstance(backends, dict) or sorted(backends) != sorted(BACKENDS):
@@ -900,7 +915,11 @@ OVERVIEW_LEGEND = (
     "✅ *version date*: recorded gate · blank: nobody has run it yet · n/a: declared "
     "limit, linked to the manual · failed *version date*: recorded failure · Train: the "
     "file's own `--info adapter` answer, where ✅ means the LoRA backward admits the file, "
-    "not that training it gives good results. A family's line sums up every file of its "
+    "not that training it gives good results. Links in Train show separate Metal checks. "
+    "A pass covers four LoRA updates against CPU and an adapter reload. "
+    "Metal + CPU means some weight products stayed on CPU. Metal refused means both "
+    "requests returned the expected error before writing an adapter. "
+    "A family's line sums up every file of its "
     "models, per backend and for Train: ✅ all recorded · "
     f"{PARTIAL} *k of n*: k of its n files recorded, a declared limit beside them "
     "counted as not run · a hyphen: none run · n/a: a declared limit on every file · "
@@ -930,15 +949,22 @@ def overview_mark(cell, borrowed=frozenset()):
     return f"<td nowrap>{word} {cell['runner_version']}{lent}<br>{cell['date']}</td>"
 
 
-def overview_train(lora):
-    """The Train cell: the recorded --info adapter answer, blank when no gate
-    has recorded one; a refusal is the engine's sentence and may wrap."""
-    if lora is None:
-        return "<td></td>"
-    t = lora["training"]
-    if t["supported"]:
-        return f"<td nowrap>✅ {lora['runner_version']}<br>{lora['date']}</td>"
-    return f"<td>no: {_esc(t['reason'])}</td>"
+def overview_train(lora, run=None, row_id=None):
+    """Keep the dated eligibility answer independent of a device training run."""
+    lines = []
+    nowrap = ""
+    if lora is not None:
+        t = lora["training"]
+        if t["supported"]:
+            nowrap = " nowrap"
+            lines.append(f"✅ {lora['runner_version']}<br>{lora['date']}")
+        else:
+            lines.append(f"no: {_esc(t['reason'])}")
+    if run is not None:
+        label = METAL_TRAINING[run["status"]]
+        href = f"compat-reports/metal-training/{row_id}.json"
+        lines.append(f'<a href="{href}">{label}</a> {run["runner_version"]}<br>{run["date"]}')
+    return f"<td{nowrap}>" + "<br>".join(lines) + "</td>"
 
 
 def _overview_file(row):
@@ -1055,7 +1081,7 @@ def render_overview(doc, borrowed=None):
             for r in rows:
                 cells = [_overview_file(r)] + [overview_mark((r.get("backends") or {}).get(b),
                                                              borrowed) for b in BACKENDS]
-                cells.append(overview_train(r.get("lora")))
+                cells.append(overview_train(r.get("lora"), r.get("metal_training"), r["id"]))
                 lines.append("<tr>" + "".join(cells) + "</tr>")
         lines += ["</tbody>", "</table>", "</details>", ""]
     lines += ["**Upcoming** (planned, not supported yet): "
