@@ -9438,13 +9438,13 @@
         "fp32_reference": "measured",
         "anchor": "Both publisher files against LiquidAI's BF16 parent computed in float32 on the CPU (transformers 5.22, gold-logits.py, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, the Runner sides from CPU score files at d66f0f7a, the pre-rebase form of 67e75e8e): Q8_0 0.0042 mean KLD / 99.0% top-1 / 100% margin-qualified, Q4_K_M 0.115 / 85.7% / 94.7%; llama.cpp (3bb63cb) on the same Q4_K_M against the same reference 0.119 / 84.3%. Tokenizer 0/721 against the publisher's tokenizer.json at 0f604ada, template conformance 23/23 in text and tokens against the publisher's chat_template.jinja. Record: docs/compat-reports/lfm2.5-reference-2026-10-30/README.md.",
         "context": 4096,
-        "limitations": "CPU only: the GPU backends refuse lfm2 by name and serve it on the CPU (its short-convolution layers are not checked there yet). A required or named tool choice takes the generic JSON envelope on this family. Licence: LFM Open License v1.0, which limits commercial use to entities with under US$10M annual revenue; the limit binds whoever runs the model.",
+        "limitations": "CUDA builds run this file on CPU. A required or named tool choice takes the generic JSON envelope on this family. Licence: LFM Open License v1.0, which limits commercial use to entities with under US$10M annual revenue; the limit binds whoever runs the model. Automatic placement uses the CPU. Request all layers with `--gpu 99` for Metal. All 16 layers ran on Metal with `--gpu 99`. In the device identity check, the mean absolute logit difference was 1e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 143/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 5.71e-05). Across the 300 archived reference positions, Metal matched the top token by decoded spelling at 300/300 positions against the prior CPU run and 297/300 against the publisher's float32 reference. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 93 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal with `--gpu 99`.",
         "evidence": [
           "docs/compat-reports/1.7.1-2026-10-30-macos-arm64-lfm2.5-1.2b-instruct-q8_0.json",
           "docs/compat-reports/lfm2.5-reference-2026-10-30/README.md",
           "tests/compatibility/coverage.json"
         ],
-        "missing": "A GPU path; task quality and the native Python-call tool protocol on the real checkpoint (the parser is pinned on fixtures only)."
+        "missing": "Task quality and the native Python-call tool protocol on the real checkpoint (the parser is pinned on fixtures only)."
       },
       "smoke": {
         "device_class": "macos-arm64-metal",
@@ -9481,7 +9481,35 @@
           "reason": "lfm2 (short-convolution layers interleaved with GQA attention) has no validated CUDA path; CUDA refuses it by name and the file runs on the CPU.",
           "matrix": "MANUAL.md#support-matrix"
         },
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "0354ed732d1e80f2f4737299cb0652d0aca2a43e",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "587d226ab6e1654f32203fe0deba7656fb2ee547cbbbbf335be62d919c0112f5",
+          "ran": "runner -m LFM2.5-1.2B-Instruct-Q8_0.gguf --serve -c 512 -b 64 --gpu 99; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/lfm2.5-1.2b-instruct-q8_0.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "042c5fb00140cd7a29aa70be79a10ad347de726b98caa2e382fce7fc9dff1fb7",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "0354ed732d1e80f2f4737299cb0652d0aca2a43e",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "transitions": [
         {
@@ -9499,15 +9527,20 @@
       ],
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "recurrent architecture (short convolution)"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
-          "supported": false,
-          "reason": "--lora does not cover the short-convolution hybrid yet (lfm2)"
+          "supported": true,
+          "reason": null
         },
-        "runner_version": "1.22.0",
-        "date": "2026-11-26"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
+      },
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
       }
     },
     {
