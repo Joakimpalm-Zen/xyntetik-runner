@@ -5340,6 +5340,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_metal_qwen4.py \
     tests/test_metal_split_budget.py \
     tests/test_metal_split_layout.py \
+    tests/test_metal_train_smoke.py \
     tests/test_mistral3.py \
     tests/test_model_id_long_name.py \
     tests/test_model_tiers.py \
