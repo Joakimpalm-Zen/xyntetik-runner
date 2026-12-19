@@ -22,8 +22,10 @@ kernel void k_rmsnorm(device const float *x_all [[buffer(0)]],
     uint tid = tid3.x, tpg = tpg3.x;
     int n = a.n;
     float eps = a.eps;
-    device const float *x = x_all + (ulong)tgpig.x * a.x_stride;
-    device float       *y = y_all + (ulong)tgpig.x * a.y_stride;
+    // grid.y: the group (k2-horizon's grouped norm, n each group's width; 0 for every other norm)
+    device const float *x = x_all + (ulong)tgpig.x * a.x_stride + (ulong)tgpig.y * n;
+    device float       *y = y_all + (ulong)tgpig.x * a.y_stride + (ulong)tgpig.y * n;
+    device const float *wg = w + (ulong)tgpig.y * n;
     float s = 0;
     for (int i = tid; i < n; i += tpg) s += x[i] * x[i];
     red[tid] = s;
@@ -33,7 +35,7 @@ kernel void k_rmsnorm(device const float *x_all [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float r = rsqrt(red[0] / n + eps);
-    for (int i = tid; i < n; i += tpg) y[i] = x[i] * r * w[i];
+    for (int i = tid; i < n; i += tpg) y[i] = x[i] * r * wg[i];
 }
 
 // per-head RMSNorm (qwen3 Q/K norm): one threadgroup per head
@@ -3571,16 +3573,23 @@ AF_KERNEL(k_attn_front_q4k_q6k, AF_DOT_Q4_K, AF_DOT_Q4_K, AF_DOT_Q6_K)
 // normed row lands in y, exactly as the pair of kernels left them.
 struct add_norm_args { int n; float eps; };
 
-kernel void k_add_rmsnorm(device float       *x [[buffer(0)]],
-                          device const float *d [[buffer(1)]],
-                          device float       *y [[buffer(2)]],
-                          device const float *w [[buffer(3)]],
+kernel void k_add_rmsnorm(device float       *x_all [[buffer(0)]],
+                          device const float *d_all [[buffer(1)]],
+                          device float       *y_all [[buffer(2)]],
+                          device const float *w_all [[buffer(3)]],
                           constant add_norm_args &a [[buffer(4)]],
                           uint3 tid3 [[thread_position_in_threadgroup]],
-                          uint3 tpg3 [[threads_per_threadgroup]]) {
+                          uint3 tpg3 [[threads_per_threadgroup]],
+                          uint3 tgpig [[threadgroup_position_in_grid]]) {
     threadgroup float red[256];
     uint tid = tid3.x, tpg = tpg3.x;
     int n = a.n;
+    // grid.x: the group (k2-horizon's grouped norm, n each group's width; 0 for every other norm)
+    const ulong g0 = (ulong)tgpig.x * n;
+    device float *x = x_all + g0;
+    device const float *d = d_all + g0;
+    device float *y = y_all + g0;
+    device const float *w = w_all + g0;
     for (int i = tid; i < n; i += tpg) x[i] += d[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float s = 0;

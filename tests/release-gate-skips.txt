@@ -664,3 +664,18 @@ c | darwin:metal | ./test-metal-admission | skip: test-split-guard (guard is CUD
 c | darwin:metal | ./test-moe-tol test-moe-fixture.moe4.gguf | moe-tol: ok (skipped) | platform: the fused router is CUDA's and never engages on Metal; a CUDA host runs the case
 c | darwin:metal | ./test-metal-ownership | f32-gpu skipped (asked kv_q8=0 kv_fp4=0 k8v4=0 f32=1 gpu=1, got kv_q8=0 kv_fp4=0 k8v4=0 f32=0 gpu=30/30 layers) | platform: Metal has no f32 KV kernels (--kv f32 is the CPU's and CUDA's)
 c | darwin:metal | ./test-metal-ownership | f32 tolerance gate : skipped (f32 or GPU unavailable) | platform: Metal has no f32 KV kernels (--kv f32 is the CPU's and CUDA's)
+pytest | linux:cuda, win32:cuda | tests/test_k2_horizon.py::test_metal_scores_match_cpu[[]1-solo] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_k2_horizon.py::test_metal_scores_match_cpu[[]1-chunked] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_k2_horizon.py::test_metal_scores_match_cpu[[]2-solo] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_k2_horizon.py::test_metal_scores_match_cpu[[]2-chunked] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_k2_horizon.py::test_metal_scores_match_cpu[[]4-solo] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_k2_horizon.py::test_metal_scores_match_cpu[[]4-chunked] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_k2_horizon.py::test_metal_partial_offload_keeps_the_groups_on_both_sides | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_k2_horizon.py::test_metal_grouped_norm_is_not_the_full_width_norm | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_k2_horizon.py::test_metal_decode_fusion_changes_no_token | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_k2_horizon.py::test_metal_info_names_the_device | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_k2_horizon.py::test_metal_front_respects_groups[[]q8_0] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_k2_horizon.py::test_metal_front_respects_groups[[]q4_k] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_k2_horizon.py::test_metal_front_respects_groups[[]q6_k] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_k2_horizon.py::test_metal_trains_on_the_device_and_serves_there[[]1] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_k2_horizon.py::test_metal_trains_on_the_device_and_serves_there[[]4] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA

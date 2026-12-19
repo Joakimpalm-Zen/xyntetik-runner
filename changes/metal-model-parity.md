@@ -7,6 +7,8 @@
   record reports the split between Metal and CPU. AdamW stays on CPU.
   Inkling 2 Mini can train dense float32 products on Metal while the
   CPU handles experts and recomputes outputs at risk of rounding differently.
+  Dense K2-Horizon models with grouped RMSNorm now run on Metal and
+  support LoRA training on CPU and Metal.
   Metal training now uses the CPU summation order for Q5_K and IQ3_S
   forward products in Hemmingway-1.5 Q4_K_M and Clef IQ3_M.
   Metal also runs DeepSeek-V2-Lite with either form of multi-head latent

@@ -1366,10 +1366,11 @@ const char *model_gpu_cpu_only_why(const char *arch, int norm_groups) {
 #endif
 #if !defined(RUNNER_GPU_METAL)
     if (ad->cpu_only_nonmetal) return ad->cpu_only_nonmetal;
-#endif
+    // Metal normalises in groups (metal.m's enc_rmsnorm_n and enc_add_rmsnorm); CUDA's norms are full-width
     if (norm_groups > 1)
-        return "this model normalises in groups (k2-horizon) and the "
-               "GPU backends implement full-width RMSNorm only";
+        return "this model normalises in groups (k2-horizon) and this "
+               "GPU backend implements full-width RMSNorm only";
+#endif
     return NULL;
 }
 
@@ -14432,6 +14433,22 @@ static void rmsnorm_bw(const float *x, const float *w, const float *dy,
         dx[i] += r * (w ? w[i] : 1.0f) * dy[i] - c * x[i];
 }
 
+// The adjoint of xnorm at a hidden-vector norm (k2-horizon's groups: each slice's own RMS against its slice of the
+// weight, as xnorm normalised it), else rmsnorm_bw. The grouped form out of line: the stages that call this are
+// inlined into their callers (NUM_STAGE), and a loop of its own there could change how the rest compiles.
+static __attribute__((noinline)) void xnorm_bw_groups(const model_t *m, const float *x, const float *w,
+                                                       const float *dy, float *dx, int n, float eps) {
+    const int gs = n / m->norm_groups;
+    for (int k = 0; k < m->norm_groups; k++)
+        rmsnorm_bw(x + (size_t)k * gs, w ? w + (size_t)k * gs : NULL, dy + (size_t)k * gs, dx + (size_t)k * gs, gs,
+                   eps);
+}
+static inline void xnorm_bw(const model_t *m, const float *x, const float *w, const float *dy, float *dx, int n,
+                            float eps) {
+    if (m->norm_groups > 1 && n == m->n_embd) xnorm_bw_groups(m, x, w, dy, dx, n, eps);
+    else rmsnorm_bw(x, w, dy, dx, n, eps);
+}
+
 // RUNNER_TRAIN_PROF's finer buckets, inside lbw_prof's phases: the DeltaNet
 // recurrence's recompute and its BPTT, the adapter's own passes at the
 // sites, the attention layers' B1 attention
@@ -14964,8 +14981,7 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
         r = "FFN activation not in the backward (gpt-oss)";
     else if (m->attn_gate_heads)
         r = "per-head attention output gate (spark2_5) not in the backward";
-    else if (m->norm_groups > 1)
-        r = "grouped RMSNorm (k2-horizon) not in the backward";
+    // k2-horizon's grouped RMSNorm is in the backward (xnorm_bw at the hidden-vector norms: attention, FFN, final)
     // R8.9.4 (2026-09-08): head transforms (logit scale, softcap, suppress),
     // muP scalars and the embedding norm, the attention output gate, the
     // sandwich norms, the per-layer output scale and sliding-window
@@ -16722,7 +16738,7 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
             const float *dn = dxn2 + (size_t)t * E;
             for (int i = 0; i < E; i++) dxat[i] += dn[i];
         } else
-            rmsnorm_bw(xa + (size_t)t * E, ly->ffn_norm_w, dxn2 + (size_t)t * E,
+            xnorm_bw(m, xa + (size_t)t * E, ly->ffn_norm_w, dxn2 + (size_t)t * E,
                        dxat, E, m->rms_eps);
         if (moe && ly->moe_gemma) {
             // the routed branch's input (pre_norm2) and the router's (its weightless norm, scaled per channel)
@@ -16994,8 +17010,8 @@ NUM_STAGE void lbw_input_grad(model_t *m, int l, int T, float *dx, lbw_state *s,
             const float *dn = dxn1 + (size_t)t * E;
             for (int i = 0; i < E; i++) out[i] += dn[i];
         } else
-            rmsnorm_bw(tape_x + (size_t)t * E, ly->attn_norm_w,
-                       dxn1 + (size_t)t * E, out, E, m->rms_eps);
+            xnorm_bw(m, tape_x + (size_t)t * E, ly->attn_norm_w,
+                     dxn1 + (size_t)t * E, out, E, m->rms_eps);
     }
 
     if (lprof) lbw_tick(m, LBW_B2B3, &lt, &s->dt);
@@ -18359,8 +18375,8 @@ NUM_STAGE bool head_rows_bw(model_t *m, const int32_t *toks, int T,
         }
     } else for (int c = 0; c < nc; c++) {
         const float *x = m->tape + ((size_t)L * T + tmap[c]) * E;
-        rmsnorm_bw(x, m->out_norm_w, dhn + (size_t)c * E,
-                   dx + (size_t)tmap[c] * E, E, m->rms_eps);
+        xnorm_bw(m, x, m->out_norm_w, dhn + (size_t)c * E,
+                 dx + (size_t)tmap[c] * E, E, m->rms_eps);
     }
     return true;
 }

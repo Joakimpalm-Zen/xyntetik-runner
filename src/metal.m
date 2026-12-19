@@ -147,6 +147,8 @@ typedef struct {
     bool          replay_tried;
     id<MTLBuffer> moe_sh, moe_shl;   // shared expert: [out | gate | up] per column, its gate logits
     id<MTLBuffer> inv_freq, inv_freq_local, out_norm, dummy;
+    int           norm_embd, norm_groups;   // k2-horizon: a norm over the hidden vector (width norm_embd) runs in
+                                            // norm_groups equal slices, as model.c's xnorm (1: full width)
     id<MTLBuffer> tapbuf;   // R6.161.1 test seam: model_kv_tap's buffer, wrapped without a copy (nil: off)
     id<MTLBuffer> *ppn;                 // gemma4 E-series per-layer post_norm
     id<MTLBuffer> ple, ple_tmp;         // [n][n_layer][P] slices, [n][P] gate
@@ -1503,7 +1505,7 @@ static id<MTLComputePipelineState> metal_front_pipe(gpu_t *g, model_t *m,
     if (l >= m->n_layer || metal_front_off()) return nil;
     layer_t *ly = &m->layers[l];
     if (m->kv_q8 || m->kv_fp4 || m->kv_split || model_kv_owner(m, l) != l || !model_layer_ropes(m, l) ||
-        m->v_rmsnorm || (m->attn_out_gate && ly->wq_gate) || m->qwen35 ||
+        m->v_rmsnorm || (m->attn_out_gate && ly->wq_gate) || m->qwen35 || m->norm_groups > 1 ||
         !g->attn_norm[l] || m->qk_norm_full ||
         !ly->wq || !ly->wk || !ly->wv ||
         (m->n_expert <= 0 && !metal_front_all()) || m->n_embd > 7936)
@@ -3086,6 +3088,8 @@ static bool metal_upload_constants(model_t *m, gpu_t *g, id<MTLDevice> dev) {
     g->inv_freq_local = f32_buf(dev, m->rope_inv_freq_local,
                                 m->rope_dim_local / 2);
     g->out_norm = f32_buf(dev, m->out_norm_w, m->n_embd);
+    g->norm_embd = m->n_embd;
+    g->norm_groups = m->norm_groups > 1 ? m->norm_groups : 1;
     if (m->n_suppress > 0)
         g->suppress = [dev newBufferWithBytes:m->suppress
                                        length:(size_t)m->n_suppress * sizeof(int32_t)
@@ -3336,14 +3340,17 @@ static void enc_rmsnorm_n(gpu_t *g, id<MTLComputeCommandEncoder> e,
                           id<MTLBuffer> y, NSUInteger y_off, id<MTLBuffer> w,
                           int n, float eps,
                           int n_col, int x_stride, int y_stride) {
-    norm_args a = { n, x_stride, y_stride, eps };
+    // k2-horizon: a norm over the hidden vector normalises its groups' slices apart (model.c's xnorm rule: the width
+    // is the hidden size), one threadgroup per (column, group); otherwise one group, the kernel as it always ran
+    const int groups = g->norm_groups > 1 && n == g->norm_embd ? g->norm_groups : 1;
+    norm_args a = { n / groups, x_stride, y_stride, eps };
     [e setComputePipelineState:g->p_rmsnorm];
     [e setBuffer:x offset:x_off atIndex:0];
     [e setBuffer:y offset:y_off atIndex:1];
     [e setBuffer:w offset:0 atIndex:2];
     [e setBytes:&a length:sizeof(a) atIndex:3];
     g_disp.rmsnorm++;
-    [e dispatchThreadgroups:MTLSizeMake(n_col, 1, 1)
+    [e dispatchThreadgroups:MTLSizeMake(n_col, groups, 1)
       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
@@ -3353,7 +3360,9 @@ static void enc_add_rmsnorm(gpu_t *g, id<MTLComputeCommandEncoder> e,
                             id<MTLBuffer> x, id<MTLBuffer> d,
                             id<MTLBuffer> y, id<MTLBuffer> w,
                             int n, float eps) {
-    add_norm_args a = { n, eps };
+    // k2-horizon: each group's slice added and normalised by its own threadgroup (the slices are independent)
+    const int groups = g->norm_groups > 1 && n == g->norm_embd ? g->norm_groups : 1;
+    add_norm_args a = { n / groups, eps };
     [e setComputePipelineState:g->p_add_rmsnorm];
     [e setBuffer:x offset:0 atIndex:0];
     [e setBuffer:d offset:0 atIndex:1];
@@ -3361,7 +3370,7 @@ static void enc_add_rmsnorm(gpu_t *g, id<MTLComputeCommandEncoder> e,
     [e setBuffer:w offset:0 atIndex:3];
     [e setBytes:&a length:sizeof(a) atIndex:4];
     g_disp.rmsnorm++;
-    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+    [e dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
