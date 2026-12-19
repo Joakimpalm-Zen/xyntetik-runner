@@ -456,8 +456,12 @@ The backward also supports Flint's sigmoid router, attention sinks
 and selection bias, and the gated shared experts in Flint and DeepSeek-V2-Lite.
 Weights in the router and experts stay frozen. On Granite 4.0 H and dense Nemotron-H, CPU and Metal
 train LoRA adapters on Mamba-2 input and output projections, attention
-and dense feed-forward projections. With `--train-gpu` on Metal, the
-recurrent scan and convolution run on the CPU. Unsupported cases include
+and dense feed-forward projections. On LFM2 and LFM2.5 (`lfm2`, `lfm2moe`),
+adapters can target attention and dense feed-forward projections as well
+as each convolution block's `shortconv.in_proj` and `shortconv.out_proj`.
+On `lfm2moe`, gradients flow through the sigmoid router and frozen experts.
+With `--train-gpu` on Metal, the recurrent scan and convolution run on
+the CPU. Unsupported cases include
 adapters on the experts, group-limited routing, biases added to router
 logits or expert outputs, gate-less shared experts, Nemotron-H MoE and
 the derived-K cache layout. Every covered shape is pinned by the finite-difference gate in

@@ -241,6 +241,9 @@ def all_target_dims():
     if BASE_ARCH in ("granitehybrid", "nemotron_h", "nemotron_h_moe"):
         # the Mamba-2 blocks' in_proj and out_proj
         slots += ["ssm_in", "ssm_out"]
+    if BASE_ARCH in ("lfm2", "lfm2moe"):
+        # the short-convolution blocks' in_proj and out_proj, under the file's names
+        slots += ["shortconv.in_proj", "shortconv.out_proj"]
     out = []
     for l in range(n_layers):
         for sname in slots:

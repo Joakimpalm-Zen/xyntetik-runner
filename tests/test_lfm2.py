@@ -109,8 +109,9 @@ def test_the_apple_gpu_takes_it_where_the_layer_weights_are_q4_k(runner_bin, tmp
     assert b"This file uses F32" in _run(runner_bin, f32).stderr
 
 
-def test_lora_serves_and_training_is_refused_by_name(runner_bin, tmp_path):
-    m = _make(tmp_path, "lfm2")
+@pytest.mark.parametrize("moe", [False, True])
+def test_adapters_serve_and_train(runner_bin, tmp_path, moe):
+    m = _make(tmp_path, "lfm2", *(("--moe",) if moe else ()))
     p = subprocess.run([runner_bin, "-m", m, "--adapt-info"],
                        cwd=ROOT, capture_output=True, timeout=60)
     assert p.returncode == 0, p.stderr.decode(errors="replace")
@@ -118,8 +119,7 @@ def test_lora_serves_and_training_is_refused_by_name(runner_bin, tmp_path):
     assert info["adapter_serving"]["supported"] is True, info
     expected_device = "metal" if _backend(runner_bin) == "metal" else None
     assert info["adapter_serving"]["device_kernels"] == expected_device
-    assert info["training"]["supported"] is False
-    assert info["training"]["reason"] == "recurrent architecture (short convolution)"
+    assert info["training"]["supported"] is True and info["training"]["reason"] is None, info
 
 
 LONG = "the quick brown fox jumps over the lazy dog and then the dog sleeps under the old oak tree"
@@ -336,3 +336,117 @@ def test_per_request_adapters_switch_safely(runner_bin, tmp_path):
                             "--adapter", f"one={tmp_path / 'a1.adapter.gguf'}"], cwd=ROOT, capture_output=True,
                            timeout=60)
         assert p.returncode != 0 and b"--adapter runs on the CPU hooks" in p.stderr, p.stderr.decode(errors="replace")[-400:]
+
+
+
+# ---- training: the short-convolution blocks' backward (lora_layer_bw_lfm2), saved under the file's names
+
+CORPUS = "the runner trains the adapter and the adapter learns the corpus. " * 4
+
+
+def _train(runner_bin, model, out, *extra, steps=4):
+    import os
+    corpus = pathlib.Path(out).parent / "corpus.txt"
+    corpus.write_text(CORPUS)
+    p = subprocess.run([runner_bin, "train", str(corpus), "-m", str(model), "--steps", str(steps), "--save-every", "2",
+                        "--lr", "3e-3", "-s", "19", "-t", "2", "--train-ctx", "16", "--out", str(out), *map(str, extra)],
+                       cwd=ROOT, capture_output=True, timeout=300, env={**os.environ, "RUNNER_TRAIN_PROF": "1"})
+    err = p.stderr.decode(errors="replace")
+    assert p.returncode == 0, err[-800:]
+    rec = json.loads(pathlib.Path(str(out) + ".train.json").read_text())
+    return pathlib.Path(out).read_bytes(), [json.loads(l)["loss"] for l in p.stdout.splitlines() if l], err, rec
+
+
+def _names(path):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from gguf_fixture import read_header
+    with open(path, "rb") as f:
+        _, tensors, _ = read_header(f)
+    return {n for n, *_ in tensors}
+
+
+def _projections(base):
+    """What a fresh adapter covers on an lfm2 file: each convolution block's shortconv.in_proj and out_proj, each
+    attention block's q/k/v/output, every dense FFN (lfm2moe's routed experts carry none)."""
+    own = ("shortconv.in_proj", "shortconv.out_proj", "attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate",
+           "ffn_up", "ffn_down")
+    return {n[:-len(".weight")] for n in _names(base)
+            if n.startswith("blk.") and n.endswith(".weight") and n.split(".", 2)[2][:-len(".weight")] in own}
+
+
+@pytest.mark.parametrize("moe", [False, True])
+def test_cpu_trains_saves_under_the_file_names_and_reloads(runner_bin, tmp_path, moe):
+    """Four CPU steps: the adapter on disk names the convolution projections blk.N.shortconv.in_proj / out_proj (no
+    ssm_in or ssm_out anywhere), one lora_a and one lora_b on every projection the file has; the step-2 checkpoint
+    resumes to the same bytes and losses; the saved file loads back (--lora) and moves the scores, on the CPU and on
+    Metal alike."""
+    m = _make(tmp_path, "m", *(("--moe",) if moe else ()))
+    out = tmp_path / "a.gguf"
+    adapter, losses, _, _ = _train(runner_bin, m, out)
+    assert len(losses) == 4 and all(x == x for x in losses), losses
+    names = _names(out)
+    want = _projections(m)
+    assert {"blk.0.shortconv.in_proj", "blk.0.shortconv.out_proj"} <= want
+    assert names == {f"{p}.weight.lora_{s}" for p in want for s in "ab"}, sorted(names ^ {f"{p}.weight.lora_{s}"
+                                                                                           for p in want for s in "ab"})
+    assert not any(".ssm_in." in n or ".ssm_out." in n for n in names), sorted(names)
+    resumed, tail, _, _ = _train(runner_bin, m, tmp_path / "r.gguf", "--resume", str(out) + ".step-00002")
+    assert tail == losses[2:] and resumed == adapter
+    base, _, _ = _score_lora(runner_bin, m, tmp_path / "b.json", "off", False)
+    served, _, _ = _score_lora(runner_bin, m, tmp_path / "s.json", "off", False, "--lora", out)
+    assert _gap(base, served) > 1e-6, _gap(base, served)
+    if _backend(runner_bin) == "metal":
+        dev, rec, err = _score_lora(runner_bin, m, tmp_path / "d.json", "99", False, "--lora", out)
+        assert rec["backend"] == "metal" and "adapter on device" in err and _gap(dev, served) < 1e-4, err[-600:]
+
+
+def test_a_half_pair_and_a_short_optimizer_state_name_the_convolution_projection(runner_bin, tmp_path):
+    """The pair check and --resume's moment reader say shortconv.in_proj / shortconv.out_proj, as the file does."""
+    m = _make(tmp_path, "m")
+    _lora(m, tmp_path / "h", LORA_ONLY="blk.0.shortconv.in_proj")
+    p = subprocess.run([runner_bin, "-m", str(m), "--gpu", "off", "--lora", str(tmp_path / "h.halfpair.gguf"), "-p",
+                        "hi", "-n", "1"], cwd=ROOT, capture_output=True, timeout=60)
+    assert p.returncode != 0 and b"lora_a/lora_b pair for blk.0.shortconv.in_proj" in p.stderr, p.stderr[-400:]
+    import shutil
+    import struct
+    out = tmp_path / "a.gguf"
+    _train(runner_bin, m, out, steps=2)
+    ck = tmp_path / "ck.gguf"
+    shutil.copy(str(out) + ".step-00002", ck)
+    state = pathlib.Path(str(out) + ".step-00002.optim").read_bytes()
+    at = state.find(struct.pack("<II", 0, 11))   # layer 0's ssm_out record: shortconv.out_proj
+    assert at > 0 and state.find(struct.pack("<II", 0, 11), at + 1) < 0
+    pathlib.Path(str(ck) + ".optim").write_bytes(state[:at + 16 + 8])
+    corpus = tmp_path / "corpus.txt"
+    p = subprocess.run([runner_bin, "train", str(corpus), "-m", str(m), "--steps", "4", "--save-every", "2", "--lr",
+                        "3e-3", "-s", "19", "-t", "2", "--train-ctx", "16", "--out", str(tmp_path / "r.gguf"),
+                        "--resume", str(ck)], cwd=ROOT, capture_output=True, timeout=120)
+    assert p.returncode != 0 and b"it ends inside layer 0's shortconv.out_proj" in p.stderr, p.stderr[-400:]
+
+
+@pytest.mark.parametrize("quant", [None, "q4_k", "q8_0", "q5_k", "q6_k"])
+@pytest.mark.parametrize("moe", [False, True])
+def test_metal_trains_on_the_device(runner_bin, tmp_path, moe, quant):
+    """--train-gpu: every base product on the device, CPU order (the adapter and the losses are the CPU run's bytes),
+    resumed the same way; F32, and the 256-wide file stored as Q4_K, Q8_0, Q5_K and Q6_K (the types the LFM2 and
+    LFM2.5 files carry)."""
+    import re
+    if _backend(runner_bin) != "metal":
+        pytest.skip("no Metal backend on this machine")
+    m = _make(tmp_path, "m", "--wide", *(("--moe",) if moe else ()))
+    if quant:
+        q = tmp_path / f"m-{quant}.gguf"
+        p = subprocess.run([runner_bin, "-m", m, "--quantize", str(q), "--quant", quant], cwd=ROOT,
+                           capture_output=True, timeout=120)
+        assert p.returncode == 0, p.stderr.decode(errors="replace")[-400:]
+        m = str(q)
+    cpu, lc, _, _ = _train(runner_bin, m, tmp_path / "cpu.gguf")
+    gpu, lg, err, rec = _train(runner_bin, m, tmp_path / "gpu.gguf", "--train-gpu")
+    counts = re.findall(r"device: mm [0-9.]+s/(\d+) \(kernel [0-9.]+\) mvt [0-9.]+s/(\d+)", err)
+    assert counts and all(int(a) > 0 and int(b) > 0 for a, b in counts), err[-800:]
+    prod = rec["products"]
+    assert prod["device"] == "metal" and prod["tensors_on_device"] > 0 and prod["tensors_on_cpu"] == 0, prod
+    assert len(lg) == 4 and lg == lc and gpu == cpu
+    resumed, tail, _, _ = _train(runner_bin, m, tmp_path / "r.gguf", "--train-gpu", "--resume",
+                                 str(tmp_path / "gpu.gguf") + ".step-00002")
+    assert tail == lg[2:] and resumed == gpu

@@ -40,3 +40,5 @@
   report explains when a partial layer count requires CPU execution.
   LFM2 adapters can target the input and output projections of the
   short convolution on CPU and Metal.
+  Both dense and routed LFM2 models now train LoRA adapters on CPU
+  and Metal. The CPU computes the convolution and its gradients.

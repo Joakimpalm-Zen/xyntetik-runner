@@ -773,12 +773,14 @@ server.
   without the fused front kernel. Measured: 117 to 44 tok/s on that 135M model
   (the CPU decodes it at 37), and 9.8 to 8.3 tok/s on Llama-3.2-3B Q4_K_M with
   a rank-16 adapter on Q and V. Prompt processing barely moves.
-- **LFM2 and LFM2.5.** On `lfm2` and `lfm2moe` an adapter can also sit on each
-  short-convolution block's `blk.N.shortconv.in_proj` and `blk.N.shortconv.out_proj`,
-  the file's own names (an adapter naming them `ssm_in`/`ssm_out` is refused), beside
-  the attention blocks' q/k/v/output and every dense FFN. CPU and Metal apply
-  them; Metal adds each delta beside its product on the device. Training refuses
-  this family by name for now.
+- **LFM2 and LFM2.5.** CPU and Metal can train and serve adapters on
+  attention projections, dense feed-forward layers and both projections
+  of each short convolution. Use `blk.N.shortconv.in_proj` and
+  `blk.N.shortconv.out_proj` for the convolution. Runner saves those names
+  and rejects the Mamba-2 names `ssm_in` and `ssm_out` on these blocks.
+  During inference Metal adds each adapter delta on the device. During
+  training `--train-gpu` runs the base matrix products on Metal in CPU
+  order. The CPU computes the convolution and its gradients.
 - **Qwen3.5/3.6/3.8 hybrids and Clef.** On a qwen35 model an adapter can also
   sit on each Gated DeltaNet layer's five projections, `attn_qkv`, `attn_gate`,
   `ssm_beta`, `ssm_alpha` and `ssm_out` (PEFT's `in_proj_qkv`, `in_proj_z`,

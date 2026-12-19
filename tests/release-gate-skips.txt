@@ -551,6 +551,7 @@ pytest | darwin:metal | tests/test_tc_spark_promotion.py::test_a_type_the_row_di
 pytest | linux:cuda, win32:cuda | tests/test_metal_train_smoke.py::test_apertus_updates_and_reloads_an_adapter | the Metal training smoke needs an Apple GPU | platform: Metal training requires an Apple GPU
 pytest | linux:cuda, win32:cuda | tests/test_metal_train_smoke.py::test_group_routing_refusal_is_distinct_from_a_training_pass | the Metal training smoke needs an Apple GPU | platform: Metal training requires an Apple GPU
 pytest | linux:cuda, win32:cuda | tests/test_metal_train_smoke.py::test_inkling_host_recovery_is_not_device_evidence | the Metal training smoke needs an Apple GPU | platform: Metal training requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_metal_train_smoke.py::test_lfm2_moe_trains_and_reloads_with_explicit_placement | the Metal training smoke needs an Apple GPU | platform: Metal training requires an Apple GPU
 pytest | linux:cuda, win32:cuda | tests/test_metal_train_smoke.py::test_mla_effect_measured_on_the_same_cache_layout | the Metal training smoke needs an Apple GPU | platform: Metal training requires an Apple GPU
 pytest | linux:cuda, win32:cuda | tests/test_train.py::test_train_gpu_on_metal_matches_cpu_within_rounding[[]base] | the Metal backend's training products | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_train.py::test_train_gpu_on_metal_matches_cpu_within_rounding[[]gemma4] | the Metal backend's training products | platform: the case is the Metal backend's; this host runs CUDA
@@ -701,3 +702,13 @@ pytest | linux:cuda, win32:cuda | tests/test_k2_horizon.py::test_metal_front_res
 pytest | linux:cuda, win32:cuda | tests/test_k2_horizon.py::test_metal_front_respects_groups[[]q6_k] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_k2_horizon.py::test_metal_trains_on_the_device_and_serves_there[[]1] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_k2_horizon.py::test_metal_trains_on_the_device_and_serves_there[[]4] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_lfm2.py::test_metal_trains_on_the_device[[]False-None] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_lfm2.py::test_metal_trains_on_the_device[[]True-None] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_lfm2.py::test_metal_trains_on_the_device[[]False-q4_k] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_lfm2.py::test_metal_trains_on_the_device[[]True-q4_k] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_lfm2.py::test_metal_trains_on_the_device[[]False-q8_0] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_lfm2.py::test_metal_trains_on_the_device[[]True-q8_0] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_lfm2.py::test_metal_trains_on_the_device[[]False-q5_k] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_lfm2.py::test_metal_trains_on_the_device[[]True-q5_k] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_lfm2.py::test_metal_trains_on_the_device[[]False-q6_k] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_lfm2.py::test_metal_trains_on_the_device[[]True-q6_k] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA

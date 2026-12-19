@@ -1585,7 +1585,7 @@ $(TEST_QSA_SCORE): tests/test_qsa_score.c $(QSA_SCORE_OBJ) src/qsa_score.h
 TEST_LORA_GRAD_SRC = tests/test_lora_grad.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
                   $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o \
                   $(GPU_OBJ)
-$(TEST_LORA_GRAD): $(TEST_LORA_GRAD_SRC) $(HDR) test.gguf test-lora.full.gguf test-apertus-train.gguf test-lora-apertus.full.gguf test-apertus-wide.gguf test-lora-apertus-wide.full.gguf test-q8.gguf test-lora-q8.full.gguf test-qk.gguf test-lora-qk.full.gguf test-nope.gguf test-lora-nope.full.gguf test-prope.gguf test-lora-prope.full.gguf test-prope-neox.gguf test-lora-prope-neox.full.gguf test-ornith.gguf test-lora-ornith.full.gguf test-clef.gguf test-lora-clef.full.gguf test-granite.gguf test-lora-granite.full.gguf test-muse.gguf test-lora-muse.full.gguf test-gemma3.gguf test-lora-gemma3.full.gguf test-gemma4.gguf test-lora-gemma4.full.gguf test-g4v.gguf test-lora-g4v.full.gguf test-es8.gguf test-lora-es8.full.gguf test-moe-train.moe4-train.gguf test-lora-moe4.full.gguf test-moe-train.moe4-train-nonorm.gguf test-lora-moe4n.full.gguf test-deepseek2.gguf test-lora-ds2.full.gguf test-ds2moe.gguf test-lora-ds2moe.full.gguf test-lora-ds2moe-a4.full.gguf test-lora-shexp.full.gguf test-lora-shexpg.full.gguf test-flint-train.gguf test-lora-flint.full.gguf test-lora-flint-a4.full.gguf test-flint-train-sb.gguf test-lora-flint-sb.full.gguf test-flint-train-w82sb.gguf test-lora-flint-w82sb.full.gguf test-lora-g4moe.full.gguf test-lora-g4moeh.full.gguf test-g4rm-attn1.gguf test-lora-g4rm-attn1.full.gguf test-g4rm-mlp1.gguf test-lora-g4rm-mlp1.full.gguf test-g4rm-attn1mlp0.gguf test-lora-g4rm-attn1mlp0.full.gguf test-g4rm-attn0.gguf test-lora-g4rm-attn0.full.gguf test-g4rm-both1.gguf test-lora-g4rm-both1.full.gguf test-m2t-s8g1.gguf test-lora-m2t-s8g1.full.gguf test-m2t-s40g2.gguf test-lora-m2t-s40g2.full.gguf test-m2t-s72g4.gguf test-lora-m2t-s72g4.full.gguf test-m2t-s128g1.gguf test-lora-m2t-s128g1.full.gguf test-m2t-sparse.gguf test-lora-m2t-sparse.full.gguf test-nht-s8g2.gguf test-lora-nht-s8g2.full.gguf test-nht-s40g1.gguf test-lora-nht-s40g1.full.gguf test-nht-s72g4.gguf test-lora-nht-s72g4.full.gguf test-nht-s128g2.gguf test-lora-nht-s128g2.full.gguf test-olmo2.gguf test-lora-olmo2.full.gguf test-olmo2-plain.gguf test-lora-olmo2-plain.full.gguf test-k2h-g1.gguf test-lora-k2h-g1.full.gguf test-k2h-g2.gguf test-lora-k2h-g2.full.gguf test-k2h-g4.gguf test-lora-k2h-g4.full.gguf
+$(TEST_LORA_GRAD): $(TEST_LORA_GRAD_SRC) $(HDR) test.gguf test-lora.full.gguf test-apertus-train.gguf test-lora-apertus.full.gguf test-apertus-wide.gguf test-lora-apertus-wide.full.gguf test-q8.gguf test-lora-q8.full.gguf test-qk.gguf test-lora-qk.full.gguf test-nope.gguf test-lora-nope.full.gguf test-prope.gguf test-lora-prope.full.gguf test-prope-neox.gguf test-lora-prope-neox.full.gguf test-ornith.gguf test-lora-ornith.full.gguf test-clef.gguf test-lora-clef.full.gguf test-granite.gguf test-lora-granite.full.gguf test-muse.gguf test-lora-muse.full.gguf test-gemma3.gguf test-lora-gemma3.full.gguf test-gemma4.gguf test-lora-gemma4.full.gguf test-g4v.gguf test-lora-g4v.full.gguf test-es8.gguf test-lora-es8.full.gguf test-moe-train.moe4-train.gguf test-lora-moe4.full.gguf test-moe-train.moe4-train-nonorm.gguf test-lora-moe4n.full.gguf test-deepseek2.gguf test-lora-ds2.full.gguf test-ds2moe.gguf test-lora-ds2moe.full.gguf test-lora-ds2moe-a4.full.gguf test-lora-shexp.full.gguf test-lora-shexpg.full.gguf test-flint-train.gguf test-lora-flint.full.gguf test-lora-flint-a4.full.gguf test-flint-train-sb.gguf test-lora-flint-sb.full.gguf test-flint-train-w82sb.gguf test-lora-flint-w82sb.full.gguf test-lora-g4moe.full.gguf test-lora-g4moeh.full.gguf test-g4rm-attn1.gguf test-lora-g4rm-attn1.full.gguf test-g4rm-mlp1.gguf test-lora-g4rm-mlp1.full.gguf test-g4rm-attn1mlp0.gguf test-lora-g4rm-attn1mlp0.full.gguf test-g4rm-attn0.gguf test-lora-g4rm-attn0.full.gguf test-g4rm-both1.gguf test-lora-g4rm-both1.full.gguf test-m2t-s8g1.gguf test-lora-m2t-s8g1.full.gguf test-m2t-s40g2.gguf test-lora-m2t-s40g2.full.gguf test-m2t-s72g4.gguf test-lora-m2t-s72g4.full.gguf test-m2t-s128g1.gguf test-lora-m2t-s128g1.full.gguf test-m2t-sparse.gguf test-lora-m2t-sparse.full.gguf test-nht-s8g2.gguf test-lora-nht-s8g2.full.gguf test-nht-s40g1.gguf test-lora-nht-s40g1.full.gguf test-nht-s72g4.gguf test-lora-nht-s72g4.full.gguf test-nht-s128g2.gguf test-lora-nht-s128g2.full.gguf test-olmo2.gguf test-lora-olmo2.full.gguf test-olmo2-plain.gguf test-lora-olmo2-plain.full.gguf test-k2h-g1.gguf test-lora-k2h-g1.full.gguf test-k2h-g2.gguf test-lora-k2h-g2.full.gguf test-k2h-g4.gguf test-lora-k2h-g4.full.gguf test-lfm2t-d2.gguf test-lora-lfm2t-d2.full.gguf test-lfm2t-d3.gguf test-lora-lfm2t-d3.full.gguf test-lfm2t-d8.gguf test-lora-lfm2t-d8.full.gguf test-lfm2t-m2.gguf test-lora-lfm2t-m2.full.gguf test-lfm2t-m3.gguf test-lora-lfm2t-m3.full.gguf test-lfm2t-m8.gguf test-lora-lfm2t-m8.full.gguf
 	$(CC) $(CFLAGS) -I src $(TEST_LORA_GRAD_SRC) -o $@ $(LDFLAGS)
 
 # R4.48.10: finite-difference gradient, recompute bit-identity and control gate for inkling2_loop
@@ -2744,6 +2744,31 @@ test-k2h-g4.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-model.py --k2-horizon 4 test-k2h-g4.gguf > /dev/null
 test-lora-k2h-g4.full.gguf: test-k2h-g4.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-lora.py test-k2h-g4.gguf test-lora-k2h-g4 > /dev/null
+# lfm2's short-convolution blocks under training, dense and lfm2moe, at kernel lengths 2, 3 and 8
+test-lfm2t-d2.gguf: scripts/make-test-lfm2.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lfm2.py test-lfm2t-d2.gguf --l-cache 2 > /dev/null
+test-lora-lfm2t-d2.full.gguf: test-lfm2t-d2.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-lfm2t-d2.gguf test-lora-lfm2t-d2 > /dev/null
+test-lfm2t-d3.gguf: scripts/make-test-lfm2.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lfm2.py test-lfm2t-d3.gguf --l-cache 3 > /dev/null
+test-lora-lfm2t-d3.full.gguf: test-lfm2t-d3.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-lfm2t-d3.gguf test-lora-lfm2t-d3 > /dev/null
+test-lfm2t-d8.gguf: scripts/make-test-lfm2.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lfm2.py test-lfm2t-d8.gguf --l-cache 8 > /dev/null
+test-lora-lfm2t-d8.full.gguf: test-lfm2t-d8.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-lfm2t-d8.gguf test-lora-lfm2t-d8 > /dev/null
+test-lfm2t-m2.gguf: scripts/make-test-lfm2.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lfm2.py test-lfm2t-m2.gguf --moe --l-cache 2 > /dev/null
+test-lora-lfm2t-m2.full.gguf: test-lfm2t-m2.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-lfm2t-m2.gguf test-lora-lfm2t-m2 > /dev/null
+test-lfm2t-m3.gguf: scripts/make-test-lfm2.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lfm2.py test-lfm2t-m3.gguf --moe --l-cache 3 > /dev/null
+test-lora-lfm2t-m3.full.gguf: test-lfm2t-m3.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-lfm2t-m3.gguf test-lora-lfm2t-m3 > /dev/null
+test-lfm2t-m8.gguf: scripts/make-test-lfm2.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lfm2.py test-lfm2t-m8.gguf --moe --l-cache 8 > /dev/null
+test-lora-lfm2t-m8.full.gguf: test-lfm2t-m8.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-lfm2t-m8.gguf test-lora-lfm2t-m8 > /dev/null
 test-nht-s8g2.gguf: scripts/make-test-nemotron.py $(GGUF_FIXTURE_LIB)
 	NEMOTRON_TEST_AMP=0.9 NEMOTRON_TEST_STATE=8 NEMOTRON_TEST_GROUPS=2 $(PYTHON) scripts/make-test-nemotron.py test-nht-s8g2 > /dev/null
 test-lora-nht-s8g2.full.gguf: test-nht-s8g2.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
@@ -4957,6 +4982,16 @@ test-gates-core-run:
 	./$(TEST_LORA_GRAD) test-k2h-g1.gguf test-lora-k2h-g1.full.gguf strict,kvf32,slots
 	./$(TEST_LORA_GRAD) test-k2h-g2.gguf test-lora-k2h-g2.full.gguf strict,kvf32,slots
 	./$(TEST_LORA_GRAD) test-k2h-g4.gguf test-lora-k2h-g4.full.gguf strict,kvf32,slots
+	@# lfm2's short-convolution blocks: shortconv.in_proj and shortconv.out_proj's adapters through B x, the causal
+	@# depthwise convolution (kernel lengths 2, 3 and 8, a window from a zero ring) and the C gate, beside the
+	@# attention blocks (QK norms), the final token_embd_norm, dense FFNs and lfm2moe's sigmoid router (its selection
+	@# bias picks, the forward's own selection)
+	./$(TEST_LORA_GRAD) test-lfm2t-d2.gguf test-lora-lfm2t-d2.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-lfm2t-d3.gguf test-lora-lfm2t-d3.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-lfm2t-d8.gguf test-lora-lfm2t-d8.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-lfm2t-m2.gguf test-lora-lfm2t-m2.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-lfm2t-m3.gguf test-lora-lfm2t-m3.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-lfm2t-m8.gguf test-lora-lfm2t-m8.full.gguf strict,kvf32,slots
 	@# dense Nemotron-H: its Mamba-2 blocks without an FFN, its MLP blocks without a mixer (the squared ReLU's
 	@# adjoint) and its NoPE attention blocks without an FFN
 	./$(TEST_LORA_GRAD) test-nht-s8g2.gguf test-lora-nht-s8g2.full.gguf strict,kvf32,slots
@@ -5602,6 +5637,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_kv_ring.py \
     tests/test_kv_snapshots.py \
     tests/test_lfm2.py \
+    tests/test_lfm2_autograd.py \
     tests/test_lineage.py \
     tests/test_lineage_unlearn.py \
     tests/test_loop_guard.py \
@@ -6366,7 +6402,7 @@ test-cuda-ink2-dense-group: runner
 # Each of them skips where its package or the file is missing, so `make test`
 # passes without ever running them; this target provides the file, requires
 # the packages and allows no skip but the one macOS-only refusal.
-ANCHOR_TESTS = tests/test_gold_logits.py tests/test_act_trace.py tests/test_deepseek2_autograd.py tests/test_deltanet_autograd.py tests/test_flint_autograd.py tests/test_gemma4_autograd.py tests/test_k2_horizon_autograd.py tests/test_mamba2_autograd.py \
+ANCHOR_TESTS = tests/test_gold_logits.py tests/test_act_trace.py tests/test_deepseek2_autograd.py tests/test_deltanet_autograd.py tests/test_flint_autograd.py tests/test_gemma4_autograd.py tests/test_k2_horizon_autograd.py tests/test_lfm2_autograd.py tests/test_mamba2_autograd.py \
                tests/test_kld_compare.py tests/test_draft_lookup.py \
                tests/test_difftok.py tests/test_receipts.py tests/test_sign_model.py \
                tests/test_oms.py

@@ -171,3 +171,20 @@ def test_inkling_host_recovery_is_not_device_evidence(runner_bin, tmp_path):
                           capture_output=True, timeout=180, cwd=tmp_path)
     assert host.returncode and b"adapter deltas" in host.stderr and not host.stdout
     assert report["adapter_device_calls"] > 0 and report["adapter_host_calls"] == 0
+
+
+def test_lfm2_moe_trains_and_reloads_with_explicit_placement(runner_bin, tmp_path):
+    caps = json.loads(subprocess.check_output([runner_bin, "--info", "caps"]))
+    if (caps.get("gpu") or {}).get("backend") != "metal":
+        pytest.skip("the Metal training smoke needs an Apple GPU")
+    model = tmp_path / "moe.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts" / "make-test-lfm2.py", model, "--moe"],
+                   check=True)
+    report = json.loads(subprocess.check_output(
+        [sys.executable, SCRIPT, "--model", model, "--runner", runner_bin,
+         "--reload-gpu-layers", "99", "--corpus-tokens"], timeout=180, cwd=tmp_path))
+    assert report["status"] == "pass" and report["reload_gpu_layers"] == 99
+    assert report["weight_placement"] == report["adapter_backend"] == "metal"
+    assert report["tensors_on_device"] > 0 and report["tensors_on_cpu"] == 0
+    assert report["adapter_effect"] > 0 and report["loss_metal"] == report["loss_cpu"]
+    assert report["adapter_sha256"] == report["cpu_adapter_sha256"]

@@ -13706,6 +13706,17 @@ static const char *const lora_slot_name[LW_SLOTS] = {
     "ssm_in",
 };
 
+// A slot's name as an adapter file spells it on layer l: lfm2's convolution blocks call their ssm_in and ssm_out
+// shortconv.in_proj and shortconv.out_proj (lora_parse_tensor reads those names and only those there), so the
+// writer, the pair check and the moments' errors say what the file says
+static const char *lora_slot_label(const model_t *m, int l, int s) {
+    if (m->lfm2 && l >= 0 && l < m->n_layer && m->layers[l].recurrent) {
+        if (s == LW_SSMI) return "shortconv.in_proj";
+        if (s == LW_SSMO) return "shortconv.out_proj";
+    }
+    return lora_slot_name[s];
+}
+
 
 // Every buffer an adapter table can hold, then the table ([n_layer][LW_SLOTS];
 // the gradient and moment buffers stay NULL on a table that never trained).
@@ -14118,7 +14129,7 @@ static int lora_parse_pairs(const model_t *m, struct lora_w *tab, float alpha,
             if (!lw->a || !lw->b) {
                 fprintf(stderr, "error: adapter has only half of the "
                         "lora_a/lora_b pair for blk.%d.%s\n", l,
-                        lora_slot_name[s]);
+                        lora_slot_label(m, l, s));
                 return -1;
             }
             lw->scale = alpha / (float)lw->r * user_scale;
@@ -14974,7 +14985,9 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
     // sublayer's, its squared-ReLU MLP lbw_relu2_*'s); nemotron_h_moe's gate-less experts are not in the backward
     else if (m->nemotron_h && m->n_expert > 0)
         r = "gate-less MoE experts (nemotron_h_moe)";
-    else if (m->lfm2) r = "recurrent architecture (short convolution)";
+    // lfm2's short-convolution blocks train (lora_layer_bw_lfm2: shortconv.in_proj, the convolution, the C gate,
+    // shortconv.out_proj); its attention blocks, dense FFNs and lfm2moe's sigmoid router with its selection bias are
+    // the shared backward's
     // deepseek2 trains in the naive MLA form (a training load takes it: mla_naive_reason), Q through attn_q;
     // the q-lora pair (attn_q_a -> norm -> attn_q_b) is not in the backward
     else if (m->deepseek2 && m->mla_absorb) r = "multi-head latent attention in the absorbed form";
@@ -17925,11 +17938,135 @@ static __attribute__((noinline)) bool lora_layer_bw_mamba2(model_t *m, int l, in
     return ok;
 }
 
+// lfm2's short-convolution block, recomputed from the layer's input as lfm2_shortconv runs it over a window that
+// starts from a zero ring: [B | C | x] = in_proj(norm(x)), bx = B x, sum_t = sum_k w_k bx_{t - histn + k} (oldest tap
+// first, the newest last), y = C sum, out = out_proj(y); then the residual and the block's FFN (dense, or lfm2moe's
+// routed one: lbw_moe_recompute). Its own function, as lora_layer_bw_mamba2 is: NUM_STAGE's stages compile into
+// their caller, and a caller of its own keeps every other layer's compiled arithmetic as it was.
+static __attribute__((noinline)) bool lora_layer_bw_lfm2(model_t *m, int l, int T, float *dx) {
+    lbw_state s;
+    bool ok = lbw_state_init(m, l, T, dx, &s, false);
+    layer_t *ly = s.ly;
+    const int E = s.E, nff = s.nff, K = m->ssm.conv_kernel, histn = K - 1, E3 = 3 * E;
+    const size_t TE = (size_t)T * E;
+    // proj [T][3E], sum and y [T][E], the block output [T][E], dy [T][E], dproj [T][3E], dbx [T][E]: all zeros, as
+    // lora_site_bw adds into its input gradient
+    float *buf = ok ? calloc(TE * 11, sizeof(float)) : NULL;
+    if (!buf) ok = false;
+    float *proj = buf, *sum = buf ? proj + 3 * TE : NULL, *y = buf ? sum + TE : NULL, *ob = buf ? y + TE : NULL;
+    float *dy = buf ? ob + TE : NULL, *dproj = buf ? dy + TE : NULL, *dbx = buf ? dproj + 3 * TE : NULL;
+    const float *w = ly->ssm_conv_w;   // [E][K]
+    if (ok && !w) ok = false;
+    for (int t = 0; ok && t < T; t++)
+        xnorm(m, s.xn1 + (size_t)t * E, s.tape_x + (size_t)t * E, ly->attn_norm_w, ly->attn_norm_b, E, m->rms_eps);
+    bool ex = t_mv_exact;
+    t_mv_exact = true;
+    if (ok) matvec_b(m->tp, proj, E3, ly->ssm_in, s.xn1, E, E, E3, NULL, T);
+    t_mv_exact = ex;
+    if (ok) lora_site_fw(m, l, LW_SSMI, proj, s.xn1, E, E3, T);
+    for (int t = 0; ok && t < T; t++) {
+        const float *Cv = proj + (size_t)t * E3 + E;
+        for (int c = 0; c < E; c++) {
+            const float *wc = w + (size_t)c * K;
+            float acc = 0.0f;
+            for (int k = 0; k < histn; k++) {
+                const int tt = t - histn + k;
+                const float bx = tt >= 0 ? proj[(size_t)tt * E3 + c] * proj[(size_t)tt * E3 + 2 * E + c] : 0.0f;
+                acc += wc[k] * bx;
+            }
+            acc += wc[histn] * (proj[(size_t)t * E3 + c] * proj[(size_t)t * E3 + 2 * E + c]);
+            sum[(size_t)t * E + c] = acc;
+            y[(size_t)t * E + c] = Cv[c] * acc;
+        }
+    }
+    t_mv_exact = true;
+    if (ok) matvec_b(m->tp, ob, E, ly->ssm_out, y, E, E, E, NULL, T);
+    t_mv_exact = ex;
+    if (ok) lora_site_fw(m, l, LW_SSMO, ob, y, E, E, T);
+    // the residual and the FFN's recompute, as the Mamba-2 block's (lbw_recompute_mamba2)
+    for (int t = 0; ok && t < T; t++) {
+        const float *xt = s.tape_x + (size_t)t * E;
+        float *otE = ob + (size_t)t * E;
+        if (ly->post_attn_norm_w) {
+            memcpy(s.opre + (size_t)t * E, otE, sizeof(float) * (size_t)E);
+            rmsnorm(otE, otE, ly->post_attn_norm_w, E, m->post_norm_eps);
+        }
+        float *xat = s.xa + (size_t)t * E;
+        for (int i = 0; i < E; i++) xat[i] = xt[i] + s.rs * otE[i];
+        if (!ly->skip_ffn) xnorm(m, s.xn2 + (size_t)t * E, xat, ly->ffn_norm_w, ly->ffn_norm_b, E, m->rms_eps);
+    }
+    if (ok && !ly->skip_ffn && s.moe) lbw_moe_recompute(m, T, &s);
+    else if (ok && !ly->skip_ffn) {
+        if (!ly->w_gate) ok = false;
+        t_mv_exact = true;
+        if (ok) {
+            matvec_b(m->tp, s.g, nff, ly->w_gate, s.xn2, E, E, nff, NULL, T);
+            matvec_b(m->tp, s.u, nff, ly->w_up, s.xn2, E, E, nff, NULL, T);
+        }
+        t_mv_exact = ex;
+        if (ok) {
+            lora_site_fw(m, l, LW_GATE, s.g, s.xn2, E, nff, T);
+            lora_site_fw(m, l, LW_UP, s.u, s.xn2, E, nff, T);
+        }
+        for (int t = 0; ok && t < T; t++) {
+            const float *gt = s.g + (size_t)t * nff, *ut = s.u + (size_t)t * nff;
+            float *ht = s.hact + (size_t)t * nff;
+            for (int i = 0; i < nff; i++) ht[i] = gated_act(m->ffn_act, gt[i], ut[i]);
+        }
+    }
+    if (s.lprof) lbw_tick(m, LBW_R, &s.lt, &s.dt);
+    lbw_ffn_and_output(m, l, T, dx, &s, &ok, false);
+    // the block output's gradient (through a post-mixer norm when there is one), then out_proj
+    for (int t = 0; ok && t < T; t++) {
+        const float *dxat = s.dxa + (size_t)t * E;
+        float *dbt = s.dbr + (size_t)t * E;
+        if (ly->post_attn_norm_w) {
+            for (int i = 0; i < E; i++) s.dyb[i] = s.rs * dxat[i];
+            memset(dbt, 0, sizeof(float) * (size_t)E);
+            rmsnorm_bw(s.opre + (size_t)t * E, ly->post_attn_norm_w, s.dyb, dbt, E, m->post_norm_eps);
+        } else {
+            for (int i = 0; i < E; i++) dbt[i] = s.rs * dxat[i];
+        }
+    }
+    ok = ok && lora_site_bw0(m, l, LW_SSMO, ly->ssm_out, y, s.dbr, dy, E, E, T);
+    // y = C sum: dC = dy sum, dsum = dy C; the taps carry dsum back to the bx it read (each t in ascending order)
+    for (int t = 0; ok && t < T; t++) {
+        const float *Cv = proj + (size_t)t * E3 + E;
+        float *dC = dproj + (size_t)t * E3 + E;
+        for (int c = 0; c < E; c++) {
+            const float *wc = w + (size_t)c * K;
+            const float dyv = dy[(size_t)t * E + c], ds = dyv * Cv[c];
+            dC[c] = dyv * sum[(size_t)t * E + c];
+            for (int k = 0; k < histn; k++) {
+                const int tt = t - histn + k;
+                if (tt >= 0) dbx[(size_t)tt * E + c] += wc[k] * ds;
+            }
+            dbx[(size_t)t * E + c] += wc[histn] * ds;
+        }
+    }
+    // bx = B x
+    for (int t = 0; ok && t < T; t++) {
+        const float *Bv = proj + (size_t)t * E3, *xv = Bv + 2 * E;
+        float *dB = dproj + (size_t)t * E3, *dxv = dB + 2 * E;
+        for (int c = 0; c < E; c++) {
+            const float g = dbx[(size_t)t * E + c];
+            dB[c] = g * xv[c];
+            dxv[c] = g * Bv[c];
+        }
+    }
+    ok = ok && lora_site_bw(m, l, LW_SSMI, ly->ssm_in, s.xn1, dproj, s.dxn1, E, E3, T);
+    lbw_input_grad(m, l, T, dx, &s, &ok);
+    free(buf);
+    lbw_state_free(&s);
+    return ok;
+}
+
 NUM_STAGE bool lora_layer_bw_impl(model_t *m, int l, const int32_t *toks, int T,
                           float *dx, bool wide) {
     // a Mamba-2 block: its own function, so the stages it inlines do not change this one's compiled arithmetic
     if (m->layers[l].recurrent && !wide && (m->granite_hybrid || m->nemotron_h))
         return lora_layer_bw_mamba2(m, l, T, dx);
+    if (m->layers[l].recurrent && !wide && m->lfm2) return lora_layer_bw_lfm2(m, l, T, dx);
     lbw_state s;
     bool ok = lbw_state_init(m, l, T, dx, &s, wide);
     if (m->layers[l].recurrent) {
@@ -19644,12 +19781,12 @@ bool model_lora_optim_read(model_t *m, FILE *f, char *why, size_t cap) {
             size_t nb = (size_t)lw->r * (size_t)n_out;
             uint32_t h[4];
             if (fread(h, sizeof h, 1, f) != 1) {
-                snprintf(why, cap, "it ends before layer %d's %s", l, lora_slot_name[s]);
+                snprintf(why, cap, "it ends before layer %d's %s", l, lora_slot_label(m, l, s));
                 return false;
             }
             if (h[0] != (uint32_t)l || h[1] != (uint32_t)s || h[2] != na || h[3] != nb) {
                 snprintf(why, cap, "it was written for another adapter (layer %d %s)",
-                         l, lora_slot_name[s]);
+                         l, lora_slot_label(m, l, s));
                 return false;
             }
             if (!adam_state(&lw->ma, na) || !adam_state(&lw->va, na) ||
@@ -19661,7 +19798,7 @@ bool model_lora_optim_read(model_t *m, FILE *f, char *why, size_t cap) {
                 fread(lw->va, sizeof(float), na, f) != na ||
                 fread(lw->mb, sizeof(float), nb, f) != nb ||
                 fread(lw->vb, sizeof(float), nb, f) != nb) {
-                snprintf(why, cap, "it ends inside layer %d's %s", l, lora_slot_name[s]);
+                snprintf(why, cap, "it ends inside layer %d's %s", l, lora_slot_label(m, l, s));
                 return false;
             }
         }
@@ -19768,14 +19905,14 @@ static bool lora_write_gguf(model_t *m, FILE *f) {
             uint64_t n_in = (uint64_t)s_nin, n_out = (uint64_t)s_nout;
             char nm[160];
             snprintf(nm, sizeof nm, "blk.%d.%s.weight.lora_a", l,
-                     lora_slot_name[s]);
+                     lora_slot_label(m, l, s));
             put_str(f, nm); put_u32(f, 2);
             put_u64(f, n_in); put_u64(f, (uint64_t)lw->r);
             put_u32(f, 0 /*F32*/); put_u64(f, off);
             off = (off + sizeof(float) * (uint64_t)lw->r * n_in + 31)
                   & ~31ull;
             snprintf(nm, sizeof nm, "blk.%d.%s.weight.lora_b", l,
-                     lora_slot_name[s]);
+                     lora_slot_label(m, l, s));
             put_str(f, nm); put_u32(f, 2);
             put_u64(f, (uint64_t)lw->r); put_u64(f, n_out);
             put_u32(f, 0); put_u64(f, off);
