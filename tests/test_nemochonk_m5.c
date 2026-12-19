@@ -316,6 +316,36 @@ static void build_synth_nemochonk_gguf(const char *dir, char *out_path, size_t o
     assert(nemochonk_derive_ingest(&dopts) == 0);
 }
 
+// Keep the CUDA gate strict. Other builds can report -1
+// for an untracked CPU run. Every device run must supply an exact count.
+static bool nc_buffers_released(long live, bool on_device) {
+#ifdef RUNNER_GPU_CUDA
+    (void)on_device;
+#else
+    if (live == -1) return !on_device;
+#endif
+    return live == 0;
+}
+
+static void nc_leak_check_selftest(void) {
+    assert(nc_buffers_released(0, false) && nc_buffers_released(0, true));
+    assert(!nc_buffers_released(1, false) && !nc_buffers_released(1, true));
+    assert(!nc_buffers_released(-1, true));
+#ifdef RUNNER_GPU_CUDA
+    assert(!nc_buffers_released(-1, false));
+#else
+    assert(nc_buffers_released(-1, false));
+#endif
+}
+
+// Each arm owns a single model. Check immediately, including the GDP
+// reference and rollback arms that run before the MTP engine tests.
+static void nc_free_checked(model_t *m) {
+    bool on_device = model_uses_gpu(m);
+    model_free(m);
+    assert(nc_buffers_released(gpu_live_buffers(), on_device));
+}
+
 // -----------------------------------------------------------------------------
 // 1. 5-Slot GDP Recurrent Rollback Ring: O(1) Commit & Rollback (CUDA + CPU)
 // -----------------------------------------------------------------------------
@@ -347,7 +377,7 @@ static void run_gdp_5slot_ring_check(const char *gguf_path, bool gpu_off) {
             assert(lg != NULL);
             memcpy(ref_all + (size_t)t * (size_t)V, lg, sizeof(float) * (size_t)V);
         }
-        model_free(&mr);
+        nc_free_checked(&mr);
     }
 
     // Exercise 5-slot GDP ring across acc = 1, 2, 3, 4 (implicit full accept),
@@ -428,7 +458,7 @@ static void run_gdp_5slot_ring_check(const char *gguf_path, bool gpu_off) {
     assert(!model_recurrent_restore(&mv, 4));
     assert(gpu_live_buffers() == live0);
 
-    model_free(&mv);
+    nc_free_checked(&mv);
     free(ref_all);
 }
 
@@ -502,10 +532,11 @@ static void run_engine_mtp_arm(const char *gguf_path, bool use_mtp, bool gpu_off
 
     engine_release(&e);
     tokenizer_free(&tok);
-    model_free(&m);
+    nc_free_checked(&m);
 }
 
 static void test_synthetic_m5_unit_suite(void) {
+    nc_leak_check_selftest();
     char dir_tmpl[] = "/tmp/test-nemochonk-mtp-XXXXXX";
     char *dir = mkdtemp(dir_tmpl);
     assert(dir);
@@ -514,7 +545,7 @@ static void test_synthetic_m5_unit_suite(void) {
 
     run_gdp_5slot_ring_check(gguf_path, false);
     run_gdp_5slot_ring_check(gguf_path, true);
-    printf("ok: 5-slot GDP recurrent ring O(1) commit/rollback 0-ULP parity (sm_120 CUDA & CPU)\n");
+    printf("ok: 5-slot GDP recurrent ring O(1) commit/rollback 0-ULP parity (auto and CPU)\n");
 
     // 11-token prompt + 16 generated tokens crosses idx_topk = 8 dense -> sparse in trunk & MTP
     const int n_prompt = 11, max_new = 16;
@@ -560,8 +591,7 @@ static void test_synthetic_m5_unit_suite(void) {
         assert(memcmp(ref_w1, arm_ids, sizeof ref_w1) == 0);
     }
 
-    assert(gpu_live_buffers() == 0);
-    printf("ok: Depth-3 MTP (W=4) + --pcie-frac {0,0.25,1.0} + --mtp-vocab 100%% token-identical to W=1 (greedy & stochastic, live_buffers 0 -> 0)\n");
+    printf("ok: Depth-3 MTP (W=4) + --pcie-frac {0,0.25,1.0} + --mtp-vocab 100%% token-identical to W=1 (greedy & stochastic, live_buffers after free: %ld)\n", gpu_live_buffers());
 
     char p1[560], p2[560];
     snprintf(p1, sizeof p1, "%s/params.json", dir); unlink(p1);
@@ -733,7 +763,7 @@ static int run_oracle_mtp(const char *gguf_path, const char *tokens_json_path,
 
     engine_release(&e);
     tokenizer_free(&tok);
-    model_free(&m);
+    nc_free_checked(&m);
     free(ref_rows);
     return 0;
 }
@@ -929,8 +959,7 @@ static int run_bench_deshi(const char *gguf_path, const char *prompts_json_path,
     free(w1_ids); free(w1_n); free(pf_s); free(w1_s); free(cases);
     engine_release(&e);
     tokenizer_free(&tok);
-    model_free(&m);
-    assert(gpu_live_buffers() == 0);
+    nc_free_checked(&m);
     return 0;
 }
 
