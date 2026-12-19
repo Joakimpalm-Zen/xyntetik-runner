@@ -12329,6 +12329,8 @@ static void mamba2_ssd_step(model_t *m, layer_t *ly, int layer, int n, int xdim)
 static void lfm2_shortconv(model_t *m, layer_t *ly, int layer, int n, int xdim) {
     const int E = m->n_embd, K = m->ssm.conv_kernel, histn = K - 1;
     matvec_b(m->tp, m->ssm_qkv, 3 * E, ly->ssm_in, m->xb, xdim, E, 3 * E, NULL, n);
+    // an adapter's shortconv.in_proj delta on [B | C | x] before the gates read any of it
+    lora_hook(m, layer, LW_SSMI, m->ssm_qkv, 3 * E, m->xb, xdim, E, 3 * E, n);
     float *ring = m->ssm_conv_state + model_rec_slot(m, layer) * histn * E;
     const float *w = ly->ssm_conv_w;          // [E][K]
     for (int b = 0; b < n; b++) {
@@ -12348,6 +12350,7 @@ static void lfm2_shortconv(model_t *m, layer_t *ly, int layer, int n, int xdim) 
         }
     }
     matvec_b(m->tp, m->xb, xdim, ly->ssm_out, m->ssm_z, E, E, E, NULL, n);
+    lora_hook(m, layer, LW_SSMO, m->xb, xdim, m->ssm_z, E, E, E, n);   // shortconv.out_proj's delta
 }
 
 // One CPU Gated DeltaNet layer for Qwen3.5. State is stored transposed
@@ -13858,6 +13861,9 @@ static gguf_tensor *lora_slot_base(const model_t *m, int l, int s) {
     const bool dn = m->qwen35 && ly->recurrent;
     // a Mamba-2 block (granitehybrid, nemotron_h): its in_proj (ssm_in) and out_proj (ssm_out), under their names
     const bool m2 = (m->granite_hybrid || m->nemotron_h) && ly->recurrent;
+    // an lfm2 short-convolution layer: shortconv.in_proj and shortconv.out_proj (the slots ssm_in and ssm_out, under
+    // the file's own names: lora_parse_tensor)
+    const bool sc = m->lfm2 && ly->recurrent;
     // deepseek2's attention is MLA's own projections, under their own names: attn_q only where the file has it
     // (a q-lora file's ly->wq is attn_q_b, which has no slot), never attn_k or attn_v
     if (m->deepseek2 && (s == LW_K || s == LW_V || (s == LW_Q && m->mla_q_lora > 0))) return NULL;
@@ -13873,10 +13879,10 @@ static gguf_tensor *lora_slot_base(const model_t *m, int l, int s) {
         case LW_ZGATE: return dn ? ly->wq_gate : NULL;
         case LW_BETA:  return dn ? ly->ssm_beta : NULL;
         case LW_ALPHA: return dn ? ly->ssm_alpha : NULL;
-        case LW_SSMO:  return dn || m2 ? ly->ssm_out : NULL;
+        case LW_SSMO:  return dn || m2 || sc ? ly->ssm_out : NULL;
         case LW_KVA:   return m->deepseek2 ? ly->wkv_a : NULL;
         case LW_KVB:   return m->deepseek2 ? ly->wkv_b : NULL;
-        case LW_SSMI:  return m2 ? ly->ssm_in : NULL;
+        case LW_SSMI:  return m2 || sc ? ly->ssm_in : NULL;
     }
     return NULL;
 }
@@ -13944,11 +13950,8 @@ bool model_lora_serve_supported(const model_t *m, char *why, size_t cap) {
         return false;
     }
 #endif
-    if (m->lfm2) {
-        snprintf(why, cap, "--lora does not cover the short-convolution "
-                 "hybrid yet (%s)", m->arch);
-        return false;
-    }
+    // lfm2 and lfm2moe: the convolution blocks' shortconv.in_proj and shortconv.out_proj (lfm2_shortconv's hooks, Metal's
+    // metal_enc_lfm2), the attention blocks' q/k/v/output and every dense FFN; CUDA runs the family on the CPU
 #ifdef RUNNER_GPU_CUDA
     // the CUDA MLA kernels carry no adapter sites: never bind one there silently
     if (m->deepseek2 && m->gpu) {
@@ -14016,16 +14019,25 @@ static bool lora_parse_tensor(model_t *m, struct lora_w *tab, gguf_tensor *t,
     char pname[64];
     char side = 0;
     int end = 0;
-    if (sscanf(t->name, "blk.%d.%63[a-z_].weight.lora_%c%n", &l, pname,
-               &side, &end) != 3 || end <= 0 || t->name[end] != '\0' ||
-        (side != 'a' && side != 'b') || l < 0 || l >= nl) {
+    // lfm2 names its convolution projections as its file does (blk.N.shortconv.in_proj / out_proj): those, and not
+    // the Mamba-2 names, are its ssm_in and ssm_out slots
+    int s = -1;
+    bool shortconv = false;
+    if (m->lfm2 && sscanf(t->name, "blk.%d.shortconv.%63[a-z_].weight.lora_%c%n", &l, pname, &side, &end) == 3 &&
+        end > 0 && t->name[end] == '\0' && (side == 'a' || side == 'b') && l >= 0 && l < nl) {
+        shortconv = true;
+        s = !strcmp(pname, "in_proj") ? LW_SSMI : !strcmp(pname, "out_proj") ? LW_SSMO : -1;
+    } else if (sscanf(t->name, "blk.%d.%63[a-z_].weight.lora_%c%n", &l, pname,
+                      &side, &end) != 3 || end <= 0 || t->name[end] != '\0' ||
+               (side != 'a' && side != 'b') || l < 0 || l >= nl) {
         fprintf(stderr, "error: adapter tensor '%s' does not name a "
                 "hooked projection\n", t->name);
         return false;
     }
-    int s = -1;
-    for (int k = 0; k < LW_SLOTS; k++)
-        if (strcmp(pname, lora_slot_name[k]) == 0) { s = k; break; }
+    if (!shortconv)
+        for (int k = 0; k < LW_SLOTS; k++)
+            if (strcmp(pname, lora_slot_name[k]) == 0) { s = k; break; }
+    if (!shortconv && m->lfm2 && (s == LW_SSMI || s == LW_SSMO)) s = -1;   // no alias of shortconv.* on lfm2
     int64_t s_nin = 0, s_nout = 0;
     char s_name[sizeof(((gguf_tensor *)0)->name)] = "";
     bool has_base = s >= 0 && lora_slot_dims(m, l, s, &s_nin, &s_nout, s_name, sizeof s_name);

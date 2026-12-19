@@ -4035,16 +4035,6 @@ bool gpu_lora_bind(model_t *mm) {
     @autoreleasepool {
     gpu_t *g = mm->gpu;
     if (!g) return false;
-    if (mm->lfm2) {
-        // lfm2's short convolution has no device adapter sites: the adapter runs on the host hooks, the whole
-        // model with it (the state stays where it is, gpu_disable keeps the host pointers valid). The Mamba-2
-        // blocks (metal_enc_m2: ssm_in, ssm_out) and qwen35's Gated DeltaNet (metal_enc_dn: in_proj_qkv, the z
-        // gate, beta, alpha, ssm_out) carry theirs on the device.
-        fprintf(stderr, "gpu: a '%s' adapter is not on the metal backend yet — using CPU\n",
-                mm->arch);
-        gpu_disable(mm);
-        return true;
-    }
     if (!g->p_lora_a || !g->p_lora_b) {
         fprintf(stderr, "error: the Metal adapter kernels did not compile; "
                 "run with --gpu off\n");
@@ -5791,7 +5781,7 @@ static bool metal_enc_lfm2(metal_fwd *F, int l, const metal_layer_plan *P) {
     model_t *m = F->m;
     layer_t *ly = &m->layers[l];
     int n = F->n, n_embd = F->n_embd, xdim = F->xdim;
-    if (g->lora_a) return false;
+    // an adapter's shortconv.in_proj and shortconv.out_proj deltas follow their products (enc_lora, as model.c's hooks)
     int E = m->ssm.inner, histn = m->ssm.conv_kernel - 1;
     if (F->fuse_pending_add) {
         enc_add_rmsnorm(g, F->e, g->x, g->xb, g->xb, g->attn_norm[l],
@@ -5802,6 +5792,7 @@ static bool metal_enc_lfm2(metal_fwd *F, int l, const metal_layer_plan *P) {
                       n_embd, m->rms_eps, n, n_embd, xdim);
     enc_mv_n(g, F->e, m, ly->ssm_in, g->xb, 0, g->dn_qkv, 0,
              n_embd, 3 * E, nil, n, xdim, 3 * E);
+    enc_lora(g, F->e, l, LW_SSMI, g->xb, g->dn_qkv, n_embd, 3 * E, n, xdim, 3 * E);
     lf_args a = { n, E, histn, m->ssm.conv_kernel, 3 * E };
     NSUInteger co = sizeof(float) * (NSUInteger)model_rec_slot(m, l) * histn * E;
     id<MTLComputeCommandEncoder> e = F->e;
@@ -5825,6 +5816,7 @@ static bool metal_enc_lfm2(metal_fwd *F, int l, const metal_layer_plan *P) {
     g_disp.rmsnorm += 1;
     enc_mv_n(g, e, m, ly->ssm_out, g->dn_y, 0, g->xb, 0,
              E, n_embd, nil, n, E, xdim);
+    enc_lora(g, e, l, LW_SSMO, g->dn_y, g->xb, E, n_embd, n, E, xdim);
     if (!metal_nan_probe(F, g->xb, (size_t)n * xdim, "lfm2-out", l)) return false;
     if (!P->f2a)
         enc_elem_n(g, F->e, g->p_add, g->x, 0, g->xb, 0, n_embd, n, n_embd, xdim);

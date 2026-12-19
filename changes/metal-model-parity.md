@@ -38,3 +38,5 @@
   LFM2 and LFM2 MoE can run on Metal when `--gpu N` requests all
   layers. Automatic selection keeps its previous defaults. The fit
   report explains when a partial layer count requires CPU execution.
+  LFM2 adapters can target the input and output projections of the
+  short convolution on CPU and Metal.

@@ -109,15 +109,17 @@ def test_the_apple_gpu_takes_it_where_the_layer_weights_are_q4_k(runner_bin, tmp
     assert b"This file uses F32" in _run(runner_bin, f32).stderr
 
 
-def test_lora_and_training_are_refused_by_name(runner_bin, tmp_path):
+def test_lora_serves_and_training_is_refused_by_name(runner_bin, tmp_path):
     m = _make(tmp_path, "lfm2")
     p = subprocess.run([runner_bin, "-m", m, "--adapt-info"],
                        cwd=ROOT, capture_output=True, timeout=60)
     assert p.returncode == 0, p.stderr.decode(errors="replace")
     info = json.loads(p.stdout)
+    assert info["adapter_serving"]["supported"] is True, info
+    expected_device = "metal" if _backend(runner_bin) == "metal" else None
+    assert info["adapter_serving"]["device_kernels"] == expected_device
     assert info["training"]["supported"] is False
     assert info["training"]["reason"] == "recurrent architecture (short convolution)"
-    assert "short-convolution hybrid" in json.dumps(info)
 
 
 LONG = "the quick brown fox jumps over the lazy dog and then the dog sleeps under the old oak tree"
@@ -190,3 +192,147 @@ def test_an_explicit_gpu_count_takes_the_apple_gpu(runner_bin, tmp_path, moe, qu
     _, route, err = _score(runner_bin, m, tmp_path / "partial.json", "1", False)
     assert route["backend"] == "cpu" and "partial split" in err
     assert "runs on the CPU" in partial.stdout and "partial split" in partial.stdout
+
+
+# ---- adapters: shortconv.in_proj and shortconv.out_proj (under the file's names), attention and FFN
+
+def _lora(base, prefix, **env):
+    import os
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", str(base), str(prefix)], cwd=ROOT,
+                   check=True, stdout=subprocess.DEVNULL, env={**os.environ, "LORA_ALPHA": "16", **env})
+
+
+def _score_lora(runner_bin, model, out, gpu, chunked, *extra):
+    import os
+    p = subprocess.run([runner_bin, "-m", str(model), "--gpu", gpu, "-t", "2", "-c", "256", *map(str, extra),
+                        "--score", "-p", LONG, "--score-out", str(out)], cwd=ROOT, capture_output=True, timeout=120,
+                       env=dict(os.environ, RUNNER_SCORE_CHUNKED="1" if chunked else "0",
+                                **({"RUNNER_METAL_MM": "0"} if chunked else {})))
+    err = p.stderr.decode(errors="replace")
+    assert p.returncode == 0, err[-800:]
+    rec = next((json.loads(l[len("score: route "):]) for l in err.splitlines() if l.startswith("score: route ")), None)
+    return json.loads(pathlib.Path(out).read_text())["logprobs"], rec, err
+
+
+def _gap(a, b):
+    return max(abs(x - y) for x, y in zip(a, b))
+
+
+@pytest.mark.parametrize("moe", [False, True])
+def test_an_adapter_serves_as_its_merged_weights(runner_bin, tmp_path, moe):
+    """Every projection lfm2 hooks (LORA_TARGETS=lfm2: each convolution block's shortconv.in_proj and out_proj, the
+    attention block's q/k/v/output, every dense FFN): served on the CPU it scores as the weights make-test-lora.py
+    merged in Python; scale 0 and the zero adapter score the bare base byte for byte; on Metal (--gpu 99) the
+    adapter's deltas run on the device beside their products, the merged file's scores within 1e-4 on both routes."""
+    m = _make(tmp_path, "m", "--wide", *(("--moe",) if moe else ()))
+    _lora(m, tmp_path / "ad", LORA_TARGETS="lfm2")
+    if _backend(runner_bin) == "metal":
+        from _metal_score import check_prefill
+        for quant in ("q4_k", "q8_0"):
+            q = tmp_path / f"model-{quant}.gguf"
+            subprocess.run([runner_bin, "-m", m, "--quantize", q, "--quant", quant],
+                           capture_output=True, check=True, timeout=120)
+            check_prefill(runner_bin, q, LONG, "--lora", tmp_path / "ad.adapter.gguf")
+    for chunked in (False, True):
+        merged, _, _ = _score_lora(runner_bin, tmp_path / "ad.merged.gguf", tmp_path / "mg.json", "off", chunked)
+        base, _, _ = _score_lora(runner_bin, m, tmp_path / "b.json", "off", chunked)
+        cpu, _, _ = _score_lora(runner_bin, m, tmp_path / "c.json", "off", chunked, "--lora", tmp_path / "ad.adapter.gguf")
+        zero, _, _ = _score_lora(runner_bin, m, tmp_path / "z.json", "off", chunked, "--lora", tmp_path / "ad.zero.gguf")
+        s0, _, _ = _score_lora(runner_bin, m, tmp_path / "s.json", "off", chunked, "--lora", tmp_path / "ad.adapter.gguf",
+                               "--lora-scale", "0")
+        assert _gap(cpu, merged) < 1e-4 and zero == base and s0 == base and _gap(cpu, base) > 1e-2
+        if _backend(runner_bin) == "metal":
+            dev, rec, err = _score_lora(runner_bin, m, tmp_path / "d.json", "99", chunked, "--lora",
+                                        tmp_path / "ad.adapter.gguf")
+            assert rec["backend"] == "metal" and "adapter on device" in err, err[-800:]
+            assert _gap(dev, merged) < 1e-4 and _gap(dev, cpu) < 1e-4, (chunked, _gap(dev, merged))
+
+
+@pytest.mark.parametrize("proj", ["blk.0.shortconv.in_proj", "blk.0.shortconv.out_proj", "blk.2.attn_q",
+                                  "blk.1.ffn_down"])
+def test_each_projection_alone(runner_bin, tmp_path, proj):
+    """One projection adapted: the CPU and the device each add that delta (a missing hook scores the base, far from
+    the merged reference)."""
+    m = _make(tmp_path, "m", "--wide")
+    _lora(m, tmp_path / "one", LORA_ONLY=proj)
+    merged, _, _ = _score_lora(runner_bin, tmp_path / "one.merged.gguf", tmp_path / "mg.json", "off", False)
+    base, _, _ = _score_lora(runner_bin, m, tmp_path / "b.json", "off", False)
+    cpu, _, _ = _score_lora(runner_bin, m, tmp_path / "c.json", "off", False, "--lora", tmp_path / "one.adapter.gguf")
+    assert _gap(cpu, merged) < 1e-4 and _gap(base, merged) > 1e-3, (_gap(cpu, merged), _gap(base, merged))
+    if _backend(runner_bin) == "metal":
+        for chunked in (False, True):
+            dev, rec, _ = _score_lora(runner_bin, m, tmp_path / "d.json", "99", chunked, "--lora",
+                                      tmp_path / "one.adapter.gguf")
+            assert rec["backend"] == "metal" and _gap(dev, merged) < 1e-4, (proj, chunked, _gap(dev, merged))
+
+
+def test_the_convolution_projections_take_only_their_own_names(runner_bin, tmp_path):
+    """lfm2's convolution projections are blk.N.shortconv.in_proj / out_proj: the Mamba-2 names (ssm_in, ssm_out) are
+    refused on lfm2 (no alias), and an lfm2 adapter's shortconv names on a Mamba-2 hybrid."""
+    m = _make(tmp_path, "m", "--wide")
+    for proj, alias in (("blk.0.shortconv.in_proj", "blk.0.ssm_in"), ("blk.0.shortconv.out_proj", "blk.0.ssm_out")):
+        _lora(m, tmp_path / "al", LORA_ONLY=proj, LORA_RENAME=f"{proj}={alias}")
+        p = subprocess.run([runner_bin, "-m", str(m), "--gpu", "off", "--lora", str(tmp_path / "al.adapter.gguf"),
+                            "-p", "hi", "-n", "1"], cwd=ROOT, capture_output=True, timeout=60)
+        assert p.returncode != 0 and b"targets a projection this model/path does not carry" in p.stderr, \
+            p.stderr.decode(errors="replace")[-400:]
+    _lora(m, tmp_path / "ok", LORA_ONLY="blk.0.shortconv.in_proj")
+    hy = tmp_path / "hy"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-hybrid.py", str(hy), "--dense"], cwd=ROOT, check=True,
+                   stdout=subprocess.DEVNULL)
+    p = subprocess.run([runner_bin, "-m", str(hy) + ".gguf", "--gpu", "off", "--lora", str(tmp_path / "ok.adapter.gguf"),
+                        "-p", "hi", "-n", "1"], cwd=ROOT, capture_output=True, timeout=60)
+    assert p.returncode != 0, p.stderr.decode(errors="replace")[-400:]
+
+
+def test_per_request_adapters_switch_safely(runner_bin, tmp_path):
+    """Per-request adapters run on the CPU hooks (every family's rule): a server of two slots with two adapters chosen
+    per request, switched back and forth, sequential and concurrent, answers each request as a server holding that
+    adapter alone does, byte for byte; a server whose slots have a device path (Metal, --gpu 99) refuses them by name
+    instead of serving one adapter's terms under another's."""
+    import concurrent.futures as cf
+    import os
+    import urllib.request
+    sys.path.insert(0, str(ROOT / "tests" / "conformance"))
+    from harness import RunnerServer
+    m = _make(tmp_path, "m", "--wide")
+    _lora(m, tmp_path / "a1", LORA_TARGETS="lfm2")
+    _lora(m, tmp_path / "a2", LORA_TARGETS="lfm2", LORA_ALPHA="4")   # another adapter: another scale
+
+    def complete(srv, model):
+        body = {"prompt": LONG, "max_tokens": 6, "temperature": 0, "logprobs": 1}
+        if model:
+            body["model"] = model
+        req = urllib.request.Request(srv.base_url + "/v1/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=300) as r:
+            ch = json.load(r)["choices"][0]
+        return ch["text"], ch["logprobs"]["token_logprobs"]
+
+    def alone(extra):
+        with RunnerServer(str(runner_bin), str(m), ctx=256, parallel=1, extra_args=["--gpu", "off", "-t", "2", *extra],
+                          env=dict(os.environ)) as srv:
+            return complete(srv, None)
+
+    want = {"m.gguf:one": alone(["--lora", str(tmp_path / "a1.adapter.gguf")]),
+            "m.gguf:two": alone(["--lora", str(tmp_path / "a2.adapter.gguf")]), None: alone([])}
+    args = ["--gpu", "off", "-t", "2", "--adapter", f"one={tmp_path / 'a1.adapter.gguf'}",
+            "--adapter", f"two={tmp_path / 'a2.adapter.gguf'}"]
+    with RunnerServer(str(runner_bin), str(m), ctx=256, parallel=2, extra_args=args, env=dict(os.environ)) as srv:
+        order = ["m.gguf:one", "m.gguf:two", "m.gguf:one", None, "m.gguf:two"]
+        for x in order:
+            assert complete(srv, x) == want[x], x
+        with cf.ThreadPoolExecutor(max_workers=2) as ex:
+            conc = ["m.gguf:one", "m.gguf:two"] * 2
+            for x, got in zip(conc, ex.map(lambda y: complete(srv, y), conc)):
+                assert got == want[x], x
+    assert want["m.gguf:one"] != want["m.gguf:two"] != want[None]
+    if _backend(runner_bin) == "metal":
+        import socket
+        with socket.socket() as so:   # a free port: the refusal comes before any bind, but --port must parse
+            so.bind(("127.0.0.1", 0))
+            port = so.getsockname()[1]
+        p = subprocess.run([runner_bin, "-m", str(m), "--serve", "--port", str(port), "-c", "256", "--gpu", "99", "-t", "2",
+                            "--adapter", f"one={tmp_path / 'a1.adapter.gguf'}"], cwd=ROOT, capture_output=True,
+                           timeout=60)
+        assert p.returncode != 0 and b"--adapter runs on the CPU hooks" in p.stderr, p.stderr.decode(errors="replace")[-400:]

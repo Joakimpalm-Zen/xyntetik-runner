@@ -108,6 +108,14 @@ if os.environ.get("LORA_TARGETS") == "mamba2":
     targets = {n: None for n in sorted(present) if n.startswith("blk.") and n.rsplit(".", 2)[-2] in
                ("ssm_in", "ssm_out", "attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down")
                and n.endswith(".weight")}
+if os.environ.get("LORA_TARGETS") == "lfm2":
+    # every lfm2 block's own projections: a convolution block's shortconv.in_proj and shortconv.out_proj, an
+    # attention block's q/k/v/output, every dense FFN (an lfm2moe block's routed experts carry none)
+    present = {t[0] for t in tens}
+    targets = {n: None for n in sorted(present) if n.startswith("blk.") and n.endswith(".weight") and
+               (n.split(".", 2)[2][:-len(".weight")] in ("shortconv.in_proj", "shortconv.out_proj") or
+                n.rsplit(".", 2)[-2] in ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up",
+                                         "ffn_down"))}
 targets_f32 = True
 for name, dims, ttype, toff in tens:
     if name in targets:
@@ -127,7 +135,7 @@ if os.environ.get("LORA_ONLY"):
     targets = {only: next(((t[1], t[3]) for t in tens if t[0] == only), None)}
     assert targets[only], f"base lacks {only}"
     targets_f32 = next(t[2] for t in tens if t[0] == only) == T_F32
-if os.environ.get("LORA_TARGETS") in ("qwen35", "mla", "mamba2") or os.environ.get("LORA_ONLY"):
+if os.environ.get("LORA_TARGETS") in ("qwen35", "mla", "mamba2", "lfm2") or os.environ.get("LORA_ONLY"):
     missing = [k for k, v in targets.items() if not v]
     assert not missing, f"base lacks {missing}"
 else:
@@ -140,6 +148,11 @@ def pack_f(vals):
     return struct.pack("<%df" % len(vals), *vals)
 
 
+# LORA_RENAME=OLD=NEW writes the adapter of the base's OLD projection under NEW (a loader's refusal of a name the
+# model does not take, e.g. lfm2's blk.0.shortconv.in_proj written as blk.0.ssm_in)
+RENAME = dict([os.environ["LORA_RENAME"].split("=", 1)]) if os.environ.get("LORA_RENAME") else {}
+
+
 def adapter_tensors(zero_b):
     out = []
     for name, (dims, _) in targets.items():
@@ -147,6 +160,7 @@ def adapter_tensors(zero_b):
         a = [rnd() for _ in range(RANK * nin)]
         b = [0.0 if zero_b else rnd() for _ in range(nout * RANK)]
         base = name[:-len(".weight")]
+        base = RENAME.get(base, base)
         out.append((f"{base}.weight.lora_a", [nin, RANK], pack_f(a)))
         out.append((f"{base}.weight.lora_b", [RANK, nout], pack_f(b)))
     return out

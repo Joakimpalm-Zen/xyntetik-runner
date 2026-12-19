@@ -5553,7 +5553,8 @@ static int run_adapt_info(const cli_opts *o, cli_run *rt) {
     if (rt->m.qwen35) can_device = can_device && gpu_takes(&rt->m, false);
     const char *device = "metal";
 #else
-    if (rt->m.deepseek2 || rt->m.moe_gemma || rt->m.granite_hybrid || rt->m.nemotron_h) can_device = false;
+    if (rt->m.deepseek2 || rt->m.moe_gemma || rt->m.granite_hybrid || rt->m.nemotron_h || rt->m.lfm2)
+        can_device = false;
     const char *device = "cuda";
 #endif
     sb_lit(&r, ",\"device_kernels\":");

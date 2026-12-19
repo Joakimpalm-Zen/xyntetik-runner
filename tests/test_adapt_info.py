@@ -5,6 +5,7 @@ The command reads the last two from the checks `--lora` and `--train` run, so
 the tests check the declared backend and compare a refusal with the loader.
 """
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -71,17 +72,22 @@ def test_dual_branch_adapters_report_the_serving_backend(fx):
     assert info["adapter_serving"]["device_kernels"] == ("metal" if metal else None)
 
 
-def test_the_refusal_is_the_loaders_own_sentence(fx):
+def test_the_verdict_is_the_loaders_own(fx):
+    """--info adapter and the loader share one verdict (model_lora_serve_supported). lfm2, the family this test once
+    held as the refused example, now serves adapters (its convolution blocks' shortconv.in_proj and out_proj): --info
+    says so, and --lora loads an lfm2 adapter; an adapter that declares another architecture is refused by its own
+    header, which --info (a property of the model) cannot see."""
     exe, d = fx
     model = d / "lfm2.gguf"
     subprocess.run([sys.executable, ROOT / "scripts/make-test-lfm2.py", model],
                    check=True, stdout=subprocess.DEVNULL)
     info = _info(exe, model)
-    assert info["adapter_serving"]["supported"] is False
-    assert info["adapter_serving"]["device_kernels"] is None
-    reason = info["adapter_serving"]["reason"]
-    assert "short-convolution" in reason
-    # and --lora says the same thing when it is actually asked
+    assert info["adapter_serving"]["supported"] is True and info["adapter_serving"]["reason"] is None, info
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", str(model), str(d / "lf")], check=True,
+                   stdout=subprocess.DEVNULL, env={**os.environ, "LORA_TARGETS": "lfm2"})
+    p = subprocess.run([exe, "-m", str(model), "--lora", str(d / "lf.adapter.gguf"), "-p", "hi", "-n", "1",
+                        "--gpu", "off"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+    assert p.returncode == 0, p.stderr.decode(errors="replace")[-400:]
     subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", str(d / "b.gguf")],
                    check=True, stdout=subprocess.DEVNULL)
     subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py",
@@ -89,8 +95,7 @@ def test_the_refusal_is_the_loaders_own_sentence(fx):
     p = subprocess.run([exe, "-m", str(model), "--lora", str(d / "fx.adapter.gguf"),
                         "-p", "hi", "-n", "1", "--gpu", "off"],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
-    assert p.returncode != 0
-    assert reason in p.stderr.decode(errors="replace")
+    assert p.returncode != 0 and b"does not match the model's" in p.stderr, p.stderr.decode(errors="replace")[-400:]
 
 
 def _banner(exe, model):
