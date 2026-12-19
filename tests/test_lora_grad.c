@@ -129,6 +129,9 @@ int main(int argc, char **argv) {
     p.n_ctx = 64;
     p.n_batch = 32;
     p.kv_f32 = kvf32;
+    // the adapter is loaded after the model: a model whose cheapest form cannot carry one (deepseek2's absorbed
+    // MLA) loads the form that can, as runner's own adapter loads do
+    p.lora_requests = true;
     model_t m;
     memset(&m, 0, sizeof(m));
     if (!model_load(&m, base, &p)) {
@@ -615,6 +618,7 @@ int main(int argc, char **argv) {
 
     // ---- finite differences on sampled coordinates of every buffer
     double worst = 0, cos_num = 0, cos_a = 0, cos_f = 0;
+    char worst_at[160] = "none";
     int checked = 0, unresolved = 0;
     for (int i = 0; i < nsnap; i++) {
         int cnt = 0;
@@ -671,7 +675,11 @@ int main(int argc, char **argv) {
             }
             double mag = fabs(fd) > fabs(an) ? fabs(fd) : fabs(an);
             double rel = mag > 0.02 ? fabs(fd - an) / mag : fabs(fd - an);
-            if (rel > worst && fabs(fd - an) > 1e-2) worst = rel;
+            if (rel > worst && fabs(fd - an) > 1e-2) {
+                worst = rel;
+                snprintf(worst_at, sizeof worst_at, "layer %d slot %d %s[%d]: fd %.6g vs analytic %.6g",
+                         lay[i], slo[i], whi[i] ? "B" : "A", k, fd, an);
+            }
             // two-sided bound: 5% relative for well-resolved coordinates,
             // or inside the measured FD noise floor for tiny gradients. The
             // floor is REAL and was probed, not assumed: every layer-0
@@ -704,8 +712,8 @@ int main(int argc, char **argv) {
         CHECK(cos_num / (sqrt(cos_a) * sqrt(cos_f) + 1e-30) >= 0.999,
               "stiff fixture: gradient cosine below 0.999");
     if (strict)
-        CHECK(worst <= 0.005, "strict fixture: worst per-coordinate rel err %.4g above 0.005",
-              worst);
+        CHECK(worst <= 0.005, "strict fixture: worst per-coordinate rel err %.4g above 0.005 (%s)",
+              worst, worst_at);
     printf("ok: %d FD coordinates across %d buffers (%d unresolved), worst rel err %.4g, "
            "cosine %.6f\n", checked, nsnap, unresolved, worst, cosine);
 

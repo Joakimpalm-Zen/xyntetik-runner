@@ -208,6 +208,9 @@ def all_target_dims():
     if BASE_ARCH in ("qwen35", "clef", "qwen4exp"):
         # hooked only on that backbone; afmoe's own attn_gate is not
         slots += list(Q35_SLOTS)
+    if BASE_ARCH == "deepseek2":
+        # multi-head latent attention's own projections (it has no attn_k or attn_v)
+        slots += ["attn_kv_a_mqa", "attn_kv_b"]
     out = []
     for l in range(n_layers):
         for sname in slots:

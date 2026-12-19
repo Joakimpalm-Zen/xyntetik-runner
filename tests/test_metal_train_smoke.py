@@ -71,19 +71,51 @@ def test_apertus_updates_and_reloads_an_adapter(runner_bin, tmp_path):
     assert wrong.returncode and b"expected a training refusal" in wrong.stderr and not wrong.stdout
 
 
-def test_deepseek_refusal_is_distinct_from_a_training_pass(runner_bin, tmp_path):
+def test_group_routing_refusal_is_distinct_from_a_training_pass(runner_bin, tmp_path):
     caps = json.loads(subprocess.check_output([runner_bin, "--info", "caps"]))
     if (caps.get("gpu") or {}).get("backend") != "metal":
         pytest.skip("the Metal training smoke needs an Apple GPU")
-    model = tmp_path / "ds2.gguf"
-    subprocess.run([sys.executable, ROOT / "scripts" / "make-test-model.py",
-                    "--arch", "deepseek2", model], check=True)
+    model = tmp_path / "moe.ggroup.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts" / "make-test-moe.py",
+                    tmp_path / "moe"], check=True)
     p = subprocess.run([sys.executable, SCRIPT, "--model", model, "--runner", runner_bin,
                         "--expect-refusal"], capture_output=True, timeout=180, cwd=tmp_path)
     assert p.returncode == 0, p.stderr.decode(errors="replace")
     report = json.loads(p.stdout)
     assert report["status"] == "refused"
-    assert report["reason"] == "multi-head latent attention (deepseek2)"
+    assert report["reason"] == "group-limited MoE routing"
     assert report["refused_requests"] == ["cpu", "metal"]
     assert "tensors_on_device" not in report and "adapter_sha256" not in report
     assert not list(tmp_path.glob("*.train.json"))
+
+
+def test_mla_effect_measured_on_the_same_cache_layout(runner_bin, tmp_path):
+    """The control has a zero LoRA multiplier. Plain inference folds kv_b into attention
+    and can give different logprobs even when every adapter update is zero.
+    """
+    caps = json.loads(subprocess.check_output([runner_bin, "--caps"]))
+    if (caps.get("gpu") or {}).get("backend") != "metal":
+        pytest.skip("the Metal training smoke needs an Apple GPU")
+    model = tmp_path / "moe.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", "--arch", "deepseek2",
+                    "--ds2-moe", model], check=True, stdout=subprocess.DEVNULL)
+    report = json.loads(subprocess.check_output([sys.executable, SCRIPT, "--model", model,
+                        "--runner", runner_bin], timeout=180, cwd=tmp_path))
+    assert report["status"] == "pass" and report["adapter_backend"] == "metal"
+    assert report["adapter_sha256"] == report["cpu_adapter_sha256"]
+    tokens = report["token_ids"]
+    data, adapter, ids = (tmp_path / name for name in ("data.jsonl", "cpu.gguf", "ids.json"))
+    ids.write_text(json.dumps(tokens))
+    data.write_text(json.dumps({"prompt_tokens": tokens[:3], "completion_tokens": tokens[3:]}) + "\n")
+    subprocess.run([runner_bin, "train", data, "-m", model, "--steps", "4", "--ctx", "16",
+                    "--lora-rank", "8", "-s", "19", "--out", adapter], check=True, timeout=180)
+    assert hashlib.sha256(adapter.read_bytes()).hexdigest() == report["adapter_sha256"]
+
+    def scores(scale):
+        raw = subprocess.check_output([runner_bin, "-m", model, "--gpu", "auto", "--score", "5",
+                                       "--score-ids", ids, "-c", "512", "-b", "64", "--lora", adapter,
+                                       "--lora-scale", scale], timeout=120)
+        return json.loads(raw)["logprobs"]
+
+    expected = max(abs(a - b) for a, b in zip(scores("0"), scores("1")))
+    assert expected > 0 and report["adapter_effect"] == expected

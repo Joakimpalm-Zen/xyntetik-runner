@@ -14918,7 +14918,11 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
     else if (m->granite_hybrid || m->nemotron_h)
         r = "recurrent architecture (Mamba-2)";
     else if (m->lfm2) r = "recurrent architecture (short convolution)";
-    else if (m->deepseek2) r = "multi-head latent attention (deepseek2)";
+    // deepseek2 trains in the naive MLA form (a training load takes it: mla_naive_reason), Q through attn_q;
+    // the q-lora pair (attn_q_a -> norm -> attn_q_b) is not in the backward
+    else if (m->deepseek2 && m->mla_absorb) r = "multi-head latent attention in the absorbed form";
+    else if (m->deepseek2 && m->mla_q_lora > 0)
+        r = "multi-head latent attention with a q-lora pair (attn_q_a/attn_q_b)";
     else if (m->qwen35 && m->n_expert > 0) r = "MoE on a Gated DeltaNet model";
     // R17.3 (2026-10-08): an adapter on the ATTENTION of a sparse-MoE model
     // trains, with the backward running through the frozen router and
@@ -14975,16 +14979,22 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
         // and only the FFN checks below apply to it
         bool attn = !ly->recurrent;
         if (attn && model_kv_is_ring(m, l)) r = "recycled KV rows (RUNNER_KV_RING)";
-        else if (attn && owner && !ly->wv && !m->v_rmsnorm) r = "absent V projection";
-        else if (attn && owner && !ly->wk) r = "absent K projection";
+        // deepseek2's K and V come out of attn_kv_a_mqa and attn_kv_b (lbw_mla_*), which every MLA layer has
+        else if (attn && owner && m->deepseek2 && (!ly->wkv_a || !ly->wkv_b || !ly->wq))
+            r = "multi-head latent attention without attn_q, attn_kv_a_mqa or attn_kv_b";
+        else if (attn && owner && !m->deepseek2 && !ly->wv && !m->v_rmsnorm) r = "absent V projection";
+        else if (attn && owner && !m->deepseek2 && !ly->wk) r = "absent K projection";
         else if (ly->n_expert > 0 &&
                  (ly->exp_probs_b || ly->ffn_gate_inp_b || ly->ffn_gate_exps_b ||
                   ly->ffn_up_exps_b || ly->ffn_down_exps_b))
             r = "MoE router or expert biases";
         else if (ly->n_expert > 0 && ly->post_ffn_norm_w) r = "MoE with a post-FFN norm";
         else if (ly->n_expert > 0 && ly->ple_gate) r = "MoE with per-layer embeddings";
-        else if (ly->n_expert > 0 && (ly->w_gate_shexp || ly->w_up_shexp || ly->w_down_shexp))
-            r = "MoE shared experts";
+        // a gated SiLU shared expert, with or without its scalar sigmoid gate, is in the backward (lbw_shexp_bw);
+        // the gate-less squared-ReLU one (nemotron_h_moe) is not
+        else if (ly->n_expert > 0 && (ly->w_up_shexp || ly->w_down_shexp) &&
+                 !(ly->w_gate_shexp && ly->w_up_shexp && ly->w_down_shexp))
+            r = "MoE shared expert without a gate projection";
         // R8.27: gate-less is in the backward for xIELU (Apertus) only
         else if (ly->n_expert == 0 && (!ly->w_up || (!ly->w_gate && m->ffn_act != ACT_XIELU)))
             r = "ungated FFN";
@@ -15434,6 +15444,10 @@ typedef struct {
     bool q35;
     float *dqg;
     bool ffn_pinned;   // R8.24.1: g, u, dhact, dgu are the context's blocks
+    // deepseek2's naive multi-head latent attention: kv_a's output and the normed latent the projections'
+    // backward reads, the packed per-head values attn_output takes, and the gradients of each (one allocation)
+    bool mla;
+    float *mla_buf, *mkva, *mdkva, *mlat, *mdlat, *maop, *mdaop, *mdq, *mdkvo;
 } lbw_state;
 
 // The sweep's shapes and buffers, and the layer output scale applied to dx;
@@ -15476,7 +15490,10 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s,
     int owner_l = model_kv_owner(m, l);
     bool owns = owner_l == l;
     bool vnorm = owns && m->v_rmsnorm;
-    bool vfromk = owns && !ly->wv;           // V is the raw K projection
+    // deepseek2 (naive MLA: a training load takes that form) has no K or V projection: its K and V come out of
+    // attn_kv_a_mqa and attn_kv_b, which lbw_mla_* recompute and take back
+    bool mla = m->deepseek2;
+    bool vfromk = owns && !ly->wv && !mla;   // V is the raw K projection
     bool need_kpre = owns && (ly->knorm_w || vfromk);
     bool ple = ly->ple_gate && ly->ple_proj && m->bw_ple;
     int P = m->n_embd_ple;
@@ -15559,6 +15576,10 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s,
     float *dqg   = q35 ? malloc(sizeof(float) * (size_t)T * 2 * q_dim) : NULL;
     float *dbr   = malloc(szE);   // a branch output's gradient, per window
     float *dyb   = malloc(sizeof(float) * (size_t)E);  // one scaled row
+    const int mr = mla ? m->mla_kv_lora : 0, mrd = mla ? m->rope_dim : 0, mvd = mla ? m->mla_v_dim : 0;
+    const size_t mkw = (size_t)(mr + mrd), mhv = (size_t)n_head * mvd, mkvb = (size_t)n_head * (hd - mrd + mvd);
+    float *mla_buf = mla ? calloc((size_t)T * (2 * mkw + 2 * (size_t)mr + 2 * mhv + (size_t)q_dim + mkvb),
+                                  sizeof(float)) : NULL;
     size_t hc_cells = (size_t)T * (width + E + 2 * m->hc_count) + width;
     float *hc_mid = wide ? calloc(hc_cells, sizeof(float)) : NULL;
     bool ok = xn1 && xa && xn2 && q && ao && g && u && dxn1 && dxa && dq &&
@@ -15571,7 +15592,9 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s,
               (!ple || (xpost && ptt && pga && puu && pdu && pdg && pdx)) &&
               (!wide || hc_mid) &&
               (!moe || (used <= MOE_USED_MAX && msel && mselw && mprob && mg && mu && mh &&
-                        mdh && mdg && mdu && md && mdr));
+                        mdh && mdg && mdu && md && mdr)) &&
+              // the absorbed form never trains (a training load is naive: mla_naive_reason)
+              (!mla || (mla_buf && !m->mla_absorb && kv_dim == q_dim));
     // the per-layer output scale multiplies the whole residual stream after
     // the layer, so every gradient inside the layer carries it
     if (ok && os != 1.0f)
@@ -15668,6 +15691,18 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s,
     s->q35 = q35;
     s->dqg = dqg;
     s->ffn_pinned = ffn_pinned;
+    s->mla = mla;
+    s->mla_buf = mla_buf;
+    if (mla_buf) {
+        s->mkva  = mla_buf;
+        s->mdkva = s->mkva + (size_t)T * mkw;
+        s->mlat  = s->mdkva + (size_t)T * mkw;
+        s->mdlat = s->mlat + (size_t)T * mr;
+        s->maop  = s->mdlat + (size_t)T * mr;
+        s->mdaop = s->maop + (size_t)T * mhv;
+        s->mdq   = s->mdaop + (size_t)T * mhv;
+        s->mdkvo = s->mdq + (size_t)T * q_dim;
+    }
     return ok;
 }
 
@@ -15704,6 +15739,62 @@ static void lbw_hc_after_mixer(model_t *m, lbw_state *s, int t, const float *out
     for (int i = 0; i < s->E; i++) branch[i] = out[i] * s->rs;
     hc_combine_row(s->E, m->hc_count, s->hc_mixer_i + (size_t)t * m->hc_count, branch, mid);
     lbw_hc_mix_row(m, s, t, true);
+}
+
+// deepseek2, naive MLA (mla_project's order): Q's projection and adapter, laid out [pe | nope] per head for the
+// rope below; kv_a's projection and adapter, kept with its normed latent for the projections' backward. K and V
+// themselves come back from the cache, as for every layer. Called with t_mv_exact set.
+static void lbw_mla_project(model_t *m, int l, int T, lbw_state *s) {
+    const layer_t *ly = s->ly;
+    const int E = s->E, H = s->n_head, hd = s->hd, q_dim = s->q_dim;
+    const int r = m->mla_kv_lora, rd = m->rope_dim, nope = hd - rd, kw = r + rd;
+    float *qraw = s->mdq;   // scratch until phase B2
+    matvec_b(m->tp, qraw, q_dim, ly->wq, s->xn1, E, E, q_dim, NULL, T);
+    matvec_b(m->tp, s->mkva, kw, ly->wkv_a, s->xn1, E, E, kw, NULL, T);
+    lora_site_fw(m, l, LW_Q, qraw, s->xn1, E, q_dim, T);
+    lora_site_fw(m, l, LW_KVA, s->mkva, s->xn1, E, kw, T);
+    for (int t = 0; t < T; t++) {
+        for (int h = 0; h < H; h++) {
+            const float *src = qraw + (size_t)t * q_dim + (size_t)h * hd;
+            float *dst = s->q + (size_t)t * q_dim + (size_t)h * hd;
+            memcpy(dst, src + nope, sizeof(float) * (size_t)rd);
+            memcpy(dst + rd, src, sizeof(float) * (size_t)nope);
+        }
+        rmsnorm(s->mlat + (size_t)t * r, s->mkva + (size_t)t * kw, ly->kv_a_norm_w, r, m->rms_eps);
+    }
+}
+
+// deepseek2, naive MLA, phase B2 after the rope adjoints: dQ back to the publisher's [nope | pe] order and
+// through attn_q; each head's [dK_nope | dV] through attn_kv_b onto the normed latent, then the latent norm's
+// adjoint; the rope key's gradient, summed over the heads that all read it, beside it; both through attn_kv_a_mqa.
+static bool lbw_mla_projections_bw(model_t *m, int l, int T, lbw_state *s) {
+    const layer_t *ly = s->ly;
+    const int E = s->E, H = s->n_head, hd = s->hd, q_dim = s->q_dim, kv_dim = s->kv_dim;
+    const int r = m->mla_kv_lora, rd = m->rope_dim, nope = hd - rd, vd = m->mla_v_dim, kw = r + rd;
+    const int kvw = nope + vd, kvb = H * kvw;
+    for (int t = 0; t < T; t++) {
+        const float *dqt = s->dq + (size_t)t * q_dim;
+        const float *dkt = s->dk + (size_t)t * kv_dim, *dvt = s->dv + (size_t)t * kv_dim;
+        float *dqr = s->mdq + (size_t)t * q_dim, *dkvo = s->mdkvo + (size_t)t * kvb;
+        float *dkva = s->mdkva + (size_t)t * kw;
+        memset(dkva + r, 0, sizeof(float) * (size_t)rd);
+        for (int h = 0; h < H; h++) {
+            const float *dqh = dqt + (size_t)h * hd, *dkh = dkt + (size_t)h * hd, *dvh = dvt + (size_t)h * hd;
+            memcpy(dqr + (size_t)h * hd, dqh + rd, sizeof(float) * (size_t)nope);
+            memcpy(dqr + (size_t)h * hd + nope, dqh, sizeof(float) * (size_t)rd);
+            memcpy(dkvo + (size_t)h * kvw, dkh + rd, sizeof(float) * (size_t)nope);
+            memcpy(dkvo + (size_t)h * kvw + nope, dvh, sizeof(float) * (size_t)vd);
+            for (int i = 0; i < rd; i++) dkva[r + i] += dkh[i];
+        }
+    }
+    bool ok = lora_site_bw0(m, l, LW_Q, ly->wq, s->xn1, s->mdq, s->dxn1, E, q_dim, T);
+    ok = ok && lora_site_bw0(m, l, LW_KVB, ly->wkv_b, s->mlat, s->mdkvo, s->mdlat, r, kvb, T);
+    for (int t = 0; ok && t < T; t++) {
+        float *dkva = s->mdkva + (size_t)t * kw;
+        memset(dkva, 0, sizeof(float) * (size_t)r);
+        rmsnorm_bw(s->mkva + (size_t)t * kw, ly->kv_a_norm_w, s->mdlat + (size_t)t * r, dkva, r, m->rms_eps);
+    }
+    return ok && lora_site_bw(m, l, LW_KVA, ly->wkv_a, s->xn1, s->mdkva, s->dxn1, E, kw, T);
 }
 
 // Phase R: the layer's forward internals recomputed from the tape, attention
@@ -15800,7 +15891,9 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
     }
     bool ex = t_mv_exact;
     t_mv_exact = true;
-    if (ok && t_mv_dev == m) {
+    if (ok && s->mla) {
+        lbw_mla_project(m, l, T, s);
+    } else if (ok && t_mv_dev == m) {
         // R8.24.1: under --train-gpu the products of xn1 below in one round
         // trip (matvec_b_parts' device mode), in the same order
         mv_part xp[4];
@@ -15834,8 +15927,8 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
             matvec_b(m->tp, gpre, q_dim, ly->wq_gate, xn1, E, E, q_dim, NULL, T);
     }
     t_mv_exact = ex;
-    // and the adapter deltas on them, every row on the pool
-    if (ok) {
+    // and the adapter deltas on them, every row on the pool (MLA's are lbw_mla_project's)
+    if (ok && !s->mla) {
         if (s->q35)
             lora_site_fw(m, l, LW_Q, s->dqg, xn1, E, 2 * q_dim, T);
         else
@@ -15932,11 +16025,24 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
                 aot[i] *= sigmoid_f(gt[i]);
         }
     }
-    t_mv_exact = true;
-    if (ok)
-        matvec_b(m->tp, ob, E, ly->wo, ao, q_dim, q_dim, E, ly->bo, T);
-    t_mv_exact = ex;
-    if (ok) lora_site_fw(m, l, LW_O, ob, ao, q_dim, E, T);
+    if (ok) {
+        // MLA's output weight reads the value prefix of each padded head.
+        const float *values = ao;
+        int width = q_dim;
+        if (s->mla) {
+            const int vd = m->mla_v_dim;
+            width = n_head * vd;
+            for (int t = 0; t < T; t++)
+                for (int h = 0; h < n_head; h++)
+                    memcpy(s->maop + (size_t)t * width + (size_t)h * vd, ao + (size_t)t * q_dim + (size_t)h * hd,
+                           sizeof(float) * (size_t)vd);
+            values = s->maop;
+        }
+        t_mv_exact = true;
+        matvec_b(m->tp, ob, E, ly->wo, values, width, width, E, ly->bo, T);
+        t_mv_exact = ex;
+        lora_site_fw(m, l, LW_O, ob, values, width, E, T);
+    }
     for (int t = 0; ok && t < T; t++) {
         const float *xt = tape_x + (size_t)t * E;
         float *ot = ob + (size_t)t * E;
@@ -16153,8 +16259,9 @@ static bool lbw_shexp_bw(model_t *m, const layer_t *ly, float gate, const float 
     for (int i = 0; i < nf; i++) dp[i] = gate * dh[i] * m->shexp_u[i] * act_d(m->ffn_act, g[i]);
     if (!matvec_t(m, ly->w_gate_shexp, dp, dx, E, nf, 1)) return false;
     for (int i = 0; i < nf; i++) dp[i] = gate * dh[i] * act_f(m->ffn_act, g[i]);
+    // an ungated shared expert (deepseek2's, flint's) has no scalar gate to take back
     return matvec_t(m, ly->w_up_shexp, dp, dx, E, nf, 1) &&
-           matvec_t(m, ly->ffn_gate_inp_shexp, &dz, dx, E, 1, 1);
+           (!ly->ffn_gate_inp_shexp || matvec_t(m, ly->ffn_gate_inp_shexp, &dz, dx, E, 1, 1));
 }
 
 // Reverse the FFN and both HC combines. dxa becomes the single-stream
@@ -16286,7 +16393,22 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
         }
     }
     if (moe) {
-        for (int t = 0; ok && t < T; t++) ok = lbw_moe_row_bw(m, s, t, NULL);
+        // the routed experts, then the always-on shared expert beside them (frozen; its input gradient only),
+        // recomputed a row at a time in shexp_add's order
+        const int nfs = m->n_ff_shexp;
+        float *sw = ly->w_up_shexp ? malloc(sizeof(float) * (size_t)3 * nfs) : NULL;
+        if (ly->w_up_shexp && !sw) ok = false;
+        for (int t = 0; ok && t < T; t++) {
+            ok = lbw_moe_row_bw(m, s, t, NULL);
+            if (ok && sw) {
+                const float *x2 = xn2 + (size_t)t * E;
+                shexp_project(m, ly, x2, 1, sw);
+                float gw = shexp_weight(m, ly, x2);
+                ok = lbw_shexp_bw(m, ly, gw, sw, dbr + (size_t)t * E, dxn2 + (size_t)t * E, sw + nfs,
+                                  sw + 2 * (size_t)nfs);
+            }
+        }
+        free(sw);
     } else if (m->train_dev_ffn && ly->w_gate) {
         // R8.24.1 B: the three sites on the device in the order below (down,
         // the activation's adjoint, gate, up); dxn2 comes back
@@ -16373,7 +16495,18 @@ mixer_output:
             for (int i = 0; i < E; i++) dbt[i] = rs * dxat[i];
         }
     }
-    ok = ok && lora_site_bw0(m, l, LW_O, ly->wo, ao, dbr, dao, q_dim, E, T);
+    if (s->mla) {
+        // MLA: attn_output read the packed values; their gradient goes back to each head's first mla_v_dim
+        // (V's zero pad gets none)
+        const int vd = m->mla_v_dim, hv = s->n_head * vd, hd = s->hd;
+        ok = ok && lora_site_bw0(m, l, LW_O, ly->wo, s->maop, dbr, s->mdaop, hv, E, T);
+        for (int t = 0; ok && t < T; t++)
+            for (int h = 0; h < s->n_head; h++)
+                memcpy(dao + (size_t)t * q_dim + (size_t)h * hd, s->mdaop + (size_t)t * hv + (size_t)h * vd,
+                       sizeof(float) * (size_t)vd);
+    } else {
+        ok = ok && lora_site_bw0(m, l, LW_O, ly->wo, ao, dbr, dao, q_dim, E, T);
+    }
     if (ok && gate) {
         // out = pre * sigmoid(g): d pre = dao * s; d g = dao * pre * s(1-s);
         // the gate projection is frozen, so its adjoint lands on the normed
@@ -16550,6 +16683,11 @@ NUM_STAGE void lbw_projections(model_t *m, int l, int T, float *dx, lbw_state *s
             }
         }
     }
+    if (ok && s->mla) {
+        ok = lbw_mla_projections_bw(m, l, T, s);
+        *okp = ok;
+        return;
+    }
     // projection backwards, each site one batched call over the window; a
     // sharing layer has no K/V projections of its own
     if (s->q35) {
@@ -16607,6 +16745,7 @@ NUM_STAGE void lbw_input_grad(model_t *m, int l, int T, float *dx, lbw_state *s,
 // Every buffer lbw_state_init allocated.
 static void lbw_state_free(lbw_state *s) {
     free(s->hc_mid);
+    free(s->mla_buf);
     // R8.24.1: the pinned planes belong to the training context
     if (s->ffn_pinned) s->g = s->u = s->dhact = s->dgu = NULL;
     float *qpre = s->qpre;

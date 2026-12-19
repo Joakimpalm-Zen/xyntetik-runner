@@ -1,4 +1,5 @@
-"""LoRA adapters on deepseek2's multi-head latent attention (MLA), served on the CPU and the Apple GPU.
+"""LoRA adapters on deepseek2's multi-head latent attention (MLA): served and trained on the CPU, served and
+trained (--train-gpu: the weight products on the device) on the Apple GPU.
 
 An adapter names MLA's own projections, attn_q, attn_kv_a_mqa (the joint latent and rope-key down-projection),
 attn_kv_b (the per-head decompression of the normed latent into K's nope part and V) and attn_output, each
@@ -7,11 +8,18 @@ refused, not bound to some other projection. The absorbed form (the default) fol
 the output and cannot carry an adapter on it, so a load that serves an adapter (or trains one) takes the naive
 form, and says why; plain inference keeps the absorbed form.
 
-The absolute anchor: make-test-lora.py merges W += (alpha / r) B A into the base's F32 tensors in Python, and the
+Training takes the naive form too, through the same four projections and the dense blocks' FFN, the routed and
+shared experts frozen (their input gradients only); its gradients are test-lora-grad's (finite differences on the
+dense and the --ds2-moe fixture, make test-lora-grad). Here: an adapter that names MLA's projections, resumed from
+a checkpoint bit for bit, served again on both backends, and --train-gpu writing the CPU's adapter byte for byte.
+
+The absolute anchor for serving: make-test-lora.py merges W += (alpha / r) B A into the base's F32 tensors in Python, and the
 merged file, served without an adapter, is what base plus adapter must score.
 """
 import json
+import math
 import os
+import re
 import pathlib
 import subprocess
 import sys
@@ -46,8 +54,19 @@ def fx(tmp_path_factory):
     # name either; one alias is enough): byte-for-byte renames of equal length
     raw = (d / "ad.adapter.gguf").read_bytes()
     (d / "ad.kalias.gguf").write_bytes(raw.replace(b"blk.0.attn_q.weight", b"blk.0.attn_k.weight"))
-    return {"base": base, "adapter": d / "ad.adapter.gguf", "merged": d / "ad.merged.gguf",
-            "zero": d / "ad.zero.gguf", "badshape": d / "ad.badshape.gguf", "kalias": d / "ad.kalias.gguf"}
+    moe = d / "dsm.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", "--arch", "deepseek2", "--ds2-moe",
+                    str(moe)], check=True, cwd=ROOT, stdout=subprocess.DEVNULL)
+    out = {"base": base, "adapter": d / "ad.adapter.gguf", "merged": d / "ad.merged.gguf",
+           "zero": d / "ad.zero.gguf", "badshape": d / "ad.badshape.gguf", "kalias": d / "ad.kalias.gguf",
+           "dense": base, "moe": moe, "corpus": d / "corpus.txt"}
+    for k in ("dense", "moe"):
+        q = d / f"{k}-q8_0.gguf"
+        p = _run(["--gpu", "off", "-m", out[k], "--quantize", q, "--quant", "q8_0"])
+        assert p.returncode == 0, p.stderr.decode(errors="replace")[-600:]
+        out[k + "-q8_0"] = q
+    out["corpus"].write_text("the runner trains the adapter and the adapter learns the corpus. " * 4)
+    return out
 
 
 def _metal():
@@ -102,6 +121,7 @@ def test_info_adapter_answers_for_the_load_an_adapter_gets(fx):
     info = json.loads(next(l for l in p.stdout.decode().splitlines() if l.startswith("{")))
     assert info["adapter_serving"]["supported"] is True, info
     assert info["adapter_serving"]["device_kernels"] == ("metal" if _metal() else None)
+    assert info["training"]["supported"] is True, info
     assert NAIVE in p.stderr.decode()
     plain = _run(["--gpu", "off", "-m", fx["base"], "-p", "hi", "-n", "1"])
     assert plain.returncode == 0 and NAIVE.encode() not in plain.stderr
@@ -147,3 +167,70 @@ def test_metal_latent_projections_inside_an_expert_block(tmp_path):
         assert route["gpu_layers"] == 3 and "adapter on device" in err
         assert _gap(cpu, ref) > 1e-3
         assert _gap(cpu, gpu) < 1e-4
+
+
+def _train(fx, shape, out, *extra):
+    p = _run(["train", fx["corpus"], "-m", fx[shape], "--steps", "4", "--save-every", "2", "--lr", "3e-3",
+              "-s", "19", "-t", "2", "--train-ctx", "16", "--out", out, *extra],
+             env={"RUNNER_TRAIN_PROF": "1"}, timeout=300)
+    err = p.stderr.decode(errors="replace")
+    assert p.returncode == 0, err[-800:]
+    rec = json.loads(pathlib.Path(str(out) + ".train.json").read_text())
+    return pathlib.Path(out).read_bytes(), [json.loads(l)["loss"] for l in p.stdout.splitlines() if l], err, rec
+
+
+def _adapter_slots(path):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from gguf_fixture import read_header
+    with open(path, "rb") as f:
+        _, tensors, _ = read_header(f)
+    return {n.split(".", 2)[2].rsplit(".", 2)[0] for n, *_ in tensors if n.startswith("blk.")}
+
+
+@pytest.mark.parametrize("shape", ["dense", "moe"])
+def test_cpu_trains_mla_resumes_and_serves_the_adapter(fx, tmp_path, shape):
+    out = tmp_path / "a.gguf"
+    adapter, losses, err, _ = _train(fx, shape, out)
+    assert NAIVE in err and "training" in err.split(NAIVE, 1)[1].splitlines()[0], err[-800:]
+    assert len(losses) == 4 and all(math.isfinite(x) and x >= 0 for x in losses), losses
+    slots = _adapter_slots(out)
+    assert {"attn_q", "attn_kv_a_mqa", "attn_kv_b", "attn_output"} <= slots, slots
+    assert not slots & {"attn_k", "attn_v"}, slots
+    resumed, tail, _, _ = _train(fx, shape, tmp_path / "r.gguf", "--resume", str(out) + ".step-00002")
+    assert tail == losses[2:] and resumed == adapter
+    base, _, _ = _score(fx[shape], tmp_path / "base.json", "off", "--lora", out, "--lora-scale", "0")
+    served, _, serr = _score(fx[shape], tmp_path / "served.json", "off", "--lora", out)
+    assert NAIVE in serr
+    assert _gap(base, served) > 1e-6, _gap(base, served)
+
+
+@pytest.mark.parametrize("shape", ["dense", "dense-q8_0", "moe", "moe-q8_0"])
+def test_metal_trains_mla_on_the_device_as_the_cpu_does(fx, tmp_path, shape):
+    """--train-gpu: every weight product of every step on the device (positive counts, Metal placement, no tensor
+    kept on the CPU) in the CPU's own order, so the losses and the adapter are the CPU run's byte for byte; a
+    resume from the step-2 checkpoint gives the same tail; the adapter served on the device within 1e-4 of the
+    CPU serving it."""
+    if not _metal():
+        pytest.skip("no Metal backend on this machine")
+    cpu, lc, _, _ = _train(fx, shape, tmp_path / "cpu.gguf")
+    gpu, lg, err, rec = _train(fx, shape, tmp_path / "gpu.gguf", "--train-gpu")
+    counts = re.findall(r"device: mm [0-9.]+s/(\d+) \(kernel [0-9.]+\) mvt [0-9.]+s/(\d+)", err)
+    assert len(counts) == 4 and all(int(a) > 0 and int(b) > 0 for a, b in counts), err[-800:]
+    prod = rec["products"]
+    assert prod["device"] == "metal" and prod["tensors_on_device"] > 0 and prod["tensors_on_cpu"] == 0, prod
+    assert lg == lc and gpu == cpu and len(lg) == 4
+    assert all(math.isfinite(x) and x >= 0 for x in lg)
+    resumed, tail, _, _ = _train(fx, shape, tmp_path / "r.gguf", "--train-gpu", "--resume",
+                                 str(tmp_path / "gpu.gguf") + ".step-00002")
+    assert tail == lg[2:] and resumed == gpu
+    for route_name in ("solo", "chunked"):
+        env = ROUTES[route_name]
+        c, _, _ = _score(fx[shape], tmp_path / "c.json", "off", "--lora", tmp_path / "gpu.gguf", env=env)
+        g, route, serr = _score(fx[shape], tmp_path / "g.json", "99", "--lora", tmp_path / "gpu.gguf", env=env)
+        assert route["backend"] == "metal" and "adapter on device" in serr, serr[-800:]
+        assert route["gpu_layers"] == route["layers"] and not route["fallback"]
+        if route_name == "chunked":
+            assert route["paths"]["keep"]["rows_max"] > 1
+        else:
+            assert set(route["paths"]) == {"solo"}
+        assert _gap(c, g) < 1e-4, (route_name, _gap(c, g))

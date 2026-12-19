@@ -344,7 +344,7 @@ def test_a_full_batch_prefill_in_both_forms(fixture):
     assert out[False] == out[True]
 
 
-def test_the_family_template_and_refusals(fixture):
+def test_the_family_and_adapter_support(fixture):
     model, _ = fixture
     exe = ROOT / ("runner.exe" if sys.platform == "win32" else "runner")
     info = subprocess.run([str(exe), "--info", "adapter", "-m", str(model)], stdout=subprocess.PIPE,
@@ -353,7 +353,7 @@ def test_the_family_template_and_refusals(fixture):
     assert rec["architecture"] == "deepseek2"
     # serving answers for the naive form a load with an adapter takes (tests/test_lora_deepseek2.py)
     assert rec["adapter_serving"]["supported"] is True, rec
-    assert rec["training"]["supported"] is False and "latent" in rec["training"]["reason"]
+    assert rec["training"] == {"supported": True, "reason": None, "host": "cpu"}
 
 
 def test_the_absorbed_cache_is_one_table(fixture):

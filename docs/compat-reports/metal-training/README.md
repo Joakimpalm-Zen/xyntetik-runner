@@ -40,7 +40,9 @@ The script verifies the file hashes and recipe, checks every step for
 finite loss and a positive finite gradient norm, and requires Metal
 products in both directions on every step. The largest relative loss
 difference must be at most 0.0001. The script removes temporary adapters
-after checking that both change the scores.
+after checking that both change the scores. For DeepSeek2 the control
+uses the same adapter at `--lora-scale 0` so all three scores use the
+expanded attention cache. Plain inference uses a different layout.
 
 - `weight_placement` describes the recorded weight products. The host
   handles the optimizer. A mixed run leaves some weights on CPU.

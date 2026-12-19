@@ -70,21 +70,20 @@ def train(runner, model, base_sha, data, arm):
     return [s["loss"] for s in steps], adapter, rec, COUNTS.findall(err)
 
 
-def score(runner, model, ids, tokens, adapter=None, gpu="auto"):
-    cmd = [runner, "-m", model, "--gpu", gpu, "--score", "5",
+def score(runner, model, ids, tokens, adapter, *, zero=False):
+    cmd = [runner, "-m", model, "--gpu", "auto", "--score", "5",
            "--score-ids", ids, "-c", "512", "-b", "64"]
-    if adapter:
-        cmd.extend(["--lora", adapter])
+    cmd.extend(["--lora", adapter])
+    if zero:
+        cmd.extend(["--lora-scale", "0"])
     raw, err = run(cmd)
     doc = json.loads(raw)
     lp = doc["logprobs"]
     require(doc["tokens"] == tokens and len(lp) == len(tokens) - 1
             and all(math.isfinite(x) and x <= 0 for x in lp), "invalid score output")
     backend = doc["score_route"]["backend"]
-    if gpu == "off":
-        require(backend == "cpu", "expected CPU scoring")
-    elif backend != "metal":
-        require(adapter and backend == "cpu" and "adapter is not on the metal backend" in err,
+    if backend != "metal":
+        require(backend == "cpu" and "adapter is not on the metal backend" in err,
                 "unexpected fallback during scoring")
     return backend, lp
 
@@ -117,7 +116,6 @@ def verify(args, base_sha, tmp):
     ids = tmp / "ids.json"
     ids.write_text(json.dumps(tokens), encoding="utf-8")
     runner, model = args.runner, args.model
-    _, base = score(runner, model, ids, tokens)
     cpu, ca, cr, _ = train(runner, model, base_sha, data, "cpu")
     metal, ma, mr, counts = train(runner, model, base_sha, data, "metal")
     require(mr["determinism"] == "gpu-within-tolerance", "unexpected replay class")
@@ -129,9 +127,10 @@ def verify(args, base_sha, tmp):
             "build or KV cache changed between runs")
     cb, c = score(runner, model, ids, tokens, ca)
     mb, m = score(runner, model, ids, tokens, ma)
-    if mb == "cpu":
-        _, base = score(runner, model, ids, tokens, gpu="off")
-    require(mb == cb and gap(c, base) > 0 and gap(m, base) > 0,
+    # Keep the adapter's load path, device and cache geometry in the control.
+    # Plain deepseek2 inference uses absorbed MLA and changes scores even at zero delta.
+    bb, base = score(runner, model, ids, tokens, ma, zero=True)
+    require(mb == cb == bb and gap(c, base) > 0 and gap(m, base) > 0,
             "adapter reload changed backend or had no effect")
     delta = max(abs(a - b) / max(abs(a), 1e-6) for a, b in zip(cpu, metal))
     return dict(row=args.row, token_ids=tokens, status="pass" if delta <= 1e-4 else "mismatch",

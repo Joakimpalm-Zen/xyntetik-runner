@@ -215,12 +215,12 @@ def reference(base, adapter):
     return float(loss.detach()), grads
 
 
-def runner_grads(base, adapter, tmp):
+def runner_grads(base, adapter, tmp, *modes):
     exe = ROOT / ("test-lora-grad.exe" if sys.platform == "win32" else "test-lora-grad")
     if not exe.exists():
         pytest.skip("test-lora-grad not built")
     dump = tmp / "grads.bin"
-    p = subprocess.run([str(exe), str(base), str(adapter)], cwd=ROOT,
+    p = subprocess.run([str(exe), str(base), str(adapter), *modes], cwd=ROOT,
                        env=dict(os.environ, RUNNER_GRAD_DUMP=str(dump)),
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
     assert p.returncode == 0, p.stderr.decode(errors="replace")

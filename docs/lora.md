@@ -1031,6 +1031,16 @@ projections, and the backward runs through the frozen experts and the
 router's softmax weights. Under `--train-gpu` the experts' products run on
 the GPU too (see "Training on the GPU" above).
 
+DeepSeek-V2-Lite supports CPU LoRA training and Metal weight products
+with `--train-gpu`. The adapter covers `attn_q`, `attn_kv_a_mqa`,
+`attn_kv_b`, `attn_output` and the leading dense block's feed-forward
+projections. Gradients flow through the frozen router, selected experts
+and shared expert. Training and fixed-adapter serving automatically use
+the expanded MLA cache. This takes more memory than plain inference.
+The [gradient tests](../tests/test_deepseek2_autograd.py) compare each
+adapter matrix to PyTorch autograd. Models with a split query projection
+(`attn_q_a` and `attn_q_b`) cannot train.
+
 On supported Qwen4 text exports (`qwen4exp`), CPU cross-entropy LoRA adapts
 the DeltaNet and full-attention mixer projections. The adjoints also pass
 through the four residual streams, Layer-1 PLE, the frozen experts and
