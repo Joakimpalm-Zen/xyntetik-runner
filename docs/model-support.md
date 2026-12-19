@@ -583,12 +583,12 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>NVIDIA Nemotron Nano 9B v2</b>, 1 model: CPU ✅ · CUDA ✅ · Metal n/a · Train n/a</summary>
+<summary><b>NVIDIA Nemotron Nano 9B v2</b>, 1 model: CPU ✅ · CUDA ✅ · Metal ✅ · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>NVIDIA Nemotron Nano 9B v2</b></td></tr>
-<tr><td><a href="#nvidia-nemotron-nano-9b-v2-q8_0"><code>NVIDIA-Nemotron-Nano-9B-v2-Q8_0.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td>no: recurrent architecture (Mamba-2)</td></tr>
+<tr><td><a href="#nvidia-nemotron-nano-9b-v2-q8_0"><code>NVIDIA-Nemotron-Nano-9B-v2-Q8_0.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/nvidia-nemotron-nano-9b-v2-q8_0.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 </tbody>
 </table>
 </details>
@@ -2371,14 +2371,15 @@ A plain Q8_0 of NVIDIA's Nemotron-Nano-9B-v2 (Mamba-2 hybrid), text path: 100% m
 - **Features claimed:** text. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** NVIDIA's float32 reference (golden pass 2026-09-07, 100 positions): margin-qualified top-1 100% at bf16 and Q8_0; Runner's mean KL 0.0041 at Q8_0 against llama.cpp's 0.0054. CPU and CUDA greedy byte-identical on this file.
 - **Context tested:** not recorded.
-- **Still missing:** The tool gate (native protocol since 2026-10-09); pinned output; the 2,000-position rerun.
+- **Known limitations:** Metal ran all 56 blocks. Mean absolute logit error was 2.44e-06 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 6.26e-07). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 141/143 positions exactly and 143/143 within 0.5 nats on both sides. On a longer run Metal and CPU agreed on all 2,000 batched top tokens (mean top-20 KLD 4.16e-05). The publisher float32 comparison covers 100 positions. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 121 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.
+- **Still missing:** The tool protocol and a 2,000-position rerun against publisher float32 weights.
 - **Evidence:** [docs/golden-pass-2026-09-07.md](golden-pass-2026-09-07.md).
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.22.0 on 2026-11-26.
 - **CPU:** ✅ v1.22.0 2026-11-26 on windows-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `e23a8c77690649fb`, [pin](../tests/compatibility/tier-smoke/nvidia-nemotron-nano-9b-v2-q8_0.windows-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.22.0 2026-11-26 on windows-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `e23a8c77690649fb`, [pin](../tests/compatibility/tier-smoke/nvidia-nemotron-nano-9b-v2-q8_0.windows-x86_64-cuda.cuda.txt)
-- **Metal:** [n/a](../MANUAL.md#support-matrix): Dense nemotron_h runs on Metal (R4.10; gated on toy fixtures), but this file has no Metal row: it does not fit the 8 GB Metal test host's memory.
-- **LoRA training:** no: recurrent architecture (Mamba-2) (runner 1.22.0, 2026-11-26).
-- **LoRA adapter serving:** no: --lora does not cover Mamba-2 hybrid architectures yet (nemotron_h) (runner 1.22.0, 2026-11-26).
+- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `5f138778d8bf`, output sha256 `e23a8c77690649fb`, [pin](../tests/compatibility/tier-smoke/nvidia-nemotron-nano-9b-v2-q8_0.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-19).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
 
 ### OLMo 2 / OLMo 3
 

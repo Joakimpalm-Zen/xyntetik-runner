@@ -2433,11 +2433,11 @@
         "fp32_reference": "measured",
         "anchor": "NVIDIA's float32 reference (golden pass 2026-09-07, 100 positions): margin-qualified top-1 100% at bf16 and Q8_0; Runner's mean KL 0.0041 at Q8_0 against llama.cpp's 0.0054. CPU and CUDA greedy byte-identical on this file.",
         "context": null,
-        "limitations": null,
+        "limitations": "Metal ran all 56 blocks. Mean absolute logit error was 2.44e-06 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 6.26e-07). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 141/143 positions exactly and 143/143 within 0.5 nats on both sides. On a longer run Metal and CPU agreed on all 2,000 batched top tokens (mean top-20 KLD 4.16e-05). The publisher float32 comparison covers 100 positions. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 121 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "docs/golden-pass-2026-09-07.md"
         ],
-        "missing": "The tool gate (native protocol since 2026-10-09); pinned output; the 2,000-position rerun."
+        "missing": "The tool protocol and a 2,000-position rerun against publisher float32 weights."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -2495,22 +2495,46 @@
           }
         },
         "metal": {
-          "kind": "limit",
-          "reason": "Dense nemotron_h runs on Metal (R4.10; gated on toy fixtures), but this file has no Metal row: it does not fit the 8 GB Metal test host's memory.",
-          "matrix": "MANUAL.md#support-matrix"
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "5f138778d8bf1ea4a31867420528823f0236b91b",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "e23a8c77690649fbbda0b826b6f889f2acb2812fc63196c087cdece96a98bd0d",
+          "ran": "runner -m NVIDIA-Nemotron-Nano-9B-v2-Q8_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/nvidia-nemotron-nano-9b-v2-q8_0.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "ef3eed35459af0f41637d1df464acd334dc64199aaf11fb5ff8f5d653a93dacb",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "5f138778d8bf1ea4a31867420528823f0236b91b",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
         }
       },
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "recurrent architecture (Mamba-2)"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
-          "supported": false,
-          "reason": "--lora does not cover Mamba-2 hybrid architectures yet (nemotron_h)"
+          "supported": true,
+          "reason": null
         },
-        "runner_version": "1.22.0",
-        "date": "2026-11-26"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
       },
       "transitions": [
         {
@@ -2526,7 +2550,12 @@
           "last_validated_release": "1.5.1"
         }
       ],
-      "published_exception": "Policy decision 2026-10-27: Tier 1 follows pull; 496 downloads in 30 days, under the 1,000 bar."
+      "published_exception": "Policy decision 2026-10-27: Tier 1 follows pull; 496 downloads in 30 days, under the 1,000 bar.",
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "gemma-4-31b-it-attn48-removed-q4_0",

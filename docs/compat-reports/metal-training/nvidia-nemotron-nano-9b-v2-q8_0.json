@@ -1,0 +1,51 @@
+{
+  "row": "nvidia-nemotron-nano-9b-v2-q8_0",
+  "token_ids": [
+    18746,
+    1261,
+    15115,
+    1044,
+    27705,
+    17984,
+    1394,
+    1261
+  ],
+  "status": "pass",
+  "runner": "1.26.0",
+  "build": {
+    "binary_sha256": "81d4b4df335d9518b02e6695ab9e9b6be03c84a01f6f583e88a89818da3288ba",
+    "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+    "os": "macos",
+    "arch": "arm64",
+    "flavor": "default",
+    "math": "libc",
+    "commit": "463b3df5bb5149e3b9c49370d8db44ba5f5ab1a3",
+    "dirty": false
+  },
+  "model_sha256": "d3224286484df1ae79c2b74d2a0913e1bbb5a364b0dd7c1061c95fa97ee608d7",
+  "adapter_sha256": "bcc274fd5b3eab4adfc10060d851f5d52e70b4961290f6a7aa23028dd1f783e6",
+  "cpu_adapter_sha256": "bcc274fd5b3eab4adfc10060d851f5d52e70b4961290f6a7aa23028dd1f783e6",
+  "device": "metal",
+  "weight_placement": "metal",
+  "tensors_on_device": 121,
+  "tensors_on_cpu": 0,
+  "min_mm_calls": 208,
+  "min_mvt_calls": 121,
+  "loss_cpu": [
+    3.776815,
+    3.430819,
+    2.942259,
+    2.319082
+  ],
+  "loss_metal": [
+    3.776815,
+    3.430819,
+    2.942259,
+    2.319082
+  ],
+  "max_relative_loss_delta": 0.0,
+  "adapter_backend": "metal",
+  "adapter_effect": 3.8543005,
+  "adapter_score_delta": 0.0,
+  "date": "2026-12-19"
+}
