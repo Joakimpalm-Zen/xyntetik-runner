@@ -7319,6 +7319,16 @@ typedef struct {
     long ink2_mvt_nz, ink2_fail_mvt_nz_at;   // TEST-ONLY RUNNER_TEST_INK2_TRAIN_FAIL_MVT_NZ=k: the k-th transposed call
                                              // whose dx already holds a nonzero value fails
     bool ink2_flag_all;              // TEST-ONLY RUNNER_TEST_INK2_TRAIN_FLAG_ALL=1: every output flagged
+    // Inkling's experts (gpu_train_ink2_expert_*): their decoded float32 rows copied into slots this context owns,
+    // keyed by (layer, stack, expert), an LRU bounded by es_cap (the budget left after the matrices, and the host
+    // expert cache's own bound); a failure turns them off for the run (es_off) and frees every slot
+    struct ink2_eslot { int layer, stack, e; id<MTLBuffer> buf; uint64_t bytes, used; } *es;
+    int n_es, cap_es;
+    uint64_t es_cap, es_bytes, es_peak, es_clock;
+    long es_uploads, es_evictions, es_calls, es_ups;
+    long es_fail_at, es_up_fail_at;  // TEST-ONLY RUNNER_TEST_INK2_TRAIN_EXP_FAIL=k / _EXP_UPLOAD_FAIL=k: the k-th
+                                     // expert device call / upload fails
+    bool es_off;
 } train_mtl;
 
 // The training contexts' device staging (the transposed product's dy and dx, the forward's x and y), process-wide:
@@ -7348,6 +7358,8 @@ static void train_mtl_free(train_mtl *t) {
     [t->dx release];
     [t->ink2_rows release]; [t->ink2_mvT release];
     [t->ink2_fl release]; [t->ink2_out release];
+    for (int i = 0; i < t->n_es; i++) [t->es[i].buf release];
+    free(t->es);
     if (t->h) gpu_ink2_free(t->h);
     pthread_mutex_destroy(&t->lock);
     free(t);
@@ -7376,6 +7388,10 @@ bool gpu_train_init(model_t *m) {
         t->ink2_fail_at = fa && *fa ? atol(fa) : 0;
         const char *fz = getenv("RUNNER_TEST_INK2_TRAIN_FAIL_MVT_NZ");
         t->ink2_fail_mvt_nz_at = fz && *fz ? atol(fz) : 0;
+        const char *ef = getenv("RUNNER_TEST_INK2_TRAIN_EXP_FAIL");
+        t->es_fail_at = ef && *ef ? atol(ef) : 0;
+        const char *eu = getenv("RUNNER_TEST_INK2_TRAIN_EXP_UPLOAD_FAIL");
+        t->es_up_fail_at = eu && *eu ? atol(eu) : 0;
         const char *fl = getenv("RUNNER_TEST_INK2_TRAIN_FLAG_ALL");
         t->ink2_flag_all = fl && !strcmp(fl, "1");
     }
@@ -7780,25 +7796,20 @@ static bool ink2_inject_fail(train_mtl *t) {
     return t->ink2_fail_at > 0 && t->ink2_calls == t->ink2_fail_at;
 }
 
-int gpu_train_ink2_rows(model_t *m, int slot, size_t row0, int n_out, int n_in, int T, const float *x, size_t xs,
-                        float *y, size_t ys, unsigned char *flags) {
-    @autoreleasepool {
-    train_mtl *t = m ? m->train_gpu : NULL;
-    if (!t || !x || !y || !flags || T < 1 || n_in < 1 || n_out < 1 || xs < (size_t)n_in || ys < (size_t)n_out)
-        return -1;
-    pthread_mutex_lock(&t->lock);
-    uint64_t off = 0;
-    id<MTLBuffer> w = ink2_slot_rows(t, slot, row0, n_out, n_in, &off);
-    if (!w) { pthread_mutex_unlock(&t->lock); return -1; }
+// The two products on weight rows w (from byte off), under t->lock: the staging, the kernel, the outputs and the
+// flags back on success (nothing the caller reads on failure), the context's timing and call counts. skip: the
+// transposed chain skips a zero dy (the dense backward's) or takes every term (the experts').
+typedef struct { uint32_t n_out, n_in, T, x_stride, y_stride, skip; } ink2_tr_args;
+static bool ink2_run_rows(train_mtl *t, id<MTLBuffer> w, uint64_t off, int n_out, int n_in, int T, const float *x,
+                          size_t xs, float *y, size_t ys, unsigned char *flags) {
     const double t0 = plat_now();
     const size_t nx = sizeof(float) * (size_t)T * n_in, ny = sizeof(float) * (size_t)T * n_out, nf = (size_t)T * n_out;
-    bool ok = !ink2_inject_fail(t) && tm_grow(t, &t->dx, nx) && tm_grow(t, &t->dy, ny) && tm_grow(t, &t->ink2_fl, nf);
+    bool ok = tm_grow(t, &t->dx, nx) && tm_grow(t, &t->dy, ny) && tm_grow(t, &t->ink2_fl, nf);
     id<MTLCommandBuffer> cb = nil;
     if (ok) {
         float *xb = t->dx.contents;
         for (int c = 0; c < T; c++) memcpy(xb + (size_t)c * n_in, x + (size_t)c * xs, sizeof(float) * (size_t)n_in);
-        const struct { uint32_t n_out, n_in, T, x_stride, y_stride; } a =
-            { (uint32_t)n_out, (uint32_t)n_in, (uint32_t)T, (uint32_t)n_in, (uint32_t)n_out };
+        const ink2_tr_args a = { (uint32_t)n_out, (uint32_t)n_in, (uint32_t)T, (uint32_t)n_in, (uint32_t)n_out, 1 };
         cb = [t->h->q commandBuffer];
         id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
         ok = ce != nil;
@@ -7823,45 +7834,23 @@ int gpu_train_ink2_rows(model_t *m, int slot, size_t row0, int n_out, int n_in, 
         else memcpy(flags, t->ink2_fl.contents, nf);
         t->k_mm += cb.GPUEndTime - cb.GPUStartTime;
         t->n_mm++;
-    } else {
-        tm_demote(t, t->seen[slot].data, t->seen[slot].nbytes, "an Inkling matrix", "the forward product");
     }
     t->t_mm += plat_now() - t0;
     tm_account(t);
-    pthread_mutex_unlock(&t->lock);
-    return ok ? 0 : -1;
-    }
+    return ok;
 }
-
-int gpu_train_ink2_mvT(model_t *m, int slot, size_t row0, int n_out, int n_in, int T, const float *dy,
-                       const float *dx_in, float *dx_out, unsigned char *flags) {
-    @autoreleasepool {
-    train_mtl *t = m ? m->train_gpu : NULL;
-    if (!t || !dy || !dx_in || !dx_out || !flags || T < 1 || n_in < 1 || n_out < 1) return -1;
-    pthread_mutex_lock(&t->lock);
-    uint64_t off = 0;
-    id<MTLBuffer> w = ink2_slot_rows(t, slot, row0, n_out, n_in, &off);
-    if (!w) { pthread_mutex_unlock(&t->lock); return -1; }
+static bool ink2_run_mvT(train_mtl *t, id<MTLBuffer> w, uint64_t off, int n_out, int n_in, int T, const float *dy,
+                         const float *dx_in, float *dx_out, unsigned char *flags, bool skip) {
     const double t0 = plat_now();
     const size_t ny = sizeof(float) * (size_t)T * n_out, nx = sizeof(float) * (size_t)T * n_in, nf = (size_t)T * n_in;
-    bool nz_fail = false;
-    if (t->ink2_fail_mvt_nz_at > 0) {
-        bool nz = false;
-        for (size_t e = 0; e < nf && !nz; e++) {
-            uint32_t b;
-            memcpy(&b, dx_in + e, 4);
-            nz = (b & 0x7fffffffu) != 0;
-        }
-        nz_fail = nz && ++t->ink2_mvt_nz == t->ink2_fail_mvt_nz_at;
-    }
-    bool ok = !nz_fail && !ink2_inject_fail(t) && tm_grow(t, &t->dy, ny) && tm_grow(t, &t->dx, nx) &&
-              tm_grow(t, &t->ink2_out, nx) && tm_grow(t, &t->ink2_fl, nf);
+    bool ok = tm_grow(t, &t->dy, ny) && tm_grow(t, &t->dx, nx) && tm_grow(t, &t->ink2_out, nx) &&
+              tm_grow(t, &t->ink2_fl, nf);
     id<MTLCommandBuffer> cb = nil;
     if (ok) {
         memcpy(t->dy.contents, dy, ny);
         memcpy(t->dx.contents, dx_in, nx);
-        const struct { uint32_t n_out, n_in, T, x_stride, y_stride; } a =
-            { (uint32_t)n_out, (uint32_t)n_in, (uint32_t)T, (uint32_t)n_in, (uint32_t)n_out };
+        const ink2_tr_args a = { (uint32_t)n_out, (uint32_t)n_in, (uint32_t)T, (uint32_t)n_in, (uint32_t)n_out,
+                                 skip ? 1u : 0u };
         cb = [t->h->q commandBuffer];
         id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
         ok = ce != nil;
@@ -7886,14 +7875,170 @@ int gpu_train_ink2_mvT(model_t *m, int slot, size_t row0, int n_out, int n_in, i
         else memcpy(flags, t->ink2_fl.contents, nf);
         t->k_mvt += cb.GPUEndTime - cb.GPUStartTime;
         t->n_mvt++;
-    } else {
-        tm_demote(t, t->seen[slot].data, t->seen[slot].nbytes, "an Inkling matrix", "the transposed product");
     }
     t->t_mvt += plat_now() - t0;
     tm_account(t);
+    return ok;
+}
+
+int gpu_train_ink2_rows(model_t *m, int slot, size_t row0, int n_out, int n_in, int T, const float *x, size_t xs,
+                        float *y, size_t ys, unsigned char *flags) {
+    @autoreleasepool {
+    train_mtl *t = m ? m->train_gpu : NULL;
+    if (!t || !x || !y || !flags || T < 1 || n_in < 1 || n_out < 1 || xs < (size_t)n_in || ys < (size_t)n_out)
+        return -1;
+    pthread_mutex_lock(&t->lock);
+    uint64_t off = 0;
+    id<MTLBuffer> w = ink2_slot_rows(t, slot, row0, n_out, n_in, &off);
+    if (!w) { pthread_mutex_unlock(&t->lock); return -1; }
+    const bool ok = !ink2_inject_fail(t) && ink2_run_rows(t, w, off, n_out, n_in, T, x, xs, y, ys, flags);
+    if (!ok) tm_demote(t, t->seen[slot].data, t->seen[slot].nbytes, "an Inkling matrix", "the forward product");
     pthread_mutex_unlock(&t->lock);
     return ok ? 0 : -1;
     }
+}
+
+int gpu_train_ink2_mvT(model_t *m, int slot, size_t row0, int n_out, int n_in, int T, const float *dy,
+                       const float *dx_in, float *dx_out, unsigned char *flags) {
+    @autoreleasepool {
+    train_mtl *t = m ? m->train_gpu : NULL;
+    if (!t || !dy || !dx_in || !dx_out || !flags || T < 1 || n_in < 1 || n_out < 1) return -1;
+    pthread_mutex_lock(&t->lock);
+    uint64_t off = 0;
+    id<MTLBuffer> w = ink2_slot_rows(t, slot, row0, n_out, n_in, &off);
+    if (!w) { pthread_mutex_unlock(&t->lock); return -1; }
+    const size_t nf = (size_t)T * n_in;
+    bool nz_fail = false;
+    if (t->ink2_fail_mvt_nz_at > 0) {
+        bool nz = false;
+        for (size_t e = 0; e < nf && !nz; e++) {
+            uint32_t b;
+            memcpy(&b, dx_in + e, 4);
+            nz = (b & 0x7fffffffu) != 0;
+        }
+        nz_fail = nz && ++t->ink2_mvt_nz == t->ink2_fail_mvt_nz_at;
+    }
+    const bool ok = !nz_fail && !ink2_inject_fail(t) &&
+                    ink2_run_mvT(t, w, off, n_out, n_in, T, dy, dx_in, dx_out, flags, true);
+    if (!ok) tm_demote(t, t->seen[slot].data, t->seen[slot].nbytes, "an Inkling matrix", "the transposed product");
+    pthread_mutex_unlock(&t->lock);
+    return ok ? 0 : -1;
+    }
+}
+
+// ---- Inkling's experts on the device (--train-gpu): slots keyed by (layer, stack, expert), each the copy of the
+// rows get_expert handed over at its upload (never an alias of the host cache's entry or bypass buffer, so neither
+// one's reuse can stale it; the decode is deterministic and the weights do not train), evicted least recently used
+// within es_cap. Under t->lock.
+static void ink2_experts_off(train_mtl *t) {
+    for (int i = 0; i < t->n_es; i++) [t->es[i].buf release];
+    t->n_es = 0;
+    t->es_bytes = 0;
+    if (!t->es_off) {
+        t->es_off = true;
+        fprintf(stderr, "train-gpu: an Inkling expert product failed on the device; every expert product trains on "
+                "the CPU for the rest of the run (the record counts it)\n");
+    }
+}
+// the slot, or NULL: declined (*failed false: off, too large or no room) or a failed upload (*failed true)
+static struct ink2_eslot *ink2_eslot_get(train_mtl *t, int layer, int stack, int e, const float *W, size_t floats,
+                                         bool *failed) {
+    *failed = false;
+    if (t->es_off || !W || !floats || floats > SIZE_MAX / sizeof(float)) return NULL;
+    const uint64_t bytes = sizeof(float) * (uint64_t)floats;
+    for (int i = 0; i < t->n_es; i++)
+        if (t->es[i].layer == layer && t->es[i].stack == stack && t->es[i].e == e) {
+            if (t->es[i].bytes != bytes) return NULL;   // never for one expert; decline rather than guess
+            t->es[i].used = ++t->es_clock;
+            return &t->es[i];
+        }
+    if (bytes > t->es_cap) return NULL;
+    while (t->n_es && t->es_bytes + bytes > t->es_cap) {   // the least recently used slot out
+        int lru = 0;
+        for (int i = 1; i < t->n_es; i++) if (t->es[i].used < t->es[lru].used) lru = i;
+        [t->es[lru].buf release];
+        t->es_bytes -= t->es[lru].bytes;
+        t->es[lru] = t->es[--t->n_es];
+        t->es_evictions++;
+    }
+    if (t->n_es == t->cap_es) {
+        const int cap = t->cap_es ? 2 * t->cap_es : 64;
+        struct ink2_eslot *ns = realloc(t->es, sizeof *ns * (size_t)cap);
+        if (!ns) { *failed = true; return NULL; }
+        t->es = ns;
+        t->cap_es = cap;
+    }
+    const bool inj = t->es_up_fail_at > 0 && ++t->es_ups == t->es_up_fail_at;
+    id<MTLBuffer> b = inj ? nil : [t->h->dev newBufferWithBytes:W length:bytes options:MTLResourceStorageModeShared];
+    if (!b) { *failed = true; return NULL; }
+    t->es[t->n_es] = (struct ink2_eslot){ layer, stack, e, b, bytes, ++t->es_clock };
+    t->es_bytes += bytes;
+    if (t->es_bytes > t->es_peak) t->es_peak = t->es_bytes;
+    t->es_uploads++;
+    return &t->es[t->n_es++];
+}
+
+void gpu_train_ink2_expert_cap(model_t *m, size_t bound) {
+    train_mtl *t = m ? m->train_gpu : NULL;
+    if (!t) return;
+    pthread_mutex_lock(&t->lock);
+    const uint64_t left = t->budget > t->dev_bytes ? t->budget - t->dev_bytes : 0;
+    t->es_cap = left < (uint64_t)bound ? left : (uint64_t)bound;
+    pthread_mutex_unlock(&t->lock);
+}
+
+static int ink2_expert_call(model_t *m, int layer, int stack, int e, const float *W, size_t floats, bool mvT, int n_out,
+                            int n_in, int T, const float *in, const float *dx_in, float *out, unsigned char *flags) {
+    @autoreleasepool {
+    train_mtl *t = m ? m->train_gpu : NULL;
+    if (!t || !W || !in || !out || !flags || T < 1 || n_in < 1 || n_out < 1 || (mvT && !dx_in) ||
+        floats != (size_t)n_out * (size_t)n_in || !t->ink2_rows || !t->ink2_mvT)
+        return 1;
+    pthread_mutex_lock(&t->lock);
+    bool failed = false;
+    struct ink2_eslot *sl = ink2_eslot_get(t, layer, stack, e, W, floats, &failed);
+    int rc;
+    if (!sl) {
+        rc = failed ? -1 : 1;
+    } else {
+        const bool inj = t->es_fail_at > 0 && ++t->es_calls == t->es_fail_at;
+        const bool ok = !inj && (mvT ? ink2_run_mvT(t, sl->buf, 0, n_out, n_in, T, in, dx_in, out, flags, false)
+                                     : ink2_run_rows(t, sl->buf, 0, n_out, n_in, T, in, (size_t)n_in, out,
+                                                     (size_t)n_out, flags));
+        rc = ok ? 0 : -1;
+    }
+    if (rc < 0) ink2_experts_off(t);
+    pthread_mutex_unlock(&t->lock);
+    return rc;
+    }
+}
+int gpu_train_ink2_expert_rows(model_t *m, int layer, int stack, int e, const float *W, int n_out, int n_in, int T,
+                               const float *x, float *y, unsigned char *flags) {
+    return ink2_expert_call(m, layer, stack, e, W, (size_t)n_out * (size_t)n_in, false, n_out, n_in, T, x, NULL, y,
+                            flags);
+}
+int gpu_train_ink2_expert_mvT(model_t *m, int layer, int stack, int e, const float *W, int n_out, int n_in, int T,
+                              const float *dy, const float *dx_in, float *dx_out, unsigned char *flags) {
+    return ink2_expert_call(m, layer, stack, e, W, (size_t)n_out * (size_t)n_in, true, n_out, n_in, T, dy, dx_in,
+                            dx_out, flags);
+}
+// the caller could not stage a call (its own buffers): the same as a failed one, the experts off for the run
+void gpu_train_ink2_experts_off(model_t *m) {
+    @autoreleasepool {
+    train_mtl *t = m ? m->train_gpu : NULL;
+    if (!t) return;
+    pthread_mutex_lock(&t->lock);
+    ink2_experts_off(t);
+    pthread_mutex_unlock(&t->lock);
+    }
+}
+void gpu_train_ink2_expert_stats(model_t *m, long *uploads, long *evictions, size_t *peak, size_t *cap, bool *off) {
+    train_mtl *t = m ? m->train_gpu : NULL;
+    *uploads = t ? t->es_uploads : 0;
+    *evictions = t ? t->es_evictions : 0;
+    *peak = t ? (size_t)t->es_peak : 0;
+    *cap = t ? (size_t)t->es_cap : 0;
+    *off = t && t->es_off;
 }
 
 void gpu_train_placement(model_t *m, int *on_dev, size_t *dev_bytes, int *on_cpu, size_t *cpu_bytes,

@@ -128,6 +128,13 @@ def verify(args, base_sha, tmp, architecture):
         ink = prod.get("inkling2", {})
         require(ink.get("route") == "reference", "missing Inkling 2 placement record")
         require(ink.get("failed_calls") == 0, "Inkling 2 recovered a failed Metal product")
+        require(ink.get("expert_failed_calls") == 0 and ink.get("experts_device_off") is False,
+                "Inkling 2 recovered a failed Metal product")
+        require(ink.get("experts") == "device" and ink["expert_device_calls"] > 0
+                and ink["expert_host_calls"] == 0 and ink["expert_uploads"] > 0
+                and 0 <= ink["expert_evictions"] < ink["expert_uploads"]
+                and 0 < ink["expert_device_bytes_peak"] <= ink["expert_device_bytes_cap"],
+                "Inkling 2 expert products did not all run on Metal within the cache limit")
         require(0 <= ink["guard_host_outputs"] < ink["device_outputs"], "no retained Metal outputs")
         require(ink["matrices_on_device"] == prod["tensors_on_device"]
                 and ink["expert_stacks_on_cpu"] + ink["matrices"] - ink["matrices_on_device"]

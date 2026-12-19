@@ -7055,7 +7055,12 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
         gpu_train_dn_counts(&rt->m, &dn_dev, &dn_failed);
         gpu_train_attn_counts(&rt->m, &ab_dev, &ab_failed);
     }
-    bool device_products = on_dev > 0 || dn_dev > 0 || ab_dev > 0
+    long ink2_xdev = 0;   // Inkling's expert products the device ran (their stacks are resident on the CPU)
+    if (rt->m.ink2 && rt->m.train_dev) {
+        long xh = 0, xf = 0;
+        model_inkling2_train_expert_counts(&rt->m, &ink2_xdev, &xh, &xf);
+    }
+    bool device_products = on_dev > 0 || dn_dev > 0 || ab_dev > 0 || ink2_xdev > 0
                       || rt->m.train_res_steps > 0 || rt->m.train_res_adam_steps > 0;
     // The running binary's own hash and build identity, so a report tells
     // "same executable" from "same source": determinism is artifact-level (same
@@ -7227,14 +7232,22 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
         gpu_available(gname, (int)sizeof gname);
         int k_placed = 0, k_mats = 0, k_exp = 0;
         size_t k_exp_b = 0;
-        long k_out = 0, k_guard = 0, k_fail = 0;
-        if (rt->m.ink2)
+        long k_out = 0, k_guard = 0, k_fail = 0, kx_dev = 0, kx_host = 0, kx_fail = 0, kx_up = 0, kx_ev = 0;
+        size_t kx_peak = 0, kx_cap = 0;
+        bool kx_off = false;
+        if (rt->m.ink2) {
             model_inkling2_train_counts(&rt->m, &k_placed, &k_mats, &k_exp, &k_exp_b, &k_out, &k_guard, &k_fail);
+            model_inkling2_train_expert_counts(&rt->m, &kx_dev, &kx_host, &kx_fail);
+            gpu_train_ink2_expert_stats(&rt->m, &kx_up, &kx_ev, &kx_peak, &kx_cap, &kx_off);
+        }
+        // the experts' products: all on the device, mixed, or the CPU's (their stacks resident on the CPU either way)
+        const char *kx_where = kx_dev > 0 && kx_host == 0 ? "device" : kx_dev > 0 ? "mixed" : "cpu";
         if (device_products && rt->m.ink2)
-            fprintf(stderr, "train-gpu: training products ran on %s (%d of %d float32 matrices on the device, the "
-                    "%d expert stacks on the CPU); every device output is the CPU route's bits (%ld guarded "
-                    "outputs recomputed on the host, %ld failed calls recomputed whole)\n",
-                    dev_word, k_placed, k_mats, k_exp, k_guard, k_fail);
+            fprintf(stderr, "train-gpu: training products ran on %s (%d of %d float32 matrices on the device; the "
+                    "%d expert stacks resident on the CPU, their products %s: %ld device calls, %ld host); every device "
+                    "output is the CPU route's bits (%ld guarded outputs recomputed on the host, %ld failed calls "
+                    "recomputed whole)\n", dev_word, k_placed, k_mats, k_exp, kx_where, kx_dev, kx_host, k_guard,
+                    k_fail + kx_fail);
         else if (device_products)
             fprintf(stderr, "train-gpu: training products ran on %s (%d weight tensors on the device); "
                     "the adapter matches a CPU run within tolerance, with possible byte differences\n",
@@ -7260,13 +7273,17 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
                on_dev, (unsigned long long)dev_b, on_cpu, (unsigned long long)cpu_b,
                dn_dev, dn_failed, ab_dev, ab_failed, rt->m.train_res_steps,
                rt->m.train_res_adam_steps);
-        // Inkling 2 Mini: the mix (its matrices on the device within the budget, its experts on the CPU by design)
-        // and the exactness's two host paths
+        // Inkling 2 Mini reports CPU-resident stacks separately from the device products of their decoded rows.
         if (rt->m.ink2)
             sb_fmt(&rec, ",\"inkling2\":{\"route\":\"reference\",\"matrices_on_device\":%d,\"matrices\":%d,"
-                         "\"experts\":\"cpu\",\"expert_stacks_on_cpu\":%d,\"expert_bytes\":%llu,"
+                         "\"experts\":\"%s\",\"expert_stacks_on_cpu\":%d,\"expert_bytes\":%llu,"
+                         "\"expert_device_calls\":%ld,\"expert_host_calls\":%ld,\"expert_failed_calls\":%ld,"
+                         "\"expert_uploads\":%ld,\"expert_evictions\":%ld,\"expert_device_bytes_peak\":%llu,"
+                         "\"expert_device_bytes_cap\":%llu,\"experts_device_off\":%s,"
                          "\"device_outputs\":%ld,\"guard_host_outputs\":%ld,\"failed_calls\":%ld}",
-                   k_placed, k_mats, k_exp, (unsigned long long)k_exp_b, k_out, k_guard, k_fail);
+                   k_placed, k_mats, kx_where, k_exp, (unsigned long long)k_exp_b, kx_dev, kx_host, kx_fail, kx_up, kx_ev,
+                   (unsigned long long)kx_peak, (unsigned long long)kx_cap, kx_off ? "true" : "false", k_out, k_guard,
+                   k_fail + kx_fail);
         sb_lit(&rec, "},");
     } else if (rt->m.ink2 && o->train_gpu) {
         const char *reason = train_inkling_cpu_reason;

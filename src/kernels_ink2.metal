@@ -683,7 +683,8 @@ kernel void k_tmm_neon_q6_K(device const uchar *wb [[buffer(0)]], device const f
 // none of those, every add has operands that are zero or at least 2^-102, so its exact result is zero or at least
 // 2^-125, a normal float, and fma likewise: the device's bits are the host's. A flagged output is the host's to
 // compute (src/inkling2_model.c recomputes it with the CPU's loop from the caller's untouched input).
-struct ink2_tr_dims { uint n_out, n_in, T, x_stride, y_stride; };
+// skip: the transposed chain skips a dy that is zero (the dense backward's b_mvT_range) or not (the experts')
+struct ink2_tr_dims { uint n_out, n_in, T, x_stride, y_stride, skip; };
 
 static inline bool ink2_tr_tiny(float v) {
     const uint b = as_type<uint>(v) & 0x7fffffffu;
@@ -714,8 +715,9 @@ kernel void k_ink2_tr_rows(device const float *W [[buffer(0)]], device const flo
     flag[(ulong)t * d.n_out + o] = (f || ink2_tr_nan(a)) ? 1 : 0;
 }
 
-// dx_out[t][i] = dx_in[t][i] + sum_o W[o][i] dy[t][o] by fma in ascending o, skipping dy == 0; one thread per (i, t).
-// dx_in is the caller's (untouched: a failed or flagged output is recomputed from it)
+// dx_out[t][i] = dx_in[t][i] + sum_o W[o][i] dy[t][o] by fma in ascending o, skipping dy == 0 when d.skip (the experts'
+// chains take every term); one thread per (i, t). dx_in is the caller's (untouched: a failed or flagged output is
+// recomputed from it)
 kernel void k_ink2_tr_mvT(device const float *W [[buffer(0)]], device const float *dy [[buffer(1)]],
                           device const float *dx_in [[buffer(2)]], device float *dx_out [[buffer(3)]],
                           device uchar *flag [[buffer(4)]], constant ink2_tr_dims &d [[buffer(5)]],
@@ -727,13 +729,13 @@ kernel void k_ink2_tr_mvT(device const float *W [[buffer(0)]], device const floa
     bool f = ink2_tr_tiny(acc);
     for (uint o = 0; o < d.n_out; o++) {
         const float v = dyt[o];
-        if (!ink2_tr_nz(v)) continue;                // the host skips dy == 0 (a subnormal dy is not zero there)
+        if (d.skip && !ink2_tr_nz(v)) continue;      // the host skips dy == 0 (a subnormal dy is not zero there)
         const float w = W[(ulong)o * d.n_in + i];
         const float p = w * v;
         const float prev = acc;
         acc = fma(w, v, acc);
-        f = f || ink2_tr_tiny(w) || ink2_tr_tiny(v) || (ink2_tr_nz(w) && ink2_tr_small_product(p)) ||
-            ink2_tr_tiny(acc) || (!ink2_tr_nz(acc) && ink2_tr_nz(w) && ink2_tr_nz(prev));
+        f = f || ink2_tr_tiny(w) || ink2_tr_tiny(v) || (ink2_tr_nz(w) && ink2_tr_nz(v) && ink2_tr_small_product(p)) ||
+            ink2_tr_tiny(acc) || (!ink2_tr_nz(acc) && ink2_tr_nz(w) && ink2_tr_nz(v) && ink2_tr_nz(prev));
     }
     dx_out[(ulong)t * d.n_in + i] = acc;
     flag[(ulong)t * d.n_in + i] = (f || ink2_tr_nan(acc)) ? 1 : 0;

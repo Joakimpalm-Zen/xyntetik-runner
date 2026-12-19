@@ -5,8 +5,9 @@
   [LoRA training](docs/lora.md#training-on-the-gpu---train-gpu) with `--train-gpu` now
   runs supported forward and backward weight products on Metal. The training
   record reports the split between Metal and CPU. AdamW stays on CPU.
-  Inkling 2 Mini can train dense float32 products on Metal while the
-  CPU handles experts and recomputes outputs at risk of rounding differently.
+  Inkling 2 Mini can train dense and expert products on Metal.
+  A bounded cache holds decoded expert weights on the device. The
+  CPU recomputes outputs at risk of rounding differently.
   Inkling 2 Mini also applies adapter updates on Metal during inference.
   Each serving slot owns its adapter buffers.
   Dense K2-Horizon models with grouped RMSNorm now run on Metal and

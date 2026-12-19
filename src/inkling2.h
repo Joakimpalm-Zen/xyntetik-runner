@@ -508,5 +508,22 @@ typedef struct ink2_train_dev {
 float ink2_ref_dot(const float *row, const float *x, int n_in);
 void  ink2_ref_rows(const float *W, int n_out, int n_in, int T, const float *x, size_t xs, float *y, size_t ys);
 float ink2_ref_mvT_one(const float *W, int n_out, int n_in, int i, const float *dyt, float acc);
+// the experts' transposed chain for one input (inkling2_bwd.c b_moe_layer): fmaf from acc over every output, a zero
+// dy included
+float ink2_ref_mvT_one_all(const float *W, int n_out, int n_in, int i, const float *dyt, float acc);
+// Inkling's experts under --train-gpu: the reference route's expert layers (the forward's ink2_expert_layer_c and the
+// backward's b_moe_layer) run experts as the outer loop over every position's routing, each expert's positions in one
+// product, when the thread running them has this set (model_inkling2_lora_backward sets it for its call and restores
+// it). rows: y [T][n_out] = W x for expert e's matrix (stack 0 gate_up, 1 down) of layer; mvT: dx [T][n_in] += W^T dy
+// with every term. 1: done with the host loop's bits; 0: not done (the caller's loop runs on its untouched input).
+typedef struct ink2_train_experts {
+    void *ctx;
+    int (*rows)(void *ctx, int layer, int stack, int e, const float *W, int n_out, int n_in, int T, const float *x,
+                float *y);
+    int (*mvT)(void *ctx, int layer, int stack, int e, const float *W, int n_out, int n_in, int T, const float *dy,
+               float *dx);
+} ink2_train_experts;
+void ink2_set_train_experts(const ink2_train_experts *h);
+const ink2_train_experts *ink2_get_train_experts(void);
 
 #endif

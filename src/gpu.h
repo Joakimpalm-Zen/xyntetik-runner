@@ -657,6 +657,18 @@ void   gpu_train_placement(model_t *m, int *on_dev, size_t *dev_bytes,
 int    gpu_train_ink2_place(model_t *m, const float *data, size_t floats, const char *name);
 void   gpu_train_count_cpu(model_t *m, int n, size_t bytes);
 void   gpu_train_ink2_demote(model_t *m, int slot);   // a host staging failure: the slot's tensor is the CPU's
+// Inkling's experts under --train-gpu (Metal; elsewhere they decline): the slots' bound (the budget left after the
+// matrices, and the host cache's bound); an expert's rows product or its transposed chain (every term, from dx_in) on
+// its slot (keyed by layer, stack, expert; uploaded from W on a miss): 0 done (flags per output, the host recomputes
+// the flagged), 1 declined (the host computes it), -1 failed (nothing written; the device experts are then off for
+// the run); the caller's own staging failure turns them off too (gpu_train_ink2_experts_off); the counts
+int    gpu_train_ink2_expert_rows(model_t *m, int layer, int stack, int e, const float *W, int n_out, int n_in, int T,
+                                  const float *x, float *y, unsigned char *flags);
+int    gpu_train_ink2_expert_mvT(model_t *m, int layer, int stack, int e, const float *W, int n_out, int n_in, int T,
+                                 const float *dy, const float *dx_in, float *dx_out, unsigned char *flags);
+void   gpu_train_ink2_expert_cap(model_t *m, size_t bound);
+void   gpu_train_ink2_experts_off(model_t *m);
+void   gpu_train_ink2_expert_stats(model_t *m, long *uploads, long *evictions, size_t *peak, size_t *cap, bool *off);
 int    gpu_train_ink2_rows(model_t *m, int slot, size_t row0, int n_out, int n_in, int T, const float *x,
                            size_t xs, float *y, size_t ys, unsigned char *flags);
 int    gpu_train_ink2_mvT(model_t *m, int slot, size_t row0, int n_out, int n_in, int T, const float *dy,

@@ -18113,3 +18113,24 @@ bool gpu_ink2_lora(gpu_ink2 *h, const gpu_ink2_lora_pair *p, int r, float scale,
     (void)h; (void)p; (void)r; (void)scale; (void)n_out; (void)n_in; (void)T; (void)x; (void)y;
     return false;
 }
+
+// Inkling's expert products under --train-gpu are Metal's (they decline here)
+int gpu_train_ink2_expert_rows(model_t *m, int layer, int stack, int e, const float *W, int n_out, int n_in, int T,
+                               const float *x, float *y, unsigned char *flags) {
+    (void)m; (void)layer; (void)stack; (void)e; (void)W; (void)n_out; (void)n_in; (void)T; (void)x; (void)y; (void)flags;
+    return 1;
+}
+int gpu_train_ink2_expert_mvT(model_t *m, int layer, int stack, int e, const float *W, int n_out, int n_in, int T,
+                              const float *dy, const float *dx_in, float *dx_out, unsigned char *flags) {
+    (void)m; (void)layer; (void)stack; (void)e; (void)W; (void)n_out; (void)n_in; (void)T; (void)dy; (void)dx_in;
+    (void)dx_out; (void)flags;
+    return 1;
+}
+void gpu_train_ink2_expert_cap(model_t *m, size_t bound) { (void)m; (void)bound; }
+void gpu_train_ink2_experts_off(model_t *m) { (void)m; }
+void gpu_train_ink2_expert_stats(model_t *m, long *uploads, long *evictions, size_t *peak, size_t *cap, bool *off) {
+    (void)m;
+    *uploads = *evictions = 0;
+    *peak = *cap = 0;
+    *off = false;
+}

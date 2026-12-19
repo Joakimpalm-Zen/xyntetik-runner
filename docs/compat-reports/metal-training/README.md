@@ -57,6 +57,11 @@ expanded attention cache. Plain inference uses a different layout.
   for equality. It rejects any failed product or a run in which the
   CPU recomputes all device outputs. The `inkling2` fields report the
   placement and the number of outputs recomputed by the CPU.
+  The expert stacks reside on CPU, so placement remains mixed even
+  when Metal runs all the expert products. The check requires positive
+  `expert_device_calls`, zero `expert_host_calls` and a peak within
+  `expert_device_bytes_cap`. A smaller training budget or expert
+  cache can move products to CPU and fail this check.
 - `adapter_score_delta` measures the largest absolute difference in
   token log probability between the two adapters after reload.
 - For a row that refuses LoRA training, replace `--corpus-tokens` with

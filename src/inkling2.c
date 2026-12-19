@@ -827,6 +827,50 @@ static ink2_status ink2_experts_one(const ink2_shape *s, const ink2_moe_w *M, co
     }
     return INK2_OK;
 }
+// --train-gpu's reference experts (ink2_get_train_experts set): every position's routing first, then each expert in
+// ascending order over the positions that chose it, its gate_up and down as one product each (the device's, or the
+// same ink2_matvec per position), each position's output adding its experts' terms in ascending expert order from 0,
+// exactly as ink2_experts_one adds them one position at a time.
+static ink2_status ink2_expert_layer_train(const ink2_shape *s, const ink2_moe_w *M, int block, int T, const float *x,
+                                           float *out) {
+    const ink2_train_experts *tx = ink2_get_train_experts();
+    const int H = s->hidden, E = s->n_expert, F = s->ff;
+    float *sc = malloc(sizeof(float) * (size_t)2 * E);
+    unsigned char *ch = malloc((size_t)T * E);
+    float *wts = malloc(sizeof(float) * (size_t)T * E);
+    int *idx = malloc(sizeof(int) * (size_t)T);
+    float *xe = malloc(sizeof(float) * (size_t)T * H), *ae = malloc(sizeof(float) * (size_t)T * 2 * F);
+    float *af = malloc(sizeof(float) * (size_t)T * F), *de = malloc(sizeof(float) * (size_t)T * H);
+    ink2_status st = sc && ch && wts && idx && xe && ae && af && de ? INK2_OK : INK2_BAD_INPUT;
+    for (int t = 0; t < T && st == INK2_OK; t++) {
+        ink2_route_one(s, M, x + (size_t)t * H, NULL, sc, ch + (size_t)t * E, sc + E);
+        memcpy(wts + (size_t)t * E, sc + E, sizeof(float) * (size_t)E);
+    }
+    for (size_t i = 0; st == INK2_OK && i < (size_t)T * H; i++) out[i] = 0.0f;
+    for (int e = 0; e < E && st == INK2_OK; e++) {
+        int n = 0;
+        for (int t = 0; t < T; t++) if (ch[(size_t)t * E + e]) idx[n++] = t;
+        if (!n) continue;
+        const float *g13, *g2;
+        st = ink2_moe_expert(s, M, e, &g13, &g2);
+        if (st != INK2_OK) break;
+        for (int k = 0; k < n; k++) memcpy(xe + (size_t)k * H, x + (size_t)idx[k] * H, sizeof(float) * (size_t)H);
+        if (!tx->rows(tx->ctx, block, 0, e, g13, 2 * F, H, n, xe, ae))
+            for (int k = 0; k < n; k++) ink2_matvec(g13, 2 * F, H, xe + (size_t)k * H, ae + (size_t)k * 2 * F);
+        for (int k = 0; k < n; k++)
+            for (int j = 0; j < F; j++)
+                af[(size_t)k * F + j] = ink2_swiglu(s, ae[(size_t)k * 2 * F + j], ae[(size_t)k * 2 * F + F + j]);
+        if (!tx->rows(tx->ctx, block, 1, e, g2, H, F, n, af, de))
+            for (int k = 0; k < n; k++) ink2_matvec(g2, H, F, af + (size_t)k * F, de + (size_t)k * H);
+        for (int k = 0; k < n; k++) {
+            float *ot = out + (size_t)idx[k] * H;
+            const float wgt = wts[(size_t)idx[k] * E + e];
+            for (int h = 0; h < H; h++) ot[h] += de[(size_t)k * H + h] * wgt;
+        }
+    }
+    free(sc); free(ch); free(wts); free(idx); free(xe); free(ae); free(af); free(de);
+    return st;
+}
 static ink2_status ink2_expert_layer_c(const ink2_shape *s, const ink2_weights *w, int block, int T,
                                        const float *x, float *out, ink2_cache *c) {
     ink2_moe_w M;
@@ -901,6 +945,7 @@ static ink2_status ink2_expert_layer_c(const ink2_shape *s, const ink2_weights *
         if (!small) { free(sc); free(chosen); }
         return st;
     }
+    if (ink2_get_train_experts()) return ink2_expert_layer_train(s, &M, block, T, x, out);
     float *sc = malloc(sizeof(float) * (2 * (size_t)E + 2 * (size_t)F + (size_t)H));
     unsigned char *chosen = malloc((size_t)E);
     if (!sc || !chosen) { free(sc); free(chosen); return INK2_BAD_INPUT; }
@@ -2749,3 +2794,10 @@ float ink2_ref_mvT_one(const float *W, int n_out, int n_in, int i, const float *
     }
     return acc;
 }
+float ink2_ref_mvT_one_all(const float *W, int n_out, int n_in, int i, const float *dyt, float acc) {
+    for (int o = 0; o < n_out; o++) acc = fmaf(W[(size_t)o * n_in + i], dyt[o], acc);
+    return acc;
+}
+static _Thread_local const ink2_train_experts *ink2_texp;
+void ink2_set_train_experts(const ink2_train_experts *h) { ink2_texp = h; }
+const ink2_train_experts *ink2_get_train_experts(void) { return ink2_texp; }

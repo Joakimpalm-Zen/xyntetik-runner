@@ -6,7 +6,8 @@ in the CPU route's exact arithmetic (src/kernels_ink2.metal k_ink2_tr_rows / k_i
 guard sending any output that could leave the range both sides compute alike back to the host's
 loop), so the adapter is the CPU route's byte for byte at any thread count, whatever the budget
 places, whatever call fails (recomputed whole on the host, the matrix demoted, counted). The
-experts stay on the CPU reference path in this slice, counted. The kernels' own gate, every input
+expert stacks remain on CPU while a bounded cache lets Metal run their products.
+The kernels' own gate, every input
 class and the calls' contract, is make test-train-gpu's Metal arm. Elsewhere --train-gpu has no
 effect on Inkling (its CPU reference route, the reason in the record).
 """
@@ -329,9 +330,10 @@ def _products(out):
 
 
 def test_metal_train_gpu_is_the_cpu_route_byte_for_byte(runner_bin, metal, tiny_ink2, tmp_path):
-    """Every float32 matrix on the device, the 8 expert stacks counted on the CPU, the adapter and the losses the CPU
-    route's at 1, 2 and 4 threads, every step's device counts in the PROF line's format, the record's split and the
-    two host paths (no guard fired on this data, no call failed)."""
+    """Every float32 matrix on the device, the 8 expert stacks resident on the CPU and every expert product on the
+    device (their slots within the cache's bound), the adapter and the losses the CPU route's at 1, 2 and 4 threads,
+    every step's device counts in the PROF line's format, the record's split and the two host paths (no guard fired
+    on this data, no call failed)."""
     model, corpus = _setup(tiny_ink2, tmp_path)
     _run(runner_bin, _train_args(model, corpus, tmp_path / "cpu.gguf", "-t", "2"), tmp_path)
     cpu = (tmp_path / "cpu.gguf").read_bytes()
@@ -348,7 +350,10 @@ def test_metal_train_gpu_is_the_cpu_route_byte_for_byte(runner_bin, metal, tiny_
         p = rec["products"]
         k = p["inkling2"]
         assert p["device"] == "metal" and p["tensors_on_device"] == k["matrices_on_device"] == k["matrices"] > 0, p
-        assert p["tensors_on_cpu"] == k["expert_stacks_on_cpu"] == 8 and k["experts"] == "cpu", p
+        assert p["tensors_on_cpu"] == k["expert_stacks_on_cpu"] == 8 and k["experts"] == "device", p
+        assert k["expert_device_calls"] > 0 and k["expert_host_calls"] == 0 and k["expert_failed_calls"] == 0, k
+        assert k["expert_uploads"] > 0 and 0 < k["expert_device_bytes_peak"] <= k["expert_device_bytes_cap"], k
+        assert not k["experts_device_off"], k
         assert p["device_bytes"] > 0 and p["cpu_bytes"] == k["expert_bytes"] > 0, p
         assert k["device_outputs"] > 0 and k["guard_host_outputs"] == 0 and k["failed_calls"] == 0, k
         assert f"{k['matrices']} of {k['matrices']} float32 matrices on the device" in run.stderr, run.stderr[-800:]
@@ -446,3 +451,63 @@ def test_metal_train_gpu_without_a_device_is_an_error(runner_bin, metal, tiny_in
              env={**os.environ, "RUNNER_METAL_INIT_INJECT_FAILURE": "device"})
     assert p.returncode != 0 and "--train-gpu needs a usable Metal GPU" in p.stderr, p.stderr[-600:]
     assert not out.exists()
+
+
+
+@pytest.mark.parametrize("case", ["thrash", "no_room", "host_bypass", "device_call_fails", "upload_fails",
+                                  "staging_fails"])
+def test_metal_train_gpu_experts_controls(runner_bin, metal, tiny_ink2, tmp_path, case):
+    """The expert products' device slots under pressure and failure, each run the CPU route's adapter byte for byte:
+    a budget that leaves two slots (every expert re-uploaded, evicted, still the device's); one that leaves none (every
+    expert product the host's, "cpu"); a host cache so small its decodes come from the bypass buffers (the slots copy
+    what they are handed, the large stack too big for them: "mixed"); a failed device call, a failed upload and a
+    failed host staging (each recomputed on the host, the device experts off for the rest of the run, the failure
+    counted, "mixed")."""
+    model, corpus = _setup(tiny_ink2, tmp_path)
+    _run(runner_bin, _train_args(model, corpus, tmp_path / "cpu.gguf", "-t", "2"), tmp_path)
+    _run(runner_bin, _train_args(model, corpus, tmp_path / "full.gguf", "-t", "2", "--train-gpu"), tmp_path)
+    dense = _products(tmp_path / "full.gguf")["device_bytes"]
+    extra, env = {
+        "thrash": (["--train-gpu-budget", str(dense + 50000)], {}),
+        "no_room": (["--train-gpu-budget", str(dense)], {}),
+        "host_bypass": ([], {"RUNNER_INKLING2_EXPERT_CACHE": "30K"}),
+        "device_call_fails": ([], {"RUNNER_TEST_INK2_TRAIN_EXP_FAIL": "40"}),
+        "upload_fails": ([], {"RUNNER_TEST_INK2_TRAIN_EXP_UPLOAD_FAIL": "3"}),
+        "staging_fails": ([], {"RUNNER_TEST_INK2_TRAIN_EXP_STAGE_FAIL": "60"}),
+    }[case]
+    out = tmp_path / "x.gguf"
+    _run(runner_bin, _train_args(model, corpus, out, "-t", "2", "--train-gpu", *extra), tmp_path,
+         env={**os.environ, **env})
+    assert out.read_bytes() == (tmp_path / "cpu.gguf").read_bytes()
+    p = _products(out)
+    k = p["inkling2"]
+    assert p["tensors_on_cpu"] >= k["expert_stacks_on_cpu"] == 8, p
+    assert k["expert_device_bytes_peak"] <= k["expert_device_bytes_cap"], k
+    assert k["expert_device_calls"] + k["expert_host_calls"] == 1024, k
+    if case == "thrash":
+        assert k["experts"] == "device" and k["expert_evictions"] > 0 and k["expert_device_bytes_cap"] == 50000, k
+    elif case == "no_room":
+        assert k["experts"] == "cpu" and k["expert_device_calls"] == 0 and k["expert_device_bytes_cap"] == 0, k
+    elif case == "host_bypass":
+        assert k["experts"] == "mixed" and k["expert_device_bytes_cap"] == 30 * 1024 and k["expert_failed_calls"] == 0, k
+    else:
+        assert k["experts"] == "mixed" and k["expert_failed_calls"] == 1 and k["failed_calls"] >= 1, k
+        assert k["experts_device_off"], k
+
+
+
+def test_metal_train_gpu_three_experts_a_token(runner_bin, metal, tmp_path):
+    """Three experts a token (two terms added to 0 commute, three do not): the device's expert-major order still adds
+    each position's experts in ascending order, in the forward's output and the backward's running dx, so the adapter
+    is the CPU route's byte for byte with every expert product on the device."""
+    import inkling2_tiny as tiny
+    model = tmp_path / "used3.gguf"
+    tiny._write(model, tiny._kvs(used=3), tiny._tensors())
+    corpus = tmp_path / "data.txt"
+    corpus.write_text(TEXT * 4)
+    _run(runner_bin, _train_args(model, corpus, tmp_path / "cpu.gguf", "-t", "2"), tmp_path)
+    out = tmp_path / "gpu.gguf"
+    _run(runner_bin, _train_args(model, corpus, out, "-t", "2", "--train-gpu"), tmp_path)
+    assert out.read_bytes() == (tmp_path / "cpu.gguf").read_bytes()
+    k = _products(out)["inkling2"]
+    assert k["experts"] == "device" and k["expert_device_calls"] > 0 and k["expert_failed_calls"] == 0, k

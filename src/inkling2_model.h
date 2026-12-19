@@ -168,6 +168,10 @@ bool model_inkling2_lora_device(const model_t *m);
 // --train-gpu on Metal (the reference route): place the float32 matrices on the training context's device in the
 // file's order within its budget, the experts counted on the CPU; false with a sentence on an unusable setup
 bool model_inkling2_train_gpu(model_t *m);
+// the expert layers' device products for this model, or NULL (not training on the device)
+const ink2_train_experts *model_inkling2_train_experts(model_t *m);
+// the expert product calls the device ran and the host did, and the failures among them
+void model_inkling2_train_expert_counts(const model_t *m, long *dev_calls, long *host_calls, long *failed);
 // the backward's device products for this model, or NULL (not training on the device, nothing placed)
 const ink2_train_dev *model_inkling2_train_dev(model_t *m);
 // what the record reads: matrices on the device now (after any demotion) of all offered, the expert stacks on the

@@ -2455,6 +2455,126 @@ static float ink2g_draw(int mode) {
     default: { uint32_t b = rnd32(); float f; memcpy(&f, &b, 4); return f; }
     }
 }
+// Inkling's expert products (gpu_train_ink2_expert_*): the rows product and the experts' transposed chain (every term,
+// a zero dy included, from a nonzero running dx, -0.0 among its values) against the host references; slots keyed by
+// (layer, stack, expert), never by the host address (one buffer refilled with another expert's rows reads the new
+// expert); a two-slot bound evicting and re-uploading byte for byte within it; a failed call leaving dx and the output
+// as they were and turning the device experts off.
+static int ink2_expert_gate(void) {
+    model_t m;
+    memset(&m, 0, sizeof m);
+    m.ink2 = &m;
+    m.train_gpu_budget = (uint64_t)1 << 30;
+    if (!gpu_train_init(&m)) { CHECK(0, "ink2 experts: no Metal training context"); return 1; }
+    m.train_dev = true;
+    enum { NO = 24, NI = 40, TT = 3 };
+    static float W[4][NO * NI];
+    float x[TT * NI], y[TT * NO], dy[TT * NO], dx[TT * NI], dxo[TT * NI], keep[TT * NI];
+    unsigned char fl[TT * NI > TT * NO ? TT * NI : TT * NO];
+    for (int k = 0; k < 4; k++) for (int e = 0; e < NO * NI; e++) W[k][e] = frnd();
+    for (int e = 0; e < TT * NI; e++) { x[e] = frnd(); dx[e] = e % 5 == 0 ? -0.0f : frnd(); }
+    for (int e = 0; e < TT * NO; e++) dy[e] = e % 4 == 0 ? (e % 8 == 0 ? 0.0f : -0.0f) : frnd();
+    for (int o = 0; o < NO; o++) dy[(TT - 1) * NO + o] = 0.0f;   // a position whose dy is all zero: there a skipping
+                                                                // chain keeps dx's -0.0 and the every-term one does not
+    gpu_train_ink2_expert_cap(&m, (size_t)1 << 20);
+    long bad = 0, skip_differs = 0;
+    for (int k = 0; k < 4; k++) {
+        int rc = gpu_train_ink2_expert_rows(&m, 0, 0, k, W[k], NO, NI, TT, x, y, fl);
+        CHECK(rc == 0, "ink2 experts: rows call %d returned %d", k, rc);
+        for (int t = 0; rc == 0 && t < TT; t++)
+            for (int o = 0; o < NO; o++) {
+                float want = ink2_ref_dot(W[k] + (size_t)o * NI, x + (size_t)t * NI, NI), got = y[t * NO + o];
+                if (fl[t * NO + o]) got = want;
+                bad += memcmp(&got, &want, 4) != 0;
+            }
+        rc = gpu_train_ink2_expert_mvT(&m, 0, 1, k, W[k], NO, NI, TT, dy, dx, dxo, fl);
+        CHECK(rc == 0, "ink2 experts: transposed call %d returned %d", k, rc);
+        for (int t = 0; rc == 0 && t < TT; t++)
+            for (int i = 0; i < NI; i++) {
+                const float want = ink2_ref_mvT_one_all(W[k], NO, NI, i, dy + (size_t)t * NO, dx[t * NI + i]);
+                const float skip = ink2_ref_mvT_one(W[k], NO, NI, i, dy + (size_t)t * NO, dx[t * NI + i]);
+                float got = dxo[t * NI + i];
+                if (fl[t * NI + i]) got = want;
+                bad += memcmp(&got, &want, 4) != 0;
+                skip_differs += memcmp(&skip, &want, 4) != 0;
+            }
+    }
+    CHECK(bad == 0, "ink2 experts: %ld outputs differ from the host references", bad);
+    CHECK(skip_differs > 0, "ink2 experts: the skipping chain never differed from the every-term one here (the "
+          "no-skip check is untested)");
+    // identity, not address: one buffer holding expert 0's rows, then expert 3's under expert 3's key
+    static float buf[NO * NI];
+    memcpy(buf, W[0], sizeof buf);
+    long up0, ev0; size_t pk, cap; bool off;
+    gpu_train_ink2_expert_stats(&m, &up0, &ev0, &pk, &cap, &off);
+    int rc = gpu_train_ink2_expert_rows(&m, 7, 0, 0, buf, NO, NI, TT, x, y, fl);
+    memcpy(buf, W[3], sizeof buf);
+    rc |= gpu_train_ink2_expert_rows(&m, 7, 0, 3, buf, NO, NI, TT, x, y, fl);
+    long ident_bad = 0;
+    for (int t = 0; rc == 0 && t < TT; t++)
+        for (int o = 0; o < NO; o++) {
+            float want = ink2_ref_dot(W[3] + (size_t)o * NI, x + (size_t)t * NI, NI), got = y[t * NO + o];
+            if (fl[t * NO + o]) got = want;
+            ident_bad += memcmp(&got, &want, 4) != 0;
+        }
+    long up1, ev1;
+    gpu_train_ink2_expert_stats(&m, &up1, &ev1, &pk, &cap, &off);
+    CHECK(rc == 0 && ident_bad == 0 && up1 == up0 + 2, "ink2 experts: a refilled host buffer read a stale slot (%ld "
+          "differ, %ld uploads)", ident_bad, up1 - up0);
+    gpu_train_free(&m);
+    // a two-slot bound: every call re-uploads and evicts, byte for byte, never past the bound
+    model_t mb;
+    memset(&mb, 0, sizeof mb);
+    mb.ink2 = &mb;
+    mb.train_gpu_budget = (uint64_t)1 << 30;
+    if (gpu_train_init(&mb)) {
+        mb.train_dev = true;
+        gpu_train_ink2_expert_cap(&mb, 2 * sizeof(W[0]) + 16);
+        long tb = 0;
+        for (int round = 0; round < 3; round++)
+            for (int k = 0; k < 4; k++) {
+                rc = gpu_train_ink2_expert_rows(&mb, 1, 0, k, W[k], NO, NI, TT, x, y, fl);
+                for (int t = 0; rc == 0 && t < TT; t++)
+                    for (int o = 0; o < NO; o++) {
+                        float want = ink2_ref_dot(W[k] + (size_t)o * NI, x + (size_t)t * NI, NI), got = y[t * NO + o];
+                        if (fl[t * NO + o]) got = want;
+                        tb += memcmp(&got, &want, 4) != 0;
+                    }
+                CHECK(rc == 0, "ink2 experts: a call under the two-slot bound returned %d", rc);
+            }
+        long up, ev;
+        gpu_train_ink2_expert_stats(&mb, &up, &ev, &pk, &cap, &off);
+        CHECK(tb == 0 && up == 12 && ev == 10 && pk <= cap && cap == 2 * sizeof(W[0]) + 16, "ink2 experts: the two-slot "
+              "bound (%ld differ, %ld uploads, %ld evictions, peak %zu of %zu)", tb, up, ev, pk, cap);
+        gpu_train_free(&mb);
+    } else CHECK(0, "ink2 experts: no second context");
+    // a failed call: dx and the output as they were, the device experts off (the next call declines)
+    CHECK(plat_setenv("RUNNER_TEST_INK2_TRAIN_EXP_FAIL", "1") == 0, "could not inject expert failure");
+    model_t mf;
+    memset(&mf, 0, sizeof mf);
+    mf.ink2 = &mf;
+    mf.train_gpu_budget = (uint64_t)1 << 30;
+    const bool up = gpu_train_init(&mf);
+    CHECK(plat_setenv("RUNNER_TEST_INK2_TRAIN_EXP_FAIL", "") == 0, "could not clear expert failure");
+    if (up) {
+        mf.train_dev = true;
+        gpu_train_ink2_expert_cap(&mf, (size_t)1 << 20);
+        memcpy(keep, dx, sizeof dx);
+        for (int e = 0; e < TT * NI; e++) dxo[e] = -7.0f;
+        rc = gpu_train_ink2_expert_mvT(&mf, 0, 1, 0, W[0], NO, NI, TT, dy, dx, dxo, fl);
+        bool same = !memcmp(dx, keep, sizeof dx);
+        for (int e = 0; e < TT * NI; e++) same = same && dxo[e] == -7.0f;
+        gpu_train_ink2_expert_stats(&mf, &up0, &ev0, &pk, &cap, &off);
+        const int next = gpu_train_ink2_expert_rows(&mf, 0, 0, 1, W[1], NO, NI, TT, x, y, fl);
+        CHECK(rc == -1 && same && off && next == 1, "ink2 experts: a failed call (rc %d) changed dx or its "
+              "output, or left the experts on (off %d, next %d)", rc, (int)off, next);
+        gpu_train_free(&mf);
+    } else CHECK(0, "ink2 experts: no failing context");
+    printf("train-gpu metal inkling2 experts: rows and every-term chains byte-equal (%ld skip/no-skip differences "
+           "seen), identity slots, a two-slot bound, a failed call kept dx and turned them off\n", skip_differs);
+    return g_fail;
+}
+
 static int ink2_train_gate(void) {
     model_t m;
     memset(&m, 0, sizeof m);
@@ -2601,6 +2721,7 @@ int main(void) {
     }
 #ifdef RUNNER_GPU_METAL
     if (ink2_train_gate()) { printf("train-gpu: FAILED\n"); return 1; }
+    if (ink2_expert_gate()) { printf("train-gpu: FAILED\n"); return 1; }
     return metal_products_gate(&m);   // the Metal context's own arm (above); the rest is CUDA's
 #endif
     // 77 positions: two of k_tmvt's 64-position tiles and three of k_tmmw's

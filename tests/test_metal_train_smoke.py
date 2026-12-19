@@ -140,7 +140,17 @@ def test_inkling_host_recovery_is_not_device_evidence(runner_bin, tmp_path):
     report = json.loads(subprocess.check_output(cmd, timeout=180, cwd=tmp_path))
     assert report["status"] == "pass" and report["weight_placement"] == "mixed"
     ink = report["inkling2"]
-    assert ink["failed_calls"] == 0
+    for key in ("EXP_FAIL", "EXP_UPLOAD_FAIL", "EXP_STAGE_FAIL"):
+        env = {**os.environ, "RUNNER_TEST_INK2_TRAIN_" + key: "2"}
+        failed = subprocess.run(cmd, env=env, capture_output=True, timeout=180, cwd=tmp_path)
+        assert failed.returncode and b"failed Metal product" in failed.stderr and not failed.stdout
+    # Dense products alone can report Metal activity when every expert ran on CPU.
+    host_experts = subprocess.run(cmd, env=dict(os.environ, RUNNER_INKLING2_EXPERT_CACHE="0"),
+                                  capture_output=True, timeout=180, cwd=tmp_path)
+    assert host_experts.returncode and b"expert products" in host_experts.stderr and not host_experts.stdout
+    assert ink["experts"] == "device" and ink["expert_device_calls"] > 0 and ink["expert_host_calls"] == 0
+    assert 0 < ink["expert_device_bytes_peak"] <= ink["expert_device_bytes_cap"]
+    assert ink["expert_failed_calls"] == ink["failed_calls"] == 0
     assert 0 <= ink["guard_host_outputs"] < ink["device_outputs"]
     assert ink["matrices_on_device"] == report["tensors_on_device"] > 0
     assert ink["expert_stacks_on_cpu"] == report["tensors_on_cpu"] > 0

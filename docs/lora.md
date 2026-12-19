@@ -259,14 +259,26 @@ OLMo 2 and 3 need CPU training.
 Inkling 2 Mini uses a mix of Metal and CPU. Metal runs dense float32
 projections, gates and the output head in the reference implementation's
 order, with separate multiply and add in the forward pass and an ascending
-`fmaf` chain for transposed products. The CPU runs the experts. It also
-recomputes outputs at risk of differing from the reference, including
-subnormal results and NaNs. A failed call moves the whole matrix to the CPU
-for the rest of the run. The budget places matrices in file order and
-skips those that do not fit.
+`fmaf` chain for transposed products. The CPU recomputes outputs at risk of
+differing from the reference, including subnormal results and NaNs. A failed
+call moves the whole matrix to the CPU for the rest of the run. The budget
+places matrices in file order and skips those that do not fit.
+
+The expert stacks stay resident on the CPU, decoded to float32 on use.
+Metal runs their products: each expert's rows are copied into a device slot
+the first time they are used, and slots are evicted least recently used.
+The slots are bounded by the smaller of what the budget leaves after the
+matrices and `RUNNER_INKLING2_EXPERT_CACHE`. Each expert runs once over the
+positions that chose it. Every position still adds its experts in ascending
+order, so the result matches the CPU route. A failed expert call, upload or
+host staging is recomputed on the CPU, and expert products then stay on the
+CPU for the rest of the run.
 
 Under `products.inkling2`, `device_outputs` counts all outputs computed
 on Metal and `guard_host_outputs` counts the subset recomputed on CPU.
+`experts` is `device`, `mixed` or `cpu`, from `expert_device_calls` and
+`expert_host_calls`. `expert_failed_calls`, `expert_uploads`,
+`expert_evictions` and the slots' peak and bound complete the account.
 The verification script requires matching losses and byte-identical
 adapters. It rejects a run with any `failed_calls` or with all device
 outputs recomputed on CPU.

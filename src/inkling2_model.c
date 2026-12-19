@@ -166,8 +166,14 @@ typedef struct {
     long t_dev_out;         // outputs the device computed (rows: T * n_out a call; transposes: T * n_in)
     long t_guard;           // of those, the outputs the guard handed to the host (recomputed with the CPU's loop)
     long t_fallback;        // device calls that failed or could not be staged, each recomputed whole on the host
-    int t_experts;          // the expert stacks, on the CPU by design in this slice
+    int t_experts;          // the expert stacks: resident on the CPU (decoded on use), counted there
     size_t t_expert_bytes;
+    // the expert products' device path (ink2_train_experts, model_inkling2_train_experts): the calls the device ran
+    // and the ones the host did, the failures (one turns the device experts off for the run: t_exp_off)
+    ink2_train_experts texp;
+    bool t_exp_off;
+    long t_exp_dev, t_exp_host, t_exp_fail;
+    long t_exp_stage_at, t_exp_stage_n;   // TEST-ONLY RUNNER_TEST_INK2_TRAIN_EXP_STAGE_FAIL=k: the k-th call's staging fails
 } ink2_rt;
 
 static ink2_rt *rt_of(model_t *m) { return (ink2_rt *)m->ink2; }
@@ -2373,6 +2379,72 @@ static int ink2_train_mvT_cb(void *ctx, const float *W, int n_out, int n_in, int
     return 1;
 }
 
+// the expert products on the device (the layers' hook): a call's host staging, the device call, the guard's host
+// recomputes; a decline is the host's call, counted; a failure (the device's or the staging's) turns the device experts
+// off for the run, counted, and the call is the host's
+static int texp_fail(ink2_rt *r) {
+    if (!r->t_exp_off) gpu_train_ink2_experts_off(r->tm);
+    r->t_exp_off = true;
+    r->t_exp_fail++;
+    r->t_exp_host++;
+    return 0;
+}
+static bool texp_stage_fails(ink2_rt *r) { return r->t_exp_stage_at > 0 && ++r->t_exp_stage_n == r->t_exp_stage_at; }
+static int ink2_texp_rows(void *ctx, int layer, int stack, int e, const float *W, int n_out, int n_in, int T,
+                          const float *x, float *y) {
+    ink2_rt *r = ctx;
+    if (r->t_exp_off) { r->t_exp_host++; return 0; }
+    unsigned char *fl = texp_stage_fails(r) ? NULL : malloc((size_t)T * (size_t)n_out);
+    if (!fl) return texp_fail(r);
+    const int rc = gpu_train_ink2_expert_rows(r->tm, layer, stack, e, W, n_out, n_in, T, x, y, fl);
+    if (rc != 0) {
+        free(fl);
+        if (rc < 0) return texp_fail(r);
+        r->t_exp_host++;
+        return 0;
+    }
+    r->t_dev_out += (long)T * n_out;
+    guard_rows(r, W, n_out, n_in, T, x, (size_t)n_in, y, (size_t)n_out, fl);
+    free(fl);
+    r->t_exp_dev++;
+    return 1;
+}
+static int ink2_texp_mvT(void *ctx, int layer, int stack, int e, const float *W, int n_out, int n_in, int T,
+                         const float *dy, float *dx) {
+    ink2_rt *r = ctx;
+    if (r->t_exp_off) { r->t_exp_host++; return 0; }
+    const size_t n = (size_t)T * (size_t)n_in;
+    const bool inj = texp_stage_fails(r);
+    float *out = inj ? NULL : malloc(sizeof(float) * n);
+    unsigned char *fl = inj ? NULL : malloc(n);
+    if (!out || !fl) { free(out); free(fl); return texp_fail(r); }
+    const int rc = gpu_train_ink2_expert_mvT(r->tm, layer, stack, e, W, n_out, n_in, T, dy, dx, out, fl);
+    if (rc != 0) {
+        free(out); free(fl);
+        if (rc < 0) return texp_fail(r);
+        r->t_exp_host++;
+        return 0;
+    }
+    r->t_dev_out += (long)n;
+    for (int t = 0; t < T; t++)   // each input's own value: the device's, or (flagged) the host chain from its dx
+        for (int i = 0; i < n_in; i++) {
+            const size_t k = (size_t)t * n_in + (size_t)i;
+            if (fl[k]) {
+                dx[k] = ink2_ref_mvT_one_all(W, n_out, n_in, i, dy + (size_t)t * n_out, dx[k]);
+                r->t_guard++;
+            } else {
+                dx[k] = out[k];
+            }
+        }
+    free(out); free(fl);
+    r->t_exp_dev++;
+    return 1;
+}
+const ink2_train_experts *model_inkling2_train_experts(model_t *m) {
+    ink2_rt *r = rt_of(m);
+    return r && r->tm ? &r->texp : NULL;
+}
+
 const ink2_train_dev *model_inkling2_train_dev(model_t *m) {
     ink2_rt *r = rt_of(m);
     return r && r->tm && r->n_tplace ? &r->tdev : NULL;
@@ -2432,18 +2504,29 @@ bool model_inkling2_train_gpu(model_t *m) {
         for (int j = i; j > 0 && r->tplace[j - 1].addr > r->tplace[j].addr; j--) {
             struct ink2_tplace x = r->tplace[j]; r->tplace[j] = r->tplace[j - 1]; r->tplace[j - 1] = x;
         }
-    // the experts: this slice keeps every stack on the CPU reference path (decoded to float32 on use), counted
+    // the experts: every stack resident on the CPU (decoded to float32 on use), counted there; their products on the
+    // device in slots bounded by the budget left after the matrices and the host expert cache's own bound
+    r->texp = (ink2_train_experts){ r, ink2_texp_rows, ink2_texp_mvT };
+    const char *esf = getenv("RUNNER_TEST_INK2_TRAIN_EXP_STAGE_FAIL");
+    r->t_exp_stage_at = esf && *esf ? atol(esf) : 0;
+    gpu_train_ink2_expert_cap(m, r->ec_budget);
     const ink2_shape *s = &r->s;
     r->t_experts = 2 * s->n_block;
     r->t_expert_bytes = sizeof(float) * (size_t)s->n_block * (size_t)s->n_expert * (size_t)3 * (size_t)s->ff *
                         (size_t)s->hidden;
     gpu_train_count_cpu(m, r->t_experts, r->t_expert_bytes);
-    fprintf(stderr, "train-gpu: inkling2_loop: %d of %d float32 matrices on the device; the %d expert stacks train "
-            "on the CPU reference route (decoded on use); every device output is the CPU route's bits (a guarded "
-            "output is recomputed on the host)\n", r->n_tplace, r->n_tseen, r->t_experts);
+    fprintf(stderr, "train-gpu: inkling2_loop: %d of %d float32 matrices on the device; the %d expert stacks reside "
+            "on the CPU with decoded rows cached on the device within budget. A guarded "
+            "output is recomputed on the host.\n", r->n_tplace, r->n_tseen, r->t_experts);
     return true;
 }
 
+void model_inkling2_train_expert_counts(const model_t *m, long *dev_calls, long *host_calls, long *failed) {
+    const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
+    *dev_calls = r ? r->t_exp_dev : 0;
+    *host_calls = r ? r->t_exp_host : 0;
+    *failed = r ? r->t_exp_fail : 0;
+}
 void model_inkling2_train_counts(const model_t *m, int *placed, int *matrices, int *experts, size_t *expert_bytes,
                                  long *dev_outputs, long *guard, long *fallback) {
     const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
