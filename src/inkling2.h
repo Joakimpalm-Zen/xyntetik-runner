@@ -486,4 +486,20 @@ float ink2_test_swiglu_ref(float gate_cap, float up_cap, float g, float u);
 ink2_status ink2_test_attn_core(int fast, int hd, int nk, const float *q, const float *k, const float *v, float sink,
                                 float *out);
 
+// Inkling 2 Mini's --train-gpu (Metal; src/inkling2_model.c): the backward's products through the training instance.
+// rows: y[t] = W x[t] for T rows (x stride n_in, y stride n_out); mvT: dx[t] += W^T dy[t] (strides n_out, n_in). Each
+// returns 1 when it wrote its whole output with the host loop's bits (a device output the guard flagged recomputed by
+// the references below), 0 when it wrote nothing (the caller runs its own loop on its untouched input).
+typedef struct ink2_train_dev {
+    void *ctx;
+    int (*rows)(void *ctx, const float *W, int n_out, int n_in, int T, const float *x, float *y);
+    int (*mvT)(void *ctx, const float *W, int n_out, int n_in, int T, const float *dy, float *dx);
+} ink2_train_dev;
+// The reference route's products as the host computes them, in this strict unit: one output of ink2_matvec (the
+// serial uncontracted dot), ink2_matvec over T strided columns, and one input of the backward's transposed chain
+// (src/inkling2_bwd.c b_mvT_range: fmaf from acc over ascending outputs, a zero dy skipped).
+float ink2_ref_dot(const float *row, const float *x, int n_in);
+void  ink2_ref_rows(const float *W, int n_out, int n_in, int T, const float *x, size_t xs, float *y, size_t ys);
+float ink2_ref_mvT_one(const float *W, int n_out, int n_in, int i, const float *dyt, float acc);
+
 #endif

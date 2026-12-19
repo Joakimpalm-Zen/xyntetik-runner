@@ -649,6 +649,18 @@ void   gpu_train_dn_reset(model_t *m);
 void   gpu_train_placement(model_t *m, int *on_dev, size_t *dev_bytes,
                            int *on_cpu, size_t *cpu_bytes, size_t *budget,
                            bool *budget_set);
+// Inkling 2 Mini's --train-gpu (Metal; elsewhere these decline): place a float32 matrix of the reference route,
+// the slot or -1 (left on the CPU, counted); count tensors that train on the CPU by design; the two products in the
+// host loops' exact arithmetic, y [T][n_out] (stride ys) from x [T][n_in] (stride xs) over rows row0.. of the slot,
+// and dx_out = dx_in + W^T dy, each with a flag per output the caller recomputes on the host. 0, or -1 (the call
+// wrote nothing the caller reads; the tensor is then on the CPU for the rest of the run).
+int    gpu_train_ink2_place(model_t *m, const float *data, size_t floats, const char *name);
+void   gpu_train_count_cpu(model_t *m, int n, size_t bytes);
+void   gpu_train_ink2_demote(model_t *m, int slot);   // a host staging failure: the slot's tensor is the CPU's
+int    gpu_train_ink2_rows(model_t *m, int slot, size_t row0, int n_out, int n_in, int T, const float *x,
+                           size_t xs, float *y, size_t ys, unsigned char *flags);
+int    gpu_train_ink2_mvT(model_t *m, int slot, size_t row0, int n_out, int n_in, int T, const float *dy,
+                          const float *dx_in, float *dx_out, unsigned char *flags);
 
 // D2 on the device (R8.7.2): place the loaded adapter's A/B in VRAM for every
 // GPU-resident layer, so an offloaded projection gets the same y += scale*B(Ax)

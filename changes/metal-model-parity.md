@@ -5,6 +5,8 @@
   [LoRA training](docs/lora.md#training-on-the-gpu---train-gpu) with `--train-gpu` now
   runs supported forward and backward weight products on Metal. The training
   record reports the split between Metal and CPU. AdamW stays on CPU.
+  Inkling 2 Mini can train dense float32 products on Metal while the
+  CPU handles experts and recomputes outputs at risk of rounding differently.
   Metal training now uses the CPU summation order for Q5_K and IQ3_S
   forward products in Hemmingway-1.5 Q4_K_M and Clef IQ3_M.
   Metal also runs DeepSeek-V2-Lite with either form of multi-head latent

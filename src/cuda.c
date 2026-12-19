@@ -18080,3 +18080,21 @@ bool gpu_nc_sync_stream(gpu_nc *g, int stream_id) {
 bool gpu_nc_sync(gpu_nc *g) {
     return g && cu.CtxSetCurrent(g->ctx) == 0 && cu.CtxSynchronize() == 0;
 }
+
+// Inkling 2 Mini's --train-gpu is Metal's (no device product here)
+int gpu_train_ink2_place(model_t *m, const float *data, size_t floats, const char *name) {
+    (void)m; (void)data; (void)floats; (void)name;
+    return -1;
+}
+void gpu_train_count_cpu(model_t *m, int n, size_t bytes) { (void)m; (void)n; (void)bytes; }
+int gpu_train_ink2_rows(model_t *m, int slot, size_t row0, int n_out, int n_in, int T, const float *x, size_t xs,
+                        float *y, size_t ys, unsigned char *flags) {
+    (void)m; (void)slot; (void)row0; (void)n_out; (void)n_in; (void)T; (void)x; (void)xs; (void)y; (void)ys; (void)flags;
+    return -1;
+}
+int gpu_train_ink2_mvT(model_t *m, int slot, size_t row0, int n_out, int n_in, int T, const float *dy,
+                       const float *dx_in, float *dx_out, unsigned char *flags) {
+    (void)m; (void)slot; (void)row0; (void)n_out; (void)n_in; (void)T; (void)dy; (void)dx_in; (void)dx_out; (void)flags;
+    return -1;
+}
+void gpu_train_ink2_demote(model_t *m, int slot) { (void)m; (void)slot; }

@@ -1,6 +1,7 @@
 """Public checks for the four-step Metal LoRA verification script."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -119,3 +120,29 @@ def test_mla_effect_measured_on_the_same_cache_layout(runner_bin, tmp_path):
 
     expected = max(abs(a - b) for a, b in zip(scores("0"), scores("1")))
     assert expected > 0 and report["adapter_effect"] == expected
+
+
+def test_inkling_host_recovery_is_not_device_evidence(runner_bin, tmp_path):
+    caps = json.loads(subprocess.check_output([runner_bin, "--info", "caps"]))
+    if (caps.get("gpu") or {}).get("backend") != "metal":
+        pytest.skip("the Metal training smoke needs an Apple GPU")
+    model = tmp_path / "ink.gguf"
+    subprocess.run([sys.executable, ROOT / "tests/inkling2_tiny.py", model, "--dense", "q8_0"], check=True)
+    cmd = [sys.executable, SCRIPT, "--model", model, "--runner", runner_bin, "--corpus-tokens"]
+    # A failed call can be recomputed exactly on CPU. The losses, adapter
+    # bytes and remaining device calls can all look like a successful run.
+    bad = subprocess.run(cmd, env=dict(os.environ, RUNNER_TEST_INK2_TRAIN_FAIL="2"),
+                         capture_output=True, timeout=180, cwd=tmp_path)
+    assert bad.returncode and b"failed Metal product" in bad.stderr and not bad.stdout
+    guarded = subprocess.run(cmd, env=dict(os.environ, RUNNER_TEST_INK2_TRAIN_FLAG_ALL="1"),
+                             capture_output=True, timeout=180, cwd=tmp_path)
+    assert guarded.returncode and b"no retained Metal outputs" in guarded.stderr and not guarded.stdout
+    report = json.loads(subprocess.check_output(cmd, timeout=180, cwd=tmp_path))
+    assert report["status"] == "pass" and report["weight_placement"] == "mixed"
+    ink = report["inkling2"]
+    assert ink["failed_calls"] == 0
+    assert 0 <= ink["guard_host_outputs"] < ink["device_outputs"]
+    assert ink["matrices_on_device"] == report["tensors_on_device"] > 0
+    assert ink["expert_stacks_on_cpu"] == report["tensors_on_cpu"] > 0
+    assert report["loss_metal"] == report["loss_cpu"]
+    assert report["adapter_sha256"] == report["cpu_adapter_sha256"]

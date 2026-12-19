@@ -5,6 +5,14 @@
 
 pytest | linux:cuda, win32:cuda | python/tests/test_client.py::StartupLeaseTests::test_start_time_identity_is_not_rendered_for_the_caller | this identity does not come from ps on this platform | platform: macOS reads process start times from ps; Linux uses /proc/self/stat and Windows uses Win32
 pytest | win32:cuda | python/tests/test_client.py::StartupLeaseTests::test_zombie_owner_does_not_keep_the_lease | POSIX zombie-state regression | platform: POSIX zombie processes; Windows has none
+pytest | linux:cuda, win32:cuda | tests/test_inkling2_train.py::test_metal_train_gpu_is_the_cpu_route_byte_for_byte | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_inkling2_train.py::test_metal_train_gpu_budget_split | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_inkling2_train.py::test_metal_train_gpu_failure_falls_back[[]RUNNER_TEST_INK2_TRAIN_FAIL=2] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_inkling2_train.py::test_metal_train_gpu_failure_falls_back[[]RUNNER_TEST_INK2_TRAIN_FAIL_MVT_NZ=1] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_inkling2_train.py::test_metal_train_gpu_failure_falls_back[[]RUNNER_TEST_INK2_TRAIN_FAIL_MVT_NZ=3] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_inkling2_train.py::test_metal_train_gpu_guard_recomputes_on_the_host | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_inkling2_train.py::test_metal_train_gpu_resumes_and_serves | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_inkling2_train.py::test_metal_train_gpu_without_a_device_is_an_error | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_lora_qwen35.py::test_zero_adapter_is_byte_identical_on_metal[[]qwen35-solo] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_lora_qwen35.py::test_zero_adapter_is_byte_identical_on_metal[[]qwen35-chunked] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_lora_qwen35.py::test_metal_adapter_matches_the_merged_reference[[]qwen35-solo] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
@@ -284,6 +292,7 @@ pytest | win32:cuda, darwin:metal | tests/test_train_replay.py::test_replay_caus
 pytest | win32:cuda | tests/test_train_segments.py::test_a_symlinked_start_file_is_refused | no symlinks here | platform: Windows gives a standard account no right to create symlinks (WinError 1314); the hosted Windows job has it and runs the case
 pytest | win32:cuda | tests/test_train_segments.py::test_a_link_planted_at_the_reports_temporary_name_is_not_followed | no symlinks here | platform: Windows gives a standard account no right to create symlinks (WinError 1314); the hosted Windows job has it and runs the case
 pytest | win32:cuda | tests/test_ttl_releases_draft.py::test_ttl_expiry_unloads_the_draft | cannot unlink a mapped file | platform: Windows refuses to change a mapped file
+pytest | darwin:metal | tests/test_inkling2_train.py::test_train_gpu_reports_inkling2_cpu_reference | Metal trains Inkling's products on the device: the --train-gpu tests below | platform: the case is the CPU reference route a host without Metal training keeps; this host runs Metal
 pytest | darwin:metal | tests/test_moe.py::test_partial_expert_counts_are_reported | split reporting is CUDA-side | platform: the case is a CUDA host's; this host runs Metal
 pytest | darwin:metal | tests/test_moe.py::test_composition_and_idle_vram_are_reported | both warnings are CUDA-side | platform: the case is a CUDA host's; this host runs Metal
 pytest | darwin:metal | tests/test_moe.py::test_cpu_moe_auto_places_an_ungated_shared_expert_on_the_device | --cpu-moe placement is CUDA-side | platform: the case is a CUDA host's; this host runs Metal
@@ -519,6 +528,7 @@ pytest | darwin:metal | tests/test_tc_spark_promotion.py::test_the_opt_out_holds
 pytest | darwin:metal | tests/test_tc_spark_promotion.py::test_a_type_the_row_did_not_exercise_stays_off | needs a CUDA device | platform: the case is a CUDA host's; this host runs Metal
 pytest | linux:cuda, win32:cuda | tests/test_metal_train_smoke.py::test_apertus_updates_and_reloads_an_adapter | the Metal training smoke needs an Apple GPU | platform: Metal training requires an Apple GPU
 pytest | linux:cuda, win32:cuda | tests/test_metal_train_smoke.py::test_group_routing_refusal_is_distinct_from_a_training_pass | the Metal training smoke needs an Apple GPU | platform: Metal training requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_metal_train_smoke.py::test_inkling_host_recovery_is_not_device_evidence | the Metal training smoke needs an Apple GPU | platform: Metal training requires an Apple GPU
 pytest | linux:cuda, win32:cuda | tests/test_metal_train_smoke.py::test_mla_effect_measured_on_the_same_cache_layout | the Metal training smoke needs an Apple GPU | platform: Metal training requires an Apple GPU
 pytest | linux:cuda, win32:cuda | tests/test_train.py::test_train_gpu_on_metal_matches_cpu_within_rounding[[]base] | the Metal backend's training products | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_train.py::test_train_gpu_on_metal_matches_cpu_within_rounding[[]gemma4] | the Metal backend's training products | platform: the case is the Metal backend's; this host runs CUDA

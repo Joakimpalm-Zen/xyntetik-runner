@@ -2426,6 +2426,161 @@ static int metal_products_gate(model_t *m) {
 }
 #endif
 
+#ifdef RUNNER_GPU_METAL
+#include "inkling2.h"
+// Inkling 2 Mini's --train-gpu products (gpu_train_ink2_*, src/kernels_ink2.metal k_ink2_tr_rows and k_ink2_tr_mvT):
+// the device's outputs, with every output the guard flags recomputed by the host references (src/inkling2.c
+// ink2_ref_dot, ink2_ref_mvT_one), are the host loops' bits on every input class: normal, subnormal-heavy (the device
+// flushes subnormals: the raw device output must differ there, or the guard is untested), specials (+-0, +-inf,
+// NaN, huge) and raw bit patterns (NaN bits included). Normal data raises no flag. Then the contract around the
+// calls: a failed transpose leaves the caller's dx as it was and demotes the matrix; a block past the rows, a
+// wrapping row offset and a short stride are refused; the same rows placed twice are held and charged once; a matrix
+// the budget cannot take is skipped and the next one still placed.
+static float ink2g_draw(int mode) {
+    switch (mode) {
+    case 0: return frnd();
+    case 1: {
+        uint32_t r = rnd32() % 4;
+        if (r == 0) { uint32_t b = (rnd32() & 0x007fffffu) | ((rnd32() & 1u) << 31); float f; memcpy(&f, &b, 4); return f; }
+        return frnd() * (r == 1 ? 1e-20f : r == 2 ? 1e-19f : 1e-37f);
+    }
+    case 2: {   // the specials by their bits (this file builds with -ffast-math)
+        static const uint32_t SPECIAL[5] = { 0x00000000u, 0x80000000u, 0x7f800000u, 0xff800000u, 0x7fc00000u };
+        uint32_t r = rnd32() % 10;
+        if (r < 5) { float f; memcpy(&f, &SPECIAL[r], 4); return f; }
+        if (r == 5) return frnd() * 3e38f;
+        return frnd();
+    }
+    default: { uint32_t b = rnd32(); float f; memcpy(&f, &b, 4); return f; }
+    }
+}
+static int ink2_train_gate(void) {
+    model_t m;
+    memset(&m, 0, sizeof m);
+    m.ink2 = &m;   // any non-NULL: the context builds the Inkling training kernels
+    m.train_gpu_budget = (uint64_t)1 << 30;
+    if (!gpu_train_init(&m)) { CHECK(0, "ink2: no Metal training context"); return 1; }
+    m.train_dev = true;
+    static const int SH[][3] = { {1, 1, 1}, {7, 3, 2}, {33, 31, 3}, {64, 1000, 4}, {300, 513, 2} };
+    static const char *const MODE[4] = { "normal", "subnormal", "specials", "raw bits" };
+    // the context knows a matrix by its address (a run's matrices live as long as it): every placed one stays alive
+    float *held[4 * 5 * 6];
+    int n_held = 0;
+    for (int mode = 0; mode < 4; mode++) {
+        long rows_n = 0, rows_flag = 0, rows_raw_diff = 0, mvt_n = 0, mvt_flag = 0, mvt_raw_diff = 0, bad = 0;
+        for (size_t k = 0; k < sizeof SH / sizeof *SH; k++)
+            for (int rep = 0; rep < 6; rep++) {
+                const int n_out = SH[k][0], n_in = SH[k][1], T = SH[k][2];
+                const size_t nw = (size_t)n_out * n_in, nx = (size_t)T * n_in, ny = (size_t)T * n_out;
+                float *W = malloc(sizeof(float) * nw), *x = malloc(sizeof(float) * nx), *y = malloc(sizeof(float) * ny);
+                float *dy = malloc(sizeof(float) * ny), *dx = malloc(sizeof(float) * nx), *dxo = malloc(sizeof(float) * nx);
+                unsigned char *fl = malloc(ny > nx ? ny : nx);
+                for (size_t e = 0; e < nw; e++) W[e] = ink2g_draw(mode);
+                for (size_t e = 0; e < nx; e++) { x[e] = ink2g_draw(mode == 3 ? 0 : mode); dx[e] = ink2g_draw(mode == 3 ? 0 : mode); }
+                for (size_t e = 0; e < ny; e++) dy[e] = rnd32() % 5 == 0 ? (rnd32() & 1 ? 0.0f : -0.0f) : ink2g_draw(mode == 3 ? 0 : mode);
+                const int slot = gpu_train_ink2_place(&m, W, nw, "ink2.gate");
+                CHECK(slot >= 0, "ink2: a %dx%d matrix was not placed", n_out, n_in);
+                if (slot >= 0 && gpu_train_ink2_rows(&m, slot, 0, n_out, n_in, T, x, (size_t)n_in, y, (size_t)n_out, fl) == 0) {
+                    for (int t = 0; t < T; t++)
+                        for (int o = 0; o < n_out; o++) {
+                            const size_t e = (size_t)t * n_out + o;
+                            const float want = ink2_ref_dot(W + (size_t)o * n_in, x + (size_t)t * n_in, n_in);
+                            rows_raw_diff += memcmp(&y[e], &want, 4) != 0;
+                            if (fl[e]) { rows_flag++; y[e] = ink2_ref_dot(W + (size_t)o * n_in, x + (size_t)t * n_in, n_in); }
+                            bad += memcmp(&y[e], &want, 4) != 0;
+                            rows_n++;
+                        }
+                } else CHECK(0, "ink2: the rows call failed (%dx%d, T %d)", n_out, n_in, T);
+                if (slot >= 0 && gpu_train_ink2_mvT(&m, slot, 0, n_out, n_in, T, dy, dx, dxo, fl) == 0) {
+                    for (int t = 0; t < T; t++)
+                        for (int i = 0; i < n_in; i++) {
+                            const size_t e = (size_t)t * n_in + i;
+                            const float want = ink2_ref_mvT_one(W, n_out, n_in, i, dy + (size_t)t * n_out, dx[e]);
+                            float got = dxo[e];
+                            mvt_raw_diff += memcmp(&got, &want, 4) != 0;
+                            if (fl[e]) { mvt_flag++; got = ink2_ref_mvT_one(W, n_out, n_in, i, dy + (size_t)t * n_out, dx[e]); }
+                            bad += memcmp(&got, &want, 4) != 0;
+                            mvt_n++;
+                        }
+                } else CHECK(0, "ink2: the transposed call failed (%dx%d, T %d)", n_out, n_in, T);
+                held[n_held++] = W;
+                free(x); free(y); free(dy); free(dx); free(dxo); free(fl);
+            }
+        printf("train-gpu metal inkling2 %-9s rows %ld (%ld flagged, %ld raw differences), transposed %ld (%ld flagged, "
+               "%ld raw differences): %ld differ after the guard\n", MODE[mode], rows_n, rows_flag, rows_raw_diff, mvt_n,
+               mvt_flag, mvt_raw_diff, bad);
+        CHECK(bad == 0, "ink2 %s: %ld outputs differ from the host loops after the guard", MODE[mode], bad);
+        if (mode == 0) CHECK(rows_flag == 0 && mvt_flag == 0, "ink2 normal: %ld + %ld flags on normal data", rows_flag, mvt_flag);
+        if (mode == 1) CHECK(rows_raw_diff > 0 && mvt_raw_diff > 0, "ink2 subnormal: the raw device output never "
+                             "differed (rows %ld, transposed %ld): the guard is untested", rows_raw_diff, mvt_raw_diff);
+    }
+    // the contract around the calls
+    {
+        enum { NO = 4, NI = 8, TT = 2 };
+        float W[NO * NI], x[TT * NI], y[TT * NO], dy[TT * NO], dx[TT * NI], dxo[TT * NI], keep[TT * NI];
+        unsigned char fl[TT * NI];
+        for (int e = 0; e < NO * NI; e++) W[e] = frnd();
+        for (int e = 0; e < TT * NI; e++) { x[e] = frnd(); dx[e] = frnd(); }
+        for (int e = 0; e < TT * NO; e++) dy[e] = frnd();
+        int on0, oc0; size_t db0, cb0, bu; bool bs;
+        gpu_train_placement(&m, &on0, &db0, &oc0, &cb0, &bu, &bs);
+        const int a = gpu_train_ink2_place(&m, W, NO * NI, "ink2.tied"), b = gpu_train_ink2_place(&m, W, NO * NI, "ink2.tied");
+        int on1, oc1; size_t db1, cb1;
+        gpu_train_placement(&m, &on1, &db1, &oc1, &cb1, &bu, &bs);
+        CHECK(a >= 0 && a == b && on1 == on0 + 1 && db1 == db0 + sizeof W, "ink2: the same rows placed twice are not "
+              "one slot charged once (slots %d %d, +%d tensors, +%zu bytes)", a, b, on1 - on0, db1 - db0);
+        CHECK(gpu_train_ink2_rows(&m, a, 3, 2, NI, TT, x, NI, y, NO, fl) == -1, "ink2: a block past the rows was taken");
+        CHECK(gpu_train_ink2_rows(&m, a, SIZE_MAX / 2, 1, NI, TT, x, NI, y, NO, fl) == -1, "ink2: a wrapping row offset was taken");
+        CHECK(gpu_train_ink2_rows(&m, a, 0, NO, NI, TT, x, NI - 1, y, NO, fl) == -1, "ink2: a short x stride was taken");
+        CHECK(gpu_train_ink2_rows(&m, a, 0, NO, NI, TT, x, NI, y, NO - 1, fl) == -1, "ink2: a short y stride was taken");
+        CHECK(gpu_train_ink2_place(&m, W, SIZE_MAX / 2, "ink2.huge") == -1, "ink2: a float count past SIZE_MAX was taken");
+        // a failed transposed call (TEST-ONLY seam: the next device call fails) leaves dx and dx_out as they were
+        memcpy(keep, dx, sizeof dx);
+        for (int e = 0; e < TT * NI; e++) dxo[e] = -7.0f;
+        setenv("RUNNER_TEST_INK2_TRAIN_FAIL", "1", 1);
+        model_t mf;
+        memset(&mf, 0, sizeof mf);
+        mf.ink2 = &mf;
+        mf.train_gpu_budget = (uint64_t)1 << 30;
+        const bool up = gpu_train_init(&mf);
+        unsetenv("RUNNER_TEST_INK2_TRAIN_FAIL");
+        CHECK(up, "ink2: no second training context");
+        if (up) {
+            mf.train_dev = true;
+            const int s = gpu_train_ink2_place(&mf, W, NO * NI, "ink2.fail");
+            const int rc = gpu_train_ink2_mvT(&mf, s, 0, NO, NI, TT, dy, dx, dxo, fl);
+            bool same = !memcmp(dx, keep, sizeof dx);
+            for (int e = 0; e < TT * NI; e++) same = same && dxo[e] == -7.0f;
+            int on, oc; size_t dbb, cbb;
+            gpu_train_placement(&mf, &on, &dbb, &oc, &cbb, &bu, &bs);
+            CHECK(s >= 0 && rc == -1 && same && on == 0 && oc == 1, "ink2: a failed transposed call (rc %d) changed dx "
+                  "or its output, or left the matrix on the device (%d on the device, %d on the CPU)", rc, on, oc);
+            CHECK(gpu_train_ink2_rows(&mf, s, 0, NO, NI, TT, x, NI, y, NO, fl) == -1, "ink2: a demoted matrix still ran");
+            gpu_train_free(&mf);
+        }
+        // the budget: a matrix that does not fit is skipped, the next that fits still placed
+        model_t mb;
+        memset(&mb, 0, sizeof mb);
+        mb.ink2 = &mb;
+        mb.train_gpu_budget = sizeof W + sizeof W / 2;
+        if (gpu_train_init(&mb)) {
+            static float big[3 * NO * NI];
+            const int s1 = gpu_train_ink2_place(&mb, big, 3 * NO * NI, "ink2.big");
+            const int s2 = gpu_train_ink2_place(&mb, W, NO * NI, "ink2.small");
+            int on, oc; size_t dbb, cbb;
+            gpu_train_placement(&mb, &on, &dbb, &oc, &cbb, &bu, &bs);
+            CHECK(s1 == -1 && s2 >= 0 && on == 1 && oc == 1 && dbb == sizeof W && cbb == sizeof big, "ink2: the budget "
+                  "did not skip the big matrix and place the small one (%d %d; %d on the device, %d on the CPU)", s1, s2,
+                  on, oc);
+            gpu_train_free(&mb);
+        } else CHECK(0, "ink2: no budgeted training context");
+    }
+    gpu_train_free(&m);
+    for (int i = 0; i < n_held; i++) free(held[i]);
+    return g_fail;
+}
+#endif
+
 int main(void) {
     test_stdout_by_line();
     f16_init();
@@ -2444,6 +2599,7 @@ int main(void) {
         return 0;
     }
 #ifdef RUNNER_GPU_METAL
+    if (ink2_train_gate()) { printf("train-gpu: FAILED\n"); return 1; }
     return metal_products_gate(&m);   // the Metal context's own arm (above); the rest is CUDA's
 #endif
     // 77 positions: two of k_tmvt's 64-position tiles and three of k_tmmw's

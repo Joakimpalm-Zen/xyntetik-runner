@@ -1,10 +1,20 @@
 """R4.48.10: End-to-end LoRA training, serving, --info adapter, determinism,
 resume replay, and scope refusals for Inkling 2 Mini (inkling2_loop).
+
+--train-gpu: on Metal the reference route's float32 matrices run their products on the device
+in the CPU route's exact arithmetic (src/kernels_ink2.metal k_ink2_tr_rows / k_ink2_tr_mvT, a
+guard sending any output that could leave the range both sides compute alike back to the host's
+loop), so the adapter is the CPU route's byte for byte at any thread count, whatever the budget
+places, whatever call fails (recomputed whole on the host, the matrix demoted, counted). The
+experts stay on the CPU reference path in this slice, counted. The kernels' own gate, every input
+class and the calls' contract, is make test-train-gpu's Metal arm. Elsewhere --train-gpu has no
+effect on Inkling (its CPU reference route, the reason in the record).
 """
 import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -57,7 +67,14 @@ def test_info_adapter_admits_inkling2(runner_bin, tiny_ink2, tmp_path):
     assert info["training"]["host"] == "cpu"
 
 
+def _backend(exe):
+    caps = json.loads(subprocess.run([str(exe), "--caps"], capture_output=True, text=True, timeout=60).stdout)
+    return (caps.get("gpu") or {}).get("backend")
+
+
 def test_train_gpu_reports_inkling2_cpu_reference(runner_bin, tiny_ink2, tmp_path):
+    if _backend(runner_bin) == "metal":
+        pytest.skip("Metal trains Inkling's products on the device: the --train-gpu tests below")
     model = tmp_path / "tiny.gguf"
     shutil.copy(tiny_ink2, model)
     corpus = tmp_path / "data.txt"
@@ -278,3 +295,152 @@ def test_adapter_long_tensor_name_handling(runner_bin, tiny_ink2, tmp_path):
                  tmp_path, expect_ok=False)
     assert p_128.returncode != 0
     assert "too long" in p_128.stderr
+
+
+# ---- --train-gpu on Metal
+
+PROF_DEVICE = re.compile(r"device: mm [0-9.]+s/(\d+) \(kernel [0-9.]+\) mvt [0-9.]+s/(\d+)")
+
+
+@pytest.fixture(scope="module")
+def metal(runner_bin):
+    if _backend(runner_bin) != "metal":
+        pytest.skip("no Metal backend on this machine")
+    return True
+
+
+def _train_args(model, corpus, out, *extra, steps=4):
+    return ["-m", model, "--train", corpus, "--train-steps", str(steps), "--lora-rank", "4", "--lr", "3e-3",
+            "-s", "7", "--gpu", "off", *extra, "--train-out", out]
+
+
+def _setup(tiny_ink2, tmp_path):
+    model = tmp_path / "tiny.gguf"
+    shutil.copy(tiny_ink2, model)
+    corpus = tmp_path / "data.txt"
+    corpus.write_text(TEXT * 4)
+    return model, corpus
+
+
+def _products(out):
+    return json.loads(pathlib.Path(str(out) + ".train.json").read_text())["products"]
+
+
+def test_metal_train_gpu_is_the_cpu_route_byte_for_byte(runner_bin, metal, tiny_ink2, tmp_path):
+    """Every float32 matrix on the device, the 8 expert stacks counted on the CPU, the adapter and the losses the CPU
+    route's at 1, 2 and 4 threads, every step's device counts in the PROF line's format, the record's split and the
+    two host paths (no guard fired on this data, no call failed)."""
+    model, corpus = _setup(tiny_ink2, tmp_path)
+    _run(runner_bin, _train_args(model, corpus, tmp_path / "cpu.gguf", "-t", "2"), tmp_path)
+    cpu = (tmp_path / "cpu.gguf").read_bytes()
+    cpu_rec = json.loads((tmp_path / "cpu.gguf.train.json").read_text())
+    for t in ("1", "2", "4"):
+        out = tmp_path / f"gpu{t}.gguf"
+        run = _run(runner_bin, _train_args(model, corpus, out, "-t", t, "--train-gpu"), tmp_path,
+                   env={**os.environ, "RUNNER_TRAIN_PROF": "1"})
+        assert out.read_bytes() == cpu, t
+        rec = json.loads(pathlib.Path(str(out) + ".train.json").read_text())
+        assert (rec["loss_first"], rec["loss_last"]) == (cpu_rec["loss_first"], cpu_rec["loss_last"])
+        counts = PROF_DEVICE.findall(run.stderr)
+        assert len(counts) == 4 and all(int(a) > 0 and int(b) > 0 for a, b in counts), run.stderr[-800:]
+        p = rec["products"]
+        k = p["inkling2"]
+        assert p["device"] == "metal" and p["tensors_on_device"] == k["matrices_on_device"] == k["matrices"] > 0, p
+        assert p["tensors_on_cpu"] == k["expert_stacks_on_cpu"] == 8 and k["experts"] == "cpu", p
+        assert p["device_bytes"] > 0 and p["cpu_bytes"] == k["expert_bytes"] > 0, p
+        assert k["device_outputs"] > 0 and k["guard_host_outputs"] == 0 and k["failed_calls"] == 0, k
+        assert f"{k['matrices']} of {k['matrices']} float32 matrices on the device" in run.stderr, run.stderr[-800:]
+        assert "has no effect" not in run.stderr
+
+
+def test_metal_train_gpu_budget_split(runner_bin, metal, tiny_ink2, tmp_path):
+    """A budget that holds part of the matrices places them in file order, skipping the ones that do not fit, the
+    same split every run, and the adapter stays the CPU route's; a budget that holds none places nothing and says
+    so (no device product, never a Metal run), still the CPU route's adapter."""
+    model, corpus = _setup(tiny_ink2, tmp_path)
+    _run(runner_bin, _train_args(model, corpus, tmp_path / "cpu.gguf", "-t", "2"), tmp_path)
+    cpu = (tmp_path / "cpu.gguf").read_bytes()
+    _run(runner_bin, _train_args(model, corpus, tmp_path / "full.gguf", "-t", "2", "--train-gpu"), tmp_path)
+    full = _products(tmp_path / "full.gguf")
+    half = str(full["device_bytes"] // 2)
+    recs = []
+    for i in range(2):
+        out = tmp_path / f"half{i}.gguf"
+        _run(runner_bin, _train_args(model, corpus, out, "-t", "2", "--train-gpu", "--train-gpu-budget", half), tmp_path)
+        assert out.read_bytes() == cpu
+        recs.append(_products(out))
+    p = recs[0]
+    assert p == recs[1]
+    assert 0 < p["tensors_on_device"] < full["tensors_on_device"] and p["device_bytes"] <= int(half), p
+    assert p["tensors_on_cpu"] == 8 + full["tensors_on_device"] - p["tensors_on_device"], p
+    assert p["budget_from"] == "--train-gpu-budget" and p["budget_bytes"] == int(half), p
+    out = tmp_path / "none.gguf"
+    run = _run(runner_bin, _train_args(model, corpus, out, "-t", "2", "--train-gpu", "--train-gpu-budget", "1"), tmp_path)
+    assert out.read_bytes() == cpu
+    p = _products(out)
+    assert p["tensors_on_device"] == 0 and p["device_bytes"] == 0 and p["inkling2"]["device_outputs"] == 0, p
+    assert "device mode was on; no product was recorded on the device" in run.stderr, run.stderr[-800:]
+
+
+@pytest.mark.parametrize("seam", ["RUNNER_TEST_INK2_TRAIN_FAIL=2", "RUNNER_TEST_INK2_TRAIN_FAIL_MVT_NZ=1",
+                                  "RUNNER_TEST_INK2_TRAIN_FAIL_MVT_NZ=3"])
+def test_metal_train_gpu_failure_falls_back(runner_bin, metal, tiny_ink2, tmp_path, seam):
+    """A failed device call (a forward product, or a transposed product whose dx already holds the other terms'
+    sums) is recomputed whole on the host from the caller's untouched input: the adapter is the CPU route's, the
+    matrix leaves the device for the rest of the run and the record counts the failure."""
+    model, corpus = _setup(tiny_ink2, tmp_path)
+    _run(runner_bin, _train_args(model, corpus, tmp_path / "cpu.gguf", "-t", "2"), tmp_path)
+    _run(runner_bin, _train_args(model, corpus, tmp_path / "full.gguf", "-t", "2", "--train-gpu"), tmp_path)
+    full = _products(tmp_path / "full.gguf")
+    name, value = seam.split("=")
+    out = tmp_path / "fail.gguf"
+    _run(runner_bin, _train_args(model, corpus, out, "-t", "2", "--train-gpu"), tmp_path, env={**os.environ, name: value})
+    assert out.read_bytes() == (tmp_path / "cpu.gguf").read_bytes()
+    p = _products(out)
+    assert p["inkling2"]["failed_calls"] == 1, p
+    assert p["tensors_on_device"] == full["tensors_on_device"] - 1 and p["tensors_on_cpu"] == full["tensors_on_cpu"] + 1, p
+
+
+def test_metal_train_gpu_guard_recomputes_on_the_host(runner_bin, metal, tiny_ink2, tmp_path):
+    """Every output flagged (TEST-ONLY): each recomputed by the host's loop, the adapter the CPU route's, and the
+    record says the guard took every one of them."""
+    model, corpus = _setup(tiny_ink2, tmp_path)
+    _run(runner_bin, _train_args(model, corpus, tmp_path / "cpu.gguf", "-t", "2"), tmp_path)
+    out = tmp_path / "flag.gguf"
+    _run(runner_bin, _train_args(model, corpus, out, "-t", "2", "--train-gpu"), tmp_path,
+         env={**os.environ, "RUNNER_TEST_INK2_TRAIN_FLAG_ALL": "1"})
+    assert out.read_bytes() == (tmp_path / "cpu.gguf").read_bytes()
+    k = _products(out)["inkling2"]
+    assert k["guard_host_outputs"] == k["device_outputs"] > 0 and k["failed_calls"] == 0, k
+
+
+def test_metal_train_gpu_resumes_and_serves(runner_bin, metal, tiny_ink2, tmp_path):
+    """A --train-gpu run checkpointed at step 2 and resumed on the device writes the uninterrupted CPU adapter; the
+    adapter serves (scale 0 is the bare base, the adapter moves the scores), and --info adapter promises no device
+    adapter kernels for this architecture."""
+    model, corpus = _setup(tiny_ink2, tmp_path)
+    _run(runner_bin, _train_args(model, corpus, tmp_path / "cpu.gguf", "-t", "2"), tmp_path)
+    _run(runner_bin, _train_args(model, corpus, tmp_path / "r.gguf", "-t", "2", "--train-gpu", "--save-every", "2",
+                                 steps=2), tmp_path)
+    _run(runner_bin, ["-m", model, "--train", corpus, "--train-resume", tmp_path / "r.gguf", "--train-steps", "4",
+                      "--lora-rank", "4", "--lr", "3e-3", "-s", "7", "--gpu", "off", "-t", "2", "--train-gpu",
+                      "--train-out", tmp_path / "resumed.gguf"], tmp_path)
+    assert (tmp_path / "resumed.gguf").read_bytes() == (tmp_path / "cpu.gguf").read_bytes()
+    score = lambda *extra: score_record.body_bytes(_run(
+        runner_bin, ["-m", model, *extra, "--score", "-p", TEXT.strip(), "-t", "2", "--gpu", "off"],
+        tmp_path).stdout.encode())
+    base = score()
+    assert score("--lora", tmp_path / "resumed.gguf", "--lora-scale", "0") == base
+    assert score("--lora", tmp_path / "resumed.gguf") != base
+    info = json.loads(_run(runner_bin, ["-m", model, "--info", "adapter"], tmp_path).stdout)
+    assert info["adapter_serving"]["device_kernels"] is None, info
+
+
+def test_metal_train_gpu_without_a_device_is_an_error(runner_bin, metal, tiny_ink2, tmp_path):
+    """--train-gpu asks for the device by name: with none usable the run stops with the sentence and writes nothing."""
+    model, corpus = _setup(tiny_ink2, tmp_path)
+    out = tmp_path / "x.gguf"
+    p = _run(runner_bin, _train_args(model, corpus, out, "--train-gpu"), tmp_path, expect_ok=False,
+             env={**os.environ, "RUNNER_METAL_INIT_INJECT_FAILURE": "device"})
+    assert p.returncode != 0 and "--train-gpu needs a usable Metal GPU" in p.stderr, p.stderr[-600:]
+    assert not out.exists()

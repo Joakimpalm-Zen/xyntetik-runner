@@ -2080,6 +2080,25 @@ static ink2_status ink2_message_steps_c(const ink2_shape *s, const ink2_weights 
         return INK2_OK;
     }
     int owned = 0;
+    if (wd[0]->dev && T > 1) {
+        // a training device holds the down projection (--train-gpu): every position's input first, then one product
+        // over the window (each row the same serial dot the loop below computes one position at a time)
+        float *ghs = ink2_op_alloc(c, (size_t)T * ((size_t)2 * H + (size_t)r), &owned);
+        if (!ghs) return INK2_BAD_INPUT;
+        float *ds = ghs + (size_t)T * 2 * H;
+        for (int t = 0; t < T; t++) {
+            ink2_unweighted_norm(xs[0] + (size_t)t * H, H, s->eps, ghs + (size_t)t * 2 * H);
+            ink2_unweighted_norm(msgs[0] + (size_t)t * msg_stride, H, s->eps, ghs + (size_t)t * 2 * H + H);
+        }
+        ink2_lin_rows(wd[0], r, 2 * H, T, ghs, ds);
+        for (int t = 0; t < T; t++) {
+            const float *xt = xs[0] + (size_t)t * H, *mt = msgs[0] + (size_t)t * msg_stride;
+            ink2_gate_ctx gc = { wf[0]->data, wg[0]->data, ds + (size_t)t * r, xt, mt, outs[0] + (size_t)t * H, r };
+            ink2_par(H, 2 * r, ink2_gate_range, &gc);
+        }
+        ink2_op_free(ghs, owned);
+        return INK2_OK;
+    }
     float *gh = ink2_op_alloc(c, (size_t)2 * H + (size_t)r, &owned);
     if (!gh) return INK2_BAD_INPUT;
     float *d = gh + 2 * H;
@@ -2700,4 +2719,21 @@ ink2_status ink2_test_attn_core(int fast, int hd, int nk, const float *q, const 
     ink2_status st = ink2_attn_core(&s, &L, fast, 1, &pos, q, k, v, 0, 0, nk, 0, &rl, &sink, lg, rows, out, NULL);
     free(lg);
     return st;
+}
+
+// ---- the host references Inkling's --train-gpu recomputes with (inkling2.h)
+float ink2_ref_dot(const float *row, const float *x, int n_in) {
+    float a = 0.0f;
+    for (int i = 0; i < n_in; i++) a += row[i] * x[i];
+    return a;
+}
+void ink2_ref_rows(const float *W, int n_out, int n_in, int T, const float *x, size_t xs, float *y, size_t ys) {
+    for (int t = 0; t < T; t++) ink2_matvec(W, n_out, n_in, x + (size_t)t * xs, y + (size_t)t * ys);
+}
+float ink2_ref_mvT_one(const float *W, int n_out, int n_in, int i, const float *dyt, float acc) {
+    for (int o = 0; o < n_out; o++) {
+        const float d = dyt[o];
+        if (d != 0.0f) acc = fmaf(W[(size_t)o * n_in + i], d, acc);
+    }
+    return acc;
 }

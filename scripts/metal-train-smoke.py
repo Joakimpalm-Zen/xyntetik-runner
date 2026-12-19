@@ -110,7 +110,7 @@ def write_data(tmp, tokens=IDS):
     return data
 
 
-def verify(args, base_sha, tmp):
+def verify(args, base_sha, tmp, architecture):
     tokens = corpus_tokens(args.runner, args.model) if args.corpus_tokens else IDS
     data = write_data(tmp, tokens)
     ids = tmp / "ids.json"
@@ -123,6 +123,18 @@ def verify(args, base_sha, tmp):
     require(prod.get("device") == "metal" and prod["tensors_on_device"] > 0
             and prod["device_bytes"] > 0 and len(counts) == 4 and all(int(f) > 0 and int(b) > 0 for f, b in counts),
             "missing Metal forward or backward products")
+    details = {}
+    if architecture == "inkling2_loop":
+        ink = prod.get("inkling2", {})
+        require(ink.get("route") == "reference", "missing Inkling 2 placement record")
+        require(ink.get("failed_calls") == 0, "Inkling 2 recovered a failed Metal product")
+        require(0 <= ink["guard_host_outputs"] < ink["device_outputs"], "no retained Metal outputs")
+        require(ink["matrices_on_device"] == prod["tensors_on_device"]
+                and ink["expert_stacks_on_cpu"] + ink["matrices"] - ink["matrices_on_device"]
+                == prod["tensors_on_cpu"], "inconsistent Inkling 2 product counts")
+        require(cpu == metal and cr["adapter"]["sha256"] == mr["adapter"]["sha256"],
+                "Inkling 2 requires byte-identical adapters and equal losses")
+        details["inkling2"] = ink
     require(cr["build"] == mr["build"] and cr["kv_cache"] == mr["kv_cache"],
             "build or KV cache changed between runs")
     cb, c = score(runner, model, ids, tokens, ca)
@@ -141,7 +153,7 @@ def verify(args, base_sha, tmp):
                 tensors_on_device=prod["tensors_on_device"], tensors_on_cpu=prod["tensors_on_cpu"],
                 min_mm_calls=min(int(f) for f, _ in counts), min_mvt_calls=min(int(b) for _, b in counts),
                 loss_cpu=cpu, loss_metal=metal, max_relative_loss_delta=delta,
-                adapter_backend=mb, adapter_effect=gap(m, base), adapter_score_delta=gap(c, m))
+                adapter_backend=mb, adapter_effect=gap(m, base), adapter_score_delta=gap(c, m), **details)
 
 
 def verify_refusal(args, sha, tmp, row):
@@ -200,7 +212,7 @@ def model_digests(model, row):
             if row:
                 require(hashes[-1] == row["files"][i - 1]["sha256"],
                         f"GGUF part {i} sha256 differs from the roster")
-    return hashes
+    return hashes, kv["general.architecture"][1]
 
 
 def main():
@@ -221,13 +233,13 @@ def main():
         row = next((r for r in rows if r["id"] == args.row), None)
         require(row and not row.get("runs_with") and row.get("files"),
                 "expected one standalone base model row")
-    digests = model_digests(args.model, row)
+    digests, architecture = model_digests(args.model, row)
     sha = digests[0]
     with tempfile.TemporaryDirectory() as tmp:
         if args.expect_refusal:
             report = verify_refusal(args, sha, Path(tmp), row)
         else:
-            report = verify(args, sha, Path(tmp))
+            report = verify(args, sha, Path(tmp), architecture)
     if len(digests) > 1:
         report["part_sha256"] = digests
     report["date"] = datetime.datetime.now(datetime.timezone.utc).date().isoformat()

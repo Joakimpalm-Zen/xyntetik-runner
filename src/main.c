@@ -5985,11 +5985,26 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
                 o->lora_rank, rt->m.hyper_conn ? "mixer " : "",
                 (double)(2.0f * o->lora_rank));
     }
-    // Inkling's reference engine has no training device path.
+    // Inkling's reference engine: on Metal, --train-gpu runs its float32 matrices' products on the device in the
+    // CPU route's exact arithmetic (model_inkling2_train_gpu), as any model's --train-gpu: asked for by name, so no
+    // device is an error, and a budget that holds part of the matrices leaves the rest on the CPU. Elsewhere it has
+    // no training device path. Without --train-gpu nothing changes.
     if (rt->m.ink2) {
-        if (o->train_gpu)
-            fprintf(stderr, "train-gpu: %s; --train-gpu has no effect\n", train_inkling_cpu_reason);
+        if (!o->train_gpu) return true;
+#ifdef RUNNER_GPU_METAL
+        rt->m.train_gpu_budget = o->train_gpu_budget;
+        if (!gpu_train_init(&rt->m)) {
+            if (rt->m.train_gpu_err != 2)
+                fprintf(stderr, "error: --train-gpu needs a usable Metal GPU (macOS 15 or later); none is usable "
+                        "here\n");
+            return false;
+        }
+        rt->m.train_dev = true;
+        return model_inkling2_train_gpu(&rt->m);
+#else
+        fprintf(stderr, "train-gpu: %s; --train-gpu has no effect\n", train_inkling_cpu_reason);
         return true;
+#endif
     }
     // R8.19 --train-gpu: the weight products of a step (the forward, the
     // heads, the recompute, the transposed products) on the device. Asked
@@ -7209,7 +7224,17 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
         char gname[128];
         snprintf(gname, sizeof gname, "%s GPU", dev_word);
         gpu_available(gname, (int)sizeof gname);
-        if (device_products)
+        int k_placed = 0, k_mats = 0, k_exp = 0;
+        size_t k_exp_b = 0;
+        long k_out = 0, k_guard = 0, k_fail = 0;
+        if (rt->m.ink2)
+            model_inkling2_train_counts(&rt->m, &k_placed, &k_mats, &k_exp, &k_exp_b, &k_out, &k_guard, &k_fail);
+        if (device_products && rt->m.ink2)
+            fprintf(stderr, "train-gpu: training products ran on %s (%d of %d float32 matrices on the device, the "
+                    "%d expert stacks on the CPU); every device output is the CPU route's bits (%ld guarded "
+                    "outputs recomputed on the host, %ld failed calls recomputed whole)\n",
+                    dev_word, k_placed, k_mats, k_exp, k_guard, k_fail);
+        else if (device_products)
             fprintf(stderr, "train-gpu: training products ran on %s (%d weight tensors on the device); "
                     "the adapter matches a CPU run within tolerance, with possible byte differences\n",
                     dev_word, on_dev);
@@ -7228,12 +7253,20 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
                      "\"tensors_on_cpu\":%d,\"cpu_bytes\":%llu,"
                      "\"deltanet_device_calls\":%ld,\"deltanet_failed_calls\":%ld,"
                      "\"attention_device_calls\":%ld,\"attention_failed_calls\":%ld,"
-                     "\"resident_steps\":%ld,\"resident_adam_steps\":%ld},",
+                     "\"resident_steps\":%ld,\"resident_adam_steps\":%ld",
                (unsigned long long)bud, bud_set ? "--train-gpu-budget"
                    : !strcmp(FIT_GPU_BACKEND, "metal") ? "device working set" : "free memory",
                on_dev, (unsigned long long)dev_b, on_cpu, (unsigned long long)cpu_b,
                dn_dev, dn_failed, ab_dev, ab_failed, rt->m.train_res_steps,
                rt->m.train_res_adam_steps);
+        // Inkling 2 Mini: the mix (its matrices on the device within the budget, its experts on the CPU by design)
+        // and the exactness's two host paths
+        if (rt->m.ink2)
+            sb_fmt(&rec, ",\"inkling2\":{\"route\":\"reference\",\"matrices_on_device\":%d,\"matrices\":%d,"
+                         "\"experts\":\"cpu\",\"expert_stacks_on_cpu\":%d,\"expert_bytes\":%llu,"
+                         "\"device_outputs\":%ld,\"guard_host_outputs\":%ld,\"failed_calls\":%ld}",
+                   k_placed, k_mats, k_exp, (unsigned long long)k_exp_b, k_out, k_guard, k_fail);
+        sb_lit(&rec, "},");
     } else if (rt->m.ink2 && o->train_gpu) {
         const char *reason = train_inkling_cpu_reason;
         sb_lit(&rec, "\"products\":{\"device\":\"cpu\",\"reason\":\"");

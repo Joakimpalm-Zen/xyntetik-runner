@@ -254,7 +254,22 @@ On Apple silicon with macOS 15 or later, use `runner train DATA -m MODEL
 recomputation and transposed weight products of supported tensors. The
 attention backward pass, Gated DeltaNet recurrence and AdamW optimizer
 stay on CPU. The model's training restrictions still apply. In particular,
-OLMo 2 and 3 need CPU training and Inkling 2 Mini keeps its CPU route.
+OLMo 2 and 3 need CPU training.
+
+Inkling 2 Mini uses a mix of Metal and CPU. Metal runs dense float32
+projections, gates and the output head in the reference implementation's
+order, with separate multiply and add in the forward pass and an ascending
+`fmaf` chain for transposed products. The CPU runs the experts. It also
+recomputes outputs at risk of differing from the reference, including
+subnormal results and NaNs. A failed call moves the whole matrix to the CPU
+for the rest of the run. The budget places matrices in file order and
+skips those that do not fit.
+
+Under `products.inkling2`, `device_outputs` counts all outputs computed
+on Metal and `guard_host_outputs` counts the subset recomputed on CPU.
+The verification script requires matching losses and byte-identical
+adapters. It rejects a run with any `failed_calls` or with all device
+outputs recomputed on CPU.
 
 Metal reads the mapped weights directly when possible. The weight budget
 defaults to the device's recommended working set. Use `--gpu-budget BYTES`
@@ -445,10 +460,9 @@ ran as a resident step; a run whose planes stop fitting partway takes the
 per-piece path for the rest, and the count says how many steps did not.
 `resident_adam_steps` counts the steps whose optimizer ran on the device.
 
-Inkling 2 Mini trains on its serial float32 CPU reference route. If you ask for
-`--train-gpu`, Runner says once that the flag has no effect, continues on the
-CPU, and writes `products.device: "cpu"` with a `products.reason` in the receipt.
-The receipt uses the CPU's determinism classification. A run that entered
+On CUDA and CPU builds, Inkling 2 Mini ignores `--train-gpu`, reports
+why in `products.reason` and uses the CPU determinism classification.
+A run that entered
 CUDA training mode retains its CUDA receipt and replay restriction even when
 all device counts are zero. The receipt gives the actual counts and reason.
 

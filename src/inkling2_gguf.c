@@ -17,6 +17,7 @@ typedef struct {
     char name[160];      // the reference name
     ink2_tensor t;       // served; data owned here, decoded on first lookup and kept
     float *data;
+    int64_t fix;         // the file tensor it was decoded from (its index), for ink2g_each_matrix's order; -1 none
 } slot_t;
 
 typedef struct {
@@ -630,6 +631,7 @@ const ink2_tensor *ink2g_get(void *ctx, const char *name) {
     for (int i = 0; i < nd; i++) n *= d[i];
     float *data = malloc(sizeof(float) * (size_t)n);
     if (!data) return NULL;
+    int64_t fix = -1;
     if (op == OP_MSGQ) {
         const int64_t per = 4 * (int64_t)s->hidden;
         for (int b = s->loop_start; b < s->loop_end; b++) {
@@ -639,6 +641,7 @@ const ink2_tensor *ink2g_get(void *ctx, const char *name) {
     } else {
         gguf_tensor *t = gguf_find_tensor(g->fp, gn);
         if (!t) { free(data); return NULL; }
+        fix = (int64_t)(t - g->fp->tensors);
         if (op == OP_RENAME || op == OP_UNPAD) {
             if (decode_float(t, 0, n, data)) { free(data); return NULL; }   // unpad: the first vocab_used rows
         } else {
@@ -659,6 +662,7 @@ const ink2_tensor *ink2g_get(void *ctx, const char *name) {
     slot_t *sl = slot_new(g, name);
     if (!sl) { free(data); return NULL; }
     sl->data = data;
+    sl->fix = fix;
     sl->t.data = data;
     sl->t.n_dims = nd;
     for (int i = 0; i < 4; i++) sl->t.ne[i] = i < nd ? d[nd - 1 - i] : 1;
@@ -820,6 +824,25 @@ int ink2g_each_view(ink2g *g, int (*fn)(void *c, const ink2_tensor *t), void *c)
         if (fn(c, t)) return -1;
     }
     return 0;
+}
+
+int ink2g_each_matrix(ink2g *g, int (*fn)(void *c, const ink2_tensor *t), void *c) {
+    if (g->fast) return -1;
+    int n = 0;
+    const slot_t **v = malloc(sizeof *v * (size_t)(g->n_slots ? g->n_slots : 1));
+    if (!v) return -1;
+    for (int i = 0; i < g->n_slots; i++) {
+        const slot_t *sl = g->slots[i];
+        // the embedding is read as rows, never through a product: not offered (and so never charged twice for a head
+        // that shares its file tensor)
+        if (sl->t.data && is_matrix(sl->name) && strcmp(sl->name, "model.embed_tokens.weight")) v[n++] = sl;
+    }
+    for (int i = 1; i < n; i++)   // stable, by file position
+        for (int j = i; j > 0 && v[j - 1]->fix > v[j]->fix; j--) { const slot_t *x = v[j]; v[j] = v[j - 1]; v[j - 1] = x; }
+    int rc = 0;
+    for (int i = 0; i < n && !rc; i++) rc = fn(c, &v[i]->t) ? -1 : 0;
+    free(v);
+    return rc;
 }
 
 int ink2g_set_dev(ink2g *g, const ink2_tensor *t, void *dev, int dev_i) {

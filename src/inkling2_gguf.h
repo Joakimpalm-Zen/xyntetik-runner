@@ -69,6 +69,9 @@ size_t ink2g_matrix_bytes(const ink2g *g);
 // stacks are served first if not yet; then (D1b) each layer's router, in layer order, as its decoded float32 rows
 // (t.data, no q: the floats the host router reads). 0, -1 (a stack or router missing, or fn's nonzero).
 int ink2g_each_view(ink2g *g, int (*fn)(void *c, const ink2_tensor *t), void *c);
+// On the reference route, every decoded float32 matrix a product reads (the projections, the gates, the head; not the
+// embedding, read as rows), each once, to fn, in the file's tensor order. 0, -1 (the fast route, or fn's nonzero).
+int ink2g_each_matrix(ink2g *g, int (*fn)(void *c, const ink2_tensor *t), void *c);
 // R4.48.9: mark view t (one ink2g_get served) as held on the device (ink2_tensor.dev, dev_i); dev NULL unmarks. 0, -1.
 int ink2g_set_dev(ink2g *g, const ink2_tensor *t, void *dev, int dev_i);
 #endif

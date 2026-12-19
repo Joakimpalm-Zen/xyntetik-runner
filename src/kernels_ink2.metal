@@ -670,3 +670,71 @@ kernel void k_tmm_neon_q6_K(device const uchar *wb [[buffer(0)]], device const f
     }
     y[(ulong)t * a.n_out + j] = tmm_hsum(acc);
 }
+
+// ---- Inkling 2 Mini's LoRA training on Metal (--train-gpu): the reference route's two weight products, each exactly
+// the host loop's arithmetic per output, plus a guard. The host loops (src/inkling2.c ink2_matvec, src/inkling2_bwd.c
+// b_mvT_range) are serial: y = sum_i w[i] x[i], each product rounded then added (contraction off), ascending i, from
+// 0; and dx = fmaf(w[o], dy[o], dx) for ascending o, from the caller's dx, skipping a dy that is zero. One thread per
+// output runs the same chain, so the order needs no reduction at all. What the device cannot promise is the range:
+// it flushes float32 subnormals (measured with this library's Safe and precise options and the pragma), and its NaN
+// bits are its own. The guard sets an output's flag, from the values' bits (a flushed value cannot hide one), where
+// the chain could leave the range both sides compute alike: an operand subnormal or below 2^-102, a product of
+// nonzero operands below 2^-100, a running sum below 2^-102 (or, under fma, cancelled to zero), a NaN result. Below
+// none of those, every add has operands that are zero or at least 2^-102, so its exact result is zero or at least
+// 2^-125, a normal float, and fma likewise: the device's bits are the host's. A flagged output is the host's to
+// compute (src/inkling2_model.c recomputes it with the CPU's loop from the caller's untouched input).
+struct ink2_tr_dims { uint n_out, n_in, T, x_stride, y_stride; };
+
+static inline bool ink2_tr_tiny(float v) {
+    const uint b = as_type<uint>(v) & 0x7fffffffu;
+    return b != 0u && b < (25u << 23);          // nonzero and below 2^-102 (subnormals included)
+}
+static inline bool ink2_tr_nz(float v) { return (as_type<uint>(v) & 0x7fffffffu) != 0u; }
+static inline bool ink2_tr_small_product(float p) { return (as_type<uint>(p) & 0x7fffffffu) < (27u << 23); }   // < 2^-100
+static inline bool ink2_tr_nan(float v) { return (as_type<uint>(v) & 0x7fffffffu) > 0x7f800000u; }
+
+// y[t][o] = W[o] . x[t] (W from the buffer's offset: the call's first row), one thread per (o, t)
+kernel void k_ink2_tr_rows(device const float *W [[buffer(0)]], device const float *x [[buffer(1)]],
+                           device float *y [[buffer(2)]], device uchar *flag [[buffer(3)]],
+                           constant ink2_tr_dims &d [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
+    const uint o = g.x, t = g.y;
+    if (o >= d.n_out || t >= d.T) return;
+    device const float *row = W + (ulong)o * d.n_in;
+    device const float *xt = x + (ulong)t * d.x_stride;
+    float a = 0.0f;
+    bool f = false;
+    for (uint i = 0; i < d.n_in; i++) {
+        const float w = row[i], v = xt[i];
+        const float p = w * v;
+        f = f || ink2_tr_tiny(w) || ink2_tr_tiny(v) || (ink2_tr_nz(w) && ink2_tr_nz(v) && ink2_tr_small_product(p));
+        a += p;
+        f = f || ink2_tr_tiny(a);
+    }
+    y[(ulong)t * d.y_stride + o] = a;
+    flag[(ulong)t * d.n_out + o] = (f || ink2_tr_nan(a)) ? 1 : 0;
+}
+
+// dx_out[t][i] = dx_in[t][i] + sum_o W[o][i] dy[t][o] by fma in ascending o, skipping dy == 0; one thread per (i, t).
+// dx_in is the caller's (untouched: a failed or flagged output is recomputed from it)
+kernel void k_ink2_tr_mvT(device const float *W [[buffer(0)]], device const float *dy [[buffer(1)]],
+                          device const float *dx_in [[buffer(2)]], device float *dx_out [[buffer(3)]],
+                          device uchar *flag [[buffer(4)]], constant ink2_tr_dims &d [[buffer(5)]],
+                          uint2 g [[thread_position_in_grid]]) {
+    const uint i = g.x, t = g.y;
+    if (i >= d.n_in || t >= d.T) return;
+    device const float *dyt = dy + (ulong)t * d.y_stride;
+    float acc = dx_in[(ulong)t * d.n_in + i];
+    bool f = ink2_tr_tiny(acc);
+    for (uint o = 0; o < d.n_out; o++) {
+        const float v = dyt[o];
+        if (!ink2_tr_nz(v)) continue;                // the host skips dy == 0 (a subnormal dy is not zero there)
+        const float w = W[(ulong)o * d.n_in + i];
+        const float p = w * v;
+        const float prev = acc;
+        acc = fma(w, v, acc);
+        f = f || ink2_tr_tiny(w) || ink2_tr_tiny(v) || (ink2_tr_nz(w) && ink2_tr_small_product(p)) ||
+            ink2_tr_tiny(acc) || (!ink2_tr_nz(acc) && ink2_tr_nz(w) && ink2_tr_nz(prev));
+    }
+    dx_out[(ulong)t * d.n_in + i] = acc;
+    flag[(ulong)t * d.n_in + i] = (f || ink2_tr_nan(acc)) ? 1 : 0;
+}

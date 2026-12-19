@@ -18786,7 +18786,18 @@ static bool lora_backward(model_t *m, const int32_t *toks, int T,
             fprintf(stderr, "error: teacher distillation (KD) does not cover inkling2_loop yet\n");
             return false;
         }
-        return model_inkling2_lora_backward(m, toks, T, pos_w, loss_out);
+        // RUNNER_TRAIN_PROF under --train-gpu: the step and its device share, in the format every device step prints
+        const bool prof = m->train_gpu && getenv("RUNNER_TRAIN_PROF") != NULL;
+        const double pt0 = prof ? plat_now() : 0;
+        const bool ok = model_inkling2_lora_backward(m, toks, T, pos_w, loss_out);
+        if (ok && prof) {
+            double dmm, dmvt, kmm, kmvt;
+            long nmm, nmvt;
+            gpu_train_prof(m, &dmm, &nmm, &dmvt, &nmvt, &kmm, &kmvt);
+            fprintf(stderr, "train-prof: inkling2 step %.2fs device: mm %.2fs/%ld (kernel %.2f) mvt %.2fs/%ld "
+                    "(kernel %.2f)\n", plat_now() - pt0, dmm, nmm, kmm, dmvt, nmvt, kmvt);
+        }
+        return ok;
     }
     return lora_backward_run(m, toks, T, pos_w, tch, loss_out);
 }
