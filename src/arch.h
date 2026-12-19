@@ -108,9 +108,8 @@ static inline const arch_desc *arch_rows(size_t *n) {
                                "layers and their state) is not checked yet" },
         { .name = "lfm2moe", .id = ARCH_LFM2MOE, .family = ARCH_LFM2, .rope_neox = true,
           .rec = ARCH_REC_SHORTCONV, .hybrid_typed = true,
-          .cpu_only = "lfm2 is validated on the CPU only; its GPU path (the "
-                      "short-convolution layers and their state) is not "
-                      "checked yet" },
+          .cpu_only_nonmetal = "lfm2moe is validated on the CPU and, when --gpu asks for it, the Apple GPU only; "
+                               "its CUDA path (the short-convolution layers and their state) is not checked yet" },
         { .name = "spark2_5", .id = ARCH_SPARK2_5, .rope_neox = true },
         { .name = "k2-horizon", .id = ARCH_K2_HORIZON, .rope_neox = true },
         { .name = "flint", .id = ARCH_FLINT, .rope_neox = true,

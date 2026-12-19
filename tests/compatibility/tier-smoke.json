@@ -2205,6 +2205,12 @@
             "commit": "64cdc0dc6bab6a100ae955b7c04107d3aa302259"
           }
         }
+      },
+      "backend_args": {
+        "metal": [
+          "--gpu",
+          "99"
+        ]
       }
     },
     "lfm2.5-1.2b-instruct-q4_k_m": {
@@ -2417,6 +2423,12 @@
             "commit": "9bb83e7e80b48d3686f2ad3e7f4c864e230e1d85"
           }
         }
+      },
+      "backend_args": {
+        "metal": [
+          "--gpu",
+          "99"
+        ]
       }
     },
     "lfm2.5-350m-q4_k_m": {
@@ -3370,6 +3382,12 @@
             "commit": "bd7c060c4ccf75fa34c7142ed916f37fc9aff131"
           }
         }
+      },
+      "backend_args": {
+        "metal": [
+          "--gpu",
+          "99"
+        ]
       }
     },
     "lfm2.5-24b-a2b-q4_k_m": {
@@ -3402,6 +3420,12 @@
             "provenance": "unknown"
           }
         }
+      },
+      "backend_args": {
+        "metal": [
+          "--gpu",
+          "99"
+        ]
       }
     },
     "qwen3.6-35b-a3b-q4_k_m": {

@@ -39,6 +39,15 @@ def test_apertus_updates_and_reloads_an_adapter(runner_bin, tmp_path):
     assert report["tensors_on_device"] > 0 and report["tensors_on_cpu"] == 0
     assert report["adapter_effect"] > 0
     assert not list(tmp_path.glob("*.train.json"))
+    # Explicit reloads must cover every layer. A working adapter on a
+    # CPU suffix would not prove the same device path.
+    reload_cmd = [sys.executable, SCRIPT, "--model", model, "--runner", runner_bin,
+                  "--reload-gpu-layers"]
+    explicit = json.loads(subprocess.check_output([*reload_cmd, "99"], timeout=180, cwd=tmp_path))
+    assert explicit["reload_gpu_layers"] == 99 and explicit["adapter_backend"] == "metal"
+    assert explicit["adapter_sha256"] == report["adapter_sha256"]
+    partial = subprocess.run([*reload_cmd, "1"], capture_output=True, timeout=180, cwd=tmp_path)
+    assert partial.returncode and b"full Metal reload" in partial.stderr and not partial.stdout
     # Reserved token IDs vary across families. The alternative data
     # recipe takes ordinary text tokens after the tokenizer's prefix.
     corpus = ROOT / "tests" / "fixtures" / "gold-corpus-2k.txt"

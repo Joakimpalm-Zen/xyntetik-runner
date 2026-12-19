@@ -3,6 +3,10 @@
 # then reviewed by group. Environment gaps (a tool, package, build or fixture the release host lacks) are not listed:
 # the gate fails on them until the host provides them.
 
+pytest | linux:cuda, win32:cuda | tests/test_lfm2.py::test_an_explicit_gpu_count_takes_the_apple_gpu[[]False-None] | no Metal device in this build or host | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_lfm2.py::test_an_explicit_gpu_count_takes_the_apple_gpu[[]False-q8_0] | no Metal device in this build or host | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_lfm2.py::test_an_explicit_gpu_count_takes_the_apple_gpu[[]True-None] | no Metal device in this build or host | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_lfm2.py::test_an_explicit_gpu_count_takes_the_apple_gpu[[]True-q8_0] | no Metal device in this build or host | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | python/tests/test_client.py::StartupLeaseTests::test_start_time_identity_is_not_rendered_for_the_caller | this identity does not come from ps on this platform | platform: macOS reads process start times from ps; Linux uses /proc/self/stat and Windows uses Win32
 pytest | win32:cuda | python/tests/test_client.py::StartupLeaseTests::test_zombie_owner_does_not_keep_the_lease | POSIX zombie-state regression | platform: POSIX zombie processes; Windows has none
 pytest | linux:cuda, win32:cuda | tests/test_inkling2_lora_metal.py::test_the_pairs_are_owned_and_freed[[]None] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA

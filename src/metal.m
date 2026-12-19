@@ -196,8 +196,7 @@ typedef struct { int n, conv_dim, histn, K, d_in_proj, inner, ng, nh, hd, ds;
 typedef struct { int n, E, histn, K, stride; } lf_args;
 
 // A recurrent model whose mixer layers Metal runs (R4.10): the qwen35 Gated
-// DeltaNet, the Mamba-2 hybrids, and LFM2's short convolution (R3.42; lfm2moe
-// keeps the CPU, refused by arch.h before this is asked).
+// DeltaNet, the Mamba-2 hybrids, and LFM2's short convolution (dense and MoE).
 static bool metal_recurrent(const model_t *m) {
     return m->qwen35 || m->granite_hybrid || m->nemotron_h || m->lfm2;
 }

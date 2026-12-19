@@ -4591,6 +4591,24 @@ ifeq ($(BUILD_OS),Darwin)
 	  echo "$$f: $$(tail -1 test-metal-lfm2.out)"; \
 	  ./$(TEST_SPEC_ID) $$f | tail -1 | grep -q 'ok (gpu' || { ./$(TEST_SPEC_ID) $$f; exit 1; }; \
 	done
+	@# Explicit placement also serves dense Q8_0 and the sigmoid-routed MoE.
+	@set -e; for arch in dense moe; do \
+	  opt=""; if test "$$arch" = moe; then opt=--moe; fi; \
+	  for k in 2 3 8; do \
+	    base=test-lfm2-$$arch-k$$k; \
+	    $(PYTHON) scripts/make-test-lfm2.py $$base-f32.gguf --wide --l-cache $$k $$opt > /dev/null; \
+	    types=f32; if test $$k = 3; then types="f32 q8_0 q4_k"; fi; \
+	    for type in $$types; do \
+	      f=$$base-$$type.gguf; \
+	      if test $$type != f32; then ./$(RUNNER_EXE) -m $$base-f32.gguf --quantize $$f --quant $$type > /dev/null 2>&1; fi; \
+	      for batch in 32 1; do \
+	        GPU_ID_LIMIT=1e-5 ./$(TEST_GPU_ID) $$f 99 $$batch > test-metal-lfm2.out 2>&1 && \
+	          grep -q '^gpu-identity: ok' test-metal-lfm2.out || { cat test-metal-lfm2.out; exit 1; }; \
+	        echo "$$f batch $$batch: $$(tail -1 test-metal-lfm2.out)"; \
+	      done; \
+	    done; \
+	  done; \
+	done
 else
 	@echo "test-metal-lfm2: skipped (not a Metal build)"
 endif

@@ -70,8 +70,8 @@ def train(runner, model, base_sha, data, arm):
     return [s["loss"] for s in steps], adapter, rec, COUNTS.findall(err)
 
 
-def score(runner, model, ids, tokens, adapter, *, zero=False):
-    cmd = [runner, "-m", model, "--gpu", "auto", "--score", "5",
+def score(runner, model, ids, tokens, adapter, *, zero=False, layers=None):
+    cmd = [runner, "-m", model, "--gpu", str(layers) if layers else "auto", "--score", "5",
            "--score-ids", ids, "-c", "512", "-b", "64"]
     cmd.extend(["--lora", adapter])
     if zero:
@@ -82,7 +82,15 @@ def score(runner, model, ids, tokens, adapter, *, zero=False):
     require(doc["tokens"] == tokens and len(lp) == len(tokens) - 1
             and all(math.isfinite(x) and x <= 0 for x in lp), "invalid score output")
     backend = doc["score_route"]["backend"]
-    if backend != "metal":
+    if layers:
+        prefix = "score: route "
+        routes = [json.loads(line[len(prefix):]) for line in err.splitlines() if line.startswith(prefix)]
+        require(len(routes) == 1, "expected one detailed reload route")
+        route = routes[0]
+        require(backend == route["backend"] == "metal" and not route["fallback"]
+                and route["gpu_layers"] == route["layers"] > 0 and not route["experts_on_host"],
+                "explicit layer count requires a full Metal reload")
+    elif backend != "metal":
         require(backend == "cpu" and "adapter is not on the metal backend" in err,
                 "unexpected fallback during scoring")
     return backend, lp, doc["score_route"].get("backend_detail") or ""
@@ -144,8 +152,11 @@ def verify(args, base_sha, tmp, architecture):
         details["inkling2"] = ink
     require(cr["build"] == mr["build"] and cr["kv_cache"] == mr["kv_cache"],
             "build or KV cache changed between runs")
-    cb, c, cpu_route = score(runner, model, ids, tokens, ca)
-    mb, m, metal_route = score(runner, model, ids, tokens, ma)
+    layers = args.reload_gpu_layers
+    if layers:
+        details["reload_gpu_layers"] = layers
+    cb, c, cpu_route = score(runner, model, ids, tokens, ca, layers=layers)
+    mb, m, metal_route = score(runner, model, ids, tokens, ma, layers=layers)
     if architecture == "inkling2_loop":
         # A Metal backbone alone cannot identify where the low-rank updates ran.
         # Inspect both live reloads. Scale zero deliberately skips these products.
@@ -159,7 +170,7 @@ def verify(args, base_sha, tmp, architecture):
         details.update(adapter_device_calls=calls[0], adapter_host_calls=0)
     # Keep the adapter's load path, device and cache geometry in the control.
     # Plain deepseek2 inference uses absorbed MLA and changes scores even at zero delta.
-    bb, base, _ = score(runner, model, ids, tokens, ma, zero=True)
+    bb, base, _ = score(runner, model, ids, tokens, ma, zero=True, layers=layers)
     require(mb == cb == bb and gap(c, base) > 0 and gap(m, base) > 0,
             "adapter reload changed backend or had no effect")
     delta = max(abs(a - b) / max(abs(a), 1e-6) for a, b in zip(cpu, metal))
@@ -238,12 +249,17 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--row", help="check the file against docs/model-tiers.json")
     parser.add_argument("--runner", type=Path, default=ROOT / ("runner.exe" if os.name == "nt" else "runner"))
+    parser.add_argument("--reload-gpu-layers", type=int, metavar="N",
+                        help="request --gpu N for all adapter scores and require a full Metal reload")
     recipe = parser.add_mutually_exclusive_group()
     recipe.add_argument("--corpus-tokens", action="store_true",
                         help="train on the first eight text tokens from gold-corpus-2k")
     recipe.add_argument("--expect-refusal", action="store_true",
                         help="verify that CPU and Metal requests both refuse this architecture")
     args = parser.parse_args()
+    if args.reload_gpu_layers is not None:
+        require(args.reload_gpu_layers > 0 and not args.expect_refusal,
+                "--reload-gpu-layers requires a positive count and a training run")
     args.runner = args.runner.resolve()
     row = None
     if args.row:

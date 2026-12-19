@@ -48,6 +48,10 @@ expanded attention cache. Plain inference uses a different layout.
 
 - `weight_placement` describes the recorded weight products. The host
   handles the optimizer. A mixed run leaves some weights on CPU.
+- When a report includes `reload_gpu_layers`, pass that number to
+  `--reload-gpu-layers`. All three scores (both adapters and the
+  zero-scale control) must run with every layer and expert on Metal.
+  This option only changes adapter reloads.
 - `adapter_backend` shows where the reloaded adapters ran. A model can
   train with Metal and serve an adapter on CPU. For Inkling 2 the
   scorer reports where it applies the low-rank updates separately.

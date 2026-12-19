@@ -35,3 +35,6 @@
   Metal, including the Mamba-2 input and output projections.
   Both architectures also train adapters on CPU and Metal. The backward
   pass recomputes the recurrent state from checkpoints within each window.
+  LFM2 and LFM2 MoE can run on Metal when `--gpu N` requests all
+  layers. Automatic selection keeps its previous defaults. The fit
+  report explains when a partial layer count requires CPU execution.

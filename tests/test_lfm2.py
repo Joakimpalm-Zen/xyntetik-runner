@@ -5,8 +5,8 @@ The arithmetic is checked against transformers' float32 reference on the
 publisher's files (docs/compat-reports/lfm2.5-reference-2026-10-30/README.md);
 these fixtures pin the binding: the dense and MoE files load and decode
 deterministically, the convolution takes part and its kernel length is read,
-a convolution bias and an all-attention file are refused, the GPU is not
-used for it yet, and LoRA and the backward refuse it by name. The state
+a convolution bias and an all-attention file are refused, and Metal
+placement follows the requested layer count. The state
 gates (a restored, rewound or prefix-forked ring decoding bit for bit as a
 cold one) run in tests/test_recurrent_rewind.c on the same fixtures.
 """
@@ -103,10 +103,10 @@ def test_the_apple_gpu_takes_it_where_the_layer_weights_are_q4_k(runner_bin, tmp
                             "--temp", "0"], cwd=ROOT, capture_output=True, timeout=60,
                            env=dict(os.environ, **env))
         assert p.returncode == 0, p.stderr.decode(errors="replace")
-        why = b"lfm2 takes the Apple GPU only where its layer weights are mostly Q4_K, measured"
+        why = b"lfm2 selects Metal automatically for predominantly Q4_K layer weights"
         assert (why in p.stderr) == said, (model, p.stderr.decode(errors="replace")[-600:])
         assert _route(p).get("backend") == backend, (model, _route(p))
-    assert b"this file's are F32" in _run(runner_bin, f32).stderr
+    assert b"This file uses F32" in _run(runner_bin, f32).stderr
 
 
 def test_lora_and_training_are_refused_by_name(runner_bin, tmp_path):
@@ -118,3 +118,75 @@ def test_lora_and_training_are_refused_by_name(runner_bin, tmp_path):
     assert info["training"]["supported"] is False
     assert info["training"]["reason"] == "recurrent architecture (short convolution)"
     assert "short-convolution hybrid" in json.dumps(info)
+
+
+LONG = "the quick brown fox jumps over the lazy dog and then the dog sleeps under the old oak tree"
+
+
+def _score(runner_bin, model, out, gpu, chunked):
+    import os
+    p = subprocess.run([runner_bin, "-m", str(model), "--gpu", gpu, "-t", "2", "-c", "256", "--score", "-p", LONG,
+                        "--score-out", str(out)], cwd=ROOT, capture_output=True, timeout=120,
+                       env=dict(os.environ, RUNNER_SCORE_CHUNKED="1" if chunked else "0",
+                                # the chunked route's identity form: the tiled prefill GEMM reassociates by design
+                                # and answers to its own tolerance gates (test_tc_tol.c)
+                                **({"RUNNER_METAL_MM": "0"} if chunked else {})))
+    err = p.stderr.decode(errors="replace")
+    assert p.returncode == 0, err[-800:]
+    rec = next((json.loads(l[len("score: route "):]) for l in err.splitlines() if l.startswith("score: route ")), None)
+    return json.loads(pathlib.Path(out).read_text())["logprobs"], rec, err
+
+
+@pytest.mark.parametrize("quant", [None, "q8_0"])
+@pytest.mark.parametrize("moe", [False, True])
+def test_an_explicit_gpu_count_takes_the_apple_gpu(runner_bin, tmp_path, moe, quant):
+    """The measured rule (R3.42) decides only the automatic choice: lfm2 off Q4_K and lfm2moe (unmeasured) stay on the
+    CPU under it, with the reason in the load and in --info fit; --gpu N asks for the Apple GPU by name and gets it for
+    any type its kernels serve, the fit predicting no CPU fallback, the scores the CPU's within 1e-4 on both scoring
+    routes (the device's identity at 1e-5 of the range: make test-gates-core-run's lfm2 lines)."""
+    if _backend(runner_bin) != "metal":
+        pytest.skip("no Metal device in this build or host")
+    m = _make(tmp_path, "m", "--wide", *(("--moe",) if moe else ()))
+    if quant:
+        q = tmp_path / f"m-{quant}.gguf"
+        subprocess.run([runner_bin, "-m", str(m), "--quantize", str(q), "--quant", quant], cwd=ROOT, check=True,
+                       capture_output=True, timeout=120)
+        m = q
+    why = b"lfm2moe defaults to CPU" if moe else \
+        b"lfm2 selects Metal automatically for predominantly Q4_K layer weights"
+    import os
+    auto = subprocess.run([runner_bin, "-m", str(m), "-p", "hello world", "-n", "2", "--temp", "0", "-c", "256"],
+                          cwd=ROOT, capture_output=True, timeout=60, env=dict(os.environ, RUNNER_DEBUG_ROUTE="1"))
+    asked = subprocess.run([runner_bin, "-m", str(m), "-p", "hello world", "-n", "2", "--temp", "0", "-c", "256",
+                            "--gpu", "99"], cwd=ROOT, capture_output=True, timeout=60,
+                           env=dict(os.environ, RUNNER_DEBUG_ROUTE="1"))
+    assert auto.returncode == 0 and asked.returncode == 0, asked.stderr.decode(errors="replace")[-600:]
+    assert why in auto.stderr and _route(auto).get("backend") == "cpu", auto.stderr.decode(errors="replace")[-600:]
+    assert why not in asked.stderr and _route(asked).get("backend") == "metal", asked.stderr.decode(errors="replace")[-600:]
+    fit_auto = subprocess.run([runner_bin, "--info", "fit", "-m", str(m), "-c", "256"], cwd=ROOT, capture_output=True,
+                              text=True, timeout=60)
+    fit_asked = subprocess.run([runner_bin, "--info", "fit", "-m", str(m), "-c", "256", "--gpu", "99"], cwd=ROOT,
+                               capture_output=True, text=True, timeout=60)
+    opt_in = f"--gpu {_route(asked)['split'].split('/')[1]}"
+    assert opt_in in fit_auto.stdout and opt_in.encode() in auto.stderr
+    assert "runs on the CPU" in fit_auto.stdout and why.decode() in fit_auto.stdout, fit_auto.stdout
+    assert "runs on the CPU" not in fit_asked.stdout, fit_asked.stdout
+    from _metal_score import check_prefill
+    check_prefill(runner_bin, m, LONG)
+    for chunked in (False, True):
+        cpu, _, _ = _score(runner_bin, m, tmp_path / "c.json", "off", chunked)
+        dev, rec, err = _score(runner_bin, m, tmp_path / "d.json", "99", chunked)
+        assert rec and rec["backend"] == "metal" and rec["gpu_layers"] == rec["layers"], err[-800:]
+        assert len(cpu) == len(dev) > 1
+        if chunked:
+            assert rec["paths"]["keep"]["rows_max"] > 1
+        else:
+            assert set(rec["paths"]) == {"solo"} and rec["paths"]["solo"]["rows_max"] == 1
+        assert max(abs(a - b) for a, b in zip(cpu, dev)) < 1e-4, (chunked, max(abs(a - b) for a, b in zip(cpu, dev)))
+    # The short convolution cannot split its state across a device prefix
+    # and a CPU suffix. Fit must disclose that the explicit cap is too low.
+    partial = subprocess.run([runner_bin, "--info", "fit", "-m", m, "--gpu", "1", "-c", "256"],
+                             cwd=ROOT, capture_output=True, text=True, timeout=60, check=True)
+    _, route, err = _score(runner_bin, m, tmp_path / "partial.json", "1", False)
+    assert route["backend"] == "cpu" and "partial split" in err
+    assert "runs on the CPU" in partial.stdout and "partial split" in partial.stdout

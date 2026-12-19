@@ -1382,9 +1382,21 @@ const char *model_gpu_cpu_only_why(const char *arch, int norm_groups) {
 // K-quant dequant holds it far below. Every other type is unmeasured and
 // stays on the CPU, as before. The tensors named blk.* are the layer weights;
 // the tied head and the embedding are not counted.
-const char *model_gpu_weights_why(const char *arch, const gguf_file *g, char *why, size_t cap) {
+// An explicit request for all layers bypasses the automatic performance rule for dense and MoE models.
+const char *model_gpu_weights_why(const char *arch, const gguf_file *g, char *why, size_t cap, int requested, int layers) {
 #if defined(RUNNER_GPU_METAL)
-    if (!arch || !g || strcmp(arch, "lfm2")) return NULL;
+    if (!arch || !g || (strcmp(arch, "lfm2") && strcmp(arch, "lfm2moe"))) return NULL;
+    if (requested > 0) {
+        if (requested >= layers) return NULL;
+        // A device prefix and CPU suffix would both update the convolution ring.
+        snprintf(why, cap, "%s cannot use a partial split on Metal. Request all %d layers with --gpu %d",
+                 arch, layers, layers);
+        return why;
+    }
+    if (!strcmp(arch, "lfm2moe")) {
+        snprintf(why, cap, "lfm2moe defaults to CPU. Use --gpu %d to run all layers on Metal", layers);
+        return why;
+    }
     uint64_t bytes[64] = {0};
     for (uint64_t i = 0; i < g->n_tensors; i++) {
         const gguf_tensor *t = &g->tensors[i];
@@ -1395,11 +1407,12 @@ const char *model_gpu_weights_why(const char *arch, const gguf_file *g, char *wh
     for (int k = 0; k < 64; k++)
         if (bytes[k] && (best < 0 || bytes[k] > bytes[best])) best = k;
     if (best == T_Q4_K) return NULL;
-    snprintf(why, cap, "lfm2 takes the Apple GPU only where its layer weights are mostly Q4_K, "
-             "measured; this file's are %s", best >= 0 ? ggml_type_name(best) : "none");
+    snprintf(why, cap, "lfm2 selects Metal automatically for predominantly Q4_K layer weights. "
+             "This file uses %s. Use --gpu %d to run all layers on Metal",
+             best >= 0 ? ggml_type_name(best) : "no layer weights", layers);
     return why;
 #else
-    (void)arch; (void)g; (void)why; (void)cap;
+    (void)arch; (void)g; (void)why; (void)cap; (void)requested; (void)layers;
     return NULL;
 #endif
 }
@@ -2427,7 +2440,7 @@ static uint64_t fit_layer_host_expert_bytes(gguf_file *g, int l) {
 
 // R3.46, R3.47, R6.68.29: a hybrid's recurrent state, by the plan's own rule
 // (model_gpu_recurrent_cost). *kind is the MODEL_GPU_REC_* a device charges
-// (lfm2's short convolution runs on the CPU only: none); the count is of the
+// (the CUDA planner excludes LFM2's short convolution); the count is of the
 // trunk's layers that hold that state, as the loader types them
 // (layer_is_recurrent), or every trunk layer under the 1.15.0 layout, as
 // model_rec_count counts them.
@@ -8356,7 +8369,7 @@ static const char *model_gpu_decline_why(const model_t *m, char *buf, size_t n) 
     if (m->n_removed > 0 && !gpu_removed_sublayers_ok())
         return "this backend does not omit removed sublayers (--remove-sublayer) yet";
     const char *why = model_gpu_cpu_only_why(m->arch, m->norm_groups);
-    if (!why) why = model_gpu_weights_why(m->arch, &m->gf, buf, n);
+    if (!why) why = model_gpu_weights_why(m->arch, &m->gf, buf, n, m->gpu_layers_override, m->n_layer);
     if (!why) why = model_gpu_odd_head_why(m, buf, n);
     return why;
 }
