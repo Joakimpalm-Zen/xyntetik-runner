@@ -393,6 +393,12 @@ static bool run_model_arm(const char *gguf_path, int hot_exp, bool gpu_off, bool
     }
 
     assert(model_load(&m, gguf_path, &mp));
+#ifdef RUNNER_GPU_METAL
+    if (gpu_off || model_nemochonk_cuda(&m))
+        assert(m.route_fallback[0] == 0);
+    else
+        assert(strstr(m.route_fallback, "Metal"));
+#endif
     if (!model_nemochonk_cuda(&m)) {
         assert(model_nemochonk_moe_layers(&m) == 2);
         assert(model_nemochonk_moe_host_layers(&m) == model_nemochonk_moe_layers(&m));
@@ -818,6 +824,18 @@ static void test_end_to_end_hot_warm_invariance(void) {
             }
             printf("ok: Metal device trunk (experts on the CPU) == CPU 0-ULP, solo and batched; hot experts on the "
                    "device (MXFP4) at 3, 6 and 16 of 16 == CPU 0-ULP\n");
+        }
+    }
+
+    if (bufs_before == 0) {
+        // Device creation and an allocation after the first weight upload.
+        const char *faults[] = { "device", "state" };
+        for (size_t i = 0; i < sizeof faults / sizeof faults[0]; i++) {
+            assert(!plat_setenv("RUNNER_METAL_INIT_INJECT_FAILURE", faults[i]));
+            assert(!run_model_arm(out_path, M3_EXPERTS, false, false, toks, n_toks, lg_arm, V));
+            assert(!plat_setenv("RUNNER_METAL_INIT_INJECT_FAILURE", "0"));
+            assert(gpu_live_buffers() == bufs_before);
+            assert(memcmp(lg_base, lg_arm, sizeof(float) * total_f) == 0);
         }
     }
 #endif

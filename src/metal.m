@@ -9067,6 +9067,7 @@ static bool nc_flush(gpu_nc *g) {
 
 gpu_nc *gpu_nc_open(void) {
     @autoreleasepool {
+    if (metal_init_injected("device")) return NULL;
     const char *sw = getenv("RUNNER_TEST_NC_METAL");
     if (!sw || strcmp(sw, "1") != 0) return NULL;
     id<MTLDevice> dev = metal_device_create();
@@ -9161,8 +9162,9 @@ bool gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes) {
         nc_mbuf *nb = realloc(g->bufs, sizeof *nb * (size_t)cap);
         if (nb) { g->bufs = nb; g->cap_bufs = cap; }
     }
-    id<MTLBuffer> b = !g->failed && g->n_bufs < g->cap_bufs ? [g->dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared]
-                                              : nil;
+    bool inject = g->n_bufs == 1 && metal_init_injected("state");
+    id<MTLBuffer> b = !inject && !g->failed && g->n_bufs < g->cap_bufs
+                       ? [g->dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared] : nil;
     uint64_t base;
     if (b && nc_reserve_handle(nbytes, &base)) {
         g->bufs[g->n_bufs++] = (nc_mbuf){ base, nbytes, b };

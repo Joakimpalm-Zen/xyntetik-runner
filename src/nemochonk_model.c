@@ -2133,9 +2133,19 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
     if (!p || p->gpu_mode != GPU_OFF) {
         if (nc_cuda_init(rt, m)) {
             rt->on_cuda = true;
-        } else if (rt->gpu) {
+        }
+#ifdef RUNNER_GPU_METAL
+        if (!rt->on_cuda) {
+            snprintf(m->route_fallback, sizeof m->route_fallback, "%s",
+                     rt->gpu ? "NemoChonk Metal buffer setup failed" : "NemoChonk Metal path unavailable");
+            fprintf(stderr, "nemochonk: %s, using CPU\n", m->route_fallback);
+        }
+#endif
+        if (!rt->on_cuda && rt->gpu) {
+#ifndef RUNNER_GPU_METAL
             fprintf(stderr, "nemochonk: the %s device path did not start (reason above); the whole model runs on the "
                             "CPU\n", NC_DEV_ROUTE);
+#endif
             gpu_nc_free_ptr(rt->gpu, rt->d_scratch_arena);
             gpu_nc_free_ptr(rt->gpu, rt->d_mqa_arena);
             gpu_nc_free_ptr(rt->gpu, rt->d_gdp_arena);
