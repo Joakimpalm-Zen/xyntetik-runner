@@ -7290,7 +7290,7 @@
         "fp32_reference": "measured",
         "anchor": "Both ggml-org files against Cloudflare's own joint_schema_model.py at f0b7d3cd in float32 on the lab CPU lane (15 records, 29 questions; input ids and spans equal on every record; Runner --systemone at 686a31da, the GPU off): Q8_0 29 of 29 decisions, max |dprob| 0.012, mean 0.0027; Q4_K_M 26 of 29, max 0.199, mean 0.025, its three flips where the reference's top two are 0.020 to 0.066 apart. Record: docs/compat-reports/clef-flash-reference-2026-10-30/README.md. llama.cpp dde879bc's decision server against the same reference (decisions and probabilities only, no id, span or logit check): it answers 12 of the 29 questions (its request validation refuses the rest), Q8_0 12 of 12, mean |dprob| 0.0121 against Runner's 0.0023 on the same 12.",
         "context": 4096,
-        "limitations": "Text only: a request with images or videos is refused. Metal matched 29 of the 29 decisions in the archived publisher float32 reference (CPU, SDPA). On the 15 records in `tests/fixtures/clef-records.jsonl`, Metal and CPU agreed on all 29 decisions (maximum absolute logit difference below 0.011716). With `-c 8192 -b 64`, the Metal backbone returned identical answers and logits through `--systemone` and `/v1/systemone`, including a repeat of the first request. The float32 head runs on CPU. Loading a LoRA adapter also moves the backbone to CPU. Four rank-8 LoRA steps with `--train-gpu` used Metal for all 249 recorded weight tensors. The adapter matched the CPU run byte for byte. Both adapters reloaded on CPU. [Training report](compat-reports/metal-training/cloudflare-clef-flash-q8_0.json).",
+        "limitations": "Text only: a request with images or videos is refused. Metal matched 29 of the 29 decisions in the archived publisher float32 reference (CPU, SDPA). On the 15 records in `tests/fixtures/clef-records.jsonl`, Metal and CPU agreed on all 29 decisions (maximum absolute logit difference below 0.011716). With `-c 8192 -b 64`, the Metal backbone returned identical answers and logits through `--systemone` and `/v1/systemone`, including a repeat of the first request. The float32 head runs on CPU. A fixed LoRA adapter runs on Metal with the backbone. Four rank-8 LoRA steps with `--train-gpu` used Metal for all 249 recorded weight tensors. The adapter matched the CPU run byte for byte. Both adapters reloaded on Metal. On the first two records, the Metal-trained adapter changed the decision logits and CPU and Metal agreed on all five choices. [Training report](compat-reports/metal-training/cloudflare-clef-flash-q8_0.json).",
         "evidence": [
           "docs/compat-reports/clef-flash-reference-2026-10-30/README.md",
           "docs/compat-reports/clef-flash-2026-10-30/README.md",
@@ -7354,7 +7354,7 @@
           "date": "2026-12-19",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "0c9162dd54a5c880879b10e81eaa09781efdf01f",
+          "commit": "253ec6a8a8a5c615afe21c6256e203ca3171f707",
           "caps": {
             "version": "1.26.0",
             "os": "macos",
@@ -7365,9 +7365,9 @@
           "ran": "runner -m Clef-Flash-Q8_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/cloudflare-clef-flash-q8_0.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "013375913cbcba1b5727ff8ce91df8ca078e62b0d6794216c33d49ccf988315d",
+            "binary_sha256": "ba4c4cd47c3313392057bdac498b385d193573a00bf10faf58de9e9d0316dc74",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "0c9162dd54a5c880879b10e81eaa09781efdf01f",
+            "commit": "253ec6a8a8a5c615afe21c6256e203ca3171f707",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
@@ -7400,8 +7400,8 @@
       ],
       "metal_training": {
         "status": "pass",
-        "runner_version": "1.26.0",
-        "date": "2026-12-19"
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
       }
     },
     {
