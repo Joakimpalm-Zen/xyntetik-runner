@@ -89,8 +89,10 @@ make STRICT=1 test-nemochonk-m2 NEMOCHONK_GGUF="$MODEL" NEMOCHONK_M2_VECTORS=vec
 
 On 2026-12-19, the published text GGUF ran on an M5 Mac 128 GB with
 all 40 trunk blocks and all 14,336 routed experts on Metal. This was
-the test path from `4925a63`, with the drafter disabled. The reference
-was the CPU path from `d557edb`. This checks agreement between two
+first checked through the test path at `4925a63` and repeated with
+default Metal dispatch at `e9667fa`. Both runs used `--hot-experts 512`
+and disabled the drafter. The reference was the CPU path from
+`d557edb`. This checks agreement between two
 executions of the same quantized file. The publisher's float32 model
 remains a separate comparison.
 
@@ -123,6 +125,29 @@ matched the CPU's top 20 and target log probabilities at all 143
 positions in single-row and batched scoring. Full device placement
 also reproduced the 354-token CPU chat response and the 779 bytes of
 answer text pinned on CUDA.
+
+## Drafting and memory on Metal
+
+At `e9667fa` the same 95B file ran with `--draft mtp --draft-k 3`
+and `--hot-experts 512`. The 512 experts in the draft block also ran
+on Metal. The CPU and Metal servers produced the same 354 tokens as
+greedy decoding, with 203 of 453 proposed tokens accepted in 151
+rounds. This comparison covers one pinned chat prompt.
+
+A separate check fed the first 91 corpus tokens including BOS, then
+the next corpus token as the seed for the drafter. The second and
+third drafts used the preceding draft's highest-scoring token.
+With batches of 7 and 64, the target row and the three draft rows
+matched the CPU's four full vocabulary rows byte for byte. Their
+concatenated float32 bytes have SHA-256
+`c309263bb69f9a6572d656ba4a236f4142d2a5e4c1f5250fc7fdb3aeb346b8bd`.
+
+For the same placement with `-c 2304 -b 64 --draft mtp`, the device
+buffers requested 55,375,384,080 bytes. An instrumented build measured
+55,375,413,264 bytes of Metal allocations after rounding. The fit
+estimate counts the requested lengths, including the draft block,
+against the device working set and available system RAM. Process
+memory also includes host allocations and driver overhead.
 
 ## Not measured
 
