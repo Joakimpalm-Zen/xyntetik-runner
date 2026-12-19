@@ -253,7 +253,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Cloudflare Clef</b>, 3 models: CPU 🟨 2 of 7 · CUDA 🟨 3 of 7 · Metal 🟨 2 of 7 · Train 🟨 3 of 7</summary>
+<summary><b>Cloudflare Clef</b>, 3 models: CPU 🟨 2 of 7 · CUDA 🟨 3 of 7 · Metal 🟨 3 of 7 · Train 🟨 3 of 7</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
@@ -261,7 +261,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 <tr><td><a href="#cloudflare-clef-iq3_m"><code>Cloudflare_clef-IQ3_M.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19</td></tr>
 <tr><td colspan="5"><b>Cloudflare Clef Flash (clef, on Qwen3.5-9B)</b>, text path only</td></tr>
 <tr><td><a href="#cloudflare-clef-flash"><code>Clef-Flash-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19</td></tr>
-<tr><td><a href="#cloudflare-clef-flash-q8_0"><code>Clef-Flash-Q8_0.gguf</code></a></td><td nowrap>✅ 1.7.1<br>2026-10-30</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td></tr>
+<tr><td><a href="#cloudflare-clef-flash-q8_0"><code>Clef-Flash-Q8_0.gguf</code></a></td><td nowrap>✅ 1.7.1<br>2026-10-30</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19</td></tr>
 <tr><td colspan="5"><b>Cloudflare Clef IQ3_S recovered (clef, on Qwen3.8-27B)</b>, text path only</td></tr>
 <tr><td><a href="#cloudflare-clef-iq3_s-recovered"><code>Clef-backbone-IQ3_S.gguf</code></a></td><td></td><td></td><td></td><td></td></tr>
 <tr><td><a href="#cloudflare-clef-iq3_s-recovery-qr-001b-lora"><code>clef-IQ3_S-recovery-QR-001b.lora.F16.gguf</code></a></td><td></td><td></td><td></td><td></td></tr>
@@ -930,15 +930,15 @@ Text path only; the fidelity file of ggml-org's two: against Cloudflare's float3
 - **Features claimed:** decisions. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** Both ggml-org files against Cloudflare's own joint_schema_model.py at f0b7d3cd in float32 on the lab CPU lane (15 records, 29 questions; input ids and spans equal on every record; Runner --systemone at 686a31da, the GPU off): Q8_0 29 of 29 decisions, max |dprob| 0.012, mean 0.0027; Q4_K_M 26 of 29, max 0.199, mean 0.025, its three flips where the reference's top two are 0.020 to 0.066 apart. Record: docs/compat-reports/clef-flash-reference-2026-10-30/README.md. llama.cpp dde879bc's decision server against the same reference (decisions and probabilities only, no id, span or logit check): it answers 12 of the 29 questions (its request validation refuses the rest), Q8_0 12 of 12, mean |dprob| 0.0121 against Runner's 0.0023 on the same 12.
 - **Context tested:** 4096.
-- **Known limitations:** Text only: a request with images or videos is refused.
-- **Still missing:** The Metal cell (a declared limit today); its compat report's CPU-against-CUDA check (the lab CPU lane has no CUDA device).
+- **Known limitations:** Text only: a request with images or videos is refused. Metal matched 29 of the 29 decisions in the archived publisher float32 reference (CPU, SDPA). On the 15 records in `tests/fixtures/clef-records.jsonl`, Metal and CPU agreed on all 29 decisions (maximum absolute logit difference below 0.011716). With `-c 8192 -b 64`, the Metal backbone returned identical answers and logits through `--systemone` and `/v1/systemone`, including a repeat of the first request. The float32 head runs on CPU. Loading a LoRA adapter also moves the backbone to CPU.
+- **Still missing:** The CPU and CUDA comparison for this file in the compatibility report.
 - **Evidence:** [docs/compat-reports/clef-flash-reference-2026-10-30/README.md](compat-reports/clef-flash-reference-2026-10-30/README.md), [docs/compat-reports/clef-flash-2026-10-30/README.md](compat-reports/clef-flash-2026-10-30/README.md), [tests/compatibility/coverage.json](../tests/compatibility/coverage.json), [docs/compat-reports/1.7.1-2026-10-30-linux-x86_64-clef-flash-q8_0.json](compat-reports/1.7.1-2026-10-30-linux-x86_64-clef-flash-q8_0.json).
 - **Validation run:** on windows-x86_64-cuda, cuda backend; last run 1.22.0 on 2026-11-26.
 - **CPU:** ✅ v1.7.1 2026-10-30 on linux-x86_64-cuda at commit `686a31da93e8`, output sha256 `1b3a370279fc586b`, [pin](../tests/compatibility/tier-smoke/cloudflare-clef-flash-q8_0.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.22.0 2026-11-26 on windows-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `1b3a370279fc586b`, [pin](../tests/compatibility/tier-smoke/cloudflare-clef-flash-q8_0.windows-x86_64-cuda.cuda.txt)
-- **Metal:** [n/a](../MANUAL.md#support-matrix): Clef's decision head has no Metal path; Metal refuses the model and the file runs on the CPU.
-- **LoRA training:** supported (runner 1.22.0, 2026-11-26).
-- **LoRA adapter serving:** supported (runner 1.22.0, 2026-11-26).
+- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `0c9162dd54a5`, output sha256 `1b3a370279fc586b`, [pin](../tests/compatibility/tier-smoke/cloudflare-clef-flash-q8_0.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-19).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
 
 #### Text path only: Cloudflare Clef IQ3_S recovered (clef, on Qwen3.8-27B)
 
