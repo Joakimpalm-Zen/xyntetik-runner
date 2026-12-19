@@ -253,12 +253,12 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Cloudflare Clef</b>, 3 models: CPU 🟨 2 of 7 · CUDA 🟨 3 of 7 · Metal - · Train 🟨 3 of 7</summary>
+<summary><b>Cloudflare Clef</b>, 3 models: CPU 🟨 2 of 7 · CUDA 🟨 3 of 7 · Metal 🟨 1 of 7 · Train 🟨 3 of 7</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Cloudflare Clef (clef, on Qwen3.8-27B)</b>, text path only</td></tr>
-<tr><td><a href="#cloudflare-clef-iq3_m"><code>Cloudflare_clef-IQ3_M.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.5.1<br>2026-10-24</td></tr>
+<tr><td><a href="#cloudflare-clef-iq3_m"><code>Cloudflare_clef-IQ3_M.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19</td></tr>
 <tr><td colspan="5"><b>Cloudflare Clef Flash (clef, on Qwen3.5-9B)</b>, text path only</td></tr>
 <tr><td><a href="#cloudflare-clef-flash"><code>Clef-Flash-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td></tr>
 <tr><td><a href="#cloudflare-clef-flash-q8_0"><code>Clef-Flash-Q8_0.gguf</code></a></td><td nowrap>✅ 1.7.1<br>2026-10-30</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td></tr>
@@ -884,15 +884,15 @@ Text path only: a decision model served at /v1/systemone; requests with images o
 - **Features claimed:** decisions. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** The publisher's joint_schema_model.py in float32 on a small Clef (the Qwen3.5-0.8B backbone with a joint head): 15/15 input ids and spans, max |dlogit| 1.5e-4 on CUDA. Not on this checkpoint.
 - **Context tested:** not recorded.
-- **Known limitations:** Text only: a request with images or videos is refused.
+- **Known limitations:** Text only: a request with images or videos is refused. The publisher comparison covers a smaller model. This file reproduced the invoice and checkout classifications from the model card. On the 15 records in `tests/fixtures/clef-records.jsonl`, Metal and CPU agreed on all 29 decisions (maximum absolute logit difference below 0.003642). With `-c 8192 -b 64`, the Metal backbone returned identical answers and logits through `--systemone` and `/v1/systemone`, including a repeat of the first request. The float32 head runs on CPU. Loading a LoRA adapter also moves the backbone to CPU.
 - **Still missing:** A float32 gold run on a released checkpoint against its BF16 GGUF; the decision surface in the per-release smoke.
 - **Evidence:** [docs/clef-admission-2026-10-16.md](clef-admission-2026-10-16.md).
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.5.1 on 2026-10-24.
 - **CPU:** ☐ not run
 - **CUDA:** ✅ v1.5.1 2026-10-24 on linux-x86_64-cuda at commit `a3a741236eb0`, output sha256 `a38540f4ff7fd6c7`, [pin](../tests/compatibility/tier-smoke/cloudflare-clef-iq3_m.linux-x86_64-cuda.cuda.txt)
-- **Metal:** [n/a](../MANUAL.md#support-matrix): Clef's decision head has no Metal path; Metal refuses the model and the file runs on the CPU.
-- **LoRA training:** supported (runner 1.5.1, 2026-10-24).
-- **LoRA adapter serving:** supported (runner 1.5.1, 2026-10-24).
+- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `eef96b735bcb`, output sha256 `a38540f4ff7fd6c7`, [pin](../tests/compatibility/tier-smoke/cloudflare-clef-iq3_m.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-19).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
 
 #### Text path only: Cloudflare Clef Flash (clef, on Qwen3.5-9B)
 
