@@ -11010,7 +11010,7 @@
         "fp32_reference": "measured",
         "anchor": "Against DeepSeek's BF16 checkpoint deepseek-ai/DeepSeek-V2-Lite-Chat at 85864749 in float32 at use on the CPU (the publisher's modeling_deepseek.py through --trust-remote-code on transformers 5.16.1, gold-logits.py --upcast-at-use, 300 positions at stride 15 over gold-corpus-2k, positions 8 to 4,493, token-id keyed, BOS forced; the Runner sides from chunked score files on main 0676f26 in the absorbed form, the default): Q8_0 0.0094 mean KLD / 96.67% top-1 / 100% margin-qualified top-1 of 216 on the CPU and 0.0096 / 96.00% / 100% on CUDA; Q6_K 0.0293 / 93.00% / 98.61% and 0.0296 / 93.00% / 98.61%; Q5_K_M 0.0704 / 88.33% / 96.76% and 0.0705 / 88.00% / 96.30%, below the bar (0.05 / 97%); Q4_K_M 0.1884 / 81.33% / 90.28% and 0.1876 / 81.67% / 90.28%, below. llama.cpp 73a43d1 on the same files reads 0.0155 / 99.54% (Q8_0), 0.0466 / 96.76% (Q6_K), 0.0861 / 96.30% (Q5_K_M) and 0.2023 / 89.35% (Q4_K_M); Runner is the closer by per-position KLD on every file (Wilcoxon p 1.2e-16, 3.2e-18, 4.7e-7, 3.2e-5). CPU against CUDA: gpu-identity's pinned-routing arm reads 1.85e-5 of the logit range (limit 1e-3), and the window cannot tell the two backends apart (p 0.51). Record: docs/compat-reports/deepseek-v2-lite-chat-2026-11-04/README.md. On Metal in absorbed mode, the top token spelling matched the saved float32 reference at 289/300 positions, including all 216 with a reference margin above 0.5. It matched the saved CPU spelling at 299/300 positions. The publisher tokenizer matched the corpus token IDs after BOS (`--score-tokens 4496 -c 4608 -b 128`). This comparison uses the saved top tokens only.",
         "context": 9216,
-        "limitations": "A third party's file, not the publisher's: the pin is the sha256 and the repository revision, and the file can leave the Hub without notice. One window over one corpus, no benchmark claim, no speed row. LoRA training and adapter serving are refused for deepseek2. On CUDA the multi-sequence decode microbatch declines MoE models, so concurrent sequences decode one at a time, and the model runs without CUDA graphs. The publisher's chat template has no tool protocol. Past the window's 4,493 positions the context is read only as whole-corpus perplexity (8,719 tokens at -c 9216). Pin note (R6.23): the tier-smoke reply sits on a near tie. At prompt position 6, layer 7, the sixth routed expert is 39 or 49, with gates within 2e-6, and the two picks part at the eighth generated token (\" and closest planet\" or \" planet in the Solar System\"); both texts contain \"Mercury\". The pins hold for the default build, gcc with -march=native on the AVX-512 host they were made on: CPU eae8d81a, CUDA cedb5bd6. The release build (gcc, -march=x86-64-v3, as v1.14.0's published Linux binary) gives cedb5bd6 on both backends, so its CPU reply differs from the CPU pin, and a clang build gives cedb5bd6 on the CPU and eae8d81a on CUDA. On this row a pin mismatch whose reply still contains \"Mercury\" is a build difference. Metal ran all 27 layers and the routed experts in both attention modes. With CPU expert choices fixed, the mean absolute logit difference was 1.65e-05 of the logit range in absorbed mode and 1.73e-05 in naive mode (`test-gpu-identity`, limit 0.001). With independent routing, Metal and CPU agreed on the top token at 143 of 143 positions in each mode on `tests/fixtures/gold-corpus-2k.txt` (`--score 5 --score-tokens 144 -c 512 -b 64`). Both training requests refused multi-head latent attention before writing an adapter.",
+        "limitations": "A third party's file, not the publisher's: the pin is the sha256 and the repository revision, and the file can leave the Hub without notice. One window over one corpus, no benchmark claim, no speed row. On CUDA the multi-sequence decode microbatch declines MoE models, so concurrent sequences decode one at a time, and the model runs without CUDA graphs. The publisher's chat template has no tool protocol. Past the window's 4,493 positions the context is read only as whole-corpus perplexity (8,719 tokens at -c 9216). Pin note (R6.23): the tier-smoke reply sits on a near tie. At prompt position 6, layer 7, the sixth routed expert is 39 or 49, with gates within 2e-6, and the two picks part at the eighth generated token (\" and closest planet\" or \" planet in the Solar System\"); both texts contain \"Mercury\". The pins hold for the default build, gcc with -march=native on the AVX-512 host they were made on: CPU eae8d81a, CUDA cedb5bd6. The release build (gcc, -march=x86-64-v3, as v1.14.0's published Linux binary) gives cedb5bd6 on both backends, so its CPU reply differs from the CPU pin, and a clang build gives cedb5bd6 on the CPU and eae8d81a on CUDA. On this row a pin mismatch whose reply still contains \"Mercury\" is a build difference. Metal ran all 27 layers and the routed experts in both attention modes. With CPU expert choices fixed, the mean absolute logit difference was 1.65e-05 of the logit range in absorbed mode and 1.73e-05 in naive mode (`test-gpu-identity`, limit 0.001). With independent routing, Metal and CPU agreed on the top token at 143 of 143 positions in each mode on `tests/fixtures/gold-corpus-2k.txt` (`--score 5 --score-tokens 144 -c 512 -b 64`). Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 2334 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal.",
         "evidence": [
           "docs/compat-reports/deepseek-v2-lite-chat-2026-11-04/README.md"
         ],
@@ -11075,7 +11075,7 @@
           "date": "2026-12-19",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "1fe9f0e30d849f55dbf624d4e09179d3d639d4c6",
+          "commit": "5225c86d8b5afd3a59476c275c0eca2289528e4c",
           "caps": {
             "version": "1.26.0",
             "os": "macos",
@@ -11086,9 +11086,9 @@
           "ran": "runner -m DeepSeek-V2-Lite-Chat.Q8_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/deepseek-v2-lite-chat-q8_0.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "8325595d515bb8f87f7181f2a54eb9b86a8a2a060c8e8eb81cc1d8f46a970c3c",
+            "binary_sha256": "b63e7a48b5421525452741a349559f8d76c7869189332d94b54709b827fe0746",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "1fe9f0e30d849f55dbf624d4e09179d3d639d4c6",
+            "commit": "5225c86d8b5afd3a59476c275c0eca2289528e4c",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
@@ -11109,20 +11109,20 @@
       ],
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "multi-head latent attention (deepseek2)"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
-          "supported": false,
-          "reason": "--lora does not cover multi-head latent attention yet (deepseek2)"
+          "supported": true,
+          "reason": null
         },
         "runner_version": "1.26.0",
         "date": "2026-12-19"
       },
       "metal_training": {
-        "status": "refused",
-        "runner_version": "1.26.0",
-        "date": "2026-12-19"
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
       }
     },
     {
