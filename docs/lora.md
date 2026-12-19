@@ -798,13 +798,12 @@ server.
 - **Removed sublayers.** An adapter may target any supported projection that
   remains in the model. The loader names the missing projection if an
   adapter targets a removed one.
-- **Mamba-2 hybrids.** Granite 4.0 H and dense Nemotron-H can serve
-  adapters on CPU and Metal. Use `ssm_in` and `ssm_out` for the
-  recurrent projections. Attention and dense feed-forward projections
-  keep their usual names. On CUDA builds, use `--gpu off` for these
-  adapters. On Metal, Nemotron-H MoE can serve adapters on its
-  recurrent and attention projections, including on LatentMoE models
-  with per-block expert widths, when Metal supports the weight types.
+- **Mamba-2 hybrids.** Granite 4.0 H and Nemotron-H can serve adapters
+  on CPU and Metal. Use `ssm_in` and `ssm_out` for the recurrent
+  projections. Attention and dense feed-forward projections keep their
+  usual names. Nemotron-H MoE supports adapters on the recurrent and
+  attention blocks, including on LatentMoE models with different expert
+  widths per block. On CUDA builds, use `--gpu off` for these adapters.
 - **NemoChonk Nano.** The CPU route serves adapters on each Gated Delta
   Product block's seven projections (`attn_q`, `attn_k`, `attn_v`,
   `attn_gate`, `attn_output`, `ssm_alpha`, `ssm_beta`), the Sparse-MQA
@@ -1172,13 +1171,18 @@ blocks holds one sublayer. A Mamba-2 block trains `ssm_in` and
 `ssm_out`. An attention block trains all four projections. An MLP
 block trains `ffn_up` and `ffn_down` through the squared ReLU.
 
-The trainer refuses adapters on the experts themselves and architectures
-with group-limited routing, router or expert biases other than the
-selection bias, or gate-less shared experts. It also
-refuses Nemotron-H MoE (`nemotron_h_moe`), Qwen3.5-family DeltaNet
-MoE, gpt-oss's clamped SwiGLU FFN, LayerNorm (StableLM), and the derived-K
-and ring KV caches.
-`--info adapter` gives the reason for the model you have.
+Nemotron-H MoE (`nemotron_h_moe`, including Nano, Lightning, Super and
+Bolt) trains the same recurrent and attention projections. Gradients
+pass through the sigmoid router, the routed and shared squared-ReLU
+experts and the latent projections. These weights stay frozen. Each
+block uses its own expert width.
+
+The trainer refuses adapters on the experts themselves. Unsupported
+layouts include group-limited routing, router or expert biases other
+than the selection bias, gate-less shared experts other than Nemotron-H’s
+squared-ReLU experts, gpt-oss’s clamped SwiGLU FFN, LayerNorm (StableLM)
+and the derived-K and ring KV caches. `--info adapter` gives the reason
+for the model you have.
 Every covered shape is pinned by a finite-difference gate in `make test` on a
 fixture that carries it.
 

@@ -156,6 +156,10 @@ elif ARCH == "nemotron_h_moe":
     # SSM, attention, then one or two MoE-MLP blocks. The prune fixture needs
     # two MoE layers so its post-prune expert counts can deliberately disagree.
     LAYER_FF = [0, 0, FF_EXP, FF_EXP] if PRUNE_FIXTURE else [0, 0, FF_EXP]
+    if os.environ.get("HYBRID_TEST_EXTRA_SSM") == "1" and not PRUNE_FIXTURE:
+        # a second Mamba-2 block after the MoE (SSM, attention, MoE, SSM): adapters on every kind of block a LoRA
+        # gradient gate counts, the first SSM's upstream of the MoE so its gradient crosses the experts
+        LAYER_KV, LAYER_FF = [0, KV, 0, 0], [0, 0, FF_EXP, 0]
 else:
     # HYBRID_TEST_EXTRA_SSM=1: a third block, a second Mamba-2 one after the attention (SSM, attention, SSM), so a
     # sparse file still has adapters on every kind of block a LoRA gradient gate counts (16 buffers)

@@ -47,9 +47,17 @@ def fx(tmp_path_factory):
     gen("make-test-hybrid.py", d / "granite", "--dense", "--rope", env={"HYBRID_TEST_AMP": "1"})
     gen("make-test-nemotron.py", d / "nemotron")
     gen("make-test-hybrid.py", d / "sparse", env={"HYBRID_TEST_AMP": "1"})
+    # nemotron_h_moe: SSM, attention, MoE (gate-less squared-ReLU routed and shared experts, the sigmoid router), SSM;
+    # and Bolt's shape, LatentMoE with per-layer expert widths. At amplitude 0.6: at 1 the squared ReLU squares values
+    # large enough that the device's served scores read 4.4e-4 from the CPU's with no adapter at all (5.2e-6 at 0.6)
+    gen("make-test-hybrid.py", d / "nhmoe", "--arch", "nemotron_h_moe",
+        env={"HYBRID_TEST_AMP": "0.6", "HYBRID_TEST_EXTRA_SSM": "1", "HYBRID_TEST_GROUPS": "2"})
+    gen("make-test-hybrid.py", d / "nhlat", "--arch", "nemotron_h_moe", "--hetero", "--latent", "16",
+        env={"HYBRID_TEST_AMP": "0.6"})
     dense42 = d / "granite42.gguf"
     gen("make-test-model.py", "--granite", dense42)
     out = {"granite": d / "granite.gguf", "nemotron": d / "nemotron.gguf", "sparse": d / "sparse.gguf",
+           "nemotron_moe": d / "nhmoe.gguf", "nemotron_latent": d / "nhlat.gguf",
            "granite42": dense42, "corpus": d / "corpus.txt"}
     out["corpus"].write_text("the runner trains the adapter and the adapter learns the corpus. " * 4)
     for k in ("granite", "nemotron"):
@@ -164,19 +172,15 @@ def test_mamba2_experts_leave_the_mixer_adapter_live(tmp_path, arch):
         assert _gap(scores, merged) < 1e-4
 
 
-def test_nemotron_h_moe_training_is_refused_by_name(tmp_path):
-    """nemotron_h_moe's gate-less experts are not in the backward: --info says so, and train refuses before a step."""
+def test_nemotron_h_moe_training_is_supported(tmp_path):
+    """nemotron_h_moe's MoE blocks take the shared MoE backward through the frozen sigmoid router and the frozen
+    gate-less experts, routed and shared, the latent pair and per-layer widths included (the finite-difference lines
+    in make test's lora-grad run): --info says training is supported, with no reason."""
     base = tmp_path / "model.gguf"
     subprocess.run([sys.executable, ROOT / "scripts/make-test-hybrid.py", tmp_path / "model", "--arch",
                     "nemotron_h_moe"], check=True, stdout=subprocess.DEVNULL)
-    reason = "gate-less MoE experts (nemotron_h_moe)"
     info = json.loads(_run(["-m", base, "--info", "adapter"]).stdout)["training"]
-    assert info["supported"] is False and reason in info["reason"], info
-    corpus = tmp_path / "c.txt"
-    corpus.write_text("the runner trains the adapter. " * 8)
-    p = _run(["train", corpus, "-m", base, "--steps", "1", "--train-ctx", "16", "--out", tmp_path / "a.gguf"])
-    assert p.returncode != 0 and reason in p.stderr.decode(errors="replace"), p.stderr[-600:]
-    assert not (tmp_path / "a.gguf").exists()
+    assert info["supported"] is True and info["reason"] is None, info
 
 
 def _train(fx, shape, out, *extra):
@@ -196,7 +200,7 @@ def _slots(path):
     return {n.rsplit(".", 2)[0] for n, *_ in tensors if n.startswith("blk.")}
 
 
-@pytest.mark.parametrize("shape", ["granite", "sparse", "granite42", "nemotron"])
+@pytest.mark.parametrize("shape", ["granite", "sparse", "granite42", "nemotron", "nemotron_moe", "nemotron_latent"])
 def test_cpu_trains_and_resumes(fx, tmp_path, shape):
     """The adapter covers the Mamba-2 blocks' ssm_in and ssm_out (and every other projection the file has),
     resumes from the step-2 checkpoint bit for bit, and moves the scores when served. Nemotron-H's blocks are one
@@ -211,6 +215,12 @@ def test_cpu_trains_and_resumes(fx, tmp_path, shape):
         assert _slots(out) == {"blk.0.ssm_in", "blk.0.ssm_out", "blk.1.ffn_up", "blk.1.ffn_down", "blk.2.attn_q",
                                "blk.2.attn_k", "blk.2.attn_v", "blk.2.attn_output", "blk.3.ssm_in",
                                "blk.3.ssm_out"}, _slots(out)
+    if shape in ("nemotron_moe", "nemotron_latent"):
+        # the adapted projections: the Mamba-2 blocks' ssm_in and ssm_out and the attention block's four; every
+        # product of an MoE block (router, routed and shared experts, the latent pair) is frozen, differentiated
+        # through (test_nemotron_h_moe_adapters_stay_off_the_moe_blocks)
+        assert _slots(out) == {"blk.0.ssm_in", "blk.0.ssm_out", "blk.1.attn_q", "blk.1.attn_k", "blk.1.attn_v",
+                               "blk.1.attn_output", "blk.3.ssm_in", "blk.3.ssm_out"}, _slots(out)
     resumed, tail, _, _ = _train(fx, shape, tmp_path / "r.gguf", "--resume", str(out) + ".step-00002")
     assert tail == losses[2:] and resumed == adapter
     base, _, _ = _score(fx[shape], tmp_path / "base.json", "off")
@@ -218,7 +228,7 @@ def test_cpu_trains_and_resumes(fx, tmp_path, shape):
     assert _gap(base, served) > 1e-6, _gap(base, served)
 
 
-@pytest.mark.parametrize("shape", ["sparse", "granite42", "granite", "nemotron"])
+@pytest.mark.parametrize("shape", ["sparse", "granite42", "granite", "nemotron", "nemotron_moe", "nemotron_latent"])
 def test_metal_trains_on_the_device(fx, tmp_path, shape):
     """Match CPU bytes, resume the same run and serve the trained adapter on Metal."""
     if not _metal():
@@ -249,3 +259,21 @@ def test_metal_trains_on_the_device(fx, tmp_path, shape):
         else:
             assert set(route["paths"]) == {"solo"}, route
         assert _gap(c, g) < 1e-4, (route_name, _gap(c, g))
+
+
+@pytest.mark.parametrize("proj", ["ffn_gate_inp", "ffn_up_exps", "ffn_down_exps", "ffn_up_shexp", "ffn_down_shexp",
+                                  "ffn_latent_down", "ffn_latent_up"])
+def test_nemotron_h_moe_adapters_stay_off_the_moe_blocks(fx, tmp_path, proj):
+    """An MoE block of nemotron_h_moe takes no adapter: its router, routed experts, gate-less shared expert and
+    latent pair are frozen products the backward differentiates through. An adapter on any of them is refused by
+    name, served or trained from."""
+    ad = tmp_path / "ad"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", fx["nemotron_latent"], ad], check=True,
+                   cwd=ROOT, stdout=subprocess.DEVNULL, env={**os.environ, "LORA_ONLY": f"blk.2.{proj}"})
+    needle = f"adapter tensor 'blk.2.{proj}.weight.lora_a' targets a projection this model/path does not carry"
+    p = _run(["-m", fx["nemotron_latent"], "-p", "hi", "--score", "8", "--gpu", "off", "--lora",
+              str(ad) + ".adapter.gguf"])
+    assert p.returncode != 0 and needle in p.stderr.decode(errors="replace"), p.stderr[-600:]
+    p = _run(["train", fx["corpus"], "-m", fx["nemotron_latent"], "--steps", "1", "--train-ctx", "16", "--lora",
+              str(ad) + ".adapter.gguf", "--out", tmp_path / "t.gguf"])
+    assert p.returncode != 0 and needle in p.stderr.decode(errors="replace"), p.stderr[-600:]

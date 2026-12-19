@@ -37,6 +37,8 @@
   pass recomputes the recurrent state from checkpoints within each window.
   Metal also runs the Nemotron-H MoE sigmoid router and squared-ReLU
   experts, including the shared expert, for up to 512 experts per block.
+  Nemotron-H MoE can train adapters on Mamba-2 and attention projections
+  through the frozen router, routed and shared experts and latent projections.
   Metal supports IQ2_XXS expert weights during prefill and decode.
   Metal now decodes dense NVFP4 weights and applies the per-tensor scale
   on recurrent and shared expert projections, including Nemotron 3.5 Bolt.

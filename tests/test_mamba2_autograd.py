@@ -82,7 +82,7 @@ def experts(y, w, count):
     return (chosen * scores.softmax(-1).unsqueeze(-1)).sum(1) + shared @ w["ffn_down_shexp.weight"].T
 
 
-def nemotron_experts(y, cfg, w, layer):
+def nemotron_experts(y, cfg, w, layer, routes):
     # Evaluate every expert and use the selected probabilities only after
     # the projection. The bias affects membership but never the weights.
     used = cfg["expert_used_count"]
@@ -93,6 +93,8 @@ def nemotron_experts(y, cfg, w, layer):
     probs = logits.sigmoid() if gate == 2 else logits.softmax(dim=-1)
     bias = w.get("exp_probs_b.bias", w.get("exp_probs_b.weight", 0))
     keep = (probs + bias).argsort(dim=-1, descending=True, stable=True)[:, :count]
+    if routes is not None:
+        routes.extend({"pos": pos, "layer": layer, "experts": ids} for pos, ids in enumerate(keep.tolist()))
     mixing = probs * torch.zeros_like(probs).scatter_(1, keep, 1)
     if cfg.get("expert_weights_norm", True):
         mixing = mixing / mixing.sum(-1, keepdim=True)
@@ -108,7 +110,7 @@ def nemotron_experts(y, cfg, w, layer):
     return routed + shared @ w["ffn_down_shexp.weight"].T
 
 
-def reference(base, adapter=None, *, scores=False, round_cache=False):
+def reference(base, adapter=None, *, scores=False, round_cache=False, routes=None):
     info, weights = read_gguf(base)
     arch = info["general.architecture"]
     cfg = {k.removeprefix(arch + "."): v for k, v in info.items() if k.startswith(arch + ".")}
@@ -140,7 +142,7 @@ def reference(base, adapter=None, *, scores=False, round_cache=False):
         w = {k[len(prefix):]: v for k, v in weights.items() if k.startswith(prefix)}
         y = rms(x, w["attn_norm.weight"], eps)
         if arch == "nemotron_h_moe" and "ffn_gate_inp.weight" in w:
-            x = x + nemotron_experts(y, cfg, w, l)
+            x = x + nemotron_experts(y, cfg, w, l, routes)
             continue
         if arch == "nemotron_h" and "ffn_up.weight" in w:
             x = x + F.relu(y @ w["ffn_up.weight"].T).square() @ w["ffn_down.weight"].T
@@ -264,3 +266,35 @@ def test_nemotron_expert_scores(tmp_path, runner_bin, experts, picks, scale):
                 errors.extend(abs(value - ref[token].item()) for token, value in row)
             print(experts, gpu, bool(adapter), max(errors))
             assert max(errors) < 1e-4
+
+
+@pytest.mark.parametrize("extra, groups, scale, router", [
+    ([], 2, 2.5, None),
+    ([], 4, 2.5, "128,6"),
+    (["--latent", "16"], 2, 5, None),
+    (["--hetero", "--latent", "16"], 4, 5, None),
+    (["--latent", "16"], 4, 5, "512,22"),
+])
+def test_nemotron_moe_gradients(tmp_path, monkeypatch, extra, groups, scale, router):
+    """Check all four attention and both pairs of SSM projections across the frozen expert blocks."""
+    env = dict(os.environ, HYBRID_TEST_AMP=".45", HYBRID_TEST_STATE="8", HYBRID_TEST_GROUPS=str(groups),
+               HYBRID_TEST_EXTRA_SSM="1", HYBRID_TEST_GATING="2", HYBRID_TEST_WSCALE=str(scale),
+               LORA_ALPHA="4", LORA_TARGETS="mamba2")
+    if router:
+        env.update(HYBRID_TEST_EXPERTS=router, HYBRID_TEST_SELB="last")
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-hybrid.py", tmp_path / "model",
+                    "--arch", "nemotron_h_moe", *extra], env=env, check=True, stdout=subprocess.DEVNULL)
+    base = tmp_path / "model.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", base, tmp_path / "ad"],
+                   env=env, check=True, stdout=subprocess.DEVNULL)
+    adapter = tmp_path / "ad.full.gguf"
+    if router == "512,22":
+        # The finite-difference perturbations cross the top-22 boundary.
+        # Hold the reference picks fixed while still differentiating the scores.
+        routes = []
+        reference(base, adapter, routes=routes)
+        assert len(routes) == T and all(len(r["experts"]) == 22 for r in routes)
+        replay = tmp_path / "routes.jsonl"
+        replay.write_text("".join(json.dumps(r) + "\n" for r in routes))
+        monkeypatch.setenv("RUNNER_MOE_REPLAY", str(replay))
+    check_gradients(tmp_path, base, adapter, 16)

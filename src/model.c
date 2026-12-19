@@ -15037,11 +15037,11 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
     // removed sublayers (--remove-sublayer) train: the backward omits a removed branch as the forward does,
     // and the adapter has no slot on an absent projection; not on a hyper-connected residual
     else if (m->n_removed > 0 && m->hyper_conn) r = "removed sublayers on a hyper-connected residual";
-    // Granite H and Gated DeltaNet have separate recurrent backward paths. Dense Nemotron-H's single-sublayer
-    // blocks train (a Mamba-2 block's backward is lora_layer_bw_mamba2's, an attention or MLP block's the removed
-    // sublayer's, its squared-ReLU MLP lbw_relu2_*'s); nemotron_h_moe's gate-less experts are not in the backward
-    else if (m->nemotron_h && m->n_expert > 0)
-        r = "gate-less MoE experts (nemotron_h_moe)";
+    // Granite H and Gated DeltaNet have separate recurrent backward paths. Nemotron-H's single-sublayer blocks
+    // train (a Mamba-2 block's backward is lora_layer_bw_mamba2's, an attention or MLP block's the removed
+    // sublayer's, its squared-ReLU MLP lbw_relu2_*'s); nemotron_h_moe's MoE blocks take the shared MoE backward
+    // through the frozen sigmoid router and the frozen gate-less experts (routed and shared, lbw_moe_row_bw and
+    // lbw_shexp_bw), the latent pair and each layer's own expert width included
     // lfm2's short-convolution blocks train (lora_layer_bw_lfm2: shortconv.in_proj, the convolution, the C gate,
     // shortconv.out_proj); its attention blocks, dense FFNs and lfm2moe's sigmoid router with its selection bias are
     // the shared backward's
@@ -15062,7 +15062,6 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
              m->expert_gating != EXPERT_GATE_SOFTMAX_WEIGHT && m->expert_gating != EXPERT_GATE_SIGMOID)
         r = "MoE router gating other than softmax or sigmoid";
     else if (m->n_expert > 0 && m->n_expert_groups > 1) r = "group-limited MoE routing";
-    else if (m->n_expert > 0 && m->ffn_relu2) r = "gate-less MoE experts";
     else if (m->kv_q8) r = "q8 KV cache (use --kv f16)";
     // the backward reads K and V rows as f16 (or f32 under --train-kv-f32):
     // k8v4 and fp4 caches reached it and their blocks were read as f16, a
@@ -15119,10 +15118,10 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
             r = "MoE router or expert biases";
         else if (ffn && ly->n_expert > 0 && !ly->moe_gemma && ly->post_ffn_norm_w) r = "MoE with a post-FFN norm";
         else if (ffn && ly->n_expert > 0 && ly->ple_gate) r = "MoE with per-layer embeddings";
-        // a gated SiLU shared expert, with or without its scalar sigmoid gate, is in the backward (lbw_shexp_bw);
-        // the gate-less squared-ReLU one (nemotron_h_moe) is not
+        // a gated SiLU shared expert, with or without its scalar sigmoid gate, and the gate-less squared-ReLU one
+        // (nemotron_h_moe) are in the backward (lbw_shexp_bw); a gate-less shared expert of any other activation is not
         else if (ffn && ly->n_expert > 0 && (ly->w_up_shexp || ly->w_down_shexp) &&
-                 !(ly->w_gate_shexp && ly->w_up_shexp && ly->w_down_shexp))
+                 !(ly->w_up_shexp && ly->w_down_shexp && (ly->w_gate_shexp || m->ffn_relu2)))
             r = "MoE shared expert without a gate projection";
         // R8.27: gate-less is in the backward for xIELU (Apertus) and the squared ReLU (Nemotron-H)
         else if (ffn && ly->n_expert == 0 &&
@@ -15611,7 +15610,7 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s,
     // buffers below stay one element wide for it.
     bool moe = ly->n_expert > 0;
     int ne_x = moe ? ly->n_expert : 0, used = moe ? m->n_expert_used : 0;
-    int nfe = moe ? m->n_ff_exp : 0;
+    int nfe = moe ? moe_expert_ff(m, ly) : 0;
     // gemma-4's dual-branch FFN keeps its dense branch beside the experts: the dense planes are full width
     const bool gem = moe && ly->moe_gemma;
     if (moe && !gem) nff = 1;
@@ -15707,13 +15706,17 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s,
     int   *msel  = moe ? malloc(sizeof(int) * (size_t)T * used) : NULL;
     float *mselw = moe ? malloc(sizeof(float) * (size_t)T * used) : NULL;
     float *mprob = moe ? malloc(sizeof(float) * (size_t)T * ne_x) : NULL;
-    float *mg    = moe ? malloc(sizeof(float) * (size_t)T * used * nfe) : NULL;
+    // Squared-ReLU experts have no gate. Avoid a second T x used x nfe plane.
+    const bool expert_gate = moe && !m->ffn_relu2;
+    float *mg    = expert_gate ? malloc(sizeof(float) * (size_t)T * used * nfe) : NULL;
     float *mu    = moe ? malloc(sizeof(float) * (size_t)T * used * nfe) : NULL;
     float *mh    = moe ? malloc(sizeof(float) * (size_t)nfe) : NULL;
     float *mdh   = moe ? malloc(sizeof(float) * (size_t)nfe) : NULL;
-    float *mdg   = moe ? malloc(sizeof(float) * (size_t)nfe) : NULL;
+    float *mdg   = expert_gate ? malloc(sizeof(float) * (size_t)nfe) : NULL;
     float *mdu   = moe ? malloc(sizeof(float) * (size_t)nfe) : NULL;
-    float *md    = moe ? malloc(sizeof(float) * (size_t)E) : NULL;
+    // One down row and, for LatentMoE, the two latent adjoints reused across rows.
+    size_t md_width = (size_t)E + (ly->ffn_latent_down ? 2u * (size_t)m->moe_latent : 0);
+    float *md    = moe ? malloc(sizeof(float) * md_width) : NULL;
     float *mdr   = moe ? malloc(sizeof(float) * (size_t)ne_x) : NULL;
     float *dqg   = q35 ? malloc(sizeof(float) * (size_t)T * 2 * q_dim) : NULL;
     float *dbr   = malloc(szE);   // a branch output's gradient, per window
@@ -15738,8 +15741,8 @@ NUM_STAGE bool lbw_state_init(model_t *m, int l, int T, float *dx, lbw_state *s,
               (!vnorm || (vpre && dvn)) &&
               (!ple || (xpost && ptt && pga && puu && pdu && pdg && pdx)) &&
               (!wide || hc_mid) &&
-              (!moe || (used <= MOE_USED_MAX && msel && mselw && mprob && mg && mu && mh &&
-                        mdh && mdg && mdu && md && mdr)) &&
+              (!moe || (used <= MOE_USED_MAX && msel && mselw && mprob && mu && mh && mdh &&
+                        (!expert_gate || (mg && mdg)) && mdu && md && mdr)) &&
               // the absorbed form never trains (a training load is naive: mla_naive_reason)
               (!mla || (mla_buf && !m->mla_absorb && kv_dim == q_dim)) && (!gem || gbuf);
     // the per-layer output scale multiplies the whole residual stream after
@@ -16101,13 +16104,23 @@ NUM_STAGE void lbw_moe_recompute(model_t *m, int T, lbw_state *s) {
             // layer has one, picks the experts and weighs none)
             for (int e = 0; e < ne_x; e++) pr[e] = sigmoid_f(pr[e]);
         }
+        // LatentMoE (nemotron_h_moe's Super and Bolt): the experts read the normed input projected to the latent
+        // width (moe_ffn); a gate-less expert (relu(up)^2) has its up alone
+        const int Ew = moe_expert_dim(m, ly);
+        const float *xe = x2;
+        if (ly->ffn_latent_down) {
+            matvec_b(m->tp, m->moe_lat, Ew, ly->ffn_latent_down, x2, E, E, Ew, NULL, 1);
+            xe = m->moe_lat;
+        }
         for (int k = 0; k < used; k++) {
-            gguf_tensor gv = moe_expert_weight(ly, 0, sl[k], E, nfe);
-            gguf_tensor uv = moe_expert_weight(ly, 1, sl[k], E, nfe);
-            matvec_b(m->tp, mg + ((size_t)t * used + k) * nfe, nfe, &gv, x2,
-                     E, E, nfe, NULL, 1);
-            matvec_b(m->tp, mu + ((size_t)t * used + k) * nfe, nfe, &uv, x2,
-                     E, E, nfe, NULL, 1);
+            if (mg) {
+                gguf_tensor gv = moe_expert_weight(ly, 0, sl[k], Ew, nfe);
+                matvec_b(m->tp, mg + ((size_t)t * used + k) * nfe, nfe, &gv, xe,
+                         Ew, Ew, nfe, NULL, 1);
+            }
+            gguf_tensor uv = moe_expert_weight(ly, 1, sl[k], Ew, nfe);
+            matvec_b(m->tp, mu + ((size_t)t * used + k) * nfe, nfe, &uv, xe,
+                     Ew, Ew, nfe, NULL, 1);
         }
     }
 }
@@ -16508,7 +16521,8 @@ NUM_STAGE void lbw_ple_branch(model_t *m, int l, int T, float *dx, lbw_state *s,
 NUM_STAGE void lbw_expert_down(model_t *m, const gguf_tensor *w,
                                const float *g, const float *u, float *h, float *out,
                                int nfe, int E) {
-    for (int j = 0; j < nfe; j++) h[j] = gated_act(m->ffn_act, g[j], u[j]);
+    if (m->ffn_relu2 && !g) lbw_relu2_fw(u, h, nfe);   // nemotron_h_moe: relu(up)^2 (moe_expert_act_row)
+    else for (int j = 0; j < nfe; j++) h[j] = gated_act(m->ffn_act, g[j], u[j]);
     matvec_b(m->tp, out, E, w, h, nfe, nfe, E, NULL, 1);
 }
 
@@ -16533,27 +16547,49 @@ NUM_STAGE bool lbw_moe_row_bw(model_t *m, lbw_state *s, int t, const float *save
     const int *sl = msel + (size_t)t * used;
     const float *sw = mselw + (size_t)t * used;
     float sk[MOE_USED_MAX];
+    // LatentMoE: y = latent_up(sum_k w_k e_k(latent_down(x2))), so the experts' output gradient is latent_up^T dy
+    // and their input gradient goes back through latent_down^T (the router reads x2 itself); dL/dw_k = (latent_up^T
+    // dy) . e_k. Ew is the width the experts read and write
+    const int Ew = moe_expert_dim(m, ly);
+    const bool latent = ly->ffn_latent_down != NULL, gateless = m->ffn_relu2;
+    const float *dye = dyt;
+    float *dxe = dx2;
+    if (latent) {
+        float *dyl = md + E;
+        dxe = dyl + Ew;
+        memset(dyl, 0, sizeof(float) * 2u * (size_t)Ew);
+        if (!matvec_t(m, ly->ffn_latent_up, dyt, dyl, Ew, E, 1)) return false;
+        dye = dyl;
+    }
     for (int k = 0; k < used; k++) {
-        gguf_tensor gv = moe_expert_weight(ly, 0, sl[k], E, nfe);
-        gguf_tensor uv = moe_expert_weight(ly, 1, sl[k], E, nfe);
-        gguf_tensor dvw = moe_expert_weight(ly, 2, sl[k], E, nfe);
-        const float *gk = mg + ((size_t)t * used + k) * nfe;
+        gguf_tensor uv = moe_expert_weight(ly, 1, sl[k], Ew, nfe);
+        gguf_tensor dvw = moe_expert_weight(ly, 2, sl[k], Ew, nfe);
+        const float *gk = gateless ? NULL : mg + ((size_t)t * used + k) * nfe;
         const float *uk = mu + ((size_t)t * used + k) * nfe;
-        const float *down = saved_down ? saved_down + (size_t)k * E : md;
-        if (!saved_down) lbw_expert_down(m, &dvw, gk, uk, mh, md, nfe, E);
+        const float *down = saved_down ? saved_down + (size_t)k * Ew : md;
+        if (!saved_down) lbw_expert_down(m, &dvw, gk, uk, mh, md, nfe, Ew);
         float acc = 0.0f;
-        for (int i = 0; i < E; i++) acc = fmaf(dyt[i], down[i], acc);
+        for (int i = 0; i < Ew; i++) acc = fmaf(dye[i], down[i], acc);
         sk[k] = acc;
         memset(mdh, 0, sizeof(float) * (size_t)nfe);
-        if (!matvec_t(m, &dvw, dyt, mdh, nfe, E, 1)) return false;
+        if (!matvec_t(m, &dvw, dye, mdh, nfe, Ew, 1)) return false;
+        if (gateless) {
+            // nemotron_h_moe: h = relu(u)^2, du = w dh 2 max(u, 0) (lbw_relu2_bw), the up site alone
+            for (int j = 0; j < nfe; j++) mdh[j] *= sw[k];
+            lbw_relu2_bw(uk, mdh, mdu, nfe);
+            if (!matvec_t(m, &uv, mdu, dxe, Ew, nfe, 1)) return false;
+            continue;
+        }
+        gguf_tensor gv = moe_expert_weight(ly, 0, sl[k], Ew, nfe);
         for (int j = 0; j < nfe; j++) {
             float dh = sw[k] * mdh[j];
             mdg[j] = dh * uk[j] * act_d(m->ffn_act, gk[j]);
             mdu[j] = dh * act_f(m->ffn_act, gk[j]);
         }
-        if (!matvec_t(m, &gv, mdg, dx2, E, nfe, 1) ||
-            !matvec_t(m, &uv, mdu, dx2, E, nfe, 1)) return false;
+        if (!matvec_t(m, &gv, mdg, dxe, Ew, nfe, 1) ||
+            !matvec_t(m, &uv, mdu, dxe, Ew, nfe, 1)) return false;
     }
+    if (latent && !matvec_t(m, ly->ffn_latent_down, dxe, dx2, E, Ew, 1)) return false;
     memset(mdr, 0, sizeof(float) * (size_t)ne_x);
     if (m->expert_gating == EXPERT_GATE_SIGMOID) {
         // w_k = c * p_k / D over the selected experts (expert_norm_w; D their summed p, clamped below at the
@@ -16593,6 +16629,14 @@ NUM_STAGE bool lbw_moe_row_bw(model_t *m, lbw_state *s, int t, const float *save
 static bool lbw_shexp_bw(model_t *m, const layer_t *ly, float gate, const float *g,
                          const float *dy, float *dx, float *dh, float *dp) {
     int E = m->n_embd, nf = m->n_ff_shexp;
+    if (m->ffn_relu2 && !ly->w_gate_shexp) {
+        // nemotron_h_moe's gate-less shared expert (shexp_project): down(relu(up)^2), always on, no scalar gate; the
+        // up output is m->shexp_u from the recompute
+        memset(dh, 0, sizeof(float) * (size_t)nf);
+        if (!matvec_t(m, ly->w_down_shexp, dy, dh, nf, E, 1)) return false;
+        lbw_relu2_bw(m->shexp_u, dh, dh, nf);
+        return matvec_t(m, ly->w_up_shexp, dh, dx, E, nf, 1);
+    }
     float dw = 0.0f;
     for (int i = 0; i < E; i++) dw += dy[i] * m->shexp_o[i];
     float dz = dw * gate * (1.0f - gate);

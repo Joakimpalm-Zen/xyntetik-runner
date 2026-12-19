@@ -460,14 +460,17 @@ The backward also supports Flint's sigmoid router, attention sinks
 and selection bias, and the gated shared experts in Flint and DeepSeek-V2-Lite.
 Weights in the router and experts stay frozen. On Granite 4.0 H and dense Nemotron-H, CPU and Metal
 train LoRA adapters on Mamba-2 input and output projections, attention
-and dense feed-forward projections. On LFM2 and LFM2.5 (`lfm2`, `lfm2moe`),
+and dense feed-forward projections. Nemotron-H MoE trains the same
+Mamba-2 and attention projections. Gradients pass through the frozen
+router, routed and shared experts and any latent projections.
+On LFM2 and LFM2.5 (`lfm2`, `lfm2moe`),
 adapters can target attention and dense feed-forward projections as well
 as each convolution block's `shortconv.in_proj` and `shortconv.out_proj`.
 On `lfm2moe`, gradients flow through the sigmoid router and frozen experts.
 With `--train-gpu` on Metal, the recurrent scan and convolution run on
 the CPU. Unsupported cases include
 adapters on the experts, group-limited routing, biases added to router
-logits or expert outputs, gate-less shared experts, Nemotron-H MoE and
+logits or expert outputs, gate-less shared experts other than Nemotron-H’s and
 the derived-K cache layout. Every covered shape is pinned by the finite-difference gate in
 `make test` on a fixture that carries it, and by a directional derivative
 over the whole adapter that averages out the f16 cache staircase.
@@ -3429,7 +3432,7 @@ front kernel, so decode slows: 117 to 44 tok/s on that 135M (still above the CPU
 and 9.8 to 8.3 tok/s on Llama-3.2-3B Q4_K_M with a rank-16 adapter on Q and V of every
 block (the CPU decodes it at 5.7). Prefill barely moves in either case. On Gemma 4 MoE, CPU and Metal
 apply adapters to attention and the dense feed-forward branch. On Granite 4.0 H
-and dense Nemotron-H, CPU and Metal also apply adapters to the Mamba-2
+and Nemotron-H, CPU and Metal also apply adapters to the Mamba-2
 projections `ssm_in` and `ssm_out`. Use `--gpu off` on CUDA builds for
 these adapters. On LFM2 and LFM2.5 (`lfm2`, `lfm2moe`), CPU and Metal also apply
 adapters to each convolution block's `shortconv.in_proj` and `shortconv.out_proj`,
