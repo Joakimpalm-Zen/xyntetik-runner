@@ -318,6 +318,44 @@ def test_train_gpu_on_metal_matches_cpu_within_rounding(runner_bin, base, tmp_pa
         assert prod[k] == 0, (k, prod)
 
 
+@pytest.mark.parametrize("objective", ["ce", "dpo"])
+def test_metal_training_objectives_and_resume(runner_bin, base, tmp_path, objective):
+    """Check both objectives and restore CPU AdamW state on the CE path."""
+    if _gpu_backend(runner_bin) != "metal":
+        pytest.skip("the Metal backend's training products")
+    data = base / "data.jsonl"
+    if objective == "dpo":
+        data = tmp_path / "pairs.jsonl"
+        data.write_text(json.dumps({"prompt": "the runner trains", "chosen": " the adapter",
+                                    "rejected": " the corpus"}) + "\n" +
+                        json.dumps({"prompt": "the adapter learns", "chosen": " the corpus",
+                                    "rejected": " the runner"}) + "\n")
+    args = [runner_bin, "train", data, "-m", base / "base.gguf", "--steps", "4",
+            "--save-every", "2", "--lr", "3e-3", "-s", "19", "-t", "2"]
+    if objective == "dpo":
+        args += ["--dpo"]
+
+    def train(name, *extra):
+        out = tmp_path / (name + ".gguf")
+        p = subprocess.run([*args, "--out", out, *extra], capture_output=True, timeout=180)
+        assert p.returncode == 0, p.stderr
+        rec = json.loads(pathlib.Path(str(out) + ".train.json").read_bytes())
+        if "--train-gpu" in extra:
+            prod = rec["products"]
+            assert prod["device"] == "metal" and prod["tensors_on_device"] > 0
+            assert prod["tensors_on_cpu"] == prod["resident_adam_steps"] == 0
+        if objective == "dpo":
+            assert rec["objective"] == "dpo"
+        return out.read_bytes(), [json.loads(line)["loss"] for line in p.stdout.splitlines()]
+
+    cpu, ref = train("cpu")
+    gpu, got = train("metal", "--train-gpu")
+    assert len(got) == 4 and got == ref and gpu == cpu
+    if objective == "ce":
+        resumed, tail = train("resumed", "--train-gpu", "--resume", tmp_path / "metal.gguf.step-00002")
+        assert tail == got[2:] and resumed == gpu
+
+
 def test_metal_failure_returns_each_tensor_to_the_cpu(runner_bin, base, tmp_path):
     if _gpu_backend(runner_bin) != "metal":
         pytest.skip("the Metal backend's training products")
