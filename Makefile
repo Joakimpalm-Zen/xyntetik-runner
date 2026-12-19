@@ -5321,6 +5321,10 @@ ifeq ($(GPU_SRC),src/metal.m)
 	@# device mode (the CPU lines above have both fixtures)
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-apertus-train.gguf test-lora-apertus.full.gguf
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-apertus-wide.gguf test-lora-apertus-wide.full.gguf stiff
+	@# olmo2 (OLMo 2 and OLMo 3): Metal's trainer runs the weight products alone and attention on the host's
+	@# KV rows, f32 under kvf32 (--train-kv-f32 beside --train-gpu), so its CPU gate holds a device step's gradient
+	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-olmo2.gguf test-lora-olmo2.full.gguf strict,kvf32,slots
+	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-olmo2-plain.gguf test-lora-olmo2-plain.full.gguf strict,kvf32,slots
 endif
 	./$(TEST_MVT)
 	./$(TEST_MVT) test-q8.gguf
@@ -5954,6 +5958,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_nonfinite_records.py \
     tests/test_nonfinite_responses.py \
     tests/test_nvfp4_scale.py \
+    tests/test_olmo2_autograd.py \
     tests/test_olmo2_cpu.py \
     tests/test_olmo2_template.py \
     tests/test_olmo3_template.py \
@@ -6674,7 +6679,7 @@ test-cuda-ink2-dense-group: runner
 # passes without ever running them; this target provides the file, requires
 # the packages and allows no skip but the one macOS-only refusal.
 ANCHOR_TESTS = tests/test_gold_logits.py tests/test_act_trace.py tests/test_deepseek2_autograd.py tests/test_deltanet_autograd.py tests/test_flint_autograd.py tests/test_gemma4_autograd.py tests/test_k2_horizon_autograd.py tests/test_lfm2_autograd.py tests/test_mamba2_autograd.py tests/test_mellum_autograd.py \
-               tests/test_muse_autograd.py tests/test_kld_compare.py tests/test_draft_lookup.py \
+               tests/test_muse_autograd.py tests/test_olmo2_autograd.py tests/test_kld_compare.py tests/test_draft_lookup.py \
                tests/test_difftok.py tests/test_receipts.py tests/test_sign_model.py \
                tests/test_oms.py
 test-anchors: runner test.gguf $(TEST_LORA_GRAD) $(DIFFTOK)

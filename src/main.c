@@ -1635,9 +1635,9 @@ static void usage_train_to(FILE *f) {
         "                 is a variant with the -m file's layout and every other\n"
         "                 byte unchanged; quantize it afterwards with --rewrite\n"
         "                 --quant. CPU only\n"
-        "  --kv-f32       an f32 KV cache for this run (CPU only), so the\n"
-        "                 gradient matches fp32 autograd (--kv f32 is the\n"
-        "                 same cache for inference)\n"
+        "  --kv-f32       keep the training KV cache in f32 on the host.\n"
+        "                 Works with CPU and Metal training products.\n"
+        "                 Use --kv f32 for inference.\n"
         "  --unlearn REC  retrain without some rows (R17.9): the recipe of the\n"
         "                 training record REC, from -m, on DATA (REC's data,\n"
         "                 JSONL rows) with every line of --drop removed; the\n"
@@ -3400,7 +3400,7 @@ static bool cli_parse(cli_opts *o, int argc, char **argv, int *rc) {
                 return false;
             }
         }
-        else if (!strcmp(a, "--train-kv-f32") && recipe_flag(o, a)) { o->train_kv_f32 = true; o->mp.kv_f32 = true; }
+        else if (!strcmp(a, "--train-kv-f32")) { o->train_kv_f32 = true; o->mp.kv_f32 = true; }
         else if (!strcmp(a, "--train-gpu-budget")) {
             o->train_gpu_budget = u64_arg(a, cli_next(a, argc, argv, &i));
             if (!o->train_gpu_budget) {
@@ -5993,10 +5993,23 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
         fprintf(stderr, "error: DPO training does not cover inkling2_loop yet\n");
         return false;
     }
-    if (o->train_kv_f32 && (o->train_gpu || rt->m.gpu || !rt->m.kv_f32)) {
-        fprintf(stderr, "error: --train-kv-f32 keeps an f32 KV cache on the CPU path only "
-                "(run with --gpu off, without --train-gpu, without --kv q8, k8v4 or fp4)\n");
-        return false;
+    // Metal offloads the weight products. Attention still uses the host KV rows.
+    // CUDA training attention reads f16 rows on the device.
+    if (o->train_kv_f32) {
+#ifndef RUNNER_GPU_METAL
+        if (o->train_gpu) {
+            fprintf(stderr, "error: --train-kv-f32 keeps an f32 KV cache on the CPU path only "
+                    "with this backend. Run without --train-gpu.\n");
+            return false;
+        }
+#endif
+        // Check the requested format too. Unsupported head widths can
+        // discard a compressed cache before the model reports its format.
+        if (rt->m.gpu || !rt->m.kv_f32 || o->mp.kv_q8 || o->mp.kv_split || o->mp.kv_fp4) {
+            fprintf(stderr, "error: --train-kv-f32 keeps an f32 KV cache on the host. "
+                    "Use --gpu off and omit --kv q8, k8v4 or fp4.\n");
+            return false;
+        }
     }
     if (o->train_full && !rt->m.gpu) return train_full_prepare(o, rt);
     if (rt->m.gpu) {
@@ -6041,15 +6054,15 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
     // heads, the recompute, the transposed products) on the device. Asked
     // for by name, so no device is an error, not a quiet CPU run.
     if (o->train_gpu) {
-        // olmo2 (R4.50.5): CUDA runs its forward, but its gradient gate (test-lora-grad slots,kvf32) needs
-        // the f32 KV rows the GPU trainer does not keep (--train-kv-f32 is the CPU's): with f16 rows the
-        // finite differences leave 63 of 168 coordinates unresolved on the fixture, so no gate holds a
-        // device step's gradient yet
+#ifndef RUNNER_GPU_METAL
+        // OLMo's gradient check requires f32 KV rows. Metal can run the
+        // device products in that check with attention on the host.
         if (rt->m.ad && rt->m.ad->id == ARCH_OLMO2) {
             fprintf(stderr, "error: --train-gpu: olmo2's backward runs on the CPU only: its gradient gate needs "
                     "f32 KV rows, which the GPU trainer does not keep yet; train without --train-gpu\n");
             return false;
         }
+#endif
         rt->m.train_gpu_budget = o->train_gpu_budget;
         if (!gpu_train_init(&rt->m)) {
             // a budget the device cannot give has said so itself
@@ -10210,6 +10223,10 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
     if (o->train_gpu_budget && !o->train_gpu) {
         fprintf(stderr, "error: --train-gpu-budget sets --train-gpu's device "
                 "memory; pass it with --train-gpu\n");
+        return 1;
+    }
+    if (o->train_kv_f32 && !o->train_path && !o->dpo_path) {
+        fprintf(stderr, "error: --train-kv-f32 requires --train or --train-dpo\n");
         return 1;
     }
     if (o->recipe_flag && !o->train_path) {

@@ -5,6 +5,10 @@
   [LoRA training](docs/lora.md#training-on-the-gpu---train-gpu) with `--train-gpu` now
   runs supported forward and backward weight products on Metal. The training
   record reports the split between Metal and CPU. AdamW stays on CPU.
+  OLMo 2 and 3 support LoRA training on Metal. Cross-entropy and DPO training can use
+  `--kv-f32` to keep attention keys and values in f32 on the host
+  while Metal computes the weight products. Runner rejects a conflicting
+  compressed cache request even if the head width prevents compression.
   Inkling 2 Mini can train dense and expert products on Metal.
   A bounded cache holds decoded expert weights on the device. The
   CPU recomputes outputs at risk of rounding differently.

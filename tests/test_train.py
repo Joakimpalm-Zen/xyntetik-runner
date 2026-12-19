@@ -318,8 +318,8 @@ def test_train_gpu_on_metal_matches_cpu_within_rounding(runner_bin, base, tmp_pa
         assert prod[k] == 0, (k, prod)
 
 
-@pytest.mark.parametrize("objective", ["ce", "dpo"])
-def test_metal_training_objectives_and_resume(runner_bin, base, tmp_path, objective):
+@pytest.mark.parametrize("objective,kv", [("ce", "f16"), ("dpo", "f16"), ("ce", "f32"), ("dpo", "f32")])
+def test_metal_training_objectives_and_resume(runner_bin, base, tmp_path, objective, kv):
     """Check both objectives and restore CPU AdamW state on the CE path."""
     if _gpu_backend(runner_bin) != "metal":
         pytest.skip("the Metal backend's training products")
@@ -335,11 +335,15 @@ def test_metal_training_objectives_and_resume(runner_bin, base, tmp_path, object
     if objective == "dpo":
         args += ["--dpo"]
 
+    if kv == "f32":
+        args += ["--kv-f32"]
+
     def train(name, *extra):
         out = tmp_path / (name + ".gguf")
         p = subprocess.run([*args, "--out", out, *extra], capture_output=True, timeout=180)
         assert p.returncode == 0, p.stderr
         rec = json.loads(pathlib.Path(str(out) + ".train.json").read_bytes())
+        assert rec["kv_cache"] == kv
         if "--train-gpu" in extra:
             prod = rec["products"]
             assert prod["device"] == "metal" and prod["tensors_on_device"] > 0

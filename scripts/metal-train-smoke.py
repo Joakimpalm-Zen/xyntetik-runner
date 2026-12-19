@@ -50,10 +50,12 @@ def run(cmd, profile=False):
     return p.stdout, err
 
 
-def train(runner, model, base_sha, data, arm):
+def train(runner, model, base_sha, data, arm, *, kv_f32=False):
     adapter = data.parent / (arm + ".gguf")
     args = [runner, "train", data, "-m", model, "--steps", "4", "--ctx", "16",
             "--lora-rank", "8", "-s", "19", "--out", adapter]
+    if kv_f32:
+        args.append("--train-kv-f32")
     if arm == "metal":
         args.append("--train-gpu")
     raw, err = run(args, profile=True)
@@ -166,14 +168,19 @@ def verify(args, base_sha, tmp, architecture):
     ids = tmp / "ids.json"
     ids.write_text(json.dumps(tokens), encoding="utf-8")
     runner, model = args.runner, args.model
-    cpu, ca, cr, _ = train(runner, model, base_sha, data, "cpu")
-    metal, ma, mr, counts = train(runner, model, base_sha, data, "metal")
+    kv_f32 = architecture == "olmo2"
+    cpu, ca, cr, _ = train(runner, model, base_sha, data, "cpu", kv_f32=kv_f32)
+    metal, ma, mr, counts = train(runner, model, base_sha, data, "metal", kv_f32=kv_f32)
     require(mr["determinism"] == "gpu-within-tolerance", "unexpected replay class")
     prod = mr.get("products", {})
     require(prod.get("device") == "metal" and prod["tensors_on_device"] > 0
             and prod["device_bytes"] > 0 and len(counts) == 4 and all(int(f) > 0 and int(b) > 0 for f, b in counts),
             "missing Metal forward or backward products")
     details = {}
+    if kv_f32:
+        require(cr.get("kv_cache") == mr.get("kv_cache") == "f32",
+                "OLMo training requires f32 KV rows in both receipts")
+        details["kv_cache"] = "f32"
     if architecture == "inkling2_loop":
         ink = prod.get("inkling2", {})
         require(ink.get("route") == "reference", "missing Inkling 2 placement record")

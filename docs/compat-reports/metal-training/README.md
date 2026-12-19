@@ -46,6 +46,9 @@ after checking that both change the scores. For DeepSeek2 the control
 uses the same adapter at `--lora-scale 0` so all three scores use the
 expanded attention cache. Plain inference uses a different layout.
 
+- For OLMo 2 and OLMo 3, the script requests `--train-kv-f32` on
+  both paths. It checks both training records for `kv_cache` set to
+  `f32` before recording the cache precision in the report.
 - `weight_placement` describes the recorded weight products. The host
   handles the optimizer. A mixed run leaves some weights on CPU.
 - When a report includes `reload_gpu_layers`, pass that number to

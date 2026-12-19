@@ -253,8 +253,14 @@ On Apple silicon with macOS 15 or later, use `runner train DATA -m MODEL
 --train-gpu --out adapter.gguf`. Runner uses Metal for the forward pass,
 recomputation and transposed weight products of supported tensors. The
 attention backward pass, Gated DeltaNet recurrence and AdamW optimizer
-stay on CPU. The model's training restrictions still apply. In particular,
-OLMo 2 and 3 need CPU training.
+stay on CPU. The model's training restrictions still apply.
+
+OLMo 2 and 3 support Metal training. The default cache stores keys
+and values in f16 on the host. For f32 rows use `runner train` with
+`--train-gpu --kv-f32`. Both cross-entropy and DPO training can
+use this cache on CPU and Metal. The Metal verification script requests f32
+on both CPU and Metal to match the gradient checks. CUDA training
+for these architectures remains unavailable.
 
 Inkling 2 Mini uses a mix of Metal and CPU. Metal runs dense float32
 projections, gates and the output head in the reference implementation's

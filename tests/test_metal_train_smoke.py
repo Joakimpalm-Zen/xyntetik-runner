@@ -255,3 +255,20 @@ def test_nemochonk_rejects_host_or_unreported_expert_products(monkeypatch):
     for invalid in (dict(prod, tensors_on_cpu=1), dict(prod, cpu_bytes=17), {}):
         with pytest.raises(SystemExit, match="NemoChonk"):
             check(invalid, counts)
+
+
+def test_olmo2_keeps_f32_kv_rows_on_both_training_paths(runner_bin, tmp_path):
+    caps = json.loads(subprocess.check_output([runner_bin, "--info", "caps"]))
+    if (caps.get("gpu") or {}).get("backend") != "metal":
+        pytest.skip("the Metal training smoke needs an Apple GPU")
+    model = tmp_path / "olmo.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-olmo2.py", model], check=True)
+    p = subprocess.run([sys.executable, SCRIPT, "--model", model, "--runner", runner_bin],
+                       capture_output=True, timeout=180, cwd=tmp_path)
+    assert p.returncode == 0, p.stderr.decode(errors="replace")
+    report = json.loads(p.stdout)
+    assert report["status"] == "pass" and report["kv_cache"] == "f32"
+    assert report["device"] == report["adapter_backend"] == "metal"
+    assert report["tensors_on_device"] > 0 and report["tensors_on_cpu"] == 0
+    assert report["loss_metal"] == report["loss_cpu"]
+    assert report["adapter_sha256"] == report["cpu_adapter_sha256"]
