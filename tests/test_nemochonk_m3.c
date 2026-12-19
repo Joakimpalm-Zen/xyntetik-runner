@@ -535,24 +535,18 @@ static void test_metal_buffer_lifetime(void) {
 }
 #endif
 
-static void test_end_to_end_hot_warm_invariance(void) {
-#ifdef RUNNER_GPU_METAL
-    test_metal_buffer_lifetime();
-#endif
-    char dir_tmpl[] = "/tmp/test-nemochonk-m3-XXXXXX";
-    char *dir = mkdtemp(dir_tmpl);
-    assert(dir);
-
-    const int D = 64, FF = 128, V = 128;
+// Synthetic GDP, MQA, dense FFN, shortcut MoE and MTP blocks shared with the adapter CLI tests.
+enum { M3_VOCAB = 128, M3_EXPERTS = 16 };
+static void nc_m3_synth(const char *dir, const char *out_path) {
+    const int D = 64, FF = 128, V = M3_VOCAB;
     const int H_mqa = 4, HKV = 1, HD = 32;
     const int IDX_H = 2, IDX_D = 32;
     const int GDP_H = 2, GDP_QK = 32, GDP_V = 32, GDP_K = 4;
-    const int E = 16, E_USED = 4, E_FF = 64, LAT = 32;
+    const int E = M3_EXPERTS, E_USED = 4, E_FF = 64, LAT = 32;
 
-    char params_path[512], st_path[512], out_path[512];
+    char params_path[512], st_path[512];
     snprintf(params_path, sizeof params_path, "%s/params.json", dir);
     snprintf(st_path, sizeof st_path, "%s/consolidated.safetensors", dir);
-    snprintf(out_path, sizeof out_path, "%s/m3-synth.gguf", dir);
 
     FILE *pf = fopen(params_path, "wb");
     assert(pf);
@@ -685,6 +679,27 @@ static void test_end_to_end_hot_warm_invariance(void) {
         .no_mtp = false,
     };
     assert(nemochonk_derive_ingest(&dopts) == 0);
+}
+
+// the derive source nc_m3_synth wrote into dir, and dir
+static void nc_m3_synth_clean(const char *dir) {
+    char p[600];
+    snprintf(p, sizeof p, "%s/consolidated.safetensors", dir); unlink(p);
+    snprintf(p, sizeof p, "%s/params.json", dir); unlink(p);
+    rmdir(dir);
+}
+
+static void test_end_to_end_hot_warm_invariance(void) {
+#ifdef RUNNER_GPU_METAL
+    test_metal_buffer_lifetime();
+#endif
+    char dir_tmpl[] = "/tmp/test-nemochonk-m3-XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    assert(dir);
+    char out_path[512];
+    snprintf(out_path, sizeof out_path, "%s/m3-synth.gguf", dir);
+    nc_m3_synth(dir, out_path);
+    const int V = M3_VOCAB;
 
     const int n_toks = 12;
     const int32_t toks[12] = { 1, 41, 52, 63, 74, 85, 96, 107, 118, 45, 58, 79 };
@@ -756,7 +771,7 @@ static void test_end_to_end_hot_warm_invariance(void) {
 #endif
 
     // An all-hot request with --gpu off must still count every MoE layer on the host.
-    run_model_arm(out_path, E, true, true, toks, n_toks, lg_arm, V);
+    run_model_arm(out_path, M3_EXPERTS, true, true, toks, n_toks, lg_arm, V);
     assert(memcmp(lg_base, lg_arm, sizeof(float) * total_f) == 0);
 
     long bufs_after = gpu_live_buffers();
@@ -773,14 +788,21 @@ static void test_end_to_end_hot_warm_invariance(void) {
     snprintf(rm_path, sizeof rm_path, "%s.derive.json", out_path); unlink(rm_path);
     snprintf(rm_path, sizeof rm_path, "%s.README.md", out_path); unlink(rm_path);
     unlink(out_path);
-    unlink(st_path);
-    unlink(params_path);
-    rmdir(dir);
+    nc_m3_synth_clean(dir);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     test_stdout_by_line();
     f16_init();
+    if (argc == 3 && !strcmp(argv[1], "--write-fixture")) {
+        char dir_tmpl[] = "test-nemochonk-fixture-XXXXXX";
+        char *dir = mkdtemp(dir_tmpl);
+        assert(dir);
+        nc_m3_synth(dir, argv[2]);
+        nc_m3_synth_clean(dir);
+        printf("wrote %s\n", argv[2]);
+        return 0;
+    }
 
     test_mxfp4_canonical_zero_ulp();
     test_gdp_recurrence_and_wy();

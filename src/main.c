@@ -5542,6 +5542,8 @@ static int run_adapt_info(const cli_opts *o, cli_run *rt) {
     // inkling2_loop: Metal's fast route adds the deltas on the device (dev_lora); elsewhere they are host code
     bool can_device = can_s && gpu_there && (!rt->m.ink2 || model_inkling2_lora_device(&rt->m)) &&
                       (!rt->m.qwen35 || gpu_qwen35_ok());
+    // nemochonk's device routes (Metal, CUDA) apply no adapter delta: whatever its host engine serves stays host-only
+    if (rt->m.nemochonk) can_device = false;
 #ifdef RUNNER_GPU_METAL
     // Metal can serve the direct query projection, but not the split q-lora pair.
     if (rt->m.deepseek2 && rt->m.mla_q_lora) can_device = false;

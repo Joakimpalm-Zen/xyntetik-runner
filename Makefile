@@ -5915,6 +5915,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_mv_fuse.py \
     tests/test_named_contexts.py \
     tests/test_native_xml_routing.py \
+    tests/test_nemochonk_lora.py \
     tests/test_nemotron_hetero_moe.py \
     tests/test_nemotron_latent_moe.py \
     tests/test_no_device.py \
@@ -6111,6 +6112,7 @@ FIT_FIXTURE_TARGETS = attn-split-g4h.gguf attn-split-hd32.gguf attn-split-hd48.g
                       test-spark-swa.gguf test-spark.gguf test-spec-cpu-granite-dense.gguf test-spec-cpu-granite.gguf \
                       test-spec-cpu-nemotron.gguf test-yarn.gguf
 test-python: test-python-deps runner runner-turn-guard $(TMPL_CONF_RENDER) $(DIFFTOK) $(TEST_TC_TOL) $(TEST_QSA_SCORE) $(TEST_GPU_ID) $(TEST_LORA_GRAD) $(RUNNER_NO_MANIFEST) \
+             $(TEST_NEMOCHONK_M3) \
              $(ROOT_PYTEST_FIXTURES) $(FIT_FIXTURE_TARGETS) $(ATTN_SPLIT_MOE_SIBLINGS) $(TEST_LOAD_OOM_MOE_SIBLINGS)
 	@[ -f test-moe-fixture.moe4.gguf ] || $(PYTHON) scripts/make-test-moe.py test-moe-fixture > /dev/null
 	RUNNER_RELEASE_GATE_SUITE=python PYTHONPATH=python/src $(PYTHON) -m pytest -rs --junitxml=.build/ci/client-python.xml python/tests/

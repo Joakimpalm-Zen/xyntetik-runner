@@ -13953,6 +13953,11 @@ bool model_lora_slot(const model_t *m, int layer, int slot,
 // checks each requested projection against its particular layer.
 bool model_lora_serve_supported(const model_t *m, char *why, size_t cap) {
     if (m->ink2) return true;
+    // The engine has no runtime adapter hooks. Offline merging edits the file directly.
+    if (m->nemochonk) {
+        snprintf(why, cap, "--lora on nemochonk is not served yet: its engine applies no adapter");
+        return false;
+    }
 #ifdef RUNNER_GPU_CUDA
     // the CUDA Mamba-2 kernels carry no adapter sites: never bind one there silently
     if ((m->granite_hybrid || m->nemotron_h) && m->gpu) {
@@ -14963,6 +14968,11 @@ static const char *qwen4_lora_refusal(const model_t *m) {
 }
 
 static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
+    // Check this engine before inspecting generic router or layer metadata.
+    if (m->nemochonk) {
+        if (why) snprintf(why, cap, "LoRA training on nemochonk is not available yet: its engine has no backward");
+        return false;
+    }
     if (m->hyper_conn) {
         const char *r = qwen4_lora_refusal(m);
         if (r && why) snprintf(why, cap, "%s", r);

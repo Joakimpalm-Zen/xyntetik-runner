@@ -48,3 +48,5 @@
   directions, including Mellum 2.1 expert weights.
   The Qwen3.5 MoE text backbone, including MiniCPM-V 4.7, supports
   LoRA training on CPU and Metal. The router and experts stay frozen.
+  For NemoChonk, `--info adapter` now distinguishes runtime adapter
+  support from offline merging with `--merge-lora`.
