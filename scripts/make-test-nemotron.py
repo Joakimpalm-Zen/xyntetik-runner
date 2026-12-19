@@ -23,9 +23,14 @@ carry only attn_q/k/v/output (no biases, no qk-norm); MLP blocks only
 ffn_up/ffn_down (no gate). rope.scaling.finetuned=false ⇒ NoPE attention.
 
 Usage:  make-test-nemotron.py <out-prefix>
+NEMOTRON_TEST_AMP=A draws the weights from +-A/2 instead of +-0.04, so a LoRA
+adapter moves the loss past a finite difference's float noise (the gradient
+gate's fixtures); NEMOTRON_TEST_STATE=N and NEMOTRON_TEST_GROUPS=G set the
+scan's state width and group count (G divides the 4 heads).
 Writes <out>.gguf (valid) and <out>.missing-ssm_d.gguf (drops one SSM tensor,
 so admission must FAIL CLOSED naming it — the hostile-GGUF discipline).
 """
+import os
 import sys
 
 from gguf_fixture import ku, kf, ks, kb, kas, kaf, kai, kau, pack, ones, write_gguf
@@ -43,8 +48,12 @@ HEADS, KV = 4, 2          # attention head counts (attention layers only)
 HEAD_DIM = E // HEADS     # 8
 N_SSM_HEADS = 4           # ssm.time_step_rank
 SSM_INNER = 48            # ssm.inner_size — deliberately NOT 2*E (Nano: 10240 != 2*4480)
-SSM_STATE = 8             # ssm.state_size
-SSM_GROUPS = 2            # ssm.group_count > 1: exercise the grouped B/C broadcast
+SSM_STATE = int(os.environ.get("NEMOTRON_TEST_STATE", "8"))     # ssm.state_size
+SSM_GROUPS = int(os.environ.get("NEMOTRON_TEST_GROUPS", "2"))   # ssm.group_count > 1: the grouped B/C broadcast
+AMP = float(os.environ.get("NEMOTRON_TEST_AMP", ".08"))
+if SSM_STATE < 1 or SSM_GROUPS < 1 or N_SSM_HEADS % SSM_GROUPS or not AMP > 0:
+    sys.exit("make-test-nemotron.py: NEMOTRON_TEST_STATE and NEMOTRON_TEST_GROUPS must be positive (groups dividing "
+             f"{N_SSM_HEADS}) and NEMOTRON_TEST_AMP positive")
 SSM_CONV = 4              # ssm.conv_kernel
 SSM_HDIM = SSM_INNER // N_SSM_HEADS                  # 12 (mamba head dim)
 CONV_DIM = SSM_INNER + 2 * SSM_GROUPS * SSM_STATE    # x, B, C convolved together
@@ -64,7 +73,7 @@ _seed = 0x5510
 def rnd():
     global _seed
     _seed = (_seed * 1103515245 + 12345) & 0x7fffffff
-    return (_seed / 0x7fffffff - .5) * .08
+    return (_seed / 0x7fffffff - .5) * AMP
 
 
 def flist(n): return [rnd() for _ in range(n)]

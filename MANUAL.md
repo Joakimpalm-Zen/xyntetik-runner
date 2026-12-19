@@ -454,12 +454,12 @@ branch. Gradients flow through both branches, including the selected
 experts and their routing weights. The routed experts stay frozen.
 The backward also supports Flint's sigmoid router, attention sinks
 and selection bias, and the gated shared experts in Flint and DeepSeek-V2-Lite.
-Weights in the router and experts stay frozen. On Granite 4.0 H, CPU and Metal
+Weights in the router and experts stay frozen. On Granite 4.0 H and dense Nemotron-H, CPU and Metal
 train LoRA adapters on Mamba-2 input and output projections, attention
 and dense feed-forward projections. With `--train-gpu` on Metal, the
 recurrent scan and convolution run on the CPU. Unsupported cases include
 adapters on the experts, group-limited routing, biases added to router
-logits or expert outputs, gate-less shared experts, Nemotron-H and
+logits or expert outputs, gate-less shared experts, Nemotron-H MoE and
 the derived-K cache layout. Every covered shape is pinned by the finite-difference gate in
 `make test` on a fixture that carries it, and by a directional derivative
 over the whole adapter that averages out the f16 cache staircase.

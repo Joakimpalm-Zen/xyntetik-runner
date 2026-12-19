@@ -94,7 +94,7 @@ def test_info_adapter_serves_the_mamba2_hybrids(fx, shape):
     assert p.returncode == 0, p.stderr.decode(errors="replace")[-600:]
     info = json.loads(next(l for l in p.stdout.decode().splitlines() if l.startswith("{")))
     assert info["adapter_serving"]["supported"] is True, info
-    assert info["training"]["supported"] is (shape == "granite"), info
+    assert info["training"]["supported"] is True, info
     assert info["adapter_serving"]["device_kernels"] == ("metal" if _metal() else None), info
 
 
@@ -164,6 +164,21 @@ def test_mamba2_experts_leave_the_mixer_adapter_live(tmp_path, arch):
         assert _gap(scores, merged) < 1e-4
 
 
+def test_nemotron_h_moe_training_is_refused_by_name(tmp_path):
+    """nemotron_h_moe's gate-less experts are not in the backward: --info says so, and train refuses before a step."""
+    base = tmp_path / "model.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-hybrid.py", tmp_path / "model", "--arch",
+                    "nemotron_h_moe"], check=True, stdout=subprocess.DEVNULL)
+    reason = "gate-less MoE experts (nemotron_h_moe)"
+    info = json.loads(_run(["-m", base, "--info", "adapter"]).stdout)["training"]
+    assert info["supported"] is False and reason in info["reason"], info
+    corpus = tmp_path / "c.txt"
+    corpus.write_text("the runner trains the adapter. " * 8)
+    p = _run(["train", corpus, "-m", base, "--steps", "1", "--train-ctx", "16", "--out", tmp_path / "a.gguf"])
+    assert p.returncode != 0 and reason in p.stderr.decode(errors="replace"), p.stderr[-600:]
+    assert not (tmp_path / "a.gguf").exists()
+
+
 def _train(fx, shape, out, *extra):
     p = _run(["train", fx["corpus"], "-m", fx[shape], "--steps", "4", "--save-every", "2", "--lr", "3e-3",
               "-s", "19", "-t", "2", "--train-ctx", "16", "--out", out, *extra],
@@ -181,15 +196,21 @@ def _slots(path):
     return {n.rsplit(".", 2)[0] for n, *_ in tensors if n.startswith("blk.")}
 
 
-@pytest.mark.parametrize("shape", ["granite", "sparse", "granite42"])
+@pytest.mark.parametrize("shape", ["granite", "sparse", "granite42", "nemotron"])
 def test_cpu_trains_and_resumes(fx, tmp_path, shape):
     """The adapter covers the Mamba-2 blocks' ssm_in and ssm_out (and every other projection the file has),
-    resumes from the step-2 checkpoint bit for bit, and moves the scores when served."""
+    resumes from the step-2 checkpoint bit for bit, and moves the scores when served. Nemotron-H's blocks are one
+    sublayer each (SSM, MLP, attention, SSM): its MLP block carries up and down (no gate), its attention block its
+    four projections."""
     out = tmp_path / "a.gguf"
     adapter, losses, _, _ = _train(fx, shape, out)
     assert len(losses) == 4 and all(math.isfinite(x) for x in losses), losses
     if shape != "granite42":
         assert {"blk.0.ssm_in", "blk.0.ssm_out"} <= _slots(out), _slots(out)
+    if shape == "nemotron":
+        assert _slots(out) == {"blk.0.ssm_in", "blk.0.ssm_out", "blk.1.ffn_up", "blk.1.ffn_down", "blk.2.attn_q",
+                               "blk.2.attn_k", "blk.2.attn_v", "blk.2.attn_output", "blk.3.ssm_in",
+                               "blk.3.ssm_out"}, _slots(out)
     resumed, tail, _, _ = _train(fx, shape, tmp_path / "r.gguf", "--resume", str(out) + ".step-00002")
     assert tail == losses[2:] and resumed == adapter
     base, _, _ = _score(fx[shape], tmp_path / "base.json", "off")
@@ -197,7 +218,7 @@ def test_cpu_trains_and_resumes(fx, tmp_path, shape):
     assert _gap(base, served) > 1e-6, _gap(base, served)
 
 
-@pytest.mark.parametrize("shape", ["sparse", "granite42", "granite"])
+@pytest.mark.parametrize("shape", ["sparse", "granite42", "granite", "nemotron"])
 def test_metal_trains_on_the_device(fx, tmp_path, shape):
     """Match CPU bytes, resume the same run and serve the trained adapter on Metal."""
     if not _metal():

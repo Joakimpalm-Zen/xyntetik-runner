@@ -1,4 +1,4 @@
-"""Granite dense and hybrid LoRA gradients against a dense PyTorch reference.
+"""Granite and Nemotron-H LoRA gradients against a dense PyTorch reference.
 
 Express the Mamba-2 scan as a causal matrix over all token pairs in
 float64. This avoids the runner's state updates, checkpoint recomputation
@@ -104,7 +104,13 @@ def reference(base, adapter=None):
         prefix = f"blk.{l}."
         w = {k[len(prefix):]: v for k, v in weights.items() if k.startswith(prefix)}
         y = rms(x, w["attn_norm.weight"], eps)
+        if arch == "nemotron_h" and "ffn_up.weight" in w:
+            x = x + F.relu(y @ w["ffn_up.weight"].T).square() @ w["ffn_down.weight"].T
+            continue
         branch = attention(y, cfg, w, kv) if kv else mixer(y, cfg, w)
+        if arch == "nemotron_h":
+            x = x + branch
+            continue
         x = x + cfg["residual_scale"] * branch
         y = rms(x, w["ffn_norm.weight"], eps)
         if "ffn_gate_inp.weight" in w:
@@ -152,6 +158,18 @@ def test_dense_granite_gradients(tmp_path):
     check_gradients(tmp_path, base, tmp_path / "ad.full.gguf", 28)
 
 
+@pytest.mark.parametrize("state, groups", [(8, 2), (40, 1), (72, 4), (128, 2)])
+def test_nemotron_gradients(tmp_path, state, groups):
+    env = dict(os.environ, NEMOTRON_TEST_STATE=str(state), NEMOTRON_TEST_GROUPS=str(groups),
+               NEMOTRON_TEST_AMP=".9", LORA_ALPHA="4", LORA_TARGETS="mamba2")
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-nemotron.py", tmp_path / "model"],
+                   env=env, check=True, stdout=subprocess.DEVNULL)
+    base = tmp_path / "model.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", base, tmp_path / "ad"],
+                   env=env, check=True, stdout=subprocess.DEVNULL)
+    check_gradients(tmp_path, base, tmp_path / "ad.full.gguf", 20)
+
+
 def check_gradients(tmp_path, base, adapter, count):
     _, expected, ref = reference(base, adapter)
     assert len(ref) == count
@@ -164,6 +182,6 @@ def check_gradients(tmp_path, base, adapter, count):
     assert actual.keys() == ref.keys()
     errors = {key: ((actual[key] - v).norm() / v.norm().clamp_min(1e-30)).item() for key, v in ref.items()}
     worst = max(errors, key=errors.get)
-    print(f"Granite loss {loss:.8g} vs {expected:.8g}, {len(errors)} buffers, "
+    print(f"loss {loss:.8g} vs {expected:.8g}, {len(errors)} buffers, "
           f"worst {worst} {errors[worst]:.3g}")
     assert errors[worst] <= 1e-3, errors

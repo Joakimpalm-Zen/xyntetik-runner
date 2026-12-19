@@ -14927,10 +14927,11 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
     // removed sublayers (--remove-sublayer) train: the backward omits a removed branch as the forward does,
     // and the adapter has no slot on an absent projection; not on a hyper-connected residual
     else if (m->n_removed > 0 && m->hyper_conn) r = "removed sublayers on a hyper-connected residual";
-    // Granite H and Gated DeltaNet have separate recurrent backward paths.
-    // Nemotron-H uses single-sublayer blocks and a squared-ReLU MLP.
-    else if (m->nemotron_h)
-        r = "recurrent architecture (Mamba-2, nemotron_h)";
+    // Granite H and Gated DeltaNet have separate recurrent backward paths. Dense Nemotron-H's single-sublayer
+    // blocks train (a Mamba-2 block's backward is lora_layer_bw_mamba2's, an attention or MLP block's the removed
+    // sublayer's, its squared-ReLU MLP lbw_relu2_*'s); nemotron_h_moe's gate-less experts are not in the backward
+    else if (m->nemotron_h && m->n_expert > 0)
+        r = "gate-less MoE experts (nemotron_h_moe)";
     else if (m->lfm2) r = "recurrent architecture (short convolution)";
     // deepseek2 trains in the naive MLA form (a training load takes it: mla_naive_reason), Q through attn_q;
     // the q-lora pair (attn_q_a -> norm -> attn_q_b) is not in the backward
@@ -15013,8 +15014,9 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
         else if (ffn && ly->n_expert > 0 && (ly->w_up_shexp || ly->w_down_shexp) &&
                  !(ly->w_gate_shexp && ly->w_up_shexp && ly->w_down_shexp))
             r = "MoE shared expert without a gate projection";
-        // R8.27: gate-less is in the backward for xIELU (Apertus) only
-        else if (ffn && ly->n_expert == 0 && (!ly->w_up || (!ly->w_gate && m->ffn_act != ACT_XIELU)))
+        // R8.27: gate-less is in the backward for xIELU (Apertus) and the squared ReLU (Nemotron-H)
+        else if (ffn && ly->n_expert == 0 &&
+                 (!ly->w_up || (!ly->w_gate && m->ffn_act != ACT_XIELU && !m->ffn_relu2)))
             r = "ungated FFN";
         // attention sinks (flint) are in the backward: one more logit in each softmax's denominator
     }
@@ -16000,6 +16002,24 @@ NUM_STAGE void lbw_moe_recompute(model_t *m, int T, lbw_state *s) {
     }
 }
 
+// Nemotron-H's gate-less MLP activation, h = max(u, 0)^2 (layer_dense_ffn's loop, so the recompute is serving's
+// value bit for bit), and its adjoint du = dh * 2 max(u, 0). Out of line: the stages that call them are inlined
+// into their callers, and a loop of their own there would change how the callers' other loops compile under
+// fast-math (see NUM_STAGE).
+static __attribute__((noinline)) void lbw_relu2_fw(const float *u, float *h, int n) {
+    for (int i = 0; i < n; i++) {
+        float r = u[i] > 0.0f ? u[i] : 0.0f;
+        h[i] = r * r;
+    }
+}
+
+static __attribute__((noinline)) void lbw_relu2_bw(const float *u, const float *dh, float *du, int n) {
+    for (int i = 0; i < n; i++) {
+        float r = u[i] > 0.0f ? u[i] : 0.0f;
+        du[i] = dh[i] * (2.0f * r);
+    }
+}
+
 NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, bool *okp, bool wide) {
     bool lprof = s->lprof;
     double lt = s->lt;
@@ -16252,9 +16272,9 @@ ffn_recompute:
     // gemma-4's dual-branch FFN recomputes its dense branch here as a dense layer, the routed one after it
     const bool gem = moe && ly->moe_gemma, dense = !moe || gem;
     if (ok && moe && !gem) lbw_moe_recompute(m, T, s);
-    // a gate-less FFN (Apertus) is up -> xIELU -> down, as serving's
+    // a gate-less FFN is up -> xIELU (Apertus) or the squared ReLU (Nemotron-H) -> down, as serving's
     // layer_dense_ffn takes it; any other gate-less activation is not covered
-    if (ok && dense && !ly->w_gate && m->ffn_act != ACT_XIELU) ok = false;
+    if (ok && dense && !ly->w_gate && m->ffn_act != ACT_XIELU && !m->ffn_relu2) ok = false;
     if (ok && !moe && ly->w_gate && m->train_dev_ffn) {
         // R8.24.1 B: gate, up, their adapters and act(g)*u on the device, kept
         // there for the sites (g, u and hact are not filled on the host)
@@ -16292,7 +16312,9 @@ ffn_recompute:
         float *ht = hact + (size_t)t * nff;
         // gated_act and xielu themselves (not a re-transcription here), so
         // the tape's recomputed forward is bit-identical to serving's
-        if (!ly->w_gate) {
+        if (!ly->w_gate && m->ffn_relu2) {
+            lbw_relu2_fw(ut, ht, nff);
+        } else if (!ly->w_gate) {
             float an = m->xielu_an[l], ap = m->xielu_ap[l];
             float bb = m->xielu_b[l], ep = m->xielu_eps[l];
             for (int i = 0; i < nff; i++) ht[i] = xielu(ut[i], an, ap, bb, ep);
@@ -16638,7 +16660,12 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
     } else {
     ok = ok && lora_site_bw0(m, l, LW_DOWN, ly->w_down, hact, dbr, dhact,
                             nff, E, T);
-    if (!ly->w_gate) {
+    if (!ly->w_gate && m->ffn_relu2) {
+        // Nemotron-H's gate-less FFN, hact = max(u, 0)^2: d u = dhact * 2 max(u, 0), then the up site alone
+        for (int t = 0; ok && t < T; t++)
+            lbw_relu2_bw(u + (size_t)t * nff, dhact + (size_t)t * nff, dgu + (size_t)t * nff, nff);
+        ok = ok && lora_site_bw(m, l, LW_UP, ly->w_up, xn2, dgu, dxn2, E, nff, T);
+    } else if (!ly->w_gate) {
         // R8.27: a gate-less FFN, hact = xielu(u): d u = dhact * xielu'(u)
         // at this layer's effective parameters, then the up site alone
         float an = m->xielu_an[l], ap = m->xielu_ap[l];
@@ -17706,9 +17733,17 @@ static void lbw_recompute_mamba2(model_t *m, int l, int T, lbw_state *s, lbw_m2 
         }
         float *xat = s->xa + (size_t)t * E;
         for (int i = 0; i < E; i++) xat[i] = xt[i] + s->rs * otE[i];
-        xnorm(m, s->xn2 + (size_t)t * E, xat, ly->ffn_norm_w, ly->ffn_norm_b, E, m->rms_eps);
+        if (!ly->skip_ffn)
+            xnorm(m, s->xn2 + (size_t)t * E, xat, ly->ffn_norm_w, ly->ffn_norm_b, E, m->rms_eps);
     }
     free(ob);
+    // a Nemotron-H Mamba-2 block has no FFN: the residual is the block's output (lbw_ffn_and_output passes its
+    // gradient through)
+    if (ly->skip_ffn) {
+        if (s->lprof) lbw_tick(m, LBW_R, &s->lt, &s->dt);
+        *okp = ok;
+        return;
+    }
     // the block's FFN: granite's sparse experts (with its shared expert) as any MoE layer's (lbw_moe_recompute,
     // and lbw_ffn_and_output's MoE backward), or its dense gated one as the DeltaNet layer's
     if (s->moe) {

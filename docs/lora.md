@@ -1087,10 +1087,15 @@ The CPU handles the convolution, scan, normalization and optimizer.
 On sparse Granite H blocks, gradients pass through the frozen router,
 selected experts and shared expert.
 
+Dense Nemotron-H (Nemotron Nano 9B v2) trains the same way. Each of its
+blocks holds one sublayer. A Mamba-2 block trains `ssm_in` and
+`ssm_out`. An attention block trains all four projections. An MLP
+block trains `ffn_up` and `ffn_down` through the squared ReLU.
+
 The trainer refuses adapters on the experts themselves and architectures
 with group-limited routing, router or expert biases other than the
 selection bias, or gate-less shared experts. It also
-refuses Nemotron-H, Qwen3.5-family DeltaNet
+refuses Nemotron-H MoE (`nemotron_h_moe`), Qwen3.5-family DeltaNet
 MoE, gpt-oss's clamped SwiGLU FFN, LayerNorm (StableLM), and the derived-K
 and ring KV caches.
 `--info adapter` gives the reason for the model you have.

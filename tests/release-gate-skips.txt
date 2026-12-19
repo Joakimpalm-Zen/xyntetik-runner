@@ -18,6 +18,7 @@ pytest | linux:cuda, win32:cuda | tests/test_granite_metal.py::test_metal_serves
 pytest | linux:cuda, win32:cuda | tests/test_mamba2_lora.py::test_metal_trains_on_the_device[[]sparse] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_mamba2_lora.py::test_metal_trains_on_the_device[[]granite42] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_mamba2_lora.py::test_metal_trains_on_the_device[[]granite] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_mamba2_lora.py::test_metal_trains_on_the_device[[]nemotron] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_mamba2_lora.py::test_metal_serves_the_adapter_on_the_device[[]granite-solo] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_mamba2_lora.py::test_metal_serves_the_adapter_on_the_device[[]granite-chunked] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_mamba2_lora.py::test_metal_serves_the_adapter_on_the_device[[]nemotron-solo] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
