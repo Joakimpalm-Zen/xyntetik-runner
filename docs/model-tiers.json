@@ -2914,11 +2914,11 @@
         "fp32_reference": "infeasible",
         "anchor": "anchor: agreement with another engine, not fidelity. The family's only member is 30B (120 GB in float32). Against the unmodified BF16 parent: mean KLD 0.04949, margin-qualified top-1 97.90%.",
         "context": null,
-        "limitations": null,
+        "limitations": "Text only. Runner omits the vision encoder. Metal ran all 52 layers. Mean absolute logit error was 6.98e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 5.81e-05). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 141/143 positions exactly and 143/143 within 0.5 nats on both sides. Over 2,176 batched predictions, 2,175 matched CPU exactly and 2,176 agreed within 0.5 nats. Beyond the 2,048-token local attention window, 127/128 matched exactly and 128/128 agreed within 0.5 nats (mean top-20 KLD 7.49e-07). With default sampling, the live Metal server passed 4/6 native atem tool protocol checks (cases A, B and C in buffered and streaming mode). In case C, the buffered reply omitted the requested prose and the streamed reply stopped without making a call. At temperature zero, CPU and Metal returned identical prose without a call in both modes. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 417 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "MANUAL.md#published-artifacts"
         ],
-        "missing": "Backend rows; pinned output; a live tool-protocol run."
+        "missing": "Tool task quality and a pinned chat response on CPU."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -2945,7 +2945,35 @@
           "ran": "runner -m Muse-Glimmer-30B-surgical-6p34-Q4_K-recovered.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/muse-glimmer-30b-surgical-6p34-q4_k-recovered.linux-x86_64-cuda.cuda.txt"
         },
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "9178e4d3355d4af6b89376ebe847227b1e084c62",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "80e114dfae5939164d76d509cbd4b9ae5ab570e4820c9f3ad5a054dabac5f3c1",
+          "ran": "runner -m Muse-Glimmer-30B-surgical-6p34-Q4_K-recovered.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/muse-glimmer-30b-surgical-6p34-q4_k-recovered.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "83beae52737cde0abc2d027813437a8967aba755f31a834254875e3f9571d057",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "9178e4d3355d4af6b89376ebe847227b1e084c62",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "lora": {
         "training": {
@@ -2956,8 +2984,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.5.1",
-        "date": "2026-10-24"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
       },
       "transitions": [
         {
@@ -2973,7 +3001,12 @@
           "last_validated_release": "1.5.1"
         }
       ],
-      "published_exception": "Policy decision 2026-10-27: Tier 1 follows pull; 292 downloads in 30 days, under the 1,000 bar."
+      "published_exception": "Policy decision 2026-10-27: Tier 1 follows pull; 292 downloads in 30 days, under the 1,000 bar.",
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "qwen3-4b-runner-tooluse-merged-q8_0",
