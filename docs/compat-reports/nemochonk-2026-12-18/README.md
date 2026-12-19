@@ -158,6 +158,34 @@ estimate counts the requested lengths, including the draft block,
 against the device working set and available system RAM. Process
 memory also includes host allocations and driver overhead.
 
+## Serving a trained 95B adapter
+
+The rank-eight adapter targets 320 projections. Four cross-entropy
+steps used the first eight corpus tokens after BOS, with three prompt
+tokens and five completion tokens. The seed was 19 and the context
+was 16. The training example was
+
+```json
+{"prompt_tokens":[19089,1263,21867],"completion_tokens":[1044,41017,43889,1476,1263]}
+```
+
+The saved adapter has SHA-256
+`80a9a4c40c613164a13610f01a63c0cfa559eee6c3c541971edf50856804d3fe`.
+
+A separate full-vocabulary comparison used this adapter on CPU and
+Metal at `31494f2`. Both runs used the same 2,304 token IDs as the
+base check, with batches of 64, context 2,308 and the drafter enabled.
+The Metal run placed all 512 experts per layer on the device. It applied
+the 320 adapter pairs in all 36 batches, with 11,520 device calls and
+no host calls.
+
+After the final batch, the drafter took BOS as a seed. Each of the next
+two drafts took the previous draft's highest-scoring token. The 2,304
+target rows and three draft rows matched across backends, covering
+604,766,208 float32 logits. The SHA-256 of their concatenated binary
+row digests, in that order, was
+`88d405d77878feaacbe6d6c4cf7ddfaa2d8dd0c03d23316b830d7190c86866c2`.
+
 ## Not measured
 
 - The publisher's own float32 implementation, and any other engine.
