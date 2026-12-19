@@ -576,6 +576,10 @@ $(PMATH_FUZZ_REPLAY_OBJ): src/pmath.c src/pmath.h Makefile
 ENGINE_OBJ_NAMES = gguf compat tokenizer model sample vramreg template \
                    jsonmode schema schema_tools jsre engine json envelope ed25519 ecdsa oms http \
                    registry provenance respstore receipts watermark kvsnap session scheduler completion api_responses api_anthropic server hfhub
+# ML-DSA-44 receipt signatures. Define the object list before the
+# NemoChonk targets, since make expands prerequisites as it reads them.
+MLDSA_SRC = src/mldsa.c $(wildcard src/mldsa/*.c)
+MLDSA_OBJ = $(OBJDIR)/mldsa.o $(patsubst src/mldsa/%.c,$(OBJDIR)/mldsa_%.o,$(wildcard src/mldsa/*.c))
 ENGINE_OBJ = $(ENGINE_OBJ_NAMES:%=$(OBJDIR)/%.o) $(MLDSA_OBJ)
 # the schema compiler and validator, and the native tool grammars built on them
 SCHEMA_SRC = src/schema.c src/schema_tools.c src/jsre.c
@@ -690,11 +694,6 @@ $(OBJDIR)/provenance.o: src/provenance.c $(HDR) $(OBJDIR)/build-commit.stamp
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I src $(BUILD_STAMP) -c $< -o $@
 
-# ML-DSA-44 (FIPS 204) receipt signatures: the wrapper plus the vendored
-# pq-crystals reference under src/mldsa/ (integer-only code, so the float
-# flags of the engine objects do not touch its results)
-MLDSA_SRC = src/mldsa.c $(wildcard src/mldsa/*.c)
-MLDSA_OBJ = $(OBJDIR)/mldsa.o $(patsubst src/mldsa/%.c,$(OBJDIR)/mldsa_%.o,$(wildcard src/mldsa/*.c))
 $(OBJDIR)/mldsa_%.o: src/mldsa/%.c $(wildcard src/mldsa/*.h) src/mldsa.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -I src -c $< -o $@
