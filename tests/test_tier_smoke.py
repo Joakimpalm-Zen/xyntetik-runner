@@ -234,7 +234,7 @@ def test_the_nemochonk_load_summary_records_a_cuda_cell(world, where):
     ("cpu", "nemochonk", False),                      # the family's host route says so itself
     ("cuda(sm_120)+cpu(warm)", "llama", False),       # another architecture's line is not evidence
     ("cuda(sm_120)+cpu(warm)", "nemochonk", True),    # a load that fell back, whatever printed
-    ("metal+cpu(warm)", "nemochonk", False),          # the Metal route (test-only admission) is not a CUDA cell
+    ("metal+cpu(warm)", "nemochonk", False),          # a Metal load cannot verify CUDA
     ("metal", "nemochonk", False),
 ])
 def test_nemochonk_cuda_is_never_recorded_from_the_host_route(world, where, architecture, fallback):
@@ -244,6 +244,52 @@ def test_nemochonk_cuda_is_never_recorded_from_the_host_route(world, where, arch
     r = smoke(world, "--backend", "cuda", "--record", env=env)
     assert r.returncode != 0 and "banner" in r.stdout, r.stdout
     assert mt.load(world["roster"])["rows"][0]["backends"]["cuda"] is None
+
+
+def nemochonk_metal(world, architecture="nemochonk"):
+    roster = mt.load(world["roster"])
+    roster["rows"][0]["architecture"] = architecture
+    mt.save(roster, world["roster"])
+    manifest = json.loads(world["manifest"].read_text())
+    manifest["rows"]["toy-q8_0"] = {"backend_args": {"metal": ["--hot-experts", "512"]}}
+    world["manifest"].write_text(json.dumps(manifest))
+
+
+def test_nemochonk_metal_records_all_experts_on_device(world):
+    nemochonk_metal(world)
+    env = {"FAKE_RUNNER_NEMOCHONK": "metal"}
+    assert smoke(world, "--backend", "metal", "--pin", env=env).returncode == 0
+    run = smoke(world, "--backend", "metal", "--record", env=env)
+    assert run.returncode == 0, run.stdout
+    cell = mt.load(world["roster"])["rows"][0]["backends"]["metal"]
+    assert cell["result"] == "pass" and "--hot-experts 512" in cell["ran"]
+    assert "14336 on the device, 0 on the CPU" in result(world)["banner"]
+
+
+@pytest.mark.parametrize("where,architecture,fallback", [
+    ("cpu", "nemochonk", False),
+    ("cuda(sm_120)", "nemochonk", False),
+    ("metal+cpu(warm)", "nemochonk", False),
+    ("metal", "llama", False),
+    ("metal", "nemochonk", True),
+    (None, "nemochonk", False),  # A generic Metal banner cannot confirm this engine's placement.
+])
+def test_nemochonk_metal_refuses_an_unproven_full_placement(world, where, architecture, fallback):
+    nemochonk_metal(world, architecture)
+    env = {"FAKE_RUNNER_NEMOCHONK": where, "FAKE_RUNNER_FALLBACK": "1" if fallback else None}
+    assert smoke(world, "--backend", "metal", "--pin", env=env).returncode == 0
+    run = smoke(world, "--backend", "metal", "--record", env=env)
+    assert run.returncode != 0 and "banner" in run.stdout, run.stdout
+    assert mt.load(world["roster"])["rows"][0]["backends"]["metal"] is None
+
+
+def test_nemochonk_rejects_an_inconsistent_device_total(world):
+    nemochonk_metal(world)
+    env = {"FAKE_RUNNER_NEMOCHONK": "metal", "FAKE_RUNNER_NC_PLACED": "14335"}
+    assert smoke(world, "--backend", "metal", "--pin", env=env).returncode == 0
+    run = smoke(world, "--backend", "metal", "--record", env=env)
+    assert run.returncode != 0 and "banner" in run.stdout, run.stdout
+    assert mt.load(world["roster"])["rows"][0]["backends"]["metal"] is None
 
 
 def test_the_nemochonk_host_route_records_a_cpu_cell(world):

@@ -106,6 +106,12 @@ INKLING_BANNER_RE = re.compile(
 # statement that a device took the model.
 NEMOCHONK_BANNER_RE = re.compile(
     r"^nemochonk: [^\r\n]*, backend=(cuda)\(sm_120\)(?:\+cpu\(warm\))?, [^\r\n]*$", re.M)
+# The Metal pin runs the entire trunk and every routed expert on the device.
+# A generic GPU banner or the mixed backend cannot establish that placement.
+NEMOCHONK_METAL_BANNER_RE = re.compile(
+    r"^nemochonk: [^\r\n]*, backend=(metal), hot=(?P<experts>[1-9][0-9]*)/(?P=experts) experts, "
+    r"[^\r\n]*, routed experts: (?P<placed>[1-9][0-9]*) on the device, 0 on the CPU "
+    r"\((?P<layers>[1-9][0-9]*) MoE layers x (?P=experts)\)(?:; MTP block: (?P=experts) on the device)?$", re.M)
 QWEN4_METAL_BANNER_RE = re.compile(
     r"^gpu: Qwen4 (Metal) projections active; Metal attention and Metal DeltaNet recurrence$", re.M)
 THREADS_RE = re.compile(r"^loaded .*\| (\d+) threads\b", re.M)
@@ -683,6 +689,10 @@ def smoke_one(row, backend, dc, model_paths, runner, caps, manifest, pins_dir,
         m = INKLING_BANNER_RE.search(server_log) if backend_env.get("RUNNER_INKLING2_CUDA") == "1" else None
     if backend == "metal" and row.get("architecture") == "qwen4exp":
         m = QWEN4_METAL_BANNER_RE.search(server_log)
+    if backend == "metal" and row.get("architecture") == "nemochonk":
+        m = NEMOCHONK_METAL_BANNER_RE.search(server_log)
+        if m and int(m["placed"]) != int(m["layers"]) * int(m["experts"]):
+            m = None
     if backend == "cuda" and row.get("architecture") == "nemochonk":
         m = NEMOCHONK_BANNER_RE.search(server_log)
     if m and backend != "cpu" and m[1].lower() != backend:

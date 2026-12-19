@@ -8645,6 +8645,12 @@
         "enable_thinking": false,
         "reasoning_effort": "low"
       },
+      "backend_args": {
+        "metal": [
+          "--hot-experts",
+          "512"
+        ]
+      },
       "pins": {
         "linux-x86_64-cuda/cuda": {
           "path": "tests/compatibility/tier-smoke/nemochonk-nano-95b-a7b-preview-q8_0-mxfp4.linux-x86_64-cuda.cuda.txt",

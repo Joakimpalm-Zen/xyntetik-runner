@@ -79,8 +79,9 @@ if "--serve" in argv:
         where = "cpu" if gpu_off else os.environ["FAKE_RUNNER_NEMOCHONK"]
         # the file's default split (60 of 512 hot per layer) unless the backend says every expert is the device's
         hot = 0 if where == "cpu" else 60 if "+cpu(warm)" in where else 512
+        placed = int(os.environ.get("FAKE_RUNNER_NC_PLACED", 28 * hot))
         print("nemochonk: 40 trunk blocks (32 GDP, 8 MQA, 4 DenseFFN, 28 Shortcut-MoE), "
-              f"backend={where}, hot={hot}/512 experts, -c 512 -b 64 -t 12, routed experts: {28 * hot} on the device, "
+              f"backend={where}, hot={hot}/512 experts, -c 512 -b 64 -t 12, routed experts: {placed} on the device, "
               f"{28 * (512 - hot)} on the CPU (28 MoE layers x 512)", file=sys.stderr, flush=True)
     if not gpu_off:
         if os.environ.get("FAKE_RUNNER_FALLBACK"):
