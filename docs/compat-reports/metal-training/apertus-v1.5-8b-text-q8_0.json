@@ -1,0 +1,40 @@
+{
+  "row": "apertus-v1.5-8b-text-q8_0",
+  "status": "pass",
+  "runner": "1.26.0",
+  "build": {
+    "binary_sha256": "35b73252694630e0c82701d911c3cf5a395eb1a4f45600b4930fcfd263f37150",
+    "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+    "os": "macos",
+    "arch": "arm64",
+    "flavor": "default",
+    "math": "libc",
+    "commit": "b773f5c2776846768dba506e83bceff76bdafaf3",
+    "dirty": false
+  },
+  "model_sha256": "dea904ad80cd725ec89962abae464477f5d8114d1f4377514f381f7dc2ed202d",
+  "adapter_sha256": "8cbb81b806fcd74aa4b30a20838fe69552c560da340dd06a23f59ec3bc1ab6ba",
+  "cpu_adapter_sha256": "8cbb81b806fcd74aa4b30a20838fe69552c560da340dd06a23f59ec3bc1ab6ba",
+  "device": "metal",
+  "weight_placement": "metal",
+  "tensors_on_device": 193,
+  "tensors_on_cpu": 0,
+  "min_mm_calls": 321,
+  "min_mvt_calls": 193,
+  "loss_cpu": [
+    15.986572,
+    14.895716,
+    13.670403,
+    12.74593
+  ],
+  "loss_metal": [
+    15.986572,
+    14.895716,
+    13.670403,
+    12.74593
+  ],
+  "max_relative_loss_delta": 0.0,
+  "adapter_backend": "metal",
+  "adapter_effect": 9.150717700000001,
+  "adapter_score_delta": 0.0
+}
