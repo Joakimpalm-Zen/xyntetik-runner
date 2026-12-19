@@ -2493,10 +2493,13 @@ static bool metal_admit(model_t *m) {
                 m->arch);
         return false;
     }
+    // A clef file is this backbone: its decision head runs on the host in
+    // f32 (clef.c) over every row's final hidden state, which a whole-model
+    // forward hands back from g->x when the caller sets want_hidden
+    // (gpu_hidden_rows_ok, metal_handoff_boundary), as on CUDA.
     if (m->qwen35) {
         const char *why = m->hyper_conn ? "with hyper-connections (qwen4exp)"
                         : m->mtp_ready ? "drafting from its MTP head (--mtp)"
-                        : m->clef ? "with Clef's decision head"
                         : m->ssm.inner / m->ssm.v_heads > 256 ? "with a head wider than 256"
                         : m->ssm.conv_kernel - 1 > 8 ? "with a conv window over 8"
                         : NULL;

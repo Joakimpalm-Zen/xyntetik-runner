@@ -283,20 +283,160 @@ def test_pinned_scores(runner_bin, clef_model):
     assert max(abs(x - y) for x, y in zip(got, want)) <= 1e-4, got
 
 
-def test_gpu_matches_cpu(runner_bin, clef_model):
+def _gpu_backend(runner_bin):
     caps = json.loads(subprocess.run([str(runner_bin), "--caps"], cwd=ROOT,
                                      stdout=subprocess.PIPE, check=True).stdout)
-    if not caps.get("gpu"):
-        pytest.skip("no GPU backend: this test asserts a device/host match")
-    reqs = [traced(record("card-invoice")), traced(record("odd-ids"))]
-    _, cpu = systemone(runner_bin, clef_model, reqs)
+    return (caps.get("gpu") or {}).get("backend")
+
+
+def device_systemone(runner_bin, model, reqs, gpu="auto", env=None, extra=()):
     lines = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in reqs)
-    p = subprocess.run([str(runner_bin), "-m", str(clef_model), "-c", "4096",
-                        "--systemone", "-"], input=lines.encode(), cwd=ROOT,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
-    gpu = [json.loads(line) for line in p.stdout.decode().split("\n") if line.strip()]
-    for a, b in zip(cpu, gpu):
-        assert max(abs(x - y) for x, y in zip(scores(a), scores(b))) <= 1e-4
+    p = subprocess.run([str(runner_bin), "-m", str(model), "-c", "4096", "--gpu", gpu, *extra,
+                        "--systemone", "-"], input=lines.encode("utf-8"), cwd=ROOT,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
+                       env={**os.environ, **(env or {})})
+    out = [json.loads(line) for line in p.stdout.decode("utf-8").split("\n") if line.strip()]
+    return p, out
+
+
+# The load line each backend prints once the model's layers are on the device;
+# a backend that declines the model prints a "using CPU" line instead.
+DEVICE_LINE = {"metal": b"gpu: Metal backend on", "cuda": b"gpu: CUDA backend on"}
+
+# All three question types (noul, choice, score), and several records in one
+# run, so each later request's forward starts at position 0 after another's.
+GPU_RECORDS = ("card-invoice", "many-questions", "odd-ids")
+
+# The Apple GPU's identity routes: the same reduction order as the CPU's, so
+# only the device's own rounding stays between the two.
+METAL_IDENTITY = {"RUNNER_METAL_MM": "0", "RUNNER_METAL_ATTN_COOP": "0",
+                  "RUNNER_METAL_MV": "0", "RUNNER_METAL_MOE_MM": "0"}
+
+
+def assert_same_decisions(cpu, dev, tol):
+    """The head's raw scores within tol of the CPU's, and the same answers:
+    the same choice, and every probability within a step of round(x, 4)."""
+    assert len(cpu) == len(dev) == len(GPU_RECORDS)
+    for a, b in zip(cpu, dev):
+        assert a["runner_logits"]["input_ids"] == b["runner_logits"]["input_ids"]
+        assert scores(b) == pytest.approx(scores(a), abs=tol)
+        assert list(a["answers"]) == list(b["answers"])
+        for qid, qa in a["answers"].items():
+            qb = b["answers"][qid]
+            assert qa["type"] == qb["type"]
+            if qa["type"] == "noul":
+                assert (qa["noul"] >= 0.5) == (qb["noul"] >= 0.5), qid
+                assert abs(qa["noul"] - qb["noul"]) <= 2e-4, qid
+                continue
+            if qa["type"] == "choice":
+                assert qa["choice"] == qb["choice"], qid
+            assert list(qa["probabilities"]) == list(qb["probabilities"])
+            for k, v in qa["probabilities"].items():
+                assert abs(v - qb["probabilities"][k]) <= 2e-4, (qid, k)
+
+
+def assert_on_device(p, backend):
+    err = p.stderr.decode(errors="replace")
+    assert p.returncode == 0, err
+    assert DEVICE_LINE[backend] in p.stderr, err
+    assert b"using CPU" not in p.stderr and b"continuing on CPU" not in p.stderr, err
+    assert b"partial offload" not in p.stderr, err
+
+
+def test_gpu_matches_cpu(runner_bin, clef_model):
+    """The backbone on the device: the load names the device (a backend that
+    declined the model and ran it on the CPU would match trivially), and the
+    decision head, which reads every row's final hidden state the device hands
+    back (model_hidden_states), scores and answers as on the CPU. The absolute
+    anchor is the CPU's own: test_pinned_scores and scripts/clef-gold.py hold
+    it to the publisher's joint_schema_model.py; this gate is device against
+    host.
+
+    CUDA keeps its bound of 1e-4. On Metal the identity routes, whose
+    reductions run in the CPU's order, must be within 1e-5 (measured 1.1e-6 on
+    an M5 Mac 128 GB): a hidden row handed back from the wrong column or
+    before the last layer moves a score by far more. The default routes'
+    reassociating kernels answer to their own tolerance gates; their bound
+    here, 5e-4, is twice the 2.3e-4 measured on the same machine."""
+    backend = _gpu_backend(runner_bin)
+    if not backend:
+        pytest.skip("no GPU backend: this test asserts a device/host match")
+    reqs = [traced(record(rid)) for rid in GPU_RECORDS]
+    _, cpu = systemone(runner_bin, clef_model, reqs)
+    p, dev = device_systemone(runner_bin, clef_model, reqs)
+    assert_on_device(p, backend)
+    assert_same_decisions(cpu, dev, 1e-4 if backend == "cuda" else 5e-4)
+    if backend == "metal":
+        p, ident = device_systemone(runner_bin, clef_model, reqs, env=METAL_IDENTITY)
+        assert_on_device(p, backend)
+        assert_same_decisions(cpu, ident, 1e-5)
+
+
+def test_metal_offload_is_whole_or_cpu(runner_bin, clef_model):
+    """Metal holds a Clef backbone whole or leaves it on the CPU. A recurrent
+    model takes no partial split there (a host suffix would fold the state the
+    device prefix also folds), and a clef file's head tensors are stored after
+    its layers, so no file prefix wraps a layer split either. Asked for 2 of
+    the 4 layers, the load says the request is ignored and the whole model
+    runs on the device; a device too small for the whole model says so and
+    the CPU answers, with the CPU's own bytes."""
+    if _gpu_backend(runner_bin) != "metal":
+        pytest.skip("the Metal backend's offload rule")
+    reqs = [traced(record(rid)) for rid in GPU_RECORDS]
+    _, cpu = systemone(runner_bin, clef_model, reqs)
+    p, half = device_systemone(runner_bin, clef_model, reqs, gpu="2")
+    assert b"--gpu-layers ignored" in p.stderr and b"forbids a partial split" in p.stderr, \
+        p.stderr.decode(errors="replace")
+    assert_on_device(p, "metal")
+    assert_same_decisions(cpu, half, 5e-4)
+    p, small = device_systemone(runner_bin, clef_model, reqs,
+                                env={"RUNNER_TEST_METAL_WORKING_SET_MB": "1"})
+    err = p.stderr.decode(errors="replace")
+    assert p.returncode == 0, err
+    assert b"model exceeds the Metal working set" in p.stderr and b"using CPU" in p.stderr, err
+    assert DEVICE_LINE["metal"] not in p.stderr, err
+    assert small == cpu
+
+
+def test_metal_leaves_a_clef_adapter_on_the_cpu(runner_bin, clef_model, tmp_path):
+    """A --lora adapter on the backbone: Metal applies no qwen35 adapter, so
+    the load says so and the CPU serves the adapted backbone, with the CPU's
+    own bytes (and the adapter does move the scores, so the CPU did apply it)."""
+    if _gpu_backend(runner_bin) != "metal":
+        pytest.skip("the Metal backend's adapter rule")
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", str(clef_model),
+                    str(tmp_path / "ad")], check=True, cwd=ROOT, stdout=subprocess.DEVNULL,
+                   env={**os.environ, "LORA_TARGETS": "qwen35", "LORA_ALPHA": "32"})
+    lora = ["--lora", str(tmp_path / "ad.full.gguf")]
+    reqs = [traced(record(rid)) for rid in GPU_RECORDS]
+    _, base = systemone(runner_bin, clef_model, reqs)
+    _, cpu = systemone(runner_bin, clef_model, reqs, *lora)
+    p, dev = device_systemone(runner_bin, clef_model, reqs, extra=lora)
+    err = p.stderr.decode(errors="replace")
+    assert p.returncode == 0, err
+    assert b"a 'clef' adapter is not on the metal backend yet" in p.stderr, err
+    assert dev == cpu
+    assert max(abs(x - y) for x, y in zip(scores(base[0]), scores(cpu[0]))) > 1e-3
+
+
+def test_metal_failure_mid_systemone_keeps_the_decisions(runner_bin, clef_model):
+    """A device failure in the second request's forward: the hook firing is
+    what proves that forward ran on the device, and the CPU's recomputation
+    (the recurrent fold restarted, every hidden row rewritten on the host)
+    must give the CPU's decisions for every request."""
+    if _gpu_backend(runner_bin) != "metal":
+        pytest.skip("the Metal backend's failure hook")
+    reqs = [traced(record(rid)) for rid in GPU_RECORDS]
+    _, cpu = systemone(runner_bin, clef_model, reqs)
+    p, dev = device_systemone(runner_bin, clef_model, reqs,
+                              env={"RUNNER_METAL_INJECT_FAILURE": "2"})
+    err = p.stderr.decode(errors="replace")
+    assert p.returncode == 0, err
+    assert DEVICE_LINE["metal"] in p.stderr, err
+    assert b"command buffer failed" in p.stderr and b"continuing on CPU" in p.stderr, err
+    assert_same_decisions(cpu, dev, 5e-4)
+    # the requests after the failure ran on the CPU: their bytes are its own
+    assert dev[1:] == cpu[1:]
 
 
 def test_a_head_missing_a_tensor_is_refused(runner_bin, tmp_path):
