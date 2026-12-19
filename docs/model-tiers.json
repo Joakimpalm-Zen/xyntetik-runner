@@ -986,7 +986,7 @@
         "fp32_reference": "measured",
         "anchor": "Family: granite-4.2-3B bf16 against IBM's float32 reference, 100% margin-qualified top-1 (1.5.0 golden pass). This file: Q4_K_M vs Q8_0 bar PASS (400 positions, mean KLD 0.0036); tokenizer 0/721, template 22/22.",
         "context": null,
-        "limitations": null,
+        "limitations": "All 40 layers ran on Metal. In the device identity check, the mean absolute logit difference was 3.18e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 143/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 4.36e-05). Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 281 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal.",
         "evidence": [
           "docs/granite-42-qwen38-cert-2026-09-06.md",
           "docs/golden-pass-2026-10-22.md",
@@ -994,7 +994,7 @@
           "docs/compat-reports/1.7.0-2026-10-29-windows-x86_64-granite-4.2-8b-q4_k_m.json",
           "docs/compat-reports/cpu_cuda/granite-4.2-8b-q4_k_m.json"
         ],
-        "missing": "The Metal row."
+        "missing": null
       },
       "smoke": {
         "device_class": "windows-x86_64-cuda",
@@ -1051,7 +1051,35 @@
             "dirty": false
           }
         },
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "f31473a7fd4e15056efb4adf29dbddbb2ad1b09b",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "ff1cd210d7a92cd2f0bf5c91eea629c0774479852b1c523dd916d47e05a75942",
+          "ran": "runner -m granite-4.2-8b-Q4_K_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/granite-4.2-8b-q4_k_m.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "2e40fc08efdbbd806836e12ba11f5e77a672764d720b9c4eb4607f40a9da1dcb",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "f31473a7fd4e15056efb4adf29dbddbb2ad1b09b",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "lora": {
         "training": {
@@ -1062,8 +1090,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.22.0",
-        "date": "2026-11-26"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
       },
       "transitions": [
         {
@@ -1078,7 +1106,12 @@
           "reason": "Policy decision 2026-10-27: Tier 1 follows pull; this is its publisher's file and the repository's downloads are the publisher's. Maintained on report; its records stay as dated evidence.",
           "last_validated_release": "1.5.1"
         }
-      ]
+      ],
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "granite-4.2-8b-q8_0",
