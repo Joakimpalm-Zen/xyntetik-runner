@@ -9050,11 +9050,11 @@
         "fp32_reference": "measured",
         "anchor": "Both files against Mistral AI's BF16 weights computed in float32 on the CPU (transformers' Mistral3ForConditionalGeneration driven with text only, gold-logits.py --upcast-at-use --force-bos, 300 positions at stride 15 over gold-corpus-2k, token-id keyed at every position, the Runner sides from chunked CPU score files): Q4_K_M 0.0623 mean KLD / 92.0% top-1 / 99.52% margin-qualified, Q8_0 0.0174 / 94.33% / 100%; the Q8_0 is the closer by the per-position KLD (Wilcoxon p 3e-50). Record: docs/compat-reports/ministral-3-3b-reference-2026-11-01/README.md.",
         "context": 4510,
-        "limitations": "No fidelity claim: the file fails the mean-KLD bar. The vision tower is not loaded.",
+        "limitations": "No fidelity claim: the file fails the mean-KLD bar. The vision tower is not loaded. All 26 layers ran on Metal. In the device identity check, the mean absolute logit difference was 1.15e-05 of the logit range (limit 0.001). Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions on `tests/fixtures/gold-corpus-2k.txt` (batched mean top-20 KLD 4.15e-05). At the archived reference positions, Metal matched the top token by decoded spelling at 276/300 positions against the publisher's float32 reference and 300/300 against the archived CPU run. Against llama.cpp b344b48 on CPU, 134/143 Metal predictions matched exactly and 142/143 agreed within 0.5 nats on both sides. Tiled and scalar Metal prefill agreed at all 64 teacher-forced positions. At position 105, llama.cpp preferred a different token by 1.37 nats. Runner on CPU and Metal chose the same token. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 183 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "docs/compat-reports/ministral-3-3b-reference-2026-11-01/README.md"
         ],
-        "missing": "A llama.cpp column; the Metal and CUDA cells; vision (the text path only); task quality."
+        "missing": "A CUDA result, vision and task quality. The text path was tested."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -9081,7 +9081,35 @@
           "evidence": "tests/compatibility/tier-smoke/ministral-3-3b-instruct-2512-q4_k_m.linux-x86_64-cuda.cpu.txt"
         },
         "cuda": null,
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "fe3bd9e593bca11e2c802096bcf56be4ca7b75ae",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "41226f9a1a421d542b4b6313e30710ebf82c4dbae7df4b0b76047b1b0a412e1c",
+          "ran": "runner -m Ministral-3-3B-Instruct-2512-Q4_K_M.gguf --serve -c 2048 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/ministral-3-3b-instruct-2512-q4_k_m.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "89879d29c6c950a0e1bd6dbe136b1d435ff6742bbfa589ed7951d0c8a8a2b413",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "fe3bd9e593bca11e2c802096bcf56be4ca7b75ae",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "lora": {
         "training": {
@@ -9092,8 +9120,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.10.0",
-        "date": "2026-11-01"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
       },
       "transitions": [
         {
@@ -9102,7 +9130,12 @@
           "reason": "R4.4 admission of the mistral3 architecture: admitted 2026-11-01 at Tier 2 with a CPU cell and a float32 reference measurement. Maintained on report.",
           "last_validated_release": null
         }
-      ]
+      ],
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "ministral-3-3b-instruct-2512-q8_0",
