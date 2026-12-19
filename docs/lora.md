@@ -266,6 +266,16 @@ weight products remained on Metal. A GPU run has the
 `gpu-within-tolerance` determinism class and cannot use byte-exact replay.
 The separate `RUNNER_TRAIN_GPU=1` assist leaves training on CPU here.
 
+To compare a standalone GGUF with its CPU baseline, run
+`python3 scripts/metal-train-smoke.py --model FILE --row ROW_ID`.
+The script checks the roster digest, runs four rank-8 updates on a fixed
+token sequence and reloads both adapters. It checks for forward and
+transposed Metal products on every step and a relative loss difference
+of at most 0.0001 per step. The JSON report lists the tensor split and
+the backend that served the adapter. Both temporary adapters are removed.
+This check measures agreement on the sample. It cannot establish training
+quality on other data.
+
 #### CUDA
 
 On NVIDIA GPUs, `--train-gpu` runs every weight product of a step on the device. It runs the

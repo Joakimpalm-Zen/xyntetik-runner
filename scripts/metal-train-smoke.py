@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Compare four LoRA updates on CPU and Metal, then reload both adapters.
+
+  python3 scripts/metal-train-smoke.py --model FILE --row ROW_ID
+
+For a standalone base GGUF. Omit --row on generated fixtures. The report
+names which training products ran on device and where the adapter served.
+A pass with mixed placement means that both directions used Metal at every
+step but some weights stayed on CPU. The decision head, optimizer and
+other host work do not count as weight products. CPU agreement is a
+regression check. The independent numerical anchors
+for the individual products and gradients live in test_train_gpu.c and
+test_lora_grad.c. This measures neither model quality nor training speed.
+"""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+from file_digest import sha256_file
+
+ROOT = Path(__file__).resolve().parents[1]
+IDS = [21, 31, 41, 51, 61, 71, 81, 91]
+COUNTS = re.compile(r"device: mm [0-9.]+s/(\d+) .*?mvt [0-9.]+s/(\d+)")
+
+
+def require(ok, why):
+    if not ok:
+        raise SystemExit(why)
+
+
+def run(cmd, profile=False):
+    env = os.environ.copy()
+    env.pop("RUNNER_TRAIN_GPU", None)
+    if profile:
+        env["RUNNER_TRAIN_PROF"] = "1"
+    p = subprocess.run(cmd, capture_output=True, env=env, timeout=3600)
+    err = p.stderr.decode("utf-8", "replace")
+    require(p.returncode == 0, err[-2000:] or f"runner exited {p.returncode}")
+    return p.stdout, err
+
+
+def train(runner, model, base_sha, data, arm):
+    adapter = data.parent / (arm + ".gguf")
+    args = [runner, "train", data, "-m", model, "--steps", "4", "--ctx", "16",
+            "--lora-rank", "8", "-s", "19", "--out", adapter]
+    if arm == "metal":
+        args.append("--train-gpu")
+    raw, err = run(args, profile=True)
+    steps = [json.loads(line) for line in raw.splitlines() if line]
+    require(len(steps) == 4 and all(0 < s["grad_norm_max"] < math.inf and
+            0 <= s["loss"] < math.inf for s in steps), f"{arm}: invalid losses or gradients")
+    rec = json.loads(Path(str(adapter) + ".train.json").read_bytes())
+    require(rec["base"]["sha256"] == base_sha and rec["data"]["sha256"] == sha256_file(data)
+            and rec["adapter"]["sha256"] == sha256_file(adapter), f"{arm}: digest mismatch")
+    require(rec["steps"] == 4 and rec["lora_rank"] == 8 and rec["seed"] == 19,
+            f"{arm}: training recipe changed")
+    if arm == "cpu":
+        require(not rec.get("products", {}).get("tensors_on_device") and not COUNTS.search(err),
+                "CPU baseline used device products")
+    return [s["loss"] for s in steps], adapter, rec, COUNTS.findall(err)
+
+
+def score(runner, model, ids, adapter=None, gpu="auto"):
+    cmd = [runner, "-m", model, "--gpu", gpu, "--score", "5",
+           "--score-ids", ids, "-c", "512", "-b", "64"]
+    if adapter:
+        cmd.extend(["--lora", adapter])
+    raw, err = run(cmd)
+    doc = json.loads(raw)
+    lp = doc["logprobs"]
+    require(doc["tokens"] == IDS and len(lp) == len(IDS) - 1
+            and all(math.isfinite(x) and x <= 0 for x in lp), "invalid score output")
+    backend = doc["score_route"]["backend"]
+    if gpu == "off":
+        require(backend == "cpu", "expected CPU scoring")
+    elif backend != "metal":
+        require(adapter and backend == "cpu" and "adapter is not on the metal backend" in err,
+                "unexpected fallback during scoring")
+    return backend, lp
+
+
+def gap(a, b):
+    return max(abs(x - y) for x, y in zip(a, b))
+
+
+def verify(args, base_sha, tmp):
+    data = tmp / "data.jsonl"
+    data.write_text(json.dumps({"prompt_tokens": IDS[:3], "completion_tokens": IDS[3:]}) + "\n",
+                    encoding="utf-8")
+    ids = tmp / "ids.json"
+    ids.write_text(json.dumps(IDS), encoding="utf-8")
+    runner, model = args.runner, args.model
+    _, base = score(runner, model, ids)
+    cpu, ca, cr, _ = train(runner, model, base_sha, data, "cpu")
+    metal, ma, mr, counts = train(runner, model, base_sha, data, "metal")
+    require(mr["determinism"] == "gpu-within-tolerance", "unexpected replay class")
+    prod = mr.get("products", {})
+    require(prod.get("device") == "metal" and prod["tensors_on_device"] > 0
+            and prod["device_bytes"] > 0 and len(counts) == 4 and all(int(f) > 0 and int(b) > 0 for f, b in counts),
+            "missing Metal forward or backward products")
+    require(cr["build"] == mr["build"] and cr["kv_cache"] == mr["kv_cache"],
+            "build or KV cache changed between runs")
+    cb, c = score(runner, model, ids, ca)
+    mb, m = score(runner, model, ids, ma)
+    if mb == "cpu":
+        _, base = score(runner, model, ids, gpu="off")
+    require(mb == cb and gap(c, base) > 0 and gap(m, base) > 0,
+            "adapter reload changed backend or had no effect")
+    delta = max(abs(a - b) / max(abs(a), 1e-6) for a, b in zip(cpu, metal))
+    return dict(row=args.row, status="pass" if delta <= 1e-4 else "mismatch",
+                runner=mr["runner"], build=mr["build"], model_sha256=base_sha,
+                adapter_sha256=mr["adapter"]["sha256"],
+                cpu_adapter_sha256=cr["adapter"]["sha256"], device=prod["device"],
+                weight_placement="mixed" if prod["tensors_on_cpu"] else "metal",
+                tensors_on_device=prod["tensors_on_device"], tensors_on_cpu=prod["tensors_on_cpu"],
+                min_mm_calls=min(int(f) for f, _ in counts), min_mvt_calls=min(int(b) for _, b in counts),
+                loss_cpu=cpu, loss_metal=metal, max_relative_loss_delta=delta,
+                adapter_backend=mb, adapter_effect=gap(m, base), adapter_score_delta=gap(c, m))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--row", help="check the file against docs/model-tiers.json")
+    parser.add_argument("--runner", type=Path, default=ROOT / ("runner.exe" if os.name == "nt" else "runner"))
+    args = parser.parse_args()
+    args.runner = args.runner.resolve()
+    sha = sha256_file(args.model)
+    if args.row:
+        rows = json.loads((ROOT / "docs/model-tiers.json").read_bytes())["rows"]
+        row = next((r for r in rows if r["id"] == args.row), None)
+        require(row and not row.get("runs_with") and len(row.get("files", [])) == 1,
+                "expected one standalone base model row")
+        require(sha == row["files"][0]["sha256"], "model sha256 differs from the roster")
+    with tempfile.TemporaryDirectory() as tmp:
+        report = verify(args, sha, Path(tmp))
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return int(report["status"] != "pass")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

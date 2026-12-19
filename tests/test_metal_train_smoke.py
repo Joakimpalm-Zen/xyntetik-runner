@@ -1,0 +1,39 @@
+"""Public checks for the four-step Metal LoRA verification script."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "metal-train-smoke.py"
+
+
+def test_rejects_an_unrelated_file_before_training(tmp_path):
+    model = tmp_path / "fake.gguf"
+    model.write_bytes(b"not the roster file")
+    p = subprocess.run([sys.executable, SCRIPT, "--model", model, "--row",
+                        "apertus-v1.5-8b-text-q8_0"], capture_output=True)
+    assert p.returncode and b"sha256" in p.stderr and not p.stdout
+
+
+def test_apertus_updates_and_reloads_an_adapter(runner_bin, tmp_path):
+    caps = json.loads(subprocess.check_output([runner_bin, "--info", "caps"]))
+    if (caps.get("gpu") or {}).get("backend") != "metal":
+        pytest.skip("the Metal training smoke needs an Apple GPU")
+    model = tmp_path / "test.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts" / "make-test-model.py",
+                    "--apertus", "REAL", model], check=True)
+    p = subprocess.run([sys.executable, SCRIPT, "--model", model, "--runner", runner_bin],
+                       capture_output=True, timeout=180, cwd=tmp_path)
+    assert p.returncode == 0, p.stderr.decode(errors="replace")
+    report = json.loads(p.stdout)
+    assert report["status"] == "pass"
+    assert report["device"] == report["adapter_backend"] == "metal"
+    assert len(report["loss_metal"]) == len(report["loss_cpu"]) == 4
+    assert report["max_relative_loss_delta"] <= 1e-4
+    assert report["min_mm_calls"] > 0 and report["min_mvt_calls"] > 0
+    assert report["tensors_on_device"] > 0 and report["tensors_on_cpu"] == 0
+    assert report["adapter_effect"] > 0
+    assert not list(tmp_path.glob("*.train.json"))
