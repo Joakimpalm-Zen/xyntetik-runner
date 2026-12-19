@@ -384,6 +384,11 @@ static void run_model_arm(const char *gguf_path, int hot_exp, bool gpu_off, bool
     }
 
     assert(model_load(&m, gguf_path, &mp));
+    if (!model_nemochonk_cuda(&m)) {
+        assert(model_nemochonk_moe_layers(&m) == 2);
+        assert(model_nemochonk_moe_host_layers(&m) == model_nemochonk_moe_layers(&m));
+        assert(model_nemochonk_moe_hot_total(&m) == 0);
+    }
     if (solo_steps) {
         for (int t = 0; t < n_toks; t++) {
             float *lg = model_forward(&m, toks[t], t);
@@ -590,6 +595,10 @@ static void test_end_to_end_hot_warm_invariance(void) {
 
     // Arm 7: --gpu off (100% CPU multi-threaded execution) -> ALSO 0-ULP bit-identical!
     run_model_arm(out_path, 0, true, false, toks, n_toks, lg_arm, V);
+    assert(memcmp(lg_base, lg_arm, sizeof(float) * total_f) == 0);
+
+    // An all-hot request with --gpu off must still count every MoE layer on the host.
+    run_model_arm(out_path, E, true, true, toks, n_toks, lg_arm, V);
     assert(memcmp(lg_base, lg_arm, sizeof(float) * total_f) == 0);
 
     long bufs_after = gpu_live_buffers();

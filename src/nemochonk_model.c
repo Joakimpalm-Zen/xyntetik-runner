@@ -2178,7 +2178,7 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
     }
 
     int hot_rep = 0;
-    for (int b = 0; b < sh->n_trunk; b++) {
+    for (int b = 0; rt->on_cuda && b < sh->n_trunk; b++) {
         if (sh->block_ffn[b] == 'E') { hot_rep = (int)sh->eff_hot[b]; break; }
     }
     snprintf(rt->route_detail, sizeof rt->route_detail,
@@ -3906,6 +3906,8 @@ int model_nemochonk_moe_layers(const model_t *m) {
 int model_nemochonk_moe_host_layers(const model_t *m) {
     const nc_rt *rt = nc_of(m);
     if (!rt) return 0;
+    // A requested hot split does not put any experts on a device after a CPU fallback.
+    if (!rt->on_cuda) return rt->s.n_moe_blocks;
     int n = 0;
     for (int b = 0; b < rt->s.n_trunk; b++) {
         if (rt->s.block_ffn[b] == 'E' && rt->s.eff_hot[b] < rt->s.n_expert) n++;
