@@ -1722,7 +1722,16 @@ kernel void nc_lora_y(device const float *tb [[buffer(0)]], device const float *
 // Match tmvt_args and TMVT_COLS in metal.m.
 struct nc_grad_args { int n_in, n_out, nb, row_bytes; ulong w_off; };
 
-template<bool q8>
+constant float nc_tr_kv_mxfp4[16] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                                      0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f };
+static inline float nc_e8m0_to_f32(uchar e) {
+    if (e == 0u) return as_type<float>(0x00400000u);
+    if (e == 255u) return as_type<float>(0x7F800000u);
+    return as_type<float>(uint(e) << 23);
+}
+
+enum { NC_GRAD_Q8, NC_GRAD_BF16, NC_GRAD_MXFP4 };
+template<int kind>
 static inline void nc_grad_rows(device const uchar *wb, device const float *dy, device float *dx,
                                 constant nc_grad_args &a, uint2 gid) {
     const int i = int(gid.x), t0 = int(gid.y) * 8;
@@ -1733,7 +1742,12 @@ static inline void nc_grad_rows(device const uchar *wb, device const float *dy, 
     device const uchar *row = wb + a.w_off;
     for (int j = 0; j < a.n_out; j++, row += a.row_bytes) {
         float w;
-        if (q8) {
+        if (kind == NC_GRAD_MXFP4) {
+            device const uchar *b = row + (i / 32) * 17;
+            const uint packed = b[1 + (i & 15)];
+            const uint code = (i & 16) ? packed >> 4 : packed & 15u;
+            w = nc_fmul(nc_tr_kv_mxfp4[code], nc_e8m0_to_f32(b[0]));
+        } else if (kind == NC_GRAD_Q8) {
             device const uchar *b = row + (i / 32) * 34;
             const float scale = nc_f16_to_f32(ushort(b[0]) | ushort(ushort(b[1]) << 8));
             w = scale * float(as_type<char>(b[2 + i % 32]));
@@ -1751,11 +1765,42 @@ static inline void nc_grad_rows(device const uchar *wb, device const float *dy, 
 kernel void nc_grad_q8_0(device const uchar *w [[buffer(0)]], device const float *dy [[buffer(1)]],
                          device float *dx [[buffer(2)]], constant nc_grad_args &a [[buffer(3)]],
                          uint2 gid [[thread_position_in_grid]]) {
-    nc_grad_rows<true>(w, dy, dx, a, gid);
+    nc_grad_rows<NC_GRAD_Q8>(w, dy, dx, a, gid);
 }
 
 kernel void nc_grad_bf16(device const uchar *w [[buffer(0)]], device const float *dy [[buffer(1)]],
                          device float *dx [[buffer(2)]], constant nc_grad_args &a [[buffer(3)]],
                          uint2 gid [[thread_position_in_grid]]) {
-    nc_grad_rows<false>(w, dy, dx, a, gid);
+    nc_grad_rows<NC_GRAD_BF16>(w, dy, dx, a, gid);
+}
+
+kernel void nc_tr_tmvt_mxfp4(device const uchar *w [[buffer(0)]], device const float *dy [[buffer(1)]],
+                         device float *dx [[buffer(2)]], constant nc_grad_args &a [[buffer(3)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    nc_grad_rows<NC_GRAD_MXFP4>(w, dy, dx, a, gid);
+}
+
+// --train-gpu's expert products (train_mtl, gpu_train_nc_mxfp4): y[r][o] = W[o] . xq[r] for an MXFP4 slice W ([n_out
+// rows of n_in / 32 blocks]) on canonical Q8 rows, nc_mxfp4_hot_w1_act's arithmetic (CUDA's and the CPU's: the exact
+// integer block dot, the 8-lane guarded float chain, the 4/2/1 tree) with the clamped ReLU^2 when act; the slice at
+// byte w_off of buffer 0
+struct nc_tr_mx_args { int n_in; int n_out; int rows; int act; ulong w_off; };
+kernel void nc_tr_mxfp4_q8(device const uchar *wb [[buffer(0)]], device const nc_q8_block *xq [[buffer(1)]],
+                           device float *y [[buffer(2)]], constant nc_tr_mx_args &a [[buffer(3)]], NC_IDS) {
+    const int lane8 = int(tpt.x & 7u), row = int(tgp.x) * 32 + int(tpt.x >> 3), r = int(tgp.y);
+    if (row >= a.n_out || r >= a.rows) return;
+    const int n_blocks = a.n_in >> 5;
+    device const uchar *wrow = wb + a.w_off + ulong(row) * ulong(n_blocks) * 17ul;
+    device const nc_q8_block *xr = xq + ulong(r) * ulong(n_blocks);
+    float acc = 0.0f;
+    for (int b = lane8; b < n_blocks; b += 8) {
+        device const uchar *blk = wrow + ulong(b) * 17ul;
+        const int ib = nc_mxfp4_block_dot_i32(blk + 1, &xr[b]);
+        const float sc = nc_fmul(nc_e8m0_half_to_f32(blk[0]), xr[b].d);
+        acc = nc_fadd(acc, nc_fmul(float(ib), sc));
+    }
+    acc = nc_fadd(acc, nc_shfl_down_f(acc, 4));
+    acc = nc_fadd(acc, nc_shfl_down_f(acc, 2));
+    acc = nc_fadd(acc, nc_shfl_down_f(acc, 1));
+    if (lane8 == 0) y[ulong(r) * ulong(a.n_out) + ulong(row)] = a.act ? nc_clamped_relu2_val(acc) : acc;
 }

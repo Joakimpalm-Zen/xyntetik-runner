@@ -7336,6 +7336,10 @@ typedef struct {
     long es_fail_at, es_up_fail_at;  // TEST-ONLY RUNNER_TEST_INK2_TRAIN_EXP_FAIL=k / _EXP_UPLOAD_FAIL=k: the k-th
                                      // expert device call / upload fails
     bool es_off;
+    // NemoChonk's routed experts (gpu_train_nc_mxfp4): the forward on canonical Q8 rows in the engine's own order, from
+    // its library; the calls the device ran
+    id<MTLComputePipelineState> nc_mx;
+    long n_mvt_done;   // the generic transposed products completed on the device, the run's (no profile resets it)
 } train_mtl;
 
 // The training contexts' device staging (the transposed product's dy and dx, the forward's x and y), process-wide:
@@ -7364,6 +7368,7 @@ static void train_mtl_free(train_mtl *t) {
     [t->dy release];
     [t->dx release];
     [t->ink2_rows release]; [t->ink2_mvT release];
+    [t->nc_mx release];
     [t->ink2_fl release]; [t->ink2_out release];
     for (int i = 0; i < t->n_es; i++) [t->es[i].buf release];
     free(t->es);
@@ -7387,15 +7392,17 @@ bool gpu_train_init(model_t *m) {
         char why[256] = {0};
         id<MTLLibrary> lib = nc_library(h->dev, why, sizeof why);
         if (lib) {
+            t->nc_mx = mk_pipeline(h->dev, lib, @"nc_tr_mxfp4_q8");
+            t->mvt[T_MXFP4] = mk_pipeline(h->dev, lib, @"nc_tr_tmvt_mxfp4");
             t->mvt[T_Q8_0] = mk_pipeline(h->dev, lib, @"nc_grad_q8_0");
             t->mvt[T_BF16] = mk_pipeline(h->dev, lib, @"nc_grad_bf16");
             t->mmn[T_Q8_0] = mk_pipeline(h->dev, lib, @"nc_matvec_q8_0");
             t->mmn[T_BF16] = mk_pipeline(h->dev, lib, @"nc_matvec_bf16");
             [lib release];
         }
-        const int types[] = { T_Q8_0, T_BF16 };
+        const int types[] = { T_Q8_0, T_BF16, T_MXFP4 };
         for (size_t i = 0; i < sizeof types / sizeof *types; i++) {
-            id<MTLComputePipelineState> ps = t->mmn[types[i]];
+            id<MTLComputePipelineState> ps = types[i] == T_MXFP4 ? t->nc_mx : t->mmn[types[i]];
             if (!ps || ps.threadExecutionWidth != 32 || ps.maxTotalThreadsPerThreadgroup < 256 ||
                 !t->mvt[types[i]] || t->mvt[types[i]].maxTotalThreadsPerThreadgroup < 64) {
                 fprintf(stderr, "train-gpu: cannot run NemoChonk %s products on Metal%s%s\n",
@@ -7487,7 +7494,8 @@ static tm_slot *tm_take(train_mtl *t, const gguf_tensor *w, int n_in, int n_out)
         t->cap_seen = cap;
     }
     tm_slot s = { w->data, w->nbytes, nil, 0, false, false };
-    const bool forward = t->nc ? (n_in % 32 == 0 && t->mmn[w->type] != nil) : gpu_ink2_runs(t->h, w->type);
+    const bool forward = t->nc ? (n_in % 32 == 0 && (w->type == T_MXFP4 ? t->nc_mx : t->mmn[w->type]) != nil)
+                               : gpu_ink2_runs(t->h, w->type);
     const bool kernels = forward && t->mvt[w->type] && !metal_inject_no_kernel(w->type);
     if (!kernels || w->scale != 1.0f) {
         if (!t->kernel_noted) {
@@ -7612,6 +7620,7 @@ static bool tm_forward(model_t *m, const gguf_tensor *w, const float *x, int x_s
                        int n_in, int n_out, const float *bias, int nb, bool ple) {
     train_mtl *t = m ? m->train_gpu : NULL;
     if (!t || !m->train_dev || !w || !x || !y || nb < 1 || x_stride < n_in || y_stride < n_out) return false;
+    if (t->nc && w->type == T_MXFP4) return false;   // canonical Q8 input only, via gpu_train_nc_mxfp4
     // the slot is copied under the lock (another call's tm_take may move t->seen) and its buffer held for the call
     pthread_mutex_lock(&t->lock);
     tm_slot *s = tm_take(t, w, n_in, n_out);
@@ -7708,13 +7717,78 @@ static bool tm_mvt(model_t *m, const gguf_tensor *w, const float *dy, float *dx,
     }
     if (dev) {   // the whole call under t->lock: s still points into t->seen
         t->t_mvt += plat_now() - t0;
-        if (ok) t->n_mvt++;
+        if (ok) { t->n_mvt++; t->n_mvt_done++; }
         else tm_demote(t, w->data, w->nbytes, w->name, "the transposed product");
     }
     tm_account(t);
     pthread_mutex_unlock(&t->lock);
     return ok;
     }
+}
+
+// NemoChonk's expert forward on the device (--train-gpu): y[r][o] = W[o] . xq[r] for the MXFP4 slice w (its own slot:
+// tm_take, under the budget) on rows of canonical Q8 blocks (40 bytes each, n_in / 32 a row), the engine's CPU order
+// to the bit (nc_tr_mxfp4_q8), the clamped ReLU^2 applied when act. false: not here or failed (the caller computes it on
+// the CPU; a failure leaves the slice there for the run, as tm_demote does)
+bool gpu_train_nc_mxfp4(model_t *m, const gguf_tensor *w, const void *xq, int rows, float *y, int n_in, int n_out,
+                        bool act) {
+    @autoreleasepool {
+    train_mtl *t = m ? m->train_gpu : NULL;
+    if (!t || !m->train_dev || !t->nc_mx || !w || w->type != T_MXFP4 || !xq || !y ||
+        rows < 1 || n_in < 1 || n_out < 1 || n_in % 32)
+        return false;
+    pthread_mutex_lock(&t->lock);
+    tm_slot *s = tm_take(t, w, n_in, n_out);
+    const bool dev = s && s->dev;
+    bool ok = dev;
+    double t0 = plat_now();
+    const size_t nx = (size_t)rows * (size_t)(n_in / 32) * 40u, ny = sizeof(float) * (size_t)rows * n_out;
+    ok = ok && tm_grow(t, &t->dx, nx) && tm_grow(t, &t->dy, ny);
+    id<MTLCommandBuffer> cb = nil;
+    if (ok) {
+        memcpy(t->dx.contents, xq, nx);
+        struct { int n_in, n_out, rows, act; uint64_t w_off; } a = { n_in, n_out, rows, act ? 1 : 0, s->off };
+        cb = [t->h->q commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        ok = ce != nil;
+        if (ok) {
+            [ce setComputePipelineState:t->nc_mx];
+            [ce setBuffer:s->buf offset:0 atIndex:0];
+            [ce setBuffer:t->dx offset:0 atIndex:1];
+            [ce setBuffer:t->dy offset:0 atIndex:2];
+            [ce setBytes:&a length:sizeof a atIndex:3];
+            [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)n_out + 31) / 32, (NSUInteger)rows, 1)
+               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [ce endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            ok = !metal_command_failed(cb);
+        }
+    }
+    if (ok) {
+        memcpy(y, t->dy.contents, ny);
+        t->k_mm += cb.GPUEndTime - cb.GPUStartTime;
+    }
+    if (dev) {
+        t->t_mm += plat_now() - t0;
+        if (ok) t->n_mm++;
+        else tm_demote(t, w->data, w->nbytes, w->name, "the expert forward");
+    }
+    tm_account(t);
+    pthread_mutex_unlock(&t->lock);
+    return ok;
+    }
+}
+
+// the generic transposed products the device has completed in this run (gpu_train_mvt / _mvt0; failures excluded):
+// never reset, so a caller tells where one call ran from the difference across it
+long gpu_train_mvt_done(model_t *m) {
+    train_mtl *t = m ? m->train_gpu : NULL;
+    if (!t) return 0;
+    pthread_mutex_lock(&t->lock);
+    const long done = t->n_mvt_done;
+    pthread_mutex_unlock(&t->lock);
+    return done;
 }
 
 bool gpu_train_mvt(model_t *m, const gguf_tensor *w, const float *dy, float *dx, int n_in, int n_out, int nb) {

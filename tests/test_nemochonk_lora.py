@@ -374,34 +374,50 @@ def test_train_gpu_is_the_cpu_training_to_the_byte(runner_bin, fx):
             assert p.returncode and b"requires Metal for --train-gpu" in p.stderr, p.stderr[-500:]
             assert b'"step"' not in p.stdout + p.stderr and not out.exists()
         return
-    outs = []
-    for extra in ([], ["--train-gpu"], ["--train-gpu", "--train-gpu-budget", "1"],
-                  ["--train-gpu", "--train-gpu-budget", "20000"]):
-        out = fx["dir"] / f"tg{len(outs)}.gguf"
+    rec_re = re.compile(rb"forward: trunk device (\d+) host (\d+), experts device (\d+) host (\d+); transposed: "
+                        rb"trunk device (\d+) host (\d+), experts device (\d+) host (\d+)")
+    runs = {}
+    for name, extra, env in (("cpu", [], {}), ("gpu", ["--train-gpu"], {}),
+                             ("host", ["--train-gpu", "--train-gpu-budget", "1"], {}),
+                             ("split", ["--train-gpu", "--train-gpu-budget", "20000"], {}),
+                             ("gpu-noexp", ["--train-gpu"], {"RUNNER_METAL_INIT_INJECT_FAILURE": "no-kernel:MXFP4"})):
+        out = fx["dir"] / f"tg-{name}.gguf"
         p = subprocess.run([runner_bin, "-m", str(fx["model"]), "--train", str(fx["rows"]), "--train-steps", "4",
                             "--lora-rank", "4", "--lr", "0.01", "--train-out", str(out), "-t", "2", *extra], cwd=ROOT,
                            capture_output=True, timeout=600, check=False,
-                           env=dict(os.environ, RUNNER_TRAIN_PROF="1", RUNNER_TEST_NC_TRAIN_ROWS="8"))
+                           env=dict(os.environ, RUNNER_TRAIN_PROF="1", RUNNER_TEST_NC_TRAIN_ROWS="8", **env))
         assert p.returncode == 0, p.stderr.decode(errors="replace")[-800:]
-        outs.append(out)
-        if not extra:
-            continue
-        assert out.read_bytes() == outs[0].read_bytes()
-        prod = json.loads(out.with_suffix(".gguf.train.json").read_bytes())["products"]
-        recs = re.findall(rb"forward products device (\d+) host (\d+); transposed products on the device (\d+)",
-                          p.stderr)
-        assert len(recs) == 4, p.stderr[-800:]
-        for dev, host, trans in (map(int, row) for row in recs):
-            if len(extra) == 1:
-                assert dev > 0 and host == 0 and trans > 0
-                assert prod["tensors_on_device"] > 0
-            elif extra[-1] == "1":
-                assert dev == trans == prod["device_bytes"] == prod["tensors_on_device"] == 0
-                assert host > 0 and prod["tensors_on_cpu"] > 0
-            else:
-                assert dev > 0 and host > 0 and trans > 0
-                assert 0 < prod["device_bytes"] <= 20000 and prod["tensors_on_cpu"] > 0
-
+        recs = [tuple(int(v) for v in r) for r in rec_re.findall(p.stderr)]
+        prod = json.loads((fx["dir"] / f"tg-{name}.gguf.train.json").read_text()).get("products", {})
+        runs[name] = (out.read_bytes(), recs, prod, p.stderr)
+    assert runs["cpu"][0] == runs["gpu"][0] == runs["gpu-noexp"][0]
+    assert len(runs["cpu"][1]) == 4 and not any(any(r) for r in runs["cpu"][1]), runs["cpu"][1]   # nothing counted
+    assert "nemochonk" not in runs["cpu"][2], runs["cpu"][2]
+    for case in ("host", "split"):
+        data, recs, prod, _ = runs[case]
+        assert data == runs["cpu"][0] and len(recs) == 4 and prod["tensors_on_cpu"] > 0
+        if case == "host":
+            assert prod["tensors_on_device"] == prod["device_bytes"] == 0
+            assert all(not any(r[::2]) and all(r[1::2]) for r in recs)
+        else:
+            assert 0 < prod["device_bytes"] <= 20000
+            assert all(any(r[::2]) and any(r[1::2]) for r in recs)
+    _, recs, prod, err = runs["gpu"]
+    assert prod["tensors_on_cpu"] == prod["cpu_bytes"] == 0
+    assert len(recs) == 4, err.decode(errors="replace")[-800:]
+    for fd, fh, xd, xh, td, th, yd, yh in recs:
+        assert fd > 0 and xd > 0 and td > 0 and yd > 0 and fh == xh == th == yh == 0, recs
+    nc = prod["nemochonk"]
+    assert nc["adapter_deltas"] == "cpu", nc
+    sums = [sum(r[i] for r in recs) for i in range(8)]
+    assert [nc["forward_device_calls"], nc["forward_host_calls"], nc["expert_forward_device_calls"],
+            nc["expert_forward_host_calls"], nc["transposed_device_calls"], nc["transposed_host_calls"],
+            nc["expert_transposed_device_calls"], nc["expert_transposed_host_calls"]] == sums, (nc, sums)
+    _, recs, prod, err = runs["gpu-noexp"]
+    assert len(recs) == 4, err.decode(errors="replace")[-800:]
+    for fd, fh, xd, xh, td, th, yd, yh in recs:
+        assert fd > 0 and td > 0 and fh == th == 0 and xd == yd == 0 and xh > 0 and yh > 0, recs
+    assert prod["nemochonk"]["expert_forward_device_calls"] == 0 < prod["nemochonk"]["expert_forward_host_calls"]
 
 
 def test_a_served_claim_is_an_effect(runner_bin, fx):

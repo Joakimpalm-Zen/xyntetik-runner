@@ -71,6 +71,23 @@ def train(runner, model, base_sha, data, arm):
     return [s["loss"] for s in steps], adapter, rec, COUNTS.findall(err)
 
 
+def check_nemochonk_products(prod, counts):
+    """Match the run totals to the forward and transpose counts from every window."""
+    nc = prod.get("nemochonk", {})
+    require(nc.get("adapter_deltas") == "cpu" and prod.get("tensors_on_cpu") == prod.get("cpu_bytes") == 0,
+            "NemoChonk requires every selected base weight on Metal")
+    for col, direction in enumerate(("forward", "transposed")):
+        calls = 0
+        for kind in (direction, "expert_" + direction):
+            device = nc.get(kind + "_device_calls")
+            require(type(device) is int and device > 0 and nc.get(kind + "_host_calls") == 0,
+                    f"NemoChonk needs all {kind} products on Metal")
+            calls += device
+        require(sum(int(pair[col]) for pair in counts) == calls,
+                f"NemoChonk {direction} receipt disagrees with profiled calls")
+    return nc
+
+
 def check_nemochonk_adapter(route, adapter, chunk):
     """Match the device counts to the saved factors and actual forward count."""
     with adapter.open("rb") as f:
@@ -182,6 +199,7 @@ def verify(args, base_sha, tmp, architecture):
         details["reload_gpu_layers"] = layers
     hot = None
     if architecture == "nemochonk":
+        details["nemochonk"] = check_nemochonk_products(prod, counts)
         with model.open("rb") as f:
             kv, _, _ = read_header_typed(f)
         hot = get_u32(kv, "nemochonk.expert_count", 0)

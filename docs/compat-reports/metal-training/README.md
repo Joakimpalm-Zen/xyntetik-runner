@@ -57,6 +57,15 @@ expanded attention cache. Plain inference uses a different layout.
   scorer reports where it applies the low-rank updates separately.
   The script requires the same positive `adapter_device_calls` count
   for each adapter and zero `adapter_host_calls`.
+- For NemoChonk, the verifier requires all selected base weights on
+  Metal and checks the four windows against the product counts under
+  `nemochonk`. It checks the trunk and head separately from the routed
+  experts. The CPU applies the adapter deltas during training. Reload
+  uses Metal for the adapter pairs and all experts, including the
+  scale-zero control. The losses, adapter bytes and reloaded scores
+  must match exactly. For full-vocabulary comparisons use the
+  [NemoChonk check](../nemochonk-2026-12-18/README.md#comparing-the-full-vocabulary-on-cpu-and-metal)
+  in place of the generic identity test.
 - For Inkling 2, the verifier checks the losses and adapter bytes
   for equality. It rejects any failed product or a run in which the
   CPU recomputes all device outputs. The `inkling2` fields report the

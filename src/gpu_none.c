@@ -261,6 +261,14 @@ bool gpu_train_mvt0(model_t *m, const gguf_tensor *w, const float *dy,
     return false;
 }
 
+long gpu_train_mvt_done(model_t *m) { (void)m; return 0; }
+
+bool gpu_train_nc_mxfp4(model_t *m, const gguf_tensor *w, const void *xq, int rows, float *y, int n_in, int n_out,
+                        bool act) {
+    (void)m; (void)w; (void)xq; (void)rows; (void)y; (void)n_in; (void)n_out; (void)act;
+    return false;
+}
+
 bool gpu_train_mm(model_t *m, const gguf_tensor *w, const float *x,
                   int x_stride, float *y, int y_stride, int n_in, int n_out,
                   const float *bias, int nb) {

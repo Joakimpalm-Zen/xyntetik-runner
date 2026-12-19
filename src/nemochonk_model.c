@@ -762,6 +762,12 @@ typedef struct {
     int32_t pad;
 } nc_hot_task;
 
+// TEST-ONLY: the reference MXFP4 x canonical-Q8 product (one matrix, the activation when act), for the trainer's
+// device gate
+void nc_test_mxfp4_matvec_q8(const void *w, const nc_q8_block *xq, float *y, int n_in, int n_out, bool act) {
+    nc_mxfp4_matvec_q8_ref((const uint8_t *)w, xq, y, n_in, n_out, act);
+}
+
 bool nc_test_mxfp4_expert_cuda(const void *w1_mxfp4, const void *w2_mxfp4,
                                const nc_q8_block *zq, float *out_lat,
                                int moe_latent, int n_ff_exp) {
@@ -1122,7 +1128,10 @@ typedef struct {
     size_t          lp_bytes;
     long            n_lora_dev, n_lora_host;
     model_t        *fw_m;            // the model of the device forward in progress (its adapter)
-    long            n_tr_dev, n_tr_host;
+    long            n_tr_dev, n_tr_host;   // --train-gpu: the training forward's trunk and head products, device and CPU
+    long            n_mxf_dev, n_mxf_host; // its MXFP4 expert products (one per selected slice, matrix and pass)
+    long            n_tt_dev, n_tt_host;   // the backward's transposed products: the trunk's and the head's
+    long            n_mxt_dev, n_mxt_host; // the routed experts' (one per batched call)
     int32_t        *bw_keys[NEMOCHONK_MAX_BLOCKS];   // exact-mode training: each MQA block's frozen selections
     int32_t        *bw_win[NEMOCHONK_MAX_BLOCKS];    // and each MoE block's frozen expert choices (T rows)
     int             bw_T;
@@ -4202,6 +4211,141 @@ static void nc_bw_mv(nc_rt *rt, model_t *m, const gguf_tensor *wt, const float *
     }
 }
 
+// The backward's transposed products, attributed: matvec_t (model_matvec_t_add, and model_lora_site_backward's one
+// base product) runs on the trainer's device when it can, and the trainer's count of the device calls it completed
+// (gpu_train_mvt_done: successes only, never reset) says where this call ran. Device mode only; these counts are the
+// run's, for the record, and profiling does not reset them
+static void nc_bw_mvt_note(nc_rt *rt, model_t *m, long n0, bool expert) {
+    if (!m->train_dev) return;
+    const long d = gpu_train_mvt_done(m) - n0;
+    if (expert) { if (d > 0) rt->n_mxt_dev += d; else rt->n_mxt_host++; }
+    else        { if (d > 0) rt->n_tt_dev += d;  else rt->n_tt_host++; }
+}
+static bool nc_bw_mvt(nc_rt *rt, model_t *m, bool expert, const gguf_tensor *w, const float *dy, float *dx, int n_in,
+                      int n_out, int nb) {
+    const long n0 = m->train_dev ? gpu_train_mvt_done(m) : 0;
+    if (!model_matvec_t_add(m, w, dy, dx, n_in, n_out, nb)) return false;
+    nc_bw_mvt_note(rt, m, n0, expert);
+    return true;
+}
+static bool nc_bw_site(nc_rt *rt, model_t *m, int l, int slot, const gguf_tensor *w, const float *xin, const float *dy,
+                       float *dxin, int n_in, int n_out, int nb) {
+    const long n0 = m->train_dev ? gpu_train_mvt_done(m) : 0;
+    if (!model_lora_site_backward(m, l, slot, w, xin, dy, dxin, n_in, n_out, nb)) return false;
+    nc_bw_mvt_note(rt, m, n0, false);
+    return true;
+}
+
+// --train-gpu's routed experts in the training forward: the picks grouped by their expert, so each selected slice is
+// one device product per matrix over every row that chose it (gpu_train_nc_mxfp4: its own budgeted slot, the engine's
+// CPU order to the bit): W1's pre-activation, then on the host the clamped ReLU^2 and the Q8 requantization of its rows
+// (the CPU route's activated output is that function of the same value), then W2. A slice the device declines or fails
+// takes the CPU's arithmetic for its rows. Each pick's pre-activation and output land where the per-pick loop puts them
+static bool nc_bw_experts_fwd_dev(nc_rt *rt, model_t *m, int b, const uint16_t *pm, const int32_t *win, int T, int K_u,
+                                  int E, int lat, int n_ff_e, const nc_q8_block *zq, float *hp, float *eo, size_t *bytes) {
+    if (T <= 0 || K_u <= 0 || T > INT_MAX / K_u) return false;
+    const int nb1 = lat >> 5, nb2 = n_ff_e >> 5, P = T * K_u;
+    int *cnt = nc_bw_calloc((size_t)E + 1u, sizeof *cnt, bytes);
+    int *lst = nc_bw_calloc(P, sizeof *lst, bytes);
+    nc_q8_block *xg = nc_bw_calloc((size_t)T * nb1, sizeof *xg, bytes);
+    nc_q8_block *hqg = nc_bw_calloc((size_t)T * nb2, sizeof *hqg, bytes);
+    float *hg = nc_bw_calloc((size_t)T * n_ff_e, sizeof *hg, bytes);
+    float *eg = nc_bw_calloc((size_t)T * lat, sizeof *eg, bytes);
+    float *act = nc_bw_calloc((size_t)n_ff_e + 32u, sizeof *act, bytes);
+    bool ok = cnt && lst && xg && hqg && hg && eg && act;
+    if (ok) {   // a counting sort of the picks by expert, in pick order within each
+        for (int p = 0; p < P; p++) cnt[win[p] + 1]++;
+        for (int e = 0; e < E; e++) cnt[e + 1] += cnt[e];
+        for (int p = 0; p < P; p++) lst[cnt[win[p]]++] = p;   // cnt[e] is now e's end
+    }
+    for (int e = 0, q0 = 0; ok && e < E; q0 = cnt[e], e++) {
+        const int c = cnt[e] - q0;
+        if (c <= 0) continue;
+        if (c > T) { ok = false; break; }
+        const int slot = (int)pm[e];
+        const uint8_t *w1 = nc_host_expert_ptr(rt, b, false, slot), *w2 = nc_host_expert_ptr(rt, b, true, slot);
+        for (int q = 0; q < c; q++)
+            memcpy(xg + (size_t)q * nb1, zq + (size_t)(lst[q0 + q] / K_u) * nb1, sizeof *xg * (size_t)nb1);
+        gguf_tensor v1 = nc_bw_view(w1, lat, n_ff_e, b, slot, false), v2 = nc_bw_view(w2, n_ff_e, lat, b, slot, true);
+        if (gpu_train_nc_mxfp4(m, &v1, xg, c, hg, lat, n_ff_e, false)) rt->n_mxf_dev++;
+        else {
+            for (int q = 0; q < c; q++) {
+                const nc_q8_block *zp = xg + (size_t)q * nb1;
+                float *hpq = hg + (size_t)q * n_ff_e;
+                nc_mxfp4_matmm_q8_simd(w1, &zp, &hpq, 1, lat, n_ff_e, false);
+            }
+            rt->n_mxf_host++;
+        }
+        for (int q = 0; q < c; q++) {
+            const float *hrow = hg + (size_t)q * n_ff_e;
+            memcpy(hp + (size_t)lst[q0 + q] * n_ff_e, hrow, sizeof(float) * (size_t)n_ff_e);
+            for (int i = 0; i < n_ff_e; i++) act[i] = nc_clamped_relu2_scalar(hrow[i]);
+            nc_quantize_q8_cpu(act, hqg + (size_t)q * nb2, n_ff_e, 1);
+        }
+        if (gpu_train_nc_mxfp4(m, &v2, hqg, c, eg, n_ff_e, lat, false)) rt->n_mxf_dev++;
+        else {
+            for (int q = 0; q < c; q++) {
+                const nc_q8_block *hqp = hqg + (size_t)q * nb2;
+                float *eq = eg + (size_t)q * lat;
+                nc_mxfp4_matmm_q8_simd(w2, &hqp, &eq, 1, n_ff_e, lat, false);
+            }
+            rt->n_mxf_host++;
+        }
+        for (int q = 0; q < c; q++)
+            memcpy(eo + (size_t)lst[q0 + q] * lat, eg + (size_t)q * lat, sizeof(float) * (size_t)lat);
+    }
+    free(cnt); free(lst); free(xg); free(hqg); free(hg); free(eg); free(act);
+    return ok;
+}
+
+// --train-gpu's routed experts in the backward: the per-pick loop's arithmetic (de = w_k dz; dh = act'(h_pre) *
+// W2^T de; dz_lat += W1^T dh), batched. Each token's dz_lat takes its picks in ascending k, each chain continuing the
+// last, so the batches are rounds of k: in round k every token's k-th pick, grouped by expert, a token at most once in
+// a group. matvec_t's value is per element and batch-invariant, so a group's two products (W2's from zero rows, W1's
+// into the gathered dz_lat rows) are the per-pick calls' bits, on the device or the CPU
+static bool nc_bw_experts_bwd_dev(nc_rt *rt, model_t *m, int b, const uint16_t *pm, const int32_t *win,
+                                  const float *wts, int T, int K_u, int E, int lat, int n_ff_e, const float *dzc,
+                                  const float *hp, float *dzl, size_t *bytes) {
+    int *cnt = nc_bw_calloc((size_t)E + 1u, sizeof *cnt, bytes);
+    int *lst = nc_bw_calloc(T, sizeof *lst, bytes);
+    float *dg = nc_bw_calloc((size_t)T * lat, sizeof *dg, bytes);
+    float *zg = nc_bw_calloc((size_t)T * lat, sizeof *zg, bytes);
+    float *dh = nc_bw_calloc((size_t)T * n_ff_e, sizeof *dh, bytes);
+    bool ok = cnt && lst && dg && zg && dh;
+    for (int k = 0; ok && k < K_u; k++) {
+        memset(cnt, 0, sizeof(int) * ((size_t)E + 1u));
+        for (int t = 0; t < T; t++) cnt[win[t * K_u + k] + 1]++;
+        for (int e = 0; e < E; e++) cnt[e + 1] += cnt[e];
+        for (int t = 0; t < T; t++) lst[cnt[win[t * K_u + k]]++] = t;
+        for (int e = 0, q0 = 0; ok && e < E; q0 = cnt[e], e++) {
+            const int c = cnt[e] - q0;
+            if (c <= 0) continue;
+            const int slot = (int)pm[e];
+            gguf_tensor v1 = nc_bw_view(nc_host_expert_ptr(rt, b, false, slot), lat, n_ff_e, b, slot, false);
+            gguf_tensor v2 = nc_bw_view(nc_host_expert_ptr(rt, b, true, slot), n_ff_e, lat, b, slot, true);
+            for (int q = 0; q < c; q++) {
+                const int t = lst[q0 + q];
+                const float w = wts[t * K_u + k], *dz = dzc + (size_t)t * lat;
+                float *de = dg + (size_t)q * lat;
+                for (int d = 0; d < lat; d++) de[d] = w * dz[d];
+                memcpy(zg + (size_t)q * lat, dzl + (size_t)t * lat, sizeof(float) * (size_t)lat);
+            }
+            memset(dh, 0, sizeof(float) * (size_t)c * (size_t)n_ff_e);
+            if (!nc_bw_mvt(rt, m, true, &v2, dg, dh, n_ff_e, lat, c)) { ok = false; break; }
+            for (int q = 0; q < c; q++) {
+                const float *hpk = hp + ((size_t)lst[q0 + q] * K_u + k) * (size_t)n_ff_e;
+                float *dhq = dh + (size_t)q * n_ff_e;
+                for (int i = 0; i < n_ff_e; i++) dhq[i] *= nc_bw_relu2c_d(hpk[i]);
+            }
+            if (!nc_bw_mvt(rt, m, true, &v1, dh, zg, lat, n_ff_e, c)) { ok = false; break; }
+            for (int q = 0; q < c; q++)
+                memcpy(dzl + (size_t)lst[q0 + q] * lat, zg + (size_t)q * lat, sizeof(float) * (size_t)lat);
+        }
+    }
+    free(cnt); free(lst); free(dg); free(zg); free(dh);
+    return ok;
+}
+
 // One trunk block from its input streams H (T rows of 3 x D, overwritten with its output streams): the forward of
 // nc_forward_chunk_cpu at position 0 for these T rows; then, when dH is given (the gradient on the block's output
 // streams), its adjoint, leaving in dH the gradient on the block's input streams and adding each hooked projection's
@@ -4649,7 +4793,9 @@ static bool nc_bw_block(nc_rt *rt, model_t *m, int b, int T, float *H, float *dH
         NC_BW_ALLOC(hp, (size_t)T * K_u * n_ff_e); NC_BW_ALLOC(eo, (size_t)T * K_u * lat);
         NC_BW_ALLOC(row, (n_ff_e > lat ? n_ff_e : lat) + 32); NC_BW_ALLOC(tmpv, n_ff_e + 32);
         const uint16_t *pm = &sh->perm[b * NEMOCHONK_MAX_EXPERTS];
-        for (int t = 0; t < T; t++)
+        if (m->train_dev && !exact)
+            NC_BW_TRY(nc_bw_experts_fwd_dev(rt, m, b, pm, win, T, K_u, E, lat, n_ff_e, zq, hp, eo, &requested));
+        else for (int t = 0; t < T; t++)
             for (int k = 0; k < K_u; k++) {
                 const int slot = (int)pm[win[t * K_u + k]];
                 const uint8_t *w1 = nc_host_expert_ptr(rt, b, false, slot), *w2 = nc_host_expert_ptr(rt, b, true, slot);
@@ -4702,7 +4848,7 @@ static bool nc_bw_block(nc_rt *rt, model_t *m, int b, int T, float *H, float *dH
             // routed: delta2 = latent_up(rmsnorm(sum_k w_k e_k)); e_k = W2 act(W1 z) on z = latent_down(short)
             NC_BW_ALLOC(dzn, (size_t)T * lat); NC_BW_ALLOC(dzc, (size_t)T * lat); NC_BW_ALLOC(dzl, (size_t)T * lat);
             NC_BW_ALLOC(dgl, (size_t)T * E); NC_BW_ALLOC(dshort, TD);
-            NC_BW_TRY(model_matvec_t_add(m, blk->ffn_latent_up.t, dd, dzn, lat, D, T));
+            NC_BW_TRY(nc_bw_mvt(rt, m, false, blk->ffn_latent_up.t, dd, dzn, lat, D, T));
             for (int t = 0; t < T; t++)
                 nc_bw_rms_adj(zc + (size_t)t * lat, zinv[t], (const uint16_t *)blk->ffn_routed_norm.t->data,
                               dzn + (size_t)t * lat, dzc + (size_t)t * lat, lat);
@@ -4711,6 +4857,7 @@ static bool nc_bw_block(nc_rt *rt, model_t *m, int b, int T, float *H, float *dH
             dhk = nc_bw_calloc((size_t)n_ff_e, sizeof *dhk, &requested);
             if (!dek || !dhk) { free(dek); free(dhk); ok = false; goto done; }
             const uint16_t *pm = &sh->perm[b * NEMOCHONK_MAX_EXPERTS];
+            const bool devx = m->train_dev && !exact;
             for (int t = 0; t < T && ok; t++) {
                 float dw[NEMOCHONK_MAX_EXPERTS];
                 const float *dz = dzc + (size_t)t * lat;
@@ -4719,16 +4866,18 @@ static bool nc_bw_block(nc_rt *rt, model_t *m, int b, int T, float *H, float *dH
                     double a = 0.0;
                     for (int d = 0; d < lat; d++) a += (double)eok[d] * (double)dz[d];
                     dw[k] = (float)a;
-                    // the expert: de = w_k dz; dh = act'(h_pre) * W2^T de; dz_lat += W1^T dh (Q8 straight through)
+                    // the expert: de = w_k dz; dh = act'(h_pre) * W2^T de; dz_lat += W1^T dh (Q8 straight through);
+                    // in device mode batched after this loop (nc_bw_experts_bwd_dev)
+                    if (devx) continue;
                     for (int d = 0; d < lat; d++) dek[d] = wts[t * K_u + k] * dz[d];
                     const int slot = (int)pm[win[t * K_u + k]];
                     gguf_tensor v1 = nc_bw_view(nc_host_expert_ptr(rt, b, false, slot), lat, n_ff_e, b, slot, false);
                     gguf_tensor v2 = nc_bw_view(nc_host_expert_ptr(rt, b, true, slot), n_ff_e, lat, b, slot, true);
                     memset(dhk, 0, sizeof(float) * (size_t)n_ff_e);
-                    if (!model_matvec_t_add(m, &v2, dek, dhk, n_ff_e, lat, 1)) { ok = false; break; }
+                    if (!nc_bw_mvt(rt, m, true, &v2, dek, dhk, n_ff_e, lat, 1)) { ok = false; break; }
                     const float *hpk = hp + ((size_t)t * K_u + k) * (size_t)n_ff_e;
                     for (int i = 0; i < n_ff_e; i++) dhk[i] *= nc_bw_relu2c_d(hpk[i]);
-                    if (!model_matvec_t_add(m, &v1, dhk, dzl + (size_t)t * lat, lat, n_ff_e, 1)) { ok = false; break; }
+                    if (!nc_bw_mvt(rt, m, true, &v1, dhk, dzl + (size_t)t * lat, lat, n_ff_e, 1)) { ok = false; break; }
                 }
                 if (!ok) break;
                 // w_k = rs * r_k / S (r = sigmoid of the selected logits, S their sum): dr_j = rs/S (dw_j - sum_k w_k dw_k / rs)
@@ -4746,18 +4895,19 @@ static bool nc_bw_block(nc_rt *rt, model_t *m, int b, int T, float *H, float *dH
             }
             free(dek); free(dhk);
             if (!ok) goto done;
-            NC_BW_TRY(model_matvec_t_add(m, blk->ffn_gate_inp.t, dgl, dshort, D, E, T));
-            NC_BW_TRY(model_matvec_t_add(m, blk->ffn_latent_down.t, dzl, dshort, D, lat, T));
+            if (devx) NC_BW_TRY(nc_bw_experts_bwd_dev(rt, m, b, pm, win, wts, T, K_u, E, lat, n_ff_e, dzc, hp, dzl, &requested));
+            NC_BW_TRY(nc_bw_mvt(rt, m, false, blk->ffn_gate_inp.t, dgl, dshort, D, E, T));
+            NC_BW_TRY(nc_bw_mvt(rt, m, false, blk->ffn_latent_down.t, dzl, dshort, D, lat, T));
             // the shared expert
             NC_BW_ALLOC(dffa, (size_t)T * n_ff_e); NC_BW_ALLOC(dffp, (size_t)T * n_ff_e);
-            NC_BW_TRY(model_lora_site_backward(m, b, LW_DOWN, blk->ffn_down_shexp.t, ffa, dd, dffa, n_ff_e, D, T));
+            NC_BW_TRY(nc_bw_site(rt, m, b, LW_DOWN, blk->ffn_down_shexp.t, ffa, dd, dffa, n_ff_e, D, T));
             for (size_t i = 0; i < (size_t)T * n_ff_e; i++) dffp[i] = dffa[i] * nc_bw_relu2c_d(ffp[i]);
-            NC_BW_TRY(model_lora_site_backward(m, b, LW_UP, blk->ffn_up_shexp.t, x_f, dffp, dx, D, n_ff_e, T));
+            NC_BW_TRY(nc_bw_site(rt, m, b, LW_UP, blk->ffn_up_shexp.t, x_f, dffp, dx, D, n_ff_e, T));
         } else {
             NC_BW_ALLOC(dffa, (size_t)T * n_ff); NC_BW_ALLOC(dffp, (size_t)T * n_ff);
-            NC_BW_TRY(model_lora_site_backward(m, b, LW_DOWN, blk->ffn_down.t, ffa, dd, dffa, n_ff, D, T));
+            NC_BW_TRY(nc_bw_site(rt, m, b, LW_DOWN, blk->ffn_down.t, ffa, dd, dffa, n_ff, D, T));
             for (size_t i = 0; i < (size_t)T * n_ff; i++) dffp[i] = dffa[i] * nc_bw_relu2c_d(ffp[i]);
-            NC_BW_TRY(model_lora_site_backward(m, b, LW_UP, blk->ffn_up.t, x_f, dffp, dx, D, n_ff, T));
+            NC_BW_TRY(nc_bw_site(rt, m, b, LW_UP, blk->ffn_up.t, x_f, dffp, dx, D, n_ff, T));
         }
         nc_bw_hc_read_adj(u_f, inv_f, (const uint16_t *)blk->hc_ffn_read.t->data, (const uint16_t *)blk->ffn_norm.t->data,
                           dx, dH, D, T, scr);
@@ -4772,7 +4922,7 @@ static bool nc_bw_block(nc_rt *rt, model_t *m, int b, int T, float *H, float *dH
         NC_BW_ALLOC(ddec, (size_t)T * H_g); NC_BW_ALLOC(dbet, (size_t)T * 3 * H_g); NC_BW_ALLOC(dg_b, (size_t)T * gdim);
         NC_BW_ALLOC(d_o, (size_t)T * gdim);
         NC_BW_ALLOC(dy, (size_t)T * gdim);
-        if (!model_lora_site_backward(m, b, LW_O, blk->attn_output.t, o_b, dd, d_o, gdim, D, T)) {
+        if (!nc_bw_site(rt, m, b, LW_O, blk->attn_output.t, o_b, dd, d_o, gdim, D, T)) {
             ok = false; goto done;
         }
         // the gated per-head RMSNorm: o = rmsnorm(y * silu(g)) * w
@@ -4917,18 +5067,18 @@ static bool nc_bw_block(nc_rt *rt, model_t *m, int b, int T, float *H, float *dH
                 else dv_b[(size_t)t * vdim_g + (c - qdim_g - kdim_g)] = g;
             }
         }
-        NC_BW_TRY(model_lora_site_backward(m, b, LW_Q, blk->attn_q.t, x_a, dq_b, dx, D, qdim_g, T));
-        NC_BW_TRY(model_lora_site_backward(m, b, LW_K, blk->attn_k.t, x_a, dk_b, dx, D, kdim_g, T));
-        NC_BW_TRY(model_lora_site_backward(m, b, LW_V, blk->attn_v.t, x_a, dv_b, dx, D, vdim_g, T));
-        NC_BW_TRY(model_lora_site_backward(m, b, LW_ZGATE, blk->attn_gate.t, x_a, dg_b, dx, D, gdim, T));
-        NC_BW_TRY(model_lora_site_backward(m, b, LW_ALPHA, blk->ssm_alpha.t, x_a, dal_b, dx, D, H_g, T));
-        NC_BW_TRY(model_lora_site_backward(m, b, LW_BETA, blk->ssm_beta.t, x_a, dbe_b, dx, D, 3 * H_g, T));
+        NC_BW_TRY(nc_bw_site(rt, m, b, LW_Q, blk->attn_q.t, x_a, dq_b, dx, D, qdim_g, T));
+        NC_BW_TRY(nc_bw_site(rt, m, b, LW_K, blk->attn_k.t, x_a, dk_b, dx, D, kdim_g, T));
+        NC_BW_TRY(nc_bw_site(rt, m, b, LW_V, blk->attn_v.t, x_a, dv_b, dx, D, vdim_g, T));
+        NC_BW_TRY(nc_bw_site(rt, m, b, LW_ZGATE, blk->attn_gate.t, x_a, dg_b, dx, D, gdim, T));
+        NC_BW_TRY(nc_bw_site(rt, m, b, LW_ALPHA, blk->ssm_alpha.t, x_a, dal_b, dx, D, H_g, T));
+        NC_BW_TRY(nc_bw_site(rt, m, b, LW_BETA, blk->ssm_beta.t, x_a, dbe_b, dx, D, 3 * H_g, T));
     } else {
         NC_BW_ALLOC(d_at, (size_t)T * nh * hd);
         NC_BW_ALLOC(dkh, (size_t)T * hd);
         NC_BW_ALLOC(dvh, (size_t)T * hd);
         NC_BW_ALLOC(dq_b, (size_t)T * nh * hd);
-        if (!model_lora_site_backward(m, b, LW_O, blk->attn_output.t, at_o, dd, d_at, nh * hd, D, T)) {
+        if (!nc_bw_site(rt, m, b, LW_O, blk->attn_output.t, at_o, dd, d_at, nh * hd, D, T)) {
             ok = false; goto done;
         }
         const int nk_max = T < itop ? T : itop;
@@ -4969,9 +5119,9 @@ static bool nc_bw_block(nc_rt *rt, model_t *m, int b, int T, float *H, float *dH
         }
         free(d_at); d_at = NULL;
         // the cache's FP8 rounding straight through: dk^ and dv^ are the projections' gradients
-        bool sok = model_lora_site_backward(m, b, LW_Q, blk->attn_q.t, x_a, dq_b, dx, D, nh * hd, T) &&
-                   model_lora_site_backward(m, b, LW_K, blk->attn_k.t, x_a, dkh, dx, D, hd, T) &&
-                   model_lora_site_backward(m, b, LW_V, blk->attn_v.t, x_a, dvh, dx, D, hd, T);
+        bool sok = nc_bw_site(rt, m, b, LW_Q, blk->attn_q.t, x_a, dq_b, dx, D, nh * hd, T) &&
+                   nc_bw_site(rt, m, b, LW_K, blk->attn_k.t, x_a, dkh, dx, D, hd, T) &&
+                   nc_bw_site(rt, m, b, LW_V, blk->attn_v.t, x_a, dvh, dx, D, hd, T);
         if (!sok) { ok = false; goto done; }
     }
     nc_bw_hc_read_adj(u_a, inv_a, (const uint16_t *)blk->hc_attn_read.t->data, (const uint16_t *)blk->attn_norm.t->data,
@@ -5022,7 +5172,8 @@ bool model_nemochonk_lora_backward(model_t *m, const int32_t *toks, int T, const
             return false;
         }
     size_t requested = 0, largest = 0;
-    const long tr_dev0 = rt->n_tr_dev, tr_host0 = rt->n_tr_host;
+    const long c0[8] = { rt->n_tr_dev, rt->n_tr_host, rt->n_mxf_dev, rt->n_mxf_host,
+                         rt->n_tt_dev, rt->n_tt_host, rt->n_mxt_dev, rt->n_mxt_host };
     const size_t TD3 = (size_t)T * 3u * (size_t)D;
     bool ok = true;
     float **ckpt = nc_bw_calloc((size_t)NT + 1u, sizeof *ckpt, &requested);
@@ -5078,7 +5229,7 @@ bool model_nemochonk_lora_backward(model_t *m, const int32_t *toks, int T, const
                 memset(dl, 0, sizeof(float) * (size_t)V);
             }
         }
-        if (any) NC_BW_TRY(model_matvec_t_add(m, rt->output.t, dlog, dxh + (size_t)t0 * D, D, V, nc));
+        if (any) NC_BW_TRY(nc_bw_mvt(rt, m, false, rt->output.t, dlog, dxh + (size_t)t0 * D, D, V, nc));
     }
     nc_bw_hc_read_adj(uh, invh, (const uint16_t *)rt->hc_head_read.t->data, (const uint16_t *)rt->output_norm.t->data,
                       dxh, dH, D, T, scr);
@@ -5100,15 +5251,30 @@ done:
         double tmm, tmvt, kmm, kmvt;
         long nmm = 0, nmvt = 0;
         gpu_train_prof(m, &tmm, &nmm, &tmvt, &nmvt, &kmm, &kmvt);
-        fprintf(stderr, "train-prof: nemochonk forward products device %ld host %ld; transposed products "
-                        "on the device %ld; device: mm %.2fs/%ld (kernel %.2f) mvt %.2fs/%ld (kernel %.2f)\n",
-                rt->n_tr_dev - tr_dev0, rt->n_tr_host - tr_host0, nmvt, tmm, nmm, kmm, tmvt, nmvt, kmvt);
+        fprintf(stderr, "train-prof: device: mm %.2fs/%ld (kernel %.2f) mvt %.2fs/%ld (kernel %.2f)\n",
+                tmm, nmm, kmm, tmvt, nmvt, kmvt);
     }
+    if (ok && getenv("RUNNER_TRAIN_PROF"))
+        fprintf(stderr, "train-prof: nemochonk forward: trunk device %ld host %ld, experts device %ld host %ld; "
+                        "transposed: trunk device %ld host %ld, experts device %ld host %ld\n",
+                rt->n_tr_dev - c0[0], rt->n_tr_host - c0[1], rt->n_mxf_dev - c0[2], rt->n_mxf_host - c0[3],
+                rt->n_tt_dev - c0[4], rt->n_tt_host - c0[5], rt->n_mxt_dev - c0[6], rt->n_mxt_host - c0[7]);
     if (ok && loss_out) *loss_out = total;
     for (int b = 0; b <= NT; b++) free(ckpt[b]);
     free(ckpt);
     free(H); free(dH); free(xh); free(uh); free(invh); free(raw); free(dlog); free(dxh); free(scr);
     return ok;
+}
+
+// --train-gpu's product counts for the run's record (c[8]: the training forward's trunk and head products device, CPU;
+// its expert products device, CPU; the backward's transposed products of the trunk and head device, CPU; of the
+// experts device, CPU); zeros off the device mode
+void model_nemochonk_train_counts(const model_t *m, long c[8]) {
+    const nc_rt *rt = m ? (const nc_rt *)m->nemochonk : NULL;
+    const long z[8] = { 0 };
+    if (!rt) { memcpy(c, z, sizeof z); return; }
+    c[0] = rt->n_tr_dev; c[1] = rt->n_tr_host; c[2] = rt->n_mxf_dev; c[3] = rt->n_mxf_host;
+    c[4] = rt->n_tt_dev; c[5] = rt->n_tt_host; c[6] = rt->n_mxt_dev; c[7] = rt->n_mxt_host;
 }
 
 // Test the training forward against inference and reset exact-mode selections.

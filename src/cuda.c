@@ -12065,6 +12065,15 @@ bool gpu_train_mvt0(model_t *m, const gguf_tensor *w, const float *dy,
     return train_mvt_call(m, w, dy, dx, n_in, n_out, nb, true);
 }
 
+// NemoChonk trains on the CPU route on CUDA builds (--train-gpu is Metal's for it)
+long gpu_train_mvt_done(model_t *m) { (void)m; return 0; }
+
+bool gpu_train_nc_mxfp4(model_t *m, const gguf_tensor *w, const void *xq, int rows, float *y, int n_in, int n_out,
+                        bool act) {
+    (void)m; (void)w; (void)xq; (void)rows; (void)y; (void)n_in; (void)n_out; (void)act;
+    return false;
+}
+
 static bool train_mvt(train_gpu_t *t, const gguf_tensor *w, const float *dy,
                       float *dx, int n_in, int n_out, int nb, bool dev,
                       bool zero) {

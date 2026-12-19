@@ -54,6 +54,9 @@ bool         model_nemochonk_lora_backward(model_t *m, const int32_t *toks, int 
 // test hooks: the training forward's logits for a window from position 0 (T x n_vocab), and forgetting the
 // selections and expert choices RUNNER_TEST_NC_BW_EXACT froze
 bool         model_nemochonk_train_logits(model_t *m, const int32_t *toks, int T, float *logits);
+// --train-gpu's product counts for the record: trunk and head forward device, CPU; expert forward device, CPU; trunk
+// and head transposed device, CPU; expert transposed device, CPU
+void         model_nemochonk_train_counts(const model_t *m, long c[8]);
 void         model_nemochonk_bw_unfreeze(model_t *m);
 uint64_t     model_nemochonk_host_bytes(const model_t *m);
 void        model_nemochonk_each_host_range(const model_t *m,
@@ -71,6 +74,9 @@ void nc_mxfp4_expert_simd_cpu(const void *w1_mxfp4, const void *w2_mxfp4,
                               const nc_q8_block *zq, float *out_lat,
                               int moe_latent, int n_ff_exp);
 
+// TEST-ONLY: the reference MXFP4 x canonical-Q8 product of one matrix ([n_out rows of n_in / 32 blocks]), the
+// clamped ReLU^2 applied when act
+void nc_test_mxfp4_matvec_q8(const void *w, const nc_q8_block *xq, float *y, int n_in, int n_out, bool act);
 bool nc_test_mxfp4_expert_cuda(const void *w1_mxfp4, const void *w2_mxfp4,
                                const nc_q8_block *zq, float *out_lat,
                                int moe_latent, int n_ff_exp);

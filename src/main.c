@@ -32,6 +32,7 @@
 #include "api.h"
 #include "derive.h"
 #include "nemochonk.h"
+#include "nemochonk_model.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -7086,7 +7087,10 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
         long xh = 0, xf = 0;
         model_inkling2_train_expert_counts(&rt->m, &ink2_xdev, &xh, &xf);
     }
+    long ncc[8] = { 0 };   // NemoChonk's products by kind and side (model_nemochonk_train_counts)
+    if (rt->m.nemochonk && rt->m.train_dev) model_nemochonk_train_counts(&rt->m, ncc);
     bool device_products = on_dev > 0 || dn_dev > 0 || ab_dev > 0 || ink2_xdev > 0
+                      || ncc[0] > 0 || ncc[2] > 0 || ncc[4] > 0 || ncc[6] > 0
                       || rt->m.train_res_steps > 0 || rt->m.train_res_adam_steps > 0;
     // The running binary's own hash and build identity, so a report tells
     // "same executable" from "same source": determinism is artifact-level (same
@@ -7274,6 +7278,12 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
                     "output is the CPU route's bits (%ld guarded outputs recomputed on the host, %ld failed calls "
                     "recomputed whole)\n", dev_word, k_placed, k_mats, k_exp, kx_where, kx_dev, kx_host, k_guard,
                     k_fail + kx_fail);
+        else if (device_products && rt->m.nemochonk)
+            fprintf(stderr, "train-gpu: training products ran on %s, its kernels in the CPU's order (%d weight tensors "
+                    "and expert slices on the device): forward, trunk and head %ld device calls and %ld on the CPU, "
+                    "experts %ld and %ld; transposed, trunk and head %ld and %ld, experts %ld and %ld; the adapter "
+                    "deltas on the CPU\n", dev_word, on_dev, ncc[0], ncc[1], ncc[2], ncc[3], ncc[4], ncc[5], ncc[6],
+                    ncc[7]);
         else if (device_products)
             fprintf(stderr, "train-gpu: training products ran on %s (%d weight tensors on the device); "
                     "the adapter matches a CPU run within tolerance, with possible byte differences\n",
@@ -7300,6 +7310,14 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
                dn_dev, dn_failed, ab_dev, ab_failed, rt->m.train_res_steps,
                rt->m.train_res_adam_steps);
         // Inkling 2 Mini reports CPU-resident stacks separately from the device products of their decoded rows.
+        // NemoChonk: its products by kind and side, the run's (the profile's counts reset each window, these do not)
+        if (rt->m.nemochonk)
+            sb_fmt(&rec, ",\"nemochonk\":{\"forward_device_calls\":%ld,\"forward_host_calls\":%ld,"
+                         "\"expert_forward_device_calls\":%ld,\"expert_forward_host_calls\":%ld,"
+                         "\"transposed_device_calls\":%ld,\"transposed_host_calls\":%ld,"
+                         "\"expert_transposed_device_calls\":%ld,\"expert_transposed_host_calls\":%ld,"
+                         "\"adapter_deltas\":\"cpu\"}",
+                   ncc[0], ncc[1], ncc[2], ncc[3], ncc[4], ncc[5], ncc[6], ncc[7]);
         if (rt->m.ink2)
             sb_fmt(&rec, ",\"inkling2\":{\"route\":\"reference\",\"matrices_on_device\":%d,\"matrices\":%d,"
                          "\"experts\":\"%s\",\"expert_stacks_on_cpu\":%d,\"expert_bytes\":%llu,"

@@ -232,3 +232,26 @@ def test_nemochonk_rejects_an_incomplete_device_route(tmp_path, monkeypatch):
         bad = dict(route, backend_detail=route["backend_detail"].replace(old, new))
         with pytest.raises(SystemExit, match="adapter"):
             check(bad, adapter, 64)
+
+
+def test_nemochonk_rejects_host_or_unreported_expert_products(monkeypatch):
+    """The sum over all four profiled windows must agree with the receipt."""
+    import runpy
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    check = runpy.run_path(str(SCRIPT))["check_nemochonk_products"]
+    counts = [("121", "92"), ("125", "96")] * 2
+    nc = {"adapter_deltas": "cpu"}
+    for kind, total in (("forward", 308), ("transposed", 152),
+                        ("expert_forward", 184), ("expert_transposed", 224)):
+        nc[kind + "_device_calls"] = total
+        nc[kind + "_host_calls"] = 0
+    prod = dict(nemochonk=nc, tensors_on_cpu=0, cpu_bytes=0)
+    assert check(prod, counts) == nc
+    for field in nc:
+        invalid = dict(nc)
+        invalid[field] = "metal" if field == "adapter_deltas" else nc[field] + 1
+        with pytest.raises(SystemExit, match="NemoChonk"):
+            check(dict(prod, nemochonk=invalid), counts)
+    for invalid in (dict(prod, tensors_on_cpu=1), dict(prod, cpu_bytes=17), {}):
+        with pytest.raises(SystemExit, match="NemoChonk"):
+            check(invalid, counts)

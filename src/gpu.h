@@ -409,6 +409,14 @@ bool   gpu_train_mvt(model_t *m, const gguf_tensor *w, const float *dy,
 // the result is gpu_train_mvt's bit for bit with one transfer fewer
 bool   gpu_train_mvt0(model_t *m, const gguf_tensor *w, const float *dy,
                       float *dx, int n_in, int n_out, int nb);
+// the transposed products the device completed in this run (failures excluded), never reset: a caller tells where
+// one call ran from the difference across it. 0 without a training device
+long   gpu_train_mvt_done(model_t *m);
+// NemoChonk's routed experts in Metal training: y[r][o] = W[o] . xq[r] for an MXFP4 slice on rows of canonical Q8
+// blocks (n_in / 32 a row), the engine's CPU order to the bit, the clamped ReLU^2 applied when act; the slice takes a
+// budgeted slot of its own. false: not here or failed, and the caller computes it on the CPU
+bool   gpu_train_nc_mxfp4(model_t *m, const gguf_tensor *w, const void *xq, int rows, float *y, int n_in, int n_out,
+                          bool act);
 // R8.19: y[t][j] = sum_i W[j][i] x[t][i] (+ bias[j]) for t < nb on the same
 // context, rows x_stride / y_stride apart: a batch-invariant product (column
 // t's value does not depend on the other columns of the call), the training

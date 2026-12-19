@@ -319,6 +319,16 @@ def test_metal_training_links_have_the_evidence_they_claim():
         assert all(0 <= x < float("inf") for x in cpu + gpu)
         delta = max(abs(a - b) / max(abs(a), 1e-6) for a, b in zip(cpu, gpu))
         assert delta == report["max_relative_loss_delta"] <= 1e-4
+        if row.get("architecture") == "nemochonk":
+            assert not mixed and cpu == gpu
+            assert report["cpu_adapter_sha256"] == report["adapter_sha256"]
+            assert report["adapter_backend"] == "metal" and report["reload_hot_experts"] > 0
+            assert report["adapter_device_calls"] >= report["adapter_device_pairs"] > 0
+            assert report["adapter_host_calls"] == 0
+            nc = report["nemochonk"]
+            assert nc["adapter_deltas"] == "cpu"
+            for op in ("forward", "transposed", "expert_forward", "expert_transposed"):
+                assert nc[op + "_host_calls"] == 0 and nc[op + "_device_calls"] > 0
         if row.get("architecture") == "inkling2_loop":
             ink = report["inkling2"]
             assert ink["route"] == "reference" and ink["experts"] == "device"

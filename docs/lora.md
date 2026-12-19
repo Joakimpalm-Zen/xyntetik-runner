@@ -825,9 +825,14 @@ server.
   `--train` updates the adapter on CPU using cross-entropy. Base weights
   stay frozen. The backward pass keeps the selected keys and experts
   fixed and passes gradients straight through FP8 cache rounding and
-  Q8 expert input rounding. On Metal, `--train-gpu` runs Q8_0 and BF16
-  forward and transposed products on the device. MXFP4 experts, adapter
-  updates and the optimizer run on CPU. Other builds refuse `--train-gpu`.
+  Q8 expert input rounding. On Metal, `--train-gpu` runs the Q8_0 and
+  BF16 products and the selected MXFP4 expert products in both directions.
+  Each selected expert matrix counts once against `--train-gpu-budget`
+  and stays on CPU if it does not fit. The host computes the adapter
+  deltas, applies the expert activation, requantizes expert inputs and
+  runs the optimizer. The training record under `products.nemochonk`
+  separates device and host calls for the trunk and head from calls for
+  the routed experts. Other builds refuse `--train-gpu` for NemoChonk.
   Full training, teacher distillation and DPO are unavailable.
 
   The trainer saves the three input streams of each block, recomputes
