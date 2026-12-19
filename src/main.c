@@ -5547,6 +5547,9 @@ static int run_adapt_info(const cli_opts *o, cli_run *rt) {
     // Check the whole hybrid. Its mixer may have hooks even when the
     // expert layers force the model onto the CPU.
     if (rt->m.granite_hybrid || rt->m.nemotron_h) can_device = can_device && gpu_takes(&rt->m, false);
+    // qwen35's adapter rides the device forward, so only where the backend takes the model (not qwen4exp's
+    // hyper-connections, an MTP draft, a wide head or a Q bias)
+    if (rt->m.qwen35) can_device = can_device && gpu_takes(&rt->m, false);
     const char *device = "metal";
 #else
     if (rt->m.deepseek2 || rt->m.moe_gemma || rt->m.granite_hybrid || rt->m.nemotron_h) can_device = false;

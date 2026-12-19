@@ -1950,10 +1950,9 @@ bool gpu_moe_route_caps(int *max_experts, int *max_used) {
 }
 
 // what this answers (main.c's adapter capability) is whether a qwen35
-// adapter runs on the device: on Metal it does not, the model's forward does
-// (dense, full offload, metal_admit) but an adapter keeps the CPU
-// (gpu_lora_bind)
-bool gpu_qwen35_ok(void) { return false; }
+// adapter runs on the device: on Metal the model's forward does (dense, full offload, metal_admit), and an
+// adapter's deltas with it (metal_enc_dn, the fused Q of its attention, the FFN's sites)
+bool gpu_qwen35_ok(void) { return true; }
 bool gpu_qsa_ok(void) { return false; }
 
 bool gpu_eseries_ok(void) {
@@ -4028,10 +4027,11 @@ bool gpu_lora_bind(model_t *mm) {
     @autoreleasepool {
     gpu_t *g = mm->gpu;
     if (!g) return false;
-    if (metal_recurrent(mm) && !mm->granite_hybrid && !mm->nemotron_h) {
-        // the recurrent mixers' deltas have no device path (qwen35's DeltaNet, lfm2's short convolution): the
-        // adapter runs on the host hooks, the whole model with it (the state stays where it is, gpu_disable keeps
-        // the host pointers valid). The Mamba-2 blocks carry theirs on the device (metal_enc_m2: ssm_in, ssm_out).
+    if (mm->lfm2) {
+        // lfm2's short convolution has no device adapter sites: the adapter runs on the host hooks, the whole
+        // model with it (the state stays where it is, gpu_disable keeps the host pointers valid). The Mamba-2
+        // blocks (metal_enc_m2: ssm_in, ssm_out) and qwen35's Gated DeltaNet (metal_enc_dn: in_proj_qkv, the z
+        // gate, beta, alpha, ssm_out) carry theirs on the device.
         fprintf(stderr, "gpu: a '%s' adapter is not on the metal backend yet — using CPU\n",
                 mm->arch);
         gpu_disable(mm);
@@ -5046,10 +5046,11 @@ static void metal_enc_attn_in(metal_fwd *F, int l, const metal_layer_plan *P) {
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     } else {
     if (m->qwen35) {
-        // Q and the output gate share one projection, interleaved per head
-        // (admission refuses a Q bias and an adapter here)
+        // Q and the output gate share one projection, interleaved per head (admission refuses a Q bias); an
+        // adapter's attn_q delta lands on the fused output before the split, as model.c's LORA_HOOK does
         enc_mv_n(g, F->e, m, ly->wq, attn_in, 0, g->dn_qkv, 0,
                  n_embd, 2 * q_dim_l, nil, n, attn_stride, 2 * q_dim_l);
+        enc_lora(g, F->e, l, LW_Q, attn_in, g->dn_qkv, n_embd, 2 * q_dim_l, n, attn_stride, 2 * q_dim_l);
         [F->e setComputePipelineState:g->p_q35_split];
         [F->e setBuffer:g->dn_qkv offset:0 atIndex:0];
         [F->e setBuffer:g->q offset:0 atIndex:1];
@@ -5606,14 +5607,13 @@ static bool metal_enc_layer_tail(metal_fwd *F, int l) {
 // four projections, the conv over the layer's window and the window's slide,
 // the q/k L2 norms, the recurrence over the n columns in order, the gated
 // output norm, ssm_out, then the residual add (or F2a's fused add in the
-// FFN's norm). An adapter's deltas on these sites are host-only, so a model
-// carrying one keeps the CPU.
+// FFN's norm). An adapter's deltas follow each projection on its own output, in qwen35_linear's order, before
+// the conv and the recurrence read any of them (enc_lora: LW_QKV, LW_ZGATE, LW_BETA, LW_ALPHA, LW_SSMO).
 static bool metal_enc_dn(metal_fwd *F, int l, const metal_layer_plan *P) {
     gpu_t *g = F->g;
     model_t *m = F->m;
     layer_t *ly = &m->layers[l];
     int n = F->n, n_embd = F->n_embd, xdim = F->xdim;
-    if (g->lora_a) return false;
     int sk = m->ssm.state, ng = m->ssm.groups, nh = m->ssm.v_heads;
     int inner = m->ssm.inner, hv = inner / nh, keydim = sk * ng;
     int convdim = 2 * keydim + inner, histn = m->ssm.conv_kernel - 1;
@@ -5626,12 +5626,16 @@ static bool metal_enc_dn(metal_fwd *F, int l, const metal_layer_plan *P) {
                       n_embd, m->rms_eps, n, n_embd, xdim);
     enc_mv_n(g, F->e, m, ly->wqkv, g->xb, 0, g->dn_qkv, 0,
              n_embd, convdim, nil, n, xdim, convdim);
+    enc_lora(g, F->e, l, LW_QKV, g->xb, g->dn_qkv, n_embd, convdim, n, xdim, convdim);
     enc_mv_n(g, F->e, m, ly->wq_gate, g->xb, 0, g->dn_z, 0,
              n_embd, inner, nil, n, xdim, inner);
+    enc_lora(g, F->e, l, LW_ZGATE, g->xb, g->dn_z, n_embd, inner, n, xdim, inner);
     enc_mv_n(g, F->e, m, ly->ssm_beta, g->xb, 0, g->dn_braw, 0,
              n_embd, nh, nil, n, xdim, nh);
+    enc_lora(g, F->e, l, LW_BETA, g->xb, g->dn_braw, n_embd, nh, n, xdim, nh);
     enc_mv_n(g, F->e, m, ly->ssm_alpha, g->xb, 0, g->dn_araw, 0,
              n_embd, nh, nil, n, xdim, nh);
+    enc_lora(g, F->e, l, LW_ALPHA, g->xb, g->dn_araw, n_embd, nh, n, xdim, nh);
     dn_args a = { n, convdim, histn, m->ssm.conv_kernel, convdim,
                   sk, ng, nh, hv, keydim, inner, DN_L2_EPS, m->rms_eps };
     NSUInteger co = sizeof(float) * (NSUInteger)model_rec_slot(m, l) * histn * convdim;
@@ -5680,6 +5684,7 @@ static bool metal_enc_dn(metal_fwd *F, int l, const metal_layer_plan *P) {
     g_disp.rmsnorm += 2;
     enc_mv_n(g, e, m, ly->ssm_out, g->dn_y, 0, g->xb, 0,
              inner, n_embd, nil, n, inner, xdim);
+    enc_lora(g, e, l, LW_SSMO, g->dn_y, g->xb, inner, n_embd, n, inner, xdim);
     if (!metal_nan_probe(F, g->xb, (size_t)n * xdim, "dn-out", l)) return false;
     if (m->resid_scale != 1.0f)  // granite muP branch scale (F2a stands down for it)
         enc_scale_n(g, F->e, g->xb, 0, n_embd, m->resid_scale, n, xdim);

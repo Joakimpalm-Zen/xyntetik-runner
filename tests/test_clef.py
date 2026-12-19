@@ -398,10 +398,15 @@ def test_metal_offload_is_whole_or_cpu(runner_bin, clef_model):
     assert small == cpu
 
 
-def test_metal_leaves_a_clef_adapter_on_the_cpu(runner_bin, clef_model, tmp_path):
-    """A --lora adapter on the backbone: Metal applies no qwen35 adapter, so
-    the load says so and the CPU serves the adapted backbone, with the CPU's
-    own bytes (and the adapter does move the scores, so the CPU did apply it)."""
+def test_metal_serves_a_clef_adapter_on_the_device(runner_bin, clef_model, tmp_path):
+    """A --lora adapter on the backbone (every Gated DeltaNet projection, the
+    attention's fused q/gate, k, v and output, the FFN) runs on the device
+    with the model: the load names the device and the adapter on it, and the
+    host decision head, reading the adapted hidden rows the device hands back,
+    scores and answers as the CPU serving the same adapter does, within
+    test_gpu_matches_cpu's bounds (5e-4 on the default routes, 1e-5 on the
+    identity routes). The adapter moves the device's own scores by more than
+    1e-3, so a device that dropped it would not match."""
     if _gpu_backend(runner_bin) != "metal":
         pytest.skip("the Metal backend's adapter rule")
     subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", str(clef_model),
@@ -409,14 +414,15 @@ def test_metal_leaves_a_clef_adapter_on_the_cpu(runner_bin, clef_model, tmp_path
                    env={**os.environ, "LORA_TARGETS": "qwen35", "LORA_ALPHA": "32"})
     lora = ["--lora", str(tmp_path / "ad.full.gguf")]
     reqs = [traced(record(rid)) for rid in GPU_RECORDS]
-    _, base = systemone(runner_bin, clef_model, reqs)
     _, cpu = systemone(runner_bin, clef_model, reqs, *lora)
-    p, dev = device_systemone(runner_bin, clef_model, reqs, extra=lora)
-    err = p.stderr.decode(errors="replace")
-    assert p.returncode == 0, err
-    assert b"a 'clef' adapter is not on the metal backend yet" in p.stderr, err
-    assert dev == cpu
-    assert max(abs(x - y) for x, y in zip(scores(base[0]), scores(cpu[0]))) > 1e-3
+    p, bare = device_systemone(runner_bin, clef_model, reqs)
+    assert_on_device(p, "metal")
+    for env, tol in ((None, 5e-4), (METAL_IDENTITY, 1e-5)):
+        p, dev = device_systemone(runner_bin, clef_model, reqs, env=env, extra=lora)
+        assert_on_device(p, "metal")
+        assert b"gpu: adapter on device" in p.stderr, p.stderr.decode(errors="replace")
+        assert_same_decisions(cpu, dev, tol)
+    assert max(abs(x - y) for x, y in zip(scores(bare[0]), scores(dev[0]))) > 1e-3
 
 
 def test_metal_failure_mid_systemone_keeps_the_decisions(runner_bin, clef_model):

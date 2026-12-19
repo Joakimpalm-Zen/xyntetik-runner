@@ -119,9 +119,11 @@ for name, dims, ttype, toff in tens:
 # (R17.3), so a default target the base lacks is dropped, not refused --
 # but attn_q, the one every base carries, must be there
 # LORA_ONLY=<proj> targets that one projection of block 0 alone (a test of
-# what a loader does with a single name, hooked or not)
+# what a loader does with a single name, hooked or not); LORA_ONLY=blk.<N>.<proj>
+# names the block too (a projection block 0 lacks: a hybrid's attention block)
 if os.environ.get("LORA_ONLY"):
-    only = f"blk.0.{os.environ['LORA_ONLY']}.weight"
+    o = os.environ["LORA_ONLY"]
+    only = f"{o}.weight" if o.startswith("blk.") else f"blk.0.{o}.weight"
     targets = {only: next(((t[1], t[3]) for t in tens if t[0] == only), None)}
     assert targets[only], f"base lacks {only}"
     targets_f32 = next(t[2] for t in tens if t[0] == only) == T_F32

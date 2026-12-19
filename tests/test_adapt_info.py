@@ -146,3 +146,17 @@ def test_layernorm_refuses_training_by_name(fx):
     assert info["adapter_serving"]["supported"] is True
     assert info["training"] == {"supported": False, "reason": "LayerNorm (stablelm)",
                                 "host": "cpu"}
+
+
+def test_deltanet_adapter_capability_follows_metal_model_admission(fx):
+    exe, d = fx
+    caps = json.loads(subprocess.check_output([exe, "--caps"]))
+    metal = (caps.get("gpu") or {}).get("backend") == "metal"
+    for script, eligible in (("ornith", True), ("clef", True), ("qwen4exp", False)):
+        base = d / f"{script}.gguf"
+        subprocess.run([sys.executable, ROOT / f"scripts/make-test-{script}.py", base],
+                       check=True, stdout=subprocess.DEVNULL)
+        serving = _info(exe, base)["adapter_serving"]
+        assert serving["supported"] is True
+        if metal:
+            assert serving["device_kernels"] == ("metal" if eligible else None), script

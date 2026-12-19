@@ -752,10 +752,11 @@ server.
   `ssm_beta`, `ssm_alpha` and `ssm_out` (PEFT's `in_proj_qkv`, `in_proj_z`,
   `in_proj_b`, `in_proj_a`, `out_proj`), as well as on the full-attention
   layers (whose `attn_q` spans the query and its output gate) and every FFN, on
-  the CPU and on CUDA (Metal runs qwen35 on the CPU). On a Clef file the same
-  adapter reaches the decision head through the backbone; a `qwen35` adapter,
-  which llama.cpp's converter writes from Clef's backbone, is accepted there.
-  These models train adapters too, on the CPU
+  the CPU, on CUDA and on Metal. On Metal the adapter runs with the backbone,
+  including on `qwen35moe`. Clef accepts a `qwen35` adapter from llama.cpp's
+  converter. Its decision head reads the adapted hidden rows on the CPU.
+  Dense Qwen3.5 and Clef can also train adapters on CPU and use Metal
+  weight products with `--train-gpu`
   ([section 15](#15-what-the-trainer-covers-and-what-it-refuses)).
 - **Gemma 4 MoE.** CPU and Metal can serve adapters on attention and the
   dense branch of the feed-forward network. On CUDA builds, use `--gpu off`
