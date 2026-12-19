@@ -8585,9 +8585,9 @@ static const struct { const char *name, *args; } NC_MTL_K[GPU_NC_K_COUNT] = {
     [GPU_NC_K_DSA_SCORE]      = { "nc_dsa_score_keys", "ppppwiiiii" },
     [GPU_NC_K_DSA_TOPK]       = { "nc_dsa_topk_select", "pwiii" },
     [GPU_NC_K_MQA_SPARSE]     = { "nc_mqa_sparse_attn", "pppppwiiiiie" },
-    [GPU_NC_K_MTP_PREP]       = { NULL, "pppippppppfii" },
-    [GPU_NC_K_MTP_STORE_BF16] = { NULL, "pppppppiiii" },
-    [GPU_NC_K_MTP_ATTN_BF16]  = { NULL, "pppppiiiii" },
+    [GPU_NC_K_MTP_PREP]       = { "nc_mtp_prep_concat", "pppipppppwfii" },
+    [GPU_NC_K_MTP_STORE_BF16] = { "nc_mtp_mqa_store_bf16", "pppwwwwiiii" },
+    [GPU_NC_K_MTP_ATTN_BF16]  = { "nc_mtp_mqa_attn_bf16", "ppppwiiiiie" },
 };
 
 // All contexts share one monotonically increasing handle space. This
@@ -8674,6 +8674,7 @@ static bool nc_launch_contract(gpu_nc *g, int kid, void **args, unsigned gx, uns
     case GPU_NC_K_EMBED: {   // tokens, emb, emb_type, H_out, D, T
         const int64_t et = NC_I(2), D = NC_I(4), T = NC_I(5);
         NC_POS(D, T);
+        if (et != 0 && et != 8 && et != 30) nc_fail(&c, "expected F32, Q8_0 or BF16 embeddings");
         if (et == 8 && D % 32) nc_fail(&c, "a Q8_0 embedding row is not whole blocks");
         if (c.bad) break;
         const uint64_t row = et == 8 ? nc_m(&c, (uint64_t)D / 32, 34) : nc_m(&c, (uint64_t)D, et == 30 ? B16 : F);
@@ -8948,6 +8949,68 @@ static bool nc_launch_contract(gpu_nc *g, int kid, void **args, unsigned gx, uns
         ydim = true;
         break;
     }
+    case GPU_NC_K_MTP_PREP: {   // toks, h_rows, emb, emb_type, target_h, pend_h, chain_h, enorm, hnorm, cat, eps, D, T
+        const int64_t et = NC_I(3), D = NC_I(11), T = NC_I(12);
+        NC_POS(D, T);
+        if (et != 0 && et != 8 && et != 30) nc_fail(&c, "expected F32, Q8_0 or BF16 embeddings");
+        if (et == 8 && D % 32) nc_fail(&c, "a Q8_0 embedding row is not whole blocks");
+        if (c.bad) break;
+        const uint64_t row = et == 8 ? nc_m(&c, (uint64_t)D / 32, 34) : nc_m(&c, (uint64_t)D, et == 30 ? B16 : F);
+        const uint64_t hrow = nc_m(&c, (uint64_t)D, F);
+        need[0] = need[1] = nc_m(&c, (uint64_t)T, F);
+        need[7] = need[8] = nc_m(&c, (uint64_t)D, B16);
+        need[9] = nc_m(&c, (uint64_t)T, nc_m(&c, 2, hrow));
+        // the token ids and the hidden-row selectors (a target row, -1 the pending hidden, below -1 the chain's), as
+        // the host wrote them
+        const int32_t *tok = nc_host_words(g, NC_U(0), (uint64_t)T), *hr = nc_host_words(g, NC_U(1), (uint64_t)T);
+        if (!tok || !hr) { nc_fail(&c, "the token ids or hidden rows are not in a live buffer"); break; }
+        int64_t max_tok = -1, max_hr = -1;
+        bool pend = false, chain = false;
+        for (int64_t t = 0; t < T; t++) {
+            if (tok[t] < 0) nc_fail(&c, "a token id is negative");
+            if (tok[t] > max_tok) max_tok = tok[t];
+            if (hr[t] >= 0) { if (hr[t] > max_hr) max_hr = hr[t]; }
+            else if (hr[t] == -1) pend = true;
+            else chain = true;
+        }
+        need[2] = max_tok >= 0 ? nc_m(&c, (uint64_t)max_tok + 1, row) : 0;
+        need[4] = max_hr >= 0 ? nc_m(&c, (uint64_t)max_hr + 1, hrow) : 0;
+        need[5] = pend ? hrow : 0;
+        need[6] = chain ? hrow : 0;
+        cover_x = (uint64_t)T;
+        break;
+    }
+    case GPU_NC_K_MTP_STORE_BF16: {   // k, v, idx_k_ln, k_cache, v_cache, ik8, ik_scale, hd, idd, pos, T
+        const int64_t hd = NC_I(7), idd = NC_I(8), pos = NC_I(9), T = NC_I(10);
+        NC_NONNEG(pos);
+        NC_POS(hd, idd, T);
+        if (idd > 256) nc_fail(&c, "the indexer key is wider than the kernel's 256 lanes");
+        if (c.bad) break;
+        const uint64_t rows = nc_a(&c, (uint64_t)pos, (uint64_t)T);
+        if (rows > INT_MAX) nc_fail(&c, "the last position exceeds the signed kernel index");
+        need[0] = need[1] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)hd, F));
+        need[2] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)idd, F));
+        need[3] = need[4] = nc_m(&c, rows, nc_m(&c, (uint64_t)hd, B16));
+        need[5] = nc_m(&c, rows, (uint64_t)idd);
+        need[6] = nc_m(&c, rows, F);
+        cover_x = (uint64_t)T;
+        break;
+    }
+    case GPU_NC_K_MTP_ATTN_BF16: {   // q, k_cache, v_cache, sel, out, n_head, hd, topk, pos, T; scores in group memory 0
+        const int64_t nh = NC_I(5), hd = NC_I(6), tk = NC_I(7), pos = NC_I(8), T = NC_I(9);
+        NC_NONNEG(pos);
+        NC_POS(nh, hd, tk, T);
+        if (c.bad) break;
+        const uint64_t rows = nc_a(&c, (uint64_t)pos, (uint64_t)T);
+        if (rows > INT_MAX) nc_fail(&c, "the last position exceeds the signed kernel index");
+        need[0] = need[4] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)nh, nc_m(&c, (uint64_t)hd, F)));
+        need[1] = need[2] = nc_m(&c, rows, nc_m(&c, (uint64_t)hd, B16));
+        need[3] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)tk, F));
+        dyn_need = nc_m(&c, rows < (uint64_t)tk ? rows : (uint64_t)tk, F);
+        cover_x = (uint64_t)nh; cover_y = (uint64_t)T;
+        ydim = true;
+        break;
+    }
     default:
         nc_fail(&c, "no launch contract for this kernel");
         break;
@@ -8963,7 +9026,8 @@ static bool nc_launch_contract(gpu_nc *g, int kid, void **args, unsigned gx, uns
                    gy != (cover_y + cover_per_y - 1) / cover_per_y))
         nc_fail(&c, "the grid does not match the work");
     if (!c.bad && (uint64_t)smem < dyn_need) nc_fail(&c, "the group memory is smaller than the kernel's scores");
-    if (!c.bad && kid != GPU_NC_K_MQA_SPARSE && smem) nc_fail(&c, "group memory for a kernel that takes none");
+    if (!c.bad && kid != GPU_NC_K_MQA_SPARSE && kid != GPU_NC_K_MTP_ATTN_BF16 && smem)
+        nc_fail(&c, "group memory for a kernel that takes none");
     if (c.bad) snprintf(why, cap, "%s", c.why);
     return !c.bad;
 }
@@ -8987,7 +9051,7 @@ static bool nc_flush(gpu_nc *g) {
     uint32_t *err = (uint32_t *)g->err.contents;
     if (*err) {
         fprintf(stderr, "gpu: a NemoChonk kernel met data outside its range (%s%s); the queued results are void\n",
-                (*err & 1u) ? "a sparse attention's selected key past its causal window" : "",
+                (*err & 1u) ? "an attention's selected key past its causal window" : "",
                 (*err & 2u) ? ((*err & 1u) ? "; a router token with no expert above -1e38" : "a router token with no expert above -1e38") : "");
         *err = 0;
         g->failed = true;

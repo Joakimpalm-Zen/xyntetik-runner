@@ -1452,3 +1452,179 @@ kernel void nc_mxfp4_hot_w2(device const uchar *w2_hot [[buffer(0)]], device con
     if (lane8 == 0)
         exp_out[(ulong(tk.tok_idx) * ulong(K_used) + ulong(tk.pick_k)) * ulong(moe_latent) + ulong(row)] = acc;
 }
+
+// The Depth-3 MTP block's own kernels (its experts and projections use the trunk's). The embedding row and the hidden
+// source are RMS-normed in CUDA's order (binary64 squares per thread, thread 0 sums the 256 partials), embedding first
+static inline float nc_emb_elem_val(device const uchar *emb, int emb_type, int tok, int D, int d) {
+    if (emb_type == 8) {
+        const ulong row_bytes = ulong(D / 32) * 34ul;
+        device const uchar *blk = emb + ulong(tok) * row_bytes + ulong(d >> 5) * 34ul;
+        const ushort dh = ushort(blk[0]) | ushort(ushort(blk[1]) << 8);
+        return nc_fmul(nc_f16_to_f32(dh), float(as_type<char>(blk[2 + (d & 31)])));
+    }
+    if (emb_type == 30) return nc_bf16_to_f32(((device const ushort *)(emb + ulong(tok) * ulong(D) * 2ul))[d]);
+    return ((device const float *)(emb + ulong(tok) * ulong(D) * 4ul))[d];
+}
+static inline ushort nc_f32_to_bf16_rne(float x) {
+    uint u = as_type<uint>(x);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return ushort((u >> 16) | 0x0040u);
+    u += 0x00007FFFu + ((u >> 16) & 1u);
+    return ushort(u >> 16);
+}
+
+kernel void nc_mtp_prep_concat(device const int *toks [[buffer(0)]], device const int *h_rows [[buffer(1)]],
+                               device const uchar *emb [[buffer(2)]], constant int &emb_type [[buffer(3)]],
+                               device const float *target_h [[buffer(4)]], device const float *pend_h [[buffer(5)]],
+                               device const float *chain_h [[buffer(6)]], device const ushort *enorm_bf16 [[buffer(7)]],
+                               device const ushort *hnorm_bf16 [[buffer(8)]], device float *cat_out [[buffer(9)]],
+                               constant float &eps [[buffer(10)]], constant int &D [[buffer(11)]],
+                               constant int &T [[buffer(12)]], NC_IDS) {
+    threadgroup nc_f64 sm_part[256];
+    threadgroup float sm_inv;
+    const int t = int(tgp.x), tid = int(tpt.x);
+    if (t >= T) return;
+    const int tok = toks[t];
+    device float *co_e = cat_out + ulong(t) * 2ul * ulong(D);
+    device float *co_h = co_e + D;
+
+    nc_f64 ss_e = NC_D_ZERO;
+    for (int d = tid; d < D; d += 256) {
+        const nc_f64 vd = nc_f64_from_f32(nc_emb_elem_val(emb, emb_type, tok, D, d));
+        ss_e = nc_f64_add(ss_e, nc_f64_mul(vd, vd));
+    }
+    sm_part[tid] = ss_e;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        nc_f64 tot = NC_D_ZERO;
+        for (int i = 0; i < 256; i++) tot = nc_f64_add(tot, sm_part[i]);
+        const float mean_sq = nc_f64_to_f32(nc_f64_div(tot, nc_f64_from_i32(D)));
+        sm_inv = nc_fdiv(1.0f, nc_fsqrt(nc_fadd(mean_sq, eps)));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_e = sm_inv;
+    for (int d = tid; d < D; d += 256)
+        co_e[d] = nc_fmul(nc_fmul(nc_emb_elem_val(emb, emb_type, tok, D, d), inv_e), nc_bf16_to_f32(enorm_bf16[d]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int hr = h_rows[t];
+    device const float *hs = (hr >= 0) ? (target_h + ulong(hr) * ulong(D)) : (hr == -1) ? pend_h : chain_h;
+    nc_f64 ss_h = NC_D_ZERO;
+    for (int d = tid; d < D; d += 256) {
+        const nc_f64 vd = nc_f64_from_f32(hs[d]);
+        ss_h = nc_f64_add(ss_h, nc_f64_mul(vd, vd));
+    }
+    sm_part[tid] = ss_h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        nc_f64 tot = NC_D_ZERO;
+        for (int i = 0; i < 256; i++) tot = nc_f64_add(tot, sm_part[i]);
+        const float mean_sq = nc_f64_to_f32(nc_f64_div(tot, nc_f64_from_i32(D)));
+        sm_inv = nc_fdiv(1.0f, nc_fsqrt(nc_fadd(mean_sq, eps)));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_h = sm_inv;
+    for (int d = tid; d < D; d += 256) co_h[d] = nc_fmul(nc_fmul(hs[d], inv_h), nc_bf16_to_f32(hnorm_bf16[d]));
+}
+
+// The MTP block's K/V rows in BF16 (round to nearest even) and its indexer key in FP8 with one group scale
+kernel void nc_mtp_mqa_store_bf16(device const float *k_in [[buffer(0)]], device const float *v_in [[buffer(1)]],
+                                  device const float *idx_k_ln [[buffer(2)]], device ushort *k_bf16_cache [[buffer(3)]],
+                                  device ushort *v_bf16_cache [[buffer(4)]], device uchar *idx_k_fp8_cache [[buffer(5)]],
+                                  device float *idx_k_scale_cache [[buffer(6)]], constant int &head_dim [[buffer(7)]],
+                                  constant int &idx_dim [[buffer(8)]], constant int &pos [[buffer(9)]],
+                                  constant int &T [[buffer(10)]], NC_IDS) {
+    threadgroup float sm_abs[256];
+    threadgroup float sm_inv_sc;
+    const int t = int(tgp.x), tid = int(tpt.x);
+    if (t >= T) return;
+    const int p = pos + t;
+    device const float *kr = k_in + ulong(t) * ulong(head_dim);
+    device const float *vr = v_in + ulong(t) * ulong(head_dim);
+    device ushort *kdst = k_bf16_cache + ulong(p) * ulong(head_dim);
+    device ushort *vdst = v_bf16_cache + ulong(p) * ulong(head_dim);
+    for (int d = tid; d < head_dim; d += 256) {
+        kdst[d] = nc_f32_to_bf16_rne(kr[d]);
+        vdst[d] = nc_f32_to_bf16_rne(vr[d]);
+    }
+    device const float *ikr = idx_k_ln + ulong(t) * ulong(idx_dim);
+    sm_abs[tid] = (tid < idx_dim) ? nc_fabs(ikr[tid]) : 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float am = 0.0f;
+        for (int i = 0; i < idx_dim; i++) am = nc_fmax_into(am, sm_abs[i]);
+        const float sc = nc_fp8_group_scale(am);
+        idx_k_scale_cache[p] = sc;
+        sm_inv_sc = nc_f32_nz(as_type<uint>(sc)) ? nc_fdiv(1.0f, sc) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float isc = sm_inv_sc;
+    device uchar *ik_dst = idx_k_fp8_cache + ulong(p) * ulong(idx_dim);
+    for (int d = tid; d < idx_dim; d += 256) ik_dst[d] = nc_f32_to_e4m3fn(nc_fmul(ikr[d], isc));
+}
+
+// The MTP block's attention over its BF16 caches, dense up to idx_topk keys and over the selected keys past that:
+// CUDA's warp-per-key dot (32-lane tree), the max, binary64-twin exps, a binary64 sum by thread 0, then each output
+// lane's own chain over the keys in order. Selected keys outside the causal window are reported (nc_causal_key)
+kernel void nc_mtp_mqa_attn_bf16(device const float *q_in [[buffer(0)]], device const ushort *k_bf16_cache [[buffer(1)]],
+                                 device const ushort *v_bf16_cache [[buffer(2)]], device const int *sel_keys [[buffer(3)]],
+                                 device float *attn_out [[buffer(4)]], constant int &n_head [[buffer(5)]],
+                                 constant int &head_dim [[buffer(6)]], constant int &idx_topk [[buffer(7)]],
+                                 constant int &pos [[buffer(8)]], constant int &T [[buffer(9)]],
+                                 device atomic_uint *err [[buffer(10)]], threadgroup float *sm_scores [[threadgroup(0)]],
+                                 NC_IDS) {
+    threadgroup float sm_wmax[8];
+    threadgroup float sm_gmax, sm_inv_sum;
+    const int h = int(tgp.x), t = int(tgp.y), tid = int(tpt.x), warp = tid >> 5, lane = tid & 31;
+    if (h >= n_head || t >= T) return;
+    const int seq_len = pos + t + 1;
+    const bool is_sparse = seq_len > idx_topk;
+    const int n_keys = is_sparse ? idx_topk : seq_len;
+    const float scale = nc_fdiv(1.0f, nc_fsqrt(float(head_dim)));
+    device const float *qh = q_in + (ulong(t) * ulong(n_head) + ulong(h)) * ulong(head_dim);
+    device const int *tkeys = sel_keys + ulong(t) * ulong(idx_topk);
+
+    float local_max = -1e38f;
+    for (int i = warp; i < n_keys; i += 8) {
+        const int tau = nc_causal_key(is_sparse ? tkeys[i] : i, seq_len, err);
+        device const ushort *kt = k_bf16_cache + ulong(tau) * ulong(head_dim);
+        float dot = 0.0f;
+        for (int d = lane; d < head_dim; d += 32) dot = nc_fadd(dot, nc_fmul(qh[d], nc_bf16_to_f32(kt[d])));
+        dot = nc_fadd(dot, nc_shfl_down_f(dot, 16));
+        dot = nc_fadd(dot, nc_shfl_down_f(dot, 8));
+        dot = nc_fadd(dot, nc_shfl_down_f(dot, 4));
+        dot = nc_fadd(dot, nc_shfl_down_f(dot, 2));
+        dot = nc_fadd(dot, nc_shfl_down_f(dot, 1));
+        if (lane == 0) {
+            const float sc = nc_fmul(dot, scale);
+            sm_scores[i] = sc;
+            local_max = nc_fmax_into(local_max, sc);
+        }
+    }
+    if (lane == 0) sm_wmax[warp] = local_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float gm = sm_wmax[0];
+        for (int w = 1; w < 8; w++) gm = nc_fmax_into(gm, sm_wmax[w]);
+        sm_gmax = gm;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float gm = sm_gmax;
+    for (int i = tid; i < n_keys; i += 256) sm_scores[i] = nc_p_expf(nc_fsub(sm_scores[i], gm));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        nc_f64 zsum = NC_D_ZERO;
+        for (int i = 0; i < n_keys; i++) zsum = nc_f64_add(zsum, nc_f64_from_f32(sm_scores[i]));
+        sm_inv_sum = nc_fdiv(1.0f, nc_f64_to_f32(zsum));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_z = sm_inv_sum;
+    device float *odst = attn_out + (ulong(t) * ulong(n_head) + ulong(h)) * ulong(head_dim);
+    for (int d = tid; d < head_dim; d += 256) {
+        float acc = 0.0f;
+        for (int i = 0; i < n_keys; i++) {
+            const int tau = nc_causal_key(is_sparse ? tkeys[i] : i, seq_len, err);
+            acc = nc_fadd(acc, nc_fmul(sm_scores[i], nc_bf16_to_f32(v_bf16_cache[ulong(tau) * ulong(head_dim) + ulong(d)])));
+        }
+        odst[d] = nc_fmul(acc, inv_z);
+    }
+}

@@ -189,6 +189,9 @@ int main(void) {
         CHECK(gpu_nc_htod(g, tok, ids, sizeof ids), "token upload");
         void *a[] = { &tok, &emb, &et, &H, &D, &tt };
         CHECK(gpu_nc_launch(g, GPU_NC_K_EMBED, 1, 2, 1, 256, 1, 1, 0, 0, a) && gpu_nc_sync(g), "a fitting embedding");
+        et = 1;   // F16 would otherwise be read as F32
+        CHECK(!gpu_nc_launch(g, GPU_NC_K_EMBED, 1, 2, 1, 256, 1, 1, 0, 0, a), "F16 accepted as F32 in embedding");
+        et = 0;
         ids[1] = vocab;   // one past the 4-row table
         CHECK(gpu_nc_htod(g, tok, ids, sizeof ids), "token upload");
         CHECK(!gpu_nc_launch(g, GPU_NC_K_EMBED, 1, 2, 1, 256, 1, 1, 0, 0, a), "a token id past the table was taken");
@@ -197,7 +200,7 @@ int main(void) {
         CHECK(!gpu_nc_launch(g, GPU_NC_K_EMBED, 1, 2, 1, 256, 1, 1, 0, 0, a), "a negative token id was taken");
         gpu_nc_free_ptr(g, tok); gpu_nc_free_ptr(g, emb); gpu_nc_free_ptr(g, H);
     }
-    const bool experts = gpu_nc_has_kernel(g, GPU_NC_K_MXFP4_W1);
+    const bool experts = gpu_nc_has_kernel(g, GPU_NC_K_MXFP4_W1), mtp_k = gpu_nc_has_kernel(g, GPU_NC_K_MTP_PREP);
     if (experts) {
         int lat = 32, nff = 32, nt = 1;
         uint64_t w1 = 0, zq = 0, tasks = 0, h = 0;
@@ -239,6 +242,48 @@ int main(void) {
         gpu_nc_free_ptr(g, tok); gpu_nc_free_ptr(g, emb); gpu_nc_free_ptr(g, H);
     }
 
+    // the MTP block: the hidden rows its prep reads (a target row, -1 the pending hidden, below -1 the chain's) and the
+    // token ids, as the host wrote them; its caches' rows; the indexer key's width
+    if (mtp_k) {
+        int et = 0, D = 32, tt = 2;
+        float eps = 1e-5f;
+        uint64_t tok = 0, hr = 0, emb = 0, th = 0, ph = 0, ch = 0, en = 0, hn = 0, cat = 0;
+        CHECK(gpu_nc_alloc(g, &tok, 8) && gpu_nc_alloc(g, &hr, 8) && gpu_nc_alloc(g, &emb, 4u * 32 * 4) &&
+              gpu_nc_alloc(g, &th, 4u * 32) && gpu_nc_alloc(g, &ph, 4u * 32) && gpu_nc_alloc(g, &ch, 4u * 32) &&
+              gpu_nc_alloc(g, &en, 2u * 32) && gpu_nc_alloc(g, &hn, 2u * 32) && gpu_nc_alloc(g, &cat, 4u * 2 * 2 * 32),
+              "MTP prep allocations");
+        int32_t ids[2] = { 1, 3 }, rows[2] = { 0, -1 };   // one target row, then the pending hidden
+        CHECK(gpu_nc_htod(g, tok, ids, sizeof ids) && gpu_nc_htod(g, hr, rows, sizeof rows), "MTP prep uploads");
+        void *a[] = { &tok, &hr, &emb, &et, &th, &ph, &ch, &en, &hn, &cat, &eps, &D, &tt };
+        CHECK(gpu_nc_launch(g, GPU_NC_K_MTP_PREP, 2, 1, 1, 256, 1, 1, 0, 0, a) && gpu_nc_sync(g), "a fitting MTP prep");
+        et = 1;
+        CHECK(!gpu_nc_launch(g, GPU_NC_K_MTP_PREP, 2, 1, 1, 256, 1, 1, 0, 0, a), "F16 accepted as F32 in MTP prep");
+        et = 0;
+        rows[1] = 1;   // a second target row the one-row buffer does not hold
+        CHECK(gpu_nc_htod(g, hr, rows, sizeof rows), "MTP prep upload");
+        CHECK(!gpu_nc_launch(g, GPU_NC_K_MTP_PREP, 2, 1, 1, 256, 1, 1, 0, 0, a), "a hidden row past the target rows was taken");
+        rows[1] = -2; ids[1] = 4;   // the chain's hidden (fine), a token past the 4-row table
+        CHECK(gpu_nc_htod(g, hr, rows, sizeof rows) && gpu_nc_htod(g, tok, ids, sizeof ids), "MTP prep uploads");
+        CHECK(!gpu_nc_launch(g, GPU_NC_K_MTP_PREP, 2, 1, 1, 256, 1, 1, 0, 0, a), "an MTP token past the table was taken");
+        gpu_nc_free_ptr(g, tok); gpu_nc_free_ptr(g, hr); gpu_nc_free_ptr(g, emb); gpu_nc_free_ptr(g, th);
+        gpu_nc_free_ptr(g, ph); gpu_nc_free_ptr(g, ch); gpu_nc_free_ptr(g, en); gpu_nc_free_ptr(g, hn);
+        gpu_nc_free_ptr(g, cat);
+
+        int hd = 32, idd = 32, pos = 0, t1 = 1;
+        uint64_t k = 0, v = 0, ik = 0, kc = 0, vc = 0, i8 = 0, isc = 0;
+        CHECK(gpu_nc_alloc(g, &k, 128) && gpu_nc_alloc(g, &v, 128) && gpu_nc_alloc(g, &ik, 4u * 300) &&
+              gpu_nc_alloc(g, &kc, 2u * 32 * 4) && gpu_nc_alloc(g, &vc, 2u * 32 * 4) && gpu_nc_alloc(g, &i8, 300 * 4) &&
+              gpu_nc_alloc(g, &isc, 16), "MTP store allocations");
+        void *b[] = { &k, &v, &ik, &kc, &vc, &i8, &isc, &hd, &idd, &pos, &t1 };
+        CHECK(gpu_nc_launch(g, GPU_NC_K_MTP_STORE_BF16, 1, 1, 1, 256, 1, 1, 0, 0, b) && gpu_nc_sync(g), "a fitting MTP store");
+        pos = 4;   // a fifth row of a 4-row cache
+        CHECK(!gpu_nc_launch(g, GPU_NC_K_MTP_STORE_BF16, 1, 1, 1, 256, 1, 1, 0, 0, b), "an MTP store past its cache was taken");
+        pos = 0; idd = 300;   // wider than the kernel's 256 lanes
+        CHECK(!gpu_nc_launch(g, GPU_NC_K_MTP_STORE_BF16, 1, 1, 1, 256, 1, 1, 0, 0, b), "a 300-wide indexer key was taken");
+        gpu_nc_free_ptr(g, k); gpu_nc_free_ptr(g, v); gpu_nc_free_ptr(g, ik); gpu_nc_free_ptr(g, kc);
+        gpu_nc_free_ptr(g, vc); gpu_nc_free_ptr(g, i8); gpu_nc_free_ptr(g, isc);
+    }
+
     // the handle is still usable after every refusal: the fitting matvec runs again, to the same bits
     memset(y, 0, sizeof y);
     CHECK(gpu_nc_htod(g, Y, y, sizeof y) && mv(g, W, X, Y, NI, NO, T, 256, 0) && gpu_nc_sync(g) &&
@@ -250,27 +295,31 @@ int main(void) {
     free(w);
 
     // data only the device sees, each on a fresh handle (a report fails the handle it happens on)
-    for (int which = 0; which < 2; which++) {
+    for (int which = 0; which < 3; which++) {
+        if (which == 2 && !mtp_k) break;
         gpu_nc *h = gpu_nc_open();
         CHECK(h != NULL, "a second handle");
         if (!h) break;
         bool good = false, bad = true;
-        if (which == 0) {   // sparse attention: 4 cached rows, top-2 selected
+        if (which == 0 || which == 2) {   // sparse attention (FP8 caches, or the MTP block's BF16): 4 rows, top-2
             int nh = 1, hd = 32, topk = 2, pos = 3, tt = 1;
             uint64_t q = 0, k8 = 0, v8 = 0, sc = 0, sel = 0, out = 0;
-            CHECK(gpu_nc_alloc(h, &q, 4u * 32) && gpu_nc_alloc(h, &k8, 4u * 32) && gpu_nc_alloc(h, &v8, 4u * 32) &&
+            CHECK(gpu_nc_alloc(h, &q, 4u * 32) && gpu_nc_alloc(h, &k8, 4u * 2 * 32) && gpu_nc_alloc(h, &v8, 4u * 2 * 32) &&
                   gpu_nc_alloc(h, &sc, 4u * 16) && gpu_nc_alloc(h, &sel, 8) && gpu_nc_alloc(h, &out, 4u * 32),
                   "attention allocations");
             void *a[] = { &q, &k8, &v8, &sc, &sel, &out, &nh, &hd, &topk, &pos, &tt };
+            void *am[] = { &q, &k8, &v8, &sel, &out, &nh, &hd, &topk, &pos, &tt };   // the MTP block's: no scales
+            const int kid = which == 0 ? GPU_NC_K_MQA_SPARSE : GPU_NC_K_MTP_ATTN_BF16;
+            void **args = which == 0 ? a : am;
             int32_t keys[2] = { 1, 3 };
             good = gpu_nc_htod(h, sel, keys, sizeof keys) &&
-                   gpu_nc_launch(h, GPU_NC_K_MQA_SPARSE, 1, 1, 1, 256, 1, 1, 8, 0, a) && gpu_nc_sync(h);
+                   gpu_nc_launch(h, kid, 1, 1, 1, 256, 1, 1, 8, 0, args) && gpu_nc_sync(h);
             keys[1] = 7;   // past the window of 4
             bad = gpu_nc_htod(h, sel, keys, sizeof keys) &&
-                  gpu_nc_launch(h, GPU_NC_K_MQA_SPARSE, 1, 1, 1, 256, 1, 1, 8, 0, a) && gpu_nc_sync(h);
+                  gpu_nc_launch(h, kid, 1, 1, 1, 256, 1, 1, 8, 0, args) && gpu_nc_sync(h);
             gpu_nc_free_ptr(h, q); gpu_nc_free_ptr(h, k8); gpu_nc_free_ptr(h, v8);
             gpu_nc_free_ptr(h, sc); gpu_nc_free_ptr(h, sel); gpu_nc_free_ptr(h, out);
-        } else {   // router: 8 experts, top 2; a selection bias of -inf leaves no expert above -1e38
+        } else if (which == 1) {   // router: 8 experts, top 2; a selection bias of -inf leaves no expert above -1e38
             int E = 8, K = 2, L = 32, tt = 1;
             float scale = 1.0f, bias[8];
             uint64_t gl = 0, b = 0, perm = 0, z = 0, slots = 0, wts = 0, zq = 0;
@@ -288,9 +337,9 @@ int main(void) {
             gpu_nc_free_ptr(h, gl); gpu_nc_free_ptr(h, b); gpu_nc_free_ptr(h, perm); gpu_nc_free_ptr(h, z);
             gpu_nc_free_ptr(h, slots); gpu_nc_free_ptr(h, wts); gpu_nc_free_ptr(h, zq);
         }
-        CHECK(good, "%s: the in-range launch did not complete", which ? "router" : "sparse attention");
-        CHECK(!bad, "%s: data outside its range completed without a report",
-              which ? "router (no expert above -1e38)" : "sparse attention (key past the window)");
+        static const char *what[3] = { "sparse attention", "router", "MTP attention" };
+        CHECK(good, "%s: the in-range launch did not complete", what[which]);
+        CHECK(!bad, "%s: data outside its range completed without a report", what[which]);
         gpu_nc_close(h);
     }
     CHECK(gpu_live_buffers() == 0, "device buffers left alive after close (%ld)", gpu_live_buffers());
@@ -300,8 +349,9 @@ int main(void) {
     }
     printf("nc metal spans: every launch that does not fit (truncated slice, end handle, wrapped extent, short ring, "
            "ring slot, negative size, shape, grid, group memory, router width, token ids%s, empty slot, zero size, "
-           "grid rows, unaligned ids) refused; fitting launches run; device-seen keys and routes outside range "
-           "reported and voided\n", experts ? ", expert tasks" : "");
+           "grid rows, unaligned ids%s) refused; fitting launches run; device-seen keys and routes outside range "
+           "reported and voided\n", experts ? ", expert tasks" : "",
+           mtp_k ? ", MTP hidden rows, tokens, cache rows, key width" : "");
     return 0;
 #endif
 }

@@ -641,13 +641,9 @@ $(TEST_NEMOCHONK_M5): $(TEST_NEMOCHONK_M5_SRC) $(HDR)
 test-nemochonk-m5: $(TEST_NEMOCHONK_M5)
 	./$(TEST_NEMOCHONK_M5)
 
-# NemoChonk's Metal device path under its test-only admission (RUNNER_TEST_NC_METAL=1, removed when the whole path runs
-# on the device): the trunk on the Apple GPU with the hot routed experts (MXFP4), the warm ones on the CPU (no MTP: no
-# MTP kernels yet). m3's arms (the trunk alone solo and batched; 3, 6 and 16 of 16 experts hot) and m5's (27 tokens
-# across the 8-key indexer: DSA scoring, radix top-K, gathered FP8 attention; the 5-slot GDP ring's verify writes,
-# snapshot and restores) must have run on the device and give the CPU's logits 0 ULP, with the device buffers counted
-# back to zero, and the load line must name the placement (an all-hot load is the device's alone, a mixed one names
-# the CPU's warm half); a load binding the MTP drafter still runs on the CPU
+# Require the Metal device route, its expert placement and zero live buffers on teardown.
+# Compare the CPU and Metal trunk, ring restores and all three draft depths under dense
+# and sparse attention. The test switch stays until fit and load agree.
 TEST_NC_METAL_SPANS = $(TEST_BATCH:test-batch%=test-nc-metal-spans-bin%)
 TEST_NC_METAL_SPANS_SRC = tests/test_nc_metal_spans.c $(filter-out tests/test_nemochonk_m3.c,$(TEST_NEMOCHONK_M3_SRC))
 $(TEST_NC_METAL_SPANS): $(TEST_NC_METAL_SPANS_SRC) tests/test_stdout.h $(HDR)
@@ -677,9 +673,10 @@ ifeq ($(BUILD_OS),Darwin)
 	  { cat test-nemochonk-metal.out; echo "test-nemochonk-metal: missing radix selection comparison"; exit 1; }
 	RUNNER_TEST_NC_METAL=1 ./$(TEST_NEMOCHONK_M5) > test-nemochonk-metal.out 2>&1 || { cat test-nemochonk-metal.out; exit 1; }
 	grep -q "ok: Metal device trunk with DSA sparse attention" test-nemochonk-metal.out && \
+	  grep -q "ok: Metal device Depth-3 MTP drafts .* == CPU 0-ULP at every depth" test-nemochonk-metal.out && \
 	  grep -q "ok: 5-slot GDP ring on the Metal device path" test-nemochonk-metal.out || \
 	  { cat test-nemochonk-metal.out; echo "test-nemochonk-metal: m5's device checks did not run"; exit 1; }
-	@echo "test-nemochonk-metal: ok (launch contract; device trunk and hot experts == CPU 0-ULP; placement named; dense and sparse attention; GDP ring)"
+	@echo "test-nemochonk-metal: ok (launch contract; device trunk, hot experts and MTP drafts == CPU 0-ULP; placement named; dense and sparse attention; GDP ring)"
 else
 	@echo "test-nemochonk-metal: skipped (not a Metal build)"
 endif

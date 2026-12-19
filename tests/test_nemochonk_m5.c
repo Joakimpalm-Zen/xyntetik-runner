@@ -608,6 +608,85 @@ static void nc_metal_dsa_check(const char *gguf_path) {
     printf("ok: Metal device trunk with DSA sparse attention (27 tokens over 8 indexer keys) == CPU 0-ULP, solo and "
            "batched\n");
 }
+
+// The Depth-3 MTP drafter on the Metal device path: a prompt fed through the engine (the MTP queue's batched rows),
+// the seed paired with the last hidden state, then the three draft depths (the queue's last row, then two chained
+// single steps), each step's logits copied out. want_dev: the load must have taken the device (with MTP bound there)
+static int argmax_f32_row(const float *x, int n);
+
+static void nc_mtp_drafts(const char *gguf_path, bool gpu_off, int hot, const int32_t *prompt, int n, float *out,
+                          int V, bool want_dev) {
+    model_t m;
+    memset(&m, 0, sizeof m);
+    model_params mp;
+    memset(&mp, 0, sizeof mp);
+    mp.n_ctx = 64;
+    mp.n_batch = 32;
+    mp.n_threads = 4;
+    mp.mtp = true;
+    mp.hot_experts = hot;
+    mp.hot_experts_given = true;
+    mp.gpu_mode = gpu_off ? GPU_OFF : GPU_AUTO;
+    assert(model_load(&m, gguf_path, &mp));
+    assert(model_mtp_ready(&m));
+    assert(model_nemochonk_cuda(&m) == want_dev);
+    tokenizer tok;
+    memset(&tok, 0, sizeof tok);
+    assert(tokenizer_init(&tok, &m.gf));
+    sampler smp;
+    memset(&smp, 0, sizeof smp);
+    smp.temp = 0.0f;
+    smp.top_p = 1.0f;
+    smp.repeat_penalty = 1.0f;
+    engine e;
+    memset(&e, 0, sizeof e);
+    assert(engine_init(&e, &m, &tok, &smp));
+    e.mtp_on = true;
+    float *lg = engine_feed(&e, prompt, n);
+    assert(lg != NULL);
+    memcpy(out, lg, sizeof(float) * (size_t)V);   // row 0: the target's last logits
+    int id = argmax_f32_row(lg, V);
+    assert(model_mtp_feed(&m, id));
+    for (int d = 0; d < 3; d++) {
+        float *ml = d == 0 ? model_mtp_draft_logits(&m) : model_mtp_step(&m, model_mtp_hidden(&m), id, e.pos + d);
+        assert(ml != NULL);
+        memcpy(out + (size_t)(d + 1) * (size_t)V, ml, sizeof(float) * (size_t)V);
+        id = argmax_f32_row(ml, V);
+    }
+    engine_release(&e);
+    tokenizer_free(&tok);
+    nc_free_checked(&m);
+}
+
+static void nc_metal_mtp_check(const char *gguf_path) {
+    const char *sw = getenv("RUNNER_TEST_NC_METAL");
+    if (!sw || strcmp(sw, "1") != 0) return;
+    enum { V = 128 };
+    int32_t prompt[24];
+    for (int i = 0; i < 24; i++) prompt[i] = (int32_t)(i == 0 ? 1 : (i * 29 + 5) % V);
+    float *ref = malloc(sizeof(float) * 4 * V), *got = malloc(sizeof(float) * 4 * V);
+    assert(ref && got);
+    // 5 prompt tokens keep the MTP block's attention dense (its window under the indexer's 8 keys); 20 take it sparse.
+    // 6 of 16 experts hot is mixed (the MTP block's on the device), 16 all-hot
+    static const int lens[2] = { 5, 20 }, hots[2] = { 6, 16 };
+    for (int li = 0; li < 2; li++)
+        for (int hi = 0; hi < 2; hi++) {
+            nc_mtp_drafts(gguf_path, true, hots[hi], prompt, lens[li], ref, V, false);
+            nc_mtp_drafts(gguf_path, false, hots[hi], prompt, lens[li], got, V, true);
+            for (int r = 0; r < 4; r++) {
+                size_t nd = 0;
+                for (int v = 0; v < V; v++)
+                    if (memcmp(&ref[r * V + v], &got[r * V + v], 4) != 0 && nd++ < 3)
+                        fprintf(stderr, "FAIL: metal MTP %s prompt %d hot %d logit %d: cpu=%a metal=%a\n",
+                                r == 0 ? "target" : r == 1 ? "depth 1" : r == 2 ? "depth 2" : "depth 3", lens[li],
+                                hots[hi], v, ref[r * V + v], got[r * V + v]);
+                assert(nd == 0);
+            }
+        }
+    free(ref); free(got);
+    printf("ok: Metal device Depth-3 MTP drafts (dense and sparse MTP attention; 6 and 16 of 16 experts hot) == CPU "
+           "0-ULP at every depth\n");
+}
 #endif
 
 static void test_synthetic_m5_unit_suite(void) {
@@ -619,6 +698,7 @@ static void test_synthetic_m5_unit_suite(void) {
     build_synth_nemochonk_gguf(dir, gguf_path, sizeof gguf_path);
 #ifdef RUNNER_GPU_METAL
     nc_metal_dsa_check(gguf_path);
+    nc_metal_mtp_check(gguf_path);
 #endif
 
     run_gdp_5slot_ring_check(gguf_path, false);
