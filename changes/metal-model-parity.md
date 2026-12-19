@@ -6,3 +6,5 @@
   record reports the split between Metal and CPU. AdamW stays on CPU.
   Metal also runs DeepSeek-V2-Lite with either form of multi-head latent
   attention. LoRA training and serving remain unavailable for this model.
+  Metal runs Flint's sigmoid router and Q4_1 experts. The router uses
+  each layer's expert count when the model has been pruned.

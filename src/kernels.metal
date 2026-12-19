@@ -4483,6 +4483,38 @@ kernel void k_scale(device float       *x [[buffer(0)]],
 // deepseek2) keeps the top-k's softmax probabilities as they are, as the CPU's
 // router and CUDA's k_moe_route do.
 
+// The router's arithmetic (model.c moe_route), one token a thread: the probabilities (softmax over every expert,
+// or a sigmoid per expert through act_sigmoid, act.h's sigmoid_f), the selection scores (the probabilities plus the
+// selection-only bias where the layer has one, exp_probs_b), top-k over the scores (a tie to the lowest index; a
+// chosen expert leaves at -FLT_MAX), each chosen expert's weight its UNBIASED probability, then the renormalisation
+// (when renorm, clamped as the reference) and the weight scale (wscale 0 or 1: none). gating 0 softmax, 1 sigmoid.
+struct moe_route_opts { int renorm, gating, has_selb; float wscale; };
+static inline void moe_route_probs(thread float *p, device const float *src, int ne, int gating) {
+    for (int e = 0; e < ne; e++) p[e] = src[e];
+    if (gating == 1) {
+        for (int e = 0; e < ne; e++) p[e] = act_sigmoid(p[e]);
+        return;
+    }
+    float mx = p[0];
+    for (int e = 1; e < ne; e++)
+        if (p[e] > mx) mx = p[e];
+    float sum = 0.0f;
+    for (int e = 0; e < ne; e++) {
+        float q = exp(p[e] - mx);
+        p[e] = q;
+        sum += q;
+    }
+    for (int e = 0; e < ne; e++) p[e] /= sum;
+}
+static inline void moe_route_finish(device float *tw, int used, float denom, constant moe_route_opts &o) {
+    if (o.renorm) {
+        if (denom < 6.103515625e-5f) denom = 6.103515625e-5f;
+        for (int s = 0; s < used; s++) tw[s] /= denom;
+    }
+    if (o.wscale != 0.0f && o.wscale != 1.0f)
+        for (int s = 0; s < used; s++) tw[s] *= o.wscale;
+}
+
 kernel void k_moe_route(device const float *logits [[buffer(0)]],
                         device int         *sel    [[buffer(1)]],
                         device float       *selw   [[buffer(2)]],
@@ -4490,40 +4522,27 @@ kernel void k_moe_route(device const float *logits [[buffer(0)]],
                         constant int       &used   [[buffer(4)]],
                         constant int       &tokens [[buffer(5)]],
                         constant int       &ls     [[buffer(6)]],
-                        constant int       &renorm [[buffer(7)]],
+                        constant moe_route_opts &o [[buffer(7)]],
+                        device const float *selb   [[buffer(8)]],
                         uint t [[thread_position_in_grid]]) {
     if ((int)t >= tokens) return;
-    float lg[256];
-    device const float *src = logits + (ulong)t * ls;
-    for (int e = 0; e < ne; e++) lg[e] = src[e];
-
-    float mx = lg[0];
-    for (int e = 1; e < ne; e++)
-        if (lg[e] > mx) mx = lg[e];
-    float sum = 0.0f;
-    for (int e = 0; e < ne; e++) {
-        float p = exp(lg[e] - mx);
-        lg[e] = p;
-        sum += p;
-    }
-    for (int e = 0; e < ne; e++) lg[e] /= sum;
-
+    float p[256], sc[256];
+    moe_route_probs(p, logits + (ulong)t * ls, ne, o.gating);
+    for (int e = 0; e < ne; e++) sc[e] = o.has_selb ? p[e] + selb[e] : p[e];
     device int *ts = sel + (ulong)t * used;
     device float *tw = selw + (ulong)t * used;
     float denom = 0.0f;
     for (int s = 0; s < used; s++) {
         int best = 0;
-        float bp = -1.0f;
+        float bs = -FLT_MAX;
         for (int e = 0; e < ne; e++)
-            if (lg[e] > bp) { bp = lg[e]; best = e; }
+            if (sc[e] > bs) { bs = sc[e]; best = e; }
         ts[s] = best;
-        tw[s] = bp;
-        denom += bp;
-        lg[best] = -1.0f;
+        tw[s] = p[best];
+        denom += p[best];
+        sc[best] = -FLT_MAX;
     }
-    if (!renorm) return;
-    if (denom < 6.103515625e-5f) denom = 6.103515625e-5f;
-    for (int s = 0; s < used; s++) tw[s] /= denom;
+    moe_route_finish(tw, used, denom, o);
 }
 
 // RUNNER_MOE_REPLAY on the device (R3.25.1; CUDA's k_moe_route_replay):
@@ -4547,23 +4566,13 @@ kernel void k_moe_route_replay(device const float *logits [[buffer(0)]],
                                constant int       &nlayer [[buffer(10)]],
                                constant int       &pos0   [[buffer(11)]],
                                constant int       &layer  [[buffer(12)]],
-                               constant int       &renorm [[buffer(13)]],
+                               constant moe_route_opts &o [[buffer(13)]],
+                               device const float *selb   [[buffer(14)]],
                                uint t [[thread_position_in_grid]]) {
     if ((int)t >= tokens) return;
-    float lg[256];
-    device const float *src = logits + (ulong)t * ls;
-    for (int e = 0; e < ne; e++) lg[e] = src[e];
-
-    float mx = lg[0];
-    for (int e = 1; e < ne; e++)
-        if (lg[e] > mx) mx = lg[e];
-    float sum = 0.0f;
-    for (int e = 0; e < ne; e++) {
-        float p = exp(lg[e] - mx);
-        lg[e] = p;
-        sum += p;
-    }
-    for (int e = 0; e < ne; e++) lg[e] /= sum;
+    float p[256], sc[256];
+    moe_route_probs(p, logits + (ulong)t * ls, ne, o.gating);
+    for (int e = 0; e < ne; e++) sc[e] = o.has_selb ? p[e] + selb[e] : p[e];
 
     int pos = pos0 + (int)t;
     device const int *forced = pos >= 0 && pos < npos && layer < nlayer
@@ -4575,22 +4584,20 @@ kernel void k_moe_route_replay(device const float *logits [[buffer(0)]],
     float denom = 0.0f;
     for (int s = 0; s < used; s++) {
         int best = 0;
-        float bp = -1.0f;
+        float bs = -FLT_MAX;
         for (int e = 0; e < ne; e++)
-            if (lg[e] > bp) { bp = lg[e]; best = e; }
+            if (sc[e] > bs) { bs = sc[e]; best = e; }
         if (forced) {
             atomic_fetch_add_explicit(&cnt[0], 1u, memory_order_relaxed);
             if (forced[s] != best) atomic_fetch_add_explicit(&cnt[1], 1u, memory_order_relaxed);
-            if (forced[s] < ne) { best = forced[s]; bp = lg[best]; }
+            if (forced[s] < ne) best = forced[s];
         }
         ts[s] = best;
-        tw[s] = bp;
-        denom += bp;
-        lg[best] = -1.0f;
+        tw[s] = p[best];
+        denom += p[best];
+        sc[best] = -FLT_MAX;
     }
-    if (!renorm) return;
-    if (denom < 6.103515625e-5f) denom = 6.103515625e-5f;
-    for (int s = 0; s < used; s++) tw[s] /= denom;
+    moe_route_finish(tw, used, denom, o);
 }
 
 kernel void k_trace_copy_f32(device const float *src [[buffer(0)]],
@@ -4670,6 +4677,28 @@ static inline float moe_dot_q4_0(device const uchar *wbase, uint row, int n_in,
     return s;
 }
 
+// Q4_1 (flint's published type): 32 codes and two fp16 fields, d and the block's minimum m, 20 bytes; a value is
+// d * q + m (quants.c dequant_row), so a block's dot is d * sum(q x) + m * sum(x)
+static inline float moe_dot_q4_1(device const uchar *wbase, uint row, int n_in,
+                                 device const float *xp0, uint tiisg) {
+    float s = 0;
+    int nb = n_in / 32;
+    device const uchar *rw = wbase + (ulong)row * nb * 20;
+    for (int b = tiisg; b < nb; b += 32) {
+        device const uchar *blk = rw + (ulong)b * 20;
+        float d = (float)*(device const half *)blk, mn = (float)*(device const half *)(blk + 2);
+        device const uchar *q = blk + 4;
+        device const float *xp = xp0 + b * 32;
+        float t = 0, sx = 0;
+        for (int j = 0; j < 16; j++) {
+            t += (float)(q[j] & 0xF) * xp[j] + (float)(q[j] >> 4) * xp[j + 16];
+            sx += xp[j] + xp[j + 16];
+        }
+        s += d * t + mn * sx;
+    }
+    return s;
+}
+
 #define MOE_MV_HEAD \
     uint row = tgpig.x * (ntg.x / 32) + sgitg; \
     if (row >= (uint)a.n_out) return; \
@@ -4719,6 +4748,12 @@ kernel void k_moe_mv_q8_0(MOE_MV_PARAMS) {
 kernel void k_moe_mv_q4_0(MOE_MV_PARAMS) {
     MOE_MV_HEAD;
     s += moe_dot_q4_0(wbase, row, a.n_in, xp0, tiisg);
+    MOE_MV_TAIL;
+}
+
+kernel void k_moe_mv_q4_1(MOE_MV_PARAMS) {
+    MOE_MV_HEAD;
+    s += moe_dot_q4_1(wbase, row, a.n_in, xp0, tiisg);
     MOE_MV_TAIL;
 }
 
@@ -5240,6 +5275,20 @@ kernel void k_moe_mm_f16(MOE_MM_PARAMS) {
     })
 }
 
+kernel void k_moe_mm_q4_1(MOE_MM_PARAMS) {
+    MOE_MM_BODY({
+        int nb = a.n_in / 32;
+        device const uchar *blk = wb + w_off_ex + ((ulong)row * nb + k0 / 32) * 20;
+        float d = (float)*(device const half *)blk, mn = (float)*(device const half *)(blk + 2);
+        device const uchar *q = blk + 4;
+        for (int j = 0; j < 8; j++) {
+            int lane = sub + j;
+            int v = lane < 16 ? (int)(q[lane] & 0xF) : (int)(q[lane - 16] >> 4);
+            dst[j] = d * (float)v + mn;
+        }
+    })
+}
+
 kernel void k_moe_mm_q4_0(MOE_MM_PARAMS) {
     MOE_MM_BODY({
         int nb = a.n_in / 32;
@@ -5458,6 +5507,7 @@ MOE_GUA_KERNEL(k_moe_gua_f32,   moe_dot_f32)
 MOE_GUA_KERNEL(k_moe_gua_f16,   moe_dot_f16)
 MOE_GUA_KERNEL(k_moe_gua_q8_0,  moe_dot_q8_0)
 MOE_GUA_KERNEL(k_moe_gua_q4_0,  moe_dot_q4_0)
+MOE_GUA_KERNEL(k_moe_gua_q4_1,  moe_dot_q4_1)
 MOE_GUA_KERNEL(k_moe_gua_q2_K,  moe_dot_q2_K)
 MOE_GUA_KERNEL(k_moe_gua_q3_K,  moe_dot_q3_K)
 MOE_GUA_KERNEL(k_moe_gua_q4_K,  moe_dot_q4_K)

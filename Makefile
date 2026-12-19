@@ -4967,6 +4967,23 @@ endif
 	@# forms: the absorbed one (the default) and the naive one (RUNNER_MLA_NAIVE=1)
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2.gguf
 	RUNNER_MLA_NAIVE=1 $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-deepseek2.gguf
+ifeq ($(GPU_SRC),src/metal.m)
+	@# flint on the Apple GPU: sinks with a sliding window, NoPE full layers, sigmoid routing (with the
+	@# selection-only bias) and the shared expert, F32 and the published Q4_1, CPU against the device with the
+	@# routing free and pinned (the prefill and the teacher-forced decode)
+	$(PYTHON) scripts/make-test-flint.py test-flint.gguf > /dev/null
+	$(PYTHON) scripts/make-test-flint.py test-flint-wide-bias.gguf --wide --experts 8:2 --sel-bias > /dev/null
+	$(PYTHON) scripts/make-test-flint.py test-flint-q4_1-bias.gguf --wide --experts 8:2 --sel-bias --q4_1 > /dev/null
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-flint.gguf
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-flint-wide-bias.gguf
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-flint-q4_1-bias.gguf
+	@# the router's other options on the device, on make-test-moe's routers: sigmoid scores (rsigmoid,
+	@# gsigmoid), the selection-only bias (gprobsb) and the weight scale (gscale)
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-moe-fixture.rsigmoid.gguf
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-moe-fixture.gsigmoid.gguf
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-moe-fixture.gprobsb.gguf
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-moe-fixture.gscale.gguf
+endif
 	@# the absorbed MLA decode (R3.31): DeepSeek-V2-Lite's geometry, 16 heads
 	@# on one 576-wide row, the shape k_attn_dec_mla's fast tile takes, at the
 	@# fp16 cache and at q8 (the toy's 24-wide row keeps f16), 512 tokens

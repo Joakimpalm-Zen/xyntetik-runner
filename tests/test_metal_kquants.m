@@ -314,8 +314,35 @@ done:
     free(weights_host); free(x_host); free(y_host); free(bias_host); free(decoded);
 }
 
+// Q4_1's boundary blocks over random ones (flint's experts): block k % 6 takes every code 0, every code 15 (the
+// top code), a zero block (d and m 0), the largest fp16 d and m (65504, either sign of m), or the smallest (2^-24)
+static void q4_1_edges(uint8_t *w, int n_in, int n_out) {
+    size_t row_size = ggml_row_size(T_Q4_1, n_in);
+    for (int row = 0; row < n_out; row++)
+        for (int k = 0; k < n_in / 32; k++) {
+            uint8_t *b = w + (size_t)row * row_size + (size_t)k * 20;
+            uint16_t big = 0x7BFF, nbig = 0xFBFF, tiny = 0x0001, zero = 0;
+            switch ((row + k) % 6) {
+            case 1: memset(b + 4, 0x00, 16); break;
+            case 2: memset(b + 4, 0xFF, 16); break;
+            case 3: memcpy(b, &zero, 2); memcpy(b + 2, &zero, 2); break;
+            case 4: memcpy(b, &big, 2); memcpy(b + 2, k & 1 ? &nbig : &big, 2); break;
+            case 5: memcpy(b, &tiny, 2); memcpy(b + 2, &tiny, 2); break;
+            default: break;
+            }
+        }
+}
+
+static void run_moe_case_edges(id<MTLDevice> dev, id<MTLCommandQueue> queue,
+                               id<MTLComputePipelineState> pipeline, int type, bool edges);
 static void run_moe_case(id<MTLDevice> dev, id<MTLCommandQueue> queue,
                          id<MTLComputePipelineState> pipeline, int type) {
+    run_moe_case_edges(dev, queue, pipeline, type, false);
+    if (type == T_Q4_1) run_moe_case_edges(dev, queue, pipeline, type, true);
+}
+
+static void run_moe_case_edges(id<MTLDevice> dev, id<MTLCommandQueue> queue,
+                               id<MTLComputePipelineState> pipeline, int type, bool edges) {
     const int n_in = 512, n_out = 13;
     const size_t w_off = 32, row_size = ggml_row_size(type, n_in);
     const size_t expert_size = row_size * n_out;
@@ -328,6 +355,10 @@ static void run_moe_case(id<MTLDevice> dev, id<MTLCommandQueue> queue,
     if (!weights || !x || !decoded) goto done;
     make_weights(type, weights + w_off, n_in, n_out);
     make_weights(type, weights + w_off + expert_size, n_in, n_out);
+    if (edges) {
+        q4_1_edges(weights + w_off, n_in, n_out);
+        q4_1_edges(weights + w_off + expert_size, n_in, n_out);
+    }
     for (int i = 0; i < n_in; i++) x[i] = rnd_float();
 
     id<MTLBuffer> wb = [dev newBufferWithBytes:weights length:w_off + 2 * expert_size
@@ -443,7 +474,7 @@ int main(void) {
             [mv release]; [mm release];
         }
         const moe_kind moe_kinds[] = {
-            { T_Q2_K, "q2_K" }, { T_Q3_K, "q3_K" },
+            { T_Q2_K, "q2_K" }, { T_Q3_K, "q3_K" }, { T_Q4_1, "q4_1" },
         };
         for (size_t i = 0; i < sizeof moe_kinds / sizeof *moe_kinds; i++) {
             const moe_kind *k = &moe_kinds[i];
@@ -462,7 +493,7 @@ int main(void) {
         return 1;
     }
     printf("metal kernels: q2_K/q3_K/q4_K/q5_K/q6_K/q4_0/q4_1/q5_0/q5_1/q8_0/f16/f32 "
-           "+ the seven codebook i-quants, mv+mm shape sweep; q2_K/q3_K MoE "
-           "expert-offset parity ok\n");
+           "+ the seven codebook i-quants, mv+mm shape sweep; q2_K/q3_K/q4_1 MoE "
+           "expert-offset parity (q4_1 with its boundary blocks) ok\n");
     return 0;
 }

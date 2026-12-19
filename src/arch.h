@@ -114,9 +114,9 @@ static inline const arch_desc *arch_rows(size_t *n) {
         { .name = "spark2_5", .id = ARCH_SPARK2_5, .rope_neox = true },
         { .name = "k2-horizon", .id = ARCH_K2_HORIZON, .rope_neox = true },
         { .name = "flint", .id = ARCH_FLINT, .rope_neox = true,
-          .cpu_only = "flint is validated on the CPU only; its GPU path "
-                      "(sinks with a sliding window, NoPE full layers, "
-                      "sigmoid routing with shared experts) is not checked yet" },
+          .cpu_only_nonmetal = "flint is validated on the CPU and the Apple GPU; its CUDA "
+                               "path (sinks with a sliding window, NoPE full layers, "
+                               "sigmoid routing with shared experts) is not checked yet" },
         { .name = "mistral3", .id = ARCH_MISTRAL3 },
         // OLMo 2 / OLMo 3 (R4.50): CPU (R4.50.1), Metal (R4.50.4) and CUDA (R4.50.5)
         { .name = "olmo2", .id = ARCH_OLMO2, .rope_neox = true },

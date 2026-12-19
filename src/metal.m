@@ -55,6 +55,8 @@ typedef struct {
     id<MTLComputePipelineState> p_moe_route, p_moe_actmul, p_moe_sum, p_trace_copy;
     id<MTLComputePipelineState> p_moe_route_replay;
     int           moe_renorm;   // the router's renormalisation (expert_weights_norm), k_moe_route's flag
+    int           moe_gating;   // 0 softmax, 1 sigmoid (moe_route_opts.gating)
+    float         moe_wscale;   // expert_weights_scale (0 or 1: none)
     id<MTLComputePipelineState> p_mv[METAL_TYPE_SLOTS];       // indexed by ggml type
     id<MTLComputePipelineState> p_mm[METAL_TYPE_SLOTS];       // tiled prefill GEMM
     id<MTLComputePipelineState> p_mvf[METAL_TYPE_SLOTS];      // fast decode matvec
@@ -128,6 +130,7 @@ typedef struct {
                                 p_mla_out_absorb, p_mla_mv_f32;
     id<MTLBuffer> mla;
     id<MTLBuffer> *mla_kvn, *mla_kvb;   // per layer (METAL_LAYER_TABLES)
+    id<MTLBuffer> *selb;                // per MoE layer: the selection-only bias (exp_probs_b), nil without one
     id<MTLBuffer> dn_qkv, dn_z, dn_braw, dn_araw, dn_aux, dn_y;
     id<MTLBuffer> dn_conv, dn_state;
     id<MTLBuffer> *dn_cw, *dn_dt, *dn_A, *dn_nw;   // per layer, nil off recurrent layers
@@ -171,7 +174,7 @@ static void lora_dev_release(gpu_t *g);
     X(attn_norm) X(ffn_norm) X(bq) X(bk) X(bv) X(bo) X(qn) X(kn) X(sinks) \
     X(gib) X(geb) X(ueb) X(deb) X(ppn) X(pan) X(pfn)                      \
     X(gpn1) X(gprn2) X(gpn2) X(ggis) X(gdsc)                              \
-    X(dn_cw) X(dn_dt) X(dn_A) X(dn_nw) X(dn_cb) X(dn_D)                   \
+    X(dn_cw) X(dn_dt) X(dn_A) X(dn_nw) X(dn_cb) X(dn_D) X(selb)           \
     X(mla_kvn) X(mla_kvb)
 
 // mirrors struct mv_args in kernels.metal — keep the field order in step
@@ -220,6 +223,8 @@ typedef struct { int n_embd, n_head, n_kv, head_dim, half_dim, pos, neox;
 typedef struct { int n_in, n_out; uint64_t g_off, u_off, estride_g, estride_u;
                  int xs, has_bias, act, slots_per_token, ys; } moe_gua_args;
 typedef struct { int head_dim, n_heads, half_dim, pos, neox; float mscale; int stride; } rope_args;
+// mirrors struct moe_route_opts in kernels.metal — keep the field order in step
+typedef struct { int renorm, gating, has_selb; float wscale; } moe_route_opts;
 // mirrors struct mla_args in kernels.metal — keep the field order in step
 typedef struct { int n, H, r, rd, hd, qk, qn, vd, q_dim, kv_dim, xdim; } mla_args;
 typedef struct { int head_dim, n_head, n_head_kv, n_ctx, pos; uint64_t l_off; float scale; int q8, window, has_sinks;
@@ -1049,7 +1054,7 @@ bool gpu_quant_ok(int type) { return gpu_type_ok(type); }
 
 static bool metal_moe_type_ok(int type) {
     switch (type) {
-        case T_F32: case T_F16: case T_Q8_0: case T_Q4_0:
+        case T_F32: case T_F16: case T_Q8_0: case T_Q4_0: case T_Q4_1:
         case T_Q2_K: case T_Q3_K: case T_Q4_K: case T_Q5_K: case T_Q6_K:
         case T_MXFP4:
             return true;
@@ -1096,10 +1101,10 @@ static bool metal_moe_supported(const model_t *m) {
         ADMIT_SAY( "gpu: LatentMoE has no Metal path, using CPU\n");
         return false;
     }
-    // softmax and top-k, with the renormalisation either way (k_moe_route's renorm flag: expert_weights_norm
-    // false keeps the probabilities, deepseek2); another gating function, group-limited top-k or a weight scale
-    // routes on the host
-    if (!model_moe_router_is_plain_any_norm(m)) {
+    // The device handles softmax and sigmoid with optional selection bias,
+    // renormalization and weight scaling. It cannot restrict top-k to groups.
+    if (!(m->expert_gating == EXPERT_GATE_SOFTMAX || m->expert_gating == EXPERT_GATE_SIGMOID) ||
+        m->n_expert_groups > 1) {
         ADMIT_SAY( "gpu: this model's MoE router has no Metal kernel — using CPU\n");
         return false;
     }
@@ -1125,10 +1130,6 @@ static bool metal_moe_supported(const model_t *m) {
         if (!ly->is_moe) continue;
         if (ly->moe_split) {
             ADMIT_SAY( "gpu: split expert layout is not on the metal backend yet — using CPU\n");
-            return false;
-        }
-        if (ly->exp_probs_b) {
-            ADMIT_SAY( "gpu: MoE router/expert bias has no Metal path yet — using CPU\n");
             return false;
         }
         if (ly->moe_gemma) {
@@ -2751,6 +2752,7 @@ static void metal_make_pipelines(gpu_t *g, id<MTLDevice> dev, id<MTLLibrary> lib
     g->p_moe_mv[T_F16]  = mk_pipeline(dev, lib, @"k_moe_mv_f16");
     g->p_moe_mv[T_Q8_0] = mk_pipeline(dev, lib, @"k_moe_mv_q8_0");
     g->p_moe_mv[T_Q4_0] = mk_pipeline(dev, lib, @"k_moe_mv_q4_0");
+    g->p_moe_mv[T_Q4_1] = mk_pipeline(dev, lib, @"k_moe_mv_q4_1");
     g->p_moe_mv[T_Q2_K] = mk_pipeline(dev, lib, @"k_moe_mv_q2_K");
     g->p_moe_mv[T_Q3_K] = mk_pipeline(dev, lib, @"k_moe_mv_q3_K");
     g->p_moe_mv[T_Q4_K] = mk_pipeline(dev, lib, @"k_moe_mv_q4_K");
@@ -2768,6 +2770,7 @@ static void metal_make_pipelines(gpu_t *g, id<MTLDevice> dev, id<MTLLibrary> lib
     g->p_moe_gua[T_F16]   = mk_pipeline(dev, lib, @"k_moe_gua_f16");
     g->p_moe_gua[T_Q8_0]  = mk_pipeline(dev, lib, @"k_moe_gua_q8_0");
     g->p_moe_gua[T_Q4_0]  = mk_pipeline(dev, lib, @"k_moe_gua_q4_0");
+    g->p_moe_gua[T_Q4_1]  = mk_pipeline(dev, lib, @"k_moe_gua_q4_1");
     g->p_moe_gua[T_Q2_K]  = mk_pipeline(dev, lib, @"k_moe_gua_q2_K");
     g->p_moe_gua[T_Q3_K]  = mk_pipeline(dev, lib, @"k_moe_gua_q3_K");
     g->p_moe_gua[T_Q4_K]  = mk_pipeline(dev, lib, @"k_moe_gua_q4_K");
@@ -2780,6 +2783,7 @@ static void metal_make_pipelines(gpu_t *g, id<MTLDevice> dev, id<MTLLibrary> lib
     g->p_moe_mm[T_F32]    = mk_pipeline(dev, lib, @"k_moe_mm_f32");
     g->p_moe_mm[T_F16]    = mk_pipeline(dev, lib, @"k_moe_mm_f16");
     g->p_moe_mm[T_Q4_0]   = mk_pipeline(dev, lib, @"k_moe_mm_q4_0");
+    g->p_moe_mm[T_Q4_1]   = mk_pipeline(dev, lib, @"k_moe_mm_q4_1");
     g->p_moe_mm[T_Q2_K]   = mk_pipeline(dev, lib, @"k_moe_mm_q2_K");
     g->p_moe_mm[T_Q3_K]   = mk_pipeline(dev, lib, @"k_moe_mm_q3_K");
     g->p_moe_mm[T_Q4_K]   = mk_pipeline(dev, lib, @"k_moe_mm_q4_K");
@@ -3070,6 +3074,8 @@ static bool metal_upload_constants(model_t *m, gpu_t *g, id<MTLDevice> dev) {
     for (int l = 0; l < m->n_layer; l++)
         if (model_q_dim(m, l) > q_dim) q_dim = model_q_dim(m, l);
     g->moe_renorm = m->expert_norm_w ? 1 : 0;
+    g->moe_gating = m->expert_gating == EXPERT_GATE_SIGMOID ? 1 : 0;
+    g->moe_wscale = m->expert_w_scale;
     g->inv_freq = f32_buf(dev, m->rope_inv_freq, m->rope_dim / 2);
     g->inv_freq_local = f32_buf(dev, m->rope_inv_freq_local,
                                 m->rope_dim_local / 2);
@@ -3091,6 +3097,8 @@ static bool metal_upload_constants(model_t *m, gpu_t *g, id<MTLDevice> dev) {
 #define LC(t, src, n, need) layer_const(dev, &g->t[l], #t, src, n, need)
     for (int l = 0; l < m->n_layer; l++) {
         layer_t *ly = &m->layers[l];
+        if (ly->exp_probs_b && !LC(selb, ly->exp_probs_b, (size_t)ly->n_expert, LC_REQUIRED))
+            return gpu_init_fail(m, g, nil, "MoE selection bias allocation");
         if (m->deepseek2) {
             const int r = m->mla_kv_lora, kvw = m->mla_qk - m->rope_dim + m->mla_v_dim;
             if (!LC(mla_kvn, ly->kv_a_norm_w, (size_t)r, LC_REQUIRED) ||
@@ -3134,7 +3142,10 @@ static bool metal_upload_constants(model_t *m, gpu_t *g, id<MTLDevice> dev) {
         int l_hd = model_head_dim(m, l);
         int l_q_dim = model_q_dim(m, l);
         int l_kv_dim = model_kv_dim(m, l);
-        size_t exp_ff = (size_t)m->n_expert * (size_t)m->n_ff_exp;
+        // a MoE layer's tables at ITS OWN expert count (a pruned file's layers differ; the model's count sizes
+        // only the scratch), as CUDA uploads them
+        const int l_ne = ly->n_expert > 0 ? ly->n_expert : m->n_expert;
+        size_t exp_ff = (size_t)l_ne * (size_t)m->n_ff_exp;
         // a nemotron_h block is one sublayer: its SSM and attention blocks
         // carry no FFN norm, its MLP blocks no mixer; an olmo2 block
         // (post_norm_only) has no pre-norms at all, only pan/pfn after
@@ -3152,11 +3163,11 @@ static bool metal_upload_constants(model_t *m, gpu_t *g, id<MTLDevice> dev) {
                   LC(pan, ly->post_attn_norm_w, m->n_embd, LC_IF_PRESENT) &&
                   LC(ppn, ly->ple_post_norm, m->n_embd, LC_IF_PRESENT) &&
                   LC(pfn, ly->post_ffn_norm_w, m->n_embd, LC_IF_PRESENT) &&
-                  LC(gib, ly->ffn_gate_inp_b, m->n_expert, LC_IF_PRESENT) &&
+                  LC(gib, ly->ffn_gate_inp_b, l_ne, LC_IF_PRESENT) &&
                   LC(geb, ly->ffn_gate_exps_b, exp_ff, LC_IF_PRESENT) &&
                   LC(ueb, ly->ffn_up_exps_b, exp_ff, LC_IF_PRESENT) &&
                   LC(deb, ly->ffn_down_exps_b,
-                     (size_t)m->n_expert * (size_t)m->n_embd, LC_IF_PRESENT);
+                     (size_t)l_ne * (size_t)m->n_embd, LC_IF_PRESENT);
         if (ok && ly->moe_gemma) {
             float *gs = malloc(sizeof(float) * (size_t)m->n_embd);
             if (!gs) return gpu_init_fail(m, g, nil, "Gemma router scale allocation");
@@ -3167,7 +3178,7 @@ static bool metal_upload_constants(model_t *m, gpu_t *g, id<MTLDevice> dev) {
                  LC(gprn2, ly->ffn_pre_norm2_w, m->n_embd, LC_OR_ONES) &&
                  LC(gpn2, ly->ffn_post_norm2_w, m->n_embd, LC_OR_ONES) &&
                  LC(ggis, gs, m->n_embd, LC_REQUIRED) &&
-                 LC(gdsc, ly->down_exps_scale, m->n_expert, LC_OR_ONES);
+                 LC(gdsc, ly->down_exps_scale, l_ne, LC_OR_ONES);
             free(gs);
         }
         if (!ok) return gpu_init_fail(m, g, nil, "per-layer buffer allocation");
@@ -3729,6 +3740,9 @@ static void enc_moe_route(gpu_t *g, id<MTLComputeCommandEncoder> e,
                           NSUInteger logits_off, NSUInteger sel_off,
                           int layer, int col) {
     int ls = ne;
+    // the router's options (kernels.metal moe_route_opts) and the layer's selection-only bias, if it has one
+    id<MTLBuffer> selb = g->selb && layer >= 0 && g->selb[layer] ? g->selb[layer] : g->dummy;
+    const moe_route_opts ro = { g->moe_renorm, g->moe_gating, selb != g->dummy, g->moe_wscale };
     [e setComputePipelineState:g->replay_tab ? g->p_moe_route_replay : g->p_moe_route];
     [e setBuffer:g->moe_logits offset:logits_off atIndex:0];
     [e setBuffer:g->moe_sel offset:sel_off atIndex:1];
@@ -3745,22 +3759,26 @@ static void enc_moe_route(gpu_t *g, id<MTLComputeCommandEncoder> e,
         [e setBytes:&g->replay_nlayer length:4 atIndex:10];
         [e setBytes:&pos0 length:4 atIndex:11];
         [e setBytes:&layer length:4 atIndex:12];
-        [e setBytes:&g->moe_renorm length:4 atIndex:13];
-    } else
-        [e setBytes:&g->moe_renorm length:4 atIndex:7];
+        [e setBytes:&ro length:sizeof ro atIndex:13];
+        [e setBuffer:selb offset:0 atIndex:14];
+    } else {
+        [e setBytes:&ro length:sizeof ro atIndex:7];
+        [e setBuffer:selb offset:0 atIndex:8];
+    }
     g_disp.moe++;
     [e dispatchThreads:MTLSizeMake(tokens, 1, 1)
       threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
+// ne: the layer's experts (the copy's length); ne_max: the model's count, every layer's block in the trace buffer
 static void enc_moe_trace_logits(gpu_t *g, id<MTLComputeCommandEncoder> e,
-                                 int layer, int tokens, int ne) {
+                                 int layer, int tokens, int ne, int ne_max) {
     if (!g->moe_trace_logits) return;
     int count = tokens * ne;
     [e setComputePipelineState:g->p_trace_copy];
     [e setBuffer:g->moe_logits offset:0 atIndex:0];
     [e setBuffer:g->moe_trace_logits
-          offset:(NSUInteger)((size_t)layer * (size_t)count * sizeof(float))
+          offset:(NSUInteger)((size_t)layer * (size_t)tokens * (size_t)ne_max * sizeof(float))
           atIndex:1];
     [e setBytes:&count length:sizeof(count) atIndex:2];
     g_disp.moe++;
@@ -3854,7 +3872,7 @@ static void enc_moe_mm(gpu_t *g, id<MTLComputeCommandEncoder> e, model_t *m,
                        id<MTLBuffer> x, id<MTLBuffer> y,
                        int n_in, int n_out, int nslots, int xs, int ys,
                        id<MTLBuffer> bias, int bias_stride,
-                       int slots_per_token) {
+                       int slots_per_token, int ne) {   // ne: the layer's experts, the grid's z
     enum { MM_TILE_M = 64, MM_TILE_N = 32 };   // mirrors MM_TM/MM_TN
     // The half-staged twins stage the activation rows scaled by their
     // max|x|: one k_colabsmax over the x rows into g->xsc first, before the
@@ -3887,7 +3905,7 @@ static void enc_moe_mm(gpu_t *g, id<MTLComputeCommandEncoder> e, model_t *m,
     g_disp.moe++;
     [e dispatchThreadgroups:MTLSizeMake((n_out + MM_TILE_M - 1) / MM_TILE_M,
                                         (nslots + MM_TILE_N - 1) / MM_TILE_N,
-                                        m->n_expert)
+                                        ne)
       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
@@ -4433,7 +4451,7 @@ static void enc_moe_experts_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
                     "(%s-staged, RUNNER_METAL_MOE_MM)\n",
                     gate_mm.half || up_mm.half || down_mm.half ? "half" : "f32");
         }
-        enc_moe_group(g, e, m->n_expert, slots, sel_off);
+        enc_moe_group(g, e, ly->n_expert, slots, sel_off);
     }
     // Decode fusion F3: gate-mv + up-mv + actmul in ONE dispatch per layer
     // (budget: -2 x n_layer per token). Same dot bodies, same bias points,
@@ -4472,7 +4490,7 @@ static void enc_moe_experts_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
     if (gate_mm.pso)
         enc_moe_mm(g, e, m, gate_mm,
                    ly->ffn_gate_exps, gstride, g->xb, g->moe_hb,
-                   n_embd, nff, slots, xdim, nff, g->geb[l], nff, used);
+                   n_embd, nff, slots, xdim, nff, g->geb[l], nff, used, ly->n_expert);
     else
         enc_moe_mv(g, e, m, ly->ffn_gate_exps, gstride, g->xb, 0,
                    g->moe_hb, 0, n_embd, nff, slots, xdim, nff,
@@ -4480,7 +4498,7 @@ static void enc_moe_experts_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
     if (up_mm.pso)
         enc_moe_mm(g, e, m, up_mm,
                    ly->ffn_up_exps, ustride, g->xb, g->moe_hb2,
-                   n_embd, nff, slots, xdim, nff, g->ueb[l], nff, used);
+                   n_embd, nff, slots, xdim, nff, g->ueb[l], nff, used, ly->n_expert);
     else
         enc_moe_mv(g, e, m, ly->ffn_up_exps, ustride, g->xb, 0,
                    g->moe_hb2, 0, n_embd, nff, slots, xdim, nff,
@@ -4499,7 +4517,7 @@ static void enc_moe_experts_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
         enc_moe_mm(g, e, m, down_mm,
                    ly->ffn_down_exps, dstride, g->moe_hb,
                    g->moe_eout, nff, n_embd, slots, nff, n_embd,
-                   g->deb[l], n_embd, 0);
+                   g->deb[l], n_embd, 0, ly->n_expert);
     else
         enc_moe_mv(g, e, m, ly->ffn_down_exps, dstride, g->moe_hb, 0,
                    g->moe_eout, 0, nff, n_embd, slots, nff, n_embd,
@@ -4596,7 +4614,7 @@ static void enc_moe_ffn_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
                               model_t *m, layer_t *ly, int l,
                               int n, int xdim, bool norm_done,
                               bool sum_add) {
-    int ne = m->n_expert, used = m->n_expert_used;
+    int ne = ly->n_expert, used = m->n_expert_used;   // the layer's own experts (a pruned file's differ)
     if (!norm_done)
         enc_rmsnorm_n(g, e, g->x, 0, g->xb, 0, g->ffn_norm[l],
                       m->n_embd, m->rms_eps, n, m->n_embd, xdim);
@@ -4609,7 +4627,7 @@ static void enc_moe_ffn_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
     // parallel weight sweep for a dispatch. Removed; the split pair stays.
     enc_mv_decode_cols(g, e, ly->ffn_gate_inp, g->xb, g->moe_logits,
                        m->n_embd, ne, g->gib[l], n, xdim, ne);
-    enc_moe_trace_logits(g, e, l, n, ne);
+    enc_moe_trace_logits(g, e, l, n, ne, m->n_expert);
     if (metal_moe_batch_on()) {
         enc_moe_route(g, e, ne, used, n, 0, sel_off, l, 0);
     } else {
@@ -4631,7 +4649,7 @@ static void enc_gemma_moe_ffn_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
                                     int n, int xdim,
                                     id<MTLCommandBuffer> *cbp,
                                     id<MTLComputeCommandEncoder> *ep) {
-    int ne = m->n_expert, used = m->n_expert_used;
+    int ne = ly->n_expert, used = m->n_expert_used;   // the layer's own experts
     int n_embd = m->n_embd, dff = m->n_ff;
 
     // Every token retains the old reduction and matvec arithmetic. Only the
@@ -4653,7 +4671,7 @@ static void enc_gemma_moe_ffn_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
                   n_embd, m->rms_eps, n, n_embd, xdim);
     enc_mv_decode_cols(g, e, ly->ffn_gate_inp, g->q, g->moe_logits,
                        n_embd, ne, nil, n, xdim, ne);
-    enc_moe_trace_logits(g, e, l, n, ne);
+    enc_moe_trace_logits(g, e, l, n, ne, m->n_expert);
     NSUInteger sel_off = foff((size_t)l * n * used);
     if (metal_moe_batch_on()) {
         enc_moe_route(g, e, ne, used, n, 0, sel_off, l, 0);
@@ -4766,11 +4784,12 @@ static void metal_moe_full_trace(gpu_t *g, model_t *m, int n, int pos) {
     const float *logits = (const float *)g->moe_trace_logits.contents;
     const int *sel = (const int *)g->moe_sel.contents;
     const float *selw = (const float *)g->moe_selw.contents;
-    int ne = m->n_expert, used = m->n_expert_used;
+    int ne_max = m->n_expert, used = m->n_expert_used;
     for (int l = 0; l < m->gpu_layers; l++) {
         if (!m->layers[l].is_moe && !m->layers[l].moe_gemma) continue;
+        const int ne = m->layers[l].n_expert;   // the layer's logits, in a block of the model's count
         for (int t = 0; t < n; t++) {
-            size_t lr = ((size_t)l * n + t) * ne;
+            size_t lr = (size_t)l * n * ne_max + (size_t)t * ne;
             size_t sr = ((size_t)l * n + t) * used;
             fprintf(fp, "{\"pos\":%d,\"layer\":%d,\"experts\":[", pos + t, l);
             for (int s = 0; s < used; s++) fprintf(fp, "%s%d", s ? "," : "", sel[sr + s]);
