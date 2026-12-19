@@ -318,12 +318,12 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Gemma 4</b>, 6 models: CPU 🟨 3 of 6 · CUDA ✅ · Metal 🟨 2 of 6 · Train 🟨 4 of 6</summary>
+<summary><b>Gemma 4</b>, 6 models: CPU 🟨 3 of 6 · CUDA ✅ · Metal 🟨 3 of 6 · Train 🟨 4 of 6</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Gemma 4 12B</b>, text path only</td></tr>
-<tr><td><a href="#gemma-4-12b-it-qat-q4_0"><code>gemma-4-12b-it-qat-q4_0.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td></td><td nowrap>✅ 1.22.0<br>2026-11-26</td></tr>
+<tr><td><a href="#gemma-4-12b-it-qat-q4_0"><code>gemma-4-12b-it-qat-q4_0.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/gemma-4-12b-it-qat-q4_0.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td colspan="5"><b>Gemma 4 26B-A4B</b>, text path only</td></tr>
 <tr><td><a href="#gemma-4-26b-a4b-it-qat-q4_0"><code>gemma-4-26B_q4_0-it.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td></td><td>no: MoE FFN (gemma-4 dual-branch)</td></tr>
 <tr><td colspan="5"><b>Gemma 4 31B</b>, text path only</td></tr>
@@ -1137,15 +1137,15 @@ Text path only: Google's quantization-aware Q4_0 release, its mmproj file not lo
 - **Features claimed:** text, tools (gemma4). A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** Family: gemma-4-E2B bf16 against Google's float32 reference (1.5.0 golden pass). This file: 4/6 greedy against llama.cpp (2026-08-05), agreement with another engine.
 - **Context tested:** not recorded.
-- **Known limitations:** No vision: the mmproj file is not loaded.
-- **Still missing:** Metal and CPU rows on the 12B; pinned output; Metal re-gate hardware.
+- **Known limitations:** No vision: the mmproj file is not loaded. All 48 layers ran on Metal. In the device identity check, the mean absolute logit difference was 0.000165 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 142/143 positions in single-row scoring (all differing picks within 0.5 nats of the CPU choice) and 143/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 0.000212). Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 329 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal.
+- **Still missing:** nothing the audit named
 - **Evidence:** [docs/golden-pass-2026-10-22.md](golden-pass-2026-10-22.md), [tests/compatibility/coverage.json](../tests/compatibility/coverage.json).
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.22.0 on 2026-11-26.
 - **CPU:** ✅ v1.22.0 2026-11-26 on windows-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `109c0663eb8c13c0`, [pin](../tests/compatibility/tier-smoke/gemma-4-12b-it-qat-q4_0.windows-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.22.0 2026-11-26 on windows-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `109c0663eb8c13c0`, [pin](../tests/compatibility/tier-smoke/gemma-4-12b-it-qat-q4_0.windows-x86_64-cuda.cuda.txt)
-- **Metal:** ☐ not run
-- **LoRA training:** supported (runner 1.22.0, 2026-11-26).
-- **LoRA adapter serving:** supported (runner 1.22.0, 2026-11-26).
+- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `69f33b79ac67`, output sha256 `109c0663eb8c13c0`, [pin](../tests/compatibility/tier-smoke/gemma-4-12b-it-qat-q4_0.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-19).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
 
 #### Text path only: Gemma 4 26B-A4B
 

@@ -305,12 +305,12 @@
         "fp32_reference": "measured",
         "anchor": "Family: gemma-4-E2B bf16 against Google's float32 reference (1.5.0 golden pass). This file: 4/6 greedy against llama.cpp (2026-08-05), agreement with another engine.",
         "context": null,
-        "limitations": "No vision: the mmproj file is not loaded.",
+        "limitations": "No vision: the mmproj file is not loaded. All 48 layers ran on Metal. In the device identity check, the mean absolute logit difference was 0.000165 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 142/143 positions in single-row scoring (all differing picks within 0.5 nats of the CPU choice) and 143/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 0.000212). Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 329 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal.",
         "evidence": [
           "docs/golden-pass-2026-10-22.md",
           "tests/compatibility/coverage.json"
         ],
-        "missing": "Metal and CPU rows on the 12B; pinned output; Metal re-gate hardware."
+        "missing": null
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -367,7 +367,35 @@
             "dirty": false
           }
         },
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "69f33b79ac67538c29bc4e95fe47d3f8612fc6d0",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "109c0663eb8c13c0140d105f0144a8bd2517dfec2f21b3517e0facf4ea76b20c",
+          "ran": "runner -m gemma-4-12b-it-qat-q4_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/gemma-4-12b-it-qat-q4_0.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "9af0cc30795f34163711683dd37b45d924372b3e4b57868c0ec32a2c7dbe28e8",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "69f33b79ac67538c29bc4e95fe47d3f8612fc6d0",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "lora": {
         "training": {
@@ -378,8 +406,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.22.0",
-        "date": "2026-11-26"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
       },
       "transitions": [
         {
@@ -394,7 +422,12 @@
           "reason": "Policy decision 2026-10-27: Tier 1 follows pull; this is its publisher's file and the repository's downloads are the publisher's. Maintained on report; its records stay as dated evidence.",
           "last_validated_release": "1.5.1"
         }
-      ]
+      ],
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "nemotron-3.5-bolt-e4b-q4_k_m",
