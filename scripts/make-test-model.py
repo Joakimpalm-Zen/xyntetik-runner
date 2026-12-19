@@ -537,8 +537,10 @@ if DS2_MOE:
         sys.exit("make-test-model: --ds2-moe is a deepseek2 shape")
     N_LAYER = 3
 if HEADS:
-    if not HEAD_DIM or QK_NORM or ARCH != "llama" or ESERIES_SHARED_KV or ESERIES_PLE or G4HETERO:
-        sys.exit("make-test-model: --heads needs --head-dim on the plain llama shape")
+    # the plain llama shape, and mistral3's (Ministral 3: 32 query heads on 8 KV heads of 128, a query 4,096 wide
+    # over a 3,072-wide model)
+    if not HEAD_DIM or QK_NORM or ARCH not in ("llama", "mistral3") or ESERIES_SHARED_KV or ESERIES_PLE or G4HETERO:
+        sys.exit("make-test-model: --heads needs --head-dim on the plain llama or mistral3 shape")
     N_HEAD, N_KV = HEADS
 if WIDE:
     N_EMBD, N_FF = 256, 512

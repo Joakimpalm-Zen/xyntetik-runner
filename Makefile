@@ -1585,7 +1585,7 @@ $(TEST_QSA_SCORE): tests/test_qsa_score.c $(QSA_SCORE_OBJ) src/qsa_score.h
 TEST_LORA_GRAD_SRC = tests/test_lora_grad.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
                   $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o \
                   $(GPU_OBJ)
-$(TEST_LORA_GRAD): $(TEST_LORA_GRAD_SRC) $(HDR) test.gguf test-lora.full.gguf test-apertus-train.gguf test-lora-apertus.full.gguf test-apertus-wide.gguf test-lora-apertus-wide.full.gguf test-q8.gguf test-lora-q8.full.gguf test-qk.gguf test-lora-qk.full.gguf test-nope.gguf test-lora-nope.full.gguf test-prope.gguf test-lora-prope.full.gguf test-prope-neox.gguf test-lora-prope-neox.full.gguf test-ornith.gguf test-lora-ornith.full.gguf test-clef.gguf test-lora-clef.full.gguf test-granite.gguf test-lora-granite.full.gguf test-muse.gguf test-lora-muse.full.gguf test-gemma3.gguf test-lora-gemma3.full.gguf test-gemma4.gguf test-lora-gemma4.full.gguf test-g4v.gguf test-lora-g4v.full.gguf test-es8.gguf test-lora-es8.full.gguf test-moe-train.moe4-train.gguf test-lora-moe4.full.gguf test-moe-train.moe4-train-nonorm.gguf test-lora-moe4n.full.gguf test-deepseek2.gguf test-lora-ds2.full.gguf test-ds2moe.gguf test-lora-ds2moe.full.gguf test-lora-ds2moe-a4.full.gguf test-lora-shexp.full.gguf test-lora-shexpg.full.gguf test-flint-train.gguf test-lora-flint.full.gguf test-lora-flint-a4.full.gguf test-flint-train-sb.gguf test-lora-flint-sb.full.gguf test-flint-train-w82sb.gguf test-lora-flint-w82sb.full.gguf test-lora-g4moe.full.gguf test-lora-g4moeh.full.gguf test-g4rm-attn1.gguf test-lora-g4rm-attn1.full.gguf test-g4rm-mlp1.gguf test-lora-g4rm-mlp1.full.gguf test-g4rm-attn1mlp0.gguf test-lora-g4rm-attn1mlp0.full.gguf test-g4rm-attn0.gguf test-lora-g4rm-attn0.full.gguf test-g4rm-both1.gguf test-lora-g4rm-both1.full.gguf test-m2t-s8g1.gguf test-lora-m2t-s8g1.full.gguf test-m2t-s40g2.gguf test-lora-m2t-s40g2.full.gguf test-m2t-s72g4.gguf test-lora-m2t-s72g4.full.gguf test-m2t-s128g1.gguf test-lora-m2t-s128g1.full.gguf test-m2t-sparse.gguf test-lora-m2t-sparse.full.gguf test-nht-s8g2.gguf test-lora-nht-s8g2.full.gguf test-nht-s40g1.gguf test-lora-nht-s40g1.full.gguf test-nht-s72g4.gguf test-lora-nht-s72g4.full.gguf test-nht-s128g2.gguf test-lora-nht-s128g2.full.gguf test-olmo2.gguf test-lora-olmo2.full.gguf test-olmo2-plain.gguf test-lora-olmo2-plain.full.gguf test-k2h-g1.gguf test-lora-k2h-g1.full.gguf test-k2h-g2.gguf test-lora-k2h-g2.full.gguf test-k2h-g4.gguf test-lora-k2h-g4.full.gguf test-lfm2t-d2.gguf test-lora-lfm2t-d2.full.gguf test-lfm2t-d3.gguf test-lora-lfm2t-d3.full.gguf test-lfm2t-d8.gguf test-lora-lfm2t-d8.full.gguf test-lfm2t-m2.gguf test-lora-lfm2t-m2.full.gguf test-lfm2t-m3.gguf test-lora-lfm2t-m3.full.gguf test-lfm2t-m8.gguf test-lora-lfm2t-m8.full.gguf test-mellum-train.gguf test-lora-mellum-train.full.gguf test-mellum-train-mixed.gguf test-lora-mellum-train-mixed.full.gguf test-mellum-train-q5_0.gguf test-lora-mellum-train-q5_0.full.gguf test-ornith-mimo-train.gguf test-lora-ornith-mimo.full.gguf test-ornith-moe-train.gguf test-lora-ornith-moe.full.gguf test-ornith-moe-wide-train.gguf test-lora-ornith-moe-wide.full.gguf
+$(TEST_LORA_GRAD): $(TEST_LORA_GRAD_SRC) $(HDR) test.gguf test-lora.full.gguf test-apertus-train.gguf test-lora-apertus.full.gguf test-apertus-wide.gguf test-lora-apertus-wide.full.gguf test-q8.gguf test-lora-q8.full.gguf test-qk.gguf test-lora-qk.full.gguf test-nope.gguf test-lora-nope.full.gguf test-prope.gguf test-lora-prope.full.gguf test-prope-neox.gguf test-lora-prope-neox.full.gguf test-ornith.gguf test-lora-ornith.full.gguf test-clef.gguf test-lora-clef.full.gguf test-granite.gguf test-lora-granite.full.gguf test-muse.gguf test-lora-muse.full.gguf test-gemma3.gguf test-lora-gemma3.full.gguf test-gemma4.gguf test-lora-gemma4.full.gguf test-g4v.gguf test-lora-g4v.full.gguf test-es8.gguf test-lora-es8.full.gguf test-moe-train.moe4-train.gguf test-lora-moe4.full.gguf test-moe-train.moe4-train-nonorm.gguf test-lora-moe4n.full.gguf test-deepseek2.gguf test-lora-ds2.full.gguf test-ds2moe.gguf test-lora-ds2moe.full.gguf test-lora-ds2moe-a4.full.gguf test-lora-shexp.full.gguf test-lora-shexpg.full.gguf test-flint-train.gguf test-lora-flint.full.gguf test-lora-flint-a4.full.gguf test-flint-train-sb.gguf test-lora-flint-sb.full.gguf test-flint-train-w82sb.gguf test-lora-flint-w82sb.full.gguf test-lora-g4moe.full.gguf test-lora-g4moeh.full.gguf test-g4rm-attn1.gguf test-lora-g4rm-attn1.full.gguf test-g4rm-mlp1.gguf test-lora-g4rm-mlp1.full.gguf test-g4rm-attn1mlp0.gguf test-lora-g4rm-attn1mlp0.full.gguf test-g4rm-attn0.gguf test-lora-g4rm-attn0.full.gguf test-g4rm-both1.gguf test-lora-g4rm-both1.full.gguf test-m2t-s8g1.gguf test-lora-m2t-s8g1.full.gguf test-m2t-s40g2.gguf test-lora-m2t-s40g2.full.gguf test-m2t-s72g4.gguf test-lora-m2t-s72g4.full.gguf test-m2t-s128g1.gguf test-lora-m2t-s128g1.full.gguf test-m2t-sparse.gguf test-lora-m2t-sparse.full.gguf test-nht-s8g2.gguf test-lora-nht-s8g2.full.gguf test-nht-s40g1.gguf test-lora-nht-s40g1.full.gguf test-nht-s72g4.gguf test-lora-nht-s72g4.full.gguf test-nht-s128g2.gguf test-lora-nht-s128g2.full.gguf test-olmo2.gguf test-lora-olmo2.full.gguf test-olmo2-plain.gguf test-lora-olmo2-plain.full.gguf test-k2h-g1.gguf test-lora-k2h-g1.full.gguf test-k2h-g2.gguf test-lora-k2h-g2.full.gguf test-k2h-g4.gguf test-lora-k2h-g4.full.gguf test-lfm2t-d2.gguf test-lora-lfm2t-d2.full.gguf test-lfm2t-d3.gguf test-lora-lfm2t-d3.full.gguf test-lfm2t-d8.gguf test-lora-lfm2t-d8.full.gguf test-lfm2t-m2.gguf test-lora-lfm2t-m2.full.gguf test-lfm2t-m3.gguf test-lora-lfm2t-m3.full.gguf test-lfm2t-m8.gguf test-lora-lfm2t-m8.full.gguf test-mellum-train.gguf test-lora-mellum-train.full.gguf test-mellum-train-mixed.gguf test-lora-mellum-train-mixed.full.gguf test-mellum-train-q5_0.gguf test-lora-mellum-train-q5_0.full.gguf test-ornith-mimo-train.gguf test-lora-ornith-mimo.full.gguf test-ornith-moe-train.gguf test-lora-ornith-moe.full.gguf test-ornith-moe-wide-train.gguf test-lora-ornith-moe-wide.full.gguf test-ministral3-train.gguf test-lora-ministral3.full.gguf
 	$(CC) $(CFLAGS) -I src $(TEST_LORA_GRAD_SRC) -o $@ $(LDFLAGS)
 
 # R4.48.10: finite-difference gradient, recompute bit-identity and control gate for inkling2_loop
@@ -2754,6 +2754,12 @@ test-ornith-moe-wide-train.gguf: scripts/make-test-ornith.py $(GGUF_FIXTURE_LIB)
 	ORNITH_TEST_MOE=1 ORNITH_TEST_STATE=64 ORNITH_TEST_FF=256 ORNITH_TEST_FFE=256 $(PYTHON) scripts/make-test-ornith.py test-ornith-moe-wide-train.gguf > /dev/null
 test-lora-ornith-moe-wide.full.gguf: test-ornith-moe-wide-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-lora.py test-ornith-moe-wide-train.gguf test-lora-ornith-moe-wide > /dev/null
+# Ministral 3 3B's shape under training: 16 query heads on 4 KV heads of 64 (the query wider than the model), YaRN and
+# the attention temperature live from position 8
+test-ministral3-train.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-model.py test-ministral3-train.gguf --arch mistral3 --mistral3-rope 0.1,8,16,1 --n-embd 768 --heads 16:4 --head-dim 64 --n-ff 2304 --layers 4 > /dev/null
+test-lora-ministral3.full.gguf: test-ministral3-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-ministral3-train.gguf test-lora-ministral3 > /dev/null
 # the MiMo-V2.6-Distill / Qwen3.5-9B shape at fixture scale under training: 256 wide, 16 of each 64-wide attention
 # head rotated with MRoPE sections [3, 3, 2, 0] (ORNITH_TEST_ROPE)
 test-ornith-mimo-train.gguf: scripts/make-test-ornith.py $(GGUF_FIXTURE_LIB)
@@ -3771,32 +3777,38 @@ test-tc-overflow: runner $(TEST_TC_TOL) test-fp16ovf.gguf
 	  { grep -q "TC dispatches: Q8_0=" tc-overflow.out || { cat tc-overflow.out; exit 1; }; echo "tc overflow gate ok"; }
 
 # MiniCPM5 at fixture scale keeps 8 query heads per KV head, a 128-wide head and a 3x FFN.
+# Ministral 3 uses a 1,024-wide query over a 768-wide model and scales attention from position 8.
 # The Q4_K_M mix uses Q6_K for half the layers' attn_v and ffn_down projections.
 # test-tc-tol compares tiled and scalar Metal prefill. Require actual dispatches for each type.
 # test-gpu-identity separately compares the scalar route with CPU at the tight bound.
 .PHONY: test-metal-mm-tol
-MINICPM5_PLAN = {"default":"keep","rules":[{"match":"blk.0.attn_v","type":"q6_k"},{"match":"blk.2.attn_v","type":"q6_k"},{"match":"blk.0.ffn_down","type":"q6_k"},{"match":"blk.2.ffn_down","type":"q6_k"},{"match":"blk.","type":"q4_k"},{"match":"token_embd","type":"q4_k"}]}
+MM_Q4KM_PLAN = {"default":"keep","rules":[{"match":"blk.0.attn_v","type":"q6_k"},{"match":"blk.2.attn_v","type":"q6_k"},{"match":"blk.0.ffn_down","type":"q6_k"},{"match":"blk.2.ffn_down","type":"q6_k"},{"match":"blk.","type":"q4_k"},{"match":"token_embd","type":"$(1)"}]}
 test-metal-mm-tol: runner $(TEST_TC_TOL) $(TEST_GPU_ID)
 ifeq ($(BUILD_OS),Darwin)
 	@set -e; \
 	$(PYTHON) scripts/make-test-model.py test-metal-mm-minicpm5.gguf --n-embd 1024 --heads 8:1 --head-dim 128 --n-ff 3072 --layers 4 > /dev/null; \
-	echo '$(MINICPM5_PLAN)' > test-metal-mm-minicpm5-q4km.json; \
-	./$(RUNNER_EXE) -m test-metal-mm-minicpm5.gguf --quantize test-metal-mm-minicpm5-q4km.gguf --type-plan test-metal-mm-minicpm5-q4km.json > /dev/null 2>&1; \
-	./$(RUNNER_EXE) -m test-metal-mm-minicpm5.gguf --quantize test-metal-mm-minicpm5-q8.gguf --quant q8_0 > /dev/null 2>&1; \
-	for q in q4km q8; do \
-	  f=test-metal-mm-minicpm5-$$q.gguf; \
-	  if test "$$q" = q4km; then types="Q4_K Q6_K"; else types="Q8_0"; fi; \
-	  ./$(TEST_TC_TOL) $$f > test-metal-mm-tol.out 2>&1 || { cat test-metal-mm-tol.out; exit 1; }; \
-	  grep -q "tc-tol: ok" test-metal-mm-tol.out && ! grep -q "ok (skipped)" test-metal-mm-tol.out || \
-	    { cat test-metal-mm-tol.out; echo "test-metal-mm-tol: $$f did not run on the device"; exit 1; }; \
-	  for t in $$types; do \
-	    grep -Eq "tc-b64 +TC dispatches:.* $$t=[1-9]" test-metal-mm-tol.out || \
-	      { cat test-metal-mm-tol.out; echo "test-metal-mm-tol: no $$t dispatch on $$f"; exit 1; }; \
+	$(PYTHON) scripts/make-test-model.py test-metal-mm-ministral3.gguf --arch mistral3 --mistral3-rope 0.1,8,16,1 --n-embd 768 --heads 16:4 --head-dim 64 --n-ff 2304 --layers 4 > /dev/null; \
+	echo '$(call MM_Q4KM_PLAN,q4_k)' > test-metal-mm-minicpm5-q4km.json; \
+	echo '$(call MM_Q4KM_PLAN,q6_k)' > test-metal-mm-ministral3-q4km.json; \
+	for m in minicpm5 ministral3; do \
+	  base=test-metal-mm-$$m; \
+	  ./$(RUNNER_EXE) -m $$base.gguf --quantize $$base-q4km.gguf --type-plan $$base-q4km.json > /dev/null 2>&1; \
+	  ./$(RUNNER_EXE) -m $$base.gguf --quantize $$base-q8.gguf --quant q8_0 > /dev/null 2>&1; \
+	  for q in q4km q8; do \
+	    f=$$base-$$q.gguf; \
+	    if test "$$q" = q4km; then types="Q4_K Q6_K"; else types="Q8_0"; fi; \
+	    ./$(TEST_TC_TOL) $$f > test-metal-mm-tol.out 2>&1 || { cat test-metal-mm-tol.out; exit 1; }; \
+	    grep -q "tc-tol: ok" test-metal-mm-tol.out && ! grep -q "ok (skipped)" test-metal-mm-tol.out || \
+	      { cat test-metal-mm-tol.out; echo "test-metal-mm-tol: $$f did not run on the device"; exit 1; }; \
+	    for t in $$types; do \
+	      grep -Eq "tc-b64 +TC dispatches:.* $$t=[1-9]" test-metal-mm-tol.out || \
+	        { cat test-metal-mm-tol.out; echo "test-metal-mm-tol: no $$t dispatch on $$f"; exit 1; }; \
+	    done; \
+	    echo "$$f ($$types)"; grep -E 'tc-b64 +vs scalar-b64' test-metal-mm-tol.out; \
+	    $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) $$f > test-metal-mm-tol.out 2>&1 || { cat test-metal-mm-tol.out; exit 1; }; \
+	    ! grep -q 'skipped' test-metal-mm-tol.out || { cat test-metal-mm-tol.out; exit 1; }; \
+	    echo "$$f identity: $$(tail -1 test-metal-mm-tol.out)"; \
 	  done; \
-	  echo "$$f ($$types)"; grep -E 'tc-b64 +vs scalar-b64' test-metal-mm-tol.out; \
-	  $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) $$f > test-metal-mm-tol.out 2>&1 || { cat test-metal-mm-tol.out; exit 1; }; \
-	  ! grep -q 'skipped' test-metal-mm-tol.out || { cat test-metal-mm-tol.out; exit 1; }; \
-	  echo "$$f identity: $$(tail -1 test-metal-mm-tol.out)"; \
 	done
 else
 	@echo "test-metal-mm-tol: skipped (not a Metal build)"
@@ -5112,6 +5124,9 @@ test-gates-core-run:
 	$(PYTHON) -c "import json; print('\n'.join(json.dumps({'pos': p, 'layer': l, 'experts': [3, 0, 5]}) for p in range(14) for l in range(4)))" > test-qwen35moe-replay.jsonl
 	RUNNER_MOE_REPLAY=test-qwen35moe-replay.jsonl ./$(TEST_LORA_GRAD) test-ornith-moe-train.gguf test-lora-ornith-moe.full.gguf strict,kvf32,slots
 	RUNNER_MOE_REPLAY=test-qwen35moe-replay.jsonl ./$(TEST_LORA_GRAD) test-ornith-moe-wide-train.gguf test-lora-ornith-moe-wide.full.gguf strict,kvf32,slots
+	@# Ministral 3's shape: the query wider than the model (16 heads of 64 over 768) on 4 KV heads, the YaRN rope and
+	@# the attention temperature scaling Q from position 8 on
+	./$(TEST_LORA_GRAD) test-ministral3-train.gguf test-lora-ministral3.full.gguf strict,kvf32,slots
 	@# the MiMo-V2.6-Distill / Qwen3.5-9B shape: a partial RoPE (16 of 64 dims, MRoPE sections [3, 3, 2, 0]) on the
 	@# full-attention block beside the DeltaNet blocks' attn_qkv, attn_gate, ssm_beta, ssm_alpha and ssm_out adapters
 	./$(TEST_LORA_GRAD) test-ornith-mimo-train.gguf test-lora-ornith-mimo.full.gguf strict,kvf32,slots
