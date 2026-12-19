@@ -38,6 +38,10 @@ int         model_nemochonk_moe_hot_total(const model_t *m);
 bool        model_nemochonk_last_ok(const model_t *m);
 bool        model_nemochonk_device_failed(const model_t *m);
 const char *model_nemochonk_route_detail(const model_t *m);
+// the device memory the load's layout asked for (0 on the CPU route) and the runtime's explicit host allocations:
+// what fit charges for the same choices (nemochonk_layout_compute)
+uint64_t     model_nemochonk_device_bytes(const model_t *m);
+uint64_t     model_nemochonk_host_bytes(const model_t *m);
 void        model_nemochonk_each_host_range(const model_t *m,
                                             void (*fn)(const void *addr, size_t len, void *ctx),
                                             void *ctx);

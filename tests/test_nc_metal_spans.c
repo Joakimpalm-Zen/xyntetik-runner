@@ -1,6 +1,6 @@
 // NemoChonk's Metal device interface refuses a launch whose arguments do not hold what the kernel reads and writes
 // (metal.m nc_launch_contract and gpu_nc_launch's span resolution). Each case is a real kernel through gpu.h's
-// public calls, under the test-only admission (RUNNER_TEST_NC_METAL=1): a launch that fits runs and its output is the
+// public calls: a launch that fits runs and its output is the
 // product a host loop computes (the anchor); then the same launch with a slice truncated by one row, a handle a few
 // bytes from its buffer's end, a size past any buffer, a ring stride whose extent wraps 64 bits (it would wrap to a
 // small, accepted size unchecked), a ring one slot short of a verify chunk, a ring slot outside 0..4, a negative size,
@@ -54,7 +54,6 @@ int main(void) {
     printf("nc metal spans: skipped (not a Metal build)\n");
     return 0;
 #else
-    if (plat_setenv("RUNNER_TEST_NC_METAL", "1")) return 1;
     gpu_nc *g = gpu_nc_open();
     if (!g) {
         printf("nc metal spans: skipped (no NemoChonk Metal device route on this build or machine)\n");
@@ -200,7 +199,7 @@ int main(void) {
         CHECK(!gpu_nc_launch(g, GPU_NC_K_EMBED, 1, 2, 1, 256, 1, 1, 0, 0, a), "a negative token id was taken");
         gpu_nc_free_ptr(g, tok); gpu_nc_free_ptr(g, emb); gpu_nc_free_ptr(g, H);
     }
-    const bool experts = gpu_nc_has_kernel(g, GPU_NC_K_MXFP4_W1), mtp_k = gpu_nc_has_kernel(g, GPU_NC_K_MTP_PREP);
+    const bool experts = true, mtp_k = true;   // the device set is whole (gpu_nc_open requires it)
     if (experts) {
         int lat = 32, nff = 32, nt = 1;
         uint64_t w1 = 0, zq = 0, tasks = 0, h = 0;

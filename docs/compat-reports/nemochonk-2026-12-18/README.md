@@ -114,7 +114,7 @@ From the repository root with `MODEL` set to the published GGUF, run
 ```sh
 make STRICT=1 test-nemochonk-m3-bin
 ./test-nemochonk-m3-bin --check-95b-logits cpu "$MODEL"
-RUNNER_TEST_NC_METAL=1 ./test-nemochonk-m3-bin --check-95b-logits metal "$MODEL"
+./test-nemochonk-m3-bin --check-95b-logits metal "$MODEL"
 ```
 
 With 60 of 512 experts per layer on Metal, 1,680 were on the device

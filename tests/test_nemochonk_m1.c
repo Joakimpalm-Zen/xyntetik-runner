@@ -490,8 +490,22 @@ int main(void) {
     full_s.trunk_routed_bytes  = 28ULL * 512ULL * full_s.single_expert_bytes;
     full_s.exps_hot_bytes      = 28ULL * 60ULL * full_s.single_expert_bytes;
     full_s.exps_warm_bytes     = 28ULL * 452ULL * full_s.single_expert_bytes;
+    // the layout the plan charges walks every block: the 28 trunk MoE layers at 60 hot, the MTP block's 512, and the
+    // dense arenas as the packer lays them out (the core's tensors rounded to 256 bytes, plus each block's router
+    // permutation: a little over the raw sums)
+    for (int fb = 0; fb < 40; fb++) full_s.block_ffn[fb] = 0;
+    for (int fb = 12; fb < 40; fb++) { full_s.block_ffn[fb] = 'E'; full_s.eff_hot[fb] = 60; }
+    full_s.block_ffn[40] = 'E';
+    full_s.eff_hot[40] = 512;
+    full_s.n_ff_dense = 12288;
+    full_s.dense_arena_bytes = full_s.dense_shared_bytes + 28ULL * 1024ULL + (1ULL << 20);
+    full_s.mtp_arena_bytes = full_s.mtp_nonexp_bytes + 1024ULL + (64ULL << 10);
     nemochonk_fit_plan full_p;
     nemochonk_compute_fit_plan(&full_s, 262144, 512, 24, 1, true, true, &full_p);
+    printf("m1 full-scale plan: device %.2f GiB (dense %.2f, mtp %.2f, ctx %.2f, hot %.2f, scratch %.2f), host locked "
+           "%.2f GiB\n", full_p.vram_total / 1073741824.0, full_p.vram_dense_shared / 1073741824.0,
+           full_p.vram_mtp / 1073741824.0, full_p.vram_ctx_arena / 1073741824.0, full_p.vram_exps_hot / 1073741824.0,
+           full_p.vram_scratch_dma / 1073741824.0, full_p.ram_locked_total / 1073741824.0);
     assert(full_p.mqa_row_bytes == 660ULL);
     assert(full_p.vram_total < (15ULL << 30));       // Milestone 1 gate: < 15.0 GiB VRAM
     assert(full_p.ram_locked_total < (41ULL << 30)); // Milestone 1 gate: < 41.0 GiB locked DDR5

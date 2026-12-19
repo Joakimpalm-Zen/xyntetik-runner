@@ -1200,7 +1200,13 @@ gpu_nc *gpu_nc_open(void);
 void    gpu_nc_close(gpu_nc *g);
 bool    gpu_nc_activate(gpu_nc *g);
 #ifdef RUNNER_GPU_METAL
-bool    gpu_nc_has_kernel(gpu_nc *g, int kid);
+// the bytes of NemoChonk device memory live in this process, the Metal runtime's own buffers included (Metal tracks
+// them; -1 where not tracked), and the sizes of those runtime buffers, which fit charges with the arenas
+long long gpu_nc_live_bytes(void);
+#define GPU_NC_METAL_ZERO_BYTES 65536u   // the zeroed stand-in bound for a NULL nullable argument
+#define GPU_NC_METAL_ERR_BYTES  16u      // the error word kernels report out-of-range data in
+#else
+static inline long long gpu_nc_live_bytes(void) { return -1; }
 #endif
 bool    gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes);
 void    gpu_nc_free_ptr(gpu_nc *g, uint64_t dptr);

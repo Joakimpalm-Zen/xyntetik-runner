@@ -643,7 +643,7 @@ test-nemochonk-m5: $(TEST_NEMOCHONK_M5)
 
 # Require the Metal device route, its expert placement and zero live buffers on teardown.
 # Compare the CPU and Metal trunk, ring restores and all three draft depths under dense
-# and sparse attention. The test switch stays until fit and load agree.
+# and sparse attention.
 TEST_NC_METAL_SPANS = $(TEST_BATCH:test-batch%=test-nc-metal-spans-bin%)
 TEST_NC_METAL_SPANS_SRC = tests/test_nc_metal_spans.c $(filter-out tests/test_nemochonk_m3.c,$(TEST_NEMOCHONK_M3_SRC))
 $(TEST_NC_METAL_SPANS): $(TEST_NC_METAL_SPANS_SRC) tests/test_stdout.h $(HDR)
@@ -656,7 +656,7 @@ ifeq ($(BUILD_OS),Darwin)
 	./$(TEST_NC_METAL_SPANS) > test-nemochonk-metal.out 2>&1 || { cat test-nemochonk-metal.out; exit 1; }
 	grep -q "nc metal spans: every launch that does not fit" test-nemochonk-metal.out || \
 	  { cat test-nemochonk-metal.out; echo "test-nemochonk-metal: the launch-contract checks did not run"; exit 1; }
-	RUNNER_TEST_NC_METAL=1 ./$(TEST_NEMOCHONK_M3) > test-nemochonk-metal.out 2>&1 || { cat test-nemochonk-metal.out; exit 1; }
+	./$(TEST_NEMOCHONK_M3) > test-nemochonk-metal.out 2>&1 || { cat test-nemochonk-metal.out; exit 1; }
 	grep -q "ok: Metal device trunk (experts on the CPU) == CPU 0-ULP, solo and batched; hot experts on the device" \
 	  test-nemochonk-metal.out || \
 	  { cat test-nemochonk-metal.out; echo "test-nemochonk-metal: m3's device arms did not run"; exit 1; }
@@ -668,10 +668,10 @@ ifeq ($(BUILD_OS),Darwin)
 	  { cat test-nemochonk-metal.out; echo "test-nemochonk-metal: missing MXFP4 expert comparison"; exit 1; }
 	grep -q "Metal == C-ref 0-ULP" test-nemochonk-metal.out || \
 	  { cat test-nemochonk-metal.out; echo "test-nemochonk-metal: missing GDP comparison"; exit 1; }
-	RUNNER_TEST_NC_METAL=1 ./$(TEST_NEMOCHONK_M4) > test-nemochonk-metal.out 2>&1 || { cat test-nemochonk-metal.out; exit 1; }
+	./$(TEST_NEMOCHONK_M4) > test-nemochonk-metal.out 2>&1 || { cat test-nemochonk-metal.out; exit 1; }
 	grep -q "262,144-key CPU == Metal 0-ULP" test-nemochonk-metal.out || \
 	  { cat test-nemochonk-metal.out; echo "test-nemochonk-metal: missing radix selection comparison"; exit 1; }
-	RUNNER_TEST_NC_METAL=1 ./$(TEST_NEMOCHONK_M5) > test-nemochonk-metal.out 2>&1 || { cat test-nemochonk-metal.out; exit 1; }
+	./$(TEST_NEMOCHONK_M5) > test-nemochonk-metal.out 2>&1 || { cat test-nemochonk-metal.out; exit 1; }
 	grep -q "ok: Metal device trunk with DSA sparse attention" test-nemochonk-metal.out && \
 	  grep -q "ok: Metal device Depth-3 MTP drafts .* == CPU 0-ULP at every depth" test-nemochonk-metal.out && \
 	  grep -q "ok: 5-slot GDP ring on the Metal device path" test-nemochonk-metal.out || \

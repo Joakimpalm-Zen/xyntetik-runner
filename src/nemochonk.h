@@ -78,6 +78,10 @@ typedef struct {
     uint64_t single_expert_bytes;  // w1 + w2 bytes of one routed expert pair
     uint64_t exps_hot_bytes;       // trunk exps_hot bytes placed in VRAM
     uint64_t exps_warm_bytes;      // trunk exps_warm bytes mlock'd in DDR5
+    // the device's dense arena exactly as the load packs it: each trunk non-routed tensor from a 256-byte boundary,
+    // and each MoE block's uint16 router permutation; the MTP block's own (packed after them when it is bound)
+    uint64_t dense_arena_bytes;
+    uint64_t mtp_arena_bytes;
 } nemochonk_shape;
 
 // True when `path` names a NemoChonk safetensors checkpoint directory or shard
@@ -102,6 +106,46 @@ int  nemochonk_validate_gguf_header(gguf_file *g, nemochonk_shape *s,
                                     int hot_override, bool charge_mtp,
                                     char *why, size_t why_cap);
 
+// The memory a load takes, as one function of the shape and the load's own choices, shared by the load
+// (model_nemochonk_runtime sizes and places its device arenas and scratch from it) and by fit (which charges it): the
+// five device arenas, each scratch buffer's offset in its arena, the device runtime's own buffers, and the host
+// allocations the runtime makes for the route it took.
+enum {
+    NC_SCR_TOKS, NC_SCR_H, NC_SCR_X, NC_SCR_SHORT, NC_SCR_DELTA, NC_SCR_DELTA2, NC_SCR_Q, NC_SCR_K, NC_SCR_V,
+    NC_SCR_GATE, NC_SCR_ALPHA, NC_SCR_BETA, NC_SCR_CONV_OUT, NC_SCR_QN, NC_SCR_KN, NC_SCR_VN, NC_SCR_DEC, NC_SCR_BET,
+    NC_SCR_FF_MID, NC_SCR_MOE_LOGITS, NC_SCR_MOE_Z, NC_SCR_MOE_SLOTS, NC_SCR_MOE_WEIGHTS, NC_SCR_MOE_ZQ,
+    NC_SCR_HOT_TASKS, NC_SCR_HOT_H, NC_SCR_HOT_HQ, NC_SCR_EXP_OUT, NC_SCR_IDX_K_RAW, NC_SCR_IDX_K_LN,
+    NC_SCR_IDX_U_LN, NC_SCR_IDX_Q_RAW, NC_SCR_IDX_W_RAW, NC_SCR_IDX_Q_E4M3, NC_SCR_IDX_W_SC, NC_SCR_DSA_SCORES,
+    NC_SCR_SEL_KEYS, NC_SCR_LOGITS, NC_SCR_PCIE_W1, NC_SCR_PCIE_W2, NC_SCR_PCIE_TASKS, NC_SCR_TARGET_H,
+    NC_SCR_MTP_PEND_H, NC_SCR_MTP_CHAIN_H, NC_SCR_MTP_CAT, NC_SCR_MTP_HROWS, NC_SCR_COUNT
+};
+// the host-side records the layout sizes (the engine checks them against its types at compile time)
+#define NC_LAYOUT_Q8_BLOCK_BYTES  40u   // nc_q8_block
+#define NC_LAYOUT_HOT_TASK_BYTES  16u   // nc_hot_task
+#define NC_LAYOUT_WARM_PICK_BYTES 12u   // nc_warm_pick
+#define NC_LAYOUT_PCIE_SLOTS      8u    // NC_PCIE_STAGE_SLOTS
+
+typedef struct {
+    int      n_ctx, n_batch, max_chunk, max_picks;
+    bool     on_device, mtp_bound, pcie;
+    uint64_t w1_slice, w2_slice;               // one routed expert's W1 / W2 slice, MXFP4
+    // device arenas (bytes each allocation asks for)
+    uint64_t dense;                            // shape's dense arena (+ the MTP block's when bound)
+    uint64_t hot;                              // hot expert slices per MoE layer (+ the MTP block's experts)
+    uint64_t gdp_s_layer, gdp_conv_layer, gdp_slot, gdp;
+    uint64_t mqa_k_layer, mqa_v_layer, mqa_scales_layer, idx_k_layer, idx_scale_layer, mtp_kv, mqa;
+    uint64_t scr[NC_SCR_COUNT];                // each scratch buffer's offset (UINT64_MAX: not allocated)
+    uint64_t scratch;
+    uint64_t runtime;                          // the device runtime's own buffers (Metal: zero stand-in, error word)
+    uint64_t device_total;
+    uint64_t host_runtime;                     // the runtime's explicit host allocations for the route it took
+} nemochonk_layout;
+
+// n_ctx and n_batch as the load clamps them (the batch to the context, the chunk to 512); on_device: the device route
+// was taken; mtp_bound: --mtp / --draft mtp without --no-mtp on a file with the predictor block; pcie: --pcie-frac > 0
+void nemochonk_layout_compute(const nemochonk_shape *s, int n_ctx, int n_batch, bool on_device, bool mtp_bound,
+                              bool pcie, nemochonk_layout *L);
+
 // `runner fit` / `runner --info fit` deterministic memory plan and validator
 // for `general.architecture == "nemochonk"`.
 typedef struct {
@@ -121,12 +165,19 @@ typedef struct {
     uint64_t ram_exps_warm;
     uint64_t ram_worker_scratch;
     uint64_t ram_locked_total;
+    uint64_t host_runtime;       // the runtime's explicit host allocations (nemochonk_layout_compute)
+    uint64_t device_runtime;     // the device runtime's own buffers (Metal: zero stand-in, error word)
+    bool     unified;            // device memory is system memory (Metal): it counts against the host's RAM too
 } nemochonk_fit_plan;
 
 void nemochonk_compute_fit_plan(const nemochonk_shape *s, int n_ctx,
                                 int n_batch, int n_threads, int slots,
                                 bool mtp_on, bool use_gpu,
                                 nemochonk_fit_plan *p);
+
+// as nemochonk_compute_fit_plan, with --pcie-frac's staging (pcie) and unified memory (no discrete headroom)
+void nemochonk_compute_fit_plan_ex(const nemochonk_shape *s, int n_ctx, int n_batch, int n_threads, int slots,
+                                   bool mtp_on, bool use_gpu, bool pcie, bool unified, nemochonk_fit_plan *p);
 
 int  model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
                                const model_params *mp, int n_seq, struct fj *w);

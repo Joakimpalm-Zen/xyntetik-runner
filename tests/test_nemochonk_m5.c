@@ -545,7 +545,7 @@ static void run_engine_mtp_arm(const char *gguf_path, bool use_mtp, bool gpu_off
 }
 
 #ifdef RUNNER_GPU_METAL
-// The Metal device path under its test-only admission (RUNNER_TEST_NC_METAL=1): this fixture's indexer keeps 8 keys,
+// The Metal device path: this fixture's indexer keeps 8 keys,
 // so 27 tokens cross from dense to sparse attention (the DSA scoring, the radix top-K and the gathered FP8 attention
 // all run). The trunk on the device and the routed experts on the CPU (--hot-experts 0, no MTP), solo decode and
 // batched prefill, each against a --gpu off load: 0 ULP, and the device must have taken the load.
@@ -583,8 +583,6 @@ static void nc_logits_arm(const char *gguf_path, bool gpu_off, bool solo, const 
 }
 
 static void nc_metal_dsa_check(const char *gguf_path) {
-    const char *sw = getenv("RUNNER_TEST_NC_METAL");
-    if (!sw || strcmp(sw, "1") != 0) return;
     enum { N = 27, V = 128 };
     int32_t toks[N];
     for (int i = 0; i < N; i++) toks[i] = (int32_t)((i * 37 + 11) % V);
@@ -659,8 +657,6 @@ static void nc_mtp_drafts(const char *gguf_path, bool gpu_off, int hot, const in
 }
 
 static void nc_metal_mtp_check(const char *gguf_path) {
-    const char *sw = getenv("RUNNER_TEST_NC_METAL");
-    if (!sw || strcmp(sw, "1") != 0) return;
     enum { V = 128 };
     int32_t prompt[24];
     for (int i = 0; i < 24; i++) prompt[i] = (int32_t)(i == 0 ? 1 : (i * 29 + 5) % V);
@@ -697,21 +693,21 @@ static void test_synthetic_m5_unit_suite(void) {
     char gguf_path[512];
     build_synth_nemochonk_gguf(dir, gguf_path, sizeof gguf_path);
 #ifdef RUNNER_GPU_METAL
-    nc_metal_dsa_check(gguf_path);
-    nc_metal_mtp_check(gguf_path);
-#endif
-
-    run_gdp_5slot_ring_check(gguf_path, false);
-    run_gdp_5slot_ring_check(gguf_path, true);
-#ifdef RUNNER_GPU_METAL
-    {   // the 5-slot ring's verify writes, snapshot, restore and row restore on the Metal device path (test-only)
-        const char *sw = getenv("RUNNER_TEST_NC_METAL");
-        if (sw && !strcmp(sw, "1")) {
-            run_gdp_5slot_ring_check_hot(gguf_path, false, 0, true);
-            printf("ok: 5-slot GDP ring on the Metal device path (verify writes, snapshot, restore, row restore)\n");
-        }
+    // A headless build can still run the CPU checks. The dedicated Metal
+    // target requires all three device results below.
+    gpu_nc *probe = gpu_nc_open();
+    if (probe) {
+        gpu_nc_close(probe);
+        nc_metal_dsa_check(gguf_path);
+        nc_metal_mtp_check(gguf_path);
+        run_gdp_5slot_ring_check_hot(gguf_path, false, 0, true);
+        printf("ok: 5-slot GDP ring on the Metal device path (verify writes, snapshot, restore, row restore)\n");
+    } else {
+        printf("skipped: no Metal device for the NemoChonk device checks\n");
     }
 #endif
+    run_gdp_5slot_ring_check(gguf_path, false);
+    run_gdp_5slot_ring_check(gguf_path, true);
     printf("ok: 5-slot GDP recurrent ring O(1) commit/rollback 0-ULP parity (auto and CPU)\n");
 
     // 11-token prompt + 16 generated tokens crosses idx_topk = 8 dense -> sparse in trunk & MTP

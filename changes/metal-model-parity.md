@@ -50,3 +50,8 @@
   LoRA training on CPU and Metal. The router and experts stay frozen.
   For NemoChonk, `--info adapter` now distinguishes runtime adapter
   support from offline merging with `--merge-lora`.
+  NemoChonk Nano now runs on Metal by default on a Mac. The GPU runs
+  the backbone, the selected experts and the optional three-token
+  drafter. Use `--hot-experts 512` for all experts or `--gpu off` for CPU.
+  The fit report includes the GPU buffers in the unified memory budget
+  and shows the separate CPU-only estimate.

@@ -1734,6 +1734,8 @@ static _Atomic long g_nc_live;               // NemoChonk device buffers alive
 static _Atomic bool g_nc_tracked;            // a handle has opened: gpu_live_buffers counts them
 // -1 (nothing tracked) until a NemoChonk device handle opens; from then, the NemoChonk device buffers alive
 long gpu_live_buffers(void) { return g_nc_tracked ? (long)g_nc_live : -1; }
+static _Atomic long long g_nc_live_bytes;
+long long gpu_nc_live_bytes(void) { return g_nc_tracked ? (long long)g_nc_live_bytes : -1; }
 const char *gpu_module_failure(void) { return NULL; }
 static bool metal_attn_gqa_on(void) {
     static _Atomic int v = -1;
@@ -8530,9 +8532,8 @@ bool gpu_ink2_attn(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, const int *pos,
 
 // NemoChonk's device interface (gpu.h gpu_nc_*) on the Apple GPU: kernels_nc.metal's kernels, each its CUDA twin's
 // arithmetic to the bit, behind the same driver-style calls cuda.c serves, so nemochonk_model.c runs one engine on
-// either device. Admission is test-only while the device path is partial (RUNNER_TEST_NC_METAL=1; removed when the
-// whole path runs on the device and real Metal admission takes it): without the switch gpu_nc_open returns NULL and
-// the engine stays on the CPU, as before. Memory: every gpu_nc_alloc is one shared buffer, retained until
+// either device. gpu_nc_open requires every kernel the engine launches (as CUDA's requires its functions), so a load
+// either takes the whole device path or none of it, and says which. Memory: every gpu_nc_alloc is one shared buffer, retained until
 // gpu_nc_free_ptr, named by a handle in a private address range; a kernel argument or a copy resolves its handle to
 // the buffer that holds it with the offset and length checked, and is bound as that buffer at that offset, so no raw
 // device address is ever formed. Launches queue in one serial compute encoder; any copy, memset, free or sync first
@@ -8545,6 +8546,7 @@ struct gpu_nc {
     id<MTLComputePipelineState> ps[GPU_NC_K_COUNT];
     id<MTLBuffer> zero;                      // bound for a NULL nullable pointer argument
     id<MTLBuffer> err;                       // a kernel's report of data outside its range (read at each drain)
+    bool runtime_counted;                    // zero and err are in g_nc_live_bytes
     nc_mbuf *bufs;
     int n_bufs, cap_bufs;
     id<MTLCommandBuffer> cb;
@@ -9068,10 +9070,11 @@ static bool nc_flush(gpu_nc *g) {
 gpu_nc *gpu_nc_open(void) {
     @autoreleasepool {
     if (metal_init_injected("device")) return NULL;
-    const char *sw = getenv("RUNNER_TEST_NC_METAL");
-    if (!sw || strcmp(sw, "1") != 0) return NULL;
     id<MTLDevice> dev = metal_device_create();
-    if (!dev) return NULL;
+    if (!dev) {
+        fprintf(stderr, "gpu: no Metal device for NemoChonk\n");
+        return NULL;
+    }
     char why[512] = "";
     id<MTLLibrary> lib = nc_library(dev, why, sizeof why);
     if (!lib) {
@@ -9088,19 +9091,26 @@ gpu_nc *gpu_nc_open(void) {
     g->dev = dev;
     g->lib = lib;
     g->q = [dev newCommandQueue];
-    g->zero = [dev newBufferWithLength:65536 options:MTLResourceStorageModeShared];
+    g->zero = [dev newBufferWithLength:GPU_NC_METAL_ZERO_BYTES options:MTLResourceStorageModeShared];
     if (g->zero) {
-        memset(g->zero.contents, 0, 65536);
+        memset(g->zero.contents, 0, GPU_NC_METAL_ZERO_BYTES);
         g_nc_live++;
     }
-    g->err = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    g->err = [dev newBufferWithLength:GPU_NC_METAL_ERR_BYTES options:MTLResourceStorageModeShared];
     if (g->err) {
-        memset(g->err.contents, 0, 16);
+        memset(g->err.contents, 0, GPU_NC_METAL_ERR_BYTES);
         g_nc_live++;
     }
     bool ok = g->q && g->zero && g->err;
+    // the whole set the engine launches is required (as CUDA's open requires its functions): MQA_STORE and MQA_DENSE,
+    // the dense-attention variants, are never launched by the engine and have no Metal kernel
     for (int k = 0; ok && k < GPU_NC_K_COUNT; k++) {
-        if (!NC_MTL_K[k].name) continue;
+        if (!NC_MTL_K[k].name && (k == GPU_NC_K_MQA_STORE || k == GPU_NC_K_MQA_DENSE)) continue;
+        if (!NC_MTL_K[k].name) {
+            fprintf(stderr, "gpu: NemoChonk kernel %d has no Metal kernel\n", k);
+            ok = false;
+            break;
+        }
         NSError *err = nil;
         id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:NC_MTL_K[k].name]];
         g->ps[k] = fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
@@ -9112,6 +9122,8 @@ gpu_nc *gpu_nc_open(void) {
     }
     if (!ok) { gpu_nc_close(g); return NULL; }
     g_nc_tracked = true;
+    g_nc_live_bytes += (long long)(GPU_NC_METAL_ZERO_BYTES + GPU_NC_METAL_ERR_BYTES);
+    g->runtime_counted = true;
     return g;
     }
 }
@@ -9121,7 +9133,12 @@ void gpu_nc_close(gpu_nc *g) {
     if (!g) return;
     pthread_mutex_lock(&g->mu);
     nc_flush(g);
-    for (int i = 0; i < g->n_bufs; i++) { [g->bufs[i].buf release]; g_nc_live--; }
+    for (int i = 0; i < g->n_bufs; i++) {
+        [g->bufs[i].buf release];
+        g_nc_live--;
+        g_nc_live_bytes -= (long long)g->bufs[i].len;
+    }
+    if (g->runtime_counted) g_nc_live_bytes -= (long long)(GPU_NC_METAL_ZERO_BYTES + GPU_NC_METAL_ERR_BYTES);
     free(g->bufs);
     free(g->dirty);
     for (int k = 0; k < GPU_NC_K_COUNT; k++) [g->ps[k] release];
@@ -9143,8 +9160,6 @@ bool gpu_nc_activate(gpu_nc *g) {
     pthread_mutex_unlock(&g->mu);
     return ok;
 }
-
-bool gpu_nc_has_kernel(gpu_nc *g, int kid) { return g && kid >= 0 && kid < GPU_NC_K_COUNT && g->ps[kid] != nil; }
 
 bool gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes) {
     @autoreleasepool {
@@ -9169,10 +9184,12 @@ bool gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes) {
     if (b && nc_reserve_handle(nbytes, &base)) {
         g->bufs[g->n_bufs++] = (nc_mbuf){ base, nbytes, b };
         g_nc_live++;
+        g_nc_live_bytes += (long long)nbytes;
         *dptr = base;
         ok = true;
     } else {
         [b release];
+        fprintf(stderr, "gpu: a NemoChonk device buffer of %zu bytes could not be allocated\n", nbytes);
     }
     pthread_mutex_unlock(&g->mu);
     return ok;
@@ -9187,6 +9204,7 @@ void gpu_nc_free_ptr(gpu_nc *g, uint64_t dptr) {
     for (int i = 0; i < g->n_bufs; i++) {
         if (g->bufs[i].base != dptr) continue;
         [g->bufs[i].buf release];
+        g_nc_live_bytes -= (long long)g->bufs[i].len;
         g->bufs[i] = g->bufs[--g->n_bufs];
         g_nc_live--;
         break;

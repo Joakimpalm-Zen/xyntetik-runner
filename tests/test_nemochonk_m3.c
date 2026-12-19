@@ -9,9 +9,12 @@
 #include "compat.h"
 #include "envelope.h"
 #include "tokenizer.h"
+#include "fitjson.h"
 #include "fp16.h"
 #include "gpu.h"
+#include "json.h"
 #include "model.h"
+#include "nemochonk.h"
 #include "pmath.h"
 #include "quants.h"
 
@@ -551,10 +554,10 @@ static void test_metal_expert_scales(gpu_nc *g) {
 }
 
 static void test_metal_buffer_lifetime(void) {
-    const char *sw = getenv("RUNNER_TEST_NC_METAL");
-    if (!sw || strcmp(sw, "1")) return;
-    gpu_nc *a = gpu_nc_open(), *b = gpu_nc_open();
-    assert(a && b);
+    gpu_nc *a = gpu_nc_open();
+    if (!a) return;
+    gpu_nc *b = gpu_nc_open();
+    assert(b);
     test_metal_norm_order(a);
     test_metal_router(a);
     test_metal_expert_scales(a);
@@ -588,6 +591,91 @@ static void test_metal_buffer_lifetime(void) {
     puts("ok: Metal buffer ownership, slice bounds and teardown");
 }
 #endif
+
+// Fit charges what the load takes (both from nemochonk_layout_compute). For each choice (the file's split, --draft
+// mtp, --pcie-frac, all-hot, the trunk alone, --gpu off with the drafter), --info fit's JSON (model_nemochonk_fit_print)
+// must plan the route the load took; its host runtime charge must equal the runtime's counted host allocations; on
+// the device its device total (less a discrete device's driver headroom) must equal the load's layout, and on Metal
+// the device bytes actually allocated across the load (gpu_nc_live_bytes) must equal it too: a buffer the load made
+// that fit does not charge, or a charge with no buffer, fails here.
+static void test_fit_charges_match_load(const char *path) {
+    static const struct { int hot; bool mtp; float pcie; bool off; const char *what; } cfg[] = {
+        { -1, false, 0.0f, false, "the file's split" },  { -1, true, 0.0f, false, "--draft mtp" },
+        { -1, false, 0.5f, false, "--pcie-frac 0.5" },   { 16, false, 0.0f, false, "all-hot" },
+        { 0, false, 0.0f, false, "the trunk alone" },    { -1, true, 0.0f, true, "--gpu off --draft mtp" },
+        { -1, false, 0.0f, true, "--gpu off" },
+    };
+    uint64_t host_only[2] = {0, 0};
+    for (size_t i = 0; i < sizeof cfg / sizeof *cfg; i++) {
+        model_params mp;
+        memset(&mp, 0, sizeof mp);
+        mp.n_ctx = 64;
+        mp.n_batch = 16;
+        mp.n_threads = 4;
+        mp.gpu_mode = cfg[i].off ? GPU_OFF : GPU_AUTO;
+        mp.mtp = cfg[i].mtp;
+        mp.pcie_frac = cfg[i].pcie;
+        if (cfg[i].hot >= 0) {
+            mp.hot_experts = cfg[i].hot;
+            mp.hot_experts_given = true;
+        }
+        gguf_file g;
+        assert(gguf_open(&g, path));
+        fj w;
+        fj_begin(&w, path);
+        (void)model_nemochonk_fit_print(&g, path, 64, &mp, 1, &w);
+        fj_finish(&w);
+        assert(w.b.s && !w.b.failed);
+        jv *j = json_parse(w.b.s, w.b.n);
+        assert(j);
+        jv *det = jv_get(jv_get(j, "detail"), "nemochonk");
+        assert(det);
+        const bool plan_dev = !strcmp(jv_str(jv_get(jv_get(j, "verdict"), "plan"), ""), "device");
+        const bool unified = !strcmp(jv_str(jv_get(det, "memory"), ""), "unified");
+        jv *plans = jv_get(j, "plans");
+        const uint64_t host = (uint64_t)jv_num(jv_get(jv_get(plans, "host"), "required_host_bytes"), -1);
+        assert(host > 0 && host != UINT64_MAX);
+        // The CPU-only alternative has no expert split. It must cost the
+        // same as --gpu off even when the selected route uses every expert on Metal.
+        if (cfg[i].off) assert(host == (uint64_t)jv_num(jv_get(det, "ram_locked_total_bytes"), -1));
+        uint64_t *same = &host_only[cfg[i].mtp ? 1 : 0];
+        if (*same) assert(host == *same);
+        *same = host;
+        if (plan_dev && unified) {
+            jv *device = jv_get(plans, "device");
+            jv *where = jv_get(device, "placement");
+            assert(!strcmp(jv_str(jv_get(where, "backend"), ""), "metal"));
+            assert(jv_num(jv_get(device, "required_host_bytes"), -1) ==
+                   jv_num(jv_get(det, "ram_locked_total_bytes"), -1) + jv_num(jv_get(where, "device_bytes"), -1));
+        }
+        const uint64_t fit_dev = (uint64_t)jv_num(jv_get(det, "vram_total_bytes"), -1);
+        const uint64_t fit_host = (uint64_t)jv_num(jv_get(det, "host_runtime_bytes"), -1);
+        jv_free(j);
+        free(w.b.s);
+        gguf_close(&g);
+
+        const long long live0 = gpu_nc_live_bytes();
+        model_t m;
+        memset(&m, 0, sizeof m);
+        assert(model_load(&m, path, &mp));
+        const long long live1 = gpu_nc_live_bytes();
+        const bool dev = model_nemochonk_cuda(&m);
+        const uint64_t load_dev = model_nemochonk_device_bytes(&m), load_host = model_nemochonk_host_bytes(&m);
+        if (dev != plan_dev || load_host != fit_host ||
+            (dev && load_dev + (unified ? 0ULL : (224ULL << 20)) != fit_dev) ||
+            (dev && live0 >= 0 && live1 >= 0 && (uint64_t)(live1 - live0) != load_dev)) {
+            fprintf(stderr, "FAIL: fit vs load (%s): plan %s / route %s; host %" PRIu64 " / %" PRIu64 "; device %" PRIu64
+                            " / %" PRIu64 " (allocated %lld)\n", cfg[i].what, plan_dev ? "device" : "host",
+                    dev ? "device" : "host", fit_host, load_host, fit_dev, load_dev, live1 - live0);
+            assert(0);
+        }
+        model_free(&m);
+        assert(gpu_nc_live_bytes() == live0);
+    }
+    printf("ok: --info fit charges what each load takes (the file's split, --draft mtp, --pcie-frac, all-hot, the "
+           "trunk alone, --gpu off): route, host runtime, device total%s\n",
+           gpu_nc_live_bytes() >= 0 ? " and the device bytes allocated" : "");
+}
 
 // Synthetic GDP, MQA, dense FFN, shortcut MoE and MTP blocks shared with the adapter CLI tests.
 enum { M3_VOCAB = 128, M3_EXPERTS = 16 };
@@ -771,6 +859,14 @@ static void test_end_to_end_hot_warm_invariance(void) {
     assert(lg_base && lg_arm);
 
     // Reference arm: default hot=6, W=1 solo decode steps
+    test_fit_charges_match_load(out_path);
+#ifdef RUNNER_GPU_METAL
+    if (bufs_before == 0) {
+        assert(!plat_setenv("RUNNER_METAL_INIT_INJECT_FAILURE", "device"));
+        test_fit_charges_match_load(out_path);
+        assert(!plat_setenv("RUNNER_METAL_INIT_INJECT_FAILURE", "0"));
+    }
+#endif
     run_model_arm(out_path, 6, false, true, toks, n_toks, lg_base, V);
     for (size_t i = 0; i < total_f; i++) assert(isfinite(lg_base[i]));
 
@@ -799,35 +895,30 @@ static void test_end_to_end_hot_warm_invariance(void) {
     assert(memcmp(lg_base, lg_arm, sizeof(float) * total_f) == 0);
 
 #ifdef RUNNER_GPU_METAL
-    // The Metal device path under its test-only admission (RUNNER_TEST_NC_METAL=1): the trunk on the device and the
+    // The Metal device path: the trunk on the device and the
     // routed experts on the CPU (--hot-experts 0), solo decode and batched prefill; then 3, 6 and 16 of the 16 experts
     // hot on the device (MXFP4), the rest on the CPU.
     // Each must have run on the device and give the CPU's logits, 0 ULP.
-    {
-        const char *sw = getenv("RUNNER_TEST_NC_METAL");
-        if (sw && !strcmp(sw, "1")) {
-            static const int dev_hot[] = { 0, 0, 3, 6, 16 };   // the trunk alone, then experts on the device too
-            for (int a = 0; a < 5; a++) {
-                const int solo = a == 1 || a == 3;
-                const bool dev = run_model_arm(out_path, dev_hot[a], false, solo != 0, toks, n_toks, lg_arm, V);
-                assert(dev);
-                if (memcmp(lg_base, lg_arm, sizeof(float) * total_f) != 0) {
-                    size_t nd = 0;
-                    for (size_t i = 0; i < total_f; i++)
-                        if (memcmp(&lg_base[i], &lg_arm[i], 4) != 0 && nd++ < 5)
-                            fprintf(stderr, "FAIL: metal %s idx %zu (token %zu): cpu=%a metal=%a\n",
-                                    solo ? "solo" : "batched", i, i / (size_t)V, lg_base[i], lg_arm[i]);
-                    fprintf(stderr, "FAIL: metal hot=%d %s: %zu of %zu logits differ from the CPU\n", dev_hot[a],
-                            solo ? "solo" : "batched", nd, total_f);
-                    assert(0);
-                }
-            }
-            printf("ok: Metal device trunk (experts on the CPU) == CPU 0-ULP, solo and batched; hot experts on the "
-                   "device (MXFP4) at 3, 6 and 16 of 16 == CPU 0-ULP\n");
-        }
-    }
-
     if (bufs_before == 0) {
+        static const int dev_hot[] = { 0, 0, 3, 6, 16 };   // the trunk alone, then experts on the device too
+        for (int a = 0; a < 5; a++) {
+            const int solo = a == 1 || a == 3;
+            const bool dev = run_model_arm(out_path, dev_hot[a], false, solo != 0, toks, n_toks, lg_arm, V);
+            assert(dev);
+            if (memcmp(lg_base, lg_arm, sizeof(float) * total_f) != 0) {
+                size_t nd = 0;
+                for (size_t i = 0; i < total_f; i++)
+                    if (memcmp(&lg_base[i], &lg_arm[i], 4) != 0 && nd++ < 5)
+                        fprintf(stderr, "FAIL: metal %s idx %zu (token %zu): cpu=%a metal=%a\n",
+                                solo ? "solo" : "batched", i, i / (size_t)V, lg_base[i], lg_arm[i]);
+                fprintf(stderr, "FAIL: metal hot=%d %s: %zu of %zu logits differ from the CPU\n", dev_hot[a],
+                        solo ? "solo" : "batched", nd, total_f);
+                assert(0);
+            }
+        }
+        printf("ok: Metal device trunk (experts on the CPU) == CPU 0-ULP, solo and batched; hot experts on the "
+               "device (MXFP4) at 3, 6 and 16 of 16 == CPU 0-ULP\n");
+
         // Device creation and an allocation after the first weight upload.
         const char *faults[] = { "device", "state" };
         for (size_t i = 0; i < sizeof faults / sizeof faults[0]; i++) {
