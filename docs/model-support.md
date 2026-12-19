@@ -331,7 +331,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 <tr><td colspan="5"><b>Gemma 4 31B, attention block 48 removed</b>, text path only</td></tr>
 <tr><td><a href="#gemma-4-31b-it-attn48-removed-q4_0"><code>gemma-4-31B-it-attn48-removed-q4_0.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td>no: removed sublayers (--remove-sublayer artifact)<br><a href="compat-reports/metal-training/gemma-4-31b-it-attn48-removed-q4_0.json">Metal refused</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td colspan="5"><b>Gemma 4 E2B</b>, text path only</td></tr>
-<tr><td><a href="#gemma-4-e2b-it-q4_k_m-q4_0-mix"><code>gemma-4-E2B-it-Q4_K_M-Q4_0-mix.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td></tr>
+<tr><td><a href="#gemma-4-e2b-it-q4_k_m-q4_0-mix"><code>gemma-4-E2B-it-Q4_K_M-Q4_0-mix.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/gemma-4-e2b-it-q4_k_m-q4_0-mix.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td colspan="5"><b>Nemotron 3.5 Bolt E4B</b>, text path only</td></tr>
 <tr><td><a href="#nemotron-3.5-bolt-e4b-q4_k_m"><code>Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.24.0<br>2026-12-10</td><td nowrap>✅ 1.24.0<br>2026-12-10</td><td nowrap>✅ 1.24.0<br>2026-12-10</td><td nowrap>✅ 1.24.0<br>2026-12-10</td></tr>
 </tbody>
@@ -1235,14 +1235,15 @@ Text path only: the smoke-test file from the quickstart; it fails the fidelity b
 - **Features claimed:** text. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** Family: gemma-4-E2B bf16 against Google's float32 reference, where Runner is the closer engine (1.5.0 golden pass); that pass's served row is a different file (q4_0 throughout), not this mix.
 - **Context tested:** 17600.
+- **Known limitations:** All 35 layers ran on Metal. In the device identity check, the mean absolute logit difference was 2.56e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 142/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 4.82e-06). Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 277 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal.
 - **Still missing:** nothing the audit named
 - **Evidence:** [docs/golden-pass-2026-10-22.md](golden-pass-2026-10-22.md), [MANUAL.md#published-artifacts](../MANUAL.md#published-artifacts), [docs/compat-reports/r3.6.3.1-cuda-attn-tc-wide-2026-11-03/e2b.md](compat-reports/r3.6.3.1-cuda-attn-tc-wide-2026-11-03/e2b.md).
-- **Validation run:** on macos-arm64-metal, metal backend; last run 1.22.0 on 2026-11-26.
+- **Validation run:** on macos-arm64-metal, metal backend; last run 1.26.0 on 2026-12-19.
 - **CPU:** ✅ v1.22.0 2026-11-26 on windows-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `4132fa520bc517ed`, [pin](../tests/compatibility/tier-smoke/gemma-4-e2b-it-q4_k_m-q4_0-mix.windows-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.22.0 2026-11-26 on windows-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `4132fa520bc517ed`, [pin](../tests/compatibility/tier-smoke/gemma-4-e2b-it-q4_k_m-q4_0-mix.windows-x86_64-cuda.cuda.txt)
-- **Metal:** ✅ v1.22.0 2026-11-26 on macos-arm64-metal at commit `a616bb8ecbea`, output sha256 `4132fa520bc517ed`, [pin](../tests/compatibility/tier-smoke/gemma-4-e2b-it-q4_k_m-q4_0-mix.macos-arm64-metal.metal.txt)
-- **LoRA training:** supported (runner 1.22.0, 2026-11-26).
-- **LoRA adapter serving:** supported (runner 1.22.0, 2026-11-26).
+- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `6bcc05e4fcf7`, output sha256 `4132fa520bc517ed`, [pin](../tests/compatibility/tier-smoke/gemma-4-e2b-it-q4_k_m-q4_0-mix.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-19).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
 
 #### Text path only: Nemotron 3.5 Bolt E4B
 
