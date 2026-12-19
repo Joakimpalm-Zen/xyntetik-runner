@@ -559,12 +559,12 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>NVIDIA Nemotron 3.5 Lightning</b>, 2 models: CPU ✅ · CUDA ✅ · Metal - · Train n/a</summary>
+<summary><b>NVIDIA Nemotron 3.5 Lightning</b>, 2 models: CPU ✅ · CUDA ✅ · Metal 🟨 1 of 2 · Train 🟨 1 of 2</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Nemotron 3.5 Lightning-30B-A3B (NVIDIA)</b></td></tr>
-<tr><td><a href="#nemotron-3.5-lightning-30b-a3b-q4_0"><code>NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf</code></a></td><td nowrap>✅ 1.12.0<br>2026-11-03</td><td nowrap>✅ 1.16.0<br>2026-11-11</td><td></td><td>no: recurrent architecture (Mamba-2)</td></tr>
+<tr><td><a href="#nemotron-3.5-lightning-30b-a3b-q4_0"><code>NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf</code></a></td><td nowrap>✅ 1.12.0<br>2026-11-03</td><td nowrap>✅ 1.16.0<br>2026-11-11</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/nemotron-3.5-lightning-30b-a3b-q4_0.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td colspan="5"><b>NVIDIA Nemotron 3 Nano 30B-A3B (NVIDIA)</b></td></tr>
 <tr><td><a href="#nemotron-3-nano-30b-a3b-q4_k_m"><code>NVIDIA-Nemotron-3-Nano-30B-A3B-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.13.0<br>2026-11-05</td><td nowrap>✅ 1.16.0<br>2026-11-11</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td>no: recurrent architecture (Mamba-2)</td></tr>
 </tbody>
@@ -2294,15 +2294,15 @@ Text and tools, the publisher's own Q4_0: against the publisher's BF16 checkpoin
 - **Features claimed:** text, tools. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** Against NVIDIA's BF16 checkpoint in float32 at use on the CPU (transformers 5.16.1's NemotronH, gold-logits.py --upcast-at-use, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, the Runner sides from solo CPU score files), at the model's declared time_step_limit (0, inf): Q4_0 0.0476 mean KLD / 89.33% top-1 / 97.62% margin-qualified; Q8_0 0.0146 / 92.33% / 99.05%; the BF16 GGUF 0.0055 / 96.33% / 100%. A second column records the transformers mixer's dt clamp at time_step_min (0.246 on the BF16 file, 0.252 on the Q8_0), which reads an initialisation range as a limit; the declared limit predicts the corpus better (PPL 17.05 against 18.66). llama.cpp 73a43d1 reads 0.0499 / 99.05% on the Q4_0 and 0.0173 / 100% on the Q8_0; Runner is the closer by per-position KLD on both (p 0.011, 0.006). Record: docs/compat-reports/nemotron-3.5-lightning-30b-a3b-2026-11-03/README.md.
 - **Context tested:** 9216.
-- **Known limitations:** 19 GB (Q4_0) and 34 GB (Q8_0) of weights, On CUDA the trunk (Mamba-2 and attention) runs on the device and the experts and their routing on the host, by default since R3.43a.2: the sigmoid-plus-bias router and the squared-ReLU experts have no device kernels (RUNNER_CPU_MOE_DEFAULT=0 runs the file on the CPU); Metal is not measured. Tool gate C fails buffered (no prose beside the call). Near-tie expert flips grow with sequence position in this 128-expert router (the R3.25.1 effect), so long-range agreement with any reference is bounded by routing, not arithmetic. LoRA: neither training nor serving (Mamba-2 hybrid).
-- **Still missing:** Full CUDA offload (the router and the squared-ReLU expert kernels) and the Metal cell; context past 4,509 tokens; task quality.
+- **Known limitations:** 19 GB for Q4_0 and 34 GB for Q8_0. CUDA runs Mamba-2 and attention on the device and routes and evaluates the experts on CPU. Tool gate C fails buffered (no prose beside the call). Near-tie expert flips grow with sequence position in this 128-expert router (the R3.25.1 effect), so long-range agreement with any reference is bounded by routing, not arithmetic. Metal ran all 52 blocks, including routing and the experts. Mean absolute logit error was 2.71e-06 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 0.000459). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 139/143 positions exactly and 143/143 within 0.5 nats on both sides. Across 4,509 batched predictions on the same IDs, Metal matched CPU on 4,405 exactly and 4,504 within 0.5 nats (mean top-20 KLD 0.00382). Against llama.cpp, Metal matched 4,289 exactly and 4,482 within 0.5 nats (mean KLD 0.014). Runner on CPU matched 4,482 within that margin. With `RUNNER_METAL_MM=0 RUNNER_METAL_MOE_MM=0`, Metal matched CPU on 4,491 exactly and 4,509 within 0.5 nats. With the default kernels, replaying CPU expert choices changed 1,245 of 622,242 selections and gave 4,503 exact matches and 4,509/4,509 within 0.5 nats. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 1,474 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. The count includes two matrices for each of the 667 distinct layer and expert pairs selected across the four CPU steps. The adapter covered all 70 Mamba-2 and attention projections. The expert blocks stayed frozen. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.
+- **Still missing:** Full CUDA offload, context past 4,509 tokens and task quality.
 - **Evidence:** [docs/compat-reports/nemotron-3.5-lightning-30b-a3b-2026-11-03/README.md](compat-reports/nemotron-3.5-lightning-30b-a3b-2026-11-03/README.md).
 - **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.12.0 on 2026-11-03.
 - **CPU:** ✅ v1.12.0 2026-11-03 on linux-x86_64-cuda at commit `590bab5b9ee6`, output sha256 `4635ac8b266740e8`, [pin](../tests/compatibility/tier-smoke/nemotron-3.5-lightning-30b-a3b-q4_0.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.16.0 2026-11-11 on linux-x86_64-cuda at commit `2b360e03a56c`, output sha256 `4635ac8b266740e8`, [pin](../tests/compatibility/tier-smoke/nemotron-3.5-lightning-30b-a3b-q4_0.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ☐ not run
-- **LoRA training:** no: recurrent architecture (Mamba-2) (runner 1.16.0, 2026-11-11).
-- **LoRA adapter serving:** no: --lora does not cover Mamba-2 hybrid architectures yet (nemotron_h_moe) (runner 1.16.0, 2026-11-11).
+- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `a549467b2a61`, output sha256 `4635ac8b266740e8`, [pin](../tests/compatibility/tier-smoke/nemotron-3.5-lightning-30b-a3b-q4_0.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-19).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
 
 #### NVIDIA Nemotron 3 Nano 30B-A3B (NVIDIA)
 
