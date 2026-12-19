@@ -2428,6 +2428,7 @@ static int metal_products_gate(model_t *m) {
 
 #ifdef RUNNER_GPU_METAL
 #include "inkling2.h"
+#include "compat.h"
 // Inkling 2 Mini's --train-gpu products (gpu_train_ink2_*, src/kernels_ink2.metal k_ink2_tr_rows and k_ink2_tr_mvT):
 // the device's outputs, with every output the guard flags recomputed by the host references (src/inkling2.c
 // ink2_ref_dot, ink2_ref_mvT_one), are the host loops' bits on every input class: normal, subnormal-heavy (the device
@@ -2537,13 +2538,13 @@ static int ink2_train_gate(void) {
         // a failed transposed call (TEST-ONLY seam: the next device call fails) leaves dx and dx_out as they were
         memcpy(keep, dx, sizeof dx);
         for (int e = 0; e < TT * NI; e++) dxo[e] = -7.0f;
-        setenv("RUNNER_TEST_INK2_TRAIN_FAIL", "1", 1);
+        CHECK(plat_setenv("RUNNER_TEST_INK2_TRAIN_FAIL", "1") == 0, "ink2: could not inject the failure");
         model_t mf;
         memset(&mf, 0, sizeof mf);
         mf.ink2 = &mf;
         mf.train_gpu_budget = (uint64_t)1 << 30;
         const bool up = gpu_train_init(&mf);
-        unsetenv("RUNNER_TEST_INK2_TRAIN_FAIL");
+        CHECK(plat_setenv("RUNNER_TEST_INK2_TRAIN_FAIL", "") == 0, "ink2: could not clear failure injection");
         CHECK(up, "ink2: no second training context");
         if (up) {
             mf.train_dev = true;
