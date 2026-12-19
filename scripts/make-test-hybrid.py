@@ -17,7 +17,7 @@ always-on shared expert. It is small but honors the load-bearing invariants:
   * ssm.inner_size == 2 * embedding_length  (the Mamba-2 expansion factor),
   * ssm_in.weight [E, 2*inner + 2*groups*state + heads]  the zxBCdt projection,
   * ssm_conv1d.{weight,bias} over conv_dim = inner + 2*groups*state,
-  * ssm_a, ssm_d [1, heads]; ssm_dt.bias [heads]; ssm_norm.weight [inner];
+  * ssm_a, ssm_d [1, heads]; ssm_dt.bias [heads]; ssm_norm.weight [inner] or [inner/groups, groups];
     ssm_out.weight [inner, E],
   * the four granite scalars (embedding/attention/residual/logit),
   * rope.scaling.finetuned = false, so the attention layers are NoPE.
@@ -73,6 +73,7 @@ Usage:  make-test-hybrid.py <out-prefix> [--arch granitehybrid] [--dense] [--rop
 Writes <out>.gguf (valid) and <out>.missing-ssm_d.gguf (drops one SSM tensor).
 """
 import os
+import struct
 import sys
 
 from gguf_fixture import ku, kf, ks, kb, kas, kaf, kai, kau, pack, ones, write_gguf
@@ -99,8 +100,10 @@ HBREAK = os.environ.get("HYBRID_TEST_HETERO_BREAK", "")
 if HETERO and (ARCH != "nemotron_h_moe" or PRUNE_FIXTURE or DENSE):
     sys.exit("--hetero requires --arch nemotron_h_moe, without --prune-fixture or --dense")
 
+# HYBRID_TEST_Q4=1 makes the input widths multiples of 32 for Q4_0 expert banks.
 # tiny geometry (structurally faithful to Mamba-2, not to any real size)
-E = 32                    # embedding_length
+Q4 = os.environ.get("HYBRID_TEST_Q4") == "1"
+E = 64 if Q4 else 32      # embedding_length
 HEADS, KV = 4, 2          # attention head counts (attention layers only)
 HEAD_DIM = E // HEADS     # 8
 N_SSM_HEADS = 4           # ssm.time_step_rank
@@ -119,8 +122,17 @@ CONV_DIM = SSM_INNER + 2 * SSM_GROUPS * SSM_STATE    # x, B, C convolved togethe
 INPROJ = 2 * SSM_INNER + 2 * SSM_GROUPS * SSM_STATE + N_SSM_HEADS  # z, xBC, dt
 # MoE
 N_EXPERT, N_USED = 4, 2
-FF_EXP = 16               # per-expert FFN width
-FF_SHEXP = 16            # shared-expert FFN width
+# HYBRID_TEST_EXPERTS=N,K (nemotron_h_moe, one width): N experts, K a token (the real files route 6 of 128, 9 of
+# 496 and 22 of 512); HYBRID_TEST_WSCALE=S writes expert_weights_scale S with expert_weights_norm true;
+# HYBRID_TEST_SELB=last writes a selection bias (exp_probs_b) that puts the last expert in every token's choice
+if os.environ.get("HYBRID_TEST_EXPERTS"):
+    if ARCH != "nemotron_h_moe" or HETERO or PRUNE_FIXTURE or DENSE:
+        sys.exit("HYBRID_TEST_EXPERTS requires --arch nemotron_h_moe, without --hetero, --prune-fixture or --dense")
+    N_EXPERT, N_USED = (int(v) for v in os.environ["HYBRID_TEST_EXPERTS"].split(","))
+WSCALE = float(os.environ.get("HYBRID_TEST_WSCALE", "0"))
+SELB = os.environ.get("HYBRID_TEST_SELB", "")
+FF_EXP = 64 if Q4 else 16  # per-expert FFN width
+FF_SHEXP = 64 if Q4 else 16  # shared-expert FFN width
 # layer types. granitehybrid: recurrent (head_count_kv==0) + attention layers,
 # each ALSO carrying an MoE FFN. nemotron_h is three-way instead — each block is
 # EXACTLY one of SSM / attention / MoE-MLP, typed off per-layer head_count_kv (0)
@@ -191,6 +203,7 @@ def meta():
             ku(f"{p}.expert_feed_forward_length", FF_EXP),
             ku(f"{p}.expert_shared_feed_forward_length", FF_SHEXP)]),
         *(hetero_meta() if HETERO else []),
+        *([kf(f"{p}.expert_weights_scale", WSCALE), kb(f"{p}.expert_weights_norm", True)] if WSCALE else []),
         # HYBRID_TEST_GATING=N writes expert_gating_func (1 softmax, 2 sigmoid,
         # llama.cpp's numbering); unset writes none, as the published
         # nemotron_h_moe GGUFs do
@@ -356,6 +369,20 @@ def moe(i):
         (f"blk.{i}.ffn_up_shexp.weight", [E, FF_SHEXP], pack(flist(E * FF_SHEXP))),
         (f"blk.{i}.ffn_down_shexp.weight", [FF_SHEXP, E], pack(flist(FF_SHEXP * E))),
     ]
+    if os.environ.get("HYBRID_TEST_ZERO_LAST") == "1":
+        # the control twin: the last expert's up and down zeroed after the draws (every other byte the same), so a
+        # router that picks it moves the output and one that never reaches it does not
+        n_up, n_down = E * FF_EXP, FF_EXP * E
+        for k, n_e in ((3, n_up), (4, n_down)):
+            name, shape, data = tensors[k]
+            vals = list(struct.unpack(f"<{len(data) // 4}f", data))
+            vals[(N_EXPERT - 1) * n_e:] = [0.0] * n_e
+            tensors[k] = (name, shape, pack(vals))
+    if SELB == "last":
+        # the last expert's score lifted past every sigmoid probability: it is in every token's choice (the
+        # router's highest index, where an array or a count stopping one short drops it)
+        tensors.append((f"blk.{i}.exp_probs_b.bias", [N_EXPERT],
+                        pack([2.0 if j + 1 == N_EXPERT else ((j * 31) % 17 - 8) * 0.03125 for j in range(N_EXPERT)])))
     if PRUNE_FIXTURE:
         # Zero router: this bias alone selects original experts 2 and 3 for
         # every token. Layer 2 uses the generic `.weight` spelling and layer 3
@@ -377,7 +404,10 @@ def ssm_layer(i, drop=None):
         (f"blk.{i}.ssm_a", [1, N_SSM_HEADS], negs(N_SSM_HEADS)),
         (f"blk.{i}.ssm_d", [1, N_SSM_HEADS], pack(flist(N_SSM_HEADS))),
         (f"blk.{i}.ssm_dt.bias", [N_SSM_HEADS], pack(flist(N_SSM_HEADS))),
-        (f"blk.{i}.ssm_norm.weight", [SSM_INNER], ones(SSM_INNER)),
+        # nemotron_h_moe's is [inner/groups, groups] (make-test-nemotron's layout), granite's [inner]; both
+        # flatten to the same inner floats
+        (f"blk.{i}.ssm_norm.weight",
+         [SSM_INNER // SSM_GROUPS, SSM_GROUPS] if ARCH == "nemotron_h_moe" else [SSM_INNER], ones(SSM_INNER)),
         (f"blk.{i}.ssm_out.weight", [SSM_INNER, E], pack(flist(SSM_INNER * E))),
     ] + (moe(i) if LAYER_FF is None else [])
     if drop:

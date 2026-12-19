@@ -153,7 +153,7 @@ def test_mamba2_experts_leave_the_mixer_adapter_live(tmp_path, arch):
                    env=dict(os.environ, LORA_TARGETS="mamba2"), check=True, stdout=subprocess.DEVNULL)
     info = json.loads(_run(["-m", base, "--info", "adapter"]).stdout)["adapter_serving"]
     assert info["supported"]
-    metal = _metal() and arch == "granitehybrid"
+    metal = _metal()   # granitehybrid and nemotron_h_moe (its gate-less experts) both run on the device
     assert info["device_kernels"] == ("metal" if metal else None)
     bare, _, _ = _score(base, tmp_path / "base.json", "off")
     merged, _, _ = _score(tmp_path / "ad.merged.gguf", tmp_path / "merged.json", "off")

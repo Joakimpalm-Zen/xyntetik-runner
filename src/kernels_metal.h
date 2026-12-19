@@ -4500,6 +4500,9 @@ static const char *k_metal_src =
     "// chosen expert leaves at -FLT_MAX), each chosen expert's weight its UNBIASED probability, then the renormalisation\n"
     "// (when renorm, clamped as the reference) and the weight scale (wscale 0 or 1: none). gating 0 softmax, 1 sigmoid.\n"
     "struct moe_route_opts { int renorm, gating, has_selb; float wscale; };\n"
+    "// the most experts a router takes (metal.m METAL_MOE_ROUTE_MAX, the admission's limit): Nemotron 3.5 Bolt's 496\n"
+    "// and Super VL's 512\n"
+    "#define MOE_ROUTE_MAX 512\n"
     "static inline void moe_route_probs(thread float *p, device const float *src, int ne, int gating) {\n"
     "    for (int e = 0; e < ne; e++) p[e] = src[e];\n"
     "    if (gating == 1) {\n"
@@ -4537,7 +4540,7 @@ static const char *k_metal_src =
     "                        device const float *selb   [[buffer(8)]],\n"
     "                        uint t [[thread_position_in_grid]]) {\n"
     "    if ((int)t >= tokens) return;\n"
-    "    float p[256], sc[256];\n"
+    "    float p[MOE_ROUTE_MAX], sc[MOE_ROUTE_MAX];\n"
     "    moe_route_probs(p, logits + (ulong)t * ls, ne, o.gating);\n"
     "    for (int e = 0; e < ne; e++) sc[e] = o.has_selb ? p[e] + selb[e] : p[e];\n"
     "    device int *ts = sel + (ulong)t * used;\n"
@@ -4581,7 +4584,7 @@ static const char *k_metal_src =
     "                               device const float *selb   [[buffer(14)]],\n"
     "                               uint t [[thread_position_in_grid]]) {\n"
     "    if ((int)t >= tokens) return;\n"
-    "    float p[256], sc[256];\n"
+    "    float p[MOE_ROUTE_MAX], sc[MOE_ROUTE_MAX];\n"
     "    moe_route_probs(p, logits + (ulong)t * ls, ne, o.gating);\n"
     "    for (int e = 0; e < ne; e++) sc[e] = o.has_selb ? p[e] + selb[e] : p[e];\n"
     "\n"
@@ -5098,7 +5101,7 @@ static const char *k_metal_src =
     "                        constant int     &nslots [[buffer(4)]],\n"
     "                        uint tid [[thread_position_in_threadgroup]],\n"
     "                        uint nth [[threads_per_threadgroup]]) {\n"
-    "    threadgroup atomic_int hist[257];   // n_expert is admitted at <= 256\n"
+    "    threadgroup atomic_int hist[MOE_ROUTE_MAX + 1];   // n_expert is admitted at <= MOE_ROUTE_MAX\n"
     "    for (int e = (int)tid; e <= ne; e += (int)nth)\n"
     "        atomic_store_explicit(&hist[e], 0, memory_order_relaxed);\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -6151,4 +6154,4 @@ static const char *k_metal_src =
     "\n"
 ;
 // SHA-256 of kernels.metal as embedded above.
-static const char *k_metal_sha = "747e638799c7a1e12128a0c06297963fb306b8297a612233d50e079a64b059b7";
+static const char *k_metal_sha = "f3e0b473ccfe3696050153cb09958458dbf690dedfdc92514656c995840b993e";

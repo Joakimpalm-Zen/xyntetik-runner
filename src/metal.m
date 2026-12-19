@@ -1088,11 +1088,16 @@ static bool metal_tensor_type_ok(const gguf_tensor *t, bool moe) {
     return false;
 }
 
+// The most experts (and picks) k_moe_route and k_moe_route_replay take: their per-token score arrays
+// (kernels.metal MOE_ROUTE_MAX, the same number)
+#define METAL_MOE_ROUTE_MAX 512
+
 static bool metal_moe_supported(const model_t *m) {
     if (m->n_expert <= 0) return true;
     char why[200];
     if (m->n_expert_used < 1 ||
-        model_moe_route_why(m->n_expert, m->n_expert_used, 256, 256, why, sizeof why)) {
+        model_moe_route_why(m->n_expert, m->n_expert_used, METAL_MOE_ROUTE_MAX, METAL_MOE_ROUTE_MAX, why,
+                            sizeof why)) {
         // the words --info fit gives for the same file (R6.68.67)
         ADMIT_SAY( "gpu: %s, using CPU\n", m->n_expert_used < 1
                 ? "this MoE geometry is outside the Metal router limit" : why);
@@ -1103,6 +1108,12 @@ static bool metal_moe_supported(const model_t *m) {
         ADMIT_SAY( "gpu: LatentMoE has no Metal path, using CPU\n");
         return false;
     }
+    // per-layer expert widths (Nemotron 3.5 Bolt): the encoders run every layer at the model's one width
+    for (int l = 0; l < m->n_layer; l++)
+        if (m->layers[l].is_moe && m->layers[l].n_ff_exp > 0 && m->layers[l].n_ff_exp != m->n_ff_exp) {
+            ADMIT_SAY( "gpu: per-layer expert widths have no Metal path yet, using CPU\n");
+            return false;
+        }
     // The device handles softmax and sigmoid with optional selection bias,
     // renormalization and weight scaling. It cannot restrict top-k to groups.
     if (!(m->expert_gating == EXPERT_GATE_SOFTMAX || m->expert_gating == EXPERT_GATE_SIGMOID) ||
@@ -1113,10 +1124,11 @@ static bool metal_moe_supported(const model_t *m) {
     // The shared expert runs as the CPU's shexp_add does (enc_shexp): a gated
     // dense FFN at its own width, scaled by sigmoid of its scalar router when
     // there is one (Qwen2-MoE, Qwen3.5-MoE) and unscaled when there is none.
-    // nemotron_h_moe's gate-less squared-ReLU shared expert has no path here.
+    // nemotron_h_moe's gate-less squared-ReLU shared expert runs as its own chain (up, k_relu2, down), the CPU's
+    // shexp_project; a gate-less shared expert of any other activation has none.
     for (int l = 0; l < m->n_layer; l++) {
         const layer_t *ly = &m->layers[l];
-        if (ly->w_up_shexp && !ly->w_gate_shexp) {
+        if (ly->w_up_shexp && !ly->w_gate_shexp && !m->ffn_relu2) {
             ADMIT_SAY( "gpu: a gate-less shared expert has no Metal path yet — using CPU\n");
             return false;
         }
@@ -1146,7 +1158,8 @@ static bool metal_moe_supported(const model_t *m) {
                 return false;
             }
         } else {
-            if (!ly->ffn_gate_inp || !ly->ffn_gate_exps ||
+            // nemotron_h_moe's experts are gate-less (relu(up)^2, the CPU's moe_expert_act_row)
+            if (!ly->ffn_gate_inp || (!ly->ffn_gate_exps && !m->ffn_relu2) ||
                 !ly->ffn_up_exps || !ly->ffn_down_exps) {
                 ADMIT_SAY( "gpu: unsupported MoE tensor layout for Metal — using CPU\n");
                 return false;
@@ -1951,8 +1964,8 @@ bool gpu_rope_table_in_use(const model_t *m, float *out, int n) {
 }
 // the Metal router's limits (metal_moe_supported refuses past them)
 bool gpu_moe_route_caps(int *max_experts, int *max_used) {
-    *max_experts = 256;
-    *max_used = 256;
+    *max_experts = METAL_MOE_ROUTE_MAX;
+    *max_used = METAL_MOE_ROUTE_MAX;
     return true;
 }
 
@@ -4433,6 +4446,7 @@ static NSUInteger foff(size_t elems) {
     return (NSUInteger)(elems * sizeof(float));
 }
 
+static void enc_relu2(gpu_t *g, id<MTLComputeCommandEncoder> e, id<MTLBuffer> buf, NSUInteger off, int n);
 static void enc_moe_experts_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
                                   model_t *m, layer_t *ly,
                                   int n, int xdim, NSUInteger sel_off,
@@ -4440,8 +4454,8 @@ static void enc_moe_experts_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
     int n_embd = m->n_embd;
     int used = m->n_expert_used, slots = n * used;
     int nff = m->n_ff_exp;
-    uint64_t gstride = (uint64_t)nff *
-                       ggml_row_size(ly->ffn_gate_exps->type, n_embd);
+    const bool gateless = !ly->ffn_gate_exps;   // nemotron_h_moe: down(relu(up)^2)
+    uint64_t gstride = gateless ? 0 : (uint64_t)nff * ggml_row_size(ly->ffn_gate_exps->type, n_embd);
     uint64_t ustride = (uint64_t)nff *
                        ggml_row_size(ly->ffn_up_exps->type, n_embd);
     uint64_t dstride = (uint64_t)n_embd *
@@ -4455,8 +4469,8 @@ static void enc_moe_experts_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
     // per tensor (moe_mm_pick): its type has a kernel, its input is a width
     // the tile steps whole (gate and up read n_embd, down reads the expert
     // width), and a half-staged tile has its scale buffer
-    moe_mm_route gate_mm = moe_mm_pick(g, mm_mode, ly->ffn_gate_exps->type, n_embd,
-                                       slots, used),
+    moe_mm_route gate_mm = gateless ? (moe_mm_route){ 0 }
+                                    : moe_mm_pick(g, mm_mode, ly->ffn_gate_exps->type, n_embd, slots, used),
                  up_mm   = moe_mm_pick(g, mm_mode, ly->ffn_up_exps->type, n_embd,
                                        slots, used),
                  down_mm = moe_mm_pick(g, mm_mode, ly->ffn_down_exps->type, nff,
@@ -4475,7 +4489,7 @@ static void enc_moe_experts_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
     // (budget: -2 x n_layer per token). Same dot bodies, same bias points,
     // same activation code — byte identity is the gate. Needs gate and up
     // to share a quant type and to resolve inside one weight wrap.
-    bool gua = n == 1 && metal_fuse_on() && !mm &&
+    bool gua = !gateless && n == 1 && metal_fuse_on() && !mm &&
                ly->ffn_gate_exps->type == ly->ffn_up_exps->type &&
                g->p_moe_gua[ly->ffn_gate_exps->type] &&
                (g->geb[l] != nil) == (g->ueb[l] != nil);
@@ -4504,6 +4518,17 @@ static void enc_moe_experts_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             goto gua_done;
         }
+    }
+    if (gateless) {
+        // the up projection into the down projection's input, then relu(u)^2 in place (moe_expert_act_row)
+        if (up_mm.pso)
+            enc_moe_mm(g, e, m, up_mm, ly->ffn_up_exps, ustride, g->xb, g->moe_hb,
+                       n_embd, nff, slots, xdim, nff, g->ueb[l], nff, used, ly->n_expert);
+        else
+            enc_moe_mv(g, e, m, ly->ffn_up_exps, ustride, g->xb, 0, g->moe_hb, 0, n_embd, nff, slots, xdim, nff,
+                       g->ueb[l], nff, sel_off, used);
+        enc_relu2(g, e, g->moe_hb, 0, slots * nff);
+        goto gua_done;
     }
     if (gate_mm.pso)
         enc_moe_mm(g, e, m, gate_mm,
@@ -4606,12 +4631,29 @@ static void enc_gemma_moe_experts_batch(gpu_t *g,
 // (g->xb, column stride xdim), into moe_sh's first n * n_embd floats: the
 // CPU's shexp_add up to its final add, which enc_moe_ffn_batch makes once the
 // routed sum is in g->xb. moe_sh holds [out n*n_embd | gate n*nf | up n*nf].
+// x[i] = relu(x[i])^2 over n floats at byte offset off of buf (k_relu2: the CPU's r = max(x, 0); r * r)
+static void enc_relu2(gpu_t *g, id<MTLComputeCommandEncoder> e, id<MTLBuffer> buf, NSUInteger off, int n) {
+    [e setComputePipelineState:g->p_relu2];
+    [e setBuffer:buf offset:off atIndex:0];
+    [e setBytes:&n length:4 atIndex:1];
+    g_disp.elem++;
+    [e dispatchThreads:MTLSizeMake((NSUInteger)n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
 static void enc_shexp(gpu_t *g, id<MTLComputeCommandEncoder> e,
                       model_t *m, layer_t *ly, int n, int xdim) {
     int ne = m->n_embd, nf = m->n_ff_shexp;
     NSUInteger o_off = 0;
     NSUInteger g_off = foff((size_t)n * ne);
     NSUInteger u_off = foff((size_t)n * ne + (size_t)n * nf);
+    if (!ly->w_gate_shexp) {
+        // nemotron_h_moe's gate-less squared-ReLU shared expert (shexp_project): down(relu(up)^2), always on, no
+        // per-branch router
+        enc_mv_n(g, e, m, ly->w_up_shexp, g->xb, 0, g->moe_sh, g_off, ne, nf, nil, n, xdim, nf);
+        enc_relu2(g, e, g->moe_sh, g_off, n * nf);
+        enc_mv_n(g, e, m, ly->w_down_shexp, g->moe_sh, g_off, g->moe_sh, o_off, nf, ne, nil, n, nf, ne);
+        return;
+    }
     enc_mv_n(g, e, m, ly->w_up_shexp, g->xb, 0, g->moe_sh, u_off,
              ne, nf, nil, n, xdim, nf);
     enc_mv_n(g, e, m, ly->w_gate_shexp, g->xb, 0, g->moe_sh, g_off,

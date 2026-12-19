@@ -4498,6 +4498,9 @@ kernel void k_scale(device float       *x [[buffer(0)]],
 // chosen expert leaves at -FLT_MAX), each chosen expert's weight its UNBIASED probability, then the renormalisation
 // (when renorm, clamped as the reference) and the weight scale (wscale 0 or 1: none). gating 0 softmax, 1 sigmoid.
 struct moe_route_opts { int renorm, gating, has_selb; float wscale; };
+// the most experts a router takes (metal.m METAL_MOE_ROUTE_MAX, the admission's limit): Nemotron 3.5 Bolt's 496
+// and Super VL's 512
+#define MOE_ROUTE_MAX 512
 static inline void moe_route_probs(thread float *p, device const float *src, int ne, int gating) {
     for (int e = 0; e < ne; e++) p[e] = src[e];
     if (gating == 1) {
@@ -4535,7 +4538,7 @@ kernel void k_moe_route(device const float *logits [[buffer(0)]],
                         device const float *selb   [[buffer(8)]],
                         uint t [[thread_position_in_grid]]) {
     if ((int)t >= tokens) return;
-    float p[256], sc[256];
+    float p[MOE_ROUTE_MAX], sc[MOE_ROUTE_MAX];
     moe_route_probs(p, logits + (ulong)t * ls, ne, o.gating);
     for (int e = 0; e < ne; e++) sc[e] = o.has_selb ? p[e] + selb[e] : p[e];
     device int *ts = sel + (ulong)t * used;
@@ -4579,7 +4582,7 @@ kernel void k_moe_route_replay(device const float *logits [[buffer(0)]],
                                device const float *selb   [[buffer(14)]],
                                uint t [[thread_position_in_grid]]) {
     if ((int)t >= tokens) return;
-    float p[256], sc[256];
+    float p[MOE_ROUTE_MAX], sc[MOE_ROUTE_MAX];
     moe_route_probs(p, logits + (ulong)t * ls, ne, o.gating);
     for (int e = 0; e < ne; e++) sc[e] = o.has_selb ? p[e] + selb[e] : p[e];
 
@@ -5096,7 +5099,7 @@ kernel void k_moe_group(device const int *sel    [[buffer(0)]],
                         constant int     &nslots [[buffer(4)]],
                         uint tid [[thread_position_in_threadgroup]],
                         uint nth [[threads_per_threadgroup]]) {
-    threadgroup atomic_int hist[257];   // n_expert is admitted at <= 256
+    threadgroup atomic_int hist[MOE_ROUTE_MAX + 1];   // n_expert is admitted at <= MOE_ROUTE_MAX
     for (int e = (int)tid; e <= ne; e += (int)nth)
         atomic_store_explicit(&hist[e], 0, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -5924,6 +5924,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_nemochonk_reference.py \
     tests/test_nemotron_hetero_moe.py \
     tests/test_nemotron_latent_moe.py \
+    tests/test_nemotron_metal.py \
     tests/test_no_device.py \
     tests/test_nonfinite_records.py \
     tests/test_nonfinite_responses.py \

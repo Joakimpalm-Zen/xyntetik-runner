@@ -5,6 +5,7 @@ float64. This avoids the runner's state updates, checkpoint recomputation
 and explicit backward recurrence. Differentiate the merged model with
 respect to every low-rank factor.
 """
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -62,6 +63,8 @@ def attention(y, cfg, w, kv):
             return torch.view_as_real(pairs * rot).flatten(2)
 
         q, k = rotate(q), rotate(k)
+    if cfg.get("round_cache"):
+        k, v = k.half().double(), v.half().double()
     k, v = (t.repeat_interleave(heads // kv, 1) for t in (k, v))
     scores = torch.einsum("ihd,jhd->hij", q, k) * cfg.get("attention.scale", hd ** -0.5)
     probs = scores.masked_fill(torch.ones(T, T, dtype=torch.bool).triu(1), -torch.inf).softmax(-1)
@@ -79,10 +82,42 @@ def experts(y, w, count):
     return (chosen * scores.softmax(-1).unsqueeze(-1)).sum(1) + shared @ w["ffn_down_shexp.weight"].T
 
 
-def reference(base, adapter=None):
+def nemotron_experts(y, cfg, w, layer):
+    # Evaluate every expert and use the selected probabilities only after
+    # the projection. The bias affects membership but never the weights.
+    used = cfg["expert_used_count"]
+    count = used[layer] if isinstance(used, list) else used
+    logits = y @ w["ffn_gate_inp.weight"].T
+    gate = cfg.get("expert_gating_func", 2)
+    assert gate in (1, 2)
+    probs = logits.sigmoid() if gate == 2 else logits.softmax(dim=-1)
+    bias = w.get("exp_probs_b.bias", w.get("exp_probs_b.weight", 0))
+    keep = (probs + bias).argsort(dim=-1, descending=True, stable=True)[:, :count]
+    mixing = probs * torch.zeros_like(probs).scatter_(1, keep, 1)
+    if cfg.get("expert_weights_norm", True):
+        mixing = mixing / mixing.sum(-1, keepdim=True)
+    mixing *= cfg.get("expert_weights_scale", 1.0)
+    latent = "ffn_latent_down.weight" in w
+    x = y @ w["ffn_latent_down.weight"].T if latent else y
+    hidden = torch.einsum("td,ehd->teh", x, w["ffn_up_exps.weight"])
+    values = torch.einsum("teh,edh->ted", hidden.relu().square(), w["ffn_down_exps.weight"])
+    routed = torch.einsum("te,ted->td", mixing, values)
+    if latent:
+        routed = routed @ w["ffn_latent_up.weight"].T
+    shared = (y @ w["ffn_up_shexp.weight"].T).relu().square()
+    return routed + shared @ w["ffn_down_shexp.weight"].T
+
+
+def reference(base, adapter=None, *, scores=False, round_cache=False):
     info, weights = read_gguf(base)
     arch = info["general.architecture"]
     cfg = {k.removeprefix(arch + "."): v for k, v in info.items() if k.startswith(arch + ".")}
+    cfg["round_cache"] = round_cache
+    if arch == "nemotron_h_moe":
+        # The hybrid fixture also carries scaling metadata for Granite.
+        # Nemotron uses unit stream scales and 1/sqrt(head width).
+        for key in ("attention.scale", "embedding_scale", "logit_scale"):
+            cfg.pop(key, None)
     factors = {}
     if adapter is not None:
         meta, factors = read_gguf(adapter)
@@ -104,11 +139,14 @@ def reference(base, adapter=None):
         prefix = f"blk.{l}."
         w = {k[len(prefix):]: v for k, v in weights.items() if k.startswith(prefix)}
         y = rms(x, w["attn_norm.weight"], eps)
+        if arch == "nemotron_h_moe" and "ffn_gate_inp.weight" in w:
+            x = x + nemotron_experts(y, cfg, w, l)
+            continue
         if arch == "nemotron_h" and "ffn_up.weight" in w:
             x = x + F.relu(y @ w["ffn_up.weight"].T).square() @ w["ffn_down.weight"].T
             continue
         branch = attention(y, cfg, w, kv) if kv else mixer(y, cfg, w)
-        if arch == "nemotron_h":
+        if arch in ("nemotron_h", "nemotron_h_moe"):
             x = x + branch
             continue
         x = x + cfg["residual_scale"] * branch
@@ -119,6 +157,8 @@ def reference(base, adapter=None):
         ff = F.silu(y @ w["ffn_gate.weight"].T) * (y @ w["ffn_up.weight"].T)
         x = x + cfg["residual_scale"] * (ff @ w["ffn_down.weight"].T)
     logits = rms(x, weights["output_norm.weight"], eps) @ weights.get("output.weight", emb).T / cfg.get("logit_scale", 1.0)
+    if scores:
+        return tokens, logits.log_softmax(-1).detach()
     loss = F.cross_entropy(logits[:-1], torch.tensor(tokens[1:]), reduction="sum")
     if factors:
         loss.backward()
@@ -185,3 +225,42 @@ def check_gradients(tmp_path, base, adapter, count):
     print(f"loss {loss:.8g} vs {expected:.8g}, {len(errors)} buffers, "
           f"worst {worst} {errors[worst]:.3g}")
     assert errors[worst] <= 1e-3, errors
+
+
+@pytest.mark.parametrize("experts, picks, scale", [(128, 6, 2.5), (496, 9, 5), (512, 22, 5)])
+def test_nemotron_expert_scores(tmp_path, runner_bin, experts, picks, scale):
+    """Compare every reported score to the independent float64 calculation."""
+    env = dict(os.environ, HYBRID_TEST_AMP=".2", HYBRID_TEST_STATE="128", HYBRID_TEST_GROUPS="4",
+               HYBRID_TEST_EXPERTS=f"{experts},{picks}", HYBRID_TEST_WSCALE=str(scale),
+               HYBRID_TEST_SELB="last", HYBRID_TEST_GATING="2", LORA_ALPHA="4", LORA_TARGETS="mamba2")
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-hybrid.py", tmp_path / "model",
+                    "--arch", "nemotron_h_moe"], env=env, check=True, stdout=subprocess.DEVNULL)
+    base = tmp_path / "model.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", base, tmp_path / "ad"],
+                   env=env, check=True, stdout=subprocess.DEVNULL)
+    caps = json.loads(subprocess.check_output([runner_bin, "--info", "caps"]))
+    metal = (caps.get("gpu") or {}).get("backend") == "metal"
+    for adapter in (None, tmp_path / "ad.full.gguf"):
+        tokens, expected = reference(base, adapter, scores=True, round_cache=True)
+        ids = tmp_path / "ids.json"
+        ids.write_text(json.dumps(tokens))
+        for gpu in (("off", "99") if metal else ("off",)):
+            cmd = [runner_bin, "-m", base, "--gpu", gpu, "--score", "256", "--score-ids", ids]
+            if adapter:
+                cmd.extend(["--lora", adapter])
+            run = subprocess.run(cmd, env=dict(env, RUNNER_SCORE_CHUNKED="1", RUNNER_METAL_MM="0"),
+                                 capture_output=True, check=True, timeout=120)
+            doc = json.loads(run.stdout)
+            route = json.loads(next(line.removeprefix("score: route ") for line in run.stderr.decode().splitlines()
+                                    if line.startswith("score: route ")))
+            assert route["backend"] == doc["score_route"]["backend"] == ("cpu" if gpu == "off" else "metal")
+            assert route["paths"]["keep"]["rows_max"] > 1
+            if gpu != "off":
+                assert route["gpu_layers"] == route["layers"] and not route["experts_on_host"]
+            assert doc["tokens"] == tokens and len(doc["top"]) == T - 1
+            errors = []
+            for row, ref in zip(doc["top"], expected[:-1]):
+                assert len(dict(row)) == 256
+                errors.extend(abs(value - ref[token].item()) for token, value in row)
+            print(experts, gpu, bool(adapter), max(errors))
+            assert max(errors) < 1e-4

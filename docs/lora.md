@@ -802,7 +802,9 @@ server.
   adapters on CPU and Metal. Use `ssm_in` and `ssm_out` for the
   recurrent projections. Attention and dense feed-forward projections
   keep their usual names. On CUDA builds, use `--gpu off` for these
-  adapters. Nemotron-H models with gate-less shared experts use the CPU.
+  adapters. On Metal, Nemotron-H MoE can serve adapters on its
+  recurrent and attention projections when the expert weights and
+  layout are supported.
 - **NemoChonk Nano.** The CPU route serves adapters on each Gated Delta
   Product block's seven projections (`attn_q`, `attn_k`, `attn_v`,
   `attn_gate`, `attn_output`, `ssm_alpha`, `ssm_beta`), the Sparse-MQA

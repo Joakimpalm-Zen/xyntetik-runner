@@ -159,9 +159,9 @@ def test_metal_scores_match_cpu(runner_bin, metal_fx, tmp_path, variant):
 
 
 def test_metal_router_capacity(runner_bin, metal_fx, tmp_path):
-    """The published top-6 of 256 reaches the last slot of the shader's
-    selection arrays. One more expert must take the CPU path."""
-    for experts, backend in ((256, "metal"), (257, "cpu")):
+    """The router's selection arrays hold 512 experts (Nemotron 3.5 Super VL's count; the published top-6 of 256
+    runs well inside them). One more expert must take the CPU path."""
+    for experts, backend in ((512, "metal"), (513, "cpu")):
         model = _make(tmp_path, f"top6-{experts}", "--wide", "--q4_1", "--sel-bias",
                       "--experts", f"{experts}:6")
         _, route, err = _score(runner_bin, model, tmp_path / f"{experts}.json", "auto")
@@ -169,7 +169,7 @@ def test_metal_router_capacity(runner_bin, metal_fx, tmp_path):
         if backend == "metal":
             assert route["gpu_layers"] == 4 and route["experts_on_host"] == 0, route
         else:
-            assert route["gpu_layers"] == 0 and "routes at most 256 of 256" in err, err[-800:]
+            assert route["gpu_layers"] == 0 and "routes at most 512 of 512" in err, err[-800:]
 
 
 def test_the_controls_move_the_scores_far_past_the_bound(runner_bin, metal_fx, tmp_path):
