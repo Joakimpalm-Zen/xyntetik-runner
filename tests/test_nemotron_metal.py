@@ -20,7 +20,7 @@ BOUND = 1e-5
 AMP_BOUND = 1e-4
 AMP = {"latent", "latent-composed", "hetero", "hetero-padded", "latent-g4", "latent-r512",
        # the 256-wide typed experts at amplitude 0.2: 1.2e-5 measured; zeroing them moves the scores by 0.6 to 0.9
-       "q4_0", "q5_0", "iq2_xxs", "q4_0-latent", "iq2_xxs-hetero"}
+       "q4_0", "q5_0", "iq2_xxs", "q4_0-latent", "iq2_xxs-hetero", "nvfp4", "nvfp4-base"}
 
 
 def _bound(name):
@@ -51,7 +51,7 @@ def _gen(out, *args, **env):
 
 
 @pytest.fixture(scope="module")
-def fx(tmp_path_factory):
+def fx(tmp_path_factory, runner_bin):
     d = tmp_path_factory.mktemp("nhm")
     out = {"moe": _gen(d / "moe", "--arch", "nemotron_h_moe"),
            "grouped": _gen(d / "grp", "--arch", "nemotron_h_moe", HYBRID_TEST_GROUPS=2)}
@@ -91,6 +91,17 @@ def fx(tmp_path_factory):
     out["iq2_xxs-hetero-zero-narrow"] = _gen(d / "iq2hz", "--arch", "nemotron_h_moe", "--hetero", "--latent", "256",
                                              HYBRID_TEST_EXPERT_TYPE="iq2_xxs", HYBRID_TEST_HETERO_BREAK="zero-narrow",
                                              **wide)
+    # Bolt's shape: IQ2_XXS experts at latent 256, 4 groups, and the SSM projections (ssm_in, ssm_out) rewritten to
+    # two-level NVFP4 with their per-tensor scale companions (the runner's own writer)
+    out["nvfp4-base"] = _gen(d / "nvb", "--arch", "nemotron_h_moe", "--latent", "256", HYBRID_TEST_EXPERT_TYPE="iq2_xxs",
+                             HYBRID_TEST_GROUPS=4, **wide)
+    plan = d / "nvfp4-plan.json"
+    plan.write_text(json.dumps({"default": "keep", "rules": [{"match": "ssm_in.weight", "type": "nvfp4"},
+                                                             {"match": "ssm_out.weight", "type": "nvfp4"}]}))
+    rw = d / "nvfp4.gguf"
+    subprocess.run([str(runner_bin), "-m", str(out["nvfp4-base"]), "--rewrite", str(rw), "--type-plan", str(plan)],
+                   cwd=ROOT, check=True, capture_output=True, timeout=300)
+    out["nvfp4"] = rw
     subprocess.run([sys.executable, str(ROOT / "scripts/make-test-nemotron.py"), str(d / "dense")], cwd=ROOT,
                    check=True, stdout=subprocess.DEVNULL,
                    env=dict(os.environ, NEMOTRON_TEST_AMP="0.9", NEMOTRON_TEST_STATE="8", NEMOTRON_TEST_GROUPS="2"))
@@ -116,7 +127,7 @@ def _gap(a, b):
 
 @pytest.mark.parametrize("name", ["moe", "grouped", "dense"] + [f"r{n}" for n, _ in ROUTERS] +
                          ["latent", "latent-composed", "hetero", "hetero-padded", "latent-g4", "latent-r512"] +
-                         ["q4_0", "q5_0", "iq2_xxs", "q4_0-latent", "iq2_xxs-hetero"])
+                         ["q4_0", "q5_0", "iq2_xxs", "q4_0-latent", "iq2_xxs-hetero", "nvfp4"])
 def test_metal_runs_the_model_on_the_device_within_the_bound(metal, fx, name):
     """Every block on the device (no CPU fallback line), the experts with it, the scores the CPU's within the bound:
     the gate-less experts (relu(up)^2) routed and shared, the sigmoid router with its weight scale and selection bias
@@ -244,7 +255,7 @@ LONG = "the runner trains the adapter on the device while the host keeps the cac
 
 
 @pytest.mark.parametrize("name,grouped", [("q4_0", True), ("q4_0-latent", True), ("iq2_xxs", False),
-                                          ("iq2_xxs-hetero", False)])
+                                          ("iq2_xxs-hetero", False), ("nvfp4", False)])
 def test_batched_prefill_runs_the_experts_on_the_device(metal, fx, name, grouped):
     """Chunked scoring (16-row prefill batches): Q4_0 experts take the grouped-MMA prefill route, the latent ones too,
     and match the CPU's batched scores and the slot matvec's (RUNNER_METAL_MOE_MM=0); IQ2_XXS's slots take the
@@ -270,3 +281,38 @@ def test_iq2_xxs_gated_experts_agree_with_unfused_decode(metal, tmp_path):
         assert route["paths"]["solo"]["rows_max"] == 1
     assert plain == fused
     assert _gap(cpu, fused) < BOUND
+
+
+def test_the_nvfp4_projections_carry_their_scale_on_the_device(metal, fx):
+    """The rewrite gave ssm_in and ssm_out two-level NVFP4 with a per-tensor companion far from 1 (an unscaled device
+    run would be off by that factor), the quantization moves the CPU's scores far past the bound, and the device runs
+    the file whole, the CPU's within the bound (the companion scales each completed dot before any bias)."""
+    probe = subprocess.run([sys.executable, str(ROOT / "scripts/nvfp4-probe.py"), str(fx["nvfp4"])], cwd=ROOT,
+                           capture_output=True, text=True, check=True).stdout
+    sc = [float(line.split("=", 1)[1]) for line in probe.splitlines() if ".scale =" in line]
+    assert sc and all(abs(v - 1.0) > 0.5 for v in sc), probe
+    base, _, _ = _score(metal, fx["nvfp4-base"], "off")
+    cpu, _, _ = _score(metal, fx["nvfp4"], "off")
+    gpu, route, err = _score(metal, fx["nvfp4"], "auto")
+    assert _gap(base, cpu) > 100 * AMP_BOUND, _gap(base, cpu)
+    assert route["backend"] == "metal" and route["gpu_layers"] == route["layers"], (route, err[-600:])
+    assert "NVFP4" in route.get("weights", ""), route
+    assert _gap(cpu, gpu) < AMP_BOUND, _gap(cpu, gpu)
+
+
+def test_metal_checks_the_shared_expert_kernel_and_scale(metal, tmp_path):
+    """Only the shared expert uses NVFP4. Its kernels must be checked before placement."""
+    source = _gen(tmp_path / "shared", "--arch", "nemotron_h_moe", HYBRID_TEST_AMP=".2", HYBRID_TEST_WIDE=1)
+    plan = tmp_path / "shared.json"
+    plan.write_text(json.dumps({"default": "keep", "rules": [{"match": "_shexp.weight", "type": "nvfp4"}]}))
+    quant = tmp_path / "shared-nv.gguf"
+    subprocess.run([metal, "-m", source, "--rewrite", quant, "--type-plan", plan],
+                   cwd=ROOT, check=True, capture_output=True, timeout=120)
+    cpu, _, _ = _score(metal, quant, "off", LONG, RUNNER_SCORE_CHUNKED=1)
+    out, route, _ = _score(metal, quant, "auto", LONG, RUNNER_SCORE_CHUNKED=1, RUNNER_METAL_MM=0)
+    assert route["backend"] == "metal" and route["experts_on_host"] == 0
+    assert _gap(cpu, out) < AMP_BOUND
+    fallback, route, err = _score(metal, quant, "auto", LONG, RUNNER_SCORE_CHUNKED=1,
+                                  RUNNER_METAL_INIT_INJECT_FAILURE="no-kernel:NVFP4")
+    assert route["backend"] == "cpu" and fallback == cpu
+    assert "_shexp.weight uses NVFP4" in err

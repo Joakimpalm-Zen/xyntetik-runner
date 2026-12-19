@@ -20,12 +20,9 @@
 #include <string.h>
 #include <math.h>
 
-// Sized past the HIGHEST type the loader can admit, not the highest Metal
-// serves: these arrays are indexed by ggml type, and a CPU-supported type
-// with no Metal kernel (T_NVFP4) must land on a NULL slot and decline —
-// never index past the table. The sval review's lesson, applied here before
-// it fires: capacity that silently un-guards is the bug class.
-enum { METAL_TYPE_SLOTS = T_NVFP4 + 1 };
+// Direct ggml type indices. Missing pipelines stay nil, including for
+// types supported only by other backends or the Inkling library.
+enum { METAL_TYPE_SLOTS = T_Q2_0 + 1 };
 // Weight-mmap wraps. Enough for a 64 GB monolithic file at the M1's 4.29 GB
 // per-buffer ceiling, with room to spare; exceeding it is reported, not
 // silently truncated.
@@ -1034,6 +1031,7 @@ static bool gpu_type_ok(int type) {
         case T_Q5_K: case T_Q6_K: case T_IQ4_NL: case T_IQ4_XS: case T_MXFP4:
         case T_IQ1_S: case T_IQ1_M: case T_IQ2_XXS: case T_IQ2_XS: case T_IQ2_S:
         case T_IQ3_XXS: case T_IQ3_S:
+        case T_NVFP4:   // k_mv_nvfp4 (Nemotron 3.5 Bolt's SSM projections); its scale companion: enc_mv_n
             return true;
         default:
             return false;
@@ -1042,7 +1040,7 @@ static bool gpu_type_ok(int type) {
 
 // Deterministic tracer for the "no Metal kernel for this type" diagnostic:
 // every dense format the loader reads now has a kernel here, so the message
-// below is reached naturally only by NVFP4 and by MoE expert types. The
+// below is reached naturally only by MoE expert types. The
 // fallback contract (tensor and type named, output byte-identical to the
 // CPU) is held by tests/test_gpu_declines.py through
 // RUNNER_METAL_INIT_INJECT_FAILURE=no-kernel:IQ2_XXS, the same mechanism as
@@ -1076,12 +1074,13 @@ static bool metal_moe_type_ok(int type) {
 static _Thread_local bool admit_quiet;
 #define ADMIT_SAY(...) do { if (!admit_quiet) fprintf(stderr, __VA_ARGS__); } while (0)
 
-static bool metal_tensor_type_ok(const gguf_tensor *t, bool moe) {
+// Only products that always pass through enc_mv_n may carry a scale.
+// Other projections can reach fused kernels that omit the multiplier.
+static bool metal_tensor_type_ok_as(const gguf_tensor *t, bool moe, bool scaled_ok) {
     if (!t) return true;
-    if (t->scale != 1.0f) {
-        // see cuda.c: the companion is a host-seam operand, not a kernel input
+    if (t->scale != 1.0f && !scaled_ok) {
         ADMIT_SAY( "gpu: tensor %s carries a per-tensor scale companion, "
-                "which no Metal kernel applies — using CPU\n", t->name);
+                "unsupported for this Metal projection — using CPU\n", t->name);
         return false;
     }
     if ((moe ? metal_moe_type_ok(t->type) : gpu_type_ok(t->type)) &&
@@ -1091,6 +1090,10 @@ static bool metal_tensor_type_ok(const gguf_tensor *t, bool moe) {
             "using CPU\n", t->name, ggml_type_name(t->type),
             moe ? " MoE" : "");
     return false;
+}
+
+static bool metal_tensor_type_ok(const gguf_tensor *t, bool moe) {
+    return metal_tensor_type_ok_as(t, moe, false);
 }
 
 // The most experts (and picks) k_moe_route and k_moe_route_replay take: their per-token score arrays
@@ -1632,6 +1635,7 @@ static const struct { int type; const char *name; } MV_KERNELS[] = {
     { T_Q5_K, "k_mv_q5_K" },
     { T_Q6_K, "k_mv_q6_K" },
     { T_MXFP4, "k_mv_mxfp4" },
+    { T_NVFP4, "k_mv_nvfp4" },   // no GEMM: a prefill batch takes the multi-column matvec
     { T_IQ1_S, "k_mv_iq1_s" },
     { T_IQ1_M, "k_mv_iq1_m" },
     { T_IQ2_XXS, "k_mv_iq2_xxs" },
@@ -2647,10 +2651,13 @@ static bool metal_admit(model_t *m) {
         gguf_tensor *ws[] = { ly->wq, ly->wk, ly->wv, ly->wo,
                               ly->w_gate, ly->w_up, ly->w_down, ly->wq_gate,
                               ly->ple_gate, ly->ple_proj,
-                              ly->wqkv, ly->ssm_beta, ly->ssm_alpha, ly->ssm_out,
-                              ly->ssm_in };
+                              ly->wqkv, ly->ssm_beta, ly->ssm_alpha };
         for (size_t i = 0; i < sizeof(ws) / sizeof(*ws); i++)
             if (!metal_tensor_type_ok(ws[i], false)) return false;
+        gguf_tensor *scaled[] = { ly->ssm_in, ly->ssm_out, ly->w_up_shexp, ly->w_down_shexp,
+                                  ly->w_gate_shexp, ly->ffn_gate_inp_shexp };
+        for (size_t i = 0; i < sizeof(scaled) / sizeof(*scaled); i++)
+            if (!metal_tensor_type_ok_as(scaled[i], false, true)) return false;
     }
     return true;
 }
@@ -3466,11 +3473,38 @@ static bool metal_ensure_xsc(gpu_t *g, int n_col) {
     return true;
 }
 
+static void enc_mv_n_raw(gpu_t *g, id<MTLComputeCommandEncoder> e, model_t *m,
+                         gguf_tensor *w, id<MTLBuffer> x, NSUInteger x_off,
+                         id<MTLBuffer> y, NSUInteger y_off,
+                         int n_in, int n_out, id<MTLBuffer> bias,
+                         int n_col, int x_stride, int y_stride);
+static void enc_elem_n(gpu_t *g, id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> p, id<MTLBuffer> a,
+                       NSUInteger a_off, id<MTLBuffer> b, NSUInteger b_off, int n, int n_col, int a_stride,
+                       int b_stride);
+
+static void enc_scale_n(gpu_t *g, id<MTLComputeCommandEncoder> e, id<MTLBuffer> x, NSUInteger x_off,
+                        int n, float scale, int n_col, int stride);
+
+// Match mv_rows: multiply the completed dot by the companion before adding bias.
 static void enc_mv_n(gpu_t *g, id<MTLComputeCommandEncoder> e, model_t *m,
                      gguf_tensor *w, id<MTLBuffer> x, NSUInteger x_off,
                      id<MTLBuffer> y, NSUInteger y_off,
                      int n_in, int n_out, id<MTLBuffer> bias,
                      int n_col, int x_stride, int y_stride) {
+    if (w->scale == 1.0f) {
+        enc_mv_n_raw(g, e, m, w, x, x_off, y, y_off, n_in, n_out, bias, n_col, x_stride, y_stride);
+        return;
+    }
+    enc_mv_n_raw(g, e, m, w, x, x_off, y, y_off, n_in, n_out, nil, n_col, x_stride, y_stride);
+    enc_scale_n(g, e, y, y_off, n_out, w->scale, n_col, y_stride);
+    if (bias) enc_elem_n(g, e, g->p_add, y, y_off, bias, 0, n_out, n_col, y_stride, 0);
+}
+
+static void enc_mv_n_raw(gpu_t *g, id<MTLComputeCommandEncoder> e, model_t *m,
+                         gguf_tensor *w, id<MTLBuffer> x, NSUInteger x_off,
+                         id<MTLBuffer> y, NSUInteger y_off,
+                         int n_in, int n_out, id<MTLBuffer> bias,
+                         int n_col, int x_stride, int y_stride) {
     // The narrowest batches (2 and 3 columns) take the multi-column IDENTITY
     // matvec, not GEMM tiles that are mostly padding; 4 and up take the tiles.
     // Only prompt chunks and scoring reach this, none held to a solo step's
@@ -6754,7 +6788,6 @@ gpu_ink2 *gpu_ink2_bind(void) {
     for (size_t i = 0; i < sizeof(MV_KERNELS) / sizeof(*MV_KERNELS); i++)
         h->mv[MV_KERNELS[i].type] =
             mk_pipeline(dev, lib, [NSString stringWithUTF8String:MV_KERNELS[i].name]);
-    h->mv[T_NVFP4] = mk_pipeline(h->dev, h->lib, @"k_mv_nvfp4");
     h->mv[T_Q2_0] = mk_pipeline(h->dev, h->lib, @"k_mv_q2_0");
     h->attn_logits = mk_pipeline(h->dev, h->lib, @"k_ink2_logits");
     h->attn_values = mk_pipeline(h->dev, h->lib, @"k_ink2_weighted_values");

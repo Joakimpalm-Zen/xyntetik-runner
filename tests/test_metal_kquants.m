@@ -80,6 +80,7 @@ static void make_weights(int type, uint8_t *weights, int n_in, int n_out) {
     size_t block_size = ggml_type_size(type);
     int per_block = (type == T_Q4_0 || type == T_Q8_0 || type == T_Q4_1 ||
                      type == T_Q5_0 || type == T_Q5_1) ? 32 : 256;
+    if (type == T_NVFP4) per_block = 64;
     int n_block = n_in / per_block;
     for (int row = 0; row < n_out; row++) {
         uint8_t *row_data = weights + (size_t)row * row_size;
@@ -99,6 +100,14 @@ static void make_weights(int type, uint8_t *weights, int n_in, int n_out) {
             f16_t d = f32_to_f16(0.015625f * (1 + (row + block) % 4));
             f16_t dmin = f32_to_f16(0.0078125f * (1 + (row + 2 * block) % 4));
             switch (type) {
+            case T_NVFP4:
+                // The identity sweep covers all 256 scale bytes. Every
+                // sub-block contains all 16 E2M1 codes in nibble order.
+                for (int sub = 0; sub < 4; sub++) {
+                    b[sub] = (uint8_t)((row * n_block + block) * 4 + sub);
+                    for (int i = 0; i < 8; i++) b[4 + sub * 8 + i] = (uint8_t)(i | ((8 + i) << 4));
+                }
+                break;
             case T_Q2_K:
                 memcpy(b + 80, &d, sizeof d);
                 memcpy(b + 82, &dmin, sizeof dmin);
@@ -501,6 +510,13 @@ int main(void) {
             }
             [mv release]; [mm release];
         }
+        // NVFP4 uses the same matvec for decode and multi-column prefill.
+        id<MTLComputePipelineState> nv = make_pipeline(dev, lib, "k_mv_nvfp4");
+        if (nv) {
+            run_case(dev, queue, nv, T_NVFP4, false, 512, 8, 512, true);
+            run_case(dev, queue, nv, T_NVFP4, false, 320, 13, 17, false);
+        }
+        [nv release];
         const moe_kind moe_kinds[] = {
             { T_Q2_K, "q2_K" }, { T_Q3_K, "q3_K" }, { T_Q4_1, "q4_1" },
             { T_Q5_0, "q5_0" }, { T_Q5_1, "q5_1" }, { T_IQ2_XXS, "iq2_xxs" },
@@ -522,7 +538,7 @@ int main(void) {
         return 1;
     }
     printf("metal kernels: q2_K/q3_K/q4_K/q5_K/q6_K/q4_0/q4_1/q5_0/q5_1/q8_0/f16/f32 "
-           "+ the seven codebook i-quants, mv+mm shape sweep; q2_K/q3_K/q4_1/q5_0/q5_1/iq2_xxs MoE "
+           "+ the seven codebook i-quants, mv+mm shape sweep; NVFP4 matvec; q2_K/q3_K/q4_1/q5_0/q5_1/iq2_xxs MoE "
            "expert-offset parity (q4_1/q5_0/q5_1 with their boundary blocks) ok\n");
     return 0;
 }

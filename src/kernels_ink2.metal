@@ -42,28 +42,6 @@ kernel void k_mv_q2_0(MV_PARAMS) {
     MV_TAIL;
 }
 
-// NVFP4 uses one UE4M3 scale per sixteen E2M1 values. The per-expert
-// factor is applied to the completed dot by the caller.
-kernel void k_mv_nvfp4(MV_PARAMS) {
-    MV_HEAD;
-    int nb = a.n_in / 64;
-    device const uchar *rw = wb + a.w_off + (ulong)row * nb * 36;
-    float s = 0;
-    for (int b = 0; b < nb; b++) {
-        device const uchar *blk = rw + (ulong)b * 36;
-        for (int j = (int)tiisg; j < 64; j += 32) {
-            int sub = j / 16, k = j % 16;
-            int bits = blk[sub], exp = (bits >> 3) & 15, mant = bits & 7;
-            float d = bits == 127 ? 0.0f : exp == 0 ? ldexp((float)mant, -9)
-                                      : ldexp(1.0f + (float)mant / 8.0f, exp - 7);
-            int packed = blk[4 + sub * 8 + k % 8];
-            int code = (packed >> (k >= 8 ? 4 : 0)) & 15;
-            s += d * kv_mxfp4[code] * x[b * 64 + j];
-        }
-    }
-    MV_TAIL;
-}
-
 struct ink2_attn_args {
     uint pos, heads, kv_heads, dim;
     uint capacity, row_bytes, window, extent, keys, q8;

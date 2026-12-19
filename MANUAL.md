@@ -1686,7 +1686,7 @@ silently dropped branch.
 |---|---|
 | File format | GGUF v2/v3, mmap/file-mapped host weights, including standard local multi-part sets. |
 | Tokenizers | SPM and byte-level BPE with llama, qwen2/qwen35, smollm, afmoe, tekken, llama4/gpt-4o, Gemma, and GPT-2-family (including `granite-docling`) pre-tokenization rules. The qwen2 and qwen35 tokenizers apply the NFC normalizer Qwen's `tokenizer.json` declares, so decomposed text (`e` plus U+0301) tokenizes as the publisher's tokenizer does; a `clef` file uses Clef's own qwen2 split although its GGUF declares `qwen35`. |
-| Quantizations | `--info caps` lists the admitted tensor formats: the k-quant and legacy families plus MXFP4, NVFP4 (two-level, with its per-tensor scale companion applied) and the codebook i-quants (IQ1_S/M, IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_NL/XS). CUDA serves every one of them; Metal admits the codebook i-quants through its current dense kernels and retains separate NVFP4/MoE/layout refusals, naming the tensor and type that caused a fallback. |
+| Quantizations | `--info caps` lists the admitted tensor formats: the k-quant and legacy families plus MXFP4, NVFP4 (two-level, with its per-tensor scale companion applied) and the codebook i-quants (IQ1_S/M, IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_NL/XS). CUDA and Metal serve these dense formats. Metal checks per-tensor scales and expert layouts separately and names unsupported tensors on fallback. |
 | Transformer | RMSNorm, adjacent-pair and NeoX RoPE, grouped-query attention, SwiGLU/GELU/xIELU family paths, tied embeddings, dense and selected sparse MoE. |
 | Sampling | Greedy, temperature, top-k, top-p, min-p, repeat penalty, stop strings, JSON/schema constraints, speculative decoding. A NaN logit (a defect upstream) gets no probability in any build; if every candidate is NaN, the lowest id is returned and the sampler says so once. |
 | Context | Batched prefill, f16/q8 KV, linear/YaRN/llama-3 scaling, automatic extension. |
@@ -2025,10 +2025,12 @@ layout, tensor type, runtime, or capacity is unsupported.
 |---|---|
 | CPU | F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, MXFP4, NVFP4, and the codebook i-quants IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S |
 | CUDA | The whole CPU list (NVFP4 with its per-tensor scale companion applied in the kernel; the codebook i-quants with device twins of the CPU decoders, so a mixed-type file such as a GSQ-RCO or Unsloth dynamic quant is admitted whole) |
-| Metal | The CPU list without NVFP4 (the codebook i-quants with their own matvec and tiled-GEMM kernels, gated byte-identical to the CPU decoders and at logit precision on the fixture set) |
+| Metal | The CPU list for dense weights. The codebook i-quants have matvec and tiled GEMM kernels. NVFP4 uses a matrix-vector kernel for both prefill and decode. |
 
-On Metal a model that carries even one NVFP4 tensor runs on the CPU as a
-whole: the backend refuses it loudly, naming the tensor and type.
+Metal applies the per-tensor scale after the dot product and before bias
+for Mamba-2 and short-convolution input and output projections, DeltaNet
+output projections and shared experts. Scaled attention and dense FFN
+projections and NVFP4 routed experts keep the model on the CPU.
 
 **Per-tensor scale companions.** NVIDIA's ModelOpt NVFP4 export is two-level:
 a UE4M3 scale per 16 elements inside each block and one F32 `<base>.scale`
@@ -2043,8 +2045,8 @@ the companion in their tails, the same seam; verified against the CPU run on
 the two-level fixture and on a real Qwen3.5-4B NVFP4 file (`make test-cuda-nvfp4`:
 token-identical to the CPU and to upstream llama.cpp, logprobs within 8e-5;
 RTX 3070 decode 18.3 tok/s against 1.4 on its CPU, prefill not yet accelerated).
-A companion on any other tensor type, and every companion on Metal, keeps that
-tensor on the CPU, and `--merge-lora` refuses to fold a delta into one. One
+On CUDA a companion on any other tensor type keeps that tensor on the CPU.
+`--merge-lora` refuses to fold a delta into a scaled tensor. One
 caveat on files in the wild: ggml's `block_nvfp4` is 36 bytes per 64 elements
 (UE4M3 sub-block scales), and that is what upstream llama.cpp and the
 most-downloaded NVFP4 repositories write; at least one third-party quantizer

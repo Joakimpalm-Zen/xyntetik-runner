@@ -38,6 +38,8 @@
   Metal also runs the Nemotron-H MoE sigmoid router and squared-ReLU
   experts, including the shared expert, for up to 512 experts per block.
   Metal supports IQ2_XXS expert weights during prefill and decode.
+  Metal now decodes dense NVFP4 weights and applies the per-tensor scale
+  on recurrent and shared expert projections, including Nemotron 3.5 Bolt.
   It runs latent experts at their projected width and respects
   each block’s expert width. For models with different expert counts by block, `--info fit` and the
   memory warning now estimate the active weights separately for each block.

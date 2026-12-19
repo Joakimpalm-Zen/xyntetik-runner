@@ -2398,6 +2398,30 @@ constant float kv_mxfp4[16] = {
      0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
 };
 
+// NVFP4 uses one UE4M3 scale per sixteen E2M1 values (64-value blocks of 36 bytes: four scales, then the
+// codes). The second level, a per-tensor or per-expert factor, is applied to the completed dot by the
+// caller (enc_mv_n: dot * scale, before the bias, as the CPU's mv_rows). Both libraries compile it: the
+// Inkling one takes this source ahead of its own.
+kernel void k_mv_nvfp4(MV_PARAMS) {
+    MV_HEAD;
+    int nb = a.n_in / 64;
+    device const uchar *rw = wb + a.w_off + (ulong)row * nb * 36;
+    float s = 0;
+    for (int b = 0; b < nb; b++) {
+        device const uchar *blk = rw + (ulong)b * 36;
+        for (int j = (int)tiisg; j < 64; j += 32) {
+            int sub = j / 16, k = j % 16;
+            int bits = blk[sub], exp = (bits >> 3) & 15, mant = bits & 7;
+            float d = bits == 127 ? 0.0f : exp == 0 ? ldexp((float)mant, -9)
+                                      : ldexp(1.0f + (float)mant / 8.0f, exp - 7);
+            int packed = blk[4 + sub * 8 + k % 8];
+            int code = (packed >> (k >= 8 ? 4 : 0)) & 15;
+            s += d * kv_mxfp4[code] * x[b * 64 + j];
+        }
+    }
+    MV_TAIL;
+}
+
 kernel void k_mv_mxfp4(MV_PARAMS) {
     MV_HEAD;
     int nb = a.n_in / 32;
