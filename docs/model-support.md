@@ -432,7 +432,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>LFM2.5</b>, 4 models: CPU ✅ · CUDA n/a · Metal 🟨 5 of 6 · Train 🟨 5 of 6</summary>
+<summary><b>LFM2.5</b>, 4 models: CPU ✅ · CUDA n/a · Metal ✅ · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
@@ -445,7 +445,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 <tr><td><a href="#lfm2.5-350m-q4_k_m"><code>LFM2.5-350M-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/lfm2.5-350m-q4_k_m.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td><a href="#lfm2.5-350m-q8_0"><code>LFM2.5-350M-Q8_0.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/lfm2.5-350m-q8_0.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td colspan="5"><b>LFM2.5-8B-A1B (LiquidAI)</b></td></tr>
-<tr><td><a href="#lfm2.5-8b-a1b-q4_k_m"><code>LFM2.5-8B-A1B-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td></td><td>no: recurrent architecture (short convolution)</td></tr>
+<tr><td><a href="#lfm2.5-8b-a1b-q4_k_m"><code>LFM2.5-8B-A1B-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/lfm2.5-8b-a1b-q4_k_m.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 </tbody>
 </table>
 </details>
@@ -1851,15 +1851,15 @@ Text path, LiquidAI's own Q4_K_M of LFM2.5-8B-A1B, which fails the fidelity bar 
 - **Features claimed:** text. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** This file: load, publisher tokenizer agreement (0 of 721 corpus strings, 0 of the gold corpus's 107 passages and 0 of its vocabulary entries differ from tokenizer.json at 5dd22602 with runner #479 and #482), template conformance in text and tokens against the template the GGUF carries, and a chat answer at temperature 0 on the Metal laptop's CPU. Both publisher quantizations against LiquidAI's BF16 parent computed in float32 on the lab CPU lane (transformers 5.16.1, gold-logits.py, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, Runner CPU score files at bee195dd): Q8_0 0.0443 mean KLD / 93.7% top-1 / 97.6% margin-qualified, Q4_K_M 0.237 / 75.3% / 85.4%. File or engine, against the same gold: Runner on the publisher's BF16 GGUF 0.0078 / 97.3% / 100%, llama.cpp (36a0e2f) on the same Q8_0 0.0572 / 90.0% / 96.7%. The lfm2moe arithmetic is also checked against transformers' float32 on a converted random model (docs/compat-reports/lfm2.5-reference-2026-10-30/README.md). Record: docs/compat-reports/lfm2.5-8b-a1b-reference-2026-10-30/README.md.
 - **Context tested:** 4096.
-- **Known limitations:** CPU only: the GPU backends refuse lfm2moe by name and serve it on the CPU (its short-convolution layers are not checked there yet). A required or named tool choice takes the generic JSON envelope on this family. Licence: LFM Open License v1.0, which limits commercial use to entities with under US$10M annual revenue; the limit binds whoever runs the model.
-- **Still missing:** A GPU path; task quality and the native Python-call tool protocol on the real checkpoint (the raw-string parser is pinned on fixtures only). The Q8_0 and the BF16 GGUF are not rows.
+- **Known limitations:** CUDA builds run this file on CPU. A required or named tool choice takes the generic JSON envelope on this family. Licence: LFM Open License v1.0, which limits commercial use to entities with under US$10M annual revenue; the limit binds whoever runs the model. Automatic placement uses the CPU. Request all layers with `--gpu 99` for Metal. All 24 layers ran on Metal with `--gpu 99`. All 22 expert layers ran on device. With CPU routing fixed, the mean absolute logit difference was 2.26e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 141/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 0.00939). With `RUNNER_METAL_MM=0`, all 143 batched choices matched. Across 4,495 single-row predictions, 4,482 matched CPU exactly and one fell outside 0.5 nats. Replaying CPU expert choices restored that prediction. On a longer batched run, 1,276/1,279 choices were within 0.5 nats with independent routing and all 1,279 with replay. Across the 300 archived reference positions, Metal matched the top token by decoded spelling at 300/300 positions against the prior CPU run and 226/300 against the publisher's float32 reference. This quantization still falls short of the published fidelity threshold. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 1106 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal with `--gpu 99`.
+- **Still missing:** Task quality and the native Python-call tool protocol on the real checkpoint (the raw-string parser is pinned on fixtures only). The Q8_0 and the BF16 GGUF are not rows.
 - **Evidence:** [docs/compat-reports/1.7.1-2026-10-30-macos-arm64-lfm2.5-8b-a1b-q4_k_m.json](compat-reports/1.7.1-2026-10-30-macos-arm64-lfm2.5-8b-a1b-q4_k_m.json), [docs/compat-reports/lfm2.5-8b-a1b-reference-2026-10-30/README.md](compat-reports/lfm2.5-8b-a1b-reference-2026-10-30/README.md), [docs/compat-reports/lfm2.5-reference-2026-10-30/README.md](compat-reports/lfm2.5-reference-2026-10-30/README.md), [tests/compatibility/coverage.json](../tests/compatibility/coverage.json).
 - **Validation run:** on macos-arm64-metal, cpu backend; last run 1.22.0 on 2026-11-26.
 - **CPU:** ✅ v1.22.0 2026-11-26 on macos-arm64-metal at commit `a616bb8ecbea`, output sha256 `ccd198d40f5a19d5`, [pin](../tests/compatibility/tier-smoke/lfm2.5-8b-a1b-q4_k_m.macos-arm64-metal.cpu.txt)
 - **CUDA:** [n/a](../MANUAL.md#support-matrix): lfm2moe (short-convolution layers interleaved with GQA attention, routed experts) has no validated CUDA path; CUDA refuses it by name and the file runs on the CPU.
-- **Metal:** ☐ not run
-- **LoRA training:** no: recurrent architecture (short convolution) (runner 1.22.0, 2026-11-26).
-- **LoRA adapter serving:** no: --lora does not cover the short-convolution hybrid yet (lfm2moe) (runner 1.22.0, 2026-11-26).
+- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `a6ee96444d19`, output sha256 `ccd198d40f5a19d5`, [pin](../tests/compatibility/tier-smoke/lfm2.5-8b-a1b-q4_k_m.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-19).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
 
 ### Mellum2.1
 
