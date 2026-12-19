@@ -6455,12 +6455,12 @@
         "fp32_reference": "measured",
         "anchor": "openbmb's files against the BF16 parent at 98e79ba9 computed in float32 on the CPU (transformers 5.16.1, Qwen3_5MoeForCausalLM on the checkpoint's language-model weights through its own text_config, as transformers has no class for minicpmv4_7; float32 arithmetic cast at use per decoder block, gold-logits.py, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, Runner CPU score files): Q8_0 0.0088 mean KLD / 96.0% top-1 / 100.0% margin-qualified (median 0.0027); Q4_K_M 0.0594 / 88.3% / 95.4%. Tokenizer 0/721 corpus strings and 0/247,091 vocabulary entries against openbmb's tokenizer.json, which uses the qwen2 split (R4.27.5); template conformance against the file's own template under minicpmv-fixed (R4.27.6), the reasoning-history case accounted as a token-only deviation. Record: docs/compat-reports/minicpm-v-4.7-35b-a3b-2026-11-06/README.md.",
         "context": 4096,
-        "limitations": "CPU and CUDA for this file (36.9 GB: on a CUDA MIG slice, 1g.24gb, sm_120, the fitted split places 26 of 40 blocks on the device); Metal runs qwen35moe on toy models only. Text only: the vision tower and merger are not loaded, and image or video content is refused. The root files' template fixes thinking off (openbmb: not trained as a reasoning model), so enable_thinking has no effect on this file, as in llama.cpp; the thinking/ files carry the repository's template (minicpmv) and are not this row. The fidelity reference is transformers' Qwen3.5-MoE text model on the checkpoint's language-model weights: MiniCPM-V's own modeling code (not in transformers 5.16.1, not in the repository) was not run. The tokenizer reads with the qwen2 split by R4.27.5's rule, keyed on general.name 35a3_hf_v47_0923; a requant that rewrites it reads the qwen35 split. The publisher's Q4_K_M (0.0594) misses the bar. Licence: apache-2.0.",
+        "limitations": "On a CUDA MIG slice (1g.24gb, sm_120), the fitted split placed 26 of 40 blocks on the device. Text only: the vision tower and merger are not loaded, and image or video content is refused. The root files' template fixes thinking off (openbmb: not trained as a reasoning model), so enable_thinking has no effect on this file, as in llama.cpp; the thinking/ files carry the repository's template (minicpmv) and are not this row. The fidelity reference is transformers' Qwen3.5-MoE text model on the checkpoint's language-model weights: MiniCPM-V's own modeling code (not in transformers 5.16.1, not in the repository) was not run. The tokenizer reads with the qwen2 split by R4.27.5's rule, keyed on general.name 35a3_hf_v47_0923; a requant that rewrites it reads the qwen35 split. The publisher's Q4_K_M (0.0594) misses the bar. Licence: apache-2.0. All 40 layers ran on Metal. With expert choices fixed to the CPU's, the mean absolute logit difference was 2.28e-06 of the logit range (limit 0.001). Metal matched the CPU top token on 143/143 single-row and 140/143 batched predictions on `tests/fixtures/gold-corpus-2k.txt` (batched mean top-20 KLD 0.00178). At the archived reference positions, Metal matched the top token by decoded spelling at 287/300 positions against the publisher's float32 reference and 299/300 against the archived CPU run. All 241 positions with a publisher margin above 0.5 nats agreed. At the single mismatch with the archived CPU run (position 1,883), current CPU and Metal both chose the underscore. Across 4,495 predictions on the same corpus, 4,474 matched CPU. At prediction 948, Metal preferred a different token by 0.699 nats. The other 20 differences were within 0.5 nats. Replaying CPU routing for the first 979 predictions changed 14 of 313,280 expert slots and restored all 979 CPU choices. Against llama.cpp b344b48 on CPU, 139/143 Metal predictions matched exactly and 143/143 agreed within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 4207 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal. The resumed steps used 4,162 weights on Metal. They selected 15 fewer distinct layer-expert pairs than the full run, each with three projections. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "docs/compat-reports/minicpm-v-4.7-35b-a3b-2026-11-06/README.md",
           "tests/compatibility/coverage.json"
         ],
-        "missing": "A Metal run on a Mac that holds the file (36.9 GB), and the Windows CUDA host's cells; the thinking/ files (another template, minicpmv); the vision path; task quality and the tool protocol on the real checkpoint."
+        "missing": "The Windows CUDA host's cells; the thinking/ files (another template, minicpmv); the vision path; task quality and the tool protocol on the real checkpoint."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -6468,9 +6468,33 @@
       },
       "backends": {
         "metal": {
-          "kind": "limit",
-          "reason": "Not measured: Metal runs qwen35moe on toy models (make test-metal-qwen35moe, to the CPU's logits at 1e-5), but this file (36.9 GB) has not been run on a Mac that holds it.",
-          "matrix": "MANUAL.md#support-matrix"
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "c2e0d525f4d7521922512eeb2130a5e0acabb0dc",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "6041f75317b6c6c9ffd53143546de0b69c33de67d4bf2eaaa1f846b8e5ba882e",
+          "ran": "runner -m MiniCPM-V-4_7-35B-A3B-Q8_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/minicpm-v-4.7-35b-a3b-q8_0.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "55a9058709a0ff3cc52505e0da095a6ee73c489a54fc7423a5e2edcaf8b5fb29",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "c2e0d525f4d7521922512eeb2130a5e0acabb0dc",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
         },
         "cpu": {
           "kind": "gate",
@@ -6528,15 +6552,20 @@
       "vision_upstream": true,
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "MoE on a Gated DeltaNet model"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.14.0",
-        "date": "2026-11-06"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
+      },
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
       }
     },
     {
