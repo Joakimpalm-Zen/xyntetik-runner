@@ -496,23 +496,35 @@ TMM_DENSE_KERNEL(k_tmm_neon_f32, tmm_f32x4, tmm_f32x1, float, tmm_tail_add)
 TMM_DENSE_KERNEL(k_tmm_neon_f16, tmm_f16x4, tmm_f16x1, half, tmm_tail_add)
 TMM_DENSE_KERNEL(k_tmm_neon_bf16, tmm_bf16x4, tmm_bf16x1, ushort, tmm_tail_fma)
 
-// Q4_K (dot_q4_K_neon_xs): per 64-element chunk, the low nibbles' 32 against x and the high nibbles' against the next
-// 32, each in dot32f's shape, fused into one accumulator by d1 and d2; the min term apart, from each 32 x's sum in
-// sum32's shape, msum += m1 * sx1 + m2 * sx2 as the C compiler contracts it (the left product fused); at the end
-// vaddvq_f32(acc) - msum.
+// Q4_K (dot_q4_K_neon_xs) and Q5_K (dot_q5_K_neon_xs, the same shape plus a fifth bit plane): per 64-element chunk,
+// the low nibbles' 32 against x and the high nibbles' against the next 32, each in dot32f's shape, fused into one
+// accumulator by d1 and d2; the min term apart, from each 32 x's sum in sum32's shape, msum += m1 * sx1 + m2 * sx2 as
+// the C compiler contracts it (the left product fused); at the end vaddvq_f32(acc) - msum. Q5_K's code is the nibble
+// plus 16 where the chunk's bit of qh is set (u1 for the low nibbles, u2 for the high, both two bits higher each
+// chunk; qh is the block's same 32 bytes for every chunk), an integer below 32 converted exactly, as vaddq_u8 then
+// the widening does. One routine for both (tmm_qk_row): Q4_K's instance is the operations it always ran.
 static inline float4 tmm_n4(device const uchar *q, int hi) {
     return hi ? float4((float)(q[0] >> 4), (float)(q[1] >> 4), (float)(q[2] >> 4), (float)(q[3] >> 4))
               : float4((float)(q[0] & 0xF), (float)(q[1] & 0xF), (float)(q[2] & 0xF), (float)(q[3] & 0xF));
 }
-static inline float4 tmm_dot32n(device const uchar *q, int hi, device const float *x) {
-    float4 t0 = tmm_n4(q, hi) * tmm_x4(x);
-    float4 t1 = tmm_n4(q + 4, hi) * tmm_x4(x + 4);
-    float4 t2 = tmm_n4(q + 8, hi) * tmm_x4(x + 8);
-    float4 t3 = tmm_n4(q + 12, hi) * tmm_x4(x + 12);
-    t0 = fma(tmm_n4(q + 16, hi), tmm_x4(x + 16), t0);
-    t1 = fma(tmm_n4(q + 20, hi), tmm_x4(x + 20), t1);
-    t2 = fma(tmm_n4(q + 24, hi), tmm_x4(x + 24), t2);
-    t3 = fma(tmm_n4(q + 28, hi), tmm_x4(x + 28), t3);
+template <bool Q5>
+static inline float4 tmm_nq4(device const uchar *q, device const uchar *qh, int hi, uint u) {
+    if (!Q5) return tmm_n4(q, hi);
+    float4 v;
+    for (int k = 0; k < 4; k++)
+        v[k] = (float)((hi ? (uint)(q[k] >> 4) : (uint)(q[k] & 0xF)) + ((qh[k] & u) ? 16u : 0u));
+    return v;
+}
+template <bool Q5>
+static inline float4 tmm_dot32q(device const uchar *q, device const uchar *qh, int hi, uint u, device const float *x) {
+    float4 t0 = tmm_nq4<Q5>(q, qh, hi, u) * tmm_x4(x);
+    float4 t1 = tmm_nq4<Q5>(q + 4, qh + 4, hi, u) * tmm_x4(x + 4);
+    float4 t2 = tmm_nq4<Q5>(q + 8, qh + 8, hi, u) * tmm_x4(x + 8);
+    float4 t3 = tmm_nq4<Q5>(q + 12, qh + 12, hi, u) * tmm_x4(x + 12);
+    t0 = fma(tmm_nq4<Q5>(q + 16, qh + 16, hi, u), tmm_x4(x + 16), t0);
+    t1 = fma(tmm_nq4<Q5>(q + 20, qh + 20, hi, u), tmm_x4(x + 20), t1);
+    t2 = fma(tmm_nq4<Q5>(q + 24, qh + 24, hi, u), tmm_x4(x + 24), t2);
+    t3 = fma(tmm_nq4<Q5>(q + 28, qh + 28, hi, u), tmm_x4(x + 28), t3);
     return (t0 + t1) + (t2 + t3);
 }
 static inline float tmm_sum32(device const float *x) {
@@ -520,19 +532,18 @@ static inline float tmm_sum32(device const float *x) {
     float4 t2 = tmm_x4(x + 8) + tmm_x4(x + 24), t3 = tmm_x4(x + 12) + tmm_x4(x + 28);
     return tmm_hsum((t0 + t1) + (t2 + t3));
 }
-kernel void k_tmm_neon_q4_K(device const uchar *wb [[buffer(0)]], device const float *x [[buffer(1)]],
-                            device float *y [[buffer(2)]], constant tmm_args &a [[buffer(3)]],
-                            uint2 gid [[thread_position_in_grid]]) {
-    const int j = (int)gid.x, t = (int)gid.y;
-    if (j >= a.n_out || t >= a.nb) return;
-    device const uchar *r = wb + a.w_off + (ulong)j * a.row_bytes;
-    device const float *xc = x + (ulong)t * a.n_in;
+// block_q4_K: fp16 d, fp16 dmin, 12 scale bytes, 128 code bytes (144); block_q5_K: the same with 32 bytes of the
+// fifth bit (qh) after the scales, the codes at 48 (176)
+template <bool Q5>
+static inline float tmm_qk_row(device const uchar *r, device const float *xc, int n_in) {
+    const ulong bs = Q5 ? 176 : 144;
     float4 acc = float4(0.0f);
     float msum = 0.0f;
-    for (int i = 0; i < a.n_in / 256; i++) {
-        device const uchar *b = r + (ulong)i * 144, *s = b + 4, *q = b + 16;
+    for (int i = 0; i < n_in / 256; i++) {
+        device const uchar *b = r + (ulong)i * bs, *s = b + 4, *qh = b + 16, *q = b + (Q5 ? 48 : 16);
         const float d = (float)*(device const half *)b, dmin = (float)*(device const half *)(b + 2);
         device const float *xp = xc + i * 256;
+        uint u1 = 1, u2 = 2;
         for (int c = 0; c < 4; c++) {
             const int j0 = 2 * c, j1 = 2 * c + 1;
             uint sc0, mn0, sc1, mn1;
@@ -541,16 +552,32 @@ kernel void k_tmm_neon_q4_K(device const uchar *wb [[buffer(0)]], device const f
             if (j1 < 4) { sc1 = s[j1] & 63; mn1 = s[j1 + 4] & 63; }
             else { sc1 = (s[j1 + 4] & 0xF) | ((s[j1 - 4] >> 6) << 4); mn1 = (s[j1 + 4] >> 4) | ((s[j1] >> 6) << 4); }
             const float d1 = d * (float)sc0, m1 = dmin * (float)mn0, d2 = d * (float)sc1, m2 = dmin * (float)mn1;
-            const float4 t1 = tmm_dot32n(q, 0, xp), t2 = tmm_dot32n(q, 1, xp + 32);
+            const float4 t1 = tmm_dot32q<Q5>(q, qh, 0, u1, xp), t2 = tmm_dot32q<Q5>(q, qh, 1, u2, xp + 32);
             const float sx1 = tmm_sum32(xp), sx2 = tmm_sum32(xp + 32);
             acc = fma(t1, float4(d1), acc);
             acc = fma(t2, float4(d2), acc);
             msum = msum + fma(m1, sx1, m2 * sx2);
             q += 32;
             xp += 64;
+            u1 <<= 2;
+            u2 <<= 2;
         }
     }
-    y[(ulong)t * a.n_out + j] = tmm_hsum(acc) - msum;
+    return tmm_hsum(acc) - msum;
+}
+kernel void k_tmm_neon_q4_K(device const uchar *wb [[buffer(0)]], device const float *x [[buffer(1)]],
+                            device float *y [[buffer(2)]], constant tmm_args &a [[buffer(3)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    const int j = (int)gid.x, t = (int)gid.y;
+    if (j >= a.n_out || t >= a.nb) return;
+    y[(ulong)t * a.n_out + j] = tmm_qk_row<false>(wb + a.w_off + (ulong)j * a.row_bytes, x + (ulong)t * a.n_in, a.n_in);
+}
+kernel void k_tmm_neon_q5_K(device const uchar *wb [[buffer(0)]], device const float *x [[buffer(1)]],
+                            device float *y [[buffer(2)]], constant tmm_args &a [[buffer(3)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    const int j = (int)gid.x, t = (int)gid.y;
+    if (j >= a.n_out || t >= a.nb) return;
+    y[(ulong)t * a.n_out + j] = tmm_qk_row<true>(wb + a.w_off + (ulong)j * a.row_bytes, x + (ulong)t * a.n_in, a.n_in);
 }
 
 // Q6_K (dot_q6_K_neon): per 128-element half and 16-element base, four sixteens of codes in dot16f's shape (two

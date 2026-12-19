@@ -2248,7 +2248,7 @@ static int metal_products_gate(model_t *m) {
         { T_Q8_0, "q8_0", {0, -1}, true }, { T_Q4_0, "q4_0", {0, -1}, true },
         { T_Q4_1, "q4_1", {0, 2}, true },   // flint's published type (vec_dot's generic block decode)
         { T_Q4_K, "q4_K", {0, 2}, true }, { T_Q6_K, "q6_K", {208, -1}, true },
-        { T_Q5_K, "q5_K", {0, 2}, false }, { T_IQ3_S, "iq3_s", {0, -1}, false },
+        { T_Q5_K, "q5_K", {0, 2}, true }, { T_IQ3_S, "iq3_s", {0, -1}, false },
     };
     static const struct { int n_in, n_out, B; } SH[] = {
         { 256, 1, 1 }, { 256, 7, 8 }, { 256, 33, 9 }, { 768, 100, 16 }, { 512, 100, 77 },
