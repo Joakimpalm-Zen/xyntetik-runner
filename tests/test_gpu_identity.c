@@ -138,6 +138,13 @@ static int g_gpu_layers = 0;
 
 // set by run(): the model's routed experts a token, 0 for a dense model
 static int g_expert_used;
+static bool g_ink2;
+
+// Inkling owns its device handle outside m->gpu. Other architectures still
+// require the ordinary backend here, even if they can offload a few products.
+static bool identity_device(const model_t *m) {
+    return m->ink2 ? model_uses_gpu(m) : m->gpu != NULL;
+}
 
 // Deliberately not the tolerance-gate corpus: this runs on toy fixtures whose
 // vocabularies are tiny, so the text only has to tokenize, not to be prose.
@@ -213,10 +220,11 @@ static float *run(const char *path, int gpu_mode, int *n_vocab_out,
         fprintf(stderr, "cannot load %s\n", path);
         return NULL;
     }
-    *used_gpu = m.gpu != NULL;
+    g_ink2 = m.ink2 != NULL;
+    *used_gpu = identity_device(&m);
     *n_vocab_out = m.n_vocab;
     g_expert_used = m.n_expert > 0 ? m.n_expert_used : 0;
-    const bool loaded_on_gpu = m.gpu != NULL;
+    const bool loaded_on_gpu = *used_gpu;
     // R4.50.5: a GPU_ID_KV cache the load did not take (it keeps f16 with a
     // note: a head width the format's blocks do not divide, or a backend
     // without its kernels) would compare f16 rows under that cache's name
@@ -247,7 +255,7 @@ static float *run(const char *path, int gpu_mode, int *n_vocab_out,
     // it compared the CPU with itself for the rest of the steps. That is a
     // failure of the device route, not a skip: the Q3_K decode GEMV faulted
     // on every misaligned block this way and the comparison still read ok.
-    if (loaded_on_gpu && !m.gpu) g_fell_back = true;
+    if (loaded_on_gpu && !identity_device(&m)) g_fell_back = true;
     if (g_cap && !kvs_capture_take(g_cap, &m)) {
         fprintf(stderr, "kv tap: the stored rows could not be captured\n");
         model_free(&m);
@@ -685,6 +693,11 @@ int main(int argc, char **argv) {
     float *cpu = run(path, GPU_OFF, &nv_cpu, &cpu_used_gpu, toks, n_tok);
     model_moe_pin_record(false);
     if (!cpu) { printf("gpu-identity: FAILED (cpu run)\n"); return 1; }
+    if (cpu_used_gpu) {
+        printf("FAIL: the CPU comparison ran on the device\ngpu-identity: FAILED\n");
+        free(cpu);
+        return 1;
+    }
     g_cap = straddles ? &cap_dev : NULL;
     float *gpu = run(path, GPU_AUTO, &nv_gpu, &gpu_used_gpu, toks, n_tok);
     g_cap = NULL;
@@ -865,7 +878,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (!g_expert_used) {
+    // Inkling routes inside its own loop. The generic MoE recorder has
+    // no choices to replay. Hold the actual routed output to the stricter
+    // direct limit and fail on a miss, even when an expert choice changes.
+    if (!g_expert_used || g_ink2) {
+        if (g_ink2) printf("  inkling2_loop: direct comparison with free routing\n");
         int rc = compare_logits(cpu, gpu, nv_cpu, STEPS, gpu_dev_limit(GPU_DEV_FRAC), true, false);
         free(cpu); free(gpu);
         return rc;

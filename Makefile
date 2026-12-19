@@ -2533,9 +2533,14 @@ endif
 # The shared harness tests the Metal handle, float32 contraction, and
 # prefill/decode parity for the formats exercised by the tiny Inkling files.
 .PHONY: test-inkling2-metal
-test-inkling2-metal: $(TEST_INKLING2_CUDA) $(INKLING2_TINY_CUDA)
+test-inkling2-metal: $(TEST_GPU_ID) $(TEST_INKLING2_CUDA) $(INKLING2_TINY_CUDA)
 ifeq ($(GPU_BACKEND_DEF),-DRUNNER_GPU_METAL)
 	./$(TEST_INKLING2_CUDA) $(INKLING2_TINY_CUDA)
+	@set -e; for f in test-inkling2-tiny-q8_0.gguf test-inkling2-wide-q6k.gguf; do \
+	  result=$$($(GPU_ID_TIGHT) ./$(TEST_GPU_ID) $$f 99 32 2>&1) || { printf '%s\n' "$$result"; exit 1; }; \
+	  printf '%s\n' "$$result" | grep -q 'gpu-identity: ok (mean' || { printf '%s\n' "$$result"; exit 1; }; \
+	  echo "$$f: $$(printf '%s\n' "$$result" | tail -1)"; \
+	done
 else
 	@echo "inkling2 metal: SKIP (Metal-only backend)"
 endif
