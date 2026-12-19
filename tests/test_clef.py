@@ -373,22 +373,22 @@ def test_gpu_matches_cpu(runner_bin, clef_model):
 
 
 def test_metal_offload_is_whole_or_cpu(runner_bin, clef_model):
-    """Metal holds a Clef backbone whole or leaves it on the CPU. A recurrent
-    model takes no partial split there (a host suffix would fold the state the
-    device prefix also folds), and a clef file's head tensors are stored after
-    its layers, so no file prefix wraps a layer split either. Asked for 2 of
-    the 4 layers, the load says the request is ignored and the whole model
-    runs on the device; a device too small for the whole model says so and
-    the CPU answers, with the CPU's own bytes."""
+    """The device and host cannot share a recurrent state across a layer
+    split. A cap below the backbone depth and a working set too small for it
+    both preserve the CPU decisions exactly. A full request uses Metal."""
     if _gpu_backend(runner_bin) != "metal":
         pytest.skip("the Metal backend's offload rule")
     reqs = [traced(record(rid)) for rid in GPU_RECORDS]
     _, cpu = systemone(runner_bin, clef_model, reqs)
     p, half = device_systemone(runner_bin, clef_model, reqs, gpu="2")
-    assert b"--gpu-layers ignored" in p.stderr and b"forbids a partial split" in p.stderr, \
-        p.stderr.decode(errors="replace")
+    err = p.stderr.decode(errors="replace")
+    assert p.returncode == 0, err
+    assert "cannot use a partial split on Metal" in err and "--gpu 4" in err and "using CPU" in err, err
+    assert DEVICE_LINE["metal"] not in p.stderr, err
+    assert half == cpu
+    p, full = device_systemone(runner_bin, clef_model, reqs, gpu="4")
     assert_on_device(p, "metal")
-    assert_same_decisions(cpu, half, 5e-4)
+    assert_same_decisions(cpu, full, 5e-4)
     p, small = device_systemone(runner_bin, clef_model, reqs,
                                 env={"RUNNER_TEST_METAL_WORKING_SET_MB": "1"})
     err = p.stderr.decode(errors="replace")
