@@ -7166,6 +7166,7 @@ static bool tm_mm_neon(train_mtl *t, id<MTLBuffer> w, uint64_t off, int type, co
 
 bool gpu_train_mm(model_t *m, const gguf_tensor *w, const float *x, int x_stride, float *y, int y_stride,
                   int n_in, int n_out, const float *bias, int nb) {
+    @autoreleasepool {
     train_mtl *t = m ? m->train_gpu : NULL;
     if (!t || !m->train_dev || !w || !x || !y || nb < 1 || x_stride < n_in || y_stride < n_out) return false;
     // the slot is copied under the lock (another call's tm_take may move t->seen) and its buffer held for the call
@@ -7188,6 +7189,7 @@ bool gpu_train_mm(model_t *m, const gguf_tensor *w, const float *x, int x_stride
     tm_account(t);
     pthread_mutex_unlock(&t->lock);
     return ok;
+    }
 }
 
 unsigned gpu_train_mm_parts(model_t *m, const gpu_mm_part *p, int np, const float *x, int x_stride, int n_in,
