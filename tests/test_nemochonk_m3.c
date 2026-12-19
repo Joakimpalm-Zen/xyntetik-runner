@@ -22,6 +22,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef RUNNER_GPU_METAL
+#define NC_TEST_DEVICE "Metal"
+#else
+#define NC_TEST_DEVICE "sm_120 CUDA"
+#endif
+
 static uint16_t f32_to_bf16_t(float f) {
     uint32_t u;
     memcpy(&u, &f, 4);
@@ -211,21 +217,21 @@ static void test_mxfp4_canonical_zero_ulp(void) {
         }
     }
 
-    bool ran_cuda = nc_test_mxfp4_expert_cuda(w1, w2, zq, out_cuda, lat, n_ff);
-    if (ran_cuda) {
+    bool ran_device = nc_test_mxfp4_expert_cuda(w1, w2, zq, out_cuda, lat, n_ff);
+    if (ran_device) {
         for (int i = 0; i < lat; i++) {
             uint32_t ur, uc;
             memcpy(&ur, &out_ref[i], 4);
             memcpy(&uc, &out_cuda[i], 4);
             if (ur != uc) {
-                fprintf(stderr, "FAIL: MXFP4 ref vs sm_120 CUDA mismatch at %d: ref=%08x (%g) cuda=%08x (%g)\n",
+                fprintf(stderr, "FAIL: MXFP4 ref vs " NC_TEST_DEVICE " mismatch at %d: ref=%08x (%g) device=%08x (%g)\n",
                         i, ur, out_ref[i], uc, out_cuda[i]);
                 assert(ur == uc);
             }
         }
     }
     printf("ok: MXFP4 x canonical-Q8 768->4096->768 0-ULP parity (ref == SIMD%s)\n",
-           ran_cuda ? " == sm_120 CUDA" : ", no sm_120 device");
+           ran_device ? " == " NC_TEST_DEVICE : ", device comparison unavailable");
 
     free(w1); free(w2); free(z_in); free(zq);
     free(out_ref); free(out_simd); free(out_cuda);
@@ -319,8 +325,8 @@ static void test_gdp_recurrence_and_wy(void) {
     assert(max_wy_o < 1e-5f && max_wy_s < 1e-5f);
 
     // Test sm_120 register-fused CUDA kernel in two stateful halves (T=12 then T=12)
-    bool ran_cuda = nc_test_gdp_recur_cuda(q, k, v, dec, bet, gate, nrm, S_cuda, O_cuda, 1e-5f, H, K, V, 12, true);
-    if (ran_cuda) {
+    bool ran_device = nc_test_gdp_recur_cuda(q, k, v, dec, bet, gate, nrm, S_cuda, O_cuda, 1e-5f, H, K, V, 12, true);
+    if (ran_device) {
         bool ok2 = nc_test_gdp_recur_cuda(
             q + 12 * H * K,
             k + 12 * 3 * H * K,
@@ -337,7 +343,7 @@ static void test_gdp_recurrence_and_wy(void) {
             memcpy(&ur, &O_ref[i], 4);
             memcpy(&uc, &O_cuda[i], 4);
             if (ur != uc) {
-                fprintf(stderr, "O mismatch at i=%zu (t=%zu,h=%zu,v=%zu): ref=%08x (%.9g) cuda=%08x (%.9g) diff=%.9g\n",
+                fprintf(stderr, "O mismatch at i=%zu (t=%zu,h=%zu,v=%zu): ref=%08x (%.9g) device=%08x (%.9g) diff=%.9g\n",
                         i, i / (size_t)(H * V), (i / (size_t)V) % (size_t)H, i % (size_t)V,
                         ur, O_ref[i], uc, O_cuda[i], O_ref[i] - O_cuda[i]);
                 break;
@@ -348,7 +354,7 @@ static void test_gdp_recurrence_and_wy(void) {
             memcpy(&ur, &S_ref[i], 4);
             memcpy(&uc, &S_cuda[i], 4);
             if (ur != uc) {
-                fprintf(stderr, "S mismatch at i=%zu: ref=%08x (%.9g) cuda=%08x (%.9g) diff=%.9g\n",
+                fprintf(stderr, "S mismatch at i=%zu: ref=%08x (%.9g) device=%08x (%.9g) diff=%.9g\n",
                         i, ur, S_ref[i], uc, S_cuda[i], S_ref[i] - S_cuda[i]);
                 break;
             }
@@ -358,7 +364,7 @@ static void test_gdp_recurrence_and_wy(void) {
     }
     printf("ok: Depth-3 GDP H=24,K=128,V=64 parity (WY max_diff=%.2e%s)\n",
            (double)(max_wy_o > max_wy_s ? max_wy_o : max_wy_s),
-           ran_cuda ? ", sm_120 register-fused CUDA == C-ref 0-ULP" : "");
+           ran_device ? ", " NC_TEST_DEVICE " == C-ref 0-ULP" : "");
 
     free(q); free(k); free(v); free(dec); free(bet); free(gate); free(nrm);
     free(S_ref); free(O_ref); free(S_wy); free(O_wy); free(S_cuda); free(O_cuda);
@@ -368,7 +374,8 @@ static void test_gdp_recurrence_and_wy(void) {
 // 3. End-to-end synthetic NemoChonk GGUF forward pass:
 //    W=1 solo decode == T=16 batched keep-forward == --hot-experts {0,3,6,12,16} == --gpu off
 // -----------------------------------------------------------------------------
-static void run_model_arm(const char *gguf_path, int hot_exp, bool gpu_off, bool solo_steps,
+// returns whether the engine ran on a device (model_nemochonk_cuda)
+static bool run_model_arm(const char *gguf_path, int hot_exp, bool gpu_off, bool solo_steps,
                           const int32_t *toks, int n_toks, float *out_all, int n_vocab) {
     model_t m;
     memset(&m, 0, sizeof m);
@@ -403,10 +410,135 @@ static void run_model_arm(const char *gguf_path, int hot_exp, bool gpu_off, bool
             memcpy(out_all + (size_t)t * (size_t)n_vocab, lg, sizeof(float) * (size_t)n_vocab);
         }
     }
+    const bool on_device = model_nemochonk_cuda(&m);
     model_free(&m);
+    return on_device;
 }
 
+#ifdef RUNNER_GPU_METAL
+// The first two squares sum to 1 + 2^-24, a binary32 midpoint. Each
+// following 2^-54 rounds away in binary64. In reverse order the five
+// small squares together move the sum above the midpoint. With epsilon
+// one binary32 ulp at 1/256 the rounded inverse RMS values differ.
+static void test_metal_norm_order(gpu_nc *g) {
+    enum { D = 256, T = 2 };
+    float x[3 * D * T] = {0}, out[D * T];
+    uint16_t w[D], read[3] = { 0x3f80, 0, 0 };
+    for (int i = 0; i < D; ++i) w[i] = 0x3f80;  // bfloat16 one
+    uint64_t dx, dw, dr, dy;
+    assert(gpu_nc_alloc(g, &dx, sizeof x) && gpu_nc_alloc(g, &dw, sizeof w));
+    assert(gpu_nc_alloc(g, &dr, sizeof read) && gpu_nc_alloc(g, &dy, sizeof out));
+    assert(gpu_nc_htod(g, dw, w, sizeof w) && gpu_nc_htod(g, dr, read, sizeof read));
+    float eps = 0x1p-31f;
+    int width = D, rows = T;
+    void *plain[] = { &dx, &dw, &dy, &eps, &width, &rows };
+    void *hc[] = { &dx, &dr, &dw, &dy, &eps, &width, &rows };
+    for (int h = 0; h <= 1; ++h) {
+        memset(x, 0, sizeof x);
+        int end = (h ? 4 : 2) * D - 1;
+        x[0] = x[end] = 1.0f;
+        x[1] = x[end - 1] = 0x1p-12f;
+        for (int i = 2; i < 7; ++i) x[i] = x[end - i] = 0x1p-27f;
+        assert(gpu_nc_htod(g, dx, x, sizeof x));
+        assert(gpu_nc_launch(g, h ? GPU_NC_K_HC_READ : GPU_NC_K_RMSNORM,
+                             T, 1, 1, 256, 1, 1, 0, 0, h ? hc : plain));
+        assert(gpu_nc_dtoh(g, out, dy, sizeof out));
+        assert(out[0] == 16.0f && out[2 * D - 1] == 0x1.fffffcp+3f);
+    }
+    gpu_nc_free_ptr(g, dx);
+    gpu_nc_free_ptr(g, dw);
+    gpu_nc_free_ptr(g, dr);
+    gpu_nc_free_ptr(g, dy);
+    puts("ok: both Metal RMS reductions distinguish opposite orders at a rounding midpoint");
+}
+
+// The published router has 512 candidates, ten picks and 768 latent
+// values. All sigmoid scores are 1/2 here. The bias changes selection
+// alone, so a scale of ten gives each winner exactly unit weight.
+static void test_metal_router(gpu_nc *g) {
+    enum { E = 512, K = 10, L = 768 };
+    uint16_t perm[E], slots[K];
+    float logits[E] = {0}, bias[E] = {0}, z[L] = {0}, weights[K];
+    nc_q8_block blocks[L / 32], expected[L / 32] = {0};
+    for (int i = 0; i < E; ++i) perm[i] = (uint16_t)(E - 1 - i);
+    bias[511] = 2.0f;
+    bias[255] = bias[256] = 1.0f;
+    z[L - 32] = 127.0f;
+    z[L - 1] = -127.0f;
+    expected[L / 32 - 1].d = 1.0f;
+    expected[L / 32 - 1].qs[0] = 127;
+    expected[L / 32 - 1].qs[31] = -127;
+    uint64_t dl, db, dp, dz, ds, dw, dq;
+    assert(gpu_nc_alloc(g, &dl, sizeof logits) && gpu_nc_alloc(g, &db, sizeof bias));
+    assert(gpu_nc_alloc(g, &dp, sizeof perm) && gpu_nc_alloc(g, &dz, sizeof z));
+    assert(gpu_nc_alloc(g, &ds, sizeof slots) && gpu_nc_alloc(g, &dw, sizeof weights));
+    assert(gpu_nc_alloc(g, &dq, sizeof blocks));
+    assert(gpu_nc_htod(g, dl, logits, sizeof logits) && gpu_nc_htod(g, dp, perm, sizeof perm));
+    assert(gpu_nc_htod(g, dz, z, sizeof z) && gpu_nc_htod(g, db, bias, sizeof bias));
+    float scale = 10.0f;
+    int ne = E, k = K, width = L, rows = 1;
+    const int picks[K] = { 511, 255, 256, 0, 1, 2, 3, 4, 5, 6 };
+    for (int biased = 1; biased >= 0; --biased) {
+        uint64_t b = biased ? db : 0;
+        void *args[] = { &dl, &b, &dp, &dz, &ds, &dw, &dq, &scale, &ne, &k, &width, &rows };
+        assert(gpu_nc_launch(g, GPU_NC_K_MOE_ROUTE, 1, 1, 1, 256, 1, 1, 0, 0, args));
+        assert(gpu_nc_dtoh(g, slots, ds, sizeof slots) && gpu_nc_dtoh(g, weights, dw, sizeof weights));
+        assert(gpu_nc_dtoh(g, blocks, dq, sizeof blocks));
+        for (int i = 0; i < K; ++i) {
+            assert(slots[i] == perm[biased ? picks[i] : i]);
+            assert(weights[i] == 1.0f);
+        }
+        assert(!memcmp(blocks, expected, sizeof blocks));
+    }
+    const uint64_t bufs[] = { dl, db, dp, dz, ds, dw, dq };
+    for (size_t i = 0; i < sizeof bufs / sizeof *bufs; ++i) gpu_nc_free_ptr(g, bufs[i]);
+    puts("ok: Metal 512-way router, ties, bias, permutation and canonical Q8");
+}
+
+// Handles belong to one device context. An interior slice may reach the
+// last byte of a live allocation, but cannot cross it or survive its free.
+static void test_metal_buffer_lifetime(void) {
+    const char *sw = getenv("RUNNER_TEST_NC_METAL");
+    if (!sw || strcmp(sw, "1")) return;
+    gpu_nc *a = gpu_nc_open(), *b = gpu_nc_open();
+    assert(a && b);
+    test_metal_norm_order(a);
+    test_metal_router(a);
+    long start = gpu_live_buffers();
+    uint64_t x = 0, y = 0, z = 1;
+    assert(gpu_nc_alloc(a, &x, 16) && gpu_nc_alloc(b, &y, 16));
+    assert(gpu_live_buffers() == start + 2);
+    uint32_t v[4] = { 11, 22, 33, 44 }, got[4] = {0};
+    assert(gpu_nc_htod(a, x, v, sizeof v));
+    assert(!gpu_nc_dtoh(b, got, x, sizeof got));
+    assert(!gpu_nc_memset_zero(a, y, 4));
+    assert(!gpu_nc_alloc(a, &z, SIZE_MAX) && z == 0);
+    assert(!gpu_nc_htod(a, x + 13, v, 4));
+    assert(!gpu_nc_dtoh(a, got, x + 16, 1));
+    assert(!gpu_nc_dtoh(a, got, x + 1, SIZE_MAX));
+    assert(!gpu_nc_dtod_async(a, x + 8, x, 9, 0));
+    assert(gpu_nc_dtod_async(a, x + 4, x, 12, 1));
+    assert(gpu_nc_memset_zero(a, x + 12, 4));
+    assert(gpu_nc_dtoh_async(a, got, x, sizeof got, 1) && gpu_nc_sync(a));
+    assert(got[0] == 11 && got[1] == 11 && got[2] == 22 && got[3] == 0);
+    gpu_nc_free_ptr(a, x);
+    assert(!gpu_nc_dtoh(a, got, x, 1));
+    assert(gpu_nc_alloc(a, &z, 16) && z != x);
+    gpu_nc_free_ptr(a, x);
+    assert(gpu_live_buffers() == start + 2);
+    assert(gpu_nc_htod_async(a, z, v, sizeof v, 0));
+    gpu_nc_free_ptr(a, z);
+    gpu_nc_close(a);
+    gpu_nc_close(b);  // close owns the remaining allocation
+    assert(gpu_live_buffers() == 0);
+    puts("ok: Metal buffer ownership, slice bounds and teardown");
+}
+#endif
+
 static void test_end_to_end_hot_warm_invariance(void) {
+#ifdef RUNNER_GPU_METAL
+    test_metal_buffer_lifetime();
+#endif
     char dir_tmpl[] = "/tmp/test-nemochonk-m3-XXXXXX";
     char *dir = mkdtemp(dir_tmpl);
     assert(dir);
@@ -596,6 +728,32 @@ static void test_end_to_end_hot_warm_invariance(void) {
     // Arm 7: --gpu off (100% CPU multi-threaded execution) -> ALSO 0-ULP bit-identical!
     run_model_arm(out_path, 0, true, false, toks, n_toks, lg_arm, V);
     assert(memcmp(lg_base, lg_arm, sizeof(float) * total_f) == 0);
+
+#ifdef RUNNER_GPU_METAL
+    // The Metal device path under its test-only admission (RUNNER_TEST_NC_METAL=1): the trunk on the device and the
+    // routed experts on the CPU (--hot-experts 0; it has no expert kernels yet), solo decode and batched prefill.
+    // Each must have run on the device and give the CPU's logits, 0 ULP.
+    {
+        const char *sw = getenv("RUNNER_TEST_NC_METAL");
+        if (sw && !strcmp(sw, "1")) {
+            for (int solo = 0; solo < 2; solo++) {
+                const bool dev = run_model_arm(out_path, 0, false, solo != 0, toks, n_toks, lg_arm, V);
+                assert(dev);
+                if (memcmp(lg_base, lg_arm, sizeof(float) * total_f) != 0) {
+                    size_t nd = 0;
+                    for (size_t i = 0; i < total_f; i++)
+                        if (memcmp(&lg_base[i], &lg_arm[i], 4) != 0 && nd++ < 5)
+                            fprintf(stderr, "FAIL: metal %s idx %zu (token %zu): cpu=%a metal=%a\n",
+                                    solo ? "solo" : "batched", i, i / (size_t)V, lg_base[i], lg_arm[i]);
+                    fprintf(stderr, "FAIL: metal %s: %zu of %zu logits differ from the CPU\n",
+                            solo ? "solo" : "batched", nd, total_f);
+                    assert(0);
+                }
+            }
+            printf("ok: Metal device trunk (experts on the CPU) == CPU 0-ULP, solo and batched\n");
+        }
+    }
+#endif
 
     // An all-hot request with --gpu off must still count every MoE layer on the host.
     run_model_arm(out_path, E, true, true, toks, n_toks, lg_arm, V);

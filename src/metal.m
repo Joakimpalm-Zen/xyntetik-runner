@@ -1730,7 +1730,10 @@ unsigned long gpu_kernel_dispatches(const char *kernel) {
 // CUDA-only route; present so its gate links and reports 'never here'.
 unsigned long gpu_splitk_dispatches(void) { return 0; }
 unsigned long gpu_splitk_twin_dispatches(void) { return 0; }
-long gpu_live_buffers(void) { return -1; }
+static _Atomic long g_nc_live;               // NemoChonk device buffers alive
+static _Atomic bool g_nc_tracked;            // a handle has opened: gpu_live_buffers counts them
+// -1 (nothing tracked) until a NemoChonk device handle opens; from then, the NemoChonk device buffers alive
+long gpu_live_buffers(void) { return g_nc_tracked ? (long)g_nc_live : -1; }
 const char *gpu_module_failure(void) { return NULL; }
 static bool metal_attn_gqa_on(void) {
     static _Atomic int v = -1;
@@ -8525,24 +8528,782 @@ bool gpu_ink2_attn(gpu_ink2 *h, gpu_ink2_kv *kv, int app, int T, const int *pos,
     }
 }
 
-gpu_nc *gpu_nc_open(void) { return NULL; }
-void    gpu_nc_close(gpu_nc *g) { (void)g; }
-bool    gpu_nc_activate(gpu_nc *g) { (void)g; return false; }
-bool    gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes) { (void)g; if (dptr) *dptr = 0; (void)nbytes; return false; }
-void    gpu_nc_free_ptr(gpu_nc *g, uint64_t dptr) { (void)g; (void)dptr; }
-void   *gpu_nc_host_alloc(gpu_nc *g, size_t nbytes, bool *pinned_out) { (void)g; if (pinned_out) *pinned_out = false; return nbytes ? malloc(nbytes) : NULL; }
-void    gpu_nc_host_free(gpu_nc *g, void *ptr, bool pinned) { (void)g; (void)pinned; free(ptr); }
-bool    gpu_nc_htod(gpu_nc *g, uint64_t dst, const void *src, size_t nbytes) { (void)g; (void)dst; (void)src; (void)nbytes; return false; }
-bool    gpu_nc_htod_async(gpu_nc *g, uint64_t dst, const void *src, size_t nbytes, int stream_id) { (void)g; (void)dst; (void)src; (void)nbytes; (void)stream_id; return false; }
-bool    gpu_nc_dtoh(gpu_nc *g, void *dst, uint64_t src, size_t nbytes) { (void)g; (void)dst; (void)src; (void)nbytes; return false; }
-bool    gpu_nc_dtoh_async(gpu_nc *g, void *dst, uint64_t src, size_t nbytes, int stream_id) { (void)g; (void)dst; (void)src; (void)nbytes; (void)stream_id; return false; }
-bool    gpu_nc_dtod_async(gpu_nc *g, uint64_t dst, uint64_t src, size_t nbytes, int stream_id) { (void)g; (void)dst; (void)src; (void)nbytes; (void)stream_id; return false; }
-bool    gpu_nc_memset_zero(gpu_nc *g, uint64_t dst, size_t nbytes) { (void)g; (void)dst; (void)nbytes; return false; }
-bool    gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
-                      unsigned bx, unsigned by, unsigned bz, unsigned smem,
-                      int stream_id, void **args) {
-    (void)g; (void)kid; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; (void)smem; (void)stream_id; (void)args;
+// NemoChonk's device interface (gpu.h gpu_nc_*) on the Apple GPU: kernels_nc.metal's kernels, each its CUDA twin's
+// arithmetic to the bit, behind the same driver-style calls cuda.c serves, so nemochonk_model.c runs one engine on
+// either device. Admission is test-only while the device path is partial (RUNNER_TEST_NC_METAL=1; removed when the
+// whole path runs on the device and real Metal admission takes it): without the switch gpu_nc_open returns NULL and
+// the engine stays on the CPU, as before. Memory: every gpu_nc_alloc is one shared buffer, retained until
+// gpu_nc_free_ptr, named by a handle in a private address range; a kernel argument or a copy resolves its handle to
+// the buffer that holds it with the offset and length checked, and is bound as that buffer at that offset, so no raw
+// device address is ever formed. Launches queue in one serial compute encoder; any copy, memset, free or sync first
+// commits and waits for the queued work (both streams share that order, which is stricter than CUDA's).
+typedef struct { uint64_t base; size_t len; id<MTLBuffer> buf; } nc_mbuf;
+struct gpu_nc {
+    id<MTLDevice> dev;
+    id<MTLCommandQueue> q;
+    id<MTLLibrary> lib;
+    id<MTLComputePipelineState> ps[GPU_NC_K_COUNT];
+    id<MTLBuffer> zero;                      // bound for a NULL nullable pointer argument
+    id<MTLBuffer> err;                       // a kernel's report of data outside its range (read at each drain)
+    nc_mbuf *bufs;
+    int n_bufs, cap_bufs;
+    id<MTLCommandBuffer> cb;
+    id<MTLComputeCommandEncoder> enc;
+    struct { uint64_t lo, hi; } *dirty;      // the spans queued kernels write, since the last drain
+    int n_dirty, cap_dirty;
+    bool dirty_all;                          // more spans than recorded: any host read drains first
+    bool failed;
+    pthread_mutex_t mu;
+};
+
+// kernel name and arguments per id, in the CUDA kernel's parameter order: p pointer the kernel reads, w pointer it
+// writes (or reads and writes), n nullable pointer it reads (a zeroed buffer for NULL), i int, f float, u uint64,
+// e (after the CUDA parameters, no argument of its own) the handle's device error word;
+// NULL name: no Metal kernel yet
+static const struct { const char *name, *args; } NC_MTL_K[GPU_NC_K_COUNT] = {
+    [GPU_NC_K_EMBED]          = { "nc_embed_init_streams", "ppiwii" },
+    [GPU_NC_K_HC_READ]        = { "nc_hc_read_rmsnorm", "pppwfii" },
+    [GPU_NC_K_RMSNORM]        = { "nc_rmsnorm_rows", "ppwfii" },
+    [GPU_NC_K_HC_WRITE]       = { "nc_hc_write", "wpppii" },
+    [GPU_NC_K_ADD]            = { "nc_add_inplace", "wpi" },
+    [GPU_NC_K_CRELU2]         = { "nc_clamped_relu2", "pwi" },
+    [GPU_NC_K_MV_Q8]          = { "nc_matvec_q8_0", "ppwiii" },
+    [GPU_NC_K_MV_BF16]        = { "nc_matvec_bf16", "ppwiii" },
+    [GPU_NC_K_GDP_CONV]       = { "nc_gdp_conv_silu", "ppppwuiiwiiiii" },
+    [GPU_NC_K_GDP_PREP]       = { "nc_gdp_prep_qkv_gates", "pppppwwwwwiiii" },
+    [GPU_NC_K_GDP_RECUR]      = { "nc_gdp_recur_fused", "pppppppwuiiwfiiiii" },
+    [GPU_NC_K_MQA_STORE]      = { NULL, "ppppiii" },
+    [GPU_NC_K_MQA_DENSE]      = { NULL, "ppppiiii" },
+    [GPU_NC_K_MOE_ROUTE]      = { "nc_moe_route_and_quant", "pnppwwwfiiiie" },
+    [GPU_NC_K_QUANT_Q8]       = { "nc_quantize_q8_rows", "pwii" },
+    [GPU_NC_K_MXFP4_W1]       = { NULL, "pppwiii" },
+    [GPU_NC_K_MXFP4_W2]       = { NULL, "pppwiiii" },
+    [GPU_NC_K_MOE_COMB]       = { "nc_moe_combine_topk", "ppwiii" },
+    [GPU_NC_K_LAYERNORM]      = { "nc_layernorm_rows", "pppwfii" },
+    [GPU_NC_K_MQA_STORE_FP8]  = { "nc_mqa_store_fp8", "pppwwwwwiiii" },
+    [GPU_NC_K_DSA_PREP_Q]     = { "nc_dsa_prep_q_fp8", "ppwwiii" },
+    [GPU_NC_K_DSA_SCORE]      = { "nc_dsa_score_keys", "ppppwiiiii" },
+    [GPU_NC_K_DSA_TOPK]       = { "nc_dsa_topk_select", "pwiii" },
+    [GPU_NC_K_MQA_SPARSE]     = { "nc_mqa_sparse_attn", "pppppwiiiiie" },
+    [GPU_NC_K_MTP_PREP]       = { NULL, "pppippppppfii" },
+    [GPU_NC_K_MTP_STORE_BF16] = { NULL, "pppppppiiii" },
+    [GPU_NC_K_MTP_ATTN_BF16]  = { NULL, "pppppiiiii" },
+};
+
+// All contexts share one monotonically increasing handle space. This
+// makes a stale handle invalid even after another model loads. Leave a
+// gap between allocations to reject small overruns at the next boundary.
+static bool nc_reserve_handle(size_t len, uint64_t *base) {
+    static _Atomic uint64_t next = 1ull << 40;
+    const uint64_t gap = 1ull << 20;
+    if (len > UINT64_MAX - 2 * gap) return false;
+    const uint64_t step = ((len + gap - 1) & ~(gap - 1)) + gap;
+    uint64_t at = atomic_load(&next);
+    do {
+        if (at > UINT64_MAX - step) return false;
+    } while (!atomic_compare_exchange_weak(&next, &at, at + step));
+    *base = at;
+    return true;
+}
+
+// the buffer holding [h, h + len) and the offset of h in it; false for a handle no live buffer holds
+static bool nc_resolve(const gpu_nc *g, uint64_t h, size_t len, id<MTLBuffer> *buf, size_t *off) {
+    for (int i = 0; i < g->n_bufs; i++) {
+        const nc_mbuf *b = &g->bufs[i];
+        if (h >= b->base && h - b->base < b->len && len <= b->len - (size_t)(h - b->base)) {
+            *buf = b->buf;
+            *off = (size_t)(h - b->base);
+            return true;
+        }
+    }
     return false;
 }
-bool    gpu_nc_sync_stream(gpu_nc *g, int stream_id) { (void)g; (void)stream_id; return false; }
-bool    gpu_nc_sync(gpu_nc *g) { (void)g; return false; }
+
+static bool nc_flush(gpu_nc *g);
+
+// Each kernel's launch contract, checked before anything is encoded: the threadgroup shape it is written for, a grid
+// that covers its work, its scalars' domain (sizes non-negative, the widths its shared arrays and register tiles
+// hold), and for every pointer argument the bytes the kernel reads or writes from it, computed from the scalars with
+// every product and sum overflow-checked. Where that extent depends on data (the token ids an embedding gathers, the
+// slots and rows an expert task names), the data is read from its buffer once the queued work has finished (the host
+// wrote it there). gpu_nc_launch then resolves each pointer to a live buffer holding that whole extent.
+typedef struct { bool bad; char why[160]; } nc_chk;
+static uint64_t nc_m(nc_chk *c, uint64_t a, uint64_t b) {
+    uint64_t r;
+    if (__builtin_mul_overflow(a, b, &r)) { c->bad = true; snprintf(c->why, sizeof c->why, "an extent overflows"); return 0; }
+    return r;
+}
+static uint64_t nc_a(nc_chk *c, uint64_t a, uint64_t b) {
+    uint64_t r;
+    if (__builtin_add_overflow(a, b, &r)) { c->bad = true; snprintf(c->why, sizeof c->why, "an extent overflows"); return 0; }
+    return r;
+}
+static void nc_fail(nc_chk *c, const char *why) { if (!c->bad) { c->bad = true; snprintf(c->why, sizeof c->why, "%s", why); } }
+#define NC_I(k) ((int64_t)*(const int32_t *)args[k])
+#define NC_U(k) (*(const uint64_t *)args[k])
+#define NC_POS(...) do { const int64_t v_[] = { __VA_ARGS__ }; \
+    for (size_t i_ = 0; i_ < sizeof v_ / sizeof *v_; i_++) if (v_[i_] <= 0) nc_fail(&c, "a size argument is zero or negative"); \
+} while (0)
+#define NC_NONNEG(...) do { const int64_t v_[] = { __VA_ARGS__ }; \
+    for (size_t i_ = 0; i_ < sizeof v_ / sizeof *v_; i_++) if (v_[i_] < 0) nc_fail(&c, "a size argument is negative"); \
+} while (0)
+
+// the host-written words at handle h (n of them, 4 bytes each); NULL if no live buffer holds them. The queue drains
+// first only when a queued kernel writes into that range (the host builders' arrays, the token ids and the expert
+// tasks, are written by gpu_nc_htod alone, so reading them costs no wait)
+static const int32_t *nc_host_words(gpu_nc *g, uint64_t h, uint64_t n) {
+    id<MTLBuffer> b = nil; size_t off = 0;
+    if (n > SIZE_MAX / 4 || (h & 3u) != 0 || !nc_resolve(g, h, (size_t)(n * 4u), &b, &off) || (off & 3u) != 0)
+        return NULL;
+    bool overlap = g->dirty_all;
+    for (int i = 0; !overlap && i < g->n_dirty; i++)
+        overlap = h < g->dirty[i].hi && g->dirty[i].lo < h + n * 4u;
+    if (overlap && !nc_flush(g)) return NULL;
+    return (const int32_t *)((const uint8_t *)b.contents + off);
+}
+
+static bool nc_launch_contract(gpu_nc *g, int kid, void **args, unsigned gx, unsigned gy, unsigned gz, unsigned bx,
+                               unsigned by, unsigned bz, unsigned smem, uint64_t need[32], char *why, size_t cap) {
+    nc_chk c = { false, "" };
+    unsigned wx = 256, wy = 1;   // the threadgroup shape the kernel is written for
+    uint64_t cover_x = 1, cover_y = 1, cover_per_x = 1, cover_per_y = 1;   // work the grid must cover, per group
+    uint64_t dyn_need = 0;
+    bool ydim = false;   // the kernel reads tgp.y (and bounds it); any other takes one row of groups
+    const uint64_t F = 4, B16 = 2;
+    switch (kid) {
+    case GPU_NC_K_EMBED: {   // tokens, emb, emb_type, H_out, D, T
+        const int64_t et = NC_I(2), D = NC_I(4), T = NC_I(5);
+        NC_POS(D, T);
+        if (et == 8 && D % 32) nc_fail(&c, "a Q8_0 embedding row is not whole blocks");
+        if (c.bad) break;
+        const uint64_t row = et == 8 ? nc_m(&c, (uint64_t)D / 32, 34) : nc_m(&c, (uint64_t)D, et == 30 ? B16 : F);
+        need[0] = nc_m(&c, (uint64_t)T, F);
+        need[3] = nc_m(&c, nc_m(&c, (uint64_t)T, 3), nc_m(&c, (uint64_t)D, F));
+        int64_t max_tok = -1;
+        const int32_t *tok = T > 0 ? nc_host_words(g, NC_U(0), (uint64_t)T) : NULL;
+        if (T > 0 && !tok) nc_fail(&c, "the token ids are not in a live buffer");
+        for (int64_t t = 0; tok && t < T; t++) {
+            if (tok[t] < 0) nc_fail(&c, "a token id is negative");
+            if (tok[t] > max_tok) max_tok = tok[t];
+        }
+        need[1] = max_tok >= 0 ? nc_m(&c, (uint64_t)max_tok + 1, row) : 0;
+        cover_x = (uint64_t)D; cover_per_x = 256; cover_y = (uint64_t)T;
+        ydim = true;
+        break;
+    }
+    case GPU_NC_K_HC_READ: {   // H, hc_read, norm, x_out, eps, D, T
+        const int64_t D = NC_I(5), T = NC_I(6);
+        NC_POS(D, T);
+        need[0] = nc_m(&c, nc_m(&c, (uint64_t)T, 3), nc_m(&c, (uint64_t)D, F));
+        need[1] = 3 * B16;
+        need[2] = nc_m(&c, (uint64_t)D, B16);
+        need[3] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)D, F));
+        cover_x = (uint64_t)T;
+        break;
+    }
+    case GPU_NC_K_RMSNORM: {   // x_in, norm, x_out, eps, C, T
+        const int64_t C = NC_I(4), T = NC_I(5);
+        NC_POS(C, T);
+        need[0] = need[2] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)C, F));
+        need[1] = nc_m(&c, (uint64_t)C, B16);
+        cover_x = (uint64_t)T;
+        break;
+    }
+    case GPU_NC_K_HC_WRITE: {   // H, delta, mix, write, D, T
+        const int64_t D = NC_I(4), T = NC_I(5);
+        NC_POS(D, T);
+        need[0] = nc_m(&c, nc_m(&c, (uint64_t)T, 3), nc_m(&c, (uint64_t)D, F));
+        need[1] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)D, F));
+        need[2] = 9 * F;
+        need[3] = 3 * B16;
+        cover_x = nc_m(&c, (uint64_t)T, (uint64_t)D); cover_per_x = 256;
+        break;
+    }
+    case GPU_NC_K_ADD: case GPU_NC_K_CRELU2: {   // a, b, n
+        const int64_t n = NC_I(2);
+        NC_POS(n);
+        need[0] = need[1] = nc_m(&c, (uint64_t)n, F);
+        cover_x = (uint64_t)n; cover_per_x = 256;
+        break;
+    }
+    case GPU_NC_K_MV_Q8: case GPU_NC_K_MV_BF16: {   // W, X, Y, n_in, n_out, T
+        const int64_t ni = NC_I(3), no = NC_I(4), T = NC_I(5);
+        NC_POS(ni, no, T);
+        if (ni % 32) nc_fail(&c, "the input width is not whole 32-blocks");
+        need[0] = kid == GPU_NC_K_MV_Q8 ? nc_m(&c, (uint64_t)no, nc_m(&c, (uint64_t)ni / 32, 34))
+                                        : nc_m(&c, (uint64_t)no, nc_m(&c, (uint64_t)ni, B16));
+        need[1] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)ni, F));
+        need[2] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)no, F));
+        cover_x = (uint64_t)no; cover_per_x = 32; cover_y = (uint64_t)T; cover_per_y = 8;
+        ydim = true;
+        break;
+    }
+    case GPU_NC_K_GDP_CONV: {   // q, k, v, conv_w, ring, stride, slot_in, verify, conv_out, qdim, kdim, vdim, T, reset
+        const int64_t slot = NC_I(6), qd = NC_I(9), kd = NC_I(10), vd = NC_I(11), T = NC_I(12);
+        const uint64_t stride = NC_U(5);
+        NC_NONNEG(slot);
+        NC_POS(qd, kd, vd, T);
+        if (slot > 4) nc_fail(&c, "the ring slot is outside 0..4");
+        if (c.bad) break;
+        const uint64_t cd = (uint64_t)qd + (uint64_t)kd + (uint64_t)vd, slot_b = nc_m(&c, nc_m(&c, cd, 3), F);
+        int64_t max_slot = slot;
+        if (NC_I(7)) for (int64_t t = 0; t < T && t < 5; t++) max_slot = (slot + 1 + t) % 5 > max_slot ? (slot + 1 + t) % 5 : max_slot;
+        if (max_slot > 0 && stride < slot_b) nc_fail(&c, "the ring's slot stride is smaller than a slot");   // slots would overlap
+        need[0] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)qd, F));
+        need[1] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)kd, F));
+        need[2] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)vd, F));
+        need[3] = nc_m(&c, cd, 4 * B16);
+        need[4] = nc_a(&c, nc_m(&c, (uint64_t)max_slot, stride), slot_b);
+        need[8] = nc_m(&c, (uint64_t)T, nc_m(&c, cd, F));
+        cover_x = cd; cover_per_x = 256;
+        break;
+    }
+    case GPU_NC_K_GDP_PREP: {   // conv_out, alpha, beta, ssm_a, ssm_dt, q, k, v, decay, beta_out, H, K, V, T
+        const int64_t H = NC_I(10), K = NC_I(11), V = NC_I(12), T = NC_I(13);
+        NC_POS(H, K, V, T);
+        if (c.bad) break;
+        const uint64_t hk = nc_m(&c, (uint64_t)H, (uint64_t)K), hv = nc_m(&c, (uint64_t)H, (uint64_t)V);
+        const uint64_t cd = nc_a(&c, nc_m(&c, hk, 4), nc_m(&c, hv, 3));
+        need[0] = nc_m(&c, (uint64_t)T, nc_m(&c, cd, F));
+        need[1] = need[8] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)H, F));
+        need[2] = need[9] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)H, 3 * F));
+        need[3] = nc_m(&c, (uint64_t)H, F);
+        need[4] = nc_m(&c, (uint64_t)H, B16);
+        need[5] = nc_m(&c, (uint64_t)T, nc_m(&c, hk, F));
+        need[6] = nc_m(&c, (uint64_t)T, nc_m(&c, hk, 3 * F));
+        need[7] = nc_m(&c, (uint64_t)T, nc_m(&c, hv, 3 * F));
+        wx = 32;
+        cover_x = (uint64_t)H; cover_y = (uint64_t)T;
+        ydim = true;
+        break;
+    }
+    case GPU_NC_K_GDP_RECUR: {   // q, k, v, decay, beta, gate, norm, ring, stride, slot_in, verify, out, eps, H, K, V, T, reset
+        const int64_t slot = NC_I(9), H = NC_I(13), K = NC_I(14), V = NC_I(15), T = NC_I(16);
+        const uint64_t stride = NC_U(8);
+        NC_NONNEG(slot);
+        NC_POS(H, K, V, T);
+        if (slot > 4) nc_fail(&c, "the ring slot is outside 0..4");
+        if (K % 32 || K > 128 || V > 64) nc_fail(&c, "the state is wider than the kernel's register tile (K <= 128 in 32s, V <= 64)");
+        if (c.bad) break;
+        const uint64_t hk = nc_m(&c, (uint64_t)H, (uint64_t)K), hv = nc_m(&c, (uint64_t)H, (uint64_t)V);
+        const uint64_t slot_b = nc_m(&c, nc_m(&c, hv, (uint64_t)K), F);
+        int64_t max_slot = slot;
+        if (NC_I(10)) for (int64_t t = 0; t < T && t < 5; t++) max_slot = (slot + 1 + t) % 5 > max_slot ? (slot + 1 + t) % 5 : max_slot;
+        if (max_slot > 0 && stride < slot_b) nc_fail(&c, "the ring's slot stride is smaller than a slot");   // slots would overlap
+        need[0] = nc_m(&c, (uint64_t)T, nc_m(&c, hk, F));
+        need[1] = nc_m(&c, (uint64_t)T, nc_m(&c, hk, 3 * F));
+        need[2] = nc_m(&c, (uint64_t)T, nc_m(&c, hv, 3 * F));
+        need[3] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)H, F));
+        need[4] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)H, 3 * F));
+        need[5] = need[11] = nc_m(&c, (uint64_t)T, nc_m(&c, hv, F));
+        need[6] = nc_m(&c, hv, B16);
+        need[7] = nc_a(&c, nc_m(&c, (uint64_t)max_slot, stride), slot_b);
+        wx = 32; wy = 8;
+        cover_x = (uint64_t)H;
+        break;
+    }
+    case GPU_NC_K_MOE_ROUTE: {   // gate, bias?, perm, z, slots, weights, zq, scale, E, K, lat, T
+        const int64_t E = NC_I(8), K = NC_I(9), L = NC_I(10), T = NC_I(11);
+        NC_POS(E, K, L, T);
+        if (E > 512 || K < 1 || K > 32 || K > E) nc_fail(&c, "the router is outside the kernel's tables (E <= 512, 1 <= K <= 32, K <= E)");
+        if (L % 32) nc_fail(&c, "the latent width is not whole 32-blocks");
+        need[0] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)E, F));
+        need[1] = nc_m(&c, (uint64_t)E, F);   // a NULL bias binds the zeroed buffer, which must hold as much
+        need[2] = nc_m(&c, (uint64_t)E, B16);
+        need[3] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)L, F));
+        need[4] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)K, B16));
+        need[5] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)K, F));
+        need[6] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)L / 32, 40));
+        cover_x = (uint64_t)T;
+        break;
+    }
+    case GPU_NC_K_QUANT_Q8: {   // x, xq, n_cols, n_rows
+        const int64_t nc = NC_I(2), nr = NC_I(3);
+        NC_POS(nc, nr);
+        if (nc % 32) nc_fail(&c, "the row width is not whole 32-blocks");
+        need[0] = nc_m(&c, (uint64_t)nr, nc_m(&c, (uint64_t)nc, F));
+        need[1] = nc_m(&c, (uint64_t)nr, nc_m(&c, (uint64_t)nc / 32, 40));
+        wx = 64;
+        cover_x = nc_m(&c, (uint64_t)nr, (uint64_t)nc / 32); cover_per_x = 64;
+        break;
+    }
+    case GPU_NC_K_MXFP4_W1: case GPU_NC_K_MXFP4_W2: {
+        // W1: w1, zq, tasks, h_out, lat, n_ff, n_tasks; W2: w2, hq, tasks, exp_out, n_ff, lat, K_used, n_tasks
+        const bool w1 = kid == GPU_NC_K_MXFP4_W1;
+        const int64_t in_w = w1 ? NC_I(4) : NC_I(4), out_w = w1 ? NC_I(5) : NC_I(5), nt = w1 ? NC_I(6) : NC_I(7);
+        const int64_t Ku = w1 ? 0 : NC_I(6);
+        NC_POS(in_w, out_w, nt);
+        if (!w1) NC_POS(Ku);
+        // W1 reads lat-wide rows into n_ff outputs; W2 reads n_ff-wide rows into lat outputs
+        const int64_t rows = w1 ? out_w : out_w, width = w1 ? in_w : in_w;
+        if (width % 32) nc_fail(&c, "the input width is not whole 32-blocks");
+        if (c.bad) break;
+        const uint64_t row_b = nc_m(&c, (uint64_t)width / 32, 17), slice_b = nc_m(&c, (uint64_t)rows, row_b);
+        need[2] = nc_m(&c, (uint64_t)nt, 16);
+        const int32_t *tk = nt > 0 ? nc_host_words(g, NC_U(2), (uint64_t)nt * 4) : NULL;
+        if (nt > 0 && !tk) nc_fail(&c, "the expert tasks are not in a live buffer");
+        int64_t max_slot = -1, max_tok = -1, max_dst = -1;
+        for (int64_t i = 0; tk && i < nt; i++) {
+            const int64_t tok = tk[4 * i], pk = tk[4 * i + 1], sl = tk[4 * i + 2];
+            if (tok < 0 || pk < 0 || sl < 0 || (!w1 && pk >= Ku)) nc_fail(&c, "an expert task names a negative row, slot or pick");
+            if (sl > max_slot) max_slot = sl;
+            if (tok > max_tok) max_tok = tok;
+            if (!w1 && tok * Ku + pk > max_dst) max_dst = tok * Ku + pk;
+        }
+        need[0] = max_slot >= 0 ? nc_m(&c, (uint64_t)max_slot + 1, slice_b) : 0;
+        if (w1) {
+            need[1] = max_tok >= 0 ? nc_m(&c, (uint64_t)max_tok + 1, nc_m(&c, (uint64_t)width / 32, 40)) : 0;
+            need[3] = nc_m(&c, (uint64_t)nt, nc_m(&c, (uint64_t)rows, F));
+        } else {
+            need[1] = nc_m(&c, (uint64_t)nt, nc_m(&c, (uint64_t)width / 32, 40));
+            need[3] = max_dst >= 0 ? nc_m(&c, (uint64_t)max_dst + 1, nc_m(&c, (uint64_t)rows, F)) : 0;
+        }
+        cover_x = (uint64_t)rows; cover_per_x = 32; cover_y = (uint64_t)nt;
+        ydim = true;
+        break;
+    }
+    case GPU_NC_K_MOE_COMB: {   // exp_out, weights, out, K, lat, T
+        const int64_t K = NC_I(3), L = NC_I(4), T = NC_I(5);
+        NC_POS(K, L, T);
+        need[0] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)K, nc_m(&c, (uint64_t)L, F)));
+        need[1] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)K, F));
+        need[2] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)L, F));
+        cover_x = nc_m(&c, (uint64_t)T, (uint64_t)L); cover_per_x = 256;
+        break;
+    }
+    case GPU_NC_K_LAYERNORM: {   // x, w, b, out, eps, C, T
+        const int64_t C = NC_I(5), T = NC_I(6);
+        NC_POS(C, T);
+        need[0] = need[3] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)C, F));
+        need[1] = need[2] = nc_m(&c, (uint64_t)C, B16);
+        cover_x = (uint64_t)T;
+        break;
+    }
+    case GPU_NC_K_MQA_STORE_FP8: {   // k, v, idx_k, k8, v8, kv_scales, ik8, ik_scale, hd, idd, pos, T
+        const int64_t hd = NC_I(8), idd = NC_I(9), pos = NC_I(10), T = NC_I(11);
+        NC_NONNEG(pos);
+        NC_POS(hd, idd, T);
+        if (hd > 256 || idd > 256) nc_fail(&c, "a head is wider than the kernel's 256 lanes");
+        const uint64_t rows = nc_a(&c, (uint64_t)pos, (uint64_t)T);
+        if (rows > INT_MAX) nc_fail(&c, "the last position exceeds the signed kernel index");
+        need[0] = need[1] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)hd, F));
+        need[2] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)idd, F));
+        need[3] = need[4] = nc_m(&c, rows, (uint64_t)hd);
+        need[5] = nc_m(&c, rows, 4 * F);
+        need[6] = nc_m(&c, rows, (uint64_t)idd);
+        need[7] = nc_m(&c, rows, F);
+        cover_x = (uint64_t)T;
+        break;
+    }
+    case GPU_NC_K_DSA_PREP_Q: {   // q_raw, w_raw, q_out, w_out, heads, dim, n_q
+        const int64_t hs = NC_I(4), dm = NC_I(5), nq = NC_I(6);
+        NC_POS(hs, dm, nq);
+        if (dm > 256) nc_fail(&c, "an indexer head is wider than the kernel's 256 lanes");
+        need[0] = need[2] = nc_m(&c, (uint64_t)nq, nc_m(&c, (uint64_t)hs, nc_m(&c, (uint64_t)dm, F)));
+        need[1] = need[3] = nc_m(&c, (uint64_t)nq, nc_m(&c, (uint64_t)hs, F));
+        cover_x = (uint64_t)nq;
+        break;
+    }
+    case GPU_NC_K_DSA_SCORE: {   // q, w, k8, kscale, scores, heads, dim, base_slen, stride, nbq
+        const int64_t hs = NC_I(5), dm = NC_I(6), base = NC_I(7), st = NC_I(8), nbq = NC_I(9);
+        NC_POS(hs, dm, base, st, nbq);
+        if (dm > 128) nc_fail(&c, "an indexer head is wider than the kernel's 4 x 32 lanes");
+        if (nbq < 1) nc_fail(&c, "no query to score");
+        if (c.bad) break;
+        const uint64_t max_slen = (uint64_t)base + (uint64_t)nbq - 1;
+        if ((uint64_t)st < max_slen) nc_fail(&c, "the score rows' stride is shorter than the longest row");
+        need[0] = nc_m(&c, (uint64_t)nbq, nc_m(&c, (uint64_t)hs, nc_m(&c, (uint64_t)dm, F)));
+        need[1] = nc_m(&c, (uint64_t)nbq, nc_m(&c, (uint64_t)hs, F));
+        need[2] = nc_m(&c, max_slen, (uint64_t)dm);
+        need[3] = nc_m(&c, max_slen, F);
+        need[4] = max_slen ? nc_m(&c, nc_a(&c, nc_m(&c, (uint64_t)nbq - 1, (uint64_t)st), max_slen), F) : 0;
+        wx = 32; wy = 8;
+        cover_x = max_slen; cover_per_x = 8;
+        break;
+    }
+    case GPU_NC_K_DSA_TOPK: {   // scores, sel, base_slen, stride, K_top; one group per query
+        const int64_t base = NC_I(2), st = NC_I(3), kt = NC_I(4);
+        NC_POS(base, st, kt);
+        if (c.bad) break;
+        const uint64_t nbq = gx, max_slen = (uint64_t)base + nbq - 1;
+        cover_x = nbq;   // the query count comes from the grid itself   // the grid is the query count (no guard)
+        if ((uint64_t)st < max_slen) nc_fail(&c, "the score rows' stride is shorter than the longest row");
+        need[0] = nc_m(&c, nc_a(&c, nc_m(&c, nbq - 1, (uint64_t)st), max_slen), F);
+        need[1] = nc_m(&c, nbq, nc_m(&c, (uint64_t)kt, F));
+        break;
+    }
+    case GPU_NC_K_MQA_SPARSE: {   // q, k8, v8, scales, sel, out, n_head, hd, topk, pos, T; scores in group memory 0
+        const int64_t nh = NC_I(6), hd = NC_I(7), tk = NC_I(8), pos = NC_I(9), T = NC_I(10);
+        NC_NONNEG(pos);
+        NC_POS(nh, hd, tk, T);
+        if (hd > 256) nc_fail(&c, "a head is wider than the kernel's two scale groups of 128");
+        if (c.bad) break;
+        const uint64_t rows = nc_a(&c, (uint64_t)pos, (uint64_t)T);
+        if (rows > INT_MAX) nc_fail(&c, "the last position exceeds the signed kernel index");
+        need[0] = need[5] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)nh, nc_m(&c, (uint64_t)hd, F)));
+        need[1] = need[2] = nc_m(&c, rows, (uint64_t)hd);
+        need[3] = nc_m(&c, rows, 4 * F);
+        need[4] = nc_m(&c, (uint64_t)T, nc_m(&c, (uint64_t)tk, F));
+        dyn_need = nc_m(&c, rows < (uint64_t)tk ? rows : (uint64_t)tk, F);
+        cover_x = (uint64_t)nh; cover_y = (uint64_t)T;
+        ydim = true;
+        break;
+    }
+    default:
+        nc_fail(&c, "no launch contract for this kernel");
+        break;
+    }
+    if (!c.bad && (bx != wx || by != wy || bz != 1)) nc_fail(&c, "the threadgroup is not the shape the kernel is written for");
+    if (!c.bad && gz != 1) nc_fail(&c, "a third grid dimension");
+    if (!c.bad && !ydim && gy != 1) nc_fail(&c, "a second grid dimension for a kernel that has none");
+    // The shaders narrow thread indices to signed int. Only allow the
+    // requested tiles, including padding in the two final partial tiles.
+    if (!c.bad && (cover_x > INT_MAX || cover_y > INT_MAX))
+        nc_fail(&c, "the work exceeds the signed kernel index");
+    if (!c.bad && (gx != (cover_x + cover_per_x - 1) / cover_per_x ||
+                   gy != (cover_y + cover_per_y - 1) / cover_per_y))
+        nc_fail(&c, "the grid does not match the work");
+    if (!c.bad && (uint64_t)smem < dyn_need) nc_fail(&c, "the group memory is smaller than the kernel's scores");
+    if (!c.bad && kid != GPU_NC_K_MQA_SPARSE && smem) nc_fail(&c, "group memory for a kernel that takes none");
+    if (c.bad) snprintf(why, cap, "%s", c.why);
+    return !c.bad;
+}
+
+#undef NC_I
+#undef NC_U
+#undef NC_POS
+#undef NC_NONNEG
+
+// commit and wait for the queued launches; false (and the handle failed) when the device reported an error
+static bool nc_flush(gpu_nc *g) {
+    if (!g->cb) return !g->failed;
+    [g->enc endEncoding];
+    [g->cb commit];
+    [g->cb waitUntilCompleted];
+    if (g->cb.status != MTLCommandBufferStatusCompleted) {
+        fprintf(stderr, "gpu: a NemoChonk Metal command buffer failed: %s\n",
+                g->cb.error ? g->cb.error.localizedDescription.UTF8String : "(no diagnostic)");
+        g->failed = true;
+    }
+    uint32_t *err = (uint32_t *)g->err.contents;
+    if (*err) {
+        fprintf(stderr, "gpu: a NemoChonk kernel met data outside its range (%s%s); the queued results are void\n",
+                (*err & 1u) ? "a sparse attention's selected key past its causal window" : "",
+                (*err & 2u) ? ((*err & 1u) ? "; a router token with no expert above -1e38" : "a router token with no expert above -1e38") : "");
+        *err = 0;
+        g->failed = true;
+    }
+    [g->enc release];
+    [g->cb release];
+    g->enc = nil;
+    g->cb = nil;
+    g->n_dirty = 0;
+    g->dirty_all = false;
+    return !g->failed;
+}
+
+gpu_nc *gpu_nc_open(void) {
+    @autoreleasepool {
+    const char *sw = getenv("RUNNER_TEST_NC_METAL");
+    if (!sw || strcmp(sw, "1") != 0) return NULL;
+    id<MTLDevice> dev = metal_device_create();
+    if (!dev) return NULL;
+    char why[512] = "";
+    id<MTLLibrary> lib = nc_library(dev, why, sizeof why);
+    if (!lib) {
+        fprintf(stderr, "gpu: NemoChonk's Metal library does not compile: %s\n", why);
+        [dev release];
+        return NULL;
+    }
+    gpu_nc *g = calloc(1, sizeof *g);
+    if (!g) { [lib release]; [dev release]; return NULL; }
+    if (pthread_mutex_init(&g->mu, NULL) != 0) {
+        free(g); [lib release]; [dev release];
+        return NULL;
+    }
+    g->dev = dev;
+    g->lib = lib;
+    g->q = [dev newCommandQueue];
+    g->zero = [dev newBufferWithLength:65536 options:MTLResourceStorageModeShared];
+    if (g->zero) {
+        memset(g->zero.contents, 0, 65536);
+        g_nc_live++;
+    }
+    g->err = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    if (g->err) {
+        memset(g->err.contents, 0, 16);
+        g_nc_live++;
+    }
+    bool ok = g->q && g->zero && g->err;
+    for (int k = 0; ok && k < GPU_NC_K_COUNT; k++) {
+        if (!NC_MTL_K[k].name) continue;
+        NSError *err = nil;
+        id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:NC_MTL_K[k].name]];
+        g->ps[k] = fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+        [fn release];
+        if (!g->ps[k]) {
+            fprintf(stderr, "gpu: no Metal pipeline for NemoChonk kernel %s\n", NC_MTL_K[k].name);
+            ok = false;
+        }
+    }
+    if (!ok) { gpu_nc_close(g); return NULL; }
+    g_nc_tracked = true;
+    return g;
+    }
+}
+
+void gpu_nc_close(gpu_nc *g) {
+    @autoreleasepool {
+    if (!g) return;
+    pthread_mutex_lock(&g->mu);
+    nc_flush(g);
+    for (int i = 0; i < g->n_bufs; i++) { [g->bufs[i].buf release]; g_nc_live--; }
+    free(g->bufs);
+    free(g->dirty);
+    for (int k = 0; k < GPU_NC_K_COUNT; k++) [g->ps[k] release];
+    if (g->zero) { [g->zero release]; g_nc_live--; }
+    if (g->err) { [g->err release]; g_nc_live--; }
+    [g->q release];
+    [g->lib release];
+    [g->dev release];
+    pthread_mutex_unlock(&g->mu);
+    pthread_mutex_destroy(&g->mu);
+    free(g);
+    }
+}
+
+bool gpu_nc_activate(gpu_nc *g) {
+    if (!g) return false;
+    pthread_mutex_lock(&g->mu);
+    bool ok = !g->failed;
+    pthread_mutex_unlock(&g->mu);
+    return ok;
+}
+
+bool gpu_nc_has_kernel(gpu_nc *g, int kid) { return g && kid >= 0 && kid < GPU_NC_K_COUNT && g->ps[kid] != nil; }
+
+bool gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes) {
+    @autoreleasepool {
+    if (dptr) *dptr = 0;
+    if (!g || !dptr || nbytes == 0) return false;
+    if (nbytes > g->dev.maxBufferLength) {
+        fprintf(stderr, "gpu: a NemoChonk device buffer of %zu bytes exceeds this device's largest buffer (%lu bytes)\n",
+                nbytes, (unsigned long)g->dev.maxBufferLength);
+        return false;
+    }
+    pthread_mutex_lock(&g->mu);
+    bool ok = false;
+    if (!g->failed && g->n_bufs == g->cap_bufs && g->cap_bufs <= INT_MAX / 2) {
+        int cap = g->cap_bufs ? g->cap_bufs * 2 : 16;
+        nc_mbuf *nb = realloc(g->bufs, sizeof *nb * (size_t)cap);
+        if (nb) { g->bufs = nb; g->cap_bufs = cap; }
+    }
+    id<MTLBuffer> b = !g->failed && g->n_bufs < g->cap_bufs ? [g->dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared]
+                                              : nil;
+    uint64_t base;
+    if (b && nc_reserve_handle(nbytes, &base)) {
+        g->bufs[g->n_bufs++] = (nc_mbuf){ base, nbytes, b };
+        g_nc_live++;
+        *dptr = base;
+        ok = true;
+    } else {
+        [b release];
+    }
+    pthread_mutex_unlock(&g->mu);
+    return ok;
+    }
+}
+
+void gpu_nc_free_ptr(gpu_nc *g, uint64_t dptr) {
+    @autoreleasepool {
+    if (!g || !dptr) return;
+    pthread_mutex_lock(&g->mu);
+    nc_flush(g);
+    for (int i = 0; i < g->n_bufs; i++) {
+        if (g->bufs[i].base != dptr) continue;
+        [g->bufs[i].buf release];
+        g->bufs[i] = g->bufs[--g->n_bufs];
+        g_nc_live--;
+        break;
+    }
+    pthread_mutex_unlock(&g->mu);
+    }
+}
+
+void *gpu_nc_host_alloc(gpu_nc *g, size_t nbytes, bool *pinned_out) {
+    (void)g;
+    if (pinned_out) *pinned_out = false;
+    return nbytes ? malloc(nbytes) : NULL;
+}
+void gpu_nc_host_free(gpu_nc *g, void *ptr, bool pinned) { (void)g; (void)pinned; free(ptr); }
+
+// copies: after the queued work, on the shared contents, with the device range checked
+bool gpu_nc_htod(gpu_nc *g, uint64_t dst, const void *src, size_t nbytes) {
+    @autoreleasepool {
+    if (!g) return false;
+    if (nbytes == 0) return true;
+    pthread_mutex_lock(&g->mu);
+    id<MTLBuffer> b = nil; size_t off = 0;
+    bool ok = nc_flush(g) && src && nc_resolve(g, dst, nbytes, &b, &off);
+    if (ok) memcpy((uint8_t *)b.contents + off, src, nbytes);
+    pthread_mutex_unlock(&g->mu);
+    return ok;
+    }
+}
+bool gpu_nc_htod_async(gpu_nc *g, uint64_t dst, const void *src, size_t nbytes, int stream_id) {
+    (void)stream_id;
+    return gpu_nc_htod(g, dst, src, nbytes);
+}
+bool gpu_nc_dtoh(gpu_nc *g, void *dst, uint64_t src, size_t nbytes) {
+    @autoreleasepool {
+    if (!g) return false;
+    if (nbytes == 0) return true;
+    pthread_mutex_lock(&g->mu);
+    id<MTLBuffer> b = nil; size_t off = 0;
+    bool ok = nc_flush(g) && dst && nc_resolve(g, src, nbytes, &b, &off);
+    if (ok) memcpy(dst, (const uint8_t *)b.contents + off, nbytes);
+    pthread_mutex_unlock(&g->mu);
+    return ok;
+    }
+}
+bool gpu_nc_dtoh_async(gpu_nc *g, void *dst, uint64_t src, size_t nbytes, int stream_id) {
+    (void)stream_id;
+    return gpu_nc_dtoh(g, dst, src, nbytes);
+}
+bool gpu_nc_dtod_async(gpu_nc *g, uint64_t dst, uint64_t src, size_t nbytes, int stream_id) {
+    @autoreleasepool {
+    (void)stream_id;
+    if (!g) return false;
+    if (nbytes == 0) return true;
+    pthread_mutex_lock(&g->mu);
+    id<MTLBuffer> bd = nil, bs = nil; size_t od = 0, os = 0;
+    bool ok = nc_flush(g) && nc_resolve(g, dst, nbytes, &bd, &od) && nc_resolve(g, src, nbytes, &bs, &os);
+    if (ok) memmove((uint8_t *)bd.contents + od, (const uint8_t *)bs.contents + os, nbytes);
+    pthread_mutex_unlock(&g->mu);
+    return ok;
+    }
+}
+bool gpu_nc_memset_zero(gpu_nc *g, uint64_t dst, size_t nbytes) {
+    @autoreleasepool {
+    if (!g) return false;
+    if (nbytes == 0) return true;
+    pthread_mutex_lock(&g->mu);
+    id<MTLBuffer> b = nil; size_t off = 0;
+    bool ok = nc_flush(g) && nc_resolve(g, dst, nbytes, &b, &off);
+    if (ok) memset((uint8_t *)b.contents + off, 0, nbytes);
+    pthread_mutex_unlock(&g->mu);
+    return ok;
+    }
+}
+
+bool gpu_nc_launch(gpu_nc *g, int kid, unsigned gx, unsigned gy, unsigned gz,
+                   unsigned bx, unsigned by, unsigned bz, unsigned smem,
+                   int stream_id, void **args) {
+    @autoreleasepool {
+    (void)stream_id;
+    if (!g || kid < 0 || kid >= GPU_NC_K_COUNT || !args) return false;
+    if (!g->ps[kid]) {
+        fprintf(stderr, "gpu: NemoChonk kernel %d has no Metal kernel yet\n", kid);
+        return false;
+    }
+    if (gx == 0 || gy == 0 || gz == 0) return true;   // an empty grid launches nothing, as on CUDA
+    pthread_mutex_lock(&g->mu);
+    bool ok = !g->failed;
+    uint64_t need[32] = { 0 };
+    char why[200] = "";
+    const char *a = NC_MTL_K[kid].args;
+    id<MTLComputePipelineState> ps = g->ps[kid];
+    if (ok && strlen(a) > 32) ok = false;
+    for (int i = 0; ok && a[i]; i++)
+        if (a[i] != 'e' && !args[i]) {
+            snprintf(why, sizeof why, "argument %d has no value", i);
+            ok = false;
+        }
+    if (ok && !nc_launch_contract(g, kid, args, gx, gy, gz, bx, by, bz, smem, need, why, sizeof why)) ok = false;
+    if (ok && (ps.threadExecutionWidth != 32 || (NSUInteger)bx * by * bz > ps.maxTotalThreadsPerThreadgroup ||
+               ps.staticThreadgroupMemoryLength + (((NSUInteger)smem + 15u) & ~(NSUInteger)15u) >
+                   g->dev.maxThreadgroupMemoryLength)) {
+        snprintf(why, sizeof why, "outside the device's limits (execution width %lu, %lu threads, %lu + %u bytes of "
+                 "group memory against %lu)", (unsigned long)ps.threadExecutionWidth,
+                 (unsigned long)ps.maxTotalThreadsPerThreadgroup, (unsigned long)ps.staticThreadgroupMemoryLength, smem,
+                 (unsigned long)g->dev.maxThreadgroupMemoryLength);
+        ok = false;
+    }
+    if (!ok && why[0]) fprintf(stderr, "gpu: NemoChonk kernel %s refused: %s\n", NC_MTL_K[kid].name, why);
+    if (ok && !g->cb) {
+        g->cb = [[g->q commandBuffer] retain];
+        g->enc = [[g->cb computeCommandEncoder] retain];
+        ok = g->cb && g->enc;
+        if (!ok) {
+            [g->cb release];
+            g->cb = nil;
+            g->failed = true;
+        }
+    }
+    if (ok) [g->enc setComputePipelineState:ps];
+    for (int i = 0; ok && a[i]; i++) {
+        switch (a[i]) {
+        case 'p': case 'n': case 'w': {
+            const uint64_t h = *(const uint64_t *)args[i];
+            if (h == 0) {
+                if (a[i] == 'n' && need[i] <= g->zero.length) [g->enc setBuffer:g->zero offset:0 atIndex:(NSUInteger)i];
+                else if (a[i] == 'n') {
+                    fprintf(stderr, "gpu: NemoChonk kernel %s: argument %d's zeroed stand-in holds %lu bytes, %llu "
+                            "needed\n", NC_MTL_K[kid].name, i, (unsigned long)g->zero.length,
+                            (unsigned long long)need[i]);
+                    ok = false;
+                } else {
+                    fprintf(stderr, "gpu: NemoChonk kernel %s: argument %d is NULL\n", NC_MTL_K[kid].name, i);
+                    ok = false;
+                }
+                break;
+            }
+            id<MTLBuffer> b = nil; size_t off = 0;
+            if (need[i] > SIZE_MAX || !nc_resolve(g, h, (size_t)need[i], &b, &off) || (off & 3u) != 0) {
+                fprintf(stderr, "gpu: NemoChonk kernel %s: argument %d needs %llu bytes from its address, which no "
+                        "live buffer holds (or not 4-aligned)\n", NC_MTL_K[kid].name, i, (unsigned long long)need[i]);
+                ok = false;
+                break;
+            }
+            [g->enc setBuffer:b offset:off atIndex:(NSUInteger)i];
+            if (a[i] == 'w' && !g->dirty_all) {   // the span this launch writes, until the next drain
+                if (g->n_dirty == g->cap_dirty) {
+                    const int cap = g->cap_dirty ? g->cap_dirty * 2 : 64;
+                    void *nd = cap <= 4096 ? realloc(g->dirty, sizeof *g->dirty * (size_t)cap) : NULL;
+                    if (nd) { g->dirty = nd; g->cap_dirty = cap; }
+                }
+                if (g->n_dirty < g->cap_dirty) {
+                    g->dirty[g->n_dirty].lo = h;
+                    g->dirty[g->n_dirty].hi = h + (need[i] ? need[i] : 1);
+                    g->n_dirty++;
+                } else {
+                    g->dirty_all = true;
+                }
+            }
+            break;
+        }
+        case 'e': [g->enc setBuffer:g->err offset:0 atIndex:(NSUInteger)i]; break;
+        case 'i': { int32_t v = *(const int32_t *)args[i]; [g->enc setBytes:&v length:4 atIndex:(NSUInteger)i]; break; }
+        case 'f': { float v = *(const float *)args[i]; [g->enc setBytes:&v length:4 atIndex:(NSUInteger)i]; break; }
+        case 'u': { uint64_t v = *(const uint64_t *)args[i]; [g->enc setBytes:&v length:8 atIndex:(NSUInteger)i]; break; }
+        default: ok = false; break;
+        }
+    }
+    if (ok && smem) [g->enc setThreadgroupMemoryLength:((NSUInteger)smem + 15u) & ~(NSUInteger)15u atIndex:0];
+    if (ok)
+        [g->enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(bx, by, bz)];
+    pthread_mutex_unlock(&g->mu);
+    return ok;
+    }
+}
+
+bool gpu_nc_sync_stream(gpu_nc *g, int stream_id) { (void)stream_id; return gpu_nc_sync(g); }
+bool gpu_nc_sync(gpu_nc *g) {
+    @autoreleasepool {
+    if (!g) return false;
+    pthread_mutex_lock(&g->mu);
+    bool ok = nc_flush(g);
+    pthread_mutex_unlock(&g->mu);
+    return ok;
+    }
+}

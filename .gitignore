@@ -45,6 +45,8 @@ test-cuda-moe-legacy.out
 tc-overflow.out
 test-metal-mm-tol.out
 test-metal-muse.out
+test-nemochonk-metal.out
+test-nc-metal-spans-bin
 test-metal-mm-minicpm5-q4km.json
 test-metal-mm-ministral3-q4km.json
 test-cuda-batch-identity.out

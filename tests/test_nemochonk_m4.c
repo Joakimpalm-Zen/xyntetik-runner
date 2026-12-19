@@ -29,6 +29,12 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef RUNNER_GPU_METAL
+#define NC_TEST_DEVICE "Metal"
+#else
+#define NC_TEST_DEVICE "sm_120 CUDA"
+#endif
+
 static double mono_sec(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -246,8 +252,8 @@ static void test_dsa_radix_topk_ties_and_256k_parity(void) {
     }
     assert(got_pos == 1976 && got_zero == 72);
 
-    bool ran_cuda = nc_test_dsa_topk_cuda(sc1, k_gpu1, N1, K);
-    if (ran_cuda) {
+    bool ran_device = nc_test_dsa_topk_cuda(sc1, k_gpu1, N1, K);
+    if (ran_device) {
         assert(memcmp(k_cpu1, k_gpu1, sizeof(int32_t) * (size_t)K) == 0);
     }
 
@@ -264,13 +270,13 @@ static void test_dsa_radix_topk_ties_and_256k_parity(void) {
     }
     nc_dsa_topk_select_cpu(sc2, k_cpu2, N2, K);
     for (int i = 1; i < K; i++) assert(k_cpu2[i] > k_cpu2[i - 1]);
-    if (ran_cuda) {
+    if (ran_device) {
         assert(nc_test_dsa_topk_cuda(sc2, k_gpu2, N2, K));
         assert(memcmp(k_cpu2, k_gpu2, sizeof(int32_t) * (size_t)K) == 0);
     }
 
     printf("ok: DSA 4-pass IEEE radix top-2048 (1976+72/328 zero ties & 262,144-key CPU%s 0-ULP)\n",
-           ran_cuda ? " == sm_120 CUDA" : "");
+           ran_device ? " == " NC_TEST_DEVICE : "");
 
     free(sc1); free(k_cpu1); free(k_gpu1);
     free(sc2); free(k_cpu2); free(k_gpu2);

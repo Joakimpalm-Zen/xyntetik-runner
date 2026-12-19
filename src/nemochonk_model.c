@@ -1796,11 +1796,62 @@ static void nc_pack_all_dense(nc_rt *rt, nc_arena_packer *pk) {
     }
 }
 
+#ifdef RUNNER_GPU_METAL
+#define NC_DEV_ROUTE  "metal"
+#define NC_DEV_BANNER "metal+cpu(warm)"
+
+// The device kernels this load runs: the trunk's always; the MXFP4 expert pair and the Q8 requantizer when hot
+// experts or PCIe-streamed groups are asked for; the MTP set when the drafter is bound (its experts are device-hot).
+// A device that lacks one declines the load, saying which (the Metal device path is partial: no expert or MTP
+// kernels yet, so --hot-experts 0 and no MTP keep the trunk there and the routed experts on the CPU).
+static bool nc_device_covers(nc_rt *rt, gpu_nc *g) {
+    const nemochonk_shape *sh = &rt->s;
+    bool hot_any = rt->pcie_frac > 0.0f || rt->mtp_bound;
+    const int hot_blk_lim = rt->mtp_bound ? sh->n_blocks : sh->n_trunk;   // nc_cuda_init's own bound
+    for (int b = 0; b < hot_blk_lim; b++)
+        if (sh->block_ffn[b] == 'E' && sh->eff_hot[b] > 0) hot_any = true;
+    static const int trunk[] = { GPU_NC_K_EMBED, GPU_NC_K_HC_READ, GPU_NC_K_RMSNORM, GPU_NC_K_HC_WRITE, GPU_NC_K_ADD,
+                                 GPU_NC_K_CRELU2, GPU_NC_K_MV_Q8, GPU_NC_K_MV_BF16, GPU_NC_K_GDP_CONV,
+                                 GPU_NC_K_GDP_PREP, GPU_NC_K_GDP_RECUR, GPU_NC_K_MOE_ROUTE, GPU_NC_K_MOE_COMB,
+                                 GPU_NC_K_LAYERNORM, GPU_NC_K_MQA_STORE_FP8, GPU_NC_K_DSA_PREP_Q, GPU_NC_K_DSA_SCORE,
+                                 GPU_NC_K_DSA_TOPK, GPU_NC_K_MQA_SPARSE };
+    static const int experts[] = { GPU_NC_K_MXFP4_W1, GPU_NC_K_MXFP4_W2, GPU_NC_K_QUANT_Q8 };
+    static const int mtp[] = { GPU_NC_K_MTP_PREP, GPU_NC_K_MTP_STORE_BF16, GPU_NC_K_MTP_ATTN_BF16 };
+    for (size_t i = 0; i < sizeof trunk / sizeof *trunk; i++)
+        if (!gpu_nc_has_kernel(g, trunk[i])) {
+            fprintf(stderr, "nemochonk: the %s device lacks trunk kernel %d; this load runs on the CPU\n",
+                    NC_DEV_ROUTE, trunk[i]);
+            return false;
+        }
+    for (size_t i = 0; hot_any && i < sizeof experts / sizeof *experts; i++)
+        if (!gpu_nc_has_kernel(g, experts[i])) {
+            fprintf(stderr, "nemochonk: the %s device has no expert kernels yet (kernel %d); this load runs on the "
+                    "CPU (--hot-experts 0 without --pcie-frac or MTP keeps the trunk on the device)\n",
+                    NC_DEV_ROUTE, experts[i]);
+            return false;
+        }
+    for (size_t i = 0; rt->mtp_bound && i < sizeof mtp / sizeof *mtp; i++)
+        if (!gpu_nc_has_kernel(g, mtp[i])) {
+            fprintf(stderr, "nemochonk: the %s device has no MTP kernels yet (kernel %d); this load runs on the CPU "
+                    "(--no-mtp keeps the trunk on the device)\n", NC_DEV_ROUTE, mtp[i]);
+            return false;
+        }
+    return true;
+}
+
+#else
+#define NC_DEV_ROUTE  "sm_120"
+#define NC_DEV_BANNER "cuda(sm_120)+cpu(warm)"
+#endif
+
 static bool nc_cuda_init(nc_rt *rt, model_t *m) {
     gpu_nc *g = gpu_nc_open();
     if (!g) return false;
     rt->gpu = g;
     const nemochonk_shape *sh = &rt->s;
+#ifdef RUNNER_GPU_METAL
+    if (!nc_device_covers(rt, g)) return false;
+#endif
 
     // 1. Measure & upload dense + shared + router/norm arena
     nc_arena_packer pk = { .gpu = g, .base = 0, .cur = 0, .upload = false, .ok = true };
@@ -2084,6 +2135,8 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
         if (nc_cuda_init(rt, m)) {
             rt->on_cuda = true;
         } else if (rt->gpu) {
+            fprintf(stderr, "nemochonk: the %s device path did not start (reason above); the whole model runs on the "
+                            "CPU\n", NC_DEV_ROUTE);
             gpu_nc_free_ptr(rt->gpu, rt->d_scratch_arena);
             gpu_nc_free_ptr(rt->gpu, rt->d_mqa_arena);
             gpu_nc_free_ptr(rt->gpu, rt->d_gdp_arena);
@@ -2183,12 +2236,12 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
     }
     snprintf(rt->route_detail, sizeof rt->route_detail,
              "%s,mxfp4_q8_canon,fp8_dsa",
-             rt->on_cuda ? "sm_120" : "cpu");
+             rt->on_cuda ? NC_DEV_ROUTE : "cpu");
     fprintf(stderr, "nemochonk: %d trunk blocks (%d GDP, %d MQA, %d DenseFFN, %d Shortcut-MoE), "
                     "backend=%s, hot=%d/%d experts, -c %d -b %d -t %d\n",
             sh->n_trunk, sh->n_gdp_blocks, sh->n_mqa_blocks,
             sh->n_dense_ffn_blocks, sh->n_moe_blocks,
-            rt->on_cuda ? "cuda(sm_120)+cpu(warm)" : "cpu",
+            rt->on_cuda ? NC_DEV_BANNER : "cpu",
             hot_rep, sh->n_expert, rt->n_ctx, rt->n_batch, rt->n_threads);
     return true;
 }

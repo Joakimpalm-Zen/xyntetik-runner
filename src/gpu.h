@@ -1199,6 +1199,9 @@ enum {
 gpu_nc *gpu_nc_open(void);
 void    gpu_nc_close(gpu_nc *g);
 bool    gpu_nc_activate(gpu_nc *g);
+#ifdef RUNNER_GPU_METAL
+bool    gpu_nc_has_kernel(gpu_nc *g, int kid);
+#endif
 bool    gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes);
 void    gpu_nc_free_ptr(gpu_nc *g, uint64_t dptr);
 void   *gpu_nc_host_alloc(gpu_nc *g, size_t nbytes, bool *pinned_out);

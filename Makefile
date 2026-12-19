@@ -641,6 +641,41 @@ $(TEST_NEMOCHONK_M5): $(TEST_NEMOCHONK_M5_SRC) $(HDR)
 test-nemochonk-m5: $(TEST_NEMOCHONK_M5)
 	./$(TEST_NEMOCHONK_M5)
 
+# NemoChonk's Metal device path under its test-only admission (RUNNER_TEST_NC_METAL=1, removed when the whole path runs
+# on the device): the trunk on the Apple GPU, the routed experts on the CPU (--hot-experts 0, no MTP: no expert or MTP
+# kernels yet). m3's arms (solo and batched) and m5's (27 tokens across the 8-key indexer: DSA scoring, radix top-K,
+# gathered FP8 attention; the 5-slot GDP ring's verify writes, snapshot and restores) must have run on the device and
+# give the CPU's logits 0 ULP, with the device buffers counted back to zero; a load asking for hot experts, PCIe
+# streaming or MTP declines the device by name and runs on the CPU, as the arms that ask for them show
+TEST_NC_METAL_SPANS = $(TEST_BATCH:test-batch%=test-nc-metal-spans-bin%)
+TEST_NC_METAL_SPANS_SRC = tests/test_nc_metal_spans.c $(filter-out tests/test_nemochonk_m3.c,$(TEST_NEMOCHONK_M3_SRC))
+$(TEST_NC_METAL_SPANS): $(TEST_NC_METAL_SPANS_SRC) tests/test_stdout.h $(HDR)
+	$(CC) $(QUANTIZE_CFLAGS) -I src $(TEST_NC_METAL_SPANS_SRC) -o $@ $(LDFLAGS)
+
+# The launch contract first (tests/test_nc_metal_spans.c: every argument must hold the whole span its kernel reads or
+# writes, the grid and threadgroup must be the kernel's, within the device's limits, or the launch is refused)
+test-nemochonk-metal: $(TEST_NC_METAL_SPANS) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4) $(TEST_NEMOCHONK_M5)
+ifeq ($(BUILD_OS),Darwin)
+	./$(TEST_NC_METAL_SPANS) > test-nemochonk-metal.out 2>&1 || { cat test-nemochonk-metal.out; exit 1; }
+	grep -q "nc metal spans: every launch that does not fit" test-nemochonk-metal.out || \
+	  { cat test-nemochonk-metal.out; echo "test-nemochonk-metal: the launch-contract checks did not run"; exit 1; }
+	RUNNER_TEST_NC_METAL=1 ./$(TEST_NEMOCHONK_M3) > test-nemochonk-metal.out 2>&1 || { cat test-nemochonk-metal.out; exit 1; }
+	grep -q "ok: Metal device trunk (experts on the CPU) == CPU 0-ULP" test-nemochonk-metal.out || \
+	  { cat test-nemochonk-metal.out; echo "test-nemochonk-metal: m3's device arms did not run"; exit 1; }
+	grep -q "Metal == C-ref 0-ULP" test-nemochonk-metal.out || \
+	  { cat test-nemochonk-metal.out; echo "test-nemochonk-metal: missing GDP comparison"; exit 1; }
+	RUNNER_TEST_NC_METAL=1 ./$(TEST_NEMOCHONK_M4) > test-nemochonk-metal.out 2>&1 || { cat test-nemochonk-metal.out; exit 1; }
+	grep -q "262,144-key CPU == Metal 0-ULP" test-nemochonk-metal.out || \
+	  { cat test-nemochonk-metal.out; echo "test-nemochonk-metal: missing radix selection comparison"; exit 1; }
+	RUNNER_TEST_NC_METAL=1 ./$(TEST_NEMOCHONK_M5) > test-nemochonk-metal.out 2>&1 || { cat test-nemochonk-metal.out; exit 1; }
+	grep -q "ok: Metal device trunk with DSA sparse attention" test-nemochonk-metal.out && \
+	  grep -q "ok: 5-slot GDP ring on the Metal device path" test-nemochonk-metal.out || \
+	  { cat test-nemochonk-metal.out; echo "test-nemochonk-metal: m5's device checks did not run"; exit 1; }
+	@echo "test-nemochonk-metal: ok (launch contract; device trunk == CPU 0-ULP; dense and sparse attention; GDP ring)"
+else
+	@echo "test-nemochonk-metal: skipped (not a Metal build)"
+endif
+
 # R6.115: SSM_PRECISE in src/model.c uses float_control(precise, on) plus clang fp contract(off). Under -ffast-math
 # (which implies -ffp-contract=fast) clang ignores contraction pragmas unless -ffp-contract=fast-honor-pragmas is
 # given. Apply it ONLY to model.o on clang when -ffast-math is active (never global CFLAGS, where it leaks into
@@ -4579,6 +4614,7 @@ test-metal:
 	$(MAKE) --no-print-directory test-metal-mellum PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-mm-tol PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-muse PYTHON="$(PYTHON)"
+	$(MAKE) --no-print-directory test-nemochonk-metal PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-olmo2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-iquants PYTHON="$(PYTHON)"
 	@sh scripts/gate-summary.sh "$$GATE_FAILURES" test-metal
@@ -6344,7 +6380,7 @@ clean:
 	      $(TEST_BUDGET) $(TEST_ATTRIB) $(TEST_MSG_OOM) $(TEST_SESSION_DF) $(TEST_STOP_CONSTRAINT) $(TEST_ROPE_YARN) $(TEST_LONGROPE) $(TEST_PREFILL_BATCH) $(TEST_CUDA_LONGROPE) $(TEST_CUDA_BATCH_COLS) $(TEST_CUDA_BATCH_Q35) $(TEST_ATTN_SCALE) $(TEST_DOT_ROUTE) \
 	      $(TMPL_CONF_RENDER) \
 	      $(TEST_SPLIT_GUARD) split-guard.out test-swap-race-bin test-tokenizer-race-bin test-inkling2-threads-tsan-bin test-decide-race-bin test-decide-race-gpu-bin \
-	      runner-gpu-stub $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4) $(TEST_NEMOCHONK_M5)
+	      runner-gpu-stub $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4) $(TEST_NEMOCHONK_M5) $(TEST_NC_METAL_SPANS)
 	rm -rf test-attn
 	rm -rf .build
 	rm -f shared-noid.out
@@ -6776,7 +6812,7 @@ ROOT_TEST_BINS = $(RUNNER_NO_MANIFEST) runner-no-write-timeout runner-sigpipe-de
     $(TEST_INK2_POOL_BENCH_BIN) $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_MODEL_LOAD_FAILURE) \
     $(TEST_MODEL_LOAD_OOM) $(TEST_MV_SCRATCH) $(TEST_MOE_HOST_BRIDGE) $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) \
     $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_METAL_SHADERS) $(TEST_METAL_ACT) $(TEST_METAL_KVFP4) $(TEST_METAL_KQUANTS) $(TEST_METAL_SOFTF64) \
-    $(TEST_METAL_OWNERSHIP) $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4) $(TEST_NEMOCHONK_M5)
+    $(TEST_METAL_OWNERSHIP) $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4) $(TEST_NEMOCHONK_M5) $(TEST_NC_METAL_SPANS)
 # The wait: make compares whole seconds, so a root binary of the old
 # configuration linked in the second the stamp is written (and not rebuilt by
 # the run that switched) would be as new as the stamp and called up to date in

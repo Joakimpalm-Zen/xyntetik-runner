@@ -349,7 +349,8 @@ static void nc_free_checked(model_t *m) {
 // -----------------------------------------------------------------------------
 // 1. 5-Slot GDP Recurrent Rollback Ring: O(1) Commit & Rollback (CUDA + CPU)
 // -----------------------------------------------------------------------------
-static void run_gdp_5slot_ring_check(const char *gguf_path, bool gpu_off) {
+// hot: the --hot-experts to load with (-1: the file's); want_device: both loads must have taken a device
+static void run_gdp_5slot_ring_check_hot(const char *gguf_path, bool gpu_off, int hot, bool want_device) {
     const int V = 128;
     const int N_SEQ = 18;
     const int32_t seq[18] = {
@@ -371,7 +372,9 @@ static void run_gdp_5slot_ring_check(const char *gguf_path, bool gpu_off) {
         mp.n_threads = 4;
         mp.no_mtp = true;
         mp.gpu_mode = gpu_off ? GPU_OFF : GPU_AUTO;
+        if (hot >= 0) { mp.hot_experts = hot; mp.hot_experts_given = true; }
         assert(model_load(&mr, gguf_path, &mp));
+        assert(!want_device || model_nemochonk_cuda(&mr));
         for (int t = 0; t < N_SEQ; t++) {
             float *lg = model_forward(&mr, seq[t], t);
             assert(lg != NULL);
@@ -391,7 +394,9 @@ static void run_gdp_5slot_ring_check(const char *gguf_path, bool gpu_off) {
     mp.n_threads = 4;
     mp.no_mtp = true;
     mp.gpu_mode = gpu_off ? GPU_OFF : GPU_AUTO;
+    if (hot >= 0) { mp.hot_experts = hot; mp.hot_experts_given = true; }
     assert(model_load(&mv, gguf_path, &mp));
+    assert(!want_device || model_nemochonk_cuda(&mv));
     assert(model_spec_verify_ok(&mv));
     long live0 = gpu_live_buffers();
 
@@ -460,6 +465,10 @@ static void run_gdp_5slot_ring_check(const char *gguf_path, bool gpu_off) {
 
     nc_free_checked(&mv);
     free(ref_all);
+}
+
+static void run_gdp_5slot_ring_check(const char *gguf_path, bool gpu_off) {
+    run_gdp_5slot_ring_check_hot(gguf_path, gpu_off, -1, false);
 }
 
 // -----------------------------------------------------------------------------
@@ -535,6 +544,72 @@ static void run_engine_mtp_arm(const char *gguf_path, bool use_mtp, bool gpu_off
     nc_free_checked(&m);
 }
 
+#ifdef RUNNER_GPU_METAL
+// The Metal device path under its test-only admission (RUNNER_TEST_NC_METAL=1): this fixture's indexer keeps 8 keys,
+// so 27 tokens cross from dense to sparse attention (the DSA scoring, the radix top-K and the gathered FP8 attention
+// all run). The trunk on the device and the routed experts on the CPU (--hot-experts 0, no MTP), solo decode and
+// batched prefill, each against a --gpu off load: 0 ULP, and the device must have taken the load.
+static void nc_logits_arm(const char *gguf_path, bool gpu_off, bool solo, const int32_t *toks, int n, float *out,
+                          bool *on_device) {
+    model_t m;
+    memset(&m, 0, sizeof m);
+    model_params mp;
+    memset(&mp, 0, sizeof mp);
+    mp.n_ctx = 64;
+    mp.n_batch = 32;
+    mp.n_threads = 4;
+    mp.no_mtp = true;
+    mp.hot_experts = 0;
+    mp.hot_experts_given = true;
+    mp.gpu_mode = gpu_off ? GPU_OFF : GPU_AUTO;
+    assert(model_load(&m, gguf_path, &mp));
+    *on_device = model_nemochonk_cuda(&m);
+    const int V = m.n_vocab;
+    if (solo) {
+        for (int t = 0; t < n; t++) {
+            float *lg = model_forward(&m, toks[t], t);
+            assert(lg != NULL);
+            memcpy(out + (size_t)t * (size_t)V, lg, sizeof(float) * (size_t)V);
+        }
+    } else {
+        assert(model_forward_batch_keep(&m, toks, n, 0));
+        for (int t = 0; t < n; t++) {
+            float *lg = model_spec_row_logits(&m, t);
+            assert(lg != NULL);
+            memcpy(out + (size_t)t * (size_t)V, lg, sizeof(float) * (size_t)V);
+        }
+    }
+    model_free(&m);
+}
+
+static void nc_metal_dsa_check(const char *gguf_path) {
+    const char *sw = getenv("RUNNER_TEST_NC_METAL");
+    if (!sw || strcmp(sw, "1") != 0) return;
+    enum { N = 27, V = 128 };
+    int32_t toks[N];
+    for (int i = 0; i < N; i++) toks[i] = (int32_t)((i * 37 + 11) % V);
+    float *ref = malloc(sizeof(float) * N * V), *got = malloc(sizeof(float) * N * V);
+    assert(ref && got);
+    bool dev = true;
+    nc_logits_arm(gguf_path, true, true, toks, N, ref, &dev);
+    assert(!dev);
+    for (int solo = 0; solo < 2; solo++) {
+        nc_logits_arm(gguf_path, false, solo != 0, toks, N, got, &dev);
+        assert(dev);
+        size_t nd = 0;
+        for (size_t i = 0; i < (size_t)N * V; i++)
+            if (memcmp(&ref[i], &got[i], 4) != 0 && nd++ < 5)
+                fprintf(stderr, "FAIL: metal %s idx %zu (token %zu): cpu=%a metal=%a\n", solo ? "solo" : "batched",
+                        i, i / V, ref[i], got[i]);
+        if (nd) fprintf(stderr, "FAIL: metal %s: %zu logits differ from the CPU\n", solo ? "solo" : "batched", nd);
+        assert(nd == 0);
+    }
+    free(ref); free(got);
+    printf("ok: Metal device trunk with DSA sparse attention (27 tokens over 8 indexer keys) == CPU 0-ULP, solo and "
+           "batched\n");
+}
+#endif
+
 static void test_synthetic_m5_unit_suite(void) {
     nc_leak_check_selftest();
     char dir_tmpl[] = "/tmp/test-nemochonk-mtp-XXXXXX";
@@ -542,9 +617,21 @@ static void test_synthetic_m5_unit_suite(void) {
     assert(dir);
     char gguf_path[512];
     build_synth_nemochonk_gguf(dir, gguf_path, sizeof gguf_path);
+#ifdef RUNNER_GPU_METAL
+    nc_metal_dsa_check(gguf_path);
+#endif
 
     run_gdp_5slot_ring_check(gguf_path, false);
     run_gdp_5slot_ring_check(gguf_path, true);
+#ifdef RUNNER_GPU_METAL
+    {   // the 5-slot ring's verify writes, snapshot, restore and row restore on the Metal device path (test-only)
+        const char *sw = getenv("RUNNER_TEST_NC_METAL");
+        if (sw && !strcmp(sw, "1")) {
+            run_gdp_5slot_ring_check_hot(gguf_path, false, 0, true);
+            printf("ok: 5-slot GDP ring on the Metal device path (verify writes, snapshot, restore, row restore)\n");
+        }
+    }
+#endif
     printf("ok: 5-slot GDP recurrent ring O(1) commit/rollback 0-ULP parity (auto and CPU)\n");
 
     // 11-token prompt + 16 generated tokens crosses idx_topk = 8 dense -> sparse in trunk & MTP
