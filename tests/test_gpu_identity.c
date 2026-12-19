@@ -67,7 +67,7 @@
 #endif
 
 
-enum { STEPS = 24, MAX_TOK = 512, N_TOK = 96, N_BATCH = 32 };
+enum { STEPS = 24, MAX_TOK = 1024, N_TOK = 96, N_BATCH = 32 };
 
 // Prompt length, settable (fourth argument) for a route that only a wide
 // prefill reaches: the context is the prompt plus eight, and the device's

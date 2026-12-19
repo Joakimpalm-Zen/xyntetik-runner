@@ -4977,6 +4977,9 @@ ifeq ($(GPU_SRC),src/metal.m)
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-flint.gguf
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-flint-wide-bias.gguf
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-flint-q4_1-bias.gguf
+	@# The last 24 positions all lie past Flint's 513-token window.
+	$(PYTHON) scripts/make-test-flint.py test-flint-window.gguf --wide --experts 256:6 --window 513 --q4_1 > /dev/null
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-flint-window.gguf 99 32 544
 	@# the router's other options on the device, on make-test-moe's routers: sigmoid scores (rsigmoid,
 	@# gsigmoid), the selection-only bias (gprobsb) and the weight scale (gscale)
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-moe-fixture.rsigmoid.gguf

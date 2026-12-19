@@ -950,10 +950,14 @@ def test_qwen4_external_nextn_uses_each_files_count_declaration(
 # rows, selection bias, expert biases and scales), the model's count only sizing the scratch, as on CUDA. The
 # selection-bias fixture's zero router leaves the bias alone to pick the experts; a plan that keeps only the
 # low-bias experts of a layer is where a device reading the model's count would route to experts past the layer's
-# end (measured 0.35 to 0.39 in log-probability before the layer's count was used). Both the grouped-MMA expert
-# prefill and the per-token expert path (RUNNER_METAL_MOE_MM), and the decode steps.
-@pytest.mark.parametrize("plan", [{0: [1, 2, 3], 1: [2, 3]}, {0: [0, 2, 3], 1: [1, 3]}],
-                         ids=["low-bias-kept", "interleaved"])
+# end (measured 0.35 to 0.39 in log-probability before the layer's count was used). Scored twice: one token a
+# forward (plain --score: the decode route, rows_max 1) and chunked (RUNNER_SCORE_CHUNKED=1: the prefill route,
+# rows_max above 1, where RUNNER_METAL_MOE_MM picks the grouped-MMA experts or the per-token expert path; the
+# grouped kernels announce themselves, so the log shows which ran). The dense prefill product is pinned to its
+# identity route (RUNNER_METAL_MM=0: the default MMA tiles reassociate, 9.35e-5 on this fixture unpruned), so the
+# bound measures the experts. Greedy text covers the prompt and decode. The fixture has 4 experts a layer.
+@pytest.mark.parametrize("plan", [{0: [1, 2, 3], 1: [2, 3]}, {0: [0, 2, 3], 1: [1, 3]}, {1: [2, 3]}],
+                         ids=["low-bias-kept", "interleaved", "one-layer"])
 @pytest.mark.parametrize("moe_mm", ["1", "0"], ids=["grouped", "per-token"])
 def test_metal_routes_each_pruned_layer_over_its_own_experts(runner_bin, pruneprobe_bias_model, tmp_path,
                                                               plan, moe_mm):
@@ -965,37 +969,45 @@ def test_metal_routes_each_pruned_layer_over_its_own_experts(runner_bin, prunepr
     _write_plan(plan_path, plan)
     proc = _prune(runner_bin, pruneprobe_bias_model, pruned, plan_path)
     assert proc.returncode == 0, proc.stderr.decode(errors="replace")
-    assert _router_ne1(pruned, 0) == len(plan[0]) and _router_ne1(pruned, 1) == len(plan[1])
+    assert [_router_ne1(pruned, l) for l in (0, 1)] == [len(plan.get(l, range(4))) for l in (0, 1)]
     text = "the quick brown fox jumps over the lazy dog and then the dog sleeps under the tree"
-    env = {**os.environ, "RUNNER_METAL_MOE_MM": moe_mm, "RUNNER_SCORE_CHUNKED": "1"}
-    scores, outs = {}, {}
+    env = {**os.environ, "RUNNER_METAL_MOE_MM": moe_mm, "RUNNER_METAL_MM": "0"}
+    env.pop("RUNNER_SCORE_CHUNKED", None)
+    outs = {}
+    for mode, extra in (("solo", {}), ("chunked", {"RUNNER_SCORE_CHUNKED": "1"})):
+        scores = {}
+        for gpu in ("off", "99"):
+            out = tmp_path / f"{mode}-{gpu}.json"
+            trace = tmp_path / f"trace-{mode}-{gpu}.jsonl"
+            p = subprocess.run([str(runner_bin), "-m", str(pruned), "--gpu", gpu, "-t", "2", "-c", "256",
+                                "--score", "-p", text, "--score-out", str(out)], cwd=ROOT,
+                               env={**env, **extra, "RUNNER_MOE_TRACE": str(trace)}, capture_output=True, timeout=120)
+            err = p.stderr.decode(errors="replace")
+            assert p.returncode == 0, err[-800:]
+            if gpu == "99":
+                route = next(json.loads(l[len("score: route "):]) for l in err.splitlines()
+                             if l.startswith("score: route "))
+                assert route["backend"] == "metal" and route["gpu_layers"] == route["layers"], route
+                assert route["experts_on_host"] == 0 and not route["fallback"]
+                rows = [json.loads(line) for line in trace.read_text().splitlines()]
+                assert {r["layer"] for r in rows} == {0, 1}
+                for row in rows:
+                    size = len(plan.get(row["layer"], range(4)))
+                    assert len(row["logits"]) == size
+                    assert len(set(row["experts"])) == 2 and all(0 <= i < size for i in row["experts"])
+                if mode == "solo":
+                    assert set(route["paths"]) == {"solo"} and route["paths"]["solo"]["rows_max"] == 1, route
+                else:
+                    assert route["paths"]["keep"]["rows_max"] > 1, route
+                assert ("MoE grouped-MMA prefill kernels on" in err) == (mode == "chunked" and moe_mm == "1"), err
+            scores[gpu] = json.loads(out.read_text())
+        a, b = scores["off"], scores["99"]
+        assert a["tokens"] == b["tokens"]
+        gap = max(abs(x - y) for x, y in zip(a["logprobs"], b["logprobs"]))
+        assert gap < 1e-4, (mode, gap)
     for gpu in ("off", "99"):
-        out = tmp_path / f"{gpu}.json"
-        trace = tmp_path / f"routing-{gpu}.jsonl"
-        p = subprocess.run([str(runner_bin), "-m", str(pruned), "--gpu", gpu, "-t", "2", "-c", "256",
-                            "-b", "64", "--score", "-p", text, "--score-out", str(out)], cwd=ROOT,
-                           env={**env, "RUNNER_MOE_TRACE": str(trace)}, capture_output=True, timeout=120)
-        err = p.stderr.decode(errors="replace")
-        assert p.returncode == 0, err[-800:]
-        if gpu == "99":
-            route = next(json.loads(l[len("score: route "):]) for l in err.splitlines()
-                         if l.startswith("score: route "))
-            assert route["backend"] == "metal" and route["gpu_layers"] == route["layers"], route
-            assert route["experts_on_host"] == 0 and not route["fallback"]
-            assert ("MoE grouped-MMA prefill kernels on" in err) == (moe_mm == "1")
-            rows = [json.loads(line) for line in trace.read_text().splitlines()]
-            assert {r["layer"] for r in rows} == set(plan)
-            for row in rows:
-                size = len(plan[row["layer"]])
-                assert len(row["logits"]) == size
-                assert len(set(row["experts"])) == 2 and all(0 <= i < size for i in row["experts"])
-        scores[gpu] = json.loads(out.read_text())
         g = subprocess.run([str(runner_bin), "-m", str(pruned), "--gpu", gpu, "-p", PROMPT, "-n", str(N_GEN),
                             "--temp", "0"], cwd=ROOT, env=env, capture_output=True, timeout=120)
         assert g.returncode == 0, g.stderr.decode(errors="replace")[-800:]
         outs[gpu] = g.stdout
-    a, b = scores["off"], scores["99"]
-    assert a["tokens"] == b["tokens"]
-    gap = max(abs(x - y) for x, y in zip(a["logprobs"], b["logprobs"]))
-    assert gap < 1e-4, gap
     assert outs["99"] == outs["off"]
