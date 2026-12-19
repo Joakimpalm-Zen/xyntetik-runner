@@ -352,12 +352,12 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Granite 4</b>, 1 model: CPU ✅ · CUDA ✅ · Metal ✅ · Train n/a</summary>
+<summary><b>Granite 4</b>, 1 model: CPU ✅ · CUDA ✅ · Metal ✅ · Train 🟨 1 of 2</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Granite 4.0 H Micro (IBM)</b></td></tr>
-<tr><td><a href="#granite-4.0-h-micro-q4_k_m-unsloth"><code>granite-4.0-h-micro-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.18.0<br>2026-11-13</td><td nowrap>✅ 1.18.0<br>2026-11-13</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td>no: recurrent architecture (Mamba-2)</td></tr>
+<tr><td><a href="#granite-4.0-h-micro-q4_k_m-unsloth"><code>granite-4.0-h-micro-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.18.0<br>2026-11-13</td><td nowrap>✅ 1.18.0<br>2026-11-13</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/granite-4.0-h-micro-q4_k_m-unsloth.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td><a href="#granite-4.0-h-micro-q8_0"><code>granite-4.0-h-micro-Q8_0.gguf</code></a></td><td nowrap>✅ 1.18.0<br>2026-11-13</td><td nowrap>✅ 1.18.0<br>2026-11-13</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td>no: recurrent architecture (Mamba-2)</td></tr>
 </tbody>
 </table>
@@ -1311,15 +1311,15 @@ unsloth's Q4_K_M of IBM's Granite 4.0 H Micro, made with unsloth's importance ma
 - **Features claimed:** text. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** IBM's Q8_0 (revision dc1dd258) and unsloth's Q4_K_M (revision 0577b1ba, unsloth's importance matrix) against IBM's BF16 checkpoint at d5f01a3e computed in float32 on the CPU (transformers 5.16.1, the native GraniteMoeHybridForCausalLM (no remote code), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows of 272 positions at stride 15 over gold-corpus-2k from 8 and from 15, token-id keyed, Runner CPU score files of 4,096 tokens at -c 4096 from the batched prefill route): Q8_0 pooled 0.0025 ± 0.0002 mean KLD (SE, 544 positions; bootstrap 95% 0.0021 to 0.0029; windows 0.0024 and 0.0026) / 99.1% top-1 / 100% margin-qualified (408/408); unsloth Q4_K_M pooled 0.0490 ± 0.0048 (bootstrap 95% 0.0407 to 0.0596; windows 0.0426 and 0.0553) / 91.9% / 98.28% (401/408). IBM's Q4_K_M from the same IBM revision fails both bars: 0.0854 ± 0.0048 (bootstrap 0.0763 to 0.0953) / 94.85% margin-qualified. Tokenizer: 0 of 721 corpus strings and 0 of 99,474 vocabulary entries differ from IBM's tokenizer.json at d5f01a3e; template family granite40h (the template is byte-equal to granite-4.0-h-small's), conformance 21/21 in text and tokens, the publisher's default system turn included. Record: docs/compat-reports/granite-4.0-h-micro-2026-11-13/README.md.
 - **Context tested:** 4096.
-- **Known limitations:** IBM's own Q4_K_M, the file most people fetch, reads 0.0854 mean KLD and 94.85% margin-qualified top-1 against the publisher's float32 checkpoint and is not on the list (llama.cpp 73a43d1 reads the same file at 0.0888 and 94.97% on the first window, Runner 0.0805 and 95.48%: the loss is the file's). CPU and CUDA for this file (1.94 GB: on a CUDA MIG slice, 1g.24gb, sm_120, all 40 layers on the device). Training and adapter serving are refused for Mamba-2 hybrids (--adapt-info). Fidelity is measured inside 4,096 tokens only. On load the file resolves to architecture granitehybrid (36 Mamba-2 and 4 attention layers), template granite4, the native qwen_json tool protocol, and the generic sampling preset. Licence: apache-2.0.
-- **Still missing:** A Metal cell, the Windows CUDA host's cells, task quality, and a reference read above 4,096 tokens.
+- **Known limitations:** IBM's own Q4_K_M, the file most people fetch, reads 0.0854 mean KLD and 94.85% margin-qualified top-1 against the publisher's float32 checkpoint and is not on the list (llama.cpp 73a43d1 reads the same file at 0.0888 and 94.97% on the first window, Runner 0.0805 and 95.48%: the loss is the file's). CPU and CUDA for this file (1.94 GB: on a CUDA MIG slice, 1g.24gb, sm_120, all 40 layers on the device). CPU and Metal support LoRA on the recurrent, attention and dense feed-forward projections. Fidelity is measured inside 4,096 tokens only. On load the file resolves to architecture granitehybrid (36 Mamba-2 and 4 attention layers), template granite4, the native qwen_json tool protocol, and the generic sampling preset. Licence: apache-2.0. All 40 layers ran on Metal. In the device identity check, the mean absolute logit difference was 4.14e-06 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 143/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 2.38e-05). Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 209 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal.
+- **Still missing:** The Windows CUDA host's cells, task quality, and a reference read above 4,096 tokens.
 - **Evidence:** [docs/compat-reports/1.18.0-2026-11-13-linux-x86_64-granite-4.0-h-micro.json](compat-reports/1.18.0-2026-11-13-linux-x86_64-granite-4.0-h-micro.json), [docs/compat-reports/granite-4.0-h-micro-2026-11-13/README.md](compat-reports/granite-4.0-h-micro-2026-11-13/README.md), [tests/compatibility/coverage.json](../tests/compatibility/coverage.json).
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.18.0 on 2026-11-13.
 - **CPU:** ✅ v1.18.0 2026-11-13 on linux-x86_64-cuda at commit `c408c9575039`, output sha256 `3ad3cc773764eba1`, [pin](../tests/compatibility/tier-smoke/granite-4.0-h-micro-q4_k_m-unsloth.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.18.0 2026-11-13 on linux-x86_64-cuda at commit `c408c9575039`, output sha256 `3ad3cc773764eba1`, [pin](../tests/compatibility/tier-smoke/granite-4.0-h-micro-q4_k_m-unsloth.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ✅ v1.22.0 2026-11-26 on macos-arm64-metal at commit `a616bb8ecbea`, output sha256 `3ad3cc773764eba1`, [pin](../tests/compatibility/tier-smoke/granite-4.0-h-micro-q4_k_m-unsloth.macos-arm64-metal.metal.txt)
-- **LoRA training:** no: recurrent architecture (Mamba-2) (runner 1.22.0, 2026-11-26).
-- **LoRA adapter serving:** no: --lora does not cover Mamba-2 hybrid architectures yet (granitehybrid) (runner 1.22.0, 2026-11-26).
+- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `ebfd2062ec61`, output sha256 `3ad3cc773764eba1`, [pin](../tests/compatibility/tier-smoke/granite-4.0-h-micro-q4_k_m-unsloth.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-19).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
 
 <a id="granite-4.0-h-micro-q8_0"></a>
 ##### `granite-4.0-h-micro-Q8_0.gguf`
