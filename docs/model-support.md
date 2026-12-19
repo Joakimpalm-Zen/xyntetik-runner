@@ -486,12 +486,12 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>MiniCPM5</b>, 1 model: CPU ✅ · CUDA ✅ · Metal ✅ · Train ✅</summary>
+<summary><b>MiniCPM5</b>, 1 model: CPU ✅ · CUDA ✅ · Metal 🟨 1 of 2 · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>MiniCPM5-2B (openbmb)</b></td></tr>
-<tr><td><a href="#minicpm5-2b-q4_k_m"><code>MiniCPM5-2B-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td></tr>
+<tr><td><a href="#minicpm5-2b-q4_k_m"><code>MiniCPM5-2B-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td></td><td nowrap>✅ 1.22.0<br>2026-11-26</td></tr>
 <tr><td><a href="#minicpm5-2b-q8_0"><code>MiniCPM5-2B-Q8_0.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td></tr>
 </tbody>
 </table>
@@ -2003,10 +2003,10 @@ Text path, the publisher's Q4_K_M, which fails the fidelity bar: against the pub
 - **Known limitations:** No fidelity claim: the file fails the 0.05 bar against its parent on Runner, and the gap is the file's quantization, not the arithmetic (the Q8_0 of the same parent reads 0.0033 on the same build). A required or named tool choice takes the generic JSON envelope on this family.
 - **Still missing:** The Windows CUDA host's CPU and CUDA cells and the CPU-vs-CUDA check; task quality and the native tool protocol on the real checkpoint (the parser is pinned on fixtures only).
 - **Evidence:** [docs/compat-reports/1.7.1-2026-10-29-macos-arm64-minicpm5-2b-q4_k_m.json](compat-reports/1.7.1-2026-10-29-macos-arm64-minicpm5-2b-q4_k_m.json), [docs/compat-reports/minicpm5-2b-reference-2026-10-29/README.md](compat-reports/minicpm5-2b-reference-2026-10-29/README.md), [tests/compatibility/coverage.json](../tests/compatibility/coverage.json).
-- **Validation run:** on macos-arm64-metal, metal backend; last run 1.22.0 on 2026-11-26.
+- **Validation run:** on macos-arm64-metal, metal backend; no run recorded yet.
 - **CPU:** ✅ v1.22.0 2026-11-26 on windows-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `16ee8166ecb8972e`, [pin](../tests/compatibility/tier-smoke/minicpm5-2b-q4_k_m.windows-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.22.0 2026-11-26 on windows-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `4ed9b06a2b3a14c9`, [pin](../tests/compatibility/tier-smoke/minicpm5-2b-q4_k_m.windows-x86_64-cuda.cuda.txt)
-- **Metal:** ✅ v1.22.0 2026-11-26 on macos-arm64-metal at commit `a616bb8ecbea`, output sha256 `16ee8166ecb8972e`, [pin](../tests/compatibility/tier-smoke/minicpm5-2b-q4_k_m.macos-arm64-metal.metal.txt)
+- **Metal:** ☐ not run
 - **LoRA training:** supported (runner 1.22.0, 2026-11-26).
 - **LoRA adapter serving:** supported (runner 1.22.0, 2026-11-26).
 

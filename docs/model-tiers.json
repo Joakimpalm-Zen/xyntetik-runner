@@ -8436,31 +8436,7 @@
             "dirty": false
           }
         },
-        "metal": {
-          "kind": "gate",
-          "runner_version": "1.22.0",
-          "date": "2026-11-26",
-          "device_class": "macos-arm64-metal",
-          "result": "pass",
-          "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
-          "caps": {
-            "version": "1.22.0",
-            "os": "macos",
-            "arch": "arm64",
-            "cpu_cores": 8,
-            "gpu_backend": "metal",
-            "gpu_name": "Apple M1"
-          },
-          "output_sha256": "16ee8166ecb8972e7308b12c4ac90ba6ea15b074e94182b3db73887942b67359",
-          "ran": "runner -m MiniCPM5-2B-Q4_K_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
-          "evidence": "tests/compatibility/tier-smoke/minicpm5-2b-q4_k_m.macos-arm64-metal.metal.txt",
-          "build": {
-            "binary_sha256": "fa9181654d43ef0ee2123ae0e782f7220eb302769a5e6773877964eb5de98cef",
-            "compiler": "Apple LLVM 21.0.0 (clang-2100.1.1.101)",
-            "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
-            "dirty": false
-          }
-        }
+        "metal": null
       },
       "lora": {
         "training": {
