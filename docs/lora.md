@@ -1175,7 +1175,11 @@ Nemotron-H MoE (`nemotron_h_moe`, including Nano, Lightning, Super and
 Bolt) trains the same recurrent and attention projections. Gradients
 pass through the sigmoid router, the routed and shared squared-ReLU
 experts and the latent projections. These weights stay frozen. Each
-block uses its own expert width.
+block uses its own expert width. On Metal, `--train-gpu` covers the
+Q5_0, Q4_0 and IQ2_XXS expert products and Bolt’s scaled NVFP4 SSM
+projections. Both directions follow the CPU trainer’s operation order.
+The forward pass applies the scale on the host before adding any bias.
+The transposed product scales the decoded weights on the device.
 
 The trainer refuses adapters on the experts themselves. Unsupported
 layouts include group-limited routing, router or expert biases other

@@ -5,6 +5,7 @@ are the CPU's within the cross-backend bound; the controls show the bound can se
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -316,3 +317,30 @@ def test_metal_checks_the_shared_expert_kernel_and_scale(metal, tmp_path):
                                   RUNNER_METAL_INIT_INJECT_FAILURE="no-kernel:NVFP4")
     assert route["backend"] == "cpu" and fallback == cpu
     assert "_shexp.weight uses NVFP4" in err
+
+
+def _train(runner_bin, model, out, *extra):
+    rows = out.parent / "rows.jsonl"
+    rows.write_text(json.dumps({"prompt": "the runner", "completion": " trains the adapter"}) + "\n")
+    p = subprocess.run([str(runner_bin), "-m", str(model), "--train", str(rows), "--train-steps", "2", "--lora-rank",
+                        "4", "--train-out", str(out), "-t", "2", *extra], cwd=ROOT, capture_output=True, timeout=600,
+                       check=False, env=dict(os.environ, RUNNER_TRAIN_PROF="1"))
+    err = p.stderr.decode(errors="replace")
+    assert p.returncode == 0, err[-800:]
+    return out.read_bytes(), err, json.loads(pathlib.Path(str(out) + ".train.json").read_text())
+
+
+@pytest.mark.parametrize("name", ["iq2_xxs", "iq2_xxs-hetero", "q4_0-latent", "nvfp4"])
+def test_train_gpu_runs_every_product_on_the_device(metal, fx, tmp_path, name):
+    """--train-gpu on Bolt's types (IQ2_XXS routed and shared experts, its per-layer widths and latent pair, and the
+    two-level NVFP4 SSM projections with their scale companion) and Super's (Q4_0 at the latent width): every weight
+    tensor's products on the device, forward and transposed (each window counts both), in the CPU trainer's order,
+    so the adapter is the CPU training's to the byte."""
+    cpu, _, _ = _train(metal, fx[name], tmp_path / "cpu.gguf")
+    gpu, err, rec = _train(metal, fx[name], tmp_path / "gpu.gguf", "--train-gpu")
+    prod = rec["products"]
+    assert prod["device"] == "metal" and prod["tensors_on_device"] > 0 and prod["tensors_on_cpu"] == 0, prod
+    counts = re.findall(r"device: mm [0-9.]+s/(\d+) \(kernel [0-9.]+\) mvt [0-9.]+s/(\d+)", err)
+    assert counts and all(int(a) > 0 and int(b) > 0 for a, b in counts), err[-800:]
+    assert "has no Metal training product" not in err, err[-800:]
+    assert gpu == cpu

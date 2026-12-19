@@ -2222,8 +2222,18 @@ static void metal_edge_blocks(int type, uint8_t *w, uint64_t nbytes) {
             if (v == 2) { memset(b + 4, 0x00, ts - 4); }            // a zero block (scales, mins, codes 0)
             if (v == 3) { put16(b, 0x7BFF); put16(b + 2, 0x7BFF); }
             if (v == 4) { put16(b, 0x0001); put16(b + 2, 0x0001); }
-        } else if (type == T_IQ3_S) {
-            // The first and last grid entries, all sign bits and both scale nibbles.
+        } else if (type == T_NVFP4) {
+            // Sweep all UE4M3 bytes with all 16 E2M1 codes in each sub-block.
+            // Swap the low/high halves on alternate blocks. Leave later blocks random.
+            if (k < 256) {
+                for (int j = 0; j < 4; j++) b[j] = (uint8_t)(k + 47 * j);
+                for (int j = 0; j < 32; j++) {
+                    int lo = (j & 7) + ((k & 1) ? 8 : 0);
+                    b[4 + j] = (uint8_t)(lo | ((15 - lo) << 4));
+                }
+            } else if (k == 256) memset(b, 0, ts);
+        } else if (type == T_IQ3_S || type == T_IQ2_XXS) {
+            // The first and last grid entries, all sign bits and both scale extremes.
             if (v == 1) memset(b + 2, 0xFF, ts - 2);
             if (v == 2) memset(b + 2, 0, ts - 2);
             if (v == 3) put16(b, 0);
@@ -2337,6 +2347,91 @@ static int metal_nc_mxfp4_gate(void) {
     }
     printf("ok: nc mxfp4 training products on Metal = the CPU's, %d cases (forward with and without the "
            "activation, transposed; subnormal scales and chains among them)\n", cases);
+    return g_fail;
+}
+
+// Nemotron 3.5 Bolt's training products on Metal: IQ2_XXS (its experts) and two-level NVFP4 (its SSM projections,
+// with and without a scale companion), forward and transposed, against the CPU trainer's own products to the bit:
+// vec_dot (times the companion, as mv_rows: dot * scale + bias) and matvec_t's chain (each decoded row times the
+// companion, then the ascending-row fmaf chain, a zero dy skipped). Random blocks (IQ2_XXS's grid indices and signs
+// decode whatever their bits; NVFP4's UE4M3 bytes all decode), rows that are no multiple of the tiles
+static int metal_bolt_types_gate(void) {
+    static const struct { int type; const char *name; int f16; float sc; int n_in, n_out, B; } C[] = {
+        { T_IQ2_XXS, "iq2_xxs", 0, 1.0f, 256, 7, 5 }, { T_IQ2_XXS, "iq2_xxs", 0, 1.0f, 512, 33, 9 },
+        { T_IQ2_XXS, "iq2_xxs", 0, 1.0f, 768, 17, 8 },
+        { T_NVFP4, "nvfp4", -1, 1.0f, 64, 257, 7 }, { T_NVFP4, "nvfp4", -1, 1.0f, 128, 33, 9 },
+        { T_NVFP4, "nvfp4", -1, 0.00390625f, 192, 17, 8 }, { T_NVFP4, "nvfp4", -1, 3.7e-5f, 256, 75, 11 },
+    };
+    model_t ctx = {0};
+    model_t *m = &ctx;
+    m->train_gpu_budget = (uint64_t)1 << 30;
+    if (!gpu_train_init(m)) { CHECK(0, "bolt types: no Metal training context"); return 1; }
+    void *keep[sizeof C / sizeof *C] = {0};
+    int cases = 0;
+    for (size_t k = 0; k < sizeof C / sizeof *C; k++) {
+        const int n_in = C[k].n_in, n_out = C[k].n_out, B = C[k].B;
+        const int f16[2] = { C[k].f16, -1 };
+        gguf_tensor w;
+        memset(&w, 0, sizeof w);
+        snprintf(w.name, sizeof w.name, "%s.%dx%d%s", C[k].name, n_out, n_in, C[k].sc != 1.0f ? ".scaled" : "");
+        w.type = (uint32_t)C[k].type;
+        w.n_dims = 2;
+        w.ne[0] = (uint64_t)n_in; w.ne[1] = (uint64_t)n_out; w.ne[2] = w.ne[3] = 1;
+        w.scale = C[k].sc;
+        w.data = make_rows(C[k].type, f16, n_in, n_out, &w.nbytes);
+        const size_t rs = ggml_row_size(w.type, n_in);
+        float *x = malloc(sizeof(float) * (size_t)B * n_in), *y = malloc(sizeof(float) * (size_t)B * n_out);
+        float *dy = malloc(sizeof(float) * (size_t)B * n_out), *dxa = malloc(sizeof(float) * (size_t)B * n_in);
+        float *dxc = malloc(sizeof(float) * (size_t)B * n_in), *row = malloc(sizeof(float) * (size_t)n_in);
+        if (!w.data || !x || !y || !dy || !dxa || !dxc || !row) { CHECK(0, "bolt types: allocation"); return 1; }
+        for (int i = 0; i < B * n_in; i++) { x[i] = frnd(); dxa[i] = dxc[i] = frnd(); }
+        for (int i = 0; i < B * n_out; i++) dy[i] = i % 7 == 0 ? 0.0f : frnd();
+        metal_edge_blocks(C[k].type, (uint8_t *)w.data, w.nbytes);
+        keep[k] = (void *)w.data;   // the context identifies each tensor by address
+        m->train_dev = true;
+        const bool fw = gpu_train_mm(m, &w, x, n_in, y, n_out, n_in, n_out, NULL, B);
+        const bool tr = gpu_train_mvt(m, &w, dy, dxa, n_in, n_out, B);
+        int fw_bad = 0, tr_bad = 0;
+        for (int c = 0; fw && c < B; c++)
+            for (int j = 0; j < n_out; j++) {
+                const float v = vec_dot(w.type, (const uint8_t *)w.data + (size_t)j * rs, x + (size_t)c * n_in, n_in);
+                const float want = w.scale != 1.0f ? v * w.scale + 0.0f : v;
+                fw_bad += memcmp(&want, &y[(size_t)c * n_out + j], 4) != 0;
+            }
+        if (w.scale != 1.0f) {
+            // A nonzero bias distinguishes scale-before-bias from scaling the whole result.
+            const bool biased = gpu_train_mm(m, &w, x, n_in, y, n_out, n_in, n_out, dy, B);
+            int bad = 0;
+            for (int c = 0; biased && c < B; c++)
+                for (int j = 0; j < n_out; j++) {
+                    const float v = vec_dot(w.type, (const uint8_t *)w.data + (size_t)j * rs, x + (size_t)c * n_in, n_in);
+                    const float want = fmaf(v, w.scale, dy[j]);
+                    bad += memcmp(&want, &y[(size_t)c * n_out + j], 4) != 0;
+                }
+            CHECK(biased && !bad, "bolt types: %s scaled product with bias (%d differences)", w.name, bad);
+        }
+        m->train_dev = false;
+        for (int t = 0; t < B; t++)
+            for (int j = 0; j < n_out; j++) {
+                const float d = dy[(size_t)t * n_out + j];
+                if (d == 0.0f) continue;
+                dequant_row(w.type, (const uint8_t *)w.data + (size_t)j * rs, row, n_in);
+                if (w.scale != 1.0f)
+                    for (int i = 0; i < n_in; i++) row[i] *= w.scale;
+                for (int i = 0; i < n_in; i++)
+                    dxc[(size_t)t * n_in + i] = fmaf(row[i], d, dxc[(size_t)t * n_in + i]);
+            }
+        tr_bad = tr ? memcmp(dxa, dxc, sizeof(float) * (size_t)B * n_in) != 0 : 1;
+        CHECK(fw && !fw_bad, "bolt types: %s forward %s (%d of %d values differ from the CPU's)", w.name,
+              fw ? "ran" : "declined", fw_bad, B * n_out);
+        CHECK(tr && !tr_bad, "bolt types: %s transposed product %s the CPU chain", w.name,
+              tr ? "differs from" : "declined, not");
+        cases++;
+        free(x); free(y); free(dy); free(dxa); free(dxc); free(row);
+    }
+    gpu_train_free(m);
+    for (int i = 0; i < cases; i++) free(keep[i]);
+    printf("ok: IQ2_XXS and NVFP4 (scaled and not) training products on Metal = the CPU's, %d cases\n", cases);
     return g_fail;
 }
 
@@ -2930,6 +3025,7 @@ int main(void) {
     if (ink2_train_gate()) { printf("train-gpu: FAILED\n"); return 1; }
     if (ink2_expert_gate()) { printf("train-gpu: FAILED\n"); return 1; }
     if (metal_nc_mxfp4_gate()) { printf("train-gpu: FAILED\n"); return 1; }
+    if (metal_bolt_types_gate()) { printf("train-gpu: FAILED\n"); return 1; }
     return metal_products_gate(&m);   // the Metal context's own arm (above); the rest is CUDA's
 #endif
     // 77 positions: two of k_tmvt's 64-position tiles and three of k_tmmw's

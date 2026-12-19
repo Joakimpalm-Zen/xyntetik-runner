@@ -7371,6 +7371,7 @@ static const struct { int type; const char *name; } TMM_NEON_KERNELS[] = {
     { T_Q5_0, "k_tmm_neon_q5_0" }, { T_Q5_1, "k_tmm_neon_q5_1" },
     { T_Q4_K, "k_tmm_neon_q4_K" }, { T_Q5_K, "k_tmm_neon_q5_K" }, { T_Q6_K, "k_tmm_neon_q6_K" },
     { T_IQ3_S, "k_tmm_neon_iq3_s" },
+    { T_IQ2_XXS, "k_tmm_neon_iq2_xxs" }, { T_NVFP4, "k_tmm_neon_nvfp4" },   // Nemotron 3.5 Bolt
 };
 static const struct { int type; const char *name, *ple; } TMVT_KERNELS[] = {
     { T_F32, "k_tmvt_f32", "k_tmm_ple_f32" },
@@ -7385,6 +7386,7 @@ static const struct { int type; const char *name, *ple; } TMVT_KERNELS[] = {
     { T_Q5_K, "k_tmvt_q5_K", "k_tmm_ple_q5_K" },
     { T_Q6_K, "k_tmvt_q6_K", "k_tmm_ple_q6_K" },
     { T_IQ3_S, "k_tmvt_iq3_s", "k_tmm_ple_iq3_s" },
+    { T_IQ2_XXS, "k_tmvt_iq2_xxs", NULL }, { T_NVFP4, "k_tmvt_nvfp4", NULL },   // no PLE product
 };
 
 typedef struct {
@@ -7568,7 +7570,7 @@ void gpu_train_free(model_t *m) {
 }
 
 // The tensor's place for the run, decided at its first use: the device (its wrap, or a copy) when its type has both
-// kernels, it is not scaled and it fits the budget; else the CPU, counted and said once. NULL: this call's shape is
+// kernels, its scale is supported and it fits the budget; else the CPU, counted and said once. NULL: this call's shape is
 // not the tensor's rows (the call runs on the CPU; the same site declines the same way every time).
 static tm_slot *tm_take(train_mtl *t, const gguf_tensor *w, int n_in, int n_out) {
     if (!w->data || n_in <= 0 || n_out <= 0 || w->ne[0] != (uint64_t)n_in || w->type > T_Q2_0) return NULL;
@@ -7589,7 +7591,10 @@ static tm_slot *tm_take(train_mtl *t, const gguf_tensor *w, int n_in, int n_out)
     const bool forward = t->nc ? (n_in % 32 == 0 && (w->type == T_MXFP4 ? t->nc_mx : t->mmn[w->type]) != nil)
                                : gpu_ink2_runs(t->h, w->type);
     const bool kernels = forward && t->mvt[w->type] && !metal_inject_no_kernel(w->type);
-    if (!kernels || w->scale != 1.0f) {
+    // a scale companion where both products apply it in the CPU's order: NVFP4 (the forward's dot * scale + bias on
+    // the host after k_tmm_neon_nvfp4, as mv_rows; k_tmvt_nvfp4 scales each decoded weight, as matvec_t)
+    const bool scaled_ok = w->type == T_NVFP4 && !t->nc && t->mmn[T_NVFP4] != nil;
+    if (!kernels || (w->scale != 1.0f && !scaled_ok)) {
         if (!t->kernel_noted) {
             t->kernel_noted = true;
             fprintf(stderr, "train-gpu: %s (%s%s) has no Metal training product here; it and any other such "
@@ -7646,9 +7651,9 @@ static void tm_demote(train_mtl *t, const void *data, uint64_t nbytes, const cha
 
 static bool tm_grow(train_mtl *t, id<MTLBuffer> *b, size_t bytes);
 // The forward in the CPU's own order: x's columns staged packed, one thread a row and column, y scattered back with
-// the bias added on the host after the product, as mv_rows adds it (dot * scale + bias, the scale 1 here).
+// the bias added on the host after the product, as mv_rows adds it (dot * scale + bias).
 static bool tm_mm_neon(train_mtl *t, id<MTLBuffer> w, uint64_t off, int type, const float *x, int xs, float *y, int ys,
-                       int n_in, int n_out, const float *bias, int nb, bool ple, double *gpu_s) {
+                       int n_in, int n_out, const float *bias, int nb, bool ple, double *gpu_s, float sc) {
     @autoreleasepool {
     if (t->nc && (ple || (off & 3u))) return false;
     pthread_mutex_lock(&t->lock);   // the staging is the transposed product's, under the same lock
@@ -7657,7 +7662,8 @@ static bool tm_mm_neon(train_mtl *t, id<MTLBuffer> w, uint64_t off, int type, co
     if (ple && !t->ple[type]) {
         for (size_t i = 0; i < sizeof TMVT_KERNELS / sizeof *TMVT_KERNELS; i++)
             if (TMVT_KERNELS[i].type == type) {
-                t->ple[type] = mk_pipeline(t->h->dev, t->h->lib, [NSString stringWithUTF8String:TMVT_KERNELS[i].ple]);
+                if (TMVT_KERNELS[i].ple)
+                    t->ple[type] = mk_pipeline(t->h->dev, t->h->lib, [NSString stringWithUTF8String:TMVT_KERNELS[i].ple]);
                 break;
             }
     }
@@ -7698,7 +7704,9 @@ static bool tm_mm_neon(train_mtl *t, id<MTLBuffer> w, uint64_t off, int type, co
             for (int c = 0; c < nb; c++) {
                 float *dst = y + (size_t)c * ys;
                 const float *src = yb + (size_t)c * n_out;
-                if (!bias) memcpy(dst, src, sizeof(float) * (size_t)n_out);
+                if (sc != 1.0f)   // a scale companion (NVFP4): mv_rows' own expression, dot * scale + bias
+                    for (int o = 0; o < n_out; o++) dst[o] = src[o] * sc + (bias ? bias[o] : 0.0f);
+                else if (!bias) memcpy(dst, src, sizeof(float) * (size_t)n_out);
                 else for (int o = 0; o < n_out; o++) dst[o] = src[o] + bias[o];
             }
         }
@@ -7723,7 +7731,7 @@ static bool tm_forward(model_t *m, const gguf_tensor *w, const float *x, int x_s
     if (!dev) return false;
     double t0 = plat_now(), k = 0;
     bool ok = (ple || t->mmn[w->type])
-        ? tm_mm_neon(t, buf, off, w->type, x, x_stride, y, y_stride, n_in, n_out, bias, nb, ple, &k)
+        ? tm_mm_neon(t, buf, off, w->type, x, x_stride, y, y_stride, n_in, n_out, bias, nb, ple, &k, w->scale)
         : metal_product_timed(t->h, buf, off, w->type, x, x_stride, y, y_stride, n_in, n_out, nb, bias, 1.0f, &k);
     [buf release];
     pthread_mutex_lock(&t->lock);
@@ -7791,6 +7799,10 @@ static bool tm_mvt(model_t *m, const gguf_tensor *w, const float *dy, float *dx,
         ok = ce != nil;
         if (ok) {
             [ce setComputePipelineState:t->mvt[w->type]];
+            if (w->type == T_NVFP4) {   // k_tmvt_nvfp4: the companion scales each decoded weight
+                const float sc = w->scale;
+                [ce setBytes:&sc length:sizeof sc atIndex:4];
+            }
             [ce setBuffer:s->buf offset:0 atIndex:0];
             [ce setBuffer:t->dy offset:0 atIndex:1];
             [ce setBuffer:t->dx offset:0 atIndex:2];

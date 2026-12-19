@@ -40,6 +40,8 @@
   Nemotron-H MoE can train adapters on Mamba-2 and attention projections
   through the frozen router, routed and shared experts and latent projections.
   Metal supports IQ2_XXS expert weights during prefill and decode.
+  With `--train-gpu`, Metal computes forward and transposed products
+  for IQ2_XXS and NVFP4 weights in CPU order, including scaled NVFP4.
   Metal now decodes dense NVFP4 weights and applies the per-tensor scale
   on recurrent and shared expert projections, including Nemotron 3.5 Bolt.
   It runs latent experts at their projected width and respects

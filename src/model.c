@@ -14455,8 +14455,12 @@ static bool matvec_t(model_t *m, const gguf_tensor *w, const float *dy,
                      float *dx, int n_in, int n_out, int nb) {
     bool dx_zero = t_mvt_dx_zero;
     t_mvt_dx_zero = false;
-    // the CUDA assist reads raw rows; a scaled tensor stays on the host path
-    if (m->train_gpu && w->scale == 1.0f &&
+    bool device_scale = w->scale == 1.0f;
+#ifdef RUNNER_GPU_METAL
+    // k_tmvt_nvfp4 applies the companion to each decoded element. CUDA reads raw rows.
+    device_scale |= w->type == T_NVFP4;
+#endif
+    if (m->train_gpu && device_scale &&
         (dx_zero ? gpu_train_mvt0(m, w, dy, dx, n_in, n_out, nb)
                  : gpu_train_mvt(m, w, dy, dx, n_in, n_out, nb)))
         return true;
