@@ -5145,6 +5145,11 @@ ifeq ($(GPU_SRC),src/metal.m)
 	@# The last 24 positions all lie past Flint's 513-token window.
 	$(PYTHON) scripts/make-test-flint.py test-flint-window.gguf --wide --experts 256:6 --window 513 --q4_1 > /dev/null
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-flint-window.gguf 99 32 544
+	@# Granite 4.2's dense granite (the muP scalars: embedding, attention, residual, divided logit) on the device,
+	@# the prefill and the teacher-forced decode
+	$(PYTHON) scripts/make-test-model.py --granite --wide test-granite-metal.gguf > /dev/null
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-granite-metal.gguf
+	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-granite-metal.gguf 0 1
 	@# the router's other options on the device, on make-test-moe's routers: sigmoid scores (rsigmoid,
 	@# gsigmoid), the selection-only bias (gprobsb) and the weight scale (gscale)
 	$(GPU_ID_TIGHT) ./$(TEST_GPU_ID) test-moe-fixture.rsigmoid.gguf
@@ -5482,6 +5487,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_gpu_declines.py \
     tests/test_gpu_split_order.py \
     tests/test_granite.py \
+    tests/test_granite_metal.py \
     tests/test_health_requests.py \
     tests/test_hermes_json_families.py \
     tests/test_hf_fetch.py \
