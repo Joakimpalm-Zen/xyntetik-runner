@@ -7782,13 +7782,13 @@
         "fp32_reference": "measured",
         "anchor": "This file against the BF16 parent computed in float32 (transformers' own mellum code, 300 positions to 7,420 tokens, token-id keyed): Runner 0.1282 mean KLD / 85.7% top-1 / 93.7% margin-qualified, llama.cpp b11748 0.1305 / 85.9% / 94.0% (298 scored), about 0.08 in words 0-750 and 0.16 past 2,000; Runner vs llama.cpp on this file 0.0177. Q8_0 against the parent: Runner 0.0187 / 94.3% / 100%, llama.cpp 0.0234 / 93.6% / 100%. Q4_K_M vs Q8_0 bar FAIL (400 positions, 0.131, 80.0%); tokenizer 0/721, template 23/23, a needle retrieved at 3,568 tokens. Record: shade research/evaluation/mellum-parity-2026-10-29 (README.md, reference/README.md, windows-q4/README.md).",
         "context": null,
-        "limitations": "No fidelity claim for Q4_K_M: it fails the 0.05 bar against the BF16 parent on both engines, and the gap is the file, not the engine. The passing files are the publisher's Q8_0 (12.9 GB) and bartowski's Q5_K_S (8.96 GB, a third-party file, its own row); the publisher's MXFP4_MOE file is untested. CUDA MoE on the scalar route; tensor-core and grouped routes not measured for this family. The 8.07 GB file does not load resident on an 8 GB machine, and on an 8 GB card it runs as a layer split.",
+        "limitations": "No fidelity claim for Q4_K_M: it fails the 0.05 bar against the BF16 parent on both engines, and the gap is the file, not the engine. The passing files are the publisher's Q8_0 (12.9 GB) and bartowski's Q5_K_S (8.96 GB, a third-party file, its own row); the publisher's MXFP4_MOE file is untested. CUDA MoE on the scalar route; tensor-core and grouped routes not measured for this family. The 8.07 GB file does not load resident on an 8 GB machine, and on an 8 GB card it runs as a layer split. All 28 expert layers ran on Metal, including the 14 layers with Q5_0 expert output weights. With CPU routing fixed, the mean absolute logit difference was 3.83e-05 of the logit range (limit 0.001). With independent routing on `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 4474/4,509 predictions. 4,509 were within 0.5 nats (mean top-20 KLD 0.00104). After the 1,024-token sliding window, 3,485/3,485 were within 0.5 nats. Batched scoring (`RUNNER_SCORE_CHUNKED=1`) matched 141/143 top tokens exactly (mean top-20 KLD 0.00477). Grouped and ungrouped expert execution on Metal agreed on all 24 test predictions. The chat reply matched the saved CPU and CUDA replies byte for byte. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 2466 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal.",
         "evidence": [
           "tests/compatibility/coverage.json",
           "docs/compat-reports/1.7.0-2026-10-29-windows-x86_64-mellum2.1-12b-a2.5b-thinking-q4_k_m.json",
           "docs/compat-reports/cpu_cuda/mellum2.1-12b-a2.5b-thinking-q4_k_m.json"
         ],
-        "missing": "The Metal row; the Q8_0 cells (12.9 GB is not servable on the Windows CUDA host's 16 GB beside its other work)."
+        "missing": "The Q8_0 cells (12.9 GB is not servable on the Windows CUDA host's 16 GB beside its other work)."
       },
       "smoke": {
         "device_class": "windows-x86_64-cuda",
@@ -7845,7 +7845,35 @@
             "dirty": false
           }
         },
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "14819d357356883d09493b24b57145239778de1b",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "d419bee5d375409ebe7f8b2dbab37ffc9b3f848d5886be65301d42eb647f1f6c",
+          "ran": "runner -m Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/mellum2.1-12b-a2.5b-thinking-q4_k_m.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "d3827ff01cb2928efda02c18cb41d750b3b05cc6f309f656d102a0973811c68a",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "14819d357356883d09493b24b57145239778de1b",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "lora": {
         "training": {
@@ -7856,8 +7884,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.22.0",
-        "date": "2026-11-26"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
       },
       "transitions": [
         {
@@ -7878,7 +7906,12 @@
           "reason": "Owner decision 2026-10-29: promoted to Tier 1 for active validation (the publisher's file; the 2026-10-27 pull rule yields to the owner's call). The admitting CPU and CUDA cells stand as the record; the row keeps its fidelity reading (the Q4_K_M fails the bar against the BF16 parent, Q8_0 is the fidelity file); the Metal row and the Q8_0 cells are still owed.",
           "last_validated_release": "1.7.0"
         }
-      ]
+      ],
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "mellum2.1-12b-a2.5b-thinking-q5_k_s",
