@@ -1,0 +1,51 @@
+{
+  "row": "nemotron-3-nano-30b-a3b-q4_k_m",
+  "token_ids": [
+    18746,
+    1261,
+    15115,
+    1044,
+    27705,
+    17984,
+    1394,
+    1261
+  ],
+  "status": "pass",
+  "runner": "1.26.0",
+  "build": {
+    "binary_sha256": "5b609697134153b1de2447ca0c3251a7426d561d720c06089120dc50e248cf25",
+    "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+    "os": "macos",
+    "arch": "arm64",
+    "flavor": "default",
+    "math": "libc",
+    "commit": "7d1126d303453bc16ab38278c4b5fc08806176c2",
+    "dirty": false
+  },
+  "model_sha256": "0f111a0d49777a2a0178758b1aee14e5365c495987499401ef3ebe87754322a8",
+  "adapter_sha256": "1a066584ac601a87502d151fa06156efac21ed7a00b336c92a0d41f5b7e06c04",
+  "cpu_adapter_sha256": "1a066584ac601a87502d151fa06156efac21ed7a00b336c92a0d41f5b7e06c04",
+  "device": "metal",
+  "weight_placement": "metal",
+  "tensors_on_device": 1368,
+  "tensors_on_cpu": 0,
+  "min_mm_calls": 4493,
+  "min_mvt_calls": 2831,
+  "loss_cpu": [
+    3.763946,
+    3.621883,
+    3.37944,
+    3.166958
+  ],
+  "loss_metal": [
+    3.763946,
+    3.621883,
+    3.37944,
+    3.166958
+  ],
+  "max_relative_loss_delta": 0.0,
+  "adapter_backend": "metal",
+  "adapter_effect": 1.68013191,
+  "adapter_score_delta": 0.0,
+  "date": "2026-12-19"
+}

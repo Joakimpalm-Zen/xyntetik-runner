@@ -7673,12 +7673,12 @@
         "fp32_reference": "measured",
         "anchor": "Against NVIDIA's BF16 checkpoint at bf77c317 in float32 at use on the CPU (transformers 5.16.1's NemotronH, gold-logits.py --upcast-at-use, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, Runner CPU score files), at the declared time_step_limit (0, inf): Q4_K_M 0.0222 mean KLD / 93.67% top-1 / 99.50% margin-qualified (median 0.0116); the configured clamp at time_step_min 0.001 reads 0.1366 / 94.53%. llama.cpp 73a43d1 on the same file reads 0.0243 (Runner the closer, Wilcoxon p 8.7e-4). Tokenizer 0/721 corpus strings and 0/128,635 vocabulary entries; template conformance 24/24 in text and tokens (the file's template is the repository's chat_template.jinja). Record: docs/compat-reports/nemotron-3-nano-30b-a3b-2026-11-05/README.md.",
         "context": 4096,
-        "limitations": "22.4 GB of weights, On CUDA the trunk (Mamba-2 and attention) runs on the device and the experts and their routing on the host, by default since R3.43a.2: the sigmoid-plus-bias router and the squared-ReLU experts have no device kernels (RUNNER_CPU_MOE_DEFAULT=0 runs the file on the CPU); Metal is not measured. A third-party conversion (ggml-org's automatic converter, revision not declared). Tool gate: case B fails buffered and streamed and case C fails buffered, each on finish_reason length before a parsed call. LoRA: neither training nor serving (Mamba-2 hybrid). Licence: NVIDIA's nemotron open model licence.",
+        "limitations": "22.4 GB of weights. CUDA runs Mamba-2 and attention on the device and routes and evaluates the experts on CPU. A third-party conversion (ggml-org's automatic converter, revision not declared). Tool gate: case B fails buffered and streamed and case C fails buffered, each on finish_reason length before a parsed call. Licence: NVIDIA's nemotron open model licence. Metal ran all 52 blocks, including routing and the experts. Mean absolute logit error was 1.68e-06 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 0.000422). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 139/143 positions exactly and 143/143 within 0.5 nats on both sides. Across 4,509 batched predictions on the same IDs, Metal matched CPU on 4,424 exactly and 4,509 within 0.5 nats (mean top-20 KLD 0.0029). Against llama.cpp, Metal matched 4,354 exactly and 4,506 within 0.5 nats (mean KLD 0.00761). Runner on CPU matched 4,504 within that margin. With `RUNNER_METAL_MM=0 RUNNER_METAL_MOE_MM=0`, Metal matched CPU on 4,505 exactly and 4,509 within 0.5 nats. With the default kernels, replaying CPU expert choices changed 873 of 622,242 selections and gave 4,503 exact matches and 4,509/4,509 within 0.5 nats. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 1,368 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. The count includes two matrices for each of the 614 distinct layer and expert pairs selected across the four CPU steps. The adapter covered all 70 Mamba-2 and attention projections. The expert blocks stayed frozen. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "docs/compat-reports/nemotron-3-nano-30b-a3b-2026-11-05/README.md",
           "tests/compatibility/coverage.json"
         ],
-        "missing": "A Mac that holds the file (22.4 GB) for a Metal cell; the CUDA router and squared-ReLU expert kernels, for full offload; the tool protocol's B and C cases; task quality on the real checkpoint."
+        "missing": "Full CUDA offload, tool protocol cases B and C, and task quality on the real checkpoint."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -7709,9 +7709,33 @@
           }
         },
         "metal": {
-          "kind": "limit",
-          "reason": "Not measured: no Mac that holds the file (22.4 GB) has run it.",
-          "matrix": "MANUAL.md#support-matrix"
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "d71e9a59ee44b6d092b3e3a138122ce3b802d07e",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "3c6bc9926d90f3ce6c725239b36ad157a29adbada230adf8cb27c119deff107f",
+          "ran": "runner -m NVIDIA-Nemotron-3-Nano-30B-A3B-Q4_K_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/nemotron-3-nano-30b-a3b-q4_k_m.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "3403a581f42698c6f5d5ecf55cd0bc6ee22aa4021f52893eb3d27c5402de9238",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "d71e9a59ee44b6d092b3e3a138122ce3b802d07e",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
         },
         "cpu": {
           "kind": "gate",
@@ -7749,15 +7773,20 @@
       ],
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "recurrent architecture (Mamba-2)"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
-          "supported": false,
-          "reason": "--lora does not cover Mamba-2 hybrid architectures yet (nemotron_h_moe)"
+          "supported": true,
+          "reason": null
         },
-        "runner_version": "1.16.0",
-        "date": "2026-11-11"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
+      },
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
       }
     },
     {
