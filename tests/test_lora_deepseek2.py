@@ -123,3 +123,27 @@ def test_metal_serves_an_mla_adapter_on_the_device(fx, tmp_path, route_name):
     assert _gap(cpu, gpu) < 1e-4, (route_name, _gap(cpu, gpu))
     merged, _, _ = _score(fx["merged"], tmp_path / "merged.json", "99", env=env)
     assert _gap(merged, gpu) < 1e-4, (route_name, _gap(merged, gpu))
+
+
+def test_metal_latent_projections_inside_an_expert_block(tmp_path):
+    """The expert block's attention is still MLA. Only its FFN is frozen."""
+    if not _metal():
+        pytest.skip("no Metal backend on this machine")
+    base = tmp_path / "routed.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", "--arch", "deepseek2",
+                    "--ds2-moe", base], check=True, stdout=subprocess.DEVNULL)
+    ref, _, _ = _score(base, tmp_path / "bare.json", "off")
+    for slot in ("attn_kv_a_mqa", "attn_kv_b"):
+        subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", base, tmp_path / slot],
+                       env=dict(os.environ, LORA_ONLY=slot), check=True, stdout=subprocess.DEVNULL)
+        adapter = tmp_path / f"{slot}.adapter.gguf"
+        # Block 0 is dense. Block 1 has the same attention geometry and routed experts.
+        data = adapter.read_bytes()
+        assert data.count(b"blk.0.") == 2
+        adapter.write_bytes(data.replace(b"blk.0.", b"blk.1."))
+        cpu, _, _ = _score(base, tmp_path / "cpu.json", "off", "--lora", adapter)
+        gpu, route, err = _score(base, tmp_path / "gpu.json", "99", "--lora", adapter)
+        assert route["backend"] == "metal" and route["moe_layers"] == 2
+        assert route["gpu_layers"] == 3 and "adapter on device" in err
+        assert _gap(cpu, ref) > 1e-3
+        assert _gap(cpu, gpu) < 1e-4

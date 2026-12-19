@@ -4064,7 +4064,7 @@ bool gpu_lora_bind(model_t *mm) {
                 continue;
             // The routed-expert FFN has no adapter site on the device: its
             // projections run inside the MoE kernels.
-            if (mm->layers[l].is_moe && sl >= LW_GATE) {
+            if (mm->layers[l].is_moe && sl >= LW_GATE && sl <= LW_DOWN) {
                 fprintf(stderr, "error: the adapter targets the FFN of block "
                         "%d, a routed-expert block the Metal path cannot "
                         "adapt; run with --gpu off\n", l);

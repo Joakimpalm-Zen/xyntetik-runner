@@ -93,6 +93,7 @@ QK_NORM = False    # --qk-norm: per-head attn_q_norm/attn_k_norm (qwen3-style)
 NOISY_NORMS = False
 WIDE = False       # 256-wide rows, large enough for an i-quant test block
 MLA_WIDE = False   # --mla-wide: deepseek2 at DeepSeek-V2-Lite's attention geometry (R3.31)
+DS2_MOE = False    # --ds2-moe: deepseek2 with DeepSeek-V2-Lite's FFN layout (a dense lead, routed + shared experts)
 # --quant for the codebook i-quants: GGML type id and bytes per 256-value block
 CODEBOOK = {"iq2_xxs": (16, 66), "iq2_xs": (17, 74), "iq2_s": (22, 82),
             "iq3_xxs": (18, 98), "iq3_s": (21, 110)}
@@ -369,6 +370,8 @@ while i < len(args):
         WIDE = True
     elif a == "--mla-wide":
         MLA_WIDE = True
+    elif a == "--ds2-moe":
+        DS2_MOE = True
     elif a == "--gpu-unsupported":
         # Admission-diagnostic fixture: IQ2_XXS is a supported CPU type with
         # no Metal kernel (CUDA has one since 2026-09-14; there the test
@@ -524,6 +527,15 @@ if MLA_WIDE:
     MLA_NOPE, MLA_ROPE, MLA_V, MLA_R = 128, 64, 128, 512
 if ARCH == "deepseek2":
     N_KV = N_HEAD
+# --ds2-moe: block 0 dense (leading_dense_block_count 1), then MoE blocks: 4 routed experts, top 2 by softmax
+# without renormalisation (V2-Lite's norm_topk_prob false), drawn independently and with the router's logits
+# widened (x6), so the routing weights and the router's share of a gradient are not small; and one shared expert
+# beside them (expert_shared_count 1). For the LoRA backward's finite-difference gate.
+DS2_EXP, DS2_USED, DS2_FF_EXP = 4, 2, 32
+if DS2_MOE:
+    if ARCH != "deepseek2":
+        sys.exit("make-test-model: --ds2-moe is a deepseek2 shape")
+    N_LAYER = 3
 if HEADS:
     if not HEAD_DIM or QK_NORM or ARCH != "llama" or ESERIES_SHARED_KV or ESERIES_PLE or G4HETERO:
         sys.exit("make-test-model: --heads needs --head-dim on the plain llama shape")
@@ -680,6 +692,20 @@ for i in range(N_LAYER + MTP_LAYERS):
              tensor_data(MLA_R * N_HEAD * (MLA_NOPE + MLA_V))),
             (f"blk.{i}.attn_output.weight", [N_HEAD * MLA_V, N_EMBD], tensor_data(N_HEAD * MLA_V * N_EMBD)),
             (f"blk.{i}.ffn_norm.weight", [N_EMBD], norm_w(N_EMBD)),
+        ]
+        if DS2_MOE and i >= 1:
+            F, X = DS2_FF_EXP, DS2_EXP
+            tensors += [
+                (f"blk.{i}.ffn_gate_inp.weight", [N_EMBD, X], tensor_data(N_EMBD * X, 6.0)),
+                (f"blk.{i}.ffn_gate_exps.weight", [N_EMBD, F, X], tensor_data(N_EMBD * F * X)),
+                (f"blk.{i}.ffn_up_exps.weight", [N_EMBD, F, X], tensor_data(N_EMBD * F * X)),
+                (f"blk.{i}.ffn_down_exps.weight", [F, N_EMBD, X], tensor_data(F * N_EMBD * X)),
+                (f"blk.{i}.ffn_gate_shexp.weight", [N_EMBD, F], tensor_data(N_EMBD * F)),
+                (f"blk.{i}.ffn_up_shexp.weight", [N_EMBD, F], tensor_data(N_EMBD * F)),
+                (f"blk.{i}.ffn_down_shexp.weight", [F, N_EMBD], tensor_data(F * N_EMBD)),
+            ]
+            continue
+        tensors += [
             (f"blk.{i}.ffn_gate.weight", [N_EMBD, N_FF_I], tensor_data(N_EMBD * N_FF_I)),
             (f"blk.{i}.ffn_up.weight", [N_EMBD, N_FF_I], tensor_data(N_EMBD * N_FF_I)),
             (f"blk.{i}.ffn_down.weight", [N_FF_I, N_EMBD], tensor_data(N_FF_I * N_EMBD)),
@@ -858,6 +884,14 @@ if ARCH == "deepseek2":
         ku(f"{ARCH}.rope.scaling.original_context_length", 64),
         kf(f"{ARCH}.rope.scaling.yarn_log_multiplier", 0.0707),
     ]
+    if DS2_MOE:
+        meta_kvs += [
+            ku(f"{ARCH}.expert_count", DS2_EXP), ku(f"{ARCH}.expert_used_count", DS2_USED),
+            ku(f"{ARCH}.expert_feed_forward_length", DS2_FF_EXP),
+            ku(f"{ARCH}.expert_shared_count", 1), ku(f"{ARCH}.leading_dense_block_count", 1),
+            kf(f"{ARCH}.expert_weights_scale", 1.0), kb(f"{ARCH}.expert_weights_norm", False),
+            ku(f"{ARCH}.expert_gating_func", 1),
+        ]
 elif HEAD_DIM and not (ESERIES_SHARED_KV or ESERIES_PLE):   # the E-series branch publishes its own
     meta_kvs += [
         ku(f"{ARCH}.attention.key_length", HEAD_DIM),
