@@ -2816,6 +2816,43 @@
             "commit": "f5f61a2e8d25689b6e9d3c68ae35395f78fe9627",
             "provenance": "unknown"
           }
+        },
+        "macos-arm64-metal/metal": {
+          "path": "tests/compatibility/tier-smoke/flint-int4-q4_1.macos-arm64-metal.metal.txt",
+          "sha256": "8ce1eee2a9e1f4fc20497c717146513fd94a7dd8a88ff37ed18028f516dd64ed",
+          "bytes": 160,
+          "finish_reason": "stop",
+          "completion_tokens": 152,
+          "spec": {
+            "prompt": "Which planet is closest to the Sun? Answer in two sentences.",
+            "n_predict": 600,
+            "ctx": 1024,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false
+            }
+          },
+          "pinned": {
+            "date": "2026-12-19",
+            "runner_version": "1.26.0",
+            "commit": "92777d673b9b8f085c2f45ace84c021cf530fb56",
+            "build": {
+              "binary_sha256": "60275c492ad6112e376f2d8d07b0c01835c9fdc64ce004213424b137be7b621f",
+              "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+              "commit": "92777d673b9b8f085c2f45ace84c021cf530fb56",
+              "dirty": false,
+              "os": "macos",
+              "arch": "arm64",
+              "math": "libc",
+              "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
+          }
         }
       }
     },
