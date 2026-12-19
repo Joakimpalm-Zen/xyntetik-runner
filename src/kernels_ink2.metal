@@ -241,6 +241,17 @@ static inline float tmvt_w_q4_0(device const uchar *r, int i) {
     const uchar qb = b[2 + (l & 15)];
     return (float)((int)(l < 16 ? qb & 0xF : qb >> 4) - 8) * (float)*(device const half *)b;
 }
+// block_q4_1: fp16 d, fp16 m, 16 bytes of nibbles (20 bytes), element l the low nibble of byte l (l < 16) or the
+// high nibble of byte l - 16; dequant_row and vec_dot's generic decode (quants.c dq_q4_1): q * d + m, which the
+// CPU build contracts into one fma (clang, -ffast-math); this library keeps contraction off, so it is written
+static inline float tq41_dq(uint q, float d, float m) { return fma((float)q, d, m); }
+static inline float tmvt_w_q4_1(device const uchar *r, int i) {
+    device const uchar *b = r + (i / 32) * 20;
+    const int l = i % 32;
+    const uchar qb = b[4 + (l & 15)];
+    return tq41_dq(l < 16 ? qb & 0xF : qb >> 4, (float)*(device const half *)b,
+                   (float)*(device const half *)(b + 2));
+}
 // Q4_K and Q5_K share a scale/min pair per 32 weights. Q5_K inserts
 // 32 high-bit bytes before the nibbles, one bit per sub-block.
 static inline float tmvt_qk(device const uchar *b, int i, bool five) {
@@ -300,6 +311,7 @@ TMVT_KERNEL(k_tmvt_f16, tmvt_w_f16)
 TMVT_KERNEL(k_tmvt_bf16, tmvt_w_bf16)
 TMVT_KERNEL(k_tmvt_q8_0, tmvt_w_q8_0)
 TMVT_KERNEL(k_tmvt_q4_0, tmvt_w_q4_0)
+TMVT_KERNEL(k_tmvt_q4_1, tmvt_w_q4_1)
 TMVT_KERNEL(k_tmvt_q4_K, tmvt_w_q4_K)
 TMVT_KERNEL(k_tmvt_q6_K, tmvt_w_q6_K)
 TMVT_KERNEL(k_tmvt_q5_K, tmvt_w_q5_K)
@@ -344,6 +356,7 @@ TMM_PLE_KERNEL(k_tmm_ple_f16, tmvt_w_f16)
 TMM_PLE_KERNEL(k_tmm_ple_bf16, tmvt_w_bf16)
 TMM_PLE_KERNEL(k_tmm_ple_q8_0, tmvt_w_q8_0)
 TMM_PLE_KERNEL(k_tmm_ple_q4_0, tmvt_w_q4_0)
+TMM_PLE_KERNEL(k_tmm_ple_q4_1, tmvt_w_q4_1)
 TMM_PLE_KERNEL(k_tmm_ple_q4_K, tmvt_w_q4_K)
 TMM_PLE_KERNEL(k_tmm_ple_q5_K, tmvt_w_q5_K)
 TMM_PLE_KERNEL(k_tmm_ple_q6_K, tmvt_w_q6_K)
@@ -408,6 +421,41 @@ kernel void k_tmm_neon_q4_0(device const uchar *wb [[buffer(0)]], device const f
         acc = fma((t0 + t1) + (t2 + t3), float4(d), acc);
     }
     y[(ulong)t * a.n_out + j] = tmm_hsum(acc);
+}
+
+// Q4_1 (vec_dot's generic branch: each block decoded, q * d + m, then dot_f32_row over its 32 values, the blocks'
+// sums added in order): dot_f32_row's four accumulators start at zero (an fma onto +0, so a -0 product stays +0),
+// take the first sixteen values and then fma the next sixteen, and reduce as vaddvq of (a0 + a1) + (a2 + a3)
+static inline float4 tq41_dq4(device const uchar *q, int hi, float d, float m) {
+    return hi ? float4(tq41_dq(q[0] >> 4, d, m), tq41_dq(q[1] >> 4, d, m), tq41_dq(q[2] >> 4, d, m),
+                       tq41_dq(q[3] >> 4, d, m))
+              : float4(tq41_dq(q[0] & 0xF, d, m), tq41_dq(q[1] & 0xF, d, m), tq41_dq(q[2] & 0xF, d, m),
+                       tq41_dq(q[3] & 0xF, d, m));
+}
+kernel void k_tmm_neon_q4_1(device const uchar *wb [[buffer(0)]], device const float *x [[buffer(1)]],
+                            device float *y [[buffer(2)]], constant tmm_args &a [[buffer(3)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    const int j = (int)gid.x, t = (int)gid.y;
+    if (j >= a.n_out || t >= a.nb) return;
+    device const uchar *r = wb + a.w_off + (ulong)j * a.row_bytes;
+    device const float *xc = x + (ulong)t * a.n_in;
+    float s = 0.0f;
+    for (int i = 0; i < a.n_in / 32; i++) {
+        device const uchar *b = r + (ulong)i * 20;
+        device const uchar *q = b + 4;
+        device const float *xp = xc + i * 32;
+        const float d = (float)*(device const half *)b, m = (float)*(device const half *)(b + 2);
+        float4 a0 = fma(tq41_dq4(q, 0, d, m), tmm_x4(xp), float4(0.0f));
+        float4 a1 = fma(tq41_dq4(q + 4, 0, d, m), tmm_x4(xp + 4), float4(0.0f));
+        float4 a2 = fma(tq41_dq4(q + 8, 0, d, m), tmm_x4(xp + 8), float4(0.0f));
+        float4 a3 = fma(tq41_dq4(q + 12, 0, d, m), tmm_x4(xp + 12), float4(0.0f));
+        a0 = fma(tq41_dq4(q, 1, d, m), tmm_x4(xp + 16), a0);
+        a1 = fma(tq41_dq4(q + 4, 1, d, m), tmm_x4(xp + 20), a1);
+        a2 = fma(tq41_dq4(q + 8, 1, d, m), tmm_x4(xp + 24), a2);
+        a3 = fma(tq41_dq4(q + 12, 1, d, m), tmm_x4(xp + 28), a3);
+        s += tmm_hsum((a0 + a1) + (a2 + a3));
+    }
+    y[(ulong)t * a.n_out + j] = s;
 }
 
 // The same for the dense float types (dot_f32_row, dot_f16_neon, dot_bf16_neon): four lane accumulators, each a fused

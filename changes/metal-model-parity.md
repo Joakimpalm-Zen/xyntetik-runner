@@ -10,8 +10,8 @@
   experts stay frozen. Per-request adapter routing uses the CPU.
   Metal runs Flint's sigmoid router and Q4_1 experts. The router uses
   each layer's expert count when the model has been pruned.
-  LoRA training can also use Metal for Q4_0 weights, including the
-  quantization-aware Gemma 4 files.
+  LoRA training can also use Metal for Q4_1 and Q4_0 weights, including
+  the quantization-aware Gemma 4 files.
   Gemma 4 E-series training uses the CPU's summation order for the
   per-layer embedding projection on Metal, including windows of eight
   or more tokens.

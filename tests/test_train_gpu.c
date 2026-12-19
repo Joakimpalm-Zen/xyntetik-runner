@@ -2194,6 +2194,13 @@ static void metal_edge_blocks(int type, uint8_t *w, uint64_t nbytes) {
             if (v == 3) memset(b + 2, 0x88, 16);                 // every code 8: a zero block
             if (v == 4) put16(b, 0x7BFF);                        // the largest fp16 scale
             if (v == 5) put16(b, 0x0001);                        // the smallest
+        } else if (type == T_Q4_1) {
+            // block_q4_1: fp16 d, fp16 m, 16 bytes of nibbles; each value q * d + m
+            if (v == 1) memset(b + 4, 0xFF, 16);                 // every code 15: the top value 15 d + m
+            if (v == 2) memset(b + 4, 0x00, 16);                 // every code 0: the min alone
+            if (v == 3) { put16(b, 0x0000); put16(b + 2, 0x0000); }   // a zero block (d = m = 0)
+            if (v == 4) { put16(b, 0x7BFF); put16(b + 2, 0xFBFF); }   // the largest scale, the most negative min
+            if (v == 5) { put16(b, 0x0001); put16(b + 2, 0x0001); }   // the smallest scale and min
         } else if (type == T_Q8_0) {
             if (v == 1) memset(b + 2, 127, 32);                  // the top code
             if (v == 2) memset(b + 2, 0x80, 32);                 // -128, the other extreme
@@ -2239,6 +2246,7 @@ static int metal_products_gate(model_t *m) {
     static const struct { int type; const char *name; int f16[2]; bool cpu_order; } MT[] = {
         { T_F32, "f32", {-1, -1}, true }, { T_F16, "f16", {-1, -1}, true }, { T_BF16, "bf16", {-1, -1}, true },
         { T_Q8_0, "q8_0", {0, -1}, true }, { T_Q4_0, "q4_0", {0, -1}, true },
+        { T_Q4_1, "q4_1", {0, 2}, true },   // flint's published type (vec_dot's generic block decode)
         { T_Q4_K, "q4_K", {0, 2}, true }, { T_Q6_K, "q6_K", {208, -1}, true },
         { T_Q5_K, "q5_K", {0, 2}, false }, { T_IQ3_S, "iq3_s", {0, -1}, false },
     };
