@@ -179,7 +179,36 @@ def forward(m, weights, ids):
     return F.linear(read(weights, "head", "output"), weights["output"])
 
 
-def test_nemochonk_all_logprobs(runner_bin, tmp_path):
+def with_adapter(path, weights):
+    # The sparse indexer chooses a set of keys. Its own attn_k is frozen.
+    names = {"attn_q", "attn_k", "attn_v", "attn_output", "ssm_alpha", "ssm_beta", "attn_gate",
+             "ffn_up", "ffn_down", "ffn_up_shexp", "ffn_down_shexp"}
+    targets = sorted(k for k in weights if len(k.split(".")) == 3 and k.split(".")[-1] in names)
+    assert len(targets) == 31
+    generator = torch.Generator().manual_seed(1973)
+    rank, alpha = 2, 4.0
+    meta = [gf.ks("general.architecture", "nemochonk"), gf.ks("general.type", "adapter"),
+            gf.ks("adapter.type", "lora"), gf.kf("adapter.lora.alpha", alpha)]
+    tensors, factors, updated = [], {}, weights.copy()
+
+    def factor(key, side, rows, cols):
+        name = f"{key}.weight.lora_{side}"
+        x = torch.randn((rows, cols), generator=generator) * 0.04
+        tensors.append((name, [cols, rows], gf.pack(x.flatten().tolist())))
+        factors[name] = x.double().requires_grad_()
+        return factors[name]
+
+    for key in targets:
+        rows, cols = weights[key].shape
+        a = factor(key, "a", rank, cols)
+        b = factor(key, "b", rows, rank)
+        updated[key] = weights[key] + (alpha / rank) * (b @ a)
+    gf.write_gguf(str(path), tensors, meta, announce=False)
+    return updated, factors
+
+
+@pytest.mark.parametrize("adapted", [False, True])
+def test_nemochonk_all_logprobs(runner_bin, tmp_path, adapted):
     writer = ROOT / ("test-nemochonk-m3-bin" + runner_bin.suffix)
     model = tmp_path / "base.gguf"
     subprocess.run([writer, "--write-fixture", model], cwd=tmp_path, check=True, timeout=60)
@@ -189,15 +218,21 @@ def test_nemochonk_all_logprobs(runner_bin, tmp_path):
     ids = torch.tensor([(17 * i + 19) % m["vocab_size"] for i in range(top + 16)])
     ids_path = tmp_path / "ids.json"
     ids_path.write_text(json.dumps(ids.tolist()))
-    raw = subprocess.check_output(
-        [runner_bin, "--gpu", "off", "-m", model, "--score", str(m["vocab_size"]), "--score-ids", ids_path],
-        timeout=120,
-    )
+    args = ["-m", model, "--score", str(m["vocab_size"]), "--score-ids", ids_path]
+    with torch.no_grad():
+        expected = forward(m, weights, ids[:-1]).log_softmax(-1)
+        if adapted:
+            adapter = tmp_path / "adapter.gguf"
+            weights, _ = with_adapter(adapter, weights)
+            args.extend(["--lora", adapter])
+            original = expected
+            expected = forward(m, weights, ids[:-1]).log_softmax(-1)
+            assert (expected - original).abs().max() > 0.01
+    raw = subprocess.check_output([runner_bin, "--gpu", "off", *args], timeout=120)
     data = json.loads(raw)
     assert data["tokens"] == ids.tolist()
-    actual = torch.full((len(ids) - 1, m["vocab_size"]), torch.nan, dtype=torch.double)
+    actual = torch.full_like(expected, torch.nan)
     for index, row in enumerate(data["top"]):
         for token, value in row:
             actual[index, token] = value
-    expected = forward(m, weights, ids[:-1]).log_softmax(-1)
     torch.testing.assert_close(actual, expected, rtol=0, atol=1e-4)

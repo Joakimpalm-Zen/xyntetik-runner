@@ -55,3 +55,6 @@
   drafter. Use `--hot-experts 512` for all experts or `--gpu off` for CPU.
   The fit report includes the GPU buffers in the unified memory budget
   and shows the separate CPU-only estimate.
+  NemoChonk can serve LoRA adapters on CPU and merge them into the
+  trunk projections, including the shared experts. With an adapter
+  loaded at startup, the fit report shows the CPU plan.

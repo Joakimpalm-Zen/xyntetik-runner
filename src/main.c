@@ -10097,6 +10097,7 @@ static int cli_main(int argc, char **argv, char **owned_prompt, session_image *s
     if (o->fit_path || o->fit_no_model) {
         cli_resolve_threads(o);
         o->mp.n_threads = o->n_threads;
+        o->mp.lora_path = o->lora_path;
         return run_fit_check(o->fit_path, o->mp.n_ctx, &o->mp, o->parallel,
                              o->train_ctx, o->lora_rank, o->fit_json);
     }

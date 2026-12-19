@@ -179,6 +179,11 @@ void nemochonk_compute_fit_plan(const nemochonk_shape *s, int n_ctx,
 void nemochonk_compute_fit_plan_ex(const nemochonk_shape *s, int n_ctx, int n_batch, int n_threads, int slots,
                                    bool mtp_on, bool use_gpu, bool pcie, bool unified, nemochonk_fit_plan *p);
 
+// Keep the planner and the runtime on the same backend for a load-time adapter.
+static inline bool nemochonk_host_adapter(const model_params *p) {
+    return p && p->lora_path;
+}
+
 int  model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
                                const model_params *mp, int n_seq, struct fj *w);
 

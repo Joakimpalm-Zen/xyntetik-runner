@@ -718,7 +718,8 @@ int model_nemochonk_fit_print(gguf_file *g, const char *path, int n_ctx_want,
     const uint64_t ram_budget = ram_avail > 0 ? ram_avail : ram_total;
 
     char gpu_name[128] = "";
-    bool has_gpu = (mp->gpu_mode != GPU_OFF) && gpu_available(gpu_name, sizeof gpu_name);
+    bool has_gpu = mp->gpu_mode != GPU_OFF && !nemochonk_host_adapter(mp) &&
+                   gpu_available(gpu_name, sizeof gpu_name);
     // Generic GPU support does not establish that the separate NemoChonk
     // library can run. Check its pipelines without allocating model arenas.
     if (has_gpu) {

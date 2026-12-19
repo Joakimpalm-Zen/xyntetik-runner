@@ -2023,8 +2023,14 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
     rt->warm_picks_buf = NC_HMALLOC(sizeof(nc_warm_pick) * (size_t)(max_picks + 1));
     if (!rt->worker_h || !rt->worker_hq || !rt->warm_picks_buf) return false;
 
-    // Try sm_120 CUDA initialization unless --gpu off
-    if (!p || p->gpu_mode != GPU_OFF) {
+    const bool lora_host = nemochonk_host_adapter(p);
+#if defined(RUNNER_GPU_CUDA) || defined(RUNNER_GPU_METAL)
+    if (lora_host && p->gpu_mode != GPU_OFF) {
+        snprintf(m->route_fallback, sizeof m->route_fallback, "NemoChonk --lora is served on the CPU route");
+        fprintf(stderr, "nemochonk: %s (%s kernels do not apply adapters)\n", m->route_fallback, NC_DEV_ROUTE);
+    }
+#endif
+    if ((!p || p->gpu_mode != GPU_OFF) && !lora_host) {
         if (nc_cuda_init(rt, m)) {
             rt->on_cuda = true;
         }
@@ -2677,6 +2683,11 @@ static void nc_cpu_hc_write(float *H, const float *delta, const float *M,
     }
 }
 
+// An adapter's delta right after a hooked projection's base product, on the CPU route (model_lora_apply_slot, the
+// dense families' arithmetic): block b's slot, Y[T][n_out] += scale * B (A X[T][n_in])
+#define NC_LORA(b, slot, Y, n_out, X, n_in, T) \
+    do { if (m->lora) model_lora_apply_slot(m, (b), (slot), (Y), (n_out), (X), (n_in), (n_in), (n_out), (T)); } while (0)
+
 static bool nc_forward_chunk_cpu(nc_rt *rt, model_t *m, const int32_t *tokens,
                                  int T, int pos, int chunk_row_off,
                                  bool want_logits, bool keep_all,
@@ -2754,6 +2765,12 @@ static bool nc_forward_chunk_cpu(nc_rt *rt, model_t *m, const int32_t *tokens,
             nc_cpu_matvec(m->tp, blk->attn_gate.t, x_buf, gate_b,  D, gdim,    T);
             nc_cpu_matvec(m->tp, blk->ssm_alpha.t, x_buf, alpha_b, D, H_g,     T);
             nc_cpu_matvec(m->tp, blk->ssm_beta.t,  x_buf, beta_b,  D, 3 * H_g, T);
+            NC_LORA(b, LW_Q,     q_buf,   qdim_g,  x_buf, D, T);
+            NC_LORA(b, LW_K,     k_buf,   kdim_g,  x_buf, D, T);
+            NC_LORA(b, LW_V,     v_buf,   vdim_g,  x_buf, D, T);
+            NC_LORA(b, LW_ZGATE, gate_b,  gdim,    x_buf, D, T);
+            NC_LORA(b, LW_ALPHA, alpha_b, H_g,     x_buf, D, T);
+            NC_LORA(b, LW_BETA,  beta_b,  3 * H_g, x_buf, D, T);
 
             int sl_in = rt->gdp_live_slot;
             float *cs_in = rt->cpu_gdp_conv
@@ -2842,6 +2859,7 @@ static bool nc_forward_chunk_cpu(nc_rt *rt, model_t *m, const int32_t *tokens,
                 }
             }
             nc_cpu_matvec(m->tp, blk->attn_output.t, ff_buf, delta, gdim, D, T);
+            NC_LORA(b, LW_O, delta, D, ff_buf, gdim, T);
 
             free(gate_b); free(alpha_b); free(beta_b); free(conv_o);
             free(qn); free(kn); free(vn); free(dec); free(bet);
@@ -2864,6 +2882,9 @@ static bool nc_forward_chunk_cpu(nc_rt *rt, model_t *m, const int32_t *tokens,
             nc_cpu_matvec(m->tp, blk->attn_q.t, x_buf, q_buf,  D, nh * hd, T);
             nc_cpu_matvec(m->tp, blk->attn_k.t, x_buf, k_buf,  D, hd,      T);
             nc_cpu_matvec(m->tp, blk->attn_v.t, x_buf, v_buf,  D, hd,      T);
+            NC_LORA(b, LW_Q, q_buf, nh * hd, x_buf, D, T);
+            NC_LORA(b, LW_K, k_buf, hd,      x_buf, D, T);
+            NC_LORA(b, LW_V, v_buf, hd,      x_buf, D, T);
             nc_cpu_matvec(m->tp, blk->idx_wk.t, x_buf, ik_raw, D, id,      T);
 
             // Affine LayerNorm on ik_raw (256-lane tree matching nc_layernorm_rows)
@@ -3076,6 +3097,7 @@ static bool nc_forward_chunk_cpu(nc_rt *rt, model_t *m, const int32_t *tokens,
             }
             free(ik_raw); free(ik_ln); free(scores); free(skeys);
             nc_cpu_matvec(m->tp, blk->attn_output.t, ff_buf, delta, nh * hd, D, T);
+            NC_LORA(b, LW_O, delta, D, ff_buf, nh * hd, T);
         }
         nc_cpu_hc_write(H, delta, (const float *)blk->hc_attn_mix.t->data,
                         (const uint16_t *)blk->hc_attn_write.t->data, D, T);
@@ -3086,8 +3108,10 @@ static bool nc_forward_chunk_cpu(nc_rt *rt, model_t *m, const int32_t *tokens,
                            (const uint16_t *)blk->ffn_norm.t->data,
                            x_buf, sh->rms_eps, D, T);
             nc_cpu_matvec(m->tp, blk->ffn_up.t, x_buf, ff_buf, D, n_ff, T);
+            NC_LORA(b, LW_UP, ff_buf, n_ff, x_buf, D, T);
             for (int i = 0; i < T * n_ff; i++) ff_buf[i] = nc_clamped_relu2_scalar(ff_buf[i]);
             nc_cpu_matvec(m->tp, blk->ffn_down.t, ff_buf, delta, n_ff, D, T);
+            NC_LORA(b, LW_DOWN, delta, D, ff_buf, n_ff, T);
             nc_cpu_hc_write(H, delta, (const float *)blk->hc_ffn_mix.t->data,
                             (const uint16_t *)blk->hc_ffn_write.t->data, D, T);
         } else if (blk->ffn == 'E') {
@@ -3096,8 +3120,10 @@ static bool nc_forward_chunk_cpu(nc_rt *rt, model_t *m, const int32_t *tokens,
                            (const uint16_t *)blk->ffn_norm.t->data,
                            x_buf, sh->rms_eps, D, T);
             nc_cpu_matvec(m->tp, blk->ffn_up_shexp.t, x_buf, ff_buf, D, n_ff_e, T);
+            NC_LORA(b, LW_UP, ff_buf, n_ff_e, x_buf, D, T);   // the shared expert's (ffn_up_shexp)
             for (int i = 0; i < T * n_ff_e; i++) ff_buf[i] = nc_clamped_relu2_scalar(ff_buf[i]);
             nc_cpu_matvec(m->tp, blk->ffn_down_shexp.t, ff_buf, delta, n_ff_e, D, T);
+            NC_LORA(b, LW_DOWN, delta, D, ff_buf, n_ff_e, T);
 
             float *glogits = malloc(sizeof(float) * (size_t)T * (size_t)E);
             float *z_lat   = malloc(sizeof(float) * (size_t)T * (size_t)lat);
@@ -3904,6 +3930,35 @@ bool model_nemochonk_last_ok(const model_t *m) {
 bool model_nemochonk_device_failed(const model_t *m) {
     const nc_rt *rt = nc_of(m);
     return rt && rt->dev_err;
+}
+
+// The base tensor an adapter slot names on trunk block l (lora_slot_base for this engine): a GDP block's seven
+// projections (attn_q, attn_k, attn_v, attn_gate, attn_output, ssm_alpha, ssm_beta), an MQA block's four, a dense
+// FFN's up/down, a MoE block's shared expert up/down (ffn_up_shexp / ffn_down_shexp); NULL for anything else (the
+// routed experts, the router, the latent projections, the indexer, the MTP block)
+gguf_tensor *model_nemochonk_slot_base(const model_t *m, int l, int s) {
+    const nc_rt *rt = nc_of(m);
+    if (!rt || l < 0 || l >= rt->s.n_trunk) return NULL;
+    const nc_block *blk = &rt->blks[l];
+    const nc_wt *w = NULL;
+    switch (s) {
+    case LW_Q: w = &blk->attn_q; break;
+    case LW_K: w = &blk->attn_k; break;
+    case LW_V: w = &blk->attn_v; break;
+    case LW_O: w = &blk->attn_output; break;
+    case LW_ZGATE: w = blk->mixer == 'M' ? &blk->attn_gate : NULL; break;
+    case LW_ALPHA: w = blk->mixer == 'M' ? &blk->ssm_alpha : NULL; break;
+    case LW_BETA:  w = blk->mixer == 'M' ? &blk->ssm_beta : NULL; break;
+    case LW_UP:   w = blk->ffn == '-' ? &blk->ffn_up : blk->ffn == 'E' ? &blk->ffn_up_shexp : NULL; break;
+    case LW_DOWN: w = blk->ffn == '-' ? &blk->ffn_down : blk->ffn == 'E' ? &blk->ffn_down_shexp : NULL; break;
+    default: break;
+    }
+    return w ? (gguf_tensor *)w->t : NULL;
+}
+
+bool model_nemochonk_block_moe(const model_t *m, int l) {
+    const nc_rt *rt = nc_of(m);
+    return rt && l >= 0 && l < rt->s.n_trunk && rt->blks[l].ffn == 'E';
 }
 
 uint64_t model_nemochonk_device_bytes(const model_t *m) {

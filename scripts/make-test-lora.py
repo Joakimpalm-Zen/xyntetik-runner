@@ -33,6 +33,9 @@ LORA_TARGETS=mla on a deepseek2 base puts it on block 0's multi-head latent atte
 own names (attn_q, attn_kv_a_mqa, attn_kv_b, attn_output) and its dense FFN.
 LORA_TARGETS=mamba2 on a granitehybrid or nemotron_h base puts it on every projection of every block that has
 it: the Mamba-2 blocks' ssm_in and ssm_out, the attention blocks' q/k/v/output, and the FFN.
+LORA_TARGETS=nemochonk on a nemochonk base puts it on every trunk projection the engine hooks: each GDP block's
+seven (attn_q, attn_k, attn_v, attn_gate, attn_output, ssm_alpha, ssm_beta), the MQA block's four, the dense FFN's
+up/down and each MoE block's shared expert up/down (ffn_up_shexp, ffn_down_shexp); not the MTP block.
 LORA_ARCH overrides the architecture the adapter declares (a qwen35 adapter
 for a clef base is what llama.cpp's converter writes from the backbone).
 """
@@ -116,6 +119,16 @@ if os.environ.get("LORA_TARGETS") == "lfm2":
                (n.split(".", 2)[2][:-len(".weight")] in ("shortconv.in_proj", "shortconv.out_proj") or
                 n.rsplit(".", 2)[-2] in ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up",
                                          "ffn_down"))}
+if os.environ.get("LORA_TARGETS") == "nemochonk":
+    # every trunk block's hooked projections: a GDP block's attn_q/k/v, attn_gate, attn_output, ssm_alpha, ssm_beta;
+    # an MQA block's attn_q/k/v/output; a dense FFN's up/down; a MoE block's shared expert up/down. The MTP block
+    # (the one carrying nextn.*) has none
+    present = {t[0] for t in tens}
+    mtp = {n.split(".")[1] for n in present if n.startswith("blk.") and ".nextn." in n}
+    targets = {n: None for n in sorted(present) if n.startswith("blk.") and n.endswith(".weight") and
+               len(n.split(".")) == 4 and n.split(".")[1] not in mtp and   # blk.N.<proj>.weight, not the indexer's
+               n.rsplit(".", 2)[-2] in ("attn_q", "attn_k", "attn_v", "attn_gate", "attn_output", "ssm_alpha",
+                                        "ssm_beta", "ffn_up", "ffn_down", "ffn_up_shexp", "ffn_down_shexp")}
 targets_f32 = True
 for name, dims, ttype, toff in tens:
     if name in targets:
@@ -135,7 +148,7 @@ if os.environ.get("LORA_ONLY"):
     targets = {only: next(((t[1], t[3]) for t in tens if t[0] == only), None)}
     assert targets[only], f"base lacks {only}"
     targets_f32 = next(t[2] for t in tens if t[0] == only) == T_F32
-if os.environ.get("LORA_TARGETS") in ("qwen35", "mla", "mamba2", "lfm2") or os.environ.get("LORA_ONLY"):
+if os.environ.get("LORA_TARGETS") in ("qwen35", "mla", "mamba2", "lfm2", "nemochonk") or os.environ.get("LORA_ONLY"):
     missing = [k for k, v in targets.items() if not v]
     assert not missing, f"base lacks {missing}"
 else:

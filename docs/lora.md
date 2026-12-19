@@ -803,6 +803,18 @@ server.
   recurrent projections. Attention and dense feed-forward projections
   keep their usual names. On CUDA builds, use `--gpu off` for these
   adapters. Nemotron-H models with gate-less shared experts use the CPU.
+- **NemoChonk Nano.** The CPU route serves adapters on each Gated Delta
+  Product block's seven projections (`attn_q`, `attn_k`, `attn_v`,
+  `attn_gate`, `attn_output`, `ssm_alpha`, `ssm_beta`), the Sparse-MQA
+  blocks' `attn_q`, `attn_k`, `attn_v` and `attn_output`, the dense
+  feed-forward `ffn_up` and `ffn_down`, and each MoE block's shared expert
+  under its own names, `ffn_up_shexp` and `ffn_down_shexp`. The routed
+  experts, the router, the latent projections, the DSA indexer and the MTP
+  block do not accept adapters. A load with `--lora` runs on CPU and
+  reports this choice even when a GPU is available. For per-request
+  adapters, start the server with `--gpu off` and `--adapter`.
+  `--merge-lora` folds the same projections into the weights. Training
+  is not available yet.
 - **Load errors.** Runner rejects mismatched shapes or ranks, unknown
   targets and adapters on routed experts.
 - The adapter is part of the engine's model identity, so a cached prompt prefix

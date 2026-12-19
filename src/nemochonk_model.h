@@ -40,6 +40,10 @@ bool        model_nemochonk_device_failed(const model_t *m);
 const char *model_nemochonk_route_detail(const model_t *m);
 // the device memory the load's layout asked for (0 on the CPU route) and the runtime's explicit host allocations:
 // what fit charges for the same choices (nemochonk_layout_compute)
+// adapter slots on trunk block l: the base tensor slot s names (NULL: no adapter there), and whether l is a MoE block
+// (its up/down slots are the shared expert's)
+gguf_tensor *model_nemochonk_slot_base(const model_t *m, int l, int s);
+bool         model_nemochonk_block_moe(const model_t *m, int l);
 uint64_t     model_nemochonk_device_bytes(const model_t *m);
 uint64_t     model_nemochonk_host_bytes(const model_t *m);
 void        model_nemochonk_each_host_range(const model_t *m,

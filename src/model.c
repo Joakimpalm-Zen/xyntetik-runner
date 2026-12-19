@@ -13710,6 +13710,9 @@ static const char *const lora_slot_name[LW_SLOTS] = {
 // shortconv.in_proj and shortconv.out_proj (lora_parse_tensor reads those names and only those there), so the
 // writer, the pair check and the moments' errors say what the file says
 static const char *lora_slot_label(const model_t *m, int l, int s) {
+    // nemochonk's MoE blocks: their up/down slots are the shared expert's, ffn_up_shexp and ffn_down_shexp
+    if (m->nemochonk && (s == LW_UP || s == LW_DOWN) && model_nemochonk_block_moe(m, l))
+        return s == LW_UP ? "ffn_up_shexp" : "ffn_down_shexp";
     if (m->lfm2 && l >= 0 && l < m->n_layer && m->layers[l].recurrent) {
         if (s == LW_SSMI) return "shortconv.in_proj";
         if (s == LW_SSMO) return "shortconv.out_proj";
@@ -13865,6 +13868,7 @@ static void lora_hook(model_t *m, int l, int slot, float *y, int ys,
 }
 
 static gguf_tensor *lora_slot_base(const model_t *m, int l, int s) {
+    if (m->nemochonk) return model_nemochonk_slot_base(m, l, s);   // its own engine's blocks (no layer table)
     const layer_t *ly = &m->layers[l];
     // the DeltaNet slots exist only on a qwen35 recurrent layer: afmoe and
     // Qwen-G1 carry an attn_gate of their own (an attention output gate)
@@ -13899,7 +13903,7 @@ static gguf_tensor *lora_slot_base(const model_t *m, int l, int s) {
 }
 
 static int lora_n_layer(const model_t *m) {
-    return m->ink2 ? model_inkling2_n_block(m) : m->n_layer;
+    return m->ink2 ? model_inkling2_n_block(m) : m->nemochonk ? model_nemochonk_n_block(m) : m->n_layer;
 }
 
 static bool lora_slot_dims(const model_t *m, int l, int s, int64_t *n_in,
@@ -13925,6 +13929,15 @@ static bool lora_slot_dims(const model_t *m, int l, int s, int64_t *n_in,
         }
     }
     return true;
+}
+
+// A separate engine's hook (nemochonk): the adapter's delta on projection (layer, slot) over nb rows, y[nb][ys] +=
+// scale * B (A x) with x[nb][xs], in lora_apply_tp's arithmetic (the dense families' own); nothing when no adapter
+// sits on the slot
+void model_lora_apply_slot(model_t *m, int layer, int slot, float *y, int ys, const float *x, int xs, int n_in,
+                           int n_out, int nb) {
+    if (!m->lora || layer < 0 || layer >= lora_n_layer(m) || slot < 0 || slot >= LW_SLOTS) return;
+    lora_apply_tp(m->tp, &m->lora[(size_t)layer * LW_SLOTS + slot], y, ys, x, xs, n_in, n_out, nb);
 }
 
 bool model_lora_slot(const model_t *m, int layer, int slot,
@@ -13953,9 +13966,11 @@ bool model_lora_slot(const model_t *m, int layer, int slot,
 // checks each requested projection against its particular layer.
 bool model_lora_serve_supported(const model_t *m, char *why, size_t cap) {
     if (m->ink2) return true;
-    // The engine has no runtime adapter hooks. Offline merging edits the file directly.
-    if (m->nemochonk) {
-        snprintf(why, cap, "--lora on nemochonk is not served yet: its engine applies no adapter");
+    // nemochonk's engine applies the adapter on its CPU route (model_lora_apply_slot at each hooked projection); its
+    // device routes apply none yet, so a load that took the device refuses here rather than serve the base model
+    if (m->nemochonk && model_nemochonk_cuda(m)) {
+        snprintf(why, cap, "--lora on nemochonk is served on the CPU route; this load runs on the device, which "
+                 "applies no adapter yet (load with --gpu off)");
         return false;
     }
 #ifdef RUNNER_GPU_CUDA
@@ -14053,6 +14068,14 @@ static bool lora_parse_tensor(model_t *m, struct lora_w *tab, gguf_tensor *t,
     if (!shortconv)
         for (int k = 0; k < LW_SLOTS; k++)
             if (strcmp(pname, lora_slot_name[k]) == 0) { s = k; break; }
+    // nemochonk: a MoE block's up/down slots carry the shared expert's names and only those; a dense block's, the
+    // plain names (lora_slot_label)
+    if (!shortconv && m->nemochonk) {
+        const bool moe = model_nemochonk_block_moe(m, l);
+        if (!strcmp(pname, "ffn_up_shexp")) s = moe ? LW_UP : -1;
+        else if (!strcmp(pname, "ffn_down_shexp")) s = moe ? LW_DOWN : -1;
+        else if ((s == LW_UP || s == LW_DOWN) && moe) s = -1;
+    }
     if (!shortconv && m->lfm2 && (s == LW_SSMI || s == LW_SSMO)) s = -1;   // no alias of shortconv.* on lfm2
     int64_t s_nin = 0, s_nout = 0;
     char s_name[sizeof(((gguf_tensor *)0)->name)] = "";
