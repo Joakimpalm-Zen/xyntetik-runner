@@ -1,0 +1,40 @@
+{
+  "row": "cloudflare-clef-flash",
+  "status": "pass",
+  "runner": "1.26.0",
+  "build": {
+    "binary_sha256": "35b73252694630e0c82701d911c3cf5a395eb1a4f45600b4930fcfd263f37150",
+    "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+    "os": "macos",
+    "arch": "arm64",
+    "flavor": "default",
+    "math": "libc",
+    "commit": "b773f5c2776846768dba506e83bceff76bdafaf3",
+    "dirty": false
+  },
+  "model_sha256": "eef2968c238a80d49d340430f22410ea3db9934ad1c6fdb233a503cbf9a9b54e",
+  "adapter_sha256": "cce1e18dcf01971059a9978937658a817b1c8a247fc56955249040d95bd1f903",
+  "cpu_adapter_sha256": "cce1e18dcf01971059a9978937658a817b1c8a247fc56955249040d95bd1f903",
+  "device": "metal",
+  "weight_placement": "metal",
+  "tensors_on_device": 249,
+  "tensors_on_cpu": 0,
+  "min_mm_calls": 457,
+  "min_mvt_calls": 249,
+  "loss_cpu": [
+    8.237264,
+    7.591011,
+    6.945045,
+    6.431271
+  ],
+  "loss_metal": [
+    8.237264,
+    7.591011,
+    6.945045,
+    6.431271
+  ],
+  "max_relative_loss_delta": 0.0,
+  "adapter_backend": "cpu",
+  "adapter_effect": 4.914374789999999,
+  "adapter_score_delta": 0.0
+}
