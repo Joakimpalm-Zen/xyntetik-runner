@@ -3463,6 +3463,47 @@
             "runner_version": "1.7.1",
             "commit": "bd7c060c4ccf75fa34c7142ed916f37fc9aff131"
           }
+        },
+        "macos-arm64-metal/metal": {
+          "path": "tests/compatibility/tier-smoke/lfm2.5-8b-a1b-q4_k_m.macos-arm64-metal.metal.txt",
+          "sha256": "ccd198d40f5a19d5067d75ddc99e038b9eb387efdaafea654b8238b1bcec6157",
+          "bytes": 117,
+          "finish_reason": "stop",
+          "completion_tokens": 166,
+          "spec": {
+            "prompt": "Which planet is closest to the Sun? Answer in two sentences.",
+            "n_predict": 400,
+            "ctx": 1024,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false
+            },
+            "backend_args": [
+              "--gpu",
+              "99"
+            ]
+          },
+          "pinned": {
+            "date": "2026-12-19",
+            "runner_version": "1.26.0",
+            "commit": "8f25ffa0b0a0c63eb2e130b88f3e530c7c7f5c08",
+            "build": {
+              "binary_sha256": "1c3a2b043cfac1732100929fad6037e2e1e9403f4e0cb91896cd847974a822e9",
+              "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+              "commit": "8f25ffa0b0a0c63eb2e130b88f3e530c7c7f5c08",
+              "dirty": false,
+              "os": "macos",
+              "arch": "arm64",
+              "math": "libc",
+              "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
+          }
         }
       },
       "backend_args": {
