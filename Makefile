@@ -3770,6 +3770,38 @@ test-tc-overflow: runner $(TEST_TC_TOL) test-fp16ovf.gguf
 	grep -q "ok (skipped)" tc-overflow.out && echo "tc overflow gate: skipped (no CUDA device)" || \
 	  { grep -q "TC dispatches: Q8_0=" tc-overflow.out || { cat tc-overflow.out; exit 1; }; echo "tc overflow gate ok"; }
 
+# MiniCPM5 at fixture scale keeps 8 query heads per KV head, a 128-wide head and a 3x FFN.
+# The Q4_K_M mix uses Q6_K for half the layers' attn_v and ffn_down projections.
+# test-tc-tol compares tiled and scalar Metal prefill. Require actual dispatches for each type.
+# test-gpu-identity separately compares the scalar route with CPU at the tight bound.
+.PHONY: test-metal-mm-tol
+MINICPM5_PLAN = {"default":"keep","rules":[{"match":"blk.0.attn_v","type":"q6_k"},{"match":"blk.2.attn_v","type":"q6_k"},{"match":"blk.0.ffn_down","type":"q6_k"},{"match":"blk.2.ffn_down","type":"q6_k"},{"match":"blk.","type":"q4_k"},{"match":"token_embd","type":"q4_k"}]}
+test-metal-mm-tol: runner $(TEST_TC_TOL) $(TEST_GPU_ID)
+ifeq ($(BUILD_OS),Darwin)
+	@set -e; \
+	$(PYTHON) scripts/make-test-model.py test-metal-mm-minicpm5.gguf --n-embd 1024 --heads 8:1 --head-dim 128 --n-ff 3072 --layers 4 > /dev/null; \
+	echo '$(MINICPM5_PLAN)' > test-metal-mm-minicpm5-q4km.json; \
+	./$(RUNNER_EXE) -m test-metal-mm-minicpm5.gguf --quantize test-metal-mm-minicpm5-q4km.gguf --type-plan test-metal-mm-minicpm5-q4km.json > /dev/null 2>&1; \
+	./$(RUNNER_EXE) -m test-metal-mm-minicpm5.gguf --quantize test-metal-mm-minicpm5-q8.gguf --quant q8_0 > /dev/null 2>&1; \
+	for q in q4km q8; do \
+	  f=test-metal-mm-minicpm5-$$q.gguf; \
+	  if test "$$q" = q4km; then types="Q4_K Q6_K"; else types="Q8_0"; fi; \
+	  ./$(TEST_TC_TOL) $$f > test-metal-mm-tol.out 2>&1 || { cat test-metal-mm-tol.out; exit 1; }; \
+	  grep -q "tc-tol: ok" test-metal-mm-tol.out && ! grep -q "ok (skipped)" test-metal-mm-tol.out || \
+	    { cat test-metal-mm-tol.out; echo "test-metal-mm-tol: $$f did not run on the device"; exit 1; }; \
+	  for t in $$types; do \
+	    grep -Eq "tc-b64 +TC dispatches:.* $$t=[1-9]" test-metal-mm-tol.out || \
+	      { cat test-metal-mm-tol.out; echo "test-metal-mm-tol: no $$t dispatch on $$f"; exit 1; }; \
+	  done; \
+	  echo "$$f ($$types)"; grep -E 'tc-b64 +vs scalar-b64' test-metal-mm-tol.out; \
+	  $(GPU_ID_TIGHT) ./$(TEST_GPU_ID) $$f > test-metal-mm-tol.out 2>&1 || { cat test-metal-mm-tol.out; exit 1; }; \
+	  ! grep -q 'skipped' test-metal-mm-tol.out || { cat test-metal-mm-tol.out; exit 1; }; \
+	  echo "$$f identity: $$(tail -1 test-metal-mm-tol.out)"; \
+	done
+else
+	@echo "test-metal-mm-tol: skipped (not a Metal build)"
+endif
+
 # CUDA qwen4exp (Qwen3.8-Flash-Next): the device path against the CPU path at
 # logit precision on the family fixture, in the three placements the slice
 # runs it in. Each arm pins a defect the greedy-64 identity check of
@@ -4524,6 +4556,7 @@ test-metal:
 	$(MAKE) --no-print-directory test-metal-mamba2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-lfm2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-mellum PYTHON="$(PYTHON)"
+	$(MAKE) --no-print-directory test-metal-mm-tol PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-olmo2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-iquants PYTHON="$(PYTHON)"
 	@sh scripts/gate-summary.sh "$$GATE_FAILURES" test-metal

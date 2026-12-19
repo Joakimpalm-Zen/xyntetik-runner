@@ -43,6 +43,8 @@ test-nvfp4-segt.exe
 test-cuda-tc-kq.out
 test-cuda-moe-legacy.out
 tc-overflow.out
+test-metal-mm-tol.out
+test-metal-mm-minicpm5-q4km.json
 test-cuda-batch-identity.out
 test-cuda-qwen35moe.out
 test-metal-qwen35.out
