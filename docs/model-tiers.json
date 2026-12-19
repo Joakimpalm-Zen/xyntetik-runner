@@ -12185,14 +12185,14 @@
         "fp32_reference": "measured",
         "anchor": "Against the publisher's float32 implementation (transformers PR 51050 at 6173a2f6, eager attention, through the dequantizing store on CPU; the same reference rows as the 2026-11-22 and 2026-12-01 Inkling records), scripts/gold-logits.py as Runner 1.24.0 ships it over 1,991 positions per corpus (stride 1, top 20, token-id keyed) plus full-row 200,058-vocab KL over 1,999 positions, on the released Runner 1.24.0 Linux binary (sha256 16340f21..., commit 3dfd3222). CPU route (--gpu off, 12 threads, -c 4096 -b 64, float32 K/V): raw mean KL 0.03263 (median 0.01563, max 1.029, plain top-1 92.92% 1,850/1,991, margin-qualified 98.94% 1,492/1,508, weakest 64-pos window 0.09902 at corpus pos 1901..1964; full-row 0.02726); chat mean KL 0.01994 (median 0.00256, max 2.096, plain top-1 95.73% 1,906/1,991, margin-qualified 99.15% 1,746/1,761, weakest 64-pos window 0.08147 at 1246..1309; full-row 0.02016). Opt-in CUDA route (RUNNER_INKLING2_CUDA=1, -c 102400 -b 256, q8 K/V ring, whole on device: 393 tensors 11.830 GB, resident prompt program): raw 0.03267 (median 0.01583, max 1.113, plain top-1 92.97% 1,851/1,991, margin-qualified 99.07% 1,494/1,508, weakest window 0.09557 at 1901..1964; full-row 0.02734); chat 0.02153 (median 0.00240, max 2.070, plain top-1 95.53% 1,902/1,991, margin-qualified 99.09% 1,745/1,761, weakest window 0.07366 at 1246..1309; full-row 0.02149). Released 1.23.0 reads the same CPU rows. Sealed 8-document release gate (20,792 positions, CPU, float32 K/V, commit a9944bfe): pooled mean KL 0.01763, plain top-1 93.56%, margin-qualified 99.42%, the bar met in every document. Protocol on this file (1.24.0 release binary): difftok 0/721 (tokenizer-corpus) and 0/1 (gold-corpus-2k) against publisher b85c3cfa; check-vocab-types 0 failures; GGUF header 59/59 key-value entries byte-identical to the parent (chat_template sha256 53a9035f32559457); template-conformance --family inkling2 --require-tokens 37/37 clean and token-identical; tool-protocol-check cases A, B, C buffered and streamed PASS on both the CPU default route and the opt-in CUDA route (whole). Record: docs/compat-reports/inkling2-mini-selective-q6_k-expiq3_xxs-mix-2026-12-08/README.md.",
         "context": 102400,
-        "limitations": "Text only. The fast CUDA route uses RUNNER_INKLING2_CUDA=1. The figures are for Runner 1.24.0's released binary; the released 1.23.0 binary reads the same CPU anchor rows, and its CUDA speed is not part of this record. Raw plain top-1 is 92.92% and the weakest 64-position windows read 0.09902 (raw) and 0.08147 (chat); on chat the CUDA q8-ring row reads 8% more mean KL than the CPU float32-K/V row, 88.5% of it in the user turns. On the sealed gate 7 larger files are closer to the reference in all 8 documents, the 14.30 GB selective file by R = 2.1288. At -c 102400 --kv q8 --kv-ring on -b 256 on a 16 GB Linux card (256 MiB kept free), dev free is 14.83 GiB of 15.48 GiB (after Runner's own context and its 0.20 GiB of buffers); out of that come weights 11.16 GiB, K/V rings and histories 1.79 GiB, prompt program 0.04 GiB and 0.25 GiB kept free, 13.24 GiB in all: about 1.6 GiB to spare idle; placement under VRAM pressure was not measured. Runner is slower than llama.cpp b12921 on this file at -c 102400 with q8 K/V: prompt 0.17x after a 512-token prompt and 0.24x after 98,304 tokens, decode 0.74x and 0.75x. With --kv q8 --kv-ring on, --session-out and --suspend-after are refused: the ring cache's image could not be resumed. The importance matrix (sha256 780f78dd...) is not published and the stage 2-3 code is not public yet, so a reader cannot rebuild the file byte for byte. Not measured on Windows. Speculative decoding and shared prefix cache are unavailable. The vision tower is not loaded. See MANUAL.md#inkling-2-mini and docs/inkling2-cuda.md. The Metal chat smoke used RUNNER_INKLING2_METAL=1 at 1,024 tokens with float32 K/V on macOS ARM64.",
+        "limitations": "Text only. The fast CUDA route uses RUNNER_INKLING2_CUDA=1. The figures are for Runner 1.24.0's released binary; the released 1.23.0 binary reads the same CPU anchor rows, and its CUDA speed is not part of this record. Raw plain top-1 is 92.92% and the weakest 64-position windows read 0.09902 (raw) and 0.08147 (chat); on chat the CUDA q8-ring row reads 8% more mean KL than the CPU float32-K/V row, 88.5% of it in the user turns. On the sealed gate 7 larger files are closer to the reference in all 8 documents, the 14.30 GB selective file by R = 2.1288. At -c 102400 --kv q8 --kv-ring on -b 256 on a 16 GB Linux card (256 MiB kept free), dev free is 14.83 GiB of 15.48 GiB (after Runner's own context and its 0.20 GiB of buffers); out of that come weights 11.16 GiB, K/V rings and histories 1.79 GiB, prompt program 0.04 GiB and 0.25 GiB kept free, 13.24 GiB in all: about 1.6 GiB to spare idle; placement under VRAM pressure was not measured. Runner is slower than llama.cpp b12921 on this file at -c 102400 with q8 K/V: prompt 0.17x after a 512-token prompt and 0.24x after 98,304 tokens, decode 0.74x and 0.75x. With --kv q8 --kv-ring on, --session-out and --suspend-after are refused: the ring cache's image could not be resumed. The importance matrix (sha256 780f78dd...) is not published and the stage 2-3 code is not public yet, so a reader cannot rebuild the file byte for byte. Not measured on Windows. Speculative decoding and shared prefix cache are unavailable. The vision tower is not loaded. See MANUAL.md#inkling-2-mini and docs/inkling2-cuda.md. The Metal chat smoke used RUNNER_INKLING2_METAL=1 at 1,024 tokens with float32 K/V on macOS ARM64. All 24 layers used Metal for projections. The CPU handled expert routing. With independent expert routing, the mean absolute logit difference was 1.79e-07 of the logit range (limit 1e-5). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 143/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 9.99e-13). Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) placed 321 dense float32 matrices on Metal and 48 expert stacks on CPU. Metal ran all 38,496 expert products using a cache of decoded weights capped at 4 GiB. The CPU recomputed 0 of 280,063,808 outputs. All four losses matched CPU and the adapters were byte-identical. Both reloaded adapters applied all LoRA updates on Metal.",
         "evidence": [
           "docs/compat-reports/inkling2-mini-selective-q6_k-expiq3_xxs-mix-2026-12-08/README.md",
           "docs/cross-family-remedy-evidence/tool-protocol-inkling2-mini-selective-q6_k-expiq3_xxs-mix-cpu.json",
           "docs/cross-family-remedy-evidence/tool-protocol-inkling2-mini-selective-q6_k-expiq3_xxs-mix-cuda.json",
           "docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md"
         ],
-        "missing": "Downstream task benchmarks; Windows CUDA; quality at depth against the publisher's float32 reference (the card's depth reads are against the parent GGUF); a LoRA training run on this file (the lora block is the binary's --adapt-info answer)."
+        "missing": "Downstream task benchmarks; Windows CUDA; quality at depth against the publisher's float32 reference (the card's depth reads are against the parent GGUF)."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -12283,31 +12283,29 @@
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.25.0",
-          "date": "2026-12-13",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
+          "commit": "57801880b605d19ac87331ba168e1216252a5927",
           "caps": {
-            "version": "1.25.0",
+            "version": "1.26.0",
             "os": "macos",
             "arch": "arm64",
-            "cpu_cores": 18,
-            "gpu_backend": "metal",
-            "gpu_name": "Apple M5 Max"
+            "gpu_backend": "metal"
           },
           "output_sha256": "334395d325053c4286812a900754775881c9c38e6df5bf5cae4cb9b784acede0",
           "ran": "env RUNNER_INKLING2_METAL=1 runner -m Inkling-2-Mini-selective-q6_k-expiq3_xxs-mix.gguf --serve -c 1024 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false enable_thinking=false reasoning_effort=\"none\"",
           "evidence": "tests/compatibility/tier-smoke/inkling-2-mini-selective-q6_k-expiq3_xxs-mix.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "cbe8a07340918d8163bb8bad283adb797bc3e31650467d15e0eb5185f4dd592e",
+            "binary_sha256": "cd34c89d774d81116d0198309683c0c36c41c56a9b0d3c06c354a7d73f2ab872",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
+            "commit": "57801880b605d19ac87331ba168e1216252a5927",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
             "math": "libc",
-            "flags": "make STRICT=1 runner (Metal, Apple Clang)",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
             "release_asset": false,
             "provenance": "local build"
           }
@@ -12322,8 +12320,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.25.0",
-        "date": "2026-12-13"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
       },
       "transitions": [
         {
@@ -12338,7 +12336,12 @@
           "reason": "Owner decision 2026-12-08: in the Tier 1 roster for the next release. The pass that admits it: the linux-x86_64-cuda CPU and CUDA tier-smoke cells recorded at 1.24.0 on 2026-12-09.",
           "last_validated_release": null
         }
-      ]
+      ],
+      "metal_training": {
+        "status": "mixed",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "olmo-2-0425-1b-instruct-f16",
