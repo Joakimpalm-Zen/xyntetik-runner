@@ -738,3 +738,32 @@ kernel void k_ink2_tr_mvT(device const float *W [[buffer(0)]], device const floa
     dx_out[(ulong)t * d.n_in + i] = acc;
     flag[(ulong)t * d.n_in + i] = (f || ink2_tr_nan(acc)) ? 1 : 0;
 }
+
+// ---- Inkling 2 Mini's LoRA adapter on the device (inkling2.c ink2_lora_apply's chains, per output): tmp[t][k] =
+// sum_i A[k][i] x[t][i] by fma ascending i from 0 (one thread per (k, t)); then y[t][j] = fma(scale, sum_k B[j][k]
+// tmp[t][k] by fma ascending k from 0, y[t][j]) (one thread per (j, t)). This library fuses only where fma() is
+// written (its first line), so each value is the host's chain operation for operation.
+struct ink2_lora_dims { uint r, n_in, n_out, T; float scale; };
+kernel void k_ink2_lora_a(device const float *A [[buffer(0)]], device const float *x [[buffer(1)]],
+                          device float *tmp [[buffer(2)]], constant ink2_lora_dims &d [[buffer(3)]],
+                          uint2 g [[thread_position_in_grid]]) {
+    const uint k = g.x, t = g.y;
+    if (k >= d.r || t >= d.T) return;
+    device const float *ak = A + (ulong)k * d.n_in;
+    device const float *xt = x + (ulong)t * d.n_in;
+    float acc = 0.0f;
+    for (uint i = 0; i < d.n_in; i++) acc = fma(ak[i], xt[i], acc);
+    tmp[(ulong)t * d.r + k] = acc;
+}
+kernel void k_ink2_lora_b(device const float *B [[buffer(0)]], device const float *tmp [[buffer(1)]],
+                          device float *y [[buffer(2)]], constant ink2_lora_dims &d [[buffer(3)]],
+                          uint2 g [[thread_position_in_grid]]) {
+    const uint j = g.x, t = g.y;
+    if (j >= d.n_out || t >= d.T) return;
+    device const float *bj = B + (ulong)j * d.r;
+    device const float *tt = tmp + (ulong)t * d.r;
+    float acc = 0.0f;
+    for (uint k = 0; k < d.r; k++) acc = fma(bj[k], tt[k], acc);
+    device float *yt = y + (ulong)t * d.n_out;
+    yt[j] = fma(d.scale, acc, yt[j]);
+}

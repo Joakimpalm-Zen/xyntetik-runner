@@ -6657,6 +6657,8 @@ struct gpu_ink2 {
     id<MTLBuffer> qwen_k, qwen_v, qwen_rows;
     id<MTLComputePipelineState> qwen_dn;
     id<MTLBuffer> qwen_state;
+    id<MTLComputePipelineState> lora_a, lora_b;   // Inkling's adapter deltas (gpu_ink2_lora), built on first use
+    id<MTLBuffer> lora_x, lora_y, lora_t;
 };
 
 
@@ -6820,6 +6822,8 @@ void gpu_ink2_free(gpu_ink2 *h) {
     [h->y release];
     [h->attn_logits release];
     [h->attn_values release];
+    [h->lora_a release]; [h->lora_b release];
+    [h->lora_x release]; [h->lora_y release]; [h->lora_t release];
     [h->attn_relative release];
     [h->attn_sink release];
     [h->attn_scores release];
@@ -6905,6 +6909,96 @@ static bool metal_product_timed(gpu_ink2 *h, id<MTLBuffer> weights, size_t off, 
             metal_product_dispatches++;
         }
         i += n;
+    }
+    pthread_mutex_unlock(&h->lock);
+    return ok;
+    }
+}
+
+// Inkling's adapter matrices on the device: one instance's A and B for one projection, each its own buffer, owned by
+// the pair (never a tensor of the handle, whose table every slot sharing it reads). Both made or neither: a failure
+// releases what was made. TEST-ONLY RUNNER_TEST_INK2_LORA_PAIR_FAIL=a or =b: that buffer cannot be made.
+struct gpu_ink2_lora_pair { id<MTLBuffer> a, b; size_t bytes; };
+static _Atomic long ink2_pairs_live;
+long gpu_ink2_lora_pairs_live(void) { return ink2_pairs_live; }
+gpu_ink2_lora_pair *gpu_ink2_lora_pair_new(gpu_ink2 *h, const float *a, size_t na, const float *b, size_t nb) {
+    @autoreleasepool {
+    if (!h || !a || !b || !na || !nb || na > SIZE_MAX - nb) return NULL;
+    const char *fail = getenv("RUNNER_TEST_INK2_LORA_PAIR_FAIL");
+    gpu_ink2_lora_pair *p = calloc(1, sizeof *p);
+    if (!p) return NULL;
+    p->a = fail && !strcmp(fail, "a") ? nil
+         : [h->dev newBufferWithBytes:a length:na options:MTLResourceStorageModeShared];
+    p->b = !p->a || (fail && !strcmp(fail, "b")) ? nil
+         : [h->dev newBufferWithBytes:b length:nb options:MTLResourceStorageModeShared];
+    if (!p->a || !p->b) {
+        [p->a release];
+        [p->b release];
+        free(p);
+        return NULL;
+    }
+    p->bytes = na + nb;
+    ink2_pairs_live++;
+    return p;
+    }
+}
+void gpu_ink2_lora_pair_free(gpu_ink2_lora_pair *p) {
+    @autoreleasepool {
+    if (!p) return;
+    [p->a release];
+    [p->b release];
+    free(p);
+    ink2_pairs_live--;
+    }
+}
+size_t gpu_ink2_lora_pair_bytes(const gpu_ink2_lora_pair *p) { return p ? p->bytes : 0; }
+
+static bool metal_ink2_attn_buffer(gpu_ink2 *h, id<MTLBuffer> *dst, size_t bytes);
+// Inkling's adapter delta on the device: y [T][n_out] += scale * B (A x) with the pair's A ([r][n_in]) and B
+// ([n_out][r]), in ink2_lora_apply's chains (k_ink2_lora_a, k_ink2_lora_b). The handle's staging and pipelines under
+// its lock; its tensor table is not touched. y is read and written whole; false (nothing written) on any failure.
+bool gpu_ink2_lora_ok(const gpu_ink2 *h) { return h != NULL; }
+bool gpu_ink2_lora(gpu_ink2 *h, const gpu_ink2_lora_pair *p, int r, float scale, int n_out, int n_in, int T,
+                   const float *x, float *y) {
+    @autoreleasepool {
+    if (!h || !p || !x || !y || r < 1 || n_in < 1 || n_out < 1 || T < 1) return false;
+    const size_t na = sizeof(float) * (size_t)r * (size_t)n_in, nb = sizeof(float) * (size_t)n_out * (size_t)r;
+    if (p->a.length < na || p->b.length < nb) return false;
+    pthread_mutex_lock(&h->lock);
+    if (!h->lora_a) h->lora_a = mk_pipeline(h->dev, h->lib, @"k_ink2_lora_a");
+    if (!h->lora_b) h->lora_b = mk_pipeline(h->dev, h->lib, @"k_ink2_lora_b");
+    const size_t nx = sizeof(float) * (size_t)T * n_in, ny = sizeof(float) * (size_t)T * n_out,
+                 nt = sizeof(float) * (size_t)T * r;
+    bool ok = h->lora_a && h->lora_b && metal_ink2_attn_buffer(h, &h->lora_x, nx) &&
+              metal_ink2_attn_buffer(h, &h->lora_y, ny) && metal_ink2_attn_buffer(h, &h->lora_t, nt);
+    if (ok) {
+        memcpy(h->lora_x.contents, x, nx);
+        memcpy(h->lora_y.contents, y, ny);
+        const struct { uint32_t r, n_in, n_out, T; float scale; } d =
+            { (uint32_t)r, (uint32_t)n_in, (uint32_t)n_out, (uint32_t)T, scale };
+        id<MTLCommandBuffer> cb = [h->q commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        ok = e != nil;
+        if (ok) {
+            [e setComputePipelineState:h->lora_a];
+            [e setBuffer:p->a offset:0 atIndex:0];
+            [e setBuffer:h->lora_x offset:0 atIndex:1];
+            [e setBuffer:h->lora_t offset:0 atIndex:2];
+            [e setBytes:&d length:sizeof d atIndex:3];
+            [e dispatchThreads:MTLSizeMake((NSUInteger)r, (NSUInteger)T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [e setComputePipelineState:h->lora_b];
+            [e setBuffer:p->b offset:0 atIndex:0];
+            [e setBuffer:h->lora_t offset:0 atIndex:1];
+            [e setBuffer:h->lora_y offset:0 atIndex:2];
+            [e setBytes:&d length:sizeof d atIndex:3];
+            [e dispatchThreads:MTLSizeMake((NSUInteger)n_out, (NSUInteger)T, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            ok = !metal_command_failed(cb);
+        }
+        if (ok) memcpy(y, h->lora_y.contents, ny);
     }
     pthread_mutex_unlock(&h->lock);
     return ok;

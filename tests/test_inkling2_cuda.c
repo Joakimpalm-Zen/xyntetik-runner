@@ -865,7 +865,7 @@ static int t_lin(const ink2_tensor *W, int64_t row0, int n_out, int n_in, int T,
     if (yc != y) free(yc);
     return ok ? 0 : -1;
 }
-static const ink2_dev_ops g_mops = { t_lin, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+static const ink2_dev_ops g_mops = { .lin = t_lin };
 static ink2_dev_hdr g_minst = { &g_mops };
 static ink2_tensor g_mt[9];
 static char g_mname[9][128];

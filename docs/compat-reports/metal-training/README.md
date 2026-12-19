@@ -30,8 +30,10 @@ python3 scripts/metal-train-smoke.py --row "$row" --model "$model" --corpus-toke
 For a split GGUF keep all parts together, repeat `--model` in part order
 for the chat check and give the other commands the first part. The
 identity check skips a CPU fallback. A skip supplies no device evidence.
-For expert models, inspect both the free routing numbers and the
-arithmetic comparison using the CPU's expert choices.
+For expert models with routing replay, inspect both the free routing
+numbers and the arithmetic comparison using the CPU's expert choices.
+Inkling 2 uses independent routing. Run its identity check with
+`GPU_ID_LIMIT=1e-5` and check for the device weight placement message.
 
 The training check uses the first eight text tokens from
 `tests/fixtures/gold-corpus-2k.txt` with `--corpus-tokens`. Omit that
@@ -47,7 +49,14 @@ expanded attention cache. Plain inference uses a different layout.
 - `weight_placement` describes the recorded weight products. The host
   handles the optimizer. A mixed run leaves some weights on CPU.
 - `adapter_backend` shows where the reloaded adapters ran. A model can
-  train with Metal and serve an adapter on CPU.
+  train with Metal and serve an adapter on CPU. For Inkling 2 the
+  scorer reports where it applies the low-rank updates separately.
+  The script requires the same positive `adapter_device_calls` count
+  for each adapter and zero `adapter_host_calls`.
+- For Inkling 2, the verifier checks the losses and adapter bytes
+  for equality. It rejects any failed product or a run in which the
+  CPU recomputes all device outputs. The `inkling2` fields report the
+  placement and the number of outputs recomputed by the CPU.
 - `adapter_score_delta` measures the largest absolute difference in
   token log probability between the two adapters after reload.
 - For a row that refuses LoRA training, replace `--corpus-tokens` with

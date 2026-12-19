@@ -18098,3 +18098,18 @@ int gpu_train_ink2_mvT(model_t *m, int slot, size_t row0, int n_out, int n_in, i
     return -1;
 }
 void gpu_train_ink2_demote(model_t *m, int slot) { (void)m; (void)slot; }
+
+// Inkling's adapter delta runs on the host here (Metal's gpu_ink2_lora runs it on the device)
+bool gpu_ink2_lora_ok(const gpu_ink2 *h) { (void)h; return false; }
+gpu_ink2_lora_pair *gpu_ink2_lora_pair_new(gpu_ink2 *h, const float *a, size_t na, const float *b, size_t nb) {
+    (void)h; (void)a; (void)na; (void)b; (void)nb;
+    return NULL;
+}
+void gpu_ink2_lora_pair_free(gpu_ink2_lora_pair *p) { (void)p; }
+size_t gpu_ink2_lora_pair_bytes(const gpu_ink2_lora_pair *p) { (void)p; return 0; }
+long gpu_ink2_lora_pairs_live(void) { return 0; }
+bool gpu_ink2_lora(gpu_ink2 *h, const gpu_ink2_lora_pair *p, int r, float scale, int n_out, int n_in, int T,
+                   const float *x, float *y) {
+    (void)h; (void)p; (void)r; (void)scale; (void)n_out; (void)n_in; (void)T; (void)x; (void)y;
+    return false;
+}

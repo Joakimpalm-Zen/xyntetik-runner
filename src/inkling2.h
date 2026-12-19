@@ -216,9 +216,15 @@ typedef int (*ink2_dev_step_fn)(void *dev, int p0, const float *emb_row, float *
 // [vocab_used] (last_only) or every row's [T][vocab_used], softcapped. 0 done (every application's slot then holds
 // p0 + T), 1 not taken (the forward runs as before), -1 a device failure.
 typedef int (*ink2_dev_prompt_fn)(void *dev, int p0, int T, const float *emb_rows, float *logits, int last_only);
+// A LoRA adapter's delta on a projection whose view (W) a device instance holds: y [T][n_out] += scale * B (A x),
+// x [T][n_in], A [r][n_in], B [n_out][r], in the host's chains (ink2_lora_apply: each A row's sum by fmaf over the
+// inputs, each output's sum by fmaf over the rank, then fmaf(scale, sum, y)). 0: done on the device; 1: declined
+// (the host adds it); below 0: a device failure (the output is then NaN, as a failed product's).
+typedef int (*ink2_dev_lora_fn)(void *dev, const ink2_tensor *W, const float *a, const float *b, int r, float scale,
+                                int n_out, int n_in, int T, const float *x, float *y);
 typedef struct ink2_dev_ops { ink2_dev_lin_fn lin; ink2_dev_experts_fn experts; ink2_dev_attn_fn attn;
                               ink2_dev_block_fn block; ink2_dev_msg_fn msg; ink2_dev_moe_fn moe;
-                              ink2_dev_step_fn step; ink2_dev_prompt_fn prompt; } ink2_dev_ops;
+                              ink2_dev_step_fn step; ink2_dev_prompt_fn prompt; ink2_dev_lora_fn lora; } ink2_dev_ops;
 typedef struct { const ink2_dev_ops *ops; } ink2_dev_hdr;   // the first member of every binder's instance
 // TEST-ONLY: how many times the host attention core ran in this process (G2b step 2a's check that it did not)
 long ink2_attn_host_core_calls(void);
@@ -419,6 +425,7 @@ typedef struct {
     void *ctx;
     int (*slot)(void *ctx, int block, int slot, const float **a, const float **b,
                 int *r, float *scale, int *n_in, int *n_out);
+    long *host_calls;   // optional count of applied deltas, including projections with no device view
 } ink2_lora;
 
 ink2_status ink2_forward_chunk(const ink2_shape *s, const ink2_weights *w, ink2_cache *c, int p0, int T,

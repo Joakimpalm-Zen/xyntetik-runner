@@ -1757,7 +1757,7 @@ names both configurations, the bar and the limits.
 slot and can keep expert stacks on the host (`--cpu-moe`) or select CPU with
 a reason. An eligible plain single-position decode step stays on the device
 between layers; adapters and diagnostic outputs use the non-resident path,
-and LoRA attention terms run on the host.
+and on CUDA the LoRA attention terms run on the host.
 
 The Q8_K_XL and Q4_K_XL files passed their CUDA smoke on 2026-11-25 on
 `linux-x86_64-cuda`, on an sm_120 GPU (a 24 GB MIG slice). The available
@@ -1768,7 +1768,12 @@ real-file marks describe the Linux device class only.
 On macOS 15 or later, `--gpu auto` runs the fast route's weight
 products on Metal, including routed expert projections and their
 scale factors. The attention core uses a Metal buffer for each application’s
-`f32` or `q8` ring. Convolution, routing, and LoRA terms use the host.
+`f32` or `q8` ring. Convolution and routing use the host. Metal applies LoRA updates
+to the query, key, value and output projections using the same operation
+order as the CPU. A projection held on CPU or lacking device memory for
+its adapter stays on CPU. The score route's `backend_detail` counts both
+paths (`lora=dev:N,host:M`) and reports the adapter buffer bytes for that
+instance. The fit estimate excludes those adapter buffers.
 Fit uses the Metal recommended working set and available unified memory.
 It reports when expert weights stay on the host. If the device budget
 requires CPU fallback, the host fit determines the overall verdict.

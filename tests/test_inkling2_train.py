@@ -61,7 +61,9 @@ def test_info_adapter_admits_inkling2(runner_bin, tiny_ink2, tmp_path):
     assert info["architecture"] == "inkling2_loop"
     assert info["adapter_serving"]["supported"] is True
     assert info["adapter_serving"]["reason"] is None
-    assert info["adapter_serving"]["device_kernels"] is None
+    # Metal's fast route adds the adapter's deltas on the device (tests/test_inkling2_lora_metal.py); elsewhere they
+    # are host code
+    assert info["adapter_serving"]["device_kernels"] == ("metal" if _backend(runner_bin) == "metal" else None)
     assert info["training"]["supported"] is True
     assert info["training"]["reason"] is None
     assert info["training"]["host"] == "cpu"
@@ -416,8 +418,8 @@ def test_metal_train_gpu_guard_recomputes_on_the_host(runner_bin, metal, tiny_in
 
 def test_metal_train_gpu_resumes_and_serves(runner_bin, metal, tiny_ink2, tmp_path):
     """A --train-gpu run checkpointed at step 2 and resumed on the device writes the uninterrupted CPU adapter; the
-    adapter serves (scale 0 is the bare base, the adapter moves the scores), and --info adapter promises no device
-    adapter kernels for this architecture."""
+    adapter serves (scale 0 is the bare base, the adapter moves the scores), and --info adapter names Metal's delta
+    kernels (serving's, tests/test_inkling2_lora_metal.py)."""
     model, corpus = _setup(tiny_ink2, tmp_path)
     _run(runner_bin, _train_args(model, corpus, tmp_path / "cpu.gguf", "-t", "2"), tmp_path)
     _run(runner_bin, _train_args(model, corpus, tmp_path / "r.gguf", "-t", "2", "--train-gpu", "--save-every", "2",
@@ -433,7 +435,7 @@ def test_metal_train_gpu_resumes_and_serves(runner_bin, metal, tiny_ink2, tmp_pa
     assert score("--lora", tmp_path / "resumed.gguf", "--lora-scale", "0") == base
     assert score("--lora", tmp_path / "resumed.gguf") != base
     info = json.loads(_run(runner_bin, ["-m", model, "--info", "adapter"], tmp_path).stdout)
-    assert info["adapter_serving"]["device_kernels"] is None, info
+    assert info["adapter_serving"]["device_kernels"] == "metal", info
 
 
 def test_metal_train_gpu_without_a_device_is_an_error(runner_bin, metal, tiny_ink2, tmp_path):

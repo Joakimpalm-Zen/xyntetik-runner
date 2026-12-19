@@ -7,6 +7,8 @@
   record reports the split between Metal and CPU. AdamW stays on CPU.
   Inkling 2 Mini can train dense float32 products on Metal while the
   CPU handles experts and recomputes outputs at risk of rounding differently.
+  Inkling 2 Mini also applies adapter updates on Metal during inference.
+  Each serving slot owns its adapter buffers.
   Dense K2-Horizon models with grouped RMSNorm now run on Metal and
   support LoRA training on CPU and Metal.
   Metal training now uses the CPU summation order for Q5_K and IQ3_S

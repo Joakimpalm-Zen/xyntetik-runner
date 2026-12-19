@@ -163,6 +163,8 @@ size_t model_inkling2_host_ranges(const model_t *m, model_mem_range *out, size_t
 // "2 slots' K/V rings". One slot once printed "1 slot' K/V rings".
 static inline const char *inkling2_slots_possessive(int slots) { return slots == 1 ? "slot's" : "slots'"; }
 
+// --info adapter: whether a load of this file adds an adapter's deltas on the device (Metal's fast route)
+bool model_inkling2_lora_device(const model_t *m);
 // --train-gpu on Metal (the reference route): place the float32 matrices on the training context's device in the
 // file's order within its budget, the experts counted on the CPU; false with a sentence on an unusable setup
 bool model_inkling2_train_gpu(model_t *m);

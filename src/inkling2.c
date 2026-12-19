@@ -1120,8 +1120,9 @@ static int ink2_alloc_fail(const char *tag) {
     const char *e = getenv("RUNNER_TEST_INK2_ALLOC_FAIL");
     return e && *e && (!strcmp(e, "all") || !strcmp(e, tag));
 }
-static ink2_status ink2_lora_apply(const ink2_lora *lora, int block, int slot, int n_out, int n_in, int T,
-                                   const float *x, float *y) {
+// W: the projection's view; when a device instance holds it and offers the delta (ops->lora), the delta runs there
+static ink2_status ink2_lora_apply(const ink2_lora *lora, const ink2_tensor *W, int block, int slot, int n_out,
+                                   int n_in, int T, const float *x, float *y) {
     if (!lora || !lora->slot) return INK2_OK;
     const float *a = NULL, *b = NULL;
     int r = 0, ln_in = 0, ln_out = 0;
@@ -1132,6 +1133,15 @@ static ink2_status ink2_lora_apply(const ink2_lora *lora, int block, int slot, i
         fprintf(stderr, "error: inkling2_loop ink2_lora_apply: invalid adapter shape (rank %d, [%d,%d] vs [%d,%d])\n",
                 r, ln_in, ln_out, n_in, n_out);
         return INK2_BAD_INPUT;
+    }
+    const ink2_dev_ops *lo = W ? ink2_ops_of(W->dev) : NULL;
+    if (lo && lo->lora) {
+        const int rc = lo->lora(W->dev, W, a, b, r, scale, n_out, n_in, T, x, y);
+        if (rc == 0) return INK2_OK;
+        if (rc < 0) {
+            for (size_t i = 0; i < (size_t)T * n_out; i++) y[i] = NAN;
+            return INK2_OK;
+        }
     }
     float tmp_stack[256];
     float *tmp = ink2_alloc_fail("lora_apply") ? NULL : (r <= 256 ? tmp_stack : malloc(sizeof(float) * (size_t)r));
@@ -1156,13 +1166,15 @@ static ink2_status ink2_lora_apply(const ink2_lora *lora, int block, int slot, i
         }
     }
     if (tmp != tmp_stack) free(tmp);
+    // A projection held on the host never enters the device callback.
+    if (lora->host_calls) (*lora->host_calls)++;
     return INK2_OK;
 }
 // q_proj (Inkling2LoopQueryProjection): linear, then per head the scale, the L2 clip at qk_clip, (full) tau(pos)
 static ink2_status ink2_attn_q_lora(const ink2_shape *s, const ink2_attn_layer *L, const ink2_lora *lora, int block, int T,
                                     const int *pos, const float *x, float *q) {
     ink2_lin_rows(L->tt[WQ], L->Q, s->hidden, T, x, q);
-    ink2_status st = ink2_lora_apply(lora, block, 0, L->Q, s->hidden, T, x, q);
+    ink2_status st = ink2_lora_apply(lora, L->tt[WQ], block, 0, L->Q, s->hidden, T, x, q);
     if (st != INK2_OK) return st;
     for (int t = 0; t < T; t++) ink2_scaled_clip(s, L->g, q + (size_t)t * L->Q, L->wt[WQS], L->nh, L->hd, s->qk_clip, pos[t]);
     return INK2_OK;
@@ -1230,7 +1242,7 @@ static void ink2_kv_norm(const ink2_shape *s, const ink2_attn_layer *L, int kv, 
 static ink2_status ink2_attn_kv_lora(const ink2_shape *s, const ink2_attn_layer *L, const ink2_lora *lora, int block, int kv,
                                      int T, const float *x, float *lin, float *dyn, float *out, int p0, float *hist) {
     ink2_lin_rows(L->tt[kv ? WV : WK], L->C, s->hidden, T, x, lin);
-    ink2_status st = ink2_lora_apply(lora, block, kv ? 2 : 1, L->C, s->hidden, T, x, lin);
+    ink2_status st = ink2_lora_apply(lora, L->tt[kv ? WV : WK], block, kv ? 2 : 1, L->C, s->hidden, T, x, lin);
     if (st != INK2_OK) return st;
     ink2_kv_conv(s, L, kv, T, lin, x, dyn, out, p0, hist);
     ink2_kv_norm(s, L, kv, T, out);
@@ -1570,7 +1582,7 @@ static ink2_status ink2_attn_out_finish(const ink2_shape *s, const ink2_attn_lay
                                         int T, float *att, const float *ga, float *out) {
     for (size_t i = 0; i < (size_t)T * L->Q; i++) att[i] = att[i] * ink2_sigmoid(ga[i]);
     ink2_lin_rows(L->tt[WO], s->hidden, L->Q, T, att, out);
-    return ink2_lora_apply(lora, block, 3, s->hidden, L->Q, T, att, out);
+    return ink2_lora_apply(lora, L->tt[WO], block, 3, s->hidden, L->Q, T, att, out);
 }
 static ink2_status ink2_attn_out_lora(const ink2_shape *s, const ink2_attn_layer *L, const ink2_lora *lora, int block, int T,
                                       const float *x, float *att, float *ga, float *out) {

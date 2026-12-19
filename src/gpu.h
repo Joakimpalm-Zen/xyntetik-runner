@@ -856,6 +856,18 @@ size_t     gpu_ink2_lin_out_bytes(gpu_ink2 *h);
 // one batch-1 matvec launch per column (each column's sums in that kernel's fixed order whatever T is), the rows back.
 // x is T rows n_in apart, y T rows n_out apart (contiguous; the caller gathers). type: the tensor's ggml type,
 // row_bytes its row stride. scale other than 1 only for NVFP4 (the kernel's own factor). False: a device failure.
+// Inkling's adapter delta on the device (Metal; elsewhere NULL and false). A pair is one instance's A and B for one
+// projection, owned by the pair (both made or neither, freed together), never a tensor of the shared handle;
+// gpu_ink2_lora: y [T][n_out] += scale * B (A x) in the host's chains. gpu_ink2_lora_pairs_live: the pairs alive in
+// the process (TEST-ONLY, the cleanup check).
+typedef struct gpu_ink2_lora_pair gpu_ink2_lora_pair;
+bool       gpu_ink2_lora_ok(const gpu_ink2 *h);
+gpu_ink2_lora_pair *gpu_ink2_lora_pair_new(gpu_ink2 *h, const float *a, size_t na, const float *b, size_t nb);
+void       gpu_ink2_lora_pair_free(gpu_ink2_lora_pair *p);
+size_t     gpu_ink2_lora_pair_bytes(const gpu_ink2_lora_pair *p);
+long       gpu_ink2_lora_pairs_live(void);
+bool       gpu_ink2_lora(gpu_ink2 *h, const gpu_ink2_lora_pair *p, int r, float scale, int n_out, int n_in, int T,
+                         const float *x, float *y);
 bool       gpu_ink2_lin(gpu_ink2 *h, int i, int type, size_t row_bytes, int64_t row0, int n_out, int n_in, int T,
                         const float *x, float *y, float scale);
 // G2b step 1: one application's expert body on the device, the router's choice given (chosen [T][E] 0/1, wt [T][E]):

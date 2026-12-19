@@ -5539,7 +5539,8 @@ static int run_adapt_info(const cli_opts *o, cli_run *rt) {
     else { sb_lit(&r, "\""); sb_esc(&r, why_s, strlen(why_s)); sb_lit(&r, "\""); }
     // the device applies the adapter on its own blocks where the
     // backend has the kernels; otherwise serving means --gpu off
-    bool can_device = can_s && gpu_there && !rt->m.ink2 &&
+    // inkling2_loop: Metal's fast route adds the deltas on the device (dev_lora); elsewhere they are host code
+    bool can_device = can_s && gpu_there && (!rt->m.ink2 || model_inkling2_lora_device(&rt->m)) &&
                       (!rt->m.qwen35 || gpu_qwen35_ok());
 #ifdef RUNNER_GPU_METAL
     // Metal can serve the direct query projection, but not the split q-lora pair.

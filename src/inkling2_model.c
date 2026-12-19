@@ -138,6 +138,18 @@ typedef struct {
     long n_step_try;      // steps attempted so far (for step_fail_at)
     long n_fwd_try;       // forwards attempted so far (TEST-ONLY RUNNER_INKLING2_TEST_FWD_FAIL)
     long step_fail_at;    // TEST-ONLY (RUNNER_INKLING2_CUDA_TEST_STEP_FAIL=k): the k-th step attempt fails; -1 none
+    // a LoRA adapter's deltas on the device (dev_lora): on unless the handle has no delta kernels or the TEST-ONLY
+    // host-delta control (RUNNER_TEST_INK2_HOST_DELTA=1) holds them on the host. This instance's own device copies,
+    // one pair per adapted projection (keyed by its view), all of one adapter identity (lora_pairs_id, the model's
+    // lora_id when they were made: a new one, or the adapter's release, drops them all), never the shared handle's
+    // table; a pair that could not be made leaves that projection to the host for the identity. The deltas the
+    // device added and the ones the host did, and the pairs' bytes, for the route record
+    bool lora_on;
+    struct ink2_lora_pair_ent { const ink2_tensor *W; int rk, n_in, n_out; gpu_ink2_lora_pair *p; } *lora_pairs;
+    int n_lora_pairs;
+    uint64_t lora_pairs_id;
+    size_t lora_pair_bytes;
+    long n_lora_dev, n_lora_host, n_lora_pair_fail;
     // --train-gpu (Metal, the reference route; model_inkling2_train_gpu): the model whose training context runs the
     // products, the instance's own ops while it trains (lin only: the matrices the device holds are marked with this
     // instance), the backward's products (model_inkling2_train_dev), the placed matrices by address (the backward's
@@ -519,6 +531,49 @@ static int dev_attn(void *dev, int app, const ink2_attn_dims *d, int T, const in
         r->gpu_err = true;
         return -1;
     }
+    return 0;
+}
+// this instance's adapter copies, all of them (a new adapter identity, the adapter's release, the instance's free)
+static void lora_pairs_drop(ink2_rt *r) {
+    for (int i = 0; i < r->n_lora_pairs; i++) gpu_ink2_lora_pair_free(r->lora_pairs[i].p);
+    free(r->lora_pairs);
+    r->lora_pairs = NULL;
+    r->n_lora_pairs = 0;
+    r->lora_pair_bytes = 0;
+}
+// An adapter's delta on a projection this instance holds: the pair for it (made on its first use under this adapter
+// identity), then gpu_ink2_lora in the host's chains. Declined (the host adds it) when the deltas are held on the
+// host, the view is not this instance's, or its pair could not be made; a device failure makes the output NaN and
+// the instance refuse further forwards, as a product's.
+static int dev_lora(void *dev, const ink2_tensor *W, const float *a, const float *b, int rk, float scale, int n_out,
+                    int n_in, int T, const float *x, float *y) {
+    ink2_rt *r = dev;
+    if (!r->lora_on || !W || W->dev != r || !r->gpu) return 1;
+    if (r->gpu_err) return -1;
+    struct ink2_lora_pair_ent *ent = NULL;
+    for (int i = 0; i < r->n_lora_pairs; i++)
+        if (r->lora_pairs[i].W == W) { ent = &r->lora_pairs[i]; break; }
+    if (ent && (ent->rk != rk || ent->n_in != n_in || ent->n_out != n_out)) {   // never under one identity; refuse
+        return 1;
+    }
+    if (!ent) {
+        struct ink2_lora_pair_ent *grown = realloc(r->lora_pairs, sizeof *grown * (size_t)(r->n_lora_pairs + 1));
+        if (!grown) return 1;
+        r->lora_pairs = grown;
+        ent = &r->lora_pairs[r->n_lora_pairs++];
+        *ent = (struct ink2_lora_pair_ent){ W, rk, n_in, n_out,
+                                            gpu_ink2_lora_pair_new(r->gpu, a, sizeof(float) * (size_t)rk * n_in,
+                                                                   b, sizeof(float) * (size_t)n_out * rk) };
+        if (ent->p) r->lora_pair_bytes += gpu_ink2_lora_pair_bytes(ent->p);
+        else r->n_lora_pair_fail++;
+    }
+    if (!ent->p) return 1;   // its pair could not be made: the host, for this identity
+    if (!gpu_ink2_lora(r->gpu, ent->p, rk, scale, n_out, n_in, T, x, y)) {
+        if (!r->gpu_err) fprintf(stderr, "error: inkling2_loop: an adapter delta failed on the device\n");
+        r->gpu_err = true;
+        return -1;
+    }
+    r->n_lora_dev++;
     return 0;
 }
 // G2b step 2b: one application's whole attention block on the device (gpu_ink2_attn_block). A sequence that begins
@@ -1381,8 +1436,10 @@ static int cuda_bind(ink2_rt *r, model_t *m, const model_params *p) {
     // the instance's own device functions, read-only, in place before any of its views is marked: a forward reads
     // them through its own views and cache only, so no other instance's bind writes what it reads
     static const ink2_dev_ops ops = { dev_lin_scaled, dev_experts, dev_attn, dev_block, dev_msg, dev_moe, dev_step,
-                                      dev_prompt };
+                                      dev_prompt, dev_lora };
     r->hdr.ops = &ops;
+    const char *hd = getenv("RUNNER_TEST_INK2_HOST_DELTA");
+    r->lora_on = gpu_ink2_lora_ok(r->gpu) && !(hd && !strcmp(hd, "1"));
     if (!dev_mark(r)) {
         pthread_mutex_unlock(&g_share_mu);
         fprintf(stderr, "error: inkling2_loop: this instance's views could not be marked for the device; the load is "
@@ -1906,8 +1963,15 @@ float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos,
     // Two server slots run safely without a global thread-count lock: tpool_run serializes on shared_pool, and
     // distinct pools run concurrently on their own threads with identical bit outputs.
     tpool *prev_tp = ink2_set_tpool(m->tp);
-    ink2_lora lcb = { m, ink2_lora_slot_cb };
+    ink2_lora lcb = { m, ink2_lora_slot_cb, &r->n_lora_host };
     const ink2_lora *lora = m->lora ? &lcb : NULL;
+    // Drop the previous adapter even when the new one has scale zero
+    // or all its projections run on the host and never enter dev_lora.
+    if (r->lora_pairs_id != m->lora_id || (!m->lora && r->n_lora_pairs)) {
+        lora_pairs_drop(r);
+        r->lora_pairs_id = m->lora_id;
+        r->n_lora_dev = r->n_lora_host = r->n_lora_pair_fail = 0;
+    }
     // RUNNER_INKLING2_ROWS=FILE (TEST-ONLY, the wired path's bit-for-bit check): every forward's rows, appended
     // in call order, raw float32 [T][n_vocab], as the read harness writes them
     pthread_once(&rows_dump_once, rows_dump_read);
@@ -2403,6 +2467,10 @@ void model_inkling2_free(model_t *m) {
     r->kv = NULL;
     share_release(r);   // the file's shared device copy: freed with its last instance
     free(r->dev_of);
+    lora_pairs_drop(r);    // this instance's adapter copies (its own buffers, not the shared handle's)
+    if (getenv("RUNNER_TEST_INK2_LORA_LIVE"))   // TEST-ONLY: the cleanup check
+        fprintf(stderr, "inkling2_loop: adapter device pairs alive after this instance's free: %ld\n",
+                gpu_ink2_lora_pairs_live());
     free(r->tplace);       // --train-gpu's placements (the device copies are the training context's)
     free(r->talias);
     free(r->tseen);
@@ -2867,6 +2935,13 @@ bool model_inkling2_last_ok(const model_t *m) {
     const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
     return r && r->last_ok;
 }
+// --info adapter: whether a load of this file adds an adapter's deltas on the device (the fast route on Metal, its
+// device route requested); the answer --info gives before any load, as gpu_qwen35_ok's
+bool model_inkling2_lora_device(const model_t *m) {
+    const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
+    const char *hd = getenv("RUNNER_TEST_INK2_HOST_DELTA");
+    return INK2_METAL && r && r->route == 'F' && ink2_device_requested() && !(hd && !strcmp(hd, "1"));
+}
 // the device failed under this instance (gpu_err): it refuses every forward from then on
 bool model_inkling2_device_failed(const model_t *m) {
     const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
@@ -2875,18 +2950,22 @@ bool model_inkling2_device_failed(const model_t *m) {
 const char *model_inkling2_route_detail(const model_t *m) {
     const ink2_rt *r = m ? (const ink2_rt *)m->ink2 : NULL;
     if (!r || !r->gpu) return "";
-    static _Thread_local char buf[128];
+    static _Thread_local char buf[192];
     // R4.48.52: placed=P when the whole placement left product weights on the host (the load line's count), and exp
     // by the layers whose expert body the device runs: on (every layer), part (some), off (none)
     const char p = r->placed ? r->placed : 'W';
     const int hl = r->share ? r->share->host_exp_layers : 0;
-    snprintf(buf, sizeof buf, "placed=%c attn=%s exp=%s msg=%s router=%s step=%s",
-             p == 'W' && r->share && r->share->host_n > 0 ? 'P' : p,
-             r->block_on ? "block" : r->attn_on ? "core" : "host",
-             !r->exp_on || hl >= r->s.n_block ? "off" : hl > 0 ? "part" : "on",
-             r->msg_on ? "on" : "off",
-             r->route_on ? "on" : "off",
-             r->step_on ? "on" : "off");
+    int k = snprintf(buf, sizeof buf, "placed=%c attn=%s exp=%s msg=%s router=%s step=%s",
+                     p == 'W' && r->share && r->share->host_n > 0 ? 'P' : p,
+                     r->block_on ? "block" : r->attn_on ? "core" : "host",
+                     !r->exp_on || hl >= r->s.n_block ? "off" : hl > 0 ? "part" : "on",
+                     r->msg_on ? "on" : "off",
+                     r->route_on ? "on" : "off",
+                     r->step_on ? "on" : "off");
+    // a loaded adapter: its deltas the device added and the ones the host did, so far
+    if (m->lora && k > 0 && (size_t)k < sizeof buf)
+        snprintf(buf + k, sizeof buf - (size_t)k, " lora=dev:%ld,host:%ld,pairs:%d,bytes:%zu,fail:%ld", r->n_lora_dev,
+                 r->n_lora_host, r->n_lora_pairs, r->lora_pair_bytes, r->n_lora_pair_fail);
     return buf;
 }
 // R4.48.54: TEST-ONLY, the 'dev buffers' term the placement counted, and the same term over the handle's buffers now

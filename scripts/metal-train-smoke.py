@@ -85,7 +85,7 @@ def score(runner, model, ids, tokens, adapter, *, zero=False):
     if backend != "metal":
         require(backend == "cpu" and "adapter is not on the metal backend" in err,
                 "unexpected fallback during scoring")
-    return backend, lp
+    return backend, lp, doc["score_route"].get("backend_detail") or ""
 
 
 def gap(a, b):
@@ -137,11 +137,22 @@ def verify(args, base_sha, tmp, architecture):
         details["inkling2"] = ink
     require(cr["build"] == mr["build"] and cr["kv_cache"] == mr["kv_cache"],
             "build or KV cache changed between runs")
-    cb, c = score(runner, model, ids, tokens, ca)
-    mb, m = score(runner, model, ids, tokens, ma)
+    cb, c, cpu_route = score(runner, model, ids, tokens, ca)
+    mb, m, metal_route = score(runner, model, ids, tokens, ma)
+    if architecture == "inkling2_loop":
+        # A Metal backbone alone cannot identify where the low-rank updates ran.
+        # Inspect both live reloads. Scale zero deliberately skips these products.
+        calls = []
+        for backend, route in ((cb, cpu_route), (mb, metal_route)):
+            match = re.search(r"\blora=dev:(\d+),host:(\d+)\b", route)
+            require(backend == "metal" and match and int(match[1]) > 0 and int(match[2]) == 0,
+                    "Inkling 2 adapter deltas did not all run on Metal")
+            calls.append(int(match[1]))
+        require(calls[0] == calls[1], "Inkling 2 adapter reload counts differ")
+        details.update(adapter_device_calls=calls[0], adapter_host_calls=0)
     # Keep the adapter's load path, device and cache geometry in the control.
     # Plain deepseek2 inference uses absorbed MLA and changes scores even at zero delta.
-    bb, base = score(runner, model, ids, tokens, ma, zero=True)
+    bb, base, _ = score(runner, model, ids, tokens, ma, zero=True)
     require(mb == cb == bb and gap(c, base) > 0 and gap(m, base) > 0,
             "adapter reload changed backend or had no effect")
     delta = max(abs(a - b) / max(abs(a), 1e-6) for a, b in zip(cpu, metal))

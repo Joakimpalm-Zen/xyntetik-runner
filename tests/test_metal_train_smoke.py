@@ -146,3 +146,9 @@ def test_inkling_host_recovery_is_not_device_evidence(runner_bin, tmp_path):
     assert ink["expert_stacks_on_cpu"] == report["tensors_on_cpu"] > 0
     assert report["loss_metal"] == report["loss_cpu"]
     assert report["adapter_sha256"] == report["cpu_adapter_sha256"]
+    # The base model can be on Metal while the CPU applies the adapter.
+    # Require evidence for each reload, independently of training placement.
+    host = subprocess.run(cmd, env=dict(os.environ, RUNNER_TEST_INK2_HOST_DELTA="1"),
+                          capture_output=True, timeout=180, cwd=tmp_path)
+    assert host.returncode and b"adapter deltas" in host.stderr and not host.stdout
+    assert report["adapter_device_calls"] > 0 and report["adapter_host_calls"] == 0

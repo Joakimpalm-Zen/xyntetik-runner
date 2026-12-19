@@ -304,6 +304,13 @@ def test_metal_training_links_have_the_evidence_they_claim():
         assert all(0 <= x < float("inf") for x in cpu + gpu)
         delta = max(abs(a - b) / max(abs(a), 1e-6) for a, b in zip(cpu, gpu))
         assert delta == report["max_relative_loss_delta"] <= 1e-4
+        if row.get("architecture") == "inkling2_loop":
+            ink = report["inkling2"]
+            assert ink["failed_calls"] == 0
+            assert 0 <= ink["guard_host_outputs"] < ink["device_outputs"]
+            assert cpu == gpu and report["cpu_adapter_sha256"] == report["adapter_sha256"]
+            assert report["adapter_backend"] == "metal"
+            assert report["adapter_device_calls"] > 0 and report["adapter_host_calls"] == 0
 
 
 def head_row(**over):

@@ -1308,7 +1308,7 @@ static bool ink2_lora_backward(model_t *m, const int32_t *toks, int T, const flo
             const float *erow = emb->data + (size_t)ids[t] * H;
             f_rms_norm(erow, H, s->eps, emb_nw->data, ckpt[0] + (size_t)t * H);
         }
-        ink2_lora lcb = { m, ink2_lora_cb };
+        ink2_lora lcb = { m, ink2_lora_cb, NULL };
         ink2_status fst = ink2_forward_chunk_lora(s, w, &lcb, &fw_c, 0, T, ids, NULL, 0, app_out_buf, sel_buf);
         if (fst != INK2_OK) {
             fprintf(stderr, "error: inkling2_loop backward: forward pass failed (status %d)\n", (int)fst);
