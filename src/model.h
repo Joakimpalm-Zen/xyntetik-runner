@@ -544,6 +544,9 @@ typedef struct {
     bool   kv_fp4;           // KV rows stored as fp4 blocks (16 values in 9 bytes)
     bool   kv_split;         // K rows q8_0, V rows fp4 (--kv k8v4): the caches differ
     bool   kv_f32;           // --kv f32 / --train-kv-f32: K and V rows f32, CPU only (kind 3)
+    // deepseek2: why this load takes the naive MLA form (training, an adapter at load, per-request adapters),
+    // or NULL for the absorbed default (model_load from model_params; bind_meta_deepseek2 reads it)
+    const char *mla_naive_why;
     model_kv_tap *kv_tap;    // R6.161.1 test seam (model_params.kv_tap): the pre-quantisation K/V
     float *x, *xb, *xb2, *q, *hb, *hb2;   // [n_batch][dim] activations
     float *k_tmp, *v_tmp;                 // [n_batch][kv_dim]
@@ -1391,6 +1394,9 @@ typedef struct {
     // copies and lazy reloads. Path is borrowed for the params' lifetime;
     // scale is explicit (0 is a valid no-op), ignored when path is NULL.
     const char *lora_path;
+    // per-request adapters will be served (--adapter NAME=PATH with --serve): an adapter can arrive after the
+    // load, so a model whose cheapest form cannot carry one (deepseek2's absorbed MLA) loads the form that can
+    bool  lora_requests;
     const char *lora_sig;   // R1.2.3: explicit OMS bundle for lora_path (NULL: PATH.sig)
     float lora_scale;
     model_kv_tap *kv_tap;   // R6.161.1 test seam: see model_kv_tap; NULL in every real load
@@ -1608,8 +1614,9 @@ void   model_lora_grad_zero(model_t *m);
 // and output projections, named as llama.cpp's converter writes PEFT's
 // in_proj_qkv / in_proj_z / in_proj_b / in_proj_a / out_proj, and resolve
 // only on those layers (lora_slot_base).
+// LW_KVA and LW_KVB: deepseek2's multi-head latent attention, attn_kv_a_mqa and attn_kv_b (no other arch)
 enum { LW_Q, LW_K, LW_V, LW_O, LW_GATE, LW_UP, LW_DOWN,
-       LW_QKV, LW_ZGATE, LW_BETA, LW_ALPHA, LW_SSMO, LW_SLOTS };
+       LW_QKV, LW_ZGATE, LW_BETA, LW_ALPHA, LW_SSMO, LW_KVA, LW_KVB, LW_SLOTS };
 // Whether an adapter declaring adapter_arch may apply to a model of
 // model_arch: the same architecture, or a qwen35 adapter on clef, whose
 // backbone is qwen35 under its own key prefix (an adapter trained on the

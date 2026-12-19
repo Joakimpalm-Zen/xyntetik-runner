@@ -5527,13 +5527,20 @@ static int run_adapt_info(const cli_opts *o, cli_run *rt) {
     else { sb_lit(&r, "\""); sb_esc(&r, why_s, strlen(why_s)); sb_lit(&r, "\""); }
     // the device applies the adapter on its own blocks where the
     // backend has the kernels; otherwise serving means --gpu off
-    sb_fmt(&r, ",\"device_kernels\":%s},\"training\":{\"supported\":%s,\"reason\":",
-           !can_s || !gpu_there || rt->m.ink2 || (rt->m.qwen35 && !gpu_qwen35_ok()) ? "null"
-#ifdef __APPLE__
-           : "\"metal\"",
+    bool can_device = can_s && gpu_there && !rt->m.ink2 &&
+                      (!rt->m.qwen35 || gpu_qwen35_ok());
+#ifdef RUNNER_GPU_METAL
+    // Metal can serve the direct query projection, but not the split q-lora pair.
+    if (rt->m.deepseek2 && rt->m.mla_q_lora) can_device = false;
+    const char *device = "metal";
 #else
-           : "\"cuda\"",
+    if (rt->m.deepseek2) can_device = false;
+    const char *device = "cuda";
 #endif
+    sb_lit(&r, ",\"device_kernels\":");
+    if (can_device) sb_fmt(&r, "\"%s\"", device);
+    else sb_lit(&r, "null");
+    sb_fmt(&r, "},\"training\":{\"supported\":%s,\"reason\":",
            can_t ? "true" : "false");
     if (can_t) sb_lit(&r, "null");
     else { sb_lit(&r, "\""); sb_esc(&r, why_t, strlen(why_t)); sb_lit(&r, "\""); }
@@ -5571,6 +5578,10 @@ static bool cli_load_model(cli_opts *o, cli_run *rt, const char *load_path, bool
     if (o->adapt_info) o->mp.gpu_mode = GPU_OFF;
     if (o->serve) o->mp.n_seq = o->parallel;
     o->mp.lora_path = o->lora_path;
+    // adapters that arrive after the load (--adapter with --serve), and --info adapter, which answers for the
+    // load an adapter would get: a model whose cheapest form cannot carry one (deepseek2's absorbed MLA) loads
+    // the form that can
+    o->mp.lora_requests = o->n_adapters > 0 || o->adapt_info;
     o->mp.lora_sig = o->lora_sig;
     o->mp.lora_scale = o->lora_scale;
     if (!registry) {

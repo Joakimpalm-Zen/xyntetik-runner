@@ -181,6 +181,39 @@ def test_mla_matches_the_publishers_math(fixture, naive):
     assert worst < 5e-4, "max |runner - reference| logprob %.3g over %d positions" % (worst, len(ref))
 
 
+@pytest.mark.parametrize("projection", ["attn_q", "attn_kv_a_mqa", "attn_kv_b", "attn_output"])
+def test_mla_adapter_matches_merged_reference(fixture, tmp_path, projection):
+    """The Python forward sees a single W + (alpha/rank) B A matrix.
+    Runner sees separate factors. Check each projection in isolation so
+    a working output adapter cannot mask a missing latent projection.
+    """
+    base, scores = fixture
+    exe = ROOT / ("runner.exe" if sys.platform == "win32" else "runner")
+    prefix = tmp_path / "mla"
+    subprocess.run([sys.executable, ROOT / "scripts" / "make-test-lora.py", base, prefix],
+                   check=True, env=dict(os.environ, LORA_ONLY=projection))
+    kv, weights = load(prefix.with_suffix(".merged.gguf"))
+    tokens = scores[True]["tokens"]
+    expected = reference_logprobs(kv, weights, tokens)
+    baseline = scores[True]["logprobs"]
+    assert max(abs(x - y) for x, y in zip(expected, baseline)) > 5e-4
+    caps = json.loads(subprocess.check_output([exe, "--caps"]))
+    metal = (caps.get("gpu") or {}).get("backend") == "metal"
+    for gpu in (["off", "99"] if metal else ["off"]):
+        for suffix, target in [("adapter", expected), ("zero", baseline)]:
+            adapter = prefix.with_suffix(f".{suffix}.gguf")
+            p = subprocess.run([exe, "-m", base, "--gpu", gpu, "-c", "256", "-t", "2",
+                                "--lora", adapter, "--score", "5", "-p", TEXT],
+                               env=dict(os.environ, RUNNER_MLA_NAIVE="0"), capture_output=True)
+            err = p.stderr.decode(errors="replace")
+            assert p.returncode == 0, err[-900:]
+            score = json.loads(p.stdout)
+            assert score["tokens"] == tokens and len(score["logprobs"]) == len(target)
+            assert max(abs(x - y) for x, y in zip(score["logprobs"], target)) < 5e-4
+            if gpu != "off":
+                assert score["score_route"]["backend"] == "metal" and "adapter on device" in err, err[-900:]
+
+
 def test_absorbed_equals_naive(fixture):
     # the same function re-associated: q.k = q_pe.k_pe + (k_b^T q_nope).latent, and
     # v_b applied after the weighted sum of latents rather than before
@@ -318,8 +351,9 @@ def test_the_family_template_and_refusals(fixture):
                           stderr=subprocess.PIPE)
     rec = json.loads(info.stdout)
     assert rec["architecture"] == "deepseek2"
-    assert rec["adapter_serving"]["supported"] is False and "latent" in rec["adapter_serving"]["reason"]
-    assert rec["training"]["supported"] is False
+    # serving answers for the naive form a load with an adapter takes (tests/test_lora_deepseek2.py)
+    assert rec["adapter_serving"]["supported"] is True, rec
+    assert rec["training"]["supported"] is False and "latent" in rec["training"]["reason"]
 
 
 def test_the_absorbed_cache_is_one_table(fixture):

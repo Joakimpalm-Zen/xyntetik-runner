@@ -3266,6 +3266,17 @@ bool model_file_identity(const char *path, const char *registry,
     return false;
 }
 
+// deepseek2's MLA form a load asks for: why it needs the naive form (an adapter, at the load or after it, or
+// training), or NULL for the absorbed default. One answer for the bind phase and the weights key.
+static const char *mla_naive_reason(const model_params *p) {
+    return p->train ? "training" : p->lora_path ? "an adapter (--lora)"
+         : p->lora_requests ? "adapters after the load (--adapter, --info adapter)" : NULL;
+}
+static bool mla_absorb_wanted(const model_params *p) {
+    const char *naive = getenv("RUNNER_MLA_NAIVE");
+    return !(naive && *naive && strcmp(naive, "0") != 0) && !mla_naive_reason(p);
+}
+
 // Caller holds g_weights_mu.
 static model_weights *mw_find(const char *path, const model_params *p,
                               uint64_t size, uint64_t ino,
@@ -3276,6 +3287,8 @@ static model_weights *mw_find(const char *path, const model_params *p,
             w->fmtime != mtime || w->fctime != ctime) continue;
         if (w->want_kv_q8 != p->kv_q8 || w->want_kv_fp4 != p->kv_fp4 ||
             w->want_kv_split != p->kv_split || w->gpu_mode != p->gpu_mode) continue;
+        // the MLA form is the bind phase's (the cache layout and the absorbed kv_b table follow from it)
+        if (w->proto.deepseek2 && w->proto.mla_absorb != mla_absorb_wanted(p)) continue;
         return w;
     }
     return NULL;
@@ -4258,6 +4271,7 @@ bool model_load(model_t *m, const char *path, const model_params *p) {
     f16_init();
     if (!path || !p) return false;
     m->kv_tap = p->kv_tap;   // R6.161.1 test seam, NULL unless a harness set it
+    m->mla_naive_why = mla_naive_reason(p);
     if (!model_load_inner(m, path, p) ||
         (p->lora_path && !model_lora_load(m, p->lora_path, p->lora_scale))) {
         model_free(m);
@@ -4998,10 +5012,14 @@ static bool bind_meta_deepseek2(model_t *m, gguf_file *g, const char *arch) {
     // layer, [k_pe | normed latent], read by every head (MQA); Q per head is
     // [q_pe | k_b^T q_nope], so q.k is the publisher's q_pe.k_pe +
     // q_nope.k_nope re-associated, and V is the same row (only its latent
-    // slice reaches the output, through kv_b's v-rows). The naive form stays
-    // behind RUNNER_MLA_NAIVE=1, the oracle the identity gate compares with.
+    // slice reaches the output, through kv_b's v-rows). Adapters and training use the naive form.
+    // RUNNER_MLA_NAIVE=1 also selects it for plain inference in the identity gate.
     const char *naive = getenv("RUNNER_MLA_NAIVE");
-    m->mla_absorb = !(naive && *naive && strcmp(naive, "0") != 0);
+    m->mla_absorb = !(naive && *naive && strcmp(naive, "0") != 0) && !m->mla_naive_why;
+    // an adapter or training needs attn_kv_b unfolded: the absorbed form folds it into the query and the output
+    if (m->mla_naive_why)
+        fprintf(stderr, "deepseek2: the naive MLA form, for %s (an adapter on attn_kv_b needs it unfolded); "
+                "plain inference loads the absorbed form\n", m->mla_naive_why);
     m->mla_qk = m->head_dim;
     m->attn_scale = model_scale_inv_sqrt(m->mla_qk);   // rope_setup adds YaRN's mscale^2
     if (m->mla_absorb) {
@@ -13654,6 +13672,7 @@ static const char *const lora_slot_name[LW_SLOTS] = {
     "attn_q", "attn_k", "attn_v", "attn_output",
     "ffn_gate", "ffn_up", "ffn_down",
     "attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha", "ssm_out",
+    "attn_kv_a_mqa", "attn_kv_b",
 };
 
 
@@ -13809,6 +13828,9 @@ static gguf_tensor *lora_slot_base(const model_t *m, int l, int s) {
     // Qwen-G1 carry an attn_gate of their own (an attention output gate)
     // that no hook covers, so the name must not resolve there
     const bool dn = m->qwen35 && ly->recurrent;
+    // deepseek2's attention is MLA's own projections, under their own names: attn_q only where the file has it
+    // (a q-lora file's ly->wq is attn_q_b, which has no slot), never attn_k or attn_v
+    if (m->deepseek2 && (s == LW_K || s == LW_V || (s == LW_Q && m->mla_q_lora > 0))) return NULL;
     switch (s) {
         case LW_Q:     return ly->wq;
         case LW_K:     return ly->wk;
@@ -13822,6 +13844,8 @@ static gguf_tensor *lora_slot_base(const model_t *m, int l, int s) {
         case LW_BETA:  return dn ? ly->ssm_beta : NULL;
         case LW_ALPHA: return dn ? ly->ssm_alpha : NULL;
         case LW_SSMO:  return dn ? ly->ssm_out : NULL;
+        case LW_KVA:   return m->deepseek2 ? ly->wkv_a : NULL;
+        case LW_KVB:   return m->deepseek2 ? ly->wkv_b : NULL;
     }
     return NULL;
 }
@@ -13896,11 +13920,21 @@ bool model_lora_serve_supported(const model_t *m, char *why, size_t cap) {
                  "hybrid yet (%s)", m->arch);
         return false;
     }
-    if (m->deepseek2) {
-        // the hook sites are attn_q/k/v; multi-head latent attention has
-        // attn_kv_a_mqa and attn_kv_b instead
-        snprintf(why, cap, "--lora does not cover multi-head latent "
-                 "attention yet (%s)", m->arch);
+#ifdef RUNNER_GPU_CUDA
+    // the CUDA MLA kernels carry no adapter sites: never bind one there silently
+    if (m->deepseek2 && m->gpu) {
+        snprintf(why, cap, "--lora on deepseek2 is served on the CPU and on Metal; on this CUDA build run it "
+                 "with --gpu off");
+        return false;
+    }
+#endif
+    if (m->deepseek2 && m->mla_absorb) {
+        // the absorbed form folds attn_kv_b into the query and the output, so no adapter can sit on it; a load
+        // that serves or trains an adapter takes the naive form (model_t.mla_naive_why), and only a model
+        // already bound to the absorbed cache lands here
+        snprintf(why, cap, "--lora on deepseek2 needs the naive multi-head latent attention form, chosen when "
+                 "the model loads; this one was loaded for plain inference (absorbed). Load it with the "
+                 "adapter: --lora PATH, or --serve with --adapter NAME=PATH");
         return false;
     }
     if (m->n_removed > 0) {
@@ -19504,7 +19538,8 @@ NUM_STAGE void layer_recurrent(model_t *m, fwd_layer *c) {
 
 // deepseek2: Q, K and V for every row in the naive multi-head latent
 // attention, laid out [pe | nope] (Q, K) and [v | 0] (V) in head_dim-wide
-// heads (bind_meta_deepseek2). Adapters are refused on this path.
+// heads (bind_meta_deepseek2). Adapters: attn_q (a file without q-lora), attn_kv_a_mqa and attn_kv_b here,
+// attn_output at the output; the absorbed form takes none (model_lora_serve_supported).
 NUM_STAGE void mla_project(model_t *m, const fwd_layer *c) {
     const layer_t *ly = c->ly;
     const int l = c->l, n = c->n, n_embd = c->n_embd, xdim = c->xdim;
@@ -19562,8 +19597,10 @@ NUM_STAGE void mla_project(model_t *m, const fwd_layer *c) {
         for (int b = 0; b < n; b++)
             rmsnorm(qa + (size_t)b * ql, qa + (size_t)b * ql, ly->q_a_norm_w, ql, m->rms_eps);
         matvec_b(m->tp, m->k_tmp, kv_dim, ly->wq, qa, ql, ql, q_dim, NULL, n);
-    } else
+    } else {
         matvec_b(m->tp, m->k_tmp, kv_dim, ly->wq, m->xb, xdim, n_embd, q_dim, NULL, n);
+        LORA_HOOK(LW_Q, m->k_tmp, kv_dim, m->xb, xdim, n_embd, q_dim, n);
+    }
     for (int b = 0; b < n; b++)
         for (int h = 0; h < H; h++) {
             const float *src = m->k_tmp + (size_t)b * kv_dim + (size_t)h * hd;
@@ -19574,9 +19611,11 @@ NUM_STAGE void mla_project(model_t *m, const fwd_layer *c) {
     // the latent and the shared rope key, the latent normed, then per head
     // [k_nope | v] from kv_b
     matvec_b(m->tp, kva, r + rd, ly->wkv_a, m->xb, xdim, n_embd, r + rd, NULL, n);
+    LORA_HOOK(LW_KVA, kva, r + rd, m->xb, xdim, n_embd, r + rd, n);
     for (int b = 0; b < n; b++)
         rmsnorm(lat + (size_t)b * r, kva + (size_t)b * (r + rd), ly->kv_a_norm_w, r, m->rms_eps);
     matvec_b(m->tp, kvo, kvb, ly->wkv_b, lat, r, r, kvb, NULL, n);
+    LORA_HOOK(LW_KVB, kvo, kvb, lat, r, r, kvb, n);
     for (int b = 0; b < n; b++) {
         const float *pe = kva + (size_t)b * (r + rd) + r;
         for (int h = 0; h < H; h++) {
@@ -20225,7 +20264,7 @@ NUM_STAGE void attn_output(model_t *m, const fwd_layer *c) {
                 memmove(o + (size_t)h * vd, o + (size_t)h * hd, sizeof(float) * vd);
         }
         matvec_b(m->tp, m->xb, xdim, ly->wo, m->xb2, xdim, m->n_head * vd, n_embd, ly->bo, n);
-        (void)l;
+        LORA_HOOK(LW_O, m->xb, xdim, m->xb2, xdim, m->n_head * vd, n_embd, n);
         return;
     }
     matvec_b(m->tp, m->xb, xdim, ly->wo, m->xb2, xdim, q_dim, n_embd, ly->bo, n);

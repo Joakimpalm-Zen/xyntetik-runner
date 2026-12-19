@@ -5396,6 +5396,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_lineage_unlearn.py \
     tests/test_loop_guard.py \
     tests/test_lora.py \
+    tests/test_lora_deepseek2.py \
     tests/test_lora_identity_alpha.py \
     tests/test_lora_qwen35.py \
     tests/test_merge.py \

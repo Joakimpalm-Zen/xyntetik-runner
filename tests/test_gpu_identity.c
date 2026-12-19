@@ -155,12 +155,23 @@ static bool g_kv_dropped;
 static kvs_capture *g_cap;
 static const char *g_kv_force;
 
+// Select the adapter before binding weights so the geometry probe and
+// every run use the serving layout. MLA has a different cache for LoRA.
+static void identity_adapter(model_params *p) {
+    const char *path = getenv("GPU_ID_LORA");
+    if (path && *path) {
+        p->lora_path = path;
+        p->lora_scale = 1.0f;
+    }
+}
+
 static float *run(const char *path, int gpu_mode, int *n_vocab_out,
                   bool *used_gpu, const int32_t *toks, int n_tok) {
     model_t m;
     memset(&m, 0, sizeof(m));
     model_params p;
     memset(&p, 0, sizeof(p));
+    identity_adapter(&p);
     p.gpu_mode = gpu_mode;
     p.n_ctx    = n_tok + 8;
     p.n_batch  = g_n_batch;
@@ -200,14 +211,6 @@ static float *run(const char *path, int gpu_mode, int *n_vocab_out,
 
     if (!model_load(&m, path, &p)) {
         fprintf(stderr, "cannot load %s\n", path);
-        return NULL;
-    }
-    // GPU_ID_LORA=PATH: both arms serve that adapter (model_lora_load binds it to the device on a device load,
-    // and fails the load if the device cannot take it), so the bound covers adapter serving too
-    const char *lora = getenv("GPU_ID_LORA");
-    if (lora && *lora && !model_lora_load(&m, lora, 1.0f)) {
-        fprintf(stderr, "cannot load the adapter %s\n", lora);
-        model_free(&m);
         return NULL;
     }
     *used_gpu = m.gpu != NULL;
@@ -660,6 +663,7 @@ int main(int argc, char **argv) {
         memset(&pr, 0, sizeof pr);
         model_params pp;
         memset(&pp, 0, sizeof pp);
+        identity_adapter(&pp);
         pp.gpu_mode = GPU_OFF;
         pp.n_ctx = n_tok + 8;
         pp.n_batch = g_n_batch;

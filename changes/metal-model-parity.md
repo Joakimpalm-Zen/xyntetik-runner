@@ -5,7 +5,8 @@
   runs supported forward and backward weight products on Metal. The training
   record reports the split between Metal and CPU. AdamW stays on CPU.
   Metal also runs DeepSeek-V2-Lite with either form of multi-head latent
-  attention. LoRA training and serving remain unavailable for this model.
+  attention. A fixed `--lora` adapter on CPU or Metal selects the expanded
+  attention cache automatically. Per-request adapter routing uses the CPU.
   Metal runs Flint's sigmoid router and Q4_1 experts. The router uses
   each layer's expert count when the model has been pruned.
   LoRA training can also use Metal for Q4_0 weights, including the

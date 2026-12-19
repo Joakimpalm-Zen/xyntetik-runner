@@ -29,6 +29,8 @@ LORA_TARGETS=all puts the adapter on all seven dense projections of block 0;
 LORA_TARGETS=qwen35 on a qwen35 (or clef) base puts it on the first Gated
 DeltaNet layer's five projections (attn_qkv, attn_gate, ssm_beta, ssm_alpha,
 ssm_out) and its FFN, and on the first full-attention layer's q/k/v/output.
+LORA_TARGETS=mla on a deepseek2 base puts it on block 0's multi-head latent attention projections under their
+own names (attn_q, attn_kv_a_mqa, attn_kv_b, attn_output) and its dense FFN.
 LORA_ARCH overrides the architecture the adapter declares (a qwen35 adapter
 for a clef base is what llama.cpp's converter writes from the backbone).
 """
@@ -91,6 +93,10 @@ if os.environ.get("LORA_TARGETS") == "qwen35":
                if n in Q35_SLOTS or f"blk.{dn}.{n}.weight" in present}
     targets.update({f"blk.{fa}.{n}.weight": None
                     for n in ("attn_q", "attn_k", "attn_v", "attn_output")})
+if os.environ.get("LORA_TARGETS") == "mla":
+    targets = {f"blk.0.{n}.weight": None
+               for n in ("attn_q", "attn_kv_a_mqa", "attn_kv_b", "attn_output",
+                         "ffn_gate", "ffn_up", "ffn_down")}
 targets_f32 = True
 for name, dims, ttype, toff in tens:
     if name in targets:
@@ -108,7 +114,7 @@ if os.environ.get("LORA_ONLY"):
     targets = {only: next(((t[1], t[3]) for t in tens if t[0] == only), None)}
     assert targets[only], f"base lacks {only}"
     targets_f32 = next(t[2] for t in tens if t[0] == only) == T_F32
-if os.environ.get("LORA_TARGETS") == "qwen35" or os.environ.get("LORA_ONLY"):
+if os.environ.get("LORA_TARGETS") in ("qwen35", "mla") or os.environ.get("LORA_ONLY"):
     missing = [k for k, v in targets.items() if not v]
     assert not missing, f"base lacks {missing}"
 else:

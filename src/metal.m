@@ -1787,9 +1787,10 @@ static void lora_dev_release(gpu_t *g) {
 // The adapter's delta at one projection site: y += scale * B (A x), over n
 // columns. A no-op, and the whole cost of the check, where this (layer, slot)
 // carries no adapter, which is every site of an unadapted model.
-static void enc_lora(gpu_t *g, id<MTLComputeCommandEncoder> e, int l, int slot,
-                     id<MTLBuffer> x, id<MTLBuffer> y, int n_in, int n_out,
-                     int n, int xs, int ys) {
+// enc_lora_at: x and y at byte offsets (deepseek2's MLA rows share one scratch buffer)
+static void enc_lora_at(gpu_t *g, id<MTLComputeCommandEncoder> e, int l, int slot,
+                        id<MTLBuffer> x, NSUInteger xo, id<MTLBuffer> y, NSUInteger yo,
+                        int n_in, int n_out, int n, int xs, int ys) {
     if (!g->lora_a) return;
     size_t idx = (size_t)l * LW_SLOTS + (size_t)slot;
     id<MTLBuffer> A = g->lora_a[idx], B = g->lora_b[idx];
@@ -1805,7 +1806,7 @@ static void enc_lora(gpu_t *g, id<MTLComputeCommandEncoder> e, int l, int slot,
         { n_in, n_out, g->lora_r_of[idx], xs, ys, g->lora_scale[idx] };
     [e setComputePipelineState:g->p_lora_a];
     [e setBuffer:A offset:0 atIndex:0];
-    [e setBuffer:x offset:0 atIndex:1];
+    [e setBuffer:x offset:xo atIndex:1];
     [e setBuffer:g->lora_t offset:0 atIndex:2];
     [e setBytes:&la length:sizeof(la) atIndex:3];
     [e dispatchThreads:MTLSizeMake((NSUInteger)la.r, (NSUInteger)n, 1)
@@ -1813,10 +1814,16 @@ static void enc_lora(gpu_t *g, id<MTLComputeCommandEncoder> e, int l, int slot,
     [e setComputePipelineState:g->p_lora_b];
     [e setBuffer:B offset:0 atIndex:0];
     [e setBuffer:g->lora_t offset:0 atIndex:1];
-    [e setBuffer:y offset:0 atIndex:2];
+    [e setBuffer:y offset:yo atIndex:2];
     [e setBytes:&la length:sizeof(la) atIndex:3];
     [e dispatchThreads:MTLSizeMake((NSUInteger)n_out, (NSUInteger)n, 1)
       threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+}
+
+static void enc_lora(gpu_t *g, id<MTLComputeCommandEncoder> e, int l, int slot,
+                     id<MTLBuffer> x, id<MTLBuffer> y, int n_in, int n_out,
+                     int n, int xs, int ys) {
+    enc_lora_at(g, e, l, slot, x, 0, y, 0, n_in, n_out, n, xs, ys);
 }
 
 static bool metal_attn_coop_on(void) {
@@ -4912,6 +4919,8 @@ static void metal_enc_mla_project(metal_fwd *F, int l, id<MTLBuffer> attn_in, in
     const NSUInteger o_kvo = foff(metal_mla_off(m, n, MLA_KVO)), o_qr = foff(metal_mla_off(m, n, MLA_QR));
     // the latent and the shared rope key, the latent normed
     enc_mla_mv(g, e, m, ly->wkv_a, attn_in, 0, g->mla, o_kva, n_embd, r + rd, n, attn_stride, r + rd);
+    // the adapters (naive form only: model_lora_serve_supported refuses them on the absorbed one)
+    enc_lora_at(g, e, l, LW_KVA, attn_in, 0, g->mla, o_kva, n_embd, r + rd, n, attn_stride, r + rd);
     enc_rmsnorm_n(g, e, g->mla, o_kva, g->mla, o_lat, g->mla_kvn[l], r, m->rms_eps, n, r + rd, r);
     if (m->mla_absorb) {
         enc_mv_n(g, e, m, ly->wq, attn_in, 0, g->mla, o_qr, n_embd, H * qk, nil, n, attn_stride, H * qk);
@@ -4933,6 +4942,7 @@ static void metal_enc_mla_project(metal_fwd *F, int l, id<MTLBuffer> attn_in, in
     }
     // the raw Q (each head [nope | pe]) into kt first, then laid out [pe | nope] into q (q_dim == kv_dim here)
     enc_mv_n(g, e, m, ly->wq, attn_in, 0, g->kt, 0, n_embd, H * hd, nil, n, attn_stride, F->kv_dim);
+    enc_lora(g, e, l, LW_Q, attn_in, g->kt, n_embd, H * hd, n, attn_stride, F->kv_dim);
     [e setComputePipelineState:g->p_mla_q_naive];
     [e setBuffer:g->kt offset:0 atIndex:0];
     [e setBuffer:g->q offset:0 atIndex:1];
@@ -4940,6 +4950,7 @@ static void metal_enc_mla_project(metal_fwd *F, int l, id<MTLBuffer> attn_in, in
     [e dispatchThreads:MTLSizeMake((NSUInteger)H * hd, (NSUInteger)n, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     // kv_b decompresses the latent per head into [k_nope | v]
     enc_mla_mv(g, e, m, ly->wkv_b, g->mla, o_lat, g->mla, o_kvo, r, H * kvw, n, r, H * kvw);
+    enc_lora_at(g, e, l, LW_KVB, g->mla, o_lat, g->mla, o_kvo, r, H * kvw, n, r, H * kvw);
     [e setComputePipelineState:g->p_mla_kv_naive];
     [e setBuffer:g->mla offset:o_kva atIndex:0];
     [e setBuffer:g->mla offset:o_kvo atIndex:1];
@@ -4987,7 +4998,7 @@ static void metal_enc_attn_in(metal_fwd *F, int l, const metal_layer_plan *P) {
                       n_embd, m->rms_eps, n, n_embd, xdim);
     id<MTLBuffer> attn_in = g->attn_norm[l] ? g->xb : g->x;
     int attn_stride = g->attn_norm[l] ? xdim : n_embd;
-    if (m->deepseek2) {   // no QK norms, no gate, no adapter (admission)
+    if (m->deepseek2) {   // no QK norms, no gate; adapters at MLA's own sites (naive form)
         metal_enc_mla_project(F, l, attn_in, attn_stride);
         return;
     }
@@ -5422,6 +5433,7 @@ static bool metal_enc_attn_out(metal_fwd *F, int l, const metal_layer_plan *P) {
           threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         g_disp.elem++;
         enc_mv_n(g, F->e, m, ly->wo, g->mla, o_out, g->xb, 0, H * vd, n_embd, g->bo[l], n, H * vd, xdim);
+        enc_lora_at(g, F->e, l, LW_O, g->mla, o_out, g->xb, 0, H * vd, n_embd, n, H * vd, xdim);
     } else {
     enc_mv_n(g, F->e, m, ly->wo, g->xb2, 0, g->xb, 0,
              q_dim_l, n_embd, g->bo[l], n, xdim, xdim);
