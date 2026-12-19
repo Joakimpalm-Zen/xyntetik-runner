@@ -46,3 +46,5 @@
   weights in Mellum 2.1. Previously these weights forced CPU inference.
   LoRA training also uses Metal for Q5_0 and Q5_1 products in both
   directions, including Mellum 2.1 expert weights.
+  The Qwen3.5 MoE text backbone, including MiniCPM-V 4.7, supports
+  LoRA training on CPU and Metal. The router and experts stay frozen.

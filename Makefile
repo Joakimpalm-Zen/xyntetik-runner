@@ -1585,7 +1585,7 @@ $(TEST_QSA_SCORE): tests/test_qsa_score.c $(QSA_SCORE_OBJ) src/qsa_score.h
 TEST_LORA_GRAD_SRC = tests/test_lora_grad.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
                   $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o \
                   $(GPU_OBJ)
-$(TEST_LORA_GRAD): $(TEST_LORA_GRAD_SRC) $(HDR) test.gguf test-lora.full.gguf test-apertus-train.gguf test-lora-apertus.full.gguf test-apertus-wide.gguf test-lora-apertus-wide.full.gguf test-q8.gguf test-lora-q8.full.gguf test-qk.gguf test-lora-qk.full.gguf test-nope.gguf test-lora-nope.full.gguf test-prope.gguf test-lora-prope.full.gguf test-prope-neox.gguf test-lora-prope-neox.full.gguf test-ornith.gguf test-lora-ornith.full.gguf test-clef.gguf test-lora-clef.full.gguf test-granite.gguf test-lora-granite.full.gguf test-muse.gguf test-lora-muse.full.gguf test-gemma3.gguf test-lora-gemma3.full.gguf test-gemma4.gguf test-lora-gemma4.full.gguf test-g4v.gguf test-lora-g4v.full.gguf test-es8.gguf test-lora-es8.full.gguf test-moe-train.moe4-train.gguf test-lora-moe4.full.gguf test-moe-train.moe4-train-nonorm.gguf test-lora-moe4n.full.gguf test-deepseek2.gguf test-lora-ds2.full.gguf test-ds2moe.gguf test-lora-ds2moe.full.gguf test-lora-ds2moe-a4.full.gguf test-lora-shexp.full.gguf test-lora-shexpg.full.gguf test-flint-train.gguf test-lora-flint.full.gguf test-lora-flint-a4.full.gguf test-flint-train-sb.gguf test-lora-flint-sb.full.gguf test-flint-train-w82sb.gguf test-lora-flint-w82sb.full.gguf test-lora-g4moe.full.gguf test-lora-g4moeh.full.gguf test-g4rm-attn1.gguf test-lora-g4rm-attn1.full.gguf test-g4rm-mlp1.gguf test-lora-g4rm-mlp1.full.gguf test-g4rm-attn1mlp0.gguf test-lora-g4rm-attn1mlp0.full.gguf test-g4rm-attn0.gguf test-lora-g4rm-attn0.full.gguf test-g4rm-both1.gguf test-lora-g4rm-both1.full.gguf test-m2t-s8g1.gguf test-lora-m2t-s8g1.full.gguf test-m2t-s40g2.gguf test-lora-m2t-s40g2.full.gguf test-m2t-s72g4.gguf test-lora-m2t-s72g4.full.gguf test-m2t-s128g1.gguf test-lora-m2t-s128g1.full.gguf test-m2t-sparse.gguf test-lora-m2t-sparse.full.gguf test-nht-s8g2.gguf test-lora-nht-s8g2.full.gguf test-nht-s40g1.gguf test-lora-nht-s40g1.full.gguf test-nht-s72g4.gguf test-lora-nht-s72g4.full.gguf test-nht-s128g2.gguf test-lora-nht-s128g2.full.gguf test-olmo2.gguf test-lora-olmo2.full.gguf test-olmo2-plain.gguf test-lora-olmo2-plain.full.gguf test-k2h-g1.gguf test-lora-k2h-g1.full.gguf test-k2h-g2.gguf test-lora-k2h-g2.full.gguf test-k2h-g4.gguf test-lora-k2h-g4.full.gguf test-lfm2t-d2.gguf test-lora-lfm2t-d2.full.gguf test-lfm2t-d3.gguf test-lora-lfm2t-d3.full.gguf test-lfm2t-d8.gguf test-lora-lfm2t-d8.full.gguf test-lfm2t-m2.gguf test-lora-lfm2t-m2.full.gguf test-lfm2t-m3.gguf test-lora-lfm2t-m3.full.gguf test-lfm2t-m8.gguf test-lora-lfm2t-m8.full.gguf test-mellum-train.gguf test-lora-mellum-train.full.gguf test-mellum-train-mixed.gguf test-lora-mellum-train-mixed.full.gguf test-mellum-train-q5_0.gguf test-lora-mellum-train-q5_0.full.gguf test-ornith-mimo-train.gguf test-lora-ornith-mimo.full.gguf
+$(TEST_LORA_GRAD): $(TEST_LORA_GRAD_SRC) $(HDR) test.gguf test-lora.full.gguf test-apertus-train.gguf test-lora-apertus.full.gguf test-apertus-wide.gguf test-lora-apertus-wide.full.gguf test-q8.gguf test-lora-q8.full.gguf test-qk.gguf test-lora-qk.full.gguf test-nope.gguf test-lora-nope.full.gguf test-prope.gguf test-lora-prope.full.gguf test-prope-neox.gguf test-lora-prope-neox.full.gguf test-ornith.gguf test-lora-ornith.full.gguf test-clef.gguf test-lora-clef.full.gguf test-granite.gguf test-lora-granite.full.gguf test-muse.gguf test-lora-muse.full.gguf test-gemma3.gguf test-lora-gemma3.full.gguf test-gemma4.gguf test-lora-gemma4.full.gguf test-g4v.gguf test-lora-g4v.full.gguf test-es8.gguf test-lora-es8.full.gguf test-moe-train.moe4-train.gguf test-lora-moe4.full.gguf test-moe-train.moe4-train-nonorm.gguf test-lora-moe4n.full.gguf test-deepseek2.gguf test-lora-ds2.full.gguf test-ds2moe.gguf test-lora-ds2moe.full.gguf test-lora-ds2moe-a4.full.gguf test-lora-shexp.full.gguf test-lora-shexpg.full.gguf test-flint-train.gguf test-lora-flint.full.gguf test-lora-flint-a4.full.gguf test-flint-train-sb.gguf test-lora-flint-sb.full.gguf test-flint-train-w82sb.gguf test-lora-flint-w82sb.full.gguf test-lora-g4moe.full.gguf test-lora-g4moeh.full.gguf test-g4rm-attn1.gguf test-lora-g4rm-attn1.full.gguf test-g4rm-mlp1.gguf test-lora-g4rm-mlp1.full.gguf test-g4rm-attn1mlp0.gguf test-lora-g4rm-attn1mlp0.full.gguf test-g4rm-attn0.gguf test-lora-g4rm-attn0.full.gguf test-g4rm-both1.gguf test-lora-g4rm-both1.full.gguf test-m2t-s8g1.gguf test-lora-m2t-s8g1.full.gguf test-m2t-s40g2.gguf test-lora-m2t-s40g2.full.gguf test-m2t-s72g4.gguf test-lora-m2t-s72g4.full.gguf test-m2t-s128g1.gguf test-lora-m2t-s128g1.full.gguf test-m2t-sparse.gguf test-lora-m2t-sparse.full.gguf test-nht-s8g2.gguf test-lora-nht-s8g2.full.gguf test-nht-s40g1.gguf test-lora-nht-s40g1.full.gguf test-nht-s72g4.gguf test-lora-nht-s72g4.full.gguf test-nht-s128g2.gguf test-lora-nht-s128g2.full.gguf test-olmo2.gguf test-lora-olmo2.full.gguf test-olmo2-plain.gguf test-lora-olmo2-plain.full.gguf test-k2h-g1.gguf test-lora-k2h-g1.full.gguf test-k2h-g2.gguf test-lora-k2h-g2.full.gguf test-k2h-g4.gguf test-lora-k2h-g4.full.gguf test-lfm2t-d2.gguf test-lora-lfm2t-d2.full.gguf test-lfm2t-d3.gguf test-lora-lfm2t-d3.full.gguf test-lfm2t-d8.gguf test-lora-lfm2t-d8.full.gguf test-lfm2t-m2.gguf test-lora-lfm2t-m2.full.gguf test-lfm2t-m3.gguf test-lora-lfm2t-m3.full.gguf test-lfm2t-m8.gguf test-lora-lfm2t-m8.full.gguf test-mellum-train.gguf test-lora-mellum-train.full.gguf test-mellum-train-mixed.gguf test-lora-mellum-train-mixed.full.gguf test-mellum-train-q5_0.gguf test-lora-mellum-train-q5_0.full.gguf test-ornith-mimo-train.gguf test-lora-ornith-mimo.full.gguf test-ornith-moe-train.gguf test-lora-ornith-moe.full.gguf test-ornith-moe-wide-train.gguf test-lora-ornith-moe-wide.full.gguf
 	$(CC) $(CFLAGS) -I src $(TEST_LORA_GRAD_SRC) -o $@ $(LDFLAGS)
 
 # R4.48.10: finite-difference gradient, recompute bit-identity and control gate for inkling2_loop
@@ -2744,6 +2744,16 @@ test-k2h-g4.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-model.py --k2-horizon 4 test-k2h-g4.gguf > /dev/null
 test-lora-k2h-g4.full.gguf: test-k2h-g4.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-lora.py test-k2h-g4.gguf test-lora-k2h-g4 > /dev/null
+# qwen35moe under training (MiniCPM-V 4.7, Qwen3.5-35B-A3B): the toy, and 256 wide with 256-wide routed and shared
+# experts
+test-ornith-moe-train.gguf: scripts/make-test-ornith.py $(GGUF_FIXTURE_LIB)
+	ORNITH_TEST_MOE=1 $(PYTHON) scripts/make-test-ornith.py test-ornith-moe-train.gguf > /dev/null
+test-lora-ornith-moe.full.gguf: test-ornith-moe-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-ornith-moe-train.gguf test-lora-ornith-moe > /dev/null
+test-ornith-moe-wide-train.gguf: scripts/make-test-ornith.py $(GGUF_FIXTURE_LIB)
+	ORNITH_TEST_MOE=1 ORNITH_TEST_STATE=64 ORNITH_TEST_FF=256 ORNITH_TEST_FFE=256 $(PYTHON) scripts/make-test-ornith.py test-ornith-moe-wide-train.gguf > /dev/null
+test-lora-ornith-moe-wide.full.gguf: test-ornith-moe-wide-train.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	$(PYTHON) scripts/make-test-lora.py test-ornith-moe-wide-train.gguf test-lora-ornith-moe-wide > /dev/null
 # the MiMo-V2.6-Distill / Qwen3.5-9B shape at fixture scale under training: 256 wide, 16 of each 64-wide attention
 # head rotated with MRoPE sections [3, 3, 2, 0] (ORNITH_TEST_ROPE)
 test-ornith-mimo-train.gguf: scripts/make-test-ornith.py $(GGUF_FIXTURE_LIB)
@@ -4739,16 +4749,21 @@ endif
 # routed experts and a sigmoid-gated shared expert on every block) at head
 # widths 8, 40, 72 and 128, to the CPU's logits at 1e-5 of range. A dropped
 # sigmoid or a dropped shared-expert add fails every gated fixture by 2.7e-3
-# or more (measured 2026-11-02); healthy residue is 5.9e-7 at most. Toy
-# identity only: no qwen35moe file fits the 8 GB Mac this was built on.
+# or more (measured 2026-11-02). The wide fixture also rotates one quarter of each attention head.
+# Its 256-wide routed and shared experts, ssm_alpha and ssm_beta can all be quantized to Q8_0
+# as in MiniCPM-V 4.7, or to Q4_K.
 test-metal-qwen35moe: runner $(TEST_GPU_ID) $(TEST_SPEC_ID)
 ifeq ($(BUILD_OS),Darwin)
 	@set -e; $(PYTHON) scripts/make-test-moe.py test-moe-fixture > /dev/null; \
 	ORNITH_TEST_MOE=1 $(PYTHON) scripts/make-test-ornith.py test-ornith-moe.gguf > /dev/null; \
 	for w in 40 72 128; do \
 	  ORNITH_TEST_MOE=1 ORNITH_TEST_STATE=$$w $(PYTHON) scripts/make-test-ornith.py test-ornith-moe-s$$w.gguf > /dev/null; done; \
+	ORNITH_TEST_MOE=1 ORNITH_TEST_STATE=64 ORNITH_TEST_FF=256 ORNITH_TEST_FFE=256 ORNITH_TEST_ROPE=16 $(PYTHON) scripts/make-test-ornith.py test-ornith-moe-wide.gguf > /dev/null; \
+	for q in q8_0 q4_k; do \
+	  ./$(RUNNER_EXE) -m test-ornith-moe-wide.gguf --quantize test-ornith-moe-wide-$$q.gguf --quant $$q > /dev/null 2>&1; done; \
 	for f in test-moe-fixture.shexp.gguf test-moe-fixture.shexpg.gguf test-ornith-moe.gguf \
-	         test-ornith-moe-s40.gguf test-ornith-moe-s72.gguf test-ornith-moe-s128.gguf; do \
+	         test-ornith-moe-s40.gguf test-ornith-moe-s72.gguf test-ornith-moe-s128.gguf \
+	         test-ornith-moe-wide.gguf test-ornith-moe-wide-q8_0.gguf test-ornith-moe-wide-q4_k.gguf; do \
 	  GPU_ID_LIMIT=1e-5 ./$(TEST_GPU_ID) $$f > test-metal-qwen35moe.out 2>&1 || { cat test-metal-qwen35moe.out; exit 1; }; \
 	  if grep -q 'skipped' test-metal-qwen35moe.out; then cat test-metal-qwen35moe.out; \
 	    echo "test-metal-qwen35moe: $$f did not run on the device"; exit 1; fi; \
@@ -5057,6 +5072,13 @@ test-gates-core-run:
 	./$(TEST_LORA_GRAD) test-k2h-g1.gguf test-lora-k2h-g1.full.gguf strict,kvf32,slots
 	./$(TEST_LORA_GRAD) test-k2h-g2.gguf test-lora-k2h-g2.full.gguf strict,kvf32,slots
 	./$(TEST_LORA_GRAD) test-k2h-g4.gguf test-lora-k2h-g4.full.gguf strict,kvf32,slots
+	@# qwen35moe: every Gated DeltaNet and attention site's adapter, the backward through the softmax router, the
+	@# routed experts and the sigmoid-gated shared expert on the DeltaNet blocks as on the attention block. Routing
+	@# pinned (experts 3, 0 and 5 at each of the window's 14 positions and 4 layers): unpinned, a coordinate's
+	@# difference crosses a routing flip (the toy's attn_output 4% off), as on the deepseek2 MoE file
+	$(PYTHON) -c "import json; print('\n'.join(json.dumps({'pos': p, 'layer': l, 'experts': [3, 0, 5]}) for p in range(14) for l in range(4)))" > test-qwen35moe-replay.jsonl
+	RUNNER_MOE_REPLAY=test-qwen35moe-replay.jsonl ./$(TEST_LORA_GRAD) test-ornith-moe-train.gguf test-lora-ornith-moe.full.gguf strict,kvf32,slots
+	RUNNER_MOE_REPLAY=test-qwen35moe-replay.jsonl ./$(TEST_LORA_GRAD) test-ornith-moe-wide-train.gguf test-lora-ornith-moe-wide.full.gguf strict,kvf32,slots
 	@# the MiMo-V2.6-Distill / Qwen3.5-9B shape: a partial RoPE (16 of 64 dims, MRoPE sections [3, 3, 2, 0]) on the
 	@# full-attention block beside the DeltaNet blocks' attn_qkv, attn_gate, ssm_beta, ssm_alpha and ssm_out adapters
 	./$(TEST_LORA_GRAD) test-ornith-mimo-train.gguf test-lora-ornith-mimo.full.gguf strict,kvf32,slots
@@ -5801,6 +5823,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_queued_load_disconnect.py \
     tests/test_qwen35_kv_rows.py \
     tests/test_qwen35moe.py \
+    tests/test_qwen35moe_train.py \
     tests/test_qwen36_preserve_thinking.py \
     tests/test_qwen3_coder_tools.py \
     tests/test_qwen4_control_tags.py \

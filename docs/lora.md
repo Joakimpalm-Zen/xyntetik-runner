@@ -1070,7 +1070,7 @@ On files made with `--remove-sublayer`, both training passes skip the
 removed branches. The adapter contains only surviving projections.
 An adapter targeting a removed projection fails to load by name.
 
-On qwen35 (Qwen3.5/3.6) and Clef the backward runs through the Gated DeltaNet
+On `qwen35`, `qwen35moe` and Clef the backward runs through the Gated DeltaNet
 layers: backpropagation through time over each head's state, the causal
 convolution, the L2-normed queries and keys, the decay and update gates and
 the gated output norm, with an adapter on all five DeltaNet projections. A
@@ -1079,6 +1079,11 @@ and each stretch is rebuilt from its checkpoint on the way back, so memory
 grows with the square root of the window rather than with the window. The
 full-attention layers in between train through their fused query-and-gate
 projection and their partial RoPE.
+
+On `qwen35moe`, both kinds of layers pass gradients through the frozen
+router, routed experts and sigmoid-gated shared expert. Training updates
+the adapters on the DeltaNet and attention projections. The same adapter
+can resume from a CPU checkpoint with `--train-gpu` on Metal.
 
 On sparse-MoE models with Qwen3-MoE or Mixtral routing (softmax router, top-k,
 with or without renormalization), the adapter goes on the attention

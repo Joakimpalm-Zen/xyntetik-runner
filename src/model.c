@@ -14993,7 +14993,6 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
     else if (m->deepseek2 && m->mla_absorb) r = "multi-head latent attention in the absorbed form";
     else if (m->deepseek2 && m->mla_q_lora > 0)
         r = "multi-head latent attention with a q-lora pair (attn_q_a/attn_q_b)";
-    else if (m->qwen35 && m->n_expert > 0) r = "MoE on a Gated DeltaNet model";
     // R17.3 (2026-10-08): an adapter on the ATTENTION of a sparse-MoE model
     // trains, with the backward running through the frozen router and
     // experts (Qwen3-MoE / Mixtral routing: softmax router, top-k, optional
@@ -17470,7 +17469,9 @@ NUM_STAGE void lbw_recompute_deltanet(model_t *m, int l, int T, lbw_state *s,
               m->rms_eps);
     }
     free(ob);
-    if (wide) {
+    // Qwen4 and qwen35moe use the same routed FFN recompute as attention blocks.
+    // lbw_ffn_and_output also needs the shared expert and its gate for the backward pass.
+    if (wide || s->moe) {
         if (ok) lbw_moe_recompute(m, T, s);
         if (s->lprof) lbw_tick(m, LBW_R, &s->lt, &s->dt);
         *okp = ok;

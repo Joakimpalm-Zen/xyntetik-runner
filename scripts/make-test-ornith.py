@@ -24,6 +24,10 @@ MTP = os.environ.get("ORNITH_TEST_MTP") == "1"
 MOE = os.environ.get("ORNITH_TEST_MOE") == "1"
 ARCH = "qwen35moe" if MOE else "qwen35"
 NEXP, NUSED, FFE, FFS = 8, 3, 16, 24
+# ORNITH_TEST_FFE=N: the routed experts and the shared expert N wide (MiniCPM-V 4.7 and Qwen3.5-35B-A3B: 512 each),
+# so a quantized file stores them in its type; unset, 16 and 24, under every block size (they stay F32)
+if os.environ.get("ORNITH_TEST_FFE"):
+    FFE = FFS = int(os.environ["ORNITH_TEST_FFE"])
 STATE, GROUPS, VHEADS, CONV = 8, 2, 4, 4
 # ORNITH_TEST_STATE=N: heads N wide (the DeltaNet's state and value width,
 # and the attention head size), the model N * VHEADS wide. The default 8 is

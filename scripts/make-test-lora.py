@@ -232,7 +232,7 @@ def all_target_dims():
     n_layers = 1 + max(int(n.split(".")[1]) for n in names if n.startswith("blk."))
     slots = ["attn_q", "attn_k", "attn_v", "attn_output",
              "ffn_gate", "ffn_up", "ffn_down"]
-    if BASE_ARCH in ("qwen35", "clef", "qwen4exp"):
+    if BASE_ARCH in ("qwen35", "qwen35moe", "clef", "qwen4exp"):
         # hooked only on that backbone; afmoe's own attn_gate is not
         slots += list(Q35_SLOTS)
     if BASE_ARCH == "deepseek2":
