@@ -1,3 +1,6 @@
 - Metal can run the Clef backbone for [decision requests](MANUAL.md#clef-decisions-v1systemone).
   The CPU scores the options and handles requests that use a LoRA adapter.
   The [validation table](docs/model-support.md#overview) now includes all three Apertus files on Metal.
+  [LoRA training](docs/lora.md#training-on-the-gpu---train-gpu) with `--train-gpu` now
+  runs supported forward and backward weight products on Metal. The training
+  record reports the split between Metal and CPU. AdamW stays on CPU.

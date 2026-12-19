@@ -3988,34 +3988,6 @@ void gpu_lora_unbind(model_t *mm) {
     }
 }
 
-bool gpu_train_init(model_t *mm) { (void)mm; return false; }
-void gpu_train_free(model_t *mm) { (void)mm; }
-bool gpu_train_mvt(model_t *mm, const gguf_tensor *w, const float *dy,
-                   float *dx, int n_in, int n_out, int nb) {
-    (void)mm; (void)w; (void)dy; (void)dx; (void)n_in; (void)n_out; (void)nb;
-    return false;
-}
-
-bool gpu_train_mvt0(model_t *mm, const gguf_tensor *w, const float *dy,
-                    float *dx, int n_in, int n_out, int nb) {
-    (void)mm; (void)w; (void)dy; (void)dx; (void)n_in; (void)n_out; (void)nb;
-    return false;
-}
-
-bool gpu_train_mm(model_t *mm, const gguf_tensor *w, const float *x,
-                  int x_stride, float *y, int y_stride, int n_in, int n_out,
-                  const float *bias, int nb) {
-    (void)mm; (void)w; (void)x; (void)x_stride; (void)y; (void)y_stride;
-    (void)n_in; (void)n_out; (void)bias; (void)nb;
-    return false;
-}
-
-unsigned gpu_train_mm_parts(model_t *mm, const gpu_mm_part *p, int np,
-                            const float *x, int x_stride, int n_in, int nb) {
-    (void)mm; (void)p; (void)np; (void)x; (void)x_stride; (void)n_in; (void)nb;
-    return 0;
-}
-
 bool gpu_train_pin(model_t *mm, void *p, size_t bytes) {
     (void)mm; (void)p; (void)bytes;
     return false;
@@ -4036,7 +4008,6 @@ bool gpu_train_rope_check(model_t *mm, const trope_args *a, const float *fr, flo
     return false;
 }
 size_t gpu_train_res_avail(model_t *mm) { (void)mm; return 0; }
-size_t gpu_train_scratch_bytes(void) { return 0; }
 bool gpu_train_res_begin(model_t *mm, int T) { (void)mm; (void)T; return false; }
 bool gpu_train_res_round(model_t *mm, int n, int pos) { (void)mm; (void)n; (void)pos; return false; }
 bool gpu_train_res_bw_begin(model_t *mm, const float *dx, int T) { (void)mm; (void)dx; (void)T; return false; }
@@ -4150,18 +4121,6 @@ bool gpu_train_ffn_bw(model_t *mm, int l, const gguf_tensor *wg, const gguf_tens
     return false;
 }
 
-void gpu_train_prof(model_t *mm, double *t_mm, long *n_mm, double *t_mvt,
-                    long *n_mvt, double *k_mm, double *k_mvt) {
-    (void)mm;
-    *t_mm = *t_mvt = *k_mm = *k_mvt = 0;
-    *n_mm = *n_mvt = 0;
-}
-
-double gpu_train_dev_wall(model_t *mm) {
-    (void)mm;
-    return 0;
-}
-
 bool gpu_train_dn_ok(model_t *mm, const tdn_args *a) {
     (void)mm; (void)a;
     return false;
@@ -4207,14 +4166,6 @@ void gpu_train_attn_counts(model_t *mm, long *dev, long *failed) {
     *dev = *failed = 0;
 }
 
-void gpu_train_placement(model_t *mm, int *on_dev, size_t *dev_bytes,
-                         int *on_cpu, size_t *cpu_bytes, size_t *budget,
-                         bool *budget_set) {
-    (void)mm;
-    *on_dev = *on_cpu = 0;
-    *dev_bytes = *cpu_bytes = *budget = 0;
-    *budget_set = false;
-}
 
 void gpu_free(model_t *m) {
     @autoreleasepool {
@@ -6646,9 +6597,20 @@ static _Atomic unsigned long metal_product_dispatches, metal_qwen_attn_dispatche
 unsigned long gpu_metal_product_dispatches(void) { return metal_product_dispatches; }
 unsigned long gpu_metal_qwen4_attn_dispatches(void) { return metal_qwen_attn_dispatches; }
 
+static bool metal_product_timed(gpu_ink2 *h, id<MTLBuffer> weights, size_t off, int type,
+                                const float *x, int xs, float *y, int ys,
+                                int ni, int no, int cols, const float *bias, float scale,
+                                double *gpu_s);
 static bool metal_product(gpu_ink2 *h, id<MTLBuffer> weights, size_t off, int type,
                           const float *x, int xs, float *y, int ys,
                           int ni, int no, int cols, const float *bias, float scale) {
+    return metal_product_timed(h, weights, off, type, x, xs, y, ys, ni, no, cols, bias, scale, NULL);
+}
+// gpu_s (may be NULL): the command buffers' own GPU time, added to it
+static bool metal_product_timed(gpu_ink2 *h, id<MTLBuffer> weights, size_t off, int type,
+                                const float *x, int xs, float *y, int ys,
+                                int ni, int no, int cols, const float *bias, float scale,
+                                double *gpu_s) {
     @autoreleasepool {
     if (!gpu_ink2_runs(h, type) || !weights || !x || !y || ni <= 0 || no <= 0 || cols <= 0 ||
         xs < ni || ys < no || h->mv[type].threadExecutionWidth != 32)
@@ -6680,6 +6642,7 @@ static bool metal_product(gpu_ink2 *h, id<MTLBuffer> weights, size_t off, int ty
         [cb commit];
         [cb waitUntilCompleted];
         ok = cb.status == MTLCommandBufferStatusCompleted;
+        if (ok && gpu_s) *gpu_s += cb.GPUEndTime - cb.GPUStartTime;
         if (ok) {
             const float *yb = h->y.contents;
             for (int t = 0; t < n; t++) {
@@ -6944,6 +6907,394 @@ int gpu_qwen4_metal_mm(model_t *m, const gguf_tensor *w, const float *x, int xs,
     if (h->x.length < sizeof(float) * (size_t)ni || h->y.length < sizeof(float) * (size_t)no)
         return -1;  // the admitted private workspace is fixed for this slot
     return metal_product(h, weights, off, w->type, x, xs, y, ys, ni, no, cols, bias, w->scale) ? 1 : -1;
+}
+
+// ---------------------------------------------------------------- --train-gpu on Metal
+// The training context of `runner train --train-gpu` on the Apple GPU (Metal training, first slice): the weight
+// products of a step, the forward's, the head's and the recompute's (gpu_train_mm, k_tmm_neon_* or the batch-
+// invariant k_mv_* through metal_product_timed) and the backward's transposed ones (gpu_train_mvt, k_tmvt_*), on the
+// device; everything else (the DeltaNet recurrence, the attention backward, the resident step, the optimizer) stays
+// on the CPU, and its stubs above say so by declining. The weights are read where the model file is mapped (zero
+// copy, the Qwen4 route's wraps); a tensor outside the mapping (a test's) is copied once. The budget (the device's
+// working set, or --train-gpu-budget) bounds the bytes the device takes; a tensor past it, or of a type with no
+// kernel here, stays on the CPU for the whole run and the record counts it there. Device mode only: the assist
+// (RUNNER_TRAIN_GPU without --train-gpu) promises the CPU chain's bytes, and no kernel here is held to them, so
+// gpu_train_mvt declines outside device mode and main.c does not start the assist on a Metal build.
+typedef struct { int32_t n_in, n_out, nb, row_bytes; uint64_t w_off; } tmvt_args;   // kernels_ink2.metal's
+_Static_assert(sizeof(tmvt_args) == 24, "tmvt_args mirrors kernels_ink2.metal");
+enum { TMVT_COLS = 8 };
+// the forward products in the CPU's own order (kernels_ink2.metal k_tmm_neon_*): a type listed here takes them, the
+// others the Inkling library's batch-invariant k_mv_* (within rounding of the CPU's, not its bytes)
+typedef struct { int32_t n_in, n_out, nb, row_bytes; uint64_t w_off; } tmm_args;
+_Static_assert(sizeof(tmm_args) == 24, "tmm_args mirrors kernels_ink2.metal");
+static const struct { int type; const char *name; } TMM_NEON_KERNELS[] = {
+    { T_F32, "k_tmm_neon_f32" }, { T_F16, "k_tmm_neon_f16" }, { T_BF16, "k_tmm_neon_bf16" },
+    { T_Q8_0, "k_tmm_neon_q8_0" }, { T_Q4_K, "k_tmm_neon_q4_K" }, { T_Q6_K, "k_tmm_neon_q6_K" },
+};
+static const struct { int type; const char *name; } TMVT_KERNELS[] = {
+    { T_F32, "k_tmvt_f32" }, { T_F16, "k_tmvt_f16" }, { T_BF16, "k_tmvt_bf16" },
+    { T_Q8_0, "k_tmvt_q8_0" }, { T_Q4_K, "k_tmvt_q4_K" }, { T_Q6_K, "k_tmvt_q6_K" },
+};
+
+typedef struct {
+    const void *data;
+    uint64_t nbytes;
+    id<MTLBuffer> buf;            // a wrap of the mapping (not owned) or the tensor's own copy (owned)
+    uint64_t off;
+    bool dev, owned;
+} tm_slot;
+
+typedef struct {
+    gpu_ink2 *h;                  // device, queue, the Inkling library (strict math), the weight wraps
+    id<MTLComputePipelineState> mvt[T_Q2_0 + 1];
+    id<MTLComputePipelineState> mmn[T_Q2_0 + 1];   // the forward in the CPU's order, where there is one
+    id<MTLBuffer> dy, dx;         // the transposed product's staging (and the CPU-order forward's x, y)
+    pthread_mutex_t lock;
+    tm_slot *seen;
+    int n_seen, cap_seen;
+    uint64_t budget, dev_bytes, cpu_bytes;
+    int on_dev, on_cpu;
+    bool budget_set, budget_noted, kernel_noted, fail_noted;
+    double t_mm, t_mvt, k_mm, k_mvt;
+    long n_mm, n_mvt;
+    size_t live;                  // the staging bytes this context has counted in tm_live
+} train_mtl;
+
+// The training contexts' device staging (the transposed product's dy and dx, the forward's x and y), process-wide:
+// what gpu_train_scratch_bytes reports, as CUDA's count of its planes. A freed context counts nothing (#935).
+static _Atomic size_t tm_live;
+size_t gpu_train_scratch_bytes(void) { return tm_live; }
+static void tm_account(train_mtl *t) {   // under t->lock; takes h->lock (metal_product's) after it, never before
+    pthread_mutex_lock(&t->h->lock);
+    size_t now = (size_t)t->dy.length + (size_t)t->dx.length + (size_t)t->h->x.length + (size_t)t->h->y.length;
+    pthread_mutex_unlock(&t->h->lock);
+    if (now >= t->live) tm_live += now - t->live;
+    else tm_live -= t->live - now;
+    t->live = now;
+}
+
+static void train_mtl_free(train_mtl *t) {
+    if (!t) return;
+    tm_live -= t->live;
+    for (int i = 0; i < t->n_seen; i++)
+        if (t->seen[i].owned) [t->seen[i].buf release];
+    free(t->seen);
+    for (size_t i = 0; i < sizeof t->mvt / sizeof *t->mvt; i++) { [t->mvt[i] release]; [t->mmn[i] release]; }
+    [t->dy release];
+    [t->dx release];
+    if (t->h) gpu_ink2_free(t->h);
+    pthread_mutex_destroy(&t->lock);
+    free(t);
+}
+
+bool gpu_train_init(model_t *m) {
+    @autoreleasepool {
+    if (m->train_gpu) return true;
+    m->train_gpu_err = 1;   // until a device is up: none usable
+    if (metal_init_injected("device")) return false;
+    gpu_ink2 *h = gpu_ink2_bind();
+    if (!h) return false;
+    train_mtl *t = calloc(1, sizeof *t);
+    if (!t || pthread_mutex_init(&t->lock, NULL) != 0) { free(t); gpu_ink2_free(h); return false; }
+    t->h = h;
+    for (size_t i = 0; i < sizeof TMVT_KERNELS / sizeof *TMVT_KERNELS; i++)
+        t->mvt[TMVT_KERNELS[i].type] =
+            mk_pipeline(h->dev, h->lib, [NSString stringWithUTF8String:TMVT_KERNELS[i].name]);
+    for (size_t i = 0; i < sizeof TMM_NEON_KERNELS / sizeof *TMM_NEON_KERNELS; i++)
+        t->mmn[TMM_NEON_KERNELS[i].type] =
+            mk_pipeline(h->dev, h->lib, [NSString stringWithUTF8String:TMM_NEON_KERNELS[i].name]);
+    // the weights where the file maps them; a model with no file (a test's) copies its tensors instead
+    if (m->gf.n_tensors && m->gf.map_size) {
+        h->wraps = calloc(1, sizeof(*h->wraps));
+        if (h->wraps && !metal_wrap_weights(h->wraps, m, h->dev, m->gf.map_size, (size_t)vm_page_size)) {
+            free(h->wraps);
+            h->wraps = NULL;   // each tensor is copied on first use instead
+        }
+    }
+    const uint64_t avail = (uint64_t)h->dev.recommendedMaxWorkingSetSize;
+    if (m->train_gpu_budget) {
+        if (m->train_gpu_budget > avail) {
+            fprintf(stderr, "error: --train-gpu-budget %llu is more than the Metal device's working set "
+                    "(%llu bytes)\n", (unsigned long long)m->train_gpu_budget, (unsigned long long)avail);
+            m->train_gpu_err = 2;
+            train_mtl_free(t);
+            return false;
+        }
+        t->budget = m->train_gpu_budget;
+        t->budget_set = true;
+    } else {
+        t->budget = avail;
+    }
+    fprintf(stderr, "train-gpu: Metal on %s, weights %s (budget %.1f GB%s); the weight products of a step on "
+            "the device, the rest of it on the CPU\n", h->dev.name.UTF8String,
+            h->wraps ? "read where the file maps them" : "copied on first use", t->budget / 1e9,
+            t->budget_set ? ", --train-gpu-budget" : ", the device's working set");
+    m->train_gpu = t;
+    m->train_gpu_err = 0;
+    return true;
+    }
+}
+
+void gpu_train_free(model_t *m) {
+    @autoreleasepool {
+    if (!m || !m->train_gpu) return;
+    train_mtl_free(m->train_gpu);
+    m->train_gpu = NULL;
+    }
+}
+
+// The tensor's place for the run, decided at its first use: the device (its wrap, or a copy) when its type has both
+// kernels, it is not scaled and it fits the budget; else the CPU, counted and said once. NULL: this call's shape is
+// not the tensor's rows (the call runs on the CPU; the same site declines the same way every time).
+static tm_slot *tm_take(train_mtl *t, const gguf_tensor *w, int n_in, int n_out) {
+    if (!w->data || n_in <= 0 || n_out <= 0 || w->ne[0] != (uint64_t)n_in || w->type > T_Q2_0) return NULL;
+    const int bs = ggml_block_size(w->type);
+    if (bs <= 0 || n_in % bs != 0) return NULL;
+    const size_t rb = ggml_row_size(w->type, n_in);
+    if (!rb || (uint64_t)n_out > w->nbytes / rb) return NULL;
+    for (int i = 0; i < t->n_seen; i++)
+        if (t->seen[i].data == w->data && t->seen[i].nbytes == w->nbytes) return &t->seen[i];
+    if (t->n_seen == t->cap_seen) {
+        int cap = t->cap_seen ? 2 * t->cap_seen : 64;
+        tm_slot *ns = realloc(t->seen, sizeof *ns * (size_t)cap);
+        if (!ns) return NULL;
+        t->seen = ns;
+        t->cap_seen = cap;
+    }
+    tm_slot s = { w->data, w->nbytes, nil, 0, false, false };
+    const bool kernels = gpu_ink2_runs(t->h, w->type) && t->mvt[w->type] && !metal_inject_no_kernel(w->type);
+    if (!kernels || w->scale != 1.0f) {
+        if (!t->kernel_noted) {
+            t->kernel_noted = true;
+            fprintf(stderr, "train-gpu: %s (%s%s) has no Metal training product here; it and any other such "
+                    "tensor train on the CPU (the record counts them)\n", w->name, ggml_type_name(w->type),
+                    kernels ? ", scaled" : "");
+        }
+    } else if (t->dev_bytes + w->nbytes > t->budget) {
+        if (!t->budget_noted) {
+            t->budget_noted = true;
+            fprintf(stderr, "train-gpu: the device budget is reached after %.1f GB, remaining tensors train on "
+                    "the CPU (the adapter's bits depend on this split; the record names it)\n", t->dev_bytes / 1e9);
+        }
+    } else {
+        uint64_t off = 0;
+        id<MTLBuffer> b = t->h->wraps
+            ? metal_wbuf_for(t->h->wraps, (uint64_t)(uintptr_t)w->data, w->nbytes, &off) : nil;
+        if (!b) {
+            b = [t->h->dev newBufferWithBytes:w->data length:w->nbytes options:MTLResourceStorageModeShared];
+            off = 0;
+            s.owned = b != nil;
+        }
+        if (b) { s.buf = b; s.off = off; s.dev = true; }
+    }
+    if (s.dev) { t->on_dev++; t->dev_bytes += w->nbytes; }
+    else { t->on_cpu++; t->cpu_bytes += w->nbytes; }
+    t->seen[t->n_seen] = s;
+    return &t->seen[t->n_seen++];
+}
+
+// A device product of the tensor failed (an allocation, a command buffer): the call returns false and the caller
+// computes it on the CPU, rewriting its whole output (a forward's y, a transposed product's dx, which the device
+// wrote only on success). The tensor then stays on the CPU for the rest of the run and the record counts it there:
+// no call the CPU computed is counted as the device's (n_mm and n_mvt count successful calls only). Under t->lock.
+static void tm_demote(train_mtl *t, const void *data, uint64_t nbytes, const char *name, const char *why) {
+    for (int i = 0; i < t->n_seen; i++) {
+        tm_slot *s = &t->seen[i];
+        if (s->data != data || s->nbytes != nbytes || !s->dev) continue;
+        s->dev = false;
+        if (s->owned) [s->buf release];   // a caller still using it holds its own reference
+        s->buf = nil;
+        s->owned = false;
+        t->on_dev--;
+        t->dev_bytes -= nbytes;
+        t->on_cpu++;
+        t->cpu_bytes += nbytes;
+        if (!t->fail_noted) {
+            t->fail_noted = true;
+            fprintf(stderr, "train-gpu: a Metal product of %s failed (%s); it trains on the CPU for the rest of "
+                    "the run (the record counts it there)\n", name, why);
+        }
+        return;
+    }
+}
+
+static bool tm_grow(train_mtl *t, id<MTLBuffer> *b, size_t bytes);
+// The forward in the CPU's own order: x's columns staged packed, one thread a row and column, y scattered back with
+// the bias added on the host after the product, as mv_rows adds it (dot * scale + bias, the scale 1 here).
+static bool tm_mm_neon(train_mtl *t, id<MTLBuffer> w, uint64_t off, int type, const float *x, int xs, float *y, int ys,
+                       int n_in, int n_out, const float *bias, int nb, double *gpu_s) {
+    @autoreleasepool {
+    pthread_mutex_lock(&t->lock);   // the staging is the transposed product's, under the same lock
+    const size_t nx = sizeof(float) * (size_t)nb * n_in, ny = sizeof(float) * (size_t)nb * n_out;
+    bool ok = tm_grow(t, &t->dx, nx) && tm_grow(t, &t->dy, ny);
+    if (ok) {
+        float *xb = t->dx.contents;
+        for (int c = 0; c < nb; c++) memcpy(xb + (size_t)c * n_in, x + (size_t)c * xs, sizeof(float) * (size_t)n_in);
+        const tmm_args a = { n_in, n_out, nb, (int32_t)ggml_row_size(type, n_in), off };
+        id<MTLCommandBuffer> cb = [t->h->q commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        ok = ce != nil;
+        if (ok) {
+            [ce setComputePipelineState:t->mmn[type]];
+            [ce setBuffer:w offset:0 atIndex:0];
+            [ce setBuffer:t->dx offset:0 atIndex:1];
+            [ce setBuffer:t->dy offset:0 atIndex:2];
+            [ce setBytes:&a length:sizeof a atIndex:3];
+            [ce dispatchThreads:MTLSizeMake((NSUInteger)n_out, (NSUInteger)nb, 1)
+              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [ce endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            ok = !metal_command_failed(cb);
+            if (ok && gpu_s) *gpu_s += cb.GPUEndTime - cb.GPUStartTime;
+        }
+        if (ok) {
+            const float *yb = t->dy.contents;
+            for (int c = 0; c < nb; c++) {
+                float *dst = y + (size_t)c * ys;
+                const float *src = yb + (size_t)c * n_out;
+                if (!bias) memcpy(dst, src, sizeof(float) * (size_t)n_out);
+                else for (int o = 0; o < n_out; o++) dst[o] = src[o] + bias[o];
+            }
+        }
+    }
+    pthread_mutex_unlock(&t->lock);
+    return ok;
+    }
+}
+
+bool gpu_train_mm(model_t *m, const gguf_tensor *w, const float *x, int x_stride, float *y, int y_stride,
+                  int n_in, int n_out, const float *bias, int nb) {
+    train_mtl *t = m ? m->train_gpu : NULL;
+    if (!t || !m->train_dev || !w || !x || !y || nb < 1 || x_stride < n_in || y_stride < n_out) return false;
+    // the slot is copied under the lock (another call's tm_take may move t->seen) and its buffer held for the call
+    pthread_mutex_lock(&t->lock);
+    tm_slot *s = tm_take(t, w, n_in, n_out);
+    const bool dev = s && s->dev;
+    id<MTLBuffer> buf = dev ? [s->buf retain] : nil;
+    const uint64_t off = dev ? s->off : 0;
+    pthread_mutex_unlock(&t->lock);
+    if (!dev) return false;
+    double t0 = plat_now(), k = 0;
+    bool ok = t->mmn[w->type] ? tm_mm_neon(t, buf, off, w->type, x, x_stride, y, y_stride, n_in, n_out, bias, nb, &k)
+                              : metal_product_timed(t->h, buf, off, w->type, x, x_stride, y, y_stride, n_in, n_out,
+                                                    nb, bias, 1.0f, &k);
+    [buf release];
+    pthread_mutex_lock(&t->lock);
+    t->t_mm += plat_now() - t0;
+    if (ok) { t->k_mm += k; t->n_mm++; }
+    else tm_demote(t, w->data, w->nbytes, w->name, "the forward product");
+    tm_account(t);
+    pthread_mutex_unlock(&t->lock);
+    return ok;
+}
+
+unsigned gpu_train_mm_parts(model_t *m, const gpu_mm_part *p, int np, const float *x, int x_stride, int n_in,
+                            int nb) {
+    unsigned done = 0;
+    for (int s = 0; s < np && s < GPU_MM_PARTS; s++)
+        if (gpu_train_mm(m, p[s].w, x, x_stride, p[s].y, p[s].y_stride, n_in, p[s].n_out, p[s].bias, nb))
+            done |= 1u << s;
+    return done;
+}
+
+static bool tm_grow(train_mtl *t, id<MTLBuffer> *b, size_t bytes) {
+    if (*b && (*b).length >= bytes) return true;
+    id<MTLBuffer> nb = [t->h->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!nb) return false;
+    [*b release];
+    *b = nb;
+    return true;
+}
+
+static bool tm_mvt(model_t *m, const gguf_tensor *w, const float *dy, float *dx, int n_in, int n_out, int nb,
+                   bool zero) {
+    @autoreleasepool {
+    train_mtl *t = m ? m->train_gpu : NULL;
+    // device mode only: the assist promises the CPU chain's bytes
+    if (!t || !m->train_dev || !w || !dy || !dx || nb < 1) return false;
+    pthread_mutex_lock(&t->lock);
+    tm_slot *s = tm_take(t, w, n_in, n_out);
+    const bool dev = s && s->dev;
+    bool ok = dev;
+    double t0 = plat_now();
+    const size_t ny = sizeof(float) * (size_t)nb * n_out, nx = sizeof(float) * (size_t)nb * n_in;
+    ok = ok && tm_grow(t, &t->dy, ny) && tm_grow(t, &t->dx, nx);
+    id<MTLCommandBuffer> cb = nil;
+    if (ok) {
+        memcpy(t->dy.contents, dy, ny);
+        if (zero) memset(t->dx.contents, 0, nx);   // +0.0f, what the caller holds
+        else memcpy(t->dx.contents, dx, nx);
+        const tmvt_args a = { n_in, n_out, nb, (int32_t)ggml_row_size(w->type, n_in), s->off };
+        cb = [t->h->q commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        ok = ce != nil;
+        if (ok) {
+            [ce setComputePipelineState:t->mvt[w->type]];
+            [ce setBuffer:s->buf offset:0 atIndex:0];
+            [ce setBuffer:t->dy offset:0 atIndex:1];
+            [ce setBuffer:t->dx offset:0 atIndex:2];
+            [ce setBytes:&a length:sizeof a atIndex:3];
+            [ce dispatchThreads:MTLSizeMake((NSUInteger)n_in, (NSUInteger)((nb + TMVT_COLS - 1) / TMVT_COLS), 1)
+              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [ce endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            ok = !metal_command_failed(cb);
+        }
+    }
+    if (ok) {
+        memcpy(dx, t->dx.contents, nx);
+        t->k_mvt += cb.GPUEndTime - cb.GPUStartTime;
+    }
+    if (dev) {   // the whole call under t->lock: s still points into t->seen
+        t->t_mvt += plat_now() - t0;
+        if (ok) t->n_mvt++;
+        else tm_demote(t, w->data, w->nbytes, w->name, "the transposed product");
+    }
+    tm_account(t);
+    pthread_mutex_unlock(&t->lock);
+    return ok;
+    }
+}
+
+bool gpu_train_mvt(model_t *m, const gguf_tensor *w, const float *dy, float *dx, int n_in, int n_out, int nb) {
+    return tm_mvt(m, w, dy, dx, n_in, n_out, nb, false);
+}
+
+bool gpu_train_mvt0(model_t *m, const gguf_tensor *w, const float *dy, float *dx, int n_in, int n_out, int nb) {
+    return tm_mvt(m, w, dy, dx, n_in, n_out, nb, true);
+}
+
+void gpu_train_prof(model_t *m, double *t_mm, long *n_mm, double *t_mvt, long *n_mvt, double *k_mm,
+                    double *k_mvt) {
+    train_mtl *t = m ? m->train_gpu : NULL;
+    *t_mm = t ? t->t_mm : 0;
+    *n_mm = t ? t->n_mm : 0;
+    *t_mvt = t ? t->t_mvt : 0;
+    *n_mvt = t ? t->n_mvt : 0;
+    *k_mm = t ? t->k_mm : 0;
+    *k_mvt = t ? t->k_mvt : 0;
+    if (t) {
+        t->t_mm = t->t_mvt = t->k_mm = t->k_mvt = 0;
+        t->n_mm = t->n_mvt = 0;
+    }
+}
+
+double gpu_train_dev_wall(model_t *m) {
+    train_mtl *t = m ? m->train_gpu : NULL;
+    return t ? t->t_mm + t->t_mvt : 0;
+}
+
+void gpu_train_placement(model_t *m, int *on_dev, size_t *dev_bytes, int *on_cpu, size_t *cpu_bytes,
+                         size_t *budget, bool *budget_set) {
+    train_mtl *t = m ? m->train_gpu : NULL;
+    *on_dev = t ? t->on_dev : 0;
+    *on_cpu = t ? t->on_cpu : 0;
+    *dev_bytes = t ? (size_t)t->dev_bytes : 0;
+    *cpu_bytes = t ? (size_t)t->cpu_bytes : 0;
+    *budget = t ? (size_t)t->budget : 0;
+    *budget_set = t && t->budget_set;
 }
 
 bool gpu_ink2_experts(gpu_ink2 *h, int i13, int i2, int type13, int type2, size_t rb13, size_t rb2, int H, int F,

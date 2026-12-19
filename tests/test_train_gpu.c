@@ -17,7 +17,8 @@
 //
 // R8.21 adds the DeltaNet recurrence's device calls (dn_check below).
 //
-// Skips (not passes) without a CUDA device. Prints each type's throughput.
+// Skips (not passes) without a CUDA device. Prints each type's throughput. A Metal build runs its own arm instead
+// (metal_products_gate, below): the six types with Metal training kernels, both products the CPU's bytes.
 #include "runner.h"
 #include "pmath.h"
 #include "train_lr.h"
@@ -2164,6 +2165,218 @@ static int r829_lr_schedule_checks(void) {
 }
 
 #include "test_stdout.h"
+#ifdef RUNNER_GPU_METAL
+// Metal training, first slice (--train-gpu on the Apple GPU): the weight products of a step on the device, device
+// mode only. For every type with both Metal kernels (k_mv_* forward, k_tmvt_* transposed) and several shapes (a
+// single row and column, a row block's tail, a column tile of 8 and one past it, the CUDA arm's 512 x 100 x 77):
+//   assist      outside device mode gpu_train_mvt declines and leaves dx as it was: RUNNER_TRAIN_GPU promises the
+//               CPU chain's bytes, and no Metal kernel is held to them
+//   transposed  device mode: batch-invariant (a column alone, in a 5-column call and in the whole call, memcmp) and
+//               dx0 + W^T dy within 2^-16 of |dx0| + sum|w dy| of a double-precision reference (mvt_dev_check, the
+//               absolute anchor); a zero start cleared on the device is the zeros sent, bit for bit. The chain must
+//               match the CPU in these cases.
+//   forward     batch-invariant the same way, and within 2^-16 of sum|w x| of the double reference; a type with a
+//               CPU-order forward kernel (k_tmm_neon_*) gives vec_dot's bytes, the CPU trainer's own product, in
+//               every column (required), the others print whether they do
+// with deterministic boundary blocks beside the random ones: each type's extreme codes, its top code, a zero block,
+// the largest and smallest finite fp16 scales (65504, 2^-24). A type without a Metal transposed kernel is declined by
+// both products, so its tensor trains on the CPU whole. The CUDA context's other device calls (DeltaNet, the
+// attention backward, the resident step, the optimizer) are not on Metal: their entries decline, and the trainer
+// runs them on the CPU.
+static void metal_edge_blocks(int type, uint8_t *w, uint64_t nbytes) {
+    size_t ts = ggml_type_size(type), nb = (size_t)(nbytes / ts);
+    for (size_t k = 0; k < nb; k++) {
+        uint8_t *b = w + k * ts;
+        int v = (int)(k % 6);
+        if (type == T_Q8_0) {
+            if (v == 1) memset(b + 2, 127, 32);                  // the top code
+            if (v == 2) memset(b + 2, 0x80, 32);                 // -128, the other extreme
+            if (v == 3) memset(b + 2, 0, 32);                    // a zero block
+            if (v == 4) put16(b, 0x7BFF);                        // the largest fp16 scale
+            if (v == 5) put16(b, 0x0001);                        // the smallest
+        } else if (type == T_Q4_K) {
+            if (v == 1) { memset(b + 4, 0xFF, 140); }            // every scale and min 63, every code 15
+            if (v == 2) { memset(b + 4, 0x00, 140); }            // a zero block (scales, mins, codes 0)
+            if (v == 3) { put16(b, 0x7BFF); put16(b + 2, 0x7BFF); }
+            if (v == 4) { put16(b, 0x0001); put16(b + 2, 0x0001); }
+        } else if (type == T_Q6_K) {
+            if (v == 1) { memset(b, 0xFF, 192); memset(b + 192, 127, 16); }   // code 31, scale 127
+            if (v == 2) { memset(b, 0x00, 192); memset(b + 192, 0x80, 16); }  // code -32, scale -128
+            if (v == 3) put16(b + 208, 0x7BFF);
+            if (v == 4) put16(b + 208, 0x0001);
+        }
+    }
+    if (type == T_F32 || type == T_F16 || type == T_BF16) {
+        size_t es = type == T_F32 ? 4 : 2, n = (size_t)(nbytes / es);
+        for (size_t e = 0; e < n; e += 7) {
+            int v = (int)(e / 7 % 4);
+            if (type == T_F32) {
+                float f = v == 0 ? 65504.0f : v == 1 ? ldexpf(1.0f, -24) : v == 2 ? 0.0f : -1.0f;
+                memcpy(w + 4 * e, &f, 4);
+            } else if (type == T_F16) {
+                put16(w + 2 * e, v == 0 ? 0x7BFF : v == 1 ? 0x0001 : v == 2 ? 0x0000 : 0xBC00);
+            } else {
+                put16(w + 2 * e, v == 0 ? 0x477F : v == 1 ? 0x3380 : v == 2 ? 0x0000 : 0xBF80);
+            }
+        }
+    }
+}
+
+static int metal_products_gate(model_t *m) {
+    static const struct { int type; const char *name; int f16[2]; bool cpu_order; } MT[] = {
+        { T_F32, "f32", {-1, -1}, true }, { T_F16, "f16", {-1, -1}, true }, { T_BF16, "bf16", {-1, -1}, true },
+        { T_Q8_0, "q8_0", {0, -1}, true }, { T_Q4_K, "q4_K", {0, 2}, true }, { T_Q6_K, "q6_K", {208, -1}, true },
+    };
+    static const struct { int n_in, n_out, B; } SH[] = {
+        { 256, 1, 1 }, { 256, 7, 8 }, { 256, 33, 9 }, { 768, 100, 16 }, { 512, 100, 77 },
+        { 77, 5, 9 },   // the float types only: a row past the last 16-element step (the dots' scalar tail)
+    };
+    enum { MAXB = 77, MAXI = 768, MAXO = 100 };
+    float *dy = malloc(sizeof(float) * MAXB * MAXO), *dx0 = malloc(sizeof(float) * MAXB * MAXI);
+    float *dxa = malloc(sizeof(float) * MAXB * MAXI), *dxc = malloc(sizeof(float) * MAXB * MAXI);
+    float *x = malloc(sizeof(float) * MAXB * MAXI), *y = malloc(sizeof(float) * MAXB * MAXO);
+    float *y5 = malloc(sizeof(float) * 5 * MAXO), *y1 = malloc(sizeof(float) * MAXO), *row = malloc(sizeof(float) * MAXI);
+    float *z0 = malloc(sizeof(float) * MAXB * MAXI), *zp = malloc(sizeof(float) * MAXB * MAXI);
+    for (int i = 0; i < MAXB * MAXO; i++) dy[i] = i % 7 == 0 ? 0.0f : frnd();   // the chain's zero skip
+    for (int i = 0; i < MAXB * MAXI; i++) { dx0[i] = frnd(); x[i] = frnd(); }
+    void *keep[64] = {0};
+    int nk = 0;
+    for (size_t k = 0; k < sizeof MT / sizeof *MT; k++) {
+        double worst_t = 0, worst_f = 0;
+        int chain_same = 0, cases = 0, fw_same = 0;
+        for (size_t s = 0; s < sizeof SH / sizeof *SH; s++) {
+            const int n_in = SH[s].n_in, n_out = SH[s].n_out, B = SH[s].B;
+            if (n_in % ggml_block_size(MT[k].type)) continue;   // a shape no row of this type has
+            gguf_tensor w;
+            memset(&w, 0, sizeof w);
+            snprintf(w.name, sizeof w.name, "%s.%dx%d", MT[k].name, n_out, n_in);
+            w.type = (uint32_t)MT[k].type;
+            w.ne[0] = (uint64_t)n_in; w.ne[1] = (uint64_t)n_out;
+            w.scale = 1.0f;
+            w.data = make_rows(MT[k].type, MT[k].f16, n_in, n_out, &w.nbytes);
+            metal_edge_blocks(MT[k].type, (uint8_t *)w.data, w.nbytes);
+            keep[nk++] = w.data;   // the context knows a tensor by its address: keep each alive
+            const size_t nx = (size_t)B * n_in;
+            // the assist declines and touches nothing
+            memcpy(dxa, dx0, sizeof(float) * nx);
+            m->train_dev = false;
+            CHECK(!gpu_train_mvt(m, &w, dy, dxa, n_in, n_out, B) && !memcmp(dxa, dx0, sizeof(float) * nx),
+                  "%s: the assist (not device mode) took the transposed product on Metal", w.name);
+            // transposed, device mode
+            if (B >= 8) {
+                double e = mvt_dev_check(m, &w, dy, dx0, n_in, n_out, B, w.name);
+                if (e > worst_t) worst_t = e;
+            } else {
+                m->train_dev = true;
+                memcpy(dxa, dx0, sizeof(float) * nx);
+                bool ok = gpu_train_mvt(m, &w, dy, dxa, n_in, n_out, B);
+                CHECK(ok, "%s: device-mode transposed declined", w.name);
+                double ew = 0;
+                for (int c = 0; ok && c < B; c++)
+                    for (int i = 0; i < n_in; i++) {
+                        double r = dx0[(size_t)c * n_in + i], a = fabs(r);
+                        for (int j = 0; j < n_out; j++) {
+                            dequant_row(w.type, (const uint8_t *)w.data + (size_t)j * ggml_row_size(w.type, n_in),
+                                        row, n_in);
+                            r += (double)row[i] * dy[(size_t)c * n_out + j];
+                            a += fabs((double)row[i] * dy[(size_t)c * n_out + j]);
+                        }
+                        double e = a > 0 ? fabs(dxa[(size_t)c * n_in + i] - r) / a : 0;
+                        if (e > ew) ew = e;
+                    }
+                CHECK(ew < 1.0 / 65536, "%s: device transposed is not dx0 + W^T dy (%.3g)", w.name, ew);
+                if (ew > worst_t) worst_t = ew;
+                m->train_dev = false;
+            }
+            // Match the CPU chain for this shape.
+            memcpy(dxc, dx0, sizeof(float) * nx);
+            memcpy(dxa, dx0, sizeof(float) * nx);
+            cpu_mvt(&w, dy, dxc, n_in, n_out, B);
+            m->train_dev = true;
+            if (gpu_train_mvt(m, &w, dy, dxa, n_in, n_out, B)) chain_same += !memcmp(dxa, dxc, sizeof(float) * nx);
+            // a zero start cleared on the device is the zeros sent
+            memset(z0, 0, sizeof(float) * nx);
+            memset(zp, 0xFF, sizeof(float) * nx);
+            bool za = gpu_train_mvt(m, &w, dy, z0, n_in, n_out, B), zb = gpu_train_mvt0(m, &w, dy, zp, n_in, n_out, B);
+            CHECK(za && zb && !memcmp(z0, zp, sizeof(float) * nx), "%s: a zero start cleared on the device differs "
+                  "from the zeros sent", w.name);
+            // forward: invariant columns, and the product
+            bool ok = gpu_train_mm(m, &w, x, n_in, y, n_out, n_in, n_out, NULL, B);
+            CHECK(ok, "%s: gpu_train_mm declined", w.name);
+            if (ok && B >= 8) {
+                bool ok5 = gpu_train_mm(m, &w, x + (size_t)3 * n_in, n_in, y5, n_out, n_in, n_out, NULL, 5);
+                CHECK(ok5 && !memcmp(y5, y + (size_t)3 * n_out, sizeof(float) * 5 * n_out),
+                      "%s: forward columns 3..7 differ between a %d- and a 5-column call", w.name, B);
+            }
+            for (int c = 0; ok && c < B; c++) {
+                bool one = gpu_train_mm(m, &w, x + (size_t)c * n_in, n_in, y1, n_out, n_in, n_out, NULL, 1);
+                CHECK(one && !memcmp(y1, y + (size_t)c * n_out, sizeof(float) * n_out),
+                      "%s: forward column %d alone differs from the %d-column call", w.name, c, B);
+                for (int j = 0; j < n_out; j++) {
+                    dequant_row(w.type, (const uint8_t *)w.data + (size_t)j * ggml_row_size(w.type, n_in), row, n_in);
+                    double sum = 0, a = 0;
+                    for (int i = 0; i < n_in; i++) {
+                        sum += (double)row[i] * x[(size_t)c * n_in + i];
+                        a += fabs((double)row[i] * x[(size_t)c * n_in + i]);
+                    }
+                    double e = a > 0 ? fabs(y[(size_t)c * n_out + j] - sum) / a : 0;
+                    if (b_nonfin(y[(size_t)c * n_out + j]) || d_nonfin(sum)) e = 1;
+                    if (e > worst_f) worst_f = e;
+                }
+            }
+            // the CPU trainer's own product: vec_dot, column by column
+            int fw_bad = 0;
+            for (int c = 0; ok && c < B; c++)
+                for (int j = 0; j < n_out; j++) {
+                    float v = vec_dot(w.type, (const uint8_t *)w.data + (size_t)j * ggml_row_size(w.type, n_in),
+                                      x + (size_t)c * n_in, n_in);
+                    fw_bad += memcmp(&v, &y[(size_t)c * n_out + j], 4) != 0;
+                }
+            fw_same += ok && !fw_bad;
+            CHECK(!MT[k].cpu_order || (ok && !fw_bad), "%s: the CPU-order forward differs from vec_dot in %d of %d "
+                  "values", w.name, fw_bad, B * n_out);
+            m->train_dev = false;
+            cases++;
+        }
+        CHECK(cases > 0 && chain_same == cases, "%s: transposed differs from the CPU chain", MT[k].name);
+        CHECK(worst_f < 1.0 / 65536, "%s: forward is not the product (relative error %.3g of sum|w x|)",
+              MT[k].name, worst_f);
+        printf("train-gpu metal %-5s %d shapes: transposed and forward batch-invariant, err %.2g / %.2g of the "
+               "double reference (bound %.2g); transposed the CPU chain's bytes in %d of %d, forward vec_dot's in "
+               "%d of %d%s\n", MT[k].name, cases, worst_t, worst_f, 1.0 / 65536, chain_same, cases, fw_same, cases,
+               MT[k].cpu_order ? " (required: the CPU-order kernel)" : "");
+    }
+    // a type with no Metal transposed kernel is declined by both products (its tensor trains on the CPU whole)
+    {
+        gguf_tensor w;
+        memset(&w, 0, sizeof w);
+        snprintf(w.name, sizeof w.name, "q4_0.declined");
+        w.type = T_Q4_0; w.ne[0] = 256; w.ne[1] = 4; w.scale = 1.0f;
+        int f16[2] = {0, -1};
+        w.data = make_rows(T_Q4_0, f16, 256, 4, &w.nbytes);
+        keep[nk++] = w.data;
+        m->train_dev = true;
+        CHECK(!gpu_train_mm(m, &w, x, 256, y, 4, 256, 4, NULL, 1) &&
+              !gpu_train_mvt(m, &w, dy, dxa, 256, 4, 1), "q4_0: a type with no Metal transposed kernel was taken");
+        m->train_dev = false;
+        int on_dev, on_cpu; size_t db, cb, bud; bool bs;
+        gpu_train_placement(m, &on_dev, &db, &on_cpu, &cb, &bud, &bs);
+        CHECK(on_cpu == 1 && cb == w.nbytes, "the declined tensor is not counted on the CPU (%d, %zu bytes)",
+              on_cpu, cb);
+        printf("train-gpu metal: %d tensors on the device (%zu bytes), %d on the CPU (a type with no Metal "
+               "transposed kernel)\n", on_dev, db, on_cpu);
+    }
+    printf("train-gpu metal: the CUDA context's DeltaNet, attention backward, resident step and optimizer are not "
+           "on Metal; the trainer runs them on the CPU\n");
+    gpu_train_free(m);
+    for (int i = 0; i < nk; i++) free(keep[i]);
+    free(dy); free(dx0); free(dxa); free(dxc); free(x); free(y); free(y5); free(y1); free(row); free(z0); free(zp);
+    if (g_fail) { printf("train-gpu: FAILED\n"); return 1; }
+    printf("train-gpu: ok\n");
+    return 0;
+}
+#endif
+
 int main(void) {
     test_stdout_by_line();
     f16_init();
@@ -2181,6 +2394,9 @@ int main(void) {
         printf("train-gpu: no CUDA device, skipping (not passing)\n");
         return 0;
     }
+#ifdef RUNNER_GPU_METAL
+    return metal_products_gate(&m);   // the Metal context's own arm (above); the rest is CUDA's
+#endif
     // 77 positions: two of k_tmvt's 64-position tiles and three of k_tmmw's
     // 32-column tiles, each with a remainder
     enum { N_IN = 512, N_OUT = 100, B = 77 };   // 100 rows: a partial row block

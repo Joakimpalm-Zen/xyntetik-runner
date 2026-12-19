@@ -1677,7 +1677,8 @@ $(TEST_MVT): $(TEST_MVT_SRC) $(HDR) test.gguf test-q8.gguf test-bf16.gguf
 
 # R8.19: the training context's products for every weight type on random
 # blocks: the transposed product the CPU chain's bytes, the forward product
-# batch-invariant (skips without a CUDA device)
+# batch-invariant; on a Metal build its Metal arm (the six types with Metal
+# training kernels, both products the CPU's bytes); skips without a device
 TEST_TRAIN_GPU_SRC = tests/test_train_gpu.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o $(QUANTS_OBJ) \
                   $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o $(GPU_OBJ) $(TRAIN_LR_OBJ)
 $(TEST_TRAIN_GPU): $(TEST_TRAIN_GPU_SRC) $(HDR) tests/dn_ref.h tests/attn_ref.h
@@ -4768,8 +4769,8 @@ test-gates-core-run:
 	@# central differences hold its gradient only if the taped forward and
 	@# the recompute see the same values. Forward rounds (and the head's rows
 	@# with them) of 5 against the recompute's 14-position window, so a
-	@# product whose columns depend on the batch shows. Skips without a CUDA
-	@# device.
+	@# product whose columns depend on the batch shows. Runs on a CUDA device,
+	@# or on Metal (the weight products alone there); skips without either.
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD)
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-q8.gguf test-lora-q8.full.gguf
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-qk.gguf test-lora-qk.full.gguf
@@ -4785,6 +4786,12 @@ test-gates-core-run:
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-moe-train.moe4-train-nonorm.gguf test-lora-moe4n.full.gguf strict
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-g4v.gguf test-lora-g4v.full.gguf
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-es8.gguf test-lora-es8.full.gguf stiff
+ifeq ($(GPU_SRC),src/metal.m)
+	@# Metal training, its first families: Apertus's gate-less xIELU FFN in
+	@# device mode (the CPU lines above have both fixtures)
+	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-apertus-train.gguf test-lora-apertus.full.gguf
+	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-apertus-wide.gguf test-lora-apertus-wide.full.gguf stiff
+endif
 	./$(TEST_MVT)
 	./$(TEST_MVT) test-q8.gguf
 	./$(TEST_MVT) test-bf16.gguf

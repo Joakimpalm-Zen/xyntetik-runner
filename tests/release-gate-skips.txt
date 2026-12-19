@@ -403,6 +403,15 @@ pytest | darwin:metal | tests/test_tc_route_label.py::test_the_label_names_the_r
 pytest | darwin:metal | tests/test_tc_spark_promotion.py::test_q4_k_takes_the_tensor_cores_by_default_and_q5_0_does_not | needs a CUDA device | platform: the case is a CUDA host's; this host runs Metal
 pytest | darwin:metal | tests/test_tc_spark_promotion.py::test_the_opt_out_holds_the_default_route | needs a CUDA device | platform: the case is a CUDA host's; this host runs Metal
 pytest | darwin:metal | tests/test_tc_spark_promotion.py::test_a_type_the_row_did_not_exercise_stays_off | needs a CUDA device | platform: the case is a CUDA host's; this host runs Metal
+pytest | linux:cuda, win32:cuda | tests/test_train.py::test_train_gpu_on_metal_matches_cpu_within_rounding[[]base] | the Metal backend's training products | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_train.py::test_train_gpu_on_metal_matches_cpu_within_rounding[[]gemma4] | the Metal backend's training products | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_train.py::test_train_gpu_on_metal_matches_cpu_within_rounding[[]qwen35] | the Metal backend's training products | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_train.py::test_train_gpu_on_metal_matches_cpu_within_rounding[[]clef] | the Metal backend's training products | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_train.py::test_train_gpu_on_metal_matches_cpu_within_rounding[[]moe-renorm] | the Metal backend's training products | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_train.py::test_metal_failure_returns_each_tensor_to_the_cpu | the Metal backend's training products | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_train.py::test_train_gpu_on_metal_matches_cpu_within_rounding[[]q8_0] | the Metal backend's training products | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_train.py::test_train_gpu_on_metal_matches_cpu_within_rounding[[]apertus] | the Metal backend's training products | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_train.py::test_metal_keeps_the_byte_exact_assist_on_the_cpu | the Metal backend's training products | platform: the case is the Metal backend's; this host runs CUDA
 pytest | darwin:metal | tests/test_train.py::test_train_gpu_matches_cpu_within_rounding[[]base] | no usable CUDA device | platform: the case is a CUDA host's; this host runs Metal
 pytest | darwin:metal | tests/test_train.py::test_train_gpu_matches_cpu_within_rounding[[]q8_0] | no usable CUDA device | platform: the case is a CUDA host's; this host runs Metal
 pytest | darwin:metal | tests/test_train.py::test_train_gpu_matches_cpu_within_rounding[[]gemma4] | no usable CUDA device | platform: the case is a CUDA host's; this host runs Metal
@@ -411,7 +420,6 @@ pytest | darwin:metal | tests/test_train.py::test_train_gpu_matches_cpu_within_r
 pytest | darwin:metal | tests/test_train.py::test_train_gpu_matches_cpu_within_rounding[[]moe-renorm] | no usable CUDA device | platform: the case is a CUDA host's; this host runs Metal
 pytest | darwin:metal | tests/test_train.py::test_train_gpu_matches_cpu_within_rounding[[]apertus] | no usable CUDA device | platform: the case is a CUDA host's; this host runs Metal
 pytest | darwin:metal | tests/test_train.py::test_train_gpu_failed_moment_pull_keeps_the_previous_checkpoint | no usable CUDA device | platform: the case is a CUDA host's; this host runs Metal
-pytest | darwin:metal | tests/test_train.py::test_train_gpu_budget_decides_and_reproduces_the_split | no usable CUDA device | platform: the case is a CUDA host's; this host runs Metal
 pytest | darwin:metal | tests/test_train.py::test_gpu_training_matches_cpu_bytes | no CUDA device engaged | platform: the case is a CUDA host's; this host runs Metal
 pytest | darwin:metal | tests/test_train.py::test_gpu_training_matches_cpu_bytes_on_moe_experts[[]moe-renorm] | no CUDA device engaged | platform: the case is a CUDA host's; this host runs Metal
 pytest | darwin:metal | tests/test_train.py::test_gpu_training_matches_cpu_bytes_on_moe_experts[[]moe-no-renorm] | no CUDA device engaged | platform: the case is a CUDA host's; this host runs Metal

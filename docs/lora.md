@@ -56,7 +56,7 @@ the design, numerical contracts and gates are in
 | Checkpoints | Writes the adapter every N steps | `--save-every N` |
 | Continue an adapter | Trains an existing adapter further, and records which one | `runner train` with `--lora` |
 | CUDA training assist | Runs the backward's largest products on an NVIDIA GPU, same bytes | `RUNNER_TRAIN_GPU=1` |
-| GPU training | Runs every weight product of a step on an NVIDIA GPU, within rounding of a CPU run | `--train-gpu` |
+| GPU training | Runs supported weight products on CUDA or Metal and records the device split | `--train-gpu` |
 | Trainer logprobs | Reports the logprob of every target token each step trains on | `--logprobs FILE` |
 | Preference training | DPO from chosen and rejected answers, with no second model copy | `runner train --dpo`, `--dpo-beta` |
 | Distillation | Fits the adapter to a teacher's distributions instead of a text, to bring a quantized file back toward its parent | `--teacher`, `scripts/kd-teacher.py` |
@@ -78,8 +78,8 @@ Adapters suit small, targeted datasets: a tool habit, a format, a house style,
 on the order of hundreds of examples and hundreds of steps. This is not an
 instrument for pretraining or for large corpora.
 
-Training runs one example per step, on the CPU, or with every weight product
-on an NVIDIA GPU under `--train-gpu`. A step takes about 15 s for a 4B model
+Training runs one example per step. The default is CPU. Use `--train-gpu`
+to offload weight products to CUDA or Metal. A step takes about 15 s for a 4B model
 on 12 threads of a many-core CPU host, and about ten seconds for a 7B on a
 consumer GPU with `--train-gpu` (Qwen2.5-7B Q4_K_M on an RTX 3070: 9.4 s per
 step against 90 s for the CPU trainer on the same 4 threads). The published Qwen3-4B
@@ -247,7 +247,28 @@ weight once per 16 positions (`RUNNER_TRAIN_ROWS`).
 
 ### Training on the GPU (`--train-gpu`)
 
-`--train-gpu` runs every weight product of a step on an NVIDIA GPU: the
+#### Metal
+
+On Apple silicon with macOS 15 or later, use `runner train DATA -m MODEL
+--train-gpu --out adapter.gguf`. Runner uses Metal for the forward pass,
+recomputation and transposed weight products of supported tensors. The
+attention backward pass, Gated DeltaNet recurrence and AdamW optimizer
+stay on CPU. The model's training restrictions still apply. In particular,
+OLMo 2 and 3 need CPU training and Inkling 2 Mini keeps its CPU route.
+
+Metal reads the mapped weights directly when possible. The weight budget
+defaults to the device's recommended working set. Use `--gpu-budget BYTES`
+to lower it. Unsupported, scaled and over-budget tensors stay on CPU.
+If a product fails, the CPU computes it and takes over that tensor.
+Check `products.device`, `tensors_on_device` and `tensors_on_cpu` in
+`adapter.gguf.train.json` for the split. Zero device tensors means no
+weight products remained on Metal. A GPU run has the
+`gpu-within-tolerance` determinism class and cannot use byte-exact replay.
+The separate `RUNNER_TRAIN_GPU=1` assist leaves training on CPU here.
+
+#### CUDA
+
+On NVIDIA GPUs, `--train-gpu` runs every weight product of a step on the device. It runs the
 forward, the heads, the backward's recompute and its transposed products, for
 every weight type, with the weights uploaded once and cached for the run. On
 Qwen3.5 and Clef the Gated DeltaNet recurrence runs there too: the forward's,
@@ -422,9 +443,9 @@ the budget is the device's free memory at the start, less 512 MB;
 recorded `budget_bytes` as `--gpu-budget`: the same budget gives the
 same split, and the same split gives the same bits.
 
-The budget is reserved on the device at the start, so a run either gets it
-or stops with an error before training. Without a CUDA build and an NVIDIA
-GPU, `--train-gpu` is an error, not a CPU run. There is no Metal equivalent.
+CUDA reserves the budget at the start. If the reservation fails, training
+stops with an error. Both CUDA and Metal require a usable device to enter
+GPU training mode.
 
 ### The CUDA training assist
 

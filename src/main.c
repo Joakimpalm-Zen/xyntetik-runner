@@ -1572,7 +1572,7 @@ static void usage_attest_verb_to(FILE *f, const char *verb) {
 }
 
 // `runner train DATA -m MODEL ...`: AdamW LoRA training on the CPU, or on a
-// CUDA GPU with --train-gpu. The short option names below are rewritten to
+// CUDA GPU or (its weight products) the Apple GPU with --train-gpu. The short option names below are rewritten to
 // the runner's training flags (cli_expand_subcommand).
 static void usage_train_to(FILE *f) {
     fprintf(f,
@@ -1622,12 +1622,13 @@ static void usage_train_to(FILE *f) {
         "  --kill-at S --kill-metric LABEL --kill-min-rel R  at step S stop\n"
         "                 (exit 3) unless LABEL's loss fell by R from step 0\n"
         "  --stop-file F  after a step, if F exists: save and exit 75\n"
-        "  --train-gpu    every weight product of a step (and a Gated DeltaNet\n"
-        "                 model's recurrence) on a CUDA GPU. The adapter\n"
-        "                 matches a CPU run within tolerance, not byte for byte\n"
+        "  --train-gpu    run supported weight products on CUDA or Metal.\n"
+        "                 CUDA also runs the Gated DeltaNet recurrence.\n"
+        "                 Adapter bytes can differ from a CPU run.\n"
         "  --gpu-budget BYTES  the device memory --train-gpu's weights may\n"
-        "                 take (default: the free memory); which weights fit\n"
-        "                 decides the adapter's bits, the record names it\n"
+        "                 take (default: the free memory, or Metal's working\n"
+        "                 set); which weights fit decides the adapter's bits,\n"
+        "                 the record names it\n"
         "  --full         train every dense projection (attn q/k/v/o, ffn\n"
         "                 gate/up/down) of an F32 file, not an adapter: --out\n"
         "                 is a variant with the -m file's layout and every other\n"
@@ -2805,7 +2806,7 @@ typedef struct {
     const char *train_resume, *stop_file, *kill_metric;
     const char *eval_spec[8];
     const char *recipe_flag;   // the first R8.17 flag given, for refusals
-    bool train_gpu;            // R8.19 --train-gpu: every product on CUDA
+    bool train_gpu;            // --train-gpu: CUDA or Metal products
     bool gpu_requested;        // explicit --gpu auto or positive layer count
     bool train_full;           // R8.25.2 --train-full: every dense projection, no adapter
     bool train_kv_f32;         // R8.25.2 --train-kv-f32: an f32 KV cache for a training run
@@ -5978,12 +5979,19 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
         if (!gpu_train_init(&rt->m)) {
             // a budget the device cannot give has said so itself
             if (rt->m.train_gpu_err != 2)
+#ifdef RUNNER_GPU_METAL
+                fprintf(stderr, "error: --train-gpu needs a usable Metal GPU (macOS 15 or "
+                        "later); none is usable here\n");
+#else
                 fprintf(stderr, "error: --train-gpu needs a CUDA build and an "
                         "NVIDIA GPU; none is usable here\n");
+#endif
             return false;
         }
         rt->m.train_dev = true;
+#ifndef RUNNER_GPU_METAL
         model_train_pin_scratch(&rt->m);   // R8.24.1: faster copies only
+#endif   // Metal: the host's memory is the device's (unified), nothing to pin
         return true;
     }
     // D8 slice 2, opt-in: run the backward's transposed matvec on the
@@ -5993,9 +6001,20 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
     // (no CUDA) just stays on the CPU without a word beyond this one.
     {
         const char *tg = getenv("RUNNER_TRAIN_GPU");
+#ifdef RUNNER_GPU_METAL
+        // The assist's adapter is the CPU's byte for byte because its CUDA
+        // kernel is the CPU chain's; no Metal kernel is held to that chain, so
+        // a Metal build keeps the assist's product on the CPU (--train-gpu
+        // runs the products on Metal, within tolerance)
+        if (tg && *tg && strcmp(tg, "0") != 0)
+            fprintf(stderr, "train-gpu: no usable CUDA device for RUNNER_TRAIN_GPU's byte-exact "
+                    "product (no Metal kernel is held to the CPU's chain; --train-gpu runs the "
+                    "products on Metal within tolerance) — training on the CPU\n");
+#else
         if (tg && *tg && strcmp(tg, "0") != 0 && !gpu_train_init(&rt->m))
             fprintf(stderr, "train-gpu: no usable CUDA device — "
                     "training on the CPU\n");
+#endif
     }
     return true;
 }
@@ -6933,9 +6952,9 @@ static bool train_common_reasons(sbuf *why) {
 // decides its bytes is in the record and is the same on every ISA: no RUNNER_
 // switch outside the inert set, and a build whose source is a clean commit.
 static const char *train_determinism(const cli_opts *o, const cli_run *rt,
-                                     const train_teacher *tt, bool cuda_products, sbuf *why) {
+                                     const train_teacher *tt, bool device_products, sbuf *why) {
     if (rt->m.train_dev) {
-        train_reason(why, cuda_products ? "--train-gpu: products ran on the GPU"
+        train_reason(why, device_products ? "--train-gpu: products ran on the GPU"
                     : "--train-gpu: device mode was on; no product was recorded on the device");
         return "gpu-within-tolerance";
     }
@@ -6991,7 +7010,7 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
         gpu_train_dn_counts(&rt->m, &dn_dev, &dn_failed);
         gpu_train_attn_counts(&rt->m, &ab_dev, &ab_failed);
     }
-    bool cuda_products = on_dev > 0 || dn_dev > 0 || ab_dev > 0
+    bool device_products = on_dev > 0 || dn_dev > 0 || ab_dev > 0
                       || rt->m.train_res_steps > 0 || rt->m.train_res_adam_steps > 0;
     // The running binary's own hash and build identity, so a report tells
     // "same executable" from "same source": determinism is artifact-level (same
@@ -7054,7 +7073,7 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
     sb_lit(&rec, "},");   // close the build object
     train_record_platform_json(&rec, host_libc, host_version);
     sb_lit(&rec, ",\"determinism\":\"");
-    const char *word = train_determinism(o, rt, tt, cuda_products, &why);
+    const char *word = train_determinism(o, rt, tt, device_products, &why);
     sb_lit(&rec, word);
     sb_lit(&rec, "\"");
     if (why.n) {
@@ -7156,14 +7175,19 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
     // R8.19: a device-mode run names its device; its adapter is the CPU's
     // within tolerance, so a reader comparing two records must know
     if (rt->m.train_dev) {
-        char gname[128] = "CUDA GPU";
+        // the build's device: CUDA, or (Metal training) the Apple GPU
+        const char *dev_word = !strcmp(FIT_GPU_BACKEND, "metal") ? "Metal" : "CUDA";
+        char gname[128];
+        snprintf(gname, sizeof gname, "%s GPU", dev_word);
         gpu_available(gname, (int)sizeof gname);
-        if (cuda_products)
-            fprintf(stderr, "train-gpu: training products ran on CUDA (%d weight tensors on the device); "
-                    "the adapter matches a CPU run within tolerance, with possible byte differences\n", on_dev);
+        if (device_products)
+            fprintf(stderr, "train-gpu: training products ran on %s (%d weight tensors on the device); "
+                    "the adapter matches a CPU run within tolerance, with possible byte differences\n",
+                    dev_word, on_dev);
         else
             fprintf(stderr, "train-gpu: device mode was on; no product was recorded on the device\n");
-        sb_lit(&rec, "\"products\":{\"device\":\"cuda\",\"name\":\"");
+        sb_fmt(&rec, "\"products\":{\"device\":\"%s\",\"name\":\"",
+               !strcmp(FIT_GPU_BACKEND, "metal") ? "metal" : "cuda");
         sb_esc(&rec, gname, strlen(gname));
         // which weights the device held: a tensor the VRAM budget kept on the
         // CPU takes the CPU's order, so two runs whose free VRAM differed can
@@ -7176,7 +7200,8 @@ static bool train_record(cli_opts *o, cli_run *rt, const char *load_path,
                      "\"deltanet_device_calls\":%ld,\"deltanet_failed_calls\":%ld,"
                      "\"attention_device_calls\":%ld,\"attention_failed_calls\":%ld,"
                      "\"resident_steps\":%ld,\"resident_adam_steps\":%ld},",
-               (unsigned long long)bud, bud_set ? "--train-gpu-budget" : "free memory",
+               (unsigned long long)bud, bud_set ? "--train-gpu-budget"
+                   : !strcmp(FIT_GPU_BACKEND, "metal") ? "device working set" : "free memory",
                on_dev, (unsigned long long)dev_b, on_cpu, (unsigned long long)cpu_b,
                dn_dev, dn_failed, ab_dev, ab_failed, rt->m.train_res_steps,
                rt->m.train_res_adam_steps);
