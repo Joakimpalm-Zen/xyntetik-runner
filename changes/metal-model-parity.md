@@ -23,3 +23,5 @@
   against the training budget.
   Granite 4.0 H and dense Nemotron-H can serve LoRA adapters on CPU and
   Metal, including the Mamba-2 input and output projections.
+  Granite 4.0 H also trains adapters on CPU and Metal. The backward pass
+  recomputes the recurrent state from checkpoints within each window.

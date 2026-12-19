@@ -1,5 +1,7 @@
-"""LoRA adapters on the Mamba-2 hybrids (granitehybrid: Granite 4.0 H; nemotron_h: Nemotron Nano 9B v2), served on
-the CPU and on the Apple GPU.
+"""LoRA serving on Granite 4.0 H and Nemotron-H, plus CPU and Metal training on Granite.
+
+The gradient tests cover the Mamba-2 scan, causal convolution, time steps
+and grouped normalization with dense and sparse feed-forward layers.
 
 A Mamba-2 block takes adapters on its in_proj (ssm_in) and out_proj (ssm_out) under those names; the attention
 blocks take theirs on q/k/v/output, and the FFN (granite's gated SiLU, nemotron_h's gate-less squared-ReLU MLP) on
@@ -12,14 +14,17 @@ The absolute anchor: make-test-lora.py merges W += (alpha / r) B A into the base
 merged file, served without an adapter, is what base plus adapter must score.
 """
 import json
+import math
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
 RUNNER = ROOT / ("runner.exe" if sys.platform == "win32" else "runner")
 TEXT = "the quick brown fox jumps over the lazy dog and then the dog sleeps under the old oak tree"
 ROUTES = {"solo": {"RUNNER_SCORE_CHUNKED": "0"},
@@ -41,7 +46,12 @@ def fx(tmp_path_factory):
                                                       env={**os.environ, **(env or {})})
     gen("make-test-hybrid.py", d / "granite", "--dense", "--rope", env={"HYBRID_TEST_AMP": "1"})
     gen("make-test-nemotron.py", d / "nemotron")
-    out = {"granite": d / "granite.gguf", "nemotron": d / "nemotron.gguf"}
+    gen("make-test-hybrid.py", d / "sparse", env={"HYBRID_TEST_AMP": "1"})
+    dense42 = d / "granite42.gguf"
+    gen("make-test-model.py", "--granite", dense42)
+    out = {"granite": d / "granite.gguf", "nemotron": d / "nemotron.gguf", "sparse": d / "sparse.gguf",
+           "granite42": dense42, "corpus": d / "corpus.txt"}
+    out["corpus"].write_text("the runner trains the adapter and the adapter learns the corpus. " * 4)
     for k in ("granite", "nemotron"):
         gen("make-test-lora.py", out[k], d / f"ad-{k}", env={"LORA_TARGETS": "mamba2"})
         out[k + "-adapter"] = d / f"ad-{k}.adapter.gguf"
@@ -84,6 +94,7 @@ def test_info_adapter_serves_the_mamba2_hybrids(fx, shape):
     assert p.returncode == 0, p.stderr.decode(errors="replace")[-600:]
     info = json.loads(next(l for l in p.stdout.decode().splitlines() if l.startswith("{")))
     assert info["adapter_serving"]["supported"] is True, info
+    assert info["training"]["supported"] is (shape == "granite"), info
     assert info["adapter_serving"]["device_kernels"] == ("metal" if _metal() else None), info
 
 
@@ -151,3 +162,64 @@ def test_mamba2_experts_leave_the_mixer_adapter_live(tmp_path, arch):
         scores, route, err = _score(base, tmp_path / "served.json", gpu, "--lora", tmp_path / "ad.adapter.gguf")
         assert route["backend"] == ("metal" if metal and gpu == "99" else "cpu"), err[-800:]
         assert _gap(scores, merged) < 1e-4
+
+
+def _train(fx, shape, out, *extra):
+    p = _run(["train", fx["corpus"], "-m", fx[shape], "--steps", "4", "--save-every", "2", "--lr", "3e-3",
+              "-s", "19", "-t", "2", "--train-ctx", "16", "--out", out, *extra],
+             env={"RUNNER_TRAIN_PROF": "1"}, timeout=300)
+    err = p.stderr.decode(errors="replace")
+    assert p.returncode == 0, err[-800:]
+    rec = json.loads(pathlib.Path(str(out) + ".train.json").read_text())
+    return pathlib.Path(out).read_bytes(), [json.loads(l)["loss"] for l in p.stdout.splitlines() if l], err, rec
+
+
+def _slots(path):
+    from gguf_fixture import read_header
+    with open(path, "rb") as f:
+        _, tensors, _ = read_header(f)
+    return {n.rsplit(".", 2)[0] for n, *_ in tensors if n.startswith("blk.")}
+
+
+@pytest.mark.parametrize("shape", ["granite", "sparse", "granite42"])
+def test_cpu_trains_and_resumes(fx, tmp_path, shape):
+    """The adapter covers the Mamba-2 blocks' ssm_in and ssm_out (and every other projection the file has),
+    resumes from the step-2 checkpoint bit for bit, and moves the scores when served."""
+    out = tmp_path / "a.gguf"
+    adapter, losses, _, _ = _train(fx, shape, out)
+    assert len(losses) == 4 and all(math.isfinite(x) for x in losses), losses
+    if shape != "granite42":
+        assert {"blk.0.ssm_in", "blk.0.ssm_out"} <= _slots(out), _slots(out)
+    resumed, tail, _, _ = _train(fx, shape, tmp_path / "r.gguf", "--resume", str(out) + ".step-00002")
+    assert tail == losses[2:] and resumed == adapter
+    base, _, _ = _score(fx[shape], tmp_path / "base.json", "off")
+    served, _, _ = _score(fx[shape], tmp_path / "served.json", "off", "--lora", out)
+    assert _gap(base, served) > 1e-6, _gap(base, served)
+
+
+@pytest.mark.parametrize("shape", ["sparse", "granite42", "granite"])
+def test_metal_trains_on_the_device(fx, tmp_path, shape):
+    """Match CPU bytes, resume the same run and serve the trained adapter on Metal."""
+    if not _metal():
+        pytest.skip("no Metal backend on this machine")
+    cpu, lc, _, _ = _train(fx, shape, tmp_path / "cpu.gguf")
+    gpu, lg, err, rec = _train(fx, shape, tmp_path / "gpu.gguf", "--train-gpu")
+    counts = re.findall(r"device: mm [0-9.]+s/(\d+) \(kernel [0-9.]+\) mvt [0-9.]+s/(\d+)", err)
+    assert counts and all(int(a) > 0 and int(b) > 0 for a, b in counts), err[-800:]
+    prod = rec["products"]
+    assert prod["device"] == "metal" and prod["tensors_on_device"] > 0 and prod["tensors_on_cpu"] == 0, prod
+    assert len(lg) == 4 and lg == lc and gpu == cpu
+    resumed, tail, _, _ = _train(fx, shape, tmp_path / "r.gguf", "--train-gpu", "--resume",
+                                 str(tmp_path / "gpu.gguf") + ".step-00002")
+    assert tail == lg[2:] and resumed == gpu
+    for route_name in ("solo", "chunked"):
+        env = ROUTES[route_name]
+        c, _, _ = _score(fx[shape], tmp_path / "c.json", "off", "--lora", tmp_path / "gpu.gguf", env=env)
+        g, route, serr = _score(fx[shape], tmp_path / "g.json", "99", "--lora", tmp_path / "gpu.gguf", env=env)
+        assert route["backend"] == "metal" and "adapter on device" in serr, serr[-800:]
+        assert route["gpu_layers"] == route["layers"] and not route["fallback"]
+        if route_name == "chunked":
+            assert route["paths"]["keep"]["rows_max"] > 1, route
+        else:
+            assert set(route["paths"]) == {"solo"}, route
+        assert _gap(c, g) < 1e-4, (route_name, _gap(c, g))

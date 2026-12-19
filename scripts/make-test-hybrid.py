@@ -137,7 +137,9 @@ elif ARCH == "nemotron_h_moe":
     # two MoE layers so its post-prune expert counts can deliberately disagree.
     LAYER_FF = [0, 0, FF_EXP, FF_EXP] if PRUNE_FIXTURE else [0, 0, FF_EXP]
 else:
-    LAYER_KV = [0, KV]
+    # HYBRID_TEST_EXTRA_SSM=1: a third block, a second Mamba-2 one after the attention (SSM, attention, SSM), so a
+    # sparse file still has adapters on every kind of block a LoRA gradient gate counts (16 buffers)
+    LAYER_KV = [0, KV, 0] if os.environ.get("HYBRID_TEST_EXTRA_SSM") == "1" else [0, KV]
     LAYER_FF = None
 LAYERS = len(LAYER_KV)
 

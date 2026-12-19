@@ -1079,10 +1079,18 @@ or f32 KV. Check the estimated workspace in `--info fit` before increasing
 `--train-ctx`. Training uses the trunk and refuses MTP, full-weight updates,
 distillation, DPO and device training.
 
+On Granite 4.0 H, LoRA trains the Mamba-2 input and output projections
+(`ssm_in` and `ssm_out`), attention and dense feed-forward projections.
+The backward pass recomputes recurrent states in segments from saved
+checkpoints. On Metal, `--train-gpu` runs the supported weight products.
+The CPU handles the convolution, scan, normalization and optimizer.
+On sparse Granite H blocks, gradients pass through the frozen router,
+selected experts and shared expert.
+
 The trainer refuses adapters on the experts themselves and architectures
 with group-limited routing, router or expert biases other than the
 selection bias, or gate-less shared experts. It also
-refuses Mamba-2 hybrids (Granite 4.0 H, Nemotron-H), Qwen3.5-family DeltaNet
+refuses Nemotron-H, Qwen3.5-family DeltaNet
 MoE, gpt-oss's clamped SwiGLU FFN, LayerNorm (StableLM), and the derived-K
 and ring KV caches.
 `--info adapter` gives the reason for the model you have.

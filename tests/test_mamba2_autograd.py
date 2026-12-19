@@ -1,0 +1,169 @@
+"""Granite dense and hybrid LoRA gradients against a dense PyTorch reference.
+
+Express the Mamba-2 scan as a causal matrix over all token pairs in
+float64. This avoids the runner's state updates, checkpoint recomputation
+and explicit backward recurrence. Differentiate the merged model with
+respect to every low-rank factor.
+"""
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+torch = pytest.importorskip("torch")
+from test_deltanet_autograd import T, read_gguf, rms, runner_grads  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+F = torch.nn.functional
+
+
+def mixer(y, cfg, w):
+    heads = cfg["ssm.time_step_rank"]
+    groups = cfg["ssm.group_count"]
+    state = cfg["ssm.state_size"]
+    inner = cfg["ssm.inner_size"]
+    kernel = cfg["ssm.conv_kernel"]
+    group_width = state * groups
+    channels = inner + 2 * group_width
+    z, xbc, raw_dt = (y @ w["ssm_in.weight"].T).split([inner, channels, heads], -1)
+    convolved = F.conv1d(F.pad(xbc.T[None], (kernel - 1, 0)), w["ssm_conv1d.weight"][:, None],
+                         w["ssm_conv1d.bias"], groups=channels)
+    x, b, c = F.silu(convolved[0].T).split([inner, group_width, group_width], -1)
+    b, c = (t.reshape(T, groups, state).repeat_interleave(heads // groups, 1) for t in (b, c))
+    dt = F.softplus(raw_dt + w["ssm_dt.bias"])
+    # The contribution from j to i decays at j+1 through i, inclusive.
+    prefix = (dt * w["ssm_a"].flatten()).cumsum(0).T
+    log_decay = prefix[:, :, None] - prefix[:, None, :]
+    future = torch.ones(T, T, dtype=torch.bool).triu(1)
+    decay = log_decay.masked_fill(future, -torch.inf).exp()
+    weights = torch.einsum("ihs,jhs->hij", c, b) * decay * dt.T[:, None, :]
+    x = x.reshape(T, heads, -1)
+    values = torch.einsum("hij,jhd->ihd", weights, x) + x * w["ssm_d"].reshape(1, heads, 1)
+    gated = (values.flatten(1) * F.silu(z)).reshape(T, groups, -1)
+    normed = rms(gated, w["ssm_norm.weight"].reshape(groups, -1), cfg["attention.layer_norm_rms_epsilon"])
+    return normed.flatten(1) @ w["ssm_out.weight"].T
+
+
+def attention(y, cfg, w, kv):
+    heads = cfg["attention.head_count"]
+    hd = cfg.get("attention.key_length", cfg["embedding_length"] // heads)
+    q = (y @ w["attn_q.weight"].T).view(T, heads, hd)
+    k = (y @ w["attn_k.weight"].T).view(T, kv, hd)
+    v = (y @ w["attn_v.weight"].T).view(T, kv, hd)
+    if cfg.get("rope.scaling.finetuned", True):
+        freq = cfg["rope.freq_base"] ** (-torch.arange(0, hd, 2, dtype=y.dtype) / hd)
+        angles = torch.arange(T)[:, None, None] * freq
+        rot = torch.polar(torch.ones_like(angles), angles)
+
+        def rotate(t):
+            pairs = torch.view_as_complex(t.reshape(T, -1, hd // 2, 2))
+            return torch.view_as_real(pairs * rot).flatten(2)
+
+        q, k = rotate(q), rotate(k)
+    k, v = (t.repeat_interleave(heads // kv, 1) for t in (k, v))
+    scores = torch.einsum("ihd,jhd->hij", q, k) * cfg.get("attention.scale", hd ** -0.5)
+    probs = scores.masked_fill(torch.ones(T, T, dtype=torch.bool).triu(1), -torch.inf).softmax(-1)
+    return torch.einsum("hij,jhd->ihd", probs, v).flatten(1) @ w["attn_output.weight"].T
+
+
+def experts(y, w, count):
+    scores, ids = (y @ w["ffn_gate_inp.weight"].T).topk(count)
+    # Compute all experts and select their outputs. The shared expert has unit weight.
+    logits = torch.einsum("td,ehd->teh", y, w["ffn_gate_exps.weight"])
+    values = torch.einsum("td,ehd->teh", y, w["ffn_up_exps.weight"])
+    outputs = torch.einsum("teh,edh->ted", F.silu(logits) * values, w["ffn_down_exps.weight"])
+    chosen = outputs[torch.arange(T)[:, None], ids]
+    shared = F.silu(y @ w["ffn_gate_shexp.weight"].T) * (y @ w["ffn_up_shexp.weight"].T)
+    return (chosen * scores.softmax(-1).unsqueeze(-1)).sum(1) + shared @ w["ffn_down_shexp.weight"].T
+
+
+def reference(base, adapter=None):
+    info, weights = read_gguf(base)
+    arch = info["general.architecture"]
+    cfg = {k.removeprefix(arch + "."): v for k, v in info.items() if k.startswith(arch + ".")}
+    factors = {}
+    if adapter is not None:
+        meta, factors = read_gguf(adapter)
+        for t in factors.values():
+            t.requires_grad_()
+        for name, a in factors.items():
+            if name.endswith(".lora_a"):
+                key = name[:-7]
+                b = factors[key + ".lora_b"]
+                weights[key] = weights[key] + (meta["adapter.lora.alpha"] / len(a)) * (b @ a)
+    emb = weights["token_embd.weight"]
+    tokens = [3 + (i * 7) % (len(emb) - 4) for i in range(T)]
+    x = emb[tokens] * cfg.get("embedding_scale", 1.0)
+    eps = cfg["attention.layer_norm_rms_epsilon"]
+    counts = cfg["attention.head_count_kv"]
+    if isinstance(counts, int):
+        counts = [counts] * cfg["block_count"]
+    for l, kv in enumerate(counts):
+        prefix = f"blk.{l}."
+        w = {k[len(prefix):]: v for k, v in weights.items() if k.startswith(prefix)}
+        y = rms(x, w["attn_norm.weight"], eps)
+        branch = attention(y, cfg, w, kv) if kv else mixer(y, cfg, w)
+        x = x + cfg["residual_scale"] * branch
+        y = rms(x, w["ffn_norm.weight"], eps)
+        if "ffn_gate_inp.weight" in w:
+            x = x + cfg["residual_scale"] * experts(y, w, cfg["expert_used_count"])
+            continue
+        ff = F.silu(y @ w["ffn_gate.weight"].T) * (y @ w["ffn_up.weight"].T)
+        x = x + cfg["residual_scale"] * (ff @ w["ffn_down.weight"].T)
+    logits = rms(x, weights["output_norm.weight"], eps) @ weights.get("output.weight", emb).T / cfg.get("logit_scale", 1.0)
+    loss = F.cross_entropy(logits[:-1], torch.tensor(tokens[1:]), reduction="sum")
+    if factors:
+        loss.backward()
+    return tokens, loss.item(), {name: t.grad.flatten() for name, t in factors.items()}
+
+
+def fixture(tmp_path, state, groups, rope, dense=True):
+    env = dict(os.environ, HYBRID_TEST_AMP=".9", HYBRID_TEST_STATE=str(state), HYBRID_TEST_GROUPS=str(groups))
+    if not dense:
+        env["HYBRID_TEST_EXTRA_SSM"] = "1"
+    args = (["--dense"] if dense else []) + (["--rope"] if rope else [])
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-hybrid.py", tmp_path / "model", *args],
+                   env=env, check=True, stdout=subprocess.DEVNULL)
+    base = tmp_path / "model.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", base, tmp_path / "ad"],
+                   env=dict(env, LORA_TARGETS="mamba2"), check=True, stdout=subprocess.DEVNULL)
+    return base, tmp_path / "ad.full.gguf"
+
+
+@pytest.mark.parametrize("state, groups, rope", [(8, 1, False), (40, 2, False), (72, 4, True), (128, 1, False)])
+def test_granite_gradients(tmp_path, state, groups, rope):
+    base, adapter = fixture(tmp_path, state, groups, rope)
+    check_gradients(tmp_path, base, adapter, 24)
+
+
+def test_granite_expert_gradients(tmp_path):
+    base, adapter = fixture(tmp_path, 8, 1, False, dense=False)
+    check_gradients(tmp_path, base, adapter, 16)
+
+
+def test_dense_granite_gradients(tmp_path):
+    base = tmp_path / "model.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", "--granite", base],
+                   check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", base, tmp_path / "ad"],
+                   check=True, stdout=subprocess.DEVNULL)
+    check_gradients(tmp_path, base, tmp_path / "ad.full.gguf", 28)
+
+
+def check_gradients(tmp_path, base, adapter, count):
+    _, expected, ref = reference(base, adapter)
+    assert len(ref) == count
+    loss, grads = runner_grads(base, adapter, tmp_path, "strict,kvf32,slots")
+    assert abs(loss - expected) < 1e-5 * abs(expected), (loss, expected)
+    names = {0: "attn_q", 1: "attn_k", 2: "attn_v", 3: "attn_output", 4: "ffn_gate",
+             5: "ffn_up", 6: "ffn_down", 11: "ssm_out", 14: "ssm_in"}
+    actual = {f"blk.{layer}.{names[slot]}.weight.lora_{'ab'[side]}": grad
+              for (layer, slot, side), grad in grads.items()}
+    assert actual.keys() == ref.keys()
+    errors = {key: ((actual[key] - v).norm() / v.norm().clamp_min(1e-30)).item() for key, v in ref.items()}
+    worst = max(errors, key=errors.get)
+    print(f"Granite loss {loss:.8g} vs {expected:.8g}, {len(errors)} buffers, "
+          f"worst {worst} {errors[worst]:.3g}")
+    assert errors[worst] <= 1e-3, errors

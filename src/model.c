@@ -12277,8 +12277,6 @@ static void mamba2_ssd_core_chunked(model_t *m, layer_t *ly, int layer, int n) {
     tpool_run(m->tp, ssm_gate_norm_worker, &nj, n);
 }
 
-#undef SSM_PRECISE_SCOPE
-#undef SSM_PRECISE_ATTR
 
 // Dispatcher: in_proj (batched), the mixer core (chunked prefill or serial),
 // then out_proj (batched). Decode (n==1) and XR_SSM_SERIAL take the serial core.
@@ -14929,11 +14927,10 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
     // removed sublayers (--remove-sublayer) train: the backward omits a removed branch as the forward does,
     // and the adapter has no slot on an absent projection; not on a hyper-connected residual
     else if (m->n_removed > 0 && m->hyper_conn) r = "removed sublayers on a hyper-connected residual";
-    // R8.16 (2026-10-23): the Gated DeltaNet layer (qwen35 and clef) trains:
-    // the backward runs through the recurrence (lbw_deltanet_bw). The
-    // Mamba-2 hybrids do not yet.
-    else if (m->granite_hybrid || m->nemotron_h)
-        r = "recurrent architecture (Mamba-2)";
+    // Granite H and Gated DeltaNet have separate recurrent backward paths.
+    // Nemotron-H uses single-sublayer blocks and a squared-ReLU MLP.
+    else if (m->nemotron_h)
+        r = "recurrent architecture (Mamba-2, nemotron_h)";
     else if (m->lfm2) r = "recurrent architecture (short convolution)";
     // deepseek2 trains in the naive MLA form (a training load takes it: mla_naive_reason), Q through attn_q;
     // the q-lora pair (attn_q_a -> norm -> attn_q_b) is not in the backward
@@ -16659,7 +16656,14 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
         ok = ok && lora_site_bw(m, l, LW_UP, ly->w_up, xn2, dgu, dxn2,
                                 E, nff, T);
     } else {
-    if (ok && m->train_dev)
+    // On Granite H the pooled pointwise derivative can round differently
+    // under fast-math. Use the CPU trainer's loops on Metal as well.
+    // The weight products on either side still run on the device.
+    bool pool = m->train_dev;
+#ifdef RUNNER_GPU_METAL
+    if (m->granite_hybrid) pool = false;
+#endif
+    if (ok && pool)
         lffn_pool(m, LFFN_DG, T, nff, g, u, dhact, dgu);
     else
     for (int t = 0; ok && t < T; t++) {
@@ -16670,7 +16674,7 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
     }
     ok = ok && lora_site_bw0(m, l, LW_GATE, ly->w_gate, xn2, dgu, dxn2,
                             E, nff, T);
-    if (ok && m->train_dev)
+    if (ok && pool)
         lffn_pool(m, LFFN_DU, T, nff, g, NULL, dhact, dgu);
     else
     for (int t = 0; ok && t < T; t++) {
@@ -17542,8 +17546,314 @@ NUM_STAGE void lbw_deltanet_bw(model_t *m, int l, int T, lbw_state *s, lbw_dn *d
     *okp = ok;
 }
 
+// ---- the Mamba-2 block's backward (granitehybrid): its forward recomputed from the tape as mamba2_ssd_step and
+// its serial core compute it (the conv, the gates, the scan and the gated norm under SSM_PRECISE_SCOPE, so the
+// values are the forward's bits), the scan's states checkpointed every S = ceil(sqrt(T)) positions and each segment
+// recomputed from its checkpoint in the reverse sweep; then the reverse sweep through out_proj, the grouped norm,
+// the silu(z) gate, the scan (the state's gradient carried back through exp(dt A)), dt's softplus, the causal conv
+// and in_proj. A, D, dt's bias, the conv and the norm are frozen; the adapter sits on ssm_in and ssm_out.
+// Reuse the forward scan's floating-point scope when recomputing its states.
+typedef struct {
+    int nh, hd, ds, ng, gsz, inner, cd, dpw, K, S, nseg;
+    size_t SZ;                                   // one state, nh * hd * ds
+    float *buf;
+    float *proj, *pre, *xbc, *dt, *dA, *y, *yg, *o;   // the recompute, [T][..]
+    float *ck, *seg;                              // the checkpoints [nseg][SZ]; a segment's states [S + 2][SZ]
+    float *dout, *dyg, *dy, *dxbc, *ddt, *dproj, *dS;
+} lbw_m2;
+
+static bool lbw_m2_init(const model_t *m, int T, lbw_m2 *d) {
+    d->nh = m->ssm.v_heads; d->inner = m->ssm.inner; d->ds = m->ssm.state; d->ng = m->ssm.groups;
+    if (T < 1 || d->nh < 1 || d->ng < 1 || d->inner % d->nh || d->nh % d->ng || m->ssm.conv_kernel < 1 ||
+        m->ssm.conv_kernel > SSM_MAX_CONV_KERNEL) return false;
+    d->hd = d->inner / d->nh; d->gsz = d->nh / d->ng; d->cd = d->inner + 2 * d->ng * d->ds;
+    d->dpw = 2 * d->inner + 2 * d->ng * d->ds + d->nh; d->K = m->ssm.conv_kernel;
+    int S = 1;
+    while ((int64_t)S * S < (int64_t)T) S++;
+    d->S = S; d->nseg = (int)(((int64_t)T + S - 1) / S);
+    d->SZ = (size_t)d->nh * d->hd * d->ds;
+    const size_t TT = (size_t)T;
+    size_t cells = TT * d->dpw * 2 + TT * d->cd * 3 + TT * d->nh * 3 + TT * d->inner * 6 +
+                   (size_t)d->nseg * d->SZ + (size_t)(S + 2) * d->SZ + d->SZ;
+    d->buf = calloc(cells, sizeof(float));
+    if (!d->buf) return false;
+    float *p = d->buf;
+    d->proj = p;  p += TT * d->dpw;   d->dproj = p; p += TT * d->dpw;
+    d->pre = p;   p += TT * d->cd;    d->xbc = p;   p += TT * d->cd;   d->dxbc = p; p += TT * d->cd;
+    d->dt = p;    p += TT * d->nh;    d->dA = p;    p += TT * d->nh;   d->ddt = p;  p += TT * d->nh;
+    d->y = p;     p += TT * d->inner; d->yg = p;    p += TT * d->inner; d->o = p;   p += TT * d->inner;
+    d->dout = p;  p += TT * d->inner; d->dyg = p;   p += TT * d->inner; d->dy = p;  p += TT * d->inner;
+    d->ck = p;    p += (size_t)d->nseg * d->SZ;
+    d->seg = p;   p += (size_t)(S + 2) * d->SZ;
+    d->dS = p;
+    return true;
+}
+
+// the conv (bias, the current tap, then the history oldest to newest, zeros before the window), silu, dt and dA
+SSM_PRECISE_ATTR
+static void lbw_m2_conv_gates(const model_t *m, const layer_t *ly, lbw_m2 *d, int T) {
+    SSM_PRECISE_SCOPE
+    const int cd = d->cd, histn = d->K - 1, inner = d->inner, nh = d->nh, dpw = d->dpw;
+    const size_t wrs = ggml_row_size(ly->ssm_conv->type, d->K);
+    float cw[SSM_MAX_CONV_KERNEL];
+    for (int c = 0; c < cd; c++) {
+        dequant_row(ly->ssm_conv->type, (const uint8_t *)ly->ssm_conv->data + (size_t)c * wrs, cw, d->K);
+        for (int t = 0; t < T; t++) {
+            float sum = ly->ssm_conv1d_b[c] + cw[histn] * d->proj[(size_t)t * dpw + inner + c];
+            for (int k = 0; k < histn; k++) {
+                const int tt = t - histn + k;
+                sum += cw[k] * (tt >= 0 ? d->proj[(size_t)tt * dpw + inner + c] : 0.0f);
+            }
+            d->pre[(size_t)t * cd + c] = sum;
+            d->xbc[(size_t)t * cd + c] = silu_f(sum);
+        }
+    }
+    for (int t = 0; t < T; t++)
+        for (int h = 0; h < nh; h++) {
+            float dt = softplus_f32(d->proj[(size_t)t * dpw + inner + cd + h] + ly->ssm_dt[h]);
+            d->dt[(size_t)t * nh + h] = dt;
+            d->dA[(size_t)t * nh + h] = expf(dt * ly->ssm_a[h]);
+        }
+}
+
+// the scan over [t0, t1) from the state in st (updated in place), the core's op order; y written when asked, each
+// step's state copied to keep when given
+SSM_PRECISE_ATTR
+static void lbw_m2_scan(const layer_t *ly, lbw_m2 *d, int t0, int t1, float *st, float *keep, bool write_y) {
+    SSM_PRECISE_SCOPE
+    const int inner = d->inner, nh = d->nh, hd = d->hd, ds = d->ds, gsz = d->gsz;
+    for (int t = t0; t < t1; t++) {
+        const float *xh = d->xbc + (size_t)t * d->cd, *Bb = xh + inner, *Cb = Bb + (size_t)d->ng * ds;
+        float *y = d->y + (size_t)t * inner;
+        for (int h = 0; h < nh; h++) {
+            const int g = h / gsz;
+            const float *Bg = Bb + (size_t)g * ds, *Cg = Cb + (size_t)g * ds;
+            const float dt = d->dt[(size_t)t * nh + h], dA = d->dA[(size_t)t * nh + h], D = ly->ssm_d[h];
+            float *sh = st + (size_t)h * hd * ds;
+            for (int p = 0; p < hd; p++) {
+                const float x_dt = xh[(size_t)h * hd + p] * dt;
+                float *sp = sh + (size_t)p * ds;
+                float sumf = 0.0f;
+                for (int j = 0; j < ds; j++) {
+                    float sv = sp[j] * dA + Bg[j] * x_dt;
+                    sumf += sv * Cg[j];
+                    sp[j] = sv;
+                }
+                if (write_y) y[(size_t)h * hd + p] = sumf + D * xh[(size_t)h * hd + p];
+            }
+        }
+        if (keep) memcpy(keep + (size_t)(t - t0) * d->SZ, st, sizeof(float) * d->SZ);
+    }
+}
+
+// the silu(z) gate and the grouped RMS norm (double accumulation, as the core)
+SSM_PRECISE_ATTR
+static void lbw_m2_gate_norm(const model_t *m, const layer_t *ly, lbw_m2 *d, int T) {
+    SSM_PRECISE_SCOPE
+    const int inner = d->inner, per_g = inner / d->ng;
+    for (int t = 0; t < T; t++) {
+        const float *z = d->proj + (size_t)t * d->dpw, *y = d->y + (size_t)t * inner;
+        float *yg = d->yg + (size_t)t * inner, *o = d->o + (size_t)t * inner;
+        for (int i = 0; i < inner; i++) yg[i] = y[i] * silu_f(z[i]);
+        for (int g = 0; g < d->ng; g++) {
+            const float *ygg = yg + (size_t)g * per_g, *wg = ly->ssm_norm_w + (size_t)g * per_g;
+            double ss = 0.0;
+            for (int i = 0; i < per_g; i++) ss += (double)(ygg[i] * ygg[i]);
+            float mean = (float)(ss / per_g), scale = 1.0f / sqrtf(mean + m->rms_eps);
+            for (int i = 0; i < per_g; i++) o[(size_t)g * per_g + i] = ygg[i] * scale * wg[i];
+        }
+    }
+}
+
+#undef SSM_PRECISE_SCOPE
+#undef SSM_PRECISE_ATTR
+
+static void lbw_recompute_mamba2(model_t *m, int l, int T, lbw_state *s, lbw_m2 *d, bool *okp) {
+    layer_t *ly = s->ly;
+    const int E = s->E, nff = s->nff;
+    bool ok = *okp;
+    for (int t = 0; ok && t < T; t++)
+        xnorm(m, s->xn1 + (size_t)t * E, s->tape_x + (size_t)t * E, ly->attn_norm_w, ly->attn_norm_b, E,
+              m->rms_eps);
+    bool ex = t_mv_exact;
+    t_mv_exact = true;
+    if (ok) matvec_b(m->tp, d->proj, d->dpw, ly->ssm_in, s->xn1, E, E, d->dpw, NULL, T);
+    t_mv_exact = ex;
+    if (ok) lora_site_fw(m, l, LW_SSMI, d->proj, s->xn1, E, d->dpw, T);
+    if (ok) {
+        lbw_m2_conv_gates(m, ly, d, T);
+        float *run = d->seg + (size_t)(d->S + 1) * d->SZ;
+        memset(run, 0, sizeof(float) * d->SZ);   // a window starts from a zero state
+        for (int sg = 0; sg < d->nseg; sg++) {
+            const int t0 = sg * d->S, t1 = T - t0 < d->S ? T : t0 + d->S;
+            memcpy(d->ck + (size_t)sg * d->SZ, run, sizeof(float) * d->SZ);
+            lbw_m2_scan(ly, d, t0, t1, run, NULL, true);
+        }
+        lbw_m2_gate_norm(m, ly, d, T);
+    }
+    float *ob = ok ? malloc(sizeof(float) * (size_t)T * E) : NULL;
+    if (!ob) ok = false;
+    t_mv_exact = true;
+    if (ok) matvec_b(m->tp, ob, E, ly->ssm_out, d->o, d->inner, d->inner, E, NULL, T);
+    t_mv_exact = ex;
+    if (ok) lora_site_fw(m, l, LW_SSMO, ob, d->o, d->inner, E, T);
+    for (int t = 0; ok && t < T; t++) {
+        const float *xt = s->tape_x + (size_t)t * E;
+        float *otE = ob + (size_t)t * E;
+        if (ly->post_attn_norm_w) {
+            memcpy(s->opre + (size_t)t * E, otE, sizeof(float) * (size_t)E);
+            rmsnorm(otE, otE, ly->post_attn_norm_w, E, m->post_norm_eps);
+        }
+        float *xat = s->xa + (size_t)t * E;
+        for (int i = 0; i < E; i++) xat[i] = xt[i] + s->rs * otE[i];
+        xnorm(m, s->xn2 + (size_t)t * E, xat, ly->ffn_norm_w, ly->ffn_norm_b, E, m->rms_eps);
+    }
+    free(ob);
+    // the block's FFN: granite's sparse experts (with its shared expert) as any MoE layer's (lbw_moe_recompute,
+    // and lbw_ffn_and_output's MoE backward), or its dense gated one as the DeltaNet layer's
+    if (s->moe) {
+        if (ok) lbw_moe_recompute(m, T, s);
+        if (s->lprof) lbw_tick(m, LBW_R, &s->lt, &s->dt);
+        *okp = ok;
+        return;
+    }
+    if (ok && !ly->w_gate) ok = false;
+    t_mv_exact = true;
+    if (ok) {
+        matvec_b(m->tp, s->g, nff, ly->w_gate, s->xn2, E, E, nff, NULL, T);
+        matvec_b(m->tp, s->u, nff, ly->w_up, s->xn2, E, E, nff, NULL, T);
+    }
+    t_mv_exact = ex;
+    if (ok) {
+        lora_site_fw(m, l, LW_GATE, s->g, s->xn2, E, nff, T);
+        lora_site_fw(m, l, LW_UP, s->u, s->xn2, E, nff, T);
+    }
+    for (int t = 0; ok && t < T; t++) {
+        const float *gt = s->g + (size_t)t * nff, *ut = s->u + (size_t)t * nff;
+        float *ht = s->hact + (size_t)t * nff;
+        for (int i = 0; i < nff; i++) ht[i] = gated_act(m->ffn_act, gt[i], ut[i]);
+    }
+    if (s->lprof) lbw_tick(m, LBW_R, &s->lt, &s->dt);
+    *okp = ok;
+}
+
+static void lbw_mamba2_bw(model_t *m, int l, int T, lbw_state *s, lbw_m2 *d, bool *okp) {
+    layer_t *ly = s->ly;
+    const int E = s->E, inner = d->inner, nh = d->nh, hd = d->hd, ds = d->ds, gsz = d->gsz, cd = d->cd;
+    const int dpw = d->dpw, histn = d->K - 1, per_g = inner / d->ng;
+    bool ok = *okp;
+    for (int t = 0; ok && t < T; t++) {
+        const float *dxat = s->dxa + (size_t)t * E;
+        float *dbt = s->dbr + (size_t)t * E;
+        if (ly->post_attn_norm_w) {
+            for (int i = 0; i < E; i++) s->dyb[i] = s->rs * dxat[i];
+            memset(dbt, 0, sizeof(float) * (size_t)E);
+            rmsnorm_bw(s->opre + (size_t)t * E, ly->post_attn_norm_w, s->dyb, dbt, E, m->post_norm_eps);
+        } else {
+            for (int i = 0; i < E; i++) dbt[i] = s->rs * dxat[i];
+        }
+    }
+    ok = ok && lora_site_bw(m, l, LW_SSMO, ly->ssm_out, d->o, s->dbr, d->dout, inner, E, T);
+    // the grouped norm, then the gate: yg = y silu(z)
+    for (int t = 0; ok && t < T; t++) {
+        const float *z = d->proj + (size_t)t * dpw, *y = d->y + (size_t)t * inner;
+        float *dyg = d->dyg + (size_t)t * inner, *dy = d->dy + (size_t)t * inner;
+        float *dz = d->dproj + (size_t)t * dpw;
+        for (int g = 0; g < d->ng; g++)
+            rmsnorm_bw(d->yg + (size_t)t * inner + (size_t)g * per_g, ly->ssm_norm_w + (size_t)g * per_g,
+                       d->dout + (size_t)t * inner + (size_t)g * per_g, dyg + (size_t)g * per_g, per_g, m->rms_eps);
+        for (int i = 0; i < inner; i++) {
+            dy[i] = dyg[i] * silu_f(z[i]);
+            dz[i] = dyg[i] * y[i] * silu_d(z[i]);
+        }
+    }
+    // the scan in reverse, a segment at a time from its checkpoint: y_t = s_t C_t + D x_t, and
+    // s_t = exp(dt A) s_{t-1} + dt B_t x_t
+    memset(d->dS, 0, sizeof(float) * d->SZ);
+    float *run = d->seg + (size_t)(d->S + 1) * d->SZ;
+    for (int sg = d->nseg - 1; ok && sg >= 0; sg--) {
+        const int t0 = sg * d->S, t1 = T - t0 < d->S ? T : t0 + d->S;
+        memcpy(d->seg, d->ck + (size_t)sg * d->SZ, sizeof(float) * d->SZ);   // slot 0: the state before t0
+        memcpy(run, d->seg, sizeof(float) * d->SZ);
+        lbw_m2_scan(ly, d, t0, t1, run, d->seg + d->SZ, false);              // slot k + 1: the state after t0 + k
+        for (int t = t1 - 1; t >= t0; t--) {
+            const float *sprev = d->seg + (size_t)(t - t0) * d->SZ, *scur = sprev + d->SZ;
+            const float *xh = d->xbc + (size_t)t * cd, *Bb = xh + inner, *Cb = Bb + (size_t)d->ng * ds;
+            float *dxh = d->dxbc + (size_t)t * cd, *dBb = dxh + inner, *dCb = dBb + (size_t)d->ng * ds;
+            const float *dy = d->dy + (size_t)t * inner;
+            for (int h = 0; h < nh; h++) {
+                const int g = h / gsz;
+                const float *Bg = Bb + (size_t)g * ds, *Cg = Cb + (size_t)g * ds;
+                float *dBg = dBb + (size_t)g * ds, *dCg = dCb + (size_t)g * ds;
+                const float dt = d->dt[(size_t)t * nh + h], dA = d->dA[(size_t)t * nh + h];
+                const float A = ly->ssm_a[h], D = ly->ssm_d[h];
+                float ddt = 0.0f;
+                for (int p = 0; p < hd; p++) {
+                    const size_t hp = (size_t)h * hd + p;
+                    const float dyv = dy[hp], xv = xh[hp];
+                    float *dSp = d->dS + hp * ds;
+                    const float *sc = scur + hp * ds, *sp = sprev + hp * ds;
+                    float dxacc = 0.0f;
+                    for (int j = 0; j < ds; j++) {
+                        dSp[j] += dyv * Cg[j];
+                        dCg[j] += dyv * sc[j];
+                        dBg[j] += dSp[j] * xv * dt;
+                        dxacc += dSp[j] * Bg[j];
+                        ddt += dSp[j] * (Bg[j] * xv + sp[j] * A * dA);
+                        dSp[j] *= dA;
+                    }
+                    dxh[hp] += D * dyv + dxacc * dt;
+                }
+                d->ddt[(size_t)t * nh + h] = ddt;
+            }
+        }
+    }
+    // dt = softplus(dt_raw + bias); the conv: xbc = silu(pre), pre = bias + sum_k w_k xBC0_{t - histn + k}
+    for (int t = 0; ok && t < T; t++)
+        for (int h = 0; h < nh; h++)
+            d->dproj[(size_t)t * dpw + inner + cd + h] =
+                d->ddt[(size_t)t * nh + h] * sigmoid_f(d->proj[(size_t)t * dpw + inner + cd + h] + ly->ssm_dt[h]);
+    if (ok) {
+        const size_t wrs = ggml_row_size(ly->ssm_conv->type, d->K);
+        float cw[SSM_MAX_CONV_KERNEL];
+        for (int c = 0; c < cd; c++) {
+            dequant_row(ly->ssm_conv->type, (const uint8_t *)ly->ssm_conv->data + (size_t)c * wrs, cw, d->K);
+            for (int t = 0; t < T; t++) {
+                const float dp = d->dxbc[(size_t)t * cd + c] * silu_d(d->pre[(size_t)t * cd + c]);
+                d->dproj[(size_t)t * dpw + inner + c] += cw[histn] * dp;
+                for (int k = 0; k < histn; k++) {
+                    const int tt = t - histn + k;
+                    if (tt >= 0) d->dproj[(size_t)tt * dpw + inner + c] += cw[k] * dp;
+                }
+            }
+        }
+    }
+    ok = ok && lora_site_bw(m, l, LW_SSMI, ly->ssm_in, s->xn1, d->dproj, s->dxn1, E, dpw, T);
+    *okp = ok;
+}
+
+// One Mamba-2 block's reverse sweep (lbw_recompute_mamba2, the FFN's, lbw_mamba2_bw, the input gradient). Not
+// inlined: NUM_STAGE's stages compile into their caller, and a caller of its own keeps the other layers' code (and
+// its fast-math arithmetic) as it was.
+static __attribute__((noinline)) bool lora_layer_bw_mamba2(model_t *m, int l, int T, float *dx) {
+    lbw_state s;
+    bool ok = lbw_state_init(m, l, T, dx, &s, false);
+    lbw_m2 d = {0};
+    if (ok) ok = lbw_m2_init(m, T, &d);
+    if (ok) lbw_recompute_mamba2(m, l, T, &s, &d, &ok);
+    lbw_ffn_and_output(m, l, T, dx, &s, &ok, false);
+    if (ok) lbw_mamba2_bw(m, l, T, &s, &d, &ok);
+    lbw_input_grad(m, l, T, dx, &s, &ok);
+    free(d.buf);
+    lbw_state_free(&s);
+    return ok;
+}
+
 NUM_STAGE bool lora_layer_bw_impl(model_t *m, int l, const int32_t *toks, int T,
                           float *dx, bool wide) {
+    // a Mamba-2 block: its own function, so the stages it inlines do not change this one's compiled arithmetic
+    if (m->layers[l].recurrent && !wide && (m->granite_hybrid || m->nemotron_h))
+        return lora_layer_bw_mamba2(m, l, T, dx);
     lbw_state s;
     bool ok = lbw_state_init(m, l, T, dx, &s, wide);
     if (m->layers[l].recurrent) {

@@ -1585,7 +1585,7 @@ $(TEST_QSA_SCORE): tests/test_qsa_score.c $(QSA_SCORE_OBJ) src/qsa_score.h
 TEST_LORA_GRAD_SRC = tests/test_lora_grad.c $(OBJDIR)/gguf.o $(OBJDIR)/compat.o \
                   $(QUANTS_OBJ) $(OBJDIR)/tokenizer.o $(OBJDIR)/model.o $(INKLING2_OBJS) $(QSA_SCORE_OBJ) $(PMATH_OBJ) $(OBJDIR)/vramreg.o \
                   $(GPU_OBJ)
-$(TEST_LORA_GRAD): $(TEST_LORA_GRAD_SRC) $(HDR) test.gguf test-lora.full.gguf test-apertus-train.gguf test-lora-apertus.full.gguf test-apertus-wide.gguf test-lora-apertus-wide.full.gguf test-q8.gguf test-lora-q8.full.gguf test-qk.gguf test-lora-qk.full.gguf test-nope.gguf test-lora-nope.full.gguf test-prope.gguf test-lora-prope.full.gguf test-prope-neox.gguf test-lora-prope-neox.full.gguf test-ornith.gguf test-lora-ornith.full.gguf test-clef.gguf test-lora-clef.full.gguf test-granite.gguf test-lora-granite.full.gguf test-muse.gguf test-lora-muse.full.gguf test-gemma3.gguf test-lora-gemma3.full.gguf test-gemma4.gguf test-lora-gemma4.full.gguf test-g4v.gguf test-lora-g4v.full.gguf test-es8.gguf test-lora-es8.full.gguf test-moe-train.moe4-train.gguf test-lora-moe4.full.gguf test-moe-train.moe4-train-nonorm.gguf test-lora-moe4n.full.gguf test-deepseek2.gguf test-lora-ds2.full.gguf test-ds2moe.gguf test-lora-ds2moe.full.gguf test-lora-ds2moe-a4.full.gguf test-lora-shexp.full.gguf test-lora-shexpg.full.gguf test-flint-train.gguf test-lora-flint.full.gguf test-lora-flint-a4.full.gguf test-flint-train-sb.gguf test-lora-flint-sb.full.gguf test-flint-train-w82sb.gguf test-lora-flint-w82sb.full.gguf test-lora-g4moe.full.gguf test-lora-g4moeh.full.gguf test-g4rm-attn1.gguf test-lora-g4rm-attn1.full.gguf test-g4rm-mlp1.gguf test-lora-g4rm-mlp1.full.gguf test-g4rm-attn1mlp0.gguf test-lora-g4rm-attn1mlp0.full.gguf test-g4rm-attn0.gguf test-lora-g4rm-attn0.full.gguf test-g4rm-both1.gguf test-lora-g4rm-both1.full.gguf test-olmo2.gguf test-lora-olmo2.full.gguf test-olmo2-plain.gguf test-lora-olmo2-plain.full.gguf
+$(TEST_LORA_GRAD): $(TEST_LORA_GRAD_SRC) $(HDR) test.gguf test-lora.full.gguf test-apertus-train.gguf test-lora-apertus.full.gguf test-apertus-wide.gguf test-lora-apertus-wide.full.gguf test-q8.gguf test-lora-q8.full.gguf test-qk.gguf test-lora-qk.full.gguf test-nope.gguf test-lora-nope.full.gguf test-prope.gguf test-lora-prope.full.gguf test-prope-neox.gguf test-lora-prope-neox.full.gguf test-ornith.gguf test-lora-ornith.full.gguf test-clef.gguf test-lora-clef.full.gguf test-granite.gguf test-lora-granite.full.gguf test-muse.gguf test-lora-muse.full.gguf test-gemma3.gguf test-lora-gemma3.full.gguf test-gemma4.gguf test-lora-gemma4.full.gguf test-g4v.gguf test-lora-g4v.full.gguf test-es8.gguf test-lora-es8.full.gguf test-moe-train.moe4-train.gguf test-lora-moe4.full.gguf test-moe-train.moe4-train-nonorm.gguf test-lora-moe4n.full.gguf test-deepseek2.gguf test-lora-ds2.full.gguf test-ds2moe.gguf test-lora-ds2moe.full.gguf test-lora-ds2moe-a4.full.gguf test-lora-shexp.full.gguf test-lora-shexpg.full.gguf test-flint-train.gguf test-lora-flint.full.gguf test-lora-flint-a4.full.gguf test-flint-train-sb.gguf test-lora-flint-sb.full.gguf test-flint-train-w82sb.gguf test-lora-flint-w82sb.full.gguf test-lora-g4moe.full.gguf test-lora-g4moeh.full.gguf test-g4rm-attn1.gguf test-lora-g4rm-attn1.full.gguf test-g4rm-mlp1.gguf test-lora-g4rm-mlp1.full.gguf test-g4rm-attn1mlp0.gguf test-lora-g4rm-attn1mlp0.full.gguf test-g4rm-attn0.gguf test-lora-g4rm-attn0.full.gguf test-g4rm-both1.gguf test-lora-g4rm-both1.full.gguf test-m2t-s8g1.gguf test-lora-m2t-s8g1.full.gguf test-m2t-s40g2.gguf test-lora-m2t-s40g2.full.gguf test-m2t-s72g4.gguf test-lora-m2t-s72g4.full.gguf test-m2t-s128g1.gguf test-lora-m2t-s128g1.full.gguf test-m2t-sparse.gguf test-lora-m2t-sparse.full.gguf test-olmo2.gguf test-lora-olmo2.full.gguf test-olmo2-plain.gguf test-lora-olmo2-plain.full.gguf
 	$(CC) $(CFLAGS) -I src $(TEST_LORA_GRAD_SRC) -o $@ $(LDFLAGS)
 
 # R4.48.10: finite-difference gradient, recompute bit-identity and control gate for inkling2_loop
@@ -2698,6 +2698,29 @@ test-lora-flint-sb.full.gguf: test-flint-train-sb.gguf scripts/make-test-lora.py
 	$(PYTHON) scripts/make-test-lora.py test-flint-train-sb.gguf test-lora-flint-sb > /dev/null
 test-lora-flint-w82sb.full.gguf: test-flint-train-w82sb.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-lora.py test-flint-train-w82sb.gguf test-lora-flint-w82sb > /dev/null
+# granitehybrid's Mamba-2 blocks (make-test-hybrid.py, HYBRID_TEST_AMP 0.9 so an adapter moves the loss past the
+# finite difference's float noise): states 8, 40, 72 and 128 with 1, 2, 4 and 1 groups (rope at 72), the dense
+# FFN, and the sparse experts with the shared one
+test-m2t-s8g1.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	HYBRID_TEST_AMP=0.9 HYBRID_TEST_STATE=8 HYBRID_TEST_GROUPS=1 $(PYTHON) scripts/make-test-hybrid.py test-m2t-s8g1 --dense > /dev/null
+test-lora-m2t-s8g1.full.gguf: test-m2t-s8g1.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_TARGETS=mamba2 $(PYTHON) scripts/make-test-lora.py test-m2t-s8g1.gguf test-lora-m2t-s8g1 > /dev/null
+test-m2t-s40g2.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	HYBRID_TEST_AMP=0.9 HYBRID_TEST_STATE=40 HYBRID_TEST_GROUPS=2 $(PYTHON) scripts/make-test-hybrid.py test-m2t-s40g2 --dense > /dev/null
+test-lora-m2t-s40g2.full.gguf: test-m2t-s40g2.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_TARGETS=mamba2 $(PYTHON) scripts/make-test-lora.py test-m2t-s40g2.gguf test-lora-m2t-s40g2 > /dev/null
+test-m2t-s72g4.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	HYBRID_TEST_AMP=0.9 HYBRID_TEST_STATE=72 HYBRID_TEST_GROUPS=4 $(PYTHON) scripts/make-test-hybrid.py test-m2t-s72g4 --dense --rope > /dev/null
+test-lora-m2t-s72g4.full.gguf: test-m2t-s72g4.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_TARGETS=mamba2 $(PYTHON) scripts/make-test-lora.py test-m2t-s72g4.gguf test-lora-m2t-s72g4 > /dev/null
+test-m2t-s128g1.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	HYBRID_TEST_AMP=0.9 HYBRID_TEST_STATE=128 HYBRID_TEST_GROUPS=1 $(PYTHON) scripts/make-test-hybrid.py test-m2t-s128g1 --dense > /dev/null
+test-lora-m2t-s128g1.full.gguf: test-m2t-s128g1.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_TARGETS=mamba2 $(PYTHON) scripts/make-test-lora.py test-m2t-s128g1.gguf test-lora-m2t-s128g1 > /dev/null
+test-m2t-sparse.gguf: scripts/make-test-hybrid.py $(GGUF_FIXTURE_LIB)
+	HYBRID_TEST_AMP=0.9 HYBRID_TEST_EXTRA_SSM=1 $(PYTHON) scripts/make-test-hybrid.py test-m2t-sparse > /dev/null
+test-lora-m2t-sparse.full.gguf: test-m2t-sparse.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
+	LORA_TARGETS=mamba2 $(PYTHON) scripts/make-test-lora.py test-m2t-sparse.gguf test-lora-m2t-sparse > /dev/null
 test-ds2moe.gguf: scripts/make-test-model.py $(GGUF_FIXTURE_LIB)
 	$(PYTHON) scripts/make-test-model.py --arch deepseek2 --ds2-moe test-ds2moe.gguf > /dev/null
 test-lora-ds2.full.gguf: test-deepseek2.gguf scripts/make-test-lora.py $(GGUF_FIXTURE_LIB)
@@ -4865,6 +4888,13 @@ test-gates-core-run:
 	./$(TEST_LORA_GRAD) test-ds2moe.gguf test-lora-ds2moe-a4.full.gguf strict,kvf32,slots
 	./$(TEST_LORA_GRAD) test-moe-train.shexp.gguf test-lora-shexp.full.gguf strict,kvf32,slots
 	./$(TEST_LORA_GRAD) test-moe-train.shexpg.gguf test-lora-shexpg.full.gguf strict,kvf32,slots
+	@# granitehybrid's Mamba-2 blocks: in_proj and out_proj's adapters through the conv, dt's softplus, the scan (its
+	@# states checkpointed every sqrt(T) positions and recomputed a segment at a time) and the gated grouped norm
+	./$(TEST_LORA_GRAD) test-m2t-s8g1.gguf test-lora-m2t-s8g1.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-m2t-s40g2.gguf test-lora-m2t-s40g2.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-m2t-s72g4.gguf test-lora-m2t-s72g4.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-m2t-s128g1.gguf test-lora-m2t-s128g1.full.gguf strict,kvf32,slots
+	./$(TEST_LORA_GRAD) test-m2t-sparse.gguf test-lora-m2t-sparse.full.gguf strict,kvf32,slots
 	@# flint: attention sinks (one more logit in each softmax's denominator) on sliding and NoPE full layers with
 	@# per-head QK norms, the sigmoid router renormalised over the top 2, the selection-only bias, the shared
 	@# expert: the narrow file at alpha 8 with routing pinned (unpinned, a difference crosses a routing flip) and
@@ -5491,6 +5521,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_lora.py \
     tests/test_lora_deepseek2.py \
     tests/test_lora_identity_alpha.py \
+    tests/test_mamba2_autograd.py \
     tests/test_mamba2_lora.py \
     tests/test_lora_qwen35.py \
     tests/test_merge.py \
@@ -6248,7 +6279,7 @@ test-cuda-ink2-dense-group: runner
 # Each of them skips where its package or the file is missing, so `make test`
 # passes without ever running them; this target provides the file, requires
 # the packages and allows no skip but the one macOS-only refusal.
-ANCHOR_TESTS = tests/test_gold_logits.py tests/test_act_trace.py tests/test_deepseek2_autograd.py tests/test_deltanet_autograd.py tests/test_flint_autograd.py tests/test_gemma4_autograd.py \
+ANCHOR_TESTS = tests/test_gold_logits.py tests/test_act_trace.py tests/test_deepseek2_autograd.py tests/test_deltanet_autograd.py tests/test_flint_autograd.py tests/test_gemma4_autograd.py tests/test_mamba2_autograd.py \
                tests/test_kld_compare.py tests/test_draft_lookup.py \
                tests/test_difftok.py tests/test_receipts.py tests/test_sign_model.py \
                tests/test_oms.py
