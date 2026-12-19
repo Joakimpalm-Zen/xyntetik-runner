@@ -2188,7 +2188,13 @@ static void metal_edge_blocks(int type, uint8_t *w, uint64_t nbytes) {
     for (size_t k = 0; k < nb; k++) {
         uint8_t *b = w + k * ts;
         int v = (int)(k % 6);
-        if (type == T_Q8_0) {
+        if (type == T_Q4_0) {
+            if (v == 1) memset(b + 2, 0xFF, 16);                 // every code 15: the top value 7
+            if (v == 2) memset(b + 2, 0x00, 16);                 // every code 0: -8, the other extreme
+            if (v == 3) memset(b + 2, 0x88, 16);                 // every code 8: a zero block
+            if (v == 4) put16(b, 0x7BFF);                        // the largest fp16 scale
+            if (v == 5) put16(b, 0x0001);                        // the smallest
+        } else if (type == T_Q8_0) {
             if (v == 1) memset(b + 2, 127, 32);                  // the top code
             if (v == 2) memset(b + 2, 0x80, 32);                 // -128, the other extreme
             if (v == 3) memset(b + 2, 0, 32);                    // a zero block
@@ -2232,7 +2238,8 @@ static void metal_edge_blocks(int type, uint8_t *w, uint64_t nbytes) {
 static int metal_products_gate(model_t *m) {
     static const struct { int type; const char *name; int f16[2]; bool cpu_order; } MT[] = {
         { T_F32, "f32", {-1, -1}, true }, { T_F16, "f16", {-1, -1}, true }, { T_BF16, "bf16", {-1, -1}, true },
-        { T_Q8_0, "q8_0", {0, -1}, true }, { T_Q4_K, "q4_K", {0, 2}, true }, { T_Q6_K, "q6_K", {208, -1}, true },
+        { T_Q8_0, "q8_0", {0, -1}, true }, { T_Q4_0, "q4_0", {0, -1}, true },
+        { T_Q4_K, "q4_K", {0, 2}, true }, { T_Q6_K, "q6_K", {208, -1}, true },
         { T_Q5_K, "q5_K", {0, 2}, false }, { T_IQ3_S, "iq3_s", {0, -1}, false },
     };
     static const struct { int n_in, n_out, B; } SH[] = {
@@ -2358,14 +2365,14 @@ static int metal_products_gate(model_t *m) {
     {
         gguf_tensor w;
         memset(&w, 0, sizeof w);
-        snprintf(w.name, sizeof w.name, "q4_0.declined");
-        w.type = T_Q4_0; w.ne[0] = 256; w.ne[1] = 4; w.scale = 1.0f;
+        snprintf(w.name, sizeof w.name, "q5_0.declined");
+        w.type = T_Q5_0; w.ne[0] = 256; w.ne[1] = 4; w.scale = 1.0f;
         int f16[2] = {0, -1};
-        w.data = make_rows(T_Q4_0, f16, 256, 4, &w.nbytes);
+        w.data = make_rows(T_Q5_0, f16, 256, 4, &w.nbytes);
         keep[nk++] = w.data;
         m->train_dev = true;
         CHECK(!gpu_train_mm(m, &w, x, 256, y, 4, 256, 4, NULL, 1) &&
-              !gpu_train_mvt(m, &w, dy, dxa, 256, 4, 1), "q4_0: a type with no Metal transposed kernel was taken");
+              !gpu_train_mvt(m, &w, dy, dxa, 256, 4, 1), "q5_0: a type with no Metal transposed kernel was taken");
         m->train_dev = false;
         int on_dev, on_cpu; size_t db, cb, bud; bool bs;
         gpu_train_placement(m, &on_dev, &db, &on_cpu, &cb, &bud, &bs);

@@ -233,6 +233,14 @@ static inline float tmvt_w_q8_0(device const uchar *r, int i) {
     device const uchar *b = r + (i / 32) * 34;
     return (float)*(device const half *)b * (float)as_type<char>(b[2 + i % 32]);
 }
+// block_q4_0: fp16 d, 16 bytes of nibbles (18 bytes), element l the low nibble of byte l (l < 16) or the high
+// nibble of byte l - 16; dequant_row (quants.c dq_q4_0 and its NEON twin): (q - 8) * d
+static inline float tmvt_w_q4_0(device const uchar *r, int i) {
+    device const uchar *b = r + (i / 32) * 18;
+    const int l = i % 32;
+    const uchar qb = b[2 + (l & 15)];
+    return (float)((int)(l < 16 ? qb & 0xF : qb >> 4) - 8) * (float)*(device const half *)b;
+}
 // Q4_K and Q5_K share a scale/min pair per 32 weights. Q5_K inserts
 // 32 high-bit bytes before the nibbles, one bit per sub-block.
 static inline float tmvt_qk(device const uchar *b, int i, bool five) {
@@ -291,6 +299,7 @@ TMVT_KERNEL(k_tmvt_f32, tmvt_w_f32)
 TMVT_KERNEL(k_tmvt_f16, tmvt_w_f16)
 TMVT_KERNEL(k_tmvt_bf16, tmvt_w_bf16)
 TMVT_KERNEL(k_tmvt_q8_0, tmvt_w_q8_0)
+TMVT_KERNEL(k_tmvt_q4_0, tmvt_w_q4_0)
 TMVT_KERNEL(k_tmvt_q4_K, tmvt_w_q4_K)
 TMVT_KERNEL(k_tmvt_q6_K, tmvt_w_q6_K)
 TMVT_KERNEL(k_tmvt_q5_K, tmvt_w_q5_K)
@@ -328,6 +337,40 @@ kernel void k_tmm_neon_q8_0(device const uchar *wb [[buffer(0)]], device const f
         t1 = fma(tmm_c4(q + 20), tmm_x4(xp + 20), t1);
         t2 = fma(tmm_c4(q + 24), tmm_x4(xp + 24), t2);
         t3 = fma(tmm_c4(q + 28), tmm_x4(xp + 28), t3);
+        const float d = (float)*(device const half *)b;
+        acc = fma((t0 + t1) + (t2 + t3), float4(d), acc);
+    }
+    y[(ulong)t * a.n_out + j] = tmm_hsum(acc);
+}
+
+// Q4_0 (dot_q4_0_neon, dot32 / dot32f on the codes minus 8): the low nibbles against the block's first sixteen x,
+// the high nibbles against the next sixteen, in Q8_0's shape
+static inline float4 tmm_n8(device const uchar *q, int hi) {
+    return hi ? float4((float)((int)(q[0] >> 4) - 8), (float)((int)(q[1] >> 4) - 8),
+                       (float)((int)(q[2] >> 4) - 8), (float)((int)(q[3] >> 4) - 8))
+              : float4((float)((int)(q[0] & 0xF) - 8), (float)((int)(q[1] & 0xF) - 8),
+                       (float)((int)(q[2] & 0xF) - 8), (float)((int)(q[3] & 0xF) - 8));
+}
+kernel void k_tmm_neon_q4_0(device const uchar *wb [[buffer(0)]], device const float *x [[buffer(1)]],
+                            device float *y [[buffer(2)]], constant tmm_args &a [[buffer(3)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    const int j = (int)gid.x, t = (int)gid.y;
+    if (j >= a.n_out || t >= a.nb) return;
+    device const uchar *r = wb + a.w_off + (ulong)j * a.row_bytes;
+    device const float *xc = x + (ulong)t * a.n_in;
+    float4 acc = float4(0.0f);
+    for (int i = 0; i < a.n_in / 32; i++) {
+        device const uchar *b = r + (ulong)i * 18;
+        device const uchar *q = b + 2;
+        device const float *xp = xc + i * 32;
+        float4 t0 = tmm_n8(q, 0) * tmm_x4(xp);
+        float4 t1 = tmm_n8(q + 4, 0) * tmm_x4(xp + 4);
+        float4 t2 = tmm_n8(q + 8, 0) * tmm_x4(xp + 8);
+        float4 t3 = tmm_n8(q + 12, 0) * tmm_x4(xp + 12);
+        t0 = fma(tmm_n8(q, 1), tmm_x4(xp + 16), t0);
+        t1 = fma(tmm_n8(q + 4, 1), tmm_x4(xp + 20), t1);
+        t2 = fma(tmm_n8(q + 8, 1), tmm_x4(xp + 24), t2);
+        t3 = fma(tmm_n8(q + 12, 1), tmm_x4(xp + 28), t3);
         const float d = (float)*(device const half *)b;
         acc = fma((t0 + t1) + (t2 + t3), float4(d), acc);
     }
