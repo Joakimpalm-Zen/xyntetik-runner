@@ -214,6 +214,8 @@ test-inkling2-requant
 test-inkling2-requant.exe
 test-inkling2-requant.out
 test-metal-lfm2.out
+test-metal-mellum.out
+test-metal-mellum-*.json
 test-mv-tol-missing.out
 test-slow-note
 test-slow-note.exe

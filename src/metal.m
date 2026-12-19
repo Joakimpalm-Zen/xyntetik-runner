@@ -1056,6 +1056,7 @@ bool gpu_quant_ok(int type) { return gpu_type_ok(type); }
 static bool metal_moe_type_ok(int type) {
     switch (type) {
         case T_F32: case T_F16: case T_Q8_0: case T_Q4_0: case T_Q4_1:
+        case T_Q5_0: case T_Q5_1:   // Mellum's down banks (k_moe_mv_q5_0 / _q5_1, their gate-up and GEMM twins)
         case T_Q2_K: case T_Q3_K: case T_Q4_K: case T_Q5_K: case T_Q6_K:
         case T_MXFP4:
             return true;
@@ -2760,6 +2761,8 @@ static void metal_make_pipelines(gpu_t *g, id<MTLDevice> dev, id<MTLLibrary> lib
     g->p_moe_mv[T_Q8_0] = mk_pipeline(dev, lib, @"k_moe_mv_q8_0");
     g->p_moe_mv[T_Q4_0] = mk_pipeline(dev, lib, @"k_moe_mv_q4_0");
     g->p_moe_mv[T_Q4_1] = mk_pipeline(dev, lib, @"k_moe_mv_q4_1");
+    g->p_moe_mv[T_Q5_0] = mk_pipeline(dev, lib, @"k_moe_mv_q5_0");
+    g->p_moe_mv[T_Q5_1] = mk_pipeline(dev, lib, @"k_moe_mv_q5_1");
     g->p_moe_mv[T_Q2_K] = mk_pipeline(dev, lib, @"k_moe_mv_q2_K");
     g->p_moe_mv[T_Q3_K] = mk_pipeline(dev, lib, @"k_moe_mv_q3_K");
     g->p_moe_mv[T_Q4_K] = mk_pipeline(dev, lib, @"k_moe_mv_q4_K");
@@ -2778,6 +2781,8 @@ static void metal_make_pipelines(gpu_t *g, id<MTLDevice> dev, id<MTLLibrary> lib
     g->p_moe_gua[T_Q8_0]  = mk_pipeline(dev, lib, @"k_moe_gua_q8_0");
     g->p_moe_gua[T_Q4_0]  = mk_pipeline(dev, lib, @"k_moe_gua_q4_0");
     g->p_moe_gua[T_Q4_1]  = mk_pipeline(dev, lib, @"k_moe_gua_q4_1");
+    g->p_moe_gua[T_Q5_0]  = mk_pipeline(dev, lib, @"k_moe_gua_q5_0");
+    g->p_moe_gua[T_Q5_1]  = mk_pipeline(dev, lib, @"k_moe_gua_q5_1");
     g->p_moe_gua[T_Q2_K]  = mk_pipeline(dev, lib, @"k_moe_gua_q2_K");
     g->p_moe_gua[T_Q3_K]  = mk_pipeline(dev, lib, @"k_moe_gua_q3_K");
     g->p_moe_gua[T_Q4_K]  = mk_pipeline(dev, lib, @"k_moe_gua_q4_K");
@@ -2791,6 +2796,8 @@ static void metal_make_pipelines(gpu_t *g, id<MTLDevice> dev, id<MTLLibrary> lib
     g->p_moe_mm[T_F16]    = mk_pipeline(dev, lib, @"k_moe_mm_f16");
     g->p_moe_mm[T_Q4_0]   = mk_pipeline(dev, lib, @"k_moe_mm_q4_0");
     g->p_moe_mm[T_Q4_1]   = mk_pipeline(dev, lib, @"k_moe_mm_q4_1");
+    g->p_moe_mm[T_Q5_0]   = mk_pipeline(dev, lib, @"k_moe_mm_q5_0");
+    g->p_moe_mm[T_Q5_1]   = mk_pipeline(dev, lib, @"k_moe_mm_q5_1");
     g->p_moe_mm[T_Q2_K]   = mk_pipeline(dev, lib, @"k_moe_mm_q2_K");
     g->p_moe_mm[T_Q3_K]   = mk_pipeline(dev, lib, @"k_moe_mm_q3_K");
     g->p_moe_mm[T_Q4_K]   = mk_pipeline(dev, lib, @"k_moe_mm_q4_K");

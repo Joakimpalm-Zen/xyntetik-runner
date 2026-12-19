@@ -42,3 +42,5 @@
   short convolution on CPU and Metal.
   Both dense and routed LFM2 models now train LoRA adapters on CPU
   and Metal. The CPU computes the convolution and its gradients.
+  Metal can run Q5_0 and Q5_1 expert projections, including the output
+  weights in Mellum 2.1. Previously these weights forced CPU inference.

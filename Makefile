@@ -4496,6 +4496,7 @@ test-metal:
 	$(MAKE) --no-print-directory test-inkling2-metal PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-mamba2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-lfm2 PYTHON="$(PYTHON)"
+	$(MAKE) --no-print-directory test-metal-mellum PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-olmo2 PYTHON="$(PYTHON)"
 	$(MAKE) --no-print-directory test-metal-iquants PYTHON="$(PYTHON)"
 	@sh scripts/gate-summary.sh "$$GATE_FAILURES" test-metal
@@ -4636,6 +4637,52 @@ ifeq ($(BUILD_OS),Darwin)
 	done
 else
 	@echo "test-metal-lfm2: skipped (not a Metal build)"
+endif
+
+# Mellum on Metal: 3:1 sliding/global attention, full-layer YaRN and Q/K norm beside a routed separate-bank MoE,
+# with the expert types the published files carry. --type-plan writes the Q4_K_M file's mix (gate and up Q4_K,
+# down Q5_0 on alternate layers and Q8_0 on the rest, attention Q4_K with attn_v Q6_K), the Q5_K_S file's (gate
+# and up Q5_K, down Q5_1, attention Q5_K) and the selective file's (attention Q8_0, the same experts); the q5_0
+# sibling and an all-Q5_1 rewrite put every expert bank in one legacy type, so the fused gate-up (k_moe_gua_q5_0 /
+# _q5_1) and the grouped GEMM twins (k_moe_mm_q5_0 / _q5_1) are reached as well as the matvec. Each file runs on the
+# device (no fallback), to the CPU's logits within the tight bound, whole and at 2 of 4 layers; the grouped GEMM
+# answers to the house fidelity bar against the matvec path (test-moe-mm-ab; the identity tool pins it off).
+# Anchor: the CPU's logits; the CPU path's own absolute anchor is the publisher's BF16 parent in float32
+# (transformers' mellum code, gold-logits.py: docs/model-support.md, Mellum 2.1's numerical anchors).
+MELLUM_PLAN_Q4KM = {"default":"keep","rules":[{"match":"ffn_down_exps","type":"keep"},{"match":"_exps.weight","type":"q4_k"},{"match":"attn_v.weight","type":"q6_k"},{"match":"blk.","type":"q4_k"}]}
+MELLUM_PLAN_Q5KS = {"default":"keep","rules":[{"match":"ffn_down_exps","type":"q5_1"},{"match":"_exps.weight","type":"q5_k"},{"match":"ffn_gate_inp","type":"keep"},{"match":"_norm","type":"keep"},{"match":"blk.","type":"q5_k"}]}
+MELLUM_PLAN_SEL = {"default":"keep","rules":[{"match":"ffn_down_exps","type":"q5_1"},{"match":"_exps.weight","type":"q5_k"},{"match":"ffn_gate_inp","type":"keep"},{"match":"_norm","type":"keep"},{"match":"blk.","type":"q8_0"}]}
+MELLUM_PLAN_Q51 = {"default":"keep","rules":[{"match":"_exps.weight","type":"q5_1"}]}
+.PHONY: test-metal-mellum
+test-metal-mellum: runner $(TEST_GPU_ID) $(TEST_MOE_MM_AB)
+ifeq ($(BUILD_OS),Darwin)
+	@set -e; \
+	$(PYTHON) scripts/make-test-mellum.py test-metal-mellum > /dev/null; \
+	echo '$(MELLUM_PLAN_Q4KM)' > test-metal-mellum-q4km.json; \
+	echo '$(MELLUM_PLAN_Q5KS)' > test-metal-mellum-q5ks.json; \
+	echo '$(MELLUM_PLAN_SEL)' > test-metal-mellum-sel.json; \
+	echo '$(MELLUM_PLAN_Q51)' > test-metal-mellum-q51.json; \
+	./$(RUNNER_EXE) -m test-metal-mellum-mixed.gguf --quantize test-metal-mellum-q4km.gguf --type-plan test-metal-mellum-q4km.json > /dev/null 2>&1; \
+	for v in q5ks sel q51; do \
+	  ./$(RUNNER_EXE) -m test-metal-mellum.gguf --quantize test-metal-mellum-$$v.gguf --type-plan test-metal-mellum-$$v.json > /dev/null 2>&1; \
+	done; \
+	for v in "" -mixed -q4km -q5ks -sel -q5_0 -q51; do \
+	  f=test-metal-mellum$$v.gguf; \
+	  for layers in "" 2; do \
+	    GPU_ID_LIMIT=1e-5 ./$(TEST_GPU_ID) $$f $$layers > test-metal-mellum.out 2>&1 || { cat test-metal-mellum.out; exit 1; }; \
+	    if grep -q 'skipped' test-metal-mellum.out || ! grep -q '^gpu-identity: ok' test-metal-mellum.out; then cat test-metal-mellum.out; \
+	      echo "test-metal-mellum: $$f did not run on the device"; exit 1; fi; \
+	    echo "$$f $${layers:+(2 of 4 layers) }$$(tail -1 test-metal-mellum.out)"; \
+	  done; \
+	done; \
+	for v in -q5_0 -q51 -q4km -q5ks -sel; do \
+	  ./$(TEST_MOE_MM_AB) test-metal-mellum$$v.gguf > test-metal-mellum.out 2>&1 || { cat test-metal-mellum.out; exit 1; }; \
+	  grep -q 'grouped-MMA prefill kernels on' test-metal-mellum.out || { cat test-metal-mellum.out; \
+	    echo "test-metal-mellum: the grouped GEMM never engaged on test-metal-mellum$$v.gguf"; exit 1; }; \
+	  echo "test-metal-mellum$$v.gguf grouped GEMM: $$(tail -1 test-metal-mellum.out)"; \
+	done
+else
+	@echo "test-metal-mellum: skipped (not a Metal build)"
 endif
 
 # The Mamba-2 hybrids on Metal (R4.10, dense granitehybrid): the scan, the
@@ -5647,6 +5694,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_lora_qwen35.py \
     tests/test_mamba2_autograd.py \
     tests/test_mamba2_lora.py \
+    tests/test_mellum.py \
     tests/test_merge.py \
     tests/test_metal_attn_gqa.py \
     tests/test_metal_attn_tile.py \

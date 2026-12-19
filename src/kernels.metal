@@ -4708,6 +4708,56 @@ static inline float moe_dot_q4_1(device const uchar *wbase, uint row, int n_in,
     return s;
 }
 
+// Q5_0 and Q5_1 (Mellum's expert down banks: Q5_0 beside Q8_0 in the Q4_K_M file, Q5_1 in both Q5 files): a value
+// is (q | h << 4) - 16 times d, or (q | h << 4) d + m with the block's minimum m (quants.c dq_q5_0 / dq_q5_1); each
+// lane's block is the dense k_mv_q5_0 / k_mv_q5_1 body's arithmetic, op for op
+static inline float moe_dot_q5_0(device const uchar *wbase, uint row, int n_in,
+                                 device const float *xp0, uint tiisg) {
+    float s = 0;
+    int nb = n_in / 32;
+    device const uchar *rw = wbase + (ulong)row * nb * 22;
+    for (int b = tiisg; b < nb; b += 32) {
+        device const uchar *blk = rw + (ulong)b * 22;
+        float d = (float)*(device const half *)blk;
+        uint qh = (uint)blk[2] | ((uint)blk[3] << 8) |
+                  ((uint)blk[4] << 16) | ((uint)blk[5] << 24);
+        device const uchar *q = blk + 6;
+        device const float *xp = xp0 + b * 32;
+        float t = 0;
+        for (int j = 0; j < 16; j++) {
+            int x0 = (int)((q[j] & 0xF) | (((qh >> j) & 1u) << 4)) - 16;
+            int x1 = (int)((q[j] >> 4)  | (((qh >> (j + 16)) & 1u) << 4)) - 16;
+            t += x0 * xp[j] + x1 * xp[j + 16];
+        }
+        s += d * t;
+    }
+    return s;
+}
+
+static inline float moe_dot_q5_1(device const uchar *wbase, uint row, int n_in,
+                                 device const float *xp0, uint tiisg) {
+    float s = 0;
+    int nb = n_in / 32;
+    device const uchar *rw = wbase + (ulong)row * nb * 24;
+    for (int b = tiisg; b < nb; b += 32) {
+        device const uchar *blk = rw + (ulong)b * 24;
+        float d = (float)*(device const half *)blk;
+        float mm = (float)*(device const half *)(blk + 2);
+        uint qh = (uint)blk[4] | ((uint)blk[5] << 8) |
+                  ((uint)blk[6] << 16) | ((uint)blk[7] << 24);
+        device const uchar *q = blk + 8;
+        device const float *xp = xp0 + b * 32;
+        float t = 0, sx = 0;
+        for (int j = 0; j < 16; j++) {
+            t += (float)((q[j] & 0xF) | (((qh >> j) & 1u) << 4)) * xp[j] +
+                 (float)((q[j] >> 4)  | (((qh >> (j + 16)) & 1u) << 4)) * xp[j + 16];
+            sx += xp[j] + xp[j + 16];
+        }
+        s += d * t + mm * sx;
+    }
+    return s;
+}
+
 #define MOE_MV_HEAD \
     uint row = tgpig.x * (ntg.x / 32) + sgitg; \
     if (row >= (uint)a.n_out) return; \
@@ -4763,6 +4813,18 @@ kernel void k_moe_mv_q4_0(MOE_MV_PARAMS) {
 kernel void k_moe_mv_q4_1(MOE_MV_PARAMS) {
     MOE_MV_HEAD;
     s += moe_dot_q4_1(wbase, row, a.n_in, xp0, tiisg);
+    MOE_MV_TAIL;
+}
+
+kernel void k_moe_mv_q5_0(MOE_MV_PARAMS) {
+    MOE_MV_HEAD;
+    s += moe_dot_q5_0(wbase, row, a.n_in, xp0, tiisg);
+    MOE_MV_TAIL;
+}
+
+kernel void k_moe_mv_q5_1(MOE_MV_PARAMS) {
+    MOE_MV_HEAD;
+    s += moe_dot_q5_1(wbase, row, a.n_in, xp0, tiisg);
     MOE_MV_TAIL;
 }
 
@@ -5298,6 +5360,42 @@ kernel void k_moe_mm_q4_1(MOE_MM_PARAMS) {
     })
 }
 
+// the dense k_mm_q5_0 / k_mm_q5_1 chunks verbatim, with the expert's weight base
+kernel void k_moe_mm_q5_0(MOE_MM_PARAMS) {
+    MOE_MM_BODY({
+        int nb = a.n_in / 32;
+        device const uchar *blk = wb + w_off_ex + ((ulong)row * nb + k0 / 32) * 22;
+        float d = (float)*(device const half *)blk;
+        uint qh = (uint)blk[2] | ((uint)blk[3] << 8) |
+                  ((uint)blk[4] << 16) | ((uint)blk[5] << 24);
+        device const uchar *q = blk + 6;
+        for (int j = 0; j < 8; j++) {
+            int lane = sub + j;
+            int v = (lane < 16 ? (int)(q[lane] & 0xF) : (int)(q[lane - 16] >> 4)) |
+                    (int)(((qh >> lane) & 1u) << 4);
+            dst[j] = (float)(v - 16) * d;
+        }
+    })
+}
+
+kernel void k_moe_mm_q5_1(MOE_MM_PARAMS) {
+    MOE_MM_BODY({
+        int nb = a.n_in / 32;
+        device const uchar *blk = wb + w_off_ex + ((ulong)row * nb + k0 / 32) * 24;
+        float d = (float)*(device const half *)blk;
+        float m = (float)*(device const half *)(blk + 2);
+        uint qh = (uint)blk[4] | ((uint)blk[5] << 8) |
+                  ((uint)blk[6] << 16) | ((uint)blk[7] << 24);
+        device const uchar *q = blk + 8;
+        for (int j = 0; j < 8; j++) {
+            int lane = sub + j;
+            int v = (lane < 16 ? (int)(q[lane] & 0xF) : (int)(q[lane - 16] >> 4)) |
+                    (int)(((qh >> lane) & 1u) << 4);
+            dst[j] = (float)v * d + m;
+        }
+    })
+}
+
 kernel void k_moe_mm_q4_0(MOE_MM_PARAMS) {
     MOE_MM_BODY({
         int nb = a.n_in / 32;
@@ -5517,6 +5615,8 @@ MOE_GUA_KERNEL(k_moe_gua_f16,   moe_dot_f16)
 MOE_GUA_KERNEL(k_moe_gua_q8_0,  moe_dot_q8_0)
 MOE_GUA_KERNEL(k_moe_gua_q4_0,  moe_dot_q4_0)
 MOE_GUA_KERNEL(k_moe_gua_q4_1,  moe_dot_q4_1)
+MOE_GUA_KERNEL(k_moe_gua_q5_0,  moe_dot_q5_0)
+MOE_GUA_KERNEL(k_moe_gua_q5_1,  moe_dot_q5_1)
 MOE_GUA_KERNEL(k_moe_gua_q2_K,  moe_dot_q2_K)
 MOE_GUA_KERNEL(k_moe_gua_q3_K,  moe_dot_q3_K)
 MOE_GUA_KERNEL(k_moe_gua_q4_K,  moe_dot_q4_K)

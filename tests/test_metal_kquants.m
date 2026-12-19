@@ -333,12 +333,35 @@ static void q4_1_edges(uint8_t *w, int n_in, int n_out) {
         }
 }
 
+// Q5_0's and Q5_1's boundary blocks (Mellum's expert down banks): block k % 7 takes every code 0 (low nibbles and
+// fifth bits clear), every code 31, the fifth bits alone (code 16: Q5_0's zero point), a zero scale (and minimum),
+// the largest fp16 d (and m, either sign), or the smallest (2^-24)
+static void q5_edges(int type, uint8_t *w, int n_in, int n_out) {
+    const bool one = type == T_Q5_1;
+    const size_t bs = one ? 24 : 22, qh = one ? 4 : 2;
+    size_t row_size = ggml_row_size(type, n_in);
+    for (int row = 0; row < n_out; row++)
+        for (int k = 0; k < n_in / 32; k++) {
+            uint8_t *b = w + (size_t)row * row_size + (size_t)k * bs;
+            uint16_t big = 0x7BFF, nbig = 0xFBFF, tiny = 0x0001, zero = 0;
+            switch ((row + k) % 7) {
+            case 1: memset(b + qh, 0x00, 20); break;
+            case 2: memset(b + qh, 0xFF, 20); break;
+            case 3: memset(b + qh, 0xFF, 4); memset(b + qh + 4, 0x00, 16); break;
+            case 4: memcpy(b, &zero, 2); if (one) memcpy(b + 2, &zero, 2); break;
+            case 5: memcpy(b, &big, 2); if (one) memcpy(b + 2, k & 1 ? &nbig : &big, 2); break;
+            case 6: memcpy(b, &tiny, 2); if (one) memcpy(b + 2, &tiny, 2); break;
+            default: break;
+            }
+        }
+}
+
 static void run_moe_case_edges(id<MTLDevice> dev, id<MTLCommandQueue> queue,
                                id<MTLComputePipelineState> pipeline, int type, bool edges);
 static void run_moe_case(id<MTLDevice> dev, id<MTLCommandQueue> queue,
                          id<MTLComputePipelineState> pipeline, int type) {
     run_moe_case_edges(dev, queue, pipeline, type, false);
-    if (type == T_Q4_1) run_moe_case_edges(dev, queue, pipeline, type, true);
+    if (type == T_Q4_1 || type == T_Q5_0 || type == T_Q5_1) run_moe_case_edges(dev, queue, pipeline, type, true);
 }
 
 static void run_moe_case_edges(id<MTLDevice> dev, id<MTLCommandQueue> queue,
@@ -355,9 +378,12 @@ static void run_moe_case_edges(id<MTLDevice> dev, id<MTLCommandQueue> queue,
     if (!weights || !x || !decoded) goto done;
     make_weights(type, weights + w_off, n_in, n_out);
     make_weights(type, weights + w_off + expert_size, n_in, n_out);
-    if (edges) {
+    if (edges && type == T_Q4_1) {
         q4_1_edges(weights + w_off, n_in, n_out);
         q4_1_edges(weights + w_off + expert_size, n_in, n_out);
+    } else if (edges) {
+        q5_edges(type, weights + w_off, n_in, n_out);
+        q5_edges(type, weights + w_off + expert_size, n_in, n_out);
     }
     for (int i = 0; i < n_in; i++) x[i] = rnd_float();
 
@@ -475,6 +501,7 @@ int main(void) {
         }
         const moe_kind moe_kinds[] = {
             { T_Q2_K, "q2_K" }, { T_Q3_K, "q3_K" }, { T_Q4_1, "q4_1" },
+            { T_Q5_0, "q5_0" }, { T_Q5_1, "q5_1" },
         };
         for (size_t i = 0; i < sizeof moe_kinds / sizeof *moe_kinds; i++) {
             const moe_kind *k = &moe_kinds[i];
@@ -493,7 +520,7 @@ int main(void) {
         return 1;
     }
     printf("metal kernels: q2_K/q3_K/q4_K/q5_K/q6_K/q4_0/q4_1/q5_0/q5_1/q8_0/f16/f32 "
-           "+ the seven codebook i-quants, mv+mm shape sweep; q2_K/q3_K/q4_1 MoE "
-           "expert-offset parity (q4_1 with its boundary blocks) ok\n");
+           "+ the seven codebook i-quants, mv+mm shape sweep; q2_K/q3_K/q4_1/q5_0/q5_1 MoE "
+           "expert-offset parity (q4_1/q5_0/q5_1 with their boundary blocks) ok\n");
     return 0;
 }
