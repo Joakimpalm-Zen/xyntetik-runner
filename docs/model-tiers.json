@@ -79,7 +79,7 @@
         "fp32_reference": "measured",
         "anchor": "The publisher's joint_schema_model.py in float32 on a small Clef (the Qwen3.5-0.8B backbone with a joint head): 15/15 input ids and spans, max |dlogit| 1.5e-4 on CUDA. Not on this checkpoint.",
         "context": null,
-        "limitations": "Text only: a request with images or videos is refused. The publisher comparison covers a smaller model. This file reproduced the invoice and checkout classifications from the model card. On the 15 records in `tests/fixtures/clef-records.jsonl`, Metal and CPU agreed on all 29 decisions (maximum absolute logit difference below 0.003642). With `-c 8192 -b 64`, the Metal backbone returned identical answers and logits through `--systemone` and `/v1/systemone`, including a repeat of the first request. The float32 head runs on CPU. Loading a LoRA adapter also moves the backbone to CPU. Four rank-8 LoRA steps with `--train-gpu` used Metal for all 497 recorded weight tensors. The largest relative loss difference from CPU was 2.03e-06. Both adapters reloaded on CPU. [Training report](compat-reports/metal-training/cloudflare-clef-iq3_m.json).",
+        "limitations": "Text only: a request with images or videos is refused. The publisher comparison covers a smaller model. This file reproduced the invoice and checkout classifications from the model card. On the 15 records in `tests/fixtures/clef-records.jsonl`, Metal and CPU agreed on all 29 decisions (maximum absolute logit difference below 0.003642). With `-c 8192 -b 64`, the Metal backbone returned identical answers and logits through `--systemone` and `/v1/systemone`, including a repeat of the first request. The float32 head runs on CPU. A fixed LoRA adapter runs on Metal with the backbone. Four rank-8 LoRA steps with `--train-gpu` used Metal for all 497 recorded weight tensors. The adapter matched the CPU run byte for byte. Both adapters reloaded on Metal. On the first two records, the Metal-trained adapter changed the decision logits and CPU and Metal agreed on all five choices. [Training report](compat-reports/metal-training/cloudflare-clef-iq3_m.json).",
         "evidence": [
           "docs/clef-admission-2026-10-16.md"
         ],
@@ -116,7 +116,7 @@
           "date": "2026-12-19",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "eef96b735bcb158e7c425a3aff2187248230d354",
+          "commit": "01ac12ad7e1b49f1f5b4f9d2cc852d29bfa30da7",
           "caps": {
             "version": "1.26.0",
             "os": "macos",
@@ -127,9 +127,9 @@
           "ran": "runner -m Cloudflare_clef-IQ3_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/cloudflare-clef-iq3_m.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "445051f5e4d214c5097d1f6f361b2fb4e2cabf349ebcedb4dc195efa6349ab89",
+            "binary_sha256": "2989a3647a3a5175bb92009a7e1172356ef170ea9ac4ad82e1faac14386b0435",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "eef96b735bcb158e7c425a3aff2187248230d354",
+            "commit": "01ac12ad7e1b49f1f5b4f9d2cc852d29bfa30da7",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
@@ -168,8 +168,8 @@
       ],
       "metal_training": {
         "status": "pass",
-        "runner_version": "1.26.0",
-        "date": "2026-12-19"
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
       }
     },
     {
