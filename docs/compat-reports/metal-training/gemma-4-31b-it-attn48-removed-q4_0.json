@@ -1,0 +1,13 @@
+{
+  "row": "gemma-4-31b-it-attn48-removed-q4_0",
+  "status": "refused",
+  "runner": "1.26.0",
+  "binary_sha256": "3df5c192ca594862b334ff1c8c25f95ef5be78386ed50c4fdf37f2fcc0e4add9",
+  "model_sha256": "d7eaef9a8c05d8ad5cc63e4b37767113498b6ec6a31863519f5399f12cdb3134",
+  "refused_requests": [
+    "cpu",
+    "metal"
+  ],
+  "reason": "removed sublayers (--remove-sublayer artifact)",
+  "date": "2026-12-19"
+}

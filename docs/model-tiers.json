@@ -2445,12 +2445,12 @@
         "fp32_reference": "measured",
         "anchor": "Against its parent, Google's QAT Q4_0: clean KLD 0.0223 on 44,413 held-out positions (2026-08-30, on the identical zeroed form). Family: gemma-4-E2B bf16 against Google's float32 reference.",
         "context": null,
-        "limitations": null,
+        "limitations": "All 60 layers ran on Metal. In the device identity check, the mean absolute logit difference was 0.000121 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 143/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 2.74e-05). CPU and Metal requests both refused LoRA training before writing an adapter.",
         "evidence": [
           "docs/sublayer-removal.md",
           "docs/golden-pass-2026-10-22.md"
         ],
-        "missing": "Pinned output."
+        "missing": null
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -2477,7 +2477,35 @@
           "ran": "runner -m gemma-4-31B-it-attn48-removed-q4_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/gemma-4-31b-it-attn48-removed-q4_0.linux-x86_64-cuda.cuda.txt"
         },
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "776d5513149f96f3f19b14ac9bd8ae06a421760d",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "fbb8f3caf0ab7e53000c9b9a4bdfafb14cef460e335f0104e88509804fa2a393",
+          "ran": "runner -m gemma-4-31B-it-attn48-removed-q4_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/gemma-4-31b-it-attn48-removed-q4_0.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "78acde25c488f9f488bb5bf7bedf66d20c8a77a1657d5b7bdd523af09b3b8dfa",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "776d5513149f96f3f19b14ac9bd8ae06a421760d",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "lora": {
         "training": {
@@ -2488,8 +2516,8 @@
           "supported": false,
           "reason": "--lora does not cover a model with removed sublayers yet (1 removed by --remove-sublayer)"
         },
-        "runner_version": "1.5.1",
-        "date": "2026-10-24"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
       },
       "transitions": [
         {
@@ -2505,7 +2533,12 @@
           "last_validated_release": "1.5.1"
         }
       ],
-      "published_exception": "Policy decision 2026-10-27: Tier 1 follows pull; 454 downloads in 30 days, under the 1,000 bar."
+      "published_exception": "Policy decision 2026-10-27: Tier 1 follows pull; 454 downloads in 30 days, under the 1,000 bar.",
+      "metal_training": {
+        "status": "refused",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "muse-glimmer-30b-surgical-4p75-q4_k",
