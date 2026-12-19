@@ -45,8 +45,10 @@ static void push(cases *c, uint64_t a, uint64_t b) {
     c->a[c->n] = a; c->b[c->n] = b; c->n++;
 }
 
-enum { OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_FROM_F32, OP_TO_F32, OP_FROM_I32, OP_TO_I32, OP_CMP };
-static const char *OPNAME[] = { "add", "sub", "mul", "div", "from_f32", "to_f32", "from_i32", "to_i32", "cmp" };
+enum { OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_FROM_F32, OP_TO_F32, OP_FROM_I32, OP_TO_I32, OP_CMP, OP_FDIV, OP_FSQRT, OP_FADD,
+       OP_FMUL, OP_GDIV, OP_GSQRT, OP_GADD, OP_GMUL, OP_GSUB, OP_FCMP, OP_SIGN };
+static const char *OPNAME[] = { "add", "sub", "mul", "div", "from_f32", "to_f32", "from_i32", "to_i32", "cmp", "fdiv",
+                                "fsqrt", "fadd", "fmul", "nc_fdiv", "nc_fsqrt", "nc_fadd", "nc_fmul", "nc_fsub", "fcmp", "sign" };
 
 // the host's answer, in the kernel's encoding
 static uint64_t host(int op, uint64_t ua, uint64_t ub) {
@@ -69,6 +71,18 @@ static uint64_t host(int op, uint64_t ua, uint64_t ub) {
         else v = (int32_t)a;
         uint32_t w; memcpy(&w, &v, 4); return w;
     }
+    case OP_FDIV: case OP_GDIV: return fb(bf((uint32_t)ua) / bf((uint32_t)ub));
+    case OP_FSQRT: case OP_GSQRT: return fb(sqrtf(bf((uint32_t)ua)));
+    case OP_FADD: case OP_GADD: return fb(bf((uint32_t)ua) + bf((uint32_t)ub));
+    case OP_FMUL: case OP_GMUL: return fb(bf((uint32_t)ua) * bf((uint32_t)ub));
+    case OP_GSUB: return fb(bf((uint32_t)ua) - bf((uint32_t)ub));
+    case OP_SIGN:
+        return (uint32_t)(ua ^ 0x80000000u) | ((ua & 0x7fffffffu) << 32);
+    case OP_FCMP: {
+        float fa = bf((uint32_t)ua), fz = bf((uint32_t)ub);
+        uint64_t g = (uint64_t)(fa > fz) | ((uint64_t)(fa < fz) << 1);
+        return g | (g << 8);
+    }
     case OP_CMP:
         return (uint64_t)(a < b) | ((uint64_t)(a > b) << 1) | ((uint64_t)(a <= b) << 2) | ((uint64_t)(a >= b) << 3) |
                ((uint64_t)(a == b) << 4) | ((uint64_t)(a != b) << 5);
@@ -79,11 +93,26 @@ static uint64_t host(int op, uint64_t ua, uint64_t ub) {
 static bool same(int op, uint64_t got, uint64_t want) {
     if (op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV || op == OP_FROM_F32 || op == OP_FROM_I32)
         return got == want || (d_isnan(got) && d_isnan(want));
-    if (op == OP_TO_F32) {
+    if (op == OP_TO_F32 || (op >= OP_FDIV && op <= OP_GSUB)) {
         uint32_t g = (uint32_t)got, w = (uint32_t)want;
         return g == w || ((g & 0x7FFFFFFFu) > 0x7F800000u && (w & 0x7FFFFFFFu) > 0x7F800000u);
     }
     return got == want;
+}
+
+static bool subnormal(uint32_t u) {
+    u &= 0x7fffffffu;
+    return u > 0 && u < 0x00800000u;
+}
+
+// Classify the native control separately. No deviation in a guarded
+// operation is allowed, including the comparison in the upper byte.
+static bool native_flush(int op, uint32_t a, uint32_t b, uint64_t got, uint64_t want) {
+    if (op == OP_FCMP)
+        return (got >> 8) == (want >> 8) && (subnormal(a) || subnormal(b));
+    if (op < OP_FDIV || op > OP_FMUL) return false;
+    return subnormal(a) || (op != OP_FSQRT && subnormal(b)) ||
+           (subnormal((uint32_t)want) && ((uint32_t)got & 0x7fffffffu) == 0);
 }
 
 static void run(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePipelineState> ps, int op, const char *set,
@@ -115,10 +144,14 @@ static void run(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePipelineS
             failures++;
         } else {
             const uint64_t *y = by.contents;
-            size_t bad = 0;
+            size_t bad = 0, flushed = 0;
             for (size_t i = 0; i < c->n; i++) {
                 uint64_t want = host(op, c->a[i], c->b[i]);
                 if (!same(op, y[i], want)) {
+                    if (native_flush(op, (uint32_t)c->a[i], (uint32_t)c->b[i], y[i], want)) {
+                        flushed++;
+                        continue;
+                    }
                     if (bad < 5)
                         fprintf(stderr, "FAIL: %s/%s case %zu: a %016llx b %016llx -> got %016llx want %016llx\n",
                                 OPNAME[op], set, i, (unsigned long long)c->a[i], (unsigned long long)c->b[i],
@@ -126,8 +159,9 @@ static void run(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePipelineS
                     bad++;
                 }
             }
+            if (flushed) printf("native control %s: %zu subnormal differences\n", OPNAME[op], flushed);
             if (bad) failures++;
-            printf("%-9s %-14s %8zu cases, %zu differ\n", OPNAME[op], set, c->n, bad);
+            printf("%-9s %-14s %8zu cases, %zu unexpected differences\n", OPNAME[op], set, c->n, bad);
         }
         [ba release]; [bb release]; [by release];
     }
@@ -325,6 +359,37 @@ static void conversion_sets(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComp
         push(&c, a, (r64() & 3) == 0 ? a : random_finite());
     }
     run(dev, q, ps, OP_CMP, "edge+random", &c);
+    // Every positive float subnormal exercises the integer square root.
+    // Split the sweep to reuse the existing buffer space.
+    for (uint32_t start = 0; start < 0x800000u; start += 0x100000u) {
+        c.n = 0;
+        for (uint32_t u = start; u < start + 0x100000u; u++)
+            push(&c, u, 0);
+        run(dev, q, ps, OP_GSQRT, "tiny inputs", &c);
+    }
+    // Include all sign pairs and every exponent class in the guarded and native controls.
+    for (int op = OP_FDIV; op <= OP_SIGN; op++) {
+        c.n = 0;
+        for (size_t i = 0; i < sizeof fspec / sizeof *fspec; i++)
+            for (size_t j = 0; j < sizeof fspec / sizeof *fspec; j++)
+                for (uint32_t signs = 0; signs < 4; signs++)
+                    push(&c, fspec[i] | ((signs & 1u) << 31), fspec[j] | ((signs >> 1) << 31));
+        for (int i = 0; i < 1000000; i++) push(&c, (uint32_t)r64(), (uint32_t)r64());
+        run(dev, q, ps, op, "specials+random", &c);
+        if (op == OP_SIGN) continue;
+        // the normal domain: both operands normal and the exact result normal (at least 2^-125 in magnitude), where
+        // the device's native operation must be IEEE round-to-nearest
+        c.n = 0;
+        while (c.n < 1000000) {
+            uint32_t ua = (uint32_t)r64(), ub = (uint32_t)r64();
+            float fa = bf(ua), fb_ = bf(ub);
+            if (!isnormal(fa) || (op != OP_FSQRT && op != OP_GSQRT && !isnormal(fb_))) continue;
+            float want = bf((uint32_t)host(op, ua, ub));
+            if (op != OP_FCMP && (!isnormal(want) || fabsf(want) < 0x1p-125f)) continue;
+            push(&c, ua, ub);
+        }
+        run(dev, q, ps, op, "normal domain", &c);
+    }
     free(c.a); free(c.b); free(v.a); free(v.b);
 }
 
@@ -359,7 +424,7 @@ int main(void) {
         fprintf(stderr, "metal softf64: %d sets differ from the host's binary64\n", failures);
         return 1;
     }
-    printf("metal softf64: add, sub, mul, div, conversions and comparisons bit-identical to the host's binary64 "
+    printf("metal softf64: binary64 and guarded binary32 match the host "
            "(NaN as NaN) on every set\n");
     return 0;
 }

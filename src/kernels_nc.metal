@@ -241,6 +241,72 @@ static inline bool nc_f64_eq(nc_f64 a, nc_f64 b) {
 static inline bool nc_f64_le(nc_f64 a, nc_f64 b) { return nc_f64_lt(a, b) || nc_f64_eq(a, b); }
 static inline bool nc_f64_ge(nc_f64 a, nc_f64 b) { return nc_f64_gt(a, b) || nc_f64_eq(a, b); }
 
+// The device flushes subnormal operands and results to zero. Inspect
+// the bits directly and recompute those operations in software on the
+// device. Binary64 has enough precision to round these two-float
+// operations to binary32. Square root uses an integer root below.
+static inline bool nc_f32_subn(uint u) { return (u & 0x7F800000u) == 0u && (u & 0x007FFFFFu) != 0u; }
+static inline bool nc_f32_nz(uint u)   { return (u & 0x7FFFFFFFu) != 0u; }
+static inline bool nc_f32_tiny(uint u) { return (u & 0x7F800000u) <= 0x00800000u; }   // exponent field 0 or 1
+static inline bool nc_f32_nan(uint u)  { return (u & 0x7FFFFFFFu) > 0x7F800000u; }
+
+static inline float nc_fneg(float a) { return as_type<float>(as_type<uint>(a) ^ 0x80000000u); }
+static inline float nc_fabs(float a) { return as_type<float>(as_type<uint>(a) & 0x7FFFFFFFu); }
+
+static inline float nc_fadd(float a, float b) {
+    const uint ua = as_type<uint>(a), ub = as_type<uint>(b);
+    const float r = a + b;
+    if (nc_f32_subn(ua) || nc_f32_subn(ub) || (nc_f32_tiny(as_type<uint>(r)) && nc_f32_nz(ua) && nc_f32_nz(ub)))
+        return nc_f64_to_f32(nc_f64_add(nc_f64_from_f32(a), nc_f64_from_f32(b)));
+    return r;
+}
+static inline float nc_fsub(float a, float b) { return nc_fadd(a, nc_fneg(b)); }
+static inline float nc_fmul(float a, float b) {
+    const uint ua = as_type<uint>(a), ub = as_type<uint>(b);
+    const float r = a * b;
+    if (nc_f32_subn(ua) || nc_f32_subn(ub) || (nc_f32_tiny(as_type<uint>(r)) && nc_f32_nz(ua) && nc_f32_nz(ub)))
+        return nc_f64_to_f32(nc_f64_mul(nc_f64_from_f32(a), nc_f64_from_f32(b)));
+    return r;
+}
+static inline float nc_fdiv(float a, float b) {
+    const uint ua = as_type<uint>(a), ub = as_type<uint>(b);
+    const float r = a / b;
+    if (nc_f32_subn(ua) || nc_f32_subn(ub) || (nc_f32_tiny(as_type<uint>(r)) && nc_f32_nz(ua)))
+        return nc_f64_to_f32(nc_f64_div(nc_f64_from_f32(a), nc_f64_from_f32(b)));
+    return r;
+}
+// sqrt of a subnormal: m 2^-149 = M 2^E with E even and M under 2^62, so sqrt = isqrt(M) 2^(E/2), the remainder a
+// sticky bit; the 31-bit root and that bit make an exact binary64 that rounds once to the float
+static inline float nc_fsqrt(float a) {
+    const uint ua = as_type<uint>(a);
+    if (!nc_f32_subn(ua)) return sqrt(a);
+    if (ua & 0x80000000u) return as_type<float>(0x7FC00000u);
+    ulong m = ulong(ua & 0x007FFFFFu);
+    int e = -149;
+    int sh = 62 - nc_bitlen64(m);
+    if (((e - sh) & 1) != 0) sh -= 1;
+    m <<= sh; e -= sh;
+    ulong root = 0, rem = 0;
+    for (int i = 31; i >= 0; i--) {   // bit-by-bit integer square root of m (< 2^62): 31 root bits
+        rem = (rem << 2) | ((m >> (2 * i)) & 3ul);
+        const ulong t = (root << 2) | 1ul;
+        root <<= 1;
+        if (rem >= t) { rem -= t; root |= 1ul; }
+    }
+    const ulong q = (root << 1) | (rem != 0 ? 1ul : 0ul);
+    return nc_f64_to_f32(nc_f64_round_pack(0ul, e / 2 - 1, q));
+}
+// a > b, a < b, max: as IEEE compares them, subnormals included
+static inline bool nc_fgt(float a, float b) {
+    const uint ua = as_type<uint>(a), ub = as_type<uint>(b);
+    if (nc_f32_nan(ua) || nc_f32_nan(ub)) return false;
+    if (!nc_f32_nz(ua) && !nc_f32_nz(ub)) return false;
+    const bool sa = (ua & 0x80000000u) != 0u, sb = (ub & 0x80000000u) != 0u;
+    if (sa != sb) return sb;
+    return sa ? ((ua & 0x7FFFFFFFu) < (ub & 0x7FFFFFFFu)) : ((ua & 0x7FFFFFFFu) > (ub & 0x7FFFFFFFu));
+}
+static inline bool nc_flt(float a, float b) { return nc_fgt(b, a); }
+
 // The arithmetic gate's entry point (tests/test_metal_softf64.m): op over n pairs of bit patterns. Float and int
 // operands and results ride in the low 32 bits.
 kernel void k_nc_f64_ops(device const ulong *a [[buffer(0)]], device const ulong *b [[buffer(1)]],
@@ -262,6 +328,27 @@ kernel void k_nc_f64_ops(device const ulong *a [[buffer(0)]], device const ulong
         r = ulong(nc_f64_lt(x, z)) | (ulong(nc_f64_gt(x, z)) << 1) | (ulong(nc_f64_le(x, z)) << 2) |
             (ulong(nc_f64_ge(x, z)) << 3) | (ulong(nc_f64_eq(x, z)) << 4) | (ulong(!nc_f64_eq(x, z)) << 5);
         break;
+    // the native single-precision operations the kernels use, held to IEEE round-to-nearest by the same gate
+    case 9:  r = ulong(as_type<uint>(as_type<float>(uint(x)) / as_type<float>(uint(z)))); break;
+    case 10: r = ulong(as_type<uint>(sqrt(as_type<float>(uint(x))))); break;
+    case 11: r = ulong(as_type<uint>(as_type<float>(uint(x)) + as_type<float>(uint(z)))); break;
+    case 12: r = ulong(as_type<uint>(as_type<float>(uint(x)) * as_type<float>(uint(z)))); break;
+    // the guarded forms, which must match everywhere
+    case 13: r = ulong(as_type<uint>(nc_fdiv(as_type<float>(uint(x)), as_type<float>(uint(z))))); break;
+    case 14: r = ulong(as_type<uint>(nc_fsqrt(as_type<float>(uint(x))))); break;
+    case 15: r = ulong(as_type<uint>(nc_fadd(as_type<float>(uint(x)), as_type<float>(uint(z))))); break;
+    case 16: r = ulong(as_type<uint>(nc_fmul(as_type<float>(uint(x)), as_type<float>(uint(z))))); break;
+    case 17: r = ulong(as_type<uint>(nc_fsub(as_type<float>(uint(x)), as_type<float>(uint(z))))); break;
+    case 18: {   // compares: native (low bits) and guarded (high bits)
+        const float fa = as_type<float>(uint(x)), fz = as_type<float>(uint(z));
+        r = ulong(fa > fz) | (ulong(fa < fz) << 1) | (ulong(nc_fgt(fa, fz)) << 8) | (ulong(nc_flt(fa, fz)) << 9);
+        break;
+    }
+    case 19: {
+        const float f = as_type<float>(uint(x));
+        r = ulong(as_type<uint>(nc_fneg(f))) | (ulong(as_type<uint>(nc_fabs(f))) << 32);
+        break;
+    }
     default: break;
     }
     y[i] = r;
