@@ -142,7 +142,16 @@ matched the CPU's four full vocabulary rows byte for byte. Their
 concatenated float32 bytes have SHA-256
 `c309263bb69f9a6572d656ba4a236f4142d2a5e4c1f5250fc7fdb3aeb346b8bd`.
 
-For the same placement with `-c 2304 -b 64 --draft mtp`, the device
+The same four rows also matched CPU byte for byte with these settings
+for the trunk experts. The draft block stayed on Metal in all three runs.
+
+| Experts resident on Metal per layer | `--pcie-frac` | Batch size |
+|---:|---:|---:|
+| 60 | 0 | 64 |
+| 60 | 0.25 | 7 |
+| 0 | 1 | 64 |
+
+With all experts on Metal and `-c 2304 -b 64 --draft mtp`, the device
 buffers requested 55,375,384,080 bytes. An instrumented build measured
 55,375,413,264 bytes of Metal allocations after rounding. The fit
 estimate counts the requested lengths, including the draft block,

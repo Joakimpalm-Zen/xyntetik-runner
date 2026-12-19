@@ -479,7 +479,7 @@ static int sink_cb(void *ud, const char *bytes, int n) {
     return 0;
 }
 
-static void run_engine_mtp_arm(const char *gguf_path, bool use_mtp, bool gpu_off,
+static void run_engine_mtp_arm(const char *gguf_path, bool require_device, bool use_mtp, bool gpu_off,
                                int hot_exp, float pcie_frac, int mtp_vocab,
                                bool stochastic, const int32_t *prompt, int n_prompt,
                                int max_new, int32_t *out_ids, int *out_drafted) {
@@ -501,6 +501,7 @@ static void run_engine_mtp_arm(const char *gguf_path, bool use_mtp, bool gpu_off
     }
 
     assert(model_load(&m, gguf_path, &mp));
+    if (gpu_off || require_device) assert(model_nemochonk_cuda(&m) == !gpu_off);
     if (use_mtp) assert(model_mtp_ready(&m));
     long live0 = gpu_live_buffers();
 
@@ -609,11 +610,11 @@ static void nc_metal_dsa_check(const char *gguf_path) {
 
 // The Depth-3 MTP drafter on the Metal device path: a prompt fed through the engine (the MTP queue's batched rows),
 // the seed paired with the last hidden state, then the three draft depths (the queue's last row, then two chained
-// single steps), each step's logits copied out. want_dev: the load must have taken the device (with MTP bound there)
+// single steps), each step's logits copied out. Require the selected backend for each load.
 static int argmax_f32_row(const float *x, int n);
 
-static void nc_mtp_drafts(const char *gguf_path, bool gpu_off, int hot, const int32_t *prompt, int n, float *out,
-                          int V, bool want_dev) {
+static void nc_mtp_drafts(const char *gguf_path, bool gpu_off, int hot, float stream,
+                          const int32_t *prompt, int n, float *out, int V) {
     model_t m;
     memset(&m, 0, sizeof m);
     model_params mp;
@@ -623,11 +624,12 @@ static void nc_mtp_drafts(const char *gguf_path, bool gpu_off, int hot, const in
     mp.n_threads = 4;
     mp.mtp = true;
     mp.hot_experts = hot;
+    mp.pcie_frac = stream;
     mp.hot_experts_given = true;
     mp.gpu_mode = gpu_off ? GPU_OFF : GPU_AUTO;
     assert(model_load(&m, gguf_path, &mp));
     assert(model_mtp_ready(&m));
-    assert(model_nemochonk_cuda(&m) == want_dev);
+    assert(model_nemochonk_cuda(&m) == !gpu_off);
     tokenizer tok;
     memset(&tok, 0, sizeof tok);
     assert(tokenizer_init(&tok, &m.gf));
@@ -663,24 +665,27 @@ static void nc_metal_mtp_check(const char *gguf_path) {
     float *ref = malloc(sizeof(float) * 4 * V), *got = malloc(sizeof(float) * 4 * V);
     assert(ref && got);
     // 5 prompt tokens keep the MTP block's attention dense (its window under the indexer's 8 keys); 20 take it sparse.
-    // 6 of 16 experts hot is mixed (the MTP block's on the device), 16 all-hot
-    static const int lens[2] = { 5, 20 }, hots[2] = { 6, 16 };
-    for (int li = 0; li < 2; li++)
-        for (int hi = 0; hi < 2; hi++) {
-            nc_mtp_drafts(gguf_path, true, hots[hi], prompt, lens[li], ref, V, false);
-            nc_mtp_drafts(gguf_path, false, hots[hi], prompt, lens[li], got, V, true);
+    static const int lens[] = { 5, 20 };
+    static const struct { int hot; float stream; } plans[] = {
+        { 6, 0 }, { 16, 0 }, { 6, 0.25f }, { 0, 1.0f },
+    };
+    for (size_t li = 0; li < sizeof lens / sizeof *lens; li++) {
+        nc_mtp_drafts(gguf_path, true, 0, 0, prompt, lens[li], ref, V);
+        for (size_t j = 0; j < sizeof plans / sizeof *plans; j++) {
+            nc_mtp_drafts(gguf_path, false, plans[j].hot, plans[j].stream, prompt, lens[li], got, V);
             for (int r = 0; r < 4; r++) {
                 size_t nd = 0;
                 for (int v = 0; v < V; v++)
                     if (memcmp(&ref[r * V + v], &got[r * V + v], 4) != 0 && nd++ < 3)
-                        fprintf(stderr, "FAIL: metal MTP %s prompt %d hot %d logit %d: cpu=%a metal=%a\n",
+                        fprintf(stderr, "FAIL: metal MTP %s prompt %d hot %d stream %g logit %d: cpu=%a metal=%a\n",
                                 r == 0 ? "target" : r == 1 ? "depth 1" : r == 2 ? "depth 2" : "depth 3", lens[li],
-                                hots[hi], v, ref[r * V + v], got[r * V + v]);
+                                plans[j].hot, (double)plans[j].stream, v, ref[r * V + v], got[r * V + v]);
                 assert(nd == 0);
             }
         }
+    }
     free(ref); free(got);
-    printf("ok: Metal device Depth-3 MTP drafts (dense and sparse MTP attention; 6 and 16 of 16 experts hot) == CPU "
+    printf("ok: Metal device Depth-3 MTP drafts (dense and sparse MTP attention; resident and streamed experts) == CPU "
            "0-ULP at every depth\n");
 }
 #endif
@@ -692,12 +697,15 @@ static void test_synthetic_m5_unit_suite(void) {
     assert(dir);
     char gguf_path[512];
     build_synth_nemochonk_gguf(dir, gguf_path, sizeof gguf_path);
+    // Equal output tokens alone would accept a silent CPU fallback in the streaming arms.
+    bool require_device = false;
 #ifdef RUNNER_GPU_METAL
     // A headless build can still run the CPU checks. The dedicated Metal
     // target requires all three device results below.
     gpu_nc *probe = gpu_nc_open();
     if (probe) {
         gpu_nc_close(probe);
+        require_device = true;
         nc_metal_dsa_check(gguf_path);
         nc_metal_mtp_check(gguf_path);
         run_gdp_5slot_ring_check_hot(gguf_path, false, 0, true);
@@ -720,35 +728,35 @@ static void test_synthetic_m5_unit_suite(void) {
         int drafted = 0;
 
         // Baseline W=1 (MTP off)
-        run_engine_mtp_arm(gguf_path, false, false, 6, 0.0f, 0, stoch,
+        run_engine_mtp_arm(gguf_path, require_device, false, false, 6, 0.0f, 0, stoch,
                            prompt, n_prompt, max_new, ref_w1, NULL);
 
         // Arm 1: W=4 MTP (K=3), hot=6/16, pcie_frac=0.0, full vocab
-        run_engine_mtp_arm(gguf_path, true, false, 6, 0.0f, 0, stoch,
+        run_engine_mtp_arm(gguf_path, require_device, true, false, 6, 0.0f, 0, stoch,
                            prompt, n_prompt, max_new, arm_ids, &drafted);
         assert(drafted >= 12);
         assert(memcmp(ref_w1, arm_ids, sizeof ref_w1) == 0);
 
         // Arm 2: W=4 MTP, hot=0/16, pcie_frac=0.25 (async stream 1 + CPU pool dual-bus!)
-        run_engine_mtp_arm(gguf_path, true, false, 0, 0.25f, 0, stoch,
+        run_engine_mtp_arm(gguf_path, require_device, true, false, 0, 0.25f, 0, stoch,
                            prompt, n_prompt, max_new, arm_ids, &drafted);
         assert(drafted >= 12);
         assert(memcmp(ref_w1, arm_ids, sizeof ref_w1) == 0);
 
         // Arm 3: W=4 MTP, hot=0/16, pcie_frac=1.00 (multi-wave PCIe streaming)
-        run_engine_mtp_arm(gguf_path, true, false, 0, 1.00f, 0, stoch,
+        run_engine_mtp_arm(gguf_path, require_device, true, false, 0, 1.00f, 0, stoch,
                            prompt, n_prompt, max_new, arm_ids, &drafted);
         assert(drafted >= 12);
         assert(memcmp(ref_w1, arm_ids, sizeof ref_w1) == 0);
 
         // Arm 4: W=4 MTP, hot=16/16, --mtp-vocab 48 (trimmed draft LM-head!)
-        run_engine_mtp_arm(gguf_path, true, false, 16, 0.0f, 48, stoch,
+        run_engine_mtp_arm(gguf_path, require_device, true, false, 16, 0.0f, 48, stoch,
                            prompt, n_prompt, max_new, arm_ids, &drafted);
         assert(drafted >= 12);
         assert(memcmp(ref_w1, arm_ids, sizeof ref_w1) == 0);
 
         // Arm 5: W=4 MTP, --gpu off (CPU fallback)
-        run_engine_mtp_arm(gguf_path, true, true, 0, 0.0f, 0, stoch,
+        run_engine_mtp_arm(gguf_path, require_device, true, true, 0, 0.0f, 0, stoch,
                            prompt, n_prompt, max_new, arm_ids, &drafted);
         assert(drafted >= 12);
         assert(memcmp(ref_w1, arm_ids, sizeof ref_w1) == 0);
