@@ -249,6 +249,7 @@ test-derive-oom.exe
 test-derive-oom.err
 derive-oom.gguf.quant-error.jsonl
 test-moe4-replay.jsonl
+test-mellum-replay.jsonl
 test-ds2moe-replay.jsonl
 test-flint-replay.jsonl
 derive-oom.gguf.type-plan.json

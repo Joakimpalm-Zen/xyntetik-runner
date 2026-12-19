@@ -252,6 +252,25 @@ static inline float tmvt_w_q4_1(device const uchar *r, int i) {
     return tq41_dq(l < 16 ? qb & 0xF : qb >> 4, (float)*(device const half *)b,
                    (float)*(device const half *)(b + 2));
 }
+// block_q5_0 / block_q5_1 (Mellum's expert down banks): fp16 d (and for Q5_1 fp16 m), four bytes of fifth bits qh,
+// 16 bytes of nibbles (22 / 24 bytes). Element l is the low nibble of byte l (l < 16) or the high nibble of byte
+// l - 16, with bit l of qh as its fifth bit. dequant_row and vec_dot's generic decode (quants.c dq_q5_0 /
+// dq_q5_1, no NEON twin): (q - 16) * d, nothing to contract; q * d + m, which the CPU build contracts into one fma
+// as it does Q4_1's (tq41_dq)
+static inline uint tq5_code(device const uchar *qh, device const uchar *qs, int l) {
+    const uint h = (uint)qh[0] | ((uint)qh[1] << 8) | ((uint)qh[2] << 16) | ((uint)qh[3] << 24);
+    const uchar qb = qs[l & 15];
+    return (uint)(l < 16 ? qb & 0xF : qb >> 4) | (((h >> l) & 1u) << 4);
+}
+static inline float tmvt_w_q5_0(device const uchar *r, int i) {
+    device const uchar *b = r + (i / 32) * 22;
+    return (float)((int)tq5_code(b + 2, b + 6, i % 32) - 16) * (float)*(device const half *)b;
+}
+static inline float tmvt_w_q5_1(device const uchar *r, int i) {
+    device const uchar *b = r + (i / 32) * 24;
+    return tq41_dq(tq5_code(b + 4, b + 8, i % 32), (float)*(device const half *)b,
+                   (float)*(device const half *)(b + 2));
+}
 // Q4_K and Q5_K share a scale/min pair per 32 weights. Q5_K inserts
 // 32 high-bit bytes before the nibbles, one bit per sub-block.
 static inline float tmvt_qk(device const uchar *b, int i, bool five) {
@@ -312,6 +331,8 @@ TMVT_KERNEL(k_tmvt_bf16, tmvt_w_bf16)
 TMVT_KERNEL(k_tmvt_q8_0, tmvt_w_q8_0)
 TMVT_KERNEL(k_tmvt_q4_0, tmvt_w_q4_0)
 TMVT_KERNEL(k_tmvt_q4_1, tmvt_w_q4_1)
+TMVT_KERNEL(k_tmvt_q5_0, tmvt_w_q5_0)
+TMVT_KERNEL(k_tmvt_q5_1, tmvt_w_q5_1)
 TMVT_KERNEL(k_tmvt_q4_K, tmvt_w_q4_K)
 TMVT_KERNEL(k_tmvt_q6_K, tmvt_w_q6_K)
 TMVT_KERNEL(k_tmvt_q5_K, tmvt_w_q5_K)
@@ -357,6 +378,8 @@ TMM_PLE_KERNEL(k_tmm_ple_bf16, tmvt_w_bf16)
 TMM_PLE_KERNEL(k_tmm_ple_q8_0, tmvt_w_q8_0)
 TMM_PLE_KERNEL(k_tmm_ple_q4_0, tmvt_w_q4_0)
 TMM_PLE_KERNEL(k_tmm_ple_q4_1, tmvt_w_q4_1)
+TMM_PLE_KERNEL(k_tmm_ple_q5_0, tmvt_w_q5_0)
+TMM_PLE_KERNEL(k_tmm_ple_q5_1, tmvt_w_q5_1)
 TMM_PLE_KERNEL(k_tmm_ple_q4_K, tmvt_w_q4_K)
 TMM_PLE_KERNEL(k_tmm_ple_q5_K, tmvt_w_q5_K)
 TMM_PLE_KERNEL(k_tmm_ple_q6_K, tmvt_w_q6_K)
@@ -457,6 +480,37 @@ kernel void k_tmm_neon_q4_1(device const uchar *wb [[buffer(0)]], device const f
     }
     y[(ulong)t * a.n_out + j] = s;
 }
+
+// Q5_0 and Q5_1: vec_dot's generic branch as Q4_1's (k_tmm_neon_q4_1): each block decoded by dq_q5_0 / dq_q5_1
+// (tmvt_w_q5_0 / _q5_1, the block at r), then dot_f32_row's four accumulators over its 32 values, fma onto +0 for
+// the first sixteen and onto them for the next sixteen, reduced (a0 + a1) + (a2 + a3), the blocks' sums added in order
+#define TMM_GENERIC32_KERNEL(NAME, BYTES, WFN)                                                                   \
+kernel void NAME(device const uchar *wb [[buffer(0)]], device const float *x [[buffer(1)]],                      \
+                 device float *y [[buffer(2)]], constant tmm_args &a [[buffer(3)]],                              \
+                 uint2 gid [[thread_position_in_grid]]) {                                                        \
+    const int j = (int)gid.x, t = (int)gid.y;                                                                    \
+    if (j >= a.n_out || t >= a.nb) return;                                                                       \
+    device const uchar *r = wb + a.w_off + (ulong)j * a.row_bytes;                                               \
+    device const float *xc = x + (ulong)t * a.n_in;                                                              \
+    float s = 0.0f;                                                                                              \
+    for (int i = 0; i < a.n_in / 32; i++) {                                                                      \
+        device const uchar *b = r + (ulong)i * BYTES;                                                            \
+        device const float *xp = xc + i * 32;                                                                    \
+        float4 a0 = fma(float4(WFN(b, 0), WFN(b, 1), WFN(b, 2), WFN(b, 3)), tmm_x4(xp), float4(0.0f));           \
+        float4 a1 = fma(float4(WFN(b, 4), WFN(b, 5), WFN(b, 6), WFN(b, 7)), tmm_x4(xp + 4), float4(0.0f));       \
+        float4 a2 = fma(float4(WFN(b, 8), WFN(b, 9), WFN(b, 10), WFN(b, 11)), tmm_x4(xp + 8), float4(0.0f));     \
+        float4 a3 = fma(float4(WFN(b, 12), WFN(b, 13), WFN(b, 14), WFN(b, 15)), tmm_x4(xp + 12), float4(0.0f));  \
+        a0 = fma(float4(WFN(b, 16), WFN(b, 17), WFN(b, 18), WFN(b, 19)), tmm_x4(xp + 16), a0);                   \
+        a1 = fma(float4(WFN(b, 20), WFN(b, 21), WFN(b, 22), WFN(b, 23)), tmm_x4(xp + 20), a1);                   \
+        a2 = fma(float4(WFN(b, 24), WFN(b, 25), WFN(b, 26), WFN(b, 27)), tmm_x4(xp + 24), a2);                   \
+        a3 = fma(float4(WFN(b, 28), WFN(b, 29), WFN(b, 30), WFN(b, 31)), tmm_x4(xp + 28), a3);                   \
+        s += tmm_hsum((a0 + a1) + (a2 + a3));                                                                    \
+    }                                                                                                            \
+    y[(ulong)t * a.n_out + j] = s;                                                                               \
+}
+TMM_GENERIC32_KERNEL(k_tmm_neon_q5_0, 22, tmvt_w_q5_0)
+TMM_GENERIC32_KERNEL(k_tmm_neon_q5_1, 24, tmvt_w_q5_1)
+#undef TMM_GENERIC32_KERNEL
 
 // The same for the dense float types (dot_f32_row, dot_f16_neon, dot_bf16_neon): four lane accumulators, each a fused
 // multiply-add of four weights a 16-element step, summed (a0 + a1) + (a2 + a3) and across lanes; a tail past the last

@@ -1,12 +1,10 @@
-"""Mellum on Metal with the expert types its published files carry.
+"""Mellum 2.1 expert formats on Metal.
 
-The three Mellum 2.1 files store their routed experts as gate/up Q4_K with the down banks Q5_0 and Q8_0 on
-alternate layers (Q4_K_M), or gate/up Q5_K with every down bank Q5_1 (Q5_K_S and the selective Q8_0 file). Until
-the Metal MoE kernels took Q5_0 and Q5_1 (k_moe_mv / k_moe_gua / k_moe_mm), one such bank sent the whole model to
-the CPU. These cases build each mix from scripts/make-test-mellum.py with --type-plan and hold that the model runs
-on the device whole (no fallback, no "has no Metal MoE kernel" line), close to the CPU's scores, and that an
-attention adapter serves there beside the experts. The tight logit bound is make test-metal-mellum's; the anchor
-beyond the CPU is the CPU path's publisher comparison (docs/model-support.md).
+Exercise alternate Q5_0 and Q8_0 output banks with Q4_K gate and up
+weights, plus Q5_1 output banks with Q5_K gate and up weights. Check
+placement, scoring, LoRA serving and training, including checkpoint
+resume. The independent float64 reference is in test_mellum_autograd.
+The real checkpoint comparisons are in docs/model-support.md.
 """
 import json
 import os
@@ -153,3 +151,33 @@ def test_an_attention_adapter_serves_on_the_device_beside_the_q5_experts(runner_
     assert rec["backend"] == "metal" and not rec["fallback"] and "adapter on device" in err, err[-800:]
     assert _gap(cpu, dev) < 2e-3 and _gap(base, cpu) > 1e-3, (_gap(cpu, dev), _gap(base, cpu))
     _check_grouped(runner_bin, mixes[mix], "--lora", adapter)
+
+
+CORPUS = "the runner trains the adapter and the adapter learns the corpus. " * 4
+
+
+def _train(runner_bin, model, out, *extra):
+    corpus = pathlib.Path(out).parent / "corpus.txt"
+    corpus.write_text(CORPUS)
+    p = subprocess.run([str(runner_bin), "train", str(corpus), "-m", str(model), "--steps", "4", "--save-every", "2",
+                        "--lr", "3e-3", "-s", "19", "-t", "2", "--train-ctx", "16", "--out", str(out), *map(str, extra)],
+                       cwd=ROOT, capture_output=True, timeout=300, env={**os.environ, "RUNNER_TRAIN_PROF": "1"})
+    err = p.stderr.decode(errors="replace")
+    assert p.returncode == 0, err[-800:]
+    rec = json.loads(pathlib.Path(str(out) + ".train.json").read_text())
+    return pathlib.Path(out).read_bytes(), [json.loads(l)["loss"] for l in p.stdout.splitlines() if l], err, rec
+
+
+@pytest.mark.parametrize("mix", ["mixed", "q5_0", "q4km", "q5ks", "sel", "q51"])
+def test_device_training_takes_every_q5_expert_product_in_cpu_order(runner_bin, mixes, tmp_path, mix):
+    import re
+    cpu, lc, _, _ = _train(runner_bin, mixes[mix], tmp_path / "cpu.gguf")
+    dev, ld, err, rec = _train(runner_bin, mixes[mix], tmp_path / "dev.gguf", "--train-gpu")
+    prod = rec["products"]
+    assert prod["device"] == "metal" and prod["tensors_on_device"] > 0 and prod["tensors_on_cpu"] == 0, prod
+    counts = re.findall(r"device: mm [0-9.]+s/(\d+) \(kernel [0-9.]+\) mvt [0-9.]+s/(\d+)", err)
+    assert counts and all(int(a) > 0 and int(b) > 0 for a, b in counts), err[-800:]
+    assert len(ld) == 4 and ld == lc and dev == cpu
+    resumed, tail, _, _ = _train(runner_bin, mixes[mix], tmp_path / "r.gguf", "--train-gpu", "--resume",
+                                 str(tmp_path / "dev.gguf") + ".step-00002")
+    assert tail == ld[2:] and resumed == dev

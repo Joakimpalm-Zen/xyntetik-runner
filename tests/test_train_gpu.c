@@ -2201,6 +2201,15 @@ static void metal_edge_blocks(int type, uint8_t *w, uint64_t nbytes) {
             if (v == 3) { put16(b, 0x0000); put16(b + 2, 0x0000); }   // a zero block (d = m = 0)
             if (v == 4) { put16(b, 0x7BFF); put16(b + 2, 0xFBFF); }   // the largest scale, the most negative min
             if (v == 5) { put16(b, 0x0001); put16(b + 2, 0x0001); }   // the smallest scale and min
+        } else if (type == T_Q5_0 || type == T_Q5_1) {
+            // block_q5_0: fp16 d, qh, nibbles, each value (q - 16) d; block_q5_1: fp16 d, fp16 m, qh, nibbles, q d + m
+            const size_t o = type == T_Q5_1 ? 4 : 2;   // qh, then the nibbles at o + 4
+            const bool odd = (k / 6) % 2;
+            if (v == 1) { memset(b + o, odd ? 0x00 : 0xFF, 4); memset(b + o + 4, 0xFF, 16); }   // codes 15 / 31
+            if (v == 2) { memset(b + o, odd ? 0xFF : 0x00, 4); memset(b + o + 4, 0x00, 16); }   // codes 16 / 0
+            if (v == 3) { put16(b, 0x0000); if (type == T_Q5_1) put16(b + 2, 0x0000); }   // a zero scale (and min)
+            if (v == 4) { put16(b, 0x7BFF); if (type == T_Q5_1) put16(b + 2, odd ? 0x7BFF : 0xFBFF); }
+            if (v == 5) { put16(b, 0x0001); if (type == T_Q5_1) put16(b + 2, 0x0001); }
         } else if (type == T_Q8_0) {
             if (v == 1) memset(b + 2, 127, 32);                  // the top code
             if (v == 2) memset(b + 2, 0x80, 32);                 // -128, the other extreme
@@ -2247,11 +2256,14 @@ static int metal_products_gate(model_t *m) {
         { T_F32, "f32", {-1, -1}, true }, { T_F16, "f16", {-1, -1}, true }, { T_BF16, "bf16", {-1, -1}, true },
         { T_Q8_0, "q8_0", {0, -1}, true }, { T_Q4_0, "q4_0", {0, -1}, true },
         { T_Q4_1, "q4_1", {0, 2}, true },   // flint's published type (vec_dot's generic block decode)
+        { T_Q5_0, "q5_0", {0, -1}, true }, { T_Q5_1, "q5_1", {0, 2}, true },   // Mellum's down banks (the same)
         { T_Q4_K, "q4_K", {0, 2}, true }, { T_Q6_K, "q6_K", {208, -1}, true },
         { T_Q5_K, "q5_K", {0, 2}, true }, { T_IQ3_S, "iq3_s", {0, -1}, true },
     };
     static const struct { int n_in, n_out, B; } SH[] = {
         { 256, 1, 1 }, { 256, 7, 8 }, { 256, 33, 9 }, { 768, 100, 16 }, { 512, 100, 77 },
+        // A single 32-value block and odd block counts on either side of the eight-row tile.
+        { 32, 3, 5 }, { 96, 17, 7 }, { 160, 63, 8 }, { 288, 33, 9 },
         { 77, 5, 9 },   // the float types only: a row past the last 16-element step (the dots' scalar tail)
     };
     enum { MAXB = 77, MAXI = 768, MAXO = 100 };
@@ -2399,14 +2411,14 @@ static int metal_products_gate(model_t *m) {
     {
         gguf_tensor w;
         memset(&w, 0, sizeof w);
-        snprintf(w.name, sizeof w.name, "q5_0.declined");
-        w.type = T_Q5_0; w.ne[0] = 256; w.ne[1] = 4; w.scale = 1.0f;
+        snprintf(w.name, sizeof w.name, "iq4_nl.declined");
+        w.type = T_IQ4_NL; w.ne[0] = 256; w.ne[1] = 4; w.scale = 1.0f;
         int f16[2] = {0, -1};
-        w.data = make_rows(T_Q5_0, f16, 256, 4, &w.nbytes);
+        w.data = make_rows(T_IQ4_NL, f16, 256, 4, &w.nbytes);
         keep[nk++] = w.data;
         m->train_dev = true;
         CHECK(!gpu_train_mm(m, &w, x, 256, y, 4, 256, 4, NULL, 1) &&
-              !gpu_train_mvt(m, &w, dy, dxa, 256, 4, 1), "q5_0: a type with no Metal transposed kernel was taken");
+              !gpu_train_mvt(m, &w, dy, dxa, 256, 4, 1), "iq4_nl: a type with no Metal transposed kernel was taken");
         m->train_dev = false;
         int on_dev, on_cpu; size_t db, cb, bud; bool bs;
         gpu_train_placement(m, &on_dev, &db, &on_cpu, &cb, &bud, &bs);

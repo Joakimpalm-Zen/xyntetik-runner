@@ -7271,6 +7271,7 @@ _Static_assert(sizeof(tmm_args) == 24, "tmm_args mirrors kernels_ink2.metal");
 static const struct { int type; const char *name; } TMM_NEON_KERNELS[] = {
     { T_F32, "k_tmm_neon_f32" }, { T_F16, "k_tmm_neon_f16" }, { T_BF16, "k_tmm_neon_bf16" },
     { T_Q8_0, "k_tmm_neon_q8_0" }, { T_Q4_0, "k_tmm_neon_q4_0" }, { T_Q4_1, "k_tmm_neon_q4_1" },
+    { T_Q5_0, "k_tmm_neon_q5_0" }, { T_Q5_1, "k_tmm_neon_q5_1" },
     { T_Q4_K, "k_tmm_neon_q4_K" }, { T_Q5_K, "k_tmm_neon_q5_K" }, { T_Q6_K, "k_tmm_neon_q6_K" },
     { T_IQ3_S, "k_tmm_neon_iq3_s" },
 };
@@ -7281,6 +7282,8 @@ static const struct { int type; const char *name, *ple; } TMVT_KERNELS[] = {
     { T_Q8_0, "k_tmvt_q8_0", "k_tmm_ple_q8_0" },
     { T_Q4_0, "k_tmvt_q4_0", "k_tmm_ple_q4_0" },
     { T_Q4_1, "k_tmvt_q4_1", "k_tmm_ple_q4_1" },
+    { T_Q5_0, "k_tmvt_q5_0", "k_tmm_ple_q5_0" },
+    { T_Q5_1, "k_tmvt_q5_1", "k_tmm_ple_q5_1" },
     { T_Q4_K, "k_tmvt_q4_K", "k_tmm_ple_q4_K" },
     { T_Q5_K, "k_tmvt_q5_K", "k_tmm_ple_q5_K" },
     { T_Q6_K, "k_tmvt_q6_K", "k_tmm_ple_q6_K" },

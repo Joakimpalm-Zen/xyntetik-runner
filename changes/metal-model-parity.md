@@ -44,3 +44,5 @@
   and Metal. The CPU computes the convolution and its gradients.
   Metal can run Q5_0 and Q5_1 expert projections, including the output
   weights in Mellum 2.1. Previously these weights forced CPU inference.
+  LoRA training also uses Metal for Q5_0 and Q5_1 products in both
+  directions, including Mellum 2.1 expert weights.
