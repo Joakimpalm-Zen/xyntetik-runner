@@ -229,6 +229,11 @@ def test_metal_trains_on_the_device(fx, tmp_path, shape):
     assert counts and all(int(a) > 0 and int(b) > 0 for a, b in counts), err[-800:]
     prod = rec["products"]
     assert prod["device"] == "metal" and prod["tensors_on_device"] > 0 and prod["tensors_on_cpu"] == 0, prod
+    assert "the FFN stays on the host" not in err
+    assert "Metal placement is per weight product" in err
+    if shape == "nemotron":
+        # Two SSM input/output pairs, four attention matrices, FFN up/down and the output head.
+        assert prod["tensors_on_device"] == 2 * 2 + 4 + 2 + 1
     assert len(lg) == 4 and lg == lc and gpu == cpu
     resumed, tail, _, _ = _train(fx, shape, tmp_path / "r.gguf", "--train-gpu", "--resume",
                                  str(tmp_path / "gpu.gguf") + ".step-00002")

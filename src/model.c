@@ -18818,11 +18818,17 @@ static bool lbw_dn_settle(model_t *m) {
 // and if so each FFN site's adapter pushed, its gradients' chains continuing
 // on the device from the host's values
 static const int lbw_ffn_slot[3] = { LW_GATE, LW_UP, LW_DOWN };
-// once a run: why the FFN stays on the host
+// The whole-FFN step is separate from dispatch of individual weight products.
 static void lbw_dev_ffn_why(const char *why) {
     static _Atomic int said;
-    if (!said++)
-        fprintf(stderr, "train-gpu: the FFN stays on the host: %s\n", why);
+    if (said++) return;
+#ifdef RUNNER_GPU_METAL
+    (void)why;
+    fprintf(stderr, "train-gpu: Metal placement is per weight product. "
+                    "The host handles FFN activations and adapter updates.\n");
+#else
+    fprintf(stderr, "train-gpu: the FFN stays on the host: %s\n", why);
+#endif
 }
 static bool lbw_dev_ffn_begin(model_t *m) {
     m->train_dev_ffn = false;
