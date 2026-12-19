@@ -451,14 +451,14 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Mellum2.1</b>, 1 model: CPU ✅ · CUDA ✅ · Metal 🟨 2 of 3 · Train ✅</summary>
+<summary><b>Mellum2.1</b>, 1 model: CPU ✅ · CUDA ✅ · Metal ✅ · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Mellum2.1-12B-A2.5B-Thinking (JetBrains)</b></td></tr>
 <tr><td><a href="#mellum2.1-12b-a2.5b-thinking-q4_k_m"><code>Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/mellum2.1-12b-a2.5b-thinking-q4_k_m.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td><a href="#mellum2.1-12b-a2.5b-thinking-q5_k_s"><code>Mellum2.1-12B-A2.5B-Thinking-Q5_K_S.gguf</code></a></td><td nowrap>✅ 1.12.0<br>2026-11-04</td><td nowrap>✅ 1.12.0<br>2026-11-04</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/mellum2.1-12b-a2.5b-thinking-q5_k_s.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
-<tr><td><a href="#mellum2.1-12b-a2.5b-thinking-selective-q8_0-expq5_k"><code>Mellum2.1-12B-A2.5B-Thinking-selective-q8_0-expq5_k.gguf</code></a></td><td nowrap>✅ 1.13.0<br>2026-11-06</td><td nowrap>✅ 1.13.0<br>2026-11-06</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.13.0<br>2026-11-06</td></tr>
+<tr><td><a href="#mellum2.1-12b-a2.5b-thinking-selective-q8_0-expq5_k"><code>Mellum2.1-12B-A2.5B-Thinking-selective-q8_0-expq5_k.gguf</code></a></td><td nowrap>✅ 1.13.0<br>2026-11-06</td><td nowrap>✅ 1.13.0<br>2026-11-06</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/mellum2.1-12b-a2.5b-thinking-selective-q8_0-expq5_k.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 </tbody>
 </table>
 </details>
@@ -1922,15 +1922,15 @@ Text path, the project's own rewrite of JetBrains' BF16 parent, published by the
 - **Features claimed:** text. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** This file against the BF16 parent computed in float32 (transformers' own mellum code, gold-logits.py, 300 positions at stride 15 over gold-corpus-2k, positions 8 to 4,493, token-id keyed, no special prefix; Runner scored on the Linux CUDA host's MIG slice): 0.0293 mean KLD / 94.0% top-1 / 98.74% margin-qualified top-1 of 239, median 0.0126, worst position 0.437; by depth 0.0419 (8 to 749), 0.0325 (750 to 1,999), 0.0239 (2,000 to 4,493). In the same window bartowski's Q5_K_S reads 0.0289 / 93.0% / 98.33% and the publisher's Q4_K_M 0.1172 / 88.67% / 92.89%. The header declares general.license apache-2.0, architecture mellum, 28 blocks, 64 experts, 8 used; 339 tensors, each of the plan's type; the template is byte-identical to the publisher's; sha256 checked against the Hub's LFS record. Record: docs/compat-reports/mellum2.1-rewrite-q5-2026-11-05/README.md.
 - **Context tested:** not recorded.
-- **Known limitations:** One window over one corpus, no benchmark claim, no speed row. Plain top-1 94.0%; the first window (positions 8 to 749) reads 0.0419. Written without an importance matrix, and 31.4 MB larger than bartowski's Q5_K_S for 0.0004 more mean KLD. The header's general.name reads "Ckpt Mem" (a conversion artifact, kept so the pinned bytes stay as published; the card says so). The tool protocol's live gate has not run on this file (template conformance is the family's, 23/23, and the file's template is the publisher's byte for byte). CUDA MoE on the scalar route; tensor-core and grouped routes not measured for this family. 8.99 GB does not load resident on an 8 GB machine; on an 8 GB card it runs as a layer split.
-- **Still missing:** The Metal row and the Windows CUDA host's cells; the CPU-vs-CUDA check and the live tool gate on this file; an llama.cpp column in the same window.
+- **Known limitations:** One window over one corpus, no benchmark claim, no speed row. Plain top-1 94.0%; the first window (positions 8 to 749) reads 0.0419. Written without an importance matrix, and 31.4 MB larger than bartowski's Q5_K_S for 0.0004 more mean KLD. The header's general.name reads "Ckpt Mem" (a conversion artifact, kept so the pinned bytes stay as published; the card says so). The tool protocol's live gate has not run on this file (template conformance is the family's, 23/23, and the file's template is the publisher's byte for byte). CUDA MoE on the scalar route; tensor-core and grouped routes not measured for this family. 8.99 GB does not load resident on an 8 GB machine; on an 8 GB card it runs as a layer split. All 28 expert layers ran on Metal, including the 28 layers with Q5_1 expert output weights. With CPU routing fixed, the mean absolute logit difference was 7.86e-05 of the logit range (limit 0.001). With independent routing on `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 4470/4,509 predictions. 4,509 were within 0.5 nats (mean top-20 KLD 0.0012). After the 1,024-token sliding window, 3,485/3,485 were within 0.5 nats. Batched scoring (`RUNNER_SCORE_CHUNKED=1`) matched 141/143 top tokens exactly (mean top-20 KLD 0.00305). Grouped and ungrouped expert execution on Metal agreed on all 24 test predictions. The chat reply matched the saved CPU and CUDA replies byte for byte. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 2448 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal.
+- **Still missing:** The Windows CUDA host's cells; the CPU-vs-CUDA check and the live tool gate on this file; an llama.cpp column in the same window.
 - **Evidence:** [docs/compat-reports/mellum2.1-rewrite-q5-2026-11-05/README.md](compat-reports/mellum2.1-rewrite-q5-2026-11-05/README.md).
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.13.0 on 2026-11-06.
 - **CPU:** ✅ v1.13.0 2026-11-06 on linux-x86_64-cuda at commit `0abf82f1063a`, output sha256 `b08f1e191fceca66`, [pin](../tests/compatibility/tier-smoke/mellum2.1-12b-a2.5b-thinking-selective-q8_0-expq5_k.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.13.0 2026-11-06 on linux-x86_64-cuda at commit `0abf82f1063a`, output sha256 `b08f1e191fceca66`, [pin](../tests/compatibility/tier-smoke/mellum2.1-12b-a2.5b-thinking-selective-q8_0-expq5_k.linux-x86_64-cuda.cuda.txt)
-- **Metal:** [n/a](../MANUAL.md#support-matrix): Not measured: no Mac has run this file (8.99 GB).
-- **LoRA training:** supported (runner 1.13.0, 2026-11-06).
-- **LoRA adapter serving:** supported (runner 1.13.0, 2026-11-06).
+- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `8e36a17e9f7e`, output sha256 `b08f1e191fceca66`, [pin](../tests/compatibility/tier-smoke/mellum2.1-12b-a2.5b-thinking-selective-q8_0-expq5_k.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-19).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
 
 ### MiMo
 

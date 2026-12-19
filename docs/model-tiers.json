@@ -8086,11 +8086,11 @@
         "fp32_reference": "measured",
         "anchor": "This file against the BF16 parent computed in float32 (transformers' own mellum code, gold-logits.py, 300 positions at stride 15 over gold-corpus-2k, positions 8 to 4,493, token-id keyed, no special prefix; Runner scored on the Linux CUDA host's MIG slice): 0.0293 mean KLD / 94.0% top-1 / 98.74% margin-qualified top-1 of 239, median 0.0126, worst position 0.437; by depth 0.0419 (8 to 749), 0.0325 (750 to 1,999), 0.0239 (2,000 to 4,493). In the same window bartowski's Q5_K_S reads 0.0289 / 93.0% / 98.33% and the publisher's Q4_K_M 0.1172 / 88.67% / 92.89%. The header declares general.license apache-2.0, architecture mellum, 28 blocks, 64 experts, 8 used; 339 tensors, each of the plan's type; the template is byte-identical to the publisher's; sha256 checked against the Hub's LFS record. Record: docs/compat-reports/mellum2.1-rewrite-q5-2026-11-05/README.md.",
         "context": null,
-        "limitations": "One window over one corpus, no benchmark claim, no speed row. Plain top-1 94.0%; the first window (positions 8 to 749) reads 0.0419. Written without an importance matrix, and 31.4 MB larger than bartowski's Q5_K_S for 0.0004 more mean KLD. The header's general.name reads \"Ckpt Mem\" (a conversion artifact, kept so the pinned bytes stay as published; the card says so). The tool protocol's live gate has not run on this file (template conformance is the family's, 23/23, and the file's template is the publisher's byte for byte). CUDA MoE on the scalar route; tensor-core and grouped routes not measured for this family. 8.99 GB does not load resident on an 8 GB machine; on an 8 GB card it runs as a layer split.",
+        "limitations": "One window over one corpus, no benchmark claim, no speed row. Plain top-1 94.0%; the first window (positions 8 to 749) reads 0.0419. Written without an importance matrix, and 31.4 MB larger than bartowski's Q5_K_S for 0.0004 more mean KLD. The header's general.name reads \"Ckpt Mem\" (a conversion artifact, kept so the pinned bytes stay as published; the card says so). The tool protocol's live gate has not run on this file (template conformance is the family's, 23/23, and the file's template is the publisher's byte for byte). CUDA MoE on the scalar route; tensor-core and grouped routes not measured for this family. 8.99 GB does not load resident on an 8 GB machine; on an 8 GB card it runs as a layer split. All 28 expert layers ran on Metal, including the 28 layers with Q5_1 expert output weights. With CPU routing fixed, the mean absolute logit difference was 7.86e-05 of the logit range (limit 0.001). With independent routing on `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 4470/4,509 predictions. 4,509 were within 0.5 nats (mean top-20 KLD 0.0012). After the 1,024-token sliding window, 3,485/3,485 were within 0.5 nats. Batched scoring (`RUNNER_SCORE_CHUNKED=1`) matched 141/143 top tokens exactly (mean top-20 KLD 0.00305). Grouped and ungrouped expert execution on Metal agreed on all 24 test predictions. The chat reply matched the saved CPU and CUDA replies byte for byte. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 2448 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal.",
         "evidence": [
           "docs/compat-reports/mellum2.1-rewrite-q5-2026-11-05/README.md"
         ],
-        "missing": "The Metal row and the Windows CUDA host's cells; the CPU-vs-CUDA check and the live tool gate on this file; an llama.cpp column in the same window."
+        "missing": "The Windows CUDA host's cells; the CPU-vs-CUDA check and the live tool gate on this file; an llama.cpp column in the same window."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -8136,9 +8136,33 @@
           "evidence": "tests/compatibility/tier-smoke/mellum2.1-12b-a2.5b-thinking-selective-q8_0-expq5_k.linux-x86_64-cuda.cuda.txt"
         },
         "metal": {
-          "kind": "limit",
-          "reason": "Not measured: no Mac has run this file (8.99 GB).",
-          "matrix": "MANUAL.md#support-matrix"
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "8e36a17e9f7e1ffab7539fa09b177fa2ec9db8f5",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "b08f1e191fceca667aa7ab22e99057199a5bf2cfbfc2e41aea7a90ba77c97f59",
+          "ran": "runner -m Mellum2.1-12B-A2.5B-Thinking-selective-q8_0-expq5_k.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/mellum2.1-12b-a2.5b-thinking-selective-q8_0-expq5_k.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "5cc7694ede95dcc8a7c981291974e4aedf2d3efe4dd0cafd766d86d30e3da8c2",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "8e36a17e9f7e1ffab7539fa09b177fa2ec9db8f5",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
         }
       },
       "lora": {
@@ -8150,8 +8174,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.13.0",
-        "date": "2026-11-06"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
       },
       "transitions": [
         {
@@ -8160,7 +8184,12 @@
           "reason": "R4.33.4: admitted at Tier 2 on R4.33's float32 measurement of these bytes, the file the project published on 2026-11-05; the Linux CUDA host's cells are recorded as the smoke runs.",
           "last_validated_release": null
         }
-      ]
+      ],
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "minicpm5-2b-q8_0",
