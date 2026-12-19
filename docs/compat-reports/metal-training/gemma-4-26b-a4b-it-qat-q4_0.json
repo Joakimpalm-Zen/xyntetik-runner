@@ -1,13 +1,51 @@
 {
   "row": "gemma-4-26b-a4b-it-qat-q4_0",
-  "status": "refused",
-  "runner": "1.26.0",
-  "binary_sha256": "7c1f3486139fa84b2411129f868ef91d97ebb0fd40d116a4d9c03185863a9b50",
-  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
-  "refused_requests": [
-    "cpu",
-    "metal"
+  "token_ids": [
+    6974,
+    496,
+    9813,
+    236764,
+    10841,
+    15569,
+    573,
+    496
   ],
-  "reason": "MoE FFN (gemma-4 dual-branch)",
+  "status": "pass",
+  "runner": "1.26.0",
+  "build": {
+    "binary_sha256": "a99e57afd8cabc373a31bfbcfa2a18c76dcf11ead66b6ebc188cb8fe9d1668a3",
+    "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+    "os": "macos",
+    "arch": "arm64",
+    "flavor": "default",
+    "math": "libc",
+    "commit": "7e56a5a6c268ea8352b5206bd1319678a0c8f195",
+    "dirty": false
+  },
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "adapter_sha256": "ceb27a9e7c5922bd13ae789ffab4eb3573ae2879381d0b2317d1dd7f9ba078be",
+  "cpu_adapter_sha256": "ceb27a9e7c5922bd13ae789ffab4eb3573ae2879381d0b2317d1dd7f9ba078be",
+  "device": "metal",
+  "weight_placement": "metal",
+  "tensors_on_device": 3006,
+  "tensors_on_cpu": 0,
+  "min_mm_calls": 9201,
+  "min_mvt_calls": 4286,
+  "loss_cpu": [
+    9.144982,
+    9.030479,
+    8.791994,
+    6.871221
+  ],
+  "loss_metal": [
+    9.144982,
+    9.030479,
+    8.791994,
+    6.871221
+  ],
+  "max_relative_loss_delta": 0.0,
+  "adapter_backend": "metal",
+  "adapter_effect": 7.596467999999998,
+  "adapter_score_delta": 0.0,
   "date": "2026-12-19"
 }
