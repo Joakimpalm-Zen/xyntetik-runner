@@ -6810,14 +6810,14 @@
         "fp32_reference": "measured",
         "anchor": "Both ggml-org files against Cloudflare's own joint_schema_model.py at f0b7d3cd in float32 on the lab CPU lane (15 records, 29 questions; input ids and spans equal on every record; Runner --systemone at 686a31da, the GPU off): Q8_0 29 of 29 decisions, max |dprob| 0.012, mean 0.0027; Q4_K_M 26 of 29, max 0.199, mean 0.025, its three flips where the reference's top two are 0.020 to 0.066 apart. Record: docs/compat-reports/clef-flash-reference-2026-10-30/README.md. llama.cpp dde879bc's decision server against the same reference (decisions and probabilities only, no id, span or logit check): it answers 12 of the 29 questions (its request validation refuses the rest), Q4_K_M 10 of 12, mean |dprob| 0.031 against Runner's 0.035 on the same 12.",
         "context": 4096,
-        "limitations": "ggml-org's Q4_K_M keeps attention, the SSM projections, the output matrix and the decision head at Q8_0 and puts the feed-forward and the token embedding at Q4_K; it is not bartowski's mix of the same name. Text only: a request with images or videos is refused.",
+        "limitations": "ggml-org's Q4_K_M keeps attention, the SSM projections, the output matrix and the decision head at Q8_0 and puts the feed-forward and the token embedding at Q4_K; it is not bartowski's mix of the same name. Text only: a request with images or videos is refused. Metal matched 26 of the 29 decisions in the archived publisher float32 reference (CPU, SDPA). The three differences were the same as on CPU (choice-keys/route, instructions-types/empty and long-state/worst). On the 15 records in `tests/fixtures/clef-records.jsonl`, Metal and CPU agreed on all 29 decisions (maximum absolute logit difference below 0.016739). With `-c 8192 -b 64`, the Metal backbone returned identical answers and logits through `--systemone` and `/v1/systemone`, including a repeat of the first request. The float32 head runs on CPU. Loading a LoRA adapter also moves the backbone to CPU.",
         "evidence": [
           "docs/compat-reports/clef-flash-reference-2026-10-30/README.md",
           "docs/compat-reports/clef-flash-2026-10-30/README.md",
           "tests/compatibility/coverage.json",
           "docs/compat-reports/1.7.1-2026-10-30-windows-x86_64-clef-flash-q4_k_m.json"
         ],
-        "missing": "The Metal cell (a declared limit today)."
+        "missing": "Task quality beyond the recorded decision examples."
       },
       "smoke": {
         "device_class": "windows-x86_64-cuda",
@@ -6875,9 +6875,33 @@
           }
         },
         "metal": {
-          "kind": "limit",
-          "reason": "Clef's decision head has no Metal path; Metal refuses the model and the file runs on the CPU.",
-          "matrix": "MANUAL.md#support-matrix"
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "2ad79080d1c25c0c32c6050679aea8af838c3ac9",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "0b9c736613433a3c11132f58dfae9036318c3da3a920032448e08bf61ecc3435",
+          "ran": "runner -m Clef-Flash-Q4_K_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/cloudflare-clef-flash.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "598a16cb4f066b8183916452bc4e01441a18e04060c91dce51e6579bff751c01",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "2ad79080d1c25c0c32c6050679aea8af838c3ac9",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
         }
       },
       "lora": {
@@ -6889,8 +6913,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.22.0",
-        "date": "2026-11-26"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
       },
       "transitions": [
         {
