@@ -908,16 +908,22 @@ static uint64_t layer_routed_expert_bytes(const layer_t *ly, int n_expert) {
     return wb;
 }
 
-// The trunk's routed expert banks, in either layout (R6.68.53): what a sparse
-// MoE's hot set discounts. One function over a bound model or the fit's
-// dry-bound plan, so the load's hot set and --info fit's cannot differ (the
-// fit matched `_exps.weight` by name, which the legacy split layout of one
-// tensor per expert never matched: it priced such a file as dense).
-static uint64_t model_routed_expert_bytes(const model_t *m) {
-    uint64_t routed = 0;
-    for (int l = 0; m->layers && l < m->n_layer; l++)
-        routed += layer_routed_expert_bytes(&m->layers[l], m->n_expert);
-    return routed;
+// A token skips a different fraction of each bank when the number of
+// experts varies by layer (Bolt and non-uniform prunes). Price each
+// inactive slice at that bank's mean size. Both --info fit and the load
+// use the bound layer counts. Always-on shared experts stay resident.
+static uint64_t model_cold_expert_bytes(const model_t *m) {
+    const int used = m->n_expert_used;
+    if (used <= 0 || used >= m->n_expert) return 0;
+    uint64_t cold = 0;
+    for (int l = 0; m->layers && l < m->n_layer; l++) {
+        const layer_t *ly = &m->layers[l];
+        const int ne = ly->n_expert > 0 ? ly->n_expert : m->n_expert;
+        if (!ly->is_moe || ne <= used) continue;
+        const uint64_t bytes = layer_routed_expert_bytes(ly, ne);
+        cold += (bytes / (uint64_t)ne) * (uint64_t)(ne - used);
+    }
+    return cold;
 }
 
 // Byte cost of one MoE layer's expert half: router, routed expert tensors in
@@ -1034,13 +1040,12 @@ int model_kv_ring_resolve(int mode, const char **src) {
 // K and V share), so a layer's row is K alone.
 // R6.68.40: kv_formats, the KV formats the trunk's heads take (model_kv_formats,
 // the loader's own rule).
-// R6.68.53: routed, n_expert and n_expert_used, the plan's routed expert banks
-// and expert counts (model_routed_expert_bytes, the load's hot-set rule).
+// R6.68.53: the load's hot-set discount and router geometry.
 // R6.68.112: head_why, an odd attention head width's CPU reason on a CUDA
 // build, or "" (model_gpu_odd_head_why, the load's own rule).
 typedef struct { uint64_t *kv_dim; bool *is_qsa; uint64_t n_head, head_dim_max, kv_dim_max; int trunk; bool v_shared;
                  int n_mtp; bool mtp_external;
-                 unsigned kv_formats; uint64_t routed; int n_expert, n_expert_used;
+                 unsigned kv_formats; uint64_t cold; int n_expert, n_expert_used;
                  int ctx_cap, n_ctx_train, qsa_budget, qsa_ratio, qsa_heads, qsa_dim, qsa_slots;
                  bool qsa, qsa_all_attn;
 #ifdef RUNNER_GPU_METAL
@@ -1171,7 +1176,7 @@ static bool fit_geometry(gguf_file *g, bool mtp, const char *mtp_path, bool mtp_
     }
     o->kv_formats = model_kv_formats(pm.l_head_dim, pm.n_layer, pm.head_dim);
     o->v_shared = pm.mla_absorb;
-    o->routed = model_routed_expert_bytes(&pm);
+    o->cold = model_cold_expert_bytes(&pm);
     o->n_expert = pm.n_expert;
     o->n_expert_used = pm.n_expert_used;
     o->ctx_cap = pm.ctx_cap;
@@ -1301,15 +1306,8 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, int n_batch_want,
     uint64_t resident = out->weights - out->gathered;
 
     // the load's hot-set rule over the plan's bound layers (R6.68.53)
-    uint64_t routed = geo.routed;
-    if (geo.n_expert > 0 && geo.n_expert_used > 0 &&
-        geo.n_expert_used < geo.n_expert && routed && routed <= resident) {
-        out->hot = resident - routed +
-                   routed * (uint64_t)geo.n_expert_used / (uint64_t)geo.n_expert;
-        out->sparse = true;
-    } else {
-        out->hot = resident;
-    }
+    out->sparse = geo.cold > 0 && geo.cold < resident;
+    out->hot = out->sparse ? resident - geo.cold : resident;
 
     // Same shape as model_kv_row_bytes: K and V, per layer, per token, each
     // layer at its own width (fit_geometry). A quantized KV format is legal
@@ -2857,13 +2855,9 @@ int model_fit_full_offload(const model_fit *f) {
 }
 
 uint64_t model_hot_set_bytes(const model_t *m) {
-    if (m->n_expert <= 0 || m->n_expert_used <= 0 ||
-        m->n_expert_used >= m->n_expert) return 0;      // dense, or not sparse
-    uint64_t routed = model_routed_expert_bytes(m);
-    uint64_t mapped = gguf_mapped_size(&m->gf);
-    if (!routed || routed > mapped) return 0;   // nothing to discount
-    uint64_t hot = routed * (uint64_t)m->n_expert_used / (uint64_t)m->n_expert;
-    return mapped - routed + hot;
+    const uint64_t cold = model_cold_expert_bytes(m);
+    const uint64_t mapped = gguf_mapped_size(&m->gf);
+    return cold && cold < mapped ? mapped - cold : 0;
 }
 
 // Which residency warning to print, split out from the printing so both
