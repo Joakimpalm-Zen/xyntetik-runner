@@ -364,13 +364,13 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Granite-4.2-30B</b>, 1 model: CPU 🟨 1 of 2 · CUDA 🟨 1 of 2 · Metal 🟨 1 of 2 · Train ✅</summary>
+<summary><b>Granite-4.2-30B</b>, 1 model: CPU 🟨 1 of 2 · CUDA 🟨 1 of 2 · Metal ✅ · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Granite-4.2-30B</b></td></tr>
 <tr><td><a href="#granite-4.2-30b-q4_k_m"><code>granite-4.2-30b-Q4_K_M.gguf</code></a></td><td></td><td nowrap>✅ 1.12.0<br>2026-11-03</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/granite-4.2-30b-q4_k_m.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
-<tr><td><a href="#granite-4.2-30b-q8_0"><code>granite-4.2-30b-Q8_0.gguf</code></a></td><td nowrap>✅ 1.12.0<br>2026-11-04</td><td></td><td></td><td nowrap>✅ 1.12.0<br>2026-11-04</td></tr>
+<tr><td><a href="#granite-4.2-30b-q8_0"><code>granite-4.2-30b-Q8_0.gguf</code></a></td><td nowrap>✅ 1.12.0<br>2026-11-04</td><td></td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/granite-4.2-30b-q8_0.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 </tbody>
 </table>
 </details>
@@ -1381,15 +1381,15 @@ IBM's Q8_0, the fidelity file of Granite-4.2-30B: against the publisher's BF16 p
 - **Features claimed:** text. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** Against IBM's BF16 checkpoint ibm-granite/granite-4.2-30b in float32 at use on the CPU (transformers 5.16.1's GraniteForCausalLM, gold-logits.py --upcast-at-use, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, no BOS, the Runner sides from chunked CPU score files): Q4_K_M 0.1393 mean KLD / 83.00% top-1 / 93.86% margin-qualified, below the bar (0.05 / 97%); Q8_0 0.0041 / 97.67% / 99.56%, passing. llama.cpp 73a43d1 reads 0.1512 / 92.54% on the Q4_K_M and 0.0241 / 99.12% on the Q8_0; Runner is the closer by per-position KLD on both (p 0.0014, p 8e-35). The Q4_K_M's distance is the file's: against Runner's own Q8_0 it reads top-20 KL 0.111 with 83.7% top-1 agreement. Record: docs/compat-reports/granite-4.2-30b-2026-11-04/README.md.
 - **Context tested:** 9216.
-- **Known limitations:** 31.1 GB of weights: on a 24 GB device it runs as a partial offload, which is not measured. The tool gate ran on the Q4_K_M sibling, not on this file. Context past the gold window's 4,509 tokens and task quality are not measured.
-- **Still missing:** The CUDA cell (a partial offload on a 24 GB device) and the Metal cell; the tool gate on this file; context past 4,509 tokens; task quality.
+- **Known limitations:** 31.1 GB of weights: on a 24 GB device it runs as a partial offload, which is not measured. The tool gate ran on the Q4_K_M sibling, not on this file. Context past the gold window's 4,509 tokens and task quality are not measured. All 64 layers ran on Metal. In the device identity check, the mean absolute logit difference was 7.7e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 142/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 6.36e-05). The differing batch choice swapped the two leading tokens (CPU gap 0.136 nats). With `RUNNER_METAL_MM=0`, all 143 batch choices matched. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 449 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal.
+- **Still missing:** The CUDA cell (a partial offload on a 24 GB device); the tool gate on this file; context past 4,509 tokens; task quality.
 - **Evidence:** [docs/compat-reports/granite-4.2-30b-2026-11-04/README.md](compat-reports/granite-4.2-30b-2026-11-04/README.md).
 - **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.12.0 on 2026-11-04.
 - **CPU:** ✅ v1.12.0 2026-11-04 on linux-x86_64-cuda at commit `8b2729f82aec`, output sha256 `f9609a2de500147a`, [pin](../tests/compatibility/tier-smoke/granite-4.2-30b-q8_0.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ☐ not run
-- **Metal:** ☐ not run
-- **LoRA training:** supported (runner 1.12.0, 2026-11-04).
-- **LoRA adapter serving:** supported (runner 1.12.0, 2026-11-04).
+- **Metal:** ✅ v1.26.0 2026-12-19 on macos-arm64-metal at commit `b32b312b4779`, output sha256 `f9609a2de500147a`, [pin](../tests/compatibility/tier-smoke/granite-4.2-30b-q8_0.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-19).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
 
 ### Granite-4.2-8B
 

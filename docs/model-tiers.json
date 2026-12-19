@@ -6664,7 +6664,35 @@
           "evidence": "tests/compatibility/tier-smoke/granite-4.2-30b-q8_0.linux-x86_64-cuda.cpu.txt"
         },
         "cuda": null,
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "b32b312b477920d2db16cd4d2b822e72b2947849",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "f9609a2de500147a23cd66aad0c98cdfef79e983ff09d8c37010601271a1703c",
+          "ran": "runner -m granite-4.2-30b-Q8_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/granite-4.2-30b-q8_0.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "16b087f8319669fe0ea124b518e2a1d2c8f39dcb4d6e1556f192c78c6561526b",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "b32b312b477920d2db16cd4d2b822e72b2947849",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "lora": {
         "training": {
@@ -6675,8 +6703,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.12.0",
-        "date": "2026-11-04"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
       },
       "published": false,
       "envelope": {
@@ -6686,11 +6714,16 @@
         "fp32_reference": "measured",
         "anchor": "Against IBM's BF16 checkpoint ibm-granite/granite-4.2-30b in float32 at use on the CPU (transformers 5.16.1's GraniteForCausalLM, gold-logits.py --upcast-at-use, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, no BOS, the Runner sides from chunked CPU score files): Q4_K_M 0.1393 mean KLD / 83.00% top-1 / 93.86% margin-qualified, below the bar (0.05 / 97%); Q8_0 0.0041 / 97.67% / 99.56%, passing. llama.cpp 73a43d1 reads 0.1512 / 92.54% on the Q4_K_M and 0.0241 / 99.12% on the Q8_0; Runner is the closer by per-position KLD on both (p 0.0014, p 8e-35). The Q4_K_M's distance is the file's: against Runner's own Q8_0 it reads top-20 KL 0.111 with 83.7% top-1 agreement. Record: docs/compat-reports/granite-4.2-30b-2026-11-04/README.md.",
         "context": 9216,
-        "limitations": "31.1 GB of weights: on a 24 GB device it runs as a partial offload, which is not measured. The tool gate ran on the Q4_K_M sibling, not on this file. Context past the gold window's 4,509 tokens and task quality are not measured.",
+        "limitations": "31.1 GB of weights: on a 24 GB device it runs as a partial offload, which is not measured. The tool gate ran on the Q4_K_M sibling, not on this file. Context past the gold window's 4,509 tokens and task quality are not measured. All 64 layers ran on Metal. In the device identity check, the mean absolute logit difference was 7.7e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 142/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 6.36e-05). The differing batch choice swapped the two leading tokens (CPU gap 0.136 nats). With `RUNNER_METAL_MM=0`, all 143 batch choices matched. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 449 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal.",
         "evidence": [
           "docs/compat-reports/granite-4.2-30b-2026-11-04/README.md"
         ],
-        "missing": "The CUDA cell (a partial offload on a 24 GB device) and the Metal cell; the tool gate on this file; context past 4,509 tokens; task quality."
+        "missing": "The CUDA cell (a partial offload on a 24 GB device); the tool gate on this file; context past 4,509 tokens; task quality."
+      },
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
       }
     },
     {
