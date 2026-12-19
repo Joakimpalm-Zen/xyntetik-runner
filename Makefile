@@ -5695,6 +5695,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_mamba2_autograd.py \
     tests/test_mamba2_lora.py \
     tests/test_mellum.py \
+    tests/test_mellum_autograd.py \
     tests/test_merge.py \
     tests/test_metal_attn_gqa.py \
     tests/test_metal_attn_tile.py \
@@ -6450,7 +6451,7 @@ test-cuda-ink2-dense-group: runner
 # Each of them skips where its package or the file is missing, so `make test`
 # passes without ever running them; this target provides the file, requires
 # the packages and allows no skip but the one macOS-only refusal.
-ANCHOR_TESTS = tests/test_gold_logits.py tests/test_act_trace.py tests/test_deepseek2_autograd.py tests/test_deltanet_autograd.py tests/test_flint_autograd.py tests/test_gemma4_autograd.py tests/test_k2_horizon_autograd.py tests/test_lfm2_autograd.py tests/test_mamba2_autograd.py \
+ANCHOR_TESTS = tests/test_gold_logits.py tests/test_act_trace.py tests/test_deepseek2_autograd.py tests/test_deltanet_autograd.py tests/test_flint_autograd.py tests/test_gemma4_autograd.py tests/test_k2_horizon_autograd.py tests/test_lfm2_autograd.py tests/test_mamba2_autograd.py tests/test_mellum_autograd.py \
                tests/test_kld_compare.py tests/test_draft_lookup.py \
                tests/test_difftok.py tests/test_receipts.py tests/test_sign_model.py \
                tests/test_oms.py
