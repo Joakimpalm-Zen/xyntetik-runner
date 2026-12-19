@@ -2463,7 +2463,7 @@
         "fp32_reference": "measured",
         "anchor": "Against its parent, Google's QAT Q4_0: clean KLD 0.0223 on 44,413 held-out positions (2026-08-30, on the identical zeroed form). Family: gemma-4-E2B bf16 against Google's float32 reference.",
         "context": null,
-        "limitations": "All 60 layers ran on Metal. In the device identity check, the mean absolute logit difference was 0.000121 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 143/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 2.74e-05). CPU and Metal requests both refused LoRA training before writing an adapter.",
+        "limitations": "All 60 layers ran on Metal. In the device identity check, the mean absolute logit difference was 0.000121 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token at 143/143 positions in single-row scoring and 143/143 in batched scoring (`RUNNER_SCORE_CHUNKED=1`, mean top-20 KLD 2.74e-05). Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 407 recorded weights. The adapter matched CPU byte for byte. Both adapters reloaded on Metal.",
         "evidence": [
           "docs/sublayer-removal.md",
           "docs/golden-pass-2026-10-22.md"
@@ -2501,7 +2501,7 @@
           "date": "2026-12-19",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "776d5513149f96f3f19b14ac9bd8ae06a421760d",
+          "commit": "1189398ec1e67cd5390d0374c8317577e2682bdd",
           "caps": {
             "version": "1.26.0",
             "os": "macos",
@@ -2512,9 +2512,9 @@
           "ran": "runner -m gemma-4-31B-it-attn48-removed-q4_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/gemma-4-31b-it-attn48-removed-q4_0.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "78acde25c488f9f488bb5bf7bedf66d20c8a77a1657d5b7bdd523af09b3b8dfa",
+            "binary_sha256": "5d982d8c97934a553f547b6ddc972a9d666f6d3d803605ec32dbb67830c2b80c",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "776d5513149f96f3f19b14ac9bd8ae06a421760d",
+            "commit": "1189398ec1e67cd5390d0374c8317577e2682bdd",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
@@ -2527,12 +2527,12 @@
       },
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "removed sublayers (--remove-sublayer artifact)"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
-          "supported": false,
-          "reason": "--lora does not cover a model with removed sublayers yet (1 removed by --remove-sublayer)"
+          "supported": true,
+          "reason": null
         },
         "runner_version": "1.26.0",
         "date": "2026-12-19"
@@ -2553,7 +2553,7 @@
       ],
       "published_exception": "Policy decision 2026-10-27: Tier 1 follows pull; 454 downloads in 30 days, under the 1,000 bar.",
       "metal_training": {
-        "status": "refused",
+        "status": "pass",
         "date": "2026-12-19",
         "runner_version": "1.26.0"
       }
