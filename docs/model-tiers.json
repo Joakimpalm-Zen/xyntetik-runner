@@ -8650,13 +8650,13 @@
           "tools"
         ],
         "fp32_reference": "measured",
-        "anchor": "Against Mistral AI's FP8 checkpoint dequantized exactly to float32 on the CPU (transformers' Mistral3ForConditionalGeneration driven with text only, gold-logits.py with float32_stragglers: 239 tensors the checkpoint stores in BF16 cast to float32 after the load, exact; --offload-dir; 300 positions at stride 15 over gold-corpus-2k, token-id keyed at every position, the Runner sides from chunked CPU score files): Q4_K_M 0.0223 mean KLD / 92.33% top-1 / 99.53% margin-qualified, Q8_0 0.00126 / 99.33% / 100%. ggml-org's Q8_0 scores byte-identically to unsloth's (the same tensors; the files differ in 8,800 bytes of metadata). Record: docs/compat-reports/devstral-small-2-reference-2026-11-02/README.md.",
+        "anchor": "Against Mistral AI's FP8 checkpoint dequantized exactly to float32 on the CPU (transformers' Mistral3ForConditionalGeneration driven with text only, gold-logits.py with float32_stragglers: 239 tensors the checkpoint stores in BF16 cast to float32 after the load, exact; --offload-dir; 300 positions at stride 15 over gold-corpus-2k, token-id keyed at every position, the Runner sides from chunked CPU score files): Q4_K_M 0.0223 mean KLD / 92.33% top-1 / 99.53% margin-qualified, Q8_0 0.00126 / 99.33% / 100%. ggml-org's Q8_0 scores byte-identically to unsloth's (the same tensors; the files differ in 8,800 bytes of metadata). Record: docs/compat-reports/devstral-small-2-reference-2026-11-02/README.md. On Metal, top token spellings matched the saved float32 reference at 277/300 positions, including 211/212 with a reference margin above 0.5. Metal matched the saved CPU spelling at 300/300. The publisher tokenizer matched the corpus token IDs after BOS (`--score-tokens 4496 -c 4608 -b 128`).",
         "context": 9216,
-        "limitations": "Every GGUF of this model requantizes the publisher's FP8 checkpoint, and the publisher serves it with static FP8 activations: the float32 dequantization is the reference arithmetic, not the publisher's serving arithmetic. 14 GB (Q4_K_M) and 25 GB (Q8_0) of weights; the vision tower is not loaded.",
+        "limitations": "Every GGUF of this model requantizes the publisher's FP8 checkpoint, and the publisher serves it with static FP8 activations: the float32 dequantization is the reference arithmetic, not the publisher's serving arithmetic. 14 GB (Q4_K_M) and 25 GB (Q8_0) of weights; the vision tower is not loaded. Metal ran all 40 layers. Against CPU on the first 144 tokens of `tests/fixtures/gold-corpus-2k.txt`, Metal agreed on the top token at 143/143 positions. The maximum absolute log probability difference was 0.0009956. Four rank-8 LoRA updates with `--train-gpu` on the first eight text tokens (`--corpus-tokens`) used Metal for all 281 recorded weights. The losses and adapter bytes matched CPU, and both adapters reloaded on Metal. The eight reserved IDs in the default smoke sample produced a nonfinite loss or gradient on both backends.",
         "evidence": [
           "docs/compat-reports/devstral-small-2-reference-2026-11-02/README.md"
         ],
-        "missing": "The Metal and CUDA cells; vision (the text path only); task quality."
+        "missing": "The CUDA cell; vision (the text path only); task quality."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -8683,7 +8683,35 @@
           "evidence": "tests/compatibility/tier-smoke/devstral-small-2-24b-instruct-2512-q4_k_m.linux-x86_64-cuda.cpu.txt"
         },
         "cuda": null,
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-19",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "47762b103f0123e9833ff6b5b3bebca0f673ead9",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "f09eceb7648b6dd3301fe816d8049e8dd9131ef0a5f073e61097e87f36514764",
+          "ran": "runner -m Devstral-Small-2-24B-Instruct-2512-Q4_K_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/devstral-small-2-24b-instruct-2512-q4_k_m.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "86b61290589451d2fde8b7f1cc7bb8d511f20e0444fa7f3e44aad2ed56a117c9",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "47762b103f0123e9833ff6b5b3bebca0f673ead9",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "transitions": [
         {
@@ -8702,8 +8730,13 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.11.0",
-        "date": "2026-11-02"
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
+      },
+      "metal_training": {
+        "status": "pass",
+        "runner_version": "1.26.0",
+        "date": "2026-12-19"
       }
     },
     {
