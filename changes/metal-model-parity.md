@@ -37,7 +37,8 @@
   pass recomputes the recurrent state from checkpoints within each window.
   Metal also runs the Nemotron-H MoE sigmoid router and squared-ReLU
   experts, including the shared expert, for up to 512 experts per block.
-  For models with different expert counts by block, `--info fit` and the
+  Metal runs latent experts at their projected width and respects
+  each block’s expert width. For models with different expert counts by block, `--info fit` and the
   memory warning now estimate the active weights separately for each block.
   LFM2 and LFM2 MoE can run on Metal when `--gpu N` requests all
   layers. Automatic selection keeps its previous defaults. The fit

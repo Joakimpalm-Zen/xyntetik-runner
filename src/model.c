@@ -1202,8 +1202,11 @@ static bool fit_geometry(gguf_file *g, bool mtp, const char *mtp_path, bool mtp_
     o->moe_host_default = model_moe_router_host_default(&pm);
     o->inference_gated = pm.qwen4_text_export;
     o->geometry_unchecked = pm.qwen4_text_export && !qwen4_checked_geometry(&pm);
-    // the backend's admission, asked of the plan as the load asks it of the bound model (R22.11 PR 3a)
-    o->device_admits = (pm.qsa || pm.qwen4_text_export) && model_device_admits(&pm);   // read only for these
+    // Ask the backend about the bound plan, including Nemotron-H MoE on Metal.
+    o->device_admits = (pm.qsa || pm.qwen4_text_export) && model_device_admits(&pm);
+#ifdef RUNNER_GPU_METAL
+    if (pm.nemotron_h && pm.n_expert > 0) o->device_admits = gpu_takes(&pm, false);
+#endif
     o->head_why[0] = 0;
     model_gpu_odd_head_why(&pm, o->head_why, sizeof o->head_why);
 #ifdef RUNNER_GPU_METAL
@@ -1251,6 +1254,13 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, int n_batch_want,
     if (!fit_geometry(g, mtp, mtp_path, false, &geo, out->refused, sizeof out->refused))
         return false;
     out->n_layer = geo.trunk;
+    // the loader's own counts (the probe's model): Nemotron 3.5 Bolt publishes expert_used_count as a per-layer
+    // array, which the header's scalar read above takes as 0
+    out->n_expert = geo.n_expert;
+    out->n_expert_used = geo.n_expert_used;
+#ifdef RUNNER_GPU_METAL
+    out->nh_metal_declined = arch_find(arch)->id == ARCH_NEMOTRON_H_MOE && !geo.device_admits;
+#endif
     out->n_mtp = geo.n_mtp;
     out->mtp = mtp && out->n_mtp > 0;
     out->mtp_external = geo.mtp_external;

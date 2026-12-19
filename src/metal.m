@@ -146,6 +146,7 @@ typedef struct {
     int           replay_npos, replay_nlayer, route_pos;
     bool          replay_tried;
     id<MTLBuffer> moe_sh, moe_shl;   // shared expert: [out | gate | up] per column, its gate logits
+    id<MTLBuffer> moe_lat;           // LatentMoE: [the experts' input | their weighted sum], each n x latent
     id<MTLBuffer> inv_freq, inv_freq_local, out_norm, dummy;
     int           norm_embd, norm_groups;   // k2-horizon: a norm over the hidden vector (width norm_embd) runs in
                                             // norm_groups equal slices, as model.c's xnorm (1: full width)
@@ -484,7 +485,7 @@ static void gpu_release_state(gpu_t *g, int n_layer) {
                              g->moe_logits, g->moe_sel, g->moe_selw,
                              g->moe_trace_logits, g->replay_tab, g->replay_cnt,
                              g->moe_hb, g->moe_hb2, g->moe_eout,
-                             g->moe_colmap, g->moe_eoff, g->moe_sh, g->moe_shl,
+                             g->moe_colmap, g->moe_eoff, g->moe_sh, g->moe_shl, g->moe_lat,
                              g->inv_freq, g->inv_freq_local, g->out_norm,
                              g->dummy, g->tapbuf, g->suppress, g->ple, g->ple_tmp,
                              g->agate, g->dn_qkv, g->dn_z, g->dn_braw,
@@ -813,8 +814,9 @@ static bool metal_ensure_batch(gpu_t *g, model_t *m, int n) {
     id<MTLBuffer> moe_trace_logits = nil;
     id<MTLBuffer> moe_hb = nil, moe_hb2 = nil, moe_eout = nil;
     id<MTLBuffer> moe_colmap = nil, moe_eoff = nil;
-    id<MTLBuffer> moe_sh = nil, moe_shl = nil;
+    id<MTLBuffer> moe_sh = nil, moe_shl = nil, moe_lat = nil;
     bool shexp = m->n_expert > 0 && m->n_ff_shexp > 0;
+    bool latent = m->n_expert > 0 && m->moe_latent > 0;
     if (m->n_expert > 0) {
         size_t route_slots = nb * (size_t)m->n_expert_used *
                              (size_t)m->n_layer;
@@ -840,6 +842,7 @@ static bool metal_ensure_batch(gpu_t *g, model_t *m, int n) {
                                                    2 * (size_t)m->n_ff_shexp));
             moe_shl = new_f32_scratch(g->dev, nb);
         }
+        if (latent) moe_lat = new_f32_scratch(g->dev, nb * 2u * (size_t)m->moe_latent);
     }
     if (!metal_buffer_ok(x) || !metal_buffer_ok(xb) || !metal_buffer_ok(xb2) ||
         !metal_buffer_ok(q) || !metal_buffer_ok(kt) || !metal_buffer_ok(vt) ||
@@ -853,7 +856,8 @@ static bool metal_ensure_batch(gpu_t *g, model_t *m, int n) {
           !metal_buffer_ok(moe_hb2) || !metal_buffer_ok(moe_eout) ||
           !metal_buffer_ok(moe_colmap) || !metal_buffer_ok(moe_eoff) ||
           (getenv("RUNNER_MOE_TRACE") && !metal_buffer_ok(moe_trace_logits)) ||
-          (shexp && (!metal_buffer_ok(moe_sh) || !metal_buffer_ok(moe_shl)))))) {
+          (shexp && (!metal_buffer_ok(moe_sh) || !metal_buffer_ok(moe_shl))) ||
+          (latent && !metal_buffer_ok(moe_lat))))) {
         release_buf(x); release_buf(xb); release_buf(xb2); release_buf(q);
         release_buf(kt); release_buf(vt); release_buf(hb); release_buf(hb2);
         release_buf(att); release_buf(logits);
@@ -862,7 +866,7 @@ static bool metal_ensure_batch(gpu_t *g, model_t *m, int n) {
         release_buf(moe_hb); release_buf(moe_hb2); release_buf(moe_eout);
         release_buf(moe_colmap); release_buf(moe_eoff);
         release_buf(moe_trace_logits);
-        release_buf(moe_sh); release_buf(moe_shl);
+        release_buf(moe_sh); release_buf(moe_shl); release_buf(moe_lat);
         return false;
     }
 
@@ -887,13 +891,13 @@ static bool metal_ensure_batch(gpu_t *g, model_t *m, int n) {
         release_buf(g->moe_hb2); release_buf(g->moe_eout);
         release_buf(g->moe_colmap); release_buf(g->moe_eoff);
         release_buf(g->moe_trace_logits);
-        release_buf(g->moe_sh); release_buf(g->moe_shl);
+        release_buf(g->moe_sh); release_buf(g->moe_shl); release_buf(g->moe_lat);
         g->moe_logits = moe_logits; g->moe_sel = moe_sel;
         g->moe_selw = moe_selw; g->moe_hb = moe_hb;
         g->moe_hb2 = moe_hb2; g->moe_eout = moe_eout;
         g->moe_colmap = moe_colmap; g->moe_eoff = moe_eoff;
         g->moe_trace_logits = moe_trace_logits;
-        g->moe_sh = moe_sh; g->moe_shl = moe_shl;
+        g->moe_sh = moe_sh; g->moe_shl = moe_shl; g->moe_lat = moe_lat;
     }
     if (metal_recurrent(m) && !metal_dn_scratch(g, m, nb)) return false;
     if (m->deepseek2) {
@@ -1103,17 +1107,14 @@ static bool metal_moe_supported(const model_t *m) {
                 ? "this MoE geometry is outside the Metal router limit" : why);
         return false;
     }
-    // LatentMoE: no Metal path at the latent width (see cuda_admit)
-    if (m->moe_latent > 0) {
-        ADMIT_SAY( "gpu: LatentMoE has no Metal path, using CPU\n");
-        return false;
-    }
-    // per-layer expert widths (Nemotron 3.5 Bolt): the encoders run every layer at the model's one width
-    for (int l = 0; l < m->n_layer; l++)
-        if (m->layers[l].is_moe && m->layers[l].n_ff_exp > 0 && m->layers[l].n_ff_exp != m->n_ff_exp) {
-            ADMIT_SAY( "gpu: per-layer expert widths have no Metal path yet, using CPU\n");
+    // LatentMoE (Nemotron 3.5 Super and Bolt): the experts run at the latent width between ffn_latent_down and
+    // ffn_latent_up (enc_moe_ffn_batch); per-layer expert widths and counts each run at the layer's own
+    for (int l = 0; l < m->n_layer; l++) {
+        const layer_t *ly = &m->layers[l];
+        if (ly->is_moe && ly->ffn_latent_down &&
+            (!metal_tensor_type_ok(ly->ffn_latent_down, false) || !metal_tensor_type_ok(ly->ffn_latent_up, false)))
             return false;
-        }
+    }
     // The device handles softmax and sigmoid with optional selection bias,
     // renormalization and weight scaling. It cannot restrict top-k to groups.
     if (!(m->expert_gating == EXPERT_GATE_SOFTMAX || m->expert_gating == EXPERT_GATE_SIGMOID) ||
@@ -4447,13 +4448,17 @@ static NSUInteger foff(size_t elems) {
 }
 
 static void enc_relu2(gpu_t *g, id<MTLComputeCommandEncoder> e, id<MTLBuffer> buf, NSUInteger off, int n);
+// The routed experts of one MoE layer over n tokens: they read xin (din wide, rows xs apart: the normed hidden state,
+// or a LatentMoE layer's latent projection) and their weighted sum goes to sum_out (rows sum_stride apart), or, with
+// sum_add, onto the residual stream g->x. The layer's own expert width (moe_expert_ff: Bolt's vary by layer)
 static void enc_moe_experts_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
                                   model_t *m, layer_t *ly,
-                                  int n, int xdim, NSUInteger sel_off,
+                                  int n, id<MTLBuffer> xin, int din, int xs,
+                                  id<MTLBuffer> sum_out, NSUInteger sum_off, int sum_stride, NSUInteger sel_off,
                                   bool sum_add) {
-    int n_embd = m->n_embd;
+    const int n_embd = din, xdim = xs;   // the experts' input width and row stride
     int used = m->n_expert_used, slots = n * used;
-    int nff = m->n_ff_exp;
+    int nff = ly->n_ff_exp > 0 ? ly->n_ff_exp : m->n_ff_exp;
     const bool gateless = !ly->ffn_gate_exps;   // nemotron_h_moe: down(relu(up)^2)
     uint64_t gstride = gateless ? 0 : (uint64_t)nff * ggml_row_size(ly->ffn_gate_exps->type, n_embd);
     uint64_t ustride = (uint64_t)nff *
@@ -4507,7 +4512,7 @@ static void enc_moe_experts_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
                                xdim, g->geb[l] != nil, m->ffn_act, used, nff };
             [e setComputePipelineState:g->p_moe_gua[ly->ffn_gate_exps->type]];
             [e setBuffer:gb offset:0 atIndex:0];
-            [e setBuffer:g->xb offset:0 atIndex:1];
+            [e setBuffer:xin offset:0 atIndex:1];
             [e setBuffer:g->moe_hb offset:0 atIndex:2];
             [e setBytes:&a length:sizeof(a) atIndex:3];
             [e setBuffer:g->moe_sel offset:sel_off atIndex:4];
@@ -4522,28 +4527,28 @@ static void enc_moe_experts_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
     if (gateless) {
         // the up projection into the down projection's input, then relu(u)^2 in place (moe_expert_act_row)
         if (up_mm.pso)
-            enc_moe_mm(g, e, m, up_mm, ly->ffn_up_exps, ustride, g->xb, g->moe_hb,
+            enc_moe_mm(g, e, m, up_mm, ly->ffn_up_exps, ustride, xin, g->moe_hb,
                        n_embd, nff, slots, xdim, nff, g->ueb[l], nff, used, ly->n_expert);
         else
-            enc_moe_mv(g, e, m, ly->ffn_up_exps, ustride, g->xb, 0, g->moe_hb, 0, n_embd, nff, slots, xdim, nff,
+            enc_moe_mv(g, e, m, ly->ffn_up_exps, ustride, xin, 0, g->moe_hb, 0, n_embd, nff, slots, xdim, nff,
                        g->ueb[l], nff, sel_off, used);
         enc_relu2(g, e, g->moe_hb, 0, slots * nff);
         goto gua_done;
     }
     if (gate_mm.pso)
         enc_moe_mm(g, e, m, gate_mm,
-                   ly->ffn_gate_exps, gstride, g->xb, g->moe_hb,
+                   ly->ffn_gate_exps, gstride, xin, g->moe_hb,
                    n_embd, nff, slots, xdim, nff, g->geb[l], nff, used, ly->n_expert);
     else
-        enc_moe_mv(g, e, m, ly->ffn_gate_exps, gstride, g->xb, 0,
+        enc_moe_mv(g, e, m, ly->ffn_gate_exps, gstride, xin, 0,
                    g->moe_hb, 0, n_embd, nff, slots, xdim, nff,
                    g->geb[l], nff, sel_off, used);
     if (up_mm.pso)
         enc_moe_mm(g, e, m, up_mm,
-                   ly->ffn_up_exps, ustride, g->xb, g->moe_hb2,
+                   ly->ffn_up_exps, ustride, xin, g->moe_hb2,
                    n_embd, nff, slots, xdim, nff, g->ueb[l], nff, used, ly->n_expert);
     else
-        enc_moe_mv(g, e, m, ly->ffn_up_exps, ustride, g->xb, 0,
+        enc_moe_mv(g, e, m, ly->ffn_up_exps, ustride, xin, 0,
                    g->moe_hb2, 0, n_embd, nff, slots, xdim, nff,
                    g->ueb[l], nff, sel_off, used);
     enc_moe_actmul(g, e, g->moe_hb, 0, g->moe_hb2, 0,
@@ -4572,8 +4577,8 @@ static void enc_moe_experts_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
         enc_moe_sum(g, e, g->x, 0, n_embd, used, n_embd, nil,
                     sel_off, n, n_embd, 1);
     } else
-        enc_moe_sum(g, e, g->xb, 0, n_embd, used, n_embd, nil,
-                    sel_off, n, xdim, 0);
+        enc_moe_sum(g, e, sum_out, sum_off, n_embd, used, n_embd, nil,
+                    sel_off, n, sum_stride, 0);
 }
 
 static int  metal_nan_stage(void);
@@ -4698,7 +4703,16 @@ static void enc_moe_ffn_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
     }
     // the shared expert reads g->xb before the routed sum overwrites it
     if (ly->w_up_shexp) enc_shexp(g, e, m, ly, n, xdim);
-    enc_moe_experts_batch(g, e, m, ly, n, xdim, sel_off, sum_add);
+    if (ly->ffn_latent_down) {
+        // LatentMoE (model.c moe_ffn): the experts read the normed input projected to the latent width, and their
+        // weighted sum comes back to n_embd through ffn_latent_up; the router and the shared expert stay at n_embd
+        const int L = m->moe_latent;
+        const NSUInteger sum_off = foff((size_t)n * L);
+        enc_mv_n(g, e, m, ly->ffn_latent_down, g->xb, 0, g->moe_lat, 0, m->n_embd, L, nil, n, xdim, L);
+        enc_moe_experts_batch(g, e, m, ly, n, g->moe_lat, L, L, g->moe_lat, sum_off, L, sel_off, false);
+        enc_mv_n(g, e, m, ly->ffn_latent_up, g->moe_lat, sum_off, g->xb, 0, L, m->n_embd, nil, n, L, xdim);
+    } else
+        enc_moe_experts_batch(g, e, m, ly, n, g->xb, m->n_embd, xdim, g->xb, 0, xdim, sel_off, sum_add);
     if (ly->w_up_shexp)
         enc_elem_n(g, e, g->p_add, g->xb, 0, g->moe_sh, 0,
                    m->n_embd, n, xdim, m->n_embd);
@@ -5939,7 +5953,7 @@ static bool metal_fwd_layer(metal_fwd *F, int l) {
                !ly->skip_ffn && !m->layers[l + 1].skip_mixer &&
                !metal_front_capable(g, m, l + 1);
     bool sum_add = n == 1 && metal_fuse_on() && !f2b && ly->is_moe &&
-                   !ly->moe_gemma && !ly->w_up_shexp && !g->pfn[l] &&
+                   !ly->moe_gemma && !ly->w_up_shexp && !ly->ffn_latent_down && !g->pfn[l] &&
                    m->resid_scale == 1.0f && !ly->ple_gate &&
                    !nantrace && !nanstage;
     metal_layer_plan P = { hd, n_kv, q_dim_l, kv_dim_l, window, owns_kv, fpipe, front, qw, kw, vw, qb, f2a, f2b, sum_add };

@@ -1734,10 +1734,8 @@ static void fit_gib(char *buf, size_t n, uint64_t bytes) {
     snprintf(buf, n, "%.2f GiB", (double)bytes / (double)(1ull << 30));
 }
 
-// nemotron_h_moe's LatentMoE (Nemotron 3.5 Super and Bolt) and per-layer
-// expert widths (Bolt) have no device path: cuda_admit refuses them by name
-// and Metal refuses the family, so such a file loads on the CPU. Read from the
-// header, as the fit reads everything (R4.27.4.4 S2).
+#ifndef RUNNER_GPU_METAL
+// CUDA declines latent experts and variable expert widths even when the experts stay on the host.
 static const char *fit_nh_moe_cpu_why(gguf_file *g, const char *arch) {
     char key[96];
     snprintf(key, sizeof key, "%s.moe_latent_size", arch);
@@ -1755,6 +1753,8 @@ static const char *fit_nh_moe_cpu_why(gguf_file *g, const char *arch) {
     }
     return NULL;
 }
+
+#endif
 
 // ---- --info fit --format json (R10.32; MANUAL "Fit check as JSON") ----
 // The JSON is written from the same computed fit as the text report: the
@@ -2129,13 +2129,16 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     const char *cpu_why = model_gpu_cpu_only_why(farch, (int)gguf_get_u32(&g, akey, 1));
     char wwhy[192];
     if (!cpu_why) cpu_why = model_gpu_weights_why(farch, &g, wwhy, sizeof wwhy, mp->gpu_layers_override, f.n_layer);
-    const arch_id fid = arch_find(farch)->id;
-    if (!cpu_why && fid == ARCH_NEMOTRON_H_MOE) cpu_why = fit_nh_moe_cpu_why(&g, farch);
+#ifndef RUNNER_GPU_METAL
+    if (!cpu_why && arch_find(farch)->id == ARCH_NEMOTRON_H_MOE) cpu_why = fit_nh_moe_cpu_why(&g, farch);
+#endif
     // a router past the device's caps keeps its experts off the device, in the
     // load's words (R6.68.67); --cpu-moe keeps them on the host anyway
     if (!cpu_why && f.route_why[0] && !mp->cpu_moe) cpu_why = f.route_why;
     // an odd attention head width, in the load's words (R6.68.112)
     if (!cpu_why && f.head_why[0]) cpu_why = f.head_why;
+    if (!cpu_why && f.nh_metal_declined)
+        cpu_why = "Metal does not support this Nemotron-H MoE layout or weight type";
     // R3.50: the KV ring the load would turn on (f.n_batch was set in
     // model_fit_report by the load's own batch rule)
     f.kv_ring_mode = mp->kv_ring;

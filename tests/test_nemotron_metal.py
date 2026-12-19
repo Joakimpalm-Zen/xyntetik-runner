@@ -13,6 +13,18 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PROMPT = "the runner trains"
 BOUND = 1e-5
+# The amplitude-0.6 fixtures (the latent family): their squared-ReLU experts square up-projection values large enough
+# that the backends' different dot orders show past 1e-5 (1.4e-5 measured at 4 groups; the dense 4-group Nemotron-H
+# fixture at amplitude 0.9 reads 3.2e-5 on the path before these experts), so they take the latent suite's 1e-4, which
+# their controls still clear by more than 1000 times (0.18 and 0.19)
+AMP_BOUND = 1e-4
+AMP = {"latent", "latent-composed", "hetero", "hetero-padded", "latent-g4", "latent-r512"}
+
+
+def _bound(name):
+    return AMP_BOUND if name in AMP else BOUND
+
+
 GEN = ROOT / "scripts/make-test-hybrid.py"
 # the router geometries of the published files (experts, picks), all sigmoid, scale 5, the last expert biased in
 ROUTERS = ((128, 6), (496, 9), (512, 22))
@@ -46,6 +58,21 @@ def fx(tmp_path_factory):
                    HYBRID_TEST_SELB="last", HYBRID_TEST_GROUPS=2)
         out[f"r{n}"] = _gen(d / f"r{n}", "--arch", "nemotron_h_moe", **env)
         out[f"r{n}-zero-last"] = _gen(d / f"r{n}z", "--arch", "nemotron_h_moe", HYBRID_TEST_ZERO_LAST=1, **env)
+    # LatentMoE (Super, Bolt) with its composed twin, per-layer widths with the zero-padded twin, the two controls,
+    # and the latent shape at 4 groups and at 512 experts, 22 a token; at amplitude 0.6 (tests/test_nemotron_latent_moe
+    # .py's), where the experts move the scores far past the bound
+    amp = dict(HYBRID_TEST_AMP="0.6")
+    out["latent"] = _gen(d / "lat", "--arch", "nemotron_h_moe", "--latent", "16", **amp)
+    out["latent-composed"] = pathlib.Path(str(d / "lat") + ".composed.gguf")
+    out["hetero"] = _gen(d / "het", "--arch", "nemotron_h_moe", "--hetero", "--latent", "16", **amp)
+    out["hetero-padded"] = pathlib.Path(str(d / "het") + ".padded.gguf")
+    out["latent-zero-experts"] = _gen(d / "latz", "--arch", "nemotron_h_moe", "--latent", "16",
+                                      HYBRID_TEST_LATENT_BREAK="zero-experts", **amp)
+    out["hetero-zero-narrow"] = _gen(d / "hetz", "--arch", "nemotron_h_moe", "--hetero", "--latent", "16",
+                                     HYBRID_TEST_HETERO_BREAK="zero-narrow", **amp)
+    out["latent-g4"] = _gen(d / "latg4", "--arch", "nemotron_h_moe", "--latent", "16", HYBRID_TEST_GROUPS=4, **amp)
+    out["latent-r512"] = _gen(d / "latr", "--arch", "nemotron_h_moe", "--latent", "16", HYBRID_TEST_EXPERTS="512,22",
+                              HYBRID_TEST_GATING=2, HYBRID_TEST_WSCALE=5, HYBRID_TEST_GROUPS=2, **amp)
     subprocess.run([sys.executable, str(ROOT / "scripts/make-test-nemotron.py"), str(d / "dense")], cwd=ROOT,
                    check=True, stdout=subprocess.DEVNULL,
                    env=dict(os.environ, NEMOTRON_TEST_AMP="0.9", NEMOTRON_TEST_STATE="8", NEMOTRON_TEST_GROUPS="2"))
@@ -68,7 +95,8 @@ def _gap(a, b):
     return max(abs(x - y) for x, y in zip(a, b))
 
 
-@pytest.mark.parametrize("name", ["moe", "grouped", "dense"] + [f"r{n}" for n, _ in ROUTERS])
+@pytest.mark.parametrize("name", ["moe", "grouped", "dense"] + [f"r{n}" for n, _ in ROUTERS] +
+                         ["latent", "latent-composed", "hetero", "hetero-padded", "latent-g4", "latent-r512"])
 def test_metal_runs_the_model_on_the_device_within_the_bound(metal, fx, name):
     """Every block on the device (no CPU fallback line), the experts with it, the scores the CPU's within the bound:
     the gate-less experts (relu(up)^2) routed and shared, the sigmoid router with its weight scale and selection bias
@@ -78,7 +106,7 @@ def test_metal_runs_the_model_on_the_device_within_the_bound(metal, fx, name):
     assert route["backend"] == "metal" and route["gpu_layers"] == route["layers"], (route, err[-600:])
     assert route["experts_on_host"] == 0 and not route.get("fallback"), route
     assert "using CPU" not in err, err[-600:]
-    assert _gap(cpu, gpu) < BOUND, (name, _gap(cpu, gpu))
+    assert _gap(cpu, gpu) < _bound(name), (name, _gap(cpu, gpu))
 
 
 @pytest.mark.parametrize("n", [n for n, _ in ROUTERS])
@@ -132,3 +160,59 @@ def test_grouped_prefill_includes_expert_511(metal, tmp_path):
     subprocess.run([metal, "-m", base, "--gpu", "off", "--quantize", quant, "--quant", "q4_0"],
                    check=True, capture_output=True, timeout=120)
     check_prefill(metal, quant, "The runner trains on the selected experts. " * 6, grouped=True)
+
+
+@pytest.mark.parametrize("name,twin", [("latent", "latent-composed"), ("hetero", "hetero-padded")])
+def test_the_twins_are_one_function_on_the_device(metal, fx, name, twin):
+    """The latent file and its composed twin (no latent pair, the experts composed with it), and the per-layer widths
+    file and its zero-padded twin, compute one function: on the device each pair agrees within the bound, so a latent
+    pair applied in the wrong place or a layer run at the wrong width shows as a disagreement."""
+    a, ra, _ = _score(metal, fx[name], "auto")
+    b, rb, _ = _score(metal, fx[twin], "auto")
+    assert ra["backend"] == rb["backend"] == "metal", (ra, rb)
+    assert _gap(a, b) < _bound(name), (name, _gap(a, b))
+
+
+@pytest.mark.parametrize("name,control", [("latent", "latent-zero-experts"), ("hetero", "hetero-zero-narrow")])
+def test_the_controls_reach_the_logits_on_the_device(metal, fx, name, control):
+    """The latent experts zeroed, and the narrower layer's experts zeroed, each move the device's scores by more than
+    100 times the bound: the twins above can see what they gate."""
+    a, _, _ = _score(metal, fx[name], "auto")
+    b, route, _ = _score(metal, fx[control], "auto")
+    assert route["backend"] == "metal", route
+    assert _gap(a, b) > 100 * _bound(name), (name, _gap(a, b))
+
+
+def _fit(runner_bin, model, *extra):
+    p = subprocess.run([str(runner_bin), "-m", str(model), "--info", "fit", "-c", "512", "-b", "64", *extra], cwd=ROOT,
+                       capture_output=True, timeout=120, check=False)
+    assert p.returncode == 0, p.stderr.decode(errors="replace")[-600:]
+    return p.stdout.decode(errors="replace")
+
+
+def test_the_fit_reads_per_layer_pick_counts(runner_bin, fx):
+    """Bolt publishes expert_used_count as a per-layer array (0 on the blocks without experts): the fit reports the
+    loader's count, not the header scalar's 0, in text and JSON alike, on any backend."""
+    text = _fit(runner_bin, fx["hetero"])
+    assert "MoE 6 experts, 2 used" in text, text
+    rec = json.loads(_fit(runner_bin, fx["hetero"], "--format", "json"))
+    assert rec["model"]["experts"] == 6 and rec["model"]["experts_used"] == 2, rec["model"]
+
+
+@pytest.mark.parametrize("name", ["latent", "hetero"])
+def test_the_metal_fit_takes_latent_and_per_layer_widths(metal, fx, name):
+    """The fit's admission follows the load's: on Metal a LatentMoE file and one whose expert widths vary by layer are
+    the device's, so the fit names no CPU route for them (CUDA's still does: cuda_admit refuses both)."""
+    text = _fit(metal, fx[name])
+    assert "runs on the CPU" not in text and "has no device path" not in text, text
+    rec = json.loads(_fit(metal, fx[name], "--format", "json"))
+    assert not any(note["code"] == "runs_on_cpu" for note in rec["notes"]), rec["notes"]
+
+
+def test_metal_fit_keeps_cpu_note_when_the_scan_exceeds_the_device_limit(metal, tmp_path):
+    """The latent width is valid, but the Metal Mamba-2 kernel covers at most 256 state elements."""
+    large = _gen(tmp_path / "large", "--arch", "nemotron_h_moe", "--latent", "16", HYBRID_TEST_STATE=257)
+    _, route, err = _score(metal, large, "auto")
+    assert route["backend"] == "cpu" and "state wider than 256" in err, err
+    report = json.loads(_fit(metal, large, "--format", "json"))
+    assert any(note["code"] == "runs_on_cpu" for note in report["notes"]), report["notes"]

@@ -1983,6 +1983,7 @@ typedef struct {
     // why a CUDA load runs the file on the CPU for an odd attention head
     // width, or "" (model_gpu_odd_head_why over the plan, R6.68.112)
     char     head_why[200];
+    bool     nh_metal_declined;  // the bound Nemotron-H MoE plan failed Metal admission
     // R3.82.6 PR-B: device capability input (0 = no card queried, assumes
     // compute capability >= 8.0 for TC2) and per-instance table charge + driver
     // overhead allowance + gate-batch charge (--parallel > 1).
