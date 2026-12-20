@@ -7,6 +7,8 @@
 //   stdin : {"cases":[{"id":"...", "template":"chatml",
 //                      "add_generation_prompt":true,
 //                      "request":{<a verbatim OpenAI chat request body>}}, ...],
+//            A case can supply "gguf" for model metadata and tokenization,
+//            and "forced":true to exercise a --chat-template override.
 //            "tokenize":[{"id":"...", "gguf":"/abs/path.gguf",
 //                         "text":"...", "data":false}, ...],   (data: no added
 //                         token recognised and no BOS, a datum segment)
@@ -295,7 +297,7 @@ static void error_message(const char *body, char *out, size_t cap) {
 }
 
 // Returns 0 and fills *prompt (owned) on success, or -1 with *err filled.
-static int render_one(int tmpl, bool addgen, jv *request,
+static int render_one(int tmpl, bool addgen, jv *request, const gguf_file *metadata,
                       char **prompt, char *err, size_t errcap) {
     g_addgen = addgen;
     free(g_prompt);
@@ -310,6 +312,12 @@ static int render_one(int tmpl, bool addgen, jv *request,
     }
     slot_t s = {0};
     s.tmpl = tmpl;
+    // Borrow the case's header for the duration of this call only.
+    model_t model = {0};
+    if (metadata) {
+        model.gf = *metadata;
+        s.m = &model;
+    }
     handle_chat(&s, sv[0], request);
     shutdown(sv[0], PAIR_SHUT_WR);
 
@@ -366,7 +374,7 @@ static tokslot *tok_for(const char *path) {
     tokslot *s = &g_toks[g_n_toks++];
     memset(s, 0, sizeof *s);
     s->path = strdup(path);
-    if (!s->path) { snprintf(s->err, sizeof s->err, "oom"); return s; }
+    if (!s->path) { g_n_toks--; return NULL; }
     if (!gguf_open_header(&s->g, path)) {
         snprintf(s->err, sizeof s->err, "cannot read GGUF metadata from %s",
                  path);
@@ -418,8 +426,12 @@ static int do_cases(jv *cases, sbuf *out) {
         server_template_text_override = jv_str(jv_get(c, "chat_template"), NULL);
         char err[1024];
         char *prompt = NULL;
+        const char *tg = jv_str(jv_get(c, "gguf"), NULL);
+        tokslot *ts = tg ? tok_for(tg) : NULL;
+        const gguf_file *meta = ts && ts->open && tmpl == TMPL_MUSE ? &ts->g : NULL;
+        SV.tmpl_override = jv_bool(jv_get(c, "forced"), false) ? tmpl : -1;
         int rc = request
-            ? render_one(tmpl, addgen, request, &prompt, err, sizeof err)
+            ? render_one(tmpl, addgen, request, meta, &prompt, err, sizeof err)
             : (snprintf(err, sizeof err, "case has no `request`"), -1);
         if (i) sb_lit(out, ",");
         sb_lit(out, "{");
@@ -432,9 +444,7 @@ static int do_cases(jv *cases, sbuf *out) {
         // a tokenizer GGUF; the text-level compare below never sees marks.
         // This is what caught Qwen 3.8's generation prompt spelling
         // `<think>` as three text tokens: byte-conformant, token-divergent.
-        const char *tg = jv_str(jv_get(c, "gguf"), NULL);
-        tokslot *ts = (rc == 0 && prompt && tg) ? tok_for(tg) : NULL;
-        if (ts && ts->ready) {
+        if (rc == 0 && prompt && ts && ts->ready) {
             enum { PCAP = 1 << 20 };
             int32_t *pids = malloc(sizeof(int32_t) * PCAP);
             int pn = pids ? tok_encode_prompt(&ts->t, prompt, pids, PCAP, true) : -1;

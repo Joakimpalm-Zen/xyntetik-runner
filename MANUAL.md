@@ -5855,6 +5855,20 @@ Run `scripts/template-conformance.py --family muse15 --require-tokens` to check
 both prompt bytes and tokens against the publisher template at revision
 `4bc2b405`. The check accounts for BOS handling and the date convention above.
 
+### Kvist and JSON schemas
+
+On Chat Completions and Responses, the sampler enforces a requested
+JSON schema. The four published Xyntetik-Kvist-14B files use the prompt
+from revision `663e3846`, which leaves the schema out of the system turn.
+Runner recognizes these files by their model dimensions and embedded
+template hash. A renamed file behaves the same way.
+
+Muse-Glimmer-30B follows its publisher template at `1b461a26`, which
+includes the schema in the system turn. Forcing `--chat-template muse`
+on Kvist also selects that behavior. Run
+`scripts/template-conformance.py --family kvist --family muse --require-tokens`
+to compare each with its own publisher template.
+
 ### Muse recipients line
 
 Muse's reference template ends its system turn with `# Valid recipients:

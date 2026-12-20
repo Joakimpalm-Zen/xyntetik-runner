@@ -482,9 +482,41 @@
       }
     },
     {
+      "id": "kvist/bos",
+      "family": "kvist",
+      "why": "Kvist uses the Muse tokenizer. The tokenizer inserts BOS, so spelling it in the prompt as well would insert it twice.",
+      "cite": {
+        "file": "src/template.c",
+        "lines": "3768-3774",
+        "anchor": "BOS is added by the tokenizer,"
+      },
+      "corroborating_cite": {
+        "file": "src/tokenizer.c",
+        "lines": "2175-2180",
+        "anchor": "if (add_bos && t->add_bos && t->bos_id >= 0 && n_out < cap)"
+      },
+      "patch": {
+        "op": "strip-bos"
+      }
+    },
+    {
       "id": "muse/current-date",
       "family": "muse",
       "why": "muse-glimmer's default system block carries a 'Current date:' line; runner omits it, same live-date-in-a-prompt reasoning as llama3 and apertus. CAVEAT, recorded on purpose: the cited comment says the line 'is conditional in the template (current_date is defined)'. Under transformers it is NOT conditional -- the template falls back to strftime_now -- so the STATED reason is inaccurate even though the omission is deliberate and consistent with the other families. The comment should be corrected in src/template.c; this entry stays valid on the live-date policy alone.",
+      "cite": {
+        "file": "src/template.c",
+        "lines": "4034-4042",
+        "anchor": "current_date is defined"
+      },
+      "patch": {
+        "op": "drop-first-match",
+        "pattern": "\nCurrent date: \\d{4}-\\d{2}-\\d{2}\\."
+      }
+    },
+    {
+      "id": "kvist/current-date",
+      "family": "kvist",
+      "why": "Kvist uses the same default system turn as Muse. Runner omits the changing date to keep the prompt prefix stable across midnight.",
       "cite": {
         "file": "src/template.c",
         "lines": "4034-4042",

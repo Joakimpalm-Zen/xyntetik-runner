@@ -720,6 +720,33 @@ bool chat_replays_thought(int tmpl, int i, const chat_positions *p, int preserve
            ((tmpl == TMPL_LFM2 || tmpl == TMPL_LFM2_24B) && preserve_thinking == 1);
 }
 
+// Kvist publishes the older Muse template, which omits the schema from the
+// prompt. The parent ships the same text in its GGUFs but its current
+// publisher template includes the schema. Match only the published student
+// geometry and revision. An explicit template override keeps its own rules.
+// Both handlers have already handed the full schema to the sampler.
+const jv *slot_prompt_schema(const slot_t *s, const jv *schema) {
+    if (!schema || s->tmpl != TMPL_MUSE || SV.tmpl_override >= 0 || !s->m)
+        return schema;
+    gguf_file *g = &s->m->gf;
+    if (strcmp(gguf_get_str(g, "general.architecture", ""), "muse-glimmer"))
+        return schema;
+    static const char student_template_sha256[] =
+        "cfc67e5f349f37690dfd31ed1f18bc4442a9dd32fe39a648f993cb4eb3cae678";
+    static const struct { const char *key; uint32_t value; } student[] = {
+        { "muse-glimmer.block_count", 52 }, { "muse-glimmer.embedding_length", 5760 },
+        { "muse-glimmer.feed_forward_length", 10240 }, { "muse-glimmer.attention.head_count", 24 },
+        { "muse-glimmer.attention.head_count_kv", 2 }, { "muse-glimmer.attention.key_length", 128 },
+        { "muse-glimmer.attention.value_length", 128 } };
+    for (size_t k = 0; k < sizeof student / sizeof *student; k++)
+        if (gguf_get_u32(g, student[k].key, 0) != student[k].value) return schema;
+    const char *t = gguf_get_str(g, "tokenizer.chat_template", NULL);
+    if (!t) return schema;
+    char hex[65];
+    envelope_data_sha256(t, strlen(t), hex);
+    return strcmp(hex, student_template_sha256) ? schema : NULL;
+}
+
 char *chat_replay_assistant(int tmpl, jv *content, jv *calls, char *reason, int i, int n,
                             const chat_positions *pos, int preserve, bool *no_thought, bool *oom) {
     jv role = { .type = J_STR, .str = "assistant" };
@@ -1288,7 +1315,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
     }
     render_state rs;
     prompt = render_prompt_state_rf_alloc(s->tmpl, cm, n_cm, add_assistant,
-                                          thinking, native_tools, rf_schema,
+                                          thinking, native_tools, slot_prompt_schema(s, rf_schema),
                                           total + 256, &rs);
     if (!prompt) {
         send_error(fd, 500, "out of memory building chat prompt");

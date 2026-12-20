@@ -598,10 +598,22 @@ FAMILIES = {
         note="ornith's declaration text and call syntax under granite 4.2's "
              "own renderer; docs/granite-42-qwen38-cert-2026-09-06.md",
         tool_family=True, hostile_args=True, thinking_var="enable_thinking"),
+    # The publisher added the JSON schema to the system turn in 1297fd7d.
     "muse": Family(
         "muse", ("hf", "meta-models/Muse-Glimmer-30B"),
+        revision="1b461a261934254dc8f8a1cdce71687c72498b50",
+        template_sha256="a76e17585a2ec4f00a4a398a17c9cdf9b9d8a870d5939e21c7ea0b234b92df99",
+        selects_itself=True,
         note="src/template.c cites 'the model's OWN tokenizer.chat_template, "
-             "read from the official meta-models GGUF'",
+             "read from the official meta-models GGUF'; the publisher's chat_template.jinja at 1b461a26",
+        tool_family=True),
+    # Kvist keeps the older Muse template from a4e59da5 on all four GGUFs.
+    "kvist": Family(
+        "muse", ("hf", "Joakimpalm-Zen/Xyntetik-Kvist-14B"),
+        revision="663e38461e7da153a02b6c605eeca13c7ae3295b",
+        template_sha256="cfc67e5f349f37690dfd31ed1f18bc4442a9dd32fe39a648f993cb4eb3cae678",
+        selects_itself=True,
+        note="Joakimpalm-Zen/Xyntetik-Kvist-14B chat_template.jinja at 663e3846 (Muse-Glimmer-30B's at a4e59da5)",
         tool_family=True),
     # Muse-Glimmer-1.5: the publisher's chat_template.jinja, which Meta's INT4-Q4_K and Unsloth's UD-Q5_K_XL and Q8_0
     # GGUFs carry byte for byte. Its own reasoning_effort, dates, escaping, namespace and deferred tools and

@@ -458,6 +458,27 @@
    },
    "template": "tokenizer"
   },
+  "kvist": {
+   "basis": "docs/model-tiers.json",
+   "derived_bytes": 13073088,
+   "derived_sha256": "f1eed7c8bdf1a15a643e522c088298cbec9450e9ad599dddf30eebcfa5268f11",
+   "file": "Xyntetik-Kvist-14B-BF16.tokenizer.gguf",
+   "read_range": [
+    0,
+    13073067
+   ],
+   "read_sha256": "d6bae6c25c9edc860b0586eb39a7d935505d8d6d10ae5cfe862e8a6b0c7eb587",
+   "replaces": [
+    "Xyntetik-Kvist-14B-BF16.gguf"
+   ],
+   "source": {
+    "bytes": 28903141184,
+    "file": "Xyntetik-Kvist-14B-BF16.gguf",
+    "repo": "Joakimpalm-Zen/Xyntetik-Kvist-14B-GGUF",
+    "revision": "e6f66cdda4c5e947097bcb289e063cb2262a9b4c",
+    "sha256": "daf422db9d0853d53ec8abb8fe9cd3f1e33ea53dffe7cca476225fbe1bc5d5c6"
+   }
+  },
   "lfm2": {
    "basis": "docs/model-tiers.json",
    "derived_bytes": 2376768,

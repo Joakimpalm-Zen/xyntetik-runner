@@ -59,6 +59,7 @@ static void ck(int cond, const char *what) {
 // ------------------------------------------------------ captured generation
 
 static char *ta_prompt;
+static bool ta_schema_seen;
 
 // the named tool choice the route handed to generation ("" for none)
 static char ta_named[256];
@@ -68,6 +69,7 @@ void run_completion(slot_t *s, sock_t fd, const char *prompt, int api,
     (void)s; (void)fd; (void)api; (void)req; (void)env; (void)rs;
     free(ta_prompt);
     ta_prompt = prompt ? strdup(prompt) : NULL;
+    ta_schema_seen = request_schema(req) != NULL;
     snprintf(ta_named, sizeof ta_named, "%s", env && env->named ? env->named : "");
     // Every check below reads the prompt as text: the literal native blocks
     // are spelled without the tokenizer's ownership marks, and the three
@@ -138,7 +140,7 @@ static int  ta_tmpl = TMPL_HARMONY;
 
 // Run one request body through a route on a `ta_tmpl` slot. Whatever the route
 // writes to the socket is read back; whatever it hands run_completion is kept.
-static void ta_run(void (*route)(slot_t *, sock_t, jv *), const char *body) {
+static void ta_run_model(void (*route)(slot_t *, sock_t, jv *), const char *body, model_t *model) {
     free(ta_prompt);
     ta_prompt = NULL;
     ta_status = 0;
@@ -153,6 +155,7 @@ static void ta_run(void (*route)(slot_t *, sock_t, jv *), const char *body) {
     assert(req);
     slot_t s = {0};
     s.tmpl = ta_tmpl;
+    s.m = model;
     route(&s, (sock_t)sv[0], req);
     jv_free(req);
 
@@ -181,6 +184,10 @@ static void ta_run(void (*route)(slot_t *, sock_t, jv *), const char *body) {
         }
         ta_error[n] = 0;
     }
+}
+
+static void ta_run(void (*route)(slot_t *, sock_t, jv *), const char *body) {
+    ta_run_model(route, body, NULL);
 }
 
 // The two shapes that must never reach a gpt-oss prompt, whatever else the
@@ -1887,8 +1894,55 @@ static void test_muse_response_format_both_surfaces(void) {
 }
 
 #include "test_stdout.h"
+// The schema belongs to generation on both surfaces. Only the publisher's
+// prompt changes when the very same template is paired with student weights.
+static void test_kvist_schema(void) {
+    char text[16384];
+    FILE *f = fopen("tests/fixtures/xyntetik-kvist-14b-chat_template.jinja", "rb");
+    if (!f) { ck(0, "open Kvist template"); return; }
+    size_t n = fread(text, 1, sizeof text, f);
+    bool ok = n && n < sizeof text && !ferror(f);
+    fclose(f);
+    if (!ok) { ck(0, "read Kvist template"); return; }
+    text[n] = 0;
+    gguf_kv kv[] = {
+        { .key="general.architecture", .type=GGUF_T_STR, .str={12, "muse-glimmer"} },
+        { .key="tokenizer.chat_template", .type=GGUF_T_STR, .str={n, text} },
+        { .key="muse-glimmer.block_count", .type=GGUF_T_U32, .v.u64=52 },
+        { .key="muse-glimmer.embedding_length", .type=GGUF_T_U32, .v.u64=5760 },
+        { .key="muse-glimmer.feed_forward_length", .type=GGUF_T_U32, .v.u64=10240 },
+        { .key="muse-glimmer.attention.head_count", .type=GGUF_T_U32, .v.u64=24 },
+        { .key="muse-glimmer.attention.head_count_kv", .type=GGUF_T_U32, .v.u64=2 },
+        { .key="muse-glimmer.attention.key_length", .type=GGUF_T_U32, .v.u64=128 },
+        { .key="muse-glimmer.attention.value_length", .type=GGUF_T_U32, .v.u64=128 },
+    };
+    model_t student = {0};
+    student.gf.kv = kv;
+    student.gf.n_kv = sizeof kv / sizeof kv[0];
+    int old = SV.tmpl_override;
+    ta_tmpl = TMPL_MUSE;
+    for (int forced = 0; forced <= 1; forced++) {
+        SV.tmpl_override = forced ? TMPL_MUSE : -1;
+        for (int resp = 0; resp <= 1; resp++) {
+            const char *body = resp
+                ? "{\"model\":\"m\",\"input\":\"Hi\",\"text\":{\"format\":{\"type\":\"json_schema\","
+                  "\"name\":\"answer\",\"schema\":{\"type\":\"object\"}}}}"
+                : "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],"
+                  "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"answer\","
+                  "\"schema\":{\"type\":\"object\"}}}}";
+            ta_run_model(resp ? handle_responses : handle_chat, body, &student);
+            ck(ta_prompt && ta_schema_seen, "Kvist retains the generation schema");
+            ck(ta_prompt && (strstr(ta_prompt, "output must adhere to the following json schema") != NULL) == forced,
+               resp ? "Kvist Responses schema prompt" : "Kvist chat schema prompt");
+        }
+    }
+    SV.tmpl_override = old;
+    ta_tmpl = TMPL_HARMONY;
+}
+
 int main(void) {
     test_stdout_by_line();
+    test_kvist_schema();
     test_inkling_protocol_surface_limits();
     test_history_serialization_contract();
     test_declaration_rendering_contract();

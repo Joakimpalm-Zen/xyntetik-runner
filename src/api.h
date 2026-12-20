@@ -74,6 +74,8 @@ bool chat_replays_thought(int tmpl, int i, const chat_positions *p, int preserve
 // Build a temporary assistant message over the caller's validated parts.
 char *chat_replay_assistant(int tmpl, jv *content, jv *calls, char *reason, int i, int n,
                             const chat_positions *pos, int preserve, bool *no_thought, bool *oom);
+// The schema to show in the prompt. The sampler always retains the original.
+const jv *slot_prompt_schema(const slot_t *s, const jv *schema);
 // The families whose thought replay reads the conversation's positions (the last query or the last user turn):
 // Qwen3, Mellum, Qwen 3.5, 3.6, 3.8 and 4, MiniCPM-V 4.7 and LFM2
 bool chat_replay_reads_positions(int tmpl);

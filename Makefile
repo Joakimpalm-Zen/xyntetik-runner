@@ -6015,6 +6015,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_muse_autograd.py \
     tests/test_muse_glimmer.py \
     tests/test_muse_glimmer_reference.py \
+    tests/test_muse_student_schema.py \
     tests/test_mv_fuse.py \
     tests/test_named_contexts.py \
     tests/test_native_xml_routing.py \

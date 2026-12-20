@@ -165,3 +165,6 @@
   Qwen3 and Mellum now replay inline assistant reasoning once and
   remove it from older answers as their templates do. Explicit
   reasoning takes precedence, including an empty string.
+  Kvist now follows its published template for JSON schema requests
+  on Chat Completions and Responses. The sampler still enforces the
+  schema without adding a sentence to the system prompt.
