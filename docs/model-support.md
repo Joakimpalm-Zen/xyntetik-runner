@@ -696,7 +696,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Qwen3.8</b>, 2 models: CPU 🟨 1 of 6 · CUDA 🟨 4 of 6 · Metal 🟨 1 of 6 · Train 🟨 3 of 6</summary>
+<summary><b>Qwen3.8</b>, 2 models: CPU 🟨 1 of 6 · CUDA 🟨 4 of 6 · Metal 🟨 2 of 6 · Train 🟨 4 of 6</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
@@ -707,7 +707,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 <tr><td colspan="5"><b>Qwen3.8-Flash-Next</b>, experimental</td></tr>
 <tr><td><a href="#qwen3.8-flash-next-gsq-rco-iq3_s"><code>Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf</code></a> (2 parts)</td><td></td><td></td><td></td><td></td></tr>
 <tr><td><a href="#qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head"><code>Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf</code></a> (4 parts)</td><td></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td>no: hyper-connections (qwen4exp)</td></tr>
-<tr><td><a href="#qwen3.8-flash-next-mtp-q8_0"><code>Qwen3.8-Flash-Next-MTP-Q8_0.gguf</code></a></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td><a href="#qwen3.8-flash-next-gsq-rco-iq3_s">Trunk only</a><br>no: hyper-connections (qwen4exp)</td></tr>
+<tr><td><a href="#qwen3.8-flash-next-mtp-q8_0"><code>Qwen3.8-Flash-Next-MTP-Q8_0.gguf</code></a></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap><a href="#qwen3.8-flash-next-gsq-rco-iq3_s">Trunk only</a><br>✅ 1.26.0<br>2026-12-20</td></tr>
 </tbody>
 </table>
 </details>
@@ -2923,14 +2923,15 @@ Experimental: the NextN/MTP head for Qwen3.8-Flash-Next as a companion file for 
 - **Features claimed:** mtp. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison is feasible and owed):** The trunk's greedy output is the reference: the head proposes and the trunk decides. The trunk itself is experimental (see the trunk row).
 - **Context tested:** not recorded.
-- **Still missing:** Every gate, run beside ISTA-DASLab's 2-part trunk (the 4-part set already carries a head, and --draft mtp:FILE refuses a second one).
+- **Known limitations:** Use the two-part trunk with this companion. The four-part export already carries a head. With `RUNNER_QWEN4_METAL=1`, Metal ran all 2,093 head projections and 24 attention calls in a 32-token greedy check at draft width 2. The trunk accepted 20 of 24 proposals. Plain decoding, CPU and Metal drafting, and a run with one injected head failure produced identical text. LoRA verdicts refer to the trunk.
+- **Still missing:** The trunk's comparison with the publisher's float32 model is still outstanding.
 - **Evidence:** [MANUAL.md#placement-and-memory](../MANUAL.md#placement-and-memory).
 - **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.25.0 on 2026-12-12.
 - **CPU:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `d10ba25da7047454`, [pin](../tests/compatibility/tier-smoke/qwen3.8-flash-next-mtp-q8_0.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** [n/a](../MANUAL.md#support-matrix): --draft mtp decoding on CUDA needs the whole trunk on the device; the IQ3_S trunk this head runs with holds 18 of 48 layers on a 24 GB device, and the partial split refuses with an error naming --gpu off (Linux CUDA host, 2026-10-25, runner f960e470). The head is smoked on the CPU path of the same class.
-- **Metal:** [n/a](../MANUAL.md#support-matrix): MTP/NextN draft-head consumption is not implemented on Metal.
-- **Trunk LoRA training:** no: hyper-connections (qwen4exp) (runner 1.25.0, 2026-12-12).
-- **Trunk LoRA adapter serving:** supported (runner 1.25.0, 2026-12-12).
+- **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `4f9dd08743f1`, output sha256 `d10ba25da7047454`, [pin](../tests/compatibility/tier-smoke/qwen3.8-flash-next-mtp-q8_0.macos-arm64-metal.metal.txt)
+- **Trunk LoRA training:** supported (runner 1.26.0, 2026-12-20).
+- **Trunk LoRA adapter serving:** supported (runner 1.26.0, 2026-12-20).
 
 ### Qwen4
 

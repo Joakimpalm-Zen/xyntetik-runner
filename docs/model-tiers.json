@@ -3666,11 +3666,11 @@
         "fp32_reference": "owed",
         "anchor": "The trunk's greedy output is the reference: the head proposes and the trunk decides. The trunk itself is experimental (see the trunk row).",
         "context": null,
-        "limitations": null,
+        "limitations": "Use the two-part trunk with this companion. The four-part export already carries a head. With `RUNNER_QWEN4_METAL=1`, Metal ran all 2,093 head projections and 24 attention calls in a 32-token greedy check at draft width 2. The trunk accepted 20 of 24 proposals. Plain decoding, CPU and Metal drafting, and a run with one injected head failure produced identical text. LoRA verdicts refer to the trunk.",
         "evidence": [
           "MANUAL.md#placement-and-memory"
         ],
-        "missing": "Every gate, run beside ISTA-DASLab's 2-part trunk (the 4-part set already carries a head, and --draft mtp:FILE refuses a second one)."
+        "missing": "The trunk's comparison with the publisher's float32 model is still outstanding."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -3724,22 +3724,46 @@
           "matrix": "MANUAL.md#support-matrix"
         },
         "metal": {
-          "kind": "limit",
-          "reason": "MTP/NextN draft-head consumption is not implemented on Metal.",
-          "matrix": "MANUAL.md#support-matrix"
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-20",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "4f9dd08743f10dceebb94aee55fdbc7120b858df",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "d10ba25da7047454a710e0cf7bbbf5fea726c9a13aaa2faee515da122abaa13c",
+          "ran": "env RUNNER_QWEN4_METAL=1 runner -m Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf --mtp-file Qwen3.8-Flash-Next-MTP-Q8_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen3.8-flash-next-mtp-q8_0.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "c93afc4ef07396388f523a57016332c26b40018e87f66313d5cd303b63d74a25",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "4f9dd08743f10dceebb94aee55fdbc7120b858df",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
         }
       },
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "hyper-connections (qwen4exp)"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.25.0",
-        "date": "2026-12-12"
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
       },
       "transitions": [
         {
