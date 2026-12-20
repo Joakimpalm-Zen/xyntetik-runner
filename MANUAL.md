@@ -5797,8 +5797,11 @@ and the recipient guide in one system turn.
   With tools enabled, the grammar accepts up to four successive commentary
   messages, including updates between parallel calls and before an answer.
   A tool call keeps its own name and arguments.
-- Streamed Responses includes the commentary message before the call. Buffered
-  Responses currently omits this message when a call is present.
+- Responses and Messages return each commentary block and tool call in
+  generation order, including updates between parallel calls. The same
+  order applies to buffered replies, streamed replies and history replay.
+  Check the [truncation signal and closure fields](#truncation) before
+  using arguments from a reply that reached its token limit.
 
 Run `scripts/template-conformance.py --family muse15 --require-tokens` to check
 both prompt bytes and tokens against the publisher template at revision

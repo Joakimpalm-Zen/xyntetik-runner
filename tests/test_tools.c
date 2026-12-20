@@ -1545,7 +1545,7 @@ static void demux_step(const tool_envelope *e, const char *doc, size_t step,
                        demux_log *l) {
     memset(l, 0, sizeof(*l));
     tool_stream_sink sink = { l, log_reasoning, log_content,
-                              log_begin, log_args, log_end };
+                              log_begin, log_args, log_end, NULL };
     tool_stream s;
     tool_stream_init(&s, e, &sink);
     size_t len = strlen(doc);
@@ -1568,7 +1568,7 @@ static void demux(const tool_envelope *e, const char *doc, demux_log *l) {
 static void demux_cut(const tool_envelope *e, const char *doc, demux_log *l) {
     memset(l, 0, sizeof(*l));
     tool_stream_sink sink = { l, log_reasoning, log_content,
-                              log_begin, log_args, log_end };
+                              log_begin, log_args, log_end, NULL };
     tool_stream s;
     tool_stream_init(&s, e, &sink);
     for (size_t i = 0; doc[i]; i++)
@@ -2204,7 +2204,7 @@ static void test_a_value_may_spell_its_blocks_closing_tag(void) {
     // an invoke the model never closed is still half a call, not a call
     {
         demux_log l = {0};
-        tool_stream_sink sink = { &l, log_reasoning, log_content, log_begin, log_args, log_end };
+        tool_stream_sink sink = { &l, log_reasoning, log_content, log_begin, log_args, log_end, NULL };
         tool_stream s;
         tool_stream_init(&s, &e, &sink);
         const char *open = " to=write<|message|><atem:function_calls>\n<atem:invoke name=\"write\">\n"
@@ -3728,7 +3728,7 @@ static void test_mimo_compact_xml_calls(void) {
     // keeps the turn's length verdict
     const char *cut = "<tool_call><function=save><parameter=text>00";
     demux_log l; memset(&l, 0, sizeof l);
-    tool_stream_sink sink = { &l, log_reasoning, log_content, log_begin, log_args, log_end };
+    tool_stream_sink sink = { &l, log_reasoning, log_content, log_begin, log_args, log_end, NULL };
     tool_stream s; tool_stream_init(&s, &e, &sink);
     assert(tool_stream_feed(&s, cut, (int)strlen(cut)) == 0);
     assert(tool_stream_finish_ex(&s, true) == 0);
@@ -3797,7 +3797,7 @@ static void test_spark_argkv_calls(void) {
     free(o3.s); free(t3.s);
     for (int truncated = 0; truncated < 2; truncated++) {
         demux_log l; memset(&l, 0, sizeof l);
-        tool_stream_sink sink = { &l, log_reasoning, log_content, log_begin, log_args, log_end };
+        tool_stream_sink sink = { &l, log_reasoning, log_content, log_begin, log_args, log_end, NULL };
         tool_stream s; tool_stream_init(&s, &e, &sink);
         for (size_t i = 0; i < strlen(cut); i++) assert(tool_stream_feed(&s, cut + i, 1) == 0);
         assert(tool_stream_finish_ex(&s, truncated == 1) == (truncated ? 0 : -1));
@@ -3812,7 +3812,7 @@ static void test_spark_argkv_calls(void) {
     free(o4.s); free(t4.s);
     {
         demux_log l; memset(&l, 0, sizeof l);
-        tool_stream_sink sink = { &l, log_reasoning, log_content, log_begin, log_args, log_end };
+        tool_stream_sink sink = { &l, log_reasoning, log_content, log_begin, log_args, log_end, NULL };
         tool_stream s; tool_stream_init(&s, &e, &sink);
         assert(tool_stream_feed(&s, bad, (int)strlen(bad)) == 0);
         assert(tool_stream_finish(&s) == -1);
@@ -3919,7 +3919,7 @@ static void test_k2h_ifm_calls(void) {
     free(o3.s); free(t3.s);
     for (int truncated = 0; truncated < 2; truncated++) {
         demux_log l; memset(&l, 0, sizeof l);
-        tool_stream_sink sink = { &l, log_reasoning, log_content, log_begin, log_args, log_end };
+        tool_stream_sink sink = { &l, log_reasoning, log_content, log_begin, log_args, log_end, NULL };
         tool_stream s; tool_stream_init(&s, &e, &sink);
         for (size_t i = 0; i < strlen(cut); i++) assert(tool_stream_feed(&s, cut + i, 1) == 0);
         assert(tool_stream_finish_ex(&s, truncated == 1) == (truncated ? 0 : -1));
@@ -4040,7 +4040,7 @@ static void test_lfm2_native_calls(void) {
     for (int truncated = 0; truncated < 2; truncated++) {
         for (size_t step = 1; step <= strlen(cut); step++) {
             demux_log l; memset(&l, 0, sizeof l);
-            tool_stream_sink sink = { &l, log_reasoning, log_content, log_begin, log_args, log_end };
+            tool_stream_sink sink = { &l, log_reasoning, log_content, log_begin, log_args, log_end, NULL };
             tool_stream s; tool_stream_init(&s, &e, &sink);
             for (size_t i = 0; i < strlen(cut); i += step) {
                 size_t k = strlen(cut) - i < step ? strlen(cut) - i : step;
@@ -4061,7 +4061,7 @@ static void test_lfm2_native_calls(void) {
     // a block cut before any call began was prose: text on the model's end
     demux_log lp; memset(&lp, 0, sizeof lp);
     {
-        tool_stream_sink sink = { &lp, log_reasoning, log_content, log_begin, log_args, log_end };
+        tool_stream_sink sink = { &lp, log_reasoning, log_content, log_begin, log_args, log_end, NULL };
         tool_stream s; tool_stream_init(&s, &e, &sink);
         assert(tool_stream_feed(&s, "Note <|tool_call_start|>[", 25) == 0);
         assert(tool_stream_finish_ex(&s, false) == 0);
@@ -4289,7 +4289,7 @@ static void test_minicpm5_native_calls(void) {
     free(o3.s); free(t3.s);
     for (int truncated = 0; truncated < 2; truncated++) {
         demux_log l; memset(&l, 0, sizeof l);
-        tool_stream_sink sink = { &l, log_reasoning, log_content, log_begin, log_args, log_end };
+        tool_stream_sink sink = { &l, log_reasoning, log_content, log_begin, log_args, log_end, NULL };
         tool_stream s; tool_stream_init(&s, &e, &sink);
         for (size_t i = 0; i < strlen(cut); i++) assert(tool_stream_feed(&s, cut + i, 1) == 0);
         // a budget cut keeps "length" (0); the model's own end is a fault (-1)
@@ -4305,7 +4305,7 @@ static void test_minicpm5_native_calls(void) {
     free(o4.s); free(t4.s);
     {   // streamed: the block is dropped and the fault reaches the finish
         demux_log l; memset(&l, 0, sizeof l);
-        tool_stream_sink sink = { &l, log_reasoning, log_content, log_begin, log_args, log_end };
+        tool_stream_sink sink = { &l, log_reasoning, log_content, log_begin, log_args, log_end, NULL };
         tool_stream s; tool_stream_init(&s, &e, &sink);
         assert(tool_stream_feed(&s, bad, (int)strlen(bad)) == 0);
         assert(tool_stream_finish(&s) == -1);
@@ -4361,7 +4361,7 @@ static void test_a_nul_in_the_turn_does_not_hide_a_call(void) {
     for (size_t step = 1; step <= len; step++) {
         demux_log log;
         memset(&log, 0, sizeof log);
-        tool_stream_sink sink = { &log, log_reasoning, log_content, log_begin, log_args, log_end };
+        tool_stream_sink sink = { &log, log_reasoning, log_content, log_begin, log_args, log_end, NULL };
         tool_stream s;
         tool_stream_init(&s, &e, &sink);
         for (size_t i = 0; i < len; i += step) {
@@ -4519,7 +4519,7 @@ static void test_xml_parse_only_invalid_block_is_a_fault_not_content(void) {
     for (int d = 0; d < 3; d++) {
         for (size_t step = 1; step <= strlen(docs[d]); step += 7) {
             demux_log log; memset(&log, 0, sizeof log);
-            tool_stream_sink sink = { &log, log_reasoning, log_content, log_begin, log_args, log_end };
+            tool_stream_sink sink = { &log, log_reasoning, log_content, log_begin, log_args, log_end, NULL };
             tool_stream s; tool_stream_init(&s, &e, &sink);
             size_t len = strlen(docs[d]);
             for (size_t i = 0; i < len; i += step) {
@@ -4622,7 +4622,7 @@ static void test_xml_parse_only_open_block_at_finish(void) {
         "<tool_call>\n<function=bash>\n<parameter=command>\nrm -";
     for (int truncated = 0; truncated < 2; truncated++) {
         demux_log log; memset(&log, 0, sizeof log);
-        tool_stream_sink sink = { &log, log_reasoning, log_content, log_begin, log_args, log_end };
+        tool_stream_sink sink = { &log, log_reasoning, log_content, log_begin, log_args, log_end, NULL };
         tool_stream s; tool_stream_init(&s, &e, &sink);
         assert(tool_stream_feed(&s, cut, (int)strlen(cut)) == 0);
         assert(tool_stream_finish_ex(&s, truncated) == (truncated ? 0 : -1));
@@ -4662,7 +4662,7 @@ static void test_xml_parse_only_open_block_at_finish(void) {
     }
     const char *mention = "Wrap calls in a <tool_call> block, as the docs say.";
     demux_log log; memset(&log, 0, sizeof log);
-    tool_stream_sink sink = { &log, log_reasoning, log_content, log_begin, log_args, log_end };
+    tool_stream_sink sink = { &log, log_reasoning, log_content, log_begin, log_args, log_end, NULL };
     tool_stream s; tool_stream_init(&s, &e, &sink);
     for (size_t i = 0; i < strlen(mention); i++)
         assert(tool_stream_feed(&s, mention + i, 1) == 0);
@@ -4806,7 +4806,7 @@ static void one_reader(const tool_envelope *e, const char *doc, int want) {
     demux_log l;
     memset(&l, 0, sizeof(l));
     tool_stream_sink sink = { &l, log_reasoning, log_content,
-                              log_begin, log_args, log_end };
+                              log_begin, log_args, log_end, NULL };
     tool_stream s;
     tool_stream_init(&s, e, &sink);
     int rs = tool_stream_feed(&s, doc, (int)strlen(doc));
@@ -4966,7 +4966,7 @@ static void test_generic_stream_decodes_the_tool_name(void) {
         free(content.s); free(tc.s);
         memset(&l, 0, sizeof(l));
         tool_stream_sink sink = { &l, log_reasoning, log_content,
-                                  log_begin, log_args, log_end };
+                                  log_begin, log_args, log_end, NULL };
         tool_stream s;
         tool_stream_init(&s, &e, &sink);
         assert(tool_stream_feed(&s, bad[i], (int)strlen(bad[i])) == 0);
@@ -5207,7 +5207,7 @@ static void test_inkling2_t3_edge_cases(void) {
             "<|content_model_end_sampling|>";
         tool_stream s;
         demux_log dl = {0};
-        tool_stream_sink sink = { &dl, log_reasoning, log_content, log_begin, log_args, log_end };
+        tool_stream_sink sink = { &dl, log_reasoning, log_content, log_begin, log_args, log_end, NULL };
         tool_stream_init(&s, &po, &sink);
         for (size_t i = 0; i < strlen(doc_mixed); i++)
             assert(tool_stream_feed(&s, doc_mixed + i, 1) == 0);
@@ -5244,7 +5244,7 @@ static void test_inkling2_t3_edge_cases(void) {
 
         tool_stream s;
         demux_log dl = {0};
-        tool_stream_sink sink = { &dl, log_reasoning, log_content, log_begin, log_args, log_end };
+        tool_stream_sink sink = { &dl, log_reasoning, log_content, log_begin, log_args, log_end, NULL };
         tool_stream_init(&s, &env, &sink);
         for (size_t i = 0; i < strlen(call_doc); i++)
             assert(tool_stream_feed(&s, call_doc + i, 1) == 0);
@@ -5269,7 +5269,7 @@ static void test_inkling2_t3_edge_cases(void) {
 
         tool_stream s;
         demux_log dl = {0};
-        tool_stream_sink sink = { &dl, log_reasoning, log_content, log_begin, log_args, log_end };
+        tool_stream_sink sink = { &dl, log_reasoning, log_content, log_begin, log_args, log_end, NULL };
         tool_stream_init(&s, &plain, &sink);
         for (size_t i = 0; i < strlen(stray); i++)
             assert(tool_stream_feed(&s, stray + i, 1) == 0);

@@ -254,6 +254,9 @@ static void sweep(const char *label, void (*route)(slot_t *, sock_t, jv *),
              label);
     ck(strstr(po_prompt, SYS_MARK) && strstr(po_prompt, USR_MARK) &&
        strstr(po_prompt, RES_MARK), what);
+    // A surviving turn can still lose one parameter or a tool declaration.
+    char *reference = tmpl == TMPL_MUSE15 ? strdup(po_prompt) : NULL;
+    if (tmpl == TMPL_MUSE15) ck(reference && strstr(reference, "hour"), "muse15 call arguments");
     long total = alloc_calls;
     snprintf(what, sizeof what, "%s: the sweep has allocations to fail", label);
     ck(total > 0, what);
@@ -262,7 +265,12 @@ static void sweep(const char *label, void (*route)(slot_t *, sock_t, jv *),
         po_arm = k;
         po_run(route, tmpl, body);
         check_one(label, k, total);
+        if (reference && po_prompt && strcmp(reference, po_prompt)) {
+            snprintf(what, sizeof what, "%s: allocation %ld changed the rendered prompt", label, k);
+            ck(0, what);
+        }
     }
+    free(reference);
     po_arm = -1;
     fprintf(stderr, "%s: %ld allocations swept\n", label, total);
 }
@@ -276,7 +284,7 @@ static const char CHAT_BODY[] =
         USR_MARK "\"}]},"
     "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\","
     "\"type\":\"function\",\"function\":{\"name\":\"get_time\","
-    "\"arguments\":\"{}\"}}]},"
+    "\"arguments\":\"{\\\"hour\\\":17}\"}}]},"
     "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\""
         RES_MARK "\"}],"
     "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_time\","
@@ -287,7 +295,7 @@ static const char RESP_BODY[] =
     "{\"type\":\"message\",\"role\":\"user\",\"content\":"
     "[{\"type\":\"input_text\",\"text\":\"" USR_MARK "\"}]},"
     "{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"get_time\","
-    "\"arguments\":\"{}\"},"
+    "\"arguments\":\"{\\\"hour\\\":17}\"},"
     "{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\""
         RES_MARK "\"}],"
     "\"tools\":[{\"type\":\"function\",\"name\":\"get_time\","
@@ -299,7 +307,7 @@ static const char MSG_BODY[] =
     "\"messages\":["
     "{\"role\":\"user\",\"content\":\"" USR_MARK "\"},"
     "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\","
-    "\"id\":\"toolu_1\",\"name\":\"get_time\",\"input\":{}}]},"
+    "\"id\":\"toolu_1\",\"name\":\"get_time\",\"input\":{\"hour\":17}}]},"
     "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\","
     "\"tool_use_id\":\"toolu_1\",\"content\":\"" RES_MARK "\"}]}],"
     "\"tools\":[{\"name\":\"get_time\",\"input_schema\":{\"type\":\"object\"}}]}";
@@ -313,6 +321,9 @@ int main(void) {
     sweep("responses/harmony", handle_responses, TMPL_HARMONY, RESP_BODY);
     sweep("messages/chatml",  handle_messages,  TMPL_CHATML,  MSG_BODY);
     sweep("messages/harmony", handle_messages,  TMPL_HARMONY, MSG_BODY);
+    sweep("chat/muse15",      handle_chat,      TMPL_MUSE15, CHAT_BODY);
+    sweep("responses/muse15", handle_responses, TMPL_MUSE15, RESP_BODY);
+    sweep("messages/muse15",  handle_messages,  TMPL_MUSE15, MSG_BODY);
     free(po_prompt);
     fprintf(stderr, po_fail ? "test-prompt-oom: FAILED\n"
                             : "test-prompt-oom: all checks passed\n");

@@ -481,6 +481,106 @@ static void test_responses_replayed_reasoning_item(void) {
     ta_tmpl = TMPL_HARMONY;
 }
 
+// Muse-Glimmer-1.5 on /v1/responses: a response's items, replayed as the next request's input, render exactly the
+// bytes the model wrote -- the first prompt, then its reply (reasoning, commentary, a call, more commentary, the next
+// call), then the results. A message item right before a call is the turn's `to=commentary` message, ending <|eom|>.
+// the value `say "hi" \ C:\new & <b> it's` as JSON inside the arguments string inside the request's JSON
+#define M15_VAL "say \\\\\\\"hi\\\\\\\" \\\\\\\\ C:\\\\\\\\new & <b> it's"
+static void test_responses_muse15_replays_the_turn_it_wrote(void) {
+    ta_tmpl = TMPL_MUSE15;
+    static const char tools[] =
+        "\"tools\":[{\"type\":\"function\",\"name\":\"save\",\"parameters\":{\"type\":\"object\",\"properties\":"
+        "{\"text\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"}},\"required\":[\"text\"]}}]";
+    char body[4096];
+    snprintf(body, sizeof body, "{\"model\":\"m\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":"
+             "\"Save it.\"}],%s}", tools);
+    ta_run(handle_responses, body);
+    ck(ta_prompt != NULL, "responses, muse15: the first request renders");
+    char *first = ta_prompt ? strdup(ta_prompt) : NULL;
+    // what a 1.5 model wrote after `<|start|>assistant`, and the items a response reported for it
+    static const char reply[] =
+        " to=self<|message|>plan it<|eom|><|start|>assistant to=commentary<|message|>First.<|eom|>"
+        "<|start|>assistant to=save<|message|><atem:function_calls>\n<atem:invoke name=\"save\">\n"
+        "<atem:parameter name=\"text\">say \"hi\" \\ C:\\new & <b> it's</atem:parameter>\n"
+        "<atem:parameter name=\"n\">1</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>"
+        "<|start|>assistant to=commentary<|message|>Second.<|eom|><|start|>assistant to=save<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"save\">\n<atem:parameter name=\"text\">second</atem:parameter>\n"
+        "<atem:parameter name=\"n\">2</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+    snprintf(body, sizeof body,
+             "{\"model\":\"m\",\"input\":["
+             "{\"type\":\"message\",\"role\":\"user\",\"content\":\"Save it.\"},"
+             "{\"type\":\"reasoning\",\"id\":\"rs_0\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"plan it\"}]},"
+             "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"First.\"}]},"
+             "{\"type\":\"function_call\",\"call_id\":\"call_0\",\"name\":\"save\",\"arguments\":"
+             "\"{\\\"text\\\":\\\"" M15_VAL "\\\",\\\"n\\\":1}\"},"
+             "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Second.\"}]},"
+             "{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"save\",\"arguments\":"
+             "\"{\\\"text\\\":\\\"second\\\",\\\"n\\\":2}\"},"
+             "{\"type\":\"function_call_output\",\"call_id\":\"call_0\",\"output\":\"ok\"},"
+             "{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":\"ok\"}],%s}", tools);
+    ta_run(handle_responses, body);
+    if (!ta_prompt) fprintf(stderr, "  status %d: %s\n", ta_status, ta_error);
+    ck(ta_prompt != NULL, "responses, muse15 replay: renders");
+    size_t fl = first ? strlen(first) : 0;
+    bool prefix = first && ta_prompt && !strncmp(ta_prompt, first, fl);
+    ck(prefix, "responses, muse15 replay: begins with the first request's prompt");
+    bool exact = prefix && !strncmp(ta_prompt + fl, reply, strlen(reply));
+    if (!exact && ta_prompt && first)
+        fprintf(stderr, "  replayed: %.400s\n  model:    %.400s\n", ta_prompt + (prefix ? fl : 0), reply);
+    ck(exact, "responses, muse15 replay: then exactly the bytes the model wrote");
+    ck(exact && !strncmp(ta_prompt + fl + strlen(reply),
+                         "<|start|>tool save<|message|><tool_output name=\"save\">\nok\n</tool_output><|eot|>", 79),
+       "responses, muse15 replay: then the results");
+    free(first);
+    ta_tmpl = TMPL_HARMONY;
+}
+
+// The same turn replayed on /v1/messages: one assistant message whose blocks keep the order the response reported
+// (thinking, text, tool_use, text, tool_use), then the results in a user turn.
+static void test_messages_muse15_replays_the_turn_it_wrote(void) {
+    ta_tmpl = TMPL_MUSE15;
+    static const char tools[] =
+        "\"tools\":[{\"name\":\"save\",\"input_schema\":{\"type\":\"object\",\"properties\":"
+        "{\"text\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"}},\"required\":[\"text\"]}}]";
+    char body[4096];
+    snprintf(body, sizeof body, "{\"model\":\"m\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":"
+             "\"Save it.\"}],%s}", tools);
+    ta_run(handle_messages, body);
+    char *first = ta_prompt ? strdup(ta_prompt) : NULL;
+    ck(first != NULL, "messages, muse15: the first request renders");
+    static const char reply[] =
+        " to=self<|message|>plan it<|eom|><|start|>assistant to=commentary<|message|>First.<|eom|>"
+        "<|start|>assistant to=save<|message|><atem:function_calls>\n<atem:invoke name=\"save\">\n"
+        "<atem:parameter name=\"text\">one</atem:parameter>\n<atem:parameter name=\"n\">1</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls><|eom|>"
+        "<|start|>assistant to=commentary<|message|>Second.<|eom|><|start|>assistant to=save<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"save\">\n<atem:parameter name=\"text\">two</atem:parameter>\n"
+        "<atem:parameter name=\"n\">2</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+    snprintf(body, sizeof body,
+             "{\"model\":\"m\",\"max_tokens\":8,\"messages\":["
+             "{\"role\":\"user\",\"content\":\"Save it.\"},"
+             "{\"role\":\"assistant\",\"content\":["
+             "{\"type\":\"thinking\",\"thinking\":\"plan it\",\"signature\":\"\"},"
+             "{\"type\":\"text\",\"text\":\"First.\"},"
+             "{\"type\":\"tool_use\",\"id\":\"toolu_0\",\"name\":\"save\",\"input\":{\"text\":\"one\",\"n\":1}},"
+             "{\"type\":\"text\",\"text\":\"Second.\"},"
+             "{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"save\",\"input\":{\"text\":\"two\",\"n\":2}}]},"
+             "{\"role\":\"user\",\"content\":["
+             "{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_0\",\"content\":\"ok\"},"
+             "{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"ok\"}]}],%s}", tools);
+    ta_run(handle_messages, body);
+    if (!ta_prompt) fprintf(stderr, "  status %d: %s\n", ta_status, ta_error);
+    size_t fl = first ? strlen(first) : 0;
+    bool prefix = first && ta_prompt && !strncmp(ta_prompt, first, fl);
+    ck(prefix, "messages, muse15 replay: begins with the first request's prompt");
+    bool exact = prefix && !strncmp(ta_prompt + fl, reply, strlen(reply));
+    if (!exact && ta_prompt && first)
+        fprintf(stderr, "  replayed: %.500s\n  model:    %.500s\n", ta_prompt + (prefix ? fl : 0), reply);
+    ck(exact, "messages, muse15 replay: then exactly the bytes the model wrote");
+    free(first);
+    ta_tmpl = TMPL_HARMONY;
+}
+
 static void test_responses_refuses_malformed_message_item(void) {
     ta_tmpl = TMPL_CHATML;
     ta_run(handle_responses,
@@ -1681,6 +1781,8 @@ int main(void) {
     test_chat_text_spelled_positional();
     test_chat_text_spelled_exhausted_refuses();
     test_responses_replayed_reasoning_item();
+    test_responses_muse15_replays_the_turn_it_wrote();
+    test_messages_muse15_replays_the_turn_it_wrote();
     test_responses_refuses_malformed_message_item();
     test_responses_refuses_non_string_function_arguments();
     test_messages_orphan_result_two_tools();

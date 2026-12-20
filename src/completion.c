@@ -75,6 +75,7 @@ typedef struct {
     // one that followed the deltas
     sbuf  out_items;
     sbuf  out_text;     // the `output_text` aggregate (assistant text only)
+    tool_turn_order m15_order;   // Muse-Glimmer-1.5 buffered: the turn's text and calls in order
     // status to close the *last* item with. An item that ends because another
     // one starts did finish; one that ends because generation was cut short
     // did not, and must say so — a client rendering output[] without reading
@@ -461,6 +462,7 @@ static void completion_cleanup(engine *e, snode *schema, gen_ctx *g) {
         free(g->call_name);
         free(g->out_items.s);
         free(g->out_text.s);
+        tool_turn_order_free(&g->m15_order);
         prompt_scores_free(&g->ps);
         free(g->ptoks);
         g->ptoks = NULL;
@@ -582,6 +584,19 @@ static int send_text_delta_raw(gen_ctx *g, int reasoning, const char *bytes, int
 
 static int sink_content(void *ud, const char *b, int n) {
     return send_text_delta(ud, 0, b, n);
+}
+
+// Muse-Glimmer-1.5's next message (tool_stream_sink.boundary): chat's one content string sets it apart by a blank
+// line; on Responses and Messages it joins the text item still open (commentary, then the answer) or, after a
+// call closed that item, opens its own with the next byte.
+static int sink_boundary(void *ud) {
+    gen_ctx *g = ud;
+    if (g->api == API_RESPONSES || g->api == API_MESSAGES) {
+        bool text_open = g->item_open && g->item_kind &&
+                         (!strcmp(g->item_kind, "message") || !strcmp(g->item_kind, "text"));
+        return text_open ? send_text_delta(g, 0, "\n\n", 2) : 0;
+    }
+    return send_text_delta(g, 0, "\n\n", 2);
 }
 
 static int sink_reasoning(void *ud, const char *b, int n) {
@@ -983,6 +998,10 @@ typedef struct {
     // R4.12.19: a JSON array, or NULL when no emitted call repeats one
     const char *repeated_calls;
     const char *turn_header;
+    // Muse-Glimmer-1.5: the text a turn wrote beside its calls (its commentary) stays, each run of it an item in
+    // the turn's order (`order`), as the streamed turn reports it; every other family's
+    // buffered calls replace the message
+    const tool_turn_order *order;
 } resp_doc;
 
 // What one request was served with, reported in runner_telemetry so a client
@@ -1878,10 +1897,20 @@ static void responses_body(sbuf *r, gen_ctx *g, const resp_doc *d) {
             sb_lit(r, "\"}]}");
             idx++;
         }
+        const tool_turn_order *order = n_calls && d->order && d->order->n ? d->order : NULL;
         if (n_calls) {
-            // calls replace the assistant message rather than accompanying it,
-            // matching finish_reason "tool_calls"
-            for (int i = 0; i < n_calls; i++) {
+            for (int k = 0; k < (order ? order->n : n_calls); k++) {
+                const tool_turn_seg *seg = order ? &order->v[k] : NULL;
+                if (seg && !seg->call) {
+                    if (idx) sb_lit(r, ",");
+                    sb_fmt(r, "{\"id\":\"msg_%d\",\"type\":\"message\",\"status\":\"completed\",\"role\":"
+                              "\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"", idx);
+                    sb_esc(r, d->text + seg->off, seg->len);
+                    sb_lit(r, "\",\"annotations\":[]}]}");
+                    idx++;
+                    continue;
+                }
+                int i = seg ? seg->index : k;
                 const char *name = call_field(d->calls, i, "name", "");
                 const char *args = call_field(d->calls, i, "arguments", "{}");
                 if (idx) sb_lit(r, ",");
@@ -1909,7 +1938,11 @@ static void responses_body(sbuf *r, gen_ctx *g, const resp_doc *d) {
     // text only, empty when the turn produced a call instead
     if (d->output_json) sb_esc(r, d->output_text ? d->output_text : "",
                                d->output_text_n);
-    else if (d->with_output && !n_calls)
+    else if (d->with_output && n_calls && d->order && d->order->n) {
+        // the streamed aggregate: every message item's text, in order, as written
+        for (int k = 0; k < d->order->n; k++)
+            if (!d->order->v[k].call) sb_esc(r, d->text + d->order->v[k].off, d->order->v[k].len);
+    } else if (d->with_output && !n_calls)
         sb_esc(r, d->text ? d->text : "", d->text_n);
     sb_lit(r, "\"");
     // request echo: a Responses client reads these back off the object rather
@@ -2137,8 +2170,20 @@ static void anth_body(sbuf *r, gen_ctx *g, const resp_doc *d) {
             sb_lit(r, "\",\"signature\":\"\"}");
             idx++;
         }
+        // Muse-Glimmer-1.5's commentary beside its calls: text blocks and tool_use blocks in the turn's order, as
+        // the streamed turn sends them
+        const tool_turn_order *order = n_calls && d->order && d->order->n ? d->order : NULL;
         if (n_calls) {
-            for (int i = 0; i < n_calls; i++) {
+            for (int k = 0; k < (order ? order->n : n_calls); k++) {
+                const tool_turn_seg *seg = order ? &order->v[k] : NULL;
+                if (seg && !seg->call) {
+                    if (idx++) sb_lit(r, ",");
+                    sb_lit(r, "{\"type\":\"text\",\"text\":\"");
+                    sb_esc(r, d->text + seg->off, seg->len);
+                    sb_lit(r, "\"}");
+                    continue;
+                }
+                int i = seg ? seg->index : k;
                 const char *name = call_field(d->calls, i, "name", "");
                 const char *args = call_field(d->calls, i, "arguments", "{}");
                 if (idx++) sb_lit(r, ",");
@@ -2152,7 +2197,8 @@ static void anth_body(sbuf *r, gen_ctx *g, const resp_doc *d) {
                 sb_lit(r, "\",\"input\":");
                 jv *parsed = json_parse(args, strlen(args));
                 if (parsed && parsed->type == J_OBJ) jv_dump(parsed, r);
-                else                                 sb_lit(r, "{}");
+                else if (order) r->failed = true;  // never turn a validated invocation into an empty one
+                else sb_lit(r, "{}");
                 jv_free(parsed);
                 sb_lit(r, "}");
             }
@@ -2298,8 +2344,12 @@ static int envelope_map_buffered(const tool_envelope *env, gen_ctx *g, sbuf *tc,
         g->out = mapped;
         return n_calls;
     }
-    int rc = tool_envelope_map_turn(
-        env, doc, doc_n, truncated, &mapped_reason, &mapped, tc);
+    // Muse-Glimmer-1.5: the same pass keeps the turn's order (text and committed calls), which the buffered
+    // Responses and Messages framers report; a recording that fails fails the mapping, before anything is sent
+    int rc = env->commentary
+           ? tool_envelope_map_turn_ordered(env, doc, doc_n, truncated,
+                                            &mapped_reason, &mapped, tc, &g->m15_order)
+           : tool_envelope_map_turn(env, doc, doc_n, truncated, &mapped_reason, &mapped, tc);
     free(turn.s);
     if (rc >= 0 && mapped_reason.n) {
         free(g->reason.s);
@@ -4949,6 +4999,12 @@ static void respond_buffered_messages(const turn_result *t, sbuf *tc, int n_tc) 
     // extracted once, and each surface only renders them in its own
     // vocabulary.
     jv *call = tool_calls_array(tc, n_tc);
+    if (g->m15_order.n && n_tc > 0 && (!call || call->n != n_tc)) {
+        jv_free(call);
+        free(tc->s);
+        send_error(fd, 500, "failed to materialize ordered tool calls");
+        return;
+    }
     resp_doc d = { .par_default = tool_parallel_default(s->tmpl, jv_get(req, "tool_choice")), .with_output = true,
                    .stop_reason = anth_stop_reason(finish,
                                                    g->stop_hit != NULL),
@@ -4966,7 +5022,8 @@ static void respond_buffered_messages(const turn_result *t, sbuf *tc, int n_tc) 
                    SPEC_DOC_FIELDS(e), .diag = &prep->diag,
                    .req = req,
                    .repeated_calls = g->repeat_json,
-                   .turn_header = inkling_ended_turn_header(s, e, t->chat) };
+                   .turn_header = inkling_ended_turn_header(s, e, t->chat),
+                   .order = s->tmpl == TMPL_MUSE15 ? &g->m15_order : NULL };
     sbuf r = {0};
     anth_body(&r, g, &d);
     send_built(fd, &r);
@@ -4996,6 +5053,12 @@ static void respond_buffered_responses(const turn_result *t, sbuf *tc, int n_tc)
     // the Responses items are derived from it rather than re-extracted
     // from the envelope: one mapping, two renderings.
     jv *call = tool_calls_array(tc, n_tc);
+    if (g->m15_order.n && n_tc > 0 && (!call || call->n != n_tc)) {
+        jv_free(call);
+        free(tc->s);
+        send_error(fd, 500, "failed to materialize ordered tool calls");
+        return;
+    }
     // every reason the turn was cut short, as the streamed branch
     // counts them: a loop-guard stop came back "completed" here and
     // "incomplete" streamed, on identical text (external review,
@@ -5020,7 +5083,8 @@ static void respond_buffered_responses(const turn_result *t, sbuf *tc, int n_tc)
                    SPEC_DOC_FIELDS(e), .diag = &prep->diag,
                    .req = req,
                    .repeated_calls = g->repeat_json,
-                   .turn_header = inkling_ended_turn_header(s, e, t->chat) };
+                   .turn_header = inkling_ended_turn_header(s, e, t->chat),
+                   .order = s->tmpl == TMPL_MUSE15 ? &g->m15_order : NULL };
     sbuf r = {0};
     responses_body(&r, g, &d);
     if (!r.failed) responses_store_keep(req, g->id, r.s, r.n);
@@ -5435,7 +5499,7 @@ static bool turn_open(turn_result *t) {
     think_trim_newlines(&g->ts, m->think_trim_nl);
     if (q->stream && stream_env) {
         tool_stream_sink sink = { g, sink_reasoning, sink_content, sink_call_begin,
-                                  sink_call_args, sink_call_end };
+                                  sink_call_args, sink_call_end, sink_boundary };
         tool_stream_init(&g->tsx, stream_env, &sink);
         g->tsx_on = true;
         if (t->demux_opener)

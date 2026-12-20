@@ -280,6 +280,76 @@ static int grammar15_sweep(bool parallel) {
     return wrong;
 }
 
+// Muse-Glimmer-1.5's ordered buffered mapping (commentary, a call, commentary, a call): every allocation failed in
+// turn gives either the whole mapping with an order whose calls are the mapped calls, or a failed mapping with an
+// empty order -- never a partial order beside a mapping that claims success.
+static int ordered_map_sweep(void) {
+    static const char tools_src[] =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"save\",\"parameters\":{\"type\":\"object\","
+        "\"properties\":{\"text\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"}}}}}]";
+    static const char doc[] =
+        " to=commentary<|message|>First.<|eom|><|start|>assistant to=save<|message|><atem:function_calls>\n"
+        "<atem:invoke name=\"save\">\n<atem:parameter name=\"text\">a & <b></atem:parameter>\n"
+        "<atem:parameter name=\"n\">1</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>"
+        "<|start|>assistant to=commentary<|message|>Second.<|eom|><|start|>assistant to=save<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"save\">\n<atem:parameter name=\"text\">b</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls>";
+    fail_at = -1;
+    jv *tools = json_parse(tools_src, strlen(tools_src));
+    assert(tools);
+    tool_envelope env = {.proto = TP_ATEM, .tools = tools, .commentary = true};
+    long baseline = alloc_live;
+    sbuf r = {0}, c = {0}, t = {0};
+    tool_turn_order o = {0};
+    alloc_calls = 0;
+    int whole = tool_envelope_map_turn_ordered(&env, doc, strlen(doc), false, &r, &c, &t, &o);
+    long total = alloc_calls;
+    // the reference: two calls, and the order text, call 0, text, call 1 with the texts as written
+    assert(whole == 2 && o.n == 4 && !o.v[0].call && o.v[1].call && o.v[1].index == 0 && !o.v[2].call &&
+           o.v[3].call && o.v[3].index == 1);
+    assert(o.v[0].len == 6 && !memcmp(c.s + o.v[0].off, "First.", 6));
+    assert(o.v[2].len == 7 && !memcmp(c.s + o.v[2].off, "Second.", 7));
+    assert(c.n == strlen("First.\n\nSecond.") && !memcmp(c.s, "First.\n\nSecond.", c.n));
+    t_free(r.s); t_free(c.s); t_free(t.s);
+    tool_turn_order_free(&o);
+    assert(alloc_live == baseline);
+    // Without a schema closer the last invoke is still open. Only the earlier call is committed.
+    size_t cut = (size_t)(strstr(doc, ">b</atem:parameter>") + 2 - doc);
+    sbuf rr = {0}, cc = {0}, tt = {0};
+    int partial = tool_envelope_map_turn_ordered(&env, doc, cut, true, &rr, &cc, &tt, &o);
+    assert(partial == 1 && o.n == 3 && !o.v[0].call && o.v[1].call && o.v[1].index == 0 && !o.v[2].call);
+    t_free(rr.s); t_free(cc.s); t_free(tt.s);
+    tool_turn_order_free(&o);
+    assert(alloc_live == baseline);
+    int wrong = 0;
+    for (long k = 0; k < total; k++) {
+        sbuf r2 = {0}, c2 = {0}, t2 = {0};
+        tool_turn_order o2 = {0};
+        alloc_calls = 0;
+        fail_at = k;
+        int got = tool_envelope_map_turn_ordered(&env, doc, strlen(doc), false, &r2, &c2, &t2, &o2);
+        fail_at = -1;
+        bool ok = got < 0 ? o2.n == 0 : (got == 2 && o2.n == 4 && o2.v[1].index == 0 && o2.v[3].index == 1 &&
+                                         !o2.failed && c2.n == strlen("First.\n\nSecond."));
+        if (!ok) {
+            if (wrong < 4) fprintf(stderr, "atem15 ordered map: allocation %ld of %ld failed: rc %d, %d entries\n",
+                                   k, total, got, o2.n);
+            wrong++;
+        }
+        t_free(r2.s); t_free(c2.s); t_free(t2.s);
+        tool_turn_order_free(&o2);
+        if (alloc_live != baseline) {
+            if (wrong < 4) fprintf(stderr, "atem15 ordered map: allocation %ld failed: %ld blocks leaked\n",
+                                   k, alloc_live - baseline);
+            wrong++;
+            alloc_live = baseline;
+        }
+    }
+    printf("atem oom: Muse-Glimmer-1.5 ordered mapping: %ld allocations failed in turn, %d wrong\n", total, wrong);
+    jv_free(tools);
+    return wrong;
+}
+
 int main(void) {
     test_stdout_by_line();
     int bad = 0;
@@ -310,6 +380,7 @@ int main(void) {
     bad += sweep("{\"type\":\"number\",\"const\":5}", "", "{\\\"x\\\":5}");
     bad += grammar15_sweep(false);
     bad += grammar15_sweep(true);
+    bad += ordered_map_sweep();
     if (bad) {
         fprintf(stderr, "atem oom: %d wrong outputs or leaks\n", bad);
         return 1;

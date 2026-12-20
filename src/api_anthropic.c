@@ -246,6 +246,22 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
                 turn_add_native(t, "assistant", args.s, name, NULL);
                 continue;
             }
+            if (tmpl == TMPL_MUSE15) {
+                // Muse-Glimmer-1.5's turn in its blocks' order, as Harmony's: the text ahead of a call is that
+                // call's `to=commentary` message, and each call its own `to=NAME` message, so a replayed turn is
+                // the messages the model wrote (commentary, a call, more commentary, the next call)
+                if (body.failed) { free(body.s); free(calls_json.s); t->failed = true; return true; }
+                if (body.n) {
+                    turn_add_native(t, role, body.s, "commentary", NULL);
+                    body = (sbuf){0};
+                }
+                sbuf rendered = {0};
+                if (!muse15_render_call(&rendered, name, input)) {
+                    free(rendered.s); free(calls_json.s); t->failed = true; return true;
+                }
+                turn_add_native(t, "assistant", rendered.s, name, NULL);
+                continue;
+            }
             // `input` (a parsed object) is dumped back to a JSON string so it
             // reaches the serializer in the one shape tool_history_render_for
             // reads -- identical to the Responses `arguments` string.

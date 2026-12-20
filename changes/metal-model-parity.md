@@ -108,3 +108,5 @@
   Chat Completions keeps commentary separate from reasoning and preserves
   tool arguments after a progress update. Chat Completions, Responses and
   Messages accept all four reasoning effort levels.
+  Responses and Messages preserve the order of updates and calls during
+  streaming, buffered generation and history replay.

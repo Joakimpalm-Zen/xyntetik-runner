@@ -1483,17 +1483,10 @@ static const jv *m15_call_args(const jv *fn, jv **owned) {
     return a && a->type == J_OBJ ? a : NULL;
 }
 
-// render_atem: booleans true/false, null, a list or mapping as escaped tojson, anything else escaped as its text.
-// Arguments that are not an object refuse the render, as the template raises; `lenient` (a typed surface's
-// flattened history, which has no refusal to give) writes the call with no parameters instead, as TMPL_MUSE does.
-static bool m15_atem(sbuf *b, const jv *tc, bool lenient) {
-    static const jv no_args = { .type = J_OBJ };
-    const jv *fn = tc && tc->type == J_OBJ ? jv_get((jv *)tc, "function") : NULL;
-    const char *name = fn ? jv_str(jv_get((jv *)fn, "name"), NULL) : NULL;
-    jv *owned = NULL;
-    const jv *args = fn ? m15_call_args(fn, &owned) : NULL;
-    if (!args && lenient) args = &no_args;
-    if (!name || !args) { jv_free(owned); return false; }
+// The typed APIs already validated the argument object. A failure to parse
+// it during replay must never replace a call's arguments with an empty map.
+bool muse15_render_call(sbuf *b, const char *name, const jv *args) {
+    if (!name || !args || args->type != J_OBJ) return false;
     pl_lit(b, "<atem:function_calls>\n<atem:invoke name=\"");
     m15_esc(b, name, 2);
     pl_lit(b, "\">\n");
@@ -1510,8 +1503,17 @@ static bool m15_atem(sbuf *b, const jv *tc, bool lenient) {
         pl_lit(b, "</atem:parameter>\n");
     }
     pl_lit(b, "</atem:invoke>\n</atem:function_calls>");
+    return !b->failed;
+}
+
+static bool m15_atem(sbuf *b, const jv *tc) {
+    const jv *fn = tc && tc->type == J_OBJ ? jv_get((jv *)tc, "function") : NULL;
+    const char *name = fn ? jv_str(jv_get((jv *)fn, "name"), NULL) : NULL;
+    jv *owned = NULL;
+    const jv *args = fn ? m15_call_args(fn, &owned) : NULL;
+    bool ok = muse15_render_call(b, name, args);
     jv_free(owned);
-    return true;
+    return ok;
 }
 
 // `x is defined and x`: the member's own flag
@@ -4366,7 +4368,7 @@ static size_t render_muse15(const chat_msg *msgs, int n_msgs, bool add_assistant
                     pl_lit(&b, "<|start|>assistant to=");
                     m15_esc(&b, name, 1);
                     pl_lit(&b, "<|message|>");
-                    if (!m15_atem(&b, calls->items[c], false)) { bad = true; break; }
+                    if (!m15_atem(&b, calls->items[c])) { bad = true; break; }
                     pl_lit(&b, c + 1 == calls->n ? end_token : "<|eom|>");
                 }
             } else if (body.n || !has_r) {
@@ -7303,7 +7305,7 @@ void tool_history_render_for(int tmpl, const jv *calls,
                 m15_esc(out, name, 1);
                 pl_lit(out, "<|message|>");
             }
-            m15_atem(out, calls->items[i], true);
+            if (!m15_atem(out, calls->items[i])) out->failed = true;
             continue;
         }
         if (!tmpl_ornith_like(tmpl) && !tmpl_granite42_like(tmpl) &&
@@ -10176,9 +10178,14 @@ static int ts_muse_header(tool_stream *s, const char *bytes, int n) {
 
 // Muse-Glimmer-1.5: text for the content channel from a turn of several messages (commentary, then the answer or
 // a call): each message's text after the first is set apart by a blank line, in stream and buffered alike.
+static int ts_m15_boundary(tool_stream *s) {
+    return s->sink.boundary ? s->sink.boundary(s->sink.ud)
+         : s->sink.content ? s->sink.content(s->sink.ud, "\n\n", 2) : 0;
+}
+
 static int ts_m15_content(tool_stream *s, const char *text, size_t n) {
     if (!n || !s->sink.content) return 0;
-    int rc = s->m15_text ? s->sink.content(s->sink.ud, "\n\n", 2) : 0;
+    int rc = s->m15_text ? ts_m15_boundary(s) : 0;
     s->m15_text = true;
     return rc ? rc : s->sink.content(s->sink.ud, text, (int)n);
 }
@@ -10198,7 +10205,7 @@ static int ts_m15_forward(tool_stream *s, const char *text, size_t n) {
     if (s->m15_self)
         return s->sink.reasoning ? s->sink.reasoning(s->sink.ud, text, (int)n) : 0;
     int rc = 0;
-    if (s->m15_new && s->m15_text && s->sink.content) rc = s->sink.content(s->sink.ud, "\n\n", 2);
+    if (s->m15_new && s->m15_text) rc = ts_m15_boundary(s);
     s->m15_new = false;
     s->m15_text = true;
     return rc ? rc : s->sink.content ? s->sink.content(s->sink.ud, text, (int)n) : 0;
@@ -11576,9 +11583,49 @@ typedef struct {
     sbuf *content, *tc; int n; sbuf args; sbuf *reasoning;
     bool open;        // a call was begun and not ended
     size_t open_at;   // tc's length before that call, to take it back out
+    tool_turn_order *order;   // Muse-Glimmer-1.5: the turn's order, or NULL
+    bool text_open;           // the order's last entry is text a message boundary joins
 } map_sink;
+
+void tool_turn_order_free(tool_turn_order *o) {
+    if (!o) return;
+    free(o->v);
+    *o = (tool_turn_order){0};
+}
+
+static tool_turn_seg *order_push(tool_turn_order *o) {
+    if (o->failed) return NULL;
+    if (o->n == o->cap) {
+        int cap = o->cap ? o->cap * 2 : 8;
+        tool_turn_seg *v = cap > o->cap ? realloc(o->v, sizeof *v * (size_t)cap) : NULL;
+        if (!v) { o->failed = true; return NULL; }
+        o->v = v;
+        o->cap = cap;
+    }
+    return &o->v[o->n++];
+}
+
 static int map_content(void *ud, const char *b, int n) {
-    map_sink *m = ud; sb_put(m->content, b, (size_t)n); return 0;
+    map_sink *m = ud;
+    if (m->order && n > 0) {
+        if (m->text_open && m->order->n) {
+            m->order->v[m->order->n - 1].len += (size_t)n;
+        } else {
+            tool_turn_seg *g = order_push(m->order);
+            if (g) *g = (tool_turn_seg){ .call = false, .off = m->content->n, .len = (size_t)n };
+        }
+        m->text_open = true;
+    }
+    sb_put(m->content, b, (size_t)n);
+    return 0;
+}
+// a message boundary (Muse-Glimmer-1.5): the content string's blank line; in the order it belongs to the text item
+// it joins, and after a call to none (the next text is an item of its own)
+static int map_boundary(void *ud) {
+    map_sink *m = ud;
+    if (m->order && m->text_open && m->order->n) m->order->v[m->order->n - 1].len += 2;
+    sb_put(m->content, "\n\n", 2);
+    return 0;
 }
 static int map_reasoning(void *ud, const char *b, int n) {
     map_sink *m = ud;
@@ -11607,6 +11654,12 @@ static int map_call_end(void *ud) {
     if (m->args.failed) m->tc->failed = true;
     sb_esc(m->tc, m->args.s ? m->args.s : "", (int)m->args.n);
     sb_lit(m->tc, "\"}}");
+    if (m->order) {
+        // entered when it commits: a call a cut turn leaves open never reaches here
+        tool_turn_seg *g = order_push(m->order);
+        if (g) *g = (tool_turn_seg){ .call = true, .index = m->n };
+        m->text_open = false;
+    }
     m->n++;
     m->open = false;
     return 0;
@@ -11620,9 +11673,9 @@ int tool_stream_map(const tool_envelope *e, const char *doc, size_t n,
 int tool_stream_map_channels_ex(const tool_envelope *e, const char *doc, size_t n,
                                 bool truncated, sbuf *reasoning, sbuf *content,
                                 sbuf *tc, int *n_calls, bool *implicit_close) {
-    map_sink m = { content, tc, 0, {0}, reasoning, false, 0 };
+    map_sink m = { content, tc, 0, {0}, reasoning, false, 0, NULL, false };
     tool_stream_sink sink = { &m, reasoning ? map_reasoning : NULL, map_content,
-                              map_call_begin, map_call_args, map_call_end };
+                              map_call_begin, map_call_args, map_call_end, NULL };
     tool_stream s;
     tool_stream_init(&s, e, &sink);
     int rc = n ? tool_stream_feed(&s, doc, (int)n) : 0;
@@ -11651,13 +11704,35 @@ int tool_stream_map_ex(const tool_envelope *e, const char *doc, size_t n,
 // finish as the streamed path passes it: a call a budget or deadline cut is
 // dropped and the rest of the turn kept, in both paths. (The grammar's closer
 // completes a cut call, so this is the turn whose closer could not.)
+static int envelope_map_by_stream_o(const tool_envelope *e, const char *doc, size_t n, bool truncated,
+                                    sbuf *reasoning, sbuf *content, sbuf *tc,
+                                    tool_turn_order *order);
 static int envelope_map_by_stream(const tool_envelope *e, const char *doc, size_t n,
                                   bool truncated, sbuf *reasoning, sbuf *content,
                                   sbuf *tc) {
+    return envelope_map_by_stream_o(e, doc, n, truncated, reasoning, content, tc, NULL);
+}
+
+int tool_envelope_map_turn_ordered(const tool_envelope *e, const char *doc, size_t n, bool truncated,
+                                   sbuf *reasoning, sbuf *content, sbuf *tc,
+                                   tool_turn_order *order) {
+    if (!e || !doc || !content || !tc || !order) return -1;
+    order->n = 0;
+    order->failed = false;
+    if (e->proto == TP_HARMONY || e->proto == TP_GENERIC || e->proto == TP_MUSE_USER) return -1;
+    return envelope_map_by_stream_o(e, doc, n, truncated, reasoning, content, tc, order);
+}
+
+// `order` (Muse-Glimmer-1.5), when given, is kept from this same pass: its text slices index the mapped content
+// as appended to `content`, its calls the committed calls; a recording that failed, or whose calls are not the
+// committed ones, fails the mapping before anything is appended.
+static int envelope_map_by_stream_o(const tool_envelope *e, const char *doc, size_t n, bool truncated,
+                                    sbuf *reasoning, sbuf *content, sbuf *tc,
+                                    tool_turn_order *order) {
     sbuf r = {0}, c = {0}, t = {0};
-    map_sink m = { &c, &t, 0, {0}, &r, false, 0 };
+    map_sink m = { &c, &t, 0, {0}, &r, false, 0, order, false };
     tool_stream_sink sink = { &m, map_reasoning, map_content, map_call_begin,
-                              map_call_args, map_call_end };
+                              map_call_args, map_call_end, order ? map_boundary : NULL };
     tool_stream s;
     tool_stream_init(&s, e, &sink);
     int rc = n ? tool_stream_feed(&s, doc, (int)n) : 0;
@@ -11668,12 +11743,26 @@ static int envelope_map_by_stream(const tool_envelope *e, const char *doc, size_
     if (m.open && truncated) { t.n = m.open_at; m.open = false; }
     int got = m.n;
     if (rc || fin || m.open || r.failed || c.failed || t.failed) got = -1;
-    else {
+    if (order && got >= 0) {
+        // the order's calls are exactly the committed calls, each once and in order, and its text lies in the
+        // mapped content
+        int calls = 0;
+        for (int i = 0; i < order->n && !order->failed; i++) {
+            const tool_turn_seg *g = &order->v[i];
+            if (g->call ? g->index != calls++ : g->off + g->len > c.n) order->failed = true;
+        }
+        if (order->failed || calls != m.n) got = -1;
+        else for (int i = 0; i < order->n; i++)
+            if (!order->v[i].call) order->v[i].off += content->n;   // appended after what content holds
+    }
+    // the outputs are appended to only on success, ordered or not
+    if (got >= 0) {
         if (reasoning && r.n) sb_put(reasoning, r.s, r.n);
         if (c.n) sb_put(content, c.s, c.n);
         if (t.n) sb_put(tc, t.s, t.n);
         if ((reasoning && reasoning->failed) || content->failed || tc->failed) got = -1;
     }
+    if (order && got < 0) order->n = 0;   // a mapping that failed, at any step, keeps no order
     free(r.s); free(c.s); free(t.s);
     return got;
 }

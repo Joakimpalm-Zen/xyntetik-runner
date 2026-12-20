@@ -778,6 +778,8 @@ int req_reasoning_strength(struct jv *req);
 // Muse-Glimmer-1.5's chat surface: false, with the reason in why, for a message its renderer cannot write (a media
 // part, a non-string reasoning or recipient, call arguments that are not a JSON object).
 bool muse15_messages_check(const struct jv *msgs, char *why, size_t cap);
+// Emit one atem call from a validated name and a borrowed arguments object.
+bool muse15_render_call(struct sbuf *out, const char *name, const struct jv *args);
 // Spark's `reasoning_effort`: high (the default, xhigh read as high) or low;
 // -1 for anything its template refuses (medium included)
 int req_spark_effort(struct jv *req);
@@ -1052,6 +1054,18 @@ int  tool_envelope_map_channels(const tool_envelope *e, const char *doc,
 // turn_cut): a native call left open by a cut is a truncated call, dropped
 // without a fault, exactly as the stream's finish reads it; left open by the
 // model it refuses the turn. tool_envelope_map_channels is this with false.
+// Muse-Glimmer-1.5's buffered tool turn in the order the model wrote it, from the one demultiplexer pass that maps
+// it: each entry a slice of the mapped content (one message's text, without the blank line a chat content string
+// sets between a call and the text after it) or a committed call's index in the mapped tool_calls. Only a call the
+// demultiplexer ended is entered, so a call a cut turn left open never is.
+typedef struct { bool call; int index; size_t off, len; } tool_turn_seg;
+typedef struct { tool_turn_seg *v; int n, cap; bool failed; } tool_turn_order;
+void tool_turn_order_free(tool_turn_order *o);
+// tool_envelope_map_turn for a strict native envelope, keeping `order` as well: -1 (and `order` empty) when the
+// turn does not map, when recording the order failed, or when the order's calls are not the mapped calls.
+int  tool_envelope_map_turn_ordered(const tool_envelope *e, const char *doc, size_t n, bool truncated,
+                                    struct sbuf *reasoning, struct sbuf *content,
+                                    struct sbuf *tc, tool_turn_order *order);
 int  tool_envelope_map_turn(const tool_envelope *e, const char *doc, size_t n,
                             bool truncated, struct sbuf *reasoning,
                             struct sbuf *content, struct sbuf *tc);
@@ -1082,6 +1096,10 @@ typedef struct {
     int (*call_args)(void *ud, const char *bytes, int n);
     int (*call_end)(void *ud); // a native turn or a parallel JSON document
                                // may carry another call after this one
+    // Muse-Glimmer-1.5: one message of the turn ended and the next one's text follows. A surface with one content
+    // string sets the two apart with a blank line; one with items joins it to a text item still open and starts a
+    // fresh one after a call. NULL: the content channel gets the blank line.
+    int (*boundary)(void *ud);
 } tool_stream_sink;
 
 typedef struct {

@@ -202,25 +202,135 @@ def test_the_plain_turn_reads_its_messages(muse15, reply, content, reasoning):
                                                  "finish": "stop"}
 
 
-def test_responses_reports_commentary_and_the_call(muse15):
-    body = {"model": muse15.model_id, "input": "Save it.", "max_output_tokens": 1200,
-            "tools": [{"type": "function", **TOOLS[0]["function"]}], "runner_test_reply": COMMENTARY_CALL}
-    # streamed: the commentary as the message item, then the call, exactly
-    req = urllib.request.Request(muse15.base_url + "/v1/responses", data=json.dumps({**body, "stream": True}).encode(),
+def _sse(srv, path, body):
+    req = urllib.request.Request(srv.base_url + path, data=json.dumps({**body, "stream": True}).encode(),
                                  headers={"Content-Type": "application/json"})
-    done = None
     with urllib.request.urlopen(req, timeout=120) as r:
         for raw in r:
             line = raw.decode().strip()
-            if line.startswith("data: ") and '"response.completed"' in line:
-                done = json.loads(line[6:])["response"]["output"]
-    assert [o["type"] for o in done] == ["message", "function_call"], done
-    assert "".join(c["text"] for c in done[0]["content"]) == "Saving now."
-    assert (done[1]["name"], json.loads(done[1]["arguments"])) == ("save", {"text": VAL, "n": 3})
-    # buffered: the same call (the buffered framer reports calls in place of a message for every family)
+            if line.startswith("data: ") and line != "data: [DONE]":
+                yield json.loads(line[6:])
+
+
+def _responses_view(output, output_text):
+    view = []
+    for o in output:
+        if o["type"] == "message":
+            view.append(("message", "".join(c["text"] for c in o["content"])))
+        elif o["type"] == "function_call":
+            view.append(("function_call", o["name"], json.loads(o["arguments"])))
+        elif o["type"] == "reasoning":
+            view.append(("reasoning", "".join(x["text"] for x in o.get("summary") or [])))
+    return view, output_text
+
+
+R_TOOLS = [{"type": "function", **TOOLS[0]["function"]}]
+
+
+@pytest.mark.parametrize("reply,extra,want", [
+    (COMMENTARY_CALL, {}, [("message", "Saving now."), ("function_call", "save", {"text": VAL, "n": 3})]),
+    (SELF_COMMENTARY_CALL, {}, [("reasoning", "plan it"), ("message", "Saving now."),
+                                ("function_call", "save", {"text": VAL, "n": 3})]),
+    # commentary between calls: each run of text its own item in the turn's order (chat's one content string
+    # joins them with a blank line instead)
+    (TWO_CALLS, {"tool_choice": "required", "parallel_tool_calls": True},
+     [("message", "First."), ("function_call", "save", {"text": VAL, "n": 1}),
+      ("message", "Second."), ("function_call", "save", {"text": VAL2, "n": 2})]),
+    (DIRECT_CALL, {}, [("function_call", "save", {"text": VAL, "n": 3})]),
+])
+def test_responses_keeps_commentary_streamed_and_buffered(muse15, reply, extra, want):
+    body = {"model": muse15.model_id, "input": "Save it.", "max_output_tokens": 1200, "tools": R_TOOLS,
+            "runner_test_reply": reply, **extra}
+    done = [e for e in _sse(muse15, "/v1/responses", body) if e.get("type") == "response.completed"][-1]["response"]
+    streamed = _responses_view(done["output"], done["output_text"])
     d = _post(muse15, "/v1/responses", body)
-    calls = [(o["name"], json.loads(o["arguments"])) for o in d["output"] if o["type"] == "function_call"]
-    assert calls == [("save", {"text": VAL, "n": 3})], d["output"]
+    buffered = _responses_view(d["output"], d["output_text"])
+    text = "".join(x[1] for x in want if x[0] == "message")   # output_text: every message item's text
+    assert streamed == buffered == (want, text), (streamed, buffered)
+
+
+def _messages_view_buffered(d):
+    return [("text", b["text"]) if b["type"] == "text" else ("tool_use", b["name"], b["input"])
+            if b["type"] == "tool_use" else ("thinking", b.get("thinking", "")) for b in d["content"]], d["stop_reason"]
+
+
+def _messages_view_streamed(events):
+    blocks, stop = {}, None
+    for e in events:
+        if e["type"] == "content_block_start":
+            cb = e["content_block"]
+            blocks[e["index"]] = [cb["type"], cb.get("name", ""), ""]
+        elif e["type"] == "content_block_delta":
+            dl = e["delta"]
+            blocks[e["index"]][2] += dl.get("text", "") + dl.get("partial_json", "") + dl.get("thinking", "")
+        elif e["type"] == "message_delta":
+            stop = e["delta"].get("stop_reason")
+    view = []
+    for _, (kind, name, acc) in sorted(blocks.items()):
+        view.append(("tool_use", name, json.loads(acc)) if kind == "tool_use" else (kind, acc))
+    return view, stop
+
+
+M_TOOLS = [{"name": "save", "description": "Save text.", "input_schema": TOOLS[0]["function"]["parameters"]}]
+
+
+@pytest.mark.parametrize("reply,want", [
+    (COMMENTARY_CALL, [("text", "Saving now."), ("tool_use", "save", {"text": VAL, "n": 3})]),
+    (SELF_COMMENTARY_CALL, [("thinking", "plan it"), ("text", "Saving now."), ("tool_use", "save", {"text": VAL, "n": 3})]),
+    (DIRECT_CALL, [("tool_use", "save", {"text": VAL, "n": 3})]),
+    (TWO_CALLS, [("text", "First."), ("tool_use", "save", {"text": VAL, "n": 1}),
+                 ("text", "Second."), ("tool_use", "save", {"text": VAL2, "n": 2})]),
+    (COMMENTARY_ANSWER, [("text", "Working on it.\n\nBlue.")]),
+])
+def test_messages_keeps_commentary_streamed_and_buffered(muse15, reply, want):
+    body = {"model": muse15.model_id, "max_tokens": 1200, "messages": [{"role": "user", "content": "Save it."}],
+            "tools": M_TOOLS, "runner_test_reply": reply}
+    if reply == TWO_CALLS:
+        body.update(tool_choice={"type": "any"})
+    streamed = _messages_view_streamed(_sse(muse15, "/v1/messages", body))
+    buffered = _messages_view_buffered(_post(muse15, "/v1/messages", body))
+    stop = "end_turn" if reply == COMMENTARY_ANSWER else "tool_use"
+    assert streamed == buffered == (want, stop), (streamed, buffered)
+
+
+CONTROLS = ("<|start|>", "<|message|>", "<|eom|>", "<|eot|>")
+
+
+def _tokens_to(reply, marker, nth=1):
+    """The fixture's token count up to the middle of the nth `marker` in `reply`: its vocabulary is bytes, and each
+    control is one token."""
+    at = -1
+    for _ in range(nth):
+        at = reply.index(marker, at + 1)
+    cut = at + len(marker) // 2
+    prefix = reply[:cut]
+    return len(prefix.encode()) - sum(prefix.count(c) * (len(c) - 1) for c in CONTROLS)
+
+
+@pytest.mark.parametrize("value,content,prior", [
+    (VAL, "First.", []),
+    (VAL2, "First.\n\nSecond.", [("save", {"text": VAL, "n": 1})]),
+])
+def test_length_cut_preserves_partial_value_and_marks_incomplete(muse15, value, content, prior):
+    # The schema closer finishes the open value. Preserve exactly the prefix the model wrote.
+    budget = _tokens_to(TWO_CALLS, value)
+    calls = prior + [("save", {"text": value[:len(value) // 2]})]
+    extra = {"tool_choice": "required", "parallel_tool_calls": True, "max_tokens": budget}
+    b, st = _buffered(muse15, TWO_CALLS, **extra), _streamed(muse15, TWO_CALLS, **extra)
+    for r in (b, st):
+        assert (r["content"], r["calls"], r["finish"]) == (content, calls, "length"), (budget, r)
+    body = {"model": muse15.model_id, "input": "Save it.", "max_output_tokens": budget, "tools": R_TOOLS,
+            "runner_test_reply": TWO_CALLS, "tool_choice": "required", "parallel_tool_calls": True}
+    done = [e for e in _sse(muse15, "/v1/responses", body)
+            if e.get("type") in ("response.completed", "response.incomplete")][-1]["response"]
+    d = _post(muse15, "/v1/responses", body)
+    assert d["status"] == done["status"] == "incomplete", (d["status"], done["status"])
+    for doc in (d, done):
+        assert doc["runner_telemetry"]["closure"]["closed"]
+    streamed = _responses_view(done["output"], done["output_text"])
+    buffered = _responses_view(d["output"], d["output_text"])
+    assert streamed == buffered, (streamed, buffered)
+    assert [x for x in buffered[0] if x[0] == "function_call"] == [("function_call",) + c for c in calls], buffered
 
 
 def _render(cases):
@@ -255,7 +365,11 @@ def test_the_replayed_turn_is_the_bytes_the_model_wrote(muse15, reply):
 
 
 def test_the_30b_turn_is_unchanged(muse30):
-    # its calls as before; its grammar admits no commentary recipient, which it never had
+    # its calls as before; its grammar admits no commentary recipient, which it never had; its buffered typed
+    # surfaces report a call as they did
+    d = _post(muse30, "/v1/responses", {"model": muse30.model_id, "input": "Save it.", "max_output_tokens": 1200,
+                                        "tools": R_TOOLS, "runner_test_reply": DIRECT_CALL})
+    assert [o["type"] for o in d["output"]] == ["function_call"] and d["output_text"] == "", d["output"]
     assert _buffered(muse30, DIRECT_CALL)["calls"] == [("save", {"text": VAL, "n": 3})]
     r = _buffered(muse30, " to=self<|message|>plan it" + NEXT + "save<|message|>" + _call(VAL, 3) + "<|eot|>")
     assert r["calls"] == [("save", {"text": VAL, "n": 3})] and r["reasoning"] == "plan it", r
@@ -283,3 +397,22 @@ def test_parallel_commentary_respects_the_choice_limit(muse15):
             calls.append(("save", {"text": VAL2, "n": 2}))
         assert result == {"content": "First." if choice == "auto" else "First.\n\nSecond.",
                           "reasoning": "plan it", "calls": calls, "finish": "tool_calls"}
+
+
+def test_length_cut_marks_synthesized_arguments_and_keeps_the_earlier_call(muse15):
+    # The byte fixture runs out during the second invocation. The schema closer supplies the missing text.
+    # A caller needs both the truncation signal and provenance for that value.
+    common = {"model": muse15.model_id, "runner_test_reply": TWO_CALLS, "temperature": 0}
+    res = _post(muse15, "/v1/responses", dict(common, input="Save it.", max_output_tokens=355,
+                                               tools=R_TOOLS, tool_choice="required", parallel_tool_calls=True))
+    msg = _post(muse15, "/v1/messages", dict(common, messages=[{"role": "user", "content": "Save it."}],
+                                              max_tokens=355, tools=M_TOOLS, tool_choice={"type": "any"}))
+    assert res["status"] == "incomplete"
+    assert msg["stop_reason"] == "max_tokens"
+    for doc in (res, msg):
+        closure = doc["runner_telemetry"]["closure"]
+        assert closure["closed"] and closure["fields"]["synthesized"] == ["/arguments/text"]
+    for items, text, tool in ((_responses_view(res["output"], res["output_text"])[0], "message", "function_call"),
+                              (_messages_view_buffered(msg)[0], "text", "tool_use")):
+        assert items == [(text, "First."), (tool, "save", {"text": VAL, "n": 1}),
+                         (text, "Second."), (tool, "save", {"text": ""})]

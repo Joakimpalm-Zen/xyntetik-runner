@@ -242,6 +242,14 @@ static char *responses_item_text(jv *item, int tmpl, const char **role,
             if (b.failed) { free(b.s); *oom = true; return NULL; }
             return b.s;
         }
+        if (tmpl == TMPL_MUSE15) {
+            // The input check already required a JSON object in this string.
+            jv *obj = json_parse(args, strlen(args));
+            bool ok = muse15_render_call(&b, call_name, obj);
+            jv_free(obj);
+            if (!ok) { free(b.s); *oom = true; return NULL; }
+            return b.s;
+        }
         jv *calls = tool_call_synth(call_name, args,
                                     jv_str(jv_get(item, "call_id"), NULL));
         if (!calls) { *oom = true; return NULL; }
@@ -978,6 +986,13 @@ void handle_responses(slot_t *s, sock_t fd, jv *req) {
                                          NULL);
                 name = responses_call_name(input, i, cid);
                 if (!name) name = sole_tool_name(tools);
+            } else if (s->tmpl == TMPL_MUSE15 && !is_call && !is_output && !strcmp(role, "assistant") &&
+                       i + 1 < input->n &&
+                       !strcmp(jv_str(jv_get(input->items[i + 1], "type"), ""), "function_call")) {
+                // Muse-Glimmer-1.5: an assistant message item right before a call is the turn's commentary (the
+                // template's `to=commentary` message, which ends <|eom|> as the call follows), the item order a
+                // response reports, so a replayed turn renders the messages the model wrote
+                name = "commentary";
             } else if (env.proto == TP_HARMONY && is_output) {
                 const char *cid = jv_str(jv_get(input->items[i], "call_id"),
                                          NULL);
