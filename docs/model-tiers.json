@@ -6752,7 +6752,12 @@
           "last_validated_release": null
         }
       ],
-      "published_exception": "Policy decision 2026-10-27: Tier 1 follows pull, and this repository is under the download bar. Published on the owner's direct request (2026-10-28) as the full decision model of the project's Clef IQ3_S files; its card leads with the measured shortfall against the house bar and reports decisions descriptively."
+      "published_exception": "Policy decision 2026-10-27: Tier 1 follows pull, and this repository is under the download bar. Published on the owner's direct request (2026-10-28) as the full decision model of the project's Clef IQ3_S files; its card leads with the measured shortfall against the house bar and reports decisions descriptively.",
+      "metal_training": {
+        "status": "pass",
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
+      }
     },
     {
       "id": "cloudflare-clef-iq3_s-recovery-qr-001e-lora",

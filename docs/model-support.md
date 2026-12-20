@@ -265,7 +265,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 <tr><td><a href="#cloudflare-clef-iq3_s-recovered"><code>Clef-backbone-IQ3_S.gguf</code></a></td><td></td><td></td><td></td><td><a href="compat-reports/metal-training/cloudflare-clef-iq3_s-recovered.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td><a href="#cloudflare-clef-iq3_s-recovery-qr-001b-lora"><code>clef-IQ3_S-recovery-QR-001b.lora.F16.gguf</code></a></td><td></td><td></td><td></td><td><a href="compat-reports/metal-training/cloudflare-clef-iq3_s-recovery-qr-001b-lora.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td><a href="#cloudflare-clef-iq3_s-recovery-qr-001e-lora"><code>clef-IQ3_S-recovery-QR-001e.lora.F16.gguf</code></a></td><td></td><td></td><td></td><td><a href="compat-reports/metal-training/cloudflare-clef-iq3_s-recovery-qr-001e-lora.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
-<tr><td><a href="#cloudflare-clef-iq3_s-native"><code>Clef-IQ3_S.clef.gguf</code></a></td><td></td><td></td><td></td><td></td></tr>
+<tr><td><a href="#cloudflare-clef-iq3_s-native"><code>Clef-IQ3_S.clef.gguf</code></a></td><td></td><td></td><td></td><td><a href="compat-reports/metal-training/cloudflare-clef-iq3_s-native.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 </tbody>
 </table>
 </details>

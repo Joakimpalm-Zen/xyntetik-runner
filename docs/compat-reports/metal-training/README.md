@@ -149,3 +149,4 @@ trunk have their own checks described in their reports.
 | gpt-oss-20b-mxfp4 | [Comparison](gpt-oss-20b-mxfp4/inference.json) | [Four steps](gpt-oss-20b-mxfp4.json) |
 | gpt-oss-20b-keep30-mxfp4 | [Comparison](gpt-oss-20b-keep30-mxfp4/inference.json) | [Four steps](gpt-oss-20b-keep30-mxfp4.json) |
 | qwen3.8-flash-next-gsq-rco-iq3_s | [Comparison](qwen3.8-flash-next-gsq-rco-iq3_s/inference.json) | [Four steps](qwen3.8-flash-next-gsq-rco-iq3_s.json) |
+| cloudflare-clef-iq3_s-native | [Comparison](cloudflare-clef-iq3_s-native/inference.json) | [Four steps](cloudflare-clef-iq3_s-native.json) |

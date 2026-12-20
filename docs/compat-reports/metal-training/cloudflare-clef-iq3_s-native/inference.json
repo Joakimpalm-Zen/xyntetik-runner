@@ -1,0 +1,52 @@
+{
+  "row": "cloudflare-clef-iq3_s-native",
+  "backend": "metal",
+  "commit": "6d722b0ea12ef7c608fd9e9e14e6c37169a53a8b",
+  "runner_sha256": "088ec2d2f73e02eaedbe3364d12dae3568744de80000914d6e51d79cefa05e40",
+  "model_sha256": "1e142e60b7067673971bbcbcb7af316409f530a24857770d30dae492932f0efe",
+  "initial_adapter_sha256": null,
+  "base": "cloudflare-clef-iq3_s-native",
+  "resume": {
+    "cpu_checkpoint_step": 2,
+    "final_step": 4,
+    "adapter_sha256": "9f2f55c183b310ce38de0358c787d7f78cc75ca9e7b4b41f43d51cb43008beac",
+    "tensors_on_device": 497,
+    "tensors_on_cpu": 0
+  },
+  "systemone": {
+    "corpus": "tests/fixtures/clef-records.jsonl",
+    "runner_logits": true,
+    "requests": 15,
+    "default": {
+      "questions": 29,
+      "top_choices_equal": 29,
+      "reported_decisions": 24,
+      "reported_decisions_equal": 24,
+      "max_abs_logit_difference": 0.03402781999999993,
+      "max_abs_probability_difference": 0.0010999999999999899,
+      "probabilities_checked": 56,
+      "differences_over_0_0002": 10
+    },
+    "identity": {
+      "questions": 29,
+      "top_choices_equal": 29,
+      "reported_decisions": 24,
+      "reported_decisions_equal": 24,
+      "max_abs_logit_difference": 0.0015263499999997876,
+      "max_abs_probability_difference": 0.00010000000000001674,
+      "probabilities_checked": 56,
+      "differences_over_0_0002": 0
+    },
+    "identity_env": {
+      "RUNNER_METAL_MM": "0",
+      "RUNNER_METAL_ATTN_COOP": "0",
+      "RUNNER_METAL_MV": "0",
+      "RUNNER_METAL_MOE_MM": "0"
+    },
+    "context": 8192,
+    "batch": 64,
+    "http_cli_equal": 16,
+    "requests_sha256": "3126d52b5d645c298a4abee183976f8366605ec7da000482c4a990c9a3c87b05"
+  },
+  "scope": "Joint decision head compared with CPU and replayed over HTTP. LoRA updates exercise the language backbone. Both routes exceeded the small fixture logit tolerances. The default route also exceeded the fixture probability tolerance at 10 of 56 values. All choices agreed. No publisher comparison was made on this sample."
+}
