@@ -8031,6 +8031,9 @@ const jv *tool_decl_native(int tmpl, bool strict, bool atem_tool_calling,
             if (!tools || schema_atem_constrainable(tools, why, sizeof(why))) {
                 env->proto = TP_ATEM;
                 env->commentary = tmpl == TMPL_MUSE15;
+            } else if (schema_err_oom(why)) {
+                // A failed probe cannot decide which protocol the model should use.
+                env->decl_oom = true;
             } else {
                 fprintf(stderr, "tools: muse native atem syntax unavailable for "
                                 "this request (%s); using the generic envelope\n",

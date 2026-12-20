@@ -871,6 +871,10 @@ void handle_responses(slot_t *s, sock_t fd, jv *req) {
                                               /*atem_tool_calling=*/true, env_tools,
                                               &env, &native_decl);
     if (m15_flat && native_tools) native_tools = tools;   // the declarations, namespaces and all, are rendered
+    if (env.decl_oom) {
+        send_error(fd, 500, "out of memory choosing the tool call syntax");
+        goto out;
+    }
     // assemble the turns: tool system turn, then `instructions` as a system
     // message, then the input items in order
     int n_items = input->type == J_ARR ? input->n : 1;

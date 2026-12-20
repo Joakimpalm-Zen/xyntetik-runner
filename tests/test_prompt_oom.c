@@ -239,8 +239,8 @@ static void check_one(const char *label, long k, long total) {
     }
 }
 
-static void sweep(const char *label, void (*route)(slot_t *, sock_t, jv *),
-                  int tmpl, const char *body) {
+static void sweep_exact_as(const char *label, void (*route)(slot_t *, sock_t, jv *),
+                           int tmpl, const char *body, const char *want, const char *shun) {
     char what[192];
     po_arm = -1;
     po_run(route, tmpl, body);
@@ -255,8 +255,10 @@ static void sweep(const char *label, void (*route)(slot_t *, sock_t, jv *),
     ck(strstr(po_prompt, SYS_MARK) && strstr(po_prompt, USR_MARK) &&
        strstr(po_prompt, RES_MARK), what);
     // A surviving turn can still lose one parameter or a tool declaration.
-    char *reference = tmpl == TMPL_MUSE15 ? strdup(po_prompt) : NULL;
-    if (tmpl == TMPL_MUSE15) {
+    if (want) ck(strstr(po_prompt, want) && (!shun || !strstr(po_prompt, shun)), label);
+    char *reference = (want || tmpl == TMPL_MUSE15) ? strdup(po_prompt) : NULL;
+    if (want) ck(reference != NULL, "reference prompt copied");
+    if (!want && tmpl == TMPL_MUSE15) {
         const char *key = strstr(body, "docs") ? "path" : "hour";
         ck(reference && strstr(reference, key), "muse15 call arguments");
     }
@@ -345,6 +347,66 @@ static const char M15_RESP_BODY[] =
     "{\"type\":\"namespace\",\"name\":\"docs\",\"tools\":[{\"type\":\"function\",\"name\":\"read\","
     "\"parameters\":{\"type\":\"object\"}}]}]}";
 
+static void sweep(const char *label, void (*route)(slot_t *, sock_t, jv *),
+                  int tmpl, const char *body) {
+    sweep_exact_as(label, route, tmpl, body, NULL, NULL);
+}
+
+// Muse's native atem protocol is chosen per request by schema_atem_constrainable: a tool whose parameters the raw
+// form cannot spell takes the generic JSON envelope instead. An allocation failure inside that check is not such a
+// tool. These tools have properties, so the check allocates; the control's parameter name carries a '"', which
+// atem cannot write, so it takes the generic envelope with or without a failure. (The replayed call is written in
+// the family's own call syntax either way, so only the generic teaching text tells the two protocols apart.)
+#define ATEM_TOOL_PROPS "{\"type\":\"object\",\"properties\":{\"zone\":{\"type\":\"string\"}}}"
+#define ATEM_TOOL_QUOTE "{\"type\":\"object\",\"properties\":{\"a\\\"b\":{\"type\":\"string\"}}}"
+// the same parameter behind a local $ref: the check resolves it first (schema_resolve_tool_refs), whose failures
+// name the tool
+#define ATEM_TOOL_REFS "{\"type\":\"object\",\"properties\":{\"zone\":{\"$ref\":\"#/$defs/z\"}}," \
+                       "\"$defs\":{\"z\":{\"type\":\"string\"}}}"
+#define GENERIC_MARK "Reply with exactly one JSON object"
+#define ATEM_MARK "<atem:function_calls>"
+
+#define ATEM_CHAT_BODY(params) \
+    "{\"model\":\"m\",\"max_tokens\":16,\"messages\":[" \
+    "{\"role\":\"system\",\"content\":\"" SYS_MARK "\"}," \
+    "{\"role\":\"user\",\"content\":\"" USR_MARK "\"}," \
+    "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":" \
+    "{\"name\":\"get_time\",\"arguments\":\"{}\"}}]}," \
+    "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"" RES_MARK "\"}]," \
+    "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"parameters\":" params "}}]}"
+#define ATEM_RESP_BODY(params) \
+    "{\"model\":\"m\",\"instructions\":\"" SYS_MARK "\",\"input\":[" \
+    "{\"type\":\"message\",\"role\":\"user\",\"content\":\"" USR_MARK "\"}," \
+    "{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"get_time\",\"arguments\":\"{}\"}," \
+    "{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"" RES_MARK "\"}]," \
+    "\"tools\":[{\"type\":\"function\",\"name\":\"get_time\",\"parameters\":" params "}]}"
+#define ATEM_MSG_BODY(params) \
+    "{\"model\":\"m\",\"max_tokens\":16,\"system\":\"" SYS_MARK "\",\"messages\":[" \
+    "{\"role\":\"user\",\"content\":\"" USR_MARK "\"}," \
+    "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"get_time\"," \
+    "\"input\":{}}]}," \
+    "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"" \
+    RES_MARK "\"}]}]," \
+    "\"tools\":[{\"name\":\"get_time\",\"input_schema\":" params "}]}"
+
+static void atem_choice_sweeps(const char *family, int tmpl) {
+    static const struct { const char *surface; void (*route)(slot_t *, sock_t, jv *); const char *native, *quote; }
+    S[] = {
+        { "chat",      handle_chat,      ATEM_CHAT_BODY(ATEM_TOOL_PROPS), ATEM_CHAT_BODY(ATEM_TOOL_QUOTE) },
+        { "responses", handle_responses, ATEM_RESP_BODY(ATEM_TOOL_PROPS), ATEM_RESP_BODY(ATEM_TOOL_QUOTE) },
+        { "messages",  handle_messages,  ATEM_MSG_BODY(ATEM_TOOL_PROPS),  ATEM_MSG_BODY(ATEM_TOOL_QUOTE) },
+    };
+    char label[96];
+    for (size_t i = 0; i < sizeof S / sizeof *S; i++) {
+        snprintf(label, sizeof label, "%s/%s atem tools", S[i].surface, family);
+        sweep_exact_as(label, S[i].route, tmpl, S[i].native, ATEM_MARK, GENERIC_MARK);
+        snprintf(label, sizeof label, "%s/%s unspellable tool (control)", S[i].surface, family);
+        sweep_exact_as(label, S[i].route, tmpl, S[i].quote, GENERIC_MARK, NULL);
+    }
+    snprintf(label, sizeof label, "chat/%s atem tools behind a $ref", family);
+    sweep_exact_as(label, handle_chat, tmpl, ATEM_CHAT_BODY(ATEM_TOOL_REFS), ATEM_MARK, GENERIC_MARK);
+}
+
 #include "test_stdout.h"
 int main(void) {
     test_stdout_by_line();
@@ -359,6 +421,8 @@ int main(void) {
     sweep("messages/muse15",  handle_messages,  TMPL_MUSE15, MSG_BODY);
     sweep("chat/muse15 namespaces",      handle_chat,      TMPL_MUSE15, M15_CHAT_BODY);
     sweep("responses/muse15 namespaces", handle_responses, TMPL_MUSE15, M15_RESP_BODY);
+    atem_choice_sweeps("muse",   TMPL_MUSE);
+    atem_choice_sweeps("muse15", TMPL_MUSE15);
     free(po_prompt);
     fprintf(stderr, po_fail ? "test-prompt-oom: FAILED\n"
                             : "test-prompt-oom: all checks passed\n");

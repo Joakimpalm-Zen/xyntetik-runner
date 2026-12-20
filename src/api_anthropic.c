@@ -917,6 +917,8 @@ static char *messages_prompt(slot_t *s, sock_t fd, jv *req, tool_envelope *env,
     if (!t.cm || !t.owned) { t.failed = true; oom = true; }
 
     bool ok = !t.failed;
+    // Neither failed protocol selection nor a partial teaching turn can be served.
+    if (env->decl_oom || ts.failed) { oom = true; ok = false; }
     if (ok) {
         char *sys = anth_system_text(jv_get(req, "system"), terr, sizeof(terr),
                                      &oom);

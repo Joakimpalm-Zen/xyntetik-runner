@@ -836,6 +836,10 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
                                               atem_tool_calling, env_tools, &env,
                                               &native_decl);
     if (m15_flat && native_tools) native_tools = tools;   // the declarations, namespaces and all, are rendered
+    if (env.decl_oom) {
+        send_error(fd, 500, "out of memory choosing the tool call syntax");
+        goto out;
+    }
     bool oom = false;
     // The generic teaching turn belongs to the generic envelope only. A
     // family whose envelope carries a native protocol but renders its

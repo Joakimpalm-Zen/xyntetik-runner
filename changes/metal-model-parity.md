@@ -112,3 +112,5 @@
   streaming, buffered generation and history replay.
   Muse 1.5 supports namespaced tools in Chat Completions and Responses.
   Calls retain their namespace during streaming and history replay.
+  If memory runs out while selecting the Muse tool protocol or building
+  a Messages tool prompt, the request fails before generation.

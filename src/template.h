@@ -978,6 +978,8 @@ typedef struct {
     // update before or between calls -- so the grammar admits one at each recipient and the demultiplexer
     // forwards its text as content. Muse-Glimmer-30B's turn has no such recipient and keeps the grammar it had.
     bool  commentary;
+    bool  decl_oom;       // tool_decl_native ran out of memory choosing the protocol: the caller refuses the
+                          // request with a 5xx rather than teach the one a failed check would have picked
 } tool_envelope;
 
 // True when the envelope carries a model-native protocol: the prompt teaches
