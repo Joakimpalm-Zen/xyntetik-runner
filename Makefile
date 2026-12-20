@@ -6073,6 +6073,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_qwen4_reference.py \
     tests/test_qwen4_reference_compare.py \
     tests/test_qwen4_train_metal.py \
+    tests/test_qwen_last_query.py \
     tests/test_reasoning_budget.py \
     tests/test_reasoning_reserve.py \
     tests/test_reasoning_sampling.py \

@@ -581,6 +581,35 @@ static const char *chat_role(jv *msg) {
     return !strcmp(role, "developer") ? "system" : role;
 }
 
+// Qwen 3.8's last_query_index skips user turns containing a wrapped tool
+// result. Match render_content(..., false)|trim, including part boundaries.
+// With no query the template keeps the last index. Return -2 on allocation failure.
+static int qwen38_last_query(jv *msgs) {
+    static const char open_tag[] = "<tool_response>", close_tag[] = "</tool_response>";
+    for (int i = msgs->n - 1; i >= 0; i--) {
+        if (strcmp(chat_role(msgs->items[i]), "user")) continue;
+        jv *c = jv_get(msgs->items[i], "content");
+        sbuf b = {0};
+        if (c && c->type == J_ARR)
+            for (int k = 0; k < c->n; k++) {
+                jv *part = c->items[k];
+                const char *t = part->type == J_STR ? part->str
+                              : part->type == J_OBJ ? jv_str(jv_get(part, "text"), NULL) : NULL;
+                if (t) sb_put(&b, t, strlen(t));
+            }
+        if (b.failed) { free(b.s); return -2; }
+        const char *t = b.s ? b.s : jv_str(c, "");
+        size_t n = b.s ? b.n : strlen(t);
+        py_strip(&t, &n);
+        bool wrapped = n >= sizeof open_tag - 1 && !memcmp(t, open_tag, sizeof open_tag - 1) &&
+                       n >= sizeof close_tag - 1 &&
+                       !memcmp(t + n - (sizeof close_tag - 1), close_tag, sizeof close_tag - 1);
+        free(b.s);
+        if (!wrapped) return i;
+    }
+    return msgs->n - 1;
+}
+
 // The function a tool turn reports for, resolved without inventing one: unlike
 // template.c's tool_result_name(), an unmatched tool_call_id never becomes a
 // name (Harmony would author `functions.call_1`); unresolved stays unresolved.
@@ -910,9 +939,14 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
     }
     int last_user = -1;
     if (tmpl_chatml_think(s->tmpl) || tmpl_qwen35(s->tmpl) || s->tmpl == TMPL_LFM2_8B ||
-        s->tmpl == TMPL_LFM2_24B || s->tmpl == TMPL_QWEN38 || s->tmpl == TMPL_QWEN4)
+        s->tmpl == TMPL_LFM2_24B || s->tmpl == TMPL_QWEN4)
         for (int i = 0; i < msgs->n; i++)
             if (!strcmp(chat_role(msgs->items[i]), "user")) last_user = i;
+    int last_query = s->tmpl == TMPL_QWEN38 && preserve_thinking == 2 ? qwen38_last_query(msgs) : -1;
+    if (last_query == -2) {
+        send_error(fd, 500, "out of memory building chat prompt");
+        goto out;
+    }
     // LFM2 keeps the thought of the last assistant turn only (the 8B's and
     // the 24B's revisions: of every turn after the last user turn)
     int last_assistant = -1;
@@ -1060,7 +1094,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
         // Qwen 3.8 keeps every thought unless told not to, then only those
         // after the last query: an explicit false is not an absent key there
         if (s->tmpl == TMPL_QWEN38)
-            replay_reason = preserve_thinking != 2 || i > last_user;
+            replay_reason = preserve_thinking != 2 || i > last_query;
         char *content = message_text(msgs->items[i], s->tmpl, replay_reason,
                                      &oom);
         if (oom) break;

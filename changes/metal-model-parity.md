@@ -135,3 +135,5 @@
   Tokenizers extracted from split GGUFs now load on their own.
   With `--require-tokens`, missing token comparisons block both a
   successful conformance result and a baseline update.
+  Qwen 3.8 keeps the reasoning associated with the latest query when
+  `preserve_thinking=false` and a user turn carries a wrapped tool result.
