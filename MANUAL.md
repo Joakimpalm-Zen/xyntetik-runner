@@ -3441,8 +3441,10 @@ and Nemotron-H, CPU and Metal also apply adapters to the Mamba-2
 projections `ssm_in` and `ssm_out`. Use `--gpu off` on CUDA builds for
 these adapters. On LFM2 and LFM2.5 (`lfm2`, `lfm2moe`), CPU and Metal also apply
 adapters to each convolution block's `shortconv.in_proj` and `shortconv.out_proj`,
-under those names (the Mamba-2 names are refused there); per-request adapters
-(`--adapter`) run on the CPU, as for every family. Runner rejects mismatched shapes or ranks, unknown targets
+under those names. For per-request adapters (`--adapter`), use `--gpu off`
+on standard transformer routes. Inkling 2, NemoChonk and Qwen4 text
+exports also support per-request adapters on their separate Metal routes.
+Runner rejects mismatched shapes or ranks, unknown targets
 and adapters targeting routed experts. A zero adapter is gated byte-identical to the bare base; a real
 adapter is gated against the merged-weights reference. The adapter id joins the engine's
 model identity, so cached prefixes never cross an adapter boundary. The adapter and

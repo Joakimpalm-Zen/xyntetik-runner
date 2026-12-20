@@ -896,9 +896,10 @@ server.
 - A routed request answers exactly as a server started with `--lora` on the
   same adapter, and the zero adapter exactly as the bare base
   (`tests/test_adapter_routing.py`).
-- Limits today: CPU only (`--gpu off`), one model served by path (not a swap
-  registry), and exclusive with `--lora`. `--lora-scale` applies to every
-  adapter.
+- Serve one model by path and choose either `--adapter` or `--lora`.
+  `--lora-scale` applies to every adapter. Use `--gpu off` for standard
+  transformer models. The separate Metal routes for Inkling 2, NemoChonk
+  and Qwen4 text exports can apply per-request updates on the device.
 
 ## 11. Merge an adapter into a standalone file
 
