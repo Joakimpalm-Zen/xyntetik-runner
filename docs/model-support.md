@@ -653,12 +653,12 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Qwen3</b>, 4 models: CPU 🟨 3 of 5 · CUDA ✅ · Metal 🟨 3 of 5 · Train ✅</summary>
+<summary><b>Qwen3</b>, 4 models: CPU 🟨 3 of 5 · CUDA ✅ · Metal 🟨 4 of 5 · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Qwen3-30B-A3B selective precision</b></td></tr>
-<tr><td><a href="#qwen3-30b-a3b-expq4_0-attnq8_0"><code>Qwen3-30B-A3B-expq4_0-attnq8_0.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td></tr>
+<tr><td><a href="#qwen3-30b-a3b-expq4_0-attnq8_0"><code>Qwen3-30B-A3B-expq4_0-attnq8_0.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen3-30b-a3b-expq4_0-attnq8_0.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td colspan="5"><b>Qwen3-4B</b></td></tr>
 <tr><td><a href="#qwen3-4b-q4_k_m-bartowski"><code>Qwen_Qwen3-4B-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen3-4b-q4_k_m-bartowski.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td colspan="5"><b>Qwen3-4B Runner ToolUse</b></td></tr>
@@ -2601,16 +2601,17 @@ Qwen3-30B-A3B with attention Q8_0 and experts Q4_0, text path: against Qwen's fl
 - **Licence:** `apache-2.0`, as the Qwen/Qwen3-30B-A3B model card states it.
 - **Published, with a limit:** Policy decision 2026-10-27: Tier 1 follows pull; 760 downloads in 30 days, under the 1,000 bar.
 - **Features claimed:** text. A feature not listed is not claimed.
-- **Numerical anchor (a publisher float32 comparison exists):** Against Qwen/Qwen3-30B-A3B at ad44e777, BF16 weights upcast at use with float32 arithmetic on the CPU (gold-logits.py --upcast-at-use, 2026-11-02, 2,000 positions at stride 2 over gold-corpus-2k, token-id matched; Runner solo CPU --score --score-top 20 at 2c54cf27): this file reads mean KLD 0.0279, 93.00% top-1 and 98.82% margin-qualified top-1. The official Q4_K_M in the same window reads 0.0909 mean KLD and 94.80% margin-qualified top-1. Historical Q8_0-relative comparison, recorded in the 2026-08-15 report (400 positions): 99.50% margin-qualified top-1 and mean KLD 0.0345; a different reference and window, not the current anchor.
+- **Numerical anchor (a publisher float32 comparison exists):** Metal against Qwen/Qwen3-30B-A3B at ad44e777bcd1 (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, float32 on CPU, `scripts/gold-logits.py`, top 20, 2,000 positions from 8 at stride 2 on gold-corpus-2k). Single-row scoring gave mean KLD 0.027343, 1,857/2,000 matching top tokens and 1,508/1,524 matches with a reference margin above 0.5 nats. Batched scoring gave mean KLD 0.027487, 1,853/2,000 matching top tokens and 1,508/1,524 matches with a reference margin above 0.5 nats. Against the archived float32 top-token spellings at the same revision, both Metal routes matched 1,501/1,519 high-margin predictions. Against Qwen/Qwen3-30B-A3B at ad44e777, BF16 weights upcast at use with float32 arithmetic on the CPU (gold-logits.py --upcast-at-use, 2026-11-02, 2,000 positions at stride 2 over gold-corpus-2k, token-id matched; Runner solo CPU --score --score-top 20 at 2c54cf27): this file reads mean KLD 0.0279, 93.00% top-1 and 98.82% margin-qualified top-1. The official Q4_K_M in the same window reads 0.0909 mean KLD and 94.80% margin-qualified top-1. Historical Q8_0-relative comparison, recorded in the 2026-08-15 report (400 positions): 99.50% margin-qualified top-1 and mean KLD 0.0345; a different reference and window, not the current anchor.
 - **Context tested:** not recorded.
-- **Still missing:** Pinned output.
-- **Evidence:** [docs/compat-reports/qwen3-30b-a3b-derive-2026-11-02/README.md](compat-reports/qwen3-30b-a3b-derive-2026-11-02/README.md), [tests/compatibility/models.json](../tests/compatibility/models.json), [MANUAL.md#published-artifacts](../MANUAL.md#published-artifacts).
+- **Known limitations:** Metal ran all 48 blocks. Mean absolute logit error divided by the mean logit range was 0.000373 with independent routing and 1.29e-05 with the CPU choices fixed (pinned limit 0.001). The device chose different experts in 22/36,480 slots. On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 0.000318). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 138/143 positions exactly and 143/143 within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 4,747 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.
+- **Still missing:** nothing the audit named
+- **Evidence:** [docs/compat-reports/qwen3-30b-a3b-derive-2026-11-02/README.md](compat-reports/qwen3-30b-a3b-derive-2026-11-02/README.md), [tests/compatibility/models.json](../tests/compatibility/models.json), [MANUAL.md#published-artifacts](../MANUAL.md#published-artifacts), [docs/compat-reports/metal-training/qwen3-30b-a3b-expq4_0-attnq8_0/gold-metal.json](compat-reports/metal-training/qwen3-30b-a3b-expq4_0-attnq8_0/gold-metal.json).
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.5.1 on 2026-10-24.
 - **CPU:** ☐ not run
 - **CUDA:** ✅ v1.5.1 2026-10-24 on linux-x86_64-cuda at commit `a3a741236eb0`, output sha256 `9c80990c12a550f6`, [pin](../tests/compatibility/tier-smoke/qwen3-30b-a3b-expq4_0-attnq8_0.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ☐ not run
-- **LoRA training:** supported (runner 1.5.1, 2026-10-24).
-- **LoRA adapter serving:** supported (runner 1.5.1, 2026-10-24).
+- **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `96cbfc1b2c19`, output sha256 `9c80990c12a550f6`, [pin](../tests/compatibility/tier-smoke/qwen3-30b-a3b-expq4_0-attnq8_0.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-20).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-20).
 
 #### Qwen3-4B
 
