@@ -31,10 +31,26 @@ static id<MTLLibrary> precise_library(id<MTLDevice> dev, NSString *src, const ch
     return nil;
 }
 
+// NemoChonk's guarded binary32 operations (kernels_nc.metal, between its two markers), spliced as text into the
+// Inkling library for its CPU-order DeltaNet heads (k_dn_recur_cpu): the same source, compiled once more, so
+// tests/test_metal_softf64.m's checks of them stand for both libraries. nil when a marker is missing.
+static const char NC_GUARDED_BEGIN[] = "// ---- guarded binary32 begin";
+static const char NC_GUARDED_END[] = "// ---- guarded binary32 end";
+static inline NSString *nc_guarded_src(void) {
+    const char *b = strstr(k_metal_nc_src, NC_GUARDED_BEGIN), *e = b ? strstr(b, NC_GUARDED_END) : NULL;
+    if (!b || !e) return nil;
+    return [[[NSString alloc] initWithBytes:b length:(NSUInteger)(e - b) encoding:NSUTF8StringEncoding] autorelease];
+}
+
 // The Inkling contraction test also compiles a control without the pragma.
 static inline id<MTLLibrary> ink2_library(id<MTLDevice> dev, bool control, char *why, size_t why_cap) {
-    NSString *src = [NSString stringWithFormat:@"%s%s\n%s", control ? "" : INK2_PRAGMA,
-                      k_metal_src, k_metal_ink2_src + strlen(INK2_PRAGMA)];
+    NSString *guarded = nc_guarded_src();
+    if (!guarded) {
+        if (why) snprintf(why, why_cap, "kernels_nc.metal has lost its guarded binary32 markers");
+        return nil;
+    }
+    NSString *src = [NSString stringWithFormat:@"%s%s\n%@\n%s", control ? "" : INK2_PRAGMA,
+                      k_metal_src, guarded, k_metal_ink2_src + strlen(INK2_PRAGMA)];
     return precise_library(dev, src, "Inkling", why, why_cap);
 }
 

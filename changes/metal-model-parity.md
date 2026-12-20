@@ -128,3 +128,5 @@
   The same option runs the DeltaNet recurrence on Metal in CPU order.
   The Qwen4 verification report counts the gate pairs computed on the
   host separately from the recurrence calls on Metal.
+  CPU-order DeltaNet now preserves subnormal values when rounding
+  recurrent state updates on Metal.

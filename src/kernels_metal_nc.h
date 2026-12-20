@@ -13,6 +13,9 @@ static const char *k_metal_nc_src =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "\n"
+    "// ---- guarded binary32 begin: binary64 in software and the binary32 operations it guards. The Inkling library\n"
+    "// splices this section, its text, ahead of its own kernels (metal_library.h ink2_library), whose CPU-order\n"
+    "// DeltaNet heads need the CPU's subnormals; keep it self-contained.\n"
     "typedef ulong nc_f64;\n"
     "constant constexpr ulong NC_F64_SIGN = 0x8000000000000000ul;\n"
     "constant constexpr ulong NC_F64_INF  = 0x7FF0000000000000ul;\n"
@@ -333,6 +336,7 @@ static const char *k_metal_nc_src =
     "    }\n"
     "    return r;\n"
     "}\n"
+    "// ---- guarded binary32 end\n"
     "\n"
     "// sqrt of a subnormal: m 2^-149 = M 2^E with E even and M under 2^62, so sqrt = isqrt(M) 2^(E/2), the remainder a\n"
     "// sticky bit; the 31-bit root and that bit make an exact binary64 that rounds once to the float\n"
@@ -1808,4 +1812,4 @@ static const char *k_metal_nc_src =
     "}\n"
 ;
 // SHA-256 of kernels_nc.metal as embedded above.
-static const char *k_metal_nc_sha = "09fd05efa4b506444da2676a7ad2912cb7e24c3a0fc3f9cb15589fd7bc5d8205";
+static const char *k_metal_nc_sha = "8af8340c4e6549cff7b47145f86dba261accf764a574acd16a00bf7cb416d673";

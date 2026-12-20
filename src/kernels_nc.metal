@@ -11,6 +11,9 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// ---- guarded binary32 begin: binary64 in software and the binary32 operations it guards. The Inkling library
+// splices this section, its text, ahead of its own kernels (metal_library.h ink2_library), whose CPU-order
+// DeltaNet heads need the CPU's subnormals; keep it self-contained.
 typedef ulong nc_f64;
 constant constexpr ulong NC_F64_SIGN = 0x8000000000000000ul;
 constant constexpr ulong NC_F64_INF  = 0x7FF0000000000000ul;
@@ -331,6 +334,7 @@ static inline float nc_ffma(float a, float b, float c) {
     }
     return r;
 }
+// ---- guarded binary32 end
 
 // sqrt of a subnormal: m 2^-149 = M 2^E with E even and M under 2^62, so sqrt = isqrt(M) 2^(E/2), the remainder a
 // sticky bit; the 31-bit root and that bit make an exact binary64 that rounds once to the float

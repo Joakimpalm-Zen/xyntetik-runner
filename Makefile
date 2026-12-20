@@ -390,6 +390,7 @@ TEST_METAL_SHADERS = $(TEST_BATCH:test-batch%=test-metal-shaders%)
 TEST_METAL_ACT = $(TEST_BATCH:test-batch%=test-metal-act%)
 TEST_METAL_KQUANTS = $(TEST_BATCH:test-batch%=test-metal-kquants%)
 TEST_METAL_SOFTF64 = $(TEST_BATCH:test-batch%=test-metal-softf64%)
+TEST_METAL_DN_SUBNORMAL = $(TEST_BATCH:test-batch%=test-metal-dn-subnormal%)
 TEST_MODEL_LOAD_FAILURE = $(TEST_BATCH:test-batch%=test-model-load-failure%)
 TEST_MODEL_LOAD_OOM = $(TEST_BATCH:test-batch%=test-model-load-oom%)
 TEST_MV_SCRATCH = $(TEST_BATCH:test-batch%=test-mv-scratch%)
@@ -3179,6 +3180,13 @@ $(TEST_METAL_SOFTF64): tests/test_metal_softf64.m src/metal_library.h src/kernel
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter $(filter -Werror,$(CFLAGS)) $(PMATH_STRICT_FLAGS) -I src \
 	    tests/test_metal_softf64.m -o $@ -lm -framework Metal -framework Foundation
 
+# The Qwen4 route's CPU-order DeltaNet heads where a float32 subnormal decides a bit (tests/test_metal_dn_subnormal.m):
+# the host's reference is compiled without fast math and without contraction, so it is the plain IEEE result
+$(TEST_METAL_DN_SUBNORMAL): tests/test_metal_dn_subnormal.m src/metal_library.h src/kernels_metal.h \
+                            src/kernels_metal_ink2.h src/kernels_metal_nc.h tests/test_stdout.h
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter $(filter -Werror,$(CFLAGS)) $(PMATH_STRICT_FLAGS) -I src \
+	    tests/test_metal_dn_subnormal.m -o $@ -lm -framework Metal -framework Foundation
+
 # compat.c joins the link because the partial-offload residency guard in
 # metal.m calls plat_ram_available_bytes(): deciding whether a split pays
 # needs to know how much RAM the CPU tail would have to stream through.
@@ -3191,12 +3199,13 @@ $(TEST_METAL_OWNERSHIP): tests/test_metal_ownership.m src/metal.m src/compat.c $
 test-metal-shader-gate:
 ifeq ($(BUILD_OS),Darwin)
 	@$(MAKE) --no-print-directory $(TEST_METAL_SHADERS) $(TEST_METAL_KQUANTS) $(TEST_METAL_KVFP4) $(TEST_METAL_ACT) \
-	    $(TEST_METAL_SOFTF64) >/dev/null
+	    $(TEST_METAL_SOFTF64) $(TEST_METAL_DN_SUBNORMAL) >/dev/null
 	@./$(TEST_METAL_SHADERS)
 	@./$(TEST_METAL_ACT)
 	@./$(TEST_METAL_KQUANTS)
 	@./$(TEST_METAL_KVFP4)
 	@./$(TEST_METAL_SOFTF64)
+	@./$(TEST_METAL_DN_SUBNORMAL)
 else
 	@echo "metal shader gate skipped: macOS-only backend"
 endif
@@ -6924,7 +6933,7 @@ ROOT_TEST_BINS = $(RUNNER_NO_MANIFEST) runner-no-write-timeout runner-sigpipe-de
     $(TEST_INKLING2_REQUANT) $(TEST_INKLING2_KVQ8) $(TEST_INKLING2_VERIFY) $(TEST_INKLING2_VMATH) $(TEST_NVFP4_DOT) \
     $(TEST_INK2_POOL_BENCH_BIN) $(TEST_INKLING2_CUDA) $(BENCH_INKLING2_CUDA_CORE) $(TEST_MODEL_LOAD_FAILURE) \
     $(TEST_MODEL_LOAD_OOM) $(TEST_MV_SCRATCH) $(TEST_MOE_HOST_BRIDGE) $(TEST_LORA_CHAINS) $(TEST_MVT_CHAINS) \
-    $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_METAL_SHADERS) $(TEST_METAL_ACT) $(TEST_METAL_KVFP4) $(TEST_METAL_KQUANTS) $(TEST_METAL_SOFTF64) \
+    $(TEST_DN_RECURRENCE) $(TEST_ATTN_BW) $(TEST_METAL_SHADERS) $(TEST_METAL_ACT) $(TEST_METAL_KVFP4) $(TEST_METAL_KQUANTS) $(TEST_METAL_SOFTF64) $(TEST_METAL_DN_SUBNORMAL) \
     $(TEST_METAL_OWNERSHIP) $(TEST_INKLING2) $(TEST_INKLING2_PROVIDER) $(TEST_INKLING2_GGUF) $(INKLING2_READ) $(TEST_NEMOCHONK_M1) $(TEST_NEMOCHONK_M2) $(TEST_NEMOCHONK_M3) $(TEST_NEMOCHONK_M4) $(TEST_NEMOCHONK_M5) $(TEST_NC_METAL_SPANS)
 # The wait: make compares whole seconds, so a root binary of the old
 # configuration linked in the second the stamp is written (and not rebuilt by

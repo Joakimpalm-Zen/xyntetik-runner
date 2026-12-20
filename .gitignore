@@ -375,6 +375,8 @@ test-metal-kquants
 test-metal-kquants.exe
 test-metal-softf64
 test-metal-softf64.exe
+test-metal-dn-subnormal
+test-metal-dn-subnormal.exe
 test-autofit
 test-autofit.exe
 test-qwen4-ple
