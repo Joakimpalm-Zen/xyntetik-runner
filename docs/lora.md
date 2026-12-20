@@ -1167,6 +1167,15 @@ attention operations and the optimizer. Training uses the main model.
 Omit `--mtp` and `--mtp-file`. Runner refuses full-weight updates,
 distillation, DPO and CUDA device training for these exports.
 
+To check the gradients against the publisher's implementation, build
+`make STRICT=1 runner test-qwen4-train-grad` and run
+`python3 -m pytest -q tests/test_qwen4_autograd.py` with PyTorch
+and Transformers 5.27.0 installed. The test uses float32, eager
+attention and eager experts. It compares all 38 adapter gradient
+buffers on a small four-layer model with live top-eight routing.
+One case crosses the sparse attention budget. On Metal it also
+requires the device and CPU gradient bytes to agree.
+
 On Granite 4.0 H, LoRA trains the Mamba-2 input and output projections
 (`ssm_in` and `ssm_out`), attention and dense feed-forward projections.
 The backward pass recomputes recurrent states in segments from saved

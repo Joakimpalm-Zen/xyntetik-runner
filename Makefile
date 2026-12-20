@@ -6000,6 +6000,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_qwen3_autograd.py \
     tests/test_qwen3_coder_tools.py \
     tests/test_qwen3_metal.py \
+    tests/test_qwen4_autograd.py \
     tests/test_qwen4_control_tags.py \
     tests/test_qwen4_qsa.py \
     tests/test_qwen4_reference.py \
