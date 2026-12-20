@@ -3625,8 +3625,11 @@ after a long context, scored against the same reference.
 A `--score-ref` manifest of format `topk` names a reference that kept each row's K most likely
 ids: `logits.path` holds their log-probabilities ([N, K] float32), `logits.ids_path` the ids
 ([N, K] int32, descending), `logits.tail_path` the log of the mass outside them ([N] float32),
-each with its sha256, `logits.shape` [N, K] and `n_vocab` the model's vocabulary (the layout
-`scripts/qwen4-reference.py` writes). Its `ref_kl_method` is `pooled-topK-f64`: the KL over the
+each with its sha256, `logits.shape` [N, K] and `n_vocab` the model's vocabulary.
+`scripts/qwen4-reference.py` writes this format for Qwen4-35B-A3B and Qwen3.8-Flash-Next.
+Use `--plan DIR` to check the text model against the checkpoint index and list the files
+each module reads. This needs only `config.json` and `model.safetensors.index.json`.
+The `pooled-topK-f64` method computes KL divergence over the
 reference's K ids, each side's log-probability, plus one bucket holding the reference's tail mass
 against the candidate's own mass outside those ids, in float64. The reference row is normalized
 by its own total first: a file written from a float32 log-softmax is off by one constant per row
