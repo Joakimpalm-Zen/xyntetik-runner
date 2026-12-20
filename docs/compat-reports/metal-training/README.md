@@ -129,3 +129,18 @@ before comparing the picks. For each position, the
 [distribution comparison](../../../scripts/kld-compare-raw.py) uses the
 Metal distribution first and the CPU distribution second. A pick
 within 0.5 nats of the CPU's first choice counts toward margin agreement.
+
+## Additional Tier 2 checks
+
+These files have no standalone chat gate. The reports below cover real
+weights without changing admission or publisher quality ratings. For text
+scores, compare the first 144 tokens of `tests/fixtures/gold-corpus-2k.txt`
+with `--score 20 --score-tokens 144 -c 512 -b 64 -t 4`, once with
+`--gpu off` and once with `--gpu 99`. Repeat both with
+`RUNNER_SCORE_CHUNKED=1`. For recovery adapters, supply the listed base
+and `--lora` on both arms. The native decision model and split Flash Next
+trunk have their own checks described in their reports.
+
+| File | Inference | LoRA training |
+| --- | --- | --- |
+| cloudflare-clef-iq3_s-recovered | [Comparison](cloudflare-clef-iq3_s-recovered/inference.json) | [Four steps](cloudflare-clef-iq3_s-recovered.json) |

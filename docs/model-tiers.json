@@ -6695,7 +6695,12 @@
           "reason": "Admitted 2026-10-27 at Tier 2 (policy decision 2026-10-27: Tier 1 follows pull, and a new repository has no downloads yet). The card leads with the measured shortfall against the house bar.",
           "last_validated_release": null
         }
-      ]
+      ],
+      "metal_training": {
+        "status": "pass",
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
+      }
     },
     {
       "id": "cloudflare-clef-iq3_s-native",
