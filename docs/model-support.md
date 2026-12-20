@@ -790,7 +790,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Xyntetik-Kvist-14B</b>, 1 model: CPU 🟨 2 of 4 · CUDA 🟨 3 of 4 · Metal 🟨 3 of 4 · Train ✅</summary>
+<summary><b>Xyntetik-Kvist-14B</b>, 1 model: CPU 🟨 2 of 4 · CUDA 🟨 3 of 4 · Metal ✅ · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
@@ -798,7 +798,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 <tr><td><a href="#xyntetik-kvist-14b-bf16"><code>Xyntetik-Kvist-14B-BF16.gguf</code></a></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td></td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/xyntetik-kvist-14b-bf16.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td><a href="#xyntetik-kvist-14b-iq4_nl-mix"><code>Xyntetik-Kvist-14B-IQ4_NL-mix.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/xyntetik-kvist-14b-iq4_nl-mix.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td><a href="#xyntetik-kvist-14b-q5_0-mix"><code>Xyntetik-Kvist-14B-Q5_0-mix.gguf</code></a></td><td></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/xyntetik-kvist-14b-q5_0-mix.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
-<tr><td><a href="#xyntetik-kvist-14b-q8_0"><code>Xyntetik-Kvist-14B-Q8_0.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td></tr>
+<tr><td><a href="#xyntetik-kvist-14b-q8_0"><code>Xyntetik-Kvist-14B-Q8_0.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/xyntetik-kvist-14b-q8_0.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 </tbody>
 </table>
 </details>
@@ -3411,16 +3411,17 @@ Built for one job, tool-calling agent loops on this runner from a 24 GB card, an
 - **Licence:** `apache-2.0`, as the Joakimpalm-Zen/Xyntetik-Kvist-14B model card states it.
 - **Published, with a limit:** Owner decision 2026-12-08: the four Kvist-14B files move to Tier 2 in the roster for the next release and stay published.
 - **Features claimed:** text. A feature not listed is not claimed.
-- **Numerical anchor (this project is the publisher and its BF16 file is the reference):** This project is the publisher: the BF16 file is the reference. The release gate was task-level (five arms, 57 of 60 held-out tasks where the parent solves 60), not a fidelity bar.
-- **Context tested:** not recorded.
-- **Still missing:** Per-file backend rows; pinned output.
-- **Evidence:** [MANUAL.md#published-artifacts](../MANUAL.md#published-artifacts).
+- **Numerical anchor (this project is the publisher and its BF16 file is the reference):** Metal against the publisher's BF16 checkpoint at `663e3846` in float32 on CPU (Transformers 5.16.1, MuseGlimmerForConditionalGeneration, eager attention). Both routes used the same 3,610 gold-corpus-2k token IDs including BOS, grading the top 20 predictions at 300 positions starting at 8 with stride 12. Single-row Metal scored 0.00139962 mean KLD and 175/175 high-margin matches. Batched Metal scored 0.00145747 mean KLD and 175/175 high-margin matches. Both met the joint targets of at most 0.05 mean KLD and at least 97% agreement above a 0.5-nat margin. This project is the publisher: the BF16 file is the reference. The release gate was task-level (five arms, 57 of 60 held-out tasks where the parent solves 60), not a fidelity bar.
+- **Context tested:** 4096.
+- **Known limitations:** Metal ran 52/52 layers and matched CPU top tokens at 143/143 single-row and 143/143 batched positions. All were within 0.5 nats. The identity test measured 4.95e-06 mean absolute logit difference relative to range (limit 0.001). On the same IDs including BOS, CPU llama.cpp `b344b48` matched 142/143 single-row top tokens, 143/143 within 0.5 nats on both sides. Four rank-8 LoRA updates with `--train-gpu` used Metal for all 417 tracked weights. CPU and Metal losses and adapter bytes matched, including a restart on Metal from the CPU checkpoint at step two. The adapter reloaded on Metal and changed the scores. In Chat Completions and Responses a JSON schema constrained the answer without changing the 61-token prompt. All 27 Kvist template cases matched the published text and token IDs under the documented BOS and date rules. Tokenization matched on 721 strings and 198,172 decodable vocabulary entries. The vocabulary comparison omits partial UTF-8 fragments.
+- **Still missing:** Longer-context Metal validation and a task-level Metal evaluation.
+- **Evidence:** [MANUAL.md#published-artifacts](../MANUAL.md#published-artifacts), [docs/compat-reports/metal-training/xyntetik-kvist-14b-q8_0/gold-metal-8.json](compat-reports/metal-training/xyntetik-kvist-14b-q8_0/gold-metal-8.json).
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.5.1 on 2026-10-24.
 - **CPU:** ☐ not run
 - **CUDA:** ✅ v1.5.1 2026-10-24 on linux-x86_64-cuda at commit `a3a741236eb0`, output sha256 `c89c26e516c5d4dd`, [pin](../tests/compatibility/tier-smoke/xyntetik-kvist-14b-q8_0.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ☐ not run
-- **LoRA training:** supported (runner 1.5.1, 2026-10-24).
-- **LoRA adapter serving:** supported (runner 1.5.1, 2026-10-24).
+- **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `62a8dcbd6141`, output sha256 `c89c26e516c5d4dd`, [pin](../tests/compatibility/tier-smoke/xyntetik-kvist-14b-q8_0.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-20).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-20).
 
 <a id="upcoming"></a>
 ## Upcoming, planned and not supported yet
