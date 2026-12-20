@@ -12121,7 +12121,7 @@
       "model": "Qwen3.6-35B-A3B (Qwen)",
       "family": "Qwen 3.6",
       "tier": "tier2",
-      "claim": "Text path, bartowski's standard Q4_K_M of Qwen's Qwen3.6-35B-A3B, which passes the fidelity bar by a hair: against Qwen's BF16 parent computed in float32 it reads 0.0475 mean KLD and 97.2% margin-qualified top-1 (bars 0.05 and 97%, 300 positions, CPU); the Q8_0 reads 0.0349 / 99.1%.",
+      "claim": "Text only. On bartowski’s Q4_K_M, single-row Metal passed the original 300-position publisher check and batched Metal missed the KLD limit. On 2,000 positions both Metal modes and batched CPU exceeded that limit.",
       "architecture": "qwen35moe",
       "upstream": {
         "checkpoint": "Qwen/Qwen3.6-35B-A3B",
@@ -12147,16 +12147,21 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "Both bartowski files against Qwen's BF16 parent at 995ad96e computed in float32 on the CPU (transformers 5.16.1 Qwen3_5MoeForCausalLM, float32 arithmetic cast at use per decoder block, gold-logits.py, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, the Runner sides from CPU score files at a9eaca5f): Q4_K_M 0.0475 mean KLD / 89.0% top-1 / 97.2% margin-qualified, Q8_0 0.0349 / 94.7% / 99.1%. Tokenizer 0/721 corpus strings and 0/247,091 vocabulary entries against Qwen's tokenizer.json, template conformance 23/23 in text and tokens against the file's own chat_template.jinja (the repository's bytes). Record: docs/compat-reports/qwen3.6-35b-a3b-reference-2026-10-31/README.md.",
+        "anchor": "New comparison against Qwen’s BF16 checkpoint at 995ad96e in CPU float32 with Transformers 5.16.1 and SDPA. Over the original 300 positions, single-row Metal met both thresholds (mean KLD 0.045569, 209/214 high-margin matches). Batched Metal missed on divergence (0.09656, 209/214). Over 2,000 positions single-row Metal, batched Metal and batched CPU all exceeded the 0.05 limit (mean KLD 0.072603, 0.075996 and 0.07265 respectively). Replaying the publisher’s expert selections on Metal gave 0.0397718 on that sample. This diagnostic uses information unavailable to independent generation. Earlier comparison follows. Both bartowski files against Qwen's BF16 parent at 995ad96e computed in float32 on the CPU (transformers 5.16.1 Qwen3_5MoeForCausalLM, float32 arithmetic cast at use per decoder block, gold-logits.py, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, the Runner sides from CPU score files at a9eaca5f): Q4_K_M 0.0475 mean KLD / 89.0% top-1 / 97.2% margin-qualified, Q8_0 0.0349 / 94.7% / 99.1%. Tokenizer 0/721 corpus strings and 0/247,091 vocabulary entries against Qwen's tokenizer.json, template conformance 23/23 in text and tokens against the file's own chat_template.jinja (the repository's bytes). Record: docs/compat-reports/qwen3.6-35b-a3b-reference-2026-10-31/README.md.",
         "context": 4096,
-        "limitations": "CPU and CUDA for this file (CUDA since R4.27 A2, measured on a CUDA MIG slice, 1g.24gb, sm_120, with all 40 blocks on the device: its tier-smoke output is byte-identical to the CPU's); Metal runs qwen35moe on toy models only (make test-metal-qwen35moe), since this file (22.3 GB) has not been run on a Mac that holds it. Text only: the vision tower Qwen ships beside it is not loaded. --mtp drafts from the file's NextN head with output unchanged, but is slower than plain decoding on the CPU (20.1 against 26.4 tok/s). Licence: Apache-2.0.",
+        "limitations": "CPU, CUDA and Metal for this file (CUDA since R4.27 A2, measured on a CUDA MIG slice, 1g.24gb, sm_120, with all 40 blocks on the device: its tier-smoke output is byte-identical to the CPU's). Text only: the vision tower Qwen ships beside it is not loaded. --mtp drafts from the file's NextN head with output unchanged, but is slower than plain decoding on the CPU (20.1 against 26.4 tok/s). Licence: Apache-2.0. Metal ran all 40 blocks, including routing and the experts. Mean absolute logit error divided by the mean logit range was 4.01e-06 with independent routing and 4.01e-06 with the CPU choices fixed (pinned limit 0.001). The device chose different experts in 0/30,400 slots. On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 0.00154). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 139/143 positions exactly and 143/143 within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 4,210 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "docs/compat-reports/qwen35moe-cuda-2026-11-05/README.md",
           "docs/compat-reports/qwen3.6-35b-a3b-reference-2026-10-31/README.md",
           "docs/compat-reports/qwen35moe-toy-2026-10-30/README.md",
-          "tests/compatibility/coverage.json"
+          "tests/compatibility/coverage.json",
+          "docs/compat-reports/metal-training/qwen3.6-35b-a3b-q4_k_m/gold-metal.json",
+          "docs/compat-reports/metal-training/qwen3.6-35b-a3b-q4_k_m/gold-controls.json",
+          "docs/compat-reports/metal-training/qwen3.6-35b-a3b-q4_k_m/gold-metal-2000.json",
+          "docs/compat-reports/metal-training/qwen3.6-35b-a3b-q4_k_m/gold-controls-2000.json",
+          "docs/compat-reports/metal-training/qwen3.6-35b-a3b-q4_k_m/README.md"
         ],
-        "missing": "A Metal run on a Mac that holds the file, and the Windows CUDA host's cells (not run: no CUDA consumer host); task quality and the tool protocol on the real checkpoint (the parser is pinned on fixtures only)."
+        "missing": "The Windows CUDA host's cells (not run: no CUDA consumer host); task quality and the tool protocol on the real checkpoint (the parser is pinned on fixtures only)."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -12202,9 +12207,33 @@
           "evidence": "tests/compatibility/tier-smoke/qwen3.6-35b-a3b-q4_k_m.linux-x86_64-cuda.cuda.txt"
         },
         "metal": {
-          "kind": "limit",
-          "reason": "Not measured: Metal runs qwen35moe on toy models (make test-metal-qwen35moe, to the CPU's logits at 1e-5), but this file (22.3 GB) has not been run on a Mac that holds it.",
-          "matrix": "MANUAL.md#support-matrix"
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-20",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "2eb029a724425c23935254631c222d349556b825",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "f3a25e63edc8ebf782ae5bb9ede7de145de7761ed2bcc1cb407cd7c1a9e384e2",
+          "ran": "runner -m Qwen_Qwen3.6-35B-A3B-Q4_K_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen3.6-35b-a3b-q4_k_m.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "f0dc0b4e99a5fd38a219058b94524872155ae00d9fa5982ef184772b7960d463",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "2eb029a724425c23935254631c222d349556b825",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
         }
       },
       "transitions": [
@@ -12223,15 +12252,20 @@
       ],
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "MoE on a Gated DeltaNet model"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.13.0",
-        "date": "2026-11-05"
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
+      },
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-20",
+        "runner_version": "1.26.0"
       }
     },
     {
