@@ -5942,8 +5942,16 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
     if (!strcmp(rt->m.arch, "qwen4exp")) {
         const char *tg = getenv("RUNNER_TRAIN_GPU");
         const char *refusal = NULL;
+#ifdef RUNNER_GPU_METAL
+        // The inference backend stays off. Only --train-gpu starts the Metal training context.
+        if (o->gpu_requested)
+            refusal = "requires a CPU-only model load (use --gpu off with --train-gpu)";
+        else if (!o->train_gpu && tg && *tg && strcmp(tg, "0"))
+            refusal = "cannot use the CUDA assist on Metal (unset RUNNER_TRAIN_GPU and use --train-gpu)";
+#else
         if (o->train_gpu || o->gpu_requested || (tg && *tg && strcmp(tg, "0")))
             refusal = "is CPU-only (use --gpu off without --train-gpu or RUNNER_TRAIN_GPU)";
+#endif
         else if (o->mtp_on || rt->m.mtp_ready)
             refusal = "does not use MTP (omit --mtp and --mtp-file)";
         else if (o->train_full)

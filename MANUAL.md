@@ -3500,17 +3500,27 @@ examples, one completion shared by more than half of them, `--lr` above twice th
 default, short completions without an end-of-turn token; see
 [Train the GGUF you actually serve](#train-the-gguf-you-actually-serve)).
 
-**Qwen4 CPU LoRA.** A checked `qwen4exp` text export can train with
+**Qwen4 LoRA on CPU and Metal.** A checked `qwen4exp` text export can train with
 `runner train DATA -m MODEL --gpu off` using next-token cross-entropy.
 Adapters attach to the Gated DeltaNet projections and attention Q, K, V and
 output projections, including the gate rows interleaved with Q. The base
 weights, expert routers, PLE table and sparse attention indexer stay frozen.
 The backward uses each row's selected groups and the incomplete tail from
 the forward. KV defaults to f16. Use `--kv-f32` with `runner train` or
-`--train-kv-f32` with `--train` for f32 KV on the CPU. MTP, full-weight
-training, teacher distillation, DPO and device training are refused. Check
-the file with `--info adapter --gpu off`. Training records support exact
-checkpoint resume and segment replay on the same binary.
+`--train-kv-f32` with `--train` for f32 KV on the CPU.
+
+On Metal, use `runner train DATA -m MODEL --gpu off --train-gpu`.
+`--gpu off` keeps the inference backend off while `--train-gpu` runs the
+supported weight products on Metal. A smaller `--gpu-budget` can leave
+some weights on the CPU. The training receipt counts both placements.
+The CPU handles the recurrence, attention, residual streams and optimizer.
+The checkpoint tests resume in both directions between CPU and Metal.
+
+Training uses the main model. Omit `--mtp` and `--mtp-file` even if the
+file contains a draft head. Check the same configuration with
+`--info adapter --gpu off`. Runner refuses training with a loaded draft
+head, full-weight updates, teacher distillation, DPO and CUDA device
+training on this family. The CUDA assist `RUNNER_TRAIN_GPU` is unavailable.
 
 `--info fit --gpu off --train-ctx N --lora-rank R` estimates the additional
 CPU training workspace, including the four-stream activation tape, PLE and

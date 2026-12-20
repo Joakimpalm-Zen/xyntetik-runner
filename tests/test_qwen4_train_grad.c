@@ -228,9 +228,14 @@ static bool mixer_direction(model_t *m, const int32_t *tokens, int l, int slot, 
 
 static bool mixer_gradient(model_t *m, const int32_t *tokens, const char *adapter) {
     if (m->n_expert != 256 || m->n_expert_used != 8 || !model_lora_load(m, adapter, 1.0f)) return false;
+    // Device runs keep the original scales so the expert products also run on Metal.
+    bool device = false;
+#ifdef RUNNER_GPU_METAL
+    device = getenv("RUNNER_TEST_TRAIN_DEV") != NULL;
+#endif
     // Strengthen both mixture derivatives on the small fixture. Keep each
     // tensor's original codes and exercise the real per-tensor scale path.
-    for (int l = 0; l < m->n_layer; l++) {
+    for (int l = 0; !device && l < m->n_layer; l++) {
         layer_t *ly = &m->layers[l];
         ly->ffn_gate_inp->scale *= 4.0f;
         ly->ffn_gate_exps->scale *= 8.0f;
@@ -242,8 +247,30 @@ static bool mixer_gradient(model_t *m, const int32_t *tokens, const char *adapte
         ly->ffn_gate_inp_shexp->scale *= 8.0f;
     }
     double taped = 0.0, solo = 0.0;
-    bool ok = model_lora_backward(m, tokens, MIX_T, &taped) &&
-              model_seq_nll(m, tokens, MIX_T, NULL, &solo) && taped == solo;
+#ifdef RUNNER_GPU_METAL
+    if (device) {
+        if (!gpu_train_init(m)) return false;
+        m->train_dev = true;
+    }
+#endif
+    bool ok = model_lora_backward(m, tokens, MIX_T, &taped);
+#ifdef RUNNER_GPU_METAL
+    // Compare the device-assisted derivative to finite differences on the CPU.
+    if (m->train_dev) {
+        double f, t, kf, kt;
+        long nf, nt;
+        gpu_train_prof(m, &f, &nf, &t, &nt, &kf, &kt);
+        printf("Metal training products: %ld forward and %ld transposed\n", nf, nt);
+        int on_device, on_cpu;
+        size_t dev, host, budget;
+        bool limited;
+        gpu_train_placement(m, &on_device, &dev, &on_cpu, &host, &budget, &limited);
+        ok = ok && nf > 0 && nt > 0 && on_device > 0 && on_cpu == 0;
+        m->train_dev = false;
+        gpu_train_free(m);
+    }
+#endif
+    ok = ok && model_seq_nll(m, tokens, MIX_T, NULL, &solo) && taped == solo;
     if (!ok) fprintf(stderr, "Qwen4 mixer tape loss %.10g, solo loss %.10g\n", taped, solo);
     int checks = 0;
     for (int l = 0; ok && l < m->n_layer; l++) {
@@ -277,7 +304,7 @@ static bool metal_refuses_cpu_training(const char *path) {
     if (!model_load(&m, path, &p)) return false;
     bool metal = !strcmp(model_backend_name(&m), "metal");
     bool refused = !model_lora_train_supported(&m, why, sizeof why) &&
-                   strstr(why, "Qwen4 LoRA training is CPU-only");
+                   strstr(why, "requires a CPU-only model load");
     model_free(&m);
     if (!cpu || !metal || !refused)
         fprintf(stderr, "Qwen4 LoRA admission: CPU supported %d, Metal active %d, refusal %d (%s)\n",

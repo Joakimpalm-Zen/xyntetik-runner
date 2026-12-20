@@ -120,6 +120,21 @@ def test_cpu_adapter_training_past_the_qsa_budget(runner_bin, sparse, tmp_path, 
     ((), "CPU-only"),  # the transposed-product CUDA assist
 ])
 def test_cpu_training_refuses_unsupported_modes(runner_bin, sparse, tmp_path, extra, reason):
+    if extra in (("--train-gpu",), ()):
+        caps = json.loads(subprocess.check_output([runner_bin, "--caps"]))
+        if (caps.get("gpu") or {}).get("backend") == "metal":
+            if extra:
+                data = tmp_path / "train.txt"
+                data.write_text(TEXT, encoding="utf-8")
+                adapter = tmp_path / "trained.gguf"
+                rc, _, err = run(runner_bin, sparse, "--gpu", "off", "-c", "32", "-t", "2",
+                                 "--train", data, "--train-ctx", "20", "--train-steps", "1",
+                                 "--train-out", adapter, *extra, **NO_DEVICE)
+                assert rc == 0, err
+                prod = json.loads(adapter.with_suffix(".gguf.train.json").read_bytes())["products"]
+                assert prod["device"] == "metal" and prod["tensors_on_device"] > 0
+                return
+            reason = "unset RUNNER_TRAIN_GPU"
     env = dict(NO_DEVICE)
     if not extra:
         env["RUNNER_TRAIN_GPU"] = "1"

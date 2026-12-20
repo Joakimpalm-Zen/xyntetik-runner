@@ -5,6 +5,8 @@
   [LoRA training](docs/lora.md#training-on-the-gpu---train-gpu) with `--train-gpu` now
   runs supported forward and backward weight products on Metal. The training
   record reports the split between Metal and CPU. AdamW stays on CPU.
+  On Qwen4 text exports, `--gpu off --train-gpu` runs the LoRA weight
+  products on Metal. Training uses the main model with drafting disabled.
   OLMo 2 and 3 support LoRA training on Metal. Cross-entropy and DPO training can use
   `--kv-f32` to keep attention keys and values in f32 on the host
   while Metal computes the weight products. Runner rejects a conflicting

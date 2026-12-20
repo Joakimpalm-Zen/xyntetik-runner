@@ -4650,6 +4650,13 @@ test-metal-qwen4: runner
 ifeq ($(GPU_BACKEND_DEF),-DRUNNER_GPU_METAL)
 test-metal-qwen4: $(TEST_QWEN4_TRAIN_GRAD)
 	env -u RUNNER_QWEN4_METAL RUNNER_ALLOW_UNVERIFIED_QWEN4=1 ./$(TEST_QWEN4_TRAIN_GRAD) $(QWEN4_TRAIN_TOY)-sparse.gguf metal-admission
+	RUNNER_TEST_TRAIN_DEV=1 RUNNER_ALLOW_UNVERIFIED_QWEN4=1 RUNNER_MOE_REPLAY=$(QWEN4_TRAIN_TOY)-routes.jsonl \
+	    ./$(TEST_QWEN4_TRAIN_GRAD) $(QWEN4_TRAIN_TOY)-split.gguf $(QWEN4_TRAIN_TOY)-adapter.full.gguf
+	RUNNER_TEST_TRAIN_DEV=1 RUNNER_ALLOW_UNVERIFIED_QWEN4=1 RUNNER_MOE_REPLAY=$(QWEN4_TRAIN_TOY)-routes.jsonl RUNNER_TRAIN_ROWS=5 \
+	    ./$(TEST_QWEN4_TRAIN_GRAD) $(QWEN4_TRAIN_TOY)-fused.gguf $(QWEN4_TRAIN_TOY)-adapter.full.gguf
+	RUNNER_TEST_TRAIN_DEV=1 RUNNER_ALLOW_UNVERIFIED_QWEN4=1 RUNNER_MOE_REPLAY=$(QWEN4_TRAIN_TOY)-routes.jsonl RUNNER_TRAIN_ROWS=5 \
+	    RUNNER_QSA_REPLAY=$(QWEN4_TRAIN_TOY)-qsa \
+	    ./$(TEST_QWEN4_TRAIN_GRAD) $(QWEN4_TRAIN_TOY)-sparse.gguf $(QWEN4_TRAIN_TOY)-adapter.full.gguf sparse
 	$(PYTHON) -m pytest -q -rs --junitxml=.build/ci/metal-qwen4.xml tests/test_metal_qwen4.py
 	$(PYTHON) scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/metal-qwen4.xml
 else
@@ -5995,6 +6002,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_qwen4_qsa.py \
     tests/test_qwen4_reference.py \
     tests/test_qwen4_reference_compare.py \
+    tests/test_qwen4_train_metal.py \
     tests/test_reasoning_budget.py \
     tests/test_reasoning_reserve.py \
     tests/test_reasoning_sampling.py \

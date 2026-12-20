@@ -14990,7 +14990,12 @@ static void lffn_pool(model_t *m, int kind, int T, int nff, const float *g,
 }
 
 static const char *qwen4_lora_refusal(const model_t *m) {
+#ifdef RUNNER_GPU_METAL
+    // Metal runs the training products separately from the inference backend.
+    if (model_uses_gpu(m)) return "Qwen4 LoRA training requires a CPU-only model load (use --gpu off with --train-gpu)";
+#else
     if (model_uses_gpu(m) || m->train_gpu || m->train_dev) return "Qwen4 LoRA training is CPU-only (use --gpu off)";
+#endif
     if (m->mtp_ready) return "Qwen4 LoRA training does not use MTP (omit --mtp and --mtp-file)";
     if (m->kv_q8 || m->kv_split || m->kv_fp4) return "Qwen4 LoRA training requires f16 or f32 KV";
     if (m->hc_count != 4 || m->n_removed || m->ffn_act != ACT_SILU ||

@@ -1155,14 +1155,17 @@ The [gradient tests](../tests/test_deepseek2_autograd.py) compare each
 adapter matrix to PyTorch autograd. Models with a split query projection
 (`attn_q_a` and `attn_q_b`) cannot train.
 
-On supported Qwen4 text exports (`qwen4exp`), CPU cross-entropy LoRA adapts
+On supported Qwen4 text exports (`qwen4exp`), cross-entropy LoRA adapts
 the DeltaNet and full-attention mixer projections. The adjoints also pass
 through the four residual streams, Layer-1 PLE, the frozen experts and
 their router weights, and the gated shared expert. Each sparse attention
 row uses its forward selection, including its incomplete tail. Use f16
 or f32 KV. Check the estimated workspace in `--info fit` before increasing
-`--train-ctx`. Training uses the trunk and refuses MTP, full-weight updates,
-distillation, DPO and device training.
+`--train-ctx`. Load the model with `--gpu off`. Add `--train-gpu` on Metal
+to run weight products on the device. The CPU handles the recurrent and
+attention operations and the optimizer. Training uses the main model.
+Omit `--mtp` and `--mtp-file`. Runner refuses full-weight updates,
+distillation, DPO and CUDA device training for these exports.
 
 On Granite 4.0 H, LoRA trains the Mamba-2 input and output projections
 (`ssm_in` and `ssm_out`), attention and dense feed-forward projections.
