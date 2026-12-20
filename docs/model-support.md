@@ -779,12 +779,12 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Trinity Nano</b>, 1 model: CPU ✅ · CUDA n/a · Metal n/a · Train n/a</summary>
+<summary><b>Trinity Nano</b>, 1 model: CPU ✅ · CUDA n/a · Metal ✅ · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Trinity Nano</b></td></tr>
-<tr><td><a href="#trinity-nano-preview-q8_0"><code>Trinity-Nano-Preview-Q8_0.gguf</code></a></td><td nowrap>✅ 1.21.0<br>2026-11-21</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td>no: MoE router gating other than softmax</td></tr>
+<tr><td><a href="#trinity-nano-preview-q8_0"><code>Trinity-Nano-Preview-Q8_0.gguf</code></a></td><td nowrap>✅ 1.21.0<br>2026-11-21</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/trinity-nano-preview-q8_0.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 </tbody>
 </table>
 </details>
@@ -3308,23 +3308,24 @@ mradermacher's Q8_0 of Stability AI's StableLM 2 1.6B Chat, under the Stability 
 <a id="trinity-nano-preview-q8_0"></a>
 ##### `Trinity-Nano-Preview-Q8_0.gguf`
 
-Arcee's Q8_0 of Trinity Nano Preview, text path, CPU only by admission: the one afmoe file Runner actively validates.
+Arcee's Q8_0 of Trinity Nano Preview runs on CPU and Metal for text, with LoRA training and serving.
 
 - **File:** `Trinity-Nano-Preview-Q8_0.gguf` (sha256 `5fcc2428c325e8b2035d280ff28c4c659ea240ce317a9536f230acfc352b79d1`, 6,531,428,640 bytes, from [arcee-ai/Trinity-Nano-Preview-GGUF](https://huggingface.co/arcee-ai/Trinity-Nano-Preview-GGUF) at revision `2aa08593b792`).
 - **Upstream checkpoint:** arcee-ai/Trinity-Nano-Preview.
 - **Quantization:** Q8_0.
 - **Licence:** `openmdw-1.1`, as the arcee-ai/Trinity-Nano-Preview model card states it.
 - **Features claimed:** text. A feature not listed is not claimed.
-- **Numerical anchor (a publisher float32 comparison exists):** This file against Arcee's float32 reference (1.5.0 golden pass, 2,000 positions): margin-qualified top-1 97.43%, mean KL 0.0626 (llama.cpp 97.80%, 0.0610); at bf16 both engines sit about 0.045 of mean KL from the publisher, a shared reproduction gap not yet explained.
-- **Context tested:** not recorded.
-- **Still missing:** Pinned output.
-- **Evidence:** [docs/golden-pass-2026-10-22.md](golden-pass-2026-10-22.md), [docs/model-evidence.md](model-evidence.md).
+- **Numerical anchor (a publisher float32 comparison exists):** Metal against Arcee's checkpoint at e2ef4a3b computed in float32 on CPU (Transformers 5.16.1, SDPA). Two 272-position windows of gold-corpus-2k at stride 15, starting at 8 and 15, used token IDs and the top 20 predictions. Transformers prepended BOS (ID 0), which the GGUF omits on raw text. The Metal comparison used the reference IDs including BOS. Single-row Metal scored 0.029828 mean KLD and 385/387 high-margin matches. Batched Metal scored 0.030165 mean KLD and 385/387 high-margin matches. Both met the 0.05 and 97% targets with a 0.5-nat margin. This file against Arcee's float32 reference (1.5.0 golden pass, 2,000 positions): margin-qualified top-1 97.43%, mean KL 0.0626 (llama.cpp 97.80%, 0.0610); at bf16 both engines sit about 0.045 of mean KL from the publisher, a shared reproduction gap not yet explained.
+- **Context tested:** 4608.
+- **Known limitations:** The short sample uses the file's normal tokenization. The publisher comparison explicitly supplies the reference token IDs. For the separate 143-position raw-text check without BOS, Metal ran 56/56 layers and matched CPU top tokens at 142/143 single-row and 138/143 batched positions. All were within 0.5 nats. The identity test measured 2.32e-05 mean absolute logit difference relative to range (limit 0.001). On the same IDs, CPU llama.cpp `b344b48` matched 128/143 single-row top tokens, 138/143 within 0.5 nats on both sides. Four rank-8 LoRA updates with `--train-gpu` used Metal for all 7238 tracked weights. CPU and Metal losses and adapter bytes matched, including a restart on Metal from the CPU checkpoint at step two. The adapter reloaded on Metal and changed the scores.
+- **Still missing:** Full-window validation and a CUDA device route.
+- **Evidence:** [docs/golden-pass-2026-10-22.md](golden-pass-2026-10-22.md), [docs/model-evidence.md](model-evidence.md), [docs/compat-reports/metal-training/trinity-nano-preview-q8_0/gold-metal-8.json](compat-reports/metal-training/trinity-nano-preview-q8_0/gold-metal-8.json), [docs/compat-reports/metal-training/trinity-nano-preview-q8_0/gold-metal-15.json](compat-reports/metal-training/trinity-nano-preview-q8_0/gold-metal-15.json).
 - **Validation run:** on linux-x86_64-cuda, cpu backend; last run 1.21.0 on 2026-11-21.
 - **CPU:** ✅ v1.21.0 2026-11-21 on linux-x86_64-cuda at commit `7b0d9e4cd938`, output sha256 `dd5cc4932b696923`, [pin](../tests/compatibility/tier-smoke/trinity-nano-preview-q8_0.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** [n/a](../MANUAL.md#support-matrix): afmoe (gated attention with sparse MoE) has no CUDA path; CUDA refuses it and the file runs on the CPU.
-- **Metal:** [n/a](../MANUAL.md#support-matrix): afmoe (gated attention with sparse MoE) has no Metal path; Metal refuses it and the file runs on the CPU.
-- **LoRA training:** no: MoE router gating other than softmax (runner 1.21.0, 2026-11-21).
-- **LoRA adapter serving:** supported (runner 1.21.0, 2026-11-21).
+- **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `101e27db191c`, output sha256 `b26e284a3452dbba`, [pin](../tests/compatibility/tier-smoke/trinity-nano-preview-q8_0.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-20).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-20).
 
 ### Xyntetik-Kvist-14B
 

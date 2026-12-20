@@ -1340,7 +1340,7 @@
       "model": "Trinity Nano",
       "family": "Trinity Nano",
       "tier": "tier2",
-      "claim": "Arcee's Q8_0 of Trinity Nano Preview, text path, CPU only by admission: the one afmoe file Runner actively validates.",
+      "claim": "Arcee's Q8_0 of Trinity Nano Preview runs on CPU and Metal for text, with LoRA training and serving.",
       "architecture": "afmoe",
       "upstream": {
         "checkpoint": "arcee-ai/Trinity-Nano-Preview",
@@ -1366,14 +1366,16 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "This file against Arcee's float32 reference (1.5.0 golden pass, 2,000 positions): margin-qualified top-1 97.43%, mean KL 0.0626 (llama.cpp 97.80%, 0.0610); at bf16 both engines sit about 0.045 of mean KL from the publisher, a shared reproduction gap not yet explained.",
-        "context": null,
-        "limitations": null,
+        "anchor": "Metal against Arcee's checkpoint at e2ef4a3b computed in float32 on CPU (Transformers 5.16.1, SDPA). Two 272-position windows of gold-corpus-2k at stride 15, starting at 8 and 15, used token IDs and the top 20 predictions. Transformers prepended BOS (ID 0), which the GGUF omits on raw text. The Metal comparison used the reference IDs including BOS. Single-row Metal scored 0.029828 mean KLD and 385/387 high-margin matches. Batched Metal scored 0.030165 mean KLD and 385/387 high-margin matches. Both met the 0.05 and 97% targets with a 0.5-nat margin. This file against Arcee's float32 reference (1.5.0 golden pass, 2,000 positions): margin-qualified top-1 97.43%, mean KL 0.0626 (llama.cpp 97.80%, 0.0610); at bf16 both engines sit about 0.045 of mean KL from the publisher, a shared reproduction gap not yet explained.",
+        "context": 4608,
+        "limitations": "The short sample uses the file's normal tokenization. The publisher comparison explicitly supplies the reference token IDs. For the separate 143-position raw-text check without BOS, Metal ran 56/56 layers and matched CPU top tokens at 142/143 single-row and 138/143 batched positions. All were within 0.5 nats. The identity test measured 2.32e-05 mean absolute logit difference relative to range (limit 0.001). On the same IDs, CPU llama.cpp `b344b48` matched 128/143 single-row top tokens, 138/143 within 0.5 nats on both sides. Four rank-8 LoRA updates with `--train-gpu` used Metal for all 7238 tracked weights. CPU and Metal losses and adapter bytes matched, including a restart on Metal from the CPU checkpoint at step two. The adapter reloaded on Metal and changed the scores.",
         "evidence": [
           "docs/golden-pass-2026-10-22.md",
-          "docs/model-evidence.md"
+          "docs/model-evidence.md",
+          "docs/compat-reports/metal-training/trinity-nano-preview-q8_0/gold-metal-8.json",
+          "docs/compat-reports/metal-training/trinity-nano-preview-q8_0/gold-metal-15.json"
         ],
-        "missing": "Pinned output."
+        "missing": "Full-window validation and a CUDA device route."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -1411,22 +1413,46 @@
           "matrix": "MANUAL.md#support-matrix"
         },
         "metal": {
-          "kind": "limit",
-          "reason": "afmoe (gated attention with sparse MoE) has no Metal path; Metal refuses it and the file runs on the CPU.",
-          "matrix": "MANUAL.md#support-matrix"
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-20",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "101e27db191cbff8015b67e7538c6f25837485b2",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "b26e284a3452dbbafff6653a45966966cb5d9e42ba9503bd01d202f7b224ea96",
+          "ran": "env RUNNER_GPU_FALLBACK=fail runner -m Trinity-Nano-Preview-Q8_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/trinity-nano-preview-q8_0.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "2f532d588f86633a4963ebf41e9a65a5dfb7c990cac491d765656f5d98f84596",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "101e27db191cbff8015b67e7538c6f25837485b2",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
         }
       },
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "MoE router gating other than softmax"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.21.0",
-        "date": "2026-11-21"
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
       },
       "transitions": [
         {
@@ -1441,7 +1467,12 @@
           "reason": "Policy decision 2026-10-27: Tier 1 follows pull; this is its publisher's file and the repository's downloads are the publisher's. Maintained on report; its records stay as dated evidence.",
           "last_validated_release": "1.5.1"
         }
-      ]
+      ],
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-20",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "qwen3.8-27b-gsq-rco-iq3_s-recovered",
