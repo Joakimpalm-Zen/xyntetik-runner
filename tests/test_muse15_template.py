@@ -118,12 +118,16 @@ def test_dates_and_deferral_are_kwargs_of_the_chat_surface(muse15):
     assert status == 400 and "current_date" in _message(doc), (status, doc)
 
 
-def test_a_namespace_declaration_is_refused_and_a_function_is_not(muse15):
+def test_a_namespace_declaration_is_served_and_an_ambiguous_one_refused(muse15):
+    # the template renders namespaces and the members are called as NS.MEMBER (test_muse15_serving.py has the calls)
     ns = [{"type": "namespace", "name": "files", "tools": [{"name": "read", "parameters": {"type": "object"}}]}]
     status, doc = _post(muse15, "/v1/chat/completions", tools=ns)
-    assert status == 400 and 'tools[].type must be "function"' in _message(doc), (status, doc)
+    assert status == 200, doc
     status, doc = _post(muse15, "/v1/chat/completions", tools=TOOLS)
     assert status == 200, doc
+    bad = [{"type": "namespace", "name": "a.b", "tools": [{"name": "read"}]}]
+    status, doc = _post(muse15, "/v1/chat/completions", tools=bad)
+    assert status == 400 and "namespace needs a name without '.'" in _message(doc), (status, doc)
 
 
 def test_what_the_renderer_cannot_write_is_a_named_400(muse15):

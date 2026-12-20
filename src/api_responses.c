@@ -20,7 +20,7 @@
 // compiler a second shape (and risk the chat path with it), the flat form is
 // re-serialised into the nested one and re-parsed. Returns an owned jv the
 // caller frees, or NULL with err set.
-static jv *responses_tools(jv *tools, char *err, int errcap, bool *oom) {
+static jv *responses_tools(jv *tools, bool keep_ns, char *err, int errcap, bool *oom) {
     if (!tools || tools->type == J_NULL) return NULL;
     if (tools->type != J_ARR) {
         snprintf(err, errcap, "tools must be an array");
@@ -29,8 +29,8 @@ static jv *responses_tools(jv *tools, char *err, int errcap, bool *oom) {
     sbuf b = {0};
     sb_lit(&b, "[");
     int emitted = 0;
-    // one level of `namespace` nesting is flattened, so the loop walks the
-    // outer list and, for a namespace, its inner list
+    // Muse 1.5 renders the namespace and addresses its members by full name.
+    // Other templates receive the group's functions at the top level.
     for (int i = 0; i < tools->n; i++) {
         jv *outer = tools->items[i];
         if (!outer || outer->type != J_OBJ) {
@@ -46,9 +46,6 @@ static jv *responses_tools(jv *tools, char *err, int errcap, bool *oom) {
         const char *otype = jv_str(jv_get(outer, "type"), "function");
         jv *group = NULL;
         if (!strcmp(otype, "namespace")) {
-            // Codex groups related function tools under a namespace entry. A
-            // namespace is a container, not a tool, so it is flattened rather
-            // than refused: every leaf is a local function after all.
             group = jv_get(outer, "tools");
             if (!group || group->type != J_ARR) {
                 snprintf(err, errcap,
@@ -56,6 +53,20 @@ static jv *responses_tools(jv *tools, char *err, int errcap, bool *oom) {
                 free(b.s);
                 return NULL;
             }
+        }
+        int members = 0;
+        bool preserve = keep_ns && group;
+        if (preserve) {
+            if (emitted++) sb_lit(&b, ",");
+            sb_lit(&b, "{\"type\":\"namespace\"");
+            static const char *const keys[] = { "name", "description", "defer_loading" };
+            for (size_t j = 0; j < sizeof keys / sizeof *keys; j++) {
+                jv *v = jv_get(outer, keys[j]);
+                if (!v) continue;
+                sb_fmt(&b, ",\"%s\":", keys[j]);
+                jv_dump(v, &b);
+            }
+            sb_lit(&b, ",\"tools\":[");
         }
         int inner_n = group ? group->n : 1;
         for (int k = 0; k < inner_n; k++) {
@@ -87,7 +98,7 @@ static jv *responses_tools(jv *tools, char *err, int errcap, bool *oom) {
             }
             // already nested (a client reusing its chat tool definitions)
             jv *nested = jv_get(t, "function");
-            if (emitted++) sb_lit(&b, ",");
+            if (preserve ? members++ : emitted++) sb_lit(&b, ",");
             sb_lit(&b, "{\"type\":\"function\",\"function\":");
             if (nested && nested->type == J_OBJ) {
                 jv_dump(nested, &b);
@@ -99,10 +110,13 @@ static jv *responses_tools(jv *tools, char *err, int errcap, bool *oom) {
                 if (desc) { sb_lit(&b, ",\"description\":"); jv_dump(desc, &b); }
                 jv *params = jv_get(t, "parameters");
                 if (params) { sb_lit(&b, ",\"parameters\":"); jv_dump(params, &b); }
+                jv *defer = keep_ns ? jv_get(t, "defer_loading") : NULL;
+                if (defer) { sb_lit(&b, ",\"defer_loading\":"); jv_dump(defer, &b); }
                 sb_lit(&b, "}");
             }
             sb_lit(&b, "}");
         }
+        if (preserve) sb_lit(&b, "]}");
     }
     sb_lit(&b, "]");
     if (b.failed || !b.s) {
@@ -113,12 +127,28 @@ static jv *responses_tools(jv *tools, char *err, int errcap, bool *oom) {
     }
     jv *out = json_parse(b.s, b.n);
     free(b.s);
-    if (!out) snprintf(err, errcap, "tools did not translate to a valid shape");
+    if (!out) { *oom = true; snprintf(err, errcap, "out of memory translating tools"); }
     return out;
 }
 
+// Muse-Glimmer-1.5: a replayed call or a named tool_choice that names a namespace member ({"name": "read",
+// "namespace": "files"}) is the member's full name, "files.read", owned by the caller; NULL with no namespace (the
+// name stands as given, dots and all), or with *bad for a namespace that cannot name one.
+static char *m15_qualified_name(jv *item, bool *bad, bool *oom) {
+    *bad = false;
+    jv *nsv = jv_get(item, "namespace");
+    if (!nsv || nsv->type == J_NULL) return NULL;
+    const char *ns = jv_str(nsv, NULL), *nm = jv_str(jv_get(item, "name"), NULL);
+    if (!ns || !*ns || strchr(ns, '.') || !nm || !*nm || strchr(nm, '.')) { *bad = true; return NULL; }
+    size_t n = strlen(ns) + 1 + strlen(nm) + 1;
+    char *q = malloc(n);
+    if (q) snprintf(q, n, "%s.%s", ns, nm);
+    else *oom = true;
+    return q;
+}
+
 // tool_choice, likewise: the named form is flat here and nested in chat.
-static jv *responses_tool_choice(jv *tc, char *err, int errcap, bool *oom) {
+static jv *responses_tool_choice(jv *tc, const jv *ns_tools, char *err, int errcap, bool *oom) {
     if (!tc || tc->type != J_OBJ) return NULL; // strings pass through unchanged
     const char *type = jv_str(jv_get(tc, "type"), NULL);
     const char *name = jv_str(jv_get(tc, "name"), NULL);
@@ -127,9 +157,21 @@ static jv *responses_tool_choice(jv *tc, char *err, int errcap, bool *oom) {
                  "tool_choice object must be {\"type\":\"function\",\"name\":...}");
         return NULL;
     }
+    bool bad = false;
+    char *full = ns_tools ? m15_qualified_name(tc, &bad, oom) : NULL;
+    if (*oom) { snprintf(err, errcap, "out of memory translating tool_choice"); return NULL; }
+    const char *ns = NULL, *member = NULL;
+    size_t ns_n = 0;
+    if (bad || (full && !muse15_ns_split(ns_tools, full, &ns, &ns_n, &member))) {
+        free(full);
+        snprintf(err, errcap, "tool_choice.namespace must identify a declared namespace member");
+        return NULL;
+    }
+    if (full) name = full;
     sbuf b = {0};
     sb_lit(&b, "{\"type\":\"function\",\"function\":{\"name\":\"");
     sb_esc(&b, name, strlen(name));
+    free(full);
     sb_lit(&b, "\"}}");
     jv *out = b.failed || !b.s ? NULL : json_parse(b.s, b.n);
     free(b.s);
@@ -293,14 +335,14 @@ static char *responses_item_text(jv *item, int tmpl, const char **role,
     return b.s;
 }
 
-static const char *responses_call_name(jv *items, int before, const char *id) {
+static const char *responses_call_name(jv *items, int before, const char *id, char **qualified) {
     if (!items || items->type != J_ARR || !id) return NULL;
     for (int i = 0; i < before; i++) {
         jv *item = items->items[i];
         if (strcmp(jv_str(jv_get(item, "type"), ""), "function_call")) continue;
         const char *call_id = jv_str(jv_get(item, "call_id"), NULL);
         if (call_id && !strcmp(call_id, id))
-            return jv_str(jv_get(item, "name"), NULL);
+            return qualified && qualified[i] ? qualified[i] : jv_str(jv_get(item, "name"), NULL);
     }
     return NULL;
 }
@@ -759,28 +801,40 @@ void handle_responses(slot_t *s, sock_t fd, jv *req) {
     // them), and one had drifted: "no input content" freed the list of owned
     // strings and not the strings (R6.68.43).
     jv *tools = NULL, *choice_owned = NULL;
+    // Muse-Glimmer-1.5's namespace members as callable functions (NS.MEMBER), for the envelope, and the qualified
+    // names its replayed calls and results go by; the renderer reads `tools`, namespaces and all
+    jv *m15_flat = NULL;
+    char **m15_owned = NULL;
+    int n_m15 = 0;
     tool_envelope env = {0};
     sbuf ts = {0};
     chat_msg *cm = NULL;
     char **owned = NULL;
     int n_own = 0;
     char *prompt = NULL;
-    tools = responses_tools(jv_get(req, "tools"), terr, sizeof(terr), &oom);
+    tools = responses_tools(jv_get(req, "tools"), s->tmpl == TMPL_MUSE15, terr, sizeof terr, &oom);
     if (jv_get(req, "tools") && jv_get(req, "tools")->type != J_NULL && !tools) {
         send_error(fd, oom ? 500 : 400, terr);
         goto out;
     }
+    if (s->tmpl == TMPL_MUSE15) {
+        char why[200];
+        int error = 0;
+        m15_flat = muse15_flatten_tools(tools, why, sizeof why, &error);
+        if (error) { send_error(fd, error, why); goto out; }
+    }
+    jv *env_tools = m15_flat ? m15_flat : tools;
     {
         char why[480];
-        if (!template_tools_check(s->tmpl, tools, why, sizeof why)) {
+        if (!template_tools_check(s->tmpl, env_tools, why, sizeof why)) {
             send_error(fd, 400, why);
             goto out;
         }
     }
     jv *choice_raw = jv_get(req, "tool_choice");
     if (choice_raw && choice_raw->type == J_OBJ) {
-        choice_owned = responses_tool_choice(choice_raw, terr, sizeof(terr),
-                                             &oom);
+        choice_owned = responses_tool_choice(choice_raw, s->tmpl == TMPL_MUSE15 ? jv_get(req, "tools") : NULL,
+                                             terr, sizeof terr, &oom);
         if (!choice_owned) {
             send_error(fd, oom ? 500 : 400, terr);
             goto out;
@@ -800,7 +854,7 @@ void handle_responses(slot_t *s, sock_t fd, jv *req) {
         send_error(fd, 400, "parallel_tool_calls must be a boolean");
         goto out;
     }
-    int rc = tool_envelope_build_ex(tools, choice_owned ? choice_owned : choice_raw,
+    int rc = tool_envelope_build_ex(env_tools, choice_owned ? choice_owned : choice_raw,
                                     final_schema, parallel, &env, terr, sizeof(terr));
     if (rc < 0) {
         send_error(fd, rc == TOOL_ENVELOPE_OOM ? 500 : 400, terr);
@@ -814,8 +868,9 @@ void handle_responses(slot_t *s, sock_t fd, jv *req) {
     // run_completion; owns_tools stays false.
     bool native_decl = false;
     const jv *native_tools = tool_decl_native(s->tmpl, strict,
-                                              /*atem_tool_calling=*/true, tools,
+                                              /*atem_tool_calling=*/true, env_tools,
                                               &env, &native_decl);
+    if (m15_flat && native_tools) native_tools = tools;   // the declarations, namespaces and all, are rendered
     // assemble the turns: tool system turn, then `instructions` as a system
     // message, then the input items in order
     int n_items = input->type == J_ARR ? input->n : 1;
@@ -942,10 +997,34 @@ void handle_responses(slot_t *s, sock_t fd, jv *req) {
             // the field that would fix it. Never invent one, and never drop
             // the turn.
             const char *call_name = NULL;
-            if (is_call) {
+            if (is_call && s->tmpl == TMPL_MUSE15) {
+                // Muse-Glimmer-1.5: a call made to a namespace member goes by its full name (files.read)
+                bool bad = false;
+                char *q = m15_qualified_name(input->items[i], &bad, &oom);
+                if (oom) { send_error(fd, 500, "out of memory qualifying function_call"); goto out; }
+                if (bad) {
+                    send_error(fd, 400, "a function_call's namespace must name a namespace (no '.') and carry a "
+                                        "name");
+                    goto out;
+                }
+                // History may contain tools that are no longer offered. A plain function with
+                // the same full name, however, would change the recipient of the replay.
+                for (int k = 0; q && tools && k < tools->n; k++) {
+                    jv *fn = jv_get(tools->items[k], "function");
+                    if (fn && !strcmp(q, jv_str(jv_get(fn, "name"), ""))) {
+                        free(q);
+                        send_error(fd, 400, "function_call namespace conflicts with a plain function");
+                        goto out;
+                    }
+                }
+                if (q && !m15_owned) m15_owned = calloc((size_t)n_items, sizeof *m15_owned);
+                if (q && !m15_owned) { free(q); send_error(fd, 500, "out of memory building responses prompt"); goto out; }
+                if (q) { m15_owned[i] = q; n_m15 = i + 1; call_name = q; }
+            }
+            if (is_call && !call_name) {
                 call_name = jv_str(jv_get(input->items[i], "name"), NULL);
                 if (!call_name || !call_name[0])
-                    call_name = sole_tool_name(tools);
+                    call_name = sole_tool_name(env_tools);
                 if (!call_name) {
                     send_error(fd, 400,
                                "function_call cannot be attributed to a tool: "
@@ -984,8 +1063,8 @@ void handle_responses(slot_t *s, sock_t fd, jv *req) {
                      (is_gemma4(s->tmpl) || is_muse(s->tmpl))) {
                 const char *cid = jv_str(jv_get(input->items[i], "call_id"),
                                          NULL);
-                name = responses_call_name(input, i, cid);
-                if (!name) name = sole_tool_name(tools);
+                name = responses_call_name(input, i, cid, m15_owned);
+                if (!name) name = sole_tool_name(env_tools);
             } else if (s->tmpl == TMPL_MUSE15 && !is_call && !is_output && !strcmp(role, "assistant") &&
                        i + 1 < input->n &&
                        !strcmp(jv_str(jv_get(input->items[i + 1], "type"), ""), "function_call")) {
@@ -996,8 +1075,8 @@ void handle_responses(slot_t *s, sock_t fd, jv *req) {
             } else if (env.proto == TP_HARMONY && is_output) {
                 const char *cid = jv_str(jv_get(input->items[i], "call_id"),
                                          NULL);
-                name = responses_call_name(input, i, cid);
-                if (!name) name = sole_tool_name(tools);
+                name = responses_call_name(input, i, cid, NULL);
+                if (!name) name = sole_tool_name(env_tools);
                 // Harmony has no way to say "a tool returned this" without
                 // saying WHICH: the turn is authored by the function itself.
                 // With nothing to name it, the choices are an off-protocol
@@ -1068,4 +1147,7 @@ out:
     tool_envelope_free(&env);
     jv_free(tools);
     jv_free(choice_owned);
+    jv_free(m15_flat);
+    for (int i = 0; i < n_m15; i++) free(m15_owned[i]);
+    free(m15_owned);
 }

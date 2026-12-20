@@ -780,6 +780,11 @@ int req_reasoning_strength(struct jv *req);
 bool muse15_messages_check(const struct jv *msgs, char *why, size_t cap);
 // Emit one atem call from a validated name and a borrowed arguments object.
 bool muse15_render_call(struct sbuf *out, const char *name, const struct jv *args);
+// Muse-Glimmer-1.5's namespace declarations as the callable functions they hold, each named "NS.MEMBER" (owned;
+// NULL when there is no namespace, or with *error set and why filled when one cannot be called by name)
+struct jv *muse15_flatten_tools(const struct jv *tools, char *why, size_t cap, int *error);
+bool muse15_ns_split(const struct jv *tools, const char *flat, const char **ns, size_t *ns_n,
+                     const char **member);
 // Spark's `reasoning_effort`: high (the default, xhigh read as high) or low;
 // -1 for anything its template refuses (medium included)
 int req_spark_effort(struct jv *req);

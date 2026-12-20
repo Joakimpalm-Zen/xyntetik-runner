@@ -110,3 +110,5 @@
   Messages accept all four reasoning effort levels.
   Responses and Messages preserve the order of updates and calls during
   streaming, buffered generation and history replay.
+  Muse 1.5 supports namespaced tools in Chat Completions and Responses.
+  Calls retain their namespace during streaming and history replay.

@@ -60,11 +60,15 @@ static void ck(int cond, const char *what) {
 
 static char *ta_prompt;
 
+// the named tool choice the route handed to generation ("" for none)
+static char ta_named[256];
+
 void run_completion(slot_t *s, sock_t fd, const char *prompt, int api,
                     jv *req, const tool_envelope *env, const render_state *rs) {
     (void)s; (void)fd; (void)api; (void)req; (void)env; (void)rs;
     free(ta_prompt);
     ta_prompt = prompt ? strdup(prompt) : NULL;
+    snprintf(ta_named, sizeof ta_named, "%s", env && env->named ? env->named : "");
     // Every check below reads the prompt as text: the literal native blocks
     // are spelled without the tokenizer's ownership marks, and the three
     // surfaces share one renderer, so the marks carry no extra signal here.
@@ -578,6 +582,136 @@ static void test_messages_muse15_replays_the_turn_it_wrote(void) {
         fprintf(stderr, "  replayed: %.500s\n  model:    %.500s\n", ta_prompt + (prefix ? fl : 0), reply);
     ck(exact, "messages, muse15 replay: then exactly the bytes the model wrote");
     free(first);
+    ta_tmpl = TMPL_HARMONY;
+}
+
+// Muse-Glimmer-1.5 namespaces on /v1/responses replay: a function_call item naming a namespace member
+// ({"name": "read", "namespace": "docs"}) renders as the model wrote it, `to=docs.read`, and so does its result,
+// found by call_id; a plain function whose own name has a dot is not split. Other families still flatten.
+static void test_responses_muse15_replays_namespace_calls(void) {
+    ta_tmpl = TMPL_MUSE15;
+    static const char tools[] =
+        "\"tools\":[{\"type\":\"function\",\"name\":\"files.read\",\"parameters\":{\"type\":\"object\","
+        "\"properties\":{\"x\":{\"type\":\"string\"}}}},{\"type\":\"namespace\",\"name\":\"docs\",\"tools\":["
+        "{\"type\":\"function\",\"name\":\"read\",\"parameters\":{\"type\":\"object\",\"properties\":"
+        "{\"path\":{\"type\":\"string\"}}}}]}]";
+    char body[4096];
+    snprintf(body, sizeof body, "{\"model\":\"m\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":"
+             "\"go\"}],%s}", tools);
+    ta_run(handle_responses, body);
+    char *first = ta_prompt ? strdup(ta_prompt) : NULL;
+    ck(first && strstr(first, "\"docs.*\"") && strstr(first, "{\"name\": \"docs.read\""),
+       "responses, muse15 namespaces: the declarations render as the template writes them");
+    static const char reply[] =
+        " to=docs.read<|message|><atem:function_calls>\n<atem:invoke name=\"docs.read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>"
+        "<|start|>assistant to=files.read<|message|><atem:function_calls>\n<atem:invoke name=\"files.read\">\n"
+        "<atem:parameter name=\"x\">1</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+        "<|start|>tool docs.read<|message|><tool_output name=\"docs.read\">\nok\n</tool_output><|eot|>"
+        "<|start|>tool files.read<|message|><tool_output name=\"files.read\">\nok\n</tool_output><|eot|>";
+    snprintf(body, sizeof body,
+             "{\"model\":\"m\",\"input\":["
+             "{\"type\":\"message\",\"role\":\"user\",\"content\":\"go\"},"
+             "{\"type\":\"function_call\",\"call_id\":\"c0\",\"name\":\"read\",\"namespace\":\"docs\","
+             "\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"},"
+             "{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"files.read\",\"arguments\":\"{\\\"x\\\":\\\"1\\\"}\"},"
+             "{\"type\":\"function_call_output\",\"call_id\":\"c0\",\"output\":\"ok\"},"
+             "{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"ok\"}],%s}", tools);
+    ta_run(handle_responses, body);
+    if (!ta_prompt) fprintf(stderr, "  status %d: %s\n", ta_status, ta_error);
+    size_t fl = first ? strlen(first) : 0;
+    bool exact = first && ta_prompt && !strncmp(ta_prompt, first, fl) && !strncmp(ta_prompt + fl, reply, strlen(reply));
+    if (!exact && ta_prompt && first) fprintf(stderr, "  replayed: %.400s\n", ta_prompt + fl);
+    ck(exact, "responses, muse15 namespaces: replayed calls and results are the bytes the model wrote");
+    // a namespace that cannot name one is refused, not split
+    snprintf(body, sizeof body, "{\"model\":\"m\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":"
+             "\"go\"},{\"type\":\"function_call\",\"call_id\":\"c0\",\"name\":\"read\",\"namespace\":\"a.b\","
+             "\"arguments\":\"{}\"}],%s}", tools);
+    ta_run(handle_responses, body);
+    ck(ta_status == 400 && strstr(ta_error, "namespace"), "responses, muse15: a dotted namespace on a call is refused");
+    free(first);
+    // another family keeps flattening a namespace into its members
+    ta_tmpl = TMPL_CHATML;
+    snprintf(body, sizeof body, "{\"model\":\"m\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":"
+             "\"go\"}],\"tools\":[{\"type\":\"namespace\",\"name\":\"docs\",\"tools\":[{\"type\":\"function\","
+             "\"name\":\"read\",\"parameters\":{\"type\":\"object\"}}]}]}");
+    ta_run(handle_responses, body);
+    ck(ta_prompt && strstr(ta_prompt, "\"read\"") && !strstr(ta_prompt, "docs.read"),
+       "responses, chatml: a namespace is still flattened to its members");
+    ta_tmpl = TMPL_HARMONY;
+}
+
+// Muse-Glimmer-1.5 namespaces on /v1/responses, the edges: a named choice's namespace is read the way a call
+// item's is (null is no namespace) and only after the common tool_choice check, and it names a member of a declared
+// namespace, never a plain function whose own name happens to have the dot; a replayed call's member name has no
+// dot either (docs + x.y would be docs.x + y as well).
+#define M15_EDGE_TOOLS \
+    "\"tools\":[{\"type\":\"function\",\"name\":\"files.read\",\"parameters\":{\"type\":\"object\"}}," \
+    "{\"type\":\"namespace\",\"name\":\"docs\",\"tools\":[{\"type\":\"function\",\"name\":\"read\"," \
+    "\"parameters\":{\"type\":\"object\"}}]}]"
+#define M15_EDGE_USER "{\"type\":\"message\",\"role\":\"user\",\"content\":\"go\"}"
+
+static void m15_edge_choice(const char *choice) {
+    char body[2048];
+    snprintf(body, sizeof body, "{\"model\":\"m\",\"input\":[" M15_EDGE_USER "]," M15_EDGE_TOOLS
+             ",\"tool_choice\":%s}", choice);
+    ta_named[0] = 0;
+    ta_run(handle_responses, body);
+}
+
+static void test_responses_muse15_namespace_edges(void) {
+    ta_tmpl = TMPL_MUSE15;
+    // "namespace": null is no namespace: the named choice stands as it would without the key
+    m15_edge_choice("{\"type\":\"function\",\"name\":\"files.read\",\"namespace\":null}");
+    if (!ta_prompt) fprintf(stderr, "  status %d: %s\n", ta_status, ta_error);
+    ck(ta_prompt && !strcmp(ta_named, "files.read"),
+       "responses, muse15: a named choice with \"namespace\": null is the plain named choice");
+    // the namespace does not stand in for the common check: a choice that is not {"type": "function", "name"}
+    // is refused with that check's words, namespace or not
+    m15_edge_choice("{\"type\":\"custom\",\"name\":\"read\",\"namespace\":\"docs\"}");
+    ck(!ta_prompt && ta_status == 400 && strstr(ta_error, "tool_choice object must be"),
+       "responses, muse15: a namespaced choice of another type is refused by the common check");
+    if (ta_prompt) fprintf(stderr, "  served with choice \"%s\"\n", ta_named);
+    m15_edge_choice("{\"name\":\"read\",\"namespace\":\"docs\"}");
+    ck(!ta_prompt && ta_status == 400 && strstr(ta_error, "tool_choice object must be"),
+       "responses, muse15: a namespaced choice without a type is refused by the common check");
+    if (ta_prompt) fprintf(stderr, "  served with choice \"%s\"\n", ta_named);
+    // the member of a namespace nobody declared is not the plain function that shares its full name
+    m15_edge_choice("{\"type\":\"function\",\"name\":\"read\",\"namespace\":\"files\"}");
+    ck(!ta_prompt && ta_status == 400,
+       "responses, muse15: a namespaced choice naming no declared namespace member is refused");
+    if (ta_prompt) fprintf(stderr, "  served with choice \"%s\"\n", ta_named);
+    // a declared namespace member still is the choice
+    m15_edge_choice("{\"type\":\"function\",\"name\":\"read\",\"namespace\":\"docs\"}");
+    ck(ta_prompt && !strcmp(ta_named, "docs.read"), "responses, muse15: a declared namespace member is the choice");
+    // a replayed call whose member name has a dot is ambiguous, not docs.x.y
+    char body[2048];
+    snprintf(body, sizeof body, "{\"model\":\"m\",\"input\":[" M15_EDGE_USER ","
+             "{\"type\":\"function_call\",\"call_id\":\"c0\",\"name\":\"x.y\",\"namespace\":\"docs\","
+             "\"arguments\":\"{}\"}]," M15_EDGE_TOOLS "}");
+    ta_run(handle_responses, body);
+    ck(!ta_prompt && ta_status == 400, "responses, muse15: a replayed call with a dotted member name is refused");
+    if (ta_prompt) fprintf(stderr, "  replayed: %.200s\n", strstr(ta_prompt, " to=") ? strstr(ta_prompt, " to=") : ta_prompt);
+    ta_tmpl = TMPL_HARMONY;
+}
+
+// A past turn may predate the current tool set. A name collision must not
+// silently move the call from its original namespace onto another tool.
+static void test_responses_muse15_replay_undeclared_namespace(void) {
+    ta_tmpl = TMPL_MUSE15;
+    char body[2048];
+    snprintf(body, sizeof body, "{\"model\":\"m\",\"input\":[" M15_EDGE_USER ","
+             "{\"type\":\"function_call\",\"call_id\":\"c0\",\"name\":\"read\",\"namespace\":\"files\","
+             "\"arguments\":\"{}\"}]," M15_EDGE_TOOLS "}");
+    ta_run(handle_responses, body);
+    ck(!ta_prompt && ta_status == 400,
+       "responses, muse15: a replayed call naming an undeclared namespace's member is refused");
+    ta_run(handle_responses, "{\"model\":\"m\",\"input\":[" M15_EDGE_USER ","
+           "{\"type\":\"function_call\",\"call_id\":\"c0\",\"name\":\"read\",\"namespace\":\"files\","
+           "\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"call_id\":\"c0\",\"output\":\"ok\"}]}");
+    ck(ta_prompt && strstr(ta_prompt, " to=files.read<|message|>") &&
+       strstr(ta_prompt, "<|start|>tool files.read<|message|>"),
+       "responses, muse15: history keeps its namespace when tools are absent");
     ta_tmpl = TMPL_HARMONY;
 }
 
@@ -1783,6 +1917,9 @@ int main(void) {
     test_responses_replayed_reasoning_item();
     test_responses_muse15_replays_the_turn_it_wrote();
     test_messages_muse15_replays_the_turn_it_wrote();
+    test_responses_muse15_replays_namespace_calls();
+    test_responses_muse15_namespace_edges();
+    test_responses_muse15_replay_undeclared_namespace();
     test_responses_refuses_malformed_message_item();
     test_responses_refuses_non_string_function_arguments();
     test_messages_orphan_result_two_tools();

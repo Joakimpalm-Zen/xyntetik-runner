@@ -128,15 +128,6 @@ OLMO3_CANNOT = {
 }
 
 
-# Muse-Glimmer-1.5's namespace declarations ({"type": "namespace", "tools": [...]}) render in its template, and
-# Runner's renderer writes them (render_muse15), but the serving layer's tool envelope takes function declarations
-# only, so a request carrying one is refused before anything renders.
-M15_NAMESPACE_REFUSED = (
-    "runner",
-    "the tool envelope accepts function declarations only ('tools[].type must be \"function\"'): a namespace tool "
-    "cannot be called by name yet, so the request is refused rather than shown tools it cannot call")
-
-
 class Family:
     def __init__(self, runner, source, note="", tool_family=False,
                  thinking_var=None, skip=None, cannot=None,
@@ -520,8 +511,6 @@ FAMILIES = {
                 "runner",
                 "the template prints a non-string reasoning value as Python's repr of it "
                 "(\"['not', 'text']\"); Runner refuses the message rather than invent that spelling"),
-            "m15-namespace-tools": M15_NAMESPACE_REFUSED,
-            "m15-namespace-name-only": M15_NAMESPACE_REFUSED,
             "effort-max": (
                 "reference",
                 "the template raises: 'Unsupported reasoning_effort: max. Expected one of: low, "

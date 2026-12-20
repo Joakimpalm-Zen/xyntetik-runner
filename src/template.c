@@ -8153,6 +8153,129 @@ const jv *tool_decl_native(int tmpl, bool strict, bool atem_tool_calling,
                ? tools : NULL;
 }
 
+// Muse-Glimmer-1.5's namespace declarations ({"type": "namespace", "name", "description", "defer_loading",
+// "tools": [function, ...]}), as the functions they make callable: each member an OpenAI function named
+// "NS.MEMBER", the recipient and invoke name the model writes (its template lists "NS.*" and the members under
+// their full names). Plain functions pass as they are. The renderer keeps the declarations themselves. NULL when
+// there is no namespace, or (with *error and why) when one cannot be called by name: a name that is missing or has a
+// '.', a member that is not a function object, two declarations under one name.
+jv *muse15_flatten_tools(const jv *tools, char *why, size_t cap, int *error) {
+    *error = 0;
+    if (!tools || tools->type != J_ARR) return NULL;
+    bool any = false;
+    for (int i = 0; i < tools->n; i++)
+        if (tools->items[i]->type == J_OBJ &&
+            !strcmp(jv_str(jv_get(tools->items[i], "type"), ""), "namespace")) any = true;
+    if (!any) return NULL;
+    sbuf b = {0};
+    sb_lit(&b, "[");
+    int n = 0;
+    for (int i = 0; i < tools->n; i++) {
+        const jv *tool = tools->items[i];
+        if (tool->type != J_OBJ) { snprintf(why, cap, "tools[%d] must be an object", i); goto fail; }
+        if (strcmp(jv_str(jv_get((jv *)tool, "type"), "function"), "namespace")) {
+            if (n++) sb_lit(&b, ",");
+            jv_dump(tool, &b);
+            continue;
+        }
+        const char *ns = jv_str(jv_get((jv *)tool, "name"), NULL);
+        if (!ns || !*ns || strchr(ns, '.')) {
+            snprintf(why, cap, "tools[%d]: a namespace needs a name without '.', the separator of its members' "
+                     "names", i);
+            goto fail;
+        }
+        const jv *description = jv_get((jv *)tool, "description");
+        if (description && description->type != J_STR && description->type != J_NULL) {
+            snprintf(why, cap, "tools[%d].description must be a string", i);
+            goto fail;
+        }
+        const jv *members = jv_get((jv *)tool, "tools");
+        if (!members || members->type != J_ARR) {
+            snprintf(why, cap, "tools[%d].tools must be a list of functions", i);
+            goto fail;
+        }
+        for (int k = 0; k < members->n; k++) {
+            const jv *m = members->items[k];
+            jv *kind = jv_get((jv *)m, "type");
+            if (kind && strcmp(jv_str(kind, ""), "function")) {
+                snprintf(why, cap, "tools[%d].tools[%d] must be a function", i, k);
+                goto fail;
+            }
+            const jv *f = m->type == J_OBJ && jv_get((jv *)m, "function") ? jv_get((jv *)m, "function") : m;
+            const char *mn = f->type == J_OBJ ? jv_str(jv_get((jv *)f, "name"), NULL) : NULL;
+            const jv *desc = f->type == J_OBJ ? jv_get((jv *)f, "description") : NULL;
+            const jv *params = f->type == J_OBJ ? jv_get((jv *)f, "parameters") : NULL;
+            if (!mn || !*mn || strchr(mn, '.')) {
+                snprintf(why, cap, "tools[%d].tools[%d]: a namespace member needs a function name without '.'", i, k);
+                goto fail;
+            }
+            if ((desc && desc->type != J_STR && desc->type != J_NULL) ||
+                (params && params->type != J_OBJ && params->type != J_NULL)) {
+                snprintf(why, cap, "tools[%d].tools[%d]: description must be a string and parameters an object", i, k);
+                goto fail;
+            }
+            if (n++) sb_lit(&b, ",");
+            sb_lit(&b, "{\"type\":\"function\",\"function\":{\"name\":\"");
+            sb_esc(&b, ns, strlen(ns));
+            sb_lit(&b, ".");
+            sb_esc(&b, mn, strlen(mn));
+            sb_lit(&b, "\"");
+            if (desc && desc->type == J_STR) { sb_lit(&b, ",\"description\":"); jv_dump(desc, &b); }
+            if (params && params->type == J_OBJ) { sb_lit(&b, ",\"parameters\":"); jv_dump(params, &b); }
+            sb_lit(&b, "}}");
+        }
+    }
+    sb_lit(&b, "]");
+
+    jv *flat = b.failed ? NULL : json_parse(b.s, b.n);
+    free(b.s);
+    if (!flat || flat->type != J_ARR) {
+        jv_free(flat);
+        snprintf(why, cap, "out of memory reading the tool declarations");
+        *error = 500;
+        return NULL;
+    }
+    for (int i = 0; i < flat->n; i++) {
+        const char *a = jv_str(jv_get(jv_get(flat->items[i], "function"), "name"), NULL);
+        for (int k = 0; a && k < i; k++) {
+            const char *c = jv_str(jv_get(jv_get(flat->items[k], "function"), "name"), NULL);
+            if (c && !strcmp(a, c)) {
+                snprintf(why, cap, "tools: two declarations are both named \"%.80s\"", a);
+                jv_free(flat);
+                *error = 400;
+                return NULL;
+            }
+        }
+    }
+    return flat;
+fail:
+    free(b.s);
+    *error = 400;
+    return NULL;
+}
+
+// Muse-Glimmer-1.5 on /v1/responses: a call to a namespace member goes out under the member's name and its
+// namespace's, as the client declared them ("name": "read", "namespace": "files"), where the model's recipient is
+// "files.read". Read off the request's own declarations, never by splitting at a '.': a plain function may carry a
+// dot in its name (muse15_flatten_tools refuses the declarations that would make the two collide).
+bool muse15_ns_split(const jv *tools, const char *flat, const char **ns, size_t *ns_n, const char **member) {
+    for (int i = 0; flat && tools && tools->type == J_ARR && i < tools->n; i++) {
+        const jv *t = tools->items[i];
+        if (t->type != J_OBJ || strcmp(jv_str(jv_get((jv *)t, "type"), ""), "namespace")) continue;
+        const char *n = jv_str(jv_get((jv *)t, "name"), NULL);
+        size_t l = n ? strlen(n) : 0;
+        if (!l || strncmp(flat, n, l) || flat[l] != '.') continue;
+        const jv *grp = jv_get((jv *)t, "tools");
+        for (int k = 0; grp && grp->type == J_ARR && k < grp->n; k++) {
+            const jv *m = grp->items[k];
+            const jv *f = m->type == J_OBJ && jv_get((jv *)m, "function") ? jv_get((jv *)m, "function") : m;
+            const char *mn = f->type == J_OBJ ? jv_str(jv_get((jv *)f, "name"), NULL) : NULL;
+            if (mn && !strcmp(mn, flat + l + 1)) { *ns = n; *ns_n = l; *member = flat + l + 1; return true; }
+        }
+    }
+    return false;
+}
+
 const char *tool_envelope_protocol_name(const tool_envelope *e) {
     switch (e ? e->proto : TP_GENERIC) {
         case TP_ATEM:       return "atem";

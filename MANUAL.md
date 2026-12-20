@@ -5789,8 +5789,14 @@ and the recipient guide in one system turn.
   name from its matching `tool_call_id`.
 - Functions with `"defer_loading": true` use the deferred declaration format.
   Set `chat_template_kwargs.deferred_render_mode` to `tool_name_only` to omit
-  descriptions. Chat Completions rejects namespace declarations. The template
-  has its own recipient guide and ignores `bare_recipients`.
+  descriptions. The template has its own recipient guide and ignores
+  `bare_recipients`.
+- Group functions with a `namespace` declaration. For a member called `read`
+  in `files`, Chat Completions uses `files.read`. Responses uses
+  `"name": "read", "namespace": "files"` for output items, history and
+  named tool choices. A plain function may contain a dot. Namespace and
+  member names must be nonempty and contain no dots. Runner rejects
+  duplicate full names.
 - Runner supports text only. Image and video parts require a media encoder.
 - Chat Completions returns `to=self` in `reasoning_content`. It returns
   `to=commentary` and the final answer in `content`, separated by blank lines.

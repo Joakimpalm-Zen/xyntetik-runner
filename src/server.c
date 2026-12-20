@@ -758,6 +758,16 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
     char **owned = NULL;
     int n_own = 0;
     char *prompt = NULL;
+    // Muse-Glimmer-1.5's namespace declarations: render_muse15 writes them as its template does, and the envelope,
+    // grammar and parser read the functions they make callable, each named NS.MEMBER
+    jv *m15_flat = NULL;
+    if (s->tmpl == TMPL_MUSE15) {
+        char why[200];
+        int error = 0;
+        m15_flat = muse15_flatten_tools(tools, why, sizeof why, &error);
+        if (error) { send_error(fd, error, why); goto out; }
+    }
+    jv *env_tools = m15_flat ? m15_flat : tools;
     // parallel_tool_calls is read BEFORE the envelope is built, because it
     // changes the envelope's shape. Silently ignoring a request for several
     // calls would leave the caller expecting calls it never gets.
@@ -785,7 +795,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
     // calls in one turn and the refusal is gone.
     char terr[224];
     jv *rf_schema = request_schema(req);
-    int rc = tool_envelope_build_ex(tools, jv_get(req, "tool_choice"),
+    int rc = tool_envelope_build_ex(env_tools, jv_get(req, "tool_choice"),
                                     rf_schema, parallel, &env,
                                     terr, sizeof(terr));
     if (rc < 0) {
@@ -804,7 +814,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
     // validate_tools) is answered with its reason, not rendered around
     {
         char why[480];
-        if (!template_tools_check(s->tmpl, tools, why, sizeof why)) {
+        if (!template_tools_check(s->tmpl, env_tools, why, sizeof why)) {
             send_error(fd, 400, why);
             goto out;
         }
@@ -823,8 +833,9 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
     // /v1/messages share, so a declared tool is taught alike on all three.
     bool native_decl = false;
     const jv *native_tools = tool_decl_native(s->tmpl, strict,
-                                              atem_tool_calling, tools, &env,
+                                              atem_tool_calling, env_tools, &env,
                                               &native_decl);
+    if (m15_flat && native_tools) native_tools = tools;   // the declarations, namespaces and all, are rendered
     bool oom = false;
     // The generic teaching turn belongs to the generic envelope only. A
     // family whose envelope carries a native protocol but renders its
@@ -919,7 +930,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
         if (!strcmp(role, "tool")) {
             turn_name = chat_result_name(msgs, i, owned, &n_own);
             if (!turn_name && s->tmpl != TMPL_INKLING2 && s->tmpl != TMPL_QWEN4)
-                turn_name = sole_tool_name(tools);
+                turn_name = sole_tool_name(env_tools);
             // A result that matches no prior call cannot be assigned safely
             // when several functions exist. Gemma4 and Muse put the resolved
             // name on the turn header; Harmony authors the turn by it; other
@@ -1110,6 +1121,7 @@ out:
     free(cm);
     free(ts.s);
     tool_envelope_free(&env);
+    jv_free(m15_flat);
 }
 
 // The device turn for everything that is not a completion: a context being

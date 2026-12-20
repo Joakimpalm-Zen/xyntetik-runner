@@ -76,6 +76,7 @@ typedef struct {
     sbuf  out_items;
     sbuf  out_text;     // the `output_text` aggregate (assistant text only)
     tool_turn_order m15_order;   // Muse-Glimmer-1.5 buffered: the turn's text and calls in order
+    const jv *m15_ns_tools;      // Muse-Glimmer-1.5 on /v1/responses: the request's tools, whose namespaces name calls
     // status to close the *last* item with. An item that ends because another
     // one starts did finish; one that ends because generation was cut short
     // did not, and must say so — a client rendering output[] without reading
@@ -781,6 +782,19 @@ static int anth_send(gen_ctx *g, const char *type, sbuf *fields) {
 }
 
 // the open item, rendered as a Responses output item
+// a call item's name, and its namespace when it called a namespace member (muse15_ns_split)
+static void resp_call_name_json(sbuf *b, const jv *ns_tools, const char *flat) {
+    const char *ns = NULL, *member = NULL;
+    size_t ns_n = 0;
+    if (ns_tools && muse15_ns_split(ns_tools, flat, &ns, &ns_n, &member)) {
+        sb_esc(b, member, strlen(member));
+        sb_lit(b, "\",\"namespace\":\"");
+        sb_esc(b, ns, ns_n);
+        return;
+    }
+    sb_esc(b, flat ? flat : "", strlen(flat ? flat : ""));
+}
+
 static void resp_item_json(sbuf *b, gen_ctx *g, const char *status, bool filled) {
     const resp_shape *sh = resp_shape_of(g->item_kind);
     const char *text = g->item_text.s ? g->item_text.s : "";
@@ -789,7 +803,7 @@ static void resp_item_json(sbuf *b, gen_ctx *g, const char *status, bool filled)
            g->item_id, sh->kind, status);
     if (sh == &RESP_CALL) {
         sb_fmt(b, ",\"call_id\":\"call_%d\",\"name\":\"", g->tool_index);
-        sb_esc(b, g->call_name ? g->call_name : "", strlen(g->call_name ? g->call_name : ""));
+        resp_call_name_json(b, g->m15_ns_tools, g->call_name);
         // arguments are already a JSON *string* on the wire, so the accumulated
         // argument text is escaped into it exactly as the chat dialect does
         sb_lit(b, "\",\"arguments\":\"");
@@ -1917,7 +1931,7 @@ static void responses_body(sbuf *r, gen_ctx *g, const resp_doc *d) {
                 sb_fmt(r, "{\"id\":\"fc_%d\",\"type\":\"function_call\","
                           "\"status\":\"completed\",\"call_id\":\"call_%d\","
                           "\"name\":\"", idx, i);
-                sb_esc(r, name, strlen(name));
+                resp_call_name_json(r, g->m15_ns_tools, name);
                 sb_lit(r, "\",\"arguments\":\"");
                 sb_esc(r, args, strlen(args));
                 sb_lit(r, "\"}");
@@ -5963,7 +5977,8 @@ void run_completion(slot_t *s, sock_t fd, const char *prompt, int api,
     gen_ctx g = { .out = {0}, .fd = fd, .stream = q.stream, .api = api,
                   .omit_reasoning = prep.omit_reasoning,
                   .stop_strs = q.stops, .n_stop = q.n_stops, .eng = e,
-                  .created = (long)time(NULL) };
+                  .created = (long)time(NULL),
+                  .m15_ns_tools = api == API_RESPONSES && s->tmpl == TMPL_MUSE15 ? jv_get(req, "tools") : NULL };
     client_stop stop = { .fd = fd, .dead = &g.dead,
                          .deadline = q.req_deadline, .cancel = &s->rq_cancel };
     snprintf(g.id, sizeof(g.id), "%s", req_id);

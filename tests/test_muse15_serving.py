@@ -20,6 +20,7 @@ import json
 import pathlib
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 
 import pytest
@@ -416,3 +417,150 @@ def test_length_cut_marks_synthesized_arguments_and_keeps_the_earlier_call(muse1
                               (_messages_view_buffered(msg)[0], "text", "tool_use")):
         assert items == [(text, "First."), (tool, "save", {"text": VAL, "n": 1}),
                          (text, "Second."), (tool, "save", {"text": ""})]
+
+
+# ---- namespaces (1.5 only). A plain function whose own name carries a dot, and two namespaces that share a member
+# name: the full names are distinct, and nothing is split at a '.' that a declaration did not put there.
+NS_CHAT = [
+    {"type": "function", "function": {"name": "files.read", "description": "a plain dotted name",
+                                      "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}}},
+    {"type": "namespace", "name": "docs", "description": "Docs.", "tools": [
+        {"type": "function", "function": {"name": "read", "parameters": {
+            "type": "object", "properties": {"path": {"type": "string"}}}}}]},
+    {"type": "namespace", "name": "mail", "defer_loading": True, "tools": [
+        {"name": "read", "defer_loading": False,
+         "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}}]},
+]
+NS_RESP = [
+    {"type": "function", "name": "files.read", "description": "a plain dotted name",
+     "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}},
+    {"type": "namespace", "name": "docs", "description": "Docs.", "tools": [
+        {"type": "function", "name": "read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}]},
+    {"type": "namespace", "name": "mail", "defer_loading": True, "tools": [
+        {"type": "function", "name": "read", "defer_loading": False,
+         "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}}]},
+]
+NS_CASES = [("docs.read", "path", "a & <b>.txt"), ("mail.read", "id", "7"), ("files.read", "x", 'say "hi"')]
+
+
+def _ns_reply(name, key, value):
+    return (" to=" + name + '<|message|><atem:function_calls>\n<atem:invoke name="' + name + '">\n'
+            '<atem:parameter name="' + key + '">' + value + "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+            "<|eot|>")
+
+
+@pytest.mark.parametrize("name,key,value", NS_CASES)
+def test_chat_calls_a_namespace_member_or_a_dotted_function_by_its_full_name(muse15, name, key, value):
+    body = {"model": muse15.model_id, "max_tokens": 1200, "messages": [{"role": "user", "content": "go"}],
+            "tools": NS_CHAT, "runner_test_reply": _ns_reply(name, key, value)}
+    d = _post(muse15, "/v1/chat/completions", body)
+    calls = [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in d["choices"][0]["message"]["tool_calls"]]
+    streamed = {}
+    for e in _sse(muse15, "/v1/chat/completions", body):
+        for tc in (e["choices"][0].get("delta") or {}).get("tool_calls") or []:
+            slot = streamed.setdefault(tc["index"], ["", ""])
+            slot[0] += (tc.get("function") or {}).get("name") or ""
+            slot[1] += (tc.get("function") or {}).get("arguments") or ""
+    assert calls == [(n, json.loads(a)) for n, a in streamed.values()] == [(name, {key: value})], (calls, streamed)
+
+
+@pytest.mark.parametrize("name,key,value", NS_CASES)
+def test_responses_reports_a_namespace_call_as_name_and_namespace(muse15, name, key, value):
+    # a member of a namespace goes out as the client declared it ({"name": "read", "namespace": "docs"}); a plain
+    # function keeps its own name, dot and all, with no namespace
+    body = {"model": muse15.model_id, "input": "go", "max_output_tokens": 1200, "tools": NS_RESP,
+            "runner_test_reply": _ns_reply(name, key, value)}
+    ns, _, member = name.partition(".")
+    want = [(member, ns, {key: value})] if ns in ("docs", "mail") else [(name, None, {key: value})]
+    view = lambda out: [(o["name"], o.get("namespace"), json.loads(o["arguments"])) for o in out if o["type"] == "function_call"]
+    events = list(_sse(muse15, "/v1/responses", body))
+    done = [e for e in events if e.get("type") == "response.completed"][-1]["response"]
+    assert view(_post(muse15, "/v1/responses", body)["output"]) == view(done["output"]) == want
+    # the streamed items themselves, as a client accumulates them, name the namespace from the first event
+    for kind in ("response.output_item.added", "response.output_item.done"):
+        items = [e["item"] for e in events if e.get("type") == kind and e["item"]["type"] == "function_call"]
+        assert [(i["name"], i.get("namespace")) for i in items] == [w[:2] for w in want], (kind, items)
+
+
+def test_a_named_namespace_member_is_the_choice(muse15):
+    body = {"model": muse15.model_id, "input": "go", "max_output_tokens": 1200, "tools": NS_RESP,
+            "tool_choice": {"type": "function", "name": "read", "namespace": "mail"},
+            "runner_test_reply": _ns_reply("mail.read", "id", "7")}
+    out = _post(muse15, "/v1/responses", body)["output"]
+    assert [(o["name"], o.get("namespace")) for o in out if o["type"] == "function_call"] == [("read", "mail")]
+
+
+@pytest.mark.parametrize("tools,words", [
+    (NS_CHAT + [{"type": "namespace", "name": "files", "tools": [{"name": "read"}]}], 'both named \\"files.read\\"'),
+    ([{"type": "namespace", "name": "a.b", "tools": [{"name": "x"}]}], "a namespace needs a name without '.'"),
+    ([{"type": "namespace", "name": "ns", "tools": [{"name": "x.y"}]}], "a function name without '.'"),
+])
+def test_an_ambiguous_namespace_is_refused(muse15, tools, words):
+    req = urllib.request.Request(muse15.base_url + "/v1/chat/completions", data=json.dumps(
+        {"model": muse15.model_id, "max_tokens": 4, "messages": [{"role": "user", "content": "go"}], "tools": tools}).encode(),
+        headers={"Content-Type": "application/json"})
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(req, timeout=60)
+    assert e.value.code == 400 and words.replace('\\"', '"') in e.value.read().decode().replace('\\"', '"')
+
+
+@pytest.mark.parametrize("name,key,value", NS_CASES)
+def test_a_replayed_namespace_call_is_the_bytes_the_model_wrote(muse15, name, key, value):
+    reply = _ns_reply(name, key, value)
+    msgs = [{"role": "user", "content": "go"}]
+    body = {"model": muse15.model_id, "max_tokens": 1200, "messages": msgs, "tools": NS_CHAT, "runner_test_reply": reply}
+    m = _post(muse15, "/v1/chat/completions", body)["choices"][0]["message"]
+    hist = msgs + [{"role": "assistant", "content": "", "tool_calls": m["tool_calls"]},
+                   {"role": "tool", "tool_call_id": m["tool_calls"][0]["id"], "content": "ok"}]
+    out = _render([{"id": "first", "template": "muse15", "chat_template": V15, "add_generation_prompt": True,
+                    "request": {"model": "m", "tools": NS_CHAT, "messages": msgs}},
+                   {"id": "next", "template": "muse15", "chat_template": V15, "add_generation_prompt": False,
+                    "request": {"model": "m", "tools": NS_CHAT, "messages": hist}}])
+    first, nxt = out["first"]["prompt"], out["next"]["prompt"]
+    assert '"Mail.*"' not in first and '"docs.*"' in first and '"mail.*"' in first   # the guide names both
+    assert nxt.startswith(first + reply), nxt[len(first):len(first) + len(reply) + 40]
+    assert nxt[len(first) + len(reply):].startswith("<|start|>tool " + name + "<|message|>")
+
+
+def test_muse_30b_namespaces_are_unchanged(muse30):
+    # chat still refuses a namespace declaration, and /v1/responses still flattens one to its bare members, whose
+    # calls carry no namespace
+    req = urllib.request.Request(muse30.base_url + "/v1/chat/completions", data=json.dumps(
+        {"model": muse30.model_id, "max_tokens": 4, "messages": [{"role": "user", "content": "go"}],
+         "tools": NS_CHAT[1:2]}).encode(), headers={"Content-Type": "application/json"})
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(req, timeout=60)
+    assert e.value.code == 400 and 'tools[].type must be \\"function\\"' in e.value.read().decode()
+    reply = _ns_reply("read", "path", "a.txt")
+    body = {"model": muse30.model_id, "input": "go", "max_output_tokens": 1200, "tools": NS_RESP[1:2],
+            "runner_test_reply": reply}
+    out = _post(muse30, "/v1/responses", body)["output"]
+    assert [(o["name"], "namespace" in o, json.loads(o["arguments"])) for o in out if o["type"] == "function_call"] == \
+        [("read", False, {"path": "a.txt"})], out
+
+
+def test_responses_preserves_namespaces_across_parallel_calls_and_commentary(muse15):
+    first = _ns_reply("docs.read", "path", "a.txt").removesuffix("<|eot|>")
+    second = _ns_reply("mail.read", "id", "7").removeprefix(" to=")
+    reply = first + NEXT + "commentary<|message|>Checking mail." + NEXT + second
+    body = {"model": muse15.model_id, "input": "go", "max_output_tokens": 1200, "tools": NS_RESP,
+            "tool_choice": "required", "parallel_tool_calls": True, "runner_test_reply": reply}
+    events = list(_sse(muse15, "/v1/responses", body))
+    done = [e["response"] for e in events if e.get("type") == "response.completed"][-1]
+    for response in (done, _post(muse15, "/v1/responses", body)):
+        one, text, two = response["output"]
+        assert text["type"] == "message" and text["content"][0]["text"] == "Checking mail."
+        assert one["call_id"] != two["call_id"]
+        assert [(c["namespace"], c["name"], json.loads(c["arguments"])) for c in (one, two)] == [
+            ("docs", "read", {"path": "a.txt"}), ("mail", "read", {"id": "7"})]
+
+
+@pytest.mark.parametrize("endpoint", ["chat/completions", "responses"])
+def test_a_malformed_namespace_description_is_a_request_error(muse15, endpoint):
+    tools = [{"type": "namespace", "name": "docs", "description": ["wrong"], "tools": [{"name": "read"}]}]
+    prompt = {"input": "go"} if endpoint == "responses" else {"messages": [{"role": "user", "content": "go"}]}
+    body = dict(prompt, model=muse15.model_id, tools=tools)
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _post(muse15, "/v1/" + endpoint, body)
+    assert err.value.code == 400
+    assert "description" in err.value.read().decode()

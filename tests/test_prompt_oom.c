@@ -256,7 +256,10 @@ static void sweep(const char *label, void (*route)(slot_t *, sock_t, jv *),
        strstr(po_prompt, RES_MARK), what);
     // A surviving turn can still lose one parameter or a tool declaration.
     char *reference = tmpl == TMPL_MUSE15 ? strdup(po_prompt) : NULL;
-    if (tmpl == TMPL_MUSE15) ck(reference && strstr(reference, "hour"), "muse15 call arguments");
+    if (tmpl == TMPL_MUSE15) {
+        const char *key = strstr(body, "docs") ? "path" : "hour";
+        ck(reference && strstr(reference, key), "muse15 call arguments");
+    }
     long total = alloc_calls;
     snprintf(what, sizeof what, "%s: the sweep has allocations to fail", label);
     ck(total > 0, what);
@@ -312,6 +315,36 @@ static const char MSG_BODY[] =
     "\"tool_use_id\":\"toolu_1\",\"content\":\"" RES_MARK "\"}]}],"
     "\"tools\":[{\"name\":\"get_time\",\"input_schema\":{\"type\":\"object\"}}]}";
 
+// Muse-Glimmer-1.5 namespaces: a call to a namespace member and one to a plain function whose own name has a dot,
+// each answered, replayed through both surfaces. The parameters are bare objects, so the atem constrainability check
+// allocates nothing and every failure swept lands on the namespace paths.
+static const char M15_CHAT_BODY[] =
+    "{\"model\":\"m\",\"max_tokens\":16,\"messages\":["
+    "{\"role\":\"system\",\"content\":\"" SYS_MARK "\"},"
+    "{\"role\":\"user\",\"content\":\"" USR_MARK "\"},"
+    "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":"
+    "{\"name\":\"docs.read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}]},"
+    "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"" RES_MARK "\"},"
+    "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c2\",\"type\":\"function\",\"function\":"
+    "{\"name\":\"files.read\",\"arguments\":\"{}\"}}]},"
+    "{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"ok\"}],"
+    "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"files.read\",\"parameters\":"
+    "{\"type\":\"object\"}}},{\"type\":\"namespace\",\"name\":\"docs\",\"tools\":[{\"type\":"
+    "\"function\",\"function\":{\"name\":\"read\",\"parameters\":{\"type\":\"object\"}}}]}]}";
+
+static const char M15_RESP_BODY[] =
+    "{\"model\":\"m\",\"instructions\":\"" SYS_MARK "\",\"input\":["
+    "{\"type\":\"message\",\"role\":\"user\",\"content\":"
+    "[{\"type\":\"input_text\",\"text\":\"" USR_MARK "\"}]},"
+    "{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read\",\"namespace\":\"docs\","
+    "\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"},"
+    "{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"" RES_MARK "\"},"
+    "{\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"files.read\",\"arguments\":\"{}\"},"
+    "{\"type\":\"function_call_output\",\"call_id\":\"c2\",\"output\":\"ok\"}],"
+    "\"tools\":[{\"type\":\"function\",\"name\":\"files.read\",\"parameters\":{\"type\":\"object\"}},"
+    "{\"type\":\"namespace\",\"name\":\"docs\",\"tools\":[{\"type\":\"function\",\"name\":\"read\","
+    "\"parameters\":{\"type\":\"object\"}}]}]}";
+
 #include "test_stdout.h"
 int main(void) {
     test_stdout_by_line();
@@ -324,6 +357,8 @@ int main(void) {
     sweep("chat/muse15",      handle_chat,      TMPL_MUSE15, CHAT_BODY);
     sweep("responses/muse15", handle_responses, TMPL_MUSE15, RESP_BODY);
     sweep("messages/muse15",  handle_messages,  TMPL_MUSE15, MSG_BODY);
+    sweep("chat/muse15 namespaces",      handle_chat,      TMPL_MUSE15, M15_CHAT_BODY);
+    sweep("responses/muse15 namespaces", handle_responses, TMPL_MUSE15, M15_RESP_BODY);
     free(po_prompt);
     fprintf(stderr, po_fail ? "test-prompt-oom: FAILED\n"
                             : "test-prompt-oom: all checks passed\n");
