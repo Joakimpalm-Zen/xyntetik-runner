@@ -2220,6 +2220,18 @@ def load_baseline(path):
 
 # ------------------------------------------------------------------ main
 
+def missing_token_checks(tokens, tok_missing):
+    """Report gaps before either accepting a run or writing its baseline."""
+    if tok_missing:
+        print("\nNOT CHECKED: --require-tokens, and %d families had no tokenizer." % len(tok_missing))
+    unread = sorted(cid for cid, (verdict, _) in tokens.items() if verdict == "NOT-CHECKED")
+    if unread:
+        first = unread[0]
+        print("\nNOT CHECKED: %d cases got no token comparison despite a local tokenizer (%s: %s)."
+              % (len(unread), first, tokens[first][1]))
+    return bool(tok_missing or unread)
+
+
 def run(args):
     names = args.family or list(FAMILIES)
     for n in names:
@@ -2578,6 +2590,9 @@ def run(args):
             print("A baseline written from a partial run would silently drop "
                   "the backlog of everything it could not check.")
             return EXIT_NOT_CHECKED
+        if args.require_tokens and missing_token_checks(tokens, tok_missing):
+            print("REFUSING to write a baseline without the required token comparisons.")
+            return EXIT_NOT_CHECKED
         return write_baseline(args, results, oracle_meta, base, known,
                               set(oracle_meta), tokens)
 
@@ -2792,9 +2807,7 @@ def report(args, results, not_checked, structural, rot, moved, oracle_meta,
         print("\nNOT CHECKED: %d families/cases were not compared. This is "
               "not a pass." % len(not_checked))
         return EXIT_NOT_CHECKED
-    if tok_missing and args.require_tokens:
-        print("\nNOT CHECKED: --require-tokens, and %d families had no "
-              "tokenizer. This is not a pass." % len(tok_missing))
+    if args.require_tokens and missing_token_checks(tokens, tok_missing):
         return EXIT_NOT_CHECKED
     print("\nOK: every compared case is conformant or an accounted-for "
           "deviation; %d known bugs remain in the backlog." % known_total)
@@ -2945,7 +2958,7 @@ def main():
                          "no tokenizer, no network. make test runs it, so an "
                          "edit that moves cited lines fails before CI does")
     ap.add_argument("--require-tokens", action="store_true",
-                    help="treat a family with no local tokenizer as NOT "
+                    help="treat missing tokenizers or unreadable token IDs as NOT "
                          "CHECKED (exit 2) instead of reporting the gap. Use "
                          "this on the family you are actively fixing: a "
                          "whitespace change that looks cosmetic in the text "

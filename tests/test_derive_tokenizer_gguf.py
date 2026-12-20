@@ -122,3 +122,34 @@ def test_the_derived_file_reads_as_the_full_file_does(tmp_path):
     a, b = side(full), side(der)
     assert a == b, (a, b)
     assert len(a["tokens"]) == len(texts) and all(t.get("error") is None for t in a["tokens"]), a["tokens"]
+
+
+def test_a_split_part_derives_a_file_the_reader_opens(tmp_path):
+    """Part 1 of a split set carries split.no, split.count and split.tensors.count, which declare a
+    multi-part set; Runner's reader refuses a file that declares one without its parts' names, so a
+    tokenizer derived from such a part with those entries kept is unreadable (every Qwen3.8-Flash-Next
+    file ships split). The three entries are left out, the key count lowered by three, and every other
+    entry kept byte for byte; the derived file then tokenizes as a whole file with the same keys does."""
+    render = ROOT / ("template-conformance-render" + (".exe" if os.name == "nt" else ""))
+    assert render.exists(), "make test-python builds the render harness"
+    split = [gf.s("split.no") + struct.pack("<IH", gf.U16, 0), gf.s("split.count") + struct.pack("<IH", gf.U16, 4),
+             gf.s("split.tensors.count") + struct.pack("<Ii", gf.I32, 900)]
+    base = [gf.ks("general.architecture", "llama"), gf.ks("tokenizer.ggml.model", "gpt2"),
+            gf.kas("tokenizer.ggml.tokens", ["a", "b", "ab", "<s>"]), gf.kai("tokenizer.ggml.token_type", [1, 1, 1, 3]),
+            gf.kas("tokenizer.ggml.merges", ["a b"])]
+    part, whole = tmp_path / "part-00001-of-00004.gguf", tmp_path / "whole.gguf"
+    gf.write_gguf(str(part), [("w", [8], gf.pack([0.5] * 8))], base[:1] + split + base[1:], announce=False)
+    gf.write_gguf(str(whole), [("w", [8], gf.pack([0.5] * 8))], base, announce=False)
+    der, der_whole = tmp_path / "part.tokenizer.gguf", tmp_path / "whole.tokenizer.gguf"
+    for src, out in ((part, der), (whole, der_whole)):
+        p = _derive(src, hashlib.sha256(src.read_bytes()).hexdigest(), out)
+        assert p.returncode == 0, p.stderr
+    d = der.read_bytes()
+    assert struct.unpack_from("<QQ", d, 8) == (0, len(base))
+    assert b"split." not in d
+    assert d == der_whole.read_bytes()   # the part's other entries, byte for byte, are the whole file's
+    job = {"tokenize": [{"id": "t", "gguf": str(der), "text": "ab"}]}
+    out = subprocess.run([str(render)], input=json.dumps(job), capture_output=True, text=True, timeout=120, cwd=ROOT)
+    assert out.returncode == 0, out.stderr
+    tok = json.loads(out.stdout)["tokens"][0]
+    assert tok["error"] is None and tok["ids"], tok

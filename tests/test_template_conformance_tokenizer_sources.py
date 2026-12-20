@@ -94,7 +94,10 @@ def test_every_family_with_an_oracle_has_a_pinned_tokenizer():
         assert src["repo"].count("/") == 1 and src["file"].endswith(".gguf"), (k, src)
         assert hexes(src["revision"], 40) and hexes(src["sha256"], 64) and src["bytes"] > 0, (k, src)
         assert hexes(r["derived_sha256"], 64) and hexes(r["read_sha256"], 64), k
-        assert r["read_range"][0] == 0 and r["derived_bytes"] >= r["read_range"][1] - 24, k
+        # a split part's three split.* entries are left out of its derived file (at most 128 bytes with
+        # their names; scripts/derive-tokenizer-gguf.py SPLIT_KEYS)
+        split = re.search(r"-\d{5}-of-\d{5}\.gguf$", src["file"])
+        assert r["read_range"][0] == 0 and r["derived_bytes"] >= r["read_range"][1] - 24 - (128 if split else 0), k
         assert r["file"].endswith(".tokenizer.gguf"), k
     for n, f in rec["former"].items():
         assert hexes(f["sha256"], 64) and "no longer published" in f["note"], n
@@ -145,3 +148,22 @@ def test_a_cached_gguf_oracle_is_named_as_the_cache_check_names_it(tmp_path, mon
     assert not usable and "now names gguf:o/r@%s/fam.gguf" % ("c" * 40) in why, why
     # an hf family keeps the name it always had, so its existing caches stay valid
     assert tc.oracle_source("x", tc.Family("x", ("hf", "o/r"))) == "hf:o/r"
+
+
+def test_require_tokens_counts_cases_that_got_no_ids(capsys):
+    """--require-tokens is exit 2 when a case got no token comparison although its family's tokenizer
+    file was found: a file the reader refuses (a split part's header, whose split.* entries name a set
+    it is not part of) left every case of a family untokenized, and the run still read as a pass."""
+    class Args:
+        require_tokens = True
+    results = [("fam", "c", "ok", "ok")]
+    meta = {"fam": {"source": "hf:x", "sha256": "0" * 16}}
+    common = dict(results=results, not_checked=[], structural=[], rot=[], moved=[], oracle_meta=meta, checked=1,
+                  new_drift=0, changed=0, fixed=0, tok_sources={}, tok_missing={}, known={}, rebased=[])
+    unread = {"fam/c": ("NOT-CHECKED", "cannot read GGUF metadata from fam.tokenizer.gguf")}
+    assert tc.report(Args(), tokens=unread, **common) == tc.EXIT_NOT_CHECKED
+    assert "got no token comparison" in capsys.readouterr().out
+    Args.require_tokens = False
+    assert tc.report(Args(), tokens=unread, **common) == tc.EXIT_OK
+    Args.require_tokens = True
+    assert tc.report(Args(), tokens={"fam/c": ("same", {"n": 3, "delta": 0})}, **common) == tc.EXIT_OK

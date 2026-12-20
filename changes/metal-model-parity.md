@@ -132,3 +132,6 @@
   recurrent state updates on Metal.
   With f16 or f32 KV, CPU-order Qwen4 attention runs the score and
   value products on Metal and reports the host softmax rows separately.
+  Tokenizers extracted from split GGUFs now load on their own.
+  With `--require-tokens`, missing token comparisons block both a
+  successful conformance result and a baseline update.
