@@ -24,6 +24,20 @@ the CPU, including a restart on Metal from the second CPU checkpoint.
 Metal runs weight products. Attention uses f32 KV on the CPU in this
 check. CUDA training remains unavailable.
 
+For [OLMo 3 7B Think Q8_0](reference-records/olmo3-7b-think/gold-metal.json),
+both routes matched all 1,370 publisher choices with a margin above
+0.5 nats. Single-row scoring matched 1,971 of 2,000 overall with
+mean KL 0.0013693. Batched scoring matched 1,972 with mean KL 0.0013659.
+Both 95% intervals lie below the original llama.cpp interval. The
+reference upcast the BF16 weights to float32 at use. The full model
+ran on Metal on an M5 Mac 128 GB. The 8 GB limit in the original report
+still applies to the smaller device.
+
+[Four steps on the 7B file](../metal-training/olmo-3-7b-think-q8_0.json)
+also matched the CPU losses and adapter bytes. Metal ran products for
+all 225 recorded weights. Restarting from CPU step two reproduced the
+final adapter. Both trained adapters reloaded on Metal.
+
 ## Original admission
 
 The original fidelity measurements ran on the CPU at default f16 KV.
