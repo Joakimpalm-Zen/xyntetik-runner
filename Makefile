@@ -5940,6 +5940,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_kv_reachable.py \
     tests/test_kv_ring.py \
     tests/test_kv_snapshots.py \
+    tests/test_kvist_metal.py \
     tests/test_lfm2.py \
     tests/test_lfm2_autograd.py \
     tests/test_lineage.py \

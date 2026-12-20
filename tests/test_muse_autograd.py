@@ -76,11 +76,12 @@ def reference(base, adapter, *, serving=False):
     return loss.item(), {name: tensor.grad.flatten() for name, tensor in factors.items()}
 
 
-def test_muse_gradients(runner_bin, tmp_path, monkeypatch):
+@pytest.mark.parametrize("extra", [[], ["--kvist-shape"]], ids=["muse", "kvist"])
+def test_muse_gradients(runner_bin, tmp_path, monkeypatch, extra):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     from gguf_fixture import ku
     base = tmp_path / "model.gguf"
-    subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", "--muse-glimmer", base],
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", "--muse-glimmer", *extra, base],
                    check=True, stdout=subprocess.DEVNULL)
     # Cross the local window in the 14-token gradient probe.
     key = "muse-glimmer.attention.sliding_window"

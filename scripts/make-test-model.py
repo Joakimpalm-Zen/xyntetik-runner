@@ -71,6 +71,7 @@ MUSE = False       # muse-glimmer: gated attention + QK/sandwich norms + NoPE
 MUSE_GATE_FLAT = False  # zero the attn_gate weights (sigmoid -> flat 0.5)
 DECLARE_REMOVED = []    # --declare-removed: (part, block) pairs, see below
 MUSE_ALL_SWA = False    # pattern array all-sliding (every layer ropes)
+KVIST_SHAPE = False     # --kvist-shape: with --muse-glimmer, Xyntetik-Kvist-14B's proportions (see the option)
 K2H_GROUPS = 0          # k2-horizon: the hidden-state norm groups (0: not k2h)
 K2H_DECLARE = None      # the group count the file declares (default K2H_GROUPS)
 SPARK = False           # spark2_5: fused attn_qkv, per-head gate, SWA pattern,
@@ -277,6 +278,10 @@ while i < len(args):
         SPARK_GATE_FLAT = True
     elif a == "--spark-all-swa":
         SPARK_ALL_SWA = True
+    elif a == "--kvist-shape":
+        # with --muse-glimmer: Xyntetik-Kvist-14B's proportions scaled down (its 5760 is a multiple of 128 and not of
+        # 256, GQA 24:2, the query narrower than the residual): 384 wide, 12 query heads over one KV head of 16
+        KVIST_SHAPE = True
     elif a == "--muse-gate-flat":
         MUSE_GATE_FLAT = True
     elif a == "--muse-all-swa":
@@ -563,6 +568,10 @@ if HEADS:
     N_HEAD, N_KV = HEADS
 if WIDE:
     N_EMBD, N_FF = 256, 512
+if KVIST_SHAPE:
+    if not MUSE:
+        sys.exit("--kvist-shape requires --muse-glimmer")
+    N_EMBD, N_HEAD, N_KV, N_FF = 384, 12, 1, 768
 if PHI3_MINI:
     # Quarter widths preserve Phi-3.5-mini's head size and FFN ratio and keep whole K-quant blocks.
     N_EMBD, N_HEAD, N_KV, N_FF = 768, 8, 8, 2048
@@ -574,7 +583,7 @@ if ESERIES_SHARED_KV or ESERIES_PLE or G4HETERO:
     # enough layers for a sliding/full pattern (with a shared-KV tail for
     # the E-series variants)
     N_LAYER = 6
-MUSE_HD = 24         # decoupled head_dim: N_HEAD*24 = 96, not N_EMBD (64)
+MUSE_HD = 16 if KVIST_SHAPE else 24   # The query width differs from the residual width.
 if MUSE:
     N_LAYER = 8      # two full periods of the 3-sliding:1-full pattern
 def muse_swa(i):  return True if MUSE_ALL_SWA else (i % 4) != 3
@@ -888,7 +897,7 @@ meta_kvs = [
        if any(p == "attn" for p, _ in DECLARE_REMOVED) else
        ku(f"{ARCH}.attention.head_count_kv", N_KV)]),
     kf(f"{ARCH}.attention.layer_norm_rms_epsilon", 1e-5),
-    kf(f"{ARCH}.rope.freq_base", 10000.0),
+    kf(f"{ARCH}.rope.freq_base", 500000.0 if KVIST_SHAPE else 10000.0),
     ks("tokenizer.ggml.model", "gpt2" if BPE_PRE is not None else "llama"),
     kas("tokenizer.ggml.tokens", VOCAB),
     kaf("tokenizer.ggml.scores", [0.0] * N_VOCAB),
@@ -1045,8 +1054,8 @@ if MUSE:
         ku(f"{ARCH}.attention.sliding_window", 32),
         kab(f"{ARCH}.attention.sliding_window_pattern",
                     [muse_swa(i) for i in range(N_LAYER)]),
-        kf(f"{ARCH}.logit_scale", 0.5),
-        kf(f"{ARCH}.final_logit_softcapping", 30.0),
+        kf(f"{ARCH}.logit_scale", 0.19611613513818404 if KVIST_SHAPE else 0.5),
+        kf(f"{ARCH}.final_logit_softcapping", 20.0 if KVIST_SHAPE else 30.0),
     ]
 if ESERIES_SHARED_KV:
     meta_kvs.append(

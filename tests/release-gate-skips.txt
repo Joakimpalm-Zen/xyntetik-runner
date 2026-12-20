@@ -868,3 +868,15 @@ pytest | linux:cuda, win32:cuda | tests/test_afmoe.py::test_metal_matches_the_cp
 pytest | linux:cuda, win32:cuda | tests/test_afmoe.py::test_an_adapter_serves_on_the_device | Metal only | platform: Metal requires an Apple GPU
 pytest | linux:cuda, win32:cuda | tests/test_afmoe.py::test_train_gpu_trains_the_cpu_adapter[[]f32] | Metal only | platform: Metal requires an Apple GPU
 pytest | linux:cuda, win32:cuda | tests/test_afmoe.py::test_train_gpu_trains_the_cpu_adapter[[]q8_0] | Metal only | platform: Metal requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_kvist_metal.py::test_every_layer_on_the_device_and_the_cpus_scores[[]f32] | Metal only | platform: Metal requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_kvist_metal.py::test_every_layer_on_the_device_and_the_cpus_scores[[]bf16] | Metal only | platform: Metal requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_kvist_metal.py::test_every_layer_on_the_device_and_the_cpus_scores[[]iq4_nl] | Metal only | platform: Metal requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_kvist_metal.py::test_every_layer_on_the_device_and_the_cpus_scores[[]q8_0] | Metal only | platform: Metal requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_kvist_metal.py::test_every_layer_on_the_device_and_the_cpus_scores[[]q5_0] | Metal only | platform: Metal requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_kvist_metal.py::test_every_layer_on_the_device_and_the_cpus_scores[[]iq3_s] | Metal only | platform: Metal requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_kvist_metal.py::test_train_gpu_trains_the_cpu_adapter[[]f32] | Metal only | platform: Metal requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_kvist_metal.py::test_train_gpu_trains_the_cpu_adapter[[]bf16] | Metal only | platform: Metal requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_kvist_metal.py::test_train_gpu_trains_the_cpu_adapter[[]iq4_nl] | Metal only | platform: Metal requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_kvist_metal.py::test_train_gpu_trains_the_cpu_adapter[[]q8_0] | Metal only | platform: Metal requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_kvist_metal.py::test_train_gpu_trains_the_cpu_adapter[[]q5_0] | Metal only | platform: Metal requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_kvist_metal.py::test_train_gpu_trains_the_cpu_adapter[[]iq3_s] | Metal only | platform: Metal requires an Apple GPU
