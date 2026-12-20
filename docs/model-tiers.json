@@ -14531,14 +14531,16 @@
           "tools:qwen4"
         ],
         "fp32_reference": "measured",
-        "anchor": "Family: Qwen/Qwen4-35B-A3B@e45bb952 lossless BF16 GGUF against the publisher's float32 reference (Transformers 5.27.0): 9.3e-12 mean KLD on gold raw and 3.7e-12 on gold chat on CUDA; tokenizer 0/14,219, chat template 0/465. This file (40/40 CUDA, f16 KV): gold raw 0.1636 KLD (91.81% margin>=0.5 top-1), gold chat 0.1456 (92.87%), 32K depth 0.0642 (96.79%).",
+        "anchor": "Publisher float32 smoke comparison against `Qwen/Qwen4-35B-A3B@e45bb952` using `scripts/qwen4-reference.py` on CPU (Transformers 5.27.0, eager, full vocabulary). On the first 1,024 tokens of gold-corpus-2k, CPU and ordered Metal each scored 831/1,023 top tokens correctly against the reference, with mean KLD 0.177321 and 695/765 (90.85%) agreement above a 0.5-nat margin. This missed the joint targets of at most 0.05 mean KLD and at least 97% high-margin agreement. Family: Qwen/Qwen4-35B-A3B@e45bb952 lossless BF16 GGUF against the publisher's float32 reference (Transformers 5.27.0): 9.3e-12 mean KLD on gold raw and 3.7e-12 on gold chat on CUDA; tokenizer 0/14,219, chat template 0/465. This file (40/40 CUDA, f16 KV): gold raw 0.1636 KLD (91.81% margin>=0.5 top-1), gold chat 0.1456 (92.87%), 32K depth 0.0642 (96.79%).",
         "context": 33215,
-        "limitations": "Outside the fidelity bar against Qwen's float32 reference (0.1636 raw / 0.1456 chat / 0.0642 depth against 0.05). Its 40.96 GB BF16 n-gram table stays in host RAM (32.6 GiB hot set at 33K f16, 38.8 GiB at 1M fp4), requiring 48-64 GB system RAM beside a 16 GB GPU. Text path only. The Metal chat smoke used RUNNER_QWEN4_METAL=1 at 512 tokens on macOS ARM64. The published n-gram part must be accessible under the standard second-shard filename.",
+        "limitations": "Outside the fidelity bar against Qwen's float32 reference (0.1636 raw / 0.1456 chat / 0.0642 depth against 0.05). Its 40.96 GB BF16 n-gram table stays in host RAM (32.6 GiB hot set at 33K f16, 38.8 GiB at 1M fp4), requiring 48-64 GB system RAM beside a 16 GB GPU. Text path only. The Metal chat smoke used RUNNER_QWEN4_METAL=1 at 512 tokens on macOS ARM64. The published n-gram part must be accessible under the standard second-shard filename. With `RUNNER_QWEN4_METAL=1` and `RUNNER_QWEN4_METAL_CPU_ORDER=1` at context 4,096, Metal matched CPU top tokens and reported target log probabilities at all 143 and 1,023 positions, comparing single-row and batched runs separately. Metal ran projections, attention scores and values, and the DeltaNet recurrence. Softmax and DeltaNet gates used the host. Without CPU ordering, single-row Metal agreed with CPU on 143/143 top tokens (maximum target log probability difference 0.00025749 nats) and with llama.cpp `b344b48` on 129/143 (140/143 within 0.5 nats on both sides). Four rank-8 LoRA updates with `--train-gpu` placed all 4,366 tracked weight tensors on Metal. Losses and adapter bytes matched CPU, including a restart on Metal from the second CPU checkpoint step. The reloaded adapter ran on Metal with no host adapter calls.",
         "evidence": [
           "MANUAL.md#support-matrix",
           "CHANGELOG.md",
           "tests/compatibility/coverage.json",
-          "docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md"
+          "docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md",
+          "docs/compat-reports/metal-training/qwen4-35b-a3b-gsq-rco-q2_k_xl/ordered-short.json",
+          "docs/compat-reports/metal-training/qwen4-35b-a3b-gsq-rco-q2_k_xl/ordered-publisher.json"
         ],
         "missing": "Fidelity within the 0.05 house bar."
       },
@@ -14631,31 +14633,29 @@
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.25.0",
-          "date": "2026-12-13",
+          "runner_version": "1.26.0",
+          "date": "2026-12-20",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
+          "commit": "9baf4b12b960c89ffb286d7b45ef6ce508bab748",
           "caps": {
-            "version": "1.25.0",
+            "version": "1.26.0",
             "os": "macos",
             "arch": "arm64",
-            "cpu_cores": 18,
-            "gpu_backend": "metal",
-            "gpu_name": "Apple M5 Max"
+            "gpu_backend": "metal"
           },
           "output_sha256": "75c49fb50a052cc6d2442ce156908c871b22a8dab8100e69072c1bb3e9f49e9b",
           "ran": "env RUNNER_QWEN4_METAL=1 runner -m Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-gsq-rco-q2_k_xl.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "cbe8a07340918d8163bb8bad283adb797bc3e31650467d15e0eb5185f4dd592e",
+            "binary_sha256": "0ca088e15e7da2881c05dbf67f482a1ad15ec77024102faaef6584ead44ffad6",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "d8f6d2757234d8d0c58cc1a5096a03b79a2f9da9",
+            "commit": "9baf4b12b960c89ffb286d7b45ef6ce508bab748",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
             "math": "libc",
-            "flags": "make STRICT=1 runner (Metal, Apple Clang)",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
             "release_asset": false,
             "provenance": "local build"
           }
@@ -14670,8 +14670,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.25.0",
-        "date": "2026-12-13"
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
       },
       "transitions": [
         {
@@ -14680,7 +14680,12 @@
           "reason": "Added as Tier 2 with Runner 1.25.0 CPU and CUDA validation pins and measured float32 KLD disclosure (outside the 0.05 house bar).",
           "last_validated_release": "1.25.0"
         }
-      ]
+      ],
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-20",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "qwen4-35b-a3b-q2_k-bartowski",
