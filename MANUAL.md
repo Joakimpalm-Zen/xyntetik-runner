@@ -1635,6 +1635,10 @@ merely dense matvec/matmul support.
   Optional checks cover a publisher reference (`--score-ref`), MTP drafting,
   LoRA serving and training. The training check requires every weight on the
   device, identical CPU and Metal losses and byte-identical adapters.
+  Pass `--env RUNNER_QWEN4_METAL_CPU_ORDER=1` to check CPU-order products
+  and recurrence. In this mode `host_qwen4_dn_gates` counts host gate pairs
+  per token and head. The default computes these on the device.
+  `metal_qwen4_deltanet` counts device recurrence calls in both modes.
   Run `--self-test` to verify how the script interprets the results.
 - **Device PLE.** Portable `T3=1` CUDA builds on x86 with the supported BF16
   projection kernels can run Layer 1 PLE on the device during single-token
@@ -4693,7 +4697,7 @@ a training record.
 | `RUNNER_ALLOW_UNKNOWN_ARCH` | unset | Admit a GGUF whose `general.architecture` this binary does not implement, running it through llama-style math. Unset, such a file is refused at load. Set, the load is attempted and a warning says the output may be silently wrong. Experimental, not a supported configuration. |
 | `RUNNER_ALLOW_UNVERIFIED_QWEN4` | unset | Set to `1` for developer tests that run a Qwen4 text export where it is not checked against the publisher's reference: a geometry other than a checked one, on any route, or a device backend without checked QSA. A checked geometry runs on CPU and CUDA up to 33,215 tokens without it. By default unchecked loads are refused, and `--info fit` reports the gate beside its memory estimate. |
 | `RUNNER_QWEN4_METAL` | unset (auto) | On macOS 15 or later, unset selects Metal for Qwen4 text exports under `--gpu auto`. Set to `0` for CPU inference or `1` to request the hybrid route explicitly. Remove this compatibility switch after migration to `--gpu auto` and `--gpu off`. |
-| `RUNNER_QWEN4_METAL_CPU_ORDER` | `0` | Set to `1` to run Metal projection products in the CPU reduction order for the same scoring mode. This can be slower. It does not change attention, DeltaNet or explicit CPU offload. The diagnostic `check` also recomputes each device product on the CPU and fails on a bit mismatch. CPU int8 activation paths and batched scale companions are unsupported in this mode. |
+| `RUNNER_QWEN4_METAL_CPU_ORDER` | `0` | Set to `1` for Metal projections and DeltaNet recurrence in CPU reduction order for the same scoring mode. The CPU computes beta and decay in this mode. This can be slower. The diagnostic `check` also compares each device projection with the CPU and fails on a bit mismatch. CPU int8 activation paths and batched scale companions are unsupported in this mode. |
 | `RUNNER_QWEN4_CTX_CAP` | 33215 | A developer switch for tests: the context a Qwen4 text export's sparse attention is admitted to on checked routes (CPU and CUDA). The default is the longest context checked against the publisher's reference so far; a result claims no context that was not run. |
 | `RUNNER_ATTN_BATCH` | on | CPU prefill attention runs a batch's rows in one thread-pool pass over (query row, head) items, instead of one pass per row. Bit-identical either way (each row and head computes in the same order); `0` restores the per-row passes, for an A/B. Measured on a 64-core Threadripper with Qwen3-0.6B Q8_0 on a shared, loaded host: the attention stage of a 588-token prefill at 16 threads took 1.3 s against 3.7 s, where the per-row passes had stopped gaining past 4 threads; end to end, interleaved 512-token rounds read 1.0x to 1.4x. |
 | `RUNNER_VRAM_PRIORITY` | `0` | Baseline for `--vram-priority`; the flag overrides it. |

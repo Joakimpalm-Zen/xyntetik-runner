@@ -112,6 +112,18 @@ def test_the_gate_reads_records_as_it_says():
 
 
 @metal
+def test_cpu_order_records_host_gates_separately(runner_bin, fx):
+    rc, record, _ = _gate(runner_bin, fx, "ordered", fx["fused"], "--env", ALLOW, *STRICT,
+                          "--env", "RUNNER_QWEN4_METAL_CPU_ORDER=1")
+    assert rc == 0, _failed(record)
+    checks = record["checks"]
+    for arm in [*checks["route"]["arms"], checks["offload"]]:
+        k = arm["kernels"]
+        assert k["metal_qwen4_deltanet"] > 0 and k["host_qwen4_dn_gates"] > 0
+        assert k["host_qwen4_attention"] == 0
+
+
+@metal
 def test_every_arm_passes_on_the_text_export_layout(runner_bin, fx):
     rc, record, text = _gate(runner_bin, fx, "fused-all", fx["fused-mtp"], "--env", ALLOW, *STRICT, "--mtp",
                              "--lora", fx["lora"], "--score-ref", fx["ref"], "--train", "--train-corpus-tokens")
@@ -120,6 +132,7 @@ def test_every_arm_passes_on_the_text_export_layout(runner_bin, fx):
     assert set(checks) == ALWAYS | {"reference", "offload", "draft", "adapter", "training"}
     for a in checks["route"]["arms"]:
         k = a["kernels"]
+        assert k["host_qwen4_dn_gates"] == 0
         assert k["host_projections"] == 0 and k["host_qwen4_attention"] == 0 and k["metal_projections"] > 0, a
     paths = {a["label"]: a["paths"] for a in checks["score"]["arms"]}
     assert set(paths["metal-solo"]) == set(paths["cpu-solo"]) == {"solo"}

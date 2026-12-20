@@ -11,7 +11,8 @@ document (one finite log-probability and one argmax per scored position, every t
 path: solo, one row a forward; chunked (RUNNER_SCORE_CHUNKED=1), the batched keep path with more than one row a
 forward and no solo forward. Every Metal score run must start the route, run products, attention and the DeltaNet
 recurrence on the device and leave none of that work to the host (host_projections and host_qwen4_attention 0, which
-this runner must report). The checks, each recorded with its measurements:
+this runner must report). CPU-order runs compute the DeltaNet gates on the host. This work has a separate counter
+and must agree with the requested mode. The checks, each recorded with its measurements:
 
   binding    the file's parts (every part of a split set, as runner opens them) hashed; with --row, their count,
              order, bytes and digests are docs/model-tiers.json's for that row, and the first part's name. A later
@@ -63,7 +64,7 @@ SPEC = re.compile(r"^spec: (\d+) rounds, (\d+) drafted, (\d+) accepted", re.M)
 LORA = re.compile(r"lora=dev:(\d+),host:(\d+),pairs:(\d+),bytes:(\d+),fail:(\d+)")
 SPLIT = re.compile(r"-00001-of-(\d{5})\.gguf$")
 # the caller's environment, less what the arms decide themselves
-OWNED = ("RUNNER_QWEN4_METAL", "RUNNER_SCORE_CHUNKED", "RUNNER_DEBUG_VRAM", "RUNNER_DEBUG_ROUTE", "RUNNER_MTP_DUMP")
+OWNED = ("RUNNER_QWEN4_METAL", "RUNNER_QWEN4_METAL_CPU_ORDER", "RUNNER_SCORE_CHUNKED", "RUNNER_DEBUG_VRAM", "RUNNER_DEBUG_ROUTE", "RUNNER_MTP_DUMP")
 DEVICE_WORK = ("metal_projections", "metal_qwen4_attention", "metal_qwen4_deltanet")
 # an absolute path where a token starts (the text's start, or after a space or a separator), a drive letter included
 ABSOLUTE = re.compile(r"(?:^|(?<=[\s=:,'\"]))(?:[A-Za-z]:)?[\\/][^\s'\",:;=]+")
@@ -86,7 +87,7 @@ class CheckFailed(Exception):
 
 def kernels(route):
     k = (route or {}).get("kernels") or {}
-    return {key: k.get(key) for key in (*DEVICE_WORK, "host_projections", "host_qwen4_attention")}
+    return {key: k.get(key) for key in (*DEVICE_WORK, "host_projections", "host_qwen4_attention", "host_qwen4_dn_gates")}
 
 
 def document_problems(doc):
@@ -124,13 +125,16 @@ def mode_problems(route, chunked):
     return [] if ok else [f"the {'chunked' if chunked else 'solo'} run took the paths {json.dumps(paths)}"]
 
 
-def device_problems(route, err, host=False):
+def device_problems(route, err, host=False, ordered=False):
     """A Metal run: the route started, its device work ran, and the host's share is zero (or, host=True, not)."""
     k = kernels(route)
     problems = [] if ACTIVE in err else ["the route did not start"]
     if (route or {}).get("backend") != "metal":
         problems.append(f"the backend was {(route or {}).get('backend')}")
     problems += [f"no {key}" for key in DEVICE_WORK if not (k[key] or 0) > 0]
+    gates = k["host_qwen4_dn_gates"]
+    if type(gates) is not int or gates < 0 or (gates > 0) != ordered:
+        problems.append(f"host_qwen4_dn_gates {gates} for CPU order {ordered}")
     if k["host_projections"] is None or k["host_qwen4_attention"] is None:
         problems.append("this runner does not report the route's host share")
     else:
@@ -190,6 +194,7 @@ class Gate:
         self.env = dict(item.split("=", 1) for item in args.env)
         self.base = {k: v for k, v in os.environ.items() if k not in OWNED}
         self.base.update(self.env)
+        self.ordered = self.env.get("RUNNER_QWEN4_METAL_CPU_ORDER") in ("1", "check")
         self.bounds = {"max_delta": args.max_delta, "mean_delta": args.mean_delta,
                        "min_argmax_agreement": args.min_argmax_agreement}
         self.checks = {}
@@ -348,7 +353,7 @@ def check_route_and_score(g):
         arms.append({"label": label, "paths": (route or {}).get("paths"), "kernels": kernels(route)})
         score_problems += [f"{label}: {p}" for p in problems]
         if m:
-            route_problems += [f"{label}: {p}" for p in device_problems(route, err)]
+            route_problems += [f"{label}: {p}" for p in device_problems(route, err, ordered=g.ordered)]
         else:
             score_problems += [f"{label}: {p}" for p in cpu_problems(route)]
     modes = {("chunked" if c else "solo"): compare(runs[(True, c)][0], runs[(False, c)][0]) for c in (False, True)}
@@ -408,7 +413,7 @@ def check_reference(g):
     m_run, c_run = g.score(True, extra=extra), g.score(False, extra=extra)
     m, c = reference_summary(m_run[0]), reference_summary(c_run[0])
     a = g.args
-    problems = [f"metal: {p}" for p in m_run[4] + device_problems(m_run[1], m_run[2])]
+    problems = [f"metal: {p}" for p in m_run[4] + device_problems(m_run[1], m_run[2], ordered=g.ordered)]
     problems += [f"cpu: {p}" for p in c_run[4] + cpu_problems(c_run[1])]
     problems += reference_problems(m_run[0], c_run[0], sha256(a.score_ref))
     if any(v is None or not math.isfinite(v) for v in (m["mean_kld"], c["mean_kld"])):
@@ -425,7 +430,7 @@ def check_offload(g):
     run = g.score(True, extra=["--cpu-moe"])
     cpu = g.score(False)
     doc, route, err, cmd, problems = run
-    problems = list(problems) + device_problems(route, err, host=True)
+    problems = list(problems) + device_problems(route, err, host=True, ordered=g.ordered)
     if not (route or {}).get("experts_on_host", 0) > 0:
         problems.append("no experts on the host")
     c = compare(doc, cpu[0])
@@ -482,7 +487,7 @@ def check_adapter(g):
     run = g.score(True, extra=["--lora", g.args.lora])
     cpu = g.score(False, extra=["--lora", g.args.lora])
     doc, route, err2, _, problems = run
-    problems = list(problems) + device_problems(route, err2) + [f"cpu: {p}" for p in cpu[4] + cpu_problems(cpu[1])]
+    problems = list(problems) + device_problems(route, err2, ordered=g.ordered) + [f"cpu: {p}" for p in cpu[4] + cpu_problems(cpu[1])]
     if named != "metal":
         problems.append(f"--info adapter names {named}")
     lora = LORA.search((route or {}).get("backend_detail") or "")
@@ -572,8 +577,14 @@ def self_test():
                          True), "a chunked run with a solo forward"
     route = {"backend": "metal", "kernels": {"metal_projections": 5, "metal_qwen4_attention": 1,
                                              "metal_qwen4_deltanet": 1, "host_projections": 0,
-                                             "host_qwen4_attention": 0}}
+                                             "host_qwen4_attention": 0, "host_qwen4_dn_gates": 0}}
     assert device_problems(route, ACTIVE) == []
+    assert device_problems(route, ACTIVE, ordered=True)
+    order = {"backend": "metal", "kernels": dict(route["kernels"], host_qwen4_dn_gates=48)}
+    assert device_problems(order, ACTIVE, ordered=True) == [] and device_problems(order, ACTIVE)
+    for gates in (None, -1, True):
+        incomplete = {"backend": "metal", "kernels": dict(route["kernels"], host_qwen4_dn_gates=gates)}
+        assert device_problems(incomplete, ACTIVE, ordered=True) and device_problems(incomplete, ACTIVE)
     assert device_problems(route, "") == ["the route did not start"]
     assert device_problems({"backend": "metal", "kernels": dict(route["kernels"], host_projections=None)}, ACTIVE)
     assert device_problems(route, ACTIVE, host=True) == ["host_projections 0"]

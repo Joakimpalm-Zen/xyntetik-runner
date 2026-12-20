@@ -125,3 +125,6 @@
   Qwen4 on Metal can now use CPU reduction order for projection products
   with `RUNNER_QWEN4_METAL_CPU_ORDER=1`. The diagnostic `check` setting
   compares each device product with its CPU result and fails on drift.
+  The same option runs the DeltaNet recurrence on Metal in CPU order.
+  The Qwen4 verification report counts the gate pairs computed on the
+  host separately from the recurrence calls on Metal.

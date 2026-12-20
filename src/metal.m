@@ -6984,6 +6984,7 @@ struct gpu_ink2 {
     id<MTLComputePipelineState> qwen_attn;
     id<MTLBuffer> qwen_k, qwen_v, qwen_rows;
     id<MTLComputePipelineState> qwen_dn;
+    bool qwen_ordered;
     id<MTLBuffer> qwen_state;
     id<MTLComputePipelineState> lora_a, lora_b;   // Inkling's adapter deltas (gpu_ink2_lora), built on first use
     id<MTLBuffer> lora_x, lora_y, lora_t;
@@ -7450,8 +7451,8 @@ static void qwen4_metal_bind_recurrence(model_t *m, gpu_ink2 *h) {
     if (!m->ssm_state_floats || m->ssm.v_heads <= 0) return;
     const int hv = m->ssm.inner / m->ssm.v_heads;
     if (hv != m->ssm.state || hv <= 0 || hv > 256 || m->ssm.v_heads > 1024) return;
-    h->qwen_dn = mk_pipeline(h->dev, h->lib, @"k_dn_recur");
-    if (!h->qwen_dn || h->qwen_dn.threadExecutionWidth != 32) return;
+    h->qwen_dn = mk_pipeline(h->dev, h->lib, h->qwen_ordered ? @"k_dn_recur_cpu" : @"k_dn_recur");
+    if (!h->qwen_dn || (!h->qwen_ordered && h->qwen_dn.threadExecutionWidth != 32)) return;
     const size_t page = (size_t)vm_page_size, bytes = sizeof(float) * m->ssm_state_floats;
     const size_t rounded = (bytes + page - 1) / page * page;
     void *state = NULL;
@@ -7464,7 +7465,7 @@ static void qwen4_metal_bind_recurrence(model_t *m, gpu_ink2 *h) {
     m->ssm_state_mem = state;
 }
 
-bool gpu_qwen4_metal_bind(model_t *m) {
+bool gpu_qwen4_metal_bind(model_t *m, bool ordered) {
     @autoreleasepool {
     if (metal_init_injected("device")) return false;
     gpu_qwen4_scratch_shape shape = gpu_qwen4_metal_scratch_shape(m, &m->gf);
@@ -7507,6 +7508,7 @@ bool gpu_qwen4_metal_bind(model_t *m) {
             [h->qwen_v release]; h->qwen_v = nil;
         }
     }
+    h->qwen_ordered = ordered;
     qwen4_metal_bind_recurrence(m, h);
     m->metal_products = h;
     if (getenv("RUNNER_DEBUG_VRAM"))
@@ -7534,22 +7536,25 @@ unsigned long gpu_metal_qwen4_dn_dispatches(void) { return metal_qwen_dn_dispatc
 
 // The inputs are already convolved and L2-normalized by the host. The
 // Qwen4-specific sigmoid output gate is applied by the host after readout.
-const float *gpu_qwen4_metal_dn(model_t *m, int layer, int first, int n, const float *alpha) {
+typedef struct { int32_t n, cd, sk, ng, nh, hv, kd, inner; float rcp; } dn_cpu_args;   // kernels_ink2.metal's
+_Static_assert(sizeof(dn_cpu_args) == 36, "dn_cpu_args mirrors kernels_ink2.metal");
+
+const float *gpu_qwen4_metal_dn(model_t *m, int layer, int first, int n, const float *beta, const float *decay,
+                                float rcp) {
     @autoreleasepool {
     gpu_ink2 *h = m->metal_products;
-    const layer_t *ly = &m->layers[layer];
     const int sk = m->ssm.state, ng = m->ssm.groups, nh = m->ssm.v_heads;
     const int inner = m->ssm.inner, hv = inner / nh, kd = sk * ng, cd = 2 * kd + inner;
     const size_t cv_bytes = sizeof(float) * (size_t)n * cd;
     const size_t gate_bytes = sizeof(float) * (size_t)n * nh;
     const size_t state_off = sizeof(float) * (size_t)model_rec_slot(m, layer) * nh * hv * hv;
-    const dn_args args = { n, cd, 0, 0, cd, sk, ng, nh, hv, kd, inner, DN_L2_EPS, m->rms_eps };
+    const dn_cpu_args args = { n, cd, sk, ng, nh, hv, kd, inner, rcp };
     if (h->x.length < cv_bytes + 2 * gate_bytes || h->y.length < sizeof(float) * (size_t)n * inner)
         return NULL;
     unsigned char *stage = h->x.contents;
     memcpy(stage, m->ssm_aux + (size_t)first * cd, cv_bytes);
-    memcpy(stage + cv_bytes, m->q_gate + (size_t)first * nh, gate_bytes);
-    memcpy(stage + cv_bytes + gate_bytes, alpha + (size_t)first * nh, gate_bytes);
+    memcpy(stage + cv_bytes, beta, gate_bytes);
+    memcpy(stage + cv_bytes + gate_bytes, decay, gate_bytes);
     id<MTLCommandBuffer> cb = [h->q commandBuffer];
     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
     if (!ce) return NULL;
@@ -7557,12 +7562,22 @@ const float *gpu_qwen4_metal_dn(model_t *m, int layer, int first, int n, const f
     [ce setBuffer:h->x offset:0 atIndex:0];
     [ce setBuffer:h->x offset:cv_bytes atIndex:1];
     [ce setBuffer:h->x offset:cv_bytes + gate_bytes atIndex:2];
-    [ce setBytes:ly->ssm_dt length:sizeof(float) * (size_t)nh atIndex:3];
-    [ce setBytes:ly->ssm_a length:sizeof(float) * (size_t)nh atIndex:4];
-    [ce setBuffer:h->qwen_state offset:state_off atIndex:5];
-    [ce setBuffer:h->y offset:0 atIndex:6];
-    [ce setBytes:&args length:sizeof args atIndex:7];
-    [ce dispatchThreadgroups:MTLSizeMake(hv, nh, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    if (h->qwen_ordered) {
+        [ce setBuffer:h->qwen_state offset:state_off atIndex:3];
+        [ce setBuffer:h->y offset:0 atIndex:4];
+        [ce setBytes:&args length:sizeof args atIndex:5];
+        const NSUInteger tg = hv < 64 ? (NSUInteger)hv : 64;
+        [ce dispatchThreads:MTLSizeMake((NSUInteger)hv, (NSUInteger)nh, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    } else {
+        const layer_t *ly = &m->layers[layer];
+        const dn_args normal = { n, cd, 0, 0, cd, sk, ng, nh, hv, kd, inner, DN_L2_EPS, m->rms_eps };
+        [ce setBytes:ly->ssm_dt length:sizeof(float) * (size_t)nh atIndex:3];
+        [ce setBytes:ly->ssm_a length:sizeof(float) * (size_t)nh atIndex:4];
+        [ce setBuffer:h->qwen_state offset:state_off atIndex:5];
+        [ce setBuffer:h->y offset:0 atIndex:6];
+        [ce setBytes:&normal length:sizeof normal atIndex:7];
+        [ce dispatchThreadgroups:MTLSizeMake(hv, nh, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
     [ce endEncoding];
     [cb commit];
     [cb waitUntilCompleted];

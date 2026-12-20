@@ -847,9 +847,13 @@ typedef struct {
 gpu_qwen4_scratch_shape gpu_qwen4_metal_scratch_shape(const model_t *m, const gguf_file *g);
 size_t     gpu_qwen4_metal_scratch_bytes(gpu_qwen4_scratch_shape shape, int ctx, int batch);
 bool       gpu_qwen4_metal_requested(const model_t *m);
-bool       gpu_qwen4_metal_bind(model_t *m);
+bool       gpu_qwen4_metal_bind(model_t *m, bool ordered);
 bool       gpu_qwen4_metal_dn_ready(const model_t *m);
-const float *gpu_qwen4_metal_dn(model_t *m, int layer, int first, int n, const float *alpha);
+// By default pass the beta and alpha projections for the device to compute the gates.
+// In CPU order (k_dn_recur_cpu), pass the host-computed gates instead: beta and decay per
+// (row, head) (model.c dn_gates) and rcp = 1/sqrtf(sk). The rows' outputs before the gated norm, or NULL.
+const float *gpu_qwen4_metal_dn(model_t *m, int layer, int first, int n, const float *beta, const float *decay,
+                                float rcp);
 const char *gpu_qwen4_metal_detail(const model_t *m);
 // 1 computed, 0 declined before dispatch, -1 execution error.
 int        gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride, float scale);

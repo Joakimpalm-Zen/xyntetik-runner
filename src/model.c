@@ -9103,6 +9103,10 @@ static bool runtime_threads_rope(model_t *m, gguf_file *g, const char *arch,
     return true;
 }
 
+#ifdef RUNNER_GPU_METAL
+static int q4co_mode(void);
+#endif
+
 // A GPU backend for this instance, where it serves the model correctly: the
 // VRAM claim, the device upload with --cpu-moe auto's retries, and the note
 // when the KV cache is what pushed layers off the device.
@@ -9110,7 +9114,9 @@ static bool runtime_gpu_admit(model_t *m, const model_params *p, size_t kv_claim
 #ifdef RUNNER_GPU_METAL
     // Keep ownership of QSA, KV, DeltaNet, and rollback with the host graph.
     if (!p->train && gpu_qwen4_metal_requested(m)) {
-        if (!gpu_qwen4_metal_bind(m)) {
+        const int mode = q4co_mode();
+        if (mode < 0) return false;
+        if (!gpu_qwen4_metal_bind(m, mode != 0)) {
             snprintf(m->route_fallback, sizeof m->route_fallback, "Qwen4 Metal projections could not start");
             fprintf(stderr, "gpu: %s; using CPU\n", m->route_fallback);
         }
@@ -9805,6 +9811,8 @@ static _Atomic unsigned long mtp_metal_proj, mtp_host_proj, mtp_metal_attn, mtp_
 // Count host work for the whole Qwen4 route, including the draft head.
 // backend_detail is fixed at startup and cannot report a later fallback.
 static _Atomic unsigned long q4_host_proj, q4_host_attn;
+// the (row, head) DeltaNet gates the host computed for the route's device recurrence (qwen4_metal_heads)
+static _Atomic unsigned long q4_dn_gates;
 #endif
 static _Atomic unsigned long mtp_host_runs, mtp_host_failed;   // the host head's runs (mtp_run), and failed ones
 static model_t *mv_metal_scope(model_t *m) {
@@ -11037,7 +11045,8 @@ static int route_kernels(char *out, int cap) {
         n += snprintf(out + n, (size_t)(cap - n), ",\"metal_qwen4_attention\":%lu", qwen_attn);
     unsigned long qwen_dn = gpu_metal_qwen4_dn_dispatches();
     if (qwen_dn && n < cap)
-        n += snprintf(out + n, (size_t)(cap - n), ",\"metal_qwen4_deltanet\":%lu", qwen_dn);
+        n += snprintf(out + n, (size_t)(cap - n), ",\"metal_qwen4_deltanet\":%lu,\"host_qwen4_dn_gates\":%lu", qwen_dn,
+                      (unsigned long)q4_dn_gates);
     // the products route's host share, zero included wherever the route ran
     unsigned long q4_hp = q4_host_proj, q4_ha = q4_host_attn;
     if ((projections || qwen_attn || q4_hp || q4_ha) && n < cap)
@@ -12714,18 +12723,95 @@ static bool q35_dev_heads(model_t *m, const layer_t *ly, int n, int xdim,
 }
 
 #ifdef RUNNER_GPU_METAL
+// In CPU order only: each (row, head)'s beta and decay on the host (dn_gates, as the CPU computes them, with
+// libm's expf and log1pf), the recurrence on the device in the CPU's own order (k_dn_recur_cpu), and the gated output
+// norm on the host (dn_gate_worker). The route reports the two halves apart: host_qwen4_dn_gates counts the (row,
+// head) gates the host computed (q4_dn_gates, beside the route's other counters), metal_qwen4_deltanet the device's
+// recurrence calls.
+// TEST-ONLY RUNNER_TEST_QWEN4_DN_CHECK=1: every call computed again by the CPU's heads (q35_heads_worker) from the
+// state it started from, and its final state and gated outputs compared value for value with the device's (whose
+// stay the run's); reported at exit, the state (the recurrence) and the outputs (with the gated norm) apart.
+static _Atomic unsigned long q4dn_calls, q4dn_rows, q4dn_state_diff, q4dn_out_diff;
+static void q4dn_report(void) {
+    fprintf(stderr, "qwen4 deltanet check: calls=%lu rows=%lu state_differing=%lu out_differing=%lu\n",
+            (unsigned long)q4dn_calls, (unsigned long)q4dn_rows, (unsigned long)q4dn_state_diff,
+            (unsigned long)q4dn_out_diff);
+}
 static bool qwen4_metal_heads(model_t *m, const layer_t *ly, int layer, int first, int n,
                              int xdim, const float *alpha) {
-    const float *y = gpu_qwen4_metal_dn(m, layer, first, n, alpha);
-    if (!y) {
-        fprintf(stderr, "error: Qwen4 Metal DeltaNet recurrence of layer %d failed\n", layer);
+    const int inner = m->ssm.inner, nh = m->ssm.v_heads, hv = inner / nh, sk = m->ssm.state, ng = m->ssm.groups;
+    const int keydim = sk * ng, convdim = 2 * keydim + inner;
+    const bool ordered = q4co_mode() > 0;
+    float *gates = NULL;
+    const size_t count = (size_t)n * nh;
+    if (ordered) {
+        gates = malloc(sizeof(float) * 2 * count);
+        if (!gates) {
+            fprintf(stderr, "error: Qwen4 Metal DeltaNet gates of layer %d: out of memory\n", layer);
+            t_mv_failed = true;
+            return false;
+        }
+        for (int b = 0; b < n; b++)
+            dn_gates(ly, m->q_gate + (size_t)(first + b) * nh, alpha + (size_t)(first + b) * nh, nh,
+                     gates + (size_t)b * nh, gates + count + (size_t)b * nh);
+        q4_dn_gates += (unsigned long)count;
+    }
+    const float *beta = ordered ? gates : m->q_gate + (size_t)first * nh;
+    const float *decay = ordered ? gates + count : alpha + (size_t)first * nh;
+    const float rcp = ordered ? 1.0f / sqrtf((float)sk) : 0.0f;
+    float *states = m->ssm_state_mem + model_rec_slot(m, layer) * nh * hv * hv;
+    const size_t ns = (size_t)nh * hv * hv;
+    static _Atomic int check = -1;
+    if (check < 0) { const char *e = getenv("RUNNER_TEST_QWEN4_DN_CHECK"); check = e && !strcmp(e, "1"); }
+    float *pre = check ? malloc(sizeof(float) * ns) : NULL;
+    if (check && !pre) {
+        fprintf(stderr, "error: Qwen4 DeltaNet check could not copy the initial state\n");
+        free(gates);
         t_mv_failed = true;
         return false;
     }
-    const int inner = m->ssm.inner, nh = m->ssm.v_heads;
+    if (pre) memcpy(pre, states, sizeof(float) * ns);
+    const float *y = gpu_qwen4_metal_dn(m, layer, first, n, beta, decay, rcp);
+    free(gates);
+    if (!y) {
+        fprintf(stderr, "error: Qwen4 Metal DeltaNet recurrence of layer %d failed\n", layer);
+        t_mv_failed = true;
+        free(pre);
+        return false;
+    }
     dn_gate_job job = { m, ly, y, m->ssm_z + (size_t)first * inner,
-                        m->xb2 + (size_t)first * xdim, n, inner / nh, inner, inner, xdim };
+                        m->xb2 + (size_t)first * xdim, n, hv, inner, inner, xdim };
     tpool_run(m->tp, dn_gate_worker, &job, nh);
+    if (pre) {
+        float *cpu = malloc(sizeof(float) * (size_t)n * inner);
+        if (cpu) {
+            for (int b = first; b < first + n; b++) {
+                const float *cv = m->ssm_aux + (size_t)b * convdim;
+                q35_head_job hj = { m, ly, cv, cv + 2 * keydim, cpu + (size_t)(b - first) * inner, pre, alpha, b,
+                                    sk, ng, nh, hv, keydim, inner };
+                tpool_run(m->tp, q35_heads_worker, &hj, nh);
+            }
+            unsigned long sd = 0, od = 0;
+            for (size_t i = 0; i < ns; i++) sd += memcmp(&pre[i], &states[i], sizeof(float)) != 0;
+            for (int b = 0; b < n; b++)
+                for (int i = 0; i < inner; i++)
+                    od += memcmp(&cpu[(size_t)b * inner + i], &m->xb2[(size_t)(first + b) * xdim + i],
+                                 sizeof(float)) != 0;
+            static _Atomic bool registered;
+            if (!atomic_exchange(&registered, true)) atexit(q4dn_report);
+            q4dn_calls++;
+            q4dn_rows += (unsigned long)n;
+            q4dn_state_diff += sd;
+            q4dn_out_diff += od;
+        } else {
+            fprintf(stderr, "error: Qwen4 DeltaNet check could not allocate reference outputs\n");
+            free(pre);
+            t_mv_failed = true;
+            return false;
+        }
+        free(cpu);
+        free(pre);
+    }
     return true;
 }
 #endif
