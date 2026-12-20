@@ -47,9 +47,10 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import urllib.request
 
-from gguf_fixture import read_header
+from gguf_fixture import ks, ku, read_header, write_gguf
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "scripts")
@@ -1895,6 +1896,15 @@ def secondary_oracle(name, oracle_dir):
     usable, _why = oracle_cache_usable(name, fam, oracle_dir)
     if not usable:
         ok, err = fetch_oracle(name, fam, oracle_dir)
+        if not ok and name == "qwen38-flash-next-gguf" and name not in REFUSED:
+            # The two Flash Next extensions need the embedded template even
+            # on CI without a GGUF shelf. This is tokenizer.chat_template
+            # from edf4496e, which reads no BOS or EOS metadata.
+            with open(os.path.join(ROOT, "tests", "fixtures", name + ".jinja"), "rb") as f:
+                data = f.read()
+            if hashlib.sha256(data).hexdigest() != fam.template_sha256:
+                return None, "%s fixture is not the pinned template" % name
+            return (data.decode("utf-8"), {}), None
         if not ok:
             return None, err
     with open(os.path.join(oracle_dir, name + ".jinja"), encoding="utf-8") as f:
@@ -2237,11 +2247,27 @@ def run_renderer(binary, payload):
     return json.loads(out)
 
 
-def render_runner(binary, cases):
+def render_runner(binary, cases, family=None):
     """id -> (prompt, error, prompt_ids). error is None on a successful
     render; prompt_ids are the ids the server would feed for it (prompt-mode
     encoding of the marked render), present when the case named a `gguf`."""
-    doc = run_renderer(binary, {"cases": cases})
+    # Kvist and older Muse files share a template. The server distinguishes
+    # them using the model header. Network-only CI has the pinned Jinja but
+    # no model, so provide the published Kvist geometry for text rendering.
+    # A real header always wins. The temporary header contains no vocabulary
+    # and cannot stand in for a pinned tokenizer in the token check.
+    if family == "kvist" and cases and not any(c.get("gguf") for c in cases):
+        geometry = {"block_count": 52, "embedding_length": 5760, "feed_forward_length": 10240,
+                    "attention.head_count": 24, "attention.head_count_kv": 2,
+                    "attention.key_length": 128, "attention.value_length": 128}
+        kvs = [ks("general.architecture", "muse-glimmer"), ks("tokenizer.chat_template", cases[0]["chat_template"])]
+        kvs.extend(ku("muse-glimmer." + k, v) for k, v in geometry.items())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "kvist.gguf")
+            write_gguf(path, [], kvs, announce=False)
+            doc = run_renderer(binary, {"cases": [dict(c, gguf=path) for c in cases]})
+    else:
+        doc = run_renderer(binary, {"cases": cases})
     return {r["id"]: (r["prompt"], r.get("error"), r.get("prompt_ids"))
             for r in doc["results"]}
 
@@ -2973,7 +2999,7 @@ def run(args):
                                          case_tools(cid), rf),
                  **({"gguf": tok_gguf} if tok_gguf else {})}
                 for cid, msgs, add_gen, thinking, _om, rf in cases]
-        got = render_runner(binary, jobs)
+        got = render_runner(binary, jobs, n)
 
         if tok_gguf:
             tok_sources[n] = tok_gguf

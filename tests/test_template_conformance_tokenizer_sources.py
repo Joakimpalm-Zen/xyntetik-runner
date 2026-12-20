@@ -21,6 +21,20 @@ tc = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(tc)
 
 
+def test_kvist_text_only_uses_the_student_header_without_claiming_token_coverage():
+    renderer = ROOT / ("template-conformance-render.exe" if sys.platform == "win32" else "template-conformance-render")
+    template = (ROOT / "tests/fixtures/xyntetik-kvist-14b-chat_template.jinja").read_text(encoding="utf-8")
+    schema = {"type": "json_schema", "json_schema": {"name": "obj", "schema": {"type": "object"}}}
+    case = {"id": "test", "template": "muse", "chat_template": template, "add_generation_prompt": True,
+            "request": {"messages": [{"role": "user", "content": "Answer."}], "response_format": schema}}
+    for family in ("kvist", "muse"):
+        prompt, error, ids = tc.render_runner(str(renderer), [case], family)["test"]
+        assert error is None
+        assert ("the output must adhere to the following json schema" in prompt) == (family == "muse")
+        assert ids is None
+        assert "gguf" not in case
+
+
 def test_the_label_names_the_file_and_its_sha256(tmp_path):
     f = tmp_path / "Some-Model-Q4_K_M.gguf"
     f.write_bytes(b"GGUF not really")
@@ -193,6 +207,21 @@ def test_compat_template_uses_its_own_tokenizer_config_and_normalizes_newlines(t
     files["tokenizer-compat/chat_template.jinja"] = "other"
     assert not tc.fetch_oracle("fam", fam, str(tmp_path))[0]
     assert (tmp_path / "fam.jinja").read_text() == text
+
+
+def test_flash_extensions_without_a_shelf_still_check_the_embedded_template(tmp_path, monkeypatch):
+    name = "qwen38-flash-next-gguf"
+    monkeypatch.setenv("RUNNER_MODELS_DIR", str(tmp_path))
+    (template, meta), why = tc.secondary_oracle(name, tmp_path)
+    assert why is None and not meta
+    assert "bos_token" not in template and "eos_token" not in template
+    monkeypatch.setattr(tc.FAMILIES[name], "template_sha256", "0" * 64)
+    got, why = tc.secondary_oracle(name, tmp_path)
+    assert got is None and "not the pinned template" in why
+    monkeypatch.setattr(tc, "REFUSED", {})
+    (tmp_path / tc.tokenizer_record()[name]["file"]).write_bytes(b"wrong file")
+    got, why = tc.secondary_oracle(name, tmp_path)
+    assert got is None and "REFUSED" in why
 
 
 def test_secondary_comparison_checks_the_actual_template_each_time(tmp_path, monkeypatch):

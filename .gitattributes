@@ -49,5 +49,6 @@ src/kernels_ptx*.h -text
 # Windows suite (R6.147.1.1, 2026-12-10).
 docs/golden-pass-evidence/embedded-templates/gemma-4-12B-it-Q4_K_M.jinja -text
 
-# Kvist's publisher template is hashed as stored, including line endings.
+# Pinned templates are hashed as stored, including line endings.
 tests/fixtures/xyntetik-kvist-14b-chat_template.jinja -text
+tests/fixtures/qwen38-flash-next-gguf.jinja -text
