@@ -2232,6 +2232,13 @@ static void metal_edge_blocks(int type, uint8_t *w, uint64_t nbytes) {
                     b[4 + j] = (uint8_t)(lo | ((15 - lo) << 4));
                 }
             } else if (k == 256) memset(b, 0, ts);
+        } else if (type == T_MXFP4) {
+            // block_mxfp4: the E8M0 exponent e, 16 code bytes; each value kvalues_mxfp4_i8[code] * 2^(e - 128)
+            const bool odd = (k / 6) % 2;
+            if (v == 1) memset(b + 1, odd ? 0x77 : 0xFF, 16);    // every code 7 / 15: +12 / -12, the extremes
+            if (v == 2) memset(b + 1, odd ? 0x88 : 0x00, 16);    // every code 8 / 0: -0 and +0, a zero block
+            if (v == 3) { b[0] = 0; memset(b + 1, odd ? 0x88 : 0x00, 16); }   // the quantizer's empty block (e 0)
+            if (v == 4) b[0] = odd ? 228 : 28;                   // large and small finite halved scales, 2^100, 2^-100
         } else if (type == T_Q2_K || type == T_Q3_K) {
             size_t d = type == T_Q2_K ? 80 : 108;
             if (v == 1 || v == 2) memset(b, v == 1 ? 0xFF : 0, d);
@@ -2293,7 +2300,7 @@ static void metal_edge_blocks(int type, uint8_t *w, uint64_t nbytes) {
 // the activation) against the engine's reference product, to the bit. Random codes and normal scales over block
 // counts on either side of the forward's eight lanes (one to thirty-two blocks, a lane with two, a partial last
 // round) and the transposed product's eight-column tile; the context is NemoChonk's (its expert products are compiled
-// only for it), and without it MXFP4 stays off the device
+// only for it). Other models use the generic float32 activation kernels.
 static int metal_nc_mxfp4_gate(void) {
     // sub: scales 2^-126 .. 2^-115 and the incoming dx near the bottom of the normals, so decoded weights, products
     // and chains are subnormal (the guarded multiply and fused multiply-add's case)
@@ -2350,7 +2357,8 @@ static int metal_nc_mxfp4_gate(void) {
         gpu_train_free(&m);   // the context knows the slice by its address: close it before the slice goes
         free(w); free(x); free(y); free(yr); free(dy); free(dxa); free(dxc); free(xq);
     }
-    // another family's context: MXFP4 is not the device's there (its MXFP4 keeps the CPU route)
+    // another family's context: NemoChonk's canonical-Q8 MXFP4 path is not the device's there; that family's MXFP4
+    // takes the generic f32 route (k_tmm_neon_mxfp4, k_tmvt_mxfp4; the type gate below holds their bytes)
     model_t mo;
     memset(&mo, 0, sizeof mo);
     mo.train_gpu_budget = (uint64_t)1 << 30;
@@ -2367,8 +2375,9 @@ static int metal_nc_mxfp4_gate(void) {
         nc_q8_block xo[1];
         float xf[32] = { 1.0f }, yo[2];
         nc_quantize_q8_cpu(xf, xo, 32, 1);
-        CHECK(!gpu_train_mvt(&mo, &t, dyo, dxo, 32, 2, 1) && !gpu_train_nc_mxfp4(&mo, &t, xo, 1, yo, 32, 2, false),
-              "nc mxfp4: another family's MXFP4 ran on the device");
+        CHECK(!gpu_train_nc_mxfp4(&mo, &t, xo, 1, yo, 32, 2, false),
+              "nc mxfp4: another family's MXFP4 ran on NemoChonk's Q8 path");
+        CHECK(gpu_train_mvt(&mo, &t, dyo, dxo, 32, 2, 1), "nc mxfp4: another family's MXFP4 missed the generic route");
         gpu_train_free(&mo);
     }
     printf("ok: nc mxfp4 training products on Metal = the CPU's, %d cases (forward with and without the "
@@ -2461,6 +2470,44 @@ static int metal_bolt_types_gate(void) {
     return g_fail;
 }
 
+// E2M1 is sign, two exponent bits and one fractional bit. In a block with
+// exponent byte e, scale each code by 2^(e-127). Identity inputs in both
+// directions expose the individual values without using the CPU decoder.
+static void metal_mxfp4_basis(model_t *m) {
+    enum { I = 32, O = 253 };
+    static const float pos[] = { 0, 0.5f, 1, 1.5f, 2, 3, 4, 6 };
+    uint8_t bytes[O][17] = {{0}};
+    float expected[O][I], x[I][I] = {{0}}, y[I][O], dx[O][I] = {{0}};
+    float *dy = calloc(O * O, sizeof(float));
+    CHECK(dy, "MXFP4 identity allocation");
+    if (!dy) return;
+    for (int i = 0; i < I; i++) x[i][i] = 1;
+    for (int j = 0; j < O; j++) {
+        const int e = j + 2;  // 2 through 254 have normal halved scales
+        bytes[j][0] = (uint8_t)e;
+        dy[j * O + j] = 1;
+        for (int i = 0; i < I; i++) {
+            // The final two exponents admit only some finite codes.
+            int code = (i + j + (i >= 16 ? 7 : 0)) % 16;
+            int mag = (code & 7) % (e == 254 ? 4 : e == 253 ? 6 : 8);
+            bytes[j][1 + i % 16] |= (uint8_t)(((code & 8) | mag) << (i >= 16 ? 4 : 0));
+            expected[j][i] = ldexpf(code & 8 ? -pos[mag] : pos[mag], e - 127);
+        }
+    }
+    gguf_tensor w = {0};
+    w.type = T_MXFP4; w.ne[0] = I; w.ne[1] = O; w.scale = 1;
+    w.data = bytes; w.nbytes = sizeof bytes;
+    bool ok = gpu_train_mm(m, &w, *x, I, *y, O, I, O, NULL, I) &&
+              gpu_train_mvt(m, &w, dy, *dx, I, O, O);
+    CHECK(ok, "MXFP4 identity product refused");
+    int bad = 0;
+    for (int j = 0; ok && j < O; j++)
+        for (int i = 0; i < I; i++)
+            bad += y[i][j] != expected[j][i] || dx[j][i] != expected[j][i];
+    CHECK(!bad, "MXFP4 identity products disagree with %d E2M1 values", bad);
+    free(dy);
+}
+
 static int metal_products_gate(model_t *m) {
     static const struct { int type; const char *name; int f16[2]; bool cpu_order; } MT[] = {
         { T_F32, "f32", {-1, -1}, true }, { T_F16, "f16", {-1, -1}, true }, { T_BF16, "bf16", {-1, -1}, true },
@@ -2475,6 +2522,7 @@ static int metal_products_gate(model_t *m) {
         { T_IQ1_M, "iq1_m", {-1, -1}, true }, { T_IQ3_XXS, "iq3_xxs", {0, -1}, true },
         { T_IQ4_NL, "iq4_nl", {0, -1}, true }, { T_IQ4_XS, "iq4_xs", {0, -1}, true },
         { T_Q2_0, "q2_0", {0, -1}, true },
+        { T_MXFP4, "mxfp4", {-1, -1}, true },   // gpt-oss's experts: dot_mxfp4_neon on f32 activations
     };
     static const struct { int n_in, n_out, B; } SH[] = {
         { 256, 1, 1 }, { 256, 7, 8 }, { 256, 33, 9 }, { 768, 100, 16 }, { 512, 100, 77 },
@@ -2624,26 +2672,93 @@ static int metal_products_gate(model_t *m) {
                "%d of %d%s\n", MT[k].name, cases, worst_t, worst_f, 1.0 / 65536, chain_same, cases, fw_same, cases,
                MT[k].cpu_order ? " (required: the CPU-order kernel)" : "");
     }
-    // a type with no Metal transposed kernel is declined by both products (its tensor trains on the CPU whole): MXFP4
-    // outside NemoChonk's context (its expert products are that engine's alone)
+    // MXFP4's block scales outside the device's float range (tm_mxfp4_in_range): a nonzero code at e 0 or 1 (a
+    // subnormal halved scale, 2^-128, 2^-127, which the device would flush) or any block at e 255 keeps the tensor on
+    // the CPU, both products declined and the tensor counted there; the quantizer's empty block (e 0, zero codes)
+    // stays on the device, the forward vec_dot's bytes and the transposed product the CPU chain's
     {
+        model_t mr;
+        memset(&mr, 0, sizeof mr);
+        mr.train_gpu_budget = (uint64_t)1 << 30;
+        CHECK(gpu_train_init(&mr), "mxfp4 range: no training context");
+        mr.train_dev = true;
+        enum { SI = 96, SO = 9, SB = 8 };
+        float sx[SB * SI], sy[SB * SO], sdy[SB * SO], sdg[SB * SI], sdc[SB * SI];
+        for (int i = 0; i < SB * SI; i++) sx[i] = frnd();
+        for (int i = 0; i < SB * SO; i++) sdy[i] = frnd();
+        // 0: subnormal scales with codes, 1: one block at e 255, 2: one code at e 1 among normal blocks, 3: empty blocks
+        static const char *what[] = { "subnormal", "infinite", "one-subnormal", "empty" };
+        gguf_tensor rw[4];
+        uint64_t dev_bytes = 0, cpu_bytes = 0;
+        for (int v = 0; v < 4; v++) {
+            gguf_tensor *w = &rw[v];
+            memset(w, 0, sizeof *w);
+            snprintf(w->name, sizeof w->name, "mxfp4.%s", what[v]);
+            w->type = T_MXFP4; w->n_dims = 2; w->ne[0] = SI; w->ne[1] = SO; w->ne[2] = w->ne[3] = 1; w->scale = 1.0f;
+            int f16[2] = {-1, -1};
+            w->data = make_rows(T_MXFP4, f16, SI, SO, &w->nbytes);
+            uint8_t *q = (uint8_t *)w->data;
+            const uint64_t nblk = w->nbytes / 17;
+            for (uint64_t b = 0; b < nblk; b++) {
+                if (v == 0) q[b * 17] = (uint8_t)(b % 2);
+                if (v == 3) { q[b * 17] = 0; memset(q + b * 17 + 1, b % 2 ? 0x88 : 0x00, 16); }
+            }
+            if (v == 1) q[17 * (nblk / 2)] = 255;
+            if (v == 2) { q[17 * (nblk - 1)] = 1; memset(q + 17 * (nblk - 1) + 1, 0, 16); q[17 * (nblk - 1) + 9] = 0x10; }
+            const bool in_range = v == 3;
+            bool ok = gpu_train_mm(&mr, w, sx, SI, sy, SO, SI, SO, NULL, SB);
+            memset(sdg, 0, sizeof sdg);
+            bool okt = gpu_train_mvt(&mr, w, sdy, sdg, SI, SO, SB);
+            CHECK(ok == in_range && okt == in_range, "%s: the products %s (forward %d, transposed %d)", w->name,
+                  in_range ? "declined an in-range tensor" : "took a tensor out of the device's range", ok, okt);
+            if (in_range) {
+                dev_bytes += w->nbytes;
+                int bad = 0;
+                for (int c = 0; ok && c < SB; c++)
+                    for (int j = 0; j < SO; j++) {
+                        float r = vec_dot(T_MXFP4, q + (size_t)j * ggml_row_size(T_MXFP4, SI), sx + (size_t)c * SI, SI);
+                        bad += memcmp(&r, &sy[(size_t)c * SO + j], 4) != 0;
+                    }
+                memset(sdc, 0, sizeof sdc);
+                cpu_mvt(w, sdy, sdc, SI, SO, SB);
+                CHECK(!bad && !memcmp(sdg, sdc, sizeof sdc), "%s: the device's products differ from the CPU's "
+                      "(%d forward values)", w->name, bad);
+            } else cpu_bytes += w->nbytes;
+        }
+        int on_dev, on_cpu; size_t db, cb, bud; bool bs;
+        gpu_train_placement(&mr, &on_dev, &db, &on_cpu, &cb, &bud, &bs);
+        CHECK(on_dev == 1 && db == dev_bytes && on_cpu == 3 && cb == cpu_bytes, "mxfp4 range: placement %d on the "
+              "device (%zu bytes), %d on the CPU (%zu bytes)", on_dev, db, on_cpu, cb);
+        metal_mxfp4_basis(&mr);
+        gpu_train_free(&mr);
+        for (int i = 0; i < 4; i++) free((void *)rw[i].data);
+        printf("train-gpu metal mxfp4: block scales outside the device's range (subnormal with codes, one infinite, "
+               "one subnormal block) train on the CPU, counted there; the empty block's tensor stays on the device "
+               "with the CPU's bytes\n");
+    }
+    // Hide only the training forward pipeline at initialization. The ordinary
+    // inference matvec still exists, but its sum order changes adapter bytes.
+    {
+        model_t missing = {0};
+        missing.train_gpu_budget = (uint64_t)1 << 30;
+        CHECK(plat_setenv("RUNNER_METAL_INIT_INJECT_FAILURE", "no-kernel:MXFP4") == 0, "could not hide MXFP4");
+        CHECK(gpu_train_init(&missing), "mxfp4: missing forward pipeline prevented context creation");
+        CHECK(plat_setenv("RUNNER_METAL_INIT_INJECT_FAILURE", "") == 0, "could not clear the MXFP4 injection");
         gguf_tensor w;
         memset(&w, 0, sizeof w);
         snprintf(w.name, sizeof w.name, "mxfp4.declined");
         w.type = T_MXFP4; w.ne[0] = 256; w.ne[1] = 4; w.scale = 1.0f;
         int f16[2] = {-1, -1};
         w.data = make_rows(T_MXFP4, f16, 256, 4, &w.nbytes);
-        keep[nk++] = w.data;
-        m->train_dev = true;
-        CHECK(!gpu_train_mm(m, &w, x, 256, y, 4, 256, 4, NULL, 1) &&
-              !gpu_train_mvt(m, &w, dy, dxa, 256, 4, 1), "mxfp4: a type with no Metal transposed kernel was taken");
-        m->train_dev = false;
+        missing.train_dev = true;
+        CHECK(!gpu_train_mm(&missing, &w, x, 256, y, 4, 256, 4, NULL, 1) &&
+              !gpu_train_mvt(&missing, &w, dy, dxa, 256, 4, 1), "mxfp4: used a tensor without its training forward kernel");
         int on_dev, on_cpu; size_t db, cb, bud; bool bs;
-        gpu_train_placement(m, &on_dev, &db, &on_cpu, &cb, &bud, &bs);
-        CHECK(on_cpu == 1 && cb == w.nbytes, "the declined tensor is not counted on the CPU (%d, %zu bytes)",
-              on_cpu, cb);
-        printf("train-gpu metal: %d tensors on the device (%zu bytes), %d on the CPU (a type with no Metal "
-               "transposed kernel)\n", on_dev, db, on_cpu);
+        gpu_train_placement(&missing, &on_dev, &db, &on_cpu, &cb, &bud, &bs);
+        CHECK(!on_dev && !db && on_cpu == 1 && cb == w.nbytes, "mxfp4: wrong placement after missing forward kernel");
+        gpu_train_free(&missing);
+        free((void *)w.data);
+        printf("train-gpu metal: missing MXFP4 forward pipeline leaves both products on CPU\n");
     }
     printf("train-gpu metal: the CUDA context's DeltaNet, attention backward, resident step and optimizer are not "
            "on Metal; the trainer runs them on the CPU\n");

@@ -6990,20 +6990,9 @@ static _Atomic unsigned long metal_product_dispatches, metal_qwen_attn_dispatche
 unsigned long gpu_metal_product_dispatches(void) { return metal_product_dispatches; }
 unsigned long gpu_metal_qwen4_attn_dispatches(void) { return metal_qwen_attn_dispatches; }
 
-static bool metal_product_timed(gpu_ink2 *h, id<MTLBuffer> weights, size_t off, int type,
-                                const float *x, int xs, float *y, int ys,
-                                int ni, int no, int cols, const float *bias, float scale,
-                                double *gpu_s);
 static bool metal_product(gpu_ink2 *h, id<MTLBuffer> weights, size_t off, int type,
                           const float *x, int xs, float *y, int ys,
                           int ni, int no, int cols, const float *bias, float scale) {
-    return metal_product_timed(h, weights, off, type, x, xs, y, ys, ni, no, cols, bias, scale, NULL);
-}
-// gpu_s (may be NULL): the command buffers' own GPU time, added to it
-static bool metal_product_timed(gpu_ink2 *h, id<MTLBuffer> weights, size_t off, int type,
-                                const float *x, int xs, float *y, int ys,
-                                int ni, int no, int cols, const float *bias, float scale,
-                                double *gpu_s) {
     @autoreleasepool {
     if (!gpu_ink2_runs(h, type) || !weights || !x || !y || ni <= 0 || no <= 0 || cols <= 0 ||
         xs < ni || ys < no || h->mv[type].threadExecutionWidth != 32)
@@ -7035,7 +7024,6 @@ static bool metal_product_timed(gpu_ink2 *h, id<MTLBuffer> weights, size_t off, 
         [cb commit];
         [cb waitUntilCompleted];
         ok = cb.status == MTLCommandBufferStatusCompleted;
-        if (ok && gpu_s) *gpu_s += cb.GPUEndTime - cb.GPUStartTime;
         if (ok) {
             const float *yb = h->y.contents;
             for (int t = 0; t < n; t++) {
@@ -7414,8 +7402,8 @@ int gpu_qwen4_metal_mm(model_t *m, const gguf_tensor *w, const float *x, int xs,
 
 // ---------------------------------------------------------------- --train-gpu on Metal
 // The training context of `runner train --train-gpu` on the Apple GPU (Metal training, first slice): the weight
-// products of a step, the forward's, the head's and the recompute's (gpu_train_mm, k_tmm_neon_* or the batch-
-// invariant k_mv_* through metal_product_timed) and the backward's transposed ones (gpu_train_mvt, k_tmvt_*), on the
+// products of a step, the forward's, the head's and the recompute's (gpu_train_mm, k_tmm_neon_* or the
+// dedicated NemoChonk kernels) and the backward's transposed ones (gpu_train_mvt, k_tmvt_*), on the
 // device; everything else (the DeltaNet recurrence, the attention backward, the resident step, the optimizer) stays
 // on the CPU, and its stubs above say so by declining. The weights are read where the model file is mapped (zero
 // copy, the Qwen4 route's wraps); a tensor outside the mapping (a test's) is copied once. The budget (the device's
@@ -7426,8 +7414,7 @@ int gpu_qwen4_metal_mm(model_t *m, const gguf_tensor *w, const float *x, int xs,
 typedef struct { int32_t n_in, n_out, nb, row_bytes; uint64_t w_off; } tmvt_args;   // kernels_ink2.metal's
 _Static_assert(sizeof(tmvt_args) == 24, "tmvt_args mirrors kernels_ink2.metal");
 enum { TMVT_COLS = 8 };
-// the forward products in the CPU's own order (kernels_ink2.metal k_tmm_neon_*): a type listed here takes them, the
-// others the Inkling library's batch-invariant k_mv_* (within rounding of the CPU's, not its bytes)
+// the forward products in the CPU's own order (kernels_ink2.metal k_tmm_neon_*): a missing kernel leaves its tensor on CPU
 typedef struct { int32_t n_in, n_out, nb, row_bytes; uint64_t w_off; } tmm_args;
 _Static_assert(sizeof(tmm_args) == 24, "tmm_args mirrors kernels_ink2.metal");
 static const struct { int type; const char *name; } TMM_NEON_KERNELS[] = {
@@ -7443,6 +7430,7 @@ static const struct { int type; const char *name; } TMM_NEON_KERNELS[] = {
     // each its own NEON dot's order (dot_iq4_nl_neon, dot_iq4_xs_neon, dot_iq3_xxs_neon, dot_q2_0_neon)
     { T_IQ4_NL, "k_tmm_neon_iq4_nl" }, { T_IQ4_XS, "k_tmm_neon_iq4_xs" }, { T_IQ3_XXS, "k_tmm_neon_iq3_xxs" },
     { T_Q2_0, "k_tmm_neon_q2_0" },
+    { T_MXFP4, "k_tmm_neon_mxfp4" },   // the generic route (NemoChonk takes nc_tr_mxfp4_q8)
 };
 static const struct { int type; const char *name, *ple; } TMVT_KERNELS[] = {
     { T_F32, "k_tmvt_f32", "k_tmm_ple_f32" },
@@ -7469,6 +7457,7 @@ static const struct { int type; const char *name, *ple; } TMVT_KERNELS[] = {
     { T_IQ4_XS, "k_tmvt_iq4_xs", "k_tmm_ple_iq4_xs" },
     { T_IQ3_XXS, "k_tmvt_iq3_xxs", "k_tmm_ple_iq3_xxs" },
     { T_Q2_0, "k_tmvt_q2_0", "k_tmm_ple_q2_0" },
+    { T_MXFP4, "k_tmvt_mxfp4", "k_tmm_ple_mxfp4" },
 };
 
 typedef struct {
@@ -7490,7 +7479,7 @@ typedef struct {
     int n_seen, cap_seen;
     uint64_t budget, dev_bytes, cpu_bytes;
     int on_dev, on_cpu;
-    bool budget_set, budget_noted, kernel_noted, fail_noted;
+    bool budget_set, budget_noted, kernel_noted, range_noted, fail_noted;
     double t_mm, t_mvt, k_mm, k_mvt;
     long n_mm, n_mvt;
     size_t live;                  // the staging bytes this context has counted in tm_live
@@ -7591,9 +7580,11 @@ bool gpu_train_init(model_t *m) {
         for (size_t i = 0; i < sizeof TMVT_KERNELS / sizeof *TMVT_KERNELS; i++)
             t->mvt[TMVT_KERNELS[i].type] =
                 mk_pipeline(h->dev, h->lib, [NSString stringWithUTF8String:TMVT_KERNELS[i].name]);
-        for (size_t i = 0; i < sizeof TMM_NEON_KERNELS / sizeof *TMM_NEON_KERNELS; i++)
-            t->mmn[TMM_NEON_KERNELS[i].type] =
-                mk_pipeline(h->dev, h->lib, [NSString stringWithUTF8String:TMM_NEON_KERNELS[i].name]);
+        for (size_t i = 0; i < sizeof TMM_NEON_KERNELS / sizeof *TMM_NEON_KERNELS; i++) {
+            const int type = TMM_NEON_KERNELS[i].type;
+            if (!metal_inject_no_kernel(type))
+                t->mmn[type] = mk_pipeline(h->dev, h->lib, [NSString stringWithUTF8String:TMM_NEON_KERNELS[i].name]);
+        }
     }
     if (m->ink2) {   // Inkling 2 Mini's reference products (gpu_train_ink2_*)
         t->ink2_rows = mk_pipeline(h->dev, h->lib, @"k_ink2_tr_rows");
@@ -7651,8 +7642,25 @@ void gpu_train_free(model_t *m) {
     }
 }
 
+// MXFP4's halved block scale, 2^(e - 128), is a float32 subnormal at e 0 and 1, which the device flushes, and inf at
+// e 255: a block there with a nonzero code (codes 0 and 8 are zero on both sides whatever the scale, as in the
+// quantizer's empty block, e 0) or any block at e 255 keeps the tensor off the generic MXFP4 kernels, so their bits
+// stay the CPU's. Every other scale gives normal weights, and the range left is the library's (a product or sum
+// below the normals is flushed, for every type alike).
+static bool tm_mxfp4_in_range(const uint8_t *p, uint64_t nbytes) {
+    for (uint64_t b = 0; b + 17 <= nbytes; b += 17) {
+        const uint8_t e = p[b];
+        if (e > 1 && e < 255) continue;
+        if (e == 255) return false;
+        for (int k = 1; k <= 16; k++)
+            if (p[b + k] & 0x77u) return false;
+    }
+    return true;
+}
+
 // The tensor's place for the run, decided at its first use: the device (its wrap, or a copy) when its type has both
-// kernels, its scale is supported and it fits the budget; else the CPU, counted and said once. NULL: this call's shape is
+// kernels, its scale is supported, its values are in the device's range and it fits the budget; else the CPU, counted
+// and said once. NULL: this call's shape is
 // not the tensor's rows (the call runs on the CPU; the same site declines the same way every time).
 static tm_slot *tm_take(train_mtl *t, const gguf_tensor *w, int n_in, int n_out) {
     if (!w->data || n_in <= 0 || n_out <= 0 || w->ne[0] != (uint64_t)n_in || w->type > T_Q2_0) return NULL;
@@ -7670,9 +7678,11 @@ static tm_slot *tm_take(train_mtl *t, const gguf_tensor *w, int n_in, int n_out)
         t->cap_seen = cap;
     }
     tm_slot s = { w->data, w->nbytes, nil, 0, false, false };
-    const bool forward = t->nc ? (n_in % 32 == 0 && (w->type == T_MXFP4 ? t->nc_mx : t->mmn[w->type]) != nil)
-                               : gpu_ink2_runs(t->h, w->type);
-    const bool kernels = forward && t->mvt[w->type] && !metal_inject_no_kernel(w->type);
+    // A missing training pipeline must demote the whole tensor. The inference
+    // kernel can use a different reduction order and change the adapter.
+    const bool forward = (!t->nc || n_in % 32 == 0) &&
+                         (t->nc && w->type == T_MXFP4 ? t->nc_mx : t->mmn[w->type]) != nil;
+    const bool kernels = forward && t->mvt[w->type] && !(t->nc && metal_inject_no_kernel(w->type));
     // a scale companion where both products apply it in the CPU's order: NVFP4 (the forward's dot * scale + bias on
     // the host after k_tmm_neon_nvfp4, as mv_rows; k_tmvt_nvfp4 scales each decoded weight, as matvec_t)
     const bool scaled_ok = w->type == T_NVFP4 && !t->nc && t->mmn[T_NVFP4] != nil;
@@ -7682,6 +7692,13 @@ static tm_slot *tm_take(train_mtl *t, const gguf_tensor *w, int n_in, int n_out)
             fprintf(stderr, "train-gpu: %s (%s%s) has no Metal training product here; it and any other such "
                     "tensor train on the CPU (the record counts them)\n", w->name, ggml_type_name(w->type),
                     kernels ? ", scaled" : "");
+        }
+    } else if (!t->nc && w->type == T_MXFP4 && !tm_mxfp4_in_range(w->data, w->nbytes)) {
+        if (!t->range_noted) {
+            t->range_noted = true;
+            fprintf(stderr, "train-gpu: %s (MXFP4) has block scales outside the device's float range (subnormal "
+                    "or infinite); it and any other such tensor train on the CPU (the record counts them)\n",
+                    w->name);
         }
     } else if (t->dev_bytes + w->nbytes > t->budget) {
         if (!t->budget_noted) {
@@ -7812,9 +7829,7 @@ static bool tm_forward(model_t *m, const gguf_tensor *w, const float *x, int x_s
     pthread_mutex_unlock(&t->lock);
     if (!dev) return false;
     double t0 = plat_now(), k = 0;
-    bool ok = (ple || t->mmn[w->type])
-        ? tm_mm_neon(t, buf, off, w->type, x, x_stride, y, y_stride, n_in, n_out, bias, nb, ple, &k, w->scale)
-        : metal_product_timed(t->h, buf, off, w->type, x, x_stride, y, y_stride, n_in, n_out, nb, bias, 1.0f, &k);
+    bool ok = tm_mm_neon(t, buf, off, w->type, x, x_stride, y, y_stride, n_in, n_out, bias, nb, ple, &k, w->scale);
     [buf release];
     pthread_mutex_lock(&t->lock);
     t->t_mm += plat_now() - t0;

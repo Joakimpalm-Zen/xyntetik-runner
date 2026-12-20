@@ -880,3 +880,10 @@ pytest | linux:cuda, win32:cuda | tests/test_kvist_metal.py::test_train_gpu_trai
 pytest | linux:cuda, win32:cuda | tests/test_kvist_metal.py::test_train_gpu_trains_the_cpu_adapter[[]q8_0] | Metal only | platform: Metal requires an Apple GPU
 pytest | linux:cuda, win32:cuda | tests/test_kvist_metal.py::test_train_gpu_trains_the_cpu_adapter[[]q5_0] | Metal only | platform: Metal requires an Apple GPU
 pytest | linux:cuda, win32:cuda | tests/test_kvist_metal.py::test_train_gpu_trains_the_cpu_adapter[[]iq3_s] | Metal only | platform: Metal requires an Apple GPU
+
+# GPT-OSS expert placement with the Metal training kernels.
+pytest | linux:cuda, win32:cuda | tests/test_gpt_oss_train.py::test_train_gpu_trains_the_cpu_adapter[[]pub] | Metal only | platform: Metal requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_gpt_oss_train.py::test_train_gpu_trains_the_cpu_adapter[[]keep] | Metal only | platform: Metal requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_gpt_oss_train.py::test_hiding_mxfp4_moves_expert_products_to_cpu[[]pub] | Metal only | platform: Metal requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_gpt_oss_train.py::test_hiding_mxfp4_moves_expert_products_to_cpu[[]keep] | Metal only | platform: Metal requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_gpt_oss_train.py::test_a_budget_split_trains_the_cpu_adapter | Metal only | platform: Metal requires an Apple GPU

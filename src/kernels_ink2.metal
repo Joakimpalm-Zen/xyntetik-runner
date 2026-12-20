@@ -977,6 +977,50 @@ TMVT_KERNEL(k_tmvt_iq4_xs, tmvt_w_iq4_xs)
 TMVT_KERNEL(k_tmvt_iq3_xxs, tmvt_w_iq3_xxs)
 TMVT_KERNEL(k_tmvt_q2_0, tmvt_w_q2_0)
 
+// MXFP4 (17 bytes: the E8M0 exponent, 16 code bytes; gpt-oss's experts) on f32 activations, dot_mxfp4_neon: per block
+// dot32 over kvalues_mxfp4_i8's codes (the low nibbles values 0..15, the high 16..31), then acc += t * the halved
+// scale fused, summed across the lanes at the end; the transposed product dq_mxfp4_neon's code * scale, then
+// matvec_t's chain. The halved scale is g_e8m0_half bit for bit: 2^(e - 128), its subnormals at e 0 and 1, inf at
+// 255. NemoChonk's MXFP4 keeps its own canonical-Q8 path (nc_tr_mxfp4_q8, nc_tr_tmvt_mxfp4), which train_mtl selects
+// for that engine before these tables are read.
+constant int tmx4_i8[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+static inline float tmx4_half_scale(uint e) {
+    if (e == 0u) return as_type<float>(0x00200000u);
+    if (e == 1u) return as_type<float>(0x00400000u);
+    if (e == 255u) return as_type<float>(0x7F800000u);
+    return as_type<float>((e - 1u) << 23);
+}
+static inline void tmx4_vals(device const uchar *q, thread float *v) {
+    for (int k = 0; k < 16; k++) {
+        v[k] = (float)tmx4_i8[q[k] & 15u];
+        v[16 + k] = (float)tmx4_i8[q[k] >> 4];
+    }
+}
+kernel void k_tmm_neon_mxfp4(device const uchar *wb [[buffer(0)]], device const float *x [[buffer(1)]],
+                             device float *y [[buffer(2)]], constant tmm_args &a [[buffer(3)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    const int j = (int)gid.x, t = (int)gid.y;
+    if (j >= a.n_out || t >= a.nb) return;
+    device const uchar *r = wb + a.w_off + (ulong)j * a.row_bytes;
+    device const float *xc = x + (ulong)t * a.n_in;
+    float4 acc = float4(0.0f);
+    for (int i = 0; i < a.n_in / 32; i++) {
+        device const uchar *b = r + (ulong)i * 17;
+        float v[32];
+        tmx4_vals(b + 1, v);
+        acc = fma(tdot32(v, xc + i * 32), float4(tmx4_half_scale((uint)b[0])), acc);
+    }
+    y[(ulong)t * a.n_out + j] = tmm_hsum(acc);
+}
+static inline float tmvt_w_mxfp4(device const uchar *r, int i) {
+    device const uchar *b = r + (i / 32) * 17;
+    const int k = i % 32;
+    const uint code = k < 16 ? (b[1 + k] & 15u) : (b[1 + k - 16] >> 4);
+    return (float)tmx4_i8[code] * tmx4_half_scale((uint)b[0]);
+}
+TMVT_KERNEL(k_tmvt_mxfp4, tmvt_w_mxfp4)
+TMM_PLE_KERNEL(k_tmm_ple_mxfp4, tmvt_w_mxfp4)
+
 TMM_PLE_KERNEL(k_tmm_ple_iq4_nl, tmvt_w_iq4_nl)
 TMM_PLE_KERNEL(k_tmm_ple_iq4_xs, tmvt_w_iq4_xs)
 TMM_PLE_KERNEL(k_tmm_ple_iq3_xxs, tmvt_w_iq3_xxs)

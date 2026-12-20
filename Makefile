@@ -5915,6 +5915,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_gguf_truncated.py \
     tests/test_glibc_release.py \
     tests/test_gold_logits.py \
+    tests/test_gpt_oss_train.py \
     tests/test_gptoss_autograd.py \
     tests/test_gpu_declines.py \
     tests/test_gpu_split_order.py \

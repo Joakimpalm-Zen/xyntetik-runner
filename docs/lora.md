@@ -291,7 +291,10 @@ outputs recomputed on CPU.
 
 Metal reads the mapped weights directly when possible. The weight budget
 defaults to the device's recommended working set. Use `--gpu-budget BYTES`
-to lower it. Unsupported, scaled and over-budget tensors stay on CPU.
+to lower it. Unsupported and over-budget tensors stay on CPU. The generic
+MXFP4 training kernels use float32 inputs. A subnormal block scale with
+a nonzero code value or an infinite scale keeps that tensor on CPU.
+NemoChonk uses separate kernels for its quantized activations.
 If a product fails, the CPU computes it and takes over that tensor.
 Check `products.device`, `tensors_on_device` and `tensors_on_cpu` in
 `adapter.gguf.train.json` for the split. Zero device tensors means no
@@ -1227,7 +1230,7 @@ gate-less shared experts other than Nemotron-H’s squared-ReLU experts, a
 dense FFN with gpt-oss’s clamped GLU and the derived-K and ring KV
 caches. `--info adapter` gives the reason for the model you have.
 
-On GPT-OSS, CPU LoRA training adapts the attention projections. The
+On GPT-OSS, CPU and Metal LoRA training adapt the attention projections. The
 backward pass differentiates through the frozen experts, including the
 clamped GLU and the router and expert biases. It accounts for attention
 sinks and YaRN. Both published files remain outside the fidelity bar.
