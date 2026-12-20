@@ -11,6 +11,7 @@ on the attention blocks with compress_ratios 0 (dense attention in both
 engines). Environment: QWEN4EXP_TEST_LAYERS (default 4), QWEN4EXP_TEST_SEED,
 QWEN4EXP_TEST_EXPERTS (default 8; 512 is the release file's count),
 QWEN4EXP_TEST_EMBD (default 32), QWEN4EXP_TEST_FF_EXP (default 16),
+QWEN4EXP_TEST_STATE (the DeltaNet head width, default 8),
 and QWEN4EXP_TEST_HC_BF16=1 (below).
 QWEN4EXP_TEST_FUSED=1 writes the published projection layout.
 QWEN4EXP_TEST_TOPK sets the indexer's top_k (default 2048).
@@ -42,7 +43,7 @@ E = int(os.environ.get("QWEN4EXP_TEST_EMBD", str(E)))
 HC_BF16 = os.environ.get("QWEN4EXP_TEST_HC_BF16", "") not in ("", "0")
 PLE_BF16 = os.environ.get("QWEN4EXP_TEST_PLE_BF16") == "1"
 LAYERS = int(os.environ.get("QWEN4EXP_TEST_LAYERS", "4"))
-STATE, GROUPS, VHEADS, CONV = 8, 2, 4, 4
+STATE, GROUPS, VHEADS, CONV = int(os.environ.get("QWEN4EXP_TEST_STATE", "8")), 2, 4, 4
 # QWEN4EXP_TEST_HC_LOWRANK sets the mixers' low rank (default 16): at 512 with
 # QWEN4EXP_TEST_EMBD=512 and QWEN4EXP_TEST_HC_BF16=1 a mixer's down projection is
 # 2,048 -> 512, a wide split-K shape for test-prefill-bits (R6.62)

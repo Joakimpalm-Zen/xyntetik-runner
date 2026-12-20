@@ -623,7 +623,7 @@ typedef struct {
     float *all_logits;       // lazy [spec_batch][n_vocab] (speculative verify)
     int    spec_batch;       // rows all_logits can hold
     bool   spec_exact;       // this keep-forward is a verify round: rows in decode arithmetic
-    int    xdim;             // max(n_embd, per-layer q_dim); sizes xb/xb2/q
+    int    xdim;             // row stride for xb and xb2, including DeltaNet output
     int    reserve_vram_pct; // VRAM cap for the GPU backend (0 = free VRAM)
     int    gpu_layers_override; // forced leading GPU layer count (0 = auto)
     int    gpu_window_req;   // model_params.gpu_window: the CUDA prompt window asked for
@@ -921,6 +921,13 @@ static inline int model_kv_dim(const model_t *m, int l) {
 }
 static inline int model_q_dim(const model_t *m, int l) {
     return m->n_head * model_head_dim(m, l);
+}
+// The shared xb2 rows hold the gated DeltaNet heads before ssm_out.
+// Their total width is independent of both query and embedding widths.
+// The full Metal backend has a dedicated dn_y buffer for these rows.
+static inline int model_xdim(const model_t *m, int max_q_dim) {
+    int width = max_q_dim > m->n_embd ? max_q_dim : m->n_embd;
+    return m->qwen35 && m->ssm.inner > width ? m->ssm.inner : width;
 }
 // The factor set a sequence of seq_len tokens rotates with (R4.40).
 static inline bool model_rope_wants_long(const model_t *m, int seq_len) {

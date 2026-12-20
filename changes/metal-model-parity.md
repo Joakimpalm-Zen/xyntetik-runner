@@ -119,3 +119,6 @@
   request fails before it can silently change formats.
   Replaying an earlier tool call also stops on allocation failure
   so its arguments and tool declarations cannot silently disappear.
+  DeltaNet outputs wider than both the query and embedding now have
+  enough space for every row in a batch. This fixes overlapping scores
+  and a possible out-of-bounds write on those layouts.

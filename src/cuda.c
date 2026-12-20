@@ -4117,7 +4117,7 @@ static void cuda_instance_dims(const model_t *m, cuda_dims *D) {
         if (model_kv_dim(m, l)   > kv_dim) kv_dim = model_kv_dim(m, l);
         if (model_head_dim(m, l) > max_hd) max_hd = model_head_dim(m, l);
     }
-    int xdim = q_dim > m->n_embd ? q_dim : m->n_embd;
+    int xdim = model_xdim(m, q_dim);
     int q35_convdim = m->qwen35
                     ? 2 * m->ssm.state * m->ssm.groups + m->ssm.inner : 0;
     int q35_mixdim = q35_convdim > 2 * q_dim ? q35_convdim : 2 * q_dim;
@@ -10128,7 +10128,7 @@ static bool fwd_tile(gpu_t *g, model_t *m, const int32_t *tokens, int tn,
                      int pos, bool want_logits, int l0, int l1) {
     (void)tokens; (void)pos;
     int n_embd = m->n_embd;
-    int xdim = n_embd;
+    int xdim = model_xdim(m, 0);
     for (int l = 0; l < m->n_layer; l++)
         if (model_q_dim(m, l) > xdim) xdim = model_q_dim(m, l);
 
@@ -13625,7 +13625,7 @@ static gpu_batch *batch_host_new(model_t **seqs, int n, gpu_t *lead) {
     model_t *m0 = seqs[0];
     b->n_vocab = m0->n_vocab;
     b->n_embd  = m0->n_embd;
-    b->xdim = m0->n_embd;
+    b->xdim = model_xdim(m0, 0);
     for (int l = 0; l < m0->n_layer; l++)
         if (model_q_dim(m0, l) > b->xdim) b->xdim = model_q_dim(m0, l);
     return b;

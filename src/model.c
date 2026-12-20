@@ -2034,7 +2034,7 @@ void model_gpu_base_shape(const model_t *m, uint64_t rec_n, uint64_t win, uint64
         if (model_kv_dim(m, l)   > kv_dim) kv_dim = model_kv_dim(m, l);
         if (model_head_dim(m, l) > max_hd) max_hd = model_head_dim(m, l);
     }
-    int xdim = q_dim > m->n_embd ? q_dim : m->n_embd;
+    int xdim = model_xdim(m, q_dim);
     int q35_convdim = m->qwen35
                     ? 2 * m->ssm.state * m->ssm.groups + m->ssm.inner : 0;
     int q35_mixdim = q35_convdim > 2 * q_dim ? q35_convdim : 2 * q_dim;
@@ -9303,7 +9303,7 @@ static bool model_alloc_runtime(model_t *m, const model_params *p) {
         if (model_q_dim(m, l) > q_dim)   q_dim  = model_q_dim(m, l);
         if (model_kv_dim(m, l) > kv_dim) kv_dim = model_kv_dim(m, l);
     }
-    int xdim   = q_dim > m->n_embd ? q_dim : m->n_embd;
+    int xdim   = model_xdim(m, q_dim);
     m->xdim    = xdim;   // cached so the forward paths reuse it (RNC-3)
     int B      = m->n_batch;
     // both tables span the head's region too; kv_bytes is 0 when V is the K
