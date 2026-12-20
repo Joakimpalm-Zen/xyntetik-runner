@@ -407,6 +407,109 @@ static void atem_choice_sweeps(const char *family, int tmpl) {
     sweep_exact_as(label, handle_chat, tmpl, ATEM_CHAT_BODY(ATEM_TOOL_REFS), ATEM_MARK, GENERIC_MARK);
 }
 
+// Gemma4's native call syntax and the function-XML families' (Qwen 3.8 here) are chosen per request the same way,
+// by schema_gemma4_constrainable and schema_qwen_xml_constrainable (the XML check runs for a required or named
+// choice only). A failed allocation in either check is not a tool the syntax cannot spell. The controls are each
+// family's documented fallback: a key with ':' that gemma4's bare keys cannot carry, and a string with maxLength,
+// which the XML grammar's raw value cannot enforce. No call is replayed, so every difference is the protocol's.
+#define PC_TOOL_FALLBACK_G4  "{\"type\":\"object\",\"properties\":{\"og:image\":{\"type\":\"string\"}}}"
+#define PC_TOOL_FALLBACK_XML "{\"type\":\"object\",\"properties\":{\"zone\":{\"type\":\"string\",\"maxLength\":8}}}"
+#define PC_CHAT(choice, params) \
+    "{\"model\":\"m\",\"max_tokens\":16," choice "\"messages\":[" \
+    "{\"role\":\"system\",\"content\":\"" SYS_MARK "\"}," \
+    "{\"role\":\"user\",\"content\":\"" USR_MARK " " RES_MARK "\"}]," \
+    "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"parameters\":" params "}}]}"
+#define PC_RESP(choice, params) \
+    "{\"model\":\"m\"," choice "\"instructions\":\"" SYS_MARK "\",\"input\":[" \
+    "{\"type\":\"message\",\"role\":\"user\",\"content\":\"" USR_MARK " " RES_MARK "\"}]," \
+    "\"tools\":[{\"type\":\"function\",\"name\":\"get_time\",\"parameters\":" params "}]}"
+#define PC_MSG(choice, params) \
+    "{\"model\":\"m\",\"max_tokens\":16," choice "\"system\":\"" SYS_MARK "\",\"messages\":[" \
+    "{\"role\":\"user\",\"content\":\"" USR_MARK " " RES_MARK "\"}]," \
+    "\"tools\":[{\"name\":\"get_time\",\"input_schema\":" params "}]}"
+#define PC_REQ_OPENAI "\"tool_choice\":\"required\","
+#define PC_REQ_ANTH   "\"tool_choice\":{\"type\":\"any\"},"
+#define PC_SURFACES(choice_oa, choice_an, params) \
+    { { "chat", handle_chat, PC_CHAT(choice_oa, params) }, \
+      { "responses", handle_responses, PC_RESP(choice_oa, params) }, \
+      { "messages", handle_messages, PC_MSG(choice_an, params) } }
+
+typedef struct { const char *surface; void (*route)(slot_t *, sock_t, jv *); const char *body; } pc_case;
+
+// `mark` is text only the family's native declarations write (and so the exact comparison's reference)
+static void pc_sweeps(const char *family, int tmpl, const char *choice, const char *mark, const pc_case native[3],
+                      const pc_case fallback[3]) {
+    char label[128];
+    for (int i = 0; i < 3; i++) {
+        snprintf(label, sizeof label, "%s/%s %s native tools", native[i].surface, family, choice);
+        sweep_exact_as(label, native[i].route, tmpl, native[i].body, mark, GENERIC_MARK);
+        if (!fallback) continue;
+        snprintf(label, sizeof label, "%s/%s %s fallback tool (control)", fallback[i].surface, family, choice);
+        sweep_exact_as(label, fallback[i].route, tmpl, fallback[i].body, GENERIC_MARK, mark);
+    }
+}
+
+// Inkling 2's native protocol is chosen the same way (schema_inkling2_constrainable), on chat: its other surfaces
+// refuse its structured history outright. Its documented fallback is a tool name with one of its syntax's delimiters.
+#define INK_BAD_CHAT(choice) \
+    "{\"model\":\"m\",\"max_tokens\":16," choice "\"messages\":[" \
+    "{\"role\":\"system\",\"content\":\"" SYS_MARK "\"}," \
+    "{\"role\":\"user\",\"content\":\"" USR_MARK " " RES_MARK "\"}]," \
+    "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"bad<name\",\"parameters\":" \
+    ATEM_TOOL_PROPS "}}]}"
+
+static void inkling2_choice_sweeps(void) {
+    static const char INK_MARK[] = "tool_declare";
+    sweep_exact_as("chat/inkling2 auto native tools", handle_chat, TMPL_INKLING2, PC_CHAT("", ATEM_TOOL_PROPS),
+                   INK_MARK, GENERIC_MARK);
+    sweep_exact_as("chat/inkling2 auto fallback tool (control)", handle_chat, TMPL_INKLING2, INK_BAD_CHAT(""),
+                   GENERIC_MARK, INK_MARK);
+    sweep_exact_as("chat/inkling2 required native tools", handle_chat, TMPL_INKLING2,
+                   PC_CHAT(PC_REQ_OPENAI, ATEM_TOOL_PROPS), INK_MARK, GENERIC_MARK);
+    sweep_exact_as("chat/inkling2 required fallback tool (control)", handle_chat, TMPL_INKLING2,
+                   INK_BAD_CHAT(PC_REQ_OPENAI), GENERIC_MARK, INK_MARK);
+    sweep_exact_as("chat/inkling2 auto native tools behind a $ref", handle_chat, TMPL_INKLING2,
+                   PC_CHAT("", ATEM_TOOL_REFS), INK_MARK, GENERIC_MARK);
+}
+
+static void protocol_choice_sweeps(void) {
+    // A named choice passes a filter to the XML compiler. It must not change the failure decision.
+    static const pc_case named[3] = {
+        { "chat", handle_chat, PC_CHAT(
+            "\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_time\"}},", ATEM_TOOL_PROPS) },
+        { "responses", handle_responses, PC_RESP(
+            "\"tool_choice\":{\"type\":\"function\",\"name\":\"get_time\"},", ATEM_TOOL_PROPS) },
+        { "messages", handle_messages, PC_MSG(
+            "\"tool_choice\":{\"type\":\"tool\",\"name\":\"get_time\"},", ATEM_TOOL_PROPS) }
+    };
+    static const pc_case g4_auto[3] = PC_SURFACES("", "", ATEM_TOOL_PROPS);
+    static const pc_case g4_auto_fb[3] = PC_SURFACES("", "", PC_TOOL_FALLBACK_G4);
+    static const pc_case g4_req[3] = PC_SURFACES(PC_REQ_OPENAI, PC_REQ_ANTH, ATEM_TOOL_PROPS);
+    static const pc_case g4_req_fb[3] = PC_SURFACES(PC_REQ_OPENAI, PC_REQ_ANTH, PC_TOOL_FALLBACK_G4);
+    static const pc_case xml_req[3] = PC_SURFACES(PC_REQ_OPENAI, PC_REQ_ANTH, ATEM_TOOL_PROPS);
+    static const pc_case xml_req_fb[3] = PC_SURFACES(PC_REQ_OPENAI, PC_REQ_ANTH, PC_TOOL_FALLBACK_XML);
+    static const pc_case xml_auto[3] = PC_SURFACES("", "", PC_TOOL_FALLBACK_XML);
+    static const char G4_MARK[] = "declaration:", XML_MARK[] = "<function=example_function_name>";
+    pc_sweeps("gemma4", TMPL_GEMMA4, "auto", G4_MARK, g4_auto, g4_auto_fb);
+    pc_sweeps("gemma4", TMPL_GEMMA4, "required", G4_MARK, g4_req, g4_req_fb);
+    pc_sweeps("qwen4", TMPL_QWEN4, "named", "<function={function-name}>", named, NULL);
+    pc_sweeps("qwen38", TMPL_QWEN38, "required", XML_MARK, xml_req, xml_req_fb);
+    // an automatic choice is never probed: the XML family stays native, maxLength and all (guard)
+    pc_sweeps("qwen38", TMPL_QWEN38, "auto", XML_MARK, xml_auto, NULL);
+    // the parameter behind a local $ref, whose resolution fails with the tool named after the reason
+    static const pc_case g4_refs[1] = { { "chat", handle_chat, PC_CHAT("", ATEM_TOOL_REFS) } };
+    static const pc_case xml_refs[1] = { { "chat", handle_chat, PC_CHAT(PC_REQ_OPENAI, ATEM_TOOL_REFS) } };
+    sweep_exact_as("chat/gemma4 auto native tools behind a $ref", handle_chat, TMPL_GEMMA4, g4_refs[0].body,
+                   G4_MARK, GENERIC_MARK);
+    sweep_exact_as("chat/qwen38 required native tools behind a $ref", handle_chat, TMPL_QWEN38, xml_refs[0].body,
+                   XML_MARK, GENERIC_MARK);
+    // the function-XML branch is the same for every family in it: Qwen3-Coder, whose turn is constrained
+    sweep_exact_as("chat/qwen3-coder required native tools", handle_chat, TMPL_QWEN3_CODER, xml_req[0].body,
+                   XML_MARK, GENERIC_MARK);
+    sweep_exact_as("chat/qwen3-coder required fallback tool (control)", handle_chat, TMPL_QWEN3_CODER,
+                   xml_req_fb[0].body, GENERIC_MARK, XML_MARK);
+}
+
 #include "test_stdout.h"
 int main(void) {
     test_stdout_by_line();
@@ -423,6 +526,8 @@ int main(void) {
     sweep("responses/muse15 namespaces", handle_responses, TMPL_MUSE15, M15_RESP_BODY);
     atem_choice_sweeps("muse",   TMPL_MUSE);
     atem_choice_sweeps("muse15", TMPL_MUSE15);
+    protocol_choice_sweeps();
+    inkling2_choice_sweeps();
     free(po_prompt);
     fprintf(stderr, po_fail ? "test-prompt-oom: FAILED\n"
                             : "test-prompt-oom: all checks passed\n");

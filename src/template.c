@@ -7954,9 +7954,14 @@ const jv *tool_decl_native(int tmpl, bool strict, bool atem_tool_calling,
         if (!schema_qwen_xml_constrainable(
                 tools, env->kind == TCH_NAMED ? env->named : NULL,
                 env->parallel, why, sizeof(why))) {
-            fprintf(stderr, "tools: function-XML syntax unavailable for this "
-                            "request (%s); using the generic envelope\n", why);
-            xml_fellback = true;
+            if (schema_err_oom(why)) {
+                // A failed probe cannot decide which protocol the model should use.
+                env->decl_oom = true;
+            } else {
+                fprintf(stderr, "tools: function-XML syntax unavailable for this "
+                                "request (%s); using the generic envelope\n", why);
+                xml_fellback = true;
+            }
         }
     }
     if (strict && tmpl_lfm2(tmpl) && env->kind == TCH_AUTO) {
@@ -8088,6 +8093,9 @@ const jv *tool_decl_native(int tmpl, bool strict, bool atem_tool_calling,
         if (!tools || schema_gemma4_constrainable(tools, why, sizeof(why))) {
             env->proto = TP_GEMMA4;
             env->tools = tools;
+        } else if (schema_err_oom(why)) {
+            // A failed probe cannot decide which protocol the model should use.
+            env->decl_oom = true;
         } else {
             fprintf(stderr, "tools: gemma4 native syntax unavailable for this "
                             "request (%s); using the generic envelope\n", why);
@@ -8097,6 +8105,9 @@ const jv *tool_decl_native(int tmpl, bool strict, bool atem_tool_calling,
         if (!tools || schema_inkling2_constrainable(tools, why, sizeof(why))) {
             env->proto = TP_INKLING2;
             env->tools = tools;
+        } else if (schema_err_oom(why)) {
+            // A failed probe cannot decide which protocol the model should use.
+            env->decl_oom = true;
         } else {
             fprintf(stderr, "tools: inkling2 native syntax unavailable for this "
                             "request (%s); using the generic envelope\n", why);

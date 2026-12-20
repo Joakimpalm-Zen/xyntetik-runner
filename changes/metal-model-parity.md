@@ -114,3 +114,6 @@
   Calls retain their namespace during streaming and history replay.
   If memory runs out while selecting the Muse tool protocol or building
   a Messages tool prompt, the request fails before generation.
+  If Runner runs out of memory while choosing the tool format for
+  Gemma 4, Inkling 2 or a function-XML model such as Qwen 3.8, the
+  request fails before it can silently change formats.
