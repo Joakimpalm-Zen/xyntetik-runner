@@ -6198,6 +6198,12 @@ item arrays, `function_call`/`function_call_output` loops, flat or nested
 function tools, tool choice, `text.format` for text/JSON/schema, ordinary
 sampling controls, `max_output_tokens`, `reasoning`, and `store:false`.
 
+On Qwen3, Qwen 3.5 through 3.8, MiniCPM-V 4.7, Mellum and LFM2,
+a replayed `reasoning` item's summary applies to the assistant message
+or function call immediately following it. Runner joins summary parts
+with newlines. The chat template determines which earlier reasoning
+to retain. A user turn or tool result clears any pending summary.
+
 Streaming emits ordered typed lifecycle, text-delta, function-argument-delta,
 done, and terminal events with monotonic `sequence_number` values. The
 terminal event contains usage and runner telemetry.

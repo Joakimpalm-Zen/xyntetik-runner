@@ -223,6 +223,21 @@ static jv *responses_schema(jv *req, bool *bad, char *err, int errcap) {
     return sch;
 }
 
+// A reasoning summary belongs only to the next assistant item. Clear it
+// at any other item so it cannot migrate across a user turn or tool result.
+typedef struct {
+    chat_positions pos;
+    int preserve, index, count;
+    sbuf summary;
+    bool pending, no_thought;
+} responses_replay;
+
+static char *replay_assistant(responses_replay *r, int tmpl, char *body, jv *calls, bool *oom) {
+    jv text = { .type = J_STR, .str = body };
+    return chat_replay_assistant(tmpl, &text, calls, r->summary.s, r->index, r->count,
+                                 &r->pos, r->preserve, &r->no_thought, oom);
+}
+
 // Flatten one `input` item to prompt text, appending it as a chat turn.
 // Returns the role to file it under, or NULL when the item carries nothing.
 //
@@ -236,7 +251,7 @@ static jv *responses_schema(jv *req, bool *bad, char *err, int errcap) {
 // ASSEMBLED used to take the same exit, so an allocation failure dropped a turn
 // out of the conversation and the request still answered 200.
 static char *responses_item_text(jv *item, int tmpl, const char **role,
-                                 const char *call_name, bool *oom) {
+                                 const char *call_name, responses_replay *rp, bool *oom) {
     const char *type = jv_str(jv_get(item, "type"), NULL);
     sbuf b = {0};
     // a tool result the caller is feeding back: this is the tool loop
@@ -295,6 +310,11 @@ static char *responses_item_text(jv *item, int tmpl, const char **role,
         jv *calls = tool_call_synth(call_name, args,
                                     jv_str(jv_get(item, "call_id"), NULL));
         if (!calls) { *oom = true; return NULL; }
+        if (rp) {
+            char *text = replay_assistant(rp, tmpl, "", calls, oom);
+            jv_free(calls);
+            return text;
+        }
         assistant_calls_render(tmpl, "", calls, &b, NULL);
         jv_free(calls);
         if (!b.s || b.failed) { free(b.s); *oom = true; return NULL; }
@@ -332,6 +352,11 @@ static char *responses_item_text(jv *item, int tmpl, const char **role,
     }
     if (b.failed) { free(b.s); *oom = true; return NULL; }
     // the qwen35-family references trim every message's content (`|trim`)
+    if (rp && !strcmp(*role, "assistant")) {
+        char *text = replay_assistant(rp, tmpl, b.s ? b.s : "", NULL, oom);
+        free(b.s);
+        return text;
+    }
     if (template_content_trims(tmpl) && b.s) b.n = py_strip_inplace(b.s, b.n);
     return b.s;
 }
@@ -807,6 +832,7 @@ void handle_responses(slot_t *s, sock_t fd, jv *req) {
     jv *m15_flat = NULL;
     char **m15_owned = NULL;
     int n_m15 = 0;
+    responses_replay replay = {0};
     tool_envelope env = {0};
     sbuf ts = {0};
     chat_msg *cm = NULL;
@@ -951,6 +977,19 @@ void handle_responses(slot_t *s, sock_t fd, jv *req) {
             total += strlen(ds) + 64;
         }
     }
+    bool replay_enabled = input->type == J_ARR && chat_replay_reads_positions(s->tmpl);
+    if (replay_enabled) {
+        replay.preserve = req_preserve_thinking(req);
+        if (replay.preserve < 0) {
+            send_error(fd, 400, "preserve_thinking must be a boolean or null");
+            goto out;
+        }
+        replay.count = input->n;
+        if (!chat_replay_positions(s->tmpl, input, API_RESPONSES, replay.preserve, &replay.pos)) {
+            send_error(fd, 500, "out of memory building responses prompt");
+            goto out;
+        }
+    }
     if (input->type == J_STR) {
         cm[n_cm++] = (chat_msg){ .role = "user", .content = input_str };
         total += strlen(input_str) + 64;
@@ -959,15 +998,22 @@ void handle_responses(slot_t *s, sock_t fd, jv *req) {
             const char *role = "user";
             const char *type = jv_str(jv_get(input->items[i], "type"), "");
             if (!strcmp(type, "reasoning")) {
-                // Whether replayed reasoning belongs in the PROMPT is the
-                // per-family question the Messages surface already answers
-                // for thinking blocks, and the answer has to match what
-                // /v1/chat/completions does with reasoning_content for the
-                // same resident model. Harmony authors prior reasoning on
-                // its own `analysis` channel and Muse as a `to=self` turn
-                // ending <|eom|>; every other family's reference strips prior
-                // thinking from history, so for those the item is accepted and
-                // renders nothing, as it does there.
+                if (replay_enabled) {
+                    jv *parts = jv_get(input->items[i], "summary");
+                    if (replay.pending) sb_lit(&replay.summary, "\n");
+                    replay.pending = true;
+                    for (int k = 0; parts && parts->type == J_ARR && k < parts->n; k++) {
+                        const char *t = jv_str(jv_get(parts->items[k], "text"), "");
+                        if (k) sb_lit(&replay.summary, "\n");
+                        sb_put(&replay.summary, t, strlen(t));
+                    }
+                    if (replay.summary.failed) {
+                        send_error(fd, 500, "out of memory assembling reasoning summary");
+                        goto out;
+                    }
+                    continue;
+                }
+                // Harmony and Muse write a separate reasoning turn.
                 if (s->tmpl != TMPL_HARMONY && !is_muse(s->tmpl)) continue;
                 jv *summary = jv_get(input->items[i], "summary");
                 sbuf r = {0};
@@ -1040,8 +1086,15 @@ void handle_responses(slot_t *s, sock_t fd, jv *req) {
                 }
             }
             bool item_oom = false;
+            replay.index = i;
+            replay.no_thought = false;
             char *text = responses_item_text(input->items[i], s->tmpl, &role,
-                                             call_name, &item_oom);
+                                             call_name, replay_enabled ? &replay : NULL, &item_oom);
+            if (replay.pending) {
+                free(replay.summary.s);
+                replay.summary = (sbuf){0};
+                replay.pending = false;
+            }
             if (env.proto == TP_HARMONY && is_call && text) {
                 free(text);
                 text = strdup(jv_str(jv_get(input->items[i], "arguments"), "{}"));
@@ -1106,7 +1159,7 @@ void handle_responses(slot_t *s, sock_t fd, jv *req) {
                 }
             }
             cm[n_cm++] = (chat_msg){ .role = role, .content = text,
-                                    .name = name };
+                                    .name = name, .no_thought = replay.no_thought };
             total += strlen(role) + strlen(text) + 64;
         }
     }
@@ -1155,4 +1208,5 @@ out:
     jv_free(m15_flat);
     for (int i = 0; i < n_m15; i++) free(m15_owned[i]);
     free(m15_owned);
+    free(replay.summary.s);
 }

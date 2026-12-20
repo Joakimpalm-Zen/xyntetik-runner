@@ -54,7 +54,8 @@ class Srv:
             self.name = json.loads(r.read())["data"][0]["id"]
 
     def post(self, path, body):
-        body = dict(body, max_tokens=1, temperature=0)
+        body = dict(body, temperature=0)
+        body["max_tokens" if path != "/v1/responses" else "max_output_tokens"] = 1
         if path != "/v1/chat/completions":
             body["model"] = self.name
         req = urllib.request.Request(self.srv.base_url + path, data=json.dumps(body).encode(),
@@ -171,3 +172,65 @@ def test_invalid_replay_inputs_are_refused(exe, model):
         for req in (missing_signature, msg_loop(R, preserve_thinking="no")):
             with pytest.raises(AssertionError, match="400"):
                 s.post(*req)
+
+
+# ---- Responses: a reasoning item replayed before the assistant item it belongs to
+
+TOOLS_RESP = [{"type": "function", "name": "get_weather", "description": "Weather.", "parameters": {"type": "object"}}]
+
+
+def resp_reasoning(thought):
+    return [] if thought is None else [{"type": "reasoning", "summary": [{"type": "summary_text", "text": thought}]}]
+
+
+def resp_loop(thought, **extra):
+    return ("/v1/responses", {"tools": TOOLS_RESP, "input": [
+        {"type": "message", "role": "user", "content": "Weather in Oslo?"}] + resp_reasoning(thought) + [
+        {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city": "Oslo"}'},
+        {"type": "function_call_output", "call_id": "call_1", "output": '{"temp_c": -3}'}], **extra})
+
+
+def resp_history(thought, **extra):
+    return ("/v1/responses", {"input": [{"type": "message", "role": "user", "content": "What color is the sky?"}] +
+            resp_reasoning(thought) + [{"type": "message", "role": "assistant", "content": "Blue."},
+                                       {"type": "message", "role": "user", "content": "Why?"}], **extra})
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_responses_replays_a_reasoning_item_as_chat_does(exe, model, family):
+    with serve(exe, model, family) as s:
+        s = Srv(s)
+        for thought in (R, None, ""):
+            ok, why = s.same_prompt(chat_loop(thought), resp_loop(thought))
+            assert ok, (family, "loop", repr(thought), why)
+            ok, why = s.same_prompt(chat_history(thought), resp_history(thought))
+            assert ok, (family, "history", repr(thought), why)
+        ok, why = s.same_prompt(resp_loop(R), resp_loop(None))
+        assert not ok, (family, why)
+
+
+@pytest.mark.parametrize("family", ["qwen38", "qwen36"])
+def test_responses_reads_preserve_thinking_false_as_chat_does(exe, model, family):
+    with serve(exe, model, family) as s:
+        s = Srv(s)
+        chat = ("/v1/chat/completions", dict(chat_history(R)[1], preserve_thinking=False))
+        ok, why = s.same_prompt(chat, resp_history(R, preserve_thinking=False))
+        assert ok, (family, why)
+
+
+@pytest.mark.parametrize("family", ["qwen38", "qwen36", "mellum", "minicpmv"])
+def test_responses_summary_follows_its_call_and_stops_at_user_turns(exe, model, family):
+    with serve(exe, model, family) as server:
+        s = Srv(server)
+        for suffix in ("<tool_response>continued</tool_response>", "Next question?"):
+            chat = chat_loop("first\nsecond", preserve_thinking=False)
+            req = resp_loop("first", preserve_thinking=False)
+            # A summary before a user turn must never reach the later call.
+            req[1]["input"][1]["summary"].append({"type": "summary_text", "text": "second"})
+            req[1]["input"][:0] = resp_reasoning("unrelated")
+            req[1]["input"].append({"role": "user", "content": [
+                {"type": "input_text", "text": suffix[:5]}, {"type": "input_text", "text": suffix[5:]}]})
+            chat[1]["messages"].append({"role": "user", "content": [
+                {"type": "text", "text": suffix[:5]}, {"type": "text", "text": suffix[5:]}]})
+            ok, why = s.same_prompt(chat, req)
+            assert ok, (family, suffix, why)

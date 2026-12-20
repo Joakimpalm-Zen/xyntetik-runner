@@ -248,13 +248,14 @@ static const char *lfm2_reasoning(jv *msg, int tmpl) {
 
 // Use the same text for the last-query check and the message the model sees.
 // MiniCPM-V and Qwen3 retain the API's newline between text parts.
-static void append_chat_text_parts(sbuf *out, int tmpl, jv *content) {
+static void append_chat_text_parts(sbuf *out, int tmpl, jv *content, bool responses) {
     const bool bare = template_joins_parts_bare(tmpl);
     int parts = 0;
     for (int i = 0; i < content->n; i++) {
         const char *type = jv_str(jv_get(content->items[i], "type"), "");
         const char *text = jv_str(jv_get(content->items[i], "text"), NULL);
-        if (strcmp(type, "text") != 0 || !text) continue;
+        if (!text || (strcmp(type, "text") &&
+                      !(responses && (!strcmp(type, "input_text") || !strcmp(type, "output_text"))))) continue;
         if (parts++ && !bare) sb_lit(out, "\n");
         sb_put(out, text, strlen(text));
     }
@@ -283,7 +284,7 @@ char *chat_message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
         sb_put(&txt, content->str, strlen(content->str));
     } else if (content && content->type == J_ARR) {
         if (assistant_empty) sb_put(&txt, "", 0);
-        append_chat_text_parts(&txt, tmpl, content);
+        append_chat_text_parts(&txt, tmpl, content, false);
     } else if (assistant_empty) {
         sb_put(&txt, "", 0);
     }
@@ -613,10 +614,11 @@ bool chat_replay_reads_positions(int tmpl) {
 
 // In Messages, a user turn containing only tool results continues the
 // preceding query. A text block after the results starts a new user turn.
-static bool replay_user(jv *msg, bool messages) {
+static bool replay_user(jv *msg, int api) {
+    if (api == API_RESPONSES && strcmp(jv_str(jv_get(msg, "type"), "message"), "message")) return false;
     if (strcmp(chat_role(msg), "user")) return false;
     jv *c = jv_get(msg, "content");
-    if (!messages || !c || c->type != J_ARR) return true;
+    if (api != API_MESSAGES || !c || c->type != J_ARR) return true;
     for (int i = 0; i < c->n; i++)
         if (!strcmp(jv_str(jv_get(c->items[i], "type"), ""), "text")) return true;
     return false;
@@ -625,14 +627,14 @@ static bool replay_user(jv *msg, bool messages) {
 // A user turn carrying a wrapped tool result continues the previous
 // query. Qwen3 and Mellum check the exact text. Later Qwen templates
 // strip surrounding whitespace first. Return -2 on allocation failure.
-static int qwen_last_query(int tmpl, jv *msgs, bool messages) {
+static int qwen_last_query(int tmpl, jv *msgs, int api) {
     static const char open_tag[] = "<tool_response>", close_tag[] = "</tool_response>";
     for (int i = msgs->n - 1; i >= 0; i--) {
-        if (!replay_user(msgs->items[i], messages)) continue;
+        if (!replay_user(msgs->items[i], api)) continue;
         jv *c = jv_get(msgs->items[i], "content");
         sbuf b = {0};
         if (c && c->type == J_ARR) {
-            append_chat_text_parts(&b, tmpl, c);
+            append_chat_text_parts(&b, tmpl, c, api == API_RESPONSES);
             if (b.failed) { free(b.s); return -2; }
         }
         const char *t = b.s ? b.s : jv_str(c, "");
@@ -647,17 +649,19 @@ static int qwen_last_query(int tmpl, jv *msgs, bool messages) {
     return msgs->n - 1;
 }
 
-bool chat_replay_positions(int tmpl, jv *msgs, bool messages, int preserve, chat_positions *p) {
+bool chat_replay_positions(int tmpl, jv *msgs, int api, int preserve, chat_positions *p) {
     p->last_user = p->last_assistant = -1;
     if (tmpl == TMPL_LFM2_8B || tmpl == TMPL_LFM2_24B || tmpl == TMPL_QWEN4)
         for (int i = 0; i < msgs->n; i++)
-            if (replay_user(msgs->items[i], messages)) p->last_user = i;
+            if (replay_user(msgs->items[i], api)) p->last_user = i;
     if (tmpl == TMPL_LFM2)
         for (int i = 0; i < msgs->n; i++)
-            if (!strcmp(chat_role(msgs->items[i]), "assistant")) p->last_assistant = i;
+            if (!strcmp(chat_role(msgs->items[i]), "assistant") ||
+                (api == API_RESPONSES && !strcmp(jv_str(jv_get(msgs->items[i], "type"), ""), "function_call")))
+                p->last_assistant = i;
     bool need_query = tmpl_chatml_think(tmpl) || tmpl_qwen35(tmpl) ||
                       (tmpl == TMPL_QWEN38 && preserve == 2);
-    p->last_query = need_query ? qwen_last_query(tmpl, msgs, messages) : -1;
+    p->last_query = need_query ? qwen_last_query(tmpl, msgs, api) : -1;
     return p->last_query != -2;
 }
 
@@ -679,6 +683,19 @@ bool chat_replays_thought(int tmpl, jv *msg, int i, int n, const chat_positions 
            ((tmpl == TMPL_LFM2_8B || tmpl == TMPL_LFM2_24B) && i > p->last_user) ||
            // LFM2's `preserve_thinking or ...`
            ((tmpl == TMPL_LFM2 || tmpl == TMPL_LFM2_24B) && preserve_thinking == 1);
+}
+
+char *chat_replay_assistant(int tmpl, jv *content, jv *calls, char *reason, int i, int n,
+                            const chat_positions *pos, int preserve, bool *no_thought, bool *oom) {
+    jv role = { .type = J_STR, .str = "assistant" };
+    jv thought = { .type = J_STR, .str = reason };
+    jv absent = { .type = J_NULL };
+    char *keys[] = { "role", "content", "tool_calls", tmpl == TMPL_LFM2_8B ? "thinking" : "reasoning_content" };
+    jv *values[] = { &role, content, calls ? calls : &absent, &thought };
+    jv turn = { .type = J_OBJ, .keys = keys, .items = values, .n = reason ? 4 : 3 };
+    bool replay = chat_replays_thought(tmpl, &turn, i, n, pos, preserve);
+    *no_thought = tmpl == TMPL_QWEN38 && !replay;
+    return chat_message_text(&turn, tmpl, replay, oom);
 }
 
 // The function a tool turn reports for, resolved without inventing one: unlike
@@ -1009,7 +1026,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
         }
     }
     chat_positions pos;
-    if (!chat_replay_positions(s->tmpl, msgs, false, preserve_thinking, &pos)) {
+    if (!chat_replay_positions(s->tmpl, msgs, API_CHAT, preserve_thinking, &pos)) {
         send_error(fd, 500, "out of memory building chat prompt");
         goto out;
     }

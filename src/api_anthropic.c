@@ -157,19 +157,13 @@ static void anth_chat_turn(turnbuf *t, int tmpl, jv *msg, jv *calls, int i, int 
             sb_put(&reasoning, text, strlen(text));
         }
     if (reasoning.failed) { free(reasoning.s); t->failed = true; return; }
-    jv thought = { .type = J_STR, .str = reasoning.s };
-    jv absent = { .type = J_NULL };
-    char *keys[] = { "role", "content", "tool_calls", tmpl == TMPL_LFM2_8B ? "thinking" : "reasoning_content" };
-    jv *values[] = { jv_get(msg, "role"), content, calls ? calls : &absent, &thought };
-    jv turn = { .type = J_OBJ, .keys = keys, .items = values, .n = reasoning.s ? 4 : 3 };
-    bool replay = chat_replays_thought(tmpl, &turn, i, n, pos, preserve);
-    bool oom = false;
-    char *text = chat_message_text(&turn, tmpl, replay, &oom);
+    bool oom = false, no_thought = false;
+    char *text = chat_replay_assistant(tmpl, content, calls, reasoning.s, i, n, pos, preserve, &no_thought, &oom);
     free(reasoning.s);
     if (oom) { t->failed = true; return; }
     if (!text) return;
     turn_add(t, "assistant", text);
-    if (!t->failed) t->cm[t->n - 1].no_thought = tmpl == TMPL_QWEN38 && !replay;
+    if (!t->failed) t->cm[t->n - 1].no_thought = no_thought;
 }
 
 static bool anth_blocks(jv *messages, int message_index, jv *msg,
@@ -991,7 +985,7 @@ static char *messages_prompt(slot_t *s, sock_t fd, jv *req, tool_envelope *env,
         snprintf(terr, sizeof(terr), "preserve_thinking must be a boolean or null");
         ok = false;
     }
-    if (ok && replay && !chat_replay_positions(s->tmpl, msgs, true, preserve, &pos)) {
+    if (ok && replay && !chat_replay_positions(s->tmpl, msgs, API_MESSAGES, preserve, &pos)) {
         oom = true;
         ok = false;
     }

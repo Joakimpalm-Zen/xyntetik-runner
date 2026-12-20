@@ -157,3 +157,5 @@
   Completions for Qwen 3.5 through 3.8, Mellum and LFM2.
   Messages preserves the same earlier reasoning as Chat Completions
   in Qwen3, Qwen 3.5 through 3.8, MiniCPM-V 4.7, Mellum and LFM2 tool loops.
+  Responses uses the same rules for a reasoning summary followed
+  by an assistant message or a function call.

@@ -334,6 +334,18 @@ static const char MSG_THINK_BODY[] =
     "\"tool_use_id\":\"toolu_1\",\"content\":\"" RES_MARK "\"}]}],"
     "\"tools\":[{\"name\":\"get_time\",\"input_schema\":{\"type\":\"object\"}}]}";
 
+// The same on Responses: a reasoning item replayed before its call (responses_chat_view)
+static const char RESP_THINK_BODY[] =
+    "{\"model\":\"m\",\"instructions\":\"" SYS_MARK "\",\"input\":["
+    "{\"type\":\"message\",\"role\":\"user\",\"content\":"
+    "[{\"type\":\"input_text\",\"text\":\"" USR_MARK "\"}]},"
+    "{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"" THK_MARK "\"}]},"
+    "{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"get_time\","
+    "\"arguments\":\"{\\\"hour\\\":17}\"},"
+    "{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"" RES_MARK "\"}],"
+    "\"tools\":[{\"type\":\"function\",\"name\":\"get_time\","
+    "\"parameters\":{\"type\":\"object\"}}]}";
+
 // Muse-Glimmer-1.5 namespaces: a call to a namespace member and one to a plain function whose own name has a dot,
 // each answered, replayed through both surfaces. The parameters are bare objects, so the atem constrainability check
 // allocates nothing and every failure swept lands on the namespace paths.
@@ -666,6 +678,10 @@ int main(void) {
     sweep("messages/harmony", handle_messages,  TMPL_HARMONY, MSG_BODY);
     sweep_exact_as("messages/qwen36 replayed thought", handle_messages, TMPL_QWEN36, MSG_THINK_BODY, THK_MARK, NULL);
     sweep_exact_as("messages/qwen38 replayed thought", handle_messages, TMPL_QWEN38, MSG_THINK_BODY, THK_MARK, NULL);
+    sweep_exact_as("responses/qwen36 replayed thought", handle_responses, TMPL_QWEN36, RESP_THINK_BODY, THK_MARK,
+                   NULL);
+    sweep_exact_as("responses/qwen38 replayed thought", handle_responses, TMPL_QWEN38, RESP_THINK_BODY, THK_MARK,
+                   NULL);
     sweep("chat/muse15",      handle_chat,      TMPL_MUSE15, CHAT_BODY);
     sweep("responses/muse15", handle_responses, TMPL_MUSE15, RESP_BODY);
     sweep("messages/muse15",  handle_messages,  TMPL_MUSE15, MSG_BODY);
