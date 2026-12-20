@@ -1115,7 +1115,8 @@ Mistral, Qwen2.5 and Granite 4.x dense (muP scalars, tied output), StableLM 2
 and V biases, rope over a quarter of each head), the head
 transforms (logit scale, softcap, suppressed tokens), the attention output
 gate (afmoe, Muse-Glimmer and the per-head gate on Spark 2.5 and 2.6),
-sandwich norms, per-layer output scale,
+sandwich norms (including afmoe's post-FFN norm on the sum of routed
+and shared expert outputs), per-layer output scale,
 sliding-window attention, partial-dimension RoPE (a rotation over part of each
 head), the GELU gated FFN (Gemma 3) beside the SiLU one, Apertus's ungated
 FFN (up, the xIELU activation with its per-layer parameters, down; the adapter

@@ -17,6 +17,9 @@
   the frozen attention gate on each head.
   StableLM 2 runs on Metal with its LayerNorm weights and biases.
   CPU and Metal support LoRA training through those layers.
+  Metal runs Arcee Trinity's routed and shared experts. CPU and Metal
+  LoRA training now differentiate through the normalization applied
+  after combining those experts.
   Inkling 2 Mini can train dense and expert products on Metal.
   A bounded cache holds decoded expert weights on the device. The
   CPU recomputes outputs at risk of rounding differently.

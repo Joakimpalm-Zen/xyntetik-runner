@@ -4962,10 +4962,10 @@ static bool bind_meta_olmo2(model_t *m, gguf_file *g, const char *arch) {
 // AFMoE: its dense lead, attention gate, sliding pattern and expert gating.
 static bool bind_meta_afmoe(model_t *m, gguf_file *g, const char *arch) {
     char key[128];
-    // afmoe (Arcee Trinity, AfmoeForCausalLM). Transcribed from llama.cpp
-    // src/models/afmoe.cpp (PR #16477) + the Trinity GGUF headers:
-    //   * muP embedding scale sqrt(n_embd), hardcoded exactly as llama.cpp
-    //     does for this arch;
+    // Arcee Trinity. See modeling_afmoe.py and config.json in
+    // arcee-ai/Trinity-Nano-Preview at e2ef4a3b and tests/test_afmoe_autograd.py.
+    //   * muP embedding scale sqrt(n_embd) when mup_enabled; the GGUF
+    //     omits that flag and Trinity enables it;
     //   * Qwen-G1 output-gated attention: a separate blk.N.attn_gate
     //     projection of the normed block input, sigmoid, elementwise on
     //     the concatenated heads before attn_output (the qwen35 gate math
@@ -15286,7 +15286,10 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
         else if (ffn && ly->n_expert > 0 &&
                  (ly->ffn_gate_inp_b || ly->ffn_gate_exps_b || ly->ffn_up_exps_b || ly->ffn_down_exps_b))
             r = "MoE router or expert biases";
-        else if (ffn && ly->n_expert > 0 && !ly->moe_gemma && ly->post_ffn_norm_w) r = "MoE with a post-FFN norm";
+        // Trinity's post-norm recomputation needs full-width experts with both gate and up activations.
+        else if (ffn && ly->n_expert > 0 && !ly->moe_gemma && ly->post_ffn_norm_w &&
+                 (m->ad->id != ARCH_AFMOE || ly->ffn_latent_down || m->ffn_relu2))
+            r = "MoE with a post-FFN norm outside Trinity";
         else if (ffn && ly->n_expert > 0 && ly->ple_gate) r = "MoE with per-layer embeddings";
         // a gated SiLU shared expert, with or without its scalar sigmoid gate, and the gate-less squared-ReLU one
         // (nemotron_h_moe) are in the backward (lbw_shexp_bw); a gate-less shared expert of any other activation is not
@@ -16828,11 +16831,33 @@ static bool lbw_shexp_bw(model_t *m, const layer_t *ly, float gate, const float 
            (!ly->ffn_gate_inp_shexp || matvec_t(m, ly->ffn_gate_inp_shexp, &dz, dx, E, 1, 1));
 }
 
+// Rebuild the input to the post-FFN norm. Retain each down projection for the
+// router adjoint, then add the shared expert once. Both Trinity and the HC
+// path use gated experts with full-width input and output.
+static float lbw_routed_branch(model_t *m, lbw_state *s, int t, float *branch, float *g) {
+    const layer_t *ly = s->ly;
+    const int E = s->E, nfe = s->nfe;
+    memset(branch, 0, sizeof(float) * (size_t)E);
+    for (int k = 0; k < s->used; k++) {
+        size_t slot = (size_t)t * s->used + k;
+        gguf_tensor down = moe_expert_weight(ly, 2, s->msel[slot], E, nfe);
+        float *out = m->moe_dexp + (size_t)k * E;
+        lbw_expert_down(m, &down, s->mg + slot * nfe, s->mu + slot * nfe, s->mh, out, nfe, E);
+        for (int i = 0; i < E; i++) branch[i] += s->mselw[slot] * out[i];
+    }
+    const float *x = s->xn2 + (size_t)t * E;
+    if (!g) return 0.0f;
+    shexp_project(m, ly, x, 1, g);
+    float gate = shexp_weight(m, ly, x);
+    for (int i = 0; i < E; i++) branch[i] += gate * m->shexp_o[i];
+    return gate;
+}
+
 // Reverse the FFN and both HC combines. dxa becomes the single-stream
 // mixer-output gradient and hc_mixer_i becomes the mixer injection adjoint.
 static bool lbw_hc_moe_bw(model_t *m, int T, float *dx, lbw_state *s) {
     const layer_t *ly = s->ly;
-    const int E = s->E, hc = m->hc_count, nfe = s->nfe, nf = m->n_ff_shexp;
+    const int E = s->E, hc = m->hc_count, nf = m->n_ff_shexp;
     const size_t width = model_lora_tape_width(m);
     const model_hc_weights w = lbw_hc_weights(ly, true);
     float *work = malloc(sizeof(float) * ((size_t)3 * nf + hc));
@@ -16841,18 +16866,7 @@ static bool lbw_hc_moe_bw(model_t *m, int T, float *dx, lbw_state *s) {
     bool ok = true;
     for (int t = 0; ok && t < T; t++) {
         float *branch = m->moe_out;
-        memset(branch, 0, sizeof(float) * (size_t)E);
-        for (int k = 0; k < s->used; k++) {
-            size_t slot = (size_t)t * s->used + k;
-            gguf_tensor down = moe_expert_weight(ly, 2, s->msel[slot], E, nfe);
-            float *out = m->moe_dexp + (size_t)k * E;
-            lbw_expert_down(m, &down, s->mg + slot * nfe, s->mu + slot * nfe, s->mh, out, nfe, E);
-            for (int i = 0; i < E; i++) branch[i] += s->mselw[slot] * out[i];
-        }
-        const float *x = s->xn2 + (size_t)t * E;
-        shexp_project(m, ly, x, 1, g);
-        float gate = shexp_weight(m, ly, x);
-        for (int i = 0; i < E; i++) branch[i] += gate * m->shexp_o[i];
+        float gate = lbw_routed_branch(m, s, t, branch, g);
         if (ly->post_ffn_norm_w) {
             memcpy(s->tmpE, branch, sizeof(float) * (size_t)E);
             rmsnorm(branch, branch, ly->post_ffn_norm_w, E, m->post_norm_eps);
@@ -16943,7 +16957,10 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
     // the reorganization is a scheduling change, not a numeric one.
     // the FFN branch's output gradient: the residual scale, then the
     // sandwich norm's adjoint against the recomputed pre-norm output
-    if (ok && ly->post_ffn_norm_w && !ly->moe_gemma) {   // (the dual-branch FFN's is lbw_gemma_recompute's)
+    // afmoe: a routed FFN with the sandwich's post-FFN norm; its pre-norm output (the experts and the shared one) and
+    // the norm's adjoint come a row at a time in the MoE loop below
+    const bool moe_post = moe && !ly->moe_gemma && ly->post_ffn_norm_w;
+    if (ok && ly->post_ffn_norm_w && !ly->moe_gemma && !moe) {   // (the dual-branch FFN's is lbw_gemma_recompute's)
         // the pre-norm FFN output for the window, one exact-columns product
         bool ex = t_mv_exact;
         t_mv_exact = true;
@@ -16954,7 +16971,7 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
     for (int t = 0; ok && t < T; t++) {
         const float *dxt = dx + (size_t)t * E;
         float *dbt = dbr + (size_t)t * E;
-        if (ly->post_ffn_norm_w) {
+        if (ly->post_ffn_norm_w && !moe_post) {
             float *ft = fpre + (size_t)t * E;
             for (int i = 0; i < E; i++) dyb[i] = rs * dxt[i];
             memset(dbt, 0, sizeof(float) * (size_t)E);
@@ -16972,13 +16989,23 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
         float *sw = ly->w_up_shexp ? malloc(sizeof(float) * (size_t)3 * nfs) : NULL;
         if (ly->w_up_shexp && !sw) ok = false;
         for (int t = 0; ok && t < T; t++) {
-            ok = lbw_moe_row_bw(m, s, t, NULL);
+            const float *x2 = xn2 + (size_t)t * E;
+            float *db = dbr + (size_t)t * E;
+            float gw = 0.0f;
+            if (moe_post) {
+                float *fp = fpre + (size_t)t * E;
+                gw = lbw_routed_branch(m, s, t, fp, sw);
+                memcpy(dyb, db, sizeof(float) * (size_t)E);
+                memset(db, 0, sizeof(float) * (size_t)E);
+                rmsnorm_bw(fp, ly->post_ffn_norm_w, dyb, db, E, m->post_norm_eps);
+            }
+            ok = !t_mv_failed && lbw_moe_row_bw(m, s, t, moe_post ? m->moe_dexp : NULL);
             if (ok && sw) {
-                const float *x2 = xn2 + (size_t)t * E;
-                shexp_project(m, ly, x2, 1, sw);
-                float gw = shexp_weight(m, ly, x2);
-                ok = lbw_shexp_bw(m, ly, gw, sw, dbr + (size_t)t * E, dxn2 + (size_t)t * E, sw + nfs,
-                                  sw + 2 * (size_t)nfs);
+                if (!moe_post) {
+                    shexp_project(m, ly, x2, 1, sw);
+                    gw = shexp_weight(m, ly, x2);
+                }
+                ok = lbw_shexp_bw(m, ly, gw, sw, db, dxn2 + (size_t)t * E, sw + nfs, sw + 2 * (size_t)nfs);
             }
         }
         free(sw);

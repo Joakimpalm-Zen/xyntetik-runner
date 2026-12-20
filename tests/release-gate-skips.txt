@@ -863,3 +863,8 @@ pytest | linux:cuda, win32:cuda | tests/test_stablelm.py::test_train_gpu_trains_
 pytest | linux:cuda, win32:cuda | tests/test_stablelm.py::test_train_gpu_trains_the_cpu_adapter[[]q8_0] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_stablelm.py::test_optional_post_norms_remain_rmsnorm | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_stablelm.py::test_full_head_width_and_checked_norm_upload | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_afmoe.py::test_metal_matches_the_cpu_under_one_routing[[]f32] | Metal only | platform: Metal requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_afmoe.py::test_metal_matches_the_cpu_under_one_routing[[]q8_0] | Metal only | platform: Metal requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_afmoe.py::test_an_adapter_serves_on_the_device | Metal only | platform: Metal requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_afmoe.py::test_train_gpu_trains_the_cpu_adapter[[]f32] | Metal only | platform: Metal requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_afmoe.py::test_train_gpu_trains_the_cpu_adapter[[]q8_0] | Metal only | platform: Metal requires an Apple GPU

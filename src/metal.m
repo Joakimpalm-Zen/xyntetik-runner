@@ -2617,13 +2617,10 @@ static bool metal_admit(model_t *m) {
     // (k_gelu_erf_mul) run on the device for the dense FFN; the MoE kernels
     // know SiLU, tanh-GELU and swiglu_oai only, and the activation check
     // below keeps an expert FFN with the exact GELU on the CPU.
-    if (m->attn_out_gate && m->n_expert > 0) {
-        // the dense output gate (muse-glimmer) is implemented below; gate +
-        // sparse MoE (afmoe) has never been run against the identity gates,
-        // so it keeps its CPU fallback rather than gaining silent support
-        ADMIT_SAY( "gpu: gated attention with sparse MoE (afmoe) is not on the metal backend yet — using CPU\n");
-        return false;
-    }
+    // afmoe (gated attention with sparse MoE: the dense output gate, the sigmoid router's selection bias,
+    // renormalised and scaled weights, the ungated shared expert, the sandwich norms, NoPE global layers) runs here
+    // on the kernels each piece already has; held to the CPU under one routing (RUNNER_MOE_REPLAY) by
+    // tests/test_afmoe.py, where the CPU's own single-row and chunked scores part by as much as the device does
     // deepseek2 (both forms of the multi-head latent attention): the projections and the layout steps around the
     // shared attention kernels (metal_enc_mla_project, metal_enc_attn_out); a q-lora (attn_q_a) is not encoded here
     if (m->deepseek2) {
