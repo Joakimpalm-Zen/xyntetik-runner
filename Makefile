@@ -5818,6 +5818,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_cert_greedy_identity.py \
     tests/test_certify_envelope.py \
     tests/test_chat_template_flag.py \
+    tests/test_check_mtp_companion.py \
     tests/test_check_portability.py \
     tests/test_ci_contracts.py \
     tests/test_ci_rerun_cancelled.py \
