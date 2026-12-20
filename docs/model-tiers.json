@@ -14405,12 +14405,14 @@
           "tools:qwen4"
         ],
         "fp32_reference": "measured",
-        "anchor": "Runner 1.25.0, CUDA, F16 KV against Qwen's float32 reference. Mean KLD on raw text, chat and 32K code was 0.11874, 0.11582 and 0.04844, respectively. The code comparison uses the reference top 256 plus a tail bucket.",
+        "anchor": "Publisher float32 smoke comparison against `Qwen/Qwen4-35B-A3B@e45bb952` using `scripts/qwen4-reference.py` on CPU (Transformers 5.27.0, eager, full vocabulary). On the first 1,024 tokens of gold-corpus-2k, CPU and ordered Metal each scored 869/1,023 top tokens correctly against the reference, with mean KLD 0.117170 and 722/765 (94.38%) agreement above a 0.5-nat margin. This missed the joint targets of at most 0.05 mean KLD and at least 97% high-margin agreement. Runner 1.25.0, CUDA, F16 KV against Qwen's float32 reference. Mean KLD on raw text, chat and 32K code was 0.11874, 0.11582 and 0.04844, respectively. The code comparison uses the reference top 256 plus a tail bucket.",
         "context": 32774,
-        "limitations": "Text only. Keep both parts together. The default cap is 33,215 tokens. The 640,000 setting requires RUNNER_QWEN4_CTX_CAP=1048576. Full-window quality and Metal remain untested.",
+        "limitations": "Text only. Keep both parts together. The default cap is 33,215 tokens. The 640,000 setting requires RUNNER_QWEN4_CTX_CAP=1048576. Full-window quality remains untested. With `RUNNER_QWEN4_METAL=1` and `RUNNER_QWEN4_METAL_CPU_ORDER=1` at context 4,096, Metal matched CPU top tokens and reported target log probabilities at all 143 and 1,023 positions, comparing single-row and batched runs separately. Metal ran projections, attention scores and values, and the DeltaNet recurrence. Softmax and DeltaNet gates used the host. Without CPU ordering, single-row Metal agreed with CPU on 143/143 top tokens (maximum target log probability difference 0.00027848 nats) and with llama.cpp `b344b48` on 127/143 (137/143 within 0.5 nats on both sides). Four rank-8 LoRA updates with `--train-gpu` placed all 4,336 tracked weight tensors on Metal. Losses and adapter bytes matched CPU, including a restart on Metal from the second CPU checkpoint step. The reloaded adapter ran on Metal with no host adapter calls.",
         "evidence": [
           "docs/compat-reports/qwen4-recovered-2026-12-14/README.md",
-          "MANUAL.md#published-artifacts"
+          "MANUAL.md#published-artifacts",
+          "docs/compat-reports/metal-training/qwen4-35b-a3b-iq3-640k-recovered/ordered-short.json",
+          "docs/compat-reports/metal-training/qwen4-35b-a3b-iq3-640k-recovered/ordered-publisher.json"
         ],
         "missing": "Only the 32K code window with F16 KV met both fidelity targets."
       },
@@ -14501,7 +14503,35 @@
             "release_tag": "v1.25.1"
           }
         },
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-20",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "d3d23a7a0fa76e25a9334f904cf55b579f6db621",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "4adabaca0163deaf305d85d4825ca5fd940547b475939bd2d044dd1496ce1f87",
+          "ran": "runner -m Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-iq3-640k-recovered.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "ffe5f331c8f0f01d7aa2366a835173e4497c9bcdc970b7334cdfd99ed0fcf892",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "d3d23a7a0fa76e25a9334f904cf55b579f6db621",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "lora": {
         "training": {
@@ -14512,8 +14542,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.25.1",
-        "date": "2026-12-14"
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
       },
       "transitions": [
         {
@@ -14523,7 +14553,12 @@
           "last_validated_release": "1.25.1"
         }
       ],
-      "published_exception": "This new research build is outside the release roster selected on 2026-12-08. The card reports the shortfall against the publisher's float32 reference."
+      "published_exception": "This new research build is outside the release roster selected on 2026-12-08. The card reports the shortfall against the publisher's float32 reference.",
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-20",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "qwen4-35b-a3b-gsq-rco-q2_k_xl",
