@@ -5105,15 +5105,19 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "Both of bartowski's files (revision 6d70da17, with bartowski's importance matrix) against Microsoft's BF16 checkpoint at 2fe19245 computed in float32 on the CPU (transformers 5.16.1, the native Phi3ForCausalLM (no remote code), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows of 272 positions at stride 15 over gold-corpus-2k from 8 and from 15, inside the original 4,096-token context so both sides use LongRoPE's short factors, token-id keyed, Runner CPU score files of 4,096 tokens at -c 4096 from the batched prefill route): Q8_0 pooled 0.0038 ± 0.0003 mean KLD (SE, 544 positions; windows 0.0042 and 0.0033) / 98.5% top-1 / 100% margin-qualified (389/389); Q4_K_M pooled 0.0423 ± 0.0025 (bootstrap 95% 0.0375 to 0.0474; windows 0.0424 and 0.0421) / 91.4% / 98.97% (385/389). LongRoPE's two factor sets: the publisher's reference uses the short factors until the sequence itself passes 4,096 tokens and the long ones for a longer sequence. Measured with the long factors applied from the first token, which is what CUDA still does with a context above 4,096 and what llama.cpp does: on the same 272 positions of a 4,096-token text the Q8_0 reads 0.0042 mean KLD at -c 4096 (short factors) and 0.2052 at -c 8192 (long factors); llama.cpp 73a43d1 reads 0.0073 and 0.2071. On the CPU and the Apple GPU the set follows the sequence (R4.40.1): on the Q4_K_M at -c 4608 a 1,186-token text scores bit for bit as at -c 4096 (the engine before the change differed at 1,182 of 1,185 positions, 0.61 mean absolute log-probability), and a 4,343-token text scores bit for bit as the long factors alone score it; Apple GPU, Runner against itself, record docs/compat-reports/phi-3.5-mini-instruct-longrope-2026-11-13/per-sequence-2026-11-14.md. Runner's default context, 4,096, uses the short factors. Tokenizer: 0 of 721 corpus strings differ from Microsoft's tokenizer.json at 2fe19245; template family phi3, conformance 16/16 in text and tokens against the publisher's chat template. Record: docs/compat-reports/phi-3.5-mini-instruct-2026-11-13/README.md.",
+        "anchor": "Metal against Phi3ForCausalLM in float32 on CPU (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, `scripts/gold-logits.py`, top 20, stride 15, two windows from positions 8 and 15). Single-row scoring gave mean KLD 0.003753, 536/544 matching top tokens and 389/389 matches with reference margin above 0.5 nats. Batched scoring gave mean KLD 0.003689, 536/544 matching top tokens and 389/389 matches with reference margin above 0.5 nats. Past 4,096 tokens, a separate window started at position 4,300. Batched CPU also matched all high-margin predictions (mean KLD 0.0045305). Single-row scoring gave mean KLD 0.0045085, 113/114 matching top tokens and 84/84 matches with reference margin above 0.5 nats. Batched scoring gave mean KLD 0.0047379, 113/114 matching top tokens and 84/84 matches with reference margin above 0.5 nats. Both of bartowski's files (revision 6d70da17, with bartowski's importance matrix) against Microsoft's BF16 checkpoint at 2fe19245 computed in float32 on the CPU (transformers 5.16.1, the native Phi3ForCausalLM (no remote code), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows of 272 positions at stride 15 over gold-corpus-2k from 8 and from 15, inside the original 4,096-token context so both sides use LongRoPE's short factors, token-id keyed, Runner CPU score files of 4,096 tokens at -c 4096 from the batched prefill route): Q8_0 pooled 0.0038 ± 0.0003 mean KLD (SE, 544 positions; windows 0.0042 and 0.0033) / 98.5% top-1 / 100% margin-qualified (389/389); Q4_K_M pooled 0.0423 ± 0.0025 (bootstrap 95% 0.0375 to 0.0474; windows 0.0424 and 0.0421) / 91.4% / 98.97% (385/389). LongRoPE's two factor sets: the publisher's reference uses the short factors until the sequence itself passes 4,096 tokens and the long ones for a longer sequence. Measured with the long factors applied from the first token, which is what CUDA did before R4.40.2 with a context above 4,096 and what llama.cpp does: on the same 272 positions of a 4,096-token text the Q8_0 reads 0.0042 mean KLD at -c 4096 (short factors) and 0.2052 at -c 8192 (long factors); llama.cpp 73a43d1 reads 0.0073 and 0.2071. On the CPU and the Apple GPU the set follows the sequence (R4.40.1): on the Q4_K_M at -c 4608 a 1,186-token text scores bit for bit as at -c 4096 (the engine before the change differed at 1,182 of 1,185 positions, 0.61 mean absolute log-probability), and a 4,343-token text scores bit for bit as the long factors alone score it; Apple GPU, Runner against itself, record docs/compat-reports/phi-3.5-mini-instruct-longrope-2026-11-13/per-sequence-2026-11-14.md. Runner's default context, 4,096, uses the short factors. Tokenizer: 0 of 721 corpus strings differ from Microsoft's tokenizer.json at 2fe19245; template family phi3, conformance 16/16 in text and tokens against the publisher's chat template. Record: docs/compat-reports/phi-3.5-mini-instruct-2026-11-13/README.md.",
         "context": 4096,
-        "limitations": "Applying the model's long-context position factors from the first token, as llama.cpp does and as CUDA did before R4.40.2, reads about fifty times further from the publisher's with a context over 4,096 (0.205 against 0.004 mean KLD on the same text, measured on the CPU while it did the same); the publisher's code applies them only once a sequence passes 4,096 tokens. On the CPU, the Apple GPU and CUDA the factors follow the sequence, as in the publisher's code; a reply that grows past 4,096 tokens pauses once while the conversation is computed again with the long factors. CPU and CUDA for this file (4.06 GB: on a CUDA MIG slice, 1g.24gb, sm_120, all 32 layers on the device). LongRoPE's two factor sets: the publisher's reference uses the short factors until the sequence itself passes 4,096 tokens and the long ones for a longer sequence. Measured with the long factors applied from the first token, which is what CUDA did with a context above 4,096 before R4.40.2 and what llama.cpp does: on the same 272 positions of a 4,096-token text the Q8_0 reads 0.0042 mean KLD at -c 4096 (short factors) and 0.2052 at -c 8192 (long factors); llama.cpp 73a43d1 reads 0.0073 and 0.2071. On the CPU and the Apple GPU the set follows the sequence (R4.40.1): on the Q4_K_M at -c 4608 a 1,186-token text scores bit for bit as at -c 4096 (the engine before the change differed at 1,182 of 1,185 positions, 0.61 mean absolute log-probability), and a 4,343-token text scores bit for bit as the long factors alone score it; Apple GPU, Runner against itself, record docs/compat-reports/phi-3.5-mini-instruct-longrope-2026-11-13/per-sequence-2026-11-14.md. Runner's default context, 4,096, uses the short factors. On load the file resolves to architecture phi3, template phi3, sampling preset phi3, and the generic tool protocol (Runner has no native tool format for this model). Licence: mit.",
+        "limitations": "Applying the model's long-context position factors from the first token, as llama.cpp does and as CUDA did before R4.40.2, reads about fifty times further from the publisher's with a context over 4,096 (0.205 against 0.004 mean KLD on the same text, measured on the CPU while it did the same); the publisher's code applies them only once a sequence passes 4,096 tokens. On the CPU, the Apple GPU and CUDA the factors follow the sequence, as in the publisher's code; a reply that grows past 4,096 tokens pauses once while the conversation is computed again with the long factors. CPU, CUDA and Metal for this file (4.06 GB: on a CUDA MIG slice, 1g.24gb, sm_120, all 32 layers on the device). LongRoPE's two factor sets: the publisher's reference uses the short factors until the sequence itself passes 4,096 tokens and the long ones for a longer sequence. Measured with the long factors applied from the first token, which is what CUDA did with a context above 4,096 before R4.40.2 and what llama.cpp does: on the same 272 positions of a 4,096-token text the Q8_0 reads 0.0042 mean KLD at -c 4096 (short factors) and 0.2052 at -c 8192 (long factors); llama.cpp 73a43d1 reads 0.0073 and 0.2071. On the CPU and the Apple GPU the set follows the sequence (R4.40.1): on the Q4_K_M at -c 4608 a 1,186-token text scores bit for bit as at -c 4096 (the engine before the change differed at 1,182 of 1,185 positions, 0.61 mean absolute log-probability), and a 4,343-token text scores bit for bit as the long factors alone score it; Apple GPU, Runner against itself, record docs/compat-reports/phi-3.5-mini-instruct-longrope-2026-11-13/per-sequence-2026-11-14.md. Runner's default context, 4,096, uses the short factors. On load the file resolves to architecture phi3, template phi3, sampling preset phi3, and the generic tool protocol (Runner has no native tool format for this model). Licence: mit. Metal ran all 32 blocks. Mean absolute logit error was 2.06e-05 of the logit range (limit 0.001). With LongRoPE, single-row Metal matched the CPU top token on 114/114 sampled long positions and 6,197/6,199 overall (all within 0.5 nats). With LongRoPE, batched Metal matched the CPU top token on 114/114 sampled long positions and 6,196/6,199 overall (all within 0.5 nats). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 4.23e-05). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 139/143 positions exactly and 143/143 within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 225 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "docs/compat-reports/1.18.0-2026-11-13-linux-x86_64-phi-3.5-mini-instruct.json",
           "docs/compat-reports/phi-3.5-mini-instruct-2026-11-13/README.md",
-          "tests/compatibility/coverage.json"
+          "tests/compatibility/coverage.json",
+          "docs/compat-reports/metal-training/phi-3.5-mini-instruct/gold-long-cpu.json",
+          "docs/compat-reports/metal-training/phi-3.5-mini-instruct-q8_0/gold-metal.json",
+          "docs/compat-reports/metal-training/phi-3.5-mini-instruct-q8_0/gold-metal-15.json",
+          "docs/compat-reports/metal-training/phi-3.5-mini-instruct-q8_0/gold-metal-long.json"
         ],
-        "missing": "A Metal cell, the Windows CUDA host's cells, task quality, and a reference read above 4,096 tokens."
+        "missing": "The Windows CUDA host's cells and task quality."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -5122,27 +5126,31 @@
       "backends": {
         "metal": {
           "kind": "gate",
-          "runner_version": "1.22.0",
-          "date": "2026-11-26",
+          "runner_version": "1.26.0",
+          "date": "2026-12-20",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
+          "commit": "cf7957994f59189757e6a29e28dec379258b0b8e",
           "caps": {
-            "version": "1.22.0",
+            "version": "1.26.0",
             "os": "macos",
             "arch": "arm64",
-            "cpu_cores": 8,
-            "gpu_backend": "metal",
-            "gpu_name": "Apple M1"
+            "gpu_backend": "metal"
           },
           "output_sha256": "2365a83ecbfb5eb42bc700943e8b83b5d4924f76c1e58bbd9b8ef9c6f2dbc9c1",
           "ran": "runner -m Phi-3.5-mini-instruct-Q8_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/phi-3.5-mini-instruct-q8_0.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "fa9181654d43ef0ee2123ae0e782f7220eb302769a5e6773877964eb5de98cef",
-            "compiler": "Apple LLVM 21.0.0 (clang-2100.1.1.101)",
-            "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
-            "dirty": false
+            "binary_sha256": "2ab55ca8b3aa4353ce5adf813b3158ce3d4d28730e6c11dc7187af9c5016e66b",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "cf7957994f59189757e6a29e28dec379258b0b8e",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
           }
         },
         "cpu": {
@@ -5213,8 +5221,13 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.22.0",
-        "date": "2026-11-26"
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
+      },
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-20",
+        "runner_version": "1.26.0"
       }
     },
     {
