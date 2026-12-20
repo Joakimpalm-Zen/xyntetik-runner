@@ -4682,13 +4682,15 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "bartowski's Q8_0 (revision 1f034647) against HuggingFaceTB's BF16 checkpoint at 31b70e2e computed in float32 on the CPU (transformers 4.57.1 (5.16.1 reads this tokenizer without its Digits pre-tokenizer, 8,911 corpus tokens against the file's 8,909; 4.57.1 reads it as written), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows at stride 15 over gold-corpus-2k from 8 and from 15, token-id keyed, Runner CPU score files from the batched prefill route): pooled 0.0041 ± 0.0003 mean KLD (SE, 595 positions; windows 0.0038 and 0.0045) / 97.6% top-1 / 100% margin-qualified (427/427). The publisher's own GGUF (HuggingFaceTB/SmolLM2-1.7B-Instruct-GGUF at 2d4a76a3, a q4_k_m with no importance matrix) was measured and not admitted: 0.1021 ± 0.0047, 94.38% margin-qualified (403/427); llama.cpp 73a43d1 reads the same file at 0.1248 against Runner's 0.1032 on the same 300 positions, so the error is the file's. Tokenizer pre smollm (digits one by one): 0 of 721 corpus strings and 0 of 48,821 vocabulary entries differ from HuggingFaceTB's tokenizer.json; template family chatml (smollm2), conformance 16/16 in text and tokens against the publisher's chat template, which the 135M and 1.7B checkpoints carry byte for byte. Record: docs/compat-reports/smollm2-2026-11-13/README.md.",
+        "anchor": "Metal against the publisher's BF16 checkpoint computed in float32 on CPU (Transformers 4.57.1, SDPA, upcast per block). Two 300-position windows of gold-corpus-2k at stride 15, starting at 8 and 15, used token IDs and the top 20 predictions. Single-row Metal scored 0.004281 mean KLD and 432/432 high-margin matches. Batched Metal scored 0.004078 mean KLD and 432/432 high-margin matches. Both met the 0.05 and 97% targets with a 0.5-nat margin. bartowski's Q8_0 (revision 1f034647) against HuggingFaceTB's BF16 checkpoint at 31b70e2e computed in float32 on the CPU (transformers 4.57.1 (5.16.1 reads this tokenizer without its Digits pre-tokenizer, 8,911 corpus tokens against the file's 8,909; 4.57.1 reads it as written), float32 arithmetic cast at use per decoder block, gold-logits.py, two windows at stride 15 over gold-corpus-2k from 8 and from 15, token-id keyed, Runner CPU score files from the batched prefill route): pooled 0.0041 ± 0.0003 mean KLD (SE, 595 positions; windows 0.0038 and 0.0045) / 97.6% top-1 / 100% margin-qualified (427/427). The publisher's own GGUF (HuggingFaceTB/SmolLM2-1.7B-Instruct-GGUF at 2d4a76a3, a q4_k_m with no importance matrix) was measured and not admitted: 0.1021 ± 0.0047, 94.38% margin-qualified (403/427); llama.cpp 73a43d1 reads the same file at 0.1248 against Runner's 0.1032 on the same 300 positions, so the error is the file's. Tokenizer pre smollm (digits one by one): 0 of 721 corpus strings and 0 of 48,821 vocabulary entries differ from HuggingFaceTB's tokenizer.json; template family chatml (smollm2), conformance 16/16 in text and tokens against the publisher's chat template, which the 135M and 1.7B checkpoints carry byte for byte. Record: docs/compat-reports/smollm2-2026-11-13/README.md.",
         "context": 4096,
-        "limitations": "CPU, CUDA and Metal for this file (1.82 GB: on a CUDA MIG slice, 1g.24gb, sm_120, all 24 layers on the device; on Metal, an Apple M1, where the pinned reply is byte for byte the CPU's and CUDA's). The publisher's own GGUF of this model, a q4_k_m, was measured and not admitted (0.102 mean KLD, also 0.125 on llama.cpp). On load the file resolves to architecture llama, tokenizer pre smollm, template chatml, tool family qwen_json and sampling preset smollm2 (temperature 0.2, top_p 0.9, repeat_penalty 1.1, chosen by general.name). Tool calls use Runner's generic JSON protocol; the publisher's template declares no tool format. Licence: apache-2.0.",
+        "limitations": "CPU, CUDA and Metal for this file (1.82 GB: on a CUDA MIG slice, 1g.24gb, sm_120, all 24 layers on the device; on Metal, an Apple M1, where the pinned reply is byte for byte the CPU's and CUDA's). The publisher's own GGUF of this model, a q4_k_m, was measured and not admitted (0.102 mean KLD, also 0.125 on llama.cpp). On load the file resolves to architecture llama, tokenizer pre smollm, template chatml, tool family qwen_json and sampling preset smollm2 (temperature 0.2, top_p 0.9, repeat_penalty 1.1, chosen by general.name). Tool calls use Runner's generic JSON protocol; the publisher's template declares no tool format. Licence: apache-2.0. Metal ran 24/24 layers and matched CPU top tokens at 143/143 single-row and 143/143 batched positions. All were within 0.5 nats. The identity test measured 2.43e-05 mean absolute logit difference relative to range (limit 0.001). On the same IDs, CPU llama.cpp `b344b48` matched 137/143 single-row top tokens, 142/143 within 0.5 nats on both sides. As a control, llama.cpp expanded the same quantized weights to float32 and matched 143/143. Four rank-8 LoRA updates with `--train-gpu` used Metal for all 169 tracked weights. CPU and Metal losses and adapter bytes matched, including a restart on Metal from the CPU checkpoint at step two. The adapter reloaded on Metal and changed the scores.",
         "evidence": [
           "docs/compat-reports/1.17.0-2026-11-13-linux-x86_64-smollm2.json",
           "docs/compat-reports/smollm2-2026-11-13/README.md",
-          "tests/compatibility/coverage.json"
+          "tests/compatibility/coverage.json",
+          "docs/compat-reports/metal-training/smollm2-1.7b-instruct-q8_0/gold-metal-8.json",
+          "docs/compat-reports/metal-training/smollm2-1.7b-instruct-q8_0/gold-metal-15.json"
         ],
         "missing": "The Windows CUDA host's cells, and task quality."
       },
@@ -4699,27 +4701,31 @@
       "backends": {
         "metal": {
           "kind": "gate",
-          "runner_version": "1.22.0",
-          "date": "2026-11-26",
+          "runner_version": "1.26.0",
+          "date": "2026-12-20",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
+          "commit": "bf68c196877b5deeee50b88de9fde2e131e6b11f",
           "caps": {
-            "version": "1.22.0",
+            "version": "1.26.0",
             "os": "macos",
             "arch": "arm64",
-            "cpu_cores": 8,
-            "gpu_backend": "metal",
-            "gpu_name": "Apple M1"
+            "gpu_backend": "metal"
           },
           "output_sha256": "3891fd01d65ae478e0f31a68e89e47ac6732af7d4a13d37d8cfde2f3e0a1ed68",
-          "ran": "runner -m SmolLM2-1.7B-Instruct-Q8_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "ran": "env RUNNER_GPU_FALLBACK=fail runner -m SmolLM2-1.7B-Instruct-Q8_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/smollm2-1.7b-instruct-q8_0.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "fa9181654d43ef0ee2123ae0e782f7220eb302769a5e6773877964eb5de98cef",
-            "compiler": "Apple LLVM 21.0.0 (clang-2100.1.1.101)",
-            "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
-            "dirty": false
+            "binary_sha256": "7eb6e023ec556d28c1ee3fae7de70cee1fe6b8fe5555509051f5bb2bf5c9521e",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "bf68c196877b5deeee50b88de9fde2e131e6b11f",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
           }
         },
         "cpu": {
@@ -4790,8 +4796,13 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.22.0",
-        "date": "2026-11-26"
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
+      },
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-20",
+        "runner_version": "1.26.0"
       }
     },
     {
