@@ -67,7 +67,11 @@
 #endif
 
 
-enum { STEPS = 24, MAX_TOK = 1024, N_TOK = 96, N_BATCH = 32 };
+enum { LOGIT_WINDOW = 24, MAX_TOK = 1024, N_TOK = 96, N_BATCH = 32 };
+
+// An optional fifth argument extends decode without moving the prefill
+// boundary when the prompt grows by the same amount.
+static int g_steps = LOGIT_WINDOW;
 
 // Prompt length, settable (fourth argument) for a route that only a wide
 // prefill reaches: the context is the prompt plus eight, and the device's
@@ -232,10 +236,10 @@ static float *run(const char *path, int gpu_mode, int *n_vocab_out,
         (p.kv_f32 && !m.kv_f32))
         g_kv_dropped = true;
 
-    float *out = malloc(sizeof(float) * (size_t)STEPS * (size_t)m.n_vocab);
+    float *out = malloc(sizeof(float) * (size_t)g_steps * (size_t)m.n_vocab);
     if (!out) { model_free(&m); return NULL; }
 
-    int prefill = n_tok - STEPS;
+    int prefill = n_tok - g_steps;
     float *lg = NULL;
     for (int off = 0; off < prefill; off += g_n_batch) {
         int n = prefill - off < g_n_batch ? prefill - off : g_n_batch;
@@ -244,7 +248,7 @@ static float *run(const char *path, int gpu_mode, int *n_vocab_out,
     if (!lg) { model_free(&m); free(out); return NULL; }
     memcpy(out, lg, sizeof(float) * (size_t)m.n_vocab);
 
-    for (int s = 1; s < STEPS; s++) {
+    for (int s = 1; s < g_steps; s++) {
         lg = model_forward(&m, toks[prefill + s - 1], prefill + s - 1);
         if (!lg) { model_free(&m); free(out); return NULL; }
         memcpy(out + (size_t)s * m.n_vocab, lg,
@@ -273,8 +277,8 @@ static float *run(const char *path, int gpu_mode, int *n_vocab_out,
 // report_only: over the limit prints the numbers and returns 2 instead of
 // failing (a MoE file's free-routing arm); a non-finite or all-zero run still
 // fails, since neither is a routing outcome.
-static int compare_logits(const float *cpu, const float *gpu, int nv, int steps,
-                          double limit, bool last, bool report_only) {
+static int compare_logit_window(const float *cpu, const float *gpu, int nv, int steps,
+                                double limit, bool last, bool report_only) {
     size_t n = (size_t)steps * (size_t)nv;
 
     // Non-finite logits on EITHER side fail before any reduction. Until
@@ -360,6 +364,21 @@ static int compare_logits(const float *cpu, const float *gpu, int nv, int steps,
     return 0;
 }
 
+static int compare_logits(const float *cpu, const float *gpu, int nv, int steps,
+                          double limit, bool last, bool report_only) {
+    // Keep the original 24-position test intact. A longer run must pass
+    // every following window independently, including a partial last one.
+    int result = 0;
+    for (int i = 0; i < steps; i += LOGIT_WINDOW) {
+        int count = steps - i < LOGIT_WINDOW ? steps - i : LOGIT_WINDOW;
+        size_t off = (size_t)i * nv;
+        int rc = compare_logit_window(cpu + off, gpu + off, nv, count, limit, last && i + count == steps, report_only);
+        if (rc == 1) return 1;
+        if (rc == 2) result = 2;
+    }
+    return result;
+}
+
 // `--self-test`: the verdict function under the flags this binary was built
 // with, on inputs a model run cannot be asked to produce on demand. Each
 // case is one deliberate defect class or one legitimate agreement; the
@@ -412,9 +431,17 @@ static int self_test(void) {
             fail = 1;
         }
     }
+    // A bad tail position would pass averaged over all 25 positions.
+    float x[2 * (LOGIT_WINDOW + 1)], y[2 * (LOGIT_WINDOW + 1)];
+    for (int i = 0; i < 2 * (LOGIT_WINDOW + 1); i++) x[i] = y[i] = (float)(i % 2);
+    y[2 * LOGIT_WINDOW] = 0.01f;
+    if (compare_logits(x, y, 2, LOGIT_WINDOW + 1, GPU_DEV_FRAC, false, true) != 2) {
+        printf("SELF-TEST FAIL: a bad partial window was lost\n");
+        fail = 1;
+    }
     printf(fail ? "gpu-identity self-test: FAILED\n"
                 : "gpu-identity self-test: ok (%zu cases)\n",
-           sizeof cases / sizeof *cases);
+           1 + sizeof cases / sizeof *cases);
     return fail;
 }
 
@@ -610,7 +637,17 @@ int main(int argc, char **argv) {
     if (argc > 3) g_n_batch = atoi(argv[3]) > 0 ? atoi(argv[3]) : N_BATCH;
     if (argc > 4) {
         int n = atoi(argv[4]);
-        g_n_tok = n < STEPS + 8 ? STEPS + 8 : n > MAX_TOK ? MAX_TOK : n;
+        g_n_tok = n < g_steps + 8 ? g_steps + 8 : n > MAX_TOK ? MAX_TOK : n;
+    }
+
+    if (argc > 5) {
+        char *end;
+        long n = strtol(argv[5], &end, 10);
+        if (*end || n < LOGIT_WINDOW || n > g_n_tok - 8) {
+            fprintf(stderr, "teacher-forced positions must be in [%d, %d]\n", LOGIT_WINDOW, g_n_tok - 8);
+            return 1;
+        }
+        g_steps = (int)n;
     }
 
     f16_init();
@@ -641,7 +678,7 @@ int main(int argc, char **argv) {
     n_tok = g_n_tok;
 
     printf("gpu-identity: %s | %d tokens, %d teacher-forced positions, "
-           "prefill batch %d\n", path, n_tok, STEPS, g_n_batch);
+           "prefill batch %d\n", path, n_tok, g_steps, g_n_batch);
 
     int nv_cpu = 0, nv_gpu = 0;
     bool cpu_used_gpu = false, gpu_used_gpu = false;
@@ -750,7 +787,7 @@ int main(int argc, char **argv) {
         // also has to meet the stricter fixture limit below.
         printf("  before the replay: direct f16 logits\n");
         float *replay = NULL;
-        int rc = nv_cpu != nv_gpu || compare_logits(cpu, gpu, nv_cpu, STEPS, GPU_DEV_FRAC, false, false) ||
+        int rc = nv_cpu != nv_gpu || compare_logits(cpu, gpu, nv_cpu, g_steps, GPU_DEV_FRAC, false, false) ||
                  kv_f16_stage(path, toks, n_tok, nv_cpu, &cap_cpu, &cap_dev, &replay);
         kvs_capture_free(&cap_cpu);
         kvs_capture_free(&cap_dev);
@@ -760,8 +797,8 @@ int main(int argc, char **argv) {
     } else if (straddles) {
         // the direct figure, before the replay (printed, not gated)
         double sum = 0, rsum = 0;
-        for (size_t i = 0; i < (size_t)STEPS * (size_t)nv_cpu; i++) sum += fabs((double)cpu[i] - (double)gpu[i]);
-        for (int s2 = 0; s2 < STEPS; s2++) {
+        for (size_t i = 0; i < (size_t)g_steps * (size_t)nv_cpu; i++) sum += fabs((double)cpu[i] - (double)gpu[i]);
+        for (int s2 = 0; s2 < g_steps; s2++) {
             double lo = 1e300, hi = -1e300;
             for (int v = 0; v < nv_cpu; v++) {
                 double x = (double)cpu[(size_t)s2 * nv_cpu + v];
@@ -771,7 +808,7 @@ int main(int argc, char **argv) {
             }
             if (hi > lo) rsum += hi - lo;
         }
-        double before = rsum > 0 ? (sum / ((double)STEPS * nv_cpu)) / (rsum / STEPS) : 0;
+        double before = rsum > 0 ? (sum / ((double)g_steps * nv_cpu)) / (rsum / g_steps) : 0;
         float *replay = NULL;
         int rc = kv_straddle_stage(path, toks, n_tok, nv_cpu, &cap_cpu, &cap_dev, &replay);
         kvs_capture_free(&cap_cpu);
@@ -789,7 +826,7 @@ int main(int argc, char **argv) {
         bool again_used = false;
         float *again = launched ? run(path, GPU_AUTO, &nv_again, &again_used, toks, n_tok) : NULL;
         bool same = again && again_used && nv_again == nv_gpu &&
-                    memcmp(again, gpu, sizeof(float) * (size_t)STEPS * (size_t)nv_gpu) == 0;
+                    memcmp(again, gpu, sizeof(float) * (size_t)g_steps * (size_t)nv_gpu) == 0;
         free(again);
         if (!launched || !same) {
             printf("FAIL: %s\ngpu-identity: FAILED\n", !launched
@@ -853,7 +890,7 @@ int main(int argc, char **argv) {
         if (pairs[pi].tc) gpu_tc_force(0);
         if (pairs[pi].quiet) setenv_compat(pairs[pi].quiet, quiet_was);   // "" reads as unset
         bool same = off && on && off_used && on_used && nv_off == nv_on &&
-                    memcmp(off, on, sizeof(float) * (size_t)STEPS * (size_t)nv_on) == 0;
+                    memcmp(off, on, sizeof(float) * (size_t)g_steps * (size_t)nv_on) == 0;
         free(off); free(on);
         printf("  %s: %lu launches (forced-off arm %lu), %s\n", pairs[pi].what,
                d2 - d1, d1 - d0, same ? "byte-identical to the route it replaces" : "DIFFERENT");
@@ -883,14 +920,14 @@ int main(int argc, char **argv) {
     // direct limit and fail on a miss, even when an expert choice changes.
     if (!g_expert_used || g_ink2) {
         if (g_ink2) printf("  inkling2_loop: direct comparison with free routing\n");
-        int rc = compare_logits(cpu, gpu, nv_cpu, STEPS, gpu_dev_limit(GPU_DEV_FRAC), true, false);
+        int rc = compare_logits(cpu, gpu, nv_cpu, g_steps, gpu_dev_limit(GPU_DEV_FRAC), true, false);
         free(cpu); free(gpu);
         return rc;
     }
 
     // A MoE file: free routing at the routed bound, then the pinned arm.
     printf("  free routing (the device's own expert choices):\n");
-    int rc_free = compare_logits(cpu, gpu, nv_cpu, STEPS,
+    int rc_free = compare_logits(cpu, gpu, nv_cpu, g_steps,
                                  gpu_dev_limit(GPU_DEV_FRAC_ROUTED), false, true);
     free(gpu);
     if (rc_free == 1) { free(cpu); return 1; }
@@ -937,7 +974,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     printf("  pinned routing (the CPU run's expert choices):\n");
-    int rc = compare_logits(cpu, pin, nv_cpu, STEPS, gpu_dev_limit(GPU_DEV_FRAC), true, false);
+    int rc = compare_logits(cpu, pin, nv_cpu, g_steps, gpu_dev_limit(GPU_DEV_FRAC), true, false);
     free(cpu); free(pin);
     return rc;
 }

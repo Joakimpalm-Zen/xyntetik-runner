@@ -4528,6 +4528,10 @@ endif
 # every value, Poisson and 1-in-256 count caps, nothing nonfinite or non-adjacent adopted, every stored row
 # judged) and holds the 1e-5 limit against that replay, the direct arm at 1e-3. GPU_ID_LORA serves the
 # E-series adapter on both arms. Negative controls: each GPU_ID_F16_REPLAY_PERTURB kind must fail.
+# The MoE fixture stores only half as many KV elements per position as the E-series. On the 96-token
+# trace the Q4_0 count varied from 31 to 37 adjacent roundings across GPUs (35 allowed). Use its full
+# 256 context including the harness's eight spare slots. Keep the 72-token prefill and first 24 logit
+# checks, then test each additional window independently. The same F1-F5 limits apply to all 23,712 values.
 test-metal-gemma4-identity: runner $(TEST_GPU_ID)
 ifeq ($(BUILD_OS),Darwin)
 	@set -e; \
@@ -4541,8 +4545,11 @@ ifeq ($(BUILD_OS),Darwin)
 		$(PYTHON) scripts/make-test-lora.py test-g4id-eser.gguf test-g4id-ad > /dev/null; \
 		for arm in moeh moeh-q40 eser eser-q40 eser+lora eser-q40+lora; do \
 		  f=test-g4id-$${arm%+lora}.gguf; lora=; case $$arm in *+lora) lora=test-g4id-ad.full.gguf;; esac; \
-		  GPU_ID_LORA=$$lora GPU_ID_F16_REPLAY=1 GPU_ID_LIMIT=1e-5 ./$(TEST_GPU_ID) $$f > test-metal-g4id.out 2>&1 || \
+		  case $$arm in moeh*) set -- 0 32 248 176;; *) set --;; esac; \
+		  GPU_ID_LORA=$$lora GPU_ID_F16_REPLAY=1 GPU_ID_LIMIT=1e-5 ./$(TEST_GPU_ID) $$f "$$@" > test-metal-g4id.out 2>&1 || \
 		    { cat test-metal-g4id.out; echo "test-metal-gemma4-identity: $$arm failed"; exit 1; }; \
+		  if [ "$$#" -gt 0 ] && ! grep -q '248 tokens, 176 teacher-forced positions, prefill batch 32' test-metal-g4id.out; then \
+		    cat test-metal-g4id.out; echo "test-metal-gemma4-identity: $$arm missed the extended trace"; exit 1; fi; \
 		  if grep -q 'skipped' test-metal-g4id.out || ! grep -q '^  f16 replay ' test-metal-g4id.out; then \
 		    cat test-metal-g4id.out; echo "test-metal-gemma4-identity: $$arm did not run the device and the f16 replay"; exit 1; fi; \
 		  if [ -n "$$lora" ] && ! grep -q 'adapter on device' test-metal-g4id.out; then \
