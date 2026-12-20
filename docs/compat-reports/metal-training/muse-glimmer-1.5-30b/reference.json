@@ -1,0 +1,35 @@
+{
+ "reference": "transformers muse_glimmer (built in, no remote code), float32 on the CPU, eager attention, one decoder layer resident at a time, MuseGlimmerForConditionalGeneration's head order",
+ "transformers": "5.16.1",
+ "torch": "2.16.0",
+ "config_sha256": "31b40c168a3f00c9ad4c4c480733b3329a11223fdd50b95d286350b3098cb30e",
+ "index_sha256": "4f2dfe74a36e18dc6ce8f2a45e9c44eb4bd513d689a37c0c17c0385add651780",
+ "shard_sha256": {
+  "model-00001-of-00012.safetensors": "92cbecd24438599fc8600ded73eb185ed89abc1dc4fb92d8613cbc9ae98bdcb9",
+  "model-00002-of-00012.safetensors": "ad167f48c44a5a82a9e4202f9ec31aa5f6f8a98c8a786f660bfc99e717a2b044",
+  "model-00003-of-00012.safetensors": "5adc0fc5668e126c84e222d1b317d7a1a4000bc1c25a2b5d70a96d51574a5cdf",
+  "model-00004-of-00012.safetensors": "eacf17a529b17c5ebfd9b5c7b9811970406bb9b7aace5cc0527de08dbca06223",
+  "model-00005-of-00012.safetensors": "d8b455f4ab64a11e553226bdfd093a595c17c7c882a02e2de98601aa6d152e39",
+  "model-00006-of-00012.safetensors": "c3e1a6c1c05831d0a19ecf19bac071d87937295b3c6cd0cdb46a283ca809d5e8",
+  "model-00007-of-00012.safetensors": "cb1b66d828c1e299b1726532997c6b18efcb9aeeb449c58ad6e1560559a48ee8",
+  "model-00008-of-00012.safetensors": "6439f7f1a08e990aeecea3b52ae5e90d6ee3e3d55a97d46f0a10272dfa904fdf",
+  "model-00009-of-00012.safetensors": "33a78917ab1bc81f583bf663fb4f2c70f05b0159f75134b27c43bf3dd75bbdd7",
+  "model-00010-of-00012.safetensors": "e894e20ca66d8c5af47f05e52884ce558fae2b165b73d3b7734a72794e78af34",
+  "model-00011-of-00012.safetensors": "97d7399778057b6d313c45b1603c43e6ca27cdc3259c0496c136d56f56557105",
+  "model-00012-of-00012.safetensors": "afabe749552c201b438c6a9a8d2fddfb5a7cddee03195f4907df1b6ed2eeb43a"
+ },
+ "shards_checked_against": "expected.json",
+ "tokens": 3610,
+ "vocab": 202048,
+ "layers": 52,
+ "source": "corpus by gold-logits' span rule",
+ "span_rule": {
+  "min_prefix": 8,
+  "max_positions": 300,
+  "stride": 12,
+  "force_bos": true
+ },
+ "rows_sha256": "22fa77e12b8669b5f33271e8b1c7ae9dd5a0b848f69f5b46f52f4333e53c10de",
+ "ids_sha256": "d35d394434d91ac72b66d81524b3fc0c2603ffea3bbf910573a4fd821bf05ae7",
+ "elapsed_s": 378.3
+}

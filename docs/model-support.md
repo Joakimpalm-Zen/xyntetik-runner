@@ -521,6 +521,17 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
+<summary><b>Muse-Glimmer-1.5-30B</b>, 1 model: CPU - · CUDA - · Metal ✅ · Train ✅</summary>
+<table>
+<thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
+<tbody>
+<tr><td colspan="5"><b>Muse-Glimmer-1.5-30B</b>, text path only</td></tr>
+<tr><td><a href="#muse-glimmer-1.5-30b-int4-q4_k"><code>Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf</code></a></td><td></td><td></td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/muse-glimmer-1.5-30b-int4-q4_k.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
+</tbody>
+</table>
+</details>
+
+<details>
 <summary><b>Muse-Glimmer-30B</b>, 2 models: CPU 🟨 1 of 4 · CUDA 🟨 3 of 4 · Metal ✅ · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
@@ -2125,6 +2136,32 @@ bartowski's Q8_0 of Mistral AI's Mistral-7B-Instruct-v0.3, the fidelity file of 
 - **LoRA training:** supported (runner 1.26.0, 2026-12-19).
 - **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-19).
 
+### Muse-Glimmer-1.5-30B
+
+#### Text path only: Muse-Glimmer-1.5-30B
+
+<a id="muse-glimmer-1.5-30b-int4-q4_k"></a>
+##### `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`
+
+Text path only. The quantization missed the publisher fidelity bar on both CPU and Metal. Text generation, native atem calls and LoRA on Metal.
+
+- **File:** `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (sha256 `ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91`, 15,686,273,440 bytes, from [meta-models/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) at revision `916bf4e6737f`).
+- **Upstream checkpoint:** meta-models/Muse-Glimmer-1.5-30B at revision `4bc2b4050e6e`.
+- **Quantization:** INT4-Q4_K (Meta).
+- **Licence:** `apache-2.0`, as the meta-models/Muse-Glimmer-1.5-30B model card states it.
+- **Features claimed:** text. A feature not listed is not claimed.
+- **Numerical anchor (a publisher float32 comparison exists):** The quantization missed the publisher fidelity bar on both CPU and Metal. Meta's weights at 4bc2b4050e6e were scored in float32 on CPU using Transformers 5.16.1 with eager attention. The comparison used the top 20 token IDs at 300 positions in gold-corpus-2k, starting at 8 with stride 12. Single-row Metal gave mean KLD 0.055403, 271/300 matching top tokens and 230/232 matching where the reference margin exceeded 0.5 nats. Batched Metal gave mean KLD 0.055436, 271/300 matching top tokens and 230/232 matching where the reference margin exceeded 0.5 nats. Over the final 100 positions, beyond the 2,048-token sliding window, mean KLD was 0.045068 and 0.045069, respectively. CPU (0.055406) and Metal with `RUNNER_METAL_MM=0` (0.055405) also exceeded the 0.05 mean KLD limit on the same 300 positions.
+- **Context tested:** not recorded.
+- **Known limitations:** Text only. The tokenizer matched Meta on 721 corpus strings and 198,172 decodable vocabulary entries. The vocabulary comparison omits 1,828 partial UTF-8 entries. The pinned 1.5 template agreed on bytes and tokens in 57 supported cases after accounting for the BOS and date conventions. The Metal tool-protocol check used the served preset and a 400-token limit. Cases A, B and C passed in buffered and streaming modes. Metal ran all 52 blocks. Mean absolute logit error was 5.33e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 2.74e-06). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 139/143 positions exactly and 143/143 within 0.5 nats on both sides. Single-row and batched Metal agreed on 3606/3,609 top tokens, including 1561/1,561 after the sliding window. Mean and maximum absolute differences in target log probability were 0.002516 and 2.4716 nats. The INT4 peak was at target 1,950 counting BOS as index zero. There the CPU and single-row Metal agreed within 0.01 nat. With `RUNNER_METAL_MM=0`, all 3,609 Metal top tokens agreed and the maximum difference fell to 0.008292 nat. At the peak, the default batched target log probability was closer to Meta’s float32 value. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 417 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.
+- **Still missing:** CUDA validation, vision, numerical checks at the full declared context and downstream task quality.
+- **Evidence:** [docs/compat-reports/metal-training/muse-glimmer-1.5-30b-int4-q4_k/gold-metal.json](compat-reports/metal-training/muse-glimmer-1.5-30b-int4-q4_k/gold-metal.json), [docs/compat-reports/metal-training/muse-glimmer-1.5-30b/reference.json](compat-reports/metal-training/muse-glimmer-1.5-30b/reference.json), [docs/compat-reports/metal-training/muse-glimmer-1.5-30b-int4-q4_k.json](compat-reports/metal-training/muse-glimmer-1.5-30b-int4-q4_k.json).
+- **Validation run:** on macos-arm64-metal, metal backend; last run 1.26.0 on 2026-12-20.
+- **CPU:** ☐ not run
+- **CUDA:** ☐ not run
+- **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `bcc9294a3325`, output sha256 `88566affb5c7c5f2`, [pin](../tests/compatibility/tier-smoke/muse-glimmer-1.5-30b-int4-q4_k.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-20).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-20).
+
 ### Muse-Glimmer-30B
 
 #### Text path only: Muse-Glimmer-30B
@@ -3549,5 +3586,6 @@ The record from when tiers applied (retired 2026-11-07), oldest first. Last vali
 | 2026-12-14 | [Qwen4-35B-A3B, `Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-v7U-00001-of-00002.gguf`](#qwen4-35b-a3b-iq2_s-iq3-mix-recovered) | Tier 2, maintained on report | Added the two-part v7U research build with separate capacity and fidelity results. | 1.25.1 |
 | 2026-12-14 | [Qwen4-35B-A3B, `Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf`](#qwen4-35b-a3b-iq3-640k-recovered) | Tier 2, maintained on report | Added the two-part v9A research build with separate capacity and fidelity results. | 1.25.1 |
 | 2026-12-18 | [NemoChonk Nano 95B A7B Preview (Mistral AI), `NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf`](#nemochonk-nano-95b-a7b-preview-q8_0-mxfp4) | Tier 2, maintained on report | Added with Runner 1.26.0, the first release that loads the file. | none recorded |
+| 2026-12-20 | [Muse-Glimmer-1.5-30B, `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`](#muse-glimmer-1.5-30b-int4-q4_k) | Tier 2, maintained on report | Requested text checkpoint. Maintained on report. | none recorded |
 
 <!-- model-tiers:rows:end -->
