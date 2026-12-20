@@ -4649,7 +4649,7 @@ test-metal: export GATE_FAILURES := $(GATE_FAILURES_DIR)/gate-failures-test-meta
 test-metal-qwen4: runner
 ifeq ($(GPU_BACKEND_DEF),-DRUNNER_GPU_METAL)
 test-metal-qwen4: $(TEST_QWEN4_TRAIN_GRAD)
-	env -u RUNNER_QWEN4_METAL RUNNER_ALLOW_UNVERIFIED_QWEN4=1 ./$(TEST_QWEN4_TRAIN_GRAD) $(QWEN4_TRAIN_TOY)-sparse.gguf metal-admission
+	env -u RUNNER_QWEN4_METAL RUNNER_ALLOW_UNVERIFIED_QWEN4=1 ./$(TEST_QWEN4_TRAIN_GRAD) $(QWEN4_TRAIN_TOY)-sparse.gguf metal-admission $(QWEN4_TRAIN_TOY)-adapter.full.gguf
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_ALLOW_UNVERIFIED_QWEN4=1 RUNNER_MOE_REPLAY=$(QWEN4_TRAIN_TOY)-routes.jsonl \
 	    ./$(TEST_QWEN4_TRAIN_GRAD) $(QWEN4_TRAIN_TOY)-split.gguf $(QWEN4_TRAIN_TOY)-adapter.full.gguf
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_ALLOW_UNVERIFIED_QWEN4=1 RUNNER_MOE_REPLAY=$(QWEN4_TRAIN_TOY)-routes.jsonl RUNNER_TRAIN_ROWS=5 \
@@ -6002,6 +6002,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_qwen3_metal.py \
     tests/test_qwen4_autograd.py \
     tests/test_qwen4_control_tags.py \
+    tests/test_qwen4_lora_metal.py \
     tests/test_qwen4_qsa.py \
     tests/test_qwen4_reference.py \
     tests/test_qwen4_reference_compare.py \

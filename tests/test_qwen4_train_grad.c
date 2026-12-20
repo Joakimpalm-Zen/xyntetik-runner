@@ -296,7 +296,7 @@ static bool mixer_gradient(model_t *m, const int32_t *tokens, const char *adapte
 }
 
 #ifdef RUNNER_GPU_METAL
-static bool metal_refuses_cpu_training(const char *path) {
+static bool metal_admission(const char *path, const char *adapter) {
     model_t m;
     model_params p = {.n_ctx = 40, .n_batch = 8, .n_threads = 2,
                       .kv_f32 = true, .gpu_mode = GPU_OFF};
@@ -309,7 +309,18 @@ static bool metal_refuses_cpu_training(const char *path) {
     bool metal = !strcmp(model_backend_name(&m), "metal");
     bool refused = !model_lora_train_supported(&m, why, sizeof why) &&
                    strstr(why, "requires a CPU-only model load");
+    // A switch to the bare model must release the borrowed adapter's
+    // device storage even if there is never another adapted forward.
+    lora_set *ls = model_lora_set_load(&m, adapter, 1.0f);
+    bool active = ls && model_lora_use(&m, ls) && model_forward(&m, 1, 0) &&
+                  gpu_ink2_lora_pairs_live() > 0;
+    bool released = model_lora_use(&m, NULL) && gpu_ink2_lora_pairs_live() == 0;
     model_free(&m);
+    model_lora_set_free(ls);
+    if (!active || !released) {
+        fprintf(stderr, "Qwen4 device pairs on adapter switch: active %d, released %d\n", active, released);
+        return false;
+    }
     if (!cpu || !metal || !refused)
         fprintf(stderr, "Qwen4 LoRA admission: CPU supported %d, Metal active %d, refusal %d (%s)\n",
                 cpu, metal, refused, why);
@@ -353,13 +364,13 @@ static bool dump_grads(model_t *m, const int32_t *tokens, const char *adapter, c
 
 int main(int argc, char **argv) {
     test_stdout_by_line();
-    bool dump = argc == 5 && !strcmp(argv[3], "dump");
-    if (!dump && (argc < 2 || argc > 4 || (argc == 4 && strcmp(argv[3], "sparse")))) return 2;
     f16_init();
 #ifdef RUNNER_GPU_METAL
-    if (argc == 3 && !strcmp(argv[2], "metal-admission"))
-        return metal_refuses_cpu_training(argv[1]) ? 0 : 1;
+    if (argc == 4 && !strcmp(argv[2], "metal-admission"))
+        return metal_admission(argv[1], argv[3]) ? 0 : 1;
 #endif
+    bool dump = argc == 5 && !strcmp(argv[3], "dump");
+    if (!dump && (argc < 2 || argc > 4 || (argc == 4 && strcmp(argv[3], "sparse")))) return 2;
     model_params p = {.n_ctx = argc >= 3 ? 40 : 64, .n_batch = 8, .n_threads = 2,
                       .kv_f32 = argc >= 3, .gpu_mode = GPU_OFF};
     model_t m;

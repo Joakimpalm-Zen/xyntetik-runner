@@ -848,6 +848,22 @@ server.
   buffers plus the largest block, including temporary buffers freed
   early. This count excludes weights, optimizer state, kernel scratch
   space and allocator overhead.
+- **Qwen4 text exports.** The CPU serves adapters on the DeltaNet and
+  full-attention projections that training adapts. On Metal's hybrid
+  route (`RUNNER_QWEN4_METAL`, the default for text exports on macOS 15
+  or later), each adapted projection's delta runs on the device beside
+  its base product. On the test model, scores matched host updates
+  byte for byte for both single tokens and batches. This route serves
+  fixed `--lora` and per-request `--adapter` updates. Each instance
+  drops its device copies when the adapter changes or is released.
+  Budget an extra `4 × rank × (input width + output width)` bytes
+  per projection per instance, plus staging space. The base model's
+  fit estimate excludes these buffers. If Runner cannot allocate a
+  pair, it computes that update on the CPU. In `--score`, the
+  `backend_detail` field reports device and host calls, resident
+  pairs, their bytes and allocation failures as
+  `lora=dev:N,host:M,pairs:P,bytes:B,fail:F`. The `--info adapter`
+  command names `metal` under `device_kernels` for this route.
 - **Load errors.** Runner rejects mismatched shapes or ranks, unknown
   targets and adapters on routed experts.
 - The adapter is part of the engine's model identity, so a cached prompt prefix

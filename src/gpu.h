@@ -853,6 +853,11 @@ const char *gpu_qwen4_metal_detail(const model_t *m);
 int        gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride, float scale);
 int        gpu_qwen4_metal_mm(model_t *m, const gguf_tensor *w, const float *x, int xs, float *y, int ys,
                              int ni, int no, const float *bias, int cols);
+struct gpu_ink2_lora_pair;
+// An adapter delta on the products route: y (T rows ys apart) += scale * B (A x) (x T rows xs apart) with the pair's
+// A and B, in lora_apply's chains output for output (k_ink2_lora_a / k_ink2_lora_b). False: nothing written.
+bool       gpu_qwen4_metal_lora(model_t *m, const struct gpu_ink2_lora_pair *p, int r, float scale, int n_out,
+                                int n_in, int T, const float *x, int xs, float *y, int ys);
 #endif
 
 gpu_ink2  *gpu_ink2_bind(void);

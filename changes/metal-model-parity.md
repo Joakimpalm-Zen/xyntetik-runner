@@ -7,6 +7,8 @@
   record reports the split between Metal and CPU. AdamW stays on CPU.
   On Qwen4 text exports, `--gpu off --train-gpu` runs the LoRA weight
   products on Metal. Training uses the main model with drafting disabled.
+  During inference, Metal can apply both fixed and per-request Qwen4
+  adapters. The score report counts device and CPU updates separately.
   OLMo 2 and 3 support LoRA training on Metal. Cross-entropy and DPO training can use
   `--kv-f32` to keep attention keys and values in f32 on the host
   while Metal computes the weight products. Runner rejects a conflicting

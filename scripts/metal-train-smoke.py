@@ -105,7 +105,22 @@ def check_nemochonk_adapter(route, adapter, chunk):
     return pairs
 
 
-def score(runner, model, ids, tokens, adapter, *, zero=False, layers=None, hot=None):
+def check_qwen4_adapter(route, adapter):
+    """The host graph delegates the low-rank updates to Metal once per forward."""
+    with adapter.open("rb") as f:
+        _, tensors, _ = read_header_typed(f)
+    pairs = sum(name.endswith(".weight.lora_a") for name, *_ in tensors)
+    require(pairs > 0 and len(tensors) == pairs * 2, "invalid Qwen4 adapter")
+    size = 4 * sum(x * y for _, (x, y), *_ in tensors)
+    forwards = sum(path["forwards"] for path in route["paths"].values())
+    detail = route.get("backend_detail") or ""
+    match = re.search(r"\blora=dev:(\d+),host:(\d+),pairs:(\d+),bytes:(\d+),fail:(\d+)\b", detail)
+    require(route["backend"] == "metal" and "metal-projections" in detail and forwards > 0 and match
+            and tuple(map(int, match.groups())) == (pairs * forwards, 0, pairs, size, 0),
+            "incomplete Qwen4 adapter placement or device calls")
+
+
+def score(runner, model, ids, tokens, adapter, *, zero=False, layers=None, hot=None, qwen4=False):
     batch = 64
     cmd = [runner, "-m", model, "--gpu", str(layers) if layers else "auto", "--score", "5",
            "--score-ids", ids, "-c", "512", "-b", str(batch)]
@@ -120,6 +135,8 @@ def score(runner, model, ids, tokens, adapter, *, zero=False, layers=None, hot=N
     require(doc["tokens"] == tokens and len(lp) == len(tokens) - 1
             and all(math.isfinite(x) and x <= 0 for x in lp), "invalid score output")
     backend = doc["score_route"]["backend"]
+    if qwen4:
+        check_qwen4_adapter(doc["score_route"], adapter)
     if layers or hot is not None:
         prefix = "score: route "
         routes = [json.loads(line[len(prefix):]) for line in err.splitlines() if line.startswith(prefix)]
@@ -212,9 +229,10 @@ def verify(args, base_sha, tmp, architecture):
         hot = get_u32(kv, "nemochonk.expert_count", 0)
         require(hot > 0, "missing NemoChonk expert count")
         details["reload_hot_experts"] = hot
-    cb, c, cpu_route = score(runner, model, ids, tokens, ca, layers=layers, hot=hot)
-    mb, m, metal_route = score(runner, model, ids, tokens, ma, layers=layers, hot=hot)
-    if architecture in ("inkling2_loop", "nemochonk"):
+    reload_options = dict(layers=layers, hot=hot, qwen4=architecture == "qwen4exp")
+    cb, c, cpu_route = score(runner, model, ids, tokens, ca, **reload_options)
+    mb, m, metal_route = score(runner, model, ids, tokens, ma, **reload_options)
+    if architecture in ("inkling2_loop", "nemochonk", "qwen4exp"):
         # A Metal backbone alone cannot identify where the low-rank updates ran.
         # Inspect both live reloads. Inkling skips these products at scale zero.
         calls = []
@@ -229,9 +247,13 @@ def verify(args, base_sha, tmp, architecture):
         require(cpu == metal and cr["adapter"]["sha256"] == mr["adapter"]["sha256"] and c == m,
                 "NemoChonk needs identical losses, adapter bytes and reloaded scores")
         details["adapter_device_pairs"] = int(re.search(r"\bpairs:(\d+)", metal_route)[1])
+    if architecture == "qwen4exp":
+        require(cpu_route == metal_route, "Qwen4 adapter reloads differed in placement")
+        details["adapter_device_pairs"] = int(re.search(r"\bpairs:(\d+)", metal_route)[1])
+        details["adapter_device_bytes"] = int(re.search(r"\bbytes:(\d+)", metal_route)[1])
     # Keep the adapter's load path, device and cache geometry in the control.
     # Plain deepseek2 inference uses absorbed MLA and changes scores even at zero delta.
-    bb, base, _ = score(runner, model, ids, tokens, ma, zero=True, layers=layers, hot=hot)
+    bb, base, _ = score(runner, model, ids, tokens, ma, zero=True, **reload_options)
     require(mb == cb == bb and gap(c, base) > 0 and gap(m, base) > 0,
             "adapter reload changed backend or had no effect")
     delta = max(abs(a - b) / max(abs(a), 1e-6) for a, b in zip(cpu, metal))

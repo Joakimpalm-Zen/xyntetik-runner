@@ -9322,11 +9322,17 @@ static bool model_alloc_runtime(model_t *m, const model_params *p) {
     return true;
 }
 
+#ifdef RUNNER_GPU_METAL
+static void q4_lora_dev_free(model_t *m);
+static const char *q4_route_detail(const model_t *m);
+#endif
+
 // The per-instance half's release, model_alloc_runtime()'s pair: the buffers
 // its stages allocated and the ones the forward paths add lazily on first use
 // (all_logits, the MTP queue, the recurrent and PLE keep rows, the MoE probe).
 static void runtime_free(model_t *m) {
 #ifdef RUNNER_GPU_METAL
+    q4_lora_dev_free(m);   // the adapter's device copies, before the handle they were made on
     gpu_ink2_free(m->metal_products);
     m->metal_products = NULL;
 #endif
@@ -10637,7 +10643,7 @@ static void route_collect(const model_t *m, route_facts *r) {
         r->moe_hot = m->gpu && m->moe_hot_slot ? m->moe_hot_total : 0;
         r->detail = m->gpu ? gpu_route_detail(m) : "";
 #ifdef RUNNER_GPU_METAL
-        if (m->metal_products) r->detail = gpu_qwen4_metal_detail(m);
+        if (m->metal_products) r->detail = q4_route_detail(m);
 #endif
         // the activation the CPU's matvecs dot against: f32 (a device path
         // names its own in detail)
@@ -13742,8 +13748,15 @@ static void lora_tab_free(struct lora_w *tab, int n_layer) {
 
 static int lora_n_layer(const model_t *m);
 
+#ifdef RUNNER_GPU_METAL
+static void q4_lora_dev_drop(model_t *m);
+#endif
+
 void model_lora_free(model_t *m) {
     if (m->gpu) gpu_lora_unbind(m);
+#ifdef RUNNER_GPU_METAL
+    q4_lora_dev_drop(m);   // the released adapter's device copies go with it
+#endif
     if (m->lora_borrowed) {
         // a per-request adapter (R8.6) belongs to the server's adapter set
         m->lora = NULL;
@@ -13854,11 +13867,130 @@ static void lora_apply_tp(tpool *tp, const struct lora_w *lw, float *y, int ys,
     tpool_run(tp, la_rows, &j, nb);
 }
 
+#ifdef RUNNER_GPU_METAL
+// ---- Qwen4's adapter deltas on Metal's products route. Each adapted projection's delta runs on the device beside
+// its base product (gpu_qwen4_metal_lora: k_ink2_lora_a / k_ink2_lora_b, lora_apply's chains output for output, so
+// the bytes are the host's). The A and B it reads are this instance's own copies, one pair per (layer, slot) made on
+// its first use, all of one adapter identity (id: the lora_id they were made under; a new identity, the adapter's
+// release or the instance's free drops them all), never the shared handle's table. A pair that could not be made
+// leaves its projection to the host for that identity (fail). The deltas each side added, the pairs alive and their
+// bytes go to the route record. TEST-ONLY RUNNER_TEST_QWEN4_HOST_DELTA=1: every delta on the host beside the same
+// device products (the control the device's are compared with).
+struct q4_lora_pair {
+    gpu_ink2_lora_pair *p;
+    int r, n_in, n_out;
+    bool tried;
+};
+static bool q4_host_delta(void) {
+    const char *e = getenv("RUNNER_TEST_QWEN4_HOST_DELTA");
+    return e && !strcmp(e, "1");
+}
+static void q4_lora_dev_drop(model_t *m) {
+    struct q4_lora_dev *d = &m->metal_lora;
+    for (int i = 0; i < d->n; i++)
+        if (d->pair[i].p) gpu_ink2_lora_pair_free(d->pair[i].p);
+    free(d->pair);
+    d->pair = NULL;
+    d->n = d->n_pairs = 0;
+    d->bytes = 0;
+    d->id = 0;
+    d->attempted = false;
+}
+static void q4_lora_dev_free(model_t *m) {
+    const bool live = m->metal_products && getenv("RUNNER_TEST_QWEN4_LORA_LIVE");  // TEST-ONLY cleanup trace
+    const struct q4_lora_dev *d = &m->metal_lora;
+    if (live && (d->n_dev || d->n_host))
+        fprintf(stderr, "qwen4: this instance's adapter deltas: dev:%ld,host:%ld,fail:%ld\n",
+                d->n_dev, d->n_host, d->n_fail);
+    q4_lora_dev_drop(m);
+    if (live)
+        fprintf(stderr, "qwen4: adapter device pairs alive after this instance's free: %ld\n",
+                gpu_ink2_lora_pairs_live());
+}
+// the answer --info adapter gives before any device load (it loads with the GPU off): the products route requested
+// for this file, and not the control
+bool model_qwen4_lora_device(const model_t *m) {
+    return m && gpu_qwen4_metal_requested(m) && !q4_host_delta();
+}
+static const char *q4_route_detail(const model_t *m) {
+    const char *base = gpu_qwen4_metal_detail(m);
+    const struct q4_lora_dev *d = &m->metal_lora;
+    if (!m->lora) return base;
+    static _Thread_local char buf[256];
+    snprintf(buf, sizeof buf, "%s lora=dev:%ld,host:%ld,pairs:%d,bytes:%zu,fail:%ld", base, d->n_dev,
+             d->n_host, d->n_pairs, d->bytes, d->n_fail);
+    return buf;
+}
+// 0: the device added the delta; 1: the host adds it (counted on the route, the TEST-ONLY control or a pair that
+// could not be made); -1: the device failed, nothing written, the forward fails as for a product (t_mv_failed)
+static int q4_lora_dev_delta(model_t *m, int l, int slot, const struct lora_w *lw, float *y, int ys,
+                             const float *x, int xs, int n_in, int n_out, int nb) {
+    if (t_mv_metal != m) return 1;           // outside the products route's forward: the host's, uncounted
+    struct q4_lora_dev *d = &m->metal_lora;
+    if (q4_host_delta()) {
+        d->n_host++;
+        return 1;
+    }
+    if (t_mv_failed) return -1;
+    if (d->id != m->lora_id) {
+        q4_lora_dev_drop(m);
+        d->id = m->lora_id;
+    }
+    if (!d->attempted) {
+        d->attempted = true;
+        const int n = lora_n_layer(m) * LW_SLOTS;
+        // TEST-ONLY: fail the whole table before attempting individual pairs.
+        if (!getenv("RUNNER_TEST_QWEN4_LORA_TABLE_FAIL")) d->pair = calloc((size_t)n, sizeof *d->pair);
+        if (d->pair) d->n = n;
+        else d->n_fail++;
+    }
+    const int i = l * LW_SLOTS + slot;
+    if (i < 0 || i >= d->n) {
+        d->n_host++;
+        return 1;
+    }
+    struct q4_lora_pair *e = &d->pair[i];
+    if (!e->tried) {
+        const size_t na = sizeof(float) * (size_t)lw->r * n_in, nbt = sizeof(float) * (size_t)n_out * lw->r;
+        *e = (struct q4_lora_pair){ gpu_ink2_lora_pair_new(m->metal_products, lw->a, na, lw->b, nbt),
+                                    lw->r, n_in, n_out, true };
+        if (e->p) {
+            d->n_pairs++;
+            d->bytes += gpu_ink2_lora_pair_bytes(e->p);
+        } else {
+            d->n_fail++;
+        }
+    }
+    if (!e->p || e->r != lw->r || e->n_in != n_in || e->n_out != n_out) {
+        d->n_host++;
+        return 1;
+    }
+    if (!gpu_qwen4_metal_lora(m, e->p, lw->r, lw->scale, n_out, n_in, nb, x, xs, y, ys)) {
+        if (!t_mv_failed) fprintf(stderr, "error: Qwen4 Metal adapter delta (layer %d) failed\n", l);
+        t_mv_failed = true;
+        return -1;
+    }
+    d->n_dev++;
+    return 0;
+}
+#else
+bool model_qwen4_lora_device(const model_t *m) { (void)m; return false; }
+#endif
+
+// One adapted site's delta: on Metal's Qwen4 products route the device's (q4_lora_dev_delta), else the host's
+static void lora_site(model_t *m, int l, int slot, float *y, int ys, const float *xin, int xs, int nin, int nout,
+                      int nb) {
+    const struct lora_w *lw = &m->lora[(size_t)l * LW_SLOTS + slot];
+#ifdef RUNNER_GPU_METAL
+    if (lw->r && m->metal_products && q4_lora_dev_delta(m, l, slot, lw, y, ys, xin, xs, nin, nout, nb) <= 0) return;
+#endif
+    lora_apply_tp(m->tp, lw, y, ys, xin, xs, nin, nout, nb);
+}
+
 // hook macro: cheap NULL check first, layer/slot lookup second
 #define LORA_HOOK(slot, y, ys, xin, xs, nin, nout, nb) \
     do { if (m->lora && l < m->n_layer) \
-             lora_apply_tp(m->tp, &m->lora[(size_t)l * LW_SLOTS + (slot)], \
-                           (y), (ys), (xin), (xs), (nin), (nout), (nb)); \
+             lora_site(m, l, (slot), (y), (ys), (xin), (xs), (nin), (nout), (nb)); \
     } while (0)
 
 static void lora_hook(model_t *m, int l, int slot, float *y, int ys,
@@ -14280,12 +14412,14 @@ void model_lora_set_free(lora_set *ls) {
 uint64_t model_lora_set_id(const lora_set *ls) { return ls ? ls->id : 0; }
 
 bool model_lora_use(model_t *m, const lora_set *ls) {
-    // the device path binds an adapter by uploading it; swapping per request
-    // is the host hooks' job only (a GPU model is refused where the server
-    // loads its adapters, and here again)
+    // The full device graph binds one uploaded adapter. The hybrid Qwen4 graph can swap.
     if (m->gpu) return false;
     if (m->lora && !m->lora_borrowed) return false;   // --lora owns the slot
     if (ls && ls->n_layer != lora_n_layer(m)) return false;
+#ifdef RUNNER_GPU_METAL
+    // A switch to the bare model has no adapter hook to invalidate old pairs.
+    if (m->metal_lora.attempted && (!ls || ls->id != m->metal_lora.id)) q4_lora_dev_drop(m);
+#endif
     m->lora = ls ? ls->tab : NULL;
     m->lora_borrowed = ls != NULL;
     m->lora_id = ls ? ls->id : 0;

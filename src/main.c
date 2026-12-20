@@ -5560,6 +5560,9 @@ static int run_adapt_info(const cli_opts *o, cli_run *rt) {
     // qwen35's adapter rides the device forward, so only where the backend takes the model (not qwen4exp's
     // hyper-connections, an MTP draft, a wide head or a Q bias)
     if (rt->m.qwen35) can_device = can_device && gpu_takes(&rt->m, false);
+    // qwen4exp's products route adds the deltas on the device beside its products (model_qwen4_lora_device: the route
+    // requested for this file, and not the TEST-ONLY host-delta control); without it they are host code
+    if (!strcmp(rt->m.arch, "qwen4exp")) can_device = can_s && gpu_there && model_qwen4_lora_device(&rt->m);
     const char *device = "metal";
 #else
     if (rt->m.deepseek2 || rt->m.moe_gemma || rt->m.granite_hybrid || rt->m.nemotron_h || rt->m.lfm2)

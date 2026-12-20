@@ -1608,6 +1608,11 @@ merely dense matvec/matmul support.
   workspace for each slot in the unified-memory host estimate. `--cpu-moe`
   keeps routed expert products on the host. A device startup failure uses
   the CPU route. A Metal attention execution failure stops the request.
+  For LoRA, Metal applies the adapter updates alongside the base
+  projections. Each serving slot owns its device copies. If a pair
+  cannot be allocated, the CPU computes that update. A device execution
+  failure stops the request. Check `backend_detail` for the
+  [device and host call counts](docs/lora.md) (`lora=dev:N,host:M`).
   [Metal validation](docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md)
   records the files, context and comparison. The four Qwen4-35B-A3B files
   in that report passed the Metal chat smoke at context 512. The recovered

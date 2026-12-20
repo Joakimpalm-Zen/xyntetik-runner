@@ -319,6 +319,11 @@ def test_metal_training_links_have_the_evidence_they_claim():
         assert all(0 <= x < float("inf") for x in cpu + gpu)
         delta = max(abs(a - b) / max(abs(a), 1e-6) for a, b in zip(cpu, gpu))
         assert delta == report["max_relative_loss_delta"] <= 1e-4
+        if row.get("architecture") == "qwen4exp":
+            assert report["adapter_backend"] == "metal" and report["adapter_host_calls"] == 0
+            assert report["adapter_device_calls"] >= report["adapter_device_pairs"] > 0
+            assert report["adapter_device_calls"] % report["adapter_device_pairs"] == 0
+            assert report["adapter_device_bytes"] > 0
         if row.get("architecture") == "nemochonk":
             assert not mixed and cpu == gpu
             assert report["cpu_adapter_sha256"] == report["adapter_sha256"]

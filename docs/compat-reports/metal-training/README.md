@@ -60,6 +60,10 @@ expanded attention cache. Plain inference uses a different layout.
   scorer reports where it applies the low-rank updates separately.
   The script requires the same positive `adapter_device_calls` count
   for each adapter and zero `adapter_host_calls`.
+- For Qwen4, both reloaded adapters and the zero-scale control must
+  apply every pair on Metal on every forward pass. The verifier
+  checks the pair count and device bytes against the saved matrices.
+  It rejects host updates and allocation failures.
 - For NemoChonk, the verifier requires all selected base weights on
   Metal and checks the four windows against the product counts under
   `nemochonk`. It checks the trunk and head separately from the routed

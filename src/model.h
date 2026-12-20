@@ -844,8 +844,16 @@ typedef struct {
     int         test_route_flip_at;   // RUNNER_TEST_ROUTE_FLIP_AT at load: a forced transition there, -1 none
     void  *gpu;              // active GPU backend context (NULL = CPU path).
     struct gpu_ink2 *metal_products; // Qwen4 host state with Metal weight projections.
-                             // Runtime fallback clears this without implying
-                             // that backend-owned resources may be released.
+    // Each Qwen4 instance owns its device copies. Keep counters even
+    // when the slot table itself could not be allocated.
+    struct q4_lora_dev {
+        uint64_t id;
+        struct q4_lora_pair *pair;
+        int n, n_pairs;
+        size_t bytes;
+        long n_dev, n_host, n_fail;
+        bool attempted;
+    } metal_lora;
     void  *train_gpu;        // D8 training context (cuda.c): device twin of
                              // the backward's transposed matvec, weights
                              // cached on first use. NULL = CPU backward.
@@ -1421,13 +1429,17 @@ void   model_lora_free(model_t *m);
 // Per-request adapters (R8.6): an adapter parsed once against a model's
 // geometry by the same refusals --lora applies, then BORROWED by any model of
 // that geometry for one request at a time (model_lora_use; NULL removes it).
-// The model never frees a borrowed table. Host hooks only: model_lora_use
-// refuses a model with a device path and one that owns a --lora adapter.
+// The model never frees a borrowed table. A model using the full device
+// graph or owning a --lora adapter refuses a swap. Qwen4's hybrid graph
+// can switch adapters and releases the previous device copies on a swap.
 typedef struct lora_set lora_set;
 lora_set *model_lora_set_load(model_t *m, const char *path, float scale);
 void      model_lora_set_free(lora_set *ls);
 uint64_t  model_lora_set_id(const lora_set *ls);
 bool      model_lora_use(model_t *m, const lora_set *ls);
+// --info adapter: whether a device load of this file adds an adapter's deltas on the device (Qwen4's Metal products
+// route requested, unless the TEST-ONLY host-delta control holds them on the host)
+bool      model_qwen4_lora_device(const model_t *m);
 // --- adaptation D3: backward through the LoRA path (CPU reference).
 // model_lora_backward teacher-forces toks[0..n) from position 0 (clobbering
 // KV rows [0,n)), computes the summed NLL over transitions, and ACCUMULATES

@@ -7053,10 +7053,11 @@ static bool metal_ink2_attn_buffer(gpu_ink2 *h, id<MTLBuffer> *dst, size_t bytes
 // ([n_out][r]), in ink2_lora_apply's chains (k_ink2_lora_a, k_ink2_lora_b). The handle's staging and pipelines under
 // its lock; its tensor table is not touched. y is read and written whole; false (nothing written) on any failure.
 bool gpu_ink2_lora_ok(const gpu_ink2 *h) { return h != NULL; }
-bool gpu_ink2_lora(gpu_ink2 *h, const gpu_ink2_lora_pair *p, int r, float scale, int n_out, int n_in, int T,
-                   const float *x, float *y) {
-    @autoreleasepool {
-    if (!h || !p || !x || !y || r < 1 || n_in < 1 || n_out < 1 || T < 1) return false;
+// x is T rows xs apart and y T rows ys apart (the staging holds them packed, n_in and n_out apart); its callers
+// drain the pool
+static bool ink2_lora_rows(gpu_ink2 *h, const gpu_ink2_lora_pair *p, int r, float scale, int n_out, int n_in, int T,
+                           const float *x, int xs, float *y, int ys) {
+    if (!h || !p || !x || !y || r < 1 || n_in < 1 || n_out < 1 || T < 1 || xs < n_in || ys < n_out) return false;
     const size_t na = sizeof(float) * (size_t)r * (size_t)n_in, nb = sizeof(float) * (size_t)n_out * (size_t)r;
     if (p->a.length < na || p->b.length < nb) return false;
     pthread_mutex_lock(&h->lock);
@@ -7067,8 +7068,11 @@ bool gpu_ink2_lora(gpu_ink2 *h, const gpu_ink2_lora_pair *p, int r, float scale,
     bool ok = h->lora_a && h->lora_b && metal_ink2_attn_buffer(h, &h->lora_x, nx) &&
               metal_ink2_attn_buffer(h, &h->lora_y, ny) && metal_ink2_attn_buffer(h, &h->lora_t, nt);
     if (ok) {
-        memcpy(h->lora_x.contents, x, nx);
-        memcpy(h->lora_y.contents, y, ny);
+        float *sx = h->lora_x.contents, *sy = h->lora_y.contents;
+        if (xs == n_in) memcpy(sx, x, nx);
+        else for (int t = 0; t < T; t++) memcpy(sx + (size_t)t * n_in, x + (size_t)t * xs, sizeof(float) * n_in);
+        if (ys == n_out) memcpy(sy, y, ny);
+        else for (int t = 0; t < T; t++) memcpy(sy + (size_t)t * n_out, y + (size_t)t * ys, sizeof(float) * n_out);
         const struct { uint32_t r, n_in, n_out, T; float scale; } d =
             { (uint32_t)r, (uint32_t)n_in, (uint32_t)n_out, (uint32_t)T, scale };
         id<MTLCommandBuffer> cb = [h->q commandBuffer];
@@ -7093,10 +7097,26 @@ bool gpu_ink2_lora(gpu_ink2 *h, const gpu_ink2_lora_pair *p, int r, float scale,
             [cb waitUntilCompleted];
             ok = !metal_command_failed(cb);
         }
-        if (ok) memcpy(y, h->lora_y.contents, ny);
+        if (ok && ys == n_out) memcpy(y, h->lora_y.contents, ny);
+        else if (ok)
+            for (int t = 0; t < T; t++)
+                memcpy(y + (size_t)t * ys, (const float *)h->lora_y.contents + (size_t)t * n_out, sizeof(float) * n_out);
     }
     pthread_mutex_unlock(&h->lock);
     return ok;
+}
+bool gpu_ink2_lora(gpu_ink2 *h, const gpu_ink2_lora_pair *p, int r, float scale, int n_out, int n_in, int T,
+                   const float *x, float *y) {
+    @autoreleasepool {
+    return ink2_lora_rows(h, p, r, scale, n_out, n_in, T, x, n_in, y, n_out);
+    }
+}
+// Qwen4's adapter delta beside the products route's device products: the same kernels and chains (lora_apply's,
+// output for output), on this instance's handle; x and y are the host graph's strided rows
+bool gpu_qwen4_metal_lora(model_t *m, const gpu_ink2_lora_pair *p, int r, float scale, int n_out, int n_in, int T,
+                          const float *x, int xs, float *y, int ys) {
+    @autoreleasepool {
+    return m && m->metal_products && ink2_lora_rows(m->metal_products, p, r, scale, n_out, n_in, T, x, xs, y, ys);
     }
 }
 
