@@ -1624,9 +1624,11 @@ merely dense matvec/matmul support.
   [Metal validation](docs/compat-reports/inkling2-qwen4-metal-2026-12-12/README.md)
   records the files, context and comparison. The four Qwen4-35B-A3B files
   in that report passed the Metal chat smoke at context 512. The recovered
-  [v7U](docs/model-support.md#qwen4-35b-a3b-iq2_s-iq3-mix-recovered) and
-  [v9A](docs/model-support.md#qwen4-35b-a3b-iq3-640k-recovered) files have
-  no Metal result yet. `scripts/qwen4-metal-check.py --model FILE --out RECORD`
+  [v7U](docs/model-support.md#qwen4-35b-a3b-iq2_s-iq3-mix-recovered)
+  also passed the chat and LoRA checks. CPU and ordered Metal agreed
+  on all 1,023 scored positions but missed both publisher fidelity targets.
+  [v9A](docs/model-support.md#qwen4-35b-a3b-iq3-640k-recovered) still
+  awaits Metal verification. `scripts/qwen4-metal-check.py --model FILE --out RECORD`
   selects this route explicitly with `RUNNER_QWEN4_METAL=1`. Flash Next
   requires this setting. On the [four-part Flash Next export](docs/model-support.md#qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head),
   also pass `--env RUNNER_QWEN4_METAL_CPU_ORDER=1` to reproduce the CPU

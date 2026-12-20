@@ -725,13 +725,13 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Qwen4</b>, 1 model: CPU ✅ · CUDA ✅ · Metal 🟨 4 of 6 · Train ✅</summary>
+<summary><b>Qwen4</b>, 1 model: CPU ✅ · CUDA ✅ · Metal 🟨 5 of 6 · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Qwen4-35B-A3B</b></td></tr>
 <tr><td><a href="#qwen4-35b-a3b-gsq-rco-q2_k_xl"><code>Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen4-35b-a3b-gsq-rco-q2_k_xl.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
-<tr><td><a href="#qwen4-35b-a3b-iq2_s-iq3-mix-recovered"><code>Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-v7U-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.1<br>2026-12-14</td><td nowrap>✅ 1.25.1<br>2026-12-14</td><td></td><td nowrap>✅ 1.25.1<br>2026-12-14</td></tr>
+<tr><td><a href="#qwen4-35b-a3b-iq2_s-iq3-mix-recovered"><code>Qwen4-35B-A3B-IQ2_S-IQ3-mix-recovered-v7U-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.1<br>2026-12-14</td><td nowrap>✅ 1.25.1<br>2026-12-14</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen4-35b-a3b-iq2_s-iq3-mix-recovered.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td><a href="#qwen4-35b-a3b-iq3-640k-recovered"><code>Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.1<br>2026-12-14</td><td nowrap>✅ 1.25.1<br>2026-12-14</td><td></td><td nowrap>✅ 1.25.1<br>2026-12-14</td></tr>
 <tr><td><a href="#qwen4-35b-a3b-q2_k-bartowski"><code>Qwen4-35B-A3B-Q2_K.gguf</code></a></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-13</td><td nowrap>✅ 1.25.0<br>2026-12-13</td></tr>
 <tr><td><a href="#qwen4-35b-a3b-ud-iq2_s"><code>Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf</code></a> (2 parts)</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.25.0<br>2026-12-13</td><td nowrap>✅ 1.25.0<br>2026-12-13</td></tr>
@@ -3052,17 +3052,17 @@ v7U uses recovered scales with a mix of IQ2_S and IQ3 routed experts. Runner pla
 - **Licence:** `apache-2.0`, as the Qwen/Qwen4-35B-A3B model card states it.
 - **Published, with a limit:** This new research build is outside the release roster selected on 2026-12-08. The card reports the shortfall against the publisher's float32 reference.
 - **Features claimed:** text, reasoning, tools (qwen4). A feature not listed is not claimed.
-- **Numerical anchor (a publisher float32 comparison exists):** Runner 1.25.0, CUDA, F16 KV against Qwen's float32 reference. Mean KLD on raw text, chat and 32K code was 0.12783, 0.12149 and 0.05344, respectively. The code comparison uses the reference top 256 plus a tail bucket.
+- **Numerical anchor (a publisher float32 comparison exists):** Publisher float32 smoke comparison against `Qwen/Qwen4-35B-A3B@e45bb952` using `scripts/qwen4-reference.py` on CPU (Transformers 5.27.0, eager, full vocabulary). On the first 1,024 tokens of gold-corpus-2k, CPU and ordered Metal each scored 855/1,023 top tokens correctly against the reference, with mean KLD 0.134162 and 713/765 (93.20%) agreement above a 0.5-nat margin. This missed the joint targets of at most 0.05 mean KLD and at least 97% high-margin agreement. Runner 1.25.0, CUDA, F16 KV against Qwen's float32 reference. Mean KLD on raw text, chat and 32K code was 0.12783, 0.12149 and 0.05344, respectively. The code comparison uses the reference top 256 plus a tail bucket.
 - **Context tested:** 32774.
-- **Known limitations:** Text only. Keep both parts together. The default cap is 33,215 tokens. The 1,048,576 setting requires RUNNER_QWEN4_CTX_CAP=1048576. Full-window quality and Metal remain untested.
+- **Known limitations:** Text only. Keep both parts together. The default cap is 33,215 tokens. The 1,048,576 setting requires RUNNER_QWEN4_CTX_CAP=1048576. Full-window quality remains untested. With `RUNNER_QWEN4_METAL=1` and `RUNNER_QWEN4_METAL_CPU_ORDER=1` at context 4,096, Metal matched CPU top tokens and reported target log probabilities at all 143 and 1,023 positions, comparing single-row and batched runs separately. Metal ran projections, attention scores and values, and the DeltaNet recurrence. Softmax and DeltaNet gates used the host. Without CPU ordering, single-row Metal agreed with CPU on 143/143 top tokens (maximum target log probability difference 0.00026035 nats) and with llama.cpp `b344b48` on 134/143 (140/143 within 0.5 nats on both sides). Four rank-8 LoRA updates with `--train-gpu` placed all 4,459 tracked weight tensors on Metal. Losses and adapter bytes matched CPU, including a restart on Metal from the second CPU checkpoint step. The reloaded adapter ran on Metal with no host adapter calls.
 - **Still missing:** No scored window met both fidelity targets.
-- **Evidence:** [docs/compat-reports/qwen4-recovered-2026-12-14/README.md](compat-reports/qwen4-recovered-2026-12-14/README.md), [MANUAL.md#published-artifacts](../MANUAL.md#published-artifacts).
+- **Evidence:** [docs/compat-reports/qwen4-recovered-2026-12-14/README.md](compat-reports/qwen4-recovered-2026-12-14/README.md), [MANUAL.md#published-artifacts](../MANUAL.md#published-artifacts), [docs/compat-reports/metal-training/qwen4-35b-a3b-iq2_s-iq3-mix-recovered/ordered-short.json](compat-reports/metal-training/qwen4-35b-a3b-iq2_s-iq3-mix-recovered/ordered-short.json), [docs/compat-reports/metal-training/qwen4-35b-a3b-iq2_s-iq3-mix-recovered/ordered-publisher.json](compat-reports/metal-training/qwen4-35b-a3b-iq2_s-iq3-mix-recovered/ordered-publisher.json).
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.25.1 on 2026-12-14.
 - **CPU:** ✅ v1.25.1 2026-12-14 on linux-x86_64-cuda at commit `8f9a6a248722`, output sha256 `4eba743c59edf11f`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-iq2_s-iq3-mix-recovered.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.25.1 2026-12-14 on linux-x86_64-cuda at commit `8f9a6a248722`, output sha256 `4eba743c59edf11f`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-iq2_s-iq3-mix-recovered.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ☐ not run
-- **LoRA training:** supported (runner 1.25.1, 2026-12-14).
-- **LoRA adapter serving:** supported (runner 1.25.1, 2026-12-14).
+- **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `b70de515a8e3`, output sha256 `4eba743c59edf11f`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-iq2_s-iq3-mix-recovered.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-20).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-20).
 
 <a id="qwen4-35b-a3b-iq3-640k-recovered"></a>
 ##### `Qwen4-35B-A3B-IQ3-640K-recovered-v9A-00001-of-00002.gguf` (2 parts)
