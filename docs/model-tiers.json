@@ -11653,15 +11653,16 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "This file: load, publisher tokenizer agreement (0 of 721 corpus strings differ from tokenizer.json, identical across X2.5 and X2.6), template conformance 23 of 23 in text and tokens against the publisher's chat_template.jinja, and a chat answer at temperature 0 on the Metal laptop's CPU. The architecture is checked against llama.cpp on the X2.6 1.7B Q8_0 (the family's smallest member): 0.0065 mean KLD, 96.0% top-1, 100% margin-qualified over 200 raw-completion positions on the CPU; agreement with another engine, not fidelity. Both XHToken files (the GGUF repository at 9826e0be) against XHToken's BF16 checkpoint at 0bcb3567 computed in float32 on the lab CPU lane (the publisher's modeling code, transformers 4.57.1, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, the Runner sides from CPU score files): Q4_K_M 0.1136 mean KLD / 87.0% top-1 / 95.6% margin-qualified, FAIL; Q8_0 0.0044 / 98.7% / 100%. Record: docs/compat-reports/spark-2026-10-30/README.md. llama.cpp dde879bc on the CPU against the same reference (token ids): Q4_K_M 0.1177 / 87.0% / 95.2%, Q8_0 0.0065, Runner the closer on both (Wilcoxon p 0.00083 and 6.3e-21).",
+        "anchor": "Metal against the publisher's BF16 checkpoint computed in float32 on CPU (Transformers 4.57.1, Spark2_5ForCausalLM, eager attention). The 300 positions on gold-corpus-2k at stride 15, starting at 8, used token IDs and the top 20 predictions. Single-row Metal scored 0.113685 mean KLD and 219/229 high-margin matches. Batched Metal scored 0.113663 mean KLD and 219/229 high-margin matches. Both missed the 0.05 and 97% targets with a 0.5-nat margin. This file: load, publisher tokenizer agreement (0 of 721 corpus strings differ from tokenizer.json, identical across X2.5 and X2.6), template conformance 23 of 23 in text and tokens against the publisher's chat_template.jinja, and a chat answer at temperature 0 on the Metal laptop's CPU. The architecture is checked against llama.cpp on the X2.6 1.7B Q8_0 (the family's smallest member): 0.0065 mean KLD, 96.0% top-1, 100% margin-qualified over 200 raw-completion positions on the CPU; agreement with another engine, not fidelity. Both XHToken files (the GGUF repository at 9826e0be) against XHToken's BF16 checkpoint at 0bcb3567 computed in float32 on the lab CPU lane (the publisher's modeling code, transformers 4.57.1, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, the Runner sides from CPU score files): Q4_K_M 0.1136 mean KLD / 87.0% top-1 / 95.6% margin-qualified, FAIL; Q8_0 0.0044 / 98.7% / 100%. Record: docs/compat-reports/spark-2026-10-30/README.md. llama.cpp dde879bc on the CPU against the same reference (token ids): Q4_K_M 0.1177 / 87.0% / 95.2%, Q8_0 0.0065, Runner the closer on both (Wilcoxon p 0.00083 and 6.3e-21).",
         "context": 4096,
-        "limitations": "On Metal the exact GELU computes erf by Abramowitz and Stegun 7.1.26 (absolute error at most 1.5e-7; Metal has no erf), where the CPU and CUDA use erff. LoRA training is refused (the per-head gate is not in the backward). A required or named tool choice takes the generic JSON envelope on this family.",
+        "limitations": "On Metal the exact GELU computes erf by Abramowitz and Stegun 7.1.26 (absolute error at most 1.5e-7; Metal has no erf), where the CPU and CUDA use erff. A required or named tool choice takes the generic JSON envelope on this family. Metal ran 36/36 layers and matched CPU top tokens at 143/143 single-row and 143/143 batched positions. All were within 0.5 nats. The identity test measured 3.69e-05 mean absolute logit difference relative to range (limit 0.001). On the same IDs, CPU llama.cpp `b344b48` matched 134/143 single-row top tokens, 142/143 within 0.5 nats on both sides. Four rank-8 LoRA updates with `--train-gpu` used Metal for all 289 tracked weights. CPU and Metal losses and adapter bytes matched, including a restart on Metal from the CPU checkpoint at step two. The adapter reloaded on Metal and changed the scores. Tokenization matched on 721 strings. Nine token-type reports remain for publisher added tokens.",
         "evidence": [
           "docs/compat-reports/1.7.1-2026-10-30-macos-arm64-spark-x2.5-4b-q4_k_m.json",
           "docs/compat-reports/spark-2026-10-30/README.md",
           "docs/compat-reports/spark2_5-gpu-2026-10-30/README.md",
           "docs/compat-reports/spark-2026-10-30/gold-logits-cpu-x2.5-q8-q4.json",
-          "tests/compatibility/coverage.json"
+          "tests/compatibility/coverage.json",
+          "docs/compat-reports/metal-training/spark-x2.5-4b-q4_k_m/gold-metal-8.json"
         ],
         "missing": "A Q8_0 row (the fidelity file, measured here, with no device record yet)."
       },
@@ -11722,41 +11723,45 @@
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.22.0",
-          "date": "2026-11-26",
+          "runner_version": "1.26.0",
+          "date": "2026-12-20",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
+          "commit": "b46fe08ad65b5bc1a99960fbf7d09d6df6ac6789",
           "caps": {
-            "version": "1.22.0",
+            "version": "1.26.0",
             "os": "macos",
             "arch": "arm64",
-            "cpu_cores": 8,
-            "gpu_backend": "metal",
-            "gpu_name": "Apple M1"
+            "gpu_backend": "metal"
           },
           "output_sha256": "b872096a90ef40b7d4d2c0fe4444adde1b7e4065897362fb6271e1b0af4336c3",
-          "ran": "runner -m Spark-X2.5-4B-Q4_K_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "ran": "env RUNNER_GPU_FALLBACK=fail runner -m Spark-X2.5-4B-Q4_K_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/spark-x2.5-4b-q4_k_m.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "fa9181654d43ef0ee2123ae0e782f7220eb302769a5e6773877964eb5de98cef",
-            "compiler": "Apple LLVM 21.0.0 (clang-2100.1.1.101)",
-            "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
-            "dirty": false
+            "binary_sha256": "7fabcb37bb279a54f267a5458e44d91ca192c147ebb15a90b2969002ebdb55e5",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "b46fe08ad65b5bc1a99960fbf7d09d6df6ac6789",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
           }
         }
       },
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "per-head attention output gate (spark2_5) not in the backward"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.22.0",
-        "date": "2026-11-26"
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
       },
       "transitions": [
         {
@@ -11771,7 +11776,12 @@
           "reason": "Admitted 2026-10-30 at Tier 2 with the admitting CPU cell from the Metal laptop (policy 2026-10-27). Maintained on report.",
           "last_validated_release": null
         }
-      ]
+      ],
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-20",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "k2-horizon-0.9b-q8_0",
