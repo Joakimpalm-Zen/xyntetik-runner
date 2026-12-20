@@ -120,6 +120,8 @@ def test_cpu_order_records_host_gates_separately(runner_bin, fx):
     for arm in [*checks["route"]["arms"], checks["offload"]]:
         k = arm["kernels"]
         assert k["metal_qwen4_deltanet"] > 0 and k["host_qwen4_dn_gates"] > 0
+        assert k["metal_qwen4_attention_exact"] == k["metal_qwen4_attention"] > 0
+        assert 0 < k["host_qwen4_attn_softmax_qsa"] <= k["host_qwen4_attn_softmax"]
         assert k["host_qwen4_attention"] == 0
 
 

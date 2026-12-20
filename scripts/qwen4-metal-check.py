@@ -11,7 +11,7 @@ document (one finite log-probability and one argmax per scored position, every t
 path: solo, one row a forward; chunked (RUNNER_SCORE_CHUNKED=1), the batched keep path with more than one row a
 forward and no solo forward. Every Metal score run must start the route, run products, attention and the DeltaNet
 recurrence on the device and leave none of that work to the host (host_projections and host_qwen4_attention 0, which
-this runner must report). CPU-order runs compute the DeltaNet gates on the host. This work has a separate counter
+this runner must report). CPU-order runs compute DeltaNet gates and attention softmax on the host. Each has a separate counter
 and must agree with the requested mode. The checks, each recorded with its measurements:
 
   binding    the file's parts (every part of a split set, as runner opens them) hashed; with --row, their count,
@@ -87,7 +87,9 @@ class CheckFailed(Exception):
 
 def kernels(route):
     k = (route or {}).get("kernels") or {}
-    return {key: k.get(key) for key in (*DEVICE_WORK, "host_projections", "host_qwen4_attention", "host_qwen4_dn_gates")}
+    fields = (*DEVICE_WORK, "host_projections", "host_qwen4_attention", "host_qwen4_dn_gates",
+              "metal_qwen4_attention_exact", "host_qwen4_attn_softmax", "host_qwen4_attn_softmax_qsa")
+    return {key: k.get(key) for key in fields}
 
 
 def document_problems(doc):
@@ -132,6 +134,14 @@ def device_problems(route, err, host=False, ordered=False):
     if (route or {}).get("backend") != "metal":
         problems.append(f"the backend was {(route or {}).get('backend')}")
     problems += [f"no {key}" for key in DEVICE_WORK if not (k[key] or 0) > 0]
+    exact, softmax, sparse = (k["metal_qwen4_attention_exact"], k["host_qwen4_attn_softmax"],
+                              k["host_qwen4_attn_softmax_qsa"])
+    if ordered:
+        if (not all(type(v) is int for v in (exact, softmax, sparse)) or
+                exact != k["metal_qwen4_attention"] or not 0 < exact <= softmax or not 0 <= sparse <= softmax):
+            problems.append("CPU-order attention requires device tiles and separate host softmax counts")
+    elif any(v is not None and v != 0 for v in (exact, softmax, sparse)):
+        problems.append("unexpected CPU-order attention on the default route")
     gates = k["host_qwen4_dn_gates"]
     if type(gates) is not int or gates < 0 or (gates > 0) != ordered:
         problems.append(f"host_qwen4_dn_gates {gates} for CPU order {ordered}")
@@ -580,8 +590,13 @@ def self_test():
                                              "host_qwen4_attention": 0, "host_qwen4_dn_gates": 0}}
     assert device_problems(route, ACTIVE) == []
     assert device_problems(route, ACTIVE, ordered=True)
-    order = {"backend": "metal", "kernels": dict(route["kernels"], host_qwen4_dn_gates=48)}
+    order = {"backend": "metal", "kernels": dict(route["kernels"], host_qwen4_dn_gates=48,
+                                                      metal_qwen4_attention_exact=1, host_qwen4_attn_softmax=16,
+                                                      host_qwen4_attn_softmax_qsa=8)}
     assert device_problems(order, ACTIVE, ordered=True) == [] and device_problems(order, ACTIVE)
+    for key, bad in (("metal_qwen4_attention_exact", 2), ("host_qwen4_attn_softmax", None),
+                     ("host_qwen4_attn_softmax_qsa", 17), ("host_qwen4_attn_softmax_qsa", -1)):
+        assert device_problems({"backend": "metal", "kernels": {**order["kernels"], key: bad}}, ACTIVE, ordered=True)
     for gates in (None, -1, True):
         incomplete = {"backend": "metal", "kernels": dict(route["kernels"], host_qwen4_dn_gates=gates)}
         assert device_problems(incomplete, ACTIVE, ordered=True) and device_problems(incomplete, ACTIVE)

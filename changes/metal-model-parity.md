@@ -130,3 +130,5 @@
   host separately from the recurrence calls on Metal.
   CPU-order DeltaNet now preserves subnormal values when rounding
   recurrent state updates on Metal.
+  With f16 or f32 KV, CPU-order Qwen4 attention runs the score and
+  value products on Metal and reports the host softmax rows separately.

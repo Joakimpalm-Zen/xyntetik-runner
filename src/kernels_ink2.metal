@@ -1256,3 +1256,109 @@ kernel void k_dn_recur_cpu(device const float *cv [[buffer(0)]], device const fl
         y[(ulong)b * a.inner + h * a.hv + j] = nc_fmul(dn_cpu_dot(st, q, a.hv), a.rcp);
     }
 }
+
+// ---- The Qwen4 route's exact attention (gpu_qwen4_metal_attn_exact): the scores and the values in the CPU's own
+// order (model.c attn_scores and attn_values, read from Apple clang's arm64 build at -O3 -ffast-math), the softmax on
+// the host by the CPU's own attn_softmax between the two. The row map is the device route's (map[0] the count, then
+// the attended positions in order); scores and probabilities share one tile laid out [row][head][key].
+struct qa_cpu_args { uint dim, heads, kv_heads, map_stride; int k_kind, v_kind; ulong k_offset, v_offset, k_stride,
+                     v_stride; float scale; };
+
+// attn_scores' dot of a query head with an f16 key row: thirty-two-wide steps into eight four-lane accumulators of
+// fused multiply-adds, the groups g0..g7 (four elements each, in order) summed ((g6 + g4) + (g2 + g0)) +
+// ((g7 + g5) + (g3 + g1)) and then pairwise; a four-wide remainder carrying that sum in its lane 0; a scalar tail.
+static inline float qa_cpu_dot_f16(device const float *q, device const half *k, int n) {
+    int i = 0;
+    float s = 0.0f;
+    if (n > 3) {
+        if (n >= 32) {
+            float4 g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f, g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
+            for (; i + 32 <= n; i += 32) {
+#define QA_G(G, O) G = fma(float4(q[i + O], q[i + O + 1], q[i + O + 2], q[i + O + 3]), \
+                           float4(float(k[i + O]), float(k[i + O + 1]), float(k[i + O + 2]), float(k[i + O + 3])), G)
+                QA_G(g0, 0); QA_G(g1, 4); QA_G(g2, 8); QA_G(g3, 12); QA_G(g4, 16); QA_G(g5, 20); QA_G(g6, 24);
+                QA_G(g7, 28);
+#undef QA_G
+            }
+            const float4 c = ((g6 + g4) + (g2 + g0)) + ((g7 + g5) + (g3 + g1));
+            s = (c.x + c.y) + (c.z + c.w);
+        }
+        const int n4 = n & ~3;
+        if (i < n4) {
+            float4 v = float4(s, 0.0f, 0.0f, 0.0f);
+            for (; i + 4 <= n4; i += 4)
+                v = fma(float4(q[i], q[i + 1], q[i + 2], q[i + 3]),
+                        float4(float(k[i]), float(k[i + 1]), float(k[i + 2]), float(k[i + 3])), v);
+            s = (v.x + v.y) + (v.z + v.w);
+        }
+    }
+    for (; i < n; i++) s = fma(q[i], float(k[i]), s);
+    return s;
+}
+
+// attn_scores' dot with an f32 key row: sixteen-wide steps into four accumulators, (g3 + g2) + (g1 + g0) and then
+// pairwise, the four-wide remainder in lane 0, a scalar tail (the DeltaNet heads' dot, dn_cpu_dot, over f32 keys).
+static inline float qa_cpu_dot_f32(device const float *q, device const float *k, int n) {
+    int i = 0;
+    float s = 0.0f;
+    if (n > 3) {
+        if (n >= 16) {
+            float4 c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+            for (; i + 16 <= n; i += 16) {
+                c0 = fma(float4(q[i], q[i + 1], q[i + 2], q[i + 3]), float4(k[i], k[i + 1], k[i + 2], k[i + 3]), c0);
+                c1 = fma(float4(q[i + 4], q[i + 5], q[i + 6], q[i + 7]),
+                         float4(k[i + 4], k[i + 5], k[i + 6], k[i + 7]), c1);
+                c2 = fma(float4(q[i + 8], q[i + 9], q[i + 10], q[i + 11]),
+                         float4(k[i + 8], k[i + 9], k[i + 10], k[i + 11]), c2);
+                c3 = fma(float4(q[i + 12], q[i + 13], q[i + 14], q[i + 15]),
+                         float4(k[i + 12], k[i + 13], k[i + 14], k[i + 15]), c3);
+            }
+            const float4 c = (c3 + c2) + (c1 + c0);
+            s = (c.x + c.y) + (c.z + c.w);
+        }
+        const int n4 = n & ~3;
+        if (i < n4) {
+            float4 v = float4(s, 0.0f, 0.0f, 0.0f);
+            for (; i + 4 <= n4; i += 4)
+                v = fma(float4(q[i], q[i + 1], q[i + 2], q[i + 3]), float4(k[i], k[i + 1], k[i + 2], k[i + 3]), v);
+            s = (v.x + v.y) + (v.z + v.w);
+        }
+    }
+    for (; i < n; i++) s = fma(q[i], k[i], s);
+    return s;
+}
+
+// one score a thread: (key j, head, row t of the tile); scores[(t * heads + h) * keys + j] = dot * scale
+kernel void k_qwen4_attn_scores_cpu(device const float *q [[buffer(0)]], device const uchar *kc [[buffer(1)]],
+                                    device const uint *rows [[buffer(2)]], device float *scores [[buffer(3)]],
+                                    constant qa_cpu_args &a [[buffer(4)]], uint3 gid [[thread_position_in_grid]]) {
+    const uint j = gid.x, h = gid.y, t = gid.z, keys = a.map_stride - 1;
+    device const uint *map = rows + (ulong)t * a.map_stride;
+    if (h >= a.heads || j >= map[0]) return;
+    const uint kvh = h / (a.heads / a.kv_heads);
+    device const float *qh = q + ((ulong)t * a.heads + h) * a.dim;
+    device const uchar *row = kc + a.k_offset + (ulong)map[j + 1] * a.k_stride;
+    const float dot = a.k_kind == 3 ? qa_cpu_dot_f32(qh, (device const float *)row + (ulong)kvh * a.dim, a.dim)
+                                    : qa_cpu_dot_f16(qh, (device const half *)row + (ulong)kvh * a.dim, a.dim);
+    scores[((ulong)t * a.heads + h) * keys + j] = dot * a.scale;
+}
+
+// one output channel a thread: (channel i, head, row t); attn_values: out = sum over the attended keys, in order, of
+// fma(v, p, out) from 0 (its f16 tile and its tail loop both fuse, a term a position)
+kernel void k_qwen4_attn_values_cpu(device const float *probs [[buffer(0)]], device const uchar *vc [[buffer(1)]],
+                                    device const uint *rows [[buffer(2)]], device float *out [[buffer(3)]],
+                                    constant qa_cpu_args &a [[buffer(4)]], uint3 gid [[thread_position_in_grid]]) {
+    const uint i = gid.x, h = gid.y, t = gid.z, keys = a.map_stride - 1;
+    if (i >= a.dim || h >= a.heads) return;
+    device const uint *map = rows + (ulong)t * a.map_stride;
+    const uint kvh = h / (a.heads / a.kv_heads), count = map[0];
+    device const float *p = probs + ((ulong)t * a.heads + h) * keys;
+    float acc = 0.0f;
+    for (uint j = 0; j < count; j++) {
+        device const uchar *row = vc + a.v_offset + (ulong)map[j + 1] * a.v_stride;
+        const float v = a.v_kind == 3 ? ((device const float *)row)[(ulong)kvh * a.dim + i]
+                                      : float(((device const half *)row)[(ulong)kvh * a.dim + i]);
+        acc = fma(v, p[j], acc);
+    }
+    out[((ulong)t * a.heads + h) * a.dim + i] = acc;
+}

@@ -6982,6 +6982,7 @@ struct gpu_ink2 {
     id<MTLComputePipelineState> attn_logits, attn_values;
     id<MTLBuffer> attn_relative, attn_sink, attn_scores;
     id<MTLComputePipelineState> qwen_attn;
+    id<MTLComputePipelineState> qa_scores, qa_values;   // the exact attention's (gpu_qwen4_metal_attn_exact)
     id<MTLBuffer> qwen_k, qwen_v, qwen_rows;
     id<MTLComputePipelineState> qwen_dn;
     bool qwen_ordered;
@@ -7169,6 +7170,8 @@ void gpu_ink2_free(gpu_ink2 *h) {
     [h->attn_sink release];
     [h->attn_scores release];
     [h->qwen_attn release];
+    [h->qa_scores release];
+    [h->qa_values release];
     [h->qwen_k release];
     [h->qwen_v release];
     [h->qwen_rows release];
@@ -7490,6 +7493,11 @@ bool gpu_qwen4_metal_bind(model_t *m, bool ordered) {
         return false;
     }
     h->qwen_attn = mk_pipeline(h->dev, h->lib, @"k_qwen4_sparse_attention");
+    // the exact attention's scores and values, in the CPU's order (kernels_ink2.metal)
+    if (ordered) {
+        h->qa_scores = mk_pipeline(h->dev, h->lib, @"k_qwen4_attn_scores_cpu");
+        h->qa_values = mk_pipeline(h->dev, h->lib, @"k_qwen4_attn_values_cpu");
+    }
     if (h->qwen_attn && h->qwen_attn.threadExecutionWidth == 32 && !model_kv_v_shared(m)) {
         const size_t kbytes = model_k_boundary_bytes(m, m->n_layer + 1);
         const size_t vbytes = model_v_boundary_bytes(m, m->n_layer + 1);
@@ -9063,6 +9071,109 @@ int gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride, 
         for (int b = 0; b < rows; b++)
             memcpy(m->xb2 + (size_t)(b0 + b) * out_stride, result + (size_t)b * width, row_bytes);
         metal_qwen_attn_dispatches++;
+        b0 += rows;
+    }
+    return 1;
+    }
+}
+// The exact attention: gpu_qwen4_metal_attn's rows, tiles, row maps and workspace (so --info fit's figure is this
+// route's too), with the scores computed in the CPU's order (k_qwen4_attn_scores_cpu), each row's softmax by the
+// host's callback in place on the tile (the CPU's own attn_softmax, model.c), and the values in the CPU's order
+// (k_qwen4_attn_values_cpu). 1 computed, 0 declined before any work for gpu_qwen4_metal_attn's reasons (the host then
+// computes the layer and counts it), -1 a failure, which fails the step: nothing is computed another way. A K/V kind
+// with no CPU-order twin here (q8_0, fp4) is -1 too.
+static _Atomic unsigned long metal_qwen_attn_exact_tiles;
+unsigned long gpu_metal_qwen4_attn_exact_tiles(void) { return metal_qwen_attn_exact_tiles; }
+int gpu_qwen4_metal_attn_exact(model_t *m, int layer, int pos, int n, int out_stride, float scale,
+                               void (*softmax_row)(void *ctx, int b, const uint32_t *map, float *probs, int keys),
+                               void *ctx) {
+    @autoreleasepool {
+    gpu_ink2 *h = m->metal_products;
+    const layer_t *ly = &m->layers[layer];
+    if (!h || !h->qwen_k || ly->attn_sinks || n <= 0 || model_kv_is_ring(m, layer))
+        return 0;
+    const int dim = model_head_dim(m, layer), kv_heads = model_n_head_kv(m, layer);
+    const int heads = m->n_head, width = heads * dim;
+    if (dim <= 0 || kv_heads <= 0 || heads % kv_heads || out_stride < width) return 0;
+    const int kk = model_kv_kind_k(m), vk = model_kv_kind_v(m);
+    if (!h->qa_scores || !h->qa_values) return qwen4_metal_attn_error(layer, "exact kernels");
+    if ((kk != 0 && kk != 3) || (vk != 0 && vk != 3))
+        return qwen4_metal_attn_error(layer, "exact K/V kind (f16 or f32 only)");
+    const int window = model_is_swa(m, layer) ? m->swa_window : 0;
+    const bool indexed = ly->idx_wq && m->qsa_kraw;
+    const int ratio = indexed ? m->qsa_ratio : 1;
+    int max_keys = 0;
+    for (int b = 0; b < n; b++) {
+        int keys = pos + b + 1;
+        if (indexed && m->qsa_masked[b]) keys = m->qsa_budget + ratio - 1;
+        if (window && keys > window) keys = window;
+        if (keys > max_keys) max_keys = keys;
+    }
+    if (!max_keys) return 0;
+    const int stride = max_keys + 1;
+    const size_t map_bytes = sizeof(uint32_t) * (size_t)stride;
+    const size_t score_bytes = sizeof(float) * (size_t)heads * max_keys;
+    const size_t row_bytes = sizeof(float) * (size_t)width;
+    size_t cols = QWEN4_METAL_SCORE_TILE_BYTES / score_bytes;
+    if (cols == 0) cols = 1;
+    if (cols > (size_t)n) cols = (size_t)n;
+    const qwen4_metal_attn_args args = { dim, heads, kv_heads, stride, kk, vk, model_k_byte_off(m, layer),
+        model_v_byte_off(m, layer), model_k_row_bytes(m, layer), model_v_row_bytes(m, layer), scale };
+    const char *fault = getenv("RUNNER_TEST_METAL_QWEN4_ATTN_FAILURE");
+    if (!fault) fault = "";
+    if (!strcmp(fault, "workspace") ||
+        h->x.length < row_bytes * cols || h->y.length < row_bytes * cols ||
+        h->attn_scores.length < score_bytes * cols || h->qwen_rows.length < map_bytes * cols)
+        return qwen4_metal_attn_error(layer, "workspace");
+    for (int b0 = 0; b0 < n;) {
+        const int rows = (size_t)(n - b0) < cols ? n - b0 : (int)cols;
+        memcpy(h->x.contents, m->q + (size_t)b0 * width, (size_t)rows * row_bytes);
+        for (int t = 0; t < rows; t++) {
+            const int b = b0 + t, at = pos + b + 1;
+            const int full = at / ratio * ratio;
+            const uint8_t *keep = indexed && m->qsa_masked[b] ?
+                m->qsa_keep + (size_t)b * m->qsa_groups : NULL;
+            uint32_t *map = (uint32_t *)h->qwen_rows.contents + (size_t)t * stride;
+            int first = window && at > window ? at - window : 0, count = 0;
+            for (int p = first; p < at; p++) {
+                if (keep && p < full && !keep[p / ratio]) continue;
+                if (count == max_keys) return qwen4_metal_attn_error(layer, "row map");
+                map[++count] = (uint32_t)p;
+            }
+            if (!count) return qwen4_metal_attn_error(layer, "row map");
+            map[0] = (uint32_t)count;
+        }
+        for (int stage = 0; stage < 2; stage++) {
+            id<MTLCommandBuffer> cb = [h->q commandBuffer];
+            id<MTLComputeCommandEncoder> ce = !strcmp(fault, "encoder") ? nil : [cb computeCommandEncoder];
+            if (!ce) return qwen4_metal_attn_error(layer, "encoder");
+            [ce setComputePipelineState:stage ? h->qa_values : h->qa_scores];
+            [ce setBuffer:stage ? h->attn_scores : h->x offset:0 atIndex:0];
+            [ce setBuffer:stage ? h->qwen_v : h->qwen_k offset:0 atIndex:1];
+            [ce setBuffer:h->qwen_rows offset:0 atIndex:2];
+            [ce setBuffer:stage ? h->y : h->attn_scores offset:0 atIndex:3];
+            [ce setBytes:&args length:sizeof args atIndex:4];
+            [ce dispatchThreads:MTLSizeMake(stage ? (NSUInteger)dim : (NSUInteger)max_keys, (NSUInteger)heads,
+                                            (NSUInteger)rows)
+              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [ce endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted || !strcmp(fault, "command"))
+                return qwen4_metal_attn_error(layer, "command");
+            // TEST-ONLY RUNNER_TEST_METAL_QWEN4_ATTN_FAILURE=exact: this path alone fails, after its scores, so a
+            // caller that fell back to the device-only kernel would be seen to succeed
+            if (!stage && !strcmp(fault, "exact")) return qwen4_metal_attn_error(layer, "exact");
+            if (!stage)   // each row's softmax on the host, in place on the tile's scores
+                for (int t = 0; t < rows; t++)
+                    softmax_row(ctx, b0 + t, (const uint32_t *)h->qwen_rows.contents + (size_t)t * stride,
+                                (float *)h->attn_scores.contents + (size_t)t * heads * max_keys, max_keys);
+        }
+        const float *result = h->y.contents;
+        for (int b = 0; b < rows; b++)
+            memcpy(m->xb2 + (size_t)(b0 + b) * out_stride, result + (size_t)b * width, row_bytes);
+        metal_qwen_attn_dispatches++;   // device attention work, in either mode
+        metal_qwen_attn_exact_tiles++;
         b0 += rows;
     }
     return 1;

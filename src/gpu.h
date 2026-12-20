@@ -857,6 +857,14 @@ const float *gpu_qwen4_metal_dn(model_t *m, int layer, int first, int n, const f
 const char *gpu_qwen4_metal_detail(const model_t *m);
 // 1 computed, 0 declined before dispatch, -1 execution error.
 int        gpu_qwen4_metal_attn(model_t *m, int layer, int pos, int n, int out_stride, float scale);
+// The exact attention (RUNNER_QWEN4_METAL_CPU_ORDER=1): the scores and values on the device in the CPU's order,
+// each row's softmax by softmax_row on the host, in place over the row's [head][key] probabilities (keys apart),
+// whose positions are map[1..map[0]]. 1 computed, 0 declined as gpu_qwen4_metal_attn declines, -1 failed.
+int        gpu_qwen4_metal_attn_exact(model_t *m, int layer, int pos, int n, int out_stride, float scale,
+                                     void (*softmax_row)(void *ctx, int b, const uint32_t *map, float *probs,
+                                                         int keys),
+                                     void *ctx);
+unsigned long gpu_metal_qwen4_attn_exact_tiles(void);
 int        gpu_qwen4_metal_mm(model_t *m, const gguf_tensor *w, const float *x, int xs, float *y, int ys,
                              int ni, int no, const float *bias, int cols);
 // RUNNER_QWEN4_METAL_CPU_ORDER: the same product in the CPU's own order for the call (`batched`: mv_rows'

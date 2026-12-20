@@ -9813,6 +9813,9 @@ static _Atomic unsigned long mtp_metal_proj, mtp_host_proj, mtp_metal_attn, mtp_
 static _Atomic unsigned long q4_host_proj, q4_host_attn;
 // the (row, head) DeltaNet gates the host computed for the route's device recurrence (qwen4_metal_heads)
 static _Atomic unsigned long q4_dn_gates;
+// the exact attention's host share (attn_rows): the (row, head) softmaxes the host ran, and those over a QSA
+// selection (qsa_softmax)
+static _Atomic unsigned long q4_attn_softmax, q4_attn_softmax_qsa;
 #endif
 static _Atomic unsigned long mtp_host_runs, mtp_host_failed;   // the host head's runs (mtp_run), and failed ones
 static model_t *mv_metal_scope(model_t *m) {
@@ -11043,6 +11046,12 @@ static int route_kernels(char *out, int cap) {
     unsigned long qwen_attn = gpu_metal_qwen4_attn_dispatches();
     if (qwen_attn && n < cap)
         n += snprintf(out + n, (size_t)(cap - n), ",\"metal_qwen4_attention\":%lu", qwen_attn);
+    // the exact attention's device tiles and its host softmaxes, apart (RUNNER_QWEN4_METAL_CPU_ORDER)
+    unsigned long qwen_exact = gpu_metal_qwen4_attn_exact_tiles();
+    if ((qwen_exact || q4_attn_softmax) && n < cap)
+        n += snprintf(out + n, (size_t)(cap - n), ",\"metal_qwen4_attention_exact\":%lu,\"host_qwen4_attn_softmax\":%lu,"
+                      "\"host_qwen4_attn_softmax_qsa\":%lu", qwen_exact, (unsigned long)q4_attn_softmax,
+                      (unsigned long)q4_attn_softmax_qsa);
     unsigned long qwen_dn = gpu_metal_qwen4_dn_dispatches();
     if (qwen_dn && n < cap)
         n += snprintf(out + n, (size_t)(cap - n), ",\"metal_qwen4_deltanet\":%lu,\"host_qwen4_dn_gates\":%lu", qwen_dn,
@@ -21805,6 +21814,44 @@ static void attn_dev_why_once(int slot, const char *why) {
                 slot == 2 ? "recompute's" : "forward's", why);
 }
 
+#ifdef RUNNER_GPU_METAL
+// In CPU order only, use the device for the two matrix products and the
+// CPU's own softmax for the full and sparse attention probabilities.
+typedef struct { model_t *m; const fwd_layer *c; attn_job aj; } q4attn_ctx;
+static void q4attn_heads(void *vp, int h0, int h1) {
+    const q4attn_ctx *x = vp;
+    for (int h = h0; h < h1; h++) attn_softmax(&x->aj, h);
+}
+// one row's softmax on the host: its scores into m->att at their positions, attn_softmax per head (the CPU's own
+// compiled function, which reads only the row's attended positions), the probabilities back over the scores
+static void q4attn_softmax_row(void *vp, int b, const uint32_t *map, float *probs, int keys) {
+    q4attn_ctx *x = vp;
+    model_t *m = x->m;
+    const int count = (int)map[0], heads = m->n_head;
+    x->aj = attn_row_job(m, x->c, b);
+    for (int h = 0; h < heads; h++) {
+        float *att = m->att + (size_t)h * m->n_ctx;
+        const float *s = probs + (size_t)h * keys;
+        for (int j = 0; j < count; j++) att[map[j + 1]] = s[j];
+    }
+    tpool_run(m->tp, q4attn_heads, x, heads);
+    for (int h = 0; h < heads; h++) {
+        const float *att = m->att + (size_t)h * m->n_ctx;
+        float *p = probs + (size_t)h * keys;
+        for (int j = 0; j < count; j++) p[j] = att[map[j + 1]];
+    }
+    q4_attn_softmax += (unsigned long)heads;
+    if (x->aj.gkeep) q4_attn_softmax_qsa += (unsigned long)heads;
+}
+// TEST-ONLY RUNNER_TEST_QWEN4_ATTN_CHECK=1: each exact call's output compared value for value with the CPU's own
+// attention over the same rows and cache (the device's stays the run's); reported at exit
+static _Atomic unsigned long q4ac_calls, q4ac_rows, q4ac_diff;
+static void q4ac_report(void) {
+    fprintf(stderr, "qwen4 attention check: calls=%lu rows=%lu out_differing=%lu\n", (unsigned long)q4ac_calls,
+            (unsigned long)q4ac_rows, (unsigned long)q4ac_diff);
+}
+#endif
+
 NUM_STAGE void attn_rows(model_t *m, const fwd_layer *c) {
     const layer_t *ly = c->ly;
     const int l = c->l, n = c->n, xdim = c->xdim;
@@ -21822,12 +21869,50 @@ NUM_STAGE void attn_rows(model_t *m, const fwd_layer *c) {
     if (m->metal_products) {
         if (t_mv_failed) return;
         // Activation tracing forces the host attention path on the selected pass.
-        int result = dbg ? 0 : gpu_qwen4_metal_attn(m, l, c->pos, n, xdim, c->scale);
+        const bool ordered = q4co_mode() > 0;
+        q4attn_ctx qx = { m, c, { 0 } };
+        int result = dbg ? 0 : !ordered ? gpu_qwen4_metal_attn(m, l, c->pos, n, xdim, c->scale)
+                   : gpu_qwen4_metal_attn_exact(m, l, c->pos, n, xdim, c->scale, q4attn_softmax_row, &qx);
         if (result < 0) {
             t_mv_failed = true;
             return;
         }
         dev = result > 0;
+        static _Atomic int check = -1;
+        if (check < 0) { const char *e = getenv("RUNNER_TEST_QWEN4_ATTN_CHECK"); check = e && !strcmp(e, "1"); }
+        if (dev && ordered && check) {
+            const size_t bytes = sizeof(float) * (size_t)n * xdim;
+            float *dv = malloc(bytes);
+            if (dv) {
+                memcpy(dv, m->xb2, bytes);
+                const long runs = m->attn_batch_runs;
+                if (n > 1 && m->attn_batch >= 0) {
+                    attn_batch_job bj = { m, c };
+                    tpool_run(m->tp, attn_batch_items, &bj, m->n_head);
+                } else {
+                    for (int b = 0; b < n; b++) {
+                        attn_job aj = attn_row_job(m, c, b);
+                        attn_run(m, &aj, m->n_head);
+                    }
+                }
+                m->attn_batch_runs = runs;
+                unsigned long d = 0;
+                for (int b = 0; b < n; b++)
+                    for (int i = 0; i < q_dim; i++)
+                        d += memcmp(&dv[(size_t)b * xdim + i], &m->xb2[(size_t)b * xdim + i], sizeof(float)) != 0;
+                memcpy(m->xb2, dv, bytes);
+                static _Atomic bool registered;
+                if (!atomic_exchange(&registered, true)) atexit(q4ac_report);
+                q4ac_calls++;
+                q4ac_rows += (unsigned long)n;
+                q4ac_diff += d;
+            } else {
+                fprintf(stderr, "error: Qwen4 attention check could not copy the device output\n");
+                t_mv_failed = true;
+                return;
+            }
+            free(dv);
+        }
         if (!dev) q4_host_attn++;
         if (t_mtp_scope) {
             if (dev) mtp_metal_attn++;
