@@ -261,6 +261,25 @@
     "metal": "NOT RUN"
    }
   },
+  "muse15": {
+   "artifact": null,
+   "tool_protocol": {
+    "status": "NOT RUN"
+   },
+   "client_loop": {
+    "status": "NOT RUN"
+   },
+   "sampling_anchor": {
+    "status": "PASS",
+    "preset": "muse15",
+    "anchor": "meta-models/Muse-Glimmer-1.5-30B at 4bc2b405, generation_config.json and model card"
+   },
+   "backends": {
+    "cpu": "NOT RUN",
+    "cuda": "NOT RUN",
+    "metal": "NOT RUN"
+   }
+  },
   "gemma": {
    "artifact": "gemma-3-4b-it-q4_k_m",
    "tool_protocol": {
@@ -1392,7 +1411,8 @@
   },
   "muse-glimmer": {
    "templates": [
-    "muse"
+    "muse",
+    "muse15"
    ],
    "artifacts": [
     "muse-glimmer-30b-kquant"

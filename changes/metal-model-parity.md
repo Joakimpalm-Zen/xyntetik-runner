@@ -1,3 +1,8 @@
+- Runner now recognizes [Muse-Glimmer-1.5](MANUAL.md#muse-glimmer-15-template).
+  The new preset uses Meta’s sampling defaults.
+  Chat Completions keeps commentary separate from reasoning and preserves
+  tool arguments after a progress update. Chat Completions, Responses and
+  Messages accept all four reasoning effort levels.
 - Metal can run the Clef backbone for [decision requests](MANUAL.md#clef-decisions-v1systemone).
   The CPU scores the options. Fixed LoRA adapters run on Metal with the
   backbone for Clef and the Qwen3.5 family, including Hemmingway.

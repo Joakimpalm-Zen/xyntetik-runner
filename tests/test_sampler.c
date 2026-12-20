@@ -82,6 +82,13 @@ static void test_preset_selection(void) {
     assert(!strcmp(p->name, "granite42"));
     assert(EQ(p->temp, 1.0f) && EQ(p->top_p, 0.95f) && p->top_k == 0);
     assert(EQ(p->repeat_penalty, 1.0f) && EQ(p->min_p, 0.0f));
+    // Muse-Glimmer-1.5's generation_config.json: temperature 1.0, top_p 0.95, top_k 64, and no min_p (the generic
+    // preset's 0.05 was not the publisher's); Muse-Glimmer-30B, which publishes none, keeps the generic preset
+    p = sampler_preset_for("muse-glimmer", "Muse Glimmer 1.5 30B", TMPL_MUSE15);
+    assert(!strcmp(p->name, "muse15"));
+    assert(EQ(p->temp, 1.0f) && EQ(p->top_p, 0.95f) && p->top_k == 64);
+    assert(EQ(p->min_p, 0.0f) && EQ(p->repeat_penalty, 1.0f));
+    assert(!strcmp(sampler_preset_for("muse-glimmer", "Muse Glimmer 30B", TMPL_MUSE)->name, "generic"));
     // Qwen3 proper keeps its own card: 0.6 / 0.95 / 20 (generation_config
     // of Qwen3-4B agrees), and a qwen3 file under the plain thinking ChatML
     // template stays there.

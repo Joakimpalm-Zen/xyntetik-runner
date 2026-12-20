@@ -809,6 +809,13 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
             goto out;
         }
     }
+    if (s->tmpl == TMPL_MUSE15) {
+        char why[256];
+        if (!muse15_messages_check(msgs, why, sizeof why)) {
+            send_error(fd, 400, why);
+            goto out;
+        }
+    }
     // With no tools declared or tool_choice none the flag is vacuous and stays
     // tolerated: ordinary OpenAI-shaped traffic sends it anyway.
     // tool_decl_native picks native declarations or the strict envelope's
@@ -826,7 +833,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
     // envelope: prompt and parser must agree on the protocol.
     if (strict && !native_decl && !tool_envelope_native(&env))
         sb_put(&ts, env.system_turn, strlen(env.system_turn));
-    else if (!native_decl && s->tmpl != TMPL_MUSE)
+    else if (!native_decl && !is_muse(s->tmpl))
         tools_render_for(s->tmpl, tools, &ts);
     // ornith / granite 4.2 fold the caller's system text into the
     // declaration turn the way their references do (tools_system_fold, the
@@ -944,6 +951,16 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
         if (s->tmpl == TMPL_MISTRAL_V15) {
             cm[n_cm++] = (chat_msg){ .role = role, .content = "", .name = turn_name,
                                     .source = msgs->items[i] };
+            continue;
+        }
+        if (s->tmpl == TMPL_MUSE15) {
+            // render_muse15 reads the message itself, as the template does: content parts, reasoning, tool_calls,
+            // tool_call_id, recipient, end_turn, timestamps; and the request's current_date, cutoff_date and
+            // deferred_render_mode. turn_name is Runner's own resolution of a result no call names.
+            jv *kw = jv_get(req, "chat_template_kwargs");
+            cm[n_cm++] = (chat_msg){ .role = role, .content = "", .name = turn_name,
+                                    .source = msgs->items[i],
+                                    .kwargs = kw && kw->type == J_OBJ ? kw : NULL };
             continue;
         }
         if (s->tmpl == TMPL_QWEN4) {

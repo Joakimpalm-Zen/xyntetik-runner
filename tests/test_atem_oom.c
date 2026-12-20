@@ -233,6 +233,53 @@ static int fill_sweep(const char *src) {
 }
 
 #include "test_stdout.h"
+// Muse-Glimmer-1.5's grammar (its commentary message beside every recipient, and between calls): every
+// allocation of a compile failed in turn gives a NULL with a reason and nothing leaked, never a partial grammar.
+static int grammar15_sweep(bool parallel) {
+    static const char src[] =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"probe\",\"parameters\":{\"type\":\"object\","
+        "\"properties\":{\"x\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"}},\"required\":[\"x\"]}}},"
+        "{\"type\":\"function\",\"function\":{\"name\":\"other\",\"parameters\":{\"type\":\"object\"}}}]";
+    fail_at = -1;
+    jv *tools = json_parse(src, strlen(src));
+    assert(tools);
+    char err[256] = "";
+    alloc_calls = 0;
+    long baseline = alloc_live;
+    snode *whole = parallel ? schema_compile_atem15_parallel(tools, NULL, err, (int)sizeof err)
+                            : schema_compile_atem15_turn(tools, true, NULL, NULL, ATEM_TURN_EITHER, err, (int)sizeof err);
+    long total = alloc_calls;
+    assert(whole);
+    schema_free(whole);
+    assert(alloc_live == baseline);
+    int wrong = 0;
+    for (long k = 0; k < total; k++) {
+        err[0] = 0;
+        alloc_calls = 0;
+        fail_at = k;
+        snode *n = parallel ? schema_compile_atem15_parallel(tools, NULL, err, (int)sizeof err)
+                            : schema_compile_atem15_turn(tools, true, NULL, NULL, ATEM_TURN_EITHER, err,
+                                                         (int)sizeof err);
+        fail_at = -1;
+        if (n) schema_free(n);
+        else if (!err[0]) {
+            if (wrong < 4) fprintf(stderr, "atem15 %s: allocation %ld of %ld failed with no reason\n",
+                                   parallel ? "parallel" : "turn", k, total);
+            wrong++;
+        }
+        if (alloc_live != baseline) {
+            if (wrong < 4) fprintf(stderr, "atem15 %s: allocation %ld failed: %ld blocks leaked\n",
+                                   parallel ? "parallel" : "turn", k, alloc_live - baseline);
+            wrong++;
+            alloc_live = baseline;
+        }
+    }
+    printf("atem oom: Muse-Glimmer-1.5 %s grammar: %ld allocations failed in turn, %d wrong\n",
+           parallel ? "parallel" : "turn", total, wrong);
+    jv_free(tools);
+    return wrong;
+}
+
 int main(void) {
     test_stdout_by_line();
     int bad = 0;
@@ -261,6 +308,8 @@ int main(void) {
                  "{\\\"x\\\":10}");
     bad += sweep("{\"allOf\":[{\"type\":\"integer\",\"maximum\":-4}]}", "", "{\\\"x\\\":-4}");
     bad += sweep("{\"type\":\"number\",\"const\":5}", "", "{\\\"x\\\":5}");
+    bad += grammar15_sweep(false);
+    bad += grammar15_sweep(true);
     if (bad) {
         fprintf(stderr, "atem oom: %d wrong outputs or leaks\n", bad);
         return 1;

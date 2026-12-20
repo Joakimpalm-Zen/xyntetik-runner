@@ -116,6 +116,9 @@ static const struct {
     { "qwen36",           0,  34, 0, 0, 1, "qwen3_xml",     1 },
     { "mistral-sys",      0,   0, 1, 0, 0, "mistral_args",  1 },
     { "inkling2", 79, 79, 1, 0, 0, "inkling2", 1 },
+    // Muse-Glimmer-1.5: its system turn opens every prompt, the empty one included: the reference's 669 and 687
+    // bytes (no live date) plus the ownership marks; ON opens the to=self turn, OFF the to=user answer; atem calls
+    { "muse15",       691, 711, 1, 1, 1, "atem",          1 },
 };
 #define N_FAMILY ((int)(sizeof FAMILY / sizeof *FAMILY))
 
@@ -251,7 +254,7 @@ static void capacity_sweep(int t, const jv *tools) {
 // that reads neither must render exactly what the mode alone renders.
 static void mode_bits_are_ignored(int t, const jv *tools) {
     const char *name = template_name(t);
-    bool reads_effort = t == TMPL_QWEN38 || t == TMPL_MUSE || t == TMPL_SPARK;
+    bool reads_effort = t == TMPL_QWEN38 || t == TMPL_MUSE || t == TMPL_MUSE15 || t == TMPL_SPARK;
     bool reads_recipients = t == TMPL_MUSE;
     static const int MODES[] = { THINK_DEFAULT, THINK_ON, THINK_OFF };
     static const int BITS[] = { THINK_EFFORT_MEDIUM, THINK_EFFORT_LOW,
@@ -299,7 +302,7 @@ static const char *opener(int t) {
     case TMPL_SPARK: case TMPL_SPARK25: case TMPL_LFM2_24B: return "<think>";
     case TMPL_K2H: return "<ifm|think>\n";
     case TMPL_HARMONY: return "<|start|>assistant<|channel|>analysis<|message|>";
-    case TMPL_MUSE: return "<|start|>assistant to=self<|message|>";
+    case TMPL_MUSE: case TMPL_MUSE15: return "<|start|>assistant to=self<|message|>";
     case TMPL_GEMMA4: case TMPL_GEMMA4_MAINLINE: return "<|channel>thought\n";
     default: return NULL;
     }
@@ -368,14 +371,14 @@ int main(void) {
     test_stdout_by_line();
     test_inkling_source_contract();
     test_inkling_edge_parts();
-    CHECK(N_FAMILY == TMPL_MISTRAL_SYS + 2,
-          "the table has %d rows for %d template ids", N_FAMILY, TMPL_MISTRAL_SYS + 2);
+    CHECK(N_FAMILY == TMPL_MISTRAL_SYS + 3,
+          "the table has %d rows for %d template ids", N_FAMILY, TMPL_MISTRAL_SYS + 3);
     jv *tools = json_parse(TOOL_SRC, strlen(TOOL_SRC));
     CHECK(tools != NULL, "tool fixture parses");
     chat_msg user[1] = { { .role = "user", .content = "Hello" } };
     for (int row = 0; row < N_FAMILY; row++) {
         // Keep the legacy range and test the newly appended family by its id.
-        int t = row <= TMPL_MISTRAL_SYS ? row : TMPL_INKLING2;
+        int t = row <= TMPL_MISTRAL_SYS ? row : row == TMPL_MISTRAL_SYS + 1 ? TMPL_INKLING2 : TMPL_MUSE15;
         const char *name = FAMILY[row].name;
 
         size_t e0 = render(t, NULL, 0, false, THINK_DEFAULT, NULL, A, sizeof A);

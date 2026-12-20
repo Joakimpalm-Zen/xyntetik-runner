@@ -141,6 +141,10 @@
       "fixture": "muse",
       "reasoning": "channel"
     },
+    "muse15": {
+      "fixture": "muse",
+      "reasoning": "channel"
+    },
     "nemotron": {
       "fixture": "plain",
       "reasoning": "tags"

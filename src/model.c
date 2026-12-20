@@ -7823,6 +7823,20 @@ static bool bind_qwen4_expert_geometry(model_t *m, gguf_file *g) {
 static bool bind_tensors(model_t *m, gguf_file *g, const model_params *p) {
     const char *arch = gguf_get_str(g, "general.architecture", "?");
     if (!bind_qwen4_expert_geometry(m, g) || !bind_global_tensors(m, g)) return false;
+    // Meta's Muse-Glimmer-1.5 GGUF declares {arch}.vocab_size (202048, its embedding's rows); Unsloth's omits it. The
+    // embedding table defines n_vocab, so a declaration it contradicts (or one that is not a usable count) is a file
+    // wrong about itself: refused, rather than one of the two picked.
+    if (m->ad->id == ARCH_MUSE_GLIMMER) {
+        char key[128];
+        if (gguf_get(g, AK("vocab_size"))) {
+            uint32_t declared = gguf_get_u32(g, AK("vocab_size"), 0);
+            if (declared != (uint32_t)m->n_vocab) {
+                bind_err(m, "error: %s declares %u tokens but token_embd.weight has %d rows\n",
+                         AK("vocab_size"), declared, m->n_vocab);
+                return false;
+            }
+        }
+    }
 
     // one spare slot: block n_layer is the NextN/MTP head when consumed
     m->layers = calloc(m->n_layer + 1, sizeof(layer_t));

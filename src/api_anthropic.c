@@ -354,7 +354,7 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
                 // NULL for families that do not use it, which is what the
                 // renderer expects.
                 turn_add_native(t, "tool", result,
-                                (is_gemma4(tmpl) || tmpl == TMPL_MUSE)
+                                (is_gemma4(tmpl) || is_muse(tmpl))
                                     ? name : NULL, NULL);
             }
         } else if (!strcmp(bt, "thinking") || !strcmp(bt, "redacted_thinking")) {
@@ -404,7 +404,7 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
                     return false;
                 }
             }
-            const char *think_txt = (tmpl == TMPL_HARMONY || tmpl == TMPL_MUSE) &&
+            const char *think_txt = (tmpl == TMPL_HARMONY || is_muse(tmpl)) &&
                                     !strcmp(bt, "thinking")
                 ? jv_str(jv_get(b, "thinking"), NULL) : NULL;
             if (think_txt && think_txt[0])
@@ -441,7 +441,7 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
         // muse addresses its recipient turn ` to=NAME`; the name comes off the
         // message so it outlives the (freed) synthesized array.
         turn_add_native(t, role, rendered.s,
-                        tmpl == TMPL_MUSE ? first_call_name : NULL, NULL);
+                        is_muse(tmpl) ? first_call_name : NULL, NULL);
     } else if (body.n) {
         turn_add(t, role, body.s);
     } else {
@@ -774,6 +774,17 @@ static char *messages_prompt(slot_t *s, sock_t fd, jv *req, tool_envelope *env,
         return NULL;
     }
     if (template_kwarg_refused(s, fd, req, KWARG_MESSAGES)) return NULL;
+    // Muse-Glimmer-1.5 renders an effort level (its "Reasoning strength: N."): output_config.effort, Messages' own
+    // spelling, reaches it here; every other family's Messages turn reads none, as before
+    int m15_effort = 0;
+    if (s->tmpl == TMPL_MUSE15) {
+        const char *why = NULL;
+        m15_effort = req_template_effort(s->tmpl, req, &why);
+        if (m15_effort < 0) {
+            send_error(fd, 400, why);
+            return NULL;
+        }
+    }
 
     jv *msgs = jv_get(req, "messages");
     if (!msgs || msgs->type != J_ARR || msgs->n == 0) {
@@ -939,7 +950,7 @@ static char *messages_prompt(slot_t *s, sock_t fd, jv *req, tool_envelope *env,
         // t.total is the opening guess only -- under Harmony the tool
         // namespace it never counted is rendered into the prompt too.
         prompt = render_prompt_state_alloc(s->tmpl, t.cm, t.n, true,
-                                           messages_thinking_mode(req),
+                                           messages_thinking_mode(req) | m15_effort,
                                            native_tools, t.total + 256, rs);
         if (!prompt) { oom = true; ok = false; }
     }

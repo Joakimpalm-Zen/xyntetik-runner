@@ -2280,7 +2280,8 @@ static int envelope_map_buffered(const tool_envelope *env, gen_ctx *g, sbuf *tc,
         // would have. A fault (an invalid block, a call left open) does not
         // void the turn: the valid calls and the prose are the model's real
         // output and are kept; the finish reason names the fault.
-        bool keep_reason = env->proto == TP_INKLING2 || env->proto == TP_INKLING_PLAIN;
+        bool keep_reason = env->proto == TP_INKLING2 || env->proto == TP_INKLING_PLAIN ||
+                           env->proto == TP_MUSE15_PLAIN;
         int n_calls = 0;
         int rc = tool_stream_map_channels_ex(env, doc, doc_n, truncated,
                                              keep_reason ? &mapped_reason : NULL,
@@ -2756,6 +2757,15 @@ static snode *tool_schema_compile(const tool_envelope *env, jv *final,
             env->tools, env->kind == TCH_AUTO, only,
             env->kind == TCH_AUTO ? final : NULL,
             thinking, env->parallel, err, cap);
+    } else if (env->proto == TP_ATEM && env->commentary) {
+        // Muse-Glimmer-1.5: the 30B's choice below, each turn also admitting its `to=commentary` message
+        const char *only = env->kind == TCH_NAMED ? env->named : NULL;
+        final = env->kind == TCH_AUTO ? final : NULL;
+        enum atem_turn_start start = !final && reasoning_open ? ATEM_TURN_AFTER_REASONING : ATEM_TURN_EITHER;
+        schema = !final && !reasoning_open && env->parallel && env->kind != TCH_AUTO
+                   ? schema_compile_atem15_parallel(env->tools, only, err, cap)
+                   : schema_compile_atem15_turn(env->tools, final != NULL || env->kind == TCH_AUTO, only, final,
+                                                start, err, cap);
     } else if (env->proto == TP_ATEM) {
         const char *only = env->kind == TCH_NAMED ? env->named : NULL;
         final = env->kind == TCH_AUTO ? final : NULL;
@@ -4005,7 +4015,7 @@ static bool creq_schema(const creq_ctx *c, completion_req *q, creq_err *err) {
         }
     } else if (sch) {
         char serr[320];   // a pattern's refusal names its construct (R2.18)
-        schema = chat && s->tmpl == TMPL_MUSE
+        schema = chat && is_muse(s->tmpl)
                    ? schema_compile_muse_user_payload(sch, serr, sizeof(serr))
                    : schema_compile(sch, serr, sizeof(serr));
         if (!schema) {
@@ -4165,6 +4175,13 @@ static void completion_apply(slot_t *s, const completion_req *q, const char *pro
             e->n_spell = template_inkling_spell_ids(
                 e->tok, e->spell_ids,
                 (int)(sizeof e->spell_ids / sizeof *e->spell_ids), env != NULL);
+        else if (s->tmpl == TMPL_MUSE15 && !env) {
+            // the plain turn's demultiplexer reads its message framing (ts_m15_plain)
+            engine_spell_control(e, "<|message|>");
+            engine_spell_control(e, "<|eom|>");
+            engine_spell_control(e, "<|start|>");
+            engine_spell_control(e, "<|eot|>");
+        }
         else if (env && proto_lfm2(env->proto)) {
             engine_spell_control(e, "<|tool_call_start|>");
             engine_spell_control(e, "<|tool_call_end|>");
@@ -5186,6 +5203,12 @@ static const tool_envelope INKLING_PLAIN_ENV = {
     .proto = TP_INKLING_PLAIN,
     .parse_only = true,
 };
+// Muse-Glimmer-1.5's plain chat: its recipient turns demultiplexed (template.c ts_m15_plain), self to reasoning and
+// every other message's text to content, its headers never content. Muse-Glimmer-30B keeps the think splitter.
+static const tool_envelope MUSE15_PLAIN_ENV = {
+    .proto = TP_MUSE15_PLAIN,
+    .parse_only = true,
+};
 
 // Phase 1 of a turn: the prompt into the model inside one device turn, reusing
 // what the slot or the shared store holds (the slot's KV is free; the store
@@ -5378,7 +5401,9 @@ static bool turn_open(turn_result *t) {
     const tool_envelope *stream_env = env ? env
         : chat && s->tmpl == TMPL_INKLING2 && !q->schema && !q->json_mode
         ? &INKLING_PLAIN_ENV
-        : q->stream && chat && s->tmpl == TMPL_MUSE && q->schema
+        : chat && s->tmpl == TMPL_MUSE15 && !q->schema && !q->json_mode
+        ? &MUSE15_PLAIN_ENV
+        : q->stream && chat && is_muse(s->tmpl) && q->schema
         ? &MUSE_PLAIN_ENV : NULL;
     // A protocol whose own demultiplexer follows the channels (Harmony,
     // Gemma 4, and Inkling 2 Mini) starts the splitter cold and owns that
@@ -5387,7 +5412,8 @@ static bool turn_open(turn_result *t) {
                           (stream_env->proto == TP_HARMONY ||
                            stream_env->proto == TP_GEMMA4 ||
                            stream_env->proto == TP_INKLING2 ||
-                           stream_env->proto == TP_INKLING_PLAIN);
+                           stream_env->proto == TP_INKLING_PLAIN ||
+                           stream_env->proto == TP_MUSE15_PLAIN);
     t->primed = t->reasoning_open && !demux_channels;
     // ...and that demultiplexer, streamed and buffered, reads the turn from
     // the opener the prompt wrote, as the model does: a Gemma 4 or Inkling
@@ -5738,7 +5764,9 @@ static void turn_respond(turn_result *t) {
         int n_tc = 0;
         const tool_envelope *buf_env = env ? env
             : (chat && s->tmpl == TMPL_INKLING2 && !q->schema && !q->json_mode)
-            ? &INKLING_PLAIN_ENV : NULL;
+            ? &INKLING_PLAIN_ENV
+            : (chat && s->tmpl == TMPL_MUSE15 && !q->schema && !q->json_mode)
+            ? &MUSE15_PLAIN_ENV : NULL;
         if (buf_env) {
             bool fault = false;
             n_tc = envelope_map_buffered(buf_env, g, &tc, t->turn_cut,
@@ -5753,7 +5781,7 @@ static void turn_respond(turn_result *t) {
             if (fault) t->finish = "envelope_error";
             if (g->tool_implicit && !t->cut_detail) t->cut_detail = "tool_call_implicit_close";
         } else if (chat) {
-            if (s->tmpl == TMPL_MUSE && q->schema)
+            if (is_muse(s->tmpl) && q->schema)
                 muse_user_payload_strip(&g->out);
             n_tc = tool_calls_parse_for(s->tmpl, &g->out, &tc);
             if (n_tc) {

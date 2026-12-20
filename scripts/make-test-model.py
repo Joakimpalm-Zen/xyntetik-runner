@@ -71,6 +71,8 @@ MUSE = False       # muse-glimmer: gated attention + QK/sandwich norms + NoPE
 MUSE_GATE_FLAT = False  # zero the attn_gate weights (sigmoid -> flat 0.5)
 DECLARE_REMOVED = []    # --declare-removed: (part, block) pairs, see below
 MUSE_ALL_SWA = False    # pattern array all-sliding (every layer ropes)
+MUSE_SWA_BASE = None    # --muse-swa-base F: declared rope.freq_base_swa ("main": the main base, as Meta's 1.5 file)
+MUSE_VOCAB_SIZE = None  # --muse-vocab-size N: declared {arch}.vocab_size ("actual": the vocabulary's own size)
 KVIST_SHAPE = False     # --kvist-shape: with --muse-glimmer, Xyntetik-Kvist-14B's proportions (see the option)
 K2H_GROUPS = 0          # k2-horizon: the hidden-state norm groups (0: not k2h)
 K2H_DECLARE = None      # the group count the file declares (default K2H_GROUPS)
@@ -286,6 +288,18 @@ while i < len(args):
         MUSE_GATE_FLAT = True
     elif a == "--muse-all-swa":
         MUSE_ALL_SWA = True
+    elif a == "--muse15-keys":
+        # with --muse-glimmer: the keys Meta's Muse-Glimmer-1.5 INT4-Q4_K file declares beyond Unsloth's, at the values
+        # it declares them: rope.freq_base_swa equal to the main base and vocab_size equal to the vocabulary
+        # (rope.dimension_count, its third, every muse fixture writes)
+        MUSE_SWA_BASE = "main"
+        MUSE_VOCAB_SIZE = "actual"
+    elif a == "--muse-swa-base":
+        i += 1
+        MUSE_SWA_BASE = float(args[i])
+    elif a == "--muse-vocab-size":
+        i += 1
+        MUSE_VOCAB_SIZE = int(args[i])
     elif a == "--granite":
         # IBM Granite dense: embedding_scale, a FIXED attention scale,
         # residual_scale on both branch outputs, divided logit scale, tied
@@ -568,6 +582,8 @@ if HEADS:
     N_HEAD, N_KV = HEADS
 if WIDE:
     N_EMBD, N_FF = 256, 512
+if (MUSE_SWA_BASE is not None or MUSE_VOCAB_SIZE is not None) and not MUSE:
+    sys.exit("--muse15-keys, --muse-swa-base and --muse-vocab-size require --muse-glimmer")
 if KVIST_SHAPE:
     if not MUSE:
         sys.exit("--kvist-shape requires --muse-glimmer")
@@ -1057,6 +1073,11 @@ if MUSE:
         kf(f"{ARCH}.logit_scale", 0.19611613513818404 if KVIST_SHAPE else 0.5),
         kf(f"{ARCH}.final_logit_softcapping", 20.0 if KVIST_SHAPE else 30.0),
     ]
+    if MUSE_SWA_BASE is not None:
+        meta_kvs.append(kf(f"{ARCH}.rope.freq_base_swa",
+                           (500000.0 if KVIST_SHAPE else 10000.0) if MUSE_SWA_BASE == "main" else MUSE_SWA_BASE))
+    if MUSE_VOCAB_SIZE is not None:
+        meta_kvs.append(ku(f"{ARCH}.vocab_size", N_VOCAB if MUSE_VOCAB_SIZE == "actual" else MUSE_VOCAB_SIZE))
 if ESERIES_SHARED_KV:
     meta_kvs.append(
         ku(f"{ARCH}.attention.shared_kv_layers", ESERIES_SHARED_KV))

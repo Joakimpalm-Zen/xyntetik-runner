@@ -5998,6 +5998,9 @@ ROOT_PYTEST_TESTS = \
     tests/test_moe_replay.py \
     tests/test_mtp_admission.py \
     tests/test_mtp_consume.py \
+    tests/test_muse15_model.py \
+    tests/test_muse15_serving.py \
+    tests/test_muse15_template.py \
     tests/test_muse_auto_toolchoice.py \
     tests/test_muse_autograd.py \
     tests/test_muse_glimmer.py \

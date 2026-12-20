@@ -225,3 +225,79 @@ def test_record_must_not_overwrite_logits(fx, tmp_path):
     p, out = _run(fx, tmp_path, "--ids", str(fx["snap"] / "ids.txt"), "--record", str(tmp_path / "rows"))
     assert p.returncode and "distinct" in p.stderr, p.stderr[-500:]
     assert not any(path.exists() for path in out.values())
+
+
+def _plan(snap):
+    p = subprocess.run([sys.executable, str(SCRIPT), "--plan", "--snapshot", str(snap)], cwd=ROOT,
+                       capture_output=True, text=True, timeout=300)
+    return p.returncode, (json.loads(p.stdout) if p.stdout.strip().startswith("{") else None), p.stderr
+
+
+def _copy_snapshot(fx, tmp_path, weight_map=None, shards=True):
+    import shutil
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    for f in ("config.json",):
+        shutil.copy(fx["snap"] / f, snap / f)
+    idx = json.loads((fx["snap"] / "model.safetensors.index.json").read_text())
+    if weight_map is not None:
+        idx["weight_map"] = weight_map
+    (snap / "model.safetensors.index.json").write_text(json.dumps(idx))
+    if shards:
+        for f in ("model-00000.safetensors", "model-00001.safetensors"):
+            shutil.copy(fx["snap"] / f, snap / f)
+    return snap, idx["weight_map"]
+
+
+def test_plan_binds_every_text_tensor_from_config_and_index_alone(fx, tmp_path):
+    # no shards on disk: the binding is the config's modules against the index's names, no weight read
+    snap, wm = _copy_snapshot(fx, tmp_path, shards=False)
+    rc, p, err = _plan(snap)
+    assert rc == 0, err[-800:]
+    assert p["text_tensors"] == p["bound"] == len(fx["text"]) and not p["missing"] and not p["unbound"], p
+    assert p["shards_present"] == [] and p["shapes_checked"] == 0
+    assert p["layers"] == L and p["vocab"] == V and p["sliding_window"] == WINDOW
+    assert p["nope_is_full"] and p["nope_layers"] == [i for i in range(L) if (i + 1) % 4 == 0]
+    assert p["min_positions_past_window"] == WINDOW + 1 and p["qk_scale_factor"] == 3.87
+    assert p["transformers"] == transformers.__version__ and len(p["modeling_sha256"]) == 64
+
+
+def test_plan_checks_shapes_when_the_shards_are_there(fx, tmp_path):
+    snap, _ = _copy_snapshot(fx, tmp_path)
+    rc, p, err = _plan(snap)
+    assert rc == 0 and p["shapes_checked"] == len(fx["text"]) and not p["shape_mismatch"], (err[-400:], p)
+
+
+def test_plan_refuses_a_missing_an_unbound_and_a_misshapen_tensor(fx, tmp_path):
+    wm = json.loads((fx["snap"] / "model.safetensors.index.json").read_text())["weight_map"]
+    gone = sorted(k for k in wm if k.startswith("model.language_model.layers.3."))[0]
+    for case, m in (("missing", {k: v for k, v in wm.items() if k != gone}),
+                    ("unbound", {**wm, "model.language_model.layers.3.extra.weight": wm[gone]}),
+                    ("vision only", {**{k: v for k, v in wm.items()}, "model.vision_tower.x.weight": wm[gone]})):
+        d = tmp_path / case.replace(" ", "_")
+        d.mkdir()
+        snap, _ = _copy_snapshot(fx, d, weight_map=m, shards=False)
+        rc, p, _ = _plan(snap)
+        if case == "vision only":   # a tensor outside the text stack is excluded, not a failure
+            assert rc == 0 and p["excluded"] == {"model.vision_tower": 1}, p
+        else:
+            assert rc == 1 and p[case] and (gone in p[case] or "extra" in p[case][0]), (case, p)
+    # a shard whose header disagrees with the modules' shape
+    d = tmp_path / "shape"
+    d.mkdir()
+    snap, _ = _copy_snapshot(fx, d)
+    bad = {k: v for k, v in fx["text"].items() if wm[k] == "model-00000.safetensors"}
+    k0 = sorted(bad)[0]
+    bad[k0] = torch.zeros(*(s + 1 for s in bad[k0].shape), dtype=torch.bfloat16)
+    safetensors_torch.save_file({k: v.contiguous() for k, v in bad.items()}, str(snap / "model-00000.safetensors"))
+    rc, p, _ = _plan(snap)
+    assert rc == 1 and [m[0] for m in p["shape_mismatch"]] == [k0], p
+    # The right shapes in the wrong shards still prevent a real forward.
+    d = tmp_path / "misplaced"
+    d.mkdir()
+    other = next(k for k in fx["text"] if wm[k] != wm[k0])
+    moved = dict(wm)
+    moved[k0], moved[other] = wm[other], wm[k0]
+    snap, _ = _copy_snapshot(fx, d, weight_map=moved)
+    rc, p, _ = _plan(snap)
+    assert rc == 1 and sorted(p["missing_from_shard"]) == sorted([k0, other]), p

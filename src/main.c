@@ -516,7 +516,7 @@ static int train_eot_id(tokenizer *tok, int tmpl) {
     case TMPL_K2H: s = "<|ifm|im_end|>"; break;
     case TMPL_GEMMA: s = "<end_of_turn>"; break;
     case TMPL_GEMMA4: case TMPL_GEMMA4_MAINLINE: case TMPL_GEMMA4_BOLT: s = "<turn|>"; break;
-    case TMPL_MUSE: s = "<|eot|>"; break;
+    case TMPL_MUSE: case TMPL_MUSE15: s = "<|eot|>"; break;
     case TMPL_PHI3: case TMPL_PHI4: s = "<|end|>"; break;
     case TMPL_HARMONY: s = "<|return|>"; break;
     case TMPL_INKLING2: s = "<|content_model_end_sampling|>"; break;
@@ -1323,7 +1323,7 @@ static void usage_to(FILE *f, const char *prog) {
         "                 apertus|apertus15|ornith|qwen35|qwen35-nothink|qwen36|nemotron|\n"
         "                 nemotron35|hermes4|granite|granite4|granite42|\n"
         "                 qwen38|qwen3-coder|mellum|minicpmv|minicpmv-fixed|\n"
-        "                 muse|harmony|raw\n"
+        "                 muse|muse15|harmony|raw\n"
         "                 (default: auto). Applies to chat and --serve; not\n"
         "                 valid with a multi-model -m swap set\n"
         "  --no-bos       do not add BOS token\n"

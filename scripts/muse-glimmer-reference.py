@@ -8,6 +8,13 @@ and the publisher's logit scale and softcap. The vision tower stays unloaded.
 The resulting little-endian float32 rows and whitespace-separated token IDs
 are inputs to scripts/gold-logits.py via --gold-rows and --gold-ids. With
 --corpus the token span follows the same prefix and stride rules.
+
+--plan reads config.json and model.safetensors.index.json alone, before any
+weight is fetched. It binds every text tensor the index names to the module
+parameter that will take it, names what stays unloaded (the vision tower and
+its projector), and records the Transformers version and its muse_glimmer
+module hash. For each local shard, it checks that the header contains every
+assigned text tensor with its expected shape. It reads no tensor data.
 """
 import argparse
 import hashlib
@@ -18,6 +25,9 @@ import sys
 import time
 
 TEXT_PREFIX = "model.language_model."
+# The Transformers releases the reference has been run on (their muse_glimmer modules load the 30B's and
+# Muse-Glimmer-1.5's configs); --plan says whether the installed one is among them.
+TESTED_TRANSFORMERS = ("5.16.1", "5.27.0")
 
 
 def sha256_file(path, chunk=1 << 24):
@@ -128,6 +138,80 @@ def forward_logits(tcfg, shards, ids):
     return logits
 
 
+def text_modules(tcfg):
+    """{tensor name: shape} of every text tensor forward_logits loads, from the modules built on the meta device
+    (no memory, no weights): the normed embedding, each decoder layer, the final norm, the untied head."""
+    import torch
+    from transformers.models.muse_glimmer import modeling_muse_glimmer as mm
+    want = {}
+    with torch.device("meta"):
+        emb = mm.MuseGlimmerTextNormedEmbedding(tcfg.vocab_size, tcfg.hidden_size, tcfg.pad_token_id,
+                                                tcfg.rms_norm_eps)
+        want.update({TEXT_PREFIX + "embed_tokens." + k: tuple(v.shape) for k, v in emb.state_dict().items()})
+        for i in range(tcfg.num_hidden_layers):
+            layer = mm.MuseGlimmerTextDecoderLayer(tcfg, i)
+            want.update({f"{TEXT_PREFIX}layers.{i}.{k}": tuple(v.shape) for k, v in layer.state_dict().items()})
+            del layer
+        norm = mm.MuseGlimmerRMSNorm(tcfg.hidden_size, eps=tcfg.rms_norm_eps)
+        want.update({TEXT_PREFIX + "norm." + k: tuple(v.shape) for k, v in norm.state_dict().items()})
+    want["lm_head.weight"] = (tcfg.vocab_size, tcfg.hidden_size)
+    return want
+
+
+def plan(snapshot):
+    """The binding a reference run of `snapshot` will make, from config.json and the index alone."""
+    import transformers
+    from transformers.models.muse_glimmer import modeling_muse_glimmer as mm
+    snapshot = pathlib.Path(snapshot)
+    _, tcfg = text_config(snapshot)
+    weight_map = Shards(snapshot).weight_map
+    want = text_modules(tcfg)
+    text = {k for k in weight_map if k.startswith((TEXT_PREFIX, "lm_head."))}
+    excluded = {}
+    for k in weight_map:
+        if k not in text:
+            head = ".".join(k.split(".")[:2])
+            excluded[head] = excluded.get(head, 0) + 1
+    shapes_checked, shape_mismatch, missing_from_shard = 0, [], []
+    present = sorted({weight_map[k] for k in text if (snapshot / weight_map[k]).exists()})
+    if present:
+        from safetensors import safe_open
+        for fname in present:
+            with safe_open(str(snapshot / fname), framework="pt", device="cpu") as f:
+                assigned = {k for k in text if weight_map[k] == fname}
+                present_keys = set(f.keys())
+                missing_from_shard.extend(sorted(assigned - present_keys))
+                for k in sorted(assigned & present_keys & want.keys()):
+                    shapes_checked += 1
+                    got = tuple(f.get_slice(k).get_shape())
+                    if got != want[k]:
+                        shape_mismatch.append([k, list(got), list(want[k])])
+    roped = [i for i, theta in enumerate(tcfg.layer_rope_theta) if theta]
+    full = [i for i, t in enumerate(tcfg.layer_types) if t == "full_attention"]
+    return {
+        "transformers": transformers.__version__,
+        "transformers_tested": transformers.__version__ in TESTED_TRANSFORMERS,
+        "modeling_sha256": sha256_file(mm.__file__),
+        "config_sha256": sha256_file(snapshot / "config.json"),
+        "index_sha256": sha256_file(snapshot / "model.safetensors.index.json"),
+        "config_transformers_version": json.loads((snapshot / "config.json").read_text()).get("transformers_version"),
+        "layers": tcfg.num_hidden_layers, "hidden": tcfg.hidden_size, "vocab": tcfg.vocab_size,
+        "sliding_window": tcfg.sliding_window, "max_position_embeddings": tcfg.max_position_embeddings,
+        "full_layers": full, "nope_layers": [i for i in range(tcfg.num_hidden_layers) if i not in roped],
+        "nope_is_full": [i for i in range(tcfg.num_hidden_layers) if i not in roped] == full,
+        "qk_scale_factor": getattr(tcfg, "qk_scale_factor", None),
+        "output_multiplier": tcfg.output_multiplier, "final_logit_softcapping": tcfg.final_logit_softcapping,
+        "text_tensors": len(text), "bound": len(text & set(want)),
+        "missing": sorted(set(want) - text), "unbound": sorted(text - set(want)),
+        "excluded": dict(sorted(excluded.items())),
+        "text_shards": sorted({weight_map[k] for k in text}),
+        "missing_from_shard": missing_from_shard,
+        "shards_present": present, "shapes_checked": shapes_checked, "shape_mismatch": shape_mismatch,
+        # a span past the window, so the sliding mask decides some rows: what a fidelity run needs at the least
+        "min_positions_past_window": tcfg.sliding_window + 1,
+    }
+
+
 def corpus_span(snapshot, corpus, min_prefix, max_positions, stride, force_bos):
     """scripts/gold-logits.py's span, by its rule: the corpus tokenized without special tokens and cut to
     min_prefix + max_positions * stride + 1 ids, after the special prefix the tokenizer adds to a real word."""
@@ -149,21 +233,29 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--snapshot", required=True, help="the checkpoint directory: config.json, the safetensors "
                     "(and their index), the tokenizer files")
-    src = ap.add_mutually_exclusive_group(required=True)
+    ap.add_argument("--plan", action="store_true", help="print the binding (config and index only, no weights) as "
+                    "JSON and exit 0 when every text tensor binds and nothing the modules need is missing")
+    src = ap.add_mutually_exclusive_group()
     src.add_argument("--corpus", help="text scored as scripts/gold-logits.py would (its span rule)")
     src.add_argument("--ids", help="token ids, whitespace separated, scored as given")
     ap.add_argument("--min-prefix", type=int, default=8)
     ap.add_argument("--max-positions", type=int, default=100)
     ap.add_argument("--stride", type=int, default=3)
     ap.add_argument("--force-bos", action="store_true")
-    ap.add_argument("--rows-out", required=True, help="raw little-endian float32 [N][V] logits (gold-logits' "
-                    "--gold-rows)")
-    ap.add_argument("--ids-out", required=True, help="the N token ids (gold-logits' --gold-ids)")
-    ap.add_argument("--record", required=True, help="JSON: the inputs' hashes, versions, shape and outputs' hashes")
+    ap.add_argument("--rows-out", help="raw little-endian float32 [N][V] logits (gold-logits' --gold-rows)")
+    ap.add_argument("--ids-out", help="the N token ids (gold-logits' --gold-ids)")
+    ap.add_argument("--record", help="JSON: the inputs' hashes, versions, shape and outputs' hashes")
     ap.add_argument("--expect-sha", help="JSON {shard file: sha256}; every safetensors file is hashed against it "
                     "before the forward (the publisher's own manifest, e.g. DISTILLATION.json's artifact_files)")
     ap.add_argument("--threads", type=int, default=os.cpu_count() or 1)
     args = ap.parse_args(argv)
+    if args.plan:
+        p = plan(args.snapshot)
+        print(json.dumps(p, indent=1))
+        bad = p["missing"] or p["unbound"] or p["shape_mismatch"] or p["missing_from_shard"] or not p["text_tensors"]
+        return 1 if bad else 0
+    if not (args.corpus or args.ids) or not (args.rows_out and args.ids_out and args.record):
+        ap.error("--corpus or --ids, and --rows-out, --ids-out and --record, are required (or --plan)")
 
     import torch
     import transformers
@@ -222,4 +314,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

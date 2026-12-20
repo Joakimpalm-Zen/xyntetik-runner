@@ -32,6 +32,8 @@ from harness import RunnerServer, find_runner  # noqa: E402
 PUBLISHED = {
     "gemma4":    {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0, "repeat_penalty": 1.0},
     "qwen38":    {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0},
+    # Muse-Glimmer-1.5's generation_config.json (do_sample; no min_p, no repetition penalty)
+    "muse15":    {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0, "repeat_penalty": 1.0},
     "granite42": {"temperature": 1.0, "top_p": 0.95, "top_k": 0,  "min_p": 0.0, "repeat_penalty": 1.0},
     # the config's repetition_penalty 1.05 is not taken: measured 0/8 vs 8/8 (sample.c)
     "qwen3-coder": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0},
@@ -43,7 +45,7 @@ PUBLISHED = {
     "nemotron":  {"temperature": 0.6, "top_p": 0.95, "top_k": 0,  "min_p": 0.0, "repeat_penalty": 1.0},
     "apertus":   {"temperature": 0.8, "top_p": 0.9,  "top_k": 0,  "min_p": 0.0, "repeat_penalty": 1.0},
 }
-TEMPLATE_FOR = {"gemma4": "gemma4-mainline", "qwen38": "qwen38",
+TEMPLATE_FOR = {"gemma4": "gemma4-mainline", "qwen38": "qwen38", "muse15": "muse15",
                 "granite42": "granite42", "qwen3-coder": "qwen3-coder",
                 "qwen35": "qwen35", "qwen35-nothink": "qwen35-nothink", "qwen36": "qwen36",
                 "nemotron": "nemotron", "apertus": "apertus"}
@@ -278,6 +280,40 @@ def test_the_files_sampling_keys_sit_between_preset_and_overrides(file_model):
         t = _chat(srv, mid)["runner_telemetry"]["sampling"]
         assert t["top_p"] == pytest.approx(0.5) and t["source"]["top_p"] == "cli", t
         assert t["source"]["temperature"] == "file", t
+
+
+@pytest.fixture(scope="module")
+def muse15_file_model(tmp_path_factory):
+    """Muse-Glimmer-1.5 as its three GGUFs declare it: general.sampling temp 1.0, top_p 0.95, top_k 64, and no
+    min_p."""
+    m = tmp_path_factory.mktemp("sampling-muse15") / "model.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", str(m), "--sampling", "1.0,0.95,64"],
+                   check=True, stdout=subprocess.DEVNULL)
+    return m
+
+
+def test_muse15_is_served_at_its_publisher_values_with_no_min_p(muse15_file_model):
+    """The file's three keys and the preset agree; the min_p the generic preset adds (0.05) is not the publisher's,
+    and the request is served without it. A --min-p flag and a request field still apply, named as their source."""
+    with _server(muse15_file_model, "muse15") as srv:
+        mid = _get(srv, "/v1/models")["data"][0]["id"]
+        caps = _get(srv, "/v1/capabilities")["sampling"]
+        assert caps["preset"] == "muse15", caps
+        t = _chat(srv, mid)["runner_telemetry"]["sampling"]
+        want = {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0, "repeat_penalty": 1.0}
+        for k, v in want.items():
+            assert t[k] == pytest.approx(v, abs=1e-6), (k, t)
+        assert t["source"]["min_p"] == "preset" and t["source"]["temperature"] == "file", t
+        t = _chat(srv, mid, min_p=0.1)["runner_telemetry"]["sampling"]
+        assert t["min_p"] == pytest.approx(0.1) and t["source"]["min_p"] == "request", t
+    with _server(muse15_file_model, "muse15", extra=["--min-p", "0.05"]) as srv:
+        mid = _get(srv, "/v1/models")["data"][0]["id"]
+        t = _chat(srv, mid)["runner_telemetry"]["sampling"]
+        assert t["min_p"] == pytest.approx(0.05) and t["source"]["min_p"] == "cli", t
+    # Muse-Glimmer-30B publishes no sampling defaults and keeps the generic preset, min_p included
+    with _server(muse15_file_model, "muse") as srv:
+        caps = _get(srv, "/v1/capabilities")["sampling"]
+        assert caps["preset"] == "generic" and caps["min_p"] == pytest.approx(0.05), caps
 
 
 def test_a_file_without_the_keys_is_served_at_the_preset(model):
