@@ -5997,7 +5997,9 @@ ROOT_PYTEST_TESTS = \
     tests/test_qwen35moe.py \
     tests/test_qwen35moe_train.py \
     tests/test_qwen36_preserve_thinking.py \
+    tests/test_qwen3_autograd.py \
     tests/test_qwen3_coder_tools.py \
+    tests/test_qwen3_metal.py \
     tests/test_qwen4_control_tags.py \
     tests/test_qwen4_qsa.py \
     tests/test_qwen4_reference.py \
@@ -6690,7 +6692,7 @@ test-cuda-ink2-dense-group: runner
 # passes without ever running them; this target provides the file, requires
 # the packages and allows no skip but the one macOS-only refusal.
 ANCHOR_TESTS = tests/test_gold_logits.py tests/test_act_trace.py tests/test_deepseek2_autograd.py tests/test_deltanet_autograd.py tests/test_flint_autograd.py tests/test_gemma4_autograd.py tests/test_k2_horizon_autograd.py tests/test_lfm2_autograd.py tests/test_mamba2_autograd.py tests/test_mellum_autograd.py \
-               tests/test_muse_autograd.py tests/test_olmo2_autograd.py tests/test_phi3_autograd.py tests/test_kld_compare.py tests/test_draft_lookup.py \
+               tests/test_muse_autograd.py tests/test_olmo2_autograd.py tests/test_phi3_autograd.py tests/test_qwen3_autograd.py tests/test_kld_compare.py tests/test_draft_lookup.py \
                tests/test_difftok.py tests/test_receipts.py tests/test_sign_model.py \
                tests/test_oms.py
 test-anchors: runner test.gguf $(TEST_LORA_GRAD) $(DIFFTOK)
