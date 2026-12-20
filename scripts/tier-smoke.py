@@ -49,7 +49,10 @@ with no pin of its own has not been run.
 
 A row's backend_env maps a backend to environment strings for its served
 process. These overrides are part of the pin's settings and the recorded
-command; changing them requires a new pin. Other backends are unchanged.
+command. Changing them requires a new pin. On Metal and CUDA the gate
+always sets RUNNER_GPU_FALLBACK=fail after applying the overrides. It also
+checks the server log for the requested backend and any switch to CPU
+before saving or comparing a reply.
 
 A pin holds the fact and is long enough to catch a change: a reply that does
 not name the fact, or is shorter than the manifest's min_generated_bytes,
@@ -95,6 +98,11 @@ from _process import RunnerServer  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from file_digest import sha256_file  # noqa: E402
 
+# Match a release, not the healthy load notice that a future KV grow
+# which does not fit "continues on the CPU".
+DEVICE_FALLBACK_RE = re.compile(
+    r"^gpu: [^\r\n]*(?:continuing on (?:the )?CPU|falling back to CPU|finished on the CPU"
+    r"|RUNNER_GPU_FALLBACK=fail ends the process)[^\r\n]*", re.M)
 BANNER_RE = re.compile(r"^gpu: (Metal|CUDA) backend on .*$", re.M)
 # Inkling has its own loader. This is its successful bind, not the note
 # that an unrequested or refused opt-in stayed on the CPU.
@@ -649,6 +657,12 @@ def smoke_one(row, backend, dc, model_paths, runner, caps, manifest, pins_dir,
             not isinstance(k, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k)
             or not isinstance(v, str) or "\0" in v for k, v in backend_env.items()):
         raise SystemExit(f"{row['id']}: backend_env[{backend}] needs environment names and string values")
+    # A runtime release can produce the expected bytes entirely on the CPU.
+    # Enforce this after both caller and manifest overrides. The guard affects
+    # failed runs only, so it leaves the response spec of existing pins intact.
+    server_env = backend_env.copy()
+    if backend != "cpu":
+        server_env["RUNNER_GPU_FALLBACK"] = "fail"
     body = {"messages": [{"role": "user", "content": spec["prompt"]}],
             "temperature": 0, "max_tokens": spec["n_predict"], "stream": False}
     body.update(spec.get("request") or {})
@@ -662,7 +676,7 @@ def smoke_one(row, backend, dc, model_paths, runner, caps, manifest, pins_dir,
         try:
             with RunnerServer(runner, model, extra_args=extra, ctx=spec["ctx"],
                               start_timeout=timeout, log_path=log,
-                              env=dict(os.environ, **backend_env) if backend_env else None) as srv:
+                              env=dict(os.environ, **server_env) if server_env else None) as srv:
                 out, finish, ctoks, reasoning = chat(srv.port, body, timeout)
                 build = build_of(srv.port, timeout, runner_path=runner_path,
                                  build_info_path=build_info_path,
@@ -697,7 +711,7 @@ def smoke_one(row, backend, dc, model_paths, runner, caps, manifest, pins_dir,
         m = NEMOCHONK_BANNER_RE.search(server_log)
     if m and backend != "cpu" and m[1].lower() != backend:
         m = None
-    banner = m.group(0) if m and "using CPU" not in server_log else None
+    banner = m.group(0) if m else None
     t = THREADS_RE.search(server_log)
 
     minimum = spec["min_generated_bytes"]
@@ -718,6 +732,19 @@ def smoke_one(row, backend, dc, model_paths, runner, caps, manifest, pins_dir,
         made_with["backend_args"] = backend_args
     if backend_env:
         made_with["backend_env"] = backend_env
+    if not pin and key in entry and entry[key].get("spec") != made_with:
+        raise SystemExit(f"{rel(pin_path)} was pinned with different settings "
+                         f"({entry[key].get('spec')}) than the manifest's now "
+                         f"({made_with}): retire it (--retire) and pin again")
+    # Also check older binaries that ignore the guard. Reject before writing
+    # even a first pin, as well as on comparison and record.
+    if backend != "cpu":
+        release = DEVICE_FALLBACK_RE.search(server_log)
+        if release or "using CPU" in server_log:
+            reason = release.group(0) if release else "using CPU"
+            raise SystemExit(f"{row['id']} {backend}: CPU fallback invalidates the device banner: {reason}")
+        if not m:
+            raise SystemExit(f"{row['id']} {backend}: missing required device banner")
     if pin:
         if os.path.exists(pin_path) or key in entry:
             raise SystemExit(f"{row['id']} {key} is already pinned ({rel(pin_path)}); "
@@ -773,10 +800,6 @@ def smoke_one(row, backend, dc, model_paths, runner, caps, manifest, pins_dir,
         if not os.path.exists(pin_path) or key not in entry:
             raise SystemExit(f"{row['id']} {key}: no pin to compare against; run once "
                              f"with --pin and commit the pin")
-        if entry[key].get("spec") != made_with:
-            raise SystemExit(f"{rel(pin_path)} was pinned with different settings "
-                             f"({entry[key].get('spec')}) than the manifest's now "
-                             f"({made_with}): retire it (--retire) and pin again")
         with open(pin_path, "rb") as f:
             want = f.read()
         if hashlib.sha256(want).hexdigest() != entry[key]["sha256"]:
@@ -791,8 +814,8 @@ def smoke_one(row, backend, dc, model_paths, runner, caps, manifest, pins_dir,
     shown_args = ["-m", os.path.basename(model)] + \
         [os.path.basename(a) if a in companion[1:] else a for a in companion] + \
         ["--serve", "-c", str(spec["ctx"])] + extra[len(companion):]
-    prefix = (["env"] + [f"{k}={v}" for k, v in sorted(backend_env.items())]
-              if backend_env else [])
+    prefix = (["env"] + [f"{k}={v}" for k, v in sorted(server_env.items())]
+              if server_env else [])
     ran = (" ".join(shlex.quote(a) for a in prefix + ["runner"] + shown_args)
            + "; POST /v1/chat/completions "
            + " ".join(f"{k}={json.dumps(v)}" for k, v in body.items() if k != "messages"))

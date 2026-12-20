@@ -168,3 +168,6 @@
   Kvist now follows its published template for JSON schema requests
   on Chat Completions and Responses. The sampler still enforces the
   schema without adding a sentence to the system prompt.
+  Metal and CUDA chat checks now stop on CPU fallback. A device
+  banner alone can no longer qualify a reply generated after the
+  device was released, even when saving the first reference reply.

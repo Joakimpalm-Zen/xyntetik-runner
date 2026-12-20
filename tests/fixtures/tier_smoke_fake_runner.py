@@ -158,6 +158,11 @@ if "--serve" in argv:
                 self._send(404, {"error": "not found"})
 
         def do_POST(self):
+            if log := os.environ.get("FAKE_RUNNER_FALLBACK_LOG"):
+                with open(log, "w", encoding="utf-8") as f:
+                    f.write(os.environ.get("RUNNER_GPU_FALLBACK", "unset"))
+            if message := os.environ.get("FAKE_RUNNER_RUNTIME_FALLBACK"):
+                print("gpu: test failure" + message, file=sys.stderr, flush=True)
             raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             log = os.environ.get("FAKE_RUNNER_REQUEST_LOG")
             if log:
