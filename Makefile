@@ -6069,6 +6069,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_top_logprobs_keys.py \
     tests/test_torture_compare.py \
     tests/test_train.py \
+    tests/test_train_gpu_types.py \
     tests/test_train_kv_refusal.py \
     tests/test_train_recipe.py \
     tests/test_train_replay.py \

@@ -11,7 +11,7 @@ import sys
 
 from gguf_fixture import (
     s, ku, ki, kf, ks, kb, kas, kaf, kai, kau, kab, ones, write_atomic,
-    T_Q4_1, T_Q5_0, T_Q2_K, T_IQ1_S, T_IQ4_XS, T_IQ1_M,
+    T_Q4_1, T_Q5_0, T_Q2_0, T_Q2_K, T_IQ1_S, T_IQ4_XS, T_IQ1_M,
     q4_1_row, q5_0_row, q2_k_row, iq4_xs_row, iq1_s_row, iq1_m_row,
 )
 
@@ -99,7 +99,7 @@ DS2_MOE = False    # --ds2-moe: deepseek2 with DeepSeek-V2-Lite's FFN layout (a 
 CODEBOOK = {"iq2_xxs": (16, 66), "iq2_xs": (17, 74), "iq2_s": (22, 82),
             "iq3_xxs": (18, 98), "iq3_s": (21, 110)}
 WIDE_QUANTS = (*CODEBOOK, "q2_k", "iq1_s", "iq1_m", "iq4_xs")
-LEGACY_QUANTS = ("q4_1", "q5_0")
+LEGACY_QUANTS = ("q4_1", "q5_0", "q2_0")   # q2_0: Qwen3.8-Flash-Next's routed type (64-value blocks)
 N_FF_SET = None    # --n-ff N: FFN width (an odd N gives odd ffn_gate/ffn_up row counts)
 N_EMBD_SET = None  # --n-embd N: model width
 GPU_UNSUPPORTED = None  # one named tensor stored as CPU-only IQ2_XXS
@@ -1277,6 +1277,15 @@ def quantize(name, ne, data):
         if QUANT == "iq1_s":
             return T_IQ1_S, b"".join(iq1_s_row(r, rng) for r in rows)
         return T_IQ1_M, b"".join(iq1_m_row(r, rng) for r in rows)
+    if QUANT == "q2_0":
+        # 64-value blocks of an fp16 d and 16 bytes of 2-bit codes, value (code - 1) * d: random codes under the
+        # block's absmax / 2 keep the decoded magnitudes within the original range.
+        if ne[0] % 64:
+            return GGML_F32, data
+        vals = struct.unpack(f"<{len(data) // 4}f", data)
+        rng = random.Random(name)
+        return T_Q2_0, b"".join(struct.pack("<e", max(abs(v) for v in vals[b:b + 64]) / 2) + rng.randbytes(16)
+                            for b in range(0, len(vals), 64))
     if QUANT in ("q4_1", "q5_0"):
         if ne[0] % 32:
             return GGML_F32, data

@@ -37,6 +37,7 @@ U8, I8, U16, I16, U32, I32, F32, BOOL, STR, ARR, U64, I64, F64 = range(13)
 # ggml tensor types the fixtures write (quants.h)
 T_F32, T_F16, T_Q4_1, T_Q5_0, T_Q5_1, T_Q8_0 = 0, 1, 3, 6, 7, 8
 T_Q2_K, T_IQ1_S, T_IQ4_NL, T_IQ4_XS, T_IQ1_M = 10, 19, 20, 23, 29
+T_Q2_0 = 42
 T_BF16, T_MXFP4, T_NVFP4 = 30, 39, 40
 
 KVALUES_IQ4NL = (-127, -104, -83, -65, -49, -35, -22, -10,

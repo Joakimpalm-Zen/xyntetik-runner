@@ -18,6 +18,8 @@
   support LoRA training on CPU and Metal.
   Metal training now uses the CPU summation order for Q5_K and IQ3_S
   forward products in Hemmingway-1.5 Q4_K_M and Clef IQ3_M.
+  Metal training also handles Q2_K, Q3_K, IQ2_XS, IQ2_S, IQ1_S, IQ1_M,
+  IQ4_NL, IQ4_XS, IQ3_XXS and Q2_0 weights in both directions.
   Metal also runs DeepSeek-V2-Lite with either form of multi-head latent
   attention. LoRA training and fixed `--lora` adapters on CPU and Metal
   select the expanded attention cache automatically. The router and

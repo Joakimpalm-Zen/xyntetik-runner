@@ -362,7 +362,6 @@ TMM_PLE_KERNEL(k_tmm_ple_q4_K, tmvt_w_q4_K)
 TMM_PLE_KERNEL(k_tmm_ple_q5_K, tmvt_w_q5_K)
 TMM_PLE_KERNEL(k_tmm_ple_q6_K, tmvt_w_q6_K)
 TMM_PLE_KERNEL(k_tmm_ple_iq3_s, tmvt_w_iq3_s)
-#undef TMM_PLE_KERNEL
 
 kernel void k_tmm_neon_q8_0(device const uchar *wb [[buffer(0)]], device const float *x [[buffer(1)]],
                             device float *y [[buffer(2)]], constant tmm_args &a [[buffer(3)]],
@@ -700,38 +699,12 @@ kernel void k_tmvt_nvfp4(device const uchar *wb [[buffer(0)]], device const floa
     for (int k = 0; k < tn; k++) dx[(ulong)(t0 + k) * a.n_in + i] = acc[k];
 }
 
-// The forward (vec_dot, arm64). IQ2_XXS takes vec_dot's generic branch: each 256-value block decoded (dq_iq2_xxs_neon:
-// db * +-grid, iq2xxs_dec8's values), then dot_f32_row over it: four lane accumulators, sixteen fused steps from +0,
-// reduced (a0 + a1) + (a2 + a3) and summed across the lanes; the blocks' sums added in order. NVFP4 takes
-// dot_nvfp4_neon: each 64-value block in two halves of 16 code bytes, their low and high nibbles through the doubled
+// The NVFP4 forward follows dot_nvfp4_neon on arm64. Each 64-value block has two halves of 16 code bytes.
+// Route their low and high nibbles through the doubled
 // E2M1 table (kvalues_mxfp4_i8) into an even sub-block (the first eight bytes' low then high nibbles) and an odd one
 // (the last eight's), each dotted by dot16 (two products, two fused steps, their sum) and fused into its own
 // accumulator by the halved UE4M3 scale; the two accumulators added, then summed across the lanes. The caller applies
 // a scale companion (dot * scale + bias, as mv_rows)
-kernel void k_tmm_neon_iq2_xxs(device const uchar *wb [[buffer(0)]], device const float *x [[buffer(1)]],
-                               device float *y [[buffer(2)]], constant tmm_args &a [[buffer(3)]],
-                               uint2 gid [[thread_position_in_grid]]) {
-    const int j = (int)gid.x, t = (int)gid.y;
-    if (j >= a.n_out || t >= a.nb) return;
-    device const uchar *r = wb + a.w_off + (ulong)j * a.row_bytes;
-    device const float *xc = x + (ulong)t * a.n_in;
-    float s = 0.0f;
-    for (int i = 0; i < a.n_in / 256; i++) {
-        device const uchar *b = r + (ulong)i * 66;
-        device const float *xp = xc + i * 256;
-        float4 acc[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };
-        for (int ib = 0; ib < 8; ib++)
-            for (int l = 0; l < 4; l++) {
-                float w[8];
-                iq2xxs_dec8(b, ib, l, w);
-                const int e0 = ib * 32 + l * 8, g = (e0 % 16) / 4;
-                acc[g] = fma(float4(w[0], w[1], w[2], w[3]), tmm_x4(xp + e0), acc[g]);
-                acc[g + 1] = fma(float4(w[4], w[5], w[6], w[7]), tmm_x4(xp + e0 + 4), acc[g + 1]);
-            }
-        s += tmm_hsum((acc[0] + acc[1]) + (acc[2] + acc[3]));
-    }
-    y[(ulong)t * a.n_out + j] = s;
-}
 constant float tnv_kv2[16] = { 0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
                                0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f };
 static inline float4 tnv_dot16(thread const float *f, device const float *xx) {
@@ -765,6 +738,252 @@ kernel void k_tmm_neon_nvfp4(device const uchar *wb [[buffer(0)]], device const 
     }
     y[(ulong)t * a.n_out + j] = tmm_hsum(acc0 + acc1);
 }
+
+// The block-256 types vec_dot takes through its generic branch on arm64 (Q2_K, Q3_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M), in
+// --train-gpu: each block decoded as dequant_block decodes it (the NEON dequant, eight values at a time below), then
+// dot_f32_row over its 256 values (four lane accumulators, sixteen fused steps from +0, (a0 + a1) + (a2 + a3), summed
+// across the lanes), the blocks' sums added in order; the transposed product decodes the
+// element the same way and takes matvec_t's ascending-row fmaf chain. The IQ decoders are the inference library's own
+// (iq2xxs_dec8, iq2xs_dec8, iq2s_dec8, iq1s_dec8, iq1m_dec8: dq_*_neon's products in its order); Q2_K and Q3_K decode here.
+// Q2_K (84 bytes: 16 scale bytes, 64 code bytes, fp16 d and dmin), dq_q2_K_neon: element e of half h = e / 128, plane
+// p = (e % 128) / 32, lane j = e % 32 is (qs[32h + j] >> 2p) & 3, scaled through st16fm: fma(q, d * (sc & 15),
+// -(dmin * (sc >> 4))) with sc = scales[8h + 2p + (j >= 16)]
+static inline void tq2k_dec8(device const uchar *blk, int ib, int l, thread float *w) {
+    const int h = ib / 4, p = ib % 4;
+    const float d = (float)*(device const half *)(blk + 80), dmin = (float)*(device const half *)(blk + 82);
+    const uint sc = blk[8 * h + 2 * p + (l >= 2 ? 1 : 0)];
+    const float dl = d * (float)(sc & 15u), ml = dmin * (float)(sc >> 4);
+    device const uchar *q = blk + 16 + 32 * h + 8 * l;
+    for (int j = 0; j < 8; j++) w[j] = fma((float)((q[j] >> (2 * p)) & 3u), dl, -ml);
+}
+// Q3_K (110 bytes: 32 high-bit bytes, 64 code bytes, 12 scale bytes, fp16 d), dq_q3_K_neon: the two low bits of
+// element e as Q2_K's, minus 4 where its high bit (hmask[j], bit 4h + p) is clear, times d * (scale - 32) (q3k_scales'
+// shuffle, the CPU's aux words)
+static inline void tq3k_dec8(device const uchar *blk, int ib, int l, thread float *w) {
+    const int h = ib / 4, p = ib % 4;
+    char sc[16];
+    q3k_scales(blk + 96, sc);
+    const float d = (float)*(device const half *)(blk + 108);
+    const float dl = d * (float)(sc[8 * h + 2 * p + (l >= 2 ? 1 : 0)] - 32);
+    const uint m = 1u << (4 * h + p);
+    device const uchar *q = blk + 32 + 32 * h + 8 * l, *hm = blk + 8 * l;
+    for (int j = 0; j < 8; j++) {
+        const int v = (int)((q[j] >> (2 * p)) & 3u) - ((hm[j] & m) ? 0 : 4);
+        w[j] = (float)v * dl;
+    }
+}
+#define TMM_GENERIC256_KERNEL(NAME, BYTES, DEC8)                                                                  \
+kernel void NAME(device const uchar *wb [[buffer(0)]], device const float *x [[buffer(1)]],                      \
+                 device float *y [[buffer(2)]], constant tmm_args &a [[buffer(3)]],                              \
+                 uint2 gid [[thread_position_in_grid]]) {                                                        \
+    const int j = (int)gid.x, t = (int)gid.y;                                                                    \
+    if (j >= a.n_out || t >= a.nb) return;                                                                       \
+    device const uchar *r = wb + a.w_off + (ulong)j * a.row_bytes;                                               \
+    device const float *xc = x + (ulong)t * a.n_in;                                                              \
+    float s = 0.0f;                                                                                              \
+    for (int i = 0; i < a.n_in / 256; i++) {                                                                     \
+        device const uchar *b = r + (ulong)i * BYTES;                                                            \
+        device const float *xp = xc + i * 256;                                                                   \
+        float4 acc[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };                              \
+        for (int ib = 0; ib < 8; ib++)                                                                           \
+            for (int l = 0; l < 4; l++) {                                                                        \
+                float w[8];                                                                                      \
+                DEC8(b, ib, l, w);                                                                               \
+                const int e0 = ib * 32 + l * 8, g = (e0 % 16) / 4;                                               \
+                acc[g] = fma(float4(w[0], w[1], w[2], w[3]), tmm_x4(xp + e0), acc[g]);                           \
+                acc[g + 1] = fma(float4(w[4], w[5], w[6], w[7]), tmm_x4(xp + e0 + 4), acc[g + 1]);               \
+            }                                                                                                    \
+        s += tmm_hsum((acc[0] + acc[1]) + (acc[2] + acc[3]));                                                    \
+    }                                                                                                            \
+    y[(ulong)t * a.n_out + j] = s;                                                                               \
+}
+#define TMVT_W_GENERIC256(NAME, BYTES, DEC8)                                                                      \
+static inline float NAME(device const uchar *r, int i) {                                                         \
+    device const uchar *b = r + (i / 256) * BYTES;                                                               \
+    const int e = i % 256;                                                                                       \
+    float w[8];                                                                                                  \
+    DEC8(b, e / 32, (e % 32) / 8, w);                                                                            \
+    return w[e % 8];                                                                                             \
+}
+TMVT_W_GENERIC256(tmvt_w_q2_K_t, 84, tq2k_dec8)
+TMVT_KERNEL(k_tmvt_q2_K, tmvt_w_q2_K_t)
+TMM_GENERIC256_KERNEL(k_tmm_neon_q2_K, 84, tq2k_dec8)
+TMM_PLE_KERNEL(k_tmm_ple_q2_K, tmvt_w_q2_K_t)
+TMVT_W_GENERIC256(tmvt_w_q3_K_t, 110, tq3k_dec8)
+TMVT_KERNEL(k_tmvt_q3_K, tmvt_w_q3_K_t)
+TMM_GENERIC256_KERNEL(k_tmm_neon_q3_K, 110, tq3k_dec8)
+TMM_PLE_KERNEL(k_tmm_ple_q3_K, tmvt_w_q3_K_t)
+TMM_GENERIC256_KERNEL(k_tmm_neon_iq2_xxs, 66, iq2xxs_dec8)
+TMM_PLE_KERNEL(k_tmm_ple_iq2_xxs, tmvt_w_iq2_xxs)
+TMVT_W_GENERIC256(tmvt_w_iq2_xs, 74, iq2xs_dec8)
+TMVT_KERNEL(k_tmvt_iq2_xs, tmvt_w_iq2_xs)
+TMM_GENERIC256_KERNEL(k_tmm_neon_iq2_xs, 74, iq2xs_dec8)
+TMM_PLE_KERNEL(k_tmm_ple_iq2_xs, tmvt_w_iq2_xs)
+TMVT_W_GENERIC256(tmvt_w_iq2_s, 82, iq2s_dec8)
+TMVT_KERNEL(k_tmvt_iq2_s, tmvt_w_iq2_s)
+TMM_GENERIC256_KERNEL(k_tmm_neon_iq2_s, 82, iq2s_dec8)
+TMM_PLE_KERNEL(k_tmm_ple_iq2_s, tmvt_w_iq2_s)
+TMVT_W_GENERIC256(tmvt_w_iq1_s, 50, iq1s_dec8)
+TMVT_KERNEL(k_tmvt_iq1_s, tmvt_w_iq1_s)
+TMM_GENERIC256_KERNEL(k_tmm_neon_iq1_s, 50, iq1s_dec8)
+TMM_PLE_KERNEL(k_tmm_ple_iq1_s, tmvt_w_iq1_s)
+TMVT_W_GENERIC256(tmvt_w_iq1_m, 56, iq1m_dec8)
+TMVT_KERNEL(k_tmvt_iq1_m, tmvt_w_iq1_m)
+TMM_GENERIC256_KERNEL(k_tmm_neon_iq1_m, 56, iq1m_dec8)
+TMM_PLE_KERNEL(k_tmm_ple_iq1_m, tmvt_w_iq1_m)
+
+// The types with a NEON dot of their own (IQ4_NL, IQ4_XS, IQ3_XXS, Q2_0: the Qwen 3.8 and Qwen4 mixes), in
+// --train-gpu, each in its CPU kernel's order. Their 32-value dots are dot32 / dot32f: the first sixteen values'
+// products (four lanes of four), the next sixteen fused onto them, then (t0 + t1) + (t2 + t3) lane by lane.
+static inline float4 tdot32(thread const float *v, device const float *x) {
+    float4 t0 = float4(v[0], v[1], v[2], v[3]) * tmm_x4(x);
+    float4 t1 = float4(v[4], v[5], v[6], v[7]) * tmm_x4(x + 4);
+    float4 t2 = float4(v[8], v[9], v[10], v[11]) * tmm_x4(x + 8);
+    float4 t3 = float4(v[12], v[13], v[14], v[15]) * tmm_x4(x + 12);
+    t0 = fma(float4(v[16], v[17], v[18], v[19]), tmm_x4(x + 16), t0);
+    t1 = fma(float4(v[20], v[21], v[22], v[23]), tmm_x4(x + 20), t1);
+    t2 = fma(float4(v[24], v[25], v[26], v[27]), tmm_x4(x + 24), t2);
+    t3 = fma(float4(v[28], v[29], v[30], v[31]), tmm_x4(x + 28), t3);
+    return (t0 + t1) + (t2 + t3);
+}
+// 32 IQ4 codes from 16 bytes (dot_iq4_nl_neon's table lookups): the low nibbles are values 0..15, the high 16..31
+static inline void tiq4_vals(device const uchar *q, thread float *v) {
+    for (int k = 0; k < 16; k++) {
+        v[k] = (float)kvalues_iq4nl[q[k] & 15u];
+        v[16 + k] = (float)kvalues_iq4nl[q[k] >> 4];
+    }
+}
+// IQ4_NL (18 bytes: fp16 d, 16 code bytes), dot_iq4_nl_neon: acc += dot32 * d fused, summed across the lanes at the end
+kernel void k_tmm_neon_iq4_nl(device const uchar *wb [[buffer(0)]], device const float *x [[buffer(1)]],
+                              device float *y [[buffer(2)]], constant tmm_args &a [[buffer(3)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    const int j = (int)gid.x, t = (int)gid.y;
+    if (j >= a.n_out || t >= a.nb) return;
+    device const uchar *r = wb + a.w_off + (ulong)j * a.row_bytes;
+    device const float *xc = x + (ulong)t * a.n_in;
+    float4 acc = float4(0.0f);
+    for (int i = 0; i < a.n_in / 32; i++) {
+        device const uchar *b = r + (ulong)i * 18;
+        float v[32];
+        tiq4_vals(b + 2, v);
+        acc = fma(tdot32(v, xc + i * 32), float4((float)*(device const half *)b), acc);
+    }
+    y[(ulong)t * a.n_out + j] = tmm_hsum(acc);
+}
+// IQ4_XS (136 bytes: fp16 d, u16 scales_h, 4 scales_l bytes, 128 code bytes), dot_iq4_xs_neon: per 32-value sub-block
+// s += d * (ls - 32) * vaddvq(dot32), the product's last multiply fused with the add as the compiler contracts it
+kernel void k_tmm_neon_iq4_xs(device const uchar *wb [[buffer(0)]], device const float *x [[buffer(1)]],
+                              device float *y [[buffer(2)]], constant tmm_args &a [[buffer(3)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    const int j = (int)gid.x, t = (int)gid.y;
+    if (j >= a.n_out || t >= a.nb) return;
+    device const uchar *r = wb + a.w_off + (ulong)j * a.row_bytes;
+    device const float *xc = x + (ulong)t * a.n_in;
+    float s = 0.0f;
+    for (int i = 0; i < a.n_in / 256; i++) {
+        device const uchar *b = r + (ulong)i * 136;
+        const float d = (float)*(device const half *)b;
+        const uint sh = (uint)b[2] | ((uint)b[3] << 8);
+        for (int ib = 0; ib < 8; ib++) {
+            const int ls = (int)(((b[4 + ib / 2] >> (4 * (ib % 2))) & 15u) | (((sh >> (2 * ib)) & 3u) << 4));
+            float v[32];
+            tiq4_vals(b + 8 + 16 * ib, v);
+            s = fma(d * (float)(ls - 32), tmm_hsum(tdot32(v, xc + i * 256 + 32 * ib)), s);
+        }
+    }
+    y[(ulong)t * a.n_out + j] = s;
+}
+// IQ3_XXS (98 bytes: fp16 d, 64 grid-index bytes, 32 bytes of scale-and-sign words), dot_iq3_xxs_neon: each 32-value
+// sub-block's signed grid values (neon_iq3xxs_w32: grid magnitudes, the sign bits XORed in) dotted by dot32f, then
+// acc += that * db fused (db = d * (0.5 + ls) * 0.5), summed across the lanes at the end
+static inline void tiq3xxs_vals(device const uchar *blk, int ib, thread float *v) {
+    device const uchar *qs = blk + 2 + 8 * ib;
+    const uint aux = iq_ld32(blk + 66 + 4 * ib);
+    for (int l = 0; l < 4; l++) {
+        const uint g1 = kiq3xxs_grid[qs[2 * l]], g2 = kiq3xxs_grid[qs[2 * l + 1]];
+        const uint signs = iq_signs7((aux >> (7 * l)) & 127);
+        for (int k = 0; k < 4; k++) {
+            v[8 * l + k] = iq_w4(g1, k, signs);
+            v[8 * l + 4 + k] = iq_w4(g2, k, signs >> 4);
+        }
+    }
+}
+kernel void k_tmm_neon_iq3_xxs(device const uchar *wb [[buffer(0)]], device const float *x [[buffer(1)]],
+                               device float *y [[buffer(2)]], constant tmm_args &a [[buffer(3)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    const int j = (int)gid.x, t = (int)gid.y;
+    if (j >= a.n_out || t >= a.nb) return;
+    device const uchar *r = wb + a.w_off + (ulong)j * a.row_bytes;
+    device const float *xc = x + (ulong)t * a.n_in;
+    float4 acc = float4(0.0f);
+    for (int i = 0; i < a.n_in / 256; i++) {
+        device const uchar *b = r + (ulong)i * 98;
+        const float d = iq_f16(b);
+        for (int ib = 0; ib < 8; ib++) {
+            const uint aux = iq_ld32(b + 66 + 4 * ib);
+            const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+            float v[32];
+            tiq3xxs_vals(b, ib, v);
+            acc = fma(tdot32(v, xc + i * 256 + 32 * ib), float4(db), acc);
+        }
+    }
+    y[(ulong)t * a.n_out + j] = tmm_hsum(acc);
+}
+// Q2_0 (18 bytes: fp16 d, 16 bytes of 2-bit codes, value j = ((qs[j / 4] >> 2(j % 4)) & 3) - 1), dot_q2_0_neon: the
+// block's two dot32s added lane by lane, acc += that * d fused, summed across the lanes at the end
+kernel void k_tmm_neon_q2_0(device const uchar *wb [[buffer(0)]], device const float *x [[buffer(1)]],
+                            device float *y [[buffer(2)]], constant tmm_args &a [[buffer(3)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    const int j = (int)gid.x, t = (int)gid.y;
+    if (j >= a.n_out || t >= a.nb) return;
+    device const uchar *r = wb + a.w_off + (ulong)j * a.row_bytes;
+    device const float *xc = x + (ulong)t * a.n_in;
+    float4 acc = float4(0.0f);
+    for (int i = 0; i < a.n_in / 64; i++) {
+        device const uchar *b = r + (ulong)i * 18;
+        float v[64];
+        for (int k = 0; k < 64; k++) v[k] = (float)((int)((b[2 + k / 4] >> (2 * (k % 4))) & 3u) - 1);
+        const float4 tt = tdot32(v, xc + i * 64) + tdot32(v + 32, xc + i * 64 + 32);
+        acc = fma(tt, float4((float)*(device const half *)b), acc);
+    }
+    y[(ulong)t * a.n_out + j] = tmm_hsum(acc);
+}
+// Their transposed products: dequant_row's values (the NEON dequants: table or code value times d or d * (ls - 32),
+// IQ3_XXS's db * +-grid as iq3xxs_dec8), then matvec_t's chain
+static inline float tmvt_w_iq4_nl(device const uchar *r, int i) {
+    device const uchar *b = r + (i / 32) * 18;
+    const int k = i % 32;
+    const uint code = k < 16 ? (b[2 + k] & 15u) : (b[2 + k - 16] >> 4);
+    return (float)kvalues_iq4nl[code] * (float)*(device const half *)b;
+}
+static inline float tmvt_w_iq4_xs(device const uchar *r, int i) {
+    device const uchar *b = r + (i / 256) * 136;
+    const int e = i % 256, ib = e / 32, k = e % 32;
+    const uint sh = (uint)b[2] | ((uint)b[3] << 8);
+    const int ls = (int)(((b[4 + ib / 2] >> (4 * (ib % 2))) & 15u) | (((sh >> (2 * ib)) & 3u) << 4));
+    const float dl = (float)*(device const half *)b * (float)(ls - 32);
+    device const uchar *q = b + 8 + 16 * ib;
+    const uint code = k < 16 ? (q[k] & 15u) : (q[k - 16] >> 4);
+    return (float)kvalues_iq4nl[code] * dl;
+}
+TMVT_W_GENERIC256(tmvt_w_iq3_xxs, 98, iq3xxs_dec8)
+static inline float tmvt_w_q2_0(device const uchar *r, int i) {
+    device const uchar *b = r + (i / 64) * 18;
+    const int k = i % 64;
+    return (float)((int)((b[2 + k / 4] >> (2 * (k % 4))) & 3u) - 1) * (float)*(device const half *)b;
+}
+TMVT_KERNEL(k_tmvt_iq4_nl, tmvt_w_iq4_nl)
+TMVT_KERNEL(k_tmvt_iq4_xs, tmvt_w_iq4_xs)
+TMVT_KERNEL(k_tmvt_iq3_xxs, tmvt_w_iq3_xxs)
+TMVT_KERNEL(k_tmvt_q2_0, tmvt_w_q2_0)
+
+TMM_PLE_KERNEL(k_tmm_ple_iq4_nl, tmvt_w_iq4_nl)
+TMM_PLE_KERNEL(k_tmm_ple_iq4_xs, tmvt_w_iq4_xs)
+TMM_PLE_KERNEL(k_tmm_ple_iq3_xxs, tmvt_w_iq3_xxs)
+TMM_PLE_KERNEL(k_tmm_ple_q2_0, tmvt_w_q2_0)
+#undef TMVT_W_GENERIC256
+#undef TMM_GENERIC256_KERNEL
+#undef TMM_PLE_KERNEL
 
 // Q6_K (dot_q6_K_neon): per 128-element half and 16-element base, four sixteens of codes in dot16f's shape (two
 // products, two fused multiply-adds, summed), each fused into one accumulator by d * sc (rounded, then broadcast), in

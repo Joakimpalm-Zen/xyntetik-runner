@@ -2232,7 +2232,33 @@ static void metal_edge_blocks(int type, uint8_t *w, uint64_t nbytes) {
                     b[4 + j] = (uint8_t)(lo | ((15 - lo) << 4));
                 }
             } else if (k == 256) memset(b, 0, ts);
-        } else if (type == T_IQ3_S || type == T_IQ2_XXS) {
+        } else if (type == T_Q2_K || type == T_Q3_K) {
+            size_t d = type == T_Q2_K ? 80 : 108;
+            if (v == 1 || v == 2) memset(b, v == 1 ? 0xFF : 0, d);
+            if (v == 3) memset(b, 0, ts);
+            if (v >= 4) {
+                put16(b + d, v == 4 ? 0x7BFF : 1);
+                if (type == T_Q2_K) put16(b + 82, v == 4 ? 1 : 0x7BFF);
+            }
+        } else if (type == T_IQ1_M) {
+            // The four high nibbles of the scale words form one fp16 value.
+            if (v == 1 || v == 2) {
+                memset(b, v == 1 ? 0xFF : 0, 48);
+                for (int j = 0; j < 4; j++) {
+                    uint8_t *word = b + 48 + 2 * j;
+                    put16(word, (get16(word) & 0xF000) | (v == 1 ? 0xFFF : 0));
+                }
+            }
+            if (v == 3) memset(b, 0, ts);
+            if (v >= 4) {
+                uint16_t scale = v == 4 ? 0x7BFF : 1;
+                for (int j = 0; j < 4; j++) {
+                    uint8_t *word = b + 48 + 2 * j;
+                    put16(word, (get16(word) & 0xFFF) | (((scale >> (4 * j)) & 15) << 12));
+                }
+            }
+        } else if (type == T_IQ3_S || type == T_IQ2_XXS || type == T_IQ2_XS || type == T_IQ2_S ||
+                   type == T_IQ1_S || type == T_IQ4_NL || type == T_IQ4_XS || type == T_IQ3_XXS || type == T_Q2_0) {
             // The first and last grid entries, all sign bits and both scale extremes.
             if (v == 1) memset(b + 2, 0xFF, ts - 2);
             if (v == 2) memset(b + 2, 0, ts - 2);
@@ -2443,11 +2469,18 @@ static int metal_products_gate(model_t *m) {
         { T_Q5_0, "q5_0", {0, -1}, true }, { T_Q5_1, "q5_1", {0, 2}, true },   // Mellum's down banks (the same)
         { T_Q4_K, "q4_K", {0, 2}, true }, { T_Q6_K, "q6_K", {208, -1}, true },
         { T_Q5_K, "q5_K", {0, 2}, true }, { T_IQ3_S, "iq3_s", {0, -1}, true },
+        { T_Q2_K, "q2_K", {80, 82}, true }, { T_Q3_K, "q3_K", {108, -1}, true },
+        { T_IQ2_XXS, "iq2_xxs", {0, -1}, true }, { T_IQ2_XS, "iq2_xs", {0, -1}, true },
+        { T_IQ2_S, "iq2_s", {0, -1}, true }, { T_IQ1_S, "iq1_s", {0, -1}, true },
+        { T_IQ1_M, "iq1_m", {-1, -1}, true }, { T_IQ3_XXS, "iq3_xxs", {0, -1}, true },
+        { T_IQ4_NL, "iq4_nl", {0, -1}, true }, { T_IQ4_XS, "iq4_xs", {0, -1}, true },
+        { T_Q2_0, "q2_0", {0, -1}, true },
     };
     static const struct { int n_in, n_out, B; } SH[] = {
         { 256, 1, 1 }, { 256, 7, 8 }, { 256, 33, 9 }, { 768, 100, 16 }, { 512, 100, 77 },
         // A single 32-value block and odd block counts on either side of the eight-row tile.
         { 32, 3, 5 }, { 96, 17, 7 }, { 160, 63, 8 }, { 288, 33, 9 },
+        { 64, 3, 5 }, { 192, 17, 8 },   // one and three Q2_0 blocks
         { 77, 5, 9 },   // the float types only: a row past the last 16-element step (the dots' scalar tail)
     };
     enum { MAXB = 77, MAXI = 768, MAXO = 100 };
@@ -2591,18 +2624,19 @@ static int metal_products_gate(model_t *m) {
                "%d of %d%s\n", MT[k].name, cases, worst_t, worst_f, 1.0 / 65536, chain_same, cases, fw_same, cases,
                MT[k].cpu_order ? " (required: the CPU-order kernel)" : "");
     }
-    // a type with no Metal transposed kernel is declined by both products (its tensor trains on the CPU whole)
+    // a type with no Metal transposed kernel is declined by both products (its tensor trains on the CPU whole): MXFP4
+    // outside NemoChonk's context (its expert products are that engine's alone)
     {
         gguf_tensor w;
         memset(&w, 0, sizeof w);
-        snprintf(w.name, sizeof w.name, "iq4_nl.declined");
-        w.type = T_IQ4_NL; w.ne[0] = 256; w.ne[1] = 4; w.scale = 1.0f;
-        int f16[2] = {0, -1};
-        w.data = make_rows(T_IQ4_NL, f16, 256, 4, &w.nbytes);
+        snprintf(w.name, sizeof w.name, "mxfp4.declined");
+        w.type = T_MXFP4; w.ne[0] = 256; w.ne[1] = 4; w.scale = 1.0f;
+        int f16[2] = {-1, -1};
+        w.data = make_rows(T_MXFP4, f16, 256, 4, &w.nbytes);
         keep[nk++] = w.data;
         m->train_dev = true;
         CHECK(!gpu_train_mm(m, &w, x, 256, y, 4, 256, 4, NULL, 1) &&
-              !gpu_train_mvt(m, &w, dy, dxa, 256, 4, 1), "iq4_nl: a type with no Metal transposed kernel was taken");
+              !gpu_train_mvt(m, &w, dy, dxa, 256, 4, 1), "mxfp4: a type with no Metal transposed kernel was taken");
         m->train_dev = false;
         int on_dev, on_cpu; size_t db, cb, bud; bool bs;
         gpu_train_placement(m, &on_dev, &db, &on_cpu, &cb, &bud, &bs);

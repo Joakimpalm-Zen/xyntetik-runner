@@ -7372,6 +7372,12 @@ static const struct { int type; const char *name; } TMM_NEON_KERNELS[] = {
     { T_Q4_K, "k_tmm_neon_q4_K" }, { T_Q5_K, "k_tmm_neon_q5_K" }, { T_Q6_K, "k_tmm_neon_q6_K" },
     { T_IQ3_S, "k_tmm_neon_iq3_s" },
     { T_IQ2_XXS, "k_tmm_neon_iq2_xxs" }, { T_NVFP4, "k_tmm_neon_nvfp4" },   // Nemotron 3.5 Bolt
+    // vec_dot's generic branch (decode, then dot_f32_row a block at a time): the Qwen 3.8 and Qwen4 mixes
+    { T_Q2_K, "k_tmm_neon_q2_K" }, { T_Q3_K, "k_tmm_neon_q3_K" }, { T_IQ2_XS, "k_tmm_neon_iq2_xs" },
+    { T_IQ2_S, "k_tmm_neon_iq2_s" }, { T_IQ1_S, "k_tmm_neon_iq1_s" }, { T_IQ1_M, "k_tmm_neon_iq1_m" },
+    // each its own NEON dot's order (dot_iq4_nl_neon, dot_iq4_xs_neon, dot_iq3_xxs_neon, dot_q2_0_neon)
+    { T_IQ4_NL, "k_tmm_neon_iq4_nl" }, { T_IQ4_XS, "k_tmm_neon_iq4_xs" }, { T_IQ3_XXS, "k_tmm_neon_iq3_xxs" },
+    { T_Q2_0, "k_tmm_neon_q2_0" },
 };
 static const struct { int type; const char *name, *ple; } TMVT_KERNELS[] = {
     { T_F32, "k_tmvt_f32", "k_tmm_ple_f32" },
@@ -7386,7 +7392,18 @@ static const struct { int type; const char *name, *ple; } TMVT_KERNELS[] = {
     { T_Q5_K, "k_tmvt_q5_K", "k_tmm_ple_q5_K" },
     { T_Q6_K, "k_tmvt_q6_K", "k_tmm_ple_q6_K" },
     { T_IQ3_S, "k_tmvt_iq3_s", "k_tmm_ple_iq3_s" },
-    { T_IQ2_XXS, "k_tmvt_iq2_xxs", NULL }, { T_NVFP4, "k_tmvt_nvfp4", NULL },   // no PLE product
+    { T_IQ2_XXS, "k_tmvt_iq2_xxs", "k_tmm_ple_iq2_xxs" },
+    { T_NVFP4, "k_tmvt_nvfp4", NULL },   // no PLE product
+    { T_Q2_K, "k_tmvt_q2_K", "k_tmm_ple_q2_K" },
+    { T_Q3_K, "k_tmvt_q3_K", "k_tmm_ple_q3_K" },
+    { T_IQ2_XS, "k_tmvt_iq2_xs", "k_tmm_ple_iq2_xs" },
+    { T_IQ2_S, "k_tmvt_iq2_s", "k_tmm_ple_iq2_s" },
+    { T_IQ1_S, "k_tmvt_iq1_s", "k_tmm_ple_iq1_s" },
+    { T_IQ1_M, "k_tmvt_iq1_m", "k_tmm_ple_iq1_m" },
+    { T_IQ4_NL, "k_tmvt_iq4_nl", "k_tmm_ple_iq4_nl" },
+    { T_IQ4_XS, "k_tmvt_iq4_xs", "k_tmm_ple_iq4_xs" },
+    { T_IQ3_XXS, "k_tmvt_iq3_xxs", "k_tmm_ple_iq3_xxs" },
+    { T_Q2_0, "k_tmvt_q2_0", "k_tmm_ple_q2_0" },
 };
 
 typedef struct {
