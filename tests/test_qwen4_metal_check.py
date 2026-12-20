@@ -215,3 +215,132 @@ def test_the_record_is_a_new_file(tmp_path):
     p = subprocess.run([sys.executable, GATE, "--model", str(tmp_path / "m.gguf"), "--out", str(out)],
                        cwd=ROOT, capture_output=True)
     assert p.returncode == 2 and b"exists" in p.stderr and out.read_text() == "{}"
+
+
+# ---- binding, on small stand-in files (no runner, no model): what runner opens is the numbered sibling of the first
+# part, and a publisher may ship a later part under another name. Qwen4-35B-A3B GSQ-RCO's second part is published as
+# ngram/Qwen4-35B-A3B-ngram-BF16.gguf; runner opens ...-00002-of-00002.gguf, locally a link to it. The gate binds that
+# part by position, bytes and digest (the bytes runner reads), records both names, and still holds the first part's
+# name, the count, the order and every digest to the row.
+def _gate_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("qwen4_metal_check", GATE)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _digest(path):
+    import hashlib
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _numbered_part(link, target):
+    # Windows runners may lack permission to create symlinks. A local copy has the same binding.
+    if sys.platform == "win32":
+        link.write_bytes(target.read_bytes())
+    else:
+        link.symlink_to(target.relative_to(link.parent))
+
+
+@pytest.fixture()
+def alias_set(tmp_path):
+    first = tmp_path / "Q-00001-of-00002.gguf"
+    first.write_bytes(b"GGUF first part " * 64)
+    (tmp_path / "ngram").mkdir()
+    second = tmp_path / "ngram" / "Q-ngram-BF16.gguf"
+    second.write_bytes(b"GGUF the publisher's second part " * 32)
+    _numbered_part(tmp_path / "Q-00002-of-00002.gguf", second)
+    row = {"id": "fx", "files": [
+        {"name": first.name, "sha256": _digest(first), "bytes": first.stat().st_size},
+        {"name": second.name, "path": "ngram/" + second.name, "sha256": _digest(second),
+         "bytes": second.stat().st_size}]}
+    return {"dir": tmp_path, "first": first, "second": second, "row": row}
+
+
+def test_a_numbered_alias_binds_the_publishers_second_part(alias_set):
+    gate = _gate_module()
+    problems, files = gate.binding(alias_set["first"], alias_set["row"])
+    assert problems == [], problems
+    assert [f["name"] for f in files] == ["Q-00001-of-00002.gguf", "Q-00002-of-00002.gguf"]
+    assert files[1]["row_name"] == "Q-ngram-BF16.gguf" and "row_name" not in files[0]
+    assert [f["sha256"] for f in files] == [f["sha256"] for f in alias_set["row"]["files"]]
+    # the same bytes as a copy rather than a link bind the same way: the gate reads what runner reads
+    link = alias_set["dir"] / "Q-00002-of-00002.gguf"
+    link.unlink()
+    link.write_bytes(alias_set["second"].read_bytes())
+    assert gate.binding(alias_set["first"], alias_set["row"])[0] == []
+    # and no row: every part hashed, nothing to hold them to
+    assert gate.binding(alias_set["first"], None)[0] == []
+
+
+def _break_part(s):
+    # the numbered name links to a file that is not the publisher's second part
+    other = s["dir"] / "ngram" / "other.gguf"
+    other.write_bytes(b"GGUF not the second part " * 32)
+    link = s["dir"] / "Q-00002-of-00002.gguf"
+    link.unlink()
+    _numbered_part(link, other)
+
+
+def _break_first_digest(s):
+    s["row"]["files"][0]["sha256"] = "0" * 64
+
+
+def _break_count_row(s):
+    s["row"]["files"].append(dict(s["row"]["files"][1], name="Q-extra.gguf"))
+
+
+def _break_count_set(s):
+    # a three-part set named, as the row lists two
+    for i in (1, 2, 3):
+        src = s["first"] if i == 1 else s["second"]
+        (s["dir"] / f"Q-0000{i}-of-00003.gguf").write_bytes(src.read_bytes())
+    s["first"] = s["dir"] / "Q-00001-of-00003.gguf"
+
+
+def _break_first_name(s):
+    # the right bytes under another first name: the first part is the one file the caller names, so it goes by its
+    # name as well as its digest
+    s["row"]["files"][0]["name"] = "R-00001-of-00002.gguf"
+
+
+def _break_order(s):
+    s["row"]["files"].reverse()
+
+
+def _break_bytes(s):
+    s["row"]["files"][1]["bytes"] += 1
+
+
+def _break_missing(s):
+    if sys.platform == "win32":
+        (s["dir"] / "Q-00002-of-00002.gguf").unlink()
+    else:
+        s["second"].rename(s["second"].with_name("moved.gguf"))  # the link dangles
+
+
+@pytest.mark.parametrize("case,breaks,words", [
+    ("the actual second part", _break_part, "part 2"),
+    ("a digest", _break_first_digest, "part 1"),
+    ("the row's count", _break_count_row, "the row lists 3 parts"),
+    ("the set's count", _break_count_set, "the set has 3"),
+    ("the first name", _break_first_name, "the first part"),
+    ("the order", _break_order, "another order"),
+    ("a size", _break_bytes, "bytes"),
+    ("a missing part", _break_missing, "missing"),
+])
+def test_the_binding_refuses_what_runner_would_not_open_as_the_row(alias_set, case, breaks, words):
+    gate = _gate_module()
+    breaks(alias_set)
+    problems, _ = gate.binding(alias_set["first"], alias_set["row"])
+    assert problems and any(words in p for p in problems), (case, problems)
+
+
+def test_a_zero_part_count_cannot_bypass_binding(tmp_path):
+    part = tmp_path / "Q-00001-of-00000.gguf"
+    part.write_bytes(b"GGUF")
+    gate = _gate_module()
+    for row in (None, {"files": []}):
+        problems, _ = gate.binding(part, row)
+        assert problems and "count" in problems[0]

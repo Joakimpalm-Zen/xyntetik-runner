@@ -13,8 +13,9 @@ forward and no solo forward. Every Metal score run must start the route, run pro
 recurrence on the device and leave none of that work to the host (host_projections and host_qwen4_attention 0, which
 this runner must report). The checks, each recorded with its measurements:
 
-  binding    the file's parts (every part of a split set) hashed; with --row, their names and digests are
-             docs/model-tiers.json's for that row
+  binding    the file's parts (every part of a split set, as runner opens them) hashed; with --row, their count,
+             order, bytes and digests are docs/model-tiers.json's for that row, and the first part's name. A later
+             part may be runner's numbered name for a file the row names otherwise; the record keeps both names
   provenance the runner's own account of its build (a short server run's /v1/runner/provenance): its commit, a clean
              tree (--allow-dirty-build records a dirty one instead of failing), and its binary digest against the
              binary's bytes
@@ -242,21 +243,56 @@ class Gate:
         self.checks[name] = {"pass": not problems, "problems": problems, **values}
 
 
-def check_binding(g):
-    parts = model_parts(g.args.model)
+def binding(model, row):
+    """(problems, files): the parts runner opens, each hashed, held to a docs/model-tiers.json row (None: no row).
+
+    Runner opens the named first part and its numbered siblings, a link followed to the bytes it reads, so those are
+    what is hashed. The first part is the one file the caller names: it goes by the row's name as well as its digest.
+    A later part goes by position, bytes and digest: its numbered name may be a local name for a file the publisher
+    ships under another (Qwen4-35B-A3B GSQ-RCO's second part is ngram/Qwen4-35B-A3B-ngram-BF16.gguf), and the record
+    then carries the row's name beside it. The count and the order are the row's."""
+    parts = model_parts(model)
+    if not parts:
+        return ["a split set must have a positive part count"], []
     files = [{"name": p.name, "bytes": p.stat().st_size, "sha256": sha256(p)} for p in parts if p.is_file()]
     problems = [] if len(files) == len(parts) else [f"{len(parts) - len(files)} of {len(parts)} parts are missing"]
+    if row is None:
+        return problems, files
+    want = row.get("files") or []
+    head = "the parts' names or digests are not the row's"
+    if len(want) != len(parts):
+        problems.append(f"{head}: the row lists {len(want)} parts, the set has {len(parts)}")
+        return problems, files
+    if len(files) != len(parts):
+        return problems, files
+    if files[0]["name"] != want[0].get("name"):
+        problems.append(f"{head}: the first part is {files[0]['name']}, the row's is {want[0].get('name')}")
+    digests = [f["sha256"] for f in want]
+    if sorted(digests) == sorted(f["sha256"] for f in files) and digests != [f["sha256"] for f in files]:
+        problems.append(f"{head}: the parts are the row's files in another order")
+    else:
+        for i, (got, w) in enumerate(zip(files, want), 1):
+            if got["sha256"] != w.get("sha256"):
+                problems.append(f"{head}: part {i} ({got['name']}) is not the row's {w.get('name')}: its digest "
+                                f"differs")
+    for i, (got, w) in enumerate(zip(files, want), 1):
+        if got["bytes"] != w.get("bytes"):
+            problems.append(f"{head}: part {i} has {got['bytes']} bytes, the row's {w.get('bytes')}")
+        if i > 1 and got["name"] != w.get("name"):
+            got["row_name"] = w.get("name")
+    return problems, files
+
+
+def check_binding(g):
+    row = None
+    problems = []
     if g.args.row:
         rows = json.loads((ROOT / "docs/model-tiers.json").read_text())["rows"]
         row = next((r for r in rows if r.get("id") == g.args.row), None)
         if row is None:
             problems.append(f"docs/model-tiers.json has no row {g.args.row}")
-        else:
-            want = [(f["name"], f["sha256"]) for f in row.get("files", [])]
-            got = [(f["name"], f["sha256"]) for f in files]
-            if want != got:
-                problems.append("the parts' names or digests are not the row's")
-    g.record("binding", problems, row=g.args.row, files=files)
+    found, files = binding(g.args.model, row)
+    g.record("binding", problems + found, row=g.args.row, files=files)
 
 
 def check_provenance(g):
