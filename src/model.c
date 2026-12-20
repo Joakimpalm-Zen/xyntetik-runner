@@ -15054,6 +15054,25 @@ static float act_d(int act, float g) {
     return silu_d(g);
 }
 
+// gpt-oss's clamped GLU (gated_act's ACT_SWIGLU_OAI: x = min(g, L), y = clamp(u, -L, L), h = x sigma(a x) (y + 1)),
+// its adjoint as the publisher's torch takes it: torch.clamp passes the gradient where min <= v <= max, inclusive, so
+// d g passes for g <= L and d u for -L <= u <= L, and both are 0 beyond. d g = dh (y + 1) (sigma + a x sigma (1 - sigma)),
+// d u = dh x sigma(a x), the sigmoid as gated_act's (0 below x = -50, where gated_act's guard makes h 0)
+static inline void oai_glu_bw(float g, float u, float dh, float *dg, float *du) {
+    const float alpha = 1.702f, limit = 7.0f;
+    const float x = g < limit ? g : limit;
+    const float y = u < -limit ? -limit : (u > limit ? limit : u);
+    if (x < -50.0f) {
+        *dg = *du = 0.0f;
+        return;
+    }
+    const float den = 1.0f + expf(alpha * -x);
+    const float sg = 1.0f / den, gl = x / den;
+    *dg = g <= limit ? dh * (y + 1.0f) * (sg + alpha * x * sg * (1.0f - sg)) : 0.0f;
+    *du = (u >= -limit && u <= limit) ? dh * gl : 0.0f;
+}
+void model_ffn_oai_bw(float g, float u, float dh, float *dg, float *du) { oai_glu_bw(g, u, dh, dg, du); }
+
 // Test hooks: the forward's own gated activation and the backward's
 // derivative, so the finite-difference gate can check act_d against central
 // differences of gated_act directly. The fixture-level gate alone could not
@@ -15241,10 +15260,8 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
     // non-finite gradient at step 1 (Qwen3-0.6B, main 5dba42b)
     else if (m->kv_split) r = "k8v4 KV cache (use --kv f16)";
     else if (m->kv_fp4) r = "fp4 KV cache (use --kv f16)";
-    // R8.27: Apertus's ungated xIELU FFN is in the backward; gpt-oss's
-    // clamped OAI SwiGLU is not
-    else if (m->ffn_act == ACT_SWIGLU_OAI)
-        r = "FFN activation not in the backward (gpt-oss)";
+    // R8.27: Apertus's ungated xIELU FFN is in the backward; gpt-oss's clamped GLU is too, in the routed experts
+    // (oai_glu_bw), and a dense FFN carrying it is refused per layer below
     // k2-horizon's grouped RMSNorm is in the backward (xnorm_bw at the hidden-vector norms: attention, FFN, final)
     // R8.9.4 (2026-09-08): head transforms (logit scale, softcap, suppress),
     // muP scalars and the embedding norm, the attention output gate, the
@@ -15282,10 +15299,15 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
         else if (attn && owner && !m->deepseek2 && !ly->wv && !m->v_rmsnorm) r = "absent V projection";
         else if (attn && owner && !m->deepseek2 && !ly->wk) r = "absent K projection";
         // a selection bias (exp_probs_b) picks the experts and weighs none, so the backward, which takes the
-        // forward's own selection, needs nothing of it; a router or expert bias is still out
-        else if (ffn && ly->n_expert > 0 &&
+        // forward's own selection, needs nothing of it; gpt-oss's router bias (on the logits), gate and up biases
+        // (before the activation) and down bias (in each expert's output, which its routing weight scales) are in
+        // the plain routed path's recompute and adjoint, and still out on the dual-branch, latent and
+        // hyper-connected ones
+        else if (ffn && ly->n_expert > 0 && (ly->moe_gemma || ly->ffn_latent_down || m->hyper_conn) &&
                  (ly->ffn_gate_inp_b || ly->ffn_gate_exps_b || ly->ffn_up_exps_b || ly->ffn_down_exps_b))
-            r = "MoE router or expert biases";
+            r = "MoE router or expert biases on this routed layout";
+        else if (ffn && ly->n_expert <= 0 && m->ffn_act == ACT_SWIGLU_OAI)
+            r = "dense FFN with gpt-oss's clamped GLU";
         // Trinity's post-norm recomputation needs full-width experts with both gate and up activations.
         else if (ffn && ly->n_expert > 0 && !ly->moe_gemma && ly->post_ffn_norm_w &&
                  (m->ad->id != ARCH_AFMOE || ly->ffn_latent_down || m->ffn_relu2))
@@ -16267,6 +16289,8 @@ NUM_STAGE void lbw_moe_recompute(model_t *m, int T, lbw_state *s) {
         moe_route_at(m, ly, x2, t, sl, sw, false);
         float *pr = mprob + (size_t)t * ne_x;
         matvec_b(m->tp, pr, ne_x, ly->ffn_gate_inp, x2, E, E, ne_x, NULL, 1);
+        if (ly->ffn_gate_inp_b)   // the router bias on the logits, before the gating, as moe_route adds it
+            for (int e = 0; e < ne_x; e++) pr[e] += ly->ffn_gate_inp_b[e];
         if (m->expert_gating == EXPERT_GATE_SOFTMAX) {
             float mx = pr[0], ssum = 0.0f;
             for (int e = 1; e < ne_x; e++) if (pr[e] > mx) mx = pr[e];
@@ -16286,14 +16310,18 @@ NUM_STAGE void lbw_moe_recompute(model_t *m, int T, lbw_state *s) {
             xe = m->moe_lat;
         }
         for (int k = 0; k < used; k++) {
+            float *gk = mg ? mg + ((size_t)t * used + k) * nfe : NULL, *uk = mu + ((size_t)t * used + k) * nfe;
             if (mg) {
                 gguf_tensor gv = moe_expert_weight(ly, 0, sl[k], Ew, nfe);
-                matvec_b(m->tp, mg + ((size_t)t * used + k) * nfe, nfe, &gv, xe,
-                         Ew, Ew, nfe, NULL, 1);
+                matvec_b(m->tp, gk, nfe, &gv, xe, Ew, Ew, nfe, NULL, 1);
             }
             gguf_tensor uv = moe_expert_weight(ly, 1, sl[k], Ew, nfe);
-            matvec_b(m->tp, mu + ((size_t)t * used + k) * nfe, nfe, &uv, xe,
-                     Ew, Ew, nfe, NULL, 1);
+            matvec_b(m->tp, uk, nfe, &uv, xe, Ew, Ew, nfe, NULL, 1);
+            // the gate and up biases (gpt-oss) before the activation, as moe_expert_act_row adds them
+            if (gk && ly->ffn_gate_exps_b)
+                for (int j = 0; j < nfe; j++) gk[j] += ly->ffn_gate_exps_b[(size_t)sl[k] * nfe + j];
+            if (ly->ffn_up_exps_b)
+                for (int j = 0; j < nfe; j++) uk[j] += ly->ffn_up_exps_b[(size_t)sl[k] * nfe + j];
         }
     }
 }
@@ -16750,7 +16778,12 @@ NUM_STAGE bool lbw_moe_row_bw(model_t *m, lbw_state *s, int t, const float *save
         const float *down = saved_down ? saved_down + (size_t)k * Ew : md;
         if (!saved_down) lbw_expert_down(m, &dvw, gk, uk, mh, md, nfe, Ew);
         float acc = 0.0f;
-        for (int i = 0; i < Ew; i++) acc = fmaf(dye[i], down[i], acc);
+        // the expert's output is its down product plus its down bias (gpt-oss), which the routing weight scales too
+        const float *dbias = ly->ffn_down_exps_b ? ly->ffn_down_exps_b + (size_t)sl[k] * Ew : NULL;
+        if (dbias)
+            for (int i = 0; i < Ew; i++) acc = fmaf(dye[i], down[i] + dbias[i], acc);
+        else
+            for (int i = 0; i < Ew; i++) acc = fmaf(dye[i], down[i], acc);
         sk[k] = acc;
         memset(mdh, 0, sizeof(float) * (size_t)nfe);
         if (!matvec_t(m, &dvw, dye, mdh, nfe, Ew, 1)) return false;
@@ -16762,10 +16795,15 @@ NUM_STAGE bool lbw_moe_row_bw(model_t *m, lbw_state *s, int t, const float *save
             continue;
         }
         gguf_tensor gv = moe_expert_weight(ly, 0, sl[k], Ew, nfe);
-        for (int j = 0; j < nfe; j++) {
-            float dh = sw[k] * mdh[j];
-            mdg[j] = dh * uk[j] * act_d(m->ffn_act, gk[j]);
-            mdu[j] = dh * act_f(m->ffn_act, gk[j]);
+        if (m->ffn_act == ACT_SWIGLU_OAI) {
+            for (int j = 0; j < nfe; j++)
+                oai_glu_bw(gk[j], uk[j], sw[k] * mdh[j], &mdg[j], &mdu[j]);
+        } else {
+            for (int j = 0; j < nfe; j++) {
+                float dh = sw[k] * mdh[j];
+                mdg[j] = dh * uk[j] * act_d(m->ffn_act, gk[j]);
+                mdu[j] = dh * act_f(m->ffn_act, gk[j]);
+            }
         }
         if (!matvec_t(m, &gv, mdg, dxe, Ew, nfe, 1) ||
             !matvec_t(m, &uv, mdu, dxe, Ew, nfe, 1)) return false;

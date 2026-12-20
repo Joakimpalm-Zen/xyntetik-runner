@@ -22,6 +22,7 @@ the greedy output must be byte-identical.
 """
 import math
 import os
+import random
 import struct
 import sys
 
@@ -746,6 +747,46 @@ write_gguf(f"{OUT}.gptoss-yarn.gguf", gptoss,
                             ks("gpt-oss.rope.scaling.type", "yarn"),
                             kf("gpt-oss.rope.scaling.factor", 32.0),
                             ku("gpt-oss.rope.scaling.original_context_length", 4096)]))
+
+# The gpt-oss training fixture (the LoRA gradient gate): 4 experts routed top 2, so the softmax over the selected
+# logits weighs two of four and the router's adjoint carries each expert's whole output, down bias included -- the
+# down biases are large and differ by expert so that term is measurable (at 2 of 2 with the file above's 0.015 biases
+# it sits under the gate's floor). F32 experts (the MXFP4 file above holds the quantized product). The gate and up
+# biases put every fourth channel deep inside the clamps (gate +10 above 7, up +-10 beyond 7: zero gradient, no
+# finite difference straddling a kink), the rest near zero; the clamps' boundaries themselves are test-lora-grad's
+# direct check. Selection uses the biased router.
+_gx = 4
+_grng = random.Random(4402)   # its own draws: the shared rnd() sequence feeds every fixture written after this one
+
+
+def _gl(n): return [_grng.uniform(-0.04, 0.04) for _ in range(n)]
+
+
+gptoss_train = [t for t in gptoss if "ffn_" not in t[0]]
+for _i in range(LAYERS):
+    _gb = [(10.0 if j % 4 == 0 else 0.05 * (((j + _i) % 5) - 2)) for j in range(FF * _gx)]
+    _ub = [((10.0 if (j // 4) % 2 == 0 else -10.0) if j % 4 == 1 else 0.04 * (((j + 2 * _i) % 7) - 3))
+           for j in range(FF * _gx)]
+    gptoss_train += [
+        (f"blk.{_i}.ffn_gate_inp.weight", [E, _gx], pack(_gl(E * _gx))),
+        (f"blk.{_i}.ffn_gate_inp.bias", [_gx], pack([0.30, -0.20, 0.10, -0.05])),
+        (f"blk.{_i}.ffn_gate_exps.weight", [E, FF, _gx], pack(_gl(E * FF * _gx))),
+        (f"blk.{_i}.ffn_up_exps.weight", [E, FF, _gx], pack(_gl(E * FF * _gx))),
+        (f"blk.{_i}.ffn_down_exps.weight", [FF, E, _gx], pack(_gl(FF * E * _gx))),
+        (f"blk.{_i}.ffn_gate_exps.bias", [FF, _gx], pack(_gb)),
+        (f"blk.{_i}.ffn_up_exps.bias", [FF, _gx], pack(_ub)),
+        (f"blk.{_i}.ffn_down_exps.bias", [E, _gx],
+         pack([0.5 * (((j // E) + 1) % 3 - 1) + 0.1 * (((j + _i) % 5) - 2) for j in range(E * _gx)])),
+    ]
+for _i in range(LAYERS):
+    for _slot, _width in (("q", E), ("k", kv_dim), ("v", kv_dim), ("output", E)):
+        gptoss_train.append((f"blk.{_i}.attn_{_slot}.bias", [_width], pack(_gl(_width))))
+write_gguf(f"{OUT}.gptoss-train.gguf", gptoss_train,
+      base_meta("gpt-oss", [ku("gpt-oss.expert_count", _gx),
+                            ku("gpt-oss.expert_used_count", 2),
+                            ku("gpt-oss.expert_feed_forward_length", FF),
+                            ku("gpt-oss.attention.sliding_window", 8),
+                            ku("gpt-oss.attention.sliding_window_pattern", 2)]))
 
 # --- gemma-4 dual-branch MoE fixture. CPU is the oracle here too. The fixture
 # exercises the gemma-only FFN shape: dense GELU branch plus routed GELU experts

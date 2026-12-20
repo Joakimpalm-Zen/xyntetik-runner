@@ -13,6 +13,8 @@
   `--kv-f32` to keep attention keys and values in f32 on the host
   while Metal computes the weight products. Runner rejects a conflicting
   compressed cache request even if the head width prevents compression.
+  GPT-OSS supports CPU LoRA training on the attention projections.
+  Both published files remain outside the fidelity bar.
   Spark 2.5 and 2.6 support LoRA training on CPU and Metal through
   the frozen attention gate on each head.
   StableLM 2 runs on Metal with its LayerNorm weights and biases.

@@ -1454,6 +1454,8 @@ bool      model_qwen4_lora_device(const model_t *m);
 // and the backward's d/dg of act(g), dispatched on the activation kind
 float  model_ffn_act(int act, float g, float u);
 float  model_ffn_act_deriv(int act, float g);
+// gpt-oss's clamped GLU adjoint (the backward's own): d gate and d up for the upstream gradient dh at (g, u)
+void   model_ffn_oai_bw(float g, float u, float dh, float *dg, float *du);
 // R8.24.1 B1: dh*u*act'(g) and dh*act(g), the gate and up sites' expressions
 float  model_ffn_dg(int act, float dh, float u, float g);
 float  model_ffn_du(int act, float dh, float g);

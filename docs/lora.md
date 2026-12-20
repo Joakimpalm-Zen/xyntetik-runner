@@ -1221,11 +1221,17 @@ The forward pass applies the scale on the host before adding any bias.
 The transposed product scales the decoded weights on the device.
 
 The trainer refuses adapters on the experts themselves. Unsupported
-layouts include group-limited routing, router or expert biases other
-than the selection bias, gate-less shared experts other than Nemotron-H’s
-squared-ReLU experts, gpt-oss’s clamped SwiGLU FFN and the derived-K
-and ring KV caches. `--info adapter` gives the reason
-for the model you have.
+layouts include group-limited routing, router or expert biases on the
+dual-branch (Gemma 4), latent and hyper-connected expert layouts,
+gate-less shared experts other than Nemotron-H’s squared-ReLU experts, a
+dense FFN with gpt-oss’s clamped GLU and the derived-K and ring KV
+caches. `--info adapter` gives the reason for the model you have.
+
+On GPT-OSS, CPU LoRA training adapts the attention projections. The
+backward pass differentiates through the frozen experts, including the
+clamped GLU and the router and expert biases. It accounts for attention
+sinks and YaRN. Both published files remain outside the fidelity bar.
+
 Every covered shape is pinned by a finite-difference gate in `make test` on a
 fixture that carries it.
 

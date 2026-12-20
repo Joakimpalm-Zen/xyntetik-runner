@@ -210,6 +210,42 @@ int main(int argc, char **argv) {
                worst_act);
     }
 
+    // ---- gpt-oss's clamped GLU (ACT_SWIGLU_OAI), its adjoint (model_ffn_oai_bw, the backward's own) against
+    // central differences of the forward's gated_act in each variable, on a grid that keeps every difference off
+    // the clamps (g < 7 - h, |u| < 7 - h), then at the clamps themselves, where torch.clamp, the publisher's,
+    // passes the gradient inclusively: at g = 7 and u = +-7 exactly the gradient passes, one ulp beyond it is 0
+    {
+        double worst_oai = 0;
+        const double h = 1e-2;
+        for (double g = -9.0; g <= 6.9; g += 0.13)
+            for (double u = -6.9; u <= 6.9; u += 0.37) {
+                float dg = 0, du = 0;
+                model_ffn_oai_bw((float)g, (float)u, 1.0f, &dg, &du);
+                double fg = ((double)model_ffn_act(ACT_SWIGLU_OAI, (float)(g + h), (float)u) -
+                             (double)model_ffn_act(ACT_SWIGLU_OAI, (float)(g - h), (float)u)) / (2 * h);
+                double fu = ((double)model_ffn_act(ACT_SWIGLU_OAI, (float)g, (float)(u + h)) -
+                             (double)model_ffn_act(ACT_SWIGLU_OAI, (float)g, (float)(u - h))) / (2 * h);
+                double err = fmax(fabs(fg - dg), fabs(fu - du)) / (1.0 + fmax(fabs(fg), fabs(fu)));
+                if (err > worst_oai) worst_oai = err;
+                CHECK(err < 2e-3, "oai glu at (%.2f, %.2f): d g %.6f vs %.6f, d u %.6f vs %.6f", g, u, dg, fg, du, fu);
+            }
+        const float L = 7.0f, above = nextafterf(L, 100.0f), below_neg = nextafterf(-L, -100.0f);
+        float dg = 0, du = 0, dg2 = 0, du2 = 0;
+        model_ffn_oai_bw(L, 1.0f, 1.0f, &dg, &du);              // g = 7 exactly: passes
+        model_ffn_oai_bw(above, 1.0f, 1.0f, &dg2, &du2);        // one ulp above: clamped
+        CHECK(dg > 0.0f && dg2 == 0.0f, "oai glu gate clamp at 7: d g %g at 7, %g one ulp above", dg, dg2);
+        CHECK(du == du2 && du > 0.0f, "oai glu: d u at g 7 and above both %g, %g", du, du2);
+        model_ffn_oai_bw(1.0f, L, 1.0f, &dg, &du);              // u = +7 exactly: passes
+        model_ffn_oai_bw(1.0f, above, 1.0f, &dg2, &du2);
+        CHECK(du > 0.0f && du2 == 0.0f, "oai glu up clamp at +7: d u %g at 7, %g one ulp above", du, du2);
+        model_ffn_oai_bw(1.0f, -L, 1.0f, &dg, &du);             // u = -7 exactly: passes, d g sees y + 1 = -6
+        model_ffn_oai_bw(1.0f, below_neg, 1.0f, &dg2, &du2);
+        CHECK(du > 0.0f && du2 == 0.0f && dg < 0.0f && dg == dg2,
+              "oai glu up clamp at -7: d u %g at -7, %g one ulp below; d g %g, %g", du, du2, dg, dg2);
+        printf("ok: gpt-oss clamped GLU adjoint matches central differences off the clamps (worst %.2e); "
+               "the clamps pass the gradient at g = 7 and u = +-7 and stop it one ulp beyond\n", worst_oai);
+    }
+
     // ---- the xIELU piece counter past INT_MAX (R8.27): the accumulator the
     // backward calls, started at INT_MAX in each piece, one input each
     {
@@ -633,7 +669,7 @@ int main(int argc, char **argv) {
             // cached K/V rows the loss actually flows through (the forward
             // quantizes v/k to ~5e-4 relative; a step well above that sees
             // the smooth loss, a smaller one sees the staircase)
-            // RUNNER_FD_EPS overrides the step (diagnostic only): a wrong
+            // RUNNER_FD_EPS overrides the step for curved losses: a wrong
             // adjoint stays wrong as eps grows, FD noise shrinks toward it
             float eps = getenv("RUNNER_FD_EPS") ? (float)atof(getenv("RUNNER_FD_EPS")) : 1e-2f;
             theta[k] = save + eps;
@@ -652,7 +688,7 @@ int main(int argc, char **argv) {
             if (fabs(fd - an) > 1e-2 &&
                 fabs(fd - an) > 0.05 * (fabs(an) > fabs(fd) ? fabs(an)
                                                             : fabs(fd))) {
-                float e2 = 8e-2f;
+                float e2 = 8.0f * eps;
                 theta[k] = save + e2;
                 lp = run_backward(&m, toks);
                 theta[k] = save - e2;

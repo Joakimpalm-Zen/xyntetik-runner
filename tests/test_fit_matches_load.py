@@ -195,6 +195,7 @@ FIXTURES = [
     "test-moe-train.gprobsb.gguf",
     "test-moe-train.gptoss-mxfp4.gguf",
     "test-moe-train.gptoss-top1.gguf",
+    "test-moe-train.gptoss-train.gguf",
     "test-moe-train.gptoss-yarn.gguf",
     "test-moe-train.gscale.gguf",
     "test-moe-train.gsigmoid.gguf",
