@@ -4101,7 +4101,12 @@
           "reason": "Measured and not admitted: the chat-frame KLD interval is wholly above 0.05; the raw-text interval straddles it. Listed as a disclosed shortfall, with no gate cells.",
           "last_validated_release": null
         }
-      ]
+      ],
+      "metal_training": {
+        "status": "pass",
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
+      }
     },
     {
       "id": "gpt-oss-20b-keep30-mxfp4",

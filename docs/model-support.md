@@ -343,7 +343,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>gpt-oss-20b</b></td></tr>
-<tr><td><a href="#gpt-oss-20b-mxfp4"><code>gpt-oss-20b-MXFP4.gguf</code></a></td><td></td><td></td><td></td><td></td></tr>
+<tr><td><a href="#gpt-oss-20b-mxfp4"><code>gpt-oss-20b-MXFP4.gguf</code></a></td><td></td><td></td><td></td><td><a href="compat-reports/metal-training/gpt-oss-20b-mxfp4.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td colspan="5"><b>gpt-oss-20b keep-30</b></td></tr>
 <tr><td><a href="#gpt-oss-20b-keep30-mxfp4"><code>gpt-oss-20b-keep30-MXFP4.gguf</code></a></td><td></td><td></td><td></td><td></td></tr>
 </tbody>

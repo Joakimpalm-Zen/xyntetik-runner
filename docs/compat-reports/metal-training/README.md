@@ -146,3 +146,4 @@ trunk have their own checks described in their reports.
 | cloudflare-clef-iq3_s-recovered | [Comparison](cloudflare-clef-iq3_s-recovered/inference.json) | [Four steps](cloudflare-clef-iq3_s-recovered.json) |
 | cloudflare-clef-iq3_s-recovery-qr-001b-lora | [Comparison](cloudflare-clef-iq3_s-recovery-qr-001b-lora/inference.json) | [Four steps](cloudflare-clef-iq3_s-recovery-qr-001b-lora.json) |
 | cloudflare-clef-iq3_s-recovery-qr-001e-lora | [Comparison](cloudflare-clef-iq3_s-recovery-qr-001e-lora/inference.json) | [Four steps](cloudflare-clef-iq3_s-recovery-qr-001e-lora.json) |
+| gpt-oss-20b-mxfp4 | [Comparison](gpt-oss-20b-mxfp4/inference.json) | [Four steps](gpt-oss-20b-mxfp4.json) |
