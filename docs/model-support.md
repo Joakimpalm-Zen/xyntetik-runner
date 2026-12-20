@@ -696,13 +696,13 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Qwen3.8</b>, 2 models: CPU 🟨 1 of 6 · CUDA 🟨 4 of 6 · Metal - · Train 🟨 3 of 6</summary>
+<summary><b>Qwen3.8</b>, 2 models: CPU 🟨 1 of 6 · CUDA 🟨 4 of 6 · Metal 🟨 1 of 6 · Train 🟨 3 of 6</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Qwen3.8-27B</b></td></tr>
 <tr><td><a href="#qwen3.8-27b-gsq-rco-iq3_s-recovered"><code>Qwen3.8-27B-GSQ-RCO-IQ3_S-recovered.gguf</code></a></td><td></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td></tr>
-<tr><td><a href="#qwen3.8-27b-mtp-q8_0"><code>Qwen3.8-27B-MTP-Q8_0.gguf</code></a></td><td></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap><a href="#qwen3.8-27b-gsq-rco-iq3_s-recovered">Trunk only</a><br>✅ 1.25.0<br>2026-12-12</td></tr>
+<tr><td><a href="#qwen3.8-27b-mtp-q8_0"><code>Qwen3.8-27B-MTP-Q8_0.gguf</code></a></td><td></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap><a href="#qwen3.8-27b-gsq-rco-iq3_s-recovered">Trunk only</a><br>✅ 1.26.0<br>2026-12-20</td></tr>
 <tr><td><a href="#qwen3.8-27b-ud-q4_k_m"><code>Qwen3.8-27B-UD-Q4_K_M.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.5.1<br>2026-10-24</td></tr>
 <tr><td colspan="5"><b>Qwen3.8-Flash-Next</b>, experimental</td></tr>
 <tr><td><a href="#qwen3.8-flash-next-gsq-rco-iq3_s"><code>Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf</code></a> (2 parts)</td><td></td><td></td><td></td><td></td></tr>
@@ -2847,14 +2847,15 @@ The NextN/MTP predictor head for Qwen3.8-27B, loaded with --draft mtp:FILE besid
 - **Features claimed:** mtp. A feature not listed is not claimed.
 - **Numerical anchor (a publisher float32 comparison exists):** The trunk's greedy output is the reference: the head proposes, the trunk's verify walk decides, so greedy text with and without the head is the same.
 - **Context tested:** not recorded.
-- **Still missing:** Pinned output of the composed run (the trunk plus this head).
+- **Known limitations:** This head proposes tokens for the recovered IQ3_S trunk. The trunk's published fidelity limits still apply. In a 32-token greedy check at draft width 2, Metal accepted 19 of 26 proposals. Plain decoding, CPU and Metal drafting, and a run with one injected head failure produced identical text. A partial layer request ran the head on CPU. LoRA applies to the trunk only.
+- **Still missing:** nothing the audit named
 - **Evidence:** [MANUAL.md#placement-and-memory](../MANUAL.md#placement-and-memory).
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.25.0 on 2026-12-12.
 - **CPU:** ☐ not run
 - **CUDA:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `6bc726d37ed11e94`, [pin](../tests/compatibility/tier-smoke/qwen3.8-27b-mtp-q8_0.linux-x86_64-cuda.cuda.txt)
-- **Metal:** [n/a](../MANUAL.md#support-matrix): MTP/NextN draft-head consumption is not implemented on Metal.
-- **Trunk LoRA training:** supported (runner 1.25.0, 2026-12-12).
-- **Trunk LoRA adapter serving:** supported (runner 1.25.0, 2026-12-12).
+- **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `f0dfe52ea9aa`, output sha256 `6bc726d37ed11e94`, [pin](../tests/compatibility/tier-smoke/qwen3.8-27b-mtp-q8_0.macos-arm64-metal.metal.txt)
+- **Trunk LoRA training:** supported (runner 1.26.0, 2026-12-20).
+- **Trunk LoRA adapter serving:** supported (runner 1.26.0, 2026-12-20).
 
 <a id="qwen3.8-27b-ud-q4_k_m"></a>
 ##### `Qwen3.8-27B-UD-Q4_K_M.gguf`
