@@ -6059,6 +6059,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_qwen35moe.py \
     tests/test_qwen35moe_train.py \
     tests/test_qwen36_preserve_thinking.py \
+    tests/test_qwen38_text_parts.py \
     tests/test_qwen3_autograd.py \
     tests/test_qwen3_coder_tools.py \
     tests/test_qwen3_metal.py \

@@ -140,3 +140,5 @@
   Qwen3, Qwen 3.5 and 3.6, MiniCPM-V 4.7 and Mellum now preserve
   reasoning across tool results sent as wrapped user turns. Qwen3 also
   retains nonempty reasoning on intermediate calls in ordinary tool loops.
+  Qwen 3.8 trims message and reasoning text and joins Chat Completions
+  text parts without adding a newline.

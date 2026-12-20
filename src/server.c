@@ -276,8 +276,8 @@ static char *message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
             const char *type = jv_str(jv_get(content->items[i], "type"), "");
             const char *text = jv_str(jv_get(content->items[i], "text"), NULL);
             if (strcmp(type, "text") != 0 || !text) continue; // images etc.
-            // LFM2's parse_content joins the parts with nothing between
-            if (parts++ && !tmpl_lfm2(tmpl)) sb_lit(&txt, "\n");
+            // LFM2 and Qwen 3.8 concatenate adjacent text parts.
+            if (parts++ && !tmpl_lfm2(tmpl) && tmpl != TMPL_QWEN38) sb_lit(&txt, "\n");
             sb_put(&txt, text, strlen(text));
         }
     } else if (assistant_empty) {

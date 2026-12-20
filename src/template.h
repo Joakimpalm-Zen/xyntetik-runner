@@ -542,8 +542,10 @@ char *py_strip_dup(const char *s);            // a trimmed heap copy, NULL on OO
 size_t py_strip_inplace(char *s, size_t n);   // trims a heap buffer, new length
 // The templates whose references trim content and reasoning (the six |trim
 // sites of Qwen 3.5's, 3.6's, ornith's and MiniCPM-V 4.7's
-// chat_template.jinja): the ornith family, every member of which carries them
-static inline bool template_content_trims(int t) { return tmpl_ornith_like(t); }
+// chat_template.jinja): the ornith family, every member of which carries them,
+// and Qwen 3.8 (Qwen3.8-27B's and Qwen3.8-Flash-Next's: render_content(...)|trim
+// on every message, reasoning_content|trim)
+static inline bool template_content_trims(int t) { return tmpl_ornith_like(t) || t == TMPL_QWEN38; }
 static inline bool tmpl_qwen35(int t) {
     return t == TMPL_QWEN35 || t == TMPL_QWEN35_NOTHINK || t == TMPL_QWEN36 ||
            t == TMPL_MINICPMV || t == TMPL_MINICPMV_FIXED;

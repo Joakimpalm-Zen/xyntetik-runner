@@ -483,6 +483,7 @@ FAMILIES = {
              "thinking, function-XML tools; docs/granite-42-qwen38-cert-"
              "2026-09-06.md",
         tool_family=True, hostile_args=True, thinking_var="enable_thinking",
+        content_parts=True, trims_content=True,
         cannot={"system-mid-history": NO_MID_SYSTEM}),
     "granite42": Family(
         "granite42", ("hf", "ibm-granite/granite-4.2-3b"),
@@ -935,6 +936,31 @@ def muse15_cases():
 TOOL_RESPONSE_TEXT = '<tool_response>\n{"temp_c": -3}\n</tool_response>'
 
 
+def text_part_cases():
+    """Check how the template joins and trims parts, including a split tool-result wrapper."""
+    def parts(*texts):
+        return [{"type": "text", "text": t} for t in texts]
+    split = parts(" \n<tool_", 'response>\n{"temp_c": -3}\n</tool', "_response>\u3000")
+    asked = [{"role": "user", "content": "Weather in Oslo?"},
+             {"role": "assistant", "content": "Checking.", "reasoning_content": "look it up", "tool_calls": [CALL]},
+             {"role": "user", "content": split}]
+    return [
+        ("parts-system", [{"role": "system", "content": parts("You are ", "a helpful assistant.")},
+                          {"role": "user", "content": U1}], True, "default"),
+        ("parts-user-padded", [{"role": "user", "content": parts("  What color", " is the sky?\u00a0 ")}], True,
+         "default"),
+        ("parts-assistant", [{"role": "user", "content": U1},
+                             {"role": "assistant", "content": parts("Blue,", " because of Rayleigh scattering.")},
+                             {"role": "user", "content": U2}], True, "default"),
+        ("parts-tool-result", [{"role": "user", "content": "Weather in Oslo?"},
+                               {"role": "assistant", "content": "", "tool_calls": [CALL]},
+                               {"role": "tool", "tool_call_id": "call_1", "content": parts('{"temp_c":', " -3}")}],
+         True, "default"),
+        ("tool-response-split-parts", asked, True, "default"),
+        ("tool-response-split-parts-preserve-false", asked, True, 'kwargs:{"preserve_thinking": false}'),
+    ]
+
+
 def tool_response_query_cases():
     """The last-query rule against a user turn carrying a wrapped tool result: in history, as the last turn
     before the generation prompt, and (the control) followed by text, which makes it a query again."""
@@ -1332,6 +1358,8 @@ def matrix(family):
         ])
     if family.tool_family and family.runner in LAST_QUERY_RUNNERS:
         cases += tool_response_query_cases() + tool_loop_thought_cases()
+    if family.runner in ("minicpmv", "minicpmv-fixed"):
+        cases += text_part_cases()
     normalized = []
     for c in cases:
         if len(c) == 4:
@@ -1370,7 +1398,7 @@ def request_body(family, msgs, thinking, tools, response_format=None):
         req["tools"] = tools
     if response_format is not None:
         req["response_format"] = response_format
-    if family.thinking_var and thinking != "default":
+    if family.thinking_var and thinking in ("on", "off"):
         # runner reads this off the request (template.c:req_thinking_mode);
         # the reference takes it as a jinja variable named per family.
         req["enable_thinking"] = (thinking == "on")
@@ -1759,7 +1787,7 @@ def render_reference(env, tmpl_src, meta, msgs, add_gen, thinking,
         kwargs["tools"] = tools
     if response_format is not None:
         kwargs["response_format"] = response_format
-    if thinking_var and thinking != "default":
+    if thinking_var and thinking in ("on", "off"):
         kwargs[thinking_var] = (thinking == "on")
     if thinking.startswith(("effort:", "number:")):
         value = thinking.split(":", 1)[1]
