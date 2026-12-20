@@ -5555,6 +5555,13 @@ is the request-level form of `--think`/`--think off`. Omitting it is not the
 same as sending `false`: an absent field renders whatever the model family's
 own reference template renders, and that default differs per family, so
 collapsing "unspecified" onto one of them would misrender the other.
+Qwen4 Chat Completions accepts `reasoning_content` as a string or a
+list of strings and content objects. If the key is absent, it reads
+`reasoning`. The renderer joins text parts in order. With
+`preserve_thinking=false`, it omits reasoning before the last user turn.
+Set each thinking switch once or use the same value at the top level
+and in `chat_template_kwargs`. Conflicting values return HTTP 400.
+
 Qwen4 chat separates reasoning, answer text and native tool calls when the
 GGUF marks the delimiters as control tokens. This applies to buffered and
 streamed API turns. Interactive chat also separates reasoning from answer
@@ -5601,9 +5608,9 @@ Where each known key takes effect:
 
 | Key | Families | Surfaces |
 |---|---|---|
-| `enable_thinking` | Those with a thinking mode, including Apertus and Inkling 2 Mini | All (`inkling2` Chat Completions only) |
-| `preserve_thinking` | Qwen 3.6, Qwen 3.8 (`false` drops the thoughts before the last query), LFM2, LFM2-24B | Chat Completions |
-| `reasoning_effort` | Qwen 3.8, Spark, K2-Horizon, Muse, Muse-Glimmer-1.5, Granite 4.2 (only `low` has an effect), Inkling 2 Mini | Chat Completions, Responses (`inkling2` Chat Completions only) |
+| `enable_thinking` | Those with a thinking mode, including Apertus, Qwen4 and Inkling 2 Mini | All (Qwen4 Chat Completions and Responses only, `inkling2` Chat Completions only) |
+| `preserve_thinking` | Qwen 3.6, Qwen 3.8 (`false` drops the thoughts before the last query), Qwen4, LFM2, LFM2-24B | Chat Completions |
+| `reasoning_effort` | Qwen 3.8, Qwen4, Spark, K2-Horizon, Muse, Muse-Glimmer-1.5, Granite 4.2 (only `low` has an effect), Inkling 2 Mini | Chat Completions, Responses (`inkling2` Chat Completions only) |
 | `reasoning_strength` | Muse | Chat Completions, Responses |
 | `current_date`, `cutoff_date`, `deferred_render_mode` | Muse-Glimmer-1.5 | Chat Completions |
 

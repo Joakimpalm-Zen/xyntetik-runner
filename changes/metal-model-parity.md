@@ -145,3 +145,6 @@
   The four-part Qwen3.8 Flash Next IQ3_S export now has opt-in Metal
   scoring, MTP and LoRA checks. CPU and Metal missed both publisher
   fidelity targets on the same 1,023 predictions.
+  Qwen4 Chat Completions accepts reasoning parts and thinking controls
+  in `chat_template_kwargs`. Responses also accepts the thinking and
+  effort controls. Conflicting settings return HTTP 400.

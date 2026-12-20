@@ -507,7 +507,29 @@ static bool validate_chat_messages(const jv *msgs, int tmpl, char *err, size_t e
             }
         }
         jv *reasoning = jv_get(msg, "reasoning_content");
-        if (reasoning && reasoning->type != J_NULL && reasoning->type != J_STR) {
+        if (tmpl == TMPL_QWEN4) {
+            // Qwen4's encoder (_reasoning_to_text) and template read a string or a list of parts, under
+            // reasoning_content or, when that key is absent, reasoning: a string part as itself, a text part
+            // (or one with no type) by its text, any other part as its JSON. Anything else is refused here.
+            const char *key = reasoning ? "reasoning_content" : "reasoning";
+            jv *r = reasoning ? reasoning : jv_get(msg, "reasoning");
+            bool ok = !r || r->type == J_NULL || r->type == J_STR || r->type == J_ARR;
+            for (int k = 0; ok && r && r->type == J_ARR && k < r->n; k++) {
+                jv *part = r->items[k];
+                if (part->type == J_STR) continue;
+                jv *ty = part->type == J_OBJ ? jv_get(part, "type") : NULL;
+                jv *text = part->type == J_OBJ ? jv_get(part, "text") : NULL;
+                // a type the encoder compares to None and "text": absent, null or a string, nothing else
+                bool text_part = !ty || ty->type == J_NULL || (ty->type == J_STR && !strcmp(ty->str, "text"));
+                ok = part->type == J_OBJ && (!ty || ty->type == J_NULL || ty->type == J_STR) &&
+                     (!text_part || !text || text->type == J_STR);
+            }
+            if (!ok) {
+                snprintf(err, err_cap, "messages[%d].%s must be a string, or a list of strings and content parts "
+                         "(a text part's text a string), for this model", i, key);
+                return false;
+            }
+        } else if (reasoning && reasoning->type != J_NULL && reasoning->type != J_STR) {
             snprintf(err, err_cap,
                      "messages[%d].reasoning_content must be a string", i);
             return false;

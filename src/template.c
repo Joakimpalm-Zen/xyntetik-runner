@@ -818,12 +818,12 @@ static bool renderer_honours(int tmpl, int surface, const char *key) {
         "apertus", "apertus15", "chatml-think", "gemma4", "gemma4-mainline", "gemma4-bolt", "granite42", "harmony",
         "hermes4", "inkling2", "k2-horizon", "mellum", "mimo", "minicpm5", "minicpmv", "muse", "muse15",
         "nemotron", "nemotron35", "ornith", "qwen35", "qwen35-nothink", "qwen36",
-        "qwen38", "spark", "spark25", NULL };
-    static const char *const preserve[] = { "lfm2", "lfm2-24b", "qwen36", "qwen38", NULL };
+        "qwen38", "qwen4", "spark", "spark25", NULL };
+    static const char *const preserve[] = { "lfm2", "lfm2-24b", "qwen36", "qwen38", "qwen4", NULL };
     static const char *const effort[] = {
-        "granite42", "inkling2", "k2-horizon", "mistral-v15", "muse", "muse15", "qwen38", "spark", NULL };
+        "granite42", "inkling2", "k2-horizon", "mistral-v15", "muse", "muse15", "qwen38", "qwen4", "spark", NULL };
     const char *name = template_name(tmpl);
-    if (!strcmp(key, "enable_thinking")) return name_in(name, thinking);
+    if (!strcmp(key, "enable_thinking")) return (tmpl != TMPL_QWEN4 || surface != KWARG_MESSAGES) && name_in(name, thinking);
     if (!strcmp(key, "preserve_thinking"))
         return surface == KWARG_CHAT && name_in(name, preserve);
     if (!strcmp(key, "reasoning_effort"))
@@ -997,6 +997,36 @@ static int req_muse15_effort(struct jv *req, const char **why) {
     return got == -2 ? THINK_EFFORT_XHIGH : got;
 }
 
+// Two JSON values as the same switch setting: the same type and the same boolean, string or number
+static bool switch_same(const jv *a, const jv *b) {
+    if (a->type != b->type) return false;
+    if (a->type == J_BOOL) return a->b == b->b;
+    if (a->type == J_STR) return !strcmp(a->str, b->str);
+    if (a->type == J_NUM) return a->num == b->num;
+    return false;
+}
+
+// Qwen4's three switches, each at the top level or in chat_template_kwargs: the two places set to different values
+// are refused, as Muse-Glimmer-1.5's conflicting levels are (each switch's type is checked where the request is
+// read, enable_thinking and preserve_thinking a boolean or null). NULL when the request is consistent.
+static const char *qwen4_switch_conflict(struct jv *req) {
+    static _Thread_local char msg[192];
+    static const char *const keys[] = { "enable_thinking", "reasoning_effort", "preserve_thinking" };
+    jv *kw = req ? jv_get((jv *)req, "chat_template_kwargs") : NULL;
+    if (kw && kw->type != J_OBJ) kw = NULL;
+    for (size_t i = 0; req && i < sizeof keys / sizeof *keys; i++) {
+        jv *a = kw ? jv_get(kw, keys[i]) : NULL, *b = jv_get((jv *)req, keys[i]);
+        if (a && a->type == J_NULL) a = NULL;
+        if (b && b->type == J_NULL) b = NULL;
+        if (a && b && !switch_same(a, b)) {
+            snprintf(msg, sizeof msg, "chat_template_kwargs.%s and %s differ; send one, or the same value in both",
+                     keys[i], keys[i]);
+            return msg;
+        }
+    }
+    return NULL;
+}
+
 int req_template_effort(int tmpl, struct jv *req, const char **why) {
     *why = NULL;
     if (tmpl == TMPL_MISTRAL_V15) {
@@ -1025,6 +1055,7 @@ int req_template_effort(int tmpl, struct jv *req, const char **why) {
         // to the effective effort; a pair it maps to nothing is its conflict
         // (thinking off with an effort, or on with "off"), refused as it
         // refuses it
+        if ((*why = qwen4_switch_conflict(req))) return -1;
         jv *kw = req ? jv_get((jv *)req, "chat_template_kwargs") : NULL;
         jv *v  = kw ? jv_get(kw, "reasoning_effort") : NULL;
         if (!v || v->type == J_NULL) v = req ? jv_get((jv *)req, "reasoning_effort") : NULL;
