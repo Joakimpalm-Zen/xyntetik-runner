@@ -53,11 +53,10 @@ holds the shape of a path offline, and `--check-hub`, which needs the network
 and so is not part of `--check`, proves each URL: a HEAD at the pinned revision
 must end in 200 with the sha256 and size the record names.
 
-docs/model-support.md is the only render: it opens with the validation runs
-at a glance (one block per family, Tier 1 then Tier 2, then the Upcoming
-models) and continues with every row's envelope. The README, a published file's Hugging Face card and
-the site link there (a row's id is the anchor) instead of carrying a copy of
-its marks, so none can drift and nothing watches them (2026-10-27).
+docs/model-support.md opens with a validation overview by family and
+continues with every row's envelope. The README, a published file's
+Hugging Face card and the site link to each row by ID, keeping the
+validation marks in one place.
 
 """
 
@@ -896,18 +895,6 @@ def tier1_groups(doc):
     return [g for _, models in tier1_families(doc) for g in models]
 
 
-def upcoming_names(doc):
-    """Upcoming models as names, in alphabetical order, a vision model marked
-    text path only."""
-    names = []
-    for r in doc["rows"]:
-        if r["tier"] == "upcoming":
-            n = r["model"] + (" (text path only)" if r.get("vision_upstream") else "")
-            if n not in names:
-                names.append(n)
-    return sorted(names, key=lambda n: (n.casefold(), n))
-
-
 OVERVIEW_LABELS = ("CPU", "CUDA", "Metal")
 NONE_RUN = "-"
 PARTIAL = "🟨"
@@ -1068,7 +1055,6 @@ def render_overview(doc, borrowed=None):
     label in plain words) and under it one row per roster file of that
     model, run or not, the file name linked to its envelope. A file's marks are dated evidence. A quant the
     matrix admits outside the roster is the matrix's claim, not this list's.
-    Upcoming models follow as one line of names, in alphabetical order.
 
     A block is plain HTML, one line per file: GitHub's markdown passes an
     HTML block through until a blank line, so none may fall inside one, and
@@ -1094,9 +1080,7 @@ def render_overview(doc, borrowed=None):
                 cells.append(overview_train(r.get("lora"), r.get("metal_training"), r["id"], trunk))
                 lines.append("<tr>" + "".join(cells) + "</tr>")
         lines += ["</tbody>", "</table>", "</details>", ""]
-    lines += ["**Upcoming** (planned, not supported yet): "
-              + ", ".join(upcoming_names(doc)) + "."]
-    return "\n".join(lines)
+    return "\n".join(lines).rstrip()
 
 
 # --- docs/model-support.md ------------------------------------------------------

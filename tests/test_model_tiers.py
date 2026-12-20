@@ -1170,10 +1170,8 @@ def test_the_legend_comes_first_and_names_every_mark():
     assert "\u2013" not in text and "\u2014" not in text
 
 
-def test_upcoming_models_are_one_line_under_one_list_of_families():
-    """The overview is the record of every file's last validation run: one
-    list of families, alphabetical, whatever a row's dormant tier field says
-    (tiers retired 2026-11-07), Upcoming models as one line last."""
+def test_overview_lists_families_without_upcoming_models():
+    """Only the detailed roster includes models awaiting admission."""
     up = {"id": "later", "model": "Later VL", "tier": "upcoming",
           "claim": "Text path only: not admitted.", "architecture": "later",
           "missing": "an admission", "vision_upstream": True,
@@ -1183,10 +1181,9 @@ def test_upcoming_models_are_one_line_under_one_list_of_families():
     t2 = tier1_row(id="old", model="Old", family="Elders", tier="tier2")
     t2["transitions"][-1]["tier"] = "tier2"
     text = mt.render_overview(roster(tier1_row(), t2, up, up2))
-    tail = text.rsplit("</details>", 1)[1]
-    assert ("**Upcoming** (planned, not supported yet): Later VL (text path only), "
-            "Sooner.") in tail.splitlines()
-    assert "Later" not in text.rsplit("</details>", 1)[0]
+    assert text == mt.render_overview(roster(tier1_row(), t2))
+    assert "Upcoming" not in text
+    assert text.endswith("</details>")
     assert "Tier" not in text
     assert text.index("<b>Elders</b>") < text.index("<b>Toy</b>")
     committed_text = mt.render_overview(committed())

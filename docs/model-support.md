@@ -192,12 +192,11 @@ with the recorded sha256 and size; it needs the network, so it is run by hand).
 <a id="cards-and-site"></a>
 ## The overview, the README, the cards and the site
 
-This page opens with the validation runs at a glance: one collapsed block
-per family in alphabetical order, each opening as one table with a row per
-model above its files, then the Upcoming models as one line; the list below
-groups every row the same way. The table
-is the record of when each file was last validated and with which Runner. A
-family's line sums up every file of its models, per backend and for Train:
+The overview groups validation runs by family in alphabetical order.
+Expand a family to see its models and files, when each file was last
+validated and which Runner version was used. The detailed records below
+follow the same order. Each family summary covers all its files for
+each backend and for training. The table shows
 ✅ when every file is recorded, 🟨 *k of n* when k of its n files are (a
 declared limit beside recorded files counts as not run), a hyphen when none
 is, n/a when every file has a declared limit there, and failed when any
@@ -790,8 +789,6 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </tbody>
 </table>
 </details>
-
-**Upcoming** (planned, not supported yet): Kolibri-1 (Aleph Alpha, 78B), occamy-1.0 (Accio-Lab's finetune of Qwen3.6-35B-A3B).
 
 <a id="models"></a><a id="tier1"></a><a id="tier2"></a><a id="tier3"></a>
 ## Models
