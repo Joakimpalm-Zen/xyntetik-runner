@@ -95,6 +95,34 @@
       "why": "Caller text must stay text. Qwen's Flash Next tokenizer at de4b8e4d recognizes the literal tags as added tokens when encoding a flat prompt. The data IDs use the same tokenizer.json with added_tokens cleared. The gate checks both readings and every surrounding ID.",
       "cite": {"file": "tests/test_prompt_marks.c", "lines": "1-2", "anchor": "Prompt marks: a control token is recognized only in the template's own"},
       "caller_bpe": {"text": "<tool_response>\n{\"temp_c\": -3}\n</tool_response>", "added": [248066, 198, 4754, 3757, 648, 763, 471, 18, 92, 198, 248067], "plain": [27, 13766, 9367, 29, 198, 4754, 3757, 648, 763, 471, 18, 92, 198, 510, 13766, 9367, 29]}
+    },
+    {
+      "families": ["chatml-think"],
+      "cases": ["thought-both-forms-last"],
+      "why": "Only the renderer supplies control tokens. The caller text must match ordinary tokens from the publisher tokenizer at 1cfa9a72 even inside replayed reasoning.",
+      "cite": {"file": "tests/test_prompt_marks.c", "lines": "1-2", "anchor": "Prompt marks: a control token is recognized only in the template's own"},
+      "caller_bpe": {"text": "<think>spelled</think>Blue.", "added": [151667, 2154, 15201, 151668, 10331, 13], "plain": [13708, 766, 29, 2154, 15201, 522, 26865, 29, 10331, 13]}
+    },
+    {
+      "families": ["chatml-think"],
+      "cases": ["inline-thought-spelled-controls-last"],
+      "why": "Only the renderer supplies control tokens. The caller text must match ordinary tokens from the publisher tokenizer at 1cfa9a72 even inside replayed reasoning.",
+      "cite": {"file": "tests/test_prompt_marks.c", "lines": "1-2", "anchor": "Prompt marks: a control token is recognized only in the template's own"},
+      "caller_bpe": {"text": "a <|im_end|> b", "added": [64, 220, 151645, 293], "plain": [64, 82639, 318, 6213, 91, 29, 293]}
+    },
+    {
+      "families": ["mellum"],
+      "cases": ["thought-both-forms-last"],
+      "why": "Only the renderer supplies control tokens. The caller text must match ordinary tokens from the publisher tokenizer at 92ddae9f even inside replayed reasoning.",
+      "cite": {"file": "tests/test_prompt_marks.c", "lines": "1-2", "anchor": "Prompt marks: a control token is recognized only in the template's own"},
+      "caller_bpe": {"text": "<think>spelled</think>Blue.", "added": [23, 487, 15499, 24, 12836, 48], "plain": [62, 1606, 64, 487, 15499, 436, 1606, 64, 12836, 48]}
+    },
+    {
+      "families": ["mellum"],
+      "cases": ["inline-thought-spelled-controls-last"],
+      "why": "Only the renderer supplies control tokens. The caller text must match ordinary tokens from the publisher tokenizer at 92ddae9f even inside replayed reasoning.",
+      "cite": {"file": "tests/test_prompt_marks.c", "lines": "1-2", "anchor": "Prompt marks: a control token is recognized only in the template's own"},
+      "caller_bpe": {"text": "a <|im_end|> b", "added": [99, 255, 28, 321], "plain": [99, 389, 126, 396, 97, 480, 48643, 321]}
     }
   ],
   "deviations": [
@@ -646,7 +674,7 @@
       "why": "Inkling text path only: the publisher template can render <|content_image|><|unused_200054|>, but this API has no image encoder for the model. Refuse image parts rather than silently treating the placeholder as image understanding. Publisher source: https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/b85c3cfa615fc413cc9af3379f491b963f3b586a/chat_template.jinja, image content branch.",
       "cite": {
         "file": "src/server.c",
-        "lines": "581-585",
+        "lines": "617-621",
         "anchor": "only text is accepted"
       }
     },
@@ -659,7 +687,7 @@
       "why": "Inkling text path only: the publisher template can render <|content_image|><|unused_200054|>, but this API has no image encoder for the model. Refuse image parts rather than silently treating the placeholder as image understanding. Publisher source: https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/b85c3cfa615fc413cc9af3379f491b963f3b586a/chat_template.jinja, image content branch.",
       "cite": {
         "file": "src/server.c",
-        "lines": "581-585",
+        "lines": "617-621",
         "anchor": "only text is accepted"
       }
     }

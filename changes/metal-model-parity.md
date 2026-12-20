@@ -162,3 +162,6 @@
   Qwen4 now preserves reasoning, text parts and tool-call IDs across
   all three APIs. A failed allocation while replaying reasoning
   or ordering results returns an error instead of changing the prompt.
+  Qwen3 and Mellum now replay inline assistant reasoning once and
+  remove it from older answers as their templates do. Explicit
+  reasoning takes precedence, including an empty string.

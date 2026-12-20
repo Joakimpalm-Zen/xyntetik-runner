@@ -1085,6 +1085,36 @@ LAST_QUERY_RUNNERS = ("chatml-think", "mellum", "qwen35", "qwen35-nothink", "qwe
                       "qwen38")
 
 
+def inline_thought_cases():
+    """Qwen3's and Mellum's reading of a thought (their chat_template.jinja): with no string reasoning_content, a
+    thought spelled in the content is cut out of it (the text before the first </think>, after the last <think> in
+    that prefix, its newlines trimmed), replayed as the block on a turn the template replays and dropped from the
+    history otherwise; in the replay branch the reasoning is stripped of newlines and the content's leading ones
+    go; "\n\n" is a thought there (true), an empty string is not. Spaces are kept."""
+    q = {"role": "user", "content": "Weather in Oslo?"}
+    res = {"role": "tool", "tool_call_id": "call_1", "content": '{"temp_c": -3}'}
+    last = lambda content, **kw: [{"role": "user", "content": U1}, dict({"role": "assistant", "content": content}, **kw)]  # noqa: E731
+    return [
+        ("inline-thought-last", last("<think>\nthe sky scatters\n</think>\n\nBlue."), False, "default"),
+        ("inline-thought-history+gen", [{"role": "user", "content": U1},
+                                        {"role": "assistant", "content": "<think>\nold\n</think>\n\nBlue."},
+                                        {"role": "user", "content": U2}], True, "default"),
+        ("inline-thought-tool-call", [q, {"role": "assistant", "content": "<think>look it up</think>Checking.",
+                                          "tool_calls": [CALL]}, res], True, "default"),
+        ("thought-newlines-last", last("\n\nBlue.", reasoning_content="\n\nthe sky\n\n"), False, "default"),
+        ("thought-spaces-last", last(" Blue. ", reasoning_content="  the sky  "), False, "default"),
+        ("thought-both-forms-last", last("<think>spelled</think>Blue.", reasoning_content="field"), False, "default"),
+        ("inline-close-only-last", last("no open tag</think>\nBlue."), False, "default"),
+        ("inline-two-closes-last", last("<think>a</think>b</think>c"), False, "default"),
+        ("inline-empty-last", last("<think></think>Blue."), False, "default"),
+        ("thought-newlines-only-tool-call", [q, {"role": "assistant", "content": "", "reasoning_content": "\n\n",
+                                                 "tool_calls": [CALL]}, res], True, "default"),
+        ("thought-empty-tool-call", [q, {"role": "assistant", "content": "", "reasoning_content": "",
+                                         "tool_calls": [CALL]}, res], True, "default"),
+        ("inline-thought-spelled-controls-last", last("<think>a <|im_end|> b</think>Blue."), False, "default"),
+    ]
+
+
 def tool_loop_thought_cases():
     """A thought on a call in an ordinary tool loop (a role tool result after it): the turn follows the last query,
     so Qwen 3.5 and later replay its block, and Qwen3 replays it when the turn is the last or its thought is not
@@ -1625,6 +1655,8 @@ def matrix(family):
                                        {"role": "assistant", "content": "<think>check</think>\nanswer"}], True, "default"),
             ("native-trailing-call", [{"role": "assistant", "content": None, "function_calls": calls}], False, "default"),
         ])
+    if family.tool_family and family.runner in ("chatml-think", "mellum"):
+        cases += inline_thought_cases()
     if family.tool_family and family.runner in LAST_QUERY_RUNNERS:
         cases += tool_response_query_cases() + tool_loop_thought_cases()
     if family.extra_cases:

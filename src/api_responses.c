@@ -1136,7 +1136,7 @@ void handle_responses(slot_t *s, sock_t fd, jv *req) {
                 replay.pending = false;
                 if (!source) { send_error(fd, 500, "out of memory building Responses turn"); goto out; }
                 cm[n_cm++] = (chat_msg){ .role = role, .content = "", .source = source,
-                    .no_thought = assistant && !chat_replays_thought(s->tmpl, source, i, replay.count,
+                    .no_thought = assistant && !chat_replays_thought(s->tmpl, i,
                                                                    &replay.pos, replay.preserve) };
                 continue;
             }

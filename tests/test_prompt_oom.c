@@ -687,6 +687,34 @@ static void fold_sweeps(void) {
         }
 }
 
+// Qwen3's and Mellum's thought spelled in a call's content (chat_message_text's reading of it, which joins and
+// copies): every failure ends clean, and the clean prompt carries the thought as the call's block
+#define INL_MARK "INLINE-3b9c"
+static const char CHAT_INLINE_BODY[] =
+    "{\"model\":\"m\",\"max_tokens\":16,\"messages\":["
+    "{\"role\":\"system\",\"content\":\"" SYS_MARK "\"},"
+    "{\"role\":\"user\",\"content\":\"" USR_MARK "\"},"
+    "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"<think>" INL_MARK "</think>ok\"}],"
+    "\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":"
+    "{\"name\":\"get_time\",\"arguments\":\"{\\\"hour\\\":17}\"}}]},"
+    "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"" RES_MARK "\"}],"
+    "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_time\","
+    "\"parameters\":{\"type\":\"object\"}}}]}";
+
+// A Messages call turn with a thinking block and text: the thought from the block, the text a part list Qwen3's
+// renderer reads as given (its spelled-thought reading leaves it alone)
+static const char MSG_THINK_TEXT_BODY[] =
+    "{\"model\":\"m\",\"max_tokens\":16,"
+    "\"system\":\"" SYS_MARK "\","
+    "\"messages\":["
+    "{\"role\":\"user\",\"content\":\"" USR_MARK "\"},"
+    "{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"" INL_MARK "\","
+    "\"signature\":\"s\"},{\"type\":\"text\",\"text\":\"\\nok\"},{\"type\":\"tool_use\","
+    "\"id\":\"toolu_1\",\"name\":\"get_time\",\"input\":{\"hour\":17}}]},"
+    "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\","
+    "\"tool_use_id\":\"toolu_1\",\"content\":\"" RES_MARK "\"}]}],"
+    "\"tools\":[{\"name\":\"get_time\",\"input_schema\":{\"type\":\"object\"}}]}";
+
 #include "test_stdout.h"
 int main(void) {
     test_stdout_by_line();
@@ -696,6 +724,15 @@ int main(void) {
     sweep("responses/harmony", handle_responses, TMPL_HARMONY, RESP_BODY);
     sweep("messages/chatml",  handle_messages,  TMPL_CHATML,  MSG_BODY);
     sweep("messages/harmony", handle_messages,  TMPL_HARMONY, MSG_BODY);
+    // (the caller's own spelling of the block must not survive as content)
+    sweep_exact_as("chat/chatml-think inline thought", handle_chat, TMPL_CHATML_THINK, CHAT_INLINE_BODY, INL_MARK,
+                   "<think>" INL_MARK "</think>");
+    sweep_exact_as("chat/mellum inline thought", handle_chat, TMPL_MELLUM, CHAT_INLINE_BODY, INL_MARK,
+                   "<think>" INL_MARK "</think>");
+    sweep_exact_as("messages/chatml-think thinking and text", handle_messages, TMPL_CHATML_THINK,
+                   MSG_THINK_TEXT_BODY, INL_MARK, NULL);
+    sweep_exact_as("messages/mellum thinking and text", handle_messages, TMPL_MELLUM, MSG_THINK_TEXT_BODY, INL_MARK,
+                   NULL);
     sweep_exact_as("messages/qwen36 replayed thought", handle_messages, TMPL_QWEN36, MSG_THINK_BODY, THK_MARK, NULL);
     sweep_exact_as("messages/qwen38 replayed thought", handle_messages, TMPL_QWEN38, MSG_THINK_BODY, THK_MARK, NULL);
     sweep_exact_as("responses/qwen36 replayed thought", handle_responses, TMPL_QWEN36, RESP_THINK_BODY, THK_MARK,

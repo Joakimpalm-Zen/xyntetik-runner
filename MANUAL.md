@@ -5573,6 +5573,10 @@ turns after the latest user query, including calls followed by tool results.
 A trailing assistant answer in that history also keeps an empty
 `<think>\n\n</think>` block when it has no reasoning. Mellum2.1
 (`mellum`) omits the empty block.
+When `reasoning_content` is a string, both templates use it even if
+it is empty. Otherwise they extract inline reasoning from assistant
+text up to the first `</think>` and take the answer after the last
+`</think>`. A control token spelled inside the thought stays plain text.
 
 In Chat Completions, Messages and Responses, Qwen 3.5, 3.6 and 3.8,
 LFM2 and Mellum join adjacent text parts without inserting a separator.

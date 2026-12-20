@@ -166,7 +166,7 @@ static void anth_chat_turn(turnbuf *t, int tmpl, jv *msg, jv *calls, int i, int 
         turn_add_borrowed(t, "assistant", "");
         if (!t->failed) {
             t->cm[t->n - 1].source = source;
-            t->cm[t->n - 1].no_thought = !chat_replays_thought(tmpl, source, i, n, pos, preserve);
+            t->cm[t->n - 1].no_thought = !chat_replays_thought(tmpl, i, pos, preserve);
         }
         return;
     }

@@ -67,11 +67,10 @@ const char *sole_tool_name(const jv *tools);
 
 // Messages has tool results inside user turns. Use the same positions and replay rule
 // as chat after accounting for those turns. A false result from chat_replay_positions
-// or NULL from chat_message_text with *oom set means an allocation failed.
+// or NULL from chat_replay_assistant with *oom set means an allocation failed.
 typedef struct { int last_user, last_query, last_assistant; } chat_positions;
 bool chat_replay_positions(int tmpl, jv *msgs, int api, int preserve, chat_positions *p);
-bool chat_replays_thought(int tmpl, jv *msg, int i, int n, const chat_positions *p, int preserve_thinking);
-char *chat_message_text(jv *msg, int tmpl, bool replay_reason, bool *oom);
+bool chat_replays_thought(int tmpl, int i, const chat_positions *p, int preserve_thinking);
 // Build a temporary assistant message over the caller's validated parts.
 char *chat_replay_assistant(int tmpl, jv *content, jv *calls, char *reason, int i, int n,
                             const chat_positions *pos, int preserve, bool *no_thought, bool *oom);

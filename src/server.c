@@ -261,7 +261,29 @@ static void append_chat_text_parts(sbuf *out, int tmpl, jv *content, bool respon
     }
 }
 
-char *chat_message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
+// Qwen3 and Mellum take a string reasoning_content in preference to
+// inline reasoning. Otherwise they use the text before the first closing
+// tag (after the last opening tag there) and the answer after the last
+// closing tag. Both slices borrow the already joined message buffer.
+static void qwen3_split(const char **visible, const char **reason, size_t *rn) {
+    const char *s = *visible;
+    if (*reason || !s) return;
+    const char *first = strstr(s, "</think>");
+    if (!first) return;
+    const char *end = first, *start = s;
+    while (end > s && end[-1] == '\n') end--;
+    for (const char *p = s; end - p >= 7; p++)
+        if (!memcmp(p, "<think>", 7)) start = p + 7;
+    while (start < end && *start == '\n') start++;
+    *reason = start;
+    *rn = (size_t)(end - start);
+    const char *after = first + 8, *next;
+    while ((next = strstr(after, "</think>"))) after = next + 8;
+    while (*after == '\n') after++;
+    *visible = after;
+}
+
+static char *chat_message_text(jv *msg, int tmpl, bool replay_reason, bool last, bool *oom) {
     jv *content = jv_get(msg, "content");
     const char *role = jv_str(jv_get(msg, "role"), "user");
     const char *reason = tmpl_lfm2(tmpl) ? lfm2_reasoning(msg, tmpl)
@@ -296,6 +318,20 @@ char *chat_message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
         if (reason) py_strip(&reason, &reason_n);
     }
 
+    const char *visible = txt.s;
+    if ((tmpl == TMPL_CHATML_THINK || tmpl == TMPL_MELLUM) && !strcmp(role, "assistant")) {
+        if (txt.failed) { free(txt.s); *oom = true; return NULL; }
+        qwen3_split(&visible, &reason, &reason_n);
+        // The template tests truthiness before stripping newlines. Qwen3
+        // also writes an empty block on a trailing assistant turn.
+        replay_reason = replay_reason && (reason_n || (tmpl == TMPL_CHATML_THINK && last));
+        if (replay_reason) {
+            while (reason_n && *reason == '\n') { reason++; reason_n--; }
+            while (reason_n && reason[reason_n - 1] == '\n') reason_n--;
+            while (visible && *visible == '\n') visible++;
+        }
+    }
+
     sbuf b = {0};
     if (tmpl_ornith_like(tmpl) && !strcmp(role, "tool")) {
         // a result is a <tool_response> block in a user turn, not a plain one
@@ -315,7 +351,7 @@ char *chat_message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
         if ((tmpl == TMPL_ORNITH || tmpl_minicpmv(tmpl) ||
              ((tmpl == TMPL_CHATML_THINK || tmpl == TMPL_QWEN38 || tmpl_qwen35(tmpl)) &&
               replay_reason) ||
-             (tmpl == TMPL_MELLUM && replay_reason && reason && *reason) ||
+             (tmpl == TMPL_MELLUM && replay_reason) ||
              (tmpl == TMPL_MINICPM5 && replay_reason)) &&
             !strcmp(role, "assistant")) {
             prompt_lit(&b, "<think>\n");
@@ -368,7 +404,7 @@ char *chat_message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
         if (tmpl_lfm2(tmpl) && !strcmp(role, "assistant"))
             lfm2_assistant_text(tmpl, &b, &txt, reason, calls, replay_reason);
         else
-            assistant_calls_render(tmpl, txt.s, calls, &b, NULL);
+            assistant_calls_render(tmpl, visible, calls, &b, NULL);
     }
     bool failed = b.failed || txt.failed;
     free(txt.s);
@@ -665,15 +701,13 @@ bool chat_replay_positions(int tmpl, jv *msgs, int api, int preserve, chat_posit
     return p->last_query != -2;
 }
 
-bool chat_replays_thought(int tmpl, jv *msg, int i, int n, const chat_positions *p, int preserve_thinking) {
+bool chat_replays_thought(int tmpl, int i, const chat_positions *p, int preserve_thinking) {
     // Qwen 3.8 keeps every thought unless told not to, then only those
     // after the last query: an explicit false is not an absent key there
     if (tmpl == TMPL_QWEN4) return !(preserve_thinking == 2 && i < p->last_user);
     if (tmpl == TMPL_QWEN38) return preserve_thinking != 2 || i > p->last_query;
-    // Qwen3 writes a turn's block after the last query when the turn is the last one or its
-    // reasoning_content is a non-empty string (`loop.last or reasoning_content`)
-    const char *q3_reason = jv_str(jv_get(msg, "reasoning_content"), NULL);
-    return (tmpl == TMPL_CHATML_THINK && i > p->last_query && (i == n - 1 || (q3_reason && q3_reason[0]))) ||
+    // Qwen3 checks the effective thought after joining the text parts.
+    return (tmpl == TMPL_CHATML_THINK && i > p->last_query) ||
            ((tmpl_qwen35(tmpl) || tmpl == TMPL_MELLUM) && i > p->last_query) ||
            // Qwen 3.6 with preserve_thinking: every turn
            (tmpl == TMPL_QWEN36 && preserve_thinking == 1) ||
@@ -694,9 +728,9 @@ char *chat_replay_assistant(int tmpl, jv *content, jv *calls, char *reason, int 
     char *keys[] = { "role", "content", "tool_calls", tmpl == TMPL_LFM2_8B ? "thinking" : "reasoning_content" };
     jv *values[] = { &role, content, calls ? calls : &absent, &thought };
     jv turn = { .type = J_OBJ, .keys = keys, .items = values, .n = reason ? 4 : 3 };
-    bool replay = chat_replays_thought(tmpl, &turn, i, n, pos, preserve);
+    bool replay = chat_replays_thought(tmpl, i, pos, preserve);
     *no_thought = tmpl == TMPL_QWEN38 && !replay;
-    return chat_message_text(&turn, tmpl, replay, oom);
+    return chat_message_text(&turn, tmpl, replay, i == n - 1, oom);
 }
 
 // Qwen4 tokenizes each text part and the fields of each call separately.
@@ -1026,7 +1060,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
     bool ornith_merged_system = false;
     if ((tmpl_ornith_like(s->tmpl) || tmpl_granite42_like(s->tmpl)) && ts.n &&
         msgs->n > 0 && !strcmp(chat_role(msgs->items[0]), "system")) {
-        char *system = chat_message_text(msgs->items[0], s->tmpl, false, &oom);
+        char *system = chat_message_text(msgs->items[0], s->tmpl, false, false, &oom);
         tools_system_fold(s->tmpl, &ts, system);
         free(system);
         ornith_merged_system = true;   // an empty system turn folds to nothing
@@ -1149,7 +1183,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
             // assistant turn before the last user turn (none when there is none)
             cm[n_cm++] = (chat_msg){ .role = role, .content = "", .source = msgs->items[i],
                                     .no_thought = !strcmp(role, "assistant") &&
-                                                  !chat_replays_thought(s->tmpl, msgs->items[i], i, msgs->n, &pos, preserve_thinking) };
+                                                  !chat_replays_thought(s->tmpl, i, &pos, preserve_thinking) };
             continue;
         }
         // OLMo 3's renderer reads the turn's own functions / function_calls off it (render_olmo3)
@@ -1178,7 +1212,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
         // channels; every other family's, Muse's included, is one turn built
         // by message_text below (Muse's call is the atem block, to=NAME)
         if (s->tmpl == TMPL_HARMONY && !strcmp(role, "assistant")) {
-            char *visible = chat_message_text(msgs->items[i], s->tmpl, false, &oom);
+            char *visible = chat_message_text(msgs->items[i], s->tmpl, false, false, &oom);
             if (oom) break;
             jv *calls = jv_get(msgs->items[i], "tool_calls");
             bool have_calls = calls && calls->type == J_ARR && calls->n;
@@ -1203,9 +1237,9 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
             }
             continue;
         }
-        bool replay_reason = chat_replays_thought(s->tmpl, msgs->items[i], i, msgs->n, &pos, preserve_thinking);
+        bool replay_reason = chat_replays_thought(s->tmpl, i, &pos, preserve_thinking);
         char *content = chat_message_text(msgs->items[i], s->tmpl, replay_reason,
-                                     &oom);
+                                          i == msgs->n - 1, &oom);
         if (oom) break;
         // OLMo 3 writes every turn, an empty one included (and an assistant turn that is only function_calls)
         if (!content && olmo3_source && !(content = strdup(""))) { oom = true; break; }
