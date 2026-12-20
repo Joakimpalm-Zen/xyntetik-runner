@@ -234,10 +234,14 @@ def runner_grads(base, adapter, tmp, *modes):
     if not exe.exists():
         pytest.skip("test-lora-grad not built")
     dump = tmp / "grads.bin"
+    dump.unlink(missing_ok=True)
     p = subprocess.run([str(exe), str(base), str(adapter), *modes], cwd=ROOT,
                        env=dict(os.environ, RUNNER_GRAD_DUMP=str(dump)),
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
     assert p.returncode == 0, p.stderr.decode(errors="replace")
+    assert dump.is_file(), f"expected a fresh gradient dump: {p.stdout[-500:]!r}"
+    if "RUNNER_TEST_TRAIN_DEV" in os.environ:
+        assert b"lora-grad: device mode" in p.stdout, p.stdout[-500:]
     b = dump.read_bytes()
     loss = struct.unpack_from("<d", b, 0)[0]
     off, out = 8, {}
@@ -299,3 +303,13 @@ def test_qwen35moe_backward_matches_autograd(tmp_path, width):
     errors = {key: ((grads[key] - v).norm() / v.norm().clamp_min(1e-30)).item() for key, v in ref.items()}
     print(f"width {width}, {len(errors)} gradients, worst relative error {max(errors.values()):.3g}")
     assert max(errors.values()) < 1e-3, errors
+
+
+def test_device_skip_cannot_reuse_cpu_gradients(tmp_path, monkeypatch):
+    # A missing GPU can make the gradient binary exit zero without writing a dump.
+    (tmp_path / "grads.bin").write_bytes(struct.pack("<d4if", 3.0, 0, 0, 0, 1, 0.5))
+    monkeypatch.setenv("RUNNER_TEST_TRAIN_DEV", "1")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
+        a[0], 0, stdout=b"lora-grad: device unavailable, skipping", stderr=b""))
+    with pytest.raises(AssertionError, match="fresh gradient dump"):
+        runner_grads("model", "adapter", tmp_path, "strict")
