@@ -61,7 +61,18 @@ def _read_with(v, model):
     engine the report does not say."""
     eng = v.get("engine")
     if isinstance(eng, dict) and eng.get("name") and eng["name"] != "unknown":
-        return f"{eng['name']} {eng['version']}" if eng.get("version") else eng["name"]
+        label = f"{eng['name']} {eng['version']}" if eng.get("version") else eng["name"]
+        if eng["name"] == "runner":
+            backend = {"cpu": "CPU", "metal": "Metal", "cuda": "CUDA"}.get(eng.get("backend"))
+            scoring = {"single-row": "single-row", "batched": "batched",
+                       "batched, both MM paths disabled": "batched, matrix-vector only"}.get(eng.get("scoring"))
+            parts = [s for s in (backend, scoring) if s]
+            adapter = v.get("adapter_sha256")
+            if isinstance(adapter, str) and re.fullmatch(r"[a-f0-9]{64}", adapter):
+                parts.append("LoRA " + adapter[:8])
+            if parts:
+                label += " (" + ", ".join(parts) + ")"
+        return label
     if str(v.get("endpoint", "")).endswith(".json") or model == "score file":
         return "runner --score"
     return "an HTTP endpoint"
