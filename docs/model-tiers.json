@@ -8051,7 +8051,7 @@
       "model": "NVIDIA Nemotron 3.5 Super VL-120B-A12B (NVIDIA)",
       "family": "NVIDIA Nemotron 3.5 Super",
       "tier": "tier2",
-      "claim": "Text path only (the vision tower is not loaded), ggml-org's automatic conversion (NVIDIA publishes no GGUF of this model) of NVIDIA's Nemotron 3.5 Super VL-120B-A12B at Q4_0, CPU only: Runner agrees with llama.cpp 36a0e2f on the same bytes at 0.0136 mean KLD and 99.67% margin-qualified top-1 (bars 0.05 and 97%, 300 positions). Agreement, not fidelity: the 241.5 GB BF16 parent cannot be held in float32 on the lab host, so no publisher reference was read.",
+      "claim": "Text path only. CPU and Metal run ggml-org's Q4_0 conversion of NVIDIA Nemotron 3.5 Super VL-120B-A12B. CPU and Metal both passed with NVIDIA’s declared time-step limits and both missed the thresholds with the floor used by stock Transformers 5.16.1. Using NVIDIA's declared time-step limits over 300 positions, Metal gave mean KLD 0.034345, 237/242 margin-qualified matches and CPU gave mean KLD 0.033313, 237/242 margin-qualified matches. With the stock Transformers floor, Metal gave mean KLD 0.18779, 218/233 margin-qualified matches and CPU gave mean KLD 0.18622, 220/233 margin-qualified matches.",
       "architecture": "nemotron_h_moe",
       "upstream": {
         "checkpoint": "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
@@ -8076,15 +8076,20 @@
         "features": [
           "text"
         ],
-        "fp32_reference": "infeasible",
-        "anchor": "anchor: agreement with another engine, not fidelity. Runner against llama.cpp 36a0e2f (llama-server, CPU, its default weight repack, flash attention off) on the same held Q4_0 bytes, kld-compare-raw.py over gold-corpus-2k, 300 positions at stride 15, top-20: mean KLD 0.0136 (median 0.0031, p95 0.031, max 1.28) / 96.0% top-1 / 99.67% margin-qualified; one further position failed to score and is outside the 300. No float32 reference: NVIDIA's BF16 parent is 241.5 GB, about 483 GB in float32. The header's layout matches the parent's llm_config at fb0ee0bc; tokenizer 0/721 corpus strings and 0/128,635 vocabulary entries against its tokenizer.json; template conformance 24/24 in text and tokens (the file's template is the repository's chat_template.jinja byte for byte). Record: docs/compat-reports/nemotron-3.5-super-vl-120b-a12b-2026-11-10/README.md.",
+        "fp32_reference": "measured",
+        "anchor": "NVIDIA's BF16 text checkpoint at fb0ee0bc in float32 on CPU, eager attention and experts with Transformers 5.16.1. Using NVIDIA's declared time-step limits over 300 positions, Metal gave mean KLD 0.034345, 237/242 margin-qualified matches and CPU gave mean KLD 0.033313, 237/242 margin-qualified matches. With the stock Transformers floor, Metal gave mean KLD 0.18779, 218/233 margin-qualified matches and CPU gave mean KLD 0.18622, 220/233 margin-qualified matches. Using NVIDIA's declared time-step limits over 4,509 positions, Metal gave mean KLD 0.037995, 3,460/3,517 margin-qualified matches and CPU gave mean KLD 0.038363, 3,464/3,517 margin-qualified matches. With the stock Transformers floor, Metal gave mean KLD 0.17079, 3,228/3,490 margin-qualified matches and CPU gave mean KLD 0.17169, 3,210/3,490 margin-qualified matches. The margin threshold was 0.5 nats. The 300-position sample used stride 15, and the longer comparison includes every prediction from the same input. The header's layout matches the parent's llm_config at fb0ee0bc; tokenizer 0/721 corpus strings and 0/128,635 vocabulary entries against its tokenizer.json; template conformance 24/24 in text and tokens (the file's template is the repository's chat_template.jinja byte for byte). Record: docs/compat-reports/nemotron-3.5-super-vl-120b-a12b-2026-11-10/README.md.",
         "context": 4096,
-        "limitations": "71.9 GB of weights, CPU only: LatentMoE and the sigmoid-plus-bias router have no device path, so CUDA and Metal refuse the file by name and it runs on the CPU. The CPU prompt pass is slow in this release: the 8,103-token gold corpus as one prompt took 655.8 s and 717.0 s in two runs at the default -b 64 (about 12 tokens/s), and 321.6 s to 360.4 s at -b 512, where llama.cpp took 60.3 s on the same 40 shared CPUs; the routed experts are 82% of it at -b 64 (R3.57). A third-party conversion (ggml-org's automatic converter). Text only: the vision tower and the MTP head ggml-org ships beside it are not loaded. LoRA: neither training nor serving (Mamba-2 hybrid). Licence: openmdw-1.1.",
+        "limitations": "71.9 GB of weights. CUDA falls back to CPU for LatentMoE. The CPU prompt pass is slow in this release: the 8,103-token gold corpus as one prompt took 655.8 s and 717.0 s in two runs at the default -b 64 (about 12 tokens/s), and 321.6 s to 360.4 s at -b 512, where llama.cpp took 60.3 s on the same 40 shared CPUs; the routed experts are 82% of it at -b 64 (R3.57). A third-party conversion (ggml-org's automatic converter). Text only: the vision tower and the MTP head ggml-org ships beside it are not loaded. Licence: openmdw-1.1. Metal ran all 88 blocks, including routing and the experts. Mean absolute logit error was 4.64e-06 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 141/143 batched predictions (batched mean top-20 KLD 0.00124). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 139/143 positions exactly and 143/143 within 0.5 nats on both sides. Across 4,509 batched predictions on the same IDs, Metal matched CPU on 4,390 exactly and 4,503 within 0.5 nats (mean top-20 KLD 0.00535). Against llama.cpp, Metal matched 4,335 exactly and 4,501 within 0.5 nats (mean KLD 0.00782). Runner on CPU matched 4,503 within that margin. With the default kernels, replaying CPU expert choices changed 19,877 of 3,967,920 selections and gave 4,505 exact matches and 4,509/4,509 within 0.5 nats. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 8,475 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. This includes two matrices for each of the 4,081 distinct layer and expert pairs selected across the four CPU steps. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "docs/compat-reports/nemotron-3.5-super-vl-120b-a12b-2026-11-10/README.md",
-          "tests/compatibility/coverage.json"
+          "tests/compatibility/coverage.json",
+          "docs/compat-reports/metal-training/nemotron-3.5-super-vl-120b-a12b-q4_0/gold-declared-300.json",
+          "docs/compat-reports/metal-training/nemotron-3.5-super-vl-120b-a12b-q4_0/gold-declared-4509.json",
+          "docs/compat-reports/metal-training/nemotron-3.5-super-vl-120b-a12b-q4_0/gold-stock-300.json",
+          "docs/compat-reports/metal-training/nemotron-3.5-super-vl-120b-a12b-q4_0/gold-stock-4509.json",
+          "docs/compat-reports/metal-training/nemotron-3.5-super-vl-120b-a12b-q4_0/README.md"
         ],
-        "missing": "A float32 reference (the parent does not fit on the lab host); the device paths for LatentMoE and the router; a Mac that holds the file (71.9 GB) for a Metal cell; the tool protocol; task quality on the real checkpoint."
+        "missing": "CUDA offload, the tool protocol and task quality on the real checkpoint."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -8116,9 +8121,33 @@
           "matrix": "MANUAL.md#support-matrix"
         },
         "metal": {
-          "kind": "limit",
-          "reason": "Not measured: Metal refuses LatentMoE by name, and no Mac that holds the file (71.9 GB) has run it.",
-          "matrix": "MANUAL.md#support-matrix"
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-20",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "d7f41d0bf2fd56a64064ef74ee61ba714560c4b6",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "01849dbc15d898cf573916f44f73bbb329dfa8bad4c336271f1633521e7d5233",
+          "ran": "runner -m NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-Q4_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/nemotron-3.5-super-vl-120b-a12b-q4_0.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "4168749601f25a6f7da8c109ba65565e7e81d89dc8f423d0e088e5c1af63c6f5",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "d7f41d0bf2fd56a64064ef74ee61ba714560c4b6",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
         }
       },
       "transitions": [
@@ -8137,15 +8166,20 @@
       ],
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "recurrent architecture (Mamba-2)"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
-          "supported": false,
-          "reason": "--lora does not cover Mamba-2 hybrid architectures yet (nemotron_h_moe)"
+          "supported": true,
+          "reason": null
         },
-        "runner_version": "1.16.0",
-        "date": "2026-11-10"
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
+      },
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-19",
+        "runner_version": "1.26.0"
       }
     },
     {
