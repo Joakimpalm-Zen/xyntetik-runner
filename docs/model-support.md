@@ -653,7 +653,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Qwen3</b>, 4 models: CPU 🟨 3 of 5 · CUDA ✅ · Metal 🟨 2 of 5 · Train ✅</summary>
+<summary><b>Qwen3</b>, 4 models: CPU 🟨 3 of 5 · CUDA ✅ · Metal 🟨 3 of 5 · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
@@ -662,7 +662,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 <tr><td colspan="5"><b>Qwen3-4B</b></td></tr>
 <tr><td><a href="#qwen3-4b-q4_k_m-bartowski"><code>Qwen_Qwen3-4B-Q4_K_M.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen3-4b-q4_k_m-bartowski.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td colspan="5"><b>Qwen3-4B Runner ToolUse</b></td></tr>
-<tr><td><a href="#qwen3-4b-runner-tooluse-merged-q8_0"><code>merged-Q8_0.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td></td><td nowrap>✅ 1.22.0<br>2026-11-26</td></tr>
+<tr><td><a href="#qwen3-4b-runner-tooluse-merged-q8_0"><code>merged-Q8_0.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen3-4b-runner-tooluse-merged-q8_0.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td><a href="#qwen3-4b-runner-tooluse-lora"><code>Qwen3-4B-ToolUse-LoRA.gguf</code></a></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.25.0<br>2026-12-12</td></tr>
 <tr><td colspan="5"><b>Qwen3-Coder-30B-A3B keep-120</b></td></tr>
 <tr><td><a href="#qwen3-coder-30b-a3b-instruct-keep120-q4_k_m"><code>Qwen3-Coder-30B-A3B-Instruct-keep120-Q4_K_M.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td></tr>
@@ -2641,7 +2641,7 @@ Below the float32 fidelity bar in both Metal scoring modes and the batched CPU c
 <a id="qwen3-4b-runner-tooluse-merged-q8_0"></a>
 ##### `merged-Q8_0.gguf`
 
-Qwen3-4B with the tool-use LoRA merged and written at Q8_0, text path: a qwen3 client loop passes on CUDA; it is an adaptation demonstration, not a general improvement over Qwen3-4B.
+The Qwen3-4B tool-use adapter merged into its Q4_K_M base and saved as Q8_0 missed both float32 fidelity thresholds on Metal. The tool-use client loop passed on CUDA.
 
 - **File:** `merged-Q8_0.gguf` (sha256 `b9d21e525d91b20a1fc3437cf34c7ecfa03afda722d960b95bcfd113f2b7ea02`, 4,280,405,440 bytes, from [Joakimpalm-Zen/Qwen3-4B-Runner-ToolUse-Q4_K_M](https://huggingface.co/Joakimpalm-Zen/Qwen3-4B-Runner-ToolUse-Q4_K_M) in `merged/` at revision `5902b309ee51`).
 - **Upstream checkpoint:** Qwen/Qwen3-4B.
@@ -2649,16 +2649,17 @@ Qwen3-4B with the tool-use LoRA merged and written at Q8_0, text path: a qwen3 c
 - **Licence:** `apache-2.0`, as the Qwen/Qwen3-4B model card states it.
 - **Published, with a limit:** Policy decision 2026-10-27: Tier 1 follows pull; 639 downloads in 30 days, under the 1,000 bar.
 - **Features claimed:** text. A feature not listed is not claimed.
-- **Numerical anchor (a publisher float32 comparison exists):** Family: Qwen3-4B bf16 against Qwen's float32 reference, 100% margin-qualified top-1 (1.5.0 golden pass; its served row is Qwen3-4B Q4_K_M, not this file).
+- **Numerical anchor (a publisher float32 comparison exists):** Metal missed the fidelity bar against the reconstructed adapted parent (mean KLD at most 0.05 and margin-qualified top-1 at least 97%) with single-row and batched scoring. The reference used Qwen/Qwen3-4B at 1cfa9a720891 (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, float32 on CPU, `scripts/gold-logits.py`, top 20, 2,000 positions from 8 at stride 2 on gold-corpus-2k). For this reconstructed reference, the published rank-8 adapter was applied to the unquantized Qwen parent in float32. Each of the 252 attention and MLP projections adds 2 × B(A(x)) before the next operation. Runner reproduced the published Q8_0 merge byte for byte from the Q4_K_M base and this adapter. To isolate the merge step, the Q8_0 file was compared with the same base serving the adapter on Metal. Over 4,095 predictions, single-row and batched scoring matched 4,042 and 4,049 top tokens respectively. All other picks were within 0.5 nats of the live adapter’s best token. Mean top-20 KLD was 0.001094 and 0.001086 respectively (scripts/kld-compare-raw.py). Against the reconstructed parent, single-row scoring gave mean KLD 0.050511, 1,789/2,000 matching top tokens and 1,474/1,522 matches with a reference margin above 0.5 nats. Batched scoring gave mean KLD 0.050491, 1,788/2,000 matching top tokens and 1,473/1,522 matches with a reference margin above 0.5 nats. On the 29 held-out prompts from the tool-use training record at 199ae554eef5 (data/eval.jsonl, raw completions at temperature 0, up to 64 tokens, no tools executed), the extracted JSON matched the expected calls for 29/29 Metal and 29/29 CPU replies. Scoring the entire text as JSON gave 0/29 and 0/29 respectively. The two backends returned identical bytes on 29/29. Replies hit the token limit in 29/29 Metal and 29/29 CPU cases. The merged and live-adapter Metal replies matched byte for byte on all 29 prompts. Batched CPU gave mean KLD 0.050521 and 1,474/1,522 high-margin matches. Batched Metal with dense prefill GEMM disabled (`RUNNER_METAL_MM=0`) gave mean KLD 0.050516 and 1,474/1,522 high-margin matches.
 - **Context tested:** not recorded.
-- **Still missing:** Pinned output.
-- **Evidence:** [docs/golden-pass-2026-10-22.md](golden-pass-2026-10-22.md), [docs/adaptation-engine.md](adaptation-engine.md).
+- **Known limitations:** The Q8_0 merge includes quantization of the original Q4_K_M base. The fidelity comparison uses an unquantized parent with the adapter applied. The held-out check scores the extracted call even if generation continues. Metal ran all 36 blocks. The mean absolute logit difference from CPU was 2.16e-05 of the mean logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 5.09e-06). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 142/143 positions exactly and 143/143 within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 253 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.
+- **Still missing:** nothing the audit named
+- **Evidence:** [docs/golden-pass-2026-10-22.md](golden-pass-2026-10-22.md), [docs/adaptation-engine.md](adaptation-engine.md), [docs/compat-reports/metal-training/qwen3-4b-runner-tooluse-merged-q8_0/gold-metal.json](compat-reports/metal-training/qwen3-4b-runner-tooluse-merged-q8_0/gold-metal.json), [docs/compat-reports/metal-training/qwen3-4b-runner-tooluse-merged-q8_0/gold-controls.json](compat-reports/metal-training/qwen3-4b-runner-tooluse-merged-q8_0/gold-controls.json).
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.22.0 on 2026-11-26.
 - **CPU:** ✅ v1.22.0 2026-11-26 on windows-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `aa1a1647a3e4b534`, [pin](../tests/compatibility/tier-smoke/qwen3-4b-runner-tooluse-merged-q8_0.windows-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.22.0 2026-11-26 on windows-x86_64-cuda at commit `a616bb8ecbea`, output sha256 `aa1a1647a3e4b534`, [pin](../tests/compatibility/tier-smoke/qwen3-4b-runner-tooluse-merged-q8_0.windows-x86_64-cuda.cuda.txt)
-- **Metal:** ☐ not run
-- **LoRA training:** supported (runner 1.22.0, 2026-11-26).
-- **LoRA adapter serving:** supported (runner 1.22.0, 2026-11-26).
+- **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `f98d9d7ff8b1`, output sha256 `aa1a1647a3e4b534`, [pin](../tests/compatibility/tier-smoke/qwen3-4b-runner-tooluse-merged-q8_0.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-20).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-20).
 
 <a id="qwen3-4b-runner-tooluse-lora"></a>
 ##### `Qwen3-4B-ToolUse-LoRA.gguf`

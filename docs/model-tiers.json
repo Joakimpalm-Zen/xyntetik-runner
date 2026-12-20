@@ -3075,7 +3075,7 @@
       "model": "Qwen3-4B Runner ToolUse",
       "family": "Qwen3",
       "tier": "tier2",
-      "claim": "Qwen3-4B with the tool-use LoRA merged and written at Q8_0, text path: a qwen3 client loop passes on CUDA; it is an adaptation demonstration, not a general improvement over Qwen3-4B.",
+      "claim": "The Qwen3-4B tool-use adapter merged into its Q4_K_M base and saved as Q8_0 missed both float32 fidelity thresholds on Metal. The tool-use client loop passed on CUDA.",
       "architecture": "qwen3",
       "upstream": {
         "checkpoint": "Qwen/Qwen3-4B",
@@ -3102,14 +3102,16 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "Family: Qwen3-4B bf16 against Qwen's float32 reference, 100% margin-qualified top-1 (1.5.0 golden pass; its served row is Qwen3-4B Q4_K_M, not this file).",
+        "anchor": "Metal missed the fidelity bar against the reconstructed adapted parent (mean KLD at most 0.05 and margin-qualified top-1 at least 97%) with single-row and batched scoring. The reference used Qwen/Qwen3-4B at 1cfa9a720891 (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, float32 on CPU, `scripts/gold-logits.py`, top 20, 2,000 positions from 8 at stride 2 on gold-corpus-2k). For this reconstructed reference, the published rank-8 adapter was applied to the unquantized Qwen parent in float32. Each of the 252 attention and MLP projections adds 2 × B(A(x)) before the next operation. Runner reproduced the published Q8_0 merge byte for byte from the Q4_K_M base and this adapter. To isolate the merge step, the Q8_0 file was compared with the same base serving the adapter on Metal. Over 4,095 predictions, single-row and batched scoring matched 4,042 and 4,049 top tokens respectively. All other picks were within 0.5 nats of the live adapter’s best token. Mean top-20 KLD was 0.001094 and 0.001086 respectively (scripts/kld-compare-raw.py). Against the reconstructed parent, single-row scoring gave mean KLD 0.050511, 1,789/2,000 matching top tokens and 1,474/1,522 matches with a reference margin above 0.5 nats. Batched scoring gave mean KLD 0.050491, 1,788/2,000 matching top tokens and 1,473/1,522 matches with a reference margin above 0.5 nats. On the 29 held-out prompts from the tool-use training record at 199ae554eef5 (data/eval.jsonl, raw completions at temperature 0, up to 64 tokens, no tools executed), the extracted JSON matched the expected calls for 29/29 Metal and 29/29 CPU replies. Scoring the entire text as JSON gave 0/29 and 0/29 respectively. The two backends returned identical bytes on 29/29. Replies hit the token limit in 29/29 Metal and 29/29 CPU cases. The merged and live-adapter Metal replies matched byte for byte on all 29 prompts. Batched CPU gave mean KLD 0.050521 and 1,474/1,522 high-margin matches. Batched Metal with dense prefill GEMM disabled (`RUNNER_METAL_MM=0`) gave mean KLD 0.050516 and 1,474/1,522 high-margin matches.",
         "context": null,
-        "limitations": null,
+        "limitations": "The Q8_0 merge includes quantization of the original Q4_K_M base. The fidelity comparison uses an unquantized parent with the adapter applied. The held-out check scores the extracted call even if generation continues. Metal ran all 36 blocks. The mean absolute logit difference from CPU was 2.16e-05 of the mean logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 5.09e-06). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 142/143 positions exactly and 143/143 within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 253 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "docs/golden-pass-2026-10-22.md",
-          "docs/adaptation-engine.md"
+          "docs/adaptation-engine.md",
+          "docs/compat-reports/metal-training/qwen3-4b-runner-tooluse-merged-q8_0/gold-metal.json",
+          "docs/compat-reports/metal-training/qwen3-4b-runner-tooluse-merged-q8_0/gold-controls.json"
         ],
-        "missing": "Pinned output."
+        "missing": null
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -3166,7 +3168,35 @@
             "dirty": false
           }
         },
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-20",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "f98d9d7ff8b1fef1343fce3f8e9a6c7b33d22e57",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "aa1a1647a3e4b5344f357f9fe3ab9ebe12647e7861a5c1153c5fb36aaa56f3af",
+          "ran": "runner -m merged-Q8_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen3-4b-runner-tooluse-merged-q8_0.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "ce0236edaf9ec9a927f04c8e98aa293d838b44b83311ce176711160adccc70f2",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "f98d9d7ff8b1fef1343fce3f8e9a6c7b33d22e57",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "lora": {
         "training": {
@@ -3177,8 +3207,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.22.0",
-        "date": "2026-11-26"
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
       },
       "transitions": [
         {
@@ -3194,7 +3224,12 @@
           "last_validated_release": "1.5.1"
         }
       ],
-      "published_exception": "Policy decision 2026-10-27: Tier 1 follows pull; 639 downloads in 30 days, under the 1,000 bar."
+      "published_exception": "Policy decision 2026-10-27: Tier 1 follows pull; 639 downloads in 30 days, under the 1,000 bar.",
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-20",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "qwen3-4b-runner-tooluse-lora",
