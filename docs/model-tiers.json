@@ -13102,12 +13102,13 @@
           "adapters"
         ],
         "fp32_reference": "measured",
-        "anchor": "Publisher's reference: allenai/OLMo-2-0425-1B-Instruct at 48d788eca847d4d7548f375ad03d3c9312f6139e, float32 checkpoint loaded in float32 (no tensors cast), transformers-main 046bdb8 (5.24.0.dev0), torch 2.14.0+cpu, CPU with 16 threads. Runner f3ff8e84 CPU, default f16 KV: mean KL 1.0642e-04 [6.1904e-05, 1.5615e-04], plain top-1 100%, margin-qualified 100%. Second read: llama.cpp 56eea9e4 on this exact Instruct F16 file, mean KL 1.1261e-04 [6.6509e-05, 1.6433e-04], plain top-1 100%, margin-qualified 100%. Both read 2000 gold-corpus-2k positions at stride 2, context 4096. The 95% intervals overlap, satisfying the predeclared bar. The llama.cpp read matches 2000/2000 positions by token id, with 10 spelling mismatches and no dropped mass. OLMo 2 Instruct template conformance: 16/16 cases in text and tokens (R4.50.10). Record: docs/compat-reports/olmo2-admission-2026-11-24/README.md#olmo-2-instruct.",
+        "anchor": "Against Olmo2ForCausalLM in float32 on CPU (Transformers 046bdb8c, sdpa attention, `scripts/gold-logits.py`, top 20 on 2,000 positions at stride 2), Metal single-row scoring gave mean KLD 8.2321e-05 and 2,000/2,000 matching top tokens. Metal batched scoring gave mean KLD 0.00012169 and 2,000/2,000 matching top tokens. Both routes matched all 1,351 where the reference margin exceeded 0.5 nats. Both passed the original 95% bootstrap interval check. Publisher's reference: allenai/OLMo-2-0425-1B-Instruct at 48d788eca847d4d7548f375ad03d3c9312f6139e, float32 checkpoint loaded in float32 (no tensors cast), transformers-main 046bdb8 (5.24.0.dev0), torch 2.14.0+cpu, CPU with 16 threads. Runner f3ff8e84 CPU, default f16 KV: mean KL 1.0642e-04 [6.1904e-05, 1.5615e-04], plain top-1 100%, margin-qualified 100%. Second read: llama.cpp 56eea9e4 on this exact Instruct F16 file, mean KL 1.1261e-04 [6.6509e-05, 1.6433e-04], plain top-1 100%, margin-qualified 100%. Both read 2000 gold-corpus-2k positions at stride 2, context 4096. The 95% intervals overlap, satisfying the predeclared bar. The llama.cpp read matches 2000/2000 positions by token id, with 10 spelling mismatches and no dropped mass. OLMo 2 Instruct template conformance: 16/16 cases in text and tokens (R4.50.10). Record: docs/compat-reports/olmo2-admission-2026-11-24/README.md#olmo-2-instruct.",
         "context": 4096,
-        "limitations": "LoRA training runs on the CPU only; --train-gpu is refused because the gradient gate needs f32 KV rows, which the GPU trainer does not keep. Compact KV CPU/Metal identity is gated below batch 8 and in decode; at wider direct-model batches fp4 KV can amplify different product sums across backends. This is not a task-quality claim. OLMo 3 refuses a non-default YaRN attn_factor and either model refuses experts. Its native template offers no OpenAI tool protocol; those requests are refused by name.",
+        "limitations": "LoRA training on Metal uses the CPU for attention. CUDA training remains unavailable. Compact KV CPU/Metal identity is gated below batch 8 and in decode; at wider direct-model batches fp4 KV can amplify different product sums across backends. This is not a task-quality claim. OLMo 3 refuses a non-default YaRN attn_factor and either model refuses experts. Its native template offers no OpenAI tool protocol; those requests are refused by name. Metal ran all 16 blocks. Mean absolute logit error was 2.2e-05 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 1.26e-06). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 143/143 positions exactly and 143/143 within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`, f32 KV rows) used Metal for all 113 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "docs/compat-reports/1.21.0-2026-11-25-linux-x86_64-olmo2.json",
-          "docs/compat-reports/olmo2-admission-2026-11-24/README.md"
+          "docs/compat-reports/olmo2-admission-2026-11-24/README.md",
+          "docs/compat-reports/olmo2-admission-2026-11-24/reference-records/olmo2-1b-instruct/gold-metal.json"
         ],
         "missing": "Task quality and live modern tool use are not claimed."
       },
@@ -13164,27 +13165,31 @@
         },
         "metal": {
           "kind": "gate",
-          "runner_version": "1.22.0",
-          "date": "2026-11-26",
+          "runner_version": "1.26.0",
+          "date": "2026-12-20",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
+          "commit": "e7fa2a3327f3ff2a3412e38c98badab82dfc7a0a",
           "caps": {
-            "version": "1.22.0",
+            "version": "1.26.0",
             "os": "macos",
             "arch": "arm64",
-            "cpu_cores": 8,
-            "gpu_backend": "metal",
-            "gpu_name": "Apple M1"
+            "gpu_backend": "metal"
           },
           "output_sha256": "5ede65273868fbf74071f9b8becf9af6c68c5bc4f08234db125fb8d7e820ae96",
           "ran": "runner -m OLMo-2-0425-1B-Instruct-F16.gguf --serve -c 4096 -b 64; POST /v1/chat/completions temperature=0 max_tokens=600 stream=false",
           "evidence": "tests/compatibility/tier-smoke/olmo-2-0425-1b-instruct-f16.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "fa9181654d43ef0ee2123ae0e782f7220eb302769a5e6773877964eb5de98cef",
-            "compiler": "Apple LLVM 21.0.0 (clang-2100.1.1.101)",
-            "commit": "a616bb8ecbea049491d4b2e48dc73912dd8c0ed6",
-            "dirty": false
+            "binary_sha256": "bca7a0519163eb1481fdc9755829eeb664f2a7d17059061a08c0fc2f4463947e",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "e7fa2a3327f3ff2a3412e38c98badab82dfc7a0a",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
           }
         }
       },
@@ -13197,8 +13202,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.22.0",
-        "date": "2026-11-26"
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
       },
       "measurements": [
         "**CPU attempt (macos-arm64-metal, 2026-11-25):** the unchanged 1,800-second request timed out under paging after 324 generated tokens at 0.2 tok/s and 50,540,623 page-ins. The loader reported 3.0 GB of weights against 1.5 GB available RAM. No CPU pin, comparison or cell was produced; the Metal result is not inherited.",
@@ -13217,6 +13222,11 @@
       "smoke": {
         "device_class": "linux-x86_64-cuda",
         "backend": "cpu"
+      },
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-20",
+        "runner_version": "1.26.0"
       }
     },
     {
