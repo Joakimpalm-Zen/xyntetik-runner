@@ -272,3 +272,31 @@ def test_olmo2_keeps_f32_kv_rows_on_both_training_paths(runner_bin, tmp_path):
     assert report["tensors_on_device"] > 0 and report["tensors_on_cpu"] == 0
     assert report["loss_metal"] == report["loss_cpu"]
     assert report["adapter_sha256"] == report["cpu_adapter_sha256"]
+
+
+def test_lora_companion_requires_its_published_bytes(tmp_path):
+    wrong = tmp_path / "fake.gguf"
+    wrong.write_bytes(b"wrong adapter")
+    p = subprocess.run([sys.executable, SCRIPT, "--row", "qwen3-4b-runner-tooluse-lora",
+                        "--model", tmp_path / "absent.gguf", "--initial-adapter", wrong], capture_output=True)
+    assert p.returncode and b"adapter sha256 differs" in p.stderr and not p.stdout
+
+
+def test_continues_the_supplied_adapter_on_cpu_and_metal(runner_bin, tmp_path):
+    caps = json.loads(subprocess.check_output([runner_bin, "--info", "caps"]))
+    if (caps.get("gpu") or {}).get("backend") != "metal":
+        pytest.skip("the Metal training smoke needs an Apple GPU")
+    model = tmp_path / "base.gguf"
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", model], check=True)
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-lora.py", model, tmp_path / "initial"], check=True)
+    adapter = tmp_path / "initial.full.gguf"
+    initial = hashlib.sha256(adapter.read_bytes()).hexdigest()
+    report = json.loads(subprocess.check_output([sys.executable, SCRIPT, "--model", model, "--runner", runner_bin,
+                                                "--initial-adapter", adapter], cwd=tmp_path, timeout=180))
+    assert hashlib.sha256(adapter.read_bytes()).hexdigest() == initial == report["initial_adapter_sha256"]
+    assert report["initial_rank"] == 2
+    assert report["initial_adapter_effect"] > 0 and report["update_effect"] > 0
+    assert report["loss_cpu"] == report["loss_metal"]
+    assert report["adapter_sha256"] == report["cpu_adapter_sha256"] != initial
+    assert report["adapter_backend"] == report["device"] == "metal"
+    assert not list(tmp_path.glob("*.train.json"))

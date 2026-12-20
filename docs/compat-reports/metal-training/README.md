@@ -1,10 +1,11 @@
 # Repeating a Metal check
 
-Each report in this directory covers one GGUF or one ordered set of
-GGUF parts. The [support table](../../model-support.md#overview) links
+Each report covers a base model and, when specified, an initial LoRA
+adapter. The base can span multiple GGUF parts. The [support table](../../model-support.md#overview) links
 the chat and training results separately. The chat test compares one
-greedy answer to a saved answer. The training test compares four rank-8
-LoRA updates on the same weights and data, then reloads the adapters.
+greedy answer to a saved answer. The training test compares four LoRA
+updates on the same weights and data, then reloads the adapters. It uses
+the supplied adapter’s rank when continuing training and rank 8 otherwise.
 Neither check measures task quality. See the file's numerical anchor in
 the support table for comparisons with publisher checkpoints and other
 engines.
@@ -87,6 +88,23 @@ expanded attention cache. Plain inference uses a different layout.
 - For a row that refuses LoRA training, replace `--corpus-tokens` with
   `--expect-refusal`. The two requests must report the reason from
   `--info adapter` and leave both output directories empty.
+
+## Continue a published LoRA adapter
+
+Use the companion’s row ID with the base named in its support entry.
+Set `base` and `adapter` to the paths of those two files.
+
+```sh
+python3 scripts/metal-train-smoke.py --row qwen3-4b-runner-tooluse-lora \
+    --model "$base" --initial-adapter "$adapter" --corpus-tokens
+```
+
+The verifier checks both file hashes against the roster. CPU and Metal
+start from the same adapter with fresh optimizers. The report records
+the base under `model_sha256` and the input under `initial_adapter_sha256`.
+The verifier checks each training receipt against that input. It measures
+the input adapter’s effect relative to zero scale, then checks that each
+trained adapter changes the input adapter’s scores on Metal.
 
 ## Compare scoring routes
 

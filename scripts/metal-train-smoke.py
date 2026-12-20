@@ -4,8 +4,10 @@
   python3 scripts/metal-train-smoke.py --model FILE --row ROW_ID
 
 For a base GGUF, name the first part of a split set. Every part is checked.
-Omit --row on generated fixtures. With
---expect-refusal, check both requests against the advertised reason.
+For a LoRA companion, give its row ID, its base as --model and the published
+adapter as --initial-adapter. Each arm starts from that adapter with a fresh
+optimizer. Omit --row on generated fixtures. With --expect-refusal, check
+both requests against the advertised reason.
 For NemoChonk each reload requests all routed experts on the device.
 A training report names which products ran on device and where the adapter served.
 A pass with mixed placement means that both directions used Metal at every
@@ -50,10 +52,12 @@ def run(cmd, profile=False):
     return p.stdout, err
 
 
-def train(runner, model, base_sha, data, arm, *, kv_f32=False):
+def train(runner, model, base_sha, data, arm, *, initial, rank, kv_f32=False):
     adapter = data.parent / (arm + ".gguf")
     args = [runner, "train", data, "-m", model, "--steps", "4", "--ctx", "16",
-            "--lora-rank", "8", "-s", "19", "--out", adapter]
+            "--lora-rank", str(rank), "-s", "19", "--out", adapter]
+    if initial:
+        args.extend(["--lora", initial])
     if kv_f32:
         args.append("--train-kv-f32")
     if arm == "metal":
@@ -65,7 +69,7 @@ def train(runner, model, base_sha, data, arm, *, kv_f32=False):
     rec = json.loads(Path(str(adapter) + ".train.json").read_bytes())
     require(rec["base"]["sha256"] == base_sha and rec["data"]["sha256"] == sha256_file(data)
             and rec["adapter"]["sha256"] == sha256_file(adapter), f"{arm}: digest mismatch")
-    require(rec["steps"] == 4 and rec["lora_rank"] == 8 and rec["seed"] == 19,
+    require(rec["steps"] == 4 and rec["lora_rank"] == rank and rec["seed"] == 19,
             f"{arm}: training recipe changed")
     if arm == "cpu":
         require(not rec.get("products", {}).get("tensors_on_device") and not COUNTS.search(err),
@@ -186,8 +190,15 @@ def verify(args, base_sha, tmp, architecture):
     ids.write_text(json.dumps(tokens), encoding="utf-8")
     runner, model = args.runner, args.model
     kv_f32 = architecture == "olmo2"
-    cpu, ca, cr, _ = train(runner, model, base_sha, data, "cpu", kv_f32=kv_f32)
-    metal, ma, mr, counts = train(runner, model, base_sha, data, "metal", kv_f32=kv_f32)
+    initial, rank = args.initial_adapter, 8
+    if initial:
+        with initial.open("rb") as f:
+            _, tensors, _ = read_header_typed(f)
+        ranks = {dims[1] for name, dims, *_ in tensors if name.endswith(".weight.lora_a") and len(dims) == 2}
+        require(len(ranks) == 1 and min(ranks) > 0, "expected a single positive adapter rank")
+        rank = ranks.pop()
+    cpu, ca, cr, _ = train(runner, model, base_sha, data, "cpu", initial=initial, rank=rank, kv_f32=kv_f32)
+    metal, ma, mr, counts = train(runner, model, base_sha, data, "metal", initial=initial, rank=rank, kv_f32=kv_f32)
     require(mr["determinism"] == "gpu-within-tolerance", "unexpected replay class")
     prod = mr.get("products", {})
     require(prod.get("device") == "metal" and prod["tensors_on_device"] > 0
@@ -256,6 +267,17 @@ def verify(args, base_sha, tmp, architecture):
     bb, base, _ = score(runner, model, ids, tokens, ma, zero=True, **reload_options)
     require(mb == cb == bb and gap(c, base) > 0 and gap(m, base) > 0,
             "adapter reload changed backend or had no effect")
+    if initial:
+        digest = args.initial_sha
+        require(sha256_file(initial) == digest and all(
+            rec.get("from_adapter", {}).get("sha256") == digest and rec["adapter"]["sha256"] != digest
+            for rec in (cr, mr)), "training did not continue the supplied adapter")
+        ib, before, _ = score(runner, model, ids, tokens, initial, **reload_options)
+        effect = gap(before, base)
+        update = min(gap(before, c), gap(before, m))
+        require(ib == mb == "metal" and effect > 0 and update > 0, "missing initial adapter or training effect")
+        details.update(initial_adapter_sha256=digest, initial_rank=rank, initial_adapter_effect=effect,
+                       update_effect=update)
     delta = max(abs(a - b) / max(abs(a), 1e-6) for a, b in zip(cpu, metal))
     return dict(row=args.row, token_ids=tokens, status="pass" if delta <= 1e-4 else "mismatch",
                 runner=mr["runner"], build=mr["build"], model_sha256=base_sha,
@@ -330,6 +352,7 @@ def model_digests(model, row):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--initial-adapter", type=Path, help="continue this LoRA adapter on both backends")
     parser.add_argument("--row", help="check the file against docs/model-tiers.json")
     parser.add_argument("--runner", type=Path, default=ROOT / ("runner.exe" if os.name == "nt" else "runner"))
     parser.add_argument("--reload-gpu-layers", type=int, metavar="N",
@@ -345,9 +368,17 @@ def main():
                 "--reload-gpu-layers requires a positive count and a training run")
     args.runner = args.runner.resolve()
     row = None
+    if args.initial_adapter:
+        require(not args.expect_refusal, "an initial adapter requires a training run")
+        args.initial_sha = sha256_file(args.initial_adapter)
     if args.row:
         rows = json.loads((ROOT / "docs/model-tiers.json").read_bytes())["rows"]
         row = next((r for r in rows if r["id"] == args.row), None)
+        if args.initial_adapter:
+            target = (row or {}).get("runs_with") or {}
+            require(target.get("as") == "lora" and len(row["files"]) == 1, "expected a LoRA companion row")
+            require(args.initial_sha == row["files"][0]["sha256"], "adapter sha256 differs from the roster")
+            row = next((r for r in rows if r["id"] == target["row"]), None)
         require(row and not row.get("runs_with") and row.get("files"),
                 "expected one standalone base model row")
     digests, architecture = model_digests(args.model, row)

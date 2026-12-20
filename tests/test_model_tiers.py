@@ -285,9 +285,21 @@ def test_metal_training_links_have_the_evidence_they_claim():
     for name, row in linked.items():
         cell = row["metal_training"]
         report = json.loads((reports / (name + ".json")).read_bytes())
-        assert report["row"] == name and report["model_sha256"] == row["files"][0]["sha256"]
-        if len(row["files"]) > 1:
-            assert report["part_sha256"] == [f["sha256"] for f in row["files"]]
+        assert report["row"] == name
+        base = row
+        if row.get("runs_with"):
+            assert row["runs_with"]["as"] == "lora"
+            base = linked[row["runs_with"]["row"]]
+            assert report["initial_adapter_sha256"] == row["files"][0]["sha256"]
+            assert report["adapter_sha256"] != report["initial_adapter_sha256"] != report["cpu_adapter_sha256"]
+            assert report["initial_rank"] > 0 and report["adapter_backend"] == "metal"
+            for key in ("initial_adapter_effect", "update_effect"):
+                assert 0 < report[key] < float("inf")
+        else:
+            assert "initial_adapter_sha256" not in report
+        assert report["model_sha256"] == base["files"][0]["sha256"]
+        if len(base["files"]) > 1:
+            assert report["part_sha256"] == [f["sha256"] for f in base["files"]]
         assert report["runner"] == cell["runner_version"] and report["date"] == cell["date"]
         if cell["status"] == "refused":
             assert report["status"] == "refused" and report["reason"]
