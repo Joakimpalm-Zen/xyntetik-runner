@@ -177,7 +177,7 @@
       "model": "Qwen3.8-27B",
       "family": "Qwen3.8",
       "tier": "tier2",
-      "claim": "Unsloth's dynamic Q4_K_M of Qwen3.8-27B, text path: it passes the quant bar against the Q8_0 sibling; the qwen35 CUDA path was measured on other quantizations of the same model.",
+      "claim": "Unsloth’s dynamic Q4_K_M of Qwen3.8-27B passed the earlier text comparison against the Q8_0 sibling. Both CPU and Metal missed the direct publisher fidelity target on the longer sample. CUDA measurements on this architecture used other quantizations.",
       "architecture": "qwen35",
       "upstream": {
         "checkpoint": "Qwen/Qwen3.8-27B",
@@ -203,14 +203,17 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "Family: Qwen3.5-0.8B bf16 against Qwen's float32 reference, 100% margin-qualified top-1 (1.5.0 golden pass). This file: UD-Q4_K_M vs Q8_0 bar PASS (100 positions, mean KLD 0.0016, top-1 100%); tokenizer 0/721, template 21/21.",
+        "anchor": "On gold-corpus-2k, single-row Metal, batched Metal, batched CPU and batched Metal without prefill GEMMs all missed the publisher fidelity targets. Against Qwen/Qwen3.8-27B@1d4bf0f2 in float32 on CPU (300 samples from position 8 at stride 15, top 20 by token ID), mean KLDs were 0.20586, 0.20492, 0.20602 and 0.20606 respectively. Each run matched 272/300 predictions and 224/234 with a reference margin above 0.5 nats. All four missed the same ten high-margin positions. Positions 2,243, 3,068 and 4,298 account for 50.3% of the single-row KLD total. On the same file and token IDs, CPU llama.cpp b344b48 (256-token batches) matched single-row Metal on 279/300 top predictions, 285/300 within 0.5 nats on both sides. Of the three largest outliers, the two engines agreed only at 3,068. Family: Qwen3.5-0.8B bf16 against Qwen's float32 reference, 100% margin-qualified top-1 (1.5.0 golden pass). This file: UD-Q4_K_M vs Q8_0 bar PASS (100 positions, mean KLD 0.0016, top-1 100%); tokenizer 0/721, template 21/21.",
         "context": null,
-        "limitations": null,
+        "limitations": "The Metal tool-protocol check used the served preset and a 400-token limit. Cases A, B and C passed in buffered and streaming modes. With the embedded head enabled, Metal accepted 19 of 26 proposals at draft width 2. A 32-token greedy run produced identical output on CPU and Metal, including after an injected draft failure. A two-layer offload request kept the head on CPU. Metal ran all 64 blocks. Mean absolute logit error was 8.84e-06 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 9.84e-07). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 138/143 positions exactly and 143/143 within 0.5 nats on both sides. Over 4,509 predictions on the same corpus, single-row Metal, batched Metal and batched Metal without prefill GEMMs agreed with batched CPU on 4,508, 4,503 and 4,508 top tokens respectively. Only position 507 exceeded the 0.5-nat disagreement margin. Batched Metal picked `0` at both batch sizes 16 and 64, moving the target log probability by 10.2 nats relative to batched CPU. CPU, single-row Metal and `RUNNER_METAL_MM=0` picked `core`. A separate publisher check at positions 496–527 and CPU llama.cpp both picked `8` there (publisher margin 0.469 nats). Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 497 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "docs/granite-42-qwen38-cert-2026-09-06.md",
-          "docs/golden-pass-2026-10-22.md"
+          "docs/golden-pass-2026-10-22.md",
+          "docs/compat-reports/metal-training/qwen3.8-27b-ud-q4_k_m/gold-metal.json",
+          "docs/compat-reports/metal-training/qwen3.8-27b-ud-q4_k_m/gold-controls.json",
+          "docs/compat-reports/metal-training/qwen3.8-27b-ud-q4_k_m/gold-position-507.json"
         ],
-        "missing": "A CPU row on the file; pinned greedy output."
+        "missing": "A CPU row on the file."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -238,9 +241,33 @@
           "evidence": "tests/compatibility/tier-smoke/qwen3.8-27b-ud-q4_k_m.linux-x86_64-cuda.cuda.txt"
         },
         "metal": {
-          "kind": "limit",
-          "reason": "Dense qwen35 runs on Metal (R4.10; gated on toy fixtures and Qwen3.5-0.8B), but this file has no Metal row: it does not fit the 8 GB Metal test host's memory.",
-          "matrix": "MANUAL.md#support-matrix"
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-20",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "0b7f124e65ed43a8097510ebc1996e166c58e536",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "44ffbc5ccee57adc35621e0a060baa2e5db9ea32f88f426173d4d08bc7c5a14b",
+          "ran": "runner -m Qwen3.8-27B-UD-Q4_K_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen3.8-27b-ud-q4_k_m.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "bfec21bda7a9359ba61265f8927755662d3257e275ff8159f6b7597bd027433c",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "0b7f124e65ed43a8097510ebc1996e166c58e536",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
         }
       },
       "lora": {
@@ -252,8 +279,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.5.1",
-        "date": "2026-10-24"
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
       },
       "transitions": [
         {
@@ -268,7 +295,12 @@
           "reason": "Policy decision 2026-10-27: Tier 1 follows pull; this is its publisher's file and the repository's downloads are the publisher's. Maintained on report; its records stay as dated evidence.",
           "last_validated_release": "1.5.1"
         }
-      ]
+      ],
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-20",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "gemma-4-12b-it-qat-q4_0",

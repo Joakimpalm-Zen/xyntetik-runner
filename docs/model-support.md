@@ -708,14 +708,14 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Qwen3.8</b>, 2 models: CPU 🟨 1 of 6 · CUDA 🟨 4 of 6 · Metal 🟨 3 of 6 · Train 🟨 4 of 6</summary>
+<summary><b>Qwen3.8</b>, 2 models: CPU 🟨 1 of 6 · CUDA 🟨 4 of 6 · Metal 🟨 4 of 6 · Train 🟨 4 of 6</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
 <tr><td colspan="5"><b>Qwen3.8-27B</b></td></tr>
 <tr><td><a href="#qwen3.8-27b-gsq-rco-iq3_s-recovered"><code>Qwen3.8-27B-GSQ-RCO-IQ3_S-recovered.gguf</code></a></td><td></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen3.8-27b-gsq-rco-iq3_s-recovered.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td><a href="#qwen3.8-27b-mtp-q8_0"><code>Qwen3.8-27B-MTP-Q8_0.gguf</code></a></td><td></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap><a href="#qwen3.8-27b-gsq-rco-iq3_s-recovered">Trunk only</a><br>✅ 1.26.0<br>2026-12-20</td></tr>
-<tr><td><a href="#qwen3.8-27b-ud-q4_k_m"><code>Qwen3.8-27B-UD-Q4_K_M.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.5.1<br>2026-10-24</td></tr>
+<tr><td><a href="#qwen3.8-27b-ud-q4_k_m"><code>Qwen3.8-27B-UD-Q4_K_M.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen3.8-27b-ud-q4_k_m.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td colspan="5"><b>Qwen3.8-Flash-Next</b>, experimental</td></tr>
 <tr><td><a href="#qwen3.8-flash-next-gsq-rco-iq3_s"><code>Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf</code></a> (2 parts)</td><td></td><td></td><td></td><td></td></tr>
 <tr><td><a href="#qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head"><code>Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf</code></a> (4 parts)</td><td></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td>no: hyper-connections (qwen4exp)</td></tr>
@@ -2941,23 +2941,24 @@ The NextN/MTP predictor head for Qwen3.8-27B, loaded with --draft mtp:FILE besid
 <a id="qwen3.8-27b-ud-q4_k_m"></a>
 ##### `Qwen3.8-27B-UD-Q4_K_M.gguf`
 
-Unsloth's dynamic Q4_K_M of Qwen3.8-27B, text path: it passes the quant bar against the Q8_0 sibling; the qwen35 CUDA path was measured on other quantizations of the same model.
+Unsloth’s dynamic Q4_K_M of Qwen3.8-27B passed the earlier text comparison against the Q8_0 sibling. Both CPU and Metal missed the direct publisher fidelity target on the longer sample. CUDA measurements on this architecture used other quantizations.
 
 - **File:** `Qwen3.8-27B-UD-Q4_K_M.gguf` (sha256 `322e194ff79741c7baa497c240f677f54b201b0efab44ca8e50f122b39123482`, 16,464,440,224 bytes, from [unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) at revision `4ca720788d1e`).
 - **Upstream checkpoint:** Qwen/Qwen3.8-27B.
 - **Quantization:** UD-Q4_K_M (with 4 IQ3_S tensors).
 - **Licence:** `apache-2.0`, as the Qwen/Qwen3.8-27B model card states it.
 - **Features claimed:** text. A feature not listed is not claimed.
-- **Numerical anchor (a publisher float32 comparison exists):** Family: Qwen3.5-0.8B bf16 against Qwen's float32 reference, 100% margin-qualified top-1 (1.5.0 golden pass). This file: UD-Q4_K_M vs Q8_0 bar PASS (100 positions, mean KLD 0.0016, top-1 100%); tokenizer 0/721, template 21/21.
+- **Numerical anchor (a publisher float32 comparison exists):** On gold-corpus-2k, single-row Metal, batched Metal, batched CPU and batched Metal without prefill GEMMs all missed the publisher fidelity targets. Against Qwen/Qwen3.8-27B@1d4bf0f2 in float32 on CPU (300 samples from position 8 at stride 15, top 20 by token ID), mean KLDs were 0.20586, 0.20492, 0.20602 and 0.20606 respectively. Each run matched 272/300 predictions and 224/234 with a reference margin above 0.5 nats. All four missed the same ten high-margin positions. Positions 2,243, 3,068 and 4,298 account for 50.3% of the single-row KLD total. On the same file and token IDs, CPU llama.cpp b344b48 (256-token batches) matched single-row Metal on 279/300 top predictions, 285/300 within 0.5 nats on both sides. Of the three largest outliers, the two engines agreed only at 3,068. Family: Qwen3.5-0.8B bf16 against Qwen's float32 reference, 100% margin-qualified top-1 (1.5.0 golden pass). This file: UD-Q4_K_M vs Q8_0 bar PASS (100 positions, mean KLD 0.0016, top-1 100%); tokenizer 0/721, template 21/21.
 - **Context tested:** not recorded.
-- **Still missing:** A CPU row on the file; pinned greedy output.
-- **Evidence:** [docs/granite-42-qwen38-cert-2026-09-06.md](granite-42-qwen38-cert-2026-09-06.md), [docs/golden-pass-2026-10-22.md](golden-pass-2026-10-22.md).
+- **Known limitations:** The Metal tool-protocol check used the served preset and a 400-token limit. Cases A, B and C passed in buffered and streaming modes. With the embedded head enabled, Metal accepted 19 of 26 proposals at draft width 2. A 32-token greedy run produced identical output on CPU and Metal, including after an injected draft failure. A two-layer offload request kept the head on CPU. Metal ran all 64 blocks. Mean absolute logit error was 8.84e-06 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 9.84e-07). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 138/143 positions exactly and 143/143 within 0.5 nats on both sides. Over 4,509 predictions on the same corpus, single-row Metal, batched Metal and batched Metal without prefill GEMMs agreed with batched CPU on 4,508, 4,503 and 4,508 top tokens respectively. Only position 507 exceeded the 0.5-nat disagreement margin. Batched Metal picked `0` at both batch sizes 16 and 64, moving the target log probability by 10.2 nats relative to batched CPU. CPU, single-row Metal and `RUNNER_METAL_MM=0` picked `core`. A separate publisher check at positions 496–527 and CPU llama.cpp both picked `8` there (publisher margin 0.469 nats). Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 497 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.
+- **Still missing:** A CPU row on the file.
+- **Evidence:** [docs/granite-42-qwen38-cert-2026-09-06.md](granite-42-qwen38-cert-2026-09-06.md), [docs/golden-pass-2026-10-22.md](golden-pass-2026-10-22.md), [docs/compat-reports/metal-training/qwen3.8-27b-ud-q4_k_m/gold-metal.json](compat-reports/metal-training/qwen3.8-27b-ud-q4_k_m/gold-metal.json), [docs/compat-reports/metal-training/qwen3.8-27b-ud-q4_k_m/gold-controls.json](compat-reports/metal-training/qwen3.8-27b-ud-q4_k_m/gold-controls.json), [docs/compat-reports/metal-training/qwen3.8-27b-ud-q4_k_m/gold-position-507.json](compat-reports/metal-training/qwen3.8-27b-ud-q4_k_m/gold-position-507.json).
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.5.1 on 2026-10-24.
 - **CPU:** ☐ not run
 - **CUDA:** ✅ v1.5.1 2026-10-24 on linux-x86_64-cuda at commit `a3a741236eb0`, output sha256 `44ffbc5ccee57adc`, [pin](../tests/compatibility/tier-smoke/qwen3.8-27b-ud-q4_k_m.linux-x86_64-cuda.cuda.txt)
-- **Metal:** [n/a](../MANUAL.md#support-matrix): Dense qwen35 runs on Metal (R4.10; gated on toy fixtures and Qwen3.5-0.8B), but this file has no Metal row: it does not fit the 8 GB Metal test host's memory.
-- **LoRA training:** supported (runner 1.5.1, 2026-10-24).
-- **LoRA adapter serving:** supported (runner 1.5.1, 2026-10-24).
+- **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `0b7f124e65ed`, output sha256 `44ffbc5ccee57adc`, [pin](../tests/compatibility/tier-smoke/qwen3.8-27b-ud-q4_k_m.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-20).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-20).
 
 #### Experimental: Qwen3.8-Flash-Next
 
