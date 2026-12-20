@@ -142,15 +142,15 @@ def test_apertus_trains_and_gpt_oss_keeps_its_refusal(fx):
     assert info["training"]["reason"] == "FFN activation not in the backward (gpt-oss)"
 
 
-def test_layernorm_refuses_training_by_name(fx):
+def test_layernorm_trains(fx):
+    # stablelm's LayerNorm is in the backward (layernorm_bw; tests/test_stablelm.py and test-lora-grad hold it)
     exe, d = fx
     f = d / "stablelm.gguf"
-    subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", "--arch",
-                    "stablelm", str(f)], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-model.py", "--stablelm", str(f)], check=True,
+                   stdout=subprocess.DEVNULL)
     info = _info(exe, f)
     assert info["adapter_serving"]["supported"] is True
-    assert info["training"] == {"supported": False, "reason": "LayerNorm (stablelm)",
-                                "host": "cpu"}
+    assert info["training"] == {"supported": True, "reason": None, "host": "cpu"}
 
 
 def test_deltanet_adapter_capability_follows_metal_model_admission(fx):

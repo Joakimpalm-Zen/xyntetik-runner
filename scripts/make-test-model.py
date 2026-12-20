@@ -116,6 +116,7 @@ CTX_LEN = 256      # --ctx N: declared {arch}.context_length (default 256)
 HEAD_DIM = None    # --head-dim N: decouple head_dim from N_EMBD / N_HEAD
 OMIT_HEAD_KEYS = False  # --omit-head-keys: no attention.key_length / value_length / key_length_swa
 ROPE_DIM = None    # --rope-dim N: rotate only the first N dims of each head
+STABLELM = False   # --stablelm: StableLM 2's LayerNorm block (see the option)
 HEADS = None       # --heads Q:KV: query and KV head counts (with --head-dim)
 SAMPLING = None
 PRISM_HADAMARD = False
@@ -496,6 +497,15 @@ while i < len(args):
             HEADS = ()
         if len(HEADS) != 2 or HEADS[0] < 1 or HEADS[1] < 1 or HEADS[0] % HEADS[1]:
             sys.exit(f"make-test-model: --heads wants Q:KV with KV dividing Q, got {args[i]!r}")
+    elif a == "--stablelm":
+        # Stability AI StableLM 2 (stablelm) scaled down, shape-preserving: LayerNorm with a bias beside every norm
+        # weight (noisy weights, so the adjoint's w terms show), Q, K and V biases, MHA, NeoX rope over a quarter of
+        # each head, its own attention.layer_norm_epsilon key and the use_parallel_residual flag the published export
+        # declares (true, with both norms present), and an untied head
+        STABLELM = True
+        ARCH = "stablelm"
+        ROPE_DIM = 4
+        NOISY_NORMS = True
     elif a == "--rope-dim":
         # partial-dimension rope (Qwen3.5's full-attention layers rotate a
         # quarter of each head): rope.dimension_count below the head width
@@ -518,6 +528,8 @@ while i < len(args):
     i += 1
 
 N_EMBD, N_HEAD, N_KV, N_FF, N_LAYER = 64, 4, 2, 128, 2
+if STABLELM:
+    N_KV = N_HEAD
 # --arch deepseek2: multi-head latent attention (R4.4.5). Per head 8 nope + 8 rope
 # dims of Q and K (key_length 16) and 8 of V, one 16-wide latent and one 8-wide
 # rope key per token, every head its own KV (the legacy unsplit attn_kv_b), YaRN
@@ -809,7 +821,7 @@ for i in range(N_LAYER + MTP_LAYERS):
             (f"blk.{i}.post_norm.weight", [N_EMBD], ones(N_EMBD)),
         ]
 
-if MUSE or GRANITE or (SPARK and not SPARK_TIED) or K2H_GROUPS or PHI3_MINI:
+if STABLELM or MUSE or GRANITE or (SPARK and not SPARK_TIED) or K2H_GROUPS or PHI3_MINI:
     # muse: the real model's lm head is untied from the embeddings.
     # granite: the real models ARE tied, but a tied byte-vocab fixture locks
     # greedy argmax onto the input's last token (embedding self-similarity
@@ -1120,6 +1132,21 @@ if OMIT_HEAD_KEYS:
     def _key(kv): return kv[8:8 + struct.unpack("<Q", kv[:8])[0]].decode()
     _omit = (".attention.key_length", ".attention.value_length", ".attention.key_length_swa")
     meta_kvs = [kv for kv in meta_kvs if not _key(kv).endswith(_omit)]
+if STABLELM:
+    def _kname(kv): return kv[8:8 + struct.unpack("<Q", kv[:8])[0]].decode()
+    meta_kvs = [kv for kv in meta_kvs if not _kname(kv).endswith(".attention.layer_norm_rms_epsilon")]
+    meta_kvs += [kf(f"{ARCH}.attention.layer_norm_epsilon", 1e-5), kb(f"{ARCH}.use_parallel_residual", True)]
+    # each bias right after its weight, as the published file orders them (a layer's tensors together, the output
+    # norm's before the first layer: a partial device split needs that)
+    _sl = []
+    for _t in tensors:
+        _n, _d = _t[0], _t[1]
+        _sl.append(_t)
+        if _n.endswith(("attn_norm.weight", "ffn_norm.weight")) or _n == "output_norm.weight":
+            _sl.append((_n[:-len("weight")] + "bias", [_d[0]], tensor_data(_d[0], 0.5)))
+        elif _n.endswith(("attn_q.weight", "attn_k.weight", "attn_v.weight")):
+            _sl.append((_n[:-len("weight")] + "bias", [_d[1]], tensor_data(_d[1], 0.5)))
+    tensors = _sl
 meta = b"".join(meta_kvs)
 
 # ---------------------------------------------------------------- quantization

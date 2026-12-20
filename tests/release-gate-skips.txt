@@ -854,3 +854,12 @@ pytest | linux:cuda, win32:cuda | tests/test_spark2_5.py::test_train_gpu_trains_
 pytest | linux:cuda, win32:cuda | tests/test_spark2_5.py::test_train_gpu_trains_the_cpu_adapter_with_every_product_on_the_device[[]q8_0] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_spark2_5.py::test_the_trained_adapter_serves_on_metal | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_metal_train_smoke.py::test_continues_the_supplied_adapter_on_cpu_and_metal | the Metal training smoke needs an Apple GPU | platform: Metal training requires an Apple GPU
+pytest | linux:cuda, win32:cuda | tests/test_stablelm.py::test_metal_runs_every_layer_and_matches_the_cpu[[]f32] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_stablelm.py::test_metal_runs_every_layer_and_matches_the_cpu[[]q8_0] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_stablelm.py::test_both_prefill_routes[[]f32] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_stablelm.py::test_both_prefill_routes[[]q8_0] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_stablelm.py::test_an_adapter_serves_on_the_device | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_stablelm.py::test_train_gpu_trains_the_cpu_adapter[[]f32] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_stablelm.py::test_train_gpu_trains_the_cpu_adapter[[]q8_0] | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_stablelm.py::test_optional_post_norms_remain_rmsnorm | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_stablelm.py::test_full_head_width_and_checked_norm_upload | no Metal backend on this machine | platform: the case is the Metal backend's; this host runs CUDA

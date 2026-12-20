@@ -38,6 +38,43 @@ kernel void k_rmsnorm(device const float *x_all [[buffer(0)]],
     for (int i = tid; i < n; i += tpg) y[i] = x[i] * r * wg[i];
 }
 
+// stablelm's LayerNorm (model.c layernorm()): the mean, then the population variance about it, then
+// y = (x - mean) * r * w + b with r = 1/sqrt(var + eps). w and b share one buffer, [w | b] (n each), so every
+// call site of the RMSNorm encoder is the LayerNorm's unchanged. One threadgroup per column; each 256-slot tree as
+// k_rmsnorm's, the slots read by every thread before the next tree reuses them.
+static inline float ln_tree(threadgroup float *red, float s, uint tid, uint tpg) {
+    red[tid] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint off = tpg / 2; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float t = red[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return t;
+}
+static inline void ln_row(device const float *x, device float *y, device const float *wb, int n, float eps,
+                          threadgroup float *red, uint tid, uint tpg) {
+    float s = 0;
+    for (int i = tid; i < n; i += tpg) s += x[i];
+    const float mean = ln_tree(red, s, tid, tpg) / n;
+    float v = 0;
+    for (int i = tid; i < n; i += tpg) { float d = x[i] - mean; v += d * d; }
+    const float r = 1.0f / sqrt(ln_tree(red, v, tid, tpg) / n + eps);
+    for (int i = tid; i < n; i += tpg) y[i] = (x[i] - mean) * r * wb[i] + wb[n + i];
+}
+kernel void k_layernorm(device const float *x_all [[buffer(0)]],
+                        device float       *y_all [[buffer(1)]],
+                        device const float *wb    [[buffer(2)]],
+                        constant norm_args &a     [[buffer(3)]],
+                        uint3 tid3 [[thread_position_in_threadgroup]],
+                        uint3 tpg3 [[threads_per_threadgroup]],
+                        uint3 tgpig [[threadgroup_position_in_grid]]) {
+    threadgroup float red[256];
+    ln_row(x_all + (ulong)tgpig.x * a.x_stride, y_all + (ulong)tgpig.x * a.y_stride, wb, a.n, a.eps, red,
+           tid3.x, tpg3.x);
+}
+
 // per-head RMSNorm (qwen3 Q/K norm): one threadgroup per head
 // grid.y is the prompt batch: threadgroup (h, col) normalizes head h of column
 // col. Each (head, column) pair was already an independent reduction when this
@@ -3626,6 +3663,21 @@ kernel void k_add_rmsnorm(device float       *x_all [[buffer(0)]],
     }
     float r = rsqrt(red[0] / n + a.eps);
     for (int i = tid; i < n; i += tpg) y[i] = x[i] * r * w[i];
+}
+
+// Decode fusion F2 for stablelm: x += d, then k_layernorm's row into y ([w | b] as there)
+kernel void k_add_layernorm(device float       *x   [[buffer(0)]],
+                            device const float *d   [[buffer(1)]],
+                            device float       *y   [[buffer(2)]],
+                            device const float *wb  [[buffer(3)]],
+                            constant add_norm_args &a [[buffer(4)]],
+                            uint3 tid3 [[thread_position_in_threadgroup]],
+                            uint3 tpg3 [[threads_per_threadgroup]]) {
+    threadgroup float red[256];
+    uint tid = tid3.x, tpg = tpg3.x;
+    for (int i = tid; i < a.n; i += tpg) x[i] += d[i];
+    threadgroup_barrier(mem_flags::mem_device);
+    ln_row(x, y, wb, a.n, a.eps, red, tid, tpg);
 }
 
 // ---------------------------------------------------------------- attention

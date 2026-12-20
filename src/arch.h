@@ -82,8 +82,8 @@ static inline const arch_desc *arch_rows(size_t *n) {
           .rec = ARCH_REC_DELTANET, .kv_rows_typed = true },
         { .name = "qwen3moe", .id = ARCH_QWEN3MOE, .family = ARCH_QWEN3, .rope_neox = true },
         { .name = "stablelm", .id = ARCH_STABLELM, .rope_neox = true,
-          .cpu_only = "this model normalises with LayerNorm and the GPU "
-                      "backends implement RMSNorm only" },
+          .cpu_only_nonmetal = "this model normalises with LayerNorm and this GPU "
+                               "backend implements RMSNorm only" },
         { .name = "gemma3", .id = ARCH_GEMMA3, .rope_neox = true },
         { .name = "gemma4", .id = ARCH_GEMMA4, .rope_neox = true },
         { .name = "phi3", .id = ARCH_PHI3, .rope_neox = true },

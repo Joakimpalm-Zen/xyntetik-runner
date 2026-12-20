@@ -1109,7 +1109,9 @@ when the answer is reproduced. The scope of replay is in
 ## 15. What the trainer covers, and what it refuses
 
 The backward covers the dense gated transformer in its common shapes: Llama,
-Mistral, Qwen2.5 and Granite 4.x dense (muP scalars, tied output), the head
+Mistral, Qwen2.5 and Granite 4.x dense (muP scalars, tied output), StableLM 2
+(LayerNorm with its biases at the attention, FFN and output norms, the Q, K
+and V biases, rope over a quarter of each head), the head
 transforms (logit scale, softcap, suppressed tokens), the attention output
 gate (afmoe, Muse-Glimmer and the per-head gate on Spark 2.5 and 2.6),
 sandwich norms, per-layer output scale,
@@ -1219,8 +1221,8 @@ The transposed product scales the decoded weights on the device.
 The trainer refuses adapters on the experts themselves. Unsupported
 layouts include group-limited routing, router or expert biases other
 than the selection bias, gate-less shared experts other than Nemotron-H’s
-squared-ReLU experts, gpt-oss’s clamped SwiGLU FFN, LayerNorm (StableLM)
-and the derived-K and ring KV caches. `--info adapter` gives the reason
+squared-ReLU experts, gpt-oss’s clamped SwiGLU FFN and the derived-K
+and ring KV caches. `--info adapter` gives the reason
 for the model you have.
 Every covered shape is pinned by a finite-difference gate in `make test` on a
 fixture that carries it.

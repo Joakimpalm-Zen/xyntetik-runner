@@ -4811,6 +4811,12 @@ static bool bind_hparams(model_t *m, gguf_file *g, const char *arch, bool hybrid
     m->norm_layernorm = m->ad->id == ARCH_STABLELM;
     if (m->norm_layernorm)
         m->rms_eps = gguf_get_f32(g, AK("attention.layer_norm_epsilon"), 1e-5f);
+    // `stablelm.use_parallel_residual` is read by no path: the blocks run sequentially, attention then the FFN on
+    // the post-attention residual normed by ffn_norm. The StableLM 2 1.6B export declares it true only because the
+    // converter writes true for a config without the key: the publisher's config.json has none, and the
+    // transformers release it names (4.39.3) has no parallel form at all (StableLmDecoderLayer: x += attn(ln1(x)),
+    // then x += mlp(post_attention_layernorm(x))). A genuinely parallel file carries no ffn_norm and is refused at
+    // load (ffn_norm is required below).
     m->rope_base   = gguf_get_f32(g, AK("rope.freq_base"), 10000.0f);
     // llama-arch GGUFs have Q/K permuted at conversion for adjacent-pair rope;
     // qwen2 (and other HF-layout archs) need NeoX-style half-split rotation
@@ -14646,9 +14652,33 @@ static __attribute__((noinline)) void xnorm_bw_groups(const model_t *m, const fl
         rmsnorm_bw(x + (size_t)k * gs, w ? w + (size_t)k * gs : NULL, dy + (size_t)k * gs, dx + (size_t)k * gs, gs,
                    eps);
 }
+// stablelm's LayerNorm, y_i = (x_i - mu) * r * w_i + b_i with r = 1/sqrt(var + eps) (the population variance,
+// layernorm()'s statistics in double): with xh_i = (x_i - mu) * r and g_i = w_i * dy_i,
+// dx_i += r * (g_i - mean(g) - xh_i * mean(g * xh)); the bias, a constant shift, has no adjoint into x
+static __attribute__((noinline)) void layernorm_bw(const float *x, const float *w, const float *dy, float *dx,
+                                                    int n, float eps) {
+    double sum = 0;
+    for (int i = 0; i < n; i++) sum += x[i];
+    const float mean = (float)(sum / n);
+    double var = 0;
+    for (int i = 0; i < n; i++) { double d = x[i] - mean; var += d * d; }
+    const float r = 1.0f / sqrtf((float)(var / n) + eps);
+    double sg = 0, sgx = 0;
+    for (int i = 0; i < n; i++) {
+        const float g = (w ? w[i] : 1.0f) * dy[i];
+        sg += g;
+        sgx += (double)g * ((x[i] - mean) * r);
+    }
+    const float mg = (float)(sg / n), mgx = (float)(sgx / n);
+    for (int i = 0; i < n; i++) {
+        const float g = (w ? w[i] : 1.0f) * dy[i];
+        dx[i] += r * (g - mg - (x[i] - mean) * r * mgx);
+    }
+}
 static inline void xnorm_bw(const model_t *m, const float *x, const float *w, const float *dy, float *dx, int n,
                             float eps) {
-    if (m->norm_groups > 1 && n == m->n_embd) xnorm_bw_groups(m, x, w, dy, dx, n, eps);
+    if (m->norm_layernorm) layernorm_bw(x, w, dy, dx, n, eps);
+    else if (m->norm_groups > 1 && n == m->n_embd) xnorm_bw_groups(m, x, w, dy, dx, n, eps);
     else rmsnorm_bw(x, w, dy, dx, n, eps);
 }
 
@@ -15236,9 +15266,8 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
     // R8.16 (2026-10-23): partial-dimension rope trains (rope_unapply
     // rotates the same rope_dim dims the forward does; gated on llama and
     // neox fixtures rotating half of each head). That refusal had been what
-    // kept stablelm out, and the backward has the RMSNorm adjoint only, so
-    // LayerNorm is refused by name now.
-    else if (m->norm_layernorm) r = "LayerNorm (stablelm)";
+    // kept stablelm out; its LayerNorm (and the norms' biases) is in the
+    // backward now (layernorm_bw at the attention, FFN and final norms).
     for (int l = 0; !r && l < m->n_layer; l++) {
         const layer_t *ly = &m->layers[l];
         bool owner = model_kv_owner(m, l) == l;

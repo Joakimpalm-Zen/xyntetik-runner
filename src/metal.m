@@ -65,6 +65,7 @@ typedef struct {
     id<MTLComputePipelineState> p_moe_mv[METAL_TYPE_SLOTS];   // indexed by ggml type
     id<MTLComputePipelineState> p_moe_gua[METAL_TYPE_SLOTS]; // fused gate+up+act
     id<MTLComputePipelineState> p_rope_store, p_add_rmsnorm; // decode fusion
+    id<MTLComputePipelineState> p_layernorm, p_add_layernorm; // stablelm's LayerNorm, its norms [w | b]
     id<MTLComputePipelineState> p_attn_front_q8;             // front megakernel
     id<MTLComputePipelineState> p_attn_front_q40, p_attn_front_q4k;
     id<MTLComputePipelineState> p_attn_front_q6k, p_attn_front_q4k6;
@@ -147,6 +148,7 @@ typedef struct {
     id<MTLBuffer> inv_freq, inv_freq_local, out_norm, dummy;
     int           norm_embd, norm_groups;   // k2-horizon: a norm over the hidden vector (width norm_embd) runs in
                                             // norm_groups equal slices, as model.c's xnorm (1: full width)
+    bool          layernorm;                // StableLM main norms use [weight | bias]
     id<MTLBuffer> tapbuf;   // R6.161.1 test seam: model_kv_tap's buffer, wrapped without a copy (nil: off)
     id<MTLBuffer> *ppn;                 // gemma4 E-series per-layer post_norm
     id<MTLBuffer> ple, ple_tmp;         // [n][n_layer][P] slices, [n][P] gate
@@ -500,6 +502,7 @@ static void gpu_release_state(gpu_t *g, int n_layer) {
     for (int i = 0; i < METAL_TYPE_SLOTS; i++) [g->p_moe_mv[i] release];
     for (int i = 0; i < METAL_TYPE_SLOTS; i++) [g->p_moe_gua[i] release];
     [g->p_rope_store release]; [g->p_add_rmsnorm release];
+    [g->p_layernorm release]; [g->p_add_layernorm release];
     [g->p_attn_front_q8 release];
     [g->p_attn_front_q40 release]; [g->p_attn_front_q4k release];
     [g->p_attn_front_q6k release]; [g->p_attn_front_q4k6 release];
@@ -1472,6 +1475,21 @@ static id<MTLBuffer> f32_buf(id<MTLDevice> dev, const float *src, size_t n) {
                            options:MTLResourceStorageModeShared];
 }
 
+// stablelm's norms on the device: one buffer [w | b], n each (k_layernorm); a missing w is ones, a missing b zeros
+static id<MTLBuffer> norm_pair_buf(id<MTLDevice> dev, const float *w, const float *b, size_t n) {
+    if (n > SIZE_MAX / (2 * sizeof(float))) return nil;
+    float *tmp = malloc(2 * n * sizeof(float));
+    if (!tmp) return nil;
+    for (size_t i = 0; i < n; i++) {
+        tmp[i] = w ? w[i] : 1.0f;
+        tmp[n + i] = b ? b[i] : 0.0f;
+    }
+    id<MTLBuffer> buf = [dev newBufferWithBytes:tmp length:2 * n * sizeof(float)
+                                        options:MTLResourceStorageModeShared];
+    free(tmp);
+    return buf;
+}
+
 static id<MTLBuffer> f32_buf_ones(id<MTLDevice> dev, const float *src, size_t n) {
     if (src) return f32_buf(dev, src, n);
     if (n > SIZE_MAX / sizeof(float)) return nil;
@@ -1523,7 +1541,7 @@ static id<MTLComputePipelineState> metal_front_pipe(gpu_t *g, model_t *m,
     if (l >= m->n_layer || metal_front_off()) return nil;
     layer_t *ly = &m->layers[l];
     if (m->kv_q8 || m->kv_fp4 || m->kv_split || model_kv_owner(m, l) != l || !model_layer_ropes(m, l) ||
-        m->v_rmsnorm || (m->attn_out_gate && ly->wq_gate) || m->qwen35 || m->norm_groups > 1 ||
+        m->v_rmsnorm || (m->attn_out_gate && ly->wq_gate) || m->qwen35 || m->norm_groups > 1 || m->norm_layernorm ||
         !g->attn_norm[l] || m->qk_norm_full ||
         !ly->wq || !ly->wk || !ly->wv ||
         (m->n_expert <= 0 && !metal_front_all()) || m->n_embd > 7936)
@@ -2804,6 +2822,8 @@ static void metal_make_pipelines(gpu_t *g, id<MTLDevice> dev, id<MTLLibrary> lib
     g->p_attn_front_q6k   = mk_pipeline(dev, lib, @"k_attn_front_q6_k");
     g->p_attn_front_q4k6  = mk_pipeline(dev, lib, @"k_attn_front_q4k_q6k");
     g->p_add_rmsnorm      = mk_pipeline(dev, lib, @"k_add_rmsnorm");
+    g->p_layernorm        = mk_pipeline(dev, lib, @"k_layernorm");
+    g->p_add_layernorm    = mk_pipeline(dev, lib, @"k_add_layernorm");
     g->p_moe_gua[T_F32]   = mk_pipeline(dev, lib, @"k_moe_gua_f32");
     g->p_moe_gua[T_F16]   = mk_pipeline(dev, lib, @"k_moe_gua_f16");
     g->p_moe_gua[T_Q8_0]  = mk_pipeline(dev, lib, @"k_moe_gua_q8_0");
@@ -2854,6 +2874,8 @@ static bool metal_check_pipelines(model_t *m, gpu_t *g) {
         return gpu_init_fail(m, g, nil, "Mamba-2 pipeline allocation");
     if (m->lfm2 && (!g->p_lf_conv || !g->p_lf_ring))
         return gpu_init_fail(m, g, nil, "LFM2 short-convolution pipeline allocation");
+    if (m->norm_layernorm && (!g->p_layernorm || !g->p_add_layernorm))
+        return gpu_init_fail(m, g, nil, "LayerNorm pipeline allocation");
     if (m->ffn_act == ACT_XIELU && !g->p_xielu)
         return gpu_init_fail(m, g, nil, "xIELU pipeline allocation");
     if (m->deepseek2 && (!g->p_mla_q_naive || !g->p_mla_kv_naive || !g->p_mla_pack || !g->p_mla_q_absorb ||
@@ -3122,7 +3144,9 @@ static bool metal_upload_constants(model_t *m, gpu_t *g, id<MTLDevice> dev) {
     g->inv_freq = f32_buf(dev, m->rope_inv_freq, m->rope_dim / 2);
     g->inv_freq_local = f32_buf(dev, m->rope_inv_freq_local,
                                 m->rope_dim_local / 2);
-    g->out_norm = f32_buf(dev, m->out_norm_w, m->n_embd);
+    g->layernorm = m->norm_layernorm;
+    g->out_norm = g->layernorm ? norm_pair_buf(dev, m->out_norm_w, m->out_norm_b, m->n_embd)
+                               : f32_buf(dev, m->out_norm_w, m->n_embd);
     g->norm_embd = m->n_embd;
     g->norm_groups = m->norm_groups > 1 ? m->norm_groups : 1;
     if (m->n_suppress > 0)
@@ -3194,11 +3218,21 @@ static bool metal_upload_constants(model_t *m, gpu_t *g, id<MTLDevice> dev) {
         // a nemotron_h block is one sublayer: its SSM and attention blocks
         // carry no FFN norm, its MLP blocks no mixer; an olmo2 block
         // (post_norm_only) has no pre-norms at all, only pan/pfn after
-        bool ok = LC(attn_norm, ly->attn_norm_w, m->n_embd,
-                     (ly->skip_mixer || m->post_norm_only) ? LC_IF_PRESENT : LC_REQUIRED) &&
-                  LC(ffn_norm, ly->ffn_norm_w, m->n_embd,
-                     (ly->skip_ffn || m->post_norm_only) ? LC_IF_PRESENT : LC_REQUIRED) &&
-                  LC(bq, ly->bq, q_dim, LC_IF_PRESENT) &&
+        bool ok;
+        if (g->layernorm) {
+            if (!ly->attn_norm_w || !ly->ffn_norm_w || metal_const_injected("attn_norm") ||
+                metal_const_injected("ffn_norm"))
+                return gpu_init_fail(m, g, nil, "LayerNorm constants");
+            g->attn_norm[l] = norm_pair_buf(dev, ly->attn_norm_w, ly->attn_norm_b, m->n_embd);
+            g->ffn_norm[l] = norm_pair_buf(dev, ly->ffn_norm_w, ly->ffn_norm_b, m->n_embd);
+            ok = metal_buffer_ok(g->attn_norm[l]) && metal_buffer_ok(g->ffn_norm[l]);
+        } else {
+            ok = LC(attn_norm, ly->attn_norm_w, m->n_embd,
+                    (ly->skip_mixer || m->post_norm_only) ? LC_IF_PRESENT : LC_REQUIRED) &&
+                 LC(ffn_norm, ly->ffn_norm_w, m->n_embd,
+                    (ly->skip_ffn || m->post_norm_only) ? LC_IF_PRESENT : LC_REQUIRED);
+        }
+        ok = ok && LC(bq, ly->bq, q_dim, LC_IF_PRESENT) &&
                   LC(bk, ly->bk, l_kv_dim, LC_IF_PRESENT) &&
                   LC(bv, ly->bv, l_kv_dim, LC_IF_PRESENT) &&
                   LC(bo, ly->bo, m->n_embd, LC_IF_PRESENT) &&
@@ -3370,7 +3404,7 @@ static struct {
     _Atomic unsigned long long scores_bytes;
 } g_disp;
 
-static void enc_rmsnorm_n(gpu_t *g, id<MTLComputeCommandEncoder> e,
+static void enc_norm_n(gpu_t *g, id<MTLComputeCommandEncoder> e, bool layernorm,
                           id<MTLBuffer> x, NSUInteger x_off,
                           id<MTLBuffer> y, NSUInteger y_off, id<MTLBuffer> w,
                           int n, float eps,
@@ -3379,7 +3413,7 @@ static void enc_rmsnorm_n(gpu_t *g, id<MTLComputeCommandEncoder> e,
     // is the hidden size), one threadgroup per (column, group); otherwise one group, the kernel as it always ran
     const int groups = g->norm_groups > 1 && n == g->norm_embd ? g->norm_groups : 1;
     norm_args a = { n / groups, x_stride, y_stride, eps };
-    [e setComputePipelineState:g->p_rmsnorm];
+    [e setComputePipelineState:layernorm ? g->p_layernorm : g->p_rmsnorm];
     [e setBuffer:x offset:x_off atIndex:0];
     [e setBuffer:y offset:y_off atIndex:1];
     [e setBuffer:w offset:0 atIndex:2];
@@ -3389,16 +3423,30 @@ static void enc_rmsnorm_n(gpu_t *g, id<MTLComputeCommandEncoder> e,
       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
+// A block can also carry RMSNorms on the attention projections and
+// branch outputs. Their buffers contain weights only, even on StableLM.
+static void enc_rmsnorm_n(gpu_t *g, id<MTLComputeCommandEncoder> e,
+                          id<MTLBuffer> x, NSUInteger x_off, id<MTLBuffer> y, NSUInteger y_off,
+                          id<MTLBuffer> w, int n, float eps, int n_col, int x_stride, int y_stride) {
+    enc_norm_n(g, e, false, x, x_off, y, y_off, w, n, eps, n_col, x_stride, y_stride);
+}
+
+static void enc_xnorm_n(gpu_t *g, id<MTLComputeCommandEncoder> e,
+                        id<MTLBuffer> x, NSUInteger x_off, id<MTLBuffer> y, NSUInteger y_off,
+                        id<MTLBuffer> w, int n, float eps, int n_col, int x_stride, int y_stride) {
+    enc_norm_n(g, e, g->layernorm, x, x_off, y, y_off, w, n, eps, n_col, x_stride, y_stride);
+}
+
 // Decode fusion F2: residual add + the following rmsnorm, one dispatch.
 // Byte-identical to k_add then k_rmsnorm (same strided sum, same tree).
-static void enc_add_rmsnorm(gpu_t *g, id<MTLComputeCommandEncoder> e,
+static void enc_add_xnorm(gpu_t *g, id<MTLComputeCommandEncoder> e,
                             id<MTLBuffer> x, id<MTLBuffer> d,
                             id<MTLBuffer> y, id<MTLBuffer> w,
                             int n, float eps) {
     // k2-horizon: each group's slice added and normalised by its own threadgroup (the slices are independent)
     const int groups = g->norm_groups > 1 && n == g->norm_embd ? g->norm_groups : 1;
     add_norm_args a = { n / groups, eps };
-    [e setComputePipelineState:g->p_add_rmsnorm];
+    [e setComputePipelineState:g->layernorm ? g->p_add_layernorm : g->p_add_rmsnorm];
     [e setBuffer:x offset:0 atIndex:0];
     [e setBuffer:d offset:0 atIndex:1];
     [e setBuffer:y offset:0 atIndex:2];
@@ -3409,11 +3457,11 @@ static void enc_add_rmsnorm(gpu_t *g, id<MTLComputeCommandEncoder> e,
       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
-static void enc_rmsnorm(gpu_t *g, id<MTLComputeCommandEncoder> e,
+static void enc_xnorm(gpu_t *g, id<MTLComputeCommandEncoder> e,
                         id<MTLBuffer> x, NSUInteger x_off,
                         id<MTLBuffer> y, NSUInteger y_off, id<MTLBuffer> w,
                         int n, float eps) {
-    enc_rmsnorm_n(g, e, x, x_off, y, y_off, w, n, eps, 1, n, n);
+    enc_xnorm_n(g, e, x, x_off, y, y_off, w, n, eps, 1, n, n);
 }
 
 // RUNNER_METAL_BATCH_TILES=1 (R3.24 (b), opt-in by owner decision
@@ -4718,7 +4766,7 @@ static void enc_moe_ffn_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
                               bool sum_add) {
     int ne = ly->n_expert, used = m->n_expert_used;   // the layer's own experts (a pruned file's differ)
     if (!norm_done)
-        enc_rmsnorm_n(g, e, g->x, 0, g->xb, 0, g->ffn_norm[l],
+        enc_xnorm_n(g, e, g->x, 0, g->xb, 0, g->ffn_norm[l],
                       m->n_embd, m->rms_eps, n, m->n_embd, xdim);
     NSUInteger sel_off = foff((size_t)l * n * used);
     // A fused router matvec + route (single threadgroup) was built and
@@ -4765,7 +4813,7 @@ static void enc_gemma_moe_ffn_batch(gpu_t *g, id<MTLComputeCommandEncoder> e,
 
     // Every token retains the old reduction and matvec arithmetic. Only the
     // independent normalization columns share dispatches in this first slice.
-    enc_rmsnorm_n(g, e, g->x, 0, g->xb2, 0, g->ffn_norm[l],
+    enc_xnorm_n(g, e, g->x, 0, g->xb2, 0, g->ffn_norm[l],
                   n_embd, m->rms_eps, n, n_embd, xdim);
     enc_mv_decode_cols(g, e, ly->w_gate, g->xb2, g->hb, n_embd, dff, nil, n, xdim, dff);
     enc_mv_decode_cols(g, e, ly->w_up, g->xb2, g->hb2, n_embd, dff, nil, n, xdim, dff);
@@ -5098,11 +5146,11 @@ static void metal_enc_attn_in(metal_fwd *F, int l, const metal_layer_plan *P) {
         // add into this layer's attention norm (one dispatch, not two).
         // F2b never defers INTO a front-capable layer, so front and
         // pending are mutually exclusive here by construction.
-        enc_add_rmsnorm(g, F->e, g->x, g->xb, g->xb, g->attn_norm[l],
+        enc_add_xnorm(g, F->e, g->x, g->xb, g->xb, g->attn_norm[l],
                         n_embd, m->rms_eps);
         F->fuse_pending_add = false;
     } else if (!front && g->attn_norm[l])
-        enc_rmsnorm_n(g, F->e, g->x, 0, g->xb, 0, g->attn_norm[l],
+        enc_xnorm_n(g, F->e, g->x, 0, g->xb, 0, g->attn_norm[l],
                       n_embd, m->rms_eps, n, n_embd, xdim);
     id<MTLBuffer> attn_in = g->attn_norm[l] ? g->xb : g->x;
     int attn_stride = g->attn_norm[l] ? xdim : n_embd;
@@ -5578,7 +5626,7 @@ static bool metal_enc_ffn(metal_fwd *F, int l, const metal_layer_plan *P) {
     if (ly->moe_gemma || ly->is_moe) {
         if (f2a) {
             metal_fuse_announce();
-            enc_add_rmsnorm(g, F->e, g->x, g->xb, g->xb, g->ffn_norm[l],
+            enc_add_xnorm(g, F->e, g->x, g->xb, g->xb, g->ffn_norm[l],
                             n_embd, m->rms_eps);
         }
         if (ly->moe_gemma)
@@ -5591,10 +5639,10 @@ static bool metal_enc_ffn(metal_fwd *F, int l, const metal_layer_plan *P) {
         int nff_l = ly->n_ff;
         if (f2a) {
             metal_fuse_announce();
-            enc_add_rmsnorm(g, F->e, g->x, g->xb, g->xb, g->ffn_norm[l],
+            enc_add_xnorm(g, F->e, g->x, g->xb, g->xb, g->ffn_norm[l],
                             n_embd, m->rms_eps);
         } else if (g->ffn_norm[l])
-        enc_rmsnorm_n(g, F->e, g->x, 0, g->xb, 0, g->ffn_norm[l],
+        enc_xnorm_n(g, F->e, g->x, 0, g->xb, 0, g->ffn_norm[l],
                       n_embd, m->rms_eps, n, n_embd, xdim);
         id<MTLBuffer> ffn_in = g->ffn_norm[l] ? g->xb : g->x;
         int ffn_stride = g->ffn_norm[l] ? xdim : n_embd;
@@ -5695,7 +5743,7 @@ static bool metal_enc_layer_tail(metal_fwd *F, int l) {
         for (int c = c0; c < n; c++) {
             NSUInteger xo = foff((size_t)c * n_embd);
             NSUInteger xbo = foff((size_t)c * xdim);
-            enc_rmsnorm(g, F->e, g->x, xo, g->xb, xbo, g->out_norm,
+            enc_xnorm(g, F->e, g->x, xo, g->xb, xbo, g->out_norm,
                         n_embd, m->rms_eps);
             enc_mv(g, F->e, m, m->output, g->xb, xbo, g->logits,
                    foff((size_t)c * m->n_vocab),
@@ -5721,11 +5769,11 @@ static bool metal_enc_dn(metal_fwd *F, int l, const metal_layer_plan *P) {
     int inner = m->ssm.inner, hv = inner / nh, keydim = sk * ng;
     int convdim = 2 * keydim + inner, histn = m->ssm.conv_kernel - 1;
     if (F->fuse_pending_add) {
-        enc_add_rmsnorm(g, F->e, g->x, g->xb, g->xb, g->attn_norm[l],
+        enc_add_xnorm(g, F->e, g->x, g->xb, g->xb, g->attn_norm[l],
                         n_embd, m->rms_eps);
         F->fuse_pending_add = false;
     } else
-        enc_rmsnorm_n(g, F->e, g->x, 0, g->xb, 0, g->attn_norm[l],
+        enc_xnorm_n(g, F->e, g->x, 0, g->xb, 0, g->attn_norm[l],
                       n_embd, m->rms_eps, n, n_embd, xdim);
     enc_mv_n(g, F->e, m, ly->wqkv, g->xb, 0, g->dn_qkv, 0,
              n_embd, convdim, nil, n, xdim, convdim);
@@ -5812,11 +5860,11 @@ static bool metal_enc_m2(metal_fwd *F, int l, const metal_layer_plan *P) {
     int conv_dim = inner + 2 * ng * ds, d_in_proj = 2 * inner + 2 * ng * ds + nh;
     int histn = m->ssm.conv_kernel - 1;
     if (F->fuse_pending_add) {
-        enc_add_rmsnorm(g, F->e, g->x, g->xb, g->xb, g->attn_norm[l],
+        enc_add_xnorm(g, F->e, g->x, g->xb, g->xb, g->attn_norm[l],
                         n_embd, m->rms_eps);
         F->fuse_pending_add = false;
     } else
-        enc_rmsnorm_n(g, F->e, g->x, 0, g->xb, 0, g->attn_norm[l],
+        enc_xnorm_n(g, F->e, g->x, 0, g->xb, 0, g->attn_norm[l],
                       n_embd, m->rms_eps, n, n_embd, xdim);
     enc_mv_n(g, F->e, m, ly->ssm_in, g->xb, 0, g->dn_qkv, 0,
              n_embd, d_in_proj, nil, n, xdim, d_in_proj);
@@ -5889,11 +5937,11 @@ static bool metal_enc_lfm2(metal_fwd *F, int l, const metal_layer_plan *P) {
     // an adapter's shortconv.in_proj and shortconv.out_proj deltas follow their products (enc_lora, as model.c's hooks)
     int E = m->ssm.inner, histn = m->ssm.conv_kernel - 1;
     if (F->fuse_pending_add) {
-        enc_add_rmsnorm(g, F->e, g->x, g->xb, g->xb, g->attn_norm[l],
+        enc_add_xnorm(g, F->e, g->x, g->xb, g->xb, g->attn_norm[l],
                         n_embd, m->rms_eps);
         F->fuse_pending_add = false;
     } else
-        enc_rmsnorm_n(g, F->e, g->x, 0, g->xb, 0, g->attn_norm[l],
+        enc_xnorm_n(g, F->e, g->x, 0, g->xb, 0, g->attn_norm[l],
                       n_embd, m->rms_eps, n, n_embd, xdim);
     enc_mv_n(g, F->e, m, ly->ssm_in, g->xb, 0, g->dn_qkv, 0,
              n_embd, 3 * E, nil, n, xdim, 3 * E);
@@ -6585,7 +6633,7 @@ bool gpu_batch_decode(gpu_batch *b, const int *idx, const int32_t *tok,
         bool owns_kv = model_kv_owner(m0, l) == l;
 
         if (g->attn_norm[l])
-            enc_rmsnorm_n(g, e, g->x, 0, g->xb, 0, g->attn_norm[l],
+            enc_xnorm_n(g, e, g->x, 0, g->xb, 0, g->attn_norm[l],
                           n_embd, m0->rms_eps, n, n_embd, xdim);
         id<MTLBuffer> attn_in = g->attn_norm[l] ? g->xb : g->x;
         int attn_stride = g->attn_norm[l] ? xdim : n_embd;
@@ -6673,7 +6721,7 @@ bool gpu_batch_decode(gpu_batch *b, const int *idx, const int32_t *tok,
 
         int nff_l = ly->n_ff;
         if (g->ffn_norm[l])
-            enc_rmsnorm_n(g, e, g->x, 0, g->xb, 0, g->ffn_norm[l],
+            enc_xnorm_n(g, e, g->x, 0, g->xb, 0, g->ffn_norm[l],
                           n_embd, m0->rms_eps, n, n_embd, xdim);
         id<MTLBuffer> ffn_in = g->ffn_norm[l] ? g->xb : g->x;
         int ffn_stride = g->ffn_norm[l] ? xdim : n_embd;
@@ -6700,7 +6748,7 @@ bool gpu_batch_decode(gpu_batch *b, const int *idx, const int32_t *tok,
     // once for all of them (a column's bits are its solo head's: the
     // one-column kernels and their twins agree, by their self-tests)
     for (int c = 0; c < n; c++)
-        enc_rmsnorm(g, e, g->x, foff((size_t)c * n_embd),
+        enc_xnorm(g, e, g->x, foff((size_t)c * n_embd),
                     g->xb, foff((size_t)c * xdim), g->out_norm,
                     n_embd, m0->rms_eps);
     used_tiles |= enc_mb_mv(g, e, m0->output, g->xb, 0, b->logits_n, 0,
