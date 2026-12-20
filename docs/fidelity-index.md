@@ -4,7 +4,7 @@
 
 Every GGUF file Runner has scored against its publisher's reference weights, one row per measurement, pass or fail. A row reads one file against the reference checkpoint at the revision named, over the window named; the verdict is the bar of the fidelity method, mean KLD at most 0.05 and margin-qualified top-1 at least 97%, which was set over 2,000 positions, so a row over fewer positions is a smaller sample read against the same numbers. Failing rows come first. A side whose report does not say which file it scored is listed as not identified rather than left out.
 
-**403 measured sides in 252 reports: 221 pass, 182 fail; the files of 145 are not identified.** Method: [fidelity-method.md](fidelity-method.md).
+**405 measured sides in 253 reports: 223 pass, 182 fail; the files of 145 are not identified.** Method: [fidelity-method.md](fidelity-method.md).
 
 | verdict | file | reference | positions | mean KLD | margin-qualified top-1 | top-1 | read with | report |
 |---|---|---|---:|---:|---:|---:|---|---|
@@ -411,3 +411,5 @@ Every GGUF file Runner has scored against its publisher's reference weights, one
 | pass | file not identified (the report calls it LFM2.5-1.2B-Instruct-BF16.gguf) | LiquidAI/LFM2.5-1.2B-Instruct at 0f604ada3f76 (local copy) | 300 | 0.0001 | 100.0% | 100.0% | runner --score | [lfm2.5-8b-a1b-reference-2026-10-30/gold-logits-1.2b-bf16-dense-baseline.json#a](compat-reports/lfm2.5-8b-a1b-reference-2026-10-30/gold-logits-1.2b-bf16-dense-baseline.json) |
 | pass | file not identified (the report calls it score file) | Qwen/Qwen3.8-27B@1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0 | 2000 | 0.0000 | 100.0% | 100.0% | runner --score | [r4.32-qwen38-iq3s-reference-2026-11-04/bf16diag-gold-d1window.json#a](compat-reports/r4.32-qwen38-iq3s-reference-2026-11-04/bf16diag-gold-d1window.json) |
 | pass | file not identified (the report calls it score file) | Qwen/Qwen3.8-27B@1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0 | 300 | 0.0000 | 100.0% | 99.7% | runner --score | [r4.32-qwen38-iq3s-reference-2026-11-04/bf16diag-gold-house.json#a](compat-reports/r4.32-qwen38-iq3s-reference-2026-11-04/bf16diag-gold-house.json) |
+| pass | Joakimpalm-Zen/Xyntetik-Kvist-14B-GGUF: Xyntetik-Kvist-14B-BF16.gguf (sha256 daf422db9d08) | Joakimpalm-Zen/Xyntetik-Kvist-14B@663e38461e7da153a02b6c605eeca13c7ae3295b | 300 | 0.0000 | 100.0% | 100.0% | runner (Metal, batched) | [metal-training/xyntetik-kvist-14b-bf16/gold-metal-8.json#b](compat-reports/metal-training/xyntetik-kvist-14b-bf16/gold-metal-8.json) |
+| pass | Joakimpalm-Zen/Xyntetik-Kvist-14B-GGUF: Xyntetik-Kvist-14B-BF16.gguf (sha256 daf422db9d08) | Joakimpalm-Zen/Xyntetik-Kvist-14B@663e38461e7da153a02b6c605eeca13c7ae3295b | 300 | 0.0000 | 100.0% | 100.0% | runner (Metal, single-row) | [metal-training/xyntetik-kvist-14b-bf16/gold-metal-8.json#a](compat-reports/metal-training/xyntetik-kvist-14b-bf16/gold-metal-8.json) |

@@ -1786,13 +1786,14 @@
           "text"
         ],
         "fp32_reference": "self",
-        "anchor": "This project is the publisher: the BF16 file is the reference. The release gate was task-level (five arms, 57 of 60 held-out tasks where the parent solves 60), not a fidelity bar.",
-        "context": null,
-        "limitations": null,
+        "anchor": "Metal against the publisher's BF16 checkpoint at `663e3846` in float32 on CPU (Transformers 5.16.1, MuseGlimmerForConditionalGeneration, eager attention). Both routes used the same 3,610 gold-corpus-2k token IDs including BOS, grading the top 20 predictions at 300 positions starting at 8 with stride 12. Single-row Metal scored 5.08698e-08 mean KLD and 175/175 high-margin matches. Batched Metal scored 8.36197e-08 mean KLD and 175/175 high-margin matches. Both met the joint targets of at most 0.05 mean KLD and at least 97% agreement above a 0.5-nat margin. This project is the publisher: the BF16 file is the reference. The release gate was task-level (five arms, 57 of 60 held-out tasks where the parent solves 60), not a fidelity bar.",
+        "context": 4096,
+        "limitations": "Metal ran 52/52 layers and matched CPU top tokens at 143/143 single-row and 143/143 batched positions. All were within 0.5 nats. The identity test measured 5.14e-06 mean absolute logit difference relative to range (limit 0.001). On the same IDs including BOS, CPU llama.cpp `b344b48` matched 143/143 single-row top tokens, 143/143 within 0.5 nats on both sides. Four rank-8 LoRA updates with `--train-gpu` used Metal for all 417 tracked weights. CPU and Metal losses and adapter bytes matched, including a restart on Metal from the CPU checkpoint at step two. The adapter reloaded on Metal and changed the scores. In Chat Completions and Responses a JSON schema constrained the answer without changing the 61-token prompt. All 27 Kvist template cases matched the published text and token IDs under the documented BOS and date rules. Tokenization matched on 721 strings and 198,172 decodable vocabulary entries. The vocabulary comparison omits partial UTF-8 fragments.",
         "evidence": [
-          "MANUAL.md#published-artifacts"
+          "MANUAL.md#published-artifacts",
+          "docs/compat-reports/metal-training/xyntetik-kvist-14b-bf16/gold-metal-8.json"
         ],
-        "missing": "Per-file backend rows; pinned output."
+        "missing": "Longer-context Metal validation and a task-level Metal evaluation."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -1819,7 +1820,35 @@
           "evidence": "tests/compatibility/tier-smoke/xyntetik-kvist-14b-bf16.linux-x86_64-cuda.cpu.txt"
         },
         "cuda": null,
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-20",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "fabacbabde01674e4042173225ac4a389ac053ca",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "c89c26e516c5d4dde10843f99aed6f51f3da2946799a9d774a06cc8a74fcfd65",
+          "ran": "env RUNNER_GPU_FALLBACK=fail runner -m Xyntetik-Kvist-14B-BF16.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/xyntetik-kvist-14b-bf16.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "90fd6393ce81ec3c330fbd180668b2f44ffa0773ee1a948d3e00e1b7551bc73e",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "fabacbabde01674e4042173225ac4a389ac053ca",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "lora": {
         "training": {
@@ -1830,8 +1859,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.5.1",
-        "date": "2026-10-24"
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
       },
       "transitions": [
         {
@@ -1847,7 +1876,12 @@
           "last_validated_release": "1.5.1"
         }
       ],
-      "published_exception": "Owner decision 2026-12-08: the four Kvist-14B files move to Tier 2 in the roster for the next release and stay published."
+      "published_exception": "Owner decision 2026-12-08: the four Kvist-14B files move to Tier 2 in the roster for the next release and stay published.",
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-20",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "xyntetik-kvist-14b-q8_0",
