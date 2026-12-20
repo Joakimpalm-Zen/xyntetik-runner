@@ -1,0 +1,36 @@
+{
+  "row": "qwen3.8-flash-next-gsq-rco-iq3_s",
+  "backend": "metal",
+  "commit": "4f9dd08743f10dceebb94aee55fdbc7120b858df",
+  "runner_sha256": "c93afc4ef07396388f523a57016332c26b40018e87f66313d5cd303b63d74a25",
+  "model_sha256": "4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb86465e0f7d2aca3",
+  "initial_adapter_sha256": null,
+  "base": "qwen3.8-flash-next-gsq-rco-iq3_s",
+  "part_sha256": [
+    "4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb86465e0f7d2aca3",
+    "316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113"
+  ],
+  "env": {
+    "RUNNER_QWEN4_METAL": "1"
+  },
+  "paired_chat": {
+    "head": "qwen3.8-flash-next-mtp-q8_0",
+    "head_sha256": "cd2f837a63f0b6ea1d951976e161fc40648932ffaf59194aed3557175638000b",
+    "answer_sha256": "d10ba25da7047454a710e0cf7bbbf5fea726c9a13aaa2faee515da122abaa13c",
+    "evidence": "tests/compatibility/tier-smoke/qwen3.8-flash-next-mtp-q8_0.macos-arm64-metal.metal.txt"
+  },
+  "generation_control": {
+    "tokens": 32,
+    "answer_sha256": "1a79d659b37036579b2440b59a500b1e72aa81e589e5f07b6a8e9da7a6043a44",
+    "equal": [
+      "cpu",
+      "metal",
+      "cpu_mtp",
+      "metal_mtp",
+      "metal_mtp_one_head_failure"
+    ],
+    "drafted": 24,
+    "accepted": 20
+  },
+  "scope": "The build identity is from the paired chat and training runs. The separate greedy control compares the same trunk with and without its companion. No independent publisher score is claimed for this two-part export."
+}

@@ -4341,7 +4341,12 @@
           "reason": "Migration: the trunk of a Tier 1 MTP head, added 2026-10-23 so the head's smoke can run; not on the owner's Tier 1 roster.",
           "last_validated_release": null
         }
-      ]
+      ],
+      "metal_training": {
+        "status": "pass",
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
+      }
     },
     {
       "id": "mistral-7b-instruct-v0.3-q8_0",
