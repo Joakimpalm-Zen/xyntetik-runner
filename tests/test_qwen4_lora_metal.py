@@ -43,11 +43,15 @@ TOY = {"QWEN4EXP_TEST_EXPERTS": "256", "QWEN4EXP_TEST_USED": "8", "QWEN4EXP_TEST
 ADAPTED = 19   # the toy's adapted projections (4 layers)
 
 
-@pytest.fixture(scope="module")
-def fx(tmp_path_factory, runner_bin):
+@pytest.fixture(scope="module", autouse=True)
+def require_metal(runner_bin):
     out = subprocess.run([str(runner_bin), "--caps"], cwd=ROOT, stdout=subprocess.PIPE, check=True, text=True).stdout
     if (json.loads(out).get("gpu") or {}).get("backend") != "metal":
         pytest.skip("no Metal backend on this machine")
+
+
+@pytest.fixture(scope="module")
+def fx(tmp_path_factory, runner_bin):
     d = tmp_path_factory.mktemp("qwen4-lora-metal")
     f = {"model": d / "split.gguf", "adapter": d / "one.gguf", "adapter2": d / "two.gguf", "merged": d / "merged.gguf"}
     subprocess.run([sys.executable, ROOT / "scripts/make-test-qwen4exp.py", str(f["model"])], check=True, cwd=ROOT,

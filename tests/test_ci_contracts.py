@@ -845,6 +845,8 @@ class HostedT3Skips(unittest.TestCase):
         self.assertIn("test-nemochonk-m3-bin", job.split("- name: Metal pytest files", 1)[0])
         self.assertIn("tests/test_train.py -k 'test_train_gpu_on_metal_ or test_metal_'", job)
         self.assertIn("check-junit.py --no-skips .build/ci/metal-training.xml", job)
+        self.assertIn("metal-qwen4-lora.xml tests/test_qwen4_lora_metal.py", job)
+        self.assertIn("check-junit.py --no-skips .build/ci/metal-qwen4-lora.xml", job)
 
     def test_sanitizer_and_t3_only_files_are_wired_with_no_skips(self):
         """R6.152.3: every file holding sanitizer-only or T3-only tests is run

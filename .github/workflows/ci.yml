@@ -1205,6 +1205,11 @@ jobs:
         run: |
           .venv/bin/python scripts/ci-run.py --timeout 600 metal-training -- .venv/bin/python -m pytest -q -ra --junitxml=.build/ci/metal-training.xml tests/test_train.py -k 'test_train_gpu_on_metal_ or test_metal_'
           .venv/bin/python scripts/check-junit.py --no-skips .build/ci/metal-training.xml
+      - name: Qwen4 adapter serving and training receipts
+        if: matrix.part == 'metal-pytest'
+        run: |
+          .venv/bin/python scripts/ci-run.py --timeout 600 metal-qwen4-lora -- .venv/bin/python -m pytest -q -ra --junitxml=.build/ci/metal-qwen4-lora.xml tests/test_qwen4_lora_metal.py
+          .venv/bin/python scripts/check-junit.py --no-skips .build/ci/metal-qwen4-lora.xml
       - uses: actions/upload-artifact@v7
         if: always()
         with:
