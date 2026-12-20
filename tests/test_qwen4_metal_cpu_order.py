@@ -42,7 +42,7 @@ def _make(path, **env):
 
 
 @pytest.fixture(scope="module")
-def toys(tmp_path_factory):
+def toys(tmp_path_factory, runner_bin):
     d = tmp_path_factory.mktemp("cpu-order")
     fused = {"QWEN4EXP_TEST_FUSED": "1", "QWEN4EXP_TEST_TOPK": "8"}
     out = {"export": _make(d / "export.gguf", **fused),
@@ -52,7 +52,7 @@ def toys(tmp_path_factory):
     wide = _make(d / "wide.gguf", QWEN4EXP_TEST_EMBD="256", QWEN4EXP_TEST_FF_EXP="256", **fused)
     for q in ("q4_k", "iq3_xxs"):
         out[q] = d / f"wide-{q}.gguf"
-        subprocess.run([str(ROOT / "runner"), "-m", str(wide), "--quantize", str(out[q]), "--quant", q], check=True,
+        subprocess.run([str(runner_bin), "-m", str(wide), "--quantize", str(out[q]), "--quant", q], check=True,
                        cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(os.environ, **ALLOW))
     return out
 
