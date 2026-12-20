@@ -842,6 +842,7 @@ class HostedT3Skips(unittest.TestCase):
     def test_metal_training_runs_with_no_skips_on_macos(self):
         wf = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         job = wf.split("  macos-suite:", 1)[1].split("\n  pr-gate:", 1)[0]
+        self.assertIn("test-nemochonk-m3-bin", job.split("- name: Metal pytest files", 1)[0])
         self.assertIn("tests/test_train.py -k 'test_train_gpu_on_metal_ or test_metal_'", job)
         self.assertIn("check-junit.py --no-skips .build/ci/metal-training.xml", job)
 

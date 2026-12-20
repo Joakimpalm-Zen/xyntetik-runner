@@ -1187,13 +1187,14 @@ jobs:
       # what the Metal pytest files read from the tree: the runner binary and
       # test.gguf (every other fixture they build in a temporary directory),
       # and test-mv-tol with test-q4k.gguf for tests/test_metal_twin_refuse.py
-      # (R6.160), which drives the tolerance gate binary on its fixture
+      # (R6.160), which drives the tolerance gate binary on its fixture.
+      # test_metal_train_smoke.py uses the M3 binary to write a NemoChonk fixture.
       - name: build and test model
         if: matrix.part == 'metal-pytest'
         run: |
           make
           python3 scripts/make-test-model.py test.gguf
-          make test-mv-tol test-q4k.gguf
+          make test-mv-tol test-q4k.gguf test-nemochonk-m3-bin
       - name: Metal pytest files
         if: matrix.part == 'metal-pytest'
         run: |
