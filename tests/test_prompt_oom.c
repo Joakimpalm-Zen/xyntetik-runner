@@ -317,6 +317,23 @@ static const char MSG_BODY[] =
     "\"tool_use_id\":\"toolu_1\",\"content\":\"" RES_MARK "\"}]}],"
     "\"tools\":[{\"name\":\"get_time\",\"input_schema\":{\"type\":\"object\"}}]}";
 
+// A thinking block on a replayed call, on Messages: for the families whose thought replay reads the conversation's
+// positions the turn comes from the chat surface's renderer over the conversation in chat form (anth_chat_view,
+// chat_replay_positions), whose allocations are swept with the rest. The call follows the last query, so the
+// clean prompt carries the thought.
+#define THK_MARK "THOUGHT-7d1e"
+static const char MSG_THINK_BODY[] =
+    "{\"model\":\"m\",\"max_tokens\":16,"
+    "\"system\":\"" SYS_MARK "\","
+    "\"messages\":["
+    "{\"role\":\"user\",\"content\":\"" USR_MARK "\"},"
+    "{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"" THK_MARK "\","
+    "\"signature\":\"s\"},{\"type\":\"tool_use\","
+    "\"id\":\"toolu_1\",\"name\":\"get_time\",\"input\":{\"hour\":17}}]},"
+    "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\","
+    "\"tool_use_id\":\"toolu_1\",\"content\":\"" RES_MARK "\"}]}],"
+    "\"tools\":[{\"name\":\"get_time\",\"input_schema\":{\"type\":\"object\"}}]}";
+
 // Muse-Glimmer-1.5 namespaces: a call to a namespace member and one to a plain function whose own name has a dot,
 // each answered, replayed through both surfaces. The parameters are bare objects, so the atem constrainability check
 // allocates nothing and every failure swept lands on the namespace paths.
@@ -647,6 +664,8 @@ int main(void) {
     sweep("responses/harmony", handle_responses, TMPL_HARMONY, RESP_BODY);
     sweep("messages/chatml",  handle_messages,  TMPL_CHATML,  MSG_BODY);
     sweep("messages/harmony", handle_messages,  TMPL_HARMONY, MSG_BODY);
+    sweep_exact_as("messages/qwen36 replayed thought", handle_messages, TMPL_QWEN36, MSG_THINK_BODY, THK_MARK, NULL);
+    sweep_exact_as("messages/qwen38 replayed thought", handle_messages, TMPL_QWEN38, MSG_THINK_BODY, THK_MARK, NULL);
     sweep("chat/muse15",      handle_chat,      TMPL_MUSE15, CHAT_BODY);
     sweep("responses/muse15", handle_responses, TMPL_MUSE15, RESP_BODY);
     sweep("messages/muse15",  handle_messages,  TMPL_MUSE15, MSG_BODY);

@@ -65,6 +65,17 @@ char *render_prompt_state_rf_alloc(int tmpl, const chat_msg *msgs, int n_msgs,
 // name lives at tools[0].function.name on every one of them.
 const char *sole_tool_name(const jv *tools);
 
+// Messages has tool results inside user turns. Use the same positions and replay rule
+// as chat after accounting for those turns. A false result from chat_replay_positions
+// or NULL from chat_message_text with *oom set means an allocation failed.
+typedef struct { int last_user, last_query, last_assistant; } chat_positions;
+bool chat_replay_positions(int tmpl, jv *msgs, bool messages, int preserve, chat_positions *p);
+bool chat_replays_thought(int tmpl, jv *msg, int i, int n, const chat_positions *p, int preserve_thinking);
+char *chat_message_text(jv *msg, int tmpl, bool replay_reason, bool *oom);
+// The families whose thought replay reads the conversation's positions (the last query or the last user turn):
+// Qwen3, Mellum, Qwen 3.5, 3.6 and 3.8, MiniCPM-V 4.7 and LFM2
+bool chat_replay_reads_positions(int tmpl);
+
 // POST /v1/responses
 void handle_responses(slot_t *s, sock_t fd, jv *req);
 // POST /v1/messages and POST /v1/messages/count_tokens

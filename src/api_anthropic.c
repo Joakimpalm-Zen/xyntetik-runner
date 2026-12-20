@@ -143,9 +143,38 @@ static const char *anth_call_name(jv *messages, int before, const char *id) {
     return NULL;
 }
 
+// Borrow the validated text and calls for the duration of the chat renderer.
+// Keep absent and empty thinking distinct, and never replay opaque redactions.
+static void anth_chat_turn(turnbuf *t, int tmpl, jv *msg, jv *calls, int i, int n,
+                           const chat_positions *pos, int preserve) {
+    jv *content = jv_get(msg, "content");
+    sbuf reasoning = {0};
+    if (content && content->type == J_ARR)
+        for (int k = 0; k < content->n; k++) {
+            jv *b = content->items[k];
+            if (strcmp(jv_str(jv_get(b, "type"), ""), "thinking")) continue;
+            const char *text = jv_str(jv_get(b, "thinking"), "");
+            sb_put(&reasoning, text, strlen(text));
+        }
+    if (reasoning.failed) { free(reasoning.s); t->failed = true; return; }
+    jv thought = { .type = J_STR, .str = reasoning.s };
+    jv absent = { .type = J_NULL };
+    char *keys[] = { "role", "content", "tool_calls", tmpl == TMPL_LFM2_8B ? "thinking" : "reasoning_content" };
+    jv *values[] = { jv_get(msg, "role"), content, calls ? calls : &absent, &thought };
+    jv turn = { .type = J_OBJ, .keys = keys, .items = values, .n = reasoning.s ? 4 : 3 };
+    bool replay = chat_replays_thought(tmpl, &turn, i, n, pos, preserve);
+    bool oom = false;
+    char *text = chat_message_text(&turn, tmpl, replay, &oom);
+    free(reasoning.s);
+    if (oom) { t->failed = true; return; }
+    if (!text) return;
+    turn_add(t, "assistant", text);
+    if (!t->failed) t->cm[t->n - 1].no_thought = tmpl == TMPL_QWEN38 && !replay;
+}
+
 static bool anth_blocks(jv *messages, int message_index, jv *msg,
                         const char *role, int tmpl, bool harmony,
-                        const char *sole_tool, turnbuf *t,
+                        const char *sole_tool, const chat_positions *pos, int preserve, turnbuf *t,
                         char *err, int errcap) {
     jv *content = jv_get(msg, "content");
     if (!strcmp(role, "assistant") &&
@@ -157,6 +186,10 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
         return true;
     }
     if (content && content->type == J_STR) {
+        if (pos) {
+            anth_chat_turn(t, tmpl, msg, NULL, message_index, messages->n, pos, preserve);
+            return true;
+        }
         char *c = strdup(content->str);           // NULL sets t->failed
         // the qwen35-family references trim every message's content (`|trim`)
         if (c && template_content_trims(tmpl)) py_strip_inplace(c, strlen(c));
@@ -196,6 +229,7 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
                 free(body.s); free(calls_json.s);
                 return false;
             }
+            if (pos) continue;  // chat_message_text joins the validated parts
             if (body.n && !template_joins_parts_bare(tmpl)) sb_lit(&body, "\n");
             sb_put(&body, txt, strlen(txt));
         } else if (!strcmp(bt, "tool_use")) {
@@ -386,10 +420,8 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
             // thing a translation layer must not do. Harmony authors prior
             // reasoning on its own `analysis` channel and the chat surface
             // replays it there out of `reasoning_content`, so a Messages
-            // client replaying a thinking block gets the same turn. Every
-            // other family's reference strips prior thinking from history
-            // (qwen3's template keeps it only for the live turn), so for
-            // those it stays dropped, which is what it always did.
+            // client replaying a thinking block gets the same turn.
+            // Position-dependent templates use anth_chat_turn after validation.
             //
             // redacted_thinking is an opaque blob with no readable text, so
             // there is nothing to replay in either case.
@@ -449,6 +481,12 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
         jv *calls = calls_json.failed ? NULL : json_parse(calls_json.s, calls_json.n);
         free(calls_json.s);
         if (!calls) { free(body.s); t->failed = true; return true; }
+        if (pos) {
+            anth_chat_turn(t, tmpl, msg, calls, message_index, messages->n, pos, preserve);
+            jv_free(calls);
+            free(body.s);
+            return true;
+        }
         sbuf rendered = {0};
         assistant_calls_render(tmpl, body.s, calls, &rendered, NULL);
         jv_free(calls);
@@ -460,6 +498,9 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
         // message so it outlives the (freed) synthesized array.
         turn_add_native(t, role, rendered.s,
                         is_muse(tmpl) ? first_call_name : NULL, NULL);
+    } else if (pos) {
+        anth_chat_turn(t, tmpl, msg, NULL, message_index, messages->n, pos, preserve);
+        free(body.s);
     } else if (body.n) {
         turn_add(t, role, body.s);
     } else {
@@ -943,6 +984,17 @@ static char *messages_prompt(slot_t *s, sock_t fd, jv *req, tool_envelope *env,
             else free(sys);
         }
     }
+    chat_positions pos;
+    bool replay = chat_replay_reads_positions(s->tmpl);
+    int preserve = replay ? req_preserve_thinking(req) : 0;
+    if (ok && preserve < 0) {
+        snprintf(terr, sizeof(terr), "preserve_thinking must be a boolean or null");
+        ok = false;
+    }
+    if (ok && replay && !chat_replay_positions(s->tmpl, msgs, true, preserve, &pos)) {
+        oom = true;
+        ok = false;
+    }
     for (int i = 0; ok && i < msgs->n; i++) {
         jv *msg = msgs->items[i];
         const char *role = jv_str(jv_get(msg, "role"), NULL);
@@ -955,7 +1007,8 @@ static char *messages_prompt(slot_t *s, sock_t fd, jv *req, tool_envelope *env,
             break;
         }
         ok = anth_blocks(msgs, i, msg, role, s->tmpl, env->proto == TP_HARMONY,
-                         sole_tool_name(tools), &t, terr, sizeof(terr));
+                         sole_tool_name(tools), replay && !strcmp(role, "assistant") ? &pos : NULL,
+                         preserve, &t, terr, sizeof(terr));
     }
     // t.failed is the turn buffer refusing an append: an allocation that did
     // not happen, or the cap the turn count is bounded by. Either way it is the

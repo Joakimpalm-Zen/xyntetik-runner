@@ -260,7 +260,7 @@ static void append_chat_text_parts(sbuf *out, int tmpl, jv *content) {
     }
 }
 
-static char *message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
+char *chat_message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
     jv *content = jv_get(msg, "content");
     const char *role = jv_str(jv_get(msg, "role"), "user");
     const char *reason = tmpl_lfm2(tmpl) ? lfm2_reasoning(msg, tmpl)
@@ -607,13 +607,28 @@ static const char *chat_role(jv *msg) {
     return !strcmp(role, "developer") ? "system" : role;
 }
 
+bool chat_replay_reads_positions(int tmpl) {
+    return tmpl_chatml_think(tmpl) || tmpl_qwen35(tmpl) || tmpl == TMPL_QWEN38 || tmpl_lfm2(tmpl);
+}
+
+// In Messages, a user turn containing only tool results continues the
+// preceding query. A text block after the results starts a new user turn.
+static bool replay_user(jv *msg, bool messages) {
+    if (strcmp(chat_role(msg), "user")) return false;
+    jv *c = jv_get(msg, "content");
+    if (!messages || !c || c->type != J_ARR) return true;
+    for (int i = 0; i < c->n; i++)
+        if (!strcmp(jv_str(jv_get(c->items[i], "type"), ""), "text")) return true;
+    return false;
+}
+
 // A user turn carrying a wrapped tool result continues the previous
 // query. Qwen3 and Mellum check the exact text. Later Qwen templates
 // strip surrounding whitespace first. Return -2 on allocation failure.
-static int qwen_last_query(int tmpl, jv *msgs) {
+static int qwen_last_query(int tmpl, jv *msgs, bool messages) {
     static const char open_tag[] = "<tool_response>", close_tag[] = "</tool_response>";
     for (int i = msgs->n - 1; i >= 0; i--) {
-        if (strcmp(chat_role(msgs->items[i]), "user")) continue;
+        if (!replay_user(msgs->items[i], messages)) continue;
         jv *c = jv_get(msgs->items[i], "content");
         sbuf b = {0};
         if (c && c->type == J_ARR) {
@@ -630,6 +645,40 @@ static int qwen_last_query(int tmpl, jv *msgs) {
         if (!wrapped) return i;
     }
     return msgs->n - 1;
+}
+
+bool chat_replay_positions(int tmpl, jv *msgs, bool messages, int preserve, chat_positions *p) {
+    p->last_user = p->last_assistant = -1;
+    if (tmpl == TMPL_LFM2_8B || tmpl == TMPL_LFM2_24B || tmpl == TMPL_QWEN4)
+        for (int i = 0; i < msgs->n; i++)
+            if (replay_user(msgs->items[i], messages)) p->last_user = i;
+    if (tmpl == TMPL_LFM2)
+        for (int i = 0; i < msgs->n; i++)
+            if (!strcmp(chat_role(msgs->items[i]), "assistant")) p->last_assistant = i;
+    bool need_query = tmpl_chatml_think(tmpl) || tmpl_qwen35(tmpl) ||
+                      (tmpl == TMPL_QWEN38 && preserve == 2);
+    p->last_query = need_query ? qwen_last_query(tmpl, msgs, messages) : -1;
+    return p->last_query != -2;
+}
+
+bool chat_replays_thought(int tmpl, jv *msg, int i, int n, const chat_positions *p, int preserve_thinking) {
+    // Qwen 3.8 keeps every thought unless told not to, then only those
+    // after the last query: an explicit false is not an absent key there
+    if (tmpl == TMPL_QWEN38) return preserve_thinking != 2 || i > p->last_query;
+    // Qwen3 writes a turn's block after the last query when the turn is the last one or its
+    // reasoning_content is a non-empty string (`loop.last or reasoning_content`)
+    const char *q3_reason = jv_str(jv_get(msg, "reasoning_content"), NULL);
+    return (tmpl == TMPL_CHATML_THINK && i > p->last_query && (i == n - 1 || (q3_reason && q3_reason[0]))) ||
+           ((tmpl_qwen35(tmpl) || tmpl == TMPL_MELLUM) && i > p->last_query) ||
+           // Qwen 3.6 with preserve_thinking: every turn
+           (tmpl == TMPL_QWEN36 && preserve_thinking == 1) ||
+           // MiniCPM5, MiMo, Spark and flint write the block on every assistant turn; LFM2 on the last one only,
+           // the 8B's and 24B's revisions on those after the last user
+           tmpl == TMPL_MINICPM5 || tmpl == TMPL_MIMO || tmpl_argkv(tmpl) ||
+           (tmpl == TMPL_LFM2 && i == p->last_assistant) ||
+           ((tmpl == TMPL_LFM2_8B || tmpl == TMPL_LFM2_24B) && i > p->last_user) ||
+           // LFM2's `preserve_thinking or ...`
+           ((tmpl == TMPL_LFM2 || tmpl == TMPL_LFM2_24B) && preserve_thinking == 1);
 }
 
 // The function a tool turn reports for, resolved without inventing one: unlike
@@ -907,7 +956,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
     bool ornith_merged_system = false;
     if ((tmpl_ornith_like(s->tmpl) || tmpl_granite42_like(s->tmpl)) && ts.n &&
         msgs->n > 0 && !strcmp(chat_role(msgs->items[0]), "system")) {
-        char *system = message_text(msgs->items[0], s->tmpl, false, &oom);
+        char *system = chat_message_text(msgs->items[0], s->tmpl, false, &oom);
         tools_system_fold(s->tmpl, &ts, system);
         free(system);
         ornith_merged_system = true;   // an empty system turn folds to nothing
@@ -959,23 +1008,11 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
             total += strlen(ds) + 64;
         }
     }
-    int last_user = -1;
-    if (s->tmpl == TMPL_LFM2_8B || s->tmpl == TMPL_LFM2_24B || s->tmpl == TMPL_QWEN4)
-        for (int i = 0; i < msgs->n; i++)
-            if (!strcmp(chat_role(msgs->items[i]), "user")) last_user = i;
-    bool need_query = tmpl_chatml_think(s->tmpl) || tmpl_qwen35(s->tmpl) ||
-                      (s->tmpl == TMPL_QWEN38 && preserve_thinking == 2);
-    int last_query = need_query ? qwen_last_query(s->tmpl, msgs) : -1;
-    if (last_query == -2) {
+    chat_positions pos;
+    if (!chat_replay_positions(s->tmpl, msgs, false, preserve_thinking, &pos)) {
         send_error(fd, 500, "out of memory building chat prompt");
         goto out;
     }
-    // LFM2 keeps the thought of the last assistant turn only (the 8B's and
-    // the 24B's revisions: of every turn after the last user turn)
-    int last_assistant = -1;
-    if (s->tmpl == TMPL_LFM2)
-        for (int i = 0; i < msgs->n; i++)
-            if (!strcmp(chat_role(msgs->items[i]), "assistant")) last_assistant = i;
     for (int i = 0; i < msgs->n; i++) {
         if (i == 0 && ornith_merged_system) continue;
         if (s->tmpl == TMPL_INKLING2) {
@@ -1042,7 +1079,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
             // assistant turn before the last user turn (none when there is none)
             cm[n_cm++] = (chat_msg){ .role = role, .content = "", .source = msgs->items[i],
                                     .no_thought = !strcmp(role, "assistant") &&
-                                                  preserve_thinking == 2 && i < last_user };
+                                                  preserve_thinking == 2 && i < pos.last_user };
             continue;
         }
         // OLMo 3's renderer reads the turn's own functions / function_calls off it (render_olmo3)
@@ -1071,7 +1108,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
         // channels; every other family's, Muse's included, is one turn built
         // by message_text below (Muse's call is the atem block, to=NAME)
         if (s->tmpl == TMPL_HARMONY && !strcmp(role, "assistant")) {
-            char *visible = message_text(msgs->items[i], s->tmpl, false, &oom);
+            char *visible = chat_message_text(msgs->items[i], s->tmpl, false, &oom);
             if (oom) break;
             jv *calls = jv_get(msgs->items[i], "tool_calls");
             bool have_calls = calls && calls->type == J_ARR && calls->n;
@@ -1096,31 +1133,8 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
             }
             continue;
         }
-        // Qwen3 also keeps a nonempty thought on an intermediate call.
-        bool replay_reason = (s->tmpl == TMPL_CHATML_THINK && i > last_query &&
-                              (i == msgs->n - 1 ||
-                               *jv_str(jv_get(msgs->items[i], "reasoning_content"), ""))) ||
-                             ((tmpl_qwen35(s->tmpl) || s->tmpl == TMPL_MELLUM) &&
-                              i > last_query) ||
-                             // Qwen 3.6 with preserve_thinking: every turn
-                             (s->tmpl == TMPL_QWEN36 && preserve_thinking == 1) ||
-                              // MiniCPM5, MiMo, Spark and flint write the block
-                              // on every assistant turn; LFM2 on the last one
-                              // only, the 8B's and 24B's revisions on those
-                              // after the last user
-                              s->tmpl == TMPL_MINICPM5 || s->tmpl == TMPL_MIMO ||
-                              tmpl_argkv(s->tmpl) ||
-                              (s->tmpl == TMPL_LFM2 && i == last_assistant) ||
-                              ((s->tmpl == TMPL_LFM2_8B || s->tmpl == TMPL_LFM2_24B) &&
-                               i > last_user) ||
-                              // LFM2's `preserve_thinking or ...`
-                              ((s->tmpl == TMPL_LFM2 || s->tmpl == TMPL_LFM2_24B) &&
-                               preserve_thinking == 1);
-        // Qwen 3.8 keeps every thought unless told not to, then only those
-        // after the last query: an explicit false is not an absent key there
-        if (s->tmpl == TMPL_QWEN38)
-            replay_reason = preserve_thinking != 2 || i > last_query;
-        char *content = message_text(msgs->items[i], s->tmpl, replay_reason,
+        bool replay_reason = chat_replays_thought(s->tmpl, msgs->items[i], i, msgs->n, &pos, preserve_thinking);
+        char *content = chat_message_text(msgs->items[i], s->tmpl, replay_reason,
                                      &oom);
         if (oom) break;
         // OLMo 3 writes every turn, an empty one included (and an assistant turn that is only function_calls)

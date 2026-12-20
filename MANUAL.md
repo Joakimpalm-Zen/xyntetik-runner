@@ -6268,6 +6268,13 @@ Runner refuses hosted tools, MCP/container execution, image/document blocks,
 Completions above), and forced thinking on a model with no reasoning channel.
 It implements protocol translation only; it never executes a tool.
 
+Qwen3, Qwen 3.5 through 3.8, MiniCPM-V 4.7, Mellum and LFM2 use the
+same rules as Chat Completions to decide which earlier assistant
+`thinking` blocks to include. Consecutive thinking fragments are joined
+in order. A turn containing only tool results continues the previous
+query. A new user question after those results starts another query.
+Opaque `redacted_thinking` data stays out of the prompt.
+
 A replayed `tool_use` block and its `tool_result` are serialized in the
 resident model's own tool protocol - the same serializer Chat Completions and
 Responses reach - so a gemma-4, Qwen, ornith, granite-4.2, or muse history is never handed the

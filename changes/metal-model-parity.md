@@ -155,3 +155,5 @@
   parts in Chat Completions, including split tool-result tags.
   Messages and Responses follow the same text-joining rule as Chat
   Completions for Qwen 3.5 through 3.8, Mellum and LFM2.
+  Messages preserves the same earlier reasoning as Chat Completions
+  in Qwen3, Qwen 3.5 through 3.8, MiniCPM-V 4.7, Mellum and LFM2 tool loops.
