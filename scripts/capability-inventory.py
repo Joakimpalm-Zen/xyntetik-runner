@@ -132,6 +132,7 @@ ENV_NAME_RULES = [
                              r"TEST_LOAD_DELAY_MS|TEST_NO_FILE_ID|TEST_NO_INODE|TEST_PARTIAL_SUFFIX$|LORA_INSTALL_FAIL)$")),
     ("execution", re.compile(r"^(ACT_TRACE|ATTN_|CPU_MOE_DEFAULT$|DEBUG_(ACT|ROUTE|TIME|VRAM)$|GPU_FALLBACK$|TEST_CUDA_PLE(_CHECK)?$|"
                              r"KV_|LAYER_SIM$|MLA_|MOE_|MTP_|MV_FUSE$|QSA_|TEST_QSA_PAGED$|TEST_MOE_TRACE_F32$|REPLAY_DIFFS$|SPEC_BATCH$|"
+                             r"TEST_QWEN4_(HOST_DELTA|LORA_LIVE|LORA_TABLE_FAIL)$|"
                              r"TEST_VRAM_FREE_MB$|"
                              # the GPU driver load count, read in main.c (R4.48.70)
                              r"TEST_DRIVER_LOADS$|"
