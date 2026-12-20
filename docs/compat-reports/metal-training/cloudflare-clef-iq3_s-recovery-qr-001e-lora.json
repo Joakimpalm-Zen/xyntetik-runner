@@ -1,0 +1,56 @@
+{
+  "row": "cloudflare-clef-iq3_s-recovery-qr-001e-lora",
+  "token_ids": [
+    7734,
+    264,
+    11346,
+    11,
+    11321,
+    15673,
+    364,
+    264
+  ],
+  "status": "pass",
+  "runner": "1.26.0",
+  "build": {
+    "binary_sha256": "088ec2d2f73e02eaedbe3364d12dae3568744de80000914d6e51d79cefa05e40",
+    "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+    "os": "macos",
+    "arch": "arm64",
+    "flavor": "default",
+    "math": "libc",
+    "commit": "6d722b0ea12ef7c608fd9e9e14e6c37169a53a8b",
+    "dirty": false
+  },
+  "model_sha256": "dafa8752f756f21c941ffee1df6ab93fec499eaeddfea7e5ba5ba601abf747cb",
+  "adapter_sha256": "926a0e45edbc0c6e9d6c6f15c50dc93d20205fb93bfddf0cd43fa40eb10e0b9c",
+  "cpu_adapter_sha256": "926a0e45edbc0c6e9d6c6f15c50dc93d20205fb93bfddf0cd43fa40eb10e0b9c",
+  "device": "metal",
+  "weight_placement": "metal",
+  "tensors_on_device": 497,
+  "tensors_on_cpu": 0,
+  "min_mm_calls": 913,
+  "min_mvt_calls": 497,
+  "loss_cpu": [
+    3.540401,
+    1.367182,
+    0.234217,
+    0.01241
+  ],
+  "loss_metal": [
+    3.540401,
+    1.367182,
+    0.234217,
+    0.01241
+  ],
+  "max_relative_loss_delta": 0.0,
+  "adapter_backend": "metal",
+  "adapter_effect": 7.9383277889355,
+  "adapter_score_delta": 0.0,
+  "reload_gpu_layers": 99,
+  "initial_adapter_sha256": "67e249a6d95c20e1128f4f1ceabde9b1c311988a1154766562c5c44e56380b64",
+  "initial_rank": 16,
+  "initial_adapter_effect": 0.9319286399999989,
+  "update_effect": 8.8702564289355,
+  "date": "2026-12-20"
+}
