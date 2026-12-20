@@ -165,7 +165,20 @@ typedef struct {
     int att_cols;                               // columns of scores `att` holds
     bool mv_q4k_default;   // the fast Q4_K matvec is this model's default:
                            // dense models only (metal_mv_fast_for)
+    // The NextN/MTP head on the device (gpu_mtp_*, a full split of a one-stream model): its block, index n_layer,
+    // runs here over the per-layer tables and KV region the load extended by one (metal_nl); mtp_rows holds the
+    // last forward's final residual rows (host copies: the head pairs each with the next token)
+    bool          mtp;
+    float        *mtp_rows;                       // [n_batch][n_embd]
+    id<MTLBuffer> mtp_in, mtp_cat, mtp_logits;    // [2][64][n_embd] embeddings then h rows; [64][2 n_embd]; [n_vocab]
+    id<MTLBuffer> mtp_enorm, mtp_hnorm, mtp_hdnorm;
 } gpu_t;
+
+// The layers the device's per-layer state covers: the backbone, and the NextN/MTP block when a head is bound (one
+// stream: hyper-connection families run their head on the Qwen4 products route)
+static int metal_nl(const model_t *m) {
+    return m->n_layer + (m->mtp_ready && !m->hyper_conn ? 1 : 0);
+}
 
 static void lora_dev_release(gpu_t *g);
 
@@ -331,7 +344,7 @@ static int metal_kv_region_rows(const model_t *m, int l, int rows) {
 // bounds the count to the device layers (n_layer before the split is known).
 static uint64_t metal_kv_bytes_at(const model_t *m, int layers, int rows) {
     uint64_t b = 0;
-    for (int l = 0; l < layers && l < m->n_layer; l++) {
+    for (int l = 0; l < layers && l < metal_nl(m); l++) {
         if (model_kv_owner(m, l) != l) continue;
         size_t e = (size_t)metal_kv_region_rows(m, l, rows) * (size_t)model_kv_dim(m, l);
         b += (uint64_t)model_k_bytes_of(m, e);
@@ -373,7 +386,7 @@ static void metal_kv_unmap(gpu_t *g, int n_layer) {
 // The new buffers are made before the old ones go, so a failure leaves the
 // mapping as it was.
 static bool metal_kv_map(gpu_t *g, const model_t *m, int rows) {
-    int nl = m->n_layer;
+    int nl = metal_nl(m);
     id<MTLBuffer> *nk = calloc((size_t)nl, sizeof(id)), *nv = calloc((size_t)nl, sizeof(id));
     uint64_t *ik = calloc((size_t)nl, sizeof(uint64_t)), *iv = calloc((size_t)nl, sizeof(uint64_t));
     bool ok = nk && nv && ik && iv;
@@ -489,8 +502,12 @@ static void gpu_release_state(gpu_t *g, int n_layer) {
                              g->dummy, g->tapbuf, g->suppress, g->ple, g->ple_tmp,
                              g->agate, g->dn_qkv, g->dn_z, g->dn_braw,
                              g->dn_araw, g->dn_aux, g->dn_y, g->dn_conv,
-                             g->dn_state };
+                             g->dn_state, g->mtp_in, g->mtp_cat, g->mtp_logits,
+                             g->mtp_enorm, g->mtp_hnorm, g->mtp_hdnorm };
     for (size_t i = 0; i < sizeof(bufs) / sizeof(*bufs); i++) [bufs[i] release];
+    free(g->mtp_rows);
+    g->mtp_rows = NULL;
+    g->mtp = false;
     for (int i = 0; i < METAL_TYPE_SLOTS; i++) [g->p_mv[i] release];
     for (int i = 0; i < METAL_TYPE_SLOTS; i++) [g->p_mm[i] release];
     for (int i = 0; i < METAL_TYPE_SLOTS; i++) [g->p_mvf[i] release];
@@ -612,7 +629,7 @@ static bool gpu_init_fail(model_t *m, gpu_t *g, id<MTLLibrary> lib,
     else
         fprintf(stderr, "gpu: Metal initialization failed — using CPU\n");
     if (lib) [lib release];
-    gpu_release_state(g, m ? m->n_layer : 0);
+    gpu_release_state(g, m ? metal_nl(m) : 0);
     return false;
 }
 
@@ -708,7 +725,7 @@ static void release_buf(id<MTLBuffer> b) {
 // an attention layer's interleaved Q and gate (2 q_dim), as m->ssm_qkv does.
 static bool metal_dn_scratch(gpu_t *g, model_t *m, size_t nb) {
     int q_dim = 0;
-    for (int l = 0; l < m->n_layer; l++)
+    for (int l = 0; l < metal_nl(m); l++)
         if (model_q_dim(m, l) > q_dim) q_dim = model_q_dim(m, l);
     int keydim = m->ssm.state * m->ssm.groups;
     int convdim = 2 * keydim + m->ssm.inner;
@@ -769,7 +786,7 @@ static bool metal_ensure_batch(gpu_t *g, model_t *m, int n) {
     // per-layer maxima anyway so the two sizing sites cannot drift apart
     int q_dim  = m->n_head * m->head_dim;
     int kv_dim = m->n_head_kv * m->head_dim;
-    for (int l = 0; l < m->n_layer; l++) {
+    for (int l = 0; l < metal_nl(m); l++) {
         if (model_q_dim(m, l)  > q_dim)  q_dim  = model_q_dim(m, l);
         if (model_kv_dim(m, l) > kv_dim) kv_dim = model_kv_dim(m, l);
     }
@@ -819,7 +836,7 @@ static bool metal_ensure_batch(gpu_t *g, model_t *m, int n) {
     bool latent = m->n_expert > 0 && m->moe_latent > 0;
     if (m->n_expert > 0) {
         size_t route_slots = nb * (size_t)m->n_expert_used *
-                             (size_t)m->n_layer;
+                             (size_t)metal_nl(m);
         size_t slots = nb * (size_t)m->n_expert_used;
         size_t moe_ff = (size_t)m->n_ff_exp * (m->moe_gemma ? 2u : 1u);
         moe_logits = new_f32_scratch(g->dev, nb * (size_t)m->n_expert);
@@ -835,7 +852,7 @@ static bool metal_ensure_batch(gpu_t *g, model_t *m, int n) {
                                                  ((size_t)m->n_expert + 1)
                                          options:MTLResourceStorageModeShared];
         if (getenv("RUNNER_MOE_TRACE"))
-            moe_trace_logits = new_f32_scratch(g->dev, nb * (size_t)m->n_layer *
+            moe_trace_logits = new_f32_scratch(g->dev, nb * (size_t)metal_nl(m) *
                                                         (size_t)m->n_expert);
         if (shexp) {
             moe_sh  = new_f32_scratch(g->dev, nb * ((size_t)m->n_embd +
@@ -1116,7 +1133,7 @@ static bool metal_moe_supported(const model_t *m) {
     }
     // LatentMoE (Nemotron 3.5 Super and Bolt): the experts run at the latent width between ffn_latent_down and
     // ffn_latent_up (enc_moe_ffn_batch); per-layer expert widths and counts each run at the layer's own
-    for (int l = 0; l < m->n_layer; l++) {
+    for (int l = 0; l < metal_nl(m); l++) {
         const layer_t *ly = &m->layers[l];
         if (ly->is_moe && ly->ffn_latent_down &&
             (!metal_tensor_type_ok(ly->ffn_latent_down, false) || !metal_tensor_type_ok(ly->ffn_latent_up, false)))
@@ -1134,7 +1151,7 @@ static bool metal_moe_supported(const model_t *m) {
     // there is one (Qwen2-MoE, Qwen3.5-MoE) and unscaled when there is none.
     // nemotron_h_moe's gate-less squared-ReLU shared expert runs as its own chain (up, k_relu2, down), the CPU's
     // shexp_project; a gate-less shared expert of any other activation has none.
-    for (int l = 0; l < m->n_layer; l++) {
+    for (int l = 0; l < metal_nl(m); l++) {
         const layer_t *ly = &m->layers[l];
         if (ly->w_up_shexp && !ly->w_gate_shexp && !m->ffn_relu2) {
             ADMIT_SAY( "gpu: a gate-less shared expert has no Metal path yet — using CPU\n");
@@ -1147,7 +1164,7 @@ static bool metal_moe_supported(const model_t *m) {
         ADMIT_SAY( "gpu: this MoE activation has no Metal kernel yet — using CPU\n");
         return false;
     }
-    for (int l = 0; l < m->n_layer; l++) {
+    for (int l = 0; l < metal_nl(m); l++) {
         const layer_t *ly = &m->layers[l];
         if (!ly->is_moe) continue;
         if (ly->moe_split) {
@@ -2488,7 +2505,7 @@ static bool metal_partial_pays(const model_t *m, uint64_t wrapped, char *why, si
     // resident.
     uint64_t weights = m->gf.map_size - metal_host_only_bytes(m);
     // R3.68: the KV the load maps is its first step; each grow checks the rest
-    uint64_t kv = metal_kv_bytes_at(m, m->n_layer, metal_kv_step_rows());
+    uint64_t kv = metal_kv_bytes_at(m, metal_nl(m), metal_kv_step_rows());   // a bound head's block region too
     uint64_t margin = have / 16;             // the OS and scratch beyond the KV
     if (weights + kv + margin > have || wrapped > weights) {
         snprintf(why, whycap, "a split would hold %.2f GB resident (%.2f GB of weights and "
@@ -2601,11 +2618,10 @@ static bool metal_admit(model_t *m) {
     // (gpu_hidden_rows_ok, metal_handoff_boundary), as on CUDA.
     if (m->qwen35) {
         const char *why = m->hyper_conn ? "with hyper-connections (qwen4exp)"
-                        : m->mtp_ready ? "drafting from its MTP head (--mtp)"
                         : m->ssm.inner / m->ssm.v_heads > 256 ? "with a head wider than 256"
                         : m->ssm.conv_kernel - 1 > 8 ? "with a conv window over 8"
                         : NULL;
-        for (int l = 0; !why && l < m->n_layer; l++)
+        for (int l = 0; !why && l < metal_nl(m); l++)
             if (!m->layers[l].recurrent && m->layers[l].bq)
                 why = "with a Q bias";
         if (why) {
@@ -2645,9 +2661,13 @@ static bool metal_admit(model_t *m) {
                 m->arch);
         return false;
     }
-    // every weight matmul must have a kernel for its quant type
+    // every weight matmul must have a kernel for its quant type: the backbone's, and a bound head's (its block's
+    // layer below with the backbone's, its eh_proj and LM head here; its embedding rows are dequantized on the host)
     if (!metal_tensor_type_ok(m->output, false)) return false;
-    for (int l = 0; l < m->n_layer; l++) {
+    if (metal_nl(m) > m->n_layer &&
+        (!metal_tensor_type_ok(m->mtp_eh_proj, false) || !metal_tensor_type_ok(m->mtp_head, false)))
+        return false;
+    for (int l = 0; l < metal_nl(m); l++) {
         layer_t *ly = &m->layers[l];
         if (!ly->wv && !m->v_rmsnorm && !ly->skip_mixer && !(metal_recurrent(m) && ly->recurrent) &&
             !m->deepseek2) {
@@ -2926,8 +2946,10 @@ static bool metal_choose_split(model_t *m, gpu_t *g, id<MTLDevice> dev,
         // only bounds each wrap, which metal_wrap_weights() splits, so it must
         // not clamp this budget.
         uint64_t other = metal_other_bytes(
-            metal_kv_bytes_at(m, m->n_layer, metal_kv_step_rows()),   // R3.68: the first step
+            metal_kv_bytes_at(m, metal_nl(m), metal_kv_step_rows()),   // R3.68: the first step (a head's too)
             m->n_batch, m->n_head, m->n_ctx);
+        if (metal_nl(m) > m->n_layer)
+            other += gpu_metal_mtp_workspace_bytes(m->n_embd, m->n_vocab, m->n_batch);
         metal_weight_limits limits = {
             .working_set = ws_limit,
             .max_buffer = (uint64_t)dev.maxBufferLength,
@@ -3077,8 +3099,8 @@ static uint8_t *metal_kv_host_alloc(size_t bytes, size_t *len) {
 }
 
 static bool metal_alloc_state(model_t *m, gpu_t *g, id<MTLDevice> dev) {
-    size_t k_bytes = model_k_boundary_bytes(m, m->n_layer);
-    size_t v_bytes = model_v_boundary_bytes(m, m->n_layer);
+    size_t k_bytes = model_k_boundary_bytes(m, metal_nl(m));
+    size_t v_bytes = model_v_boundary_bytes(m, metal_nl(m));
     // R3.68: one host allocation per cache, as the CPU path has, and the first
     // step of rows mapped for the device; a forward grows the rest as it needs
     g->kv_host_k = metal_kv_host_alloc(k_bytes, &g->kv_host_k_len);
@@ -3133,7 +3155,7 @@ static bool metal_upload_constants(model_t *m, gpu_t *g, id<MTLDevice> dev) {
     // and a global-scalar size would overrun on the widest one. The per-column
     // scratch takes the same maxima inside metal_ensure_batch().
     int q_dim = m->n_head * m->head_dim;
-    for (int l = 0; l < m->n_layer; l++)
+    for (int l = 0; l < metal_nl(m); l++)
         if (model_q_dim(m, l) > q_dim) q_dim = model_q_dim(m, l);
     g->moe_renorm = m->expert_norm_w ? 1 : 0;
     g->moe_gating = m->expert_gating == EXPERT_GATE_SIGMOID ? 1 : 0;
@@ -3155,13 +3177,13 @@ static bool metal_upload_constants(model_t *m, gpu_t *g, id<MTLDevice> dev) {
         (m->n_suppress > 0 && !metal_buffer_ok(g->suppress)))
         return gpu_init_fail(m, g, nil, "shared constant allocation");
     bool tables = true;
-#define X(t) tables = (g->t = calloc(m->n_layer, sizeof(id))) != NULL && tables;
+#define X(t) tables = (g->t = calloc((size_t)metal_nl(m), sizeof(id))) != NULL && tables;
     METAL_LAYER_TABLES(X)
 #undef X
     if (!tables) return gpu_init_fail(m, g, nil, "per-layer table allocation");
 // g->t[l] from `src`, checked where it is made (layer_const)
 #define LC(t, src, n, need) layer_const(dev, &g->t[l], #t, src, n, need)
-    for (int l = 0; l < m->n_layer; l++) {
+    for (int l = 0; l < metal_nl(m); l++) {
         layer_t *ly = &m->layers[l];
         if (ly->exp_probs_b && !LC(selb, ly->exp_probs_b, (size_t)ly->n_expert, LC_REQUIRED))
             return gpu_init_fail(m, g, nil, "MoE selection bias allocation");
@@ -3317,6 +3339,45 @@ static void metal_publish(model_t *m, gpu_t *g, id<MTLDevice> dev, int gpu_K,
                 ws_limit / 1e9, m->n_layer - gpu_K);
 }
 
+// The device head's own state, once the split is known: a full split with a bound one-stream head (its block's tables
+// and KV region were made with the backbone's: metal_nl). Its three norms as constants, staging for a drain's tile of
+// 64 pairs, its logits apart from the trunk's, and the rows buffer. Anything missing leaves the head off:
+// gpu_mtp_bound is false, model_mtp_ready with it, and an explicit draft request fails closed as before.
+// The device head's buffers per slot, as metal_mtp_init makes them: staging for a drain's tile (64 pairs of embedding
+// and h rows), the concatenated rows, its logits, its three norms, and the host rows buffer the trunk's rows go to
+size_t gpu_metal_mtp_workspace_bytes(int n_embd, int n_vocab, int n_batch) {
+    const size_t E = (size_t)n_embd;
+    return sizeof(float) * (2 * 64 * E + 64 * 2 * E + (size_t)n_vocab + 3 * E + (size_t)n_batch * E);
+}
+
+static void metal_mtp_init(model_t *m, gpu_t *g, id<MTLDevice> dev, int gpu_K) {
+    g->mtp = false;
+    if (metal_nl(m) == m->n_layer || gpu_K < m->n_layer) return;
+    if (g->layernorm || g->norm_groups > 1) {   // the head's norms are plain RMSNorms (model.c mtp_inputs, mtp_head)
+        fprintf(stderr, "gpu: the MTP head is not on the metal backend for this norm layout; drafts from it are off\n");
+        return;
+    }
+    const size_t E = (size_t)m->n_embd;
+    g->mtp_enorm = f32_buf(dev, m->mtp_enorm_w, E);
+    g->mtp_hnorm = f32_buf(dev, m->mtp_hnorm_w, E);
+    g->mtp_hdnorm = f32_buf(dev, m->mtp_head_norm_w ? m->mtp_head_norm_w : m->out_norm_w, E);
+    g->mtp_in = new_f32_scratch(dev, 2 * 64 * E);
+    g->mtp_cat = new_f32_scratch(dev, 64 * 2 * E);
+    g->mtp_logits = new_f32_scratch(dev, (size_t)m->n_vocab);
+    g->mtp_rows = calloc((size_t)m->n_batch * E, sizeof(float));
+    g->mtp = metal_buffer_ok(g->mtp_enorm) && metal_buffer_ok(g->mtp_hnorm) && metal_buffer_ok(g->mtp_hdnorm) &&
+             metal_buffer_ok(g->mtp_in) && metal_buffer_ok(g->mtp_cat) && metal_buffer_ok(g->mtp_logits) &&
+             g->mtp_rows != NULL;
+    if (!g->mtp) {
+        fprintf(stderr, "gpu: the MTP head's device buffers could not be made; drafts from it are off\n");
+        return;
+    }
+    if (getenv("RUNNER_DEBUG_VRAM"))   // what was allocated, beside the fit's estimate (metal_mtp_workspace_bytes)
+        fprintf(stderr, "Metal MTP head workspace: %zu bytes per slot\n",
+                (size_t)(g->mtp_in.length + g->mtp_cat.length + g->mtp_logits.length + g->mtp_enorm.length +
+                         g->mtp_hnorm.length + g->mtp_hdnorm.length) + sizeof(float) * (size_t)m->n_batch * E);
+}
+
 // R22.11 PR 3a: the backend's answer to "would you take this model", from the admission gpu_init itself makes
 // (metal_admit, every refusal that needs no device), opening no device; quiet unless `say`
 bool gpu_takes(const model_t *m, bool say) {
@@ -3356,12 +3417,12 @@ bool gpu_init(model_t *m) {
         // folds, through a seam no gate has measured
         fprintf(stderr, "gpu: '%s' fits only %d of %d layers on the metal backend; "
                 "a partial split is not served — using CPU\n", m->arch, gpu_K, m->n_layer);
-        gpu_release_state(g, m->n_layer);
+        gpu_release_state(g, metal_nl(m));
         return false;
     }
     if (!metal_place_weights(m, g, dev, wlen, page)) return false;
     metal_twin_shape_probe(g, m);
-    g->kv_layers = gpu_K;
+    g->kv_layers = gpu_K == m->n_layer ? metal_nl(m) : gpu_K;   // a head's block region on a full split
     if (!metal_alloc_state(m, g, dev)) return false;
     if (m->kv_tap && m->kv_tap->buf) {   // R6.161.1 test seam: the harness's buffer, page-aligned
         size_t tb = (size_t)m->n_layer * (size_t)m->kv_tap->n_pos * 2u * (size_t)m->kv_tap->stride * sizeof(float);
@@ -3372,6 +3433,7 @@ bool gpu_init(model_t *m) {
     }
     if (!metal_upload_constants(m, g, dev)) return false;
     metal_publish(m, g, dev, gpu_K, wlen, ws_limit);
+    metal_mtp_init(m, g, dev, gpu_K);
     return true;
     }
 }
@@ -4105,12 +4167,37 @@ bool gpu_recurrent_rollback(model_t *m) {
     return true;
 }
 bool gpu_recurrent_restore_row(model_t *m, int r) { (void)m; (void)r; return false; }
-bool gpu_mtp_bound(const model_t *m) { (void)m; return false; }
-bool gpu_mtp_note_row(model_t *m, int row) { (void)m; (void)row; return false; }
-bool gpu_mtp_queue_pending(model_t *m, int slot) { (void)m; (void)slot; return false; }
-bool gpu_mtp_reset(model_t *m, int pos) { (void)m; (void)pos; return false; }
-bool gpu_mtp_run(model_t *m, bool chained, int slot0, const int32_t *tok, int n, int pos, bool want_logits) {
-    (void)m; (void)chained; (void)slot0; (void)tok; (void)n; (void)pos; (void)want_logits; return false;
+// ---- NextN/MTP head on the device -------------------------------------------------------------------------------
+// The CPU head's twin (model.c mtp_run) for a one-stream model whose trunk runs whole here, as CUDA's (cuda.c
+// gpu_mtp_*): per queued pair (h, tok) the input [enorm(embed(tok)) ; hnorm(h)] is projected by eh_proj into the
+// block's residual rows, the block runs through metal_fwd_layer at index n_layer (its own KV region, its experts on
+// the device), and the head norm and LM head give the logits; the head-normed last row is the next chained step's h.
+// Memory is unified, so the hidden rows the head pairs are host copies of the trunk's final residual rows
+// (metal_mtp_save_rows after each forward) filed into the host queue model.c keeps; the head's logits have their own
+// buffer (the trunk's are still the caller's). Hyper-connection families run their head on the Qwen4 products route.
+bool gpu_mtp_bound(const model_t *m) {
+    const gpu_t *g = m ? (const gpu_t *)m->gpu : NULL;
+    return g && g->mtp && m->mtp_ready && !m->hyper_conn && m->gpu_layers >= m->n_layer;
+}
+
+bool gpu_mtp_note_row(model_t *m, int row) {
+    gpu_t *g = (gpu_t *)m->gpu;
+    if (!gpu_mtp_bound(m) || row < 0 || row >= m->n_batch || !m->mtp_pending) return false;
+    memcpy(m->mtp_pending, g->mtp_rows + (size_t)row * m->n_embd, sizeof(float) * (size_t)m->n_embd);
+    return true;
+}
+
+bool gpu_mtp_queue_pending(model_t *m, int slot) {
+    if (!gpu_mtp_bound(m) || slot < 0 || slot >= m->n_batch || !m->mtp_h || !m->mtp_pending) return false;
+    memcpy(m->mtp_h + (size_t)slot * m->mtp_hw, m->mtp_pending, sizeof(float) * (size_t)m->mtp_hw);
+    return true;
+}
+
+// model.c's reset drops the queue and, at position 0, zeroes the pending h: the device holds nothing else of the
+// head's (its KV rows are rewritten from the reset position on)
+bool gpu_mtp_reset(model_t *m, int pos) {
+    (void)pos;
+    return gpu_mtp_bound(m);
 }
 
 // Metal has no batched-decode kernels yet, so it declines the microbatch and
@@ -4420,7 +4507,7 @@ void gpu_free(model_t *m) {
         m->ssm_state_mem = NULL;
         m->ssm_state_backend = false;
     }
-    gpu_release_state(g, m->n_layer);
+    gpu_release_state(g, metal_nl(m));
     }
     // RUNNER_TEST_METAL_HELD_AFTER_FREE (a gate arm): the bytes this
     // process's Metal device still holds once the model is released and the
@@ -4465,6 +4552,13 @@ static void metal_handoff_boundary(model_t *m, int n) {
 // step's bits, and n > 1 takes other kernels than a decode step, so the round
 // runs as its solo steps in order, each writing its KV row before the next
 // reads it; the rows' logits (or a split's boundary activations) are kept.
+// After a device forward: its final residual rows (g->x, before the output norm), filed at row `at` of the rows the
+// head pairs with the next tokens (gpu_mtp_note_row); the head's own runs overwrite g->x, never these
+static void metal_mtp_save_rows(gpu_t *g, const model_t *m, int at, int n) {
+    if (!g->mtp || at < 0 || n < 1 || at + n > m->n_batch) return;
+    memcpy(g->mtp_rows + (size_t)at * m->n_embd, g->x.contents, sizeof(float) * (size_t)n * m->n_embd);
+}
+
 static float *metal_forward_rows(model_t *m, const int32_t *tokens, int n, int pos,
                                  bool partial) {
     gpu_t *g = (gpu_t *)m->gpu;
@@ -4475,6 +4569,7 @@ static float *metal_forward_rows(model_t *m, const int32_t *tokens, int n, int p
     for (int c = 0; c < n; c++) {
         lg = gpu_forward_native_batch(m, tokens + c, 1, pos + c);
         if (!lg) { free(rows); return NULL; }
+        metal_mtp_save_rows(g, m, c, 1);
         if (partial || (m->want_hidden && !m->hyper_conn))
             memcpy(m->x + (size_t)c * m->n_embd, g->x.contents,
                    sizeof(float) * (size_t)m->n_embd);
@@ -4512,6 +4607,7 @@ bool gpu_forward_batch(model_t *m, const int32_t *tokens, int n, int pos,
     float *lg = rows ? metal_forward_rows(m, tokens, n, pos, partial)
                      : gpu_forward_native_batch(m, tokens, n, pos);
     if (!lg) return false;
+    if (!rows) metal_mtp_save_rows((gpu_t *)m->gpu, m, 0, n);
     metal_replay_flush((gpu_t *)m->gpu);
     if (partial) {
         if (!rows) metal_handoff_boundary(m, n);
@@ -6155,6 +6251,96 @@ static float *gpu_forward_native_batch(model_t *m, const int32_t *tokens,
 }
 
 
+// n queued pairs (h from model.c's queue at slot0, or the chained hidden m->mtp_hid when `chained`) at positions
+// pos..pos+n-1: the block's KV rows written, and with want_logits the last row's head logits in m->mtp_logits and its
+// head-normed hidden in m->mtp_hid. The router's replay table and the adapter's deltas index the backbone's layers,
+// so neither is bound for the block (the CPU head reads neither for it). Counted per run and row.
+static _Atomic unsigned long metal_mtp_runs, metal_mtp_rows, metal_mtp_failed;
+unsigned long gpu_metal_mtp_runs(unsigned long *rows, unsigned long *failed) {
+    if (rows) *rows = metal_mtp_rows;
+    if (failed) *failed = metal_mtp_failed;
+    return metal_mtp_runs;
+}
+
+bool gpu_mtp_run(model_t *m, bool chained, int slot0, const int32_t *tok, int n, int pos, bool want_logits) {
+    @autoreleasepool {
+    gpu_t *g = (gpu_t *)m->gpu;
+    if (!gpu_mtp_bound(m) || n < 1 || n > 64 || (chained && n != 1) || pos < 0 || pos > m->n_ctx - n ||
+        slot0 < 0 || slot0 > m->n_batch - n || !tok || (chained ? !m->mtp_hid : !m->mtp_h))
+        return false;
+    char why[256];
+    if (model_test_mtp_head_fail() || !gpu_kv_reserve(m, pos + n, why, sizeof why) ||
+        !metal_kv_covers(g, pos + n) || !metal_ensure_batch(g, m, n)) {
+        metal_mtp_failed++;
+        return false;
+    }
+    if (m->layers[m->n_layer].is_moe) {
+        // Both the selected experts and the optional trace are indexed by absolute layer.
+        size_t rows = (size_t)n * (size_t)(m->n_layer + 1);
+        size_t slots = rows * m->n_expert_used;
+        if (g->moe_sel.length < slots * sizeof(int) || g->moe_selw.length < slots * sizeof(float) ||
+            (g->moe_trace_logits && g->moe_trace_logits.length < rows * m->n_expert * sizeof(float))) {
+            fprintf(stderr, "gpu: MTP router buffers do not cover the predictor block\n");
+            metal_mtp_failed++;
+            return false;
+        }
+    }
+    const int E = m->n_embd, nv = m->n_vocab;
+    float *in = (float *)g->mtp_in.contents;
+    const size_t ers = ggml_row_size(m->mtp_embd->type, E);
+    for (int b = 0; b < n; b++) {
+        int32_t id = tok[b] < 0 || tok[b] >= nv ? 0 : tok[b];
+        float *er = in + (size_t)b * E;
+        dequant_row(m->mtp_embd->type, (const uint8_t *)m->mtp_embd->data + (size_t)id * ers, er, E);
+        if (m->mtp_embd->scale != 1.0f)
+            for (int i = 0; i < E; i++) er[i] *= m->mtp_embd->scale;
+    }
+    const float *h = chained ? m->mtp_hid : m->mtp_h + (size_t)slot0 * m->mtp_hw;
+    memcpy(in + (size_t)64 * E, h, sizeof(float) * (size_t)n * E);
+    int q_dim = m->n_head * m->head_dim, kv_dim = m->n_head_kv * m->head_dim;
+    int xdim = q_dim > E ? q_dim : E;
+    // A KV tap is sized for the trunk only, as are replay and LoRA.
+    id<MTLBuffer> tap = g->tapbuf;
+    g->tapbuf = nil;
+    id<MTLBuffer> replay = g->replay_tab;
+    id<MTLBuffer> *lora_a = g->lora_a;
+    g->replay_tab = nil;
+    g->lora_a = NULL;
+    g->route_pos = pos;
+    id<MTLCommandBuffer> cb = [g->queue commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    // [enorm(e) ; hnorm(h)] per pair, then eh_proj over the pairs into the block's residual rows
+    enc_rmsnorm_n(g, e, g->mtp_in, 0, g->mtp_cat, 0, g->mtp_enorm, E, m->rms_eps, n, E, 2 * E);
+    enc_rmsnorm_n(g, e, g->mtp_in, foff((size_t)64 * E), g->mtp_cat, foff((size_t)E), g->mtp_hnorm, E,
+                  m->rms_eps, n, E, 2 * E);
+    enc_mv_n(g, e, m, m->mtp_eh_proj, g->mtp_cat, 0, g->x, 0, 2 * E, E, nil, n, 2 * E, E);
+    metal_fwd F = { m, g, cb, e, n, pos, E, q_dim, kv_dim, xdim, m->n_layer, false, 0, 0, false };
+    bool ok = metal_fwd_layer(&F, m->n_layer);
+    if (ok && want_logits) {
+        enc_rmsnorm_n(g, F.e, g->x, foff((size_t)(n - 1) * E), g->xb, 0, g->mtp_hdnorm, E, m->rms_eps, 1, E, E);
+        enc_mv(g, F.e, m, m->mtp_head, g->xb, 0, g->mtp_logits, 0, E, nv, nil);
+    }
+    [F.e endEncoding];
+    [F.cb commit];
+    [F.cb waitUntilCompleted];
+    g->tapbuf = tap;
+    g->replay_tab = replay;
+    g->lora_a = lora_a;
+    if (!ok || metal_command_failed(F.cb) || g->bind_failed) {
+        fprintf(stderr, "gpu: the MTP head's device run failed; drafts from it stop\n");
+        metal_mtp_failed++;
+        return false;
+    }
+    if (want_logits) {
+        memcpy(m->mtp_logits, g->mtp_logits.contents, sizeof(float) * (size_t)nv);
+        memcpy(m->mtp_hid, g->xb.contents, sizeof(float) * (size_t)E);
+    }
+    metal_mtp_runs++;
+    metal_mtp_rows += (unsigned long)n;
+    return true;
+    }
+}
+
 // default-ON env switch: unset means on; "0"/"off" disables.
 static bool metal_env_default_on(const char *name) {
     const char *v = getenv(name);
@@ -6522,6 +6708,7 @@ bool gpu_kv_reserve(model_t *m, int rows, char *why, size_t cap) {
     uint64_t have = metal_test_seam("RUNNER_TEST_RAM_AVAILABLE_MB", plat_ram_available_bytes(),
                                     "available RAM");
     uint64_t ws = g->kv_wlen + metal_other_bytes(next, m->n_batch, m->n_head, m->n_ctx);
+    if (g->mtp) ws += gpu_metal_mtp_workspace_bytes(m->n_embd, m->n_vocab, m->n_batch);
     const char *fa = getenv("RUNNER_TEST_METAL_KV_GROW_FAILS_AT");
     bool forced = fa && *fa && want >= strtoll(fa, NULL, 10);
     bool ram = !have || add + have / 16 > have, wset = ws > g->kv_ws_limit;
@@ -6536,7 +6723,7 @@ bool gpu_kv_reserve(model_t *m, int rows, char *why, size_t cap) {
         snprintf(g->kv_why, sizeof g->kv_why, "%s", why);
         g->kv_refused = true;
         g->kv_refused_rows = (int)want;
-        metal_kv_unmap(g, m->n_layer);
+        metal_kv_unmap(g, metal_nl(m));
         return false;
     }
     g->kv_grows++;

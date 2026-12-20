@@ -5982,6 +5982,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_metal_moe_batch.py \
     tests/test_metal_mv_default.py \
     tests/test_metal_qwen4.py \
+    tests/test_metal_qwen_mtp.py \
     tests/test_metal_split_budget.py \
     tests/test_metal_split_layout.py \
     tests/test_metal_train_smoke.py \

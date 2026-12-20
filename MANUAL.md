@@ -279,7 +279,7 @@ directory, or a size that is not a whole byte count, is refused whole):
 
 # Speculative decoding: draft model, MTP head, or prompt lookup.
 ./runner -m big.gguf --draft small.gguf -p "Continue this code"
-./runner -m qwen3.5-4b-mtp.gguf --draft mtp --gpu off -p "Continue this code"
+./runner -m qwen3.5-4b-mtp.gguf --draft mtp -p "Continue this code"
 ./runner -m trunk.gguf --draft mtp:trunk-mtp.gguf -p "Continue this code"
 ./runner -m model.gguf --draft lookup -f transcript.txt -p "Summarize the text above"
 ```
@@ -1563,7 +1563,7 @@ merely dense matvec/matmul support.
 | `stablelm` | StableLM 2 uses LayerNorm with learned weights and biases, plus Q, K and V biases. CPU and Metal support inference and LoRA training. Metal stores each LayerNorm weight and bias together and runs the training weight products with `--train-gpu`. CUDA builds serve StableLM on the CPU. |
 | `mistral3` | Ministral 3, Devstral Small 2 and Magistral Small 1.2 (text). Runner applies the attention temperature `1 + beta * ln(1 + floor(pos / original_context))` to Q after RoPE in every layer. This requires the original context length. YaRN reads `rope.scaling.yarn_log_multiplier`. On Metal, `tests/test_mistral3.py` checks batched scoring across temperature changes, serving an adapter and four LoRA updates against CPU. The F32, Q8_0, Q4_K and Q6_K fixtures exercise scoring and training. |
 | `qwen2`, `qwen3` | QKV-bias and per-head-QK-norm variants. |
-| `qwen35` | Dense Qwen3.5/3.8/Ornith Gated DeltaNet plus full attention; CPU, CUDA and Metal. On Metal the whole model runs on the device (its logits within reduction-order rounding of the CPU's, `make test-metal-qwen35`, and Qwen3.5-0.8B Q8_0's greedy text identical); a model that does not fit whole or drafts with `--mtp` runs on the CPU there, and an adapter runs on the device with the model. Qwen3.8-27B (tokenizer 0/721 after the `qwen35` rule learned `[\p{L}\p{M}]+` runs; its NextN block feeds `--draft mtp`; its own `qwen38` chat template with the reasoning-effort preamble, `reasoning_effort` xhigh/medium/low honoured); evidence in `docs/granite-42-qwen38-cert-2026-09-06.md`. CPU recurrent folds support speculative decode, grammar fast-forward, and exact shared-prefix restore. A recurrent instance forks an exact shared-prefix hit on the CPU and on CUDA, where the device fold moves through the host (R4.26.7; checked live on Qwen3.5-4B, the forked answer identical to a cold one); its own turn mark resumes the next request at the prompt boundary on CPU and CUDA alike; a CUDA-resident recurrent layer runs speculative decode (per-row recurrent checkpoints restore a partially accepted round) and declines grammar fast-forward; a Metal-resident one runs speculative decode by rolling back to the round's start and re-folding the kept rows (`--draft lookup`; its rows byte-identical to plain decoding, `make test-metal-qwen35`). |
+| `qwen35` | Dense Qwen3.5/3.8/Ornith Gated DeltaNet plus full attention; CPU, CUDA and Metal. On Metal the whole model runs on the device (its logits within reduction-order rounding of the CPU's, `make test-metal-qwen35`, and Qwen3.5-0.8B Q8_0's greedy text identical); a model that does not fit whole runs on the CPU there. With full offload, the adapter and a single NextN draft block can run on Metal. Qwen3.8-27B (tokenizer 0/721 after the `qwen35` rule learned `[\p{L}\p{M}]+` runs; its NextN block feeds `--draft mtp`; its own `qwen38` chat template with the reasoning-effort preamble, `reasoning_effort` xhigh/medium/low honoured); evidence in `docs/granite-42-qwen38-cert-2026-09-06.md`. CPU recurrent folds support speculative decode, grammar fast-forward, and exact shared-prefix restore. A recurrent instance forks an exact shared-prefix hit on the CPU and on CUDA, where the device fold moves through the host (R4.26.7; checked live on Qwen3.5-4B, the forked answer identical to a cold one); its own turn mark resumes the next request at the prompt boundary on CPU and CUDA alike; a CUDA-resident recurrent layer runs speculative decode (per-row recurrent checkpoints restore a partially accepted round) and declines grammar fast-forward; a Metal-resident one runs speculative decode by rolling back to the round's start and re-folding the kept rows (`--draft lookup`; its rows byte-identical to plain decoding, `make test-metal-qwen35`). |
 | `qwen35moe` | Qwen3.5 and Qwen3.6-35B-A3B and the models built on them (Ornith-1.5-35B-A3B, Sage-A1.5, occamy-1.0, MiniCPM-V-4.7-35B-A3B's language model): `qwen35`'s Gated DeltaNet and gated attention with 256 routed experts (softmax, top-8, renormalized) and a sigmoid-gated shared expert on every block. CPU, CUDA and Metal. CUDA since R4.27 A2: `make test-cuda-qwen35moe` holds it to the CPU's logits at 1e-5 on toy models, and Qwen3.6-35B-A3B's file runs with every block on the device ([the record](docs/compat-reports/qwen35moe-cuda-2026-11-05/README.md)). The Metal gate checks full and partial rotary embeddings, including Q8_0 and Q4_K expert projections (`make test-metal-qwen35moe`). [Ornith Q8_0](docs/compat-reports/metal-training/ornith-1.5-35b-a3b-q8_0/README.md) runs all 40 blocks on Metal but exceeds the publisher divergence limit on CPU and Metal over 2,000 positions. See the [support table](docs/model-support.md#overview) for individual files. Its NextN block (an attention block with the trunk's MoE FFN) feeds `--mtp`. LoRA training on the CPU and with `--train-gpu` on Metal: adapters on the Gated DeltaNet projections and the attention, the backward through the frozen router, experts and gated shared expert (`make test-gates-core-run`'s finite-difference lines with routing pinned; `tests/test_qwen35moe_train.py`). Checked against transformers' float32 `Qwen3_5MoeForCausalLM` on a converted random model ([the record](docs/compat-reports/qwen35moe-toy-2026-10-30/README.md)); file rows follow. |
 | `clef` | Cloudflare's Clef decision models (Cloudflare/clef on Qwen3.8-27B, Cloudflare/clef-flash on Qwen3.5-9B): the `qwen35` backbone plus the joint schema head, served at `POST /v1/systemone` and `--systemone FILE` ([Clef decisions](#clef-decisions-v1systemone)). Text input only; a request with images or videos is refused. Gold against the publisher's `joint_schema_model.py` in `docs/clef-admission-2026-10-16.md`. |
 | `qwen4exp` | Qwen3.8-Flash-Next and Qwen4-35B-A3B text exports: hyper-connection streams in place of the norms, the PLE n-gram block, Gated DeltaNet (its output gated by sigmoid), gated attention with Qwen4's sparse attention (QSA) on CPU and CUDA (including paged sparse-attention K/V when VRAM is tight and sparse attention on the MTP draft head matching CPU), 256 experts top-8 with a gated shared expert. A text export of a checked geometry (Qwen4-35B-A3B) runs unasked on both CPU and CUDA up to 33,215 tokens; any other geometry, or a device backend without checked QSA, stays behind `RUNNER_ALLOW_UNVERIFIED_QWEN4` until its own check. Opt-in Metal also runs weight products, attention, and the DeltaNet recurrence. See Qwen4 below. |
@@ -1709,10 +1709,13 @@ implemented, as above - the architectures are not admitted; `deepseek2` and its
 multi-head latent attention are admitted, see its row);
 Prism ML's rotated-basis ternary files (`prism.hadamard.*`, the
 Ternary-Bonsai-2 GGUFs: refused at load, since they would run but answer with
-garbage without the runtime rotation); Mamba/Jamba; MTP/NextN draft-head consumption on Metal, on a partial CUDA
-split, or with more than one predictor block (`--draft mtp` serves the single-block
-case on the CPU and on CUDA with the whole trunk on the device; without the
-flag the tensors load and are skipped, so dense decoding is unchanged);
+garbage without the runtime rotation); Mamba/Jamba; MTP/NextN draft-head consumption on a partial CUDA
+split or with more than one predictor block (`--draft mtp` serves the single-block
+case on the CPU, on CUDA with the whole trunk on the device, and on Metal: the
+head's block on the device beside a whole-model trunk, or on the Qwen4 products
+route with its projections and attention on Metal; the run's `mtp-head:` line
+counts where the head's work ran, the host's share and failures included; without
+the flag the tensors load and are skipped, so dense decoding is unchanged);
 OMS model signatures by the certificate or keyless (Fulcio/Rekor) methods, or
 with shard or BLAKE serialization (reported as unsupported, never as
 verified); full GBNF; image/document inputs;
@@ -3141,10 +3144,12 @@ Draft from the model's own NextN/MTP predictor block instead of a second model.
 Single-model serving preserves the head and draft width after `/unload`, `keep_alive:
 0`, and TTL expiry. The export must declare exactly one block
 (`<arch>.nextn_predict_layers = 1`, as the MTP-preserved Qwen3.5/3.6 GGUFs do); the head
-runs on the CPU, and on CUDA when the whole trunk is on the device (a partial split is
-refused with an error naming `--gpu off`), on dense-attention or Gated DeltaNet
-backbones. The output is the plain path's on every backend: the head only proposes,
-the target's verify walk decides, and each verify row is a single decode step's bits
+runs on the CPU or with the whole trunk on CUDA or Metal for supported
+dense-attention and Gated DeltaNet backbones. A partial CUDA split is refused.
+On the Qwen4 Metal route, the host coordinates the head and Metal can compute
+its projections and attention. Check the `mtp-head:` summary for work on each
+device and failed runs. The head proposes tokens and the target verifies them.
+Each verify row is a single decode step's bits
 (see [`--draft`](#cli-draft)). Measured 2026-09-02 on Qwen3.5-4B Q8_0 (32
 threads, AVX-512): 1.17x decode on code and parity on prose at `--draft-k 1` on
 the default f32 route, acceptance 75-94% for the first draft; wider windows lose
@@ -3943,8 +3948,10 @@ tensors and the f32 tables made from them included.
 Pass `--mtp` for a built-in predictor or `--mtp-file HEAD.gguf` for a companion
 predictor, just as for a load. The fit reads only the headers, charges the
 companion's additional tensors (shared tensor names use the trunk's copy), and
-includes the head's cache and device buffers. MTP can draft on the CPU or with
-a full CUDA offload, not a partial CUDA split. If the requested cache format
+includes the head's cache. When the whole model and head run on Metal,
+`metal_mtp_workspace_bytes` totals the head's staging, logits, norms and row
+buffers across all slots. A host head needs no Metal workspace.
+MTP can draft on the CPU, on Metal or with full CUDA offload. If the requested cache format
 and slot count leave only some CUDA layers on the card, the fit says
 `WILL NOT LOAD` and exits 1, even when host RAM is sufficient. Try fewer
 `--parallel` slots, a smaller `-c`, `--gpu off`, or omit MTP. A split with no

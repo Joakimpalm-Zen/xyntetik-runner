@@ -650,7 +650,8 @@ typedef struct {
     // x on the host (model_hidden_states): a fully offloaded backend
     // copies its rows back as a partial split hands over its boundary
     bool   want_hidden;
-    bool   mtp_ready;        // head bound; drafts available (CPU, full CUDA)
+    bool   mtp_ready;        // head bound, including its extra layer of tables and KV
+    bool   mtp_alloc_failed; // lazy scratch allocation failed, keep the bound layout for teardown
     bool   mtp_external;     // the block came from --mtp-file, not the trunk
     gguf_tensor *mtp_eh_proj;   // [2*n_embd, n_embd]  concat(enorm e, hnorm h)
     float *mtp_enorm_w, *mtp_hnorm_w, *mtp_head_norm_w;
@@ -1950,6 +1951,7 @@ typedef struct {
     uint64_t hot;                // streamed per token, excluding gathered/unrouted rows
     uint64_t cpu_mv_bytes;       // one pool shared by all server slots
     uint64_t qwen4_metal_workspace; // private unified-memory buffers, per slot
+    uint64_t metal_mtp_workspace;   // the Metal device head's buffers (gpu_mtp_*), per slot
     uint64_t kv_f16_per_tok, kv_q8_per_tok, kv_fp4_per_tok, kv_k8v4_per_tok;
     uint64_t kv_f16, kv_q8, kv_fp4, kv_k8v4; // at n_ctx; 0 when that KV format is illegal
     uint64_t available;          // RAM available now, 0 = could not tell
@@ -2438,6 +2440,8 @@ const float *model_hidden_row(const model_t *m, int b);
 // the h for the following chained step. model_mtp_reset(pos) drops the queue
 // and restarts at `pos` (pos == 0 also zeroes the pending h).
 bool         model_mtp_ready(const model_t *m);
+void         model_mtp_route_report(const model_t *m);   // where the head's work ran (stderr, once per run)
+bool         model_test_mtp_head_fail(void);   // TEST-ONLY: RUNNER_TEST_MTP_HEAD_FAIL's seam
 int          model_mtp_position(const model_t *m); // pairs fed so far
 void         model_mtp_reset(model_t *m, int pos);
 bool         model_mtp_feed(model_t *m, int32_t tok);

@@ -839,6 +839,8 @@ typedef struct gpu_ink2 gpu_ink2;
 unsigned long gpu_metal_product_dispatches(void);
 unsigned long gpu_metal_qwen4_attn_dispatches(void);
 unsigned long gpu_metal_qwen4_dn_dispatches(void);
+unsigned long gpu_metal_mtp_runs(unsigned long *rows, unsigned long *failed);   // the device head's runs in this process
+size_t     gpu_metal_mtp_workspace_bytes(int n_embd, int n_vocab, int n_batch);   // its buffers, per slot
 typedef struct {
     size_t project_x, project_y, dn_x, dn_y, query_row, heads;
 } gpu_qwen4_scratch_shape;

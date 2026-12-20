@@ -1050,6 +1050,7 @@ typedef struct { uint64_t *kv_dim; bool *is_qsa; uint64_t n_head, head_dim_max, 
                  bool qsa, qsa_all_attn;
 #ifdef RUNNER_GPU_METAL
                  gpu_qwen4_scratch_shape metal_scratch;
+                 bool metal_mtp; int mtp_embd, mtp_vocab;   // a head the Metal device runs (gpu_mtp_*), its widths
 #endif
                  bool moe_host_default, inference_gated, geometry_unchecked, device_admits; char head_why[200]; } fit_geom;
 
@@ -1211,6 +1212,12 @@ static bool fit_geometry(gguf_file *g, bool mtp, const char *mtp_path, bool mtp_
     model_gpu_odd_head_why(&pm, o->head_why, sizeof o->head_why);
 #ifdef RUNNER_GPU_METAL
     if (gpu_qwen4_metal_requested(&pm)) o->metal_scratch = gpu_qwen4_metal_scratch_shape(&pm, g);
+    // a bound one-stream head runs on the device beside a whole-model Metal trunk (its buffers: metal_mtp_init)
+    if (pm.mtp_ready && !pm.hyper_conn && gpu_takes(&pm, false)) {
+        o->metal_mtp = true;
+        o->mtp_embd = pm.n_embd;
+        o->mtp_vocab = pm.n_vocab;
+    }
 #endif
     model_free_weights(&pm);
     return true;
@@ -1348,6 +1355,8 @@ bool model_fit_report(gguf_file *g, int n_ctx_want, int n_batch_want,
 #ifdef RUNNER_GPU_METAL
     if (gpu_mode == GPU_AUTO)
         out->qwen4_metal_workspace = gpu_qwen4_metal_scratch_bytes(geo.metal_scratch, out->n_ctx, out->n_batch);
+    if (gpu_mode == GPU_AUTO && geo.metal_mtp)
+        out->metal_mtp_workspace = gpu_metal_mtp_workspace_bytes(geo.mtp_embd, geo.mtp_vocab, out->n_batch);
 #endif
     if (geo.qsa) {
         qsa_kv_plan qp = model_qsa_kv_plan((uint64_t)geo.qsa_slots, (uint64_t)out->n_ctx,
@@ -2825,7 +2834,8 @@ model_fit_decision model_fit_decide(const model_fit *f, bool device) {
         if (device ? f->gpu_layers[k] < 0 : k != FIT_KV_F16 && !kv[k]) continue;
         if (device && f->mtp && f->gpu_layers[k] > 0 && f->gpu_layers[k] < f->n_layer) continue;
         uint64_t need = device ? f->host_need[k] :
-            f->hot + (kv[k] + f->qsa_index_bytes + f->qwen4_metal_workspace) * slots + f->cpu_mv_bytes;
+            f->hot + (kv[k] + f->qsa_index_bytes + f->qwen4_metal_workspace + f->metal_mtp_workspace) * slots +
+            f->cpu_mv_bytes;
         if (need <= d.budget_bytes) {
             d.code = k == FIT_KV_F16 ? FIT_FITS : FIT_FITS_WITH_KV;
             d.kv_format = k;
@@ -9771,6 +9781,13 @@ static const float *mv_xsums(const gguf_tensor *w, const float *x, int n_in,
 // chunks) see the same values.
 static _Thread_local model_t *t_mv_dev;
 static _Thread_local model_t *t_mv_metal;
+// The NextN/MTP head's share of the Qwen4 products route, counted at the work (mtp_run sets the scope): its products
+// on Metal and those the host computed (a declined product: a tensor outside every wrapped mapping, a host-resident
+// expert), and its block's attention on Metal or on the host. A head that fell to the host is never counted as the
+// device's: model_mtp_route_report says where the head ran from these, not from the route.
+static _Thread_local bool t_mtp_scope;
+static _Atomic unsigned long mtp_metal_proj, mtp_host_proj, mtp_metal_attn, mtp_host_attn;
+static _Atomic unsigned long mtp_host_runs, mtp_host_failed;   // the host head's runs (mtp_run), and failed ones
 static model_t *mv_metal_scope(model_t *m) {
     model_t *previous = t_mv_metal;
     t_mv_metal = m && m->metal_products ? m : NULL;
@@ -9795,6 +9812,10 @@ static void matvec_b(tpool *tp, float *y, int y_stride, const gguf_tensor *w,
     if (t_mv_metal) {
         int result = gpu_qwen4_metal_mm(t_mv_metal, w, x, x_stride, y, y_stride,
                                        n_in, n_out, bias, n_batch);
+        if (t_mtp_scope && result >= 0) {
+            if (result > 0) mtp_metal_proj++;
+            else mtp_host_proj++;   // declined: the host computes it below
+        }
         if (result > 0) return;
         if (result < 0) {
             if (!t_mv_failed) fprintf(stderr, "error: Qwen4 Metal projection of %s failed\n", w->name);
@@ -10833,6 +10854,10 @@ static int route_kernels(char *out, int cap) {
     unsigned long qwen_dn = gpu_metal_qwen4_dn_dispatches();
     if (qwen_dn && n < cap)
         n += snprintf(out + n, (size_t)(cap - n), ",\"metal_qwen4_deltanet\":%lu", qwen_dn);
+    unsigned long mtp_mp = mtp_metal_proj, mtp_hp = mtp_host_proj, mtp_ma = mtp_metal_attn, mtp_ha = mtp_host_attn;
+    if ((mtp_mp || mtp_hp || mtp_ma || mtp_ha) && n < cap)
+        n += snprintf(out + n, (size_t)(cap - n), ",\"metal_mtp_projections\":%lu,\"host_mtp_projections\":%lu,"
+                      "\"metal_mtp_attention\":%lu,\"host_mtp_attention\":%lu", mtp_mp, mtp_hp, mtp_ma, mtp_ha);
 #endif
     if (n < cap) n += snprintf(out + n, (size_t)(cap - n), "}");
     return n;
@@ -21090,7 +21115,7 @@ NUM_STAGE void attn_rope_store(model_t *m, const fwd_layer *c) {
         int kk = model_kv_kind_k(m), vk = model_kv_kind_v(m);
         const float *ksrc = m->k_tmp + (size_t)b * kv_dim;
         const float *vsrc = m->v_tmp + (size_t)b * kv_dim;
-        if (m->kv_tap && pos + b < m->kv_tap->n_pos) {   // R6.161.1: the floats the quantiser reads
+        if (m->kv_tap && l < m->n_layer && pos + b < m->kv_tap->n_pos) {   // R6.161.1: the floats the quantiser reads
             float *t = m->kv_tap->buf + (((size_t)l * m->kv_tap->n_pos + (size_t)(pos + b)) * 2) * m->kv_tap->stride;
             memcpy(t, ksrc, sizeof(float) * (size_t)kv_dim);
             memcpy(t + m->kv_tap->stride, model_kv_v_shared(m) ? ksrc : vsrc, sizeof(float) * (size_t)kv_dim);
@@ -21099,13 +21124,13 @@ NUM_STAGE void attn_rope_store(model_t *m, const fwd_layer *c) {
         else if (kk == 2) fp4_quant_row(ksrc, kc, kv_dim);
         else if (kk == 1) q8_quant_row(ksrc, kc, kv_dim);
         else for (int i = 0; i < kv_dim; i++) ((f16_t *)kc)[i] = f32_to_f16(ksrc[i]);
-        if (m->kv_tap && m->kv_tap->hook) m->kv_tap->hook(m->kv_tap->ctx, l, pos + b, 0, kc, ksrc, kv_dim);
+        if (m->kv_tap && l < m->n_layer && m->kv_tap->hook) m->kv_tap->hook(m->kv_tap->ctx, l, pos + b, 0, kc, ksrc, kv_dim);
         if (model_kv_v_shared(m)) continue;   // V is the row K's store just wrote
         if (vk == 3)      memcpy(vc, vsrc, sizeof(float) * (size_t)kv_dim);
         else if (vk == 2) fp4_quant_row(vsrc, vc, kv_dim);
         else if (vk == 1) q8_quant_row(vsrc, vc, kv_dim);
         else for (int i = 0; i < kv_dim; i++) ((f16_t *)vc)[i] = f32_to_f16(vsrc[i]);
-        if (m->kv_tap && m->kv_tap->hook) m->kv_tap->hook(m->kv_tap->ctx, l, pos + b, 1, vc, vsrc, kv_dim);
+        if (m->kv_tap && l < m->n_layer && m->kv_tap->hook) m->kv_tap->hook(m->kv_tap->ctx, l, pos + b, 1, vc, vsrc, kv_dim);
     }
     if (dbg && owns_kv) {
         dbg_stat("q-post-rope", l, m->q + (size_t)(n - 1) * q_dim, q_dim);
@@ -21528,6 +21553,10 @@ NUM_STAGE void attn_rows(model_t *m, const fwd_layer *c) {
             return;
         }
         dev = result > 0;
+        if (t_mtp_scope) {
+            if (dev) mtp_metal_attn++;
+            else mtp_host_attn++;
+        }
     }
 #endif
     if (m->train_dev_ffn && t_mv_dev == m && !dbg) {
@@ -22718,6 +22747,7 @@ static bool model_clef_bind(model_t *m, gguf_file *g, const char *arch) {
 }
 
 static bool mtp_alloc(model_t *m) {
+    if (m->mtp_alloc_failed) return false;
     if (m->mtp_h) return true;
     const size_t E = (size_t)m->n_embd, B = (size_t)m->n_batch;
     const size_t HW = (size_t)m->mtp_hw, S = m->hyper_conn ? (size_t)m->hc_count : 1;
@@ -22732,7 +22762,7 @@ static bool mtp_alloc(model_t *m) {
     if (!m->mtp_h || !m->mtp_tok || !m->mtp_pending || !m->mtp_cat || !m->mtp_res ||
         !m->mtp_logits || !m->mtp_hid || (m->hyper_conn && !m->mtp_hmix)) {
         fprintf(stderr, "mtp: out of memory for the head's buffers; drafts off\n");
-        m->mtp_ready = false;
+        m->mtp_alloc_failed = true;
         return false;
     }
     m->mtp_logits_pos = -1;
@@ -22742,9 +22772,8 @@ static bool mtp_alloc(model_t *m) {
 bool model_mtp_ready(const model_t *m) {
     if (m && m->nemochonk) return model_nemochonk_mtp_ready(m);
     // The head reads the backbone's residual rows: on the host out of m->x /
-    // m->x_hc, on a CUDA backend out of the device's x_hc through the
-    // device head (gpu_mtp_bound: a full split).
-    return m->mtp_ready && (!m->gpu || gpu_mtp_bound(m));
+    // m->x_hc, on a device through gpu_mtp_note_row on a full split.
+    return m->mtp_ready && !m->mtp_alloc_failed && (!m->gpu || gpu_mtp_bound(m));
 }
 
 // The hidden the head pairs with the next token is row `b` of the forward
@@ -22840,20 +22869,35 @@ NUM_STAGE void mtp_head(model_t *m, int n) {
 
 // Run n pairs (h rows, tokens) through the head at positions pos..pos+n-1,
 // writing their KV slots; want_logits computes the last row's head output.
+// TEST-ONLY: RUNNER_TEST_MTP_HEAD_FAIL=N fails the head's Nth run in this process (the host's or the device's, from 1)
+// before its work, as a device or allocation failure would: the run is counted as failed, its drafts stop, the text
+// is the target's (model_mtp_route_report says what ran where, the failure included)
+bool model_test_mtp_head_fail(void) {
+    static _Atomic long runs;
+    const char *v = getenv("RUNNER_TEST_MTP_HEAD_FAIL");
+    if (!v || !*v) return false;
+    return ++runs == strtol(v, NULL, 10);
+}
+
 static bool mtp_run(model_t *m, const float *h, size_t h_stride,
                     const int32_t *tok, int n, int pos, bool want_logits) {
     if (n < 1 || n > m->n_batch || pos < 0 || pos + n > m->n_ctx) return false;
-    if (!mv_begin(m)) return false;
+    if (model_test_mtp_head_fail() || !mv_begin(m)) { mtp_host_failed++; return false; }
     double dt_m0 = dbg_time_on() ? dt_now() : 0;
     model_t *previous = mv_metal_scope(m);
+    const bool scope = t_mtp_scope;
+    t_mtp_scope = true;
     mtp_inputs(m, h, h_stride, tok, n);
     if (mv_end(m)) mtp_block(m, n, pos);
     if (mv_end(m) && want_logits) {
         mtp_head(m, n);
         m->mtp_logits_pos = pos + n;
     }
+    t_mtp_scope = scope;
     t_mv_metal = previous;
     if (dbg_time_on()) { dt_mtp_t += dt_now() - dt_m0; dt_mtp_n++; dt_mtp_rows += n; }
+    if (mv_end(m)) mtp_host_runs++;
+    else mtp_host_failed++;
     return mv_end(m);
 }
 
@@ -22962,6 +23006,29 @@ float *model_mtp_step(model_t *m, const float *h, int32_t tok, int pos) {
     float *lg = mtp_step_run(m, h, tok, pos);
     if (lg) route_ran(m, RP_MTP, 1);
     return lg;
+}
+
+// Where the head's work ran in this process, said once at the end of a drafting run (the engine's spec summary):
+// on the Qwen4 products route the head's products and attention, each on Metal or on the host as counted at the work;
+// else the device head's runs (gpu_mtp_bound), or the host head
+void model_mtp_route_report(const model_t *m) {
+    if (!m || m->nemochonk || !m->mtp_ready) return;
+    const unsigned long hr = mtp_host_runs, hf = mtp_host_failed;
+    if (m->metal_products)
+        fprintf(stderr, "mtp-head: Qwen4 products route: %lu runs, %lu failed; projections %lu on Metal, %lu on the "
+                "host; block attention %lu on Metal, %lu on the host\n", hr, hf, (unsigned long)mtp_metal_proj,
+                (unsigned long)mtp_host_proj, (unsigned long)mtp_metal_attn, (unsigned long)mtp_host_attn);
+#ifdef RUNNER_GPU_METAL
+    else if (m->gpu && gpu_mtp_bound(m)) {
+        unsigned long rows = 0, failed = 0, runs = gpu_metal_mtp_runs(&rows, &failed);
+        fprintf(stderr, "mtp-head: Metal device head: %lu runs, %lu rows, %lu failed; host head %lu runs, %lu "
+                "failed\n", runs, rows, failed, hr, hf);
+    }
+#endif
+    else if (m->gpu && gpu_mtp_bound(m))
+        fprintf(stderr, "mtp-head: device head; host head %lu runs, %lu failed\n", hr, hf);
+    else if (!m->gpu)
+        fprintf(stderr, "mtp-head: host: %lu runs, %lu failed\n", hr, hf);
 }
 
 const float *model_mtp_hidden(const model_t *m) {

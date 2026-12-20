@@ -76,6 +76,10 @@ float model_attn_scale(const model_t *m, int l) {
     abort();   // the fixture has no layers, so attention is never reached
 }
 
+bool model_test_mtp_head_fail(void) {
+    abort();   // the ownership fixture has no draft head
+}
+
 bool model_moe_replay_on(void) {
     return false;   // no RUNNER_MOE_REPLAY in this fixture
 }

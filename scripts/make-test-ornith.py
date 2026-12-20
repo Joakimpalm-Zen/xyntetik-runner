@@ -17,6 +17,9 @@ LEGACY_DT = os.environ.get("ORNITH_LEGACY_DT") == "1"
 # ORNITH_TEST_MTP=1: emit the declared NextN/MTP block (an attention block at
 # index LAYERS plus its nextn.* head tensors), so the head can be bound and run
 MTP = os.environ.get("ORNITH_TEST_MTP") == "1"
+# ORNITH_TEST_TRUNK=1 (without ORNITH_TEST_MTP): no predictor declared at all, block_count the backbone alone -- the
+# trunk an external MTP-only companion attaches to (--draft mtp:FILE), as the published Qwen3.8 27B pair is split
+TRUNK = os.environ.get("ORNITH_TEST_TRUNK") == "1" and not MTP
 # ORNITH_TEST_MOE=1: the qwen35moe shape (Qwen3.5/3.6-35B-A3B): every block's
 # FFN is routed experts plus a sigmoid-gated shared expert, as in the
 # publishers' GGUFs (ffn_*_exps, ffn_gate_inp, ffn_*_shexp,
@@ -118,8 +121,8 @@ kvs = [
     # Current Qwen3.5 GGUFs include the auxiliary NextN/MTP predictor in
     # block_count.  It is not part of the autoregressive backbone and has a
     # different tensor layout, so the loader must subtract the declared count.
-    ks("general.architecture", ARCH), ku(f"{ARCH}.block_count", LAYERS + 1),
-    ku(f"{ARCH}.nextn_predict_layers", 1),
+    ks("general.architecture", ARCH), ku(f"{ARCH}.block_count", LAYERS + (0 if TRUNK else 1)),
+] + ([] if TRUNK else [ku(f"{ARCH}.nextn_predict_layers", 1)]) + [
     ku(f"{ARCH}.context_length", 256), ku(f"{ARCH}.embedding_length", E),
     ku(f"{ARCH}.feed_forward_length", FF), ku(f"{ARCH}.attention.head_count", HEADS),
     ku(f"{ARCH}.attention.head_count_kv", KV), ku(f"{ARCH}.attention.key_length", E // HEADS),

@@ -1,6 +1,10 @@
 - Metal can run the Clef backbone for [decision requests](MANUAL.md#clef-decisions-v1systemone).
   The CPU scores the options. Fixed LoRA adapters run on Metal with the
   backbone for Clef and the Qwen3.5 family, including Hemmingway.
+  With full offload, Metal can run a single NextN draft head for Qwen3.5
+  and Qwen3.5 MoE from the model or a companion file. The `mtp-head:`
+  summary reports where drafts ran and counts failures. The fit estimate
+  includes the device head's workspace only when the head uses it.
   The [validation table](docs/model-support.md#overview) now includes all three Apertus files on Metal.
   [LoRA training](docs/lora.md#training-on-the-gpu---train-gpu) with `--train-gpu` now
   runs supported forward and backward weight products on Metal. The training

@@ -1431,9 +1431,9 @@ static void usage_to(FILE *f, const char *prog) {
         "  --draft SOURCE  speculative decoding from one source per run: PATH\n"
         "                 (a small same-vocab GGUF; one-shot, chat and\n"
         "                 single-model --serve), mtp (the model's own\n"
-        "                 NextN/MTP head, on the CPU or on CUDA with the whole\n"
-        "                 trunk on the device), mtp:FILE (that head from a\n"
-        "                 companion GGUF, an MTP-only export, when the\n"
+        "                 NextN/MTP head, on the CPU, or on CUDA or Metal\n"
+        "                 with the whole trunk on the device), mtp:FILE (that\n"
+        "                 head from a companion GGUF, an MTP-only export, when the\n"
         "                 model file carries none) or lookup (n-gram matches in\n"
         "                 the context itself: no weights, no draft forward),\n"
         "                 or off (none, not even a default: on CUDA with every\n"
@@ -1920,6 +1920,8 @@ static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_
     fj_u64(w, "cpu_matvec_scratch_bytes", f->cpu_mv_bytes);
     if (f->qwen4_metal_workspace)
         fj_u64(w, "qwen4_metal_workspace_bytes", f->qwen4_metal_workspace * slots);
+    if (f->metal_mtp_workspace)
+        fj_u64(w, "metal_mtp_workspace_bytes", f->metal_mtp_workspace * slots);
     fj_u64_or_null(w, "row_gathered_bytes", f->gathered > 0, f->gathered);
     fj_u64(w, "slots", slots);
     fj_obj(w, "kv_flat_bytes");
@@ -2139,6 +2141,9 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     if (!cpu_why && f.head_why[0]) cpu_why = f.head_why;
     if (!cpu_why && f.nh_metal_declined)
         cpu_why = "Metal does not support this Nemotron-H MoE layout or weight type";
+    // gpu_mtp_bound requires full offload. A host head still needs its KV rows.
+    if (cpu_why || (mp->gpu_layers_override > 0 && mp->gpu_layers_override < f.n_layer))
+        f.metal_mtp_workspace = 0;
     // R3.50: the KV ring the load would turn on (f.n_batch was set in
     // model_fit_report by the load's own batch rule)
     f.kv_ring_mode = mp->kv_ring;
@@ -2244,6 +2249,9 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     if (f.qwen4_metal_workspace)
         printf("  Qwen4 Metal workspace %.2f MiB (%d slots)\n",
                f.qwen4_metal_workspace * f.n_seq / 1048576.0, f.n_seq);
+    if (f.metal_mtp_workspace)
+        printf("  Metal MTP head workspace %.2f MiB (%d slots)\n",
+               f.metal_mtp_workspace * f.n_seq / 1048576.0, f.n_seq);
     if (training.total && training.kv_form)
         printf("  CPU LoRA training workspace %llu bytes at %d tokens, including %llu extra bytes "
                "for expanded MLA at the requested KV precision\n",
@@ -2324,7 +2332,7 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
                    kv_fp4_all = f.kv_fp4 * slots + qsa_all;
     const char *fewer = f.n_seq > 1 ? ", fewer --parallel slots" : "";
     const uint64_t host_fixed = f.hot + f.cpu_mv_bytes +
-        f.qwen4_metal_workspace * f.n_seq;
+        (f.qwen4_metal_workspace + f.metal_mtp_workspace) * f.n_seq;
     model_fit_decision decision = model_fit_decide(&f, f.gpu);
     printf("  verdict       %s", model_fit_verdict_text(decision));
     if (decision.code == FIT_MTP_PARTIAL_SPLIT) {

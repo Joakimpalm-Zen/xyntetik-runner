@@ -454,7 +454,8 @@ class, date and Runner version; earlier class runs stay in the evidence.
   [Reasoning budget](MANUAL.md#reasoning-budget) ·
   [Loop guard](MANUAL.md#loop-guard)
 - **Draft decoding.** `--draft small.gguf`, `--draft mtp`, `--draft mtp:head.gguf`
-  (a NextN/MTP head shipped as a companion file) or `--draft lookup`. On CUDA
+  (a NextN/MTP head shipped as a companion file) or `--draft lookup`. Metal
+  can run a single NextN head alongside a fully offloaded Qwen3.5 trunk. On CUDA
   with every layer on the device, a server request with `draft_hints` uses
   lookup by default. NemoChonk can draft three tokens per round with
   `--draft mtp`. Compare it with plain decoding on your workload, as low
