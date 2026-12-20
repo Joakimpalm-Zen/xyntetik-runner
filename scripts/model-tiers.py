@@ -957,8 +957,9 @@ def overview_train(lora, run=None, row_id=None, trunk_id=None):
     lines = []
     nowrap = ""
     if lora is not None:
-        if trunk_id:
-            lines.append(f'<a href="#{html.escape(trunk_id)}">Trunk only</a>')
+        if trunk_id is not None:
+            lines.append(f'<a href="#{html.escape(trunk_id)}">Trunk only</a>'
+                         if trunk_id else "Trunk only")
         t = lora["training"]
         if t["supported"]:
             nowrap = " nowrap"
@@ -1086,7 +1087,10 @@ def render_overview(doc, borrowed=None):
             for r in rows:
                 cells = [_overview_file(r)] + [overview_mark((r.get("backends") or {}).get(b),
                                                              borrowed) for b in BACKENDS]
-                trunk = r["runs_with"]["row"] if r.get("file_kind") == "mtp-head" else None
+                trunk = None
+                if r.get("file_kind") == "mtp-head":
+                    # A Tier 2 head may lack a named trunk.
+                    trunk = (r.get("runs_with") or {}).get("row", "")
                 cells.append(overview_train(r.get("lora"), r.get("metal_training"), r["id"], trunk))
                 lines.append("<tr>" + "".join(cells) + "</tr>")
         lines += ["</tbody>", "</table>", "</details>", ""]

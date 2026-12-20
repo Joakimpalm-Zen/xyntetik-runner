@@ -398,6 +398,17 @@ def test_mtp_train_cell_identifies_the_trunk_that_tier_smoke_probes():
     assert ">Trunk only<" not in mt.render_overview(roster(trunk))
 
 
+def test_tier2_head_without_a_named_trunk_renders_without_a_link():
+    head = head_row(tier="tier2", lora=lora())
+    head["transitions"][-1]["tier"] = "tier2"
+    del head["runs_with"]
+    doc = roster(tier1_row(), head)
+    assert errors(doc) == []
+    line = next(s for s in mt.render_overview(doc).splitlines() if 'href="#toy-head"' in s)
+    assert "Trunk only<br>" in line and "✅ 1.5.1" in line
+    assert line.count("<a ") == 1
+
+
 def test_a_head_is_loaded_as_a_head_and_an_adapter_as_an_adapter():
     assert any("runs_with" in e for e in errors(roster(
         tier1_row(), head_row(runs_with={"row": "toy-q8_0", "as": "lora"}))))
