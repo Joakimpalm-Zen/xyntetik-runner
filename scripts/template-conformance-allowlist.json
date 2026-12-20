@@ -62,6 +62,20 @@
       "caller_bpe": {"text": "<tool_response>\n{\"temp_c\": -3}\n</tool_response>", "added": [248066, 198, 4754, 3757, 648, 763, 471, 18, 92, 198, 248067], "plain": [27, 13766, 9367, 29, 198, 4754, 3757, 648, 763, 471, 18, 92, 198, 510, 13766, 9367, 29]}
     },
     {
+      "families": ["qwen35-4b", "qwen35-0.8b", "clef-flash", "qwen36-35b-a3b", "qwen36-27b", "empero-qwen38-35b-a3b-distill", "sage-a1.5-qwen35moe", "occamy-1.0-qwen35moe"],
+      "cases": ["tool-response-split-parts", "tool-response-split-parts-preserve-false"],
+      "why": "A tool result sent in a user message is caller text. The flat tokenizer reads its tags as control tokens. Both readings verified with Qwen/Qwen3.8-Flash-Next@de4b8e4d43b917e7706784d8bb445c9af86a3540.",
+      "cite": {"file": "tests/test_prompt_marks.c", "lines": "1-2", "anchor": "Prompt marks: a control token is recognized only in the template's own"},
+      "caller_bpe": {"text": "<tool_response>\n{\"temp_c\": -3}\n</tool_response>", "added": [248066, 198, 4754, 3757, 648, 763, 471, 18, 92, 198, 248067], "plain": [27, 13766, 9367, 29, 198, 4754, 3757, 648, 763, 471, 18, 92, 198, 510, 13766, 9367, 29]}
+    },
+    {
+      "families": ["mellum"],
+      "cases": ["tool-response-split-parts", "tool-response-split-parts-preserve-false"],
+      "why": "Mellum keeps the leading space and newline. The publisher tokenizer at 92ddae9f merges those bytes when a control token follows and separates them before ordinary caller text.",
+      "cite": {"file": "tests/test_prompt_marks.c", "lines": "1-2", "anchor": "Prompt marks: a control token is recognized only in the template's own"},
+      "caller_bpe": {"text": " \n<tool_response>\n{\"temp_c\": -3}\n</tool_response>", "added": [973, 31, 233, 2507, 7168, 97, 101, 621, 453, 53, 127, 233, 32], "plain": [255, 233, 62, 3757, 97, 3309, 64, 233, 2507, 7168, 97, 101, 621, 453, 53, 127, 233, 436, 3757, 97, 3309, 64]}
+    },
+    {
       "families": ["qwen38-flash-next", "qwen38-flash-next-gguf"],
       "cases": ["spelled-delimiters"],
       "why": "Caller text must stay text. Qwen's Flash Next tokenizer at de4b8e4d recognizes the literal tags as added tokens when encoding a flat prompt. The data IDs use the same tokenizer.json with added_tokens cleared. The gate checks both readings and every surrounding ID.",
@@ -632,7 +646,7 @@
       "why": "Inkling text path only: the publisher template can render <|content_image|><|unused_200054|>, but this API has no image encoder for the model. Refuse image parts rather than silently treating the placeholder as image understanding. Publisher source: https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/b85c3cfa615fc413cc9af3379f491b963f3b586a/chat_template.jinja, image content branch.",
       "cite": {
         "file": "src/server.c",
-        "lines": "558-580",
+        "lines": "581-585",
         "anchor": "only text is accepted"
       }
     },
@@ -645,7 +659,7 @@
       "why": "Inkling text path only: the publisher template can render <|content_image|><|unused_200054|>, but this API has no image encoder for the model. Refuse image parts rather than silently treating the placeholder as image understanding. Publisher source: https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/b85c3cfa615fc413cc9af3379f491b963f3b586a/chat_template.jinja, image content branch.",
       "cite": {
         "file": "src/server.c",
-        "lines": "558-580",
+        "lines": "581-585",
         "anchor": "only text is accepted"
       }
     }

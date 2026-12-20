@@ -246,6 +246,21 @@ static const char *lfm2_reasoning(jv *msg, int tmpl) {
     return NULL;
 }
 
+// Use the same text for the last-query check and the message the model sees.
+// MiniCPM-V and Qwen3 retain the API's newline between text parts.
+static void append_chat_text_parts(sbuf *out, int tmpl, jv *content) {
+    bool bare = tmpl_lfm2(tmpl) || tmpl == TMPL_QWEN35 || tmpl == TMPL_QWEN35_NOTHINK ||
+                tmpl == TMPL_QWEN36 || tmpl == TMPL_QWEN38 || tmpl == TMPL_MELLUM;
+    int parts = 0;
+    for (int i = 0; i < content->n; i++) {
+        const char *type = jv_str(jv_get(content->items[i], "type"), "");
+        const char *text = jv_str(jv_get(content->items[i], "text"), NULL);
+        if (strcmp(type, "text") != 0 || !text) continue;
+        if (parts++ && !bare) sb_lit(out, "\n");
+        sb_put(out, text, strlen(text));
+    }
+}
+
 static char *message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
     jv *content = jv_get(msg, "content");
     const char *role = jv_str(jv_get(msg, "role"), "user");
@@ -253,10 +268,8 @@ static char *message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
                                          : jv_str(jv_get(msg, "reasoning_content"), NULL);
     jv *calls = jv_get(msg, "tool_calls");
 
-    // Flatten the visible content into one string first: the shared assembler
-    // and the result wrapper both take flat text, and this is the single place
-    // the AI-SDK part-array's text parts are joined (with '\n' between two text
-    // parts, never in front of the first). An assistant turn with no other
+    // The shared assembler and result wrapper both take flat text.
+    // An assistant turn with no other
     // payload whose content is absent, null or [] reads as "" (R10.35); turns
     // that DO carry tool_calls or reasoning_content keep their existing NULL
     // text path so no previously-accepted conversation changes bytes.
@@ -271,15 +284,7 @@ static char *message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
         sb_put(&txt, content->str, strlen(content->str));
     } else if (content && content->type == J_ARR) {
         if (assistant_empty) sb_put(&txt, "", 0);
-        int parts = 0;
-        for (int i = 0; i < content->n; i++) {
-            const char *type = jv_str(jv_get(content->items[i], "type"), "");
-            const char *text = jv_str(jv_get(content->items[i], "text"), NULL);
-            if (strcmp(type, "text") != 0 || !text) continue; // images etc.
-            // LFM2 and Qwen 3.8 concatenate adjacent text parts.
-            if (parts++ && !tmpl_lfm2(tmpl) && tmpl != TMPL_QWEN38) sb_lit(&txt, "\n");
-            sb_put(&txt, text, strlen(text));
-        }
+        append_chat_text_parts(&txt, tmpl, content);
     } else if (assistant_empty) {
         sb_put(&txt, "", 0);
     }
@@ -613,14 +618,7 @@ static int qwen_last_query(int tmpl, jv *msgs) {
         jv *c = jv_get(msgs->items[i], "content");
         sbuf b = {0};
         if (c && c->type == J_ARR) {
-            // MiniCPM-V joins parts with newlines. Qwen3 receives the
-            // newline-joined string from the API's text array handling.
-            bool newline = tmpl == TMPL_CHATML_THINK || tmpl_minicpmv(tmpl);
-            for (int k = 0; k < c->n; k++) {
-                const char *part = jv_str(jv_get(c->items[k], "text"), "");
-                if (k && newline) sb_lit(&b, "\n");
-                sb_put(&b, part, strlen(part));
-            }
+            append_chat_text_parts(&b, tmpl, c);
             if (b.failed) { free(b.s); return -2; }
         }
         const char *t = b.s ? b.s : jv_str(c, "");

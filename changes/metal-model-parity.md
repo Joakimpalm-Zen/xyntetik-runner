@@ -151,3 +151,5 @@
   Template checks now verify Flash Next against its publisher and
   embedded templates. Qwen4 checks use the publisher encoder's token
   boundaries for protocol markers and caller text.
+  Qwen 3.5 and 3.6, Clef Flash and Mellum concatenate adjacent text
+  parts in Chat Completions, including split tool-result tags.

@@ -117,3 +117,16 @@ def test_a_wrapper_split_across_parts_is_a_tool_result(exe, model):
     with serve(exe, model, "qwen38") as srv:
         kept, bare = chat_tokens(srv, conv(True), **off), chat_tokens(srv, conv(False), **off)
         assert kept[0] == 200 and bare[0] == 200 and kept[1] > bare[1], (kept, bare)
+
+
+@pytest.mark.parametrize("family,sep", [("qwen35", ""), ("qwen35-nothink", ""), ("qwen36", ""), ("mellum", ""),
+                                        ("minicpmv", "\n")])
+def test_siblings_join_text_parts_as_their_templates_do(exe, model, family, sep):
+    """Qwen 3.5's and 3.6's render_content and Mellum's normalize_content join a message's text parts with nothing
+    between, as Qwen 3.8's does; MiniCPM-V 4.7's joins them with '\\n' (the control: the separator the count sees)."""
+    msgs = lambda content: [{"role": "user", "content": content}]  # noqa: E731
+    with serve(exe, model, family) as srv:
+        arr = chat_tokens(srv, msgs(parts("What color is the sky?", "Answer briefly.")))
+        same = chat_tokens(srv, msgs("What color is the sky?" + sep + "Answer briefly."))
+        other = chat_tokens(srv, msgs("What color is the sky?" + ("\n" if not sep else "") + "Answer briefly."))
+        assert arr[0] == 200 and arr == same and arr != other, (family, arr, same, other)

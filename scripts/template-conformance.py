@@ -880,6 +880,13 @@ FAMILIES = {
                        "template to conform to."),
 }
 
+# Exercise actual arrays in families whose publishers concatenate adjacent text parts.
+# MiniCPM-V keeps a newline and runs the same cases as a control.
+for _name in ("qwen35-4b", "qwen35-0.8b", "clef-flash", "qwen36-35b-a3b", "qwen36-27b",
+              "empero-qwen38-35b-a3b-distill", "sage-a1.5-qwen35moe", "occamy-1.0-qwen35moe", "mellum"):
+    FAMILIES[_name].content_parts = True
+    FAMILIES[_name].extra_cases = lambda: text_part_cases()
+
 # The GGUF-sourced families need a multi-GB local model to FETCH their oracle
 # (after that the cached .jinja is enough). Anywhere without models/ -- CI,
 # a fresh clone -- only this subset is checkable, and asking for the rest
@@ -3078,7 +3085,8 @@ def run(args):
             entry = known.get(cid_full)
             if tok_gguf and not fam.token_oracle:
                 tok_jobs.append((cid_full, tok_gguf, want, mine_ids))
-                tok_ctx[cid_full] = (tok_gguf, caller_text(msgs, join_parts=fam.runner == "qwen38"))
+                tok_ctx[cid_full] = (tok_gguf, caller_text(msgs, join_parts=fam.runner in (
+                    "qwen35", "qwen35-nothink", "qwen36", "qwen38", "mellum")))
 
             if mine == want:
                 if entry and not args.write_baseline:
