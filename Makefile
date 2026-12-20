@@ -1029,7 +1029,7 @@ fixture-scale-note:
 # loudly here. Kept out of `make test` because a sanitized model load is slow.
 test-shared-asan: $(PMATH_ASAN_OBJ) $(TEST_SHARED_SRC) $(HDR) test.gguf fixture-scale-note
 	$(CC) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
-	    -std=gnu11 -Wall -I src $(filter-out $(QUANTS_OBJ) $(PMATH_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ),$(TEST_SHARED_SRC)) src/quants.c $(PMATH_ASAN_OBJ) $(INKLING2_SRC) src/qsa_score.c -o test-shared-asan-bin $(LDFLAGS)
+	    -std=gnu11 -Wall $(GPU_BACKEND_DEF) -I src $(filter-out $(QUANTS_OBJ) $(PMATH_OBJ) $(INKLING2_OBJS) $(QSA_SCORE_OBJ),$(TEST_SHARED_SRC)) src/quants.c $(PMATH_ASAN_OBJ) $(INKLING2_SRC) src/qsa_score.c -o test-shared-asan-bin $(LDFLAGS)
 	RUNNER_TEST_GPU_OFF=1 LSAN_OPTIONS=suppressions=tests/lsan.supp \
 	    ./test-shared-asan-bin $(ASAN_MODEL)
 
@@ -2218,7 +2218,7 @@ test-tokenizer-race: $(TEST_TOKENIZER_RACE_SRC) $(HDR) test.gguf
 
 test-swap-race: $(PMATH_ASAN_OBJ) $(TEST_SWAP_RACE_SRC) tests/test_cancel_race.c $(HDR) test.gguf
 	$(CC) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
-	    -fno-fast-math -std=gnu11 -Wall -I src $(TEST_SWAP_RACE_SRC) $(PMATH_ASAN_OBJ) \
+	    -fno-fast-math -std=gnu11 -Wall $(GPU_BACKEND_DEF) -I src $(TEST_SWAP_RACE_SRC) $(PMATH_ASAN_OBJ) \
 	    -o test-swap-race-bin $(LDFLAGS)
 	ASAN_OPTIONS=detect_leaks=0 ./test-swap-race-bin test.gguf
 	$(MAKE) test-cancel-race
@@ -2229,7 +2229,7 @@ test-swap-race: $(PMATH_ASAN_OBJ) $(TEST_SWAP_RACE_SRC) tests/test_cancel_race.c
 # its slot after the stop freed it is a heap-use-after-free here.
 test-cancel-race: $(PMATH_ASAN_OBJ) tests/test_cancel_race.c $(TEST_SWAP_RACE_SRC) $(HDR) test.gguf
 	$(CC) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
-	    -fno-fast-math -std=gnu11 -Wall -I src -DRUNNER_TEST_CANCEL_WAIT \
+	    -fno-fast-math -std=gnu11 -Wall $(GPU_BACKEND_DEF) -I src -DRUNNER_TEST_CANCEL_WAIT \
 	    tests/test_cancel_race.c $(filter-out tests/test_swap_race.c,$(TEST_SWAP_RACE_SRC)) $(PMATH_ASAN_OBJ) \
 	    -o test-cancel-race-bin $(LDFLAGS)
 	ASAN_OPTIONS=detect_leaks=0 ./test-cancel-race-bin test.gguf 18107

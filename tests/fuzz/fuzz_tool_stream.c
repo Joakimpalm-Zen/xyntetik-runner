@@ -52,7 +52,7 @@ static void log_free(turn_log *l) {
 static int run(const tool_envelope *e, const char *doc, size_t n, size_t step,
                bool truncated, turn_log *l, bool *called) {
     memset(l, 0, sizeof *l);
-    tool_stream_sink sink = { l, on_reasoning, on_content, on_begin, on_args, on_end };
+    tool_stream_sink sink = { l, on_reasoning, on_content, on_begin, on_args, on_end, NULL };
     tool_stream s;
     tool_stream_init(&s, e, &sink);
     int rc = 0;
