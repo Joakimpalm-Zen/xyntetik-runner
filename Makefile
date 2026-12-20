@@ -5483,6 +5483,7 @@ endif
 	./$(TEST_CUDA_KVFP4)
 	./$(TEST_CUDA_QKNORM_FULL)
 	./$(TEST_CUDA_KV_LAZY) $(OBJDIR)/test-kv-lazy-h32.gguf
+	./$(TEST_TC_TOL) --self-test
 	./$(TEST_TC_TOL)
 	./$(TEST_TC_TOL) test-q4k.gguf
 	$(MAKE) --no-print-directory test-tc-overflow

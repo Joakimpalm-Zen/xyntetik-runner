@@ -421,6 +421,44 @@ static void top1_stats(const config *a, const config *b, int n_vocab,
     }
 }
 
+// Which tensors reach a GEMM: a matrix, two or more dimensions above 1. A converter may pad a vector out to four
+// dimensions -- Unsloth's Muse-Glimmer-1.5 GGUFs store every norm as [6656,1,1,1] or [128,1,1,1] -- and n_dims
+// alone counted those 312 F32 vectors as block GEMMs that could never dispatch. A matrix padded the same way
+// ([K,N,1,1]) and an expert stack ([K,N,E], padded or not) are still matrices.
+static bool tc_is_matrix(const gguf_tensor *t) {
+    int wide = 0;
+    for (uint32_t d = 0; d < t->n_dims && d < 4; d++)
+        if (t->ne[d] > 1) wide++;
+    return wide >= 2;
+}
+
+// `--self-test`: the rule above on the shapes the published files carry; no GPU, no model
+static int tc_matrix_self_test(void) {
+    static const struct { uint32_t n_dims; uint64_t ne[4]; bool matrix; const char *what; } C[] = {
+        { 1, { 6656, 1, 1, 1 },     false, "a norm vector" },
+        { 4, { 6656, 1, 1, 1 },     false, "a norm vector padded to four dimensions (Unsloth)" },
+        { 4, { 128, 1, 1, 1 },      false, "a QK-norm vector padded to four dimensions (Unsloth)" },
+        { 2, { 1, 6656, 1, 1 },     false, "a vector stored as a column" },
+        { 2, { 6656, 19968, 1, 1 }, true,  "a matrix" },
+        { 4, { 6656, 19968, 1, 1 }, true,  "a matrix padded to four dimensions" },
+        { 3, { 2048, 768, 128, 1 }, true,  "an expert stack" },
+        { 4, { 2048, 768, 1, 128 }, true,  "an expert stack padded inside" },
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof C / sizeof *C; i++) {
+        gguf_tensor t = { .n_dims = C[i].n_dims };
+        memcpy(t.ne, C[i].ne, sizeof t.ne);
+        bool got = tc_is_matrix(&t);
+        printf("  %-52s %s\n", C[i].what, got ? "matrix" : "vector");
+        if (got != C[i].matrix) { fprintf(stderr, "FAIL: %s read as a %s\n", C[i].what, got ? "matrix" : "vector"); bad++; }
+    }
+    // the rule this replaced (n_dims >= 2) read the padded vector as a matrix
+    gguf_tensor padded = { .n_dims = 4, .ne = { 6656, 1, 1, 1 } };
+    if (!(padded.n_dims >= 2) || tc_is_matrix(&padded)) { fprintf(stderr, "FAIL: padded vector control\n"); bad++; }
+    printf(bad ? "tc-tol self-test: FAILED\n" : "tc-tol self-test: ok\n");
+    return bad ? 1 : 0;
+}
+
 #include "test_stdout.h"
 int main(int argc, char **argv) {
     test_stdout_by_line();
@@ -435,6 +473,7 @@ int main(int argc, char **argv) {
         printf("\n");
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "--self-test") == 0) return tc_matrix_self_test();
     const char *path = argc > 1 ? argv[1] : "test.gguf";
     if (argc > 2) g_reserve_vram_pct = atoi(argv[2]);
 
@@ -456,8 +495,9 @@ int main(int argc, char **argv) {
         // Only matrices reach a GEMM: a block's norm vectors are F32 on
         // every fixture, and Metal has an F32 tiled kernel, so counting them
         // here read as "F32 block tensors never dispatched" on that backend
-        // (found 2026-09-17 when the leg first ran on a Mac).
-        if (gf.tensors[i].n_dims < 2) continue;
+        // (found 2026-09-17 when the leg first ran on a Mac). A vector padded
+        // with singleton dimensions is still a vector (tc_is_matrix).
+        if (!tc_is_matrix(&gf.tensors[i])) continue;
         if (in_block) g_block_tensors[t]++; else g_other_tensors[t]++;
         if (in_block && gpu_tc_type_has_kernel(t)) has_tc_type = true;
     }
