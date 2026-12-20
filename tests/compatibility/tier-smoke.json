@@ -9424,6 +9424,47 @@
           }
         }
       }
+    },
+    "muse-glimmer-1.5-30b-ud-q5_k_xl": {
+      "pins": {
+        "macos-arm64-metal/metal": {
+          "path": "tests/compatibility/tier-smoke/muse-glimmer-1.5-30b-ud-q5_k_xl.macos-arm64-metal.metal.txt",
+          "sha256": "da37b52d6e9a9f88d32a32bb3868a838a6e8acf7a04936565aa5632d3ba7fd06",
+          "bytes": 230,
+          "finish_reason": "length",
+          "completion_tokens": 48,
+          "spec": {
+            "prompt": "List the eight planets of the Solar System in order from the Sun, one per line, then describe each in one sentence.",
+            "n_predict": 48,
+            "ctx": 512,
+            "server_args": [
+              "-b",
+              "64"
+            ],
+            "request": {
+              "enable_thinking": false
+            }
+          },
+          "pinned": {
+            "date": "2026-12-20",
+            "runner_version": "1.26.0",
+            "commit": "a1398104a6b2889a917020c153d72166e8363201",
+            "build": {
+              "binary_sha256": "0acee5d9f2c99708a04d09a7ede96446278f17d5248b3e3aaea168c08c3f2cf4",
+              "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+              "commit": "a1398104a6b2889a917020c153d72166e8363201",
+              "dirty": false,
+              "os": "macos",
+              "arch": "arm64",
+              "math": "libc",
+              "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+              "release_asset": false,
+              "provenance": "local build"
+            },
+            "provenance": "local build"
+          }
+        }
+      }
     }
   }
 }
