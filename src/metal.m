@@ -6987,6 +6987,10 @@ struct gpu_ink2 {
     id<MTLBuffer> qwen_state;
     id<MTLComputePipelineState> lora_a, lora_b;   // Inkling's adapter deltas (gpu_ink2_lora), built on first use
     id<MTLBuffer> lora_x, lora_y, lora_t;
+    // RUNNER_QWEN4_METAL_CPU_ORDER: the products in the CPU's own orders (gpu_qwen4_metal_mm_ordered), the native
+    // twin and the batched twin per type, each built on first use (co_tried: attempted, so a missing one stays nil)
+    id<MTLComputePipelineState> co_native[T_Q2_0 + 1], co_batched[T_Q2_0 + 1];
+    bool co_tried[2][T_Q2_0 + 1];
 };
 
 
@@ -7145,6 +7149,15 @@ void gpu_ink2_free(gpu_ink2 *h) {
         free(h->wraps);
     }
     for (size_t i = 0; i < sizeof h->mv / sizeof *h->mv; i++) [h->mv[i] release];
+    // RUNNER_QWEN4_METAL_CPU_ORDER's twins, each retained when it was built (q4co_product_locked)
+    int co_released[2] = { 0, 0 };
+    for (size_t i = 0; i < sizeof h->co_native / sizeof *h->co_native; i++) {
+        if (h->co_native[i]) { [h->co_native[i] release]; h->co_native[i] = nil; co_released[0]++; }
+        if (h->co_batched[i]) { [h->co_batched[i] release]; h->co_batched[i] = nil; co_released[1]++; }
+    }
+    if (getenv("RUNNER_TEST_METAL_HELD_AFTER_FREE") && (co_released[0] || co_released[1]))
+        fprintf(stderr, "test: the CPU-order products released %d native and %d batched pipelines\n",
+                co_released[0], co_released[1]);
     [h->x release];
     [h->y release];
     [h->attn_logits release];
@@ -7646,6 +7659,103 @@ static const struct { int type; const char *name, *ple; } TMVT_KERNELS[] = {
     { T_Q2_0, "k_tmvt_q2_0", "k_tmm_ple_q2_0" },
     { T_MXFP4, "k_tmvt_mxfp4", "k_tmm_ple_mxfp4" },
 };
+
+// RUNNER_QWEN4_METAL_CPU_ORDER: one of the route's products in the order the CPU takes for the same call (model.c
+// chooses, as mv_rows does): `batched` is the dequantize-then-f32 order (mv_rows' tile and row paths: four FMA lanes,
+// their pairwise sum, an fmaf tail; k_tmm_ple_*, the twin the PLE recompute already holds to it), otherwise the
+// native dot (vec_dot, byte-equal to vec_dot_multi and vec_dot_xs; k_tmm_neon_*). Both are the training library's,
+// built here in the route's own context. The weights are the route's zero-copy views, as metal_product reads them.
+// 1 computed; 0 declined before dispatch for the reasons gpu_qwen4_metal_mm declines (a host-resident expert, a
+// tensor outside every view), which the host then computes and counts; -1 an execution error; -2 no twin for this
+// type and order (or a batched product with a scale companion, which mv_rows applies to the weights before the dot);
+// -4 a row wider than the twins' int32 row stride: the caller fails the run rather than compute it some other way.
+// The locked part of gpu_qwen4_metal_mm_ordered: the twin for this order (built on first use), then the dispatches.
+// No pool of its own and no lock operation: the caller takes h->lock around it, inside its pool, and releases it before
+// that pool drains.
+static int q4co_product_locked(gpu_ink2 *h, const gguf_tensor *w, id<MTLBuffer> weights, uint64_t off, size_t rb,
+                               const float *x, int xs, float *y, int ys, int ni, int no, const float *bias, int cols,
+                               bool batched) {
+    const int type = w->type;
+    if (!h->co_tried[batched][type]) {
+        h->co_tried[batched][type] = true;
+        const char *name = NULL;
+        if (batched) {
+            for (size_t i = 0; i < sizeof TMVT_KERNELS / sizeof *TMVT_KERNELS; i++)
+                if (TMVT_KERNELS[i].type == type) name = TMVT_KERNELS[i].ple;
+        } else {
+            for (size_t i = 0; i < sizeof TMM_NEON_KERNELS / sizeof *TMM_NEON_KERNELS; i++)
+                if (TMM_NEON_KERNELS[i].type == type) name = TMM_NEON_KERNELS[i].name;
+        }
+        if (name && !metal_inject_no_kernel(type)) {
+            // retained (mk_pipeline: newComputePipelineStateWithFunction); gpu_ink2_free releases both tables
+            id<MTLComputePipelineState> p = mk_pipeline(h->dev, h->lib, [NSString stringWithUTF8String:name]);
+            if (batched) h->co_batched[type] = p; else h->co_native[type] = p;
+        }
+    }
+    id<MTLComputePipelineState> pipeline = batched ? h->co_batched[type] : h->co_native[type];
+    if (!pipeline) return -2;
+    const size_t xi = sizeof(float) * (size_t)ni, yi = sizeof(float) * (size_t)no;
+    if (!metal_product_reserve(h, xi, yi)) return -1;
+    size_t cap = (size_t)h->x.length / xi;
+    if (cap > (size_t)h->y.length / yi) cap = (size_t)h->y.length / yi;
+    if (cap == 0) return -1;   // the reserve grew both to one column at least; a workspace that did not is an error
+    const float sc = w->scale;
+    for (int i = 0; i < cols;) {
+        // each column's value is its own (one thread an output), so the chunking does not reach the bytes
+        const int n = (size_t)(cols - i) < cap ? cols - i : (int)cap;
+        float *xb = h->x.contents;
+        for (int t = 0; t < n; t++) memcpy(xb + (size_t)t * ni, x + (size_t)(i + t) * xs, xi);
+        const tmm_args a = { ni, no, n, (int32_t)rb, off };
+        id<MTLCommandBuffer> cb = [h->q commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        if (!ce) return -1;
+        [ce setComputePipelineState:pipeline];
+        [ce setBuffer:weights offset:0 atIndex:0];
+        [ce setBuffer:h->x offset:0 atIndex:1];
+        [ce setBuffer:h->y offset:0 atIndex:2];
+        [ce setBytes:&a length:sizeof a atIndex:3];
+        [ce dispatchThreads:MTLSizeMake((NSUInteger)no, (NSUInteger)n, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [ce endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (metal_command_failed(cb)) return -1;
+        const float *yb = h->y.contents;
+        for (int t = 0; t < n; t++) {
+            float *dst = y + (size_t)(i + t) * ys;
+            const float *src = yb + (size_t)t * no;
+            if (sc != 1.0f)   // native only (the caller declines batched with a scale): mv_rows' dot * scale + bias
+                for (int o = 0; o < no; o++) dst[o] = src[o] * sc + (bias ? bias[o] : 0.0f);
+            else if (!bias) memcpy(dst, src, yi);
+            else for (int o = 0; o < no; o++) dst[o] = src[o] + bias[o];
+        }
+        metal_product_dispatches++;
+        i += n;
+    }
+    return 1;
+}
+
+int gpu_qwen4_metal_mm_ordered(model_t *m, const gguf_tensor *w, const float *x, int xs, float *y, int ys,
+                               int ni, int no, const float *bias, int cols, bool batched) {
+    @autoreleasepool {
+    gpu_ink2 *h = m->metal_products;
+    if (!h || !w->data || ni <= 0 || no <= 0 || cols <= 0 || xs < ni || ys < no || w->type < 0 ||
+        w->type > T_Q2_0 || ni % ggml_block_size(w->type) != 0 || w->ne[0] != (uint64_t)ni ||
+        qwen4_metal_host_expert(m, w))
+        return 0;
+    const size_t rb = ggml_row_size(w->type, ni);
+    if (!rb || (size_t)no > w->nbytes / rb) return 0;
+    uint64_t off;
+    id<MTLBuffer> weights = metal_wbuf_for(h->wraps, (uint64_t)(uintptr_t)w->data, rb * (size_t)no, &off);
+    if (!weights) return 0;  // generated or converted host tensor
+    if (batched && w->scale != 1.0f) return -2;
+    if (rb > (size_t)INT32_MAX) return -4;   // the twins' row stride is an int32 (tmm_args.row_bytes)
+    // one straight locked region, released before this pool drains what the dispatches autoreleased
+    pthread_mutex_lock(&h->lock);
+    const int r = q4co_product_locked(h, w, weights, off, rb, x, xs, y, ys, ni, no, bias, cols, batched);
+    pthread_mutex_unlock(&h->lock);
+    return r;
+    }
+}
 
 typedef struct {
     const void *data;

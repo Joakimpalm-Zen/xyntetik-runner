@@ -9814,6 +9814,126 @@ static model_t *mv_metal_scope(model_t *m) {
 }
 static int mv_exact_cols(void) { return VEC_DOT_MULTI_MAX; }
 
+#ifdef RUNNER_GPU_METAL
+// RUNNER_QWEN4_METAL_CPU_ORDER=1: every product of the Qwen4 route in the order the CPU takes for the same call
+// (gpu_qwen4_metal_mm_ordered), still on the device. =check (TEST-ONLY) also computes each product the CPU's way and
+// compares the two bit for bit. The order is mv_rows' own choice, read from the same state at the same call:
+// native (vec_dot) when the call is not a prefill pass and is narrow (fewer than MV_SMALL_BATCH columns) or exact
+// (whose wide calls matvec_b cuts into narrow ones); the dequantize-then-f32 order otherwise. A call the CPU would
+// take with int8 activations (RUNNER_CPU_I8_PREFILL, RUNNER_CPU_I8K: opt-in) has no Metal twin: -1.
+static pthread_once_t q4co_once = PTHREAD_ONCE_INIT;
+static int q4co_setting;
+static unsigned long q4co_perturb;
+static void q4co_init(void) {
+    const char *e = getenv("RUNNER_QWEN4_METAL_CPU_ORDER");
+    if (!e || !*e || !strcmp(e, "0")) return;
+    if (!strcmp(e, "1")) { q4co_setting = 1; return; }
+    if (strcmp(e, "check")) {
+        fprintf(stderr, "error: RUNNER_QWEN4_METAL_CPU_ORDER expects 0, 1 or check\n");
+        q4co_setting = -1;
+        return;
+    }
+    q4co_setting = 2;
+    const char *pt = getenv("RUNNER_TEST_QWEN4_CPU_ORDER_PERTURB");
+    if (!pt || !*pt) return;
+    char *end;
+    errno = 0;
+    q4co_perturb = strtoul(pt, &end, 10);
+    if (*pt < '0' || *pt > '9' || *end || errno == ERANGE || !q4co_perturb) {
+        fprintf(stderr, "error: RUNNER_TEST_QWEN4_CPU_ORDER_PERTURB expects a positive product number\n");
+        q4co_setting = -1;
+    }
+}
+static int q4co_mode(void) {
+    pthread_once(&q4co_once, q4co_init);
+    return q4co_setting;
+}
+static int mv_cpu_order(const gguf_tensor *w, int n_in, int n_batch) {
+    if (mv_takes_i8(w, n_in, n_batch) ||
+        (n_batch == 1 && !t_mv_prefill && i8k_dot_enabled() && i8k_dot_ok(w->type, n_in)))
+        return -1;
+    return !t_mv_prefill && (n_batch < MV_SMALL_BATCH || t_mv_exact) ? 0 : 1;
+}
+// what ran in each order, per type: the products, how many were expert slices, and under =check how many were
+// compared, how many outputs differed from the CPU's and by how much at most; reported once, at exit. =1 reports what
+// ran and nothing about agreement (it compared nothing); =check adds the comparison's fields, a MISMATCH line for
+// each of the first products that differed, and a verdict line of its own.
+typedef struct { unsigned long products, experts, cols, checked, differing, mismatched; float max_abs; } q4co_stat;
+static q4co_stat q4co[2][T_Q2_0 + 1];
+static pthread_mutex_t q4co_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned long q4co_seq;   // the products so far, for RUNNER_TEST_QWEN4_CPU_ORDER_PERTURB
+enum { Q4CO_MISMATCH_LINES = 8 };
+static void q4co_report(void) {
+    pthread_mutex_lock(&q4co_lock);
+    const bool check = q4co_mode() == 2;
+    unsigned long total = 0, checked = 0, differing = 0, mismatched = 0;
+    for (int o = 0; o < 2; o++)
+        for (int t = 0; t <= T_Q2_0; t++) {
+            const q4co_stat *s = &q4co[o][t];
+            if (!s->products) continue;
+            fprintf(stderr, "qwen4 cpu-order: type=%s order=%s products=%lu experts=%lu columns=%lu",
+                    ggml_type_name(t), o ? "batched" : "native", s->products, s->experts, s->cols);
+            if (check)
+                fprintf(stderr, " checked=%lu differing=%lu max_abs=%g", s->checked, s->differing, (double)s->max_abs);
+            fputc('\n', stderr);
+            total += s->products;
+            checked += s->checked;
+            differing += s->differing;
+            mismatched += s->mismatched;
+        }
+    if (!check) {
+        fprintf(stderr, "qwen4 cpu-order: total products=%lu\n", total);
+    } else {
+        fprintf(stderr, "qwen4 cpu-order: total products=%lu checked=%lu differing=%lu\n", total, checked, differing);
+        if (differing || checked != total)
+            fprintf(stderr, "qwen4 cpu-order check: FAILED: %lu values in %lu of %lu products differ from the CPU's, "
+                    "%lu products not compared\n", differing, mismatched, total, total - checked);
+        else
+            fprintf(stderr, "qwen4 cpu-order check: ok: every value of %lu products equals the CPU's\n", total);
+    }
+    pthread_mutex_unlock(&q4co_lock);
+}
+static void q4co_count(const gguf_tensor *w, int order, int n_batch, const float *y, int y_stride,
+                       const float *cpu, int n_out) {
+    static _Atomic bool registered;
+    if (!atomic_exchange(&registered, true)) atexit(q4co_report);
+    unsigned long diff = 0;
+    float worst = 0.0f, first_m = 0.0f, first_c = 0.0f;
+    int first_col = -1, first_row = -1;
+    for (int c = 0; cpu && c < n_batch; c++)
+        for (int o = 0; o < n_out; o++) {
+            const float a = y[(size_t)c * y_stride + o], b = cpu[(size_t)c * n_out + o];
+            if (memcmp(&a, &b, sizeof a)) {
+                if (!diff++) { first_col = c; first_row = o; first_m = a; first_c = b; }
+                const float d = fabsf(a - b);
+                if (!(d <= worst)) worst = d;   // a NaN difference counts as the worst
+            }
+        }
+    pthread_mutex_lock(&q4co_lock);
+    q4co_stat *s = &q4co[order][w->type];
+    s->products++;
+    s->cols += (unsigned long)n_batch;
+    if (t_mv_expert >= 0 || strstr(w->name, "_exps")) s->experts++;   // a batched slice, or a solo step's view
+    if (cpu) {
+        s->checked++;
+        s->differing += diff;
+        if (!(worst <= s->max_abs)) s->max_abs = worst;
+        if (diff) {
+            static unsigned long lines;
+            s->mismatched++;
+            if (!t_mv_failed) fprintf(stderr, "error: Qwen4 Metal CPU-order mismatch for %s\n", w->name);
+            t_mv_failed = true;
+            if (lines++ < Q4CO_MISMATCH_LINES)
+                fprintf(stderr, "qwen4 cpu-order check: MISMATCH %s (%s, %s order, %d columns): %lu values differ, "
+                        "first column %d row %d: Metal %.9g, CPU %.9g\n", w->name, ggml_type_name(w->type),
+                        order ? "batched" : "native", n_batch, diff, first_col, first_row, (double)first_m,
+                        (double)first_c);
+        }
+    }
+    pthread_mutex_unlock(&q4co_lock);
+}
+#endif
+
 static void matvec_b(tpool *tp, float *y, int y_stride, const gguf_tensor *w,
                      const float *x, int x_stride, int n_in, int n_out,
                      const float *bias, int n_batch) {
@@ -9829,8 +9949,42 @@ static void matvec_b(tpool *tp, float *y, int y_stride, const gguf_tensor *w,
     }
 #ifdef RUNNER_GPU_METAL
     if (t_mv_metal) {
-        int result = gpu_qwen4_metal_mm(t_mv_metal, w, x, x_stride, y, y_stride,
-                                       n_in, n_out, bias, n_batch);
+        const int co = q4co_mode();
+        if (co < 0 || (co == 2 && t_mv_failed)) {
+            t_mv_failed = true;
+            mv_zero(y, y_stride, n_batch, 0, n_out);
+            return;
+        }
+        const int order = co ? mv_cpu_order(w, n_in, n_batch) : 0;
+        int result = !co ? gpu_qwen4_metal_mm(t_mv_metal, w, x, x_stride, y, y_stride, n_in, n_out, bias, n_batch)
+                   : order < 0 ? -3
+                   : gpu_qwen4_metal_mm_ordered(t_mv_metal, w, x, x_stride, y, y_stride, n_in, n_out, bias, n_batch,
+                                                order == 1);
+        if (co && result > 0) {
+            float *cpu = NULL;
+            if (co == 2) {   // TEST-ONLY: the CPU's own product of the same call, for the comparison
+                // TEST-ONLY RUNNER_TEST_QWEN4_CPU_ORDER_PERTURB=N: the Nth product's first value one step off, so a
+                // test can see a difference reported as one
+                if (q4co_perturb) {
+                    pthread_mutex_lock(&q4co_lock);
+                    const unsigned long seq = ++q4co_seq;
+                    pthread_mutex_unlock(&q4co_lock);
+                    if (q4co_perturb == seq) y[0] = nextafterf(y[0], FLT_MAX);
+                }
+                cpu = malloc(sizeof(float) * (size_t)n_out * (size_t)n_batch);
+                if (cpu) {
+                    model_t *metal = t_mv_metal;
+                    t_mv_metal = NULL;
+                    matvec_b(tp, cpu, n_out, w, x, x_stride, n_in, n_out, bias, n_batch);
+                    t_mv_metal = metal;
+                } else {
+                    fprintf(stderr, "error: RUNNER_QWEN4_METAL_CPU_ORDER=check: no memory for the CPU's product\n");
+                    t_mv_failed = true;
+                }
+            }
+            q4co_count(w, order, n_batch, y, y_stride, cpu, n_out);
+            free(cpu);
+        }
         if (t_mtp_scope && result >= 0) {
             if (result > 0) mtp_metal_proj++;
             else mtp_host_proj++;   // declined: the host computes it below
@@ -9838,7 +9992,17 @@ static void matvec_b(tpool *tp, float *y, int y_stride, const gguf_tensor *w,
         if (result == 0) q4_host_proj++;
         if (result > 0) return;
         if (result < 0) {
-            if (!t_mv_failed) fprintf(stderr, "error: Qwen4 Metal projection of %s failed\n", w->name);
+            // RUNNER_QWEN4_METAL_CPU_ORDER computes nothing another way: a missing order fails the run, loudly
+            if (!t_mv_failed && result == -2)
+                fprintf(stderr, "error: Qwen4 Metal CPU-order product of %s: no %s kernel for %s\n", w->name,
+                        order == 1 ? "batched" : "native", ggml_type_name(w->type));
+            else if (!t_mv_failed && result == -4)
+                fprintf(stderr, "error: Qwen4 Metal CPU-order product of %s: a row of %d %s values is wider than the "
+                        "CPU-order kernels' row stride\n", w->name, n_in, ggml_type_name(w->type));
+            else if (!t_mv_failed && result == -3)
+                fprintf(stderr, "error: Qwen4 Metal CPU-order product of %s: the CPU takes int8 activations here "
+                        "(RUNNER_CPU_I8_PREFILL or RUNNER_CPU_I8K), which no Metal kernel reproduces\n", w->name);
+            else if (!t_mv_failed) fprintf(stderr, "error: Qwen4 Metal projection of %s failed\n", w->name);
             t_mv_failed = true;
             mv_zero(y, y_stride, n_batch, 0, n_out);
             return;

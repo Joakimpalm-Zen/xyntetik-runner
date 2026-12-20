@@ -122,3 +122,6 @@
   DeltaNet outputs wider than both the query and embedding now have
   enough space for every row in a batch. This fixes overlapping scores
   and a possible out-of-bounds write on those layouts.
+  Qwen4 on Metal can now use CPU reduction order for projection products
+  with `RUNNER_QWEN4_METAL_CPU_ORDER=1`. The diagnostic `check` setting
+  compares each device product with its CPU result and fails on drift.

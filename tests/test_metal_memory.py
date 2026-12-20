@@ -102,7 +102,7 @@ ENTRY_POINTS = ["gpu_available", "gpu_max_working_set", "gpu_init", "gpu_lora_bi
                 "gpu_ink2_bind", "gpu_ink2_put", "gpu_ink2_test_contract", "gpu_ink2_reserve",
                 "gpu_ink2_free", "gpu_ink2_kv_new", "gpu_ink2_kv_free", "gpu_ink2_reserve_attn",
                 "gpu_ink2_attn", "gpu_qwen4_metal_bind", "gpu_qwen4_metal_dn", "gpu_qwen4_metal_attn",
-                "gpu_qwen4_metal_lora", "gpu_train_init", "gpu_train_nc_mxfp4", "gpu_train_mm", "gpu_train_ple_mm",
+                "gpu_qwen4_metal_lora", "gpu_qwen4_metal_mm_ordered", "gpu_train_init", "gpu_train_nc_mxfp4", "gpu_train_mm", "gpu_train_ple_mm",
                 "gpu_train_ink2_place", "gpu_train_ink2_rows", "gpu_train_ink2_mvT", "gpu_train_ink2_demote",
                 "gpu_ink2_lora", "gpu_ink2_lora_pair_new", "gpu_ink2_lora_pair_free",
                 "gpu_nc_open", "gpu_nc_close", "gpu_nc_alloc", "gpu_nc_free_ptr", "gpu_nc_launch", "gpu_nc_lora_apply",
@@ -226,7 +226,7 @@ def test_inkling2_metal_fit_reports_cpu_when_device_budget_is_too_small(runner_b
     sys.platform != "darwin" or int(platform.mac_ver()[0].split(".")[0] or 0) < 15,
     reason="the hybrid Metal libraries require macOS 15 or later",
 )
-@pytest.mark.parametrize("family", ["inkling2", "qwen4"])
+@pytest.mark.parametrize("family", ["inkling2", "qwen4", "qwen4-cpu-order"])
 @pytest.mark.parametrize("fault", [False, True], ids=["healthy", "failed"])
 def test_hybrid_metal_returns_its_memory_across_unload(runner_bin, tmp_path, monkeypatch, family, fault):
     monkeypatch.delenv("RUNNER_INKLING2_METAL", raising=False)
@@ -243,6 +243,10 @@ def test_hybrid_metal_returns_its_memory_across_unload(runner_bin, tmp_path, mon
         from test_qwen4_qsa import make
         make(model)
         env["RUNNER_ALLOW_UNVERIFIED_QWEN4"] = "1"
+        if family == "qwen4-cpu-order":
+            # RUNNER_QWEN4_METAL_CPU_ORDER's twins, both orders built by each load (the prompt a prefill pass, the
+            # steps after it native) and released with it
+            env["RUNNER_QWEN4_METAL_CPU_ORDER"] = "1"
         if fault:
             env["RUNNER_TEST_METAL_QWEN4_ATTN_FAILURE"] = "command"
         banner = "Qwen4 Metal projections active; Metal attention"
@@ -275,6 +279,10 @@ def test_hybrid_metal_returns_its_memory_across_unload(runner_bin, tmp_path, mon
             text = log.read_text(errors="replace")
             releases = re.findall(pattern, text)[before:]
             assert releases, text
+            if family == "qwen4-cpu-order" and not fault:
+                twins = re.findall(r"test: the CPU-order products released (\d+) native and (\d+) batched pipelines",
+                                   text)
+                assert len(twins) >= len(held) + 1 and all(int(n) > 0 and int(b) > 0 for n, b in twins), twins
             dev, size = releases[-1]
             held.append(int(size))
         assert text.count(banner) >= len(held), text
