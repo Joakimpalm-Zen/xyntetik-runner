@@ -302,8 +302,8 @@ static char *message_text(jv *msg, int tmpl, bool replay_reason, bool *oom) {
                             jv_str(jv_get(msg, "tool_call_id"), NULL), &b);
     } else {
         // Ornith opens every assistant turn with its (possibly empty) thought
-        // block; Qwen3 keeps reasoning only on the last assistant after the last
-        // user, Qwen 3.5 writes the block (empty or not) on the turns after it,
+        // block. After the last query, Qwen3 keeps nonempty reasoning and
+        // the trailing assistant block. Qwen 3.5 writes every such block,
         // Mellum only a non-empty one, MiniCPM-V 4.7 every turn, with reasoning
         // where selected; the caller selects the turns. Marked (prompt_lit), so
         // `<think>` reaches the model as its control token; the reasoning is not.
@@ -581,26 +581,29 @@ static const char *chat_role(jv *msg) {
     return !strcmp(role, "developer") ? "system" : role;
 }
 
-// Qwen 3.8's last_query_index skips user turns containing a wrapped tool
-// result. Match render_content(..., false)|trim, including part boundaries.
-// With no query the template keeps the last index. Return -2 on allocation failure.
-static int qwen38_last_query(jv *msgs) {
+// A user turn carrying a wrapped tool result continues the previous
+// query. Qwen3 and Mellum check the exact text. Later Qwen templates
+// strip surrounding whitespace first. Return -2 on allocation failure.
+static int qwen_last_query(int tmpl, jv *msgs) {
     static const char open_tag[] = "<tool_response>", close_tag[] = "</tool_response>";
     for (int i = msgs->n - 1; i >= 0; i--) {
         if (strcmp(chat_role(msgs->items[i]), "user")) continue;
         jv *c = jv_get(msgs->items[i], "content");
         sbuf b = {0};
-        if (c && c->type == J_ARR)
+        if (c && c->type == J_ARR) {
+            // MiniCPM-V joins parts with newlines. Qwen3 receives the
+            // newline-joined string from the API's text array handling.
+            bool newline = tmpl == TMPL_CHATML_THINK || tmpl_minicpmv(tmpl);
             for (int k = 0; k < c->n; k++) {
-                jv *part = c->items[k];
-                const char *t = part->type == J_STR ? part->str
-                              : part->type == J_OBJ ? jv_str(jv_get(part, "text"), NULL) : NULL;
-                if (t) sb_put(&b, t, strlen(t));
+                const char *part = jv_str(jv_get(c->items[k], "text"), "");
+                if (k && newline) sb_lit(&b, "\n");
+                sb_put(&b, part, strlen(part));
             }
-        if (b.failed) { free(b.s); return -2; }
+            if (b.failed) { free(b.s); return -2; }
+        }
         const char *t = b.s ? b.s : jv_str(c, "");
         size_t n = b.s ? b.n : strlen(t);
-        py_strip(&t, &n);
+        if (!tmpl_chatml_think(tmpl)) py_strip(&t, &n);
         bool wrapped = n >= sizeof open_tag - 1 && !memcmp(t, open_tag, sizeof open_tag - 1) &&
                        n >= sizeof close_tag - 1 &&
                        !memcmp(t + n - (sizeof close_tag - 1), close_tag, sizeof close_tag - 1);
@@ -938,11 +941,12 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
         }
     }
     int last_user = -1;
-    if (tmpl_chatml_think(s->tmpl) || tmpl_qwen35(s->tmpl) || s->tmpl == TMPL_LFM2_8B ||
-        s->tmpl == TMPL_LFM2_24B || s->tmpl == TMPL_QWEN4)
+    if (s->tmpl == TMPL_LFM2_8B || s->tmpl == TMPL_LFM2_24B || s->tmpl == TMPL_QWEN4)
         for (int i = 0; i < msgs->n; i++)
             if (!strcmp(chat_role(msgs->items[i]), "user")) last_user = i;
-    int last_query = s->tmpl == TMPL_QWEN38 && preserve_thinking == 2 ? qwen38_last_query(msgs) : -1;
+    bool need_query = tmpl_chatml_think(s->tmpl) || tmpl_qwen35(s->tmpl) ||
+                      (s->tmpl == TMPL_QWEN38 && preserve_thinking == 2);
+    int last_query = need_query ? qwen_last_query(s->tmpl, msgs) : -1;
     if (last_query == -2) {
         send_error(fd, 500, "out of memory building chat prompt");
         goto out;
@@ -1073,10 +1077,12 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
             }
             continue;
         }
-        bool replay_reason = (s->tmpl == TMPL_CHATML_THINK &&
-                              i == msgs->n - 1 && i > last_user) ||
+        // Qwen3 also keeps a nonempty thought on an intermediate call.
+        bool replay_reason = (s->tmpl == TMPL_CHATML_THINK && i > last_query &&
+                              (i == msgs->n - 1 ||
+                               *jv_str(jv_get(msgs->items[i], "reasoning_content"), ""))) ||
                              ((tmpl_qwen35(s->tmpl) || s->tmpl == TMPL_MELLUM) &&
-                              i > last_user) ||
+                              i > last_query) ||
                              // Qwen 3.6 with preserve_thinking: every turn
                              (s->tmpl == TMPL_QWEN36 && preserve_thinking == 1) ||
                               // MiniCPM5, MiMo, Spark and flint write the block

@@ -929,6 +929,58 @@ def muse15_cases():
     return cases
 
 
+# A tool result a client sends as a user turn wrapped in <tool_response>...</tool_response>: the Qwen 3.x
+# templates do not count such a turn as a query (ns.last_query_index), so the thought of an assistant turn
+# between the last real query and it is one the template keeps. Unwrapped text after the wrapper is a query.
+TOOL_RESPONSE_TEXT = '<tool_response>\n{"temp_c": -3}\n</tool_response>'
+
+
+def tool_response_query_cases():
+    """The last-query rule against a user turn carrying a wrapped tool result: in history, as the last turn
+    before the generation prompt, and (the control) followed by text, which makes it a query again."""
+    def asked(last):
+        return [{"role": "user", "content": "Weather in Oslo?"},
+                {"role": "assistant", "content": "Checking.", "reasoning_content": "look it up", "tool_calls": [CALL]},
+                {"role": "user", "content": last}]
+    return [
+        ("tool-response-user-history", [
+            {"role": "user", "content": U1},
+            {"role": "assistant", "content": A1, "reasoning_content": "the sky scatters blue"},
+            {"role": "user", "content": "Weather in Oslo?"},
+            {"role": "assistant", "content": "", "reasoning_content": "look it up", "tool_calls": [CALL]},
+            {"role": "user", "content": TOOL_RESPONSE_TEXT},
+            {"role": "assistant", "content": "It is -3 C.", "reasoning_content": "answer it"}], False, "default"),
+        ("tool-response-user-last", asked(TOOL_RESPONSE_TEXT), True, "default"),
+        ("tool-response-user-not-wrapped", asked(TOOL_RESPONSE_TEXT + " thanks"), True, "default"),
+    ]
+
+
+# The runners whose templates measure a thought from the last query (ns.last_query_index): Qwen3 (chatml-think)
+# and Mellum test the content as given, Qwen 3.5 and later (and MiniCPM-V 4.7) trimmed
+LAST_QUERY_RUNNERS = ("chatml-think", "mellum", "qwen35", "qwen35-nothink", "qwen36", "minicpmv", "minicpmv-fixed",
+                      "qwen38")
+
+
+def tool_loop_thought_cases():
+    """A tool call after the last query followed by a tool result.
+
+    Qwen3 omits an empty reasoning block on an intermediate call.
+    Qwen 3.5 and later keep the block even when it is empty.
+    """
+    def loop(thought):
+        call = {"role": "assistant", "content": "", "tool_calls": [CALL]}
+        if thought:
+            call["reasoning_content"] = thought
+        return [{"role": "user", "content": "Weather in Oslo?"}, call,
+                {"role": "tool", "tool_call_id": "call_1", "content": '{"temp_c": -3}'}]
+    return [
+        ("tool-loop-thought", loop("look it up") + [
+            {"role": "assistant", "content": "It is -3 C.", "reasoning_content": "answer it"}], False, "default"),
+        ("tool-loop-thought+gen", loop("look it up"), True, "default"),
+        ("tool-loop-empty-thought+gen", loop(None), True, "default"),
+    ]
+
+
 def matrix(family):
     """The same conversations for every family, so results are comparable.
 
@@ -1278,6 +1330,8 @@ def matrix(family):
                                        {"role": "assistant", "content": "<think>check</think>\nanswer"}], True, "default"),
             ("native-trailing-call", [{"role": "assistant", "content": None, "function_calls": calls}], False, "default"),
         ])
+    if family.tool_family and family.runner in LAST_QUERY_RUNNERS:
+        cases += tool_response_query_cases() + tool_loop_thought_cases()
     normalized = []
     for c in cases:
         if len(c) == 4:
@@ -1927,7 +1981,8 @@ def token_check(binary, jobs):
 # template's own bytes, so one the CALLER spelled in its content is text
 # (tests/test_prompt_marks.c), where the reference tokenizer reads it as the
 # control token. It names one case and carries no patch; it is accepted only
-# when token_only_verdict() says every difference is exactly that.
+# when token_only_verdict verifies the changed controls or caller_bpe_verdict
+# verifies both exact encodings of a literal and all surrounding tokens.
 TOKEN_ONLY = "token-only"
 TOKEN_ONLY_CITE = "tests/test_prompt_marks.c"
 # GGUF token types the reference reads in text: CONTROL and USER_DEFINED
@@ -1944,6 +1999,12 @@ class Deviation:
         self.kind = raw.get("kind", "text")
         self.case = raw.get("case")
         self.runner_error = raw.get("runner_error", "")
+        self.caller_bpe = raw.get("caller_bpe")
+        if self.caller_bpe is not None and (self.kind != TOKEN_ONLY or
+                not isinstance(self.caller_bpe, dict) or
+                not isinstance(self.caller_bpe.get("text"), str) or
+                any(not isinstance(self.caller_bpe.get(k), list) for k in ("plain", "added"))):
+            raise SystemExit("allowlist: %s: invalid caller_bpe literal or token lists" % self.id)
         if self.kind in (TOKEN_ONLY, "refusal"):
             if not self.case or "patch" in raw:
                 raise SystemExit("allowlist: %s: a token-only deviation names "
@@ -2040,8 +2101,24 @@ def load_allowlist(path):
         doc = json.load(f)
     devs = {}
     seen = set()
-    for raw in doc["deviations"]:
+    # A caller literal may recur in several conversations that share a
+    # vocabulary. Keep one pair of encodings, but validate and report each
+    # named family/case independently, including citations and stale entries.
+    entries = list(doc["deviations"])
+    for group in doc.get("caller_literals", []):
+        if not isinstance(group.get("caller_bpe"), dict):
+            raise SystemExit("allowlist: a caller literal needs both encodings")
+        for family in group["families"]:
+            for case in group["cases"]:
+                entries.append(dict(group, id=f"{family}/{case}-caller-tags",
+                                    kind=TOKEN_ONLY, family=family, case=case))
+    token_cases = set()
+    for raw in entries:
         d = Deviation(raw)
+        if d.kind == TOKEN_ONLY:
+            if (d.family, d.case) in token_cases:
+                raise SystemExit(f"allowlist: duplicate token case {d.family}/{d.case}")
+            token_cases.add((d.family, d.case))
         if d.id in seen:
             raise SystemExit("allowlist: duplicate id %s" % d.id)
         seen.add(d.id)
@@ -2120,6 +2197,34 @@ def token_only_verdict(text_identical, ref_ids, mine_ids, vocab_tokens,
         return False, "the two token sequences agree"
     return True, ("caller-spelled %s read as text (%d reference ids)"
                   % (", ".join(sorted(set(spelled))), len(spelled)))
+
+
+def caller_bpe_verdict(text_identical, ref_ids, mine_ids, vocab, types, caller, pin):
+    """Check a complete caller literal where ordinary BPE merges across tag boundaries.
+
+    Both encodings must spell that literal, and the substitution must explain
+    the entire difference. Limit this proof to printable ASCII and LF in a
+    byte-level BPE vocabulary. The normal token-only rule stays separate.
+    """
+    if not text_identical:
+        return False, "the render text is not byte-identical"
+    text, added, plain = pin["text"], pin["added"], pin["plain"]
+    if not text or text not in caller or not all(c == "\n" or " " <= c <= "~" for c in text):
+        return False, "the pinned literal is absent from caller text or outside the supported alphabet"
+    if any(type(t) is not int or not 0 <= t < min(len(vocab), len(types)) for t in added + plain):
+        return False, "unknown token in pinned encodings"
+    if not any(types[t] in CONTROL_TYPES for t in added) or any(types[t] != 1 for t in plain):
+        return False, "expected added tokens in the reference and ordinary tokens in the data"
+    encoded = text.replace(" ", "Ġ").replace("\n", "Ċ")
+    if any("".join(vocab[t] for t in seq) != encoded for seq in (added, plain)):
+        return False, "the two pinned encodings must spell the same caller text"
+    starts = [i for i in range(len(ref_ids)) if ref_ids[i:i + len(added)] == added]
+    if len(starts) != 1:
+        return False, "expected the pinned literal exactly once in the reference"
+    i = starts[0]
+    if mine_ids != ref_ids[:i] + plain + ref_ids[i + len(added):]:
+        return False, "the pinned data encoding does not explain the complete token difference"
+    return True, "caller literal read as plain text with its adjacent BPE merges"
 
 
 _VOCAB = {}
@@ -2512,6 +2617,8 @@ def run(args):
         for case_id, tdev in sorted(tok_devs.items()):
             cid_full = "%s/%s" % (n, case_id)
             if cid_full not in texts:
+                if not args.raw:
+                    rot_skips.append(f"UNUSED {tdev.id}: no such case {cid_full}")
                 continue
             v, d = texts[cid_full]
             tv = tokens.get(cid_full)
@@ -2523,8 +2630,11 @@ def run(args):
                 continue
             gguf, caller = tok_ctx[cid_full]
             vt, vty = gguf_vocab(gguf)
-            ok, why = token_only_verdict(d == "ok", tv[1]["ref_ids"],
-                                         tv[1]["mine_ids"], vt, vty, caller)
+            inputs = (d == "ok", tv[1]["ref_ids"], tv[1]["mine_ids"], vt, vty, caller)
+            if tdev.caller_bpe is None:
+                ok, why = token_only_verdict(*inputs)
+            else:
+                ok, why = caller_bpe_verdict(*inputs, tdev.caller_bpe)
             if ok:
                 tdev.used += 1
                 tok_accepted[cid_full] = (tdev.id, why)

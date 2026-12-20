@@ -24,6 +24,11 @@
     "unfixed bug; it goes in scripts/template-conformance-baseline.json with a",
     "status, and it stays visible until someone fixes it.",
     "",
+    "Each caller_literals group lists exact family and case names. Verify",
+    "the literal with its publisher tokenizer.json, first as published,",
+    "then with added_tokens cleared, both with add_special_tokens=False.",
+    "The prompt bytes, both full readings and every surrounding ID must match.",
+    "",
     "A kind=refusal entry names one case and its runner_error. The oracle must",
     "render it and Runner must refuse with that error; acceptance or another",
     "error makes it stale. Such a case is reported as intentionally refused,",
@@ -34,6 +39,29 @@
     "drop-first-match": "delete the first regex match ('pattern', optional 'dotall')",
     "builtin": "a named non-declarative patch implemented in the harness ('name')"
   },
+  "caller_literals": [
+    {
+      "families": ["chatml-think"],
+      "cases": ["tool-response-user-history", "tool-response-user-last", "tool-response-user-not-wrapped"],
+      "why": "A tool result sent in a user message is caller text. The flat tokenizer reads its tags as control tokens. Both readings verified with Qwen/Qwen3-4B@1cfa9a7208912126459214e8b04321603b3df60c.",
+      "cite": {"file": "tests/test_prompt_marks.c", "lines": "1-2", "anchor": "Prompt marks: a control token is recognized only in the template's own"},
+      "caller_bpe": {"text": "<tool_response>\n{\"temp_c\": -3}\n</tool_response>", "added": [151665, 198, 4913, 3888, 666, 788, 481, 18, 532, 151666], "plain": [27, 14172, 9655, 397, 4913, 3888, 666, 788, 481, 18, 532, 522, 14172, 9655, 29]}
+    },
+    {
+      "families": ["mellum"],
+      "cases": ["tool-response-user-history", "tool-response-user-last", "tool-response-user-not-wrapped"],
+      "why": "A tool result sent in a user message is caller text. The flat tokenizer reads its tags as control tokens. Both readings verified with JetBrains/Mellum2.1-12B-A2.5B-Thinking@92ddae9fc7665e9f801d141d2e5a6b2caf2460c4.",
+      "cite": {"file": "tests/test_prompt_marks.c", "lines": "1-2", "anchor": "Prompt marks: a control token is recognized only in the template's own"},
+      "caller_bpe": {"text": "<tool_response>\n{\"temp_c\": -3}\n</tool_response>", "added": [31, 233, 2507, 7168, 97, 101, 621, 453, 53, 127, 233, 32], "plain": [62, 3757, 97, 3309, 64, 233, 2507, 7168, 97, 101, 621, 453, 53, 127, 233, 436, 3757, 97, 3309, 64]}
+    },
+    {
+      "families": ["qwen38", "qwen35-4b", "qwen35-0.8b", "minicpmv47", "minicpmv47-fixed", "clef-flash", "qwen36-35b-a3b", "qwen36-27b", "empero-qwen38-35b-a3b-distill", "sage-a1.5-qwen35moe", "occamy-1.0-qwen35moe"],
+      "cases": ["tool-response-user-history", "tool-response-user-last", "tool-response-user-not-wrapped"],
+      "why": "A tool result sent in a user message is caller text. The flat tokenizer reads its tags as control tokens. Both readings verified with Qwen/Qwen3.8-Flash-Next@de4b8e4d43b917e7706784d8bb445c9af86a3540.",
+      "cite": {"file": "tests/test_prompt_marks.c", "lines": "1-2", "anchor": "Prompt marks: a control token is recognized only in the template's own"},
+      "caller_bpe": {"text": "<tool_response>\n{\"temp_c\": -3}\n</tool_response>", "added": [248066, 198, 4754, 3757, 648, 763, 471, 18, 92, 198, 248067], "plain": [27, 13766, 9367, 29, 198, 4754, 3757, 648, 763, 471, 18, 92, 198, 510, 13766, 9367, 29]}
+    }
+  ],
   "deviations": [
     {
       "id": "llama2/bos",

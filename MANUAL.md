@@ -5555,14 +5555,21 @@ Qwen4 chat separates reasoning, answer text and native tool calls when the
 GGUF marks the delimiters as control tokens. This applies to buffered and
 streamed API turns. Interactive chat also separates reasoning from answer
 text.
-Qwen3 history also retains the reference template's empty
-`<think>\n\n</think>` block before a trailing historical assistant answer;
-this is replay framing, independent of whether the new turn enables thinking.
-Mellum2.1 (`mellum`) renders as Qwen3 does except at that one site: its
-template writes a thought block on an assistant turn after the last user
-query only when that turn's reasoning is non-empty, so a trailing historical
-answer is replayed with no empty block, and a non-empty `reasoning_content`
-is replayed on every assistant turn after the last user query.
+Qwen3 replays nonempty `reasoning_content` on intermediate assistant
+turns after the latest user query, including calls followed by tool results.
+A trailing assistant answer in that history also keeps an empty
+`<think>\n\n</think>` block when it has no reasoning. Mellum2.1
+(`mellum`) omits the empty block.
+
+A user turn wrapped in `<tool_response>…</tool_response>` continues the
+current query. Text after the closing tag starts a new query. Qwen3 and
+Mellum check the exact turn. Qwen 3.5, 3.6, 3.8 and MiniCPM-V 4.7 first
+trim surrounding whitespace. In Qwen 3.8 the query boundary affects
+reasoning replay only with `preserve_thinking=false`. The user-supplied
+tags remain ordinary text. The conformance checks compare the complete
+token sequence with the publisher's rendering and verify both tokenizations
+of these literal tags separately.
+
 Qwen 3.6 (`qwen36`) takes `preserve_thinking` the same way, at the top level
 or inside `chat_template_kwargs`: `true` replays the `reasoning_content` of
 every assistant turn, where the default keeps only those after the last user

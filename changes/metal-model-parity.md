@@ -137,3 +137,6 @@
   successful conformance result and a baseline update.
   Qwen 3.8 keeps the reasoning associated with the latest query when
   `preserve_thinking=false` and a user turn carries a wrapped tool result.
+  Qwen3, Qwen 3.5 and 3.6, MiniCPM-V 4.7 and Mellum now preserve
+  reasoning across tool results sent as wrapped user turns. Qwen3 also
+  retains nonempty reasoning on intermediate calls in ordinary tool loops.
