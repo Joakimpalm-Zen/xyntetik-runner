@@ -6204,6 +6204,12 @@ or function call immediately following it. Runner joins summary parts
 with newlines. The chat template determines which earlier reasoning
 to retain. A user turn or tool result clears any pending summary.
 
+Qwen4 keeps reasoning by default on both Responses and Messages.
+With `preserve_thinking=false`, it omits reasoning before the last
+user turn. The encoder reads the individual text parts, tool calls
+and result IDs. Consecutive Responses function calls form one assistant
+turn so the encoder can put their results back in call order.
+
 Streaming emits ordered typed lifecycle, text-delta, function-argument-delta,
 done, and terminal events with monotonic `sequence_number` values. The
 terminal event contains usage and runner telemetry.

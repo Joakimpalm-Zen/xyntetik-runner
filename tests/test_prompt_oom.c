@@ -318,7 +318,7 @@ static const char MSG_BODY[] =
     "\"tools\":[{\"name\":\"get_time\",\"input_schema\":{\"type\":\"object\"}}]}";
 
 // A thinking block on a replayed call, on Messages: for the families whose thought replay reads the conversation's
-// positions the turn comes from the chat surface's renderer over the conversation in chat form (anth_chat_view,
+// positions the turn comes from the chat surface's renderer over the validated conversation (anth_chat_turn,
 // chat_replay_positions), whose allocations are swept with the rest. The call follows the last query, so the
 // clean prompt carries the thought.
 #define THK_MARK "THOUGHT-7d1e"
@@ -334,7 +334,27 @@ static const char MSG_THINK_BODY[] =
     "\"tool_use_id\":\"toolu_1\",\"content\":\"" RES_MARK "\"}]}],"
     "\"tools\":[{\"name\":\"get_time\",\"input_schema\":{\"type\":\"object\"}}]}";
 
-// The same on Responses: a reasoning item replayed before its call (responses_chat_view)
+// and on chat: reasoning_content on the call
+static const char Q4_ORDER_BODY[] =
+    "{\"messages\":[{\"role\":\"system\",\"content\":\"" SYS_MARK "\"},"
+    "{\"role\":\"user\",\"content\":\"" USR_MARK "\"},"
+    "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"arguments\":\"{}\"}},"
+    "{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"arguments\":\"{}\"}}]},"
+    "{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"second-result\"},"
+    "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"" RES_MARK "\"}]}";
+
+static const char CHAT_THINK_BODY[] =
+    "{\"model\":\"m\",\"max_tokens\":16,\"messages\":["
+    "{\"role\":\"system\",\"content\":\"" SYS_MARK "\"},"
+    "{\"role\":\"user\",\"content\":\"" USR_MARK "\"},"
+    "{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"" THK_MARK "\","
+    "\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":"
+    "{\"name\":\"get_time\",\"arguments\":\"{\\\"hour\\\":17}\"}}]},"
+    "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"" RES_MARK "\"}],"
+    "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_time\","
+    "\"parameters\":{\"type\":\"object\"}}}]}";
+
+// The same on Responses: a reasoning item replayed before its call
 static const char RESP_THINK_BODY[] =
     "{\"model\":\"m\",\"instructions\":\"" SYS_MARK "\",\"input\":["
     "{\"type\":\"message\",\"role\":\"user\",\"content\":"
@@ -681,6 +701,14 @@ int main(void) {
     sweep_exact_as("responses/qwen36 replayed thought", handle_responses, TMPL_QWEN36, RESP_THINK_BODY, THK_MARK,
                    NULL);
     sweep_exact_as("responses/qwen38 replayed thought", handle_responses, TMPL_QWEN38, RESP_THINK_BODY, THK_MARK,
+                   NULL);
+    // Qwen4's thought on chat: an allocation failure while reading it fails the render (q4_reasoning), never an
+    // empty thought
+    sweep_exact_as("chat/qwen4 result ordering", handle_chat, TMPL_QWEN4, Q4_ORDER_BODY, "second-result", NULL);
+    sweep_exact_as("chat/qwen4 replayed thought", handle_chat, TMPL_QWEN4, CHAT_THINK_BODY, THK_MARK, NULL);
+    // Qwen4's turns read their chat-form messages (the views): the thought and the call are its own segments
+    sweep_exact_as("messages/qwen4 replayed thought", handle_messages, TMPL_QWEN4, MSG_THINK_BODY, THK_MARK, NULL);
+    sweep_exact_as("responses/qwen4 replayed thought", handle_responses, TMPL_QWEN4, RESP_THINK_BODY, THK_MARK,
                    NULL);
     sweep("chat/muse15",      handle_chat,      TMPL_MUSE15, CHAT_BODY);
     sweep("responses/muse15", handle_responses, TMPL_MUSE15, RESP_BODY);

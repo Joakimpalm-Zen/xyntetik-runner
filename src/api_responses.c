@@ -227,10 +227,37 @@ static jv *responses_schema(jv *req, bool *bad, char *err, int errcap) {
 // at any other item so it cannot migrate across a user turn or tool result.
 typedef struct {
     chat_positions pos;
+    q4_turn *q4;
     int preserve, index, count;
     sbuf summary;
     bool pending, no_thought;
 } responses_replay;
+
+// Consecutive Responses function calls form one Qwen4 assistant turn.
+// The encoder reorders the following results by this turn's call IDs.
+static jv *q4_response_calls(jv *input, int *index, const char *sole, bool *unnamed) {
+    int first = *index, end = first + 1;
+    while (end < input->n && !strcmp(jv_str(jv_get(input->items[end], "type"), ""), "function_call")) end++;
+    jv *calls = calloc(1, sizeof(*calls));
+    if (!calls) return NULL;
+    calls->type = J_ARR;
+    calls->items = calloc((size_t)(end - first), sizeof(*calls->items));
+    if (!calls->items) { jv_free(calls); return NULL; }
+    for (int k = first; k < end; k++) {
+        jv *item = input->items[k];
+        const char *name = jv_str(jv_get(item, "name"), "");
+        if (!*name) name = sole;
+        if (!name) { *unnamed = true; jv_free(calls); return NULL; }
+        jv *one = tool_call_synth(name, jv_str(jv_get(item, "arguments"), "{}"),
+                                  jv_str(jv_get(item, "call_id"), NULL));
+        if (!one) { jv_free(calls); return NULL; }
+        calls->items[calls->n++] = one->items[0];
+        one->items[0] = NULL;
+        jv_free(one);
+    }
+    *index = end - 1;
+    return calls;
+}
 
 static char *replay_assistant(responses_replay *r, int tmpl, char *body, jv *calls, bool *oom) {
     jv text = { .type = J_STR, .str = body };
@@ -1085,6 +1112,34 @@ void handle_responses(slot_t *s, sock_t fd, jv *req) {
                     goto out;
                 }
             }
+            if (s->tmpl == TMPL_QWEN4) {
+                jv *item = input->items[i];
+                bool result = !strcmp(type, "function_call_output");
+                role = is_call ? "assistant" : result ? "tool" : jv_str(jv_get(item, "role"), "user");
+                bool assistant = !strcmp(role, "assistant");
+                jv *id = jv_get(item, "call_id");
+                jv *calls = NULL;
+                if (is_call) {
+                    bool unnamed = false;
+                    calls = q4_response_calls(input, &i, sole_tool_name(env_tools), &unnamed);
+                    if (!calls) {
+                        send_error(fd, unnamed ? 400 : 500, unnamed ? "function_call cannot be attributed to a tool"
+                                                                   : "out of memory building call");
+                        goto out;
+                    }
+                }
+                jv *content = is_call ? NULL : jv_get(item, result ? "output" : "content");
+                jv *source = q4_turn_source(&replay.q4, content, NULL, calls, result ? id : NULL,
+                                            assistant ? replay.summary.s : NULL);
+                free(replay.summary.s);
+                replay.summary = (sbuf){0};
+                replay.pending = false;
+                if (!source) { send_error(fd, 500, "out of memory building Responses turn"); goto out; }
+                cm[n_cm++] = (chat_msg){ .role = role, .content = "", .source = source,
+                    .no_thought = assistant && !chat_replays_thought(s->tmpl, source, i, replay.count,
+                                                                   &replay.pos, replay.preserve) };
+                continue;
+            }
             bool item_oom = false;
             replay.index = i;
             replay.no_thought = false;
@@ -1209,4 +1264,5 @@ out:
     for (int i = 0; i < n_m15; i++) free(m15_owned[i]);
     free(m15_owned);
     free(replay.summary.s);
+    q4_turns_free(replay.q4);
 }

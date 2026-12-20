@@ -76,8 +76,15 @@ char *chat_message_text(jv *msg, int tmpl, bool replay_reason, bool *oom);
 char *chat_replay_assistant(int tmpl, jv *content, jv *calls, char *reason, int i, int n,
                             const chat_positions *pos, int preserve, bool *no_thought, bool *oom);
 // The families whose thought replay reads the conversation's positions (the last query or the last user turn):
-// Qwen3, Mellum, Qwen 3.5, 3.6 and 3.8, MiniCPM-V 4.7 and LFM2
+// Qwen3, Mellum, Qwen 3.5, 3.6, 3.8 and 4, MiniCPM-V 4.7 and LFM2
 bool chat_replay_reads_positions(int tmpl);
+
+// Qwen4 consumes structured turns until the prompt has been rendered.
+// Borrow content, result text and call ID. Copy reasoning and take ownership
+// of the synthesized calls, including on failure.
+typedef struct q4_turn q4_turn;
+jv *q4_turn_source(q4_turn **list, jv *content, char *flat, jv *calls, jv *call_id, const char *reason);
+void q4_turns_free(q4_turn *list);
 
 // POST /v1/responses
 void handle_responses(slot_t *s, sock_t fd, jv *req);

@@ -2969,6 +2969,7 @@ static size_t q4_content(char *out, size_t cap, size_t off, const jv *c, bool *b
     }
     sbuf b = {0};
     jv_dump_tojson(c, &b);
+    if (b.failed) { free(b.s); *bad = true; return off; }
     off = q4_dt_n(out, cap, off, b.s, b.n);
     free(b.s);
     return off;
@@ -2994,6 +2995,8 @@ static char *q4_reasoning(const jv *m) {
         }
     else if (r && r->type != J_NULL) jv_dump_tojson(r, &b);
     sb_put(&b, "", 0);
+    // an allocation that failed is the render's failure, never an empty thought (NULL: the caller fails the render)
+    if (b.failed) { free(b.s); return NULL; }
     return b.s ? b.s : strdup("");
 }
 
@@ -3041,7 +3044,7 @@ static bool q4_call_body(const jv *tc, sbuf *b) {
 // The message order after _reorder_tool_results: each run of tool messages
 // follows the preceding assistant's tool_calls order by tool_call_id (an id
 // the calls do not carry, or a missing one, leaves the run as it was).
-static void q4_order(const chat_msg *msgs, int n, int *order) {
+static bool q4_order(const chat_msg *msgs, int n, int *order) {
     for (int i = 0; i < n; i++) order[i] = i;
     const jv *calls = NULL;
     for (int i = 0; i < n; ) {
@@ -3069,9 +3072,11 @@ static void q4_order(const chat_msg *msgs, int n, int *order) {
                     if (id->type == J_STR) sb_put(&got, id->str, strlen(id->str)); else jv_dump(id, &got);
                     sb_put(&got, "", 0);
                     // duplicate ids keep their first occurrence: the first match wins
+                    if (got.failed) { free(got.s); free(want.s); return false; }
                     if (want.s && got.s && !strcmp(want.s, got.s)) pos[r] = c + 1;
                     free(got.s);
                 }
+                if (want.failed) { free(want.s); return false; }
                 free(want.s);
             }
             if (!pos[r]) resolved = false;
@@ -3086,6 +3091,7 @@ static void q4_order(const chat_msg *msgs, int n, int *order) {
         }
         i = j;
     }
+    return true;
 }
 
 static size_t render_qwen4(const chat_msg *msgs, int n_msgs, bool add_assistant,
@@ -3132,7 +3138,7 @@ static size_t render_qwen4(const chat_msg *msgs, int n_msgs, bool add_assistant,
     off = q4_sp(out, cap, off, "<|im_end|>\n");
     int *order = malloc(sizeof(int) * (size_t)(n_msgs > 0 ? n_msgs : 1));
     if (!order) return SIZE_MAX;
-    q4_order(msgs, n_msgs, order);
+    if (!q4_order(msgs, n_msgs, order)) { free(order); return SIZE_MAX; }
     for (int k = 0; k < n_msgs && !bad; k++) {
         const chat_msg *m = &msgs[order[k]];
         const jv *src = m->source;

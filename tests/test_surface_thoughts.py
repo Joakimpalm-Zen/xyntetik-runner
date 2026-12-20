@@ -234,3 +234,74 @@ def test_responses_summary_follows_its_call_and_stops_at_user_turns(exe, model, 
                 {"type": "text", "text": suffix[:5]}, {"type": "text", "text": suffix[5:]}]})
             ok, why = s.same_prompt(chat, req)
             assert ok, (family, suffix, why)
+
+
+# ---- Qwen4: its renderer reads each turn's own message (the encoder's segments), on every surface
+
+@pytest.mark.parametrize("surface", ["messages", "responses"])
+def test_qwen4_replays_thoughts_and_calls_as_chat_does(exe, model, surface):
+    """Qwen4's encoder keeps every thought unless preserve_thinking is false (then those before the last user turn
+    go) and writes a replayed call as its own segments; the chat surface does as the encoder does (the pinned encoder
+    reference). Messages and Responses handed its renderer flat text, so every thought replayed empty and a
+    call as data."""
+    loop, history = (msg_loop, msg_history) if surface == "messages" else (resp_loop, resp_history)
+    with serve(exe, model, "qwen4") as s:
+        s = Srv(s)
+        for thought in (R, None, ""):
+            ok, why = s.same_prompt(chat_loop(thought), loop(thought))
+            assert ok, (surface, "loop", repr(thought), why)
+            ok, why = s.same_prompt(chat_history(thought), history(thought))
+            assert ok, (surface, "history", repr(thought), why)
+        chat = ("/v1/chat/completions", dict(chat_history(R)[1], preserve_thinking=False))
+        other = history(R)
+        ok, why = s.same_prompt(chat, (other[0], dict(other[1], preserve_thinking=False)))
+        assert ok, (surface, "preserve false", why)
+        ok, why = s.same_prompt(loop(R), loop(None))
+        assert not ok, (surface, why)
+
+
+@pytest.mark.parametrize("surface", ["messages", "responses"])
+def test_qwen4_parallel_calls_and_out_of_order_results(exe, model, surface):
+    second = dict(CALL, id="call_2", function=dict(CALL["function"], arguments='{"city":"Bergen"}'))
+    chat = chat_loop(R)
+    chat[1]["messages"][1]["tool_calls"].append(second)
+    chat[1]["messages"].append({"role": "tool", "tool_call_id": "call_2", "content": "rain"})
+    if surface == "messages":
+        req = msg_loop(R)
+        req[1]["messages"][1]["content"].append(dict(USE, id="call_2", input={"city": "Bergen"}))
+        req[1]["messages"][2]["content"].insert(0, dict(RESULT, tool_use_id="call_2", content="rain"))
+    else:
+        req = resp_loop(R)
+        items = req[1]["input"]
+        items.insert(-1, dict(items[-2], call_id="call_2", arguments=second["function"]["arguments"]))
+        items.insert(-1, dict(items[-1], call_id="call_2", output="rain"))
+    with serve(exe, model, "qwen4") as server:
+        ok, why = Srv(server).same_prompt(chat, req)
+        assert ok, (surface, why)
+
+
+@pytest.mark.parametrize("surface", ["messages", "responses"])
+def test_qwen4_replayed_parts_keep_encoder_boundaries(exe, model, surface):
+    chat = chat_history(R)
+    req = msg_history(R) if surface == "messages" else resp_history(R)
+    turns = req[1].get("messages") or req[1]["input"]
+    for i, words in ((0, ["ex", "ample"]), (-2, ["B", "lue."]), (-1, ["Wh", "y?"])):
+        parts = [{"type": "text", "text": t} for t in words]
+        chat[1]["messages"][i]["content"] = parts
+        m = turns[i]
+        if surface == "messages":
+            m["content"] = (m["content"][:1] if i == -2 else []) + parts
+        else:
+            m["content"] = [dict(p, type="output_text" if i == -2 else "input_text") for p in parts]
+    with serve(exe, model, "qwen4") as server:
+        ok, why = Srv(server).same_prompt(chat, req)
+        assert ok, (surface, why)
+
+
+def test_qwen4_messages_keeps_each_system_part(exe, model):
+    parts = [{"type": "text", "text": t} for t in ("Use ", "metric units.")]
+    chat = chat_loop(R)
+    chat[1]["messages"].insert(0, {"role": "system", "content": parts})
+    with serve(exe, model, "qwen4") as server:
+        ok, why = Srv(server).same_prompt(chat, msg_loop(R, system=parts))
+        assert ok, why

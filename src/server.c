@@ -609,7 +609,7 @@ static const char *chat_role(jv *msg) {
 }
 
 bool chat_replay_reads_positions(int tmpl) {
-    return tmpl_chatml_think(tmpl) || tmpl_qwen35(tmpl) || tmpl == TMPL_QWEN38 || tmpl_lfm2(tmpl);
+    return tmpl_chatml_think(tmpl) || tmpl_qwen35(tmpl) || tmpl == TMPL_QWEN38 || tmpl_lfm2(tmpl) || tmpl == TMPL_QWEN4;
 }
 
 // In Messages, a user turn containing only tool results continues the
@@ -668,6 +668,7 @@ bool chat_replay_positions(int tmpl, jv *msgs, int api, int preserve, chat_posit
 bool chat_replays_thought(int tmpl, jv *msg, int i, int n, const chat_positions *p, int preserve_thinking) {
     // Qwen 3.8 keeps every thought unless told not to, then only those
     // after the last query: an explicit false is not an absent key there
+    if (tmpl == TMPL_QWEN4) return !(preserve_thinking == 2 && i < p->last_user);
     if (tmpl == TMPL_QWEN38) return preserve_thinking != 2 || i > p->last_query;
     // Qwen3 writes a turn's block after the last query when the turn is the last one or its
     // reasoning_content is a non-empty string (`loop.last or reasoning_content`)
@@ -696,6 +697,58 @@ char *chat_replay_assistant(int tmpl, jv *content, jv *calls, char *reason, int 
     bool replay = chat_replays_thought(tmpl, &turn, i, n, pos, preserve);
     *no_thought = tmpl == TMPL_QWEN38 && !replay;
     return chat_message_text(&turn, tmpl, replay, oom);
+}
+
+// Qwen4 tokenizes each text part and the fields of each call separately.
+// Keep those boundaries without serializing and parsing another conversation.
+struct q4_turn {
+    q4_turn *next;
+    jv source, body, thought, absent;
+    jv *calls, *fields[4];
+    jv *parts[];
+};
+
+void q4_turns_free(q4_turn *list) {
+    while (list) {
+        q4_turn *next = list->next;
+        free(list->thought.str);
+        jv_free(list->calls);
+        free(list);
+        list = next;
+    }
+}
+
+jv *q4_turn_source(q4_turn **list, jv *content, char *flat, jv *calls, jv *call_id, const char *reason) {
+    static char *keys[] = { "content", "tool_calls", "tool_call_id", "reasoning_content" };
+    int n = content && content->type == J_ARR ? content->n : 0;
+    q4_turn *q = calloc(1, sizeof(*q) + (size_t)n * sizeof(jv *));
+    if (!q) { jv_free(calls); return NULL; }
+    q->next = *list;
+    *list = q;
+    q->calls = calls;
+    q->absent.type = J_NULL;
+    q->source = (jv){ .type = J_OBJ, .keys = keys, .items = q->fields, .n = 4 };
+    q->fields[0] = &q->body;
+    q->fields[1] = calls ? calls : &q->absent;
+    q->fields[2] = call_id ? call_id : &q->absent;
+    q->fields[3] = reason ? &q->thought : &q->absent;
+    if (reason) {
+        q->thought.type = J_STR;
+        q->thought.str = strdup(reason);
+        if (!q->thought.str) return NULL;
+    }
+    if (content && content->type == J_ARR) {
+        q->body = (jv){ .type = J_ARR, .items = q->parts };
+        for (int i = 0; i < n; i++) {
+            jv *part = content->items[i];
+            const char *type = jv_str(jv_get(part, "type"), "");
+            if (strcmp(type, "text") && strcmp(type, "input_text") && strcmp(type, "output_text")) continue;
+            jv *text = jv_get(part, "text");
+            if (text && text->type == J_STR) q->parts[q->body.n++] = text;
+        }
+    } else if (content && content->type == J_STR) q->fields[0] = content;
+    else q->body = (jv){ .type = J_STR, .str = flat ? flat : "" };
+    return &q->source;
 }
 
 // The function a tool turn reports for, resolved without inventing one: unlike
@@ -1096,7 +1149,7 @@ static void handle_chat_render(slot_t *s, sock_t fd, jv *req,
             // assistant turn before the last user turn (none when there is none)
             cm[n_cm++] = (chat_msg){ .role = role, .content = "", .source = msgs->items[i],
                                     .no_thought = !strcmp(role, "assistant") &&
-                                                  preserve_thinking == 2 && i < pos.last_user };
+                                                  !chat_replays_thought(s->tmpl, msgs->items[i], i, msgs->n, &pos, preserve_thinking) };
             continue;
         }
         // OLMo 3's renderer reads the turn's own functions / function_calls off it (render_olmo3)

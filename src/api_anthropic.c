@@ -21,6 +21,7 @@
 // vocabulary the templates speak files a tool result as its own turn. So turns
 // are appended as they are produced rather than indexed by message.
 typedef struct {
+    q4_turn *q4;
     chat_msg *cm;
     char    **owned;     // heap turns to free; borrowed ones are not listed
     int       n, n_own, cap;
@@ -53,6 +54,7 @@ static void turn_add(turnbuf *t, const char *role, char *text) {
 }
 
 static void turnbuf_free(turnbuf *t) {
+    q4_turns_free(t->q4);
     for (int i = 0; i < t->n_own; i++) free(t->owned[i]);
     free(t->owned);
     free(t->cm);
@@ -143,7 +145,7 @@ static const char *anth_call_name(jv *messages, int before, const char *id) {
     return NULL;
 }
 
-// Borrow the validated text and calls for the duration of the chat renderer.
+// Borrow the validated text and consume the synthesized calls on every path.
 // Keep absent and empty thinking distinct, and never replay opaque redactions.
 static void anth_chat_turn(turnbuf *t, int tmpl, jv *msg, jv *calls, int i, int n,
                            const chat_positions *pos, int preserve) {
@@ -156,10 +158,22 @@ static void anth_chat_turn(turnbuf *t, int tmpl, jv *msg, jv *calls, int i, int 
             const char *text = jv_str(jv_get(b, "thinking"), "");
             sb_put(&reasoning, text, strlen(text));
         }
-    if (reasoning.failed) { free(reasoning.s); t->failed = true; return; }
+    if (reasoning.failed) { free(reasoning.s); jv_free(calls); t->failed = true; return; }
+    if (tmpl == TMPL_QWEN4) {
+        jv *source = q4_turn_source(&t->q4, content, NULL, calls, NULL, reasoning.s);
+        free(reasoning.s);
+        if (!source) { t->failed = true; return; }
+        turn_add_borrowed(t, "assistant", "");
+        if (!t->failed) {
+            t->cm[t->n - 1].source = source;
+            t->cm[t->n - 1].no_thought = !chat_replays_thought(tmpl, source, i, n, pos, preserve);
+        }
+        return;
+    }
     bool oom = false, no_thought = false;
     char *text = chat_replay_assistant(tmpl, content, calls, reasoning.s, i, n, pos, preserve, &no_thought, &oom);
     free(reasoning.s);
+    jv_free(calls);
     if (oom) { t->failed = true; return; }
     if (!text) return;
     turn_add(t, "assistant", text);
@@ -402,6 +416,11 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
                 turn_add_native(t, "tool", result,
                                 (is_gemma4(tmpl) || is_muse(tmpl))
                                     ? name : NULL, NULL);
+                if (tmpl == TMPL_QWEN4 && !t->failed) {
+                    jv *source = q4_turn_source(&t->q4, NULL, result, NULL, jv_get(b, "tool_use_id"), NULL);
+                    if (!source) t->failed = true;
+                    else t->cm[t->n - 1].source = source;
+                }
             }
         } else if (!strcmp(bt, "thinking") || !strcmp(bt, "redacted_thinking")) {
             // Replayed reasoning. Anthropic wants it back so *it* can verify a
@@ -467,6 +486,15 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
     if (body.failed || calls_json.failed) {
         free(body.s); free(calls_json.s); t->failed = true; return true;
     }
+    if (tmpl == TMPL_QWEN4 && !pos && body.s) {
+        jv *source = q4_turn_source(&t->q4, content, NULL, NULL, NULL, NULL);
+        free(body.s);
+        free(calls_json.s);
+        if (!source) { t->failed = true; return true; }
+        turn_add_borrowed(t, role, "");
+        if (!t->failed) t->cm[t->n - 1].source = source;
+        return true;
+    }
     // the qwen35-family references trim the message's content (`|trim`)
     if (template_content_trims(tmpl) && body.s) body.n = py_strip_inplace(body.s, body.n);
     if (n_calls) {
@@ -477,7 +505,6 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
         if (!calls) { free(body.s); t->failed = true; return true; }
         if (pos) {
             anth_chat_turn(t, tmpl, msg, calls, message_index, messages->n, pos, preserve);
-            jv_free(calls);
             free(body.s);
             return true;
         }
@@ -974,8 +1001,15 @@ static char *messages_prompt(slot_t *s, sock_t fd, jv *req, tool_envelope *env,
             // the chat surface
             const char *ds = slot_default_system(s, native_tools != NULL);
             if (ok && !ts.n && !sys && ds) turn_add_borrowed(&t, "system", ds);
-            if (ok && sys) turn_add(&t, "system", sys);
-            else free(sys);
+            if (ok && sys) {
+                turn_add(&t, "system", sys);
+                jv *parts = jv_get(req, "system");
+                if (!t.failed && s->tmpl == TMPL_QWEN4 && parts && parts->type == J_ARR) {
+                    jv *source = q4_turn_source(&t.q4, parts, NULL, NULL, NULL, NULL);
+                    if (!source) t.failed = true;
+                    else t.cm[t.n - 1].source = source;
+                }
+            } else free(sys);
         }
     }
     chat_positions pos;
