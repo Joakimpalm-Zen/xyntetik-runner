@@ -75,6 +75,7 @@ K2H_GROUPS = 0          # k2-horizon: the hidden-state norm groups (0: not k2h)
 K2H_DECLARE = None      # the group count the file declares (default K2H_GROUPS)
 SPARK = False           # spark2_5: fused attn_qkv, per-head gate, SWA pattern,
                         # per-type rope widths, exact-GELU FFN
+SPARK_TIED = False      # reuse token embeddings for the output, as in the publisher files
 SPARK_GATE_FLAT = False # zero the per-head gate weights (sigmoid -> 0.5)
 SPARK_ALL_SWA = False   # pattern array all-sliding
 GRANITE = False    # granite: four muP scalars, tied embeddings
@@ -269,6 +270,8 @@ while i < len(args):
         # layout is gated on the real model)
         SPARK = True
         ARCH = "spark2_5"
+    elif a == "--spark-tied":
+        SPARK_TIED = True
     elif a == "--spark-gate-flat":
         SPARK_GATE_FLAT = True
     elif a == "--spark-all-swa":
@@ -806,7 +809,7 @@ for i in range(N_LAYER + MTP_LAYERS):
             (f"blk.{i}.post_norm.weight", [N_EMBD], ones(N_EMBD)),
         ]
 
-if MUSE or GRANITE or SPARK or K2H_GROUPS or PHI3_MINI:
+if MUSE or GRANITE or (SPARK and not SPARK_TIED) or K2H_GROUPS or PHI3_MINI:
     # muse: the real model's lm head is untied from the embeddings.
     # granite: the real models ARE tied, but a tied byte-vocab fixture locks
     # greedy argmax onto the input's last token (embedding self-similarity

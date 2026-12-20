@@ -1111,7 +1111,8 @@ when the answer is reproduced. The scope of replay is in
 The backward covers the dense gated transformer in its common shapes: Llama,
 Mistral, Qwen2.5 and Granite 4.x dense (muP scalars, tied output), the head
 transforms (logit scale, softcap, suppressed tokens), the attention output
-gate (afmoe, Muse-Glimmer), sandwich norms, per-layer output scale,
+gate (afmoe, Muse-Glimmer and the per-head gate on Spark 2.5 and 2.6),
+sandwich norms, per-layer output scale,
 sliding-window attention, partial-dimension RoPE (a rotation over part of each
 head), the GELU gated FFN (Gemma 3) beside the SiLU one, Apertus's ungated
 FFN (up, the xIELU activation with its per-layer parameters, down; the adapter

@@ -13,6 +13,8 @@
   `--kv-f32` to keep attention keys and values in f32 on the host
   while Metal computes the weight products. Runner rejects a conflicting
   compressed cache request even if the head width prevents compression.
+  Spark 2.5 and 2.6 support LoRA training on CPU and Metal through
+  the frozen attention gate on each head.
   Inkling 2 Mini can train dense and expert products on Metal.
   A bounded cache holds decoded expert weights on the device. The
   CPU recomputes outputs at risk of rounding differently.

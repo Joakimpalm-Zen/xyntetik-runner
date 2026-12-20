@@ -15215,8 +15215,6 @@ static bool lora_bw_supported(model_t *m, char *why, size_t cap) {
     // clamped OAI SwiGLU is not
     else if (m->ffn_act == ACT_SWIGLU_OAI)
         r = "FFN activation not in the backward (gpt-oss)";
-    else if (m->attn_gate_heads)
-        r = "per-head attention output gate (spark2_5) not in the backward";
     // k2-horizon's grouped RMSNorm is in the backward (xnorm_bw at the hidden-vector norms: attention, FFN, final)
     // R8.9.4 (2026-09-08): head transforms (logit scale, softcap, suppress),
     // muP scalars and the embedding norm, the attention output gate, the
@@ -16318,6 +16316,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
     float *u = s->u;
     float *hact = s->hact;
     bool gate = s->gate;
+    const int gate_w = gate && m->attn_gate_heads ? n_head : q_dim;   // spark2_5: one gate per head
     float rs = s->rs;
     int swa = s->swa;
     float *gpre = s->gpre;
@@ -16374,7 +16373,7 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
         if (vnorm && ly->wv)
             xp[np++] = (mv_part){ vpre, kv_dim, ly->wv, kv_dim, ly->bv };
         if (gate && !s->q35)
-            xp[np++] = (mv_part){ gpre, q_dim, ly->wq_gate, q_dim, NULL };
+            xp[np++] = (mv_part){ gpre, gate_w, ly->wq_gate, gate_w, NULL };
         matvec_b_parts(m->tp, xp, np, xn1, E, E, T);
     } else
     if (ok) {
@@ -16389,9 +16388,9 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
         if (vnorm && ly->wv)
             matvec_b(m->tp, vpre, kv_dim, ly->wv, xn1, E, E, kv_dim, ly->bv, T);
         // afmoe/muse: the output gate's own frozen projection of the normed
-        // input (qwen35's comes out of the fused Q projection)
+        // input (qwen35's comes out of the fused Q projection); spark2_5's is one value per head
         if (gate && !s->q35)
-            matvec_b(m->tp, gpre, q_dim, ly->wq_gate, xn1, E, E, q_dim, NULL, T);
+            matvec_b(m->tp, gpre, gate_w, ly->wq_gate, xn1, E, E, gate_w, NULL, T);
     }
     t_mv_exact = ex;
     // and the adapter deltas on them, every row on the pool (MLA's are lbw_mla_project's)
@@ -16484,12 +16483,19 @@ NUM_STAGE void lbw_recompute(model_t *m, int l, int T, float *dx, lbw_state *s, 
     }
     for (int t = 0; ok && t < T; t++) {
         if (gate) {
-            // sigmoid gate applied element-wise to the attention output
-            float *gt = gpre + (size_t)t * q_dim;
+            // sigmoid gate applied element-wise to the attention output, or per head over its outputs (spark2_5,
+            // the forward's attn_core order: one sigmoid per head, each output multiplied by it)
+            float *gt = gpre + (size_t)t * gate_w;
             float *aot = ao + (size_t)t * q_dim;
             memcpy(aopre + (size_t)t * q_dim, aot, sizeof(float) * (size_t)q_dim);
-            for (int i = 0; i < q_dim; i++)
-                aot[i] *= sigmoid_f(gt[i]);
+            if (gate_w != q_dim)
+                for (int h = 0; h < n_head; h++) {
+                    float sg = sigmoid_f(gt[h]);
+                    for (int d = 0; d < hd; d++) aot[(size_t)h * hd + d] *= sg;
+                }
+            else
+                for (int i = 0; i < q_dim; i++)
+                    aot[i] *= sigmoid_f(gt[i]);
         }
     }
     if (ok) {
@@ -16877,6 +16883,7 @@ NUM_STAGE void lbw_ffn_and_output(model_t *m, int l, int T, float *dx, lbw_state
     float *dxn2 = s->dxn2;
     float *dao = s->dao;
     bool gate = s->gate;
+    const int gate_w = gate && m->attn_gate_heads ? m->n_head : q_dim;   // spark2_5: one gate per head
     float rs = s->rs;
     float *gpre = s->gpre;
     float *aopre = s->aopre;
@@ -17061,7 +17068,24 @@ mixer_output:
     } else {
         ok = ok && lora_site_bw0(m, l, LW_O, ly->wo, ao, dbr, dao, q_dim, E, T);
     }
-    if (ok && gate) {
+    if (ok && gate && gate_w != q_dim) {
+        // spark2_5's per-head gate: out[h][d] = pre[h][d] * sigmoid(g[h]): d pre = dao * s; d g[h] = s(1-s) times
+        // the sum over the head's outputs of dao * pre (ascending d)
+        const int hdg = q_dim / gate_w;
+        for (int t = 0; t < T; t++)
+            for (int h = 0; h < gate_w; h++) {
+                float sg = sigmoid_f(gpre[(size_t)t * gate_w + h]), acc = 0.0f;
+                float *dah = dao + (size_t)t * q_dim + (size_t)h * hdg;
+                const float *aph = aopre + (size_t)t * q_dim + (size_t)h * hdg;
+                for (int d = 0; d < hdg; d++) {
+                    acc += dah[d] * aph[d];
+                    dah[d] *= sg;
+                }
+                dg[(size_t)t * gate_w + h] = acc * sg * (1.0f - sg);
+            }
+        ok = matvec_t(m, ly->wq_gate, dg, dxg, E, gate_w, T);
+        for (size_t i = 0; ok && i < (size_t)T * E; i++) dxn1[i] += dxg[i];
+    } else if (ok && gate) {
         // out = pre * sigmoid(g): d pre = dao * s; d g = dao * pre * s(1-s);
         // the gate projection is frozen, so its adjoint lands on the normed
         // input through one transposed matvec of the base weight

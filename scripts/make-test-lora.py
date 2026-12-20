@@ -73,6 +73,17 @@ def read_base(path):
         # refuses a mismatch); granite and muse-glimmer fixtures are not llama
         BASE_ARCH = arch
     tens = [[name, dims, ttype, toff] for name, dims, ttype, toff in directory]
+    if BASE_ARCH == "spark2_5":
+        # spark2_5 fuses [Q rows | K rows | V rows] in attn_qkv; the loader slices it, and an adapter names the
+        # slices attn_q / attn_k / attn_v: each a view of its rows (an F32 base's merged reference lands in them)
+        hd = kv[f"{arch}.attention.key_length"]
+        q_rows, kv_rows = kv[f"{arch}.attention.head_count"] * hd, kv[f"{arch}.attention.head_count_kv"] * hd
+        for name, dims, ttype, toff in list(tens):
+            if name.endswith(".attn_qkv.weight") and dims[1] == q_rows + 2 * kv_rows:
+                pre, row = name[:-len("attn_qkv.weight")], dims[0] * 4
+                tens += [[pre + "attn_q.weight", [dims[0], q_rows], ttype, toff],
+                         [pre + "attn_k.weight", [dims[0], kv_rows], ttype, toff + q_rows * row],
+                         [pre + "attn_v.weight", [dims[0], kv_rows], ttype, toff + (q_rows + kv_rows) * row]]
     data0 = (end + 31) & ~31
     return d, tens, data0
 
