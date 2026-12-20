@@ -1,0 +1,54 @@
+{
+  "row": "gpt-oss-20b-keep30-mxfp4",
+  "backend": "metal",
+  "commit": "6d722b0ea12ef7c608fd9e9e14e6c37169a53a8b",
+  "runner_sha256": "088ec2d2f73e02eaedbe3364d12dae3568744de80000914d6e51d79cefa05e40",
+  "model_sha256": "e6b884b3de28a78858097bbee25c9c503975992a2bbc8943e0ef2c4bbbc14312",
+  "initial_adapter_sha256": null,
+  "base": "gpt-oss-20b-keep30-mxfp4",
+  "resume": {
+    "cpu_checkpoint_step": 2,
+    "final_step": 4,
+    "adapter_sha256": "9fa84ee3c48d9318b63e6f372f23be3956f2e8148fd20a2b1c2110caf8aead55",
+    "tensors_on_device": 1099,
+    "tensors_on_cpu": 0
+  },
+  "corpus": "tests/fixtures/gold-corpus-2k.txt",
+  "corpus_sha256": "56e9fcba658f72ae029598926ccb84beadf71757c603cf59aaf587a70b78d066",
+  "context": 512,
+  "batch": 64,
+  "threads": 4,
+  "gpu_layers_requested": 99,
+  "positions": 143,
+  "top_k": 20,
+  "solo": {
+    "matched": 143,
+    "within_half_nat": 143,
+    "max_target_delta": 0.09733391000000013,
+    "gpu_layers": 24,
+    "layers": 24,
+    "host_experts": 0,
+    "cpu_scores_sha256": "a18f7e23c8a966ae30eaf201f0236d3df95287a0892f39327dc1b6f760fc085b",
+    "metal_scores_sha256": "bafabd47611df89aeca1fde915c04ad02763d45110049992bd7ca7ad598bb0d0"
+  },
+  "batched": {
+    "matched": 143,
+    "within_half_nat": 143,
+    "max_target_delta": 0.9820461300000005,
+    "gpu_layers": 24,
+    "layers": 24,
+    "host_experts": 0,
+    "cpu_scores_sha256": "acabdb1d3ccb640c0b7913e2b356814f538c9bf599b593d21567f01719280758",
+    "metal_scores_sha256": "db6c5d1a4b27cc90234438b151e7d0e489de716e67e7a44b4b7cd706127437ee"
+  },
+  "identity": {
+    "mean_error_over_range": 5.18e-05,
+    "limit": 0.001
+  },
+  "llama_cpp_cpu": {
+    "matched": 130,
+    "margin": 138,
+    "rev": "b344b48b1fd6c54eaaf976d1743f7f0459e5d196"
+  },
+  "scope": "Same-file execution comparison. The half-nat count requires both top choices within 0.5 nats on both sides. No new publisher fidelity claim."
+}

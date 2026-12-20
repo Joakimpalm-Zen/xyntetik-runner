@@ -4137,7 +4137,12 @@
           "reason": "Migration: policy decision 2026-10-22, Tier 2 with its near-miss disclosure; it stays published.",
           "last_validated_release": null
         }
-      ]
+      ],
+      "metal_training": {
+        "status": "pass",
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
+      }
     },
     {
       "id": "qwen3-4b-q4_k_m-bartowski",
