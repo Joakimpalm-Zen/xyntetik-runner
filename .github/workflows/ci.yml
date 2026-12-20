@@ -1117,14 +1117,13 @@ jobs:
         run: .venv/bin/python scripts/ci-run.py --timeout 2400 t3-gates -- make -j"$(nproc)" T3=1 test-gates-core PYTHON=.venv/bin/python
       - name: deterministic generation, training and replay
         run: |
-          # the CUDA-only cases (test_cuda_*, the GPU training pair) run in the
-          # CUDA gate (make test-cuda-gated), and test_replay_across_the_1_24_0_boundary_is_unchanged
-          # needs the shipped v1.24.0 release binary (XR_RELEASE_1_24_0_BIN); a
-          # hosted runner has neither and --no-skips would fail on them
-          # (tests/test_ci_contracts.py checks)
+          # CUDA cases run in make test-cuda-gated and Metal training in
+          # macos-suite-metal-pytest. test_replay_across_the_1_24_0_boundary_is_unchanged
+          # needs the shipped v1.24.0 release binary (XR_RELEASE_1_24_0_BIN).
+          # The hosted Linux job requires every selected test to run.
           .venv/bin/python scripts/ci-run.py --timeout 1500 t3 -- .venv/bin/python -m pytest -q \
             tests/test_transcript.py tests/test_train.py tests/test_session_images.py tests/test_canon_gaps.py tests/test_train_segments.py tests/test_train_replay.py \
-            -k "not gpu_training_matches_cpu_bytes and not test_cuda_ and not train_gpu_matches_cpu_within_rounding and not train_gpu_budget_decides and not train_gpu_failed_moment_pull and not test_replay_across_the_1_24_0_boundary_is_unchanged" \
+            -k "not gpu_training_matches_cpu_bytes and not test_cuda_ and not train_gpu_matches_cpu_within_rounding and not train_gpu_budget_decides and not train_gpu_failed_moment_pull and not test_train_gpu_on_metal_ and not test_metal_ and not test_replay_across_the_1_24_0_boundary_is_unchanged" \
             --junitxml=.build/ci/t3.xml
           .venv/bin/python scripts/check-junit.py --no-skips .build/ci/t3.xml
       # R6.161.8: the whole root pytest in this T3 build, with the list and
@@ -1200,6 +1199,11 @@ jobs:
         run: |
           .venv/bin/python scripts/ci-run.py --timeout 1800 metal-pytest -- .venv/bin/python -m pytest -n auto --dist loadfile -q -ra --junitxml=.build/ci/metal-pytest.xml tests/test_metal_*.py
           .venv/bin/python scripts/check-junit.py --no-skips-matching 'not generated' .build/ci/metal-pytest.xml
+      - name: Metal training products, fallback and resume
+        if: matrix.part == 'metal-pytest'
+        run: |
+          .venv/bin/python scripts/ci-run.py --timeout 600 metal-training -- .venv/bin/python -m pytest -q -ra --junitxml=.build/ci/metal-training.xml tests/test_train.py -k 'test_train_gpu_on_metal_ or test_metal_'
+          .venv/bin/python scripts/check-junit.py --no-skips .build/ci/metal-training.xml
       - uses: actions/upload-artifact@v7
         if: always()
         with:
