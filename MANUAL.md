@@ -1628,7 +1628,11 @@ merely dense matvec/matmul support.
   [v9A](docs/model-support.md#qwen4-35b-a3b-iq3-640k-recovered) files have
   no Metal result yet. `scripts/qwen4-metal-check.py --model FILE --out RECORD`
   selects this route explicitly with `RUNNER_QWEN4_METAL=1`. Flash Next
-  requires this setting. The script records the digest of each part and
+  requires this setting. On the [four-part Flash Next export](docs/model-support.md#qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head),
+  also pass `--env RUNNER_QWEN4_METAL_CPU_ORDER=1` to reproduce the CPU
+  scores in both scoring modes. The publisher comparison missed both
+  fidelity targets on CPU and Metal.
+  The script records the digest of each part and
   checks the build, CPU and Metal scores in both scoring modes, device
   placement, forced expert offload and the memory estimate against actual
   allocations. Use `--row ID` to verify each part against the roster.

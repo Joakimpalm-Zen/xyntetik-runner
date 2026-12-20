@@ -1,0 +1,404 @@
+{
+  "schema": "xyntetik.qwen4-metal-check.v2",
+  "model": "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf",
+  "invocation": [
+    "--model",
+    "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf",
+    "--row",
+    "qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head",
+    "--context",
+    "2048",
+    "--batch",
+    "64",
+    "--threads",
+    "5",
+    "--prompt-file",
+    "short.txt",
+    "--env",
+    "RUNNER_QWEN4_METAL_CPU_ORDER=1",
+    "--train",
+    "--train-corpus-tokens",
+    "--mtp",
+    "--out",
+    "ordered-short.json"
+  ],
+  "route": "products (RUNNER_QWEN4_METAL=1)",
+  "checks": {
+    "binding": {
+      "pass": true,
+      "problems": [],
+      "row": "qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head",
+      "files": [
+        {
+          "name": "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf",
+          "bytes": 26481462400,
+          "sha256": "522632bbb6f2c353621762be5bd48b270b1ff9fe60a9630bd47d5ef097aa0fa2"
+        },
+        {
+          "name": "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00002-of-00004.gguf",
+          "bytes": 28347013600,
+          "sha256": "1bf19aeb071d34889f4a2a0b176fe7be85f2d3dafcb7192a4f5414a94af6e337"
+        },
+        {
+          "name": "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00003-of-00004.gguf",
+          "bytes": 28800138432,
+          "sha256": "53ada4d2c3f2e189ce209520ecad0ae9649028b19e6bb9a55a021613b204e93b"
+        },
+        {
+          "name": "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00004-of-00004.gguf",
+          "bytes": 2803798784,
+          "sha256": "3a8c77474c82c5e81212ef3c5ef2330e75413cc60241d600fcfd87e4e2143b66"
+        }
+      ]
+    },
+    "provenance": {
+      "pass": true,
+      "problems": [],
+      "version": "1.26.0",
+      "build": {
+        "commit": "3ded31ad8fcdec97738dae0338236fad91ea7e74",
+        "dirty": false,
+        "binary_sha256": "5ea652f324459ab916904bd54047d307489f70ca4880da89a7d4b261bc5bb92d",
+        "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+        "os": "macos",
+        "arch": "arm64",
+        "flavor": null
+      },
+      "binary_sha256": "5ea652f324459ab916904bd54047d307489f70ca4880da89a7d4b261bc5bb92d",
+      "dirty_allowed": false
+    },
+    "route": {
+      "pass": true,
+      "problems": [],
+      "arms": [
+        {
+          "label": "metal-solo",
+          "paths": {
+            "solo": {
+              "forwards": 143,
+              "rows_max": 1
+            }
+          },
+          "kernels": {
+            "metal_projections": 314743,
+            "metal_qwen4_attention": 1716,
+            "metal_qwen4_deltanet": 5148,
+            "host_projections": 0,
+            "host_qwen4_attention": 0,
+            "host_qwen4_dn_gates": 247104,
+            "metal_qwen4_attention_exact": 1716,
+            "host_qwen4_attn_softmax": 41184,
+            "host_qwen4_attn_softmax_qsa": 0
+          }
+        },
+        {
+          "label": "metal-chunked",
+          "paths": {
+            "keep": {
+              "forwards": 9,
+              "rows_max": 16
+            }
+          },
+          "kernels": {
+            "metal_projections": 105435,
+            "metal_qwen4_attention": 108,
+            "metal_qwen4_deltanet": 5148,
+            "host_projections": 0,
+            "host_qwen4_attention": 0,
+            "host_qwen4_dn_gates": 247104,
+            "metal_qwen4_attention_exact": 108,
+            "host_qwen4_attn_softmax": 41184,
+            "host_qwen4_attn_softmax_qsa": 0
+          }
+        }
+      ]
+    },
+    "score": {
+      "pass": true,
+      "problems": [],
+      "modes": {
+        "solo": {
+          "same_tokens": true,
+          "positions": 143,
+          "max_delta": 0.0,
+          "mean_delta": 0.0,
+          "argmax_agreement": 1.0,
+          "sum_logprob_metal": -280.3272619187478,
+          "sum_logprob_cpu": -280.3272619187478
+        },
+        "chunked": {
+          "same_tokens": true,
+          "positions": 143,
+          "max_delta": 0.0,
+          "mean_delta": 0.0,
+          "argmax_agreement": 1.0,
+          "sum_logprob_metal": -282.1175889599207,
+          "sum_logprob_cpu": -282.1175889599207
+        }
+      },
+      "bounds": {
+        "max_delta": 0.25,
+        "mean_delta": 0.02,
+        "min_argmax_agreement": 0.99
+      },
+      "arms": [
+        {
+          "label": "metal-solo",
+          "paths": {
+            "solo": {
+              "forwards": 143,
+              "rows_max": 1
+            }
+          },
+          "kernels": {
+            "metal_projections": 314743,
+            "metal_qwen4_attention": 1716,
+            "metal_qwen4_deltanet": 5148,
+            "host_projections": 0,
+            "host_qwen4_attention": 0,
+            "host_qwen4_dn_gates": 247104,
+            "metal_qwen4_attention_exact": 1716,
+            "host_qwen4_attn_softmax": 41184,
+            "host_qwen4_attn_softmax_qsa": 0
+          }
+        },
+        {
+          "label": "metal-chunked",
+          "paths": {
+            "keep": {
+              "forwards": 9,
+              "rows_max": 16
+            }
+          },
+          "kernels": {
+            "metal_projections": 105435,
+            "metal_qwen4_attention": 108,
+            "metal_qwen4_deltanet": 5148,
+            "host_projections": 0,
+            "host_qwen4_attention": 0,
+            "host_qwen4_dn_gates": 247104,
+            "metal_qwen4_attention_exact": 108,
+            "host_qwen4_attn_softmax": 41184,
+            "host_qwen4_attn_softmax_qsa": 0
+          }
+        },
+        {
+          "label": "cpu-solo",
+          "paths": {
+            "solo": {
+              "forwards": 143,
+              "rows_max": 1
+            }
+          },
+          "kernels": {
+            "metal_projections": null,
+            "metal_qwen4_attention": null,
+            "metal_qwen4_deltanet": null,
+            "host_projections": null,
+            "host_qwen4_attention": null,
+            "host_qwen4_dn_gates": null,
+            "metal_qwen4_attention_exact": null,
+            "host_qwen4_attn_softmax": null,
+            "host_qwen4_attn_softmax_qsa": null
+          }
+        },
+        {
+          "label": "cpu-chunked",
+          "paths": {
+            "keep": {
+              "forwards": 9,
+              "rows_max": 16
+            }
+          },
+          "kernels": {
+            "metal_projections": null,
+            "metal_qwen4_attention": null,
+            "metal_qwen4_deltanet": null,
+            "host_projections": null,
+            "host_qwen4_attention": null,
+            "host_qwen4_dn_gates": null,
+            "metal_qwen4_attention_exact": null,
+            "host_qwen4_attn_softmax": null,
+            "host_qwen4_attn_softmax_qsa": null
+          }
+        }
+      ]
+    },
+    "fit": {
+      "pass": true,
+      "problems": [],
+      "rows": [
+        {
+          "slots": 1,
+          "fit_bytes": 1295759616,
+          "allocated_per_slot": 1295759616,
+          "command": [
+            "-m",
+            "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf",
+            "--info",
+            "fit",
+            "--format",
+            "json",
+            "-c",
+            "2048",
+            "-t",
+            "5",
+            "-b",
+            "64",
+            "--parallel",
+            "1"
+          ]
+        },
+        {
+          "slots": 2,
+          "fit_bytes": 2591519232,
+          "allocated_per_slot": 1295759616,
+          "command": [
+            "-m",
+            "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf",
+            "--info",
+            "fit",
+            "--format",
+            "json",
+            "-c",
+            "2048",
+            "-t",
+            "5",
+            "-b",
+            "64",
+            "--parallel",
+            "2"
+          ]
+        }
+      ]
+    },
+    "offload": {
+      "pass": true,
+      "problems": [],
+      "experts_on_host": 48,
+      "kernels": {
+        "metal_projections": 108823,
+        "metal_qwen4_attention": 1716,
+        "metal_qwen4_deltanet": 5148,
+        "host_projections": 205920,
+        "host_qwen4_attention": 0,
+        "host_qwen4_dn_gates": 247104,
+        "metal_qwen4_attention_exact": 1716,
+        "host_qwen4_attn_softmax": 41184,
+        "host_qwen4_attn_softmax_qsa": 0
+      },
+      "paths": {
+        "solo": {
+          "forwards": 143,
+          "rows_max": 1
+        }
+      },
+      "score": {
+        "same_tokens": true,
+        "positions": 143,
+        "max_delta": 0.0,
+        "mean_delta": 0.0,
+        "argmax_agreement": 1.0,
+        "sum_logprob_metal": -280.3272619187478,
+        "sum_logprob_cpu": -280.3272619187478
+      },
+      "command": [
+        "-m",
+        "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf",
+        "--score",
+        "-f",
+        "short.txt",
+        "-c",
+        "2048",
+        "-t",
+        "5",
+        "-b",
+        "64",
+        "--cpu-moe"
+      ]
+    },
+    "draft": {
+      "pass": true,
+      "problems": [],
+      "same_text": true,
+      "head": {
+        "runs": 26,
+        "failed": 0,
+        "metal_projections": 3344,
+        "host_projections": 0,
+        "metal_attention": 26,
+        "host_attention": 0
+      },
+      "spec": {
+        "rounds": 12,
+        "drafted": 24,
+        "accepted": 12
+      },
+      "command": [
+        "-m",
+        "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf",
+        "-f",
+        "short.txt",
+        "-n",
+        "24",
+        "--temp",
+        "0",
+        "-c",
+        "2048",
+        "-t",
+        "5",
+        "-b",
+        "64",
+        "--draft",
+        "mtp",
+        "--draft-k",
+        "2"
+      ]
+    },
+    "training": {
+      "pass": true,
+      "problems": [],
+      "report": {
+        "status": "pass",
+        "device": "metal",
+        "weight_placement": "metal",
+        "tensors_on_device": 5963,
+        "tensors_on_cpu": 0,
+        "min_mm_calls": 24332,
+        "min_mvt_calls": 15983,
+        "loss_cpu": [
+          2.758405,
+          2.501046,
+          2.017422,
+          1.54347
+        ],
+        "loss_metal": [
+          2.758405,
+          2.501046,
+          2.017422,
+          1.54347
+        ],
+        "max_relative_loss_delta": 0.0,
+        "adapter_sha256": "202b5cc2444ff8c553084bc69e4e87216b1da7ec1b075c72b56731ad970b1bdd",
+        "cpu_adapter_sha256": "202b5cc2444ff8c553084bc69e4e87216b1da7ec1b075c72b56731ad970b1bdd",
+        "adapter_backend": "metal",
+        "adapter_score_delta": 0.0,
+        "adapter_device_calls": 1596,
+        "adapter_device_pairs": 228,
+        "adapter_host_calls": 0,
+        "model_sha256": "522632bbb6f2c353621762be5bd48b270b1ff9fe60a9630bd47d5ef097aa0fa2"
+      },
+      "command": [
+        "metal-train-smoke.py",
+        "--model",
+        "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf",
+        "--runner",
+        "runner",
+        "--row",
+        "qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head",
+        "--corpus-tokens"
+      ]
+    }
+  },
+  "status": "pass"
+}

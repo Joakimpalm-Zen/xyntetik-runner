@@ -142,3 +142,6 @@
   retains nonempty reasoning on intermediate calls in ordinary tool loops.
   Qwen 3.8 trims message and reasoning text and joins Chat Completions
   text parts without adding a newline.
+  The four-part Qwen3.8 Flash Next IQ3_S export now has opt-in Metal
+  scoring, MTP and LoRA checks. CPU and Metal missed both publisher
+  fidelity targets on the same 1,023 predictions.

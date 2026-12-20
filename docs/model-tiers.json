@@ -3580,7 +3580,7 @@
       "model": "Qwen3.8-Flash-Next",
       "family": "Qwen3.8",
       "tier": "tier1",
-      "claim": "Experimental: part 2 of this 4-part set was republished on 2026-12-08 with metadata that agrees with part 1, its tensor bytes unchanged; releases 1.22.0 to 1.24.0 refused the earlier part 2 (`split GGUF part 2/4 is from another set`). On the CPU, Runner 1.24.0 loads the published set and answers the pinned 48-token request with the same 223 bytes (sha256 `d10ba25da7047454`), with and without `--mtp`, as the 2-part trunk ([qwen3.8-flash-next-gsq-rco-iq3_s](#qwen3.8-flash-next-gsq-rco-iq3_s)) with the standalone head ([qwen3.8-flash-next-mtp-q8_0](#qwen3.8-flash-next-mtp-q8_0), `--mtp-file`) gives on the same build. The qwen4exp architecture is admitted with its publisher float32 comparison still unmeasured, and no gate has run on this 4-part file; the admission evidence is on the upstream 2-part trunk.",
+      "claim": "Experimental: part 2 of this 4-part set was republished on 2026-12-08 with metadata that agrees with part 1, its tensor bytes unchanged; releases 1.22.0 to 1.24.0 refused the earlier part 2 (`split GGUF part 2/4 is from another set`). On the CPU, Runner 1.24.0 loads the published set and answers the pinned 48-token request with the same 223 bytes (sha256 `d10ba25da7047454`), with and without `--mtp`, as the 2-part trunk ([qwen3.8-flash-next-gsq-rco-iq3_s](#qwen3.8-flash-next-gsq-rco-iq3_s)) with the standalone head ([qwen3.8-flash-next-mtp-q8_0](#qwen3.8-flash-next-mtp-q8_0), `--mtp-file`) gives on the same build. The four-part file also reproduces these 223 bytes on opt-in Metal. Its publisher fidelity check missed both targets on CPU and Metal.",
       "architecture": "qwen4exp",
       "upstream": {
         "checkpoint": "Qwen/Qwen3.8-Flash-Next",
@@ -3630,15 +3630,17 @@
         "features": [
           "text"
         ],
-        "fp32_reference": "owed",
-        "anchor": "CPU forward anchored on llama.cpp on a toy fixture and on the upstream 2-part trunk (greedy 12 tokens identical to llama.cpp b11433), agreement with another engine; the publisher's float32 comparison is owed.",
-        "context": null,
-        "limitations": "The trunk's fidelity to its parent is unmeasured. The trunk is ISTA-DASLab's GSQ-RCO IQ3_S, a learned post-training quantization fitted on calibration data. The same method's Qwen3.8-27B file reads outside the fidelity bar against Qwen's float32 reference (R4.32), so until this trunk's own reference read runs, treat it as a derivative of unknown distance from the parent.",
+        "fp32_reference": "measured",
+        "anchor": "Publisher float32 smoke comparison against `Qwen/Qwen3.8-Flash-Next@de4b8e4d` using `scripts/qwen4-reference.py` on CPU (Transformers 5.27.0, eager, full vocabulary). On the first 1,024 tokens of gold-corpus-2k, CPU and ordered Metal each scored 827/1,023 top tokens correctly against the reference, with mean KLD 0.194235 and 701/792 (88.51%) agreement above a 0.5-nat margin. This missed the joint targets of at most 0.05 mean KLD and at least 97% high-margin agreement.",
+        "context": 2048,
+        "limitations": "Text only. This GSQ-RCO IQ3_S derivative defaults to CPU. Enable Metal explicitly. With `RUNNER_QWEN4_METAL=1` and `RUNNER_QWEN4_METAL_CPU_ORDER=1` at context 2,048, Metal matched CPU top tokens and reported target log probabilities at all 143 and 1,023 positions, comparing single-row and batched runs separately. Metal ran projections, attention scores and values, and the DeltaNet recurrence. Softmax and DeltaNet gates used the host. Without CPU ordering, single-row Metal agreed with CPU on 138/143 top tokens (maximum target log probability difference 1.2378 nats) and with llama.cpp `b344b48` on 130/143 (139/143 within 0.5 nats on both sides). The embedded MTP head matched CPU text, with 12 of 24 proposals accepted and all 26 head runs using Metal for products and attention. Four rank-8 LoRA updates with `--train-gpu` placed all 5,963 tracked weight tensors on Metal. Losses and adapter bytes matched CPU, including a restart on Metal from the second CPU checkpoint step. The reloaded adapter ran on Metal with no host adapter calls.",
         "evidence": [
           "docs/qwen4exp-admission-evidence/README.md",
-          "tests/compatibility/coverage.json"
+          "tests/compatibility/coverage.json",
+          "docs/compat-reports/metal-training/qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head/ordered-short.json",
+          "docs/compat-reports/metal-training/qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head/ordered-publisher.json"
         ],
-        "missing": "Every gate on this file; the publisher float32 comparison."
+        "missing": "Full-context Metal validation and publisher fidelity within the stated targets."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -3688,22 +3690,46 @@
           }
         },
         "metal": {
-          "kind": "limit",
-          "reason": "This Flash Next export defaults to CPU. With `RUNNER_QWEN4_METAL=1`, the embedded head ran its projections and attention on Metal and matched the CPU's 32-token greedy output. The file's full Metal validation is pending.",
-          "matrix": "MANUAL.md#support-matrix"
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-20",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "4aec87a4b4eed6949895a28258af1a0a1967a2c8",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "d10ba25da7047454a710e0cf7bbbf5fea726c9a13aaa2faee515da122abaa13c",
+          "ran": "env RUNNER_QWEN4_METAL=1 runner -m Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "833af0e3c7d9d9221c9dd8766e6fce2ff6b60756286e25bff0766ef2ff494ec6",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "4aec87a4b4eed6949895a28258af1a0a1967a2c8",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
         }
       },
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "hyper-connections (qwen4exp)"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.25.0",
-        "date": "2026-12-12"
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
       },
       "transitions": [
         {
@@ -3725,7 +3751,12 @@
           "last_validated_release": "1.24.0"
         }
       ],
-      "experimental": true
+      "experimental": true,
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-20",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "qwen3.8-flash-next-mtp-q8_0",

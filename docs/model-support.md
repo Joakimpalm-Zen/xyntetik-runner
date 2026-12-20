@@ -708,7 +708,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Qwen3.8</b>, 2 models: CPU 🟨 1 of 6 · CUDA 🟨 4 of 6 · Metal 🟨 4 of 6 · Train 🟨 4 of 6</summary>
+<summary><b>Qwen3.8</b>, 2 models: CPU 🟨 1 of 6 · CUDA 🟨 4 of 6 · Metal 🟨 5 of 6 · Train 🟨 5 of 6</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
@@ -718,7 +718,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 <tr><td><a href="#qwen3.8-27b-ud-q4_k_m"><code>Qwen3.8-27B-UD-Q4_K_M.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen3.8-27b-ud-q4_k_m.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td colspan="5"><b>Qwen3.8-Flash-Next</b>, experimental</td></tr>
 <tr><td><a href="#qwen3.8-flash-next-gsq-rco-iq3_s"><code>Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf</code></a> (2 parts)</td><td></td><td></td><td></td><td></td></tr>
-<tr><td><a href="#qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head"><code>Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf</code></a> (4 parts)</td><td></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td>no: hyper-connections (qwen4exp)</td></tr>
+<tr><td><a href="#qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head"><code>Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf</code></a> (4 parts)</td><td></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td><a href="#qwen3.8-flash-next-mtp-q8_0"><code>Qwen3.8-Flash-Next-MTP-Q8_0.gguf</code></a></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap><a href="#qwen3.8-flash-next-gsq-rco-iq3_s">Trunk only</a><br>✅ 1.26.0<br>2026-12-20</td></tr>
 </tbody>
 </table>
@@ -2973,24 +2973,24 @@ Experimental: ISTA-DASLab's IQ3_S trunk of Qwen3.8-Flash-Next, the file the publ
 <a id="qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head"></a>
 ##### `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf` (4 parts)
 
-Experimental: part 2 of this 4-part set was republished on 2026-12-08 with metadata that agrees with part 1, its tensor bytes unchanged; releases 1.22.0 to 1.24.0 refused the earlier part 2 (`split GGUF part 2/4 is from another set`). On the CPU, Runner 1.24.0 loads the published set and answers the pinned 48-token request with the same 223 bytes (sha256 `d10ba25da7047454`), with and without `--mtp`, as the 2-part trunk ([qwen3.8-flash-next-gsq-rco-iq3_s](#qwen3.8-flash-next-gsq-rco-iq3_s)) with the standalone head ([qwen3.8-flash-next-mtp-q8_0](#qwen3.8-flash-next-mtp-q8_0), `--mtp-file`) gives on the same build. The qwen4exp architecture is admitted with its publisher float32 comparison still unmeasured, and no gate has run on this 4-part file; the admission evidence is on the upstream 2-part trunk.
+Experimental: part 2 of this 4-part set was republished on 2026-12-08 with metadata that agrees with part 1, its tensor bytes unchanged; releases 1.22.0 to 1.24.0 refused the earlier part 2 (`split GGUF part 2/4 is from another set`). On the CPU, Runner 1.24.0 loads the published set and answers the pinned 48-token request with the same 223 bytes (sha256 `d10ba25da7047454`), with and without `--mtp`, as the 2-part trunk ([qwen3.8-flash-next-gsq-rco-iq3_s](#qwen3.8-flash-next-gsq-rco-iq3_s)) with the standalone head ([qwen3.8-flash-next-mtp-q8_0](#qwen3.8-flash-next-mtp-q8_0), `--mtp-file`) gives on the same build. The four-part file also reproduces these 223 bytes on opt-in Metal. Its publisher fidelity check missed both targets on CPU and Metal.
 
 - **File:** `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf` (sha256 `522632bbb6f2c353621762be5bd48b270b1ff9fe60a9630bd47d5ef097aa0fa2`, 26,481,462,400 bytes, from [Joakimpalm-Zen/Qwen3.8-Flash-Next-MTP-GGUF](https://huggingface.co/Joakimpalm-Zen/Qwen3.8-Flash-Next-MTP-GGUF) in `trunk-with-head/` at revision `edf4496e9248`); `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00002-of-00004.gguf` (sha256 `1bf19aeb071d34889f4a2a0b176fe7be85f2d3dafcb7192a4f5414a94af6e337`, 28,347,013,600 bytes, from [Joakimpalm-Zen/Qwen3.8-Flash-Next-MTP-GGUF](https://huggingface.co/Joakimpalm-Zen/Qwen3.8-Flash-Next-MTP-GGUF) in `trunk-with-head/` at revision `edf4496e9248`); `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00003-of-00004.gguf` (sha256 `53ada4d2c3f2e189ce209520ecad0ae9649028b19e6bb9a55a021613b204e93b`, 28,800,138,432 bytes, from [Joakimpalm-Zen/Qwen3.8-Flash-Next-MTP-GGUF](https://huggingface.co/Joakimpalm-Zen/Qwen3.8-Flash-Next-MTP-GGUF) in `trunk-with-head/` at revision `edf4496e9248`); `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00004-of-00004.gguf` (sha256 `3a8c77474c82c5e81212ef3c5ef2330e75413cc60241d600fcfd87e4e2143b66`, 2,803,798,784 bytes, from [Joakimpalm-Zen/Qwen3.8-Flash-Next-MTP-GGUF](https://huggingface.co/Joakimpalm-Zen/Qwen3.8-Flash-Next-MTP-GGUF) in `trunk-with-head/` at revision `edf4496e9248`).
 - **Upstream checkpoint:** Qwen/Qwen3.8-Flash-Next.
 - **Quantization:** IQ3_S codebook mix with the MTP head (4 parts).
 - **Licence:** `qwen-community-1.0`, as the Qwen/Qwen3.8-Flash-Next model card states it.
 - **Features claimed:** text. A feature not listed is not claimed.
-- **Numerical anchor (a publisher float32 comparison is feasible and owed):** CPU forward anchored on llama.cpp on a toy fixture and on the upstream 2-part trunk (greedy 12 tokens identical to llama.cpp b11433), agreement with another engine; the publisher's float32 comparison is owed.
-- **Context tested:** not recorded.
-- **Known limitations:** The trunk's fidelity to its parent is unmeasured. The trunk is ISTA-DASLab's GSQ-RCO IQ3_S, a learned post-training quantization fitted on calibration data. The same method's Qwen3.8-27B file reads outside the fidelity bar against Qwen's float32 reference (R4.32), so until this trunk's own reference read runs, treat it as a derivative of unknown distance from the parent.
-- **Still missing:** Every gate on this file; the publisher float32 comparison.
-- **Evidence:** [docs/qwen4exp-admission-evidence/README.md](qwen4exp-admission-evidence/README.md), [tests/compatibility/coverage.json](../tests/compatibility/coverage.json).
+- **Numerical anchor (a publisher float32 comparison exists):** Publisher float32 smoke comparison against `Qwen/Qwen3.8-Flash-Next@de4b8e4d` using `scripts/qwen4-reference.py` on CPU (Transformers 5.27.0, eager, full vocabulary). On the first 1,024 tokens of gold-corpus-2k, CPU and ordered Metal each scored 827/1,023 top tokens correctly against the reference, with mean KLD 0.194235 and 701/792 (88.51%) agreement above a 0.5-nat margin. This missed the joint targets of at most 0.05 mean KLD and at least 97% high-margin agreement.
+- **Context tested:** 2048.
+- **Known limitations:** Text only. This GSQ-RCO IQ3_S derivative defaults to CPU. Enable Metal explicitly. With `RUNNER_QWEN4_METAL=1` and `RUNNER_QWEN4_METAL_CPU_ORDER=1` at context 2,048, Metal matched CPU top tokens and reported target log probabilities at all 143 and 1,023 positions, comparing single-row and batched runs separately. Metal ran projections, attention scores and values, and the DeltaNet recurrence. Softmax and DeltaNet gates used the host. Without CPU ordering, single-row Metal agreed with CPU on 138/143 top tokens (maximum target log probability difference 1.2378 nats) and with llama.cpp `b344b48` on 130/143 (139/143 within 0.5 nats on both sides). The embedded MTP head matched CPU text, with 12 of 24 proposals accepted and all 26 head runs using Metal for products and attention. Four rank-8 LoRA updates with `--train-gpu` placed all 5,963 tracked weight tensors on Metal. Losses and adapter bytes matched CPU, including a restart on Metal from the second CPU checkpoint step. The reloaded adapter ran on Metal with no host adapter calls.
+- **Still missing:** Full-context Metal validation and publisher fidelity within the stated targets.
+- **Evidence:** [docs/qwen4exp-admission-evidence/README.md](qwen4exp-admission-evidence/README.md), [tests/compatibility/coverage.json](../tests/compatibility/coverage.json), [docs/compat-reports/metal-training/qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head/ordered-short.json](compat-reports/metal-training/qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head/ordered-short.json), [docs/compat-reports/metal-training/qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head/ordered-publisher.json](compat-reports/metal-training/qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head/ordered-publisher.json).
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.25.0 on 2026-12-12.
 - **CPU:** ☐ not run
 - **CUDA:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `d10ba25da7047454`, [pin](../tests/compatibility/tier-smoke/qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head.linux-x86_64-cuda.cuda.txt)
-- **Metal:** [n/a](../MANUAL.md#support-matrix): This Flash Next export defaults to CPU. With `RUNNER_QWEN4_METAL=1`, the embedded head ran its projections and attention on Metal and matched the CPU's 32-token greedy output. The file's full Metal validation is pending.
-- **LoRA training:** no: hyper-connections (qwen4exp) (runner 1.25.0, 2026-12-12).
-- **LoRA adapter serving:** supported (runner 1.25.0, 2026-12-12).
+- **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `4aec87a4b4ee`, output sha256 `d10ba25da7047454`, [pin](../tests/compatibility/tier-smoke/qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-20).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-20).
 
 <a id="qwen3.8-flash-next-mtp-q8_0"></a>
 ##### `Qwen3.8-Flash-Next-MTP-Q8_0.gguf`
