@@ -7006,6 +7006,16 @@ static void lfm2_arg_value(const jv *v, sbuf *out) {
     sb_lit(out, "'");
 }
 
+// A replayed call's arguments as the renderers below read them: the parsed document, or NULL for arguments that are
+// not JSON, which each family writes its own way (`{}`, no parameters, the text as sent). An allocation failure is
+// neither: it fails `out`, whose prompt every caller refuses (5xx), rather than replay the call without its arguments.
+static jv *history_args(const char *s, sbuf *out) {
+    bool oom = false;
+    jv *v = s ? json_parse_ex(s, strlen(s), &oom) : NULL;
+    if (oom) out->failed = true;
+    return v;
+}
+
 void tool_history_render_for(int tmpl, const jv *calls,
                              bool turn_has_text, sbuf *out) {
     if (!calls || calls->type != J_ARR) return;
@@ -7049,7 +7059,7 @@ void tool_history_render_for(int tmpl, const jv *calls,
             pl_lit(out, "\n<ifm|tool_call>");
             sb_put(out, name, strlen(name));
             pl_lit(out, "\n");
-            jv *obj = json_parse(args, strlen(args));
+            jv *obj = history_args(args, out);
             for (int k = 0; obj && obj->type == J_OBJ && k < obj->n; k++) {
                 pl_lit(out, "<ifm|arg_key>");
                 sb_put(out, obj->keys[k], strlen(obj->keys[k]));
@@ -7083,7 +7093,7 @@ void tool_history_render_for(int tmpl, const jv *calls,
             const char *name = jv_str(jv_get(fn, "name"), "");
             jv *args = jv_get(fn, "arguments");
             jv *parsed = args && args->type == J_STR
-                             ? json_parse(args->str, strlen(args->str)) : NULL;
+                             ? history_args(args->str, out) : NULL;
             const jv *obj = parsed ? parsed : args;
             if (i) sb_lit(out, ", ");
             sb_put(out, name, strlen(name));
@@ -7125,7 +7135,7 @@ void tool_history_render_for(int tmpl, const jv *calls,
             else      pl_lit(out, "\"\"");
             pl_lit(out, ", \"arguments\": ");
             jv *parsed = args && args->type == J_STR
-                             ? json_parse(args->str, strlen(args->str)) : NULL;
+                             ? history_args(args->str, out) : NULL;
             if (parsed)    jv_dump_tojson(parsed, out);
             else if (args && args->type == J_STR) sb_put(out, args->str, strlen(args->str));
             else if (args) jv_dump_tojson(args, out);
@@ -7188,7 +7198,7 @@ void tool_history_render_for(int tmpl, const jv *calls,
             // per member (a string raw, anything else tojson with Python's
             // default separators), no separator around or between calls
             pl_fmt(out, "<tool_call>%s", name);
-            jv *obj = json_parse(args, strlen(args));
+            jv *obj = history_args(args, out);
             if (obj && obj->type == J_OBJ) {
                 for (int k = 0; k < obj->n; k++) {
                     pl_fmt(out, "<arg_key>%s</arg_key><arg_value>", obj->keys[k]);
@@ -7209,7 +7219,7 @@ void tool_history_render_for(int tmpl, const jv *calls,
             // value raw and anything else as tojson; arguments that are not
             // an object go in as the string they are (its `is string` arm)
             pl_fmt(out, "<tool_call><function=%s>", name);
-            jv *obj = json_parse(args, strlen(args));
+            jv *obj = history_args(args, out);
             if (obj && obj->type == J_OBJ) {
                 for (int k = 0; k < obj->n; k++) {
                     pl_fmt(out, "<parameter=%s>", obj->keys[k]);
@@ -7237,7 +7247,7 @@ void tool_history_render_for(int tmpl, const jv *calls,
             pl_lit(out, "<function name=\"");
             sb_put(out, name, strlen(name));
             pl_lit(out, "\">");
-            jv *obj = json_parse(args, strlen(args));
+            jv *obj = history_args(args, out);
             if (obj && obj->type == J_OBJ) {
                 for (int k = 0; k < obj->n; k++) {
                     pl_lit(out, "<param name=\"");
@@ -7265,7 +7275,7 @@ void tool_history_render_for(int tmpl, const jv *calls,
             pl_lit(out, "<tool_call>\n{\"name\": \"");
             sb_esc(out, name, strlen(name));
             pl_lit(out, "\", \"arguments\": ");
-            jv *obj = json_parse(args, strlen(args));
+            jv *obj = history_args(args, out);
             if (obj) jv_dump_tojson(obj, out);
             else pl_lit(out, "{}");
             jv_free(obj);
@@ -7289,7 +7299,7 @@ void tool_history_render_for(int tmpl, const jv *calls,
             // did until 2026-08-14 -- put a shape in the history that the
             // model's own template never writes: `{"city": "Oslo"}` where the
             // reference writes `{city:<|"|>Oslo<|"|>}`.
-            jv *g4 = json_parse(args, strlen(args));
+            jv *g4 = history_args(args, out);
             pl_fmt(out, "<|tool_call>call:%s", name);
             if (g4 && g4->type == J_OBJ) g4_format_argument(g4, false, out);
             else pl_lit(out, "{}");
@@ -7313,7 +7323,7 @@ void tool_history_render_for(int tmpl, const jv *calls,
             pl_fmt(out, "<|tool_call>call:%s%s<tool_call|>", name, args);
             continue;
         }
-        jv *obj = json_parse(args, strlen(args));
+        jv *obj = history_args(args, out);
         if (tmpl == TMPL_MUSE) {
             if (muse_calls++)
                 pl_fmt(out, "<|eom|><|start|>assistant to=%s<|message|>",
@@ -7391,7 +7401,8 @@ bool tools_system_fold(int tmpl, sbuf *ts, const char *system) {
     sb_put(&g, system, strlen(system));
     sb_lit(&g, "\n\n");
     if (ts->s) sb_put(&g, ts->s, ts->n);
-    if (g.failed) { free(g.s); ts->failed = true; return true; }
+    // a declaration turn that already ran out stays failed: the copy would carry its truncated text as a whole one
+    if (g.failed || ts->failed) { free(g.s); ts->failed = true; return true; }
     free(ts->s);
     *ts = g;
     return true;

@@ -117,3 +117,5 @@
   If Runner runs out of memory while choosing the tool format for
   Gemma 4, Inkling 2 or a function-XML model such as Qwen 3.8, the
   request fails before it can silently change formats.
+  Replaying an earlier tool call also stops on allocation failure
+  so its arguments and tool declarations cannot silently disappear.

@@ -510,6 +510,134 @@ static void protocol_choice_sweeps(void) {
                    xml_req_fb[0].body, GENERIC_MARK, XML_MARK);
 }
 
+// A replayed call's arguments under an injected failure. Every family's renderer reads them (a JSON document in a
+// string) to write the call in its own syntax; a failure there is the server's, and the prompt goes out whole or not
+// at all. sweep() holds every turn's marker but not the call's arguments, so these hold the clean prompt byte for
+// byte (SYS_MARK as the reference's `want`).
+//
+// Arguments that are not a JSON object never reach a renderer from the three surfaces (each refuses them, 400), and
+// a renderer given them directly keeps its family's reading (`{}`, no parameters, the text as sent): pinned below as
+// the renderers write them, so telling an allocation failure apart changes neither.
+static const char MALFORMED_CHAT_BODY[] =
+    "{\"model\":\"m\",\"max_tokens\":16,\"messages\":["
+    "{\"role\":\"system\",\"content\":\"" SYS_MARK "\"},"
+    "{\"role\":\"user\",\"content\":\"" USR_MARK "\"},"
+    "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":"
+    "{\"name\":\"get_time\",\"arguments\":\"{hour: 17\"}}]},"
+    "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"" RES_MARK "\"}],"
+    "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_time\","
+    "\"parameters\":{\"type\":\"object\"}}}]}";
+
+static void malformed_history_pins(void) {
+    static const struct { int tmpl; const char *want; } P[] = {
+        { TMPL_CHATML,      "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {}}\n</tool_call>" },
+        { TMPL_HERMES4,     "\n<tool_call>\n{\"name\": \"get_time\", \"arguments\": {}}\n</tool_call>" },
+        { TMPL_QWEN38,      "<tool_call>\n<function=get_time>\n</function>\n</tool_call>" },
+        { TMPL_QWEN3_CODER, "<tool_call>\n<function=get_time>\n</function>\n</tool_call>" },
+        { TMPL_GEMMA4,      "<|tool_call>call:get_time{}<tool_call|>" },
+        { TMPL_MUSE,        "<atem:function_calls>\n<atem:invoke name=\"get_time\">\n</atem:invoke>\n"
+                            "</atem:function_calls>" },
+        { TMPL_MISTRAL,     "[TOOL_CALLS] [{\"name\": \"get_time\", \"arguments\": {hour: 17, \"id\": \"7v4n5y818\"}]" },
+        { TMPL_LFM2,        "<|tool_call_start|>[get_time()]<|tool_call_end|>" },
+        { TMPL_GRANITE42,   "\n<tool_call>\n<function=get_time>\n</function>\n</tool_call>" },
+        { TMPL_NEMOTRON35,  "\n<tool_call>\n<function=get_time>\n</function>\n</tool_call>" },
+        { TMPL_K2H,         "<ifm|think>\n</ifm|think>\n<ifm|tool_calls>\n<ifm|tool_call>get_time\n</ifm|tool_call>\n"
+                            "</ifm|tool_calls>" },
+        { TMPL_ORNITH,      "<tool_call>\n<function=get_time>\n</function>\n</tool_call>" },
+        { TMPL_MIMO,        "<tool_call><function=get_time>{hour: 17</function></tool_call>" },
+        { TMPL_FLINT,       "<tool_call>get_time</tool_call>" },
+        { TMPL_SPARK,       "<tool_call>get_time</tool_call>" },
+    };
+    static const char doc[] =
+        "[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"arguments\":\"{hour: 17\"}}]";
+    jv *calls = json_parse(doc, strlen(doc));
+    ck(calls != NULL, "malformed history fixture parses");
+    char what[160];
+    for (size_t i = 0; calls && i < sizeof P / sizeof *P; i++) {
+        sbuf b = {0};
+        assistant_calls_render(P[i].tmpl, "", calls, &b, NULL);
+        size_t n = 0;   // the text without the tokenizer's ownership marks
+        for (size_t k = 0; k < b.n; k++)
+            if ((unsigned char)b.s[k] != 0xfc && (unsigned char)b.s[k] != 0xfd) b.s[n++] = b.s[k];
+        snprintf(what, sizeof what, "%s: malformed replayed arguments keep the family's reading",
+                 template_name(P[i].tmpl));
+        ck(!b.failed && n == strlen(P[i].want) && !memcmp(b.s, P[i].want, n), what);
+        free(b.s);
+    }
+    jv_free(calls);
+    static const int F[] = { TMPL_CHATML, TMPL_GEMMA4, TMPL_QWEN38, TMPL_MUSE, TMPL_MUSE15 };
+    for (size_t i = 0; i < sizeof F / sizeof *F; i++) {
+        po_arm = -1;
+        po_run(handle_chat, F[i], MALFORMED_CHAT_BODY);
+        snprintf(what, sizeof what, "chat/%s: malformed replayed arguments are refused, as before",
+                 template_name(F[i]));
+        ck(!po_prompt && po_status == 400 && strstr(po_message, "must be a string containing a JSON object"), what);
+    }
+}
+
+static void replay_sweeps(void) {
+    char label[96];
+    int swept = 0;
+    for (int t = 0; t < TMPL_COUNT; t++) {
+        // Inkling 2 chooses its protocol per request, as gemma4 does; that choice has sweeps of its own. DeepSeek2's
+        // prompt carries no tool-result turn at all (a separate finding), so it has no whole prompt to hold.
+        if (t == TMPL_INKLING2 || t == TMPL_DEEPSEEK2) continue;
+        po_arm = -1;
+        po_run(handle_chat, t, CHAT_BODY);
+        if (!po_prompt) continue;   // a family that refuses this history outright (olmo3's has no tool protocol)
+        snprintf(label, sizeof label, "chat/%s replayed arguments", template_name(t));
+        // the clean prompt carries the call's argument, in whatever syntax the family writes it
+        ck(strstr(po_prompt, "17") != NULL, label);
+        sweep_exact_as(label, handle_chat, t, CHAT_BODY, SYS_MARK, NULL);
+        swept++;
+    }
+    ck(swept > 20, "the replay sweep reaches the families that render tool history");
+    static const struct { const char *family; int tmpl; } F[] = {
+        { "chatml", TMPL_CHATML }, { "gemma4", TMPL_GEMMA4 }, { "qwen38", TMPL_QWEN38 }, { "muse", TMPL_MUSE },
+        { "muse15", TMPL_MUSE15 } };
+    for (size_t i = 0; i < sizeof F / sizeof *F; i++) {
+        snprintf(label, sizeof label, "responses/%s replayed arguments", F[i].family);
+        sweep_exact_as(label, handle_responses, F[i].tmpl, RESP_BODY, SYS_MARK, NULL);
+        snprintf(label, sizeof label, "messages/%s replayed arguments", F[i].family);
+        sweep_exact_as(label, handle_messages, F[i].tmpl, MSG_BODY, SYS_MARK, NULL);
+    }
+    malformed_history_pins();
+}
+
+// Granite 4.2 and Nemotron 3.5 fold the caller's system text into their declaration turn (tools_system_fold): the
+// caller's text first, then the declarations, copied into a new turn. A declaration turn that ran out partway is
+// refused, folded or not, on each surface that folds. No call is replayed, so the declarations are what is held.
+#define FOLD_TOOLS "[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"parameters\":" \
+                   "{\"type\":\"object\",\"properties\":{\"zone\":{\"type\":\"string\"}}}}}]"
+static const char FOLD_CHAT_BODY[] =
+    "{\"model\":\"m\",\"max_tokens\":16,\"messages\":["
+    "{\"role\":\"system\",\"content\":\"" SYS_MARK "\"},"
+    "{\"role\":\"user\",\"content\":\"" USR_MARK " " RES_MARK "\"}],\"tools\":" FOLD_TOOLS "}";
+static const char FOLD_RESP_BODY[] =
+    "{\"model\":\"m\",\"instructions\":\"" SYS_MARK "\",\"input\":["
+    "{\"type\":\"message\",\"role\":\"user\",\"content\":\"" USR_MARK " " RES_MARK "\"}],"
+    "\"tools\":[{\"type\":\"function\",\"name\":\"get_time\",\"parameters\":"
+    "{\"type\":\"object\",\"properties\":{\"zone\":{\"type\":\"string\"}}}}]}";
+static const char FOLD_MSG_BODY[] =
+    "{\"model\":\"m\",\"max_tokens\":16,\"system\":\"" SYS_MARK "\",\"messages\":["
+    "{\"role\":\"user\",\"content\":\"" USR_MARK " " RES_MARK "\"}],"
+    "\"tools\":[{\"name\":\"get_time\",\"input_schema\":"
+    "{\"type\":\"object\",\"properties\":{\"zone\":{\"type\":\"string\"}}}}]}";
+
+static void fold_sweeps(void) {
+    static const struct { const char *family; int tmpl; } F[] = {
+        { "granite42", TMPL_GRANITE42 }, { "nemotron35", TMPL_NEMOTRON35 } };
+    static const struct { const char *surface; void (*route)(slot_t *, sock_t, jv *); const char *body; } S[] = {
+        { "chat", handle_chat, FOLD_CHAT_BODY }, { "responses", handle_responses, FOLD_RESP_BODY },
+        { "messages", handle_messages, FOLD_MSG_BODY } };
+    char label[96];
+    for (size_t f = 0; f < sizeof F / sizeof *F; f++)
+        for (size_t i = 0; i < sizeof S / sizeof *S; i++) {
+            snprintf(label, sizeof label, "%s/%s folded declarations", S[i].surface, F[f].family);
+            sweep_exact_as(label, S[i].route, F[f].tmpl, S[i].body, "<tools>", NULL);
+        }
+}
+
 #include "test_stdout.h"
 int main(void) {
     test_stdout_by_line();
@@ -526,6 +654,8 @@ int main(void) {
     sweep("responses/muse15 namespaces", handle_responses, TMPL_MUSE15, M15_RESP_BODY);
     atem_choice_sweeps("muse",   TMPL_MUSE);
     atem_choice_sweeps("muse15", TMPL_MUSE15);
+    fold_sweeps();
+    replay_sweeps();
     protocol_choice_sweeps();
     inkling2_choice_sweeps();
     free(po_prompt);
