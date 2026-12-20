@@ -6524,14 +6524,16 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "empero-ai's files against the BF16 parent at bcc2dbe2 computed in float32 on the CPU (transformers 5.16.1, float32 arithmetic cast at use per decoder block, gold-logits.py, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, Runner CPU score files): Q6_K 0.0336 mean KLD / 91.7% top-1 / 98.6% margin-qualified; Q5_K_M 0.0508 / 89.3% / 95.5%; Q4_K_M 0.1278 / 85.0% / 94.6%. Tokenizer 0/721 corpus strings and 0/247,091 vocabulary entries against the publisher's tokenizer.json, which uses the qwen2 split (R4.27.5); template conformance 23/23 in text and tokens against the file's own template, which is Qwen3.6-35B-A3B's byte for byte. Record: docs/compat-reports/empero-qwen3.8-35b-a3b-distill-2026-11-06/README.md.",
+        "anchor": "Against empero-ai/Qwen3.8-35B-A3B-Distill at bcc2dbe2f21b, computed in float32 on CPU (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, top 20 by token ID, 300 positions from 8 at stride 15 on gold-corpus-2k), single-row Metal gave mean KLD 0.033394, 275/300 matching top tokens and 219/222 matching where the reference margin exceeded 0.5 nats. Batched Metal gave mean KLD 0.03732, 276/300 matching top tokens and 219/222 matching where the reference margin exceeded 0.5 nats. Single-row Metal matched 219/222 high-margin top-token spellings in the archived reference. Batched Metal matched 219/222 high-margin top-token spellings in the archived reference. Batched CPU gave mean KLD 0.033607 and 219/222 high-margin matches. Batched Metal with dense and expert prefill GEMMs disabled gave mean KLD 0.033327 and 219/222 high-margin matches. In the first 100 samples, the respective mean KLDs for single-row Metal, batched Metal, batched CPU and batched Metal without those GEMMs were 0.055223, 0.06533, 0.055265, 0.055235. High-margin matches out of 69 were 66, 66, 66, 66. All four configurations missed the same three high-margin tokens at positions 353, 1,133 and 1,403. empero-ai's files against the BF16 parent at bcc2dbe2 computed in float32 on the CPU (transformers 5.16.1, float32 arithmetic cast at use per decoder block, gold-logits.py, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, Runner CPU score files): Q6_K 0.0336 mean KLD / 91.7% top-1 / 98.6% margin-qualified; Q5_K_M 0.0508 / 89.3% / 95.5%; Q4_K_M 0.1278 / 85.0% / 94.6%. Tokenizer 0/721 corpus strings and 0/247,091 vocabulary entries against the publisher's tokenizer.json, which uses the qwen2 split (R4.27.5); template conformance 23/23 in text and tokens against the file's own template, which is Qwen3.6-35B-A3B's byte for byte. Record: docs/compat-reports/empero-qwen3.8-35b-a3b-distill-2026-11-06/README.md.",
         "context": 4096,
-        "limitations": "CPU and CUDA for this file (29.2 GB: on a CUDA MIG slice, 1g.24gb, sm_120, the fitted split places 34 of 40 blocks on the device). A partial split runs some layers on the CPU, where compiler codegen changes the last bits, and that flips a greedy choice only where the prompt meets a near-tie. Metal runs qwen35moe on toy models only. Text only: the vision projector empero-ai ships beside it is not loaded. A finetune, not a Qwen release: empero-ai's off-policy distillation (SFT on teacher traces) of Qwen3.6-35B-A3B; the name is the publisher's. Its tokenizer reads with the qwen2 split by R4.27.5's rule, keyed on header fields empero-ai's converter wrote (general.name \"Ours\", the empero-ai tag, the base model's URL); a requant that rewrites them reads the qwen35 split. The publisher's Q4_K_M (0.128) and Q5_K_M (0.051) miss the bar; its Q4_K_M reads 2.7x the base's Q4_K_M by the same method (bartowski's, 0.0475), not examined further. A system message after the conversation has started is refused, as the template refuses it. Licence: apache-2.0.",
+        "limitations": "CPU, CUDA and Metal for this file (29.2 GB: on a CUDA MIG slice, 1g.24gb, sm_120, the fitted split places 34 of 40 blocks on the device). A partial split runs some layers on the CPU, where compiler codegen changes the last bits, and that flips a greedy choice only where the prompt meets a near-tie. Text only: the vision projector empero-ai ships beside it is not loaded. A finetune, not a Qwen release: empero-ai's off-policy distillation (SFT on teacher traces) of Qwen3.6-35B-A3B; the name is the publisher's. Its tokenizer reads with the qwen2 split by R4.27.5's rule, keyed on header fields empero-ai's converter wrote (general.name \"Ours\", the empero-ai tag, the base model's URL); a requant that rewrites them reads the qwen35 split. The publisher's Q4_K_M (0.128) and Q5_K_M (0.051) miss the bar; its Q4_K_M reads 2.7x the base's Q4_K_M by the same method (bartowski's, 0.0475), not examined further. A system message after the conversation has started is refused, as the template refuses it. Licence: apache-2.0. The Metal tool-protocol check used the served preset and a 400-token limit. Cases A, B and C passed in buffered and streaming modes. With the embedded head enabled, Metal accepted 21 of 22 proposals at draft width 2. A 32-token greedy run produced identical output on CPU and Metal, including after an injected draft failure. A two-layer offload request kept the head on CPU. Metal ran all 40 blocks, including routing and the experts. Mean absolute logit error divided by the mean logit range was 0.00062 with independent routing and 4.03e-06 with the CPU choices fixed (pinned limit 0.001). The device chose different experts in 12/30,400 slots. On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 142/143 batched predictions (batched mean top-20 KLD 0.000103). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 139/143 positions exactly and 143/143 within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 4,282 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
           "docs/compat-reports/empero-qwen3.8-35b-a3b-distill-2026-11-06/README.md",
-          "tests/compatibility/coverage.json"
+          "tests/compatibility/coverage.json",
+          "docs/compat-reports/metal-training/empero-qwen3.8-35b-a3b-distill-q6_k/gold-metal.json",
+          "docs/compat-reports/metal-training/empero-qwen3.8-35b-a3b-distill-q6_k/gold-controls.json"
         ],
-        "missing": "A Metal run on a Mac that holds the file (29.2 GB), and the Windows CUDA host's cells; task quality and the tool protocol on the real checkpoint."
+        "missing": "Windows CUDA results and task quality on the real checkpoint."
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -6539,9 +6541,33 @@
       },
       "backends": {
         "metal": {
-          "kind": "limit",
-          "reason": "Not measured: Metal runs qwen35moe on toy models (make test-metal-qwen35moe, to the CPU's logits at 1e-5), but this file (29.2 GB) has not been run on a Mac that holds it.",
-          "matrix": "MANUAL.md#support-matrix"
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-20",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "8c38fff0b2887870ea94917990bf028b6711567b",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "f3a25e63edc8ebf782ae5bb9ede7de145de7761ed2bcc1cb407cd7c1a9e384e2",
+          "ran": "runner -m Qwen3.8-35B-A3B-Q6_K.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/empero-qwen3.8-35b-a3b-distill-q6_k.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "65c29fe3ab5d844a3a47448024fddd1d4d3e70dc51b60b7395a4ee9fa45c9d0b",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "8c38fff0b2887870ea94917990bf028b6711567b",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
         },
         "cpu": {
           "kind": "gate",
@@ -6610,15 +6636,20 @@
       ],
       "lora": {
         "training": {
-          "supported": false,
-          "reason": "MoE on a Gated DeltaNet model"
+          "supported": true,
+          "reason": null
         },
         "adapter_serving": {
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.21.0",
-        "date": "2026-11-21"
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
+      },
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-20",
+        "runner_version": "1.26.0"
       }
     },
     {
