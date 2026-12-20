@@ -653,7 +653,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 </details>
 
 <details>
-<summary><b>Qwen3</b>, 4 models: CPU 🟨 3 of 5 · CUDA ✅ · Metal 🟨 4 of 5 · Train ✅</summary>
+<summary><b>Qwen3</b>, 4 models: CPU 🟨 3 of 5 · CUDA ✅ · Metal ✅ · Train ✅</summary>
 <table>
 <thead><tr><th>File</th><th>CPU</th><th>CUDA</th><th>Metal</th><th>Train</th></tr></thead>
 <tbody>
@@ -665,7 +665,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 <tr><td><a href="#qwen3-4b-runner-tooluse-merged-q8_0"><code>merged-Q8_0.gguf</code></a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen3-4b-runner-tooluse-merged-q8_0.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td><a href="#qwen3-4b-runner-tooluse-lora"><code>Qwen3-4B-ToolUse-LoRA.gguf</code></a></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen3-4b-runner-tooluse-lora.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td colspan="5"><b>Qwen3-Coder-30B-A3B keep-120</b></td></tr>
-<tr><td><a href="#qwen3-coder-30b-a3b-instruct-keep120-q4_k_m"><code>Qwen3-Coder-30B-A3B-Instruct-keep120-Q4_K_M.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td></tr>
+<tr><td><a href="#qwen3-coder-30b-a3b-instruct-keep120-q4_k_m"><code>Qwen3-Coder-30B-A3B-Instruct-keep120-Q4_K_M.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td nowrap>✅ 1.26.0<br>2026-12-20</td><td nowrap>✅ 1.26.0<br>2026-12-20<br><a href="compat-reports/metal-training/qwen3-coder-30b-a3b-instruct-keep120-q4_k_m.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 </tbody>
 </table>
 </details>
@@ -2690,7 +2690,7 @@ The separate Qwen3-4B tool-use adapter on its Q4_K_M base met the mean KLD thres
 <a id="qwen3-coder-30b-a3b-instruct-keep120-q4_k_m"></a>
 ##### `Qwen3-Coder-30B-A3B-Instruct-keep120-Q4_K_M.gguf`
 
-An expert-pruned Qwen3-Coder-30B-A3B (120 of 128 experts kept) at Q4_K_M, text path: it passes the original and the current fidelity bar against its parent.
+An expert-pruned Qwen3-Coder-30B-A3B (120 of 128 experts kept) at Q4_K_M, text path: it passes the original and the current fidelity bar against its unpruned Q4_K_M parent.
 
 - **File:** `Qwen3-Coder-30B-A3B-Instruct-keep120-Q4_K_M.gguf` (sha256 `3ac8568224a15ea49db6affdd195ba48e8b2d7c6325c7849b9829381e89163a1`, 17,531,967,808 bytes, from [Joakimpalm-Zen/Qwen3-Coder-30B-A3B-Instruct-keep120-Q4_K_M-GGUF](https://huggingface.co/Joakimpalm-Zen/Qwen3-Coder-30B-A3B-Instruct-keep120-Q4_K_M-GGUF) at revision `3fd968c75417`).
 - **Upstream checkpoint:** Qwen/Qwen3-Coder-30B-A3B-Instruct.
@@ -2698,16 +2698,17 @@ An expert-pruned Qwen3-Coder-30B-A3B (120 of 128 experts kept) at Q4_K_M, text p
 - **Licence:** `apache-2.0`, as the Qwen/Qwen3-Coder-30B-A3B-Instruct model card states it.
 - **Published, with a limit:** Policy decision 2026-10-27: Tier 1 follows pull; 813 downloads in 30 days, under the 1,000 bar.
 - **Features claimed:** text. A feature not listed is not claimed.
-- **Numerical anchor (no publisher float32 reference is feasible):** anchor: agreement with another engine, not fidelity. A float32 reference of the 30B is not run; the bars are against the unpruned parent.
+- **Numerical anchor (a publisher float32 comparison exists):** Metal against Qwen/Qwen3-Coder-30B-A3B-Instruct at b2cff646eb4b (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, float32 on CPU, `scripts/gold-logits.py`, top 20, 2,000 positions from 8 at stride 2 on gold-corpus-2k). The reference retains all 128 experts. Differences include both pruning and quantization. Single-row scoring gave mean KLD 0.026267, 1,856/2,000 matching top tokens and 1,492/1,501 matches with a reference margin above 0.5 nats. Batched scoring gave mean KLD 0.025805, 1,855/2,000 matching top tokens and 1,491/1,501 matches with a reference margin above 0.5 nats. On this pruned file both CPU and Metal passed the five HTTP checks from tests/test_qwen3_coder_tools.py using the detected template. The checks cover call structure and streaming, including truncation handling. On Metal, the requested text and count in a save_note call matched in required and auto mode. On CPU, the requested text and count in a save_note call matched in required and auto mode. Batched CPU gave mean KLD 0.026072 and 1,493/1,501 high-margin matches. Batched Metal with dense and expert prefill GEMMs disabled (`RUNNER_METAL_MM=0 RUNNER_METAL_MOE_MM=0`) gave mean KLD 0.026091 and 1,491/1,501 high-margin matches. For a second float32 reference, the published keep-120 plan at 3fd968c75417 selected rows in Qwen’s unquantized router and both expert banks before scoring. All 5,760 router rows matched the GGUF exactly. Single-row Metal against that pruned reference gave mean KLD 0.025803 and 1,482/1,489 high-margin matches. Batched Metal against that pruned reference gave mean KLD 0.025443 and 1,481/1,489 high-margin matches. The earlier comparison used an unpruned quantized parent.
 - **Context tested:** not recorded.
-- **Still missing:** Pinned output; a tool gate on this file (the recorded qwen3-coder tool run is on the unpruned Q4_K_M).
-- **Evidence:** [MANUAL.md#published-artifacts](../MANUAL.md#published-artifacts).
+- **Known limitations:** Metal ran all 48 blocks. Mean absolute logit error divided by the mean logit range was 0.00153 with independent routing and 1.1e-05 with the CPU choices fixed (pinned limit 0.001). The device chose different experts in 17/36,480 slots. On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 142/143 single-row and 140/143 batched predictions (batched mean top-20 KLD 0.00129). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 134/143 positions exactly and 142/143 within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 4,549 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.
+- **Still missing:** nothing the audit named
+- **Evidence:** [MANUAL.md#published-artifacts](../MANUAL.md#published-artifacts), [docs/compat-reports/metal-training/qwen3-coder-30b-a3b-instruct-keep120-q4_k_m/gold-metal.json](compat-reports/metal-training/qwen3-coder-30b-a3b-instruct-keep120-q4_k_m/gold-metal.json), [docs/compat-reports/metal-training/qwen3-coder-30b-a3b-instruct-keep120-q4_k_m/gold-controls.json](compat-reports/metal-training/qwen3-coder-30b-a3b-instruct-keep120-q4_k_m/gold-controls.json), [docs/compat-reports/metal-training/qwen3-coder-30b-a3b-instruct-keep120-q4_k_m/gold-keep120.json](compat-reports/metal-training/qwen3-coder-30b-a3b-instruct-keep120-q4_k_m/gold-keep120.json).
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.5.1 on 2026-10-24.
 - **CPU:** ☐ not run
 - **CUDA:** ✅ v1.5.1 2026-10-24 on linux-x86_64-cuda at commit `a3a741236eb0`, output sha256 `f049d30f2e67e4a9`, [pin](../tests/compatibility/tier-smoke/qwen3-coder-30b-a3b-instruct-keep120-q4_k_m.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ☐ not run
-- **LoRA training:** supported (runner 1.5.1, 2026-10-24).
-- **LoRA adapter serving:** supported (runner 1.5.1, 2026-10-24).
+- **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `df5dd88edbfa`, output sha256 `f049d30f2e67e4a9`, [pin](../tests/compatibility/tier-smoke/qwen3-coder-30b-a3b-instruct-keep120-q4_k_m.macos-arm64-metal.metal.txt)
+- **LoRA training:** supported (runner 1.26.0, 2026-12-20).
+- **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-20).
 
 ### Qwen3.6
 

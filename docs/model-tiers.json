@@ -2208,7 +2208,7 @@
       "model": "Qwen3-Coder-30B-A3B keep-120",
       "family": "Qwen3",
       "tier": "tier2",
-      "claim": "An expert-pruned Qwen3-Coder-30B-A3B (120 of 128 experts kept) at Q4_K_M, text path: it passes the original and the current fidelity bar against its parent.",
+      "claim": "An expert-pruned Qwen3-Coder-30B-A3B (120 of 128 experts kept) at Q4_K_M, text path: it passes the original and the current fidelity bar against its unpruned Q4_K_M parent.",
       "architecture": "qwen3moe",
       "upstream": {
         "checkpoint": "Qwen/Qwen3-Coder-30B-A3B-Instruct",
@@ -2233,14 +2233,17 @@
         "features": [
           "text"
         ],
-        "fp32_reference": "infeasible",
-        "anchor": "anchor: agreement with another engine, not fidelity. A float32 reference of the 30B is not run; the bars are against the unpruned parent.",
+        "fp32_reference": "measured",
+        "anchor": "Metal against Qwen/Qwen3-Coder-30B-A3B-Instruct at b2cff646eb4b (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, float32 on CPU, `scripts/gold-logits.py`, top 20, 2,000 positions from 8 at stride 2 on gold-corpus-2k). The reference retains all 128 experts. Differences include both pruning and quantization. Single-row scoring gave mean KLD 0.026267, 1,856/2,000 matching top tokens and 1,492/1,501 matches with a reference margin above 0.5 nats. Batched scoring gave mean KLD 0.025805, 1,855/2,000 matching top tokens and 1,491/1,501 matches with a reference margin above 0.5 nats. On this pruned file both CPU and Metal passed the five HTTP checks from tests/test_qwen3_coder_tools.py using the detected template. The checks cover call structure and streaming, including truncation handling. On Metal, the requested text and count in a save_note call matched in required and auto mode. On CPU, the requested text and count in a save_note call matched in required and auto mode. Batched CPU gave mean KLD 0.026072 and 1,493/1,501 high-margin matches. Batched Metal with dense and expert prefill GEMMs disabled (`RUNNER_METAL_MM=0 RUNNER_METAL_MOE_MM=0`) gave mean KLD 0.026091 and 1,491/1,501 high-margin matches. For a second float32 reference, the published keep-120 plan at 3fd968c75417 selected rows in Qwen’s unquantized router and both expert banks before scoring. All 5,760 router rows matched the GGUF exactly. Single-row Metal against that pruned reference gave mean KLD 0.025803 and 1,482/1,489 high-margin matches. Batched Metal against that pruned reference gave mean KLD 0.025443 and 1,481/1,489 high-margin matches. The earlier comparison used an unpruned quantized parent.",
         "context": null,
-        "limitations": null,
+        "limitations": "Metal ran all 48 blocks. Mean absolute logit error divided by the mean logit range was 0.00153 with independent routing and 1.1e-05 with the CPU choices fixed (pinned limit 0.001). The device chose different experts in 17/36,480 slots. On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 142/143 single-row and 140/143 batched predictions (batched mean top-20 KLD 0.00129). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 134/143 positions exactly and 142/143 within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 4,549 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
-          "MANUAL.md#published-artifacts"
+          "MANUAL.md#published-artifacts",
+          "docs/compat-reports/metal-training/qwen3-coder-30b-a3b-instruct-keep120-q4_k_m/gold-metal.json",
+          "docs/compat-reports/metal-training/qwen3-coder-30b-a3b-instruct-keep120-q4_k_m/gold-controls.json",
+          "docs/compat-reports/metal-training/qwen3-coder-30b-a3b-instruct-keep120-q4_k_m/gold-keep120.json"
         ],
-        "missing": "Pinned output; a tool gate on this file (the recorded qwen3-coder tool run is on the unpruned Q4_K_M)."
+        "missing": null
       },
       "smoke": {
         "device_class": "linux-x86_64-cuda",
@@ -2267,7 +2270,35 @@
           "ran": "runner -m Qwen3-Coder-30B-A3B-Instruct-keep120-Q4_K_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen3-coder-30b-a3b-instruct-keep120-q4_k_m.linux-x86_64-cuda.cuda.txt"
         },
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-20",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "df5dd88edbfa0ddad9ed061497d6ab678d221e6f",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "f049d30f2e67e4a97f2c09930fac19eb672bbf9fb3858fe66aa4c1979123fd94",
+          "ran": "runner -m Qwen3-Coder-30B-A3B-Instruct-keep120-Q4_K_M.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen3-coder-30b-a3b-instruct-keep120-q4_k_m.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "dc784c5cc465f6b92603125b12009b1d2ff30b58b2a0de521301bd4f1f79af5f",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "df5dd88edbfa0ddad9ed061497d6ab678d221e6f",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "lora": {
         "training": {
@@ -2278,8 +2309,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.5.1",
-        "date": "2026-10-24"
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
       },
       "transitions": [
         {
@@ -2295,7 +2326,12 @@
           "last_validated_release": "1.5.1"
         }
       ],
-      "published_exception": "Policy decision 2026-10-27: Tier 1 follows pull; 813 downloads in 30 days, under the 1,000 bar."
+      "published_exception": "Policy decision 2026-10-27: Tier 1 follows pull; 813 downloads in 30 days, under the 1,000 bar.",
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-20",
+        "runner_version": "1.26.0"
+      }
     },
     {
       "id": "gemma-4-e2b-it-q4_k_m-q4_0-mix",
