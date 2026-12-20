@@ -7686,7 +7686,35 @@
           "evidence": "tests/compatibility/tier-smoke/qwen3.6-27b-q8_0.linux-x86_64-cuda.cpu.txt"
         },
         "cuda": null,
-        "metal": null
+        "metal": {
+          "kind": "gate",
+          "runner_version": "1.26.0",
+          "date": "2026-12-20",
+          "device_class": "macos-arm64-metal",
+          "result": "pass",
+          "commit": "378655bd528c2e47d7264c3d1720c9fb7c40b434",
+          "caps": {
+            "version": "1.26.0",
+            "os": "macos",
+            "arch": "arm64",
+            "gpu_backend": "metal"
+          },
+          "output_sha256": "877a19216b6da89997a14e466ad4b4fdf09c3a3977f2a1053af09ab75de835e8",
+          "ran": "runner -m Qwen3.6-27B-Q8_0.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "evidence": "tests/compatibility/tier-smoke/qwen3.6-27b-q8_0.macos-arm64-metal.metal.txt",
+          "build": {
+            "binary_sha256": "328197b4cfc23a7e67d034801fa9a01f10171c183c8ea9dfa2df0cec0f89d85e",
+            "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
+            "commit": "378655bd528c2e47d7264c3d1720c9fb7c40b434",
+            "dirty": false,
+            "os": "macos",
+            "arch": "arm64",
+            "math": "libc",
+            "flags": "-Werror -Wshadow -O3 -ffast-math -std=gnu11 -Wall -Wextra -Wno-unused-parameter -mcpu=apple-m1 -O3 -ffast-math -std=gnu11 -mcpu=apple-m1 -Werror=nan-infinity-disabled -Werror=unknown-attributes -DRUNNER_GPU_METAL",
+            "release_asset": false,
+            "provenance": "local build"
+          }
+        }
       },
       "lora": {
         "training": {
@@ -7697,8 +7725,8 @@
           "supported": true,
           "reason": null
         },
-        "runner_version": "1.12.0",
-        "date": "2026-11-04"
+        "runner_version": "1.26.0",
+        "date": "2026-12-20"
       },
       "published": false,
       "envelope": {
@@ -7706,13 +7734,20 @@
           "text"
         ],
         "fp32_reference": "measured",
-        "anchor": "Against Qwen's BF16 checkpoint Qwen/Qwen3.6-27B in float32 at use on the CPU (transformers 5.16.1's Qwen3_5ForCausalLM, gold-logits.py --upcast-at-use, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, no special prefix, the Runner sides from chunked CPU score files; the Gated DeltaNet cross-chunk check of row 1 passes on 5.16.1): Q4_K_M 0.1288 mean KLD / 89.33% top-1 / 95.85% margin-qualified, below the bar (0.05 / 97%) and growing with depth; Q8_0 0.0273 / 98.00% / 99.59%, passing (one reference near-tie at position 1,238 carries most of the mean: without it 0.0082). llama.cpp 73a43d1 reads 0.1539 / 93.78% on the Q4_K_M and 0.0626 / 98.34% on the Q8_0, both below the bar; Runner is the closer by per-position KLD on both (p 0.0008, p 1.9e-24). The files are ggml-org's conversions (llama.cpp b15ca93), no publisher GGUF exists. Record: docs/compat-reports/qwen3.6-27b-2026-11-04/README.md.",
+        "anchor": "Against Qwen/Qwen3.6-27B at 6a9e13bd6fc8, computed in float32 on CPU (Transformers 5.16.1, sdpa attention, BF16 weights cast at use, top 20 by token ID, 300 positions from 8 at stride 15 on gold-corpus-2k), single-row Metal gave mean KLD 0.027271, 294/300 matching top tokens and 240/241 matching where the reference margin exceeded 0.5 nats. Batched Metal gave mean KLD 0.027408, 294/300 matching top tokens and 240/241 matching where the reference margin exceeded 0.5 nats. Single-row Metal matched 240/241 high-margin top-token spellings in the archived reference. Batched Metal matched 240/241 high-margin top-token spellings in the archived reference. Over the final 100 positions the respective mean KLDs were 0.0069844 and 0.0068981. Batched CPU gave mean KLD 0.027275 and 240/241 high-margin matches. Batched Metal with dense and expert prefill GEMMs disabled gave mean KLD 0.02725 and 240/241 high-margin matches. In the first 100 samples, the respective mean KLDs for single-row Metal, batched Metal, batched CPU and batched Metal without those GEMMs were 0.06743, 0.067419, 0.067445, 0.067369. High-margin matches out of 80 were 79, 79, 79, 79. Position 1,238 alone accounted for more than half of the first 100 samples' total KLD in each run (5.707 to 5.744 nats at that position). The publisher margin was 0.405 nats there. The only high-margin miss in all four runs was position 428. Against Qwen's BF16 checkpoint Qwen/Qwen3.6-27B in float32 at use on the CPU (transformers 5.16.1's Qwen3_5ForCausalLM, gold-logits.py --upcast-at-use, 300 positions at stride 15 over gold-corpus-2k, token-id keyed, no special prefix, the Runner sides from chunked CPU score files; the Gated DeltaNet cross-chunk check of row 1 passes on 5.16.1): Q4_K_M 0.1288 mean KLD / 89.33% top-1 / 95.85% margin-qualified, below the bar (0.05 / 97%) and growing with depth; Q8_0 0.0273 / 98.00% / 99.59%, passing (one reference near-tie at position 1,238 carries most of the mean: without it 0.0082). llama.cpp 73a43d1 reads 0.1539 / 93.78% on the Q4_K_M and 0.0626 / 98.34% on the Q8_0, both below the bar; Runner is the closer by per-position KLD on both (p 0.0008, p 1.9e-24). The files are ggml-org's conversions (llama.cpp b15ca93), no publisher GGUF exists. Record: docs/compat-reports/qwen3.6-27b-2026-11-04/README.md.",
         "context": 9216,
-        "limitations": "28.6 GB of weights: on a 24 GB device it runs as a partial offload, which is not measured. The tool gate ran on the Q4_K_M sibling, not on this file. A third party's conversion with --no-mtp: the MTP and dflash heads and the vision mmproj files are not in the row. Context past the gold window's 4,509 tokens and task quality are not measured.",
+        "limitations": "28.6 GB of weights: on a 24 GB device it runs as a partial offload, which is not measured. A third party's conversion with --no-mtp: the MTP and dflash heads and the vision mmproj files are not in the row. Context past the gold window's 4,509 tokens and task quality are not measured. The Metal tool-protocol check used the served preset and a 400-token limit. Cases A, B and C passed in buffered and streaming modes. Metal ran all 64 blocks. Mean absolute logit error was 9.85e-06 of the logit range (limit 0.001). On `tests/fixtures/gold-corpus-2k.txt`, Metal matched the CPU top token on 143/143 single-row and 143/143 batched predictions (batched mean top-20 KLD 3.39e-07). Using the same token IDs, Metal agreed with llama.cpp b344b48 on CPU at 141/143 positions exactly and 143/143 within 0.5 nats on both sides. Four rank-8 LoRA steps (`--train-gpu`, `--corpus-tokens`) used Metal for all 497 recorded weights. The losses and adapter bytes matched CPU. Both adapters reloaded on Metal. A CPU checkpoint saved after step two also resumed on Metal and reproduced the final adapter bytes.",
         "evidence": [
-          "docs/compat-reports/qwen3.6-27b-2026-11-04/README.md"
+          "docs/compat-reports/qwen3.6-27b-2026-11-04/README.md",
+          "docs/compat-reports/metal-training/qwen3.6-27b-q8_0/gold-metal.json",
+          "docs/compat-reports/metal-training/qwen3.6-27b-q8_0/gold-controls.json"
         ],
-        "missing": "The CUDA cell (a partial offload on a 24 GB device) and the Metal cell; the tool gate on this file; the MTP head, dflash and vision; context past 4,509 tokens; task quality."
+        "missing": "The CUDA cell (a partial offload on a 24 GB device); the MTP head, dflash and vision; context past 4,509 tokens; task quality."
+      },
+      "metal_training": {
+        "status": "pass",
+        "date": "2026-12-20",
+        "runner_version": "1.26.0"
       }
     },
     {
