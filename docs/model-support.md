@@ -3037,7 +3037,7 @@ Reads 0.1636 mean KLD on raw text, 0.1456 on chat, and 0.0642 at 32K depth again
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.25.0 on 2026-12-12.
 - **CPU:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `75c49fb50a052cc6`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-gsq-rco-q2_k_xl.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `75c49fb50a052cc6`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-gsq-rco-q2_k_xl.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `9baf4b12b960`, output sha256 `75c49fb50a052cc6`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-gsq-rco-q2_k_xl.macos-arm64-metal.metal.txt)
+- **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `979bde095035`, output sha256 `75c49fb50a052cc6`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-gsq-rco-q2_k_xl.macos-arm64-metal.metal.txt)
 - **LoRA training:** supported (runner 1.26.0, 2026-12-20).
 - **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-20).
 
@@ -3105,7 +3105,7 @@ Reads 0.2292 mean KLD on raw text, 0.2330 on chat, and 0.0870 at 32K depth again
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.25.0 on 2026-12-12.
 - **CPU:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `89e097d2a9cb27e9`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `6e14354eb14ab927`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `7dbc36caa068`, output sha256 `89e097d2a9cb27e9`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.macos-arm64-metal.metal.txt)
+- **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `979bde095035`, output sha256 `89e097d2a9cb27e9`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.macos-arm64-metal.metal.txt)
 - **LoRA training:** supported (runner 1.26.0, 2026-12-20).
 - **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-20).
 
@@ -3127,7 +3127,7 @@ Reads 0.1286 mean KLD on raw text, 0.1238 on chat, and 0.0545 at 32K depth again
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.25.0 on 2026-12-12.
 - **CPU:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `7541daa7f1e31109`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-iq2_s.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `70d0f6f607240cd8`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-iq2_s.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `e17e8d06a8d4`, output sha256 `7541daa7f1e31109`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-iq2_s.macos-arm64-metal.metal.txt)
+- **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `979bde095035`, output sha256 `7541daa7f1e31109`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-iq2_s.macos-arm64-metal.metal.txt)
 - **LoRA training:** supported (runner 1.26.0, 2026-12-20).
 - **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-20).
 
@@ -3149,7 +3149,7 @@ Unsloth's dynamic UD-Q8_K_XL of Qwen4-35B-A3B (2 parts, 62.29 GB), text path: pa
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.25.0 on 2026-12-12.
 - **CPU:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `5b3c0a149e68d310`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-q8_k_xl.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `5b3c0a149e68d310`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-q8_k_xl.linux-x86_64-cuda.cuda.txt)
-- **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `6d722b0ea12e`, output sha256 `5b3c0a149e68d310`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-q8_k_xl.macos-arm64-metal.metal.txt)
+- **Metal:** ✅ v1.26.0 2026-12-20 on macos-arm64-metal at commit `979bde095035`, output sha256 `5b3c0a149e68d310`, [pin](../tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-q8_k_xl.macos-arm64-metal.metal.txt)
 - **LoRA training:** supported (runner 1.26.0, 2026-12-20).
 - **LoRA adapter serving:** supported (runner 1.26.0, 2026-12-20).
 

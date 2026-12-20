@@ -14411,7 +14411,7 @@
           "date": "2026-12-20",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "e17e8d06a8d4efd9aab54a7310aacdfdc603eef2",
+          "commit": "979bde0950352e1c84238727ae11bf5b9703891d",
           "caps": {
             "version": "1.26.0",
             "os": "macos",
@@ -14419,12 +14419,12 @@
             "gpu_backend": "metal"
           },
           "output_sha256": "7541daa7f1e31109568317060621b402fd9cec304d24e00cf2b194a24a25ec81",
-          "ran": "env RUNNER_QWEN4_METAL=1 runner -m Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "ran": "env RUNNER_GPU_FALLBACK=fail RUNNER_QWEN4_METAL=1 runner -m Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-iq2_s.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "ad3ad926d05688cb617089db79c0d1dd8f90f91ebd8aca19ac471dd7d24bfbf4",
+            "binary_sha256": "a9ab8f7ba95f40b97d8d4036d6f88145f06fb00e59c1f5e22e32ddefd42bded6",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "e17e8d06a8d4efd9aab54a7310aacdfdc603eef2",
+            "commit": "979bde0950352e1c84238727ae11bf5b9703891d",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
@@ -14998,7 +14998,7 @@
           "date": "2026-12-20",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "9baf4b12b960c89ffb286d7b45ef6ce508bab748",
+          "commit": "979bde0950352e1c84238727ae11bf5b9703891d",
           "caps": {
             "version": "1.26.0",
             "os": "macos",
@@ -15006,12 +15006,12 @@
             "gpu_backend": "metal"
           },
           "output_sha256": "75c49fb50a052cc6d2442ce156908c871b22a8dab8100e69072c1bb3e9f49e9b",
-          "ran": "env RUNNER_QWEN4_METAL=1 runner -m Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "ran": "env RUNNER_GPU_FALLBACK=fail RUNNER_QWEN4_METAL=1 runner -m Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-gsq-rco-q2_k_xl.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "0ca088e15e7da2881c05dbf67f482a1ad15ec77024102faaef6584ead44ffad6",
+            "binary_sha256": "a9ab8f7ba95f40b97d8d4036d6f88145f06fb00e59c1f5e22e32ddefd42bded6",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "9baf4b12b960c89ffb286d7b45ef6ce508bab748",
+            "commit": "979bde0950352e1c84238727ae11bf5b9703891d",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
@@ -15187,7 +15187,7 @@
           "date": "2026-12-20",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "7dbc36caa0688d7b1289927351e6b6c676fe2221",
+          "commit": "979bde0950352e1c84238727ae11bf5b9703891d",
           "caps": {
             "version": "1.26.0",
             "os": "macos",
@@ -15195,12 +15195,12 @@
             "gpu_backend": "metal"
           },
           "output_sha256": "89e097d2a9cb27e938357eb2ceea5507d624adea07da4143d4321b0c15979207",
-          "ran": "env RUNNER_QWEN4_METAL=1 runner -m Qwen4-35B-A3B-Q2_K.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "ran": "env RUNNER_GPU_FALLBACK=fail RUNNER_QWEN4_METAL=1 runner -m Qwen4-35B-A3B-Q2_K.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-q2_k-bartowski.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "8076dab37281d4dd019231c71682a9d0b3bbea830cb5720090b869370654e2b9",
+            "binary_sha256": "a9ab8f7ba95f40b97d8d4036d6f88145f06fb00e59c1f5e22e32ddefd42bded6",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "7dbc36caa0688d7b1289927351e6b6c676fe2221",
+            "commit": "979bde0950352e1c84238727ae11bf5b9703891d",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
@@ -15386,7 +15386,7 @@
           "date": "2026-12-20",
           "device_class": "macos-arm64-metal",
           "result": "pass",
-          "commit": "6d722b0ea12ef7c608fd9e9e14e6c37169a53a8b",
+          "commit": "979bde0950352e1c84238727ae11bf5b9703891d",
           "caps": {
             "version": "1.26.0",
             "os": "macos",
@@ -15394,12 +15394,12 @@
             "gpu_backend": "metal"
           },
           "output_sha256": "5b3c0a149e68d310c07b2616f83745013be87fcc0812486d985cd4413c63276d",
-          "ran": "env RUNNER_QWEN4_METAL=1 runner -m Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
+          "ran": "env RUNNER_GPU_FALLBACK=fail RUNNER_QWEN4_METAL=1 runner -m Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf --serve -c 512 -b 64; POST /v1/chat/completions temperature=0 max_tokens=48 stream=false enable_thinking=false",
           "evidence": "tests/compatibility/tier-smoke/qwen4-35b-a3b-ud-q8_k_xl.macos-arm64-metal.metal.txt",
           "build": {
-            "binary_sha256": "088ec2d2f73e02eaedbe3364d12dae3568744de80000914d6e51d79cefa05e40",
+            "binary_sha256": "a9ab8f7ba95f40b97d8d4036d6f88145f06fb00e59c1f5e22e32ddefd42bded6",
             "compiler": "Apple LLVM 21.0.0 (clang-2100.3.34.2)",
-            "commit": "6d722b0ea12ef7c608fd9e9e14e6c37169a53a8b",
+            "commit": "979bde0950352e1c84238727ae11bf5b9703891d",
             "dirty": false,
             "os": "macos",
             "arch": "arm64",
