@@ -153,3 +153,5 @@
   boundaries for protocol markers and caller text.
   Qwen 3.5 and 3.6, Clef Flash and Mellum concatenate adjacent text
   parts in Chat Completions, including split tool-result tags.
+  Messages and Responses follow the same text-joining rule as Chat
+  Completions for Qwen 3.5 through 3.8, Mellum and LFM2.

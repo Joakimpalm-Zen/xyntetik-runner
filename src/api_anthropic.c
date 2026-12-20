@@ -61,7 +61,9 @@ static void turnbuf_free(turnbuf *t) {
 // The text of one tool_result block. Its `content` is a string or a block
 // list, and `is_error` is the one bit of the result the model needs to see
 // that plain text would otherwise lose.
-static char *anth_tool_result_text(jv *b, char *err, int errcap) {
+// A block list's text parts are joined as the chat surface joins a message's parts for the same template
+// (template_joins_parts_bare), so one conversation is one prompt on either surface.
+static char *anth_tool_result_text(jv *b, int tmpl, char *err, int errcap) {
     sbuf r = {0};
     jv *is_error = jv_get(b, "is_error");
     if (is_error && is_error->type != J_NULL && is_error->type != J_BOOL) {
@@ -103,7 +105,7 @@ static char *anth_tool_result_text(jv *b, char *err, int errcap) {
                 free(r.s);
                 return NULL;
             }
-            if (r.n) sb_lit(&r, "\n");
+            if (r.n && !template_joins_parts_bare(tmpl)) sb_lit(&r, "\n");
             sb_put(&r, txt, strlen(txt));
         }
     } else if (c && c->type != J_NULL) {
@@ -194,7 +196,7 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
                 free(body.s); free(calls_json.s);
                 return false;
             }
-            if (body.n) sb_lit(&body, "\n");
+            if (body.n && !template_joins_parts_bare(tmpl)) sb_lit(&body, "\n");
             sb_put(&body, txt, strlen(txt));
         } else if (!strcmp(bt, "tool_use")) {
             // the assistant's own earlier call, replayed
@@ -319,7 +321,7 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
                 free(body.s); free(calls_json.s);
                 return false;
             }
-            char *result = anth_tool_result_text(b, err, errcap);
+            char *result = anth_tool_result_text(b, tmpl, err, errcap);
             if (!result) {
                 free(body.s); free(calls_json.s);
                 if (err[0]) return false;
@@ -473,7 +475,7 @@ static bool anth_blocks(jv *messages, int message_index, jv *msg,
 // indistinguishable from "no system content", so the turn was dropped and the
 // request answered 200 -- the model then reads a conversation whose system
 // prompt the caller believes it was given.
-static char *anth_system_text(jv *system, char *err, int errcap, bool *oom) {
+static char *anth_system_text(jv *system, int tmpl, char *err, int errcap, bool *oom) {
     if (!system || system->type == J_NULL) return NULL;
     if (system->type == J_STR) {
         if (!system->str[0]) return NULL;
@@ -504,7 +506,7 @@ static char *anth_system_text(jv *system, char *err, int errcap, bool *oom) {
             free(b.s);
             return NULL;
         }
-        if (b.n) sb_lit(&b, "\n");
+        if (b.n && !template_joins_parts_bare(tmpl)) sb_lit(&b, "\n");
         sb_put(&b, txt, strlen(txt));
     }
     if (b.failed) {
@@ -920,7 +922,7 @@ static char *messages_prompt(slot_t *s, sock_t fd, jv *req, tool_envelope *env,
     // Neither failed protocol selection nor a partial teaching turn can be served.
     if (env->decl_oom || ts.failed) { oom = true; ok = false; }
     if (ok) {
-        char *sys = anth_system_text(jv_get(req, "system"), terr, sizeof(terr),
+        char *sys = anth_system_text(jv_get(req, "system"), s->tmpl, terr, sizeof(terr),
                                      &oom);
         if (terr[0] || oom) { free(sys); ok = false; }
         else {

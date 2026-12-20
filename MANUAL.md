@@ -5572,8 +5572,9 @@ A trailing assistant answer in that history also keeps an empty
 `<think>\n\n</think>` block when it has no reasoning. Mellum2.1
 (`mellum`) omits the empty block.
 
-In Chat Completions, Qwen 3.5, 3.6 and 3.8, LFM2 and Mellum
-join adjacent text parts without inserting a separator. Qwen3 and
+In Chat Completions, Messages and Responses, Qwen 3.5, 3.6 and 3.8,
+LFM2 and Mellum join adjacent text parts without inserting a separator.
+The same rule applies to system and tool-result text blocks in Messages. Qwen3 and
 MiniCPM-V 4.7 insert a newline. Qwen 3.8 trims surrounding whitespace
 from the complete message and its reasoning. Whitespace between
 parts is preserved when supplied by the caller.

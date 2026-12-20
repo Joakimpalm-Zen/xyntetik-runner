@@ -323,7 +323,8 @@ static char *responses_item_text(jv *item, int tmpl, const char **role,
                 continue; // images and files have no local renderer
             const char *txt = jv_str(jv_get(part, "text"), NULL);
             if (!txt) continue;
-            if (b.n) sb_lit(&b, "\n");
+            // joined as the chat surface joins a message's parts for this template (template_joins_parts_bare)
+            if (b.n && !template_joins_parts_bare(tmpl)) sb_lit(&b, "\n");
             sb_put(&b, txt, strlen(txt));
         }
     } else if (assistant_empty) {

@@ -6131,6 +6131,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_stream_utf8.py \
     tests/test_stress_context.py \
     tests/test_stress_models.py \
+    tests/test_surface_text_parts.py \
     tests/test_switches_documented.py \
     tests/test_tc_clef_promotion.py \
     tests/test_tc_gate_eligibility.py \

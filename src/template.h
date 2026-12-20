@@ -540,6 +540,14 @@ static inline bool tmpl_lfm2(int t) {
 void py_strip(const char **s, size_t *n);
 char *py_strip_dup(const char *s);            // a trimmed heap copy, NULL on OOM
 size_t py_strip_inplace(char *s, size_t n);   // trims a heap buffer, new length
+// The templates that join a message's text parts with nothing between: LFM2's parse_content, Qwen 3.5's, 3.6's
+// and 3.8's render_content, Mellum's normalize_content. Every other family is handed them joined with '\n'
+// (MiniCPM-V 4.7's render_content joins with '\n' itself). One predicate for the render (message_text) and for
+// the last-query test (qwen_last_query), so the two read a message's parts alike.
+static inline bool template_joins_parts_bare(int t) {
+    return tmpl_lfm2(t) || t == TMPL_QWEN35 || t == TMPL_QWEN35_NOTHINK || t == TMPL_QWEN36 ||
+           t == TMPL_QWEN38 || t == TMPL_MELLUM;
+}
 // The templates whose references trim content and reasoning (the six |trim
 // sites of Qwen 3.5's, 3.6's, ornith's and MiniCPM-V 4.7's
 // chat_template.jinja): the ornith family, every member of which carries them,

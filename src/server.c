@@ -249,8 +249,7 @@ static const char *lfm2_reasoning(jv *msg, int tmpl) {
 // Use the same text for the last-query check and the message the model sees.
 // MiniCPM-V and Qwen3 retain the API's newline between text parts.
 static void append_chat_text_parts(sbuf *out, int tmpl, jv *content) {
-    bool bare = tmpl_lfm2(tmpl) || tmpl == TMPL_QWEN35 || tmpl == TMPL_QWEN35_NOTHINK ||
-                tmpl == TMPL_QWEN36 || tmpl == TMPL_QWEN38 || tmpl == TMPL_MELLUM;
+    const bool bare = template_joins_parts_bare(tmpl);
     int parts = 0;
     for (int i = 0; i < content->n; i++) {
         const char *type = jv_str(jv_get(content->items[i], "type"), "");
