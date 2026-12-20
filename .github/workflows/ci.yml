@@ -197,7 +197,10 @@ jobs:
     needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.engine == 'true' && needs.changes.outputs.tested != 'true'
     runs-on: macos-latest
-    timeout-minutes: 30
+    # The expanded device suite reached NemoChonk M3 at 22 minutes on
+    # hosted Metal, with M4, M5, OLMo and the IQ types still to run.
+    # Allow an hour for the suite and time for conformance and packaging.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
       # PEP 668: the macOS runner's Homebrew python is externally managed and
@@ -237,7 +240,7 @@ jobs:
       - name: Socket writer (test-stream-out)
         run: make test-stream-out && ./test-stream-out
       - name: Metal gates (make test-metal)
-        run: .venv/bin/python scripts/ci-run.py --timeout 1500 metal -- make test-metal PYTHON=.venv/bin/python
+        run: .venv/bin/python scripts/ci-run.py --timeout 3600 metal -- make test-metal PYTHON=.venv/bin/python
       - name: agent-protocol conformance harness on the Metal path
         run: |
           PYTHON=.venv/bin/python ./scripts/conformance.sh --junitxml=.build/ci/conformance.xml
