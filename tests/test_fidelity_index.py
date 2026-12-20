@@ -320,3 +320,23 @@ def test_score_reports_distinguish_backends_controls_and_adapters(tmp_path):
         assert "runner (Metal, single-row, LoRA eeeeeeee)" in text
         assert "runner (CPU, batched)" in text
         assert "runner (Metal, batched, matrix-vector only)" in text
+
+
+def test_metal_gold_scores_identify_the_measured_base_file():
+    rows = json.loads((ROOT / "docs/model-tiers.json").read_bytes())["rows"]
+    by_id = {row["id"]: row for row in rows}
+    directory = ROOT / "docs/compat-reports/metal-training"
+    missing = []
+    for path in directory.glob("*/gold*.json"):
+        report = json.loads(path.read_bytes())
+        row = by_id.get(path.parent.name)
+        if row and row.get("runs_with"):
+            row = by_id[row["runs_with"]["row"]]
+        for side, result in report["summary"]["sides"].items():
+            identity = result.get("file")
+            if not identity:
+                missing.append((path.name, path.parent.name, side))
+            elif row:
+                assert any(all(identity[field] == f[field] for field in ("repo", "name", "sha256"))
+                           for f in row["files"]), (path, side)
+    assert not missing, missing

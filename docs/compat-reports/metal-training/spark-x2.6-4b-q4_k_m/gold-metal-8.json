@@ -33,7 +33,12 @@
           "version": null,
           "from": "score file"
         },
-        "score_sha256": "540d72c72aec37d18ee3fbc6960c6b2446f118528ad77922048f4607bad20ead"
+        "score_sha256": "540d72c72aec37d18ee3fbc6960c6b2446f118528ad77922048f4607bad20ead",
+        "file": {
+          "repo": "XHToken/Spark-X2.6-4B-GGUF",
+          "name": "Spark-X2.6-4B-Q4_K_M.gguf",
+          "sha256": "91cb2811aebb47ac916aa619d27d4cdd7f4143106b7917accb8ead4cd7f5cbd9"
+        }
       },
       "b": {
         "endpoint": "metal-batched.json",
@@ -51,7 +56,12 @@
           "version": null,
           "from": "score file"
         },
-        "score_sha256": "5e8bd7a07b86cf78b80cd08efba1527531503b1fe06c6efac61222c25aa87a87"
+        "score_sha256": "5e8bd7a07b86cf78b80cd08efba1527531503b1fe06c6efac61222c25aa87a87",
+        "file": {
+          "repo": "XHToken/Spark-X2.6-4B-GGUF",
+          "name": "Spark-X2.6-4B-Q4_K_M.gguf",
+          "sha256": "91cb2811aebb47ac916aa619d27d4cdd7f4143106b7917accb8ead4cd7f5cbd9"
+        }
       }
     },
     "significance": {

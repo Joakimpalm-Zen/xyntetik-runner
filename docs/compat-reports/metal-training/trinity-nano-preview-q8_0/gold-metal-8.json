@@ -33,7 +33,12 @@
           "version": null,
           "from": "score file"
         },
-        "score_sha256": "b85354bbe6cf2ee2877902b1abdf1c929b84504b4a337ab861a138ccf0a3b85e"
+        "score_sha256": "b85354bbe6cf2ee2877902b1abdf1c929b84504b4a337ab861a138ccf0a3b85e",
+        "file": {
+          "repo": "arcee-ai/Trinity-Nano-Preview-GGUF",
+          "name": "Trinity-Nano-Preview-Q8_0.gguf",
+          "sha256": "5fcc2428c325e8b2035d280ff28c4c659ea240ce317a9536f230acfc352b79d1"
+        }
       },
       "b": {
         "endpoint": "metal-bos-batched.json",
@@ -51,7 +56,12 @@
           "version": null,
           "from": "score file"
         },
-        "score_sha256": "a351d7f74d531718ce3108556e3a86d96fe631ce9d62cada7bb8b6c986bcd8f3"
+        "score_sha256": "a351d7f74d531718ce3108556e3a86d96fe631ce9d62cada7bb8b6c986bcd8f3",
+        "file": {
+          "repo": "arcee-ai/Trinity-Nano-Preview-GGUF",
+          "name": "Trinity-Nano-Preview-Q8_0.gguf",
+          "sha256": "5fcc2428c325e8b2035d280ff28c4c659ea240ce317a9536f230acfc352b79d1"
+        }
       }
     },
     "significance": {

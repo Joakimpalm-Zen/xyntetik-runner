@@ -33,7 +33,12 @@
           "version": null,
           "from": "score file"
         },
-        "score_sha256": "438dcf814d95a4dfc97f2d1c132a719fa102a5a2d49856d1fa14dbecd8ccf292"
+        "score_sha256": "438dcf814d95a4dfc97f2d1c132a719fa102a5a2d49856d1fa14dbecd8ccf292",
+        "file": {
+          "repo": "bartowski/SmolLM2-135M-Instruct-GGUF",
+          "name": "SmolLM2-135M-Instruct-Q8_0.gguf",
+          "sha256": "5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83"
+        }
       },
       "b": {
         "endpoint": "metal-batched.json",
@@ -51,7 +56,12 @@
           "version": null,
           "from": "score file"
         },
-        "score_sha256": "ac7a992478282bc53975ac7d0f90f74b1ceecf1f2d842f851f6257d9c052e55d"
+        "score_sha256": "ac7a992478282bc53975ac7d0f90f74b1ceecf1f2d842f851f6257d9c052e55d",
+        "file": {
+          "repo": "bartowski/SmolLM2-135M-Instruct-GGUF",
+          "name": "SmolLM2-135M-Instruct-Q8_0.gguf",
+          "sha256": "5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83"
+        }
       }
     },
     "significance": {

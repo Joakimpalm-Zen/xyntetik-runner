@@ -33,7 +33,12 @@
           "version": null,
           "from": "score file"
         },
-        "score_sha256": "23c33d0a0eb1015c4c6df662eb56fdfe46d963ac2379039410693ff52a144305"
+        "score_sha256": "23c33d0a0eb1015c4c6df662eb56fdfe46d963ac2379039410693ff52a144305",
+        "file": {
+          "repo": "bartowski/SmolLM2-1.7B-Instruct-GGUF",
+          "name": "SmolLM2-1.7B-Instruct-Q8_0.gguf",
+          "sha256": "0c6e8955788b1253f418c354a4bdc4cf507b8cfe49c48bb10c7c58ae713cfa2a"
+        }
       },
       "b": {
         "endpoint": "metal-batched.json",
@@ -51,7 +56,12 @@
           "version": null,
           "from": "score file"
         },
-        "score_sha256": "afc004df08c3303812d0a8ed2cca1dfca50db3a75c379c4d8ad1e2893bd4f51d"
+        "score_sha256": "afc004df08c3303812d0a8ed2cca1dfca50db3a75c379c4d8ad1e2893bd4f51d",
+        "file": {
+          "repo": "bartowski/SmolLM2-1.7B-Instruct-GGUF",
+          "name": "SmolLM2-1.7B-Instruct-Q8_0.gguf",
+          "sha256": "0c6e8955788b1253f418c354a4bdc4cf507b8cfe49c48bb10c7c58ae713cfa2a"
+        }
       }
     },
     "significance": {

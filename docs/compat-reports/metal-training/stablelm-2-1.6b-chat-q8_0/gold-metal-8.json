@@ -33,7 +33,12 @@
           "version": null,
           "from": "score file"
         },
-        "score_sha256": "3ef51869b98ba336138d671f1ea14252e8daf51422dfe0ba843043d5aa0e2367"
+        "score_sha256": "3ef51869b98ba336138d671f1ea14252e8daf51422dfe0ba843043d5aa0e2367",
+        "file": {
+          "repo": "mradermacher/stablelm-2-1_6b-chat-GGUF",
+          "name": "stablelm-2-1_6b-chat.Q8_0.gguf",
+          "sha256": "70fa97127815cffc3e5dd004976c8986fca1011c74bb8fd581c784cdc00b9760"
+        }
       },
       "b": {
         "endpoint": "metal-batched.json",
@@ -51,7 +56,12 @@
           "version": null,
           "from": "score file"
         },
-        "score_sha256": "f33a42568eaf7f9d9402c996c3beeab05df7fda848bb8debab3b5179265900e2"
+        "score_sha256": "f33a42568eaf7f9d9402c996c3beeab05df7fda848bb8debab3b5179265900e2",
+        "file": {
+          "repo": "mradermacher/stablelm-2-1_6b-chat-GGUF",
+          "name": "stablelm-2-1_6b-chat.Q8_0.gguf",
+          "sha256": "70fa97127815cffc3e5dd004976c8986fca1011c74bb8fd581c784cdc00b9760"
+        }
       }
     },
     "significance": {
