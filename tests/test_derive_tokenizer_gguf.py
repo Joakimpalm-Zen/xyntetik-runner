@@ -153,3 +153,25 @@ def test_a_split_part_derives_a_file_the_reader_opens(tmp_path):
     assert out.returncode == 0, out.stderr
     tok = json.loads(out.stdout)["tokens"][0]
     assert tok["error"] is None and tok["ids"], tok
+
+
+def test_a_tokenize_job_can_ask_for_the_text_as_data(tmp_path):
+    """The render harness's tokenize job reads every added token in its text, as a reference tokenizer reads a
+    rendered prompt; with "data": true it reads none and adds no BOS, as an encoder tokenizes a datum segment
+    (Qwen4's tokenize_segment(allow_special=False), which the Qwen4 encoder reference checks segment by segment)."""
+    render = ROOT / ("template-conformance-render" + (".exe" if os.name == "nt" else ""))
+    assert render.exists(), "make test-python builds the render harness"
+    src = tmp_path / "tok.gguf"
+    gf.write_gguf(str(src), [("w", [8], gf.pack([0.5] * 8))],
+                  [gf.ks("general.architecture", "llama"), gf.ks("tokenizer.ggml.model", "gpt2"),
+                   gf.kas("tokenizer.ggml.tokens", ["<", "s", ">", "a", "<s>"]),
+                   gf.kai("tokenizer.ggml.token_type", [1, 1, 1, 1, 3]), gf.kas("tokenizer.ggml.merges", ["a a"])],
+                  announce=False)
+    job = {"tokenize": [{"id": "ref", "gguf": str(src), "text": "a<s>a"},
+                        {"id": "data", "gguf": str(src), "text": "a<s>a", "data": True}]}
+    out = subprocess.run([str(render)], input=json.dumps(job), capture_output=True, text=True, timeout=120, cwd=ROOT)
+    assert out.returncode == 0, out.stderr
+    tok = {t["id"]: t for t in json.loads(out.stdout)["tokens"]}
+    assert tok["ref"]["error"] is None and tok["data"]["error"] is None, tok
+    assert 4 in tok["ref"]["ids"] and 4 not in tok["data"]["ids"], tok
+    assert tok["data"]["ids"] == [3, 0, 1, 2, 3], tok

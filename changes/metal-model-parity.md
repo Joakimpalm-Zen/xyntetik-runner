@@ -148,3 +148,6 @@
   Qwen4 Chat Completions accepts reasoning parts and thinking controls
   in `chat_template_kwargs`. Responses also accepts the thinking and
   effort controls. Conflicting settings return HTTP 400.
+  Template checks now verify Flash Next against its publisher and
+  embedded templates. Qwen4 checks use the publisher encoder's token
+  boundaries for protocol markers and caller text.

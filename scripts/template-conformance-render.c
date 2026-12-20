@@ -8,7 +8,8 @@
 //                      "add_generation_prompt":true,
 //                      "request":{<a verbatim OpenAI chat request body>}}, ...],
 //            "tokenize":[{"id":"...", "gguf":"/abs/path.gguf",
-//                         "text":"..."}, ...],
+//                         "text":"...", "data":false}, ...],   (data: no added
+//                         token recognised and no BOS, a datum segment)
 //            "detect":[{"id":"...", "chat_template":"..."}, ...]}
 //   stdout: {"results":[{"id":"...","prompt":"...","error":null} ...],
 //            "tokens":[{"id":"...","ids":[1,2],"error":null} ...],
@@ -466,6 +467,10 @@ static int do_tokenize(jv *jobs, sbuf *out) {
         const char *id = jv_str(jv_get(j, "id"), "");
         const char *path = jv_str(jv_get(j, "gguf"), NULL);
         const char *text = jv_str(jv_get(j, "text"), "");
+        // "data": true asks for the text as data: no added token recognised in it and no BOS, as an encoder
+        // tokenizes a datum segment (Qwen4's tokenize_segment(allow_special=False))
+        jv *dv = jv_get(j, "data");
+        bool data = dv && dv->type == J_BOOL && dv->b;
         if (i) sb_lit(out, ",");
         sb_lit(out, "{");
         emit_str(out, "id", id);
@@ -483,7 +488,7 @@ static int do_tokenize(jv *jobs, sbuf *out) {
         // not encoded here at all; it is the prompt-mode encoding of the
         // marked render that the "cases" step emits as prompt_ids, because
         // that is what src/completion.c feeds (tok_encode_fit, TOK_PROMPT).
-        int n = tok_encode(&t->t, text, ids, TOK_CAP, true, true);
+        int n = tok_encode(&t->t, text, ids, TOK_CAP, !data, !data);
         if (n < 0) {
             sb_lit(out, ",\"ids\":null,");
             emit_str(out, "error", "tok_encode failed (allocation, or the "

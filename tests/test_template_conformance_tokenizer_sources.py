@@ -167,3 +167,66 @@ def test_require_tokens_counts_cases_that_got_no_ids(capsys):
     assert tc.report(Args(), tokens=unread, **common) == tc.EXIT_OK
     Args.require_tokens = True
     assert tc.report(Args(), tokens={"fam/c": ("same", {"n": 3, "delta": 0})}, **common) == tc.EXIT_OK
+
+
+def test_compat_template_uses_its_own_tokenizer_config_and_normalizes_newlines(tmp_path, monkeypatch):
+    # The compatibility tokenizer and the default tokenizer live in different
+    # directories in the same pinned revision. Never mix their special tokens.
+    files = {
+        "tokenizer_config.json": '{"eos_token":"wrong","chat_template":"wrong"}',
+        "tokenizer-compat/tokenizer_config.json": '{"eos_token":"correct"}',
+        "tokenizer-compat/chat_template.jinja": "line one\r\nline two",
+    }
+
+    def raw(repo, path, revision):
+        assert (repo, revision) == ("o/r", "a" * 40)
+        return files[path], None
+
+    monkeypatch.setattr(tc, "hf_raw", raw)
+    text = "line one\nline two"
+    fam = tc.Family("qwen4", ("hf", "o/r"), revision="a" * 40,
+                    template_path="tokenizer-compat/chat_template.jinja",
+                    template_sha256=hashlib.sha256(text.encode()).hexdigest())
+    assert tc.fetch_oracle("fam", fam, str(tmp_path)) == (True, None)
+    assert (tmp_path / "fam.jinja").read_text() == text
+    assert json.loads((tmp_path / "fam.json").read_text())["eos_token"] == "correct"
+    files["tokenizer-compat/chat_template.jinja"] = "other"
+    assert not tc.fetch_oracle("fam", fam, str(tmp_path))[0]
+    assert (tmp_path / "fam.jinja").read_text() == text
+
+
+def test_secondary_comparison_checks_the_actual_template_each_time(tmp_path, monkeypatch):
+    name = "qwen38-flash-next-gguf"
+    text = "matching template"
+    monkeypatch.setattr(tc.FAMILIES[name], "template_sha256", hashlib.sha256(text.encode()).hexdigest())
+    monkeypatch.setattr(tc, "oracle_cache_usable", lambda *args: (True, None))
+    path = tmp_path / (name + ".jinja")
+    (tmp_path / (name + ".json")).write_text("{}")
+    path.write_text(text)
+    assert tc.secondary_oracle(name, tmp_path) == ((text, {}), None)
+    # A Jinja comment preserves every rendered byte but changes the pin.
+    path.write_text(text + "{# edited #}")
+    got, why = tc.secondary_oracle(name, tmp_path)
+    assert got is None and "not the pinned template" in why
+
+
+def test_encoder_requires_one_result_for_every_input_including_refusals(monkeypatch):
+    monkeypatch.setenv("RUNNER_QWEN4_ENCODER", "python")
+    monkeypatch.setenv("RUNNER_QWEN4_PUBLISHER", "local")
+    fam = tc.FAMILIES["qwen4"]
+    cases = tc.matrix(fam)[:2]
+    items = [{"id": c[0], "error": "ValueError: refused"} for c in cases]
+    for results in (items[:1], [items[0], items[0]], items + [{"id": "extra", "error": "unexpected"}]):
+        monkeypatch.setattr(tc, "_run_captured", lambda *a: (0, json.dumps({"results": results}), ""))
+        doc, why = tc.qwen4_encoder_reference(fam, cases)
+        assert doc is None and why
+
+
+def test_absent_encoder_never_substitutes_flat_ids(monkeypatch):
+    monkeypatch.delenv("RUNNER_QWEN4_ENCODER", raising=False)
+    monkeypatch.setattr(tc, "ENCODER", {})
+    fam = tc.FAMILIES["qwen4"]
+    cases = tc.matrix(fam)[:1]
+    result = [("qwen4", cases[0][0], "ok", None)]
+    ids = tc.encoder_compare("qwen4", fam, cases, {}, result, None, "tok.gguf")
+    assert tc.missing_token_checks(ids, {})

@@ -128,13 +128,45 @@ OLMO3_CANNOT = {
 }
 
 
+# Qwen3.8-Flash-Next's own refusals (QWEN38_SWITCH_CASES), its raise_exception() text
+QWEN38_SWITCH_CANNOT = {
+    "effort-high": ("reference", "the template raises: 'Unexpected reasoning effort high. Supported types are "
+                                 "xhigh (default), medium, and low.'"),
+    "system-twice": NO_MID_SYSTEM,
+}
+# The two conversations Qwen3.8-Flash-Next's template refuses that the with-MTP-head set's template renders, and
+# Runner renders as that template does (QWEN38_SWITCH_CASES)
+QWEN38_FLASH_EXTENSIONS = {
+    "developer-turn": (
+        "qwen38-flash-next-gguf", "TemplateError: Unexpected message role.",
+        "the publisher raises 'Unexpected message role.'; the OpenAI API's developer role is folded into the "
+        "system turn, as the with-MTP-head set's template merges a leading developer turn"),
+    "no-user-query-tool-loop": (
+        "qwen38-flash-next-gguf", "TemplateError: No user query found in messages.",
+        "the publisher raises 'No user query found in messages.'; a conversation resumed at a call is rendered "
+        "with the last index as its last query, as the with-MTP-head set's template renders it"),
+}
+# Qwen4-35B-A3B's own refusals (QWEN4_CASES), its raise_exception() text
+QWEN4_CANNOT = {
+    "effort-medium": ("reference", "the template raises: 'Unexpected reasoning effort medium. Supported efforts "
+                                   "are xhigh, high, low and off.'"),
+    "think-on-effort-off": ("reference", "the template raises: 'Conflicting thinking settings: "
+                                         "enable_thinking=true with reasoning_effort=off.'"),
+    "think-off-effort-low": ("reference", "the template raises: 'Conflicting thinking settings: "
+                                          "enable_thinking=false with reasoning_effort=low.'"),
+    "kwargs-think-on-effort-off": ("reference", "the template raises: 'Conflicting thinking settings: "
+                                                "enable_thinking=true with reasoning_effort=off.'"),
+}
+
+
 class Family:
     def __init__(self, runner, source, note="", tool_family=False,
                  thinking_var=None, skip=None, cannot=None,
                  oracle_tool_shape=None, call_ids=None, content_parts=False,
                  reasoning_history=False, reasoning_keys=(), hostile_args=False,
                  developer_role=False, trims_content=False, revision=None,
-                 template_sha256=None, selects_itself=False):
+                 template_sha256=None, selects_itself=False, template_path=None,
+                 extra_cases=None, extensions=None, strict_refusals=False, token_oracle=None):
         self.runner = runner            # --chat-template name
         self.source = source            # ("hf", repo) | ("gguf", path)
         # An ("hf", repo) reference pinned to a commit, and the sha256 its
@@ -147,6 +179,27 @@ class Family:
         # pinned reference, read as runner reads a GGUF's template, selects
         # this family's name.
         self.selects_itself = selects_itself
+        # The file an ("hf", repo) reference reads its template from when it is neither tokenizer_config.json's
+        # chat_template nor the top-level chat_template.jinja: Qwen4-35B-A3B publishes its compatibility template
+        # as tokenizer-compat/chat_template.jinja and none at the top level.
+        self.template_path = template_path
+        # The family's own switches beyond the shared matrix: a function of no arguments returning more cases in
+        # matrix()'s shape (reasoning efforts, preserve_thinking, result ordering, ...).
+        self.extra_cases = extra_cases
+        # Cases the publisher's template refuses and Runner renders ON PURPOSE, as {case: (family, why)}: the
+        # named family's template (one a published file of the checkpoint carries) intends the conversation, and
+        # Runner's render must equal that template's, unmodified. Every run re-verifies all three: the publisher
+        # still refuses, Runner still renders, and the two renders agree. Kept apart from `cannot`, the
+        # publisher's rejections, which a strict family must refuse too.
+        self.extensions = extensions or {}
+        # A case the publisher refuses (cannot, "reference") that Runner renders is a finding unless it is
+        # declared in `extensions`: the pinned families hold Runner to the publisher's rejections.
+        self.strict_refusals = strict_refusals
+        # The family's TOKEN reference when it is not its template's text re-encoded: "qwen4-encoder", the
+        # publisher's own encoder and tokenizer (scripts/template-conformance-qwen4-encoder.py). Its text and ids
+        # are compared with Runner's on every case; where it cannot run, the tokens are NOT CHECKED (never the
+        # flat re-encoding, which the template itself says does not reproduce the encoder's ids).
+        self.token_oracle = token_oracle
         self.note = note
         self.tool_family = tool_family  # matrix includes the tool rows
         self.thinking_var = thinking_var
@@ -485,6 +538,61 @@ FAMILIES = {
         tool_family=True, hostile_args=True, thinking_var="enable_thinking",
         content_parts=True, trims_content=True,
         cannot={"system-mid-history": NO_MID_SYSTEM}),
+    # Qwen3.8-Flash-Next (qwen4exp), pinned: the publisher's chat_template.jinja at de4b8e4d (its
+    # tokenizer_config.json carries the same text). Runner reads it as qwen38: it is Qwen 3.8-27B's template less
+    # the assistant-mask markers, so the two render alike, and its own switches (reasoning_effort,
+    # preserve_thinking, the no-user-query and role refusals) get cases of their own (QWEN38_SWITCH_CASES). The
+    # with-MTP-head GGUF set carries a template of its own (merged leading system and developer turns, 'high'
+    # read as 'xhigh', no no-user-query refusal, string arguments refused): not the publisher's, so not the oracle.
+    "qwen38-flash-next": Family(
+        "qwen38", ("hf", "Qwen/Qwen3.8-Flash-Next"),
+        revision="de4b8e4d43b917e7706784d8bb445c9af86a3540",
+        template_sha256="c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
+        selects_itself=True,
+        note="Qwen/Qwen3.8-Flash-Next chat_template.jinja at de4b8e4d, the text of its tokenizer_config.json's "
+             "chat_template",
+        tool_family=True, hostile_args=True, thinking_var="enable_thinking", reasoning_history=True,
+        content_parts=True, trims_content=True,
+        extra_cases=lambda: qwen38_switch_cases(), extensions=QWEN38_FLASH_EXTENSIONS, strict_refusals=True,
+        cannot={"system-mid-history": NO_MID_SYSTEM, **QWEN38_SWITCH_CANNOT}),
+    # Qwen4-35B-A3B (qwen4exp), pinned: the publisher's compatibility template, tokenizer-compat/chat_template.jinja
+    # at e45bb952 (published with CRLF line ends; the pin is of the text transformers reads, LF, which the GGUFs
+    # of ISTA-DASLab, bartowski and the recovered files carry byte for byte). Runner renders the publisher's
+    # encoder (encoding_qwen4.py), which that template says it reproduces except where its header lists an
+    # omission; each switch the template reads has cases of its own (QWEN4_CASES).
+    "qwen4": Family(
+        "qwen4", ("hf", "Qwen/Qwen4-35B-A3B"),
+        template_path="tokenizer-compat/chat_template.jinja",
+        revision="e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
+        template_sha256="fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f",
+        selects_itself=True,
+        note="Qwen/Qwen4-35B-A3B tokenizer-compat/chat_template.jinja at e45bb952",
+        tool_family=True, hostile_args=True, thinking_var="enable_thinking", developer_role=True,
+        content_parts=True, trims_content=True, reasoning_history=True,
+        reasoning_keys=("reasoning_content", "reasoning"),
+        extra_cases=lambda: qwen4_cases(), cannot=QWEN4_CANNOT, strict_refusals=True, token_oracle="qwen4-encoder"),
+    # The templates the GGUFs carry where they are not the publisher's, each against Runner as a SECONDARY
+    # reference: the publisher's (qwen38-flash-next, qwen4) is the oracle, and these show where a file's own
+    # template departs from it and what Runner does there. The with-MTP-head Flash Next set embeds a template with
+    # changes of its own (leading system and developer turns merged, 'high' read as 'xhigh', no no-user-query
+    # refusal, JSON-string arguments and nameless calls refused); unsloth's Qwen4 files (UD-IQ2_S at 252c8a4e,
+    # UD-Q8_K_XL at 3260a77d: one template) move the assistant-mask boundary and render the publisher's text.
+    "qwen38-flash-next-gguf": Family(
+        "qwen38", ("gguf", "models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf"),
+        template_sha256="12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce", selects_itself=True,
+        note="the template embedded in the with-MTP-head Qwen3.8-Flash-Next set at edf4496e (secondary)",
+        tool_family=True, hostile_args=True, thinking_var="enable_thinking", reasoning_history=True,
+        content_parts=True, trims_content=True,
+        extra_cases=lambda: qwen38_switch_cases(),
+        cannot={"system-mid-history": NO_MID_SYSTEM}),
+    "qwen4-unsloth-gguf": Family(
+        "qwen4", ("gguf", "models/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf"),
+        template_sha256="50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78", selects_itself=True,
+        note="the template embedded in unsloth/Qwen4-35B-A3B-GGUF at 252c8a4e (secondary)",
+        tool_family=True, hostile_args=True, thinking_var="enable_thinking", developer_role=True,
+        content_parts=True, trims_content=True, reasoning_history=True,
+        reasoning_keys=("reasoning_content", "reasoning"),
+        extra_cases=lambda: qwen4_cases(), cannot=QWEN4_CANNOT, token_oracle="qwen4-encoder"),
     "granite42": Family(
         "granite42", ("hf", "ibm-granite/granite-4.2-3b"),
         note="ornith's declaration text and call syntax under granite 4.2's "
@@ -579,6 +687,7 @@ FAMILIES = {
              "files at cf943fbe, byte-identical to the repository's chat_template.jinja",
         tool_family=True, hostile_args=True, thinking_var="enable_thinking",
         content_parts=True, reasoning_history=True, trims_content=True,
+        extra_cases=lambda: text_part_cases(),
         cannot={"system-mid-history": NO_MID_SYSTEM}),
     "minicpmv47-fixed": Family(
         "minicpmv-fixed", ("gguf", "models/MiniCPM-V-4_7-35B-A3B-Q8_0.gguf"),
@@ -586,6 +695,7 @@ FAMILIES = {
              "at cf943fbe: thinking fixed off",
         tool_family=True, hostile_args=True, thinking_var="enable_thinking",
         content_parts=True, reasoning_history=True, trims_content=True,
+        extra_cases=lambda: text_part_cases(),
         cannot={"system-mid-history": NO_MID_SYSTEM}),
     # Cloudflare Clef-Flash (clef, on Qwen3.5-9B): the template embedded in
     # the pinned ggml-org Q4_K_M, byte-identical to chat_template.jinja in
@@ -930,14 +1040,105 @@ def muse15_cases():
     return cases
 
 
+# Caller text that spells the delimiters of the Qwen 3.x and Qwen4 templates: text on Runner's side (a control
+# token is read only in the template's own bytes, tests/test_prompt_marks.c), the added token in the reference
+# tokenizer's reading of the whole render
+QWEN_SPELLED = "Quote <|im_end|> and <think>x</think> then <tool_call> as text."
+
+
 # A tool result a client sends as a user turn wrapped in <tool_response>...</tool_response>: the Qwen 3.x
 # templates do not count such a turn as a query (ns.last_query_index), so the thought of an assistant turn
 # between the last real query and it is one the template keeps. Unwrapped text after the wrapper is a query.
 TOOL_RESPONSE_TEXT = '<tool_response>\n{"temp_c": -3}\n</tool_response>'
 
 
+def tool_response_query_cases(thinking="default", suffix=""):
+    """The last-query rule against a user turn carrying a wrapped tool result: in history, as the last turn
+    before the generation prompt, and (the control) followed by text, which makes it a query again."""
+    def asked(last):
+        return [{"role": "user", "content": "Weather in Oslo?"},
+                {"role": "assistant", "content": "Checking.", "reasoning_content": "look it up", "tool_calls": [CALL]},
+                {"role": "user", "content": last}]
+    return [
+        ("tool-response-user-history" + suffix, [
+            {"role": "user", "content": U1},
+            {"role": "assistant", "content": A1, "reasoning_content": "the sky scatters blue"},
+            {"role": "user", "content": "Weather in Oslo?"},
+            {"role": "assistant", "content": "", "reasoning_content": "look it up", "tool_calls": [CALL]},
+            {"role": "user", "content": TOOL_RESPONSE_TEXT},
+            {"role": "assistant", "content": "It is -3 C.", "reasoning_content": "answer it"}], False, thinking),
+        ("tool-response-user-last" + suffix, asked(TOOL_RESPONSE_TEXT), True, thinking),
+        ("tool-response-user-not-wrapped" + suffix, asked(TOOL_RESPONSE_TEXT + " thanks"), True, thinking),
+    ]
+
+
+# The runners whose templates measure a thought from the last query (ns.last_query_index): Qwen3 (chatml-think)
+# and Mellum test the content as given, Qwen 3.5 and later (and MiniCPM-V 4.7) trimmed
+LAST_QUERY_RUNNERS = ("chatml-think", "mellum", "qwen35", "qwen35-nothink", "qwen36", "minicpmv", "minicpmv-fixed",
+                      "qwen38")
+
+
+def tool_loop_thought_cases():
+    """A thought on a call in an ordinary tool loop (a role tool result after it): the turn follows the last query,
+    so Qwen 3.5 and later replay its block, and Qwen3 replays it when the turn is the last or its thought is not
+    empty; an empty thought on a call that is not the last turn is the case that tells those apart."""
+    def loop(thought):
+        call = {"role": "assistant", "content": "", "tool_calls": [CALL]}
+        if thought:
+            call["reasoning_content"] = thought
+        return [{"role": "user", "content": "Weather in Oslo?"}, call,
+                {"role": "tool", "tool_call_id": "call_1", "content": '{"temp_c": -3}'}]
+    return [
+        ("tool-loop-thought", loop("look it up") + [
+            {"role": "assistant", "content": "It is -3 C.", "reasoning_content": "answer it"}], False, "default"),
+        ("tool-loop-thought+gen", loop("look it up"), True, "default"),
+        ("tool-loop-empty-thought+gen", loop(None), True, "default"),
+    ]
+
+
+def qwen38_switch_cases():
+    """Qwen3.8-Flash-Next's own switches against its template: each reasoning_effort it names (medium writes no
+    instructions) and the one it refuses, enable_thinking false beside an effort, preserve_thinking false over a
+    tool loop whose result arrives as a wrapped user turn, and the conversations it refuses: no user query, a
+    second system turn, a developer turn."""
+    cases = [("effort-" + e, [{"role": "system", "content": SYS}, {"role": "user", "content": U1}], True,
+              "effort:" + e) for e in ("xhigh", "medium", "low", "high")]
+    cases += [
+        ("effort-low-tools", [{"role": "user", "content": "Weather in Oslo?"}], True, "effort:low"),
+        ("think-off-effort-low", [{"role": "user", "content": U1}], True,
+         'kwargs:{"enable_thinking": false, "reasoning_effort": "low"}'),
+        ("preserve-thinking-false-tool-loop", [
+            {"role": "user", "content": U1},
+            {"role": "assistant", "content": A1, "reasoning_content": "the sky scatters blue"},
+            {"role": "user", "content": "Weather in Oslo?"},
+            {"role": "assistant", "content": "", "reasoning_content": "look it up", "tool_calls": [CALL]},
+            {"role": "user", "content": "<tool_response>\n{\"temp_c\": -3}\n</tool_response>"},
+            {"role": "assistant", "content": "It is -3 C.", "reasoning_content": "answer it"},
+        ], False, 'kwargs:{"preserve_thinking": false}'),
+        ("preserve-thinking-default", [
+            {"role": "user", "content": U1},
+            {"role": "assistant", "content": A1, "reasoning_content": "the sky scatters blue"},
+            {"role": "user", "content": U2},
+        ], True, "default"),
+        ("spelled-delimiters", [{"role": "system", "content": SYS}, {"role": "user", "content": QWEN_SPELLED}],
+         True, "default"),
+        ("no-user-query-tool-loop", [{"role": "system", "content": SYS},
+                           {"role": "assistant", "content": "", "tool_calls": [CALL]},
+                           {"role": "tool", "tool_call_id": "call_1", "content": '{"temp_c": -3}'}], True, "default"),
+        ("system-twice", [{"role": "system", "content": SYS}, {"role": "system", "content": "Be brief."},
+                          {"role": "user", "content": U1}], True, "default"),
+        ("developer-turn", [{"role": "developer", "content": "Answer in one word."},
+                            {"role": "user", "content": U1}], True, "default"),
+    ]
+    cases += tool_response_query_cases('kwargs:{"preserve_thinking": false}', "-preserve-false")
+    cases += text_part_cases()
+    return cases
+
+
 def text_part_cases():
-    """Check how the template joins and trims parts, including a split tool-result wrapper."""
+    """Content as text parts on every role the template renders from parts (it joins them with nothing between,
+    render_content), padded parts its |trim trims, and a tool result wrapped as <tool_response> split across parts,
+    padded, at both preserve_thinking settings: the wrapper is only whole once the parts are joined."""
     def parts(*texts):
         return [{"type": "text", "text": t} for t in texts]
     split = parts(" \n<tool_", 'response>\n{"temp_c": -3}\n</tool', "_response>\u3000")
@@ -961,50 +1162,111 @@ def text_part_cases():
     ]
 
 
-def tool_response_query_cases():
-    """The last-query rule against a user turn carrying a wrapped tool result: in history, as the last turn
-    before the generation prompt, and (the control) followed by text, which makes it a query again."""
-    def asked(last):
-        return [{"role": "user", "content": "Weather in Oslo?"},
-                {"role": "assistant", "content": "Checking.", "reasoning_content": "look it up", "tool_calls": [CALL]},
-                {"role": "user", "content": last}]
-    return [
-        ("tool-response-user-history", [
+def qwen4_cases():
+    """Qwen4-35B-A3B's own switches against its compatibility template: every reasoning_effort, the one it does
+    not know and the two conflicting pairs it refuses, enable_thinking false with effort off, preserve_thinking
+    false, tool results reordered by tool_call_id (and left in order when one does not resolve), a tool result
+    as parts, reasoning as parts and under its second spelling, two system turns, a system turn mid-history,
+    effort off over a turn with reasoning, a call with no text, and caller text spelling its delimiters."""
+    cases = [("effort-" + e, [{"role": "user", "content": U1}], True, "effort:" + e)
+             for e in ("xhigh", "high", "low", "off", "medium")]
+    cases += [
+        ("effort-off-tools", [{"role": "user", "content": "Weather in Oslo?"}], True, "effort:off"),
+        ("think-on-effort-off", [{"role": "user", "content": U1}], True,
+         'switches:{"enable_thinking": true, "reasoning_effort": "off"}'),
+        ("think-off-effort-low", [{"role": "user", "content": U1}], True,
+         'switches:{"enable_thinking": false, "reasoning_effort": "low"}'),
+        ("think-off-effort-off", [{"role": "user", "content": U1}], True,
+         'switches:{"enable_thinking": false, "reasoning_effort": "off"}'),
+        ("think-on-effort-xhigh", [{"role": "user", "content": U1}], True,
+         'switches:{"enable_thinking": true, "reasoning_effort": "xhigh"}'),
+        # the same switches as chat_template_kwargs, the form many clients send them in
+        ("kwargs-think-off", [{"role": "user", "content": U1}], True, 'kwargs:{"enable_thinking": false}'),
+        ("kwargs-effort-low", [{"role": "user", "content": U1}], True, 'kwargs:{"reasoning_effort": "low"}'),
+        ("kwargs-think-off-effort-off", [{"role": "user", "content": U1}], True,
+         'kwargs:{"enable_thinking": false, "reasoning_effort": "off"}'),
+        ("kwargs-think-on-effort-off", [{"role": "user", "content": U1}], True,
+         'kwargs:{"enable_thinking": true, "reasoning_effort": "off"}'),
+        ("preserve-thinking-false-tool-loop", [
             {"role": "user", "content": U1},
             {"role": "assistant", "content": A1, "reasoning_content": "the sky scatters blue"},
             {"role": "user", "content": "Weather in Oslo?"},
             {"role": "assistant", "content": "", "reasoning_content": "look it up", "tool_calls": [CALL]},
-            {"role": "user", "content": TOOL_RESPONSE_TEXT},
-            {"role": "assistant", "content": "It is -3 C.", "reasoning_content": "answer it"}], False, "default"),
-        ("tool-response-user-last", asked(TOOL_RESPONSE_TEXT), True, "default"),
-        ("tool-response-user-not-wrapped", asked(TOOL_RESPONSE_TEXT + " thanks"), True, "default"),
+            {"role": "tool", "tool_call_id": "call_1", "content": '{"temp_c": -3}'},
+            {"role": "assistant", "content": "It is -3 C.", "reasoning_content": "answer it"},
+        ], False, 'kwargs:{"preserve_thinking": false}'),
+        ("preserve-thinking-false-top-level-tool-loop", [
+            {"role": "user", "content": U1},
+            {"role": "assistant", "content": A1, "reasoning_content": "the sky scatters blue"},
+            {"role": "user", "content": "Weather in Oslo?"},
+            {"role": "assistant", "content": "", "reasoning_content": "look it up", "tool_calls": [CALL]},
+            {"role": "tool", "tool_call_id": "call_1", "content": '{"temp_c": -3}'},
+        ], True, 'switches:{"preserve_thinking": false}'),
+        ("effort-off-history", [
+            {"role": "user", "content": U1},
+            {"role": "assistant", "content": A1, "reasoning_content": "the sky scatters blue"},
+            {"role": "user", "content": U2},
+            {"role": "assistant", "content": "Red."},
+            {"role": "user", "content": "Why?"},
+        ], True, "effort:off"),
+        ("tool-results-reordered", [
+            {"role": "user", "content": "Weather in Oslo and Bergen?"},
+            {"role": "assistant", "content": "", "tool_calls": [CALL, CALL2]},
+            {"role": "tool", "tool_call_id": "call_2", "content": '{"temp_c": 1}'},
+            {"role": "tool", "tool_call_id": "call_1", "content": '{"temp_c": -3}'},
+        ], True, "default"),
+        ("tool-results-unresolved", [
+            {"role": "user", "content": "Weather in Oslo and Bergen?"},
+            {"role": "assistant", "content": "", "tool_calls": [CALL, CALL2]},
+            {"role": "tool", "tool_call_id": "call_2", "content": '{"temp_c": 1}'},
+            {"role": "tool", "tool_call_id": "call_9", "content": '{"temp_c": -3}'},
+        ], True, "default"),
+        ("tool-result-parts", [
+            {"role": "user", "content": "Weather in Oslo?"},
+            {"role": "assistant", "content": "", "tool_calls": [CALL]},
+            {"role": "tool", "tool_call_id": "call_1",
+             "content": [{"type": "text", "text": '{"temp_c":'}, {"type": "text", "text": " -3}"}]},
+        ], True, "default"),
+        ("tool-call-null-content", [
+            {"role": "user", "content": "Weather in Oslo?"},
+            {"role": "assistant", "content": None, "tool_calls": [CALL]},
+        ], False, "default"),
+        ("reasoning-parts", [
+            {"role": "user", "content": U1},
+            {"role": "assistant", "content": "Yes.",
+             "reasoning_content": [{"type": "text", "text": "first, "}, {"type": "text", "text": "then"}]},
+        ], False, "default"),
+        # a list of plain strings, typed parts under the second spelling, a part of another type (written as
+        # JSON), and the precedence: reasoning_content present, even null, is read and `reasoning` is not
+        ("reasoning-strings", [
+            {"role": "user", "content": U1},
+            {"role": "assistant", "content": "Yes.", "reasoning_content": ["first, ", "then"]},
+        ], False, "default"),
+        ("reasoning-key-parts", [
+            {"role": "user", "content": U1},
+            {"role": "assistant", "content": "Yes.",
+             "reasoning": [{"type": "text", "text": "first, "}, {"text": "untyped, "}, "then"]},
+        ], False, "default"),
+        ("reasoning-other-part", [
+            {"role": "user", "content": U1},
+            {"role": "assistant", "content": "Yes.",
+             "reasoning_content": [{"type": "text", "text": "see "}, {"type": "image", "image": "x"}]},
+        ], False, "default"),
+        ("reasoning-precedence", [
+            {"role": "user", "content": U1},
+            {"role": "assistant", "content": "Yes.", "reasoning_content": [{"type": "text", "text": "kept"}],
+             "reasoning": "not read"},
+        ], False, "default"),
+        ("reasoning-null-precedence", [
+            {"role": "user", "content": U1},
+            {"role": "assistant", "content": "Yes.", "reasoning_content": None, "reasoning": "not read"},
+        ], True, "default"),
+        ("system-twice", [{"role": "system", "content": SYS}, {"role": "developer", "content": "Be brief."},
+                          {"role": "user", "content": U1}], True, "default"),
+        ("spelled-delimiters", [{"role": "system", "content": SYS}, {"role": "user", "content": QWEN_SPELLED}],
+         True, "default"),
     ]
-
-
-# The runners whose templates measure a thought from the last query (ns.last_query_index): Qwen3 (chatml-think)
-# and Mellum test the content as given, Qwen 3.5 and later (and MiniCPM-V 4.7) trimmed
-LAST_QUERY_RUNNERS = ("chatml-think", "mellum", "qwen35", "qwen35-nothink", "qwen36", "minicpmv", "minicpmv-fixed",
-                      "qwen38")
-
-
-def tool_loop_thought_cases():
-    """A tool call after the last query followed by a tool result.
-
-    Qwen3 omits an empty reasoning block on an intermediate call.
-    Qwen 3.5 and later keep the block even when it is empty.
-    """
-    def loop(thought):
-        call = {"role": "assistant", "content": "", "tool_calls": [CALL]}
-        if thought:
-            call["reasoning_content"] = thought
-        return [{"role": "user", "content": "Weather in Oslo?"}, call,
-                {"role": "tool", "tool_call_id": "call_1", "content": '{"temp_c": -3}'}]
-    return [
-        ("tool-loop-thought", loop("look it up") + [
-            {"role": "assistant", "content": "It is -3 C.", "reasoning_content": "answer it"}], False, "default"),
-        ("tool-loop-thought+gen", loop("look it up"), True, "default"),
-        ("tool-loop-empty-thought+gen", loop(None), True, "default"),
-    ]
+    return cases
 
 
 def matrix(family):
@@ -1358,8 +1620,8 @@ def matrix(family):
         ])
     if family.tool_family and family.runner in LAST_QUERY_RUNNERS:
         cases += tool_response_query_cases() + tool_loop_thought_cases()
-    if family.runner in ("minicpmv", "minicpmv-fixed"):
-        cases += text_part_cases()
+    if family.extra_cases:
+        cases.extend(family.extra_cases())
     normalized = []
     for c in cases:
         if len(c) == 4:
@@ -1400,7 +1662,11 @@ def request_body(family, msgs, thinking, tools, response_format=None):
         req["response_format"] = response_format
     if family.thinking_var and thinking in ("on", "off"):
         # runner reads this off the request (template.c:req_thinking_mode);
-        # the reference takes it as a jinja variable named per family.
+        # the reference takes it as a jinja variable named per family. Only
+        # the on/off cases set it: an effort or kwargs case that also sent
+        # enable_thinking=false asked both sides a different question (a
+        # template that ignores the effort when thinking is off renders the
+        # same, and the case compared nothing about the effort).
         req["enable_thinking"] = (thinking == "on")
     if thinking.startswith(("effort:", "number:")):
         value = thinking.split(":", 1)[1]
@@ -1409,6 +1675,10 @@ def request_body(family, msgs, thinking, tools, response_format=None):
         # template variables a client sends as chat_template_kwargs; the
         # reference takes them as jinja variables (render_reference)
         req["chat_template_kwargs"] = json.loads(thinking.split(":", 1)[1])
+    if thinking.startswith("switches:"):
+        # the same variables sent as top-level request fields, as a client
+        # sends enable_thinking beside reasoning_effort
+        req.update(json.loads(thinking.split(":", 1)[1]))
     return req
 
 
@@ -1452,6 +1722,8 @@ def oracle_source(name, fam):
         rec = tokenizer_record().get(name) or {}
         src = (rec if rec.get("template") == "tokenizer" else rec.get("template") or {}).get("source") or {}
         ref = "%s@%s/%s" % (src.get("repo"), src.get("revision"), src.get("file"))
+    elif kind == "hf" and fam.template_path:
+        ref = "%s@%s/%s" % (ref, fam.revision or "main", fam.template_path)
     return "%s:%s" % (kind, ref)
 
 
@@ -1483,10 +1755,14 @@ def fetch_oracle(name, fam, oracle_dir):
     kind, ref = fam.source
     tmpl, meta = None, {}
     if kind == "hf":
-        raw, err = hf_raw(ref, "tokenizer_config.json", revision=fam.revision)
+        config_path = (fam.template_path or "").rpartition("/")[0]
+        config_path = (config_path + "/" if config_path else "") + "tokenizer_config.json"
+        raw, err = hf_raw(ref, config_path, revision=fam.revision)
+        if fam.template_path and not raw:
+            return False, "cannot fetch %s/%s (%s)" % (ref, config_path, err)
         if raw:
             cfg = json.loads(raw)
-            t = cfg.get("chat_template")
+            t = None if fam.template_path else cfg.get("chat_template")
             if isinstance(t, list):
                 t = ([x for x in t if x.get("name") == "default"]
                      or t)[0]["template"]
@@ -1495,8 +1771,13 @@ def fetch_oracle(name, fam, oracle_dir):
                 v = cfg.get(k)
                 meta[k] = v.get("content") if isinstance(v, dict) else v
         if tmpl is None:
-            tmpl, err2 = hf_raw(ref, "chat_template.jinja", revision=fam.revision)
+            tmpl, err2 = hf_raw(ref, fam.template_path or "chat_template.jinja", revision=fam.revision)
             err = err or err2
+            if tmpl is not None:
+                # transformers reads a template FILE in text mode, so with universal newlines, and so does a run
+                # reading this cache back (open(jpath).read()): Qwen4-35B-A3B's is published with CRLF line ends,
+                # and a pin of its bytes could never match the text both read. The pin is of the text as read.
+                tmpl = tmpl.replace("\r\n", "\n").replace("\r", "\n")
         if tmpl is None:
             return False, "cannot fetch %s (%s)" % (ref, err)
         if fam.template_sha256:
@@ -1553,6 +1834,78 @@ def fetch_oracle(name, fam, oracle_dir):
 
 def sha(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def secondary_oracle(name, oracle_dir):
+    """Read the pinned comparison template even when selected only by an extension."""
+    fam = FAMILIES.get(name)
+    if not fam or not fam.template_sha256:
+        return None, "no pinned template for %s" % name
+    usable, _why = oracle_cache_usable(name, fam, oracle_dir)
+    if not usable:
+        ok, err = fetch_oracle(name, fam, oracle_dir)
+        if not ok:
+            return None, err
+    with open(os.path.join(oracle_dir, name + ".jinja"), encoding="utf-8") as f:
+        tmpl = f.read()
+    if hashlib.sha256(tmpl.encode("utf-8")).hexdigest() != fam.template_sha256:
+        return None, "%s is not the pinned template" % name
+    with open(os.path.join(oracle_dir, name + ".json"), encoding="utf-8") as f:
+        return (tmpl, json.load(f)), None
+
+
+# --------------------------------------------------- the Qwen4 encoder reference
+#
+# RUNNER_QWEN4_ENCODER names an interpreter (or a wrapper that runs one) with tiktoken and transformers, and
+# RUNNER_QWEN4_PUBLISHER the directory holding Qwen/Qwen4-35B-A3B's encoding_qwen4.py, tokenization_qwen4.py,
+# tokenizer_config.json and tiktoken.model at e45bb952 (the helper refuses any file that is not the pinned one).
+QWEN4_ENCODER_SCRIPT = os.path.join(SCRIPTS, "template-conformance-qwen4-encoder.py")
+QWEN4_SWITCHES = ("enable_thinking", "reasoning_effort", "preserve_thinking")
+ENCODER = {}            # family -> {"counts": Counter, "findings": [...], "why": reason it did not run, "meta"}
+
+
+def encoder_case(fam, cid, msgs, add_gen, thinking, rf):
+    """One case as the encoder takes it: the request's own messages and tools, and the three switches read from
+    the request as Runner reads them (chat_template_kwargs, else the top level); a null switch is left out."""
+    req = request_body(fam, msgs, thinking, case_tools(cid), rf)
+    kw = req.get("chat_template_kwargs") or {}
+    case = {"id": cid, "messages": req["messages"], "tools": req.get("tools"), "add_generation_prompt": add_gen}
+    for key in QWEN4_SWITCHES:
+        v = kw.get(key) if kw.get(key) is not None else req.get(key)
+        if v is not None:
+            case[key] = v
+    return case
+
+
+def qwen4_encoder_reference(fam, cases):
+    """(doc, None) or (None, why): the publisher encoder's text, ids and segments for every case."""
+    exe, pub = os.environ.get("RUNNER_QWEN4_ENCODER"), os.environ.get("RUNNER_QWEN4_PUBLISHER")
+    if not exe or not pub:
+        return None, ("the Qwen4 encoder reference needs RUNNER_QWEN4_ENCODER (an interpreter with tiktoken and "
+                      "transformers) and RUNNER_QWEN4_PUBLISHER (the pinned publisher files)")
+    payload = {"dir": pub, "cases": [encoder_case(fam, c[0], c[1], c[2], c[3], c[5]) for c in cases]}
+    try:
+        rc, out, err = _run_captured([exe, QWEN4_ENCODER_SCRIPT], json.dumps(payload, ensure_ascii=False))
+        if rc or not out:
+            return None, "the Qwen4 encoder did not run (exit %s): %s" % (rc, (err or "")[-400:])
+        doc = json.loads(out)
+    except (OSError, ValueError) as exc:
+        return None, "Qwen4 encoder unavailable: %s" % exc
+    rows = doc.get("results") if isinstance(doc, dict) else None
+    if (not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)
+            or [row.get("id") for row in rows] != [c[0] for c in cases]):
+        return None, "Qwen4 encoder results do not match the requested cases"
+    for row in rows:
+        if isinstance(row.get("error"), str) and row["error"].startswith("ValueError: "):
+            continue
+        if not (isinstance(row.get("text"), str) and isinstance(row.get("ids"), list)
+                and all(type(t) is int and t >= 0 for t in row["ids"])
+                and isinstance(row.get("segments"), list) and row["segments"]
+                and all(isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str)
+                        and isinstance(pair[1], bool) for pair in row["segments"])
+                and "".join(pair[0] for pair in row["segments"]) == row["text"]):
+            return None, "invalid Qwen4 encoder result for %s" % row["id"]
+    return doc, None
 
 
 # ------------------------------------------------------ the harmony oracle
@@ -1792,7 +2145,7 @@ def render_reference(env, tmpl_src, meta, msgs, add_gen, thinking,
     if thinking.startswith(("effort:", "number:")):
         value = thinking.split(":", 1)[1]
         kwargs["reasoning_effort"] = float(value) if thinking.startswith("number:") else value
-    if thinking.startswith("kwargs:"):
+    if thinking.startswith(("kwargs:", "switches:")):
         kwargs.update(json.loads(thinking.split(":", 1)[1]))
     return env.from_string(tmpl_src).render(**kwargs)
 
@@ -2176,7 +2529,7 @@ def check_citations(devs, families):
     return rot
 
 
-def caller_text(msgs):
+def caller_text(msgs, join_parts=False):
     """Every string a case's messages carry (content, parts, reasoning, call
     arguments, results), joined: what the caller supplied."""
     out = []
@@ -2190,6 +2543,12 @@ def caller_text(msgs):
             for x in v:
                 walk(x)
     walk(msgs)
+    if join_parts:
+        for msg in msgs:
+            parts = msg.get("content")
+            if isinstance(parts, list) and all(isinstance(p, dict) and p.get("type") == "text"
+                                              and isinstance(p.get("text"), str) for p in parts):
+                out.append("".join(p["text"] for p in parts))
     return "\n".join(out)
 
 
@@ -2365,7 +2724,82 @@ def missing_token_checks(tokens, tok_missing):
     return bool(tok_missing or unread)
 
 
+def encoder_compare(n, fam, cases, got, results, binary, tok_gguf):
+    """Runner against the Qwen4 encoder on every case: both refuse, one refuses, the text, then the ids. Returns
+    the token verdicts of the cases whose text was compared with the template (cid_full -> verdict), the
+    encoder's ids being the reference; where the encoder cannot run they are NOT CHECKED. A second, independent
+    reading of the ids: the encoder's own segments tokenized by the family's GGUF tokenizer (data segments with
+    no added token recognised), which must give the tiktoken ids."""
+    import collections
+    compared = {c for fn, c, v, _d in results
+                if fn == n and v not in ("cannot-express", "NOT-CHECKED", "extension", "intentional-refusal")}
+    doc, why = qwen4_encoder_reference(fam, cases)
+    state = ENCODER.setdefault(n, {"counts": collections.Counter(), "findings": [], "why": why, "meta": None,
+                                   "gguf": collections.Counter()})
+    if doc is None:
+        return {"%s/%s" % (n, c): ("NOT-CHECKED", why) for c in compared}
+    state["meta"] = {"pins": doc.get("pins"), "versions": doc.get("versions")}
+    enc = {r["id"]: r for r in doc["results"]}
+    tokens = {"%s/%s" % (n, c): ("NOT-CHECKED", "no token IDs from runner or encoder")
+              for c in compared}
+    seg_jobs = []
+    for case in cases:
+        cid = case[0]
+        mine, mine_err, mine_ids = got[cid]
+        e = enc[cid]
+        if e.get("error") and mine_err:
+            status = "both refuse"
+        elif e.get("error"):
+            status = "encoder refuses, runner renders"
+            state["findings"].append("%s/%s: the encoder refuses (%s); runner renders it" % (n, cid, e["error"]))
+        elif mine_err:
+            status = "runner refuses, encoder renders"
+            state["findings"].append("%s/%s: runner refuses (%s); the encoder renders it" % (n, cid, mine_err))
+        elif e["text"] != mine:
+            at = first_diff_at(e["text"], mine)
+            status = "text differs"
+            state["findings"].append("%s/%s: text differs from the encoder's at byte %d: %r vs %r"
+                                     % (n, cid, at, excerpt(e["text"], at), excerpt(mine, at)))
+        elif e["ids"] != mine_ids:
+            status = "ids differ"
+            state["findings"].append("%s/%s: ids differ from the encoder's at %d (%d vs %d tokens)"
+                                     % (n, cid, first_diff_at(e["ids"], mine_ids or []), len(e["ids"]),
+                                        len(mine_ids or [])))
+        else:
+            status = "equal"
+        state["counts"][status] += 1
+        if cid in compared and not e.get("error") and mine_ids is not None:
+            a, b = e["ids"], mine_ids
+            tokens["%s/%s" % (n, cid)] = (("same", {"n": len(a), "delta": 0}) if a == b else
+                                          ("differ", {"n": len(a), "delta": len(b) - len(a),
+                                                      "at": first_diff_at(a, b), "ref_ids": a, "mine_ids": b}))
+        if tok_gguf and not e.get("error"):
+            for k, (text, special) in enumerate(e["segments"]):
+                seg_jobs.append({"id": "%s#%d" % (cid, k), "gguf": tok_gguf, "text": text, "data": not special})
+    if seg_jobs:
+        segs = {t["id"]: t for t in run_renderer(binary, {"tokenize": seg_jobs})["tokens"]}
+        for case in cases:
+            e = enc.get(case[0], {})
+            if e.get("error") or not tok_gguf:
+                continue
+            ids, bad = [], None
+            for k in range(len(e["segments"])):
+                t = segs.get("%s#%d" % (case[0], k)) or {}
+                if t.get("ids") is None:
+                    bad = t.get("error") or "no ids"
+                    break
+                ids += t["ids"]
+            same = bad is None and ids == e["ids"]
+            state["gguf"]["same" if same else "differ"] += 1
+            if not same:
+                state["findings"].append("%s/%s: the GGUF tokenizer on the encoder's segments %s"
+                                         % (n, case[0], bad or "differs from tiktoken at %d"
+                                            % first_diff_at(e["ids"], ids)))
+    return tokens
+
+
 def run(args):
+    ENCODER.clear()
     names = args.family or list(FAMILIES)
     for n in names:
         if n not in FAMILIES:
@@ -2460,7 +2894,7 @@ def run(args):
             if fam.template_sha256 and hashlib.sha256(tmpl_src.encode("utf-8")).hexdigest() != fam.template_sha256:
                 # a cached copy answers for the pin only if it is the pinned text
                 not_checked.append((n, "REFUSED: the cached oracle %s is not the pinned template %s "
-                                       "(--refresh re-reads it at %s)" % (jpath, fam.template_sha256, fam.revision)))
+                                       "(--refresh re-reads it at %s)" % (jpath, fam.template_sha256, fam.revision or oracle_source(n, fam))))
                 continue
             if fam.selects_itself:
                 selection_jobs.append({"id": n, "chat_template": tmpl_src})
@@ -2556,6 +2990,39 @@ def run(args):
                 results.append((n, cid, "intentional-refusal", refusal.why))
                 continue
 
+            # ---- a deliberate extension beyond the publisher (Family.extensions)
+            ext = fam.extensions.get(cid)
+            if ext:
+                sec_name, expected_error, why = ext
+                failures = len(rot_skips)
+                if refused != ("reference", expected_error):
+                    rot_skips.append("STALE EXTENSION %s: publisher refusal changed (%s)" % (cid_full, refused))
+                elif mine_err:
+                    rot_skips.append("STALE EXTENSION %s: runner refuses it (%s); declare it a publisher "
+                                     "rejection in Family.cannot instead" % (cid_full, mine_err))
+                else:
+                    sec, sec_why = secondary_oracle(sec_name, args.oracle_dir)
+                    if sec is None:
+                        not_checked.append((cid_full, "extension against %s: %s" % (sec_name, sec_why)))
+                        results.append((n, cid, "NOT-CHECKED", "no %s oracle" % sec_name))
+                        continue
+                    try:
+                        sec_want = render_reference(env, sec[0], sec[1], omsgs, add_gen, thinking,
+                                                    fam.thinking_var, tools, rf)
+                    except Exception as e:                  # noqa: BLE001
+                        sec_want = None
+                        rot_skips.append("EXTENSION %s: %s's template refuses it too (%s: %s)"
+                                         % (cid_full, sec_name, type(e).__name__, e))
+                    if sec_want is not None and sec_want != mine:
+                        at = first_diff_at(sec_want, mine)
+                        rot_skips.append("EXTENSION DIFFERS %s: runner differs from %s at byte %d: %r vs %r"
+                                         % (cid_full, sec_name, at, excerpt(sec_want, at), excerpt(mine, at)))
+                if len(rot_skips) != failures:
+                    results.append((n, cid, "invalid-extension", rot_skips[-1]))
+                    continue
+                results.append((n, cid, "extension", "as %s renders it: %s" % (sec_name, why)))
+                continue
+
             # ---- a case this family genuinely cannot express
             #
             # A declared skip is re-verified, never assumed: if the side that
@@ -2566,6 +3033,11 @@ def run(args):
                 want_side, why = declined
                 if n == "inkling2" and want_side == "reference" and not mine_err:
                     rot_skips.append("%s: runner accepted a publisher-refused role" % cid_full)
+                if fam.strict_refusals and want_side == "reference" and refused and \
+                        refused[0] == "reference" and not mine_err:
+                    rot_skips.append("RUNNER ACCEPTS A PUBLISHER REJECTION %s: the publisher refuses it (%s) and "
+                                     "runner renders it; refuse it, or declare it in Family.extensions with the "
+                                     "template that intends it" % (cid_full, why))
 
                 if refused is None:
                     rot_skips.append(
@@ -2604,9 +3076,9 @@ def run(args):
                         d.used += 1
                         want = patched
             entry = known.get(cid_full)
-            if tok_gguf:
+            if tok_gguf and not fam.token_oracle:
                 tok_jobs.append((cid_full, tok_gguf, want, mine_ids))
-                tok_ctx[cid_full] = (tok_gguf, caller_text(msgs))
+                tok_ctx[cid_full] = (tok_gguf, caller_text(msgs, join_parts=fam.runner == "qwen38"))
 
             if mine == want:
                 if entry and not args.write_baseline:
@@ -2640,6 +3112,8 @@ def run(args):
 
         # ---- token-level, for the cases that produced two renders
         tokens.update(token_check(binary, tok_jobs))
+        if fam.token_oracle == "qwen4-encoder":
+            tokens.update(encoder_compare(n, fam, cases, got, results, binary, tok_gguf))
         # ---- token-only deviations: accepted only on token_only_verdict
         texts = {"%s/%s" % (fn, c): (v, d) for fn, c, v, d in results if fn == n}
         for case_id, tdev in sorted(tok_devs.items()):
@@ -2731,6 +3205,14 @@ def run(args):
         if args.require_tokens and missing_token_checks(tokens, tok_missing):
             print("REFUSING to write a baseline without the required token comparisons.")
             return EXIT_NOT_CHECKED
+        if any(st["findings"] or st["why"] for st in ENCODER.values()):
+            print("REFUSING to write a baseline without a matching Qwen4 encoder check.")
+            return EXIT_DRIFT
+        if rot_skips:
+            print("REFUSING to write a baseline with invalid refusal or extension declarations.")
+            for problem in rot_skips:
+                print(problem)
+            return 1
         return write_baseline(args, results, oracle_meta, base, known,
                               set(oracle_meta), tokens)
 
@@ -2819,6 +3301,9 @@ def report(args, results, not_checked, structural, rot, moved, oracle_meta,
         refused_count = sum(v == "intentional-refusal" for _c, v, _d in per_family[n])
         if refused_count:
             state += " (%d intentional refusals)" % refused_count
+        ext_count = sum(v == "extension" for _c, v, _d in per_family[n])
+        if ext_count:
+            state += " (%d extensions)" % ext_count
         tk = (tok_label(tok_sources[n], pins)
               if n in tok_sources else "tok:NOT-CHECKED")
         print("%-15s %-30s [%s %s] %s"
@@ -2836,6 +3321,10 @@ def report(args, results, not_checked, structural, rot, moved, oracle_meta,
     refused_total = sum(v == "intentional-refusal" for _n, _c, v, _d in results)
     if refused_total:
         print("%d intentional API refusals, not counted as comparisons" % refused_total)
+    ext_total = sum(v == "extension" for _n, _c, v, _d in results)
+    if ext_total:
+        print("%d runner extensions beyond the publisher, each equal to the template that intends it "
+              "(not counted as comparisons with the publisher)" % ext_total)
 
     tok_same = sum(1 for v in tokens.values() if v[0] == "same")
     tok_diff = sum(1 for v in tokens.values() if v[0] == "differ")
@@ -2908,6 +3397,20 @@ def report(args, results, not_checked, structural, rot, moved, oracle_meta,
         for t in tok_moved:
             print("  " + t)
 
+    enc_findings = []
+    for n, st in sorted(ENCODER.items()):
+        if st["why"]:
+            print("\nQWEN4 ENCODER NOT RUN for %s: %s. Its tokens were NOT CHECKED." % (n, st["why"]))
+            continue
+        print("\nqwen4 encoder (%s): %s; GGUF tokenizer on the encoder's segments: %s; %s"
+              % (n, ", ".join("%d %s" % (v, k) for k, v in sorted(st["counts"].items())),
+                 ", ".join("%d %s" % (v, k) for k, v in sorted(st["gguf"].items())) or "not run",
+                 json.dumps(st["meta"]["versions"], sort_keys=True)))
+        enc_findings += st["findings"]
+    if enc_findings:
+        print("\nENCODER DISAGREES (%d):" % len(enc_findings))
+        for f in enc_findings:
+            print("  " + f)
     if SELECTED:
         print("\nselection: each pinned reference selects its own family: %s"
               % ", ".join(sorted(SELECTED)))
@@ -2916,6 +3419,9 @@ def report(args, results, not_checked, structural, rot, moved, oracle_meta,
               "with the wrong template:" % len(MISSELECTED))
         for n, got, want in sorted(MISSELECTED):
             print("    %s's pinned reference selects %s, not %s" % (n, got, want))
+        return EXIT_DRIFT
+    if enc_findings:
+        print("\nFAIL: %d disagreements with the Qwen4 publisher's encoder." % len(enc_findings))
         return EXIT_DRIFT
     if new_drift or changed or fixed:
         print("\nFAIL: %d new, %d changed, %d fixed-but-still-listed."

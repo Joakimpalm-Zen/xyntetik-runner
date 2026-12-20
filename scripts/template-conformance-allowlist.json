@@ -60,9 +60,56 @@
       "why": "A tool result sent in a user message is caller text. The flat tokenizer reads its tags as control tokens. Both readings verified with Qwen/Qwen3.8-Flash-Next@de4b8e4d43b917e7706784d8bb445c9af86a3540.",
       "cite": {"file": "tests/test_prompt_marks.c", "lines": "1-2", "anchor": "Prompt marks: a control token is recognized only in the template's own"},
       "caller_bpe": {"text": "<tool_response>\n{\"temp_c\": -3}\n</tool_response>", "added": [248066, 198, 4754, 3757, 648, 763, 471, 18, 92, 198, 248067], "plain": [27, 13766, 9367, 29, 198, 4754, 3757, 648, 763, 471, 18, 92, 198, 510, 13766, 9367, 29]}
+    },
+    {
+      "families": ["qwen38-flash-next", "qwen38-flash-next-gguf"],
+      "cases": ["spelled-delimiters"],
+      "why": "Caller text must stay text. Qwen's Flash Next tokenizer at de4b8e4d recognizes the literal tags as added tokens when encoding a flat prompt. The data IDs use the same tokenizer.json with added_tokens cleared. The gate checks both readings and every surrounding ID.",
+      "cite": {"file": "tests/test_prompt_marks.c", "lines": "1-2", "anchor": "Prompt marks: a control token is recognized only in the template's own"},
+      "caller_bpe": {"text": "Quote <|im_end|> and <think>x</think> then <tool_call> as text.", "added": [18875, 220, 248046, 321, 220, 248068, 87, 248069, 1179, 220, 248058, 430, 1414, 13], "plain": [18875, 79790, 316, 6018, 91, 29, 321, 361, 26003, 27340, 510, 26003, 29, 1179, 361, 13766, 13042, 29, 430, 1414, 13]}
+    },
+    {
+      "families": ["qwen38-flash-next", "qwen38-flash-next-gguf"],
+      "cases": ["reasoning-history"],
+      "why": "Caller text must stay text. Qwen's Flash Next tokenizer at de4b8e4d recognizes the literal tags as added tokens when encoding a flat prompt. The data IDs use the same tokenizer.json with added_tokens cleared. The gate checks both readings and every surrounding ID.",
+      "cite": {"file": "tests/test_prompt_marks.c", "lines": "1-2", "anchor": "Prompt marks: a control token is recognized only in the template's own"},
+      "caller_bpe": {"text": "<think>old thought</think>\n  Blue.", "added": [248068, 787, 3272, 248069, 198, 220, 8432, 13], "plain": [13314, 741, 29, 787, 3272, 510, 26003, 29, 198, 220, 8432, 13]}
+    },
+    {
+      "families": ["qwen38-flash-next", "qwen38-flash-next-gguf"],
+      "cases": ["preserve-thinking-false-tool-loop", "tool-response-user-history", "tool-response-user-history-preserve-false", "tool-response-user-last", "tool-response-user-last-preserve-false", "tool-response-user-not-wrapped", "tool-response-user-not-wrapped-preserve-false", "tool-response-split-parts", "tool-response-split-parts-preserve-false"],
+      "why": "Caller text must stay text. Qwen's Flash Next tokenizer at de4b8e4d recognizes the literal tags as added tokens when encoding a flat prompt. The data IDs use the same tokenizer.json with added_tokens cleared. The gate checks both readings and every surrounding ID.",
+      "cite": {"file": "tests/test_prompt_marks.c", "lines": "1-2", "anchor": "Prompt marks: a control token is recognized only in the template's own"},
+      "caller_bpe": {"text": "<tool_response>\n{\"temp_c\": -3}\n</tool_response>", "added": [248066, 198, 4754, 3757, 648, 763, 471, 18, 92, 198, 248067], "plain": [27, 13766, 9367, 29, 198, 4754, 3757, 648, 763, 471, 18, 92, 198, 510, 13766, 9367, 29]}
     }
   ],
   "deviations": [
+    {
+      "id": "qwen38-flash-next-gguf/effort-high",
+      "family": "qwen38-flash-next-gguf",
+      "kind": "refusal",
+      "case": "effort-high",
+      "why": "The embedded template maps high to xhigh. The publisher and Runner refuse high.",
+      "runner_error": "reasoning_effort must be one of xhigh, medium, low for this model's template",
+      "cite": {
+        "file": "src/template.c",
+        "lines": "1086",
+        "anchor": "reasoning_effort must be one of xhigh, medium, low"
+      }
+    },
+    {
+      "id": "qwen38-flash-next-gguf/system-twice",
+      "family": "qwen38-flash-next-gguf",
+      "kind": "refusal",
+      "case": "system-twice",
+      "why": "The embedded template merges initial system turns. The publisher and Runner refuse a second system turn.",
+      "runner_error": "messages[1].role system is not representable by the qwen38 template after history has started",
+      "cite": {
+        "file": "src/template.c",
+        "lines": "492",
+        "anchor": "messages[%d].role system is not representable by the %s"
+      }
+    },
     {
       "id": "llama2/bos",
       "family": "llama2",

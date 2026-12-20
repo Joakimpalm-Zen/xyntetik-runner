@@ -48,3 +48,17 @@ def test_thinking_switches_are_independent(setting, expected):
     ref = MOD.render_reference(env, "", {}, [], True, setting, family.thinking_var, None)
     assert {k: v for k, v in ref.items() if k in ("enable_thinking", "preserve_thinking",
                                                   "reasoning_effort")} == expected
+
+
+def test_an_extension_is_declared_apart_from_the_publishers_rejections():
+    """Family.extensions: a case the publisher refuses and Runner renders on purpose, checked against the named
+    family's template. Each names a family with an oracle, never a case the same family declares the publisher
+    refuses (cannot), and only a family holding Runner to the publisher's rejections carries any."""
+    for name, fam in MOD.FAMILIES.items():
+        for cid, (sec, expected, why) in fam.extensions.items():
+            assert sec in MOD.FAMILIES and not MOD.FAMILIES[sec].skip and sec != name, (name, cid, sec)
+            assert cid not in fam.cannot, (name, cid)
+            assert fam.strict_refusals and why and expected.startswith("TemplateError: "), (name, cid)
+            assert cid in [c[0] for c in MOD.matrix(fam)], (name, cid)
+    assert set(MOD.FAMILIES["qwen38-flash-next"].extensions) == {"developer-turn", "no-user-query-tool-loop"}
+    assert MOD.FAMILIES["qwen4"].strict_refusals and not MOD.FAMILIES["qwen4"].extensions
