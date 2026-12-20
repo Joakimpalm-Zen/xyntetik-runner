@@ -144,3 +144,4 @@ trunk have their own checks described in their reports.
 | File | Inference | LoRA training |
 | --- | --- | --- |
 | cloudflare-clef-iq3_s-recovered | [Comparison](cloudflare-clef-iq3_s-recovered/inference.json) | [Four steps](cloudflare-clef-iq3_s-recovered.json) |
+| cloudflare-clef-iq3_s-recovery-qr-001b-lora | [Comparison](cloudflare-clef-iq3_s-recovery-qr-001b-lora/inference.json) | [Four steps](cloudflare-clef-iq3_s-recovery-qr-001b-lora.json) |

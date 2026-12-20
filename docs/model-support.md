@@ -263,7 +263,7 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 <tr><td><a href="#cloudflare-clef-flash-q8_0"><code>Clef-Flash-Q8_0.gguf</code></a></td><td nowrap>✅ 1.7.1<br>2026-10-30</td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td nowrap>✅ 1.26.0<br>2026-12-19</td><td nowrap>✅ 1.26.0<br>2026-12-19<br><a href="compat-reports/metal-training/cloudflare-clef-flash-q8_0.json">Metal passed</a> 1.26.0<br>2026-12-19</td></tr>
 <tr><td colspan="5"><b>Cloudflare Clef IQ3_S recovered (clef, on Qwen3.8-27B)</b>, text path only</td></tr>
 <tr><td><a href="#cloudflare-clef-iq3_s-recovered"><code>Clef-backbone-IQ3_S.gguf</code></a></td><td></td><td></td><td></td><td><a href="compat-reports/metal-training/cloudflare-clef-iq3_s-recovered.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
-<tr><td><a href="#cloudflare-clef-iq3_s-recovery-qr-001b-lora"><code>clef-IQ3_S-recovery-QR-001b.lora.F16.gguf</code></a></td><td></td><td></td><td></td><td></td></tr>
+<tr><td><a href="#cloudflare-clef-iq3_s-recovery-qr-001b-lora"><code>clef-IQ3_S-recovery-QR-001b.lora.F16.gguf</code></a></td><td></td><td></td><td></td><td><a href="compat-reports/metal-training/cloudflare-clef-iq3_s-recovery-qr-001b-lora.json">Metal passed</a> 1.26.0<br>2026-12-20</td></tr>
 <tr><td><a href="#cloudflare-clef-iq3_s-recovery-qr-001e-lora"><code>clef-IQ3_S-recovery-QR-001e.lora.F16.gguf</code></a></td><td></td><td></td><td></td><td></td></tr>
 <tr><td><a href="#cloudflare-clef-iq3_s-native"><code>Clef-IQ3_S.clef.gguf</code></a></td><td></td><td></td><td></td><td></td></tr>
 </tbody>
