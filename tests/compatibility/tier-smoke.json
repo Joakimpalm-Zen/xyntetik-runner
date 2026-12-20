@@ -1910,6 +1910,11 @@
       }
     },
     "qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head": {
+      "backend_env": {
+        "metal": {
+          "RUNNER_QWEN4_METAL": "1"
+        }
+      },
       "pins": {
         "linux-x86_64-cuda/cuda": {
           "path": "tests/compatibility/tier-smoke/qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head.linux-x86_64-cuda.cuda.txt",
@@ -1939,6 +1944,11 @@
       }
     },
     "qwen3.8-flash-next-mtp-q8_0": {
+      "backend_env": {
+        "metal": {
+          "RUNNER_QWEN4_METAL": "1"
+        }
+      },
       "pins": {
         "linux-x86_64-cuda/cpu": {
           "path": "tests/compatibility/tier-smoke/qwen3.8-flash-next-mtp-q8_0.linux-x86_64-cuda.cpu.txt",

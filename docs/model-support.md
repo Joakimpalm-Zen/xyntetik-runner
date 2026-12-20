@@ -2906,7 +2906,7 @@ Experimental: part 2 of this 4-part set was republished on 2026-12-08 with metad
 - **Validation run:** on linux-x86_64-cuda, cuda backend; last run 1.25.0 on 2026-12-12.
 - **CPU:** ☐ not run
 - **CUDA:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `d10ba25da7047454`, [pin](../tests/compatibility/tier-smoke/qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head.linux-x86_64-cuda.cuda.txt)
-- **Metal:** [n/a](../MANUAL.md#support-matrix): Metal text inference is available under --gpu auto on macOS 15 or later. This file has no released Metal validation mark.
+- **Metal:** [n/a](../MANUAL.md#support-matrix): This Flash Next export defaults to CPU. With `RUNNER_QWEN4_METAL=1`, the embedded head ran its projections and attention on Metal and matched the CPU's 32-token greedy output. The file's full Metal validation is pending.
 - **LoRA training:** no: hyper-connections (qwen4exp) (runner 1.25.0, 2026-12-12).
 - **LoRA adapter serving:** supported (runner 1.25.0, 2026-12-12).
 

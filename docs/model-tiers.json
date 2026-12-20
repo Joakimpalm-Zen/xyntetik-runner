@@ -3590,7 +3590,7 @@
         },
         "metal": {
           "kind": "limit",
-          "reason": "Metal text inference is available under --gpu auto on macOS 15 or later. This file has no released Metal validation mark.",
+          "reason": "This Flash Next export defaults to CPU. With `RUNNER_QWEN4_METAL=1`, the embedded head ran its projections and attention on Metal and matched the CPU's 32-token greedy output. The file's full Metal validation is pending.",
           "matrix": "MANUAL.md#support-matrix"
         }
       },
