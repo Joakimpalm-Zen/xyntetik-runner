@@ -384,6 +384,20 @@ def test_a_head_runs_with_a_trunk_row_the_roster_names():
         tier1_row(), head_row(runs_with={"row": "no-such-row", "as": "mtp-file"}))))
 
 
+def test_mtp_train_cell_identifies_the_trunk_that_tier_smoke_probes():
+    trunk = tier1_row(lora=lora())
+    for verdict in [lora(), lora(train=(False, "unsupported trunk"))]:
+        head = head_row(lora=verdict)
+        overview = mt.render_overview(roster(trunk, head))
+        line = next(line for line in overview.splitlines() if 'href="#toy-head"' in line)
+        assert '<a href="#toy-q8_0">Trunk only</a><br>' in line
+        assert ("✅ 1.5.1" if verdict["training"]["supported"] else "unsupported trunk") in line
+        detail = "\n".join(mt._row_doc(head, {trunk["id"]: trunk}))
+        assert "**Trunk LoRA training" in detail and "**Trunk LoRA adapter serving" in detail
+        assert "**LoRA training" not in detail
+    assert ">Trunk only<" not in mt.render_overview(roster(trunk))
+
+
 def test_a_head_is_loaded_as_a_head_and_an_adapter_as_an_adapter():
     assert any("runs_with" in e for e in errors(roster(
         tier1_row(), head_row(runs_with={"row": "toy-q8_0", "as": "lora"}))))

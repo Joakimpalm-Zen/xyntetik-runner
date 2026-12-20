@@ -236,7 +236,7 @@ instead of carrying a copy, so none can drift and nothing watches them:
 
 Policy decision 2026-12-08: for the next release the owner names the Tier 1 roster; pull (the 1,000-download bar) decides only the rows he left to it, read at that release.
 
-✅ *version date*: recorded gate · blank: nobody has run it yet · n/a: declared limit, linked to the manual · failed *version date*: recorded failure · Train: the file's own `--info adapter` answer, where ✅ means the LoRA backward admits the file, not that training it gives good results. Links in Train show separate Metal checks. A pass covers four LoRA updates against CPU and an adapter reload. [Repeat the checks](compat-reports/metal-training/README.md). Metal + CPU means some weight products stayed on CPU. Metal refused means both requests returned the expected error before writing an adapter. A family's line sums up every file of its models, per backend and for Train: ✅ all recorded · 🟨 *k of n*: k of its n files recorded, a declared limit beside them counted as not run · a hyphen: none run · n/a: a declared limit on every file · failed: a recorded failure on any file. For Train, recorded means the LoRA backward admits the file, and a refusal counts as a declared limit. A mark with <sup>b</sup> was recorded on borrowed hardware: dated evidence the project may use and does not depend on. Each file name links to its envelope below.
+✅ *version date*: recorded gate · blank: nobody has run it yet · n/a: declared limit, linked to the manual · failed *version date*: recorded failure · Train shows the model's `--info adapter` answer. For companion files the probe runs on the base model alone. Trunk only means the verdict does not cover training the draft head. A ✅ indicates LoRA eligibility. It makes no claim about training quality. Links labelled Metal show separate checks. A pass covers four LoRA updates against CPU and an adapter reload. [Repeat the checks](compat-reports/metal-training/README.md). Metal + CPU means some weight products stayed on CPU. Metal refused means both requests returned the expected error before writing an adapter. A family's line sums up every file of its models, per backend and for Train: ✅ all recorded · 🟨 *k of n*: k of its n files recorded, a declared limit beside them counted as not run · a hyphen: none run · n/a: a declared limit on every file · failed: a recorded failure on any file. For Train, recorded means the LoRA backward admits the file, and a refusal counts as a declared limit. A mark with <sup>b</sup> was recorded on borrowed hardware: dated evidence the project may use and does not depend on. Each file name links to its envelope below.
 
 <details>
 <summary><b>Apertus</b>, 2 models: CPU ✅ · CUDA ✅ · Metal ✅ · Train ✅</summary>
@@ -702,12 +702,12 @@ Policy decision 2026-12-08: for the next release the owner names the Tier 1 rost
 <tbody>
 <tr><td colspan="5"><b>Qwen3.8-27B</b></td></tr>
 <tr><td><a href="#qwen3.8-27b-gsq-rco-iq3_s-recovered"><code>Qwen3.8-27B-GSQ-RCO-IQ3_S-recovered.gguf</code></a></td><td></td><td nowrap>✅ 1.22.0<br>2026-11-26</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.22.0<br>2026-11-26</td></tr>
-<tr><td><a href="#qwen3.8-27b-mtp-q8_0"><code>Qwen3.8-27B-MTP-Q8_0.gguf</code></a></td><td></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.25.0<br>2026-12-12</td></tr>
+<tr><td><a href="#qwen3.8-27b-mtp-q8_0"><code>Qwen3.8-27B-MTP-Q8_0.gguf</code></a></td><td></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap><a href="#qwen3.8-27b-gsq-rco-iq3_s-recovered">Trunk only</a><br>✅ 1.25.0<br>2026-12-12</td></tr>
 <tr><td><a href="#qwen3.8-27b-ud-q4_k_m"><code>Qwen3.8-27B-UD-Q4_K_M.gguf</code></a></td><td></td><td nowrap>✅ 1.5.1<br>2026-10-24</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td nowrap>✅ 1.5.1<br>2026-10-24</td></tr>
 <tr><td colspan="5"><b>Qwen3.8-Flash-Next</b>, experimental</td></tr>
 <tr><td><a href="#qwen3.8-flash-next-gsq-rco-iq3_s"><code>Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf</code></a> (2 parts)</td><td></td><td></td><td></td><td></td></tr>
 <tr><td><a href="#qwen3.8-flash-next-gsq-rco-iq3_s-with-mtp-head"><code>Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-with-MTP-head-00001-of-00004.gguf</code></a> (4 parts)</td><td></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td>no: hyper-connections (qwen4exp)</td></tr>
-<tr><td><a href="#qwen3.8-flash-next-mtp-q8_0"><code>Qwen3.8-Flash-Next-MTP-Q8_0.gguf</code></a></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td>no: hyper-connections (qwen4exp)</td></tr>
+<tr><td><a href="#qwen3.8-flash-next-mtp-q8_0"><code>Qwen3.8-Flash-Next-MTP-Q8_0.gguf</code></a></td><td nowrap>✅ 1.25.0<br>2026-12-12</td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td><a href="../MANUAL.md#support-matrix">n/a</a></td><td><a href="#qwen3.8-flash-next-gsq-rco-iq3_s">Trunk only</a><br>no: hyper-connections (qwen4exp)</td></tr>
 </tbody>
 </table>
 </details>
@@ -2852,8 +2852,8 @@ The NextN/MTP predictor head for Qwen3.8-27B, loaded with --draft mtp:FILE besid
 - **CPU:** ☐ not run
 - **CUDA:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `6bc726d37ed11e94`, [pin](../tests/compatibility/tier-smoke/qwen3.8-27b-mtp-q8_0.linux-x86_64-cuda.cuda.txt)
 - **Metal:** [n/a](../MANUAL.md#support-matrix): MTP/NextN draft-head consumption is not implemented on Metal.
-- **LoRA training:** supported (runner 1.25.0, 2026-12-12).
-- **LoRA adapter serving:** supported (runner 1.25.0, 2026-12-12).
+- **Trunk LoRA training:** supported (runner 1.25.0, 2026-12-12).
+- **Trunk LoRA adapter serving:** supported (runner 1.25.0, 2026-12-12).
 
 <a id="qwen3.8-27b-ud-q4_k_m"></a>
 ##### `Qwen3.8-27B-UD-Q4_K_M.gguf`
@@ -2927,8 +2927,8 @@ Experimental: the NextN/MTP head for Qwen3.8-Flash-Next as a companion file for 
 - **CPU:** ✅ v1.25.0 2026-12-12 on linux-x86_64-cuda at commit `1e784770ff35`, output sha256 `d10ba25da7047454`, [pin](../tests/compatibility/tier-smoke/qwen3.8-flash-next-mtp-q8_0.linux-x86_64-cuda.cpu.txt)
 - **CUDA:** [n/a](../MANUAL.md#support-matrix): --draft mtp decoding on CUDA needs the whole trunk on the device; the IQ3_S trunk this head runs with holds 18 of 48 layers on a 24 GB device, and the partial split refuses with an error naming --gpu off (Linux CUDA host, 2026-10-25, runner f960e470). The head is smoked on the CPU path of the same class.
 - **Metal:** [n/a](../MANUAL.md#support-matrix): MTP/NextN draft-head consumption is not implemented on Metal.
-- **LoRA training:** no: hyper-connections (qwen4exp) (runner 1.25.0, 2026-12-12).
-- **LoRA adapter serving:** supported (runner 1.25.0, 2026-12-12).
+- **Trunk LoRA training:** no: hyper-connections (qwen4exp) (runner 1.25.0, 2026-12-12).
+- **Trunk LoRA adapter serving:** supported (runner 1.25.0, 2026-12-12).
 
 ### Qwen4
 

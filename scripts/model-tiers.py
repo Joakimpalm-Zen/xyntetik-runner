@@ -913,9 +913,11 @@ NONE_RUN = "-"
 PARTIAL = "🟨"
 OVERVIEW_LEGEND = (
     "✅ *version date*: recorded gate · blank: nobody has run it yet · n/a: declared "
-    "limit, linked to the manual · failed *version date*: recorded failure · Train: the "
-    "file's own `--info adapter` answer, where ✅ means the LoRA backward admits the file, "
-    "not that training it gives good results. Links in Train show separate Metal checks. "
+    "limit, linked to the manual · failed *version date*: recorded failure · Train shows "
+    "the model's `--info adapter` answer. For companion files the probe runs on the base "
+    "model alone. Trunk only means the verdict does not cover training the draft head. "
+    "A ✅ indicates LoRA eligibility. It makes no claim about training quality. "
+    "Links labelled Metal show separate checks. "
     "A pass covers four LoRA updates against CPU and an adapter reload. "
     "[Repeat the checks](compat-reports/metal-training/README.md). "
     "Metal + CPU means some weight products stayed on CPU. Metal refused means both "
@@ -950,11 +952,13 @@ def overview_mark(cell, borrowed=frozenset()):
     return f"<td nowrap>{word} {cell['runner_version']}{lent}<br>{cell['date']}</td>"
 
 
-def overview_train(lora, run=None, row_id=None):
+def overview_train(lora, run=None, row_id=None, trunk_id=None):
     """Keep the dated eligibility answer independent of a device training run."""
     lines = []
     nowrap = ""
     if lora is not None:
+        if trunk_id:
+            lines.append(f'<a href="#{html.escape(trunk_id)}">Trunk only</a>')
         t = lora["training"]
         if t["supported"]:
             nowrap = " nowrap"
@@ -1082,7 +1086,8 @@ def render_overview(doc, borrowed=None):
             for r in rows:
                 cells = [_overview_file(r)] + [overview_mark((r.get("backends") or {}).get(b),
                                                              borrowed) for b in BACKENDS]
-                cells.append(overview_train(r.get("lora"), r.get("metal_training"), r["id"]))
+                trunk = r["runs_with"]["row"] if r.get("file_kind") == "mtp-head" else None
+                cells.append(overview_train(r.get("lora"), r.get("metal_training"), r["id"], trunk))
                 lines.append("<tr>" + "".join(cells) + "</tr>")
         lines += ["</tbody>", "</table>", "</details>", ""]
     lines += ["**Upcoming** (planned, not supported yet): "
@@ -1111,14 +1116,15 @@ def _cell_detail(cell, borrowed=frozenset()):
             f"`{cell['output_sha256'][:16]}`, [pin]({_from_docs(pin)})")
 
 
-def _lora_detail(lora):
+def _lora_detail(lora, trunk=False):
+    prefix = "Trunk LoRA" if trunk else "LoRA"
     if lora is None:
-        return ["- **LoRA:** ☐ not run (no gate has recorded the file's `--info adapter` answer)."]
+        return [f"- **{prefix}:** ☐ not run (no gate has recorded the model's `--info adapter` answer)."]
     out = []
     for half, label in (("training", "training"), ("adapter_serving", "adapter serving")):
         h = lora[half]
         mark = "supported" if h["supported"] else "no: " + h["reason"]
-        out.append(f"- **LoRA {label}:** {mark} (runner {lora['runner_version']}, "
+        out.append(f"- **{prefix} {label}:** {mark} (runner {lora['runner_version']}, "
                    f"{lora['date']}).")
     return out
 
@@ -1198,7 +1204,7 @@ def _row_doc(row, by_id, level=4, borrowed=frozenset()):
     for m in row.get("measurements") or []:
         lines.append(f"- {m}")
     if row["tier"] == "tier1" or row.get("lora") is not None:
-        lines += _lora_detail(row.get("lora"))
+        lines += _lora_detail(row.get("lora"), row.get("file_kind") == "mtp-head")
     lines.append("")
     return lines
 
