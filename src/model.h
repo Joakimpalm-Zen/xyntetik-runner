@@ -1516,7 +1516,7 @@ double model_head_fw_ref(float *logits, int V, float logit_scale, float softcap,
 bool   model_head_bw_ref(float *probs, int V, int rows, float logit_scale, float softcap,
                          const int32_t *suppress, int n_suppress, const int32_t *targets,
                          const float *pos_w);
-// R8.24.1 B7: adam_buf over n parameters, for the device twin's gate
+// R8.24.1 B7: adam_buf over n parameters. The four buffers must be disjoint.
 void   model_adam_ref(float *th, const float *g, float *mo, float *vo, size_t n, float lr,
                       float b1, float b2, float eps, float wd, float bc1, float bc2);
 // R8.24.1 B R4: model_lora_grad_scale's loop over n floats (k_tscale's gate)

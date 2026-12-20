@@ -9,6 +9,8 @@
   [LoRA training](docs/lora.md#training-on-the-gpu---train-gpu) with `--train-gpu` now
   runs supported forward and backward weight products on Metal. The training
   record reports the split between Metal and CPU. AdamW stays on CPU.
+  CPU AdamW updates now use the same arithmetic when a resumed run
+  allocates small adapter buffers at different distances in memory.
   On Qwen4 text exports, `--gpu off --train-gpu` runs the LoRA weight
   products on Metal. Training uses the main model with drafting disabled.
   During inference, Metal can apply both fixed and per-request Qwen4

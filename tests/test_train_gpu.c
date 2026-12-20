@@ -3152,6 +3152,37 @@ static int nc_train_transpose_gate(void) {
 
 #endif
 
+// A resume can place the four Adam buffers at different distances. Compare
+// packed, allocator-padded and widely separated layouts at the same length.
+static int adam_layout_check(void) {
+    for (size_t n = 1; n <= 32; n++) {
+        for (size_t stride = n; stride <= n + 4; stride += 4) {
+            float near_buf[4 * 36] = {0}, far_buf[4 * 64] = {0};
+            for (int step = 1; step <= 8; step++) {
+                for (size_t i = 0; i < n; i++) {
+                    int k = ((int)i * 37 + step * 17) % 101 - 50;
+                    near_buf[stride+i] = far_buf[64+i] = (float)k * 0.0007f;
+                }
+                float bc1 = model_adam_bias_corr(0.9f, step);
+                float bc2 = model_adam_bias_corr(0.999f, step);
+                model_adam_ref(near_buf, near_buf + stride, near_buf + 2*stride,
+                               near_buf + 3*stride, n, 1e-4f, 0.9f, 0.999f, 1e-8f, 0.01f, bc1, bc2);
+                model_adam_ref(far_buf, far_buf + 64, far_buf + 128, far_buf + 192,
+                               n, 1e-4f, 0.9f, 0.999f, 1e-8f, 0.01f, bc1, bc2);
+                for (size_t j = 0; j < 4; j++) {
+                    if ((step == 1 && near_buf[j*stride] == 0.0f) ||
+                        memcmp(near_buf + j*stride, far_buf + j*64, n * sizeof(float))) {
+                        fprintf(stderr, "FAIL: Adam layout n=%zu stride=%zu step=%d buffer=%zu\n",
+                                n, stride, step, j);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 int main(void) {
     test_stdout_by_line();
     f16_init();
@@ -3162,6 +3193,7 @@ int main(void) {
     if (b_scope_checks()) return 1;   // no device needed
     if (b_resident_scope_checks()) return 1;
     if (r4_bias_corr_checks()) return 1;   // no device needed
+    if (adam_layout_check()) return 1;
     if (r830_rope_checks()) return 1;      // no device needed
     if (r829_lr_schedule_checks()) return 1;   // no device needed
     if (!gpu_train_init(&m)) {

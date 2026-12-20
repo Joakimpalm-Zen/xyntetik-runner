@@ -19847,8 +19847,11 @@ bool model_lora_train_init(model_t *m, int rank, float alpha, uint64_t seed) {
 }
 
 // One AdamW step over every adapter parameter from the accumulated
-// gradients. Plain elementwise loops in fixed order: byte-deterministic.
-static void adam_buf(float *th, const float *g, float *mo, float *vo,
+// gradients. The parameters, gradients and two moments are disjoint.
+// Without restrict, a runtime alias check can choose scalar or vector
+// arithmetic based on buffer spacing, which can change after a resume.
+static void adam_buf(float *restrict th, const float *restrict g,
+                     float *restrict mo, float *restrict vo,
                      size_t n, float lr, float b1, float b2, float eps,
                      float wd, float bc1, float bc2) {
     for (size_t i = 0; i < n; i++) {
