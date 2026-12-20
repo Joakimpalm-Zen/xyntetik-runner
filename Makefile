@@ -6052,6 +6052,7 @@ ROOT_PYTEST_TESTS = \
     tests/test_qwen4_autograd.py \
     tests/test_qwen4_control_tags.py \
     tests/test_qwen4_lora_metal.py \
+    tests/test_qwen4_metal_check.py \
     tests/test_qwen4_qsa.py \
     tests/test_qwen4_reference.py \
     tests/test_qwen4_reference_compare.py \

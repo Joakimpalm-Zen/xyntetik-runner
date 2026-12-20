@@ -9787,6 +9787,11 @@ static _Thread_local model_t *t_mv_metal;
 // device's: model_mtp_route_report says where the head ran from these, not from the route.
 static _Thread_local bool t_mtp_scope;
 static _Atomic unsigned long mtp_metal_proj, mtp_host_proj, mtp_metal_attn, mtp_host_attn;
+#ifdef RUNNER_GPU_METAL
+// Count host work for the whole Qwen4 route, including the draft head.
+// backend_detail is fixed at startup and cannot report a later fallback.
+static _Atomic unsigned long q4_host_proj, q4_host_attn;
+#endif
 static _Atomic unsigned long mtp_host_runs, mtp_host_failed;   // the host head's runs (mtp_run), and failed ones
 static model_t *mv_metal_scope(model_t *m) {
     model_t *previous = t_mv_metal;
@@ -9816,6 +9821,7 @@ static void matvec_b(tpool *tp, float *y, int y_stride, const gguf_tensor *w,
             if (result > 0) mtp_metal_proj++;
             else mtp_host_proj++;   // declined: the host computes it below
         }
+        if (result == 0) q4_host_proj++;
         if (result > 0) return;
         if (result < 0) {
             if (!t_mv_failed) fprintf(stderr, "error: Qwen4 Metal projection of %s failed\n", w->name);
@@ -10854,6 +10860,10 @@ static int route_kernels(char *out, int cap) {
     unsigned long qwen_dn = gpu_metal_qwen4_dn_dispatches();
     if (qwen_dn && n < cap)
         n += snprintf(out + n, (size_t)(cap - n), ",\"metal_qwen4_deltanet\":%lu", qwen_dn);
+    // the products route's host share, zero included wherever the route ran
+    unsigned long q4_hp = q4_host_proj, q4_ha = q4_host_attn;
+    if ((projections || qwen_attn || q4_hp || q4_ha) && n < cap)
+        n += snprintf(out + n, (size_t)(cap - n), ",\"host_projections\":%lu,\"host_qwen4_attention\":%lu", q4_hp, q4_ha);
     unsigned long mtp_mp = mtp_metal_proj, mtp_hp = mtp_host_proj, mtp_ma = mtp_metal_attn, mtp_ha = mtp_host_attn;
     if ((mtp_mp || mtp_hp || mtp_ma || mtp_ha) && n < cap)
         n += snprintf(out + n, (size_t)(cap - n), ",\"metal_mtp_projections\":%lu,\"host_mtp_projections\":%lu,"
@@ -21545,14 +21555,16 @@ NUM_STAGE void attn_rows(model_t *m, const fwd_layer *c) {
     // the host's passes below run whole
     bool dev = false;
 #ifdef RUNNER_GPU_METAL
-    if (m->metal_products && !dbg) {
+    if (m->metal_products) {
         if (t_mv_failed) return;
-        int result = gpu_qwen4_metal_attn(m, l, c->pos, n, xdim, c->scale);
+        // Activation tracing forces the host attention path on the selected pass.
+        int result = dbg ? 0 : gpu_qwen4_metal_attn(m, l, c->pos, n, xdim, c->scale);
         if (result < 0) {
             t_mv_failed = true;
             return;
         }
         dev = result > 0;
+        if (!dev) q4_host_attn++;
         if (t_mtp_scope) {
             if (dev) mtp_metal_attn++;
             else mtp_host_attn++;

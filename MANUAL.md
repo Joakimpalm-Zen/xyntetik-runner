@@ -1608,7 +1608,13 @@ merely dense matvec/matmul support.
   and MTP verification through shared memory. The CPU route's context and
   geometry gates also apply. The fit report charges Metal's private
   workspace for each slot in the unified-memory host estimate. `--cpu-moe`
-  keeps routed expert products on the host. A device startup failure uses
+  keeps routed expert products on the host. The score's route record counts Metal's products,
+  attention and recurrence (`metal_projections`, `metal_qwen4_attention`,
+  `metal_qwen4_deltanet`) and the host's share of the route's work
+  (`host_projections` and `host_qwen4_attention`). Host work includes products
+  without a device kernel, routed experts kept on the CPU by `--cpu-moe` and
+  attention evaluated on the CPU for a `RUNNER_DEBUG_ACT` trace.
+  A device startup failure uses
   the CPU route. A Metal attention execution failure stops the request.
   For LoRA, Metal applies the adapter updates alongside the base
   projections. Each serving slot owns its device copies. If a pair
@@ -1620,7 +1626,16 @@ merely dense matvec/matmul support.
   in that report passed the Metal chat smoke at context 512. The recovered
   [v7U](docs/model-support.md#qwen4-35b-a3b-iq2_s-iq3-mix-recovered) and
   [v9A](docs/model-support.md#qwen4-35b-a3b-iq3-640k-recovered) files have
-  no Metal result yet.
+  no Metal result yet. `scripts/qwen4-metal-check.py --model FILE --out RECORD`
+  selects this route explicitly with `RUNNER_QWEN4_METAL=1`. Flash Next
+  requires this setting. The script records the digest of each part and
+  checks the build, CPU and Metal scores in both scoring modes, device
+  placement, forced expert offload and the memory estimate against actual
+  allocations. Use `--row ID` to verify each part against the roster.
+  Optional checks cover a publisher reference (`--score-ref`), MTP drafting,
+  LoRA serving and training. The training check requires every weight on the
+  device, identical CPU and Metal losses and byte-identical adapters.
+  Run `--self-test` to verify how the script interprets the results.
 - **Device PLE.** Portable `T3=1` CUDA builds on x86 with the supported BF16
   projection kernels can run Layer 1 PLE on the device during single-token
   decode. Runner stages the token and host Engram rows together. Prefill and

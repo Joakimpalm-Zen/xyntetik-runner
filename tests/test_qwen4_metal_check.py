@@ -1,0 +1,217 @@
+"""scripts/qwen4-metal-check.py, the per-file gate for the Qwen4 products route, on independent generated fixtures.
+
+The gate a campaign runs on a published Qwen4 or Flash Next file, run here on make-test-qwen4exp.py's toys: the
+text-export layout (QWEN4EXP_TEST_FUSED=1, Qwen4's) with its own head, a trained adapter, a reference and the training
+arm; the plain layout (no text-export marker, as Flash Next's files carry none) with a companion head; and a split set.
+Every Metal arm asks for the route explicitly (RUNNER_QWEN4_METAL=1), so the plain layout runs there as Flash Next does.
+
+Checked: every arm passes on both layouts and on the split set (every part hashed); the gate's provenance follows the
+build's own clean flag; each rule fails where it is broken (a solo arm run chunked, offload that left the device, an
+adapter's deltas on the host, a draft head's products on the host, training weights on the CPU, the top-1 bound, a
+row's digests); and the record carries no path, including those given by --env, --prompt-file and --mtp-file, and no
+device name. The gate's own reading of records (coverage, paths, comparison, scrubbing) is its --self-test, which needs
+no runner. The gate measures agreement with the CPU and, given one, with a reference: the reference here is made from
+the toy's own CPU rows, so the arm's plumbing is what this test anchors, not a model's fidelity.
+"""
+import json
+import os
+import platform
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+GATE = ROOT / "scripts/qwen4-metal-check.py"
+metal = pytest.mark.skipif(
+    sys.platform != "darwin" or int(platform.mac_ver()[0].split(".")[0] or 0) < 15,
+    reason="the Qwen4 Metal library requires macOS 15 or later",
+)
+PROMPT = "hello world one two three four five six seven eight nine ten hello world"
+ALLOW = "RUNNER_ALLOW_UNVERIFIED_QWEN4=1"   # the text-export toy's geometry is not a checked one
+STRICT = ("--max-delta", "1e-3", "--mean-delta", "1e-4", "--min-argmax-agreement", "1", "--allow-dirty-build")
+ALWAYS = {"binding", "provenance", "route", "score", "fit"}
+
+
+def _make(path, **env):
+    subprocess.run([sys.executable, ROOT / "scripts/make-test-qwen4exp.py", str(path)], check=True, cwd=ROOT,
+                   stdout=subprocess.DEVNULL, env=dict(os.environ, **env))
+    return path
+
+
+@pytest.fixture(scope="module")
+def fx(tmp_path_factory, runner_bin):
+    # a folder whose name a scrubbed record must never carry
+    d = tmp_path_factory.mktemp("gate-private-folder")
+    fused = {"QWEN4EXP_TEST_FUSED": "1", "QWEN4EXP_TEST_TOPK": "8"}
+    f = {"dir": d,
+         "fused": _make(d / "fused.gguf", **fused),
+         "fused-mtp": _make(d / "fused-mtp.gguf", QWEN4EXP_TEST_MTP="1", **fused),
+         "plain": _make(d / "plain.gguf"),
+         "plain-mtp": _make(d / "plain-mtp.gguf", QWEN4EXP_TEST_MTP="1"),
+         # BF16 hyper-connection mixers (the head's too) beside F32 weights: hiding BF16's kernel sends only those
+         # products to the host
+         "bf16": _make(d / "bf16.gguf", QWEN4EXP_TEST_HC_BF16="1", **fused),
+         "bf16-mtp": _make(d / "bf16-mtp.gguf", QWEN4EXP_TEST_HC_BF16="1", QWEN4EXP_TEST_MTP="1", **fused)}
+    _make(d / "split", QWEN4EXP_TEST_METADATA_SPLIT="1", **fused)
+    f["split"] = d / "split-00001-of-00003.gguf"
+    (d / "prompt.txt").write_text(PROMPT)
+    env = dict(os.environ, RUNNER_ALLOW_UNVERIFIED_QWEN4="1")
+    rows = d / "rows.jsonl"
+    rows.write_text('{"prompt": "the run", "completion": "ner trains"}\n')
+    f["lora"] = d / "lora.gguf"
+    subprocess.run([str(runner_bin), "-m", str(f["fused"]), "--train", str(rows), "--train-steps", "3",
+                    "--lora-rank", "4", "--lr", "3e-2", "-t", "2", "--gpu", "off", "--train-out", str(f["lora"])],
+                   check=True, cwd=ROOT, capture_output=True, env=env, timeout=600)
+    # a reference whose rows favour the CPU's own argmax: both backends are measured against the same rows
+    p = subprocess.run([str(runner_bin), "-m", str(f["fused"]), "--score", "-p", PROMPT, "-c", "256", "-t", "2",
+                        "--gpu", "off"], check=True, cwd=ROOT, capture_output=True, env=env, timeout=600)
+    doc = json.loads(p.stdout)
+    vocab, rowsf = doc["n_vocab"], d / "ref.logits.f32"
+    with rowsf.open("wb") as out:
+        for i in range(len(doc["tokens"])):
+            row = [0.0] * vocab
+            if i < len(doc["argmax"]):
+                row[doc["argmax"][i]] = 4.0
+            out.write(struct.pack(f"<{vocab}f", *row))
+    (d / "ref-tokens.json").write_text(json.dumps({"tokens": doc["tokens"], "n_special": doc["n_special"],
+                                                   "n_vocab": vocab}))
+    f["ref"] = d / "ref.ref.json"
+    subprocess.run([sys.executable, ROOT / "scripts/make-ref-logits.py", "wrap", "--logits", str(rowsf),
+                    "--tokens-json", str(d / "ref-tokens.json"), "--out", str(f["ref"])], check=True, cwd=ROOT,
+                   capture_output=True)
+    return f
+
+
+def _gate(runner_bin, fx, name, model, *args, prompt=True):
+    out = fx["dir"] / f"{name}.json"
+    out.unlink(missing_ok=True)
+    text = ("--prompt", PROMPT) if prompt else ()
+    p = subprocess.run([sys.executable, GATE, "--runner", str(runner_bin), "--model", str(model), "--out", str(out),
+                        "--context", "256", "--batch", "8", "--threads", "2", *text, *map(str, args)],
+                       cwd=ROOT, capture_output=True, timeout=1800)
+    assert out.exists(), p.stderr.decode(errors="replace")[-800:]
+    return p.returncode, json.loads(out.read_text()), out.read_text()
+
+
+def _private(runner_bin, text, fx):
+    caps = json.loads(subprocess.run([str(runner_bin), "--caps"], capture_output=True, check=True).stdout)
+    name = ((caps.get("gpu") or {}).get("name")) or ""
+    return [s for s in (name, str(fx["dir"]), fx["dir"].name, str(Path.home())) if s and s in text]
+
+
+def _failed(record):
+    return {k for k, v in record["checks"].items() if not v["pass"]}
+
+
+def test_the_gate_reads_records_as_it_says():
+    p = subprocess.run([sys.executable, GATE, "--self-test"], capture_output=True, text=True, timeout=120)
+    assert p.returncode == 0 and "self-test: passed" in p.stdout, p.stderr[-800:]
+
+
+@metal
+def test_every_arm_passes_on_the_text_export_layout(runner_bin, fx):
+    rc, record, text = _gate(runner_bin, fx, "fused-all", fx["fused-mtp"], "--env", ALLOW, *STRICT, "--mtp",
+                             "--lora", fx["lora"], "--score-ref", fx["ref"], "--train", "--train-corpus-tokens")
+    checks = record["checks"]
+    assert rc == 0 and record["status"] == "pass", json.dumps(checks)[:2000]
+    assert set(checks) == ALWAYS | {"reference", "offload", "draft", "adapter", "training"}
+    for a in checks["route"]["arms"]:
+        k = a["kernels"]
+        assert k["host_projections"] == 0 and k["host_qwen4_attention"] == 0 and k["metal_projections"] > 0, a
+    paths = {a["label"]: a["paths"] for a in checks["score"]["arms"]}
+    assert set(paths["metal-solo"]) == set(paths["cpu-solo"]) == {"solo"}
+    assert "solo" not in paths["metal-chunked"] and max(p["rows_max"] for p in paths["cpu-chunked"].values()) > 1
+    assert all(m["argmax_agreement"] == 1.0 for m in checks["score"]["modes"].values())
+    assert checks["offload"]["kernels"]["metal_projections"] > 0 and checks["offload"]["kernels"]["host_projections"] > 0
+    assert checks["reference"]["kernels"]["host_projections"] == 0
+    assert checks["draft"]["head"]["metal_projections"] > 0 and checks["draft"]["head"]["metal_attention"] > 0
+    assert checks["adapter"]["deltas"]["dev"] > 0 and checks["adapter"]["deltas"]["host"] == 0
+    training = checks["training"]["report"]
+    assert training["tensors_on_cpu"] == 0 and training["loss_cpu"] == training["loss_metal"]
+    assert checks["binding"]["files"] == [{"name": "fused-mtp.gguf", "bytes": fx["fused-mtp"].stat().st_size,
+                                           "sha256": checks["binding"]["files"][0]["sha256"]}]
+    build = checks["provenance"]["build"]
+    assert build["commit"] and checks["provenance"]["binary_sha256"] == build["binary_sha256"]
+    assert not _private(runner_bin, text, fx)
+
+
+@metal
+def test_the_flash_layout_passes_with_its_companion_and_paths_are_scrubbed(runner_bin, fx):
+    """Every path the gate is given (--prompt-file, --mtp-file, an --env value, the model, the runner) reaches the
+    record as a file name."""
+    rc, record, text = _gate(runner_bin, fx, "plain", fx["plain"], *STRICT, "--mtp-file", fx["plain-mtp"],
+                             "--prompt-file", fx["dir"] / "prompt.txt", "--env", f"GATE_PROBE={fx['dir'] / 'probe.bin'}",
+                             prompt=False)
+    assert rc == 0 and record["status"] == "pass", json.dumps(record["checks"])[:2000]
+    assert set(record["checks"]) == ALWAYS | {"offload", "draft"}
+    assert not _private(runner_bin, text, fx), _private(runner_bin, text, fx)
+    for name in ("prompt.txt", "plain-mtp.gguf", "GATE_PROBE=probe.bin", "plain.gguf"):
+        assert name in record["invocation"] or any(name in a for a in record["invocation"]), name
+    assert "mtp:plain-mtp.gguf" in record["checks"]["draft"]["command"]
+
+
+@metal
+def test_a_split_set_binds_every_part(runner_bin, fx):
+    rc, record, _ = _gate(runner_bin, fx, "split", fx["split"], "--env", ALLOW, *STRICT, "--no-offload")
+    assert rc == 0 and record["status"] == "pass", json.dumps(record["checks"])[:2000]
+    files = record["checks"]["binding"]["files"]
+    assert [f["name"] for f in files] == [f"split-0000{i}-of-00003.gguf" for i in (1, 2, 3)]
+    assert len({f["sha256"] for f in files}) == 3
+
+
+@metal
+def test_provenance_follows_the_builds_own_clean_flag(runner_bin, fx):
+    rc, record, _ = _gate(runner_bin, fx, "prov", fx["fused"], "--env", ALLOW, "--no-offload",
+                          "--max-delta", "1e-3", "--mean-delta", "1e-4")
+    prov = record["checks"]["provenance"]
+    clean = prov["build"]["dirty"] is False
+    assert prov["pass"] == clean and (rc == 0) == clean, prov
+    assert clean or prov["problems"] == ["the build's tree was not clean"]
+
+
+@metal
+@pytest.mark.parametrize("case,model,args,failing,problem", [
+    ("a solo arm run chunked", "fused", ("--no-offload", "--env", "RUNNER_SCORE_CHUNKED=1"), {"score"},
+     "the solo run took the paths"),
+    ("offload that left the device", "fused", ("--env", "RUNNER_METAL_INIT_INJECT_FAILURE=no-kernel:F32"),
+     {"route", "offload"}, "no metal_projections"),
+    ("some products on the host", "bf16", ("--no-offload", "--env", "RUNNER_METAL_INIT_INJECT_FAILURE=no-kernel:BF16"),
+     {"route"}, "host_projections"),
+    ("adapter deltas on the host", "fused", ("--no-offload", "--lora", "LORA", "--env", "RUNNER_TEST_QWEN4_HOST_DELTA=1"),
+     {"adapter"}, "adapter host"),
+    ("a draft head's products on the host", "bf16-mtp",
+     ("--no-offload", "--mtp", "--env", "RUNNER_METAL_INIT_INJECT_FAILURE=no-kernel:BF16"), {"route", "draft"},
+     "head host_projections"),
+    ("training weights on the CPU", "fused",
+     ("--no-offload", "--train", "--train-corpus-tokens", "--env", "RUNNER_METAL_INIT_INJECT_FAILURE=no-kernel:F32"),
+     {"route", "training"}, "weights on the CPU"),
+    ("the top-1 bound", "fused", ("--no-offload", "--min-argmax-agreement", "1.5"), {"score"}, "outside its bounds"),
+    ("a row's digests", "fused", ("--no-offload", "--row", "qwen4-35b-a3b-ud-q8_k_xl"), {"binding"},
+     "names or digests"),
+])
+def test_each_rule_fails_where_it_is_broken(runner_bin, fx, case, model, args, failing, problem):
+    args = [fx["lora"] if a == "LORA" else a for a in args]
+    rc, record, _ = _gate(runner_bin, fx, "neg", fx[model], "--env", ALLOW, "--max-delta", "1e-3", "--mean-delta",
+                          "1e-4", "--allow-dirty-build", *args)
+    assert rc == 1 and record["status"] == "fail"
+    assert _failed(record) == failing, (case, {k: v["problems"] for k, v in record["checks"].items() if v["problems"]})
+    assert any(problem in p for k in failing for p in record["checks"][k]["problems"]), (case, record["checks"])
+
+
+@metal
+def test_the_gate_holds_the_reference_bars(runner_bin, fx):
+    rc, record, _ = _gate(runner_bin, fx, "bars", fx["fused"], "--env", ALLOW, *STRICT, "--no-offload",
+                          "--score-ref", fx["ref"], "--ref-mean-kld", "0.01")
+    assert rc == 1 and _failed(record) == {"reference"}, record["checks"]
+    assert record["checks"]["reference"]["metal"]["rows"] == record["checks"]["reference"]["cpu"]["rows"] > 0
+
+
+def test_the_record_is_a_new_file(tmp_path):
+    out = tmp_path / "kept.json"
+    out.write_text("{}")
+    p = subprocess.run([sys.executable, GATE, "--model", str(tmp_path / "m.gguf"), "--out", str(out)],
+                       cwd=ROOT, capture_output=True)
+    assert p.returncode == 2 and b"exists" in p.stderr and out.read_text() == "{}"
