@@ -13982,6 +13982,7 @@ bool model_recurrent_blob_load(model_t *m, const uint8_t *src,
 // buffers on both edges. Layers past gpu_layers already fold on the host and
 // their buffer rows are live; the backend copies only its own layers.
 bool model_recurrent_mark(model_t *m, int pos) {
+    if (m && m->nemochonk) return model_nemochonk_recurrent_mark(m, pos, false);
     if (!rec_fold(m) || pos < 0) return false;
     if (!m->ssm_conv_mark || !m->ssm_state_mark) {
         free(m->ssm_conv_mark); free(m->ssm_state_mark);
@@ -14006,6 +14007,7 @@ bool model_recurrent_mark(model_t *m, int pos) {
 }
 
 int model_recurrent_mark_pos(const model_t *m) {
+    if (m && m->nemochonk) return m->ssm_mark_pos;
     if (!rec_fold(m) || !m->ssm_conv_mark || !m->ssm_state_mark)
         return -1;
     return m->ssm_mark_pos;
@@ -14013,6 +14015,7 @@ int model_recurrent_mark_pos(const model_t *m) {
 
 bool model_recurrent_restore_mark(model_t *m) {
     if (model_recurrent_mark_pos(m) < 0) return false;
+    if (m->nemochonk) return model_nemochonk_recurrent_mark(m, m->ssm_mark_pos, true);
     memcpy(m->ssm_conv_state, m->ssm_conv_mark, recurrent_conv_bytes(m));
     memcpy(m->ssm_state_mem, m->ssm_state_mark, recurrent_state_bytes(m));
     if (recurrent_ple_bytes(m) && m->ple4_hist_mark)

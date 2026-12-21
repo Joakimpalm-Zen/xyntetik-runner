@@ -2107,6 +2107,7 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
     rt->max_chunk = nb < 512 ? nb : 512;
     if (rt->max_chunk < 1) rt->max_chunk = 1;
     m->spec_batch = rt->max_chunk;
+    m->ssm_mark_pos = -1;
     rt->gdp_snap_pos = -1;
     rt->mtp_logits_target_pos = -1;
     rt->pcie_frac = (p && p->pcie_frac > 0.0f) ? (p->pcie_frac < 1.0f ? p->pcie_frac : 1.0f) : 0.0f;
@@ -3976,6 +3977,7 @@ float *model_nemochonk_forward(model_t *m, const int32_t *tokens, int n,
 
     if (pos == 0) {
         rt->gdp_live_slot = 0;
+        m->ssm_mark_pos = -1;
         rt->gdp_snap_pos  = -1;
         if (!rt->in_verify) rt->gdp_verify_n = 0;
     } else if (!rt->in_verify && rt->gdp_snap_pos >= 0 &&
@@ -5504,6 +5506,7 @@ bool model_nemochonk_verify(model_t *m, const int32_t *tokens, int n, int pos) {
     if (!rt || n <= 0 || n > rt->n_batch) return false;
     int s0 = (pos == 0) ? 0 : rt->gdp_live_slot;
     bool use_ring = (n <= 4);
+    m->ssm_mark_pos = -1;   // verification can write every spare slot
     rt->in_verify = use_ring;
     float *res = model_nemochonk_forward(m, tokens, n, pos, true, true);
     rt->in_verify = false;
@@ -5528,15 +5531,49 @@ bool model_nemochonk_verify(model_t *m, const int32_t *tokens, int n, int pos) {
 void model_nemochonk_recurrent_reset(model_t *m) {
     nc_rt *rt = nc_of(m);
     if (!rt) return;
+    m->ssm_mark_pos = -1;
     rt->gdp_live_slot = 0;
     rt->gdp_snap_pos  = -1;
     rt->gdp_verify_n  = 0;
     rt->cur_pos       = 0;
 }
 
+// Ordinary decode updates the live GDP slot in place. The next slot in
+// the five-slot verification ring can hold a prompt boundary until the
+// next verify. MQA rows are position indexed and survive a rewind. An MTP
+// predictor would also need its pending hidden row, so keep its cold path.
+bool model_nemochonk_recurrent_mark(model_t *m, int pos, bool restore) {
+    nc_rt *rt = nc_of(m);
+    if (!rt || rt->dev_err || rt->mtp_bound || rt->in_verify || pos <= 0 ||
+        rt->gdp_verify_n || rt->gdp_snap_pos >= 0 ||
+        (restore ? pos != m->ssm_mark_pos || pos > rt->cur_pos : pos != rt->cur_pos))
+        return false;
+    int live = rt->gdp_live_slot, spare = (live + 1) % 5;
+    int src = restore ? spare : live, dst = restore ? live : spare;
+    m->ssm_mark_pos = -1;
+    if (rt->on_cuda) {
+        size_t bytes = rt->gdp_slot_bytes;
+        uint64_t base = rt->d_gdp_arena;
+        if (bytes && !gpu_nc_dtod_async(rt->gpu, base + (size_t)dst * bytes,
+                                        base + (size_t)src * bytes, bytes, 0))
+            return false;
+    } else {
+        size_t ns = rt->cpu_gdp_s_slot_elems, nc = rt->cpu_gdp_conv_slot_elems;
+        if (ns) memcpy(rt->cpu_gdp_s + dst * ns, rt->cpu_gdp_s + src * ns, ns * sizeof(float));
+        if (nc) memcpy(rt->cpu_gdp_conv + dst * nc, rt->cpu_gdp_conv + src * nc, nc * sizeof(float));
+    }
+    m->ssm_mark_pos = pos;
+    if (restore) {
+        rt->cur_pos = pos;
+        rt->kept_n = 0;
+    }
+    return true;
+}
+
 bool model_nemochonk_recurrent_snapshot(model_t *m, int pos) {
     nc_rt *rt = nc_of(m);
     if (!rt || pos < 0) return false;
+    m->ssm_mark_pos = -1;
     rt->gdp_snap_slot = (pos == 0) ? 0 : rt->gdp_live_slot;
     rt->gdp_snap_pos  = pos;
     return true;

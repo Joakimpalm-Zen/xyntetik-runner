@@ -4492,6 +4492,15 @@ changes, and the resumed decode is gated bit-identical to a cold one
 `scripts/turn-mark-check.py` runs the agent-turn shape against a live server
 and records what the second turn kept.
 
+NemoChonk Nano keeps its prompt boundary in a spare slot of the existing
+five-slot GDP ring. The attention rows stay in place. A matching request
+on the same server slot can resume at that boundary, even if a chat
+client omits the previous reasoning. The mark stays on the device when
+the trunk runs there. Speculative verification needs the ring and drops
+the mark. With the MTP predictor loaded the slot still recomputes on
+rewind. This optimization does not enable named contexts or snapshots
+on disk.
+
 Prefix reuse lives in this process only. The cache is host RAM bounded by
 `RUNNER_PREFIX_CACHE_MB`. Unset, that is 512 MB raised to what one
 full-context entry of the served model needs (an entry over half the budget is

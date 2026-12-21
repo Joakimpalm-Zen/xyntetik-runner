@@ -404,7 +404,24 @@ static void run_gdp_5slot_ring_check_hot(const char *gguf_path, bool gpu_off, in
     assert(model_forward_batch(&mv, seq, 4, 0, true) != NULL);
     int sl_pre = model_nemochonk_gdp_live_slot(&mv);
     assert(sl_pre == 0);
+
+    // A second chat turn can branch before the previous reply. Restore
+    // both the GDP state and its convolution history at the prompt boundary.
+    assert(model_recurrent_mark_pos(&mv) < 0);
+    assert(!model_recurrent_mark(&mv, 3));
+    assert(model_recurrent_mark(&mv, 4));
+    const int32_t reply[6] = { 119, 51, 120, 55, 121, 57 };
+    assert(model_forward_batch(&mv, reply, 6, 4, true));
+    assert(model_recurrent_mark_pos(&mv) == 4);
+    assert(model_recurrent_restore_mark(&mv));
+    for (int t = 4; t < N_SEQ; ++t) {
+        float *lg = model_forward(&mv, seq[t], t);
+        assert(lg && !memcmp(lg, ref_all + (size_t)t * (size_t)V, sizeof(float) * (size_t)V));
+    }
+    assert(model_recurrent_restore_mark(&mv));
     assert(model_recurrent_snapshot(&mv, 4));
+    assert(model_recurrent_mark_pos(&mv) < 0);
+    assert(!model_recurrent_restore_mark(&mv));
 
     // Round 0 (pos = 4, W = 4): 0-token accept (all 4 candidates rejected) ->
     // O(1) zero-copy snapshot restore back to sl_pre!
@@ -461,6 +478,10 @@ static void run_gdp_5slot_ring_check_hot(const char *gguf_path, bool gpu_off, in
     }
     // Earlier snapshot at pos = 4 was superseded once subsequent ring rotations reused slot 0
     assert(!model_recurrent_restore(&mv, 4));
+    assert(model_forward_batch(&mv, seq, 4, 0, true));
+    assert(model_recurrent_mark(&mv, 4));
+    model_recurrent_reset(&mv);
+    assert(!model_recurrent_restore_mark(&mv));
     assert(gpu_live_buffers() == live0);
 
     nc_free_checked(&mv);

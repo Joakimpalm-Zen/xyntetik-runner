@@ -2,3 +2,4 @@
   - NemoChonk uses AVX-512 VNNI for host experts on capable x86-64 CPUs, including during mixed CUDA execution. AArch64 builds use NEON with dot products where enabled. The release binary keeps its existing CPU requirements.
   - Qwen4 Q2_K on CUDA groups the selected experts in each product while keeping host routing and the original sum order. The route reports `moe=eager+slots`.
   - The type plan size predictor now handles exact tensor names, Q5_K and the other writer targets, including NVFP4 scale tensors. It also accounts for NemoChonk indexer precision.
+  - NemoChonk Nano can reuse the previous prompt boundary on the same server slot without extra cache allocation. Speculative verification drops the boundary and MTP keeps the existing behavior.

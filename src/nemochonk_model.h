@@ -115,6 +115,7 @@ void model_nemochonk_mqa_tap(model_t *m, bool enable, int mqa_idx, int target_po
 // Milestone 5: 5-slot O(1) GDP recurrent rollback ring & Depth-3 MTP (W = 4 verify).
 bool         model_nemochonk_verify(model_t *m, const int32_t *tokens, int n, int pos);
 void         model_nemochonk_recurrent_reset(model_t *m);
+bool         model_nemochonk_recurrent_mark(model_t *m, int pos, bool restore);
 bool         model_nemochonk_recurrent_snapshot(model_t *m, int pos);
 bool         model_nemochonk_recurrent_restore(model_t *m, int pos);
 bool         model_nemochonk_recurrent_restore_row(model_t *m, int r);
