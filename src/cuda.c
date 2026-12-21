@@ -16482,11 +16482,16 @@ static size_t ink2_ring_rb(int C, int kind) { return kind == 1 ? (size_t)(C / 32
 // Capture only distinct physical rows the round can overwrite. The history
 // rings are small and copied whole, including the post-convolution device
 // copy. A full-state gate uses n == 0, in physical rather than logical order.
+static int ink2_journal_count(int rows, int n) {
+    if (n == GPU_INK2_HISTORY_ONLY) return 0;
+    return n == 0 || n > rows ? rows : n;
+}
+
 size_t gpu_ink2_kv_journal_bytes(const gpu_ink2_kv *kv, int n) {
-    if (!kv || n < 0) return 0;
+    if (!kv || n < GPU_INK2_HISTORY_ONLY) return 0;
     size_t bytes = kv->post_bytes;
     for (int a = 0; a < kv->n_app; a++) {
-        int count = n == 0 || n > kv->rows[a] ? kv->rows[a] : n;
+        int count = ink2_journal_count(kv->rows[a], n);
         bytes += 2 * ((size_t)count * ink2_ring_rb(kv->C[a], kv->kind) +
                      sizeof(float) * (size_t)kv->hist_rows * (size_t)kv->C[a]);
     }
@@ -16501,13 +16506,13 @@ static bool ink2_journal_copy(CUdeviceptr d, unsigned char **host, size_t bytes,
 }
 
 bool gpu_ink2_kv_journal(gpu_ink2_kv *kv, int pos, int n, void *buf, bool restore) {
-    if (!kv || !buf || pos < 0 || n < 0) return false;
+    if (!kv || !buf || pos < 0 || n < GPU_INK2_HISTORY_ONLY) return false;
     gpu_ink2 *h = kv->h;
     unsigned char *host = buf;
     pthread_mutex_lock(&h->mu);
     bool ok = cu.CtxSetCurrent(h->ctx) == 0;
     for (int a = 0; ok && a < kv->n_app; a++) {
-        const int R = kv->rows[a], count = n == 0 || n > R ? R : n;
+        const int R = kv->rows[a], count = ink2_journal_count(R, n);
         const int first = n == 0 ? 0 : pos % R, lead = count < R - first ? count : R - first;
         const size_t rb = ink2_ring_rb(kv->C[a], kv->kind);
         for (int side = 0; ok && side < 2; side++) {

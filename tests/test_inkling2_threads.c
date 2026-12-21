@@ -205,8 +205,8 @@ int main(int argc, char **argv) {
     CHECK(other && memcmp(one, other, sizeof(float) * (size_t)a->n_vocab),
           "case 5 (control): a different prompt's rows differ from case 1's");
 
-    // 6. R4.48.21: inkling2_loop counts as recurrent (model_has_recurrent: the engine re-prefills rather than rewind
-    //    part of the way) but holds no SSM fold, so every fold function declines it. blob_save and blob_load did not:
+    // 6. Inkling has its own slot-local turn mark but no serializable SSM fold.
+    //    blob_save and blob_load once accepted it:
     //    they divided by the model's zero SSM heads (a context pin on a served inkling2_loop file died of SIGFPE).
     unsigned char blob[64];
     CHECK(model_has_recurrent(a) && model_recurrent_blob_bytes(a) == 0 && !model_recurrent_blob_save(a, blob) &&

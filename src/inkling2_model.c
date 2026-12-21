@@ -77,6 +77,7 @@ typedef struct {
     int verify_pos, verify_n;
     int32_t verify_ids[8];
     unsigned char *verify_save;
+    unsigned char *mark_save;   // convolution histories at the last prompt boundary
     size_t verify_bytes, verify_used;
     int *last_sel;      // [n_app][T][n_used] expert selections from last backward
     int last_sel_n;     // element count of last_sel
@@ -1811,6 +1812,7 @@ bool model_inkling2_runtime(model_t *m, const model_params *p) {
         return false;
     }
     r->cache_ok = true;
+    m->ssm_mark_pos = -1;
     // R4.48.32: reflect the cache format this runtime actually initialized onto
     // model_t so route_collect, model_kv_name, receipts, --verify, --doctor,
     // /v1/runner/provenance, and engine model keys all read the real K/V type
@@ -1944,6 +1946,7 @@ static void alloc_fail_arm(void) {
 float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos, bool want_logits, bool keep_all) {
     ink2_rt *r = rt_of(m);
     if (r && (r->verify_n || r->verify_broken)) return NULL;
+    if (pos == 0) m->ssm_mark_pos = -1;   // fresh sequence
     if (r) r->last_ok = false;
     pthread_once(&alloc_fail_once, alloc_fail_arm);
     // TEST-ONLY: RUNNER_INKLING2_TEST_FWD_FAIL=k refuses this instance's k-th forward (from 0) on ANY route, as an
@@ -2090,16 +2093,17 @@ static size_t ink2_state(model_t *m, int pos, int n, void *buf, bool restore) {
     ink2_rt *r = rt_of(m);
     ink2_cache *c = &r->c;
     ink2_journal j = {buf, 0, restore};
+    const bool mark = n == GPU_INK2_HISTORY_ONLY;
     journal_span(&j, c->n_past, sizeof(int) * (size_t)c->n_app);
-    journal_span(&j, c->k0, sizeof(int) * (size_t)c->n_app);
+    if (!mark) journal_span(&j, c->k0, sizeof(int) * (size_t)c->n_app);
     journal_span(&j, &r->seq_block, sizeof r->seq_block);
     journal_span(&j, &r->post_host_newer, sizeof r->post_host_newer);
     journal_span(&j, &r->post_dev_newer, sizeof r->post_dev_newer);
     journal_span(&j, &r->last_was_step, sizeof r->last_was_step);
-    journal_span(&j, m->logits, sizeof(float) * (size_t)m->n_vocab);
+    if (!mark) journal_span(&j, m->logits, sizeof(float) * (size_t)m->n_vocab);
     for (int a = 0; a < c->n_app; a++) {
         journal_span(&j, c->conv[a], sizeof(float) * c->conv_floats[a]);
-        if (c->k[a]) {
+        if (!mark && c->k[a]) {
             const int first = pos - c->k0[a];
             const bool whole = !n || first + n > c->rows[a];
             const size_t off = whole ? 0 : (size_t)first * c->rb[a];
@@ -2108,12 +2112,39 @@ static size_t ink2_state(model_t *m, int pos, int n, void *buf, bool restore) {
             journal_span(&j, c->v[a] + off, bytes);
         }
     }
-    if (r->kv) {
+    if (r->kv && (!mark || r->block_on)) {
         const size_t bytes = gpu_ink2_kv_journal_bytes(r->kv, n);
         if (!bytes || (buf && !gpu_ink2_kv_journal(r->kv, pos, n, j.buf + j.bytes, restore))) return 0;
         j.bytes += bytes;
     }
     return j.bytes;
+}
+
+// Save only the fold. A device ring wraps one row at a time, while a
+// host window compacts in chunks. Its current base must stay with its
+// physical rows, even when the convolution cursors go back to the mark.
+bool model_inkling2_recurrent_mark(model_t *m, int pos, bool restore) {
+    ink2_rt *r = rt_of(m);
+    if (!r || !r->cache_ok || !r->last_ok || r->gpu_err || r->verify_broken ||
+        r->verify_n || m->lora || pos <= 0 ||
+        (restore && (pos != m->ssm_mark_pos || !r->mark_save))) return false;
+    m->ssm_mark_pos = -1;
+    const ink2_cache *c = &r->c;
+    for (int a = 0; a < c->n_app; ++a) {
+        if (!restore && c->n_past[a] != pos) return false;
+        int first = !c->max_chunk || ink2_app_global(&r->s, a) || pos < r->s.window
+                  ? 0 : pos - r->s.window + 1;
+        int oldest = c->k[a] ? c->k0[a] : c->n_past[a] - c->rows[a];
+        if (c->n_past[a] < pos || oldest > first) return false;
+    }
+    const size_t bytes = ink2_state(m, pos, GPU_INK2_HISTORY_ONLY, NULL, false);
+    if (!bytes) return false;
+    // The shape and device ownership are fixed for the life of this slot.
+    if (!r->mark_save && !(r->mark_save = malloc(bytes))) return false;
+    if (ink2_state(m, pos, GPU_INK2_HISTORY_ONLY, r->mark_save, restore) != bytes) return false;
+    if (restore) r->kept_n = 0;
+    m->ssm_mark_pos = pos;
+    return true;
 }
 
 bool model_inkling2_verify_enabled(const model_t *m) {
@@ -2144,6 +2175,7 @@ bool model_inkling2_test_state(model_t *m, void *buf, size_t bytes, bool restore
     if (!model_inkling2_verify_enabled(m) || !buf || !bytes || bytes != model_inkling2_test_state_bytes(m)) return false;
     ink2_rt *r = rt_of(m);
     if (r->verify_n || r->gpu_err || r->verify_broken) return false;
+    if (restore) m->ssm_mark_pos = -1;
     bool ok = ink2_state(m, 0, 0, buf, restore) == bytes;
     if (restore) {
         r->kept_n = 0;
@@ -2562,6 +2594,7 @@ void model_inkling2_free(model_t *m) {
     free(r->last_sel);
     free(r->rows);
     free(r->verify_save);
+    free(r->mark_save);
     free(r);
     m->ink2 = NULL;
 }

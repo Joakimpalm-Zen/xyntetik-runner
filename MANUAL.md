@@ -4492,6 +4492,12 @@ changes, and the resumed decode is gated bit-identical to a cold one
 `scripts/turn-mark-check.py` runs the agent-turn shape against a live server
 and records what the second turn kept.
 
+Inkling 2 keeps the convolution histories at one prompt boundary per
+server slot. A repeated prompt or a follow-up that shares that boundary
+can reuse the resident attention rows. If the sliding window has evicted
+a required row, the slot processes the prompt from the beginning. An
+adapter disables this optimization.
+
 NemoChonk Nano keeps its prompt boundary in a spare slot of the existing
 five-slot GDP ring. The attention rows stay in place. A matching request
 on the same server slot can resume at that boundary, even if a chat

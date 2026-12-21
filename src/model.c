@@ -13823,8 +13823,7 @@ int model_experts_on_host(const model_t *m, int *total) {
 }
 
 bool model_has_recurrent(const model_t *m) {
-    // inkling2_loop's short-convolution histories are a fold too; it declines every snapshot below, so a rewind
-    // re-prefills from position 0
+    // The two dedicated engines manage their own recurrent state and turn marks.
     if (m && (m->ink2 || m->nemochonk)) return true;
     return m && (m->qwen35 || m->granite_hybrid || m->nemotron_h || m->lfm2) &&
            m->ssm_conv_state && m->ssm_state_mem;
@@ -13846,8 +13845,9 @@ bool model_state_resumable(const model_t *m) {
 bool model_qsa_state_live(const model_t *m) { return m && m->qsa_kraw; }
 
 void model_recurrent_reset(model_t *m) {
+    if (m && m->ink2) { m->ssm_mark_pos = -1; return; }
     if (m && m->nemochonk) { model_nemochonk_recurrent_reset(m); return; }
-    if (!rec_fold(m)) return;   // inkling2: the next forward at 0 starts over
+    if (!rec_fold(m)) return;
     memset(m->ssm_conv_state, 0, recurrent_conv_bytes(m));
     memset(m->ssm_state_mem, 0, recurrent_state_bytes(m));
     if (m->train_gpu) gpu_train_dn_reset(m);   // the states a step keeps there
@@ -13982,6 +13982,7 @@ bool model_recurrent_blob_load(model_t *m, const uint8_t *src,
 // buffers on both edges. Layers past gpu_layers already fold on the host and
 // their buffer rows are live; the backend copies only its own layers.
 bool model_recurrent_mark(model_t *m, int pos) {
+    if (m && m->ink2) return model_inkling2_recurrent_mark(m, pos, false);
     if (m && m->nemochonk) return model_nemochonk_recurrent_mark(m, pos, false);
     if (!rec_fold(m) || pos < 0) return false;
     if (!m->ssm_conv_mark || !m->ssm_state_mark) {
@@ -14007,7 +14008,7 @@ bool model_recurrent_mark(model_t *m, int pos) {
 }
 
 int model_recurrent_mark_pos(const model_t *m) {
-    if (m && m->nemochonk) return m->ssm_mark_pos;
+    if (m && (m->ink2 || m->nemochonk)) return m->ssm_mark_pos;
     if (!rec_fold(m) || !m->ssm_conv_mark || !m->ssm_state_mark)
         return -1;
     return m->ssm_mark_pos;
@@ -14015,6 +14016,7 @@ int model_recurrent_mark_pos(const model_t *m) {
 
 bool model_recurrent_restore_mark(model_t *m) {
     if (model_recurrent_mark_pos(m) < 0) return false;
+    if (m->ink2) return model_inkling2_recurrent_mark(m, m->ssm_mark_pos, true);
     if (m->nemochonk) return model_nemochonk_recurrent_mark(m, m->ssm_mark_pos, true);
     memcpy(m->ssm_conv_state, m->ssm_conv_mark, recurrent_conv_bytes(m));
     memcpy(m->ssm_state_mem, m->ssm_state_mark, recurrent_state_bytes(m));

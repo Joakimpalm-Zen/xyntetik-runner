@@ -1061,6 +1061,8 @@ void       gpu_ink2_kv_free(gpu_ink2_kv *kv);
 // convolution history. n == 0 reads/writes the complete state for the C gate.
 // The device post histories are the last span, for per-op T1 reconciliation.
 // All storage belongs to the caller on the host; no device allocation.
+// A turn mark needs just the device histories. It reuses the live KV rows.
+enum { GPU_INK2_HISTORY_ONLY = -1 };
 size_t     gpu_ink2_kv_journal_bytes(const gpu_ink2_kv *kv, int n);
 bool       gpu_ink2_kv_journal(gpu_ink2_kv *kv, int pos, int n, void *buf, bool restore);
 

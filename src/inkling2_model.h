@@ -3,11 +3,9 @@
 // (src/inkling2_gguf.c); this is the seam between them and model_t, so the engine, the sampler, the server, --score
 // and --info see an ordinary model: token ids in, float32 logits rows of n_vocab out.
 //
-// What this path is: the CPU only (the architecture row says so), one sequence per model_t (each slot its own copy),
-// any prompt split (the engine's rows do not depend on how positions are split into calls), K/V held per layer
-// application with the sliding applications capped at window + batch. What it is not, yet: GPU offload, speculative
-// decoding, MTP, the shared prefix cache, LoRA. A rewind to an earlier position re-prefills from 0 (the engine's
-// short-convolution histories are a fold this seam does not snapshot yet).
+// Each slot owns one sequence. K/V rows belong to layer applications,
+// with sliding storage bounded by the window and batch. The slot keeps
+// one prompt boundary and resumes there while the required rows remain.
 #ifndef RUNNER_INKLING2_MODEL_H
 #define RUNNER_INKLING2_MODEL_H
 #include "model.h"
@@ -21,12 +19,13 @@
 bool   model_inkling2_bind(model_t *m, const model_params *p);
 // The per-instance side: context, batch, threads, the engine's cache, the decoded-expert cache, the logits rows.
 bool   model_inkling2_runtime(model_t *m, const model_params *p);
-// n tokens at pos: pos 0 starts a new sequence, any other pos must be where the last call ended (a rewind is the
-// engine's, through the recurrent seam: this model declines snapshots, so the engine re-prefills from 0). Returns the
-// last row's logits if want_logits, else NULL (NULL also on a refusal, said on stderr); keep_all: every row is kept
-// for model_inkling2_row.
+// pos 0 starts a sequence. Other calls continue at the live cursor,
+// including after a turn mark restore. With want_logits return the last
+// row on success, otherwise NULL. keep_all exposes rows to model_inkling2_row.
 float *model_inkling2_forward(model_t *m, const int32_t *tokens, int n, int pos, bool want_logits, bool keep_all);
 float *model_inkling2_row(model_t *m, int b);   // row b of the last keep_all forward
+bool   model_inkling2_recurrent_mark(model_t *m, int pos, bool restore);
+
 // Internal feasibility gate, not an engine/CLI drafting capability. Arm only
 // from a focused C caller. Every successful verify must be committed exactly
 // once, with the number of accepted rows (including the pending token).
