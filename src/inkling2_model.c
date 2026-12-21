@@ -2584,12 +2584,11 @@ static int gguf_matrix_name(const char *name) {
 // route, the small tensors decoded) in a runtime that holds no cache, then share_place's own count as a dry run (the
 // device bound, its buffers reserved, the free memory read; no weight goes up). False when the file or the device
 // could not be read (why says which); t->placed 'C' with why when no placement fits.
-static bool fit_device(const char *path, int n_ctx, int n_batch, int slots, const model_params *mp, int kind,
+static bool fit_device(const char *path, const char *dev, int n_ctx, int n_batch, int slots, const model_params *mp, int kind,
                        ink2_dev_terms *t, char *why, size_t wn) {
     memset(t, 0, sizeof *t);
     t->placed = 'C';
-    char dev[160] = "";
-    if (!gpu_available(dev, sizeof dev)) { snprintf(why, wn, "no " INK2_DEV " device for inkling2_loop"); return true; }
+    if (!dev) { snprintf(why, wn, "no " INK2_DEV " device for inkling2_loop"); return true; }
     gguf_file gf;
     if (!gguf_open(&gf, path)) { snprintf(why, wn, "the file could not be opened"); return false; }
     ink2_rt *r = calloc(1, sizeof *r);
@@ -2631,6 +2630,7 @@ typedef struct {
     char route;
     int n_app, n_batch, n_sliding, window, kind;
     uint64_t mapped, dense, small, cache, ec, logits, total, avail;
+    const char *gpu;
     const char *kv_note;   // kv_kind_pick's sentence, "" for none
     bool ring_note;        // --kv-ring off, which this engine does not honour
 } ink2_json_host;
@@ -2669,7 +2669,7 @@ static void ink2_json_head(fj *w, gguf_file *g, const ink2_shape *s, int n_ctx_w
     fj_end(w);
     fj_obj(w, "machine");
     fj_u64_or_null(w, "available_ram_bytes", h->avail > 0, h->avail);
-    fj_null(w, "gpu");
+    fj_str(w, "gpu", h->gpu);
     fj_end(w);
     fj_arr(w, "gates");
     fj_end_arr(w);
@@ -2752,7 +2752,11 @@ static void ink2_json_tail(fj *w, const ink2_json_host *h, const ink2_dev_terms 
         } else {
             fj_obj(w, "placement");
             fj_str(w, "backend", INK2_BACKEND);
-            fj_null(w, "device");
+            fj_str(w, "device", h->gpu);
+            fj_str(w, "memory", INK2_METAL ? "unified" : "discrete");
+            // placed names the v1 strategy. Some products can still be host-only.
+            fj_str(w, "mode", t->placed == 'C' ? "cpu" :
+                   t->placed == 'M' || t->host_n || t->lad_n ? "mixed" : "full");
             fj_u64(w, "budget_bytes", t->free_b);
             fj_null(w, "scratch_and_headroom_bytes");
             fj_null(w, "headroom_bytes");
@@ -2827,7 +2831,10 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     uint64_t total = dense + small + cache + ec + logits + mapped;
     uint64_t avail = plat_ram_available_bytes();
     // R10.32: the JSON fit's figures are these, the text's own
+    char name[160] = "";
+    const bool ask = mp->gpu_mode != GPU_OFF && ink2_device_requested();
     const ink2_json_host jh = {
+        .gpu = ask && route == 'F' && gpu_available(name, sizeof name) ? name : NULL,
         .route = route, .n_app = s.n_app, .n_batch = n_batch, .n_sliding = n_sliding, .window = s.window,
         .kind = kind, .mapped = mapped, .dense = dense, .small = small, .cache = cache, .ec = ec, .logits = logits,
         .total = total, .avail = avail, .kv_note = note, .ring_note = mp->kv_ring == KV_RING_OFF,
@@ -2858,7 +2865,7 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
         TXT("  verdict       unknown (available RAM unreadable)\n");
     // R4.48.8.5: the CUDA route, as its load would place it (a dry run of share_place), with every term the load
     // checks; the non-weight line is everything on the device but the weights
-    if (mp->gpu_mode == GPU_OFF || !ink2_device_requested()) {
+    if (!ask) {
         if (mp->gpu_mode != GPU_OFF) TXT("  device        the CPU (" INK2_DEVICE_HELP ")\n");
         if (w) ink2_json_tail(w, &jh, NULL, NULL, mp->gpu_mode != GPU_OFF ? "device_not_requested" : NULL,
                               INK2_DEVICE_HELP);
@@ -2871,7 +2878,7 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     }
     ink2_dev_terms t;
     char dwhy[512] = "";
-    if (!fit_device(path, n_ctx, n_batch, slots, mp, kind, &t, dwhy, sizeof dwhy)) {
+    if (!fit_device(path, jh.gpu, n_ctx, n_batch, slots, mp, kind, &t, dwhy, sizeof dwhy)) {
         TXT("  device        unknown: %s\n", dwhy);
         if (w) ink2_json_tail(w, &jh, NULL, "unknown", "device_unknown", dwhy);
         return 1;
@@ -2959,7 +2966,7 @@ int model_inkling2_fit_print(gguf_file *g, const char *path, int n_ctx_want, con
     if (akind != kind) {
         ink2_dev_terms ta;
         char awhy[512] = "";
-        if (fit_device(path, n_ctx, n_batch, slots, mp, akind, &ta, awhy, sizeof awhy)) {
+        if (fit_device(path, jh.gpu, n_ctx, n_batch, slots, mp, akind, &ta, awhy, sizeof awhy)) {
             // R4.48.59: the other cache's fit counts only when every weight goes up (a ladder's partial placement is 'W')
             const bool tw = t.placed == 'W' && !t.lad_n, aw = ta.placed == 'W' && !ta.lad_n;
             if (kind == INK2_KV_Q8 && tw) dv = aw ? "FITS" : "FITS WITH --kv q8";

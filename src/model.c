@@ -2508,6 +2508,23 @@ static void fit_kv_row_pair(uint64_t d, int k, bool v_shared, uint64_t *kr, uint
     else { *kr = (d / 16) * 9; *vr = v_shared ? 0 : *kr; }
 }
 
+#ifdef RUNNER_GPU_METAL
+// Bind descriptors only. The caller retains ownership of the header, including
+// the companion descriptors already attached by model_fit_report.
+void model_fit_metal(gguf_file *g, model_fit *f, int cap) {
+    model_t pm;
+    if (!fit_plan_ex(g, &pm, f->mtp, NULL, f->mtp_external, false)) return;
+    pm.gf = *g;
+    pm.gf.map_size = gguf_mapped_size(g);
+    pm.n_ctx = f->n_ctx;
+    pm.n_batch = f->n_batch;
+    pm.gpu_layers_override = cap;
+    gpu_metal_placement(&pm, f);
+    memset(&pm.gf, 0, sizeof pm.gf);
+    model_free_weights(&pm);
+}
+#endif
+
 bool model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
                    uint64_t headroom, int max_layers, bool host_experts) {
     if (f->n_layer <= 0) return false;

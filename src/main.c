@@ -1955,7 +1955,7 @@ static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_
     if (mtp_refused) fit_mtp_partial_reason(f, used, mtp_reason, sizeof mtp_reason);
     fj_obj(w, "verdict");
     fj_str(w, "code", fit_verdict_code(used.code));
-    fj_str(w, "plan", f->gpu ? "device" : "host");
+    fj_str(w, "plan", f->gpu || f->metal_mode ? "device" : "host");
     fj_str(w, "kv_format", used.kv_format >= 0 ? fit_kv_code[used.kv_format] : NULL);
     fj_i64_or_null(w, "spare_bytes", sized, fj_spare(used.budget_bytes, used.required_bytes));
     fj_end(w);
@@ -1972,7 +1972,42 @@ static void fit_json_report(fj *w, const model_fit *f, const fit_view *v, int n_
     fj_obj(w, "host");
     fit_json_decision(w, host);
     fj_end(w);
-    if (!f->gpu) {
+    if (f->metal_mode) {
+        // The working set limits which layers are wrapped. Their bytes
+        // already count towards the host verdict on this one memory pool.
+        fj_obj(w, "device");
+        fit_json_decision(w, host);
+        fj_obj(w, "placement");
+        fj_str(w, "backend", "metal");
+        fj_str(w, "device", v->gpu_name);
+        fj_str(w, "memory", "unified");
+        fj_str(w, "mode", f->metal_mode);
+        fj_u64(w, "budget_bytes", f->gpu_budget);
+        fj_null(w, "scratch_and_headroom_bytes");
+        fj_null(w, "headroom_bytes");
+        if (!strcmp(f->metal_mode, "mixed")) {
+            fj_null(w, "per_kv_format");
+        } else {
+            fj_obj(w, "per_kv_format");
+            for (int k = 0; k < 4; k++) {
+                if (f->gpu_layers[k] < 0) { fj_null(w, fit_kv_code[k]); continue; }
+                fj_obj(w, fit_kv_code[k]);
+                fj_i64(w, "gpu_layers", f->gpu_layers[k]);
+                fj_i64(w, "layers", f->n_layer);
+                fj_null(w, "kv_ring");
+                fj_u64(w, "host_bytes", f->hot + f->cpu_mv_bytes +
+                       (kv[k] + f->qsa_index_bytes + f->metal_mtp_workspace) * slots);
+                fj_null(w, "device_bytes");
+                fj_null(w, "device_weight_bytes");
+                fj_end(w);
+            }
+            fj_end(w);
+        }
+        fj_null(w, "full_offload_kv_format");
+        fj_null(w, "experts_on_host");
+        fj_end(w);
+        fj_end(w);
+    } else if (!f->gpu) {
         fj_null(w, "device");
     } else {
         fj_obj(w, "device");
@@ -2164,6 +2199,12 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
         if (cc && *cc) f.gpu_cc_major = atoi(cc);
         model_fit_gpu(&g, &f, gbudget, gheadroom, mp->gpu_layers_override, host_experts);
     }
+#ifdef RUNNER_GPU_METAL
+    if (gpu_seen && !cpu_why) {
+        model_fit_metal(&g, &f, mp->gpu_layers_override);
+        if (f.metal_reason[0]) cpu_why = f.metal_reason;
+    }
+#endif
     if (getenv("RUNNER_DEBUG_VRAM")) model_fit_print_geometry(&g, &f);
     // the loader's own line has the same two figures (cuda.c, gpu-split)
     if (f.gpu && getenv("RUNNER_DEBUG_VRAM")) {
@@ -2283,6 +2324,14 @@ static int fit_check(const char *path, int n_ctx_want, const model_params *mp, i
     static const char *const kvname[4] = { "f16", "--kv q8", "--kv k8v4", "--kv fp4" };
     if (cpu_why && mp->gpu_mode != GPU_OFF && gpu_available(gname, sizeof gname))
         printf("  gpu           %s present, but the load runs on the CPU: %s\n", gname, cpu_why);
+    if (f.metal_mode) {
+        printf("  gpu           %s, Metal %s (unified memory, %.2f GiB working set)\n",
+               gname, f.metal_mode, (double)f.gpu_budget / 1073741824.0);
+        if (strcmp(f.metal_mode, "mixed"))
+            for (int k = 0; k < 4; k++)
+                if (f.gpu_layers[k] >= 0)
+                    printf("                %s: %d of %d layers on Metal\n", kvname[k], f.gpu_layers[k], f.n_layer);
+    }
     if (f.gpu) {
         char gb[32], fx[32];
         fit_gib(gb, sizeof gb, f.gpu_budget);

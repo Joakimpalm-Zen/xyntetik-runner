@@ -301,6 +301,9 @@ def test_os_budget_seam_bounds_inkling2_fit_and_load(runner_bin, tiny):
     assert pj.returncode == 0, pj.stderr
     obj = json.loads(pj.stdout)
     dev_d = obj["detail"]["inkling2_loop"]["device"]
+    placement = obj["plans"]["device"]["placement"]
+    assert placement["device"] and placement["device"] == obj["machine"]["gpu"]
+    assert placement["memory"] == "discrete" and placement["backend"] == "cuda"
     assert obj["plans"]["device"]["placement"]["budget_bytes"] == dev_d["free_bytes"], obj
     assert dev_d["free_bytes"] < dev_d["total_bytes"], dev_d
 

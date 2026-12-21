@@ -1957,6 +1957,10 @@ typedef struct {
     uint64_t gathered;           // E-series token table: only selected rows are read
     uint64_t hot;                // streamed per token, excluding gathered/unrouted rows
     uint64_t cpu_mv_bytes;       // one pool shared by all server slots
+    // Generic Metal uses the host estimate once for both processors.
+    // Its layer counts size the initial mapping, not a second VRAM pool.
+    const char *metal_mode;
+    char     metal_reason[384];
     uint64_t qwen4_metal_workspace; // private unified-memory buffers, per slot
     uint64_t metal_mtp_workspace;   // the Metal device head's buffers (gpu_mtp_*), per slot
     uint64_t kv_f16_per_tok, kv_q8_per_tok, kv_fp4_per_tok, kv_k8v4_per_tok;
@@ -2072,6 +2076,9 @@ int model_fit_full_offload(const model_fit *f);
 // fixed charge for the token embedding, activation scratch and `headroom`),
 // for each KV format. `max_layers` > 0 caps the count like --gpu-layers.
 // Pure arithmetic over the header, so it is gated without a card.
+#ifdef RUNNER_GPU_METAL
+void model_fit_metal(gguf_file *g, model_fit *f, int cap);
+#endif
 bool        model_fit_gpu(gguf_file *g, model_fit *f, uint64_t budget,
                           uint64_t headroom, int max_layers, bool host_experts);
 // The device activation scratch of one CUDA instance (cuda.c allocates it),

@@ -64,6 +64,14 @@ def test_metal_qwen4_fit_charges_private_workspace_for_each_slot(runner_bin, spa
     rc, out, err = run(runner_bin, sparse, *args, "--gpu", "auto", **env)
     assert rc == 0, err
     metal = json.loads(out)
+    assert cpu["verdict"]["plan"] == "host" and cpu["plans"]["device"] is None
+    assert metal["verdict"]["plan"] == "device"
+    dev = metal["plans"]["device"]
+    placement = dev["placement"]
+    assert placement["backend"] == "metal" and placement["memory"] == "unified"
+    assert placement["mode"] == "mixed" and placement["device"] == metal["machine"]["gpu"]
+    assert dev["required_host_bytes"] == metal["plans"]["host"]["required_host_bytes"]
+    assert placement["per_kv_format"] is None  # projections, not a trunk split
     single = metal["estimate"]["qwen4_metal_workspace_bytes"]
     assert (metal["plans"]["host"]["required_host_bytes"] -
             cpu["plans"]["host"]["required_host_bytes"]) == single
