@@ -9968,6 +9968,41 @@ bool gpu_nc_activate(gpu_nc *g) {
     return ok;
 }
 
+// A fresh slot needs the same handles in its private table. Storage and
+// live-byte charges stay with the shared arenas until their last slot closes.
+bool gpu_nc_attach_weights(gpu_nc *dst, gpu_nc *src, uint64_t dense, uint64_t hot) {
+    @autoreleasepool {
+    if (!dst || !src || !dense || dst->bufs || dst->dev != src->dev) return false;
+    nc_mbuf *views = calloc(2, sizeof *views);
+    if (!views) return false;
+    pthread_mutex_lock(&src->mu);
+    for (int i = 0; i < src->n_bufs; i++) {
+        if (src->bufs[i].base == dense) views[0] = src->bufs[i];
+        if (hot && src->bufs[i].base == hot) views[1] = src->bufs[i];
+    }
+    bool ok = !src->failed && views[0].buf && (!hot || views[1].buf);
+    pthread_mutex_unlock(&src->mu);
+    if (!ok) { free(views); return false; }
+    dst->bufs = views;
+    dst->cap_bufs = 2;
+    dst->n_bufs = hot ? 2 : 1;
+    return true;
+    }
+}
+
+// Non-last slots relinquish their views without releasing the shared buffers.
+void gpu_nc_detach_weights(gpu_nc *g, uint64_t dense, uint64_t hot) {
+    @autoreleasepool {
+    pthread_mutex_lock(&g->mu);
+    nc_flush(g);
+    for (int i = g->n_bufs - 1; i >= 0; i--) {
+        if (g->bufs[i].base == dense || g->bufs[i].base == hot)
+            g->bufs[i] = g->bufs[--g->n_bufs];
+    }
+    pthread_mutex_unlock(&g->mu);
+    }
+}
+
 bool gpu_nc_alloc(gpu_nc *g, uint64_t *dptr, size_t nbytes) {
     @autoreleasepool {
     if (dptr) *dptr = 0;

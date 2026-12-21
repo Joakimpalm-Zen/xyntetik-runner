@@ -4,3 +4,4 @@
   - The type plan size predictor now handles exact tensor names, Q5_K and the other writer targets, including NVFP4 scale tensors. It also accounts for NemoChonk indexer precision.
   - NemoChonk Nano can reuse the previous prompt boundary on the same server slot without extra cache allocation. Speculative verification drops the boundary and MTP keeps the existing behavior.
   - Inkling 2 reuses the prompt boundary on the same slot while its sliding attention rows remain available.
+  - NemoChonk Nano server slots now share immutable device weights for the same verified file and placement. Fit accounts for each slot's private runtime and scratch buffers.

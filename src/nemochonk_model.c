@@ -1180,6 +1180,7 @@ typedef struct {
 
     // CUDA device arenas (5 total allocations -> zero fragmentation, exact teardown)
     gpu_nc         *gpu;
+    atomic_int     *weight_refs;  // dense and hot device arenas only
     uint64_t        d_weights_arena;
     uint64_t        d_hot_arena;
     uint64_t        d_gdp_arena;    // 5-slot GDP S_ring + conv_ring across n_gdp_blocks
@@ -1799,9 +1800,9 @@ static void nc_pack_wt(nc_arena_packer *pk, nc_wt *w) {
     size_t nb = (size_t)w->t->nbytes;
     size_t off = nc_align256(pk->cur);
     pk->cur = off + nb;
-    if (pk->upload) {
+    if (pk->base) {
         w->dptr = pk->base + (uint64_t)off;
-        if (!gpu_nc_htod(pk->gpu, w->dptr, w->t->data, nb)) pk->ok = false;
+        if (pk->upload && !gpu_nc_htod(pk->gpu, w->dptr, w->t->data, nb)) pk->ok = false;
     }
 }
 
@@ -1863,10 +1864,10 @@ static void nc_pack_all_dense(nc_rt *rt, nc_arena_packer *pk) {
                 size_t perm_b = sizeof(uint16_t) * (size_t)rt->s.n_expert;
                 size_t off = nc_align256(pk->cur);
                 pk->cur = off + perm_b;
-                if (pk->upload) {
+                if (pk->base) {
                     blk->d_perm = pk->base + (uint64_t)off;
                     const uint16_t *p_src = &rt->s.perm[b * NEMOCHONK_MAX_EXPERTS];
-                    if (!gpu_nc_htod(pk->gpu, blk->d_perm, p_src, perm_b)) pk->ok = false;
+                    if (pk->upload && !gpu_nc_htod(pk->gpu, blk->d_perm, p_src, perm_b)) pk->ok = false;
                 }
             }
         }
@@ -1903,10 +1904,10 @@ static void nc_pack_all_dense(nc_rt *rt, nc_arena_packer *pk) {
         size_t perm_b = sizeof(uint16_t) * (size_t)rt->s.n_expert;
         size_t off = nc_align256(pk->cur);
         pk->cur = off + perm_b;
-        if (pk->upload) {
+        if (pk->base) {
             blk->d_perm = pk->base + (uint64_t)off;
             const uint16_t *p_src = &rt->s.perm[b * NEMOCHONK_MAX_EXPERTS];
-            if (!gpu_nc_htod(pk->gpu, blk->d_perm, p_src, perm_b)) pk->ok = false;
+            if (pk->upload && !gpu_nc_htod(pk->gpu, blk->d_perm, p_src, perm_b)) pk->ok = false;
         }
     }
 }
@@ -1927,7 +1928,37 @@ _Static_assert(sizeof(nc_hot_task) == NC_LAYOUT_HOT_TASK_BYTES, "nemochonk_layou
 _Static_assert(sizeof(nc_warm_pick) == NC_LAYOUT_WARM_PICK_BYTES, "nemochonk_layout_compute's warm pick size");
 _Static_assert(NC_PCIE_STAGE_SLOTS == NC_LAYOUT_PCIE_SLOTS, "nemochonk_layout_compute's PCIe staging slots");
 
-static bool nc_cuda_init(nc_rt *rt, model_t *m) {
+// Siblings load serially before serving. Only share a complete, identified
+// file with identical packing. An unverified mapping gets its own upload.
+static nc_rt *nc_weight_source(const model_t *m, const nc_rt *rt, const model_t *base) {
+    nc_rt *src = nc_of(base);
+    if (!src || !src->on_cuda || !src->weight_refs || !m->file_id_ok || !base->file_id_ok ||
+        !base->path || !m->path || strcmp(m->path, base->path) ||
+        m->file_size != base->file_size || m->file_ino != base->file_ino ||
+        m->file_mtime_ns != base->file_mtime_ns || m->file_ctime_ns != base->file_ctime_ns ||
+        src->mtp_bound != rt->mtp_bound || src->s.n_blocks != rt->s.n_blocks ||
+        src->s.n_trunk != rt->s.n_trunk) return NULL;
+    for (int i = 0; i < rt->s.n_blocks; i++)
+        if (src->s.eff_hot[i] != rt->s.eff_hot[i]) return NULL;
+    return src;
+}
+
+// Each CUDA slot retains the same primary context. Metal slots have private
+// handle tables. Release storage on the last reference in either teardown order.
+static void nc_drop_weights(nc_rt *rt) {
+    if (!rt->weight_refs) return;
+    if (atomic_fetch_sub(rt->weight_refs, 1) == 1) {
+        gpu_nc_free_ptr(rt->gpu, rt->d_hot_arena);
+        gpu_nc_free_ptr(rt->gpu, rt->d_weights_arena);
+        free(rt->weight_refs);
+    }
+#ifdef RUNNER_GPU_METAL
+    else gpu_nc_detach_weights(rt->gpu, rt->d_weights_arena, rt->d_hot_arena);
+#endif
+    rt->weight_refs = NULL;
+}
+
+static bool nc_cuda_init(nc_rt *rt, model_t *m, const model_t *base) {
     gpu_nc *g = gpu_nc_open();
     if (!g) return false;
     rt->gpu = g;
@@ -1948,10 +1979,28 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m) {
                         "path declines\n", dense_arena_b, (unsigned long long)L.dense, NC_DEV_ROUTE);
         return false;
     }
-    if (!gpu_nc_alloc(g, &rt->d_weights_arena, dense_arena_b)) return false;
+    nc_rt *src_rt = nc_weight_source(m, rt, base);
+    if (src_rt) {
+#ifdef RUNNER_GPU_METAL
+        if (!gpu_nc_attach_weights(g, src_rt->gpu, src_rt->d_weights_arena, src_rt->d_hot_arena)) return false;
+#endif
+        rt->weight_refs = src_rt->weight_refs;
+        atomic_fetch_add(rt->weight_refs, 1);
+        rt->d_weights_arena = src_rt->d_weights_arena;
+        rt->d_hot_arena = src_rt->d_hot_arena;
+        rt->dev_bytes -= L.dense + L.hot;
+    } else {
+        rt->weight_refs = malloc(sizeof *rt->weight_refs);
+        if (!rt->weight_refs) return false;
+        atomic_init(rt->weight_refs, 1);
+        if (!gpu_nc_alloc(g, &rt->d_weights_arena, dense_arena_b)) {
+            fprintf(stderr, "nemochonk: cannot allocate %zu bytes for device weights\n", dense_arena_b);
+            return false;
+        }
+    }
     pk.base = rt->d_weights_arena;
     pk.cur = 0;
-    pk.upload = true;
+    pk.upload = !src_rt;
     nc_pack_all_dense(rt, &pk);
     if (!pk.ok) return false;
 
@@ -1963,7 +2012,10 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m) {
     int hot_blk_lim = rt->mtp_bound ? sh->n_blocks : sh->n_trunk;
     size_t hot_total_b = (size_t)L.hot;
     if (hot_total_b > 0) {
-        if (!gpu_nc_alloc(g, &rt->d_hot_arena, hot_total_b)) return false;
+        if (!src_rt && !gpu_nc_alloc(g, &rt->d_hot_arena, hot_total_b)) {
+            fprintf(stderr, "nemochonk: cannot allocate %zu bytes for device experts\n", hot_total_b);
+            return false;
+        }
         size_t hoff = 0;
         for (int b = 0; b < hot_blk_lim; b++) {
             if (sh->block_ffn[b] != 'E') continue;
@@ -1973,7 +2025,7 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m) {
 
             hoff = nc_align256(hoff);
             blk->d_w1_hot = rt->d_hot_arena + (uint64_t)hoff;
-            for (int sl = 0; sl < eh; sl++) {
+            for (int sl = 0; !src_rt && sl < eh; sl++) {
                 const uint8_t *src = nc_host_expert_ptr(rt, b, false, sl);
                 if (!gpu_nc_htod(g, blk->d_w1_hot + (uint64_t)((size_t)sl * w1_slice_b), src, w1_slice_b))
                     return false;
@@ -1982,7 +2034,7 @@ static bool nc_cuda_init(nc_rt *rt, model_t *m) {
 
             hoff = nc_align256(hoff);
             blk->d_w2_hot = rt->d_hot_arena + (uint64_t)hoff;
-            for (int sl = 0; sl < eh; sl++) {
+            for (int sl = 0; !src_rt && sl < eh; sl++) {
                 const uint8_t *src = nc_host_expert_ptr(rt, b, true, sl);
                 if (!gpu_nc_htod(g, blk->d_w2_hot + (uint64_t)((size_t)sl * w2_slice_b), src, w2_slice_b))
                     return false;
@@ -2145,7 +2197,7 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
     }
 #endif
     if ((!p || p->gpu_mode != GPU_OFF) && !lora_host) {
-        if (nc_cuda_init(rt, m)) {
+        if (nc_cuda_init(rt, m, p && p->vram_sibling_slot ? p->nc_weights_from : NULL)) {
             rt->on_cuda = true;
         }
 #ifdef RUNNER_GPU_METAL
@@ -2163,8 +2215,7 @@ bool model_nemochonk_runtime(model_t *m, const model_params *p) {
             gpu_nc_free_ptr(rt->gpu, rt->d_scratch_arena);
             gpu_nc_free_ptr(rt->gpu, rt->d_mqa_arena);
             gpu_nc_free_ptr(rt->gpu, rt->d_gdp_arena);
-            gpu_nc_free_ptr(rt->gpu, rt->d_hot_arena);
-            gpu_nc_free_ptr(rt->gpu, rt->d_weights_arena);
+            nc_drop_weights(rt);
             gpu_nc_close(rt->gpu);
             rt->gpu = NULL;
             rt->d_scratch_arena = rt->d_mqa_arena = rt->d_gdp_arena = 0;
@@ -4060,8 +4111,7 @@ void model_nemochonk_free(model_t *m) {
         gpu_nc_free_ptr(rt->gpu, rt->d_scratch_arena);
         gpu_nc_free_ptr(rt->gpu, rt->d_mqa_arena);
         gpu_nc_free_ptr(rt->gpu, rt->d_gdp_arena);
-        gpu_nc_free_ptr(rt->gpu, rt->d_hot_arena);
-        gpu_nc_free_ptr(rt->gpu, rt->d_weights_arena);
+        nc_drop_weights(rt);
         gpu_nc_close(rt->gpu);
     }
     free(rt->rows);

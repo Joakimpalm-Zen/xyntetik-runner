@@ -632,6 +632,8 @@ static void test_metal_buffer_lifetime(void) {
 }
 #endif
 
+enum { M3_VOCAB = 128, M3_EXPERTS = 16 };
+
 // Fit charges what the load takes (both from nemochonk_layout_compute). For each choice (the file's split, --draft
 // mtp, --pcie-frac, all-hot, the trunk alone, --gpu off with the drafter), --info fit's JSON (model_nemochonk_fit_print)
 // must plan the route the load took; its host runtime charge must equal the runtime's counted host allocations; on
@@ -690,6 +692,19 @@ static void test_fit_charges_match_load(const char *path) {
         }
         const uint64_t fit_dev = (uint64_t)jv_num(jv_get(det, "vram_total_bytes"), -1);
         const uint64_t fit_host = (uint64_t)jv_num(jv_get(det, "host_runtime_bytes"), -1);
+        const uint64_t shared = (uint64_t)jv_num(jv_get(det, "vram_dense_shared_bytes"), -1) +
+                                (uint64_t)jv_num(jv_get(det, "vram_exps_hot_bytes"), -1) +
+                                (uint64_t)jv_num(jv_get(det, "vram_mtp_bytes"), -1);
+        jv_free(j);
+        free(w.b.s);
+        fj_begin(&w, path);
+        (void)model_nemochonk_fit_print(&g, path, 64, &mp, 2, &w);
+        fj_finish(&w);
+        j = json_parse(w.b.s, w.b.n);
+        det = jv_get(jv_get(j, "detail"), "nemochonk");
+        assert(det);
+        const uint64_t two_dev = (uint64_t)jv_num(jv_get(det, "vram_total_bytes"), -1);
+        const uint64_t two_host = (uint64_t)jv_num(jv_get(det, "host_runtime_bytes"), -1);
         jv_free(j);
         free(w.b.s);
         gguf_close(&g);
@@ -709,7 +724,47 @@ static void test_fit_charges_match_load(const char *path) {
                     dev ? "device" : "host", fit_host, load_host, fit_dev, load_dev, live1 - live0);
             assert(0);
         }
-        model_free(&m);
+        // A sibling adds a full private runtime and no second weight allocation.
+        // Leave the first slot partway through a sequence and advance the other.
+        model_t *second = calloc(1, sizeof *second);
+        assert(second);
+        mp.vram_sibling_slot = true;
+        mp.nc_weights_from = &m;
+        // An unknown file identity cannot justify sharing even at the same path.
+        if (dev && i == 0) {
+            assert(m.file_id_ok);
+            m.file_id_ok = false;
+            assert(model_load(second, path, &mp));
+            assert(model_nemochonk_device_bytes(second) == load_dev);
+            if (live0 >= 0) assert(gpu_nc_live_bytes() - live1 == (long long)load_dev);
+            model_free(second);
+            memset(second, 0, sizeof *second);
+            m.file_id_ok = true;
+        }
+        assert(model_load(second, path, &mp));
+        assert(model_nemochonk_cuda(second) == dev);
+        const uint64_t extra = model_nemochonk_device_bytes(second);
+        if (dev) {
+            assert(shared > 0 && shared < load_dev);
+            assert(extra == load_dev - shared);
+            assert(two_dev == fit_dev + extra);
+            if (live0 >= 0) assert(gpu_nc_live_bytes() - live1 == (long long)extra);
+        }
+        assert(two_host == load_host + model_nemochonk_host_bytes(second));
+        model_t *first_free = i % 2 ? second : &m, *survivor = i % 2 ? &m : second;
+        assert(model_forward(survivor, 7, 0));
+        assert(model_forward(first_free, 7, 0));
+        float *row = model_forward(first_free, 11, 1);
+        float expected[M3_VOCAB];
+        assert(row);
+        memcpy(expected, row, sizeof expected);
+        assert(model_forward(first_free, 13, 2));
+        model_free(first_free);
+        if (dev && live0 >= 0) assert(gpu_nc_live_bytes() == live1);
+        float *actual = model_forward(survivor, 11, 1);
+        assert(actual && !memcmp(actual, expected, sizeof expected));
+        model_free(survivor);
+        free(second);
         assert(gpu_nc_live_bytes() == live0);
     }
     printf("ok: --info fit charges what each load takes (the file's split, --draft mtp, --pcie-frac, all-hot, the "
@@ -718,7 +773,6 @@ static void test_fit_charges_match_load(const char *path) {
 }
 
 // Synthetic GDP, MQA, dense FFN, shortcut MoE and MTP blocks shared with the adapter CLI tests.
-enum { M3_VOCAB = 128, M3_EXPERTS = 16 };
 static void nc_m3_synth(const char *dir, const char *out_path) {
     const int D = 64, FF = 128, V = M3_VOCAB;
     const int H_mqa = 4, HKV = 1, HD = 32;

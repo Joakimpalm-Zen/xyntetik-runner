@@ -1241,6 +1241,9 @@ bool    gpu_nc_activate(gpu_nc *g);
 // the bytes of NemoChonk device memory live in this process, the Metal runtime's own buffers included (Metal tracks
 // them; -1 where not tracked), and the sizes of those runtime buffers, which fit charges with the arenas
 long long gpu_nc_live_bytes(void);
+// Startup and teardown only. The model's arena reference count owns both buffers.
+bool gpu_nc_attach_weights(gpu_nc *dst, gpu_nc *src, uint64_t dense, uint64_t hot);
+void gpu_nc_detach_weights(gpu_nc *g, uint64_t dense, uint64_t hot);
 #define GPU_NC_METAL_ZERO_BYTES 65536u   // the zeroed stand-in bound for a NULL nullable argument
 #define GPU_NC_METAL_ERR_BYTES  16u      // the error word kernels report out-of-range data in
 #else

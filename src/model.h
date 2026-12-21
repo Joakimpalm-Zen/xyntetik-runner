@@ -1341,6 +1341,8 @@ typedef struct {
     // processes when wait_secs > 0, but never self-wait behind our own PID's
     // startup slots.
     bool  vram_sibling_slot;
+    // Borrowed only during a sibling load on the server startup thread.
+    const model_t *nc_weights_from;
     // --vram-priority / RUNNER_VRAM_PRIORITY: advisory small-integer tag on
     // this claim, default 0. Shown in the refusal listing; among several
     // --wait-for-vram waiters on one GPU, decides who is admitted first once

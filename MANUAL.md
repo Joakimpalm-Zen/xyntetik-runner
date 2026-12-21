@@ -4505,6 +4505,13 @@ can reuse the resident attention rows. If the sliding window has evicted
 a required row, the slot processes the prompt from the beginning. An
 adapter disables this optimization.
 
+With `--parallel`, NemoChonk Nano slots share the dense weights and hot
+experts on CUDA and Metal when the file identity and placement match.
+Each slot has its own attention cache, GDP ring, adapter buffers and
+workspace. `--info fit` charges these per slot. If file identity cannot
+be verified, each slot needs a separate upload and the server may need
+more memory than the shared plan predicts.
+
 NemoChonk Nano keeps its prompt boundary in a spare slot of the existing
 five-slot GDP ring. The attention rows stay in place. A matching request
 on the same server slot can resume at that boundary, even if a chat

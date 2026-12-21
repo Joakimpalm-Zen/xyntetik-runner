@@ -105,6 +105,7 @@ ENTRY_POINTS = ["gpu_available", "gpu_max_working_set", "gpu_metal_placement", "
                 "gpu_qwen4_metal_lora", "gpu_qwen4_metal_mm_ordered", "gpu_train_init", "gpu_train_nc_mxfp4", "gpu_train_mm", "gpu_train_ple_mm",
                 "gpu_train_ink2_place", "gpu_train_ink2_rows", "gpu_train_ink2_mvT", "gpu_train_ink2_demote",
                 "gpu_ink2_lora", "gpu_ink2_lora_pair_new", "gpu_ink2_lora_pair_free",
+                "gpu_nc_attach_weights", "gpu_nc_detach_weights",
                 "gpu_nc_open", "gpu_nc_close", "gpu_nc_alloc", "gpu_nc_free_ptr", "gpu_nc_launch", "gpu_nc_lora_apply",
                 "gpu_nc_htod", "gpu_nc_dtoh", "gpu_nc_dtod_async", "gpu_nc_memset_zero", "gpu_nc_sync"]
 
