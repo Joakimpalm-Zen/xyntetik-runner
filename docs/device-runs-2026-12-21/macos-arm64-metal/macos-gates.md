@@ -303,7 +303,7 @@ f7b779984f37c07f540723676c4f91eff0b9a5758c8bd4b8d8d501468c301685  .build/1624854
 
 ### Official rerun
 
-Exit 0. All 275 shader entries were present. KV grow passed 77, Qwen4 passed 12 and iquants passed 40, all without failures or pytest skips. Four C skip lines covered the unavailable f32 KV checks, two instances each of darwin:metal entries 769 and 770. No unlisted skips or compiler warnings. Split, fused and sparse produced the following results in order, identical to the targeted T3 check.
+Exit 0. All 275 shader entries were present. KV grow passed 77, Qwen4 passed 12 and iquants passed 40, all without failures or pytest skips. Four C skip lines covered the unavailable f32 KV checks, two instances of each listed `./test-metal-ownership` skip for `darwin:metal`. No unlisted skips or compiler warnings. Split, fused and sparse produced the following results in order, identical to the targeted T3 check.
 
 ```text
 Start–end CET | seconds | exit | runner before/after | starting swap MiB | directory and command
@@ -523,3 +523,17 @@ identity harness also checks the logits across the vocabulary.
 The M5 Mac passed all 46 Nemotron and 15 Mellum cases with the revised
 tests and the original default release binary. The Windows device
 checks preceded this test-only change.
+
+The [hosted diagnostic](https://github.com/Joakimpalm-Zen/xyntetik-runner/actions/runs/50826354899)
+also passed all 61 cases. Both fixtures stored adjacent codes at the
+same locations in layer 1. Position 1, V[0] had 0xbd6b and 0xbd6c.
+Position 20, V[7] had 0x2d1a and 0x2d1b. The pre-conversion differences
+were 4 and 1.03 ULP of the row maximum. Both deliberate omissions failed
+the hosted coverage check at 46 rows.
+
+The physical Mac repeated `test-metal` on both builds with the four
+test files from 57faca81, the saved binaries and the same two SmolLM2
+files. The default run took 189.5 s and T3 took 184.1 s. Each returned 0
+on its first attempt, with 275 kernels, 77 + 12 + 40 Python cases passed,
+zero pytest skips and four listed f32 KV skip lines. Neither run raised
+swap or exceeded pressure level 1. Both saved binary hashes were unchanged.
