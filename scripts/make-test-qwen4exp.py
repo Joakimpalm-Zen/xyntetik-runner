@@ -15,6 +15,7 @@ QWEN4EXP_TEST_STATE (the DeltaNet head width, default 8),
 and QWEN4EXP_TEST_HC_BF16=1 (below).
 QWEN4EXP_TEST_FUSED=1 writes the published projection layout.
 QWEN4EXP_TEST_TOPK sets the indexer's top_k (default 2048).
+QWEN4EXP_TEST_Q2_EXPERTS=1 writes Q2_K expert stacks (256-aligned widths).
 QWEN4EXP_TEST_USED sets the routed top-k (default 2).
 QWEN4EXP_TEST_PLE_SCALE=1 stores half-size table values and a scale of two.
 QWEN4EXP_TEST_CONTROL_TAGS=1 adds the chat delimiters as control tokens and
@@ -26,7 +27,7 @@ import os
 import struct
 import sys
 
-from gguf_fixture import ku, kf, ks, kb, kas, kaf, kai, kau, kau64, kab, ones, write_gguf
+from gguf_fixture import T_Q2_K, q2_k_row, ku, kf, ks, kb, kas, kaf, kai, kau, kau64, kab, ones, write_gguf
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else "test-qwen4exp.gguf"
 # the first argument is the output path: an option there (`--help`) used to
@@ -117,7 +118,11 @@ def add(ts, name, dims, payload=None):
         for z in ZERO:
             if any(k in name for k in ZERO_NAMES[z]):
                 payload = struct.pack(f"<{n}f", *([0.] * n))
-    if (HC_BF16 and any(k in name for k in HC_MIXERS)) or (
+    if os.environ.get("QWEN4EXP_TEST_Q2_EXPERTS") == "1" and name.endswith("_exps.weight"):
+        if dims[0] % 256:
+            sys.exit("Q2_K expert rows require multiples of 256 columns")
+        ts.append((name, dims, q2_k_row(struct.unpack(f"<{n}f", payload)), T_Q2_K))
+    elif (HC_BF16 and any(k in name for k in HC_MIXERS)) or (
             PLE_BF16 and name.endswith((".ple_key.weight", ".ple_value.weight"))):
         ts.append((name, dims, bf16(payload), GGML_BF16))
     else:

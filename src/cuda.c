@@ -731,6 +731,7 @@ typedef struct {
     int        *h_moe_gpos, *h_moe_gsel;
     int        *h_moe_sel, *h_moe_gidx;
     float      *h_moe_selw, *h_moe_gw;
+    bool        moe_q2_slots;           // host router, slot-parallel expert products
     bool        moe_fused_ok;           // every MoE layer runs the indirect path
     int         moe_renorm;             // k_moe_route's renorm: expert_weights_norm
     // RUNNER_MOE_REPLAY / RUNNER_MOE_TRACE on the device routers (R3.21.2):
@@ -1389,6 +1390,19 @@ static bool moe_bank_device_ok(const model_t *m, int l) {
     if (!ly->w_up_shexp) return true;
     if (!ly->w_gate_shexp) return false;
     return ly->ffn_gate_inp_shexp || !m->granite_hybrid;
+}
+
+// These indirect kernels reproduce the single-column eager reductions.
+static bool qwen4_q2_slots(const layer_t *ly) {
+    if (!ly->is_moe || ly->moe_split || ly->moe_gemma) return false;
+    const gguf_tensor *w[] = {ly->ffn_gate_exps, ly->ffn_up_exps, ly->ffn_down_exps};
+    bool q2 = false;
+    for (int j = 0; j < 3; j++) {
+        if (!w[j] || w[j]->scale != 1.0f) return false;
+        if (w[j]->type == T_Q2_K) q2 = true;
+        else if (w[j]->type != T_Q4_K) return false;
+    }
+    return q2;
 }
 
 // The fused device-routing MoE path needs the fused-3D expert layout (a
@@ -3246,6 +3260,7 @@ static bool shared_load_module(gpu_weights *w) {
         { &w->f_moe_mv[T_F16],    "k_moe_mv_f16" },
         { &w->f_moe_mv[T_Q8_0],   "k_moe_mv_q8_0" },
         { &w->f_moe_mv[T_Q4_0],   "k_moe_mv_q4_0" },
+        { &w->f_moe_mv[T_Q2_K],   "k_moe_mv_q2_K" },
         { &w->f_moe_mv[T_Q4_K],   "k_moe_mv_q4_K" },
         { &w->f_moe_mv[T_Q5_K],   "k_moe_mv_q5_K" },
         { &w->f_moe_mv[T_Q6_K],   "k_moe_mv_q6_K" },
@@ -4337,6 +4352,15 @@ static bool cuda_instance_shape(model_t *m, gpu_t *g, const cuda_dims *D,
             if (eager) g->moe_fused_ok = false;
         } else if (getenv("RUNNER_MOE_EAGER")) {
             g->moe_fused_ok = false;
+        }
+        // Preserve the host softmax and expert order of Qwen4 Q2_K. Device
+        // expf can flip later picks on this file. Keep the explicit eager
+        // override as a control with the original per-expert launches.
+        if (!g->moe_fused_ok && eager < 0 && !getenv("RUNNER_MOE_EAGER") &&
+            m->ad->id == ARCH_QWEN4EXP) {
+            for (int l = 0; l < m->n_layer; l++)
+                if (qwen4_q2_slots(&m->layers[l]) && !moe_on_host(m, l))
+                    g->moe_q2_slots = true;
         }
         g->moe_grouped_ok = moe_grouped_eligible(m);
         g->moe_twin_ok = g->moe_fused_ok && moe_twin_eligible(m, g->sw);
@@ -7264,19 +7288,45 @@ static bool enc_router(gpu_t *g, model_t *m, gguf_tensor *w, CUdeviceptr x, int 
     return true;
 }
 
-static bool gpu_moe_ffn_fused(gpu_t *g, model_t *m, const layer_t *ly,
-                              int tn, int xdim) {
-    int n_embd = m->n_embd, ne = ly->n_expert, used = m->n_expert_used;
-    int nff = m->n_ff_exp;
+// Apply the selected weights in slot order, regardless of where the
+// router ran. Each token reads its input before overwriting it with the sum.
+static bool moe_slot_products(gpu_t *g, model_t *m, const layer_t *ly,
+                              int tn, int xdim, int used) {
+    int n_embd = m->n_embd, nff = m->n_ff_exp;
     int l = (int)(ly - m->layers);
-    if (used > MOE_MAX_USED) used = MOE_MAX_USED;
-    if (ne  > MOE_ROUTE_MAX) ne  = MOE_ROUTE_MAX;
     uint64_t gstride = (uint64_t)nff *
                        ggml_row_size(ly->ffn_gate_exps->type, n_embd);
     uint64_t ustride = (uint64_t)nff *
                        ggml_row_size(ly->ffn_up_exps->type, n_embd);
     uint64_t dstride = (uint64_t)n_embd *
                        ggml_row_size(ly->ffn_down_exps->type, nff);
+    for (int t = 0; t < tn; t++) {
+        CUdeviceptr xin  = g->xb + (size_t)t * xdim * sizeof(float);
+        CUdeviceptr sel  = g->moe_sel  + (size_t)t * used * sizeof(int);
+        CUdeviceptr selw = g->moe_selw + (size_t)t * used * sizeof(float);
+        bool ok = enc_moe_mv(g, m, ly->ffn_gate_exps, gstride, xin, g->moe_hb,
+                             sel, n_embd, nff, used, 0, nff)
+               && enc_moe_mv(g, m, ly->ffn_up_exps, ustride, xin, g->moe_hb2,
+                             sel, n_embd, nff, used, 0, nff)
+               && enc_moe_actmul(g, m, g->moe_hb, g->moe_hb2, nff, nff, nff,
+                                 selw, g->sw->moe_ones, sel, used,
+                                 g->sw->geb[l], g->sw->ueb[l])
+               && enc_moe_mv(g, m, ly->ffn_down_exps, dstride, g->moe_hb,
+                             g->moe_eout, sel, nff, n_embd, used, nff, n_embd)
+               && moe_trace_norms_slots(g, ly, g->moe_eout, t, 1, n_embd, n_embd, NULL)
+               && enc_moe_sum(g, xin, g->moe_eout, n_embd, used, n_embd,
+                              g->sw->deb[l], sel, selw);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static bool gpu_moe_ffn_fused(gpu_t *g, model_t *m, const layer_t *ly,
+                              int tn, int xdim) {
+    int n_embd = m->n_embd, ne = ly->n_expert, used = m->n_expert_used;
+    int l = (int)(ly - m->layers);
+    if (used > MOE_MAX_USED) used = MOE_MAX_USED;
+    if (ne  > MOE_ROUTE_MAX) ne  = MOE_ROUTE_MAX;
     // gib: the gpt-oss router bias, which applies to the LOGITS before
     // gating (model.c moe_route). k_moe_route takes no bias input, so it
     // has to ride the router matvec, as it already does on the eager and
@@ -7305,25 +7355,7 @@ static bool gpu_moe_ffn_fused(gpu_t *g, model_t *m, const layer_t *ly,
             fprintf(stderr, "\n");
         }
     }
-    for (int t = 0; t < tn; t++) {
-        CUdeviceptr xin  = g->xb + (size_t)t * xdim * sizeof(float);
-        CUdeviceptr sel  = g->moe_sel  + (size_t)t * used * sizeof(int);
-        CUdeviceptr selw = g->moe_selw + (size_t)t * used * sizeof(float);
-        bool ok = enc_moe_mv(g, m, ly->ffn_gate_exps, gstride, xin, g->moe_hb,
-                             sel, n_embd, nff, used, 0, nff)
-               && enc_moe_mv(g, m, ly->ffn_up_exps, ustride, xin, g->moe_hb2,
-                             sel, n_embd, nff, used, 0, nff)
-               && enc_moe_actmul(g, m, g->moe_hb, g->moe_hb2, nff, nff, nff,
-                                 selw, g->sw->moe_ones, sel, used,
-                                 g->sw->geb[l], g->sw->ueb[l])
-               && enc_moe_mv(g, m, ly->ffn_down_exps, dstride, g->moe_hb,
-                             g->moe_eout, sel, nff, n_embd, used, nff, n_embd)
-               && moe_trace_norms_slots(g, ly, g->moe_eout, t, 1, n_embd, n_embd, NULL)
-               && enc_moe_sum(g, xin, g->moe_eout, n_embd, used, n_embd,
-                              g->sw->deb[l], sel, selw);
-        if (!ok) return false;
-    }
-    return true;
+    return moe_slot_products(g, m, ly, tn, xdim, used);
 }
 
 // ------------------------------------------ expert-grouped prefill (P2)
@@ -7585,6 +7617,7 @@ static bool gpu_moe_ffn_eager(gpu_t *g, model_t *m, const layer_t *ly, int tn, i
     // among its first 256 experts only.
     if (used > MOE_MAX_USED) used = MOE_MAX_USED;
     if (ne  > MOE_ROUTE_MAX) ne  = MOE_ROUTE_MAX;
+    const bool slots = g->moe_q2_slots && qwen4_q2_slots(ly);
     // A small tile (a speculative verify) routes all its rows in one launch
     // and reads the logits back once, not one sync and copy per row. Only with
     // a width-classed twin of the router's batch-1 kernel, so each row's
@@ -7605,13 +7638,19 @@ static bool gpu_moe_ffn_eager(gpu_t *g, model_t *m, const layer_t *ly, int tn, i
     for (int t = 0; t < tn; t++) {
         CUdeviceptr xin  = g->xb  + (size_t)t * xdim * sizeof(float);
         CUdeviceptr aout = g->xb2 + (size_t)t * xdim * sizeof(float);
-        float *lg = g->h_moe_logits + (batched_router ? (size_t)t * ne : 0);
-        if (!batched_router) {
-            if (!enc_mv(g, m, ly->ffn_gate_inp, xin, g->moe_logits, n_embd, ne,
-                        g->sw->gib[l], 1, xdim, ne))
-                return false;
+        // A wide tile still uses the original single-column router products.
+        // Read several back together using the existing host staging buffer.
+        int col = batched_router ? t : slots ? t % GPU_SMALL_BATCH : 0;
+        float *lg = g->h_moe_logits + (size_t)col * ne;
+        if (!batched_router && col == 0) {
+            int count = slots ? (tn - t < GPU_SMALL_BATCH ? tn - t : GPU_SMALL_BATCH) : 1;
+            for (int i = 0; i < count; i++)
+                if (!enc_mv(g, m, ly->ffn_gate_inp, xin + (size_t)i * xdim * sizeof(float),
+                            g->moe_logits + (size_t)i * ne * sizeof(float), n_embd, ne,
+                            g->sw->gib[l], 1, xdim, ne))
+                    return false;
             if (cu.StreamSynchronize(g->stream) != 0) return false;
-            if (cu.MemcpyDtoH(g->h_moe_logits, g->moe_logits, sizeof(float) * (size_t)ne) != 0)
+            if (cu.MemcpyDtoH(lg, g->moe_logits, sizeof(float) * (size_t)count * ne) != 0)
                 return false;
         }
         // softmax over all experts, then top-k with renormalized weights
@@ -7662,6 +7701,13 @@ static bool gpu_moe_ffn_eager(gpu_t *g, model_t *m, const layer_t *ly, int tn, i
                 fprintf(stderr, "\n");
             }
         }
+        if (slots) {
+            for (int s = 0; s < used; s++) {
+                g->h_moe_sel[(size_t)t * used + s] = sel[s];
+                g->h_moe_selw[(size_t)t * used + s] = selw[s] / denom;
+            }
+            continue;
+        }
         for (int s = 0; s < used; s++) {
             int e = sel[s];
             float w = selw[s] / denom;
@@ -7695,6 +7741,12 @@ static bool gpu_moe_ffn_eager(gpu_t *g, model_t *m, const layer_t *ly, int tn, i
             if (s > 0 && !enc_add(g, aout, g->moe_eout, n_embd, 1, n_embd, n_embd))
                 return false;
         }
+    }
+    if (slots) {
+        size_t n = (size_t)tn * used;
+        return cu.MemcpyHtoD(g->moe_sel, g->h_moe_sel, n * sizeof(int)) == 0 &&
+               cu.MemcpyHtoD(g->moe_selw, g->h_moe_selw, n * sizeof(float)) == 0 &&
+               moe_slot_products(g, m, ly, tn, xdim, used);
     }
     // move the accumulated per-token outputs (in xb2) back into xb for the
     // residual add; sync first so the expert kernels have completed
@@ -13533,7 +13585,8 @@ const char *gpu_route_detail(const model_t *m) {
              wide ? " attn_wide=on" : "",
              g->win, g->xh ? G2_BN : TC_N,
              m->n_expert > 0 ? " moe=" : "",
-             m->n_expert > 0 ? (!g->moe_fused_ok ? "eager" : g->moe_grouped_ok ? "grouped"
+             m->n_expert > 0 ? (g->moe_q2_slots ? "eager+slots"
+                                : !g->moe_fused_ok ? "eager" : g->moe_grouped_ok ? "grouped"
                                 : g->moe_twin_ok && moe_twin_on(g, m) ? "by-expert" : "fused") : "",
              recur_seq_admits(g, m) ? " recur=tile" : "");
     return buf;

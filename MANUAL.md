@@ -2205,6 +2205,13 @@ attention-temperature fixtures - in both f16 and q8 KV cache formats, for a
 measured +3.0–4.3 % decode across 2.3k–8.1k token spans. So Metal decode at
 long context is a tolerance-gated route, not a byte-identical one.
 
+For Qwen4 on CUDA, `moe=eager+slots` in the route means the CPU still
+chooses and weights the experts. In layers with Q2_K and optionally Q4_K
+expert tensors, CUDA processes the selected experts together and adds
+their outputs in selection order. Other layers keep the individual
+launches. `RUNNER_MOE_EAGER=1` selects individual launches throughout
+for comparison.
+
 `RUNNER_CUDA_TC=0`, `RUNNER_METAL_MM=0`, `RUNNER_METAL_ATTN_COOP=0`,
 `RUNNER_METAL_MV=0` and `RUNNER_METAL_MOE_MM=0` pin the
 byte-identical scalar paths for identity investigations, and `RUNNER_MOE_EAGER=1`

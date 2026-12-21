@@ -290,6 +290,7 @@
 #define KPARAMS_k_moe_mv_mxfp4          5
 #define KPARAMS_k_moe_mv_nvfp4          6
 #define KPARAMS_k_moe_mv_q2_0           5
+#define KPARAMS_k_moe_mv_q2_K           5
 #define KPARAMS_k_moe_mv_q4_0           5
 #define KPARAMS_k_moe_mv_q4_1           5
 #define KPARAMS_k_moe_mv_q4_K           5

@@ -200,6 +200,66 @@ static int exercise(CUmodule mod, const char *kind, int stride) {
     return 0;
 }
 
+// Q2_K routes eight experts at once. Compare to the individual eager launches,
+// including a repeated selection, a padded last warp group, and a second tile.
+static int exercise_q2k(CUmodule mod) {
+    CUfunction eager, fused;
+    CK(cu.ModuleGetFunction(&eager, mod, "k_mv_q2_K"));
+    CK(cu.ModuleGetFunction(&fused, mod, "k_moe_mv_q2_K"));
+    enum { ROWS = 9, NB = 33, X = NB * 256 + 5, Y = ROWS + 3, OFF = 16 };
+    const int sel[COLS] = {2, 0, 1, 0, 2, 1, 1, 0};
+    uint8_t weights[OFF + 3 * ROWS * NB * 84] = {0};
+    float x[COLS * X], got[COLS * Y], ref[COLS * Y];
+    CUdeviceptr dw, dx, dy, ds, bias = 0;
+    CK(cu.MemAlloc(&dw, sizeof weights)); CK(cu.MemAlloc(&dx, sizeof x));
+    CK(cu.MemAlloc(&dy, sizeof got)); CK(cu.MemAlloc(&ds, sizeof sel));
+    CK(cu.MemcpyHtoD(ds, sel, sizeof sel));
+    for (int i = 0; i < COLS * X; i++) x[i] = i < X ? 1.f : (i % 37 - 18) / 19.f;
+    CK(cu.MemcpyHtoD(dx, x, sizeof x));
+    const int blocks[] = {2, 7, 8, 9, 31, 32, 33};
+    for (size_t t = 0; t < sizeof blocks / sizeof *blocks; t++) {
+        int nb = blocks[t], n = nb * 256, stride = ROWS * nb * 84;
+        for (int b = 0; b < 3 * ROWS * nb; b++) {
+            uint8_t *p = weights + OFF + b * 84;
+            int expert = b / (ROWS * nb);
+            for (int j = 0; j < 80; j++)
+                p[j] = (b / nb) % ROWS ? (uint8_t)(b * 17 + 43 * j) :
+                       j < 16 ? 0x11 : expert * 0x55;
+            p[80] = p[82] = 0;
+            p[81] = p[83] = 0x3c; // d = dmin = 1
+        }
+        CK(cu.MemcpyHtoD(dw, weights, sizeof weights));
+        for (int xs = 0; xs <= X; xs += X) {
+            for (int i = 0; i < COLS * Y; i++) put_bits(&got[i], sentinel);
+            CK(cu.MemcpyHtoD(dy, got, sizeof got));
+            for (int c = 0; c < COLS; c++) {
+                mv_args a = {n, ROWS, OFF + sel[c] * stride, 0, 1, xs, Y};
+                CUdeviceptr in = dx + c * xs * sizeof(float), out = dy + c * Y * sizeof(float);
+                void *p[] = {&dw, &in, &out, &a, &bias};
+                KPARAMS_CHECK(k_mv_q2_K, p);
+                CK(cu.LaunchKernel(eager, 2, 1, 1, 256, 1, 1, 0, NULL, p, NULL));
+            }
+            CK(cu.MemcpyDtoH(ref, dy, sizeof ref));
+            CK(cu.MemcpyHtoD(dy, got, sizeof got));
+            moe_args a = {n, ROWS, OFF, stride, xs, Y};
+            void *p[] = {&dw, &dx, &dy, &a, &ds};
+            KPARAMS_CHECK(k_moe_mv_q2_K, p);
+            CK(cu.LaunchKernel(fused, 2, COLS, 1, 256, 1, 1, 0, NULL, p, NULL));
+            CK(cu.MemcpyDtoH(got, dy, sizeof got));
+            for (int c = 0; c < COLS; c++) {
+                if ((!xs && got[c * Y] != (sel[c] - 1) * n) ||
+                    memcmp(got + c * Y, ref + c * Y, Y * sizeof(float))) {
+                    fprintf(stderr, "FAIL Q2_K: blocks=%d xs=%d slot=%d\n", nb, xs, c);
+                    return 1;
+                }
+            }
+        }
+    }
+    CK(cu.MemFree(ds)); CK(cu.MemFree(dy)); CK(cu.MemFree(dx)); CK(cu.MemFree(dw));
+    puts("CUDA Q2_K indirect: 14 grids match eager and the constant-row oracle");
+    return 0;
+}
+
 int main(void) {
     test_stdout_by_line();
     const char *visible = getenv("CUDA_VISIBLE_DEVICES");
@@ -241,6 +301,7 @@ int main(void) {
     CK(cu.PrimaryCtxRetain(&ctx, dev));
     CK(cu.CtxSetCurrent(ctx));
     CK(cu.ModuleLoadData(&mod, k_ptx_src));
+    if (exercise_q2k(mod)) return 1;
     if (exercise(mod, "iq2_s", 82) || exercise(mod, "iq3_xxs", 98) || exercise(mod, "iq3_s", 110))
         return 1;
     printf("CUDA IQ MoE twins: %u launch comparisons, 0 bit differences\n", passed);

@@ -614,10 +614,10 @@ extern "C" __global__ void k_mv_bf16_b(MV_PARAMS) {
     const uchar *q2scales = blk; \
     const uchar *qbase = blk + 16;
 
-extern "C" __global__ void k_mv_q2_K(MV_PARAMS) {
-    LANE_DENSE_HEAD(256)
-    int nb = a.n_in / 256;
-    const uchar *rw = wb + a.w_off + (ulong64)(live ? row : 0) * nb * 84;
+// Keep the eager and device-selected products on the same reduction tree.
+// Inactive rows still participate in both barriers for every tile.
+static __device__ __forceinline__ float q2k_row(const uchar *rw, const float *x,
+        float *xsm, int nb, unsigned lane, bool live) {
     float s = 0;
     for (int b0 = 0; b0 < nb; b0 += 32) {
         int nblk = nb - b0 < 32 ? nb - b0 : 32;
@@ -648,6 +648,14 @@ extern "C" __global__ void k_mv_q2_K(MV_PARAMS) {
         }
         __syncthreads();
     }
+    return s;
+}
+
+extern "C" __global__ void k_mv_q2_K(MV_PARAMS) {
+    LANE_DENSE_HEAD(256)
+    int nb = a.n_in / 256;
+    const uchar *rw = wb + a.w_off + (ulong64)(live ? row : 0) * nb * 84;
+    float s = q2k_row(rw, x, xsm, nb, lane, live);
     if (live) {
         s = warp_sum(s);
         if (lane == 0) y[row] = a.has_bias ? s + bias[row] : s;
@@ -11047,4 +11055,13 @@ extern "C" __global__ void k_qsa_stage_scatter(unsigned char *k, unsigned char *
         const unsigned char *pv = pk + (ulong64)rows * k_bytes;
         qsa_scatter_row(v + (ulong64)dst * v_bytes, pv + (ulong64)i * v_bytes, v_bytes, lane);
     }
+}
+
+// Indirect Q2_K expert product, eight warps per CTA as in k_mv_q2_K.
+extern "C" __global__ void k_moe_mv_q2_K(MOE_MV_PARAMS) {
+    MOE_LANE_HEAD_N(256)
+    int nb = a.n_in / 256;
+    const uchar *rw = wbase + (ulong64)(live ? row : 0) * nb * 84;
+    s = q2k_row(rw, x, xsm, nb, lane, live);
+    MOE_LANE_TAIL;
 }
