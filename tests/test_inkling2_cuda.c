@@ -1351,9 +1351,12 @@ static void test_metal_groups(const char *file) {
     p = gpu_metal_product_dispatches(); b = gpu_metal_product_buffers();
     float *group = rows_steps(m);
     unsigned long buffers = gpu_metal_product_buffers() - b;
+    // Per token: 8 pairs of expert groups save 16 waits. Four full and four sliding
+    // attention groups save 4*(7+5). Four message updates save 4*(2+5+1).
+    const int saved = 8 * 2 + 4 * (7 + 5) + 4 * (2 + 5 + 1);
     CHECK(group && single && !memcmp(group, single, sizeof(float) * (size_t)N_TOK * m->n_vocab) &&
-          logical == gpu_metal_product_dispatches() - p && buffers + N_TOK * 8 * 2 == logical,
-          "grouped: %lu products, %lu buffers, 16 waits saved per token with identical logits", logical, buffers);
+          logical == gpu_metal_product_dispatches() - p && buffers + N_TOK * saved == logical,
+          "grouped: %lu products, %lu buffers, %d waits saved per token with identical logits", logical, buffers, saved);
     free(single); free(group);
     plat_setenv("RUNNER_METAL_INJECT_FAILURE", "always");
     float *row = model_inkling2_forward(m, PROMPT, 1, 0, true, true);
@@ -1378,6 +1381,16 @@ static void test_metal_group_scratch(gpu_ink2 *h, int i, const float x[6], const
           "two single products still give the hand-calculated columns");
     CHECK(gpu_ink2_reserve(h, 32, 32), "two aligned vector slots");
     memset(y, 0, sizeof y);
+    // The slot number is valid on h, but belongs to another binder or to no device.
+    ink2_tensor other = w;
+    parts[1].W = &other;
+    for (int foreign = 0; foreign < 2; foreign++) {
+        other.dev = foreign ? &w : NULL;
+        CHECK(gpu_ink2_lin_group(h, parts, 2) == 1 && gpu_metal_product_buffers() == b + 2 &&
+              gpu_metal_product_dispatches() == p + 2 && !y[0] && !y[1] && !y[2] && !y[3],
+              "%s part declines the whole group before submission", foreign ? "foreign" : "host");
+    }
+    other.dev = w.dev;
     plat_setenv("RUNNER_METAL_INJECT_FAILURE", "always");
     int rc = gpu_ink2_lin_group(h, parts, 2);
     plat_setenv("RUNNER_METAL_INJECT_FAILURE", "");

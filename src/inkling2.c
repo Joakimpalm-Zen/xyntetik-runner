@@ -1064,26 +1064,19 @@ static void ink2_lin_parts_range(void *c, int64_t i0, int64_t i1) {
         if (a < b) ink2_lin_range((void *)&mc->p[s], a - mc->start[s], b - mc->start[s]);
     }
 }
-// Dispatch np independent fast linear projections in one ink2_par barrier (bits match calling ink2_lin per part).
-// A part whose weight a device instance holds (R4.48.9: its ops' lin) is never fused: each part then goes through
-// ink2_lin, which hands it to the device, so the fusion never computes a device view's product on the host.
+// Keep each product on its original backend. A device can group independent decode
+// products on a single binder. A decline leaves them to the ordinary per-part path.
 static void ink2_lin_parts(const ink2_lin_ctx *parts, int np, int64_t work) {
     if (np <= 0) return;
     int can_fuse = (np > 1) && (np <= INK2_LIN_PARTS_MAX) && ink2_decode_fuse_enabled();
-    // The chosen experts share a stack. Keep one product per expert, but submit the independent
-    // products of a decode stage together. A decline leaves every product on its original path.
     if (can_fuse && parts[0].T == 1) {
         const ink2_dev_ops *dev = ink2_ops_of(parts[0].W->dev);
         if (dev && dev->lin_group) {
-            int k = 1;
-            while (k < np && parts[k].W == parts[0].W) k++;
-            if (k == np) {
-                int rc = dev->lin_group(parts, np);
-                if (rc < 0)
-                    for (int i = 0; i < np; i++)
-                        for (int j = 0; j < parts[i].n_out; j++) parts[i].y[j] = NAN;
-                if (rc <= 0) return;
-            }
+            int rc = dev->lin_group(parts, np);
+            if (rc < 0)
+                for (int i = 0; i < np; i++)
+                    for (int j = 0; j < parts[i].n_out; j++) parts[i].y[j] = NAN;
+            if (rc <= 0) return;
         }
     }
     for (int s = 0; s < np && can_fuse; s++) {

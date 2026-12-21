@@ -7276,6 +7276,11 @@ static void metal_product_encode(gpu_ink2 *h, id<MTLComputeCommandEncoder> ce, i
 int gpu_ink2_lin_group(gpu_ink2 *h, const ink2_lin_ctx *parts, int n) {
     @autoreleasepool {
     if (!h || !parts || n < 1 || n > INK2_LIN_PARTS_MAX) return -1;
+    // A tensor index is local to its binder. Check the entire group before using any index.
+    const void *binder = parts[0].W ? parts[0].W->dev : NULL;
+    if (!binder) return 1;
+    for (int i = 1; i < n; i++)
+        if (!parts[i].W || parts[i].W->dev != binder) return 1;
     size_t xo[INK2_LIN_PARTS_MAX], yo[INK2_LIN_PARTS_MAX], nx = 0, ny = 0;
     int rc = -1;
     pthread_mutex_lock(&h->lock);

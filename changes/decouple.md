@@ -5,4 +5,4 @@
   - NemoChonk Nano can reuse the previous prompt boundary on the same server slot without extra cache allocation. Speculative verification drops the boundary and MTP keeps the existing behavior.
   - Inkling 2 reuses the prompt boundary on the same slot while its sliding attention rows remain available.
   - NemoChonk Nano server slots now share immutable device weights for the same verified file and placement. Fit accounts for each slot's private runtime and scratch buffers.
-  - Inkling 2 Mini on Metal submits independent expert products together during decode. This reduces waits while retaining the existing kernels and accumulation order.
+  - Inkling 2 Mini on Metal submits independent products together within each attention, message and expert stage during decode. This reduces waits while retaining the existing kernels and accumulation order.
