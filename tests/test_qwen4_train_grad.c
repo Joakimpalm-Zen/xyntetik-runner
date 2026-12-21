@@ -267,6 +267,15 @@ static bool mixer_gradient(model_t *m, const int32_t *tokens, const char *adapte
         ly->ffn_gate_inp_shexp->scale *= 8.0f;
     }
     double taped = 0.0, solo = 0.0;
+#if defined(RUNNER_GPU_METAL) && defined(RUNNER_T3_BUILD)
+    // Keep an exact tape vs forward-only check in canonical arithmetic on
+    // the very same weights (including the unscaled experts) as the device.
+    double cpu_tape = 0.0;
+    if (device) {
+        if (!mixer_backward(m, tokens, &cpu_tape)) return false;
+        model_lora_grad_zero(m);  // only the Metal gradients go to the FD checks
+    }
+#endif
 #ifdef RUNNER_GPU_METAL
     if (device) {
         if (!gpu_train_init(m)) return false;
@@ -274,8 +283,21 @@ static bool mixer_gradient(model_t *m, const int32_t *tokens, const char *adapte
     }
 #endif
     bool ok = mixer_backward(m, tokens, &taped);
-    ok = ok && model_seq_nll(m, tokens, MIX_T, NULL, &solo) && taped == solo;
-    if (!ok) fprintf(stderr, "Qwen4 mixer tape loss %.10g, solo loss %.10g\n", taped, solo);
+    ok = ok && model_seq_nll(m, tokens, MIX_T, NULL, &solo);
+    bool match = taped == solo;
+#if defined(RUNNER_GPU_METAL) && defined(RUNNER_T3_BUILD)
+    if (device) {
+        // k_tmm_neon_f32 matches the native arm64 reduction. T3's
+        // canon_dot_f32 uses an eight-lane tree. Require the two orders
+        // to give the identical binary32 loss, and the two canonical
+        // losses to agree in binary64. Keep every CPU finite difference.
+        match = cpu_tape == solo && fp_isfinite((float)solo) && (float)taped == (float)solo;
+        printf("Qwen4 T3 mixer: CPU tape %.17g, solo %.17g, Metal tape %.17g, |gap| %.17g\n",
+               cpu_tape, solo, taped, fabs(taped - solo));
+    }
+#endif
+    ok = ok && fp_isfinite(taped) && fp_isfinite(solo) && match;
+    if (!ok) fprintf(stderr, "Qwen4 mixer tape loss %.17g, solo loss %.17g\n", taped, solo);
     int checks = 0;
     for (int l = 0; ok && l < m->n_layer; l++) {
         bool rec = m->layers[l].recurrent;
