@@ -27,6 +27,7 @@ Runner 1.27.0 brings more inference and LoRA training to Metal on Apple silicon 
 
 ### Behaviour changes
 
+- Fixed CUDA LoRA training with `--train-gpu --gpu off --kv f32`. In 1.26.0 the attention backward could read 32-bit cache entries as 16-bit values and abort the first step with nonfinite gradients. Runner now computes this part on the CPU and keeps supported weight products on CUDA. The default 16-bit cache is unchanged.
 - Runner preserves reasoning, text boundaries and tool-call IDs across more chat templates and APIs. Qwen4 accepts thinking controls and rejects conflicting settings with HTTP 400. Kvist uses its published template for JSON schema requests. Allocation failures during tool formatting or replay now stop the request before arguments or declarations can be lost.
 - Fixed overlapping DeltaNet batch scores for wide outputs. Qwen4's `RUNNER_QWEN4_METAL_CPU_ORDER=1` uses CPU arithmetic order for supported Metal products, recurrence and attention. The `check` diagnostic compares projection results. CPU AdamW updates stay consistent across resumed runs with different buffer layouts.
 - Tokenizers extracted from split GGUFs load independently. With `--require-tokens`, missing comparisons prevent a conformance pass or baseline update. CUDA and Metal chat verification now stops on CPU fallback, including when recording the first reply.

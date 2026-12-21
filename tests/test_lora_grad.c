@@ -49,6 +49,7 @@ static double run_backward(model_t *m, const int32_t *toks) {
         CHECK(0, "model_lora_backward failed");
         return 0;
     }
+    CHECK(fp_isfinite(loss), "nonfinite backward loss");
     return loss;
 }
 
@@ -336,7 +337,18 @@ int main(int argc, char **argv) {
             for (int w = 0; w < 2; w++) {
                 int cnt = 0;
                 float *g = model_lora_gradbuf(&m, l, s, w, &cnt);
-                if (!g || nsnap >= MAX_BUF) continue;
+                if (!g) continue;
+                // Fast math can fold a comparison with a NaN into a pass.
+                // Inspect every gradient before sampling or computing a cosine.
+                for (int k = 0; k < cnt; k++) {
+                    if (fp_isfinite(g[k])) continue;
+                    fprintf(stderr, "FAIL: nonfinite gradient at layer %d slot %d %c[%d]\n",
+                            l, s, w ? 'B' : 'A', k);
+                    for (int i = 0; i < nsnap; i++) free(snap[i]);
+                    model_free(&m);
+                    return 1;
+                }
+                if (nsnap >= MAX_BUF) continue;
                 snap[nsnap] = malloc(sizeof(float) * (size_t)cnt);
                 memcpy(snap[nsnap], g, sizeof(float) * (size_t)cnt);
                 snap_n[nsnap] = cnt;
@@ -739,7 +751,7 @@ int main(int argc, char **argv) {
         }
     }
     double cosine = cos_num / (sqrt(cos_a) * sqrt(cos_f) + 1e-30);
-    CHECK(cosine > 0.999, "fd/analytic cosine %.6f over %d coords", cosine,
+    CHECK(fp_isfinite(cosine) && cosine > 0.999, "fd/analytic cosine %.6f over %d coords", cosine,
           checked);
     CHECK(unresolved * 4 <= checked + unresolved,
           "%d of %d coordinates unresolved by the finite difference", unresolved,
@@ -750,8 +762,8 @@ int main(int argc, char **argv) {
     if (strict)
         CHECK(worst <= 0.005, "strict fixture: worst per-coordinate rel err %.4g above 0.005 (%s)",
               worst, worst_at);
-    printf("ok: %d FD coordinates across %d buffers (%d unresolved), worst rel err %.4g, "
-           "cosine %.6f\n", checked, nsnap, unresolved, worst, cosine);
+    printf("%s: %d FD coordinates across %d buffers (%d unresolved), worst rel err %.4g, "
+           "cosine %.6f\n", g_fail ? "FAIL" : "ok", checked, nsnap, unresolved, worst, cosine);
 
     // ---- directional derivative over the whole adapter (R8.9.4). The
     // per-coordinate check above rides on the f16 staircase of the cached
