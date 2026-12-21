@@ -628,6 +628,17 @@ static int kv_straddle_stage(const char *path, const int32_t *toks, int n_tok, i
 }
 
 #include "test_stdout.h"
+// Target log probabilities for a full single-row scoring window. This
+// lets the CLI test verify it is comparing the very same rows on each
+// backend before judging the scores after f16 replay.
+static double target_score(const float *row, int n, int target) {
+    double max = row[0];
+    for (int i = 1; i < n; i++) if (row[i] > max) max = row[i];
+    double den = 0;
+    for (int i = 0; i < n; i++) den += exp(row[i] - max);
+    return row[target] - max - log(den);
+}
+
 int main(int argc, char **argv) {
     test_stdout_by_line();
     (void)gpu_dev_limit(GPU_DEV_FRAC);   // a bad GPU_ID_LIMIT stops before any run
@@ -670,9 +681,18 @@ int main(int argc, char **argv) {
         gguf_close(&gf); return 1;
     }
     static int32_t toks[MAX_TOK];
-    int n_tok = tok_encode(&tk, TEXT, toks, g_n_tok, true, false);
+    const char *score_text = getenv("GPU_ID_SCORE_TEXT");
+    int n_tok = tok_encode(&tk, score_text ? score_text : TEXT, toks, g_n_tok, true, false);
     tokenizer_free(&tk);
     gguf_close(&gf);
+    if (score_text) {
+        if (n_tok != LOGIT_WINDOW + 1 || g_n_batch != 1 || g_steps != LOGIT_WINDOW ||
+            !getenv("GPU_ID_F16_REPLAY") || strcmp(getenv("GPU_ID_F16_REPLAY"), "1")) {
+            fprintf(stderr, "GPU_ID_SCORE_TEXT needs one complete window, batch 1 and f16 replay\n");
+            return 1;
+        }
+        g_n_tok = n_tok;
+    }
     if (n_tok < 8) { fprintf(stderr, "text tokenized to %d tokens\n", n_tok); return 1; }
     for (int i = n_tok; i < g_n_tok; i++) toks[i] = toks[i - n_tok + 1];
     n_tok = g_n_tok;
@@ -789,6 +809,15 @@ int main(int argc, char **argv) {
         float *replay = NULL;
         int rc = nv_cpu != nv_gpu || compare_logits(cpu, gpu, nv_cpu, g_steps, GPU_DEV_FRAC, false, false) ||
                  kv_f16_stage(path, toks, n_tok, nv_cpu, &cap_cpu, &cap_dev, &replay);
+        if (score_text && !rc) {
+            for (int i = 0; i < g_steps; i++) {
+                int k = i * nv_cpu;
+                double before = target_score(cpu + k, nv_cpu, toks[i + 1]);
+                double after = target_score(replay + k, nv_cpu, toks[i + 1]);
+                double device = target_score(gpu + k, nv_cpu, toks[i + 1]);
+                printf("target-score %d %.12g %.12g %.12g\n", i, before, device, after);
+            }
+        }
         kvs_capture_free(&cap_cpu);
         kvs_capture_free(&cap_dev);
         free(cpu);

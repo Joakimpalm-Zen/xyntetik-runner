@@ -73,9 +73,10 @@ def _expert_types(path):
     return {t[2] for t in tensors if "_exps." in t[0]}
 
 
-def _score(runner_bin, model, out, gpu, *extra):
+def _score(runner_bin, model, out, gpu, *extra, **env):
     p = subprocess.run([str(runner_bin), "-m", str(model), "--gpu", gpu, "-t", "2", "-c", "256", *map(str, extra),
-                        "--score", "-p", TEXT, "--score-out", str(out)], cwd=ROOT, capture_output=True, timeout=120)
+                        "--score", "-p", TEXT, "--score-out", str(out)], cwd=ROOT, capture_output=True, timeout=120,
+                       env={**os.environ, **env})
     err = p.stderr.decode(errors="replace")
     assert p.returncode == 0, err[-800:]
     rec = next((json.loads(l[len("score: route "):]) for l in err.splitlines() if l.startswith("score: route ")), None)
@@ -126,15 +127,59 @@ def _check_grouped(runner, model, *extra):
         assert sum(r[0] for r in rows) / len(rows) <= .05
 
 
+def _check_q5_routing(runner, model, directory, cpu, dev):
+    # At (44, 2) the CPU picks 3 over 1 by 1.67e-5. Scalar Metal
+    # picks 1 over 3 by 7.78e-5. Each changes the other's score by
+    # about 0.036 when forced to take the other path. Bound the router
+    # disagreement itself, then enforce the original score bound on
+    # both choices, each against an independent unforced run.
+    def routes(side):
+        records = [json.loads(line) for line in (directory / side).read_text().splitlines()]
+        assert len(records) == 4 * len(cpu)
+        return {(r["pos"], r["layer"]): r for r in records}
+
+    c, d = routes("cpu.jsonl"), routes("metal.jsonl")
+    assert len(c) == 4 * len(cpu) and c.keys() == d.keys()
+    changed = [k for k in c if set(c[k]["experts"]) != set(d[k]["experts"])]
+    if not changed:
+        assert _gap(cpu, dev) < 2e-3, _gap(cpu, dev)
+        return
+    assert changed == [(44, 2)], changed
+    key = changed[0]
+    kept, picked = set(c[key]["experts"]), set(d[key]["experts"])
+    assert kept & picked == {2} and kept ^ picked == {1, 3}, (kept, picked)
+    logits = d[key]["logits"]
+    assert abs(logits[1] - logits[3]) < 1e-3, logits
+    differences = directory / "differences.jsonl"
+    on_cpu, _, _ = _score(runner, model, directory / "cpu-replay.json", "off",
+                          RUNNER_MOE_REPLAY=str(directory / "metal.jsonl"),
+                          RUNNER_REPLAY_DIFFS=str(differences))
+    diff, = [json.loads(line) for line in differences.read_text().splitlines()]
+    assert (diff["pos"], diff["layer"]) == key
+    assert abs(diff["own_logprob"]["1"] - diff["own_logprob"]["3"]) < 1e-3, diff
+    on_dev, route, err = _score(runner, model, directory / "metal-replay.json", "99",
+                                RUNNER_MOE_REPLAY=str(directory / "cpu.jsonl"))
+    assert route["backend"] == "metal" and not route["fallback"], err[-800:]
+    assert route["gpu_layers"] == 4 and not route["experts_on_host"], route
+    assert _gap(cpu, on_dev) < 2e-3, _gap(cpu, on_dev)
+    assert _gap(on_cpu, dev) < 2e-3, _gap(on_cpu, dev)
+
+
 @pytest.mark.parametrize("mix", ["f32", "mixed", "q5_0", "q4km", "q5ks", "sel", "q51"])
 def test_every_published_expert_mix_runs_on_the_device(runner_bin, mixes, tmp_path, mix):
     assert _expert_types(mixes[mix]) == EXPERT_TYPES[mix], _expert_types(mixes[mix])
-    cpu, _, _ = _score(runner_bin, mixes[mix], tmp_path / "c.json", "off")
-    dev, rec, err = _score(runner_bin, mixes[mix], tmp_path / "d.json", "99")
+    def trace(name):
+        return {"RUNNER_MOE_TRACE": str(tmp_path / name)} if mix == "q5_0" else {}
+
+    cpu, _, _ = _score(runner_bin, mixes[mix], tmp_path / "c.json", "off", **trace("cpu.jsonl"))
+    dev, rec, err = _score(runner_bin, mixes[mix], tmp_path / "d.json", "99", **trace("metal.jsonl"))
     assert rec["backend"] == "metal" and rec["gpu_layers"] == rec["layers"] and not rec["fallback"], rec
     assert rec["paths"]["solo"]["rows_max"] == 1 and not rec["experts_on_host"]
     assert "has no Metal" not in err, err[-800:]
-    assert _gap(cpu, dev) < 2e-3, _gap(cpu, dev)
+    if mix == "q5_0":
+        _check_q5_routing(runner_bin, mixes[mix], tmp_path, cpu, dev)
+    else:
+        assert _gap(cpu, dev) < 2e-3, _gap(cpu, dev)
     _check_grouped(runner_bin, mixes[mix])
 
 

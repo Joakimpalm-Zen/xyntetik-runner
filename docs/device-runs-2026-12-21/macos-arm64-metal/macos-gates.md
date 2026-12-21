@@ -476,3 +476,50 @@ U/tree  git status --porcelain
 W/tree  git status --porcelain
 (empty)
 ```
+
+## Additional Metal comparisons after the release gates
+
+Five cases passed on the M5 Mac and failed on the hosted Apple GPU.
+Both systems produced identical CPU target scores for all 177 positions
+in the three diagnostic fixtures. The Metal runs had no top-1 changes.
+These checks use the same engine source as 684915db.
+
+### Mellum Q5_0
+
+One of 516 routing decisions changed. At position 44 in layer 2, both
+backends picked expert 2. The CPU chose expert 3 for the other slot and
+Metal chose expert 1. Their leads were about 0.000017 and 0.000105 in
+router log scores. The hosted target gap fell from 0.03582239 to
+0.00013733 on replay of the CPU routes. Forcing the Metal choices on
+the CPU reproduced the jump. Scalar attention on the M5 Mac also
+reproduced the switch. On that run the maximum gaps with matching
+routes were 0.00014591 and 0.00014496.
+
+The revised test checks the original 0.002 limit directly when routes
+agree. It permits only that one switch, with both margins below 0.001,
+and checks the original limit on both sets of routes against the
+independent unforced runs. The grouped prefill checks are unchanged.
+
+### Nemotron hybrid fixtures
+
+Each of the latent and heterogeneous models had two adjacent FP16
+differences in 768 cached values on the hosted GPU. All codes matched
+the conversion of their own inputs. The largest pre-conversion
+difference was 7 ULP of the row maximum against a limit of 64.
+Replaying the validated cache codes reduced the maximum target
+log probability gap from 0.00017732 to 0.00000049 for the latent model
+and from 0.00014689 to 0.00000089 for the heterogeneous model.
+
+The first diagnostic reported incomplete coverage because it counted
+recurrent and expert-only layers with zero cache width. The revised
+check requires all 48 key and value rows and all 768 values in each
+fixture. With one position deliberately omitted, both negative controls
+failed at 46 rows and 736 values on the M5 Mac. The two base models
+and their composed or padded counterparts now check both original CLI
+score vectors against the identity harness within 0.000001, then apply
+the original 0.0001 target limit after the bounded cache replay. The
+identity harness also checks the logits across the vocabulary.
+
+The M5 Mac passed all 46 Nemotron and 15 Mellum cases with the revised
+tests and the original default release binary. The Windows device
+checks preceded this test-only change.
