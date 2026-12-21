@@ -17527,6 +17527,13 @@ mixer_output:
     s->lt = lt;
 }
 
+// The slot and resident CUDA backwards share k_tab_p and its f16 loads.
+// The forward can also read f32 rows. Keep those rows on the host for
+// the backward while still offloading the weight products.
+static bool train_attn_bw_device_kv(const model_t *m) {
+    return model_kv_kind_k(m) == 0 && model_kv_kind_v(m) == 0;
+}
+
 // Phase B1, second half: the score and softmax backward over KV-head groups,
 // and the shared-KV deposits.
 NUM_STAGE void lbw_attention(model_t *m, int l, int T, float *dx, lbw_state *s, bool *okp) {
@@ -17557,14 +17564,14 @@ NUM_STAGE void lbw_attention(model_t *m, int l, int T, float *dx, lbw_state *s, 
     // slice of every gradient buffer — and its (t asc, h asc, s asc) loop
     // is exactly the serial sweep's order restricted to that slice, so the
     // bytes cannot depend on the thread count. Reads K/V from the cache
-    // (the f16-rounded values the forward attended over).
+    // (the same stored values the forward attended over).
     // R8.20: under --train-gpu on the device (within rounding of this one;
     // the CPU runs it when the device call fails, noted once)
     tab_args ta = { T, n_head, kv_mul, hd, q_dim, kv_dim, swa,
                     (unsigned long long)k_row_b, (unsigned long long)v_row_b, scale };
     // a layer with sinks keeps this backward on the host (the device's twin has no sink term)
     const float *sinks = s->ly->attn_sinks;
-    if (ok && !(t_mv_dev == m && !sinks &&
+    if (ok && !(t_mv_dev == m && !sinks && train_attn_bw_device_kv(m) &&
                 gpu_train_attn_bw(m, &ta, kc_l, vc_l, q, dao, dq, dk, dv))) {
         attn_bw_job aj = { kc_l, vc_l, q, dao, dq, dk, dv, T, n_head,
                            kv_mul, hd, q_dim, kv_dim, k_row_b, v_row_b, scale, swa,
@@ -21761,8 +21768,10 @@ const char *model_resident_layer_why(const model_t *m, int l, int T) {
     if (m->v_rmsnorm) return "a V norm";
     if (model_temp_applies(m, l)) return "the attention temperature";
     if (model_kv_owner(m, l) != l) return "a layer that reads another layer's K/V rows";
-    return model_attn_dev_why(m, l, 0, T, model_head_dim(m, l), model_n_head_kv(m, l),
-                              model_q_dim(m, l), model_q_dim(m, l));
+    const char *why = model_attn_dev_why(m, l, 0, T, model_head_dim(m, l), model_n_head_kv(m, l),
+                                         model_q_dim(m, l), model_q_dim(m, l));
+    if (why) return why;
+    return train_attn_bw_device_kv(m) ? NULL : "the resident attention backward requires f16 K/V rows";
 }
 const char *model_resident_why(const model_t *m, int T, size_t avail) {
     if (!m->lora) return "no adapter";

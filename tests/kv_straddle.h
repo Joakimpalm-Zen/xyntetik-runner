@@ -312,7 +312,9 @@ static inline bool kvs_capture_take(kvs_capture *c, model_t *m) {
     if (!c->kv_dim || !c->owns) return false;
     for (int l = 0; l < m->n_layer; l++) {
         c->kv_dim[l] = model_kv_dim(m, l);
-        c->owns[l] = model_kv_owner(m, l) == l;
+        // A hybrid's recurrent and expert-only blocks have zero KV
+        // width. Only an attention owner stores rows for F5 to cover.
+        c->owns[l] = c->kv_dim[l] > 0 && model_kv_owner(m, l) == l;
         if (model_k_row_bytes(m, l) > c->krb) c->krb = model_k_row_bytes(m, l);
         if (model_v_row_bytes(m, l) > c->vrb) c->vrb = model_v_row_bytes(m, l);
     }
@@ -639,6 +641,9 @@ static inline void kvs_f16_row(kvs_f16_stats *s, uint16_t *cc, const float *xc, 
         }
         if (cc[j] == cd[j]) continue;
         s->diff++;
+        if (adopt && getenv("GPU_ID_SCORE_TEXT"))
+            printf("  f16 score L%d pos %d %c[%d] 0x%04x vs 0x%04x (%.3g ulps of row amax)\n",
+                   l, p, v ? 'V' : 'K', j, cc[j], cd[j], au);
         if (fin && own_c && own_d && au <= KVS_F16_BOUND && kvs_f16_adjacent(cc[j], cd[j])) {
             s->adopted++;
             if (adopt) cc[j] = cd[j];

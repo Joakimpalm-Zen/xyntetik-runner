@@ -146,7 +146,10 @@ def test_receipt_names_actual_tiles_and_refuses_missing_schedule(runner_bin, mod
     # replay that costs a quarter of the 96 this used to take (283 s on the hosted runner's
     # paravirtual GPU for this case, the most of a 30-minute job)
     ntok = 32
+    # Slots initialize serially. The hosted paravirtual GPU was still
+    # bringing up slot seven at 60 s. Only extend startup for eight slots.
     with RunnerServer(runner_bin, model, ctx=512, parallel=parallel, env=env,
+                      start_timeout=120 if parallel == 8 else 60,
                       extra_args=["-t", "2", "--receipts", str(directory)]) as srv:
         def generate(i, n=ntok):
             data = json.dumps({"prompt": markers[i], "max_tokens": n,

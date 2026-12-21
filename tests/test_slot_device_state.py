@@ -24,6 +24,7 @@ and ends the start too: the route compared is the receipt's (model_route_text).
 The stub backend (src/gpu_none.c) has no device, so no instance of it can be
 refused: these cases need a CUDA device and run in the CUDA gate.
 """
+from contextlib import contextmanager
 import json
 import os
 import pathlib
@@ -31,6 +32,7 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -83,6 +85,12 @@ def _connects(port):
         return False
 
 
+def _output(log):
+    log.seek(0)
+    return log.read().decode("utf-8", errors="replace")
+
+
+@contextmanager
 def _serve(exe, model, port, parallel, oom=None, extra=(), env_extra=None):
     env = dict(os.environ)
     env.pop("RUNNER_TEST_GPU_INSTANCE_OOM", None)
@@ -92,8 +100,15 @@ def _serve(exe, model, port, parallel, oom=None, extra=(), env_extra=None):
     env.update(env_extra or {})
     args = [exe, "-m", str(model), "--serve", "--port", str(port), "-t", "2",
             "--parallel", str(parallel), "-c", "256", *extra]
-    return subprocess.Popen(args, env=env, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True)
+    # We poll the port before reading the logs. An unread pipe can fill
+    # before listen() (4 KiB on Windows), blocking the server mid-startup.
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        with subprocess.Popen(args, env=env, stdout=out, stderr=err) as p:
+            try:
+                yield p, out, err
+            finally:
+                if p.poll() is None:
+                    p.kill()
 
 
 def _refused_start(exe, model, parallel, oom, extra=(), env_extra=None):
@@ -101,19 +116,18 @@ def _refused_start(exe, model, parallel, oom, extra=(), env_extra=None):
     stderr, connections seen) once it exits, failing if it outlives EXIT_LIMIT_S."""
     port = _free_port()
     t0 = time.monotonic()
-    p = _serve(exe, model, port, parallel, oom=oom, extra=extra, env_extra=env_extra)
-    seen = 0
-    while p.poll() is None and time.monotonic() - t0 < EXIT_LIMIT_S:
+    with _serve(exe, model, port, parallel, oom, extra, env_extra) as (p, out, err):
+        seen = 0
+        while p.poll() is None and time.monotonic() - t0 < EXIT_LIMIT_S:
+            seen += _connects(port)
+            time.sleep(0.05)
+        if p.poll() is None:
+            p.kill()
+            p.wait(timeout=10)
+            pytest.fail(f"the refused start did not exit within {EXIT_LIMIT_S} s:\n{_output(err)[-4000:]}")
+        secs = time.monotonic() - t0
         seen += _connects(port)
-        time.sleep(0.05)
-    if p.poll() is None:
-        p.kill()
-        out, err = p.communicate()
-        pytest.fail(f"the refused start did not exit within {EXIT_LIMIT_S} s:\n{err[-4000:]}")
-    secs = time.monotonic() - t0
-    out, err = p.communicate()
-    seen += _connects(port)
-    return p.returncode, secs, out, err, seen
+        return p.returncode, secs, _output(out), _output(err), seen
 
 
 def _completes(port, deadline_s=120):
@@ -128,24 +142,24 @@ def _completes(port, deadline_s=120):
 def _served(exe, model, parallel, oom=None, extra=(), env_extra=None):
     """Start a server that must come up; return (status of one completion, stderr)."""
     port = _free_port()
-    p = _serve(exe, model, port, parallel, oom=oom, extra=extra, env_extra=env_extra)
-    try:
+    with _serve(exe, model, port, parallel, oom, extra, env_extra) as (p, _, err):
         t0 = time.monotonic()
         while not _connects(port):
             if p.poll() is not None:
-                pytest.fail(f"the server exited ({p.returncode}):\n{p.communicate()[1][-4000:]}")
+                pytest.fail(f"the server exited ({p.returncode}):\n{_output(err)[-4000:]}")
             if time.monotonic() - t0 > 120:
-                pytest.fail("the server did not listen within 120 s")
+                p.kill()
+                p.wait(timeout=10)
+                pytest.fail(f"the server did not listen within 120 s:\n{_output(err)[-4000:]}")
             time.sleep(0.1)
         status = _completes(port)
-    finally:
         p.terminate()
         try:
-            _, err = p.communicate(timeout=60)
+            p.wait(timeout=60)
         except subprocess.TimeoutExpired:
             p.kill()
-            _, err = p.communicate()
-    return status, err
+            p.wait(timeout=10)
+        return status, _output(err)
 
 
 def test_a_slot_without_its_device_state_ends_the_start(cuda_runner, model):
@@ -317,8 +331,8 @@ def test_parallel_startup_does_not_self_wait_on_vram_claim(runner_bin, model, tm
     # well below the 300 s claim wait this test guards against.
     startup_limit_s = 30
     t0 = time.monotonic()
-    p = _serve(runner_bin, model, port, parallel=2, extra=("-c", "4096"), env_extra=env_extra)
-    try:
+    with _serve(runner_bin, model, port, parallel=2, extra=("-c", "4096"),
+                env_extra=env_extra) as (p, _, err):
         deadline = t0 + startup_limit_s
         ready = False
         while time.monotonic() < deadline and p.poll() is None:
@@ -332,13 +346,12 @@ def test_parallel_startup_does_not_self_wait_on_vram_claim(runner_bin, model, tm
         elapsed = time.monotonic() - t0
         if not ready:
             p.kill()
-            _, err = p.communicate(timeout=10)
+            p.wait(timeout=10)
             pytest.fail(
                 f"free_mb={free_mb}: --serve --parallel 2 did not reach /health "
                 f"within {startup_limit_s}s (elapsed={elapsed:.2f}s, rc={p.returncode}):\n"
-                f"{err[-2500:]}"
+                f"{_output(err)[-2500:]}"
             )
-    finally:
         if p.poll() is None:
             p.terminate()
             try:

@@ -3796,9 +3796,8 @@ static bool cli_prompt_fits_verb(const cli_opts *o) {
 // else -1.
 typedef struct { const char *from, *to; } sub_alias;
 
-// The rewritten line's pointer array, kept reachable until main frees it: a
-// subcommand that ends in its own help or refusal returns without it, and
-// the array was then unreachable at exit (R6.68.23, a leak check's report).
+// Own the rewritten pointer array even when help or a refusal ends the
+// subcommand before it can return the array in argv (R6.68.23).
 static char **cli_argv_owned;
 
 static void argv_push(char ***out, int *n, int *cap, const char *s) {
@@ -6062,7 +6061,8 @@ static bool train_prepare(cli_opts *o, cli_run *rt) {
         return false;
     }
     // Metal offloads the weight products. Attention still uses the host KV rows.
-    // CUDA training attention reads f16 rows on the device.
+    // CUDA keeps the --train-kv-f32 restriction. With --kv f32 and --gpu off,
+    // only the attention backward needs to stay on the host for the cache type.
     if (o->train_kv_f32) {
 #ifndef RUNNER_GPU_METAL
         if (o->train_gpu) {
@@ -10443,9 +10443,11 @@ int main(int argc, char **argv) {
     plat_utf8_startup(&argc, &argv);
     // runner derive orchestrates the other modes as sub-runs of this binary
     if (argc >= 2 && !strcmp(argv[1], "derive")) return derive_main(argc - 1, argv + 1);
-    char **original_argv = argv;
     int sub = cli_expand_subcommand(&argc, &argv);
-    if (sub >= 0) return sub;
+    if (sub >= 0) {
+        free(cli_argv_owned);
+        return sub;
+    }
     warn_retired_switches();
     char *owned_prompt = NULL;
     session_image simg;
@@ -10455,7 +10457,6 @@ int main(int argc, char **argv) {
     session_image_free(&simg);   // a no-op when the resume already released it
     // Expanded vectors own only the pointer array; their entries borrow
     // startup arguments or static flag spellings.
-    if (argv != original_argv) free(argv);
-    cli_argv_owned = NULL;
+    free(cli_argv_owned);
     return rc;
 }

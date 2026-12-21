@@ -1443,6 +1443,7 @@ static int b_resident_scope_checks(void) {
     RES_RESET(); s.v_rmsnorm = true; RES_CASE("a V norm", "V norm");
     RES_RESET(); s.attn_temp_scale = 0.1f; s.attn_temp_all = true; RES_CASE("temperature", "temperature");
     RES_RESET(); s.n_layer = 2; s.kv_src = kvsrc; RES_CASE("shared K/V", "another layer");
+    RES_RESET(); s.kv_f32 = true; RES_CASE("an f32 cache", "f16");
     RES_RESET(); s.kv_q8 = true; RES_CASE("a q8 cache (the attention scope)", "q8 or fp4");
 #undef RES_CASE
 #undef RES_RESET

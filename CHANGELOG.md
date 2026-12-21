@@ -11,6 +11,51 @@ file each, until the release folds them in below. Add a new entry there, not her
 
 ## Unreleased
 
+## v1.27.0 - 2026-12-21
+
+Runner 1.27.0 brings more inference and LoRA training to Metal on Apple silicon and shows how a model will use the GPU before you load it.
+
+### What changed
+
+- **Check placement before loading.** Run `runner -m model.gguf --info fit` to see full or partial layer placement, mixed Qwen4 execution, or the reason for CPU execution. On Apple silicon, count the unified memory estimate once. Inkling now names the GPU and reports when some products stay on the host. The [manual](MANUAL.md) describes the JSON fields.
+- **Run more models on Metal.** Metal supports StableLM 2, dense K2-Horizon, Arcee Trinity experts, both DeepSeek-V2-Lite attention layouts, Flint routing, and the Clef backbone for [decision requests](MANUAL.md#clef-decisions-v1systemone). The [model roster](docs/model-support.md#overview) includes all three Apertus files on Metal. LFM2 and LFM2 MoE can request all layers explicitly with `--gpu N`.
+- **NemoChonk Nano** now uses Metal by default on a Mac for the backbone, selected experts and optional three-token drafter. Choose `--hot-experts 512` for all experts or `--gpu off` for CPU inference. Fit includes the GPU buffers and a separate CPU estimate. Runner can serve and merge LoRA adapters on trunk projections, including shared experts. The [roster](docs/model-support.md#nemochonk-nano-95b-a7b-preview-q8_0-mxfp4) also includes the published CUDA chat result.
+- **Train adapters on Apple silicon.** With [`--train-gpu`](docs/lora.md#training-on-the-gpu---train-gpu), supported forward and backward weight products run on Metal. Training records show the CPU and GPU split. Coverage includes OLMo 2 and 3, GPT-OSS attention, Spark 2.5 and 2.6, StableLM 2, K2-Horizon, Trinity, Inkling 2 Mini, DeepSeek-V2-Lite, Flint, Gemma 4, LFM2, Qwen3.5 MoE including MiniCPM-V 4.7 text, Granite 4.0 H, Nemotron-H and NemoChonk. Cross-entropy and DPO training can keep attention keys and values in f32 on the host with `--kv-f32`.
+- **Quantized and recurrent models.** Metal adds kernels for more low-bit weights and expert projections, including Mellum 2.1, scaled NVFP4 and Nemotron 3.5 Bolt. Nemotron-H MoE supports up to 512 experts per block. Fit accounts for differing expert counts across blocks. Training recomputes recurrent state from checkpoints for Granite H and dense Nemotron-H.
+- **Serving and drafting.** Metal supports fixed adapters for Clef and Qwen3.5, per-slot Inkling updates, and fixed and per-request Qwen4 adapters. A fully offloaded Qwen3.5 or Qwen3.5 MoE model can use a single NextN draft head from the model or a companion file. The `mtp-head:` summary reports where drafts ran and counts failures. Fit charges the device workspace only for a head that uses it.
+- **Muse-Glimmer 1.5** gets a [preset](MANUAL.md#muse-glimmer-15-template) with Meta's sampling defaults. Chat Completions, Responses and Messages support four reasoning effort levels. Streaming and replay preserve progress updates and tool calls in order. Chat Completions and Responses preserve tool namespaces.
+
+### Behaviour changes
+
+- Fixed CUDA LoRA training with `--train-gpu --gpu off --kv f32`. In 1.26.0 the attention backward could read 32-bit cache entries as 16-bit values and abort the first step with nonfinite gradients. Runner now computes this part on the CPU and keeps supported weight products on CUDA. The default 16-bit cache is unchanged.
+- Runner preserves reasoning, text boundaries and tool-call IDs across more chat templates and APIs. Qwen4 accepts thinking controls and rejects conflicting settings with HTTP 400. Kvist uses its published template for JSON schema requests. Allocation failures during tool formatting or replay now stop the request before arguments or declarations can be lost.
+- Fixed overlapping DeltaNet batch scores for wide outputs. Qwen4's `RUNNER_QWEN4_METAL_CPU_ORDER=1` uses CPU arithmetic order for supported Metal products, recurrence and attention. The `check` diagnostic compares projection results. CPU AdamW updates stay consistent across resumed runs with different buffer layouts.
+- Tokenizers extracted from split GGUFs load independently. With `--require-tokens`, missing comparisons prevent a conformance pass or baseline update. CUDA and Metal chat verification now stops on CPU fallback, including when recording the first reply.
+- For automatic context selection on Qwen4 with Metal, use a Dojo controller with [the mixed-placement update](https://github.com/Joakimpalm-Zen/xyntetik-dojo/pull/281). Older controllers can fall back to 16,384 tokens when the plan has no layer count. A fixed context avoids this fallback.
+
+### Gates
+
+- The Linux CPU gold-logits suite passed all 25 tests. Training replay matched the checksum-verified 1.24.0 release binary.
+- Linux CUDA on the GeForce RTX 5060 Ti passed 37 device checks, 13 smoke checks, the activation probe, both Inkling memory tests and the release suite with zero unlisted skips. All 11 available Linux Tier 1 retests matched. The two-part Qwen3.8 Flash Next base was unavailable for one CPU retest. [Linux results](docs/device-runs-2026-12-21/linux-x86_64-cuda/release-1.27.0.md)
+- Windows CUDA on the GeForce RTX 5070 passed all 37 device checks, the release smoke and activation probe, and the release suite with zero unlisted skips. Spark and dense training passed the f32 gradient checks on both CUDA hosts. [Windows results](docs/device-runs-2026-12-21/windows-x86_64-cuda/release-1.27.0.md)
+- All eight macOS release steps passed on Apple M5. Conformance passed 576 tests with the optional client SDKs installed. The original T3 Metal test stopped at a Qwen4 loss comparison. The revised check requires the same loss at binary32 precision across different summation orders and exact binary64 agreement on the CPU. All three layouts passed the unchanged gradient checks. [macOS results](docs/device-runs-2026-12-21/macos-arm64-metal/macos-gates.md)
+- Hosted Metal comparisons exposed a near tie between two Mellum experts and adjacent FP16 cache values on Nemotron. The tests now verify the routing margins and cache conversions before comparing scores with matching choices. The original score limits still apply.
+
+### Known limits
+
+- **Known issue on Metal with Gemma 4 E-series Q4_0 and LoRA.**
+  On a synthetic model, the standard 96-token check passed, but the
+  extended 248-token replay test failed in all five runs. A key-cache
+  value differed by 81 ULP before storage, above the 64 ULP limit
+  measured at the row maximum.
+  Both values rounded to the same FP16 value. The test stopped before
+  comparing the final replay logits. In separate CPU and Metal checks
+  with the same adapter, the top token matched at all 247 positions
+  and the 23-token greedy continuation was byte-identical.
+
+- **Training and offload.** AdamW, Clef option scoring and some model-specific operations stay on the CPU. Adapter targets vary by architecture. Unsupported products stay on the host. Qwen4 training disables drafting. LFM2 retains its existing automatic placement rules.
+- **Model evidence.** Both GPT-OSS files remain outside the fidelity bar. The four-part Qwen3.8 Flash Next IQ3_S export has opt-in Metal scoring, MTP and LoRA checks. CPU and Metal missed both publisher fidelity targets on the same 1,023 predictions. The [NemoChonk comparison](docs/compat-reports/nemochonk-2026-12-18/README.md) used an independent float32 implementation and a CUDA chat pin from 1.26.0. That comparison did not measure the publisher's implementation, whole-model CPU execution, Metal or Windows.
+
 ## v1.26.0 - 2026-12-18
 
 Runner 1.26.0 adds NemoChonk Nano 95B A7B Preview for single-stream text

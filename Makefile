@@ -5363,6 +5363,8 @@ test-gates-core-run:
 	@# product whose columns depend on the batch shows. Runs on a CUDA device,
 	@# or on Metal (the weight products alone there); skips without either.
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD)
+	@# The same layer would be resident with f16. Its f32 K/V rows need the host attention backward.
+	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test.gguf test-lora.full.gguf kvf32
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-q8.gguf test-lora-q8.full.gguf
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-qk.gguf test-lora-qk.full.gguf
 	RUNNER_TEST_TRAIN_DEV=1 RUNNER_TRAIN_ROWS=5 ./$(TEST_LORA_GRAD) test-nope.gguf test-lora-nope.full.gguf

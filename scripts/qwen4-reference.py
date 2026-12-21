@@ -17,7 +17,6 @@ import json
 import os
 from pathlib import Path
 import re
-import resource
 import sys
 import tempfile
 import time
@@ -547,10 +546,19 @@ def top_rows(logits, count):
         yield order, top - total[:, None], tail - total
 
 
+def peak_rss_bytes():
+    try:
+        import resource
+    except ImportError:  # Windows has no getrusage.
+        return None
+    scale = 1 if sys.platform == "darwin" else 1024
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * scale
+
+
 def load_average():
     try:
         return os.getloadavg()
-    except OSError:
+    except (AttributeError, OSError):
         return None
 
 
@@ -689,7 +697,7 @@ def run_reference(args, fallbacks):
         "logits_dtype": str(dtype).removeprefix("torch."),
         "dtype_mode": "bf16_no_upcast" if args.no_upcast else "float32_from_checkpoint",
         "engine": f"publisher CPU {dtype} eager",
-        "peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024),
+        "peak_rss_bytes": peak_rss_bytes(),
         "load_average": {"start": load_start, "end": load_average()},
         **linux_measurements(),
         "elapsed_seconds": time.monotonic() - start,

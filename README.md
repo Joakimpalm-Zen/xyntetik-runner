@@ -74,7 +74,7 @@ It takes about a minute to try: [quick start](#quick-start).
   <a href="docs/community-results.md">Community results</a>
 </p>
 
-> **Published release: 1.26.0.** This release adds NemoChonk Nano 95B A7B Preview for single-stream text generation on CPU and supported CUDA GPUs. Runner can convert the source weights, estimate memory use and run the Q8_0/MXFP4 file with sparse attention and hybrid expert placement between the GPU and host memory. The conversion omits vision. It also adds the two-part Qwen4-35B-A3B recovered models to the model roster. See the [CHANGELOG](CHANGELOG.md) for all changes and known limits.
+> **Published release: 1.27.0.** Runner brings more model families and LoRA training to Metal on Apple silicon. Use `--info fit` to see which layers or operations can run on Metal and how much unified memory the model needs. Some operations still run on the CPU. See the [CHANGELOG](CHANGELOG.md) for per-model limits and a known Gemma 4 adapter precision issue.
 
 On macOS 15 or later, a source build selects Metal for supported Inkling 2
 Mini and Qwen4 text inference under the default `--gpu auto`. Use `--gpu off`
@@ -84,7 +84,7 @@ See the [model roster](docs/model-support.md#overview) for results by file
 and the [support matrix](MANUAL.md#support-matrix) for
 placement and context limits.
 
-> **Version `1.26.0`.** The command line, the HTTP API, the record formats and
+> **Version `1.27.0`.** The command line, the HTTP API, the record formats and
 > the model files that load stay compatible across 1.x
 > ([versioning policy](docs/versioning.md)). This page is the short version;
 > every flag, endpoint, limit and measurement is in the [manual](MANUAL.md).
@@ -528,7 +528,7 @@ passing evaluation made for those exact bytes.
 git clone https://github.com/Joakimpalm-Zen/xyntetik-runner
 cd xyntetik-runner
 make
-./runner --version   # -> runner 1.26.0
+./runner --version   # -> runner 1.27.0
 ```
 
 Linux, macOS and Windows. NVIDIA GPUs need a driver with CUDA 13.0 support

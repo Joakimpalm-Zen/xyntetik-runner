@@ -454,7 +454,12 @@ def platform_note(os_, device):
 # line may say of what a plan leaves out), on a line that is not a pass line or
 # the gate harness's own record
 _SKIP = re.compile(r"\b(?:skip|skipped|SKIP|SKIPPED)\b")
-_NOT_A_SKIP = re.compile(r"^\s*(?:ok\b|GATE_RECIPE\b)")
+# The Inkling expert check counts numerical differences between two
+# accumulation orders. Its skip/no-skip pair describes the computation.
+_NOT_A_SKIP = re.compile(
+    r"^\s*(?:ok\b|GATE_RECIPE\b|train-gpu metal inkling2 experts: rows and every-term chains byte-equal "
+    r"\(\d+ skip/no-skip differences seen\), identity slots, a two-slot bound, a failed call kept dx and turned them off$)"
+)
 # pytest's own summary and -ra lines: its skips are the pytest hook's to judge
 # and its failure output, the hook's own words among it ("release gate: skipped on ...")
 _PYTEST_LINE = re.compile(

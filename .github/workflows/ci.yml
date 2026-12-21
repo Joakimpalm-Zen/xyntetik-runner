@@ -1173,7 +1173,10 @@ jobs:
     # metal-pytest part keeps the Metal pytest files there.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.changes.outputs.engine == 'true' && needs.changes.outputs.tested != 'true')
     runs-on: macos-latest
-    timeout-minutes: 60
+    # On a hosted Mac, core was still passing Mellum checks after 55
+    # minutes and the root suite reached 75% in 40 minutes. Leave room
+    # for the fixture builds and uploading results outside each timeout.
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
@@ -1186,7 +1189,11 @@ jobs:
           .venv/bin/pip install -r tests/ci/requirements.txt
       - name: make test-${{ matrix.part }}
         if: matrix.part != 'metal-pytest'
-        run: .venv/bin/python scripts/ci-run.py --timeout 3300 macos-suite-${{ matrix.part }} -- make -j3 test-${{ matrix.part }} PYTHON=.venv/bin/python PYTEST_WORKERS=auto
+        env:
+          ROOT_PYTEST_TIMEOUT: "4800"
+          # Name failures as they occur even if the run never reaches the summary.
+          ROOT_PYTEST_ARGS: "-vv"
+        run: .venv/bin/python scripts/ci-run.py --timeout 5700 macos-suite-${{ matrix.part }} -- make -j3 test-${{ matrix.part }} PYTHON=.venv/bin/python PYTEST_WORKERS=auto
       # what the Metal pytest files read from the tree: the runner binary and
       # test.gguf (every other fixture they build in a temporary directory),
       # and test-mv-tol with test-q4k.gguf for tests/test_metal_twin_refuse.py

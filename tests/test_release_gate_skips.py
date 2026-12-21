@@ -93,6 +93,16 @@ def test_a_skip_line_is_keyed_by_the_command_above_it():
     ]
 
 
+def test_inkling_expert_arithmetic_comparison_is_not_a_skipped_gate():
+    passed = ("train-gpu metal inkling2 experts: rows and every-term chains byte-equal "
+              "(32 skip/no-skip differences seen), identity slots, a two-slot bound, "
+              "a failed call kept dx and turned them off")
+    skipped = "train-gpu metal inkling2 experts: SKIP (no device)"
+    assert gate.c_skips("./test-train-gpu\n" + passed + "\n" + skipped + "\n") == [
+        ("./test-train-gpu", skipped),
+    ]
+
+
 def test_generated_ptx_skip_is_keyed_by_its_script():
     log = """./test-inkling2-cuda-bin
 ok: Inkling 2 CUDA check

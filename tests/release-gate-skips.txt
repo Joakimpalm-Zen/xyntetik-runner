@@ -196,6 +196,9 @@ pytest | linux:cuda, win32:cuda | tests/test_metal_mv_default.py::test_q6_k_take
 pytest | linux:cuda, win32:cuda | tests/test_metal_split_budget.py::test_a_split_that_does_not_fit_in_ram_stays_on_the_cpu | the Metal backend's split budget | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_metal_split_budget.py::test_a_split_that_fits_in_ram_is_still_taken | the Metal backend's split budget | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_metal_split_budget.py::test_a_seam_says_so_and_never_raises_a_limit | the Metal backend's split budget | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_metal_split_budget.py::test_fit_uses_the_same_unified_placement_as_load[[]40-560] | the Metal backend's split budget | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_metal_split_budget.py::test_fit_uses_the_same_unified_placement_as_load[[]400-560] | the Metal backend's split budget | platform: the case is the Metal backend's; this host runs CUDA
+pytest | linux:cuda, win32:cuda | tests/test_metal_split_budget.py::test_fit_uses_the_same_unified_placement_as_load[[]400-1024] | the Metal backend's split budget | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_metal_split_layout.py::test_the_layout_does_not_decide_the_split_or_its_numbers[[]normlast] | no Metal device | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_metal_split_layout.py::test_the_layout_does_not_decide_the_split_or_its_numbers[[]alpha] | no Metal device | platform: the case is the Metal backend's; this host runs CUDA
 pytest | linux:cuda, win32:cuda | tests/test_metal_split_layout.py::test_e_series_per_layer_tables_after_the_layers_allow_a_split | no Metal device | platform: the case is the Metal backend's; this host runs CUDA
@@ -268,6 +271,8 @@ pytest | linux:cuda, darwin:metal | tests/test_pull.py::test_a_file_over_2_gib_i
 pytest | win32:cuda | tests/test_bundle.py::test_a_listed_file_that_is_a_device_does_not_hang_the_check[[]model.sig] | no endless device file to link to | platform: a POSIX device file; Windows has none
 pytest | win32:cuda | tests/test_bundle.py::test_a_listed_file_that_is_a_device_does_not_hang_the_check[[]receipt.json] | no endless device file to link to | platform: a POSIX device file; Windows has none
 pytest | win32:cuda | tests/test_cached.py::test_sizes_only_does_not_open_content_and_read_errors_are_reported | POSIX mode bits need an unprivileged process | platform: POSIX mode bits; NTFS keeps none
+pytest | win32:cuda | tests/test_cached.py::test_symlinks_are_not_followed | this account cannot create symlinks | platform: Windows refused link creation with WinError 1314. This case runs when the account has the symlink privilege.
+pytest | win32:cuda | tests/test_ci_contracts.py::NestedMakeEnvironment::test_a_leaked_configuration_does_not_reach_a_nested_make | the Windows job's make plans the Windows build; the leak is the same | design: the test compares POSIX make recipes for leaked T3 flags. Linux and macOS exercise that comparison.
 pytest | win32:cuda | tests/test_ci_contracts.py::CudaGateExplainsNotRun::test_a_crlf_env_file_is_named | whether MSYS2's bash keeps the carriage return is its own | platform: a POSIX-shell or POSIX-user detail Windows does not have
 pytest | win32:cuda | tests/test_ci_contracts.py::CudaGateRefusesADegradedLaunch::test_a_temp_directory_under_home_is_recorded_from_tilde | the stand-in runner is a POSIX script | platform: the stand-in is a POSIX shell script; Windows cannot run it
 pytest | win32:cuda | tests/test_ci_contracts.py::CudaGateRefusesADegradedLaunch::test_the_escape_hatch_warns_and_goes_on_to_the_next_check | the stand-in runner is a POSIX script | platform: the stand-in is a POSIX shell script; Windows cannot run it
@@ -728,6 +733,11 @@ c | linux:cuda, win32:cuda | test-inkling2-metal | inkling2 metal: SKIP (Metal-o
 c | linux:cuda, win32:cuda | ./test-attn-bw | test-metal-mamba2 skipped: macOS-only backend | platform: the Metal suites are macOS's
 c | linux:cuda, win32:cuda | ./test-attn-bw | test-metal-lfm2: skipped (not a Metal build) | platform: the Metal suites are macOS's
 c | linux:cuda, win32:cuda | ./test-attn-bw | test-metal-olmo2: skipped (not a Metal build) | platform: the Metal suites are macOS's
+c | linux:cuda, win32:cuda | ./test-attn-bw | metal gemma4 identity skipped: macOS-only backend | platform: the Metal suites run on macOS
+c | linux:cuda, win32:cuda | ./test-attn-bw | test-metal-mellum: skipped (not a Metal build) | platform: the Metal suites run on macOS
+c | linux:cuda, win32:cuda | ./test-attn-bw | test-metal-mm-tol: skipped (not a Metal build) | platform: the Metal suites run on macOS
+c | linux:cuda, win32:cuda | ./test-attn-bw | test-metal-muse: skipped (not a Metal build) | platform: the Metal suites run on macOS
+c | linux:cuda, win32:cuda | ./test-attn-bw | test-nemochonk-metal: skipped (not a Metal build) | platform: the Metal suites run on macOS
 c | linux:cuda, win32:cuda | ./test-attn-bw | metal i-quant gate skipped: macOS-only backend | platform: the Metal suites are macOS's
 c | linux:cuda, win32:cuda, darwin:metal | scripts/check-generated.py | skip: src/kernels.ptx is not present; src/kernels_ptx.h target is checked separately | design: raw PTX is regenerated in the pinned toolchain job; test-gates-core runs the embedded PTX roster, ISA and parameter checks
 c | linux:cuda | ./test-populate | populate: cached [[]mglru] (skipped: file not owned or writable; mincore untrusted), * | design: test-populate drives the load through the branch that declines to populate and asserts the decline; the line is the load's own report
